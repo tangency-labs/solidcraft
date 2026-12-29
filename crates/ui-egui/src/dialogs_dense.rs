@@ -77,6 +77,7 @@ pub(super) fn command(kind: &Kind) -> Option<&'static str> {
         Kind::ScanAlign(_) => Some("scan.align"),
         Kind::Remove => Some("solid.remove"),
         Kind::PathPattern { .. } => Some("solid.pattern.path"),
+        Kind::FollowPattern => Some("solid.pattern.follow"),
         Kind::Combine { .. } => Some("solid.combine"),
         Kind::FingerJoint { .. } => Some("solid.finger_joint"),
         Kind::Rib { web, .. } => Some(if *web { "solid.web" } else { "solid.rib" }),

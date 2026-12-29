@@ -132,6 +132,23 @@ pub(crate) fn as_placements(s: &Session, objects: &[Sel]) -> Vec<Sel> {
     out
 }
 
+/// The pattern components follow when feature `id` is picked for it (#39271): a hole stands for the one
+/// pattern that copies it. Any other feature is itself, and the command says why it can't be followed.
+pub(crate) fn pattern_to_follow(doc: &solidcraft_engine::doc::Document, id: u64) -> u64 {
+    use solidcraft_engine::doc::{FeatureId, FeatureKind, can_follow_pattern};
+    if doc.feature(id).is_none_or(|f| can_follow_pattern(doc, f).is_ok()) {
+        return id;
+    }
+    let copies = |f: &&solidcraft_engine::doc::Feature| {
+        matches!(&f.kind, FeatureKind::Pattern { features, .. } if features.contains(&FeatureId(id))) && can_follow_pattern(doc, f).is_ok()
+    };
+    let mut patterns = doc.features.iter().filter(copies);
+    match (patterns.next(), patterns.next()) {
+        (Some(only), None) => only.id,
+        _ => id,
+    }
+}
+
 /// A new pattern or Mirror opened on components selected in the Browser takes those components: its
 /// Object Type starts as Components with them (#27872, #8400). Their bodies are kept for Bodies, so that
 /// switching to it gives what the dialog used to open with. A selection that also holds bodies,

@@ -1263,10 +1263,14 @@ fn part_design(s: &Session, sc: &Scope, stem: &str, cmd: &str) -> Result<(Sessio
                 for path in placements {
                     local_path(path, &sc.own);
                 }
-                let members = match pattern {
+                let members: &mut [solidcraft_doc::PatternMember] = match pattern {
                     solidcraft_doc::PatternKind::Rectangular { skip_members, .. }
                     | solidcraft_doc::PatternKind::Circular { skip_members, .. }
                     | solidcraft_doc::PatternKind::Path { skip_members, .. } => skip_members,
+                    solidcraft_doc::PatternKind::Follow { placement, .. } => {
+                        local_path(placement, &sc.own);
+                        &mut []
+                    }
                 };
                 // A saved body identity uses the same occurrence path as its source pick.
                 // Rebase dormant identities too, so they can match when the copy returns.

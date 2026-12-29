@@ -6764,6 +6764,32 @@ pub enum PatternKind {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         straight_spacing: bool,
     },
+    /// The places of the copies of another pattern (#39271): components that sit in one hole of a
+    /// pattern of features are placed in the others too. The count, spacing, direction and left out
+    /// copies are that pattern's, read at every rebuild ([`crate::follow_pattern`]).
+    Follow {
+        /// The Rectangular or Circular Pattern of features that gives the places.
+        pattern: FeatureId,
+        /// The hole the components sit in: its place in that pattern, the feature it copies and which
+        /// of its openings.
+        seat: Box<PatternMember>,
+        /// The placement of the pattern's component the components sit at, as an occurrence path;
+        /// empty for its first.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        placement: Vec<u64>,
+        /// Where that pattern had `seat` when the components were last placed, from its original: they
+        /// move with their hole by the difference.
+        #[serde(default = "crate::assembly::identity", skip_serializing_if = "crate::is_identity")]
+        at: crate::Mat,
+        /// The hole each copy of a component sits in, in the order of `occurrences`, so a copy stays the
+        /// same placement while its hole is there.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        holes: Vec<PatternAddress>,
+        /// Set while the pattern leaves out `seat`: the components are not shown then, and every hole
+        /// has a copy. The frame of the pattern they were last placed in.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        waiting: Option<Box<crate::Mat>>,
+    },
 }
 
 pub use solidcraft_sketch::PatternDistance;
@@ -6995,6 +7021,7 @@ impl FeatureKind {
             FeatureKind::FingerJoint { .. } => "FingerJointFeature",
             FeatureKind::Pattern { pattern: PatternKind::Rectangular { .. }, .. } => "RectangularPatternFeature",
             FeatureKind::Pattern { pattern: PatternKind::Path { .. }, .. } => "PathPatternFeature",
+            FeatureKind::Pattern { pattern: PatternKind::Follow { .. }, .. } => "ComponentPatternFeature",
             FeatureKind::Pattern { .. } => "CircularPatternFeature",
             FeatureKind::Mirror { .. } => "MirrorFeature",
             FeatureKind::ConstructionPlane { .. } => "ConstructionPlane",
@@ -7241,7 +7268,7 @@ impl FeatureKind {
             "WedgeFeature" => "wedge",
             "CombineFeature" => "combine",
             "FingerJointFeature" => "finger_joint",
-            "RectangularPatternFeature" | "PathPatternFeature" | "CircularPatternFeature" => "pattern",
+            "RectangularPatternFeature" | "PathPatternFeature" | "CircularPatternFeature" | "ComponentPatternFeature" => "pattern",
             "MirrorFeature" => "mirror",
             "ConstructionPlane" => "construction_plane",
             "HoleFeature" => "hole",
@@ -7374,6 +7401,7 @@ impl FeatureKind {
             FeatureKind::FingerJoint { .. } => DefaultFeatureKind::FingerJoint,
             FeatureKind::Pattern { pattern: PatternKind::Rectangular { .. }, .. } => DefaultFeatureKind::RectangularPattern,
             FeatureKind::Pattern { pattern: PatternKind::Path { .. }, .. } => DefaultFeatureKind::PathPattern,
+            FeatureKind::Pattern { pattern: PatternKind::Follow { .. }, .. } => DefaultFeatureKind::ComponentPattern,
             FeatureKind::Pattern { .. } => DefaultFeatureKind::CircularPattern,
             FeatureKind::Mirror { .. } => DefaultFeatureKind::Mirror,
             FeatureKind::ConstructionPlane { .. } => DefaultFeatureKind::Plane,
@@ -7637,6 +7665,7 @@ define_default_feature_kinds!(
     RectangularPattern => ("RectangularPattern", "feature_name.RectangularPattern", Some("ui.rectangular_pattern")),
     PathPattern => ("PathPattern", "feature_name.PathPattern", Some("ui.pattern_on_path")),
     CircularPattern => ("CircularPattern", "feature_name.CircularPattern", Some("ui.circular_pattern")),
+    ComponentPattern => ("ComponentPattern", "feature_name.ComponentPattern", Some("cmd.solid_pattern_follow")),
     Mirror => ("Mirror", "feature_name.Mirror", Some("ui.mirror")),
     Plane => ("Plane", "feature_name.Plane", Some("ui.plane")),
     Hole => ("Hole", "feature_name.Hole", Some("ui.hole")),

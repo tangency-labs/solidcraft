@@ -304,9 +304,12 @@ pub(super) fn move_features(s: &mut Session, p: &Value) -> Result<Value> {
             // so they follow it.
             FeatureKind::Pattern { bodies, placements, pattern, .. } => {
                 let carried = carry_picked_placements(bodies, placements);
-                let (solidcraft_doc::PatternKind::Rectangular { skip_members, .. }
-                | solidcraft_doc::PatternKind::Circular { skip_members, .. }
-                | solidcraft_doc::PatternKind::Path { skip_members, .. }) = pattern;
+                let skip_members: &mut [solidcraft_doc::PatternMember] = match pattern {
+                    solidcraft_doc::PatternKind::Rectangular { skip_members, .. }
+                    | solidcraft_doc::PatternKind::Circular { skip_members, .. }
+                    | solidcraft_doc::PatternKind::Path { skip_members, .. } => skip_members,
+                    solidcraft_doc::PatternKind::Follow { .. } => &mut [],
+                };
                 for member in skip_members {
                     if let solidcraft_doc::PatternMemberKey::Stable(solidcraft_doc::PatternMemberIdentity::Body { body, path }) = &mut member.2
                         && let Some((_, _, new_path)) = carried.iter().find(|(b, old, _)| b == body.as_ref() && old == path)

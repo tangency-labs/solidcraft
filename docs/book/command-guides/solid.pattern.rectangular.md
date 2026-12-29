@@ -12,7 +12,7 @@ Repeat a hole, a pocket or a whole body in a row or a grid: a row of tapped hole
 
 | Choice in the dialog | Meaning | Example or reason to choose it |
 | --- | --- | --- |
-| Type | Rectangular, Circular or Path. The same dialog makes all three patterns. | Rectangular for rows and grids. |
+| Type | Rectangular, Circular or Path. The same dialog makes all three patterns. With Object Type at Components there is a fourth: Follow Pattern puts the components in every hole of a hole pattern. | Rectangular for rows and grids. |
 | Object Type | Bodies copies whole bodies. Features repeats History steps. Components places whole components again. Faces copies what the picked faces close in, a pocket, hole or boss: pick all its faces (where they don't close, the rest is taken too and you are told). Each copy is cut from or joined to the same body, keeps the picked shape, and can't be patterned or mirrored again. Instances to skip and To Object do not apply to Faces. If the bodies you pick make up a whole component, the dialog says so and offers a Pattern Components button that switches to Components for you. | Features for holes in one plate. Components for parts in an assembly, such as a row of clamps on a fixture plate. |
 | Objects or Features | What to repeat. With Features, pick the step in the History. | The Hole feature for the first hole. |
 | Direction | The way the first row runs. | The X axis, or the long edge of the plate. |
@@ -36,6 +36,12 @@ Turn on **Instances to skip** to show the copies' markers. Instance 1 is the ori
 Green markers stay and red markers are skipped. Click a marker, or drag a box or lasso around several, to change the selection. Use **Restore** beside a skipped item to bring it back, or **Clear skipped instances** to restore all. Editing the pattern shows skipped copies again so they can be restored.
 
 An exclusion follows its opening or body when the source list changes order. Reducing Quantity can temporarily remove a saved placement: the pattern warns, keeps the exclusion and applies it again when the placement returns. A newly drawn replacement for a deleted opening does not inherit the deleted opening's exclusion.
+
+#### Screws in a pattern of holes
+
+Put one screw in any of the holes, with its washer if it has one. Start Pattern with them selected, set Type to **Follow Pattern** and click the pattern that made the holes in the History, or the wall of one of its holes. Every hole gets a screw. There is no count or spacing to enter: more or fewer holes, another spacing or direction and a hole left out all move, add or remove the screws with them, and the screws that stay keep their joints. A joint you put on a screw that goes away is named in a message.
+
+The pattern of the holes must be a Rectangular or Circular Pattern of features in this design. One inside a linked part can't be followed yet. While it is suppressed or once it is deleted, the copies are hidden and the pattern of the screws says why.
 
 #### Try it: a 5 × 3 grid of holes
 

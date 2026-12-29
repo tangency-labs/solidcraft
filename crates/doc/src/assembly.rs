@@ -462,7 +462,7 @@ impl Occurrence {
     }
 }
 
-fn identity() -> Mat {
+pub(crate) fn identity() -> Mat {
     IDENTITY
 }
 
@@ -1343,18 +1343,16 @@ impl Document {
             return std::collections::BTreeSet::new();
         }
         let marker = self.marker.unwrap_or(self.features.len());
-        let mut inactive: std::collections::BTreeSet<_> = self
-            .features
-            .iter()
-            .enumerate()
-            .filter(|(index, feature)| *index >= marker || feature.suppressed)
-            .filter_map(|(_, feature)| match &feature.kind {
-                crate::FeatureKind::Pattern { occurrences, .. } => Some(occurrences),
-                _ => None,
-            })
-            .flatten()
-            .copied()
-            .collect();
+        let mut inactive = std::collections::BTreeSet::new();
+        for (index, feature) in self.features.iter().enumerate() {
+            let crate::FeatureKind::Pattern { occurrences, .. } = &feature.kind else { continue };
+            // Components that take their places from a pattern have none while it gives none (#39271).
+            if index >= marker || feature.suppressed || self.followed_pattern_problem(feature).is_some() {
+                inactive.extend(occurrences.iter().copied());
+            } else {
+                inactive.extend(self.waiting_pattern_seeds(feature));
+            }
+        }
         if self.configs.suppressed_occurrences.is_empty() {
             return inactive;
         }
@@ -1598,11 +1596,12 @@ impl Document {
                 placed.extend(occurrences.iter().copied().filter(|id| seen.insert(*id)));
                 placed_by.insert(feature.id, placed);
             } else {
+                let waiting = self.waiting_pattern_seeds(feature);
                 for listing in 0..components.len() {
                     let Some(seed) = self.pattern_seed_at(components, seeds, listing) else { continue };
                     let start = listing.saturating_mul(per);
                     let block = occurrences.get(start..start.saturating_add(per)).unwrap_or(&[]);
-                    for &id in std::iter::once(&seed.id).chain(block) {
+                    for &id in std::iter::once(&seed.id).filter(|id| !waiting.contains(id)).chain(block) {
                         if seen.insert(id) {
                             placed.push(id);
                         }

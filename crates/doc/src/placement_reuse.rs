@@ -523,6 +523,8 @@ fn local_pattern_kind(doc: &Document, before: &ModelState, components: &Owners, 
             Some(body) => body_owned_by(doc, components, before, &body.0, own),
             None => own_sketch(doc, components, path_sketch.0, own),
         },
+        // It places components, which are not reused across placements.
+        crate::PatternKind::Follow { .. } => false,
     }
 }
 

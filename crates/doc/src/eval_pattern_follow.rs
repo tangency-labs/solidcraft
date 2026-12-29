@@ -1,0 +1,420 @@
+//! A Pattern of components that takes its places from a pattern of features (#39271): the screws of a
+//! row of holes. What the holes are is read from their pattern at every rebuild: the count, spacing,
+//! direction and left out copies are its own, and nothing of them is kept here.
+
+use super::{
+    BTreeMap, Document, Feature, FeatureKind, HoleSpot, ModelState, PatternSlot, Result, Value, carried_once, component_in, copied_scope,
+    fixed_pattern, frame_in_own, hole_spots_before_moves, motion_after, moved_in, moves_since, new_body_frame, own_copies, pattern_hole_direction,
+    pattern_hole_side, pattern_members, pattern_slots, pattern_tool_positions, skipped_members,
+};
+use cad_values::Vec3;
+use solidcraft_geom::prelude::*;
+
+use crate::{DocError, FeatureId, Mat, PatternAddress, PatternKind, PatternMember, PatternMemberIdentity, PatternMemberKey, PatternStep};
+
+/// The most openings looked through for the one a component sits in.
+const MAX_OPENINGS: usize = 1_000_000;
+
+/// How much farther from the axis of its hole than from another a component may be and still sit in
+/// it (mm): openings on one axis are told apart by their place along it.
+const SAME_AXIS: f64 = 1e-6;
+
+fn refused(why: String) -> DocError {
+    DocError::Invalid(why)
+}
+
+/// The original's address in its pattern.
+fn original() -> PatternAddress {
+    PatternAddress::Steps(vec![PatternStep(FeatureId::DANGLING, 0, 0)])
+}
+
+/// Whether components can take their places from `f`, a feature of `doc`; the reason when they can't.
+pub fn can_follow_pattern(doc: &Document, f: &Feature) -> Result<()> {
+    let name = &f.name;
+    let linked = |c: u64| doc.links.keys().any(|link| *link != 0 && doc.component_within(c, *link));
+    if linked(f.component) {
+        return Err(refused(format!(
+            "`{name}` is part of a linked design: components can only follow a pattern made in this design. Insert the design without a link to follow its patterns"
+        )));
+    }
+    let FeatureKind::Pattern { features, pattern, faces, bodies, components, .. } = &f.kind else {
+        return Err(refused(format!("`{name}` is not a pattern: pick the Rectangular or Circular Pattern that made the holes")));
+    };
+    let kind = match pattern {
+        PatternKind::Rectangular { .. } | PatternKind::Circular { .. } => None,
+        PatternKind::Path { .. } => Some("a Pattern on Path"),
+        PatternKind::Follow { .. } => Some("a pattern of components"),
+    };
+    let kind = kind.or(if !components.is_empty() || doc.is_component_pattern(f.id) {
+        Some("a pattern of components")
+    } else if !bodies.is_empty() {
+        Some("a pattern of bodies")
+    } else if !faces.is_empty() {
+        Some("a pattern of faces")
+    } else {
+        None
+    });
+    if let Some(kind) = kind {
+        return Err(refused(format!("`{name}` is {kind}: components can follow a Rectangular or Circular Pattern of features")));
+    }
+    let nested = |id: &FeatureId| doc.feature(id.0).filter(|g| matches!(g.kind, FeatureKind::Pattern { .. } | FeatureKind::Mirror { .. }));
+    if let Some(inner) = features.iter().find_map(nested) {
+        return Err(refused(format!("`{name}` copies `{}`, which makes copies itself: components can't follow such a pattern yet", inner.name)));
+    }
+    Ok(())
+}
+
+/// The feature `id` that opening `seat` is one of, if the design still has that opening.
+fn seat_source<'a>(doc: &'a Document, seat: &PatternMember) -> Result<&'a Feature> {
+    let src = doc
+        .feature(seat.1.0)
+        .ok_or_else(|| refused("the hole these components sit in is deleted: edit this pattern and pick a pattern to follow".into()))?;
+    if src.suppressed {
+        return Err(refused(format!("`{}`, the hole these components sit in, is suppressed: its pattern gives them no places", src.name)));
+    }
+    if let (FeatureKind::Hole { points, .. }, PatternMemberKey::Stable(PatternMemberIdentity::SketchPoint { sketch, point })) = (&src.kind, &seat.2) {
+        let drilled = points.as_ref().is_some_and(|p| p.sketch == *sketch && p.ids.contains(point));
+        // design-only: whether the sketch still has the point the hole is drilled at.
+        if !drilled || !doc.sketch(sketch.0).is_ok_and(|s| s.points.iter().any(|p| p.id == *point)) {
+            return Err(refused(format!(
+                "`{}` no longer has the hole these components sit in: edit this pattern and pick the pattern to follow again",
+                src.name
+            )));
+        }
+    }
+    Ok(src)
+}
+
+/// The pattern that gives the components of `f` their places, and the feature their hole is made
+/// by; `None` when `f` follows no pattern. An error says why it gives none now: deleted, suppressed
+/// or no longer before `f`.
+fn followed<'a>(doc: &'a Document, f: &Feature) -> Option<Result<(&'a Feature, &'a Feature)>> {
+    let FeatureKind::Pattern { pattern: PatternKind::Follow { pattern, seat, .. }, .. } = &f.kind else { return None };
+    Some(followed_by(doc, doc.feature_index(f.id), *pattern, seat))
+}
+
+fn followed_by<'a>(doc: &'a Document, at: Option<usize>, pattern: FeatureId, seat: &PatternMember) -> Result<(&'a Feature, &'a Feature)> {
+    let holes = doc.feature(pattern.0).ok_or_else(|| {
+        refused("the pattern these components follow is deleted: edit this pattern and pick another one, or delete it with its copies".into())
+    })?;
+    can_follow_pattern(doc, holes)?;
+    if holes.suppressed {
+        return Err(refused(format!(
+            "`{}`, the pattern these components follow, is suppressed: the copies are hidden until it is unsuppressed",
+            holes.name
+        )));
+    }
+    let from = doc.feature_index(holes.id);
+    if from.zip(at).is_some_and(|(from, at)| from >= at) || from.zip(doc.marker).is_some_and(|(from, marker)| from >= marker) {
+        return Err(refused(format!(
+            "`{}`, the pattern these components follow, comes later in the timeline: move this pattern after it",
+            holes.name
+        )));
+    }
+    let src = seat_source(doc, seat)?;
+    if !matches!(&holes.kind, FeatureKind::Pattern { features, .. } if features.contains(&seat.1)) {
+        return Err(refused(format!(
+            "`{}` no longer copies `{}`, the hole these components sit in: edit this pattern and pick the pattern to follow again",
+            holes.name, src.name
+        )));
+    }
+    Ok((holes, src))
+}
+
+impl Document {
+    /// Why the pattern the components of `f` follow gives them no places now. `None` when it does, and
+    /// for a feature that follows none.
+    pub fn followed_pattern_problem(&self, f: &Feature) -> Option<String> {
+        followed(self, f)?.err().map(|why| why.to_string())
+    }
+
+    /// The placements Pattern `f` copies from that wait for their hole (#39271): the pattern they follow
+    /// leaves out the hole they sit in, so they are not shown, and the other holes have copies.
+    pub(crate) fn waiting_pattern_seeds(&self, f: &Feature) -> Vec<u64> {
+        let FeatureKind::Pattern { pattern: PatternKind::Follow { waiting: Some(_), .. }, components, seeds, occurrences, .. } = &f.kind else {
+            return Vec::new();
+        };
+        (0..components.len())
+            .filter_map(|listing| self.pattern_seed_at(components, seeds, listing))
+            .map(|o| o.id)
+            // One of its own copies stands in for a placement that is gone.
+            .filter(|id| !occurrences.contains(id))
+            .collect()
+    }
+}
+
+/// The openings of source `src` made by opening `key` that pattern `holes` has now: each one's address
+/// and the transform that takes the original there, in the frame of the pattern's component.
+fn instances(
+    doc: &Document,
+    vals: &BTreeMap<String, Value>,
+    st: &ModelState,
+    holes: &Feature,
+    src: FeatureId,
+    key: &PatternMemberKey,
+) -> Result<Vec<(PatternAddress, Mat)>> {
+    let FeatureKind::Pattern { pattern, .. } = &holes.kind else { return Ok(Vec::new()) };
+    let slots = pattern_slots(vals, &own_copies(doc, vals, st, holes)?, Some(pattern), FeatureId::DANGLING, false)?;
+    let left_out: std::collections::BTreeSet<&PatternAddress> =
+        skipped_members(pattern).iter().filter(|m| m.1 == src && m.2 == *key).map(|m| &m.0).collect();
+    let copies = slots.iter().filter_map(|slot: &PatternSlot| Some((slot.address(0), slot.transform?)));
+    Ok(std::iter::once((original(), crate::IDENTITY)).chain(copies).filter(|(address, _)| !left_out.contains(address)).collect())
+}
+
+/// The frame of pattern `holes`' openings, in component `own`'s frame: that of its component, at
+/// `placement` (its first when empty), and what the Moves and body transfers after it did to the body.
+fn frame(doc: &Document, st: &ModelState, holes: &Feature, placement: &[u64], own: u64) -> Result<Mat> {
+    let FeatureKind::Pattern { pattern, .. } = &holes.kind else { return Ok(crate::IDENTITY) };
+    let from = doc.feature_index(holes.id).unwrap_or(0);
+    let until = doc.marker.unwrap_or(doc.features.len());
+    let bodies = copied_scope(doc, st, holes, 0);
+    let on = |name: &str| bodies.is_empty() || bodies.iter().any(|b| b == "*" || b == name);
+    let later = || doc.features.iter().take(until).skip(from.saturating_add(1)).filter(|g| !g.suppressed);
+    let mut carried: Option<(Mat, u64)> = None;
+    for step in later() {
+        if let FeatureKind::BodyTransfer { bodies: moved, to, transform, .. } = &step.kind
+            && moved.iter().any(|b| on(b.as_ref()))
+        {
+            carried = Some((carried.map_or(*transform, |(m, _)| crate::mat_mul(transform, &m)), *to));
+        }
+    }
+    let placed = |component: u64| -> Result<Option<Mat>> {
+        if placement.is_empty() || component != holes.component {
+            return Ok(component_in(doc, own, component));
+        }
+        let leads_there = doc.stored_path_placement(placement).is_some_and(|(c, _)| c == component);
+        let at = leads_there.then(|| frame_in_own(doc, own, placement)).flatten();
+        at.map(Some).ok_or_else(|| {
+            refused(format!(
+                "the placement of `{}` these components sit in is gone: edit this pattern and pick the pattern to follow again",
+                holes.name
+            ))
+        })
+    };
+    let (motion, component) = match carried {
+        Some((transform, to)) => {
+            if later().any(|g| st.moved.get(&g.id).is_some_and(|r| r.bodies.iter().any(|b| on(b)))) {
+                return Err(refused(format!(
+                    "the body of `{}` was moved after its pattern and also put into another component: components can't follow it there yet",
+                    holes.name
+                )));
+            }
+            (Some(transform), to)
+        }
+        // A pattern along or about model geometry is found where the Moves took that geometry.
+        None if fixed_pattern(pattern) => (motion_after(doc, st, holes, holes.component, from, None), holes.component),
+        None => (None, holes.component),
+    };
+    Ok(match (placed(component)?, motion) {
+        (Some(at), Some(motion)) => crate::mat_mul(&at, &motion),
+        (at, motion) => at.or(motion).unwrap_or(crate::IDENTITY),
+    })
+}
+
+/// `m` of the frame `at` as it acts in the frame `at` is in.
+fn out_of(m: &Mat, at: &Mat) -> Result<Mat> {
+    if *at == crate::IDENTITY {
+        return Ok(*m);
+    }
+    moved_in(m, &inverse(at)?)
+}
+
+fn inverse(m: &Mat) -> Result<Mat> {
+    crate::mat_inverse(m).ok_or_else(|| refused("a placement the copies are made through is singular".into()))
+}
+
+/// What a pattern of components that follows another places now.
+pub(super) struct Follow {
+    /// The kind the feature keeps: the holes that have a copy, in the order of the pattern followed, and
+    /// where the components' own hole is now.
+    pub(super) kind: PatternKind,
+    /// The copies' transforms from the placement copied, once `moved` has moved it, in the frame of the
+    /// feature's component.
+    pub(super) mats: Vec<Mat>,
+    /// How the hole the components sit in moved since the last rebuild, in the same frame.
+    pub(super) moved: Option<Mat>,
+}
+
+/// The places pattern kind `kind`, a [`PatternKind::Follow`] of component `own`, gives its components.
+pub(super) fn follow(doc: &Document, vals: &BTreeMap<String, Value>, st: &ModelState, own: u64, kind: &PatternKind) -> Result<Follow> {
+    let PatternKind::Follow { pattern, seat, placement, at, waiting, .. } = kind else {
+        return Err(refused("this pattern follows no other".into()));
+    };
+    let (holes, _) = followed_by(doc, None, *pattern, seat)?;
+    let here = instances(doc, vals, st, holes, seat.1, &seat.2)?;
+    let frame = frame(doc, st, holes, placement, own)?;
+    let same = |a: &Mat, b: &Mat| a.iter().flatten().zip(b.iter().flatten()).all(|(a, b)| (a - b).abs() < 1e-12);
+    let now = here.iter().find(|(address, _)| *address == seat.0).map(|(_, m)| *m);
+    // The hole as it was when the components were last placed in it, as it is now.
+    let sits = now.unwrap_or(*at);
+    let back = inverse(at)?;
+    // A placement not shown is moved by no joint: it goes with the pattern's frame until its hole is back.
+    let was = waiting.as_deref().copied().unwrap_or(frame);
+    let moved = (!same(&sits, at) || !same(&frame, &was))
+        .then(|| Ok::<_, DocError>(crate::mat_mul(&crate::mat_mul(&frame, &crate::mat_mul(&sits, &back)), &inverse(&was)?)))
+        .transpose()?;
+    let from_seat = inverse(&sits)?;
+    let mut holes_left = Vec::with_capacity(here.len());
+    let mut mats = Vec::with_capacity(here.len());
+    for (address, m) in here.into_iter().filter(|(address, _)| *address != seat.0) {
+        let step = if from_seat == crate::IDENTITY { m } else { crate::mat_mul(&m, &from_seat) };
+        mats.push(out_of(&step, &frame)?);
+        holes_left.push(address);
+    }
+    if mats.iter().chain(moved.as_ref()).any(|m| m.iter().flatten().any(|x| !x.is_finite())) {
+        return Err(refused("a placement of the pattern these components follow is not finite".into()));
+    }
+    Ok(Follow {
+        kind: PatternKind::Follow {
+            pattern: *pattern,
+            seat: seat.clone(),
+            placement: placement.clone(),
+            at: if moved.is_some() { sits } else { *at },
+            holes: holes_left,
+            waiting: now.is_none().then(|| Box::new(if moved.is_some() { frame } else { was })),
+        },
+        mats,
+        moved,
+    })
+}
+
+/// An opening of a followed pattern's source: which one it is, a point of it and its axis, in the frame
+/// of the pattern's component, where the pattern copies it from.
+struct Opening {
+    source: FeatureId,
+    key: PatternMemberKey,
+    at: Vec3,
+    axis: Vec3,
+}
+
+fn openings(doc: &Document, vals: &BTreeMap<String, Value>, st: &ModelState, holes: &Feature) -> Result<Vec<Opening>> {
+    let FeatureKind::Pattern { features, .. } = &holes.kind else { return Ok(Vec::new()) };
+    let own = holes.component;
+    let top = doc.feature_index(holes.id);
+    let mut out = Vec::new();
+    for src in features.iter().filter_map(|id| doc.feature(id.0)).filter(|g| !g.suppressed && !matches!(g.kind, FeatureKind::Sketch { .. })) {
+        let source = FeatureId(src.id);
+        let carry = carried_once(vals, st, src, moves_since(doc, st, src, own, top)).unwrap_or(crate::IDENTITY);
+        let mut add = |index: usize, key: Option<PatternMemberKey>, at: Vec3, axis: Vec3| {
+            let key = key.unwrap_or(PatternMemberKey::Index(index));
+            out.push(Opening { source, key, at: crate::apply_point(&carry, at), axis: crate::apply_vector(&carry, axis) });
+        };
+        if matches!(src.kind, FeatureKind::Hole { .. }) {
+            let keys = pattern_members::hole_keys(st, src);
+            let (spots, dir): (Vec<HoleSpot<'_>>, Vec3) = hole_spots_before_moves(doc, vals, st, src, own, top)?;
+            let axis = pattern_hole_direction(st, src, &crate::IDENTITY, &spots, dir, pattern_hole_side(st, src))?;
+            for (index, spot) in spots.iter().enumerate() {
+                add(index, keys.get(index).cloned().flatten(), spot.at, axis);
+            }
+        } else {
+            let frame = new_body_frame(doc, own, src).unwrap_or(crate::IDENTITY);
+            for (index, (key, ends)) in pattern_tool_positions(doc, vals, st, own, src, None, top)?.into_iter().enumerate() {
+                let [a, b] = ends.map(|p| crate::apply_point(&frame, p));
+                add(index, key, (a + b) * 0.5, b - a);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The middle of component `component`'s own bodies in its frame, by their exact bounds; its origin
+/// when it has none that can be measured.
+fn middle(doc: &Document, st: &ModelState, component: u64) -> Vec3 {
+    let mut bounds = solidcraft_geom::Aabb3::EMPTY;
+    for body in st.bodies.iter().filter(|b| !b.envelope && doc.model_body_component(b) == component) {
+        if let Ok(own) = body.body.exact_bounds() {
+            let at = doc.model_body_offset(body).copied().unwrap_or(crate::IDENTITY);
+            bounds = bounds.union(&own.image_bounds(|p| crate::apply_point(&at, p)));
+        }
+    }
+    if bounds.is_empty() || !bounds.center().is_finite() { Vec3::ZERO } else { bounds.center() }
+}
+
+/// The [`PatternKind::Follow`] that places `components`, copied from the placements `seeds` name
+/// ([`Document::pattern_seed_at`]), as pattern `id` places its holes: the components sit in the hole
+/// whose axis is nearest. `own`: the component the new pattern belongs to. Refused with the reason when
+/// the pattern can't be followed, or when the components sit in different holes.
+pub fn follow_pattern(doc: &Document, st: &ModelState, own: u64, id: FeatureId, components: &[u64], seeds: &[u64]) -> Result<PatternKind> {
+    let vals = doc.evaluation_values();
+    let holes = doc.feature(id.0).ok_or_else(|| DocError::Unknown(format!("pattern {id}")))?;
+    can_follow_pattern(doc, holes)?;
+    if holes.suppressed || doc.feature_index(holes.id).zip(doc.marker).is_some_and(|(at, marker)| at >= marker) {
+        return Err(refused(format!("`{}` is suppressed or rolled back: it has no holes to place components in", holes.name)));
+    }
+    let openings = openings(doc, &vals, st, holes)?;
+    let first = Vec::new();
+    let mut placements: Vec<Vec<u64>> = match holes.component {
+        0 => vec![first],
+        c => doc.component_placement_paths(c).filter(|paths| !paths.is_empty()).unwrap_or_else(|| vec![first]),
+    };
+    // The first placement stands for the component itself, and needs no path to be found again.
+    let front = doc.first_path(holes.component);
+    if let Some(path) = placements.iter_mut().find(|path| **path == front) {
+        path.clear();
+    }
+    let mut frames = Vec::with_capacity(placements.len());
+    for path in placements {
+        let at = frame(doc, st, holes, &path, own)?;
+        frames.push((path, at));
+    }
+    let mut places = Vec::new();
+    for (k, opening) in openings.iter().enumerate() {
+        for (address, m) in instances(doc, &vals, st, holes, opening.source, &opening.key)? {
+            if places.len().saturating_mul(frames.len()) >= MAX_OPENINGS {
+                return Err(refused(format!("`{}` has too many holes to follow", holes.name)));
+            }
+            places.push((k, address, m));
+        }
+    }
+    // How far each component's middle is from the axis of each hole, and from its point.
+    let near = |p: Vec3| {
+        let mut out = Vec::with_capacity(places.len().saturating_mul(frames.len()));
+        for (at, (_, frame)) in frames.iter().enumerate() {
+            for (k, (index, _, m)) in places.iter().enumerate() {
+                let Some(opening) = openings.get(*index) else { continue };
+                let m = crate::mat_mul(frame, m);
+                let spot = crate::apply_point(&m, opening.at);
+                let off = cad_geom::vec_geom::line_point_distance(spot, crate::apply_vector(&m, opening.axis), p);
+                out.push(((at, k), off, spot.distance(p)));
+            }
+        }
+        out
+    };
+    let mut seat: Option<(usize, usize)> = None;
+    for listing in 0..components.len() {
+        let Some(seed) = doc.pattern_seed_at(components, seeds, listing) else {
+            return Err(refused("a component to place in the holes has no placement".into()));
+        };
+        let at = component_in(doc, own, seed.parent).map_or(seed.transform, |m| crate::mat_mul(&m, &seed.transform));
+        let distances = near(crate::apply_point(&at, middle(doc, st, seed.component)));
+        let nearest = distances.iter().map(|(_, off, _)| *off).filter(|off| off.is_finite()).min_by(f64::total_cmp);
+        let Some(nearest) = nearest else {
+            return Err(refused(format!("`{}` has no hole that components can be placed in", holes.name)));
+        };
+        let on_axis = |off: f64| off <= nearest + SAME_AXIS;
+        match seat {
+            None => seat = distances.iter().filter(|(_, off, _)| on_axis(*off)).min_by(|a, b| a.2.total_cmp(&b.2)).map(|(place, ..)| *place),
+            Some(seat) if distances.iter().any(|(place, off, _)| *place == seat && on_axis(*off)) => {}
+            Some(_) => {
+                return Err(refused(
+                    "the components sit in different holes: pick the ones in one hole, and make a pattern of their own for the others".into(),
+                ));
+            }
+        }
+    }
+    let found = seat.and_then(|(at, k)| {
+        let (index, address, m) = places.get(k)?;
+        Some((frames.get(at)?.0.clone(), openings.get(*index)?, address.clone(), *m))
+    });
+    let Some((placement, opening, address, at)) = found else {
+        return Err(refused("pick the components to place in the holes".into()));
+    };
+    Ok(PatternKind::Follow {
+        pattern: id,
+        seat: Box::new(PatternMember(address, opening.source, opening.key.clone())),
+        placement,
+        at,
+        holes: Vec::new(),
+        waiting: None,
+    })
+}

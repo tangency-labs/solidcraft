@@ -2698,7 +2698,7 @@ fn transfer_into_copy(kind: &mut FeatureKind, components: &BTreeMap<u64, u64>, o
             *transform = solidcraft_doc::IDENTITY;
         }
     }
-    if let FeatureKind::Pattern { components: patterned, occurrences: copies, seeds, .. } = kind {
+    if let FeatureKind::Pattern { components: patterned, occurrences: copies, seeds, pattern, .. } = kind {
         for id in patterned.iter_mut() {
             *id = *components.get(id).ok_or_else(|| bad(CMD, "patterned component is outside the copied graph"))?;
         }
@@ -2707,6 +2707,13 @@ fn transfer_into_copy(kind: &mut FeatureKind, components: &BTreeMap<u64, u64>, o
         copies.clear();
         for seed in seeds.iter_mut() {
             *seed = *occurrences.get(seed).ok_or_else(|| bad(CMD, "a patterned placement is outside the copied graph"))?;
+        }
+        if let solidcraft_doc::PatternKind::Follow { placement, holes, .. } = pattern {
+            holes.clear();
+            // The holes come along with the placement they are in, or stay where they are.
+            for id in placement.iter_mut() {
+                *id = occurrences.get(id).copied().unwrap_or(*id);
+            }
         }
     }
     Ok(())

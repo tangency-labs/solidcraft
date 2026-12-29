@@ -150,6 +150,8 @@ fn level(vals: &BTreeMap<String, Value>, owner: FeatureId, pattern: Option<&Patt
             };
             rows.saturating_mul(columns)
         }
+        // It copies components, whose placements are not numbered.
+        PatternKind::Follow { .. } => 1,
     };
     Ok(CopyLevel(owner, places.saturating_sub(1), columns))
 }

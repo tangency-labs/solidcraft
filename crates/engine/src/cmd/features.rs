@@ -27,7 +27,7 @@ use crate::schema::features::{
     NoticeAction, OffsetPlaneParams, PipeParams, PlaneAtAngleParams, PressPullParams, PressPullResult, RevolveParams, ScaleParams, ShellParams,
     SphereParams, TorusParams, WedgeParams,
 };
-use crate::schema::features::{PatternCircularParams, PatternPathParams, PatternRectangularParams, PatternResult};
+use crate::schema::features::{PatternCircularParams, PatternFollowParams, PatternPathParams, PatternRectangularParams, PatternResult};
 use crate::schema::features::{ThreadFeatureResult, ThreadParams};
 use crate::schema::hole::HoleParams;
 use crate::schema::inspect::ModelThread;
@@ -59,6 +59,7 @@ const SPLIT_FACE_CONTRACT: TypedContract<SplitFaceParams> = TypedContract::new()
 const SPLIT_BODY_CONTRACT: TypedContract<SplitBodyParams> = TypedContract::new();
 const PATTERN_CIRCULAR_CONTRACT: TypedContract<PatternCircularParams> = TypedContract::new();
 const PATTERN_RECTANGULAR_CONTRACT: TypedContract<PatternRectangularParams> = TypedContract::new();
+const PATTERN_FOLLOW_CONTRACT: TypedContract<PatternFollowParams> = TypedContract::new();
 const PATTERN_PATH_CONTRACT: TypedContract<PatternPathParams> = TypedContract::new();
 const PRESS_PULL_CONTRACT: TypedContract<PressPullParams> = TypedContract::new();
 const MOVE_CONTRACT: TypedContract<MoveParams> = TypedContract::new();
@@ -351,6 +352,16 @@ pub static COMMANDS: &[CommandSpec] = &[
             "reversed?: bool (Flip; selects the extra side for even centered counts); ",
             "join?: bool (join the bodies copied from and their copies where they touch or overlap; copies that touch nothing stay bodies of their own; default false); ",
             "skip?: [instance numbers] omits whole placements; skip_members?: [[instance, feature name or ID, zero-based member]] omits individual openings (features and bodies only; 1 is the original and always stays, 2 is the first copy). Saved placement steps and stable member identities can be sent back unchanged",
+            feature_common_doc!(),
+        )),
+    CommandSpec::new("solid.pattern.follow", "Component Pattern", crate::checked!("solid.pattern.follow", pattern_follow)).begins_edit()
+        .icon("pattern_rect")
+        .contract(&PATTERN_FOLLOW_CONTRACT)
+        .output(output_schema_for::<PatternResult>)
+        .params(concat!(
+            "components: [names] | occurrences: [occurrence paths] (the parts in one hole: a screw, its washer); ",
+            "pattern: name or id of the Rectangular or Circular Pattern of features that made the holes, in this design; ",
+            "every hole that pattern makes gets a copy, wherever the first one sits: count, spacing, direction and left out copies are that pattern's, now and after it changes",
             feature_common_doc!(),
         )),
     CommandSpec::new("solid.pattern.path", "Pattern on Path", crate::checked!("solid.pattern.path", pattern_path)).begins_edit()
@@ -6811,12 +6822,14 @@ fn finish_pattern(
             solidcraft_doc::PatternKind::Rectangular { skip_members, .. }
             | solidcraft_doc::PatternKind::Circular { skip_members, .. }
             | solidcraft_doc::PatternKind::Path { skip_members, .. } => !skip_members.is_empty(),
+            solidcraft_doc::PatternKind::Follow { .. } => false,
         };
         if is_comp_pattern && (!pattern.skips().is_empty() || skips_members) {
             let command = match &pattern {
                 solidcraft_doc::PatternKind::Rectangular { .. } => RECTANGULAR_PATTERN,
                 solidcraft_doc::PatternKind::Circular { .. } => CIRCULAR_PATTERN,
                 solidcraft_doc::PatternKind::Path { .. } => PATH_PATTERN,
+                solidcraft_doc::PatternKind::Follow { .. } => FOLLOW_PATTERN,
             };
             return Err(bad(command, "skipping instances is available for features and bodies"));
         }
@@ -6899,22 +6912,7 @@ fn finish_pattern(
             return Err(solidcraft_doc::DocError::Invalid("too many occurrences".into()).into());
         }
         let (mut components, seeds) = picked.unwrap_or_default();
-        for c in &comps {
-            // resolve_component (main): ambiguous names error; keep managed Pattern path (#12116).
-            let id = s
-                .doc
-                .resolve_component(c)
-                .map_err(|error| bad(cmd, error.to_string()))?
-                .filter(|id| *id != 0)
-                .ok_or_else(|| bad(cmd, format!("no component `{c}`")))?;
-            if s.doc.occurrence_of(id).is_none() {
-                return Err(bad(cmd, format!("component `{c}` has no occurrence")));
-            }
-            if let Some(why) = super::component_link::kept_occurrence_refusal(s, id) {
-                return Err(bad(cmd, why));
-            }
-            components.push(id);
-        }
+        components.extend(named_components(s, &comps, cmd)?);
         // Keep the count/spacing expressions as a Pattern feature so a parameter change rebuilds
         // the placements (#12116). Session::refresh reconciles the occurrences afterwards.
         let mut reply = add_feature(
@@ -6973,6 +6971,115 @@ fn finish_pattern(
             serde_json::to_value(apart.into_iter().map(|a| a.said).collect::<Vec<_>>()).map_err(|e| EngineError::Other(e.to_string()))?;
     }
     Ok(reply)
+}
+
+/// The components `names` name for a pattern to place again, each placed and this design's to place.
+fn named_components(s: &Session, names: &[String], cmd: &str) -> Result<Vec<u64>> {
+    names
+        .iter()
+        .map(|c| {
+            // resolve_component (main): ambiguous names error; keep managed Pattern path (#12116).
+            let id = s
+                .doc
+                .resolve_component(c)
+                .map_err(|error| bad(cmd, error.to_string()))?
+                .filter(|id| *id != 0)
+                .ok_or_else(|| bad(cmd, format!("no component `{c}`")))?;
+            if s.doc.occurrence_of(id).is_none() {
+                return Err(bad(cmd, format!("component `{c}` has no occurrence")));
+            }
+            match super::component_link::kept_occurrence_refusal(s, id) {
+                Some(why) => Err(bad(cmd, why)),
+                None => Ok(id),
+            }
+        })
+        .collect()
+}
+
+/// A Pattern of components that takes its places from the pattern that made the holes they sit in
+/// (#39271). Nothing of that pattern is copied: [`solidcraft_doc::reconcile_component_patterns`] reads it
+/// at every rebuild.
+fn pattern_follow(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = FOLLOW_PATTERN;
+    let comps = string_list(cmd, p, "components")?;
+    let paths = pattern_occurrences(p, cmd)?;
+    let (components, seeds) = match (comps.is_empty(), paths.is_empty()) {
+        (true, true) => return Err(bad(cmd, "pick the parts to place in the holes: `components` by name, or `occurrences` by their paths")),
+        (false, false) => {
+            return Err(bad(
+                cmd,
+                "give `components` (each copied from its first placement) or `occurrences` (the placements picked by their paths), not both",
+            ));
+        }
+        (false, true) => (named_components(s, &comps, cmd)?, Vec::new()),
+        (true, false) => {
+            if let Some(why) = paths.iter().filter_map(|path| path.last()).find_map(|last| super::component_link::kept_occurrence_refusal(s, *last)) {
+                return Err(bad(cmd, why));
+            }
+            shown_as_placed(s, paths.iter().map(|path| (format!("{path:?}"), path.as_slice())), cmd)?;
+            root_placements(&s.doc, &paths).ok_or_else(|| {
+                bad(cmd, "pick placements that are all in one component (at the root, or inside a subassembly's first placement), none a copy another pattern places")
+            })?
+        }
+    };
+    let holes = solidcraft_doc::FeatureId(followed_pattern(s, p.get("pattern"), cmd)?);
+    let previous = s.redefining.and_then(|id| s.doc.feature(id)).map(|feature| &feature.kind);
+    let kept = previous.and_then(|kind| match kind {
+        // An edit that keeps the parts and the pattern keeps the hole they sit in, which that pattern may leave
+        // out for now.
+        FeatureKind::Pattern {
+            pattern: pattern @ solidcraft_doc::PatternKind::Follow { pattern: was, .. },
+            components: before,
+            seeds: named,
+            ..
+        } if *was == holes && *before == components && (comps.is_empty() && *named == seeds || paths.is_empty()) => Some(pattern.clone()),
+        _ => None,
+    });
+    let blend_copies_together = previous.is_none_or(|k| matches!(k, FeatureKind::Pattern { blend_copies_together: true, .. }));
+    let pattern = match kept {
+        Some(pattern) => pattern,
+        None => solidcraft_doc::follow_pattern(&s.doc, &s.model.state(), s.active_component, holes, &components, &seeds)
+            .map_err(|e| bad(cmd, e.to_string()))?,
+    };
+    let mats = solidcraft_doc::pattern_matrices(&s.doc, &s.model.state(), &pattern).map_err(|e| bad(cmd, e.to_string()))?;
+    if previous.is_none() && s.doc.occurrences.len().saturating_add(components.len().saturating_mul(mats.len())) > solidcraft_doc::MAX_OCCURRENCES {
+        return Err(solidcraft_doc::DocError::Invalid("too many occurrences".into()).into());
+    }
+    let mut reply = add_feature(
+        s,
+        p,
+        FeatureKind::Pattern {
+            faces: Vec::new(),
+            faces_body: None,
+            body_name_template: None,
+            body_name_start: None,
+            features: Vec::new(),
+            pattern,
+            bodies: Vec::new(),
+            placements: Vec::new(),
+            components,
+            occurrences: Vec::new(),
+            seeds,
+            join: false,
+            blend_copies_together,
+        },
+    )?;
+    placed_occurrences(s, &mut reply);
+    Ok(reply)
+}
+
+/// The feature `pattern` (a name or id) names, for components to follow. One this design does not have is
+/// looked for in its linked designs only to say why it can't be followed.
+fn followed_pattern(s: &Session, pattern: Option<&Value>, cmd: &str) -> Result<u64> {
+    let given = pattern.filter(|v| v.is_number() || v.as_str().is_some_and(|name| !name.trim().is_empty()));
+    let given = given.ok_or_else(|| bad(cmd, "`pattern` must be the name or id of the Rectangular or Circular Pattern that made the holes"))?;
+    super::edit::feature_id(s, Some(given), cmd).map_err(|e| match (e, s.doc.links.is_empty()) {
+        (EngineError::BadParams { cmd, msg }, false) => {
+            let msg = format!("{msg}. A pattern inside a linked part can't be followed: only a pattern made in this design");
+            EngineError::BadParams { cmd, msg }
+        }
+        (e, _) => e,
+    })
 }
 
 /// Why a pattern of picked placements made free copies instead of a pattern feature.
@@ -7265,6 +7372,7 @@ fn pattern_rect(s: &mut Session, p: &Value) -> Result<Value> {
 
 const RECTANGULAR_PATTERN: &str = "solid.pattern.rectangular";
 const CIRCULAR_PATTERN: &str = "solid.pattern.circular";
+const FOLLOW_PATTERN: &str = "solid.pattern.follow";
 const PATH_PATTERN: &str = "solid.pattern.path";
 
 type PatternInput = (Vec<solidcraft_doc::FeatureId>, solidcraft_doc::PatternKind, ResolvedBodies);
@@ -7289,6 +7397,7 @@ pub(super) fn normalize_pattern_exclusions(
             PatternKind::Rectangular { skip, skip_members, .. }
             | PatternKind::Circular { skip, skip_members, .. }
             | PatternKind::Path { skip, skip_members, .. } => (skip, skip_members),
+            PatternKind::Follow { .. } => (&[], &[]),
         }
     }
     let FeatureKind::Pattern { pattern, .. } = kind else { return Ok(()) };
@@ -7419,6 +7528,8 @@ pub(super) fn normalize_pattern_exclusions(
             *skip = groups;
             *skip_members = kept_members;
         }
+        // The pattern it follows leaves copies out.
+        PatternKind::Follow { .. } => {}
     }
     Ok(())
 }

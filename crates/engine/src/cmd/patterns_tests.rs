@@ -18214,3 +18214,263 @@ fn a_mirror_over_a_skipped_instance_saved_by_0_69_0_is_built() {
     assert_eq!(centres(&mut s).len(), 6);
     assert!(rel(volume(&mut s), 6000.0) < 1e-9, "rebuilt: {}", volume(&mut s));
 }
+
+/// The plate of #39271: a 200 × 60 × 10 mm grounded part with `count` through holes of 6.6 mm in a row
+/// along x, from (10, 30), 30 mm apart, by the pattern "Hole row". The top level is active.
+fn plate_with_a_hole_row(count: &str) -> Session {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Plate", "grounded": true}));
+    run(&mut s, "parameters.add", json!({"name": "holes", "expression": count, "unit": ""}));
+    run(&mut s, "parameters.add", json!({"name": "pitch", "expression": "30", "unit": "mm"}));
+    run(&mut s, "solid.box", json!({"length": 200, "width": 60, "height": 10, "corner": [0, 0, 0], "body_name": "Plate"}));
+    run(
+        &mut s,
+        "solid.hole",
+        json!({"position": [10, 30, 10], "diameter": 6.6, "extent": "through_all", "direction": [0, 0, -1], "body": "Plate", "name": "Clearance"}),
+    );
+    run(
+        &mut s,
+        "solid.pattern.rectangular",
+        json!({"features": ["Clearance"], "dir1": [1, 0, 0], "count1": "holes", "spacing1": "pitch", "name": "Hole row"}),
+    );
+    at_top(&mut s);
+    s
+}
+
+/// A screw put in the hole at `x` of [`plate_with_a_hole_row`] by a pick on its rim; its component.
+fn screw_in_hole(s: &mut Session, x: f64) -> u64 {
+    let made = run(s, "parts.insert", json!({"family": "socket_head_cap_screw", "size": "M6", "length": 20, "point": [x + 3.3, 30, 10]}));
+    made["component"].as_u64().unwrap_or_else(|| panic!("a screw: {made}"))
+}
+
+/// Where the shown placements of `component` stand, along x in their order, to 1e-6 mm.
+fn stands_at(s: &Session, component: u64) -> Vec<f64> {
+    let hidden = s.doc.inactive_pattern_occurrences();
+    let shown = s.doc.occurrences.iter().filter(|o| o.component == component && !hidden.contains(&o.id));
+    let mut xs: Vec<f64> = shown.map(|o| (o.transform[0][3] * 1e6).round() / 1e6).collect();
+    xs.sort_by(f64::total_cmp);
+    xs
+}
+
+/// How many screws the bill of materials counts.
+fn screws_in_bom(s: &mut Session) -> u64 {
+    let bom = run(s, "assembly.bom", json!({}));
+    let rows = bom["rows"].as_array().expect("rows");
+    rows.iter().filter(|r| r.to_string().contains("M6")).filter_map(|r| r["quantity"].as_u64()).sum()
+}
+
+/// No joint is in error, and no screw cuts the plate.
+fn assert_fits(s: &mut Session, label: &str) {
+    let joints = run(s, "joint.list", json!({}));
+    assert!(!joints["joints"].to_string().contains("\"error\""), "{label}: {joints}");
+    let solved = run(s, "joint.solve", json!({}));
+    assert!(solved["conflicts"] == json!([]) && solved["errors"] == json!([]), "{label}: {solved}");
+    let clash = run(s, "inspect.interference", json!({}));
+    assert_eq!(clash["count"], 0, "{label}: {clash}");
+}
+
+fn skip_holes(s: &mut Session, skip: Value) -> Value {
+    let params = json!({"features": ["Clearance"], "dir1": [1, 0, 0], "count1": "holes", "spacing1": "pitch", "skip": skip});
+    run(s, "timeline.redefine", json!({"feature": "Hole row", "command": "solid.pattern.rectangular", "params": params}))
+}
+
+/// #39271: one screw put in a hole of a row, and the pattern of the holes gives every other hole
+/// one. More holes, fewer, a smaller spacing, a hole left out and put back: a screw in each hole that is
+/// there, none beside. The ones that stay are the same occurrences, and Undo is one step.
+#[test]
+fn screws_follow_the_pattern_of_their_holes() {
+    let mut s = plate_with_a_hole_row("4");
+    let screw = screw_in_hole(&mut s, 10.0);
+    let made = run(&mut s, "solid.pattern.follow", json!({"components": [screw.to_string()], "pattern": "Hole row"}));
+    let copies: Vec<u64> = made["occurrences"].as_array().expect("copies").iter().filter_map(Value::as_u64).collect();
+    assert_eq!(copies.len(), 3, "{made}");
+    assert_eq!(stands_at(&s, screw), [10.0, 40.0, 70.0, 100.0]);
+    assert_eq!(screws_in_bom(&mut s), 4);
+    assert_fits(&mut s, "four holes");
+
+    let undo = s.undo.len();
+    run(&mut s, "parameters.change", json!({"name": "holes", "expression": "6"}));
+    assert_eq!(s.undo.len(), undo + 1, "one step");
+    assert_eq!(stands_at(&s, screw), [10.0, 40.0, 70.0, 100.0, 130.0, 160.0]);
+    assert_eq!(screws_in_bom(&mut s), 6);
+    assert_fits(&mut s, "six holes");
+    assert!(copies.iter().all(|id| s.doc.occurrences.iter().any(|o| o.id == *id)), "the screws that stay are the same");
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(stands_at(&s, screw), [10.0, 40.0, 70.0, 100.0], "undone in one step");
+    run(&mut s, "edit.redo", json!({}));
+
+    run(&mut s, "parameters.change", json!({"name": "pitch", "expression": "25"}));
+    assert_eq!(stands_at(&s, screw), [10.0, 35.0, 60.0, 85.0, 110.0, 135.0]);
+    assert_fits(&mut s, "25 mm apart");
+
+    run(&mut s, "parameters.change", json!({"name": "holes", "expression": "3"}));
+    assert_eq!(stands_at(&s, screw), [10.0, 35.0, 60.0]);
+    assert_eq!(screws_in_bom(&mut s), 3);
+    assert_fits(&mut s, "three holes");
+
+    // The second hole left out: its screw goes, and the third hole keeps its own.
+    let third = |s: &Session| s.doc.occurrences.iter().find(|o| (o.transform[0][3] - 60.0).abs() < 1e-6).map(|o| o.id);
+    let kept = third(&s);
+    skip_holes(&mut s, json!([2]));
+    assert_eq!(stands_at(&s, screw), [10.0, 60.0]);
+    assert_eq!(third(&s), kept, "the screw of the third hole is the same one");
+    assert_fits(&mut s, "the second hole left out");
+    skip_holes(&mut s, json!([]));
+    assert_eq!(stands_at(&s, screw), [10.0, 35.0, 60.0]);
+    assert_eq!(third(&s), kept);
+    assert_fits(&mut s, "the second hole back");
+
+    // Saved and opened again, it still follows.
+    let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    assert_eq!(stands_at(&reopened, screw), [10.0, 35.0, 60.0]);
+    run(&mut reopened, "parameters.change", json!({"name": "holes", "expression": "5"}));
+    assert_eq!(stands_at(&reopened, screw), [10.0, 35.0, 60.0, 85.0, 110.0]);
+    assert_fits(&mut reopened, "reopened");
+}
+
+/// #39271: the first screw may sit in any hole of the row. When its own hole goes, every other hole
+/// keeps its screw and none stands in the air; back with its hole, it is the same screw in its place.
+#[test]
+fn a_screw_in_any_hole_of_the_row_is_followed_and_waits_for_its_hole() {
+    let mut s = plate_with_a_hole_row("4");
+    let screw = screw_in_hole(&mut s, 100.0);
+    let first = s.doc.occurrence_of(screw).expect("placed").id;
+    run(&mut s, "solid.pattern.follow", json!({"components": [screw.to_string()], "pattern": "Hole row"}));
+    assert_eq!(stands_at(&s, screw), [10.0, 40.0, 70.0, 100.0]);
+    assert_fits(&mut s, "in the last hole");
+
+    run(&mut s, "parameters.change", json!({"name": "pitch", "expression": "25"}));
+    assert_eq!(stands_at(&s, screw), [10.0, 35.0, 60.0, 85.0], "the picked screw moves with its hole");
+    assert_fits(&mut s, "25 mm apart");
+
+    run(&mut s, "parameters.change", json!({"name": "holes", "expression": "3"}));
+    assert_eq!(stands_at(&s, screw), [10.0, 35.0, 60.0]);
+    assert_eq!(screws_in_bom(&mut s), 3);
+    assert_fits(&mut s, "its hole gone");
+    let mut s = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    assert_eq!(stands_at(&s, screw), [10.0, 35.0, 60.0], "reopened without its hole");
+    run(&mut s, "parameters.change", json!({"name": "pitch", "expression": "20"}));
+    run(&mut s, "parameters.change", json!({"name": "holes", "expression": "5"}));
+    assert_eq!(stands_at(&s, screw), [10.0, 30.0, 50.0, 70.0, 90.0]);
+    let back = s.doc.occurrences.iter().find(|o| o.id == first).expect("the same screw");
+    assert!((back.transform[0][3] - 70.0).abs() < 1e-6, "in the fourth hole: {:?}", back.transform);
+    assert_fits(&mut s, "its hole back");
+}
+
+/// #39271: with the pattern of the holes suppressed or deleted, the pattern of the screws says so and
+/// its copies are hidden; unsuppressed, they are back as they were.
+#[test]
+fn screws_whose_hole_pattern_is_suppressed_or_deleted_say_why() {
+    let mut s = plate_with_a_hole_row("4");
+    let screw = screw_in_hole(&mut s, 10.0);
+    let made = run(&mut s, "solid.pattern.follow", json!({"components": [screw.to_string()], "pattern": "Hole row"}));
+    let id = made["feature"].as_u64().expect("a feature");
+    let ids = |s: &Session| s.doc.occurrences.iter().map(|o| o.id).collect::<Vec<_>>();
+    let before = ids(&s);
+    let error = |s: &Session| s.model.result(id).and_then(|r| r.error.clone()).map(|e| e.to_string()).unwrap_or_default();
+    assert_eq!(error(&s), "");
+
+    run(&mut s, "timeline.suppress", json!({"feature": "Hole row", "suppressed": true}));
+    assert!(error(&s).contains("Hole row") && error(&s).contains("suppressed"), "{}", error(&s));
+    assert_eq!(stands_at(&s, screw), [10.0]);
+    assert_eq!(screws_in_bom(&mut s), 1);
+    run(&mut s, "timeline.suppress", json!({"feature": "Hole row", "suppressed": false}));
+    assert_eq!((error(&s), ids(&s)), (String::new(), before));
+    assert_eq!(stands_at(&s, screw), [10.0, 40.0, 70.0, 100.0]);
+
+    let holes = s.doc.features.iter().find(|f| f.name == "Hole row").expect("the row").id;
+    run(&mut s, "timeline.delete", json!({"feature": holes, "force": true}));
+    if s.doc.feature(id).is_some() {
+        assert!(error(&s).contains("deleted"), "{}", error(&s));
+    }
+    assert_eq!(stands_at(&s, screw), [10.0]);
+}
+
+/// #39271: a joint put on a copy that goes with its hole is named in the reply that removes it.
+#[test]
+fn a_joint_on_a_screw_that_goes_with_its_hole_is_reported() {
+    let mut s = plate_with_a_hole_row("4");
+    let screw = screw_in_hole(&mut s, 10.0);
+    let made = run(&mut s, "solid.pattern.follow", json!({"components": [screw.to_string()], "pattern": "Hole row"}));
+    let last = made["occurrences"][2].as_u64().expect("the last copy");
+    placed_box_component(&mut s, "Tag");
+    let tag = s.doc.components.iter().find(|c| c.name == "Tag").and_then(|c| s.doc.occurrence_of(c.id)).expect("placed").id;
+    run(&mut s, "joint.as_built", json!({"a": last, "b": tag, "type": "rigid", "name": "Tag to screw"}));
+    let more = run(&mut s, "parameters.change", json!({"name": "holes", "expression": "6"}));
+    assert!(!more.to_string().contains("Tag to screw"), "{more}");
+    let fewer = run(&mut s, "parameters.change", json!({"name": "holes", "expression": "3"}));
+    assert!(fewer["warnings"].to_string().contains("Tag to screw"), "{fewer}");
+    assert!(!s.doc.assembly.joints.iter().any(|j| j.name == "Tag to screw"));
+    let again = run(&mut s, "parameters.change", json!({"name": "holes", "expression": "4"}));
+    assert!(!again.to_string().contains("Tag to screw"), "said once: {again}");
+
+    // The same when the hole pattern is edited to leave the hole out.
+    let last = s.doc.occurrences.iter().find(|o| (o.transform[0][3] - 100.0).abs() < 1e-6).expect("the fourth screw").id;
+    run(&mut s, "joint.as_built", json!({"a": last, "b": tag, "type": "rigid", "name": "Tag again"}));
+    let left_out = skip_holes(&mut s, json!([4]));
+    assert!(left_out["warnings"].to_string().contains("Tag again"), "{left_out}");
+}
+
+/// #39271: a ring of holes gives its screws their places, and washers placed with the screw.
+#[test]
+fn screws_and_washers_follow_a_ring_of_holes() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Flange", "grounded": true}));
+    run(&mut s, "parameters.add", json!({"name": "n", "expression": "6", "unit": ""}));
+    run(&mut s, "solid.cylinder", json!({"radius": 60, "height": 10, "body_name": "Flange"}));
+    run(
+        &mut s,
+        "solid.hole",
+        json!({"position": [45, 0, 10], "diameter": 6.6, "extent": "through_all", "direction": [0, 0, -1], "body": "Flange", "name": "Clearance"}),
+    );
+    run(&mut s, "solid.pattern.circular", json!({"features": ["Clearance"], "axis": "Z", "count": "n", "name": "Hole ring"}));
+    at_top(&mut s);
+    for (name, side, z) in [("Pin", 4, 5), ("Lid", 8, 12)] {
+        run(&mut s, "component.create", json!({"name": name}));
+        run(&mut s, "solid.box", json!({"length": side, "width": side, "height": 4, "center": [45, 0, z]}));
+        at_top(&mut s);
+    }
+    run(&mut s, "solid.pattern.follow", json!({"components": ["Pin", "Lid"], "pattern": "Hole ring"}));
+    for count in [6_usize, 4, 9] {
+        run(&mut s, "parameters.change", json!({"name": "n", "expression": count.to_string()}));
+        for name in ["Pin", "Lid"] {
+            assert_eq!(placements_of(&s, name), count, "{name}");
+        }
+        let id = s.doc.components.iter().find(|c| c.name == "Pin").expect("pins").id;
+        for (k, o) in s.doc.occurrences.iter().filter(|o| o.component == id).enumerate() {
+            let at = solidcraft_doc::apply_point(&o.transform, cad_values::Vec3::new(45.0, 0.0, 5.0));
+            let turn = 2.0 * PI * k as f64 / count as f64;
+            let want = cad_values::Vec3::new(45.0 * turn.det_cos(), 45.0 * turn.det_sin(), 5.0);
+            assert!(at.dist(want) < 1e-9, "{count} holes, pin {k}: {at:?}, want {want:?}");
+        }
+    }
+}
+
+/// #39271: what can't be followed is refused with the reason, and nothing is made.
+#[test]
+fn components_refuse_to_follow_what_gives_no_holes() {
+    let mut s = plate_with_a_hole_row("4");
+    let screw = screw_in_hole(&mut s, 10.0).to_string();
+    let other = {
+        placed_box_component(&mut s, "Tag");
+        run(&mut s, "solid.pattern.rectangular", json!({"components": ["Tag"], "dir1": [0, 0, 1], "count1": 2, "spacing1": 50, "name": "Tags"}));
+        "Tags"
+    };
+    let (features, placed) = (s.doc.features.len(), s.doc.occurrences.len());
+    for (params, why) in [
+        (json!({"components": [screw], "pattern": "Clearance"}), "not a pattern"),
+        (json!({"components": [screw], "pattern": other}), "a pattern of components"),
+        (json!({"components": [screw], "pattern": "No such"}), "No such"),
+        (json!({"components": [screw], "pattern": " "}), "pattern"),
+        (json!({"components": [screw]}), "pattern"),
+        (json!({"pattern": "Hole row"}), "components"),
+        (json!({"components": ["No such"], "pattern": "Hole row"}), "No such"),
+        (json!({"components": [screw], "occurrences": [[1]], "pattern": "Hole row"}), "not both"),
+        (json!({"occurrences": [[u64::MAX]], "pattern": "Hole row"}), ""),
+        (json!({"components": [screw], "pattern": 1e300}), ""),
+    ] {
+        let e = s.execute("solid.pattern.follow", &params).expect_err(&params.to_string()).to_string();
+        assert!(e.contains(why), "{params}: {e}");
+        assert_eq!((s.doc.features.len(), s.doc.occurrences.len()), (features, placed), "{params}");
+    }
+}

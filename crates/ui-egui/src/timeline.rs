@@ -576,7 +576,10 @@ pub(crate) fn icon_of(k: &FeatureKind) -> &'static str {
         FeatureKind::Wedge { .. } => "wedge",
         FeatureKind::Combine { .. } => "combine",
         FeatureKind::FingerJoint { .. } => "finger_joint",
-        FeatureKind::Pattern { pattern: solidcraft_engine::doc::PatternKind::Rectangular { .. }, .. } => "pattern_rect",
+        FeatureKind::Pattern {
+            pattern: solidcraft_engine::doc::PatternKind::Rectangular { .. } | solidcraft_engine::doc::PatternKind::Follow { .. },
+            ..
+        } => "pattern_rect",
         FeatureKind::Pattern { pattern: solidcraft_engine::doc::PatternKind::Path { .. }, .. } => "pattern_path",
         FeatureKind::Pattern { .. } => "pattern_circ",
         FeatureKind::Mirror { .. } => "mirror",

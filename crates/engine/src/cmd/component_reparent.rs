@@ -356,7 +356,7 @@ pub(super) fn reparent(s: &mut Session, p: &Value) -> Result<Value> {
                 for path in placements {
                     rebase(path);
                 }
-                let skip_members = match pattern {
+                let skip_members: &mut [solidcraft_doc::PatternMember] = match pattern {
                     solidcraft_doc::PatternKind::Rectangular { reference1, reference2, skip_members, .. } => {
                         for end in [reference1, reference2].into_iter().flatten() {
                             nested_too_deep |= !geo_paths(&mut end.target, &mut rebase, 0);
@@ -370,6 +370,10 @@ pub(super) fn reparent(s: &mut Session, p: &Value) -> Result<Value> {
                         skip_members
                     }
                     solidcraft_doc::PatternKind::Path { skip_members, .. } => skip_members,
+                    solidcraft_doc::PatternKind::Follow { placement, .. } => {
+                        rebase(placement);
+                        &mut []
+                    }
                 };
                 for member in skip_members {
                     if let solidcraft_doc::PatternMemberKey::Stable(solidcraft_doc::PatternMemberIdentity::Body { path, .. }) = &mut member.2 {

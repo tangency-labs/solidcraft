@@ -1,0 +1,66 @@
+{
+  "en": {
+    "cmd.solid_pattern_follow": "Component Pattern",
+    "ui.heading_follow_pattern": "COMPONENT PATTERN",
+    "ui.pattern_follow_input": "Hole Pattern",
+    "ui.pattern_follow_input_tip": "Click the pattern that made the holes in the History, or the wall of one of its holes",
+    "ui.pattern_follow_note": "Put the parts in one hole, then pick the pattern that made the holes. Every hole gets a copy; count, spacing and left out copies are that pattern's, also when it changes later.",
+    "ui.pattern_type_follow": "Follow Pattern"
+  },
+  "de": {
+    "cmd.solid_pattern_follow": "Komponentenmuster",
+    "ui.heading_follow_pattern": "KOMPONENTENMUSTER",
+    "ui.pattern_follow_input": "Bohrungsmuster",
+    "ui.pattern_follow_input_tip": "Klicken Sie im Verlauf auf das Muster, das die Bohrungen erzeugt hat, oder auf die Wand einer seiner Bohrungen",
+    "ui.pattern_follow_note": "Setzen Sie die Teile in eine Bohrung und wählen Sie dann das Muster, das die Bohrungen erzeugt hat. Jede Bohrung erhält eine Kopie. Anzahl, Abstand und ausgelassene Kopien sind die dieses Musters, auch wenn es sich später ändert.",
+    "ui.pattern_type_follow": "Muster folgen"
+  },
+  "ko": {
+    "cmd.solid_pattern_follow": "구성 요소 패턴",
+    "ui.heading_follow_pattern": "구성 요소 패턴",
+    "ui.pattern_follow_input": "구멍 패턴",
+    "ui.pattern_follow_input_tip": "타임라인에서 구멍을 만든 패턴을 클릭하거나 그 구멍 중 하나의 벽을 클릭하세요",
+    "ui.pattern_follow_note": "부품을 한 구멍에 놓은 다음 구멍을 만든 패턴을 선택하세요. 모든 구멍에 복사본이 배치됩니다. 개수, 간격, 제외한 복사본은 그 패턴의 것이며 나중에 바뀌어도 따릅니다.",
+    "ui.pattern_type_follow": "패턴 따르기"
+  },
+  "ar": {
+    "cmd.solid_pattern_follow": "نمط مكوّنات",
+    "ui.heading_follow_pattern": "نمط مكوّنات",
+    "ui.pattern_follow_input": "نمط الثقوب",
+    "ui.pattern_follow_input_tip": "انقر في الخط الزمني على النمط الذي أنشأ الثقوب، أو على جدار أحد ثقوبه",
+    "ui.pattern_follow_note": "ضع الأجزاء في ثقب واحد، ثم اختر النمط الذي أنشأ الثقوب. يحصل كل ثقب على نسخة، ويؤخذ العدد والتباعد والنسخ المستبعدة من ذلك النمط، حتى عند تغييره لاحقًا.",
+    "ui.pattern_type_follow": "اتباع نمط"
+  },
+  "he": {
+    "cmd.solid_pattern_follow": "מערך רכיבים",
+    "ui.heading_follow_pattern": "מערך רכיבים",
+    "ui.pattern_follow_input": "מערך חורים",
+    "ui.pattern_follow_input_tip": "לחץ בציר הזמן על המערך שיצר את החורים, או על הדופן של אחד מחוריו",
+    "ui.pattern_follow_note": "הצב את החלקים בחור אחד ואז בחר את המערך שיצר את החורים. כל חור מקבל עותק. הכמות, המרווח והעותקים שהושמטו נלקחים מאותו מערך, גם כשהוא משתנה מאוחר יותר.",
+    "ui.pattern_type_follow": "מעקב אחר מערך"
+  },
+  "ja": {
+    "cmd.solid_pattern_follow": "コンポーネントパターン",
+    "ui.heading_follow_pattern": "コンポーネントパターン",
+    "ui.pattern_follow_input": "穴のパターン",
+    "ui.pattern_follow_input_tip": "タイムラインで穴を作ったパターンをクリックするか、その穴の壁をクリックします",
+    "ui.pattern_follow_note": "部品を一つの穴に置いてから、穴を作ったパターンを選択します。すべての穴にコピーが配置されます。個数、間隔、除外したコピーはそのパターンのもので、後で変更しても従います。",
+    "ui.pattern_type_follow": "パターンに従う"
+  },
+  "vi": {
+    "cmd.solid_pattern_follow": "Mảng thành phần",
+    "ui.heading_follow_pattern": "MẢNG THÀNH PHẦN",
+    "ui.pattern_follow_input": "Mảng lỗ",
+    "ui.pattern_follow_input_tip": "Nhấp vào mảng đã tạo các lỗ trong dòng lịch sử thiết kế, hoặc vào thành của một lỗ trong mảng đó",
+    "ui.pattern_follow_note": "Đặt các chi tiết vào một lỗ, rồi chọn mảng đã tạo các lỗ. Mỗi lỗ nhận một bản sao. Số lượng, khoảng cách và các bản sao bị bỏ là của mảng đó, kể cả khi nó thay đổi về sau.",
+    "ui.pattern_type_follow": "Theo mảng"
+  },
+  "zh": {
+    "cmd.solid_pattern_follow": "组件阵列",
+    "ui.heading_follow_pattern": "组件阵列",
+    "ui.pattern_follow_input": "孔阵列",
+    "ui.pattern_follow_input_tip": "在时间轴中单击生成这些孔的阵列，或单击其中一个孔的孔壁",
+    "ui.pattern_follow_note": "先将零件放入一个孔中，然后选择生成这些孔的阵列。每个孔都会得到一个副本。数量、间距和省略的副本均取自该阵列，之后更改时也会跟随。",
+    "ui.pattern_type_follow": "跟随阵列"
+  }
+}

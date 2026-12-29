@@ -2982,11 +2982,11 @@ impl SolveApp {
                     forms_prototype::opened(self);
                 }
             }
-            // A step brought back that an older version may have built on another piece (#38721). An open says
-            // it with its own warnings.
+            // A step brought back that an older version may have built on another piece (#38721), and a joint
+            // that went with a pattern's copy (#39271). An open says it with its own warnings.
             if id != "doc.open" {
                 for w in v.get("warnings").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str) {
-                    if w.contains(solidcraft_engine::cmd::STEPS_TO_CHECK) {
+                    if w.contains(solidcraft_engine::cmd::STEPS_TO_CHECK) || w.contains(solidcraft_engine::JOINT_OF_REMOVED_COPY) {
                         self.set_status(w.to_string(), false);
                     }
                 }

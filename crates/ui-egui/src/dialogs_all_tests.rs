@@ -8483,3 +8483,85 @@ fn command_registry_requires_classified_tool_modes_and_inputs() {
         eprintln!("Viewport registration: {note}");
     }
 }
+
+/// A plate with four holes along x by the pattern "Hole row", and a pin in the second of them.
+fn pin_in_a_hole_row() -> (Harness, u64, u64) {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.run("solid.box", json!({"length": 120, "width": 20, "height": 5, "corner": [0, 0, 0], "body_name": "Plate"})).unwrap();
+    let hole = json!({"position": [15, 10, 5], "diameter": 6, "extent": "through_all", "direction": [0, 0, -1], "name": "Clearance"});
+    h.app.run("solid.hole", hole).unwrap();
+    let row = json!({"features": ["Clearance"], "dir1": [1, 0, 0], "count1": 4, "spacing1": 30, "name": "Hole row"});
+    let row = h.app.run("solid.pattern.rectangular", row).unwrap()["feature"].as_u64().unwrap();
+    let pin = h.app.run("component.create", json!({"name": "Pin"})).unwrap()["component"].as_u64().unwrap();
+    h.app.run("solid.cylinder", json!({"radius": 2, "height": 10, "origin": [45, 10, 0]})).unwrap();
+    h.app.run("component.activate", json!({"component": "root"})).unwrap();
+    let first = h.app.session.doc.occurrence_of(pin).unwrap().id;
+    (h, row, first)
+}
+
+/// #39271: the pattern window's Type offers Follow Pattern for components only. With a hole of the row picked
+/// it sends the row's pattern and no count or spacing, and every hole gets its pin.
+#[test]
+fn a_pattern_of_components_follows_the_picked_hole_pattern() {
+    let (mut h, row, first) = pin_in_a_hole_row();
+    let follow = "dialog:Type:ui.pattern_type_follow";
+    h.app.session.selection = vec![Sel::Occurrence { path: vec![first] }];
+    h.app.start("solid.pattern.rectangular");
+    h.frames(2);
+    mirror_object_type(&mut h, "Bodies");
+    h.step(&json!({"click": {"handle": "dialog:Type"}})).unwrap();
+    assert!(h.step(&json!({"click": {"handle": follow}})).is_err(), "bodies follow no pattern");
+    h.step(&json!({"click": {"handle": "dialog:Type:Rectangular"}})).unwrap();
+    mirror_object_type(&mut h, "Components");
+    h.step(&json!({"click": {"handle": "dialog:Type"}})).unwrap();
+    h.step(&json!({"click": {"handle": follow}})).unwrap();
+    h.frames(2);
+    let d = h.app.dialog.as_ref().unwrap();
+    assert!(matches!(d.kind, Kind::FollowPattern));
+    assert_eq!(d.inputs[0].items, [Sel::Occurrence { path: vec![first] }], "the components stay picked");
+    assert!(apply_commands(&h.app, d).is_err(), "no pattern picked yet");
+
+    let clearance = h.app.session.doc.features.iter().find(|f| f.name == "Clearance").unwrap().id;
+    for picked in [clearance, row] {
+        h.app.dialog.as_mut().unwrap().inputs[1].items = vec![Sel::Feature { id: picked }];
+        let commands = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+        assert_eq!(commands, [("solid.pattern.follow".to_string(), json!({"pattern": row, "components": ["Pin"]}))]);
+    }
+    h.app.session.param_check = solidcraft_engine::schema::ParamCheck::Strict;
+    for (command, params) in apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap() {
+        h.app.run(&command, params).unwrap();
+    }
+    assert_eq!(h.app.session.doc.occurrences.len(), 4);
+}
+
+/// #39271: the timeline step opens in the same window with its pattern and components, OK leaves it as it is,
+/// and Type changes it into a pattern with a count of its own, and back.
+#[test]
+fn editing_components_that_follow_a_pattern_keeps_the_pattern() {
+    let (mut h, row, first) = pin_in_a_hole_row();
+    let made = h.app.run("solid.pattern.follow", json!({"components": ["Pin"], "pattern": "Hole row"})).unwrap();
+    let id = made["feature"].as_u64().unwrap();
+    let before = h.app.session.doc.occurrences.clone();
+    let d = for_feature(&h.app, id, None).unwrap();
+    assert!(matches!(d.kind, Kind::FollowPattern));
+    assert_eq!(d.inputs[0].items, [Sel::Occurrence { path: vec![first] }]);
+    assert_eq!(d.inputs[1].items, [Sel::Feature { id: row }]);
+    let commands = apply_commands(&h.app, &d).unwrap();
+    assert_eq!(commands[0].1["command"], json!("solid.pattern.follow"));
+    h.app.run(&commands[0].0, commands[0].1.clone()).unwrap();
+    assert_eq!(h.app.session.doc.occurrences, before, "the same placements");
+
+    h.app.dialog = Some(d);
+    h.frames(2);
+    h.step(&json!({"click": {"handle": "dialog:Type"}})).unwrap();
+    h.step(&json!({"click": {"handle": "dialog:Type:Rectangular"}})).unwrap();
+    h.app.dialog.as_mut().unwrap().inputs[1].items = vec![Sel::Axis { name: "Y".into(), feature: None }];
+    let commands = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    assert_eq!(commands[0].1["command"], json!("solid.pattern.rectangular"));
+    h.app.run(&commands[0].0, commands[0].1.clone()).unwrap();
+    assert_eq!(h.app.session.doc.occurrences.len(), 3, "a quantity of its own");
+    let back = json!({"feature": id, "command": "solid.pattern.follow", "params": {"components": ["Pin"], "pattern": row}});
+    h.app.run("timeline.redefine", back).unwrap();
+    assert_eq!(h.app.session.doc.occurrences.len(), 4);
+}
