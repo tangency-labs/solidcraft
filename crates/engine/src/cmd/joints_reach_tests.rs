@@ -978,9 +978,9 @@ fn a_quiet_frame_a_contact_stops_with_no_joint_free_solves_where_it_ends_once() 
         assert!(r["stopped_by_contact"].is_object(), "frame {frame}: {r}");
         let x = place(&s, "B", near_face).x;
         assert!((10.0 - 1e-6..10.0 + 1e-3).contains(&x), "frame {frame}: B stops touching A: its face at x = {x}");
-        // Off the drive's layout: the design as the drive left it, and where the rail alone would
-        // take B. Not the same design a third time.
-        assert_eq!(solves - on_layout, 2, "frame {frame}: {r}");
+        // Off the drive's layout: the design as the drive left it. Where the rail alone would take B is
+        // told by placing B alone, and the design is not solved again to end on.
+        assert_eq!(solves - on_layout, 1, "frame {frame}: {r}");
         let expected = super::sol_json(&solidcraft_doc::joints::solve(&s.doc, &s.model.state()), &json!({"quiet": true}));
         for key in ["fixed", "errors", "conflicts"] {
             assert_eq!(r.get(key), expected.get(key), "frame {frame}, {key}: {r}");
@@ -988,11 +988,80 @@ fn a_quiet_frame_a_contact_stops_with_no_joint_free_solves_where_it_ends_once() 
     }
 }
 
-/// The same quiet frames try the rail alone on one copy of the design, which they place and read:
-/// not on a copy of the session, which copied its design to store the rail's value and again to
-/// place it.
+/// A chain of `n` bars on pins, folded, the first on a base and the last beside a post it is in a contact set
+/// with; and the middle of the last bar.
+fn folded_chain(n: usize) -> (Session, Vec3) {
+    let mut s = Session::default();
+    part(&mut s, "Base", [-1.0, -1.0, -11.0]);
+    let base = occ(&s, "Base");
+    run(&mut s, "occurrence.ground", json!({"occurrence": base, "grounded": true}));
+    let bar = |s: &mut Session, name: &str, corner: [f64; 3], size: [f64; 3]| {
+        run(s, "component.activate", json!({"component": "root"}));
+        run(s, "component.create", json!({"name": name, "grounded": false}));
+        run(s, "solid.box", json!({"length": size[0], "width": size[1], "height": size[2], "corner": corner}));
+    };
+    // Each bar runs along X or along Y, a layer above the one before.
+    let mut at = [0.0, 0.0];
+    let mut pins = Vec::new();
+    for k in 0..n {
+        pins.push(at);
+        let along = k % 2;
+        let mut size = [2.0, 2.0, 1.0];
+        size[along] = 20.0;
+        bar(&mut s, &format!("Bar{k}"), [at[0] - 1.0, at[1] - 1.0, 1.5 * k as f64], size);
+        at[along] += 18.0;
+    }
+    bar(&mut s, "Post", [at[0] + 3.0, at[1] - 30.0, 1.5 * (n - 1) as f64], [2.0, 60.0, 1.0]);
+    let post = occ(&s, "Post");
+    run(&mut s, "occurrence.ground", json!({"occurrence": post, "grounded": true}));
+    for (k, at) in pins.iter().enumerate() {
+        let before = if k == 0 { "Base".to_owned() } else { format!("Bar{}", k - 1) };
+        pin(&mut s, "revolute", &format!("Pin{k}"), &before, &format!("Bar{k}"), Vec3::new(at[0], at[1], 0.0), Vec3::Z);
+    }
+    run(&mut s, "contact.create", json!({"occurrences": [format!("Bar{}", n - 1), "Post"]}));
+    run(&mut s, "contact.enable_sets", json!({"enabled": true}));
+    let middle = pins.last().map_or(Vec3::ZERO, |last| Vec3::new((last[0] + at[0]) / 2.0, (last[1] + at[1]) / 2.0, 1.5 * (n - 1) as f64));
+    (s, middle)
+}
+
+/// What each quiet frame of a drag of the last of `n` bars ([`folded_chain`]) took, of the ones after the
+/// first that the contact stops: the times the joint graph was asked for, the solves off the drives' own
+/// layouts, and the copies of the design.
+fn held_frames(n: usize) -> Vec<[usize; 3]> {
+    let (mut s, middle) = folded_chain(n);
+    let last = format!("Bar{}", n - 1);
+    let mut held = Vec::new();
+    for frame in 1..=4 {
+        let from = place(&s, &last, middle);
+        let p = json!({"occurrence": last, "at": pt(from), "point": pt(from + Vec3::new(4.0, 0.5, 0.0)), "continuous": true, "quiet": true});
+        super::solve_counts::take_shared();
+        super::solve_counts::take();
+        super::solve_counts::take_laid();
+        super::solve_counts::take_copies();
+        crate::tests::doc_copies::take();
+        let r = run(&mut s, "joint.reach", p);
+        let ((laid, served), (_, on_layout)) = (super::solve_counts::take_shared(), super::solve_counts::take_laid());
+        let copies = crate::tests::doc_copies::take() + super::solve_counts::take_copies();
+        if frame > 1 && r["stopped_by_contact"].is_object() {
+            held.push([laid + served, super::solve_counts::take().0 - on_layout, copies]);
+        }
+    }
+    held
+}
+
+/// A frame of a drag that a contact stops tries each joint of the chain alone. The tries start from one
+/// design, and a joint that moves the part that touches is told with no copy of the design placed: however
+/// many joints there are, the frame asks for the joint graph, solves the design and copies it as often.
 #[test]
-fn a_quiet_frame_a_contact_stops_tries_a_joint_alone_on_one_copy_of_the_design() {
+fn the_joints_a_contact_stops_are_tried_on_one_layout() {
+    let (few, many) = (held_frames(3), held_frames(9));
+    assert!(!few.is_empty() && !many.is_empty(), "a contact stops the frames: {few:?}, {many:?}");
+    assert_eq!(few.last(), many.last(), "layouts asked for, solves and copies: {few:?} for 3 joints, {many:?} for 9");
+}
+
+/// The same quiet frames try the rail alone on no copy of the design: its solve says that it moves B.
+#[test]
+fn a_quiet_frame_a_contact_stops_tries_a_joint_that_moves_a_part_on_no_copy_of_the_design() {
     let centre = Vec3::new(25.0, 5.0, 5.0);
     let mut s = blocks_on_a_rail(true);
     for frame in 1..=2 {
@@ -1008,8 +1077,66 @@ fn a_quiet_frame_a_contact_stops_tries_a_joint_alone_on_one_copy_of_the_design()
 }
 
 /// The copies of the design a quiet frame of [`blocks_on_a_rail`] stopped by the contact makes:
-/// the reach's own, and one to try the rail alone.
-const COPIES_IN_A_QUIET_FRAME: usize = 3;
+/// the reach's own.
+const COPIES_IN_A_QUIET_FRAME: usize = 2;
+
+/// A joint tried alone is told to move a part that touches from its solve only where the design placed
+/// with its value has that part elsewhere, and what can't be told so is left to placing the design: the
+/// rail, which moves B, is told, but not a hair's move of it; the cross slide, which moves neither A nor
+/// B, never is. The same after the rail has moved. A rail whose value an expression sets is always placed.
+/// In a four-bar, whose loop the solve closes, the crank moves the rocker.
+#[test]
+fn a_joint_tried_alone_is_told_to_move_a_part_only_where_it_does() {
+    use std::collections::{BTreeMap, BTreeSet};
+    let id = |s: &Session, name: &str| s.doc.assembly.joints.iter().find(|j| j.name == name).map(|j| j.id).unwrap_or_default();
+    // Whether `joint` at each of `values` is told to move one of `parts`.
+    let told = |s: &Session, parts: &[&str], joint: &str, values: &[f64]| -> Option<Vec<bool>> {
+        let st = s.model.state();
+        let mut layout = solidcraft_doc::joints::SharedLayout::new(&st);
+        let touching: BTreeSet<u64> = parts.iter().map(|name| occ(s, name)).collect();
+        let stands = |doc: &solidcraft_doc::Document| -> Vec<(Vec<u64>, solidcraft_doc::Mat)> {
+            doc.placements().into_iter().filter(|(_, path, _)| path.iter().any(|o| touching.contains(o))).map(|(_, path, at)| (path, at)).collect()
+        };
+        let (before, held_contents) = (stands(&s.doc), s.doc.held_joints(&st));
+        let mut tries = super::TriedAlone::new(&s.doc, &st, &held_contents, &before, &mut layout)?;
+        let told = values.iter().map(|value| {
+            let alone = BTreeMap::from([(id(s, joint), vec![*value])]);
+            let told = tries.moves_a_part(&alone);
+            let after = stands(&super::placed_with_values_afresh(s, &alone));
+            let far = before.iter().zip(&after).flat_map(|((_, a), (_, b))| a.iter().flatten().zip(b.iter().flatten())).map(|(x, y)| (x - y).abs());
+            assert!(!told || far.fold(0.0, f64::max) > 1e-4, "{joint} at {value} is told to move a part that stays");
+            told
+        });
+        Some(told.collect())
+    };
+    let mut s = blocks_on_a_rail_with_a_cross_slide();
+    for rail in [10.0, 4.0] {
+        run(&mut s, "joint.drive", json!({"joint": "Rail", "value": rail}));
+        assert_eq!(told(&s, &["A", "B"], "Rail", &[rail - 3.0, rail + 0.5, rail - 1e-5, rail]), Some(vec![true, true, false, false]));
+        assert_eq!(told(&s, &["A", "B"], "Cross", &[17.5, -2.0]), Some(vec![false, false]));
+        assert_eq!(told(&s, &["A", "C"], "Cross", &[17.5, 10.0]), Some(vec![true, false]));
+    }
+    for j in s.doc_mut().assembly.joints.iter_mut().filter(|j| j.name == "Rail") {
+        j.exprs.set_value(0, Some("4 mm".into()));
+    }
+    super::resolve_uncaptured(&mut s, solidcraft_doc::joints::Analysis::Placement);
+    assert_eq!(told(&s, &["A", "B"], "Rail", &[1.0]), Some(vec![false]), "the expression sets the rail back");
+    assert_eq!(told(&s, &["A", "C"], "Cross", &[17.5]), Some(vec![true]), "the cross slide has none");
+    // The cross slide linked to the rail by an offset given as an expression, the offset stored another
+    // than the expression's: placing the design works it out again, so nothing is told before it has.
+    let mut s = blocks_on_a_rail_with_a_cross_slide();
+    run(&mut s, "parameters.add", json!({"name": "gap", "expression": "1.5 mm"}));
+    run(&mut s, "joint.motion_link", json!({"a": "Rail", "b": "Cross", "ratio": 1, "offset": "gap"}));
+    run(&mut s, "joint.drive", json!({"joint": "Rail", "value": 4.0}));
+    assert_eq!(told(&s, &["A", "C"], "Rail", &[4.0, 1.0]), Some(vec![false, true]));
+    for l in &mut s.doc_mut().assembly.links {
+        l.offset = 40.0;
+    }
+    assert_eq!(told(&s, &["A", "C"], "Rail", &[4.0, 1.0]), None, "the link's offset is stale");
+    let (s, _, _) = four_bar();
+    assert_eq!(told(&s, &["Rocker"], "Crank", &[0.3, -1.1, 0.0]), Some(vec![true, true, false]));
+    assert_eq!(told(&s, &["Ground"], "Crank", &[0.3]), Some(vec![false]));
+}
 
 /// Where a joint tried alone puts the parts, worked out on a copy of the design alone, is where a
 /// copy of the session with those values stored and solved has them, to the last bit, and the

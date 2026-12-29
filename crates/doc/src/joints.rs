@@ -5139,6 +5139,30 @@ impl<'a> Prepared<'a> {
         })
     }
 
+    /// Where [`Prepared::solve_stored`] with nothing held places `occurrences` for `stored`, with none of
+    /// the other parts placed but those on the way to them. `None` where that is not told so: a design
+    /// with loops to close, and values the layout does not serve on the way to one of them.
+    pub fn places_stored(&mut self, stored: &[(u64, Vec<f64>)], occurrences: &[u64]) -> Option<Vec<Option<Mat>>> {
+        if !self.closing.is_empty() || !stored.iter().flat_map(|(_, q)| q).all(|v| v.is_finite()) {
+            return None;
+        }
+        self.store(stored);
+        let vals = joint_values_storing(&self.doc.assembly, &self.tree.stored);
+        let mut workspace = PlacementWorkspace::new(&self.tree);
+        let mut placed = workspace.at(&vals);
+        let place = |occurrence: &u64| {
+            let known = self.tree.parent.contains_key(occurrence) || self.tree.fixed.contains_key(occurrence);
+            if known { placed.world(*occurrence).map(Some) } else { Some(None) }
+        };
+        occurrences.iter().map(place).collect()
+    }
+
+    /// Takes `stored` as the values those joints store (any joint not the design's own is passed over).
+    fn store(&mut self, stored: &[(u64, Vec<f64>)]) {
+        let joints = &self.doc.assembly.joints;
+        self.tree.stored = stored.iter().filter(|(id, _)| joints.iter().any(|j| j.id == *id)).cloned().collect();
+    }
+
     /// The placement solve of the design with `stored` as the values those joints store (any
     /// joint not the design's own is passed over, as storing it would be), `held` kept as
     /// [`solve_holding`] keeps them. `None` where the layout does not serve these values (one
@@ -5147,9 +5171,9 @@ impl<'a> Prepared<'a> {
         if !stored.iter().flat_map(|(_, q)| q).all(|v| v.is_finite()) {
             return None;
         }
+        self.store(stored);
         let doc = self.doc;
         let asm = &doc.assembly;
-        self.tree.stored = stored.iter().filter(|(id, _)| asm.joints.iter().any(|j| j.id == *id)).cloned().collect();
         let mut vals = joint_values_storing(asm, &self.tree.stored);
         let placed = self.tree.place(&vals);
         if placed.len() != self.places {
@@ -6306,7 +6330,7 @@ mod relations;
 
 #[path = "joints_combine.rs"]
 pub mod combine;
-pub use reach::{FrameCarry, REACH_TOL, Reach, ReachScope, Reached, reach, reach_frame, reach_frame_on, reach_on};
+pub use reach::{FrameCarry, REACH_TOL, Reach, ReachDesign, ReachScope, Reached, Reaches, reach, reach_frame, reach_frame_on, reach_on};
 pub use relations::relation_values;
 
 #[path = "joints_rigid_groups.rs"]
@@ -8202,7 +8226,7 @@ mod tests {
     /// A planar linkage: a crank (1), a coupler (2) and a rocker (3) pinned to a base and to each
     /// other by four revolute joints, one of which closes the loop. The base is the design itself
     /// (`base` 0) or a grounded part (`base` 4), placed off the origin.
-    fn linkage(base: u64) -> Document {
+    pub(super) fn linkage(base: u64) -> Document {
         let pin = |occurrence, x: f64| JointOrigin::new(occurrence, Snap::Point { point: Vec3::new(x, 0.0, 0.0), z: None, x: None });
         let mut asm = chain(4, 0.5);
         asm.links.clear();
@@ -8233,6 +8257,24 @@ mod tests {
         doc
     }
 
+    /// An open chain of `n` links 10 long, pinned end to end from the design itself, each pin turned
+    /// a little about an axis of its own.
+    pub(super) fn open_chain(n: u64) -> Document {
+        let mut asm = chain(n, 0.1);
+        asm.links.clear();
+        for j in &mut asm.joints {
+            let axis = Vec3::new(0.1 * (j.id % 3) as f64, 0.05 * (j.id % 2) as f64, 1.0).normalized();
+            let pin = |occurrence, x: f64| JointOrigin::new(occurrence, Snap::Point { point: Vec3::new(x, 0.0, 0.0), z: axis, x: None });
+            (j.a, j.b) = (pin(j.id - 1, if j.id == 1 { 0.0 } else { 10.0 }), pin(j.id, 0.0));
+            (j.values, j.limits) = (vec![0.03 * j.id as f64 - 0.2], vec![None]);
+        }
+        let mut occurrences = linkage(0).occurrences;
+        let one = occurrences.swap_remove(0);
+        let occurrences =
+            (1..=n).map(|id| crate::Occurrence { id, component: id, name: format!("O{id}"), transform: crate::IDENTITY, ..one.clone() });
+        Document { assembly: asm, occurrences: occurrences.collect(), ..Document::default() }
+    }
+
     /// Two solves the same, to the last bit.
     fn same_solve(a: &Solution, b: &Solution, what: &str) {
         let bits =
@@ -8246,7 +8288,7 @@ mod tests {
     }
 
     /// Two reaches the same, to the last bit.
-    fn same_reach(a: &std::result::Result<Reached, String>, b: &std::result::Result<Reached, String>, what: &str) {
+    pub(super) fn same_reach(a: &std::result::Result<Reached, String>, b: &std::result::Result<Reached, String>, what: &str) {
         let bits = |r: &std::result::Result<Reached, String>| {
             r.as_ref()
                 .map(|x| {

@@ -4421,35 +4421,32 @@ fn reach_on_past_a_contact(
     // Where every copy of the two is, with all that is inside it: a set may hold a subassembly, and a
     // joint inside it moves part of what touches.
     let touching: BTreeSet<u64> = s.doc.occurrences.iter().filter(|o| o.name == stop.a || o.name == stop.b).map(|o| o.id).collect();
-    let stands = |doc: &Document| -> Vec<solidcraft_doc::Mat> {
-        doc.placements().into_iter().filter(|(_, path, _)| path.iter().any(|id| touching.contains(id))).map(|(_, _, at)| at).collect()
+    let stands = |doc: &Document| -> Vec<(Vec<u64>, solidcraft_doc::Mat)> {
+        doc.placements().into_iter().filter(|(_, path, _)| path.iter().any(|id| touching.contains(id))).map(|(_, path, at)| (path, at)).collect()
     };
     // Every reach below is of the one design: nothing writes it until the joints that go on are
     // driven. A reach asked again (the joint found free alone, asked at a frame's effort) is the
-    // one found before, and is not worked out again.
+    // one found before, and is not worked out again. They differ in the joints that may move alone,
+    // and start from one design made ready for them all.
     let mut known: Vec<(BTreeSet<u64>, bool, BTreeMap<u64, Vec<f64>>)> = Vec::new();
-    let mut reach = |s: &Session, joints: BTreeSet<u64>, frame: bool, layout: &mut joints::SharedLayout| {
+    #[cfg(test)]
+    let (own_doc, own_state) = (s.doc.clone(), s.model.state());
+    let mut find = |reaches: &mut joints::Reaches, joints: BTreeSet<u64>, frame: bool| {
         let again = known.iter().find(|(asked, effort, _)| *asked == joints && *effort == frame).map(|(_, _, values)| values.clone());
         // (Every test works it out again: the same reach, to the last bit.)
         #[cfg(not(test))]
         if let Some(values) = again {
             return values;
         }
-        let asked_for = (joints.clone(), frame);
-        let r = joints::Reach {
-            occurrence: asked.occurrence,
-            point: asked.point,
-            to: asked.to,
-            axis: None,
-            joints: Some(joints),
-            path: asked.path.clone(),
-            scope: asked.scope,
-        };
-        let found = if frame {
-            reach_frame_on(&s.doc, &s.model.state(), &r, &mut joints::FrameCarry::default(), layout)
-        } else {
-            reach_on(&s.doc, &s.model.state(), &r, layout)
-        };
+        let found = if frame { reaches.reach_frame(&joints, &mut joints::FrameCarry::default()) } else { reaches.reach(&joints) };
+        // (Every test checks it is the reach on the design made ready for it alone.)
+        #[cfg(test)]
+        {
+            let r = joints::Reach { axis: None, joints: Some(joints.clone()), ..asked.clone() };
+            let mut carry = joints::FrameCarry::default();
+            let own = if frame { joints::reach_frame(&own_doc, &own_state, &r, &mut carry) } else { joints::reach(&own_doc, &own_state, &r) };
+            same_reach(&found, &own);
+        }
         let values = found.map(|found| found.values).unwrap_or_default();
         #[cfg(test)]
         if let Some(again) = again {
@@ -4458,7 +4455,7 @@ fn reach_on_past_a_contact(
             assert_eq!(bits(&again), bits(&values), "a reach asked again past a contact is the one found before");
             return again;
         }
-        known.push((asked_for.0, asked_for.1, values.clone()));
+        known.push((joints, frame, values.clone()));
         values
     };
     let (revision, design) = (s.doc_revision(), std::sync::Arc::as_ptr(&s.doc));
@@ -4467,30 +4464,48 @@ fn reach_on_past_a_contact(
     // design is the one it solved: solved again, it gives that solve and writes nothing.
     let unchanged = move |s: &Session| (s.doc_revision() == revision && std::ptr::eq(std::sync::Arc::as_ptr(&s.doc), design)).then_some(placed);
     let before = stands(&s.doc);
+    let still = |after: &[(Vec<u64>, solidcraft_doc::Mat)]| {
+        let entries = |at: &[(Vec<u64>, solidcraft_doc::Mat)]| at.iter().flat_map(|(_, m)| m.iter().flatten().copied()).collect::<Vec<f64>>();
+        before.len() == after.len() && entries(&before).iter().zip(&entries(after)).all(|(x, y)| (x - y).abs() <= 1e-9)
+    };
+    let st = s.model.state();
+    let held_contents = s.doc.held_joints(&st);
+    let apart = joints::ReachDesign::new(&s.doc, &st, &joints::Reach { axis: None, joints: None, ..asked.clone() });
+    // (Where nothing can move at all, none of the joints goes on.)
+    let Ok(mut reaches) = apart.reaches(Some(&mut *layout)) else { return (Vec::new(), None, unchanged(s)) };
+    let mut tries = None;
     let (mut free, mut tried) = (BTreeSet::new(), BTreeSet::new());
     for joint in reached.values.keys().copied() {
         // (One that followed another's move, in a closed loop, moves what that one does.)
         if tried.contains(&joint) {
             continue;
         }
-        let alone = reach(s, BTreeSet::from([joint]), true, layout);
+        let alone = find(&mut reaches, BTreeSet::from([joint]), true);
         tried.extend(alone.keys().copied());
         // One whose reach alone moves nothing goes on with none of the others, wherever the parts
         // stand: they are not placed again for it.
         if alone.is_empty() {
             continue;
         }
-        let after = stands(&placed_with_values(s, &alone, layout));
-        let still = before.len() == after.len()
-            && before.iter().flatten().flatten().zip(after.iter().flatten().flatten()).all(|(x, y)| (x - y).abs() <= 1e-9);
-        if still && !alone.is_empty() {
+        // One that plainly moves one of the two is not free: told from its solve, with no copy of the
+        // design placed and read.
+        let tries = tries.get_or_insert_with(|| TriedAlone::new(&s.doc, &st, &held_contents, &before, layout));
+        if tries.as_mut().is_some_and(|tries| tries.moves_a_part(&alone)) {
+            #[cfg(test)]
+            assert!(!still(&stands(&placed_with_values_afresh(s, &alone))), "a joint told to move a part that touches moves it");
+            continue;
+        }
+        if still(&stands(&placed_with_values(s, &alone, layout))) {
             free.insert(joint);
         }
     }
+    drop(tries);
     if free.is_empty() {
         return (Vec::new(), None, unchanged(s));
     }
-    let want: Vec<(u64, Vec<f64>)> = reach(s, free, frame, layout).into_iter().collect();
+    let want: Vec<(u64, Vec<f64>)> = find(&mut reaches, free, frame).into_iter().collect();
+    drop(reaches);
+    drop(apart);
     if want.is_empty() {
         return (Vec::new(), None, unchanged(s));
     }
@@ -4505,6 +4520,112 @@ fn reach_on_past_a_contact(
         return (Vec::new(), None, None);
     }
     (want.into_iter().map(|(joint, _)| joint).collect(), ran, None)
+}
+
+/// The joints a step past a contact tries alone, solved on the design's joint graph laid out once for
+/// them all ([`joints::Prepared`]): enough to tell a joint that plainly moves one of the parts that
+/// touch, without a copy of the design to store its values, place and read.
+struct TriedAlone<'a> {
+    doc: &'a Document,
+    prepared: joints::Prepared<'a>,
+    /// The touching parts placed at the top of the design, and where they stand.
+    stood: Vec<(u64, solidcraft_doc::Mat)>,
+}
+
+impl<'a> TriedAlone<'a> {
+    /// How far an entry of a part's placement has to go for the part to have plainly moved (mm, or the
+    /// parts of its axes). Far above what storing a placement can change of the solve's: one within
+    /// [`joints::placement_moved`]'s tolerances (under 1e-4) is not stored, and one that is stored has
+    /// its axes made square, which moves none further than [`solidcraft_doc::ROTATION_TOLERANCE`].
+    const PLAINLY: f64 = 1e-3;
+
+    /// `before`: every place of the parts that touch, by its path. `None` for a design whose stored
+    /// values are not the only thing its placements follow here: one that is not laid out once
+    /// ([`joints::Prepared::new`]), or whose expressions (of a joint or of a motion link's offset) or
+    /// couplings would write more to it.
+    fn new(
+        doc: &'a Document,
+        st: &'a ModelState,
+        held_contents: &'a [Joint],
+        before: &[(Vec<u64>, solidcraft_doc::Mat)],
+        layout: &mut joints::SharedLayout,
+    ) -> Option<Self> {
+        if doc.assembly.links.iter().any(|l| l.coupling.is_some()) || !reexpressed(doc, st).is_empty() || !relinked_offsets(doc).is_empty() {
+            return None;
+        }
+        // (A part inside another is stored in that one's frame, and a set may hold one: its solve is not
+        // where it is stored, so it is placed as before.)
+        let top = |(path, at): &(Vec<u64>, solidcraft_doc::Mat)| match path.as_slice() {
+            [occ] if solidcraft_doc::is_placement(at) => Some((*occ, *at)),
+            _ => None,
+        };
+        let stood: Vec<_> = before.iter().filter_map(top).collect();
+        if stood.is_empty() {
+            return None;
+        }
+        Some(TriedAlone { doc, prepared: joints::Prepared::new_on(doc, st, held_contents, Some(layout))?, stood })
+    }
+
+    /// Whether the design with `alone` stored in its joints, solved and placed, has one of the parts
+    /// plainly elsewhere. `false` where that can't be told here: the design is placed to see.
+    fn moves_a_part(&mut self, alone: &BTreeMap<u64, Vec<f64>>) -> bool {
+        // A joint with expressions may have its value written again.
+        if self.doc.assembly.joints.iter().any(|j| alone.contains_key(&j.id) && !j.exprs.is_empty()) {
+            return false;
+        }
+        let stored: Vec<(u64, Vec<f64>)> = alone.iter().map(|(id, q)| (*id, q.clone())).collect();
+        // Only where the parts go is asked: with no loop to close, the others are not placed for it.
+        let parts: Vec<u64> = self.stood.iter().map(|(occ, _)| *occ).collect();
+        let told = self.prepared.places_stored(&stored, &parts);
+        // (Every test checks they go where the solve of the whole design puts them.)
+        #[cfg(test)]
+        if let Some(told) = &told {
+            let sol = self.prepared.solve_stored(&stored, &joints::Held::new());
+            let sound =
+                |at: Option<&solidcraft_doc::Mat>| at.filter(|at| solidcraft_doc::is_placement(at)).map(|at| at.map(|row| row.map(f64::to_bits)));
+            for (occ, now) in parts.iter().zip(told) {
+                assert_eq!(sol.as_ref().map(|sol| sound(sol.world.get(occ))), Some(sound(now.as_ref())), "where {occ} goes");
+            }
+        }
+        let places = match told {
+            Some(places) => places,
+            None => {
+                let Some(sol) = self.prepared.solve_stored(&stored, &joints::Held::new()) else { return false };
+                #[cfg(test)]
+                {
+                    solve_counts::record(joints::Analysis::Placement);
+                    solve_counts::solved_on_layout();
+                }
+                parts.iter().map(|occ| sol.world.get(occ).copied()).collect()
+            }
+        };
+        self.stood.iter().zip(&places).any(|((_, was), now)| {
+            now.as_ref().is_some_and(|now| {
+                solidcraft_doc::is_placement(now) && was.iter().flatten().zip(now.iter().flatten()).any(|(x, y)| (x - y).abs() > Self::PLAINLY)
+            })
+        })
+    }
+}
+
+/// [`placed_with_values`] with the joint graph laid out again and nothing counted: what a joint told
+/// from its solve alone is checked against.
+#[cfg(test)]
+fn placed_with_values_afresh(s: &Session, values: &BTreeMap<u64, Vec<f64>>) -> Document {
+    let st = s.model.state();
+    let mut doc = (*s.doc).clone();
+    for j in &mut doc.assembly.joints {
+        if let Some(q) = values.get(&j.id) {
+            j.values.clone_from(q);
+        }
+    }
+    let changed = reexpressed(&doc, &st);
+    set_reexpressed(&mut doc, changed);
+    let changed = recoupled(&doc, &st);
+    set_recoupled(&mut doc, changed);
+    let offsets = relinked_offsets(&doc);
+    set_relinked_offsets(&mut doc, offsets);
+    place_in(&mut doc, &st);
+    doc
 }
 
 /// The design of `s` with `values` stored in the joints they are of, unsolved, then placed by the
@@ -4551,26 +4672,6 @@ fn reach_on(doc: &Document, st: &ModelState, r: &joints::Reach, layout: &mut joi
     let found = joints::reach_on(doc, st, r, layout);
     #[cfg(test)]
     same_reach(&found, &joints::reach(doc, st, r));
-    found
-}
-
-/// [`joints::reach_frame_on`], checked in every test as [`reach_on`] is.
-fn reach_frame_on(
-    doc: &Document,
-    st: &ModelState,
-    r: &joints::Reach,
-    carry: &mut joints::FrameCarry,
-    layout: &mut joints::SharedLayout,
-) -> std::result::Result<joints::Reached, String> {
-    #[cfg(test)]
-    let (mut own_carry, before) = (*carry, *carry);
-    let found = joints::reach_frame_on(doc, st, r, carry, layout);
-    #[cfg(test)]
-    {
-        let own = joints::reach_frame(doc, st, r, &mut own_carry);
-        same_reach(&found, &own);
-        assert!(*carry == own_carry, "the damping carried on from {before:?}");
-    }
     found
 }
 

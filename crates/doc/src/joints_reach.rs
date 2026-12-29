@@ -4,6 +4,7 @@
 
 use cad_geom::det::DetMath;
 use solidcraft_geom::prelude::*;
+use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeSet;
 use std::f64::consts::{PI, TAU};
@@ -12,9 +13,9 @@ use cad_values::Vec3;
 use solidcraft_sketch::linalg;
 
 use super::{
-    Assembly, Held, JointKind, MAX_CLOSING, MAX_LOOP_VALUES, MAX_LOOP_WORK, MAX_LOOPS, SharedLayout, Sloped, Solution, Tree, Values, apply_links,
-    bounded_step, build, close_within_by, jacobian, joint_values, largest, limit_bounds, link_chains, loop_groups, loop_scale, loose_gap,
-    sloped_jacobian, sloped_values, unknowns,
+    Assembly, Built, Held, Joint, JointKind, MAX_CLOSING, MAX_LOOP_VALUES, MAX_LOOP_WORK, MAX_LOOPS, SharedLayout, Sloped, Solution, Tree, Values,
+    apply_links, bounded_step, build, close_within_by, jacobian, joint_values, largest, limit_bounds, link_chains, loop_groups, loop_scale,
+    loose_gap, sloped_jacobian, sloped_values, unknowns,
 };
 use crate::{Document, ModelState, apply_point, apply_vector, mat_mul};
 
@@ -168,348 +169,456 @@ fn reach_with(
     frame: Option<&mut FrameCarry>,
     layout: Option<&mut SharedLayout>,
 ) -> Result<Reached, String> {
-    let active = doc.active_assembly();
-    // A layout is kept for the design's own assembly only.
-    let layout = layout.filter(|_| matches!(active, std::borrow::Cow::Borrowed(_)));
-    let doc = &*active;
-    let explain = frame.is_none();
-    // In a design with linked subassemblies the joints as the solver takes them, and what it
-    // moves for an occurrence inside a subassembly: the copy a flexible occurrence's joints
-    // move, or the subassembly's occurrence, with the point carried to that one's frame.
-    let expanded = super::placed::expand(doc, st);
-    let asked = r.occurrence;
-    let (occurrence, carried) = super::placed::stand_in(doc, expanded.as_ref(), r.occurrence, &r.path);
-    let stood;
-    let r = if occurrence == r.occurrence {
-        r
-    } else {
-        let axis = r.axis.map(|(own, to)| (crate::apply_vector(&carried, own), to));
-        stood = Reach { occurrence, point: crate::apply_point(&carried, r.point), axis, path: Vec::new(), ..r.clone() };
-        &stood
-    };
-    let asm = expanded.as_ref().map_or(&doc.assembly, |x| &x.assembly);
-    let start = expanded.as_ref().map(|x| x.start()).unwrap_or_default();
-    let held_contents = doc.held_joints(st);
-    // As the solve takes them: two occurrences several joints lock together are one rigid joint,
-    // which adds no values to the chain or its loops.
-    let collapsed = super::rigid_pairs::collapse(doc, asm, st, &Held::new(), &held_contents);
-    let asm = collapsed.as_ref().map_or(asm, |c| &c.assembly);
-    let vals = joint_values(asm);
-    let built = match layout {
-        // `asm` is the design's own assembly where nothing was expanded or collapsed.
-        Some(layout) if expanded.is_none() && collapsed.is_none() => layout.built(doc, st, &held_contents, &vals, &mut Solution::default()),
-        _ => build(doc, asm, st, &held_contents, &vals, &mut Solution::default(), start),
-    };
-    let tree = &built.tree;
-    if tree.fixed.contains_key(&r.occurrence) {
-        return Err("it is fixed in place (grounded, or the part its joints are placed from)".into());
+    ReachDesign::new(doc, st, r).reaches(layout)?.reach_with(r.joints.as_ref(), frame)
+}
+
+/// A design as the solver takes it for reaches of one part's point toward one target, whichever joints
+/// each of them may move ([`Reach::joints`] is not read): what [`ReachDesign::reaches`] lays out once
+/// for them all.
+pub struct ReachDesign<'d> {
+    active: Cow<'d, Document>,
+    st: &'d ModelState,
+    /// The occurrence asked for, before a stand-in takes its place.
+    asked: u64,
+    r: Reach,
+    expanded: Option<super::placed::Expanded>,
+    held_contents: Vec<Joint>,
+    collapsed: Option<super::rigid_pairs::Collapsed>,
+}
+
+impl<'d> ReachDesign<'d> {
+    pub fn new(doc: &'d Document, st: &'d ModelState, r: &Reach) -> Self {
+        let active = doc.active_assembly();
+        // In a design with linked subassemblies the joints as the solver takes them, and what it
+        // moves for an occurrence inside a subassembly: the copy a flexible occurrence's joints
+        // move, or the subassembly's occurrence, with the point carried to that one's frame.
+        let expanded = super::placed::expand(&active, st);
+        let (occurrence, carried) = super::placed::stand_in(&active, expanded.as_ref(), r.occurrence, &r.path);
+        let asked = r.occurrence;
+        let r = if occurrence == r.occurrence {
+            r.clone()
+        } else {
+            let axis = r.axis.map(|(own, to)| (crate::apply_vector(&carried, own), to));
+            Reach { occurrence, point: crate::apply_point(&carried, r.point), axis, path: Vec::new(), ..r.clone() }
+        };
+        let held_contents = active.held_joints(st);
+        // As the solve takes them: two occurrences several joints lock together are one rigid joint,
+        // which adds no values to the chain or its loops.
+        let asm = expanded.as_ref().map_or(&active.assembly, |x| &x.assembly);
+        let collapsed = super::rigid_pairs::collapse(&active, asm, st, &Held::new(), &held_contents);
+        ReachDesign { active, st, asked, r, expanded, held_contents, collapsed }
     }
-    if !tree.parent.contains_key(&r.occurrence) {
-        return Err("no joint places it: it is not connected to anything grounded (ground a part, or join it to a grounded part)".into());
+
+    /// The reaches on it, its joint graph laid out by `layout` where that is given and serves the
+    /// design. An error says why nothing can move, whichever joints are given.
+    pub fn reaches(&self, layout: Option<&mut SharedLayout>) -> Result<Reaches<'_>, String> {
+        let ReachDesign { active, st, r, expanded, held_contents, collapsed, .. } = self;
+        let doc = &**active;
+        let asm = expanded.as_ref().map_or(&doc.assembly, |x| &x.assembly);
+        let asm = collapsed.as_ref().map_or(asm, |c| &c.assembly);
+        let vals = joint_values(asm);
+        // A layout is kept for the design's own assembly only: `asm` is that where nothing was
+        // expanded or collapsed.
+        let own = matches!(active, Cow::Borrowed(_)) && expanded.is_none() && collapsed.is_none();
+        let built = match layout.filter(|_| own) {
+            Some(layout) => layout.built(doc, st, held_contents, &vals, &mut Solution::default()),
+            None => {
+                let start = expanded.as_ref().map(|x| x.start()).unwrap_or_default();
+                build(doc, asm, st, held_contents, &vals, &mut Solution::default(), start)
+            }
+        };
+        let tree = &built.tree;
+        if tree.fixed.contains_key(&r.occurrence) {
+            return Err("it is fixed in place (grounded, or the part its joints are placed from)".into());
+        }
+        if !tree.parent.contains_key(&r.occurrence) {
+            return Err("no joint places it: it is not connected to anything grounded (ground a part, or join it to a grounded part)".into());
+        }
+        // The solve places it through a hold of its own joined group, which nothing fixed reaches: a
+        // drive of that group moves nothing (#26373), so a drag that would move it says the same.
+        if built.afloat.contains(&r.occurrence) {
+            return Err("it is not connected to anything grounded (ground a part, or join it to a grounded part)".into());
+        }
+        let linked: BTreeSet<(u64, usize)> = asm.links.iter().map(|l| (l.b, l.ib)).collect();
+        let up = tree.path(r.occurrence).1;
+        let within = doc.occurrences.iter().find(|o| o.id == self.asked).map_or(0, |o| o.parent);
+        let mut on = Reaches { design: self, asm, built, vals, linked, within, path: BTreeSet::new(), sizes: None };
+        on.path = match r.scope {
+            ReachScope::Chain => up.iter().map(|(k, _)| *k).collect(),
+            // The joints of the chain inside the subassembly. At the top: the whole chain.
+            ReachScope::Subassembly => up.iter().map(|(k, _)| *k).filter(|k| on.inside(*k)).collect(),
+            ReachScope::Joint => up
+                .iter()
+                .map(|(k, _)| *k)
+                .find(|k| on.built.tree.joints.get(k).is_some_and(|j| (0..j.kind.dofs().len()).any(|i| !on.linked.contains(&(*k, i)))))
+                .into_iter()
+                .collect(),
+        };
+        Ok(on)
     }
-    // The solve places it through a hold of its own joined group, which nothing fixed reaches: a
-    // drive of that group moves nothing (#26373), so a drag that would move it says the same.
-    if built.afloat.contains(&r.occurrence) {
-        return Err("it is not connected to anything grounded (ground a part, or join it to a grounded part)".into());
+}
+
+/// Reaches of one part's point toward one target, from where one design has it: they differ in the
+/// joints that may move alone, and its joint graph is laid out once for them all
+/// ([`ReachDesign::reaches`]).
+pub struct Reaches<'r> {
+    design: &'r ReachDesign<'r>,
+    asm: &'r Assembly,
+    built: Built<'r>,
+    /// The joints' values it starts from.
+    vals: Values,
+    /// The values motion links set.
+    linked: BTreeSet<(u64, usize)>,
+    /// Under `Subassembly`: the component that places what was asked for (before a stand-in took its
+    /// place), 0 at the top of the assembly.
+    within: u64,
+    /// The joints of its chain in the scope asked for.
+    path: BTreeSet<u64>,
+    /// The sizes last worked out, and the joints around the chain and its loops they are of.
+    sizes: Option<(BTreeSet<u64>, Sizes)>,
+}
+
+impl Reaches<'_> {
+    /// Whether the joint `id` is inside the component that places what was asked for: both its sides
+    /// sit in it. A side is on the part its `inside` path ends at, and a side on a copy (in a flexible
+    /// linked subassembly) on the design's occurrence the copy stands for.
+    fn inside(&self, id: u64) -> bool {
+        let (doc, within) = (&*self.design.active, self.within);
+        let part_of = |side: &super::JointOrigin| {
+            let part = side.part();
+            self.design.expanded.as_ref().and_then(|x| x.copied(part)).unwrap_or(part)
+        };
+        let sits_in = |o: u64| doc.occurrences.iter().any(|x| x.id == o && doc.inside_component(x.parent, within));
+        within == 0 || self.asm.joints.iter().find(|j| j.id == id).is_some_and(|j| sits_in(part_of(&j.a)) && sits_in(part_of(&j.b)))
     }
-    let linked: BTreeSet<(u64, usize)> = asm.links.iter().map(|l| (l.b, l.ib)).collect();
-    let allowed = |id: &u64| r.joints.as_ref().is_none_or(|js| js.contains(id));
-    let up = tree.path(r.occurrence).1;
-    // Under `Subassembly`: the component that places what was asked for (before a stand-in took
-    // its place), 0 at the top of the assembly. A joint is inside it when both its sides sit in
-    // it: a side is on the part its `inside` path ends at, and a side on a copy (in a flexible
-    // linked subassembly) on the design's occurrence the copy stands for.
-    let within = doc.occurrences.iter().find(|o| o.id == asked).map_or(0, |o| o.parent);
-    let part_of = |side: &super::JointOrigin| {
-        let part = side.part();
-        expanded.as_ref().and_then(|x| x.copied(part)).unwrap_or(part)
-    };
-    let sits_in = |o: u64| doc.occurrences.iter().any(|x| x.id == o && doc.inside_component(x.parent, within));
-    let inside = |id: &u64| within == 0 || asm.joints.iter().find(|j| j.id == *id).is_some_and(|j| sits_in(part_of(&j.a)) && sits_in(part_of(&j.b)));
-    let path: BTreeSet<u64> = match r.scope {
-        ReachScope::Chain => up.iter().map(|(k, _)| *k).collect(),
-        // The joints of the chain inside the subassembly. At the top: the whole chain.
-        ReachScope::Subassembly => up.iter().map(|(k, _)| *k).filter(|k| inside(k)).collect(),
-        ReachScope::Joint => up
+
+    /// [`reach_on`] with `joints` as those that may move.
+    pub fn reach(&mut self, joints: &BTreeSet<u64>) -> Result<Reached, String> {
+        self.reach_with(Some(joints), None)
+    }
+
+    /// [`reach_frame_on`] with `joints` as those that may move.
+    pub fn reach_frame(&mut self, joints: &BTreeSet<u64>, carry: &mut FrameCarry) -> Result<Reached, String> {
+        self.reach_with(Some(joints), Some(carry))
+    }
+
+    fn reach_with(&mut self, joints: Option<&BTreeSet<u64>>, frame: Option<&mut FrameCarry>) -> Result<Reached, String> {
+        let explain = frame.is_none();
+        let (r, asm, vals, linked, path) = (&self.design.r, self.asm, &self.vals, &self.linked, &self.path);
+        let built = &self.built;
+        let tree = &built.tree;
+        let allowed = |id: &u64| joints.is_none_or(|js| js.contains(id));
+        // The values that move it: those of the joints on its chain (the ones given), a linked one
+        // through the start of its link chain (given or not), and the starts given of the chain's
+        // other linked values.
+        let chosen: BTreeSet<u64> = path.iter().copied().filter(allowed).collect();
+        // A motion link can carry a value in from a joint outside the scope (the joint driving it):
+        // under a scope only the joints in it move toward the point.
+        let in_scope = |id: &u64| match r.scope {
+            ReachScope::Chain => true,
+            ReachScope::Subassembly => self.inside(*id),
+            ReachScope::Joint => path.contains(id),
+        };
+        let mut drive: Vec<(u64, usize)> = Vec::new();
+        for j in chosen.iter().filter_map(|id| tree.joints.get(id)) {
+            drive.extend((0..j.kind.dofs().len()).map(|i| (j.id, i)).filter(|v| !linked.contains(v)));
+        }
+        let starts = link_chains(asm, tree, path, linked).1.into_iter().filter(|v| allowed(&v.0));
+        for v in link_chains(asm, tree, &chosen, linked).1.into_iter().chain(starts).filter(|v| in_scope(&v.0)) {
+            if !drive.contains(&v) {
+                drive.push(v);
+            }
+        }
+        if drive.is_empty() {
+            return Err(match (r.scope, joints.is_some()) {
+                (ReachScope::Chain, true) => "none of the joints given moves it",
+                (ReachScope::Chain, false) => "no joint on its chain moves (rigid, or set by motion links)",
+                // The scope has joints that move, but `joints` leaves them all out.
+                (_, true) if !path.is_empty() && chosen.is_empty() => "none of the joints given is in the scope asked for",
+                (ReachScope::Subassembly, _) => "no joint inside its subassembly moves it",
+                (ReachScope::Joint, _) => "its own joint doesn't move (rigid, or set by a motion link)",
+            }
+            .into());
+        }
+        // The loops those values are in, and the values of theirs that follow.
+        if built.closing.len() > MAX_CLOSING {
+            return Err(format!("the design has more than {MAX_CLOSING} closed loops"));
+        }
+        let groups = loop_groups(tree, &built.closing, asm, linked);
+        let (mut vars, mut closers, mut around) = (drive.clone(), Vec::new(), Cow::Borrowed(path));
+        let mut taken = BTreeSet::new();
+        while vars.len() <= MAX_LOOP_VALUES && closers.len() <= MAX_LOOPS {
+            let more: Vec<usize> =
+                groups.iter().enumerate().filter(|(g, (_, _, t))| !taken.contains(g) && t.iter().any(|v| vars.contains(v))).map(|(g, _)| g).collect();
+            if more.is_empty() {
+                break;
+            }
+            for (c, a, _) in more.iter().filter_map(|g| groups.get(*g)) {
+                closers.extend(c.iter().copied());
+                around.to_mut().extend(a.iter().copied());
+                for v in unknowns(tree, a, asm, linked, &Held::new()) {
+                    if !vars.contains(&v) {
+                        vars.push(v);
+                    }
+                }
+            }
+            taken.extend(more);
+        }
+        if closers.len() > MAX_LOOPS {
+            return Err(format!("its chain and loops have more than {MAX_LOOPS} closed loops"));
+        }
+        if vars.len() > MAX_LOOP_VALUES {
+            return Err(format!("its chain and loops have more than {MAX_LOOP_VALUES} values"));
+        }
+        // (The chain is the same for them all, so the joints around it say which sizes they are.)
+        let known = self.sizes.as_ref().filter(|(of, _)| *of == *around).map(|(_, sizes)| *sizes);
+        let sizes = known.unwrap_or_else(|| reach_sizes(tree, r, path, &around, vals));
+        let Sizes { scale, point, lever } = sizes;
+        let raw_bounds = limit_bounds(tree, &vars);
+        let start: Vec<f64> = vars.iter().map(|(id, i)| vals.get(id).and_then(|q| q.get(*i)).copied().unwrap_or(0.0)).collect();
+        // A distance steps by a share of the chain's size, of the way to the target or of the point's
+        // reach from its joints, whichever is longest (one slider on its own has no size, and a part
+        // turning about a joint far from its point moves that far).
+        let span = point.map_or(scale, |p| scale.max(p.dist(r.to)).max(lever));
+        let cap: Vec<f64> = vars
             .iter()
-            .map(|(k, _)| *k)
-            .find(|k| tree.joints.get(k).is_some_and(|j| (0..j.kind.dofs().len()).any(|i| !linked.contains(&(*k, i)))))
-            .into_iter()
-            .collect(),
-    };
-    // The values that move it: those of the joints on its chain (the ones given), a linked one
-    // through the start of its link chain (given or not), and the starts given of the chain's
-    // other linked values.
-    let chosen: BTreeSet<u64> = path.iter().copied().filter(allowed).collect();
-    // A motion link can carry a value in from a joint outside the scope (the joint driving it):
-    // under a scope only the joints in it move toward the point.
-    let in_scope = |id: &u64| match r.scope {
-        ReachScope::Chain => true,
-        ReachScope::Subassembly => inside(id),
-        ReachScope::Joint => path.contains(id),
-    };
-    let mut drive: Vec<(u64, usize)> = Vec::new();
-    for j in chosen.iter().filter_map(|id| tree.joints.get(id)) {
-        drive.extend((0..j.kind.dofs().len()).map(|i| (j.id, i)).filter(|v| !linked.contains(v)));
-    }
-    let starts = link_chains(asm, tree, &path, &linked).1.into_iter().filter(|v| allowed(&v.0));
-    for v in link_chains(asm, tree, &chosen, &linked).1.into_iter().chain(starts).filter(|v| in_scope(&v.0)) {
-        if !drive.contains(&v) {
-            drive.push(v);
+            .map(|(id, i)| if tree.joints.get(id).is_some_and(|j| j.kind.is_angle(*i)) { STEP_ANGLE.to_radians() } else { STEP_SHARE * span })
+            .collect();
+        // A ball joint moves by a turn from where it starts (`BallTurn`) unless it is resting on a
+        // limit away from pitch 0 / ±π: there its Z-Y-Z angles don't lock and `bounded_step` holds
+        // the limit directly without clamping after the step (#25705).
+        let mut balls: Vec<BallTurn> = ball_turns(tree, &vars, &start, &raw_bounds).into_iter().filter(|b| !b.on_a_limit()).collect();
+        // The values that change on the way: the others are nowhere a step apart.
+        let mut moving: Vec<(u64, usize)> = vars.iter().chain(linked).copied().collect();
+        moving.sort_unstable();
+        let (mut x, mut bounds, paced) = parametrise(tree, &around, &moving, &raw_bounds, span, &start, &balls);
+        let tol = (1e-10 * scale).min(1e-7);
+        let mt = if r.axis.is_some() { 6 } else { 3 };
+        let spent = Cell::new(0usize);
+        let mut work = vals.clone();
+        // The values `stride` reads at each of its two ends, kept from call to call (`values_at`).
+        let stride_work = RefCell::new((vals.clone(), vals.clone()));
+        let mut workspace = super::PlacementWorkspace::new(tree);
+        let miss = |res: &[f64]| res.iter().take(mt).map(|v| v * v).sum::<f64>().sqrt();
+        let initial = misses(&mut workspace, asm, r, scale, &vars, &closers, &apply_balls(&x, &balls), &mut work, &spent, &[], None);
+        let pin = initial
+            .as_ref()
+            .filter(|r| largest(r.get(mt..).unwrap_or_default()) > loose_gap(scale) * LOOP_WEIGHT)
+            .and_then(|_| super::closing_pin(tree, asm, &closers, &vars));
+        let before = initial.map_or(f64::INFINITY, |r| miss(&r));
+        // The Jacobian's columns taken from the joints' motion: not a ball joint's turn (`balls`),
+        // nor a value a motion link reads.
+        let sloped_for = |balls: &[BallTurn]| {
+            let mut sloped = sloped_values(asm, &vars);
+            for k in balls.iter().flat_map(|b| b.at..b.at + 3) {
+                if let Some(s) = sloped.get_mut(k) {
+                    *s = false;
+                }
+            }
+            sloped
+        };
+        let sloped = sloped_for(&balls);
+        let effort = if explain { THOROUGH } else { FRAME };
+        let mut damping = frame.as_ref().map_or(START_DAMPING, |carry| carry.damping);
+        let mut res = {
+            let mut f = |x: &[f64], jac: Option<&mut [f64]>| {
+                misses(&mut workspace, asm, r, scale, &vars, &closers, &apply_balls(x, &balls), &mut work, &spent, &sloped, jac)
+            };
+            approach(
+                &mut f,
+                sloped.contains(&true),
+                &|a, b| stride(asm, vals, &mut stride_work.borrow_mut(), &vars, &paced, &apply_balls(a, &balls), &apply_balls(b, &balls)),
+                mt,
+                &mut x,
+                &bounds,
+                &cap,
+                tol,
+                loose_gap(scale),
+                effort,
+                &mut damping,
+                pin,
+            )
         }
-    }
-    if drive.is_empty() {
-        return Err(match (r.scope, r.joints.is_some()) {
-            (ReachScope::Chain, true) => "none of the joints given moves it",
-            (ReachScope::Chain, false) => "no joint on its chain moves (rigid, or set by motion links)",
-            // The scope has joints that move, but `joints` leaves them all out.
-            (_, true) if !path.is_empty() && chosen.is_empty() => "none of the joints given is in the scope asked for",
-            (ReachScope::Subassembly, _) => "no joint inside its subassembly moves it",
-            (ReachScope::Joint, _) => "its own joint doesn't move (rigid, or set by a motion link)",
-        }
-        .into());
-    }
-    // The loops those values are in, and the values of theirs that follow.
-    if built.closing.len() > MAX_CLOSING {
-        return Err(format!("the design has more than {MAX_CLOSING} closed loops"));
-    }
-    let groups = loop_groups(tree, &built.closing, asm, &linked);
-    let (mut vars, mut closers, mut around) = (drive.clone(), Vec::new(), path.clone());
-    let mut taken = BTreeSet::new();
-    while vars.len() <= MAX_LOOP_VALUES && closers.len() <= MAX_LOOPS {
-        let more: Vec<usize> =
-            groups.iter().enumerate().filter(|(g, (_, _, t))| !taken.contains(g) && t.iter().any(|v| vars.contains(v))).map(|(g, _)| g).collect();
-        if more.is_empty() {
-            break;
-        }
-        for (c, a, _) in more.iter().filter_map(|g| groups.get(*g)) {
-            closers.extend(c.iter().copied());
-            around.extend(a.iter().copied());
-            for v in unknowns(tree, a, asm, &linked, &Held::new()) {
-                if !vars.contains(&v) {
-                    vars.push(v);
+        .ok_or("a closed loop on its chain is open and can't close (joint.list shows its conflict)")?;
+        // If a ball joint started inside its limits (solved via `BallTurn`) and ran into a limit away
+        // from pitch 0 / ±π, finish from there in its Z-Y-Z angles so `bounded_step` slides smoothly
+        // along the cone without carrying high clamping damping into the next frame (#25705).
+        if !balls.is_empty() && miss(&res) > tol {
+            let reached = apply_balls(&x, &balls);
+            let next_balls: Vec<BallTurn> = ball_turns(tree, &vars, &reached, &raw_bounds).into_iter().filter(|b| !b.on_a_limit()).collect();
+            if balls.iter().any(|b| next_balls.iter().all(|n| n.id != b.id)) {
+                let (mut x2, bounds2, paced2) = parametrise(tree, &around, &moving, &raw_bounds, span, &reached, &next_balls);
+                let mut damping2 = START_DAMPING;
+                let res2 = {
+                    let sloped2 = sloped_for(&next_balls);
+                    let mut f2 = |x: &[f64], jac: Option<&mut [f64]>| {
+                        misses(&mut workspace, asm, r, scale, &vars, &closers, &apply_balls(x, &next_balls), &mut work, &spent, &sloped2, jac)
+                    };
+                    approach(
+                        &mut f2,
+                        sloped2.contains(&true),
+                        &|a, b| {
+                            stride(
+                                asm,
+                                vals,
+                                &mut stride_work.borrow_mut(),
+                                &vars,
+                                &paced2,
+                                &apply_balls(a, &next_balls),
+                                &apply_balls(b, &next_balls),
+                            )
+                        },
+                        mt,
+                        &mut x2,
+                        &bounds2,
+                        &cap,
+                        tol,
+                        loose_gap(scale),
+                        effort,
+                        &mut damping2,
+                        None,
+                    )
+                };
+                if let Some(res2) = res2
+                    && miss(&res2) <= miss(&res)
+                {
+                    (x, bounds, balls, res, damping) = (x2, bounds2, next_balls, res2, damping2);
                 }
             }
         }
-        taken.extend(more);
+        if let Some(carry) = frame {
+            carry.damping = if damping.is_finite() { damping.clamp(1e-9, MOST_CARRIED_DAMPING) } else { START_DAMPING };
+        }
+        let mut out = Reached::default();
+        let point_miss = res.iter().take(3).map(|v| v * v).sum::<f64>().sqrt();
+        let turn_miss = (res.iter().skip(3).take(mt - 3).map(|v| v * v).sum::<f64>().sqrt() / scale).to_degrees();
+        let mut f = |x: &[f64]| misses(&mut workspace, asm, r, scale, &vars, &closers, &apply_balls(x, &balls), &mut work, &spent, &[], None);
+        if explain && (point_miss > REACH_TOL || turn_miss > REACH_TOL) {
+            // The limits it rests on: the target pulls the value past them (−Jᵀr over the target's
+            // rows, ignoring pulls at right angles to the miss: under a millionth of the value's own
+            // reach times the miss).
+            let n = x.len();
+            if let Some(jac) = jacobian(&mut f, &x, res.len()) {
+                for (k, (((id, i), v), (lo, hi))) in vars.iter().zip(&x).zip(&bounds).enumerate() {
+                    let column = |row: usize| jac.get(row * n + k).copied().unwrap_or(0.0);
+                    let pull: f64 = -(0..mt).map(|row| column(row) * res.get(row).copied().unwrap_or(0.0)).sum::<f64>();
+                    let eps = 1e-6 * (0..mt).map(|row| column(row).det_powi(2)).sum::<f64>().sqrt() * miss(&res);
+                    let at = |b: f64| b.is_finite() && (v - b).abs() <= 1e-9 * b.abs().max(1.0);
+                    if at(*hi) && pull > eps {
+                        out.limits.push((*id, *i, true));
+                    } else if at(*lo) && pull < -eps {
+                        out.limits.push((*id, *i, false));
+                    }
+                }
+            }
+            // A ball joint's value held at its limit (its turn isn't bounded; its values are).
+            for b in &balls {
+                for (i, (v, (lo, hi))) in b.values(&x).unwrap_or(b.start).iter().zip(b.bounds).enumerate() {
+                    let at = |l: f64| l.is_finite() && (v - l).abs() <= 1e-9 * l.abs().max(1.0);
+                    if at(hi) {
+                        out.limits.push((b.id, i, true));
+                    } else if at(lo) {
+                        out.limits.push((b.id, i, false));
+                    }
+                }
+            }
+            // A value a motion link sets, held at its own limit (the link clamps it there): the
+            // target's pull on it as if it were free.
+            if f(&x).is_some() {
+                for (id, i) in linked.iter().filter(|(id, _)| around.contains(id)) {
+                    let (Some(v), Some((lo, hi))) =
+                        (work.get(id).and_then(|q| q.get(*i)).copied(), limit_bounds(tree, &[(*id, *i)]).first().copied())
+                    else {
+                        continue;
+                    };
+                    let at = |b: f64| b.is_finite() && (v - b).abs() <= 1e-9 * b.abs().max(1.0);
+                    if !at(lo) && !at(hi) {
+                        continue;
+                    }
+                    let nudged = |dv: f64| {
+                        let mut w = work.clone();
+                        if let Some(slot) = w.get_mut(id).and_then(|q| q.get_mut(*i)) {
+                            *slot = v + dv;
+                        }
+                        target(tree, r, scale, &w)
+                    };
+                    let (Some(up), Some(down)) = (nudged(1e-6), nudged(-1e-6)) else { continue };
+                    let pull: f64 = -up.iter().zip(&down).zip(&res).map(|((a, b), r)| (a - b) / 2e-6 * r).sum::<f64>();
+                    let eps = 1e-6 * up.iter().zip(&down).map(|(a, b)| ((a - b) / 2e-6).det_powi(2)).sum::<f64>().sqrt() * miss(&res);
+                    if at(hi) && pull > eps {
+                        out.limits.push((*id, *i, true));
+                    } else if at(lo) && pull < -eps {
+                        out.limits.push((*id, *i, false));
+                    }
+                }
+            }
+            // A loop stopped it when the chain alone gets closer.
+            // ponytail: names the first loop of several; trying each one open would name the one that binds.
+            if let Some(first) = closers.first() {
+                let k = drive.len();
+                let mut alone = vals.clone();
+                let mut alone_workspace = super::PlacementWorkspace::new(tree);
+                let mut g =
+                    |x: &[f64], _: Option<&mut [f64]>| misses(&mut alone_workspace, asm, r, scale, &drive, &[], x, &mut alone, &spent, &[], None);
+                let (mut xo, bo, co) =
+                    (start.get(..k).unwrap_or_default().to_vec(), raw_bounds.get(..k).unwrap_or_default(), cap.get(..k).unwrap_or_default());
+                // The loops left open, nothing to pace.
+                if let Some(ro) =
+                    approach(&mut g, false, &|_, _| 0.0, mt, &mut xo, bo, co, tol, loose_gap(scale), THOROUGH, &mut { START_DAMPING }, None)
+                    && miss(&ro) < miss(&res) - REACH_TOL.max(1e-9 * miss(&res))
+                {
+                    out.stopped_by_loop = Some(*first);
+                }
+            }
+        }
+        out.work = spent.get();
+        // The stored values that changed, when that got it closer (by more than the solver's noise:
+        // a held part doesn't creep).
+        let gained = before - miss(&res) > 1e-7;
+        for ((id, i), v) in vars.iter().zip(&apply_balls(&x, &balls)).filter(|_| gained) {
+            let Some(j) = tree.joints.get(id) else { continue };
+            if j.values.get(*i) == Some(v) {
+                continue;
+            }
+            let q = out.values.entry(*id).or_insert_with(|| {
+                let mut q = j.values.clone();
+                q.resize(j.kind.dofs().len(), 0.0);
+                q
+            });
+            if let Some(slot) = q.get_mut(*i) {
+                *slot = *v;
+            }
+        }
+        if known.is_none() {
+            self.sizes = Some((around.into_owned(), sizes));
+        }
+        Ok(out)
     }
-    if closers.len() > MAX_LOOPS {
-        return Err(format!("its chain and loops have more than {MAX_LOOPS} closed loops"));
-    }
-    if vars.len() > MAX_LOOP_VALUES {
-        return Err(format!("its chain and loops have more than {MAX_LOOP_VALUES} values"));
-    }
-    let scale = loop_scale(tree, &around, &vals);
-    let raw_bounds = limit_bounds(tree, &vars);
-    let start: Vec<f64> = vars.iter().map(|(id, i)| vals.get(id).and_then(|q| q.get(*i)).copied().unwrap_or(0.0)).collect();
-    // A distance steps by a share of the chain's size, of the way to the target or of the point's
-    // reach from its joints, whichever is longest (one slider on its own has no size, and a part
-    // turning about a joint far from its point moves that far).
-    let point = tree.world(r.occurrence, &vals).map(|t| apply_point(&t, r.point));
+}
+
+/// The sizes a reach goes by.
+#[derive(Clone, Copy)]
+struct Sizes {
+    /// The size of its chain and loops ([`loop_scale`]).
+    scale: f64,
+    /// Where its point starts.
+    point: Option<Vec3>,
+    /// How far that is from the farthest joint of the chain.
+    lever: f64,
+}
+
+/// The sizes of the reach `r` over the joints `path` of its chain, those of its loops with them in
+/// `around`, at the values `vals` it starts from.
+fn reach_sizes(tree: &Tree, r: &Reach, path: &BTreeSet<u64>, around: &BTreeSet<u64>, vals: &Values) -> Sizes {
+    let point = tree.world(r.occurrence, vals).map(|t| apply_point(&t, r.point));
     let lever = path
         .iter()
         .filter_map(|id| {
             let (j, frames) = (tree.joints.get(id)?, tree.frames.get(id)?);
-            Some(apply_point(&mat_mul(&tree.world(j.a.occurrence, &vals)?, &frames.a), Vec3::ZERO).dist(point?))
+            Some(apply_point(&mat_mul(&tree.world(j.a.occurrence, vals)?, &frames.a), Vec3::ZERO).dist(point?))
         })
         .fold(0.0, f64::max);
-    let span = point.map_or(scale, |p| scale.max(p.dist(r.to)).max(lever));
-    let cap: Vec<f64> = vars
-        .iter()
-        .map(|(id, i)| if tree.joints.get(id).is_some_and(|j| j.kind.is_angle(*i)) { STEP_ANGLE.to_radians() } else { STEP_SHARE * span })
-        .collect();
-    // A ball joint moves by a turn from where it starts (`BallTurn`) unless it is resting on a
-    // limit away from pitch 0 / ±π: there its Z-Y-Z angles don't lock and `bounded_step` holds
-    // the limit directly without clamping after the step (#25705).
-    let mut balls: Vec<BallTurn> = ball_turns(tree, &vars, &start, &raw_bounds).into_iter().filter(|b| !b.on_a_limit()).collect();
-    let (mut x, mut bounds, paced) = parametrise(tree, &around, &raw_bounds, span, &start, &balls);
-    let tol = (1e-10 * scale).min(1e-7);
-    let mt = if r.axis.is_some() { 6 } else { 3 };
-    let spent = Cell::new(0usize);
-    let mut work = vals.clone();
-    // The values `stride` reads at each of its two ends, kept from call to call (`values_at`).
-    let stride_work = RefCell::new((vals.clone(), vals.clone()));
-    let mut workspace = super::PlacementWorkspace::new(tree);
-    let miss = |res: &[f64]| res.iter().take(mt).map(|v| v * v).sum::<f64>().sqrt();
-    let initial = misses(&mut workspace, asm, r, scale, &vars, &closers, &apply_balls(&x, &balls), &mut work, &spent, &[], None);
-    let pin = initial
-        .as_ref()
-        .filter(|r| largest(r.get(mt..).unwrap_or_default()) > loose_gap(scale) * LOOP_WEIGHT)
-        .and_then(|_| super::closing_pin(tree, asm, &closers, &vars));
-    let before = initial.map_or(f64::INFINITY, |r| miss(&r));
-    // The Jacobian's columns taken from the joints' motion: not a ball joint's turn (`balls`),
-    // nor a value a motion link reads.
-    let sloped_for = |balls: &[BallTurn]| {
-        let mut sloped = sloped_values(asm, &vars);
-        for k in balls.iter().flat_map(|b| b.at..b.at + 3) {
-            if let Some(s) = sloped.get_mut(k) {
-                *s = false;
-            }
-        }
-        sloped
-    };
-    let sloped = sloped_for(&balls);
-    let effort = if explain { THOROUGH } else { FRAME };
-    let mut damping = frame.as_ref().map_or(START_DAMPING, |carry| carry.damping);
-    let mut res = {
-        let mut f = |x: &[f64], jac: Option<&mut [f64]>| {
-            misses(&mut workspace, asm, r, scale, &vars, &closers, &apply_balls(x, &balls), &mut work, &spent, &sloped, jac)
-        };
-        approach(
-            &mut f,
-            sloped.contains(&true),
-            &|a, b| stride(asm, &vals, &mut stride_work.borrow_mut(), &vars, &paced, &apply_balls(a, &balls), &apply_balls(b, &balls)),
-            mt,
-            &mut x,
-            &bounds,
-            &cap,
-            tol,
-            loose_gap(scale),
-            effort,
-            &mut damping,
-            pin,
-        )
-    }
-    .ok_or("a closed loop on its chain is open and can't close (joint.list shows its conflict)")?;
-    // If a ball joint started inside its limits (solved via `BallTurn`) and ran into a limit away
-    // from pitch 0 / ±π, finish from there in its Z-Y-Z angles so `bounded_step` slides smoothly
-    // along the cone without carrying high clamping damping into the next frame (#25705).
-    if !balls.is_empty() && miss(&res) > tol {
-        let reached = apply_balls(&x, &balls);
-        let next_balls: Vec<BallTurn> = ball_turns(tree, &vars, &reached, &raw_bounds).into_iter().filter(|b| !b.on_a_limit()).collect();
-        if balls.iter().any(|b| next_balls.iter().all(|n| n.id != b.id)) {
-            let (mut x2, bounds2, paced2) = parametrise(tree, &around, &raw_bounds, span, &reached, &next_balls);
-            let mut damping2 = START_DAMPING;
-            let res2 = {
-                let sloped2 = sloped_for(&next_balls);
-                let mut f2 = |x: &[f64], jac: Option<&mut [f64]>| {
-                    misses(&mut workspace, asm, r, scale, &vars, &closers, &apply_balls(x, &next_balls), &mut work, &spent, &sloped2, jac)
-                };
-                approach(
-                    &mut f2,
-                    sloped2.contains(&true),
-                    &|a, b| {
-                        stride(asm, &vals, &mut stride_work.borrow_mut(), &vars, &paced2, &apply_balls(a, &next_balls), &apply_balls(b, &next_balls))
-                    },
-                    mt,
-                    &mut x2,
-                    &bounds2,
-                    &cap,
-                    tol,
-                    loose_gap(scale),
-                    effort,
-                    &mut damping2,
-                    None,
-                )
-            };
-            if let Some(res2) = res2
-                && miss(&res2) <= miss(&res)
-            {
-                (x, bounds, balls, res, damping) = (x2, bounds2, next_balls, res2, damping2);
-            }
-        }
-    }
-    if let Some(carry) = frame {
-        carry.damping = if damping.is_finite() { damping.clamp(1e-9, MOST_CARRIED_DAMPING) } else { START_DAMPING };
-    }
-    let mut out = Reached::default();
-    let point_miss = res.iter().take(3).map(|v| v * v).sum::<f64>().sqrt();
-    let turn_miss = (res.iter().skip(3).take(mt - 3).map(|v| v * v).sum::<f64>().sqrt() / scale).to_degrees();
-    let mut f = |x: &[f64]| misses(&mut workspace, asm, r, scale, &vars, &closers, &apply_balls(x, &balls), &mut work, &spent, &[], None);
-    if explain && (point_miss > REACH_TOL || turn_miss > REACH_TOL) {
-        // The limits it rests on: the target pulls the value past them (−Jᵀr over the target's
-        // rows, ignoring pulls at right angles to the miss: under a millionth of the value's own
-        // reach times the miss).
-        let n = x.len();
-        if let Some(jac) = jacobian(&mut f, &x, res.len()) {
-            for (k, (((id, i), v), (lo, hi))) in vars.iter().zip(&x).zip(&bounds).enumerate() {
-                let column = |row: usize| jac.get(row * n + k).copied().unwrap_or(0.0);
-                let pull: f64 = -(0..mt).map(|row| column(row) * res.get(row).copied().unwrap_or(0.0)).sum::<f64>();
-                let eps = 1e-6 * (0..mt).map(|row| column(row).det_powi(2)).sum::<f64>().sqrt() * miss(&res);
-                let at = |b: f64| b.is_finite() && (v - b).abs() <= 1e-9 * b.abs().max(1.0);
-                if at(*hi) && pull > eps {
-                    out.limits.push((*id, *i, true));
-                } else if at(*lo) && pull < -eps {
-                    out.limits.push((*id, *i, false));
-                }
-            }
-        }
-        // A ball joint's value held at its limit (its turn isn't bounded; its values are).
-        for b in &balls {
-            for (i, (v, (lo, hi))) in b.values(&x).unwrap_or(b.start).iter().zip(b.bounds).enumerate() {
-                let at = |l: f64| l.is_finite() && (v - l).abs() <= 1e-9 * l.abs().max(1.0);
-                if at(hi) {
-                    out.limits.push((b.id, i, true));
-                } else if at(lo) {
-                    out.limits.push((b.id, i, false));
-                }
-            }
-        }
-        // A value a motion link sets, held at its own limit (the link clamps it there): the
-        // target's pull on it as if it were free.
-        if f(&x).is_some() {
-            for (id, i) in linked.iter().filter(|(id, _)| around.contains(id)) {
-                let (Some(v), Some((lo, hi))) = (work.get(id).and_then(|q| q.get(*i)).copied(), limit_bounds(tree, &[(*id, *i)]).first().copied())
-                else {
-                    continue;
-                };
-                let at = |b: f64| b.is_finite() && (v - b).abs() <= 1e-9 * b.abs().max(1.0);
-                if !at(lo) && !at(hi) {
-                    continue;
-                }
-                let nudged = |dv: f64| {
-                    let mut w = work.clone();
-                    if let Some(slot) = w.get_mut(id).and_then(|q| q.get_mut(*i)) {
-                        *slot = v + dv;
-                    }
-                    target(tree, r, scale, &w)
-                };
-                let (Some(up), Some(down)) = (nudged(1e-6), nudged(-1e-6)) else { continue };
-                let pull: f64 = -up.iter().zip(&down).zip(&res).map(|((a, b), r)| (a - b) / 2e-6 * r).sum::<f64>();
-                let eps = 1e-6 * up.iter().zip(&down).map(|(a, b)| ((a - b) / 2e-6).det_powi(2)).sum::<f64>().sqrt() * miss(&res);
-                if at(hi) && pull > eps {
-                    out.limits.push((*id, *i, true));
-                } else if at(lo) && pull < -eps {
-                    out.limits.push((*id, *i, false));
-                }
-            }
-        }
-        // A loop stopped it when the chain alone gets closer.
-        // ponytail: names the first loop of several; trying each one open would name the one that binds.
-        if let Some(first) = closers.first() {
-            let k = drive.len();
-            let mut alone = vals.clone();
-            let mut alone_workspace = super::PlacementWorkspace::new(tree);
-            let mut g = |x: &[f64], _: Option<&mut [f64]>| misses(&mut alone_workspace, asm, r, scale, &drive, &[], x, &mut alone, &spent, &[], None);
-            let (mut xo, bo, co) =
-                (start.get(..k).unwrap_or_default().to_vec(), raw_bounds.get(..k).unwrap_or_default(), cap.get(..k).unwrap_or_default());
-            // The loops left open, nothing to pace.
-            if let Some(ro) = approach(&mut g, false, &|_, _| 0.0, mt, &mut xo, bo, co, tol, loose_gap(scale), THOROUGH, &mut { START_DAMPING }, None)
-                && miss(&ro) < miss(&res) - REACH_TOL.max(1e-9 * miss(&res))
-            {
-                out.stopped_by_loop = Some(*first);
-            }
-        }
-    }
-    out.work = spent.get();
-    // The stored values that changed, when that got it closer (by more than the solver's noise:
-    // a held part doesn't creep).
-    let gained = before - miss(&res) > 1e-7;
-    for ((id, i), v) in vars.iter().zip(&apply_balls(&x, &balls)).filter(|_| gained) {
-        let Some(j) = tree.joints.get(id) else { continue };
-        if j.values.get(*i) == Some(v) {
-            continue;
-        }
-        let q = out.values.entry(*id).or_insert_with(|| {
-            let mut q = j.values.clone();
-            q.resize(j.kind.dofs().len(), 0.0);
-            q
-        });
-        if let Some(slot) = q.get_mut(*i) {
-            *slot = *v;
-        }
-    }
-    Ok(out)
+    Sizes { scale: loop_scale(tree, around, vals), point, lever }
 }
 
 /// A unit quaternion (w, x, y, z): a turn that composes without the lock of Euler angles.
@@ -654,10 +763,12 @@ fn apply_balls(x: &[f64], balls: &[BallTurn]) -> Vec<f64> {
     v
 }
 
-/// Initial solver state, bounds, and paced scalar values for `base` given `balls`.
+/// Initial solver state, bounds, and paced scalar values for `base` given `balls`. `moving`, in order: the
+/// values that may change (those solved for, and those motion links set).
 fn parametrise(
     tree: &Tree,
     around: &BTreeSet<u64>,
+    moving: &[(u64, usize)],
     raw_bounds: &[(f64, f64)],
     span: f64,
     base: &[f64],
@@ -674,9 +785,13 @@ fn parametrise(
     // a value a link sets can turn far more than the one that drives it, and a loop must stay
     // closed on the way, as joint.drive steps its loops. A ball joint in `balls` is paced by its
     // turn (`cap`) instead: near pitch 0 a small turn changes its yaw and roll a lot.
+    // One that does not change is no way from where it was, which is the least a stride is.
+    let moves = |v: &(u64, usize)| moving.binary_search(v).is_ok();
+    #[cfg(test)]
+    let moves = |v: &(u64, usize)| tests::PACES_ALL.with(Cell::get) || moves(v);
     let mut paced = Vec::new();
     for j in around.iter().filter_map(|id| tree.joints.get(id)).filter(|j| !balls.iter().any(|b| b.id == j.id)) {
-        for i in 0..j.kind.dofs().len() {
+        for i in (0..j.kind.dofs().len()).filter(|i| moves(&(j.id, *i))) {
             paced.push(((j.id, i), if j.kind.is_angle(i) { STEP_ANGLE.to_radians() } else { STEP_SHARE * span }));
         }
     }
@@ -1000,9 +1115,71 @@ fn approach(
 
 #[cfg(test)]
 mod tests {
-    use super::super::tests::{PLACEMENT_INSERTS, PLACEMENT_STEPS, chain, placement_tree};
+    use super::super::tests::{PLACEMENT_INSERTS, PLACEMENT_STEPS, chain, linkage, open_chain, placement_tree, same_reach};
     use super::*;
     use cad_geom::det::DetMath;
+
+    thread_local! {
+        /// Whether a stride is measured over the values that do not change too.
+        pub(super) static PACES_ALL: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// The reach of the point 5 along x of `occurrence` to `to`.
+    fn reach_to(occurrence: u64, to: Vec3) -> Reach {
+        Reach { occurrence, point: Vec3::new(5.0, 0.5, 0.0), to, axis: None, joints: None, path: Vec::new(), scope: ReachScope::Chain }
+    }
+
+    /// The reaches of one part from one design, each with one joint or two that may move, go as each does on the
+    /// design laid out for it alone, whatever the ones before it moved: on open chains, one with limits and
+    /// one with a motion link, and round loops, near and far, at a frame's effort and at full. The design is
+    /// laid out once for them, the sizes they go by are worked out once on a chain, and what a stride is
+    /// measured over does not matter.
+    #[test]
+    fn reaches_that_differ_in_the_joints_that_move_go_as_each_alone() {
+        let st = ModelState::default();
+        let mut limited = open_chain(6);
+        for j in &mut limited.assembly.joints {
+            j.limits = vec![Some((j.values[0] - 0.1, j.values[0] + 0.3))];
+        }
+        let mut linked = open_chain(6);
+        linked.assembly.links = vec![super::super::MotionLink { a: 2, ia: 0, b: 4, ib: 0, ..chain(3, 0.1).links[0].clone() }];
+        let mut moved = 0;
+        for (what, doc, occurrence, joints) in [
+            ("an open chain", open_chain(6), 6, 6),
+            ("one with limits", limited, 6, 6),
+            ("one with a link", linked, 6, 6),
+            ("a linkage", linkage(0), 2, 4),
+            ("a linkage on a base", linkage(4), 2, 4),
+        ] {
+            for to in [Vec3::new(31.0, 22.0, 3.0), Vec3::new(20.0, -40.0, 0.0), Vec3::new(900.0, 900.0, 0.0)] {
+                for axis in [None, Some((Vec3::X, Vec3::Y))] {
+                    let r = Reach { axis, ..reach_to(occurrence, to) };
+                    let mut layout = SharedLayout::new(&st);
+                    let _ = reach_on(&doc, &st, &r, &mut layout);
+                    let before = layout.counts();
+                    let design = ReachDesign::new(&doc, &st, &r);
+                    let mut reaches = design.reaches(Some(&mut layout)).unwrap();
+                    let one = (1..=joints).map(|j| BTreeSet::from([j]));
+                    for of in one.chain((1..joints).map(|j| BTreeSet::from([j, joints]))).chain([BTreeSet::new(), BTreeSet::from([99])]) {
+                        let what = format!("{what}, {to:?}, axis {axis:?}, joints {of:?}");
+                        let alone = Reach { joints: Some(of.clone()), ..r.clone() };
+                        let (mut carry, mut own) = (FrameCarry::default(), FrameCarry::default());
+                        same_reach(&reaches.reach_frame(&of, &mut carry), &reach_frame(&doc, &st, &alone, &mut own), &format!("{what}, frame"));
+                        assert_eq!(carry, own, "{what}: the damping carried on");
+                        let found = reaches.reach(&of);
+                        same_reach(&found, &reach(&doc, &st, &alone), &what);
+                        PACES_ALL.set(true);
+                        same_reach(&found, &reaches.reach(&of), &format!("{what}, all paced"));
+                        PACES_ALL.set(false);
+                        moved += usize::from(found.is_ok_and(|found| !found.values.is_empty()));
+                    }
+                    let after = layout.counts();
+                    assert_eq!((after.0, after.1), (before.0, before.1 + 1), "{what}: laid out, and served");
+                }
+            }
+        }
+        assert!(moved > 50, "{moved} reaches move something");
+    }
 
     /// The stride read through two kept maps is the one worked out on fresh copies of the values,
     /// to the bit, call after call: links down a chain stored from its end, one held at its
