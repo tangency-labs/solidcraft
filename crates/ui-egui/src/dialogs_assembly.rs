@@ -302,6 +302,8 @@ pub struct JointForm {
     pub between_sides: [Option<[Option<Sel>; 3]>; 2],
     /// Flip B relative to the mate (faces apart instead of together).
     pub flip: bool,
+    /// A revolute joint turns B the other way for the same value (#33564).
+    pub reverse: bool,
     /// Edit Joint: derive flip, offsets and angle to keep both occurrences in their current world poses.
     pub keep_in_place: bool,
     pub angle: String,
@@ -401,6 +403,7 @@ impl JointForm {
             between_faces: [false, false],
             between_sides: [None, None],
             flip: false,
+            reverse: false,
             keep_in_place: false,
             angle: "0 deg".into(),
             angle_shown: "0 deg".into(),
@@ -1204,6 +1207,7 @@ pub fn edit_joint(app: &SolveApp, id: u64) -> Option<Dialog> {
     inputs.extend([SelInput::new("dialog.alignment_1_optional", ALIGNMENTS, false), SelInput::new("dialog.alignment_2_optional", ALIGNMENTS, false)]);
     f.kind = TYPES.iter().position(|t| JointKind::parse(t) == Some(j.kind)).unwrap_or(0);
     f.flip = j.flip;
+    f.reverse = j.reverse;
     for (i, origin) in [&j.a, &j.b].into_iter().enumerate() {
         if let Snap::FaceCenter { x: Some(XRef::Planar { planar_face, reverse }), .. }
         | Snap::CircleCenter { x: Some(XRef::Planar { planar_face, reverse }), .. }
@@ -2323,9 +2327,13 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Asm, inputs: &
                 enter |= host.show([Field::section("joint_position", "Position", false, offsets)
                     .reveal(std::mem::take(&mut f.show_position))
                     .enabled(!f.keep_in_place)]);
+                let turns = f.joint_kind() == JointKind::Revolute;
                 let was_between = f.between_faces;
                 let [b0, b1] = &mut f.between_faces;
                 let mut options = vec![Field::toggle("flip", "Flip", &mut f.flip)];
+                if turns {
+                    options.push(Field::toggle("reverse", "Reverse Direction", &mut f.reverse));
+                }
                 if f.editing.is_some() {
                     options.push(Field::toggle("keep_in_place", "joint.keep_in_place", &mut f.keep_in_place));
                 } else {
@@ -4243,6 +4251,9 @@ pub fn commands(app: &SolveApp, k: &Asm, inputs: &[SelInput]) -> Result<Vec<(Str
                     }
                 }
                 let old = s.doc.assembly.joints.iter().find(|j| j.id == id).ok_or("joint no longer exists")?;
+                if jk == JointKind::Revolute && f.reverse != old.reverse {
+                    p["reverse"] = json!(f.reverse);
+                }
                 for (i, (key, origin)) in [("a_alignment", &old.a), ("b_alignment", &old.b)].into_iter().enumerate() {
                     if alignment[i].is_some()
                         || matches!(
@@ -4350,6 +4361,9 @@ pub fn commands(app: &SolveApp, k: &Asm, inputs: &[SelInput]) -> Result<Vec<(Str
             // so it follows that face or edge.
             let mut p = json!({"type": kind, "a": a.param, "b": b.param, "flip": f.flip,
                 "offset_x": 0.0, "offset_y": 0.0, "offset": f.offset[2], "angle": f.angle, "limits": limits});
+            if jk == JointKind::Revolute && f.reverse {
+                p["reverse"] = json!(true);
+            }
             if !custom_name.is_empty() {
                 p["name"] = json!(custom_name);
             }

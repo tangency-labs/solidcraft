@@ -86,6 +86,7 @@ pub static COMMANDS: &[CommandSpec] = &[
          b's z against a's as two faces meet - two plane or axis datums mate aligned, each part keeping its side of the datum, and flip mates them; \
          true: b's z along a's, so two origins given at one point with the same z and x stay as they are; \
          a point origin without x takes its x from z, so give x on both, or use joint.as_built, to keep a turned part where it is); \
+         reverse?: bool (default false; a revolute joint only: larger values turn b clockwise about a's z instead of anticlockwise, with its limits, drives and motion along); \
          offset_x?, offset_y?: lateral mm in a's frame or an expression the joint follows; offset?: mm or an expression; angle?: deg or an expression (an angle relation's tilt from mated; for other joints a fixed turn about the joint's axis that `values` start from and don't include, and the default \
          is none, or a half turn where that turns b less, so faces that already meet stay as they are); name?; quiet?: bool (leave \
          out dof and fixed). An expression for offset, angle or a value is \
@@ -197,7 +198,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "joint; a?, b?: joint origins as joint.create takes them (a side left out keeps its place; the two must stay on different occurrences); \
              translate_world?: [dx,dy,dz] mm in world coordinates, shifting b relative to a (plain rigid joint only; not with a, b, type or offsets; an offset that follows an expression keeps it, with the shift added), \
              keep_in_place?: bool (default false; true derives flip, offset, offset_x/offset_y, angle and relation values from the current world poses so moving a/b or changing alignment/type keeps the parts in place; refuses if combined with offset/offset_x/offset_y/angle/flip/translate_world, expression-driven offsets/angle, or incompatible origins), \
-             type?, flip? (left out, the joint keeps its own; when a and b both move to other faces and it keeps flip: true, the reply's warnings say so), offset_x?, offset_y? (plain joints only; a number, or an expression the joint then follows), offset?, angle? (a number, or an expression the joint then follows), suppressed?, name? (left out, an automatic name such as Rigid Joint1 follows a changed type and the reply gives the new one; any other stays); the joint re-solves, keeping \
+             type?, flip? (left out, the joint keeps its own; when a and b both move to other faces and it keeps flip: true, the reply's warnings say so), offset_x?, offset_y? (plain joints only; a number, or an expression the joint then follows), offset?, angle? (a number, or an expression the joint then follows), reverse? (a joint that only turns: it turns the other way for the same values, limits and drives; may go with keep_in_place), suppressed?, name? (left out, an automatic name such as Rigid Joint1 follows a changed type and the reply gives the new one; any other stays); the joint re-solves, keeping \
              its limits and expressions (a relation's values start again where its parts are); an edit that places it again (not a rename alone) \
              meets a loop it closes as joint.create does, turning an angle a half turn where only that meets it",
         ),
@@ -513,6 +514,7 @@ fn joint_matches_except_values(a: &solidcraft_doc::joints::Joint, b: &solidcraft
         constraint,
         center_faces,
         dynamics,
+        reverse,
     } = a;
     *id == b.id
         && *name == b.name
@@ -533,6 +535,7 @@ fn joint_matches_except_values(a: &solidcraft_doc::joints::Joint, b: &solidcraft
         && *constraint == b.constraint
         && *center_faces == b.center_faces
         && *dynamics == b.dynamics
+        && *reverse == b.reverse
 }
 
 /// True when only joint DOF values and occurrence placements differ between `before` and `after`.
@@ -3383,6 +3386,16 @@ fn joint(s: &mut Session, p: &Value) -> Result<Value> {
     add_joint(s, j, p, picked, cmd)
 }
 
+/// The `reverse` of joint.create and joint.edit (#33564), for a joint of `kind`: only a revolute
+/// joint turns one way, so `true` for any other type is refused rather than kept and not used.
+fn reverse_param(p: &Value, kind: JointKind, cmd: &str) -> Result<Option<bool>> {
+    let reverse = bool_(p, "reverse");
+    if reverse == Some(true) && kind != JointKind::Revolute {
+        return Err(bad(cmd, "`reverse` takes a revolute joint"));
+    }
+    Ok(reverse)
+}
+
 /// A joint of `kind` between origins `a` and `b`, with the values, limits, flip, offset, angle and
 /// name `p` gives (as joint.create reads them), not yet added.
 fn new_joint(s: &mut Session, p: &Value, kind: JointKind, a: JointOrigin, b: JointOrigin, cmd: &str) -> Result<Joint> {
@@ -3429,6 +3442,7 @@ fn new_joint(s: &mut Session, p: &Value, kind: JointKind, a: JointOrigin, b: Joi
         constraint: None,
         center_faces: false,
         dynamics: Vec::new(),
+        reverse: reverse_param(p, kind, cmd)?.unwrap_or(false),
     };
     // No angle given: B keeps its turn about the joint's axis where a half turn would otherwise
     // come only from how its origin's x was chosen. (An angle relation's angle is its tilt.)
@@ -3504,6 +3518,7 @@ fn as_built(s: &mut Session, p: &Value) -> Result<Value> {
         constraint: None,
         center_faces: false,
         dynamics: Vec::new(),
+        reverse: false,
     };
     add_joint(s, j, p, picked, cmd)
 }
@@ -3642,6 +3657,7 @@ fn rigid_group(s: &mut Session, p: &Value) -> Result<Value> {
                 constraint: None,
                 center_faces: false,
                 dynamics: Vec::new(),
+                reverse: false,
             });
         }
     }
@@ -5343,6 +5359,7 @@ fn edited_name(s: &Session, id: u64, p: &Value, called: &str) -> Result<Option<S
 fn apply_joint_kind_change(j: &mut Joint, k: JointKind, plain: bool) {
     let was = j.kind;
     j.kind = k;
+    j.reverse &= k == JointKind::Revolute;
     // A constraint changed to another kind of joint is a plain joint now: its tag would keep
     // restarting it, and a tangent's gap expression would leave the radius out of its offset.
     if k != was && plain {
@@ -5527,6 +5544,10 @@ pub(super) fn edit_joint(s: &mut Session, p: &Value, plain: bool) -> Result<Valu
     if let Some(k) = kind {
         kind_change_keeps_links(s, id, k, cmd)?;
     }
+    let reverse = match kind.or_else(|| s.doc.joint(id).map(|j| j.kind)) {
+        Some(k) => reverse_param(p, k, cmd)?,
+        None => None,
+    };
     let offset = match p.get("offset") {
         Some(v) => Some(value(s, v, false, cmd)?),
         None => None,
@@ -5609,6 +5630,9 @@ pub(super) fn edit_joint(s: &mut Session, p: &Value, plain: bool) -> Result<Valu
         }
         if let Some(k) = kind {
             apply_joint_kind_change(&mut candidate, k, plain);
+        }
+        if let Some(r) = reverse {
+            candidate.reverse = r;
         }
         if let Some(n) = name {
             candidate.name = n;
@@ -5741,6 +5765,7 @@ pub(super) fn edit_joint(s: &mut Session, p: &Value, plain: bool) -> Result<Valu
     let Some(j) = doc.assembly.joints.iter_mut().find(|j| j.id == id) else { return Err(bad(cmd, "joint")) };
     // As they were: Edit Joint sends the type, offset and flip with every edit, changed or not.
     let (was_kind, was_offset, was_offset_xy, was_flip, was_suppressed) = (j.kind, j.offset, j.offset_xy, j.flip, j.suppressed);
+    let turns_other_way = reverse.is_some_and(|r| r != j.reverse);
     if let Some(a) = a {
         j.a = a;
     }
@@ -5775,6 +5800,9 @@ pub(super) fn edit_joint(s: &mut Session, p: &Value, plain: bool) -> Result<Valu
     }
     if let Some(f) = bool_(p, "flip") {
         j.flip = f;
+    }
+    if let Some(r) = reverse {
+        j.reverse = r;
     }
     if let Some(n) = name {
         j.name = n;
@@ -5813,7 +5841,8 @@ pub(super) fn edit_joint(s: &mut Session, p: &Value, plain: bool) -> Result<Valu
         && offset.is_none_or(|o| (o - was_offset).abs() <= 1e-9)
         && offset_x.is_none_or(|x| (x - was_offset_xy[0]).abs() <= 1e-9)
         && offset_y.is_none_or(|y| (y - was_offset_xy[1]).abs() <= 1e-9)
-        && bool_(p, "flip").is_none_or(|f| f == was_flip);
+        && bool_(p, "flip").is_none_or(|f| f == was_flip)
+        && !turns_other_way;
     // Otherwise a relation or a constraint whose type, offset, tilt or flip changes, or whose
     // sides move, starts again from where its parts are.
     // Alignment changes the joint's local basis, not the authored motion coordinates.
@@ -5825,10 +5854,18 @@ pub(super) fn edit_joint(s: &mut Session, p: &Value, plain: bool) -> Result<Valu
         && offset_x.is_none_or(|x| (x - was_offset_xy[0]).abs() <= 1e-9)
         && offset_y.is_none_or(|y| (y - was_offset_xy[1]).abs() <= 1e-9)
         && angle.is_none()
-        && bool_(p, "flip").is_none_or(|f| f == was_flip);
+        && bool_(p, "flip").is_none_or(|f| f == was_flip)
+        && !turns_other_way;
     let reseat = !alignment_only
         && !tilt_only
-        && (kind.is_some() || offset.is_some() || offset_x.is_some() || offset_y.is_some() || angle.is_some() || p.get("flip").is_some() || sides);
+        && (kind.is_some()
+            || offset.is_some()
+            || offset_x.is_some()
+            || offset_y.is_some()
+            || angle.is_some()
+            || p.get("flip").is_some()
+            || turns_other_way
+            || sides);
     if reseat || kind.is_some() {
         s.pending_joint_bases.remove(&id);
     }
@@ -5996,7 +6033,7 @@ fn list(s: &mut Session, p: &Value) -> Result<Value> {
                 origins
                     .world(o)
                     .ok()
-                    .map(|m| if is_a { j.offset_frame_a(m) } else { m })
+                    .map(|m| if is_a { j.lateral_frame_a(m) } else { m })
                     .map(|m| JointFrame { origin: [m[3][0], m[3][1], m[3][2]], z: [m[2][0], m[2][1], m[2][2]] })
             };
             // `offset` is measured along a's frame z, which the lateral offsets leave as it is:
@@ -6012,6 +6049,7 @@ fn list(s: &mut Session, p: &Value) -> Result<Value> {
                 b_inside: j.b.inside.clone(),
                 values: named_value_list(j, vals.get(&j.id).map(Vec::as_slice).unwrap_or(&j.values)),
                 flip: j.flip,
+                reverse: j.turns_back(),
                 offset: j.offset,
                 offset_xy: j.offset_xy,
                 angle: expr::round_reported(j.angle.to_degrees()),

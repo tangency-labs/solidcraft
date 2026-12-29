@@ -131,6 +131,7 @@ fn joint_json(s: &Session, found: &Lookup, sol: &joints::Solution, j: &Joint, q:
         inactive,
         visible: s.joint_visible(j.id),
         flip: j.flip,
+        reverse: j.turns_back(),
         offset: j.offset,
         offset_xy: j.offset_xy,
         offset_axis_world,
@@ -174,7 +175,7 @@ fn side_json(found: &Lookup, o: &JointOrigin, joint: Option<&Joint>) -> JointSid
     };
     match found.origin_world(o) {
         Ok(m) => {
-            let m = joint.map_or(m, |j| j.offset_frame_a(m));
+            let m = joint.map_or(m, |j| j.lateral_frame_a(m));
             v.resolves = true;
             v.frame = Some(WorldFrame { origin: [m[3][0], m[3][1], m[3][2]], z: [m[2][0], m[2][1], m[2][2]], x: [m[0][0], m[0][1], m[0][2]] });
         }

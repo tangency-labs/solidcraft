@@ -712,7 +712,7 @@ script_fields! {
 }
 script_fields! {
     solidcraft_doc::joints::Joint,
-    handled: [id, name, kind, a, b, values, limits, flip, offset, offset_xy, angle, suppressed, exprs, constraint],
+    handled: [id, name, kind, a, b, values, limits, flip, offset, offset_xy, angle, suppressed, exprs, constraint, reverse],
     reported: [captured, dynamics],
     other: [base_values, base_exprs, starts_at, center_faces],
 }
@@ -1363,6 +1363,9 @@ fn timeline_steps(
         }
         if j.flip {
             o.insert("flip".into(), json!(true));
+        }
+        if j.turns_back() {
+            o.insert("reverse".into(), json!(true));
         }
         // The offset and the rest angle travel as they are stored, zero
         // included: a value left out would be re-inferred at creation from

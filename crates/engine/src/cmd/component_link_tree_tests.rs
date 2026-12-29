@@ -4849,6 +4849,7 @@ fn source_tree_names_second_place_joint_and_keeps_it_separate_from_not_found() {
         starts_at: None,
         constraint: None,
         dynamics: Vec::new(),
+        reverse: false,
         center_faces: false,
     };
 
