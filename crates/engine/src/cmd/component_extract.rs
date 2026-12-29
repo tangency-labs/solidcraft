@@ -2476,7 +2476,8 @@ fn placed_inside(s: &Session, comp: u64, at: &[u64], ids: &BTreeSet<u64>) -> std
 /// part, so each linked body is one placement and no two are the same one: the body that has the
 /// name it has here, if that is the same solid at the same place, else another one that is (names
 /// can be exchanged here). One that none is (this design cut it, say) is told by its name alone:
-/// the caller compares the whole design. A linked body with none is an error.
+/// the caller compares the whole design. Where that leaves one with none, the names alone tell all of
+/// them, and it is an error if one has no body of its name.
 fn placements_of_linked(s: &Session, old_bodies: &[&ModelBody], next: &Session, placed: &[PlacedBody]) -> std::result::Result<Vec<usize>, String> {
     // Each is measured once, however many there are to compare.
     let shape = |b: &ModelBody, frame: &Mat| {
@@ -2505,11 +2506,18 @@ fn placements_of_linked(s: &Session, old_bodies: &[&ModelBody], next: &Session, 
         }
     }
     let mut out = Vec::with_capacity(old_bodies.len());
+    let mut missing = None;
     for (old, slot) in old_bodies.iter().zip(found) {
-        let at = slot.or_else(|| named(old).filter(|at| free.contains(at)));
-        out.push(at.ok_or_else(|| format!("the history doesn't build body {} as this design has it", old.name))?);
+        match slot.or_else(|| named(old).filter(|at| free.contains(at))) {
+            Some(at) => out.push(at),
+            None => missing = missing.or(Some(old)),
+        }
     }
-    Ok(out)
+    let Some(missing) = missing else { return Ok(out) };
+    // Until the cuts and joins made here know the history's faces ([`rename_kept_pieces`]), a piece
+    // can have the name of another, and the shapes of some then tell the wrong ones apart.
+    let all_named: Option<Vec<usize>> = old_bodies.iter().map(|old| named(old)).collect();
+    all_named.ok_or_else(|| format!("the history doesn't build body {} as this design has it", missing.name))
 }
 
 /// A design with a linked design's history built in place of the linked bodies.
