@@ -5748,11 +5748,22 @@ fn world_move(s: &Session, p: &Value) -> Result<Value> {
 /// A copying move of components (`occurrences`, with `copy`): each picked placement's component is
 /// copied as an independent component, as Paste New copies it (`component.paste_new`), placed where
 /// the placement is; the copy then moves by the move's translation and turn in the world, as
-/// `occurrence.move` moves a placement. The bodies listed are copied as bodies (see
-/// `move_body_feature`) in the same command, so the whole move is one undo step.
+/// `occurrence.move` moves a placement. That move is a Capture Position step after the copy's
+/// features, so they build where the original's do and keep its shape (#42663). The bodies listed
+/// are copied as bodies (see `move_body_feature`) in the same command, so the whole move is one
+/// undo step.
 fn copy_components(s: &mut Session, p: &Value, paths: Vec<Vec<u64>>) -> Result<Value> {
     let cmd = "solid.move";
-    let transform = world_move(s, p)?;
+    // Checked as numbers, then given as typed: the step keeps the expressions, as Move does.
+    let mut transform = world_move(s, p)?;
+    for key in ["translate", "origin"] {
+        if let Some(typed) = point_param(s, p, key, cmd)? {
+            transform[key] = json!(typed);
+        }
+    }
+    if let Some(angle) = expr(p, "angle") {
+        transform["angle"] = json!(angle);
+    }
     let paste = super::find_command("component.paste_new").ok_or_else(|| EngineError::UnknownCommand("component.paste_new".into()))?;
     let mover = super::find_command("occurrence.move").ok_or_else(|| EngineError::UnknownCommand("occurrence.move".into()))?;
     // A component inside another one copied here comes with its parent's copy.
@@ -5792,9 +5803,11 @@ fn copy_components(s: &mut Session, p: &Value, paths: Vec<Vec<u64>>) -> Result<V
         q["occurrence"] = json!(copy);
         q["path"] = json!(at);
         q["space"] = json!("world");
+        q["capture"] = json!(false);
         mover.run_nested(s, &q)?;
         copies.push(copy);
     }
+    super::component::capture_moves_of(s, &copies)?;
     // The reply is a solid.move reply: the bodies' feature reply, with the copies made alongside.
     let mut out = match (split, bodies) {
         (Some(moves), _) => move_split(s, &moves)?,
