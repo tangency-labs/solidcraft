@@ -213,6 +213,7 @@ impl Default for State {
             show_combination: true,
             context: Default::default(),
             section: Vec::new(),
+            dialog_frame: None,
             curves: Default::default(),
             diagnostics: Default::default(),
             extrusion: Default::default(),
