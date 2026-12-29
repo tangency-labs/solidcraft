@@ -3093,8 +3093,8 @@ fn shell_tangent_chain_highlights_and_counts_faces_without_saving_extra_picks() 
     };
     assert_eq!(shown(&h.app).len(), 3, "the top, round and front are one tangent chain");
     assert!(h.widget("3 selected").is_some());
-    let explanation = "Faces picked: 1. Tangent Chain adds 2.";
-    assert!(h.widget(explanation).is_some());
+    assert!(h.widget("Faces picked: 1. Tangent Chain adds 2.").is_some());
+    let hint = || crate::scenario::handle_at("dialog:hint:shell_chain_faces");
     let d = h.app.dialog.as_ref().unwrap();
     assert_eq!(d.inputs[0].items, vec![top.clone()]);
     assert_eq!(apply_commands(&h.app, d).unwrap()[0].1["faces"].as_array().unwrap().len(), 1);
@@ -3103,16 +3103,16 @@ fn shell_tangent_chain_highlights_and_counts_faces_without_saving_extra_picks() 
     h.frames(3);
     assert_eq!(shown(&h.app).len(), 1);
     assert!(h.widget("1 selected").is_some());
-    assert!(h.widget(explanation).is_none());
+    assert!(hint().is_none());
     assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].items, vec![top]);
 
     h.step(&json!({"click":{"handle":"dialog:Tangent Chain"}})).unwrap();
     h.frames(3);
     assert_eq!(shown(&h.app).len(), 3);
-    assert!(h.widget(explanation).is_some());
+    assert!(hint().is_some());
     h.step(&json!({"click":{"handle":"dialog:clear:Faces/Body"}})).unwrap();
     h.frames(3);
-    assert!(h.widget(explanation).is_none());
+    assert!(hint().is_none());
     assert!(h.app.dialog.as_ref().unwrap().highlighted(&h.app.session).is_empty(), "clear must also clear the expanded highlight");
 }
 
