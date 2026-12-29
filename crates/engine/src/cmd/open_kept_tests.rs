@@ -1141,6 +1141,59 @@ fn a_piece_an_edit_splits_off_a_hidden_body_stays_hidden() {
     crate::wait_for_kept_designs();
 }
 
+/// A 30 x 10 x 10 block cut in two by a slit from x = 18 to 20: `A`, 18 long, and `A (1)`, 10 long.
+/// Saved by a build that made `A` otherwise, `A` is kept as saved, and the piece goes by how much of
+/// its material that `A` has (#44181):
+/// - a slit 5 deep left the block whole, 3000 - 100: all of the piece, which goes with nothing said,
+///   also where a Move took the block away and moves only `A` now;
+/// - the block 25 long, the slit 5 deep, 2500 - 100: half of the piece, which is left out, and said;
+/// - the block 12 high, all cut away from x = 18 on, 18 x 10 x 12: nothing of the piece, which is
+///   shown, and said.
+#[test]
+fn a_piece_split_off_a_kept_body_goes_by_what_the_saved_body_has_of_it() {
+    let design = |[length, height]: [i32; 2], [wide, from]: [i32; 2], moved: bool| {
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"body_name": "A", "length": length, "width": 10, "height": height, "corner": [0, 0, 0]})).unwrap();
+        let slit = json!({"name": "Slit", "length": wide, "width": 12, "height": 20, "corner": [18, -1, from], "operation": "cut", "targets": ["A"]});
+        s.execute("solid.box", &slit).unwrap();
+        if moved {
+            s.execute("solid.move", &json!({"bodies": ["A"], "translate": [0, 50, 0]})).unwrap();
+        }
+        s
+    };
+    let rounded = |s: &Session| volumes(s).into_iter().map(|(name, v)| (name, v.round() as i64)).collect::<Vec<_>>();
+    let shown = "A (1) (1000.000 mm³) was not in the design when it was saved";
+    let left_out = "This version also builds A (1) (from Slit), which the saved design didn't have. It is left out with A";
+    let dir = tempfile::tempdir().unwrap();
+    for (block, slit, moved, kept, says) in [
+        ([30, 10], [2, 5], false, 2900, None),
+        ([30, 10], [2, 5], true, 2900, None),
+        ([25, 10], [2, 5], false, 2400, Some(left_out)),
+        ([30, 12], [30, -1], false, 2160, Some(shown)),
+        ([30, 12], [30, -1], true, 2160, Some(shown)),
+    ] {
+        let case = format!("{block:?} {slit:?} {moved}");
+        let (now, older) = (design([30, 10], [2, -1], moved), design(block, slit, moved));
+        assert_eq!(rounded(&now), [("A".to_string(), 1800), ("A (1)".to_string(), 1000)], "{case}");
+        assert_eq!(rounded(&older), [("A".to_string(), kept)], "{case}");
+        let path = with_stale_model(dir.path(), "split.sc", &now.doc, &older.model.saved(&older.doc).unwrap());
+        let mut s = Session::default();
+        let said = warnings(&s.execute("doc.open", &json!({"path": path})).unwrap());
+        assert!(said.contains("A came out differently"), "{case}: {said}");
+        for text in [shown, left_out] {
+            assert_eq!(said.matches(text).count(), usize::from(says == Some(text)), "{case}: {said}");
+        }
+        let mut want = vec![("A (1)".to_string(), 1000), ("A".to_string(), kept)];
+        want.retain(|(name, _)| name == "A" || says == Some(shown));
+        let mut bodies = rounded(&s);
+        bodies.sort_by_key(|(_, v)| *v);
+        assert_eq!(bodies, want, "{case}: {said}");
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(rounded(&s), rounded(&now), "{case}: rebuilt");
+    }
+    crate::wait_for_kept_designs();
+}
+
 /// What was put on the faces of a kept body follows to the rebuilt one: a sketch on its top face
 /// with a boss, and that face's colour, though an edit made the face longer since. The fixture is a
 /// 40 x 40 x 10 plate saved by 0.67.0 whose chamfered bore this version rebuilds differently.

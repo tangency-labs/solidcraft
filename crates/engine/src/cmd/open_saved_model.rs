@@ -18,7 +18,9 @@
 //! A body the rebuild has and the saved model has not is left out by a Remove feature where the step
 //! that makes it built when the design was saved too, and said: the design opens as saved. One of a
 //! step refused then, of an import or of a link is shown, and said. One that a body kept as it was
-//! saved already contains goes with the rebuilt one.
+//! saved already contains goes with the rebuilt one. A piece a later step splits off a kept body is
+//! shown, and said, where no kept body has any of its material, as it is beside a body that came out
+//! the same; where one has part of it, it is left out with that body, and said ([`Held`], #44181).
 //! A sketch whose curves the rebuild put somewhere else, or no longer solves, is shown as rebuilt, and said
 //! ([`sketches_differing`]): there is no saved copy of a sketch to keep, and a body made from it is kept as above.
 //! A step that built when the design was saved and fails now is named. The bodies it works on that
@@ -2307,6 +2309,53 @@ fn moved_with(piece: &ModelBody, whole: &ModelBody) -> Option<solidcraft_kernel:
     solidcraft_kernel::transform_matrix(&piece.body, since).ok()
 }
 
+/// How much of a rebuilt body's material a saved one has.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Held {
+    /// None: they are apart, or only touch.
+    Nothing,
+    /// Some of it, or it could not be worked out.
+    Part,
+    Whole,
+}
+
+/// How much of `piece`, a body of `rebuilt`, the saved body `saved` has: where the piece is, or
+/// where it would be had it been moved with that body ([`moved_with`]).
+fn held_by(piece: &ModelBody, saved: &ModelBody, rebuilt: &ModelState) -> Held {
+    let whole = rebuilt.body(&saved.name).unwrap_or(saved);
+    let moved = (piece.support_frame() != whole.support_frame()).then(|| moved_with(piece, whole));
+    let places = || std::iter::once(&piece.body).chain(moved.iter().flatten());
+    // Sheets have no inside to share, so nothing says that two are apart.
+    let solid = [piece, saved].iter().all(|body| !body.sheet && !body.body.is_surface());
+    // Asked first: a piece that fills a cavity touches the body all round and has none of it.
+    if solid && !matches!(moved, Some(None)) && places().all(|there| solidcraft_kernel::interiors_disjoint(there, &saved.body) == Some(true)) {
+        Held::Nothing
+    } else if places().any(|there| lies_in(there, &saved.body)) {
+        Held::Whole
+    } else {
+        Held::Part
+    }
+}
+
+/// Those of the bodies `removed` with a kept body that stay in the design: the pieces a later step
+/// splits off, of whose material the kept bodies have nothing (`held`). A piece of a body that is
+/// left out for being new goes with it: one more of a saved body's own step, or a copy.
+fn pieces_beside(saved: &ModelState, rebuilt: &ModelState, removed: &BTreeSet<String>, held: impl Fn(&ModelBody) -> Held) -> BTreeSet<String> {
+    let new = || removed.iter().filter(|name| saved.body(name).is_none()).filter_map(|name| rebuilt.body(name));
+    if new().all(|body| body.split_from.is_none()) {
+        return BTreeSet::new();
+    }
+    let left_out = |body: &&ModelBody| one_more_of_its_step(saved, body) || body.split_from.is_none() && held(body) == Held::Nothing;
+    let mut go: BTreeSet<String> = new().filter(left_out).map(|body| body.name.clone()).collect();
+    add_split_pieces(&mut go, saved, rebuilt);
+    new().filter(|body| body.split_from.is_some() && !go.contains(&body.name) && held(body) == Held::Nothing).map(|body| body.name.clone()).collect()
+}
+
+/// Whether the step that made the rebuilt body `body` made one of the bodies of `saved` too.
+fn one_more_of_its_step(saved: &ModelState, body: &ModelBody) -> bool {
+    saved.bodies.iter().any(|b| b.feature == body.feature)
+}
+
 /// [`keep_saved_model`] for the design `s`, edited since it opened. Of the bodies that came out
 /// differently from the design as it opened, one the edit changed or took away is shown as the
 /// edit leaves it, which is said: the saved shape is older than the edit. The others are kept as
@@ -2636,20 +2685,33 @@ fn keep_bodies(
             let mut own = BTreeSet::from([body.name.clone()]);
             add_split_pieces(&mut own, saved_state, &rebuilt);
             own.extend(renamed.get(body.name.as_str()).into_iter().flatten().cloned());
-            // Of a body that is not built any more, only others it contains are left to take away.
-            let others = !*still_built && !stood_for.is_subset(&own);
-            let mut removed = stood_for;
+            let mut removed = stood_for.clone();
             removed.extend(renamed.get(body.name.as_str()).into_iter().flatten().cloned());
             let made = of_saved.iter().filter(|(name, holder)| **holder == body.name && !apart.contains(*name));
             removed.extend(made.map(|(name, _)| name.clone()));
-            removed.retain(|name| !gone.contains(name) && !shown(name));
+            // A piece whose material none of the kept bodies has is in the design nowhere else.
+            let held = |piece: &ModelBody| candidates.iter().map(|(by, ..)| held_by(piece, by, &rebuilt)).max().unwrap_or(Held::Nothing);
+            let beside = pieces_beside(saved_state, &rebuilt, &removed, held);
+            removed.retain(|name| !gone.contains(name) && !shown(name) && !beside.contains(name));
+            // Of a body that is not built any more, only others it contains are left to take away.
+            let others = !*still_built && stood_for.iter().any(|name| !own.contains(name) && !beside.contains(name));
+            // The new ones the kept bodies have not all of: that they are left out is said.
+            let is_renamed = |name: &String| renamed.values().flatten().any(|other| other == name);
+            let left_out: Vec<String> = removed
+                .iter()
+                .filter(|name| saved_state.body(name).is_none() && !is_renamed(name))
+                .filter_map(|name| rebuilt.body(name))
+                .filter(|new| new.split_from.is_some() || one_more_of_its_step(saved_state, new) && !of_saved.contains_key(&new.name))
+                .filter(|new| held(new) != Held::Whole)
+                .map(|new| new.name.clone())
+                .collect();
             if !*still_built {
                 removed.remove(&body.name);
             }
             let removed: Vec<BodyName> = removed.into_iter().map(BodyName).collect();
             match keep_body(&mut doc, &before.doc, body, (&removed, others), frozen) {
                 Ok(k) => {
-                    kept.push(Kept { index: i, why: why.clone(), ..k });
+                    kept.push(Kept { index: i, why: why.clone(), left_out, ..k });
                     gone.extend(removed.into_iter().map(|b| b.0));
                 }
                 Err(e) => {
@@ -2806,21 +2868,16 @@ fn keep_bodies(
             )
         }));
     }
-    // A new piece of the step of a body kept as saved went with it: said, unless it is a saved body
-    // under another name or made of one.
+    // A new body that went with a body kept as saved is said, where that one has not all of it.
     let with_kept: Vec<String> = kept
         .iter()
-        .filter_map(|k| saved_state.body(&k.body))
-        .flat_map(|body| more_bodies(saved_state, &rebuilt, body, &spent).into_iter().map(move |name| (name, body)))
-        .filter(|(name, _)| !of_saved.contains_key(name) && !renamed.values().flatten().any(|other| other == name))
-        .filter_map(|(name, body)| Some((rebuilt.body(&name)?, body)))
-        .filter(|(new, body)| !lies_in(&new.body, &body.body))
-        .map(|(new, body)| {
+        .flat_map(|k| k.left_out.iter().filter_map(|name| Some((rebuilt.body(name)?, k))))
+        .map(|(new, k)| {
             format!(
                 "This version also builds {}{}, which the saved design didn't have. It is left out with {}, which is kept as it was saved; Undo shows it",
                 new.name,
                 before_doc.feature(new.feature).map_or_else(String::new, |f| format!(" (from {})", f.name)),
-                body.name
+                k.body
             )
         })
         .collect();
@@ -2859,6 +2916,8 @@ struct Kept {
     base: String,
     base_id: u64,
     map: std::collections::BTreeMap<String, Option<String>>,
+    /// The new bodies left out with it that the saved bodies have not all of.
+    left_out: Vec<String>,
 }
 
 /// Take the bodies the saved model lacks away with a Remove feature where the history marker is,
@@ -2965,7 +3024,7 @@ fn keep_body(
         }
     }
     *doc = next;
-    Ok(Kept { index: 0, body: body.name.clone(), why: String::new(), base: base_name, base_id: base, map })
+    Ok(Kept { body: body.name.clone(), base: base_name, base_id: base, map, ..Kept::default() })
 }
 
 /// The rebuild of a design that opened as another build's saved model ([`Session::recheck`]):
