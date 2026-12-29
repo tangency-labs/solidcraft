@@ -787,7 +787,7 @@ fn walls_to_try(thickness: f64, failure: &SmError) -> Vec<f64> {
 /// must not be lost behind the first refusal, which names a cause in the body where the kernel
 /// failed (#34749 review).
 pub(crate) fn answers(refusal: Option<&KernelError>, redrawn: bool) -> bool {
-    refusal.is_none_or(|e| crate::smlib_boolean::stopped(e) || (redrawn && matches!(e, KernelError::Internal(_))))
+    refusal.is_none_or(|e| crate::smlib_boolean::stopped(e) || (redrawn && ends_the_search(e)))
 }
 
 /// A refusal, and whether its wall had been drawn before.
@@ -817,12 +817,17 @@ pub(crate) fn stands_as_drawn<T, E>(done: &std::result::Result<T, Drawn<E>>, err
     }
 }
 
-/// Whether `e` is no refusal of the wall: the run was stopped, or failed inside, or its failure
-/// code is a defect (#35649 review: the kernel's own mating step failed), which must not be worded
-/// as a wall to change. No other wall is tried after it, and it is the answer.
-/// Pinned by `a_defect_of_the_mated_retry_is_its_answer`.
+/// Whether `e` is no refusal of the wall: the run was stopped, or failed inside, by a panic or by a
+/// statement of its own that the kernel broke, or its failure code is a defect (#35649 review: the
+/// kernel's own mating step failed), which must not be worded as a wall to change. No other wall is
+/// tried after it, and it is the answer.
+/// Pinned by `a_kernel_s_own_defect_ends_the_search` and `a_defect_of_the_mated_retry_is_its_answer`.
 pub fn ends_the_search(e: &KernelError) -> bool {
-    matches!(e, KernelError::Stopped(_) | KernelError::Internal(_)) || crate::failure::code_for(e).is_some_and(|c| c.class == "defect")
+    match e {
+        KernelError::Stopped(_) | KernelError::Internal(_) => true,
+        KernelError::Wrapper { error, .. } if error.offset == Some(solidcraft_kernel_api::OffsetCause::Defect) => true,
+        _ => crate::failure::code_for(e).is_some_and(|c| c.class == "defect"),
+    }
 }
 
 /// The first of `walls` that `builds`, each a whole shell, tried beside each other

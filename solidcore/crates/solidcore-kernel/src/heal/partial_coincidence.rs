@@ -372,13 +372,15 @@ where
         )
     }));
     let keep = matches!(outcome, Ok(Ok(true)));
-    if let (Some(scope), Some(context)) = (scope, env.context.as_deref_mut()) {
-        context.close_candidate(scope, keep);
-    }
+    // the stores are settled before an observer is called: one that panics, in a scope refused here
+    // too (calls of an edit that ended elsewhere may wait there), would leave them half undone
     let copied = env.records.settle_undo(records, keep);
     k.work_counters.add_heal_undo_records(copied);
     if !keep {
         *env.attributes = saved_attributes;
+    }
+    if let (Some(scope), Some(context)) = (scope, env.context.as_deref_mut()) {
+        context.close_candidate(scope, keep);
     }
     match outcome {
         Ok(out) => out,
@@ -3781,6 +3783,67 @@ mod tests {
             !events.lock().unwrap().is_empty(),
             "a kept candidate's calls were dropped"
         );
+    }
+
+    /// (solidcraft#40645 review) An observer that panics as the candidate's calls are told finds its
+    /// records settled: called before that, it left their undo log running, which the next
+    /// candidate then took for one around itself.
+    #[test]
+    fn an_observer_that_panics_leaves_no_undo_log_running() {
+        use crate::geom::attribute::{AttributeStore, ObjectKey};
+        use crate::geom::context::{Context, NotifyCallback};
+        use crate::geom::object::{notify, NotifyOperation, ObjectRef};
+        use crate::topology::edge::NotifyEnv;
+        use crate::topology::topology::NotifyRecords;
+        use std::panic::{catch_unwind, AssertUnwindSafe};
+
+        #[derive(Debug)]
+        struct Panics;
+        impl NotifyCallback for Panics {
+            fn execute(
+                &mut self,
+                _: NotifyOperation,
+                _: ObjectRef,
+                _: Option<ObjectRef>,
+                _: Option<ObjectRef>,
+                _: Option<ObjectRef>,
+            ) -> crate::error::Result<()> {
+                panic!("the observer panics");
+            }
+        }
+        let mut context = Context::default();
+        context.set_user_notify_callback(Some(Box::new(Panics)));
+        let mut records = NotifyRecords::new();
+        let mut attributes = AttributeStore::default();
+        let key_of = |_: crate::error::EntityRef| ObjectRef {
+            type_code: crate::topology::edge::TYPE,
+            key: ObjectKey(7),
+        };
+        let edge = key_of(crate::error::EntityRef::Edge(crate::EdgeId::from_index(0)));
+        let mut env = NotifyEnv {
+            records: &mut records,
+            attributes: &mut attributes,
+            context: Some(&mut context),
+            key_of: &key_of,
+        };
+        let mut k = Kernel::default();
+        let (mut b, _) = pin_with_wide_top_corners(&mut k);
+        let destroyed = NotifyOperation::Destruction;
+        let told = catch_unwind(AssertUnwindSafe(|| {
+            super::try_with_rollback_env(&mut k, &mut b, &mut env, 0.0, 0.0, &[], |_, _, env| {
+                notify(
+                    env.context.as_deref_mut(),
+                    destroyed,
+                    edge,
+                    None,
+                    None,
+                    None,
+                );
+                Ok(true)
+            })
+        }));
+        assert!(told.is_err(), "the observer was not called");
+        assert!(!records.logs_for_undo());
     }
 
     /// A candidate that unwinds is refused like one that fails: its observer calls are dropped,

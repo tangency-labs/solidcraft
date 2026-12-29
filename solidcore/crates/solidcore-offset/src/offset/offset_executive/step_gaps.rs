@@ -99,6 +99,63 @@ impl LoopGaps {
             Self::PastTolerance => edge_tolerance,
         }
     }
+
+    /// Whether a gap past `tol` whose ends lie `to_vertex` from their vertex is left to the vertex's
+    /// own tolerance `vertex_tolerance`: both ends within it. In the run that closes the narrow gaps
+    /// too, one with an end at the vertex is bridged instead, and in the run that grows no corner
+    /// every one is.
+    fn covered(self, to_vertex: [f64; 2], tol: f64, vertex_tolerance: f64) -> bool {
+        let [one, other] = to_vertex;
+        let bridged = match self {
+            Self::PastTenTolerances => false,
+            Self::PastTolerance => (one <= tol) != (other <= tol),
+            Self::BridgedPastTenTolerances => true,
+        };
+        !bridged && one <= vertex_tolerance && other <= vertex_tolerance
+    }
+
+    /// Whether the scan sees a joint's gap of length `gap` now and would pass it over once an edge's
+    /// tolerance is raised: `tol` and `vertex_tolerance` before and after the raise.
+    /// Pinned by `a_raise_that_covers_the_far_joint_hides_it`.
+    fn hidden(
+        self,
+        gap: f64,
+        to_vertex: [f64; 2],
+        [before, after]: [f64; 2],
+        [own, raised]: [f64; 2],
+    ) -> bool {
+        let covered = |tol, vertex_tolerance| self.covered(to_vertex, tol, vertex_tolerance);
+        gap > before && (gap <= after || (!covered(before, own) && covered(after, raised)))
+    }
+}
+
+/// How [`OffsetExecutive::close_loop_gap`] closed a gap.
+enum GapClosed {
+    /// By a segment added to the loop: its ends as the loop runs, and its curve where it is not
+    /// straight.
+    Bridged(Point3, Point3, Option<BSplineCurve>),
+    /// By an edge cut back or squeezed out.
+    Trimmed,
+    /// By the vertex's grown tolerance: no edge changed.
+    Covered,
+}
+
+impl GapClosed {
+    /// What the corner's cap is told of a gap between `ends`: the segment, or where `cut_off_counts`
+    /// the stretch that a trim cut off. A gap that the vertex covers leaves neither: every edge
+    /// still runs its full length (#39522 review).
+    /// Pinned by `a_gap_the_vertex_covers_is_no_stretch_cut_off`.
+    fn stretch(
+        self,
+        ends: (Point3, Point3),
+        cut_off_counts: bool,
+    ) -> Option<(Point3, Point3, Option<BSplineCurve>)> {
+        match self {
+            Self::Bridged(from, to, bridge) => Some((from, to, bridge)),
+            Self::Trimmed => cut_off_counts.then_some((ends.0, ends.1, None)),
+            Self::Covered => None,
+        }
+    }
 }
 
 /// The gap search's passes per face (the fork's `lGuard`).
@@ -1596,14 +1653,8 @@ impl OffsetExecutive {
                         // (#37182), one with an end at the vertex is bridged instead, as there,
                         // and in the run that grows no corner every one is
                         let vt = (0.5 * b.vertex(v)?.tolerance).min(tolerance_gap(b));
-                        let bridged = match self.loop_gaps {
-                            LoopGaps::PastTenTolerances => false,
-                            LoopGaps::PastTolerance => {
-                                (end.distance(sv) <= tol) != (start.distance(sv) <= tol)
-                            }
-                            LoopGaps::BridgedPastTenTolerances => true,
-                        };
-                        if !bridged && end.distance(sv) <= vt && start.distance(sv) <= vt {
+                        let to_v = [end.distance(sv), start.distance(sv)];
+                        if self.loop_gaps.covered(to_v, tol, vt) {
                             continue;
                         }
                         // the original vertex the gap is the offset of: where the
@@ -1615,7 +1666,7 @@ impl OffsetExecutive {
                             Some(v0) => pinches_an_outline(original, v0)?,
                             None => false,
                         };
-                        let segment = if end.distance(sv) <= tol && start.distance(sv) > tol {
+                        let closure = if end.distance(sv) <= tol && start.distance(sv) > tol {
                             self.close_loop_gap(
                                 kernel,
                                 original,
@@ -1669,11 +1720,12 @@ impl OffsetExecutive {
                         };
                         // (#38064) a thickened sheet's gap closed by a trim instead: the stretch
                         // cut off, which the face across can still run along
-                        let trimmed = segment.is_none();
-                        let stretch = segment.or_else(|| {
-                            (self.create_offset_solid() && !pinched && vertex.is_some())
-                                .then_some((end, start, None))
-                        });
+                        // (one the vertex's tolerance covers cuts nothing off, #39522 review)
+                        let trimmed = matches!(closure, GapClosed::Trimmed);
+                        let stretch = closure.stretch(
+                            (end, start),
+                            self.create_offset_solid() && !pinched && vertex.is_some(),
+                        );
                         if let Some((from, to, bridge)) = stretch {
                             // (#21215) the segment as the face's offset face use runs: its
                             // loop here is the upward one, which runs the other way where
@@ -1964,7 +2016,7 @@ impl OffsetExecutive {
     /// `CloseLoopGap(pFace, pEdgeuse, bAtStart, crVertexPoint, dTol)`: one gap closed
     /// (see [`OffsetExecutive::close_loop_gaps`]). Returns the segment added to the face's
     /// loop, its ends as the loop runs and, where it is no straight segment, its curve
-    /// (see [`Self::section_bridge`]); `None` where an edge was trimmed instead.
+    /// (see [`Self::section_bridge`]), or which other way it was closed.
     ///
     /// Not in the fork (#21215): where the gap's end lies on the other edge at the vertex,
     /// the two edges meet at the gap's end, and that edge is trimmed to it and the vertex
@@ -1981,7 +2033,7 @@ impl OffsetExecutive {
         gap: Gap,
         notifications: &mut OffsetNotifications<'_>,
         closed_edges: &mut Vec<(FaceId, Option<(EdgeId, FaceId)>)>,
-    ) -> Result<Option<(Point3, Point3, Option<BSplineCurve>)>> {
+    ) -> Result<GapClosed> {
         let Gap {
             u,
             at_start,
@@ -2047,7 +2099,7 @@ impl OffsetExecutive {
                             closed_edges,
                         )?
                     {
-                        return Ok(None);
+                        return Ok(GapClosed::Trimmed);
                     }
                     // (fork 34318f4) elsewhere the vertex moved past the edge's end: the edge
                     // vanishes, the face turns inside out
@@ -2058,7 +2110,7 @@ impl OffsetExecutive {
                 let new_ivl = curve.natural_interval();
                 set_edge_curve(kernel, b, e, curve, notifications)?;
                 edge::set_interval(b, e, &new_ivl)?;
-                return Ok(None);
+                return Ok(GapClosed::Trimmed);
             }
             // (#34749) The vertex moved into the edge along the iso-parametric line the edge
             // runs on, but lies off the edge's curve by more than `tol` (0.0007 mm at the 2.5 mm
@@ -2246,7 +2298,7 @@ impl OffsetExecutive {
                         // (its vertices' tolerances follow, so each still covers the edge's,
                         // #34749 review)
                         edge::set_tolerance(b, e, value, true, true)?;
-                        return Ok(None);
+                        return Ok(GapClosed::Trimmed);
                     }
                     curve = untrimmed;
                 }
@@ -2275,7 +2327,7 @@ impl OffsetExecutive {
                 closed_edges,
             )?
         {
-            return Ok(None);
+            return Ok(GapClosed::Trimmed);
         }
 
         // (#21215) The gap's end on the other edge at the vertex: the two edges cross
@@ -2298,7 +2350,7 @@ impl OffsetExecutive {
                 closed_edges,
             )?
         {
-            return Ok(None);
+            return Ok(GapClosed::Trimmed);
         }
 
         // (#34749) A gap of a few tolerances (0.00012 to 0.00023 mm against 0.00001 at the
@@ -2341,7 +2393,7 @@ impl OffsetExecutive {
                     crate::topology::vertex::set_tolerance(b, v, grown, true, false)?;
                     self.corner_grown_over_gap = true;
                     offset_edges.note_changed();
-                    return Ok(None);
+                    return Ok(GapClosed::Covered);
                 }
             }
         }
@@ -2557,28 +2609,25 @@ impl OffsetExecutive {
         }
         // the segment as the face's loop runs: from the vertex to the gap where the gap is
         // at the edge use's start, else from the gap to the vertex
-        Ok(Some(if at_start {
-            (vertex_point, gap_end, bridge)
+        Ok(if at_start {
+            GapClosed::Bridged(vertex_point, gap_end, bridge)
         } else {
-            (gap_end, vertex_point, reversed(bridge)?)
-        }))
+            GapClosed::Bridged(gap_end, vertex_point, reversed(bridge)?)
+        })
     }
 
-    /// (#34749 review) Whether `segment`, a bridge about to be joined to edge `e` of face `f` or
-    /// the edge's edited curve, crosses any other edge of the face's loops
-    /// ([`super::crossing_loops::curves_cross`]). Only contacts at the segment's own two ends
-    /// are passed over (the edges it meets there); a contact anywhere else, the end of an
-    /// unrelated edge included, counts, and a search that fails counts as a crossing.
-    ///
-    /// # Errors
-    ///
-    /// A cancellation; those of the topology queries and the curves' evaluations.
     /// Whether a near trim of edge `e` to tolerance `value` leaves its far joint (at vertex
     /// `w`, where the edited curve ends at `far_end`) as the gap scan sees it: the scan skips a
     /// joint within ten times the larger tolerance of its two edges and the approximation's (or
     /// within it, [`LoopGaps::left_open`]), so a raised tolerance would hide a gap between the old
-    /// threshold and the new one. Such a trim is refused, and the far gap is closed on its own
-    /// (#34749 review).
+    /// threshold and the new one. The far vertex's tolerance grows with the edge's, and where the scan
+    /// takes both ends of a joint as covered by it ([`LoopGaps::covered`]), one of up to twice the new
+    /// tolerance would be hidden as well (#39522 review). Such a trim is refused, and the far gap is
+    /// closed on its own (#34749 review).
+    ///
+    /// # Errors
+    ///
+    /// Those of the topology queries and the curves' evaluations.
     #[allow(clippy::too_many_arguments)]
     fn far_joint_stays_seen(
         &self,
@@ -2593,6 +2642,8 @@ impl OffsetExecutive {
         let approx_tol = self.approximation_tol_3d();
         let fu = face2::upward_faceuse(b, f)?.ok_or_else(|| null("face without face use"))?;
         let own_tol = b.edge(e)?.tolerance;
+        let (at_w_point, own_vt) = (b.vertex(w)?.point, b.vertex(w)?.tolerance);
+        let most = tolerance_gap(b);
         for lu in b.faceuse(fu)?.loopuses.clone() {
             for other in eu::loopuse_edgeuses(b, lu)? {
                 let Some(o) = eu::edge(b, other)? else {
@@ -2622,8 +2673,13 @@ impl OffsetExecutive {
                 for t in at_w {
                     // each joint as the scan judges it, with this pair's own tolerances: a gap
                     // the scan sees now and would skip after the raise is hidden (#34749 review)
-                    let gap = curve.evaluate_point(kernel, t)?.distance(far_end);
-                    if gap > before && gap <= after {
+                    let end = curve.evaluate_point(kernel, t)?;
+                    let gap = end.distance(far_end);
+                    let to_w = [end.distance(at_w_point), far_end.distance(at_w_point)];
+                    // (half the tolerance, as the scan takes it)
+                    let of_w = [own_vt, max2(own_vt, value)].map(|vt| (0.5 * vt).min(most));
+                    let hidden = self.loop_gaps.hidden(gap, to_w, [before, after], of_w);
+                    if hidden {
                         return Ok(false);
                     }
                 }
@@ -7050,6 +7106,45 @@ mod tests {
         );
         give_back_curves(&mut b, &owners).unwrap();
         assert!(edges.iter().all(|&e| named(&b, e) == [given(e); 2]));
+    }
+
+    /// (solidcraft#39522 review) A near trim raises its edge to 2e-4, and with it the vertex of the
+    /// far joint, whose two ends lie 1.02e-4 to either side of it. The gap of 2.04e-4 is wider than
+    /// the raised tolerance, so the trim was let through; but both ends then lie within the vertex's,
+    /// and the run that closes the narrow gaps passes the joint over. One end at the vertex, or a
+    /// vertex that covered both before the raise, hides nothing.
+    #[test]
+    fn a_raise_that_covers_the_far_joint_hides_it() {
+        let hidden = |gaps: LoopGaps, gap, to_vertex, own| {
+            gaps.hidden(gap, to_vertex, [1e-5, 2e-4], [own, 2e-4])
+        };
+        let past = LoopGaps::PastTolerance;
+        assert!(hidden(past, 2.04e-4, [1.02e-4; 2], 1e-5));
+        assert!(
+            hidden(past, 1.5e-4, [0.0, 1.5e-4], 1e-5),
+            "within the raise"
+        );
+        assert!(!hidden(past, 2.04e-4, [0.0, 2.04e-4], 1e-5), "bridged");
+        assert!(!hidden(past, 2.04e-4, [1.02e-4; 2], 2e-4), "covered before");
+        assert!(!hidden(past, 4.1e-4, [2.05e-4; 2], 1e-5), "past the vertex");
+        let bridged = LoopGaps::BridgedPastTenTolerances;
+        assert!(!hidden(bridged, 2.04e-4, [1.02e-4; 2], 1e-5));
+    }
+
+    /// (solidcraft#39522 review) The cap of a thickened sheet's corner takes a trim for a stretch cut
+    /// off. A gap left to the vertex's grown tolerance was told as one, though no edge was cut.
+    #[test]
+    fn a_gap_the_vertex_covers_is_no_stretch_cut_off() {
+        let ends = [0.0, 1e-4].map(|x| Point3::new(x, 0.0, 0.0));
+        let told = |closed: GapClosed, counts| {
+            let stretch = closed.stretch((ends[0], ends[1]), counts);
+            stretch.map(|(from, to, _)| [from.x, to.x])
+        };
+        assert_eq!(told(GapClosed::Covered, true), None);
+        assert_eq!(told(GapClosed::Trimmed, true), Some([0.0, 1e-4]));
+        assert_eq!(told(GapClosed::Trimmed, false), None);
+        let bridged = GapClosed::Bridged(ends[1], ends[0], None);
+        assert_eq!(told(bridged, false), Some([1e-4, 0.0]));
     }
 
     /// A gap segment's end that the split takes for an end of an edge is that vertex and is

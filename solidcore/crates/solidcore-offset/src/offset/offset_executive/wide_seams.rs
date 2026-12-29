@@ -115,7 +115,7 @@ pub(super) fn mate_wide_seams(
         let mated = Context::with_notifications_kept_if(
             kernel,
             |kernel| {
-                b.with_rollback(
+                let mated = b.with_rollback(
                     |b| {
                         mate_seam(
                             kernel,
@@ -128,13 +128,15 @@ pub(super) fn mate_wide_seams(
                         )
                     },
                     |kept| matches!(kept, Ok(Some(_))),
-                )
+                );
+                // (before an observer is called, which may panic: #40645 review)
+                if !matches!(mated, Ok(Some(_))) {
+                    (*notifications.records, *notifications.attributes) = stores;
+                }
+                mated
             },
             |kept| matches!(kept, Ok(Some(_))),
         );
-        if !matches!(mated, Ok(Some(_))) {
-            (*notifications.records, *notifications.attributes) = stores;
-        }
         // a seam this pass cannot mate keeps the stitch's result, which is what `main` gives: a
         // refusal of the geometry leaves the seam as it was, so the optional repair never fails
         // the offset; a stop, a kernel defect and an unported call are passed on (#34749 review)
@@ -166,16 +168,17 @@ pub(super) fn mate_wide_seams(
         let moved = Context::with_notifications_kept_if(
             kernel,
             |kernel| {
-                b.with_rollback(
+                let moved = b.with_rollback(
                     |b| recentre_vertex(kernel, b, v, limit, notifications),
                     |kept| matches!(kept, Ok(true)),
-                )
+                );
+                if !matches!(moved, Ok(true)) {
+                    (*notifications.records, *notifications.attributes) = stores;
+                }
+                moved
             },
             |kept| matches!(kept, Ok(true)),
         );
-        if !matches!(moved, Ok(true)) {
-            (*notifications.records, *notifications.attributes) = stores;
-        }
         if let Err(e) = moved {
             if e.is_cancelled() || e.is_defect() || e.is_unported() {
                 return Err(e);
