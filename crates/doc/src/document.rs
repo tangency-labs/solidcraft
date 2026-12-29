@@ -4825,6 +4825,10 @@ pub enum FeatureKind {
         edges: Vec<Position>,
         #[serde(default = "match_order")]
         order: Continuity,
+        /// The rebuilt face takes the side of a target turned over by Reverse Normal (#42459).
+        /// Designs saved before have none, and keep the side of the target's surface.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        turned_side: bool,
     },
     /// The B-spline faces at `faces` of `body` faired (`surface.fair`): each face's interior
     /// control vertices move to flatten the thin-plate (curvature-variation) energy of the face,
@@ -6842,7 +6846,7 @@ impl FeatureKind {
         matches!(self, FeatureKind::ConstructionPlane { .. } | FeatureKind::ConstructionAxis { .. } | FeatureKind::ConstructionPoint { .. })
     }
 
-    /// The body and the points on its edges that a Sweep, Surface Sweep or Pipe follows as its
+    /// The body and the points on its edges that a Sweep, Surface Sweep, Pipe or Pattern on Path follows as its
     /// path (`path_body` and `path_edges`, one point on each edge): `None` for a path of sketch
     /// curves. The feature's `edge_names` hold the persistent name of each of those edges.
     pub fn edge_path(&self) -> Option<(&BodyName, &[Position])> {
@@ -6852,6 +6856,9 @@ impl FeatureKind {
             | FeatureKind::Pipe { path_body: Some(body), path_edges, .. }
                 if !path_edges.is_empty() =>
             {
+                Some((body, path_edges.as_slice()))
+            }
+            FeatureKind::Pattern { pattern: PatternKind::Path { path_body: Some(body), path_edges, .. }, .. } if !path_edges.is_empty() => {
                 Some((body, path_edges.as_slice()))
             }
             _ => None,
@@ -7798,6 +7805,12 @@ pub struct Feature {
     /// names mean that order.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub least_face_piece_order: bool,
+    /// The faces of a body past [`crate::naming::MAX_DEPTH`] features are told by their numbers
+    /// when the pieces this feature splits it into take its body names, as builds before #38347
+    /// named them (`lineage::order_lumps`). Set on the features of designs saved before then that
+    /// can be past it, whose stored body names mean that order.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub numbered_piece_order: bool,
     /// Which piece keeps a body's name when this cut splits it (#29302): the id of the feature that
     /// made the body and the least name of the faces the cut made on that piece
     /// (`lineage::order_lumps`), saved as `[[id, name]]`. A join, pattern, or mirror that keeps
@@ -8055,13 +8068,15 @@ impl Feature {
     /// plate and `2·i + 1` for its face plate, and a skipped end or a missing face plate leaves
     /// its slots empty, so the later ends keep their names. A Joint Plate keeps fixed slots per
     /// joint for its plates and each member's packers (`joint_plate::evaluate`). A Mirror of bodies keeps slot `i` for
-    /// body `i`'s copy, and a body it leaves out (its feature suppressed) leaves its slot empty.
+    /// body `i`'s copy, and a body it leaves out (its feature suppressed) leaves its slot empty. A copied Frame Member
+    /// keeps one for each piece crossings may cut its lines into, empty for a tube that passes one whole.
     pub fn body_name_slots_left_out(&self, count: usize, left_out: &[usize]) -> Vec<usize> {
         let skip: std::collections::HashSet<u64> = match &self.kind {
             FeatureKind::Import { skip, .. } => skip.iter().copied().collect(),
-            FeatureKind::FrameEndPlate { .. } | FeatureKind::FrameJointPlate { .. } | FeatureKind::Mirror { combine: false, .. } => {
-                left_out.iter().map(|s| *s as u64).collect()
-            }
+            FeatureKind::FrameEndPlate { .. }
+            | FeatureKind::FrameJointPlate { .. }
+            | FeatureKind::FrameMember { .. }
+            | FeatureKind::Mirror { combine: false, .. } => left_out.iter().map(|s| *s as u64).collect(),
             _ => Default::default(),
         };
         (0..count.saturating_add(skip.len())).filter(|k| !skip.contains(&(*k as u64))).take(count).collect()
@@ -8093,7 +8108,7 @@ impl Feature {
         // An Endplate Connector keeps the names of trailing ends it skips for now; its redefine
         // drops removed ends' names.
         let keeps_all = matches!(self.kind, FeatureKind::Import { .. } | FeatureKind::FrameEndPlate { .. } | FeatureKind::FrameJointPlate { .. })
-            || (matches!(self.kind, FeatureKind::Mirror { .. }) && !left_out.is_empty());
+            || (matches!(self.kind, FeatureKind::Mirror { .. } | FeatureKind::FrameMember { .. }) && !left_out.is_empty());
         let len = if keeps_all { len.max(self.body_names.len()) } else { len };
         self.body_names.resize(len, String::new());
         for (slot, name) in slots.iter().zip(made) {
@@ -8800,6 +8815,10 @@ pub struct Document {
     /// The same for parameters, whose names the sketches on a drawing's sheets use (#39397).
     #[serde(skip)]
     pub param_name_log: NameLog,
+    /// The same for bodies another feature builds now, whose faces and edges the drawings name
+    /// (#43002, [`crate::drawing::remade`]).
+    #[serde(skip)]
+    pub remade_log: crate::drawing::remade::RemadeLog,
     /// Set when a newer SolidCraft saved the file this came from: what to tell the user, and what
     /// this build couldn't read and keeps for the next save ([`crate::newer_file`]).
     #[serde(skip)]
@@ -9688,6 +9707,7 @@ impl Document {
             joins_saved_as_one: Default::default(),
             body_name_log: NameLog::default(),
             param_name_log: NameLog::default(),
+            remade_log: Default::default(),
             newer_file: None,
             container_generator: None,
             weld_touches: Default::default(),
@@ -10056,6 +10076,38 @@ impl Document {
         crate::drawing::with_bodies_renamed(drawing, &renames.into_iter().collect::<Vec<_>>())
     }
 
+    /// Give the references of this design's drawings to the bodies `remade` the features, paths
+    /// and names that build them now, and keep the change for Undo and Redo, which follow it
+    /// ([`Document::drawing_as_remade_in`]). Returns each drawing with references that keep a face
+    /// or edge name the change has no other name for, so they read lost: its name and how many.
+    pub fn remake_drawing_references(&mut self, remade: Vec<crate::drawing::remade::RemadeBody>) -> Vec<(String, usize)> {
+        let mut missed = Vec::new();
+        for drawing in &mut self.drawings {
+            // An untouched drawing keeps its `Arc`: history tells changes by it.
+            if let Some((followed, n)) = crate::drawing::remade::with_bodies_remade(drawing, &remade, false) {
+                if n > 0 {
+                    missed.push((followed.name.clone(), n));
+                }
+                *drawing = std::sync::Arc::new(followed);
+            }
+        }
+        self.remade_log.note(remade);
+        missed
+    }
+
+    /// `drawing`, saved with this design, with its references to bodies another feature builds
+    /// in `other` ([`Document::remake_drawing_references`]) as `other` names them, as
+    /// [`Document::drawing_as_named_in`] does for renamed bodies. `None` when none changes.
+    pub fn drawing_as_remade_in(&self, drawing: &crate::drawing::Drawing, other: &Document) -> Option<crate::drawing::Drawing> {
+        let mut out: Option<crate::drawing::Drawing> = None;
+        for (step, back) in self.remade_log.steps_to(&other.remade_log) {
+            if let Some((followed, _)) = crate::drawing::remade::with_bodies_remade(out.as_ref().unwrap_or(drawing), &step, back) {
+                out = Some(followed);
+            }
+        }
+        out
+    }
+
     /// The single body rename (old name, new name) that turns `previous` into this design,
     /// when that is all that changed: the features' stored body names (`made` gives the names
     /// each feature's bodies have now, by feature id, and the name slots its evaluation left
@@ -10197,6 +10249,7 @@ impl Document {
             copied_bodies: _,
             body_name_log: _,
             param_name_log: _,
+            remade_log: _,
             newer_file,
             container_generator,
             render,
@@ -11486,6 +11539,7 @@ impl Document {
             shell_piece_order: false,
             kernel_piece_order: false,
             least_face_piece_order: false,
+            numbered_piece_order: false,
             name_kept_by: None,
             section_face_order: false,
             section_whole_sides: false,
@@ -12547,6 +12601,7 @@ impl Document {
             sk.points.iter().zip(&from.points).any(|(p, q)| (p.fixed || p.link.is_some()) && p.id == q.id && p.pos != q.pos)
                 || sk.curves.iter().zip(&from.curves).any(|(c, s)| c.link.is_some() && c.id == s.id && linked_radius(c) != linked_radius(s))
         });
+        let before = offsets.then(|| sk.clone());
         let mut report = solidcraft_sketch::solve_after_edit_with_analysis(sk, stored, was(sk).as_deref(), first_analysis);
         // Links that moved far (a large change of a size upstream): when the jump fails, or
         // lands on the mirror image of a side or turn the stored sketch has, or turns a line
@@ -12576,7 +12631,25 @@ impl Document {
             // Source dimensions may have moved curves during the solve.
             sk.refresh_offsets()?;
             report = if report.ok() {
-                solidcraft_sketch::solve_with(sk, &solidcraft_sketch::Hold::default(), None, analysis, None)
+                // This solve starts from the first one's result and compares nothing with the
+                // stored state: a smooth joint the first one doubled back is still a refusal
+                // where it stays so with the offsets in place (#39654).
+                let folded = report.folded;
+                let mut again = solidcraft_sketch::solve_with(sk, &solidcraft_sketch::Hold::default(), None, analysis, None);
+                if again.ok()
+                    && !folded.is_empty()
+                    && let Some(before) = &before
+                {
+                    for id in solidcraft_sketch::joints_doubled_back(before, sk).into_iter().filter(|id| folded.contains(id)) {
+                        if !again.failing.contains(&id) {
+                            again.failing.push(id.clone());
+                        }
+                        if !again.folded.contains(&id) {
+                            again.folded.push(id);
+                        }
+                    }
+                }
+                again
             } else {
                 solidcraft_sketch::solve_after_edit_with_analysis(sk, stored, was(sk).as_deref(), analysis)
             };

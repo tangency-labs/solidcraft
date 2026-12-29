@@ -717,6 +717,8 @@ fn drawing_from(
     if let Some(then) = step.drawing(id) {
         // Bodies and parameters renamed since the step keep their references.
         let then = step.drawing_as_named_in_with(then, &doc, explicit).map_or_else(|| then.clone(), Arc::new);
+        // And bodies another feature builds since (Break Link) keep theirs.
+        let then = step.drawing_as_remade_in(&then, &doc).map_or(then, Arc::new);
         let then = drawing::with_params_as_named(&then, params).map_or(then, Arc::new);
         if !doc.drawing(id).is_some_and(|now| Arc::ptr_eq(&then, now)) {
             Arc::make_mut(&mut doc).put_drawing(then);
@@ -739,6 +741,7 @@ fn drawings_from(
     let current = |d: &Arc<Drawing>| {
         let n = now.drawing(d.id).filter(|n| !Arc::ptr_eq(d, n))?;
         let bodies = now.drawing_as_named_in_with(n, &step, explicit);
+        let bodies = now.drawing_as_remade_in(bodies.as_ref().unwrap_or(n), &step).or(bodies);
         let renamed = drawing::with_params_as_named(bodies.as_ref().unwrap_or(n), params).or(bodies);
         match renamed {
             // The step's own `Arc` when only the rename differs, so the step's design is reused.
@@ -4856,7 +4859,12 @@ fn newly_broken_in_history_with_left_out(
     let include_left_out = |id: u64| {
         include_left_out
             && !after_doc.feature(id).is_some_and(|f| {
-                matches!(f.kind, solidcraft_doc::FeatureKind::FrameEndPlate { .. } | solidcraft_doc::FeatureKind::FrameJointPlate { .. })
+                matches!(
+                    f.kind,
+                    solidcraft_doc::FeatureKind::FrameEndPlate { .. }
+                        | solidcraft_doc::FeatureKind::FrameJointPlate { .. }
+                        | solidcraft_doc::FeatureKind::FrameMember { .. }
+                )
             })
     };
     if (before_doc.marker.is_none() && after_doc.marker.is_none()) || only_constraints_changed(before_doc, before, after_doc, after) {
@@ -6002,6 +6010,14 @@ fn keep_rebuild_directions(before: &FeatureKind, after: &mut FeatureKind) {
     }
 }
 
+/// A Match Surface saved before it took the side of a turned target (`turned_side`, #42459) goes
+/// on facing as it did, whatever a redefine changes: the steps after it were made on that side.
+fn keep_match_side(before: &FeatureKind, after: &mut FeatureKind) {
+    if let (FeatureKind::SurfaceMatch { turned_side: was, .. }, FeatureKind::SurfaceMatch { turned_side, .. }) = (before, after) {
+        *turned_side = *was;
+    }
+}
+
 /// A surface loft keeps whether it builds construction curves while its editing handles are drawn,
 /// when `params` leave that choice out. An explicit true or false wins. A new loft has no stored
 /// feature, so it keeps the default, which leaves construction curves out.
@@ -6147,6 +6163,28 @@ fn edited_pattern_copies(
         }
     }
     Some(edited)
+}
+
+/// A Pattern on Path's window shows each edge where its name finds it now and sends that back.
+/// The path starts at the end nearest the first saved point, so those picks, sent back as shown,
+/// keep the saved points: the copies stay where they are.
+fn keep_pattern_path_start_for_the_same_picks(s: &mut Session, old: &Feature, new: &mut Feature) {
+    use solidcraft_doc::PatternKind;
+    let (
+        FeatureKind::Pattern { pattern: PatternKind::Path { path_body: was, path_edges: saved, .. }, .. },
+        FeatureKind::Pattern { pattern: PatternKind::Path { path_body: body, path_edges: sent, .. }, .. },
+    ) = (&old.kind, &mut new.kind)
+    else {
+        return;
+    };
+    if was != body || old.edge_names.is_empty() || old.edge_names != new.edge_names {
+        return;
+    }
+    s.flush_deferred_edits();
+    let shown = solidcraft_doc::edge_path_points(&s.doc, &s.model.state_before(old.id), old);
+    if shown.len() == sent.len() && shown.iter().zip(sent.iter()).all(|(a, b)| a.dist(b.0) < 1e-6) {
+        sent.clone_from(saved);
+    }
 }
 
 /// Give `new` the values of `old` at the places `kept` names (JSON pointers into the definition):
@@ -7248,9 +7286,11 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     keep_from_curved_level_on_the_same_face(s, &old, &mut new);
     keep_scale_thread_records(&old, &mut new);
     keep_connectors_nearest_for_the_same_points(&old.kind, &mut new.kind);
+    keep_pattern_path_start_for_the_same_picks(s, &old, &mut new);
     let on_its_rails = keep_rails_leaning_for_the_same_loft(&old, &mut new);
     keep_loft_spacing(&old.kind, &mut new.kind);
     keep_rebuild_directions(&old.kind, &mut new.kind);
+    keep_match_side(&old.kind, &mut new.kind);
     keep_pick_clamped_for_the_same_picks(&old, &mut new);
     let resized = keep_saved_radii_for_the_same_round(s, &old, &mut new);
     keep_to_snapped_face_on_the_same_pick(&old, &mut new);

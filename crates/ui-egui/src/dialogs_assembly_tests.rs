@@ -3844,6 +3844,51 @@ fn drive_slider_previews_intermediate_positions_before_release() {
     assert_eq!(h.app.session.doc, before, "cancel leaves the joint at its original angle");
 }
 
+#[test]
+fn tool_form_drive_scrub_cancel_restores_the_original_expression() {
+    use crate::{module_host::Describe, ui_intent::ModuleId};
+    let mut h = crate::scenario::Harness::new();
+    *h.app = two_boxes();
+    h.app.home.open = false;
+    let (a, b) = (occ(&h.app, "A"), occ(&h.app, "B"));
+    h.app
+        .run(
+            "joint.create",
+            json!({"type":"revolute","a":{"occurrence":a,"face":[10,10,10]},"b":{"occurrence":b,"face":[40,10,0]},
+                "limits":[["-45 deg","45 deg"]]}),
+        )
+        .unwrap();
+    h.app.start("joint.drive");
+    let Some(Dialog { kind: Kind::Assembly(Asm::Drive { values, .. }), .. }) = h.app.dialog.as_mut() else { panic!("drive dialog") };
+    values[0] = "1 rad".to_owned();
+    h.frames(3);
+    let view = h.app.describe_modules(&h.ctx, Describe { module: Some(ModuleId::new("tool").unwrap()), all: false }).unwrap();
+    let panel = &view["modules"][0];
+    let node = panel["root"]["kind"]["group"]["children"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|n| n["id"].as_str().is_some_and(|id| id.ends_with("_slider")))
+        .unwrap();
+    let set = |h: &mut crate::scenario::Harness, phase| {
+        let p = json!({"node":node["id"],"instance":panel["instance"],"act":{"set":{"number":12.34}},"phase":phase});
+        let (tx, rx) = std::sync::mpsc::channel();
+        h.app.post_module_intents(&h.ctx, &p, tx).unwrap();
+        h.frames(3);
+        assert_eq!(rx.try_recv().unwrap()["result"]["results"][0]["outcome"], "handled");
+    };
+    let value = |h: &crate::scenario::Harness| {
+        let Some(Dialog { kind: Kind::Assembly(Asm::Drive { values, .. }), .. }) = h.app.dialog.as_ref() else { panic!("drive dialog") };
+        values[0].clone()
+    };
+    // The source is about 57.3 degrees, outside the slider's admissible edits.
+    assert_eq!(value(&h), "1 rad");
+    set(&mut h, "live");
+    assert_eq!(value(&h), "12.3 deg");
+    set(&mut h, "cancel");
+    assert_eq!(value(&h), "1 rad");
+}
+
 /// Dragging the slider rewrites the value box, which keeps its focus (a drag is not a click) and
 /// its selection: the rewritten text must not open the parameter suggestions over the slider.
 #[test]
@@ -5276,14 +5321,37 @@ fn a_right_click_hides_a_part_while_the_joint_window_is_open() {
     let (body, menu) = right_click(&mut h, [10.0, 10.0, 10.0]);
     assert_eq!(menu.iter().map(|i| i.label.as_str()).collect::<Vec<_>>(), ["Show/Hide", "Isolate"]);
     run(&mut h, &menu, "Show/Hide");
-    assert!(h.app.session.visibility.hidden_bodies.contains(&body.expect("the part under the pointer")));
+    assert!(h.app.session.visibility.hidden_bodies.contains(body.as_ref().expect("the part under the pointer")));
     assert_eq!(picks(&h), picked, "the window keeps its picks");
 
     // Where the hidden part was there is nothing now.
-    let (body, menu) = right_click(&mut h, [10.0, 10.0, 10.0]);
-    assert_eq!(body, None);
+    let (none, menu) = right_click(&mut h, [10.0, 10.0, 10.0]);
+    assert_eq!(none, None);
     run(&mut h, &menu, "Show All");
     assert_eq!(hidden(&h), 0);
+
+    // Show All is offered too when only a joint origin or a weld symbol is hidden.
+    let show_all = |h: &crate::scenario::Harness| {
+        let menu = items(&h.app, &Target::JointPart { body: None });
+        menu.iter().find(|i| i.label == "Show All").unwrap().enabled
+    };
+    assert!(!show_all(&h));
+    h.app.session.visibility.hidden_joint_origins.push("Pin".into());
+    assert!(show_all(&h));
+    h.app.session.visibility.hidden_joint_origins.clear();
+    h.app.session.visibility.hidden_weld_symbols.push(1);
+    assert!(show_all(&h));
+    h.app.session.visibility.hidden_weld_symbols.clear();
+
+    // On the cut a section makes through the part, the menu is about that part too.
+    h.app.run("inspect.section", json!({ "plane": "XY", "at": 5 })).unwrap();
+    h.settle();
+    let (cut, menu) = right_click(&mut h, [10.0, 10.0, 5.0]);
+    assert_eq!(cut, body);
+    assert_eq!(menu.iter().map(|i| i.label.as_str()).collect::<Vec<_>>(), ["Show/Hide", "Isolate"]);
+    crate::context_menu::close(&mut h.app);
+    h.app.run("inspect.section", json!({ "clear": true })).unwrap();
+    h.settle();
 
     let (_, menu) = right_click(&mut h, [40.0, 10.0, 10.0]);
     run(&mut h, &menu, "Isolate");
