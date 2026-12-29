@@ -93,6 +93,7 @@ const FOLLOWS_ITS_CURVE: &str = "a flat side now follows the curve it was drawn 
 /// How the difference starts that [`changed_size`] finds in the area, the one in the volume and the
 /// one in the centre of mass.
 const CHANGED_AREA: &str = "its changed faces have an area of ";
+const CHANGED_PLACE: &str = "one of its faces has other edges, a face of ";
 const CHANGED_VOLUME: &str = "volume ";
 const CHANGED_CENTRE: &str = "its centre of mass is at ";
 /// How many rim points of a face its inside points are spread towards.
@@ -417,10 +418,11 @@ fn changed_size(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body, tol: f
         let in_order = !apart && of_a == of_b && of_a.iter().all(|i| area_apart((a, *i, edges.get(*i)), (b, *i), within).is_none());
         if !in_order {
             match areas_in_place(a, b, within) {
-                Some(None) => {}
-                Some(Some((x, y))) if !apart => return Some(format!("{CHANGED_AREA}{x:.3} mm² saved, {y:.3} mm² rebuilt")),
+                InPlace::Same => {}
                 _ if apart => return Some(format!("{CHANGED_AREA}{area_a:.3} mm² saved, {area_b:.3} mm² rebuilt")),
-                _ => {}
+                InPlace::Apart(x, y) => return Some(format!("{CHANGED_AREA}{x:.3} mm² saved, {y:.3} mm² rebuilt")),
+                InPlace::Alone(x) => return Some(format!("{CHANGED_PLACE}{x:.3} mm²")),
+                InPlace::Unmeasured => {}
             }
         }
         Some(area_tol)
@@ -457,15 +459,24 @@ fn area_apart(
     ((x - y).abs() > within * (1.0 + std::f64::consts::PI) * around + 1e-5 * x.max(y)).then_some((x, y))
 }
 
-/// The areas of the first face of `a` that differs in area from the face of `b` in its place, if
-/// any does. A face's place is its rim: every point looked at on the edges of either lies on an
-/// edge of the other. Where several faces have one rim, as the two parts of a ball do, the one
-/// in the same place in the order is taken, then one on the same surface, then the nearest in
-/// area. `None` where some face has none in its place, or one is left over.
-fn areas_in_place(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body, within: f64) -> Option<Option<(f64, f64)>> {
-    if a.face_count() != b.face_count() {
-        return None;
-    }
+/// What [`areas_in_place`] finds.
+enum InPlace {
+    /// Each face has one of its area in its place.
+    Same,
+    /// These areas of two faces in one place differ.
+    Apart(f64, f64),
+    /// A face of this area, of either body, has none in its place in the other.
+    Alone(f64),
+    /// A face whose area cannot be measured.
+    Unmeasured,
+}
+
+/// How the faces of `a` compare in area with those of `b` in their places. A face's place is its
+/// rim: every point looked at on the edges of either lies on an edge of the other. Where several
+/// faces have one rim, as the two parts of a ball do, the one in the same place in the order is
+/// taken, then one on the same surface, then the nearest in area; each is taken once. A plane,
+/// cylinder, cone, sphere or torus with none in its place is passed over, as it cannot fold.
+fn areas_in_place(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body, within: f64) -> InPlace {
     let (edges_a, edges_b) = (face_edges(a), face_edges(b));
     let (on_a, on_b) = (Target::faces(a, &edges_a), Target::faces(b, &edges_b));
     let near = within.max(SLIDE) + BASE_TOL;
@@ -476,15 +487,15 @@ fn areas_in_place(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body, with
         points.iter().all(|p| rim.iter().any(|e| on.query.edge_distance(*e, v(*p), near).is_some_and(|d| d <= near)))
     };
     let mut taken = BTreeSet::new();
-    let mut differs = None;
+    let mut found = InPlace::Same;
     for (i, rim) in edges_a.iter().enumerate() {
         let mut beside: BTreeSet<usize> = [i].into();
         match on_a.samples.get(i).and_then(|marks| marks.last()) {
             Some(centre) => beside.extend(on_b.near(*centre)),
             None => beside.extend((0..b.face_count()).filter(|m| edges_b.get(*m).is_some_and(Vec::is_empty))),
         }
-        let area = a.face_area(i).ok()??;
-        let m = beside
+        let Some(area) = a.face_area(i).ok().flatten() else { return InPlace::Unmeasured };
+        let one = beside
             .into_iter()
             .filter(|m| !taken.contains(m))
             .filter(|m| {
@@ -500,11 +511,24 @@ fn areas_in_place(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body, with
                 };
                 let (x, y) = (rank(*m), rank(*n));
                 (x.0, x.1).cmp(&(y.0, y.1)).then(x.2.total_cmp(&y.2))
-            })?;
+            });
+        let Some(m) = one else {
+            if analytic(a, i) {
+                continue;
+            }
+            return InPlace::Alone(area);
+        };
         taken.insert(m);
-        differs = differs.or_else(|| area_apart((a, i, Some(rim)), (b, m), within));
+        if matches!(found, InPlace::Same) {
+            if let Some((x, y)) = area_apart((a, i, Some(rim)), (b, m), within) {
+                found = InPlace::Apart(x, y);
+            }
+        }
     }
-    Some(differs)
+    match (0..b.face_count()).find(|m| !taken.contains(m) && !analytic(b, *m)) {
+        Some(m) => b.face_area(m).ok().flatten().map_or(InPlace::Unmeasured, InPlace::Alone),
+        None => found,
+    }
 }
 
 /// For each face of `body`, whether the first shell that holds it uses it forward; `None` for a face
@@ -2333,7 +2357,8 @@ fn keep_bodies(
         let mut joined = false;
         for then in &before.bodies {
             let Some(under) = difference(then, now.body(&then.name)) else { continue };
-            let reshaped = [FOLLOWS_ITS_CURVE, CHANGED_AREA, CHANGED_VOLUME, CHANGED_CENTRE].iter().any(|what| under.starts_with(what));
+            let reshaped =
+                [FOLLOWS_ITS_CURVE, CHANGED_AREA, CHANGED_PLACE, CHANGED_VOLUME, CHANGED_CENTRE].iter().any(|what| under.starts_with(what));
             if !reshaped && lost.is_empty() {
                 continue;
             }
@@ -4585,25 +4610,27 @@ mod tests {
         assert_eq!(super::MEASURED.with(std::cell::Cell::get), 0, "a body that did not change is not measured");
     }
 
-    /// Two equal half balls on one side of a block, scaled 1.05 times along Y, so both are splines
+    /// Two equal half balls on opposite sides of a block, scaled 1.05 times along Y, so both are splines
     /// of one area. In one body the first ball's trims are a tenth too wide, in the other the
     /// second's: one round's area grows by what the other's shrinks, and the sums are the same.
-    /// It is said all the same.
+    /// It is said all the same. A round with none in its place is said to be alone.
     #[cfg(feature = "solidcore")]
     #[test]
     fn two_faces_that_change_by_opposite_areas_are_said() {
         use solidcraft_kernel::api::record::brep::{Curve2, Loop};
-        let mut s = Session::default();
-        for (command, params) in [
-            ("solid.box", json!({"body_name": "P", "length": 100, "width": 140, "height": 40, "corner": [0, 0, 0]})),
-            ("solid.sphere", json!({"center": [100, 35, 20], "radius": 15, "operation": "join", "targets": ["P"]})),
-            ("solid.sphere", json!({"center": [100, 105, 20], "radius": 15, "operation": "join", "targets": ["P"]})),
-            ("solid.scale", json!({"bodies": ["P"], "factor": 1, "factors": [1, 1.05, 1]})),
-        ] {
-            s.execute(command, &params).unwrap();
-        }
-        let state = s.model.state();
-        let good = state.body("P").unwrap();
+        let balls = |second: f64| {
+            let mut s = Session::default();
+            for (command, params) in [
+                ("solid.box", json!({"body_name": "P", "length": 100, "width": 70, "height": 40, "corner": [0, 0, 0]})),
+                ("solid.sphere", json!({"center": [50, 0, 20], "radius": 15, "operation": "join", "targets": ["P"]})),
+                ("solid.sphere", json!({"center": [50, 70, 20], "radius": second, "operation": "join", "targets": ["P"]})),
+                ("solid.scale", json!({"bodies": ["P"], "factor": 1, "factors": [1, 1.05, 1]})),
+            ] {
+                s.execute(command, &params).unwrap();
+            }
+            s.model.state().body("P").unwrap().clone()
+        };
+        let good = &balls(15.0);
         let area = |b: &solidcraft_doc::ModelBody, i: usize| b.body.face_area(i).unwrap().unwrap();
         // (the flat sides are splines too, of other areas: a stretched half ball has 1461.070 mm²)
         let rounds: Vec<usize> = (0..good.body.face_count()).filter(|i| (area(good, *i) - 1461.070).abs() < 0.01).collect();
@@ -4631,6 +4658,10 @@ mod tests {
         let said = difference(&first, Some(&second)).unwrap_or_default();
         assert!(said.starts_with(super::CHANGED_AREA), "{said}");
         assert_eq!(difference(&first, Some(&first)), None);
+        // A round with another rim has none in its place: that is a change too.
+        let other = balls(14.0);
+        assert!(matches!(super::areas_in_place(&good.body, &good.body, 1e-6), super::InPlace::Same));
+        assert!(matches!(super::areas_in_place(&good.body, &other.body, 1e-6), super::InPlace::Alone(x) if (x - 1461.070).abs() < 0.01));
     }
 
     /// #37070 where the faces come back in another order too, so their normals tell the cavity
