@@ -185,10 +185,19 @@ pub(crate) fn saved_batch_rows<'a>(
 ) -> impl ExactSizeIterator<Item = Result<Value>> + 'a {
     s.doc.render.setups.iter().map(move |(name, setup)| {
         cancel.check().map_err(crate::render_jobs::job_error)?;
-        if !matches!(setup.job, Some(solidcraft_doc::render_settings::RenderJob::GpuPath { .. })) {
-            return Err(bad("render.batch", format!("shot {name}: save GPU path settings before rendering this batch")));
+        let refusal = |why: &str| bad("render.batch", format!("shot {name}: {why}"));
+        let Some(solidcraft_doc::render_settings::RenderJob::GpuPath { options, .. }) = &setup.job else {
+            return Err(refusal("save GPU path settings before rendering this batch"));
+        };
+        setup.validate().map_err(|why| refusal(&why.to_string()))?;
+        // Saved rows explicitly select Wavefront V2. Reject these native gpu-path
+        // controls while visiting every row, before the first host submission.
+        if options.denoise {
+            return Err(refusal("denoise requires the native gpu-path executor"));
         }
-        setup.validate().map_err(|why| bad("render.batch", format!("shot {name}: {why}")))?;
+        if options.clamp_indirect.is_some() {
+            return Err(refusal("clamp_indirect requires the native gpu-path executor"));
+        }
         Ok(json!({"settings":setup,"experimental_executor":"wavefront_v2"}))
     })
 }
@@ -608,6 +617,26 @@ fn render_results_batch_saved_settings_keep_each_funded_snapshot() {
     token.cancel();
     assert!(arena.shot(1, &token).is_err());
     assert!(batch_payload::count_rows(saved_batch_rows(&s, &token), &token).is_err());
+}
+
+#[cfg(test)]
+#[test]
+fn render_results_batch_saved_settings_refuse_incompatible_second_shot_before_dispatch() {
+    for (key, value) in [("denoise", json!(true)), ("clamp_indirect", json!(4.0))] {
+        let mut s = batch_fixture(2);
+        let mut options = json!({"samples":16,"max_depth":4});
+        for name in ["Shot 00", "Shot 01"] {
+            if name == "Shot 01" {
+                options[key] = value.clone();
+            }
+            s.execute("render.settings.set", &json!({"name":name,"set":{"mode":"final","job":{"method":"gpu_path","options":options}}})).unwrap();
+        }
+        let original = s.doc.clone();
+        let err = s.execute("render.batch", &json!({"saved_settings":true})).unwrap_err().to_string();
+        assert!(err.contains("Shot 01") && err.contains(key), "{err}");
+        assert_eq!((s.render_queue_state().running, s.render_queue_state().waiting), (0, 0));
+        assert!(std::sync::Arc::ptr_eq(&original, &s.doc));
+    }
 }
 
 #[cfg(test)]

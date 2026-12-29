@@ -86,8 +86,8 @@ geometry. It does not edit the design or history.
 - `render.batch {"saved_settings":true}` uses each shot's saved camera and image
   settings, including dimensions and background. This mode requires Penumbra.
   It cannot take a shared `request`. Every shot needs a saved GPU path
-  job. A missing job or a different rendering method
-  identifies the shot and stops the batch before the first enqueue.
+  job. A missing job, a different method, enabled `denoise` or a supplied
+  `clamp_indirect` stops the batch before enqueue and identifies the shot.
 
 Admission and resource checks still run per job. A later failure stops the queue
 without removing prior completed results. Neither mode repeats a saved shot
