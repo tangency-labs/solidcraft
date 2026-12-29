@@ -5,7 +5,7 @@ use solidcraft_derive::json;
 
 #[test]
 fn command_schemas_list_their_fields() {
-    assert_keys(input_schema_for::<AddParams>(), &["edge", "overshoot_mm", "view"]);
+    assert_keys(input_schema_for::<AddParams>(), &["edge", "overshoot_mm", "slot", "view"]);
     assert_keys(input_schema_for::<EditParams>(), &["end", "mark", "overshoot_mm"]);
     assert_keys(input_schema_for::<MarkParams>(), &["mark"]);
 }

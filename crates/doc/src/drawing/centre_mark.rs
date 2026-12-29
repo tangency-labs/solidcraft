@@ -255,10 +255,16 @@ fn slot_in_view(
     basis: &Plane,
 ) -> std::result::Result<(MarkCircle, [Vec3; 2]), Status> {
     let (centre, exact) = lookup.corner(point)?;
+    // An end cut into pieces is no slot's: nothing says that the two still bound one.
+    for end in [first, other] {
+        if !lookup.one_piece(end)? {
+            return Err(Status::lost(format!("edge `{}` is no longer one round end of a slot", end.name)));
+        }
+    }
     let ends = [lookup.mark_circle(first, basis)?.centre, lookup.mark_circle(other, basis)?.centre];
     let arms = turned_plane(basis, ends);
     let round = lookup.mark_circle(first, &arms)?;
-    let projected_radii = slot_reach(ends.map(|p| arms.to_local(p)), round.projected_radii);
+    let projected_radii = slot_reach(ends.map(|p| arms.to_local(p)), round.radius, round.projected_radii);
     Ok((MarkCircle { centre, radius: round.radius, projected_radii, exact: exact && round.exact }, ends))
 }
 

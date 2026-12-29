@@ -3866,6 +3866,11 @@ impl<'a> Lookup<'a> {
         Err(reason)
     }
 
+    /// Whether `edge` is one edge of its body: false where something cut it into several pieces.
+    pub(super) fn one_piece(&mut self, edge: &ModelEdge) -> std::result::Result<bool, Status> {
+        Ok(self.edges(edge)?.pieces.len() == 1)
+    }
+
     fn face_on_arc(&self, edge: &ModelEdge, basis: &Plane, found: &Edges) -> std::result::Result<(f64, [Vec3; 4], bool), Status> {
         if !found.whole && one_circle(&found.pieces).is_none() {
             return Err(Status::Ambiguous(edge_candidates(&edge.body, found)));

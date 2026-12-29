@@ -258,13 +258,55 @@ pub fn turned_plane(basis: &Plane, ends: [Vec3; 2]) -> Plane {
 }
 
 /// How far each arm of a centre mark at the middle of a slot has to run to reach the slot's outline:
-/// `ends` are the centres of its two round ends on the mark's own axes ([`turned_plane`]) and `reach`
-/// is how far one end's rim is from its own centre along each of them. The mark lies along the slot,
-/// so one arm runs half the way between the ends further and the other reaches the slot's side.
+/// `ends` are the centres of its two round ends on the mark's own axes ([`turned_plane`]), `radius`
+/// is the ends' own, and `reach` is how far one end's rim is from its own centre along each of the
+/// axes in the view. The mark lies along the slot, so one arm runs half the way between the ends
+/// further. The other reaches the slot's straight side: in an oblique view a round end is an
+/// ellipse leaning to the slot, and the side touches it further out than the rim is straight
+/// across from its centre. Where a short slot leans so far that the side has ended before the
+/// middle, that arm reaches the round end instead.
 #[must_use]
-pub fn slot_reach([a, b]: [Vec2; 2], [rx, ry]: [f64; 2]) -> [f64; 2] {
+pub fn slot_reach([a, b]: [Vec2; 2], radius: f64, reach: [f64; 2]) -> [f64; 2] {
     let half = (b - a) * 0.5;
-    [half.x.abs() + rx, half.y.abs() + ry]
+    let upright = half.y.abs() > half.x.abs();
+    let (gap, [along, across]) = if upright {
+        (half.y.abs(), [reach[1], reach[0]])
+    } else {
+        (half.x.abs(), reach)
+    };
+    let side = across_slot(gap, radius, [along, across]).unwrap_or(across);
+    if upright {
+        [side, gap + along]
+    } else {
+        [gap + along, side]
+    }
+}
+
+/// How far the outline of a slot seen in a view is from its middle, square to the slot's own line:
+/// `gap` is from the middle to the centre of a round end, and `[along, across]` how far that end's
+/// rim is from its centre along and square to the line. `None` when they are no view of a circle of
+/// `radius`.
+///
+/// A circle of radius r whose axis is n (a unit vector, z towards the viewer) is seen as the ellipse
+/// `p . M^-1 p = 1`, M = r^2 (I - n n^T). Its half widths are `wide` = r sqrt(1 - nx^2) and `high`
+/// = r sqrt(1 - ny^2), and its reach along x and y from the centre is r^2 nz / high and
+/// r^2 nz / wide, which gives nz.
+fn across_slot(gap: f64, radius: f64, [along, across]: [f64; 2]) -> Option<f64> {
+    let square = |v: f64| v * v;
+    let tilt = 1.0 / (square(radius / along) + square(radius / across) - 1.0);
+    // Written so a NaN fails: a tilt is above 0 (edge on) and at most 1 (face on, but for rounding).
+    if !(tilt > 0.0 && tilt < 1.0 + 1e-6 && gap >= 0.0) {
+        return None;
+    }
+    let root = square(radius) * tilt.min(1.0).sqrt();
+    let (wide, high) = (root / across, root / along);
+    let shear = (square(wide * high) - square(root)).max(0.0).sqrt();
+    // The side touches the ellipse this far along the slot from the ellipse's centre.
+    if shear / high <= gap {
+        return Some(high);
+    }
+    let (width, left) = (square(wide), square(wide) - square(gap));
+    Some((shear * gap + root * left.max(0.0).sqrt()) / width).filter(|y| y.is_finite())
 }
 
 /// `p` turned about `centre` by the turn that takes the plane's +x to the unit `x`: a centre mark
@@ -556,10 +598,80 @@ mod tests {
     #[test]
     fn a_slots_mark_reaches_its_ends_and_its_sides() {
         let up = [Vec2::new(30.0, 40.0), Vec2::new(30.0, 20.0)];
-        assert_eq!(slot_reach(up, [4.0, 4.0]), [4.0, 14.0]);
-        // Whichever end is first; an oblique view's rims reach less one way.
+        assert_eq!(slot_reach(up, 4.0, [4.0, 4.0]), [4.0, 14.0]);
+        // Whichever end is first.
         let across = [Vec2::new(-5.0, 1.0), Vec2::new(7.0, 1.0)];
-        assert_eq!(slot_reach(across, [2.0, 3.0]), [8.0, 3.0]);
+        assert_eq!(slot_reach(across, 3.0, [3.0, 3.0]), [9.0, 3.0]);
+    }
+
+    /// In an oblique view a slot's round end is an ellipse that leans to the slot, and the slot's
+    /// side is further from its middle than that ellipse is straight across from its own centre
+    /// (review of #43529). The outline itself, walked in small steps, says how far.
+    #[test]
+    fn a_slots_mark_reaches_its_sides_in_an_oblique_view() {
+        let square = |v: Vec3| v.normalized().unwrap();
+        let eye = |x: f64, y: f64, z: f64| {
+            let n = square(Vec3::new(x, y, z));
+            let x = square(Vec3::Z.cross(n));
+            Plane {
+                origin: Vec3::ZERO,
+                x,
+                y: n.cross(x),
+            }
+        };
+        let radius = 30.0;
+        // a long slot in an isometric view, others, and one so short that its end is in the way
+        for (basis, gap, turn) in [
+            (eye(1.0, 1.0, 1.0), 50.0, 0.0_f64),
+            (eye(1.0, -1.0, 1.0), 50.0, 90.0),
+            (eye(0.3, 2.0, 0.6), 80.0, 35.0),
+            (eye(1.0, 1.0, 0.4), 2.0, 0.0),
+            (eye(0.2, 1.5, 0.5), 5.0, 60.0),
+        ] {
+            let way = Vec2::from_angle(turn.to_radians());
+            let u = Vec3::new(way.x, way.y, 0.0);
+            let v = Vec3::new(-way.y, way.x, 0.0);
+            let ends = [u * -gap, u * gap];
+            let arms = turned_plane(&basis, ends);
+            // the rim round one end, and the whole outline, on the mark's axes
+            let steps = 40_000;
+            let rim = |from: f64, sweep: f64, centre: Vec3| {
+                (0..=steps).map(move |i| {
+                    let at = Vec2::from_angle(from + sweep * f64::from(i) / f64::from(steps));
+                    arms.to_local(centre + (u * at.x + v * at.y) * radius)
+                })
+            };
+            let crossing = |line: Vec<Vec2>, axis: fn(Vec2) -> [f64; 2]| {
+                let pairs = line.windows(2).filter_map(|w| {
+                    let ([a, off_a], [b, off_b]) = (axis(w[0]), axis(w[1]));
+                    (off_a * off_b <= 0.0 && off_a != off_b)
+                        .then(|| a + (b - a) * off_a / (off_a - off_b))
+                });
+                pairs.fold(0.0, f64::max)
+            };
+            let axes: [fn(Vec2) -> [f64; 2]; 2] = [|p| [p.x, p.y], |p| [p.y, p.x]];
+            let tau = std::f64::consts::TAU;
+            let reach = axes.map(|axis| crossing(rim(0.0, tau, Vec3::ZERO).collect(), axis));
+            let half = tau / 4.0;
+            let mut outline: Vec<Vec2> = rim(-half, 2.0 * half, ends[1]).collect();
+            outline.extend(rim(half, 2.0 * half, ends[0]));
+            outline.push(outline[0]);
+            let want = axes.map(|axis| crossing(outline.clone(), axis));
+            let got = slot_reach(ends.map(|p| arms.to_local(p)), radius, reach);
+            for (got, want) in got.into_iter().zip(want) {
+                assert!(
+                    (got - want).abs() < 1e-5 * radius,
+                    "{turn}: {got}, not {want}"
+                );
+            }
+        }
+        // the numbers of the review: 21.213 mm to the side, where the rim is 18.974 mm
+        let basis = eye(1.0, 1.0, 1.0);
+        let arms = turned_plane(&basis, [Vec3::ZERO, Vec3::X]);
+        let reach = projected_arc_radii(Vec3::Z, 1.0, radius, &arms, 1e-9, 1e-9).unwrap();
+        let ends = [Vec3::X * -50.0, Vec3::X * 50.0].map(|p| arms.to_local(p));
+        let side = slot_reach(ends, radius, reach)[1];
+        assert!((side - 21.213_203_435_596_43).abs() < 1e-9, "{side}");
     }
 
     #[test]

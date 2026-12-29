@@ -1940,6 +1940,15 @@ fn a_mark_on_a_whole_slot_sits_at_its_centre_and_follows_it() {
     let [along, square] = strokes(&mut s, &leaning["mark"]);
     assert!(near(along, 35.0 * 0.8, 35.0 * 0.6) && near(square, -10.0 * 0.6, 10.0 * 0.8), "{along:?} {square:?}");
 
+    // Seen from a corner the slot's side is 4 / sqrt(2) from its middle, further than the leaning
+    // ellipse of its end is straight across, and both arms pass the outline by the 2 mm.
+    let iso = run(&mut s, "drawing.view.base", json!({"sheet": "Sheet 1", "view": "iso", "scale": "1:1", "position_mm": [80, 80]}))["view"].clone();
+    let oblique = run(&mut s, ADD, json!({"view": iso, "edge": [30, 44, 5], "overshoot_mm": 2.0, "slot": true}));
+    let mut long = strokes(&mut s, &oblique["mark"]).map(|run| run.len());
+    long.sort_by(f64::total_cmp);
+    let want = [2.0 * 8.0_f64.sqrt() + 4.0, 28.0 * (2.0_f64 / 3.0).sqrt() + 4.0];
+    assert!(long.iter().zip(want).all(|(got, want)| (got - want).abs() < 1e-3), "{long:?}, not {want:?}");
+
     let one_end = run(&mut s, ADD, json!({"view": view, "edge": [30, 44, 5], "overshoot_mm": 2.0}));
     at(&one_end, 30.0, 40.0);
     assert!(one_end["record"].get("slot").is_none(), "{one_end}");
@@ -1979,4 +1988,15 @@ fn a_mark_on_a_whole_slot_sits_at_its_centre_and_follows_it() {
     let [across, up] = strokes(&mut s, &upright["mark"]);
     let fits = (across.len() - width - 4.0).abs() < 1e-3 && (up.len() - between - width - 4.0).abs() < 1e-3;
     assert!(fits, "it grows with the slot, {width} wide: {across:?} {up:?}");
+
+    // A notch in a round end leaves the end in pieces: that is no slot any more, and its mark is lost.
+    let drawing = ids::encode(s.open_drawing.unwrap());
+    run(&mut s, "drawing.close", json!({}));
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [82.4, 36.8], "radius": 1}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 5, "operation": "cut"}));
+    run(&mut s, "drawing.open", json!({"drawing": drawing}));
+    assert_eq!(run(&mut s, INSPECT, json!({"mark": leaning["mark"]}))["status"], "lost");
+    assert_eq!(run(&mut s, INSPECT, json!({"mark": upright["mark"]}))["status"], "ok");
 }
