@@ -119,7 +119,7 @@ pub fn with_ui_font(fonts: FontDefinitions, font: egui::FontData) -> FontDefinit
 
 /// [`with_ui_font`], with the medium, semibold and bold families led by `heavier` faces.
 pub fn with_ui_font_faces(mut fonts: FontDefinitions, font: egui::FontData, heavier: [Option<Arc<egui::FontData>>; 3]) -> FontDefinitions {
-    fonts.font_data.insert(UI_FONT.to_owned(), Arc::new(font));
+    fonts.font_data.insert(UI_FONT.to_owned(), Arc::new(with_half_leading(font)));
     for name in UI_FONT_WEIGHTS {
         fonts.font_data.remove(name);
     }
@@ -197,13 +197,56 @@ fn heavier_faces(name: &str) -> [Option<Arc<egui::FontData>>; 3] {
     for (face, preferences) in faces.iter_mut().zip(WEIGHT_PREFERENCES) {
         for &w in preferences.iter().filter(|w| **w >= weight).take_while(|w| **w > weight) {
             let Some(path) = siblings.get(&w) else { continue };
-            if let Some(found) = loaded.entry(w).or_insert_with(|| path.to_str().and_then(ui_font).map(Arc::new)) {
+            if let Some(found) = loaded.entry(w).or_insert_with(|| path.to_str().and_then(ui_font).map(with_half_leading).map(Arc::new)) {
                 *face = Some(found.clone());
                 break;
             }
         }
     }
     faces
+}
+
+/// `font` with half of its line gap above the text and half below it, as CSS does
+/// ("half-leading"). egui puts the whole gap below, so text centred in a button or a row sits high
+/// when its first face has a large one: Hiragino Sans, the Japanese face on macOS, has half an em.
+/// The gap moves into the ascent and the descent of this copy of the font, so the row height stays.
+/// A face without a line gap (IBM Plex) is unchanged.
+fn with_half_leading(mut font: egui::FontData) -> egui::FontData {
+    // Where a table keeps its ascender, its descender and its line gap, one i16 after the other.
+    const LINE_METRICS: [(&[u8; 4], usize); 2] = [(b"hhea", 4), (b"OS/2", 68)];
+    let edits: Vec<(usize, [u8; 6])> = {
+        let bytes = font.bytes();
+        let Ok(face) = ttf_parser::RawFace::parse(bytes, font.index) else { return font };
+        let split = |(tag, at): (&[u8; 4], usize)| {
+            let record = face.table_records.into_iter().find(|record| record.tag == ttf_parser::Tag::from_bytes(tag))?;
+            if usize::try_from(record.length).ok()? < at + 6 {
+                return None;
+            }
+            let start = usize::try_from(record.offset).ok()?.checked_add(at)?;
+            let &[a, b, c, d, e, f] = bytes.get(start..start.checked_add(6)?)? else { return None };
+            let (ascender, descender, gap) = (i16::from_be_bytes([a, b]), i16::from_be_bytes([c, d]), i16::from_be_bytes([e, f]));
+            if gap <= 0 {
+                return None;
+            }
+            let above = gap / 2;
+            let below = gap - above;
+            let ascender = ascender.checked_add(above)?.to_be_bytes();
+            // Some fonts give the descender without its minus sign.
+            let descender = if descender > 0 { descender.checked_add(below)? } else { descender.checked_sub(below)? }.to_be_bytes();
+            Some((start, [ascender[0], ascender[1], descender[0], descender[1], 0, 0]))
+        };
+        LINE_METRICS.into_iter().filter_map(split).collect()
+    };
+    if !edits.is_empty() {
+        let mut bytes = font.bytes().to_vec();
+        for (start, metrics) in edits {
+            if let Some(place) = bytes.get_mut(start..start + metrics.len()) {
+                place.copy_from_slice(&metrics);
+            }
+        }
+        font.font = egui::FontData::from_owned(bytes).font;
+    }
+    font
 }
 
 /// `fonts` with `bytes` appended as the last fallback of every interface
@@ -216,7 +259,7 @@ pub fn with_cjk_fallback(fonts: egui::FontDefinitions, bytes: Vec<u8>) -> Option
 /// family. `None` when the bytes are not a font.
 fn with_fallback(mut fonts: egui::FontDefinitions, name: &str, bytes: Vec<u8>) -> Option<egui::FontDefinitions> {
     ttf_parser::Face::parse(&bytes, 0).ok()?;
-    fonts.font_data.insert(name.to_owned(), Arc::new(egui::FontData::from_owned(bytes)));
+    fonts.font_data.insert(name.to_owned(), Arc::new(with_half_leading(egui::FontData::from_owned(bytes))));
     for family in all_families() {
         let list = fonts.families.entry(family).or_default();
         list.retain(|entry| entry != name);
@@ -1181,7 +1224,9 @@ mod tests {
         let fonts = ctx.data(|d| d.get_temp::<FontDefinitions>(installed_fonts_id())).unwrap();
         sans_families().map(|family| {
             let lead = fonts.font_data[&fonts.families[&family][0]].bytes();
-            faces.iter().find(|(_, bytes)| bytes.as_slice() == lead).map_or("other", |(name, _)| *name)
+            // As installed: a face with a line gap (Liberation Sans) has it split on the way in.
+            let installed = |bytes: &Vec<u8>| with_half_leading(egui::FontData::from_owned(bytes.clone()));
+            faces.iter().find(|(_, bytes)| installed(bytes).bytes() == lead).map_or("other", |(name, _)| *name)
         })
     }
 
@@ -1340,6 +1385,80 @@ mod tests {
             assert_eq!(list.last().map(String::as_str), Some(CJK_FALLBACK), "CJK is the last fallback");
         }
         assert!(with_cjk_fallback(defaults, b"not a font".to_vec()).is_none());
+    }
+
+    /// `font` with the line metrics of Hiragino Sans W3, the Japanese face on macOS, in the tables
+    /// they can come from: ascender 0.88, descender -0.12 and line gap `gap`, in ems.
+    fn with_hiragino_metrics(font: &[u8], gap: f32) -> Vec<u8> {
+        let mut font = font.to_vec();
+        let raw = ttf_parser::RawFace::parse(&font, 0).unwrap();
+        let em = f32::from(ttf_parser::Face::parse(&font, 0).unwrap().units_per_em());
+        let at = |tag: &[u8; 4], field: usize| {
+            raw.table_records.into_iter().find(|r| r.tag == ttf_parser::Tag::from_bytes(tag)).map(|r| r.offset as usize + field).unwrap()
+        };
+        for start in [at(b"hhea", 4), at(b"OS/2", 68)] {
+            for (i, value) in [0.88, -0.12, gap].into_iter().enumerate() {
+                font[start + 2 * i..start + 2 * i + 2].copy_from_slice(&((value * em).round() as i16).to_be_bytes());
+            }
+        }
+        font
+    }
+
+    /// The row height and the baseline of `text` at 14 points in the sans family.
+    fn row_height_and_baseline(fonts: egui::FontDefinitions, text: &str) -> (f32, f32) {
+        let ctx = egui::Context::default();
+        ctx.set_fonts(fonts);
+        let _ = ctx.run_ui(egui::RawInput::default(), |_| {});
+        let galley = ctx.fonts_mut(|f| f.layout_no_wrap(text.to_owned(), egui::FontId::proportional(14.0), egui::Color32::WHITE));
+        (galley.size().y, galley.rows[0].glyphs[0].pos.y)
+    }
+
+    /// Half of a face's line gap goes above its text and half below, so a Japanese label drawn with
+    /// Hiragino Sans (line gap half an em) is centred in its button. With all of it below, it sat a
+    /// quarter of an em high.
+    #[test]
+    fn a_leading_face_with_a_line_gap_keeps_its_text_in_the_middle_of_the_row() {
+        let japanese = |gap: f32, half_leading: bool| {
+            let bytes = with_hiragino_metrics(look::PLEX_SANS, gap);
+            let mut fonts = with_cjk_fallback(look::definitions(), bytes.clone()).unwrap();
+            if !half_leading {
+                fonts.font_data.insert(CJK_FALLBACK.to_owned(), Arc::new(egui::FontData::from_owned(bytes)));
+            }
+            promote_font_to_front(&mut fonts, CJK_FALLBACK);
+            row_height_and_baseline(fonts, "a")
+        };
+        let (height, baseline) = japanese(0.0, true);
+        let (as_is_height, as_is_baseline) = japanese(0.5, false);
+        let (gap_height, gap_baseline) = japanese(0.5, true);
+        assert!((as_is_height - height - 7.0).abs() <= 0.1, "half an em at 14 points: {height} -> {as_is_height}");
+        assert!((as_is_baseline - baseline).abs() <= 0.1, "egui puts the whole gap below: {baseline} -> {as_is_baseline}");
+        assert!((gap_height - as_is_height).abs() <= 0.1, "the row keeps its height: {as_is_height} -> {gap_height}");
+        // Glyphs are placed on whole pixels, so 3.5 points is 3 or 4.
+        assert!((gap_baseline - baseline - 3.5).abs() <= 0.6, "half the gap is above the text: {baseline} -> {gap_baseline}");
+    }
+
+    /// Japanese words in an English interface stay on the Latin baseline, whatever the line gap of
+    /// the face that draws them.
+    #[test]
+    fn a_fallback_face_with_a_line_gap_stays_on_the_first_faces_baseline() {
+        let fallback = |gap: f32| {
+            let mut fonts = with_cjk_fallback(look::definitions(), with_hiragino_metrics(look::PLEX_SANS, gap)).unwrap();
+            // The first face is egui's icons, which have no "a", so the face with the gap draws it.
+            fonts.families.insert(egui::FontFamily::Proportional, vec!["egui-icons".to_owned(), CJK_FALLBACK.to_owned()]);
+            row_height_and_baseline(fonts, "a")
+        };
+        assert_eq!(fallback(0.5), fallback(0.0));
+    }
+
+    /// A face without a line gap, and bytes that are no font, pass through untouched.
+    #[test]
+    fn half_leading_leaves_a_face_without_a_line_gap_alone() {
+        let plain = with_hiragino_metrics(look::PLEX_SANS, 0.0);
+        assert_eq!(with_half_leading(egui::FontData::from_owned(plain.clone())).bytes(), plain.as_slice());
+        assert_eq!(with_half_leading(egui::FontData::from_static(look::PLEX_SANS)).bytes(), look::PLEX_SANS);
+        assert_eq!(with_half_leading(egui::FontData::from_static(b"not a font")).bytes(), b"not a font");
+        let gap = with_half_leading(egui::FontData::from_owned(with_hiragino_metrics(look::PLEX_SANS, 0.5)));
+        assert_eq!(with_half_leading(gap.clone()).bytes(), gap.bytes(), "a second pass changes nothing");
     }
 
     #[test]
@@ -1978,7 +2097,10 @@ mod tests {
                     _ => None,
                 };
                 if let Some(bytes) = bytes {
-                    fonts = with_fallback(fonts, name, bytes).unwrap();
+                    fonts = with_fallback(fonts, name, bytes.clone()).unwrap();
+                    // The face as its file has it, line gap and all: this is about egui's baseline
+                    // for faces that differ, not about `with_half_leading`.
+                    fonts.font_data.insert(name.to_owned(), Arc::new(egui::FontData::from_owned(bytes)));
                 }
             }
 
