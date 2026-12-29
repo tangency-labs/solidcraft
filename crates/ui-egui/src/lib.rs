@@ -1145,8 +1145,8 @@ pub struct SolveApp {
     verifying: Option<verify_job::Verifying>,
     /// A Thickness analysis measuring beside the window ([`thickness_job`]).
     pub(crate) thickness_measuring: Option<thickness_job::Measuring>,
-    /// A drawing view being drawn on a worker (see [`drawing_jobs`]).
-    drawing_job: Option<drawing_jobs::Drawing>,
+    /// The drawing views being drawn on workers (see [`drawing_jobs`]).
+    drawing_jobs: Vec<drawing_jobs::Drawing>,
     /// Check Drawing checking beside the window ([`drawing_check_job`]).
     drawing_check: Option<drawing_check_job::Checking>,
     /// A dropped check's worker, still running.
@@ -1356,6 +1356,9 @@ pub struct SolveApp {
     pub locks: Option<open_elsewhere::Locks>,
     /// Opens waiting for "this design is open elsewhere" to be answered, first asked first.
     pub lock_prompts: Vec<open_elsewhere::LockPrompt>,
+    /// The answer of the thread that looks at the read-only-on-disk designs again on window focus
+    /// (#42728), until it comes.
+    pub writable_check: Option<std::sync::mpsc::Receiver<Vec<String>>>,
     /// A Save waiting for "the file changed on disk" to be answered.
     pub disk_prompt: bool,
     /// Update Links, Open Linked Design or Reload from file waiting for a network server to be allowed.
@@ -1565,6 +1568,9 @@ pub struct SolveApp {
     /// switching tabs or saving the active design outside the caller's folders before capture or
     /// collection refuses the screenshot rather than capturing another design (#26031).
     shot_guards: std::collections::HashMap<u64, (String, solidcraft_engine::io::vfs::PathScope)>,
+    /// The folders of each `ui.screenshot` request that names a file: the picture is written on a later
+    /// frame, and there the file is judged by them once more (#42449 review).
+    shot_scopes: std::collections::HashMap<u64, solidcraft_engine::io::vfs::PathScope>,
     styled: bool,
     fitted: bool,
     /// A framing to settle once the viewport's layout is known: the camera to frame from, the
@@ -1597,6 +1603,10 @@ pub struct SolveApp {
     pub(crate) frame_watch: frame_watch::Watch,
     /// Materials created here, persisted by the host alongside other app-wide data.
     pub(crate) personal_materials: Vec<solidcraft_engine::doc::UserMaterial>,
+    /// Unknown top-level and `preferences` keys read from storage (from a newer version), kept so
+    /// rolling back to this version never deletes them (#33554).
+    pub(crate) unknown_top_prefs: std::collections::BTreeMap<String, Value>,
+    pub(crate) unknown_inner_prefs: std::collections::BTreeMap<String, Value>,
     /// The panel layout the last portable preferences were built from, and that result: the
     /// host's auto-save (eframe's 30 s `App::save`) otherwise decodes every retained command
     /// record again on the window thread, which took ~0.9 s on a large design.
@@ -1774,7 +1784,7 @@ impl SolveApp {
             host_save_left_dirty: Default::default(),
             verifying: None,
             thickness_measuring: None,
-            drawing_job: None,
+            drawing_jobs: Vec::new(),
             drawing_check: None,
             drawing_check_dropped: None,
             insert_read: None,
@@ -1875,6 +1885,7 @@ impl SolveApp {
             autosave: None,
             locks: None,
             lock_prompts: Vec::new(),
+            writable_check: None,
             disk_prompt: false,
             network_prompt: None,
             link_folders_prompt: Vec::new(),
@@ -1930,6 +1941,8 @@ impl SolveApp {
             frame_ms: 0.0,
             frame_rate: frame_rate::FrameRate::default(),
             personal_materials: Vec::new(),
+            unknown_top_prefs: std::collections::BTreeMap::new(),
+            unknown_inner_prefs: std::collections::BTreeMap::new(),
             portable_prefs: std::sync::Mutex::new(None),
             operations: operations::Panel::default(),
             synthetic: Vec::new(),
@@ -1974,6 +1987,7 @@ impl SolveApp {
             agent: Default::default(),
             shots: solidcraft_control_egui::screenshot::Shots::new("no frame was presented (window hidden?); use ui.render"),
             shot_guards: std::collections::HashMap::new(),
+            shot_scopes: std::collections::HashMap::new(),
             styled: false,
             fitted: false,
             pending_fit: None,
@@ -2303,6 +2317,18 @@ impl SolveApp {
                 obj.insert(key, value);
             }
         }
+        // Restore retained unknown keys after `held_overlay`, which replaces `preferences` with a
+        // typed snapshot that would otherwise omit them (#33554).
+        if let Some(obj) = v.get_mut("preferences").and_then(Value::as_object_mut) {
+            for (key, value) in &self.unknown_inner_prefs {
+                obj.entry(key.clone()).or_insert_with(|| value.clone());
+            }
+        }
+        if let Some(obj) = v.as_object_mut() {
+            for (key, value) in &self.unknown_top_prefs {
+                obj.entry(key.clone()).or_insert_with(|| value.clone());
+            }
+        }
         // A Touchpad preset borrowed while the touchpad is in use is never saved (#22442),
         // nor through the overlay's snapshot taken while it was borrowed.
         if let Some(chosen) = touchpad_auto::saved_nav(self)
@@ -2467,6 +2493,46 @@ impl SolveApp {
         // pen's check starts from, not a change the user made here: a choice made in another tab
         // comes with its own `touchscreen_navigation_set_by_user`. A change after this is the user's.
         self.touch_nav_seen = Some(self.preferences.touchscreen_navigation);
+        // Retain keys this version does not recognize (for example from a newer release) so a
+        // rollback never deletes them when saving (#33554). Replaced wholesale so loading another
+        // tab's settings converges cleanly.
+        const MAX_UNKNOWN_PREFS: usize = 256;
+        self.unknown_top_prefs.clear();
+        self.unknown_inner_prefs.clear();
+        if let Some(src) = v.as_object() {
+            let known_top = serde_json::from_str::<Value>(&self.prefs_with_panel_layout(None)).ok();
+            let known_top_obj = known_top.as_ref().and_then(Value::as_object);
+            for (k, val) in src {
+                if self.unknown_top_prefs.len() >= MAX_UNKNOWN_PREFS {
+                    break;
+                }
+                if k == panel_runtime::PREFERENCES_KEY || k == "pick_bodies" || k == "theme_default" || k == "document_library" {
+                    continue;
+                }
+                if known_top_obj.is_some_and(|o| o.contains_key(k)) {
+                    continue;
+                }
+                self.unknown_top_prefs.insert(k.clone(), val.clone());
+            }
+            if let Some(inner) = src.get("preferences").and_then(Value::as_object) {
+                let known_inner = serde_json::to_value(prefs::Prefs::default()).ok();
+                let known_inner_obj = known_inner.as_ref().and_then(Value::as_object);
+                for (k, val) in inner {
+                    if self.unknown_inner_prefs.len() >= MAX_UNKNOWN_PREFS {
+                        break;
+                    }
+                    let key = k.as_str();
+                    let gone = prefs::RETIRED_PREFERENCES.contains(&key) || prefs::DROPPED_PREFERENCES.contains(&key);
+                    if gone || prefs::is_legacy_panel_field(k) {
+                        continue;
+                    }
+                    if known_inner_obj.is_some_and(|o| o.contains_key(k)) {
+                        continue;
+                    }
+                    self.unknown_inner_prefs.insert(k.clone(), val.clone());
+                }
+            }
+        }
     }
 
     /// Keep approved plugin grants in the plugins folder's grant store, which the command line and
@@ -2553,7 +2619,9 @@ impl SolveApp {
         // command (the engine runs it), so it meets the same rules.
         let id = solidcraft_engine_app::find_command(id).map_or(id, |spec| spec.id);
         // A save or a close takes the design with the part where a release still computing puts it.
-        if id.starts_with("file.") || matches!(id, "doc.open" | "document.close") {
+        if (id.starts_with("file.") || matches!(id, "doc.open" | "document.close"))
+            && !control_job::refused_export(id, &params, solidcraft_engine::io::vfs::current_scope().as_ref())
+        {
             joint_drag::land(self);
         }
         crate::sketch_view::sync(self)?;
@@ -2965,6 +3033,14 @@ impl SolveApp {
                         use i18n::LocaleNames as _;
                         let language = solidcraft_ui_text::Locale::for_language(&self.preferences.language);
                         self.set_status(language.diagnostic(w).to_string(), false);
+                    }
+                }
+                // A joint that can't move its parts (both in one import that is still locked), or that
+                // moved one to a limit, says so (#40329). One that doesn't hold says why below, as an
+                // error (`joint_conflict_status`), so its reason isn't given twice.
+                "joint.create" | "joint.as_built" if joint_conflict(v).is_none() => {
+                    for w in v.get("warnings").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str) {
+                        self.set_status(w.to_string(), false);
                     }
                 }
                 // A linked design that couldn't be read keeps its bodies without history, the joints
@@ -4716,7 +4792,8 @@ impl SolveApp {
                 if let Ok(reply) = self.run(id, params) {
                     let _ = self.session.execute("select.clear", &json!({}));
                     // What the command had to say comes first, as in the tool (#30210).
-                    self.set_status(tools::result_note(&reply).unwrap_or("Constraint applied"), false);
+                    let applied = tr!(self, "sketch.constraint_applied");
+                    self.set_status(tools::result_note(&reply).unwrap_or(applied), false);
                 }
                 return;
             }
@@ -4725,7 +4802,7 @@ impl SolveApp {
             {
                 if self.run(id, json!({"refs":refs})).is_ok() {
                     let _ = self.session.execute("select.clear", &json!({}));
-                    self.set_status("Projection applied", false);
+                    self.set_status(tr!(self, "sketch.projection_applied"), false);
                 }
                 return;
             }
@@ -4754,7 +4831,7 @@ impl SolveApp {
                 let params = if curve_first { json!({ "a": curve, "b": axis }) } else { json!({ "a": axis, "b": curve }) };
                 if self.run(id, params).is_ok() {
                     let _ = self.session.execute("select.clear", &json!({}));
-                    self.set_status("Constraint applied", false);
+                    self.set_status(tr!(self, "sketch.constraint_applied"), false);
                 }
                 return;
             }
@@ -6853,6 +6930,7 @@ impl SolveApp {
             ctx.request_repaint_after(delay);
         }
         open_elsewhere::tick(self, ctx);
+        open_elsewhere::recheck_on_focus(self, ctx);
         update::tick(self, ctx);
         #[cfg(feature = "usage-stats")]
         usage_stats::tick(self, ctx);
@@ -7632,6 +7710,8 @@ impl SolveApp {
             // rather than reading stale geometry.
             || (control_job::reads_design_contents(req)
                 && self.file_load.updating_tab(self.docs.current_tab(), self.session.path.as_deref()))
+            // The design's text has the part where a release puts it, which a file operation holds.
+            || (req.method == "document.export" && self.released.is_some() && self.file_operation_runs())
             || self.copy_read_answering_full(req, target)
             || (req.chat_turn.is_some() && agent_chat::is_busy_in_background(self))
             || (self.file_picker_busy() && matches!(req.method.as_str(), "ui.file" | "ui.home"))
@@ -8037,11 +8117,22 @@ impl SolveApp {
                 let _ = reply.send(v);
             }
             control::Outcome::Screenshot { path } => {
-                let guard = control::confined_request_scope(&self.session, &req);
-                if let Some(token) = self.shots.request_token(ctx, path, reply, req.chat_turn, now_ms())
-                    && let Some(scope) = guard
-                {
-                    self.shot_guards.insert(token, (self.session.document_id.clone(), scope));
+                let (guard, writes) = match control::screenshot_scopes(&self.session, &req, path.is_some()) {
+                    Ok(scopes) => scopes,
+                    // Without the folders there is nothing to hold the picture to: none is taken.
+                    Err(e) => {
+                        let _ = reply.send(json!({"ok": false, "error": e}));
+                        ctx.request_repaint();
+                        return;
+                    }
+                };
+                if let Some(token) = self.shots.request_token(ctx, path, reply, req.chat_turn, now_ms()) {
+                    if let Some(scope) = guard {
+                        self.shot_guards.insert(token, (self.session.document_id.clone(), scope));
+                    }
+                    if let Some(scope) = writes {
+                        self.shot_scopes.insert(token, scope);
+                    }
                 }
             }
             control::Outcome::Deferred => {}
@@ -8084,7 +8175,10 @@ impl SolveApp {
     fn collect_screenshots(&mut self, ctx: &egui::Context) {
         self.refuse_out_of_scope_shots();
         let report = issue_report::pending(self) || review_pins::pending(self);
-        let shots = self.shots.collect(ctx, now_ms(), report, control::save_screenshot);
+        let scopes = &self.shot_scopes;
+        let shots = self.shots.collect(ctx, now_ms(), report, |token, image, path| control::save_requested_screenshot(scopes, token, image, path));
+        let pending = &self.shots.pending;
+        self.shot_scopes.retain(|token, _| pending.iter().any(|(t, ..)| t == token));
         for (token, image) in shots {
             review_pins::receive(self, token, image.clone());
             issue_report::receive(self, token, image);
@@ -8187,18 +8281,20 @@ fn unground_joint_status(app: &mut SolveApp, language: solidcraft_ui_text::Local
     }
 }
 
+/// The joint a command's reply `v` is about, with its conflict, when it doesn't hold.
+fn joint_conflict(v: &Value) -> Option<(u64, &Value)> {
+    let id = v.get("joint").and_then(Value::as_u64)?;
+    let conflicts = v.get("conflicts").and_then(Value::as_array)?;
+    conflicts.iter().find(|c| c.get("joint").and_then(Value::as_u64) == Some(id)).map(|c| (id, c))
+}
+
 /// A joint just made or changed that doesn't hold says why in Messages, as an error: the joint
 /// is kept, but nothing moved (#12867). Between two grounded parts, or a grounded part and the
 /// root, it says so, and how to let it place one; any other conflict gives the solver's reason.
 fn joint_conflict_status(app: &mut SolveApp, language: solidcraft_ui_text::Locale, v: &Value) {
     use i18n::LocaleNames;
 
-    let Some(id) = v.get("joint").and_then(Value::as_u64) else { return };
-    let Some(conflict) =
-        v.get("conflicts").and_then(Value::as_array).into_iter().flatten().find(|c| c.get("joint").and_then(Value::as_u64) == Some(id))
-    else {
-        return;
-    };
+    let Some((id, conflict)) = joint_conflict(v) else { return };
     let doc = &app.session.doc;
     let Some(joint) = doc.assembly.joints.iter().find(|j| j.id == id) else { return };
     let grounded = |o: u64| doc.occurrences.iter().find(|x| x.id == o && x.grounded).map(|x| language.given_name(&x.name));
