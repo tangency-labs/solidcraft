@@ -195,6 +195,11 @@ pub enum Target {
     },
     /// The tubes picked in the Frame Member dialog: Remove Tube (#15705).
     FrameTubes,
+    /// A part right-clicked in the 3D view while the Joint window is open, or the space beside the
+    /// parts (`body` None).
+    JointPart {
+        body: Option<String>,
+    },
     /// A section's outline in the Loft or Surface Loft dialog: Add Connector (#16528).
     LoftOutline,
     /// The cage of the T-spline Surface being edited: Split in Four, Finish, Cancel (#446).
@@ -601,16 +606,57 @@ fn viewport_isolate_item(bodies: &[String], placements: &mut crate::dialogs::Pla
 
 /// Build `Show/Hide` and `Isolate` items for a viewport face or edge selection.
 fn viewport_visibility_items(app: &SolveApp) -> Vec<Item> {
-    let bodies = selected_viewport_bodies(app);
-    let all_hidden = !bodies.is_empty() && bodies.iter().all(|b| app.session.visibility.hidden_bodies.contains(b));
-    let mut out = vec![act(if all_hidden { "ui.show" } else { "ui.hide" }, "Show/Hide", "eye").key("V").with(json!({ "bodies": bodies }))];
     // One table of placements for both.
     let mut placements = crate::dialogs::PlacementPaths::new(&app.session);
-    if let Some(isolate) = viewport_isolate_item(&bodies, &mut placements) {
-        out.push(isolate);
-    }
+    let mut out = hide_and_isolate_items(app, &selected_viewport_bodies(app), &mut placements);
     out.extend(enable_item(app, &viewport_selected_paths(app, &mut placements)));
     out
+}
+
+/// `Show/Hide` and `Isolate` for `bodies`.
+fn hide_and_isolate_items(app: &SolveApp, bodies: &[String], placements: &mut crate::dialogs::PlacementPaths) -> Vec<Item> {
+    let all_hidden = !bodies.is_empty() && bodies.iter().all(|b| app.session.visibility.hidden_bodies.contains(b));
+    let mut out = vec![act(if all_hidden { "ui.show" } else { "ui.hide" }, "Show/Hide", "eye").key("V").with(json!({ "bodies": bodies }))];
+    out.extend(viewport_isolate_item(bodies, placements));
+    out
+}
+
+/// The menu while the Joint window is open (#40808): the part under the pointer goes out of the way,
+/// and beside the parts everything comes back. Nothing here changes the window or its picks.
+fn joint_part_items(app: &SolveApp, body: Option<&str>) -> Vec<Item> {
+    match body {
+        Some(body) => hide_and_isolate_items(app, &[body.to_owned()], &mut crate::dialogs::PlacementPaths::new(&app.session)),
+        None => vec![show_all_item(app), exit_isolation_item(app)],
+    }
+}
+
+/// Anything of the bodies or placements is hidden.
+fn parts_hidden(app: &SolveApp) -> bool {
+    !app.session.visibility.hidden_bodies.is_empty() || !app.session.visibility.hidden_occurrences.is_empty()
+}
+
+/// The empty-space menus' Show All.
+fn show_all_item(app: &SolveApp) -> Item {
+    let vis = &app.session.visibility;
+    // Swap Shown and Hidden can leave only Origin items, joints, joint origins, weld symbols or cable routes hidden; Show All shows them.
+    let anything_hidden = parts_hidden(app)
+        || !vis.hidden_sketches.is_empty()
+        || !vis.hidden_sketch_copies.is_empty()
+        || !vis.hidden_folders.is_empty()
+        || !vis.hidden_origin.is_empty()
+        || !vis.hidden_joints.is_empty()
+        || !vis.hidden_joint_origins.is_empty()
+        || !vis.hidden_weld_symbols.is_empty()
+        || !vis.hidden_routes.is_empty();
+    let key = crate::keymap::display_for(app, "browser.show_all").unwrap_or_default();
+    act("ui.showAll", "Show All", "eye").key(&key).on(anything_hidden)
+}
+
+/// The empty-space menus' Exit Isolation: the same Unisolate as the toggled Isolate entry on the
+/// item menus (#8120).
+fn exit_isolation_item(app: &SolveApp) -> Item {
+    let key = crate::keymap::display_for(app, "browser.unisolate").unwrap_or_default();
+    act("ui.unisolate", "Exit Isolation", "eye").key(&key).on(parts_hidden(app) || isolating(app))
 }
 
 /// The placements the viewport's selection stands for: the placements selected, and the placement
@@ -903,6 +949,7 @@ pub fn items(app: &SolveApp, target: &Target) -> Vec<Item> {
         Target::WeldSymbol { id } => crate::browser::weld_symbol_items(app, *id),
         Target::SavedSection { name } => crate::browser::saved_section_items(app, name),
         Target::FrameTubes => crate::dialogs_frame::menu_items(app),
+        Target::JointPart { body } => joint_part_items(app, body.as_deref()),
         Target::LoftOutline => crate::loft_handles::menu_items(app),
         Target::TsplineCage => crate::tspline_edit::menu_items(app),
         Target::TsplineRimMark => crate::tspline_rim::menu_items(app),
@@ -1464,10 +1511,11 @@ fn to_sheet_rows(app: &SolveApp, view: u64, copy: bool) -> Vec<Item> {
         .iter()
         .map(|sheet| {
             let (view, to) = (encode(view), encode(sheet.id));
+            let name = crate::i18n::tr_sheet_name(&sheet.name);
             let mut row = if copy {
-                cmd(app, COPY_TO_SHEET, &sheet.name).with(json!({"view": view, "sheet": to, "with_linked": true}))
+                cmd(app, COPY_TO_SHEET, &name).with(json!({"view": view, "sheet": to, "with_linked": true}))
             } else {
-                cmd(app, MOVE_TO_SHEET, &sheet.name).with(json!({"view": view, "sheet": to, "break_alignment": true}))
+                cmd(app, MOVE_TO_SHEET, &name).with(json!({"view": view, "sheet": to, "break_alignment": true}))
             };
             row.icon = "".into();
             row.off_because((!copy && sheet.id == on).then(|| here.clone()))
@@ -1487,7 +1535,7 @@ pub(crate) fn to_sheet(app: &mut SolveApp, id: &str, p: Value) {
         .session
         .drawing("drawing.inspect")
         .ok()
-        .and_then(|drawing| drawing.sheets.iter().find(|record| Some(record.id) == sheet).map(|record| record.name.clone()))
+        .and_then(|drawing| drawing.sheets.iter().find(|record| Some(record.id) == sheet).map(|record| crate::i18n::tr_sheet_name(&record.name)))
         .unwrap_or_default();
     let outside = out["outside"].as_array().map_or(0, Vec::len);
     let message = if outside > 0 {
@@ -1523,9 +1571,11 @@ fn viewport_items(app: &SolveApp) -> Vec<Item> {
     };
     let has = |f: fn(&Sel) -> bool| sel.iter().any(f);
     let mut v = Vec::new();
-    if let Some((_, label)) = &app.last_command {
+    if let Some((id, label)) = &app.last_command {
         let key = crate::keymap::display_for(app, "edit.repeat").unwrap_or_default();
-        v.push(act("ui.repeat", &format!("Repeat {label}"), "redo").key(&key).on(app.repeat_refusal().is_none()));
+        let command_label = app.tr_command(id, label);
+        let text = tr!(app, "ui.repeat_command", command = command_label);
+        v.push(act("ui.repeat", &text, "redo").key(&key).on(app.repeat_refusal().is_none()));
         v.push(Item::sep());
     }
     // Everything under the cursor, for what lies beneath something else.
@@ -1827,23 +1877,10 @@ fn viewport_items(app: &SolveApp) -> Vec<Item> {
         v.push(act("ui.fit", "Fit", "fit"));
         v.push(act("ui.home", "Home View", "home"));
         v.push(Item::sep());
-        let can_unisolate = !app.session.visibility.hidden_bodies.is_empty() || !app.session.visibility.hidden_occurrences.is_empty();
-        let vis = &app.session.visibility;
-        // Swap Shown and Hidden can leave only Origin items, joints or cable routes hidden; Show All shows them.
-        let anything_hidden = can_unisolate
-            || !vis.hidden_sketches.is_empty()
-            || !vis.hidden_sketch_copies.is_empty()
-            || !vis.hidden_folders.is_empty()
-            || !vis.hidden_origin.is_empty()
-            || !vis.hidden_joints.is_empty()
-            || !vis.hidden_routes.is_empty();
-        let show_all_key = crate::keymap::display_for(app, "browser.show_all").unwrap_or_default();
-        v.push(act("ui.showAll", "Show All", "eye").key(&show_all_key).on(anything_hidden));
+        v.push(show_all_item(app));
         // Flips what shows and what is hidden, for working on the hidden parts and back.
         v.push(cmd(app, "browser.swap_visibility", "Swap Shown and Hidden"));
-        // The same Unisolate as the toggled Isolate entry on the item menus (#8120).
-        let key = crate::keymap::display_for(app, "browser.unisolate").unwrap_or_default();
-        v.push(act("ui.unisolate", "Exit Isolation", "eye").key(&key).on(can_unisolate || isolating(app)));
+        v.push(exit_isolation_item(app));
         v.push(Item::sep());
         v.push(cmd(app, "solid.extrude", "Extrude"));
         v.push(cmd(app, "solid.fillet", "Fillet"));
@@ -2101,6 +2138,7 @@ fn sketch_items(app: &SolveApp, id: u64, in_viewport: bool) -> Vec<Item> {
         replace_sketch_item(app, id).on(!editing),
         act("ui.exportDxf", "Export DXF…", "export").with(json!({ "sketch": id })),
         act("ui.exportSvg", "Export SVG…", "export").with(json!({ "sketch": id })),
+        act("ui.exportSketchCurves", "Export STEP or IGES…", "export").with(json!({ "sketch": id })),
         Item::sep(),
         act("ui.cut", "Cut", "cut").key(&crate::ui_kit::chord_label("Ctrl+X")).on(crate::edit_clipboard::can_cut(app)),
         act("ui.copy", "Copy", "copy").key(&crate::ui_kit::chord_label("Ctrl+C")).on(crate::edit_clipboard::something_to_copy(app)),
@@ -2695,6 +2733,14 @@ fn component_items(app: &SolveApp, id: u64, occurrence: Option<u64>) -> Vec<Item
     } else if id != 0 {
         // Offered even when the component can't go, greyed out with the reason (#18623).
         own.push(act("ui.extractComponent", "Extract to File…", "export").with(json!({"component": id})).off_because(extract_refusal(app, id)));
+        // With components inside it, the link can keep them here too (#30404).
+        if doc.occurrences.iter().any(|o| o.parent == id) {
+            own.push(
+                act("ui.extractComponentKeep", "ui.extract_component_keep", "export")
+                    .with(json!({"component": id}))
+                    .off_because(extract_refusal(app, id)),
+            );
+        }
         // The part file of a Linked design (`.scprt`), offered only at the top of the design.
         if doc.components.iter().any(|c| c.id == id && c.parent == 0) {
             own.push(act("ui.savePartFile", "Save as Part File…", "export").with(json!({"component": id})).off_because(extract_refusal(app, id)));
@@ -2727,7 +2773,9 @@ fn component_items(app: &SolveApp, id: u64, occurrence: Option<u64>) -> Vec<Item
     own.push(Item::sep());
     own.push(act("ui.rename", "Rename", "rename").key("F2").with(json!({ "component": id })));
     own.push(act("ui.properties", "Properties", "measure").with(json!({ "component": id })));
-    if id == 0 {
+    if id != 0 {
+        own.push(act("ui.partProperties", "ui.part_properties", "settings").with(json!({ "component": id })));
+    } else {
         own.push(act("ui.designProperties", "Design Properties", "settings"));
     }
     v.push(group(if id == 0 { "Design" } else { "Component" }, "component", own));
@@ -2873,7 +2921,22 @@ fn sketch_group_row_items(app: &SolveApp, sketch: u64, group: &str) -> Vec<Item>
     let Ok(sk) = app.session.doc.sketch(sketch) else { return Vec::new() };
     let Some(b) = sk.groups.iter().find(|b| b.id == group) else { return Vec::new() };
     let editing = app.session.active_sketch == Some(sketch);
-    let mut v = group_items(app, sketch, group, editing);
+    let mut v = Vec::new();
+    if editing {
+        for pattern in &sk.patterns {
+            if !sk.is_closed_group_pattern(&pattern.id)
+                && (pattern.groups.iter().any(|g| g == group)
+                    || pattern.instances.iter().any(|i| i.groups.iter().any(|(s, c)| s == group || c == group)))
+            {
+                let icon = match pattern.kind {
+                    solidcraft_engine::sketch::SketchPatternKind::Rectangular { .. } => "sketch_rect_pattern",
+                    solidcraft_engine::sketch::SketchPatternKind::Circular { .. } => "sketch_circ_pattern",
+                };
+                v.push(act("ui.editSketchPattern", "Edit Sketch Pattern", icon).with(json!({"pattern": pattern.id})));
+            }
+        }
+    }
+    v.extend(group_items(app, sketch, group, editing));
     v.push(Item::sep());
     v.push(cmd(app, "sketch.delete", "Delete Group").with(json!({"entities": b.curves})).on(editing));
     v
@@ -2883,8 +2946,10 @@ fn sketch_group_row_items(app: &SolveApp, sketch: u64, group: &str) -> Vec<Item>
 /// constraints and dimensions, and Ungroup for group `group` of `sketch`.
 fn group_items(app: &SolveApp, sketch: u64, group: &str, editing: bool) -> Vec<Item> {
     let one = json!({"sketch": sketch, "group": group});
-    let found = app.session.doc.sketch(sketch).ok().and_then(|sk| sk.groups.iter().find(|b| b.id == group));
+    let sk = app.session.doc.sketch(sketch).ok();
+    let found = sk.and_then(|sk| sk.groups.iter().find(|b| b.id == group));
     let open = found.is_some_and(|b| b.is_open());
+    let is_copy = sk.is_some_and(|sk| sk.pattern_copy_group(group).is_some());
     let shown = found.is_some_and(|b| b.show_held);
     let mut show = cmd(app, "sketch.group.properties", if shown { "Hide Constraints and Dimensions" } else { "Show Constraints and Dimensions" })
         .with(json!({"sketch": sketch, "group": group, "show_constraints": !shown}))
@@ -2893,10 +2958,10 @@ fn group_items(app: &SolveApp, sketch: u64, group: &str, editing: bool) -> Vec<I
     let contents = if open {
         act("ui.closeGroup", "Close Group", "c_group").with(one.clone()).on(editing)
     } else {
-        act("ui.editContents", "Edit Group Contents", "c_group").with(one.clone())
+        act("ui.editContents", "Edit Group Contents", "c_group").with(one.clone()).on(!is_copy)
     };
     vec![
-        act("ui.groupProperties", "Group Properties", "c_group").with(one.clone()).on(!open),
+        act("ui.groupProperties", "Group Properties", "c_group").with(one.clone()).on(!open && !is_copy),
         contents,
         act("ui.selectGroup", "Select Group", "c_group").with(one).on(editing),
         show,
@@ -3109,19 +3174,34 @@ fn sketch_entity_items(app: &SolveApp) -> Vec<Item> {
     }
     let ents: Vec<String> = curves.iter().chain(points.iter()).cloned().collect();
     for pattern in &ss.sketch.patterns {
+        if ss.sketch.is_closed_group_pattern(&pattern.id) {
+            continue;
+        }
         if ents.iter().any(|id| pattern.contains(id))
             || app.session.selection.iter().filter_map(|sel| crate::sketch_modify_ui::point_id(&app.session, sel)).any(|id| pattern.contains(id))
         {
-            v.push(act("ui.editSketchPattern", "Edit Sketch Pattern", "sketch_circ_pattern").with(json!({"pattern":pattern.id})));
+            let icon = match pattern.kind {
+                solidcraft_engine::sketch::SketchPatternKind::Rectangular { .. } => "sketch_rect_pattern",
+                solidcraft_engine::sketch::SketchPatternKind::Circular { .. } => "sketch_circ_pattern",
+            };
+            v.push(act("ui.editSketchPattern", "Edit Sketch Pattern", icon).with(json!({"pattern":pattern.id})));
         }
     }
-    // The group of the first selected member, axis line, or selected text entity (including text points).
+    // The group of the selected members, axis line, or text entity (when members of more than one
+    // group are selected, offer the first group's items once).
     let text_entity = crate::sketch_text::selected_entity(app);
-    let in_group = curves.iter().find_map(|c| ss.sketch.group_of(c)).or_else(|| text_entity.as_deref().and_then(|e| ss.sketch.group_of(e)));
+    let mut touched_groups = Vec::new();
+    for g in curves.iter().filter_map(|c| ss.sketch.group_of(c)).chain(text_entity.as_deref().and_then(|e| ss.sketch.group_of(e))) {
+        if !touched_groups.iter().any(|old: &&solidcraft_engine::sketch::SketchGroup| old.id == g.id) {
+            touched_groups.push(g);
+        }
+    }
+    let any_group = !touched_groups.is_empty();
+    let in_group = touched_groups.first().copied();
     if let Some(group) = in_group {
         v.extend(group_items(app, sid, &group.id, true));
     }
-    if !in_group.is_some_and(|g| !g.is_open()) && text_entity.is_some() {
+    if !touched_groups.iter().any(|g| !g.is_open()) && text_entity.is_some() {
         v.push(cmd(app, "sketch.edit_text", "Edit Text"));
         v.extend(explode_text(app));
     }
@@ -3173,9 +3253,14 @@ fn sketch_entity_items(app: &SolveApp) -> Vec<Item> {
         v.push(cmd(app, "sketch.centerline", "Centerline").with(json!({ "curves": lines })));
         v.push(cmd(app, "sketch.infinite", "Infinite Line").with(json!({ "curves": lines })));
     }
-    // Curves in no group (or any curve of a text) can make one: Make Group as the ribbon starts
-    // it, with the selection.
-    if in_group.is_none() && (curves.len() >= 2 || curves.iter().any(|c| ss.sketch.curve_index(c).is_some_and(|i| ss.sketch.is_text_curve(i)))) {
+    // Curves in no group (or any curve of a text or sketch pattern) can make one: Make Group as
+    // the ribbon starts it, with the selection.
+    if !any_group
+        && (curves.len() >= 2
+            || curves
+                .iter()
+                .any(|c| ss.sketch.curve_index(c).is_some_and(|i| ss.sketch.is_text_curve(i)) || ss.sketch.patterns.iter().any(|p| p.owns_curve(c))))
+    {
         v.push(cmd(app, "sketch.group.make", "Make Group"));
     }
     // #20317: lines joined end to end on one straight line become one. The whole selection goes,
@@ -4027,9 +4112,9 @@ pub fn open(app: &mut SolveApp, at: Pos2, held: crate::tool_modifiers::Held) {
     app.menu.opened = Some((at, held));
     app.menu.picked = None;
     let before = app.session.selection.clone();
-    // A section's cut face has Select Other and the section's own entries, and leaves the
+    // What a section cuts has Select Other and the section's own entries, and leaves the
     // selection as it is.
-    let hover = app.viewport.hover.as_ref().filter(|h| !matches!(h, crate::viewport::Hit::CutFace { .. }));
+    let hover = app.viewport.hover.as_ref().filter(|h| !h.is_cut());
     app.menu.over_geometry = app.viewport.hover.is_some();
     app.menu.note_at =
         match &app.viewport.hover {
@@ -4102,7 +4187,8 @@ fn select_under(app: &mut SolveApp, at: Pos2, before: Vec<Sel>, sel: Sel) {
             .filter(|((uid, _, _), _)| *uid == app.session.uid)
             .map(|(key, path)| (key.clone(), path.clone()))
             .collect();
-        let _ = app.run("select.set", json!({ "items": [sel] }));
+        let items = crate::sketch_group_tree::whole_groups(&app.session, vec![sel]);
+        let _ = app.run("select.set", json!({ "items": items }));
         app.menu.picked = Some(MenuSelection { at, before, made: app.session.selection.clone(), ink_paths });
     }
 }
@@ -4372,6 +4458,10 @@ pub fn check_target(app: &SolveApp, target: &Target) -> Result<(), String> {
         Target::WeldSymbol { id } => doc.welds.iter().any(|w| w.id == *id && !w.symbol_deleted),
         Target::SavedSection { name } => doc.saved_sections.iter().any(|s| s.name == *name),
         Target::FrameTubes => matches!(app.dialog.as_ref().map(|d| &d.kind), Some(crate::dialogs::Kind::Frame(m)) if !m.picked_tubes.is_empty()),
+        Target::JointPart { body } => {
+            crate::dialogs_assembly::joint_window_open(app)
+                && body.as_ref().is_none_or(|name| crate::open_meshing::session_world(&app.session).body(name).is_some())
+        }
         // The list is the one selected view's: it goes with that selection.
         Target::ViewToSheet { .. } => crate::drawing_sheet_page::selected_drawing_view(app).is_some(),
         Target::LoftOutline => crate::loft_handles::menu_valid(app),
@@ -4760,6 +4850,27 @@ fn workspace_rows(list: Vec<Item>) -> Vec<Item> {
 mod tests {
     use super::*;
     use cad_geom::det::DetMath;
+
+    #[test]
+    fn repeat_item_translates_the_command_and_template() {
+        crate::i18n::install();
+        let mut h = crate::scenario::Harness::new();
+        h.app.last_command = Some(("solid.fillet".into(), "Fillet".into()));
+        {
+            let _german = solidcraft_ui_text::scope("de");
+            h.app.preferences.language = "de".into();
+            let menu = items(&h.app, &Target::Viewport);
+            let repeat = menu.iter().find(|i| i.id == "ui.repeat").expect("Repeat item");
+            assert_eq!(repeat.label, "Wiederholen: Verrunden");
+        }
+        {
+            let _english = solidcraft_ui_text::scope("en");
+            h.app.preferences.language = "en".into();
+            let menu = items(&h.app, &Target::Viewport);
+            let repeat = menu.iter().find(|i| i.id == "ui.repeat").expect("Repeat item");
+            assert_eq!(repeat.label, "Repeat Fillet");
+        }
+    }
 
     /// #28152: Show/Hide on a construction row changes only the plane when a body has its name,
     /// from the plane's own menu and from its Features row menu.
