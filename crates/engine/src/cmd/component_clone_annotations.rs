@@ -229,6 +229,7 @@ pub(super) fn copy(scratch: &mut Session, maps: &CopyMaps<'_>) -> Result<Vec<Str
             component,
             // A note whose plane stays is the component's.
             plane: note.plane.and_then(|id| planes.get(&id).copied()),
+            link: None,
         };
         scratch.doc_mut().notes.push(copy);
     }
