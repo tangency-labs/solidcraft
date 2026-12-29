@@ -289,9 +289,29 @@ impl Document {
     pub(crate) fn set_kind_with_wall_names(&mut self, id: u64, kind: FeatureKind) {
         let Some(f) = self.feature_mut(id) else { return };
         let old = std::mem::replace(&mut f.kind, kind);
-        f.follow_web_curves(&old, &[]);
-        self.follow_web_copies(id, &old, &[]);
+        let shared = old.grouped_walls().map(|walls| unnamed_walls(walls.len(), &f.body_names)).unwrap_or_default();
+        f.follow_web_curves(&old, &shared);
+        self.follow_web_copies(id, &old, &shared);
     }
+}
+
+/// The walls of a Web that have no name of their own among `names`, stored by curve, as walls that
+/// share the body of the wall before them. A sketch edit has no model to ask, and lists the pieces
+/// it cuts a line into one after another: where it then takes the first one away, the next has
+/// the name.
+fn unnamed_walls(walls: usize, names: &[String]) -> SharedWalls {
+    if names.len() != walls {
+        return SharedWalls::new();
+    }
+    let mut first = None;
+    let mut shared = SharedWalls::new();
+    for (wall, name) in names.iter().enumerate() {
+        match first {
+            Some(first) if name.trim().is_empty() => shared.push((wall, first)),
+            _ => first = Some(wall),
+        }
+    }
+    shared
 }
 
 /// The places in the stored names `names` of a Pattern that name its copies of a Web's bodies at
@@ -323,5 +343,38 @@ impl ModelState {
     /// ([`FeatureKind::grouped_walls`]).
     pub fn shared_walls(&self, feature: u64) -> &[(usize, usize)] {
         self.pattern_body_layout(feature).map_or(&[], |layout| layout.shared.as_slice())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn curves(ids: &[&str]) -> Vec<String> {
+        ids.iter().map(|id| id.to_string()).collect()
+    }
+
+    /// The names a Web of `was` curves with `names` stored has once a sketch edit left it `now`.
+    fn after_sketch_edit(was: &[&str], names: &[&str], now: &[&str]) -> Vec<String> {
+        let (was, names) = (curves(was), curves(names));
+        let shared = unnamed_walls(was.len(), &names);
+        moved_walls(&was, &curves(now), &shared).into_iter().map(|from| from.map(|k| names[k].clone()).unwrap_or_default()).collect()
+    }
+
+    #[test]
+    fn a_line_cut_in_a_sketch_keeps_its_name_with_the_pieces_left() {
+        assert_eq!(after_sketch_edit(&["a", "b"], &["Left", "Right"], &["a", "a1", "b"]), ["Left", "", "Right"]);
+        assert_eq!(after_sketch_edit(&["a", "a1", "b"], &["Left", "", "Right"], &["a1", "b"]), ["Left", "Right"]);
+        assert_eq!(after_sketch_edit(&["a", "b", "b1"], &["Left", "Right", ""], &["a", "b1"]), ["Left", "Right"]);
+        // Another line in the place of one that is gone, and nothing left of one.
+        assert_eq!(after_sketch_edit(&["a", "b"], &["Left", "Right"], &["a", "c"]), ["Left", "Right"]);
+        assert_eq!(after_sketch_edit(&["a", "b"], &["Left", "Right"], &["b"]), ["Right"]);
+    }
+
+    #[test]
+    fn names_by_body_wait_in_the_places_left() {
+        let names = curves(&["Left", "Right", "Spare"]);
+        assert_eq!(by_wall(&names, &[0, 2], 4), ["Left", "Spare", "Right", ""]);
+        assert_eq!(by_wall(&names, &[0], 3), names);
     }
 }
