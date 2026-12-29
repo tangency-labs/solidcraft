@@ -1914,3 +1914,14 @@ these ends only, where Run on was refused.
 - **Later:** scx is to build the size asked, cut through the next flat; then it is no longer refused.
 - **Decided:** this port, 2026-12-29 (APP-134), as SolidCraft's main does.
 - **Tests:** engine `a_chamfer_longer_than_its_round_face_is_never_built_at_another_size`, `an_equal_chamfer_a_little_longer_than_its_round_face_is_built_at_the_size_asked`, `a_chamfer_past_its_round_face_saved_too_large_opens_as_saved_and_says_so`; kernel `a_chamfer_built_on_its_straight_section_is_refused_with_the_sizes_built_and_asked`.
+
+### 227. A blend between two outlines turns their corners in a face for each side (APP-136, scx PF11619)
+- **SolidCraft on solidcore:** one face runs round the whole outline. Beside each corner it strays from the edges (0.12 mm between an outline of 16 x 12.8 and one of 8 x 6.4 mm), and the stitch reaches across that distance.
+- **Before (the port):** the same face, but nothing is sewn across a gap wider than the model resolves, so a stitched blend was refused at some continuities (G0 and G3 between those two outlines).
+- **Now:** at every corner of a picked chain the blend goes on in another face, which shares the edge between them. It stays on the picked edges and sews as one closed solid at every continuity: 6144, 6163.6933, 6174.2114 and 6180.9537 mm³ for G0 to G3, as the sections give. Between chains without a corner it is one face, as before.
+- **Refused by name:** a corner from which no direction leads on in both faces beside it (G0 builds there), one whose faces curve differently (G1 or G0 builds there), and two corners too close together for a face between them.
+- **`align`:** the direction towards the other chain, used where a chain has no `align` point of its own, starts at the middle of points shared out evenly to the edges, not by their length. With edges of unequal length it can differ a little; crown and seam points mean the same as before.
+- **The warning** that the blend lies off its edges comes only where it lies further off than the model resolves.
+- **Existing designs:** a saved blend opens as saved; one that was a single face round corners says that it came out differently, and Undo shows the rebuilt one.
+- **Decided:** this port, 2026-12-29 (APP-136).
+- **Tests:** kernel `a_blend_between_two_outlines_turns_their_corners_and_sews`, `a_corner_no_direction_leads_on_from_is_refused_at_its_place`; engine `a_stitched_blend_between_two_outlines_is_one_solid_at_every_order`.

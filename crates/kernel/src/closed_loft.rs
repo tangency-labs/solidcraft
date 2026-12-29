@@ -195,7 +195,7 @@ pub fn closed_loft(sections: &[ClosedLoftSection<'_, Body>], orders: [Continuity
     Ok(ClosedLoft { body, corners, blended })
 }
 
-fn end_order(g: Continuity) -> Result<EndOrder> {
+pub(super) fn end_order(g: Continuity) -> Result<EndOrder> {
     g.built_by(Construction::Bridge)?;
     Ok(match g {
         Continuity::G0 => EndOrder::G0,
@@ -205,6 +205,9 @@ fn end_order(g: Continuity) -> Result<EndOrder> {
         Continuity::G4 => return Err(KernelError::Invalid("a blend holds at most G3 at its ends".into())),
     })
 }
+
+/// The most stations a blend through closed sections is fitted through.
+const MOST_STATIONS: usize = 401;
 
 /// The sheet through stations of the sections, and whether one of them has a corner.
 fn blend(
@@ -251,7 +254,7 @@ fn blend(
             let mut beside = held.clone();
             for i in way {
                 let Some((r, slot)) = read.get(i).zip(stations.get_mut(i)) else { continue };
-                beside = pair_with(&beside, &r.line, None)?;
+                beside = pair_with(&beside, &r.line)?;
                 slot.clone_from(&beside);
             }
         }
@@ -261,7 +264,7 @@ fn blend(
                 at.iter().map(|s| SectionFrame::at(xp(s.p))).collect()
             } else if let (Some((body, _)), Some((faces, runs))) = (&r.held, faces) {
                 // Along a seam the face lies on both sides, and only the direction says which way.
-                let leave = if runs.iter().all(Option::is_some) { Leave::Past(true) } else { Leave::Across(step(i)) };
+                let leave = if runs.iter().all(Option::is_some) { Leave::Past } else { Leave::Across(step(i)) };
                 frames_on(body, faces, runs, at, &r.line, leave)?
                     .iter()
                     .map(|f| SectionFrame { p: xp(f.p), leave: xv(f.leave), bend: xv(f.bend), bend_change: xv(f.bend_change) })
@@ -309,7 +312,7 @@ fn blend(
             crate::scx::with_cx(|cx| scx_make::nurbs_sheet(made.surface, None, cx)).map_err(|e| crate::loft_shape::make_error("a loft's face", e))?;
         Ok((Body::of_brep(made.body), gap))
     };
-    // As in `blend_between`: twice the stations bring a smooth section 16 times nearer.
+    // Twice the stations bring a smooth section 16 times nearer.
     let (mut body, mut gap) = through(samples)?;
     let mut stations = samples;
     while gap > 1.0 && stations < MOST_STATIONS {

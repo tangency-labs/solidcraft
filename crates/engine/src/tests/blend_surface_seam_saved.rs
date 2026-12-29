@@ -89,47 +89,42 @@ fn a_blend_between_two_blocks_outlines_keeps_building() {
     assert!((1536.0..6144.0).contains(&got), "the blend holds {got}");
 }
 
-/// The same two blocks: a stitched blend never gives them out unsewn (scx PF11619). Past the
-/// outlines' corners the blend's rims stay 0.12 off the edges, which the stitch must reach across.
-/// Before, it sewed only within the resolution, so the one body it left was open, both solids gone
-/// and nothing said. The blend is either one closed solid, between 1536 and 6144 more than the
-/// blocks as derived above, or refused with both blocks as they were.
+/// The same two blocks at every order, never given out unsewn (scx PF11619): the blend turns the
+/// outlines' corners in a face for each side, so it sews to both blocks as one closed solid.
 ///
-/// Until scx joins edges that far apart (`EdgePending::Fit`, PF11619) it is the refusal.
+/// The volumes are derived at the kernel's test of the same blend
+/// (`a_blend_between_two_outlines_turns_their_corners_and_sews`): 3584 for the frustum at G0 over the
+/// blocks' own 2560, and the sections' volume at the other orders.
+///
+/// Test change: until scx built those faces the blend was one face that strayed 0.12 from the edges beside
+/// a corner, and G0 and G3 were refused with both blocks left as they were (APP-136).
 #[test]
-fn a_blend_that_does_not_sew_leaves_both_blocks_as_they_were() {
-    for g in ["g0", "g3"] {
+fn a_stitched_blend_between_two_outlines_is_one_solid_at_every_order() {
+    for (g, want) in [("g0", 6144.0), ("g1", 6163.693349), ("g2", 6174.211388), ("g3", 6180.953721)] {
         let mut s = Session::default();
         run(&mut s, "solid.box", json!({"corner": [-8, -6.4, 0], "length": 16, "width": 12.8, "height": 10, "body_name": "Low"}));
         run(&mut s, "solid.box", json!({"corner": [-4, -3.2, 40], "length": 8, "width": 6.4, "height": 10, "operation": "new", "body_name": "High"}));
         let rim = |x: f64, y: f64, z: f64| json!([[0, -y, z], [x, 0, z], [0, y, z], [-x, 0, z]]);
-        let made = s.execute(
+        run(
+            &mut s,
             "surface.blend",
-            &json!({
+            json!({
                 "from": {"body": "Low", "edges": rim(8.0, 6.4, 10.0)},
                 "to": {"body": "High", "edges": rim(4.0, 3.2, 40.0)},
                 "continuity": [g, g],
                 "stitch": true
             }),
         );
+        assert!(
+            s.model.results.iter().all(|r| r.error.is_none() && r.warning.as_ref().is_none_or(|w| !w.contains("boundary lies"))),
+            "{g}: {:?}",
+            s.model.results
+        );
         let shown = run(&mut s, "inspect.measure", json!({}));
         let bodies = shown["bodies"].as_array().unwrap();
-        assert!(bodies.iter().all(|b| b["closed"] == true), "{g}: an open body: {shown}");
-        let volume = |name: &str| bodies.iter().find(|b| b["name"] == name).and_then(|b| b["volume_mm3"].as_f64());
-        match made {
-            Ok(_) => {
-                assert_eq!(bodies.len(), 1, "{g}: one solid: {shown}");
-                let more = shown["total"]["volume_mm3"].as_f64().unwrap() - 2048.0 - 512.0;
-                assert!((1536.0..6144.0).contains(&more), "{g}: the blend holds {more}");
-            }
-            Err(e) => {
-                assert!(e.to_string().contains("can't be stitched to both bodies"), "{g}: {e}");
-                assert_eq!(bodies.len(), 2, "{g}: both blocks: {shown}");
-                for (name, want) in [("Low", 2048.0), ("High", 512.0)] {
-                    assert!(volume(name).is_some_and(|v| (v - want).abs() < 1e-6 * want), "{g}: {name}: {shown}");
-                }
-            }
-        }
+        assert!(bodies.len() == 1 && bodies[0]["closed"] == true, "{g}: one solid: {shown}");
+        let got = bodies[0]["volume_mm3"].as_f64().unwrap();
+        assert!((got - want).abs() < 1e-3, "{g}: {got}, {want} by its sections");
     }
 }
 

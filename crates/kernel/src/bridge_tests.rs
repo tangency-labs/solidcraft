@@ -396,24 +396,6 @@ fn worst_turn(body: &Body) -> f64 {
 }
 
 #[test]
-fn a_bridge_on_a_rim_chord_reports_the_circular_gap() {
-    let tube = open_tube(0.0, 0.0, 30.0);
-    let rim = ChainLine::of(&tube, &chain(&tube, &rim_at(30.0)).unwrap()).unwrap();
-    let (a, b) = (rim.samples[0].p, rim.samples[1].p);
-    let mid = (a + b) * 0.5;
-    let expected = 10.0 - mid.x.det_hypot(mid.y);
-    assert!(expected > 1e-5);
-    let row = |dz: f64| -> Vec<Frame> {
-        (0..5)
-            .map(|i| Frame { p: a + (b - a) * (f64::from(i) / 4.0) + Vec3::Z * dz, leave: Vec3::Z, bend: Vec3::ZERO, bend_change: Vec3::ZERO })
-            .collect()
-    };
-    let sheet = bridge(&row(0.0), &row(1.0), [Continuity::G0; 2], [0.0; 2]).unwrap();
-    let gap = boundary_gap(&sheet, &rim, false).unwrap();
-    assert!((gap - expected).abs() < 1e-10, "boundary gap {gap}, circular sagitta {expected}");
-}
-
-#[test]
 fn a_blend_between_closed_rims_lines_their_seams_up() {
     // Two coaxial tubes 10 apart, the upper one turned a quarter round: its rim's seam is 90°
     // from the lower rim's. The blend between them is the cylinder wall between: every ruling
@@ -670,6 +652,55 @@ fn a_strip_stitched_to_one_edge_of_each_body_is_free_only_at_its_ends() {
     }
 }
 
+/// The outlines of two blocks, Low 16 x 12.8 (z 0 to 10) and High 8 x 6.4 (z 40 to 50), both centred on
+/// the z axis, blended and stitched. Each side of the outline is a face of its own, and neighbours
+/// share the edge that runs from corner to corner, so the blend stays on the edges beside a corner too
+/// and sews: the blocks' twelve faces less the two caps it covers, and its four (APP-136, scx PF11619).
+///
+/// Volume: High's outline is Low's at half the size, corner over corner, and both walls are left
+/// straight along z. So the section at v is Low's outline scaled by k = 1 - w / 2, where w is the
+/// sum of the later half of the Bernstein polynomials of degree 2 c - 1 (c conditions at each end), and
+/// a station's height is z = 10 + 30 w + (chord / 3) (sum of j B_j / n over the first half - sum of
+/// (n - j) B_j / n over the later half). The blend holds 204.8 times the integral of k^2 dz, with the
+/// chord's mean over the outline. At G0 that is the frustum 10 (204.8 + 51.2 + 102.4) = 3584; the
+/// blocks add 2560. The outlines are straight and a chord changes smoothly along them, so the cubic
+/// through the stations holds each volume well within 1e-4.
+#[test]
+fn a_blend_between_two_outlines_turns_their_corners_and_sews() {
+    let low = box_solid(Vec3::new(-8.0, -6.4, 0.0), Vec3::new(8.0, 6.4, 10.0)).unwrap();
+    let high = box_solid(Vec3::new(-4.0, -3.2, 40.0), Vec3::new(4.0, 3.2, 50.0)).unwrap();
+    let rim = |x: f64, y: f64, z: f64| [Vec3::new(0.0, -y, z), Vec3::new(x, 0.0, z), Vec3::new(0.0, y, z), Vec3::new(-x, 0.0, z)];
+    let (from, to) = (rim(8.0, 6.4, 10.0), rim(4.0, 3.2, 40.0));
+    for (order, want) in [(Continuity::G0, 6144.0), (Continuity::G1, 6163.693349), (Continuity::G2, 6174.211388), (Continuity::G3, 6180.953721)] {
+        for (a, pa, b, pb) in [(&low, &from, &high, &to), (&high, &to, &low, &from)] {
+            let (made, gap) = blend_between(a, pa, b, pb, [order; 2], [0.0; 2], None, None, 41, true).unwrap_or_else(|e| panic!("{order:?}: {e}"));
+            assert!(gap <= made.tolerance(), "{order:?}: {gap} off the outlines");
+            assert_eq!((made.face_count(), made.open_edge_count().unwrap()), (14, 0), "{order:?}");
+            assert!(!made.is_surface(), "{order:?}: not closed");
+            let volume = made.volume_at(1e-7).unwrap();
+            assert!((volume - want).abs() < 1e-4, "{order:?}: volume {volume}, {want} by its sections");
+        }
+        // Unsewn it is one sheet of the four faces, open along the two outlines only.
+        let (sheet, _) = blend_between(&low, &from, &high, &to, [order; 2], [0.0; 2], None, None, 41, false).unwrap();
+        assert_eq!((sheet.face_count(), sheet.open_edge_count().unwrap(), sheet.shell_count()), (4, 8, 1), "{order:?}");
+    }
+}
+
+/// A chain along a block's top front edge and down its corner: the blend leaves the first edge along the
+/// top and the second along the front, and those two meet along the first edge itself, so no
+/// direction leads on from both. Refused with the corner named; at G0, as the refusal says, it builds.
+#[test]
+fn a_corner_no_direction_leads_on_from_is_refused_at_its_place() {
+    let bar = |x: f64, y: f64| box_solid(Vec3::new(x, y, 0.0), Vec3::new(x + 10.0, y + 8.0, 6.0)).unwrap();
+    let (a, b) = (bar(0.0, 0.0), bar(20.0, 16.0));
+    let picks = |x: f64, y: f64| [Vec3::new(x + 5.0, y, 6.0), Vec3::new(x + 10.0, y, 3.0), Vec3::new(x + 10.0, y + 4.0, 0.0)];
+    let made = |order: Continuity| blend_between(&a, &picks(0.0, 0.0), &b, &picks(20.0, 16.0), [order; 2], [0.0; 2], None, None, 25, false);
+    let refused = made(Continuity::G1).unwrap_err().to_string();
+    assert!(refused.contains("can't leave the corner at (10.000, 0.000, 6.000)") && refused.contains("use G0"), "{refused}");
+    let (sheet, _) = made(Continuity::G0).unwrap();
+    assert_eq!(sheet.face_count(), 3, "a face for each edge");
+}
+
 /// #38505's cylinders, both 10 high: radius 4 from z = 0, and radius 18 from `gap` above it,
 /// turned by `turn` about the axis (its rims' vertices with it).
 fn coaxial_cylinders(gap: f64, turn: f64) -> (Body, Body) {
@@ -698,7 +729,7 @@ fn a_closed_rim_in_line_with_the_first_starts_on_its_own_vertex() {
         let line = |body: &Body, pick: Vec3| ChainLine::of(body, &chain(body, &[pick]).unwrap()).unwrap();
         let low = line(&low, Vec3::new(4.0, 0.0, 10.0));
         let high = line(&high, Vec3::new(18.0, 0.0, 10.0 + gap));
-        let paired = pair_with(&low.stations(41, 0.0, false).unwrap(), &high, None).unwrap();
+        let paired = pair_with(&low.stations(41, 0.0, false).unwrap(), &high).unwrap();
         assert_eq!(paired[0].p, high.samples[0].p, "gap {gap}: the blend's seam is off the rim's vertex");
     }
 }

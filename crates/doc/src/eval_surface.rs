@@ -824,7 +824,8 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 BLEND_STATIONS,
                 *stitch,
             )?;
-            if gap > 1e-9 {
+            // Nearer than a body's points are told apart, the blend is on its edges.
+            if gap > a.tolerance().min(b.tolerance()) {
                 *warning = Some(format!("the blend's boundary lies up to {gap:.4} mm from the edges it was built on"));
             }
             let name = new_name(st, f, 0);
