@@ -2979,6 +2979,7 @@ pub(crate) fn listed(id: &str, entries: Vec<solidcraft_engine::plugin::Entry>) -
         name: format!("{id} plugin"),
         version: "0.1.0".into(),
         description: String::new(),
+        icon: None,
         path: String::new(),
         disabled: false,
         approval: String::new(),

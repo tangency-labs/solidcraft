@@ -139,6 +139,7 @@ fn the_command_icon_and_option_pictures_are_drawn_where_the_command_is() {
         name: "Inserts".into(),
         version: "1.0.0".into(),
         description: String::new(),
+        icon: None,
         path: dir.to_string_lossy().into_owned(),
         approval: String::new(),
         disabled: false,
@@ -452,7 +453,7 @@ fn panel_button_package_icons_load_and_missing_or_refused_images_show_label_alon
         }],
         workspaces: Vec::new(),
     };
-    let capped = load_all(&cap_dir, "cap", &[cap_entry], &[], Some(&cap_ui));
+    let capped = load_all(&cap_dir, "cap", &[cap_entry], &[], Some(&cap_ui), None);
     assert_eq!(capped.len(), MAX_IMAGES);
     assert!(!capped.contains_key("z-panel.svg"), "65th image across entries and panel buttons is omitted");
 
