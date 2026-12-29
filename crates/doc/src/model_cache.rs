@@ -629,6 +629,11 @@ impl Writer {
         if let Some(depth) = b.names.depth() {
             r["depth"] = json!(depth);
         }
+        // Only a body with a side made from several lines has these, so other records read as before.
+        let lines = crate::merged_side_names::all_lines_under(b);
+        if !lines.is_empty() {
+            r["lines_under"] = json!(lines);
+        }
         if b.names.chain() != b.names.depth().unwrap_or(1) {
             r["chain"] = json!(b.names.chain());
         }
@@ -767,6 +772,7 @@ impl Writer {
             ("feature", json!(s.feature)),
             ("name", json!(s.name)),
             ("plane", serde_json::to_value(s.plane).ok()?),
+            ("exact_side_names", Json::Bool(!s.guessed_side_names)),
             ("sketch", serde_json::to_value(&s.sketch).ok()?),
             ("report", serde_json::to_value(&s.report).ok()?),
         ]));
@@ -1352,6 +1358,8 @@ impl SavedModel {
                 feature: s.get("feature").and_then(Json::as_u64).ok_or_else(|| bad("saved model: sketch"))?,
                 name: text(s.get("name"))?,
                 plane,
+                // 0.72.0 and before saved no such entry, and guessed.
+                guessed_side_names: s.get("exact_side_names").and_then(Json::as_bool) != Some(true),
                 report: decode(parse(s.get("report"))?).map_err(|_| bad("saved model: sketch"))?,
                 profiles: find_profiles(&sketch),
                 profiles_3d: solidcraft_sketch::find_planar_3d_profiles(&sketch, plane),
@@ -1380,7 +1388,8 @@ impl SavedModel {
             b.names = crate::naming::NameCell::saved(
                 names.get(index(r.get("names"), names.len())?).cloned().ok_or_else(|| bad("saved model: names"))?,
                 depth,
-            );
+            )
+            .over_lines(r.get("lines_under").map(|s| decode(s).map_err(|_| bad("saved model: names"))).transpose()?.unwrap_or_default());
             if let Some(chain) = chain {
                 b.names = b.names.with_chain(chain);
             }
@@ -4374,5 +4383,25 @@ mod tests {
         let another_build = Model::adopt_inner(&doc, &thinned, false, true).expect("fingerprints_match=false falls back cleanly");
         assert!(another_build.last_recomputed > 0);
         assert!(!another_build.has_unkept());
+    }
+
+    /// #35622: a model saved by 0.72.0 or before says nothing of its sketches' side names, which were guessed.
+    #[test]
+    fn a_saved_sketch_without_the_word_exact_side_names_has_guessed_ones() {
+        let mut sketch = solidcraft_sketch::Sketch::new();
+        let corners = [(0., 0.), (20., 0.), (20., 10.), (0., 10.)].map(|(x, y)| sketch.add_point(cad_values::Vec2::new(x, y), None).unwrap());
+        for i in 0..4 {
+            sketch.add_line_pts(corners[i], corners[(i + 1) % 4], None).unwrap();
+        }
+        let mut doc = Document::new("A");
+        doc.add_feature(crate::FeatureKind::Sketch { plane: crate::PlaneRef::Origin { name: "XY".into() }, sketch }, None).unwrap();
+        let mut model = Model::new();
+        model.evaluate(&doc);
+        let mut saved = model.saved(&doc).expect("saved model");
+        let guessed = |saved: &SavedModel| Model::adopt(&doc, saved).expect("adopted").state().sketches[0].guessed_side_names;
+        assert!(!guessed(&saved));
+        let word = saved.records["sketches"][0].as_object_mut().unwrap().remove("exact_side_names");
+        assert_eq!(word, Some(Json::Bool(true)));
+        assert!(guessed(&saved));
     }
 }

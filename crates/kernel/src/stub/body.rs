@@ -2295,6 +2295,14 @@ pub fn tangent_chain_edges(_body: &Body, _picks: &[Vec3]) -> Result<Vec<usize>> 
     refused("a tangent chain")
 }
 
+/// [`tangent_chain`] of each of `groups`, each point with its edge's index.
+///
+/// # Errors
+/// Always, in the stub build: it reads no edge.
+pub fn tangent_chains(_body: &Body, _groups: &[Vec<Vec3>]) -> Result<Vec<Vec<(usize, Vec3)>>> {
+    refused("a tangent chain")
+}
+
 /// Whether the tangent chain of the edge at `pick` closes on itself.
 ///
 /// # Errors
