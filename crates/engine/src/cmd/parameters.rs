@@ -1009,7 +1009,11 @@ fn favorite(s: &mut Session, p: &Value) -> Result<Value> {
         let own = s.doc.param_rows().into_iter().find(|r| r.name == name).map(|r| r.unit).unwrap_or_default();
         let range = range.map(|r| SliderRange { min: r.min, max: r.max, step: r.step, unit: r.unit.unwrap_or_else(|| own.clone()) });
         if let Some(range) = range.as_ref().filter(|range| range.in_unit(&own).is_none()) {
-            return Err(bad(cmd, format!("`{}` is not a unit for the slider of `{name}`, which is in `{own}`", range.unit)));
+            let why = match range.unit_measures(&own) {
+                true => format!("the slider's numbers in `{}` are too large or too small for `{name}`, which is in `{own}`", range.unit),
+                false => format!("`{}` is not a unit for the slider of `{name}`, which is in `{own}`", range.unit),
+            };
+            return Err(bad(cmd, why));
         }
         s.doc_mut().set_slider_range(&name, range)?;
     }

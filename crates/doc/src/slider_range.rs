@@ -41,20 +41,25 @@ impl SliderRange {
         Ok(())
     }
 
+    /// Whether the range's unit measures what `unit` does.
+    pub fn unit_measures(&self, unit: &str) -> bool {
+        self.unit == unit || expr::unit_info(&self.unit).zip(expr::unit_info(unit)).is_some_and(|((from, _), (to, _))| from == to)
+    }
+
     /// The same range with its numbers in `unit`; `None` when that measures something else (the
-    /// parameter was made again as an angle, say).
+    /// parameter was made again as an angle, say), or when the numbers are too large or too small
+    /// to be told apart in it.
     pub fn in_unit(&self, unit: &str) -> Option<SliderRange> {
         if self.unit == unit {
             return Some(self.clone());
         }
         let ((from, a), (to, b)) = (expr::unit_info(&self.unit)?, expr::unit_info(unit)?);
         let scale = a / b;
-        (from == to && scale.is_finite()).then(|| SliderRange {
-            min: self.min.map(|v| v * scale),
-            max: self.max.map(|v| v * scale),
-            step: self.step.map(|v| v * scale),
-            unit: unit.to_owned(),
-        })
+        let [min, max, step] = [self.min, self.max, self.step].map(|v| v.map(|v| v * scale));
+        let usable = [min, max, step].iter().flatten().all(|v| v.is_finite())
+            && step.is_none_or(|step| step > 0.0)
+            && min.zip(max).is_none_or(|(min, max)| min < max);
+        (from == to && usable).then(|| SliderRange { min, max, step, unit: unit.to_owned() })
     }
 }
 

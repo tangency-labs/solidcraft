@@ -615,6 +615,15 @@ fn text_parameters_replay() {
     let mut t = replay(&r["script"]);
     assert_eq!(t.doc.text_params, s.doc.text_params);
     assert_eq!((t.doc.slider_ranges.len(), &t.doc.slider_ranges), (1, &s.doc.slider_ranges));
+    // A range kept from when its parameter was a length is named as left out, not a step that fails.
+    let mut turned = Session::default();
+    run(&mut turned, "parameters.add", json!({"name": "x", "expression": "5 mm"}));
+    run(&mut turned, "parameters.favorite", json!({"name": "x", "slider": {"min": 1, "max": 9}}));
+    run(&mut turned, "parameters.change", json!({"name": "x", "expression": "30 deg", "unit": "deg"}));
+    let left = run(&mut turned, "timeline.export_script", json!({}));
+    assert!(left["omitted"].to_string().contains("the slider range of `x`"), "{left}");
+    let again = replay(&left["script"]);
+    assert!(again.doc.slider_ranges.is_empty() && again.doc.favorites.contains("x"));
     assert_eq!(t.doc.favorites, s.doc.favorites);
     assert_eq!(t.doc.features, s.doc.features);
     assert_eq!(t.doc.configs.columns, s.doc.configs.columns);

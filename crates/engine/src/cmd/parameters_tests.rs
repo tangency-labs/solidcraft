@@ -503,6 +503,8 @@ fn a_key_parameters_slider_keeps_its_range() {
         (json!({"min": 0, "max": 5, "step": 6}), "`step`"),
         (json!({"step": 0}), "more than 0"),
         (json!({"min": 0, "unit": "deg"}), "is not a unit"),
+        (json!({"min": 0, "max": 1e308, "unit": "km"}), "too large"),
+        (json!({"step": 5e-324, "unit": "um"}), "too small"),
         (json!({"smallest": 0}), "`slider`"),
     ] {
         let said = err(&mut s, "parameters.favorite", json!({"name": "len", "slider": wrong}));

@@ -1500,7 +1500,14 @@ fn timeline_steps(
     for name in doc.favorites.iter().filter(|n| !users.contains(n.as_str())) {
         out.push(step("parameters.favorite", json!({"name": name, "favorite": true})));
     }
+    let units: BTreeMap<String, String> =
+        if doc.slider_ranges.is_empty() { BTreeMap::new() } else { doc.param_rows().into_iter().map(|row| (row.name, row.unit)).collect() };
     for (name, range) in &doc.slider_ranges {
+        // Kept from when the parameter measured something else: the command would refuse it.
+        if units.get(name).is_none_or(|unit| range.in_unit(unit).is_none()) {
+            omitted.push(format!("the slider range of `{name}` (in `{}`, which the parameter no longer is)", range.unit));
+            continue;
+        }
         out.push(step("parameters.favorite", json!({"name": name, "favorite": doc.favorites.contains(name), "slider": range})));
     }
 

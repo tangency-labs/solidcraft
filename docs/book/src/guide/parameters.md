@@ -232,8 +232,8 @@ activation, undo and save/reopen. See
 
 Under **Key parameters · fields and sliders** in the Parameters window, the **…** beside a
 parameter's name opens three boxes for its slider: **Minimum**, **Maximum** and **Step**. With 2, 12
-and 2.5 the slider goes from 2 to 12 and stops at 2, 4.5, 7, 9.5 and 12. Any of the three can stay
-empty. Without a minimum or a maximum, that end is twice the value away from zero, as it was when
+and 2.5 the slider goes from 2 to 12 and stops at 2, 4.5, 7, 9.5 and 12; a step that does not fit
+evenly ends at the last one below the maximum. Any of the three can stay empty. Without a minimum or a maximum, that end is twice the value away from zero, as it was when
 you took hold of the slider.
 
 The range is saved in the design and bounds the slider only: you can still type a value past it.
