@@ -598,6 +598,7 @@ pub(crate) fn locate_projected_edge_from(b: &ModelBody, saved_body: &str, name: 
             .or_else(|| recover_old_copied_blend_edge(b, name, near))
             .or_else(|| recover_align_projected_edge(b, saved_body, name, near))
             .or_else(|| recover_misnumbered_side_edge(b, name, near))
+            .or_else(|| recover_edge_of_wall_misnamed_by_a_join(b, name, near))
             .or_else(|| recover_numbered_edge_of_split_face(b, name, near))
             .or_else(|| recover_positional_edge(b, name, near))
             .or_else(|| recover_numbered_rib_edge(b, name, near))
@@ -823,6 +824,68 @@ fn recover_misnumbered_side_edge(b: &ModelBody, name: &str, near: Vec3) -> Optio
         }
     };
     ((answers(first, &p) && answers(second, &q)) || (answers(first, &q) && answers(second, &p))).then_some(EdgeHit {
+        edge,
+        point: near,
+        verified: false,
+        on_point: true,
+    })
+}
+
+/// A join on top of a cut's wall makes one face of the wall and the joined side in its plane.
+/// 0.30.1 could name that face after the wall across the cut, as a piece of it: a block standing
+/// in line with a slot's side `F8:side:l7` was saved with `F12:top|F8:side:l5#[F4:bottom]` for its
+/// top edge there, and the rounded edge was lost (#14782). Such an edge is found at its saved
+/// point when all of these hold:
+///
+/// - the point is the middle of an exact edge, the only edge within a pick's reach of it;
+/// - one face of the edge answers exactly to the saved name's other face, a face of another
+///   feature than the wall;
+/// - the edge's second face is a wall the saved wall's feature swept from another curve of the
+///   same profile, and the saved name says a piece of a wall (`#[…]`), without a number;
+/// - the wall the saved name says still stands elsewhere on the body, so its curve was not
+///   replaced by this one's.
+///
+/// The hit is not verified, so the feature still says that the pick wants a look.
+fn recover_edge_of_wall_misnamed_by_a_join(b: &ModelBody, name: &str, near: Vec3) -> Option<EdgeHit> {
+    use crate::persistent_name::{Base, EdgeName, FaceName, Role, Suffix};
+    if b.body.is_mesh() || !near.is_finite() {
+        return None;
+    }
+    fn side(f: &FaceName) -> Option<(crate::persistent_name::FeatureId, Option<u32>, &str)> {
+        match &f.base {
+            Base::Made { feature, role: Role::Side { profile, curve } } => Some((*feature, *profile, curve)),
+            _ => None,
+        }
+    }
+    let read = EdgeName::parse(name).ok()?;
+    let [first, second] = read.faces.as_slice() else { return None };
+    let piece = |f: &FaceName| side(f).is_some() && matches!(f.suffixes.as_slice(), [Suffix::Piece(q)] if q.tie.is_none());
+    let (wall, other) = match (piece(first), piece(second)) {
+        (true, false) => (first, second),
+        (false, true) => (second, first),
+        _ => return None,
+    };
+    let (feature, profile, curve) = side(wall)?;
+    if other.made_by().is_none_or(|made| made == feature) {
+        return None;
+    }
+    let topology = b.body.topology();
+    let reach = pick_reach(b);
+    let mut on =
+        (0..topology.edge_count()).filter(|&i| solidcraft_kernel::edge_distance(&b.body, i, near).ok().flatten().is_some_and(|d| d <= reach));
+    let edge = on.next().filter(|_| on.next().is_none())?;
+    if solidcraft_kernel::edge_middle(&b.body, edge).ok().flatten()?.dist(near) > on_tolerance(b) {
+        return None;
+    }
+    let [p, q] = topology.edge_face_pair(edge)?;
+    let faces = naming::names(b);
+    let current = |face: usize| faces.faces.get(face).and_then(|n| FaceName::parse(n).ok());
+    let is_other = |face: u32| crate::history_names::matches(&faces, face as usize, &other.to_string()).is_some_and(exactly);
+    let across = |face: u32| {
+        current(face as usize).is_some_and(|now| side(&now).is_some_and(|(made, of, from)| made == feature && of == profile && from != curve))
+    };
+    let stands = |face: usize| current(face).is_some_and(|now| side(&now) == Some((feature, profile, curve)));
+    (((is_other(p) && across(q)) || (is_other(q) && across(p))) && (0..faces.faces.len()).any(stands)).then_some(EdgeHit {
         edge,
         point: near,
         verified: false,

@@ -2259,6 +2259,56 @@ fn saved_projections_of_a_revolve_cuts_flanks_open_with_0_45_numbered_names() {
     }
 }
 
+/// A plate with a slot through it, and a block joined on it whose one side stands in line with the
+/// slot's: the top edge of that side, rounded, was saved by 0.30.1 as the edge of the slot's
+/// opposite wall (#14782). It is still found, at the middle of the edge only, and only where the
+/// saved name's other face is there and the opposite wall is.
+#[test]
+fn a_rounded_edge_saved_with_the_wall_across_a_cut_is_found_at_its_point() {
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10, "name": "Plate", "body_name": "Part"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 10}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [10, 5], "p1": [20, 9]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": -10, "operation": "cut", "name": "Slot"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 10}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [10, 9], "p1": [20, 20]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 5, "operation": "join", "name": "Block"}));
+    let edge = Vec3::new(15., 9., 15.);
+    run(&mut s, "solid.fillet", json!({"edges": [[edge.x, edge.y, edge.z]], "radius": 2, "name": "Round"}));
+    let (slot, block, round) = (id(&s, "Slot"), id(&s, "Block"), id(&s, "Round"));
+    let saved: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    let rounded = saved["features"].as_array().unwrap().iter().position(|f| f["id"].as_u64() == Some(round)).unwrap();
+    let now = saved["features"][rounded]["edge_names"][0].as_str().unwrap().to_owned();
+    let wall = now.split('|').find(|face| face.starts_with(&format!("F{slot}:side:"))).unwrap_or_else(|| panic!("the slot's wall names it: {now}"));
+    let across: Vec<String> = names(&s, "Part")
+        .into_iter()
+        .map(|(name, _)| name.split('#').next().unwrap().to_owned())
+        .filter(|name| name.starts_with(&format!("F{slot}:side:")) && name != wall.split('#').next().unwrap())
+        .collect();
+    let volume = volume_of(&s, "Part");
+    let open = |name: String, at: Vec3| {
+        let mut saved = saved.clone();
+        saved["features"][rounded]["edge_names"] = json!([name]);
+        saved["features"][rounded]["edges"] = json!([[at.x, at.y, at.z]]);
+        saved["features"][rounded]["edge_refs"] = json!([]);
+        crate::session_new(solidcraft_doc::Document::from_json(&saved.to_string()).unwrap())
+    };
+    assert!(across.len() >= 3, "{across:?}");
+    for other in &across {
+        let name = |face: &str| format!("{face}|{other}#[F1:bottom]");
+        let found = open(name(&format!("F{block}:top")), edge);
+        assert_eq!(error(&found, "Round"), None, "{other}");
+        assert!((volume_of(&found, "Part") - volume).abs() < 1e-9, "{other}");
+        // Off the middle of the edge, or beside another face, the edge stays lost.
+        assert!(error(&open(name(&format!("F{block}:top")), edge + Vec3::new(2., 0., 0.)), "Round").is_some(), "{other}");
+        assert!(error(&open(name("F1:top"), edge), "Round").is_some(), "{other}");
+    }
+    // A wall the slot never had is a curve taken out since.
+    assert!(error(&open(format!("F{block}:top|F{slot}:side:l99#[F1:bottom]"), edge), "Round").is_some());
+}
+
 /// A 40 x 30 x 20 block ("Block") with a blind hole ("Hole", 16 deep from the bottom) whose wall
 /// breaks out through the block's y = 30 side, and a slot ("Slot", z 8 to 12) across the hole that
 /// cuts its wall in pieces. A sketch ("Projection") projects the four lines where the hole's
