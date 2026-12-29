@@ -15534,6 +15534,61 @@ fn a_refold_on_a_sheet_with_a_flat_cut_is_salted_and_a_refold_without_a_cut_is_n
     assert!(Model::adopt(&doc, &saved).is_err(), "a refold saved under the old fingerprint is evaluated again");
 }
 
+/// #42981. The same R42.5 roll fits in all four cases. Only the zero-depth cases used to
+/// skip checking the radius, so only those need to recheck a previously successful result.
+#[test]
+fn only_zero_depth_contour_flanges_recheck_saved_arc_radii() {
+    for (side, recheck) in [(Some("center"), false), (Some("side2"), false), (None, true), (Some("side1"), true)] {
+        let mut doc = Document::new("saved roll");
+        let sketch = add_arc_rail_sketch(&mut doc, 0, "a1");
+        let roll = FeatureKind::SheetContour {
+            sketch: SketchId(sketch),
+            curves: vec!["a1".into()],
+            distance: "30".into(),
+            radius: None,
+            rule: None,
+            orientation: side.map(str::to_owned),
+            symmetric: false,
+            flip: true,
+            reverse: false,
+        };
+        let id = doc.add_feature(roll, None).unwrap();
+        let model = built(&doc);
+        assert_eq!(model.state().surface_sheets.len(), 1);
+        let mut saved = model.saved(&doc).unwrap().up_to_first_changed(&doc).unwrap();
+        assert_eq!(Model::adopt(&doc, &saved).unwrap().last_recomputed, 0);
+
+        // Reproduce the pre-#42981 fingerprint for this roll with a literal distance, the
+        // default rule and no construction geometry. The chain also hashes the sheet settings.
+        let f = doc.feature(id).unwrap();
+        let before = model.result(sketch).unwrap();
+        assert!(param_names(f).is_empty() && doc.sheet.is_empty());
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        before.fingerprint.hash(&mut h);
+        false.hash(&mut h); // not rolled back
+        doc.evaluation_values().get(DESIGN_LEN).map(|v| v.v.to_bits()).hash(&mut h);
+        hash_feature_json(f, &ImportDigests::default(), &mut h);
+        "sheet-equal-halves-31750".hash(&mut h);
+        "sheet-cut-on-face-34075".hash(&mut h);
+        "sheet-cut-under-bend-20684".hash(&mut h);
+        "sheet-contour-chain-as-drawn".hash(&mut h);
+        "sheet-relief-along-a-slant".hash(&mut h);
+        "sheet-pieces-apart".hash(&mut h);
+        "det-maths-28481".hash(&mut h);
+        let placed = placement_digest(&doc, f, Some(&before.state), &super::FeatureComponents::new(&doc));
+        let mut chain = std::collections::hash_map::DefaultHasher::new();
+        (h.finish() ^ placed).hash(&mut chain);
+        serde_json::to_string(&doc.sheet).unwrap().hash(&mut chain);
+        let old = chain.finish();
+        assert_eq!(model.result(id).unwrap().fingerprint != old, recheck, "{side:?}");
+        let record = &mut saved.records["features"][1];
+        assert_eq!(record["id"], id);
+        assert!(record["state"].is_number(), "the family tags kept the roll");
+        record["fingerprint"] = serde_json::json!(format!("{old:016x}"));
+        assert_eq!(Model::adopt(&doc, &saved).is_err(), recheck, "{side:?}");
+    }
+}
+
 /// Only fixed unfolds whose plane has connected coplanar panels need a new cache key. The C
 /// below has lips 18 and 12 wide at y = 0, and its back at y = 24. Picking the back or omitting
 /// the fixed point retains the old key. A changed unfold key reaches the following refold through
