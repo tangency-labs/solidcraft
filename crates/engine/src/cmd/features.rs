@@ -1751,21 +1751,25 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
             (Vec::new(), solidcraft_doc::sheet::bend_edge_names(&s.model.state(), body, &solidcraft_doc::plain(bends)))
         }
         // A patch on edges, a boundary surface through edges and an extension find them again by
-        // name when a change before them moves them (#33103, #37145).
+        // name when a change before them moves them (#33103, #37145), and tell by where the edge was
+        // whether it is the one picked (#37158). Redefined, they keep both for a pick sent as it was
+        // saved. The Extend window sends an edge the feature has gone over to as a new pick, by the
+        // point it shows it at.
         FeatureKind::Patch { .. } | FeatureKind::SurfaceNetwork { .. } | FeatureKind::SurfaceExtend { .. } => {
-            (Vec::new(), solidcraft_doc::surface_edge_names(&s.doc, &s.model.state(), s.active_component, &kind, false))
+            let old = s.redefining.and_then(|id| s.doc.feature(id));
+            solidcraft_doc::surface_edge_picks(&s.doc, &s.model.state(), s.active_component, &kind, false, old)
         }
         _ => (Vec::new(), Vec::new()),
     };
     // A hem or path flange redefined keeps the names of the picks it leaves where they were, so
     // the edit window never moves it by sending its saved points back (#31498).
-    let names = match s.redefining.and_then(|id| s.doc.feature(id)) {
+    let (refs, names) = match s.redefining.and_then(|id| s.doc.feature(id)) {
         // A patch whose loop is sent as it was saved keeps that loop (#41739).
         Some(old) if matches!(kind, FeatureKind::Patch { .. }) => {
-            solidcraft_doc::patch_names_kept(&s.doc, &s.model.state(), s.active_component, old, &kind, names)
+            solidcraft_doc::patch_picks_kept(&s.doc, &s.model.state(), s.active_component, old, &kind, (refs, names))
         }
-        Some(old) => super::edit::sheet_pick_names(old, &kind, names),
-        None => names,
+        Some(old) => (refs, super::edit::sheet_pick_names(old, &kind, names)),
+        None => (refs, names),
     };
     // An edge flange's new picks are refused on an edge a corner closes (#34762); an edit keeps
     // how the edges it had are read.
@@ -1997,6 +2001,8 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
         made.require_sheet_faces = false;
     }
     s.refresh();
+    // Before anything goes by the new bodies' names.
+    s.step_over_held_names(Some(id));
     // A feature that makes more bodies than it was given names (a multi-profile extrude with one
     // `body_name`) has the rest numbered after the first by the evaluator: `Ribs`, `Ribs (2)`,
     // `Ribs (3)`… (#266, #373). They are stored on the feature, so recomputes and saved designs
@@ -5872,22 +5878,35 @@ fn move_bodies(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(reply)
 }
 
-/// `p` (a `solid.move` or `solid.align`) with the bodies welded to its `bodies` added, and the
+/// The bodies a `solid.move` or `solid.align` of `p` moves, by name: those `bodies` lists and
+/// those of its `body_features`. None where `body_features` can't be read, which the command
+/// refuses itself.
+pub(crate) fn moved_body_names(s: &Session, p: &Value) -> Option<Vec<String>> {
+    let given = crate::params::name_entries(p.get("bodies"));
+    let bodies: Vec<String> = given.iter().filter_map(Value::as_str).map(str::to_owned).collect();
+    let features = feature_body_refs(s, p, "body_features", "solid.move").ok()?;
+    Some(resolved_body_names(s, &bodies, &features))
+}
+
+/// `p` (a `solid.move` or `solid.align`) with the bodies welded to those it moves added, and the
 /// note that says so (`done`: what happened to them); none when it copies or nothing is welded
 /// to them. Only bodies of the model as shown are added: a weld's lost part is not.
 pub(crate) fn with_welded(s: &Session, p: &Value, done: &str) -> Option<(Value, String)> {
     if s.doc.welds.is_empty() || p.get("copy").and_then(Value::as_bool) == Some(true) {
         return None;
     }
-    let bodies: Vec<String> = p.get("bodies")?.as_array()?.iter().filter_map(Value::as_str).map(str::to_owned).collect();
+    let given = crate::params::name_entries(p.get("bodies"));
+    let bodies = moved_body_names(s, p)?;
     let world = s.world_state().ok()?;
     let welded: Vec<(String, u64)> = s.doc.welded_to(&bodies).into_iter().filter(|(b, _)| world.body(b).is_some()).collect();
     if welded.is_empty() {
         return None;
     }
-    let mut p = p.clone();
-    let list = p.get_mut("bodies")?.as_array_mut()?;
+    // The entries stay as given, so the command still refuses one that is no name.
+    let mut list = given.to_vec();
     list.extend(welded.iter().map(|(b, _)| Value::from(b.as_str())));
+    let mut p = p.clone();
+    p.as_object_mut()?.insert("bodies".into(), Value::Array(list));
     let weld = |id: u64| s.doc.welds.iter().find(|w| w.id == id).map(|w| w.name()).unwrap_or_default();
     let named: Vec<String> = welded.iter().map(|(b, id)| format!("`{b}` ({})", weld(*id))).collect();
     Some((p, format!("welded parts {done} with them, as one: {}", named.join(", "))))
