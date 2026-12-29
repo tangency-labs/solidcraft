@@ -52,8 +52,8 @@ fn a_join_of_a_tilted_pin_refused_by_0_69_0_builds_when_its_design_is_opened() {
 ///
 /// The block only stands on the slab: joined, the slab gains the block's `49 * 58 * 30 = 85260`
 /// mm³, and to its 10 faces the block's top, its four sides and the part of its bottom that hangs
-/// past the flat top, 16. The design opens as saved, the note says it came out differently, and
-/// Undo shows it joined.
+/// past the flat top, 16. The design opens as saved, then shows the slab joined, naming the Block
+/// that builds now; Undo shows it as saved and Redo joined again.
 #[test]
 fn a_join_past_two_rounds_refused_by_0_69_0_builds_when_its_design_is_opened() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/block-past-two-rounds-join-refused-0.69.0.sc");
@@ -64,13 +64,14 @@ fn a_join_past_two_rounds_refused_by_0_69_0_builds_when_its_design_is_opened() {
     assert!(refusal(&s, "Block").is_some(), "0.69.0 refused it");
     let said = s.settle_recheck(true).join(" ");
     assert_eq!(refusal(&s, "Block"), None, "it builds now");
-    assert!(said.contains("came out differently"), "{said}");
-    holds(&mut s, "kept as saved", &[("Slab", slab, 10)]);
-    run(&mut s, "edit.undo", json!({}));
-    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
     let joined = volume(&mut s);
     assert!((joined - slab - 85260.0).abs() < 1e-2, "{joined} against {slab} and the block's 85260");
     holds(&mut s, "rebuilt", &[("Slab", joined, 16)]);
+    crate::tests::rebuilt_then_undone(&mut s, &said, "Slab");
+    holds(&mut s, "as saved after Undo", &[("Slab", slab, 10)]);
+    run(&mut s, "edit.redo", json!({}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    holds(&mut s, "rebuilt again", &[("Slab", joined, 16)]);
 }
 
 /// #31189: `wedge-shallow-corner-join-refused-0.69.0.sc`, saved by SolidCraft 0.69.0, is a plate 5
