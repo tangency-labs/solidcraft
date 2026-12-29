@@ -24,6 +24,148 @@ use crate::loop_corner::circles_cross;
 use crate::path::PathSpan;
 use crate::prelude::*;
 
+/// One supporting line of an inward offset, in the path's plane.
+#[derive(Clone, Copy)]
+struct InsetLine {
+    at: Vec2,
+    way: Vec2,
+}
+
+impl InsetLine {
+    fn meeting(self, next: Self) -> Option<Vec2> {
+        let denominator = self.way.cross(next.way);
+        if !denominator.is_finite() || denominator <= 0.0 {
+            return None;
+        }
+        let at = self.at + self.way * ((next.at - self.at).cross(next.way) / denominator);
+        at.is_finite().then_some(at)
+    }
+}
+
+/// Rebase a sweep beyond runs consumed on the inside of an open convex chain of lines.
+/// The section stays at its original world coordinates; only the path moves inward.
+///
+/// At inward distance `d`, adjacent supporting lines meet at their intersection. A line whose
+/// exit precedes its entry has disappeared: remove it and intersect its neighbours instead.
+/// The stack computes that envelope, including successive disappearances. Offsetting this
+/// convex envelope again by `u` gives the original envelope at `d + u`, so carrying a section
+/// wholly at or beyond `d` along it gives the same sweep, without an empty intermediate solid.
+///
+/// `d` is a lower bound on the section's inward coordinate, from its curve boxes (not samples).
+/// Only a chain turning one way by less than half a turn, with the section square to its start,
+/// is handled here. Returns `None` when no run disappears, when either free end is consumed,
+/// or when these conditions are not met; the caller keeps its original construction then.
+/// All work is bounded by 1000 path segments and the supplied section's curve bounds.
+#[must_use]
+pub fn inset_past_consumed_runs(
+    path: &[PathSpan],
+    plane: &Plane,
+    section: &[Seg2],
+) -> Option<Vec<PathSpan>> {
+    if !(3..=1000).contains(&path.len()) || section.is_empty() {
+        return None;
+    }
+    let PathSpan::Line { a: start, b } = *path.first()? else {
+        return None;
+    };
+    let PathSpan::Line { a, b: end } = *path.last()? else {
+        return None;
+    };
+    let first = (b - start).normalized()?;
+    let last = (end - a).normalized()?;
+    let axis = first.cross(last).normalized()?;
+    let inward = axis.cross(first);
+    if plane.x.dot(first) != 0.0
+        || plane.y.dot(first) != 0.0
+        || (plane.origin - start).dot(first) != 0.0
+    {
+        return None;
+    }
+    let base = (plane.origin - start).dot(inward);
+    let (x, y) = (plane.x.dot(inward), plane.y.dot(inward));
+    let mut distance = f64::INFINITY;
+    for curve in section {
+        let bounds = curve.bounds();
+        if !bounds.min.is_finite() || !bounds.max.is_finite() {
+            return None;
+        }
+        let lo = base
+            + (bounds.min.x * x).min(bounds.max.x * x)
+            + (bounds.min.y * y).min(bounds.max.y * y);
+        if !lo.is_finite() {
+            return None;
+        }
+        distance = distance.min(lo);
+    }
+    if !distance.is_finite() || distance <= 0.0 {
+        return None;
+    }
+    let local = |p: Vec3| Vec2::new((p - start).dot(first), (p - start).dot(inward));
+    let mut lines: Vec<InsetLine> = Vec::new();
+    let mut previous = start;
+    let mut previous_way = first;
+    for (i, span) in path.iter().enumerate() {
+        let PathSpan::Line { a, b } = *span else {
+            return None;
+        };
+        let way = (b - a).normalized()?;
+        if a != previous
+            || (b - start).dot(axis) != 0.0
+            || way.dot(first + last) <= 0.0
+            || (i > 0 && previous_way.cross(way).dot(axis) <= 0.0)
+        {
+            return None;
+        }
+        let direction = Vec2::new(way.dot(first), way.dot(inward)).normalized()?;
+        lines.push(InsetLine {
+            at: local(a) + direction.perp() * distance,
+            way: direction,
+        });
+        previous = b;
+        previous_way = way;
+        // Each pass removes one support; each support is pushed and popped at most once.
+        for _ in 0..path.len() {
+            let n = lines.len();
+            if n < 3 {
+                break;
+            }
+            let before = *lines.get(n - 3)?;
+            let middle = *lines.get(n - 2)?;
+            let after = *lines.get(n - 1)?;
+            let from = before.meeting(middle)?;
+            let to = middle.meeting(after)?;
+            if (to - from).dot(middle.way) > 0.0 {
+                break;
+            }
+            lines.pop()?;
+            lines.pop()?;
+            lines.push(after);
+        }
+    }
+    if lines.len() == path.len() {
+        return None;
+    }
+    let world = |p: Vec2| start + first * p.x + inward * p.y;
+    let mut from = Vec2::new(0.0, distance);
+    let mut result = Vec::new();
+    for (i, line) in lines.iter().enumerate() {
+        let to = match lines.get(i + 1) {
+            Some(next) => line.meeting(*next)?,
+            None => local(end) + line.way.perp() * distance,
+        };
+        let length = (to - from).dot(line.way);
+        if !length.is_finite() || length <= 0.0 {
+            return None;
+        }
+        result.push(PathSpan::Line {
+            a: world(from),
+            b: world(to),
+        });
+        from = to;
+    }
+    Some(result)
+}
+
 /// How far two segments of one side may be out of tangent, radians, and a segment out of the
 /// corner's plane.
 const SMOOTH: f64 = 1e-7;
@@ -762,6 +904,57 @@ mod tests {
 
     fn far(x: f64, y: f64) -> f64 {
         Vec2::new(x, y).len()
+    }
+
+    #[test]
+    fn an_inset_chain_joins_the_neighbours_of_consumed_runs() {
+        let plane = Plane {
+            origin: Vec3::ZERO,
+            x: Vec3::Y,
+            y: Vec3::Z,
+        };
+        let path = [
+            line([0.0, 0.0], [30.0, 0.0]),
+            line([30.0, 0.0], [33.0, 4.0]),
+            line([33.0, 4.0], [33.0, 34.0]),
+        ];
+        let section = |lo: f64| {
+            Loop2::polygon(&[
+                Vec2::new(lo, 0.0),
+                Vec2::new(10.0, 0.0),
+                Vec2::new(10.0, 10.0),
+                Vec2::new(lo, 10.0),
+            ])
+        };
+        // The middle run has length 5 - 5d/6 and disappears at d = 6. At d = 7,
+        // the surviving supports y = 7 and x = 26 meet at (26, 7).
+        let inset = inset_past_consumed_runs(&path, &plane, &section(7.0).segs)
+            .expect("the middle run is consumed");
+        assert_eq!(
+            inset,
+            vec![
+                line([0.0, 7.0], [26.0, 7.0]),
+                line([26.0, 7.0], [26.0, 34.0]),
+            ]
+        );
+        assert!(inset_past_consumed_runs(&path, &plane, &section(0.0).segs).is_none());
+        assert!(inset_past_consumed_runs(&path, &plane, &section(5.0).segs).is_none());
+        // Two successive disappearances, not just one special middle segment.
+        let chain = [
+            line([0.0, 0.0], [30.0, 0.0]),
+            line([30.0, 0.0], [33.0, 1.0]),
+            line([33.0, 1.0], [34.0, 4.0]),
+            line([34.0, 4.0], [34.0, 34.0]),
+        ];
+        let inset = inset_past_consumed_runs(&chain, &plane, &section(7.0).segs)
+            .expect("both middle supports are consumed");
+        assert_eq!(
+            inset,
+            vec![
+                line([0.0, 7.0], [27.0, 7.0]),
+                line([27.0, 7.0], [27.0, 34.0]),
+            ]
+        );
     }
 
     #[test]

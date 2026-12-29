@@ -1597,6 +1597,43 @@ fn a_sweep_meets_beside_an_arc_that_bends_away_and_between_two_arcs() {
 }
 
 #[test]
+fn a_sweep_wholly_inside_a_consumed_run_joins_its_surviving_neighbours() {
+    // #43056. The 3-4-5 run survives at inward distance u with length 5 - 5u/6,
+    // until u = 6. Before that the offset path is 65 - 5u/3 long; afterwards the
+    // first and last lines meet directly and it is (33-u) + (34-u) = 67 - 2u.
+    // Thus 10 * integral(7..10, 67-2u) = 1500 mm^3. Neighbours:
+    // 10 * integral(0..5, 65-5u/3) = 9125/3, and the integral split at 6
+    // for 0..10 gives 5640. All bounds come from those offset supporting lines.
+    for mirror in [1.0, -1.0] {
+        let plane = Plane { origin: Vec3::ZERO, x: Vec3::Y * mirror, y: Vec3::Z };
+        let at = |x: f64, y: f64| Vec3::new(x, mirror * y, 0.0);
+        let path = [
+            crate::PathSeg::Line { a: at(0.0, 0.0), b: at(30.0, 0.0) },
+            crate::PathSeg::Line { a: at(30.0, 0.0), b: at(33.0, 4.0) },
+            crate::PathSeg::Line { a: at(33.0, 4.0), b: at(33.0, 34.0) },
+        ];
+        for (lo, hi, want) in [(7.0, 10.0, 1500.0), (0.0, 5.0, 9125.0 / 3.0), (0.0, 10.0, 5640.0)] {
+            let label = format!("offset {lo}..{hi}, mirror {mirror}");
+            let bar = region(Loop2::polygon(&[Vec2::new(lo, 0.0), Vec2::new(hi, 0.0), Vec2::new(hi, 10.0), Vec2::new(lo, 10.0)]));
+            let b = smlib_sweeps::sweep(&plane, &pieces_of(&bar), &path, false).unwrap_or_else(|e| panic!("{label}: {e}"));
+            assert_eq!((b.shell_count(), b.validity()), (1, Vec::<String>::new()), "{label}");
+            close(volume(&b), want, 1e-9, &label);
+            if lo == 7.0 {
+                // Volume alone could hide material in the wrong place. The exact footprint
+                // is this six-sided L, extruded from z = 0 to z = 10.
+                let footprint = [(0.0, 7.0), (26.0, 7.0), (26.0, 34.0), (23.0, 34.0), (23.0, 10.0), (0.0, 10.0)];
+                for (x, y) in footprint {
+                    for z in [0.0, 10.0] {
+                        let expected = Vec3::new(x, mirror * y, z);
+                        assert!(b.record().vertices.iter().any(|v| crate::body::v3(v.point).dist(expected) < 1e-8), "{label}: missing {expected:?}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn a_sweep_meets_over_a_short_side_that_turns_the_other_way() {
     // An arc of radius R, 30 long, into (0, 0) along +x, 90 degrees left, a line 5 long, 90 degrees
     // right and a line 30 long. A profile point d to the left is inside the first corner and
