@@ -43985,6 +43985,7 @@ fn a_chamfer_to_the_centre_named_along_a_face_not_of_its_edge_is_refused() {
 fn apex_cone_chamfer_invokes_finish_judge() {
     use std::sync::atomic::{AtomicUsize, Ordering};
     static CALLS: AtomicUsize = AtomicUsize::new(0);
+    #[allow(clippy::unnecessary_wraps)]
     fn count_judge(_: Body) -> Option<bool> {
         CALLS.fetch_add(1, Ordering::SeqCst);
         Some(true)
