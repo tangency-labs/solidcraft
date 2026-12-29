@@ -95,13 +95,12 @@ fn copied_profiles(s: &Session, copied: &[solidcraft_doc::Feature]) -> BTreeMap<
 /// How a revolve or coil sees the profile sketch it turns, and where its component stands.
 #[derive(Clone)]
 pub(crate) struct CopiedProfile {
-    /// The sketch's frame, as the feature sees it. `None` when it turns no sketch, or the sketch
-    /// has no result.
+    /// The frame of that sketch, or of the one the edges it turns were made from, as the feature sees
+    /// it ([`solidcraft_doc::turned_profile_frame`]): at the copy.
     seen: Option<Mat>,
-    /// Where it sees the first edge it turns, when it turns edges of a body: at the copy, and at the
-    /// paste, where a parameter can have changed the body since.
-    edge: Option<Vec3>,
-    edge_now: Option<Vec3>,
+    /// The same at the paste, for edges: what their sketch stands on can have changed its size since,
+    /// and the copy has that size where a parameter gives it.
+    seen_now: Option<Mat>,
     placed: Mat,
     /// The line it found its axis on, where its copy has to be checked for it
     /// ([`solidcraft_doc::turned_axis_line`]).
@@ -112,8 +111,7 @@ impl CopiedProfile {
     pub(in crate::cmd) fn of(s: &Session, doc: &solidcraft_doc::Document, f: &Feature) -> Self {
         CopiedProfile {
             seen: solidcraft_doc::turned_profile_frame(doc, &s.model.state(), f),
-            edge: solidcraft_doc::turned_edge_middle(doc, &s.model.state_before(f.id), f),
-            edge_now: None,
+            seen_now: None,
             placed: doc.component_transform(f.component),
             line: solidcraft_doc::turned_axis_line(doc, &s.model.state_before(f.id), f),
         }
@@ -123,7 +121,10 @@ impl CopiedProfile {
     /// original finds it, or where it was if it is gone. It is left as the paste writes it where a
     /// revolve or coil is pasted without its profile (`profile_left`).
     fn pasted_now(mut self, s: &Session, f: &Feature, profile_left: bool) -> Self {
-        self.edge_now = self.edge.and_then(|_| solidcraft_doc::turned_edge_middle(&s.design_document(), &s.model.state_before(f.id), f));
+        // The stated axis of a sketch stays in its plane, so it goes as far as the sketch from the copy.
+        if f.kind.turned_sketch().is_none() {
+            self.seen_now = solidcraft_doc::turned_profile_frame(&s.design_document(), &s.model.state(), f);
+        }
         if profile_left {
             self.line = None;
         } else if let Some(AxisRef::Model { geo: GeoRef::Datum { .. } }) = f.kind.turning_axis() {
@@ -145,22 +146,18 @@ pub(in crate::cmd) struct Turned {
 }
 
 impl Turned {
-    /// How a body's edges that `f` turns have gone, as far as the first of them really went: a body
-    /// drawn on a copied face goes with the face, not as far as the paste asks. It has gone as asked
-    /// when that takes the edge from where it was, at the copy or at the paste, to where it is: the
-    /// copy has the size the body had at the one or the other. A coil without a sketch, and edges
-    /// that are not found, go as asked.
-    fn gone_with_edges(&self, s: &Session, placed: &solidcraft_doc::Document, f: &Feature) -> Mat {
-        let was = [self.before.edge_now, self.before.edge].into_iter().flatten();
-        let mut asked = was.map(|at| solidcraft_doc::apply_point(&self.moved, at));
-        let now = asked.clone().next().and_then(|_| solidcraft_doc::turned_edge_middle(placed, &s.model.state_before(f.id), f));
-        match (now, asked.clone().next()) {
-            // Within the rounding of the frames.
-            (Some(now), Some(first)) if !asked.any(|at| at.dist(now) < 1e-6) => {
-                solidcraft_doc::mat_mul(&cad_geom::affine::translation_of((now - first).into()), &self.moved)
-            }
-            _ => self.moved,
-        }
+    /// How the profile has gone that is seen in the frame `seen` now: a sketch on a copied face, and a
+    /// body drawn in it, go with the face, not as far as the paste asks. It has gone as asked when that
+    /// takes the frame from where it was, at the paste or at the copy, to where it is. `None` where the
+    /// profile was not seen before or is not now.
+    fn gone(&self, seen: Option<Mat>) -> Option<Mat> {
+        let seen = seen?;
+        let by = [self.before.seen_now, self.before.seen].into_iter().flatten();
+        let mut by = by.filter_map(|was| Some(solidcraft_doc::mat_mul(&seen, &solidcraft_doc::mat_inverse(&was)?)));
+        // Within the rounding of the frames.
+        let as_asked = |by: &Mat| by.iter().flatten().zip(self.moved.iter().flatten()).all(|(a, b)| (a - b).abs() < 1e-9);
+        let first = by.next()?;
+        Some(if as_asked(&first) || by.any(|by| as_asked(&by)) { self.moved } else { first })
     }
 
     /// `f`, as it is now in `s`, about the axis that keeps the shape it had, its profile gone by
@@ -194,9 +191,9 @@ impl Turned {
 /// Move the fixed and stated axes of `turned` as their profiles were really moved, now that the
 /// sketches are evaluated where they are. A sketch that is not copied stays. How a copied one goes
 /// depends on its plane: over a construction plane that is not copied it goes as far as the paste
-/// asks, on a copied face it follows the face along its normal only. So does a body drawn on such a
-/// sketch, and the edges of it that a Form Revolve turns. An axis whose sketch has no result is left
-/// as it is.
+/// asks, on a copied face it follows the face along its normal only. So does a body made from such a
+/// sketch, and the edges of it that a Form Revolve turns; edges of a body made from no sketch go as
+/// the paste asks. An axis whose sketch has no result is left as it is.
 pub(in crate::cmd) fn keep_axes_with_profiles(s: &mut Session, turned: &[Turned]) {
     // A profile can lie on what one of these makes, so what a pass changes can move it. It only lies
     // on what comes before it: each pass settles one more of them at least, and the last changes none.
@@ -205,15 +202,9 @@ pub(in crate::cmd) fn keep_axes_with_profiles(s: &mut Session, turned: &[Turned]
             let (placed, state) = (s.design_document(), s.model.state());
             let kept_now = |t: &Turned| {
                 let f = placed.feature(t.id)?;
-                let motion = if t.original.turned_sketch().is_none() {
-                    t.gone_with_edges(s, &placed, f)
-                } else {
-                    let seen = solidcraft_doc::turned_profile_frame(&placed, &state, f)?;
-                    let motion = solidcraft_doc::mat_mul(&seen, &solidcraft_doc::mat_inverse(&t.before.seen?)?);
-                    // The same move, but for the rounding of the frames.
-                    let rest = solidcraft_doc::mat_mul(&motion, &solidcraft_doc::mat_inverse(&t.moved)?);
-                    if solidcraft_doc::is_identity(&rest) { t.moved } else { motion }
-                };
+                let gone = t.gone(solidcraft_doc::turned_profile_frame(&placed, &state, f));
+                // Edges of a body made from no sketch, and a coil without one, go as the paste asks.
+                let motion = if t.original.turned_sketch().is_none() { gone.unwrap_or(t.moved) } else { gone? };
                 t.kept(s, &placed, f, &motion).filter(|kept| *kept != f.kind).map(|kept| (t.id, kept))
             };
             turned.iter().filter_map(kept_now).collect()
@@ -2613,8 +2604,8 @@ mod tests {
     /// A 40 x 10 x 10 mm plate, `Base`, `Boss` on its top face, x in 10..20, y in 2..8 and z in
     /// 10..15, drawn in `Outline`, and Boss's upright edge at x = 20, y = 2 turned 90 degrees about
     /// the design's Z by a Form Revolve: a quarter of the sleeve of radius sqrt(20^2 + 2^2) = 20.1,
-    /// which a cage of so few faces meets within 0.1 mm.
-    /// The features of Boss and the Form.
+    /// which a cage of so few faces meets within 0.1 mm. About `line below`, along X at y = 2,
+    /// z = -10, a quarter of the ring between the radii 20 and 25. The features of Boss and the Form.
     fn quarter_of_boss_edge(s: &mut Session, case: &str) -> (u64, u64) {
         run(s, "solid.box", json!({"length": 40, "width": 10, "height": 10, "name": "Base", "body_name": "Plate"}));
         run(s, "sketch.create", json!({"plane": {"face": [15, 5, 10]}, "name": "Outline"}));
@@ -2626,13 +2617,15 @@ mod tests {
         let axis = match case {
             "origin axis" => json!(format!("o:{}/origin/Z", run(s, "component.create", json!({"name": "Holder", "activate": false}))["occurrence"])),
             "stated line" => json!({"origin": [0, 0, 0], "dir": [0, 0, 1]}),
+            "line below" => json!({"origin": [0, 2, -10], "dir": [1, 0, 0]}),
             _ => json!("Z"),
         };
         let mesh = s.model.state().body("Boss").unwrap().mesh();
         let on = |p: &solidcraft_kernel::api::Vec3| (p.x - 20.0).abs() < 1e-8 && (p.y - 2.0).abs() < 1e-8;
         let edge = mesh.edges.iter().position(|e| e.first().is_some_and(on) && e.last().is_some_and(on)).unwrap();
         let form = turn(s, "form.revolve", json!({"body": "Boss", "edges": [edge], "axis": axis, "angle": 90, "segments": 2, "around": 4}));
-        let near = feature_bounds(s, form).iter().zip([-2.0, 2.0, 10.0, 20.1, 20.1, 15.0]).all(|(got, want)| (got - want).abs() < 0.11);
+        let want = if case == "line below" { [20.0, -23.0, -10.0, 20.0, 2.0, 15.0] } else { [-2.0, 2.0, 10.0, 20.1, 20.1, 15.0] };
+        let near = feature_bounds(s, form).iter().zip(want).all(|(got, want)| (got - want).abs() < 0.11);
         assert!(near, "{case}: {:?}", feature_bounds(s, form));
         (boss, form)
     }
@@ -2699,6 +2692,9 @@ mod tests {
                     // How far Boss went in the world: it keeps its size, so it was not turned.
                     let by = [0, 1, 2].map(|k| boss[k] - first[0][k]);
                     assert_moved(first[0], boss, by, "Boss");
+                    let length = |v: [f64; 3]| v.iter().map(|c| c * c).sum::<f64>().sqrt();
+                    let asked = length(translate.map(f64::from));
+                    assert!((length(by) - asked).abs() > 50.0, "{place}: Boss went by {by:?}, not {asked} mm as asked");
                     if (0..6).any(|k| (form[k] - first[1][k] - by[k % 3]).abs() > 1e-4) {
                         wrong.push(format!("{case} {place} {translate:?}: Boss by {by:.1?}, {:.1?} pasted as {form:.1?}", first[1]));
                     }
@@ -2732,6 +2728,105 @@ mod tests {
             let near = there.iter().zip([100.0, 0.0, 0.0, 100.0 + radius, radius, 20.0]).all(|(got, want)| (got - want).abs() < 0.1);
             assert!(near, "parameter {parameter}: {there:?}");
         }
+    }
+
+    /// Neither does an edge that is shorter on the copy, or was on the original, move the axis: a 20 mm
+    /// cube, made as a box or from a sketch, and its upright edge at x = 20, y = 0 turned 90 degrees
+    /// about the line along X at z = -10. With the top 2 mm of the edge chamfered off after the turn,
+    /// the copy pasted alone reads the short edge, z in 0..18; chamfered off before it, the copy pasted
+    /// with the cube but not the chamfer reads the whole one. The quarter ring reaches from the radius
+    /// 10 to 28 or 30.
+    #[test]
+    fn a_form_revolve_of_an_edge_that_is_cut_short_keeps_its_axis() {
+        let mut wrong = Vec::new();
+        for (drawn, chamfered_first) in [(false, false), (false, true), (true, false), (true, true)] {
+            for by in [[0.0; 3], [30.0, 0.0, 0.0], [0.0, 40.0, 50.0]] {
+                let mut s = Session::default();
+                if drawn {
+                    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Square"}));
+                    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [20, 20]}));
+                    run(&mut s, "sketch.finish", json!({}));
+                    let cube = json!({"sketch": "Square", "distance": 20, "operation": "new", "name": "Support", "body_name": "Support"});
+                    run(&mut s, "solid.extrude", cube);
+                } else {
+                    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 20, "name": "Support", "body_name": "Support"}));
+                }
+                let chamfer = json!({"body": "Support", "edges": [[20, 10, 20]], "distance": 2, "name": "Chamfer"});
+                if chamfered_first {
+                    run(&mut s, "solid.chamfer", chamfer.clone());
+                }
+                let mesh = s.model.state().body("Support").unwrap().mesh();
+                let on = |p: &solidcraft_kernel::api::Vec3| (p.x - 20.0).abs() < 1e-8 && p.y.abs() < 1e-8;
+                let edge = mesh.edges.iter().position(|e| e.first().is_some_and(on) && e.last().is_some_and(on)).unwrap();
+                let below = json!({"origin": [0, 0, -10], "dir": [1, 0, 0]});
+                turn(&mut s, "form.revolve", json!({"body": "Support", "edges": [edge], "axis": below, "angle": 90, "segments": 2, "around": 4}));
+                if !chamfered_first {
+                    run(&mut s, "solid.chamfer", chamfer);
+                }
+                let features = match (chamfered_first, drawn) {
+                    (false, _) => &["Turn"][..],
+                    (true, false) => &["Support", "Turn"][..],
+                    (true, true) => &["Square", "Support", "Turn"][..],
+                };
+                let copy = *copy_paste(&mut s, features, json!({"translate": by})).last().unwrap();
+                let there = feature_bounds(&s, copy);
+                let top = if chamfered_first { 20.0 } else { 18.0 };
+                let want = [20.0, -10.0 - top, -10.0, 20.0, 0.0, top];
+                if (0..6).any(|k| (there[k] - want[k] - by[k % 3]).abs() > 0.1) {
+                    wrong.push(format!("drawn {drawn}, {features:?} by {by:?}: {there:.2?}, not {want:?} moved so"));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// With the originals deleted before the length of the cube changes, there is only the copy to go
+    /// by: about Z the pasted edge stands 30 mm from an axis 100 mm along X.
+    #[test]
+    fn a_form_revolve_of_edges_changed_after_its_original_is_deleted_keeps_its_axis() {
+        let mut s = Session::default();
+        quarter_of_edge(&mut s, "fixed axis");
+        run(&mut s, "parameters.add", json!({"name": "side", "expression": "20 mm"}));
+        run(&mut s, "timeline.edit", json!({"feature": "Support", "set": {"length": "side"}}));
+        run(&mut s, "timeline.copy", json!({"features": ["Support", "Turn"]}));
+        run(&mut s, "timeline.delete", json!({"feature": "Turn"}));
+        run(&mut s, "timeline.delete", json!({"feature": "Support"}));
+        run(&mut s, "parameters.change", json!({"name": "side", "expression": "30 mm"}));
+        let r = run(&mut s, "timeline.paste", json!({"translate": [100, 0, 0]}));
+        assert_eq!(r["errors"].as_array().map(Vec::len), Some(0), "{r}");
+        let there = feature_bounds(&s, r["pasted"][1]["id"].as_u64().unwrap());
+        let near = there.iter().zip([100.0, 0.0, 0.0, 130.0, 30.0, 20.0]).all(|(got, want)| (got - want).abs() < 0.15);
+        assert!(near, "{there:?}");
+    }
+
+    /// A plate that is made thicker between the copy and the paste, 10 to 15 mm, lifts the sketch of the
+    /// body on it. That is no move either: about the line along X at y = 2, z = -10 the copy's axis goes as the
+    /// paste moves the plate, whether its thickness is a parameter, which the copy has too, or was typed
+    /// for the original only.
+    #[test]
+    fn a_form_revolve_of_edges_on_a_plate_made_thicker_after_the_copy_keeps_its_axis() {
+        let mut wrong = Vec::new();
+        for (parameter, translate, thick) in [(true, [0, 0, 50], 15.0), (true, [100, 0, 50], 15.0), (false, [0, 0, 50], 10.0)] {
+            let mut s = Session::default();
+            quarter_of_boss_edge(&mut s, "line below");
+            run(&mut s, "parameters.add", json!({"name": "thick", "expression": "10 mm"}));
+            run(&mut s, "timeline.edit", json!({"feature": "Base", "set": {"height": "thick"}}));
+            run(&mut s, "timeline.copy", json!({"features": ["Base", "Outline", "Boss", "Turn"]}));
+            if parameter {
+                run(&mut s, "parameters.change", json!({"name": "thick", "expression": "15 mm"}));
+            } else {
+                run(&mut s, "timeline.edit", json!({"feature": "Base", "set": {"height": 15}}));
+            }
+            let r = run(&mut s, "timeline.paste", json!({"translate": translate}));
+            assert_eq!(r["errors"].as_array().map(Vec::len), Some(0), "{r}");
+            let there = feature_bounds(&s, r["pasted"][3]["id"].as_u64().unwrap());
+            // Boss is 5 mm high, and the pasted axis at z = 40.
+            let want = [20.0, -(thick + 13.0), 40.0, 20.0, 2.0, thick + 55.0];
+            if there.iter().zip(want).any(|(got, want)| (got - want).abs() > 0.15) {
+                wrong.push(format!("parameter {parameter} by {translate:?}: {there:.2?}, not {want:?}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
     /// An origin axis that moves between the copy and the paste is where it is when pasted, as the
