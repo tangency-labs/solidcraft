@@ -161,7 +161,7 @@ impl ShortcutBox {
 /// them out unless their exact id is typed.
 pub(crate) fn listed(app: &SolveApp, c: &solidcraft_engine::CommandSpec) -> bool {
     crate::workspace::destination(c).is_some()
-        || !needs_values(c.id)
+        || !(needs_values(c.id) || NEEDS_ONE_OF_SEVERAL.contains(&c.id))
         || app.starts_its_own_way(c.id)
         || crate::drawing_workspace::can_open_options(c.id)
 }
@@ -178,6 +178,30 @@ fn refresh_hidden(app: &mut SolveApp) {
         app.sbox.hidden = Some((app.session.revision, hidden));
     }
 }
+
+/// Commands that refuse to run without values although their input schema requires none: the
+/// schema leaves each key optional, the command wants one of them. Picking one from search only
+/// fails, so search leaves them out as it does the others.
+const NEEDS_ONE_OF_SEVERAL: &[&str] = &[
+    "assembly.bom.item.set",
+    "body.edge_lines",
+    "body.mass",
+    "body.triangle_edges",
+    "browser.find",
+    "browser.group",
+    "browser.reparent",
+    "component.copy_bodies",
+    "config.rule",
+    "document.metadata.remove",
+    "inspect.section.measure",
+    "library.entry.update",
+    "occurrence.reparent",
+    "solid.loft.handles",
+    "surface.loft.handles",
+    "tab.view.activate",
+    "view.isolate_others",
+    "view.pick",
+];
 
 /// Whether command `id` refuses to run without values: its input schema requires a key. A
 /// command without a schema yet (`schema/unconverted.txt`) counts as running without, so search
@@ -789,7 +813,8 @@ mod tests {
         let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
         let hidden = hidden_now(&app);
         for c in command_specs() {
-            let keeps = crate::workspace::destination(c).is_some() || crate::tools::Tool::for_command(c.id).is_some() || !needs_values(c.id);
+            let keeps = crate::workspace::destination(c).is_some() || crate::tools::Tool::for_command(c.id).is_some()
+                || !(needs_values(c.id) || NEEDS_ONE_OF_SEVERAL.contains(&c.id));
             if keeps {
                 assert!(!hidden.contains(c.id), "{} has a ribbon place, a tool or needs no values, but search leaves it out", c.id);
             }
@@ -800,6 +825,34 @@ mod tests {
         // The window works the set out once per revision of the design.
         refresh_hidden(&mut app);
         assert_eq!(app.sbox.hidden.as_ref().map(|(revision, h)| (*revision, h.len())), Some((app.session.revision, hidden.len())));
+    }
+
+    /// A command that wants one of several values, none of them required by its schema, fails
+    /// when picked, whatever is selected: search leaves it out, and its exact id still finds it.
+    #[test]
+    fn search_leaves_out_commands_that_only_fail_without_values() {
+        let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+        app.run("solid.box", serde_json::json!({"length":40,"width":20,"height":3})).unwrap();
+        let body = solidcraft_engine::Sel::Body { name: "Body1".into() };
+        let hidden = hidden_now(&app);
+        let mut wrong = Vec::new();
+        for id in NEEDS_ONE_OF_SEVERAL {
+            assert!(solidcraft_engine::find_command(id).is_some(), "{id} is a command");
+            if !hidden.contains(id) {
+                wrong.push(format!("search offers {id}"));
+            }
+            if !search(&app, id).iter().any(|row| row.0 == *id) {
+                wrong.push(format!("the exact id {id} is not found"));
+            }
+            app.session.selection = vec![body.clone()];
+            app.status = None;
+            app.start(id);
+            if !app.status.as_ref().is_some_and(|s| s.2) {
+                wrong.push(format!("{id} does something with a body selected"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+        assert!(search(&app, "move to component").iter().all(|row| !row.0.ends_with(".reparent")));
     }
 
     /// In the Drawing workspace, picking a drawing command that opens its options panel does
