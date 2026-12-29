@@ -67,7 +67,8 @@ pub(crate) enum Operand {
 /// curve), which numbers the faces of one name nothing around them tells apart (#7990, change 4):
 /// a rank, never a measure. `edge`: the faces of the body whose edge the panel the face is on was
 /// bent up from, where the name does not say so (a flange on a converted sheet): they tell the
-/// panels of one feature apart where nothing else does (#38345).
+/// panels of one feature apart where nothing else does (#38345). `earlier`: what builds up to
+/// 0.51.2 named the face after, where that is another name (see [`EarlierName`]).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct GrownFace {
     pub role: String,
@@ -76,6 +77,33 @@ pub(crate) struct GrownFace {
     pub across: Vec<usize>,
     pub edge: Vec<usize>,
     pub ordinal: Option<usize>,
+    pub earlier: Option<EarlierName>,
+}
+
+/// What builds up to 0.51.2 named a face after, on a sheet Convert made. They named the rims of a
+/// panel a bend makes by where each lies to that bend (`F3:far:<panel>`, `F3:end0:<panel>`), as a
+/// flange's own rims are; now each is named by the edge of the body it was
+/// (`F3:side(<face>|<face>)`). The face keeps the earlier name as a former name, so a design saved
+/// then finds it (#42684).
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum EarlierName {
+    /// A rim Convert makes: `role` by its bend, after the face `on` its panel was.
+    Converted { role: String, on: Vec<usize> },
+    /// A rim a later feature makes on a panel that has rims by the same `role`: a piece of `rims`,
+    /// those of them that had that role.
+    Rim { role: String, rims: Vec<usize> },
+    /// A face of a panel bent up from a rim: after `rims`, those of them that had the role `role`.
+    OnRim { role: String, rims: Vec<usize> },
+}
+
+impl EarlierName {
+    /// The faces it names, or that may have the name it is after.
+    fn faces(&mut self) -> &mut Vec<usize> {
+        match self {
+            EarlierName::Converted { on, .. } => on,
+            EarlierName::Rim { rims, .. } | EarlierName::OnRim { rims, .. } => rims,
+        }
+    }
 }
 
 /// An intermediate body of a feature, with its lineage and, once worked out, its names.
@@ -1092,20 +1120,48 @@ pub(crate) fn linked_tool(body: Body, fid: u64, carried: &[String]) -> Traced {
 /// finds the same face, and one to a face the heal removed finds nothing.
 pub(crate) fn linked_tool_from(body: Body, fid: u64, carried: &[String], source: Option<&[usize]>) -> Traced {
     let roles = (0..body.face_count())
-        .map(|k| match source.map_or(Some(k), |s| s.get(k).copied()) {
-            None => Vec::new(),
-            Some(k) => {
-                let numbered = format!("face:{k}");
-                match carried.get(k).filter(|n| !n.is_empty()) {
-                    Some(name) => {
-                        let primary = link_role(fid, name, 0);
-                        let legacy = legacy_link_role(fid, name, 0);
-                        if legacy == primary { vec![primary, numbered] } else { vec![primary, legacy, numbered] }
-                    }
-                    None => vec![numbered],
-                }
+        .map(|k| source.map_or(Some(k), |s| s.get(k).copied()).map_or_else(Vec::new, |k| linked_roles(fid, carried, k)))
+        .collect();
+    Traced::made(body, Some(roles))
+}
+
+/// The roles of face `k` of a linked or imported body: the name it has in the linked design, where
+/// `carried` has one, and its number.
+fn linked_roles(fid: u64, carried: &[String], k: usize) -> Vec<String> {
+    let numbered = format!("face:{k}");
+    match carried.get(k).filter(|n| !n.is_empty()) {
+        Some(name) => {
+            let primary = link_role(fid, name, 0);
+            let legacy = legacy_link_role(fid, name, 0);
+            if legacy == primary { vec![primary, numbered] } else { vec![primary, legacy, numbered] }
+        }
+        None => vec![numbered],
+    }
+}
+
+/// [`linked_tool_from`] for an import whose file lists the body's shells in another order than the
+/// body has them (`numbers`: `solidcraft_kernel::ImportedBody::face_numbers`). Each face keeps its
+/// number in the file, by which a design saved while the body had that order picked it (#42564).
+///
+/// A face of a shell the body has after others the file lists later (a hollow, or a solid loose in
+/// one) is named `within:<number>`, and answers to its number too: pieces of a body are named by
+/// the least of their faces' names ([`order_lumps`]), so the outside keeps the body's name, not
+/// the wall a Shell puts round a hollow the file lists first.
+pub(crate) fn imported_tool(body: Body, fid: u64, carried: &[String], source: Option<&[usize]>, numbers: &[usize]) -> Traced {
+    let mut last = 0;
+    let read: Vec<Vec<String>> = numbers
+        .iter()
+        .map(|&number| {
+            let mut roles = linked_roles(fid, carried, number);
+            if number < last && roles.len() == 1 {
+                roles.insert(0, format!("within:{number}"));
             }
+            last = last.max(number);
+            roles
         })
+        .collect();
+    let roles = (0..body.face_count())
+        .map(|k| source.map_or(Some(k), |s| s.get(k).copied()).and_then(|k| read.get(k).cloned()).unwrap_or_default())
         .collect();
     Traced::made(body, Some(roles))
 }
@@ -1374,7 +1430,8 @@ pub(crate) fn sheet_lineage(before: Option<SheetBefore<'_>>, sheet: &crate::Surf
         // the body before (above); its name tells the pieces apart by the folds' roles instead.
         let place = x.place.filter(|_| !matches!(x.part, SheetPart::Cap { .. }));
         match sheet_role(&x.part, place, sheet, &on, &meet, converting) {
-            Some(g) => {
+            Some(mut g) => {
+                g.earlier = earlier_name(&x.part, sheet, prev, converting);
                 faces.push(FaceProv { origins: vec![FaceOrigin::Face { operand: grown_at, face: i }], change: Change::Generated });
                 if let Some(slot) = grown.get_mut(i) {
                     *slot = Some(g);
@@ -1414,6 +1471,9 @@ pub(crate) fn sheet_lineage(before: Option<SheetBefore<'_>>, sheet: &crate::Surf
     for (i, slot) in grown.iter_mut().enumerate() {
         let Some(g) = slot else { continue };
         g.edge = found(g.edge.as_slice());
+        if let Some(faces) = g.earlier.as_mut().map(EarlierName::faces) {
+            *faces = found(faces.as_slice());
+        }
         let (on, across) = (found(g.on.as_slice()), found(g.across.as_slice()));
         // After an edge only where both its sides are found. A converted rim with missing
         // source faces must not become an unqualified, apparently exact generated role.
@@ -1619,6 +1679,54 @@ fn sheet_role(
     }
 }
 
+/// What builds up to 0.51.2 named the face made for `part` after, where they named it otherwise
+/// (see [`EarlierName`]). `prev`: what each face of the body before was made for.
+fn earlier_name(
+    part: &crate::sheet_surface_convert::SheetPart,
+    sheet: &crate::SurfaceSheet,
+    prev: &[Option<crate::sheet_surface_convert::SheetFace>],
+    converting: bool,
+) -> Option<EarlierName> {
+    use crate::sheet_surface_convert::{PanelMade, RimEdge, SheetPart};
+    let recipe = |key: &str| sheet.recipes.iter().find(|(k, _)| k == key).map(|(_, m)| m);
+    // The rims of panel `key` by where they lie to its bend: those Convert made, whatever their
+    // place, and those made since on the edge `edge`. None where Convert made none.
+    let rims = |key: &str, edge: &RimEdge| -> Option<Vec<usize>> {
+        let on = |converted: bool| {
+            prev.iter().enumerate().filter_map(move |(j, x)| match &x.as_ref()?.part {
+                SheetPart::Rim { panel, edge: made } if panel == key => {
+                    (if converted { matches!(made, RimEdge::Converted { .. }) } else { made == edge }).then_some(j)
+                }
+                _ => None,
+            })
+        };
+        let converted: Vec<usize> = on(true).collect();
+        (!converted.is_empty()).then(|| converted.into_iter().chain(on(false)).collect())
+    };
+    let by_bend = |edge: &RimEdge| matches!(edge, RimEdge::Far | RimEdge::End { .. } | RimEdge::Past { .. });
+    match part {
+        SheetPart::Rim { panel, edge: RimEdge::Converted { edge, faces } } if converting => {
+            let Some(PanelMade::Converted { face, .. }) = recipe(panel) else { return None };
+            Some(EarlierName::Converted { role: sheet.converted_rim_by_bend(panel, *edge, *faces)?.role(), on: vec![*face] })
+        }
+        SheetPart::Rim { panel, edge } if by_bend(edge) && matches!(recipe(panel), Some(PanelMade::Converted { .. })) => {
+            Some(EarlierName::Rim { role: edge.role(), rims: rims(panel, edge)? })
+        }
+        SheetPart::Cap { panel, .. }
+        | SheetPart::Rim { panel, .. }
+        | SheetPart::Bend { panel, .. }
+        | SheetPart::BendEnd { panel, .. }
+        | SheetPart::Tab { panel, .. } => {
+            let Some(PanelMade::Bend { on: Some(SheetPart::Rim { panel, edge }), .. }) = recipe(panel) else { return None };
+            if !by_bend(edge) {
+                return None;
+            }
+            Some(EarlierName::OnRim { role: edge.role(), rims: rims(panel, edge)? })
+        }
+        SheetPart::Hole { .. } | SheetPart::Drill { .. } | SheetPart::Relief { .. } | SheetPart::Bead { .. } | SheetPart::Perforation { .. } => None,
+    }
+}
+
 /// How a body of the model being evaluated came to be during the feature being evaluated.
 #[derive(Clone, Debug, Default)]
 pub(crate) enum Made {
@@ -1649,8 +1757,10 @@ impl crate::ModelBody {
         remade.source_name = self.source_name.clone();
         remade.source_transform = self.source_transform.clone();
         remade.support_frame = self.support_frame.clone();
-        // A surface stays a surface through a change to its shape (#21969).
-        remade.sheet = self.sheet;
+        // A surface stays a surface through a change to its shape (#21969). One read from a file
+        // that closes on itself is a surface by its record alone, which holds nothing inside, and
+        // the change may rebuild it around material (#40402).
+        remade.sheet = self.sheet || self.is_closed_sheet();
         remade
     }
 
