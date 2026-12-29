@@ -611,6 +611,21 @@ pub(crate) struct MeshMemo {
     pub(crate) plans: Option<Remembered<MadePlan>>,
 }
 
+/// A display plan solidcore-tess makes, its faces in trouble named in the log.
+fn planned(make: impl FnOnce() -> solidcore_tess::Result<(solidcore_tess::TessPlan, solidcore_tess::PlanStats)>) -> Result<solidcore_tess::TessPlan> {
+    let (plan, stats) = guard("mesh", || make().map_err(crate::tess_error))?;
+    // A face filled leniently has no hole on screen, but its pcurves or seams are still wrong:
+    // it is reported, never silent.
+    for f in &stats.lenient {
+        log::warn!("display plan: face {} filled leniently in (u, v), a defect in its pcurves or seams: {}", f.face, f.reason);
+    }
+    // A face no method plans is left out (no triangles; `unmeshed_faces` counts it) and named.
+    for f in &stats.unmeshed {
+        log::warn!("display plan: face {} left out of the mesh: {}", f.face, f.reason);
+    }
+    Ok(plan)
+}
+
 /// A display plan a body made: solidcore-tess's plan, which the body evaluates, and the plain
 /// data handed out for it ([`Body::mesh_plan_shared`]), copied from it once when first asked
 /// for. [`Body::mesh_of`] given that data evaluates this plan, without copying it back.
@@ -3606,7 +3621,11 @@ impl Body {
     /// `query`'s answer, checked as [`Body::require_brep_query`] checks before it and again
     /// after it: a held body whose record a fallback read made and failed is refused with why,
     /// not answered from the empty record that stood in.
-    pub(crate) fn brep_query<T>(&self, what: &str, query: impl FnOnce() -> Result<T>) -> Result<T> {
+    ///
+    /// # Errors
+    /// [`KernelError::Invalid`] for a mesh body; [`KernelError::Failed`] for a held body whose
+    /// record was made and failed; `query`'s own.
+    pub fn brep_query<T>(&self, what: &str, query: impl FnOnce() -> Result<T>) -> Result<T> {
         self.require_brep_query(what)?;
         let answer = query()?;
         self.record_failed(what)?;
@@ -4379,6 +4398,24 @@ impl Body {
         Ok((MadePlan::into_data(made), mesh))
     }
 
+    /// [`Body::mesh_plan_and_mesh`] of a plan made to `finer` within a box, in the body's own
+    /// place, and to `t` elsewhere: one closed mesh ([`solidcore_tess::plan_finer_in`]). Made for
+    /// a view close up on a part of the body, and never kept.
+    pub fn mesh_plan_and_mesh_finer_in(
+        &self,
+        t: &MeshTolerance,
+        finer: &MeshTolerance,
+        within: &Aabb3,
+    ) -> Result<(std::sync::Arc<solidcraft_kernel_api::TessPlan>, Mesh)> {
+        self.has_a_plan()?;
+        let made = crate::profile::timed(crate::profile::Kind::Tessellate, "mesh_plan", || {
+            planned(|| solidcore_tess::plan_finer_in(&self.record, t, self.size(), finer, within))
+        });
+        let made = std::sync::Arc::new(MadePlan::new(made?));
+        let mesh = self.mesh_of_made(&made)?;
+        Ok((MadePlan::into_data(made), mesh))
+    }
+
     /// The plan [`Body::mesh_plan_shared`] hands out, in solidcore-tess's form: the one kept
     /// ([`Body::keeping_plans`]) or a new one.
     fn made_plan(&self, t: &MeshTolerance) -> Result<std::sync::Arc<MadePlan>> {
@@ -4405,7 +4442,8 @@ impl Body {
         Ok(result)
     }
 
-    fn mesh_plan_untimed(&self, t: &MeshTolerance) -> Result<solidcore_tess::TessPlan> {
+    /// Refuses a body no plan is made of.
+    fn has_a_plan(&self) -> Result<()> {
         if self.is_mesh() {
             return Err(KernelError::Invalid("a mesh body has no surfaces to mesh".into()));
         }
@@ -4414,6 +4452,11 @@ impl Body {
         if let Some(h) = self.held_body() {
             return Err(KernelError::Failed(format!("no display plan of a body {} holds: it is drawn from its mesh", h.backend())));
         }
+        Ok(())
+    }
+
+    fn mesh_plan_untimed(&self, t: &MeshTolerance) -> Result<solidcore_tess::TessPlan> {
+        self.has_a_plan()?;
         // A placed copy is planned as its original, moved (as `Body::mesh` shows the original's
         // mesh): the part is planned once for every copy.
         if let Some((shared, m)) = self.display_of.as_deref()
@@ -4424,17 +4467,7 @@ impl Body {
         #[cfg(test)]
         PLANS_MADE.with(|n| n.set(n.get() + 1));
         let size = self.size();
-        let (plan, stats) = guard("mesh", || solidcore_tess::plan(&self.record, t, size).map_err(crate::tess_error))?;
-        // A face filled leniently has no hole on screen, but its pcurves or seams are still wrong:
-        // it is reported, never silent.
-        for f in &stats.lenient {
-            log::warn!("display plan: face {} filled leniently in (u, v), a defect in its pcurves or seams: {}", f.face, f.reason);
-        }
-        // A face no method plans is left out (no triangles; `unmeshed_faces` counts it) and named.
-        for f in &stats.unmeshed {
-            log::warn!("display plan: face {} left out of the mesh: {}", f.face, f.reason);
-        }
-        Ok(plan)
+        planned(|| solidcore_tess::plan(&self.record, t, size))
     }
 
     /// The display plan a GPU viewport evaluates at `t` ([`solidcraft_kernel_api::DisplayPlan`]): solidcore's
@@ -7578,6 +7611,20 @@ fn straight(s: solidcore_ops::measure::Straight) -> crate::Straight {
         S::Unproved { face } => Straight::Unproved { face },
         S::Undecided => Straight::Undecided,
     }
+}
+
+/// Distance to the nearest solid along a ray, zero when already in contact.
+///
+/// # Errors
+/// A solid refused the classification or the ray query.
+pub fn first_support_distance<'a>(solids: impl IntoIterator<Item = &'a Body>, origin: Vec3, direction: Vec3) -> Result<Option<f64>> {
+    solidcore_ops::measure::first_support_distance(
+        solids,
+        origin,
+        direction,
+        |body, point| body.classify_point(point).map(|class| class == PointClass::Outside),
+        |body, at, along| body.face_hits_by_ray(at, along).map(|hits| hits.into_iter().map(|hit| hit.distance)),
+    )
 }
 
 /// Whether a run supported just inside a curve leaves the part at its tip.
