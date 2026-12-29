@@ -69,9 +69,14 @@ impl Marker {
     }
 }
 
-struct WorldFrames {
-    joints: Vec<(u64, Mat)>,
-    origins: Vec<(String, Mat)>,
+/// Where every joint and named origin stands in the world, for the placements shown when it was
+/// read ([`world_frames`]).
+#[derive(Debug, Default, PartialEq)]
+pub struct WorldFrames {
+    /// Each active joint's offset A frame, by joint id.
+    pub(crate) joints: Vec<(u64, Mat)>,
+    /// Each named joint origin's frame.
+    pub(crate) origins: Vec<(String, Mat)>,
 }
 
 struct Markers {
@@ -85,7 +90,7 @@ struct Markers {
     posed: Option<Document>,
     pending: Moves,
     drag: Moves,
-    frames: Option<WorldFrames>,
+    frames: Option<Arc<WorldFrames>>,
 }
 
 impl Markers {
@@ -118,7 +123,7 @@ impl Markers {
         }
     }
 
-    fn frames(&mut self, s: &Session, state: &ModelState) -> &WorldFrames {
+    fn frames(&mut self, s: &Session, state: &ModelState) -> &Arc<WorldFrames> {
         let pending = &s.pending_moves;
         let drag = s.drag_moves();
         if self.pending != *pending || self.drag != *drag {
@@ -158,7 +163,7 @@ impl Markers {
                     Some((o.name.clone(), marker.world(doc, state, &o.origin, pending, drag)?))
                 })
                 .collect();
-            WorldFrames { joints, origins }
+            Arc::new(WorldFrames { joints, origins })
         })
     }
 }
@@ -167,24 +172,27 @@ thread_local! {
     static MARKERS: RefCell<Option<Markers>> = const { RefCell::new(None) };
 }
 
-fn with_frames<T: Default>(s: &Session, read: impl FnOnce(&WorldFrames) -> T) -> T {
+/// Where the joints and named origins stand in the world, for the placements the session shows now.
+/// The view reads this when it makes up the frame's model, before the pointer moves a dragged part
+/// on, and draws the markers there: on the part as the frame shows it (#32129).
+pub fn world_frames(s: &Session) -> Arc<WorldFrames> {
     if s.doc.assembly.joints.is_empty() && s.doc.assembly.origins.is_empty() {
         MARKERS.set(None);
-        return T::default();
+        return Arc::default();
     }
     let state = s.model.state();
     MARKERS.with_borrow_mut(|cache| {
         cache.take_if(|m| m.revision != s.revision || m.design.as_ptr() != Arc::as_ptr(&s.doc) || m.model.as_ptr() != Arc::as_ptr(&state));
-        read(cache.get_or_insert_with(|| Markers::new(s, &state)).frames(s, &state))
+        cache.get_or_insert_with(|| Markers::new(s, &state)).frames(s, &state).clone()
     })
 }
 
 /// Named joint origins in their displayed world placements.
 pub fn origins_world(s: &Session) -> Vec<(String, Mat)> {
-    with_frames(s, |frames| frames.origins.clone())
+    world_frames(s).origins.clone()
 }
 
 /// Each active joint's offset A frame in its displayed world placement.
 pub fn joint_frames_world(s: &Session) -> Vec<(u64, Mat)> {
-    with_frames(s, |frames| frames.joints.clone())
+    world_frames(s).joints.clone()
 }

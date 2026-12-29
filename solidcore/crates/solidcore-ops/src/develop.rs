@@ -544,6 +544,7 @@ fn read_face(
             why: DevelopFailure::NoExactImage,
         }),
         pcurve::Error::Invalid(w) | pcurve::Error::TooLarge(w) => Error::Record(w),
+        pcurve::Error::Cancelled => Error::Cancelled,
     };
     let pcs = match pcurve::pcurves_within(&f.surface, &uses, record.tolerance, None) {
         Err(pcurve::Error::Failed(_)) if traced => {
