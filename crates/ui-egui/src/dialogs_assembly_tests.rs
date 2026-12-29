@@ -2768,6 +2768,53 @@ fn text_at(out: &egui::FullOutput, text: &str) -> Option<egui::Pos2> {
     })
 }
 
+/// #42511: Apply makes the joint and keeps the window open for the next pair, one undo step each.
+/// The type stays; what was set for the pair just joined does not go into the next joint. Editing
+/// a joint has no Apply.
+#[test]
+fn apply_makes_a_joint_and_the_window_waits_for_the_next_pair() {
+    let mut h = crate::scenario::Harness::new();
+    *h.app = two_boxes();
+    let steps = h.app.session.undo.len();
+    let pick = |h: &mut crate::scenario::Harness, at: [Vec3; 2]| {
+        let mut d = h.app.dialog.take().unwrap();
+        for p in at {
+            d.pick(&h.app.session, face_sel(&h.app.session, p).unwrap());
+        }
+        h.app.dialog = Some(d);
+    };
+    h.app.start("joint.create");
+    pick(&mut h, [Vec3::new(10.0, 10.0, 10.0), Vec3::new(40.0, 10.0, 0.0)]);
+    let Kind::Assembly(Asm::Joint(f)) = &mut h.app.dialog.as_mut().unwrap().kind else { panic!("the Joint window") };
+    let doc = h.app.session.doc.clone();
+    f.select_kind(1, &doc);
+    (f.name, f.flip, f.angle, f.capture_position) = ("Hinge".into(), true, "30 deg".into(), false);
+    f.limits[0].0 = true;
+    h.settle();
+    assert!(h.widget("Done").is_some() && h.widget("OK").is_none(), "a window with Apply ends the run with Done");
+    h.step(&json!({"click": {"handle": "dialog:apply"}})).unwrap();
+    h.settle();
+
+    let joints = &h.app.session.doc.assembly.joints;
+    assert_eq!(joints.iter().map(|j| (j.name.as_str(), j.kind)).collect::<Vec<_>>(), [("Hinge", JointKind::Revolute)]);
+    assert_eq!(h.app.session.undo.len(), steps + 1, "one undo step");
+    let d = h.app.dialog.as_ref().expect("Apply keeps the window open");
+    assert!(d.inputs.iter().all(|i| i.items.is_empty()) && d.active == 0, "the next joint starts with no picks");
+    assert!(!h.app.preview.active, "the preview of the joint just made is gone");
+    assert_eq!(h.app.preview.error, None, "nothing is wrong before the next pick");
+    let Kind::Assembly(Asm::Joint(f)) = &d.kind else { panic!("still the Joint window") };
+    assert_eq!((f.kind, f.capture_position), (1, false), "the type and the options stay");
+    assert_eq!((f.name.as_str(), f.flip, f.angle.as_str(), f.limits[0].0), ("", false, "0 deg", false), "the last pair's own values do not");
+
+    let first = h.app.session.doc.assembly.joints[0].id;
+    crate::dialogs::cancel(&mut h.app);
+    h.settle();
+    assert_eq!(h.app.session.doc.assembly.joints.len(), 1, "Cancel keeps the joint already made");
+    h.app.dialog = edit_joint(&h.app, first);
+    h.settle();
+    assert!(h.widget("OK").is_some() && h.widget("Done").is_none(), "Edit Joint has no Apply");
+}
+
 /// OK pressed while the animated preview is computing and released once it is not (the busy
 /// spinner coming and going between the two frames) still applies the joint.
 #[test]
@@ -2794,7 +2841,7 @@ fn ok_click_survives_a_busy_preview() {
     };
     frame(&mut app, false, vec![]);
     let out = frame(&mut app, false, vec![]);
-    let ok = text_at(&out, "OK").expect("an OK button");
+    let ok = text_at(&out, "Done").expect("a Done button");
     let button = |pressed| egui::Event::PointerButton { pos: ok, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
     frame(&mut app, true, vec![egui::Event::PointerMoved(ok)]);
     frame(&mut app, true, vec![button(true)]);
@@ -3795,6 +3842,51 @@ fn drive_slider_previews_intermediate_positions_before_release() {
     assert!(h.app.dialog.is_none());
     assert!(!h.app.preview.active);
     assert_eq!(h.app.session.doc, before, "cancel leaves the joint at its original angle");
+}
+
+#[test]
+fn tool_form_drive_scrub_cancel_restores_the_original_expression() {
+    use crate::{module_host::Describe, ui_intent::ModuleId};
+    let mut h = crate::scenario::Harness::new();
+    *h.app = two_boxes();
+    h.app.home.open = false;
+    let (a, b) = (occ(&h.app, "A"), occ(&h.app, "B"));
+    h.app
+        .run(
+            "joint.create",
+            json!({"type":"revolute","a":{"occurrence":a,"face":[10,10,10]},"b":{"occurrence":b,"face":[40,10,0]},
+                "limits":[["-45 deg","45 deg"]]}),
+        )
+        .unwrap();
+    h.app.start("joint.drive");
+    let Some(Dialog { kind: Kind::Assembly(Asm::Drive { values, .. }), .. }) = h.app.dialog.as_mut() else { panic!("drive dialog") };
+    values[0] = "1 rad".to_owned();
+    h.frames(3);
+    let view = h.app.describe_modules(&h.ctx, Describe { module: Some(ModuleId::new("tool").unwrap()), all: false }).unwrap();
+    let panel = &view["modules"][0];
+    let node = panel["root"]["kind"]["group"]["children"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|n| n["id"].as_str().is_some_and(|id| id.ends_with("_slider")))
+        .unwrap();
+    let set = |h: &mut crate::scenario::Harness, phase| {
+        let p = json!({"node":node["id"],"instance":panel["instance"],"act":{"set":{"number":12.34}},"phase":phase});
+        let (tx, rx) = std::sync::mpsc::channel();
+        h.app.post_module_intents(&h.ctx, &p, tx).unwrap();
+        h.frames(3);
+        assert_eq!(rx.try_recv().unwrap()["result"]["results"][0]["outcome"], "handled");
+    };
+    let value = |h: &crate::scenario::Harness| {
+        let Some(Dialog { kind: Kind::Assembly(Asm::Drive { values, .. }), .. }) = h.app.dialog.as_ref() else { panic!("drive dialog") };
+        values[0].clone()
+    };
+    // The source is about 57.3 degrees, outside the slider's admissible edits.
+    assert_eq!(value(&h), "1 rad");
+    set(&mut h, "live");
+    assert_eq!(value(&h), "12.3 deg");
+    set(&mut h, "cancel");
+    assert_eq!(value(&h), "1 rad");
 }
 
 /// Dragging the slider rewrites the value box, which keeps its focus (a drag is not a click) and
@@ -5200,6 +5292,57 @@ fn joint_picking_component_1() -> crate::scenario::Harness {
     h.settle();
     h.app.start("joint.create");
     h
+}
+
+/// #40808: a right-click on a part while the Joint window is open offers to hide or isolate it, and
+/// one beside the parts to show everything again. The window and its picks stay as they are.
+#[test]
+fn a_right_click_hides_a_part_while_the_joint_window_is_open() {
+    use crate::context_menu::{Target, items, run_item};
+    let mut h = joint_picking_component_1();
+    h.step(&json!({ "click": { "world": [40, 10, 10] } })).unwrap();
+    let picks = |h: &crate::scenario::Harness| h.app.dialog.as_ref().unwrap().inputs.iter().map(|i| i.items.clone()).collect::<Vec<_>>();
+    let picked = picks(&h);
+    assert_eq!(picked.iter().map(Vec::len).sum::<usize>(), 1, "{picked:?}");
+    let right_click = |h: &mut crate::scenario::Harness, at: [f64; 3]| {
+        h.step(&json!({ "click": { "world": at }, "button": "right" })).unwrap();
+        assert!(h.app.viewport.context_menu.is_some(), "a menu at {at:?}");
+        let Target::JointPart { body } = h.app.menu.target.clone() else { panic!("{:?}", h.app.menu.target) };
+        (body, items(&h.app, &h.app.menu.target))
+    };
+    let run = |h: &mut crate::scenario::Harness, menu: &[crate::ui_kit::Item], label: &str| {
+        let item = menu.iter().find(|i| i.label == label && i.enabled).unwrap_or_else(|| panic!("no {label} in {menu:?}")).clone();
+        crate::context_menu::close(&mut h.app);
+        run_item(&mut h.app, &item, egui::pos2(0.0, 0.0));
+        h.settle();
+    };
+    let hidden = |h: &crate::scenario::Harness| h.app.session.visibility.hidden_bodies.len();
+
+    let (body, menu) = right_click(&mut h, [10.0, 10.0, 10.0]);
+    assert_eq!(menu.iter().map(|i| i.label.as_str()).collect::<Vec<_>>(), ["Show/Hide", "Isolate"]);
+    run(&mut h, &menu, "Show/Hide");
+    assert!(h.app.session.visibility.hidden_bodies.contains(&body.expect("the part under the pointer")));
+    assert_eq!(picks(&h), picked, "the window keeps its picks");
+
+    // Where the hidden part was there is nothing now.
+    let (body, menu) = right_click(&mut h, [10.0, 10.0, 10.0]);
+    assert_eq!(body, None);
+    run(&mut h, &menu, "Show All");
+    assert_eq!(hidden(&h), 0);
+
+    let (_, menu) = right_click(&mut h, [40.0, 10.0, 10.0]);
+    run(&mut h, &menu, "Isolate");
+    let (_, menu) = right_click(&mut h, [40.0, 10.0, 10.0]);
+    run(&mut h, &menu, "Exit Isolation");
+    let (body, _) = right_click(&mut h, [10.0, 10.0, 10.0]);
+    assert!(body.is_some(), "the other part is back");
+    crate::context_menu::close(&mut h.app);
+    assert_eq!(picks(&h), picked);
+
+    // With Right-click confirms on, the right-click goes to the window as before.
+    h.app.preferences.right_click_confirms = true;
+    h.step(&json!({ "click": { "world": [10, 10, 10] }, "button": "right" })).unwrap();
+    assert!(h.app.viewport.context_menu.is_none());
 }
 
 /// Hovering an edge in a joint input wakes the points of the face beside it (#11227, #11476): the
@@ -6793,6 +6936,8 @@ fn interference_window_copies_its_results() {
 /// Ruled and Morph also keep a direction, which is stored in the component's frame. So did the stored points the form shows no pick for: a Blend's seam and
 /// align points, a Patch's point off the faces and an Extend's up-to point off its target.
 /// Surface Loft and Boundary Surface on edges were refused, or went to another edge (#40102).
+/// Surface Extrude to a point, Rib, Web and the planes along a path, tangent and in the middle did
+/// it too (#40140).
 #[test]
 fn edit_surface_picks_in_a_moved_component_keep_their_saved_points() {
     fn sketch(h: &mut crate::scenario::Harness, name: &str, plane: Value, p0: [i32; 2], p1: [i32; 2]) {
@@ -6826,7 +6971,72 @@ fn edit_surface_picks_in_a_moved_component_keep_their_saved_points() {
         p[key] = points;
         h.app.run("surface.blend", p).unwrap()["feature"].as_u64().unwrap()
     }
+    fn rib(h: &mut crate::scenario::Harness, command: &'static str) -> u64 {
+        h.app.run("sketch.create", json!({"plane": {"origin": [0, 20, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "R"})).unwrap();
+        h.app.run("sketch.line", json!({"points": [[0, 30], [60, 30]], "ids": ["a"]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.app.run(command, json!({"sketch": "R", "curves": ["a"], "thickness": 3, "draft": "2 deg", "pull": [0, 0, 1]})).unwrap()["feature"]
+            .as_u64()
+            .unwrap()
+    }
     let cases: Vec<(&str, Make)> = vec![
+        (
+            "surface.extrude to a point in the air",
+            Box::new(|h| {
+                sketch(h, "S", json!("XY"), [0, 0], [40, 40]);
+                h.app.run("surface.extrude", json!({"sketch": "S", "profiles": [0], "to": [20, 15, 30]})).unwrap()["feature"].as_u64().unwrap()
+            }),
+        ),
+        (
+            "surface.extrude to a face",
+            Box::new(move |h| {
+                block(h);
+                sketch(h, "S", json!("XY"), [5, 5], [15, 15]);
+                h.app.run("surface.extrude", json!({"sketch": "S", "profiles": [0], "to": [30, 20, 20]})).unwrap()["feature"].as_u64().unwrap()
+            }),
+        ),
+        (
+            "solid.rib",
+            Box::new(move |h| {
+                block(h);
+                rib(h, "solid.rib")
+            }),
+        ),
+        (
+            "solid.web",
+            Box::new(move |h| {
+                block(h);
+                rib(h, "solid.web")
+            }),
+        ),
+        (
+            "construct.plane.tangent",
+            Box::new(move |h| {
+                h.app.run("solid.cylinder", json!({"base": [10, 10, 0], "diameter": 20, "height": 20, "body_name": "Cyl"})).unwrap();
+                run("construct.plane.tangent", json!({"face": {"face": [20, 10, 10]}, "at": [20, 10, 10]}))(h)
+            }),
+        ),
+        (
+            "construct.plane.midplane",
+            Box::new(move |h| {
+                block(h);
+                run("construct.plane.midplane", json!({"a": {"face": [0, 20, 10]}, "b": {"face": [60, 20, 10]}}))(h)
+            }),
+        ),
+        (
+            "construct.plane.along_path",
+            Box::new(move |h| {
+                block(h);
+                run("construct.plane.along_path", json!({"path": {"edge": [30, 40, 20]}, "t": 0.25}))(h)
+            }),
+        ),
+        (
+            "construct.point.along_path",
+            Box::new(move |h| {
+                block(h);
+                run("construct.point.along_path", json!({"path": {"edge": [30, 40, 20]}, "t": 0.25}))(h)
+            }),
+        ),
         ("surface.blend seam", Box::new(|h| blend(h, "seam", json!([[40, 10, 0], [50, 10, 0]])))),
         ("surface.blend align", Box::new(|h| blend(h, "align", json!([[45, 20, 0], [45, 20, 0]])))),
         (
@@ -7093,8 +7303,36 @@ fn edit_surface_picks_in_a_moved_component_keep_their_saved_points() {
     assert!(failed.is_empty(), "after an unchanged OK:\n{}", failed.join("\n"));
 }
 
+/// Edit Feature of a Surface Extrude to a point in a moved part doesn't take the face of another
+/// part that lies where the point would be without the move.
+#[test]
+fn edit_surface_extrude_in_a_moved_part_leaves_another_parts_face_alone() {
+    let mut h = crate::scenario::Harness::new();
+    // Its top holds [20, 15, 30], the point as the moved part saves it.
+    h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 5, "corner": [0, 0, 25], "body_name": "Other"})).unwrap();
+    h.app.run("component.create", json!({"name": "Part", "grounded": false})).unwrap();
+    h.app.run("occurrence.move", json!({"occurrence": "Part:1", "translate": [100, 15, 5]})).unwrap();
+    h.app.run("component.activate", json!({"component": "Part"})).unwrap();
+    h.app.run("sketch.create", json!({"plane": "XY", "name": "S"})).unwrap();
+    h.app.run("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 40]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    let made = h.app.run("surface.extrude", json!({"sketch": "S", "profiles": [0], "to": [120, 30, 35]})).unwrap();
+    let id = made["feature"].as_u64().unwrap();
+    let to = |app: &SolveApp| match &app.session.doc.feature(id).unwrap().kind {
+        solidcraft_engine::doc::FeatureKind::SurfaceExtrude { extent, .. } => extent.to.unwrap().0,
+        other => panic!("{other:?}"),
+    };
+    let saved = Vec3::new(20.0, 15.0, 30.0);
+    assert!((to(&h.app) - saved).len() < 1e-9, "{:?}", to(&h.app));
+    h.app.edit_feature(id);
+    let d = h.app.dialog.take().unwrap();
+    crate::dialogs::run_dialog(&mut h.app, &d).unwrap();
+    assert!((to(&h.app) - saved).len() < 1e-6, "after an unchanged OK: {:?}", to(&h.app));
+}
+
 /// Edit Feature of a surface change made with the root active on a sheet of a moved part: OK on an
-/// unchanged form keeps the saved points, which the command takes where the sheet is shown.
+/// unchanged form keeps the saved points, which the command takes where the sheet is shown; the
+/// places of a Thicken's varying thickness among them.
 #[test]
 fn edit_surface_change_made_from_the_root_on_a_moved_part_keeps_its_points() {
     let cases = [
@@ -7112,6 +7350,8 @@ fn edit_surface_change_made_from_the_root_on_a_moved_part_keeps_its_points() {
             "surface.chamfer",
             json!({"a": {"body": "Post", "point": [113, 5, 5]}, "b": {"body": "Sheet", "point": [118, 5, 0]}, "distance": 1, "trim": "first"}),
         ),
+        // Its window shows the size at the first place alone.
+        ("surface.thicken", json!({"bodies": ["Next"], "thickness": {"sizes": [{"at": [130, 0, 0], "size": 1}, {"at": [150, 0, 0], "size": 3}]}})),
     ];
     for (command, params) in cases {
         let mut h = crate::scenario::Harness::new();

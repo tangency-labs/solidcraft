@@ -441,6 +441,7 @@ fn path_ext(text: &str) -> &'static str {
         "stp" => "stp",
         "stpz" => "stpz",
         "stepz" => "stepz",
+        "stpx" => "stpx",
         // `.gz` alone may end a folder's name, and the path would seem to stop there. Only a
         // packed STEP file is a file for sure.
         "gz" => match name.get(..dot).and_then(|stem| stem.rsplit_once('.')) {
@@ -582,6 +583,12 @@ mod tests {
     fn a_packed_step_file_ends_the_path_it_is_in() {
         let report = json!({"kind": "unclean_exit", "message": "could not read D:\\Secret Project\\part.STEP.gz again"});
         assert_eq!(for_draft(&report).message, "could not read <path #1 .step.gz> again");
+    }
+
+    #[test]
+    fn a_step_xml_file_ends_the_path_it_is_in() {
+        let report = json!({"kind": "unclean_exit", "message": "could not read D:\\Secret Project\\rig.stpx again"});
+        assert_eq!(for_draft(&report).message, "could not read <path #1 .stpx> again");
     }
 
     #[test]

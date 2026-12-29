@@ -85,7 +85,20 @@ pub fn convex_polyhedron(hs: &[HalfSpace]) -> Result<Body> {
 /// by face in the body's face order: a half-space that bounds no face of it has none.
 pub(crate) fn convex_polyhedron_sides(hs: &[HalfSpace]) -> Result<(Body, Vec<usize>)> {
     let (verts, faces) = combinatorics(hs)?;
-    let body = crate::smlib_sweeps::body_from_record(&polyhedron_record(hs, &verts, &faces)?, "polyhedron")?;
+    polyhedron_body(hs, &verts, faces)
+}
+
+/// [`convex_polyhedron_sides`] of half-spaces given about `origin` (`n · (x − origin) <= d`), so that a
+/// polyhedron far from the world's origin is told by its own size.
+pub(crate) fn convex_polyhedron_sides_about(origin: Vec3, hs: &[HalfSpace]) -> Result<(Body, Vec<usize>)> {
+    let (verts, faces) = combinatorics(hs)?;
+    let verts: Vec<Vec3> = verts.into_iter().map(|v| origin + v).collect();
+    polyhedron_body(hs, &verts, faces)
+}
+
+/// The body of the polyhedron [`combinatorics`] found, and the half-space each of its faces lies on.
+fn polyhedron_body(hs: &[HalfSpace], verts: &[Vec3], faces: Vec<(usize, Vec<usize>)>) -> Result<(Body, Vec<usize>)> {
+    let body = crate::smlib_sweeps::body_from_record(&polyhedron_record(hs, verts, &faces)?, "polyhedron")?;
     if body.record().faces.len() != faces.len() {
         return Err(KernelError::Failed("polyhedron: the solid made has other faces than its planes".into()));
     }
@@ -145,7 +158,7 @@ fn polyhedron_record(hs: &[HalfSpace], verts: &[Vec3], faces: &[(usize, Vec<usiz
                 }
             }
             // The line in the plane's parameters, on the edge's interval in its direction.
-            edges.push(OrientedEdge { edge: e, forward, pcurve: Curve2::Spline { knots: vec![0.0, 0.0, 1.0, 1.0], points: vec![ps, pt] } });
+            edges.push(OrientedEdge { edge: e, forward, pcurve: Curve2::Spline { knots: vec![0.0, 0.0, 1.0, 1.0], points: vec![ps, pt] }.into() });
         }
         let w = |x: Vec3| [x.x, x.y, x.z];
         out.push(rec::Face {

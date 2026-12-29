@@ -565,6 +565,40 @@ fn a_design_saved_before_finds_split_pieces_by_their_former_names() {
     assert_eq!(at(&top, [20., 15., 22.]), Some(disc));
 }
 
+/// The same on a sheet with a flange on a flange, whose faces are named after the first flange's far
+/// rim (`F4:bottom:F3:far:F2:side:l1`): a converted sheet's rims had such names up to 0.51.2, and
+/// what keeps those (#42684) leaves these alone. Two faces are split, one after the other, and the
+/// piece inside each loop answers to its face's bare name.
+#[test]
+fn split_pieces_of_a_flange_on_a_flange_keep_their_former_names() {
+    let mut s = crate::session();
+    run(&mut s, "sheet.manage_rules", json!({"name": "T", "thickness": "2 mm", "bend_radius": "2 mm", "k_factor": 0.44, "active": true}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Plate"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [100, 60]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.flange", json!({"type": "base", "sketch": "Plate", "profiles": [0]}));
+    run(&mut s, "sheet.flange", json!({"edges": [[50, 0, 2]], "height": 40}));
+    run(&mut s, "sheet.flange", json!({"edges": [[50, 0, 40]], "height": 30}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Ring"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [50, -15], "radius": 5}));
+    run(&mut s, "sketch.finish", json!({}));
+    let faces = [40., 38.].map(|z| face_at(&s, "Body1", [50., -15., z]).1);
+    assert!(faces.iter().all(|name| name.contains(":far:")), "{faces:?}");
+    for z in [40, 38] {
+        run(&mut s, "solid.split_face", json!({"faces": [[20, -15, z]], "body": "Body1", "sketch": "Ring", "loops": true}));
+    }
+    let st = s.model.state();
+    for (z, name) in [40., 38.].into_iter().zip(&faces) {
+        let (disc, now) = face_at(&s, "Body1", [50., -15., z]);
+        assert!(now.starts_with(name.as_str()) && now.ends_with(":split:in]"), "{now}");
+        let found = solidcraft_doc::naming::locate_face(&st, name, solidcraft_kernel::api::record::Vec3::new(50., -15., z));
+        assert_eq!(found.map(|hit| hit.face), Some(disc), "{name}");
+        // The name finds the disc by itself, not by the point beside it.
+        let found = solidcraft_doc::naming::locate_face(&st, name, solidcraft_kernel::api::record::Vec3::new(20., -15., z));
+        assert_eq!(found.map(|hit| hit.face), Some(disc), "{name}, picked on the ring");
+    }
+}
+
 /// A design the 0.49.1 release saved (its document as that build wrote it): a cylinder's side,
 /// slotted by two boxes, split by a tilted plane; the two upper pieces split again by a vertical
 /// plane; then one piece of each of those split by a diagonal one. The last two Split Faces hold
