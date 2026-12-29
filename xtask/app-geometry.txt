@@ -1578,11 +1578,6 @@ crates/kernel-solidcore/src/prism_measure.rs:revolved_line normalized=1
 crates/kernel-solidcore/src/prism_measure.rs:separated_material cross=3,dot=1
 crates/kernel-solidcore/src/prism_measure.rs:wall_error components=11,cross=5,dot=5,normalized=3
 crates/kernel-solidcore/src/prism_measure.rs:wall_supports_cap components=5,cross=2,dot=7
-crates/kernel-solidcore/src/provenance.rs:closest_on_tri dot=6
-crates/kernel-solidcore/src/provenance.rs:extrude_origins dot=4
-crates/kernel-solidcore/src/provenance.rs:face_tris cross=1,normalized=1,triangles=1
-crates/kernel-solidcore/src/provenance.rs:on_face dot=1
-crates/kernel-solidcore/src/provenance.rs:revolve_origins cross=1,dot=5,normalized=2
 crates/kernel-solidcore/src/repair.rs:choose_sweep_axis components=6
 crates/kernel-solidcore/src/repair.rs:hole dot=1
 crates/kernel-solidcore/src/repair.rs:pair_up_linear components=6

@@ -992,7 +992,7 @@ pub(super) fn eval(
             st.bodies.push(ModelBody::new(name, made, f.id));
             Ok(())
         }
-        FeatureKind::SurfaceMatch { body, faces, target, edges, order } => {
+        FeatureKind::SurfaceMatch { body, faces, target, edges, order, turned_side } => {
             let i = st.bodies.iter().position(|b| &b.name == body).ok_or_else(|| DocError::Unknown(format!("body `{body}`")))?;
             let Some(mb) = st.bodies.get(i).cloned() else { return Err(DocError::Invalid("body".into())) };
             let tb = st.body(target).ok_or_else(|| DocError::Unknown(format!("body `{target}`")))?.body.clone();
@@ -1008,7 +1008,7 @@ pub(super) fn eval(
             };
             // A trim at the kept side the match could not keep is named in the warning: the face
             // is rebuilt without it, as before such trims were carried (#34302).
-            let (made, trims) = kernel::match_surface(&mb.body, &picked, &tb, &crate::plain(edges), *order)?;
+            let (made, trims) = kernel::match_surface(&mb.body, &picked, &tb, &crate::plain(edges), *order, *turned_side)?;
             if let Some(trims) = trims {
                 append_warning(warning, trims);
             }

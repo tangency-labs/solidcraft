@@ -1011,6 +1011,11 @@ impl Document {
                 .collect();
         }
         if indices.is_empty() {
+            // A rim of a converted sheet, or a face made on one, by the name builds up to 0.51.2
+            // gave it (#42684).
+            indices = (0..names.faces.len()).filter(|&i| crate::history_names::old_rim_name(&names, i).is_some_and(piece_of)).collect();
+        }
+        if indices.is_empty() {
             let pieces: Vec<usize> = (0..names.faces.len())
                 .filter(|&i| crate::history_names::matches(&names, i, name) == Some(crate::history_names::Match::Piece))
                 .collect();

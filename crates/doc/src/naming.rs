@@ -491,6 +491,20 @@ fn numbered_body(b: &ModelBody) -> &ModelBody {
     at
 }
 
+/// The names of `b`'s faces as builds before #38347 gave them: by their numbers where the body is
+/// past [`MAX_DEPTH`], else as today. A body kept from an earlier evaluation or in a saved model
+/// may not know that any more (a moved copy has neither its source nor a depth of its own): there
+/// each face says it itself, by the number it answers to ([`numbered_too`]).
+pub(crate) fn names_with_numbers(b: &ModelBody) -> Arc<Vec<String>> {
+    let body = numbered_body(b);
+    if !body.names.is_saved() && body.names.depth().is_some_and(|depth| depth >= MAX_DEPTH) {
+        return Arc::new((0..face_count(body)).map(|k| by_number(&body.name, k)).collect());
+    }
+    let names = names(b);
+    let number = |face: usize| names.info.get(face).and_then(|info| info.synonyms.iter().find(|name| is_number(name)));
+    Arc::new(names.faces.iter().enumerate().map(|(face, name)| number(face).unwrap_or(name).clone()).collect())
+}
+
 /// Whether `name` is the number of a face of `b` (see [`by_number`]).
 pub(crate) fn is_own_number(b: &ModelBody, name: &str) -> bool {
     let number = name.strip_prefix(numbered_body(b).name.as_str()).and_then(|rest| rest.strip_prefix(":face:"));
@@ -2234,24 +2248,31 @@ fn roomiest(m: &Mesh, only: Option<usize>) -> Vec<Option<(f64, Vec3)>> {
     best
 }
 
-/// The spot of face `index` of `b` from its roomiest triangle: the triangle's incentre, so a point
-/// that lies on the face however it is shaped (the centroid of a plate with a hole is in the hole,
-/// that of a half cylinder inside the cylinder) and well away from its edges, so a pick there finds
-/// this face. On a face of an analytic surface the point is moved onto the surface itself (a facet
-/// of a curved face lies inside it by its sag), as far as that stays well inside the triangle.
+/// Keep the established roomiest-triangle point where a face has display triangles: saved
+/// picks and named-face lookup use it, including on long, narrow swept faces. Move it onto an
+/// analytic surface only while it stays well inside that triangle. A B-rep face without a
+/// usable triangle still exists and gets the kernel's trim-aware interior point instead.
 fn spot(b: &ModelBody, index: usize, roomiest: Option<(f64, Vec3)>) -> Option<FaceSpot> {
-    let (radius, centre) = roomiest?;
     let surface = solidcraft_kernel::face_surface(&b.body, index);
-    let point = surface.and_then(|s| s.nearest(centre)).filter(|q| q.dist(centre) <= radius * 0.5).unwrap_or(centre);
-    Some(FaceSpot { point, surface })
+    if let Some((radius, centre)) = roomiest {
+        let point = surface.and_then(|s| s.nearest(centre)).filter(|q| q.dist(centre) <= radius * 0.5).unwrap_or(centre);
+        return Some(FaceSpot { point, surface });
+    }
+    if !b.body.is_mesh() {
+        let point = b.body.point_inside_face(index).ok().filter(|p| p.is_finite())?;
+        return Some(FaceSpot { point, surface });
+    }
+    None
 }
 
-/// [`face_spot`] of every face of a body (`None`: the face has no triangles), in one pass.
+/// [`face_spot`] of every face of a body, in canonical order.
 pub fn face_spots(b: &ModelBody) -> Vec<Option<FaceSpot>> {
-    roomiest(&b.mesh(), None).into_iter().enumerate().map(|(i, best)| spot(b, i, best)).collect()
+    let best = roomiest(&b.mesh(), None);
+    let count = if b.body.is_mesh() { best.len() } else { b.body.face_count() };
+    (0..count).map(|i| spot(b, i, best.get(i).copied().flatten())).collect()
 }
 
-/// Where face `index` of `b` is (`None`: it has no triangles).
+/// Where face `index` of `b` is (`None`: no usable triangle or kernel interior point).
 pub fn face_spot(b: &ModelBody, index: usize) -> Option<FaceSpot> {
     spot(b, index, roomiest(&b.mesh(), Some(index)).get(index).copied().flatten())
 }
@@ -2311,7 +2332,7 @@ pub fn named_face_picks<'a>(st: &ModelState, body: Option<&str>, requested: &[&'
 pub fn named_face_point(st: &ModelState, body: Option<&str>, name: &str) -> Result<Vec3, String> {
     let hit = locate_one(st, body, name)?;
     let b = st.bodies.get(hit.body).ok_or_else(|| format!("no face is named `{name}`"))?;
-    // The spot starts on a display triangle. Project it onto the known face before exact
+    // A spot with display triangles starts on one. Project it onto the known face before exact
     // face-name capture; a non-analytic curved face has no analytic projection in `spot`.
     // When the exact projection finds nothing, the spot itself is returned, as it always was.
     let spot = face_spot(b, hit.face).ok_or_else(|| format!("face `{name}` has no surface to pick"))?;
