@@ -104,6 +104,58 @@ fn a_blend_beside_a_leaning_pocket_on_a_long_part_is_right_or_refused() {
     }
 }
 
+/// #41439, beside a low boss with a bore through it that leans: the bore opens in the boss's top and not in
+/// the floor, and what the chamfer adds over the boss is kept open straight over the bore as it runs
+/// under the floor. A chamfer on a part 1000 long was refused, since the floor's sheet could not be
+/// thickened. Where that sheet can be, it comes out too heavy: on a part 300 long that `main` at
+/// 9881753cccc builds, by 0.0169 mm³ where the bore leans by 0.1 degree, and by 0.1704 where it leans by 1.
+///
+/// By hand: the two boxes and the boss, less the pocket and the bore, and the chamfer's section times
+/// the length, less what of it stands over the pocket, in the boss, and over its bore along the bore's own
+/// axis, integrated apart from the kernel. The part with the chamfer made before the boss holds that.
+#[test]
+fn a_chamfer_beside_a_low_boss_with_a_leaning_bore_on_a_long_part_is_right_or_refused() {
+    for (lean, want) in [(0.0_f64, 430_095.083_022_f64), (0.1, 430_095.082_769), (0.5, 430_095.081_449), (1.0, 430_095.079_073)] {
+        let (sin, cos) = lean.to_radians().det_sin_cos();
+        let chamfer = [("solid.chamfer", json!({"edges": [[3, -10, 10]], "distance": 4.5}))];
+        let beside = [
+            ("solid.box", json!({"corner": [30.6449, -15, 7.5558], "length": 3, "width": 2, "height": 40, "operation": "cut"})),
+            ("sketch.create", json!({"plane": {"origin": [0, 0, 10], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "P"})),
+            ("sketch.circle.center", json!({"center": [100, -12], "radius": 1})),
+            ("sketch.finish", json!({})),
+            ("solid.extrude", json!({"sketch": "P", "distance": 3, "operation": "join", "targets": ["S"]})),
+            // the bore's axis meets the floor's plane in the boss's middle
+            (
+                "sketch.create",
+                json!({"plane": {"origin": [100.0, -12.0 - 9.0 * sin, 10.0 - 9.0 * cos], "x_dir": [1, 0, 0], "y_dir": [0, cos, -sin]}, "name": "B"}),
+            ),
+            ("sketch.circle.center", json!({"center": [0, 0], "radius": 0.6})),
+            ("sketch.finish", json!({})),
+            ("solid.extrude", json!({"sketch": "B", "distance": 14, "operation": "cut", "targets": ["S"]})),
+        ];
+        let part = |steps: &[&[(&str, serde_json::Value)]]| {
+            let mut s = Session::default();
+            run(&mut s, "solid.box", json!({"corner": [0, -30, 0], "length": 1000, "width": 30, "height": 10, "operation": "new", "body_name": "S"}));
+            run(&mut s, "solid.box", json!({"corner": [0, -10, 10], "length": 1000, "width": 10, "height": 12, "operation": "join"}));
+            for (id, params) in steps.iter().copied().flatten() {
+                if let Err(e) = s.execute(id, params) {
+                    assert_eq!(*id, "solid.chamfer", "{lean} degrees: {e}");
+                    return None;
+                }
+            }
+            Some(volume(&mut s))
+        };
+        let first = part(&[&chamfer, &beside]).expect("the chamfer alone builds");
+        assert!((first - want).abs() < 1e-5, "chamfer first, {lean} degrees: {first} against {want}");
+        let last = part(&[&beside, &chamfer]);
+        // (beside a bore that runs straight up it builds)
+        assert!(last.is_some() || lean > 0.0, "refused beside a straight bore");
+        if let Some(got) = last {
+            assert!((got - want).abs() < 1e-5, "{lean} degrees: {got} against {want}");
+        }
+    }
+}
+
 /// The same fault in Thicken itself: a small patch made into a long bar, and a plate with a narrow slit in
 /// it thickened by 2 mm, were refused as not a closed solid (#41439).
 #[test]

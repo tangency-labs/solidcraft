@@ -1123,10 +1123,11 @@ pub fn raised(k: &Kernel, b: &mut Brep, c: &CarriedFace, picked: EdgeId) -> Resu
     };
     // A hole at an angle to the face, in a foot or beside it, moves aside on its way down. The
     // opening straight over it is not the hole's, so nothing here is taken as standing on the face.
-    let still = |a: &Loop2, b: &Loop2, depth: f64| {
+    let aside = |a: &Loop2, b: &Loop2| {
         let (a, b) = (middle(a), middle(b));
-        crate::math::det::hypot(a.x - b.x, a.y - b.y) <= BORE_ASIDE * depth
+        crate::math::det::hypot(a.x - b.x, a.y - b.y)
     };
+    let still = |a: &Loop2, b: &Loop2, depth: f64| aside(a, b) <= BORE_ASIDE * depth;
     let square = |hole: &Loop2| half.iter().any(|o| still(hole, o, depth));
     if !feet.is_empty() && !deep.iter().all(square) {
         return Ok(Raised {
@@ -1231,6 +1232,8 @@ pub fn raised(k: &Kernel, b: &mut Brep, c: &CarriedFace, picked: EdgeId) -> Resu
     }
     for hole in deep {
         if in_a_foot(&hole) {
+            // (one that leans less than `square` tells, but more than the sections are off)
+            out.not_straight |= !half.iter().any(|o| aside(&hole, o) <= 2.0 * tol);
             out.bores.push(Region2 {
                 outer: hole.reversed(),
                 holes: Vec::new(),
