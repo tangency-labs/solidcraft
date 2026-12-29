@@ -1281,6 +1281,17 @@ fn json_out(args: &[String]) -> Result<Option<&str>, String> {
     }
 }
 
+/// Refuse `file`, the value of an option that writes a report, a script or a picture, when it is
+/// named as a design, drawing or drawing template: writing there would replace the user's work,
+/// often the very file the command reads.
+pub(crate) fn not_a_design(option: &str, file: &str) -> Result<(), String> {
+    let ext = std::path::Path::new(file).extension().and_then(|e| e.to_str()).unwrap_or_default();
+    if ["sc", "solidcraft", "scdwg", "scdwgt"].iter().any(|design| ext.eq_ignore_ascii_case(design)) {
+        return Err(format!("{option} {file}: a .{ext} file is a SolidCraft design or drawing, which this would replace; give another name"));
+    }
+    Ok(())
+}
+
 /// `v` as indented JSON with a final newline: on stdout, or in `file`. The file is plain UTF-8
 /// with no byte-order mark, whatever the platform's shell does to redirected output (Windows
 /// PowerShell's `>` writes UTF-16, or UTF-8 with a BOM), so strict JSON readers take it.
@@ -1355,6 +1366,9 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
         ],
         true,
     )?;
+    if let Some(file) = json_out {
+        not_a_design("--json-out", file)?;
+    }
     let validation = validation_flag("run", args)?;
     let input = InputOptions { check, validation, fail_on_import_warnings: args.iter().any(|a| a == "--fail-on-import-warnings") };
     let quality = export_quality("run", args)?;
@@ -2086,6 +2100,9 @@ fn cmd_eval(args: &[String]) -> Result<(), String> {
         &["--profile", "--allow-errors", "--fail-on-import-warnings", "--fail-on-missing-fonts", "--quiet"],
         true,
     )?;
+    if let Some(file) = json_out {
+        not_a_design("--json-out", file)?;
+    }
     let validation = validation_flag("eval", args)?;
     let path = one_positional("eval", "one script or design", SCRIPT_ON_A_DESIGN, args)?;
     let overrides = param_overrides("eval", args)?;
@@ -2164,8 +2181,11 @@ fn cmd_recipe(args: &[String]) -> Result<(), String> {
 fn cmd_script(args: &[String]) -> Result<(), String> {
     known_args("script", args, &["--out"], &[], true)?;
     let path = one_positional("script", "one design or script", "", args)?.ok_or_else(usage)?;
-    let s = &mut load(path)?;
     let out = flag(args, "--out");
+    if let Some(out) = out {
+        not_a_design("--out", out)?;
+    }
+    let s = &mut load(path)?;
     let r = s.execute("timeline.export_script", &json!({"path": out})).map_err(|e| e.to_string())?;
     for what in r["omitted"].as_array().into_iter().flatten().filter_map(Value::as_str) {
         solidcraft_engine::note!("note: the script leaves out {what}");
@@ -2190,6 +2210,7 @@ fn cmd_export_snapshot(args: &[String]) -> Result<(), String> {
     )?;
     let path = one_positional("export-snapshot", "one design", "", args)?.ok_or_else(|| command_usage("export-snapshot", &[]))?;
     let out = flag(args, "--out").ok_or("export-snapshot: --out FILE is required")?;
+    not_a_design("--out", out)?;
     let bytes = solidcraft_engine::io::vfs::read(path, solidcraft_engine::io::limits::max_design_bytes())
         .map_err(|e| format!("{path}: {}", solidcraft_engine::io::limits::explain(solidcraft_engine::io::limits::Kind::Design, e)))?;
     let design = solidcraft_exchange::open(&bytes).map_err(|e| format!("{path}: {e}"))?;
@@ -2477,6 +2498,7 @@ const ICON_MAX_SIZE: usize = 2048;
 fn cmd_icon(args: &[String]) -> Result<(), String> {
     known_args("icon", args, &["--out", "--size"], &[], false)?;
     let out = flag(args, "--out").ok_or("icon needs --out FILE.png or FILE.ico")?;
+    not_a_design("--out", out)?;
     let size: usize = match flag(args, "--size") {
         Some(raw) => raw
             .parse::<usize>()

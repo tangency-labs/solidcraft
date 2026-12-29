@@ -306,6 +306,29 @@ fn snapshot_refuses_an_out_name_that_is_not_a_png() {
     assert_eq!(reply["bytes"], bytes.len());
 }
 
+#[test]
+fn a_report_is_never_written_over_a_design() {
+    let dir = Scratch::new("report-over-design");
+    let design = parametric_design(&dir);
+    let saved = std::fs::read(&design).unwrap();
+    let d = design.to_str().unwrap();
+    for args in [
+        vec!["script", d, "--out", d],
+        vec!["eval", d, "--json-out", d],
+        vec!["run", "--in", d, "--json-out", d],
+        vec!["check", d, "--json-out", d],
+        vec!["export-snapshot", d, "--out", d],
+        vec!["icon", "--out", d],
+        vec!["run", "--in", d, "--profile-out", d],
+    ] {
+        let output = cli().args(&args).output().unwrap();
+        assert!(!output.status.success(), "{args:?}");
+        let message = String::from_utf8_lossy(&output.stderr);
+        assert!(message.contains("which this would replace"), "{args:?}: {message}");
+        assert_eq!(std::fs::read(&design).unwrap(), saved, "{args:?} changed the design");
+    }
+}
+
 /// A picture that cannot be written in full (a full disk) leaves the file that was there whole:
 /// it is written beside it and moved into place, as every export is, not truncated first. The
 /// size limit of `ulimit -f` stands in for the full disk; the signal it raises is ignored so the
