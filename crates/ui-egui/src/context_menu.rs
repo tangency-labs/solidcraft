@@ -26,6 +26,8 @@ use solidcraft_engine::{
 };
 
 use crate::SolveApp;
+
+mod submenus;
 pub use crate::context_menu_selection::delete;
 
 /// What a menu is about.
@@ -835,7 +837,24 @@ pub fn radial_items(app: &SolveApp) -> Vec<Item> {
     app.preferences.radial_tools.tools(app.session.active_sketch.is_some()).iter().filter_map(|id| crate::radial_context::item(app, id)).collect()
 }
 
-/// The list of a menu (under the ring for the viewport).
+/// The rows of a menu as it is shown (under the ring for the viewport): [`items`], with the less
+/// common rows of a face, an edge or a body in submenus.
+pub(crate) fn shown(app: &SolveApp, target: &Target) -> Vec<Item> {
+    let rows = items(app, target);
+    let solid = match target {
+        Target::Body { .. } => true,
+        Target::Viewport => {
+            !crate::drawing_workspace::active(app)
+                && app.session.active_sketch.is_none()
+                && (app.session.all_bodies_selected()
+                    || app.session.selection.iter().any(|s| matches!(s, Sel::Face { .. } | Sel::Edge { .. } | Sel::Body { .. })))
+        }
+        _ => false,
+    };
+    if solid { submenus::arrange(rows) } else { rows }
+}
+
+/// Every row a menu offers, in one list; [`shown`] puts some of them in submenus.
 pub fn items(app: &SolveApp, target: &Target) -> Vec<Item> {
     let mut v = match target {
         Target::Viewport => viewport_items(app),
@@ -4500,7 +4519,7 @@ pub fn describe(app: &SolveApp) -> Value {
     };
     let mut radial = if radial_active(app) { radial_items(app) } else { Vec::new() };
     show_current_keys(app, &mut radial);
-    let mut rows = items(app, &app.menu.target);
+    let mut rows = shown(app, &app.menu.target);
     show_current_keys(app, &mut rows);
     /// A row with its `placeholder` flag, and a flyout's rows likewise.
     fn describe_items(items: Vec<Item>) -> Vec<Value> {
@@ -4607,7 +4626,7 @@ fn extract_refusal(app: &SolveApp, id: u64) -> Option<String> {
 /// level.
 pub fn entries(app: &SolveApp, target: &Target) -> Vec<Item> {
     let mut all = Vec::new();
-    let mut level = items(app, target);
+    let mut level = shown(app, target);
     while !level.is_empty() {
         let next = level.iter().flat_map(|item| item.children.iter().cloned()).collect();
         all.append(&mut level);
@@ -4699,7 +4718,7 @@ fn show_menu(app: &mut SolveApp, ctx: &egui::Context) {
         app.menu.radial = false;
     }
     let target = app.menu.target.clone();
-    let mut list = items(app, &target);
+    let mut list = shown(app, &target);
     show_current_keys(app, &mut list);
     for item in &mut list {
         item.submenu_action = item.id == "ui.appearance";

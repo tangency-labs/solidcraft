@@ -818,7 +818,7 @@ turned a quarter round where needed, so bodies whose cuts touch never look alike
   Preferences › Interface › **Show viewport section status** is off).
 - While a plane is on show, the view's status shows the section: the first plane on show and
   whether it is hatched. Click it to edit that plane; its × removes every plane.
-- Right-click a planar face and choose **Section View**: the dialog starts on the face's plane,
+- Right-click a planar face and choose **Inspect › Section View**: the dialog starts on the face's plane,
   so dragging the arrow inward cuts into the part. With a section on, the face's plane joins it
   as another plane, cutting the same way: at distance 0 it hides nothing more, so the cut on show
   stays as it is, and dragged in it cuts its own side away as well.
