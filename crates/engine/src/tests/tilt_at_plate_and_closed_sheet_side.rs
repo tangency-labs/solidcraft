@@ -126,21 +126,21 @@ fn wall(s: &Session) -> f64 {
 }
 
 /// Decision 249 (scx PF11450, D196): a closed surface whose record tells its inside thickens to its outside,
-/// also after Reverse Normal: 14^3 - 10^3 with square corners. A step saved before keeps the side its faces look
-/// to, through an edit too: inward after Reverse Normal, 10^3 - 6^3.
+/// 14^3 - 10^3 with square corners, and a step saved before keeps its side, through an edit too. Turning such a
+/// surface over is refused with what to do instead.
 #[test]
 fn a_closed_surface_of_a_solid_thickens_outward_and_a_saved_step_keeps_its_side() {
-    let (outside, inside) = (14f64.powi(3) - 1000.0, 1000.0 - 6f64.powi(3));
-    for (turned, before) in [(false, outside), (true, inside)] {
-        let s = thickened(cube(), "Cube", turned);
-        assert!((wall(&s) - outside).abs() < 1e-6, "new, turned {turned}: {} not {outside}", wall(&s));
-        assert_eq!(step(&s, "Wall")["closed_outside"], json!(true));
-        let mut old = saved_before(&s, "closed_outside", "thicken-closed-sheet-outside");
-        assert!((wall(&old) - before).abs() < 1e-6, "saved, turned {turned}: {} not {before}", wall(&old));
-        run(&mut old, "timeline.edit", json!({"feature": "Wall", "set": {"thickness": "2 mm"}}));
-        assert_eq!(step(&old, "Wall").get("closed_outside"), None);
-        assert!((wall(&old) - before).abs() < 1e-6, "edited, turned {turned}: {} not {before}", wall(&old));
-    }
+    let outside = 14f64.powi(3) - 1000.0;
+    let s = thickened(cube(), "Cube", false);
+    assert!((wall(&s) - outside).abs() < 1e-6, "new: {} not {outside}", wall(&s));
+    assert_eq!(step(&s, "Wall")["closed_outside"], json!(true));
+    let mut old = saved_before(&s, "closed_outside", "thicken-closed-sheet-outside");
+    assert!((wall(&old) - outside).abs() < 1e-6, "saved: {} not {outside}", wall(&old));
+    run(&mut old, "timeline.edit", json!({"feature": "Wall", "set": {"thickness": "2 mm"}}));
+    assert_eq!(step(&old, "Wall").get("closed_outside"), None);
+    assert!((wall(&old) - outside).abs() < 1e-6, "edited: {} not {outside}", wall(&old));
+    let refused = cube().execute("surface.reverse_normal", &json!({"body": "Cube"})).unwrap_err().to_string();
+    assert!(refused.contains("use a negative thickness"), "{refused}");
 }
 
 /// A surface with one shell round both sides of its faces tells no inside (scx PF11954), so a step made on it

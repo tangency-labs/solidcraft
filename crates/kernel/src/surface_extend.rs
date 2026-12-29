@@ -575,6 +575,10 @@ fn refusal(e: scx_local::LocalError, distance: f64) -> KernelError {
         scx_local::LocalError::Refused(scx_local::LocalRefusal::Extend(why)) if too_far(&why) => {
             KernelError::TooLarge(format!("{TOO_LONG} {distance} mm there: {}", too_far_words(&why)).into())
         }
+        // The distance can be one an extension up to a face tried, so it is not said here.
+        scx_local::LocalError::Refused(scx_local::LocalRefusal::Extend(ExtendRefusal::NeverMeets(_))) => {
+            KernelError::Invalid("the surface cannot be extended there: an edge beside the picked one, carried on, never meets the moved edge".into())
+        }
         scx_local::LocalError::Refused(scx_local::LocalRefusal::Extend(why)) => {
             KernelError::Invalid(format!("the surface cannot be extended {distance} mm there: {why}"))
         }
