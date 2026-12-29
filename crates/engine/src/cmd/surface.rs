@@ -7136,31 +7136,42 @@ mod tests {
     /// Five sheets' names and directions round the z axis, each direction exactly of length 1.
     const ROUND_THE_AXIS: [(&str, [f64; 2]); 5] = [("A", [1.0, 0.0]), ("B", [0.0, 1.0]), ("C", [-1.0, 0.0]), ("D", [0.0, -1.0]), ("E", [0.6, 0.8])];
 
-    /// What a Stitch says after its open edges where `count` edges on the z axis, middle
-    /// (0, 0, 10), lie along one two other faces share.
-    fn left_at_the_axis(count: usize) -> String {
-        let (edges, first) = if count == 1 { ("1 edge lies".to_string(), "") } else { (format!("{count} edges each lie"), "the first ") };
-        format!(
-            " {edges} along an edge that two other faces already share, {first}near (0.000, 0.000, 10.000): an edge joins only two faces, so the faces there are not all joined."
-        )
+    /// The edges of the body `name` that three or more faces share: how many faces each, and its middle.
+    fn joined_by_many(s: &Session, name: &str) -> Vec<(usize, [f64; 3])> {
+        let st = s.world_state().unwrap();
+        let b = &st.body(name).unwrap().body;
+        (0..b.edge_count())
+            .map(|e| (b.topology().edge_faces(e).len(), e))
+            .filter(|(faces, _)| *faces > 2)
+            .map(|(faces, e)| (faces, solidcraft_kernel::edge_middle(b, e).unwrap().unwrap().into()))
+            .collect()
     }
 
-    /// #24356: sheets that meet along one line. An edge joins two of them, so a Stitch says how
-    /// many edges it left along one two others share: for 3, 4 and 5 sheets the third alone, the
-    /// second pair, and the second pair and the fifth. The free edges are each sheet's other three
-    /// and the odd sheet's fourth. The first sentence is as it was, a sheet sewn in a later Stitch
-    /// says the same, and a Stitch told to stay open still says nothing.
+    /// One edge of the body `name` joins `faces` faces, with its middle at `middle`; no other joins more
+    /// than two.
+    fn assert_all_joined_at(s: &Session, name: &str, faces: usize, middle: [f64; 3], what: &str) {
+        let found = joined_by_many(s, name);
+        let [(n, at)] = found[..] else { panic!("{what}: {found:?}") };
+        assert_eq!(n, faces, "{what}");
+        assert!(Vec3::from(at).dist(Vec3::from(middle)) < 1e-6, "{what}: {at:?}");
+    }
+
+    /// #24356: sheets that meet along one line are all joined on it: one edge with every sheet's face,
+    /// and each sheet's other three edges free. The first sentence is as it was, a sheet sewn in by a
+    /// later Stitch makes the same, and a Stitch told to stay open says nothing.
+    ///
+    /// Test change (scx D194, PF6623): main joins two sheets to an edge, leaves the others lying on it (10, 12 and
+    /// 16 free edges for 3, 4 and 5 sheets) and says where. Here none is left: 3 free edges a sheet.
     #[test]
     fn stitch_says_where_a_third_face_is_left_at_a_shared_edge() {
-        for (n, open, beside) in [(2, 6, 0), (3, 10, 1), (4, 12, 1), (5, 16, 2)] {
+        for (n, open) in [(2, 6), (3, 9), (4, 12), (5, 15)] {
             let mut s = Session::default();
             let sheets = &ROUND_THE_AXIS[..n];
             for (name, along) in sheets {
                 sheet_from_the_z_axis(&mut s, name, *along, 0.0);
             }
             let names: Vec<&str> = sheets.iter().map(|(name, _)| *name).collect();
-            let more = if beside == 0 { String::new() } else { left_at_the_axis(beside) };
-            let expected = format!("Stitch result `A` remains open (boundary edges: {open}).{more}");
+            let expected = format!("Stitch result `A` remains open (boundary edges: {open}).");
             let reply = run(&mut s, "surface.stitch", json!({"bodies": names}));
             assert_eq!(reply["warning"], expected, "{n} sheets");
             assert!((area(&s, "A") - 800.0 * n as f64).abs() < 1e-6, "{n} sheets: {}", area(&s, "A"));
@@ -7168,6 +7179,10 @@ mod tests {
             let cold = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
             for s in [&s, &cold] {
                 assert_eq!(s.model.result(id).unwrap().warning.as_deref(), Some(expected.as_str()), "{n} sheets");
+                assert_eq!(sewn_shape(s, "A"), (1, n, open), "{n} sheets");
+                if n > 2 {
+                    assert_all_joined_at(s, "A", n, [0.0, 0.0, 10.0], &format!("{n} sheets"));
+                }
             }
             run(&mut s, "edit.undo", json!({}));
             let reply = run(&mut s, "surface.stitch", json!({"bodies": names, "allow_open": true}));
@@ -7179,7 +7194,8 @@ mod tests {
         }
         run(&mut s, "surface.stitch", json!({"bodies": ["A", "B"]}));
         let reply = run(&mut s, "surface.stitch", json!({"bodies": ["A", "C"]}));
-        assert_eq!(reply["warning"], format!("Stitch result `A` remains open (boundary edges: 10).{}", left_at_the_axis(1)));
+        assert_eq!(reply["warning"], "Stitch result `A` remains open (boundary edges: 9).");
+        assert_all_joined_at(&s, "A", 3, [0.0, 0.0, 10.0], "a later Stitch");
     }
 
     /// `stitch-three-sheets-0.69.2.sc`, written by the 0.69.2 release CLI: the three sheets of
@@ -7204,19 +7220,21 @@ mod tests {
         check(&s);
         let cold = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
         check(&cold);
-        assert_eq!(cold.model.result(id).unwrap().warning, Some(format!("{open}{}", left_at_the_axis(1))));
+        assert_eq!(cold.model.result(id).unwrap().warning.as_deref(), Some(open));
     }
 
     /// #24356: a third sheet trimmed to the seam of two, all three stopping 3 short of the z axis.
-    /// It meets them along an edge that already joins two faces. The Trim that stitches makes what
-    /// a Trim and then a Stitch of all of them do, three or four 40 × 20 sheets with 10 and 12
-    /// free edges, and says where the odd ones are left, as that Stitch does. The same with a
-    /// fourth sheet in one Trim, where the two new ones do join each other.
+    /// It meets them along an edge that already joins two faces, and is joined there. The Trim that
+    /// stitches makes what a Trim and then a Stitch of all of them do, three or four 40 × 20 sheets
+    /// with their other three edges free, 9 and 12. The same with a fourth sheet in one Trim.
+    ///
+    /// Test change (scx D194, PF6623): main leaves the third sheet lying on the seam (10 free edges) and the
+    /// fourth joined to it alone, and says so.
     #[test]
     fn a_trim_that_meets_a_seam_stitches_as_a_stitch_after_it_does() {
         let (seam, c, d) = (json!([[20, 0, 10], [0, 20, 10]]), json!([-12, -16, 10]), json!([16, -12, 10]));
         for (with, keep_with, all, sheets, open) in
-            [(json!("C"), c.clone(), json!(["A", "C"]), 3, 10), (json!(["C", "D"]), json!([c, d]), json!(["A", "C", "D"]), 4, 12)]
+            [(json!("C"), c.clone(), json!(["A", "C"]), 3, 9), (json!(["C", "D"]), json!([c, d]), json!(["A", "C", "D"]), 4, 12)]
         {
             let mut s = Session::default();
             for (name, along) in [("A", [1.0, 0.0]), ("B", [0.0, 1.0]), ("C", [-0.6, -0.8]), ("D", [0.8, -0.6])] {
@@ -7226,15 +7244,17 @@ mod tests {
             run(&mut s, "surface.trim", ab);
             let mut params = json!({"body": "A", "with": with, "keep": seam, "keep_with": keep_with, "extend": true, "stitch": true});
             let reply = run(&mut s, "surface.trim", params.clone());
-            assert_eq!(reply["warning"].as_str(), Some(left_at_the_axis(1).trim_start()), "{with}");
+            assert!(reply["warning"].is_null(), "{with}: {reply}");
+            assert_all_joined_at(&s, "A", sheets, [0.0, 0.0, 10.0], "a Trim that stitches");
             assert!((area(&s, "A") - 800.0 * sheets as f64).abs() < 1e-6, "{with}: {}", area(&s, "A"));
             assert_eq!(sewn_shape(&s, "A"), (1, sheets, open), "{with}");
             run(&mut s, "edit.undo", json!({}));
             params["stitch"] = json!(false);
             run(&mut s, "surface.trim", params);
             let reply = run(&mut s, "surface.stitch", json!({"bodies": all}));
-            assert_eq!(reply["warning"], format!("Stitch result `A` remains open (boundary edges: {open}).{}", left_at_the_axis(1)), "{with}");
+            assert_eq!(reply["warning"], format!("Stitch result `A` remains open (boundary edges: {open})."), "{with}");
             assert_eq!(sewn_shape(&s, "A"), (1, sheets, open), "{with}");
+            assert_all_joined_at(&s, "A", sheets, [0.0, 0.0, 10.0], "a Trim, then a Stitch");
         }
     }
 
@@ -7246,19 +7266,20 @@ mod tests {
     }
 
     /// A Mutual Trim that stitches makes the body a Trim and then a Stitch of the same pieces make,
-    /// also where one ends on the middle of another, whose cut edge joins its own two parts. A
+    /// also where one ends on the middle of another: there all three parts are joined on one edge. A
     /// 60 × 40 sheet F on XY (2400) and an upright one W across its middle, x = 0, each keeping what
     /// is above F and both parts of F:
     /// - W 25 high over F's whole width: 2400 + 40 · 25 = 3400, one shell of 3 faces; free are the
-    ///   three outer edges of each part and W's four, 10. The same from 5 above F, extended down,
+    ///   three outer edges of each part and of W, 9. The same from 5 above F, extended down,
     ///   from 5 below it, and with W picked first;
-    /// - W 10 wider at both ends: 2400 + 60 · 25 = 3900; its foot is split where F ends, 12 free;
+    /// - W 10 wider at both ends: 2400 + 60 · 25 = 3900; its foot is split where F ends, 11 free;
     /// - W 10 narrower at both ends: 2400 + 20 · 25 = 2900; F's cut runs on past it, so W's foot
     ///   joins no corner of F: two shells;
-    /// - two upright sheets 40 × 30 that cross, all four parts kept: 2400; two parts share the line,
-    ///   the other two each other, 3 free edges each: 12; with one part of one gone, 1800 and 10.
+    /// - two upright sheets 40 × 30 that cross, all four parts kept: 2400, joined on the line, 3 free
+    ///   edges each: 12; with one part of one gone, 1800 and 9.
     ///
-    /// The Trim's warning is what the Stitch says after its open edges, with the middle of the line.
+    /// Test change (scx D194, PF6623): main joins two parts to an edge, leaves the others lying on it (one
+    /// more free edge where their number is odd) and gives the middle of the line in a warning.
     #[test]
     fn a_trim_onto_the_middle_of_a_sheet_stitches_as_a_stitch_after_it_does() {
         type Sheet = (&'static str, &'static str, [f64; 2], [f64; 2]);
@@ -7270,61 +7291,64 @@ mod tests {
         let cross: [Sheet; 2] = [("YZ", "F", [-20.0, 0.0], [20.0, 30.0]), ("XZ", "W", [-20.0, -30.0], [20.0, 0.0])];
         let sides = json!([[0, -10, 10], [0, 10, 10]]);
         let of_f = |keep: &Value, keep_with: &Value| json!({"body": "F", "with": "W", "keep": keep, "keep_with": keep_with, "extend": true});
-        for (what, sheets, trim, want_area, shape, z) in [
-            ("ends on it", [f, w(20.0, 0.0)], of_f(&both, &up), 3400.0, (1, 3, 10), 0),
-            ("stops short", [f, w(20.0, 5.0)], of_f(&both, &up), 3400.0, (1, 3, 10), 0),
-            ("crosses", [f, w(20.0, -5.0)], of_f(&both, &up), 3400.0, (1, 3, 10), 0),
+        for (what, sheets, trim, want_area, shape, joined) in [
+            // `joined`: how many faces the shared edge has, and the height of its middle on the z axis.
+            ("ends on it", [f, w(20.0, 0.0)], of_f(&both, &up), 3400.0, (1, 3, 9), Some((3, 0.0))),
+            ("stops short", [f, w(20.0, 5.0)], of_f(&both, &up), 3400.0, (1, 3, 9), Some((3, 0.0))),
+            ("crosses", [f, w(20.0, -5.0)], of_f(&both, &up), 3400.0, (1, 3, 9), Some((3, 0.0))),
             (
                 "picked first",
                 [f, w(20.0, 5.0)],
                 json!({"body": "W", "with": "F", "keep": up, "keep_with": both, "extend": true}),
                 3400.0,
-                (1, 3, 10),
-                0,
+                (1, 3, 9),
+                Some((3, 0.0)),
             ),
-            ("wider", [f, w(30.0, 5.0)], of_f(&both, &up), 3900.0, (1, 3, 12), 0),
-            ("narrower", [f, w(10.0, 5.0)], of_f(&both, &up), 2900.0, (2, 3, 10), 0),
-            ("cross", cross, of_f(&sides, &json!([[-10, 0, 10], [10, 0, 10]])), 2400.0, (1, 4, 12), 15),
-            ("three parts of a cross", cross, of_f(&sides, &json!([[10, 0, 10]])), 1800.0, (1, 3, 10), 15),
+            ("wider", [f, w(30.0, 5.0)], of_f(&both, &up), 3900.0, (1, 3, 11), Some((3, 0.0))),
+            ("narrower", [f, w(10.0, 5.0)], of_f(&both, &up), 2900.0, (2, 3, 10), None),
+            ("cross", cross, of_f(&sides, &json!([[-10, 0, 10], [10, 0, 10]])), 2400.0, (1, 4, 12), Some((4, 15.0))),
+            ("three parts of a cross", cross, of_f(&sides, &json!([[10, 0, 10]])), 1800.0, (1, 3, 9), Some((3, 15.0))),
         ] {
             let mut s = Session::default();
             for (plane, name, p0, p1) in sheets {
                 sheet(&mut s, plane, name, p0, p1);
             }
             let (body, other) = (trim["body"].as_str().unwrap(), trim["with"].as_str().unwrap());
-            let left = format!(
-                "1 edge lies along an edge that two other faces already share, near (0.000, 0.000, {z}.000): an edge joins only two faces, so the faces there are not all joined."
-            );
+            let check = |s: &Session, how: &str| {
+                assert_eq!(sewn_shape(s, body), shape, "{what}, {how}");
+                match joined {
+                    Some((faces, z)) => assert_all_joined_at(s, body, faces, [0.0, 0.0, z], &format!("{what}, {how}")),
+                    None => assert!(joined_by_many(s, body).is_empty(), "{what}, {how}"),
+                }
+            };
             let mut one = trim.clone();
             one["stitch"] = json!(true);
             let reply = run(&mut s, "surface.trim", one);
-            assert_eq!(reply["warning"], left, "{what}");
+            assert!(reply["warning"].is_null(), "{what}: {reply}");
             assert!((area(&s, body) - want_area).abs() < 1e-6, "{what}: {}", area(&s, body));
-            assert_eq!(sewn_shape(&s, body), shape, "{what}");
+            check(&s, "in one step");
             assert!(s.world_state().unwrap().body(other).is_none(), "{what}: sewn in");
             let id = s.doc.features.last().unwrap().id;
             let cold = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
-            assert_eq!(sewn_shape(&cold, body), shape, "{what}, reopened");
-            assert_eq!(cold.model.result(id).unwrap().warning.as_deref(), Some(left.as_str()), "{what}, reopened");
+            check(&cold, "reopened");
+            assert!(cold.model.result(id).unwrap().warning.is_none(), "{what}, reopened");
 
             run(&mut s, "edit.undo", json!({}));
             run(&mut s, "surface.trim", trim.clone());
             let reply = run(&mut s, "surface.stitch", json!({"bodies": [body, other]}));
-            assert_eq!(
-                reply["warning"],
-                format!("Stitch result `{body}` remains open (boundary edges: {}). {left}", shape.2),
-                "{what}, in two steps"
-            );
+            assert_eq!(reply["warning"], format!("Stitch result `{body}` remains open (boundary edges: {}).", shape.2), "{what}, in two steps");
             assert!((area(&s, body) - want_area).abs() < 1e-6, "{what}, in two steps: {}", area(&s, body));
-            assert_eq!(sewn_shape(&s, body), shape, "{what}, in two steps");
+            check(&s, "in two steps");
         }
     }
 
     /// One Trim of three sheets that cross, keeping all of them above the first: 60 × 40 on XY and
     /// 20 high ones over its whole length and width, 2400 + 1200 + 800 = 4400 in 4 + 2 + 2 faces.
-    /// Free are 8 outer edges of the first and three of each upright part, 20; its four upright
-    /// parts' feet lie along its four cuts, and two of them share the middle line, where the other
-    /// two are left: 5 edges.
+    /// The four upright parts' feet are joined to the first sheet's four cuts, three faces to an edge,
+    /// and their inner sides to each other on the middle line, four faces to it. Free are 8 outer
+    /// edges of the first sheet and the top and outer side of each upright part, 16.
+    ///
+    /// Test change (scx D194, PF6623): main joins two faces to an edge and says that 5 edges are left (20 free).
     #[test]
     fn a_trim_of_three_crossing_sheets_keeps_and_stitches_every_part() {
         let mut s = Session::default();
@@ -7341,10 +7365,15 @@ mod tests {
                 "keep_with": [[[0, -10, 10], [0, 10, 10]], [[-20, 0, 10], [20, 0, 10]]]
             }),
         );
-        let said = reply["warning"].as_str().unwrap();
-        assert!(said.starts_with("5 edges each lie along an edge that two other faces already share, the first near "), "{said}");
+        assert!(reply["warning"].is_null(), "{reply}");
         assert!((area(&s, "F") - 4400.0).abs() < 1e-6, "{}", area(&s, "F"));
-        assert_eq!(sewn_shape(&s, "F"), (1, 8, 20));
+        assert_eq!(sewn_shape(&s, "F"), (1, 8, 16));
+        let joined = joined_by_many(&s, "F");
+        for (faces, middle) in [(3, [0.0, -10.0, 0.0]), (3, [0.0, 10.0, 0.0]), (3, [-15.0, 0.0, 0.0]), (3, [15.0, 0.0, 0.0]), (4, [0.0, 0.0, 10.0])] {
+            let found = joined.iter().filter(|(n, at)| *n == faces && Vec3::from(*at).dist(Vec3::from(middle)) < 1e-6).count();
+            assert_eq!(found, 1, "{faces} faces at {middle:?}: {joined:?}");
+        }
+        assert_eq!(joined.len(), 5, "{joined:?}");
         assert!(["W", "L"].iter().all(|n| s.world_state().unwrap().body(n).is_none()));
     }
 
@@ -7366,17 +7395,12 @@ mod tests {
         assert_eq!(s.doc.to_json(), before);
     }
 
-    /// The point the shared-edge sentence in `text` names.
-    fn named_point(text: &str) -> [f64; 3] {
-        let parts = solidcraft_doc::stitch_text::shared_edge_parts(text).unwrap_or_else(|| panic!("{text}"));
-        let numbers: Vec<f64> = parts.at.trim_matches(['(', ')']).split(", ").map(|v| v.parse().unwrap()).collect();
-        numbers.try_into().unwrap()
-    }
-
     /// #24356 on curved seams: two walls 10 high up and down from an open curve on XY and a flat
     /// sheet between the curve and its chord. The curve is a half circle of radius 20, middle
     /// (0, 20, 0), or a cubic with its inner points 12 out, middle at 3/4 of that, (0, 9, 0). The
-    /// free edges are the walls' other three each, the chord, and the flat sheet's curve: 8.
+    /// three are joined on the curve; the free edges are the walls' other three each and the chord: 7.
+    ///
+    /// Test change (scx D194, PF6623): main leaves the flat sheet's curve lying on the walls' (8) and names its middle.
     #[test]
     fn stitch_says_where_a_third_face_is_left_at_a_curved_edge() {
         for (command, params, middle) in [
@@ -7393,17 +7417,19 @@ mod tests {
             }
             run(&mut s, "surface.patch", json!({"sketch": "Seam", "body_name": "Flat"}));
             let reply = run(&mut s, "surface.stitch", json!({"bodies": ["Up", "Down", "Flat"]}));
-            let said = reply["warning"].as_str().unwrap();
-            assert!(said.starts_with("Stitch result `Up` remains open (boundary edges: 8). 1 edge lies along"), "{command}: {said}");
-            assert!(named_point(said).iter().zip(middle).all(|(a, b)| (a - b).abs() < 2e-3), "{command}: {said}");
+            assert_eq!(reply["warning"], "Stitch result `Up` remains open (boundary edges: 7).", "{command}");
+            assert_eq!(sewn_shape(&s, "Up"), (1, 3, 7), "{command}");
+            assert_all_joined_at(&s, "Up", 3, middle, command);
         }
     }
 
     /// #24356 on a whole circle: two walls of radius 50, z 0 to 50 and 50 to 100, sewn along it, and
     /// a disc of radius 80 at z 50 trimmed to it, the part inside kept: 100π · 100 + 50²π = 12500π.
-    /// A whole circle has no end to hang on by, so the disc is a shell of its own; it is left with
-    /// its edge free (3 free edges, with the walls' far circles), and a point of the circle is
-    /// named. A Trim and then a Stitch make the same.
+    /// The disc is joined to both walls on the circle: one shell, whose free edges are the walls' far
+    /// circles. A Trim and then a Stitch make the same.
+    ///
+    /// Test change (scx D194, PF6623): main leaves the disc a shell of its own with its edge free (2 shells,
+    /// 3 free edges) and names a point of the circle.
     #[test]
     fn a_trim_that_meets_a_circular_seam_stitches_as_a_stitch_after_it_does() {
         let mut s = Session::default();
@@ -7417,27 +7443,22 @@ mod tests {
         }
         run(&mut s, "surface.stitch", json!({"bodies": ["Up", "Down"]}));
         run(&mut s, "surface.patch", json!({"sketch": "Wide", "body_name": "Disc"}));
-        let on_the_circle = |text: &str| {
-            let [x, y, z] = named_point(text);
-            assert!(((x * x + y * y).sqrt() - 50.0).abs() < 2e-3 && (z - 50.0).abs() < 2e-3, "{text}");
-        };
         let mut params = json!({"body": "Up", "with": "Disc", "keep": [[50, 0, 75], [50, 0, 25]], "keep_with": [0, 0, 50], "stitch": true});
         let check = |s: &Session| {
             assert!((area(s, "Up") - 12_500.0 * std::f64::consts::PI).abs() < 1e-3, "{}", area(s, "Up"));
-            assert_eq!(sewn_shape(s, "Up"), (2, 3, 3));
+            assert_eq!(sewn_shape(s, "Up"), (1, 3, 2));
+            let joined = joined_by_many(s, "Up");
+            let [(3, [x, y, z])] = joined[..] else { panic!("{joined:?}") };
+            assert!((x.hypot(y) - 50.0).abs() < 1e-6 && (z - 50.0).abs() < 1e-6, "{joined:?}");
         };
         let reply = run(&mut s, "surface.trim", params.clone());
-        let said = reply["warning"].as_str().unwrap();
-        assert!(said.starts_with("1 edge lies along"), "{said}");
-        on_the_circle(said);
+        assert!(reply["warning"].is_null(), "{reply}");
         check(&s);
         run(&mut s, "edit.undo", json!({}));
         params["stitch"] = json!(false);
         run(&mut s, "surface.trim", params);
         let reply = run(&mut s, "surface.stitch", json!({"bodies": ["Up", "Disc"]}));
-        let said = reply["warning"].as_str().unwrap();
-        assert!(said.starts_with("Stitch result `Up` remains open (boundary edges: 3). 1 edge lies along"), "{said}");
-        on_the_circle(said);
+        assert_eq!(reply["warning"], "Stitch result `Up` remains open (boundary edges: 2).");
         check(&s);
     }
 
@@ -14947,12 +14968,14 @@ mod tests {
         assert!((area(&s, "Floor") - want).abs() < 1e-6, "{} against {want}", area(&s, "Floor"));
     }
 
-    /// A Mutual Trim that extends and stitches says both what the stitch leaves (#24356) and what the
-    /// extension leaves (#36215), each once, whichever is picked first. The lopsided arch of
+    /// A Mutual Trim that extends and stitches joins all that meets (#24356) and says once what the
+    /// extension leaves (#36215), whichever is picked first. The lopsided arch of
     /// [`floor_and_lopsided_arch`] over a floor as long as it (y 2…8) comes down at its near end alone, on
     /// x = 3. The floor keeps what is under the arch and what is beyond that end, x −3…10: 13 × 6. So three
-    /// faces meet along x = 3, whose middle is (3, 5, 0), and an edge joins two of them; and the far end, at
+    /// faces are joined along x = 3, whose middle is (3, 5, 0); and the far end, at
     /// 150° (−4.330, 5, 6.5), is left short of the floor's cut at x = −3.
+    ///
+    /// Test change (scx D194, PF6623): main joins two of the three faces and says the third is left there.
     #[test]
     fn mutual_trim_says_what_its_stitch_and_its_extension_leave() {
         for wall_first in [true, false] {
@@ -14966,16 +14989,13 @@ mod tests {
             let cold = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
             let reopened = cold.model.result(id).unwrap().warning.clone().unwrap_or_default();
             for said in [out["warning"].as_str().unwrap_or_default(), &reopened] {
-                for part in [
-                    "1 edge lies along an edge that two other faces already share, near (3.000, 5.000, 0.000)",
-                    "is extended at one side only: its side at (-4.330, 5.000, 6.500) stops short of the other too",
-                ] {
-                    assert_eq!(said.matches(part).count(), 1, "{body} first, {part}: {said}");
-                }
+                let part = "is extended at one side only: its side at (-4.330, 5.000, 6.500) stops short of the other too";
+                assert_eq!(said.matches(part).count(), 1, "{body} first, {part}: {said}");
             }
             let want = 78.0 + 30.0 * (5.0 * std::f64::consts::PI / 6.0 + 0.8_f64.det_asin());
             assert!((area(&s, body) - want).abs() < 1e-6, "{body} first: {} against {want}", area(&s, body));
             assert_eq!(sewn_shape(&s, body).1, 3, "{body} first");
+            assert_all_joined_at(&s, body, 3, [3.0, 5.0, 0.0], &format!("{body} first"));
             assert!(s.world_state().unwrap().body(other).is_none(), "{body} first: sewn in");
         }
     }

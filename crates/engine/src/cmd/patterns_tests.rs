@@ -10145,8 +10145,11 @@ fn a_remove_of_a_named_stitch_result_removes_each_sewn_copy() {
 
 /// #24356: a circular pattern of a Stitch of two sheets that meet at the z axis (20 high, out
 /// along (0.6, 0.8) and +x) sews three copies of the second in, along +y, -x and -y: five sheets on
-/// the axis. The pattern says what a Stitch of the five does: 5 x 3 + 1 = 16 free edges, and two
-/// edges, middle (0, 0, 10), along the one the first two share: the second pair's and the fifth's.
+/// the axis, all joined on one edge, middle (0, 0, 10). The pattern says what a Stitch of the five
+/// does: 5 x 3 = 15 free edges.
+///
+/// Test change (scx D194, PF6623): main joins two sheets to an edge and leaves two pairs' edges beside it
+/// (16 free edges), which the warning names.
 #[test]
 fn a_patterned_stitch_says_where_faces_are_left_at_a_shared_edge() {
     let mut s = Session::default();
@@ -10158,9 +10161,15 @@ fn a_patterned_stitch_says_where_faces_are_left_at_a_shared_edge() {
     }
     run(&mut s, "surface.stitch", json!({"bodies": ["A", "B"], "name": "Stitch1"}));
     let r = run(&mut s, "solid.pattern.circular", json!({"features": ["Stitch1"], "axis": "Z", "count": 4}));
-    let expected = "Stitch result `A` remains open (boundary edges: 16). 2 edges each lie along an edge that two other faces already share, the first \
-                    near (0.000, 0.000, 10.000): an edge joins only two faces, so the faces there are not all joined.";
-    assert_eq!(r["warning"], expected, "{r}");
+    assert_eq!(r["warning"], "Stitch result `A` remains open (boundary edges: 15).", "{r}");
+    let st = s.world_state().unwrap();
+    let b = &st.body("A").unwrap().body;
+    assert_eq!((b.shell_count(), b.face_count(), b.open_edge_count().unwrap()), (1, 5, 15));
+    let joined: Vec<usize> = (0..b.edge_count()).filter(|&e| b.topology().edge_faces(e).len() > 2).collect();
+    let [e] = joined[..] else { panic!("{joined:?}") };
+    assert_eq!(b.topology().edge_faces(e).len(), 5);
+    let middle = solidcraft_kernel::edge_middle(b, e).unwrap().unwrap();
+    assert!(middle.dist(solidcraft_values::Vec3::new(0.0, 0.0, 10.0)) < 1e-6, "{middle:?}");
 }
 
 /// `mirror-named-stitch-0.64.0.sc` was saved by SolidCraft 0.64.0, built from its tag, from

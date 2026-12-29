@@ -171,6 +171,7 @@ crates/engine/src/cmd/parting_draft_tests.rs::a_nearly_square_refusal_is_not_run
 crates/engine/src/cmd/parting_draft_tests.rs::a_variable_round_keeps_its_refusal_list_when_the_certified_run_fails unknown scx bounds the normals of a variable round, so it is listed as a round with too little draft, not as one...
 crates/engine/src/cmd/parting_draft_tests.rs::enlarge_walls_parted_through_the_flange_list_the_body_s_face unknown that face is a wall of the housing or of the boss, as in the test above.
 crates/engine/src/cmd/parting_draft_tests.rs::enlarge_walls_that_grow_into_each_other_list_the_face_the_kernel_names unknown main's kernel names the floor the two features stand on, F1:+z; scx names the drafted wall that grows...
+crates/engine/src/cmd/patterns_tests.rs::a_patterned_stitch_says_where_faces_are_left_at_a_shared_edge PF6623 every sheet that meets on an edge is joined to it, where main joins two and says the others are left
 crates/engine/src/cmd/sheet_dxf_tests.rs::byte_regressions D42 these 54 outputs were pinned by length and SHA-256 as first recorded from upstream main (c0fb2cbce9) and...
 crates/engine/src/cmd/sheet_recognize_tests.rs::a_drawn_box_names_all_its_corners_at_once unknown a ball corner is a sphere, not a torus face
 crates/engine/src/cmd/sheet_recognize_tests.rs::a_rim_a_slightly_tilted_plane_cuts_in_a_rolled_tube_keeps_its_curve unknown the summary gives the crests as arcs, which the test did not read; the rise asked for is the same
@@ -189,10 +190,17 @@ crates/engine/src/cmd/sketch_project_tests.rs::project_to_surface_lands_a_fitted
 crates/engine/src/cmd/sketch_project_tests.rs::projected_curve_pieces_keep_no_joint_they_run_through_smoothly unknown a curve projected onto a sphere has no closed form, so both kernels fit it, and the fit's kind is not a...
 crates/engine/src/cmd/surface.rs::a_certified_spline_shell_saved_by_0_69_0_opens_the_same unknown main also reads from the record that an offset wall is stored by its definition; the port has no record
 crates/engine/src/cmd/surface.rs::a_large_patch_saved_by_0_64_0_is_made_again_and_thickens D97 a vertex splits the trimmed edge: the same sheet, opened as rebuilt
+crates/engine/src/cmd/surface.rs::a_trim_of_three_crossing_sheets_keeps_and_stitches_every_part PF6623 every sheet that meets on an edge is joined to it, where main joins two and says the others are left
+crates/engine/src/cmd/surface.rs::a_trim_onto_the_middle_of_a_sheet_stitches_as_a_stitch_after_it_does PF6623 every sheet that meets on an edge is joined to it, where main joins two and says the others are left
+crates/engine/src/cmd/surface.rs::a_trim_that_meets_a_circular_seam_stitches_as_a_stitch_after_it_does PF6623 every sheet that meets on an edge is joined to it, where main joins two and says the others are left
+crates/engine/src/cmd/surface.rs::a_trim_that_meets_a_seam_stitches_as_a_stitch_after_it_does PF6623 every sheet that meets on an edge is joined to it, where main joins two and says the others are left
 crates/engine/src/cmd/surface.rs::extend_at_the_middle_only_says_why_the_offset_is_too_far unknown scx's reason is the true one (ruling 2026-12-23): 20 mm towards a centre 10 mm away folds over itself
 crates/engine/src/cmd/surface.rs::extend_both_sloping_tops_of_two_whole_box_flat_walls D124 each top moves exactly the 5 typed, so the walls end at different heights and the crease has a step
 crates/engine/src/cmd/surface.rs::extend_refuses_a_face_that_must_move_on_with_a_second_pick D124 no edge moves on past the 5 typed, so nothing refuses; areas and step derived
+crates/engine/src/cmd/surface.rs::mutual_trim_says_what_its_stitch_and_its_extension_leave PF6623 every sheet that meets on an edge is joined to it, where main joins two and says the others are left
 crates/engine/src/cmd/surface.rs::patch_continuity_and_points_cap_a_tube unknown the cap's height was read off a coarse display mesh; its face passes through the point to scx's resolution
+crates/engine/src/cmd/surface.rs::stitch_says_where_a_third_face_is_left_at_a_curved_edge PF6623 every sheet that meets on an edge is joined to it, where main joins two and says the others are left
+crates/engine/src/cmd/surface.rs::stitch_says_where_a_third_face_is_left_at_a_shared_edge PF6623 every sheet that meets on an edge is joined to it, where main joins two and says the others are left
 crates/engine/src/cmd/surface_analysis.rs::a_plate_with_a_hole_is_as_thick_at_every_angle unknown 233 is the number of points of solidcore's display mesh; every angle measures the same points
 crates/engine/src/cmd/surface_boundary_tests.rs::a_network_of_curves_that_run_past_saved_by_0_71_0_opens_live D180 the kept body stays, one undo step from the rebuilt one
 crates/engine/src/kernel_case_tests.rs::wall PF5383 the refused fillet was the two top edges of a 30 x 2 x 10 wall at R1.5, which rule B builds as the two...

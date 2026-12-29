@@ -176,23 +176,15 @@ fn seam_of(body: &Body, seams: &BTreeSet<usize>, e: usize) -> BTreeSet<usize> {
     seam
 }
 
-/// How many even steps of an edge's own interval [`parted_by`] reads it at, its ends among them.
-const STEPS: u32 = 8;
-
 /// Whether `plane` parts edge `e` of `body`: points of the edge lie farther than `touch` from it
-/// on both sides. An edge that only ends on the plane, or lies in it, is not parted.
+/// on both sides. An edge that only ends on the plane, or lies in it, is not parted. The edge's
+/// extremes across the plane are scx's own, so no bulge between two samples is missed.
 fn parted_by(body: &Body, e: usize, plane: &Plane, touch: f64) -> bool {
-    let Some(curve) = body.edge_curve(e) else { return false };
-    let [t0, t1] = curve.interval();
-    let normal = plane.normal();
-    let (mut above, mut below) = (false, false);
-    for k in 0..=STEPS {
-        let Some(p) = curve.point(t0 + (t1 - t0) * (f64::from(k) / f64::from(STEPS))) else { continue };
-        let off = (p - plane.origin).dot(normal);
-        above = above || off > touch;
-        below = below || off < -touch;
-    }
-    above && below
+    let Some((curve, [t0, t1])) = body.edge_exact(e) else { return false };
+    let normal = crate::body::xv(plane.normal());
+    let Some([least, most]) = curve.ends_along(t0, t1, normal) else { return false };
+    let origin = crate::body::xp(plane.origin);
+    least.distance_along(origin, normal) < -touch && most.distance_along(origin, normal) > touch
 }
 
 /// Two seams of a face, one of which a cut at the other's end would part ([`between_seams`]).
