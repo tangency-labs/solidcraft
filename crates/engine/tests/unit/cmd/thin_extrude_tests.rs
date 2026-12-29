@@ -228,6 +228,8 @@ fn bad_thin_walls_are_refused_and_change_nothing() {
         (json!({"thin": true, "thickness": 0, "distance": 5}), "thickness"),
         (json!({"thin": true, "thickness": -1, "distance": 5}), "thickness"),
         (json!({"thin": "yes", "thickness": 1, "distance": 5}), "`thin`"),
+        (json!({"thin": true, "thickness": 2, "distance": 5, "wall_ends": "pointed"}), "unknown wall ends `pointed`"),
+        (json!({"thin": true, "thickness": 2, "distance": 5, "wall_corners": "square"}), "unknown wall corners `square`"),
     ] {
         let mut p = p;
         p["sketch"] = json!("Outline");
@@ -255,7 +257,7 @@ fn bad_thin_walls_are_refused_and_change_nothing() {
 
 #[test]
 fn hostile_thin_params_never_panic() {
-    let keys = ["curves", "thickness", "thickness2", "side", "distance", "taper", "direction", "to", "operation"];
+    let keys = ["curves", "thickness", "thickness2", "side", "wall_ends", "wall_corners", "distance", "taper", "direction", "to", "operation"];
     for v in crate::tests::hostile_values().into_iter().chain([json!(1e9), json!(1e-9), json!("1e6 m"), json!(["l1", "l1", "l1"])]) {
         for k in keys {
             let mut s = Session::default();
@@ -892,4 +894,164 @@ fn a_pattern_quantity_a_parameter_lowers_leaves_the_thin_extrude_building() {
     run(&mut s, "parameters.change", json!({"name": "rows", "expression": "4"}));
     assert_eq!(errors(&s), Vec::<String>::new());
     close(volume(&mut s), 4.0 * 20.0 * 2.0 * 10.0);
+}
+
+/// A thin extrude 10 high and 4 thick along lines through `points`, with `more` parameters.
+fn wall_along(points: &Value, more: Value) -> Session {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Path"}));
+    run(&mut s, "sketch.line", json!({ "points": points }));
+    run(&mut s, "sketch.finish", json!({}));
+    let mut p = json!({"sketch": "Path", "thin": true, "thickness": 4, "distance": 10, "name": "Wall"});
+    if let (Some(p), Some(more)) = (p.as_object_mut(), more.as_object()) {
+        p.extend(more.clone());
+    }
+    run(&mut s, "solid.extrude", p);
+    no_errors(&s, &format!("{points} {more}"));
+    s
+}
+
+/// The upright faces of the first body by name: a cylinder's axis (x, y) and radius, `None` for a
+/// flat face.
+fn wall_faces(s: &Session) -> std::collections::BTreeMap<String, Option<[f64; 3]>> {
+    use solidcraft_kernel::{FaceSurface, face_surface};
+    let world = s.world_state().unwrap();
+    let body = world.bodies.first().unwrap();
+    assert!(body.body.validity().is_empty(), "{:?}", body.body.validity());
+    let names = solidcraft_doc::naming::face_names(body);
+    assert_eq!(names.len(), body.body.face_count());
+    let mut faces = std::collections::BTreeMap::new();
+    for (i, name) in names.iter().enumerate() {
+        let shape = match face_surface(&body.body, i) {
+            Some(FaceSurface::Plane { normal, .. }) if normal.z.abs() > 0.5 => continue,
+            Some(FaceSurface::Plane { .. }) => None,
+            Some(FaceSurface::Cylinder { origin, radius, .. }) => Some([origin.x, origin.y, radius]),
+            other => panic!("{name} is {other:?}"),
+        };
+        assert!(faces.insert(name.clone(), shape).is_none(), "two faces are named {name}");
+    }
+    faces
+}
+
+fn saved_thin(s: &Session) -> Value {
+    let design: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    let features = design["features"].as_array().unwrap();
+    let wall = features.iter().find(|f| f["name"] == "Wall").unwrap();
+    fn find<'a>(v: &'a Value, key: &str) -> Option<&'a Value> {
+        let o = v.as_object()?;
+        o.get(key).or_else(|| o.values().find_map(|v| find(v, key)))
+    }
+    find(wall, "thin").cloned().unwrap()
+}
+
+/// #36496: a wall 4 thick along a line 30 long, round at its ends, is 34 long, and each end is
+/// one half cylinder of radius 2 about the line's end point, so its plan is 30 x 4 and one whole
+/// disk of radius 2. Each end keeps the name it has when square.
+#[test]
+fn round_ends_reach_half_the_thickness_past_the_path_and_keep_their_names() {
+    use std::f64::consts::PI;
+    let line = json!([[0, 0], [30, 0]]);
+    let mut s = wall_along(&line, json!({"wall_ends": "round"}));
+    close(volume(&mut s), (120.0 + 4.0 * PI) * 10.0);
+    assert_eq!(body_count(&mut s), 1);
+    let bbox = run(&mut s, "inspect.measure", json!({}))["bodies"][0]["bbox"].clone();
+    for (corner, want) in [("min", [-2.0, -2.0, 0.0]), ("max", [32.0, 2.0, 10.0])] {
+        for (k, want) in want.into_iter().enumerate() {
+            let got = bbox[corner][k].as_f64().unwrap_or(f64::NAN);
+            assert!((got - want).abs() < 1e-6, "{corner} {k}: {got} for {want}");
+        }
+    }
+    let round = wall_faces(&s);
+    let square = wall_faces(&wall_along(&line, json!({})));
+    assert!(round.keys().eq(square.keys()), "{round:?} {square:?}");
+    assert_eq!(round.len(), 4);
+    for (name, x) in [("F2:wall:l1:start", 0.0), ("F2:wall:l1:end", 30.0)] {
+        let [cx, cy, r] = round[name].unwrap_or_else(|| panic!("{name} is flat"));
+        assert!((cx - x).abs() < 1e-9 && cy.abs() < 1e-9 && (r - 2.0).abs() < 1e-9, "{name}: {cx} {cy} {r}");
+        assert_eq!(square[name], None);
+    }
+    // The end's radius follows the thickness, and the design keeps its round ends when it reopens.
+    run(&mut s, "timeline.edit", json!({"feature": "Wall", "set": {"thin": {"curves": ["l1"], "thickness": "6", "ends": "round"}}}));
+    close(volume(&mut s), (180.0 + 9.0 * PI) * 10.0);
+    let mut reopened = crate::unit::session_with_doc(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap().into());
+    reopened.refresh();
+    close(volume(&mut reopened), (180.0 + 9.0 * PI) * 10.0);
+}
+
+/// #36496: along an L (30, then 20 square to it) the ends and the corner are chosen apart. Mitred,
+/// the wall's plan is 4 x 50. A round corner takes the 2 x 2 square outside the corner for a
+/// quarter disk of radius 2 (-4 + pi), and two round ends add one disk of radius 2 (4 pi).
+#[test]
+fn the_corner_of_a_wall_changes_without_its_end_caps() {
+    use std::f64::consts::PI;
+    let path = json!([[0, 0], [30, 0], [30, 20]]);
+    for (ends, area) in [("square", 200.0), ("round", 200.0 + 4.0 * PI)] {
+        let mut mitred = wall_along(&path, json!({"wall_ends": ends, "wall_corners": "mitre"}));
+        let mut rounded = wall_along(&path, json!({"wall_ends": ends, "wall_corners": "round"}));
+        close(volume(&mut mitred), area * 10.0);
+        close(volume(&mut rounded), (area - 4.0 + PI) * 10.0);
+        let (mitred, mut rounded) = (wall_faces(&mitred), wall_faces(&rounded));
+        // The one new face is the arc about the corner; every other face, the caps too, is as it was.
+        let [x, y, r] = rounded.remove("F2:wall:l1:end+l2:start").flatten().unwrap_or_else(|| panic!("{ends}: {rounded:?}"));
+        assert!((x - 30.0).abs() < 1e-9 && y.abs() < 1e-9 && (r - 2.0).abs() < 1e-9, "{ends}: {x} {y} {r}");
+        assert!(mitred.contains_key("F2:wall:l1:start") && mitred.contains_key("F2:wall:l2:end"), "{ends}: {mitred:?}");
+        assert_eq!(rounded.len(), mitred.len(), "{ends}");
+        for (name, shape) in &mitred {
+            let now = rounded.get(name).unwrap_or_else(|| panic!("{ends}: {name} is gone: {rounded:?}"));
+            assert_eq!(now.is_some(), shape.is_some(), "{ends}: {name}");
+            assert!(now.iter().flatten().zip(shape.iter().flatten()).all(|(a, b)| (a - b).abs() < 1e-9), "{ends}: {name}");
+        }
+    }
+}
+
+/// #36496: a closed path has no free ends, so round ends leave its wall as it was. Its corners do
+/// round: the 40 x 20 rectangle's wall 2 thick loses a 1 x 1 square less a quarter disk at each.
+#[test]
+fn a_closed_wall_ignores_round_ends_and_rounds_its_corners() {
+    for (more, area) in [
+        (json!({"wall_ends": "round"}), 240.0),
+        (json!({"wall_corners": "round"}), 236.0 + std::f64::consts::PI),
+        (json!({"wall_corners": "miter"}), 240.0),
+    ] {
+        for along in [json!({}), json!({"profiles": [0]})] {
+            let mut s = Session::default();
+            rectangle(&mut s);
+            let mut p = json!({"sketch": "Outline", "thin": true, "thickness": 2, "distance": 10});
+            if let (Some(p), Some(more), Some(along)) = (p.as_object_mut(), more.as_object(), along.as_object()) {
+                p.extend(more.clone());
+                p.extend(along.clone());
+            }
+            run(&mut s, "solid.extrude", p);
+            no_errors(&s, &format!("{more} {along}"));
+            close(volume(&mut s), area * 10.0);
+            assert_eq!(body_count(&mut s), 1, "{more} {along}");
+        }
+    }
+}
+
+/// #36496: a design saved before the choice has neither key, and reads as square and mitred; a
+/// wall left at those saves neither, so it is the same design as before.
+#[test]
+fn a_wall_saved_without_ends_and_corners_stays_square_and_mitred() {
+    let path = json!([[0, 0], [30, 0], [30, 20]]);
+    let plain = wall_along(&path, json!({}));
+    let thin = saved_thin(&plain);
+    assert!(thin.get("ends").is_none() && thin.get("corners").is_none(), "{thin}");
+    let mut reopened = crate::unit::session_with_doc(solidcraft_doc::Document::from_json(&plain.doc.to_json()).unwrap().into());
+    reopened.refresh();
+    close(volume(&mut reopened), 2000.0);
+    let thin = saved_thin(&wall_along(&path, json!({"wall_ends": "round", "wall_corners": "round"})));
+    assert_eq!((&thin["ends"], &thin["corners"]), (&json!("round"), &json!("round")), "{thin}");
+}
+
+/// #36496: a round-ended wall takes a taper as a square one does, every side leaning away from the
+/// open wall. At height h its plan is the one at the sketch moved out by x = h tan(taper): 30 long,
+/// 4 + 2 x wide, with one disk of radius 2 + x, of area 120 + 60 x + pi (2 + x)^2. Over 10 high
+/// that is 1200 + 3000 tan + pi (40 + 200 tan + 1000 / 3 tan^2).
+#[test]
+fn a_round_ended_wall_tapers() {
+    let t = 5.0_f64.to_radians().det_tan();
+    let mut s = wall_along(&json!([[0, 0], [30, 0]]), json!({"wall_ends": "round", "taper": "5 deg"}));
+    close(volume(&mut s), 1200.0 + 3000.0 * t + std::f64::consts::PI * (40.0 + 200.0 * t + 1000.0 / 3.0 * t * t));
+    assert_eq!(body_count(&mut s), 1);
 }

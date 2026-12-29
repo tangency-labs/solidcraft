@@ -1434,6 +1434,23 @@ impl JsonSchema for DraftCornerParam {
     }
 }
 
+keyword_param!(
+    /// `solid.extrude`'s `wall_ends`, of a thin wall.
+    WallEndsParam,
+    "wall ends",
+    &["square", "round"],
+    "square or round",
+    "How a thin wall ends where no other curve meets it: square (the default), cut at the curve's end, or round, a half circle over the wall's thickness that reaches half of it past the curve's end. Matching ignores case."
+);
+keyword_param!(
+    /// `solid.extrude`'s `wall_corners`, of a thin wall.
+    WallCornersParam,
+    "wall corners",
+    &["mitre", "miter", "round"],
+    "mitre or round",
+    "How a thin wall turns the outer side of a corner between its curves: mitre (the default; miter is an alias) or round, an arc about the corner as far from it as the wall lies on that side. The inner side stays sharp, and so does an outer side that lies on the curves. Matching ignores case."
+);
+
 /// A thin wall's side, as `ThinSide::parse` reads it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ThinSideParam(pub ThinSide);

@@ -266,8 +266,7 @@ pub fn semicircle(a: Vec2, b: Vec2) -> Seg2 {
 #[must_use]
 pub fn tangent_round(a: Vec2, ta: Vec2, b: Vec2, tb: Vec2) -> Option<Vec<Seg2>> {
     let (turn, along) = (ta.cross(tb), ta.dot(tb));
-    // (also a NaN turn)
-    if !(turn.abs() > 1e-9) {
+    if turn.is_nan() || turn.abs() <= 1e-9 {
         return None;
     }
     // b - a = ta u + tb w, so the sides cross `u` past `a` and `w` before `b`.

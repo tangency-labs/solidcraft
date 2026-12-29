@@ -178,6 +178,8 @@ impl Walk for crate::document::PartingMethod {}
 impl Walk for crate::document::CoilSection {}
 impl Walk for crate::document::CoilEndCut {}
 impl Walk for crate::document::ThinSide {}
+impl Walk for solidcraft_sketch::WallEnds {}
+impl Walk for solidcraft_sketch::WallCorners {}
 impl Walk for crate::document::PickedPlacement {}
 impl Walk for crate::document::ExtendMode {}
 impl Walk for crate::document::NetCounts {}
