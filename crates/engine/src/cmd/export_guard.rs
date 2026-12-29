@@ -4,8 +4,9 @@
 //! refused before the command does any work.
 
 use serde_json::Value;
+use solidcraft_io::Format;
 
-use crate::{EngineError, Result};
+use crate::{EngineError, Result, Session};
 
 /// The commands that write `path` (`trace` for `diagnostics.profile`) in a format that is no
 /// design. `file.export` is apart: without a `format` of another kind it saves a design there.
@@ -38,8 +39,11 @@ const EXPORTS: &[&str] = &[
     "weld.export",
 ];
 
-fn is_design_format(format: &str) -> bool {
-    solidcraft_io::is_design_ext(format) || format.eq_ignore_ascii_case("json")
+/// Whether `file.export` would write a design for `format`, read as it reads it: an installed
+/// exporter's id first, then a name or a file name (`json`, `.sc`, `copy.json`).
+fn is_design_format(s: &Session, format: &str) -> bool {
+    let plugin = format.contains('.') && crate::plugin::exporters(s).iter().any(|e| e.id == format);
+    !plugin && Format::from_name(format).ok().is_some_and(|f| Format::from_name("json").is_ok_and(|design| f == design))
 }
 
 /// The extension of `path` when it names a design, drawing or drawing template.
@@ -50,11 +54,11 @@ fn design_extension(path: &str) -> Option<&str> {
 }
 
 /// Refuse command `id` when `params` would have it write another format over a design.
-pub(crate) fn refuse(id: &str, params: &Value) -> Result<()> {
+pub(crate) fn refuse(s: &Session, id: &str, params: &Value) -> Result<()> {
     let key = match id {
         "diagnostics.profile" => "trace",
-        // A design `format` (`json` is one), or none, saves the design: only another format exports.
-        "file.export" if params.get("format").and_then(Value::as_str).is_some_and(|f| !is_design_format(f)) => "path",
+        // A design `format`, or none, saves the design: only another format exports.
+        "file.export" if params.get("format").and_then(Value::as_str).is_some_and(|f| !is_design_format(s, f)) => "path",
         _ if EXPORTS.contains(&id) => "path",
         _ => return Ok(()),
     };
@@ -71,7 +75,6 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::Session;
 
     #[test]
     fn an_export_never_takes_a_designs_place() {
@@ -92,18 +95,20 @@ mod tests {
             assert_eq!(std::fs::read(&design).unwrap(), b"the design", "{id} wrote over the design");
         }
         for name in ["a.scprt", "a.SCASM", "a.solidcraft", "a.scdwg", "a.scdwgt"] {
-            assert!(refuse("timeline.export_script", &json!({"path": name})).is_err(), "{name}");
+            assert!(refuse(&s, "timeline.export_script", &json!({"path": name})).is_err(), "{name}");
         }
         // A save, a copy of the design and an export under its own extension are as before.
         for (id, params) in [
             ("file.export", json!({"path": "copy.sc"})),
             ("file.export", json!({"path": "copy.sc", "format": "sc"})),
             ("file.export", json!({"path": "copy.sc", "format": "json"})),
+            ("file.export", json!({"path": "copy.sc", "format": ".json"})),
+            ("file.export", json!({"path": "copy.sc", "format": "copy.sc"})),
             ("file.save_as", json!({"path": "copy.sc"})),
             ("timeline.export_script", json!({"path": "script.json"})),
             ("timeline.export_script", json!({})),
         ] {
-            assert!(refuse(id, &params).is_ok(), "{id} {params}");
+            assert!(refuse(&s, id, &params).is_ok(), "{id} {params}");
         }
         std::fs::remove_dir_all(&dir).unwrap();
     }
