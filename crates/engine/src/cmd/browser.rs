@@ -3557,8 +3557,9 @@ fn rename_body(s: &mut Session, p: &Value) -> Result<Value> {
 /// The names `body.rename` gives `bodies` (#12341): each in turn takes the first of `name`,
 /// `name (2)`, `name (3)`… that is its own name now, or that no body has (the listed ones
 /// included, as they are renamed one after another), no Remove feature and no settings of a body
-/// that is gone keep, no used-up body had beside them ([`used_up_names`]), no feature uses together
-/// with one of them ([`named_beside`]), and no earlier body of the list took.
+/// that is gone keep, no used-up body had beside them ([`used_up_names`]), no body that isn't in the
+/// model has where a feature uses it together with this one ([`used_together`]), and no earlier body
+/// of the list took.
 fn numbered_names(s: &Session, olds: &[String], name: &str) -> Vec<String> {
     let st = s.model.state();
     // Sets, not lists: with up to MAX_RENAMED_BODIES bodies, each trying many candidates, a
@@ -3572,16 +3573,16 @@ fn numbered_names(s: &Session, olds: &[String], name: &str) -> Vec<String> {
     }
     taken.extend(kept.iter().map(String::as_str));
     taken.extend(used_up_names(s, olds, |n| n.starts_with(name)).into_keys());
-    let beside = named_beside(s, olds);
-    taken.extend(beside.keys().map(String::as_str));
+    let together = used_together(s, olds, |n| n.starts_with(name));
+    let apart: HashSet<(&str, &str)> = together.iter().map(|t| (t.source.as_str(), t.name.as_str())).collect();
     let mut given: HashSet<String> = HashSet::with_capacity(olds.len());
     let mut out: Vec<String> = Vec::with_capacity(olds.len());
     for old in olds {
-        // Every body, listed name and Remove target can rule out one candidate at most.
-        let tries = taken.len() + out.len() + 1;
+        // Every body, listed name, Remove target and body used together can rule out one candidate at most.
+        let tries = taken.len() + apart.len() + out.len() + 1;
         let pick = (1..=tries)
             .map(|k| if k == 1 { name.to_string() } else { format!("{name} ({k})") })
-            .find(|c| !given.contains(c) && (c == old || !taken.contains(c.as_str())))
+            .find(|c| !given.contains(c) && (c == old || !taken.contains(c.as_str()) && !apart.contains(&(old.as_str(), c.as_str()))))
             .unwrap_or_else(|| format!("{name} ({})", tries + 1));
         given.insert(pick.clone());
         out.push(pick);
@@ -3643,34 +3644,79 @@ fn used_up_names<'a>(s: &'a Session, sources: &[String], wanted: impl Fn(&str) -
         .collect()
 }
 
-/// The bodies that features use together with one of the `sources`, by name, each with the first such
-/// feature's name: the other targets of a join, the other bodies of a pattern. A body in no result (its
-/// feature is suppressed or fails) is among them. With a source renamed to such a name the feature
-/// would use one name twice, and the bodies are gone once both are built (#41557).
-///
-/// A Combine doesn't count: it refuses such a name itself ([`remap_feature_bodies`]).
-fn named_beside(s: &Session, sources: &[String]) -> BTreeMap<String, String> {
+/// A body that isn't in the model, and that a feature uses together with a body to rename.
+struct UsedTogether {
+    source: String,
+    name: String,
+    feature: String,
+}
+
+/// The names `wanted` accepts of bodies that aren't in the model (the feature that makes them is
+/// suppressed or fails) and that a feature uses together with one of the `sources`: the other targets
+/// of a join, the other tools of a Combine, another body a sketch projects. With the source renamed to
+/// such a name the feature would use one body twice and leave out the other once it is back, or fail
+/// and take every body with it (#41557). A Combine's own target is not looked at: the Combine refuses a
+/// tool of its name itself ([`remap_feature_bodies`]).
+fn used_together(s: &Session, sources: &[String], wanted: impl Fn(&str) -> bool) -> Vec<UsedTogether> {
     let st = s.model.state();
-    // Per source: the feature that made it, and the first feature whose name for it means that body.
-    let mut made: std::collections::HashMap<&str, (u64, usize)> = std::collections::HashMap::new();
-    for source in sources {
-        let Some(maker) = join_piece_owner(s, &st, source).or_else(|| st.body(source).map(|b| b.feature)) else { continue };
-        let at = s.doc.features.iter().position(|f| f.id == maker);
-        made.insert(source, (maker, first_reference(s, at, source, &split_pieces(s, maker))));
-    }
-    let mut beside = BTreeMap::new();
-    for (i, f) in s.doc.features.iter().enumerate().filter(|(_, f)| !matches!(f.kind, FeatureKind::Combine { .. })) {
-        let mut names = f.participants.clone();
-        names.extend(f.kind.input_bodies());
-        names.extend(solidcraft_doc::feature_face_anchor_bodies(f));
-        let renamed = |name: &String| made.get(name.as_str()).is_some_and(|(maker, from)| f.id != *maker && *from <= i);
-        if names.iter().any(renamed) {
-            for name in names.into_iter().filter(|name| !renamed(name)) {
-                beside.entry(name).or_insert_with(|| f.name.clone());
+    let live: HashSet<&str> = st.bodies.iter().map(|b| b.name.as_str()).collect();
+    let makers: Vec<(&String, u64)> = sources.iter().filter_map(|source| Some((source, st.body(source)?.feature))).collect();
+    // Per source: the feature that holds its name, and the first feature whose name for it is that body.
+    let mut held: std::collections::HashMap<&str, (u64, usize)> = std::collections::HashMap::new();
+    let mut found = Vec::new();
+    for (i, f) in s.doc.features.iter().enumerate() {
+        let names = bodies_used(f);
+        let gone: Vec<&String> = names.iter().filter(|name| wanted(name) && !live.contains(name.as_str())).collect();
+        if gone.is_empty() {
+            continue;
+        }
+        let by_feature = f.feature_body_ids();
+        for &(source, maker) in &makers {
+            if !names.contains(source) && !by_feature.iter().any(|id| id.0 == maker) {
+                continue;
+            }
+            let (holder, from) = *held.entry(source.as_str()).or_insert_with(|| {
+                let holder = join_piece_owner(s, &st, source).unwrap_or(maker);
+                let at = s.doc.features.iter().position(|f| f.id == holder);
+                (holder, first_reference(s, at, source, &split_pieces(s, holder)))
+            });
+            if f.id != holder && from <= i {
+                found.extend(gone.iter().map(|name| UsedTogether { source: source.clone(), name: (*name).clone(), feature: f.name.clone() }));
             }
         }
     }
-    beside
+    found
+}
+
+/// The bodies feature `f` uses by name, a Combine's target left out. Bodies picked as its targets stand
+/// in place of its participants, as when it is built.
+fn bodies_used(f: &solidcraft_doc::Feature) -> Vec<String> {
+    if let FeatureKind::Combine { tools, .. } = &f.kind {
+        return tools.iter().map(|tool| tool.0.clone()).collect();
+    }
+    let mut names = f.kind.input_bodies();
+    let picked = match &f.kind {
+        FeatureKind::Extrude { targets, .. }
+        | FeatureKind::Revolve { targets, .. }
+        | FeatureKind::Loft { targets, .. }
+        | FeatureKind::Sweep { targets, .. }
+        | FeatureKind::Pipe { targets, .. }
+        | FeatureKind::SolidSweep { targets, .. }
+        | FeatureKind::Emboss { targets, .. }
+        | FeatureKind::Coil { targets, .. }
+        | FeatureKind::CellGrid { targets, .. }
+        | FeatureKind::LivingHinge { targets, .. }
+        | FeatureKind::Thicken { targets, .. } => !targets.is_empty(),
+        _ => false,
+    };
+    if !picked {
+        names.extend(f.participants.iter().cloned());
+    }
+    if let FeatureKind::Sketch { sketch, .. } = &f.kind {
+        names.extend(sketch.linked_bodies().into_iter().map(str::to_string));
+    }
+    names.extend(solidcraft_doc::feature_face_anchor_bodies(f));
+    names
 }
 
 /// Whether a feature past the history marker makes a body called `name`: no result shows that body,
@@ -4383,8 +4429,9 @@ fn apply_feature_body_renames(
 /// Rename the body `given` (or the body a placed copy's name shows) to `name`. With
 /// `move_removed`, a body a Remove feature removed, or another feature used up, under `name` moves
 /// aside first ([`move_removed_body_aside`]), and the name is refused when it can't. So is the name of a
-/// body that a feature uses together with this one ([`named_beside`]). Without `move_removed`, the name of a
-/// removed body is refused, and that of a used-up or suppressed body is not looked at.
+/// body that isn't in the model and that a feature uses together with this one ([`used_together`]).
+/// Without `move_removed`, the name of a removed body is refused, and that of a used-up body or one that
+/// isn't in the model is not looked at.
 pub(super) fn rename_one(s: &mut Session, cmd: &str, given: &str, name: &str, move_removed: bool) -> Result<BodyRenamed> {
     // A placed copy's name (`KB (K:2)`, the name the browser lists a pasted placement's body by)
     // means the body it shows, as appearance.assign takes it (#9740): renaming it renames that body,
@@ -4423,11 +4470,11 @@ pub(super) fn rename_one(s: &mut Session, cmd: &str, given: &str, name: &str, mo
             false
         }
     };
-    if move_removed && let Some(user) = named_beside(s, std::slice::from_ref(&old)).get(name) {
+    if move_removed && let Some(UsedTogether { feature, .. }) = used_together(s, std::slice::from_ref(&old), |n| n == name).first() {
         return Err(bad(
             cmd,
             format!(
-                "`{user}` uses both `{old}` and a body called `{name}` that isn't in the model now (its feature is suppressed or fails), so they can't share that name; choose a different body name"
+                "`{feature}` uses both `{old}` and a body called `{name}` that isn't in the model now (its feature is suppressed or fails), so they can't share that name; choose a different body name"
             ),
         ));
     }
@@ -7007,9 +7054,8 @@ mod tests {
         assert!(s.model.results.iter().all(|r| r.error.is_none()));
     }
 
-    /// Boxes `A` and `peg`, 20 x 12 x 8 each, that overlap by 8, and `JoinBox`, 8 x 6 x 8 and 6 of it
-    /// above them, which joins them: 3,360 mm³ in one body. `Boxpeg`, which makes `peg`, is suppressed.
-    fn joined_with_a_suppressed_target() -> Session {
+    /// Boxes `A` and `peg`, 20 x 12 x 8 each, that overlap by 8.
+    fn overlapping_a_and_peg() -> Session {
         let mut s = Session::default();
         for (name, x) in [("A", 0), ("peg", 12)] {
             run(
@@ -7018,55 +7064,118 @@ mod tests {
                 json!({"length": 20, "width": 12, "height": 8, "corner": [x, 0, 0], "operation": "new", "body_name": name, "name": format!("Box{name}")}),
             );
         }
-        run(
-            &mut s,
-            "solid.box",
-            json!({"length": 8, "width": 6, "height": 8, "corner": [10, 3, 6], "operation": "join", "targets": ["A", "peg"], "name": "JoinBox"}),
-        );
-        assert!((volume_of(&mut s, "A") - 3360.0).abs() < 1e-6);
-        run(&mut s, "timeline.suppress", json!({"features": ["Boxpeg"], "suppressed": true}));
-        assert_eq!(names(&s), ["A"]);
         s
     }
 
-    /// A join uses `A` and the suppressed `peg` (#41557): with A renamed to `peg` it would use one name
-    /// twice, and all bodies were gone without a message. The rename says which feature needs both and
-    /// changes nothing; a list takes the next free number. Either way the join is whole again once `peg`
-    /// is back.
+    fn suppress_peg(s: &mut Session, suppressed: bool) {
+        run(s, "timeline.suppress", json!({"features": ["Boxpeg"], "suppressed": suppressed}));
+    }
+
+    fn sorted_volumes(s: &mut Session) -> Vec<f64> {
+        let measured = run(s, "inspect.measure", json!({}));
+        let mut volumes: Vec<f64> = measured["bodies"].as_array().unwrap().iter().map(|b| b["volume_mm3"].as_f64().unwrap()).collect();
+        volumes.sort_by(f64::total_cmp);
+        volumes
+    }
+
+    /// One feature uses `A` and `peg`, whose box is suppressed (#41557). With A renamed to `peg` it used
+    /// one name twice: a join left no body at all, a cut with both as tools lost one cut, each without a
+    /// message. The rename names the feature and changes nothing; a list takes the next free number.
+    /// Either way the design is whole once `peg` is back.
     #[test]
-    fn renaming_a_body_to_the_name_of_a_suppressed_body_joined_with_it_is_refused() {
-        for list in [false, true] {
-            let mut s = joined_with_a_suppressed_target();
-            let before = serde_json::to_value(&*s.doc).unwrap();
-            let kept = if list {
-                run(&mut s, "body.rename", json!({"bodies": ["A"], "name": "peg"}));
-                "peg (2)"
-            } else {
-                let error = s.execute("body.rename", &json!({"body": "A", "name": "peg"})).unwrap_err().to_string();
-                assert!(error.contains("`JoinBox`") && error.contains("`A`") && error.contains("`peg`"), "{error}");
-                assert_eq!(serde_json::to_value(&*s.doc).unwrap(), before);
-                "A"
-            };
-            assert_eq!(names(&s), [kept]);
-            run(&mut s, "timeline.suppress", json!({"features": ["Boxpeg"], "suppressed": false}));
-            assert_eq!(names(&s), [kept]);
-            assert!(s.model.results.iter().all(|r| r.error.is_none()));
-            let volume = volume_of(&mut s, kept);
-            assert!((volume - 3360.0).abs() < 1e-6, "{volume}");
+    fn renaming_a_body_to_the_name_of_a_suppressed_body_used_with_it_is_refused() {
+        let join = json!({"length": 8, "width": 6, "height": 8, "corner": [10, 3, 6], "operation": "join", "name": "Both"});
+        let with = |more: Value| {
+            let mut p = join.clone();
+            p.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            p
+        };
+        // 2 x 1,920, less the 768 both hold, and 6 of the third box's 8 above them: 3,360.
+        for (command, params, expected) in [
+            ("solid.box", with(json!({"targets": ["A", "peg"]})), vec![3360.0]),
+            ("solid.box", with(json!({"targets": ["peg"], "target_features": ["BoxA"]})), vec![3360.0]),
+            // The upper 4 of both, 32 x 12 x 4, cut from a 40 x 12 x 8 block: 3,840 - 1,536.
+            (
+                "solid.combine",
+                json!({"target": "Block", "tools": ["A", "peg"], "operation": "cut", "keep_tools": true, "name": "Both"}),
+                vec![1920.0, 1920.0, 2304.0],
+            ),
+        ] {
+            for list in [false, true] {
+                let mut s = overlapping_a_and_peg();
+                if command == "solid.combine" {
+                    run(
+                        &mut s,
+                        "solid.box",
+                        json!({"length": 40, "width": 12, "height": 8, "corner": [0, 0, 4], "operation": "new", "body_name": "Block"}),
+                    );
+                }
+                run(&mut s, command, params.clone());
+                let whole = |s: &mut Session| {
+                    let volumes = sorted_volumes(s);
+                    assert_eq!(volumes.len(), expected.len(), "{params}: {volumes:?}");
+                    assert!(volumes.iter().zip(&expected).all(|(a, b)| (a - b).abs() < 1e-6), "{params}: {volumes:?}");
+                };
+                whole(&mut s);
+                suppress_peg(&mut s, true);
+                let before = serde_json::to_value(&*s.doc).unwrap();
+                if list {
+                    let renamed = run(&mut s, "body.rename", json!({"bodies": ["A"], "name": "peg"}));
+                    assert_eq!(renamed["name"], "peg (2)", "{params}: {renamed}");
+                } else {
+                    let error = s.execute("body.rename", &json!({"body": "A", "name": "peg"})).unwrap_err().to_string();
+                    assert!(error.contains("`Both`") && error.contains("`A`") && error.contains("`peg`"), "{params}: {error}");
+                    assert_eq!(serde_json::to_value(&*s.doc).unwrap(), before);
+                }
+                suppress_peg(&mut s, false);
+                assert!(s.model.results.iter().all(|r| r.error.is_none()));
+                whole(&mut s);
+            }
         }
     }
 
-    /// The name of a suppressed body that no feature uses together with the renamed one stays free, in
-    /// both forms, as the alternatives of a configuration table need. The join's own two bodies stay
-    /// apart.
+    /// The same for a sketch that projects both bodies: each keeps its own outline.
+    #[test]
+    fn renaming_a_body_to_the_name_of_a_suppressed_body_projected_with_it_is_refused() {
+        use std::collections::BTreeSet;
+        let mut s = overlapping_a_and_peg();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Outlines"}));
+        run(&mut s, "sketch.project", json!({"refs": [{"body": "A"}, {"body": "peg"}]}));
+        run(&mut s, "sketch.finish", json!({}));
+        let projected = |s: &Session| -> BTreeSet<String> {
+            match &s.doc.find_feature("Outlines").unwrap().kind {
+                solidcraft_doc::FeatureKind::Sketch { sketch, .. } => sketch.linked_bodies().into_iter().map(str::to_string).collect(),
+                other => panic!("not a sketch: {other:?}"),
+            }
+        };
+        assert_eq!(projected(&s), BTreeSet::from(["A".to_string(), "peg".to_string()]));
+        suppress_peg(&mut s, true);
+        let error = s.execute("body.rename", &json!({"body": "A", "name": "peg"})).unwrap_err().to_string();
+        assert!(error.contains("`Outlines`"), "{error}");
+        run(&mut s, "body.rename", json!({"bodies": ["A"], "name": "peg"}));
+        assert_eq!(projected(&s), BTreeSet::from(["peg".to_string(), "peg (2)".to_string()]));
+    }
+
+    /// The name of a suppressed body stays free for a body that no feature uses together with it, alone
+    /// and in a list, where only the joined body takes the next number.
     #[test]
     fn renaming_a_body_to_the_name_of_a_suppressed_body_nothing_uses_with_it_is_accepted() {
-        for params in [json!({"body": "D", "name": "peg"}), json!({"bodies": ["D"], "name": "peg"})] {
-            let mut s = joined_with_a_suppressed_target();
+        for (params, expected) in [
+            (json!({"body": "D", "name": "peg"}), ["A", "peg"]),
+            (json!({"bodies": ["D"], "name": "peg"}), ["A", "peg"]),
+            (json!({"bodies": ["D", "A"], "name": "peg"}), ["peg (2)", "peg"]),
+        ] {
+            let mut s = overlapping_a_and_peg();
+            run(
+                &mut s,
+                "solid.box",
+                json!({"length": 8, "width": 6, "height": 8, "corner": [10, 3, 6], "operation": "join", "targets": ["A", "peg"], "name": "Both"}),
+            );
+            suppress_peg(&mut s, true);
             run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [60, 0, 0], "operation": "new", "body_name": "D"}));
             let renamed = run(&mut s, "body.rename", params);
             assert_eq!(renamed["name"], "peg", "{renamed}");
-            assert_eq!(names(&s), ["A", "peg"]);
+            assert_eq!(names(&s), expected);
             assert!((volume_of(&mut s, "peg") - 1000.0).abs() < 1e-6);
         }
     }
