@@ -157,6 +157,50 @@ fn renamed_bodies_keep_their_new_names() {
     }
 }
 
+/// A copy somebody renamed, gave a material and moved stays that copy while either picked body is out of the model, and
+/// is back with its name, material and place when its body is. The other copies keep their names too. With one and
+/// two copies of each body, and a copy of either renamed.
+#[test]
+fn copies_get_their_names_back_when_their_body_does() {
+    for (count, own, x) in [(2, "Bar box", 40.0), (3, "Bar box", 40.0), (2, "Rail box", 0.0), (3, "Rail box", 0.0)] {
+        let mut s = rail_and_bar();
+        row(&mut s, &["Rail", "Bar"], ALONG_Y, count, 30);
+        let place = [x, 30.0 * f64::from(count - 1), 0.0];
+        let copy = bodies(&s).into_iter().find(|b| b.3 == place).unwrap().0;
+        run(&mut s, "body.rename", json!({"body": copy, "name": "Mine"}));
+        material(&mut s, "Mine", "Copper");
+        run(&mut s, "solid.move", json!({"bodies": ["Mine"], "translate": [0, 0, 50], "name": "Lift"}));
+        let mine = ("Mine".to_string(), "Copper".to_string(), 4000.0, [place[0], place[1], 50.0]);
+        let named = bodies(&s);
+        assert!(named.len() == 2 * count as usize && named.contains(&mine), "{count}, {own}: {named:?}");
+        let want: Vec<_> = named.iter().map(|b| (b.0.as_str(), b.1.as_str(), b.2, b.3)).collect();
+        for gone in ["Rail box", "Bar box", "Rail box"] {
+            let what = format!("{count} in a row, a copy of {own} is Mine, {gone}");
+            run(&mut s, "timeline.suppress", json!({"feature": gone, "suppressed": true}));
+            let left = bodies(&s);
+            assert!(left.len() == count as usize && left.iter().all(|b| named.contains(b)), "{what} out: {left:?}");
+            assert_eq!(left.contains(&mine), gone != own, "{what} out: {left:?}");
+            run(&mut s, "timeline.suppress", json!({"feature": gone, "suppressed": false}));
+            holds(&mut s, &want, &format!("{what} back"));
+        }
+    }
+}
+
+/// While the copies touch their originals their names wait, and are theirs again once they are apart.
+#[test]
+fn copies_that_touched_their_bodies_get_their_names_back() {
+    let mut s = rail_and_bar();
+    row(&mut s, &["Rail", "Bar"], ALONG_Y, 3, 30);
+    let copy = bodies(&s).into_iter().find(|b| b.3 == [40.0, 30.0, 0.0]).unwrap().0;
+    run(&mut s, "body.rename", json!({"body": copy, "name": "Mine"}));
+    let named = bodies(&s);
+    let want: Vec<_> = named.iter().map(|b| (b.0.as_str(), b.1.as_str(), b.2, b.3)).collect();
+    spacing(&mut s, 20);
+    holds(&mut s, &[("Rail", PLAIN, 12000.0, [0.0, 0.0, 0.0]), ("Bar", "Steel", 12000.0, [40.0, 0.0, 0.0])], "touching");
+    spacing(&mut s, 30);
+    holds(&mut s, &want, "apart again");
+}
+
 /// A design saved by 0.74.0, whose Move and material name the piece with `Bar` `Rail (2)`: it opens so, keeps so
 /// through edits of the pattern and in a copy of the steps, and only a pattern made now has the new names.
 #[test]

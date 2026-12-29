@@ -8358,7 +8358,7 @@ impl Feature {
                 .collect();
             // Fewer names than places were stored for a Join's pieces one after another, so none of
             // them is a skipped copy's (#36370).
-            if join && !self.pattern_names_by_place && self.body_names.len() < copies {
+            if join && !self.pattern_names_by_place && (self.body_names.len() < copies || self.pieces_keep_bodies()) {
                 names.iter_mut().for_each(String::clear);
             }
             for (name, &slot) in made.iter().zip(&layout.made_slots) {

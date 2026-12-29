@@ -3279,7 +3279,8 @@ impl ModelState {
         // One that chose the piece by its size or its record says so already.
         let split_chose = matches!(f.kind, FeatureKind::Split { .. }) && self.name_kept_by.contains_key(&f.id);
         let mut kept_by = None;
-        if !matches!(f.kind, FeatureKind::Split { keep_name_at: Some(_), .. }) {
+        // The pieces of a joined Pattern that keep their bodies' names are in order already.
+        if !matches!(f.kind, FeatureKind::Split { keep_name_at: Some(_), .. }) && !f.pieces_keep_bodies() {
             if !f.shell_piece_order {
                 kept_by = crate::lineage::order_lumps(&mut self.bodies, &origin, split_chose);
             } else {
@@ -7339,7 +7340,7 @@ fn hash_feature_json(f: &Feature, steps: &ImportDigests, h: &mut impl Hasher) ->
         return None;
     }
     if matches!(f.kind, FeatureKind::MeshImport { .. }) {
-        feature_json(f, steps).hash(h);
+        keyed_feature_json(f, steps).hash(h);
         return None;
     }
     let seen = steps.texts.features.lock().unwrap_or_else(|e| e.into_inner()).get(&f.id).cloned();
@@ -7351,11 +7352,18 @@ fn hash_feature_json(f: &Feature, steps: &ImportDigests, h: &mut impl Hasher) ->
     }
     #[cfg(test)]
     cost_tests::count_written();
-    let json = feature_json(f, steps);
+    let json = keyed_feature_json(f, steps);
     json.hash(h);
     let entry = Arc::new((f.clone(), json, param_names(f)));
     FingerprintTexts::keep(&steps.texts.features, f.id, entry.clone());
     Some(entry)
+}
+
+/// [`feature_json`] for a feature's key. A joined Pattern whose pieces keep their bodies' names (#41807) says so here;
+/// one that names them as before is written as it was, so its saved result holds.
+fn keyed_feature_json(f: &Feature, steps: &ImportDigests) -> String {
+    let json = feature_json(f, steps);
+    if f.pieces_keep_bodies() { json + "|pieces keep their bodies' names" } else { json }
 }
 
 /// An Import feature as it was written out to be fingerprinted: the feature without its STEP text
@@ -7536,16 +7544,7 @@ fn feature_json(f: &Feature, steps: &ImportDigests) -> String {
     // document serialization or the full Feature equality used by history and script replay.
     // How an older feature finds its sheet is left out too: the result a design was saved with
     // holds, and the mark goes only where it changes nothing (`Document::with_sheet_bodies`).
-    // So is the mark of a joined Pattern that names its pieces as before: its saved result holds. One
-    // whose pieces keep their bodies' names says so instead.
-    if f.pieces_keep_bodies() {
-        return written_feature(f, steps) + "|pieces keep their bodies' names";
-    }
-    written_feature(f, steps)
-}
-
-/// [`feature_json`] as builds before #41807 wrote it.
-fn written_feature(f: &Feature, steps: &ImportDigests) -> String {
+    // So is the mark of a Pattern that names its pieces as before (see `keyed_feature_json`).
     let definition;
     // The grids its copies had count only where they number a copy otherwise (`kept_apart`).
     let f = if f.requested_body_names.is_empty()
@@ -17582,12 +17581,16 @@ fn join_pattern_copies(
     let Some(kept) = st.bodies.get(*first).cloned() else { return Ok(()) };
     let all_surfaces = group.iter().all(|i| st.bodies.get(*i).is_some_and(ModelBody::is_surface));
     let others: Vec<Traced> = rest.iter().filter_map(|i| st.bodies.get(*i).map(ModelBody::traced)).collect();
-    let (joined, _) = join_union_batch(&kept.traced(), &others, true).map_err(|e| DocError::Invalid(format!("joining the pattern's copies: {e}")))?;
+    let base = kept.traced();
+    let (joined, _) = join_union_batch(&base, &others, true).map_err(|e| DocError::Invalid(format!("joining the pattern's copies: {e}")))?;
     let pieces = joined.body.lumps()?;
     let lineages = crate::lineage::Lineage::lumps(&joined.body, joined.lineage.as_ref(), &pieces);
     let sources: Vec<String> = group.iter().filter_map(|i| st.bodies.get(*i).map(|b| b.name.clone())).collect();
-    if f.pieces_keep_bodies() && pieces.len() > 1 {
-        let outputs = join_kept_bodies(st, f, &group, before, bodies.len(), &joined, pieces, lineages, all_surfaces);
+    if f.pieces_keep_bodies() {
+        let operands = |t: &Traced| t.lineage.as_ref().map_or(0, |lineage| lineage.operands.len());
+        let operands: Vec<usize> = std::iter::once(operands(&base)).chain(others.iter().map(operands)).collect();
+        let holding = joined.lineage.as_ref().map(|lineage| lineage.lumps_holding(&operands, &pieces)).unwrap_or_default();
+        let outputs = join_kept_bodies(st, f, &group, before, bodies.len(), &holding, pieces, lineages, all_surfaces);
         return joined_threads(st, &sources, &outputs);
     }
     let mut outputs = vec![kept.name.clone()];
@@ -17627,7 +17630,9 @@ fn join_pattern_copies(
 /// The `pieces` that joining the bodies `group` of a Pattern of several bodies left (those before `before` are
 /// the picked ones), put in their place: a piece that holds a picked body is that body, with its name and place;
 /// where it holds several, it is the first of them in the model, in whatever order they were picked, and the others
-/// go. The pieces that hold none are named as copies of the first. Returns the names of all pieces.
+/// go. The pieces that hold none are named as copies of the first, each by the place of its first copy, so the names
+/// of copies that touch or are left out wait in theirs. `holding` says which piece has each body of `group`. Returns
+/// the names of all pieces.
 #[allow(clippy::too_many_arguments)]
 fn join_kept_bodies(
     st: &mut ModelState,
@@ -17635,7 +17640,7 @@ fn join_kept_bodies(
     group: &[usize],
     before: usize,
     picked: usize,
-    joined: &Traced,
+    holding: &[Option<usize>],
     pieces: Vec<Body>,
     lineages: Vec<Option<crate::lineage::Lineage>>,
     all_surfaces: bool,
@@ -17646,19 +17651,24 @@ fn join_kept_bodies(
     let base = first.name.clone();
     for (nth, (_, body)) in picks.iter().enumerate() {
         // The first one always has a piece, as the join is made into it.
-        let piece = piece_with(body, joined, &pieces).or_else(|| if nth == 0 { owners.iter().position(Option::is_none) } else { None });
+        let piece = holding.get(nth).copied().flatten().or_else(|| only_piece_around(body, &pieces));
+        let piece = piece.or_else(|| if nth == 0 { owners.iter().position(Option::is_none) } else { None });
         if let Some(owner) = piece.and_then(|k| owners.get_mut(k)) {
             owner.get_or_insert(nth);
         }
     }
-    // A body told apart by its faces: each piece that is one is named through a stage of its own, so that it never
-    // trades its name with a copy; the copies are ordered among themselves by their faces.
-    let mut own = crate::lineage::Lineage::pieces(&joined.body, joined.lineage.as_ref(), &pieces);
+    // The place of each piece's first copy, where the history tells every copy.
+    let mut firsts = vec![usize::MAX; pieces.len()];
+    let layout = st.pattern_body_layouts.remove(&f.id).filter(|layout| layout.made_slots.len() == group.len().saturating_sub(picks.len()));
+    for (piece, place) in holding.iter().skip(picks.len()).zip(layout.iter().flat_map(|layout| &layout.made_slots)) {
+        if let Some(first) = piece.and_then(|k| firsts.get_mut(k)) {
+            *first = (*first).min(*place);
+        }
+    }
     let (mut names, mut loose) = (vec![String::new(); picks.len()], Vec::new());
-    for (k, ((piece, lineage), owner)) in pieces.into_iter().zip(lineages).zip(owners).enumerate() {
+    for (((piece, lineage), owner), first) in pieces.into_iter().zip(lineages).zip(owners).zip(firsts) {
         match owner.and_then(|nth| Some((nth, picks.get(nth)?))) {
             Some((nth, (place, picked))) => {
-                let lineage = own.get_mut(k).and_then(Option::take);
                 let mut body = ModelBody::new(picked.name.clone(), piece, picked.feature).with_lineage(lineage);
                 body.sheet = all_surfaces;
                 if let Some(slot) = st.bodies.get_mut(*place) {
@@ -17668,8 +17678,15 @@ fn join_kept_bodies(
                     name.clone_from(&picked.name);
                 }
             }
-            None => loose.push((piece, lineage)),
+            None => loose.push((first, piece, lineage)),
         }
+    }
+    loose.sort_by_key(|(first, ..)| *first);
+    if let Some(PatternBodyLayout { copies_per_source, .. }) = layout
+        && loose.iter().all(|(first, ..)| *first != usize::MAX)
+    {
+        let made_slots = loose.iter().map(|(first, ..)| *first).collect();
+        st.pattern_body_layouts.insert(f.id, PatternBodyLayout { copies_per_source, made_slots });
     }
     // The copies go, and so do the picked bodies that grew into another one.
     let kept: std::collections::BTreeSet<usize> =
@@ -17682,7 +17699,7 @@ fn join_kept_bodies(
     let mut outputs: Vec<String> = names.into_iter().filter(|name| !name.is_empty()).collect();
     let places = joined_name_places(st, f, picked, loose.len());
     let mut taken = BodyNames::new(st);
-    for (output, (piece, lineage)) in loose.into_iter().enumerate() {
+    for (output, (_, piece, lineage)) in loose.into_iter().enumerate() {
         let name = match places.get(output) {
             Some(place) => pattern_copy_name(&mut taken, f, Some(*place), &base),
             None => copy_body_name(st, f, output, &base),
@@ -17695,12 +17712,9 @@ fn join_kept_bodies(
     outputs
 }
 
-/// Which of `pieces`, the lumps of `joined`, holds `body`, one of the bodies joined: the one with a face of it. Where
-/// none has one, or no history says so, the only one whose box holds the body's.
-fn piece_with(body: &ModelBody, joined: &Traced, pieces: &[Body]) -> Option<usize> {
-    if let Some(k) = joined.lineage.as_ref().and_then(|lineage| lineage.lumps_with_faces_of(&body.name, pieces).into_iter().position(|has| has)) {
-        return Some(k);
-    }
+/// Which of `pieces` holds `body`, one of the bodies joined into them, where no history says so: the only one whose
+/// box holds the body's.
+fn only_piece_around(body: &ModelBody, pieces: &[Body]) -> Option<usize> {
     let own = body.body.exact_bounds().ok()?;
     let mut around = pieces.iter().enumerate().filter(|(_, piece)| {
         piece.exact_bounds().is_ok_and(|bounds| {
@@ -31531,9 +31545,13 @@ fn pattern_bodies(
     }
     st.pattern_body_layouts.remove(&f.id);
     // A left-out source keeps the layout too: its stored names can be of a higher count, and
-    // `bodies_skipped_by_patterns` must not read those as copies the pattern skips.
+    // `bodies_skipped_by_patterns` must not read those as copies the pattern skips. A Join whose
+    // pieces keep their bodies' names finds each piece's copies by it (`join_kept_bodies`).
     if let FeatureKind::Pattern { pattern, join, .. } = &f.kind
-        && (!skipped_instances(pattern).is_empty() || !skipped_members(pattern).is_empty() || (!join && !left_out.is_empty()))
+        && (!skipped_instances(pattern).is_empty()
+            || !skipped_members(pattern).is_empty()
+            || (!join && !left_out.is_empty())
+            || f.pieces_keep_bodies())
     {
         st.pattern_body_layouts.insert(f.id, PatternBodyLayout { copies_per_source: mats.len(), made_slots });
     }
