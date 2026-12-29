@@ -452,13 +452,7 @@ fn blend_edges(on: &Body, at: &[usize], blend: usize, steps: Steps<'_>) -> Resul
         Ok(made) => made.made,
         Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
         Err(Error::TooLarge { why, at, .. }) => return Ok(Through::TooLarge { why, at }),
-        Err(Error::NoRoom) => {
-            return Ok(Through::TooLarge {
-                why: None,
-                at: None,
-            })
-        }
-        // the same refusal with its reason, and the edge where the kernel names one
+        // no room, with its reason, and the edge where the kernel names one
         Err(Error::NoRoomBecause { why, at, .. }) => {
             return Ok(Through::TooLarge {
                 why: Some(why),
@@ -467,6 +461,12 @@ fn blend_edges(on: &Body, at: &[usize], blend: usize, steps: Steps<'_>) -> Resul
                     RefusedAt::Point(_) => None,
                 }),
             });
+        }
+        Err(e) if e.is_no_room() => {
+            return Ok(Through::TooLarge {
+                why: None,
+                at: None,
+            })
         }
         Err(_) => return Ok(Through::Refused),
     };
@@ -1028,8 +1028,35 @@ pub(super) fn separate_square_runs(
     size: f64,
     curved: bool,
 ) -> Result<Option<Vec<usize>>> {
-    with_body("separate_square_runs", body, |k, b| {
+    // one run of joined edges, as most blends are, is told from the body as it is
+    let runs = read_body("separate_square_runs", body, |_, b| {
         let edge_order = order.map_or_else(|| b.edge_list().to_vec(), |o| o.edges.clone());
+        let mut ends = Vec::new();
+        for &i in edges {
+            match edge_order.get(i) {
+                Some(&e) if b.edge_list().contains(&e) => {
+                    ends.push([edge::start_vertex(b, e)?, edge::end_vertex(b, e)?]);
+                }
+                _ => return Ok(None),
+            }
+        }
+        let run = joined_runs(&ends);
+        Ok(run.iter().any(|&r| r != 0).then_some(run))
+    })?;
+    let Some(run) = runs else {
+        return Ok(None);
+    };
+    // the rest on a copy: opened to change, the body itself would count as changed, and the result
+    // of a later try of this blend would not be kept ([`crate::body::expecting_unchanged`])
+    let (copy, mapped) = match order {
+        Some(o) => {
+            let (copy, mapped, _) = body.copy_counted_with_order(o)?;
+            (copy, Some(mapped))
+        }
+        None => (body.copy()?, None),
+    };
+    with_body("separate_square_runs", &copy, |k, b| {
+        let edge_order = mapped.map_or_else(|| b.edge_list().to_vec(), |o| o.edges.clone());
         let mut picked = Vec::with_capacity(edges.len());
         for &i in edges {
             match edge_order.get(i) {
@@ -1037,16 +1064,10 @@ pub(super) fn separate_square_runs(
                 _ => return Ok(Ok(None)),
             }
         }
-        let mut ends = Vec::with_capacity(picked.len());
         for &e in &picked {
             if solidcore::blend::fillet_solver::p5::is_concave_edge(k, b, e)? {
                 return Ok(Ok(None));
             }
-            ends.push([edge::start_vertex(b, e)?, edge::end_vertex(b, e)?]);
-        }
-        let run = joined_runs(&ends);
-        if run.iter().all(|&r| r == 0) {
-            return Ok(Ok(None));
         }
         let asked = if curved {
             SquareRuns::BesideAny
