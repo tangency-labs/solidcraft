@@ -4199,12 +4199,12 @@ impl OffsetExecutive {
     }
 
     /// Where continuing the moved face's old neighbours crosses a kept plane at a
-    /// four-face vertex: the corner they would meet the moved face in, past that plane. In the cycle `moved, a, c, b`, `c` touches `moved` only
-    /// at the vertex. Its crease with `a` or `b` must become a new edge of the moved
-    /// face if the new intersection of `a` and `b` lies across `c` from that old edge.
-    /// Joining a different corner does not construct that edge: leave this move to
-    /// the operation without the join. Ordinary three-face corners and the five-face
-    /// corner being joined do not have this event.
+    /// four-face vertex: the corner they would meet the moved face in, past that plane. In the
+    /// cycle `moved, a, c, b`, `c` touches `moved` only at the vertex. Its crease with `a` or `b`
+    /// must become a new edge of the moved face if the new intersection of `a` and `b` lies across
+    /// `c` from that old edge. Joining a different corner does not construct that edge: leave this
+    /// move to the operation without the join. Ordinary three-face corners and the five-face corner
+    /// being joined do not have this event.
     pub(crate) fn kept_creases_crossed(
         &self,
         kernel: &Kernel,
