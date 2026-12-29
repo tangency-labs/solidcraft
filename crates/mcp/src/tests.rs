@@ -3556,6 +3556,36 @@ fn save_overwrite_replaces_a_design_file_changed_on_disk() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// #43621: with the folders an agent gets by default it still discards recovery copies, and a batch
+/// that is taken back keeps the one it recovered.
+#[test]
+fn an_agent_discards_recovery_copies_with_its_default_folders() {
+    let recovery = solidcraft_engine::io::vfs::temp_dir().join(format!("solidcraft-mcp-recovery-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&recovery);
+    std::fs::create_dir_all(&recovery).unwrap();
+    let copy = || {
+        let mut lost = app_session();
+        lost.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        let mut saver = solidcraft_engine::recovery::Autosaver::new(&recovery, std::time::Duration::ZERO).unwrap();
+        assert!(saver.save(&lost).unwrap());
+        drop(saver);
+        solidcraft_engine::recovery::orphans(&recovery).pop().unwrap().id
+    };
+    let left = || solidcraft_engine::recovery::orphans(&recovery).len();
+    let mut s = Server::new(Box::new(Headless::new(app_session()))).with_path_scope(Some(crate::agent_scope_with(Some(recovery.clone()), [])));
+    let id = copy();
+    let recover = json!({"command": "doc.recover", "params": {"dir": recovery, "id": id, "discard": true}});
+    let bad = json!({"command": "solid.extrude", "params": {"sketch": "none", "distance": 1}});
+    let failed = raw_tool(&mut s, "batch", json!({"commands": [recover, bad]}));
+    assert_eq!((&failed["result"]["isError"], left()), (&json!(true), 1), "{failed}");
+    tool(&mut s, "batch", json!({"commands": [recover]}));
+    assert_eq!(left(), 0);
+    let id = copy();
+    tool(&mut s, "execute", json!({"command": "doc.recovery_discard", "params": {"dir": recovery, "id": id}}));
+    assert_eq!(left(), 0);
+    let _ = std::fs::remove_dir_all(&recovery);
+}
+
 /// #40683: on Windows no file could be saved in the scratch folder while the server held it open,
 /// so every screenshot without a `path` failed. Each picture has a folder of its own inside it,
 /// which goes with the picture.
