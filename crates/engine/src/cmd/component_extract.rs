@@ -505,28 +505,62 @@ fn rename_picks_of_linked_bodies(next: &mut Session, old: &ModelState, old_bodie
     }
 }
 
-/// What the Split Bodies of the design record of the piece of a linked body that keeps its name
-/// (`Feature::name_kept_by`) names the body's feature and its face as the history that now builds the
-/// body does. `s` is the design before. One split at a time: a later one may cut a piece of an earlier.
+/// What the splits, cuts and joins of the design record of the piece of a linked body that keeps its
+/// name (`Feature::name_kept_by`) names the body's feature and its faces as the history that now builds
+/// the body does. `s` is the design before. One at a time: a later one may be on a piece of an earlier.
 fn rename_kept_pieces(next: &mut Session, s: &Session, ids: &BTreeSet<u64>) {
-    let splits: Vec<u64> =
-        next.doc.features.iter().filter(|f| !ids.contains(&f.id) && matches!(f.kind, FeatureKind::Split { .. })).map(|f| f.id).collect();
-    for id in splits {
+    let recorded = |f: &&solidcraft_doc::Feature| !ids.contains(&f.id) && f.name_kept_by.as_ref().is_some_and(|record| !record.is_empty());
+    let features: Vec<u64> = next.doc.features.iter().filter(recorded).map(|f| f.id).collect();
+    for id in features {
         let Some(f) = next.doc.feature(id) else { continue };
-        let (FeatureKind::Split { body, .. }, Some(record)) = (&f.kind, &f.name_kept_by) else { continue };
-        let (was, now) = (s.model.state_before(id), next.model.state_before(id));
-        let Some(now) = now.body(body.as_ref()).filter(|b| ids.contains(&b.feature)) else { continue };
-        let renamed_piece = |piece: &String| {
-            let face = renamed(&was, &[now], piece, Vec3::ZERO)?;
-            Some(solidcraft_doc::naming::strip_piece(&face).to_string())
+        let Some(record) = &f.name_kept_by else { continue };
+        let split = match &f.kind {
+            FeatureKind::Split { body, .. } => Some(body.as_ref()),
+            _ => None,
         };
-        let record: Vec<(u64, String)> =
-            record.iter().map(|(_, piece)| (now.feature, renamed_piece(piece).unwrap_or_else(|| piece.clone()))).collect();
+        let (was, now) = (s.model.state_before(id), next.model.state_before(id));
+        let mut moved: Vec<(u64, String)> = Vec::new();
+        for (maker, piece) in record {
+            let mut found: BTreeMap<u64, String> = BTreeMap::new();
+            for old in was.bodies.iter().filter(|b| split.map_or(b.feature == *maker, |body| b.name == body)) {
+                let Some(new) = now.body(&old.name).filter(|b| ids.contains(&b.feature)) else { continue };
+                // Of several bodies one feature made, the one that has the face tells its name.
+                match renamed_piece(&was, old, new, piece) {
+                    Some(name) => _ = found.insert(new.feature, name),
+                    None => _ = found.entry(new.feature).or_insert_with(|| piece.clone()),
+                }
+            }
+            if found.is_empty() {
+                moved.push((*maker, piece.clone()));
+            }
+            moved.extend(found);
+        }
+        if moved == *record {
+            continue;
+        }
         if let Some(f) = next.doc_mut().feature_mut(id) {
-            f.name_kept_by = Some(record);
+            f.name_kept_by = Some(moved);
         }
         next.refresh();
     }
+}
+
+/// `piece`, what a record says of a piece of body `old` of `was`, with the faces of `old` it names
+/// called as they are on `new`. `None` when it names none of them.
+fn renamed_piece(was: &ModelState, old: &ModelBody, new: &ModelBody, piece: &str) -> Option<String> {
+    use solidcraft_doc::naming::{face_names, strip_piece};
+    let faces: BTreeMap<String, Option<String>> = face_names(old)
+        .iter()
+        .filter(|name| !name.is_empty() && piece.contains(strip_piece(name)))
+        .filter_map(|name| Some((name.clone(), Some(renamed(was, &[new], name, Vec3::ZERO)?))))
+        .collect();
+    // A split and a join record a face of the body, without the number of its piece.
+    if let Some(face) = faces.iter().filter(|(name, _)| strip_piece(name) == piece).find_map(|(_, now)| now.as_deref()) {
+        return Some(strip_piece(face).to_string());
+    }
+    // A cut records a face it made, which may be told from others by faces of the body.
+    let (no_ids, no_bodies) = (BTreeMap::new(), BTreeMap::new());
+    solidcraft_doc::remap_topology_faces(piece, &no_ids, &no_bodies, &faces).ok().filter(|now| now != piece)
 }
 
 /// Joints on the placements `own` name faces of features that are gone: give them the names of
