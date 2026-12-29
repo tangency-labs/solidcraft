@@ -1426,6 +1426,7 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
     let placement_grips = crate::place_gizmo::placement::obstacles(app, d);
     handles.extend(placement_grips.iter().copied());
     let arrow_yield_areas = crate::place_gizmo::placement::arrow_yield_areas(app, d);
+    let placement_style = crate::place_gizmo::rest_fallback_style(app, d);
     let section = crate::dialogs::section_triad(app, d);
     handles.extend(section.as_ref().and_then(|t| crate::gizmo::handles_region(proj, t)));
     let pivot = section.and_then(|t| proj.to_screen(t.center));
@@ -1903,7 +1904,7 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
                     base_dot: base_dot && clear == 0.0 && !dot_under,
                     pivot,
                     placement_grips: &arrow_yield_areas,
-                    placement_style: crate::place_gizmo::rest_fallback_style(app, d),
+                    placement_style,
                 },
                 arrow_id,
                 half_height,
