@@ -50,6 +50,12 @@ pub(crate) fn front_and_top() -> (Session, u64, [u64; 2]) {
     front_and_top_of(s)
 }
 
+/// Makes view `view`, drawn, count as out of date: its lines stay as they show, of other settings than it
+/// has. No other view goes out of date with it, as one can by a change to the model or to a parent view.
+pub(crate) fn out_of_date(s: &mut Session, view: u64) {
+    s.drawing_scenes.views.get_mut(&view).unwrap().view.view.rotation += 1.0;
+}
+
 /// Makes view `view` one the sheet can't draw yet: shaded, in a position of its own (a joint the
 /// design needn't have), which `not_drawable_apart` refuses before any joint is read. Written into
 /// the drawing as the file holds it: no command makes it.
@@ -1483,7 +1489,7 @@ fn a_previews_copy_is_told_no_box_for_a_view_never_drawn() {
 }
 
 /// A pick that follows the pointer reads the sheet as it shows, drawing nothing: with the views out
-/// of date after a change to the model it finds no line and draws no view, while a click's pick
+/// of date after a change to the model it finds no line and draws no view, while a command's pick
 /// draws them first and finds the line.
 #[test]
 fn a_line_picked_under_the_pointer_draws_no_view() {
@@ -1497,7 +1503,7 @@ fn a_line_picked_under_the_pointer_draws_no_view() {
     assert!(line_shown_at(&mut s, sheet, centre, 50.0).unwrap().is_none(), "a view out of date has no lines yet");
     assert_eq!(s.drawing_scenes.projections, projections, "following the pointer draws no view");
     assert!(!extract(&mut s, sheet).unwrap().stale.is_empty());
-    assert!(line_at(&mut s, sheet, centre, 50.0).unwrap().is_some(), "a click draws the view first");
+    assert!(line_at(&mut s, sheet, centre, 50.0).unwrap().is_some(), "a command draws the view first");
     assert!(s.drawing_scenes.projections > projections);
     // A drawing held until it is updated keeps the lines it shows, for a click and under the
     // pointer alike, as nothing will draw it meanwhile.

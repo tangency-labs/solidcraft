@@ -2251,17 +2251,20 @@ fn a_tool_click_takes_a_drawn_view_without_drawing_the_rest() {
     crate::drawing_jobs::hold(&mut h.app);
     h.frames(2);
     assert_eq!(waiting_views(&mut h), [right]);
-    // A balloon numbers components, and a centre mark or line takes holes: on the drawn view's
-    // straight edge each says so, which it can only after picking it.
+    // On the drawn view's straight edge a balloon, which numbers components, and a centre mark, which
+    // takes holes, say so, which each can only after picking it. A centre line takes the edge.
     for (tool, answer) in [
-        ("drawing.balloon", tr!("ui.drawing_balloon_tool.not_component")),
-        ("drawing.centre_mark", tr!("ui.drawing_centre_mark_tool.not_round")),
-        ("drawing.centre_line", tr!("ui.drawing_centre_line_tool.not_round")),
+        ("drawing.balloon", Some(tr!("ui.drawing_balloon_tool.not_component"))),
+        ("drawing.centre_mark", Some(tr!("ui.drawing_centre_mark_tool.not_round"))),
+        ("drawing.centre_line", None),
     ] {
         assert!(crate::drawing_workspace::start(&mut h.app, tool), "{tool}");
         h.frames(4);
         click_paper(&mut h, 125.0, 175.0);
-        assert_eq!(status(&h), Some(answer), "{tool}");
+        match answer {
+            Some(answer) => assert_eq!(status(&h), Some(answer), "{tool}"),
+            None => assert_eq!(crate::drawing_workspace::centre_line::picked(&h.app), 1, "{tool}"),
+        }
         assert_eq!(waiting_views(&mut h), [right], "{tool}");
         click_paper(&mut h, at.x as f32, at.y as f32 - 5.0);
         assert_eq!(status(&h), Some(tr!("ui.drawing_tool_view_waiting")), "{tool}");
@@ -2269,6 +2272,13 @@ fn a_tool_click_takes_a_drawn_view_without_drawing_the_rest() {
         h.step(&json!({"key": "Escape"})).unwrap();
         h.frames(2);
     }
+    // Align to Edge, which picks by itself.
+    assert!(crate::drawing_workspace::start_aligning_marks(&mut h.app, vec![1]));
+    h.frames(4);
+    click_paper(&mut h, at.x as f32, at.y as f32 - 5.0);
+    assert_eq!(status(&h), Some(tr!("ui.drawing_tool_view_waiting")), "Align to Edge");
+    h.step(&json!({"key": "Escape"})).unwrap();
+    h.frames(2);
     assert!(crate::drawing_workspace::start(&mut h.app, "drawing.dimension"));
     h.frames(4);
     h.app.status = None;

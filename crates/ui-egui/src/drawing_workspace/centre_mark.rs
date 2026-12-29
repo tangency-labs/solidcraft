@@ -82,6 +82,7 @@ fn align_on_sheet(app: &mut SolveApp, painter: &egui::Painter, at: OnScreen, mar
                 }
                 return;
             }
+            Ok(None) if edge_pick::say_if_waiting(app, sheet, point, band) => {}
             Ok(_) => app.set_status(tr!("ui.drawing_centre_mark_tool.align_pick").to_owned(), true),
             Err(error) => app.set_status(error, true),
         }

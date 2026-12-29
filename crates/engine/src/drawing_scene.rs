@@ -794,8 +794,9 @@ pub fn lines_at(s: &mut Session, sheet: u64, point_mm: Vec2, band_mm: f64, by: P
 }
 
 /// Picked for a [`LineFor::Dimension`], the first is the hidden line there, when there is one.
-/// `only_first` leaves out the others. A revolved section lies over its parent on purpose, so where the
-/// view [`hit`] there has no line in reach, the other of the two is picked through it.
+/// `only_first` leaves out the others. Of two views that lie over each other on purpose, the one under is
+/// picked where the one on top has no line in reach ([`views_picked_at`]). Drawing nothing, nothing is
+/// picked past a view still to be drawn: whether it has a line there isn't known yet ([`view_waiting_at`]).
 fn lines_in(s: &mut Session, sheet: u64, point_mm: Vec2, band_mm: f64, by: PickBy, pick: LineFor, only_first: bool) -> Result<Vec<LineHit>> {
     let draw = by == PickBy::Command;
     let d = s.drawing(CMD)?.clone();
@@ -806,29 +807,40 @@ fn lines_in(s: &mut Session, sheet: u64, point_mm: Vec2, band_mm: f64, by: PickB
     } else {
         extract(s, sheet)?
     };
-    let read = |o: &SheetObject| pick != LineFor::Cut || d.cut_only(o.object).is_none();
-    let mut views: Vec<SheetObject> = answer.objects.iter().filter(|o| o.kind == ObjectKind::View && read(o)).copied().collect();
-    let Some(view) = hit(&views, point_mm, band_mm).map(|h| h.object) else { return Ok(Vec::new()) };
     let how = LinePick { point_mm, band_mm, by, pick, only_first };
-    let lines = lines_on(s, &d, &answer, sheet, view, how)?;
-    if !lines.is_empty() {
-        return Ok(lines);
+    for view in views_picked_at(&d, &answer, how) {
+        if !draw && still_to_draw(s, &d, &answer, view) {
+            break;
+        }
+        let lines = lines_on(s, &d, &answer, sheet, view, how)?;
+        if !lines.is_empty() {
+            return Ok(lines);
+        }
     }
-    views.retain(|o| crate::drawing_view::turned_into(&d, view, o.object));
-    match hit(&views, point_mm, band_mm) {
-        Some(through) => lines_on(s, &d, &answer, sheet, through.object, how),
-        None => Ok(lines),
-    }
+    Ok(Vec::new())
+}
+
+/// The views a line at `how`'s point is looked for on, in order: the one [`hit`] there, then, as a revolved
+/// section lies over its parent on purpose, the other of the two.
+fn views_picked_at(d: &Drawing, answer: &SheetView, how: LinePick) -> Vec<u64> {
+    let read = |o: &SheetObject| how.pick != LineFor::Cut || d.cut_only(o.object).is_none();
+    let mut views: Vec<SheetObject> = answer.objects.iter().filter(|o| o.kind == ObjectKind::View && read(o)).copied().collect();
+    let Some(top) = hit(&views, how.point_mm, how.band_mm).map(|h| h.object) else { return Vec::new() };
+    views.retain(|o| crate::drawing_view::turned_into(d, top, o.object));
+    let through = hit(&views, how.point_mm, how.band_mm).map(|h| h.object);
+    [Some(top), through].into_iter().flatten().collect()
+}
+
+/// Whether view `view` is out of date and will be drawn beside the window. A drawing held until it is
+/// updated draws nothing meanwhile: there the lines picked are those the view shows, of the model as it was.
+fn still_to_draw(s: &Session, d: &Drawing, answer: &SheetView, view: u64) -> bool {
+    !held(s, d) && answer.stale.contains(&view)
 }
 
 /// [`lines_in`] on view `view` of sheet `sheet`, as `answer` holds it.
 fn lines_on(s: &Session, d: &Drawing, answer: &SheetView, sheet: u64, view: u64, how: LinePick) -> Result<Vec<LineHit>> {
     let LinePick { point_mm, band_mm, by, pick, only_first } = how;
-    // Drawing nothing, a view out of date has no lines until it is drawn beside the window. A
-    // drawing held until it is updated draws nothing meanwhile: there the lines picked are those the
-    // view shows, of the model as it was.
-    let drawing_soon = by != PickBy::Command && !held(s, d) && answer.stale.contains(&view);
-    if drawing_soon || !answer.views.iter().any(|v| v.view == view && v.status == Status::Drawn) {
+    if !answer.views.iter().any(|v| v.view == view && v.status == Status::Drawn) {
         return Ok(Vec::new());
     }
     let centre = views_on(s, d, sheet)?.into_iter().find(|(id, ..)| *id == view).map(|(.., centre)| centre);
@@ -881,15 +893,24 @@ fn lines_on(s: &Session, d: &Drawing, answer: &SheetView, sheet: u64, view: u64,
     Ok(lines)
 }
 
-/// The view under `point_mm` on sheet `sheet` whose lines [`line_shown_at`] leaves out because it
-/// is still to be drawn: what it shows there, if anything, is out of date. None on a drawing held
-/// until it is updated, whose views are picked as they show.
+/// The view at `point_mm` on sheet `sheet` that [`line_shown_at`] finds no line for because it is
+/// still to be drawn: what it shows there, if anything, is out of date. None where a line is found
+/// before such a view is reached, and on a drawing held until it is updated, whose views are picked
+/// as they show.
 pub fn view_waiting_at(s: &mut Session, sheet: u64, point_mm: Vec2, band_mm: f64) -> Result<Option<u64>> {
     let d = s.drawing(CMD)?.clone();
     let answer = extract(s, sheet)?;
-    let views: Vec<SheetObject> = answer.objects.iter().filter(|o| o.kind == ObjectKind::View).copied().collect();
-    let under = hit(&views, point_mm, band_mm).map(|h| h.object);
-    Ok(under.filter(|view| !held(s, &d) && answer.stale.contains(view)))
+    // As a hover picks: a click finds a line at the same places, and may only name it better.
+    let how = LinePick { point_mm, band_mm, by: PickBy::Hover, pick: LineFor::Any, only_first: true };
+    for view in views_picked_at(&d, &answer, how) {
+        if still_to_draw(s, &d, &answer, view) {
+            return Ok(Some(view));
+        }
+        if !lines_on(s, &d, &answer, sheet, view, how)?.is_empty() {
+            break;
+        }
+    }
+    Ok(None)
 }
 
 /// How near on paper, in mm, a model edge lies to a torus's outline to run along it.
@@ -1194,7 +1215,7 @@ pub fn flat_line_at(s: &mut Session, sheet: u64, point_mm: Vec2, band_mm: f64, d
     let views: Vec<SheetObject> = answer.objects.iter().filter(|o| o.kind == ObjectKind::View).copied().collect();
     let Some(view) = hit(&views, point_mm, band_mm).map(|h| h.object) else { return Ok(None) };
     let Some(FlatOf { body, .. }) = d.resolve_view(view).ok().and_then(|resolved| resolved.flat) else { return Ok(None) };
-    let drawing_soon = !draw && !held(s, &d) && answer.stale.contains(&view);
+    let drawing_soon = !draw && still_to_draw(s, &d, &answer, view);
     if drawing_soon || !answer.views.iter().any(|v| v.view == view && v.status == Status::Drawn) {
         return Ok(None);
     }

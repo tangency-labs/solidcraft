@@ -124,7 +124,7 @@ mod tests {
         drawing_scene::extract(&mut h.app.session, sheet).unwrap();
         let job = drawing_scene::begin(&mut h.app.session).unwrap();
         let (tx, done) = std::sync::mpsc::channel();
-        h.app.drawing_job = Some(super::Drawing { done, view: job.view(), asked: web_time::Instant::now() });
+        h.app.drawing_job = Some(super::Drawing { done: Some(done), view: job.view(), asked: web_time::Instant::now() });
         app_up(&mut h.app);
         h.frames_at_rest(2.0, 0.05);
         assert!(!super::idle(&h.app) && h.widget("Later").is_none());

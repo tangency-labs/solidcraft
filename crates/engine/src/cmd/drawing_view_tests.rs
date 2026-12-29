@@ -7280,6 +7280,44 @@ fn a_revolved_section_leaves_the_lines_under_it_to_pick() {
     assert_eq!(crate::drawing_scene::line_at(&mut s, sheet, Vec2::new(110.0, 155.0), 0.2).unwrap(), None);
 }
 
+/// While one of a revolved section and the view it lies on is still to be drawn, the window's picks don't
+/// look past it (#32755): under a section out of date, the parent's line isn't taken for the section's,
+/// and past an up-to-date section, a parent out of date is named as the view to wait for. A line of the
+/// view on top, up to date, is picked meanwhile.
+#[test]
+fn a_view_out_of_date_is_not_picked_through() {
+    use crate::drawing_scene::{extract, line_at, line_clicked_at, line_shown_at, view_waiting_at};
+    let made = || {
+        let mut s = block();
+        let step = json!({"length": 40, "width": 50, "height": 10, "corner": [60, 0, 10], "operation": "cut", "targets": ["Block"]});
+        run(&mut s, "solid.box", step);
+        run(&mut s, "drawing.create", json!({}));
+        let (_, front) = create(&mut s, BASE, json!({"sheet": "Sheet 1", "view": "front", "scale": "1:1", "position_mm": [100, 150]}));
+        let p = json!({"parent": ids::encode(front), "line": cutting("full", json!([[50, -10], [50, 30]]), "right"), "cut_only": "revolved"});
+        let (_, section) = create(&mut s, SECTION, p);
+        let sheet = s.drawing(CMD).unwrap().sheets[0].id;
+        (s, sheet, front, section)
+    };
+    // The step's upright edge, the parent's alone, and the section's side, its own alone.
+    let (step, side) = (Vec2::new(110.0, 155.0), Vec2::new(75.0, 145.0));
+    for of_section in [true, false] {
+        let (mut s, sheet, front, section) = made();
+        line_at(&mut s, sheet, step, 0.2).unwrap();
+        assert!(extract(&mut s, sheet).unwrap().stale.is_empty(), "drawn");
+        assert_eq!(view_waiting_at(&mut s, sheet, step, 0.2).unwrap(), None);
+        let late = if of_section { section } else { front };
+        crate::drawing_scene::tests::out_of_date(&mut s, late);
+        assert_eq!(extract(&mut s, sheet).unwrap().stale, [late]);
+        assert_eq!(line_shown_at(&mut s, sheet, step, 0.2).unwrap(), None, "{of_section}");
+        assert_eq!(line_clicked_at(&mut s, sheet, step, 0.2).unwrap(), None, "{of_section}");
+        assert_eq!(view_waiting_at(&mut s, sheet, step, 0.2).unwrap(), Some(late), "{of_section}");
+        let on_top = line_clicked_at(&mut s, sheet, side, 0.2).unwrap().map(|line| line.view);
+        assert_eq!(on_top, (!of_section).then_some(section));
+        assert_eq!(view_waiting_at(&mut s, sheet, side, 0.2).unwrap(), of_section.then_some(section));
+        assert_eq!(line_at(&mut s, sheet, step, 0.2).unwrap().map(|line| line.view), Some(front), "a command draws first");
+    }
+}
+
 /// A cutting line as `drawing.view.section` and `drawing.view.edit` take it.
 fn cutting(kind: &str, points: Value, arrows: &str) -> Value {
     json!({"kind": kind, "points": points, "arrows": arrows})
