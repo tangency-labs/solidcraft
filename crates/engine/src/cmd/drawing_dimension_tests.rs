@@ -2820,7 +2820,7 @@ fn a_turned_rods_overall_height_reads_between_its_rims() {
     run(&mut s, "solid.move", json!({"bodies": ["Rod"], "translate": [0, 0, 0], "axis": [0, 1, 0], "angle": 30}));
     let (mut s, view) = drawn_from_the_front(s);
     let height = add(&mut s, view, json!({"overall": {"body": "Rod", "direction": "vertical"}}));
-    reads(&height, 40.0 * 30f64.to_radians().cos() + 10.0, "44.64");
+    reads(&height, 20.0 * 3f64.sqrt() + 10.0, "44.64");
 }
 
 /// A ball stretched to an egg and turned 30° about Y has no flat face, no round and no edge that
