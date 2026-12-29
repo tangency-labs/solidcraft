@@ -671,19 +671,20 @@ mod smlib {
         let attempt = || settled(bodies, once, passes);
         // (only the union of two can be held against points of its pieces)
         let made = match bodies {
-            [a, b] => solidcore_ops::session::settling_grazes(
-                attempt,
-                |r| leaving_no_form(r.as_ref().ok(), || passes(r)),
-                |r| leaving_no_form(r.as_ref().ok(), || disproved(a, b, BoolOp::Union, r.as_ref().map(Some)).map(Err)),
-                |r| leaving_no_form(r.as_ref().ok(), || agrees(a, b, BoolOp::Union, r.as_ref().map(Some))),
-            ),
+            [a, b] => {
+                let agrees = |r: &Result<Body>| agrees(a, b, BoolOp::Union, r.as_ref().map(Some));
+                let made = solidcore_ops::session::settling_grazes(
+                    attempt,
+                    |r| leaving_no_form(r.as_ref().ok(), || passes(r)),
+                    |r| leaving_no_form(r.as_ref().ok(), || disproved(a, b, BoolOp::Union, r.as_ref().map(Some)).map(Err)),
+                    |r| leaving_no_form(r.as_ref().ok(), || agrees(r)),
+                );
+                past_sunk_cylinders(bodies, made, || once(None), |r| leaving_no_form(r.as_ref().ok(), || passes(r) && agrees(r)))
+            }
+            // More than two that are refused go back as they are: a join then takes its tools one at
+            // a time (`join_union_batch` in solidcraft-doc), and each pair gets the try above.
             _ => attempt(),
         };
-        let agrees = |r: &Result<Body>| match bodies {
-            [a, b] => agrees(a, b, BoolOp::Union, r.as_ref().map(Some)),
-            _ => true,
-        };
-        let made = past_sunk_cylinders(bodies, made, || once(None), |r| leaving_no_form(r.as_ref().ok(), || passes(r) && agrees(r)));
         if lost(&made) { Err(lost_material()) } else { made.map_err(|e| naming_a_fold(e, bodies)) }
     }
 
