@@ -1,8 +1,10 @@
 //! Surface lofts all the way round: every section closes, one of them at least a body's edges
 //! (main's #37918), each end held to its face with the order asked for.
 //!
-//! Flat sections held by position are lofted through their own curves (`scx_make::loft::loft_uncapped`),
-//! corners and all. Every other loft is blended through stations at even lengths along the sections
+//! Flat sections held by position are lofted through their own curves (`scx_make::loft::loft_uncapped`)
+//! where one has corners, which that loft pairs, or where all are circles. Between other sections
+//! without a corner it pairs from where each curve starts, which is only how it was drawn. Every other
+//! loft is blended through stations at even lengths along the sections
 //! (`scx_make::section_blend_closed`): they pair by position along their length, the way round and the
 //! start being the ones [`pair_with`] finds, so how a section is drawn makes no difference. An end above
 //! `g0` goes on past the body's edges on one side all the way round ([`Leave::Past`]).
@@ -49,6 +51,8 @@ struct Read<'a> {
     segs: Vec<PathSeg>,
     joins: Vec<bool>,
     corners: bool,
+    /// The widest gap at a joint of the section's curves: none can lie nearer to all of it.
+    loose: f64,
     /// The plane and the segments of a planar sketch section, as drawn.
     drawn: Option<(Plane, Vec<Seg2>)>,
 }
@@ -108,7 +112,16 @@ impl<'a> Read<'a> {
             .zip(&segs)
             .enumerate()
             .any(|(i, (a, b))| !chords.get(i).copied().unwrap_or(false) && turn(Some(a), Some(b)).is_some_and(|a| a > CORNER_TURN));
-        Ok(Read { held, line, segs, joins, corners, drawn })
+        let loose = segs.iter().cycle().skip(segs.len().saturating_sub(1)).zip(&segs).map(|(a, b)| a.end().dist(b.start())).fold(0.0, f64::max);
+        Ok(Read { held, line, segs, joins, corners, loose, drawn })
+    }
+
+    /// Whether the section is one circle, in any number of arcs.
+    fn is_circle(&self) -> bool {
+        let Some(PathSeg::Arc { a, center, .. }) = self.segs.first() else { return false };
+        let r = a.dist(*center);
+        let same = |s: &PathSeg| matches!(s, PathSeg::Arc { a, center: c, .. } if c.dist(*center) <= 1e-9 * r && (a.dist(*c) - r).abs() <= 1e-9 * r);
+        !self.corners && self.segs.iter().all(same)
     }
 
     /// The section's plane and its curves on it, exactly; a body's edges' plane faces `towards`.
@@ -209,6 +222,7 @@ pub fn closed_loft(sections: &[ClosedLoftSection<'_, Body>], orders: [Continuity
     };
     let mut blended = None;
     if ends == [EndOrder::G0; 2]
+        && (read.iter().any(|r| r.corners) || read.iter().all(Read::is_circle))
         && let Some(flat) = read.iter().enumerate().map(|(i, r)| r.flat(step(i))).collect::<Option<Vec<_>>>()
         && !in_one_plane(&flat)
     {
@@ -271,6 +285,7 @@ fn blend(
     }
     // The body's edges say where the seam is, and every other section starts beside it.
     let hold = read.iter().position(|r| r.held.is_some()).unwrap_or(0);
+    let near = read.iter().filter_map(|r| r.held.as_ref()).map(|(b, _)| b.tolerance()).fold(f64::INFINITY, f64::min) / 2.0;
     let through = |samples: usize| -> Result<(Body, f64)> {
         let held = read.get(hold).ok_or_else(|| KernelError::Failed("loft: a section".into()))?.line.stations(samples, 0.0, false)?;
         let mut stations = vec![held.clone(); read.len()];
@@ -325,10 +340,11 @@ fn blend(
             scx_make::BlendError::Refused(_) => KernelError::Invalid(format!("loft: {e}")),
             e => KernelError::Failed(format!("loft: {e}")),
         })?;
+        // How far the sheet is from its ends, over what each may be off by.
         let mut gap = 0.0_f64;
         for (r, u) in read.first().map(|r| (r, 0.0)).into_iter().chain(read.last().map(|r| (r, 1.0))) {
             if r.held.is_some() || !r.corners {
-                gap = gap.max(row_gap(&made.surface, u, &r.line)?);
+                gap = gap.max(row_gap(&made.surface, u, &r.line)? / (near + 2.0 * r.loose));
             }
         }
         let made =
@@ -336,10 +352,9 @@ fn blend(
         Ok((Body::of_brep(made.body), gap))
     };
     // As in `blend_between`: twice the stations bring a smooth section 16 times nearer.
-    let near = read.iter().filter_map(|r| r.held.as_ref()).map(|(b, _)| b.tolerance()).fold(f64::INFINITY, f64::min) / 2.0;
     let (mut body, mut gap) = through(samples)?;
     let mut stations = samples;
-    while gap > near && stations < MOST_STATIONS {
+    while gap > 1.0 && stations < MOST_STATIONS {
         stations = (2 * stations - 1).min(MOST_STATIONS);
         let finer = through(stations)?;
         if finer.1 > gap / 2.0 {

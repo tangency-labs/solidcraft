@@ -1843,7 +1843,7 @@ these ends only, where Run on was refused.
 - **SolidCraft on solidcore:** a Surface Loft does so since 0.75.0 (#37918). A Blend Surface leaves each point of the edge towards the other boundary's middle, so where that middle lies beside the edge's own the surface goes back over the face on part of the edge and folds: 37.14 to 38.91 from the axis for an edge of radius 40 (0.76.0).
 - **Before (the port):** both folded, the loft to 39.07.
 - **Now:** neither does. A loft goes on out past the body's edge. A blend takes one side for the whole edge, the one that leads to the other boundary, so it can still run inward to a smaller boundary. Where only `align` points say the direction, they do.
-- **Also:** a Surface Loft held by position between flat sections, one of them a body's edges, runs through the sections' own curves, as a loft of sketches does, so its corners are sharp. Solidcore's samples points and warns that it may round them. A section that isn't flat, or an end above position, is still sampled and warns the same.
+- **Also:** a Surface Loft held by position between flat sections, one of them a body's edges, runs through the sections' own curves where one has corners or all are circles, as a loft of sketches does, so its corners are sharp. Solidcore's samples points and warns that it may round them. Sections without a corner are sampled, so the surface is the same wherever a curve was started; a section that isn't flat, or an end above position, is too, and warns the same.
 - **Also:** two closed boundaries further apart than they are wide pair as the ends of a tube, also where it bends past a right angle.
 - **Saved designs:** keep the body they were saved with, and say so.
 - **Decided:** this port, 2026-12-28 (PF10631, PF11492).
