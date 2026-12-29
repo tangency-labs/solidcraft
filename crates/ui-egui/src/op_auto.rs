@@ -371,6 +371,10 @@ fn check_commands(cmds: &[(String, Value)], revision: u64, shown: Option<Vec<Str
         // and is refused with it. Body Name is only sent for New Body (or a cut keeping removed
         // material), so drop it here so every operation shares one check key.
         map.remove("keep_removed");
+        // Only new bodies are made one a profile (#14126), so the Join is refused with it.
+        if map.get("touching").and_then(Value::as_str) == Some("each_region") {
+            map.remove("touching");
+        }
         map.remove("body_name");
         // Every window that chooses its operation sends Target Bodies on Join/Cut and omits them
         // on New Body, and a Join from a profile on a body's face defaults to that body (including

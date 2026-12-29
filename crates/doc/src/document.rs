@@ -505,6 +505,10 @@ pub enum Touching {
     Separate,
     /// Every piece stays in one body, also those that touch along an edge or at a point.
     OneBody,
+    /// A new extrude, revolve or sweep makes a body of its own of each picked region, also of
+    /// regions that share an edge, which are one region otherwise (#14126). Any other feature
+    /// reads it as [`Self::Separate`].
+    EachRegion,
 }
 
 /// What a grown or shrunk body's convex edges become (Combine's cut offset).
@@ -541,6 +545,7 @@ impl Touching {
         Some(match s.to_ascii_lowercase().replace([' ', '-'], "_").as_str() {
             "separate" => Touching::Separate,
             "one_body" => Touching::OneBody,
+            "each_region" => Touching::EachRegion,
             _ => return None,
         })
     }
@@ -8014,7 +8019,8 @@ pub struct Feature {
     /// What a join of this feature makes of pieces that share no face: those that touch along an
     /// edge or at a point become separate bodies and those that touch nothing stay one body (the
     /// default), or every piece stays one body.
-    /// On a new extrude, revolve, or sweep, OneBody unites the profiles in one body.
+    /// On a new extrude, revolve, or sweep, OneBody unites the profiles in one body, and EachRegion
+    /// keeps the picked regions apart where they share an edge.
     #[serde(default, skip_serializing_if = "Touching::is_separate")]
     pub touching: Touching,
     /// A cut that keeps the material it removes (#29393): each body the cut takes material from

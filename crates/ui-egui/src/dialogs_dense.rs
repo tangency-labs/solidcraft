@@ -1396,6 +1396,7 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
             }
             enter |= crate::dialogs_new_component::name_row(d, host);
             let cuts = crate::dialogs::keep_removed_offered(&d.kind);
+            let parts = crate::dialogs_regions::offered(d);
             // Reborrow the draft after the host has presented the pick role. The shared
             // Field renderer keys Options and Advanced independently of conditional picks.
             let Kind::Extrude {
@@ -1425,6 +1426,8 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
             let second_wall = *wall_side == 3;
             let kept = keep_removed_value(&d.extra);
             let mut keep = kept;
+            let were_apart = crate::dialogs_regions::ticked(&d.extra);
+            let mut apart = were_apart;
             let thin_tip = extrude_tip("Thin Extrude", tr!("ui.extrude_thin_tip"));
             let reverse_tip = extrude_tip("Reverse Direction", tr!("ui.extrude_reverse_tip"));
             let location_tip = extrude_tip("Wall Location", tr!("ui.extrude_location_tip"));
@@ -1446,8 +1449,12 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
             if cuts {
                 options.push(keep_removed_field(&mut keep));
             }
+            if parts {
+                options.push(crate::dialogs_regions::field(&mut apart));
+            }
             enter |= render(host, [Field::section("extrude_options", "Options", true, options)]);
             put_keep_removed(&mut d.extra, kept, keep);
+            crate::dialogs_regions::put(&mut d.extra, were_apart, apart);
             if was_reversed != reverse {
                 *direction = if two_sided(*direction) { if reverse { TWO_SIDES_REVERSED } else { TWO_SIDES } } else { usize::from(reverse) };
                 smart.manual_dir = true;
@@ -1808,6 +1815,9 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
     enter |= body_name_row(d, host);
     if let Some(operation) = trailing_cut_options(&d.kind) {
         cut_options(host, &mut d.extra, operation);
+    }
+    if matches!(d.kind, Kind::Revolve { .. }) {
+        crate::dialogs_regions::section(host, d);
     }
     enter
 }
@@ -2687,6 +2697,7 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
             let operation = *operation;
             enter |= crate::dialogs_new_component::name_row(d, host);
             cut_options(host, &mut d.extra, operation);
+            crate::dialogs_regions::section(host, d);
             if let Kind::Sweep { opts, .. } = &mut d.kind {
                 enter |= crate::dialogs_sweep::advanced_rows(host, opts, "sw");
             }

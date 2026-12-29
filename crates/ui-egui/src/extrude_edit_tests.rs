@@ -2759,6 +2759,63 @@ fn extrude_cut_keeps_the_removed_material_as_the_body_named_in_body_name() {
     assert_eq!(h.app.dialog.as_ref().unwrap().extra.get("body_name"), Some(&json!("Slug")));
 }
 
+/// #14126: with two profiles picked that share an edge and New Body, Extrude's window offers
+/// Separate Bodies. Ticked, OK makes a body of each half of the 10 mm square, 5 × 10 × 10 =
+/// 500 mm³, and the window reopens with the box ticked; unticked, they are one body again. A Join
+/// neither offers it nor sends it.
+#[test]
+fn extrude_makes_a_body_of_each_profile_with_separate_bodies() {
+    use crate::dialogs::{Kind, apply_commands};
+    let checkbox = |h: &Harness| {
+        let label = tr!("ui.separate_bodies");
+        h.output.accesskit_update.as_ref().unwrap().nodes.iter().any(|(_, n)| n.role() == egui::accesskit::Role::CheckBox && n.label() == Some(label))
+    };
+    let sent = |h: &Harness| {
+        let (cmd, params) = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap().remove(0);
+        let params = if cmd == "timeline.redefine" { &params["params"] } else { &params };
+        params.get("touching").cloned()
+    };
+    let volumes = |h: &Harness| -> Vec<f64> { h.app.session.model.state().bodies.iter().map(|b| b.measure().unwrap().volume.round()).collect() };
+    let operation = |h: &mut Harness, to: usize| {
+        if let Some(Kind::Extrude { operation, .. }) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
+            *operation = to;
+        }
+        h.frames(2);
+    };
+    let mut h = Harness::new();
+    for (command, p) in [
+        ("sketch.create", json!({"plane": "XY", "name": "Halves"})),
+        ("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [10, 10]})),
+        ("sketch.line", json!({"points": [[5, 0], [5, 10]]})),
+        ("sketch.finish", json!({})),
+        (
+            "solid.extrude",
+            json!({"sketch": "Halves", "profiles": [{"point": [2, 5]}, {"point": [7, 5]}], "distance": 10, "operation": "new", "name": "Depth"}),
+        ),
+    ] {
+        h.app.run(command, p).unwrap();
+    }
+    assert_eq!(volumes(&h), [1000.0]);
+    open(&mut h);
+    assert!(checkbox(&h));
+    assert_eq!(sent(&h), None);
+    h.step(&json!({"widget": tr!("ui.separate_bodies")})).unwrap();
+    assert_eq!(sent(&h), Some(json!("each_region")));
+    operation(&mut h, 1);
+    assert!(!checkbox(&h));
+    assert_eq!(sent(&h), None);
+    operation(&mut h, 0);
+    h.step(&json!({"widget":"OK"})).unwrap();
+    assert!(h.app.dialog.is_none());
+    assert_eq!(volumes(&h), [500.0, 500.0]);
+    open(&mut h);
+    assert!(checkbox(&h));
+    h.step(&json!({"widget": tr!("ui.separate_bodies")})).unwrap();
+    assert_eq!(sent(&h), Some(json!("separate")));
+    h.step(&json!({"widget":"OK"})).unwrap();
+    assert_eq!(volumes(&h), [1000.0]);
+}
+
 /// An extrude to a construction plane or point reopens with that reference as its To Object, and
 /// OK keeps it: the extrude still follows the plane when it moves (#8527).
 #[test]

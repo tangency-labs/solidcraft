@@ -12003,6 +12003,7 @@ fn commands_for_apply(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(
     crate::length_input::extra(&mut normalized.extra, |e| crate::length_input::expression(&app.session.doc, e, ValueKind::Length));
     let mut cmds = dialog_commands_for(app, &normalized, preview)?;
     apply_keep_removed(d, &mut cmds);
+    crate::dialogs_regions::apply(d, &mut cmds);
     apply_body_name(app, d, &mut cmds);
     crate::dialogs_new_component::apply(app, d, &mut cmds)?;
     for (command, params) in &mut cmds {
@@ -18457,6 +18458,7 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
     if f.keep_removed {
         d.extra.insert("keep_removed".into(), json!(true));
     }
+    crate::dialogs_regions::put(&mut d.extra, false, f.touching == solidcraft_engine::doc::Touching::EachRegion);
     // Every feature with an edit dialog can be named there (#16088). Extrude's
     // existing Name row also works when creating the feature.
     let key = if matches!(f.kind, FeatureKind::Extrude { .. }) { "name" } else { "feature_edit_name" };

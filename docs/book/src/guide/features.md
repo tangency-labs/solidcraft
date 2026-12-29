@@ -185,6 +185,11 @@ shared body name and does not split the pieces into separate Browser entries. Un
 keep the original bodies separate. Changing the default does not alter operations already saved
 in a design.
 
+**A body of each profile.** Profiles that share an edge become one body with New Body. With two
+or more picked, Extrude, Revolve and Sweep show **Separate Bodies** under Options, off at first:
+ticked, each picked profile becomes a body of its own, so a square with a cross in it gives four
+blocks. Thin Extrude doesn't offer it. In a script it is `touching: each_region`.
+
 **Letters joined with Combine.** A text extruded with New Body makes one body per letter, and a
 Combine keeps the names of the letters you picked. When the text gets longer, the new letters stay
 separate bodies, and the Combine's warning names them. Extrude the text with the operation Join

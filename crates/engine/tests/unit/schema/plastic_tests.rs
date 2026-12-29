@@ -341,7 +341,7 @@ fn strict_keeps_the_features_errors() {
     let p = with(&up(boss()), "touching", json!("glued"));
     let error = |level: ParamCheck| crate::schema::tests::session_at(level).execute("plastic.boss", &p).err().map(|e| e.to_string());
     let off = error(ParamCheck::Off).unwrap_or_default();
-    assert_eq!(off, "`touching` must be separate or one_body");
+    assert_eq!(off, "`touching` must be separate, one_body or each_region");
     assert_eq!(error(ParamCheck::Strict), Some(format!("invalid parameters for `plastic.boss`: {off}")));
 }
 

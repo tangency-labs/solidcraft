@@ -5890,7 +5890,7 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
     if matches!(&f.kind, FeatureKind::FrameTrim { to, .. } if to.len() > 1) {
         "frame-trim-connected-seats-and-named-stock".hash(&mut h);
     }
-    if f.touching == crate::Touching::Separate && feature_operation(f).unwrap_or_else(|| feature_op(f).0) == Operation::Join {
+    if f.touching != crate::Touching::OneBody && feature_operation(f).unwrap_or_else(|| feature_op(f).0) == Operation::Join {
         // The evaluator now finds unrecorded contacts on exact faces, including a spoke's
         // line tangency to a hub. Rebuild saved joins that used the mesh candidate search;
         // the kernel operations themselves have not changed.
@@ -19438,18 +19438,40 @@ fn boolean_targets(doc: &Document, state: &ModelState, f: &Feature, targets: &[S
     Ok(v)
 }
 
+/// Whether a feature makes new bodies of a sketch's profiles: a new Extrude, Revolve or Sweep.
+fn makes_bodies_of_profiles(kind: &FeatureKind) -> bool {
+    matches!(
+        kind,
+        FeatureKind::Extrude { operation: Operation::NewBody, .. }
+            | FeatureKind::Revolve { operation: Operation::NewBody, .. }
+            | FeatureKind::Sweep { operation: Operation::NewBody, .. }
+    )
+}
+
+/// Whether a feature can make a body of its own of each region it takes (`touching: each_region`,
+/// #14126): one that makes new bodies of a sketch's profiles, but not a thin extrude, whose walls
+/// run along curves.
+pub fn can_part_regions(kind: &FeatureKind) -> bool {
+    makes_bodies_of_profiles(kind) && !matches!(kind, FeatureKind::Extrude { thin: Some(_), .. })
+}
+
+/// Whether the feature makes a body of each region it takes ([`can_part_regions`]).
+fn parts_regions(f: &Feature) -> bool {
+    f.touching == crate::Touching::EachRegion && can_part_regions(&f.kind)
+}
+
+/// The regions an Extrude, a Revolve or a Sweep makes its bodies of: the picked ones with those
+/// that share an edge merged into one, or each as it was picked ([`parts_regions`]).
+fn body_regions(f: &Feature, picked: &[Region2]) -> Vec<Region2> {
+    if parts_regions(f) { picked.to_vec() } else { solidcraft_sketch::merge_regions(picked) }
+}
+
 /// The tools of a new Extrude, Revolve, or Sweep that asks for one body (`touching: one_body`)
 /// united as a one-target Combine join unites them, under the first profile's name and with every
 /// face's lineage, existing bodies left out. Any other feature's tools as they are. A pattern's
 /// copies are made from tools grouped the same way, so each copy is one body as its source is.
 fn one_body_tools(f: &Feature, tools: Vec<Traced>) -> Result<Vec<Traced>> {
-    let one = f.touching == crate::Touching::OneBody
-        && matches!(
-            &f.kind,
-            FeatureKind::Extrude { operation: Operation::NewBody, .. }
-                | FeatureKind::Revolve { operation: Operation::NewBody, .. }
-                | FeatureKind::Sweep { operation: Operation::NewBody, .. }
-        );
+    let one = f.touching == crate::Touching::OneBody && makes_bodies_of_profiles(&f.kind);
     match tools.split_first() {
         Some((base, others)) if one && !others.is_empty() => Ok(vec![join_union_batch(base, others, true)?.0]),
         _ => Ok(tools),
@@ -19627,7 +19649,7 @@ fn apply_traced_with(
                         .is_some_and(|parent| target_idx.iter().any(|i| state.bodies.get(*i).is_some_and(|target| &target.name == parent)))
             });
             let joined = join(state, tools, &target_idx)?;
-            if f.touching == crate::Touching::Separate && (!joined.all_apart || separate_disjoint) {
+            if f.touching != crate::Touching::OneBody && (!joined.all_apart || separate_disjoint) {
                 let mut kept = None;
                 // The pieces split off take the names stored for them in this feature's
                 // `split_names` (#30840), in the order of the bodies they came from.
@@ -26130,7 +26152,7 @@ fn revolve_profile(
 ) -> Result<(SolvedSketch, Vec<Region2>, Vec2, Vec2)> {
     let mut ss = constructor_profile_in_frame(doc, require_sketch(doc, st, sketch.0, "sketch")?, f)?;
     revolve_axis_profiles(&mut ss, sketch, axis);
-    let regions = solidcraft_sketch::merge_regions(&select_profiles(&ss, profiles)?);
+    let regions = body_regions(f, &select_profiles(&ss, profiles)?);
     let (o, d) = revolve_axis(
         Some(doc),
         f.component,
@@ -27062,7 +27084,8 @@ fn feature_tools_with_constructor(
                     let picked = select_profiles(&ss, profiles)?;
                     let all: Vec<Region2> = ss.profiles.iter().map(|p| p.region.clone()).collect();
                     let with = solidcraft_sketch::with_slivers_between(&all, &picked);
-                    if with.len() == picked.len() {
+                    // With a body of each region a sliver would be a body too, so none is taken along.
+                    if parts_regions(f) || with.len() == picked.len() {
                         // No sliver to take along: the first failure stands ([`with_slivers`]).
                         return Err(DocError::Invalid("no hairline sliver beside the profiles".into()));
                     }
@@ -27077,9 +27100,9 @@ fn feature_tools_with_constructor(
                         return Err(DocError::Invalid("no hairline sliver among the profiles".into()));
                     }
                     SLIVERS.with(|s| s.taken.set(true));
-                    solidcraft_sketch::merge_regions(&without)
+                    body_regions(f, &without)
                 }
-                None => solidcraft_sketch::merge_regions(&select_profiles(&ss, profiles)?),
+                None => body_regions(f, &select_profiles(&ss, profiles)?),
             };
             // A thin wall's sides are named by the curves they run beside.
             let thin_roles = match thin {
@@ -28902,7 +28925,7 @@ fn feature_tools_with_constructor(
                 // `edge_path_segments` reads the path's body (#31386).
                 let profile = sketch_in_feature_frame(doc, ss, f.component)?;
                 let ss = &profile;
-                let regions = solidcraft_sketch::merge_regions(&select_profiles(ss, profiles)?);
+                let regions = body_regions(f, &select_profiles(ss, profiles)?);
                 let start = regions.first().map(|r| ss.plane.to_world(r.centroid())).unwrap_or_default();
                 let tool = |r: &Region2, body: Body| crate::lineage::ProfileRoles::swept(Some(ss), Some(r)).tool(body, None);
                 let segs = edge_path_segments(doc, st, f.component, body, path_edges, &f.edge_names, start, Some(&ss.plane))?;
@@ -28926,7 +28949,7 @@ fn feature_tools_with_constructor(
             let profile_owner = doc.feature(sketch.0).map(|g| g.component).unwrap_or(0);
             let profile = profile_with_transform(ss, &frames.relative(doc, profile_owner)?)?;
             let ss = &profile;
-            let regions = solidcraft_sketch::merge_regions(&select_profiles(ss, profiles)?);
+            let regions = body_regions(f, &select_profiles(ss, profiles)?);
             let start = regions.first().map(|r| ss.plane.to_world(r.centroid())).unwrap_or_default();
             let tool = |r: &Region2, body: Body| crate::lineage::ProfileRoles::swept(Some(ss), Some(r)).tool(body, None);
             let points = path_points(&curves, start)?;

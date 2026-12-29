@@ -1191,7 +1191,7 @@ impl JsonSchema for OperationParam {
 pub struct TouchingParam(pub Touching);
 
 /// The feature commands' message for a `touching` they don't know.
-const TOUCHING_MESSAGE: &str = "`touching` must be separate or one_body";
+const TOUCHING_MESSAGE: &str = "`touching` must be separate, one_body or each_region";
 
 impl<'de> Deserialize<'de> for TouchingParam {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
@@ -1208,8 +1208,8 @@ impl JsonSchema for TouchingParam {
     }
     fn json_schema(_: &mut SchemaGenerator) -> Schema {
         enum_schema(
-            &["separate", "one_body"],
-            "What a join makes of pieces that share no face: separate (the default) makes each piece that touches another only along an edge or at a point a body of its own and keeps pieces that touch nothing in one body; one_body keeps every piece in one body.",
+            &["separate", "one_body", "each_region"],
+            "What a join makes of pieces that share no face: separate (the default) makes each piece that touches another only along an edge or at a point a body of its own and keeps pieces that touch nothing in one body; one_body keeps every piece in one body. A new extrude, revolve or sweep makes one body per profile with separate (profiles that share an edge are one), one body of them all with one_body, and one body per picked profile with each_region, which nothing else takes.",
         )
     }
 }

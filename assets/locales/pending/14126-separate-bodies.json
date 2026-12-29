@@ -1,0 +1,170 @@
+{
+  "en": {
+    "ui.separate_bodies": "Separate Bodies",
+    "ui.separate_bodies_tip": "Make a body of each picked profile, even where profiles share an edge.\nOff: profiles that share an edge become one body."
+  },
+  "ar": {
+    "ui.separate_bodies": "أجسام منفصلة",
+    "ui.separate_bodies_tip": "إنشاء جسم من كل مقطع محدد، حتى عندما تشترك المقاطع في حافة.\nعند الإيقاف: تصبح المقاطع المشتركة في حافة جسمًا واحدًا."
+  },
+  "bg": {
+    "ui.separate_bodies": "Отделни тела",
+    "ui.separate_bodies_tip": "Създава тяло от всеки избран профил, дори когато профилите имат обща страна.\nИзключено: профилите с обща страна стават едно тяло."
+  },
+  "bs": {
+    "ui.separate_bodies": "Odvojena tijela",
+    "ui.separate_bodies_tip": "Pravi tijelo od svakog odabranog profila, i kada profili dijele ivicu.\nIsključeno: profili koji dijele ivicu postaju jedno tijelo."
+  },
+  "ca": {
+    "ui.separate_bodies": "Cossos separats",
+    "ui.separate_bodies_tip": "Fa un cos de cada perfil triat, encara que els perfils comparteixin una aresta.\nDesactivat: els perfils que comparteixen una aresta formen un sol cos."
+  },
+  "cs": {
+    "ui.separate_bodies": "Samostatná tělesa",
+    "ui.separate_bodies_tip": "Vytvoří těleso z každého vybraného profilu, i když profily sdílejí hranu.\nVypnuto: profily se společnou hranou tvoří jedno těleso."
+  },
+  "da": {
+    "ui.separate_bodies": "Separate emner",
+    "ui.separate_bodies_tip": "Laver et emne af hver valgt profil, også når profiler deler en kant.\nFra: profiler, der deler en kant, bliver ét emne."
+  },
+  "de": {
+    "ui.separate_bodies": "Getrennte Körper",
+    "ui.separate_bodies_tip": "Erzeugt aus jedem gewählten Profil einen Körper, auch wenn Profile eine Kante teilen.\nAus: Profile mit gemeinsamer Kante werden ein Körper."
+  },
+  "el": {
+    "ui.separate_bodies": "Ξεχωριστά σώματα",
+    "ui.separate_bodies_tip": "Δημιουργεί ένα σώμα από κάθε επιλεγμένο προφίλ, ακόμη κι όταν τα προφίλ έχουν κοινή ακμή.\nΑνενεργό: τα προφίλ με κοινή ακμή γίνονται ένα σώμα."
+  },
+  "es": {
+    "ui.separate_bodies": "Cuerpos separados",
+    "ui.separate_bodies_tip": "Crea un cuerpo de cada perfil elegido, aunque los perfiles compartan una arista.\nDesactivado: los perfiles que comparten una arista forman un solo cuerpo."
+  },
+  "eu": {
+    "ui.separate_bodies": "Gorputz bereiziak",
+    "ui.separate_bodies_tip": "Hautatutako profil bakoitzetik gorputz bat egiten du, profilek ertz bat partekatzen badute ere.\nDesaktibatuta: ertz bat partekatzen duten profilak gorputz bakarra dira."
+  },
+  "fa": {
+    "ui.separate_bodies": "بدنه‌های جدا",
+    "ui.separate_bodies_tip": "از هر پروفیل انتخاب‌شده یک بدنه می‌سازد، حتی اگر پروفیل‌ها لبهٔ مشترک داشته باشند.\nخاموش: پروفیل‌های دارای لبهٔ مشترک یک بدنه می‌شوند."
+  },
+  "fi": {
+    "ui.separate_bodies": "Erilliset kappaleet",
+    "ui.separate_bodies_tip": "Tekee jokaisesta valitusta profiilista oman kappaleen, vaikka profiileilla olisi yhteinen reuna.\nPois: profiileista, joilla on yhteinen reuna, tulee yksi kappale."
+  },
+  "fr": {
+    "ui.separate_bodies": "Corps séparés",
+    "ui.separate_bodies_tip": "Crée un corps pour chaque profil choisi, même si des profils partagent une arête.\nDésactivé : les profils qui partagent une arête forment un seul corps."
+  },
+  "gl": {
+    "ui.separate_bodies": "Corpos separados",
+    "ui.separate_bodies_tip": "Crea un corpo de cada perfil escollido, aínda que os perfís compartan unha aresta.\nDesactivado: os perfís que comparten unha aresta forman un só corpo."
+  },
+  "he": {
+    "ui.separate_bodies": "גופים נפרדים",
+    "ui.separate_bodies_tip": "יוצר גוף מכל פרופיל שנבחר, גם כשלפרופילים יש קצה משותף.\nכבוי: פרופילים עם קצה משותף הופכים לגוף אחד."
+  },
+  "hi": {
+    "ui.separate_bodies": "अलग बॉडी",
+    "ui.separate_bodies_tip": "हर चुनी गई प्रोफ़ाइल से एक बॉडी बनाता है, भले ही प्रोफ़ाइलों का किनारा साझा हो।\nबंद: साझा किनारे वाली प्रोफ़ाइलें एक बॉडी बनती हैं।"
+  },
+  "hr": {
+    "ui.separate_bodies": "Odvojena tijela",
+    "ui.separate_bodies_tip": "Stvara tijelo od svakog odabranog profila, i kad profili dijele rub.\nIsključeno: profili koji dijele rub postaju jedno tijelo."
+  },
+  "hu": {
+    "ui.separate_bodies": "Külön testek",
+    "ui.separate_bodies_tip": "Minden kiválasztott profilból testet készít, akkor is, ha a profiloknak közös élük van.\nKikapcsolva: a közös élű profilokból egy test lesz."
+  },
+  "id": {
+    "ui.separate_bodies": "Bodi terpisah",
+    "ui.separate_bodies_tip": "Membuat satu bodi dari setiap profil yang dipilih, meskipun profil berbagi tepi.\nMati: profil yang berbagi tepi menjadi satu bodi."
+  },
+  "it": {
+    "ui.separate_bodies": "Corpi separati",
+    "ui.separate_bodies_tip": "Crea un corpo da ogni profilo scelto, anche se i profili condividono un bordo.\nDisattivato: i profili che condividono un bordo diventano un solo corpo."
+  },
+  "ja": {
+    "ui.separate_bodies": "ボディを分ける",
+    "ui.separate_bodies_tip": "選択したプロファイルごとにボディを作成します。辺を共有するプロファイルも分けます。\nオフ: 辺を共有するプロファイルは 1 つのボディになります。"
+  },
+  "ka": {
+    "ui.separate_bodies": "ცალკე სხეულები",
+    "ui.separate_bodies_tip": "ქმნის სხეულს თითოეული არჩეული პროფილიდან, მაშინაც კი, როცა პროფილებს საერთო წიბო აქვს.\nგამორთული: საერთო წიბოს მქონე პროფილები ერთი სხეული ხდება."
+  },
+  "ko": {
+    "ui.separate_bodies": "바디 분리",
+    "ui.separate_bodies_tip": "선택한 프로파일마다 바디를 만듭니다. 모서리를 공유하는 프로파일도 나눕니다.\n끔: 모서리를 공유하는 프로파일은 하나의 바디가 됩니다."
+  },
+  "lo": {
+    "ui.separate_bodies": "ຮູບຊົງແຍກກັນ",
+    "ui.separate_bodies_tip": "ສ້າງຮູບຊົງຈາກແຕ່ລະໂປຣໄຟລ໌ທີ່ເລືອກ ເຖິງແມ່ນວ່າໂປຣໄຟລ໌ຈະໃຊ້ຂອບຮ່ວມກັນ.\nປິດ: ໂປຣໄຟລ໌ທີ່ໃຊ້ຂອບຮ່ວມກັນຈະກາຍເປັນຮູບຊົງດຽວ."
+  },
+  "lv": {
+    "ui.separate_bodies": "Atsevišķi ķermeņi",
+    "ui.separate_bodies_tip": "Izveido ķermeni no katra izvēlētā profila, arī ja profiliem ir kopīga mala.\nIzslēgts: profili ar kopīgu malu kļūst par vienu ķermeni."
+  },
+  "ms": {
+    "ui.separate_bodies": "Jasad berasingan",
+    "ui.separate_bodies_tip": "Membuat satu jasad daripada setiap profil yang dipilih, walaupun profil berkongsi tepi.\nMati: profil yang berkongsi tepi menjadi satu jasad."
+  },
+  "nb": {
+    "ui.separate_bodies": "Separate kropper",
+    "ui.separate_bodies_tip": "Lager en kropp av hver valgte profil, også når profiler deler en kant.\nAv: profiler som deler en kant, blir én kropp."
+  },
+  "nl": {
+    "ui.separate_bodies": "Aparte lichamen",
+    "ui.separate_bodies_tip": "Maakt een lichaam van elk gekozen profiel, ook als profielen een rand delen.\nUit: profielen die een rand delen, worden één lichaam."
+  },
+  "pl": {
+    "ui.separate_bodies": "Oddzielne bryły",
+    "ui.separate_bodies_tip": "Tworzy bryłę z każdego wybranego profilu, nawet gdy profile mają wspólną krawędź.\nWyłączone: profile ze wspólną krawędzią stają się jedną bryłą."
+  },
+  "pt-BR": {
+    "ui.separate_bodies": "Corpos separados",
+    "ui.separate_bodies_tip": "Cria um corpo de cada perfil escolhido, mesmo quando os perfis compartilham uma aresta.\nDesativado: perfis que compartilham uma aresta formam um só corpo."
+  },
+  "pt-PT": {
+    "ui.separate_bodies": "Corpos separados",
+    "ui.separate_bodies_tip": "Cria um corpo de cada perfil escolhido, mesmo quando os perfis partilham uma aresta.\nDesativado: os perfis que partilham uma aresta formam um só corpo."
+  },
+  "ro": {
+    "ui.separate_bodies": "Corpuri separate",
+    "ui.separate_bodies_tip": "Creează un corp din fiecare profil ales, chiar dacă profilurile au o muchie comună.\nDezactivat: profilurile cu o muchie comună devin un singur corp."
+  },
+  "ru": {
+    "ui.separate_bodies": "Отдельные тела",
+    "ui.separate_bodies_tip": "Создаёт тело из каждого выбранного профиля, даже если у профилей есть общая сторона.\nВыключено: профили с общей стороной становятся одним телом."
+  },
+  "sk": {
+    "ui.separate_bodies": "Samostatné telesá",
+    "ui.separate_bodies_tip": "Vytvorí teleso z každého vybraného profilu, aj keď profily majú spoločnú hranu.\nVypnuté: profily so spoločnou hranou tvoria jedno teleso."
+  },
+  "sr": {
+    "ui.separate_bodies": "Одвојена тела",
+    "ui.separate_bodies_tip": "Прави тело од сваког изабраног профила, и када профили деле ивицу.\nИскључено: профили који деле ивицу постају једно тело."
+  },
+  "sv": {
+    "ui.separate_bodies": "Separata kroppar",
+    "ui.separate_bodies_tip": "Skapar en kropp av varje vald profil, även när profiler delar en kant.\nAv: profiler som delar en kant blir en kropp."
+  },
+  "tr": {
+    "ui.separate_bodies": "Ayrı gövdeler",
+    "ui.separate_bodies_tip": "Profiller bir kenarı paylaşsa bile seçilen her profilden bir gövde oluşturur.\nKapalı: kenar paylaşan profiller tek gövde olur."
+  },
+  "uk": {
+    "ui.separate_bodies": "Окремі тіла",
+    "ui.separate_bodies_tip": "Створює тіло з кожного вибраного профілю, навіть якщо профілі мають спільну сторону.\nВимкнено: профілі зі спільною стороною стають одним тілом."
+  },
+  "vi": {
+    "ui.separate_bodies": "Thân khối riêng biệt",
+    "ui.separate_bodies_tip": "Tạo một thân khối từ mỗi biên dạng đã chọn, kể cả khi các biên dạng có chung cạnh.\nTắt: các biên dạng có chung cạnh trở thành một thân khối."
+  },
+  "zh": {
+    "ui.separate_bodies": "分开的实体",
+    "ui.separate_bodies_tip": "为每个所选轮廓各创建一个实体，即使轮廓共用一条边。\n关闭：共用边的轮廓合为一个实体。"
+  },
+  "zh-TW": {
+    "ui.separate_bodies": "分開的實體",
+    "ui.separate_bodies_tip": "為每個所選輪廓各建立一個實體，即使輪廓共用一條邊。\n關閉：共用邊的輪廓合為一個實體。"
+  }
+}

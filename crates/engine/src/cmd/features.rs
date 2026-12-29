@@ -106,7 +106,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "operation?: new|join|cut|intersect|auto|new_component (auto: cut into a body, otherwise join existing solids; new in an empty component. new_component: new bodies in a new component under the active one, which stays active; the feature belongs to that component); ",
             "component_name?: string (with new_component: the component's name; default Component1, Component2…); ",
             "new_component?: bool (true: as operation new_component; false, in timeline.redefine: take the feature out of the component it started); ",
-            "touching?: separate|one_body (for new extrude, revolve, or sweep bodies, one_body unites all profiles under body_name; separate keeps one body per profile. For joins: separate, the default, makes each piece that touches another only along an edge or at a point a body of its own and keeps pieces that touch nothing in one body; one_body keeps every piece in one body); keep_removed?: bool (a cut only: each body the cut takes material from also gives a new body of that material, the first named body_name; default false); ",
+            "touching?: separate|one_body|each_region (for new extrude, revolve, or sweep bodies, one_body unites all profiles under body_name; separate keeps one body per profile, with profiles that share an edge merged into one; each_region, for these only, keeps one body per picked profile, also where they share an edge. For joins: separate, the default, makes each piece that touches another only along an edge or at a point a body of its own and keeps pieces that touch nothing in one body; one_body keeps every piece in one body); keep_removed?: bool (a cut only: each body the cut takes material from also gives a new body of that material, the first named body_name; default false); ",
             "targets?: [body] (Join from a face, or from a sketch on a body's face, defaults to that face's body and, To Object, the body `to` lies on; explicit targets or participants override)",
             feature_common_doc!(all_bodies_touched),
             "; with all_bodies_touched, a Cut or Intersect from a profile on the face of a body in a component inside the active one still changes only the bodies of that component",
@@ -1669,8 +1669,15 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
     // What a join makes of pieces that share no face (`Touching`): separate unless asked.
     let touching = match p.get("touching") {
         None | Some(Value::Null) => Touching::Separate,
-        Some(v) => v.as_str().and_then(Touching::parse).ok_or_else(|| EngineError::Other("`touching` must be separate or one_body".into()))?,
+        Some(v) => {
+            v.as_str().and_then(Touching::parse).ok_or_else(|| EngineError::Other("`touching` must be separate, one_body or each_region".into()))?
+        }
     };
+    if touching == Touching::EachRegion && !solidcraft_doc::can_part_regions(&kind) {
+        return Err(EngineError::Other(
+            "`touching: each_region` needs new bodies made of profiles: an extrude, revolve or sweep with operation new, not a thin one".into(),
+        ));
+    }
     // A cut that keeps the material it removes as new bodies (#29393).
     let keep_removed = match p.get("keep_removed") {
         None | Some(Value::Null) => false,

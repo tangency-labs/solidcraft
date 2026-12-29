@@ -3843,6 +3843,57 @@ fn a_pattern_copies_a_new_one_body_feature_as_one_body_each() {
     }
 }
 
+/// #14126: a square with a cross in it, its four 10 mm quarters picked. A new Extrude, Revolve or
+/// Sweep makes one body of them, or with `each_region` a body of each. By hand: a quarter extruded
+/// or swept 5 mm is 500 mm³; turned once about an axis along the square's side, the quarters within
+/// 10 mm of it are π·10²·10 mm³ and those beyond π·(20² - 10²)·10 mm³.
+#[test]
+fn new_bodies_of_regions_that_share_an_edge_can_stay_apart() {
+    let quarters = json!([{"point": [5, 5]}, {"point": [15, 5]}, {"point": [5, 15]}, {"point": [15, 15]}]);
+    let (near, far) = (PI * 1000.0, PI * 3000.0);
+    let cases = [
+        ("solid.extrude", json!({"distance": 5}), [500.0; 4]),
+        ("solid.revolve", json!({"axis": "Y", "angle": "360 deg"}), [near, near, far, far]),
+        ("solid.sweep", json!({"path_sketch": "Path", "path": ["l1"]}), [500.0; 4]),
+    ];
+    for (command, own, each) in cases {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Path"}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [0, 5]], "ids": ["l1"]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Square"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [20, 20]}));
+        run(&mut s, "sketch.line", json!({"points": [[10, 0], [10, 20]]}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 10], [20, 10]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        let mut params = json!({"sketch": "Square", "profiles": quarters, "operation": "new", "name": "Parts"});
+        params.as_object_mut().unwrap().extend(own.as_object().unwrap().clone());
+        let volumes = |s: &Session| {
+            assert!(s.model.results.iter().all(|r| r.error.is_none()), "{command}: {:?}", s.model.results);
+            let mut v: Vec<f64> = s.model.state().bodies.iter().map(|b| solidcraft_kernel::measure(&b.body).unwrap().volume).collect();
+            v.sort_by(f64::total_cmp);
+            v
+        };
+        let close = |got: &[f64], want: &[f64]| got.len() == want.len() && got.iter().zip(want).all(|(g, w)| (g - w).abs() < 1e-6 * w);
+        run(&mut s, command, params.clone());
+        let whole = [each.iter().sum::<f64>()];
+        assert!(close(&volumes(&s), &whole), "{command}: {:?}, want {whole:?}", volumes(&s));
+
+        run(&mut s, "timeline.edit", json!({"feature": "Parts", "set": {"touching": "each_region"}}));
+        assert!(close(&volumes(&s), &each), "{command}: {:?}, want {each:?}", volumes(&s));
+        let reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        assert!(close(&volumes(&reopened), &each), "{command} reopened: {:?}, want {each:?}", volumes(&reopened));
+        run(&mut s, "timeline.edit", json!({"feature": "Parts", "set": {"touching": "separate"}}));
+        assert!(close(&volumes(&s), &whole), "{command}: {:?}, want {whole:?}", volumes(&s));
+
+        params["name"] = json!("More");
+        params["operation"] = json!("join");
+        params["touching"] = json!("each_region");
+        let refused = s.execute(command, &params).unwrap_err().to_string();
+        assert!(refused.contains("each_region"), "{command}: {refused}");
+    }
+}
+
 /// #34092: a barrel turned from an arc of radius 50 through (20, 0), its centre 30 past the axis,
 /// whose side is now read as the lemon of a torus (ring radius -30, tube radius 50), and a block
 /// beyond it, 40 to 50 along X. A Ø6 post extruded along X From Object on the barrel's widest
