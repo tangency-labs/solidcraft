@@ -3535,7 +3535,7 @@ fn an_extrude_can_follow_what_is_drawn_in_its_sketch_later() {
         h.app.run("sketch.rectangle.two_point", json!({"p0":[20,0],"p1":[30,10]})).unwrap();
         h.app.run("sketch.finish", json!({})).unwrap();
         let sketch = h.app.session.doc.find_feature("Base").unwrap().id;
-        h.app.session.selection = vec![Sel::Profile { sketch, index: 0 }];
+        h.app.session.selection = vec![solidcraft_engine::Sel::Profile { sketch, index: 0 }];
         h.app.start("solid.extrude");
         let dialog = h.app.dialog.as_mut().unwrap();
         if let crate::dialogs::Kind::Extrude { distance, .. } = &mut dialog.kind {
