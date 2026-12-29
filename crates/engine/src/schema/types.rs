@@ -1814,7 +1814,7 @@ impl JsonSchema for SketchRef {
 
 /// A sweep's `orientation`, as `features::sweep_orientation` reads it, with its messages.
 /// `null` is the default, as the handler reads it.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct SweepOrientationParam(pub solidcraft_doc::SweepOrientation);
 
 impl<'de> Deserialize<'de> for SweepOrientationParam {
@@ -1829,12 +1829,25 @@ impl JsonSchema for SweepOrientationParam {
     }
     fn json_schema(generator: &mut SchemaGenerator) -> Schema {
         let direction = generator.subschema_for::<Direction3>();
+        let point = generator.subschema_for::<Point3>();
+        let angle = generator.subschema_for::<AngleExpr>();
+        let on = json!({
+            "type": "object",
+            "properties": {
+                "faces": {"type": "array", "items": point, "minItems": 1, "maxItems": 1000},
+                "body": {"type": "string", "minLength": 1},
+                "angle": {"anyOf": [angle, {"type": "null"}]}
+            },
+            "required": ["faces", "body"]
+        });
         json_schema!({
-            "description": "How the profile turns as it follows the path: perpendicular (the default), square to the path and turning with it; parallel, as drawn, moving without turning (the path must keep crossing the profile's plane); or a direction, [x, y, z], {\"x\", \"y\", \"z\"} or {\"direction\": [x, y, z]}, not zero: square to the path, its turn about the path fixed so that the direction's projection onto the profile stays where it was at the start. Matching ignores case.",
+            "description": "How the profile turns as it follows the path: perpendicular (the default), square to the path and turning with it; parallel, as drawn, moving without turning (the path must keep crossing the profile's plane); a direction, [x, y, z], {\"x\", \"y\", \"z\"} or {\"direction\": [x, y, z]}, not zero: square to the path, its turn about the path fixed so that the direction's projection onto the profile stays where it was at the start; or the faces the path lies on, {\"faces\": [points on them], \"body\": name, \"angle\"}: square to the path, the profile keeping the angle to the faces' normal it has at the start, turned by `angle` there (default 0, right hand about the path). The path must lie on the faces within 0.01 mm. Matching ignores case.",
             "anyOf": [
                 {"type": "string", "enum": ["perpendicular", "parallel"]},
                 direction,
-                {"type": "object", "properties": {"direction": direction}, "required": ["direction"]}
+                {"type": "object", "properties": {"direction": direction}, "required": ["direction"]},
+                on,
+                {"type": "object", "properties": {"faces": on}, "required": ["faces"]}
             ]
         })
     }

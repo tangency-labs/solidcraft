@@ -1078,7 +1078,7 @@ impl From<&str> for PathEntry {
 }
 
 /// How a swept profile turns as it follows its path.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize, solidcraft_derive::Walk)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, solidcraft_derive::Walk)]
 #[serde(rename_all = "snake_case")]
 pub enum SweepOrientation {
     /// Square to the path, turning with it (a rotation-minimising frame).
@@ -1089,11 +1089,35 @@ pub enum SweepOrientation {
     /// Square to the path, its turn about the path fixed by this direction (in the feature's
     /// frame): the direction's projection onto the profile stays where it was at the start.
     Direction(Dir),
+    /// Square to the path, its turn about the path fixed by the faces the path lies on: the profile
+    /// keeps the angle to their normal it has at the start (`format/pending/sweep-square-to-faces.rs`).
+    Faces(SweepFaces),
+}
+
+/// The faces a sweep keeps its profile's angle to ([`SweepOrientation::Faces`]).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, solidcraft_derive::Walk)]
+pub struct SweepFaces {
+    pub body: BodyName,
+    /// A point on each face, in the feature's frame.
+    pub faces: Vec<FacePick>,
+    /// Turns the profile about the path's start from how it is drawn, right hand about the way
+    /// the path runs: the angle it then keeps to the faces. Without it, it stays as drawn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[walk(angle = "Angle to Faces")]
+    pub angle: Option<Expr>,
 }
 
 impl SweepOrientation {
     pub fn is_perpendicular(&self) -> bool {
         *self == SweepOrientation::Perpendicular
+    }
+
+    /// The faces the profile keeps its angle to, if it does.
+    pub fn faces(&self) -> Option<&SweepFaces> {
+        match self {
+            SweepOrientation::Faces(on) => Some(on),
+            _ => None,
+        }
     }
 }
 
@@ -6901,6 +6925,14 @@ impl FeatureKind {
     /// folder; every feature may read them by name).
     pub fn is_construction(&self) -> bool {
         matches!(self, FeatureKind::ConstructionPlane { .. } | FeatureKind::ConstructionAxis { .. } | FeatureKind::ConstructionPoint { .. })
+    }
+
+    /// The faces a Sweep or a Surface Sweep keeps its profile's angle to.
+    pub fn sweep_faces(&self) -> Option<&SweepFaces> {
+        match self {
+            FeatureKind::Sweep { orientation, .. } | FeatureKind::SurfaceSweep { orientation, .. } => orientation.faces(),
+            _ => None,
+        }
     }
 
     /// The body and the points on its edges that a Sweep, Surface Sweep, Pipe or Pattern on Path follows as its

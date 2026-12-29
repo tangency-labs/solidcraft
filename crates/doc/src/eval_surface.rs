@@ -1411,9 +1411,10 @@ pub(super) fn eval(
                 let start = ss.plane.to_world(pts.iter().fold(Vec2::default(), |a, p| a + *p) * (1.0 / pts.len().max(1) as f64));
                 let segs = crate::eval::edge_path_segments(doc, st, f.component, body, path_edges, &f.edge_names, start, Some(&ss.plane))?;
                 let path_start = segs.first().map(kernel::PathSeg::start).unwrap_or(start);
+                let turn = super::sweep_faces::turn(doc, st, vals, f.component, orientation, twist.as_ref(), PathOn::Segs(&segs))?;
                 let planes = [crate::eval::rail_plane(&ss.plane)];
                 let body = crate::eval::along_rails(doc, st, rails, f.component, path_start, &planes, |rails| {
-                    let ctl = crate::eval::sweep_control(vals, orientation, twist, scale, rails, *rail_fit)?;
+                    let ctl = crate::eval::sweep_control(vals, &turn, scale, rails, *rail_fit)?;
                     sheet_swept(ss, &chains, &segs, &ctl, *whole_curves)
                 })?;
                 let traced = crate::lineage::ChainRoles { sketch: ss, chains: &chains }.tool(body);
@@ -1441,8 +1442,11 @@ pub(super) fn eval(
                 Some(path) => {
                     let pts = kernel::point_path_points(&path);
                     let path_start = pts.first().copied().unwrap_or(start);
+                    let samples = spline_as_samples.then(|| kernel::PointPath::polyline(pts.clone()));
+                    let on = PathOn::Points(samples.as_ref().unwrap_or(&path));
+                    let turn = super::sweep_faces::turn(doc, st, vals, f.component, orientation, twist.as_ref(), on)?;
                     crate::eval::along_rails(doc, st, rails, f.component, path_start, &planes, |rails| {
-                        let ctl = crate::eval::sweep_control(vals, orientation, twist, scale, rails, *rail_fit)?;
+                        let ctl = crate::eval::sweep_control(vals, &turn, scale, rails, *rail_fit)?;
                         Ok(if *spline_as_samples {
                             kernel::sweep_sheet_points_with(&ss.plane, &chains, &pts, &ctl)?
                         } else if *whole_curves {
@@ -1456,8 +1460,9 @@ pub(super) fn eval(
                 None => {
                     let segs = path_segments_at(&curves_in(ps, path), start, Some(&ss.plane))?;
                     let path_start = segs.first().map_or(start, kernel::PathSeg::start);
+                    let turn = super::sweep_faces::turn(doc, st, vals, f.component, orientation, twist.as_ref(), PathOn::Segs(&segs))?;
                     crate::eval::along_rails(doc, st, rails, f.component, path_start, &planes, |rails| {
-                        let ctl = crate::eval::sweep_control(vals, orientation, twist, scale, rails, *rail_fit)?;
+                        let ctl = crate::eval::sweep_control(vals, &turn, scale, rails, *rail_fit)?;
                         sheet_swept(ss, &chains, &segs, &ctl, *whole_curves)
                     })?
                 }

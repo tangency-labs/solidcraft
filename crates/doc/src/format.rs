@@ -4636,6 +4636,20 @@ mod tests {
         assert_eq!(serde_json::to_value(&k).unwrap(), new);
         let parallel: SweepOrientation = serde_json::from_value(serde_json::json!("parallel")).unwrap();
         assert_eq!(parallel, SweepOrientation::Parallel);
+        // Square to faces (#40204), with and without an angle.
+        for angle in [Some("30 deg"), None] {
+            let mut faces = serde_json::json!({"body": "Drum", "faces": [[10.0, 0.0, 5.0]]});
+            if let Some(a) = angle {
+                faces["angle"] = a.into();
+            }
+            for mut v in [old.clone(), serde_json::json!({"type": "sweep", "sketch": 1, "path_sketch": 2, "path": ["l1"], "operation": "new_body"})] {
+                v["orientation"] = serde_json::json!({"faces": faces});
+                let k: FeatureKind = serde_json::from_value(v.clone()).unwrap();
+                let f = k.sweep_faces().unwrap();
+                assert_eq!((f.body.0.as_str(), f.angle.as_ref().map(|a| a.as_str())), ("Drum", angle));
+                assert_eq!(serde_json::to_value(&k).unwrap()["orientation"], v["orientation"]);
+            }
+        }
     }
 
     /// #37253: the open finds the pieces' names in the saved bodies of a design from before joins

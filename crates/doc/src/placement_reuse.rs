@@ -708,7 +708,7 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
             path,
             path_body,
             path_edges: _,
-            orientation: _,
+            orientation,
             twist: _,
             scale: _,
             rails,
@@ -729,6 +729,7 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
                 && target_features.is_empty()
                 && own_sketch(doc, components, sketch.0, f.component)
                 && path_ok
+                && orientation.faces().is_none_or(|on| body_owned_by(doc, components, before, &on.body.0, f.component))
                 && rails.iter().flat_map(crate::SweepRail::sketches).all(|sketch| own_sketch(doc, components, sketch.0, f.component))
                 && boolean_body_targets_local(doc, components, before, f, *operation, targets)
         }

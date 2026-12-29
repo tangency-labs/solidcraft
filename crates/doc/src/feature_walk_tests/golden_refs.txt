@@ -111,6 +111,10 @@ sweep_options
   sketches: [1, 2]
   remap_refs: path_sketch, sketch, target_features[0]
   remap_bodies: targets[0]
+sweep_square_to_faces
+  sketches: [1, 2]
+  remap_refs: path_sketch, sketch, target_features[0]
+  remap_bodies: orientation.faces.body, targets[0]
 shell
   remap_bodies: body
 dome

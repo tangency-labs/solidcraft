@@ -2,23 +2,30 @@
 //! twist over the path's length, the profile's scale at the end, and guide rails with how they
 //! reshape the profile. Loft and Surface Loft take the same guide rails (#201).
 
+use crate::dialogs::ModeDrafts;
 use crate::dialogs::tool_body::{ToolBody, render};
 use crate::selection::SelectionExt as _;
 use crate::tool_form::Field;
 use cad_values::Vec3;
 use serde_json::{Value, json};
-use solidcraft_engine::Sel;
 use solidcraft_engine::doc::{Expr, Mat, PathEntry, RailFit, SweepOrientation, SweepRail};
 use solidcraft_engine::geom::prelude::*;
 use solidcraft_engine::kernel::MAX_LOFT_RAILS;
+use solidcraft_engine::{Sel, Session};
 
 use crate::SolveApp;
-use crate::selection::{AXES, CURVES, EDGES, SelInput};
+use crate::selection::{AXES, CURVES, EDGES, FACES, SelInput};
 
-/// The orientation choices, in combo order: perpendicular, parallel, a direction.
-const ORIENTATIONS: [&str; 3] = ["Turn with Path", "Keep as Drawn", "Follow Direction"];
+/// The orientation choices, in combo order: perpendicular, parallel, a direction, faces.
+const ORIENTATIONS: [&str; 4] = ["Turn with Path", "Keep as Drawn", "Follow Direction", "Square to Faces"];
 /// The orientation choice that takes a picked direction.
 const DIRECTION: usize = 2;
+/// The orientation choice that takes the faces the path lies on.
+pub const SQUARE_TO_FACES: usize = 3;
+/// The pick input Square to Faces adds, under the Orientation row.
+pub const PATH_FACES: &str = "Faces";
+/// An Angle to Faces field that leaves the profile as drawn.
+const AS_DRAWN: &str = "0 deg";
 /// A twist field that means no twist.
 const NO_TWIST: &str = "0 deg";
 /// An end scale field that means no scaling.
@@ -35,13 +42,15 @@ pub struct SweepOpts {
     pub scale: String,
     /// A stored direction (world), used while no direction is picked.
     pub direction: Option<Vec3>,
+    /// The angle the profile is turned by at the path's start, for Square to Faces.
+    pub angle_to_faces: String,
     /// An index into [`RAIL_FITS`].
     pub rail_fit: usize,
 }
 
 impl Default for SweepOpts {
     fn default() -> Self {
-        SweepOpts { orientation: 0, twist: NO_TWIST.into(), scale: NO_SCALE.into(), direction: None, rail_fit: 0 }
+        SweepOpts { orientation: 0, twist: NO_TWIST.into(), scale: NO_SCALE.into(), direction: None, angle_to_faces: AS_DRAWN.into(), rail_fit: 0 }
     }
 }
 
@@ -74,9 +83,32 @@ impl SweepOpts {
                     None => o.direction = Some(world),
                 }
             }
+            SweepOrientation::Faces(on) => {
+                o.orientation = SQUARE_TO_FACES;
+                if let Some(angle) = &on.angle {
+                    o.angle_to_faces = angle.to_string();
+                }
+            }
         }
         (o, pick)
     }
+}
+
+/// The input that picks the faces a Square to Faces sweep's path lies on.
+pub fn faces_input() -> SelInput {
+    SelInput::new(PATH_FACES, FACES, true).chains().tip("ui.sweep_faces_tip").follows_control()
+}
+
+/// The picks of the faces a stored sweep is square to, `frame` as [`SweepOpts::of`] takes it.
+pub fn face_sels(s: &Session, orientation: &SweepOrientation, frame: &Mat) -> Vec<Sel> {
+    let Some(on) = orientation.faces() else { return Vec::new() };
+    let world = |p: Vec3| solidcraft_engine::doc::apply_point(frame, p);
+    on.faces.iter().filter_map(|p| crate::dialogs::face_sel_shown_on(s, &on.body.0, world(p.0))).collect()
+}
+
+/// The faces picked for Square to Faces, among a sweep dialog's `inputs`.
+pub fn picked_faces(inputs: &[SelInput]) -> &[Sel] {
+    inputs.iter().find(|i| i.label == PATH_FACES).map_or(&[], |i| i.items.as_slice())
 }
 
 /// The origin axis a direction runs along (its way), if any.
@@ -229,16 +261,32 @@ pub fn rail_sels(rails: &[SweepRail], active: Option<u64>) -> Vec<Vec<Sel>> {
     rails.iter().map(|r| r.curves.iter().map(|entry| pick(r, entry)).collect()).collect()
 }
 
-/// The option rows; true when Enter was pressed in a field.
-pub fn rows(host: &mut impl ToolBody, o: &mut SweepOpts, id: &str) -> bool {
-    orientation_row(host, o, id);
-    advanced_rows(host, o, id)
+/// A sweep dialog's pick inputs, the active one, and what its hidden ones held.
+pub(crate) struct Picks<'a> {
+    pub inputs: &'a mut Vec<SelInput>,
+    pub active: &'a mut usize,
+    pub drafts: &'a mut ModeDrafts,
 }
 
-/// The Orientation row, first of [`rows`]: a feature's own rows (its operation) go between it
-/// and [`advanced_rows`], above the collapsed section.
-pub fn orientation_row(host: &mut impl ToolBody, o: &mut SweepOpts, id: &str) {
-    render(host, [Field::choice(&format!("{id}_orient"), "Orientation", &mut o.orientation, &ORIENTATIONS)]);
+/// The option rows; true when Enter was pressed in a field.
+pub(crate) fn rows(host: &mut impl ToolBody, o: &mut SweepOpts, picks: Picks, id: &str) -> bool {
+    let enter = orientation_row(host, o, picks, id);
+    advanced_rows(host, o, id) || enter
+}
+
+/// The Orientation row, first of [`rows`], with the faces and the angle of Square to Faces under
+/// it: a feature's own rows (its operation) go between it and [`advanced_rows`], above the
+/// collapsed section. True when Enter was pressed in a field.
+pub(crate) fn orientation_row(host: &mut impl ToolBody, o: &mut SweepOpts, picks: Picks, id: &str) -> bool {
+    render(host, [Field::choice(&format!("{id}_orient"), "Orientation", &mut o.orientation, &ORIENTATIONS).reveals(&[PATH_FACES])]);
+    let on = o.orientation == SQUARE_TO_FACES;
+    let next = *picks.active;
+    picks.drafts.pick_as(picks.inputs, picks.active, PATH_FACES, faces_input, on);
+    // The faces are the next pick only once the profile and the path before them are picked.
+    if on && picks.inputs.iter().take(2).any(|i| i.items.is_empty()) {
+        *picks.active = next;
+    }
+    on && render(host, [Field::expr("angle_to_faces", "Angle to Faces", &mut o.angle_to_faces, "").with_help(tr!("ui.sweep_angle_to_faces_tip"))])
 }
 
 /// The collapsed Advanced section of [`rows`]; true when Enter was pressed in a field.
@@ -351,16 +399,19 @@ pub fn rail_params(app: &SolveApp, fit: usize, rails: &[&[Sel]], p: &mut Value) 
 
 /// The options as command parameters, added to `p`: the orientation, and the twist and end
 /// scale when they change anything; with rails picked, the rails (each in the sketch its curves
-/// are in) and the fit instead. `picked` is the direction input's selection, `rails` the rail
-/// inputs'.
-pub fn params(app: &SolveApp, o: &SweepOpts, picked: Option<&Sel>, rails: &[&[Sel]], p: &mut Value) -> Result<(), String> {
+/// are in) and the fit instead. `inputs` are the dialog's pick inputs: the direction third, the
+/// rails after it.
+pub fn params(app: &SolveApp, o: &SweepOpts, inputs: &[SelInput], p: &mut Value) -> Result<(), String> {
+    let items = |i: usize| inputs.get(i).map_or(&[][..], |input| input.items.as_slice());
+    let picked = items(2).first();
     // Rails set the profile's turn and size: the other options don't apply.
-    if rail_params(app, o.rail_fit, rails, p)? {
+    if rail_params(app, o.rail_fit, &[items(3), items(4)], p)? {
         return Ok(());
     }
     match o.orientation {
         0 => {}
         1 => p["orientation"] = json!("parallel"),
+        SQUARE_TO_FACES => p["orientation"] = faces_param(picked_faces(inputs), &o.angle_to_faces)?,
         _ => {
             let d = match (picked, o.direction) {
                 (Some(x), _) => crate::dialogs::picked_axis(app, x).ok_or("the direction must be an axis, a sketch line or a straight edge")?.1,
@@ -379,4 +430,22 @@ pub fn params(app: &SolveApp, o: &SweepOpts, picked: Option<&Sel>, rails: &[&[Se
         p["scale"] = json!(scale);
     }
     Ok(())
+}
+
+/// The `orientation` of a sweep square to the picked `faces`, turned by `angle` at its start.
+fn faces_param(faces: &[Sel], angle: &str) -> Result<Value, String> {
+    let picks: Vec<(&String, Value)> = faces
+        .iter()
+        .filter_map(|x| if let Sel::Face { body, point, .. } = x { Some((body, crate::selection::point_value(*point))) } else { None })
+        .collect();
+    let Some((body, _)) = picks.first() else { return Err("select the faces the path lies on".into()) };
+    if picks.iter().any(|(b, _)| b != body) {
+        return Err("the faces the path lies on must be of one body".into());
+    }
+    let mut on = json!({"body": body, "faces": picks.iter().map(|(_, p)| p.clone()).collect::<Vec<_>>()});
+    let angle = angle.trim();
+    if !angle.is_empty() && angle != AS_DRAWN {
+        on["angle"] = json!(angle);
+    }
+    Ok(on)
 }

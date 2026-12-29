@@ -11939,7 +11939,10 @@ fn stored_placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>,
     }
     match &f.kind {
         // A path along a body's edges is read where that body is placed relative to the feature.
-        FeatureKind::Sweep { sketch, path_sketch, path, path_body, rails, .. } => {
+        FeatureKind::Sweep { sketch, path_sketch, path, path_body, rails, orientation, .. } => {
+            if let Some(on) = orientation.faces() {
+                reads.placed_body(st, &on.body.0);
+            }
             if let Some(body) = path_body {
                 reads.placed_body(st, &body.0);
                 read_mapped_sketch(&mut reads, sketch.0);
@@ -11954,7 +11957,10 @@ fn stored_placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>,
                 read_mapped_sketch(&mut reads, sketch.0);
             }
         }
-        FeatureKind::SurfaceSweep { sketch, path_sketch, path_body, rails, .. } => {
+        FeatureKind::SurfaceSweep { sketch, path_sketch, path_body, rails, orientation, .. } => {
+            if let Some(on) = orientation.faces() {
+                reads.placed_body(st, &on.body.0);
+            }
             if let Some(body) = path_body {
                 reads.placed_body(st, &body.0);
                 read_mapped_sketch(&mut reads, sketch.0);
@@ -28743,8 +28749,9 @@ fn feature_tools_with_constructor(
                 let tool = |r: &Region2, body: Body| crate::lineage::ProfileRoles::swept(Some(ss), Some(r)).tool(body, None);
                 let segs = edge_path_segments(doc, st, f.component, body, path_edges, &f.edge_names, start, Some(&ss.plane))?;
                 let path_start = segs.first().map(kernel::PathSeg::start).unwrap_or(start);
+                let turn = sweep_faces::turn(doc, st, vals, f.component, orientation, twist.as_ref(), PathOn::Segs(&segs))?;
                 return along_rails(doc, st, rails, f.component, path_start, &[rail_plane(&ss.plane)], |rails| {
-                    let ctl = sweep_control(vals, orientation, twist, scale, rails, *rail_fit)?;
+                    let ctl = sweep_control(vals, &turn, scale, rails, *rail_fit)?;
                     regions.iter().map(|r| Ok(tool(r, swept_region(ss, r, &segs, &ctl, *whole_curves)?))).collect()
                 });
             }
@@ -28775,8 +28782,10 @@ fn feature_tools_with_constructor(
                 .and_then(|p| kernel::point_path_points(p).first().copied())
                 .or_else(|| segs.first().map(kernel::PathSeg::start))
                 .unwrap_or(start);
+            let on = points.as_ref().map_or(PathOn::Segs(&segs), PathOn::Points);
+            let turn = sweep_faces::turn(doc, st, vals, f.component, orientation, twist.as_ref(), on)?;
             along_rails(doc, st, rails, f.component, path_start, &[rail_plane(&ss.plane)], |rails| {
-                let ctl = sweep_control(vals, orientation, twist, scale, rails, *rail_fit)?;
+                let ctl = sweep_control(vals, &turn, scale, rails, *rail_fit)?;
                 // A path through 3D sketch curves: its drawn splines exactly, the rest as points.
                 if let Some(path) = &points {
                     return regions.iter().map(|r| Ok(tool(r, kernel::sweep_point_path_with(&ss.plane, r, path, &ctl)?))).collect();
@@ -28919,31 +28928,22 @@ fn import_copy_refusal(f: &Feature) -> DocError {
 }
 
 /// A chain of sketch curves as 3D path segments, starting at the end nearest `start`.
-/// A sweep's options from its stored orientation, its twist and end scale expressions (none: no
-/// twist, scale 1) and its guide rails as polylines (see [`rail_polylines`]). Out-of-range values
+/// A sweep's options from its turn along the path ([`sweep_faces::turn`]), its end scale expression
+/// (none: scale 1) and its guide rails as polylines (see [`rail_polylines`]). Out-of-range values
 /// are refused by the kernel.
 pub(crate) fn sweep_control(
     vals: &BTreeMap<String, Value>,
-    orientation: &crate::SweepOrientation,
-    twist: &Option<crate::Expr>,
+    turn: &Turn,
     scale: &Option<crate::Expr>,
     rails: Vec<Vec<Vec3>>,
     rail_fit: crate::RailFit,
 ) -> Result<kernel::SweepOptions> {
-    let orientation = match *orientation {
-        crate::SweepOrientation::Perpendicular => kernel::SweepOrientation::Perpendicular,
-        crate::SweepOrientation::Parallel => kernel::SweepOrientation::Parallel,
-        crate::SweepOrientation::Direction(d) => kernel::SweepOrientation::Direction(d.0),
-    };
-    let twist = match twist {
-        Some(t) => val(vals, t, Kind::Angle)?,
-        None => 0.0,
-    };
     let scale = match scale {
         Some(k) => val(vals, k, Kind::Unitless)?,
         None => 1.0,
     };
-    let ctl = kernel::SweepOptions { orientation, twist, scale, rails, rail_fit: kernel_rail_fit(rail_fit) };
+    let Turn { orientation, lean, twist } = turn.clone();
+    let ctl = kernel::SweepOptions { orientation, lean, twist, scale, rails, rail_fit: kernel_rail_fit(rail_fit) };
     ctl.check()?;
     Ok(ctl)
 }
@@ -34479,6 +34479,8 @@ fn named_face_points(doc: &Document, vals: &BTreeMap<String, Value>, state: &Mod
                 | FeatureKind::Rest { .. }
                 | FeatureKind::SurfaceTrim { .. }
                 | FeatureKind::SurfaceExtend { .. }
+                | FeatureKind::Sweep { .. }
+                | FeatureKind::SurfaceSweep { .. }
         ) || matches!(&f.kind, FeatureKind::SplitFace { faces, face_bodies, .. } if face_bodies.is_empty() && k == faces.len())
         {
             // Faces that only locate where a surface lies (an extrude's From/To face, a hole's
@@ -39522,9 +39524,12 @@ mod edge_picks;
 pub use edge_picks::{extend_picks_now, picks_to_keep};
 #[path = "eval_surface.rs"]
 mod surface;
+#[path = "eval_sweep_faces.rs"]
+mod sweep_faces;
 pub use surface::boundary_notice;
 pub use surface::refined_symmetric_uses_half_walls;
 pub use surface::{patch_picks_kept, surface_edge_picks};
+pub(crate) use sweep_faces::{PathOn, Turn};
 #[path = "eval_tab_slot.rs"]
 pub(crate) mod tab_slot;
 
@@ -46728,14 +46733,17 @@ fn slot_body_state(doc: &Document, st: &ModelState, kind: &FeatureKind, comp: u6
 
 /// The move of `tool` from its own frame into the one its face point is kept in, as the feature
 /// moves it to cut there: Surface Trim's tool point is in the frame of the feature's component, as
-/// is Surface Extend's target point in a design saved before #32918, and the tool point of a Split
+/// are the points on the faces a sweep is square to, and is Surface Extend's target point in a design saved before #32918, and the tool point of a Split
 /// Face of one body is in that body's frame (#30986). `None` where the point is on the body's own.
 fn slot_body_frame(doc: &Document, st: &ModelState, kind: &FeatureKind, comp: u64, tool: &ModelBody) -> Result<Option<Mat>> {
     if doc.occurrences.is_empty() && doc.body_offsets.is_empty() {
         return Ok(None);
     }
     match kind {
-        FeatureKind::SurfaceTrim { .. } | FeatureKind::SurfaceExtend { picks_on_bodies: false, .. } => {
+        FeatureKind::SurfaceTrim { .. }
+        | FeatureKind::SurfaceExtend { picks_on_bodies: false, .. }
+        | FeatureKind::Sweep { .. }
+        | FeatureKind::SurfaceSweep { .. } => {
             let frame = doc.component_transform(comp);
             let inverse = crate::mat_inverse(&frame).ok_or_else(|| DocError::Invalid(format!("component {comp}'s frame cannot be inverted")))?;
             Ok(Some(body_frame_in(doc, comp, &frame, &inverse, &[], tool)))
@@ -46911,6 +46919,7 @@ pub fn face_point_names(doc: &Document, st: &ModelState, kind: &FeatureKind, com
         kind,
         FeatureKind::SurfaceFillet { .. } | FeatureKind::SurfaceChamfer { .. } | FeatureKind::SurfaceTrim { .. } | FeatureKind::SurfaceExtend { .. }
     ) || matches!(kind, FeatureKind::SplitFace { face_bodies, .. } if !face_bodies.is_empty())
+        || kind.sweep_faces().is_some()
         || thread_target_bodies(doc, st, kind)?.is_some()
     {
         let mut names = Vec::with_capacity(pts.len());

@@ -777,15 +777,17 @@ fn inputs(k: &Surf) -> Vec<SelInput> {
     match k {
         Surf::Extrude { .. } => vec![SelInput::new("Profiles or curves", PROFILES | CURVES, true)],
         Surf::Revolve { .. } => vec![SelInput::new("Profiles or curves", PROFILES | CURVES, true), SelInput::axis("Axis")],
-        Surf::Sweep(_) => {
+        Surf::Sweep(opts) => {
             let [rail, rail2] = crate::dialogs_sweep::rail_inputs(crate::dialogs_sweep::SWEEP_RAIL_TIP);
-            vec![
+            let mut v = vec![
                 SelInput::new("Profiles or curves", PROFILES | CURVES, true),
                 SelInput::new("Path", CURVES | EDGES, true).chains(),
                 crate::dialogs_sweep::direction_input(),
                 rail,
                 rail2,
-            ]
+            ];
+            v.extend((opts.orientation == crate::dialogs_sweep::SQUARE_TO_FACES).then(crate::dialogs_sweep::faces_input));
+            v
         }
         Surf::Loft { .. } => {
             let [rail, rail2] = crate::dialogs_sweep::rail_inputs(crate::dialogs_sweep::SURFACE_LOFT_RAIL_TIP);
@@ -1167,7 +1169,7 @@ pub(crate) fn rows(
             }
             render(host, [Field::section("trim_options", "Options", true, options)]);
         }
-        Surf::Sweep(opts) => enter |= crate::dialogs_sweep::rows(host, opts, "ss"),
+        Surf::Sweep(opts) => enter |= crate::dialogs_sweep::rows(host, opts, crate::dialogs_sweep::Picks { inputs, active, drafts }, "ss"),
         Surf::OffsetCurve(o) => enter |= crate::dialogs_offset_curve::rows(host, o),
         Surf::Helix(o) => enter |= crate::dialogs_helix::rows(host, o, inputs, active, drafts),
         Surf::Loft { rail_fit, rail_type, continuity, keep_between, .. } => {
@@ -1761,7 +1763,7 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
                 );
                 p["path"] = json!(path);
             }
-            crate::dialogs_sweep::params(app, opts, items(inputs, 2).first(), &[items(inputs, 3), items(inputs, 4)], &mut p)?;
+            crate::dialogs_sweep::params(app, opts, inputs, &mut p)?;
             ("surface.sweep", p)
         }
         Surf::Loft { rail_fit, rail_type, continuity, keep_between, stored } => {
@@ -2518,6 +2520,7 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
                     direction.into_iter().collect(),
                     sweep_rails.next().unwrap_or_default(),
                     sweep_rails.next().unwrap_or_default(),
+                    crate::dialogs_sweep::face_sels(s, orientation, frame),
                 ],
             )
         }

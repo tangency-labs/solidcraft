@@ -143,12 +143,12 @@ pub static COMMANDS: &[CommandSpec] = &[
             "path: [curve ids in order; an entry {sketch, curve} is a curve of that sketch, so the path may join curves of several sketches (#16168)]; ",
             "path_body?: body name; ",
             "path_edges?: [points on its edges] (the path is a chain of that body's edges, instead of a sketch's curves); ",
-            "orientation?: perpendicular (default: square to the path, turning with it) | parallel (as drawn: the profile moves without turning; the path must keep crossing its plane) | [x,y,z] (square to the path, its turn about the path fixed by this direction); ",
+            "orientation?: perpendicular (default: square to the path, turning with it) | parallel (as drawn: the profile moves without turning; the path must keep crossing its plane) | [x,y,z] (square to the path, its turn about the path fixed by this direction) | {faces: [points on faces], body: name, angle?: angle expr} (square to the path, its turn about the path fixed by the faces of that body the path lies on: the profile keeps the angle to their normal it has at the start, turned by `angle` there (default 0, right hand about the path); refused where the path is more than 0.01 mm off the faces, runs along the edge between two of them, or crosses a sharp one at a slant); ",
             "twist?: angle expr (the profile turns this much about the path over its length; within 4 turns); ",
             "scale?: expr (the profile's scale at the end, linear along the path; 0.01…100); ",
             "rails?: [{sketch?: sketch (default path_sketch), curves: [curve ids in order]}] (guide rails, one or two, each meeting every plane square to the path once along it, from the end nearest the path's start: one rail turns the profile so its point where the rail starts stays on the rail and scales it with the rail's distance from the path; two rails carry it between them, its points where they start staying on both; rails take the default orientation, no twist and no scale, and a path without sharp corners); ",
             "rail_fit?: scale (default: the profile grows and shrinks evenly) | stretch (only across to the rail, between the rails); ",
-            "whole_curves?: bool (default true: each run of spans of one spline or ellipse, and of lines in one straight line, is one wall, as solid.extrude's walls are; false: a wall per segment, as sweeps saved before it keep; a twist, scale, rails or a direction sweep as before either way); ",
+            "whole_curves?: bool (default true: each run of spans of one spline or ellipse, and of lines in one straight line, is one wall, as solid.extrude's walls are; false: a wall per segment, as sweeps saved before it keep; a twist, scale, rails, a direction or faces sweep as before either way); ",
             "operation?: new|join|cut|intersect|new_component (new_component: the new body in a new component under the active one, which stays active; the feature belongs to that component), component_name?: string (with new_component: the component's name; default Component1, Component2…), new_component?: bool (true: as operation new_component; false, in timeline.redefine: take the feature out of the component it started), touching?, keep_removed?: bool (as solid.extrude's), targets?",
             feature_common_doc!(all_bodies_touched),
         )),
@@ -10802,6 +10802,17 @@ pub(super) fn sweep_options(s: &Session, p: &Value, cmd: &str) -> Result<(SweepO
         None | Some(Value::Null) => SweepOrientation::Perpendicular,
         Some(v) => sweep_orientation(v).map_err(|e| bad(cmd, e))?,
     };
+    if let Some(on) = orientation.faces() {
+        if s.model.state().body(&on.body.0).is_none() {
+            return Err(bad(cmd, format!("no body `{}`", on.body)));
+        }
+        if let Some(angle) = &on.angle {
+            let v = typed_value(&s.doc, angle, Kind::Angle).map_err(|e| bad(cmd, format!("the `orientation`'s angle: {e}")))?;
+            if !(v.is_finite() && v.abs() <= solidcraft_kernel::SweepOptions::MAX_LEAN) {
+                return Err(bad(cmd, "the `orientation`'s `angle` must be within one turn (360 deg)"));
+            }
+        }
+    }
     let twist = match p.get("twist") {
         None | Some(Value::Null) => None,
         Some(_) => {
@@ -10828,23 +10839,43 @@ pub(super) fn sweep_options(s: &Session, p: &Value, cmd: &str) -> Result<(SweepO
     Ok((orientation, twist, scale))
 }
 
-/// A sweep's `orientation` as given (not `null`): perpendicular or parallel (any case), or a
-/// non-zero direction `[x, y, z]`, `{x, y, z}` or `{direction: …}`. The error is the message.
+/// A sweep's `orientation` as given (not `null`): perpendicular or parallel (any case), a
+/// non-zero direction `[x, y, z]`, `{x, y, z}` or `{direction: …}`, or the faces the path lies on
+/// ([`faces_orientation`]). The error is the message.
 #[doc(hidden)]
 pub fn sweep_orientation(v: &Value) -> std::result::Result<SweepOrientation, &'static str> {
     match v {
         Value::String(o) if o.eq_ignore_ascii_case("perpendicular") => Ok(SweepOrientation::Perpendicular),
         Value::String(o) if o.eq_ignore_ascii_case("parallel") => Ok(SweepOrientation::Parallel),
+        Value::Object(o) if o.contains_key("faces") => faces_orientation(o),
         v => {
             let d = direction3(v)
                 .or_else(|| v.get("direction").and_then(direction3))
-                .ok_or("`orientation` must be perpendicular, parallel or a direction [x, y, z]")?;
+                .ok_or("`orientation` must be perpendicular, parallel, a direction [x, y, z] or {faces, body}")?;
             if !(d.len() > 1e-9) {
                 return Err("the `orientation` direction must not be zero");
             }
             Ok(SweepOrientation::Direction(Dir(d)))
         }
     }
+}
+
+/// The faces a sweep's path lies on, as its `orientation`: `{faces: [points], body, angle?}`, or
+/// the same under `faces`, as a design saves it.
+fn faces_orientation(o: &serde_json::Map<String, Value>) -> std::result::Result<SweepOrientation, &'static str> {
+    let o = o.get("faces").and_then(Value::as_object).unwrap_or(o);
+    let picks = o.get("faces").and_then(Value::as_array).ok_or("the `orientation`'s `faces` must list points on the faces the path lies on")?;
+    if picks.is_empty() || picks.len() > 1000 {
+        return Err("the `orientation` needs 1…1000 `faces`");
+    }
+    let faces = picks.iter().map(|p| vec3(p).map(solidcraft_doc::FacePick)).collect::<Option<Vec<_>>>();
+    let faces = faces.ok_or("each of the `orientation`'s `faces` must be a point [x, y, z] on a face")?;
+    let body = o.get("body").and_then(Value::as_str).filter(|b| !b.is_empty()).ok_or("the `orientation`'s `faces` need their `body`, by name")?;
+    let angle = match o.get("angle") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(crate::params::expr(&json!({ "angle": v }), "angle").ok_or("the `orientation`'s `angle` must be an angle or an expression")?),
+    };
+    Ok(SweepOrientation::Faces(solidcraft_doc::SweepFaces { body: BodyName::from(body), faces, angle }))
 }
 
 /// A sweep's guide `rails` and `rail_fit` (solid.sweep and surface.sweep), checked: one or two

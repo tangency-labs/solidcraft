@@ -945,7 +945,7 @@ pub struct SurfaceSweepParams {
     #[serde(default)]
     pub stays_surface: Option<bool>,
     /// Default true: each run of spans of one spline or ellipse is one wall, as surface.extrude's
-    /// are (not with a twist, an end scale, rails or an orientation direction). False: a wall per
+    /// are (not with a twist, an end scale, rails or an orientation by a direction or faces). False: a wall per
     /// span, as surface sweeps saved before it keep.
     #[serde(default)]
     pub whole_curves: Option<bool>,

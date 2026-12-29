@@ -107,6 +107,68 @@ fn a_new_sweep_takes_its_options_from_the_dialog() {
     assert_eq!(scale.as_ref().map(|k| k.as_str()), Some("0.5"));
 }
 
+/// #40204: Square to Faces shows a Faces row and an angle under Orientation, both sweeps take the
+/// picked faces and the angle from there, and an edit fills them in again. Another choice hides
+/// the row and leaves its pick out.
+#[test]
+fn square_to_faces_picks_the_faces_of_the_path_and_keeps_them_in_an_edit() {
+    for command in ["solid.sweep", "surface.sweep"] {
+        let mut h = Harness::new();
+        let sketch = setup(&mut h);
+        // The path runs up the block's side at y = 0.
+        h.app.run("solid.box", json!({"corner":[-20,0,0],"length":40,"width":10,"height":40,"body_name":"Block"})).unwrap();
+        h.app.session.selection.clear();
+        h.step(&json!({"call":"ui.start","params":{"command":command}})).unwrap();
+        h.frames(3);
+        assert!(h.widget("Angle to Faces").is_none(), "{command}");
+        let set = |h: &mut Harness, choice: usize| {
+            match &mut h.app.dialog.as_mut().unwrap().kind {
+                Kind::Sweep { opts, operation } => (opts.orientation, *operation) = (choice, 0),
+                Kind::Surface(Surf::Sweep(opts)) => opts.orientation = choice,
+                other => panic!("{other:?}"),
+            }
+            h.frames(3);
+        };
+        set(&mut h, 3);
+        let d = h.app.dialog.as_mut().unwrap();
+        assert_eq!(d.active, 0, "{command}: the profile is still the first pick");
+        d.inputs[0].items = vec![Sel::Profile { sketch, index: 0 }];
+        d.inputs[1].items = vec![Sel::SketchCurve { id: "up".into(), sketch: None }];
+        let refused = crate::dialogs::apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap_err();
+        assert!(refused.contains("select the faces the path lies on"), "{command}: {refused}");
+        let side = crate::dialogs::face_sel_shown_on(&h.app.session, "Block", Vec3::new(5.0, 0.0, 20.0)).unwrap();
+        let d = h.app.dialog.as_mut().unwrap();
+        let faces = d.inputs.iter().position(|i| i.label == "Faces").unwrap();
+        d.inputs[faces].items = vec![side.clone()];
+        match &mut d.kind {
+            Kind::Sweep { opts, .. } | Kind::Surface(Surf::Sweep(opts)) => opts.angle_to_faces = "15 deg".into(),
+            other => panic!("{other:?}"),
+        }
+        h.frames(2);
+        assert!(h.widget("Angle to Faces").is_some(), "{command}");
+        // Another choice leaves them out, and coming back brings the pick again.
+        set(&mut h, 0);
+        let d = h.app.dialog.as_ref().unwrap();
+        assert!(d.inputs.iter().all(|i| i.label != "Faces"), "{command}");
+        assert!(crate::dialogs::apply_commands(&h.app, d).unwrap()[0].1.get("orientation").is_none(), "{command}");
+        set(&mut h, 3);
+        h.step(&json!({"widget":"OK"})).unwrap();
+        assert!(h.app.dialog.is_none(), "{command}: {:?}", h.app.session.log);
+        let f = h.app.session.doc.features.last().unwrap().clone();
+        let on = f.kind.sweep_faces().unwrap_or_else(|| panic!("{:?}", f.kind));
+        assert_eq!((on.body.0.as_str(), on.faces.len(), on.angle.as_ref().map(|a| a.as_str())), ("Block", 1, Some("15 deg")), "{command}");
+        assert!(on.faces[0].0.y.abs() < 1e-9, "{command}: {:?}", on.faces);
+        // The edit shows what is stored, and OK without a change keeps the feature.
+        h.app.edit_feature(f.id);
+        h.frames(3);
+        let d = h.app.dialog.as_ref().unwrap();
+        assert!(d.inputs.iter().any(|i| i.label == "Faces" && i.items.len() == 1), "{command}: {:?}", d.inputs);
+        h.step(&json!({"widget":"OK"})).unwrap();
+        assert!(h.app.dialog.is_none(), "{command}: {:?}", h.app.session.log);
+        assert_eq!(h.app.session.doc.feature(f.id).unwrap().kind.sweep_faces(), Some(on), "{command}");
+    }
+}
+
 #[test]
 fn a_plain_sweep_from_the_dialog_stores_no_options() {
     let mut h = Harness::new();
@@ -153,7 +215,7 @@ fn editing_sweeps_keeps_their_options() {
         // The options come back as they were (the profile pick is stored by its curves).
         let options = |k: &FeatureKind| match k {
             FeatureKind::Sweep { orientation, twist, scale, .. } | FeatureKind::SurfaceSweep { orientation, twist, scale, .. } => {
-                (*orientation, twist.clone(), scale.clone())
+                (orientation.clone(), twist.clone(), scale.clone())
             }
             k => panic!("{k:?}"),
         };
