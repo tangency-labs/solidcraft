@@ -2698,7 +2698,7 @@ fn a_volume_interval_is_graded_inclusively_and_unwidened() {
 /// The quarter cone between the circles of radius 10 at z = 0 and 5 at z = 10, its straight side at 90
 /// degrees extended by 2: its record and that side's index in it.
 fn cone_side() -> (serde_json::Map<String, Value>, usize) {
-    let quarter = |r: f64, z: f64| solidcore_ops::sweep::Curve::Nurbs {
+    let quarter = |r: f64, z: f64| Curve::Nurbs {
         degree: 2,
         points: vec![
             [r, 0.0, z, 1.0],
@@ -2730,6 +2730,7 @@ fn cone_side() -> (serde_json::Map<String, Value>, usize) {
 /// lies between those arcs, which the sides next to it run on along; grown as releases to 0.75.0 grew it
 /// (`geodesics_only`) they leave along the arcs' tangents, and it is the rectangle `2 * 5 sqrt 5`.
 #[test]
+#[allow(clippy::disallowed_methods)] // Independent closed-form test oracle, not ops geometry.
 fn an_extension_is_replayed_by_the_rule_it_was_made_by() {
     session::set_thread_fixes(solidcore::kernel::UpstreamFixes::NAMES.iter().copied()).unwrap();
     let (records, side) = cone_side();
