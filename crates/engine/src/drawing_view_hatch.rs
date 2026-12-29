@@ -1373,7 +1373,7 @@ mod tests {
         let distinct = |named: &[usize]| named.iter().collect::<std::collections::BTreeSet<_>>().len();
 
         let [silhouettes, rounds, flats] = named_by_cut_edges(&plate, &across);
-        assert_eq!(silhouettes, [], "a hole cut straight across has no outline");
+        assert!(silhouettes.is_empty(), "a hole cut straight across has no outline: {silhouettes:?}");
         assert!(rounds.len() >= 12, "expected at least 12 round hole cut edges, got {}", rounds.len());
         assert_eq!(distinct(&rounds), 12, "expected all 12 distinct cylindrical hole faces");
         assert_eq!(flats.len(), 4, "expected 4 outer side-wall cut edges");
@@ -1382,7 +1382,7 @@ mod tests {
         let [silhouettes, rounds, _] = named_by_cut_edges(&plate, &through);
         assert_eq!(silhouettes.len(), 8, "expected two walls of each of the row's 4 holes");
         assert_eq!(distinct(&silhouettes), 4, "expected the row's 4 distinct cylindrical hole faces");
-        assert_eq!(rounds, [], "a hole cut through its axis shows no round edge there");
+        assert!(rounds.is_empty(), "a hole cut through its axis shows no round edge there: {rounds:?}");
     }
 
     /// What the edges a cut of `plate` by `plane` makes name on the plate, each checked to be of its own
