@@ -63,8 +63,10 @@ pub fn params(f: &UrdfExport, path: &str) -> Result<Value, String> {
 
 pub fn run(app: &mut SolveApp, f: &UrdfExport) -> Result<(), String> {
     params(f, "")?;
-    app.preferences.urdf_mimic = f.mimic;
-    app.preferences.urdf_place_meshes = f.place_meshes;
+    crate::prefs::remember_send_choice(app, |p| {
+        p.urdf_mimic = f.mimic;
+        p.urdf_place_meshes = f.place_meshes;
+    });
     let form = f.clone();
     let name = format!("{}.urdf", app.session.doc.name);
     app.pick_save(&name, &["urdf"], move |app, path| {

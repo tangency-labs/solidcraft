@@ -1050,12 +1050,14 @@ pub fn run(app: &mut SolveApp, k: &SaveMesh, inputs: &[SelInput]) -> Result<(), 
     let default_name = crate::export_name::default_for_bodies(app, &bodies);
     let name = crate::export_name::offered(app, bodies.first().map(String::as_str), &default_name);
     if !app.policy.locks("save_mesh_format") {
-        app.preferences.save_mesh_format = format.into();
+        crate::prefs::remember_send_choice(app, |p| format.clone_into(&mut p.save_mesh_format));
     }
     if !app.policy.locks("save_mesh_quality") {
-        app.preferences.save_mesh_quality = QUALITIES.get(k.quality).map_or("standard", |q| q.1).into();
+        let quality = QUALITIES.get(k.quality).map_or("standard", |q| q.1);
+        crate::prefs::remember_send_choice(app, |p| quality.clone_into(&mut p.save_mesh_quality));
     }
-    app.preferences.save_mesh_flat_faces = FLAT_FACES.get(k.flat_faces).map_or("shaped", |f| f.1).into();
+    let flat_faces = FLAT_FACES.get(k.flat_faces).map_or("shaped", |f| f.1);
+    crate::prefs::remember_send_choice(app, |p| flat_faces.clone_into(&mut p.save_mesh_flat_faces));
     // The file dialog answers later; the dialog closes meanwhile, as for every export.
     app.pick_save(&format!("{name}.{ext}"), &[ext], move |app, path| {
         if let Some(path) = path {
@@ -2028,6 +2030,45 @@ pub(crate) mod tests {
         input.items = vec![Sel::Body { name: "No such body".into() }];
         run(app, k, std::slice::from_ref(&input)).unwrap();
         assert!(app.status.as_ref().is_some_and(|s| s.2), "nothing was sent: {:?}", app.status);
+    }
+
+    /// The other choices windows remember while Preferences is open (Save As Mesh, the Export
+    /// menu's Visible bodies only tick, the view DXF and URDF windows) survive its Cancel too.
+    #[test]
+    fn cancel_keeps_the_choices_export_windows_remembered() {
+        use serde_json::json;
+        crate::i18n::install();
+        let mut h = crate::scenario::Harness::new();
+        let mut k = send_window(&mut h);
+        h.call("ui.prefs", json!({"open": "Layout"}));
+        h.frames(2);
+        k.open = false;
+        (k.format, k.quality, k.flat_faces) = (1, 2, 1);
+        let mut bodies = SelInput::new("Bodies", BODIES, true);
+        bodies.items = vec![Sel::Body { name: "Body1".into() }];
+        run(&mut h.app, &k, std::slice::from_ref(&bodies)).unwrap();
+        crate::toolbar::run_file_row(&mut h.app, crate::toolbar::EXPORT_VISIBLE_ONLY);
+        crate::dialogs_view_dxf::run(&mut h.app, false, 0.5, true, false).unwrap();
+        let urdf = crate::dialogs_urdf::UrdfExport { mimic: true, place_meshes: true, ..Default::default() };
+        crate::dialogs_urdf::run(&mut h.app, &urdf).unwrap();
+        let stored = |p: &crate::prefs::Prefs| {
+            json!([
+                p.save_mesh_format,
+                p.save_mesh_quality,
+                p.save_mesh_flat_faces,
+                p.export_visible_only,
+                p.view_dxf_dashed,
+                p.view_dxf_tolerance,
+                p.view_dxf_zero,
+                p.urdf_mimic,
+                p.urdf_place_meshes
+            ])
+        };
+        let chosen = json!(["3mf", "finest", "compact", true, false, 0.5, "origin", true, true]);
+        assert_eq!(stored(&h.app.preferences), chosen);
+        h.call("ui.prefs", json!({"button": "cancel"}));
+        assert!(!h.app.prefs_window.shell.open, "Cancel closed Preferences");
+        assert_eq!(stored(&h.app.preferences), chosen, "Cancel keeps what the windows remembered");
     }
 
     /// A Send that completes while Preferences is open stores what it remembers (the slicer, its

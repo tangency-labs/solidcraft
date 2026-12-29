@@ -75,13 +75,14 @@ pub fn run(app: &mut SolveApp, dashed: bool, tolerance: f64, zero_origin: bool, 
     }
     // A locked choice stays the organization's; the person's own one is kept by the policy.
     if !app.policy.locks("view_dxf_dashed") {
-        app.preferences.view_dxf_dashed = dashed;
+        crate::prefs::remember_send_choice(app, |p| p.view_dxf_dashed = dashed);
     }
     if !tolerance_locked {
-        app.preferences.view_dxf_tolerance = tolerance;
+        crate::prefs::remember_send_choice(app, |p| p.view_dxf_tolerance = tolerance);
     }
     if !app.policy.locks("view_dxf_zero") {
-        app.preferences.view_dxf_zero = if zero_origin { "origin" } else { "target" }.into();
+        let zero = if zero_origin { "origin" } else { "target" };
+        crate::prefs::remember_send_choice(app, |p| zero.clone_into(&mut p.view_dxf_zero));
     }
     let camera = export_camera(app);
     // The view as it is shown: cut by Section Analysis, or by a sketch's Slice (#22913).

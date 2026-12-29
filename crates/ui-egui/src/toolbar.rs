@@ -1045,7 +1045,10 @@ pub(crate) fn run_file_row(app: &mut SolveApp, id: &str) {
         "export_glb" => FileAction::Export("glb").run(app),
         "export_usd" => FileAction::Export("usd").run(app),
         "export_json" => FileAction::Export("json").run(app),
-        EXPORT_VISIBLE_ONLY => app.preferences.export_visible_only = !app.preferences.export_visible_only,
+        EXPORT_VISIBLE_ONLY => {
+            let ticked = !app.preferences.export_visible_only;
+            crate::prefs::remember_send_choice(app, |p| p.export_visible_only = ticked);
+        }
         "install" => {
             if let Some(offer) = crate::install::offered(app) {
                 crate::install::start(app, offer);
