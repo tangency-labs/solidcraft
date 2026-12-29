@@ -31058,6 +31058,173 @@ fn make_sloped_step_part(mirror_x: bool) -> Body {
         .unwrap()
 }
 
+/// SolidCraft #43530: a bar 10 high along x from 0 to `length`, its front wall y = 0 going on past
+/// both ends at the given bends (degrees, positive into the bar), and a round or chamfer of `size`
+/// along the top front edge between the bends alone: what the blend takes off.
+fn taken_between_bends(length: f64, bends: [f64; 2], kind: Blend, size: f64) -> f64 {
+    all_fixes();
+    let [(s0, c0), (s1, c1)] = bends.map(|b| b.to_radians().sin_cos());
+    let outline = [
+        [-60.0 * c0, 60.0 * s0],
+        [0.0, 0.0],
+        [length, 0.0],
+        [length + 60.0 * c1, 60.0 * s1],
+        [length + 60.0 * c1, 70.0],
+        [-60.0 * c0, 70.0],
+    ];
+    let profile: Vec<Curve> = (0..6)
+        .map(|i| {
+            let [start, end] = [outline[i], outline[(i + 1) % 6]].map(|[x, y]| [x, y, 0.0]);
+            Curve::Line { start, end }
+        })
+        .collect();
+    let up = [0.0, 0.0, 1.0];
+    let b = extrude(&profile, up, 10.0, 0.0, DraftCorner::default(), true).unwrap();
+    let before = volume(&b);
+    let edge = edge_at(&b, [length / 2.0, 0.0, 10.0]);
+    blend(&b, kind, &[edge], &[size], &[], Corners::Filled)
+        .unwrap_or_else(|e| panic!("{length} {bends:?} {kind:?} {size}: {e:?}"));
+    assert!(b.check(CheckLevel::All).unwrap().is_valid());
+    before - volume(&b)
+}
+
+/// SolidCraft #43530: a blend that ends where the wall bends by a few degrees ends on the wall past
+/// the bend, as at a sharper one. Main cut it square to the edge up to 10 degrees.
+///
+/// At the depth v behind the wall the blend takes h(v) off the top: `r - sqrt(r^2 - (r - v)^2)`, or
+/// `d - v` for a chamfer. The wall past a bend b lies at `v / tan b` beyond the end there (before
+/// it for a negative b), so past its square length the blend takes the integral of `h v / tan b`:
+/// `r^3 (5/6 - pi/4) / tan b`, or `d^3 / 6 / tan b`.
+#[test]
+fn a_blend_ends_on_the_wall_past_a_slight_bend() {
+    for (kind, size) in [
+        (Blend::Round, 1.0),
+        (Blend::Round, 2.0),
+        (Blend::Chamfer, 1.5),
+    ] {
+        let (area, moment) = match kind {
+            Blend::Round => (1.0 - PI / 4.0, 5.0 / 6.0 - PI / 4.0),
+            _ => (0.5, 1.0 / 6.0),
+        };
+        for bends in [
+            [3.0, 90.0],
+            [-3.0, 90.0],
+            [6.0, -6.0],
+            [-9.5, -4.0],
+            [9.9, 9.9],
+            [10.1, 10.1],
+        ] {
+            let past: f64 = bends.map(|b: f64| 1.0 / b.to_radians().tan()).iter().sum();
+            let want = area * size * size * 80.0 + moment * size.powi(3) * past;
+            let got = taken_between_bends(80.0, bends, kind, size);
+            assert!(
+                rel(got, want) < 1e-7,
+                "{bends:?} {size}: {got}, want {want}"
+            );
+        }
+    }
+}
+
+/// SolidCraft #43530: the blend still ends square to the edge at a bend that its tangent chain runs
+/// on over (1.5 degrees), and where the ends on the walls past the bends do not fit: together they
+/// would take `2.5 (1 / tan 4 + 1 / tan 4.5) = 67.5` of an edge 60 long, though each fits alone, or
+/// meet the wall past the bend `2.5 / sin 2.2 = 65.1` along it, which is 60 long.
+#[test]
+fn a_blend_ends_square_at_a_smooth_bend_and_where_the_other_end_does_not_fit() {
+    for (length, bends) in [
+        (80.0, [1.5, -1.5]),
+        (60.0, [-4.0, -4.5]),
+        (80.0, [2.2, 2.2]),
+    ] {
+        let want = (1.0 - PI / 4.0) * 2.5 * 2.5 * length;
+        let got = taken_between_bends(length, bends, Blend::Round, 2.5);
+        assert!(rel(got, want) < 1e-9, "{bends:?}: {got}, want {want}");
+    }
+}
+
+/// SolidCraft #43530: beside another blend or a hole that the longer end on the wall past a slight
+/// bend would run into, the blend ends square to its edge as before. A round of `r` takes
+/// `(1 - pi/4) r^2` off each unit of its edge. All the outlines are 10 high, the walls past a bend
+/// 60 long.
+///
+/// - Two edges 40 long with a sharp one of 60 between them, at bends of 4 degrees: each end would
+///   take `2.5 / sin 4 = 35.8` of the sharp edge.
+/// - An edge 37 long with a bend of -4 degrees at one end, which would take `2.5 / tan 4 = 35.8` of
+///   it, and a square corner with a second rounded edge at the other, which takes 2.5. The two
+///   rounds overlap in the corner by `2 r^3 (5/6 - pi/4)`.
+/// - A square hole 1 wide through the wall past a bend of 3 degrees, 0.5 below its top edge and 10
+///   from the bend; the end would run `2 / sin 3 = 38.2` along the wall.
+#[test]
+fn a_blend_ends_square_where_the_end_past_a_slight_bend_runs_into_something() {
+    all_fixes();
+    let area = 1.0 - PI / 4.0;
+    let bar = |outline: &[[f64; 2]]| {
+        let n = outline.len();
+        let profile: Vec<Curve> = (0..n)
+            .map(|i| {
+                let [start, end] = [outline[i], outline[(i + 1) % n]].map(|[x, y]| [x, y, 0.0]);
+                Curve::Line { start, end }
+            })
+            .collect();
+        let up = [0.0, 0.0, 1.0];
+        extrude(&profile, up, 10.0, 0.0, DraftCorner::default(), true).unwrap()
+    };
+    let took = |b: &Body, at: &[[f64; 3]], r: f64| {
+        let before = volume(b);
+        let edges: Vec<usize> = at.iter().map(|&p| edge_at(b, p)).collect();
+        blend(b, Blend::Round, &edges, &[r], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("{at:?}: {e:?}"));
+        assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{at:?}");
+        before - volume(b)
+    };
+
+    let (sin, cos) = 4.0_f64.to_radians().sin_cos();
+    let left = [-30.0 - 40.0 * cos, 40.0 * sin];
+    let b = bar(&[
+        left,
+        [-30.0, 0.0],
+        [30.0, 0.0],
+        [-left[0], left[1]],
+        [-left[0], 50.0],
+        [left[0], 50.0],
+    ]);
+    let x = 30.0 + 20.0 * cos;
+    let got = took(&b, &[[-x, 20.0 * sin, 10.0], [x, 20.0 * sin, 10.0]], 2.5);
+    // the bar's end walls are square to the sharp edge, 4 degrees off square to the rounded ones
+    let want = area * 2.5 * 2.5 * 80.0 + 2.0 * 2.5_f64.powi(3) * (5.0 / 6.0 - PI / 4.0) * sin / cos;
+    assert!(rel(got, want) < 1e-9, "a shared edge: {got}, want {want}");
+
+    let b = bar(&[
+        [-60.0 * cos, -60.0 * sin],
+        [0.0, 0.0],
+        [37.0, 0.0],
+        [37.0, 40.0],
+        [-60.0 * cos, 40.0],
+    ]);
+    let got = took(&b, &[[18.5, 0.0, 10.0], [37.0, 20.0, 10.0]], 2.5);
+    let want = area * 2.5 * 2.5 * 77.0 - 2.0 * 2.5_f64.powi(3) * (5.0 / 6.0 - PI / 4.0);
+    assert!(
+        rel(got, want) < 1e-6,
+        "a rounded corner: {got}, want {want}"
+    );
+
+    let (sin, cos) = 3.0_f64.to_radians().sin_cos();
+    let b = bar(&[
+        [-40.0, 0.0],
+        [0.0, 0.0],
+        [60.0 * cos, 60.0 * sin],
+        [60.0 * cos, 40.0],
+        [-40.0, 40.0],
+    ]);
+    let drill = make_box([9.5, -10.0, 8.5], [1.0, 60.0, 1.0]).unwrap();
+    let b = solidcore_ops::boolean::boolean(b, drill, solidcore_ops::BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let got = took(&b, &[[-20.0, 0.0, 10.0]], 2.0);
+    let want = area * 2.0 * 2.0 * 40.0;
+    assert!(rel(got, want) < 1e-9, "a hole: {got}, want {want}");
+}
+
 #[test]
 fn smooth_end_across_sloped_step_builds_without_crossed_faces() {
     all_fixes();

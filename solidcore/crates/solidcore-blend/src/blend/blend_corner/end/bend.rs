@@ -1,0 +1,376 @@
+//! The End of one blend at a slight bend of its edge (tangency-labs/solidcraft#43530): where the
+//! bend is a corner of the part rather than a smooth vertex, on the face past it.
+//!
+//! Upstream: none.
+
+use super::{
+    curve_of, edge_of, face_of, leaving_vertex, radial_of, solver_edgeuse, solver_surface,
+};
+use crate::blend::fillet_corner::p1::nurbs_curve;
+use crate::blend::fillet_solver::p1::FilletSolver;
+use crate::error::Result;
+use crate::geom::tol::zone_tol3d;
+use crate::kernel::Kernel;
+use crate::math::{det, Point3, Vec3, BIG_DOUBLE, EFF_ZERO, PI};
+use crate::topology::edgeuse::p3::{evaluate_binormal, BinormalOptions};
+use crate::topology::face::p4 as face4;
+use crate::topology::{edge, vertex, Brep, EdgeId, EdgeuseId, FaceId, VertexId};
+
+/// The bend (radians, 2 degrees) up to which an edge that a blended edge runs on into continues it
+/// whatever the blend's size: the bend a picked edge's tangent chain runs on over.
+pub const SMOOTH_BEND: f64 = 2.0 * (PI / 180.0);
+
+/// The solver that blends an edge use, if any.
+type SolverOf<'a, 's> = &'a dyn Fn(EdgeuseId) -> Option<&'s FilletSolver>;
+
+/// One of the blended edge's two faces F at the vertex.
+struct Side {
+    /// F.
+    face: FaceId,
+    /// The unit direction into F, square to the blended edge.
+    into: Vec3,
+    /// How far along `into` the blend's rail runs from the edge.
+    rail: f64,
+}
+
+/// Not the fork's (tangency-labs/solidcraft#43530): whether the blend of `fil_eu`, one that keeps
+/// its offsets, ends on the third face C of a corner of three where [`super::end_at_smooth_vertex`] finds
+/// an edge it runs on into. A bend past [`SMOOTH_BEND`] is a corner of the part, and there the
+/// blend ends as at any sharper one, wherever that End fits on the edges.
+///
+/// The three edges at `vertex` are straight and C is flat. The rail on each face F of the blended
+/// edge E runs along E and meets the line of F's other edge there, on C. Where that edge turns
+/// towards the rail, they meet on it: the End fits where the edge is long enough for it and for the
+/// blend ending on it from its other vertex ([`taken_along`]), and where nothing else of F or C
+/// lies in the part of them it takes past the vertex ([`is_clear`]). Where the edge turns away,
+/// they meet on its line carried back beside E: the End fits where E is long enough for it and for
+/// what E's other end takes ([`taken_at_end`]). Else the blend ends square to E at the vertex, as
+/// at a smooth one.
+///
+/// Gives how far from the vertex on C the End reaches beside C's own edges (0 where it stays on
+/// them): C's surface is continued as far. `None` where the End stays at the vertex.
+///
+/// # Errors
+/// `SM_ERR_NULL_POINTER` for an edge use without face, radial or edge; those of the evaluations.
+pub fn ends_on_the_face_past_a_bend(
+    k: &Kernel,
+    target: &mut Brep,
+    vertex: VertexId,
+    fil_eu: EdgeuseId,
+    all_eus: &[EdgeuseId],
+    solver_of: SolverOf<'_, '_>,
+) -> Result<Option<f64>> {
+    let e = edge_of(target, fil_eu)?;
+    let at = vertex::point(target, vertex)?;
+    let mut others: Vec<EdgeId> = Vec::new();
+    for &eu in all_eus {
+        let other = edge_of(target, eu)?;
+        if other != e && !others.contains(&other) {
+            others.push(other);
+        }
+    }
+    let &[o0, o1] = others.as_slice() else {
+        return Ok(None);
+    };
+    let Some((far, along, length)) = straight_from(k, target, e, vertex)? else {
+        return Ok(None);
+    };
+    let Some(fs) = solver_of(fil_eu) else {
+        return Ok(None);
+    };
+    let Some(sides) = blend_sides(k, target, vertex, fil_eu, along, fs)? else {
+        return Ok(None);
+    };
+    let mut past: Option<(FaceId, FaceId)> = None;
+    let mut reached = 0.0_f64;
+    // where the End meets the two edges, if on them
+    let mut met = Vec::new();
+    for o in [o0, o1] {
+        let on = edge::faces(target, o, None)?;
+        let Some(side) = sides.iter().find(|s| on.contains(&s.face)) else {
+            return Ok(None);
+        };
+        let Some(&c) = on.iter().find(|&&f| f != side.face) else {
+            return Ok(None);
+        };
+        // one other edge on each side, both on C
+        if sides.iter().any(|s| s.face == c)
+            || past.is_some_and(|(first, seen)| first == side.face || seen != c)
+        {
+            return Ok(None);
+        }
+        past = Some((side.face, c));
+        let Some((end, leave, reach)) = straight_from(k, target, o, vertex)? else {
+            return Ok(None);
+        };
+        // how far the edge goes along E and into F
+        let (run, rise) = (leave.dot(along), leave.dot(side.into));
+        if run < 0.0 && rise.abs() < det::sin(SMOOTH_BEND) {
+            return Ok(None);
+        }
+        if rise > 0.0 {
+            let hit = at + leave * (side.rail / rise);
+            let taken = taken_along(k, target, o, end, leave, [side.face, c], solver_of)?;
+            if side.rail / rise + taken > reach
+                || (run < 0.0
+                    && !is_clear(
+                        k,
+                        target,
+                        side.face,
+                        &[e, o],
+                        [at, at + side.into * side.rail, hit],
+                    )?)
+            {
+                return Ok(None);
+            }
+            met.push(hit);
+        } else {
+            // (where it leaves back along E: a reflex corner, whose rail runs on over F itself)
+            let taken = taken_at_end(k, target, e, far, along, side, solver_of)?;
+            if run >= 0.0 || side.rail * run / rise + taken > length {
+                return Ok(None);
+            }
+            reached = reached.max(side.rail / -rise);
+        }
+    }
+    let Some((_, c)) = past else {
+        return Ok(None);
+    };
+    let face = target.face(c)?;
+    let tol = zone_tol3d(k, face.tolerance);
+    let Some(surface) = face.surface.as_ref() else {
+        return Ok(None);
+    };
+    if !surface.is_planar(k, tol)?.is_planar {
+        return Ok(None);
+    }
+    if let &[h0, h1] = met.as_slice() {
+        if !is_clear(k, target, c, &[o0, o1], [at, h0, h1])? {
+            return Ok(None);
+        }
+    }
+    Ok(Some(reached))
+}
+
+/// The straight edge `e` seen from its end `from`: its other end, its unit direction and its
+/// length; `None` where it is closed, of no length or not straight.
+///
+/// # Errors
+/// `SM_ERR_NULL_POINTER` for an edge without curve; those of the vertex lookups.
+fn straight_from(
+    k: &Kernel,
+    target: &Brep,
+    e: EdgeId,
+    from: VertexId,
+) -> Result<Option<(VertexId, Vec3, f64)>> {
+    let Some(far) = edge::other_vertex(target, e, Some(from))? else {
+        return Ok(None);
+    };
+    let run = vertex::point(target, far)? - vertex::point(target, from)?;
+    let tol = vertex::corner::xsect_tol_3d_of_brep(k, target);
+    if !curve_of(target, e)?.is_linear(k, tol, false)?.linear {
+        return Ok(None);
+    }
+    Ok(run.unitize().ok().map(|d| (far, d, run.length())))
+}
+
+/// The two faces of the blended edge of `fil_eu` at `vertex`, taken as flat there: with `t` the
+/// angle between the directions into them square to the edge (whose unit tangent is `along`), and
+/// `a`, `b` the offsets of the blend's centre from this face and the other, the rail runs at
+/// `(b + a cos t) / sin t` from the edge. `None` where the solver has other faces or the two
+/// faces run on into each other.
+///
+/// # Errors
+/// Those of the binormals and of the solver's surfaces.
+fn blend_sides(
+    k: &Kernel,
+    target: &mut Brep,
+    vertex: VertexId,
+    fil_eu: EdgeuseId,
+    along: Vec3,
+    fs: &FilletSolver,
+) -> Result<Option<[Side; 2]>> {
+    let e = edge_of(target, fil_eu)?;
+    let ivl = edge::interval(target, e)?;
+    let t = if edge::start_vertex(target, e)? == Some(vertex) {
+        ivl.min()
+    } else {
+        ivl.max()
+    };
+    let radial = radial_of(target, fil_eu)?;
+    let mut read = |eu: EdgeuseId| -> Result<Option<(FaceId, Vec3, f64)>> {
+        let face = face_of(target, eu)?;
+        let b = evaluate_binormal(k, target, eu, t, true, &BinormalOptions::default())?.binormal;
+        let Ok(into) = (b - along * b.dot(along)).unitize() else {
+            return Ok(None);
+        };
+        for j in 0..2 {
+            if face_of(target, solver_edgeuse(fs, j)?)? == face {
+                let offset = solver_surface(fs, j)?.surface.offset_distance().abs();
+                return Ok(Some((face, into, offset)));
+            }
+        }
+        Ok(None)
+    };
+    let (Some((f0, d0, a)), Some((f1, d1, b))) = (read(fil_eu)?, read(radial)?) else {
+        return Ok(None);
+    };
+    let (cos, sin) = (d0.dot(d1), d0.cross(d1).length());
+    if f0 == f1 || sin <= EFF_ZERO {
+        return Ok(None);
+    }
+    Ok(Some([
+        Side {
+            face: f0,
+            into: d0,
+            rail: (b + a * cos) / sin,
+        },
+        Side {
+            face: f1,
+            into: d1,
+            rail: (a + b * cos) / sin,
+        },
+    ]))
+}
+
+/// How far from the edge `e` a blend of it runs its rail on the face `f`, at `e`'s end `at`: 0
+/// where `e` is not blended, [`BIG_DOUBLE`] where it is and that cannot be read.
+///
+/// # Errors
+/// Those of [`blend_sides`].
+fn rail_beside(
+    k: &Kernel,
+    target: &mut Brep,
+    e: EdgeId,
+    at: VertexId,
+    f: FaceId,
+    solver_of: SolverOf<'_, '_>,
+) -> Result<f64> {
+    for eu in edge::edgeuses(target, e, None, None)? {
+        let Some(fs) = solver_of(eu) else {
+            continue;
+        };
+        let Some(along) = leaving_vertex(k, target, e, at)? else {
+            return Ok(BIG_DOUBLE);
+        };
+        let sides = blend_sides(k, target, at, eu, along, fs)?;
+        return Ok(sides
+            .iter()
+            .flatten()
+            .find(|s| s.face == f)
+            .map_or(BIG_DOUBLE, |s| s.rail));
+    }
+    Ok(0.0)
+}
+
+/// How much of the straight blended edge `e` (its unit tangent `along`, from its other end to
+/// `at`) the blend's End or corner at `at` takes on the face of `side`: how far before `at` its
+/// rail meets the line of the face's next edge there, or that edge's own rail where it is blended
+/// too. 0 where it meets it past `at`, and at a bend the blend ends square at ([`SMOOTH_BEND`]).
+///
+/// # Errors
+/// Those of the topology walks and of [`rail_beside`].
+fn taken_at_end(
+    k: &Kernel,
+    target: &mut Brep,
+    e: EdgeId,
+    at: VertexId,
+    along: Vec3,
+    side: &Side,
+    solver_of: SolverOf<'_, '_>,
+) -> Result<f64> {
+    let mut taken = 0.0_f64;
+    for next in vertex::edges(target, at, None)? {
+        if next == e || !edge::faces(target, next, None)?.contains(&side.face) {
+            continue;
+        }
+        let beside = rail_beside(k, target, next, at, side.face, solver_of)?;
+        if let Some(leave) = leaving_vertex(k, target, next, at)? {
+            let (run, rise) = (-leave.dot(along), leave.dot(side.into));
+            if rise.abs() >= det::sin(SMOOTH_BEND) {
+                taken = taken.max((beside + side.rail * run) / rise);
+            }
+        }
+    }
+    Ok(taken)
+}
+
+/// How much of the straight edge `o`, which leaves its other end along `leave`, the blends of the
+/// edges at its end `at` take on its `faces`: the farthest their rails meet it from `at`.
+///
+/// # Errors
+/// Those of the topology walks and of [`rail_beside`].
+fn taken_along(
+    k: &Kernel,
+    target: &mut Brep,
+    o: EdgeId,
+    at: VertexId,
+    leave: Vec3,
+    faces: [FaceId; 2],
+    solver_of: SolverOf<'_, '_>,
+) -> Result<f64> {
+    let mut taken = 0.0_f64;
+    for next in vertex::edges(target, at, None)? {
+        if next == o {
+            continue;
+        }
+        let on = edge::faces(target, next, None)?;
+        for f in faces {
+            if !on.contains(&f) {
+                continue;
+            }
+            let rail = rail_beside(k, target, next, at, f, solver_of)?;
+            if rail > 0.0 {
+                let sin =
+                    leaving_vertex(k, target, next, at)?.map_or(0.0, |d| d.cross(leave).length());
+                taken = taken.max(rail / sin.max(EFF_ZERO));
+            }
+        }
+    }
+    Ok(taken)
+}
+
+/// Whether no edge of the flat face `f` but those of `own` comes into the triangle `corners` on
+/// it: each lies past one of the triangle's sides with all of its curve's control points, whose
+/// hull holds the curve. An edge that cannot be read so counts as in the triangle.
+///
+/// # Errors
+/// Those of the topology walk and of the curves.
+fn is_clear(
+    k: &Kernel,
+    target: &mut Brep,
+    f: FaceId,
+    own: &[EdgeId],
+    corners: [Point3; 3],
+) -> Result<bool> {
+    let [a, b, c] = corners;
+    let tol = zone_tol3d(k, target.face(f)?.tolerance);
+    let up = (b - a).cross(c - a);
+    // each side's point and its unit direction out of the triangle
+    let mut out = Vec::new();
+    for (p, q) in [(a, b), (b, c), (c, a)] {
+        if let Ok(d) = (q - p).cross(up).unitize() {
+            out.push((p, d));
+        }
+    }
+    for e in face4::edges(target, f, None, false, None)? {
+        if own.contains(&e) {
+            continue;
+        }
+        let Some(curve) = edge::create_trimmed_nurbs_curve(k, target, e)? else {
+            return Ok(false);
+        };
+        let Ok(curve) = nurbs_curve(&curve) else {
+            return Ok(false);
+        };
+        let form = curve.canonical()?;
+        let past = form.weights.iter().all(|&w| w > 0.0)
+            && out
+                .iter()
+                .any(|&(p, d)| form.control_points.iter().all(|&q| (q - p).dot(d) >= -tol));
+        if !past {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
