@@ -868,7 +868,7 @@ fn a_right_click_lists_every_object_under_the_pointer_and_keeps_the_chosen_one()
     // Elsewhere on the view, only the view is there.
     right_click(&mut h, aside, false);
     assert_eq!(picked(&h), [front]);
-    assert_eq!(others(&mut h), [view_name.clone()]);
+    assert_eq!(others(&mut h), std::slice::from_ref(&view_name));
     crate::select_other::close(&mut h.app);
 
     // The choice ends with its selection. The view selected later by a click of its own doesn't
