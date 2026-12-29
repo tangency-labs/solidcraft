@@ -2379,6 +2379,40 @@ fn dimension_tool_dimensions_a_flat_pattern() {
     assert_eq!(read["text"], "⌀10.00", "{read}");
 }
 
+/// On a detail of a flat pattern view the tool lights an edge as far as the region shows it, before
+/// the click and after. What it measures is still the whole edge: the cut-out's centre is 30 mm from
+/// it. The detail is 2:1 about (20, 35) on the flat, 22 mm round, so on paper the left edge shows at
+/// x = 300 from y = 131.7 to 168.3 and would go on up to 200.
+#[test]
+fn dimension_tool_lights_an_edge_only_in_the_region_of_a_flats_detail() {
+    use crate::drawing_workspace::{dimension::picked_shapes, edge_pick::Shape};
+    let mut h = flat_plate_dimensioning();
+    let flat = solidcraft_engine::doc::ids::encode(h.app.session.drawing("drawing.inspect").unwrap().views[0].id);
+    let region = json!({"circle": {"centre": [20, 35], "radius": 22}});
+    h.app.run("drawing.view.detail", json!({"parent": flat, "boundary": region, "scale": "2:1", "place": {"at": [340, 150]}})).unwrap();
+    settle(&mut h);
+    assert!(crate::drawing_workspace::start(&mut h.app, "drawing.dimension"));
+    h.frames(4);
+    let before: Vec<u64> = h.app.session.drawing("drawing.inspect").unwrap().dimensions.iter().map(|d| d.id).collect();
+    let accent = solidcraft_theme::Tokens::get().accent;
+    let lit = |h: &Harness, from: f64, to: f64| {
+        let ([left, bottom], [right, top]) = (on_screen(298.0, from), on_screen(302.0, to));
+        painted_inside(&h.shapes, accent, Rect::from_min_max(pos2(left, top), pos2(right, bottom)))
+    };
+    h.step(&json!({"move": on_screen(300.0, 145.0)})).unwrap();
+    h.frames(2);
+    assert!(lit(&h, 130.0, 170.0) > 0, "the edge under the pointer is lit");
+    assert_eq!(lit(&h, 178.0, 202.0), 0, "and not past the region");
+    click_paper(&mut h, 300.0, 145.0);
+    let [Shape::Straight([a, b])] = picked_shapes(&h.app)[..] else { panic!("{:?}", picked_shapes(&h.app)) };
+    assert!((a.y.max(b.y) - 200.0).abs() < 1e-6, "it measures by the whole edge: {a:?} {b:?}");
+    assert!(lit(&h, 130.0, 170.0) > 0 && lit(&h, 178.0, 202.0) == 0, "the picked edge is lit in the region");
+    click_paper(&mut h, 370.0, 150.0);
+    click_paper(&mut h, 340.0, 125.0);
+    let read = added_dimension(&mut h, &before);
+    assert!(read["record"]["kind"]["flat_distance"].is_object() && (number(&read["value"]) - 30.0).abs() < 1e-6, "{read}");
+}
+
 /// One round edge dimensions its size: the hole's rim, a whole circle, reads Ø12, its text where
 /// the click placed it.
 #[test]

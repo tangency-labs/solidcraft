@@ -67,7 +67,8 @@ pub(crate) struct Picked {
     pub(super) path: Vec<u64>,
     pub(super) shape: Shape,
     /// Its stroke on paper, as the view drew it when it was picked: the draft ends with the
-    /// revision, so it never outlives a moved view.
+    /// revision, so it never outlives a moved view. In a detail of a flat pattern view it is cut to
+    /// the region, and `shape` is all of the place.
     pub(super) stroke: Vec<Seg2>,
     /// How far its view is turned on the sheet, which `shape` and `stroke` are drawn with.
     pub(super) turn: Turn,
@@ -340,7 +341,8 @@ pub(super) fn pick_with_flat(app: &mut SolveApp, sheet: u64, point: Vec2, band: 
             body: hit.body,
             of: Of::Flat(hit.place),
             path: Vec::new(),
-            shape: shape_of(&hit.path),
+            // Which way it is measured goes by its own ends, not by those the region leaves.
+            shape: shape_of(&[hit.whole]),
             stroke: hit.path,
             turn: hit.turn,
             outline: None,
@@ -376,10 +378,13 @@ pub(super) fn with_traced(app: &SolveApp, view: u64, picked: Picked, point: Vec2
     Picked { traced, ..picked }
 }
 
-/// Paints a picked edge's stroke, so the picks show.
+/// Paints a picked edge's stroke, so the picks show: a straight one as one line from end to end of
+/// `path`, which can be shorter than `shape` ([`Picked::stroke`]).
 pub(super) fn paint_pick(painter: &egui::Painter, at: OnScreen, shape: Shape, path: &[Seg2]) {
     let stroke = egui::Stroke::new(2.5, Tokens::get().accent);
-    if let Shape::Straight([a, b]) = shape {
+    if matches!(shape, Shape::Straight(_))
+        && let Shape::Straight([a, b]) = shape_of(path)
+    {
         painter.line_segment([at.screen(a), at.screen(b)], stroke);
         return;
     }

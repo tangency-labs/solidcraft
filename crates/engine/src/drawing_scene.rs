@@ -1140,8 +1140,11 @@ pub struct FlatHit {
     pub place: FlatRef,
     /// How far the point is from it, on paper.
     pub distance_mm: f64,
-    /// The place as the view draws it, in paper millimetres from the sheet's lower-left corner.
+    /// The place as the view draws it, in paper millimetres from the sheet's lower-left corner: in a
+    /// detail view the pieces of it in the region, in order.
     pub path: Vec<Seg2>,
+    /// All of the place, also what lies past a detail's region: what a dimension on it measures.
+    pub whole: Seg2,
     /// How far the view is turned on its sheet, as `path` is drawn.
     pub turn: crate::drawing_dimension_paper::Turn,
 }
@@ -1149,6 +1152,7 @@ pub struct FlatHit {
 /// The place of a flat pattern view's flat under `point_mm` on sheet `sheet` of the drawing open,
 /// within `band_mm`: in the view [`hit`] there, when it is a flat pattern view drawn now, the
 /// nearest of its body's straight edges, bend lines and round cut-outs, of two as near the first.
+/// In a detail view only what its region shows of them counts.
 /// The sheet's views out of date are drawn first when `draw`, as [`line_at`] draws them.
 pub fn flat_line_at(s: &mut Session, sheet: u64, point_mm: Vec2, band_mm: f64, draw: bool) -> Result<Option<FlatHit>> {
     let d = s.drawing(CMD)?.clone();
@@ -1170,9 +1174,11 @@ pub fn flat_line_at(s: &mut Session, sheet: u64, point_mm: Vec2, band_mm: f64, d
     let (Some(centre), Some(entry)) = (centre, s.drawing_scenes.views.get(&view)) else { return Ok(None) };
     let Some(frame) = entry.drawn.frame else { return Ok(None) };
     // Past a detail's region the flat goes on, but the view draws none of it.
-    if resolved.detail.is_some_and(|region| !crate::drawing_view::detail_window(&region, &frame).contains(point_mm - centre)) {
+    let window = resolved.detail.map(|region| crate::drawing_view::detail_window(&region, &frame));
+    if window.is_some_and(|window| !window.contains(point_mm - centre)) {
         return Ok(None);
     }
+    let clip = window.map(|window| detail_window::moved(detail_window::to_clip(window), centre));
     let state = s.model.state();
     let Some(sheet_metal) = state.surface_sheets.iter().find(|x| x.body == body).filter(|x| x.flat_matches_body().is_ok()) else { return Ok(None) };
     let flat = FlatFeatures::of(sheet_metal);
@@ -1193,9 +1199,36 @@ pub fn flat_line_at(s: &mut Session, sheet: u64, point_mm: Vec2, band_mm: f64, d
         };
         (distance_mm, place, path)
     });
-    let found = near.filter(|(distance, ..)| *distance <= band_mm).min_by(|x, y| x.0.total_cmp(&y.0));
+    let mut found: Option<(f64, FlatRef, Vec<Seg2>, Seg2)> = None;
+    // What a region shows of a place is no nearer than all of it, so only those near enough are cut.
+    for (distance_mm, place, whole) in near.filter(|(distance, ..)| *distance <= band_mm) {
+        let shown = match &clip {
+            Some(clip) => shown_in(&whole, clip, point_mm, band_mm)?,
+            None => Some((distance_mm, vec![whole])),
+        };
+        if let Some((distance_mm, path)) = shown
+            && found.as_ref().is_none_or(|(nearest, ..)| distance_mm < *nearest)
+        {
+            found = Some((distance_mm, place, path, whole));
+        }
+    }
     let turn = crate::drawing_dimension_paper::Turn::of(entry.view.rotation);
-    Ok(found.map(|(distance_mm, place, path)| FlatHit { view, body, place, distance_mm, path: vec![path], turn }))
+    Ok(found.map(|(distance_mm, place, path, whole)| FlatHit { view, body, place, distance_mm, path, whole, turn }))
+}
+
+/// The pieces of `whole` that a detail's region `clip` shows, cut as the view's own lines are, and how
+/// far `point_mm` is from the nearest of them. None when that is more than `band_mm`, or there are none.
+fn shown_in(whole: &Seg2, clip: &solidcraft_geom::paper::Clip, point_mm: Vec2, band_mm: f64) -> Result<Option<(f64, Vec<Seg2>)>> {
+    let closed = matches!(whole, Seg2::Arc { .. });
+    let stroke = Item::Stroke { path: vec![*whole], closed, width_mm: LineKind::Thin.width_mm(LineGroup::default()), pattern: None };
+    let group = Group { object: 0, kind: ObjectKind::View, items: vec![stroke] };
+    let cut = solidcraft_geom::paper::clip::clipped(&group, clip).map_err(|e| bad(CMD, format!("its region can't be cut: {e}")))?;
+    let Some((_, distance_mm)) = nearest_stroke(&cut.items, point_mm, band_mm) else { return Ok(None) };
+    let pieces = cut.items.into_iter().filter_map(|item| match item {
+        Item::Stroke { path, .. } => Some(path),
+        _ => None,
+    });
+    Ok(Some((distance_mm, pieces.flatten().collect())))
 }
 
 /// The id of the sheet `named` names in `drawing` (its id or its one name), refused as `cmd`: the

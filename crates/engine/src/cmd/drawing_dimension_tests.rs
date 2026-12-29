@@ -7372,6 +7372,67 @@ fn a_flat_pattern_view_dimensions_its_flat() {
     }
 }
 
+/// A pick on a detail of a flat pattern view gives back what the region shows of the place, for the
+/// Dimension tool to light, and the whole of it beside, which a dimension measures. An edge that runs
+/// out of a round region is cut at its circle. A cut-out that leaves a rectangle and comes in again at
+/// each side is four arcs. A cut-out wholly inside is whole. At the region's border a place is found
+/// where it shows, and not by the part of it past the border.
+#[test]
+fn a_pick_on_a_detail_of_a_flat_view_is_cut_to_its_region() {
+    let (mut s, flat, _) = flat_plate("1:1", 0);
+    let mut detail = |region: Value, scale: &str, at: [f64; 2]| {
+        let p = json!({"parent": ids::encode(flat), "boundary": region, "scale": scale, "place": {"at": at}});
+        run(&mut s, "drawing.view.detail", p);
+    };
+    detail(json!({"circle": {"centre": [20, 35], "radius": 22}}), "2:1", [340.0, 150.0]);
+    detail(json!({"rectangle": {"min": [26, 31], "max": [34, 39]}}), "4:1", [340.0, 250.0]);
+    let sheet = s.drawing("test").unwrap().sheets[0].id;
+    let mut pick = |x: f64, y: f64| crate::drawing_scene::flat_line_at(&mut s, sheet, Vec2::new(x, y), 1.0, true).unwrap();
+    // A point of the flat in the round detail, and in the square one.
+    let round = |x: f64, y: f64| (340.0 + (x - 20.0) * 2.0, 150.0 + (y - 35.0) * 2.0);
+    let square = |x: f64, y: f64| (340.0 + (x - 30.0) * 4.0, 250.0 + (y - 35.0) * 4.0);
+
+    // The left edge: 20 of the region's 22 mm from its middle.
+    let half = 84f64.sqrt();
+    let (x, y) = round(0.0, 35.0);
+    let edge = pick(x + 0.5, y).unwrap();
+    assert!((edge.distance_mm - 0.5).abs() < 1e-9, "{edge:?}");
+    let [Seg2::Line { a, b }] = edge.path[..] else { panic!("one line: {edge:?}") };
+    let (low, high) = if a.y < b.y { (a, b) } else { (b, a) };
+    assert!(low.dist(Vec2::new(x, y - 2.0 * half)) < 1e-6 && high.dist(Vec2::new(x, y + 2.0 * half)) < 1e-6, "{edge:?}");
+    let Seg2::Line { a, b } = edge.whole else { panic!("a line: {edge:?}") };
+    let top = if a.y > b.y { a } else { b };
+    assert!(top.dist(Vec2::new(x, y + 50.0)) < 1e-6 && a.dist(b) > 100.0, "the whole edge: {edge:?}");
+
+    // On paper 0.9 mm from the edge in the region, by its border: past the border where the edge is
+    // nearest, and further than the band from the end that shows.
+    let (x, y) = round(0.45, 45.0);
+    assert_eq!(pick(x, y), None);
+    // Just below the end that shows, the edge is under the pointer.
+    let (x, y) = round(0.45, 35.0 + half - 0.5);
+    assert!(matches!(pick(x, y), Some(hit) if hit.place == edge.place && hit.path == edge.path));
+
+    // The cut-out, whole in the round region.
+    let (x, y) = round(35.0, 35.0);
+    let hole = pick(x, y).unwrap();
+    assert_eq!(hole.path, [hole.whole]);
+    // In the square one, 4 mm to each side of its centre, only the four stretches by the corners.
+    let slant = 5.0 * std::f64::consts::FRAC_1_SQRT_2;
+    let (x, y) = square(30.0 + slant, 35.0 + slant);
+    let corners = pick(x, y).unwrap();
+    assert_eq!((corners.place, corners.path.len()), (hole.place, 4), "{:?}", corners.path);
+    let sweep = std::f64::consts::FRAC_PI_2 - 2.0 * 0.8f64.det_acos();
+    for arc in &corners.path {
+        let Seg2::Arc { center, radius, sweep: swept, .. } = *arc else { panic!("an arc: {arc:?}") };
+        assert!(center.dist(Vec2::new(340.0, 250.0)) < 1e-6 && (radius - 20.0).abs() < 1e-6 && (swept.abs() - sweep).abs() < 1e-6, "{arc:?}");
+    }
+    assert!(matches!(corners.whole, Seg2::Arc { sweep, .. } if sweep == std::f64::consts::TAU));
+
+    // On the flat pattern view itself nothing is cut.
+    let whole = pick(150.0, 170.0).unwrap();
+    assert_eq!((whole.place, whole.path), (edge.place, vec![whole.whole]));
+}
+
 /// On a detail of a flat pattern view (#35304), a flat pattern dimension reads the flat's own size and is
 /// laid out at the detail's scale: the cut-out's centre is 30 mm from the left edge, 60 on paper at
 /// 2:1, and its diameter 10. One that measures to the right edge, or along the whole bend line, past
