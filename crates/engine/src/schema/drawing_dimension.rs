@@ -688,6 +688,12 @@ pub enum KindParam {
     Chain {
         /// 3 to 64 corners or centre annotations.
         points: Vec<SetPointParam>,
+        /// Show a second dimension line from the first point to the last.
+        #[serde(default)]
+        show_overall: bool,
+        /// Show the final interval in point order as a reference in parentheses.
+        #[serde(default)]
+        last_reference: bool,
         /// As a linear dimension's; `aligned` (the default) is from the first point to the last.
         #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
         #[schemars(with = "Value")]
@@ -961,7 +967,7 @@ pub struct EditParams {
 }
 
 /// What `drawing.dimension.edit` changes, each only when given. What a dimension measures isn't
-/// one of them, a set's targets aside: to measure something else, add a new one.
+/// one of them, apart from a chain's points or a set's targets.
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
@@ -1039,13 +1045,24 @@ pub struct DimensionSet {
     #[serde(deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Point2")]
     pub line_through_mm: Option<Point2>,
+    /// A chain's points, removed by number from 0, then added after the last remaining point.
+    #[serde(deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
+    pub points: Option<TargetsSet>,
+    /// Show this chain's overall length on a second dimension line.
+    #[serde(deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "bool")]
+    pub show_overall: Option<bool>,
+    /// Show this chain's final interval as a reference in parentheses.
+    #[serde(deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "bool")]
+    pub last_reference: Option<bool>,
     /// A set's targets: some taken out by number, then some added after the rest. It stays the
     /// one dimension.
     #[serde(deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     pub targets: Option<TargetsSet>,
 }
 
-/// The targets a set's edit takes out and adds.
+/// The targets of a set or points of a chain that an edit takes out and adds.
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
@@ -1164,7 +1181,7 @@ pub struct DimensionLayoutResult {
     pub arrows: Vec<ArrowResult>,
     /// Each set text's box, as the arrows fit by (its cap height and measured width): start and end on
     /// the line's side, then end and start on the far side, so it reads from its first corner to its
-    /// second. A chain has one for each member, from its first point.
+    /// second. A chain lists one per member in point order, then its overall if shown.
     pub text_boxes: Vec<[[f64; 2]; 4]>,
 }
 
@@ -1175,6 +1192,12 @@ pub struct DimensionResult {
     pub view: String,
     /// The record, as the drawing saves it.
     pub record: Value,
+    /// For a chain, whether it shows an overall length.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub show_overall: Option<bool>,
+    /// For a chain, whether its last segment is a reference.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_reference: Option<bool>,
     /// How its dimension lines end at the first thing it measures from: its own end style there,
     /// else its sheet's.
     #[schemars(with = "EndStyleParam")]
@@ -1194,7 +1217,7 @@ pub struct DimensionResult {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub foreshortened: Option<bool>,
     /// What it shows: its text with `{value}` filled in, else the number in the drawing's units;
-    /// none for a chain or a set, which show their members'.
+    /// the overall length for a chain that shows it. A set shows only its members.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
     /// Its measured number as it reads with no text of its own, whenever it is measured: what a

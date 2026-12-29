@@ -178,6 +178,7 @@ fn place_one(s: &mut Session, staged: &mut Drawing, view: u64, measure: Measure)
     let new = NewDimension {
         view,
         kind: measure.kind,
+        chain: Default::default(),
         offset_mm: None,
         text: None,
         decimals: None,

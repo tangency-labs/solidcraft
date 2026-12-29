@@ -19,7 +19,7 @@ use solidcraft_doc::display_units::unit_scale;
 use solidcraft_doc::drawing::centre_line::ENDS;
 use solidcraft_doc::drawing::centre_mark::CentreMark;
 use solidcraft_doc::drawing::dimension::{
-    AngleArm, AngleLine, Candidate, CentreEnd, CornerPick, DEFAULT_DECIMALS, Dimension, DimensionKind, DimensionRole, DimensionSpacing,
+    AngleArm, AngleLine, Candidate, CentreEnd, ChainDisplay, CornerPick, DEFAULT_DECIMALS, Dimension, DimensionKind, DimensionRole, DimensionSpacing,
     DimensionTolerance, EdgePick, Extreme, LinePick, ModelEdge, ModelFace, ModelPoint, Reference, Resolved, RoundFace, SecondUnit, SeenCylinder,
     SetKind, Silhouette, Status, TextPlace, along_view, check_centre_angle, check_centres, check_chain_length, check_set_targets,
 };
@@ -109,7 +109,7 @@ pub static COMMANDS: &[CommandSpec] = &[
              A body bounded on both sides by one whole cylinder or circle takes its diameter (a cylinder or radial diameter dimension). \
              Where a corner is the body's extreme on each side instead, as a mitred or slanted end's is, it is measured between those corners (a linear dimension).}} or \
              {chain: {points: [3 to 64 corners, in order along one line], direction?: as a linear one's, aligned being first to \
-             last}} or {baseline: {origin: a corner, targets: [2 to 64 corners, in any order], direction?: as a linear one's, aligned \
+             last, show_overall?: add the length from first to last, last_reference?: put the last interval in parentheses (both false by default)}} or {baseline: {origin: a corner, targets: [2 to 64 corners, in any order], direction?: as a linear one's, aligned \
              being from the origin to the last target, the others running toward the target farthest from it}: a dimension from the origin to each target, stacked 7 mm apart on paper, the \
              nearest first; a target before the origin along the line, or in line with it, can't be measured} or {ordinate: as a \
              baseline's, with 1 to 64 targets: each target's distance at the end of a leader from it, the origin's as 0, numbers that \
@@ -134,7 +134,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&EDIT_CONTRACT)
         .output(output_schema_for::<EditResult>)
         .params(
-            "dimension: its id; set: {offset_mm?: signed, as add's, on the view's own axes (positive above or left, and a turned view turns those sides with it; an ordinate set uses the other side, or moves closer, where its own would lie over another view or off the paper), text?: centred or {at: [x, y]}, decimals?: 0..6, text_height?: the height its text is set at, in millimetres, 1 to 50, or null to set it at the drawing's again, length_format?: decimal or fractional_inch, or null to write its length as the drawing does again, fraction_denominator?: 2, 4, 8, 16, 32 or 64 (alone, the fraction of a fractional one), alternate_unit?: drawing (the drawing's again), none, or {unit, decimals, place}, override_text?: its text ({value} is its measured number as it reads alone, {{ and }} a brace each; without {value} it is shown instead of the number), or null to show the number again; first_end?, second_end?: as add's, each filled_arrow, closed_arrow, open_arrow, oblique, dot, open_circle or none, or null for its sheet's; tolerance?: {plus, minus}, {upper, lower}, {fit: \"H7\"}, or null to remove it; role?: normal, auxiliary (in parentheses) or exact (boxed), an auxiliary or exact one without a tolerance; direction?, reading?: a linear or length dimension's, reading? and other_side?: an angle's, diameter?: a radial dimension's, direction?: a chain's, a set's or a silhouettes one's, targets?: a set's {remove?: [numbers from 0, each once], add?: [corners or centre annotations, as add's]}, taken out first, then added after the rest, the set kept as one dimension; a drag (not a set's yet), instead of offset_mm and text: text_to_mm?: [x, y], where its text's centre goes, or line_through_mm?: [x, y], a point its line, arc or leader (a baseline set's nearest line, the end of an ordinate set's leaders) passes through, each in paper mm from the sheet's lower-left corner, as inspect's layout} → {dimension, changed: [fields]}. For cylinder, faces and silhouettes dimensions, a drag can refuse a line between the measured ends. If so, place it past an end. What it measures stays, a set's targets aside: to measure something else, add a new one; a set its view can't measure after the change, or a target on a part the view doesn't draw, is refused. One undo step, none when nothing changes; no model is evaluated.",
+            "dimension: its id; set: {offset_mm?: signed, as add's, on the view's own axes (positive above or left, and a turned view turns those sides with it; an ordinate set uses the other side, or moves closer, where its own would lie over another view or off the paper), text?: centred or {at: [x, y]}, decimals?: 0..6, text_height?: the height its text is set at, in millimetres, 1 to 50, or null to set it at the drawing's again, length_format?: decimal or fractional_inch, or null to write its length as the drawing does again, fraction_denominator?: 2, 4, 8, 16, 32 or 64 (alone, the fraction of a fractional one), alternate_unit?: drawing (the drawing's again), none, or {unit, decimals, place}, override_text?: its text ({value} is its measured number as it reads alone, {{ and }} a brace each; without {value} it is shown instead of the number), or null to show the number again; first_end?, second_end?: as add's, each filled_arrow, closed_arrow, open_arrow, oblique, dot, open_circle or none, or null for its sheet's; tolerance?: {plus, minus}, {upper, lower}, {fit: \"H7\"}, or null to remove it; role?: normal, auxiliary (in parentheses) or exact (boxed), an auxiliary or exact one without a tolerance; direction?, reading?: a linear or length dimension's, reading? and other_side?: an angle's, diameter?: a radial dimension's, direction?: a chain's, a set's or a silhouettes one's, show_overall?, last_reference?: a chain's independent display choices as in add, points?: a chain's or targets?: a set's {remove?: [numbers from 0, each once], add?: [corners or centre annotations, as add's]}, taken out first, then added after the rest, the chain or set kept as one dimension; a drag (not a set's yet), instead of offset_mm and text: text_to_mm?: [x, y], where its text's centre goes, or line_through_mm?: [x, y], a point its line, arc or leader (a baseline set's nearest line, the end of an ordinate set's leaders) passes through, each in paper mm from the sheet's lower-left corner, as inspect's layout} → {dimension, changed: [fields]}. For cylinder, faces and silhouettes dimensions, a drag can refuse a line between the measured ends. If so, place it past an end. What it measures stays, a chain's points and a set's targets aside: to measure something else, add a new one; a chain or set its view can't measure after the change, or a point or target on a part the view doesn't draw, is refused. One undo step, none when nothing changes; no model is evaluated.",
         ),
     CommandSpec::new(REPAIR, "Repair Drawing Dimension", crate::checked!("drawing.dimension.repair", repair)).begins_edit()
         .icon("dimension")
@@ -190,7 +190,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<DimensionResult>)
         .params(
             "dimension: its id → {dimension, view, record: as saved, status: ok, overridden, ambiguous, suppressed, failed, lost or unmeasurable, \
-             why?, value? (model mm, or degrees for an angle; a chain's overall, a set's farthest target), foreshortened?, first_end, second_end: how its lines end at each end, its own or its sheet's, text? (none for a chain or a set; its text with {value} filled in), measured_text?: its number as it reads with no text of its own, members?: a chain's [{value, text}] from its first point, or a set's for each target, last_good? (the value it last read, kept when the design is saved, when it has none now), exact, candidates?: [{edge: {body, index}}, {corner: [x, y, z]} or {face: {body, index}}]: \
+             why?, value? (model mm, or degrees for an angle; a chain's overall, a set's farthest target), foreshortened?, first_end, second_end: how its lines end at each end, its own or its sheet's, text? (its text with {value} filled in, or a chain's overall if shown), show_overall? and last_reference? (a chain's choices), measured_text?: its number as it reads with no text of its own, members?: a chain's [{value, text}] from its first point, or a set's for each target, last_good? (the value it last read, kept when the design is saved, when it has none now), exact, candidates?: [{edge: {body, index}}, {corner: [x, y, z]} or {face: {body, index}}]: \
              what an ambiguous name finds, or a lost one's leads; one of a slot's kind passes back to drawing.dimension.repair as it \
              stands, warnings?: its view edited since to leave out a part it measures, layout?: where it sits on its view's sheet \
              now, in paper mm from the sheet's lower-left corner, its lines before an arrowhead stops one: {extension_lines, \
@@ -278,6 +278,7 @@ fn added(s: &mut Session, request: AddParams) -> Result<Value> {
         ArmParam::Line(line) => names.line(line),
     };
     let choose_diameter = matches!(request.kind, KindParam::Radial { diameter: None, .. });
+    let mut chain = ChainDisplay::default();
     // The flat a flat pattern dimension names its places on: its view's body's, read only for one.
     let flat_kind = matches!(request.kind, KindParam::FlatDistance { .. } | KindParam::FlatLength { .. } | KindParam::FlatRadial { .. });
     let flat = if flat_kind { flat_of_view(s, &record, view) } else { Err(bad(ADD, "not a flat pattern dimension")) };
@@ -340,10 +341,11 @@ fn added(s: &mut Session, request: AddParams) -> Result<Value> {
             let (body, flat) = flat?;
             DimensionKind::FlatRadial { body, hole: flat_place(&flat, hole)?, diameter: diameter.unwrap_or(true) }
         }
-        KindParam::Chain { points, direction } => {
+        KindParam::Chain { points, direction, show_overall, last_reference } => {
             // Counted before any point is looked up.
             check_chain_length(points.len()).map_err(|why| bad(ADD, why.to_string()))?;
             let points = points.iter().map(set_point).collect::<Result<_>>()?;
+            chain = ChainDisplay { show_overall, last_reference };
             DimensionKind::Chain { points, direction: direction.unwrap_or(LinearDirection::Aligned) }
         }
         KindParam::Baseline { origin, targets, direction } => {
@@ -390,6 +392,7 @@ fn added(s: &mut Session, request: AddParams) -> Result<Value> {
     let new = NewDimension {
         view,
         kind,
+        chain,
         offset_mm: request.offset_mm,
         text: request.text,
         decimals: request.decimals,
@@ -411,10 +414,12 @@ fn added(s: &mut Session, request: AddParams) -> Result<Value> {
     if let Some(drag) = drag {
         let mut staged = record.clone();
         staged.add_dimensions([Arc::new(dimension.clone())]);
+        staged.set_chain_display(id, chain);
         (dimension.offset_mm, dimension.text) = Ready::of(s, &staged, id, ADD)?.at(drag, None)?;
     }
     s.edit_drawing(ADD, |d| {
         d.add_dimensions([Arc::new(dimension)]);
+        d.set_chain_display(id, chain);
         Ok(())
     })?;
     answer(s, ADD, id)
@@ -608,6 +613,7 @@ fn overall_kind(s: &mut Session, record: &Drawing, view: u64, body: &str, path: 
 pub(crate) struct NewDimension {
     pub view: u64,
     pub kind: DimensionKind,
+    pub chain: ChainDisplay,
     pub offset_mm: Option<f64>,
     pub text: Option<TextPlace>,
     pub decimals: Option<u8>,
@@ -693,8 +699,10 @@ pub(crate) fn placed(
     let from = sessions.of_view(record, new.view);
     let mut resolve = |dimension: &Dimension| {
         record.add_dimensions([Arc::new(dimension.clone())]);
+        record.set_chain_display(id, new.chain);
         let read = from.doc.resolve_dimensions(&from.model, record, &[id]).map_err(|e| bad(cmd, e.to_string()));
         record.dimensions.retain(|d| d.id != id);
+        record.set_chain_display(id, ChainDisplay::default());
         read
     };
     let mut read = resolve(&dimension)?;
@@ -1290,10 +1298,13 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
             Some(Some(convert_tolerance(tol.clone(), kind, &units, EDIT)?))
         }
     };
-    let targets = match &set.targets {
+    if set.points.is_some() && set.targets.is_some() {
+        return Err(bad(EDIT, "give `points` for a chain or `targets` for a set"));
+    }
+    let targets = match set.points.as_ref().or(set.targets.as_ref()) {
         None => None,
         Some(targets) => {
-            // A set's targets change what it measures. Their numbers and their count are checked
+            // A chain's points or a set's targets change what it measures. Their numbers and count are checked
             // first, so a refused edit looks nothing up; then the added ones are named as add names
             // them.
             let (view, kept, direction) = {
@@ -1301,8 +1312,17 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
                 let dimension = record.dimension(id).ok_or_else(|| no_dimension(EDIT, id))?;
                 let kind = &dimension.kind;
                 let direction = set.direction.or_else(|| kind.direction()).unwrap_or(LinearDirection::Aligned);
-                let Some(kind_of_set) = kind.set() else { return Err(bad(EDIT, "`targets` is a set's")) };
-                let kept =
+                let kept = if set.points.is_some() {
+                    let DimensionKind::Chain { points, .. } = kind else { return Err(bad(EDIT, "`points` is a chain's")) };
+                    kept_by_number(points, &targets.remove, targets.add.len(), check_chain_length).map_err(|why| match why {
+                        ByNumber::Past { last } => {
+                            bad(EDIT, format!("`points.remove` numbers this chain's points, 0 to {}", last.unwrap_or_default()))
+                        }
+                        ByNumber::Twice => bad(EDIT, "`points.remove` names each point once"),
+                        ByNumber::Count(why) => bad(EDIT, why.to_string()),
+                    })?
+                } else {
+                    let Some(kind_of_set) = kind.set() else { return Err(bad(EDIT, "`targets` is a set's")) };
                     kept_by_number(targets_of(kind), &targets.remove, targets.add.len(), |n| check_set_targets(kind_of_set, n)).map_err(|why| {
                         match why {
                             ByNumber::Past { last } => {
@@ -1311,7 +1331,8 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
                             ByNumber::Twice => bad(EDIT, "`targets.remove` names each target once"),
                             ByNumber::Count(why) => bad(EDIT, why.to_string()),
                         }
-                    })?;
+                    })?
+                };
                 (dimension.view, kept, direction)
             };
             // Named as add names them, among the bodies this view draws (#25952). The drawing
@@ -1342,7 +1363,7 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
             Some(kept.into_iter().chain(added).collect::<Vec<_>>())
         }
     };
-    // On a staged copy first: a set's new targets are read before they are kept, as add reads a new
+    // On a staged copy first: new points and targets are read before they are kept, as add reads a new
     // dimension, where its view draws its parts (#13048); a drag places the dimension as the rest of
     // the edit leaves it.
     let mut placed = None;
@@ -1578,7 +1599,7 @@ fn outside_the_flat(s: &Session, drawing: &Drawing, view: u64, direction: Linear
     Some(if high <= -low { high * factor + offset } else { low * factor - offset })
 }
 
-/// `set` made on dimension `id` of `d`, `targets` being a set's whole new list of targets when it
+/// `set` made on dimension `id` of `d`, `targets` being the new list of chain points or set targets when it
 /// changes them (counted and named by `edit`, before this), with a drag's offset and text place when
 /// `placed`: the fields it changes, by name.
 fn change(
@@ -1591,8 +1612,12 @@ fn change(
 ) -> Result<Vec<String>> {
     let at = d.dimension_index(id).ok_or_else(|| no_dimension(EDIT, id))?;
     let drawings_format = d.length_format;
+    let chain = d.chain_display(id);
     let Some(dimension) = d.dimensions.get_mut(at).map(Arc::make_mut) else { return Ok(Vec::new()) };
     let before = dimension.clone();
+    if (set.show_overall.is_some() || set.last_reference.is_some()) && !matches!(dimension.kind, DimensionKind::Chain { .. }) {
+        return Err(bad(EDIT, "only a chain has `show_overall` and `last_reference`"));
+    }
     // Its own length format (#27833): `null` follows the drawing again; otherwise read as
     // `drawing.set` reads the drawing's, from the format it writes in now.
     match (&set.length_format, set.fraction_denominator) {
@@ -1690,11 +1715,14 @@ fn change(
             }
             *diameter = set.diameter.unwrap_or(*diameter);
         }
-        DimensionKind::Chain { direction, .. } => {
+        DimensionKind::Chain { points, direction } => {
             if set.reading.is_some() || set.other_side.is_some() {
-                return Err(bad(EDIT, "a chain has only `direction`: it reads as the view shows it"));
+                return Err(bad(EDIT, "a chain has only `direction` for its measurement: it reads as the view shows it"));
             }
             *direction = set.direction.unwrap_or(*direction);
+            if let Some(new) = targets.take() {
+                *points = new;
+            }
         }
         DimensionKind::Baseline { targets: now, direction, .. } | DimensionKind::Ordinate { targets: now, direction, .. } => {
             if set.reading.is_some() || set.other_side.is_some() {
@@ -1750,7 +1778,24 @@ fn change(
             }
         }
     }
-    Ok(changed_fields(&before, dimension))
+    let mut changed = changed_fields(&before, dimension);
+    if let (DimensionKind::Chain { points: old, .. }, DimensionKind::Chain { points, .. }) = (&before.kind, &dimension.kind) {
+        if points != old {
+            changed.push("points".into());
+        }
+        let display = ChainDisplay {
+            show_overall: set.show_overall.unwrap_or(chain.show_overall),
+            last_reference: set.last_reference.unwrap_or(chain.last_reference),
+        };
+        if display.show_overall != chain.show_overall {
+            changed.push("show_overall".into());
+        }
+        if display.last_reference != chain.last_reference {
+            changed.push("last_reference".into());
+        }
+        d.set_chain_display(id, display);
+    }
+    Ok(changed)
 }
 
 /// The direction, reading, side and diameter of a dimension's kind, where it has them.
@@ -1806,6 +1851,9 @@ impl DimensionDrag {
         let (cap_mm, lettering) = (ready.text_height_mm, &ready.lettering);
         let text = set_dimension_text(&ready.read, ready.dimension.role, lettering, cap_mm);
         let mut reads: Vec<String> = ready.read.members.iter().map(|member| member.text.clone()).collect();
+        if matches!(ready.dimension.kind, DimensionKind::Chain { .. }) {
+            reads.extend(ready.read.text.iter().cloned());
+        }
         if matches!(ready.dimension.kind, DimensionKind::Ordinate { .. }) {
             reads.push(ORIGIN_TEXT.to_owned());
         }
@@ -2119,10 +2167,13 @@ fn answer(s: &mut Session, cmd: &str, id: u64) -> Result<Value> {
     let angle = dimension.kind.is_angle();
     let shown = |value: f64| if angle { value.to_degrees() } else { value };
     let [first_end, second_end] = d.dimension_ends(dimension);
+    let chain = matches!(dimension.kind, DimensionKind::Chain { .. }).then(|| d.chain_display(id));
     let reply = DimensionResult {
         dimension: ids::encode(id),
         view: ids::encode(dimension.view),
         record: serde_json::to_value(dimension).map_err(|e| EngineError::Other(e.to_string()))?,
+        show_overall: chain.map(|c| c.show_overall),
+        last_reference: chain.map(|c| c.last_reference),
         first_end,
         second_end,
         status: status.to_string(),

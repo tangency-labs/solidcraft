@@ -1830,6 +1830,12 @@ fn copy_to_sheet(s: &mut Session, p: &Value) -> Result<Value> {
             })
             .collect();
         d.add_dimensions(copied);
+        for (&original, &copy) in measured.iter().zip(&dimension_copies) {
+            let display = d.chain_display(original);
+            if display != Default::default() && d.dimension(copy).is_some() {
+                d.set_chain_display(copy, display);
+            }
+        }
         let copied: Vec<Arc<Balloon>> = ballooned
             .iter()
             .zip(&balloon_copies)

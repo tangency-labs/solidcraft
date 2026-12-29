@@ -5534,6 +5534,33 @@ fn plate_chain_sheet() -> (Harness, u64) {
     (h, id)
 }
 
+#[test]
+fn chain_display_options_apply_together_and_reread_after_undo() {
+    let (mut h, id) = plate_chain_sheet();
+    let saved = |h: &Harness| h.app.session.drawing("test").unwrap().chain_display(id);
+    let click = |h: &mut Harness, label: &str| {
+        let at = h.widget(label).unwrap();
+        h.step(&json!({"click": at})).unwrap();
+        h.frames(2);
+    };
+    crate::drawing_workspace::edit_object(&mut h.app, "dimension", id);
+    h.frames(4);
+    let steps = h.app.session.undo.len();
+    click(&mut h, "Show overall length");
+    click(&mut h, "Last segment as reference");
+    assert_eq!(saved(&h), Default::default());
+    click(&mut h, "Apply");
+    settle(&mut h);
+    assert!(saved(&h).show_overall && saved(&h).last_reference);
+    assert_eq!(h.app.session.undo.len(), steps + 1);
+    h.app.run("edit.undo", json!({})).unwrap();
+    settle(&mut h);
+    click(&mut h, "Apply");
+    settle(&mut h);
+    assert_eq!(saved(&h), Default::default());
+    assert_eq!(h.app.session.undo.len(), steps);
+}
+
 /// A chain's texts sit on its members, so a drag from one of them moves its line: shown laid out
 /// where it goes while nothing runs, then one move by the whole way on release, one undo step.
 #[test]
