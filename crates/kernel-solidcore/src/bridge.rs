@@ -196,47 +196,86 @@ pub fn curve_chain_of_edges(body: &Body, edges: &[usize], angle: f64) -> Result<
 /// all along it), and so on (`solidcore_ops::tangent::tangent_face_chain_ordered`): a part's side
 /// of flats and rounds tangent to each other, from any one of them.
 pub fn tangent_face_chain_of_faces(body: &Body, faces: &[usize], angle: f64) -> Result<Vec<usize>> {
-    face_chain(body, faces, angle).map(|chain| chain.members)
+    check_picked(body, faces)?;
+    let form = body.ops_body().ok_or_else(|| KernelError::Failed("a face chain: the body is no SMLib body".into()))?;
+    let (ops, order) = &*form;
+    solidcore_ops::tangent::tangent_face_chain_ordered(ops, order, faces, angle)
+        .map(|chain| chain.members)
+        .map_err(|e| crate::body::ops_failure("a face chain", e))
 }
 
-/// [`tangent_face_chain_of_faces`], which joins no face across an edge its proof leaves undecided
-/// (a round's, where its ball rolls on a curved face), with such an edge joining its faces where a
-/// blend would refuse it as smooth, as [`crate::smooth_picks`] reads it: a pipe, the round at its
+/// The faces a tangent chain of a feature takes from `faces`: these (each once, in order), then every
+/// face joined to one of them across an edge smooth all along it ([`smooth_all_along`]), and so on.
+/// [`tangent_face_chain_of_faces`] takes only edges proved smooth, so it stops at a round whose ball
+/// rolls on a curved face, after tens of seconds spent on its edges: here a pipe, the round at its
 /// foot and the pipe below it are one chain.
 pub fn smooth_face_chain_of_faces(body: &Body, faces: &[usize], angle: f64) -> Result<Vec<usize>> {
-    let mut chain = face_chain(body, faces, angle)?;
-    let mut asked = std::collections::BTreeSet::new();
+    check_picked(body, faces)?;
     let topology = body.topology();
-    loop {
-        // Each edge is asked once, so the walk ends; it goes on from the faces found so far.
-        let open: Vec<usize> = chain.undecided.iter().copied().filter(|&e| asked.insert(e)).collect();
-        let smooth = crate::blend::found_smooth(body, &open)?;
-        let mut members = chain.members;
-        let found = members.len();
-        for (&e, _) in open.iter().zip(smooth).filter(|(_, smooth)| *smooth) {
-            for f in topology.edge_faces(e) {
-                if !members.contains(&f) {
-                    members.push(f);
+    let mut around: Vec<Vec<(usize, usize)>> = vec![Vec::new(); body.face_count()];
+    for e in 0..topology.edge_count() {
+        if let [f, g] = *topology.edge_faces(e).as_slice()
+            && f != g
+        {
+            for (from, to) in [(f, g), (g, f)] {
+                if let Some(edges) = around.get_mut(from) {
+                    edges.push((e, to));
                 }
             }
         }
-        if members.len() == found {
-            return Ok(members);
-        }
-        chain = face_chain(body, &members, angle)?;
     }
+    let mut joined = std::collections::BTreeSet::new();
+    let mut chain: Vec<usize> = faces.iter().copied().filter(|&f| joined.insert(f)).collect();
+    let mut next = 0;
+    // The faces found last, all their edges asked together: the body is read once for them.
+    while next < chain.len() {
+        let last = chain.split_off(next);
+        let beside: Vec<(usize, usize)> =
+            last.iter().filter_map(|&f| around.get(f)).flatten().copied().filter(|(_, to)| !joined.contains(to)).collect();
+        next += last.len();
+        chain.extend(last);
+        let mut edges: Vec<usize> = beside.iter().map(|&(e, _)| e).collect();
+        edges.sort_unstable();
+        edges.dedup();
+        let smooth = smooth_all_along(body, &edges, angle)?;
+        chain.extend(beside.into_iter().filter(|(e, to)| smooth.contains(e) && joined.insert(*to)).map(|(_, to)| to));
+    }
+    Ok(chain)
 }
 
-/// The walk of [`tangent_face_chain_of_faces`], with the edges it left undecided.
-fn face_chain(body: &Body, faces: &[usize], angle: f64) -> Result<solidcore_ops::tangent::Chain> {
+/// Which of `edges` have their two faces meeting within `angle` radians all along them. At a round
+/// with its definition kept, the blend's own test is asked first ([`crate::blend::found_smooth`]): it
+/// knows the edge where the ball touches, and the proof spends its whole budget there and often
+/// leaves the edge undecided. Any other edge is smooth where that is proved
+/// ([`crate::blend::edges_within`]), and one left undecided where the blend's test finds it so, as
+/// [`crate::smooth_picks`] reads it.
+fn smooth_all_along(body: &Body, edges: &[usize], angle: f64) -> Result<std::collections::BTreeSet<usize>> {
+    let (topology, faces) = (body.topology(), &body.record().faces);
+    let round = |f: &usize| faces.get(*f).is_some_and(|f| matches!(f.surface, solidcore_record::brep::Surface::Blend { .. }));
+    let (rounds, others): (Vec<usize>, Vec<usize>) = edges.iter().copied().partition(|&e| topology.edge_faces(e).iter().any(round));
+    let mut smooth = std::collections::BTreeSet::new();
+    let mut found = |asked: &[usize]| -> Result<Vec<usize>> {
+        let (yes, no): (Vec<_>, Vec<_>) = asked.iter().copied().zip(crate::blend::found_smooth(body, asked)?).partition(|&(_, s)| s);
+        smooth.extend(yes.into_iter().map(|(e, _)| e));
+        Ok(no.into_iter().map(|(e, _)| e).collect())
+    };
+    let mut ask = found(&rounds)?;
+    ask.extend(others);
+    let proved = crate::blend::edges_within(body, &ask, angle)?;
+    let open: Vec<usize> = ask.iter().zip(&proved).filter(|(_, p)| p.is_none()).map(|(&e, _)| e).collect();
+    found(&open)?;
+    smooth.extend(ask.into_iter().zip(proved).filter(|(_, p)| *p == Some(true)).map(|(e, _)| e));
+    Ok(smooth)
+}
+
+/// Refuses picked faces the chains can't start from: none, too many, or one the body doesn't have.
+fn check_picked(body: &Body, faces: &[usize]) -> Result<()> {
     body.require_brep("a face chain")?;
     let count = body.record().faces.len();
     if faces.is_empty() || faces.len() > 10_000 || faces.iter().any(|&f| f >= count) {
         return Err(KernelError::Invalid("pick 1 to 10000 faces of the body".into()));
     }
-    let form = body.ops_body().ok_or_else(|| KernelError::Failed("a face chain: the body is no SMLib body".into()))?;
-    let (ops, order) = &*form;
-    solidcore_ops::tangent::tangent_face_chain_ordered(ops, order, faces, angle).map_err(|e| crate::body::ops_failure("a face chain", e))
+    Ok(())
 }
 
 /// Whether a chain of `body`'s edges closes back on itself.
