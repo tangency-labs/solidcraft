@@ -1453,18 +1453,18 @@ fn sample_path_lane(pixel: u32, lane: u32) -> vec4<f32> {
                 segment=volume_segment(o+o_low,d,min(hit.distance,emitter_distance));
             }
             // The fog in front of a panel the camera ray went through is already behind it.
-            if passed_panel { segment.x=max(segment.x,0.0); }
-            let length=segment.y-segment.x;
+            let fog_start=select(segment.x,max(segment.x,0.0),passed_panel);
+            let length=segment.y-fog_start;
             if length>0.0 {
                 let travel=-log(1.0-random(&rng))/u.volume_min.w;
                 if travel<length {
-                    texture_path_length+=segment.x+travel;
-                    let position=o+o_low+d*(segment.x+travel);
+                    texture_path_length+=fog_start+travel;
+                    let position=o+o_low+d*(fog_start+travel);
                     coverage=1.0;
                     throughput*=u.volume_albedo.xyz;
                     if !any(throughput>vec3<f32>(0.0)) { break; }
                     let remaining=u.sampling.y-bounce-1u;
-                    var physical=PrecisePoint(o,o_low+d*(segment.x+travel));
+                    var physical=PrecisePoint(o,o_low+d*(fog_start+travel));
                     if u.light_count.y>0.0 {physical=punctual_offset(physical,vec3<f32>(0.0));}
                     radiance=add_light(radiance,throughput,volume_direct(position,physical,d,remaining,&rng),1.0,bounce);
                     if remaining==0u { break; }
