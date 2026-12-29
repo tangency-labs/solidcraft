@@ -1543,7 +1543,8 @@ The place near the cursor that a drawing tool puts the next point on: a sketch p
 of two curves, the midpoint of a line, or the nearest place on a curve.
 
 The tool takes one by itself. Next Snap and Previous Snap choose another, which is then *held*: the
-point stays on it while the cursor moves. Hold Snap does the same to the one taken, while its key is down.
+point stays on it while the cursor moves. Hold Snap does the same to the one taken,
+until its key comes up or you click.
 
 - **In SolidCraft:** `sketch.snap`, `sketch.snap.next`, `sketch.snap.previous`, `sketch.snap.hold`.
 - **Don't use:** magnet, osnap.

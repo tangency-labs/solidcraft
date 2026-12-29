@@ -138,8 +138,9 @@ you can give them other keys: on some keyboard layouts the brackets need AltGr. 
 `.`, `,` or `-` types into a value box that has the keyboard, so there it doesn't step the snap.
 
 To keep the snap the tool has taken by itself, hold down `\` (**Hold Snap**). While the key is
-down, the snap doesn't jump to a neighbour, however far you move: on a curve the point slides along
-it, anything else stays where it is. Click to place the point, or release the key to let go.
+down, the snap doesn't jump to a neighbour, however far you move: on a curve, or on a line level
+with or parallel to something, the point slides along it; anything else stays where it is. Click to
+place the point, or release the key to let go. A click also ends the hold: press the key again to hold the next snap.
 
 ## Geometry
 
