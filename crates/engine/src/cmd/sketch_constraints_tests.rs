@@ -421,6 +421,21 @@ fn auto_constrain_makes_a_line_tangent_to_the_arc_it_only_touches() {
     assert_eq!(sketch(&s).constraints.len(), before);
 }
 
+/// #43692: a freedom that only touching curves take away, and that Auto Constrain finds nothing
+/// for, is not one it reports: the reply's degrees of freedom are the sketch's.
+#[test]
+fn auto_constrain_reports_the_freedoms_the_sketch_shows() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 5, "id": "c1"}));
+    run(&mut s, "sketch.constraint.fix", json!({"entities": ["c1"]}));
+    run(&mut s, "sketch.point", json!({"point": [5, 0], "id": "p1"}));
+    run(&mut s, "sketch.constraint.coincident", json!({"a": "p1", "b": "c1"}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["origin", "p1"], "type": "distance_x", "value": 5}));
+    run(&mut s, "sketch.line", json!({"points": [[20, 10], [31, 17]], "infer": false}));
+    let r = run(&mut s, "sketch.auto_constrain", json!({"dimensions": false}));
+    assert_eq!((&r["dof"], &r["sketch"]["dof"]), (&json!(4), &json!(4)), "{r}");
+}
+
 /// #40053: judged in groups, the lengths and radii kept are the ones that trying each by itself
 /// keeps, and the dimensions come in the order of the curves and then of the points.
 #[test]
@@ -573,12 +588,12 @@ fn internal_freedom_queries_skip_redundancy_and_keep_constraint_acceptance() {
     assert_eq!(profile.counters.redundancy_checks, 0);
 
     let (rejected, profile) = capture(|| super::solved_with(&sk, [&k]));
-    assert_eq!(rejected.unwrap().1, dof, "a duplicate is no DOF reduction");
+    assert_eq!(rejected.unwrap().1.dof, dof, "a duplicate is no DOF reduction");
     assert_eq!(profile.counters.redundancy_checks, 0);
 
     let (accepted, profile) = capture(|| super::solved_with(&sk, [&ConstraintKind::DistanceX { p: 0, q, value: 6.0 }]));
     let (solved, left) = accepted.unwrap();
-    assert_eq!(left, 0);
+    assert_eq!(left.dof, 0);
     assert_eq!(profile.counters.redundancy_checks, 0);
     sk = solved;
     let full = solidcraft_sketch::solve(&mut sk);
@@ -5868,7 +5883,7 @@ fn the_freedom_left_is_right_wherever_the_limit_of_solves_is_met() {
         let mut dims = super::MeasuredDims { sk: sk.clone(), dof, trials, kept: Vec::new() };
         dims.keep(&group, None);
         let (_, fresh) = super::solved_with(&sk, dims.kept.iter().map(|(_, k)| k)).unwrap();
-        assert_eq!(dims.dof, fresh, "{} solves", super::MAX_TRIALS - trials);
+        assert_eq!(dims.dof, fresh.dof, "{} solves", super::MAX_TRIALS - trials);
         (dims.kept.len(), dims.trials - trials)
     };
     let (all, needed) = judge(0);
