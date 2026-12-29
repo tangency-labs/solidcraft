@@ -1807,6 +1807,17 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
             Vec::new()
         } else if matches!(kind, FeatureKind::Hole { .. }) {
             hole_face_names(s, p, &kind)?
+        } else if matches!(kind, FeatureKind::Fillet { .. }) {
+            // A face given by its name keeps it: the point it was turned into can be on a face of
+            // a body that touches it too, and that body would be rounded instead.
+            let st = s.model.state();
+            let mut names = solidcraft_doc::face_point_names(&s.doc, &st, &kind, s.active_component)?;
+            for (name, owner) in names.iter_mut().zip(named_face_owners(s, &st, p, &pts)) {
+                if let Some((_, given)) = owner {
+                    *name = given;
+                }
+            }
+            names
         } else {
             solidcraft_doc::face_point_names(&s.doc, &s.model.state(), &kind, s.active_component)?
         }
@@ -4620,8 +4631,17 @@ pub(super) fn edge_points(s: &Session, p: &Value, cmd: &str) -> Result<EdgePicks
     // first of those, so the feature keeps no body and looks each pick up on its own (#43868).
     let faces = if cmd == "solid.fillet" && p.get("faces").is_some() { face_points(s, p, cmd)? } else { Vec::new() };
     let edge_bodies = bodies.len();
-    for &face in &faces {
-        let holders = super::face::bodies_on_boundary(&st, face);
+    let owners = named_face_owners(s, &st, p, &faces);
+    for (k, &face) in faces.iter().enumerate() {
+        let holders = match owners.get(k) {
+            Some(Some((owner, _))) => vec![owner.clone()],
+            // Two picks on parts placed apart can be one point in the parts' own frames: the nth
+            // pick seen there is the nth remembered, the edges' first.
+            _ => {
+                let before = faces.iter().take(k).enumerate().filter(|(j, q)| **q == face && !matches!(owners.get(*j), Some(Some(_)))).count();
+                super::face::bodies_on_boundary_nth(&st, face, before + seen.iter().filter(|q| **q == face).count())
+            }
+        };
         let on_one = |(b, _): &(usize, String)| st.bodies.get(*b).is_some_and(|b| holders.contains(&b.name));
         if !bodies.iter().any(on_one)
             && let Some(name) = holders.first()
@@ -4633,8 +4653,11 @@ pub(super) fn edge_points(s: &Session, p: &Value, cmd: &str) -> Result<EdgePicks
     let and_bodies = || and_list(&bodies.iter().map(|(_, n)| n.clone()).collect::<Vec<_>>(), NAMED_BODIES);
     if bodies.len() > edge_bodies {
         // Without a body each face is looked up as an edge is, on any body with a face there in
-        // its own frame.
-        for face in &faces {
+        // its own frame. One given by its name is found by that name.
+        for (k, face) in faces.iter().enumerate() {
+            if matches!(owners.get(k), Some(Some(_))) {
+                continue;
+            }
             let there = super::face::bodies_holding(&st, *face);
             if there.len() > 1 {
                 return Err(bad(
@@ -7158,6 +7181,43 @@ fn picks_faces(p: &Value) -> bool {
     p.get("faces").is_some_and(|v| !v.is_null())
 }
 
+/// Per pick of `faces` (`points`), for one given by a face name: the body that name finds, as
+/// [`super::face::face_ref`] finds its point, and the name of the face there under the point. The
+/// same for a point an edit sends back as it was saved ([`saved_face_owners`]). `None` for another.
+fn named_face_owners(s: &Session, st: &solidcraft_doc::ModelState, p: &Value, points: &[Vec3]) -> Vec<Option<(String, String)>> {
+    let refs = p.get("faces").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
+    let mut saved = s.redefining.and_then(|id| s.doc.feature(id)).map(|old| saved_face_owners(st, old, points)).unwrap_or_default();
+    saved.resize(points.len(), None);
+    let owner = |((k, point), saved): ((usize, &Vec3), Option<(String, String)>)| {
+        let Some(name) = refs.get(k).and_then(Value::as_str) else { return saved };
+        let hit = solidcraft_doc::naming::locate_one(st, str_(p, "body"), name).ok()?;
+        let body = st.bodies.get(hit.body)?;
+        Some((body.name.clone(), body.picked_face_name(hit.face, *point).unwrap_or_else(|| name.to_string())))
+    };
+    points.iter().enumerate().zip(saved).map(owner).collect()
+}
+
+/// Per point, where the fillet `old` was saved with that face point: the body its saved face name
+/// finds and that name, while the face it finds still holds the point. The point can be on a face
+/// of a body that touches that one too, and would be named after whichever comes first.
+pub(super) fn saved_face_owners(st: &solidcraft_doc::ModelState, old: &solidcraft_doc::Feature, points: &[Vec3]) -> Vec<Option<(String, String)>> {
+    if !matches!(old.kind, FeatureKind::Fillet { .. }) {
+        return Vec::new();
+    }
+    let was = old.kind.face_points();
+    let same = |a: &Vec3, b: &Vec3| a.dist(*b) < 1e-9;
+    let owner = |(k, point): (usize, &Vec3)| {
+        // Faces that touch can have been saved with one point: the nth sent is the nth saved.
+        let nth = points.iter().take(k).filter(|q| same(q, point)).count();
+        let (slot, _) = was.iter().enumerate().filter(|(_, q)| same(q, point)).nth(nth)?;
+        let name = old.face_names.get(slot).filter(|name| !name.is_empty())?;
+        let hit = solidcraft_doc::naming::locate_one(st, None, name).ok()?;
+        let body = st.bodies.get(hit.body)?;
+        (body.body.face_at_point(*point).ok()? == Some(hit.face)).then(|| (body.name.clone(), name.clone()))
+    };
+    points.iter().enumerate().map(owner).collect()
+}
+
 /// The body the picked `faces` of a pattern are on, saved with them: `body` when given, else the
 /// one body every pick lies on (`None` for a pick on several touching bodies or on none:
 /// evaluation then takes the nearest). A pick by face name is on the body that name finds, as
@@ -7169,10 +7229,11 @@ fn pattern_faces_body(s: &Session, p: &Value, faces: &[Vec3], cmd: &str) -> Resu
     }
     let st = s.model.state();
     let refs = p.get("faces").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
+    let owners = named_face_owners(s, &st, p, faces);
     let mut found: Option<String> = None;
     for (k, &point) in faces.iter().enumerate() {
         let owner = match refs.get(k).and_then(Value::as_str) {
-            Some(name) => solidcraft_doc::naming::locate_one(&st, None, name).ok().and_then(|hit| st.bodies.get(hit.body)).map(|b| b.name.clone()),
+            Some(_) => owners.get(k).cloned().flatten().map(|(owner, _)| owner),
             None => {
                 let nth = faces.iter().take(k).filter(|q| **q == point).count();
                 let mut on = super::face::bodies_on_boundary_nth(&st, point, nth);

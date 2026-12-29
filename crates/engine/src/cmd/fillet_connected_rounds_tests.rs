@@ -3529,10 +3529,71 @@ fn a_face_that_two_bodies_have_in_one_place_is_refused_beside_an_edge_of_another
     run(&mut placed, "component.capture_position", json!({}));
     block(&mut placed, "C", 100, 50);
     refused(&mut placed, json!([70, 10, 10]));
+    // Both tops are one point in their own frames: the second is the second part's, not the first's.
+    let tops = json!({"faces":[[20,10,10],[70,10,10]],"edges":[[20,0,0]],"radius":2});
+    let refusal = placed.execute("solid.fillet", &tops).unwrap_err().to_string();
+    assert!(refusal.contains("A and B each have a face at"), "{refusal}");
 
     let mut touching = Session::default();
     block(&mut touching, "A", 0, 0);
     block(&mut touching, "B", 40, 0);
     block(&mut touching, "C", 100, 50);
     refused(&mut touching, json!([40, 10, 5]));
+}
+
+/// #43868. A face given by its name is that body's, also where another body touches it, before it
+/// or after it in the model: beside edges of other bodies, and on its own, where the body that was
+/// touched first was rounded instead without a word. The volumes are those of
+/// [`faces_and_edges_of_different_bodies_round_in_one_fillet`], round an end of 20 x 10 and round
+/// faces of 20 x 20.
+#[test]
+fn a_named_face_is_rounded_on_its_own_body_beside_one_that_touches_it() {
+    let block = |s: &mut Session, name: &str, size: [i32; 3], corner: [i32; 3]| {
+        run(s, "solid.box", json!({"length":size[0],"width":size[1],"height":size[2],"corner":corner,"operation":"new","body_name":name}));
+    };
+    let along = |r: f64| r * r * (1.0 - std::f64::consts::FRAC_PI_4);
+    let round_a_face = |a: f64, b: f64, r: f64| 2.0 * (a + b) * along(r) - 4.0 * r * r * r * (5.0 / 3.0 - std::f64::consts::FRAC_PI_2);
+    let lost = |s: &Session, name: &str, whole: f64| {
+        let state = s.model.state();
+        let solid = state.body(name).unwrap();
+        assert!(solid.body.validity().is_empty(), "{name}: {:?}", solid.body.validity());
+        whole - solid.measure().unwrap().volume
+    };
+    for (c, name) in [(100, "F3:+x"), (180, "F3:-x")] {
+        let mut s = Session::default();
+        for (body, x) in [("A", 0), ("B", 50), ("C", c), ("D", 140)] {
+            block(&mut s, body, [40, 20, 10], [x, 0, 0]);
+        }
+        run(&mut s, "solid.fillet", json!({"faces":[name],"edges":[[20,0,0],[70,0,0]],"radius":2}));
+        for (body, gone) in [("A", 40.0 * along(2.0)), ("B", 40.0 * along(2.0)), ("C", round_a_face(20.0, 10.0, 2.0)), ("D", 0.0)] {
+            let lost = lost(&s, body, 8000.0);
+            assert!((lost - gone).abs() < 1e-3, "{name} {body}: {lost} for {gone}");
+        }
+    }
+    let face = round_a_face(20.0, 20.0, 0.5);
+    for (faces, gone) in [(json!(["F2:-z"]), [0.0, face]), (json!(["F1:+z"]), [face, 0.0]), (json!(["F1:+z", "F2:-z"]), [face, face])] {
+        let mut s = Session::default();
+        block(&mut s, "A", [20, 20, 2], [0, 0, 0]);
+        block(&mut s, "B", [20, 20, 8], [0, 0, 2]);
+        run(&mut s, "solid.fillet", json!({"faces":faces,"radius":0.5}));
+        for ((body, whole), gone) in [("A", 800.0), ("B", 3200.0)].into_iter().zip(gone) {
+            let lost = lost(&s, body, whole);
+            assert!((lost - gone).abs() < 1e-3, "{faces} {body}: {lost} for {gone}");
+        }
+        // An edit finds the same faces again: one that leaves them alone, and the two that send
+        // the saved points back, as the Fillet window does.
+        let (id, points) = s.doc.features.last().map(|f| (f.id, f.kind.face_points())).unwrap();
+        let points: Vec<[f64; 3]> = points.iter().map(|p| [p.x, p.y, p.z]).collect();
+        for (edit, picks) in [
+            ("timeline.edit", json!({"feature":id,"set":{"radius":"0.4 mm"}})),
+            ("timeline.edit", json!({"feature":id,"set":{"faces":points}})),
+            ("timeline.redefine", json!({"feature":id,"command":"solid.fillet","params":{"faces":points,"radius":0.4}})),
+        ] {
+            run(&mut s, edit, picks.clone());
+            for ((body, whole), gone) in [("A", 800.0), ("B", 3200.0)].into_iter().zip(gone) {
+                let (lost, gone) = (lost(&s, body, whole), if gone > 0.0 { round_a_face(20.0, 20.0, 0.4) } else { 0.0 });
+                assert!((lost - gone).abs() < 1e-3, "{faces} {body}, {edit} {picks}: {lost} for {gone}");
+            }
+        }
+    }
 }
