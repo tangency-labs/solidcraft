@@ -62,6 +62,7 @@
   "nav.touchpad_auto.label": "Touchpad-Vorgabe verwenden, solange das Touchpad benutzt wird",
   "nav.upright_orbit_unrolls.help": "Ist die Ansicht verdreht (durch „Senkrecht auf“ bei einer geneigten Skizze oder die Drehpfeile des Ansichtsnavigators), richtet sie sich beim Drehen um das Modell wieder auf, und das Modell dreht sich in Richtung des Mauszeigers. Aus: Eine verdrehte Ansicht behält ihre Verdrehung, eine auf dem Kopf stehende Ansicht bleibt also auf dem Kopf.",
   "nav.upright_orbit_unrolls.label": "Verdrehte Ansicht beim Drehen um das Modell aufrichten",
+  "nav.window_centre": "Fenstermitte",
   "nav.zoom_drag_horizontal.label": "Horizontaler Ziehzoom",
   "policy.set_by_organization": "Von Ihrer Organisation festgelegt",
   "prefs.anti_aliasing_amd_dx12": "Die Kantenglättung verwendet 1×, da der Starttest mit Multisampling keine Ausgabe erzeugt hat, während der Test mit 1× erfolgreich war. Sie können oben eine andere Einstellung wählen. Starten Sie SolidCraft neu, damit die Änderung übernommen wird, sofern der Test erfolgreich ist.",

@@ -62,6 +62,7 @@
   "nav.touchpad_auto.label": "使用触控板时使用触控板预设",
   "nav.upright_orbit_unrolls.help": "当视图绕视线方向倾斜时（正视倾斜平面上的草图，或使用视图导航器的旋转箭头），环绕时视图会在拖动中恢复正立，模型随指针方向转动。关闭：倾斜的视图在环绕时保持倾斜，倒置的视图保持倒置。",
   "nav.upright_orbit_unrolls.label": "环绕时将倾斜的视图恢复正立",
+  "nav.window_centre": "窗口中心",
   "nav.zoom_drag_horizontal.label": "水平拖动缩放",
   "policy.set_by_organization": "由您的组织设置",
   "prefs.anti_aliasing_amd_dx12": "由于启动检查在启用多重采样时未绘制任何内容，而在1×时通过了检查，抗锯齿已设为1×。您可以在上方选择其他设置；重启后若检查通过，该设置将生效。",

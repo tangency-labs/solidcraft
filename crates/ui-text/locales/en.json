@@ -63,6 +63,7 @@
   "nav.touchpad_auto.label": "Use the Touchpad preset while the touchpad is in use",
   "nav.upright_orbit_unrolls.help": "When the view is rolled (Look At on a tilted sketch, or the navigator's turn arrows), orbiting stands it upright again as you drag, and the model turns the way the pointer goes. Off: a rolled view keeps its roll while you orbit, so an upside-down view stays upside down.",
   "nav.upright_orbit_unrolls.label": "Orbiting stands a rolled view upright",
+  "nav.window_centre": "Window center",
   "nav.zoom_drag_horizontal.label": "Horizontal drag zoom",
   "policy.set_by_organization": "Set by your organization",
   "prefs.anti_aliasing_amd_dx12": "Anti-aliasing uses 1× because the startup check drew nothing with multisampling and passed at 1×. You can choose another setting above; restart to apply it if the check passes.",

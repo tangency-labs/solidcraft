@@ -394,7 +394,7 @@ fn twist_turn_styled(app: &mut SolveApp, rect: Rect, radians: f64, hover: Option
     let selected = selection_pivot(app);
     let pivot = match app.preferences.navigation.orbit_around {
         _ if selected.is_some() => selected,
-        OrbitAround::ViewCentre => None,
+        OrbitAround::ModelCentre | OrbitAround::ViewportCentre => None,
         OrbitAround::Origin => Some(Vec3::ZERO),
         OrbitAround::Cursor => Some(match app.viewport.twist_pivot {
             Some(p) => p,
@@ -1955,7 +1955,7 @@ pub(crate) fn device(app: &mut SolveApp, rect: Rect, caps: NavCaps) {
                 return Some(pivot_under(app, &projection(app, rect), rect.center()));
             }
             match app.preferences.navigation.orbit_around {
-                OrbitAround::ViewCentre => None,
+                OrbitAround::ModelCentre | OrbitAround::ViewportCentre => None,
                 OrbitAround::Origin => Some(Vec3::ZERO),
                 OrbitAround::Cursor => {
                     let at = app.viewport.mouse.filter(|p| rect.contains(*p)).unwrap_or(rect.center());
@@ -2167,11 +2167,10 @@ fn orbit_drag_styled(app: &mut SolveApp, rect: Rect, dx: f64, dy: f64, press: Op
     snap_orbit_with_pivot(app, displayed, previous_free, snap, free_style, pivot);
 }
 
-/// Orbit drag for the custom Navigator: rotates about `Origin` when configured, otherwise
-/// about the model's visible center (`kept_view_middle`) so the object turns in place (#26176).
+/// The custom Navigator has no cursor on the model, so Cursor also turns about the model (#26176).
 pub(crate) fn orbit_custom_gizmo(app: &mut SolveApp, rect: Rect, dx: f64, dy: f64, snap: bool) {
     let free_style = app.preferences.navigation.free_orbit;
-    if app.preferences.navigation.orbit_around != OrbitAround::Origin {
+    if matches!(app.preferences.navigation.orbit_around, OrbitAround::ModelCentre | OrbitAround::Cursor) {
         find_lost_view_middle(app, rect, app.viewport.orbit_pivot_at);
     }
     let displayed = app.cam;
@@ -2180,8 +2179,9 @@ pub(crate) fn orbit_custom_gizmo(app: &mut SolveApp, rect: Rect, dx: f64, dy: f6
         app.cam = free;
     }
     let (pivot, kept) = match app.preferences.navigation.orbit_around {
-        crate::prefs::OrbitAround::Origin => (Some(Vec3::ZERO), (Some(Vec3::ZERO), None)),
-        crate::prefs::OrbitAround::ViewCentre | crate::prefs::OrbitAround::Cursor => {
+        OrbitAround::Origin => (Some(Vec3::ZERO), (Some(Vec3::ZERO), None)),
+        OrbitAround::ViewportCentre => viewport_pivot(app),
+        OrbitAround::ModelCentre | OrbitAround::Cursor => {
             let (p, chosen_at) = kept_view_middle(app, rect, app.viewport.orbit_pivot_at.map(|s| (app.viewport.orbit_pivot, s)));
             (p, (p, chosen_at))
         }
@@ -2336,12 +2336,9 @@ pub(crate) fn middle_double_click(app: &mut SolveApp, ui: &egui::Ui, rect: Rect,
     true
 }
 
-/// Orbit by pixel deltas about the configured centre: the view's centre (default, see
-/// [`view_middle`]), the world origin, or the model point that was under the cursor when the drag
-/// began. Every pivot is kept still on screen; a cursor drag that begins over empty space turns
-/// around the centre of the visible geometry instead, so the model never swings around a far-off
-/// point. The cursor pivot is chosen once, when the drag begins; the view-centre pivot too, while
-/// it stays under the middle of the view (see [`kept_view_middle`]).
+/// Orbit by pixel deltas about the configured centre. View center (the default) keeps the
+/// visible model in place (see [`kept_view_middle`]). Window center follows the camera target.
+/// A cursor drag starting over empty space turns about the visible geometry.
 pub fn orbit(app: &mut SolveApp, rect: egui::Rect, dx: f64, dy: f64, press: Option<Pos2>) {
     let free = app.preferences.navigation.free_orbit;
     find_lost_view_centre(app, rect, app.viewport.orbit_pivot_at);
@@ -2437,7 +2434,7 @@ fn orbit_mark(app: &SolveApp, pivot: Option<Vec3>) -> Option<Vec3> {
     pivot.filter(|_| {
         app.preferences.navigation.mark_orbit_point
             && (app.preferences.navigation.arcball_orbit
-                || app.preferences.navigation.orbit_around != OrbitAround::ViewCentre
+                || matches!(app.preferences.navigation.orbit_around, OrbitAround::Origin | OrbitAround::Cursor)
                 || selection_orbits(app))
     })
 }
@@ -2489,14 +2486,16 @@ pub(crate) fn selection_pivot(app: &SolveApp) -> Option<Vec3> {
     if app.session.selection.is_empty() { kept_selection_pivot(app) } else { live_selection_pivot(app) }
 }
 
-/// The point an orbit turns about, by Orbit around: the view's centre ([`view_middle`]), the world origin, or the
-/// model point under `at` when the turn began. `kept` is what the turn began with: its point and, for the view's
-/// centre, the screen point that was chosen under; the second value returned is to be kept for its next step. One
+/// The point an orbit turns about: the viewport centre, model centre ([`view_middle`]), world origin, or the
+/// model point under `at` when the turn began. `kept` records its point and, for View center,
+/// the screen point it was chosen under. The second return value is kept for the next step. One
 /// function for the drag orbit and continuous orbit (which starts at the middle of the view), so both turn about
 /// the same point.
 fn orbit_pivot(app: &SolveApp, rect: Rect, kept: KeptPivot, at: Pos2) -> (Option<Vec3>, KeptPivot) {
-    // A CATIA middle click chose the point to turn about (#14589).
-    if let Some(p) = centred_pivot(app) {
+    // CATIA's middle click still recentres the view. Only Window center follows a subsequent pan.
+    if app.preferences.navigation.orbit_around != OrbitAround::ViewportCentre
+        && let Some(p) = centred_pivot(app)
+    {
         return (Some(p), (Some(p), None));
     }
     // Orbit around the selection: its middle. The selection does not change while the view
@@ -2505,7 +2504,8 @@ fn orbit_pivot(app: &SolveApp, rect: Rect, kept: KeptPivot, at: Pos2) -> (Option
         return (Some(p), (Some(p), None));
     }
     match app.preferences.navigation.orbit_around {
-        OrbitAround::ViewCentre => {
+        OrbitAround::ViewportCentre => viewport_pivot(app),
+        OrbitAround::ModelCentre => {
             let (p, chosen_at) = kept_view_middle(app, rect, kept.1.map(|s| (kept.0, s)));
             (p, (p, chosen_at))
         }
@@ -2520,6 +2520,13 @@ fn orbit_pivot(app: &SolveApp, rect: Rect, kept: KeptPivot, at: Pos2) -> (Option
 /// What an orbit keeps from one step to the next: its pivot, and where on screen a view-centre pivot (or, while
 /// that is `None`, the camera's target) was when it was chosen.
 type KeptPivot = (Option<Vec3>, Option<Pos2>);
+
+/// Read the live target on every step, including after a pan or zoom in the same gesture.
+/// The explicit point also places the Rounded Arcball marker at the centre.
+fn viewport_pivot(app: &SolveApp) -> (Option<Vec3>, KeptPivot) {
+    let pivot = Some(app.cam.target);
+    (pivot, (pivot, None))
+}
 
 /// [`view_middle`] for an orbit under way, with the screen point it was chosen under: the choice it
 /// began with (a point, or `None` for the camera's target) while that point is still where it was on
@@ -2574,7 +2581,7 @@ fn screen_middle(app: &SolveApp, mut cam: Camera, bounds: &solidcraft_engine::ge
     at.is_finite().then_some(at)
 }
 
-/// What orbit around the view's centre turns about: the middle of the model the view shows, the
+/// What View center turns about: the middle of the model the view shows, the
 /// point a pan moves and a fit frames. Right after a Home or a Fit that middle is where Home puts
 /// the model, the framing point of the view: the middle of the part of the view the panels leave
 /// free (`Layout::middle`), which with the Browser open lies beside the window's centre, and
@@ -2628,10 +2635,10 @@ pub(crate) fn axis_orbit_begins(app: &mut SolveApp, rect: Rect) {
     }
 }
 
-/// [`find_lost_view_middle`] for an orbit by Orbit around: only around the view's centre, with no
-/// chosen or selected point to turn about.
+/// Only View center recovers the depth of a lost model. Window center keeps the target the user
+/// panned to, even when it is outside the model.
 fn find_lost_view_centre(app: &mut SolveApp, rect: Rect, kept_at: Option<Pos2>) {
-    if app.preferences.navigation.orbit_around == OrbitAround::ViewCentre && centred_pivot(app).is_none() && selection_pivot(app).is_none() {
+    if app.preferences.navigation.orbit_around == OrbitAround::ModelCentre && centred_pivot(app).is_none() && selection_pivot(app).is_none() {
         find_lost_view_middle(app, rect, kept_at);
     }
 }
@@ -2652,6 +2659,10 @@ fn find_lost_view_middle(app: &mut SolveApp, rect: Rect, kept_at: Option<Pos2>) 
 /// behind it, with nothing on screen to show it. Back at the model, a small turn about the view's
 /// centre then threw the model out of the view (#20257).
 fn find_lost_target(app: &mut SolveApp, rect: Rect) {
+    // Axis drags and the 3D mouse must also respect the exact target left by a pan.
+    if app.preferences.navigation.orbit_around == OrbitAround::ViewportCentre {
+        return;
+    }
     if let Some(found) = found_target(app, rect) {
         app.cam.target = found.target;
         app.cam.distance = found.distance;
@@ -4076,7 +4087,7 @@ mod tests {
         for roll in [0.0, std::f64::consts::PI, std::f64::consts::FRAC_PI_2, -std::f64::consts::FRAC_PI_2, 0.7, -2.3] {
             for (dx, dy) in [(6.0, 0.0), (-6.0, 0.0), (0.0, 6.0), (0.0, -6.0), (4.0, 3.0)] {
                 let mut app = crate::SolveApp::new(Default::default(), crate::Services::default());
-                app.preferences.navigation.orbit_around = OrbitAround::ViewCentre;
+                app.preferences.navigation.orbit_around = OrbitAround::ModelCentre;
                 app.preferences.navigation.free_orbit = true;
                 app.preferences.navigation.free_orbit_upright = true;
                 app.cam = Camera { yaw: 0.4, pitch: 0.5, roll, ..Default::default() };
@@ -4096,7 +4107,7 @@ mod tests {
         // Off, free orbit's upright turn is the one before, rolled or not.
         for roll in [0.0, std::f64::consts::FRAC_PI_2, 0.7] {
             let mut app = crate::SolveApp::new(Default::default(), crate::Services::default());
-            app.preferences.navigation.orbit_around = OrbitAround::ViewCentre;
+            app.preferences.navigation.orbit_around = OrbitAround::ModelCentre;
             app.preferences.navigation.free_orbit = true;
             app.preferences.navigation.free_orbit_upright = true;
             app.preferences.navigation.upright_orbit_unrolls = false;
@@ -4133,7 +4144,7 @@ mod tests {
         // view's axis, so the roll easing off does not move it).
         let first_step = |roll: f64| {
             let mut app = crate::SolveApp::new(Default::default(), crate::Services::default());
-            app.preferences.navigation.orbit_around = OrbitAround::ViewCentre;
+            app.preferences.navigation.orbit_around = OrbitAround::ModelCentre;
             app.cam = Camera { yaw: 0.4, pitch: 0.5, roll, ..Default::default() };
             let p = app.cam.target + app.cam.back() * 10.0;
             let before = app.cam.to_screen(p, 800.0, 600.0, 100.0);
@@ -4151,7 +4162,7 @@ mod tests {
         for strokes in [false, true] {
             for roll in [std::f64::consts::PI, -2.0, 0.9] {
                 let mut app = crate::SolveApp::new(Default::default(), crate::Services::default());
-                app.preferences.navigation.orbit_around = OrbitAround::ViewCentre;
+                app.preferences.navigation.orbit_around = OrbitAround::ModelCentre;
                 app.cam = Camera { yaw: 0.4, pitch: 0.5, roll, ..Default::default() };
                 for _ in 0..16 {
                     if strokes {
@@ -4165,7 +4176,7 @@ mod tests {
         }
         // An unrolled view orbits exactly as before.
         let mut app = crate::SolveApp::new(Default::default(), crate::Services::default());
-        app.preferences.navigation.orbit_around = OrbitAround::ViewCentre;
+        app.preferences.navigation.orbit_around = OrbitAround::ModelCentre;
         app.cam = Camera { yaw: 0.4, pitch: 0.5, ..Default::default() };
         let mut expected = app.cam;
         expected.orbit(30.0, -20.0);
@@ -4176,7 +4187,7 @@ mod tests {
         // Look At a sketch on XY turned -130° about X comes out upside down (#12458): a drag up
         // and a little sideways stands it upright, and dragging down then looks from above.
         let mut app = crate::SolveApp::new(Default::default(), crate::Services::default());
-        app.preferences.navigation.orbit_around = OrbitAround::ViewCentre;
+        app.preferences.navigation.orbit_around = OrbitAround::ModelCentre;
         let (sin, cos) = (-130f64).to_radians().det_sin_cos();
         let (x, y) = (Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, cos, sin));
         app.cam = crate::dialogs::square_sketch_axes(app.cam.looking_from(x.cross(y)), x, y);
@@ -4193,7 +4204,7 @@ mod tests {
         // alike, in orthographic and perspective.
         let cursor = Vec3::new(5.0, -1.0, 2.0);
         for fov in [0.0, 0.6] {
-            for around in [OrbitAround::ViewCentre, OrbitAround::Origin, OrbitAround::Cursor] {
+            for around in [OrbitAround::ModelCentre, OrbitAround::ViewportCentre, OrbitAround::Origin, OrbitAround::Cursor] {
                 let mut app = crate::SolveApp::new(Default::default(), crate::Services::default());
                 assert!(app.preferences.navigation.upright_orbit_unrolls, "standing a rolled view up is the default");
                 app.preferences.navigation.upright_orbit_unrolls = false;
@@ -4202,7 +4213,7 @@ mod tests {
                 app.cam = Camera { target: Vec3::new(2.0, 3.0, 4.0), yaw: 0.4, pitch: 0.5, roll: std::f64::consts::PI, fov, ..Default::default() };
                 let mut expected = app.cam;
                 match around {
-                    OrbitAround::ViewCentre => expected.orbit(30.0, -20.0),
+                    OrbitAround::ModelCentre | OrbitAround::ViewportCentre => expected.orbit(30.0, -20.0),
                     OrbitAround::Origin => expected.orbit_about(30.0, -20.0, Vec3::ZERO),
                     OrbitAround::Cursor => expected.orbit_about(30.0, -20.0, cursor),
                 }
@@ -4272,6 +4283,49 @@ mod tests {
         assert!(after.distance(before) < 0.5, "the model swung from {before:?} to {after:?}");
     }
 
+    /// With the model still visible after a pan, Window center must keep the new camera target
+    /// fixed. Neither the model centre nor a previous middle click should pull the orbit away.
+    #[test]
+    fn window_center_orbit_keeps_the_panned_target_in_place() {
+        use super::*;
+        for nav in ["freecad", "catia", "fusion"] {
+            for perspective in [false, true] {
+                let mut h = crate::scenario::Harness::new();
+                h.app.session.execute("solid.box", &json!({"length":40,"width":30,"height":20})).unwrap();
+                h.settle();
+                h.app.preferences.navigation.choose_preset(crate::prefs::nav_preset(nav));
+                h.app.preferences.navigation.orbit_around = OrbitAround::ViewportCentre;
+                h.app.preferences.navigation.arcball_orbit = nav == "freecad";
+                h.app.ui.auto_ortho_faces = false;
+                h.app.ui.perspective = perspective;
+                h.app.fit_view();
+                let rect = h.app.viewport.rect.unwrap();
+                let at = rect.center();
+                if nav != "fusion" {
+                    h.call("ui.click", json!({"x":at.x + 40.0,"y":at.y,"button":"middle"}));
+                    h.settle();
+                }
+                let old = h.app.cam.target;
+                h.call("ui.drag", json!({"x0":at.x,"y0":at.y,"x1":at.x + 120.0,"y1":at.y,"button":"middle","steps":8}));
+                h.settle();
+                let panned = h.app.cam;
+                assert_ne!(old, panned.target);
+                assert!(model_middle_in_view(&h.app, rect).is_some());
+                let mut drag = json!({"x0":at.x,"y0":at.y,"x1":at.x + 140.0,"y1":at.y,"button":"middle","steps":10});
+                if nav == "fusion" {
+                    drag["shift"] = json!(true);
+                } else {
+                    drag["chord"] = json!("right");
+                }
+                h.call("ui.drag", drag);
+                h.settle();
+                assert_ne!(h.app.cam.back(), panned.back(), "{nav} did not turn");
+                let after = projection(&h.app, rect).to_screen(panned.target).unwrap();
+                assert!(after.distance(at) < 0.5, "{nav} perspective {perspective}: {at:?} -> {after:?}");
+            }
+        }
+    }
+
     /// A middle-button drag moves the model at the view's centre with the pointer, in perspective
     /// as in a parallel view. The stored camera keeps its own angle (0) while the view is drawn at
     /// the perspective preference's; the pan took the stored one, and in perspective the model ran
@@ -4333,7 +4387,7 @@ mod tests {
             app.preferences.navigation.nav = crate::prefs::TOUCHPAD_NAV.into();
             app.preferences.navigation.free_orbit = free;
             app.ui.perspective = false;
-            assert_eq!(app.preferences.navigation.orbit_around, OrbitAround::ViewCentre, "the default");
+            assert_eq!(app.preferences.navigation.orbit_around, OrbitAround::ModelCentre, "the default");
             let part = Vec3::new(20.0, 20.0, 20.0);
             app.cam = Camera { distance: 150.0, ..Camera::default() };
             app.cam.target = part - app.cam.back() * 3000.0;
@@ -4518,12 +4572,12 @@ mod tests {
         let rect = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0));
         for up in [UpAxis::Z, UpAxis::Y] {
             for fov in [0.0, 0.6] {
-                for around in [OrbitAround::ViewCentre, OrbitAround::Origin, OrbitAround::Cursor] {
+                for around in [OrbitAround::ModelCentre, OrbitAround::ViewportCentre, OrbitAround::Origin, OrbitAround::Cursor] {
                     let mut app = crate::SolveApp::new(Default::default(), crate::Services::default());
                     let mut reference = crate::SolveApp::new(Default::default(), crate::Services::default());
                     let initial = Camera { target: Vec3::new(2.0, 3.0, 4.0), yaw: 0.2, pitch: 0.3, roll: 2.8, fov, up, ..Default::default() };
                     let pivot = match around {
-                        OrbitAround::ViewCentre => None,
+                        OrbitAround::ModelCentre | OrbitAround::ViewportCentre => None,
                         OrbitAround::Origin => Some(Vec3::ZERO),
                         OrbitAround::Cursor => Some(Vec3::new(7.0, -2.0, 3.0)),
                     };
@@ -6068,7 +6122,7 @@ mod tests {
     fn continuous_orbit_turns_about_the_orbit_around_point() {
         use crate::prefs::OrbitAround;
         for fov in [0.0, 0.6] {
-            for around in [OrbitAround::Cursor, OrbitAround::Origin, OrbitAround::ViewCentre] {
+            for around in [OrbitAround::Cursor, OrbitAround::Origin, OrbitAround::ModelCentre, OrbitAround::ViewportCentre] {
                 let mut s = solidcraft_engine_app::session();
                 s.execute("solid.box", &serde_json::json!({"length":40,"width":30,"height":20})).unwrap();
                 let mut app = crate::SolveApp::new(s, crate::Services::default());
@@ -6103,8 +6157,9 @@ mod tests {
                 let held = match around {
                     OrbitAround::Cursor => crate::prefs::pivot_under(&app, &super::projection(&app, rect), rect.center()),
                     OrbitAround::Origin => super::Vec3::ZERO,
+                    OrbitAround::ViewportCentre => app.cam.target,
                     // The view turns about the model the view shows (#17815).
-                    OrbitAround::ViewCentre => super::view_middle(&app, rect).unwrap_or(app.cam.target),
+                    OrbitAround::ModelCentre => super::view_middle(&app, rect).unwrap_or(app.cam.target),
                 };
                 let start = super::projection(&app, rect).to_screen(held).unwrap();
                 let (yaw, target) = (app.cam.yaw, app.cam.target);
@@ -6122,13 +6177,14 @@ mod tests {
                         let middle = crate::prefs::pivot_under(&app, &super::projection(&app, rect), rect.center());
                         assert!(middle.dist(held) < 30.0, "fov {fov}: the model is still in the middle: {middle:?} vs {held:?}");
                     }
-                    OrbitAround::ViewCentre => {
+                    OrbitAround::ModelCentre => {
                         // The pivot is chosen once and the view's centre follows the model it turns
                         // about: the target is the centre of the projection, and the model keeps
                         // its place on screen (#17815).
                         assert_eq!(app.viewport.spin_pivot, Some(held), "the point is chosen once");
                         assert!(app.cam.target.dist(target) > 1e-6, "the view's centre follows the model");
                     }
+                    OrbitAround::ViewportCentre => assert_eq!(app.cam.target, held),
                     OrbitAround::Origin => assert!(app.viewport.spin_pivot.is_none()),
                 }
                 app.viewport.spin = false;
@@ -7236,7 +7292,7 @@ mod tests {
             };
             let setup = || {
                 let mut h = crate::scenario::Harness::new();
-                h.app.preferences.navigation.orbit_around = crate::prefs::OrbitAround::ViewCentre;
+                h.app.preferences.navigation.orbit_around = crate::prefs::OrbitAround::ModelCentre;
                 h.app.preferences.navigation.orbit_around_selection = on;
                 h.app.run("solid.box", json!({"length": 20, "width": 20, "height": 20})).unwrap();
                 h.app.run("solid.box", json!({"corner": [60, 0, 0], "length": 20, "width": 20, "height": 20, "operation": "new"})).unwrap();
@@ -7294,7 +7350,7 @@ mod tests {
         use solidcraft_engine::Sel;
         for keep in [false, true] {
             let mut h = crate::scenario::Harness::new();
-            h.app.preferences.navigation.orbit_around = crate::prefs::OrbitAround::ViewCentre;
+            h.app.preferences.navigation.orbit_around = crate::prefs::OrbitAround::ModelCentre;
             h.app.preferences.navigation.orbit_around_selection = true;
             h.app.preferences.navigation.orbit_keep_selection_centre = keep;
             h.app.run("solid.box", json!({"length": 20, "width": 20, "height": 20})).unwrap();
@@ -7447,7 +7503,7 @@ mod tests {
             h.app.preferences.navigation.free_orbit = free;
             h.app.preferences.space_mouse_horizon_lock = false;
             h.settle();
-            assert_eq!(h.app.preferences.navigation.orbit_around, OrbitAround::ViewCentre, "the default");
+            assert_eq!(h.app.preferences.navigation.orbit_around, OrbitAround::ModelCentre, "the default");
             let rect = h.app.viewport.rect.expect("the viewport");
             // Level, so a turn about the up axis sweeps the part straight across the middle of the view.
             let level = Camera { distance: 150.0, pitch: 0.0, roll: 0.0, ..Camera::default() };
@@ -7480,6 +7536,12 @@ mod tests {
             device_at_rest(&mut h.app);
             h.app.cam.target = part - h.app.cam.back() * 80.0;
             assert!(found_target(&h.app, rect).is_some(), "free={free}: the part in the middle, the target off it");
+            let lost = h.app.cam;
+            h.app.preferences.navigation.orbit_around = OrbitAround::ViewportCentre;
+            turn_cap(&mut h, rect);
+            assert_eq!(h.app.cam.target, lost.target);
+            h.app.cam = lost;
+            h.app.preferences.navigation.orbit_around = OrbitAround::ModelCentre;
             let before = projection(&h.app, rect).to_screen(part).expect("the part on screen");
             turn_cap(&mut h, rect);
             let now = projection(&h.app, rect).to_screen(part).expect("the part on screen");
@@ -7515,8 +7577,13 @@ mod tests {
                 crossed |= found_target(&h.app, rect).is_some();
             }
             assert!(crossed, "free={free}: the part crossed the middle of the view, where the target counts as lost");
-            // A new drag with the part in the middle and the target behind it: the target comes to the part.
+            // Only View center recovers the part when the target is behind it.
             h.app.cam.target = part - h.app.cam.back() * 80.0;
+            let lost = h.app.cam.target;
+            h.app.preferences.navigation.orbit_around = OrbitAround::ViewportCentre;
+            axis_orbit_begins(&mut h.app, rect);
+            assert_eq!(h.app.cam.target, lost);
+            h.app.preferences.navigation.orbit_around = OrbitAround::ModelCentre;
             let before = projection(&h.app, rect).to_screen(part).expect("the part on screen");
             axis_orbit_begins(&mut h.app, rect);
             assert!(h.app.cam.target.dist(part) < 20.0, "free={free}: target {:?}", h.app.cam.target);
@@ -7613,7 +7680,7 @@ mod tests {
             }
             h.app.ui.perspective = false;
             h.settle();
-            assert_eq!(h.app.preferences.navigation.orbit_around, OrbitAround::ViewCentre, "the default");
+            assert_eq!(h.app.preferences.navigation.orbit_around, OrbitAround::ModelCentre, "the default");
             let rect = h.app.viewport.rect.expect("the viewport");
             let part = Vec3::new(20.0, 20.0, 20.0);
             h.app.cam = Camera { distance: 150.0, ..Camera::default() };

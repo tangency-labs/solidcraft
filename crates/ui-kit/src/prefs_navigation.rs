@@ -595,9 +595,12 @@ pub enum NavigatorTexture {
 pub enum OrbitAround {
     /// The world origin: the view turns about it and keeps it still on screen.
     Origin,
-    /// The view's centre: what Pan moves and Fit frames (the default, as it always was).
+    /// What Pan moves and Fit frames. Keep the old value in saved profiles and control replies.
     #[default]
-    ViewCentre,
+    #[serde(rename = "view_centre", alias = "model_centre")]
+    ModelCentre,
+    /// The camera target, at the centre of the viewport even after a pan.
+    ViewportCentre,
     /// The model point under the cursor when the drag began.
     Cursor,
 }

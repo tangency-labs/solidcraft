@@ -116,7 +116,7 @@ fn the_defaults_are_the_settings_the_page_starts_from() {
     let d = NavigationSettings::default();
     assert_eq!(d.nav, "fusion", "the first mouse mapping is the default");
     assert_eq!(d.middle_double_click, "home");
-    assert_eq!(d.orbit_around, OrbitAround::ViewCentre);
+    assert_eq!(d.orbit_around, OrbitAround::ModelCentre);
     assert_eq!(d.navigator_style, NavigatorStyle::Axes);
     assert_eq!(d.trackpad_zoom_modifier, TrackpadZoomModifier::Off);
     assert!(d.zoom_to_cursor && d.right_drag_orbits && d.browser_arrow_keys && d.look_at_anim && d.trackpad_pan);
@@ -133,6 +133,42 @@ fn choosing_a_preset_sets_what_the_preset_names_and_leaves_the_rest() {
     s.choose_preset(nav_preset("creo"));
     assert_eq!(s.middle_double_click, "fit", "Creo names no double-click, so it stays as it was");
     assert!(!s.zoom_reverse && !s.right_drag_orbits, "Creo sets the wheel direction and the drag, which it leaves as they were");
+}
+
+#[test]
+fn choosing_a_preset_leaves_the_users_orbit_options_alone() {
+    let mut s = NavigationSettings::default();
+    for preset in NAV_PRESETS {
+        for (around, arcball) in [(OrbitAround::ModelCentre, false), (OrbitAround::ViewportCentre, true), (OrbitAround::Cursor, false)] {
+            (s.orbit_around, s.arcball_orbit) = (around, arcball);
+            s.choose_preset(preset);
+            assert_eq!((s.orbit_around, s.arcball_orbit), (around, arcball), "{}", preset.id);
+        }
+    }
+}
+
+#[test]
+fn each_orbit_around_card_chooses_its_point() {
+    let (ctx, mut host) = opened();
+    // A search brings the cards into view: the page is taller than the window. No catalogue
+    // here has their label, so it reads as its id. Wait for the scroll to end.
+    host.window.filter = "ui.orbit_around".into();
+    for _ in 0..60 {
+        frame(&ctx, &mut host, Vec::new());
+    }
+    for (key, around, stored) in [
+        ("Origin", OrbitAround::Origin, "origin"),
+        ("View center", OrbitAround::ModelCentre, "view_centre"),
+        ("Window center", OrbitAround::ViewportCentre, "viewport_centre"),
+        ("Under the cursor", OrbitAround::Cursor, "cursor"),
+    ] {
+        click(&ctx, &mut host, &format!("prefs:orbit_around:{key}"));
+        let expected = NavigationSettings { orbit_around: around, ..Default::default() };
+        assert_eq!(host.navigation, expected, "{key} changes only the point");
+        assert_eq!(serde_json::to_value(around).unwrap(), stored, "{key}");
+    }
+    let english: serde_json::Value = serde_json::from_str(solidcraft_ui_text::SHARED_ENGLISH).unwrap();
+    assert_eq!(english["nav.window_centre"], "Window center", "a card only the kit names has its text in the shared catalogue");
 }
 
 #[test]

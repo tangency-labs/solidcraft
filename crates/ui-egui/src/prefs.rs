@@ -14183,16 +14183,21 @@ mod tests {
             h.call("ui.resize", json!({"width":1600,"height":1100}));
             h.call("ui.prefs", json!({"language":"en","theme":theme,"open":"Navigation"}));
             let camera = h.app.cam;
-            for (key, value) in [("Origin", OrbitAround::Origin), ("View center", OrbitAround::ViewCentre), ("Under the cursor", OrbitAround::Cursor)]
-            {
+            for (key, value, stored) in [
+                ("Origin", OrbitAround::Origin, "origin"),
+                ("View center", OrbitAround::ModelCentre, "view_centre"),
+                ("Window center", OrbitAround::ViewportCentre, "viewport_centre"),
+                ("Under the cursor", OrbitAround::Cursor, "cursor"),
+            ] {
                 scroll_to_and_click(&mut h, &format!("prefs:orbit_around:{key}"));
                 assert_eq!(h.app.preferences.navigation.orbit_around, value);
+                assert_eq!(h.call("ui.prefs", json!({}))["result"]["orbit_around"], stored, "{key}");
                 assert_eq!(h.app.cam, camera, "choosing the pivot does not turn the camera");
                 assert!(!h.app.preferences.navigation.orbit_cursor);
             }
             h.call("ui.prefs", json!({"button":"apply"}));
             h.call("ui.prefs", json!({"button":"defaults"}));
-            assert_eq!(h.app.preferences.navigation.orbit_around, OrbitAround::ViewCentre);
+            assert_eq!(h.app.preferences.navigation.orbit_around, OrbitAround::ModelCentre);
             h.call("ui.prefs", json!({"button":"cancel"}));
             assert_eq!(h.app.preferences.navigation.orbit_around, OrbitAround::Cursor);
         }
@@ -15116,6 +15121,22 @@ mod tests {
         assert_eq!(app.preferences.navigation.nav, "touchpad");
     }
 
+    /// A file saved before Window center was added keeps its choice, and View center is still written
+    /// under the name older versions read.
+    #[test]
+    fn saved_orbit_centres_keep_their_names() {
+        for (saved, around, stored) in [
+            ("view_centre", OrbitAround::ModelCentre, "view_centre"),
+            ("model_centre", OrbitAround::ModelCentre, "view_centre"),
+            ("viewport_centre", OrbitAround::ViewportCentre, "viewport_centre"),
+        ] {
+            let prefs = migrate(lenient(&json!({"nav": "freecad", "orbit_around": saved, "arcball_orbit": true})));
+            assert_eq!(prefs.navigation.orbit_around, around, "{saved}");
+            assert!(prefs.navigation.arcball_orbit, "{saved}: the settings beside it are kept");
+            assert_eq!(serde_json::to_value(&prefs).unwrap()["orbit_around"], stored, "{saved}");
+        }
+    }
+
     #[test]
     fn choosing_the_solidworks_preset_frees_the_right_button_and_fits_on_middle_double_click() {
         let none = Modifiers::default();
@@ -15979,7 +16000,7 @@ mod tests {
         app.run("solid.box", json!({"length": 40, "width": 40, "height": 40})).unwrap();
         let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
         app.fit_view();
-        assert_eq!(app.preferences.navigation.orbit_around, OrbitAround::ViewCentre, "the view centre stays the default");
+        assert_eq!(app.preferences.navigation.orbit_around, OrbitAround::ModelCentre, "the model centre stays the default");
         app.preferences.navigation.orbit_around = OrbitAround::Origin;
         app.cam.pan(60.0, -25.0, 600.0);
         let was = (app.cam.yaw, app.cam.pitch);
@@ -15995,8 +16016,8 @@ mod tests {
     #[test]
     fn saved_cursor_preference_migrates_to_the_origin_option() {
         assert_eq!(lenient(&json!({"orbit_cursor": true})).navigation.orbit_around, OrbitAround::Cursor);
-        assert_eq!(lenient(&json!({"orbit_cursor": false})).navigation.orbit_around, OrbitAround::ViewCentre);
-        assert_eq!(lenient(&json!({})).navigation.orbit_around, OrbitAround::ViewCentre);
+        assert_eq!(lenient(&json!({"orbit_cursor": false})).navigation.orbit_around, OrbitAround::ModelCentre);
+        assert_eq!(lenient(&json!({})).navigation.orbit_around, OrbitAround::ModelCentre);
         assert_eq!(lenient(&json!({"orbit_around": "origin"})).navigation.orbit_around, OrbitAround::Origin);
 
         let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());

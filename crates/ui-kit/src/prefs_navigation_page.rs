@@ -376,13 +376,15 @@ fn orbit(s: &mut NavigationSettings, host: &mut impl PrefsHost, ui: &mut Ui, t: 
     crate::settings_section(ui, "orbit_pivot", text("ui.orbit_around"), |ui| {
         let options = [
             crate::PictureChoice { key: "Origin", label: text("ui.origin"), figure: crate::paint_orbit_origin },
-            crate::PictureChoice { key: "View center", label: text("ui.view_centre"), figure: crate::paint_orbit_centre },
+            crate::PictureChoice { key: "View center", label: text("ui.view_centre"), figure: crate::paint_orbit_model_centre },
+            crate::PictureChoice { key: "Window center", label: text("nav.window_centre"), figure: crate::paint_orbit_centre },
             crate::PictureChoice { key: "Under the cursor", label: text("prefs.under_cursor"), figure: crate::paint_orbit_cursor },
         ];
         let selected = match s.orbit_around {
             OrbitAround::Origin => 0,
-            OrbitAround::ViewCentre => 1,
-            OrbitAround::Cursor => 2,
+            OrbitAround::ModelCentre => 1,
+            OrbitAround::ViewportCentre => 2,
+            OrbitAround::Cursor => 3,
         };
         if let Some(index) = crate::settings_picture_choices_sized(
             ui,
@@ -391,12 +393,13 @@ fn orbit(s: &mut NavigationSettings, host: &mut impl PrefsHost, ui: &mut Ui, t: 
             &options,
             selected,
             true,
-            crate::PictureChoiceSize { width: t.space_24 * 8.0 + t.space_4, aspect: 120.0 / 64.0, caption: false },
+            crate::PictureChoiceSize { width: t.space_24 * 6.0, aspect: 120.0 / 64.0, caption: false },
         ) {
             s.orbit_around = match index {
                 0 => OrbitAround::Origin,
-                2 => OrbitAround::Cursor,
-                _ => OrbitAround::ViewCentre,
+                2 => OrbitAround::ViewportCentre,
+                3 => OrbitAround::Cursor,
+                _ => OrbitAround::ModelCentre,
             };
         }
         for option in &options {
