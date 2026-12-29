@@ -372,6 +372,7 @@ fn a_rebuilt_history_that_cannot_be_inserted_falls_back_to_solids() {
         network_face_history: false,
         closed_surface_models: false,
         keeps_closed_surfaces: false,
+        complex_unit_factors: false,
         pattern_names_in_order: false,
         pattern_names_by_place: false,
         copy_places: Vec::new(),

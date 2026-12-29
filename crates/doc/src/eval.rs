@@ -5031,6 +5031,12 @@ impl EvalCache {
 }
 
 impl SolvedSketch {
+    /// Its closed 3D loops as `sketch.inspect` lists them under `profiles_3d`: the planar ones
+    /// ([`SolvedSketch::profiles_3d`]), then those that lie in no plane (#34059).
+    pub fn closed_3d_loops(&self) -> solidcraft_sketch::ClosedLoops3D<'_> {
+        solidcraft_sketch::ClosedLoops3D::new(&self.sketch, self.plane, &self.profiles_3d)
+    }
+
     /// Its evaluation-cache key: a digest of its plane and its solved geometry to the quantum
     /// ([`fingerprint_sketch`]), and whether it solved.
     fn key(&self) -> u64 {
@@ -6898,8 +6904,9 @@ impl ImportHeal {
 /// removed features and never trusts an address without retaining and checking its Arc.
 #[derive(Clone, Debug, Default)]
 struct ImportDigests {
-    /// Each STEP import's text, its digest and the body occurrence it selects.
-    steps: std::collections::HashMap<u64, (Arc<str>, u64, Option<usize>)>,
+    /// Each STEP import's text, its digest, and the body occurrence it selects with how it reads
+    /// the text.
+    steps: std::collections::HashMap<u64, (Arc<str>, u64, StepRead)>,
     /// An import kept as records: its records and their digest, computed once per records.
     records: std::collections::HashMap<u64, (kernel::SharedRecords, u64)>,
     meshes: std::collections::HashMap<u64, Vec<MeshDigest>>,
@@ -6930,9 +6937,13 @@ struct LastImport {
     state: Arc<ModelState>,
 }
 
-/// What an import is read from: the digest of its text, the body it selects, and the digest of
-/// its records.
-type ImportSource = (u64, Option<usize>, Option<u64>);
+/// The body occurrence an import selects, and how it reads its text: the same text read another
+/// way gives other bodies (Update Links can change it, #33773).
+type StepRead = (Option<usize>, kernel::StepReadMode);
+
+/// What an import is read from: the digest of its text, how it is read, and the digest of its
+/// records.
+type ImportSource = (u64, StepRead, Option<u64>);
 
 impl LastImport {
     /// The bodies import `feature` had, in the file's order (without those it skips).
@@ -7132,11 +7143,12 @@ impl ImportDigests {
             match &f.kind {
                 FeatureKind::Import { step, records, body_index, .. } => {
                     let digest = known.get(f.id, step).unwrap_or_else(|| step_text_digest(step));
-                    out.steps.insert(f.id, (step.clone(), digest, *body_index));
+                    let read = (*body_index, f.step_read_mode());
+                    out.steps.insert(f.id, (step.clone(), digest, read));
                     // Kept while the heal preference is on (off, the import is its parts as read)
-                    // and the import selects the same body: a heal is of the bodies it was read as.
+                    // and the import is read the same way: a heal is of the bodies it was read as.
                     if heal
-                        && known.steps.get(&f.id).is_none_or(|(_, _, index)| index == body_index)
+                        && known.steps.get(&f.id).is_none_or(|(_, _, was)| *was == read)
                         && let Some(heals) = known.heals.get(&f.id).filter(|(of, _)| *of == digest)
                     {
                         out.heals.insert(f.id, heals.clone());
@@ -7171,8 +7183,8 @@ impl ImportDigests {
 
     /// What import `id` is read from; `None` for a feature that is no import.
     fn source(&self, id: u64) -> Option<ImportSource> {
-        let (_, digest, body_index) = self.steps.get(&id)?;
-        Some((*digest, *body_index, self.records.get(&id).map(|(_, digest)| *digest)))
+        let (_, digest, read) = self.steps.get(&id)?;
+        Some((*digest, *read, self.records.get(&id).map(|(_, digest)| *digest)))
     }
 
     /// The heals the import `id` is evaluated with, if its checks healed its parts in memory.
@@ -7414,6 +7426,7 @@ fn same_import_but_text(a: &Feature, b: &Feature) -> bool {
         sheet_walls,
         closed_surface_models,
         keeps_closed_surfaces,
+        complex_unit_factors,
         copy_places,
         kind,
     } = a;
@@ -7466,6 +7479,7 @@ fn same_import_but_text(a: &Feature, b: &Feature) -> bool {
         && *sheet_walls == b.sheet_walls
         && *closed_surface_models == b.closed_surface_models
         && *keeps_closed_surfaces == b.keeps_closed_surfaces
+        && *complex_unit_factors == b.complex_unit_factors
         && *copy_places == b.copy_places
         && file == file_b
         && components == components_b
@@ -29485,13 +29499,14 @@ fn path_points_picked(curves: &[PathCurve], start: Vec3) -> Result<Option<(kerne
 /// along the whole of each (refused where it does not, its holes too), and which loops are its
 /// holes; its sampled region is not used.
 fn loft_loop_3d(ss: &SolvedSketch, sec: &crate::LoftSection) -> Result<(Plane, Region2, Vec<bool>, Vec<String>)> {
-    let found = ss.profiles_3d.iter().find(|p| p.outline_ids() == sec.loop_3d).ok_or_else(|| {
-        DocError::Invalid(format!(
+    let loops = ss.closed_3d_loops();
+    let Some((_, solidcraft_sketch::ClosedLoop3D::Planar(found))) = loops.made_of(&sec.loop_3d) else {
+        return Err(DocError::Invalid(format!(
             "{} has no flat 3D loop through the curves {} any more: pick the section's loop again with `profiles_3d`",
             ss.name,
             sec.loop_3d.join(", ")
-        ))
-    })?;
+        )));
+    };
     // The section is the loop's whole curves, end to end. Where the loop leaves part of one out
     // they are not the loop (two curves that cross and meet at both ends make a figure eight, one
     // lobe of it the loop), so it is refused by name.
@@ -45533,7 +45548,7 @@ fn eval_feature_kind(
                 Ok::<_, DocError>(match (records, body_index) {
                     (Some(r), None) => (kernel::records_import_shared(r)?, kernel::records_digest(r)?.sha256.clone()),
                     (None, index) => {
-                        let imp = kernel::step_import_of_design(step, None, *index, f.closed_surface_models, components)?;
+                        let imp = kernel::step_import_of_design(step, None, *index, f.step_read_mode(), components)?;
                         (imp, crate::config::payload_digest(step))
                     }
                     (Some(_), Some(_)) => {

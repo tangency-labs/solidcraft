@@ -4257,6 +4257,13 @@ pub enum FeatureKind {
         /// designs saved before, which go by the index until the patch is edited.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         loops_3d: Vec<Loop3d>,
+        /// Closed loops of 3D sketch curves that lay in no plane when they were picked (#34059),
+        /// each the ids of its curves, sorted, which find it however the sketch's loops come to be
+        /// numbered (picked by index, `sketch.inspect`'s `profiles_3d` past the planar ones). Each
+        /// is filled with one fitted face on its curves, after the patches of `profiles_3d`.
+        /// Designs saved before it have none.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        spatial_loops: Vec<Vec<String>>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         body: Option<BodyName>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -7947,6 +7954,13 @@ pub struct Feature {
     /// with them rebuild unchanged.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub keeps_closed_surfaces: bool,
+    /// Read a length or angle unit of an `Import` feature's STEP text whose conversion factor is a
+    /// complex instance at its real size (`format/pending/import-complex-unit-factors.rs`, #33773).
+    /// Set on new STEP imports, and by Update Links; absent (`false`) in designs saved before it,
+    /// whose parts keep the size they had (an inch written so read as 1 mm), so a part scaled by
+    /// hand since is not scaled twice.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub complex_unit_factors: bool,
     /// This body Pattern reads its stored `body_names` in the order it makes its copies, as builds
     /// before #12114 read them, instead of by source and copy number. Set on the Patterns of
     /// several bodies in designs saved before then, whose stored names mean that order. The
@@ -8157,6 +8171,11 @@ impl Feature {
             requests.pop();
         }
         requests
+    }
+
+    /// How an `Import` feature reads its STEP text: as it did when it was made.
+    pub fn step_read_mode(&self) -> solidcraft_kernel::StepReadMode {
+        solidcraft_kernel::StepReadMode { closed_surface_models: self.closed_surface_models, complex_unit_factors: self.complex_unit_factors }
     }
 
     /// Where in `body_names` the names of the first `count` bodies the feature builds are kept,
@@ -11620,7 +11639,7 @@ impl Document {
             return Err(DocError::Invalid(format!("another feature is called `{name}`")));
         }
         let id = self.allocate_model_id()?;
-        let closed_surface_models = matches!(&kind, FeatureKind::Import { records: None, .. });
+        let reads_step = matches!(&kind, FeatureKind::Import { records: None, .. });
         let keeps_closed_surfaces = kind.marks_kept_surfaces();
         let f = Feature {
             id,
@@ -11654,7 +11673,8 @@ impl Document {
             continuous_pipe_seat: false,
             plate_face_history: false,
             network_face_history: false,
-            closed_surface_models,
+            closed_surface_models: reads_step,
+            complex_unit_factors: reads_step,
             keeps_closed_surfaces,
             pattern_names_in_order: false,
             pattern_names_by_place: false,

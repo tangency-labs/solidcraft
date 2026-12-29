@@ -125,7 +125,9 @@ pub static COMMANDS: &[CommandSpec] = &[
         "component?: id or name (default: every linked component); components?: a list of ids or names, which goes on past a design it \
          cannot read (that one keeps its bodies, is named in failed and gets a warning); linked_bodies?: all|folder (a linked design that \
          was itself saved without the bodies of its linked designs: which of those files are read for them; default all; folder: only \
-         files in this design's folder or the linked design's own, and a linked design reaching further is not read); allow_failing_features?: \
+         files in this design's folder or the linked design's own, and a linked design reaching further is not read); keep_units?: \
+         bool (default false: a STEP part saved by a version that read an inch as 1 mm gets its real size; true: it keeps the size it was \
+         saved with, also where its file changed); allow_failing_features?: \
          bool (default false: refuses a linked design with a failing feature; true: updates from surviving solid bodies and records failing \
          features in warnings) — reads the linked design or STEP files again and replaces \
          their bodies where they changed, and their part properties (part number, revision…) where the design changed them and this \
@@ -338,6 +340,27 @@ struct StepImportMode {
     body_index: Option<usize>,
     /// Read by cadmpeg (`reader: cadmpeg`): the only reader whose STEP import holds records.
     cadmpeg: bool,
+    /// Units are read as the import was saved with before #33773
+    /// ([`solidcraft_doc::Feature::complex_unit_factors`]): opening the design keeps the part's size.
+    #[serde(default)]
+    first_record_units: bool,
+}
+
+/// Whether Update Links gives the STEP import of `link` another size or shape though its file is the
+/// one it read (`step`, its text): the import keeps an older version's reading of the units
+/// (#33773), and the text has some that reading can get wrong.
+fn reads_units_anew(doc: &Document, link: &DesignLink, step: &str) -> bool {
+    link.step_names.is_some()
+        && doc.feature(link.feature).is_some_and(|f| matches!(f.kind, FeatureKind::Import { records: None, .. }) && !f.complex_unit_factors)
+        && solidcraft_geom::step_text::complex_measures(step)
+}
+
+/// Whether `import`, a new read of the STEP file of `link`, takes other shapes of the file's parts
+/// than the design holds ([`solidcraft_kernel::StepImport::chose_other_shapes_than`]). A body the
+/// design selected is read whichever shape it is of.
+fn reads_other_shapes(doc: &Document, link: &DesignLink, import: &solidcraft_kernel::StepImport) -> bool {
+    matches!(doc.feature(link.feature).map(|f| &f.kind),
+        Some(FeatureKind::Import { components, body_index: None, .. }) if import.chose_other_shapes_than(components))
 }
 
 fn step_import_mode(doc: &Document, comp: u64, link: &DesignLink) -> StepImportMode {
@@ -352,7 +375,8 @@ fn step_import_mode(doc: &Document, comp: u64, link: &DesignLink) -> StepImportM
         Some(FeatureKind::Import { body_index, records, .. }) => (*body_index, records.is_some()),
         _ => (None, false),
     };
-    StepImportMode { flat_skip, flat_names, body_index, cadmpeg }
+    let first_record_units = !cadmpeg && doc.feature(link.feature).is_some_and(|f| !f.complex_unit_factors);
+    StepImportMode { flat_skip, flat_names, body_index, cadmpeg, first_record_units }
 }
 
 /// `design`, the copy of `doc` a save writes, without the bodies of its linked designs and
@@ -1403,11 +1427,19 @@ pub(super) fn read_left_out_bodies_with_repairs(
                             realigned = Some((next_inherited, Vec::new()));
                         }
                     } else {
+                        let old_records = match &f.kind {
+                            FeatureKind::Import { records, .. } => records.as_deref(),
+                            _ => None,
+                        };
+                        let new_records = match &kind {
+                            FeatureKind::Import { records, .. } => records.as_deref(),
+                            _ => None,
+                        };
                         let out = realign_linked_bodies_with_records(
                             old_source_names,
                             "",
-                            None,
-                            None,
+                            old_records,
+                            new_records,
                             "",
                             solidcraft_io::StepNames::default(),
                             false,
@@ -1429,6 +1461,11 @@ pub(super) fn read_left_out_bodies_with_repairs(
                         realigned = Some((out.inherited, out.removed));
                     }
                     f.kind = kind;
+                    // A changed STEP file was read with the units the import had: only Update Links
+                    // reads them anew. A design's bodies are this build's own text.
+                    if !step_file {
+                        f.complex_unit_factors = matches!(f.kind, FeatureKind::Import { records: None, .. });
+                    }
                     f.link_faces = faces.into();
                     update_source_names = true;
                 }
@@ -2860,10 +2897,14 @@ fn source_bodies(
     };
     #[cfg(test)]
     STEP_READS.with(|n| n.set(n.get() + 1));
+    // Only some files read otherwise: the rest share one kept read.
+    let first_record_units = mode.first_record_units && solidcraft_geom::step_text::complex_measures(&String::from_utf8_lossy(bytes));
+    let mode = StepImportMode { first_record_units, ..mode };
+    let read_mode = solidcraft_kernel::StepReadMode { complex_unit_factors: !first_record_units, ..Default::default() };
     let parsed_names = solidcraft_io::StepNames::parse(names).ok_or_else(|| EngineError::Other("invalid linked STEP naming policy".into()))?;
     let shown = file.to_string_lossy();
     let reader = if mode.cadmpeg { solidcraft_io::StepReader::Cadmpeg } else { solidcraft_io::StepReader::SolidCraft };
-    let mut feature = solidcraft_io::step_import_feature_selection(bytes, &shown, parsed_names, reader, mode.body_index)
+    let mut feature = solidcraft_io::step_import_feature_selection(bytes, &shown, parsed_names, reader, mode.body_index, read_mode)
         .map_err(|e| EngineError::Other(format!("{shown}: {e}")))?;
     // Assembly body slots and offsets are retained by the Import feature, like body names.
     // Repeated placements must remain skipped rather than being imported a second time, where
@@ -5934,6 +5975,9 @@ struct ApplyContext<'a> {
     read_components: &'a mut Vec<u64>,
     needs_first_refresh: &'a mut bool,
     step_queue: &'a mut Vec<StepSync>,
+    /// STEP parts keep the reading of units they were saved with: what the user did not ask for
+    /// (a design opening, the refresh of changed links) resizes nothing.
+    keep_units: bool,
     /// Links whose bodies changed and whose design's components are kept: their placements are
     /// synced once the refresh has the new bodies.
     tree_queue: &'a mut Vec<(usize, u64, u64, tree::SourceTree, tree::Keep, Option<std::sync::Arc<solidcraft_doc::ModelState>>)>,
@@ -6021,7 +6065,23 @@ fn apply_evaluated_link(
         *ctx.needs_first_refresh = true;
     }
     let took = mesh_changed || threads_changed || took;
-    let same = matches!(&eval.kind, FeatureKind::Import { step, records, .. } if *step == old.0 && *records == old.1);
+    let same_file = matches!(&eval.kind, FeatureKind::Import { step, records, .. } if *step == old.0 && *records == old.1);
+    // The file did not change, and a new read would take other shapes of its parts than the design
+    // holds: the bodies its later steps work on would go. The part stays as it was saved.
+    let older_units = !ctx.keep_units && reads_units_anew(&ctx.s.doc, link, &old.0);
+    let keeps_shapes = older_units && same_file && reads_other_shapes(&ctx.s.doc, link, &import);
+    let units_anew = older_units && !keeps_shapes;
+    if keeps_shapes {
+        ctx.link_warnings[slot].push(format!(
+            "{cname}: left at the size it was saved with, since it holds several shapes of a part its file is now read as one shape of. An older version could read an inch as 1 mm: check its size, and insert the file again if it is too small"
+        ));
+    }
+    if units_anew {
+        ctx.link_warnings[slot].push(format!(
+            "{cname}: its file's units are read as the file states them now, where an older version could read an inch as 1 mm: check its size, and take out a scale made to correct it"
+        ));
+    }
+    let same = !units_anew && same_file;
     let flat_names = step_import_mode(&ctx.s.doc, comp, link).flat_names;
     let new_source_names =
         if link.step_names.is_some() { step_source_names(link, &import, &eval.body_names, flat_names) } else { eval.body_names.clone() };
@@ -6143,6 +6203,9 @@ fn apply_evaluated_link(
                 realigned = Some((out.inherited, out.removed));
             }
             f.kind = eval.kind;
+            if !ctx.keep_units {
+                f.complex_unit_factors = matches!(f.kind, FeatureKind::Import { records: None, .. });
+            }
         }
         // A link made before the design's face names were kept gets them here.
         f.link_faces = eval.faces.into();
@@ -6223,6 +6286,12 @@ fn update_links_inner(s: &mut Session, p: &Value, only_if_unchanged: bool) -> Re
         Some(Value::Bool(on)) => *on,
         Some(_) => return Err(bad(cmd, "`allow_failing_features` must be true or false")),
     };
+    let keep_units = only_if_unchanged
+        || match p.get("keep_units") {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(on)) => *on,
+            Some(_) => return Err(bad(cmd, "`keep_units` must be true or false")),
+        };
     let failing_before: std::collections::BTreeMap<u64, String> = s.model.results.iter().filter_map(|r| Some((r.id, r.error.clone()?))).collect();
     // Linked designs saved without bodies of their own follow the caller's rule as they open.
     let _reading = Opening::enter_inner(s.path.as_deref(), LinkedRead::read(p, cmd)?, allow_failing_features, only_if_unchanged);
@@ -6289,7 +6358,9 @@ fn update_links_inner(s: &mut Session, p: &Value, only_if_unchanged: bool) -> Re
         } else {
             // Safe: `link_refused` already authorized this path before touching disk.
             let canonical = real_file(&file).unwrap_or_else(|| absolute(&file));
-            let step_mode = step_import_mode(&s.doc, comp, &link);
+            // Opening a design keeps the size of its parts; the command reads their units anew.
+            let mut step_mode = step_import_mode(&s.doc, comp, &link);
+            step_mode.first_record_units &= keep_units;
             targets.push(TargetLink::Native { comp, cname, link, old, file, canonical, step_mode, before });
         }
     }
@@ -6382,7 +6453,9 @@ fn update_links_inner(s: &mut Session, p: &Value, only_if_unchanged: bool) -> Re
             settled_skip[slot] = true;
             continue;
         }
-        let cacheable = link.step_names.is_some() || (!link.inherited.is_empty() && link.inherited.iter().all(LinkedBodyProperties::is_recorded));
+        let units_anew = !keep_units && reads_units_anew(&s.doc, link, &old.0);
+        let cacheable = !units_anew
+            && (link.step_names.is_some() || (!link.inherited.is_empty() && link.inherited.iter().all(LinkedBodyProperties::is_recorded)));
         // An older link may have the same bodies without a record of the source's suppressions.
         let reuse_tree = link.tree.as_ref().is_none_or(|tree| same_bytes && !tree.missing_suppressions());
         let kept_faces = s
@@ -6672,6 +6745,7 @@ fn update_links_inner(s: &mut Session, p: &Value, only_if_unchanged: bool) -> Re
                     needs_first_refresh: &mut needs_first_refresh,
                     step_queue: &mut step_queue,
                     tree_queue: &mut tree_queue,
+                    keep_units,
                 };
                 let keep = tree::Keep::of(link.tree.as_ref());
                 apply_evaluated_link(
@@ -6848,6 +6922,7 @@ fn update_links_inner(s: &mut Session, p: &Value, only_if_unchanged: bool) -> Re
                     needs_first_refresh: &mut needs_first_refresh,
                     step_queue: &mut step_queue,
                     tree_queue: &mut tree_queue,
+                    keep_units,
                 };
                 apply_evaluated_link(&mut ctx, slot, comp, cname, &link, &old, &file, before, eval, tree::Keep::of(link.tree.as_ref()))?;
             }
@@ -8506,7 +8581,7 @@ fn linked_body_entries(s: &Session, feature_id: u64) -> Vec<(String, String)> {
         FeatureKind::Import { step, records, components, .. } => {
             let imp = match records {
                 Some(r) => solidcraft_kernel::records_import_shared(r).ok(),
-                None if !step.is_empty() => solidcraft_kernel::step_import_of_design(step, None, None, f.closed_surface_models, components).ok(),
+                None if !step.is_empty() => solidcraft_kernel::step_import_of_design(step, None, None, f.step_read_mode(), components).ok(),
                 None => None,
             };
             imp.map(|imp| imp.bodies.iter().map(|b| b.name.clone()).collect()).unwrap_or_default()
@@ -9203,6 +9278,7 @@ fn take_design(
             f.body_names = old_names;
         }
         f.kind = sf.kind;
+        f.complex_unit_factors = matches!(f.kind, FeatureKind::Import { records: None, .. });
         f.link_faces = faces.into();
     }
     warnings.extend(lost_body_overrides(&s.doc, link.feature, &removed, &other_bodies, &names_before, &link.inherited));
@@ -16781,6 +16857,103 @@ mod tests {
             assert_eq!(names(&mut s), saved, "structure={structure}: updated after the design changed");
             assert_eq!(s.doc.body_material("sub"), "Copper", "structure={structure}: updated after the design changed");
             assert_eq!(s.doc.links[&comp].source_names[..2], ["Tube", "Body1"], "structure={structure}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Opening a design saved with `linked_bodies: false` must pass the read design's native
+    /// B-rep records to `realign_linked_bodies_with_records` (Pass 1b), matching `update_links`:
+    /// a locally named generic root body (`Body7`) stays `Body7` with its material instead of
+    /// colliding as `<design_name> (2)`.
+    #[test]
+    fn opening_without_linked_bodies_keeps_locally_named_generic_root_body() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-link-left-out-root-generic-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let names = |s: &mut Session| -> Vec<String> {
+            let measured = run(s, "inspect.measure", json!({"names_only": true}));
+            measured["bodies"].as_array().unwrap().iter().map(|b| b["name"].as_str().unwrap().to_string()).collect()
+        };
+        let (old_part, part, left_out) = (dir.join("old_part.sc"), dir.join("part.sc"), dir.join("left-out.sc"));
+        let mut old_source = Session::default();
+        run(&mut old_source, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Body7"}));
+        run(&mut old_source, "file.save", json!({"path": &old_part}));
+        std::fs::copy(&old_part, &part).unwrap();
+
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 4, "width": 4, "height": 4, "body_name": "part"}));
+        let comp = run(&mut s, "component.insert_design", json!({"path": &part, "name": "PART"}))["component"].as_u64().unwrap();
+        assert_eq!(names(&mut s), ["part", "old_part"]);
+        run(&mut s, "body.rename", json!({"body": "old_part", "name": "Body7"}));
+        run(&mut s, "material.assign", json!({"bodies": ["Body7"], "material": "Copper"}));
+        assert_eq!(names(&mut s), ["part", "Body7"]);
+        run(&mut s, "file.save", json!({"path": &left_out, "linked_bodies": false}));
+
+        let mut new_source = Session::default();
+        run(&mut new_source, "solid.box", json!({"length": 12, "width": 10, "height": 10, "body_name": "Body7"}));
+        run(&mut new_source, "file.save", json!({"path": &part}));
+
+        let mut opened = Session::default();
+        run(&mut opened, "doc.open", json!({"path": &left_out}));
+        assert_eq!(names(&mut opened), ["part", "Body7"], "opened without its bodies");
+        assert_eq!(opened.doc.body_material("Body7"), "Copper", "opened without its bodies");
+        assert_eq!(opened.doc.links[&comp].source_names, ["part"]);
+
+        let updated = run(&mut s, "component.update_links", json!({}));
+        assert_eq!(updated["updated"], json!(["PART"]), "{updated}");
+        assert_eq!(names(&mut s), ["part", "Body7"], "updated after the design changed");
+        assert_eq!(s.doc.body_material("Body7"), "Copper", "updated after the design changed");
+        assert_eq!(s.doc.links[&comp].source_names, ["part"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// With a root generic body alongside a placed component's generic body (`Body1`),
+    /// `source_names_as_now` keeps pre-#29450 `source_names` unchanged because the design name
+    /// still appears in `new_names`. Passing `new_records` on `doc.open` (`linked_bodies: false`)
+    /// lets Pass 1b match `Body1` against `old_names`, keeping it and its material like
+    /// `component.update_links`.
+    #[test]
+    fn opening_without_linked_bodies_keeps_pre_29450_component_body_with_root_generic_body() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-link-left-out-pre29450-root-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let names = |s: &mut Session| -> Vec<String> {
+            let measured = run(s, "inspect.measure", json!({"names_only": true}));
+            measured["bodies"].as_array().unwrap().iter().map(|b| b["name"].as_str().unwrap().to_string()).collect()
+        };
+        let sub = dir.join("sub.sc");
+        let save_sub = |bar: f64| {
+            let mut source = Session::default();
+            run(&mut source, "solid.box", json!({"length": bar, "width": 4, "height": 4, "body_name": "Body7"}));
+            run(&mut source, "component.create", json!({"name": "Screw"}));
+            run(&mut source, "solid.box", json!({"length": 2, "width": 2, "height": 6, "corner": [0, 0, 4], "body_name": "Body1"}));
+            run(&mut source, "component.activate", json!({"component": "root"}));
+            run(&mut source, "file.save", json!({"path": &sub}));
+        };
+        for structure in [false, true] {
+            save_sub(40.0);
+            let mut s = Session::default();
+            let comp =
+                run(&mut s, "component.insert_design", json!({"path": &sub, "name": "SUB", "structure": structure}))["component"].as_u64().unwrap();
+            assert_eq!(names(&mut s), ["sub", "Body1"], "structure={structure}");
+            assert_eq!(s.doc.links[&comp].source_names, ["sub", "Body1"], "structure={structure}");
+            s.doc_mut().links.get_mut(&comp).unwrap().source_names = vec!["sub".into(), "sub".into()];
+            run(&mut s, "material.assign", json!({"bodies": ["Body1"], "material": "Copper"}));
+            let left_out = dir.join(format!("left-out-{structure}.sc"));
+            run(&mut s, "file.save", json!({"path": &left_out, "linked_bodies": false}));
+
+            let mut opened = Session::default();
+            run(&mut opened, "doc.open", json!({"path": &left_out}));
+            assert_eq!(names(&mut opened), ["sub", "Body1"], "structure={structure}: opened without its bodies");
+            assert_eq!(opened.doc.body_material("Body1"), "Copper", "structure={structure}: opened without its bodies");
+            assert_eq!(opened.doc.links[&comp].source_names, ["sub", "Body1"], "structure={structure}");
+
+            save_sub(50.0);
+            let updated = run(&mut s, "component.update_links", json!({}));
+            assert_eq!(updated["updated"], json!(["SUB"]), "structure={structure}: {updated}");
+            assert_eq!(names(&mut s), ["sub", "Body1"], "structure={structure}: updated after the design changed");
+            assert_eq!(s.doc.body_material("Body1"), "Copper", "structure={structure}: updated after the design changed");
+            assert_eq!(s.doc.links[&comp].source_names, ["sub", "Body1"], "structure={structure}");
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
