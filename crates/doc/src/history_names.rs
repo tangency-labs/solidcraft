@@ -201,7 +201,7 @@ pub(crate) fn derive(b: &ModelBody, o: &NamingOrigin, lineage: &Lineage) -> Opti
     }
     let operands: Vec<OperandNames> = lineage.operands.iter().map(|op| OperandNames::new(op, o)).collect::<Option<_>>()?;
     let fid = o.feature.id;
-    let mut named: Vec<Option<Named>> = h.faces.iter().map(|f| from_origins(f, &operands, fid)).collect();
+    let mut named: Vec<Option<Named>> = h.faces.iter().map(|f| from_origins(f, &operands, fid, walls_by_name(o))).collect();
     let unnamed_before = unnamed_before(lineage);
     if named.iter().any(Option::is_none) {
         if past_limit(o) {
@@ -487,7 +487,7 @@ pub(crate) fn derive_exact_no_mesh(b: &ModelBody, o: &NamingOrigin, lineage: &Li
     }
     let operands: Vec<OperandNames> = lineage.operands.iter().map(|op| OperandNames::new_no_mesh(op, o)).collect::<Option<_>>()?;
     let fid = o.feature.id;
-    let named: Vec<Named> = h.faces.iter().map(|f| from_origins(f, &operands, fid)).collect::<Option<_>>()?;
+    let named: Vec<Named> = h.faces.iter().map(|f| from_origins(f, &operands, fid, walls_by_name(o))).collect::<Option<_>>()?;
     let named = stitched_places(named, b, o, h, &operands);
     let named = pushed_faces(named, o, h, &operands);
     let centres = PieceCentres::unmeasured();
@@ -539,7 +539,7 @@ pub(crate) fn retired_skin_names(b: &ModelBody, o: &NamingOrigin, lineage: &Line
     let operands = lineage.operands.iter().map(|op| OperandNames::new(op, o)).collect::<Option<Vec<_>>>()?;
     // Do not enter derive's geometric fallback when exact history is incomplete.
     for face in &lineage.history.faces {
-        from_origins(face, &operands, o.feature.id)?;
+        from_origins(face, &operands, o.feature.id, false)?;
     }
     let names = derive(b, o, lineage)?;
     let centres = PieceCentres::of(b);
@@ -570,7 +570,7 @@ fn symmetric_thicken_former_names(
                     *origin = FaceOrigin::Offset { operand, face };
                 }
             }
-            from_origins(&face, operands, o.feature.id)
+            from_origins(&face, operands, o.feature.id, false)
         })
         .collect();
     let Some(former) = former else { return names };
@@ -1281,8 +1281,17 @@ fn pushed_cap<'a>(roles: &[Vec<String>], sketch: &'a solidcraft_sketch::Sketch, 
     start.then_some((far?, link))
 }
 
-/// A face's name from what it came from; `None` when an origin cannot be named exactly.
-fn from_origins(face: &FaceProv, operands: &[OperandNames], fid: u64) -> Option<Named> {
+/// Whether a wall that stands on several edges of the sheet takes the first of their names, not the
+/// name of the edge with the lowest number: in a Thicken saved with `creases_meet`. An edge's number
+/// goes by how the sheet's faces lie, and an edit of the angle between two of them can change which
+/// is lowest. Every other feature keeps the names saved designs have.
+fn walls_by_name(o: &NamingOrigin) -> bool {
+    matches!(o.feature.kind, crate::FeatureKind::Thicken { creases_meet: true, .. })
+}
+
+/// A face's name from what it came from; `None` when an origin cannot be named exactly. `by_name`:
+/// see [`walls_by_name`].
+fn from_origins(face: &FaceProv, operands: &[OperandNames], fid: u64, by_name: bool) -> Option<Named> {
     let mut origins: Vec<FaceOrigin> = face.origins.clone();
     origins.sort_unstable();
     let mut names: Vec<Named> = Vec::with_capacity(origins.len());
@@ -1319,6 +1328,9 @@ fn from_origins(face: &FaceProv, operands: &[OperandNames], fid: u64) -> Option<
         if !names.iter().any(|n| n.name == named.name) {
             names.push(named);
         }
+    }
+    if by_name && origins.iter().all(|o| matches!(o, FaceOrigin::Edge { .. })) {
+        names.sort_by(|a, b| a.name.cmp(&b.name));
     }
     merged(names, fid).map(|n| Named { origins: Some(origins), ..n })
 }

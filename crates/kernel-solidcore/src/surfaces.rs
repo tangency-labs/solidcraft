@@ -2209,9 +2209,12 @@ pub fn stitch_sheets(bodies: &[&Body], tol: f64) -> Result<Body> {
 
 /// [`stitch_sheets`] with every seam more than two sheets end on joined by one rule, whatever order
 /// `bodies` come in: the two that run straightest on into each other
-/// (`solidcore_ops::stitch::stitch_sheets_straight_on`).
+/// (`solidcore_ops::stitch::stitch_sheets_straight_on`). The faces are numbered in the order of
+/// `bodies`, those that are joined together: the sewing's own order goes by which sheets it joins
+/// first, and that changes with the angle between them.
 pub fn stitch_sheets_straight_on(bodies: &[&Body], tol: f64) -> Result<Body> {
-    stitch_using(bodies, tol, Sew::StraightOn, false, None)
+    let places: Vec<usize> = (0..bodies.len()).collect();
+    stitch_using(bodies, tol, Sew::StraightOn, false, Some(&places))
 }
 
 /// Sew for the explicit Sew command, using its requested gap limit in both sewing passes. A gap
@@ -2430,12 +2433,14 @@ pub fn thicken(body: &Body, thickness: f64, symmetric: bool) -> Result<Body> {
 }
 
 /// [`thicken`], and where two flat faces of the sheet turn by less than half a degree beside
-/// another sheet, their offsets share the edge they meet in ([`Walls::creases_meet`]).
+/// another sheet, their offsets share the edge they meet in ([`Walls::creases_meet`]). A wall that
+/// stands on several edges says so at every angle ([`Walls::every_wall`]): two nearly flat faces'
+/// walls are made one by one and two others' by SMLib, which leaves theirs without an origin.
 ///
 /// # Errors
 /// Those of [`thicken`].
 pub fn thicken_creases_meet(body: &Body, thickness: f64, symmetric: bool) -> Result<Body> {
-    thicken_walls(body, thickness, symmetric, Walls { creases_meet: true, ..Walls::default() })
+    thicken_walls(body, thickness, symmetric, Walls { creases_meet: true, every_wall: true })
 }
 
 /// What [`thicken_walls`] does beyond [`thicken`], which saved designs were made with.
@@ -9547,7 +9552,7 @@ mod tests {
     /// The two floors above and the wall on their edge, sewn in all six orders and thickened by 1 mm,
     /// half each way: the lower faces' planes z = -h and x·sin a + z·cos a = -h (h = 0.5) meet at
     /// x = -h·tan(a/2), and that is where the one edge between them lies. SMLib left it anywhere from
-    /// there to three times as far, by the order (#43010).
+    /// there to three times as far, by the order (#43010). The sheets keep their order at each angle.
     #[test]
     fn nearly_flat_floors_under_a_wall_share_the_edge_their_lower_faces_meet_in() {
         use solidcraft_kernel_api::profiles::{ProfileCurve, Profiles as _};
@@ -9565,7 +9570,11 @@ mod tests {
             let want = -0.5 * cad_geom::det::tan(0.5 * degrees.to_radians());
             let (l, r, w) = (&left, &right, &upright);
             for (order, sheets) in [[l, r, w], [l, w, r], [r, l, w], [r, w, l], [w, l, r], [w, r, l]].iter().enumerate() {
-                let made = thicken_creases_meet(&stitch_sheets_straight_on(sheets, 0.0).unwrap(), 1.0, true).unwrap();
+                let sewn = stitch_sheets_straight_on(sheets, 0.0).unwrap();
+                // The faces come as the sheets do.
+                let numbered: Vec<_> = sewn.history().unwrap().faces.iter().flat_map(|f| f.origins.clone()).collect();
+                assert_eq!(numbered, [0, 1, 2].map(|operand| FaceOrigin::Face { operand, face: 0 }), "{degrees} degrees, order {order}");
+                let made = thicken_creases_meet(&sewn, 1.0, true).unwrap();
                 let record = made.kernel_record();
                 let at: Vec<f64> = record
                     .edges

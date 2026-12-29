@@ -227,7 +227,8 @@ pub fn stitch_sheets(bodies: &[&Body], tol: f64) -> Result<Body> {
 }
 
 /// [`stitch_sheets`] with every seam more than two sheets end on joined by one rule, whatever order
-/// `bodies` come in ([`adapter::surfaces::stitch_sheets_straight_on`]).
+/// `bodies` come in, and the faces numbered in the order of `bodies`
+/// ([`adapter::surfaces::stitch_sheets_straight_on`]).
 ///
 /// # Errors
 /// Those of [`stitch`].
