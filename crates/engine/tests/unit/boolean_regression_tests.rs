@@ -5917,7 +5917,7 @@ fn a_box_filling_a_trough_that_touches_the_bottom_combines_with_the_cradle_as_to
 fn a_block_sunk_a_hair_into_a_slab_with_two_rounded_edges_joins() {
     let mut s = crate::session();
     s.execute("solid.box", &json!({"corner": [0, 0, 0], "length": 100, "width": 80, "height": 20, "operation": "new", "body_name": "A"})).unwrap();
-    s.execute("solid.fillet", &json!({"edges": [[50, 80, 20]], "radius": 3.26, "body": "A", "type": "curvature"})).unwrap();
+    s.execute("solid.fillet", &json!({"edges": [[50, 80, 20]], "radius": 3.26, "body": "A", "type": "curvature", "profile": "equal_area"})).unwrap();
     s.execute("solid.fillet", &json!({"edges": [[0, 32, 20]], "radius": 0.9779999999999999, "body": "A", "type": "chord"})).unwrap();
     let (length, width) = (49.39875963048885, 96.97168705956476);
     let block =
@@ -5937,7 +5937,8 @@ fn a_block_sunk_a_hair_into_a_slab_with_two_rounded_edges_joins() {
 fn a_block_sunk_a_hair_over_the_corner_of_two_rounds_joins_the_other_way_round() {
     let mut s = crate::session();
     s.execute("solid.box", &json!({"corner": [0, 0, 0], "length": 100, "width": 80, "height": 20, "operation": "new", "body_name": "A"})).unwrap();
-    s.execute("solid.fillet", &json!({"edges": [[100, 40, 20]], "radius": 4.292487758, "body": "A", "type": "curvature"})).unwrap();
+    s.execute("solid.fillet", &json!({"edges": [[100, 40, 20]], "radius": 4.292487758, "body": "A", "type": "curvature", "profile": "equal_area"}))
+        .unwrap();
     s.execute("solid.fillet", &json!({"edges": [[50, 80, 20]], "radius": 1.159418563, "body": "A"})).unwrap();
     let (x, length, width) = (75.51320000000001, 31.579366, 92.109481);
     let block = json!({"corner": [x, -11.486048000000002, 19.999997], "length": length, "width": width, "height": 7.455485, "operation": "new", "body_name": "B"});
@@ -5959,7 +5960,8 @@ fn a_cylinder_sunk_a_hair_into_a_slab_s_rounded_corner_joins() {
     let mut s = crate::session();
     s.execute("solid.box", &json!({"corner": [0, 0, 0], "length": 100, "width": 80, "height": 20, "operation": "new", "body_name": "A"})).unwrap();
     s.execute("solid.fillet", &json!({"edges": [[50, 80, 20]], "radius": 1.036099398, "body": "A"})).unwrap();
-    s.execute("solid.fillet", &json!({"edges": [[0, 32, 20]], "radius": 0.518049699, "body": "A", "type": "curvature"})).unwrap();
+    s.execute("solid.fillet", &json!({"edges": [[0, 32, 20]], "radius": 0.518049699, "body": "A", "type": "curvature", "profile": "equal_area"}))
+        .unwrap();
     let radius = 29.751231;
     let post =
         json!({"base": [-1.403254, 75.260011, 19.999997], "axis": "Z", "radius": radius, "height": 34.580132, "operation": "new", "body_name": "B"});

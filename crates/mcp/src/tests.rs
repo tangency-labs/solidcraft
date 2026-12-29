@@ -795,7 +795,8 @@ fn handshake_and_tools_list() {
 
     let cmds = tool(&mut s, "list_commands", json!({"filter": "fillet"}));
     assert!(cmds.as_array().unwrap().iter().any(|c| c["id"] == "solid.fillet"), "{cmds}");
-    assert!(cmds.as_array().unwrap().len() < 5);
+    // Five have it in their id or label: Fillet on solids, surfaces and in sketches, Edit Fillet and Convert Fillet.
+    assert!(cmds.as_array().unwrap().len() < 10);
     // Headless, calls run one at a time: none is running while `running` is asked (#3654).
     assert_eq!(tool(&mut s, "running", json!({})), json!({"running": []}));
 

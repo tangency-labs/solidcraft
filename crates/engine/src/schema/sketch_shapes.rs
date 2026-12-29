@@ -670,7 +670,7 @@ pub struct SlotCenterToCenterParams {
     /// leaves more of a short slot's sides: they start 1.14 half widths behind the arc's centre at 1,
     /// 0.53 at 0.5 and 0.21 at 0.2. From 0.2 to 3: a number or a unitless expression, of which the
     /// sketch keeps the number it is now.
-    #[serde(default, deserialize_with = "present")]
+    #[serde(default)]
     #[schemars(with = "NumberExpr")]
     pub lead_in: Option<SlotLeadIn>,
     /// Make a new point that lands exactly on an existing point (the origin too) coincident with
@@ -714,7 +714,7 @@ pub struct SlotOverallParams {
     /// leaves more of a short slot's sides: they start 1.14 half widths behind the arc's centre at 1,
     /// 0.53 at 0.5 and 0.21 at 0.2. From 0.2 to 3: a number or a unitless expression, of which the
     /// sketch keeps the number it is now.
-    #[serde(default, deserialize_with = "present")]
+    #[serde(default)]
     #[schemars(with = "NumberExpr")]
     pub lead_in: Option<SlotLeadIn>,
     /// Make a new point that lands exactly on an existing point (the origin too) coincident with
