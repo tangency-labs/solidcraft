@@ -643,3 +643,57 @@ fn a_single_pole_arc_rounds_at_diagonal_and_cardinal_angles() {
         );
     }
 }
+
+/// A triangular post with one corner on the ball's axis and its first wall along X, all three
+/// arcs rounded: the arc on the seam ends at a corner with the third selected arc, so the seam
+/// must still turn away there. Volume: the ball and the post by [`paper_post_volume`], plus the
+/// rounds' fill. Outside the triangle, at a distance d from a wall at the distance c from the
+/// axis, that wall's round stands `sqrt(B^2-t^2)` high with `A^2 = (R+r)^2-(c+r)^2` and
+/// `B = A-sqrt(2rd-d^2)`, up to the contact at `d+c = (c+r)R/(R+r)`; beside a corner the lower of
+/// the two rounds counts. Integrated on paper less the ball's own height, the fill is
+/// 2.5527956, and the whole 33758.0689. The corners' small fitted patches stay within 0.005.
+#[test]
+fn a_loop_through_the_pole_rounds_with_an_arc_on_the_seam() {
+    let triangle = [[0.0, 0.0], [6.164_836_1, 0.0], [-2.329_891_1, 7.669_542_6]];
+    let fill = 2.552_795_6;
+    let paper_volume = paper_post_volume(&triangle, 30.0, 20.0) + fill;
+    all_fixes();
+    for spin in [0.0_f64, 37.0] {
+        let points: Vec<_> = triangle.iter().map(|&p| Vec2::from(p)).collect();
+        let region = Region2 {
+            outer: Loop2::polygon(&points),
+            holes: Vec::new(),
+        };
+        let post = extrude_planar_regions(&Plane::XY, &[region], 6.0, 30.0)
+            .unwrap_or_else(|e| panic!("spin {spin}: post: {e:?}"));
+        let turn = spin.to_radians();
+        let matrix = rotation([0.0; 3], [0.0, 0.0, 1.0], turn)
+            .unwrap_or_else(|e| panic!("spin {spin}: rotation: {e:?}"));
+        post.transform(&matrix)
+            .unwrap_or_else(|e| panic!("spin {spin}: transform: {e:?}"));
+        let sphere =
+            make_sphere([0.0; 3], 20.0).unwrap_or_else(|e| panic!("spin {spin}: sphere: {e:?}"));
+        let body = boolean(sphere, post, BooleanOp::Union)
+            .unwrap_or_else(|e| panic!("spin {spin}: union: {e:?}"))
+            .unwrap_or_else(|| panic!("spin {spin}: empty union"));
+        let edges: Vec<_> = triangle
+            .iter()
+            .zip(triangle.iter().cycle().skip(1))
+            .map(|(&[x, y], &[u, v])| {
+                let (x, y) = (0.5 * (x + u), 0.5 * (y + v));
+                let z = (400.0 - x * x - y * y).sqrt();
+                let (sin, cos) = turn.sin_cos();
+                edge_at(&body, [x * cos - y * sin, x * sin + y * cos, z])
+            })
+            .collect();
+        blend(&body, Blend::Round, &edges, &[0.7348], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("spin {spin}: round: {e:?}"));
+        body.check_solid()
+            .unwrap_or_else(|e| panic!("spin {spin}: solid: {e:?}"));
+        let made = volume(&body);
+        assert!(
+            (made - paper_volume).abs() <= 5e-3,
+            "spin {spin}: volume {made} vs paper {paper_volume}"
+        );
+    }
+}

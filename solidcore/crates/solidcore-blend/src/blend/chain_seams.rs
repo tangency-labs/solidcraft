@@ -165,6 +165,8 @@ pub fn sphere_seam_turns_off_chain(
 /// of their mitre ([`sphere_seam_turns_onto_pole_edges`]). Each meridian is enclosed by the
 /// edge's entire positive-weight control polygon, excluding its points on the axis. One arc
 /// alone still needs the turn off its other end's corner; it has an end face, not a mitre.
+/// So does an arc on the seam whose other end is a corner with a third of the chain's edges:
+/// the rounds share a patch there, which the seam must not enter.
 /// Nor where that gap is under twice
 /// [`SEAM_CLEARANCE_DEG`], or another face lies on the turned sphere already. A seam through
 /// a vertex of two edges besides it (a round's edge split at the seam) is not a corner and
@@ -217,7 +219,13 @@ pub fn sphere_seam_turns_off_corners(
                     None => {
                         patch_on_axis |= chain_vertices.iter().filter(|&&c| c == v).count() >= 3;
                         if chain.contains(&e) {
-                            pole_edges.push((v, e));
+                            // A corner at this arc's other end still needs the seam turned
+                            // away: another of the chain's edges meets the arc there.
+                            let far = if start == Some(v) { end } else { start };
+                            let far_corner = far.is_some_and(|far| {
+                                chain_vertices.iter().filter(|&&c| c == far).count() >= 2
+                            });
+                            pole_edges.push((v, e, far_corner));
                         }
                     }
                 }
@@ -243,25 +251,28 @@ pub fn sphere_seam_turns_off_corners(
             continue;
         }
         let mut pole_meridians = Vec::new();
-        for &(pole, edge) in &pole_edges {
-            if !pole_edges.iter().any(|&(v, e)| v == pole && e != edge) {
+        for &(pole, edge, far_corner) in &pole_edges {
+            if !pole_edges.iter().any(|&(v, e, _)| v == pole && e != edge) {
                 continue;
             }
             if let Some((angle, width)) = edges_arc_off_axis(k, b, &position, &[edge])? {
-                pole_meridians.push((pole, edge, angle, width));
+                pole_meridians.push((pole, edge, far_corner, angle, width));
             }
         }
         let within = k.tolerances.ang_tol_deg.to_radians();
         let seam_on_pole_mitre = seam_at.is_some_and(|at| {
-            pole_meridians.iter().any(|&(pole, edge, start, width)| {
-                width <= within
-                    && same_angle(start + 0.5 * width, at, within)
-                    && pole_meridians
-                        .iter()
-                        .any(|&(other_pole, other_edge, _, w)| {
-                            other_pole == pole && other_edge != edge && w <= within
-                        })
-            })
+            pole_meridians
+                .iter()
+                .any(|&(pole, edge, far_corner, start, width)| {
+                    !far_corner
+                        && width <= within
+                        && same_angle(start + 0.5 * width, at, within)
+                        && pole_meridians
+                            .iter()
+                            .any(|&(other_pole, other_edge, _, _, w)| {
+                                other_pole == pole && other_edge != edge && w <= within
+                            })
+                })
         });
         if seam_on_pole_mitre {
             continue;
