@@ -37366,6 +37366,31 @@ fn upright_between_unequal_rims_has_a_ball_and_a_torus_in_either_pick_order() {
     }
 }
 
+/// What a round of radius `r` on a square block's upright leaves off under a rim rounded `rim`, larger
+/// than it: the ball rolls on touching both rim rounds, its centre `rim - (rim - r) cos a` in from
+/// each wall and `rim - (rim - r) sin a` down, `a` from the wall to the cap. The volume is the flux of
+/// `y`, across the corner's bisector, out of the two rim rounds less that out of the ball's surface.
+/// At `a` a rim round's strip is `r cos a` long from the bisector to the ball's contact, and the
+/// ball's section turns through `p = asin(cos a / sqrt 2)` to either side.
+fn rolled_under_a_rim(r: f64, rim: f64) -> f64 {
+    let steps = 400_u32;
+    let at = |i: u32| {
+        let (sin, cos) = det::sin_cos(PI / 2.0 * f64::from(i) / f64::from(steps));
+        let half = 0.5_f64.sqrt();
+        let side = cos * half;
+        let p = det::asin(side);
+        // the way of the ball's centre, and how far that way turns
+        let way = (rim - r) * (2.0 * sin * sin + cos * cos).sqrt();
+        let turn = half / (0.5 * cos * cos + sin * sin);
+        let strip = rim * r * r * side * side * side / (2.0 * half);
+        let ball =
+            r * r * (way * (p - side * det::cos(p)) / 2.0 + r * turn * side * side * side / 3.0);
+        strip - ball
+    };
+    let sum: f64 = (1..steps).map(|i| f64::from(2 + 2 * (i % 2)) * at(i)).sum();
+    2.0 * (at(0) + sum + at(steps)) * PI / 2.0 / f64::from(steps) / 3.0
+}
+
 /// A 30 x 20 x 12 block with its top rim rounded 5 and its bottom rim rounded `bottom`, then the
 /// upright edges at `corners` rounded, each by its own radius, no smaller than either rim's. In
 /// `cut` stands a hole or a pocket, clear of every round, that opens on the top face.
@@ -37393,11 +37418,9 @@ fn uprights_between_rims(what: &str, bottom: f64, corners: &[(f64, f64, f64)], c
         let (first, second) = (k * r * r, (5.0 / 3.0 - PI / 2.0) * det::powi(r, 3));
         want -= 2.0 * (l + w) * first - 4.0 * second;
         for &(_, _, up) in corners {
-            // a torus or a ball; under the rim's radius the `tight_corner` patch: at each depth
-            // the upright's arc shrunk about the rails' crossing by `sqrt(1 - t^2)`, `t` from 0
-            // at the patch's foot to 1 on the cap
+            // a torus or a ball at rest; under a larger rim round the ball rolls on
             want -= if up < r {
-                k * up * up * r * 2.0 / 3.0
+                rolled_under_a_rim(up, r)
             } else {
                 k * (up * up * r - 2.0 * up * first + second)
             };

@@ -321,8 +321,9 @@ fn uprights_between_unequal_rims_one_fillet_after_another() {
 }
 
 /// The same with uprights smaller than a rim (#43664): 2.5 mm meets the small rim in a ball, 1.5 mm
-/// neither. Where the rim is the larger, the corner loses the upright's own section times two
-/// thirds of the rim's height, whatever is rounded at the other end.
+/// neither. Where the rim is the larger, the ball rolls on up between the rim's rounds, whatever is
+/// rounded at the other end: what it leaves off there is the integral at solidcore-ops'
+/// `rolled_under_a_rim`, whose values these are.
 #[test]
 fn uprights_smaller_than_a_rim_one_fillet_after_another() {
     use std::f64::consts::PI;
@@ -334,10 +335,15 @@ fn uprights_smaller_than_a_rim_one_fillet_after_another() {
         run(&mut s, "solid.fillet", json!({"body":"P","edges":edges,"radius":radius,"tangent_chain":false}));
     }
     let mut want = 7200.0 - 100.0 * k * (25.0 + 6.25) + 4.0 * t * (125.0 + 15.625);
-    for ([x, y], r) in [([30, 20], 2.5), ([0, 0], 1.5), ([0, 20], 5.0)] {
+    let rest = |r: f64, rim: f64| k * (r * r * rim - 2.0 * k * r * rim * rim + t * rim * rim * rim);
+    let ends = [
+        ([30, 20], 2.5, 4.347995036864 + rest(2.5, 2.5)),
+        ([0, 0], 1.5, 1.547583988772 + 0.787062662760),
+        ([0, 20], 5.0, rest(5.0, 5.0) + rest(5.0, 2.5)),
+    ];
+    for ([x, y], r, corners) in ends {
         run(&mut s, "solid.fillet", json!({"body":"P","edges":[[x,y,4.75]],"radius":r,"tangent_chain":true}));
-        let corner = |rim: f64| if r < rim { r * r * rim * 2.0 / 3.0 } else { r * r * rim - 2.0 * k * r * rim * rim + t * rim * rim * rim };
-        want -= k * (corner(5.0) + corner(2.5) + r * r * 4.5);
+        want -= corners + k * r * r * 4.5;
         let got = valid_volume(&mut s, "P");
         assert!((got - want).abs() < 1e-6, "{x} {y}: {got} against {want}");
     }
