@@ -4336,6 +4336,11 @@ pub enum ScrewWalls {
     /// surface and its edges are the same curves as the pieces'; cylinder walls keep their
     /// half-turn faces.
     Joined,
+    /// As [`ScrewWalls::Joined`], with every span of a wall the same width: the wall has no
+    /// crease where the last part of a turn meets the half turns, so a flank can be moved
+    /// along its normal whatever the number of turns. The cylinder walls' faces then end up to
+    /// a span short of a half turn. The same as [`ScrewWalls::Joined`] over whole half turns.
+    JoinedEvenly,
 }
 
 /// The options of [`screw_sweep_with`].
@@ -4460,6 +4465,7 @@ fn screw_swept(
     let walls = match walls {
         ScrewWalls::Pieces => screw::Walls::Pieces,
         ScrewWalls::Joined => screw::Walls::Joined,
+        ScrewWalls::JoinedEvenly => screw::Walls::JoinedEvenly,
     };
     let built = run(call, |k| {
         let made = parsed!(parse(k, profile));

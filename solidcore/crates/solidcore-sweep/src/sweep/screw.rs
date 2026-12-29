@@ -54,7 +54,9 @@
 //!   face across the half turns the cylinders break at (SolidCraft's screw sweep's
 //!   `join_spline_walls`, which made a thread's flanks continuous): the pieces' nets
 //!   joined at their shared stations, each span keeping its piece's width, and its
-//!   definition one half angle per span. The fork's layout is [`Walls::Pieces`].
+//!   definition one half angle per span. With [`Walls::JoinedEvenly`] the spans of such a
+//!   wall are all of one width (`evenly_spaced`), as two widths meet at a small kink. The
+//!   fork's layout is [`Walls::Pieces`].
 //! - **Definitions (#2572, not the fork's).** Each B-spline wall's surface carries its
 //!   definition, the profile curve under the screw motion over the wall's stations, and
 //!   the wall's certified distance from it. The wall itself is built as before; an exact
@@ -1034,6 +1036,51 @@ fn screw_wall_on_chart(
     Ok(made)
 }
 
+/// The pieces `group` of one joined wall laid out anew with every span the same width, where they
+/// are not already (`None`: they are, and stay as they are) ([`Walls::JoinedEvenly`]).
+///
+/// A span's lift leaves its ends at `|pitch| / (2 pi) * (h / 2) / tan(h / 2)` per radian of turn,
+/// not at the screw's own slope: spans of one width run on tangent, two widths meet at a kink of
+/// about `slope * (h1^2 - h2^2) / 12`. Between two faces that is an edge, within the tolerance; in
+/// the middle of a joined wall it is a crease no offset of the face runs across (a sweep of 2.6
+/// turns, whose last tenth of a turn takes narrower spans than its half turns). So the wall is
+/// divided evenly from end to end, no wider than its widest span was (which kept within the
+/// tolerance), and the cylinders beside it break at its stations: every half turn or the last
+/// station before it, the last piece up to an eighth of a half turn longer.
+fn evenly_spaced(group: &[Stations]) -> Option<Vec<Stations>> {
+    let (first, last) = (group.first()?, group.last()?);
+    let widest = group.iter().fold(0.0, |w, st| max2(w, 2.0 * st.half));
+    if group
+        .iter()
+        .all(|st| widest - 2.0 * st.half <= 1e-9 * widest)
+    {
+        return None;
+    }
+    let (from, to) = (first.start, last.end);
+    let spans = ((to - from) / widest).ceil();
+    let width = (to - from) / spans;
+    let whole = (0.5 * TAU / width * (1.0 + 1e-9)).floor();
+    let at = |i: f64| {
+        if i >= spans {
+            to
+        } else {
+            from + (to - from) * (i / spans)
+        }
+    };
+    let mut pieces = Vec::new();
+    let mut i = 0.0;
+    while i < spans {
+        let mut n = min2(whole, spans - i);
+        // what is left would be a sliver of a piece: this one takes it
+        if (spans - i - n) * width <= TAU / 16.0 {
+            n = spans - i;
+        }
+        pieces.push(Stations::new(at(i), at(i + n), n as usize));
+        i += n;
+    }
+    Some(pieces)
+}
+
 /// The knots across consecutive pieces' stations, as unique values and multiplicities:
 /// each piece's stations, a shared one once, double inside and triple at the ends (one
 /// piece's are [`Stations::knots`]).
@@ -1251,6 +1298,12 @@ pub enum Walls {
     /// so the wall is the same surface and the edges it shares with the cylinder pieces
     /// beside it are the same curves. A cylinder wall keeps its half-turn faces.
     Joined,
+    /// [`Walls::Joined`], every span of a wall as wide as the next. The pieces' own spans
+    /// differ in width where the turns are no multiple of a half, and two widths meet at a
+    /// small kink, a crease in the middle of the face: no offset of it is one surface. Such a
+    /// wall is divided anew, and the cylinders break at its last station within each half
+    /// turn. Where the pieces' spans are all one width this is [`Walls::Joined`].
+    JoinedEvenly,
 }
 
 /// [`screw_sweep`] or, with a `law`, [`screw_sweep_radial`], its B-spline walls laid out
@@ -1973,9 +2026,15 @@ fn sweep_pieces(
     // Joined walls run on across the pieces' breaks that are only half turns (the
     // cylinders' seams); a law's angle, where the wall's tangent may turn, still ends a
     // face. A cylinder wall keeps its half-turn faces either way.
-    let joined = walls_layout == Walls::Joined;
+    let joined = walls_layout != Walls::Pieces;
     let mut faces = Vec::new();
     for group in pieces.chunk_by(|a, _| joined && !m.angles.contains(&a.end)) {
+        let even = if walls_layout == Walls::JoinedEvenly {
+            evenly_spaced(group)
+        } else {
+            None
+        };
+        let group = even.as_deref().unwrap_or(group);
         let (Some(first), Some(last)) = (group.first(), group.last()) else {
             continue;
         };
@@ -2380,7 +2439,7 @@ fn sweep(
     // section's height spans, those stretches are cut at different points, and the stitch joins
     // them only by splitting each edge at the other's vertices.
     let split_edges_with_vertices = match &meeting {
-        None => walls_layout == Walls::Joined,
+        None => walls_layout != Walls::Pieces,
         Some(section) => section.needs_edge_splits(),
     } || axial.iter().any(|&a| a);
     // Well-separated non-meeting turns keep the standard stitch. Near-meeting turns (within a few

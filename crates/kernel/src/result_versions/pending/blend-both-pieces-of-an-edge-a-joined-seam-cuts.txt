@@ -1,0 +1,1 @@
+blend: an edge that the seam of a joined cylinder cuts in two is rounded over both its pieces, where a round along a screw's wall ended in the middle of the edge and was refused, or made smaller (#29376)

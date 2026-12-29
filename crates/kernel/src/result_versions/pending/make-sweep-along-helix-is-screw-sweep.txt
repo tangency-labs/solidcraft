@@ -1,0 +1,1 @@
+make: a sweep along a helix with the profile's turn fixed by the helix's axis is the screw sweep of the profile, each leaning side one face over all the turns, and an equation curve that traces a helix is that helix for it, so its walls lie on their screw surfaces (#29376)

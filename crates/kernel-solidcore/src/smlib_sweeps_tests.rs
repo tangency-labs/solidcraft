@@ -98,13 +98,30 @@ fn a_screw_whose_turns_overlap_names_every_trimmed_wall_by_its_profile_segment()
     // trimmed by their neighbours: each keeps the segment it comes from, and no wall is generated.
     let xz = Plane { origin: Vec3::ZERO, x: Vec3::X, y: Vec3::Z };
     let section = region(Loop2::polygon(&[Vec2::new(8.0, -0.3), Vec2::new(8.0, 0.3), Vec2::new(6.0, 0.85), Vec2::new(6.0, -0.85)]));
-    let b = smlib_sweeps::screw(&xz, &pieces_of(&section), Vec3::ZERO, Vec3::Z, 1.6, 8.0).unwrap();
     let mut want = vec![cap(false), cap(true)];
     want.extend((0..4).map(profile));
     want.sort();
-    let mut got = origins(&b);
-    got.dedup();
-    assert_eq!(got, want);
+    for continuous_flanks in [false, true] {
+        let b = smlib_sweeps::screw(&xz, &pieces_of(&section), Vec3::ZERO, Vec3::Z, 1.6, 8.0, continuous_flanks).unwrap();
+        let mut got = origins(&b);
+        got.dedup();
+        assert_eq!(got, want, "continuous flanks: {continuous_flanks}");
+    }
+}
+
+/// A 0.4 mm square tooth at radius 4, three turns of pitch 1 about z. Its two level sides sweep
+/// spline walls: one face each over all the turns with continuous flanks, else six half turns. Its
+/// two sides along the axis sweep cylinders, six half turns either way.
+#[test]
+fn continuous_flanks_make_one_face_of_each_spline_wall_of_a_screw_sweep() {
+    let xz = Plane { origin: Vec3::ZERO, x: Vec3::X, y: Vec3::Z };
+    let tooth = region(Loop2::polygon(&[Vec2::new(4.0, 0.0), Vec2::new(4.4, 0.0), Vec2::new(4.4, 0.4), Vec2::new(4.0, 0.4)]));
+    for (continuous_flanks, want) in [(true, [1, 6, 1, 6]), (false, [6; 4])] {
+        let b = smlib_sweeps::screw(&xz, &pieces_of(&tooth), Vec3::ZERO, Vec3::Z, 1.0, 3.0, continuous_flanks).unwrap();
+        close(volume(&b), 0.16 * TAU * 4.2 * 3.0, 1e-3, "screw");
+        let o = origins(&b);
+        assert_eq!([0, 1, 2, 3].map(|segment| o.iter().filter(|x| **x == profile(segment)).count()), want, "continuous flanks: {continuous_flanks}");
+    }
 }
 
 #[test]
@@ -169,7 +186,7 @@ fn a_loft_and_a_screw_sweep_name_their_ends() {
     // A 0.4 mm square tooth at radius 4 in the xz plane, three turns of pitch 1 about z.
     let xz = Plane { origin: Vec3::ZERO, x: Vec3::X, y: Vec3::Z };
     let tooth = region(Loop2::polygon(&[Vec2::new(4.0, 0.0), Vec2::new(4.4, 0.0), Vec2::new(4.4, 0.4), Vec2::new(4.0, 0.4)]));
-    let b = smlib_sweeps::screw(&xz, &pieces_of(&tooth), Vec3::ZERO, Vec3::Z, 1.0, 3.0).unwrap();
+    let b = smlib_sweeps::screw(&xz, &pieces_of(&tooth), Vec3::ZERO, Vec3::Z, 1.0, 3.0, false).unwrap();
     close(volume(&b), 0.16 * TAU * 4.2 * 3.0, 1e-3, "screw");
     let o = origins(&b);
     assert!(o.contains(&cap(false)) && o.contains(&cap(true)), "{o:?}");

@@ -195,7 +195,7 @@ impl SweepOptions {
 /// A helical sweep: `turns` revolutions about `axis` through `origin` (right-handed), rising
 /// `pitch` per turn, the profile keeping its attitude to the axis as a screw motion does. With a
 /// `law`, the profile moves off the axis as it turns (piecewise linear through its (turn,
-/// offset) pairs), and `continuous_flanks` joins the spline walls across cylinder seams.
+/// offset) pairs). `continuous_flanks` joins the spline walls across cylinder seams.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Helix<'a> {
     /// A point on the axis.
@@ -208,7 +208,7 @@ pub struct Helix<'a> {
     pub turns: f64,
     /// The radial law, if the profile moves off the axis.
     pub law: Option<&'a [(f64, f64)]>,
-    /// With a law: spline walls joined across cylinder seams.
+    /// Spline walls joined across cylinder seams.
     pub continuous_flanks: bool,
 }
 

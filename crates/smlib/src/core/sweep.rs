@@ -692,9 +692,7 @@ fn screw_ok(origin: [f64; 3], pitch: f64, turns: f64, tolerance: f64) -> bool {
 
 /// `smlib_screw_sweep` and `smlib_screw_sweep_radial` (`law`: the radial offset law, as
 /// (turn, offset) pairs): solidcore-ops' screw sweep ([`solidcore_ops::sweep::screw_sweep_with`]),
-/// its B-spline walls one face across the half turns with `join_spline_walls`
-/// ([`solidcore_ops::sweep::ScrewWalls::Joined`]), else a face per piece. The capi's checks run
-/// first, as before.
+/// its B-spline walls laid out in faces as `walls` says. The capi's checks run first, as before.
 pub(crate) fn screw_sweep(
     profile: &[Profile],
     origin: [f64; 3],
@@ -703,9 +701,9 @@ pub(crate) fn screw_sweep(
     turns: f64,
     law: Option<&[(f64, f64)]>,
     tolerance: f64,
-    join_spline_walls: bool,
+    walls: solidcore_ops::sweep::ScrewWalls,
 ) -> Result<Body> {
-    screw_sweep_faces(profile, origin, axis, pitch, turns, law, tolerance, join_spline_walls).map(|(body, _)| body)
+    screw_sweep_faces(profile, origin, axis, pitch, turns, law, tolerance, walls).map(|(body, _)| body)
 }
 
 /// [`screw_sweep`] with the profile curve each face of the body comes from (see
@@ -718,7 +716,7 @@ pub(crate) fn screw_sweep_faces(
     turns: f64,
     law: Option<&[(f64, f64)]>,
     tolerance: f64,
-    join_spline_walls: bool,
+    walls: solidcore_ops::sweep::ScrewWalls,
 ) -> Result<(Body, Vec<Option<usize>>)> {
     if !screw_ok(origin, pitch, turns, tolerance) {
         return Err(Error::Argument);
@@ -739,7 +737,6 @@ pub(crate) fn screw_sweep_faces(
     }
     let call = if law.is_some() { "smlib_screw_sweep_radial" } else { "smlib_screw_sweep" };
     let curves = ops_curves(profile);
-    let walls = if join_spline_walls { solidcore_ops::sweep::ScrewWalls::Joined } else { solidcore_ops::sweep::ScrewWalls::Pieces };
     let options = solidcore_ops::sweep::ScrewSweepOptions { law, tolerance, walls };
     super::call::ops_as(call, &[], sweep_error, || solidcore_ops::sweep::screw_sweep_faces_with(&curves, origin, axis, pitch, turns, &options))
 }
