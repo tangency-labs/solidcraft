@@ -391,7 +391,8 @@ fn a_layers_own_colour_goes_over_its_kinds() {
         Group { object: 2, kind: ObjectKind::Dimension, items: vec![line(40.0, None, None)] },
         Group { object: 3, kind: ObjectKind::DrawingBorder, items: vec![line(50.0, None, None)] },
     ];
-    let sheet = Scene::new(p(210.0, 297.0), groups).prepare().unwrap();
+    let scene = Scene::new(p(210.0, 297.0), groups);
+    let sheet = scene.prepare().unwrap();
     let mut own = LayerColours::default();
     let kinds = Lines::Kinds(SheetLines::LIGHT);
     let svg = |lines| String::from_utf8(paper_svg_on(&sheet, None, lines, &NoPictures, 300.0).unwrap().0).unwrap();
