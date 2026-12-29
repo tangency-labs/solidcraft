@@ -2255,12 +2255,34 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
     let revertible = if placing { crate::dialogs_move::revertible(app, d) } else { Vec::new() };
     let unresolved_axis = unresolved_coil_axis(d, &app.session);
     match &mut d.kind {
-        Kind::Revolve { angle, operation, .. } => {
-            let cur = usize::from(to_object_on(&d.inputs));
+        Kind::Revolve { angle, length, operation, .. } => {
+            let cur = if object_on(&d.inputs, REVOLVE_LENGTH_POINT) { 2 } else { usize::from(to_object_on(&d.inputs)) };
             let mut ty = cur;
-            render(host, [Field::segments("revolve_type", "Type", &mut ty, &["Angle", "To Object"], &[]).reveals(&[TO_OBJECT])]);
+            render(
+                host,
+                [Field::segments("revolve_type", "Type", &mut ty, &["Angle", "To Object", "Length"], &[])
+                    .reveals(&[TO_OBJECT, REVOLVE_LENGTH_POINT])],
+            );
             if ty != cur {
                 d.mode_drafts.object(&mut d.inputs, &mut d.active, TO_OBJECT, ty == 1);
+                d.mode_drafts.pick(&mut d.inputs, &mut d.active, REVOLVE_LENGTH_POINT, REVOLVE_LENGTH_POINTS, ty == 2);
+                if ty == 2
+                    && let Some(value) = d.extra.remove("angle2")
+                {
+                    // A length has one side or is split evenly.
+                    d.revolve_second_angle = value.as_str().map(str::to_owned);
+                }
+            }
+            if ty == 2 {
+                let cur = d.extra.contains_key("direction");
+                let mut symmetric = usize::from(cur);
+                render(host, [Field::segments("revolve_length_direction", "Direction", &mut symmetric, &["One Side", "Symmetric"], &[])]);
+                if symmetric == 1 && !cur {
+                    d.extra.insert("direction".into(), json!("symmetric"));
+                } else if symmetric == 0 {
+                    d.extra.remove("direction");
+                }
+                enter |= render(host, [Field::expr("revolve_length", "Length", length, "")]);
             }
             if ty == 0 {
                 // One Side, Two Sides (a second angle), Symmetric (the angle split).

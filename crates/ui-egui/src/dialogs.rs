@@ -415,6 +415,9 @@ crate::dialog_descriptor::dialog_descriptors! {
             },
             Revolve {
                 angle: String,
+                /// How far the point picked in [`REVOLVE_LENGTH_POINT`] moves along its arc: used
+                /// in place of `angle` while the dialog has that pick (#8785).
+                length: String,
                 operation: usize,
                 /// An arbitrary stored line until the user deliberately picks a replacement.
                 axis: Option<Value>,
@@ -1835,7 +1838,7 @@ impl Dialog {
             )
             .named(s.doc.unique_name("Extrude")),
             "solid.revolve" => Dialog::new(
-                Kind::Revolve { angle: "360 deg".into(), operation: 0, axis: None },
+                Kind::Revolve { angle: "360 deg".into(), length: length_default(s, "10"), operation: 0, axis: None },
                 vec![SelInput::new("Profile", PROFILES | PLANAR_FACES, true), SelInput::axis("Axis")],
             ),
             "solid.fillet" => Dialog::new(fillet_kind(&fillet_radius_default(app), false), vec![SelInput::new("Edges", EDGES | FACES, true)]),
@@ -2899,6 +2902,7 @@ impl Dialog {
         Some(match &mut self.kind {
             Kind::Extrude { to_offset, .. } if to_object_on(&self.inputs) => ("To Offset", ValueKind::Length, to_offset),
             Kind::Extrude { distance, .. } => ("Distance", ValueKind::Length, distance),
+            Kind::Revolve { length, .. } if object_on(&self.inputs, REVOLVE_LENGTH_POINT) => ("Length", ValueKind::Length, length),
             Kind::Revolve { angle, .. } => ("Angle", ValueKind::Angle, angle),
             // Variable and spline fillets have several independent radii. Their dialog
             // fields (and spline handles) remain available, but a single canvas radius
@@ -10644,6 +10648,21 @@ fn reference_pick(s: &Session, r: &solidcraft_engine::doc::ObjectRef) -> Option<
     }
 }
 
+/// The input for the point a Revolve's length is measured at (#8785). While it is there, the
+/// revolve goes by length.
+pub(crate) const REVOLVE_LENGTH_POINT: &str = "ui.revolve_length_point";
+/// What [`REVOLVE_LENGTH_POINT`] takes: a sketch point or a construction point.
+pub(crate) const REVOLVE_LENGTH_POINTS: Accept = selection::EXTERNAL_POINTS | selection::CONSTRUCTION_POINTS;
+
+/// A pick of [`REVOLVE_LENGTH_POINT`] as `length_at`.
+fn revolve_length_point(pick: Option<&Sel>) -> Option<Value> {
+    match pick? {
+        Sel::ExternalSketchPoint { sketch, id } => Some(json!({"sketch": sketch, "point": id})),
+        Sel::ConstructionPoint { name, feature } => Some(json!({"construct_point": feature.map_or_else(|| json!(name), |id| json!(id))})),
+        _ => None,
+    }
+}
+
 /// The `to` that sends a Revolve's stored To Object reference `r` back unchanged (it is shown as
 /// the point `shown`): a planar face's plane as `face`. Any other reference is sent as its point,
 /// and the redefine puts the stored reference back for that same point (`timeline.redefine`).
@@ -12602,7 +12621,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             }
             return Ok(out);
         }
-        Kind::Revolve { angle, operation, axis: stored_axis } => {
+        Kind::Revolve { angle, length, operation, axis: stored_axis } => {
             need(0, "profiles")?;
             let (mut sketch, mut idx) = profiles();
             if let Some(id) = sels(d, 0).iter().find_map(|sel| match sel {
@@ -12655,6 +12674,14 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                 // keeps its reference when the pick is unchanged.
                 if let Some(kept) = d.extra.get(REVOLVE_TO_FACE).filter(|k| k.get("shown") == Some(&p["to"])).and_then(|k| k.get("send")) {
                     p["to"] = kept.clone();
+                }
+            }
+            if object_on(&d.inputs, REVOLVE_LENGTH_POINT) {
+                let at = d.inputs.iter().find(|i| i.label == REVOLVE_LENGTH_POINT).and_then(|i| i.items.first());
+                p["length_at"] = revolve_length_point(at).ok_or_else(|| tr!("ui.revolve_length_point_needed").to_string())?;
+                p["length"] = json!(length);
+                if let Some(p) = p.as_object_mut() {
+                    p.remove("angle");
                 }
             }
             ("solid.revolve", p)
@@ -16287,6 +16314,8 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             join_profile_curves,
             to,
             to_ref,
+            length,
+            length_at,
             ..
         } => {
             let mut d = start("solid.revolve")?;
@@ -16299,7 +16328,19 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                 AxisRef::Model { geo } if model_axis_sel(s, geo).is_none() => serde_json::to_value(geo).ok(),
                 _ => None,
             };
-            d.kind = Kind::Revolve { angle: shown_expr(angle, ValueKind::Angle), operation: op_index(operation), axis: stored_axis };
+            let by_length = length.as_ref().map(|length| shown_expr(length, ValueKind::Length));
+            d.kind = Kind::Revolve {
+                angle: shown_expr(angle, ValueKind::Angle),
+                length: by_length.unwrap_or_else(|| length_default(s, "10")),
+                operation: op_index(operation),
+                axis: stored_axis,
+            };
+            if length.is_some() {
+                set_object_accepting(&mut d.inputs, &mut d.active, REVOLVE_LENGTH_POINT, REVOLVE_LENGTH_POINTS, true);
+                if let Some(input) = d.inputs.iter_mut().find(|i| i.label == REVOLVE_LENGTH_POINT) {
+                    input.items = length_at.as_ref().and_then(|at| reference_pick(s, at)).into_iter().collect();
+                }
+            }
             d.extra.insert("convention".into(), json!(convention));
             d.extra.insert("join_profile_arcs".into(), json!(join_profile_arcs));
             d.extra.insert("join_profile_curves".into(), json!(join_profile_curves));

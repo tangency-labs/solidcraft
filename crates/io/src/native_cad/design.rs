@@ -934,6 +934,8 @@ impl Builder {
             join_profile_curves: false,
             to: None,
             to_ref: None,
+            length: None,
+            length_at: None,
         };
         let id = self.add(kind, name)?;
         self.named(id, made);

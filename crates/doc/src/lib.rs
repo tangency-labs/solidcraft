@@ -376,6 +376,7 @@ pub use eval::reconcile_component_patterns;
 pub use eval::refined_symmetric_uses_half_walls;
 pub use eval::resent_edge_path_names;
 pub use eval::resolve_sketch_pattern_rows;
+pub use eval::revolve_angle_of_length;
 pub use eval::revolve_axis_profiles;
 pub use eval::revolve_extent;
 pub use eval::revolve_extent_for_handle;

@@ -468,6 +468,56 @@ fn revolve_to(h: &mut Harness, hit: crate::viewport::Hit) -> (Option<solidcraft_
     (picked, to)
 }
 
+/// Type: Length (#8785): the point picked moves the typed length along its arc. The handle drags
+/// that length, and Edit Feature shows both again.
+#[test]
+fn length_turns_a_picked_point_along_its_arc_and_edit_shows_it_again() {
+    let mut h = fixture(Harness::new(), json!({}));
+    let sketch = h.app.session.doc.find_feature("Profile").unwrap().id;
+    // The rectangle's corner at x = 10, y = 0.
+    let id = {
+        let state = h.app.session.world_state().unwrap();
+        let solved = state.sketch(sketch).unwrap();
+        solved.sketch.points.iter().find(|p| (p.pos.x - 10.0).abs() < 1e-9 && p.pos.y.abs() < 1e-9).unwrap().id.clone()
+    };
+    let point = solidcraft_engine::Sel::ExternalSketchPoint { sketch, id: id.clone() };
+    open(&mut h);
+    h.step(&json!({"click":{"handle":"dialog:Type"}})).unwrap();
+    h.step(&json!({"click":{"handle":"dialog:Type:Length"}})).unwrap();
+    let label = crate::dialogs::REVOLVE_LENGTH_POINT;
+    let no_point = crate::dialogs::apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap_err();
+    assert_eq!(no_point, solidcraft_ui_text::tr("ui.revolve_length_point_needed"));
+    let mut d = h.app.dialog.take().unwrap();
+    assert_eq!(d.inputs[d.active].label, label, "the point is picked next");
+    let hit = crate::viewport::Hit::SketchPoint { sketch, id: id.clone(), at: cad_values::Vec2::new(10.0, 0.0) };
+    let sel = d.candidate(&h.app.session, &hit).expect("a sketch point is taken");
+    assert_eq!(sel, point);
+    d.pick(&h.app.session, sel);
+    let crate::dialogs::Kind::Revolve { length, .. } = &mut d.kind else { panic!("revolve") };
+    // A quarter of the circle of radius 10 mm.
+    *length = "5 mm * PI".into();
+    let commands = crate::dialogs::apply_commands(&h.app, &d).unwrap();
+    let params = &commands[0].1["params"];
+    assert_eq!(params["length_at"], json!({"sketch": sketch, "point": id}));
+    assert!(params.get("angle").is_none(), "{params}");
+    h.app.dialog = Some(d);
+    h.frames(4);
+    handle_at(&mut h, "revolve", at_angle(90.0));
+    h.step(&json!({"widget":"OK"})).unwrap();
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog.as_ref().map(|d| &d.error));
+    assert!((volume(&h) - expected_volume(90.0)).abs() < 1e-6, "{}", volume(&h));
+
+    open(&mut h);
+    let d = h.app.dialog.as_ref().unwrap();
+    assert_eq!(d.inputs.iter().find(|i| i.label == label).and_then(|i| i.items.first()), Some(&point));
+    h.step(&json!({"drag":[{"handle":"revolve"},{"world":at_angle(60.0)}]})).unwrap();
+    h.step(&json!({"widget":"OK"})).unwrap();
+    // The length is written to the hundredth of a millimetre, a turn of 0.03 degrees.
+    assert!((volume(&h) - expected_volume(60.0)).abs() < expected_volume(0.1), "{}", volume(&h));
+    let FeatureKind::Revolve { length: Some(length), .. } = &h.app.session.doc.find_feature("Turn").unwrap().kind else { panic!("by length") };
+    assert!(length.starts_with("10.47"), "{length}");
+}
+
 /// To Object takes a plane through the axis (#8527): YZ holds Y, and the profile on XY meets its
 /// half a quarter turn round, either way. Edit Feature shows the plane again.
 #[test]

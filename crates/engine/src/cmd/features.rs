@@ -3593,6 +3593,34 @@ pub(super) fn revolve_direction_symmetric(p: &Value, cmd: &str) -> Result<bool> 
     }
 }
 
+/// A revolve's `length` and the point `length_at` it is measured at (#8785): both or neither. They
+/// take the place of every other extent, so none of those may be given with them.
+fn revolve_length(s: &Session, p: &Value, cmd: &str) -> Result<(Option<Expr>, Option<ObjectRef>)> {
+    let given = |key: &str| p.get(key).is_some_and(|v| !v.is_null());
+    let Some(length) = optional_expr(p, "length", cmd)? else {
+        if given("length_at") {
+            return Err(bad(cmd, "`length_at` needs `length`, how far that point moves along its arc"));
+        }
+        return Ok((None, None));
+    };
+    check_expr(s, &length, Kind::Length, cmd, "length")?;
+    if let Some(other) = ["angle", "angle2", "to"].into_iter().find(|key| given(key)) {
+        return Err(bad(cmd, format!("`length` takes the place of `{other}`: give one of them")));
+    }
+    let wrong = || {
+        bad(
+            cmd,
+            "`length` needs `length_at`, the point it is measured at: a sketch point ({sketch, point}) or a construction point ({construct_point: name})",
+        )
+    };
+    let at = p.get("length_at").filter(|v| v.is_object()).ok_or_else(wrong)?;
+    let at = super::construct::geo(s, Some(at), cmd, "length_at")?;
+    if !matches!(at, GeoRef::SketchPoint { .. } | GeoRef::ConstructPoint { .. }) {
+        return Err(wrong());
+    }
+    Ok((Some(length), Some(ObjectRef(at))))
+}
+
 /// The revolve `p` asks for, in the active component.
 fn revolve_body(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "solid.revolve";
@@ -3647,6 +3675,7 @@ fn revolve_body(s: &mut Session, p: &Value) -> Result<Value> {
             (to, to_ref) => (to, to_ref, None),
         },
     };
+    let (length, length_at) = revolve_length(s, p, cmd)?;
     let symmetric = revolve_direction_symmetric(p, cmd)? || bool_(p, "symmetric").unwrap_or(false);
     let convention = match p.get("convention") {
         None => solidcraft_doc::RevolveConvention::SketchNormal,
@@ -3702,6 +3731,8 @@ fn revolve_body(s: &mut Session, p: &Value) -> Result<Value> {
         join_profile_curves,
         to,
         to_ref,
+        length,
+        length_at,
     };
     let Some(face_plane) = face_plane else { return add_feature(s, &p, kind) };
     let mut kind = kind;

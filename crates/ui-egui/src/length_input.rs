@@ -277,6 +277,7 @@ pub(crate) fn fields<'a>(doc: &Document, kind: &'a mut crate::dialogs::Kind) -> 
             lengths
         }
         D::Shell { thickness } => vec![thickness],
+        D::Revolve { length, .. } => vec![length],
         D::Dogbone(k) => {
             // A gap not typed stands for the command's default and stays so.
             let mut lengths = vec![&mut k.diameter];

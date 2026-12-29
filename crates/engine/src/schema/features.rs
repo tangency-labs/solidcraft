@@ -341,6 +341,16 @@ pub struct RevolveParams {
     /// when both are given.
     #[serde(default)]
     pub angle2: Option<AngleExpr>,
+    /// How far the point `length_at` moves along its arc about the axis, up to its whole circle:
+    /// the turn follows from it, also when the sketch changes. Below 0 turns the other way. Takes
+    /// the place of `angle`, `angle2` and `to`; with `direction: symmetric`, the whole length.
+    #[serde(default)]
+    pub length: Option<LengthExpr>,
+    /// With `length`: the point it is measured at, a sketch point (`{sketch, point}`) or a
+    /// construction point (`{construct_point: name}`), away from the axis.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "GeoRefParam")]
+    pub length_at: Option<GeoRefParam>,
     /// `symmetric` splits the angle evenly either side of the profile, whichever way the axis
     /// points. `positive` turns one way, the same as leaving it out. The command refuses every
     /// other value, `null` aside, whatever the parameter check.

@@ -1670,7 +1670,7 @@ pub enum FeatureKind {
         #[walk(profiles_of = sketch)]
         profiles: ProfileSel,
         axis: AxisRef,
-        #[walk(angle = "Angle")]
+        #[walk(angle = "Angle", when = length.is_none())]
         angle: Expr,
         #[serde(default)]
         operation: Operation,
@@ -1708,6 +1708,14 @@ pub enum FeatureKind {
         /// on it), ends the solid in that plane: each point of the profile turns until it meets it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         to_ref: Option<ObjectRef>,
+        /// How far the point `length_at` moves along its arc about the axis (#8785), in place of
+        /// `angle`: below 0 turns the other way. The angle follows from it on every evaluation.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[walk(length = "Length")]
+        length: Option<Expr>,
+        /// The point `length` is measured at.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        length_at: Option<ObjectRef>,
     },
     Fillet {
         /// Full round takes a side, the end to round and the opposite side, in order.

@@ -9950,7 +9950,7 @@ impl Feature {
                             }
                             read.sketches.push(s.0);
                         }
-                        FeatureKind::Revolve { sketch: s, axis, to: None, .. }
+                        FeatureKind::Revolve { sketch: s, axis, to: None, length_at: None, .. }
                             if src.component == self.component && by_name(src) && doc.feature(s.0).is_some_and(|x| x.component == self.component) =>
                         {
                             revolve_axis_reads(axis, &mut read)?;
@@ -10154,8 +10154,14 @@ impl Feature {
             }
             // About an edge or round face of the model: that geometry is read too.
             FeatureKind::Revolve { axis: crate::AxisRef::Model { .. }, .. } => None,
-            FeatureKind::Revolve { sketch: s, axis, to: None, .. } => {
+            FeatureKind::Revolve { sketch: s, axis, to: None, length_at, .. } => {
                 let mut read = Reads { bodies: operated(self, feature_op(self))?, ..sketch(s)? };
+                // A length is measured at a point of a sketch, which is read too.
+                match length_at.as_ref().map(|at| &at.0) {
+                    None => {}
+                    Some(crate::construct::GeoRef::SketchPoint { sketch, .. }) => read.sketches.push(*sketch),
+                    Some(_) => return None,
+                }
                 revolve_axis_reads(axis, &mut read)?;
                 read.sketches.sort_unstable();
                 read.sketches.dedup();
@@ -11409,7 +11415,9 @@ fn reads_none_of(f: &Feature, st: &ModelState, moved: &[(u64, Vec<ModelBody>)], 
         FeatureKind::Extrude { extent, .. } if extent.to.is_some() || extent.from.is_some() || extent.to2.is_some() || extent.to_next => {
             return false;
         }
-        FeatureKind::Revolve { to: Some(_), .. } | FeatureKind::Revolve { axis: AxisRef::Model { .. }, .. } => return false,
+        FeatureKind::Revolve { to: Some(_), .. }
+        | FeatureKind::Revolve { length_at: Some(_), .. }
+        | FeatureKind::Revolve { axis: AxisRef::Model { .. }, .. } => return false,
         FeatureKind::Form { definition, .. } if definition.profile.is_some() || definition.matching.is_some() || definition.pipe.is_some() => {
             return false;
         }
@@ -26083,6 +26091,35 @@ fn revolve_to_at(
     crate::construct::object_at(&crate::construct::Ctx { doc, vals, st: tst, depth: 0, component }, r)
 }
 
+/// The turn about `(origin, axis)` that moves the point `at` by `length` along its arc (#8785).
+fn revolve_length_angle(ctx: &crate::construct::Ctx, (origin, axis): (Vec3, Vec3), length: f64, at: &crate::ObjectRef) -> Result<f64> {
+    let crate::construct::ObjectAt::Point(point) = crate::construct::object_at(ctx, at)? else {
+        return Err(DocError::Invalid("revolve by length: the length is measured at a point; pick a sketch point".into()));
+    };
+    revolve_angle_of_length(ctx.doc, (origin, axis), length, point)
+}
+
+/// The angle about `(origin, axis)` that moves `point` by `length` along its arc: below 0 for a
+/// length below 0.
+///
+/// # Errors
+///
+/// A point on the axis, which moves along no arc, and a length past the whole circle.
+pub fn revolve_angle_of_length(doc: &Document, (origin, axis): (Vec3, Vec3), length: f64, point: Vec3) -> Result<f64> {
+    let radius = cad_geom::vec_geom::line_point_distance(origin, axis, point);
+    if !(radius > 1e-9 && radius.is_finite()) {
+        return Err(DocError::Invalid(
+            "revolve by length: the point lies on the axis, so it moves along no arc; pick a point away from the axis".into(),
+        ));
+    }
+    let angle = length / radius;
+    if angle.abs() > std::f64::consts::TAU + 1e-9 {
+        let (_, circle) = doc.design_length(std::f64::consts::TAU * radius);
+        return Err(DocError::Invalid(format!("revolve by length: the point's whole circle is {circle} long; give a length up to that")));
+    }
+    Ok(angle)
+}
+
 /// Whether a revolve about `(origin, axis)` To `target` ends where the plane meets it turning
 /// ([`revolve_extent_to_plane`]): the plane holds the axis. A plane that does not is met by
 /// [`revolve_to_plane`] instead. An axis with no direction stays with the former, which says so.
@@ -27995,15 +28032,22 @@ fn feature_tools_with_constructor(
             join_profile_curves,
             to,
             to_ref,
+            length,
+            length_at,
             ..
         } => {
             let (ss, regions, o, d) = revolve_profile(doc, vals, st, f, *sketch, profiles, axis)?;
             // To Object, on a point or a reference, is in this feature's component frame: the
             // model as seen from there.
             let to_object = to.is_some() || to_ref.is_some();
-            let tst = if to_object { state_in_frame(doc, st, f.component)? } else { std::borrow::Cow::Borrowed(st) };
+            let tst = if to_object || length.is_some() { state_in_frame(doc, st, f.component)? } else { std::borrow::Cow::Borrowed(st) };
             let angles = if to_object {
                 (0.0, None)
+            } else if let Some(length) = length {
+                let at = length_at.as_ref().ok_or_else(|| DocError::Invalid("revolve by length: pick the point the length is measured at".into()))?;
+                let axis = (ss.plane.to_world(o), ss.plane.dir_to_world(d));
+                let ctx = crate::construct::Ctx { doc, vals, st: &tst, depth: 0, component: f.component };
+                (revolve_length_angle(&ctx, axis, val(vals, length, Kind::Length)?, at)?, None)
             } else {
                 (val(vals, angle, Kind::Angle)?, angle2.as_ref().map(|a| val(vals, a, Kind::Angle)).transpose()?)
             };

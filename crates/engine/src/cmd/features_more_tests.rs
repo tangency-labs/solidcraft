@@ -417,6 +417,100 @@ fn a_fixed_face_revolve_from_the_top_level_cuts_the_picked_faces_body() {
     assert!((body_volume(&s, "Base") - 2000.0).abs() < 1e-6);
 }
 
+/// A revolve by `length` turns until the point `length_at` has moved that far along its arc about
+/// the axis (#8785): 10 mm at a radius of 20 mm is a turn of half a radian. The turn follows the
+/// point when its sketch changes, below 0 it goes the other way, and `symmetric` splits the length.
+#[test]
+fn a_revolve_by_length_turns_its_point_that_far_along_its_arc() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Profile"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [10, 0], "p1": [20, 10]}));
+    run(&mut s, "sketch.point", json!({"point": [20, 15], "id": "gauge", "connect": false}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["origin", "gauge"], "type": "horizontal", "value": "reach = 20 mm"}));
+    run(&mut s, "sketch.finish", json!({}));
+    let at = json!({"sketch": "Profile", "point": "gauge"});
+    // The ring's section is 10 mm x 10 mm between the radii 10 and 20 mm.
+    let turned = |radians: f64| 0.5 * (400.0 - 100.0) * 10.0 * radians;
+    let base = json!({"sketch": "Profile", "profiles": 0, "axis": "y", "length_at": at, "operation": "new", "name": "Turn", "body_name": "Arc"});
+    let with = |more: Value| {
+        let mut p = base.clone();
+        p.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        p
+    };
+    for (more, z) in [
+        (json!({"length": "10 mm"}), (0.0, 20.0 * 0.5f64.sin())),
+        (json!({"length": "-10 mm"}), (-20.0 * 0.5f64.sin(), 0.0)),
+        (json!({"length": "10 mm", "direction": "symmetric"}), (-20.0 * 0.25f64.sin(), 20.0 * 0.25f64.sin())),
+    ] {
+        let mut t = s.scratch();
+        run(&mut t, "solid.revolve", with(more.clone()));
+        assert!((body_volume(&t, "Arc") - turned(0.5)).abs() < 1e-6, "{more}: {}", body_volume(&t, "Arc"));
+        let state = t.world_state().unwrap();
+        let bounds = state.body("Arc").unwrap().mesh().bounds();
+        // Which way a positive turn goes is the same as for `angle`.
+        let (low, high) = if more.get("direction").is_none() {
+            let mut by_angle = s.scratch();
+            let turn = if more["length"] == "10 mm" { "0.5 rad" } else { "-0.5 rad" };
+            run(
+                &mut by_angle,
+                "solid.revolve",
+                json!({"sketch": "Profile", "profiles": 0, "axis": "y", "angle": turn, "operation": "new", "body_name": "Arc"}),
+            );
+            let state = by_angle.world_state().unwrap();
+            let bounds = state.body("Arc").unwrap().mesh().bounds();
+            (bounds.min.z, bounds.max.z)
+        } else {
+            z
+        };
+        assert!((bounds.min.z - low).abs() < 1e-6 && (bounds.max.z - high).abs() < 1e-6, "{more}: {bounds:?}, not {low} to {high}");
+        assert!((bounds.max.z - bounds.min.z - (z.1 - z.0)).abs() < 1e-6, "{more}: {bounds:?}");
+    }
+
+    // The angle follows the point: at a radius of 40 mm the same length is half the turn.
+    run(&mut s, "solid.revolve", with(json!({"length": "10 mm"})));
+    run(&mut s, "parameters.change", json!({"name": "reach", "expression": "40 mm"}));
+    assert!((body_volume(&s, "Arc") - turned(0.25)).abs() < 1e-6, "{}", body_volume(&s, "Arc"));
+    // Saved and opened again it is the same revolve.
+    let kind = |s: &Session| serde_json::to_value(&s.doc.find_feature("Turn").unwrap().kind).unwrap();
+    assert_eq!(kind(&s)["length_at"]["point"], "gauge", "{}", kind(&s));
+    let again: solidcraft_doc::FeatureKind = serde_json::from_value(kind(&s)).unwrap();
+    assert_eq!(serde_json::to_value(&again).unwrap(), kind(&s));
+    // Edited to an angle, the length is gone.
+    let edit = json!({"sketch": "Profile", "profiles": 0, "axis": "y", "angle": "1 rad", "operation": "new"});
+    run(&mut s, "timeline.redefine", json!({"feature": "Turn", "command": "solid.revolve", "params": edit}));
+    assert!((body_volume(&s, "Arc") - turned(1.0)).abs() < 1e-6, "{}", body_volume(&s, "Arc"));
+    assert!(kind(&s).get("length").is_none() && kind(&s).get("length_at").is_none(), "{}", kind(&s));
+}
+
+/// What a revolve by `length` can't do is refused and says why (#8785): no point, a point on the
+/// axis, a length past the point's whole circle, and another extent beside it.
+#[test]
+fn a_revolve_by_length_refuses_what_gives_no_arc() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Profile"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [10, 0], "p1": [20, 10]}));
+    run(&mut s, "sketch.point", json!({"point": [20, 15], "id": "gauge", "connect": false}));
+    run(&mut s, "sketch.point", json!({"point": [0, 15], "id": "still", "connect": false}));
+    run(&mut s, "sketch.finish", json!({}));
+    let gauge = json!({"sketch": "Profile", "point": "gauge"});
+    for (more, says) in [
+        (json!({"length": "10 mm"}), "length_at"),
+        (json!({"length_at": gauge}), "needs `length`"),
+        (json!({"length": "10 mm", "length_at": {"sketch": "Profile", "point": "still"}}), "lies on the axis"),
+        (json!({"length": "126 mm", "length_at": gauge}), "whole circle"),
+        (json!({"length": "10 mm", "length_at": gauge, "angle": "90 deg"}), "takes the place of `angle`"),
+        (json!({"length": "10 mm", "length_at": gauge, "to": [0, 5, 15]}), "takes the place of `to`"),
+        (json!({"length": "10 mm", "length_at": {"face": [15, 5, 0]}}), "length_at"),
+    ] {
+        let mut p = json!({"sketch": "Profile", "profiles": 0, "axis": "y", "operation": "new"});
+        p.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        let features = s.doc.features.len();
+        let refused = s.execute("solid.revolve", &p).unwrap_err().to_string();
+        assert!(refused.contains(says), "{more}: {refused}");
+        assert_eq!(s.doc.features.len(), features, "{more}");
+    }
+}
+
 /// A revolve's `direction` is `symmetric` or `positive`, in any case, or nothing (#33324). With
 /// the parameter check off, any other text or a number is refused by name and adds no feature.
 /// `symmetric` splits the angle; `positive`, `null` and no `direction` turn one way.
