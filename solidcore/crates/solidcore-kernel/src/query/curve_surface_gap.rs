@@ -8430,7 +8430,7 @@ fn affine_curve_endpoints(
 /// The size of the numbers' own rounding in a [`GapEnclosure`]: a gap is a difference of
 /// points, so what its enclosure leaves open is some units in the last place of their largest
 /// coordinate.
-const GAP_ROUNDING: f64 = 64.0 * f64::EPSILON;
+pub(crate) const GAP_ROUNDING: f64 = 64.0 * f64::EPSILON;
 
 /// A gap `sup |C(t) - S(W(t))|` known from its closed form, up to the rounding of the numbers
 /// it is worked out from ([`GAP_ROUNDING`]): at most `most`, and no bound
