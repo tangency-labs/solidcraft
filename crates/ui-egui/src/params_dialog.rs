@@ -16,6 +16,7 @@
 //! names come from `parameters.complete`, cached per document revision by [`publish`].
 
 use crate::ui_kit::BackingTooltipExt as _;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use serde_json::{Value, json};
@@ -26,6 +27,7 @@ use crate::ui_kit;
 
 #[path = "params_named.rs"]
 mod redesign;
+pub(crate) use redesign::auto_name;
 
 /// What Import reads. The picker must list them: on macOS, files of a type no filter names
 /// can't be picked (#3216).
@@ -210,13 +212,12 @@ fn rows(app: &mut SolveApp) -> Vec<Row> {
     read_rows(app, false).0
 }
 
-fn read_rows(app: &mut SolveApp, include_groups: bool) -> (Vec<Row>, Vec<solidcraft_engine::doc::UserParameterGroup>) {
-    let mut list = app.session.execute("parameters.list", &json!({"include_user_groups": include_groups})).unwrap_or_default();
-    let groups = list.get_mut("user_groups").and_then(|value| serde_json::from_value(value.take()).ok()).unwrap_or_default();
-    // Sketch dimension parameters: the sketch that owns each.
-    let mut owner: std::collections::BTreeMap<String, String> = Default::default();
-    let mut measures = std::collections::BTreeMap::new();
-    for f in &app.session.doc.features {
+/// By parameter name: the sketch that owns each sketch dimension parameter, and what each dimension
+/// with a parameter measures.
+fn sketch_origins(doc: &solidcraft_engine::doc::Document) -> (BTreeMap<String, String>, BTreeMap<String, String>) {
+    let mut owner = BTreeMap::new();
+    let mut measures = BTreeMap::new();
+    for f in &doc.features {
         if let solidcraft_engine::doc::FeatureKind::Sketch { sketch, .. } = &f.kind {
             for c in &sketch.constraints {
                 if let Some(p) = &c.param {
@@ -231,6 +232,39 @@ fn read_rows(app: &mut SolveApp, include_groups: bool) -> (Vec<Row>, Vec<solidcr
             }
         }
     }
+    (owner, measures)
+}
+
+/// Where each parameter a feature or a sketch dimension made comes from, by parameter name: the
+/// feature or sketch, and the input or measure as the Parameters window shows it. A user parameter
+/// has none.
+pub(crate) fn parameter_origins(doc: &solidcraft_engine::doc::Document) -> BTreeMap<String, (String, String)> {
+    let (owner, mut measures) = sketch_origins(doc);
+    let mut origins: BTreeMap<String, (String, String)> = owner
+        .into_iter()
+        .map(|(name, sketch)| {
+            let measure = measures.remove(&name).unwrap_or_default();
+            (name, (sketch, measure))
+        })
+        .collect();
+    for f in &doc.features {
+        if let solidcraft_engine::doc::FeatureKind::Sketch { sketch, .. } = &f.kind {
+            // A dimension on a 3D curve is described only as a dimension.
+            for name in sketch.wire_constraints.iter().filter_map(|c| c.param.as_ref()) {
+                origins.insert(name.clone(), (f.name.clone(), tr!("parameters.redesign.dimension").to_owned()));
+            }
+        }
+        for (name, (input, ..)) in f.param_names.iter().zip(f.kind.inputs()).filter(|(name, _)| !name.is_empty()) {
+            origins.insert(name.clone(), (f.name.clone(), solidcraft_ui_text::tr_label(input).to_owned()));
+        }
+    }
+    origins
+}
+
+fn read_rows(app: &mut SolveApp, include_groups: bool) -> (Vec<Row>, Vec<solidcraft_engine::doc::UserParameterGroup>) {
+    let mut list = app.session.execute("parameters.list", &json!({"include_user_groups": include_groups})).unwrap_or_default();
+    let groups = list.get_mut("user_groups").and_then(|value| serde_json::from_value(value.take()).ok()).unwrap_or_default();
+    let (owner, mut measures) = sketch_origins(&app.session.doc);
     // The component each sketch or feature belongs to, as the design records it.
     let doc = &app.session.doc;
     let mut component_of: std::collections::HashMap<&str, u64> = Default::default();
@@ -2273,6 +2307,10 @@ pub(crate) fn unit_token(_ctx: &egui::Context, word: &str) -> bool {
 /// Returns true when either changed the text; callers must not submit that frame.
 pub fn complete(ui: &mut egui::Ui, resp: &egui::Response, text: &mut String) -> bool {
     let changed = crate::expression_complete::complete(ui, resp, text) || crate::value_step::step(ui, resp, text);
+    // The arrows are drawn and answer every frame, also one where the keys or the completion
+    // list changed the text, so a click right after another step is not lost (#6477).
+    let clicked = crate::value_step::arrows(ui, resp, text);
+    let changed = changed || clicked;
     ui_kit::note_numeric_edit(ui, resp, Some(text), resp.changed(), changed);
     changed
 }
@@ -2302,6 +2340,10 @@ impl ui_kit::Expressions for DocExpressions {
 
     fn complete(&self, ui: &mut egui::Ui, response: &egui::Response, text: &mut String) -> bool {
         complete(ui, response, text)
+    }
+
+    fn step_column(&self, ctx: &egui::Context) -> f32 {
+        if crate::value_step::enabled(ctx) { crate::value_step::column_width() } else { 0.0 }
     }
 
     fn numeric_step_delta(&self, ui: &egui::Ui, id: egui::Id, hovered: bool) -> f64 {
@@ -2829,6 +2871,37 @@ mod tests {
         h.frames(3);
         assert!(crate::scenario::handle_at("param:width").is_some());
         assert!(crate::scenario::handle_at("param:d1").is_none());
+    }
+
+    /// #42085: the line a rename leaves under the table, with its Undo button, fits the window:
+    /// the window keeps its width, Undo shows its whole label and OK stays on a 1280x720 screen.
+    /// On a larger screen the line stays one row high instead of taking the height left below.
+    #[test]
+    fn a_rename_keeps_the_window_width_and_ok_on_a_small_screen() {
+        for (width, height) in [(1280.0_f32, 720.0_f32), (1920.0, 1080.0)] {
+            let mut h = crate::scenario::Harness::new();
+            h.app.home.open = false;
+            h.call("ui.resize", json!({"width": width, "height": height}));
+            h.app.run("parameters.add", json!({"name": "Depth", "expression": "10 mm"})).unwrap();
+            h.app.start("parameters.change");
+            h.frames(30);
+            let bounds = || crate::scenario::rect_of("dialog:header").unwrap().union(crate::scenario::rect_of("dialog:footer").unwrap());
+            let before = bounds();
+            h.run(&json!([{"click":{"handle":"param:name:Depth"},"double":true}, {"key":"A","cmd":true}, {"text":"y"}, {"key":"Enter"}])).unwrap();
+            h.frames(6);
+            assert!(h.app.session.doc.param("y").is_some(), "the rename ran at {width}x{height}");
+            let after = bounds();
+            assert!((after.width() - before.width()).abs() < 1.0, "the window keeps its width at {width}x{height}: {before:?} -> {after:?}");
+            assert!(after.right() <= width, "the window stays on screen: {after:?}");
+            let ok = crate::scenario::rect_of("dialog:ok").unwrap();
+            assert!(ok.right() <= width, "OK stays on screen: {ok:?}");
+            let undo = crate::scenario::rect_of("params:named_toast:undo").unwrap();
+            assert!(undo.right() <= after.right(), "Undo stays inside the window: {undo:?} in {after:?}");
+            let label = h.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.job.text == "Undo" && !t.galley.elided));
+            assert!(label, "Undo shows its whole label at {width}x{height}");
+            let key = crate::scenario::rect_of("params:key:toggle").unwrap();
+            assert!(key.top() - undo.bottom() < 24.0, "the line is one row high at {width}x{height}: {undo:?}, {key:?}");
+        }
     }
 
     #[test]
@@ -6092,5 +6165,32 @@ mod tests {
         assert_eq!(d.applying.get("c.note").map(String::as_str), Some("'Val ' + number(c.n, 0)"), "built applying draft must rewrite");
         assert_eq!(d.applying.get("span").map(String::as_str), Some("c.n * 3"), "numeric applying draft must rewrite");
         h.app.params = Some(d);
+    }
+
+    /// An expression typed and not yet applied names its parameter only. A program that opens another
+    /// design in the tab closes the window, so the text cannot go into that design's parameter.
+    #[test]
+    fn a_held_expression_does_not_reach_a_design_opened_in_the_tab() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.preferences.parameters_apply_live = false;
+        h.app.run("parameters.add", json!({"name": "width", "expression": "99 mm"})).unwrap();
+        let other = h.dir.join("other.sc").to_string_lossy().into_owned();
+        h.app.run("file.save_as", json!({"path": other})).unwrap();
+        h.app.run("file.new", json!({})).unwrap();
+        h.app.run("parameters.add", json!({"name": "width", "expression": "10 mm"})).unwrap();
+        h.app.start("parameters.change");
+        h.frames(3);
+        h.app.params.as_mut().unwrap().editing.insert("width".into(), "50 mm".into());
+        h.frames(1);
+        assert_eq!(h.call("engine.execute", json!({"command": "doc.open", "params": {"path": other}}))["ok"], true);
+        h.frames(3);
+        // Press Apply, as the person would if the window had stayed.
+        let _ = h.step(&json!({"widget": "Apply"}));
+        h.frames(3);
+        h.settle();
+        let listed = h.app.run("parameters.list", json!({})).unwrap();
+        assert_eq!(listed["parameters"][0]["expression"], "99 mm", "the text typed for the design before");
+        assert!(h.app.params.is_none(), "the window went with its design");
     }
 }

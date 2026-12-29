@@ -1,13 +1,20 @@
 //! Edit Feature on a Patch keeps the loops it was made on: the edge of a hole bounds both the plate and the plug
 //! that fits it, and a sketch can hold profiles the patch left alone.
 use crate::scenario::Harness;
+use crate::selection::SelectionExt as _;
 use serde_json::{Value, json};
 use solidcraft_engine::Sel;
 use solidcraft_engine::doc::FeatureKind;
 
-/// Every feature's definition, and each body's name and area.
+/// Every feature's definition, and each body's name and area. The curves a patch saves of its loops are left out:
+/// a design saved by 0.69.0 has none until the patch is confirmed.
 fn shape(h: &mut Harness) -> (Vec<FeatureKind>, Vec<(Value, Value)>) {
-    let kinds = h.app.session.doc.features.iter().map(|f| f.kind.clone()).collect();
+    let mut kinds: Vec<FeatureKind> = h.app.session.doc.features.iter().map(|f| f.kind.clone()).collect();
+    for kind in &mut kinds {
+        if let FeatureKind::Patch { loops_3d, .. } = kind {
+            loops_3d.clear();
+        }
+    }
     let bodies = h.app.run("inspect.measure", json!({})).unwrap()["bodies"].clone();
     (kinds, bodies.as_array().unwrap().iter().map(|b| (b["name"].clone(), b["area_mm2"].clone())).collect())
 }
@@ -120,14 +127,104 @@ fn a_patch_whose_loop_was_deleted_asks_for_its_boundary() {
     h.app.run("sketch.edit", json!({"sketch": "S"})).unwrap();
     h.app.run("sketch.delete", json!({"entities": made["created"]["wires"]})).unwrap();
     h.app.run("sketch.finish", json!({})).unwrap();
+    let before: Vec<FeatureKind> = h.app.session.doc.features.iter().map(|f| f.kind.clone()).collect();
+    edit(&mut h, "P");
+    h.step(&json!({"widget":"Cancel"})).unwrap();
+    assert!(h.app.dialog.is_none());
+    let after: Vec<FeatureKind> = h.app.session.doc.features.iter().map(|f| f.kind.clone()).collect();
+    assert_eq!(after, before, "Cancel leaves the patch as it was, with the loop it asks for");
     edit(&mut h, "P");
     assert_eq!(*picks(&mut h), std::slice::from_ref(&profile));
     let refused = crate::dialogs::apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap_err();
-    assert!(refused.contains("no longer in its sketch"), "{refused}");
+    assert!(refused.contains("no longer in sketch `S`: clear Boundary"), "{refused}");
     // Picked again, the profile alone is what is wanted.
     picks(&mut h).clear();
     h.frames(2);
     picks(&mut h).push(profile);
     h.frames(2);
     assert_eq!(boundary(&h), (json!([0]), Value::Null));
+}
+
+/// A patch on a flat profile and a 3D loop: with a curve of another sketch picked too it can't be made, and says so
+/// rather than leaving the loop out.
+#[test]
+fn a_curve_of_another_sketch_does_not_drop_the_loops_of_a_patch() {
+    let mut h = Harness::new();
+    let triangle = |h: &mut Harness, x: i32| {
+        h.app.run("sketch.line3d", json!({"points": [[x, 0, 0], [x + 10, 0, 0], [x + 10, 0, 10], [x, 0, 0]]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+    };
+    h.app.run("sketch.create3d", json!({"name": "S"})).unwrap();
+    h.app.run("sketch.circle.center", json!({"center": [0, 0], "radius": 5})).unwrap();
+    triangle(&mut h, 20);
+    h.app.run("sketch.create3d", json!({"name": "Other"})).unwrap();
+    triangle(&mut h, 40);
+    h.app.run("surface.patch", json!({"sketch": "Other", "profiles_3d": [0], "name": "O"})).unwrap();
+    h.app.run("surface.patch", json!({"sketch": "S", "profiles": [0], "profiles_3d": [0], "name": "P"})).unwrap();
+    edit(&mut h, "O");
+    let other = picks(&mut h)[0].clone();
+    h.app.dialog = None;
+    edit(&mut h, "P");
+    let own = picks(&mut h).clone();
+    let refused = |h: &Harness| crate::dialogs::apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap_err();
+    picks(&mut h).push(other.clone());
+    assert_eq!(refused(&h), "the curves must be in one sketch");
+    *picks(&mut h) = vec![own[0].clone(), other];
+    assert_eq!(refused(&h), "the profiles and the 3D curves must be in one sketch");
+    *picks(&mut h) = own;
+    assert_eq!((sent(&h)["profiles"].clone(), sent(&h)["profiles_3d"].clone()), (json!([0]), json!([0])));
+}
+
+/// Three sides of a pyramid patched as front, back, right: the right side shares a line with each of the others, and
+/// an OK with nothing changed keeps the order.
+#[test]
+fn an_unchanged_edit_keeps_the_order_of_loops_that_share_a_line() {
+    let mut h = Harness::new();
+    h.app.run("sketch.create3d", json!({"name": "S"})).unwrap();
+    let (base, top) = ([[-10, -10, 0], [10, -10, 0], [10, 10, 0], [-10, 10, 0]], [0, 0, 15]);
+    for k in 0..4 {
+        for to in [base[(k + 1) % 4], top] {
+            h.app.run("sketch.line3d", json!({"points": [base[k], to]})).unwrap();
+        }
+    }
+    h.app.run("sketch.finish", json!({})).unwrap();
+    let sketch = h.app.session.doc.find_feature("S").unwrap().id;
+    let sides: Vec<(usize, Vec<String>)> = {
+        let world = crate::open_meshing::session_world(&h.app.session);
+        let loops = world.sketch(sketch).unwrap().profiles_3d.iter().map(|p| p.outer_curves.clone()).enumerate();
+        loops.filter(|(_, curves)| curves.len() == 3).collect()
+    };
+    assert_eq!(sides.len(), 4, "{sides:?}");
+    let meets = |i: usize| sides[i].1.iter().any(|c| sides[0].1.contains(c));
+    let (back, right) = ((1..4).find(|&i| !meets(i)).unwrap(), (1..4).find(|&i| meets(i)).unwrap());
+    let order = json!([sides[0].0, sides[back].0, sides[right].0]);
+    h.app.run("surface.patch", json!({"sketch": "S", "profiles_3d": order, "name": "P"})).unwrap();
+    let before = shape(&mut h);
+    edit(&mut h, "P");
+    assert_eq!(sent(&h)["profiles_3d"], order);
+    ok(&mut h);
+    assert_eq!(shape(&mut h), before);
+}
+
+/// Edit Feature on a patch whose loop is listed elsewhere now, a loop before it deleted, opens with its own loop (#36913).
+#[test]
+fn editing_a_patch_after_another_loop_was_deleted_keeps_its_loop() {
+    let mut h = Harness::new();
+    h.app.run("sketch.create3d", json!({"name": "S"})).unwrap();
+    let mut square = |x: f64, a: f64| {
+        h.app.run("sketch.line3d", json!({"points": [[x, 0, 0], [x + a, 0, 0], [x + a, a, 0], [x, a, 0], [x, 0, 0]]})).unwrap()["created"]["wires"]
+            .clone()
+    };
+    let (first, own, _) = (square(0.0, 40.0), square(100.0, 10.0), square(200.0, 20.0));
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("surface.patch", json!({"sketch": "S", "profiles_3d": [1], "name": "P"})).unwrap();
+    h.app.run("sketch.edit", json!({"sketch": "S"})).unwrap();
+    h.app.run("sketch.delete", json!({"entities": first})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    edit(&mut h, "P");
+    assert_eq!(json!(picks(&mut h).curve_ids()), own);
+    assert_eq!(sent(&h)["profiles_3d"], json!([0]), "where its loop is listed now");
+    ok(&mut h);
+    let area = shape(&mut h).1[0].1.as_f64().unwrap();
+    assert!((area - 100.0).abs() < 1e-9, "{area}");
 }

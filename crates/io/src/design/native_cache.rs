@@ -4,14 +4,38 @@
 //! cache to the exact document, and to the source, platform and geometry kernel that computed it
 //! (docs/design-container.md).
 use super::*;
-use sha2::{Digest, Sha256};
 use solidcraft_doc::{ModelState, SavedModel};
+use solidcraft_format::container::sha256;
 
-const FORMAT: &str = "solidcraft-model-cache/10";
-// Only caches with drafted walls need a reader that understands them. A reader
-// that sees the old format could turn the difference into permanent base features.
-fn model_format(records: &Value) -> &'static str {
-    if records.get("rib_draft_records").and_then(Value::as_u64) == Some(1) { "solidcraft-model-cache/10+rib-draft" } else { FORMAT }
+/// The format of a cache whose payload is packed ([`repeats`]).
+const FORMAT: &str = "solidcraft-model-cache/12";
+/// The same with an inclined wall in it, which no reader that ignores its direction takes.
+const INCLINED_FORMAT: &str = "solidcraft-model-cache/13";
+/// The two before those (0.77.0 and earlier), still read: their payload is the bodies as they are,
+/// not packed. All else is the same.
+const UNPACKED_FORMAT: &str = "solidcraft-model-cache/10";
+const UNPACKED_INCLINED_FORMAT: &str = "solidcraft-model-cache/11";
+// Only caches with drafted or separate walls need a reader that understands them. A reader
+// that sees the old format could turn the difference into permanent base features. A design
+// with both names both, so a reader that knows only one of them evaluates it again.
+// So does one with distances that an older reader keeps but doesn't build by (`own_distances`
+// lists the kinds of features that have them, which `SavedModel::reads_own_distances` compares).
+fn model_format(records: &Value, packed: bool) -> String {
+    let has = |key: &str| records.get(key).and_then(Value::as_u64) == Some(1);
+    let version = match (packed, has("rib_growth_records")) {
+        (true, false) => FORMAT,
+        (true, true) => INCLINED_FORMAT,
+        (false, false) => UNPACKED_FORMAT,
+        (false, true) => UNPACKED_INCLINED_FORMAT,
+    };
+    let walls = match (has("rib_draft_records"), has("rib_new_body_records")) {
+        (true, true) => "+rib-draft+rib-new-body",
+        (true, false) => "+rib-draft",
+        (false, true) => "+rib-new-body",
+        (false, false) => "",
+    };
+    let distances = if records.get("own_distances").is_some() { "+own-distances" } else { "" };
+    format!("{version}{walls}{distances}")
 }
 
 const PRODUCER: &str = "solidcraft-truck-adapter/4";
@@ -31,6 +55,13 @@ pub(super) fn max_manifest() -> usize {
     MIN_MANIFEST.max(max_design() / 8)
 }
 
+/// The most text a kept model's records can take: a model with more is never kept, so a caller
+/// that keeps a copy only to open faster need not make one
+/// ([`solidcraft_doc::Model::final_sketches_fit`]).
+pub fn max_model_records() -> usize {
+    max_manifest()
+}
+
 /// The build that wrote a cache (recorded; earlier builds read only their own caches). A program
 /// that never set its commit (a test or an example, `crate::set_source_commit`) is a build of its
 /// own for each run, so it never takes the import caches of another build.
@@ -47,8 +78,8 @@ fn build() -> String {
 /// computes the same numbers, so only caches of that source are its results. An update that left
 /// that source as it was (only the interface or the commands changed) reads the caches of the
 /// build before it; one that changed it (a kernel fix, the codec) evaluates the design again.
-fn evaluation() -> String {
-    format!("{}/{}-{}", env!("SOLIDCRAFT_EVALUATION_SOURCE"), std::env::consts::ARCH, std::env::consts::OS)
+pub(super) fn evaluation() -> String {
+    format!("{}/{}-{}", crate::evaluation_source(), std::env::consts::ARCH, std::env::consts::OS)
 }
 
 pub(super) fn identity() -> Value {
@@ -140,8 +171,13 @@ impl std::io::Write for ByteCount {
 /// Exact Deflate-compressed byte length of `bytes` as [`PackageWriter`] stores `entry`.
 /// Checks cancellation in 1 MiB chunks so a cancelled save does not stall here.
 pub(super) fn deflated_len(bytes: &[u8], entry: &str) -> Result<usize> {
+    #[cfg(test)]
+    tries::PACKED.with(|n| n.set(n.get() + 1));
     use std::io::Write as _;
-    let level = u32::try_from(part_level(entry, bytes.len()).clamp(0, 9)).unwrap_or(1);
+    let level = deflate_level(entry, bytes.len());
+    if deflate::in_pieces(bytes.len()) {
+        return Ok(deflate::deflated(bytes, level)?.iter().fold(0, |n, piece| n.saturating_add(piece.len())));
+    }
     let mut encoder = flate2::write::DeflateEncoder::new(ByteCount(0), flate2::Compression::new(level));
     for piece in bytes.chunks(1 << 20) {
         if crate::safe_write::cancelled() {
@@ -151,6 +187,21 @@ pub(super) fn deflated_len(bytes: &[u8], entry: &str) -> Result<usize> {
     }
     let counter = encoder.finish().map_err(invalid)?;
     Ok(counter.0)
+}
+
+/// How many caches a save made up to find one that fits, and how many parts it packed only to know
+/// their size, on this test's thread.
+#[cfg(test)]
+pub(super) mod tries {
+    use std::cell::Cell;
+    thread_local! {
+        pub static MADE: Cell<usize> = const { Cell::new(0) };
+        pub static PACKED: Cell<usize> = const { Cell::new(0) };
+    }
+    /// The counts since the last call.
+    pub fn take() -> (usize, usize) {
+        (MADE.take(), PACKED.take())
+    }
 }
 
 /// Which size limit prevented keeping a model cache candidate.
@@ -198,14 +249,16 @@ pub(super) fn encode_model_with_budget(model: &SavedModel, document: &[u8], file
     // Check unpacked reader limits first (manifest cap, payload part limit, and expanded-package
     // limit) so the container never fails `expanded package too large` on open, then check the
     // on-disk budget against Deflate-compressed bytes (#18815).
-    let check_fits = |manifest: &[u8], payload: &[u8]| -> Result<std::result::Result<(), FitError>> {
+    // The bodies count as large as they are unpacked: that is what opening the design takes.
+    let check_fits = |cache: &Written| -> Result<std::result::Result<(), FitError>> {
+        let (manifest, payload) = (&cache.manifest, &cache.payload);
         if manifest.len() > cap {
             return Ok(Err(FitError::Manifest(manifest.len())));
         }
-        if payload.len() > max_payload {
-            return Ok(Err(FitError::Payload(payload.len())));
+        if cache.bodies_len() > max_payload {
+            return Ok(Err(FitError::Payload(cache.bodies_len())));
         }
-        let raw = manifest.len().saturating_add(payload.len());
+        let raw = cache.len();
         if raw > expanded_space {
             return Ok(Err(FitError::Expanded(raw)));
         }
@@ -243,13 +296,12 @@ pub(super) fn encode_model_with_budget(model: &SavedModel, document: &[u8], file
         log::info!("the model cache cannot hold {} body(ies); keeping the states without them", encoded.failures.len());
     } else if total <= expanded_space.min(max_payload) {
         let every: Vec<usize> = (0..model.bodies.len()).collect();
-        if let Ok((manifest, data)) = encoded.cache(&model.records, &every, document) {
-            match check_fits(&manifest, &data)? {
-                Ok(()) => return Ok((manifest, data)),
+        if let Ok(cache) = encoded.cache(&model.records, &every, document) {
+            match check_fits(&cache)? {
+                Ok(()) => return Ok((cache.manifest, cache.payload)),
                 Err(err) => {
                     why = Some(describe(&err));
-                    let raw = manifest.len().saturating_add(data.len());
-                    budget = max_raw.min(next_budget(raw, &err));
+                    budget = max_raw.min(next_budget(cache.len(), &err));
                 }
             }
         }
@@ -257,15 +309,24 @@ pub(super) fn encode_model_with_budget(model: &SavedModel, document: &[u8], file
         why =
             Some(format!("unpacked bodies are {} MB, over the {} MB unpacked room in the file", total >> 20, expanded_space.min(max_payload) >> 20));
     }
-    // Fewer states. The bodies are encoded already: a state costs the slices it adds.
+    // Fewer states. The bodies are encoded already: a state costs the slices it adds. They have the
+    // payload's limit and the records the manifest's, so a choice within both fits at the first try
+    // (#41291). Where the file has room for nearly all of it unpacked, the choice stays within that:
+    // no part is packed only to learn its size.
+    let unpacked = (file_space.saturating_sub(64) / 1001).saturating_mul(1000);
+    // The bodies' table and the slices' places are not counted by the choice.
+    let unpacked = unpacked.saturating_sub(model.bodies.len().saturating_mul(64).saturating_add(4096));
+    if unpacked >= max_payload / 8 * 7 {
+        budget = budget.min(unpacked);
+    }
     let size = |s: &usize| encoded.slices.get(*s).map_or(0, Vec::len);
     let pieces: Vec<Vec<(usize, usize)>> = encoded
         .bodies
         .iter()
         .map(|(s, placed)| std::iter::once(s).chain(placed.as_ref().and_then(|(part, _)| encoded.parts.get(*part))).map(|s| (*s, size(s))).collect())
         .collect();
-    for _ in 0..16 {
-        let Some((thin, kept, counted)) = model.thinned_without(&pieces, budget, &encoded.unusable) else { break };
+    for tried in 0..TRIES {
+        let Some((thin, kept, counted)) = model.thinned_within(&pieces, max_payload, budget, &encoded.unusable) else { break };
         // Only the final state, which is kept whatever it costs: nothing smaller is left to try.
         // Break early only when its unpacked bytes already exceed the unpacked budget; a final
         // state larger than `file_space` uncompressed may still fit once Deflate-compressed.
@@ -279,7 +340,7 @@ pub(super) fn encode_model_with_budget(model: &SavedModel, document: &[u8], file
             }
             break;
         }
-        let Ok((manifest, data)) = encoded.cache(&thin.records, &kept, document) else {
+        let Ok(cache) = encoded.cache(&thin.records, &kept, document) else {
             why = Some("it could not be encoded within the record and body limits".into());
             if smallest {
                 break;
@@ -287,7 +348,7 @@ pub(super) fn encode_model_with_budget(model: &SavedModel, document: &[u8], file
             budget = counted / 2;
             continue;
         };
-        match check_fits(&manifest, &data)? {
+        match check_fits(&cache)? {
             Ok(()) => {
                 let features = thin.records.get("features").and_then(Value::as_array).map_or(&[][..], Vec::as_slice);
                 if failing {
@@ -298,16 +359,16 @@ pub(super) fn encode_model_with_budget(model: &SavedModel, document: &[u8], file
                     let note = partial_note(&encoded.failures, left_out);
                     log::info!("the model cache is partial: {note}");
                     set_last_cache_partial(note);
-                    return Ok((manifest, data));
+                    return Ok((cache.manifest, cache.payload));
                 }
                 log::info!(
                     "the model cache ({} MB) does not fit the design file: saved the states of {} of {} features ({} MB), opening evaluates the others again",
                     total >> 20,
                     features.iter().filter(|f| f.get("state").is_some()).count(),
                     features.len(),
-                    manifest.len().saturating_add(data.len()) >> 20
+                    cache.len() >> 20
                 );
-                return Ok((manifest, data));
+                return Ok((cache.manifest, cache.payload));
             }
             Err(err) => {
                 why = Some(describe(&err));
@@ -316,7 +377,7 @@ pub(super) fn encode_model_with_budget(model: &SavedModel, document: &[u8], file
                 }
                 // What the choice did not count (the bodies' table, the slices) or compression
                 // ratio took the room: choose again within less than it counted, so each try keeps less.
-                budget = next_budget(counted, &err);
+                budget = tighter(tried, counted, next_budget(counted, &err));
             }
         }
     }
@@ -339,6 +400,24 @@ pub(super) fn encode_model_with_budget(model: &SavedModel, document: &[u8], file
     log::info!("the model cache ({} MB) does not fit the design file: saved without it ({refusal_reason})", total >> 20,);
     set_last_cache_refusal(refusal_reason);
     Err(invalid("model cache size"))
+}
+
+/// How often [`encode_model_with_budget`] chooses fewer states before it gives up.
+const TRIES: usize = 16;
+
+/// The budget for the next choice, after `tried` choices of which the last counted `counted` bytes
+/// and did not fit: the `proposed` one, and in the second half of the tries at most half of what
+/// was counted. A proposal takes the compressed size to follow the unpacked size, and it does not:
+/// a state that repeats the one before it adds next to nothing to the file, so leaving it out
+/// saves next to nothing. The last choice is the final state alone, which is kept at any budget.
+fn tighter(tried: usize, counted: usize, proposed: usize) -> usize {
+    if tried + 2 >= TRIES {
+        0
+    } else if tried >= TRIES / 2 {
+        proposed.min(counted / 2)
+    } else {
+        proposed
+    }
 }
 
 /// What the save says of a cache kept around bodies it could not store exactly (#21610): each
@@ -637,7 +716,7 @@ impl Encoded {
             let detail = match res {
                 Some(Ok(bytes)) => {
                     let next = slices.len();
-                    let i = *by_digest.entry(Sha256::digest(&bytes)).or_insert(next);
+                    let i = *by_digest.entry(sha256(&bytes)).or_insert(next);
                     if i == next {
                         slices.push(bytes);
                     }
@@ -719,9 +798,10 @@ impl Encoded {
     }
 
     /// The cache of a model with these `records`, whose bodies are these of the model's (indices
-    /// here): its manifest and payload. Refused when it holds too many bodies or its payload is
-    /// too large.
-    fn cache(&self, records: &Value, bodies: &[usize], document: &[u8]) -> Result<(Vec<u8>, Vec<u8>)> {
+    /// here). Refused when it holds too many bodies or they are too large.
+    fn cache(&self, records: &Value, bodies: &[usize], document: &[u8]) -> Result<Written> {
+        #[cfg(test)]
+        tries::MADE.with(|n| n.set(n.get() + 1));
         if bodies.is_empty() || bodies.len() > MAX_RECORDS {
             return Err(invalid("cached body count"));
         }
@@ -764,6 +844,7 @@ impl Encoded {
             slices.push(json!([data.len(), bytes.len()]));
             data.extend_from_slice(bytes);
         }
+        let payload = repeats::pack(&data);
         let kernel = solidcraft_kernel::persistent_cache_kernel().ok_or_else(|| invalid("model cache disabled after an explicit kernel override"))?;
         let manifest = serde_json::to_vec(&Manifest {
             app: env!("CARGO_PKG_VERSION"),
@@ -778,24 +859,44 @@ impl Encoded {
             } else {
                 evaluation()
             },
-            format: model_format(records),
+            format: &model_format(records, true),
             kernel: &kernel,
             model: records,
-            payload: digest(&data),
+            payload: digest(&payload),
             producer: PRODUCER,
             shares,
             slices,
+            unpacked: data.len(),
         })
         .map_err(invalid)?;
-        Ok((manifest, data))
+        Ok(Written { manifest, payload, unpacked: data.len() })
+    }
+}
+
+/// A model cache as written: the bytes of its two entries.
+struct Written {
+    manifest: Vec<u8>,
+    payload: Vec<u8>,
+    /// How long the bodies are, unpacked.
+    unpacked: usize,
+}
+
+impl Written {
+    /// The most a reader holds of the bodies. Bodies without repeats are a little longer packed.
+    fn bodies_len(&self) -> usize {
+        self.unpacked.max(self.payload.len())
+    }
+
+    /// The most a reader holds of the cache.
+    fn len(&self) -> usize {
+        self.manifest.len().saturating_add(self.bodies_len())
     }
 }
 
 /// A model cache's manifest as written: the model's records are written where they are, not
 /// copied into a JSON tree first (copying a large model's records took as long as writing them,
 /// and a cache too big for the file is written again for each try at fewer states). The fields
-/// are in the order a JSON object keeps its keys (sorted), so the manifest is the one a tree
-/// wrote, byte for byte.
+/// are in the order a JSON object keeps its keys (sorted).
 #[derive(serde::Serialize)]
 struct Manifest<'a> {
     app: &'a str,
@@ -805,11 +906,56 @@ struct Manifest<'a> {
     evaluation: String,
     format: &'a str,
     kernel: &'a str,
+    #[serde(serialize_with = "write_records")]
     model: &'a Value,
     payload: String,
     producer: &'a str,
     shares: Vec<usize>,
     slices: Vec<Value>,
+    unpacked: usize,
+}
+
+/// Keep evaluation times available to SavedModel::thinned_without when choosing states.
+/// On disk the reader still expects a numeric time, but two runs of the same feature should
+/// write the same bytes (#33202). Only replace model.features[*].ms, without copying records.
+/// A cache that left states out (a feature without one that did not fail) keeps the times: which
+/// states it holds follows them already, and a design opened from it and saved again needs them
+/// to choose the same states. Without them the features evaluated while opening, the quick ones,
+/// outranked the ones taken from the file, and every other save dropped the slowest feature's
+/// state.
+fn write_records<S: serde::Serializer>(records: &Value, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+    use serde::ser::{Serialize, SerializeMap};
+
+    struct Feature<'a>(&'a Value);
+    impl Serialize for Feature<'_> {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+            let Some(fields) = self.0.as_object() else { return self.0.serialize(serializer) };
+            let zero = Value::from(0.0);
+            serializer.collect_map(fields.iter().map(|(key, value)| (key, if key == "ms" && value.is_number() { &zero } else { value })))
+        }
+    }
+
+    struct Features<'a>(&'a [Value]);
+    impl Serialize for Features<'_> {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+            serializer.collect_seq(self.0.iter().map(Feature))
+        }
+    }
+
+    let Some(fields) = records.as_object() else { return records.serialize(serializer) };
+    let left_out = |feature: &Value| feature.get("state").is_none() && feature.get("errored").and_then(Value::as_bool) != Some(true);
+    if fields.get("features").and_then(Value::as_array).is_some_and(|features| features.iter().any(left_out)) {
+        return records.serialize(serializer);
+    }
+    let mut map = serializer.serialize_map(Some(fields.len()))?;
+    for (key, value) in fields {
+        if let ("features", Value::Array(features)) = (key.as_str(), value) {
+            map.serialize_entry(key, &Features(features))?;
+        } else {
+            map.serialize_entry(key, value)?;
+        }
+    }
+    map.end()
 }
 
 /// The final state of the model a design keeps, when this build's evaluation source computed it
@@ -840,12 +986,13 @@ pub enum CacheStanding {
 fn standing(manifest: &Value, document: &[u8]) -> Option<CacheStanding> {
     let kernel = solidcraft_kernel::persistent_cache_kernel()?;
     let is = |key: &str, value: &str| manifest.get(key).and_then(Value::as_str) == Some(value);
-    if !(is("format", model_format(manifest.get("model")?)) && is("producer", PRODUCER) && is("kernel", &kernel) && is("document", &digest(document)))
-    {
+    // As [`read_bodies`] tells them apart: only a packed payload has a length to unpack to.
+    let packed = manifest.get("unpacked").is_some_and(|n| !n.is_null());
+    let format = model_format(manifest.get("model")?, packed);
+    if !(is("format", &format) && is("producer", PRODUCER) && is("kernel", &kernel) && is("document", &digest(document))) {
         return None;
     }
-    let ours =
-        is("evaluation", &evaluation()) && source_trusted(env!("SOLIDCRAFT_EVALUATION_SOURCE"), cfg!(any(test, feature = "trust-unknown-source")));
+    let ours = is("evaluation", &evaluation()) && source_trusted(crate::evaluation_source(), cfg!(any(test, feature = "trust-unknown-source")));
     Some(if ours { CacheStanding::Current } else { CacheStanding::Stale })
 }
 
@@ -858,6 +1005,7 @@ pub(super) struct OtherRounds {
     slices: Value,
     bodies: Value,
     payload: Value,
+    unpacked: Value,
 }
 
 impl OtherRounds {
@@ -868,7 +1016,7 @@ impl OtherRounds {
             return Self::default();
         }
         let part = |k: &str| manifest.get(k).cloned().unwrap_or(Value::Null);
-        Self { rounds, slices: part("slices"), bodies: part("bodies"), payload: part("payload") }
+        Self { rounds, slices: part("slices"), bodies: part("bodies"), payload: part("payload"), unpacked: part("unpacked") }
     }
 
     /// Whether another build wrote the cache.
@@ -886,10 +1034,7 @@ impl OtherRounds {
         let mut body = |i: usize| -> Option<solidcraft_kernel::Body> {
             let number = |v: Option<&Value>| v.and_then(Value::as_u64).and_then(|n| usize::try_from(n).ok());
             let slice = number(self.bodies.get(i)?.get(0))?;
-            let data = data.get_or_insert_with(|| {
-                let data = reader.limited_part(PAYLOAD, max_design()).ok()?;
-                (self.payload.as_str() == Some(digest(&data).as_str())).then_some(data)
-            });
+            let data = data.get_or_insert_with(|| read_bodies(reader, &self.payload, &self.unpacked).ok());
             let data = data.as_ref()?;
             read.entry(slice)
                 .or_insert_with(|| {
@@ -986,12 +1131,45 @@ thread_local! {
 /// Who computes the converted STEP imports this build keeps ([`super::ImportCache`]'s
 /// [`solidcraft_kernel::ImportStore`]): the model cache's key, but the document. `None` when this
 /// build trusts no cache (its source could not be hashed) or its kernel keeps none.
-pub(super) fn import_store_identity() -> Option<String> {
+pub fn import_store_identity() -> Option<String> {
     let kernel = solidcraft_kernel::persistent_cache_kernel()?;
-    if !source_trusted(env!("SOLIDCRAFT_EVALUATION_SOURCE"), cfg!(any(test, feature = "trust-unknown-source"))) {
+    if !source_trusted(crate::evaluation_source(), cfg!(any(test, feature = "trust-unknown-source"))) {
         return None;
     }
     Some(json!([FORMAT, PRODUCER, kernel, evaluation()]).to_string())
+}
+
+#[derive(serde::Deserialize)]
+struct ManifestIdentity {
+    app: Option<String>,
+    build: Option<String>,
+    evaluation: Option<String>,
+    format: Option<String>,
+    kernel: Option<String>,
+    producer: Option<String>,
+}
+
+/// Whether a model cache manifest stream (`cache/model.json`) matches this running build's
+/// import-cache identity (format, producer, app version, build commit/target, evaluation source,
+/// and persistent kernel). Deserializes only the small identity fields so large `bodies`/`model`
+/// sections are skipped without allocating a full JSON tree. Returns `None` when persistent
+/// kernel caching is disabled or reading hits a transient I/O error (indeterminate), and
+/// `Some(false)` on confirmed corruption or mismatched identity.
+pub(super) fn manifest_matches_import_build(reader: impl std::io::Read) -> Option<bool> {
+    let kernel = solidcraft_kernel::persistent_cache_kernel()?;
+    let manifest = match serde_json::from_reader::<_, ManifestIdentity>(std::io::BufReader::new(reader)) {
+        Ok(manifest) => manifest,
+        Err(e) if e.is_io() => return None,
+        Err(_) => return Some(false),
+    };
+    Some(
+        manifest.format.as_deref() == Some(FORMAT)
+            && manifest.producer.as_deref() == Some(PRODUCER)
+            && manifest.app.as_deref() == Some(env!("CARGO_PKG_VERSION"))
+            && manifest.build.as_deref() == Some(build().as_str())
+            && manifest.evaluation.as_deref() == Some(evaluation().as_str())
+            && manifest.kernel.as_deref() == Some(kernel.as_str()),
+    )
 }
 
 /// A build whose evaluation source could not be hashed (`"unknown"`) never trusts a cache,
@@ -1039,13 +1217,27 @@ pub(super) fn read_manifest<R: Read + Seek>(reader: &mut PackageReader<R>, docum
     Ok((manifest, standing))
 }
 
+/// The bytes of a cache's bodies, from `reader`'s payload: `payload` and `unpacked` are the
+/// manifest's fields, the digest of the entry and how long the bodies are unpacked. Without the
+/// latter they are not packed ([`UNPACKED_FORMAT`]).
+pub(super) fn read_bodies<R: Read + Seek>(reader: &mut PackageReader<R>, payload: &Value, unpacked: &Value) -> Result<Vec<u8>> {
+    let data = reader.limited_part(PAYLOAD, max_design())?;
+    if payload.as_str() != Some(digest(&data).as_str()) {
+        return Err(invalid("model cache payload key"));
+    }
+    if unpacked.is_null() {
+        return Ok(data);
+    }
+    // The ZIP directory counts the bodies as they are packed: count them unpacked before that.
+    let length = unpacked.as_u64().and_then(|n| usize::try_from(n).ok()).filter(|n| *n <= max_design() && reader.has_room_unpacked(data.len(), *n));
+    length.and_then(|length| repeats::unpack(&data, length)).ok_or_else(|| invalid("packed model cache bodies"))
+}
+
 /// The model `manifest` ([`read_manifest`]) describes, its bodies decoded from `reader`'s
 /// payload.
 pub(super) fn decode_geometry<R: Read + Seek>(reader: &mut PackageReader<R>, mut manifest: Value) -> Result<SavedModel> {
-    let data = reader.limited_part(PAYLOAD, max_design())?;
-    if manifest.get("payload").and_then(Value::as_str) != Some(digest(&data).as_str()) {
-        return Err(invalid("model cache payload key"));
-    }
+    let part = |k: &str| manifest.get(k).unwrap_or(&Value::Null);
+    let data = read_bodies(reader, part("payload"), part("unpacked"))?;
     let count = |v: Option<&Value>| v.and_then(Value::as_u64).and_then(|n| usize::try_from(n).ok()).ok_or_else(|| invalid("model cache number"));
     let slices = manifest
         .get("slices")
@@ -1155,3 +1347,34 @@ pub(super) fn geometry_preview(document: &[u8], model: &SavedModel) -> Result<De
 }
 
 pub(super) const ENTRIES: [&str; 2] = [MANIFEST, PAYLOAD];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 200 states of 10,000 bytes unpacked, whose file takes 10,000 bytes for the first and 10 for
+    /// each more, as they repeat it. Room for 10,500 holds 51 of them. In proportion to the unpacked
+    /// size, each choice would leave out ever fewer states and stop above 51 (12,000 bytes for 200
+    /// gives 175 states, which take 11,740, and so on); the choices here end at one that fits.
+    #[test]
+    fn choosing_fewer_states_ends_at_some_that_fit() {
+        let (state, room) = (10_000_usize, 10_500_usize);
+        let packed = |states: usize| 10_000 + 10 * (states - 1);
+        let choose = |next: &dyn Fn(usize, usize, usize) -> usize| {
+            let mut budget = 200 * state;
+            for tried in 0..TRIES {
+                let states = (budget / state).max(1);
+                if packed(states) <= room {
+                    return Some(states);
+                }
+                let counted = states * state;
+                budget = next(tried, counted, (counted * room / packed(states)).min(counted - 1));
+            }
+            None
+        };
+        assert_eq!(choose(&|_, _, proposed| proposed), None);
+        assert!(choose(&tighter).is_some_and(|states| (25..=51).contains(&states)));
+        // However little a state left out saves, the last choice is the final state alone.
+        assert_eq!(tighter(TRIES - 2, 1 << 40, 1 << 39), 0);
+    }
+}

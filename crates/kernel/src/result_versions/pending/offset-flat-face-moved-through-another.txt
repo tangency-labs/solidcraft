@@ -1,1 +1,0 @@
-offset: Transform Face and Offset Face trim a flat face's move by the other faces it runs through, where a pocket's floor hung below the part (#36367)

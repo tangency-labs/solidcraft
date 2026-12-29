@@ -61,7 +61,6 @@ const ON_THE_WINDOW: &[(&str, &str)] = &[
     ("model.body_features", "walks the evaluated timeline's bodies, no geometry computed"),
     ("model.control_net", "one face's control net"),
     ("model.threads", "lists the threads the evaluation holds"),
-    ("joint.inspect", "the joints' records and values, no geometry computed"),
     ("frame.end_plate.inspect", "one end plate's record"),
     ("material.inspect", "one material's record"),
     ("timeline.inspect", "one feature's definition"),
@@ -73,11 +72,13 @@ const ON_THE_WINDOW: &[(&str, &str)] = &[
     ("annotation.list", "lists records"),
     ("annotation.plane.list", "lists records"),
     ("appearance.list", "lists records"),
+    ("assembly.clash_review.list", "lists records"),
     ("assembly.intended_contact.list", "lists records"),
     ("bend_note.list", "lists records"),
     ("browser.find", "searches browser item names in document records, bounded with no geometry computed"),
     ("component.list", "lists records"),
     ("contact.list", "lists records"),
+    ("design_notes.list", "lists records"),
     ("document.list", "lists the open designs, which a copy has not"),
     ("document.revision", "reads a counter"),
     ("engine.commands", "lists the commands"),
@@ -87,7 +88,6 @@ const ON_THE_WINDOW: &[(&str, &str)] = &[
     ("file.slicers", "asks the system, not the design"),
     ("frame.profile.list", "lists a catalog"),
     ("generator.list", "lists records"),
-    ("joint.list", "lists records"),
     ("library.entry.list", "lists a library"),
     ("library.inspect", "reads a library"),
     ("library.places.list", "lists the library places"),
@@ -119,6 +119,7 @@ const ON_THE_WINDOW: &[(&str, &str)] = &[
     ("drawing.gdt.frame.inspect", "one drawing record"),
     ("drawing.inspect", "the drawing's records"),
     ("drawing.list", "lists the drawings"),
+    ("drawing.manual_weld.inspect", "one drawing record"),
     ("drawing.note.inspect", "one drawing record"),
     ("drawing.pattern.inspect", "one drawing record"),
     ("drawing.sketch.inspect", "one drawing record"),
@@ -172,6 +173,77 @@ fn untimed(v: &Value) -> Value {
     }
 }
 
+/// Two parts, the second turning on the first, in a design whose history is short and that no
+/// view placed yet: a design just opened.
+fn a_hinge_just_opened() -> solidcraft_engine::Session {
+    let mut s = solidcraft_engine_app::session();
+    for (id, params) in [
+        ("component.create", json!({"name": "Base", "grounded": true})),
+        ("solid.box", json!({"length": 10, "width": 10, "height": 10})),
+        ("component.activate", json!({"component": "root"})),
+        ("component.create", json!({"name": "Door"})),
+        ("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [20, 0, 0]})),
+        ("component.activate", json!({"component": "root"})),
+        ("joint.as_built", json!({"type": "revolute", "name": "Hinge", "a": "Base", "b": "Door"})),
+    ] {
+        s.execute(id, &params).unwrap_or_else(|e| panic!("{id}: {e}"));
+    }
+    let opened = solidcraft_engine::Session::opened((*s.doc).clone(), None);
+    assert!(opened.undo.is_empty() && opened.cached_world_state().is_none(), "not placed yet");
+    opened
+}
+
+/// `joint.list` and `joint.inspect` solve every joint of the design: 22 s on the window thread
+/// for a large assembly just opened. They are answered from a copy, as on the window.
+#[test]
+fn joints_are_listed_and_inspected_from_a_copy_as_on_the_window() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.apply_off_thread = Some(Duration::ZERO);
+    h.app.preferences.agent_off_thread = false;
+    h.app.session = a_hinge_just_opened();
+    let hinge = h.app.session.doc.assembly.joints.first().map(|j| j.id).unwrap();
+    h.app.session.visibility.hidden_joints.push(hinge);
+    for (id, params) in [
+        ("joint.list", json!({})),
+        ("joint.list", json!({"quiet": true, "summary": true})),
+        ("joint.inspect", json!({})),
+        ("joint.inspect", json!({"joint": "Hinge"})),
+    ] {
+        let here = h.app.session.execute(id, &params).unwrap_or_else(|e| panic!("{id}: {e}"));
+        assert_eq!(here["joints"][0]["visible"], false, "{here}");
+        let doc = h.app.session.doc.clone();
+        let (req, reply) = ControlRequest::new("engine.execute", json!({"command": id, "params": params}));
+        assert!(req.ticket.take());
+        assert!(h.app.offload_control_into(&h.ctx, req, JobTarget::App).is_none(), "{id} left the window thread");
+        let mut beside = None;
+        for _ in 0..3000 {
+            h.app.poll_control_jobs(&h.ctx);
+            beside = reply.try_recv().ok();
+            if beside.is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let beside = beside.unwrap_or_else(|| panic!("{id} answered"));
+        assert_eq!(beside["ok"], true, "{id}: {beside}");
+        assert_eq!(untimed(&beside["result"]), untimed(&here), "{id}");
+        assert!(std::sync::Arc::ptr_eq(&doc, &h.app.session.doc), "{id} left the design as it was");
+    }
+}
+
+/// A reading left on the window thread does not place the parts of a design no view placed yet,
+/// only to know whether the view has a first body to fit.
+#[test]
+fn a_reading_behind_another_tab_places_no_part() {
+    let mut s = a_hinge_just_opened();
+    let feature = s.doc.features.first().map(|f| f.id).unwrap();
+    for (id, params) in [("component.list", json!({})), ("timeline.inspect", json!({"feature": feature})), ("joint.list", json!({}))] {
+        crate::control::tests::run_behind(&mut s, id, params).unwrap_or_else(|e| panic!("{id}: {e}"));
+        assert!(s.cached_world_state().is_none(), "{id} placed the parts");
+    }
+}
+
 /// The long readings an agent sent alone ran on the window thread (`inspect.compare` cuts two
 /// bodies one from the other, `inspect.classify_points` is called for points by the thousand):
 /// they are read on a copy now, the window's design untouched, and answer as on the window. A
@@ -191,12 +263,14 @@ fn long_readings_sent_alone_are_answered_from_a_copy_as_on_the_window() {
         h.app.run(id, params).unwrap();
     }
     let readings = [
+        ("inspect.check_body", json!({"tiny_mm": 1})),
         ("inspect.compare", json!({"a": "A", "b": "A (2)"})),
         ("inspect.classify_points", json!({"body": "A", "points": [[20, 15, 5], [100, 100, 100]]})),
         ("inspect.hole_stacks", json!({})),
         ("inspect.fastener_rationalize", json!({})),
         ("inspect.minimum_radius", json!({})),
         ("inspect.silhouette", json!({"rows": 32})),
+        ("inspect.section.measure", json!({"plane": "XY", "at": 5})),
     ];
     for (id, params) in readings {
         let here = h.app.run(id, params.clone()).unwrap_or_else(|e| panic!("{id}: {e}"));
