@@ -12,6 +12,7 @@
 use super::{
     edge, end_vertices, face_across, face_edges, outward_normal, Stretch, TANGENCY_TOL_DEG,
 };
+use crate::blend::fillet_section::station::as_b_spline;
 use crate::error::{Result, SolidError};
 use crate::geom::vector3d::Vec3;
 use crate::kernel::Kernel;
@@ -19,12 +20,14 @@ use crate::math::{det, Point3};
 use crate::nurbs::knots::Side;
 use crate::offset::offset_executive::consumed;
 use crate::surface::implicit::Implicit;
-use crate::surface::recognise::analytic_of;
+use crate::surface::recognise::{analytic_of, analytic_of_form};
 use crate::surface::surface::p2::SurfaceKind;
 use crate::surface::surface::p4::NoObject;
 use crate::surface::surface::p5::DropPointOptions;
 use crate::surface::surface::Surface;
 use crate::topology::brep::p1::faces as all_faces;
+use crate::topology::face::p1::certified_uv_trim_domain;
+use crate::topology::face::p2::uv_domain;
 use crate::topology::{Brep, EdgeId, FaceId};
 use std::collections::BTreeSet;
 
@@ -583,7 +586,9 @@ impl Contacts {
     }
 
     /// Whether `face` lies on the cylinder and has a straight rail on each contact, that on the
-    /// wall shared with the plane the cylinder is tangent to.
+    /// wall shared with the plane the cylinder is tangent to. Only the part of its surface that
+    /// the face covers is read: the move carries a surface on past its face, and past the rails
+    /// of a round it may carry it on straight, off the cylinder.
     fn held_by(&self, k: &Kernel, b: &Brep, face: FaceId) -> Result<bool> {
         let tol = b.tolerance();
         let Some(surface) = b.face(face)?.surface.as_ref() else {
@@ -592,13 +597,26 @@ impl Contacts {
         if matches!(surface.kind(), SurfaceKind::Plane(_)) {
             return Ok(false);
         }
+        let covered = match certified_uv_trim_domain(k, b, face)? {
+            Some(domain) => domain,
+            None => uv_domain(b, face)?,
+        };
         // One point first: most faces are not even near the cylinder.
-        let middle = surface.natural_uv_domain_with_nurb(k)?.evaluate(0.5, 0.5);
-        let p = surface.evaluate_point(k, middle)?;
+        let p = surface.evaluate_point(k, covered.evaluate(0.5, 0.5))?;
         if ((p - self.centre).cross(self.axis).length() - self.radius).abs() > tol {
             return Ok(false);
         }
-        let (origin, axis, radius) = exact_cylinder(k, surface, tol)?;
+        let Some(form) = as_b_spline(k, surface)? else {
+            return Ok(false);
+        };
+        // The surface was proved to be the cylinder before the move; this only finds it again, so
+        // within the tolerance is enough.
+        let part = form.copy_sub_patch(&covered)?;
+        let Some((origin, axis, radius)) =
+            analytic_of_form(k, &part, tol)?.and_then(|found| cylinder_in(&found.implicit))
+        else {
+            return Ok(false);
+        };
         if (radius - self.radius).abs() > tol
             || axis.cross(self.axis).length() * radius > tol
             || (origin - self.centre).cross(self.axis).length() > tol
@@ -647,14 +665,19 @@ fn exact_cylinder(k: &Kernel, surface: &Surface, tol: f64) -> Result<(Point3, Ve
     let found = analytic_of(k, surface, tol)?
         .filter(|found| found.exact)
         .ok_or_else(cannot_follow)?;
-    match found.implicit {
+    cylinder_in(&found.implicit).ok_or_else(cannot_follow)
+}
+
+/// The origin, axis and radius of the cylinder `shape` is.
+fn cylinder_in(shape: &Implicit) -> Option<(Point3, Vec3, f64)> {
+    match *shape {
         Implicit::Cone {
             origin,
             axis,
             radius,
             tan_angle,
-        } if tan_angle == 0.0 && radius.is_finite() && radius > 0.0 => Ok((origin, axis, radius)),
-        _ => Err(cannot_follow()),
+        } if tan_angle == 0.0 && radius.is_finite() && radius > 0.0 => Some((origin, axis, radius)),
+        _ => None,
     }
 }
 
