@@ -108,6 +108,50 @@ fn a_fillet_on_a_thickened_midsurface_saved_by_0_76_0_still_rebuilds() {
     assert!(opened.model.results.iter().all(|r| r.error.is_none()), "{:?}", opened.model.results);
 }
 
+/// `midsurface-nearly-flat-floors-post-0.76.0.sc` was saved by the 0.76.0 CLI (#43010): the floors
+/// above turned by 0.03 degrees and combined right, wall, left, with a Midsurface, a Thicken of it by
+/// 1, half each way, and a post 2 in radius and 3 long under the edge the two floors share, its axis
+/// at the floor's front. Under the wall's half the turned floor's top lies at z = 0.5/cos a - x·tan a,
+/// and the turned underside takes ∫x·tan a over a quarter of the post's circle from it: 7290 +
+/// 60·(tan a/8 - (1/cos a - 1)/4) + 12π - 8/3·tan a mm³. That Thicken left the shared edge beside the
+/// line the undersides meet in. A rebuild and an edit of the Thicken leave it there and say nothing;
+/// only a new Thicken puts it on the line.
+#[test]
+fn a_thickened_midsurface_saved_by_0_76_0_keeps_the_edge_its_floors_share() {
+    let (sin, cos) = cad_geom::det::sin_cos(0.03_f64.to_radians());
+    let tan = sin / cos;
+    let want = 7_290.0 + 60.0 * (0.125 * tan - 0.25 * (1.0 / cos - 1.0)) + 12.0 * std::f64::consts::PI - 8.0 / 3.0 * tan;
+    let slab = |s: &mut Session, when: &str| {
+        let made = run(s, "inspect.measure", json!({"bodies": ["Slab"]}));
+        let volume = made["bodies"][0]["volume_mm3"].as_f64().unwrap();
+        assert!((volume - want).abs() < 1e-5, "{when}: {volume} against {want}");
+    };
+    let thickens = |s: &Session| -> Vec<(String, bool)> {
+        let one = |f: &solidcraft_doc::Feature| match &f.kind {
+            solidcraft_doc::FeatureKind::Thicken { creases_meet, .. } => Some((f.name.clone(), *creases_meet)),
+            _ => None,
+        };
+        s.doc.features.iter().filter_map(one).collect()
+    };
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/midsurface-nearly-flat-floors-post-0.76.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    slab(&mut opened, "shown at first");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(!said.contains("came out differently") && !said.contains("can't be rebuilt"), "{said}");
+    slab(&mut opened, "after the rebuild");
+
+    let saved = thickens(&opened);
+    let [(step, false)] = saved.as_slice() else { panic!("{saved:?}") };
+    let params = json!({"bodies": ["Mid"], "thickness": "1 mm", "symmetric": true, "body_name": "Slab"});
+    run(&mut opened, "timeline.redefine", json!({"feature": step, "command": "surface.thicken", "params": params}));
+    slab(&mut opened, "edited");
+    run(&mut opened, "surface.thicken", json!({"bodies": ["Mid"], "thickness": 1, "symmetric": true, "body_name": "New"}));
+    let ways: Vec<bool> = thickens(&opened).into_iter().map(|(_, meet)| meet).collect();
+    assert_eq!(ways, [false, true]);
+    assert!(opened.model.results.iter().all(|r| r.error.is_none()), "{:?}", opened.model.results);
+}
+
 /// `midsurface-nearly-flat-floors-0.75.0.sc` and `-0.76.0.sc` were saved by those versions' CLIs from
 /// one part (#43010): two floors 50 x 60 x 4, the right one turned down by 0.01 degrees, and a wall
 /// 3 thick and 22 high on the edge between them, with a Midsurface and a Thicken of it by 1, half
