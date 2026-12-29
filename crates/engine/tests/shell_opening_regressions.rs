@@ -468,10 +468,13 @@ fn a_sealed_hollow_keeps_its_wall_beside_an_opened_face() {
         run(&mut s, "solid.sphere", json!({"center": [20, 13.2, 8.8], "radius": b, "operation": "cut", "targets": ["P"]}));
         run(&mut s, "solid.shell", json!({"body": "P", "faces": [[20, 16, h]], "thickness": 1.2, "direction": direction}));
         let state = s.model.state();
-        let body = &state.bodies[0].body;
-        assert!(body.validity().is_empty(), "{direction}, {b}: {:?}", body.validity());
+        // the hollow's wall touches no other wall: it is a body of its own
+        assert_eq!(state.bodies.len(), 2, "{direction}, hollow of {b}");
+        for made in &state.bodies {
+            assert!(made.body.validity().is_empty(), "{direction}, {b}: {:?}", made.body.validity());
+        }
         let want = grown(o) - sunk(i) + ball(b + i) - ball(b - o);
-        let got = solidcraft_kernel::measure(body).unwrap().volume;
+        let got: f64 = state.bodies.iter().map(|made| solidcraft_kernel::measure(&made.body).unwrap().volume).sum();
         assert!((got - want).abs() < 1e-6 * want, "{direction}, hollow of {b}: {got}, not {want}");
     }
 }
