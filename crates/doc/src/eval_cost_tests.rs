@@ -3808,6 +3808,91 @@ fn saved_named_face_points_refuse_missing_malformed_and_excessive_records() {
     });
 }
 
+/// Synthetic states isolate cache storage from geometry: every feature made a body of its own and
+/// changed one more, a later state changes and then removes an earlier entry.
+fn model_with_feature_bodies() -> (Document, Model) {
+    let (doc, mut model) = model_with_named_face_points();
+    let first = doc.features[0].id;
+    let mut bodies = BTreeMap::new();
+    for (i, result) in model.results.iter_mut().enumerate() {
+        bodies.insert(result.id, vec![format!("Body{i}"), "Plate".to_string()]);
+        if i == 6 {
+            bodies.insert(first, vec!["Plate".to_string()]);
+        }
+        if i == 9 {
+            bodies.remove(&first);
+        }
+        Arc::make_mut(&mut result.state).feature_bodies = bodies.clone();
+    }
+    (doc, model)
+}
+
+/// The bodies each feature made or changed are in every state after it. Written with each state,
+/// they took 160 of the 182 MB of a 5,484-feature design's records, so its cache kept 752 states
+/// and every open evaluated the design again (#43320).
+#[test]
+fn saved_states_name_each_features_bodies_once_and_restore_each_states_values() {
+    use serde_json::json;
+    let (doc, model) = model_with_feature_bodies();
+    let saved = model.saved(&doc).unwrap();
+    assert_eq!(saved.records["feature_bodies"].as_array().unwrap().len(), 13, "each feature's bodies once, plus the changed entry");
+    for state in saved.records["states"].as_array().unwrap().iter().take(6) {
+        assert_eq!(state["feature_bodies"].as_array().unwrap().len(), 1, "the growing set is one run of places");
+    }
+    let bodies = |states: Vec<Option<Arc<ModelState>>>| states.into_iter().map(|s| s.unwrap().feature_bodies.clone()).collect::<Vec<_>>();
+    let evaluated = model.results.iter().map(|r| r.state.feature_bodies.clone()).collect::<Vec<_>>();
+    assert_eq!(bodies(saved.states_after().unwrap()), evaluated);
+    // Thinned to its final state, and written again from the model opened.
+    let (thinned, _, _) = saved.thinned(&[], 0).unwrap();
+    assert_eq!(thinned.records["states"].as_array().unwrap().len(), 1);
+    assert_eq!(thinned.final_state().unwrap().feature_bodies, model.state().feature_bodies);
+    // 0.68 to 0.76 wrote the entries into each state, and there was no list.
+    let mut older = SavedModel { records: saved.records.clone(), bodies: saved.bodies.clone() };
+    older.records.as_object_mut().unwrap().remove("feature_bodies");
+    for (state, held) in older.records["states"].as_array_mut().unwrap().iter_mut().zip(&evaluated) {
+        state["feature_bodies"] = json!(held);
+    }
+    assert_eq!(bodies(older.states_after().unwrap()), evaluated);
+    let from = |saved: &SavedModel| Model::adopt(&doc, saved).unwrap().results.iter().map(|r| r.state.feature_bodies.clone()).collect::<Vec<_>>();
+    assert_eq!(from(&saved), from(&older), "opened the same from either");
+}
+
+#[test]
+fn saved_feature_bodies_refuse_missing_malformed_and_excessive_records() {
+    use serde_json::json;
+    let (doc, model) = model_with_feature_bodies();
+    let saved = model.saved(&doc).unwrap();
+    let last = saved.records["states"].as_array().unwrap().len() - 1;
+    let check = |edit: &dyn Fn(&mut serde_json::Value)| {
+        let mut records = saved.records.clone();
+        edit(&mut records);
+        let hostile = SavedModel { records, bodies: saved.bodies.clone() };
+        assert!(hostile.final_state().is_err());
+        assert!(Model::adopt(&doc, &hostile).is_err());
+    };
+    check(&|r| {
+        r.as_object_mut().unwrap().remove("feature_bodies");
+    });
+    check(&|r| r["feature_bodies"] = json!({}));
+    check(&|r| r["feature_bodies"][0][1][0] = json!(null));
+    check(&|r| r["feature_bodies"][0] = json!([]));
+    check(&|r| r["states"][last]["feature_bodies"] = json!("0"));
+    check(&|r| r["states"][last]["feature_bodies"] = json!([[0, u64::MAX]]));
+    check(&|r| r["states"][last]["feature_bodies"] = json!([[13, 1]]));
+    check(&|r| r["states"][last]["feature_bodies"] = json!([[-1, 1]]));
+    // One feature named twice in a state is ambiguous, by the same entry or by another.
+    check(&|r| r["states"][last]["feature_bodies"] = json!([[0, 1], [0, 1]]));
+    check(&|r| {
+        r["feature_bodies"][1][0] = r["feature_bodies"][0][0].clone();
+        r["states"][last]["feature_bodies"] = json!([[0, 2]]);
+    });
+    // A small run list must not expand into millions of cloned names.
+    check(&|r| {
+        r["feature_bodies"][0][1] = json!(vec!["Plate"; 1000]);
+        r["states"][last]["feature_bodies"] = json!(vec![[0, 1]; 50_000]);
+    });
+}
+
 #[test]
 fn saved_pattern_slots_count_toward_the_state_budget() {
     use serde_json::json;
