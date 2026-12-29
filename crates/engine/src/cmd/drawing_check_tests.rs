@@ -1779,25 +1779,26 @@ fn a_check_on_a_copy_draws_only_the_views_that_changed() {
 /// The assembly of #43638: a Base of aluminium and three steel Bolts, the first and its two copies; and a
 /// drawing of it, open, with a front view that shows configuration `shows` and a parts list. `Default`,
 /// which has all three, is active; `One bolt` leaves the copies out, `Two bolts` the first copy, `No bolts`
-/// all three, and `Same` none. The view, the list and the sheet.
+/// all three, `Loose` the Base and the first copy, and `Same` none. The view, the list and the sheet.
 fn bolted(shows: &str) -> (Session, Value, Value, Value) {
     let mut s = Session::default();
     let bolt = run(&mut s, "component.create", json!({"name": "Bolt"}))["occurrence"].clone();
     run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 100, "body_name": "Shank"}));
     run(&mut s, "material.assign", json!({"bodies": ["Shank"], "material": "Steel"}));
     run(&mut s, "component.activate", json!({"component": "root"}));
-    run(&mut s, "component.create", json!({"name": "Base"}));
+    let base = run(&mut s, "component.create", json!({"name": "Base"}))["occurrence"].clone();
     run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 20, "corner": [0, 0, -20], "operation": "new", "body_name": "Plate"}));
     run(&mut s, "material.assign", json!({"bodies": ["Plate"], "material": "Aluminum"}));
     run(&mut s, "component.activate", json!({"component": "root"}));
     let [second, third] =
         [20, 40].map(|x| run(&mut s, "occurrence.copy", json!({"component": "Bolt", "translate": [x, 0, 0]}))["occurrence"].clone());
-    run(&mut s, "config.configure", json!({"occurrences": [bolt, second, third]}));
-    let [first, second, third] = [bolt, second, third].map(|occurrence| format!("suppress_occurrence:{occurrence}"));
+    run(&mut s, "config.configure", json!({"occurrences": [bolt, second, third, base]}));
+    let [first, second, third, base] = [bolt, second, third, base].map(|occurrence| format!("suppress_occurrence:{occurrence}"));
     for (name, values) in [
         ("One bolt", json!({&second: true, &third: true})),
         ("Two bolts", json!({&second: true})),
         ("No bolts", json!({&first: true, &second: true, &third: true})),
+        ("Loose", json!({&base: true, &second: true})),
         ("Same", json!({})),
     ] {
         run(&mut s, "config.row", json!({"name": name, "values": values}));
@@ -1873,12 +1874,59 @@ fn a_number_is_listed_only_where_no_configuration_shown_has_it() {
     let base = json!({"sheet": sheet, "view": "top", "scale": "1:1", "position_mm": [120, 80], "configuration": "Two bolts"});
     let top = run(&mut s, "drawing.view.base", base)["view"].clone();
     let why = other_why(&checked(&mut s, json!({})), &sheet);
-    assert!(why.contains("the views on the sheet show `One bolt`, `Two bolts`: activate the configuration this sheet is of"), "{why}");
+    assert!(why.contains("the views on the sheet show `One bolt`, `Two bolts`, where it is \"0.21 kg\" in `One bolt`, \"0.29 kg\" in `Two bolts`: activate the configuration this sheet is of"), "{why}");
     run(&mut s, "drawing.view.edit", json!({"view": top, "set": {"configuration": "Same"}}));
     let reply = checked(&mut s, json!({}));
     assert!(of_kind(&reply, "other_configuration").is_empty(), "the numbers are those of `Same`, which a view shows: {reply}");
 
     with_the_model(&mut s, |s| run(s, "config.activate", json!({"row": "No bolts"})));
     let why = other_why(&checked(&mut s, json!({})), &list);
-    assert!(why.starts_with("it has no row for a part that is in the views: it lists the active configuration `No bolts`"), "{why}");
+    assert!(why.starts_with("it has no row for `Bolt`, which is in the views: it lists the active configuration `No bolts`"), "{why}");
+}
+
+/// A list is told of by its first row in the list's order that differs, whether the list has that row
+/// or not (#43667's review): `Loose` lacks the Base, the first row of `Same`, and has a Bolt less.
+#[test]
+fn a_list_is_told_of_by_its_first_row_that_differs() {
+    let (mut s, _, list, _) = bolted("Same");
+    with_the_model(&mut s, |s| run(s, "config.activate", json!({"row": "Loose"})));
+    let why = other_why(&checked(&mut s, json!({})), &list);
+    assert!(why.starts_with("it has no row for `Base`, which is in the views"), "{why}");
+}
+
+/// A list that gathers by part number keeps its row when a configuration puts another part of that
+/// number in the place of the first (#43667's review): the same numbers are no finding, and a
+/// different quantity is told with the one of the configuration shown, not as a row that isn't there.
+#[test]
+fn a_row_of_a_part_number_is_the_same_row_when_its_parts_change() {
+    let mut s = Session::default();
+    let [left, right] = [("Left", 0), ("Right", 30)].map(|(name, x)| {
+        let at = run(&mut s, "component.create", json!({"name": name}))["occurrence"].clone();
+        let shank = format!("Shank {name}");
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 100, "corner": [x, 0, 0], "operation": "new", "body_name": shank}));
+        run(&mut s, "material.assign", json!({"bodies": [shank], "material": "Steel"}));
+        run(&mut s, "component.metadata.set", json!({"component": name, "part_number": "B-1"}));
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        at
+    });
+    run(&mut s, "config.configure", json!({"occurrences": [left, right]}));
+    let [left, right] = [left, right].map(|occurrence| format!("suppress_occurrence:{occurrence}"));
+    for (name, values) in [("Default", json!({&right: true})), ("Other", json!({&left: true})), ("Both", json!({&left: false, &right: false}))] {
+        run(&mut s, "config.row", json!({"name": name, "values": values}));
+    }
+    run(&mut s, "config.activate", json!({"row": "Default"}));
+    let sheet = run(&mut s, "drawing.create", json!({}))["sheets"][0]["id"].clone();
+    let base = json!({"sheet": sheet, "view": "front", "scale": "1:1", "position_mm": [120, 200], "configuration": "Other"});
+    let view = run(&mut s, "drawing.view.base", base)["view"].clone();
+    let list = run(&mut s, "drawing.table.add", json!({"sheet": sheet, "kind": "parts_list"}))["table"].clone();
+    let reply = checked(&mut s, json!({}));
+    assert!(of_kind(&reply, "other_configuration").is_empty(), "{reply}");
+    // From one part to both of that number, and from both to the one that isn't the first.
+    run(&mut s, "drawing.view.edit", json!({"view": view, "set": {"configuration": "Both"}}));
+    let why = other_why(&checked(&mut s, json!({})), &list);
+    assert!(why.starts_with("its quantity in row 1 is \"1\", ") && why.contains("where it is \"2\""), "{why}");
+    with_the_model(&mut s, |s| run(s, "config.activate", json!({"row": "Both"})));
+    run(&mut s, "drawing.view.edit", json!({"view": view, "set": {"configuration": "Other"}}));
+    let why = other_why(&checked(&mut s, json!({})), &list);
+    assert!(why.starts_with("its quantity in row 1 is \"2\", ") && why.contains("where it is \"1\""), "{why}");
 }

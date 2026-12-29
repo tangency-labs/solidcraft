@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use cad_values::Vec2;
 use serde_json::Value;
-use solidcraft_doc::bom::{Tree, Unmade};
+use solidcraft_doc::bom::{self, Tree, Unmade};
 use solidcraft_doc::config::RowKey;
 use solidcraft_doc::drawing::coverage;
 use solidcraft_doc::drawing::dimension::Status;
@@ -589,27 +589,39 @@ fn lists_without_material(s: &Session, d: &Drawing, sheets: &[u64], tree: &mut T
     out
 }
 
-/// A mass, material or quantity a sheet prints from the design: in a title block's cell, or in a parts
-/// list's row.
+/// The masses, materials and quantities a sheet prints from the design in one place: a title block's
+/// cell, or a parts list's row.
 struct Printed {
     object: CheckedObject,
     /// The cell's name, or the row's key.
     place: String,
-    /// A row's item.
+    /// What a row gathers its parts by ([`gathered_by`]).
+    part: Option<String>,
+    /// A row's item and its name.
     item: Option<String>,
-    field: &'static str,
-    text: String,
+    name: String,
+    /// Each field with its text, and whether text typed over it hides that.
+    values: Vec<(&'static str, String, bool)>,
 }
 
-impl Printed {
-    /// What it is the same number as in another configuration.
-    fn key(&self) -> (&str, &str, &str) {
-        (&self.object.id, &self.place, self.field)
+/// What each of `rows` and the rows under it, in the order of [`bom::Bom::rows_deep`],
+/// gathers its parts by: a part number where the list gathers by those (`by_number`, and `under` for the
+/// rows under them), else its definition. A row's key names its lowest definition, which another
+/// configuration can leave out while the row stays.
+fn gathered_by(rows: &[bom::Row], by_number: bool, under: bool, above: &str, out: &mut Vec<String>) {
+    for row in rows {
+        let part = match row.components.first() {
+            Some(definition) if !by_number || row.part_number.is_empty() => format!("{above}/{definition}:{:?}", row.bom_type),
+            _ => format!("{above}/{:?}:{:?}", row.part_number, row.bom_type),
+        };
+        out.push(part.clone());
+        gathered_by(&row.children, under, under, &part, out);
     }
 }
 
-/// The masses and materials the title block of sheet `at` prints, and the quantities, masses and
-/// materials its parts lists print, as they are in `from`'s design. One typed over isn't the design's.
+/// What the title block of sheet `at` prints of masses and materials, and its parts lists of
+/// quantities, masses and materials, as they are in `from`'s design: each cell, and each row of a list
+/// in its order.
 fn printed(from: &Session, d: &Drawing, at: usize) -> Vec<Printed> {
     let Some(sheet) = d.sheets.get(at) else { return Vec::new() };
     let state = from.model.state();
@@ -617,8 +629,17 @@ fn printed(from: &Session, d: &Drawing, at: usize) -> Vec<Printed> {
     let mut out = Vec::new();
     title_block_text::shown_with(from, &mut tree, d, at, |cell, content, _| {
         let reads = |field: &&str| content.0.iter().any(|part| matches!(part, Part::Field { source: Source::Component, key, .. } if key == *field));
-        if let (None, Some(field)) = (&cell.replaced, ["mass", "material"].into_iter().find(reads)) {
-            out.push(Printed { object: object(CheckedKind::TitleBlock, sheet.id), place: cell.name, item: None, field, text: cell.text });
+        if let Some(field) = ["mass", "material"].into_iter().find(reads) {
+            let typed = cell.replaced.is_some();
+            let values = vec![(field, cell.replaced.unwrap_or(cell.text), typed)];
+            out.push(Printed {
+                object: object(CheckedKind::TitleBlock, sheet.id),
+                place: cell.name,
+                part: None,
+                item: None,
+                name: String::new(),
+                values,
+            });
         }
     });
     for table in d.tables.iter().filter(|table| table.sheet == sheet.id) {
@@ -626,39 +647,71 @@ fn printed(from: &Session, d: &Drawing, at: usize) -> Vec<Printed> {
         if !from.drawn(d, list.of.source).is_ok_and(|on| std::ptr::eq(on, from)) {
             continue;
         }
-        let Ok((rows, _)) = parts_of(from, d, (table, list), &mut tree) else { continue };
+        let Ok((rows, listed)) = parts_of(from, d, (table, list), &mut tree) else { continue };
         let Ok(shown) = table.table.rows_shown(&rows) else { continue };
+        let by_number = list.group == bom::Group::PartNumber;
+        let mut parts = Vec::with_capacity(rows.len());
+        gathered_by(&listed.rows, by_number, by_number || list.view != bom::View::AllLevels, "", &mut parts);
+        // The rows after the list's own are press-in hardware, whose keys name the part itself.
+        let parts: HashMap<&str, String> = rows.iter().map(|row| row.key.as_str()).zip(parts).collect();
         let typed: HashSet<(&str, &str)> = table.table.overrides.iter().map(|over| (over.row.as_str(), over.column.as_str())).collect();
-        for field in ["quantity", "count", "mass", "material"] {
+        let fields = ["quantity", "count", "mass", "material"].map(|field| {
             let reads = |column: &&Column| column.content.0.iter().any(|part| matches!(part, Part::Field { key, .. } if key == field));
-            let columns: Vec<&str> =
-                table.table.columns.iter().filter(|column| column.printed).filter(reads).map(|column| column.name.as_str()).collect();
-            let prints = |key: &str| columns.iter().any(|column| !typed.contains(&(key, *column)));
-            out.extend(shown.iter().filter(|row| prints(&row.key)).map(|row| Printed {
+            let columns = table.table.columns.iter().filter(|column| column.printed).filter(reads).map(|column| column.name.as_str());
+            (field, columns.collect::<Vec<_>>())
+        });
+        for row in shown {
+            let text = |field: &str| row.fields.get(field).cloned().unwrap_or_default();
+            let hidden = |columns: &[&str]| columns.iter().all(|column| typed.contains(&(row.key.as_str(), *column)));
+            let printed = fields.iter().filter(|(_, columns)| !columns.is_empty());
+            out.push(Printed {
                 object: object(CheckedKind::Table, table.id),
                 place: row.key.clone(),
+                part: parts.get(row.key.as_str()).cloned(),
                 item: row.fields.get("item").cloned(),
-                field,
-                text: row.fields.get(field).cloned().unwrap_or_default(),
-            }));
+                name: text("name"),
+                values: printed.map(|(field, columns)| (*field, text(field), hidden(columns))).collect(),
+            });
         }
     }
     out
 }
 
+/// Where each of `now` is in `there`, what the same sheet prints in another configuration: at the same
+/// cell or row, else at the row of the same part ([`Printed::part`]) that is no other's.
+fn found_in(now: &[Printed], there: &[Printed]) -> Vec<Option<usize>> {
+    let places: HashMap<(&str, &str), usize> = there.iter().enumerate().map(|(i, p)| ((p.object.id.as_str(), p.place.as_str()), i)).collect();
+    let mut found: Vec<Option<usize>> = now.iter().map(|p| places.get(&(p.object.id.as_str(), p.place.as_str())).copied()).collect();
+    let taken: HashSet<usize> = found.iter().flatten().copied().collect();
+    let mut parts: HashMap<(&str, &str), Vec<usize>> = HashMap::new();
+    for (i, p) in there.iter().enumerate().rev().filter(|(i, _)| !taken.contains(i)) {
+        if let Some(part) = &p.part {
+            parts.entry((p.object.id.as_str(), part.as_str())).or_default().push(i);
+        }
+    }
+    for (p, at) in now.iter().zip(&mut found).filter(|(_, at)| at.is_none()) {
+        *at = p.part.as_ref().and_then(|part| parts.get_mut(&(p.object.id.as_str(), part.as_str()))?.pop());
+    }
+    found
+}
+
 /// What the title blocks and parts lists on `sheets` print of the design as it is while every view on
 /// the sheet shows another configuration (#43638), where the number is none of those the views show:
-/// each cell, and each list once. A sheet with no view, or with one of the active configuration, or whose
-/// configuration can't be shown (its view says so), has none.
+/// each cell, and each list once, by its first such row. A sheet with no view, or with one of the active
+/// configuration, or whose configuration can't be shown (its view says so), has none.
 fn other_configuration(s: &Session, sessions: &mut ViewSessions, d: &Drawing, sheets: &[u64]) -> Vec<Finding> {
     let mut out = Vec::new();
     for (at, sheet) in d.sheets.iter().enumerate().filter(|(_, sheet)| sheets.contains(&sheet.id)) {
-        // Each configuration its views show, with what a view of it draws; none where one shows the design's own.
+        // Each configuration its views show, with what a view of it draws; none where one shows the
+        // design's own. A position only moves parts, so its copy is read as it is; a motion study can
+        // change the model itself, so a view of one is read without it.
         let views = d.views.iter().filter(|view| view.sheet == sheet.id);
         let choices: Option<BTreeMap<u64, Choice>> = views
             .map(|view| {
-                let choice = sessions.choice(&d.resolve_view(view.id).ok()?);
-                Some((choice.row()?, choice.with_pose(&Pose::Designed)))
+                let view = d.resolve_view(view.id).ok()?;
+                let choice = sessions.choice(&view);
+                let choice = if matches!(view.pose.value, Pose::Study(_)) { choice.with_pose(&Pose::Designed) } else { choice };
+                Some((choice.row()?, choice))
             })
             .collect();
         let Some(choices) = choices.filter(|choices| !choices.is_empty()) else { continue };
@@ -670,8 +723,9 @@ fn other_configuration(s: &Session, sessions: &mut ViewSessions, d: &Drawing, sh
         if there.len() < choices.len() {
             continue;
         }
-        let by_key: Vec<HashMap<_, &str>> = there.iter().map(|all| all.iter().map(|p| (p.key(), p.text.as_str())).collect()).collect();
-        let names: Vec<String> = choices.keys().filter_map(|row| s.doc.configs.row(RowKey::Id(*row))).map(|row| format!("`{}`", row.name)).collect();
+        let found: Vec<Vec<Option<usize>>> = there.iter().map(|there| found_in(&now, there)).collect();
+        let names: Vec<String> =
+            choices.keys().map(|row| s.doc.configs.row(RowKey::Id(*row)).map_or_else(String::new, |row| format!("`{}`", row.name))).collect();
         let (show, activate) = match names.as_slice() {
             [one] => (format!("every view on the sheet shows {one}"), format!("activate {one}")),
             _ => (format!("the views on the sheet show {}", names.join(", ")), "activate the configuration this sheet is of".to_string()),
@@ -681,35 +735,67 @@ fn other_configuration(s: &Session, sessions: &mut ViewSessions, d: &Drawing, sh
             None => "the design as it is now".to_string(),
         };
         let advice = format!("{activate} before the drawing is printed or exported, or show in the views what is active");
-        let mut listed: HashSet<&str> = HashSet::new();
-        for value in &now {
-            if by_key.iter().any(|all| all.get(&value.key()) == Some(&value.text.as_str())) {
-                continue;
-            }
-            let table = value.object.kind == CheckedKind::Table;
-            if table && !listed.insert(&value.object.id) {
-                continue;
-            }
-            let row = value.item.as_ref().map_or_else(String::new, |item| format!(" in row {item}"));
-            let differs = match by_key.as_slice() {
-                [one] => match one.get(&value.key()) {
-                    Some(text) => format!(", where it is \"{text}\""),
-                    None => ", where the list has no such row".to_string(),
-                },
-                _ => String::new(),
+        // Each list's finding so far, with the place of its row: a list is told of by its first. A row
+        // `n` it has is at (n + 1, 0), one it lacks after that row at (n + 1, 1), and at (0, 0) before all.
+        let mut lists: BTreeMap<String, ((usize, usize), Finding)> = BTreeMap::new();
+        for (n, place) in now.iter().enumerate() {
+            let others: Vec<Option<&Printed>> =
+                there.iter().zip(&found).map(|(there, found)| found.get(n).copied().flatten().and_then(|i| there.get(i))).collect();
+            let text_in = |other: Option<&&Printed>, field: &str| other?.values.iter().find(|(f, ..)| *f == field).map(|(_, text, _)| text.clone());
+            let differing = place.values.iter().filter(|(_, _, typed)| !typed).find_map(|(field, text, _)| {
+                let texts: Vec<Option<String>> = others.iter().map(|other| text_in(other.as_ref(), field)).collect();
+                texts.iter().all(|other| other.as_ref() != Some(text)).then_some((*field, text, texts))
+            });
+            let Some((field, text, texts)) = differing else { continue };
+            let row = place.item.as_ref().map_or_else(String::new, |item| format!(" in row {item}"));
+            let differs = match texts.as_slice() {
+                [Some(text)] => format!("where it is \"{text}\""),
+                [None] => "where the list has no such row".to_string(),
+                _ => {
+                    let each = texts.iter().zip(&names).map(|(text, name)| match text {
+                        Some(text) => format!("\"{text}\" in {name}"),
+                        None => format!("no such row in {name}"),
+                    });
+                    format!("where it is {}", each.collect::<Vec<_>>().join(", "))
+                }
             };
-            let why = format!("its {}{row} is \"{}\", from {active}, but {show}{differs}: {advice}", value.field, value.text);
-            let cell = (!table).then(|| value.place.clone());
-            out.push(Finding { cell, item: value.item.clone(), ..finding(FindingKind::OtherConfiguration, sheet.id, value.object.clone(), why) });
-        }
-        // A row every configuration shown has, and the list doesn't: the active one leaves its part out.
-        let have: HashSet<_> = now.iter().map(Printed::key).collect();
-        for value in there.iter().flatten().filter(|value| value.object.kind == CheckedKind::Table && !have.contains(&value.key())) {
-            if by_key.iter().all(|all| all.contains_key(&value.key())) && listed.insert(&value.object.id) {
-                let why = format!("it has no row for a part that is in the views: it lists {active}, but {show}: {advice}");
-                out.push(finding(FindingKind::OtherConfiguration, sheet.id, value.object.clone(), why));
+            let why = format!("its {field}{row} is \"{text}\", from {active}, but {show}, {differs}: {advice}");
+            let told = finding(FindingKind::OtherConfiguration, sheet.id, place.object.clone(), why);
+            if place.object.kind == CheckedKind::Table {
+                lists.entry(place.object.id.clone()).or_insert(((n + 1, 0), Finding { item: place.item.clone(), ..told }));
+            } else {
+                out.push(Finding { cell: Some(place.place.clone()), ..told });
             }
         }
+        // A row every configuration shown has, and the list doesn't: the active one leaves its part
+        // out. Its place is after the row before it there.
+        let mut missing = there.iter().zip(&found).map(|(there, found)| {
+            let at: HashMap<usize, usize> = found.iter().enumerate().filter_map(|(n, i)| Some(((*i)?, n))).collect();
+            let mut before: Option<usize> = None;
+            let mut rows = Vec::new();
+            for (i, row) in there.iter().enumerate().filter(|(_, row)| row.object.kind == CheckedKind::Table) {
+                match at.get(&i) {
+                    Some(n) => before = Some(*n),
+                    None => rows.push((before, row)),
+                }
+            }
+            rows
+        });
+        let first = missing.next().unwrap_or_default();
+        let rest: Vec<_> = missing.collect();
+        let is = |a: &Printed, b: &Printed| a.object.id == b.object.id && (a.place == b.place || a.part.is_some() && a.part == b.part);
+        for (before, row) in first {
+            let place = before.filter(|n| now.get(*n).is_some_and(|before| before.object.id == row.object.id)).map_or((0, 0), |n| (n + 1, 1));
+            if lists.get(&row.object.id).is_some_and(|(told, _)| *told <= place)
+                || !rest.iter().all(|rows| rows.iter().any(|(_, other)| is(row, other)))
+            {
+                continue;
+            }
+            let why = format!("it has no row for `{}`, which is in the views: it lists {active}, but {show}: {advice}", row.name);
+            let told = finding(FindingKind::OtherConfiguration, sheet.id, row.object.clone(), why);
+            lists.insert(row.object.id.clone(), (place, told));
+        }
+        out.extend(lists.into_values().map(|(_, told)| told));
     }
     out
 }
