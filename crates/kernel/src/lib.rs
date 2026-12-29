@@ -1257,6 +1257,7 @@ pub use surface_untrim::untrim;
 pub use surfaces::SheetFacings;
 pub use surfaces::SpaceLoftSection;
 pub use surfaces::as_surface;
+pub use surfaces::closed_sheet_records_its_inside;
 pub use surfaces::copy_faces;
 pub use surfaces::every_face_shown;
 pub use surfaces::extend;

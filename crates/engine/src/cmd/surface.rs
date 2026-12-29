@@ -1817,6 +1817,16 @@ fn thicken_body(s: &mut Session, p: &Value) -> Result<Value> {
         None
     };
     let form_planar_walls = (varying.is_none() && planar.iter().any(|&wall| wall)).then_some(planar);
+    // The outside is promised only where the kernel knows it for every closed sheet: another one would
+    // change sides in the saved design when the kernel learns to read it (scx PF11954).
+    let closed = state
+        .bodies
+        .iter()
+        .filter(|b| (bodies.contains(&b.name) || body_features.contains(&b.feature)) && b.is_closed_sheet())
+        .map(|b| solidcraft_kernel::closed_sheet_records_its_inside(&b.body))
+        .collect::<solidcraft_kernel::Result<Vec<_>>>()
+        .map_err(solidcraft_doc::DocError::from)?;
+    let closed_outside = !closed.is_empty() && closed.into_iter().all(|records| records);
     let kind = FeatureKind::Thicken {
         bodies: bodies.into_iter().map(BodyName).collect(),
         body_features,
@@ -1825,7 +1835,7 @@ fn thicken_body(s: &mut Session, p: &Value) -> Result<Value> {
         places_on,
         distances_saved_with: None,
         symmetric,
-        closed_outside: true,
+        closed_outside,
         form_half_walls,
         form_planar_walls,
         operation,
