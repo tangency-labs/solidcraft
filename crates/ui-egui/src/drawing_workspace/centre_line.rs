@@ -230,7 +230,8 @@ fn place_axis(app: &mut SolveApp, draft: &mut Draft, view: u64, pick: Picked) {
 /// refusal says why, on the status line and in the card, and leaves the set as it was.
 fn change_set(app: &mut SolveApp, draft: &mut Draft, (sheet, view): (u64, u64), kind: SetOf, picked: Vec<Picked>) {
     let removes = draft.picks.as_ref().map(|picks| picks.removes.clone()).unwrap_or_default();
-    match place(app, (&draft.overshoot, draft.from_centre), view, kind, &picked, removes) {
+    let overshoot_mm = overshoot_mm(&app.session.doc, &draft.overshoot);
+    match place(app, (overshoot_mm, draft.from_centre), view, kind, &picked, removes) {
         Ok((removes, overshoot_mm)) => {
             let revision = app.session.revision;
             draft.refused = None;
@@ -254,13 +255,13 @@ fn change_set(app: &mut SolveApp, draft: &mut Draft, (sheet, view): (u64, u64), 
 }
 
 /// Runs, as one undo step, `removes` (the steps that take the set's records off the sheet) and the
-/// steps that put on what `picked` (of `kind`) make in view `view` ([`groups`]), with the card's
-/// overshoot and its choice to start a pitch circle's radial lines at the circle's centre. The
-/// steps that take the new records off again, and the overshoot they were placed with. One pick or
-/// none makes nothing.
+/// steps that put on what `picked` (of `kind`) make in view `view` ([`groups`]), with an overshoot
+/// in millimetres (or why the card's is refused) and the choice to start a pitch circle's radial
+/// lines at the circle's centre. The steps that take the new records off again, and the overshoot
+/// they were placed with. One pick or none makes nothing.
 fn place(
     app: &mut SolveApp,
-    (overshoot, from_centre): (&str, bool),
+    (overshoot_mm, from_centre): (Result<f64, String>, bool),
     view: u64,
     kind: SetOf,
     picked: &[Picked],
@@ -268,7 +269,7 @@ fn place(
 ) -> Result<(Vec<(&'static str, Value)>, f64), String> {
     let groups = if picked.len() < 2 { Vec::new() } else { groups(app, view, kind, picked)? };
     // Only what goes on the sheet reads the overshoot, so a drop is never refused for it.
-    let overshoot_mm = if groups.is_empty() { 0.0 } else { overshoot_mm(&app.session.doc, overshoot)? };
+    let overshoot_mm = if groups.is_empty() { 0.0 } else { overshoot_mm? };
     let view = ids::encode(view);
     let made_from = removes.len();
     let mut steps = removes;
@@ -401,11 +402,19 @@ fn keep_set(app: &mut SolveApp) {
 fn place_as_shown(app: &mut SolveApp, draft: &mut Draft) -> Result<(), String> {
     let Some(picks) = draft.picks.as_ref().filter(|picks| picks.picked.len() >= 2) else { return Ok(()) };
     let same_lines = draft.from_centre == picks.from_centre || !is_circle(picks);
-    if overshoot_mm(&app.session.doc, &draft.overshoot)?.to_bits() == picks.overshoot_mm.to_bits() && same_lines {
+    let overshoot_mm = overshoot_mm(&app.session.doc, &draft.overshoot)?;
+    if overshoot_mm.to_bits() == picks.overshoot_mm.to_bits() && same_lines {
         return Ok(());
     }
+    place_again(app, draft, overshoot_mm)
+}
+
+/// Puts the set on the sheet again, in one undo step, at `overshoot_mm` and with its pitch circle's
+/// radial lines starting where the card says.
+fn place_again(app: &mut SolveApp, draft: &mut Draft, overshoot_mm: f64) -> Result<(), String> {
+    let Some(picks) = &draft.picks else { return Ok(()) };
     let (sheet, view, kind, picked) = (picks.sheet, picks.view, picks.kind, picks.picked.clone());
-    let (removes, overshoot_mm) = place(app, (&draft.overshoot, draft.from_centre), view, kind, &picked, picks.removes.clone())?;
+    let (removes, overshoot_mm) = place(app, (Ok(overshoot_mm), draft.from_centre), view, kind, &picked, picks.removes.clone())?;
     let revision = app.session.revision;
     draft.picks = Some(Picks { sheet, revision, view, kind, picked, removes, overshoot_mm, from_centre: draft.from_centre });
     Ok(())
@@ -477,9 +486,11 @@ pub(super) fn card(app: &mut SolveApp, ctx: &egui::Context) {
         clear: &mut clear,
     };
     let answer = crate::drawing_center_line_tool_panel::placing(app, ctx, rows);
-    // The option changes the pitch circle on the sheet at once.
-    if draft.picks.as_ref().is_some_and(|picks| is_circle(picks) && picks.from_centre != draft.from_centre) {
-        draft.refused = place_as_shown(app, &mut draft).err();
+    // The option changes the pitch circle on the sheet at once, at the overshoot it has: a length
+    // typed since waits for Apply or Finish.
+    let switched = draft.picks.as_ref().filter(|picks| is_circle(picks) && picks.from_centre != draft.from_centre);
+    if let Some(overshoot_mm) = switched.map(|picks| picks.overshoot_mm) {
+        draft.refused = place_again(app, &mut draft, overshoot_mm).err();
         if let Some(why) = &draft.refused {
             draft.from_centre = !draft.from_centre;
             app.set_status(why.clone(), true);
