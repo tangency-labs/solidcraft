@@ -2848,8 +2848,10 @@ pub struct ThreadParams {
     #[serde(default)]
     pub form: Option<Value>,
     /// The thread's tolerance class: one the thread service gives the thread on the face's side (a
-    /// shaft's `6g` or `2A`, a hole's `6H` or `2B`). A modelled thread is made at the middle of its
-    /// tolerances; a cosmetic one carries it for drawings.
+    /// shaft's `6g` or `2A`, a hole's `6H` or `2B`). A side whose standard gives it one tolerance
+    /// with no class letter takes it as `internal` or `external` (a G or Rp hole: `internal`); a
+    /// taper thread takes none. A modelled thread is made at the middle of its tolerances; a
+    /// cosmetic one carries it for drawings.
     /// A class the designation writes after the size (`1/4-20 UNC-2A`) is its class too; given
     /// both, they must agree. Blank text is the same as left out. Needs `designation`.
     #[serde(default)]

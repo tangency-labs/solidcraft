@@ -161,8 +161,13 @@ Rp, Rc or STI thread a hole's; a thread whose standard gives no class (Square, B
 buttress, Pg, the knuckle thread) is made both ways, as a custom thread is. The **class** is one of those the service
 gives the thread on the face's side (`2A` on a shaft, `2B` in a hole; `6g`, `6H`), given as the
 Thread's `class` (a tapped hole's `thread_class`) or written in its designation; a class of the
-other side is refused, naming those it takes. A pipe thread's one tolerance a side (the service
-names it `internal` or `external`) is no class to choose. With a class, the Thread window shows
+other side is refused, naming those it takes. A pipe thread's one tolerance a side, which its
+standard gives no class letter (the service names it `internal` or `external`), is no class to
+choose: the windows offer none. Where it has limits of size, a Thread on that side takes it as its
+`class` all the same, and a refusal of any other class names it: ISO 228-1 gives an internal G
+thread one tolerance and an external one class A or B, so a G hole takes `internal` (G 1: its minor
+diameter 30.291 to 30.931 mm), as an Rp hole and an NPSL thread take theirs. A taper thread's one
+tolerance (R, Rc, NPT) is gauged, with no limits of size: it takes no class. With a class, the Thread window shows
 the limits of size the service gives it (major, pitch and minor diameter, mm), and the Hole window
 the drills it accepts under the drill. A modelled thread is made at the middle of its class
 ([Grooves](#grooves)); on a cosmetic thread the class is carried for drawings.
@@ -175,7 +180,8 @@ so what opens in it (a cross hole, a slot) stays open: a shaft's face to the thr
 diameter, a hole's to its minor. With a tolerance class that is the middle of the class's limits,
 and the groove the service's at the middle of the class (its pitch diameter at the middle of the
 class's limits, with the basic flanks); with no class the basic size and groove. A 6.2 mm shaft
-threaded M6 becomes an M6 shaft, 6 mm over its crests (5.884 mm in 6g). A taper thread's crests
+threaded M6 becomes an M6 shaft, 6 mm over its crests (5.884 mm in 6g), and a G 1 hole is
+30.291 mm across its crests (30.611 mm in `internal`, the middle of its one tolerance). A taper thread's crests
 are its crest cone's, cut from its small end wherever the cone lies inside the face, as the die
 cuts them, so the pipe it is cut on is at least its major diameter (ASME B1.20.1's pipe diameter
 D, 0.840 in for 1/2 NPT; ISO 7-1's gauge diameter, 20.955 mm for R 1/2): a thinner shaft, whose
