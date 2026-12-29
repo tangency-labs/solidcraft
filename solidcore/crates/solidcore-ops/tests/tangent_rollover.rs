@@ -7692,7 +7692,7 @@ fn a_round_past_both_faces_tries_the_two_sharp_rims_together() {
             outer: Loop2::polygon(&points),
             holes: vec![],
         };
-        for r in [5.0_f64, 7.95, 8.0, 8.05, 9.0, 12.0] {
+        for r in [7.95_f64, 8.0, 8.05, 9.0, 12.0] {
             let b =
                 extrude_planar_regions(&plane, std::slice::from_ref(&region), 0.0, 40.0).unwrap();
             let e = edge_at(&b, [0.0, sign * 17.0, 0.0]);
@@ -7710,6 +7710,19 @@ fn a_round_past_both_faces_tries_the_two_sharp_rims_together() {
             // Both original rims remain at E and W, rather than a ledge above E.
             edge_at(&b, [sign * 2.0, 0.0, 0.0]);
             edge_at(&b, [-sign * 1.2, 0.0, 1.6]);
+        }
+        // Each face takes a round of up to 2*2 = 4 by itself. The pair leaves each face at
+        // asin(1/sqrt(5)) - asin(sqrt(3.2)/r): 5.6 degrees at R5, inside the 10 degree tangency
+        // margin of a ball on two edges, so R5 is still refused, naming that limit.
+        let b = extrude_planar_regions(&plane, std::slice::from_ref(&region), 0.0, 40.0).unwrap();
+        let e = edge_at(&b, [0.0, sign * 17.0, 0.0]);
+        match blend(&b, Blend::Round, &[e], &[5.0], &[], Corners::Filled).unwrap_err() {
+            Error::TooLarge {
+                size,
+                why: Some(RoomReason::RailLeavesFace),
+                ..
+            } => assert!((3.9..=4.0).contains(&size), "size={size}"),
+            other => panic!("expected RailLeavesFace TooLarge just below 4, got {other:?}"),
         }
     }
 }
