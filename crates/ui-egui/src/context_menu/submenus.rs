@@ -149,7 +149,11 @@ mod tests {
         let names: Vec<&str> = top(&menu).into_iter().filter(|id| id.starts_with("ui.menu.")).collect();
         let order = ["ui.menu.select", "ui.menu.modify", "ui.menu.inspect", "ui.menu.find_in", "ui.menu.export"];
         assert_eq!(names, order.into_iter().filter(|id| names.contains(id)).collect::<Vec<_>>(), "{what}: the submenus' order");
-        assert!(entries(&h.app, target).iter().any(|row| row.id == "ui.findBrowser" || row.id == "ui.findTimeline"), "{what}");
+        // An agent's pick by id finds a row wherever it stands.
+        let all = entries(&h.app, target);
+        for row in flat.iter().filter(|row| !row.is_sep()) {
+            assert!(all.iter().any(|entry| entry.id == row.id), "{what}: {} can be picked", row.id);
+        }
         menu
     }
 
