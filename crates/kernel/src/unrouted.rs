@@ -184,6 +184,13 @@ pub fn patch_region(plane: &Plane, region: &Region2) -> Result<Body> {
     solidcraft_kernel_solidcore::patch_region(plane, region)
 }
 
+/// [`solidcraft_kernel_solidcore::patch_path`], marking the Loft operation's family used.
+#[allow(clippy::too_many_arguments)]
+pub fn patch_path(path: &PointPath, crown: f64) -> Result<Body> {
+    let _ = which(OpKind::Loft);
+    solidcraft_kernel_solidcore::patch_path(path, crown)
+}
+
 /// [`solidcraft_kernel_solidcore::ruled_chain_edge_direction`].
 pub fn ruled_chain_edge_direction(
     body: &Body,
