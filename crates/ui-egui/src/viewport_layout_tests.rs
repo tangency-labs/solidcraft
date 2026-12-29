@@ -1947,7 +1947,7 @@ fn viewport_manipulation_span_retains_visible_length_from_both_near_axial_views(
 
 #[cfg(feature = "solidcore")]
 #[test]
-fn viewport_manipulation_rolling_turn_drag_paints_a_projected_guide_without_a_chord() {
+fn viewport_manipulation_rolling_turn_keeps_its_projection_during_capture() {
     use crate::viewport::Proj;
     use crate::viewport_manipulation::{Index, Owner, Press};
     use solidcraft_manipulation::Snap;
@@ -1959,29 +1959,43 @@ fn viewport_manipulation_rolling_turn_drag_paints_a_projected_guide_without_a_ch
     cam.set_view(StandardView::Top);
     cam.distance = 1000.0;
     let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(640.0, 640.0));
-    let proj = Proj { cam, vp: cam.view_proj(1.0, 1000.0), rect, bounds: None };
     let view = egui::Id::unique("rolling turn");
     let instance = InstanceEpoch { module: "fixture".into(), instance: 1 };
-    for domain in [TurnDomain::Orientation, TurnDomain::Accumulated] {
+    for (domain, pitch) in
+        [TurnDomain::Orientation, TurnDomain::Accumulated].into_iter().flat_map(|domain| [0.615, 0.045].into_iter().map(move |pitch| (domain, pitch)))
+    {
+        cam.pitch = pitch;
+        cam.yaw = 0.21;
+        let proj = Proj { cam, vp: cam.view_proj(1.0, 1000.0), rect, bounds: None };
+        let radius = crate::gizmo::ring_radius(&proj, Vec3::ZERO).unwrap();
         let canvas = viewport_manipulation_canvas_for_turn(Frame::World, domain);
         let mut index = Index::new(view, proj);
         index.add(&instance, &canvas).unwrap();
+        let key = index.marks().find(|(key, _)| key.operation.as_str() == "fixture/turn").unwrap().0.clone();
+        index.turn_zero(&key, [1.0, 0.0, 0.0]).unwrap();
         let (key, mark) = index.marks().find(|(key, _)| key.operation.as_str() == "fixture/turn").unwrap();
-        let Mark::Turn { pivot, arc, .. } = mark else { panic!("expected Turn") };
+        let Mark::Turn { arc: idle_arc, .. } = mark else { panic!("expected Turn") };
         let start = mark.grip().unwrap();
-        let idle_length = start.distance(arc[0]);
-        let arm = start - *pivot;
-        let destination = *pivot - arm * 0.5 + arm.rot90() * 0.866_025_4;
         let queue = IntentQueue::new();
         let sink = queue.sink(HostInstance::default());
         let press = Press { view, point: start, precision: PointerPrecision::Fine, owner: Owner::Primary };
         let mut drag = index.begin(press, key, 1, &sink, |k| k == key).unwrap();
-        let Candidate::Turn(angle) = drag.update(&index, destination, Snap::Free).unwrap() else { panic!("expected angle") };
-        assert!((angle.abs() - std::f64::consts::TAU / 3.0).abs() < 0.01);
+        assert_eq!(drag.update(&index, start, Snap::Free).unwrap(), Candidate::Turn(0.0));
+        let Mark::Turn { arc, .. } = drag.mark() else { panic!("expected live Turn") };
+        assert_eq!(arc, idle_arc);
+        for degrees in (15..=135).step_by(15) {
+            let radians = f64::from(degrees).to_radians();
+            let world = |angle: f64| proj.on_screen_at([radius * angle.det_cos(), radius * angle.det_sin(), 0.0]).unwrap();
+            let destination = world(radians);
+            let Candidate::Turn(angle) = drag.update(&index, destination, Snap::Free).unwrap() else { panic!("expected angle") };
+            assert!((angle - radians).abs() < 0.01);
+            let Mark::Turn { arc, .. } = drag.mark() else { panic!("expected live Turn") };
+            assert!(arc[0].distance(world(radians - std::f64::consts::FRAC_PI_2)) < 0.01);
+            assert!(arc.last().unwrap().distance(destination) < 0.01);
+        }
         let Mark::Turn { arc, guide, .. } = drag.mark() else { panic!("expected live Turn") };
         let current = drag.mark().grip().unwrap();
-        assert!(current.distance(arc[0]) < idle_length * 0.3);
-        assert!(current.distance(destination) < 0.01);
+        assert_eq!(arc.len(), idle_arc.len());
         assert!(guide.first().unwrap().distance(current) < 0.01);
 
         let ctx = crate::fonts::test_context();

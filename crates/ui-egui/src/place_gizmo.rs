@@ -614,8 +614,8 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painte
         alpha: motion::step_back(&ctx, id("ring_dim"), moving, DIM, DIM_S),
         tint: motion::tint(&ctx, id("ring_tint"), axis, look::core(true), DIM_S),
     };
-    use solidcraft_ui_kit::manipulations::{HandleInk, Mark, ROLLING_TURN_SWEEP};
-    let sweep = if dragging { ROLLING_TURN_SWEEP } else { std::f64::consts::FRAC_PI_2 };
+    use solidcraft_ui_kit::manipulations::{HandleInk, Mark};
+    let sweep = std::f64::consts::FRAC_PI_2;
     let styled_arc =
         std::ptr::eq(sp, &rest::LEGACY).then(|| (0..=48).map(|i| at(angle - sweep * f64::from(48 - i) / 48.0)).collect::<Option<Vec<_>>>()).flatten();
     let styled = styled_arc.is_some();
@@ -625,9 +625,18 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painte
         } else {
             Vec::new()
         };
-        let mut mark = Mark::Turn { pivot: bs, arc, guide, tangent: None, ink: HandleInk::Neutral, style: placement::handle_style() };
+        let mut mark = Mark::Turn {
+            pivot: bs,
+            arc,
+            guide,
+            tangent: None,
+            clearance: None,
+            rolling: true,
+            ink: HandleInk::Neutral,
+            style: placement::handle_style(),
+        };
         if dragging {
-            mark.clear_turn_guide(hit_area(bs));
+            mark.clear_turn_shaft(hit_area(bs));
         }
         let mut painter = painter.clone();
         painter.multiply_opacity(style.alpha);

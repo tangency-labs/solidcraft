@@ -125,9 +125,8 @@ fn project(proj: &Proj, op: &Operation, initial: &Candidate, zero: Option<[f64; 
         (Motion::Turn { axis, domain, .. }, Candidate::Turn(angle)) => {
             let [_, u, v] = vector::unit_ortho_vectors(*axis, zero).ok()?;
             let radius = crate::gizmo::ring_radius(proj, center)?;
-            let rolling = dragging && matches!(domain, TurnDomain::Orientation | TurnDomain::Accumulated);
+            let rolling = matches!(domain, TurnDomain::Orientation | TurnDomain::Accumulated);
             let sweep = match domain {
-                _ if rolling => solidcraft_ui_kit::manipulations::ROLLING_TURN_SWEEP,
                 TurnDomain::Sweep if zero.is_none() => angle.clamp(-std::f64::consts::TAU, std::f64::consts::TAU),
                 _ => std::f64::consts::FRAC_PI_2,
             };
@@ -140,12 +139,12 @@ fn project(proj: &Proj, op: &Operation, initial: &Candidate, zero: Option<[f64; 
             cad_geom::displacement::Turn::new(origin, *axis, sample(proj, *arc.last()?))?;
             let step = if sweep < 0.0 { -0.01 } else { 0.01 };
             let tangent = at(*angle - step).zip(arc.last()).map(|(before, end)| *end - before);
-            let guide = if *domain == TurnDomain::Orientation || rolling {
+            let guide = if *domain == TurnDomain::Orientation || (dragging && rolling) {
                 (0..=96).map(|i| at(*angle + std::f64::consts::TAU * f64::from(i) / 96.0)).collect::<Option<Vec<_>>>().unwrap_or_default()
             } else {
                 Vec::new()
             };
-            Some(Mark::Turn { pivot: screen(origin)?, arc, guide, tangent, ink: ink(*axis), style: handle_style })
+            Some(Mark::Turn { pivot: screen(origin)?, arc, guide, tangent, clearance: None, rolling, ink: ink(*axis), style: handle_style })
         }
         _ => None,
     }
@@ -651,7 +650,6 @@ impl Drag {
                 };
                 if let Some(clearance) = self.turn_clearance {
                     mark.clear_turn_shaft(clearance);
-                    mark.clear_turn_guide(clearance);
                 }
                 (value, Some(mark))
             }

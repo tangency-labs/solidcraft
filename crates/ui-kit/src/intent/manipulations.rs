@@ -10,15 +10,35 @@ use solidcraft_theme::Tokens;
 use solidcraft_ui_intent::{Act, InstanceEpoch, Intent, Node, NodeId, NodeKind, Phase, PointerPrecision, ValueData, ValueNode, ValueType};
 use std::collections::BTreeMap;
 
-/// Visible arc trailing a rolling orientation handle during capture.
-pub const ROLLING_TURN_SWEEP: f64 = 0.36;
-
 #[derive(Clone, Debug)]
 pub enum Mark {
-    Surface { pivot: Pos2, style: HandleStyle },
-    Span { pivot: Pos2, end: Pos2, axis: Vec2, ink: HandleInk, style: HandleStyle },
-    Turn { pivot: Pos2, arc: Vec<Pos2>, guide: Vec<Pos2>, tangent: Option<Vec2>, ink: HandleInk, style: HandleStyle },
-    Plane { pivot: Pos2, axes: [Vec2; 2], inks: [HandleInk; 2], style: HandleStyle },
+    Surface {
+        pivot: Pos2,
+        style: HandleStyle,
+    },
+    Span {
+        pivot: Pos2,
+        end: Pos2,
+        axis: Vec2,
+        ink: HandleInk,
+        style: HandleStyle,
+    },
+    Turn {
+        pivot: Pos2,
+        arc: Vec<Pos2>,
+        guide: Vec<Pos2>,
+        tangent: Option<Vec2>,
+        clearance: Option<Rect>,
+        rolling: bool,
+        ink: HandleInk,
+        style: HandleStyle,
+    },
+    Plane {
+        pivot: Pos2,
+        axes: [Vec2; 2],
+        inks: [HandleInk; 2],
+        style: HandleStyle,
+    },
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -427,16 +447,21 @@ impl Mark {
     }
 
     pub fn hit_grip(&self, point: Pos2, precision: PointerPrecision) -> bool {
-        self.grip().is_some_and(|p| separation(p, point) <= self.grip_radius(precision))
+        !self.turn_clearance().is_some_and(|bounds| bounds.contains(point))
+            && self.grip().is_some_and(|p| separation(p, point) <= self.grip_radius(precision))
     }
 
     pub fn hit(&self, point: Pos2, precision: PointerPrecision) -> bool {
-        self.hit_grip(point, precision) || self.head_bounds().any(|bounds| bounds.contains(point))
+        !self.turn_clearance().is_some_and(|bounds| bounds.contains(point))
+            && (self.hit_grip(point, precision) || self.head_bounds().any(|bounds| bounds.contains(point)))
     }
 
     /// Test the drawn Turn shaft independently of its primary grip and head.
     pub fn hit_turn_arc(&self, point: Pos2, precision: PointerPrecision) -> bool {
-        let Self::Turn { arc, style, .. } = self else { return false };
+        let Self::Turn { arc, style, rolling, .. } = self else { return false };
+        if self.turn_clearance().is_some_and(|bounds| bounds.contains(point)) {
+            return false;
+        }
         let Some(grip) = self.grip() else { return false };
         let t = Tokens::get();
         let Some(arrow) = self.arrows(grip, HandleState::Idle, &t)[0] else { return false };
@@ -444,7 +469,7 @@ impl Mark {
             PointerPrecision::Fine => t.space_8,
             PointerPrecision::Coarse => t.space_12,
         } * style.scale().max(1.0);
-        Self::turn_shaft(arc, grip, arrow, *style, &t).windows(2).any(|pair| {
+        Self::turn_shaft(arc, grip, arrow, *style, &t, *rolling).windows(2).any(|pair| {
             let [from, to] = [pair[0], pair[1]];
             let Some((length, unit)) = cad_geom::vector::length_and_unit(components(to - from)) else { return false };
             let along = cad_geom::vector::dot(components(point - from), unit).clamp(0.0, length);
@@ -453,27 +478,34 @@ impl Mark {
         })
     }
 
-    /// Keep a Turn shaft continuous from its tip back to the last obstruction.
-    /// Trim the shared path so the covered section also stops taking presses.
+    /// Mask the overlapping part of a Turn, retaining its projected path and tip.
     pub fn clear_turn_shaft(&mut self, obstruction: Rect) {
-        let Some(grip) = self.grip() else { return };
-        let t = Tokens::get();
-        let Some(arrow) = self.arrows(grip, HandleState::Drag, &t)[0] else { return };
-        let Self::Turn { arc, guide, .. } = self else { return };
-        let protected = obstruction.expand(arrow.stroke_extent() + t.space_2);
-        if let Some(last) = arc.windows(2).rposition(|pair| Rect::from_two_pos(pair[0], pair[1]).intersects(protected)) {
-            arc.drain(..=last);
-            guide.clear();
+        if let Self::Turn { clearance, .. } = self {
+            *clearance = Some(obstruction.expand(Tokens::get().space_2));
         }
     }
 
-    /// Omit a projected ring that folds across a protected grip.
-    pub fn clear_turn_guide(&mut self, obstruction: Rect) {
-        let Self::Turn { guide, .. } = self else { return };
-        let protected = obstruction.expand(Tokens::get().space_2);
-        if guide.windows(2).any(|pair| Rect::from_two_pos(pair[0], pair[1]).intersects(protected)) {
-            guide.clear();
-        }
+    fn turn_clearance(&self) -> Option<Rect> {
+        if let Self::Turn { clearance, .. } = self { *clearance } else { None }
+    }
+
+    fn turn_overlap_opacity(&self, grip: Pos2, clearance: Rect, t: &Tokens) -> f32 {
+        let reach = t.space_10 * self.style().scale();
+        (1.0 - clearance.distance_to_pos(grip) / reach).clamp(0.0, 1.0)
+    }
+
+    fn outside_turn_clearance(&self, outer: Rect) -> impl Iterator<Item = Rect> {
+        let Some(cut) = self.turn_clearance().map(|bounds| outer.intersect(bounds)).filter(Rect::is_positive) else {
+            return [outer, Rect::NOTHING, Rect::NOTHING, Rect::NOTHING].into_iter().filter(Rect::is_positive);
+        };
+        [
+            Rect::from_min_max(outer.min, egui::pos2(outer.right(), cut.top())),
+            Rect::from_min_max(egui::pos2(outer.left(), cut.bottom()), outer.max),
+            Rect::from_min_max(egui::pos2(outer.left(), cut.top()), egui::pos2(cut.left(), cut.bottom())),
+            Rect::from_min_max(egui::pos2(cut.right(), cut.top()), egui::pos2(outer.right(), cut.bottom())),
+        ]
+        .into_iter()
+        .filter(Rect::is_positive)
     }
 
     pub fn grip_radius(&self, precision: PointerPrecision) -> f32 {
@@ -510,9 +542,9 @@ impl Mark {
                     bounds.push(Rect::from_points(&[*pivot, *end, neck, grip]).expand(arrow.stroke_extent()));
                 }
             }
-            Self::Turn { arc, .. } => {
+            Self::Turn { arc, rolling, .. } => {
                 if let Some(arrow) = a {
-                    let shaft = Self::turn_shaft(arc, grip, arrow, self.style(), &t);
+                    let shaft = Self::turn_shaft(arc, grip, arrow, self.style(), &t, *rolling);
                     bounds.extend(shaft.windows(2).map(|pair| Rect::from_two_pos(pair[0], pair[1]).expand(arrow.stroke_extent())));
                 }
             }
@@ -526,7 +558,11 @@ impl Mark {
             }
             Self::Surface { .. } => {}
         }
-        bounds
+        if self.turn_clearance().is_some_and(|clearance| moving.is_none() || self.turn_overlap_opacity(grip, clearance, &t) == 0.0) {
+            bounds.into_iter().flat_map(|bounds| self.outside_turn_clearance(bounds)).collect()
+        } else {
+            bounds
+        }
     }
 
     fn surface_radius(style: HandleStyle, t: &Tokens) -> f32 {
@@ -612,25 +648,32 @@ impl Mark {
         Some((index, direction(tip - *point)?))
     }
 
-    fn turn_shaft(arc: &[Pos2], grip: Pos2, arrow: Arrow, style: HandleStyle, t: &Tokens) -> Vec<Pos2> {
-        let Some((join, along)) = Self::turn_approach(arc, style, t) else {
-            let back = arrow.points[0].lerp(arrow.points[2], 0.5);
-            return vec![back.lerp(grip, 0.375), grip];
-        };
+    fn turn_shaft(arc: &[Pos2], grip: Pos2, arrow: Arrow, style: HandleStyle, t: &Tokens, rolling: bool) -> Vec<Pos2> {
         let Some(tip) = arc.last() else { return Vec::new() };
         let offset = grip - *tip;
-        let pre = arc[..join].iter().rev().find(|&&point| separation(arc[join], point) >= t.space_3 * style.scale());
-        // Near a reversal the projected return leg can double back over the
-        // incoming stroke. Keep the final approach instead of drawing a cusp.
-        let first = if pre
-            .and_then(|before| direction(arc[join] - *before))
-            .is_some_and(|incoming| cad_geom::vector::dot(components(incoming), components(along)) < 0.0)
-        {
-            join
+        if let Some((join, along)) = Self::turn_approach(arc, style, t) {
+            // Replace the final approach with the short head-aligned leg. Earlier
+            // bends can foreshorten without dropping the preceding shaft.
+            let first = if rolling {
+                0
+            } else {
+                let pre = arc[..join].iter().rev().find(|&&point| separation(arc[join], point) >= t.space_3 * style.scale());
+                if pre
+                    .and_then(|before| direction(arc[join] - *before))
+                    .is_some_and(|incoming| cad_geom::vector::dot(components(incoming), components(along)) < 0.0)
+                {
+                    join
+                } else {
+                    0
+                }
+            };
+            arc[first..=join].iter().map(|point| *point + offset).chain(std::iter::once(grip)).collect()
+        } else if rolling && arc.iter().any(|point| *point != *tip) {
+            arc.iter().map(|point| *point + offset).collect()
         } else {
-            0
-        };
-        arc[first..=join].iter().map(|point| *point + offset).chain(std::iter::once(grip)).collect()
+            let back = arrow.points[0].lerp(arrow.points[2], 0.5);
+            vec![back.lerp(grip, 0.375), grip]
+        }
     }
     /// Paint the projected mark using its idle, hover or capture style.
     pub fn paint(&self, p: &Painter, hover: bool, moving: Option<Pos2>) {
@@ -707,31 +750,46 @@ impl Mark {
                     arrow.paint_fixed(p, &[neck, grip], (short && *end != *pivot).then_some([*pivot, *end]), *pivot, color, style);
                 }
             }
-            Self::Turn { arc, guide, ink, .. } => {
+            Self::Turn { arc, guide, rolling, ink, .. } => {
                 let color = style.color(*ink, state, &t);
-                if (hover || moving.is_some()) && guide.len() >= 12 {
-                    let active = moving.is_some();
-                    let guide_color = if active { t.handle_neutral[0] } else { color };
-                    let guide_ink = Stroke::new(t.space_10 * 0.13 * scale, guide_color.gamma_multiply(0.74));
-                    // Orientation guides start at the tip. Their last quarter
-                    // coincides with the idle arc. A rolling drag has a shorter arc.
-                    let end = if active {
-                        guide.len() - (guide.len() as f64 * ROLLING_TURN_SWEEP / std::f64::consts::TAU).ceil() as usize - 2
+                let shaft = a.map(|arrow| Self::turn_shaft(arc, grip, arrow, style, &t, *rolling));
+                let paint_arrow = |p: &Painter| {
+                    if let Some((arrow, shaft)) = a.zip(shaft.as_deref()) {
+                        arrow.paint(p, shaft, None, color);
                     } else {
-                        guide.len() * 3 / 4 - 2
-                    };
-                    let gap = if active { t.space_4 * 1.25 } else { t.space_4 };
-                    round_guide(p, &guide[3..end], guide_ink, Stroke::NONE, t.space_4 * scale, gap * scale);
-                }
-                if let Some(arrow) = a {
-                    arrow.paint(p, &Self::turn_shaft(arc, grip, arrow, style, &t), None, color);
-                } else {
-                    let casing = style.casing(&t);
-                    let radius = t.space_4 * scale;
-                    if visible_width(casing) > 0.0 {
-                        p.circle_filled(grip, radius + casing.width, casing.color);
+                        let casing = style.casing(&t);
+                        let radius = t.space_4 * scale;
+                        if visible_width(casing) > 0.0 {
+                            p.circle_filled(grip, radius + casing.width, casing.color);
+                        }
+                        p.circle_filled(grip, radius, color);
                     }
-                    p.circle_filled(grip, radius, color);
+                };
+                for clip in self.outside_turn_clearance(p.clip_rect()) {
+                    let p = p.with_clip_rect(clip);
+                    if (hover || moving.is_some()) && guide.len() >= 12 {
+                        let active = moving.is_some();
+                        let guide_color = if active { t.handle_neutral[0] } else { color };
+                        let guide_ink = Stroke::new(t.space_10 * 0.13 * scale, guide_color.gamma_multiply(0.74));
+                        // Orientation guides start at the tip. Their last quarter
+                        // coincides with the same painted arc in every state.
+                        let end = guide.len() * 3 / 4 - 2;
+                        let gap = if active { t.space_4 * 1.25 } else { t.space_4 };
+                        round_guide(&p, &guide[3..end], guide_ink, Stroke::NONE, t.space_4 * scale, gap * scale);
+                    }
+                    paint_arrow(&p);
+                }
+                if moving.is_some()
+                    && let Some(clearance) = self.turn_clearance()
+                {
+                    // Give the captured arrow priority as it enters the mask.
+                    // Fade the covered part in before the tip crosses its edge.
+                    let opacity = self.turn_overlap_opacity(grip, clearance, &t);
+                    if opacity > 0.0 {
+                        let mut inside = p.with_clip_rect(p.clip_rect().intersect(clearance));
+                        inside.multiply_opacity(opacity);
+                        paint_arrow(&inside);
+                    }
                 }
             }
             Self::Plane { axes, inks, .. } => {

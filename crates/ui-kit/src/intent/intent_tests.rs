@@ -886,7 +886,16 @@ fn viewport_manipulation_marks_survive_a_scaled_view_without_hover() {
             ink: HandleInk::WorldX,
             style: HandleStyle::themed(&t),
         },
-        Mark::Turn { pivot: turn, arc, guide: Vec::new(), tangent: None, ink: HandleInk::WorldZ, style: HandleStyle::themed(&t) },
+        Mark::Turn {
+            pivot: turn,
+            arc,
+            guide: Vec::new(),
+            tangent: None,
+            clearance: None,
+            rolling: true,
+            ink: HandleInk::WorldZ,
+            style: HandleStyle::themed(&t),
+        },
         Mark::Plane {
             pivot: pos2(464.0, 118.0),
             axes: [vec2(1.0, 0.0), vec2(0.0, -1.0)],
@@ -1016,6 +1025,8 @@ fn viewport_handle_style_draws_and_picks_all_arrowheads() {
                 arc: vec![pivot + vec2(0.0, -40.0), pivot + vec2(29.0, -29.0), pivot + vec2(40.0, 0.0)],
                 guide: Vec::new(),
                 tangent: None,
+                clearance: None,
+                rolling: true,
                 ink: HandleInk::WorldZ,
                 style,
             },
@@ -1068,8 +1079,16 @@ fn viewport_handle_style_draws_and_picks_all_arrowheads() {
             && circle.radius > tokens.space_14)));
 
     let zero_tip = pivot + vec2(40.0, 0.0);
-    let zero =
-        Mark::Turn { pivot, arc: vec![zero_tip; 3], guide: Vec::new(), tangent: Some(vec2(0.0, 1.0)), ink: HandleInk::Neutral, style: default };
+    let zero = Mark::Turn {
+        pivot,
+        arc: vec![zero_tip; 3],
+        guide: Vec::new(),
+        tangent: Some(vec2(0.0, 1.0)),
+        clearance: None,
+        rolling: true,
+        ink: HandleInk::Neutral,
+        style: default,
+    };
     assert_eq!(zero.grip(), Some(zero_tip));
     assert_eq!(handle_layers(&draw(&zero, false, None), Color32::BLACK).len(), 1);
 
@@ -1097,8 +1116,8 @@ fn viewport_handle_style_rounds_caps_joins_and_short_guides() {
     let arc = vec![pivot, pos2(44.0, 47.0), pos2(50.0, 64.0)];
     let marks = [
         Mark::Span { pivot, end: pivot + vec2(2.0, 0.0), axis: vec2(1.0, 0.0), ink: HandleInk::Neutral, style },
-        Mark::Turn { pivot, arc: arc.clone(), guide: Vec::new(), tangent: None, ink: HandleInk::Neutral, style },
-        Mark::Turn { pivot, arc: vec![arc[2]], guide: Vec::new(), tangent: None, ink: HandleInk::Neutral, style },
+        Mark::Turn { pivot, arc: arc.clone(), guide: Vec::new(), tangent: None, clearance: None, rolling: true, ink: HandleInk::Neutral, style },
+        Mark::Turn { pivot, arc: vec![arc[2]], guide: Vec::new(), tangent: None, clearance: None, rolling: true, ink: HandleInk::Neutral, style },
         Mark::Plane { pivot, axes: [vec2(1.0, 0.0), vec2(0.0, 1.0)], inks: [HandleInk::Neutral; 2], style },
     ];
     let cx = context();
@@ -1224,6 +1243,8 @@ fn viewport_handle_style_turn_uses_the_visible_approach_past_a_grazing_cusp() {
         arc: vec![pos2(63.0, 64.0), pos2(88.0, 64.5), pos2(101.0, 64.9), tip],
         guide: Vec::new(),
         tangent: Some(vec2(-0.2, 0.01)),
+        clearance: None,
+        rolling: true,
         ink: HandleInk::Neutral,
         style: HandleStyle::themed(&t),
     };
@@ -1283,10 +1304,13 @@ fn viewport_handle_style_turn_clears_the_covered_shaft_for_paint_and_hit() {
         arc: (1..=16).map(|i| pos2(i as f32 * 7.0, 60.0)).collect(),
         guide: Vec::new(),
         tangent: Some(vec2(1.0, 0.0)),
+        clearance: None,
+        rolling: true,
         ink: HandleInk::Neutral,
         style: HandleStyle::themed(&solidcraft_theme::Tokens::get()),
     };
-    let hidden = pos2(21.0, 60.0);
+    let hidden = pos2(45.0, 60.0);
+    let far_side = pos2(21.0, 60.0);
     let visible = pos2(84.0, 60.0);
     assert!(mark.hit_turn_arc(hidden, PointerPrecision::Fine));
     let grip = mark.grip();
@@ -1294,8 +1318,44 @@ fn viewport_handle_style_turn_clears_the_covered_shaft_for_paint_and_hit() {
     mark.clear_turn_shaft(obstruction);
     assert_eq!(mark.grip(), grip);
     assert!(!mark.hit_turn_arc(hidden, PointerPrecision::Fine));
+    assert!(mark.hit_turn_arc(far_side, PointerPrecision::Fine));
     assert!(mark.hit_turn_arc(visible, PointerPrecision::Fine));
     assert!(mark.obstacle_bounds(PointerPrecision::Fine, None).iter().all(|bounds| !bounds.intersects(obstruction)));
+}
+
+#[test]
+fn viewport_handle_style_turn_keeps_the_captured_head_visible_inside_the_mask() {
+    use egui::{Rect, Shape, pos2, vec2};
+    use manipulations::{HandleInk, HandleStyle, Mark};
+
+    let t = solidcraft_theme::Tokens::get();
+    let tip = pos2(64.0, 60.0);
+    let mut mark = Mark::Turn {
+        pivot: tip,
+        arc: (1..=12).map(|i| pos2(i as f32 * 5.0 + 4.0, 60.0)).collect(),
+        guide: Vec::new(),
+        tangent: Some(vec2(1.0, 0.0)),
+        clearance: None,
+        rolling: true,
+        ink: HandleInk::Neutral,
+        style: HandleStyle::themed(&t),
+    };
+    let obstruction = Rect::from_center_size(tip, vec2(34.0, 34.0));
+    mark.clear_turn_shaft(obstruction);
+    assert!(!mark.hit(tip, PointerPrecision::Fine));
+    let ctx = context();
+    let rect = Rect::from_min_size(egui::Pos2::ZERO, vec2(160.0, 120.0));
+    let frame = |moving| {
+        ctx.run_ui(egui::RawInput { screen_rect: Some(rect), ..Default::default() }, |ui| {
+            mark.paint(ui.painter(), false, moving);
+        })
+    };
+    assert!(frame(None).shapes.iter().all(|entry| !entry.clip_rect.contains(tip) || !matches!(entry.shape, Shape::Mesh(_))));
+    assert!(
+        frame(Some(tip)).shapes.iter().any(|entry| {
+            entry.clip_rect.contains(tip) && matches!(&entry.shape, Shape::Mesh(mesh) if mesh.calc_bounds().expand(2.0).contains(tip))
+        })
+    );
 }
 #[test]
 fn viewport_manipulation_labels_clamp_in_their_own_pane() {
