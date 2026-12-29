@@ -3557,8 +3557,8 @@ fn rename_body(s: &mut Session, p: &Value) -> Result<Value> {
 /// The names `body.rename` gives `bodies` (#12341): each in turn takes the first of `name`,
 /// `name (2)`, `name (3)`… that is its own name now, or that no body has (the listed ones
 /// included, as they are renamed one after another), no Remove feature and no settings of a body
-/// that is gone keep, no used-up body had beside them ([`used_up_names`]), and no earlier body of
-/// the list took.
+/// that is gone keep, no used-up body had beside them ([`used_up_names`]), no feature uses together
+/// with one of them ([`named_beside`]), and no earlier body of the list took.
 fn numbered_names(s: &Session, olds: &[String], name: &str) -> Vec<String> {
     let st = s.model.state();
     // Sets, not lists: with up to MAX_RENAMED_BODIES bodies, each trying many candidates, a
@@ -3572,6 +3572,8 @@ fn numbered_names(s: &Session, olds: &[String], name: &str) -> Vec<String> {
     }
     taken.extend(kept.iter().map(String::as_str));
     taken.extend(used_up_names(s, olds, |n| n.starts_with(name)).into_keys());
+    let beside = named_beside(s, olds);
+    taken.extend(beside.keys().map(String::as_str));
     let mut given: HashSet<String> = HashSet::with_capacity(olds.len());
     let mut out: Vec<String> = Vec::with_capacity(olds.len());
     for old in olds {
@@ -3639,6 +3641,36 @@ fn used_up_names<'a>(s: &'a Session, sources: &[String], wanted: impl Fn(&str) -
             (!only_own_target).then_some((name, at))
         })
         .collect()
+}
+
+/// The bodies that features use together with one of the `sources`, by name, each with the first such
+/// feature's name: the other targets of a join, the other bodies of a pattern. A body in no result (its
+/// feature is suppressed or fails) is among them. With a source renamed to such a name the feature
+/// would use one name twice, and the bodies are gone once both are built (#41557).
+///
+/// A Combine doesn't count: it refuses such a name itself ([`remap_feature_bodies`]).
+fn named_beside(s: &Session, sources: &[String]) -> BTreeMap<String, String> {
+    let st = s.model.state();
+    // Per source: the feature that made it, and the first feature whose name for it means that body.
+    let mut made: std::collections::HashMap<&str, (u64, usize)> = std::collections::HashMap::new();
+    for source in sources {
+        let Some(maker) = join_piece_owner(s, &st, source).or_else(|| st.body(source).map(|b| b.feature)) else { continue };
+        let at = s.doc.features.iter().position(|f| f.id == maker);
+        made.insert(source, (maker, first_reference(s, at, source, &split_pieces(s, maker))));
+    }
+    let mut beside = BTreeMap::new();
+    for (i, f) in s.doc.features.iter().enumerate().filter(|(_, f)| !matches!(f.kind, FeatureKind::Combine { .. })) {
+        let mut names = f.participants.clone();
+        names.extend(f.kind.input_bodies());
+        names.extend(solidcraft_doc::feature_face_anchor_bodies(f));
+        let renamed = |name: &String| made.get(name.as_str()).is_some_and(|(maker, from)| f.id != *maker && *from <= i);
+        if names.iter().any(renamed) {
+            for name in names.into_iter().filter(|name| !renamed(name)) {
+                beside.entry(name).or_insert_with(|| f.name.clone());
+            }
+        }
+    }
+    beside
 }
 
 /// Whether a feature past the history marker makes a body called `name`: no result shows that body,
@@ -4015,6 +4047,24 @@ fn split_pieces(s: &Session, fid: u64) -> Vec<String> {
     after.bodies.iter().filter(|b| b.split_from.is_some() && !had(&b.name)).map(|b| b.name.clone()).collect()
 }
 
+/// The index of the first feature whose `old` is the body that the feature at `at` made (`split`: the
+/// pieces a join there split off). A name can be freed and used again: Remove History removes the
+/// body its kept features build and gives its base feature the same name, as does opening a design
+/// whose rebuild differs (#30886). The features up to the last one whose result has no body of the
+/// old name refer to an earlier body of that name.
+fn first_reference(s: &Session, at: Option<usize>, old: &str, split: &[String]) -> usize {
+    let Some(at) = at else { return 0 };
+    // A join can use up a body and give a piece its name: before the join, the name is that body's.
+    if split.iter().any(|piece| piece == old) {
+        return at;
+    }
+    // Up to its conversion, the name is the mesh's, which keeps it (#31973).
+    if s.doc.features.get(at).is_some_and(|f| matches!(f.kind, FeatureKind::MeshConvert { .. })) {
+        return at;
+    }
+    s.doc.features.iter().take(at).rposition(|g| s.model.result(g.id).is_some_and(|r| r.state.body(old).is_none())).map_or(0, |i| i + 1)
+}
+
 /// Apply one or more validated `(old, target)` body renames on producer feature `fid` in a
 /// single document pass: pins later counted/derived bodies, updates `fid`'s stored names
 /// (`FrameMember`, `Pattern`, or default/`Import` slots), remaps every other feature via
@@ -4142,28 +4192,7 @@ fn apply_feature_body_renames(
             .collect();
     }
 
-    // A name can be freed and used again: Remove History removes the body its kept features build
-    // and gives its base feature the same name, as does opening a design whose rebuild differs
-    // (#30886). The features up to the last one whose result has no body of the old name refer
-    // to an earlier body of that name, and keep it.
-    let first_ref: BTreeMap<&str, usize> = pairs
-        .iter()
-        .map(|(old, _)| {
-            let from = at.map_or(0, |at| {
-                // A join can use up a body and give a piece its name: before the join, the name is
-                // that body's.
-                if split.contains(old) {
-                    return at;
-                }
-                // Up to its conversion, the name is the mesh's, which keeps it (#31973).
-                if s.doc.features.get(at).is_some_and(|f| matches!(f.kind, FeatureKind::MeshConvert { .. })) {
-                    return at;
-                }
-                s.doc.features.iter().take(at).rposition(|g| s.model.result(g.id).is_some_and(|r| r.state.body(old).is_none())).map_or(0, |i| i + 1)
-            });
-            (old.as_str(), from)
-        })
-        .collect();
+    let first_ref: BTreeMap<&str, usize> = pairs.iter().map(|(old, _)| (old.as_str(), first_reference(s, at, old, &split))).collect();
 
     let d = s.doc_mut();
     for ((id, made, kept, left_out, layout), pins) in later.iter().zip(later_pins) {
@@ -4353,8 +4382,9 @@ fn apply_feature_body_renames(
 
 /// Rename the body `given` (or the body a placed copy's name shows) to `name`. With
 /// `move_removed`, a body a Remove feature removed, or another feature used up, under `name` moves
-/// aside first ([`move_removed_body_aside`]), and the name is refused when it can't. Without it, the
-/// name of a removed body is refused, and that of a used-up body is not looked at.
+/// aside first ([`move_removed_body_aside`]), and the name is refused when it can't. So is the name of a
+/// body that a feature uses together with this one ([`named_beside`]). Without `move_removed`, the name of a
+/// removed body is refused, and that of a used-up or suppressed body is not looked at.
 pub(super) fn rename_one(s: &mut Session, cmd: &str, given: &str, name: &str, move_removed: bool) -> Result<BodyRenamed> {
     // A placed copy's name (`KB (K:2)`, the name the browser lists a pasted placement's body by)
     // means the body it shows, as appearance.assign takes it (#9740): renaming it renames that body,
@@ -4393,6 +4423,14 @@ pub(super) fn rename_one(s: &mut Session, cmd: &str, given: &str, name: &str, mo
             false
         }
     };
+    if move_removed && let Some(user) = named_beside(s, std::slice::from_ref(&old)).get(name) {
+        return Err(bad(
+            cmd,
+            format!(
+                "`{user}` uses both `{old}` and a body called `{name}` that isn't in the model now (its feature is suppressed or fails), so they can't share that name; choose a different body name"
+            ),
+        ));
+    }
     let previous = s.doc.clone();
     let st = s.model.state();
     let placed = s.doc.body_frames_with_source(&st);
@@ -6967,6 +7005,70 @@ mod tests {
         assert_eq!(names(&s), ["A", "B (2)"]);
         assert_eq!(combined_by(&s, "JoinB").1, ["B"]);
         assert!(s.model.results.iter().all(|r| r.error.is_none()));
+    }
+
+    /// Boxes `A` and `peg`, 20 x 12 x 8 each, that overlap by 8, and `JoinBox`, 8 x 6 x 8 and 6 of it
+    /// above them, which joins them: 3,360 mm³ in one body. `Boxpeg`, which makes `peg`, is suppressed.
+    fn joined_with_a_suppressed_target() -> Session {
+        let mut s = Session::default();
+        for (name, x) in [("A", 0), ("peg", 12)] {
+            run(
+                &mut s,
+                "solid.box",
+                json!({"length": 20, "width": 12, "height": 8, "corner": [x, 0, 0], "operation": "new", "body_name": name, "name": format!("Box{name}")}),
+            );
+        }
+        run(
+            &mut s,
+            "solid.box",
+            json!({"length": 8, "width": 6, "height": 8, "corner": [10, 3, 6], "operation": "join", "targets": ["A", "peg"], "name": "JoinBox"}),
+        );
+        assert!((volume_of(&mut s, "A") - 3360.0).abs() < 1e-6);
+        run(&mut s, "timeline.suppress", json!({"features": ["Boxpeg"], "suppressed": true}));
+        assert_eq!(names(&s), ["A"]);
+        s
+    }
+
+    /// A join uses `A` and the suppressed `peg` (#41557): with A renamed to `peg` it would use one name
+    /// twice, and all bodies were gone without a message. The rename says which feature needs both and
+    /// changes nothing; a list takes the next free number. Either way the join is whole again once `peg`
+    /// is back.
+    #[test]
+    fn renaming_a_body_to_the_name_of_a_suppressed_body_joined_with_it_is_refused() {
+        for list in [false, true] {
+            let mut s = joined_with_a_suppressed_target();
+            let before = serde_json::to_value(&*s.doc).unwrap();
+            let kept = if list {
+                run(&mut s, "body.rename", json!({"bodies": ["A"], "name": "peg"}));
+                "peg (2)"
+            } else {
+                let error = s.execute("body.rename", &json!({"body": "A", "name": "peg"})).unwrap_err().to_string();
+                assert!(error.contains("`JoinBox`") && error.contains("`A`") && error.contains("`peg`"), "{error}");
+                assert_eq!(serde_json::to_value(&*s.doc).unwrap(), before);
+                "A"
+            };
+            assert_eq!(names(&s), [kept]);
+            run(&mut s, "timeline.suppress", json!({"features": ["Boxpeg"], "suppressed": false}));
+            assert_eq!(names(&s), [kept]);
+            assert!(s.model.results.iter().all(|r| r.error.is_none()));
+            let volume = volume_of(&mut s, kept);
+            assert!((volume - 3360.0).abs() < 1e-6, "{volume}");
+        }
+    }
+
+    /// The name of a suppressed body that no feature uses together with the renamed one stays free, in
+    /// both forms, as the alternatives of a configuration table need. The join's own two bodies stay
+    /// apart.
+    #[test]
+    fn renaming_a_body_to_the_name_of_a_suppressed_body_nothing_uses_with_it_is_accepted() {
+        for params in [json!({"body": "D", "name": "peg"}), json!({"bodies": ["D"], "name": "peg"})] {
+            let mut s = joined_with_a_suppressed_target();
+            run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [60, 0, 0], "operation": "new", "body_name": "D"}));
+            let renamed = run(&mut s, "body.rename", params);
+            assert_eq!(renamed["name"], "peg", "{renamed}");
+            assert_eq!(names(&s), ["A", "peg"]);
+            assert!((volume_of(&mut s, "peg") - 1000.0).abs() < 1e-6);
+        }
     }
 
     /// #28147 as users meet it: a body is split, one piece removed, and the kept piece takes the
