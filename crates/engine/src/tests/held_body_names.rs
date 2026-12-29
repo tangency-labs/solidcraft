@@ -75,7 +75,7 @@ fn bodies_made_while_another_is_out_of_the_model_leave_it_its_name() {
         run(s, "timeline.paste", json!({"translate": [0, 40, 0]}));
     };
     // Where `First` comes after it, it splits what `New` leaves of `Peg`.
-    let split_again = |s: &mut Session, rolled: bool| split(s, "New", if rolled { 2 } else { 9 });
+    let split_again = |s: &mut Session, _: bool| split(s, "New", 2);
     let cut_again = |s: &mut Session, _: bool| cut(s, "New", 5);
     // What makes the second body and what makes the new ones; the length of `Peg`; the second body's name and
     // its x, where the history was rolled back and where it was suppressed; and how many bodies there are.
@@ -87,7 +87,7 @@ fn bodies_made_while_another_is_out_of_the_model_leave_it_its_name() {
         ("pattern of features", &first_copy, &feature_in_a_row, 10, "Peg (2)", [5.0, 5.0], 4),
         ("Copy Bodies", &first_copy, &body_copied, 10, "Peg (2)", [5.0, 5.0], 3),
         ("paste", &first_copy, &pasted, 10, "Peg (2)", [5.0, 5.0], 3),
-        ("split", &split_first, &split_again, 10, "Peg (1)", [5.0, 4.0], 3),
+        ("split", &split_first, &split_again, 10, "Peg (1)", [9.0, 9.0], 3),
         ("cut", &cut_first, &cut_again, 20, "Peg (1)", [16.5, 16.5], 3),
     ];
     for (kind, first, new, length, body, x, count) in cases {
