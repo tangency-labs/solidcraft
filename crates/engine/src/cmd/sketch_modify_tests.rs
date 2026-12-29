@@ -11427,8 +11427,11 @@ fn closed_control_point_spline_draws_and_extrudes_to_one_profile() {
 /// 4 x 3 x 2 plate (z = -1 to 1) and an outline on z = 0 extruded 2 up and joined to it (`Letter`).
 /// The outline is the 2 x 1 rectangle with the cubic x = 3t - t^3, y = h t^3 for its lower side.
 /// It was drawn with h = 0.5, which builds, and its last control point then moved to h = 0.01,
-/// where the cubic turns tightest just inside its end and 0.69.0 refused the extrude. It is refused
-/// today too: the design opens with its plate and its error as they were saved, and nothing changes.
+/// where the cubic turns tightest just inside its end and 0.69.0 refused the extrude. The union
+/// cusp heal now builds that extrude: the design still opens with its plate as it was saved, the
+/// recheck reports that Plate came out differently and keeps it, and Use Rebuilt Body shows the
+/// joined body. The outline's area is 2 - h/4 mm2 (the cubic below y = 1), and its extrusion over
+/// the plate's upper 1 mm adds 2 - h/4 mm3 to the 24 mm3 plate.
 #[test]
 fn an_outline_turning_sharply_beside_its_end_refused_by_0_69_0_opens_as_saved() {
     let plate = 24.0;
@@ -11439,8 +11442,12 @@ fn an_outline_turning_sharply_beside_its_end_refused_by_0_69_0_opens_as_saved() 
     run(&mut opened, "doc.open", json!({"path": path}));
     assert!((volume(&mut opened) - plate).abs() < 1e-9 && refused(&opened), "shown as 0.69.0 saved it: {}", volume(&mut opened));
     let said = opened.settle_recheck(true).join(" ");
-    assert!(!said.contains("came out differently"), "{said}");
-    assert!((volume(&mut opened) - plate).abs() < 1e-9 && refused(&opened), "made again the same: {}", volume(&mut opened));
+    assert!(said.contains("Plate came out differently") && said.contains("The body as it was saved is kept"), "{said:?}");
+    assert!((volume(&mut opened) - plate).abs() < 1e-9, "kept as saved: {}", volume(&mut opened));
+    run(&mut opened, "timeline.use_rebuilt", json!({}));
+    let joined = plate + (2.0 - 0.01 / 4.0);
+    assert!((volume(&mut opened) - joined).abs() < 1.7e-5, "{} for {joined}", volume(&mut opened));
+    assert!(!refused(&opened), "the sharp outline extrudes and joins");
 }
 
 /// `extrude-sharp-beside-an-end-built-after-0.72.0.sc` was saved by a development build after 0.72.0
