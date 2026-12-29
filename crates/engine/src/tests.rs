@@ -3533,6 +3533,7 @@ mod tab_slot_moved_saved;
 mod tangent_split_refused_saved;
 mod thickened_large_disc_saved;
 mod thickened_loft_steps_saved;
+mod thickened_bent_tube_end;
 mod thickened_slot_cover_saved;
 mod thin_lens_saved;
 mod thin_lofts_join_refused_saved;
