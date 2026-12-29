@@ -241,6 +241,31 @@ fn linked_face_at(old: &ModelBody, new: &ModelBody, name: &str, point: Vec3) -> 
     candidates.next().is_none().then_some(found)
 }
 
+/// The one face of `state` that `target` is, as an attachment finds it: by its certificate, since the
+/// name of a linked face's piece is only the name its pieces share.
+fn target_face<'a>(design: &Document, state: &'a ModelState, target: &ConfigFaceTarget) -> Option<(&'a ModelBody, usize)> {
+    let body = state.bodies.iter().find(|b| b.definition_name() == target.body)?;
+    match design.configuration_face_indices(body, target).ok()?.as_slice() {
+        [face] => Some((body, *face)),
+        _ => None,
+    }
+}
+
+/// Whether `new` and `old` are the same face: each lies in the other, and their areas are the same (a
+/// hole that is gone, or a new one, does not show on the outer edge).
+fn same_place(new: (&ModelBody, usize), old: (&ModelBody, usize)) -> bool {
+    let area = |(body, face): (&ModelBody, usize)| body.body.face_area(face).ok().flatten();
+    let same = area(new).zip(area(old)).is_some_and(|(a, b)| (a - b).abs() <= 1e-6 * a.max(b));
+    same && lies_in_face(new, old) && lies_in_face(old, new)
+}
+
+/// Whether every edge of face `new` lies on face `old`.
+fn lies_in_face((new, face): (&ModelBody, usize), (old, whole): (&ModelBody, usize)) -> bool {
+    let edges = new.body.face_edge_polylines(face);
+    let on = |p: &Vec3| old.body.point_lies_on_face(whole, *p, 1e-6).ok().flatten().is_some();
+    !edges.is_empty() && edges.iter().flatten().all(on)
+}
+
 // Each wall of a between-faces origin has its own pick, independent of the inner snap.
 fn joint_face_picks(snap: &mut crate::joints::Snap) -> Vec<(&mut String, Vec3)> {
     use crate::joints::Snap;
@@ -768,9 +793,36 @@ impl Document {
                 }
             }
         }
+        if let Some(design) = doc.filter(|_| linked) {
+            self.rename_attached_outlines(design, before, after());
+        }
         warnings.retain(|warning| !warning.starts_with(OWN_LOOK));
         warnings.extend(flat_lost);
         warnings
+    }
+
+    /// Gives the outline a sketch projected from the face it is on that face's new name, where the
+    /// sketch's attachment has another name now than in `design`: the outline is read only while
+    /// both name the same face (#43684). The attachment is found by its place, which another face of
+    /// the same plane can have taken when the part changed: the outline follows only where the face is
+    /// the one it was, in the same place and of the same size, so it is asked for again otherwise.
+    fn rename_attached_outlines(&mut self, design: &Document, before: &ModelState, after: &ModelState) {
+        for feature in &mut self.features {
+            let FeatureKind::Sketch { plane, sketch } = &mut feature.kind else { continue };
+            let Some(now) = plane_face_anchor(plane).map(|anchor| &anchor.target) else { continue };
+            let Some(FeatureKind::Sketch { plane: was, .. }) = design.feature(feature.id).map(|f| &f.kind) else { continue };
+            let Some(was) = plane_face_anchor(was).map(|anchor| &anchor.target).filter(|was| was.name != now.name) else { continue };
+            let faces = target_face(design, before, was).zip(target_face(design, after, now));
+            if !faces.is_some_and(|(old, new)| same_place(new, old)) {
+                continue;
+            }
+            for link in sketch.links.iter_mut().filter(|link| link.auto_face) {
+                let on_it = matches!(&link.source, solidcraft_sketch::LinkSource::Face { body, .. } if *body == was.body);
+                if on_it && link.face_name.as_deref().is_some_and(|name| crate::persistent_name::same_face(name, &was.name)) {
+                    link.face_name = Some(now.name.clone());
+                }
+            }
+        }
     }
 
     /// Compute the canonical face name and unique `FaceCertificate::Imported` for `old_face_name`

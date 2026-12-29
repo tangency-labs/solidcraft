@@ -2316,6 +2316,155 @@ mod tests {
         assert!(defers(&rows));
     }
 
+    /// A spline wall turned off level, cut square to its rulings by a plane turned with it: the
+    /// turn's rounding leaves the net's rows a hair off their heights, and the section is still
+    /// the isocurve with the profile's own knots, not a curve fitted along it. A row off its
+    /// height, or off the translate, by more than rounding still defers.
+    #[test]
+    fn a_turned_walls_square_section_keeps_the_profiles_knots() {
+        use crate::nurbs::math::CPoint;
+        use crate::surface::plane::spline_section;
+
+        let k = Kernel::default();
+        let profile = [
+            (0.0, -80.0),
+            (100.0, 90.0),
+            (300.0, -130.0),
+            (450.0, 60.0),
+            (600.0, -40.0),
+        ];
+        let knots = [0.0, 0.0, 0.0, 0.0, 0.5, 1.0, 1.0, 1.0, 1.0];
+        let mut uneven = 0;
+        for degrees in [1.0_f64, 37.0, 73.0, 118.0, 160.0] {
+            for axis in [
+                Vec3::new(1.0, 2.0, 3.0),
+                Vec3::new(-2.0, 1.0, 0.5),
+                Vec3::new(0.3, -1.0, 7.0),
+            ] {
+                let axis = axis.unitize().unwrap();
+                let angle = degrees.to_radians();
+                let (sin, cos) = (det::sin(angle), det::cos(angle));
+                let turn =
+                    |p: Vec3| p * cos + axis.cross(p) * sin + axis * (axis.dot(p) * (1.0 - cos));
+                let up = turn(Vec3::Z);
+                let row = |z: f64| -> Vec<CPoint> {
+                    profile
+                        .map(|(x, y)| CPoint::from_point(turn(Vec3::new(x, y, z))))
+                        .to_vec()
+                };
+                let rows = [row(0.0), row(300.0)];
+                let make = |rows: &[Vec<CPoint>]| {
+                    let ruling = [0.0, 0.0, 300.0, 300.0];
+                    BSplineSurface::from_data(1, 4, 1, 3, 3, 8, rows, &ruling, &knots).unwrap()
+                };
+                let box_ = Extent2d::from_bounds(-2000.0, -2000.0, 2000.0, 2000.0);
+                let plane = Plane::new(
+                    turn(Vec3::new(0.0, 0.0, 150.0)),
+                    turn(Vec3::X),
+                    turn(Vec3::Y),
+                    Vec2::new(1.0, 1.0),
+                    &box_,
+                );
+                let cut = |rows: &[Vec<CPoint>]| {
+                    let wall = make(rows);
+                    let domain = wall.natural_uv_domain();
+                    spline_section::intersect(&k, &wall, &domain, &plane, &box_, 1e-6).unwrap()
+                };
+                let section = cut(&rows).unwrap();
+                assert_eq!(section.curve_types, [TsectCurveType::Crossing]);
+                let c = &section.curves_3d[0];
+                let CurveKind::BSpline(spline) = c.kind() else {
+                    panic!("the section is the wall's isocurve");
+                };
+                let net = spline.gw_nurb().unwrap();
+                assert_eq!((net.degree(), net.knots()), (3, &knots[..]));
+                for (p, (x, y)) in net.cpts().iter().zip(profile) {
+                    let expected = turn(Vec3::new(x, y, 150.0));
+                    assert!(Vec3::new(p.x, p.y, p.z).distance(expected) < 1e-11);
+                }
+                let origin = plane.position().origin();
+                let normal = plane.position().z_axis();
+                let height = |p: &CPoint| (Vec3::new(p.x, p.y, p.z) - origin).dot(normal);
+                #[allow(clippy::float_cmp)] // whether the turn's rounding shows at all
+                if rows[1].iter().any(|p| height(p) != height(&rows[1][0])) {
+                    uneven += 1;
+                }
+                // The end of a row 1e-9 off its height, and off the translate along the row.
+                for off in [up, turn(Vec3::X)] {
+                    let mut bent = rows.clone();
+                    let p = &mut bent[1][4];
+                    *p = CPoint::from_point(Vec3::new(p.x, p.y, p.z) + off * 1e-9);
+                    assert!(cut(&bent).is_none());
+                }
+            }
+        }
+        assert!(
+            uneven > 10,
+            "the turns must leave the rows uneven: {uneven}"
+        );
+    }
+
+    /// A turned wall whose isocurve is no edge's curve is left to the general way: a profile with
+    /// a kink, one with a bend far too tight for its length, and one of more waves than the walk
+    /// round a face's edges steps along. The same walls without those keep their isocurve.
+    #[test]
+    fn a_turned_wall_with_a_kink_a_tight_bend_or_many_waves_defers() {
+        use crate::nurbs::math::CPoint;
+        use crate::surface::plane::spline_section;
+
+        let k = Kernel::default();
+        let axis = Vec3::new(1.0, 2.0, 3.0).unitize().unwrap();
+        let angle = 37.0_f64.to_radians();
+        let (sin, cos) = (det::sin(angle), det::cos(angle));
+        let turn = |p: Vec3| p * cos + axis.cross(p) * sin + axis * (axis.dot(p) * (1.0 - cos));
+        let box_ = Extent2d::from_bounds(-2000.0, -2000.0, 2000.0, 2000.0);
+        let plane = Plane::new(
+            turn(Vec3::new(0.0, 0.0, 2.0)),
+            turn(Vec3::X),
+            turn(Vec3::Y),
+            Vec2::new(1.0, 1.0),
+            &box_,
+        );
+        // cubic pieces from point to point, each `lean` high a third of the way from its ends
+        let has_section = |points: &[(f64, f64)], lean: f64| {
+            let (&(first, _), pieces) = (points.first().unwrap(), points.len() - 1);
+            let mut profile = vec![*points.first().unwrap()];
+            let mut knots = vec![first; 4];
+            for w in points.windows(2) {
+                let [(x, y), (u, v)] = [w[0], w[1]];
+                let third = (u - x) / 3.0;
+                profile.extend([(x + third, y + lean), (u - third, v + lean), (u, v)]);
+                knots.extend([u; 3]);
+            }
+            knots.push(knots[knots.len() - 1]);
+            let row = |z: f64| -> Vec<CPoint> {
+                let place = |&(x, y): &(f64, f64)| turn(Vec3::new(x, y, z));
+                profile.iter().map(place).map(CPoint::from_point).collect()
+            };
+            let last = 3 * pieces;
+            let ruling = [0.0, 0.0, 5.0, 5.0];
+            let rows = [row(0.0), row(5.0)];
+            let wall =
+                BSplineSurface::from_data(1, last, 1, 3, 3, last + 4, &rows, &ruling, &knots)
+                    .unwrap();
+            let domain = wall.natural_uv_domain();
+            spline_section::intersect(&k, &wall, &domain, &plane, &box_, 1e-6)
+                .unwrap()
+                .is_some()
+        };
+        let waves = |halves: u32, high: f64| -> Vec<(f64, f64)> {
+            let point = |i: u32| (1.5 * f64::from(i), if i % 2 == 0 { 0.0 } else { high });
+            (0..=halves).map(point).collect()
+        };
+        // level at every point, so smooth there; `lean` makes a corner of it
+        assert!(has_section(&waves(4, 3.0), 0.0));
+        assert!(!has_section(&waves(4, 3.0), 1.0));
+        // 400 mm up in 1.5 mm: the crest's radius is a thousandth of a millimetre
+        assert!(!has_section(&waves(4, 400.0), 0.0));
+        assert!(has_section(&waves(20, 3.0), 0.0));
+        assert!(!has_section(&waves(21, 3.0), 0.0));
+    }
+
     /// #22808: multi-span degree-1 translated closed spline extrusion (such as a periodic
     /// spline wall extended during `local_operation` face offset): the exact isocurve and
     /// both UV curves are extracted in both UV orders, both strictly inside a span and at an
