@@ -2155,6 +2155,13 @@ fn sketch_items(app: &SolveApp, id: u64, in_viewport: bool) -> Vec<Item> {
         act("ui.findTimeline", "Find in Timeline", "rollback").with(find),
     ];
     items.retain(|item| parts || item.id != "component.move_sketches.to_parts");
+    // Where the sketch's dimensions show over the model, their names can too (#34527).
+    if (dims || app.viewport.edit_dimensions == Some(id))
+        && let Some(at) = items.iter().position(|item| item.id == "ui.sketchDims")
+    {
+        let label = if app.ui.dimension_names { tr!(app, "ui.hide_dimension_names") } else { tr!(app, "ui.show_dimension_names") };
+        items.insert(at + 1, act("ui.dimensionNames", label, "dimension").with(json!({ "sketch": id })));
+    }
     if ink {
         items.splice(0..0, stroke_edit_items(app).into_iter().chain([Item::sep()]));
     }
@@ -4932,6 +4939,7 @@ mod tests {
             "ui.hideSketch",
             "ui.showSketch",
             "ui.sketchDims",
+            "ui.dimensionNames",
             "ui.sketchProfile",
             "ui.isolateOccurrence",
             "ui.setHome",

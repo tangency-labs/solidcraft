@@ -662,6 +662,10 @@ pub struct UiState {
     /// A Sketch Palette display choice, never a saved Preferences row or geometry edit.
     #[serde(skip)]
     pub dimension_hide_design_unit: bool,
+    /// Whether those labels start with the dimension's parameter name, `d1 = 40.00 mm` (#34527).
+    /// A display choice of the Sketch Palette and the sketch's menu, like the one above.
+    #[serde(skip)]
+    pub dimension_names: bool,
     /// Show only constraints of selected geometry in the Sketch Palette (view-only).
     #[serde(skip)]
     pub constraint_glyphs_selected_only: bool,
@@ -740,6 +744,7 @@ impl UiState {
             blend_curve_continuity,
             ribbon_context,
             dimension_hide_design_unit,
+            dimension_names,
             constraint_glyphs_selected_only,
             sketch_open_view,
             ..
@@ -751,6 +756,7 @@ impl UiState {
         self.blend_curve_continuity = *blend_curve_continuity;
         self.ribbon_context.clone_from(ribbon_context);
         self.dimension_hide_design_unit = *dimension_hide_design_unit;
+        self.dimension_names = *dimension_names;
         self.constraint_glyphs_selected_only = *constraint_glyphs_selected_only;
         self.sketch_open_view = *sketch_open_view;
         self.last_shaded_style = now.shaded_style();
@@ -779,6 +785,7 @@ impl Default for UiState {
             view_angles_lock_roll: false,
             palette_open: false,
             dimension_hide_design_unit: false,
+            dimension_names: false,
             constraint_glyphs_selected_only: false,
             sketch_open_view: Default::default(),
             dark: true,

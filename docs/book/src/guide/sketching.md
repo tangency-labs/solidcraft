@@ -859,6 +859,11 @@ A dimension the sketch can't take, because the geometry is already fixed by othe
 and dimensions, is added as a driven (reference) dimension instead: it is shown in
 parentheses, measures the sketch, and has no value to edit.
 
+To see what an expression calls each dimension, turn on **Show dimension names** under **More** in
+the Sketch Palette: a dimension then reads `d1 = 40.00 mm`. For a finished sketch, choose **Show
+Dimension** and then **Show Dimension Names** in its right-click menu. It is one switch for all
+sketches, off when SolidCraft starts, and changes nothing in the design.
+
 For **Coincident**, pick two points, a point and a curve (in either order), or two
 distinct straight lines. Two lines join their closest pair of endpoints; the first
 picked line stays in place when the existing constraints allow it. Pick endpoints

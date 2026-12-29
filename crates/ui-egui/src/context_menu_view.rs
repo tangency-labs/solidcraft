@@ -158,6 +158,7 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, bodies: &[String],
                 }
             }
         }
+        "ui.dimensionNames" => app.ui.dimension_names = !app.ui.dimension_names,
         "ui.sketchProfile" => {
             if let Some(id) = id_of(p, "sketch") {
                 if app.session.visibility.hidden_profiles.contains(&id) {

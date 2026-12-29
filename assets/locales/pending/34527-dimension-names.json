@@ -1,0 +1,50 @@
+{
+  "en": {
+    "ui.hide_dimension_names": "Hide Dimension Names",
+    "ui.palette_dimension_names": "Show dimension names",
+    "ui.palette_dimension_names_tip": "Puts each dimension's parameter name before its value (d1 = 40 mm)",
+    "ui.show_dimension_names": "Show Dimension Names"
+  },
+  "ar": {
+    "ui.hide_dimension_names": "إخفاء أسماء الأبعاد",
+    "ui.palette_dimension_names": "إظهار أسماء الأبعاد",
+    "ui.palette_dimension_names_tip": "يضع اسم معلمة كل بُعد قبل قيمته (d1 = 40 mm)",
+    "ui.show_dimension_names": "إظهار أسماء الأبعاد"
+  },
+  "de": {
+    "ui.hide_dimension_names": "Maßnamen ausblenden",
+    "ui.palette_dimension_names": "Maßnamen anzeigen",
+    "ui.palette_dimension_names_tip": "Setzt den Parameternamen jedes Maßes vor seinen Wert (d1 = 40 mm)",
+    "ui.show_dimension_names": "Maßnamen anzeigen"
+  },
+  "he": {
+    "ui.hide_dimension_names": "הסתרת שמות המידות",
+    "ui.palette_dimension_names": "הצגת שמות המידות",
+    "ui.palette_dimension_names_tip": "מציב את שם הפרמטר של כל מידה לפני הערך שלה (d1 = 40 mm)",
+    "ui.show_dimension_names": "הצגת שמות המידות"
+  },
+  "ja": {
+    "ui.hide_dimension_names": "寸法名を隠す",
+    "ui.palette_dimension_names": "寸法名を表示",
+    "ui.palette_dimension_names_tip": "各寸法の値の前にパラメーター名を表示します (d1 = 40 mm)",
+    "ui.show_dimension_names": "寸法名を表示"
+  },
+  "ko": {
+    "ui.hide_dimension_names": "치수 이름 숨기기",
+    "ui.palette_dimension_names": "치수 이름 표시",
+    "ui.palette_dimension_names_tip": "각 치수의 값 앞에 매개변수 이름을 표시합니다 (d1 = 40 mm)",
+    "ui.show_dimension_names": "치수 이름 표시"
+  },
+  "vi": {
+    "ui.hide_dimension_names": "Ẩn tên kích thước",
+    "ui.palette_dimension_names": "Hiện tên kích thước",
+    "ui.palette_dimension_names_tip": "Đặt tên tham số của mỗi kích thước trước giá trị của nó (d1 = 40 mm)",
+    "ui.show_dimension_names": "Hiện tên kích thước"
+  },
+  "zh": {
+    "ui.hide_dimension_names": "隐藏尺寸名称",
+    "ui.palette_dimension_names": "显示尺寸名称",
+    "ui.palette_dimension_names_tip": "在每个尺寸的值前显示其参数名称 (d1 = 40 mm)",
+    "ui.show_dimension_names": "显示尺寸名称"
+  }
+}

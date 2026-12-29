@@ -6693,13 +6693,12 @@ pub(crate) fn sketch_dims(
         let tolerance = c.tolerance.as_ref().map(|t| t.suffix(|v| if angle { v.to_degrees() } else { v * unit_scale })).unwrap_or_default();
         let label =
             crate::dim_view::frame_label(&frame, &c.kind, expr, reference, units, app.preferences.length_decimals, app.preferences.angle_decimals);
-        let galley = painter.layout_no_wrap(
-            crate::dim_view::count_prefix(c.count, asme)
-                + crate::dim_view::canvas_label(label, units, app.ui.dimension_hide_design_unit).as_str()
-                + tolerance.as_str(),
-            crate::dim_view::model_value_font(app),
-            col,
-        );
+        let text = crate::dim_view::count_prefix(c.count, asme)
+            + crate::dim_view::canvas_label(label, units, app.ui.dimension_hide_design_unit).as_str()
+            + tolerance.as_str();
+        // An annotation plane's dimensions are the part's own notes: they stay as they are read.
+        let text = crate::dim_view::named_label(text, c, app.ui.dimension_names && !annotation);
+        let galley = painter.layout_no_wrap(text, crate::dim_view::model_value_font(app), col);
         let size = crate::dim_view::model_value_size(&galley);
         let half = Vec2::new(f64::from(size.x) * 0.5 * px, f64::from(size.y) * 0.5 * px);
         let lay = dim_layout_reaching(&frame, c.text.or_else(|| default_text(&frame, middle, px, half)), px, half, dim_reach(sk, &c.kind));

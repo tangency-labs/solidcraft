@@ -3920,6 +3920,51 @@ fn show_dimension_on_a_used_up_sketch_draws_its_dimensions() {
     assert!(crate::dim_view::model_drawn().is_empty(), "Hide Dimension hides them");
 }
 
+/// The menu's Show Dimension Names, there once the sketch's dimensions show, puts each dimension's
+/// parameter name before its value over the model and in the open sketch (#34527). It is a view
+/// choice, off to start with: the design and its undo steps stay as they are, and a double-click
+/// on the longer text still opens the value.
+#[test]
+fn shown_dimension_names_stand_before_the_values() {
+    let (mut h, sketch) = plate_used_up();
+    let names = |h: &Harness| {
+        crate::context_menu::items(&h.app, &crate::context_menu::Target::Sketch { id: sketch }).into_iter().find(|i| i.id == "ui.dimensionNames")
+    };
+    assert!(names(&h).is_none(), "no dimensions show, so there is nothing to name");
+    toggle_sketch_dimensions(&mut h, sketch);
+    assert_eq!(model_text_shape(&h, "d1").galley.text(), "fx: 20.00 mm", "off to start with");
+    let (saved, undo) = (h.app.session.doc.to_json(), h.app.session.undo.len());
+    let show = names(&h).expect("the sketch's menu offers the names");
+    assert_eq!(show.label, "Show Dimension Names");
+    crate::context_menu::run_item(&mut h.app, &show, egui::pos2(0.0, 0.0));
+    h.settle();
+    assert_eq!(model_text_shape(&h, "d1").galley.text(), "d1 = fx: 20.00 mm");
+    assert_eq!(model_text_shape(&h, "d2").galley.text(), "d2 = 10.00 mm");
+    assert_eq!((h.app.session.doc.to_json(), h.app.session.undo.len()), (saved, undo), "only the view changed");
+    let at = model_text(&h, "d2");
+    h.step(&json!({"click":at,"double":true})).unwrap();
+    assert!(crate::dim_view::editing() && h.widget("Dimension: d2").is_some(), "the value opens as before");
+    crate::dim_view::cancel();
+    h.settle();
+    let hide = names(&h).unwrap();
+    assert_eq!(hide.label, "Hide Dimension Names");
+    crate::context_menu::run_item(&mut h.app, &hide, egui::pos2(0.0, 0.0));
+    h.settle();
+    assert_eq!(model_text_shape(&h, "d2").galley.text(), "10.00 mm");
+}
+
+/// A driven dimension is called by the name it was given, and has none before that (#34527).
+#[test]
+fn a_driven_dimension_shows_only_a_name_it_was_given() {
+    let mut c: solidcraft_engine::sketch::Constraint = serde_json::from_value(json!({"id": "k1", "type": "radius", "c": 0, "value": 5.0})).unwrap();
+    let named = |c: &solidcraft_engine::sketch::Constraint, on| crate::dim_view::named_label("(R5.00 mm)".into(), c, on);
+    c.driven = true;
+    assert_eq!(named(&c, true), "(R5.00 mm)");
+    c.driven_param = Some("bore".into());
+    assert_eq!(named(&c, true), "bore = (R5.00 mm)");
+    assert_eq!(named(&c, false), "(R5.00 mm)");
+}
+
 /// A sketch the user hid with its eye keeps its dimensions hidden too, Show Dimension on or not;
 /// showing the sketch again draws them.
 #[test]

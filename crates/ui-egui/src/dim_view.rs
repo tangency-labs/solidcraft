@@ -2572,6 +2572,17 @@ pub(crate) fn canvas_label(label: String, design_unit: &str, hide_design_unit: b
     label
 }
 
+/// `label` with the dimension's parameter name before it, `d1 = 40.00 mm`, while names are shown
+/// (`UiState::dimension_names`, #34527): what another dimension's or a feature's expression calls
+/// it. A driven dimension has a name only once it was given one; without one its label stays.
+pub(crate) fn named_label(label: String, c: &solidcraft_engine::sketch::Constraint, names: bool) -> String {
+    let name = if c.driven { c.driven_param.as_deref() } else { c.param.as_deref() };
+    match name.filter(|_| names) {
+        Some(name) => format!("{name} = {label}"),
+        None => label,
+    }
+}
+
 /// Draw the active sketch's dimensions and remember where they are for picking.
 pub fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter, proj: &Proj) {
     DRAFT_TEXT.with(|d| d.set(None));
@@ -2732,15 +2743,14 @@ pub fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter, proj: &P
         } else {
             crate::prefs::dimension_colour(&app.preferences, c.driven)
         };
-        let galley = painter.layout_no_wrap(
-            canvas_label(
-                frame_label(&frame, &c.kind, expr, c.driven, &app.session.doc.units, app.preferences.length_decimals, app.preferences.angle_decimals),
-                &app.session.doc.units,
-                app.ui.dimension_hide_design_unit,
-            ),
-            font.clone(),
-            col,
+        let label = canvas_label(
+            frame_label(&frame, &c.kind, expr, c.driven, &app.session.doc.units, app.preferences.length_decimals, app.preferences.angle_decimals),
+            &app.session.doc.units,
+            app.ui.dimension_hide_design_unit,
         );
+        // A dimension still being placed has no name of its own yet.
+        let label = named_label(label, c, app.ui.dimension_names && !is_draft);
+        let galley = painter.layout_no_wrap(label, font.clone(), col);
         let size = galley.size() + vec2(6.0, 2.0);
         let half = Vec2::new(f64::from(size.x) * 0.5 * px, f64::from(size.y) * 0.5 * px);
         // Unplaced linear dimensions sit outside the shape they measure.

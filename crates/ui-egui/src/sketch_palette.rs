@@ -669,6 +669,8 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
     let mut set: Option<(String, bool)> = None;
     let hide_design_unit = app.ui.dimension_hide_design_unit;
     let mut toggle_hide_design_unit = false;
+    let names_shown = app.ui.dimension_names;
+    let mut toggle_names = false;
     // Snap to point-cloud samples (#14352): a drawing mode, so it sits under Snap here and not in
     // Preferences; kept for the next sketch. Only a design with a point cloud shows it, so the
     // palette is as tall as before for every other design.
@@ -988,6 +990,13 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
             // only its visible part: the palette scrolls, and a row scrolled out of view must not
             // take canvas clicks below a short palette (#29994 review)
             auto_row = Some(egui::Rect::from_x_y_ranges(ui.max_rect().x_range(), top..=ui.min_rect().bottom()).intersect(ui.clip_rect()));
+            toggle_names = crate::ui_kit::checkbox_row_with_help(
+                ui,
+                "dimension_names",
+                tr!("ui.palette_dimension_names"),
+                names_shown,
+                tr!("ui.palette_dimension_names_tip"),
+            );
             toggle_selected_only =
                 crate::ui_kit::checkbox_row(ui, "constraint_glyphs_selected_only", tr!("ui.palette_constraint_glyphs_selected_only"), selected_only);
             picks_inside_clicked = crate::ui_kit::checkbox_row_with_help(
@@ -1104,6 +1113,9 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
     if toggle_hide_design_unit {
         // A view-only palette choice; never modify the sketch or its undo history.
         app.ui.dimension_hide_design_unit = !hide_design_unit;
+    }
+    if toggle_names {
+        app.ui.dimension_names = !names_shown;
     }
     if toggle_selected_only {
         app.ui.constraint_glyphs_selected_only = !selected_only;
@@ -1299,6 +1311,32 @@ mod tests {
         h.call("ui.set", json!({"perspective": false}));
         h.call("ui.set", json!({"layout": "docked"}));
         assert!(h.app.ui.dimension_hide_design_unit, "ui.set keeps the palette's display choice");
+    }
+
+    /// Show dimension names, under More, names the open sketch's dimensions beside their values
+    /// (#34527): off to start with, no edit of the sketch, and kept through `ui.set`.
+    #[test]
+    fn sketch_palette_shows_dimension_names_beside_the_values() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+        h.app.run("sketch.line", json!({"points": [[0, 0], [40, 0]]})).unwrap();
+        h.app.run("sketch.dimension", json!({"entities": ["l1"], "value": 40})).unwrap();
+        h.settle();
+        let width = || crate::dim_view::text_rects()[0].1.width();
+        let plain = width();
+        assert!(!h.app.ui.dimension_names, "values alone stay the default");
+        let more = crate::scenario::handle_at("sketch_palette:options_fold").expect("more sketch options");
+        h.call("ui.click", json!({"x": more.x, "y": more.y}));
+        h.settle();
+        let undo = h.app.session.undo.len();
+        let at = crate::scenario::handle_at("sketch_palette:toggle:dimension_names").expect("the names' row is under More");
+        h.call("ui.click", json!({"x": at.x, "y": at.y}));
+        h.settle();
+        assert!(h.app.ui.dimension_names);
+        assert!(width() > plain + 10.0, "the name stands beside the value");
+        assert_eq!(h.app.session.undo.len(), undo, "changing a view label never edits geometry");
+        h.call("ui.set", json!({"perspective": false}));
+        assert!(h.app.ui.dimension_names, "ui.set keeps the palette's display choice");
     }
 
     #[test]
