@@ -3727,12 +3727,9 @@ fn said_by_features(s: &mut Session) -> Vec<(String, String)> {
     rows.iter().map(|f| (f["name"].as_str().unwrap_or_default().to_string(), texts(f))).filter(|(_, said)| said != "||").collect()
 }
 
-/// #44107: a design opened with its saved model says what it said before it was saved: that a cut split a
-/// body, that a join kept bodies apart with the action that joins them, and that a hole's start moved. So
-/// does one whose file kept the final state only, and one in which a piece was renamed since; Compute All
-/// changes none of it. A model saved without the list opens as before, and one with a damaged list is refused.
-#[test]
-fn an_opened_design_says_what_its_features_said_when_it_was_saved() {
+/// The design of #44107: a Plate the Slot cuts in two, a Block the Second only touches along an edge, and a
+/// Pad with a Hole that starts 10 mm above it.
+fn design_that_says_three_things() -> Session {
     let mut s = Session::default();
     for (command, params) in [
         ("solid.box", json!({"length": 60, "width": 40, "height": 20, "operation": "new", "body_name": "Plate", "name": "Plate"})),
@@ -3753,6 +3750,16 @@ fn an_opened_design_says_what_its_features_said_when_it_was_saved() {
     ] {
         s.execute(command, &params).unwrap_or_else(|e| panic!("{command}: {e}"));
     }
+    s
+}
+
+/// #44107: a design opened with its saved model says what it said before it was saved: that a cut split a
+/// body, that a join kept bodies apart with the action that joins them, and that a hole's start moved. So
+/// does one whose file kept the final state only; Compute All changes none of it. A model saved without the
+/// list opens as before, and one with a damaged list is refused.
+#[test]
+fn an_opened_design_says_what_its_features_said_when_it_was_saved() {
+    let mut s = design_that_says_three_things();
     let said = said_by_features(&mut s);
     assert_eq!(said.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>(), ["Slot", "Second", "Hole"], "{said:?}");
     assert!(said[0].1.contains("split `Plate` into 2 bodies") && said[1].1.ends_with("|Make one body") && said[2].1.contains("10 mm"), "{said:?}");
@@ -3767,16 +3774,6 @@ fn an_opened_design_says_what_its_features_said_when_it_was_saved() {
     assert_eq!(said_by_features(&mut opened), said);
     let mut thinned = Session::opened((*s.doc).clone(), Some(&final_state_only(&saved)));
     assert_eq!(said_by_features(&mut thinned), said);
-
-    // A piece renamed: the note names it, with its volume, now, opened and rebuilt.
-    let piece = s.model.state().bodies.iter().map(|b| b.name.clone()).find(|name| name.starts_with("Plate (")).unwrap();
-    s.execute("body.rename", &json!({"body": piece, "name": "Offcut"})).unwrap();
-    let renamed = said_by_features(&mut s);
-    assert!(renamed[0].1.contains("`Offcut` (") && !renamed[0].1.contains('?') && !renamed[0].1.contains(&piece), "{renamed:?}");
-    let mut opened = Session::opened((*s.doc).clone(), Some(&s.model.saved(&s.doc).unwrap()));
-    assert_eq!(said_by_features(&mut opened), renamed);
-    opened.execute("timeline.compute_all", &json!({})).unwrap();
-    assert_eq!(said_by_features(&mut opened), renamed);
 
     // As a model saved before.
     let mut older = s.model.saved(&s.doc).unwrap();
@@ -3794,4 +3791,20 @@ fn an_opened_design_says_what_its_features_said_when_it_was_saved() {
     let first = twice.records["feature_notes"][0].clone();
     twice.records["feature_notes"][1] = first;
     assert!(solidcraft_doc::Model::adopt(&s.doc, &twice).is_err());
+}
+
+/// #44107: a piece of a cut that was renamed stays one in the cut's note, by its new name and with its
+/// volume: at once, in the design opened with its saved model, and after a rebuild, which finds it by the
+/// body it was split off and not by its name.
+#[test]
+fn a_cuts_note_names_a_renamed_piece_now_opened_and_rebuilt() {
+    let mut s = design_that_says_three_things();
+    let piece = s.model.state().bodies.iter().map(|b| b.name.clone()).find(|name| name.starts_with("Plate (")).unwrap();
+    s.execute("body.rename", &json!({"body": piece, "name": "Offcut"})).unwrap();
+    let renamed = said_by_features(&mut s);
+    assert!(renamed[0].1.contains("`Offcut` (") && !renamed[0].1.contains('?') && !renamed[0].1.contains(&piece), "{renamed:?}");
+    let mut opened = Session::opened((*s.doc).clone(), Some(&s.model.saved(&s.doc).unwrap()));
+    assert_eq!(said_by_features(&mut opened), renamed);
+    opened.execute("timeline.compute_all", &json!({})).unwrap();
+    assert_eq!(said_by_features(&mut opened), renamed);
 }
