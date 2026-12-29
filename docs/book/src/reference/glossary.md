@@ -427,6 +427,13 @@ A file in which SolidCraft saves one design, with the `.sc` extension (`.solidcr
 - **For translators:** "file" is only for what is on disk: opening, saving, importing and
   exporting.
 
+### diametral taper
+
+The change in diameter divided by the distance along the axis of a turned part.
+A 1:10 taper changes the diameter by 1 mm and the radius by 0.5 mm over 10 mm.
+
+- **In SolidCraft:** Sketch Dimension (`sketch.dimension`) between a profile line and its axis.
+
 ### dimension
 
 A constraint that sets a size, such as a length, a distance, an angle or a radius, by its value.
@@ -484,6 +491,24 @@ edge.
 - **For translators:** not an edge loop and not a ring-shaped body or sketch; a different word from
   the edge loop's.
 
+### Edit by Curve
+
+A Form edit that lays a smooth curve with a few handles through a chain of cage edges; dragging a
+handle moves the curve, and the chain's points move with it.
+
+The curve passes through its handles. Each point of the chain keeps its place along the curve (its
+share of the chain's length, measured when the tool opens) and its offset from the curve, so
+nothing moves before a handle does; on request the points go onto the curve instead. Compare
+*Smooth, Even out*, which step points toward their neighbours with no curve to steer them.
+
+- **In SolidCraft:** `form.prototype.edit_curve` with `edges`, `handles` or `positions`, `points`
+  and `on_curve`; **Handles**, **Put the points on the curve** and **Reset curve** in its panel.
+- **Don't use:** curve deform, lattice; control point for a handle (a control point is a point of
+  the cage).
+- **Elsewhere:** edit by curve, curve editing of an edge loop, deform along a curve.
+- **For translators:** a handle is the point on the curve that is dragged, the word used for the
+  handles of a spline; a chain is a run of edges joined end to end, not a chain drive.
+
 ### end cap
 
 A plate that closes the open end of a frame member, shaped like the member profile's outer outline
@@ -534,7 +559,8 @@ A compartmented indication of a geometrical characteristic, tolerance and any da
   and `drawing.gdt.frame.add` place one on a view, controlling an edge, a face's outline or a size
   dimension (`solidcraft_doc::drawing::gdt::FeatureFrame`). A position or concentricity frame picked
   by a rim or the wall of a whole round hole or boss controls that hole's or boss's axis, as it
-  would on its size dimension.
+  would on its size dimension. On the model the tool controls a face, an edge or a size dimension on
+  an annotation plane, which position, concentricity and symmetry need.
 - **Elsewhere:** feature control frame; geometrical tolerance indicator in ISO terminology.
 - **For translators:** not a dimension's size tolerance or a border around a drawing sheet.
 
@@ -592,6 +618,24 @@ Extrude, which makes an exact solid from a profile; a Form Extrude makes a cage 
 - **Don't use:** Form sweep, cage extrude (for this command).
 - **Elsewhere:** extrude in a freeform or subdivision workspace.
 - **For translators:** not Extrude, and not the drag that extrudes faces or edges of a Form's cage.
+
+### Form Revolve
+
+A command that starts a Form from one profile by turning the profile about an axis in its plane.
+
+The profile is open or closed and lies on one side of the axis. Where it meets the axis the Form
+has a *pole*. The Form's cage follows the profile and the axis until it is sculpted, as a Form
+Pipe follows its path. Compare Revolve, which makes an exact solid from a profile; a Form Revolve
+makes a cage to sculpt.
+
+- **In SolidCraft:** `form.revolve` with the `axis` a Revolve takes (a sketch line, `x`, `y`, `X`,
+  `Y`, `Z`, a construction axis, `{origin, dir}` or `{edge|face: [x,y,z]}`), `angle` (positive
+  towards the sketch normal's side, as a Revolve turns), `symmetric`, `segments`, `around`,
+  `corner_angle` and `caps`; a Form's saved `pipe` record carries `generator: {revolve: …}`
+  beside its source, with the axis saved as a Revolve saves its own.
+- **Don't use:** Form lathe, Form spin, cage revolve (for this command).
+- **Elsewhere:** revolve in a freeform or subdivision workspace.
+- **For translators:** not Revolve and not Surface Revolve.
 
 ### frozen point
 
@@ -707,6 +751,21 @@ cage whose surface passes through them, and tells the largest deviation that rem
 - **Elsewhere:** interpolating subdivision, limit-point fitting, pass through points, cage fitting.
 - **For translators:** the mathematical term, as in "the curve interpolates its points": the
   surface passes through them. Not a blend between two shapes or two values.
+
+### isophote
+
+A line on a surface along which the angle between the surface and a light direction is the same.
+
+It follows the surface alone, so it stays where it is on the model as the view turns. Where two
+faces meet, a line broken at the edge shows that only their positions fit, a line with a corner
+that their directions fit too, and a smooth line that their curvature fits as well.
+
+- **In SolidCraft:** the Isophotes stripe pattern in Zebra Analysis's details; `inspect.zebra`
+  takes it as `pattern: isophote`, with the light's direction as `light.direction`.
+- **Don't use:** contour, light line.
+- **Elsewhere:** line of equal brightness.
+- **For translators:** a line of equal lighting, not an isocurve (a curve along which one of a
+  face's own parameters is constant) and not a contour at one height.
 
 ### item number
 
@@ -1194,6 +1253,21 @@ ones, `{value} PCD` unless the drawing sets its own, and is the dimension's own 
 - **Elsewhere:** bolt circle, pitch circle diameter, PCD.
 - **For translators:** "pitch" as the spacing of holes round a circle, not a thread's pitch or a
   view's tilt.
+
+### pole (of a Form Revolve)
+
+A point where the profile of a Form Revolve meets its axis.
+
+The rings of quads around the axis stop short of a pole, and a grid of quads closes the Form over
+it. The Form is round there, as on a ball, or has a sharp tip, as on a cone, when the profile
+leaves the axis at more than half the corner angle from square to it: it then turns into its
+mirror image across the axis by more than the corner angle.
+
+- **In SolidCraft:** the ends of the profile of `form.revolve` that lie on the axis; `around` is
+  raised to a multiple of 8 for a full turn with a pole.
+- **Don't use:** apex, singularity, cap (a cap closes the end of a part of a turn).
+- **Elsewhere:** pole, apex.
+- **For translators:** not a magnetic pole and not a pole of a spline's control net.
 
 ### pose (of a flexible occurrence)
 

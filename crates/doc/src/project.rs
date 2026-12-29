@@ -270,6 +270,8 @@ pub struct Resolved {
     pub edge_names: Vec<String>,
     /// Whether this resolution fitted a flat-shaded mesh section with [`ChainFit::Scan`].
     pub scan_fit: bool,
+    /// Whether this resolution projected a closed control-point spline in its closed mode (#41738).
+    pub closed_control_spline: bool,
     /// A projection onto a face continued past the face's edge stopped short of the curve's end
     /// where the face's surface could not be continued further. Computed metadata only.
     pub cut_at_edge: bool,
@@ -289,6 +291,7 @@ impl Default for Resolved {
             vertex_index: None,
             edge_names: Vec::new(),
             scan_fit: false,
+            closed_control_spline: false,
             cut_at_edge: false,
         }
     }
@@ -394,7 +397,7 @@ struct BodyIdentity {
     name: String,
     body: solidcraft_kernel::WeakBodyIdentity,
     sheet: bool,
-    mesh_cell: std::sync::Weak<std::sync::OnceLock<std::sync::Arc<Mesh>>>,
+    mesh_cell: std::sync::Weak<crate::eval::MeshCell>,
     names_cell: std::sync::Weak<std::sync::OnceLock<std::sync::Arc<crate::history_names::Names>>>,
     placement_cell: crate::eval::PlacementCell,
 }
@@ -1019,7 +1022,7 @@ pub fn resolve_at_fit(
     frame: Option<&(u64, crate::Mat)>,
     scan_fit: bool,
 ) -> Result<Resolved> {
-    resolve_omitting_in_space(doc, vals, st, plane, kind, src, frame, &std::collections::BTreeSet::new(), false, scan_fit)
+    resolve_omitting_in_space(doc, vals, st, plane, kind, src, frame, &std::collections::BTreeSet::new(), false, scan_fit, true)
 }
 
 /// [`resolve_at`] leaving out the face edges `skip` (indices in the source body's mesh): the
@@ -1035,7 +1038,7 @@ pub fn resolve_omitting(
     frame: Option<&(u64, crate::Mat)>,
     skip: &std::collections::BTreeSet<usize>,
 ) -> Result<Resolved> {
-    resolve_omitting_in_space(doc, vals, st, plane, kind, src, frame, skip, false, true)
+    resolve_omitting_in_space(doc, vals, st, plane, kind, src, frame, skip, false, true, true)
 }
 
 /// [`resolve_omitting`] for a link that keeps its source in 3D space (`in_space`): an Include
@@ -1055,6 +1058,7 @@ pub(crate) fn resolve_omitting_in_space(
     skip: &std::collections::BTreeSet<usize>,
     in_space: bool,
     scan_fit: bool,
+    closed_control_spline: bool,
 ) -> Result<Resolved> {
     let lookup = cache_lookup(st, plane, kind, in_space, scan_fit, src, skip);
     if let Some(lookup) = &lookup
@@ -1062,7 +1066,7 @@ pub(crate) fn resolve_omitting_in_space(
     {
         return Ok(hit);
     }
-    let r = resolve_uncached(doc, vals, st, plane, kind, src, frame, skip, in_space, scan_fit)?;
+    let r = resolve_uncached(doc, vals, st, plane, kind, src, frame, skip, in_space, scan_fit, closed_control_spline)?;
     if let Some(lookup) = &lookup {
         cache_insert(lookup, r.clone());
     }
@@ -1081,10 +1085,12 @@ fn resolve_uncached(
     skip: &std::collections::BTreeSet<usize>,
     in_space: bool,
     scan_fit: bool,
+    closed_control_spline: bool,
 ) -> Result<Resolved> {
     let lost = |what: &str| DocError::Invalid(format!("{what} no longer exists"));
     let mut section_mesh_faces = 0;
     let mut used_scan_fit = false;
+    let mut used_closed_control_spline = false;
     let mut moved = false;
     let mut face_index = None;
     let mut edge_index = None;
@@ -1199,6 +1205,37 @@ fn resolve_uncached(
                 }
             }
         }
+        LinkSource::FeatureBodies { feature } => {
+            let src_feat = doc.feature(*feature).ok_or_else(|| lost(&format!("feature #{feature}")))?;
+            if src_feat.suppressed {
+                return Err(lost(&format!("suppressed feature {}", src_feat.name)));
+            }
+            let names: Vec<String> = st.feature_body_names(*feature).into_iter().map(str::to_string).collect();
+            if names.is_empty() {
+                return Err(lost(&format!("bodies of {}", src_feat.name)));
+            }
+            let mut all_geom = Vec::new();
+            for name in &names {
+                let Some(b) = st.body(name) else { continue };
+                match kind {
+                    LinkKind::Intersect => {
+                        let (geometry, fallback_faces) = body_section(b, plane, || b.mesh(), scan_fit)?;
+                        section_mesh_faces += fallback_faces;
+                        used_scan_fit |= scan_fit && shaded_flat(b);
+                        all_geom.extend(geometry);
+                    }
+                    _ => {
+                        let mesh = b.mesh();
+                        let g = match exact_silhouette(b, plane) {
+                            Some(g) if !g.is_empty() => g,
+                            _ => silhouette(plane, &mesh, Some(&b.body)),
+                        };
+                        all_geom.extend(g);
+                    }
+                }
+            }
+            all_geom
+        }
         LinkSource::Vertex { body, at } => {
             let (bi, mesh) = body_mesh(st, body, *at)?;
             let size = mesh.bounds().diagonal().max(1e-9);
@@ -1239,10 +1276,16 @@ fn resolve_uncached(
                             exact.push(sketch_curves(ss, ci));
                             Vec::new()
                         } else {
-                            project_sketch_curve(&ss.sketch, &ss.plane, ci, plane)?
+                            used_closed_control_spline = closed_control_spline
+                                && matches!(ss.sketch.curves.get(ci).map(|c| &c.kind), Some(CurveKind::Spline { control: true, periodic: true, .. }));
+                            project_sketch_curve(&ss.sketch, &ss.plane, ci, plane, closed_control_spline)?
                         }
                     }
-                    _ => project_sketch_curve(&ss.sketch, &ss.plane, ci, plane)?,
+                    _ => {
+                        used_closed_control_spline = closed_control_spline
+                            && matches!(ss.sketch.curves.get(ci).map(|c| &c.kind), Some(CurveKind::Spline { control: true, periodic: true, .. }));
+                        project_sketch_curve(&ss.sketch, &ss.plane, ci, plane, closed_control_spline)?
+                    }
                 }
             } else if let Some(wire) = ss.sketch.wire_index(curve).and_then(|wi| ss.sketch.wires.get(wi)) {
                 match kind {
@@ -1486,6 +1529,7 @@ fn resolve_uncached(
         vertex_index,
         edge_names,
         scan_fit: used_scan_fit,
+        closed_control_spline: used_closed_control_spline,
         cut_at_edge,
     })
 }
@@ -2834,16 +2878,10 @@ fn intersect_face_names(body: &crate::ModelBody, plane: &Plane, geom: &[LinkGeom
     if body.body.is_mesh() || geom.is_empty() || geom.len() > 512 {
         return Vec::new();
     }
-    let middle = |g: &LinkGeom| -> Option<Vec2> {
-        match *g {
-            LinkGeom::Line(a, b) => Some(a.lerp(b, 0.5)),
-            LinkGeom::Circle(c, r) => Some(c + Vec2::new(r, 0.0)),
-            LinkGeom::Arc { c, a, b } => solidcraft_sketch::arc_middle(c, a, b),
-            _ => None,
-        }
-    };
-    let names: Vec<String> =
-        geom.iter().map(|g| middle(g).and_then(|p| crate::naming::exact_face_name_at_body(body, plane.to_world(p))).unwrap_or_default()).collect();
+    let names: Vec<String> = geom
+        .iter()
+        .map(|g| g.curve_middle().and_then(|p| crate::naming::exact_face_name_at_body(body, plane.to_world(p))).unwrap_or_default())
+        .collect();
     if names.iter().all(String::is_empty) { Vec::new() } else { names }
 }
 
@@ -3036,9 +3074,8 @@ fn at_vertices(body: &crate::ModelBody, plane: &Plane, e: usize, g: &mut [LinkGe
 /// The persistent name of the edge an `Edge` reference resolved to, for its link to keep and
 /// be found by from then on. None on a mesh body, whose edges have no names.
 pub fn resolved_edge_name(st: &ModelState, r: &Resolved) -> Option<String> {
-    let (LinkSource::Edge { body, .. }, Some(index)) = (&r.source, r.edge_index) else { return None };
-    let body = st.body(body).filter(|body| !body.body.is_mesh())?;
-    crate::naming::edge_name_index(body).names.get(index).filter(|name| !name.is_empty()).cloned()
+    let (LinkSource::Edge { body, at }, Some(index)) = (&r.source, r.edge_index) else { return None };
+    st.body(body).filter(|body| !body.body.is_mesh())?.picked_edge_name(index, *at)
 }
 
 /// Whether the edge name `name` holds a face told apart from others by a number (`F2:top#2`). An
@@ -3051,9 +3088,10 @@ pub fn names_numbered_piece(name: &str) -> bool {
 /// The persistent name of the vertex a `Vertex` reference resolved to, for its link to keep and
 /// be found by from then on. None on a mesh body, whose vertices have no names.
 pub fn resolved_vertex_name(st: &ModelState, r: &Resolved) -> Option<String> {
-    let (LinkSource::Vertex { body, .. }, Some(index)) = (&r.source, r.vertex_index) else { return None };
+    let (LinkSource::Vertex { body, at }, Some(index)) = (&r.source, r.vertex_index) else { return None };
     let body = st.body(body).filter(|body| !body.body.is_mesh())?;
-    crate::naming::vertex_name_index(body).names.get(index).filter(|name| !name.is_empty()).cloned()
+    let names = crate::naming::vertex_name_index(body);
+    names.names.get(index).filter(|name| !name.is_empty()).map(|name| crate::merged_side_names::named_by_line_at(body, name, *at))
 }
 
 /// What `name`, saved with a curve that `link` projected, finds on the link's bodies now, for
@@ -3649,6 +3687,7 @@ pub fn resolve_face_indices(
         vertex_index: None,
         edge_names,
         scan_fit: kind == LinkKind::Intersect && shaded_flat(body),
+        closed_control_spline: false,
         cut_at_edge: false,
     };
     if let Some(lookup) = &lookup {
@@ -4387,28 +4426,34 @@ pub(crate) fn refresh_sketch_links_with(
                         .and_then(|id| doc.sketch(id).ok())
                         .and_then(|stored| stored.link(&l.id))
                         .is_some_and(|stored| stored.source == source));
-            if let Ok(solidcraft_sketch::SavedTextGeometry { note: Some(note), .. }) = &outlines
+            // Bold made up here would replace them too, by letters of another shape (#5004).
+            let missing_glyphs = |out: &solidcraft_sketch::SavedTextGeometry| {
+                let active_font = if out.used_builtin { None } else { font.as_deref() };
+                solidcraft_sketch::missing_glyph_warning(active_font, &out.missing)
+                    .map(|w| format!("{}: {w}", source.describe_with(&|id| doc.feature_label(id))))
+            };
+            if let Ok(out) = &outlines
+                && (out.note.is_some() || out.heavier)
                 && source == l.source
                 && style.path.is_none()
                 && same_saved_source
                 && !l.lost
                 && !sk.link_curves(&l.id).is_empty()
             {
-                warn.push(format!("{}: kept saved outlines: {}", source.describe_with(&|id| doc.feature_label(id)), note.reason()));
+                match &out.note {
+                    Some(note) => {
+                        warn.push(format!("{}: kept saved outlines: {}", source.describe_with(&|id| doc.feature_label(id)), note.reason()));
+                    }
+                    None => warn.extend(missing_glyphs(out)),
+                }
                 continue;
             }
             outlines.map_err(DocError::from).and_then(|out| {
                 if out.geom.is_empty() {
                     return Err(DocError::Invalid(format!("the {} makes no outline", source.describe_with(&|id| doc.feature_label(id)))));
                 }
-                warn.extend(out.note.map(|note| format!("{}: {note}", source.describe_with(&|id| doc.feature_label(id)))));
-                if !out.missing.is_empty() {
-                    let active_font = if out.used_builtin { None } else { font.as_deref() };
-                    warn.extend(
-                        solidcraft_sketch::missing_glyph_warning(active_font, &out.missing)
-                            .map(|w| format!("{}: {w}", source.describe_with(&|id| doc.feature_label(id)))),
-                    );
-                }
+                warn.extend(out.note.as_ref().map(|note| format!("{}: {note}", source.describe_with(&|id| doc.feature_label(id)))));
+                warn.extend(missing_glyphs(&out));
                 Ok(Resolved { geom: out.geom, source: source.clone(), ..Default::default() })
             })
         } else if l.auto_face {
@@ -4442,7 +4487,7 @@ pub(crate) fn refresh_sketch_links_with(
         } else if let Some((body, index, at)) = named_vertex {
             resolve_named_vertex(plane, l.kind, &body, index, at, in_space)
         } else {
-            resolve_omitting_in_space(doc, vals, st, plane, l.kind, &source, frame, &skip, in_space, l.scan_fit)
+            resolve_omitting_in_space(doc, vals, st, plane, l.kind, &source, frame, &skip, in_space, l.scan_fit, l.closed_control_spline)
         };
         match resolved {
             Ok(mut r) => {
@@ -4563,6 +4608,12 @@ pub(crate) fn refresh_sketch_links_with(
                             sk.recapture_group_text(&l.id);
                         }
                         warn.extend(section_mesh_warning(r.section_mesh_faces, &l.source, doc));
+                        if r.cut_at_edge {
+                            warn.push(format!(
+                                "projected {} stops at the face's edge, short of the curve's end",
+                                l.source.describe_with(&|id| doc.feature_label(id))
+                            ));
+                        }
                         if let Some(m) = &motion {
                             for i in sk.link_points(&l.id) {
                                 if let Some(p) = sk.points.get_mut(i) {
@@ -4802,7 +4853,7 @@ pub fn pick_planar_face(st: &ModelState, body: Option<&str>, at: Vec3) -> std::r
     if !found.iter().all(|(_, _, p, _)| solidcraft_kernel::planar::same_plane(p, plane)) {
         return Err("that point lies where faces on different planes meet: pick a point inside one planar face".into());
     }
-    let face = crate::naming::face_names(b).get(*index).cloned().ok_or_else(|| "that face has no name to keep it by".to_string())?;
+    let face = b.picked_face_name(*index, at).ok_or_else(|| "that face has no name to keep it by".to_string())?;
     Ok((name.clone(), face, *plane))
 }
 
@@ -5243,7 +5294,7 @@ fn merge_split_circles(geom: Vec<LinkGeom>) -> Vec<LinkGeom> {
 // ---------------------------------------------------------------------------------------------
 // Projection
 
-fn project_sketch_curve(sk: &Sketch, from: &Plane, ci: usize, to: &Plane) -> Result<Vec<LinkGeom>> {
+fn project_sketch_curve(sk: &Sketch, from: &Plane, ci: usize, to: &Plane, closed_control_spline: bool) -> Result<Vec<LinkGeom>> {
     let map = |p: Vec2| to.to_local(from.to_world(p));
     let sampled = || {
         let pts: Vec<Vec3> = sk.polyline(ci).iter().map(|p| from.to_world(*p)).collect();
@@ -5290,7 +5341,48 @@ fn project_sketch_curve(sk: &Sketch, from: &Plane, ci: usize, to: &Plane) -> Res
         Some(CurveKind::Spline { pts, control, degree, periodic, nurbs, .. }) => {
             let source: Vec<Vec2> =
                 pts.iter().map(|p| sk.point(*p).ok_or_else(|| DocError::Invalid("missing source spline point".into()))).collect::<Result<_>>()?;
-            if *control {
+            if *control && *periodic && closed_control_spline {
+                if edge_on {
+                    let Some(segs) = sk.exact_segs(ci) else {
+                        return Ok(sampled());
+                    };
+                    let pieces: Vec<solidcraft_kernel::projection::PlanarPiece> = segs
+                        .into_iter()
+                        .map(|seg| {
+                            solidcraft_kernel::projection::PlanarPiece::Seg(match seg {
+                                Seg2::Cubic { p0, p1, p2, p3 } => Seg2::Cubic { p0: map(p0), p1: map(p1), p2: map(p2), p3: map(p3) },
+                                Seg2::Bezier { n, mut p } => {
+                                    for q in p.iter_mut().take(usize::from(n) + 1) {
+                                        *q = map(*q);
+                                    }
+                                    Seg2::Bezier { n, p }
+                                }
+                                other => other,
+                            })
+                        })
+                        .collect();
+                    projection_links(
+                        solidcraft_kernel::projection::classify_pieces(
+                            to,
+                            &pieces,
+                            solidcraft_sketch::MAX_SPLINE_POINTS,
+                            solidcraft_sketch::MAX_COORD,
+                        )
+                        .map_err(|e| DocError::Invalid(e.to_string()))?,
+                    )?
+                } else {
+                    let projected = solidcraft_kernel::projection::project_points(from, to, &source);
+                    if projected.len() != source.len() {
+                        return Err(DocError::Invalid("exact projected spline points are unavailable without a kernel".into()));
+                    }
+                    if projected.iter().any(|p| {
+                        !p.x.is_finite() || !p.y.is_finite() || p.x.abs() >= solidcraft_sketch::MAX_COORD || p.y.abs() >= solidcraft_sketch::MAX_COORD
+                    }) {
+                        return Err(DocError::Invalid("exact projected spline coordinates exceed sketch limits".into()));
+                    }
+                    vec![LinkGeom::Spline { pts: projected, control: true, degree: *degree, periodic: true, nurbs: None }]
+                }
+            } else if *control {
                 let metadata = nurbs.as_ref().map(|n| (n.knots.as_slice(), n.weights.as_slice()));
                 projection_links(
                     solidcraft_kernel::projection::project_control(
@@ -8507,7 +8599,8 @@ mod projection_cache_tests {
             state.bodies.push(model);
             let src = LinkSource::Iso { body: "B".into(), at: Vec3::new(10., 0., 10.), dir: "v".into() };
             let iso =
-                resolve_uncached(&doc, &BTreeMap::new(), &state, &Plane::XY, LinkKind::Include, &src, None, &BTreeSet::new(), true, false).unwrap();
+                resolve_uncached(&doc, &BTreeMap::new(), &state, &Plane::XY, LinkKind::Include, &src, None, &BTreeSet::new(), true, false, false)
+                    .unwrap();
             // Angular parameter zero: the exact generator is (10,0,z), 0 ≤ z ≤ 20.
             assert_eq!(iso.wires.len(), 1);
             let wire = &iso.wires[0];
@@ -9136,6 +9229,7 @@ mod projection_cache_tests {
         let report = solidcraft_sketch::solve(&mut sk);
         let ends = solidcraft_sketch::loose_ends(&sk);
         state.sketches.push(std::sync::Arc::new(crate::SolvedSketch {
+            guessed_side_names: false,
             feature: 99,
             name: "Sketch3D".into(),
             plane: Plane::XY,

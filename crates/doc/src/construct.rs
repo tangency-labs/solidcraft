@@ -512,7 +512,7 @@ fn face_bodies(st: &ModelState, name: &str, at: Vec3) -> Vec<String> {
 fn face_name_on(b: &ModelBody, at: Vec3) -> Option<String> {
     let tol = (b.body.size() * 1e-3).max(1e-3);
     let face = b.body.face_at_point(at).ok().flatten().or_else(|| b.body.face_and_dist_at(at, tol).map(|(_, f)| f))?;
-    crate::naming::face_names(b).get(face).filter(|n| !n.is_empty()).cloned()
+    b.picked_face_name(face, at)
 }
 
 /// The exact distance from `at` to `b`'s nearest edge (within the pick reach of 1% of the body's
@@ -553,8 +553,7 @@ fn edge_name_on(b: &ModelBody, at: Vec3) -> Option<(f64, String)> {
     if !(dist.is_finite() && dist <= reach) {
         return None;
     }
-    let name = crate::naming::edge_name_index(b).names.get(edge).filter(|n| !n.is_empty()).cloned()?;
-    Some((dist, name))
+    Some((dist, b.picked_edge_name(edge, at)?))
 }
 
 /// Does `at` lie on the surface of a mesh body, within the pick tolerance? Only mesh bodies:
@@ -2756,7 +2755,7 @@ impl GeoRef {
                     let mut meet: Vec<String> = (0..topology.edge_count())
                         .zip(&edge_names.names)
                         .filter(|(e, n)| !n.is_empty() && ends_here(*e))
-                        .map(|(_, n)| n.clone())
+                        .map(|(_, n)| crate::merged_side_names::named_by_line_at(b, n, *at))
                         .collect();
                     if meet.is_empty() {
                         continue;

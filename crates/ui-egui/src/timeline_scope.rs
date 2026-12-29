@@ -293,7 +293,7 @@ fn components_toggle(app: &mut SolveApp, ui: &mut egui::Ui, p: &Painter, x: f32,
         return x;
     }
     let t = Tokens::get();
-    let label = only.map_or_else(|| "All components".to_string(), |c| crate::timeline_fold::name(app, c));
+    let label = only.map_or_else(|| solidcraft_ui_text::tr_label("All components").to_string(), |c| crate::timeline_fold::name(app, c));
     let galley = p.layout_no_wrap(label, egui::FontId::proportional(t.font_label), t.text);
     let br = Rect::from_min_size(pos2(x, r.top() + 9.0), vec2(galley.size().x + 12.0, 22.0));
     crate::scenario::publish_handle("timeline:components", br.center());

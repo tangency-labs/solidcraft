@@ -196,7 +196,17 @@ mod tests {
         let report = solve(&mut sketch);
         let profiles = find_profiles(&sketch);
         let plane = cad_values::Plane::XY;
-        SolvedSketch { feature: 1, name: "Rim".into(), plane, sketch, report, profiles, profiles_3d: Vec::new(), ends: Default::default() }
+        SolvedSketch {
+            feature: 1,
+            name: "Rim".into(),
+            plane,
+            sketch,
+            report,
+            profiles,
+            profiles_3d: Vec::new(),
+            ends: Default::default(),
+            guessed_side_names: false,
+        }
     }
 
     /// A linked curve known by its points alone is a spline through every one of them, broken at
