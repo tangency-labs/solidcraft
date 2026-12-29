@@ -2199,8 +2199,8 @@ fn scale_type_switched(kind: &mut Kind, was: usize) {
     }
 }
 
-/// Scale's To size opens at the size the picked bodies have, and follows the picks: a size nobody
-/// changed becomes the new bodies', one that was typed stays.
+/// Scale's To size opens at the size the picked bodies have, and follows the picks and the design: a
+/// size nobody changed becomes the one the bodies have now, one that was typed stays.
 fn show_scale_size(app: &SolveApp, d: &mut Dialog) {
     let Kind::Scale { by: super::SCALE_TO_SIZE, size, present, .. } = &mut d.kind else { return };
     // A field left empty follows the picks again.
@@ -2208,7 +2208,8 @@ fn show_scale_size(app: &SolveApp, d: &mut Dialog) {
         *typed = !size.trim().is_empty() && (*typed || size != present);
     }
     let picks = selection::items(&d.inputs, 0);
-    if d.mode_drafts.scale_picks.as_deref() == Some(picks) {
+    let revision = app.session.revision;
+    if d.mode_drafts.scale_measured.as_ref().is_some_and(|(at, of)| *at == revision && of == picks) {
         return;
     }
     // Bodies that can't be sized together show no size here; the command says why.
@@ -2222,7 +2223,7 @@ fn show_scale_size(app: &SolveApp, d: &mut Dialog) {
         }
         *present = now;
     }
-    d.mode_drafts.scale_picks = Some(picks.to_vec());
+    d.mode_drafts.scale_measured = Some((revision, picks.to_vec()));
 }
 
 /// A construction plane's Reverse normal, or an axis's Reverse direction (#30164), under the

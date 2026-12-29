@@ -15628,6 +15628,41 @@ fn a_number_added_to_a_parameter_in_a_scales_size_is_in_the_designs_unit() {
     assert_eq!(sizes_shown(&s, "Sized"), Some([Some("w + 1".to_string()), None, None]));
 }
 
+/// A size typed as `long = 100` makes the parameter `long` and is driven by it, as a box's length is:
+/// 100 mm, then 80 mm. A bare number is in the design's unit, 2 in = 50.8 mm, also beside a parameter.
+#[test]
+fn a_scales_size_can_define_a_parameter() {
+    let mut s = box_to_size(json!(40));
+    let made = run(&mut s, "solid.scale", json!({"bodies": ["B"], "size": ["long = 100", null, null], "name": "Sized"}));
+    assert_eq!((made["defined"].as_str(), made["definitions"].as_array().map(Vec::len)), (Some("long"), Some(1)), "{made}");
+    assert_box(&s, [0.0; 3], [100.0, 20.0, 10.0], "made");
+    assert_eq!(sizes_shown(&s, "Sized"), Some([Some("long".to_string()), None, None]));
+    run(&mut s, "parameters.change", json!({"name": "long", "expression": "80 mm"}));
+    assert_box(&s, [0.0; 3], [80.0, 20.0, 10.0], "the parameter changed");
+    let mut s = box_to_size(json!("40 mm"));
+    run(&mut s, "document.units", json!({"units": "in"}));
+    run(&mut s, "solid.scale", json!({"bodies": ["B"], "size": ["long = 2", "wide = w + 1", null], "name": "Sized"}));
+    assert_box(&s, [0.0; 3], [50.8, 75.4, 10.0], "in inches: 2 in, and 50 mm + 1 in");
+    let e = s.execute("solid.scale", &json!({"bodies": ["B"], "size": ["w = 3", null, null]})).unwrap_err().to_string();
+    assert!(e.contains("already a parameter `w`"), "{e}");
+}
+
+/// Two copies of one part picked together are the same body: 40 mm asked to be 80 is 80 in both, not
+/// scaled twice to 160, and the size it has is found although the copies are placed apart.
+#[test]
+fn a_scales_size_counts_copies_of_one_part_once() {
+    let mut s = Session::default();
+    let part = run(&mut s, "component.create", json!({"name": "Arm"}))["component"].clone();
+    run(&mut s, "component.activate", json!({"component": part}));
+    run(&mut s, "solid.box", json!({"length": 40, "width": 20, "height": 10, "corner": [0, 0, 0], "body_name": "B"}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "occurrence.copy", json!({"component": "Arm", "translate": [300, 0, 0]}));
+    let picked = ["B".to_string(), "B (Arm:2)".to_string()];
+    assert_eq!(crate::cmd::scale_size::present_size(&s, &picked, &[], None).unwrap(), [40.0, 20.0, 10.0]);
+    run(&mut s, "solid.scale", json!({"bodies": picked, "size": [80, null, null]}));
+    assert_box(&s, [0.0; 3], [80.0, 20.0, 10.0], "both copies");
+}
+
 /// A Scale is edited as sizes only while asking for them again gives the factors it has. The factor
 /// (100 mm) / (40 mm) = 2.5 makes a box of 40 to 100; the box grown to 80 is 200 then, and 100 is no
 /// longer its size. The same goes for a number that would now be read in another unit.

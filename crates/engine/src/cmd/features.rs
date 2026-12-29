@@ -11462,6 +11462,8 @@ fn scale(s: &mut Session, p: &Value) -> Result<Value> {
         // The bodies as every earlier step leaves them.
         s.flush_deferred_edits();
     }
+    // Two copies of one part name the same body: scaled once, it has the size asked for.
+    let bodies = if size.is_some() { resolved_body_names(s, &bodies, &[]) } else { bodies };
     let sized = size.map(|size| super::scale_size::factors(s, size, &bodies, &body_features)).transpose()?;
     let factors: Option<[Expr; 3]> = match p.get("factors").and_then(Value::as_array) {
         _ if sized.is_some() => sized,

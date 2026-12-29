@@ -5,7 +5,7 @@ use super::features::{built_length, check_expr, resolved_body_names, typed_lengt
 use crate::params::{bad, expr, expr_problem};
 use crate::{Result, Session};
 use serde_json::Value;
-use solidcraft_doc::expr::{Kind, eval_with_units_given, is_bare_number, unit_info, with_unit_on_added_numbers, without_formula_marker};
+use solidcraft_doc::expr::{Kind, definition, eval_with_units_given, is_bare_number, unit_info, with_unit_on_added_numbers, without_formula_marker};
 use solidcraft_doc::{Expr, FeatureId, FeatureKind, Mat, ModelState};
 use solidcraft_geom::Aabb3;
 
@@ -45,8 +45,15 @@ fn measured(s: &Session, st: &ModelState, bodies: &[String], body_features: &[Fe
     let square = turn.map(|t| solidcraft_doc::mat_inverse(t).ok_or_else(|| bad(CMD, "the scale's `turn` is not a rotation"))).transpose()?;
     let mut first: Option<Mat> = None;
     let mut all: Option<Aabb3> = None;
+    let mut seen: Vec<&str> = Vec::new();
     for name in &names {
         let frame = frames.iter().find(|(world, own, ..)| world == name || own == name);
+        // Copies of one part are one body, sized once.
+        let own = frame.map_or(name.as_str(), |(_, own, ..)| own.as_str());
+        if seen.contains(&own) {
+            continue;
+        }
+        seen.push(own);
         if let Some((.., at)) = frame {
             let apart = first.is_some_and(|f| f.iter().flatten().zip(at.iter().flatten()).any(|(a, b)| (a - b).abs() > 1e-9));
             if apart {
@@ -57,7 +64,6 @@ fn measured(s: &Session, st: &ModelState, bodies: &[String], body_features: &[Fe
             }
             first = Some(*at);
         }
-        let own = frame.map_or(name.as_str(), |(_, own, ..)| own.as_str());
         let body = st.body(own).ok_or_else(|| bad(CMD, format!("no body `{name}`")))?;
         let bounds = match square {
             Some(m) => solidcraft_kernel::transform_matrix(&body.body, m).and_then(|b| b.exact_bounds()),
@@ -92,10 +98,16 @@ pub(super) fn factors(s: &Session, size: &Value, bodies: &[String], body_feature
         if !(now > NO_SIZE) {
             return Err(bad(CMD, format!("the bodies are flat along {axis}, so no factor gives them a size there: leave it out")));
         }
-        let Some(length) = with_unit(s, &length) else {
+        // `long = 100` makes the parameter `long` once the command is through (`Document::define_inline`).
+        let (name, value) = definition(&length).map_or((None, &*length), |(name, value)| (Some(name), value));
+        let Some(value) = with_unit(s, value) else {
             return Err(bad(CMD, format!("`size` along {axis}: give each number in `{length}` that is a length its unit")));
         };
-        *factor = format!("({length}) / ({now} mm)").into();
+        *factor = match name {
+            Some(name) => format!("({name} = {value}) / ({now} mm)"),
+            None => format!("({value}) / ({now} mm)"),
+        }
+        .into();
     }
     Ok(out)
 }

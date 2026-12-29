@@ -10275,8 +10275,8 @@ pub(crate) struct ModeDrafts {
     start_offset: String,
     /// Path Pattern: the length of the Distance Type not shown (a pitch or an extent).
     path_length_other: Option<String>,
-    /// Scale To size: the picks `present` was measured for.
-    scale_picks: Option<Vec<Sel>>,
+    /// Scale To size: the design's revision and the picks `present` was measured for.
+    scale_measured: Option<(u64, Vec<Sel>)>,
     /// The axes of Scale's To size whose size was typed: they keep it whatever is picked next.
     scale_typed: [bool; 3],
     /// Coil: the height of the measure not shown (centre line or overall).
