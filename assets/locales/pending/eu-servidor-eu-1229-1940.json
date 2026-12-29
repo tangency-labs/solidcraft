@@ -1,7 +1,7 @@
 {
   "eu": {
     "clipboard.not_into_group": "{done}, baina ez taldean: {why}",
-    "cmd.inspect.undercuts": "Bilatu hutsune hilekoak",
+    "cmd.inspect.undercuts": "Bilatu kontrairtenak",
     "parts.family.coupling_nut": "Lotura-azkoina",
     "parts.family.washer_extra_large": "Arandela laua, serie oso handia",
     "parts.family.washer_large": "Arandela laua, serie handia",
@@ -11,8 +11,8 @@
     "ui.details_zebra_light": "Argia",
     "ui.details_zebra_pattern": "Eredua",
     "ui.details_zebra_reflection": "Islapena",
-    "ui.insert_text_sketch": "Testua bere krokisean",
-    "ui.insert_text_sketch_tip": "Marrazkiaren testua Text izeneko krokis bereizi batean jartzen du, plano berean, eta lerroak eta puntuak berean uzten ditu. Keep Z aukerarekin testua laua sartzen da, etiketa bakoitzaren X eta Y posizioan.",
+    "ui.insert_text_sketch": "Testua bere bozetoan",
+    "ui.insert_text_sketch_tip": "Marrazkiaren testua Text izeneko bozeto bereizi batean jartzen du, plano berean, eta lerroak eta puntuak berean uzten ditu. Mantendu Z (3D bozetoa) aukerarekin testua laua sartzen da, etiketa bakoitzaren X eta Y posizioan.",
     "ui.offset_apart": "Banatuta",
     "ui.offset_corners_tip": "Aukeratutako aurpegiak ertz zorrotz batean elkartzen diren tokian gertatzen dena. Elkartuta: xafla bakar bat izaten jarraitzen dute, eta aurpegi bakoitza luzatu edo moztu egiten da hurrengoarekin topo egiteko. Banatuta: aurpegi bakoitza bere aldetik mugitzen da, beraz han banatu egiten dira.",
     "ui.offset_joined": "Elkartuta",
