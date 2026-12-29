@@ -188,8 +188,8 @@ fn a_shadow_only_panel_shows_how_much_light_is_taken_away_and_nothing_else() {
     let far_away = (Vec3::new(25.0, 0.0, -1.5), 0.3);
     let alpha = |place, lighting| {
         let picture = ball_over_panel(&executor, true, place, true, lighting);
-        assert!(picture.chunks_exact(4).all(|p| p[3] == 0 || p[..3] == [0; 3]), "a shadow has no colour of its own");
-        picture.chunks_exact(4).map(|p| f64::from(p[3]) / 255.0).sum::<f64>() / 64.0
+        assert!(picture.as_chunks::<4>().0.iter().all(|p| p[3] == 0 || p[..3] == [0; 3]), "a shadow has no colour of its own");
+        picture.as_chunks::<4>().0.iter().map(|p| f64::from(p[3]) / 255.0).sum::<f64>() / 64.0
     };
     let sky_shadow = alpha(below_ball, sky);
     assert!((sky_shadow - 1.0 / 2.25).abs() < 0.03, "{sky_shadow}");
@@ -197,11 +197,11 @@ fn a_shadow_only_panel_shows_how_much_light_is_taken_away_and_nothing_else() {
     assert_eq!((alpha(below_ball, lamp), alpha(far_away, lamp)), (1.0, 0.0));
     // On a drawn background the light part of the ground is that very colour, and the full shadow black.
     let drawn = |place| ball_over_panel(&executor, true, place, false, lamp);
-    assert!(drawn(far_away).chunks_exact(4).all(|p| p == [10, 20, 30, 255]));
-    assert!(drawn(below_ball).chunks_exact(4).all(|p| p == [0, 0, 0, 255]));
+    assert!(drawn(far_away).as_chunks::<4>().0.iter().all(|p| *p == [10, 20, 30, 255]));
+    assert!(drawn(below_ball).as_chunks::<4>().0.iter().all(|p| *p == [0, 0, 0, 255]));
     // From below, the ground does not hide the ball; and the ball itself looks as it does over an ordinary ground.
     let ball = |shadow_only, pitch| ball_over_panel(&executor, shadow_only, (Vec3::ZERO, pitch), true, sky);
-    assert!(ball(true, -1.2).chunks_exact(4).all(|p| p[3] == 255 && p[0] > 60));
+    assert!(ball(true, -1.2).as_chunks::<4>().0.iter().all(|p| p[3] == 255 && p[0] > 60));
     assert_eq!(ball(true, 1.2), ball(false, 1.2));
 }
 
