@@ -1,1 +1,0 @@
-offset: a round between two crossing cylinders, or another ring of rounds between curved faces, comes off where Delete Face refused it (#41730)
