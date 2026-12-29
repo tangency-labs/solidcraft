@@ -33,7 +33,41 @@ and segments, or **CAD diagnostics** to run a CAD check or the cage check.
    both. The selection summary counts selected points, edges, faces and whole
    surfaces independently of the filter.
    Double-click an edge to select its continuous loop. Connected and edge-loop
-   selection are also available in the panel.
+   selection are also available in the panel, under **More**, with these
+   steps in the **Selection** group below them. They change only the
+   selection, kind by kind, and like every other selection they don't add the
+   mirrored elements of a symmetric Form:
+   - **Select edge ring** adds, for each selected edge, the edge across each
+     four-sided face, in both directions, until a face with another number of
+     sides, an open border, an edge shared by three faces, or back at the start.
+   - **Select next** continues the loop or ring you are picking by one step.
+     It goes on from the last picked element, away from its one selected
+     neighbour: for two edges where one goes straight on from the other
+     through their shared point (not another side of the same face), along
+     their edge loop; for two edges across a four-sided face, along their ring;
+     for two points joined by an edge, to the next point of that edge's loop;
+     for two faces sharing an edge, to the next face across the four-sided
+     face. A loop of points or edges stops at a star point, a T or a border; a
+     ring or a loop of faces stops at a face with another number of sides, a
+     border or an edge shared by three faces, and goes on past a star point.
+     Any step stops at an element already selected, and says so whenever it
+     stops.
+   - **Grow selection** adds one layer of neighbours: the points joined by an
+     edge to a selected point, the edges that share a point with a selected
+     edge, and the faces that share an edge with a selected face (a face that
+     only touches at a corner is not a neighbour, nor is one across an edge
+     three faces share, as for **Select connected**).
+   - **Shrink selection** takes that layer off again: it deselects each selected
+     point, edge or face that has a neighbour of its kind, by the same rule,
+     outside the selection. Elements that can't be picked, such as a Form
+     Surface's fixed rim points, don't count as neighbours.
+   - **Invert selection** selects, for each kind in the selection, the other
+     elements of that kind that can be picked in the open Form. As **Invert
+     Selection** elsewhere, it needs a selection to invert. While no face of
+     the Form can be picked, as while a Form Surface is still being fitted,
+     picked faces stay as they are. A key
+     assigned to **Invert Selection** in the keyboard shortcuts runs it while a
+     Form is open.
    On desktop, drag from empty space for a selection window, or enable Lasso
    for a freehand boundary. Shift adds; Ctrl+Shift toggles the region result.
    Window selection requires the complete element inside the boundary;
@@ -139,6 +173,15 @@ and segments, or **CAD diagnostics** to run a CAD check or the cage check.
    ring keeps at least three loops; otherwise the tool says why and changes nothing.
    With symmetry on, the mirrored edges and points go too. The surface changes where points are
    removed; Dissolve edge only hides a seam and keeps every point.
+   On a refined Form without dissolved seams, Delete edges and Delete points take out seams that
+   Refine Selected Faces or Insert Edge added inside a face: the faces beside them merge back into
+   one face, which must be a rectangle. A point that no face keeps as a corner goes, and a selected
+   point must go. Unlike Dissolve edge, this gives back an ordinary face, which can be refined, cut
+   with Insert Edge and extruded again. The surface keeps its exact shape: a point that was moved
+   stays moved, and a crease on a deleted seam stays, but neither can be picked any more; refining
+   the face the same way again gives them back. The Form still counts as refined afterwards; only
+   Undo gives back the unrefined cage. Edges of the base cage, edges between extruded faces, edges
+   beside a cap and Forms with an extruded trim wall are refused with the reason.
    With Insert Edge active, **Whole edge loop** previews a midpoint cut on the
    hovered face. Press **M** to switch between the face's U and V axes. On refined
    forms the loop can continue through aligned T-junctions and existing fine
