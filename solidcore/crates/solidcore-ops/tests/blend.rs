@@ -14089,6 +14089,96 @@ fn rounds_on_opposite_edges_of_a_twisted_corner_build_together() {
     }
 }
 
+/// A bar of 20 x 34 along x that kinks at x = 20: from there to x = 35 its bottom z = 0 rises by
+/// `rise` degrees, its side y = 0 widens by `widen` degrees and its side y = 20 by `far` degrees
+/// (below 0: it narrows).
+#[allow(clippy::disallowed_methods)] // the test's own part, not ops computing geometry
+fn kinked_bar(rise: f64, widen: f64, far: f64) -> Body {
+    use solidcore_ops::boolean::{boolean, BooleanOp};
+    let section = |x: f64| -> Vec<Curve> {
+        let [up, near, far] = [rise, widen, far].map(|a| (x - 20.0) * a.to_radians().tan());
+        let (near, far) = (-near, 20.0 + far);
+        let p = [[near, up], [far, up], [far, 34.0], [near, 34.0]].map(|[y, z]| [x, y, z]);
+        (0..4)
+            .map(|i| Curve::Line {
+                start: p[i],
+                end: p[(i + 1) % 4],
+            })
+            .collect()
+    };
+    let kinked = solidcore_ops::sweep::loft(&[section(20.0), section(35.0)], 1, true).unwrap();
+    let bar = make_box([0.0; 3], [20.0, 20.0, 34.0]).unwrap();
+    boolean(bar, kinked, BooleanOp::Union).unwrap().unwrap()
+}
+
+/// Rounds in one blend whose edges lie opposite each other at a corner of four, one inside and
+/// one outside: on [`kinked_bar`] the side's upright edge at x = 20 and the bottom's edge there.
+/// They were refused together at every radius, where two blends built them. The last two bars add
+/// the upright edge of the side y = 20, an inside one and an outside one: there the bottom's edge
+/// touches another at each end.
+///
+/// All faces are flat, so the change is an integral over x alone. At a kink of angle a, the ball
+/// touches the first line t = r tan(a / 2) before the kink and the second line t past it. At s from
+/// the kink its surface stands g(a, s) = r - sqrt(r^2 - (s + t)^2) - max(0, s tan a) off those
+/// lines. The inside round fills g(widen, s) beside the side, from the rounded bottom up to
+/// z = 34. The outside round takes g(rise, s) off the bottom, over the bar's own width. An outside
+/// round on the side y = 20 takes g beside that side, over the height an inside one would fill.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's own integral, not ops computing geometry
+fn an_inside_and_an_outside_edge_opposite_at_a_corner_round_together() {
+    all_fixes();
+    let off = |angle: f64, r: f64, s: f64| {
+        let t = r * (angle / 2.0).tan();
+        if s <= -t || s >= t * angle.cos() {
+            0.0
+        } else {
+            r - (r * r - (s + t) * (s + t)).sqrt() - (s * angle.tan()).max(0.0)
+        }
+    };
+    for (rise, widen, far, radii) in [
+        (25.0, 30.0, 0.0, [0.3, 2.0, 4.0]),
+        (6.0, 31.0, 0.0, [0.5, 2.0, 5.0]),
+        (47.0, 12.0, 0.0, [0.25, 1.0, 3.0]),
+        (30.0, 20.0, 20.0, [0.4, 1.5, 3.5]),
+        (30.0, 20.0, -25.0, [0.4, 1.5, 3.5]),
+    ] {
+        let [a, w, v] = [rise, widen, far].map(f64::to_radians);
+        for r in radii {
+            let t = r * (a.max(w).max(v.abs()) / 2.0).tan();
+            let n = 100_000;
+            let step = 2.0 * t / f64::from(n);
+            let want: f64 = (0..n)
+                .map(|i| {
+                    let s = -t + (f64::from(i) + 0.5) * step;
+                    let cut = off(a, r, s);
+                    let fill = off(w, r, s) + v.signum() * off(v.abs(), r, s);
+                    let bottom = (s * a.tan()).max(0.0) + cut;
+                    let width = 20.0 + s.max(0.0) * (w.tan() + v.tan());
+                    (fill * (34.0 - bottom) - cut * width) * step
+                })
+                .sum();
+            let mut picks = vec![[20.0, 0.0, 14.0], [20.0, 10.0, 0.0]];
+            if far != 0.0 {
+                picks.push([20.0, 20.0, 14.0]);
+            }
+            for _ in 0..2 {
+                picks.reverse();
+                let what = format!("rise {rise} widen {widen} {far} r {r} {picks:?}");
+                let b = kinked_bar(rise, widen, far);
+                let before = b.volume(1e-12).unwrap();
+                let edges: Vec<usize> = picks.iter().map(|&at| edge_at(&b, at)).collect();
+                let sizes = vec![r; edges.len()];
+                blend(&b, Blend::Round, &edges, &sizes, &[], Corners::Filled)
+                    .unwrap_or_else(|e| panic!("{what}: {e:?}"));
+                let report = b.check(CheckLevel::All).unwrap();
+                assert!(report.is_valid(), "{what}: {}", report.text);
+                let more = b.volume(1e-12).unwrap() - before;
+                assert!((more - want).abs() < 1e-6, "{what}: {more:.7}, {want:.7}");
+            }
+        }
+    }
+}
+
 /// A round of r, or a chamfer of 2, on the concave edge E between the box's side y = -25 and
 /// the block's tapered side T above it, alone (solidcore#3330). The air between them is a
 /// wedge of 180° - 52°, so a round's rails lie t = r tan 26° from E and its section is the
