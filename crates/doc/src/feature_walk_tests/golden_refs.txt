@@ -136,6 +136,10 @@ construction_point_planes
   remap_refs: def.a.plane.base.base.feature, def.b.plane.base.base.feature, def.c.plane.base.base.feature
 construction_point_along
 construction_axis_along
+construction_point_at
+  remap_refs: def.at.feature
+construction_axis_at
+construction_plane_at
 split_face
   sketches: [6]
   remap_refs: plane.base.base.feature, sketch

@@ -275,6 +275,22 @@ pub(super) fn fixtures() -> Vec<(&'static str, Value)> {
             "construction_axis_along",
             json!({"type": "construction_axis", "def": {"type": "along_path", "path": {"type": "edge", "at": o}, "t": "axis.t", "by_distance": true}}),
         ),
+        // A place a point gives has no value; the point is walked with the path (#36618).
+        (
+            "construction_point_at",
+            json!({"type": "construction_point", "def": {"type": "along_path", "path": {"type": "sketch_curve", "sketch": 8, "curve": "c"},
+                "t": "pt.t", "at": {"type": "construct_point", "feature": 7}}}),
+        ),
+        (
+            "construction_axis_at",
+            json!({"type": "construction_axis", "def": {"type": "along_path", "path": {"type": "edge", "at": o},
+                "t": "axis.t", "at": {"type": "vertex", "at": o}}}),
+        ),
+        (
+            "construction_plane_at",
+            json!({"type": "construction_plane", "plane": {"type": "along_path", "path": {"type": "edge", "at": o},
+                "t": "plane.t", "at": {"type": "sketch_point", "sketch": 8, "point": "p"}}}),
+        ),
         ("split_face", json!({"type": "split_face", "faces": [o], "plane": plane("split_face")})),
         ("scale", json!({"type": "scale", "bodies": ["B"], "factor": "scale.factor", "factors": ["scale.x", "scale.y", "scale.z"]})),
         ("offset_face", json!({"type": "offset_face", "faces": [o], "distance": "offset_face.distance"})),

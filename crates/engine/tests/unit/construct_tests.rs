@@ -1801,12 +1801,14 @@ fn a_distance_along_a_path_is_checked_and_saved_only_where_it_is_given() {
         refused(&mut s, json!({"distance": "20 deg"}));
     }
     let e = s.execute("construct.axis.edge", &json!({"edge": edge, "chain": true})).unwrap_err().to_string();
-    assert!(e.contains("`t` or `distance`"), "{e}");
+    assert!(e.contains("give `t`, `distance` or `at` too"), "{e}");
     run(&mut s, "construct.point.along_path", json!({"path": edge, "t": 0.25, "name": "P"}));
     run(&mut s, "construct.plane.along_path", json!({"path": edge, "t": 0.25, "name": "Q"}));
     run(&mut s, "construct.axis.edge", json!({"edge": edge, "name": "A"}));
     let old = s.doc.to_json();
-    assert!(!old.contains("by_distance") && !old.contains("with_curve"), "{old}");
+    for new in ["by_distance", "with_curve", "\"centre\"", "\"at\":{"] {
+        assert!(!old.contains(new), "{new}: {old}");
+    }
     assert_eq!(solidcraft_doc::Document::from_json(&old).unwrap().to_json(), old);
     // Both ends are places on the path.
     for (name, distance) in [("Near", 0), ("Far", 40)] {
@@ -3899,6 +3901,190 @@ fn a_reversed_axis_turns_planes_at_an_angle_and_circular_patterns_the_other_way(
     assert!((leaf.x + leaf_up.x).abs() < 1e-9 && (leaf.y - leaf_up.y).abs() < 1e-9 && leaf.x.abs() > 0.1, "{leaf:?} vs {leaf_up:?}");
     assert!((y + y_up).abs() < 1e-6 && (y.abs() - 11.0).abs() < 1e-6, "{y} vs {y_up}");
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+}
+
+/// A sketch `Bump` with the cubic whose control points are (0, 0), (10, 10), (20, 10) and (30, 0). Its x
+/// is 30u and its y 30u(1 - u), so it is the parabola y = x - x²/30: its slope is 1 - x/15 and
+/// its second derivative -1/15, so at its top (15, 7.5) the radius of curvature is 15 and the
+/// centre (15, -7.5).
+fn bump(s: &mut Session) -> Value {
+    run(s, "sketch.create", json!({"plane": "XY", "name": "Bump"}));
+    let points = json!([[0, 0], [10, 10], [20, 10], [30, 0]]);
+    let curve = run(s, "sketch.spline.control_point", json!({"points": points}))["curves"][0].as_str().unwrap().to_string();
+    run(s, "sketch.finish", json!({}));
+    json!({"sketch": "Bump", "curve": curve})
+}
+
+/// #36618: a point on an arc or a spline says where along it a point, an axis and a plane are, and
+/// they follow it as it moves, through undo and a reopened file. A quarter circle is `share` of 90°
+/// round at `share` of its length. The spline is [`bump`]: at x 15 its tangent is X, at x 7.5 its
+/// slope is 1/2.
+#[test]
+fn a_point_on_a_path_drives_the_point_axis_and_plane_there() {
+    use std::f64::consts::FRAC_PI_2;
+    let mut s = crate::session();
+    run(&mut s, "parameters.add", json!({"name": "share", "expression": "0.25", "unit": ""}));
+    let arc = quarter_circle(&mut s);
+    run(&mut s, "construct.point.along_path", json!({"path": arc, "t": "share", "name": "Mark"}));
+    let mark = json!({"point": "Mark"});
+    run(&mut s, "construct.point.along_path", json!({"path": arc, "at": mark, "name": "P"}));
+    run(&mut s, "construct.axis.edge", json!({"edge": arc, "at": mark, "name": "Tangent"}));
+    run(&mut s, "construct.plane.along_path", json!({"path": arc, "at": mark, "orientation": "curvature", "name": "Section"}));
+    let round_at = |s: &Session, share: f64| {
+        let (p, tangent, normal) = round(20.0, share * FRAC_PI_2);
+        let close = |a: Vec3, b: Vec3| assert!(a.dist(b) < 1e-6, "{share}: {a:?} is not {b:?}");
+        close(point(s, "P"), p);
+        let (origin, dir) = axis(s, "Tangent");
+        close(origin, p);
+        close(dir, tangent);
+        let section = plane(s, "Section");
+        close(section.origin, p);
+        close(section.normal(), tangent);
+        close(section.x, normal);
+    };
+    round_at(&s, 0.25);
+    run(&mut s, "parameters.change", json!({"name": "share", "expression": "0.75"}));
+    round_at(&s, 0.75);
+    run(&mut s, "edit.undo", json!({}));
+    round_at(&s, 0.25);
+    run(&mut s, "edit.redo", json!({}));
+
+    let spline = bump(&mut s);
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Marks"}));
+    run(&mut s, "sketch.point", json!({"point": [15, 7.5], "id": "on"}));
+    run(&mut s, "sketch.finish", json!({}));
+    let on = json!({"sketch": "Marks", "point": "on"});
+    run(&mut s, "construct.axis.edge", json!({"edge": spline, "at": on, "name": "Slope"}));
+    run(&mut s, "construct.plane.along_path", json!({"path": spline, "at": on, "name": "Across"}));
+    let sloped = |s: &Session, at: Vec3, along: Vec3| {
+        let along = along.normalized().unwrap();
+        let (o, d) = axis(s, "Slope");
+        assert!(o.dist(at) < 1e-4 && d.dist(along) < 1e-4, "{o:?} {d:?}");
+        let across = plane(s, "Across");
+        assert!(across.origin.dist(at) < 1e-4 && across.normal().dist(along) < 1e-4, "{across:?}");
+    };
+    sloped(&s, Vec3::new(15.0, 7.5, 0.0), Vec3::X);
+    run(&mut s, "sketch.edit", json!({"sketch": "Marks"}));
+    run(&mut s, "sketch.move_point", json!({"point": "on", "to": [7.5, 5.625]}));
+    run(&mut s, "sketch.finish", json!({}));
+    sloped(&s, Vec3::new(7.5, 5.625, 0.0), Vec3::new(2.0, 1.0, 0.0));
+
+    let mut cold = crate::session_new(solidcraft_doc::format::read(&s.doc.to_json()).unwrap());
+    cold.refresh();
+    assert!(cold.model.results.iter().all(|r| r.error.is_none()), "{:?}", cold.model.results);
+    round_at(&cold, 0.75);
+    sloped(&cold, Vec3::new(7.5, 5.625, 0.0), Vec3::new(2.0, 1.0, 0.0));
+}
+
+/// #36618: a point off the path is refused, saying how far off, and `at` takes the place of `t` and
+/// `distance`. (30, 0, 0) is 10 mm from the quarter circle's start (20, 0, 0), its nearest point.
+#[test]
+fn a_point_off_the_path_gives_no_place_on_it() {
+    let mut s = crate::session();
+    let path = quarter_circle(&mut s);
+    let count = s.doc.features.len();
+    for command in ["construct.point.along_path", "construct.plane.along_path", "construct.axis.edge"] {
+        let key = if command == "construct.axis.edge" { "edge" } else { "path" };
+        let refused = |s: &mut Session, mut p: Value| {
+            p[key] = path.clone();
+            s.execute(command, &p).unwrap_err().to_string()
+        };
+        let e = refused(&mut s, json!({"at": {"point": [30, 0, 0]}}));
+        assert!(e.contains("the point is 10 mm away from the path"), "{command}: {e}");
+        for more in [json!({"at": {"point": [20, 0, 0]}, "t": 0.5}), json!({"at": {"point": [20, 0, 0]}, "distance": 5})] {
+            assert!(refused(&mut s, more).contains("leave `t` and `distance` out"), "{command}");
+        }
+    }
+    assert_eq!(s.doc.features.len(), count, "nothing is added");
+    let mut p = json!({"at": {"point": [20, 0, 0]}, "name": "Start"});
+    p["path"] = path;
+    run(&mut s, "construct.point.along_path", p);
+    assert!(near(point(&s, "Start"), Vec3::new(20.0, 0.0, 0.0)));
+}
+
+/// #36618: a point on a tangent chain has its place on the whole chain, on a line drawn against
+/// the way the chain runs too: (12, -50) is on the second of two lines, the path running along X.
+#[test]
+fn a_point_on_a_chain_gives_the_place_on_the_whole_chain() {
+    let mut s = crate::session();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Lines"}));
+    let first = run(&mut s, "sketch.line", json!({"points": [[0, -50], [10, -50]]}))["curves"][0].as_str().unwrap().to_string();
+    run(&mut s, "sketch.line", json!({"points": [[30, -50], [10, -50]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let path = json!({"sketch": "Lines", "curve": first});
+    let at = json!({"point": [12, -50, 0]});
+    let e = s.execute("construct.axis.edge", &json!({"edge": path, "at": at})).unwrap_err().to_string();
+    assert!(e.contains("the point is 2 mm away from the path"), "the first line ends at 10: {e}");
+    run(&mut s, "construct.axis.edge", json!({"edge": path, "at": at, "chain": true, "name": "Along"}));
+    let (o, d) = axis(&s, "Along");
+    assert!(near(o, Vec3::new(12.0, -50.0, 0.0)) && near(d, Vec3::X), "{o:?} {d:?}");
+
+    // The same on a body: a filleted corner's arc in the chain with its two straight edges.
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20, "body_name": "Box"}));
+    run(&mut s, "solid.fillet", json!({"edges": [[0, 0, 10]], "radius": 5}));
+    let h = 5.0 - 5.0 * std::f64::consts::FRAC_1_SQRT_2;
+    let path = json!({"edge": [20, 0, 20]});
+    let params = json!({"path": path, "at": {"point": [h, h, 20]}, "chain": true, "orientation": "curvature", "name": "Corner"});
+    run(&mut s, "construct.plane.along_path", params);
+    let p = plane(&s, "Corner");
+    let inward = Vec3::new(1.0, 1.0, 0.0).normalized().unwrap();
+    assert!(p.origin.dist(Vec3::new(h, h, 20.0)) < 1e-6 && p.x.dist(inward) < 1e-6, "{p:?}");
+}
+
+/// #36618: the centre of curvature of a quarter circle is its centre wherever it is asked for, at
+/// either radius, and of [`bump`] at its top (15, -7.5). A straight path has none and says so.
+#[test]
+fn a_point_along_a_path_goes_to_the_centre_of_curvature() {
+    let mut s = crate::session();
+    let arc = quarter_circle(&mut s);
+    run(&mut s, "construct.point.along_path", json!({"path": arc, "distance": "5 mm * pi", "centre": true, "name": "Centre"}));
+    assert!(point(&s, "Centre").len() < 1e-9, "{:?}", point(&s, "Centre"));
+    let spline = bump(&mut s);
+    run(&mut s, "construct.point.along_path", json!({"path": spline, "at": {"point": [15, 7.5, 0]}, "centre": true, "name": "Bend"}));
+    let check = |s: &Session| {
+        assert!(point(s, "Centre").len() < 1e-9, "{:?}", point(s, "Centre"));
+        assert!(point(s, "Bend").dist(Vec3::new(15.0, -7.5, 0.0)) < 1e-3, "{:?}", point(s, "Bend"));
+    };
+    check(&s);
+    run(&mut s, "parameters.change", json!({"name": "r", "expression": "40 mm"}));
+    check(&s);
+    let mut cold = crate::session_new(solidcraft_doc::format::read(&s.doc.to_json()).unwrap());
+    cold.refresh();
+    check(&cold);
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20, "corner": [100, 0, 0]}));
+    let e = s.execute("construct.point.along_path", &json!({"path": {"edge": [120, 0, 0]}, "centre": true})).unwrap_err().to_string();
+    assert!(e.contains("it has no centre of curvature"), "{e}");
+}
+
+/// #36618: a plane, point and axis at a point keep both picks where they are shown when their
+/// component is moved: made there and edited there from the root.
+#[test]
+fn a_place_at_a_point_in_a_moved_component_is_where_it_is_shown() {
+    let mut s = crate::session();
+    run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+    run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "translate": [100, 0, 0]}));
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20, "corner": [100, 0, 0]}));
+    let edge = json!({"edge": [120, 0, 0]});
+    let at = json!({"point": [110, 0, 0]});
+    run(&mut s, "construct.plane.along_path", json!({"path": edge, "at": at, "name": "Q"}));
+    run(&mut s, "construct.point.along_path", json!({"path": edge, "at": at, "name": "P"}));
+    run(&mut s, "construct.axis.edge", json!({"edge": edge, "at": at, "name": "A"}));
+    let there = |s: &Session, p: Vec3| {
+        for (name, o) in [("Q", plane(s, "Q").origin), ("P", point(s, "P")), ("A", axis(s, "A").0)] {
+            assert!(near(o, p), "{name}: {o:?}");
+        }
+    };
+    there(&s, Vec3::new(110.0, 0.0, 0.0));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let (edge, at) = (json!({"edge": [140, 15, 0]}), json!({"point": [140, 10, 0]}));
+    for (name, command, key) in
+        [("Q", "construct.plane.along_path", "path"), ("P", "construct.point.along_path", "path"), ("A", "construct.axis.edge", "edge")]
+    {
+        let mut params = json!({"at": at});
+        params[key] = edge.clone();
+        run(&mut s, "timeline.redefine", json!({"feature": name, "command": command, "params": params}));
+    }
+    there(&s, Vec3::new(140.0, 10.0, 0.0));
 }
 
 /// #30164: `reverse` is true or false; anything else is refused and leaves the design as it was.

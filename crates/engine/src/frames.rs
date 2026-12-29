@@ -2412,7 +2412,12 @@ fn map_local_with_input(
             // The one parameter that is a list.
             solidcraft_doc::construct::PointDef::Average { points } => out["points"] = serde_json::to_value(points).ok()?,
             // Its position and chain are not in the world: they stay as given.
-            solidcraft_doc::construct::PointDef::AlongPath { path, .. } => out["path"] = serde_json::to_value(path).ok()?,
+            solidcraft_doc::construct::PointDef::AlongPath { path, at, .. } => {
+                out["path"] = serde_json::to_value(path).ok()?;
+                if let Some(at) = at {
+                    out["at"] = serde_json::to_value(at).ok()?;
+                }
+            }
             _ => {
                 for (key, reference) in crate::cmd::picked_point_refs(def)?.1 {
                     out[key] = serde_json::to_value(reference).ok()?;

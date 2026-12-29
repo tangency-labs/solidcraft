@@ -2714,7 +2714,7 @@ mod tests {
             ("two_planes", AxisDef::TwoPlanes { a: point(), b: point() }),
             ("two_points", AxisDef::TwoPoints { a: point(), b: point() }),
             ("edge", AxisDef::Edge { edge: point() }),
-            ("edge", AxisDef::AlongPath { path: point(), t: "0.5".into(), by_distance: false, chain: false }),
+            ("edge", AxisDef::AlongPath { path: point(), t: "0.5".into(), by_distance: false, chain: false, at: None }),
         ] {
             cases.push((format!("construct.axis.{id}"), FeatureKind::ConstructionAxis { def, reverse: false }));
         }
@@ -2724,7 +2724,7 @@ mod tests {
             ("three_planes", PointDef::ThreePlanes { a: point(), b: point(), c: point() }),
             ("center", PointDef::Center { of: point() }),
             ("edge_plane", PointDef::EdgeAndPlane { edge: point(), plane: point(), other_side: false }),
-            ("along_path", PointDef::AlongPath { path: point(), t: "0.5".into(), by_distance: false, chain: false }),
+            ("along_path", PointDef::AlongPath { path: point(), t: "0.5".into(), by_distance: false, chain: false, at: None, centre: false }),
             ("average", PointDef::Average { points: vec![point(), point()] }),
         ] {
             cases.push((format!("construct.point.{id}"), FeatureKind::ConstructionPoint { def }));
@@ -2737,7 +2737,15 @@ mod tests {
             ("tangent", PlaneRef::Tangent { face: reference(), at: Vec3::ZERO, reference: None, angle: None, point: None }),
             (
                 "along_path",
-                PlaneRef::AlongPath { path: reference(), t: "0.5".into(), by_distance: false, chain: false, lie_along: false, with_curve: false },
+                PlaneRef::AlongPath {
+                    path: reference(),
+                    t: "0.5".into(),
+                    by_distance: false,
+                    chain: false,
+                    lie_along: false,
+                    with_curve: false,
+                    at: None,
+                },
             ),
             ("perpendicular", PlaneRef::Perpendicular { plane: reference(), line: reference() }),
         ] {

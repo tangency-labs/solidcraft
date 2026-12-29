@@ -1,10 +1,11 @@
 //! Feature-specific field declarations. Draft bindings are disjoint, including across mode changes.
-use super::{Dialog, Kind, offset_through_point};
+use super::{Dialog, Kind, offset_through_point, path_point};
 use crate::tool_form::Field;
 use solidcraft_ui_intent::form::Quantity;
 
 pub(super) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
     let through_point = offset_through_point(d).is_some();
+    let at_point = path_point(d).is_some();
     Some(match &mut d.kind {
         Kind::Dome { height, spherical, reverse } => vec![
             Field::positive("height", "Height", height, "").with_quantity(Quantity::Length),
@@ -127,16 +128,20 @@ pub(super) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
         Kind::OffsetPlane { offset } if !through_point => vec![Field::expr("offset", "Distance", offset, "")],
         Kind::TangentPlane { angle } if d.inputs.get(1).is_some_and(|i| !i.items.is_empty()) => vec![Field::expr("angle", "Angle", angle, "")],
         Kind::PathPlane { t, place, chain, orientation, .. } => {
-            let mut fields = path_place(place, t);
+            let mut fields = path_place(&mut place.by_distance, &mut place.distance, t, at_point);
             fields.push(Field::choice("orientation", "ui.orientation", orientation, &super::PATH_PLANE_ORIENTATIONS));
             fields.push(Field::toggle("chain", "Tangent chain", chain));
             fields
         }
         Kind::Construct { t: Some(_), place: super::PathPlace { hidden: true, .. }, .. } => Vec::new(),
-        Kind::Construct { t: Some(t), place, chain, .. } => {
-            let mut fields = path_place(place, t);
+        Kind::Construct { command, t: Some(t), place, chain, .. } => {
+            let super::PathPlace { by_distance, distance, centre, .. } = place;
+            let mut fields = path_place(by_distance, distance, t, at_point);
             if let Some(chain) = chain {
                 fields.push(Field::toggle("chain", "Tangent chain", chain));
+            }
+            if *command == "construct.point.along_path" {
+                fields.push(Field::toggle("centre", "ui.path_point_centre", centre));
             }
             fields
         }
@@ -291,11 +296,15 @@ pub(super) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
 
 /// Where along its path a plane, point or axis is: the value, then whether it is a fraction of the
 /// path or a distance from its start (#36618), as Pattern on Path's Start point.
-fn path_place<'a>(place: &'a mut super::PathPlace, t: &'a mut String) -> Vec<Field<'a>> {
-    let value = if place.by_distance {
-        Field::expr("path_distance", "Distance", &mut place.distance, "").with_quantity(Quantity::Length)
+/// With a point that says where (`at_point`) there is nothing to give.
+fn path_place<'a>(by_distance: &'a mut bool, distance: &'a mut String, t: &'a mut String, at_point: bool) -> Vec<Field<'a>> {
+    if at_point {
+        return Vec::new();
+    }
+    let value = if *by_distance {
+        Field::expr("path_distance", "Distance", distance, "").with_quantity(Quantity::Length)
     } else {
         Field::expr("position", "Position (0 to 1)", t, "")
     };
-    vec![value, Field::binary("path_place", "ui.path_place_by", &mut place.by_distance, ["pattern.start_fraction", "pattern.start_distance"])]
+    vec![value, Field::binary("path_place", "ui.path_place_by", by_distance, ["pattern.start_fraction", "pattern.start_distance"])]
 }

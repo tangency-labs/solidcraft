@@ -7738,6 +7738,8 @@ fn measuring_mesh_edges(app: &SolveApp) -> bool {
 fn dialog_accepts_3d_curve_points(app: &SolveApp) -> bool {
     app.dialog.as_ref().is_none_or(|d| {
         matches!(d.kind, crate::dialogs::Kind::OffsetPlane { .. } | crate::dialogs::Kind::Construct { .. })
+            // Plane Along Path takes points in its second row only (At point).
+            || (d.active != 0 && matches!(d.kind, crate::dialogs::Kind::PathPlane { .. }))
             || d.active_input().is_some_and(|input| input.accept == crate::dialogs_move::PLACEMENT_POINTS)
     })
 }
@@ -10868,7 +10870,9 @@ pub(crate) fn dialog_pick(app: &mut SolveApp, hit: &Hit, sel: Sel) {
     crate::dialogs_assembly::resolve_alignment_order(&app.session, &mut d, None);
     crate::model_notes::picked(&mut d, hit);
     crate::model_gdt::picked(&mut d, hit);
-    if let crate::dialogs::Kind::PathPlane { sketch, .. } = &mut d.kind {
+    if target == 0
+        && let crate::dialogs::Kind::PathPlane { sketch, .. } = &mut d.kind
+    {
         *sketch = match hit {
             Hit::SketchCurve { sketch, .. } => Some(*sketch),
             _ => None,

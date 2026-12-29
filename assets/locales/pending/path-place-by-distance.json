@@ -1,34 +1,42 @@
 {
   "en": {
     "ui.path_place_by": "Place by",
-    "ui.path_plane_curvature": "Follow curvature"
+    "ui.path_plane_curvature": "Follow curvature",
+    "ui.path_point_centre": "Centre of curvature"
   },
   "ar": {
     "ui.path_place_by": "التموضع حسب",
-    "ui.path_plane_curvature": "اتباع الانحناء"
+    "ui.path_plane_curvature": "اتباع الانحناء",
+    "ui.path_point_centre": "مركز الانحناء"
   },
   "de": {
     "ui.path_place_by": "Position nach",
-    "ui.path_plane_curvature": "Der Krümmung folgend"
+    "ui.path_plane_curvature": "Der Krümmung folgend",
+    "ui.path_point_centre": "Krümmungsmittelpunkt"
   },
   "he": {
     "ui.path_place_by": "מיקום לפי",
-    "ui.path_plane_curvature": "לפי העקמומיות"
+    "ui.path_plane_curvature": "לפי העקמומיות",
+    "ui.path_point_centre": "מרכז העקמומיות"
   },
   "ja": {
     "ui.path_place_by": "位置の指定方法",
-    "ui.path_plane_curvature": "曲率に従う"
+    "ui.path_plane_curvature": "曲率に従う",
+    "ui.path_point_centre": "曲率中心"
   },
   "ko": {
     "ui.path_place_by": "위치 기준",
-    "ui.path_plane_curvature": "곡률 따라가기"
+    "ui.path_plane_curvature": "곡률 따라가기",
+    "ui.path_point_centre": "곡률 중심"
   },
   "vi": {
     "ui.path_place_by": "Đặt theo",
-    "ui.path_plane_curvature": "Theo độ cong"
+    "ui.path_plane_curvature": "Theo độ cong",
+    "ui.path_point_centre": "Tâm cong"
   },
   "zh": {
     "ui.path_place_by": "定位方式",
-    "ui.path_plane_curvature": "跟随曲率"
+    "ui.path_plane_curvature": "跟随曲率",
+    "ui.path_point_centre": "曲率中心"
   }
 }

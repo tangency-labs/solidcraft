@@ -674,21 +674,28 @@ Pick the path in the viewport and say where on it the plane goes with **Place by
 gives **Position (0 to 1)**, where 0 is the path's start, 1 its end and 0.5 halfway along its
 length; **Distance** gives a length from the path's start. When the path gets longer, a fraction
 moves with it and a distance stays as far from the start. A distance past the path's end is
-refused, and the message gives the path's length. **Tangent chain** makes the path the whole
+refused, and the message gives the path's length. Instead of either, pick a point on the path (a
+vertex, a sketch point or a construction point) in **At point**: the plane then goes where that
+point is and follows it when it moves. A point off the path is refused, and the message says how
+far off it is. **Tangent chain** makes the path the whole
 smooth chain through the pick. Preview does not change the design; OK creates one editable
 timeline feature, and the plane follows later path edits.
 
 **Orientation** sets which way the plane stands:
 
-- **Across** (the default) is square to the path. Its axes are the ones any plane facing that way
-  has, so they do not turn with the path's bend.
+- **Across** (the default) is square to the path. Its axes come from the world's, not from the
+  path's bend: X is the horizontal direction in the plane or, where the plane is nearly horizontal,
+  the one nearest the world's X.
 - **Along** holds the path's tangent and stands square to the path's own plane.
 - **Follow curvature** is square to the path like Across, but its X axis points at the path's
   centre of curvature and its Y axis along the binormal, so a section keeps its side of the bend.
-  A straight stretch, and the spot where an S-curve changes sides, has no centre of curvature: the
-  plane is refused there with the reason. Use Across for it.
+  A straight stretch has a tangent but no one normal, and nor has the spot where an S-curve
+  changes sides: the plane is refused there with the reason. Use Across for it, which is square to
+  the path as well and takes its axes from the world's.
 
-**Point Along Path** has the same Place by and Tangent chain. **Axis Through Edge** has them too
+**Point Along Path** has the same Place by, At point and Tangent chain. Its **Centre of curvature**
+puts the point at the centre of the circle that fits the path best there, such as an arc's centre;
+a straight stretch has none and is refused. **Axis Through Edge** has Place by, At point and Tangent chain too
 when the picked edge or sketch curve is not straight: the axis then runs along the tangent at that
 place, in the direction the path runs. On a straight edge the axis is the edge's own line.
 

@@ -78,7 +78,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("axis_edge")
         .contract(&AXIS_EDGE_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params("edge: ref (a straight edge or sketch line; with t or distance any edge or sketch curve, for the axis along its tangent there); t?: expr, 0…1 along it; distance?: expr, a length from its start instead of t; chain?: bool (with t or distance: along its whole tangent chain; default false); reverse?: bool (Reverse direction: the axis points the other way; default false); name?"),
+        .params("edge: ref (a straight edge or sketch line; with t, distance or at any edge or sketch curve, for the axis along its tangent there); t?: expr, 0…1 along it; distance?: expr, a length from its start instead of t; at?: point ref (a vertex, sketch point or construction point on the path that says where instead of t, and that the place follows); chain?: bool (with t, distance or at: along its whole tangent chain; default false); reverse?: bool (Reverse direction: the axis points the other way; default false); name?"),
     CommandSpec::new("construct.point.vertex", "Point At Vertex", crate::checked!("construct.point.vertex", point_at)).begins_edit()
         .at("SOLID", "CONSTRUCT")
         .icon("point_vertex")
@@ -114,7 +114,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("point_along_path")
         .contract(&POINT_ALONG_PATH_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params("path: edge or sketch curve ref; t: expr, 0…1 along it (default 0.5); distance?: expr, a length from its start instead of t; chain?: bool (the path runs along its whole tangent chain, an edge's or a sketch curve's; default false); name?"),
+        .params("path: edge or sketch curve ref; t: expr, 0…1 along it (default 0.5); distance?: expr, a length from its start instead of t; at?: point ref (a vertex, sketch point or construction point on the path that says where instead of t, and that the place follows); chain?: bool (the path runs along its whole tangent chain, an edge's or a sketch curve's; default false); centre?: bool (the path's centre of curvature at that place instead of the place itself, refused where the path does not bend; default false); name?"),
     CommandSpec::new("construct.point.average", "Point at Average of Points", crate::checked!("construct.point.average", point_average)).begins_edit()
         .at("SOLID", "CONSTRUCT")
         .icon("c_midpoint")
@@ -156,7 +156,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("plane_along_path")
         .contract(&PLANE_ALONG_PATH_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params("path: edge or sketch curve ref; t: expr, 0…1 along it (default 0.5); distance?: expr, a length from its start instead of t; chain?: bool (the path runs along its whole tangent chain, an edge's or a sketch curve's; default false); orientation?: \"across\" | \"along\" | \"curvature\" (across, the default, is square to the path there; along holds the path's tangent, square to the path's own plane, against an upright wall beside a body's edge; curvature is square to the path with x towards its centre of curvature and y along its binormal, refused where the path does not bend); reverse?: bool (Reverse normal: the plane faces the other way, in the same place; default false); name?"),
+        .params("path: edge or sketch curve ref; t: expr, 0…1 along it (default 0.5); distance?: expr, a length from its start instead of t; at?: point ref (a vertex, sketch point or construction point on the path that says where instead of t, and that the place follows); chain?: bool (the path runs along its whole tangent chain, an edge's or a sketch curve's; default false); orientation?: \"across\" | \"along\" | \"curvature\" (across, the default, is square to the path there; along holds the path's tangent, square to the path's own plane, against an upright wall beside a body's edge; curvature is square to the path with x towards its centre of curvature and y along its binormal, refused where the path does not bend); reverse?: bool (Reverse normal: the plane faces the other way, in the same place; default false); name?"),
     CommandSpec::new("construct.plane.perpendicular", "Perpendicular Plane", crate::checked!("construct.plane.perpendicular", plane_perpendicular)).begins_edit()
         .at("SOLID", "CONSTRUCT")
         .icon("plane_perpendicular")
@@ -455,32 +455,49 @@ pub(crate) fn construction_feature<'a>(s: &'a Session, key: &str, what: &str, cm
     })
 }
 
-/// Where along its path a command puts its plane, point or axis: `distance`, a length from the
-/// path's start (`true` with it, #36618), or else `t`, a fraction of the path.
-fn path_place(s: &Session, p: &Value, cmd: &str) -> Result<(solidcraft_doc::Expr, bool)> {
+/// Where along its path a command puts its plane, point or axis.
+struct PathPlace {
+    /// `t`, a fraction of the path, or with `by_distance` a length from its start (#36618).
+    t: solidcraft_doc::Expr,
+    by_distance: bool,
+    /// The point on the path that says where instead of `t`.
+    at: Option<Box<GeoRef>>,
+}
+
+/// The place `p` gives: the point `at`, else `distance`, else `t`. `at` is read by `pick`, as the
+/// command reads its path.
+fn path_place(s: &Session, p: &Value, cmd: &str, pick: impl Fn(&str) -> Result<GeoRef>) -> Result<PathPlace> {
+    let given = |key: &str| p.get(key).is_some_and(|v| !v.is_null());
+    if given("at") {
+        if given("t") || given("distance") {
+            return Err(bad(cmd, "`at` (a point on the path) says where along the path: leave `t` and `distance` out"));
+        }
+        return Ok(PathPlace { t: "0.5".into(), by_distance: false, at: Some(Box::new(pick("at")?)) });
+    }
     if p.get("distance").is_none() {
-        return Ok((t_param(s, p, cmd)?, false));
+        return Ok(PathPlace { t: t_param(s, p, cmd)?, by_distance: false, at: None });
     }
     if p.get("t").is_some() {
         return Err(bad(cmd, "`t` (a fraction of the path) and `distance` (a length from its start) both say where along the path: give one"));
     }
     let distance = req_expr(cmd, p, "distance")?;
     check_expr(s, &distance, solidcraft_doc::expr::Kind::Length, cmd, "distance")?;
-    Ok((distance, true))
+    Ok(PathPlace { t: distance, by_distance: true, at: None })
 }
 
 /// The axis of `construct.axis.edge`: along a straight `edge`, or with a place on it along the
 /// tangent there (#36618).
-fn edge_axis(s: &Session, p: &Value, cmd: &str, edge: GeoRef) -> Result<AxisDef> {
+fn edge_axis(s: &Session, p: &Value, cmd: &str, pick: impl Fn(&str) -> Result<GeoRef>) -> Result<AxisDef> {
+    let edge = pick("edge")?;
     let chain = chain_param(p, cmd)?;
-    if p.get("t").is_none() && p.get("distance").is_none() {
+    if p.get("t").is_none() && p.get("distance").is_none() && p.get("at").is_none_or(Value::is_null) {
         if chain {
-            return Err(bad(cmd, "`chain` needs a place along the path: give `t` or `distance` too"));
+            return Err(bad(cmd, "`chain` needs a place along the path: give `t`, `distance` or `at` too"));
         }
         return Ok(AxisDef::Edge { edge });
     }
-    let (t, by_distance) = path_place(s, p, cmd)?;
-    Ok(AxisDef::AlongPath { path: edge, t, by_distance, chain })
+    let PathPlace { t, by_distance, at } = path_place(s, p, cmd, pick)?;
+    Ok(AxisDef::AlongPath { path: edge, t, by_distance, chain, at })
 }
 
 fn t_param(s: &Session, p: &Value, cmd: &str) -> Result<solidcraft_doc::Expr> {
@@ -556,8 +573,7 @@ fn axis_points(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn axis_edge(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "construct.axis.edge";
-    let edge = pick_ref(s, p.get("edge"), cmd, "edge")?;
-    let def = edge_axis(s, p, cmd, edge)?;
+    let def = edge_axis(s, p, cmd, |key| pick_ref(s, p.get(key), cmd, key))?;
     axis(s, p, def)
 }
 
@@ -634,8 +650,8 @@ pub(crate) fn picked_point_in(s: &Session, cmd: &str, p: &Value, st: &solidcraft
             PointDef::EdgeAndPlane { edge: pick("edge")?, plane: pick("plane")?, other_side: flag_param(p, "other_side", cmd)? }
         }
         "construct.point.along_path" => {
-            let (t, by_distance) = path_place(s, p, cmd)?;
-            PointDef::AlongPath { path: pick("path")?, t, by_distance, chain: chain_param(p, cmd)? }
+            let PathPlace { t, by_distance, at } = path_place(s, p, cmd, pick)?;
+            PointDef::AlongPath { path: pick("path")?, t, by_distance, chain: chain_param(p, cmd)?, at, centre: flag_param(p, "centre", cmd)? }
         }
         "construct.point.average" => PointDef::Average { points: average_points(s, cmd, p, st)? },
         _ => return Ok(None),
@@ -750,7 +766,7 @@ pub(crate) fn picked_axis_in(s: &Session, cmd: &str, p: &Value, st: &solidcraft_
         "construct.axis.normal_to_face" => AxisDef::NormalToFace { face: pick("face")?, point: pick("point")? },
         "construct.axis.two_planes" => AxisDef::TwoPlanes { a: pick("a")?, b: pick("b")? },
         "construct.axis.two_points" => AxisDef::TwoPoints { a: pick("a")?, b: pick("b")? },
-        "construct.axis.edge" => edge_axis(s, p, cmd, pick("edge")?)?,
+        "construct.axis.edge" => edge_axis(s, p, cmd, pick)?,
         _ => return Ok(None),
     }))
 }
@@ -763,7 +779,10 @@ pub fn picked_axis_refs(def: &AxisDef) -> (&'static str, Vec<(&'static str, &Geo
         AxisDef::NormalToFace { face, point } => ("construct.axis.normal_to_face", vec![("face", face), ("point", point)]),
         AxisDef::TwoPlanes { a, b } => ("construct.axis.two_planes", vec![("a", a), ("b", b)]),
         AxisDef::TwoPoints { a, b } => ("construct.axis.two_points", vec![("a", a), ("b", b)]),
-        AxisDef::Edge { edge } | AxisDef::AlongPath { path: edge, .. } => ("construct.axis.edge", vec![("edge", edge)]),
+        AxisDef::Edge { edge } => ("construct.axis.edge", vec![("edge", edge)]),
+        AxisDef::AlongPath { path, at, .. } => {
+            ("construct.axis.edge", std::iter::once(("edge", path)).chain(at.as_deref().map(|at| ("at", at))).collect())
+        }
     }
 }
 
@@ -809,7 +828,7 @@ fn plane_tangent(s: &mut Session, p: &Value) -> Result<Value> {
 fn plane_along(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "construct.plane.along_path";
     let path = pick_ref(s, p.get("path"), cmd, "path")?;
-    let (t, by_distance) = path_place(s, p, cmd)?;
+    let PathPlace { t, by_distance, at } = path_place(s, p, cmd, |key| pick_ref(s, p.get(key), cmd, key))?;
     let chain = chain_param(p, cmd)?;
     let (lie_along, with_curve) = match p.get("orientation") {
         None | Some(Value::Null) => (false, false),
@@ -818,7 +837,7 @@ fn plane_along(s: &mut Session, p: &Value) -> Result<Value> {
         Some(Value::String(o)) if o == "curvature" => (false, true),
         Some(_) => return Err(bad(cmd, "`orientation` must be \"across\", \"along\" or \"curvature\"")),
     };
-    plane(s, p, PlaneRef::AlongPath { path: Box::new(path), t, by_distance, chain, lie_along, with_curve })
+    plane(s, p, PlaneRef::AlongPath { path: Box::new(path), t, by_distance, chain, lie_along, with_curve, at })
 }
 
 fn plane_perpendicular(s: &mut Session, p: &Value) -> Result<Value> {

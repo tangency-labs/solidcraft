@@ -267,6 +267,29 @@ pub struct PathPlace {
     pub(crate) saved: bool,
     /// Axis Through Edge along a straight edge has no place to give: its rows are not shown.
     pub(crate) hidden: bool,
+    /// Point Along Path puts its point at the path's centre of curvature there.
+    pub(crate) centre: bool,
+}
+
+/// The input of Plane Along Path, Point Along Path and Axis Through Edge that takes the point their
+/// place on the path follows (#36618). It is optional, and a point in it takes the place of the
+/// position or distance.
+const AT_POINT: usize = 1;
+const AT_POINT_ACCEPT: Accept =
+    selection::VERTICES | selection::POINTS | selection::CONSTRUCTION_POINTS | selection::SNAP_POINTS | selection::CLOUD_POINTS;
+
+/// Whether a dialog places something along a path, so that it has the [`AT_POINT`] input.
+fn places_on_path(kind: &Kind) -> bool {
+    matches!(kind, Kind::PathPlane { .. } | Kind::Construct { t: Some(_), .. })
+}
+
+/// The point that says where along its path the dialog's plane, point or axis is, when one is
+/// picked and its row is shown.
+pub(crate) fn path_point(d: &Dialog) -> Option<&Sel> {
+    if !places_on_path(&d.kind) || matches!(&d.kind, Kind::Construct { place: PathPlace { hidden: true, .. }, .. }) {
+        return None;
+    }
+    sels(d, AT_POINT).first()
 }
 
 impl PathPlace {
@@ -285,8 +308,13 @@ impl PathPlace {
         t.to_string()
     }
 
-    /// Put the place into a command's parameters `p`; `t` is the fraction's text.
-    fn put(&self, p: &mut serde_json::Map<String, Value>, t: &str) {
+    /// Put the place into a command's parameters `p`: the point `at` it follows, else its
+    /// distance or `t`, the fraction's text.
+    fn put(&self, p: &mut serde_json::Map<String, Value>, t: &str, at: Option<Value>) {
+        if let Some(at) = at {
+            p.insert("at".into(), at);
+            return;
+        }
         let (key, text) = if self.by_distance { ("distance", self.distance.as_str()) } else { ("t", t) };
         p.insert(key.into(), json!(text));
     }
@@ -295,6 +323,28 @@ impl PathPlace {
     pub(crate) fn value<'a>(&'a mut self, t: &'a mut String) -> (&'static str, ValueKind, &'a mut String) {
         if self.by_distance { ("Distance", ValueKind::Length, &mut self.distance) } else { ("Position (0 to 1)", ValueKind::Unitless, t) }
     }
+}
+
+/// The point in the [`AT_POINT`] row as a command takes it: as it was saved until another is
+/// picked. `None` for an empty row.
+fn path_point_ref(app: &SolveApp, d: &Dialog) -> Result<Option<Value>, String> {
+    let Some(sel) = sels(d, AT_POINT).first() else { return Ok(None) };
+    match d.extra.get("at") {
+        Some(saved) => Ok(Some(saved.clone())),
+        None => construct_ref(app, sel).map(Some),
+    }
+}
+
+/// Show the saved point `at` (in the world) an edited plane, point or axis follows, and keep its
+/// reference until another is picked. What is selected as the dialog opens fills none in.
+fn refill_path_point(s: &Session, d: &mut Dialog, at: Option<&solidcraft_engine::doc::construct::GeoRef>) {
+    let Some(input) = d.inputs.get_mut(AT_POINT) else { return };
+    input.items.clear();
+    let Some(at) = at else { return };
+    let Ok(saved) = serde_json::to_value(at) else { return };
+    let _world = WorldRefill::start();
+    input.items.push(point_pick(s, at));
+    d.extra.insert("at".into(), saved);
 }
 
 /// Whether Axis Through Edge runs along the tangent at a place on its edge: the edge or sketch
@@ -2069,7 +2119,7 @@ impl Dialog {
             }
             "construct.plane.along_path" => Dialog::new(
                 Kind::PathPlane { t: "0.5".into(), place: PathPlace::new(s), sketch: None, chain: false, orientation: 0 },
-                vec![SelInput::new("Path", CURVES | EDGES, false)],
+                vec![SelInput::new("Path", CURVES | EDGES, false), SelInput::new("At point", AT_POINT_ACCEPT, false)],
             ),
             "solid.split_body" => Dialog::new(
                 Kind::Split { sheet: 0, trim: false },
@@ -2393,7 +2443,9 @@ impl Dialog {
         // (56,000 bodies would otherwise be over a billion comparisons as the dialog opens).
         let distinct_bodies = s.all_bodies_selected();
         for sel in &preselection {
-            if !matches!(d.kind, Kind::Section { .. } | Kind::OffsetPlane { .. } | Kind::Construct { .. }) && is_wire_point(s, sel) {
+            if !matches!(d.kind, Kind::Section { .. } | Kind::OffsetPlane { .. } | Kind::PathPlane { .. } | Kind::Construct { .. })
+                && is_wire_point(s, sel)
+            {
                 continue;
             }
             // Construction features picked in History or Browser Features stand for their plane,
@@ -2865,7 +2917,8 @@ impl Dialog {
     /// Cylinder's Reference 2 is hidden while Reference 1 is a circle, so another face click
     /// moves the place again; a Hole's optional Target Bodies (#25466) is not visited then
     /// either, so the Face pick stays active. Align's Bodies is optional too (what the From pick
-    /// is on moves): it is not visited, nor is a Tangent Plane's At point. A Joint side's snap between two faces is optional
+    /// is on moves): it is not visited, nor is the At point of a
+    /// Tangent Plane or of a tool along a path. A Joint side's snap between two faces is optional
     /// too, so a face pick goes on to the next face, not to the snap (#29708).
     fn advance(&mut self) {
         let count = self.visible_input_count();
@@ -2874,6 +2927,7 @@ impl Dialog {
             (index == 1 && matches!(self.kind, Kind::Primitive { cmd: "solid.coil", .. }))
                 || ((index == 0 || index >= 3) && matches!(self.kind, Kind::Align { .. }))
                 || (index == 2 && matches!(self.kind, Kind::TangentPlane { .. }))
+                || (index == AT_POINT && places_on_path(&self.kind))
                 || matches!(self.inputs[index].label, "joint.side_1_snap" | "joint.side_2_snap")
                 || crate::dialogs_move::optional_pivot(&self.kind, index)
                 || crate::hole_refs::hidden_input(self, index)
@@ -2988,6 +3042,7 @@ impl Dialog {
         }
         let move_field = crate::dialogs_move::value_field(self);
         let through_point = offset_through_point(self).is_some();
+        let at_point = path_point(self).is_some();
         let pattern_reference = self.pattern_reference_input(0).is_some();
         // Quantity and Extent works out the spacing, so the canvas value is the extent (#8523).
         let pattern_extent = pattern_distance(&self.extra, 0) == PatternDistance::CountExtent;
@@ -3051,6 +3106,7 @@ impl Dialog {
             Kind::Section { offset, .. } => ("Distance", ValueKind::Length, offset),
             Kind::OffsetPlane { .. } if through_point => return None,
             Kind::OffsetPlane { offset } => ("Distance", ValueKind::Length, offset),
+            Kind::PathPlane { .. } if at_point => return None,
             Kind::PathPlane { t, place, .. } => place.value(t),
             Kind::Rib { thickness, .. } => ("Thickness", ValueKind::Length, thickness),
             Kind::Emboss { depth, .. } => ("Depth", ValueKind::Length, depth),
@@ -3074,10 +3130,14 @@ impl Dialog {
     }
 
     /// From and To belong to sketch-relative Move. Keep their picks on toggling modes,
-    /// but leave them out of the spatial form's selection flow.
+    /// but leave them out of the spatial form's selection flow. So is Axis Through Edge's At
+    /// point while the edge is straight.
     fn visible_input_count(&self) -> usize {
         if matches!(self.kind, Kind::SketchModify(crate::sketch_modify_ui::Mod::Move { .. })) && crate::sketch_move_ui::enabled(&self.extra) {
             self.inputs.len().min(2)
+        } else if matches!(&self.kind, Kind::Construct { command: "construct.axis.edge", place: PathPlace { hidden: true, .. }, .. }) {
+            // An axis along a straight edge has no place on it to give.
+            AT_POINT
         } else {
             self.inputs.len()
         }
@@ -3554,7 +3614,7 @@ impl Dialog {
         // particular, Hole must not silently freeze a wire node into a face position or accept an
         // unresolved ID.
         if matches!(h, Hit::SketchPoint3d { .. })
-            && !matches!(self.kind, Kind::OffsetPlane { .. } | Kind::Construct { .. } | Kind::Frame(_))
+            && !matches!(self.kind, Kind::OffsetPlane { .. } | Kind::PathPlane { .. } | Kind::Construct { .. } | Kind::Frame(_))
             && inp.accept != crate::dialogs_move::PLACEMENT_POINTS
         {
             return None;
@@ -4025,7 +4085,9 @@ impl Dialog {
             coil_diameter_from_pick(s, &mut self.kind, &sel);
         }
         crate::dialogs_cell_grid::input_touched(&self.kind, &mut self.extra, self.active);
-        if let Kind::PathPlane { sketch, .. } = &mut self.kind {
+        if self.active != AT_POINT
+            && let Kind::PathPlane { sketch, .. } = &mut self.kind
+        {
             *sketch = None;
             self.extra.remove("path");
         }
@@ -4268,7 +4330,9 @@ impl Dialog {
             self.extra.remove(key);
         }
         crate::dialogs_cell_grid::input_touched(&self.kind, &mut self.extra, self.active);
-        if let Kind::PathPlane { sketch, .. } = &mut self.kind {
+        if self.active != AT_POINT
+            && let Kind::PathPlane { sketch, .. } = &mut self.kind
+        {
             *sketch = None;
             self.extra.remove("path");
         }
@@ -6576,6 +6640,9 @@ fn stored_input_reference_key(d: &Dialog, index: usize) -> Option<&'static str> 
     }
     if matches!(d.kind, Kind::TangentPlane { .. }) && index == 2 {
         return Some("point");
+    }
+    if matches!(d.kind, Kind::PathPlane { .. }) && index == AT_POINT {
+        return Some("at");
     }
     // An edited Plane at Angle's saved fixed plane goes once another Plane is picked (#29494).
     if matches!(d.kind, Kind::AnglePlane { .. }) && index == 0 {
@@ -10331,6 +10398,10 @@ fn saved_rows(d: &Dialog, key: &str) -> Vec<(Sel, Value)> {
 /// input's key), so a reference that no selection chip can show does not ask for one (#28024).
 fn input_needs_pick(d: &Dialog, index: usize) -> bool {
     let Some(input) = d.inputs.get(index) else { return false };
+    // Without a point the position or distance places the plane, point or axis.
+    if index == AT_POINT && places_on_path(&d.kind) {
+        return false;
+    }
     if !input.items.is_empty() || crate::dialogs_move::optional_pivot(&d.kind, index) {
         return false;
     }
@@ -13290,6 +13361,10 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
         Kind::Construct { command, keys, t, place, chain, other_side, .. } => {
             let mut p = serde_json::Map::new();
             for (i, key) in keys.iter().enumerate() {
+                // The optional point along a path goes with the place (`PathPlace::put`).
+                if *key == "at" {
+                    continue;
+                }
                 let input = d.inputs.get(i).map_or("", |inp| inp.label);
                 if d.inputs.get(i).is_some_and(|inp| inp.multi) {
                     // A list parameter takes everything picked: two points or twenty, in any order.
@@ -13327,13 +13402,20 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             if let Some(t) = t
                 && (*command != "construct.axis.edge" || tangent_axis(app, d))
             {
-                place.put(&mut p, t);
+                place.put(&mut p, t, path_point_ref(app, d)?);
+                if place.centre {
+                    p.insert("centre".into(), json!(true));
+                }
                 if *chain == Some(true) {
                     p.insert("chain".into(), json!(true));
                 }
             }
             if *other_side == Some(true) {
                 p.insert("other_side".into(), json!(true));
+            }
+            // A saved point (`extra`) goes with its row: an axis along a straight edge has none.
+            if d.extra.contains_key("at") && !p.contains_key("at") {
+                p.insert("at".into(), Value::Null);
             }
             (*command, Value::Object(p))
         }
@@ -13362,7 +13444,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             };
             let mut p = serde_json::Map::new();
             p.insert("path".into(), path);
-            place.put(&mut p, t);
+            place.put(&mut p, t, path_point_ref(app, d)?);
             if *chain {
                 p.insert("chain".into(), json!(true));
             }
@@ -15443,7 +15525,7 @@ fn emboss_face_sel(s: &Session, component: u64, face: &solidcraft_engine::doc::E
 /// it, in the order it was picked. Only the average of points does, and its order means nothing.
 fn construct_picks(id: &str) -> Option<(&'static str, &'static str, &'static [(&'static str, Accept, &'static str, bool)])> {
     const PLANE: Accept = PLANES | PLANAR_FACES;
-    const POINT: Accept = selection::VERTICES | selection::POINTS | selection::CONSTRUCTION_POINTS | selection::SNAP_POINTS | selection::CLOUD_POINTS;
+    const POINT: Accept = AT_POINT_ACCEPT;
     const LINE: Accept = EDGES | AXES;
     const CURVE: Accept = EDGES | CURVES;
     Some(match id {
@@ -15459,7 +15541,9 @@ fn construct_picks(id: &str) -> Option<(&'static str, &'static str, &'static [(&
         "construct.axis.two_points" => {
             ("construct.axis.two_points", "AXIS THROUGH TWO POINTS", &[("First point", POINT, "a", false), ("Second point", POINT, "b", false)])
         }
-        "construct.axis.edge" => ("construct.axis.edge", "AXIS THROUGH EDGE", &[("Edge", LINE | CURVES, "edge", false)]),
+        "construct.axis.edge" => {
+            ("construct.axis.edge", "AXIS THROUGH EDGE", &[("Edge", LINE | CURVES, "edge", false), ("At point", AT_POINT_ACCEPT, "at", false)])
+        }
         "construct.point.vertex" => ("construct.point.vertex", "POINT AT VERTEX", &[("Point", POINT, "point", false)]),
         "construct.point.two_edges" => (
             "construct.point.two_edges",
@@ -15475,7 +15559,9 @@ fn construct_picks(id: &str) -> Option<(&'static str, &'static str, &'static [(&
         "construct.point.edge_plane" => {
             ("construct.point.edge_plane", "POINT AT EDGE AND PLANE", &[("Edge", CURVE | AXES, "edge", false), ("Plane", PLANE, "plane", false)])
         }
-        "construct.point.along_path" => ("construct.point.along_path", "POINT ALONG PATH", &[("Path", CURVE, "path", false)]),
+        "construct.point.along_path" => {
+            ("construct.point.along_path", "POINT ALONG PATH", &[("Path", CURVE, "path", false), ("At point", AT_POINT_ACCEPT, "at", false)])
+        }
         "construct.point.average" => ("construct.point.average", "POINT AT AVERAGE OF POINTS", &[("Points", POINT, "points", true)]),
         "construct.plane.axis_point" => (
             "construct.plane.axis_point",
@@ -17800,7 +17886,7 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             }
             d
         }
-        FeatureKind::ConstructionPlane { plane: PlaneRef::AlongPath { path, t, by_distance, chain, lie_along, with_curve } } => {
+        FeatureKind::ConstructionPlane { plane: PlaneRef::AlongPath { path, t, by_distance, chain, lie_along, with_curve, .. } } => {
             let mut d = start("construct.plane.along_path")?;
             let (item, sketch) = match path.as_ref() {
                 solidcraft_engine::doc::construct::GeoRef::SketchCurve { sketch, curve } => {
@@ -17820,10 +17906,16 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             if let Some(input) = d.inputs.first_mut() {
                 input.items = vec![item];
             }
+            let mut world = f.kind.clone();
+            world.transform_geometry(&feature_frame(s, f.component));
+            let FeatureKind::ConstructionPlane { plane: PlaneRef::AlongPath { at, .. } } = &world else { return None };
+            refill_path_point(s, &mut d, at.as_deref());
             d
         }
         // Point along a path reopens with its path and position, like Plane along a path (#17154).
-        FeatureKind::ConstructionPoint { def: solidcraft_engine::doc::construct::PointDef::AlongPath { path, t, by_distance, chain } } => {
+        FeatureKind::ConstructionPoint {
+            def: solidcraft_engine::doc::construct::PointDef::AlongPath { path, t, by_distance, chain, centre, .. },
+        } => {
             let mut d = start("construct.point.along_path")?;
             let item = match path {
                 solidcraft_engine::doc::construct::GeoRef::SketchCurve { sketch, curve } => {
@@ -17838,10 +17930,17 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             };
             let Kind::Construct { t: position, place, chain: along_chain, .. } = &mut d.kind else { return None };
             *position = Some(place.reopen(s, t, *by_distance));
+            place.centre = *centre;
             *along_chain = Some(*chain);
             if let Some(input) = d.inputs.first_mut() {
                 input.items = vec![item];
             }
+            let mut world = f.kind.clone();
+            world.transform_geometry(&feature_frame(s, f.component));
+            let FeatureKind::ConstructionPoint { def: solidcraft_engine::doc::construct::PointDef::AlongPath { at, .. } } = &world else {
+                return None;
+            };
+            refill_path_point(s, &mut d, at.as_deref());
             d
         }
         FeatureKind::ConstructionPlane {

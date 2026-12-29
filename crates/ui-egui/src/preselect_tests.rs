@@ -7485,6 +7485,116 @@ fn plane_along_path_follows_the_curvature_and_edits_in_place() {
     assert_eq!(h.app.session.doc.to_json(), before, "OK without a change changes nothing");
 }
 
+/// A quarter circle of radius 20 mm about the origin in a sketch, and a construction point `Mark` a
+/// quarter of the way along it.
+fn quarter_with_a_mark(h: &mut crate::scenario::Harness) -> (Sel, Sel) {
+    h.app.home.open = false;
+    let sketch = h.app.run("sketch.create", json!({"plane":"XY"})).unwrap()["sketch"].as_u64().unwrap();
+    let arc = h.app.run("sketch.arc.center_point", json!({"center": [0, 0], "start": [20, 0], "end": [0, 20]})).unwrap();
+    let id = arc["created"]["curves"][0].as_str().unwrap().to_string();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("construct.point.along_path", json!({"path": {"sketch": sketch, "curve": id}, "t": 0.25, "name": "Mark"})).unwrap();
+    (Sel::SketchCurve { id, sketch: Some(sketch) }, Sel::ConstructionPoint { name: "Mark".into(), feature: None })
+}
+
+/// #36618: At point is optional and comes after the path. With a point in it Plane Along Path, Point
+/// Along Path and Axis Through Edge send the point instead of a position, the position's rows go,
+/// and Edit brings the point back unchanged.
+#[test]
+fn tools_along_a_path_take_a_point_that_says_where() {
+    let mut h = crate::scenario::Harness::new();
+    let (arc, mark) = quarter_with_a_mark(&mut h);
+    // A quarter of 90° round.
+    let at = Vec3::new(20.0 * std::f64::consts::FRAC_PI_8.cos(), 20.0 * std::f64::consts::FRAC_PI_8.sin(), 0.0);
+    for (command, path) in [("construct.plane.along_path", "path"), ("construct.point.along_path", "path"), ("construct.axis.edge", "edge")] {
+        h.app.start(command);
+        h.frames(2);
+        let session = h.app.session.clone();
+        let d = h.app.dialog.as_mut().unwrap();
+        d.pick(&session, arc.clone());
+        assert_eq!((d.inputs[0].items.len(), d.active), (1, 0), "{command}: the point is not asked for");
+        h.frames(2);
+        let d = h.app.dialog.as_mut().unwrap();
+        assert!(d.primary().is_none() == (command != "construct.plane.along_path"), "{command}");
+        d.active = 1;
+        d.pick(&session, mark.clone());
+        assert_eq!((&d.inputs[0].items, &d.inputs[1].items), (&vec![arc.clone()], &vec![mark.clone()]), "{command}");
+        assert!(d.primary().is_none(), "{command}: there is no position to type");
+        let params = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap().remove(0).1;
+        assert!(params.get("at").is_some() && params.get("t").is_none() && params.get("distance").is_none(), "{command}: {params}");
+        assert!(params[path].get("curve").is_some(), "{command}: {params}");
+        h.step(&json!({"key":"Enter"})).unwrap();
+        assert!(h.app.dialog.is_none(), "{command}: {:?}", h.app.dialog.as_ref().and_then(|d| d.error.clone()));
+        let id = h.app.session.doc.features.last().unwrap().id;
+        let s = &h.app.session;
+        let made = match command {
+            "construct.plane.along_path" => solidcraft_engine::view::construction_planes(s).into_iter().find(|p| p.0 == id).map(|p| p.2.origin),
+            "construct.point.along_path" => solidcraft_engine::view::construction_points(s).into_iter().find(|p| p.0 == id).map(|p| p.2),
+            _ => solidcraft_engine::view::construction_axes(s).into_iter().find(|a| a.0 == id).map(|a| a.2),
+        };
+        assert!(made.is_some_and(|p| p.dist(at) < 1e-6), "{command}: {made:?}");
+        let before = h.app.session.doc.to_json();
+        h.app.edit_feature(id);
+        h.frames(2);
+        let d = h.app.dialog.as_ref().expect("Edit opens the dialog");
+        assert_eq!((d.inputs[1].items.len(), d.extra.contains_key("at")), (1, true), "{command}");
+        h.step(&json!({"key":"Enter"})).unwrap();
+        assert!(h.app.dialog.is_none(), "{command}: {:?}", h.app.dialog.as_ref().and_then(|d| d.error.clone()));
+        assert_eq!(h.app.session.doc.to_json(), before, "{command}: OK without a change changes nothing");
+    }
+}
+
+/// #36618: Point Along Path's Centre of curvature puts the point at the arc's centre, Edit brings the
+/// choice back, and turning it off puts the point on the path again.
+#[test]
+fn point_along_path_goes_to_the_centre_of_curvature_and_back() {
+    let mut h = crate::scenario::Harness::new();
+    let (arc, _) = quarter_with_a_mark(&mut h);
+    h.app.start("construct.point.along_path");
+    h.frames(2);
+    let d = h.app.dialog.as_mut().unwrap();
+    d.inputs[0].items = vec![arc];
+    let Kind::Construct { place, .. } = &mut d.kind else { panic!("{:?}", d.kind) };
+    assert!(!place.centre, "a new point is on the path");
+    place.centre = true;
+    h.step(&json!({"key":"Enter"})).unwrap();
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog.as_ref().and_then(|d| d.error.clone()));
+    let id = h.app.session.doc.features.last().unwrap().id;
+    let made = |h: &crate::scenario::Harness| {
+        solidcraft_engine::view::construction_points(&h.app.session).into_iter().find(|p| p.0 == id).map(|p| p.2).expect("the point")
+    };
+    assert!(made(&h).len() < 1e-9, "{:?}", made(&h));
+    h.app.edit_feature(id);
+    h.frames(2);
+    let d = h.app.dialog.as_mut().expect("Edit opens the point's dialog");
+    let Kind::Construct { place, .. } = &mut d.kind else { panic!("{:?}", d.kind) };
+    assert!(std::mem::take(&mut place.centre), "Edit brings the choice back");
+    h.step(&json!({"key":"Enter"})).unwrap();
+    assert!((made(&h).len() - 20.0).abs() < 1e-9, "{:?}", made(&h));
+}
+
+/// #36618: an edge and a point picked for Plane choose the plane through the point, square to the
+/// line, as they did; a curve and a point on it, which make no such plane, choose Plane Along Path
+/// at that point.
+#[test]
+fn a_curve_and_a_point_on_it_choose_plane_along_path_at_the_point() {
+    let mut h = crate::scenario::Harness::new();
+    let (arc, mark) = quarter_with_a_mark(&mut h);
+    h.app.session.selection = vec![arc, mark.clone()];
+    h.app.start("construct.plane");
+    h.frames(2);
+    let d = h.app.dialog.as_ref().unwrap();
+    assert!(matches!(d.kind, Kind::PathPlane { .. }) && d.auto.is_some(), "{:?}", d.kind);
+    assert_eq!(d.inputs[1].items.len(), 1);
+    crate::dialogs::cancel(&mut h.app);
+    h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20, "corner": [50, 0, 0]})).unwrap();
+    h.app.session.selection = vec![Sel::Edge { body: "Body1".into(), index: 0, point: Vec3::new(70.0, 0.0, 0.0) }, mark];
+    h.app.start("construct.plane");
+    h.frames(2);
+    let d = h.app.dialog.as_ref().unwrap();
+    assert!(!matches!(d.kind, Kind::PathPlane { .. }) && matches!(d.kind, Kind::Construct { .. }), "{:?}", d.kind);
+}
+
 /// Plane at Angle from a body edge alone (#20233) puts its angle box beside the edge, as a picked
 /// plane does: the plane is measured from a face the engine finds, so there is no handle to drag.
 #[test]

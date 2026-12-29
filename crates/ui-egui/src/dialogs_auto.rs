@@ -11,8 +11,8 @@
 //! for Automatic, which hands the choice back to the picks.
 
 use super::{
-    AXES, Accept, CURVES, Dialog, EDGES, FACES, Kind, PLANES, SelInput, apply_commands, finished_sketch_pick, fits, one_line_angle_plane,
-    planar_face, selection, takes_as_axis,
+    AT_POINT, AXES, Accept, CURVES, Dialog, EDGES, FACES, Kind, PLANES, SelInput, apply_commands, finished_sketch_pick, fits, one_line_angle_plane,
+    places_on_path, planar_face, selection, takes_as_axis, tangent_axis,
 };
 use crate::SolveApp;
 use crate::dialogs::tool_body::{ToolBody, render};
@@ -382,9 +382,18 @@ fn choose(app: &SolveApp, tool: &'static str, picks: Vec<Sel>, was: Option<&Dial
         // Plane at Angle builds from a sketch line alone at its default angle (#17274), but one sketch
         // line keeps choosing Plane Along Path, as it did: the engine's `construct.plane` takes Plane
         // at Angle only when an angle is given. A body edge alone is chosen as #20233 left it.
-        let complete = |d: &Dialog| !one_line_angle_plane(s, d) && apply_commands(app, d).is_ok();
-        let builds = |d: &Dialog| !one_line_angle_plane(s, d) && apply_commands(app, d).is_ok_and(|cmds| s.preview(&cmds).is_ok());
-        'tries: for good in [&builds as &dyn Fn(&Dialog) -> bool, &complete] {
+        // An edge and a point keep choosing the methods that need both (a plane through the point,
+        // square to the line). A tool along a path takes them, the point as the place it follows
+        // (#36618), only where none of those builds, and Axis Through Edge only on a curved edge.
+        let at_point = |d: &Dialog| places_on_path(&d.kind) && d.inputs.get(AT_POINT).is_some_and(|input| !input.items.is_empty());
+        let complete = |d: &Dialog| !at_point(d) && !one_line_angle_plane(s, d) && apply_commands(app, d).is_ok();
+        let follows = |d: &Dialog| {
+            at_point(d)
+                && (d.command() != Some("construct.axis.edge") || tangent_axis(app, d))
+                && apply_commands(app, d).is_ok_and(|cmds| s.preview(&cmds).is_ok())
+        };
+        let builds = |d: &Dialog| complete(d) && apply_commands(app, d).is_ok_and(|cmds| s.preview(&cmds).is_ok());
+        'tries: for good in [&builds as &dyn Fn(&Dialog) -> bool, &follows, &complete] {
             for &spec in &methods {
                 if let Some(d) = for_method(app, spec, &picks, was, good) {
                     chosen = Some(d);

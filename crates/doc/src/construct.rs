@@ -127,6 +127,10 @@ pub enum AxisDef {
         by_distance: bool,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         chain: bool,
+        /// A point on the path (a vertex, a sketch point or a construction point) that says where
+        /// instead of `t`, found again on each evaluation, so the place follows it (#36618).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        at: Option<Box<GeoRef>>,
     },
 }
 
@@ -161,6 +165,13 @@ pub enum PointDef {
         by_distance: bool,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         chain: bool,
+        /// A point on the path (a vertex, a sketch point or a construction point) that says where
+        /// instead of `t`, found again on each evaluation, so the place follows it (#36618).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        at: Option<Box<GeoRef>>,
+        /// The point is the path's centre of curvature at that place, not the place itself.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        centre: bool,
     },
     /// At the average (the centroid) of two or more points (vertices, sketch points or points),
     /// whatever their order.
@@ -358,6 +369,7 @@ pub(crate) enum Asked {
     CentreFace,
     AlongPath { t: f64 },
     WithCurve { t: f64 },
+    CentreOfCurvature { t: f64 },
     PlaneTwoEdges,
     AxisPoint,
     ThreePoints,
@@ -382,13 +394,16 @@ fn words(asked: Asked, r: &DatumRefusal) -> Option<String> {
         (Asked::CentreEdge, DatumRefusal::NotCircular { .. }) => "the edge is not circular",
         (Asked::CentreSketch, DatumRefusal::NotCircular { .. }) => "is not a circle or arc",
         (Asked::CentreFace, DatumRefusal::NoCentre { .. }) => "the face is not a sphere or torus",
-        (Asked::AlongPath { .. } | Asked::WithCurve { .. }, DatumRefusal::NoDirection) => {
+        (Asked::AlongPath { .. } | Asked::WithCurve { .. } | Asked::CentreOfCurvature { .. }, DatumRefusal::NoDirection) => {
             "the path has no tangent here (it turns back on itself, or has no length): pick another position or path"
         }
         (Asked::WithCurve { .. }, DatumRefusal::NoCurvature) => {
-            "the path does not bend here (a straight stretch, or where its bend changes sides), so it has no normal for the plane to turn to: pick another position, or Across"
+            "the path does not bend here (a straight stretch, or where its bend changes sides), so it has no normal for the plane to turn to: pick another position, or Across, which takes its axes from the world's"
         }
-        (Asked::AlongPath { t } | Asked::WithCurve { t }, DatumRefusal::PastEnd { .. }) => {
+        (Asked::CentreOfCurvature { .. }, DatumRefusal::NoCurvature) => {
+            "the path does not bend here (a straight stretch, or where its bend changes sides), so it has no centre of curvature: pick another position"
+        }
+        (Asked::AlongPath { t } | Asked::WithCurve { t } | Asked::CentreOfCurvature { t }, DatumRefusal::PastEnd { .. }) => {
             return Some(format!("t is {t}: a point along a path is 0 (its start) to 1 (its end) of the way along it"));
         }
         (Asked::PlaneTwoEdges, DatumRefusal::NotCoplanar) => "the edges are not in one plane",
@@ -1799,8 +1814,14 @@ fn along(ctx: &Ctx, g: &GeoRef, t: f64, chain: bool) -> Result<(Vec3, Vec3)> {
 
 /// The path `g` resolved, and the place on it a saved `t` means as a fraction of its length: `t`
 /// itself, or with `by_distance` the place that length from its start. A distance before the
-/// start or past the end is refused, naming the path's length.
-fn placed_on_path<'a>(ctx: &Ctx<'a>, g: &GeoRef, t: &crate::Expr, by_distance: bool, chain: bool) -> Result<(PathRun<'a>, f64)> {
+/// start or past the end is refused, naming the path's length. With `at`, the place is where that
+/// point lies on the path instead ([`place_of_point`]).
+fn placed_on_path<'a>(ctx: &Ctx<'a>, g: &GeoRef, t: &crate::Expr, by_distance: bool, at: Option<&GeoRef>, chain: bool) -> Result<(PathRun<'a>, f64)> {
+    if let Some(at) = at {
+        let run = resolve_path(ctx, g, chain)?;
+        let fraction = place_of_point(ctx, &run, point(ctx, at)?)?;
+        return Ok((run, fraction));
+    }
     let value = Document::eval_in(ctx.vals, t, if by_distance { Kind::Length } else { Kind::Unitless })?;
     let run = resolve_path(ctx, g, chain)?;
     if !by_distance {
@@ -1808,10 +1829,53 @@ fn placed_on_path<'a>(ctx: &Ctx<'a>, g: &GeoRef, t: &crate::Expr, by_distance: b
     }
     let length = path_length(&run)?;
     let fraction = cad_geom::chain::fraction_at(length, value).ok_or_else(|| {
-        let shown = |v: f64| crate::eval::length_shown(ctx.doc, v, || format!("{} mm", crate::eval::show_mm(v)));
+        let shown = |v: f64| shown_length(ctx, v);
         bad(format!("the distance along the path is {}: it goes from 0 (the path's start) to {} (its end)", shown(value), shown(length)))
     })?;
     Ok((run, fraction))
+}
+
+fn shown_length(ctx: &Ctx, v: f64) -> String {
+    crate::eval::length_shown(ctx.doc, v, || format!("{} mm", crate::eval::show_mm(v)))
+}
+
+/// How far a point may lie from the path it gives a place on, in mm: more than a constraint
+/// solve or an imported body's own vertices miss their curve by, and less than anyone means by a
+/// point beside it. The place is on the path itself, whatever the point misses it by.
+const ON_PATH: f64 = 1e-3;
+
+/// Where the point `p` lies on a path, as a fraction of its length. A point off the path is
+/// refused, saying by how much.
+fn place_of_point(ctx: &Ctx, run: &PathRun, p: Vec3) -> Result<f64> {
+    let gone = || bad("an edge of the path is gone");
+    let chain: Vec<(Curve, [f64; 2], bool)> = match run {
+        PathRun::Curves(curves) => curves.iter().map(|(c, i)| (c.clone(), *i, false)).collect(),
+        PathRun::SketchChain(pieces) => pieces
+            .iter()
+            .flat_map(|piece| {
+                let mut curves: Vec<_> = piece.curves.iter().map(|(c, i)| (c.clone(), *i, piece.reversed)).collect();
+                if piece.reversed {
+                    curves.reverse();
+                }
+                curves
+            })
+            .collect(),
+        PathRun::Edges { b, pieces } => pieces
+            .iter()
+            .map(|piece| {
+                let e = b.body.edge_exact(piece.edge).ok_or_else(gone)?;
+                Ok((e.parameters().clone(), e.interval, piece.reversed))
+            })
+            .collect::<Result<_>>()?,
+    };
+    let place = kernel::datum::place_on_curves(&chain, p)?;
+    if place.distance > ON_PATH {
+        return Err(bad(format!(
+            "the point is {} away from the path: pick a point on the path, or give a position or distance",
+            shown_length(ctx, place.distance)
+        )));
+    }
+    Ok(place.fraction)
 }
 
 /// The exact length of a path, over all its pieces.
@@ -2142,9 +2206,10 @@ fn path_at(path: &PathRun, t: f64) -> Result<(Vec3, Vec3)> {
 
 /// The plane square to the path `run` at `t` of the way along it that turns with its curve
 /// (#36618): normal the path's tangent, x its normal (towards the centre of curvature) and y its
-/// binormal ([`kernel::datum::section_along_edge`]).
-fn turning_with(run: &PathRun, t: f64) -> Result<Plane> {
-    let plane = match run {
+/// binormal; and that centre ([`kernel::datum::section_along_edge`]). A refusal is worded for
+/// `asked`.
+fn section_at(run: &PathRun, t: f64, asked: Asked) -> Result<kernel::datum::Section> {
+    let section = match run {
         PathRun::Curves(curves) => kernel::datum::section_along_curves(curves, t, false),
         PathRun::SketchChain(pieces) => {
             let (piece, local) = piece_at(pieces, t)?;
@@ -2155,7 +2220,7 @@ fn turning_with(run: &PathRun, t: f64) -> Result<Plane> {
             kernel::datum::section_along_edge(&b.body, piece.edge, if piece.reversed { 1.0 - local } else { local }, piece.reversed)
         }
     };
-    plane.map_err(|e| worded(Asked::WithCurve { t }, e))
+    section.map_err(|e| worded(asked, e))
 }
 
 /// The piece of `pieces` at `t` of the way along them, by length, and how far along that piece
@@ -2451,8 +2516,8 @@ pub(crate) fn resolve_axis(ctx: &Ctx, d: &AxisDef) -> Result<(Vec3, Vec3)> {
             }
             _ => line(ctx, edge),
         },
-        AxisDef::AlongPath { path, t, by_distance, chain } => {
-            let (run, t) = placed_on_path(ctx, path, t, *by_distance, *chain)?;
+        AxisDef::AlongPath { path, t, by_distance, chain, at } => {
+            let (run, t) = placed_on_path(ctx, path, t, *by_distance, at.as_deref(), *chain)?;
             path_at(&run, t)
         }
         AxisDef::NormalToFace { face, point: p } => {
@@ -2486,8 +2551,11 @@ pub(crate) fn resolve_point(ctx: &Ctx, d: &PointDef) -> Result<Vec3> {
             [first, second] => Ok(if *other_side { *second } else { *first }),
             _ => Err(bad("the curve crosses the plane more than twice")),
         },
-        PointDef::AlongPath { path, t, by_distance, chain } => {
-            let (run, t) = placed_on_path(ctx, path, t, *by_distance, *chain)?;
+        PointDef::AlongPath { path, t, by_distance, chain, at, centre } => {
+            let (run, t) = placed_on_path(ctx, path, t, *by_distance, at.as_deref(), *chain)?;
+            if *centre {
+                return section_at(&run, t, Asked::CentreOfCurvature { t }).map(|(_, centre)| centre);
+            }
             path_at(&run, t).map(|(p, _)| p)
         }
         PointDef::Average { points } => {
@@ -2683,14 +2751,14 @@ pub(crate) fn resolve_geo_plane(ctx: &Ctx, p: &PlaneRef) -> Result<Plane> {
             let (_, d) = line(ctx, l)?;
             Plane::from_normal(point(ctx, at)?, d).ok_or_else(|| bad("the line has no direction"))
         }
-        PlaneRef::AlongPath { path, t, by_distance, chain, lie_along, with_curve } => {
-            let (run, t) = placed_on_path(ctx, path, t, *by_distance, *chain)?;
+        PlaneRef::AlongPath { path, t, by_distance, chain, lie_along, with_curve, at } => {
+            let (run, t) = placed_on_path(ctx, path, t, *by_distance, at.as_deref(), *chain)?;
             let (p, tangent) = path_at(&run, t)?;
             if *lie_along {
                 return lying_along(&run, t, p, tangent);
             }
             if *with_curve {
-                return turning_with(&run, t);
+                return section_at(&run, t, Asked::WithCurve { t }).map(|(plane, _)| plane);
             }
             Plane::from_normal(p, tangent).ok_or_else(degenerate)
         }
@@ -2885,7 +2953,7 @@ impl AxisDef {
         match self {
             AxisDef::ThroughFace { face } => vec![face],
             AxisDef::Edge { edge } => vec![edge],
-            AxisDef::AlongPath { path, .. } => vec![path],
+            AxisDef::AlongPath { path, at, .. } => std::iter::once(path).chain(at.as_deref()).collect(),
             AxisDef::NormalToFace { face, point } => vec![face, point],
             AxisDef::TwoPlanes { a, b } | AxisDef::TwoPoints { a, b } => vec![a, b],
         }
@@ -2895,7 +2963,7 @@ impl AxisDef {
         match self {
             AxisDef::ThroughFace { face } => vec![face],
             AxisDef::Edge { edge } => vec![edge],
-            AxisDef::AlongPath { path, .. } => vec![path],
+            AxisDef::AlongPath { path, at, .. } => std::iter::once(path).chain(at.as_deref_mut()).collect(),
             AxisDef::NormalToFace { face, point } => vec![face, point],
             AxisDef::TwoPlanes { a, b } | AxisDef::TwoPoints { a, b } => vec![a, b],
         }
@@ -2911,7 +2979,7 @@ impl PointDef {
             PointDef::Average { points } => points.iter().collect(),
             PointDef::ThreePlanes { a, b, c } => vec![a, b, c],
             PointDef::EdgeAndPlane { edge, plane, .. } => vec![edge, plane],
-            PointDef::AlongPath { path, .. } => vec![path],
+            PointDef::AlongPath { path, at, .. } => std::iter::once(path).chain(at.as_deref()).collect(),
         }
     }
 
@@ -2923,7 +2991,7 @@ impl PointDef {
             PointDef::Average { points } => points.iter_mut().collect(),
             PointDef::ThreePlanes { a, b, c } => vec![a, b, c],
             PointDef::EdgeAndPlane { edge, plane, .. } => vec![edge, plane],
-            PointDef::AlongPath { path, .. } => vec![path],
+            PointDef::AlongPath { path, at, .. } => std::iter::once(path).chain(at.as_deref_mut()).collect(),
         }
     }
 }
@@ -3007,7 +3075,7 @@ impl PlaneRef {
                 v.extend(point.as_deref_mut());
                 v
             }
-            PlaneRef::AlongPath { path, .. } => vec![path.as_mut()],
+            PlaneRef::AlongPath { path, at, .. } => [Some(path.as_mut()), at.as_deref_mut()].into_iter().flatten().collect(),
             PlaneRef::ThroughPoint { base, point } => {
                 let mut refs = base.refs_mut();
                 refs.push(point.as_mut());
@@ -3102,13 +3170,19 @@ mod words_tests {
     #[test]
     fn a_path_without_a_tangent_or_a_bend_says_so() {
         let tangent = "the path has no tangent here (it turns back on itself, or has no length): pick another position or path";
-        for asked in [Asked::AlongPath { t: 0.5 }, Asked::WithCurve { t: 0.5 }] {
+        for asked in [Asked::AlongPath { t: 0.5 }, Asked::WithCurve { t: 0.5 }, Asked::CentreOfCurvature { t: 0.5 }] {
             assert_eq!(words(asked, &R::NoDirection).as_deref(), Some(tangent), "{asked:?}");
         }
         assert_eq!(
             words(Asked::WithCurve { t: 0.5 }, &R::NoCurvature).as_deref(),
             Some(
-                "the path does not bend here (a straight stretch, or where its bend changes sides), so it has no normal for the plane to turn to: pick another position, or Across"
+                "the path does not bend here (a straight stretch, or where its bend changes sides), so it has no normal for the plane to turn to: pick another position, or Across, which takes its axes from the world's"
+            )
+        );
+        assert_eq!(
+            words(Asked::CentreOfCurvature { t: 0.5 }, &R::NoCurvature).as_deref(),
+            Some(
+                "the path does not bend here (a straight stretch, or where its bend changes sides), so it has no centre of curvature: pick another position"
             )
         );
     }

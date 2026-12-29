@@ -15,6 +15,21 @@ use crate::face_surface::FaceSurface;
 /// A line as its origin and unit direction.
 pub type Line = (Vec3, Vec3);
 
+/// The plane square to a curve at a place on it, turned with the curve, and the curve's centre of
+/// curvature there ([`Datums::section_along_curves`]).
+pub type Section = (Plane, Vec3);
+
+/// Where a point lies along a chain of curves ([`Datums::place_on_curves`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PlaceOnCurves {
+    /// How far along the chain its point nearest the given one is, as a fraction of its length.
+    pub fraction: f64,
+    /// The distance between the two.
+    pub distance: f64,
+    /// The chain's length.
+    pub length: f64,
+}
+
 /// A datum construction the kernel refuses ([`Datums`]).
 #[derive(Clone, Debug, PartialEq, thiserror::Error)]
 pub enum DatumRefused {
@@ -108,11 +123,15 @@ pub trait Datums: Backend {
     fn point_along_curves(&self, curves: &[(Curve, [f64; 2])], fraction: f64) -> Result<Line, DatumRefused>;
     /// The plane square to edge `edge` of `record` a fraction of the way along it from its start,
     /// turned with the edge's curve there: normal the tangent in the direction of travel
-    /// (`reversed` travels from its end), x towards the centre of curvature, y the binormal.
+    /// (`reversed` travels from its end), x towards the centre of curvature, y the binormal; with
+    /// that centre.
     /// Refused where the curve does not bend ([`DatumRefusal::NoCurvature`]).
-    fn section_along_edge(&self, record: &Brep, edge: usize, fraction: f64, reversed: bool) -> Result<Plane, DatumRefused>;
+    fn section_along_edge(&self, record: &Brep, edge: usize, fraction: f64, reversed: bool) -> Result<Section, DatumRefused>;
     /// [`Datums::section_along_edge`] of a chain of record curves, each with its interval.
-    fn section_along_curves(&self, curves: &[(Curve, [f64; 2])], fraction: f64, reversed: bool) -> Result<Plane, DatumRefused>;
+    fn section_along_curves(&self, curves: &[(Curve, [f64; 2])], fraction: f64, reversed: bool) -> Result<Section, DatumRefused>;
+    /// Where along a chain of record curves, each with its interval and whether the chain runs
+    /// from that interval's end, the point `p` lies: at the chain's point nearest it.
+    fn place_on_curves(&self, chain: &[(Curve, [f64; 2], bool)], p: Vec3) -> Result<PlaceOnCurves, DatumRefused>;
     /// The circle record curve of an arc about `center` with `normal` and `radius`, from `start`
     /// turning `sweep` radians counter-clockwise about `normal`, on `[0, sweep]`.
     fn arc_curve(&self, center: Vec3, normal: Vec3, radius: f64, start: Vec3, sweep: f64) -> Result<(Curve, [f64; 2]), DatumRefused>;

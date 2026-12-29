@@ -1369,7 +1369,12 @@ fn checked_plane(p: &PlaneRef, depth: usize) -> crate::Result<()> {
                 checked_geo(r, depth + 1)?;
             }
         }
-        PlaneRef::AlongPath { path, .. } => checked_geo(path, depth + 1)?,
+        PlaneRef::AlongPath { path, at, .. } => {
+            checked_geo(path, depth + 1)?;
+            if let Some(at) = at {
+                checked_geo(at, depth + 1)?;
+            }
+        }
         _ => {}
     }
     Ok(())

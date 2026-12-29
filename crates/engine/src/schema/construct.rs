@@ -63,13 +63,13 @@ pub struct AxisTwoPointsParams {
 }
 
 /// Add a construction axis along a straight edge or line, or along the tangent of an edge or
-/// curve at a place on it (`t` or `distance`).
+/// curve at a place on it (`t`, `distance` or `at`).
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct AxisEdgeParams {
     /// The line: a straight edge, a sketch line, X, Y, Z or a construction axis (a cylinder, cone
-    /// or torus face gives its axis). With `t` or `distance`, any edge or sketch curve with some
-    /// length.
+    /// or torus face gives its axis). With `t`, `distance` or `at`, any edge or sketch curve with
+    /// some length.
     pub edge: GeoRefParam,
     /// For the tangent of the edge or curve instead of a straight line: how far along it the axis
     /// touches, as a fraction of its length, 0 at its start and 1 at its end (#36618). The axis
@@ -82,7 +82,12 @@ pub struct AxisEdgeParams {
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "LengthExpr")]
     pub distance: Option<LengthExpr>,
-    /// With `t` or `distance`, whether the path brings what continues it tangentially, as Point
+    /// A point on the path that says where instead of `t` or `distance`: a vertex, a sketch point
+    /// or a construction point (#36618). It is found again whenever the design changes, so the
+    /// place follows it. Refused where the point is off the path, saying by how much.
+    #[serde(default)]
+    pub at: Option<GeoRefParam>,
+    /// With `t`, `distance` or `at`, whether the path brings what continues it tangentially, as Point
     /// Along Path does. Default: false.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chain: Option<bool>,
@@ -174,11 +179,22 @@ pub struct PointAlongPathParams {
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "LengthExpr")]
     pub distance: Option<LengthExpr>,
+    /// A point on the path that says where instead of `t` or `distance`: a vertex, a sketch point
+    /// or a construction point (#36618). It is found again whenever the design changes, so the
+    /// place follows it. Refused where the point is off the path, saying by how much.
+    #[serde(default)]
+    pub at: Option<GeoRefParam>,
     /// Whether the path brings what continues it tangentially, so `t` and `distance` run along
     /// the whole chain: an edge the edges Fillet's Tangent chain takes, a sketch curve the curves of its
     /// sketch (#26900). Default: false.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chain: Option<bool>,
+    /// Whether the point is the path's centre of curvature at that place, instead of the place
+    /// itself: the centre of an arc, and on a spline the centre of the circle that fits it best
+    /// there (#36618). Refused where the path does not bend. Default: false.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "bool")]
+    pub centre: Option<bool>,
     #[serde(flatten, deserialize_with = "feature_common")]
     pub common: ConstructionCommon,
 }
@@ -303,6 +319,11 @@ pub struct PlaneAlongPathParams {
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "LengthExpr")]
     pub distance: Option<LengthExpr>,
+    /// A point on the path that says where instead of `t` or `distance`: a vertex, a sketch point
+    /// or a construction point (#36618). It is found again whenever the design changes, so the
+    /// place follows it. Refused where the point is off the path, saying by how much.
+    #[serde(default)]
+    pub at: Option<GeoRefParam>,
     /// Whether the path brings what continues it tangentially, so `t` and `distance` run along
     /// the whole chain: an edge the edges Fillet's Tangent chain takes, a sketch curve the curves of its
     /// sketch (#26900). Default: false.

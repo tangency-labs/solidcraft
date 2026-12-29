@@ -9,7 +9,7 @@
 //! | [`circle_of`]                    | (none)   |
 //! | [`point_at_fraction`], [`Along`] | (none)   |
 //! | [`point_at_fraction_of_chain`]   | (none)   |
-//! | [`section_at_fraction`], [`section_at_fraction_of_chain`] | (none) |
+//! | [`section_at_fraction`], [`section_at_fraction_of_chain`], [`Section`] | (none) |
 //! | [`beside`], [`Beside`]           | (none)   |
 //!
 //! Deviations: no upstream counterpart. No recursion.
@@ -452,6 +452,18 @@ fn place_by_arc_length(
     })
 }
 
+/// The plane square to a curve at a place on it, turned with the curve, and the curve's centre of
+/// curvature there ([`section_at_fraction`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Section {
+    /// Normal the unit tangent in the direction of travel, x towards the centre of curvature, y
+    /// along the binormal.
+    pub plane: Plane,
+    /// The centre of the circle that fits the curve there best, on the plane's x axis at the
+    /// radius of curvature.
+    pub centre: Point3,
+}
+
 /// The plane square to a curve a fraction of the way along it by arc length
 /// ([`point_at_fraction`]), turned with the curve: its normal is the unit tangent in the
 /// direction of travel (`reversed` travels against the curve's own), its x axis the principal
@@ -478,7 +490,7 @@ pub fn section_at_fraction(
     fraction: f64,
     reversed: bool,
     tol: &Tolerances,
-) -> Result<Plane> {
+) -> Result<Section> {
     section_within(k, c, interval, fraction, reversed, tol.linear, tol)
 }
 
@@ -491,12 +503,16 @@ fn section_within(
     reversed: bool,
     budget: f64,
     tol: &Tolerances,
-) -> Result<Plane> {
-    let across = |point: Point3, tangent: Vec3, towards: Vec3| -> Result<Plane> {
-        Ok(Plane {
-            origin: point,
-            normal: if reversed { -tangent } else { tangent },
-            x: unit_or_no_direction(towards - tangent * towards.dot(tangent), OP)?,
+) -> Result<Section> {
+    let across = |point: Point3, tangent: Vec3, towards: Vec3, radius: f64| -> Result<Section> {
+        let x = unit_or_no_direction(towards - tangent * towards.dot(tangent), OP)?;
+        Ok(Section {
+            plane: Plane {
+                origin: point,
+                normal: if reversed { -tangent } else { tangent },
+                x,
+            },
+            centre: point + x * radius,
         })
     };
     match c {
@@ -507,7 +523,8 @@ fn section_within(
         Record::Circle { frame, radius } => {
             let along = point_within(k, c, interval, fraction, budget, tol)?;
             let centre = circle_on(frame, *radius)?.centre;
-            across(along.point, along.tangent, centre - along.point)
+            let found = across(along.point, along.tangent, centre - along.point, *radius)?;
+            Ok(Section { centre, ..found })
         }
         _ => {
             // Checks the fraction and the interval, as the point does.
@@ -526,7 +543,7 @@ fn section_within(
             if sagitta.is_nan() || sagitta <= tol.linear {
                 return Err(refuse(DatumFailure::NoCurvature));
             }
-            across(along.point, along.tangent, bend)
+            across(along.point, along.tangent, bend, 1.0 / curvature)
         }
     }
 }
@@ -596,7 +613,7 @@ pub fn section_at_fraction_of_chain(
     fraction: f64,
     reversed: bool,
     tol: &Tolerances,
-) -> Result<Plane> {
+) -> Result<Section> {
     let f = piece_of_chain(k, pieces, fraction, tol)?;
     section_within(k, f.curve, f.interval, f.local, reversed, f.left, tol)
         .map_err(|e| f.of_chain(e, tol.linear))

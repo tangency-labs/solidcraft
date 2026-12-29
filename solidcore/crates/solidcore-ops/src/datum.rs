@@ -125,6 +125,28 @@ pub struct Along {
     pub bound: f64,
 }
 
+/// The plane square to a curve at a place on it, turned with the curve, and the curve's centre of
+/// curvature there ([`section_along_curves`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Section {
+    /// Normal the unit tangent in the direction of travel, x towards the centre of curvature, y
+    /// along the binormal.
+    pub plane: Plane,
+    /// The centre of curvature.
+    pub centre: Point,
+}
+
+/// Where a point lies along a chain of curves ([`place_on_curves`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PlaceOnCurves {
+    /// The fraction of the way along the chain, by length, of the chain's point nearest it.
+    pub fraction: f64,
+    /// The distance between the two: 0 for a point on the chain, within the solve's tolerance.
+    pub distance: f64,
+    /// The chain's length.
+    pub length: f64,
+}
+
 pub use cad_refusals::DatumRefusal;
 
 /// What solidcore-ops adds to the neutral [`DatumRefusal`]: the refusal of a kernel datum failure,
@@ -212,6 +234,7 @@ impl Answer for Plane {}
 impl Answer for Circle {}
 impl Answer for Analytic {}
 impl Answer for Along {}
+impl Answer for Section {}
 impl Answer for (Point, f64) {}
 impl Answer for (Point, [f64; 3]) {}
 
@@ -828,16 +851,61 @@ pub fn section_along_curves(
     curves: &[(Curve, [f64; 2])],
     fraction: f64,
     reversed: bool,
-) -> Result<Plane> {
+) -> Result<Section> {
     finite_scalar(fraction)?;
     let converted = chain_curves(curves)?;
     run("datum::section_along_curves", |k| {
         let tol = kd::Tolerances::of_model(k);
         let pieces: Vec<(&solidcore::eval::Curve, [f64; 2])> =
             converted.iter().map(|(c, i)| (c, *i)).collect();
-        Ok(oplane(kd::curve::section_at_fraction_of_chain(
-            k, &pieces, fraction, reversed, &tol,
-        )?))
+        let s = kd::curve::section_at_fraction_of_chain(k, &pieces, fraction, reversed, &tol)?;
+        Ok(Section {
+            plane: oplane(s.plane),
+            centre: arr(s.centre),
+        })
+    })
+}
+
+/// Where along a chain of curves (each its record, the interval of it walked and whether it is
+/// walked from that interval's end) the point `p` lies: the fraction of the chain's length up to its
+/// point nearest `p`, which [`point_along_curves`] gives back for a chain walked forwards. Each
+/// piece's nearest point is [`crate::curve::closest_point_over`]'s, and lengths are
+/// [`crate::curve::arc_length`]'s. Of two places as near to within the linear tolerance (where two
+/// pieces meet, or the ends of a closed chain) the first is taken.
+///
+/// # Errors
+/// [`Error::Argument`] for no curves, a curve the record refuses, a number not finite, or a chain
+/// with no length; those of the two calls named.
+pub fn place_on_curves(chain: &[(Curve, [f64; 2], bool)], p: Point) -> Result<PlaceOnCurves> {
+    let tol = run("datum::place_on_curves", |k| {
+        Ok(kd::Tolerances::of_model(k).linear)
+    })?;
+    let mut length = 0.0;
+    let mut best: Option<(f64, f64)> = None;
+    for (curve, [lo, hi], reversed) in chain {
+        let (lo, hi) = (*lo, *hi);
+        let whole = crate::curve::arc_length(curve, Some([lo, hi]))?;
+        if let Some(near) = crate::curve::closest_point_over(curve, [lo, hi], p, tol)? {
+            // The longer side is the one measured: a place at an end leaves the other no length.
+            let at = near.parameter.max(lo).min(hi);
+            let from_lo = if at - lo < hi - at {
+                whole - crate::curve::arc_length(curve, Some([at, hi]))?
+            } else {
+                crate::curve::arc_length(curve, Some([lo, at]))?
+            };
+            let along = if *reversed { whole - from_lo } else { from_lo };
+            if best.is_none_or(|(_, distance)| near.distance < distance - tol) {
+                best = Some((length + along, near.distance));
+            }
+        }
+        length += whole;
+    }
+    let (at, distance) = best.ok_or(Error::Argument)?;
+    let fraction = cad_geom::chain::fraction_at(length, at).ok_or(Error::Argument)?;
+    Ok(PlaceOnCurves {
+        fraction,
+        distance,
+        length,
     })
 }
 
@@ -1081,7 +1149,7 @@ pub fn section_along_edge(
     edge: usize,
     fraction: f64,
     reversed: bool,
-) -> Result<Plane> {
+) -> Result<Section> {
     let e = record.edges.get(edge).ok_or(Error::Argument)?;
     let interval = edge_curve_interval(e).ok_or(Error::Argument)?;
     section_along_curves(&[(e.curve.clone(), interval)], fraction, reversed)

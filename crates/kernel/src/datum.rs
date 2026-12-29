@@ -12,7 +12,7 @@ use solidcraft_kernel_api::face_surface::FaceSurface;
 use solidcraft_kernel_api::record::brep::Curve;
 use solidcraft_kernel_api::record::{Plane, Vec3};
 
-pub use solidcraft_kernel_api::datum::{DatumRefusal, DatumRefused, Line};
+pub use solidcraft_kernel_api::datum::{DatumRefusal, DatumRefused, Line, PlaceOnCurves, Section};
 #[cfg(feature = "solidcore")]
 pub use solidcraft_kernel_solidcore::point_path::record_curves;
 
@@ -313,12 +313,26 @@ pub fn point_along_curves(curves: &[(Curve, [f64; 2])], fraction: f64) -> Result
 ///
 /// # Errors
 /// The construction's refusal ([`KernelError::Datum`]), or a number not finite.
-pub fn section_along_curves(curves: &[(Curve, [f64; 2])], fraction: f64, reversed: bool) -> Result<Plane> {
+pub fn section_along_curves(curves: &[(Curve, [f64; 2])], fraction: f64, reversed: bool) -> Result<Section> {
     match which(OpKind::Datum) {
         #[cfg(feature = "solidcore")]
         Which::Solidcore => Ok(Solidcore.section_along_curves(curves, fraction, reversed)?),
         #[cfg(not(feature = "solidcore"))]
         Which::Stub => Err(unbuilt("section_along_curves")),
+    }
+}
+
+/// Where along a chain of record curves, each with its interval and whether the chain runs from
+/// that interval's end, the point `p` lies ([`Datums::place_on_curves`]).
+///
+/// # Errors
+/// A chain with no length, or a number not finite.
+pub fn place_on_curves(chain: &[(Curve, [f64; 2], bool)], p: Vec3) -> Result<PlaceOnCurves> {
+    match which(OpKind::Datum) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Ok(Solidcore.place_on_curves(chain, p)?),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Err(unbuilt("place_on_curves")),
     }
 }
 
@@ -387,7 +401,7 @@ pub fn point_along_edge(b: &Body, edge: usize, fraction: f64) -> Result<Line> {
 ///
 /// # Errors
 /// As [`point_along_edge`], and where the curve does not bend.
-pub fn section_along_edge(b: &Body, edge: usize, fraction: f64, reversed: bool) -> Result<Plane> {
+pub fn section_along_edge(b: &Body, edge: usize, fraction: f64, reversed: bool) -> Result<Section> {
     match which(OpKind::Datum) {
         #[cfg(feature = "solidcore")]
         Which::Solidcore => Ok(Solidcore.section_along_edge(exact_record(b)?, edge, fraction, reversed)?),

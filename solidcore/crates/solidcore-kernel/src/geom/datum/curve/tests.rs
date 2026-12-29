@@ -808,7 +808,8 @@ fn a_bent_spline_is_no_line_or_circle_beside_a_point() -> Result<()> {
 }
 
 /// The section's origin, normal, x and y against directions known by hand.
-fn assert_section(s: &Plane, at: [f64; 3], normal: [f64; 3], x: [f64; 3], y: [f64; 3], tol: f64) {
+fn assert_section(s: &Section, at: [f64; 3], normal: [f64; 3], x: [f64; 3], y: [f64; 3], tol: f64) {
+    let s = &s.plane;
     for (got, want) in [
         (s.origin.to_array(), at),
         (s.normal.to_array(), normal),
@@ -820,7 +821,12 @@ fn assert_section(s: &Plane, at: [f64; 3], normal: [f64; 3], x: [f64; 3], y: [f6
     }
 }
 
-fn section_refusal(result: Result<Plane>) -> Option<DatumFailure> {
+fn assert_centre(s: &Section, centre: [f64; 3], tol: f64) {
+    let off = s.centre - Vec3::from_array(centre);
+    assert!(off.length() <= tol, "{:?} is not {centre:?}", s.centre);
+}
+
+fn section_refusal(result: Result<Section>) -> Option<DatumFailure> {
     result.err().and_then(|e| e.datum_failure().copied())
 }
 
@@ -856,13 +862,17 @@ fn a_section_of_a_quarter_circle_faces_its_centre() -> Result<()> {
         [0.0, 0.0, -1.0],
         1e-12,
     );
+    assert_centre(&ahead, [0.0; 3], 1e-12);
+    assert_centre(&back, [0.0; 3], 1e-12);
     Ok(())
 }
 
 /// The twisted cubic (10 u, 10 u², 10 u³) for u from -1 to 1. Its speed is even in u, so u = 0 is
 /// its middle: there the first derivative is along X and the second along Y, so the normal is Y
 /// and the binormal X x Y = Z. Near u = 0 the directions turn by about 2 du (the tangent) and
-/// 3 du (the normal, about the tangent), and 10 du is at most the linear tolerance.
+/// 3 du (the normal, about the tangent), and 10 du is at most the linear tolerance. The first
+/// derivative there is 10 X and the second 20 Y, so the radius of curvature is 10² / 20 = 5: the
+/// centre is 5 along Y. It turns with the tangent, 5 * 2 du, and the radius changes with du².
 #[test]
 fn a_section_of_a_twisted_cubic_has_its_frame() -> Result<()> {
     let k = Kernel::default();
@@ -877,6 +887,7 @@ fn a_section_of_a_twisted_cubic_has_its_frame() -> Result<()> {
     let s = section_at_fraction(&k, &c, [0.0, 1.0], 0.5, false, &tol)?;
     let (x, y, z) = ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]);
     assert_section(&s, [0.0; 3], x, y, z, tol.linear + 1e-9);
+    assert_centre(&s, [0.0, 5.0, 0.0], 4.0 * tol.linear + 1e-9);
     Ok(())
 }
 
@@ -905,7 +916,7 @@ fn a_section_where_a_curve_does_not_bend_is_refused() -> Result<()> {
         );
     }
     let s = section_at_fraction(&k, &bent, [0.0, 1.0], 0.25, false, &tol)?;
-    assert!(s.x.y < 0.0, "{:?}", s.x);
+    assert!(s.plane.x.y < 0.0, "{:?}", s.plane.x);
     assert_eq!(
         section_refusal(section_at_fraction(&k, &line, [0.0, 1.0], 1.5, false, &tol)),
         Some(DatumFailure::PastEnd { fraction: 1.5 })
@@ -944,5 +955,6 @@ fn a_chain_section_turns_with_its_piece() -> Result<()> {
         [0.0, 0.0, 1.0],
         tol.linear,
     );
+    assert_centre(&s, [10.0, 10.0, 0.0], tol.linear);
     Ok(())
 }

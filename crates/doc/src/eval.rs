@@ -11496,7 +11496,12 @@ fn plane_datum_paths(p: &PlaneRef, out: &mut Vec<Vec<u64>>) {
                 geo_datum_paths(r, out);
             }
         }
-        PlaneRef::AlongPath { path, .. } => geo_datum_paths(path, out),
+        PlaneRef::AlongPath { path, at, .. } => {
+            geo_datum_paths(path, out);
+            if let Some(at) = at {
+                geo_datum_paths(at, out);
+            }
+        }
         PlaneRef::Sketch { .. } => {}
     }
 }
@@ -11551,7 +11556,12 @@ fn plane_construction_owners(doc: &Document, comp: u64, p: &PlaneRef, out: &mut 
                 geo_construction_owners(doc, comp, r, out);
             }
         }
-        PlaneRef::AlongPath { path, .. } => geo_construction_owners(doc, comp, path, out),
+        PlaneRef::AlongPath { path, at, .. } => {
+            geo_construction_owners(doc, comp, path, out);
+            if let Some(at) = at {
+                geo_construction_owners(doc, comp, at, out);
+            }
+        }
         PlaneRef::Sketch { .. } => {}
     }
 }

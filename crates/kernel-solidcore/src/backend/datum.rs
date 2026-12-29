@@ -6,7 +6,7 @@ use solidcore_ops::datum as od;
 use solidcore_record::brep::{Brep, Curve, Frame};
 use solidcore_record::{Plane, Vec3};
 use solidcraft_geom::prelude::*;
-use solidcraft_kernel_api::datum::{DatumRefused, Datums, Line};
+use solidcraft_kernel_api::datum::{DatumRefused, Datums, Line, PlaceOnCurves, Section};
 use solidcraft_kernel_api::face_surface::FaceSurface;
 
 use super::Solidcore;
@@ -55,6 +55,12 @@ fn err(what: &'static str, e: solidcore_ops::Error) -> DatumRefused {
         solidcore_ops::Error::Internal(m) => DatumRefused::Internal(format!("{what}: {m}")),
         other => DatumRefused::Failed(format!("{what}: {other}")),
     }
+}
+
+/// The section result of an ops construction named `what`.
+fn section_of(what: &'static str, s: solidcore_ops::Result<od::Section>) -> Result<Section, DatumRefused> {
+    let s = s.map_err(|e| err(what, e))?;
+    Ok((of_plane(what, s.plane)?, vec3(s.centre)))
 }
 
 /// The plane result of an ops construction named `what`.
@@ -176,12 +182,17 @@ impl Datums for Solidcore {
         od::point_along_curves(curves, fraction).map(|a| (vec3(a.point), vec3(a.tangent))).map_err(|e| err("point_along_curves", e))
     }
 
-    fn section_along_edge(&self, record: &Brep, edge: usize, fraction: f64, reversed: bool) -> Result<Plane, DatumRefused> {
-        plane_of("section_along_edge", od::section_along_edge(record, edge, fraction, reversed))
+    fn section_along_edge(&self, record: &Brep, edge: usize, fraction: f64, reversed: bool) -> Result<Section, DatumRefused> {
+        section_of("section_along_edge", od::section_along_edge(record, edge, fraction, reversed))
     }
 
-    fn section_along_curves(&self, curves: &[(Curve, [f64; 2])], fraction: f64, reversed: bool) -> Result<Plane, DatumRefused> {
-        plane_of("section_along_curves", od::section_along_curves(curves, fraction, reversed))
+    fn section_along_curves(&self, curves: &[(Curve, [f64; 2])], fraction: f64, reversed: bool) -> Result<Section, DatumRefused> {
+        section_of("section_along_curves", od::section_along_curves(curves, fraction, reversed))
+    }
+
+    fn place_on_curves(&self, chain: &[(Curve, [f64; 2], bool)], p: Vec3) -> Result<PlaceOnCurves, DatumRefused> {
+        let found = od::place_on_curves(chain, arr(p)).map_err(|e| err("place_on_curves", e))?;
+        Ok(PlaceOnCurves { fraction: found.fraction, distance: found.distance, length: found.length })
     }
 
     fn arc_curve(&self, center: Vec3, normal: Vec3, radius: f64, start: Vec3, sweep: f64) -> Result<(Curve, [f64; 2]), DatumRefused> {

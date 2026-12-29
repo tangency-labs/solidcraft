@@ -501,7 +501,9 @@ fn a_section_turns_with_its_curve() {
         },
         radius: 20.0,
     };
-    let p = section_along_curves(&[(arc, [0.0, FRAC_PI_2])], 0.5, false).unwrap();
+    let Section { plane: p, centre } =
+        section_along_curves(&[(arc, [0.0, FRAC_PI_2])], 0.5, false).unwrap();
+    assert_close(centre, ORIGIN, 1e-12);
     assert_close(p.origin, [20.0 * s, 20.0 * s, 0.0], 1e-9);
     assert_close(p.normal, [-s, s, 0.0], 1e-12);
     assert_close(p.x, [-s, -s, 0.0], 1e-12);
@@ -509,6 +511,53 @@ fn a_section_turns_with_its_curve() {
     assert_eq!(
         section_along_edge(&record, box_edge_at_y30_z20(&record), 0.5, false),
         Err(Error::Datum(DatumRefusal::NoCurvature))
+    );
+}
+
+/// A line of 10 along X to the start of the quarter circle after it (centre (10, 10), radius 10,
+/// so 5 pi long), the arc's record drawn the other way and walked against it. The point 45 degrees
+/// round is 10 + 2.5 pi along; the joint is 10 along from either piece; and a point 1 above the
+/// line's middle is 5 along and 1 off.
+#[test]
+fn a_point_on_a_chain_has_its_place_along_it() {
+    use std::f64::consts::{FRAC_1_SQRT_2 as S, PI};
+    let line = Curve::Line {
+        start: ORIGIN,
+        end: [10.0, 0.0, 0.0],
+    };
+    // From (20, 10) at 0 to (10, 0) at a quarter turn, clockwise seen from +Z.
+    let arc = Curve::Circle {
+        frame: Frame {
+            origin: [10.0, 10.0, 0.0],
+            x_axis: X,
+            y_axis: [0.0, -1.0, 0.0],
+        },
+        radius: 10.0,
+    };
+    let chain = [(line, [0.0, 1.0], false), (arc, [0.0, FRAC_PI_2], true)];
+    let total = 10.0 + 5.0 * PI;
+    for (p, along, off) in [
+        (
+            [10.0 + 10.0 * S, 10.0 - 10.0 * S, 0.0],
+            10.0 + 2.5 * PI,
+            0.0,
+        ),
+        ([10.0, 0.0, 0.0], 10.0, 0.0),
+        ([20.0, 10.0, 0.0], total, 0.0),
+        ([5.0, 0.0, 1.0], 5.0, 1.0),
+    ] {
+        let place = place_on_curves(&chain, p).unwrap();
+        assert!((place.length - total).abs() < 1e-9, "{place:?}");
+        assert!(
+            (place.fraction * total - along).abs() < 1e-6,
+            "{p:?}: {place:?}"
+        );
+        assert!((place.distance - off).abs() < 1e-6, "{p:?}: {place:?}");
+    }
+    assert_eq!(place_on_curves(&[], ORIGIN), Err(Error::Argument));
+    assert_eq!(
+        place_on_curves(&chain, [f64::NAN, 0.0, 0.0]),
+        Err(Error::Argument)
     );
 }
 

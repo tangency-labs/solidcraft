@@ -530,6 +530,8 @@ impl Walk for PlaneRef {
                     }
                     p = base;
                 }
+                // A place that a point gives has no value.
+                PlaneRef::AlongPath { at: Some(_), .. } => return,
                 PlaneRef::AlongPath { t, by_distance, .. } => return f(path_place(t, *by_distance)),
                 PlaneRef::Tangent { angle: Some(angle), .. } => return f(("Angle", angle, Kind::Angle, ExprRole::Input)),
                 // A plane seen from behind keeps its base's expressions (a sketch made with
@@ -560,6 +562,8 @@ impl Walk for PlaneRef {
                     }
                     p = base;
                 }
+                // A place that a point gives has no value.
+                PlaneRef::AlongPath { at: Some(_), .. } => return,
                 PlaneRef::AlongPath { t, by_distance, .. } => return f(path_place(t, *by_distance)),
                 PlaneRef::Tangent { angle: Some(angle), .. } => return f(("Angle", angle, Kind::Angle, ExprRole::Input)),
                 // A plane seen from behind keeps its base's expressions (a sketch made with
@@ -629,7 +633,12 @@ impl PlaneRef {
                     r.walk_feature_refs(f, depth + 1);
                 }
             }
-            Self::AlongPath { path, .. } => path.walk_feature_refs(f, depth + 1),
+            Self::AlongPath { path, at, .. } => {
+                path.walk_feature_refs(f, depth + 1);
+                if let Some(at) = at {
+                    at.walk_feature_refs(f, depth + 1);
+                }
+            }
             Self::Sketch { sketch } => f(Ref::Sketch(sketch)),
             Self::Origin { .. } | Self::Custom { .. } | Self::Datum { .. } | Self::Placed { .. } | Self::Face { .. } => {}
         }
@@ -674,7 +683,12 @@ impl PlaneRef {
                     r.walk_feature_refs_mut(f, depth + 1);
                 }
             }
-            Self::AlongPath { path, .. } => path.walk_feature_refs_mut(f, depth + 1),
+            Self::AlongPath { path, at, .. } => {
+                path.walk_feature_refs_mut(f, depth + 1);
+                if let Some(at) = at {
+                    at.walk_feature_refs_mut(f, depth + 1);
+                }
+            }
             Self::Sketch { sketch } => f(Ref::Sketch(sketch)),
             Self::Origin { .. } | Self::Custom { .. } | Self::Datum { .. } | Self::Placed { .. } | Self::Face { .. } => {}
         }
@@ -751,7 +765,7 @@ impl PlaneRef {
             | Self::SquareToLine { line: a, point: b } => geo(a) || geo(b),
             Self::ThreePoints { a, b, c } => geo(a) || geo(b) || geo(c),
             Self::Tangent { face: on, reference, point, .. } => geo(on) || reference.as_deref().into_iter().chain(point.as_deref()).any(geo),
-            Self::AlongPath { path, .. } => geo(path),
+            Self::AlongPath { path, at, .. } => geo(path) || at.as_deref().is_some_and(geo),
             Self::Face { name, anchor, .. } => name.iter().chain(anchor.as_ref().map(|a| &a.target.name)).any(|n| n.contains(face)),
             Self::Origin { .. }
             | Self::Custom { .. }
@@ -840,13 +854,13 @@ macro_rules! construct_geometry {
 impl Walk for AxisDef {
     fn walk_exprs<'a>(&'a self, f: &mut dyn FnMut(ExprItem<'a>)) {
         match self {
-            AxisDef::AlongPath { t, by_distance, .. } => f(path_place(t, *by_distance)),
+            AxisDef::AlongPath { t, by_distance, at: None, .. } => f(path_place(t, *by_distance)),
             other => plane_exprs(other.refs(), f),
         }
     }
     fn walk_exprs_mut<'a>(&'a mut self, f: &mut dyn FnMut(ExprItemMut<'a>)) {
         match self {
-            AxisDef::AlongPath { t, by_distance, .. } => f(path_place(t, *by_distance)),
+            AxisDef::AlongPath { t, by_distance, at: None, .. } => f(path_place(t, *by_distance)),
             other => plane_exprs_mut(other.refs_mut(), f),
         }
     }
@@ -986,13 +1000,13 @@ impl Walk for crate::frame::MemberPair {
 impl Walk for PointDef {
     fn walk_exprs<'a>(&'a self, f: &mut dyn FnMut(ExprItem<'a>)) {
         match self {
-            PointDef::AlongPath { t, by_distance, .. } => f(path_place(t, *by_distance)),
+            PointDef::AlongPath { t, by_distance, at: None, .. } => f(path_place(t, *by_distance)),
             other => plane_exprs(other.refs(), f),
         }
     }
     fn walk_exprs_mut<'a>(&'a mut self, f: &mut dyn FnMut(ExprItemMut<'a>)) {
         match self {
-            PointDef::AlongPath { t, by_distance, .. } => f(path_place(t, *by_distance)),
+            PointDef::AlongPath { t, by_distance, at: None, .. } => f(path_place(t, *by_distance)),
             other => plane_exprs_mut(other.refs_mut(), f),
         }
     }

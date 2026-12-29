@@ -677,7 +677,12 @@ fn collect_plane_prereqs(plane: &PlaneRef, prereqs: &mut BTreeSet<u64>, name_to_
         PlaneRef::Sketch { sketch } => {
             prereqs.insert(sketch.0);
         }
-        PlaneRef::AlongPath { path, .. } => collect_geo_prereqs(path, prereqs, name_to_id, body_producers),
+        PlaneRef::AlongPath { path, at, .. } => {
+            collect_geo_prereqs(path, prereqs, name_to_id, body_producers);
+            if let Some(at) = at {
+                collect_geo_prereqs(at, prereqs, name_to_id, body_producers);
+            }
+        }
         _ => {}
     }
 }
@@ -716,8 +721,13 @@ fn collect_geo_prereqs(geo: &GeoRef, prereqs: &mut BTreeSet<u64>, name_to_id: &H
 /// Collects prerequisites from an `AxisDef`.
 fn collect_axis_prereqs(def: &AxisDef, prereqs: &mut BTreeSet<u64>, name_to_id: &HashMap<&str, u64>, body_producers: &HashMap<String, u64>) {
     match def {
-        AxisDef::ThroughFace { face } | AxisDef::Edge { edge: face } | AxisDef::AlongPath { path: face, .. } => {
+        AxisDef::ThroughFace { face } | AxisDef::Edge { edge: face } => {
             collect_geo_prereqs(face, prereqs, name_to_id, body_producers);
+        }
+        AxisDef::AlongPath { path, at, .. } => {
+            for r in std::iter::once(path).chain(at.as_deref()) {
+                collect_geo_prereqs(r, prereqs, name_to_id, body_producers);
+            }
         }
         AxisDef::NormalToFace { face, point } => {
             collect_geo_prereqs(face, prereqs, name_to_id, body_producers);
@@ -733,8 +743,13 @@ fn collect_axis_prereqs(def: &AxisDef, prereqs: &mut BTreeSet<u64>, name_to_id: 
 /// Collects prerequisites from a `PointDef`.
 fn collect_point_prereqs(def: &PointDef, prereqs: &mut BTreeSet<u64>, name_to_id: &HashMap<&str, u64>, body_producers: &HashMap<String, u64>) {
     match def {
-        PointDef::At { point } | PointDef::Center { of: point } | PointDef::AlongPath { path: point, .. } => {
+        PointDef::At { point } | PointDef::Center { of: point } => {
             collect_geo_prereqs(point, prereqs, name_to_id, body_producers);
+        }
+        PointDef::AlongPath { path, at, .. } => {
+            for r in std::iter::once(path).chain(at.as_deref()) {
+                collect_geo_prereqs(r, prereqs, name_to_id, body_producers);
+            }
         }
         PointDef::TwoEdges { a, b } | PointDef::EdgeAndPlane { edge: a, plane: b, .. } => {
             collect_geo_prereqs(a, prereqs, name_to_id, body_producers);

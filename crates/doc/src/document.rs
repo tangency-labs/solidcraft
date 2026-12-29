@@ -260,6 +260,10 @@ pub enum PlaneRef {
         /// are the ones every plane of that normal has. `lie_along` goes before it.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         with_curve: bool,
+        /// A point on the path that says where instead of `t`, found again on each evaluation, so
+        /// the plane follows it (#36618).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        at: Option<Box<GeoRef>>,
     },
     /// Through a straight edge (or line, axis) and square to a plane (or planar face).
     Perpendicular { plane: Box<GeoRef>, line: Box<GeoRef> },
