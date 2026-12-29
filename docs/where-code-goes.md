@@ -91,12 +91,7 @@ If the kernel can't do an operation, the feature says so by name. It doesn't fal
 ## Later: moving what is here
 - **Features move one at a time,** small ones first, each in its own pull requests and with the same results before and after. SolidCraft has 14 `feature-*` crates with about 187,000 lines including tests, so this will take a long time, and some may turn out to be fine where they are.
 - **Gears go first.** That shows what `kernel-api` still lacks, and these rules are corrected by what we learn.
-- **The timeline.** We want a crate in scx that rebuilds a list of features for any application. This is a plan (called `scx-rebuild` in [scx's notes](https://github.com/tangency-labs/scx/blob/main/docs/research/85-rebuild-helpers-deferred.md)); there is no code yet, and a design study comes first.
-  - The application gives it features and says what each one needs. The crate doesn't know what a feature means.
-  - It works out what an edit affects, builds only that, and builds features that don't depend on each other at the same time on several threads. Results and errors are the same as when they are built one after another.
-  - Today SolidCraft does part of this itself: it reuses the results before the first changed feature, and builds components that don't depend on each other side by side when a design is first built (`crates/doc/src/eval_parallel.rs`). The design study starts from that code.
-  - SolidCraft keeps what a feature is and does, its parameters, the design file, undo, what the user picked and how the timeline looks.
-  - Following a face or edge through a chain of edits is a separate part. scx has it (`scx-fates`), but it reads scx's bodies, so by rule 2 SolidCraft would reach it through `kernel-api`, unless the part without bodies is split off.
+- **General parts of the timeline,** those that would work for any CAD application, can move to scx too. SolidCraft keeps what its features mean, the design file and how the timeline looks.
 
 ## How it will be checked
 - **Today:** unchanged.
