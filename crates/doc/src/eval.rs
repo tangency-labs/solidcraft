@@ -13188,6 +13188,14 @@ impl Model {
         self.records_unchecked = on;
     }
 
+    /// Evaluate for the live preview `other` evaluates for, if any ([`Model::set_preview`],
+    /// [`Model::set_preview_certified`], [`Model::set_records_unchecked`]): a model that takes
+    /// another's place.
+    pub fn set_preview_as(&mut self, other: &Model) {
+        self.preview = other.preview;
+        self.records_unchecked = other.records_unchecked;
+    }
+
     /// Offer the results `other` was offered ([`Model::prime_also`]) as well: a model that
     /// takes another's place keeps what was offered to the one it replaces.
     pub fn prime_as(&mut self, other: &Model) {

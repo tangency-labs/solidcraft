@@ -6888,8 +6888,13 @@ impl Session {
         // Refused on bodies another build saved: tried once more on those this build makes (#33240).
         let refused = matches!(&out, Err(EngineError::Feature(_) | EngineError::RefusedFaces(_) | EngineError::Other(_)));
         let live = params.get("live").and_then(Value::as_bool) == Some(true);
-        if refused && spec.undoable && !keeps && !live && frames::depth() == 0 && self.take_matching_rebuild() {
-            out = run(self);
+        if refused && spec.undoable && !keeps && !live && frames::depth() == 0 {
+            if self.take_matching_rebuild() {
+                out = run(self);
+            } else if solidcraft_doc::progress::cancelled() {
+                // Cancelled while it waited for the rebuild: said as any other cancelled step.
+                out = Err(EngineError::Cancelled(spec.id.to_string()));
+            }
         }
         if out.is_err() && self.replacements == replacements {
             (self.row_checks, self.row_failures) = found;

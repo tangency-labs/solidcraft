@@ -3663,6 +3663,8 @@ impl Session {
     /// What the refresh would evaluate, the rebuild's thread has (`ahead`, [`taken_ahead`]).
     fn take_model(&mut self, mut model: solidcraft_doc::Model, ahead: Option<&solidcraft_doc::Model>) {
         model.set_validation(self.validation());
+        // A live preview that takes the rebuild (#33240) goes on as a preview.
+        model.set_preview_as(&self.model);
         self.model = model;
         #[cfg(test)]
         let before = self.model.recomputed;
@@ -4747,6 +4749,7 @@ mod tests {
     /// that refuses the edit, here a cube only 8 mm high where the design has 20. OK in a feature
     /// editor opened before the rebuild beside the window ended waits for that rebuild and
     /// tries the edit on it.
+    #[cfg(feature = "solidcore")]
     #[test]
     fn an_edit_refused_on_the_saved_bodies_is_tried_on_the_rebuilt_ones() {
         let mut old = hollow_cube();
