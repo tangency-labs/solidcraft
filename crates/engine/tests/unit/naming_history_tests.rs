@@ -2219,17 +2219,17 @@ fn a_pick_saved_under_a_guessed_number_still_says_to_check_it_when_the_numbers_m
 
 /// A split's record of the piece that keeps the body's name can hold a guessed name too: 0.76.0 saved
 /// this one with `F13:face:24`, the underside of the mirrored lug, when it cut the part at z 17 into
-/// the part below and two pieces above, which the tool gives first. The part below keeps the name when the
-/// plate is made 31 deep: of the plate 31000, the wall 9.3 x 7 x 30, the post 3600, the lug 20.9 x 5 x 10
-/// and as much of the copy less the 432 in the post.
+/// the part below and two pieces above, one of which the tool gives first. The part below keeps the name
+/// when the wall is made 29 deep, an edit that leaves the numbers as they are: of the plate 30000, the
+/// wall 9.3 x 7 x 29, the post 3600, the lug 20.9 x 5 x 10 and as much of the copy less the 432 in the post.
 #[test]
 fn a_split_saved_with_a_guessed_face_keeps_the_bodys_name_on_the_same_piece() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/to-object-mirrored-split-0.76.0.sc");
     let mut s = crate::session();
     run(&mut s, "doc.open", json!({"path": path}));
-    run(&mut s, "timeline.edit", json!({"feature": 2, "set": {"extent.distance": "31"}}));
+    run(&mut s, "timeline.edit", json!({"feature": 4, "set": {"extent.distance": "29"}}));
     assert_eq!(error(&s, "Slice"), None);
-    let below = 31_000.0 + 9.3 * 7.0 * 30.0 + 3600.0 + 2.0 * 20.9 * 50.0 - 432.0;
+    let below = 30_000.0 + 9.3 * 7.0 * 29.0 + 3600.0 + 2.0 * 20.9 * 50.0 - 432.0;
     let measured = volume_of(&s, "Block");
     assert!((measured - below).abs() < 1e-6, "{measured}, want {below}: {:?}", volumes(&s));
 }
