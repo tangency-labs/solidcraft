@@ -5,6 +5,7 @@ use solidcraft_doc::{Mat, apply_point};
 use solidcraft_geom::{Aabb3, Mesh, MeshGeom as _, Vec3Geom as _};
 use solidcraft_kernel::api::record::Vec3;
 use std::cell::Cell;
+use std::collections::BTreeMap;
 
 use super::{
     CachedBody, ContactDepth, ContactGeometry, ContactHits, DECIDED, GapWork, MEASURED, Member, MemberKey, Outlines, member_pair, reach_box,
@@ -1877,6 +1878,305 @@ fn a_fast_far_body_stops_on_a_thin_foil_few_positions_would_skip() {
     assert!((value - hand).abs() < 1e-3, "{} by hand {}", value.to_degrees(), hand.to_degrees());
     assert!(run(&mut s, "contact.check", json!({}))["collisions"].as_array().unwrap().is_empty());
     assert!(checked < 200, "{checked} positions checked");
+}
+
+/// A box in a component of its own.
+fn box_part(s: &mut Session, name: &str, corner: [f64; 3], size: [f64; 3]) {
+    part(s, name, &[("solid.box", json!({"corner": corner, "length": size[0], "width": size[1], "height": size[2]}))]);
+    run(s, "component.activate", json!({"component": 0}));
+}
+
+/// A component `name` of boxes, each a part of its own, held together by a rigid group.
+fn group_of(s: &mut Session, name: &str, boxes: &[(&str, [f64; 3], [f64; 3])]) {
+    run(s, "component.create", json!({"name": name}));
+    for (part, corner, size) in boxes {
+        run(s, "component.activate", json!({"component": name}));
+        run(s, "component.create", json!({"name": part}));
+        run(s, "solid.box", json!({"corner": corner, "length": size[0], "width": size[1], "height": size[2]}));
+    }
+    run(s, "component.activate", json!({"component": 0}));
+    let members: Vec<u64> = boxes.iter().map(|(part, ..)| occurrence(s, part)).collect();
+    let component = s.doc.find_component(name).unwrap();
+    s.doc_mut().assembly.rigid_groups.push(solidcraft_doc::joints::RigidGroup { id: component + 1_000_000, name: name.into(), component, members });
+}
+
+/// `b` joined to `a` by a `kind` joint about z through `at`.
+fn joined(s: &mut Session, kind: &str, a: &str, b: &str, at: [f64; 3], name: &str) {
+    let at = json!({"occurrence": 0, "point": at, "z": [0, 0, 1]});
+    run(s, "joint.as_built", json!({"type": kind, "a": format!("{a}:1"), "b": format!("{b}:1"), "at": at, "name": name}));
+}
+
+const BASE: [[f64; 3]; 2] = [[-150.0, -150.0, -5.0], [300.0, 300.0, 5.0]];
+const BAR: [[f64; 3]; 2] = [[-5.0, -5.0, 0.0], [70.0, 10.0, 8.0]];
+
+/// A bar that turns about a hinge to the part `Base` that `base` makes and grounds, with every part in contact, and
+/// what `more` adds to them.
+fn bar_on(base: impl Fn(&mut Session), more: impl Fn(&mut Session)) -> Session {
+    let mut s = Session::default();
+    base(&mut s);
+    box_part(&mut s, "Bar", BAR[0], BAR[1]);
+    joined(&mut s, "revolute", "Base", "Bar", [0.0; 3], "Joint");
+    more(&mut s);
+    run(&mut s, "contact.enable_all", json!({}));
+    run(&mut s, "contact.enable_sets", json!({"enabled": true}));
+    s
+}
+
+/// [`bar_on`] a grounded base `side` across that it lies on.
+fn bar_on_a_base(side: f64, more: impl Fn(&mut Session)) -> Session {
+    let base = |s: &mut Session| {
+        box_part(s, "Base", [-side / 2.0, -side / 2.0, -5.0], [side, side, 5.0]);
+        run(s, "occurrence.ground", json!({"occurrence": "Base:1", "grounded": true}));
+    };
+    bar_on(base, more)
+}
+
+/// A bar on a base of its own 5 m away.
+fn second_mechanism(s: &mut Session) {
+    box_part(s, "Second base", [4850.0, -150.0, -5.0], [300.0, 300.0, 5.0]);
+    box_part(s, "Second bar", [4995.0, -5.0, 0.0], [70.0, 10.0, 8.0]);
+    run(s, "occurrence.ground", json!({"occurrence": "Second base:1", "grounded": true}));
+    joined(s, "revolute", "Second base", "Second bar", [5000.0, 0.0, 0.0], "Second joint");
+}
+
+/// The bar turned 60 degrees by a drag of its end.
+fn dragged(s: &mut Session) -> Value {
+    run(s, "joint.reach", json!({"occurrence": "Bar:1", "at": [65, 0, 4], "point": [32.5, 56.291651, 4]}))
+}
+
+/// The bar of `far` turns 60 degrees and gets there, checked at as many positions as in the same design without
+/// what is far away or large in it.
+fn turns_as_without(far: Session) {
+    let turn = |mut s: Session| {
+        let (_, even, _) = checks_of(&mut s.scratch(), "Joint", 60.0);
+        let r = dragged(&mut s);
+        assert!(r["reached"].as_bool().unwrap() && r["error_mm"].as_f64().unwrap() < 1e-3 && r["stopped_by_budget"].is_null(), "{r}");
+        even
+    };
+    let without = turn(bar_on_a_base(300.0, |_| ()));
+    assert!(without > 60, "{without}");
+    assert_eq!(turn(far), without);
+}
+
+/// A floor counts as far as the bar reaches along it: one 10 m across as much as one of 1 m, and little more than a
+/// base just past the bar's end.
+#[test]
+fn a_large_floor_does_not_slow_a_drag() {
+    let turn = |side: f64| {
+        let mut s = bar_on_a_base(side, |_| ());
+        let (_, even, _) = checks_of(&mut s.scratch(), "Joint", 60.0);
+        let r = dragged(&mut s);
+        assert!(r["reached"].as_bool().unwrap() && r["stopped_by_budget"].is_null(), "{r}");
+        even
+    };
+    let (base, metre, floor) = (turn(300.0), turn(1000.0), turn(10_000.0));
+    assert_eq!(floor, metre);
+    assert!(base <= floor && floor <= base + base / 5, "{base} {floor}");
+}
+
+/// Of what stands still only the piece within reach of what moves counts, and nothing of what is further off.
+#[test]
+fn what_stands_still_counts_as_far_as_it_is_within_reach() {
+    let block = |min: [f64; 3], max: [f64; 3]| Aabb3 { min: Vec3::from(min), max: Vec3::from(max) };
+    let moving = block([0.0; 3], [30.0, 40.0, 0.0]);
+    let near = |still: Aabb3| super::Reach::new(&[moving], &[still]).near;
+    let inside = block([50.0, 0.0, 0.0], [60.0, 10.0, 20.0]);
+    assert_eq!(near(inside), moving.union(&inside));
+    assert_eq!(near(block([-5000.0, -5000.0, -10.0], [5000.0, 5000.0, 0.0])), block([-50.0, -50.0, -10.0], [80.0, 90.0, 0.0]));
+    assert_eq!(near(block([81.0, 0.0, 0.0], [90.0, 10.0, 0.0])), moving);
+}
+
+#[test]
+fn a_second_mechanism_far_away_does_not_slow_a_drag() {
+    turns_as_without(bar_on_a_base(300.0, second_mechanism));
+}
+
+#[test]
+fn a_far_part_on_a_rigid_joint_does_not_slow_a_drag() {
+    turns_as_without(bar_on_a_base(300.0, |s| {
+        box_part(s, "Far", [5000.0; 3], [10.0; 3]);
+        joined(s, "rigid", "Base", "Far", [5000.0; 3], "Fixed");
+    }));
+}
+
+/// The base and a part 5 m away in one grounded component, held together by its rigid group.
+#[test]
+fn a_far_part_in_a_rigid_group_with_the_base_does_not_slow_a_drag() {
+    let s = bar_on(
+        |s| {
+            group_of(s, "Frame", &[("Base", BASE[0], BASE[1]), ("Far", [5000.0; 3], [10.0; 3])]);
+            run(s, "occurrence.ground", json!({"occurrence": "Frame:1", "grounded": true}));
+        },
+        |_| (),
+    );
+    assert_eq!(s.doc.rigid_group_joints().len(), 2);
+    turns_as_without(s);
+}
+
+/// A mirror image and a pattern's copy 5 m away turn as far as the bar they follow, about where they stand.
+#[test]
+fn a_copy_far_away_that_follows_the_bar_does_not_slow_a_drag() {
+    turns_as_without(bar_on_a_base(300.0, |s| {
+        run(s, "component.mirror", json!({"components": ["Bar"], "plane": {"origin": [2500, 0, 0], "normal": [1, 0, 0]}}));
+    }));
+    turns_as_without(bar_on_a_base(300.0, |s| {
+        run(s, "solid.pattern.rectangular", json!({"components": ["Bar"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 5000}));
+    }));
+}
+
+/// A bar and a part 200 mm out from its hinge in one component, held together by its rigid group: that part moves
+/// with the bar, so its travel sets the spacing, and it stops the drive at the thin post in its way.
+#[test]
+fn a_part_in_a_rigid_group_with_the_bar_counts_as_moving() {
+    let mut s = Session::default();
+    box_part(&mut s, "Base", BASE[0], BASE[1]);
+    run(&mut s, "occurrence.ground", json!({"occurrence": "Base:1", "grounded": true}));
+    group_of(&mut s, "Pair", &[("Bar", BAR[0], BAR[1]), ("Tip", [200.0, -5.0, 0.0], [10.0, 10.0, 8.0])]);
+    joined(&mut s, "revolute", "Base", "Bar", [0.0; 3], "Joint");
+    box_part(&mut s, "Post", [-0.3, 195.0, 0.0], [0.6, 20.0, 8.0]);
+    run(&mut s, "occurrence.ground", json!({"occurrence": "Post:1", "grounded": true}));
+    run(&mut s, "contact.enable_all", json!({}));
+    run(&mut s, "contact.enable_sets", json!({"enabled": true}));
+    let changed = s.doc.assembly.joints.iter().filter(|j| j.name == "Joint").map(|j| j.id).collect();
+    let moving = super::carried(&s.doc, &s.model.state(), &BTreeMap::new(), &changed, &[]);
+    assert!(moving.contains(&occurrence(&s, "Bar")) && moving.contains(&occurrence(&s, "Tip")) && !moving.contains(&occurrence(&s, "Base")));
+    let (_, even, r) = checks_of(&mut s, "Joint", 120.0);
+    assert!(200.0 * 120_f64.to_radians() / even as f64 <= 0.15, "{even}");
+    assert!(stopped_by(&r["stopped_by_contact"], "Tip", "Post"), "{r}");
+}
+
+/// A contact set of two parts that stand still, with the bar that turns in none: there is no travel to go by, and
+/// the bar gets where it is driven and dragged, however far away the two are.
+#[test]
+fn a_contact_set_that_stands_still_does_not_stop_a_drag_of_another_part() {
+    for far in [200.0, 50_000.0] {
+        let mut s = bar_on_a_base(300.0, |s| {
+            box_part(s, "One", [far, 200.0, 0.0], [10.0; 3]);
+            box_part(s, "Two", [far + 20.0, 200.0, 0.0], [10.0; 3]);
+        });
+        run(&mut s, "contact.disable_all", json!({}));
+        run(&mut s, "contact.create", json!({"occurrences": ["One:1", "Two:1"]}));
+        run(&mut s, "contact.enable_sets", json!({"enabled": true}));
+        let r = run(&mut s.scratch(), "joint.drive", json!({"joint": "Joint", "value": 90}));
+        assert!(r["moved"].as_bool().unwrap() && r["stopped_by_contact"].is_null(), "{r}");
+        let r = dragged(&mut s);
+        assert!(r["reached"].as_bool().unwrap(), "{r}");
+    }
+}
+
+/// An arm 200 long that slides on the floor under it turns fast onto a wall 2 thick: between two positions its
+/// end goes no more than a quarter of that, and it stops on the wall, on a small floor as on one 10 m across and
+/// with a second mechanism 5 m away.
+#[test]
+fn a_fast_arm_stops_on_a_thin_wall_on_a_large_floor_and_beside_a_second_mechanism() {
+    for (floor, second) in [(40.0, false), (10_000.0, false), (40.0, true)] {
+        let mut s = Session::default();
+        box_part(&mut s, "Wall", [-1.0, 150.0, -2.0], [2.0, 40.0, 7.0]);
+        box_part(&mut s, "Arm", [10.0, -2.0, -2.0], [190.0, 4.0, 4.0]);
+        // The arm slides on it all the way, so that the drive goes by the even spacing.
+        box_part(&mut s, "Floor", [-floor / 2.0, -floor / 2.0, -6.0], [floor, floor, 4.0]);
+        for (name, grounded) in [("Wall", true), ("Floor", true), ("Arm", false)] {
+            let id = occurrence(&s, name);
+            run(&mut s, "occurrence.ground", json!({"occurrence": id, "grounded": grounded}));
+        }
+        if second {
+            second_mechanism(&mut s);
+        }
+        jointed(&mut s, "revolute", [0.0, 0.0, 1.0], "Wall", "Arm");
+        run(&mut s, "contact.enable_all", json!({}));
+        let (_, even, r) = checks_of(&mut s, "Joint", 115.0);
+        let end = 200_f64.det_hypot(2.0) * 115_f64.to_radians();
+        assert!(end / even as f64 <= 0.5 && even < super::MAX_SAMPLES, "{even} positions for {end} mm");
+        assert!(r["stopped_by_contact"].is_object(), "{r}");
+        // The arm's leading face (y = 2 on it) meets the wall's near edge (1, 150): 150 cos - sin = 2.
+        let value = s.doc.assembly.joints.iter().find(|j| j.name == "Joint").unwrap().values[0];
+        let hand = (2.0 / 150_f64.det_hypot(1.0)).det_acos() - 1_f64.det_atan2(150.0);
+        assert!((value - hand).abs() < 1e-3, "{} by hand {}", value.to_degrees(), hand.to_degrees());
+        assert!(run(&mut s, "contact.check", json!({}))["collisions"].as_array().unwrap().is_empty());
+    }
+}
+
+/// A linkage whose crank turns past the line from its pivot to the rocker's end, as far beyond it as it started
+/// before it: the rocker swings out and comes back to the value it started from, and stands at both ends
+/// where it stood. It counts as moving, as the crank and the coupler do; the base and another linkage do not.
+#[test]
+fn a_rocker_that_comes_back_to_its_start_counts_as_moving() {
+    let mut s = Session::default();
+    box_part(&mut s, "Base", [-20.0, -60.0, -10.0], [160.0, 160.0, 5.0]);
+    run(&mut s, "occurrence.ground", json!({"occurrence": "Base:1", "grounded": true}));
+    for (name, z) in [("Crank", 0.0), ("Coupler", 10.0), ("Rocker", 0.0)] {
+        box_part(&mut s, name, [if name == "Rocker" { 95.0 } else { 0.0 }, 0.0, z], [10.0, 40.0, 5.0]);
+    }
+    let (pin, end, pivot) = ([30.0, 40.0, 0.0], [100.0, 0.0, 0.0], [100.0, 80.0, 0.0]);
+    for (a, b, at, name) in [
+        ("Base", "Crank", [0.0; 3], "Joint"),
+        ("Crank", "Coupler", pin, "Pin"),
+        ("Coupler", "Rocker", end, "End"),
+        ("Base", "Rocker", pivot, "Swing"),
+    ] {
+        joined(&mut s, "revolute", a, b, at, name);
+    }
+    second_mechanism(&mut s);
+    let mut end = s.scratch();
+    let turn = -2.0 * 40_f64.det_atan2(30.0).to_degrees();
+    let swing = |s: &Session| s.doc.assembly.joints.iter().find(|j| j.name == "Swing").unwrap().values[0];
+    run(&mut end, "joint.drive", json!({"joint": "Joint", "value": turn / 2.0}));
+    assert!(swing(&end).abs() > 0.1, "{}", swing(&end));
+    run(&mut end, "joint.drive", json!({"joint": "Joint", "value": turn}));
+    assert!(swing(&end).abs() < 1e-6, "{}", swing(&end));
+    let changed = s.doc.assembly.joints.iter().filter(|j| j.name == "Joint").map(|j| j.id).collect();
+    let moving = super::carried(&s.doc, &s.model.state(), &BTreeMap::new(), &changed, &[]);
+    for (name, moves) in [("Crank", true), ("Coupler", true), ("Rocker", true), ("Base", false), ("Second base", false), ("Second bar", false)] {
+        assert_eq!(moving.contains(&occurrence(&s, name)), moves, "{name}");
+    }
+}
+
+/// Chains of three joints, the second turning, sliding or both, folded and unfolded by small moves and by whole
+/// turns: at no position between the two ends is the end of the chain further from one of its joints, less what
+/// slides, than the radius the drive's even spacing goes by, however far off a part stands still. Where the
+/// chain unfolds on the way it does get further than at either end.
+#[test]
+fn no_point_gets_further_from_a_joint_on_the_way_than_the_radius() {
+    let far = Aabb3 { min: Vec3::new(5000.0, 5000.0, 5000.0), max: Vec3::new(5010.0, 5010.0, 5010.0) };
+    let mut unfolded = 0;
+    for from in [[0.0, 0.0, 0.0], [0.3, -1.2, 0.8], [0.0, -2.9, -2.9], [1.0, 2.5, -2.5]] {
+        for turns in [[0.05, 0.1, -0.07], [0.4, 1.2, 0.9], [0.0, 2.5, 0.0], [0.2, 5.8, 5.8], [6.0, -9.0, 14.0]] {
+            for slide in [0.0, 30.0] {
+                // Where the joints and the end are at `t`: links of 60, 45 (and what slides) and 70.
+                let at = |t: f64| {
+                    let mut points = vec![Vec3::ZERO];
+                    let mut angle = 0.0;
+                    for (i, link) in [60.0, 45.0 + slide * t, 70.0].into_iter().enumerate() {
+                        angle += from[i] + turns[i] * t;
+                        let last = points[i];
+                        points.push(Vec3::new(last.x + link * f64::det_cos(angle), last.y + link * f64::det_sin(angle), 0.0));
+                    }
+                    points
+                };
+                // The furthest a joint after one, or the end, is from it.
+                let furthest = |points: &[Vec3]| {
+                    let from = (0..3).filter(|&i| turns[i] != 0.0);
+                    from.flat_map(|i| points[i + 1..].iter().map(move |&p| Aabb3 { min: p, max: p }.distance_to(points[i]))).fold(0.0, f64::max)
+                };
+                let (start, end) = (at(0.0), at(1.0));
+                let turning = || (0..3).filter(|&i| turns[i] != 0.0);
+                let pivots: Vec<Vec3> = turning().flat_map(|i| [start[i], end[i]]).collect();
+                let turned = || turning().map(|i| f64::abs(turns[i]));
+                let others = turned().sum::<f64>() - turned().fold(f64::INFINITY, f64::min);
+                let moving: Aabb3 = start.iter().chain(&end).copied().collect();
+                let corner = |bounds: &Aabb3, from: Vec3| {
+                    let of = |i: u32| bounds.point_at_fractions(Vec3::new(f64::from(i & 1), f64::from(i >> 1 & 1), f64::from(i >> 2)));
+                    (0..8).map(|i| Aabb3 { min: of(i), max: of(i) }.distance_to(from)).fold(0.0, f64::max)
+                };
+                let radius = super::Reach::new(&[moving], &[far]).radius(&pivots, slide, others, corner);
+                let way = (0..=1000).map(|k| furthest(&at(f64::from(k) / 1000.0))).fold(0.0, f64::max);
+                assert!(way <= radius + slide + 1e-9, "{from:?} {turns:?} {slide}: {way} past {radius}");
+                assert!(radius < 1000.0, "{from:?} {turns:?} {slide}: {radius}");
+                unfolded += usize::from(way > furthest(&start).max(furthest(&end)) + slide + 1.0);
+            }
+        }
+    }
+    assert!(unfolded > 5, "{unfolded}");
 }
 
 /// A slider carrying a block 100 mm, with a contact set of two grounded parts it does not touch: the pair

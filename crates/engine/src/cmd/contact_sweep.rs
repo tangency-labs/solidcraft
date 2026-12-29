@@ -10,8 +10,8 @@ use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, OnceLock};
 
-use solidcraft_doc::joints;
-use solidcraft_doc::{Document, IDENTITY, Mat, apply_point, mat_inverse, mat_mul};
+use solidcraft_doc::joints::{self, Joint, JointKind};
+use solidcraft_doc::{Document, IDENTITY, Mat, ModelState, apply_point, mat_inverse, mat_mul, occurrence_mirror};
 use solidcraft_feature_contact::{FlatPair, MetLayers, Outline, outlines};
 use solidcraft_geom::{Aabb3, Bvh, Mesh};
 use solidcraft_kernel::api::record::Vec3;
@@ -476,6 +476,184 @@ fn placed_otherwise(p: &Mat, q: &Mat) -> bool {
     p.iter().flatten().zip(q.iter().flatten()).any(|(x, y)| (x - y).abs() > 1e-9)
 }
 
+/// Where the bodies of a contact geometry reach at the two ends of a drive: the box around them all, around
+/// those the drive moves, and around those and what stands still near them.
+struct Reach {
+    all: Aabb3,
+    moving: Aabb3,
+    near: Aabb3,
+}
+
+impl Reach {
+    /// Of bodies in the boxes `moving`, which the drive moves, and `still`.
+    ///
+    /// A still body counts when it is no further from the box around those that move than that is long, and only
+    /// as far as it is within that reach: a floor counts as the piece of it under the mechanism.
+    fn new(moving: &[Aabb3], still: &[Aabb3]) -> Reach {
+        let around = |boxes: &[Aabb3]| boxes.iter().fold(Aabb3::EMPTY, |all, own| all.union(own));
+        let (all, moving) = (around(moving).union(&around(still)), around(moving));
+        if moving.is_empty() {
+            return Reach { all, moving, near: moving };
+        }
+        let reach = moving.diagonal();
+        let within = moving.inflated(reach);
+        let near = still.iter().filter(|own| moving.distance_to_box(own) <= reach).fold(moving, |near, own| near.union(&own.intersection(&within)));
+        Reach { all, moving, near }
+    }
+
+    /// How far the furthest corner of what is near is from a joint that turns, or any point that moves may be
+    /// from it, less `linear`, anywhere on the way between the two ends; no more than the furthest corner of
+    /// the box around all the bodies is, and zero where none of them moves.
+    /// `pivots`: where the joints that turn have their origins, those at the start and as many at the end.
+    /// `linear`: how far the joints slide, together. `turn`: how far they turn together, less the one that
+    /// turns least. `far`: how far the furthest corner of a box is from a point.
+    ///
+    /// The distance of a point that moves from a joint's origin changes with the other joints alone, which
+    /// turn by `turn` together at most. The furthest any gets, `m`, is bounded in two ways by `ends`, the
+    /// furthest at the two ends:
+    /// - Seen from that joint, the point's path leaves the straight line between its ends by no more than an
+    ///   eighth of how much it bends, which is no more than `turn`² `m` + 2 `linear` `turn`; on the line it is no
+    ///   further than at one of the ends. So `m` is at most `ends` + (`turn`² `m` + 2 `linear` `turn`) / 8.
+    /// - The way from the point to that joint goes from joint to joint, each a constant distance from the next
+    ///   but for what slides: at most `ends`, and as many times the box around the pivots as there are
+    ///   more of them, and `linear`.
+    fn radius(&self, pivots: &[Vec3], linear: f64, turn: f64, far: impl Fn(&Aabb3, Vec3) -> f64) -> f64 {
+        if pivots.is_empty() || self.moving.is_empty() {
+            return 0.0;
+        }
+        let furthest = |bounds: &Aabb3| pivots.iter().map(|&pivot| far(bounds, pivot)).fold(0.0, f64::max);
+        let ends = furthest(&self.moving);
+        let straight = 1.0 - turn * turn / 8.0;
+        let bent = if straight > 0.0 { (ends + linear * turn / 4.0) / straight - linear } else { f64::INFINITY };
+        let around = pivots.iter().copied().collect::<Aabb3>();
+        let linked = ends + (pivots.len() / 2).saturating_sub(1) as f64 * around.diagonal();
+        furthest(&self.near).max(bent.min(linked)).min(furthest(&self.all))
+    }
+}
+
+/// The occurrences of `doc` placed after another one, as its mirror image or its pattern's copy, each with that one.
+fn followed(doc: &Document) -> BTreeMap<u64, u64> {
+    let patterned =
+        |f: &solidcraft_doc::Feature| matches!(&f.kind, solidcraft_doc::FeatureKind::Pattern { occurrences, .. } if !occurrences.is_empty());
+    if doc.assembly.mirrors.is_empty() && !doc.features.iter().any(patterned) {
+        return BTreeMap::new();
+    }
+    doc.followed_occurrences().into_iter().map(|(id, (source, _))| (id, source)).collect()
+}
+
+/// The maps that take occurrence `id`, placed after `source`, to where `source` stands at each end of a drive
+/// between `docs`, when it goes no further than `source` does: when they are the same, or `id` stands still
+/// while the drive goes on, as a pattern's copy does that is only placed again after it. `None` when that is
+/// not sure: one inside a component, one with a joint of its own, a mirror plane of a component.
+fn onto_source(docs: [&Document; 2], state: &ModelState, id: u64, source: u64) -> Option<[Mat; 2]> {
+    let onto = |doc: &Document| {
+        let top = |id: u64| doc.occurrences.iter().any(|o| o.id == id && o.parent == 0);
+        let jointed = doc.assembly.joints.iter().filter(|j| !j.suppressed).any(|j| j.a.occurrences().chain(j.b.occurrences()).any(|o| o == id));
+        if !top(id) || !top(source) || jointed {
+            return None;
+        }
+        match doc.assembly.mirrors.iter().find(|m| m.occurrence == id) {
+            Some(m) if m.frame != 0 => None,
+            Some(m) => Some(occurrence_mirror::reflection(&occurrence_mirror::world_plane(doc, Some(state), &m.plane, 0).ok()?)),
+            None => Some(mat_mul(&joints::occurrence_world(doc, source), &mat_inverse(&joints::occurrence_world(doc, id))?)),
+        }
+    };
+    let (from, to) = (onto(docs[0])?, onto(docs[1])?);
+    // To rounding: the placements are a drive's, thousands of mm from the origin.
+    let same = |p: &Mat, q: &Mat| p.iter().flatten().zip(q.iter().flatten()).all(|(x, y)| (x - y).abs() <= 1e-6);
+    let stays = || same(&joints::occurrence_world(docs[0], id), &joints::occurrence_world(docs[1], id));
+    (same(&from, &to) || stays()).then_some([from, to])
+}
+
+/// The occurrences a drive of `doc` (its model `state`) may move, at its ends or between them. `changed`: the
+/// joints with another value at its end than at its start. `moved`: the paths of the bodies that stand
+/// elsewhere there.
+///
+/// What is grounded, and what is fixed to that with no freedom, stands still, and passes no motion on. The
+/// other occurrences go together where a joint, a motion link, a rigid group or a weld connects them, where
+/// one follows another as its pattern's copy or its mirror image, and with the component they sit in. All
+/// those that go together with one that moves may move: a rocker can turn back to the value it started from.
+/// `follows`: the occurrences placed after another one ([`followed`]).
+fn carried(doc: &Document, state: &ModelState, follows: &BTreeMap<u64, u64>, changed: &BTreeSet<u64>, moved: &[&[u64]]) -> BTreeSet<u64> {
+    let welds = doc.weld_joints(state, &[]);
+    let joints = || doc.assembly.joints.iter().filter(|j| !j.suppressed).chain(&welds);
+    let ends = |j: &Joint| j.a.occurrences().chain(j.b.occurrences()).filter(|&id| id != 0).collect::<Vec<u64>>();
+    let mut together: Vec<Vec<u64>> = joints().map(ends).collect();
+    if !doc.assembly.links.is_empty() {
+        let by_id: HashMap<u64, Vec<u64>> = doc.assembly.joints.iter().map(|j| (j.id, ends(j))).collect();
+        let of = |id: &u64| by_id.get(id).into_iter().flatten().copied();
+        together.extend(doc.assembly.links.iter().map(|link| of(&link.a).chain(of(&link.b)).collect()));
+    }
+    together.extend(follows.iter().map(|(&id, &source)| vec![id, source]));
+    let grouped = || doc.assembly.rigid_groups.iter().flat_map(|group| group.members.iter().copied());
+
+    // The component an occurrence sits in, by its first placement, as a solve reads it; 0 for the design.
+    let parents: HashMap<u64, u64> = doc.occurrences.iter().map(|o| (o.id, o.parent)).collect();
+    let mut first: HashMap<u64, u64> = HashMap::from([(0, 0)]);
+    for o in &doc.occurrences {
+        first.entry(o.component).or_insert(o.id);
+    }
+    let within = |id: u64| parents.get(&id).and_then(|parent| first.get(parent)).copied();
+    let mut named: Vec<u64> = together.iter().flatten().copied().chain(grouped()).collect();
+    let mut seen = BTreeSet::new();
+    while let Some(id) = named.pop() {
+        if seen.insert(id)
+            && let Some(outer) = within(id).filter(|&outer| outer != 0)
+        {
+            together.push(vec![id, outer]);
+            named.push(outer);
+        }
+    }
+
+    // What stands still: from the design itself, over what is fixed to it. An occurrence inside a component is
+    // shown wherever that is placed, so it stands still only where the component does.
+    let mut fixed: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
+    let held = grouped().filter(|id| parents.get(id).is_some_and(|&parent| parent != 0));
+    for id in doc.occurrences.iter().filter(|o| o.grounded).map(|o| o.id).chain(held) {
+        fixed.entry(within(id).unwrap_or(id)).or_default().push(id);
+    }
+    for j in joints().filter(|j| j.kind == JointKind::Rigid && j.a.inside.is_empty() && j.b.inside.is_empty()) {
+        fixed.entry(j.a.occurrence).or_default().push(j.b.occurrence);
+        fixed.entry(j.b.occurrence).or_default().push(j.a.occurrence);
+    }
+    let mut still = BTreeSet::from([0]);
+    let mut todo = vec![0];
+    while let Some(id) = todo.pop() {
+        for &next in fixed.get(&id).into_iter().flatten() {
+            if !follows.contains_key(&next) && within(next).is_some_and(|outer| still.contains(&outer)) && still.insert(next) {
+                todo.push(next);
+            }
+        }
+    }
+
+    let everything = || together.iter().flatten().copied().chain(moved.iter().flat_map(|path| path.iter().copied())).collect();
+    let mut todo: Vec<u64> = Vec::new();
+    for ids in joints().filter(|j| changed.contains(&j.id)).map(ends).chain(moved.iter().map(|path| path.to_vec())) {
+        let before = todo.len();
+        todo.extend(ids.into_iter().filter(|id| !still.contains(id)));
+        // One of those taken to stand still moved: a joint a solve could not hold, so nothing is known of the others.
+        if todo.len() == before {
+            return everything();
+        }
+    }
+    let mut next: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
+    for ids in &together {
+        let mut free = ids.iter().copied().filter(|id| !still.contains(id));
+        let Some(one) = free.next() else { continue };
+        for other in free {
+            next.entry(one).or_default().push(other);
+            next.entry(other).or_default().push(one);
+        }
+    }
+    let mut out = BTreeSet::new();
+    while let Some(id) = todo.pop() {
+        if out.insert(id) {
+            todo.extend(next.get(&id).into_iter().flatten());
+        }
+    }
+    out
+}
+
 /// The components that place one of `members` (occurrence ids) somewhere inside them, the design
 /// (0) included when any is placed: the way down from the design to the parts a check is given.
 fn components_toward(doc: &Document, members: &BTreeSet<u64>) -> BTreeSet<u64> {
@@ -874,19 +1052,28 @@ impl ContactGeometry {
     }
 
     fn bounds(&self, doc: &Document) -> Result<Aabb3> {
-        self.bounds_of(doc, |_| true)
+        self.bodies.iter().try_fold(Aabb3::EMPTY, |bounds, body| Ok(bounds.union(&Self::bounds_at(body, &Self::frame_in(body, doc)?))))
     }
 
-    /// The box of the bodies `take` picks by their index, placed as `doc` has them.
-    fn bounds_of(&self, doc: &Document, take: impl Fn(usize) -> bool) -> Result<Aabb3> {
-        let mut bounds = Aabb3::EMPTY;
-        for (_, body) in self.bodies.iter().enumerate().filter(|(i, _)| take(*i)) {
-            let frame = Self::frame_in(body, doc)?;
-            for point in &body.mesh.positions {
-                bounds.add(apply_point(&frame, *point));
-            }
-        }
-        Ok(bounds)
+    /// The box around `body`'s mesh where `frame` places it.
+    fn bounds_at(body: &CachedBody, frame: &Mat) -> Aabb3 {
+        body.mesh.positions.iter().map(|point| apply_point(frame, *point)).collect()
+    }
+
+    /// Which of the bodies the drive from `start` to `end` may move ([`carried`]). `changed`: the joints
+    /// with another value at its end. `frames`: where each body is at the two ends.
+    fn moving(
+        &self,
+        start: &Document,
+        state: &ModelState,
+        follows: &BTreeMap<u64, u64>,
+        changed: &BTreeSet<u64>,
+        frames: &[(Mat, Mat)],
+    ) -> Vec<bool> {
+        let moved = self.bodies.iter().zip(frames).filter(|(_, (from, to))| placed_otherwise(from, to));
+        let moved: Vec<&[u64]> = moved.map(|(body, _)| body.path.as_slice()).collect();
+        let carried = carried(start, state, follows, changed, &moved);
+        self.bodies.iter().map(|body| body.path.iter().any(|id| carried.contains(id))).collect()
     }
 
     /// How many samples the motion from `start` to `end` needs at most, spaced evenly (no part passes
@@ -898,54 +1085,28 @@ impl ContactGeometry {
         let end_doc = end.active_assembly();
         let a = joints::joint_values(&start_doc.assembly);
         let b = joints::joint_values(&end_doc.assembly);
-        // Only what moves bounds how far a turn carries anything: a part that stands still far away
-        // asks for no more samples (#42845).
-        let mut jointed: BTreeSet<u64> = start_doc.assembly.rigid_groups.iter().flat_map(|g| g.members.iter().copied()).collect();
-        for joint in start_doc.assembly.joints.iter().filter(|j| !j.suppressed) {
-            for origin in [&joint.a, &joint.b] {
-                jointed.insert(origin.occurrence);
-                jointed.extend(origin.inside.iter().copied());
-            }
-        }
-        let mut moving = Vec::with_capacity(self.bodies.len());
-        for body in &self.bodies {
-            let jointed = body.path.iter().any(|id| jointed.contains(id));
-            moving.push(jointed || placed_otherwise(&Self::frame_in(body, &start.doc)?, &Self::frame_in(body, end)?));
-        }
-        let moved = |i: usize| moving.get(i).copied().unwrap_or(true);
-        let mut bounds = self.bounds_of(&start.doc, moved)?.union(&self.bounds_of(end, moved)?);
-        // A still part near what moves counts as before.
-        let near = bounds.size().len();
-        let swept = bounds;
-        for i in (0..self.bodies.len()).filter(|&i| !moved(i)) {
-            let body = self.bounds_of(&start.doc, |k| k == i)?;
-            if box_distance(&swept, &body) <= near {
-                bounds = bounds.union(&body);
-            }
-        }
         let state = start.model.state();
-        let (mut linear, mut angular, mut radius) = (0.0, 0.0, 0.0_f64);
+        let (mut linear, mut angular, mut least, mut pivots) = (0.0, 0.0, f64::INFINITY, Vec::new());
+        let mut changed = BTreeSet::new();
         for joint in start_doc.assembly.joints.iter().filter(|j| !j.suppressed) {
             for (index, _) in joint.kind.dofs().iter().enumerate() {
                 let delta = (a.get(&joint.id).and_then(|q| q.get(index)).copied().unwrap_or(0.0)
                     - b.get(&joint.id).and_then(|q| q.get(index)).copied().unwrap_or(0.0))
                 .abs();
+                if delta != 0.0 {
+                    changed.insert(joint.id);
+                }
                 if joint.kind.is_angle(index) {
                     angular += delta;
                     if delta == 0.0 {
                         continue;
                     }
+                    least = least.min(delta);
                     for doc in [&*start_doc, &*end_doc] {
                         for (side, origin) in [&joint.a, &joint.b].into_iter().enumerate() {
                             let frame = doc.origin_world(&state, origin)?;
                             let frame = if side == 0 { joint.offset_frame_a(frame) } else { frame };
-                            let pivot = apply_point(&frame, Vec3::ZERO);
-                            let far = Vec3::new(
-                                (bounds.min.x - pivot.x).abs().max((bounds.max.x - pivot.x).abs()),
-                                (bounds.min.y - pivot.y).abs().max((bounds.max.y - pivot.y).abs()),
-                                (bounds.min.z - pivot.z).abs().max((bounds.max.z - pivot.z).abs()),
-                            );
-                            radius = radius.max(far.len());
+                            pivots.push(apply_point(&frame, Vec3::ZERO));
                         }
                     }
                 } else {
@@ -953,6 +1114,40 @@ impl ContactGeometry {
                 }
             }
         }
+        // Only what moves, and what is near it, bounds how far a turn carries anything: a part that stands
+        // still far away asks for no more samples (#42845), whatever joint or rigid group names it (#43398).
+        let frames =
+            self.bodies.iter().map(|body| Ok((Self::frame_in(body, &start.doc)?, Self::frame_in(body, end)?))).collect::<Result<Vec<_>>>()?;
+        let follows = followed(&start_doc);
+        let moving = self.moving(&start_doc, &state, &follows, &changed, &frames);
+        let (mut carried, mut still) = (Vec::new(), Vec::new());
+        for ((body, (from, to)), moving) in self.bodies.iter().zip(&frames).zip(moving) {
+            let own = Self::bounds_at(body, from).union(&Self::bounds_at(body, to));
+            if !moving {
+                still.push(own);
+                continue;
+            }
+            // A mirror image or a pattern's copy goes as far as what it follows: it is measured there.
+            let (mut own, mut at) = (own, body.path.first().copied());
+            let (mut at_start, mut at_end) = (*from, *to);
+            for _ in 0..follows.len() {
+                let Some((id, &source)) = at.and_then(|id| Some((id, follows.get(&id)?))) else { break };
+                let Some([start_map, end_map]) = onto_source([&start.doc, end], &state, id, source) else { break };
+                (at_start, at_end) = (mat_mul(&start_map, &at_start), mat_mul(&end_map, &at_end));
+                own = Self::bounds_at(body, &at_start).union(&Self::bounds_at(body, &at_end));
+                at = Some(source);
+            }
+            carried.push(own);
+        }
+        let far = |bounds: &Aabb3, pivot: Vec3| {
+            Vec3::new(
+                (bounds.min.x - pivot.x).abs().max((bounds.max.x - pivot.x).abs()),
+                (bounds.min.y - pivot.y).abs().max((bounds.max.y - pivot.y).abs()),
+                (bounds.min.z - pivot.z).abs().max((bounds.max.z - pivot.z).abs()),
+            )
+            .len()
+        };
+        let radius = Reach::new(&carried, &still).radius(&pivots, linear, angular - least, far);
         let required = ((linear + angular * (radius + linear)) / self.step).max(angular / 1_f64.to_radians()).ceil().max(1.0);
         if !required.is_finite() {
             return Err(limit(OUT_OF_SAMPLES));
