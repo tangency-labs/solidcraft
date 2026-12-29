@@ -101,7 +101,7 @@ impl<'r, 'm> Loose<'r, 'm> {
     /// Which record vertex each model vertex became, by the edges they end: two corners of the
     /// model at one place are told apart by the edges that meet in each.
     fn ends_of_edges(&self) -> Result<HashMap<usize, Option<u32>>> {
-        let mut ends = HashMap::new();
+        let mut ends = HashMap::<usize, Option<u32>>::new();
         for (now, from) in self.read.brep.edges.iter().zip(&self.read.edges) {
             let Some(was) = from.and_then(|e| self.r.m.edges.get(e)) else { continue };
             let [start, end] = [self.model_vertex(&was.start)?, self.model_vertex(&was.end)?];
