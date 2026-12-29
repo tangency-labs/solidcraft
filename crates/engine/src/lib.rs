@@ -6891,7 +6891,7 @@ impl Session {
         if refused && spec.undoable && !keeps && !live && frames::depth() == 0 {
             if self.take_matching_rebuild() {
                 out = run(self);
-            } else if solidcraft_doc::progress::cancelled() {
+            } else if solidcraft_doc::progress::cancelled() || self.stop.is_stopped() {
                 // Cancelled while it waited for the rebuild: said as any other cancelled step.
                 out = Err(EngineError::Cancelled(spec.id.to_string()));
             }
