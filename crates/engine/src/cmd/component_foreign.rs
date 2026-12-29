@@ -54,8 +54,11 @@ pub(super) fn paste_from_design(s: &mut Session, p: &Value) -> Result<Value> {
     // component (a body seen in another placement without that placement) where that name is
     // free here, else numbered.
     let state = s.model.state();
-    // With the history rolled back, the names bodies get after the marker are taken too.
-    let later = crate::cmd::clipboard::later_body_names(s);
+    // With the history rolled back, the names bodies get after the marker are taken too, and so are
+    // those of bodies that are gone but keep their material and those of the bodies of suppressed
+    // features.
+    let mut later = crate::cmd::clipboard::taken_body_names(s);
+    later.extend(s.held_body_names());
     let mut names: Vec<String> = Vec::new();
     let mut shapes = Vec::new();
     for (i, seen) in copy.bodies.iter().enumerate() {
@@ -95,13 +98,16 @@ pub(super) fn paste_from_design(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, format!("the pasted bodies didn't import: {error}")));
     }
     // Each body is made of and looks like what it was in its design: its material (one that design
-    // defines comes along) and its look, its own or else its component's.
+    // defines comes along), the mass it is given, and its look, its own or else its component's.
     let mut assigned = Vec::new();
     for (i, seen) in copy.bodies.iter().enumerate() {
         let (Some(old), Some(new)) = (copy.names.get(i), names.get(i)) else { continue };
         if let Some(material) = copy.doc.resolved_body_material(old) {
             scratch.doc_mut().materials.insert(new.clone(), material.to_string());
             assigned.push((new.clone(), material.to_string()));
+        }
+        if let Some(mass) = copy.doc.body_mass(old) {
+            scratch.doc_mut().body_masses.insert(new.clone(), mass);
         }
         let component = copy.world.body(seen).map(|body| copy.doc.model_body_component(body)).filter(|c| *c != 0);
         let look = copy.doc.appearances.bodies.get(old).or_else(|| component.and_then(|c| copy.doc.appearances.components.get(&c)));

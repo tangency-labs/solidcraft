@@ -158,13 +158,23 @@ pub(crate) fn curved_wall_at_four_face_corner(body: &Body) -> Result<bool> {
     ops_as(CALL, &[], offset_error, || body.curved_wall_at_four_face_corner())
 }
 
+/// The parts of the flat ends a shell opens at the faces `open` of `body` (its own order) that are
+/// not open, and whether an inward wall of `wall` can hold no lid over them
+/// ([`solidcore_ops::Body::rest_of_flat_ends`]).
+pub(crate) fn rest_of_flat_ends(body: &Body, open: &[usize], wall: f64) -> Result<(Vec<usize>, bool)> {
+    const CALL: &str = "rest_of_flat_ends";
+    require_finished(CALL, body)?;
+    ops_as(CALL, &[], offset_error, || body.rest_of_flat_ends(&body.own_order(), open, wall))
+}
+
 /// (#18568) A failure that does not say why: a bare status, solidcore's text, a result that is
 /// not a solid, or an offset refused as unsound.
 fn is_bare_failure(e: &Error) -> bool {
-    matches!(
-        e,
-        Error::Status(_) | Error::Solidcore(_) | Error::NotSolid | Error::Exception | Error::Refused(solidcore_ops::Error::OffsetRefused { .. })
-    )
+    e.is_solid_leak()
+        || matches!(
+            e,
+            Error::Status(_) | Error::Solidcore(_) | Error::NotSolid | Error::Exception | Error::Refused(solidcore_ops::Error::OffsetRefused { .. })
+        )
 }
 
 /// `smlib_offset_faces`: the faces nearest `points` (each within `tolerance`) of a solid moved
@@ -206,6 +216,22 @@ pub(crate) fn transform_face(body: &Body, face: usize, translate: [f64; 3], orig
         let motion = solidcore_ops::offset::Motion { translate, origin, axis, angle };
         let changed = solidcore_ops::offset::transform_face_with(&w, &order, face, motion, solidcore_ops::Contract::Closed)?;
         Ok((w, changed))
+    })
+}
+
+/// The faces that look like a round resting on a sharp edge which a move of `faces` leaves behind
+/// ([`solidcore_ops::offset::rounds_left_on_edges`]), in the body's own order; `motion` is a
+/// transform's translation, origin, axis and angle, none for a move along the normals.
+pub(crate) fn rounds_left_on_edges(
+    body: &Body,
+    faces: &[usize],
+    motion: Option<([f64; 3], [f64; 3], [f64; 3], f64)>,
+) -> Result<Vec<(usize, Option<usize>)>> {
+    const CALL: &str = "smlib_rounds_left_on_edges";
+    require_finished(CALL, body)?;
+    ops_as(CALL, &[("brep", body)], offset_error, || {
+        let motion = motion.map(|(translate, origin, axis, angle)| solidcore_ops::offset::Motion { translate, origin, axis, angle });
+        solidcore_ops::offset::rounds_left_on_edges(body, &body.own_order(), faces, motion)
     })
 }
 
