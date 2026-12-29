@@ -16462,7 +16462,6 @@ fn hole_references_with_fractions_saved_by_0_67_1_says_it_came_out_differently()
 /// that moved, once each, and not the third. They are shown as rebuilt; Pin is kept as saved, and Undo
 /// gives the rebuilt one. The same is said where nothing is kept as saved (the command line's `--in`),
 /// where the open waits for the rebuild, and after an edit made before the rebuild ended.
-#[cfg(feature = "solidcore")]
 #[test]
 fn sketches_tangent_to_a_spline_saved_by_0_72_0_are_named_when_they_move() {
     use solidcraft_geom::Vec2Geom as _;
@@ -16484,7 +16483,7 @@ fn sketches_tangent_to_a_spline_saved_by_0_72_0_are_named_when_they_move() {
     let pin = |s: &Session| {
         let body = s.model.state().body("Pin").unwrap().body.clone();
         let at = solidcraft_kernel::measure(&body).unwrap().centroid;
-        solidcraft_kernel::api::record::Vec2::new(at.x, at.y)
+        solidcraft_values::Vec2::new(at.x, at.y)
     };
     let named = |said: &[String]| {
         for (sketch, times) in [("Loose came out", 1), ("Pin Sketch came out", 1), ("Right", 0)] {

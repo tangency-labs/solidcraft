@@ -12359,7 +12359,6 @@ Shape { geometry Box { size 2 2 2 } }",
         }
     }
 
-    #[cfg(feature = "solidcore")]
     /// Taking the parts a check healed evaluates the import again, with its read taken from the
     /// recent reads of this process. Where those have let go of it, as when another test empties
     /// them, the file is read again and a second check of its parts starts: `file.insert_step` and

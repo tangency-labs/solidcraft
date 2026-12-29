@@ -7610,7 +7610,6 @@ name = "solidcraft-feature-drawing"
 version = "0.76.0"
 dependencies = [
  "solidcraft-geom",
- "solidcraft-kernel-api",
  "solidcraft-math",
  "solidcraft-values",
  "thiserror 2.0.21",

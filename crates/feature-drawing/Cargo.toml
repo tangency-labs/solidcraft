@@ -14,5 +14,4 @@ workspace = true
 solidcraft-values = { workspace = true }
 solidcraft-math = { workspace = true }
 solidcraft-geom = { workspace = true }
-solidcraft-kernel-api = { workspace = true }
 thiserror = { workspace = true }

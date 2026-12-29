@@ -333,7 +333,7 @@ impl FoldedTop {
 fn a_wall_that_ends_at_a_fold_of_the_top_moves_right_or_is_refused() {
     let (a, b) = (FoldedTop::ramp_then_arc(), FoldedTop::arc_then_ramp());
     let (moved_a, moved_b) = (a.volume(2.0, 0.0), b.volume(0.5, 0.0));
-    assert!((moved_a - 28_643.0741).abs() < 1e-3 && (moved_b - 44_038.3559).abs() < 1e-3, "main's formula too: {moved_a} {moved_b}");
+    assert!((moved_a - 28_643.074_1).abs() < 1e-3 && (moved_b - 44_038.355_9).abs() < 1e-3, "main's formula too: {moved_a} {moved_b}");
     a.right_or_refused("ramp then arc, out by 2", moved_a, |b| solidcraft_kernel::offset_faces(b, &[v(30.0, -2.5, 10.125)], 2.0));
     b.right_or_refused("arc then ramp, out by 0.5", moved_b, |b| solidcraft_kernel::offset_faces(b, &[v(30.0, 5.0, 20.5)], 0.5));
 }

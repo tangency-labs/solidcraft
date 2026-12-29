@@ -7452,7 +7452,7 @@ mod tests {
             assert_eq!(sewn_shape(s, "Up"), (1, 3, 2));
             let joined = joined_by_many(s, "Up");
             let [(3, [x, y, z])] = joined[..] else { panic!("{joined:?}") };
-            assert!((x.hypot(y) - 50.0).abs() < 1e-6 && (z - 50.0).abs() < 1e-6, "{joined:?}");
+            assert!((x.det_hypot(y) - 50.0).abs() < 1e-6 && (z - 50.0).abs() < 1e-6, "{joined:?}");
         };
         let reply = run(&mut s, "surface.trim", params.clone());
         assert!(reply["warning"].is_null(), "{reply}");
@@ -11503,7 +11503,6 @@ mod tests {
     /// A Natural extension folds out to x=20, back to x=0, then out to the wall.
     /// A half-height block must stop the command with its reason, in either X orientation.
     /// Raising the block to z=20 or z=25 still stops the entire edge on its first crossing.
-    #[cfg(feature = "solidcore")]
     #[test]
     fn a_natural_extension_that_folds_back_is_refused_behind_a_block() {
         for (sign, top) in [(1.0, 10.0), (-1.0, 10.0), (1.0, 20.0), (1.0, 25.0)] {

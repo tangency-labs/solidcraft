@@ -186,6 +186,7 @@ fn turn_between(at: &dyn Fn(f64) -> Option<(Vec2, Vec2)>, other: Partner, mut lo
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Seg2Geom;
 
     /// A circle on the normal of the parabola y = x² / 20 at x = 4, where the slope is 0.4: its centre
     /// as far off as its radius it touches, 0.2 nearer it is 0.2 too deep, however small it is.

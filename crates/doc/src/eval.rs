@@ -41796,7 +41796,6 @@ fn eval_feature(
             previous_import,
             history,
             sources,
-            overflow_scope.as_ref(),
         )
     };
     // Rolled past only where keeping the edges changed what the kernel did: where none of its
@@ -41808,7 +41807,7 @@ fn eval_feature(
     // (a cancelled evaluation stops the retry at the kernel's next check, as it stopped the first)
     if let (Err(_), Some((st0, warning0))) = (&result, before_keeping) {
         let mut again = |f: &Feature, overflow: kernel::FilletOverflow| {
-            let scope = kernel::fillet_overflow_scope(overflow);
+            let _scope = kernel::fillet_overflow_scope(overflow);
             let (mut again_st, mut again_warning) = (st0.clone(), warning0.clone());
             JOINED_TARGETS.with(|n| n.borrow_mut().clear());
             let made = eval_feature_kind(
@@ -41825,7 +41824,6 @@ fn eval_feature(
                 previous_import,
                 history,
                 sources,
-                Some(&scope),
             );
             made.ok().map(|()| (again_st, again_warning))
         };
@@ -41884,7 +41882,6 @@ fn eval_feature(
             previous_import,
             history,
             sources,
-            overflow_scope.as_ref(),
         );
         if made.is_ok() && slivers.any() {
             *st = again_st;
@@ -42533,7 +42530,6 @@ fn eval_feature_kind(
     previous_import: Option<(&ImportLayout, &FeatureResult)>,
     history: &ReplayHistory<'_>,
     sources: Option<&SourceStates>,
-    overflow_scope: Option<&kernel::FilletOverflowScope>,
 ) -> Result<()> {
     let resolved_feature: std::borrow::Cow<'_, Feature> = if !f.participant_features.is_empty()
         && !matches!(
@@ -42577,7 +42573,6 @@ fn eval_feature_kind(
                 previous_import,
                 history,
                 sources,
-                overflow_scope,
             )?;
         }
         *st = work;
