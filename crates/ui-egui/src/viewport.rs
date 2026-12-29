@@ -684,6 +684,8 @@ pub struct ViewportState {
     pub(crate) trackpad_gesture_bracketed: bool,
     /// The inertia after the fingers lift, which ends when the modifiers change (#7327).
     pub(crate) trackpad_coast: crate::navigation::TrackpadCoast,
+    /// The scroll gesture as it was before a pass's events ([`navigation::GestureStart`]).
+    pub(crate) trackpad_start: Option<crate::navigation::GestureStart>,
     /// A primary press on the axis gizmo: the pointer position used by its last orbit step.
     pub axis_drag: Option<Pos2>,
     /// The centre the gizmo drag last warped the cursor to, until the pointer next lands near
@@ -2825,8 +2827,9 @@ impl CameraRest {
 }
 
 /// Choose which bodies to draw finer than the chosen display quality for this view (#1320):
-/// each shown body's screen-space error from its box on screen, refinements planned off the UI
-/// thread and swapped in when ready. Keeps repainting while refinements are being planned.
+/// each shown body's screen-space error from its box on screen, or from the part of a long heavy
+/// body the view shows ([`crate::display_lod::seen`]), refinements planned off the UI thread and
+/// swapped in when ready. Keeps repainting while refinements are being planned.
 fn update_refinement(app: &mut SolveApp, ctx: &egui::Context, proj: &Proj) {
     #[cfg(test)]
     if app.viewport.suspend_refinement {
@@ -2868,6 +2871,7 @@ fn update_refinement(app: &mut SolveApp, ctx: &egui::Context, proj: &Proj) {
     let st = crate::open_meshing::shown_world(app);
     let ppp = f64::from(app.viewport.pixels_per_point());
     let lens = crate::display_lod::Lens::new(&proj.cam, f64::from(proj.rect.height()) * ppp);
+    let volume = crate::display_lod::Lens::volume(&proj.cam, f64::from(proj.rect.width() / proj.rect.height().max(1.0)));
     let bounds = body_bounds(app, &st);
     let known = lod_bodies(app, &st, &bounds);
     let mut candidates = Vec::new();
@@ -2877,13 +2881,16 @@ fn update_refinement(app: &mut SolveApp, ctx: &egui::Context, proj: &Proj) {
             continue;
         }
         let shown = app.body_drawn(&b.name) && !app.preview.effective_replaced().contains(&b.name);
-        let on_screen = match screen_box(proj, bx, 0.0).filter(|_| shown) {
+        let on_picture = screen_box(proj, bx, 0.0).filter(|_| shown);
+        let on_screen = match on_picture {
             Some(r) => r.intersects(proj.rect).then(|| f64::from(r.width().max(r.height())) * ppp),
             // A corner behind the eye: the view is inside or right by the box.
             None => (shown && proj.cam.fov > 0.0 && lens.in_front(bx)).then_some(f64::INFINITY),
         };
         let err_px = crate::display_lod::error_px(q, b.body.size(), bx, on_screen, &lens);
-        candidates.push(crate::display_lod::Candidate { body: b, id, err_px, triangles: None });
+        let whole = on_picture.is_some_and(|r| proj.rect.contains_rect(r));
+        let seen = if whole { (err_px, None) } else { crate::display_lod::seen(b, bx, q, err_px, &lens, &volume) };
+        candidates.push(crate::display_lod::Candidate { body: b, id, err_px, seen, triangles: None });
         // Its edges' tolerance, from the nearest it can come to the eye as the view orbits: on or
         // off the screen alike, so orbiting needs no new edges (#16265 measured them).
         if shown {
@@ -5274,11 +5281,9 @@ fn body_scene(
                     let pbr = look.map_or(body_pbr, |l| l.pbr.filter(|_| finishes && opacity * display >= 0.999));
                     let mut material = finish(color, pbr);
                     if brushed(&material) {
-                        material.turn = turn_axis(&b.body, f);
-                        material.sphere = matches!(
-                            solidcraft_engine::kernel::face_surface(&b.body, f),
-                            Some(solidcraft_engine::kernel::FaceSurface::Sphere { .. })
-                        );
+                        let turn = solidcraft_engine::view::face_turn(&b.body, f);
+                        material.turn = turn.map(|t| [t.at.to_f32(), t.along.to_f32()]);
+                        material.sphere = turn.is_some_and(|t| t.sphere);
                     }
                     arena.set_material(slot, material);
                     face_colors.push(slot);
@@ -5576,42 +5581,9 @@ fn finish(color: Color32, pbr: Option<solidcraft_engine::doc::pbr_appearance::Pb
     })
 }
 
-/// Whether the viewport brushes a finish: a metal between polished and blasted (the shader's
-/// `brushing` strength is above zero).
+/// Whether the viewport brushes a finish.
 fn brushed(m: &crate::gpu::Material) -> bool {
-    m.pbr && m.metallic > 0.5 && m.roughness > 0.18 && m.roughness < 0.75
-}
-
-/// The axis face `face` of `body` was turned about, as `Material::turn` takes it: its cylinder's,
-/// cone's or torus's, or for a flat face bounded only by circles about one centre (a lug's end, a
-/// boss's top) the normal through that centre, or for a sphere its centre and world Z (rings of
-/// latitude, one groove direction all over). `None` for other faces.
-fn turn_axis(body: &solidcraft_engine::kernel::Body, face: usize) -> Option<[[f32; 3]; 2]> {
-    use solidcraft_engine::geom::Vec3Geom;
-    use solidcraft_engine::kernel::{FaceSurface, edge_circle, face_edge_indices, face_surface};
-    let (at, along) = match face_surface(body, face)? {
-        FaceSurface::Cylinder { origin, axis, .. } => (origin, axis),
-        FaceSurface::Cone { apex, axis, .. } => (apex, axis),
-        FaceSurface::Torus { center, axis, .. } => (center, axis),
-        FaceSurface::Plane { normal, .. } => {
-            let tol = (body.size() * 1e-6).max(1e-6);
-            let mut centre = None;
-            for edge in face_edge_indices(body, face) {
-                let circle = edge_circle(body, edge)?;
-                if circle.axis.dot(normal).abs() < 1.0 - 1e-6 {
-                    return None;
-                }
-                match centre {
-                    None => centre = Some(circle.center),
-                    Some(c) if circle.center.dist(c) <= tol => {}
-                    Some(_) => return None,
-                }
-            }
-            (centre?, normal)
-        }
-        FaceSurface::Sphere { center, .. } => return Some([center.to_f32(), [0.0, 0.0, 1.0]]),
-    };
-    Some([at.to_f32(), along.to_f32()])
+    m.pbr && solidcraft_viewport::surface::is_brushed(f64::from(m.metallic), f64::from(m.roughness))
 }
 
 /// The colour of a measured seam whose highest order met is `order`, from the theme's
@@ -8877,8 +8849,12 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
     }
     // Vertices (edge end points) and edges, within 7 and 6 points of the cursor.
     let reach = crate::pick_index::reach(proj, pos, 8.0);
-    // A joint origin takes an edge only right under the pointer: inside a face the face is meant (#18255).
-    let edge_reach = if app.dialog.as_ref().is_some_and(crate::dialogs_assembly::takes_snaps) { JOINT_EDGE_REACH } else { 6.0 };
+    // A joint origin takes an edge only right under the pointer: inside a face the face is meant
+    // (#18255). Where none can be, against empty space or with Faces unchecked, it takes one from
+    // as far as any other input (#39869).
+    let face_meant = bestf.is_some() && !app.ui.pick_off.iter().any(|x| x == "faces");
+    let joint = app.dialog.as_ref().is_some_and(crate::dialogs_assembly::takes_snaps);
+    let edge_reach = if joint && face_meant { JOINT_EDGE_REACH } else { 6.0 };
     #[cfg(test)]
     EDGE_SEARCHES.with(|n| n.set(n.get() + 1));
     let mut bestv = Near::new(all);
@@ -10477,7 +10453,8 @@ pub(crate) fn mark_picked_row(app: &mut SolveApp, sel: &Sel, toggle: bool) -> bo
     true
 }
 
-/// How far from the pointer (screen points) an edge is still taken by a joint origin input.
+/// How far from the pointer (screen points) an edge is still taken by a joint origin input, where a
+/// face under the pointer can be the pick.
 pub(crate) const JOINT_EDGE_REACH: f32 = 3.0;
 
 /// What lights up under the pointer while a tool runs: the nearest hit its click takes.
@@ -12313,7 +12290,11 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
     // faceted mesh compared each with all before it, a minute a frame (#34268).
     let mut seen = crate::selection::ItemSet::default();
     let mut grouping = solidcraft_engine::pick_pieces::Grouping::default();
+    let world = crate::open_meshing::still_world(app);
     for item in &items {
+        if grouping.gave(&world, item) {
+            continue;
+        }
         for piece in
             displayed_selection_in(app, item, &mut grouping).into_iter().filter(|s| !product || matches!(s, Sel::Body { .. } | Sel::Face { .. }))
         {
@@ -17071,6 +17052,9 @@ fn box_select(app: &mut SolveApp, proj: &Proj, bx: BoxSel, add: bool, allow_togg
             vec![item]
         } else {
             let st = world.get_or_insert_with(|| app.session.world_state().unwrap_or_default());
+            if grouping.gave(st, &item) {
+                continue;
+            }
             grouping.group(st, &item)
         };
         for piece in pieces {

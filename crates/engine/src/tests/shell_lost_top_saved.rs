@@ -183,6 +183,27 @@ fn a_shell_open_at_the_end_of_a_slot_is_built() {
     assert!((got - 4174.8995).abs() < 0.01, "{got}");
 }
 
+/// `shell-cross-hole-at-rim-0.73.0.sc`, saved by SolidCraft 0.73.0 (`solidcraft-cli run --save`): a bar of
+/// radius 20 and height 30 with a hole of radius 4 across it, 12 off its axis and 28 up, so that it cuts
+/// the rim, shelled by 2 with the larger part of the top open (#40796). 0.73.0 left out the wall round
+/// the hole: 9168.653. Opened, it is shown as saved and said to come out differently; undo shows it with
+/// that wall, 9943.204 by integrating the sections, level by level.
+#[test]
+fn a_shell_0_73_0_left_without_its_wall_round_a_hole_at_the_rim_says_so_when_opened() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/shell-cross-hole-at-rim-0.73.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let got = volume(&mut s);
+    assert!((got - 9_168.653).abs() < 1e-2, "as saved: {got}");
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("A came out differently"), "{said}");
+    let got = volume(&mut s);
+    assert!((got - 9_168.653).abs() < 1e-2, "kept: {got}");
+    run(&mut s, "edit.undo", json!({}));
+    let got = volume(&mut s);
+    assert!((got - 9_943.204).abs() < 1e-2, "rebuilt: {got}");
+}
+
 /// `shell-lost-hollow-under-bosses-0.73.0.sc`, saved by SolidCraft 0.73.0 (`solidcraft-cli run --save`):
 /// the block of #40635 with three bosses in a row and a pocket cut up from below, shelled by 2.01 with
 /// its bottom open. 0.73.0 took out 46 mm3 of a hollow of 10,438.98 and said nothing. Each boss gets a

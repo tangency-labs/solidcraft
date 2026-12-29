@@ -1593,6 +1593,64 @@ fn a_contour_flange_of_one_half_turn_is_a_half_pipe() {
     }
 }
 
+/// The profile from #42981. The middle point is (30 + √2, 2 − √2) on a quarter circle about (30, 2).
+fn tight_contour() -> (Session, Value) {
+    let mut s = Session { param_check: crate::schema::ParamCheck::Strict, ..Session::default() };
+    let rule = run(&mut s, "sheet.manage_rules", json!({"name": "Thick", "thickness": "2.5 mm", "active": true}));
+    assert_eq!(s.doc.sheet.active.as_deref(), Some("Thick"));
+    assert_eq!(rule["values"]["thickness"], 2.5);
+    let profile = run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Profile"}));
+    assert_eq!(profile["sketch"], 1);
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [30, 0]], "ids": ["l1"]}));
+    run(&mut s, "sketch.arc.three_point", json!({"start": [30, 0], "through": [31.414213562373096, 0.5857864376269049], "end": [32, 2], "id": "a1"}));
+    run(&mut s, "sketch.line", json!({"points": [[32, 2], [32, 30]], "ids": ["l2"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let state = s.model.state();
+    let sketch = &state.sketch(1).unwrap().sketch;
+    let arc = sketch.line_or_arc_seg(sketch.curve_index("a1").unwrap());
+    let Some(cad_values::Seg2::Arc { radius, sweep, .. }) = arc else { panic!("{arc:?}") };
+    assert!((radius - 2.0).abs() < 1e-9 && (sweep - FRAC_PI_2).abs() < 1e-9, "{arc:?}");
+    (s, json!({"type": "contour", "sketch": 1, "curves": ["l1", "a1", "l2"], "distance": "30", "flip": true}))
+}
+
+/// On either face a counterclockwise R2 turn with 2.5 mm of steel inside it would leave an
+/// inner radius of -0.5 mm, so the two tangent walls overlap.
+#[test]
+fn a_contour_flange_refuses_an_arc_too_small_for_the_sheet_on_either_face() {
+    let (mut s, flange) = tight_contour();
+    let before = s.doc.to_json();
+    let mut side1 = flange.clone();
+    side1["orientation"] = json!("side1");
+    let mut side2 = flange.clone();
+    side2["orientation"] = json!("side2");
+    side2["flip"] = json!(false);
+    for params in [flange, side1, side2] {
+        let error = s.execute("sheet.flange", &params).unwrap_err().to_string();
+        assert!(error.contains("a contour arc's radius is no larger than the sheet is thick"), "{params}: {error}");
+        assert_eq!(s.doc.to_json(), before);
+        assert!(s.model.state().bodies.is_empty() && s.model.state().surface_sheets.is_empty());
+    }
+}
+
+/// With the metal outside the same arc, two straight walls and a quarter annulus span 30 mm.
+#[test]
+fn a_contour_flange_fits_outside_an_arc_smaller_than_the_sheet_thickness() {
+    let (mut s, mut flange) = tight_contour();
+    flange["flip"] = json!(false);
+    run(&mut s, "sheet.flange", flange);
+    assert!(one_valid_shell(&s));
+    assert_eq!(s.model.state().surface_sheets.len(), 1);
+    let checked = run(&mut s, "inspect.check_body", json!({}));
+    assert_eq!(checked["verdict"], "sound", "{checked}");
+    let want = 30.0 * (2.5 * (30.0 + 28.0) + PI / 4.0 * (4.5 * 4.5 - 2.0 * 2.0));
+    let got = exact_volume(&s);
+    assert!(rel(got, want) < 1e-9, "{got} vs {want}");
+    let saved = s.model.saved(&s.doc).unwrap();
+    let reopened = Session::opened(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap(), Some(&saved));
+    assert!(one_valid_shell(&reopened));
+    assert!(rel(exact_volume(&reopened), want) < 1e-9);
+}
+
 /// A contour flange's arc is a roll: the sheet runs on into it, so the arc must run on into the
 /// curve beside it (#15576). An arc that turns away from the line beside it would bend on the
 /// edge of the roll, and no bend is laid out on a roll's edge, so the flange is refused, naming
@@ -15988,8 +16046,9 @@ fn a_leaning_profile_side_has_no_step_across_the_bend() {
 /// SolidCraft 0.69.0 saved `profile-flange-leaning-sides-refused-0.69.0.sc` (`solidcraft-cli run`)
 /// from the design of `redrawn_profile_flange` with the trapezoid 0…100 on the edge and 20…80 at
 /// 20: its flange was refused, which left the plate, 100 × 50 × 2. Opened, the part is shown as
-/// saved, the rebuild says it came out differently, and Undo shows the flange, by hand as in
-/// `a_trapezoid_profile_flange_leans_across_its_bend_and_unfolds`.
+/// saved at first; the rebuild shows the flange, by hand as in
+/// `a_trapezoid_profile_flange_leans_across_its_bend_and_unfolds`, naming the flange that builds
+/// now, Undo shows the plate as saved, and Redo the flange again.
 #[test]
 fn a_leaning_profile_flange_refused_by_0_69_0_builds_when_opened() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/profile-flange-leaning-sides-refused-0.69.0.sc");
@@ -15997,10 +16056,11 @@ fn a_leaning_profile_flange_refused_by_0_69_0_builds_when_opened() {
     run(&mut s, "doc.open", json!({"path": path}));
     assert!((volume(&mut s) - 10000.0).abs() < 1e-6, "shown as saved: {}", volume(&mut s));
     let said = s.settle_recheck(true).join(" ");
-    assert!(said.contains("came out differently") && said.contains("Undo"), "{said}");
-    assert!((volume(&mut s) - 10000.0).abs() < 1e-6, "kept as saved: {}", volume(&mut s));
-    run(&mut s, "edit.undo", json!({}));
     let want = 2.0 * (5816.0 + 144.0 * PI);
+    assert!((volume(&mut s) - want).abs() < 2e-2, "rebuilt: {} vs {want}", volume(&mut s));
+    crate::tests::rebuilt_then_undone(&mut s, &said, "Body1");
+    assert!((volume(&mut s) - 10000.0).abs() < 1e-6, "as saved after Undo: {}", volume(&mut s));
+    run(&mut s, "edit.redo", json!({}));
     assert!((volume(&mut s) - want).abs() < 2e-2, "rebuilt: {} vs {want}", volume(&mut s));
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
 }

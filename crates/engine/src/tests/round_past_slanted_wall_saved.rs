@@ -14,8 +14,8 @@ fn holds(s: &mut Session, when: &str, volume: f64, faces: u64) {
 
 /// The round's radius was changed from 3 to 8 mm, which 0.69.0 refused: it saved the part without
 /// the round. The volume with it is the one 0.69.0 gives where the round is made before the wall
-/// is cut. Opened, it is shown as saved, the rebuild says it came out differently and keeps it,
-/// and Undo shows it built.
+/// is cut. Opened, it is shown as saved; the rebuild shows the round, naming it as a step that
+/// builds now, Undo shows the part as saved, and Redo with the round again.
 #[test]
 fn a_round_past_a_slanted_wall_refused_by_0_69_0_builds_when_opened() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/round-past-slanted-wall-seam-0.69.0.sc");
@@ -23,10 +23,11 @@ fn a_round_past_a_slanted_wall_refused_by_0_69_0_builds_when_opened() {
     run(&mut s, "doc.open", json!({"path": path}));
     holds(&mut s, "when opened", 33891.1479385595, 10);
     let said = s.settle_recheck(true).join(" ");
-    assert!(said.contains("came out differently") && said.contains("Undo"), "{said}");
-    holds(&mut s, "kept as saved", 33891.1479385595, 10);
-    run(&mut s, "edit.undo", json!({}));
     holds(&mut s, "rebuilt", 33963.69072113101, 11);
+    crate::tests::rebuilt_then_undone(&mut s, &said, "Body1");
+    holds(&mut s, "as saved after Undo", 33891.1479385595, 10);
+    run(&mut s, "edit.redo", json!({}));
+    holds(&mut s, "rebuilt again", 33963.69072113101, 11);
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
 }
 
