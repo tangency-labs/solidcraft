@@ -63,6 +63,8 @@ pub struct Deferred {
     /// The finished command, for one its worker computes whole ([`computes_whole`]): in before
     /// `done` says so.
     whole: Option<std::sync::mpsc::Receiver<Whole>>,
+    /// The window to wake once that is in, given by the first frame that finds it computing.
+    wake: std::sync::Arc<std::sync::OnceLock<egui::Context>>,
     /// The copies of a paste its worker goes on with ([`crate::paste_job::ahead`]): they stay in the
     /// queue until they land with it.
     pub(crate) ahead: Vec<u64>,
@@ -86,9 +88,18 @@ impl Deferred {
             serial: crate::operations::serial(),
             kept: None,
             whole: None,
+            wake: Default::default(),
             ahead: Vec::new(),
         };
         (job, tx)
+    }
+
+    /// One computed whole wakes the window of `ctx` once it is in.
+    fn wakes(&mut self, ctx: &egui::Context) {
+        // It may have ended before it knew whom to wake.
+        if self.whole.is_some() && self.wake.set(ctx.clone()).is_ok() && self.finished() {
+            ctx.request_repaint();
+        }
     }
 
     pub(crate) fn finished(&mut self) -> bool {
@@ -119,6 +130,7 @@ impl Deferred {
             serial: crate::operations::serial(),
             kept: None,
             whole: None,
+            wake: Default::default(),
             ahead: Vec::new(),
         };
         (job, tx)
@@ -746,6 +758,7 @@ impl SolveApp {
         if let Some(job) = &mut self.deferred {
             if !job.finished() {
                 ctx.request_repaint_after(std::time::Duration::from_millis(100));
+                job.wakes(ctx);
                 return;
             }
             let held = job.whole.is_some() && self.whole_waits();
@@ -843,6 +856,9 @@ impl SolveApp {
             }
         } else if self.deferred.is_some() || !self.deferred_queue.is_empty() {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
+            if let Some(job) = &mut self.deferred {
+                job.wakes(ctx);
+            }
         }
         if self.deferred.is_none()
             && !self.session.needs_sketch_finish_evaluation()
@@ -910,6 +926,7 @@ impl SolveApp {
             serial,
             kept: Some(kept),
             whole: None,
+            wake: Default::default(),
             ahead: Vec::new(),
         })
     }
@@ -938,6 +955,8 @@ impl SolveApp {
         let watching = progress.clone();
         let (tx, done) = std::sync::mpsc::channel();
         let (whole_tx, whole) = std::sync::mpsc::channel::<Whole>();
+        let wake = std::sync::Arc::new(std::sync::OnceLock::<egui::Context>::new());
+        let window = wake.clone();
         #[cfg(test)]
         let gate = self.apply_gate.clone();
         let worker = std::thread::Builder::new().name("history".into());
@@ -973,6 +992,10 @@ impl SolveApp {
                 let _ = whole_tx.send(result);
             }
             let _ = tx.send(None);
+            // Else the window looks up to 100 ms later, once for each frame of a paste of hundreds.
+            if let Some(window) = window.get() {
+                window.request_repaint();
+            }
         });
         if spawned.is_err() {
             return Ok(Start::Now(None, None));
@@ -990,6 +1013,7 @@ impl SolveApp {
             serial,
             kept: None,
             whole: Some(whole),
+            wake,
             ahead,
         }))
     }
@@ -1035,6 +1059,7 @@ impl SolveApp {
             serial,
             kept: None,
             whole: None,
+            wake: Default::default(),
             ahead: Vec::new(),
         })
     }

@@ -4384,6 +4384,28 @@ fn small_copies_that_wait_go_in_together() {
     assert_eq!((h.app.deferred_queue.len(), h.app.pastes.len()), (0, 0));
 }
 
+/// A copy computed beside the window wakes it as soon as it is in. The window looked every 100 ms, and
+/// a paste of hundreds stood idle for most of that in each of its frames (#42177 review).
+#[test]
+fn a_copy_that_is_in_wakes_the_window() {
+    let mut h = two_copied_parts();
+    let release = hold_work(&mut h);
+    assert!(crate::edit_clipboard::paste_as(&mut h.app, None, true));
+    let woken = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let ctx = egui::Context::default();
+    let wakes = woken.clone();
+    ctx.set_request_repaint_callback(move |info| wakes.lock().unwrap().push(info.delay));
+    h.app.poll_deferred(&ctx);
+    h.app.poll_deferred(&ctx);
+    assert!(h.app.deferred.is_some() && !woken.lock().unwrap().contains(&Duration::ZERO), "it still computes");
+    drop(release);
+    let since = std::time::Instant::now();
+    while !woken.lock().unwrap().contains(&Duration::ZERO) {
+        assert!(since.elapsed() < Duration::from_secs(60), "nobody woke the window");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
 /// Copies that wait behind one that computes are computed with it, and are still operations of their
 /// own: each has its undo step, and one cancelled meanwhile is not pasted, nor is its name said
 /// (#42177 review).
