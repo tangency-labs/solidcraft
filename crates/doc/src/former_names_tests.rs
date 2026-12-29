@@ -1835,44 +1835,88 @@ fn a_tool_face_saved_by_its_place_is_looked_for_on_the_tools_body() {
                 {"id": "l1.end", "fixed": false, "pos": b}],
             "curves": [{"id": "l1", "type": "line", "construction": false, "a": 1, "b": 2}]}})
     };
-    let wall = |sketch: u64, name: &str| {
-        json!({"type": "surface_extrude", "sketch": sketch, "curves": ["l1"], "whole_curves": true, "body_names": [name],
+    let wall = |sketch: u64| {
+        json!({"type": "surface_extrude", "sketch": sketch, "curves": ["l1"], "whole_curves": true,
             "extent": {"convention": "total_distance", "direction": "positive", "distance": "20"}})
     };
-    let walls = [line([0.0, 0.0], [20.0, 0.0]), wall(1, "Cut"), line([10.0, -10.0], [10.0, 10.0]), wall(3, "Tool")];
-    // On both sheets: they cross at x = 10, y = 0.
-    let tool = json!({"body": "Tool", "point": [10.0, 0.0, 10.0]});
+    let walls = [line([0.0, 0.0], [20.0, 0.0]), wall(1), line([10.0, -10.0], [10.0, 10.0]), wall(3)];
     let plane = json!({"type": "origin", "name": "XY"});
-    let picked = |last: Value, name: &str| {
+    let far = json!({"body": "Cut", "point": [2.0, 0.0, 10.0]});
+    // Each feature that names the body beside the face picked, with its face names before that one.
+    // The pick is on both sheets at x = 10, y = 0, where they cross.
+    type Made<'a> = Box<dyn Fn([f64; 3]) -> Value + 'a>;
+    let on_tool = |at: [f64; 3]| json!({"body": "Tool", "point": at});
+    let first = vec!["F2:side:l1"];
+    let cases: Vec<(Made<'_>, Vec<&str>)> = vec![
+        (Box::new(|at| json!({"type": "surface_trim", "body": "Cut", "keep": [2.0, 0.0, 10.0], "plane": plane, "tool": on_tool(at)})), vec![]),
+        (Box::new(|at| json!({"type": "split", "body": "Cut", "plane": plane, "tool": on_tool(at)})), vec![]),
+        (
+            Box::new(
+                |at| json!({"type": "surface_extend", "body": "Cut", "edges": [[0.0, 0.0, 10.0]], "distance": "0", "up_to": {"face": on_tool(at)}}),
+            ),
+            vec![],
+        ),
+        (
+            Box::new(|at| json!({"type": "split_face", "body": "Cut", "faces": [[2.0, 0.0, 10.0]], "plane": plane, "tool": on_tool(at)})),
+            first.clone(),
+        ),
+        (
+            Box::new(|at| json!({"type": "split_face", "faces": [[2.0, 0.0, 10.0]], "face_bodies": ["Cut"], "plane": plane, "tool": on_tool(at)})),
+            first.clone(),
+        ),
+        (Box::new(|at| json!({"type": "surface_fillet", "a": far, "b": on_tool(at), "radius": "1"})), first.clone()),
+        (Box::new(|at| json!({"type": "surface_chamfer", "a": far, "b": on_tool(at), "distance": "1"})), first),
+        (Box::new(|at| json!({"type": "surface_untrim", "face": on_tool(at), "outer": true})), vec![]),
+        (Box::new(|at| json!({"type": "thread", "face": at, "target_bodies": ["Tool"], "designation": "M8"})), vec![]),
+    ];
+    let moved = std::cell::Cell::new(false);
+    let read = |last: Value, before: &[&str], name: &str, by: By| {
         let mut doc = design(walls.to_vec());
+        for (wall, name) in [(1, "Cut"), (3, "Tool")] {
+            doc.features[wall].body_names = vec![name.into()];
+        }
         doc.add_feature(kind(last), None).unwrap();
-        let mut file = saved(&doc, By::Release);
-        file["features"][walls.len()]["face_names"] = json!([name]);
-        open(&file).features.last().unwrap().face_names[0].clone()
-    };
-    let trim = json!({"type": "surface_trim", "body": "Cut", "keep": [2.0, 0.0, 10.0], "plane": plane, "tool": tool});
-    let split = json!({"type": "split", "body": "Cut", "plane": plane, "tool": tool});
-    for cut in [trim, split] {
-        assert_eq!(picked(cut.clone(), "F4:face:0"), "F4:side:l1", "{cut}");
-        let other = picked(cut.clone(), "F2:face:0");
-        assert!(other.starts_with(LEGACY_MARK), "the cut sheet's own face, {cut}: {other}");
-        // A build that looked on the sheet that is cut marked it, and saved it so.
-        let again = |name: &str, tool: Value| {
-            let mut doc = design(walls.to_vec());
-            doc.add_feature(kind(cut.clone()), None).unwrap();
-            let mut file = saved(&doc, By::ThisBuild);
+        if moved.get() {
+            doc.body_offsets.insert("Tool".into(), [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [5.0, 0.0, 0.0, 1.0]]);
+        }
+        let mut file = saved(&doc, by);
+        if by == By::ThisBuild {
             file["kernel"] = json!({"route": {"*": "scx"}});
-            file["features"][walls.len()]["face_names"] = json!([name]);
-            file["features"][walls.len()]["tool"] = tool;
-            let opened = open(&file);
-            let told = opened.load_warnings.iter().any(|w| w.contains("was found again on Tool"));
-            (opened.features.last().unwrap().face_names[0].clone(), told)
+        }
+        let names: Vec<&str> = before.iter().copied().chain([name]).collect();
+        file["features"][walls.len()]["face_names"] = json!(names);
+        let opened = open(&file);
+        let told = opened.load_warnings.iter().any(|w| w.contains("was found again on Tool"));
+        let now = opened.features.last().unwrap().face_names.clone();
+        assert_eq!(now[..before.len()], *before, "the names before it");
+        (now[before.len()].clone(), told)
+    };
+    let mut wrong = Vec::new();
+    for (made, before) in &cases {
+        let at = [10.0, 0.0, 10.0];
+        let mut check = |what: &str, got: (String, bool), want: (&str, bool)| {
+            if (got.0.as_str(), got.1) != want {
+                wrong.push(format!("{}, {what}: {got:?}, not {want:?}", made(at)));
+            }
         };
-        assert_eq!(again("??F4:face:0", tool.clone()), ("F4:side:l1".into(), true), "{cut}");
-        // Not where the point is off the tool, on no face of its own, or the name is another feature's.
-        for (name, at) in [("??F4:face:0", [10.5, 0.0, 10.0]), ("??F2:face:0", [10.0, 0.0, 10.0])] {
-            let kept = again(name, json!({"body": "Tool", "point": at}));
-            assert_eq!(kept, (name.into(), false), "{at:?}, {cut}");
+        check("saved on solidcore", read(made(at), before, "F4:face:0", By::Release), ("F4:side:l1", false));
+        check("the cut sheet's own face", read(made(at), before, "F2:face:0", By::Release), ("??F2:face:0", false));
+        // A build that looked on the wrong sheet marked it, and saved it so.
+        check("marked", read(made(at), before, "??F4:face:0", By::ThisBuild), ("F4:side:l1", true));
+        // Not where the point is off the tool, or the name is another feature's.
+        check("marked, off the tool", read(made([10.5, 0.0, 10.0]), before, "??F4:face:0", By::ThisBuild), ("??F4:face:0", false));
+        check("marked, another's name", read(made(at), before, "??F2:face:0", By::ThisBuild), ("??F2:face:0", false));
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    // A tool moved 5 mm aside: a trim, an extension and a split of a body's faces keep the point where the tool is shown.
+    moved.set(true);
+    for (made, before) in [&cases[0], &cases[2], &cases[3]] {
+        for (at, held) in [(15.0, true), (10.0, false)] {
+            let ask = made([at, 0.0, 10.0]);
+            let now = read(ask.clone(), before, "F4:face:0", By::Release).0;
+            assert_eq!(now, if held { "F4:side:l1" } else { "??F4:face:0" }, "{ask}");
+            let again = read(ask.clone(), before, "??F4:face:0", By::ThisBuild);
+            assert_eq!(again, (now, held), "{ask}");
         }
     }
 }

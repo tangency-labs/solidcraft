@@ -1580,12 +1580,17 @@ fn rewrite(
             };
             let frame = |b: &ModelBody, p: Vec3| {
                 let to = match s.frame {
+                    // A trim's tool in a part that was moved is cut with where it is shown.
+                    Frame::Body if s.elsewhere => {
+                        let f = doc.features.get(index)?;
+                        crate::eval::slot_body_frame(doc, &state, &f.kind, f.component, b).ok()?
+                    }
                     Frame::Body => None,
-                    Frame::Component => doc.model_body_offset(b),
-                    Frame::World => Some(&world??.1),
+                    Frame::Component => doc.model_body_offset(b).copied(),
+                    Frame::World => Some(world??.1),
                 };
                 match to {
-                    Some(m) => crate::mat_inverse(m).map(|m| crate::apply_point(&m, p)),
+                    Some(m) => crate::mat_inverse(&m).map(|m| crate::apply_point(&m, p)),
                     None => Some(p),
                 }
             };
