@@ -571,6 +571,9 @@ pub struct Assembly<'t> {
     /// cylinder (#33823): a file read from STEP is, a record read back keeps its stored surface
     /// ([`Assembly::cones_as_stored`]).
     pub(crate) cone_simplification: bool,
+    /// Most control points the pcurve of an edge that winds round its face's axis takes before
+    /// the edge is split ([`Assembly::split_long_wound_edges`]).
+    whole_wound_points: usize,
 }
 
 impl<'t> Assembly<'t> {
@@ -612,6 +615,7 @@ impl<'t> Assembly<'t> {
             beside: None,
             ahead: ahead::Ahead::default(),
             cone_simplification: true,
+            whole_wound_points: WOUND_PCURVE_PART,
         }
     }
 
@@ -629,6 +633,15 @@ impl<'t> Assembly<'t> {
     /// plane is still read as that plane.
     pub fn cones_as_stored(mut self) -> Self {
         self.cone_simplification = false;
+        self
+    }
+
+    /// This assembly, splitting an edge that winds round its face's axis (a thread's helix) only
+    /// when its pcurve there takes more than `points` control points, or more than a spline holds:
+    /// for a reader whose edges have to come out one to one. A file reader splits past
+    /// [`WOUND_PCURVE_PART`].
+    pub fn wound_edges_whole_to(mut self, points: usize) -> Self {
+        self.whole_wound_points = points.min(MAX_SPLINE_POINTS);
         self
     }
 
@@ -3316,7 +3329,8 @@ impl<'t> Assembly<'t> {
 
     /// Split each spline edge of a face that winds round its axis (a thread's helix, round it
     /// dozens of times) whose pcurve there ([`wound::pcurve`]) would take more control points than
-    /// [`WOUND_PCURVE_PART`]: into the fewest parts of at most that many each, at ends of its pieces
+    /// this assembly keeps whole ([`Assembly::wound_edges_whole_to`]; [`WOUND_PCURVE_PART`] when
+    /// not told): into the fewest parts of at most `WOUND_PCURVE_PART` each, at ends of its pieces
     /// spread evenly along it, so each part's pcurve fits with room to spare. The parts share
     /// their new vertices with every face the edge bounds. Returns how many edges were split. A
     /// pcurve that cannot be made is left for the face's own pcurves to refuse.
@@ -3344,6 +3358,9 @@ impl<'t> Assembly<'t> {
                 }
                 let Ok(ends) = wound::piece_ends(&label, &edge.curve, edge.interval, edge.pcurve_tolerance) else { continue };
                 let pieces = ends.len().saturating_sub(1);
+                if wound::points_of(pieces) <= self.whole_wound_points {
+                    continue;
+                }
                 let half = WOUND_PCURVE_PART;
                 let parts = wound::points_of(pieces).saturating_add(half.saturating_sub(1)).checked_div(half).unwrap_or(0);
                 if parts < 2 {
