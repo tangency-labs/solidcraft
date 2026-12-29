@@ -306,12 +306,13 @@ fn icon_options_are_one_tab_stop_and_the_arrows_choose() {
             .map(|key| egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE })
             .into_iter()
             .collect();
-        // The frame of the key, and one more for the focus it moves.
+        // The frame of the key, and one more for the focus it moves. Both draw one chosen option.
         for events in [events, vec![]] {
-            frame(&ctx, events, |ui| {
+            let output = frame_output(&ctx, events, |ui| {
                 row(ui, "Side", |ui| icon_options(ui, &mut selected, &["One", "Two", "Three"], &["one", "two", "three"]));
                 after = Some(ui.button("After").id);
             });
+            assert_eq!(chosen_fills(&output), 1, "{key:?} draws one option as chosen");
         }
         (selected, ctx.memory(|memory| memory.focused()), after)
     };
@@ -326,6 +327,44 @@ fn icon_options_are_one_tab_stop_and_the_arrows_choose() {
     }
     let (chosen, focused, button) = press(Some(Key::Tab));
     assert_eq!((chosen, focused), (1, button), "the next Tab leaves the row");
+}
+
+/// How many options of an icon row a frame drew as chosen.
+fn chosen_fills(output: &egui::FullOutput) -> usize {
+    let chosen = solidcraft_theme::Tokens::get().selected_bg;
+    output.shapes.iter().filter(|clipped| matches!(&clipped.shape, egui::Shape::Rect(rect) if rect.fill == chosen)).count()
+}
+
+/// Arrows in frames that follow each other directly stay in the row, at its end too, and the
+/// row's handle stands on the new choice in the frame that makes it.
+#[test]
+fn icon_options_keep_the_focus_when_arrows_come_in_consecutive_frames() {
+    let ctx = context();
+    let mut selected = 1;
+    let mut below = None;
+    let mut step = |events| {
+        frame(&ctx, events, |ui| {
+            row(ui, "Side", |ui| icon_options(ui, &mut selected, &["One", "Two", "Three"], &["one", "two", "three"]));
+            // As wide as the row, so it is straight below the last option.
+            below = Some(ui.add_sized([ui.available_width(), 20.0], egui::Button::new("Below")).id);
+        });
+        assert_eq!(
+            registry::handle_at("dialog:Side"),
+            registry::handle_at(&format!("dialog:Side:{}", ["One", "Two", "Three"][selected])),
+            "the row's handle stands on the chosen option"
+        );
+        (selected, ctx.memory(|memory| memory.focused()), below)
+    };
+    step(vec![]);
+    step(key(egui::Key::Tab));
+    step(vec![]);
+    let (chosen, on_last, _) = step(key(egui::Key::ArrowDown));
+    assert_eq!(chosen, 2);
+    for _ in 0..2 {
+        let (chosen, focused, below) = step(key(egui::Key::ArrowDown));
+        assert_eq!((chosen, focused), (2, on_last), "the focus stays on the last option");
+        assert_ne!(focused, below);
+    }
 }
 
 /// Hovering an icon of a row that has help shows the help too, under the name.

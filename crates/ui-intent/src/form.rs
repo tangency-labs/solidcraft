@@ -139,7 +139,8 @@ impl<'a> Field<'a> {
         self
     }
     /// Show a choice's options as a row of icons, given in the order of the options, each named on
-    /// hover. Other controls have no options and ignore it.
+    /// hover. The row names its own targets, so [`validate`] refuses icons on a choice that names
+    /// some. Other controls have no options and ignore it.
     pub fn with_icons(mut self, option_icons: &'a [&'a str]) -> Self {
         if let Element::Choice { icons, .. } = &mut self.element {
             *icons = option_icons;
@@ -980,10 +981,13 @@ pub fn validate(fields: &[Field<'_>]) -> Result<(), String> {
             if !siblings.insert(field.id) {
                 return Err(format!("duplicate field ID {:?} under {:?}", field.id, path));
             }
-            if let Element::Choice { options, icons, .. } = &field.element
+            if let Element::Choice { options, icons, targets, .. } = &field.element
                 && !icons.is_empty()
             {
                 same_length(field.id, options.len(), icons.len(), "icons")?;
+                if targets.is_some_and(|targets| !targets.is_empty()) {
+                    return Err(format!("field {:?} names targets, which a row of icons does not publish", field.id));
+                }
             }
             match &field.element {
                 Element::Choice { options, targets: Some(targets), .. } if !targets.is_empty() => {

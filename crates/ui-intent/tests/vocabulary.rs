@@ -554,6 +554,10 @@ fn choice_labels_remain_bound_to_their_own_targets_and_icons() {
     for (icons, valid) in [(&[][..], true), (&["forward", "back"][..], true), (&["forward"][..], false), (&["a", "b", "c"][..], false)] {
         assert_eq!(validate(&[Field::choice("direction", "Direction", &mut selected, &names).with_icons(icons)]).is_ok(), valid);
     }
+    for (targets, valid) in [(&[][..], true), (&["one", "two"][..], false)] {
+        let field = Field::segments("direction", "Direction", &mut selected, &names, targets).with_icons(&["forward", "back"]);
+        assert_eq!(validate(&[field]).is_ok(), valid, "a row of icons publishes its own targets only");
+    }
     let field = Field::control(
         "direction",
         Control::Icons { leading: None, label: "Direction", selected: &mut selected, labels: &names, icons: &["forward"], off: None },
