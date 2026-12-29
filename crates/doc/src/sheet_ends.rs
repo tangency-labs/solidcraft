@@ -27,6 +27,12 @@ const SEAM: u8 = 5;
 /// Any other edge: one a later feature cut.
 pub(crate) const OTHER: u8 = u8::MAX;
 
+/// Whether `end` says what an edge is in the sweep. A wall none of whose edges has such a number
+/// (along a later piece of a path, trimmed or not) has them numbered by where they lie.
+pub(crate) fn in_sweep(end: u8) -> bool {
+    end != BY_PLACE && end != OTHER
+}
+
 /// How near the profile a point of an edge must lie to be on it (mm).
 const NEAR: f64 = 1e-5;
 

@@ -1887,6 +1887,19 @@ fn a_tapered_or_swept_sheets_edges_are_numbered_by_what_they_are_in_it() {
     // The corner cuts the first wall's seam at 26 (the circle's radius below the path).
     assert_eq!(numbers(&s, "F3:side:c1#1"), at(&[0.0, 13.0]), "the first piece of a path");
     assert_eq!(numbers(&s, "F3:side:c1#2"), at(&[26.0, 26.0]), "the second piece of a path");
+
+    // Trimmed, the second piece is still numbered by place: its new edge at x = 40 is the first.
+    let mut s = s;
+    run(&mut s, "surface.trim", json!({"body": "Sheet", "plane": {"origin": [40, 0, 0], "normal": [1, 0, 0]}, "keep": [55, 11, 30]}));
+    let state = s.model.state();
+    let sheet = state.body("Sheet").unwrap();
+    let mut along: Vec<(String, f64)> = solidcraft_doc::naming::edge_names(sheet)
+        .into_iter()
+        .zip(sheet.body.edge_faces_and_points())
+        .map(|(name, (_, p))| (name.rsplit_once('~').unwrap().1.to_string(), ((p[0].x + p[p.len() - 1].x) * 0.5).round()))
+        .collect();
+    along.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(along, at(&[40.0, 50.0, 60.0]), "the second piece of a path, trimmed");
 }
 
 /// #43236: a sheet of two lines run to a point, to the next body or to a slanted face has its start

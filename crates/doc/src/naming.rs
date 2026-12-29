@@ -180,7 +180,8 @@ pub struct NameCell {
 
 /// The [`NameCell::ends`] of a sheet made from one sheet of `before` alone (moved or trimmed),
 /// each edge what the edge it comes from was there; an edge that comes from none is numbered
-/// after those. `None` for a body with other faces than that sheet's (a solid thickened from it).
+/// after those, or by place on a wall numbered so. `None` for a body with other faces than that
+/// sheet's (a solid thickened from it).
 fn carried_ends(before: &ModelState, lineage: &Lineage) -> Option<Arc<Vec<u8>>> {
     use solidcraft_kernel::history::{EdgeOrigin, FaceOrigin};
     let [operand] = lineage.operands.as_slice() else { return None };
@@ -1452,7 +1453,8 @@ pub fn strip_edge_piece(n: &str) -> String {
 }
 
 /// Items sharing a name: number them along the longest axis of their spread.
-/// Those `rank` gives a lower number come first; those with the same are numbered so.
+/// Where `rank` says what some of them are in a sweep ([`crate::sheet_ends`]), those it gives a
+/// lower number come first; those with the same are numbered so.
 fn number_pieces_by(names: &mut [String], centre: impl Fn(usize) -> Vec3, rank: impl Fn(usize) -> u8, mark: char, skip_empty: bool) {
     use std::collections::hash_map::Entry;
     use std::fmt::Write as _;
@@ -1487,7 +1489,9 @@ fn number_pieces_by(names: &mut [String], centre: impl Fn(usize) -> Vec3, rank: 
     };
     for same in duplicates {
         let mut order = along_spread(same.iter().map(|&j| (j, centre(j))).collect());
-        order.sort_by_key(|&j| rank(j));
+        if order.iter().any(|&j| crate::sheet_ends::in_sweep(rank(j))) {
+            order.sort_by_key(|&j| rank(j));
+        }
         for (k, j) in order.into_iter().enumerate() {
             if let Some(slot) = names.get_mut(j) {
                 let _ = write!(slot, "{mark}{}", k + 1);
@@ -1501,7 +1505,7 @@ fn number_pieces(names: &mut [String], pts: &[Vec<Vec3>], mark: char) {
     number_ranked_pieces(names, pts, |_| 0, mark);
 }
 
-/// [`number_pieces`], those with a lower `rank` first.
+/// [`number_pieces`], those with a lower `rank` first where it says what some are in a sweep.
 fn number_ranked_pieces(names: &mut [String], pts: &[Vec<Vec3>], rank: impl Fn(usize) -> u8, mark: char) {
     number_pieces_by(
         names,
@@ -1587,8 +1591,8 @@ pub(crate) fn edges_numbered_along_any_axis(b: &ModelBody, name: &str) -> Vec<us
         .filter(|(_, (n, _))| n.rsplit_once('~').is_some_and(|(s, _)| s == stem))
         .map(|(i, (_, (_, ps)))| (i, ps.iter().fold(Vec3::ZERO, |a, p| a + *p) * (1.0 / ps.len().max(1) as f64)))
         .collect();
-    // The edges of a swept sheet's wall are numbered by what they are in the sweep, never by an axis.
-    if pieces.iter().any(|(i, _)| b.names.ends().and_then(|ends| ends.get(*i)).is_some_and(|end| *end != crate::sheet_ends::BY_PLACE)) {
+    // Edges numbered by what they are in a sweep are numbered along no axis.
+    if pieces.iter().any(|(i, _)| b.names.ends().and_then(|ends| ends.get(*i)).is_some_and(|end| crate::sheet_ends::in_sweep(*end))) {
         return out;
     }
     for axis in [Axis::X, Axis::Y, Axis::Z] {
