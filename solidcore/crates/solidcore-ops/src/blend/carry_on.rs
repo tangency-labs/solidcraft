@@ -510,7 +510,7 @@ pub fn same_but_over_feet<O: CarryOnOps>(
         };
         let feet = match ops.raised(c) {
             Ok(raised) if raised.feet.is_empty() => continue,
-            Ok(raised) => ops.extrude(&plane, &raised.feet, -size, size),
+            Ok(raised) => ops.extrude(&plane, &raised.feet, below(size), size),
             Err(_) => return false,
         };
         let Ok(feet) = feet else {
@@ -525,6 +525,14 @@ pub fn same_but_over_feet<O: CarryOnOps>(
         }
     }
     false
+}
+
+#[allow(
+    clippy::float_arithmetic,
+    reason = "how far an extrusion runs to the other side, not a geometric quantity (docs/layers.md)"
+)]
+fn below(reach: f64) -> f64 {
+    -reach
 }
 
 /// What became of a blend made with the holes in its faces closed ([`blend_over_holes`]).
