@@ -5360,6 +5360,94 @@ fn a_pick_inside_a_sub_assembly_names_the_occurrence_and_path_that_take_it() {
     assert_eq!(s.doc.assembly.joints.len(), 1);
 }
 
+/// When a mating part with a smaller occurrence id touches a nested hole's rim (or lies closer to
+/// its bore center in air than the bore wall), global `placement_at` picks the mating part rather
+/// than the nested part inside `Sub`. `nested_pick_hint` must fall back to placements strictly
+/// inside `Sub` so `joint.as_built` still names the nested `occurrence` and `path` without mutating
+/// the document.
+#[test]
+fn as_built_nested_pick_hint_ignores_closer_mating_part_outside_subassembly() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Mate", "parent": "root"}));
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 10, "corner": [0, 0, 10], "body_name": "MateBody"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "component.create", json!({"name": "Sub", "parent": "root"}));
+    run(&mut s, "component.create", json!({"name": "Part", "parent": "Sub"}));
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 10, "corner": [0, 0, 0], "body_name": "Plate"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 4.2, "height": 14, "base": [10, 10, -2], "operation": "cut", "targets": ["Plate"]}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let (mate, sub, part) = (occ(&s, "Mate"), occ(&s, "Sub"), occ(&s, "Part"));
+    assert!(mate < sub && sub < part, "expected mate ({mate}) < sub ({sub}) < part ({part})");
+    run(&mut s, "occurrence.ground", json!({"occurrence": mate, "grounded": true}));
+    let before = s.doc.clone();
+    // Both the rim point (distance tie broken by mate < [sub, part]) and the bore center in air
+    // (mate's face at z = 10 is closer than the bore wall 4.2 mm away) resolve to `mate` globally.
+    for pick in [[14.2, 10.0, 10.0], [10.0, 10.0, 10.0]] {
+        let error = s
+            .execute("joint.as_built", &json!({"type": "rigid", "a": mate, "b": sub, "at": {"occurrence": sub, "circle": pick}}))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(&format!("is on occurrence {part} (")), "pick {pick:?}: {error}");
+        assert!(error.contains(&format!("inside occurrence {sub}")), "pick {pick:?}: {error}");
+        assert!(error.contains(&format!("pass `occurrence: {part}, path: [{sub}, {part}]`")), "pick {pick:?}: {error}");
+        assert_eq!(s.doc, before);
+    }
+    let r = run(
+        &mut s,
+        "joint.as_built",
+        json!({"type": "rigid", "a": mate, "b": sub, "at": {"occurrence": part, "path": [sub, part], "circle": [14.2, 10, 10]}}),
+    );
+    assert_eq!(r["errors"], json!([]), "{r}");
+    assert_eq!(s.doc.assembly.joints.len(), 1);
+}
+
+/// Multi-level nesting reports the full path strictly inside the requested occurrence, while
+/// existing behavior is preserved when the cylindrical face belongs to `given` itself or when no
+/// cylindrical face exists inside `given`.
+#[test]
+fn as_built_nested_pick_hint_handles_multi_level_and_preserves_direct_and_missing_cases() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Mate", "parent": "root"}));
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 10, "corner": [0, 0, 10], "body_name": "MateBody"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "component.create", json!({"name": "Outer", "parent": "root"}));
+    run(&mut s, "component.create", json!({"name": "Mid", "parent": "Outer"}));
+    run(&mut s, "component.create", json!({"name": "Leaf", "parent": "Mid"}));
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 10, "corner": [0, 0, 0], "body_name": "Plate"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 4.2, "height": 14, "base": [10, 10, -2], "operation": "cut", "targets": ["Plate"]}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "component.create", json!({"name": "PlainSub", "parent": "root"}));
+    run(&mut s, "component.create", json!({"name": "PlainChild", "parent": "PlainSub"}));
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 10, "corner": [100, 0, 0], "body_name": "PlainBox"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "component.create", json!({"name": "OwnCyl", "parent": "root", "grounded": false}));
+    run(&mut s, "solid.cylinder", json!({"radius": 4, "height": 10, "base": [200, 0, 0], "axis": [0, 0, 1], "body_name": "OwnRod"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let (mate, outer, mid, leaf) = (occ(&s, "Mate"), occ(&s, "Outer"), occ(&s, "Mid"), occ(&s, "Leaf"));
+    let (plain_sub, own_cyl) = (occ(&s, "PlainSub"), occ(&s, "OwnCyl"));
+    assert!(mate < outer && outer < mid && mid < leaf);
+    run(&mut s, "occurrence.ground", json!({"occurrence": mate, "grounded": true}));
+    let before = s.doc.clone();
+    let error = s
+        .execute("joint.as_built", &json!({"type": "rigid", "a": mate, "b": outer, "at": {"occurrence": outer, "circle": [14.2, 10, 10]}}))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains(&format!("pass `occurrence: {leaf}, path: [{outer}, {mid}, {leaf}]`")), "{error}");
+    assert_eq!(s.doc, before);
+    // No cylindrical face exists inside `PlainSub` (nor on `PlainSub` itself).
+    let missing = s
+        .execute("joint.as_built", &json!({"type": "rigid", "a": mate, "b": plain_sub, "at": {"occurrence": plain_sub, "circle": [110, 10, 10]}}))
+        .unwrap_err()
+        .to_string();
+    assert!(missing.contains("no cylindrical face there"), "{missing}");
+    assert!(!missing.contains("pass `occurrence:"), "{missing}");
+    assert_eq!(s.doc, before);
+    // A cylindrical face truly on `given` itself keeps working directly.
+    let r = run(&mut s, "joint.as_built", json!({"type": "rigid", "a": mate, "b": own_cyl, "at": {"occurrence": own_cyl, "circle": [204, 0, 10]}}));
+    assert_eq!(r["errors"], json!([]), "{r}");
+    assert_eq!(s.doc.assembly.joints.len(), 1);
+}
+
 /// A sub-assembly placed twice: Board (holding Header, a 10 mm cube from the origin, turned 90
 /// degrees about Z and moved 20 mm along Y in Board, so its top's centre is at (-5, 25, 10)) at
 /// the origin and again at +100 mm X, both grounded, and a free 2 mm Probe cube from the origin.

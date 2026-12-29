@@ -61,7 +61,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("surface_patch")
         .contract(&PATCH_CONTRACT)
         .output(output_schema_for::<PatchResult>)
-        .params(concat!("sketch?: id|name and profiles? (planar patches of sketch regions) or profiles_3d: [indices] (the sketch's planar 3D-sketch loops, each patched in its own plane, as listed by sketch.inspect) | edges: [[x,y,z]] (points on a closed loop of a body's edges: one face on them, planar when the loop is, else a smooth B-spline surface) and body?; continuity?: g0|g1|g2|g3|g4 (edges only, default g0: how the patch meets the faces beside the loop — g1 their tangent planes, g2 also their curvature across the edges, g3 also its rate of change, g4 the change of that rate) or [{edge: [x,y,z], g: g0|g1|g2|g3|g4}] (those edges so, the rest g0) or {all, edges}; points?: [[x,y,z]] (edges only, up to 64: points the patch passes through); crown?: number −0.9…3 (default 0: only a fitted patch, whose middle becomes fuller by this many times the loop's size — the bump vanishes on the loop, so the face still meets the picked edges and the continuity across them; a loop that is planar and g0 is the exact plane whatever the crown; with points, crown needs a g1 or higher edge)", feature_common_doc!())),
+        .params(concat!("sketch?: id|name and profiles? (planar patches of sketch regions) or profiles_3d: [indices] (the sketch's closed 3D-sketch loops as listed by sketch.inspect: a planar one patched in its own plane, one that lies in no plane with one smooth B-spline face on its curves, after the planar ones; the patch keeps that loop by its curves, however the list is numbered later) | edges: [[x,y,z]] (points on a closed loop of a body's edges: one face on them, planar when the loop is, else a smooth B-spline surface) and body?; continuity?: g0|g1|g2|g3|g4 (edges only, default g0: how the patch meets the faces beside the loop — g1 their tangent planes, g2 also their curvature across the edges, g3 also its rate of change, g4 the change of that rate) or [{edge: [x,y,z], g: g0|g1|g2|g3|g4}] (those edges so, the rest g0) or {all, edges}; points?: [[x,y,z]] (edges only, up to 64: points the patch passes through); crown?: number −0.9…3 (default 0: only a fitted patch, whose middle becomes fuller by this many times the loop's size — the bump vanishes on the loop, so the face still meets the picked edges and the continuity across them; a loop that is planar and g0 is the exact plane whatever the crown; with points, crown needs a g1 or higher edge)", feature_common_doc!())),
     CommandSpec::new("surface.stitch", "Stitch", crate::checked!("surface.stitch", stitch)).begins_edit()
         .at("SURFACE", "EDIT")
         .icon("surface_stitch")
@@ -203,6 +203,7 @@ fn patch(s: &mut Session, p: &Value) -> Result<Value> {
             profiles: ProfileSel::All,
             profiles_3d: Vec::new(),
             loops_3d: Vec::new(),
+            spatial_loops: Vec::new(),
             body: body.map(BodyName),
             edges: edges.into_iter().map(Position).collect(),
             crown,
@@ -222,12 +223,14 @@ fn patch(s: &mut Session, p: &Value) -> Result<Value> {
         } else {
             super::feature_sketch_profiles(s, p, sketch, cmd)?
         };
+        let (profiles_3d, spatial_loops) = patch_loops(s, sketch, profiles_3d);
         let kind = FeatureKind::Patch {
             sketch: Some(SketchId(sketch)),
             profiles,
             profiles_3d,
             // Named by `add_feature`, as the profiles are.
             loops_3d: Vec::new(),
+            spatial_loops,
             body: None,
             edges: Vec::new(),
             crown,
@@ -251,7 +254,37 @@ fn edge_points(v: Option<&Value>, cmd: &str, message: &str) -> Result<Vec<cad_va
     list.iter().map(vec3).collect::<Option<Vec<_>>>().ok_or_else(|| bad(cmd, message))
 }
 
-/// Indices of the sketch's planar 3D loops (#741): `profiles_3d: [0, 2]`, as listed by
+/// The loops picked by `indices` as `sketch.inspect` lists them under `profiles_3d`, as a Patch
+/// saves them: a planar loop by its index (`add_feature` adds its curves, #36913), and one that
+/// lies in no plane by its curves' ids alone, since those are listed after the planar ones and move
+/// as planar loops are drawn (#34059). A Patch that is edited keeps by its curves a loop it had by
+/// its curves, though the loop has come to lie in a plane since: it stays that patch, in its place
+/// among the others, when the loop is bent out of the plane again. An index past both lists stays
+/// an index, which the patch refuses.
+fn patch_loops(s: &Session, sketch: u64, indices: Vec<usize>) -> (Vec<usize>, Vec<Vec<String>>) {
+    let st = s.model.state();
+    let Some(ss) = st.sketch(sketch) else { return (indices, Vec::new()) };
+    let had: &[Vec<String>] = match s.redefining.and_then(|id| s.doc.feature(id)).map(|f| &f.kind) {
+        Some(FeatureKind::Patch { sketch: Some(of), spatial_loops, .. }) if of.0 == sketch => spatial_loops,
+        _ => &[],
+    };
+    if had.is_empty() && indices.iter().all(|&i| i < ss.profiles_3d.len()) {
+        return (indices, Vec::new());
+    }
+    let loops = ss.closed_3d_loops();
+    let mut by_index = Vec::new();
+    let mut by_curves = Vec::new();
+    for i in indices {
+        match loops.get(i) {
+            Some(l @ solidcraft_sketch::ClosedLoop3D::Spatial(_)) => by_curves.push(l.outline_ids()),
+            Some(l) if l.whole() && had.contains(&l.outline_ids()) => by_curves.push(l.outline_ids()),
+            _ => by_index.push(i),
+        }
+    }
+    (by_index, by_curves)
+}
+
+/// Indices of the sketch's closed 3D loops (#741, #34059): `profiles_3d: [0, 2]`, as listed by
 /// `sketch.inspect`; 1…128 of them, none when the field is absent.
 pub(super) fn profiles_3d_param(p: &Value, cmd: &str) -> Result<Vec<usize>> {
     let Some(v) = p.get("profiles_3d") else { return Ok(Vec::new()) };
@@ -2398,6 +2431,32 @@ mod tests {
         is(&opened, saved, "kept as saved");
         run(&mut opened, "edit.undo", json!({}));
         is(&opened, right, "rebuilt");
+    }
+
+    /// #38955: `extend-strip-short-of-its-wall-0.70.0.sc`, a channel of two lips (2650) whose first lip
+    /// was extended at 0° up to a wall over the line from (12, 0) to (28, 20), saved by 0.70.0 with the
+    /// strip cut off square 0.2 body sizes out: 0.2 √(60² + 20² + 20²) = 13.27, where a corner of it
+    /// lies on the second lip. It opens as it was saved, says that it came out differently, and Undo
+    /// shows it rebuilt: the strip up to the wall, 2 wide at one side and 18 at the other, 200 in all.
+    /// The strip as saved is less the triangle past x = 10 + 13.27, whose sides are as 16 to 20.
+    #[test]
+    fn an_extend_saved_by_0_70_0_short_of_its_wall_says_it_came_out_differently() {
+        let right = 2650.0 + 200.0;
+        let past = 18.0 - 0.2 * 4400f64.sqrt();
+        let saved = right - past * past * (20.0 / 16.0) / 2.0;
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/extend-strip-short-of-its-wall-0.70.0.sc");
+        let is = |s: &Session, want: f64, when: &str| {
+            let got = area(s, "Channel");
+            assert!((got - want).abs() < 1e-6 * want, "{when}: {got}, not {want}");
+        };
+        let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut s, "doc.open", json!({"path": path}));
+        is(&s, saved, "shown as it was saved at first");
+        let said = s.settle_recheck(true).join(" ");
+        assert!(said.contains("Channel came out differently") && said.contains("Undo shows the rebuilt one"), "{said}");
+        is(&s, saved, "kept as saved");
+        run(&mut s, "edit.undo", json!({}));
+        is(&s, right, "rebuilt");
     }
 
     /// A radius 10, 20 high tube, `Tube`, and what the point `at` on its top rim makes of it, `Made`.
@@ -13114,13 +13173,13 @@ mod tests {
             assert_eq!(s.world_state().unwrap().body("Half").unwrap().body.face_count(), 1, "{ask}");
             run(&mut s, "edit.undo", json!({}));
         }
-        // The same edge picked twice: the first pick moves it, so the second finds no edge there
-        // and the request is refused, the design as it was.
-        let before = s.doc.features.len();
+        // The same edge picked twice counts once: the sheet, 15 high, is extended by 5 to a half
+        // cylinder 20 high, π · 10 · 20, not by 10.
         let twice = json!({"body": "Half", "edges": [top, top], "distance": 5});
-        let e = s.execute("surface.extend", &twice).unwrap_err().to_string();
-        assert!(e.contains("no edge at"), "{e}");
-        assert_eq!(s.doc.features.len(), before);
+        run(&mut s, "surface.extend", twice.clone());
+        let (a, once) = (area(&s, "Half"), 200.0 * std::f64::consts::PI);
+        assert!((a - once).abs() < once * 1e-6, "{twice}: {a} vs {once}");
+        assert_eq!(s.world_state().unwrap().body("Half").unwrap().body.face_count(), 1, "{twice}");
     }
 
     /// The issue's slanted sheet (the half cylinder r 10 cut by the plane through (0, 0, 15) with
@@ -17428,6 +17487,81 @@ mod tests {
         assert!((area(&s, "U") - 200.0).abs() < 1e-9, "{}", area(&s, "U"));
     }
 
+    /// #37148: a 100 × 100 sheet cut by a triangle of |35 · 20 - 0 · 50| / 2 = 350 keeps the other
+    /// 9650 wherever outside it the point to keep is, past its sharp corners too, whichever corner
+    /// the triangle is drawn from; a point inside keeps the 350. Swept aslant it cuts the same: the
+    /// sketch lies on the sheet.
+    #[test]
+    fn trim_keeps_the_side_of_a_point_past_a_sharp_corner() {
+        let mut s = Session::default();
+        sheet(&mut s, "XY", "Sheet", [0.0, 0.0], [100.0, 100.0]);
+        for (name, points) in
+            [("A", json!([[25, 40], [60, 40], [75, 60]])), ("B", json!([[60, 40], [75, 60], [25, 40]])), ("C", json!([[75, 60], [60, 40], [25, 40]]))]
+        {
+            run(&mut s, "sketch.create", json!({"plane": "XY", "name": name}));
+            run(&mut s, "sketch.line", json!({"points": points, "closed": true}));
+            run(&mut s, "sketch.finish", json!({}));
+            for direction in [json!("normal"), json!([1, 0, 1])] {
+                for (keep, want) in [([95, 95, 0], 9650.0), ([95, 5, 0], 9650.0), ([5, 95, 0], 9650.0), ([80, 62, 0], 9650.0), ([60, 47, 0], 350.0)] {
+                    run(&mut s, "surface.trim", json!({"body": "Sheet", "curves": {"sketch": name, "direction": direction}, "keep": keep}));
+                    let kept = area(&s, "Sheet");
+                    assert!((kept - want).abs() < 1e-6, "{name} along {direction}, {keep:?}: {kept}");
+                    run(&mut s, "edit.undo", json!({}));
+                }
+            }
+        }
+    }
+
+    /// The same at the tip of an open V (#37814, #37874), whichever end it is drawn from. A V with its
+    /// tip at height 24 in a 40 × 40 sheet is 6 wide at the top, 16 above: 48 of the 1600. One across
+    /// the foot of a quarter wall of radius 50, 38 high, has its tip at (26, 2) and meets the foot at
+    /// y = 27 and y = 30. A strip dy wide at y is 50 dy / sqrt(2500 - y²) long on the wall, so of
+    /// 950 π the V takes the integral of 15 - y/2 over 26 to 30 less that of 54 - 2y over 26 to 27.
+    #[test]
+    fn trim_keeps_the_side_of_a_point_past_the_tip_of_an_open_v() {
+        let mut s = Session::default();
+        let cases = [
+            ("Flat", json!({"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]})),
+            ("Round", json!({"origin": [50, 0, 0], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]})),
+        ];
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "F"}));
+        run(&mut s, "sketch.line", json!({"points": [[-20, 0], [20, 0]], "ids": ["foot"]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.extrude", json!({"sketch": "F", "curves": ["foot"], "distance": 40, "body_name": "Flat"}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "G"}));
+        let r = 1250f64.sqrt();
+        run(&mut s, "sketch.arc.center_point", json!({"center": [0, 0], "start": [r, -r], "sweep": 90, "id": "rim"}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.extrude", json!({"sketch": "G", "curves": ["rim"], "distance": 38, "body_name": "Round"}));
+        // The integrals of 50 / sqrt(2500 - y²) and of y times it.
+        let long = |y: f64| 50.0 * cad_geom::det::asin(y / 50.0);
+        let moment = |y: f64| -50.0 * (2500.0 - y * y).sqrt();
+        let notch = 15.0 * (long(30.0) - long(26.0)) - (moment(30.0) - moment(26.0)) / 2.0 - 54.0 * (long(27.0) - long(26.0))
+            + 2.0 * (moment(27.0) - moment(26.0));
+        let cuts = [
+            (
+                [[-3.9375, 45.0], [0.0, 24.0], [3.9375, 45.0]],
+                vec![[-15.0, 0.0, 30.0], [0.0, 0.0, 15.0], [2.0, 0.0, 15.0], [-2.0, 0.0, 15.0], [19.0, 0.0, 15.0], [5.0, 0.0, 5.0]],
+                1552.0,
+            ),
+            ([[40.0, -5.0], [26.0, 2.0], [29.5, -5.0]], vec![[50.0, 0.0, 19.0]], 950.0 * std::f64::consts::PI - notch),
+        ];
+        for ((body, plane), (v, keeps, want)) in cases.iter().zip(cuts) {
+            for (end, points) in [("a", v), ("b", [v[2], v[1], v[0]])] {
+                let name = format!("{body}{end}");
+                run(&mut s, "sketch.create", json!({"plane": plane, "name": name}));
+                run(&mut s, "sketch.line", json!({"points": points}));
+                run(&mut s, "sketch.finish", json!({}));
+                for keep in &keeps {
+                    run(&mut s, "surface.trim", json!({"body": body, "curves": {"sketch": name}, "keep": [keep]}));
+                    let kept = area(&s, body);
+                    assert!((kept - want).abs() < 1e-6, "{name}, {keep:?}: {kept}, not {want}");
+                    run(&mut s, "edit.undo", json!({}));
+                }
+            }
+        }
+    }
+
     /// The `Strip` of [`trim_keeps_a_round_corner_the_cut_does_not_part`]: its faces and area.
     /// Each strip reaches the plane z = 4 after 8 mm (it climbs 1 mm in 2, running 4√3 out), so
     /// two strips of `side` by 8 make 16·`side`. The corner between them is a quarter of a cone
@@ -19301,7 +19435,7 @@ mod tests {
     /// thickness is saved as before.
     #[test]
     fn a_saved_model_says_that_its_thickness_varies() {
-        let whole = "solidcraft-model-cache/10";
+        let whole = "solidcraft-model-cache/12";
         for (thickness, format) in [(along_x(0.0, 1.0, 20.0, 3.0), format!("{whole}+own-distances")), (json!(2), whole.to_string())] {
             let mut s = Session::default();
             square_sheet_20(&mut s);
@@ -21654,3 +21788,7 @@ mod tests {
         assert!((got - want).abs() < 1e-2, "got={got}, want={want}");
     }
 }
+
+#[cfg(test)]
+#[path = "surface_edge_pick_tests.rs"]
+mod edge_pick_tests;
