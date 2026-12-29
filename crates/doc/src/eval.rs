@@ -7390,6 +7390,7 @@ fn same_import_but_text(a: &Feature, b: &Feature) -> bool {
         started_component,
         edge_refs,
         edge_names,
+        edge_selection: _, // Of a fillet or chamfer only.
         face_names,
         plain_face_names,
         piece_face_names,
@@ -7513,7 +7514,10 @@ fn feature_json(f: &Feature, steps: &ImportDigests) -> String {
     // holds, and the mark goes only where it changes nothing (`Document::with_sheet_bodies`).
     let definition;
     // The grids its copies had count only where they number a copy otherwise (`kept_apart`).
+    // Whether the edges follow a named selection counts, its name does not: renaming the
+    // selection rebuilds nothing.
     let f = if f.requested_body_names.is_empty()
+        && f.edge_selection.as_ref().is_none_or(String::is_empty)
         && f.requested_kept_names.is_empty()
         && f.copy_places.is_empty()
         && !f.sheet_by_order
@@ -7528,6 +7532,9 @@ fn feature_json(f: &Feature, steps: &ImportDigests) -> String {
             feature.copy_places.clear();
             feature.sheet_by_order = false;
             feature.inactive_pattern_pieces = None;
+            if let Some(name) = &mut feature.edge_selection {
+                name.clear();
+            }
             feature
         };
         &definition
@@ -39520,6 +39527,9 @@ pub use shaft_spline::{shaft_radius_at, spline_start_at};
 #[path = "eval_edge_picks.rs"]
 mod edge_picks;
 pub use edge_picks::{extend_picks_now, picks_to_keep};
+#[path = "eval_linked_edges.rs"]
+mod linked_edges;
+pub use linked_edges::{edges_still_there, later_edge_maker};
 #[path = "eval_surface.rs"]
 mod surface;
 pub use surface::boundary_notice;
@@ -42709,6 +42719,23 @@ fn eval_feature_kind(
         std::borrow::Cow::Borrowed(f)
     };
     let f = resolved_feature.as_ref();
+    // A fillet or chamfer that follows a named selection goes on without the edges that are gone.
+    let without_lost;
+    let f = match linked_edges::without_lost_edges(doc, st, f)? {
+        Some((kept, lost)) => {
+            append_warning(warning, lost);
+            if let FeatureKind::Fillet { edges, .. } | FeatureKind::Chamfer { edges, .. } = &kept.kind
+                && edges.is_empty()
+                && !matches!(&kept.kind, FeatureKind::Fillet { faces, .. } if !faces.is_empty())
+            {
+                st.blend_edges.insert(f.id, Vec::new());
+                return Ok(());
+            }
+            without_lost = kept;
+            &without_lost
+        }
+        None => f,
+    };
     // Its tools meet bodies in other placements where those are shown (#3383).
     let _frames = ToolFrames::install(doc, f, st);
     refuse_ambiguous_targets(doc, st, f, &f.participants)?;
@@ -44775,7 +44802,7 @@ fn eval_feature_kind(
                 notes.extend(other_radii_note(saved, &rounds));
             }
             if !notes.is_empty() {
-                *warning = Some(notes.join("; "));
+                append_warning(warning, notes.join("; "));
             }
             if each_r.is_some() {
                 // The blended edges in pick order, each with its own radius: pattern and mirror

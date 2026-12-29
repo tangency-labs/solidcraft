@@ -2946,6 +2946,7 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
             return Err(bad(cmd, format!("an edit does not change a feature's `{field}`: {command} does")));
         }
     }
+    super::linked_edges::refuse_link_in_edit(set, f.edge_selection.as_deref(), cmd)?;
     let idx = s.doc.feature_index(id).ok_or_else(|| bad(cmd, "feature"))?;
     // In a run of edits a batch evaluates once (`Session::set_defer_edit_refreshes`), an edit whose
     // picks are read from the model evaluates the edits before it first (`flush_deferred_edits`);
@@ -3304,6 +3305,11 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
         }
         nf.edge_refs = refs;
         nf.edge_names = names;
+        nf.edge_selection = None;
+    } else if f.edge_selection.is_some() && nf.edge_selection.is_none() {
+        s.flush_deferred_edits();
+        nf.edge_selection.clone_from(&f.edge_selection);
+        nf = super::linked_edges::unlinked(super::linked_edges::with_every_feature(s).as_ref().unwrap_or(s), &nf);
     }
     // New edges for a path along a body's edges (or edges re-sent at the same coordinates): the names
     // of the edges there now, so the path follows them when an earlier feature moves them (#35212).
@@ -7514,6 +7520,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         }
         slot.edge_refs = new.edge_refs;
         slot.edge_names = new.edge_names;
+        slot.edge_selection = new.edge_selection;
         slot.face_names = new.face_names;
         slot.sheet_walls = new.sheet_walls;
         slot.plain_face_names = new.plain_face_names;

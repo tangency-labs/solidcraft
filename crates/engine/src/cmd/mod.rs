@@ -293,6 +293,7 @@ pub use joints::kept_by_expressions;
 pub use joints::posed_joints;
 pub use joints::reach_from;
 pub use joints::reach_preview;
+pub(crate) use linked_edges::selection_of;
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub use motion::drives_solved;
@@ -373,6 +374,7 @@ pub mod kept_body;
 mod libraries;
 mod library_copy;
 mod limit_warnings;
+mod linked_edges;
 mod machinability;
 mod markups;
 pub use markups::marked_body;

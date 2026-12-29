@@ -8,8 +8,8 @@ use serde_json::{Value, json};
 use super::CommandSpec;
 use crate::params::{bad, vec3};
 use crate::schema::named_selection::{
-    SelectionApplied, SelectionApplyParams, SelectionDeleteParams, SelectionDeleted, SelectionListParams, SelectionListResult, SelectionRenameParams,
-    SelectionRenamed, SelectionSaveParams, SelectionSaved, SelectionUpdateParams,
+    SelectionApplied, SelectionApplyParams, SelectionDeleteParams, SelectionDeleted, SelectionEntry, SelectionListParams, SelectionListResult,
+    SelectionRenameParams, SelectionRenamed, SelectionSaveParams, SelectionSaved, SelectionUpdateParams, SelectionUpdated,
 };
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{Result, Sel, Session};
@@ -34,7 +34,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("select")
         .contract(&SAVE_CONTRACT)
         .output(output_schema_for::<SelectionSaved>)
-        .params("name?; items?: [as select.set takes them] (default: the current selection) → {selection, count}"),
+        .params("name?; items?: [as select.set takes them] (default: the current selection) → {selection, count}. solid.fillet and solid.chamfer take a selection of edges as `edges`: {\"selection\": name}"),
     CommandSpec::new("named_selection.apply", "Select Named Selection", crate::checked!("named_selection.apply", apply))
         .icon("select")
         .noundo()
@@ -44,8 +44,10 @@ pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new("named_selection.update", "Update Named Selection", crate::checked!("named_selection.update", update))
         .icon("select")
         .contract(&UPDATE_CONTRACT)
-        .output(output_schema_for::<SelectionSaved>)
-        .params("selection: name; items?: [as select.set takes them] (default: the current selection)"),
+        .output(output_schema_for::<SelectionUpdated>)
+        .params(
+            "selection: name; items?: [as select.set takes them] (default: the current selection); add?: bool (default false: they replace the items; true: they join them) → {selection, count, rebuilt?, warnings?, failing?}: the fillets and chamfers that take their edges from it are rebuilt with it, in the same undo step",
+        ),
     CommandSpec::new("named_selection.rename", "Rename Named Selection", crate::checked!("named_selection.rename", rename))
         .icon("rename")
         .contract(&RENAME_CONTRACT)
@@ -55,7 +57,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("delete")
         .contract(&DELETE_CONTRACT)
         .output(output_schema_for::<SelectionDeleted>)
-        .params("selection: name (its items stay in the design)"),
+        .params("selection: name (its items stay in the design) → {deleted, unlinked?: the fillets and chamfers that took their edges from it, which keep them as normal picks}"),
     CommandSpec::new("named_selection.list", "List Named Selections", crate::checked!("named_selection.list", list))
         .icon("list")
         .noundo()
@@ -64,7 +66,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<SelectionListResult>)
         .doc_only()
         .params(
-            "no parameters → selections: [{name, items: [as select.set takes them], generated?}], the design's named selections in the order they were made. Read-only",
+            "no parameters → selections: [{name, items: [as select.set takes them], generated?, used_by?: [{feature, name}]}], the design's named selections in the order they were made. Read-only",
         ),
 ];
 
@@ -278,6 +280,22 @@ impl Session {
             .iter()
             .filter(|group| !group.items.is_empty() && group.items.iter().all(|item| item.get("type").and_then(Value::as_str) == Some("face")))
     }
+
+    /// Selections of edges only, which a fillet or chamfer can take its edges from.
+    pub fn named_edge_selections(&self) -> impl Iterator<Item = &solidcraft_doc::NamedSelection> {
+        self.doc
+            .named_selections
+            .iter()
+            .filter(|group| !group.items.is_empty() && group.items.iter().all(|item| item.get("type").and_then(Value::as_str) == Some("edge")))
+    }
+
+    /// The edges of the named selection `name` that are in the model now, as picks, without
+    /// changing the live selection.
+    pub fn named_selection_edges(&self, name: &str) -> Vec<Sel> {
+        let (Some(held), Ok(state)) = (self.doc.named_selections.iter().find(|x| x.name == name), self.world_state()) else { return Vec::new() };
+        let edges = held.items.iter().filter_map(|item| super::edit::selection_item(self, found(&state, item.clone())?).ok());
+        edges.filter(|sel| matches!(sel, Sel::Edge { .. })).collect()
+    }
 }
 
 /// Resolve the same references as Apply, without changing the live selection. Read the
@@ -410,11 +428,34 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
     reply(cmd, SelectionApplied { selection: name.to_string(), selected: s.selection.len(), skipped, param_warnings: Vec::new() })
 }
 
+/// Name selection `i` `name`, for the features that take their edges from it too.
+fn set_name(s: &mut Session, i: usize, name: &str) {
+    let doc = s.doc_mut();
+    let Some(x) = doc.named_selections.get_mut(i) else { return };
+    let old = std::mem::replace(&mut x.name, name.to_string());
+    for f in doc.features.iter_mut().filter(|f| f.edge_selection.as_ref() == Some(&old)) {
+        f.edge_selection = Some(name.to_string());
+    }
+}
+
 fn update(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "named_selection.update";
     let name = p.get("selection").and_then(Value::as_str).ok_or_else(|| bad(cmd, "`selection` must be a name"))?.to_string();
     let i = index_of(s, &name, cmd)?;
-    let items = items_of(s, p, cmd)?;
+    let mut items = items_of(s, p, cmd)?;
+    if p.get("add").and_then(Value::as_bool) == Some(true) {
+        // Those it has stay as they were picked: an edge its chamfer has cut away is on no body now.
+        let held = s.doc.named_selections.get(i).map(|x| x.items.clone()).unwrap_or_default();
+        let same = |a: &Value, b: &Value| {
+            let named = |it: &Value| Some((it.get("type")?.clone(), it.get("body")?.clone(), it.get("name")?.clone()));
+            named(a).map_or_else(|| selected_as(s, a) == selected_as(s, b), |a| named(b) == Some(a))
+        };
+        items.retain(|it| !held.iter().any(|old| old.get("gone").is_none() && same(old, it)));
+        items.splice(0..0, held);
+        if items.len() > MAX_ITEMS {
+            return Err(bad(cmd, format!("a named selection holds at most {MAX_ITEMS} items")));
+        }
+    }
     let count = items.len();
     // A name SolidCraft made says what the selection holds, so it follows the update (keeping
     // its number) unless another selection already has the new name. A name the user typed
@@ -424,12 +465,18 @@ fn update(s: &mut Session, p: &Value) -> Result<Value> {
         .filter(|_| generated)
         .map(|k| default_name(k, &summary(s, &items)))
         .filter(|n| !s.doc.named_selections.iter().enumerate().any(|(j, x)| j != i && x.name == *n));
-    let name = renamed.unwrap_or(name);
     if let Some(x) = s.doc_mut().named_selections.get_mut(i) {
         x.items = items;
-        x.name = name.clone();
     }
-    reply(cmd, SelectionSaved { selection: name, count, param_warnings: Vec::new() })
+    let name = match renamed {
+        Some(new) => {
+            set_name(s, i, &new);
+            new
+        }
+        None => name,
+    };
+    let super::linked_edges::Followed { rebuilt, warnings, failing } = super::linked_edges::follow(s, &name, cmd)?;
+    reply(cmd, SelectionUpdated { selection: name, count, rebuilt, warnings, failing, param_warnings: Vec::new() })
 }
 
 fn rename(s: &mut Session, p: &Value) -> Result<Value> {
@@ -446,8 +493,8 @@ fn rename(s: &mut Session, p: &Value) -> Result<Value> {
     if s.doc.named_selections.iter().enumerate().any(|(j, x)| j != i && x.name == name) {
         return Err(bad(cmd, format!("another named selection is called `{name}`")));
     }
+    set_name(s, i, &name);
     if let Some(x) = s.doc_mut().named_selections.get_mut(i) {
-        x.name = name.clone();
         x.generated = false;
     }
     reply(cmd, SelectionRenamed { selection: name, param_warnings: Vec::new() })
@@ -457,12 +504,20 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "named_selection.delete";
     let name = p.get("selection").and_then(Value::as_str).ok_or_else(|| bad(cmd, "`selection` must be a name"))?;
     let i = index_of(s, name, cmd)?;
+    let unlinked = super::linked_edges::users(s, name);
+    super::linked_edges::unlink(s, &unlinked.iter().map(|u| u.feature).collect::<Vec<_>>());
     let gone = s.doc_mut().named_selections.remove(i);
-    reply(cmd, SelectionDeleted { deleted: gone.name, param_warnings: Vec::new() })
+    reply(cmd, SelectionDeleted { deleted: gone.name, unlinked, param_warnings: Vec::new() })
 }
 
 fn list(s: &mut Session, _p: &Value) -> Result<Value> {
-    reply("named_selection.list", SelectionListResult { selections: s.doc.named_selections.clone(), param_warnings: Vec::new() })
+    let entry = |x: &solidcraft_doc::NamedSelection| SelectionEntry {
+        name: x.name.clone(),
+        items: x.items.clone(),
+        generated: x.generated,
+        used_by: super::linked_edges::users(s, &x.name),
+    };
+    reply("named_selection.list", SelectionListResult { selections: s.doc.named_selections.iter().map(entry).collect(), param_warnings: Vec::new() })
 }
 
 #[cfg(test)]

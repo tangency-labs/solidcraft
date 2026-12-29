@@ -5,6 +5,8 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use super::edit::FailingFeature;
+
 /// Keep a selection under a name: the items given, or what is selected now. One undo step.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
@@ -53,8 +55,8 @@ pub struct SelectionApplied {
     pub param_warnings: Vec<String>,
 }
 
-/// Replace a named selection's items with the items given, or with what is selected now. One
-/// undo step.
+/// Replace a named selection's items with the items given, or with what is selected now, and
+/// rebuild the fillets and chamfers that take their edges from it. One undo step.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct SelectionUpdateParams {
@@ -63,6 +65,41 @@ pub struct SelectionUpdateParams {
     /// The items, as `select.set` takes them. Default: the current selection.
     #[serde(default)]
     pub items: Option<Vec<Value>>,
+    /// Add the items to those the selection has instead of replacing them. An edge that a chamfer
+    /// using the selection has cut away stays in it this way. Default: false.
+    #[serde(default)]
+    pub add: Option<bool>,
+}
+
+/// A fillet or chamfer that takes its edges from a named selection.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct SelectionUser {
+    /// The feature's id.
+    pub feature: u64,
+    /// The feature's name.
+    pub name: String,
+}
+
+/// What `named_selection.update` returns.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct SelectionUpdated {
+    /// The selection's name now.
+    pub selection: String,
+    /// How many items it holds.
+    pub count: usize,
+    /// The fillets and chamfers that take their edges from it and have other edges now. Absent
+    /// when there are none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rebuilt: Vec<SelectionUser>,
+    /// What those features warn of. Absent when there is nothing to say.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+    /// Features that worked before the change and now fail. Absent when there are none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failing: Vec<FailingFeature>,
+    /// In the warn parameter-check mode: what the call's parameters got wrong.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
 }
 
 /// Rename a named selection. One undo step.
@@ -86,7 +123,8 @@ pub struct SelectionRenamed {
     pub param_warnings: Vec<String>,
 }
 
-/// Delete a named selection; its items stay in the design. One undo step.
+/// Delete a named selection; its items stay in the design, and a fillet or chamfer that takes its
+/// edges from it keeps them as normal picks. One undo step.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct SelectionDeleteParams {
@@ -99,6 +137,10 @@ pub struct SelectionDeleteParams {
 pub struct SelectionDeleted {
     /// The name of the named selection that is gone.
     pub deleted: String,
+    /// The fillets and chamfers that took their edges from it: they keep them as normal picks.
+    /// Absent when there are none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unlinked: Vec<SelectionUser>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -118,14 +160,16 @@ pub struct SelectionEntry {
     /// Whether SolidCraft made the name (then it follows an update); left out when not.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub generated: bool,
+    /// The fillets and chamfers that take their edges from it. Absent when there are none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub used_by: Vec<SelectionUser>,
 }
 
 /// What `named_selection.list` returns.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct SelectionListResult {
     /// The design's named selections, in the order they were made.
-    #[schemars(with = "Vec<SelectionEntry>")]
-    pub selections: Vec<solidcraft_doc::NamedSelection>,
+    pub selections: Vec<SelectionEntry>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,

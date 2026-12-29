@@ -17,7 +17,7 @@ use super::component::{MirrorAsSchema, MirrorComponentsResult, MirrorSymmetrySch
 use super::config::NameList;
 use super::motion::require;
 use super::types::{
-    AngleExpr, AxisDirExpr, ChamferCornerParam, ChamferOverflowParam, CombineOperation, ConventionParam, Direction3, DirectionParam,
+    AngleExpr, AxisDirExpr, BlendEdges, ChamferCornerParam, ChamferOverflowParam, CombineOperation, ConventionParam, Direction3, DirectionParam,
     DraftCornerParam, EdgeRefs, ExtentKeyword, ExtrudeOperation, FaceRef, FaceRefs, FacesParam, FeatureCommon, FilletCornerParam, FilletFitParam,
     FilletOverflowParam, FilletTurnParam, FilletTypeParam, FromObject, GeoRefParam, IdOrName, LengthExpr, NumberExpr, OffsetBase, OffsetEdgesParam,
     OperationParam, PathList, PatternAxis, PlaneAxis, PlaneCommon, PlaneOrFace, PlaneParam, Point3, PointExpr3, ProfilesParam, ScaleFactors,
@@ -1476,9 +1476,10 @@ pub struct FilletParams {
     /// Omit `faces`, `edges` and `edge_radii`. Tangent propagation must be off.
     #[serde(default)]
     pub between_faces: Option<[FaceRef; 2]>,
-    /// The edges to round: a point on each, or `{body, index}`.
+    /// The edges to round: a point on each, or `{body, index}`; or `{selection: name}`, the edges
+    /// of a named selection, which the fillet follows (without `edge_radii`).
     #[serde(default)]
-    pub edges: Option<EdgeRefs>,
+    pub edges: Option<BlendEdges>,
     /// The radius; the chord's width with `type: chord`, the equivalent circular setback with
     /// `type: curvature`, the start radius with `type: variable` or `spline`. Omit for a full round.
     #[serde(default)]
@@ -1657,8 +1658,9 @@ pub struct SetbackParam {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct ChamferParams {
-    /// The edges to bevel: a point on each, or `{body, index}`.
-    pub edges: EdgeRefs,
+    /// The edges to bevel: a point on each, or `{body, index}`; or `{selection: name}`, the edges
+    /// of a named selection, which the chamfer follows.
+    pub edges: BlendEdges,
     /// How far the bevel cuts back from the edge: along both faces, or along the first face when
     /// `distance2` or `angle` is given. On the rim of a hole or a shaft that a modelled thread
     /// crosses (no `distance2` or `angle`), the bevel cuts the whole rim, and the distance runs

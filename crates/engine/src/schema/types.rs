@@ -1751,6 +1751,41 @@ pick_list!(
     "The edges, 1 to 4096."
 );
 
+/// The `edges` of `solid.fillet` and `solid.chamfer`: picks ([`EdgeRefs`]), or the named selection
+/// the feature takes them from and follows (#40203).
+#[derive(Clone, Debug, PartialEq)]
+pub enum BlendEdges {
+    Picks(EdgeRefs),
+    Selection(String),
+}
+
+impl<'de> Deserialize<'de> for BlendEdges {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let v = Value::deserialize(d)?;
+        match crate::cmd::selection_of(&v) {
+            Some(Value::String(name)) => Ok(BlendEdges::Selection(name.clone())),
+            Some(_) => Err(D::Error::custom(whole("`edges.selection` must be the name of a named selection"))),
+            None => EdgeRefs::deserialize(v).map(BlendEdges::Picks).map_err(D::Error::custom),
+        }
+    }
+}
+
+impl JsonSchema for BlendEdges {
+    fn schema_name() -> Cow<'static, str> {
+        "BlendEdges".into()
+    }
+    fn json_schema(generator: &mut SchemaGenerator) -> Schema {
+        let picks = generator.subschema_for::<EdgeRefs>();
+        json_schema!({
+            "description": "The edges, 1 to 4096, or {\"selection\": name}: the edges of a named selection (named_selection.save), all on one body. The feature follows the selection: named_selection.update rebuilds it.",
+            "anyOf": [
+                picks,
+                {"type": "object", "properties": {"selection": {"type": "string"}}, "required": ["selection"]}
+            ]
+        })
+    }
+}
+
 /// A face of a body whose surface, extended, cuts like a plane: the `tool` of `solid.split_body`,
 /// `solid.split_face` and `surface.trim`, which read `tool.body` and then `tool.point` with these
 /// messages. Other keys in it are ignored, as the handlers ignore them. Whether the body exists

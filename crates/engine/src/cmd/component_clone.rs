@@ -1503,6 +1503,8 @@ fn build_to(
         let frozen_info = frozen_info_at_feat.get(feat_index).unwrap_or(&empty_frozen_info);
         let frozen_body_imports: BTreeMap<String, u64> = frozen_info.iter().map(|(body, info)| (body.clone(), info.import_id)).collect();
         let mut f = old.clone();
+        // A named selection holds the original's edges: the copy has them as normal picks.
+        f.edge_selection = None;
         if origin.other_design {
             super::clipboard_foreign::freeze_bolt(source, &mut f);
         }
