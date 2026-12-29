@@ -76,7 +76,7 @@ impl Deferred {
     /// The copies computed with this one, once it is in: another that waits may be cancelled without
     /// this one being computed again (#42177 review). Pinned by
     /// `only_the_copies_computed_with_a_paste_must_wait_still`.
-    fn computed_ahead(&self) -> &[u64] {
+    pub(crate) fn computed_ahead(&self) -> &[u64] {
         self.ahead.get(..self.computed.load(std::sync::atomic::Ordering::Relaxed)).unwrap_or(&self.ahead)
     }
 }

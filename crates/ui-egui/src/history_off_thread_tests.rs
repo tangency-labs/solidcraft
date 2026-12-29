@@ -4443,8 +4443,14 @@ fn copies_computed_together_stay_operations_of_their_own() {
     h.app.poll_deferred(&ctx);
     let job = h.app.deferred.as_ref().expect("the third computes");
     assert_eq!((job.ahead.len(), h.app.deferred_queue.len(), component_names(&h).len()), (3, 3, before + 2));
-    let gone = h.app.deferred_queue.get(1).map(|(_, _, serial)| format!("history:{serial}")).unwrap();
-    crate::operations::control(&mut h.app, &json!({ "cancel": gone })).unwrap();
+    let gone = h.app.deferred_queue.get(1).map(|(_, _, serial)| *serial).unwrap();
+    // It goes only once its copy is among those computed.
+    let job = h.app.deferred.as_mut().unwrap();
+    while !job.finished() {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(job.computed_ahead().contains(&gone), "{gone} is not among {:?}", job.computed_ahead());
+    crate::operations::control(&mut h.app, &json!({ "cancel": format!("history:{gone}") })).unwrap();
     until_settled(&mut h);
     assert_eq!(component_names(&h).len(), before + 5, "{:?}", status(&h));
     assert_eq!(status(&h), Some(("Pasted a new copy of Left:1, Right:1, Left:1, Left:1, Left:1".into(), false)));

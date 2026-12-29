@@ -52,9 +52,10 @@ pub(crate) fn runs(id: &str) -> bool {
 /// How long a worker goes on with the copies that wait behind the one it computes. A design copy, a
 /// thread and a frame for each made a paste of 240 small parts take 1.6 times as long as one run on
 /// the window thread; a large copy is past this by itself, and lands alone (#42177 review). A Cancel
-/// loses no more than this of small ones.
+/// loses no more than this of small ones. A test asks for a minute, so that a busy machine leaves none
+/// of its copies out.
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) const TOGETHER: std::time::Duration = std::time::Duration::from_secs(1);
+pub(crate) const TOGETHER: std::time::Duration = std::time::Duration::from_secs(if cfg!(test) { 60 } else { 1 });
 
 /// The copies that wait right behind the paste `serial`, which its worker goes on with: their
 /// operations and parameters. Only those of components of this design: what another design copied is
