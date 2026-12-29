@@ -4073,8 +4073,8 @@ impl Dialog {
     }
 
     /// [`Self::follow_align_from`] when Align's Match, Cumulative snap, axes or angle changed, or what was
-    /// picked to move was cleared: they decide with the picks, and the rows change them without one. The first call only notes them: the type is as
-    /// the dialog opened with it.
+    /// picked to move was cleared: they decide with the picks, and the rows change them without one. The first
+    /// call only notes them: the type is as the dialog opened with it.
     pub(crate) fn follow_align_values(&mut self, s: &Session) {
         let Kind::Align { axes, angle, .. } = &self.kind else { return };
         let picked = self.inputs.first().is_some_and(|i| !i.items.is_empty());

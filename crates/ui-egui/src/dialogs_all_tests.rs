@@ -8733,7 +8733,7 @@ fn align_cumulative_snap_moves_the_body_and_keeps_its_picks() {
         let (mut h, _head, _ext, _mount, nozzle) = toolhead_fixture();
         h.app.start("solid.align");
         h.frames(2);
-        let toggle = |h: &mut Harness| h.step(&json!({"click": {"handle": "dialog:cumulative_snap"}})).unwrap();
+        let toggle = |h: &mut Harness| h.step(&json!({"click": {"handle": "dialog:Cumulative snap"}})).unwrap();
         if ticked_first {
             toggle(&mut h);
             h.frames(2);
