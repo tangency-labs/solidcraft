@@ -1123,6 +1123,102 @@ fn intersect_says_what_it_added_and_that_projected_geometries_hides_it() {
     assert_eq!(links, 2);
 }
 
+/// A 40 x 20 wall with a 10 x 8 window through it, a post beside it, and a sketch on the wall's
+/// top, which shows that face's outline and the window's from the start (#39867).
+fn wall_with_a_window() -> (Harness, u64) {
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length":40,"width":20,"height":5,"corner":[0,0,0],"operation":"new","body_name":"Wall"})).unwrap();
+    h.app.run("solid.box", json!({"length":10,"width":8,"height":5,"corner":[20,6,0],"operation":"cut","targets":["Wall"]})).unwrap();
+    h.app.run("solid.box", json!({"length":10,"width":10,"height":5,"corner":[60,0,0],"operation":"new","body_name":"Post"})).unwrap();
+    let sketch = h.app.run("sketch.create", json!({"plane":{"face":[5,5,5]},"project_edges":true})).unwrap()["sketch"].as_u64().unwrap();
+    h.settle();
+    (h, sketch)
+}
+
+fn edge_of(body: &str, at: [f64; 3]) -> Sel {
+    Sel::Edge { body: body.into(), index: 0, point: cad_values::Vec3::new(at[0], at[1], at[2]) }
+}
+
+/// The lengths of the lines selected in `sketch`, shortest first; each is a projected line.
+fn selected_projected_lengths(h: &Harness, sketch: u64) -> Vec<f64> {
+    let sk = h.app.session.doc.sketch(sketch).unwrap();
+    let mut out: Vec<f64> = h
+        .app
+        .session
+        .selection
+        .iter()
+        .map(|sel| {
+            let Sel::SketchCurve { id, sketch: None } = sel else { panic!("not a line of the open sketch: {sel:?}") };
+            let curve = sk.curves.iter().find(|c| c.id == *id).unwrap();
+            assert!(curve.link.is_some(), "{id} is projected");
+            let solidcraft_engine::sketch::CurveKind::Line { a, b } = curve.kind else { panic!("{id} is not a line") };
+            (sk.point(a).unwrap().dist(sk.point(b).unwrap()) * 1e6).round() / 1e6
+        })
+        .collect();
+    out.sort_by(f64::total_cmp);
+    out
+}
+
+/// Project of edges the face sketch already shows was refused with an error. The window says once
+/// that they are there and selects those lines; the command still refuses (#39867).
+#[test]
+fn project_of_edges_already_in_the_sketch_selects_their_lines() {
+    let (mut h, sketch) = wall_with_a_window();
+    let window = [[20.0, 10.0, 5.0], [25.0, 6.0, 5.0], [30.0, 10.0, 5.0], [25.0, 14.0, 5.0]];
+    let refs: Vec<Value> = window.iter().map(|at| json!({"edge": at, "body": "Wall"})).collect();
+    let refused = h.app.session.execute("sketch.project", &json!({"refs": refs})).unwrap_err().to_string();
+    assert!(refused.contains("already projected into this sketch"), "a script is told: {refused}");
+
+    let before = (h.app.session.doc.sketch(sketch).unwrap().curves.len(), h.app.session.undo.len());
+    h.app.start("sketch.project");
+    h.settle();
+    h.app.dialog.as_mut().expect("Project opens its dialog").inputs[0].items = window.iter().map(|at| edge_of("Wall", *at)).collect();
+    h.app.status = None;
+    h.step(&json!({"click":{"handle":"dialog:ok"}})).unwrap();
+    h.settle();
+    assert!(h.app.dialog.is_none(), "no refusal keeps the dialog: {:?}", h.app.dialog.as_ref().map(|d| &d.error));
+    assert_eq!(
+        h.app.status.clone().map(|(text, _, error)| (text, error)),
+        Some(("What you picked is already in the sketch (purple lines).".into(), false))
+    );
+    assert_eq!(selected_projected_lengths(&h, sketch), [8.0, 8.0, 10.0, 10.0], "the window's four sides, not the whole outline");
+    assert_eq!((h.app.session.doc.sketch(sketch).unwrap().curves.len(), h.app.session.undo.len()), before, "nothing added, no undo step");
+}
+
+/// Some of the picks new, one already there: the new one is added, and the status line tells both
+/// (#39867).
+#[test]
+fn project_says_which_picks_were_already_in_the_sketch() {
+    let (mut h, sketch) = wall_with_a_window();
+    let before = h.app.session.doc.sketch(sketch).unwrap().curves.len();
+    h.app.start("sketch.project");
+    h.settle();
+    h.app.dialog.as_mut().expect("Project opens its dialog").inputs[0].items =
+        vec![edge_of("Wall", [20.0, 10.0, 5.0]), edge_of("Post", [65.0, 0.0, 5.0])];
+    h.app.status = None;
+    h.step(&json!({"click":{"handle":"dialog:ok"}})).unwrap();
+    h.settle();
+    assert!(h.app.dialog.is_none());
+    assert_eq!(
+        h.app.status.clone().map(|(text, _, error)| (text, error)),
+        Some(("Project added 1 curve to the sketch. Already in the sketch (purple lines): 1.".into(), false))
+    );
+    assert_eq!(h.app.session.doc.sketch(sketch).unwrap().curves.len(), before + 1, "the post's edge is added");
+    assert_eq!(selected_projected_lengths(&h, sketch), [8.0], "the window's side that was there");
+}
+
+/// While the design rebuilds, Project waits and runs afterwards: nothing is said yet of what the
+/// sketch holds, or the new pick would be called already there (#39867).
+#[test]
+fn project_waiting_for_a_rebuild_is_not_called_already_there() {
+    let (mut h, _) = wall_with_a_window();
+    let mut params = json!({"refs": [{"edge": [20, 10, 5], "body": "Wall"}, {"edge": [65, 0, 5], "body": "Post"}]});
+    assert!(already_in_sketch(&h.app, "sketch.project", &mut params).is_some_and(|s| !s.all && s.picks == 1), "one of the two is there");
+    h.app.session.provisional = true;
+    assert!(already_in_sketch(&h.app, "sketch.project", &mut params).is_none());
+    h.app.session.provisional = false;
+}
+
 // ---------------------------------------------------------------------------
 // Project: chains and marquees of another sketch's curves (#14927)
 // ---------------------------------------------------------------------------

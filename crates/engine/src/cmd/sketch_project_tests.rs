@@ -1427,6 +1427,30 @@ fn trim_keeps_projected_edge_live() {
     assert_eq!(sk.curves[sk.curve_index(&piece).unwrap()].id, piece);
 }
 
+/// The window points at the projected lines that show a pick already, so only at lines it draws
+/// (#39867): one of a hidden or lost link, or one Trim replaced by its piece, is left to the
+/// command's refusal, which still comes.
+#[test]
+fn already_shown_names_only_projected_lines_on_screen() {
+    let mut s = Session::default();
+    let (sid, bottom, right) = top_face_sketch(&mut s);
+    let sk = s.doc.sketch(sid).unwrap();
+    let link = sk.curves[sk.curve_index(&bottom).unwrap()].link.clone().unwrap();
+    let (at_bottom, at_right) = (json!({"refs": [{"edge": [20, 0, 20]}]}), json!({"refs": [{"edge": [40, 15, 20]}]}));
+    let shown = |s: &Session, p: &Value| crate::cmd::already_shown(s, "sketch.project", p).map(|a| (a.curves, a.picks, a.all));
+    assert_eq!(shown(&s, &at_bottom), Some((vec![bottom.clone()], 1, true)));
+
+    run(&mut s, "sketch.link_visibility", json!({"link": link, "visible": false}));
+    assert_eq!(shown(&s, &at_bottom), None, "a hidden link's line is not on screen");
+    run(&mut s, "sketch.link_visibility", json!({"link": link, "visible": true}));
+
+    run(&mut s, "sketch.line", json!({"points": [[10, -5], [10, 10]]}));
+    run(&mut s, "sketch.trim", json!({"curve": bottom, "at": [5, 0]}));
+    assert_eq!(shown(&s, &at_bottom), None, "the trimmed line is hidden behind its piece");
+    assert!(s.execute("sketch.project", &at_bottom).is_err(), "the command refuses it as before");
+    assert_eq!(shown(&s, &at_right), Some((vec![right], 1, true)), "the other sides are still pointed at");
+}
+
 /// Extend and Break work on a projected edge and stay live (#8979): the extended end keeps to the
 /// curve it ran to, and the break point keeps to the cutter, when the model edge moves.
 #[test]
