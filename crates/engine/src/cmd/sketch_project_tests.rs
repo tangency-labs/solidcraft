@@ -3282,11 +3282,13 @@ fn spun_profile_of_a_tilted_toothed_wheel_stays_inside_its_outer_radius() {
 
     let mut s = Session::default();
     run(&mut s, "sketch.create", json!({"plane": "XY"}));
-    let points: Vec<_> = (0..400)
-        .map(|i| {
-            let a = std::f64::consts::TAU * f64::from(i) / 400.0;
-            let r = if i % 2 == 0 { 23.0 } else { 20.0 };
-            [r * det::cos(a), r * det::sin(a)]
+    let pitch = std::f64::consts::TAU / 200.0;
+    let points: Vec<_> = (0..200)
+        .flat_map(|i| {
+            [(-0.4, 20.0), (0.0, 23.0), (0.25, 23.0), (0.45, 20.0)].map(|(offset, r)| {
+                let angle = (f64::from(i) + offset) * pitch;
+                [r * det::cos(angle), r * det::sin(angle)]
+            })
         })
         .collect();
     run(&mut s, "sketch.line", json!({"points": points, "closed": true, "infer": false}));
