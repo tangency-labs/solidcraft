@@ -2426,15 +2426,7 @@ fn capture(s: &mut Session, p: &Value) -> Result<Value> {
     };
     s.revision += 1;
     let (reverted, warning) = put_back_by_joints(s, &uncaptured.keys().copied().collect());
-    reply(CapturePositionResult {
-        captured: n,
-        joints,
-        feature: Some(feature_id),
-        pending: 0,
-        reverted,
-        warning,
-        param_warnings: Vec::new(),
-    })
+    reply(CapturePositionResult { captured: n, joints, feature: Some(feature_id), pending: 0, reverted, warning, param_warnings: Vec::new() })
 }
 
 /// Capture Position for the uncaptured moves of `ids` alone, at the timeline's insertion point.
