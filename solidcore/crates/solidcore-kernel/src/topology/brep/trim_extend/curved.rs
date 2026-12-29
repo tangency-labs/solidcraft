@@ -38,6 +38,10 @@
 //!   [`face_p1::turn_over`], where the surface's normal turned), and the result is checked
 //!   valid.
 //!
+//! For an intermediate sheet that will be cut to a target, [`extend_closed_cylindrical_rim`]
+//! carries a closed planar cylinder rim along its rulings instead. That construction has no
+//! geodesic focal limit and uses the same face reconstruction and validity checks.
+//!
 //! Deviations: none (no upstream counterpart). No recursion.
 
 use crate::curve::curve::p2::CurveKind;
@@ -47,6 +51,7 @@ use crate::curve::geodesic_offset::{
     Side,
 };
 use crate::error::{Result, SolidError};
+use crate::geom::axis2_placement::Axis2Placement;
 use crate::geom::extent1d::Extent1d;
 use crate::geom::extent2d::Extent2d;
 use crate::geom::global_solver::SolverOperation;
@@ -153,6 +158,8 @@ struct Trim {
     /// The places in `outer` of the curves made for it (the moved edge, the lengthened
     /// neighbours, the carried and added pieces): where the trim has grown.
     fresh: Vec<usize>,
+    /// The curves of `outer` that carry the moved edge on past its own ends.
+    run_on: Vec<usize>,
 }
 
 impl Trim {
@@ -240,6 +247,201 @@ pub fn extend_trim_past_the_sides_told(
     how: Continuity,
 ) -> Result<TrimExtension> {
     trim_on_surface(k, b, f, e, distance, how, false)
+}
+
+/// A closed planar rim on a cylinder, carried along its rulings, for an intermediate sheet
+/// that will be cut back to a target. Unlike a distance extension, this does not require a
+/// constant-width geodesic band: that band can fold before a perfectly valid target is reached.
+/// The rim is translated exactly; its seam lengthens and every other boundary stays put.
+///
+/// `None` means the geometry is not this construction: a cylinder, one outer loop consisting
+/// of two closed rim chains and the two uses of one straight seam, with the picked rim planar
+/// and transverse to the axis. A section may be split at the seam or at its curve's start;
+/// all its pieces move together. Analytic ellipses and their rational B-spline forms are accepted.
+/// This is decided before building, never after a refusal.
+///
+/// # Errors
+/// Those of [`extend_trim_on_surface`], apart from the geodesic offset's folds and convergence.
+pub fn extend_closed_cylindrical_rim(
+    k: &mut Kernel,
+    b: &Brep,
+    f: FaceId,
+    e: EdgeId,
+    distance: f64,
+) -> Result<Option<TrimExtension>> {
+    if !(distance.is_finite() && distance > 0.0) {
+        return Err(SolidError::invalid_input(
+            OP,
+            "a distance not finite and positive",
+        ));
+    }
+    let own = b
+        .face(f)?
+        .surface
+        .as_ref()
+        .ok_or_else(|| SolidError::invalid_input(OP, "a face without a surface"))?;
+    let SurfaceKind::Cone(cone) = own.kind() else {
+        return Ok(None);
+    };
+    // Require the analytic cylinder's own axial parameterisation. Merely recognising an
+    // arbitrary spline as a cylinder would not prove its box continues along the rulings.
+    if cone.semi_angle_deg() != 0.0 {
+        return Ok(None);
+    }
+    let axis = cone.rev().position().z_axis();
+    let loops = loops_of(k, b, f)?;
+    let [outer] = loops.as_slice() else {
+        return Ok(None);
+    };
+    let Some(at) = outer.iter().position(|u| u.edge == e) else {
+        return Ok(None);
+    };
+    let picked = outer
+        .get(at)
+        .ok_or_else(|| SolidError::invalid_input(OP, "the picked rim"))?;
+    // A trim or a record round trip can keep an exact conic as its rational B-spline.
+    // Read its plane from the whole control hull, not from the stored curve kind or a
+    // few points. Translating along the axis preserves every point's cylinder equation;
+    // transversality makes the rim a section across the rulings, with no focal limit.
+    let normal = match picked.curve.kind() {
+        CurveKind::Ellipse(ellipse) => ellipse.position().z_axis(),
+        CurveKind::BSpline(spline) => {
+            let plane = spline.is_planar(b.tolerance())?;
+            if !plane.is_planar {
+                return Ok(None);
+            }
+            plane.normal
+        }
+        _ => return Ok(None),
+    };
+    if normal.dot(axis) == 0.0 {
+        return Ok(None);
+    }
+    let Some(rim) = rim_on_seam(k, b, outer, at, axis)? else {
+        return Ok(None);
+    };
+    let point = picked.start(k)?;
+    for u in &rim.uses {
+        if !matches!(
+            u.curve.kind(),
+            CurveKind::Ellipse(_) | CurveKind::BSpline(_)
+        ) {
+            return Ok(None);
+        }
+        if u.edge != e {
+            // A spline pseudo box can return a scaled normal. Failure to establish its
+            // unit plane leaves this representation on the existing trim-extension route.
+            let Ok(normal) = normal.unitize() else {
+                return Ok(None);
+            };
+            if !u
+                .curve
+                .is_on_plane(k, point, normal, b.tolerance(), Some(&u.interval))?
+                .on_plane
+            {
+                return Ok(None);
+            }
+        }
+    }
+    // The seam's incoming use points from the retained face towards the rim. The exact
+    // cylinder's axis supplies the translation, independent of the seam's parameterisation.
+    let axis = if rim.before.direction(k, true)?.dot(axis) > 0.0 {
+        axis
+    } else {
+        -axis
+    };
+    let old_same = match fp2::upward_faceuse(b, f)? {
+        Some(fu) => b.faceuse(fu)?.orientation == OrientType::Same,
+        None => true,
+    };
+    winds_left(k, b, f, old_same)?;
+    // On a cylinder, the closed direction is left alone and each open end grows along the
+    // axis by distance. This encloses the translated rim as a whole, without sampling which
+    // box sides it crosses. Extra support below the retained trim adds no face area.
+    let on = grown(k, own, &BoxSide::ALL, Continuity::Natural, distance)?;
+    let trim = translated_rim(k, outer, &rim, axis * distance)?;
+    build_curved_trim(k, own, loops, at, on, trim, b.tolerance(), old_same).map(Some)
+}
+
+/// The complete rim between two uses of an axial seam, in loop order.
+struct Rim<'a> {
+    uses: Vec<&'a Use>,
+    before: &'a Use,
+    after_index: usize,
+}
+
+/// Find the chart seam, then the chain containing the pick. Closure is vertex identity,
+/// not coincidence of sampled points: a plane section's own start can split a closed rim
+/// into several open edges. A seam has two opposite uses; every rim edge has just one.
+fn rim_on_seam<'a>(
+    k: &Kernel,
+    b: &Brep,
+    outer: &'a [Use],
+    at: usize,
+    axis: Vec3,
+) -> Result<Option<Rim<'a>>> {
+    let Some((a, seam)) = outer
+        .iter()
+        .enumerate()
+        .find(|(_, u)| outer.iter().filter(|v| v.edge == u.edge).count() == 2)
+    else {
+        return Ok(None);
+    };
+    let Some((z, mate)) = outer
+        .iter()
+        .enumerate()
+        .skip(a + 1)
+        .find(|(_, u)| u.edge == seam.edge)
+    else {
+        return Ok(None);
+    };
+    if at == a
+        || at == z
+        || z - a <= 1
+        || outer.len() - (z - a) <= 1
+        || seam.same == mate.same
+        || !is_straight(&seam.curve, b.tolerance())?
+        || (seam.end(k)? - seam.start(k)?).cross(axis).length() > b.tolerance()
+        || outer
+            .iter()
+            .any(|u| u.edge != seam.edge && outer.iter().filter(|v| v.edge == u.edge).count() != 1)
+    {
+        return Ok(None);
+    }
+    let (before, after, after_index, count) = if a < at && at < z {
+        (seam, mate, z, z - a - 1)
+    } else {
+        (mate, seam, a, outer.len() - (z - a) - 1)
+    };
+    let before_index = if after_index == z { a } else { z };
+    let uses: Vec<_> = outer
+        .iter()
+        .cycle()
+        .skip(before_index + 1)
+        .take(count)
+        .collect();
+    let ends = |u: &Use| -> Result<_> {
+        let [a, z] = b.edge(u.edge)?.vertices;
+        Ok(if u.same { (a, z) } else { (z, a) })
+    };
+    let (_, start) = ends(before)?;
+    let (stop, _) = ends(after)?;
+    let mut end = start;
+    for u in &uses {
+        let (a, z) = ends(u)?;
+        if a != end {
+            return Ok(None);
+        }
+        end = z;
+    }
+    if uses.is_empty() || start != stop || end != start {
+        return Ok(None);
+    }
+    Ok(Some(Rim {
+        uses,
+        before,
+        after_index,
+    }))
 }
 
 /// [`extend_trim_on_surface`]; `further`: a side the first look did not tell is continued too.
@@ -347,6 +549,26 @@ fn trim_on_surface(
             sides.extend(past);
         }
     };
+    build_curved_trim(k, &own, loops, at, on, trim, tol, old_same)
+}
+
+/// Rebuilds either moving trim on its continued support, with the source's orientation and
+/// attributes mapped by its edges. The geometric and topology checks are common to both.
+#[allow(clippy::too_many_arguments)]
+fn build_curved_trim(
+    k: &mut Kernel,
+    own: &Surface,
+    loops: Vec<Vec<Use>>,
+    at: usize,
+    on: Surface,
+    trim: Trim,
+    tol: f64,
+    old_same: bool,
+) -> Result<TrimExtension> {
+    let outer = loops
+        .first()
+        .ok_or_else(|| SolidError::invalid_input(OP, "a face without loops"))?;
+    let whole = own.natural_uv_domain_with_nurb(k)?;
     if crosses_itself(k, &trim, tol)? {
         return Err(too_long(ExtendRefusal::CrossesOutline));
     }
@@ -355,9 +577,10 @@ fn trim_on_surface(
     // normal, as the old face's was against the old surface's
     let middle = middle_of(k, outer.get(at))?;
     let flip = normal_at(k, &on, &on.natural_uv_domain_with_nurb(k)?, middle)?
-        .dot(normal_at(k, &own, &whole, middle)?)
+        .dot(normal_at(k, own, &whole, middle)?)
         < 0.0;
 
+    let run_on = trim.run_on;
     let mut curves = trim.outer;
     let mut counts = vec![curves.len()];
     for l in loops.into_iter().skip(1) {
@@ -376,11 +599,17 @@ fn trim_on_surface(
         domain,
         counts,
         curves,
+        run_on,
         tol,
     };
     let mut nb = new_brep(k, USE_DEFAULT, USE_DEFAULT)?;
     nb.set_tolerance(tol);
-    let Built { face, edges, added } = build_into(k, &mut nb, g)?;
+    let Built {
+        face,
+        edges,
+        added,
+        run_on,
+    } = build_into(k, &mut nb, g)?;
     // built facing the surface's normal (`build_into`): turned over (its surface's u and v
     // swapped) where that is not the way the old face faced
     if old_same == flip {
@@ -398,7 +627,53 @@ fn trim_on_surface(
         face,
         edges,
         added,
+        run_on,
     })
+}
+
+/// The two closed rims and their seam, with the picked rim translated by `shift`. Eligibility
+/// is established by [`extend_closed_cylindrical_rim`]; the other rim is kept verbatim.
+fn translated_rim(k: &Kernel, outer: &[Use], rim: &Rim<'_>, shift: Vec3) -> Result<Trim> {
+    let mut trim = Trim {
+        outer: Vec::new(),
+        fresh: Vec::new(),
+        run_on: Vec::new(),
+    };
+    // Start at the retained rim, as for a one-edge rim. Keep every source edge, including
+    // subdivision vertices, so both the face constructor and the history see the full chain.
+    for u in outer
+        .iter()
+        .cycle()
+        .skip(rim.after_index + 1)
+        .take(outer.len())
+    {
+        let moved = rim.uses.iter().any(|v| v.edge == u.edge);
+        let c = if u.edge == rim.before.edge {
+            let (a, z) = if u.same == rim.before.same {
+                (u.start(k)?, u.end(k)? + shift)
+            } else {
+                (u.start(k)? + shift, u.end(k)?)
+            };
+            let mut c = segment(a, z)?;
+            c.from = Some(u.edge);
+            c
+        } else {
+            let mut curve = u.curve.copy(k)?;
+            if moved {
+                curve.transform(k, &Axis2Placement::new(shift, Vec3::X, Vec3::Y), None)?;
+            }
+            NewCurve {
+                from: Some(u.edge),
+                curve,
+                orientation: u.orientation(),
+            }
+        };
+        if moved || u.edge == rim.before.edge {
+            trim.fresh.push(trim.outer.len());
+        }
+        trim.outer.push(c);
+    }
+    Ok(trim)
 }
 
 /// The point halfway along use `u`'s interval.
@@ -954,6 +1229,7 @@ fn trimmed(
     piece.trim(k, &mut span, TrimMode::Silent)?;
 
     let mut fresh: Vec<usize> = Vec::new();
+    let mut run_on: Vec<usize> = Vec::new();
     let mut new_outer: Vec<NewCurve> = Vec::new();
     // the edges from the one after the picked one round to the one before it, kept
     let last = round.len().saturating_sub(1);
@@ -965,10 +1241,12 @@ fn trimmed(
         });
     }
     let mut push = |c: NewCurve, new: bool| {
+        let at = new_outer.len();
         if new {
-            fresh.push(new_outer.len());
+            fresh.push(at);
         }
         new_outer.push(c);
+        at
     };
     // the edge before, carried to the first corner
     if is_straight(&before.curve, tol)? && is_straight(&c0.carried, tol)? {
@@ -995,14 +1273,14 @@ fn trimmed(
     }
     // the moved edge carried back from its start to the first corner, run toward it
     if let Some(added) = c0.added {
-        push(
+        run_on.push(push(
             NewCurve {
                 from: None,
                 curve: added,
                 orientation: OrientType::Opposite,
             },
             true,
-        );
+        ));
     }
     push(
         NewCurve {
@@ -1013,14 +1291,14 @@ fn trimmed(
         true,
     );
     if let Some(added) = c1.added {
-        push(
+        run_on.push(push(
             NewCurve {
                 from: None,
                 curve: added,
                 orientation: OrientType::Same,
             },
             true,
-        );
+        ));
     }
     // the edge after, carried back from the last corner
     if is_straight(&after.curve, tol)? && is_straight(&c1.carried, tol)? {
@@ -1048,6 +1326,7 @@ fn trimmed(
     Ok(Trim {
         outer: new_outer,
         fresh,
+        run_on,
     })
 }
 
@@ -1248,6 +1527,7 @@ mod tests {
                     OrientType::Same,
                 ),
             ],
+            run_on: Vec::new(),
             tol: TOL,
         };
         let mut b = new_brep(k, USE_DEFAULT, USE_DEFAULT).unwrap();
@@ -1423,6 +1703,8 @@ mod tests {
                     "{how:?}: no corner at {at:?}"
                 );
             }
+            // those two are the moved top's own, not a neighbour's
+            assert_eq!(out.run_on, out.added, "{how:?}");
             // each point of the moved top on the cylinder and 5 from the old top, unrolled
             let moved = out
                 .edges
@@ -1604,6 +1886,7 @@ mod tests {
                     orientation,
                 })
                 .collect(),
+            run_on: Vec::new(),
             tol: TOL,
         };
         let mut b = new_brep(k, USE_DEFAULT, USE_DEFAULT).unwrap();
@@ -1908,6 +2191,228 @@ mod tests {
         let mut out = extend_trim_on_surface(&mut k, &b, f, top, 5.0, Continuity::Natural).unwrap();
         let a = area(&k, &mut out);
         assert!((a - 200.0 * PI).abs() < 1e-6 * 200.0 * PI, "{a}");
+    }
+
+    /// The issue's cylinder `x^2+y^2=100` below `z=22-slope*x`. Integrating the area element
+    /// `10 dtheta dz` gives `10 integral_0^2pi (22-slope*10*cos(theta)+23) dtheta = 900*pi`
+    /// after translating its rim 23 along the rulings. Volume is zero: the sheet encloses
+    /// no material. Growing the bottom by 5 gives
+    /// `10 integral_0^2pi (22-slope*10*cos(theta)+5) dtheta = 540*pi`, keeping the top unchanged.
+    /// Its two seam uses must still share one edge. The mirrored cut and a flat rim use
+    /// the same construction; the latter already grows correctly by its geodesic offset.
+    /// Both conic storage forms are exercised, also with spline seams and the face turned
+    /// over (swapping its surface parameters and reversing its loop uses).
+    #[test]
+    fn a_closed_planar_rim_can_grow_past_its_geodesic_focal_distance() {
+        use crate::curve::ellipse::{Ellipse, EllipseOptions};
+
+        let mut k = Kernel::default();
+        for (slope, spline, turned) in [
+            (1.0_f64, false, false),
+            (-1.0, false, true),
+            (0.0, false, false),
+            (1.0, true, false),
+            (-1.0, true, true),
+            (0.0, true, true),
+        ] {
+            let scale = (1.0 + slope * slope).sqrt();
+            let ellipse = Ellipse::new(
+                &k,
+                Point3::new(0.0, 0.0, 22.0),
+                Vec3::new(1.0, 0.0, -slope) / scale,
+                Vec3::Y,
+                Extent1d::from_min_max(0.0, 360.0),
+                10.0 * scale,
+                10.0,
+                &EllipseOptions::default(),
+            )
+            .unwrap();
+            let top = if spline {
+                Curve::from(ellipse.base().clone())
+            } else {
+                Curve::from(ellipse)
+            };
+            let seam = |a, z| {
+                let curve = line(a, z);
+                if spline {
+                    let CurveKind::Line(line) = curve.kind() else {
+                        panic!("a straight seam");
+                    };
+                    Curve::from(line.base_with_nurb().unwrap().into_owned())
+                } else {
+                    curve
+                }
+            };
+            let circle = Curve::from(create_arc(Point3::ZERO, 10.0, 0.0, 360.0).unwrap());
+            let end = 22.0 - 10.0 * slope;
+            let surface = cylinder(&k, 360.0, 37.0);
+            let (mut b, f) = face_on(
+                &mut k,
+                surface,
+                vec![
+                    (circle, OrientType::Same),
+                    (seam([10.0, 0.0, 0.0], [10.0, 0.0, end]), OrientType::Same),
+                    (top, OrientType::Opposite),
+                    (seam([10.0, 0.0, end], [10.0, 0.0, 0.0]), OrientType::Same),
+                ],
+            );
+            if turned {
+                face_p1::turn_over(&k, &mut b, f).unwrap();
+                b.refresh_cached_topology();
+            }
+            let rim = edge_at(&k, &b, [0.0, 10.0, 22.0]);
+            let mut out = extend_closed_cylindrical_rim(&mut k, &b, f, rim, 23.0)
+                .unwrap()
+                .expect("a closed planar rim on a cylinder");
+            let got = area(&k, &mut out);
+            assert!(
+                (got - 900.0 * PI).abs() < 1e-6 * 900.0 * PI,
+                "{slope}: {got}"
+            );
+            assert_eq!(out.brep.edge_list().len(), 3);
+            assert!(out.added.is_empty());
+            edge_at(&k, &out.brep, [0.0, 10.0, 45.0]);
+            edge_at(&k, &out.brep, [10.0, 0.0, end + 23.0]);
+            // Growing the bottom instead follows the seam in the opposite direction and
+            // keeps the slanted top: area 2*pi*10*(22+5)=540*pi.
+            let bottom = edge_at(&k, &b, [0.0, 10.0, 0.0]);
+            assert_ne!(bottom, rim);
+            let ends = b.edge(bottom).unwrap().vertices;
+            assert_eq!(ends[0], ends[1], "the bottom is a closed rim, not the seam");
+            let mut down = extend_closed_cylindrical_rim(&mut k, &b, f, bottom, 5.0)
+                .unwrap()
+                .expect("the bottom rim");
+            let got = area(&k, &mut down);
+            assert!(
+                (got - 540.0 * PI).abs() < 1e-6 * 540.0 * PI,
+                "{slope}: {got}"
+            );
+            edge_at(&k, &down.brep, [0.0, 10.0, -5.0]);
+            edge_at(&k, &down.brep, [0.0, 10.0, 22.0]);
+            assert_eq!(down.brep.edge_list().len(), 3);
+            assert!(down.added.is_empty());
+            if slope == 0.0 {
+                let mut old =
+                    extend_trim_on_surface(&mut k, &b, f, bottom, 5.0, Continuity::Natural)
+                        .unwrap();
+                assert!((area(&k, &mut old) - got).abs() < 1e-6 * 540.0 * PI);
+            }
+        }
+    }
+
+    /// A section of `x^2+y^2=100`, `z=22-slope*x`, split opposite the chart seam into two
+    /// arcs. Its area element is `10 dtheta dz`: translating the entire rim by 23 gives
+    /// `10 integral_0^2pi (22-10*slope*cos(theta)+23) dtheta = 900*pi`. Moving the bottom
+    /// down by 5 instead gives `540*pi`. Both volumes are zero: this sheet encloses no material.
+    /// A picked arc is open, but the rim is closed. Either pick must move both arcs, keep
+    /// their source identities and keep the seam shared. The mirror, parameter swap on turn
+    /// over, and the already-working shallow slope have the same integrals. Every case was
+    /// previously rejected by the four-use gate, before the translation could be built.
+    #[test]
+    fn a_planar_rim_split_at_the_seam_moves_as_one_rim() {
+        use crate::curve::ellipse::{Ellipse, EllipseOptions};
+
+        let mut k = Kernel::default();
+        for (slope, spline, turned) in [
+            (1.0_f64, false, false),
+            (-1.0, false, true),
+            (0.6, true, false),
+        ] {
+            let scale = (1.0 + slope * slope).sqrt();
+            let ellipse = Ellipse::new(
+                &k,
+                Point3::new(0.0, 0.0, 22.0),
+                Vec3::new(1.0, 0.0, -slope) / scale,
+                Vec3::Y,
+                Extent1d::from_min_max(0.0, 360.0),
+                10.0 * scale,
+                10.0,
+                &EllipseOptions::default(),
+            )
+            .unwrap();
+            let top = if spline {
+                Curve::from(ellipse.base().clone())
+            } else {
+                Curve::from(ellipse)
+            };
+            let interval = top.natural_interval();
+            let middle = interval.evaluate(0.5);
+            let mut first = top.copy(&k).unwrap();
+            first
+                .trim(
+                    &k,
+                    &mut Extent1d::from_min_max(interval.min(), middle),
+                    TrimMode::Silent,
+                )
+                .unwrap();
+            let mut last = top;
+            last.trim(
+                &k,
+                &mut Extent1d::from_min_max(middle, interval.max()),
+                TrimMode::Silent,
+            )
+            .unwrap();
+            let end = 22.0 - 10.0 * slope;
+            let surface = cylinder(&k, 360.0, 37.0);
+            let (mut b, f) = face_on(
+                &mut k,
+                surface,
+                vec![
+                    (
+                        Curve::from(create_arc(Point3::ZERO, 10.0, 0.0, 360.0).unwrap()),
+                        OrientType::Same,
+                    ),
+                    (line([10.0, 0.0, 0.0], [10.0, 0.0, end]), OrientType::Same),
+                    (last, OrientType::Opposite),
+                    (first, OrientType::Opposite),
+                    (line([10.0, 0.0, end], [10.0, 0.0, 0.0]), OrientType::Same),
+                ],
+            );
+            if turned {
+                face_p1::turn_over(&k, &mut b, f).unwrap();
+                b.refresh_cached_topology();
+            }
+            assert_eq!(loops_of(&k, &b, f).unwrap()[0].len(), 5);
+            for y in [-10.0, 10.0] {
+                let rim = edge_at(&k, &b, [0.0, y, 22.0]);
+                let ends = b.edge(rim).unwrap().vertices;
+                assert_ne!(ends[0], ends[1], "an open arc of a closed rim");
+                let mut out = extend_closed_cylindrical_rim(&mut k, &b, f, rim, 23.0)
+                    .unwrap()
+                    .expect("the complete planar rim");
+                let got = area(&k, &mut out);
+                assert!(
+                    (got - 900.0 * PI).abs() < 1e-6 * 900.0 * PI,
+                    "{slope}: {got}"
+                );
+                assert_eq!(out.brep.edge_list().len(), 4);
+                assert_eq!(out.edges.len(), 4);
+                assert!(loops_of(&k, &b, f)
+                    .unwrap()
+                    .iter()
+                    .flatten()
+                    .all(|u| out.edges.iter().any(|(from, _)| *from == u.edge)));
+                assert!(out.added.is_empty());
+                edge_at(&k, &out.brep, [0.0, -10.0, 45.0]);
+                edge_at(&k, &out.brep, [0.0, 10.0, 45.0]);
+                edge_at(&k, &out.brep, [0.0, 10.0, 0.0]);
+            }
+            // Picking the single bottom rim must retain both arcs of the slanted top.
+            let bottom = edge_at(&k, &b, [0.0, 10.0, 0.0]);
+            let mut out = extend_closed_cylindrical_rim(&mut k, &b, f, bottom, 5.0)
+                .unwrap()
+                .expect("the bottom opposite a subdivided rim");
+            let got = area(&k, &mut out);
+            assert!(
+                (got - 540.0 * PI).abs() < 1e-6 * 540.0 * PI,
+                "{slope}: {got}"
+            );
+            assert_eq!(out.brep.edge_list().len(), 4);
+            assert!(out.added.is_empty());
+            edge_at(&k, &out.brep, [0.0, -10.0, 22.0]);
+            edge_at(&k, &out.brep, [0.0, 10.0, 22.0]);
+            edge_at(&k, &out.brep, [0.0, 10.0, -5.0]);
+        }
     }
 
     /// The whole cylinder cut flat at 15 (its seam an edge the loop runs along twice): the top

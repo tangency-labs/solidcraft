@@ -2121,7 +2121,7 @@ fn attempted_once(
 }
 
 /// A cylinder's placement and radius: an analytic cylinder, or a cone of semi-angle 0.
-fn cylinder_axis(s: &Surface) -> Option<(Axis2Placement, f64)> {
+pub(super) fn cylinder_axis(s: &Surface) -> Option<(Axis2Placement, f64)> {
     match AnalyticSupport::of(s)? {
         AnalyticSupport::Cylinder { placement, radius } => Some((placement, radius)),
         AnalyticSupport::Cone {
@@ -2362,6 +2362,8 @@ fn local_operation_on(
     // is gone, is refused as before
     let mut gone: Vec<(FaceId, [FaceId; 2])> = Vec::new();
     let mut bands: Vec<EliminatedBand> = Vec::new();
+    // how far the move goes before each of them closes
+    let mut closes_at: Vec<f64> = Vec::new();
     while let Some((face, beside, largest)) = closing_band(b, &all_faces, &new_list, &gone)? {
         let rails = if gone.is_empty() && !moving.contains(&face) {
             band_pairs(k, b, face, beside, notifications)?
@@ -2385,6 +2387,7 @@ fn local_operation_on(
             beside,
             pairs: rails,
         });
+        closes_at.push(largest);
     }
 
     // the Brep's bounding sphere gives the executive an offset distance it does not use
@@ -2482,7 +2485,9 @@ fn local_operation_on(
     // Build a new Brep by merging in all the faces with their new surfaces; (not upstream,
     // whose status is then `SM_ERR`) the offset's error is the operation's, with its own
     // status and reason, as the reach's and the final gate's refusals are
-    let offset = executive.do_extended_offset(k, Some(&mut *b), notifications);
+    let offset = executive
+        .do_extended_offset(k, Some(&mut *b), notifications)
+        .map_err(|e| closed_band_refusal(e, &bands, &closes_at));
     if let Attempt::BluntEndsExact(made) = how.attempt {
         made.set(executive.blunt_end_made());
     }
@@ -2564,6 +2569,31 @@ fn local_operation_on(
     Ok(Some(Run::Built { swallowed }))
 }
 
+/// (not upstream, solidcraft#40942) The offset's error `e`, or, where it says that a band of
+/// `bands` collapsed, the band's own refusal, naming how far the move goes before it closes
+/// (`closes_at`, one for each band). The offset leaves a band out and mates its neighbours across
+/// it, and where they do not meet (a blind hole's floor moved out past the hole's mouth) it knows
+/// no size but the distance it was made with, which is half the body's bounding radius here and
+/// has nothing to do with the move.
+fn closed_band_refusal(e: SolidError, bands: &[EliminatedBand], closes_at: &[f64]) -> SolidError {
+    let Some(&OffsetFailure::Collapses { face, .. }) = e.offset_failure() else {
+        return e;
+    };
+    match bands.iter().zip(closes_at).find(|(b, _)| b.face == face) {
+        Some((band, &largest)) => Failure::new(
+            OP,
+            OffsetFailure::FaceCloses {
+                face,
+                beside: band.beside,
+                largest,
+            },
+        )
+        .caused_by(e)
+        .into_error(),
+        None => e,
+    }
+}
+
 /// (not upstream) The local operation's final gate: the body it built is refused when it
 /// fails what its input did not ([`validation::soundness`] of both, `input` measured
 /// before the edit, the body on a private copy):
@@ -2601,7 +2631,11 @@ fn local_operation_on(
 ///
 /// [`OffsetFailure::Unsound`] naming what the body fails; those of the copy and the
 /// measurement.
-fn refuse_unsound(k: &mut Kernel, b: &mut Brep, input: &mut InputStanding) -> Result<()> {
+pub(super) fn refuse_unsound(
+    k: &mut Kernel,
+    b: &mut Brep,
+    input: &mut InputStanding,
+) -> Result<()> {
     use crate::error::offset::Unsoundness;
     let (mut copy, mut found, mut added) = measure_result(k, b, input)?;
     // (not upstream, #37554) a vertex that misses its tolerance by the rounding of a second

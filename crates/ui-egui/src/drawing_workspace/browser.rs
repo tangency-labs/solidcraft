@@ -87,11 +87,12 @@ pub(crate) fn show(app: &mut SolveApp, rows: &mut Rows<'_>, acts: &mut Actions) 
         Node { key: "drawing:browser:source", row: Row { icon: "ws_design", label: &label, name: true, ..Row::default() }, ..Node::default() };
     if branch(app, rows, source, false).0 {
         let name = app.session.doc.name.clone();
+        let shown = crate::i18n::tr_design_name(&name);
         let node = row(
             rows,
             Node {
                 key: "drawing:browser:source-design",
-                row: Row { depth: 1, icon: "ws_design", label: &name, name: true, ..Row::default() },
+                row: Row { depth: 1, icon: "ws_design", label: &name, name: true, shown: Some(&shown), ..Row::default() },
                 ..Node::default()
             },
         );
@@ -208,6 +209,7 @@ fn show_sheet(app: &mut SolveApp, rows: &mut Rows<'_>, acts: &mut Actions, drawi
     let key = format!("drawing:browser:sheet:{}", encode(sheet.id));
     let id = fold_id(app, rows, &key);
     let mut open = rows.ui().data(|data| data.get_temp::<bool>(id)).unwrap_or(selected);
+    let given = crate::i18n::default_sheet_name(&sheet.name);
     // A sheet dropped on this row goes just before this sheet.
     let before = Some(sheet.id);
     let accept = |dragged: &Dragged, zone: Zone| zone == Zone::Before && takes(app, drawing, dragged, before);
@@ -219,8 +221,8 @@ fn show_sheet(app: &mut SolveApp, rows: &mut Rows<'_>, acts: &mut Actions, drawi
                 depth: 1,
                 fold: Some(open),
                 icon: "ws_drawing",
-                label: &sheet.name,
-                name: true,
+                label: given.as_deref().unwrap_or(&sheet.name),
+                name: given.is_none(),
                 selected,
                 mark: if selected { Mark::Here } else { Mark::None },
                 ..Row::default()
@@ -598,12 +600,13 @@ pub(crate) fn view_name(app: &SolveApp, drawing: &Drawing, view: &View, number: 
 /// greyed out.
 pub(crate) fn given_view_name(app: &SolveApp, drawing: &Drawing, view: &View, number: usize) -> String {
     // A view with a label is called what its label says: its name, else what the sheet label
-    // calls it (`DETAIL A`, a section `A-A`), never nothing.
+    // calls it (`DETAIL A`, a section `A-A`) in the drawing's language, never nothing.
     if let Some(label) = &view.label {
         if !label.name.is_empty() {
             return label.name.clone();
         }
-        if let Some(called) = view.called().map(|called| called.trim().to_string()).filter(|called| !called.is_empty() && called != "-") {
+        let called = view.called(&|text| solidcraft_engine::paper_words::resolve(&drawing.language, text));
+        if let Some(called) = called.map(|called| called.trim().to_string()).filter(|called| !called.is_empty() && called != "-") {
             return called;
         }
     }

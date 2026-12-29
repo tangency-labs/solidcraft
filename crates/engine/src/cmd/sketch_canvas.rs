@@ -1097,10 +1097,10 @@ mod tests {
         check(&s);
     }
 
-    /// A piece a join split off a body is named after it, so a canvas on the piece follows the
-    /// body's rename.
+    /// A canvas on a face that a join left on a piece of its own stays on it when the body the face was on
+    /// is renamed, and when the piece is: the piece keeps its name through the first.
     #[test]
-    fn a_canvas_on_a_piece_a_join_splits_off_follows_the_body_rename() {
+    fn a_canvas_on_a_piece_a_join_splits_off_stays_on_it_through_a_rename_of_the_body() {
         let mut s = Session::default();
         for (command, params) in [
             ("parameters.add", json!({"name": "d", "expression": "60 mm"})),
@@ -1122,7 +1122,7 @@ mod tests {
         let check = |s: &Session, body: &str| {
             let state = s.model.state();
             let names: Vec<&str> = state.bodies.iter().map(|b| b.name.as_str()).collect();
-            assert_eq!(names, [body.to_string(), format!("{body} (1)")]);
+            assert_eq!(names, [body, "Body1 (1)"]);
             let (vals, _) = s.doc.param_values();
             let plane = s.doc.canvas_plane(&vals, &s.doc.canvases[0], &state).unwrap_or_else(|e| panic!("{body}: {e}"));
             assert!((plane.origin.z - 20.0).abs() < 1e-9, "{body}: {:?}", plane.origin);
@@ -1132,6 +1132,10 @@ mod tests {
         check(&s, "Board");
         s.execute("edit.undo", &json!({})).unwrap();
         check(&s, "Body1");
+        s.execute("body.rename", &json!({"body": "Body1 (1)", "name": "Post"})).unwrap();
+        let (vals, _) = s.doc.param_values();
+        let plane = s.doc.canvas_plane(&vals, &s.doc.canvases[0], &s.model.state()).unwrap();
+        assert!((plane.origin.z - 20.0).abs() < 1e-9, "{:?}", plane.origin);
     }
 
     #[test]
@@ -1256,6 +1260,28 @@ mod tests {
         assert_eq!(left(&s), [second, alone]);
         s.execute("selection.delete", &json!({"canvases": ["Alone", second.to_string()]})).unwrap();
         assert!(s.doc.canvases.is_empty());
+    }
+
+    /// A canvas given twice in one `selection.delete` goes once, with the answer and the one undo
+    /// step of giving it once: a canvas named like its id stays (#9738).
+    #[test]
+    fn a_canvas_given_twice_to_delete_takes_no_canvas_named_like_its_id() {
+        let mut s = Session::default();
+        let path = png(10, 10);
+        let mut insert = |name: &str| s.execute("canvas.insert", &json!({"path": path, "name": name})).unwrap()["canvas"].as_u64().unwrap();
+        let first = insert("Plan");
+        let (namesake, alone) = (insert(&first.to_string()), insert("Alone"));
+        let left = |s: &Session| s.doc.canvases.iter().filter_map(|c| c.id.number()).collect::<Vec<_>>();
+        let once = s.execute("selection.delete", &json!({"canvases": [first]})).unwrap();
+        s.execute("edit.undo", &json!({})).unwrap();
+        for canvases in [json!([first, first]), json!(["Plan", first]), json!([first, "Plan"])] {
+            let depth = s.undo.len();
+            let r = s.execute("selection.delete", &json!({"canvases": canvases})).unwrap();
+            assert_eq!(left(&s), [namesake, alone], "{canvases}");
+            assert_eq!(r, once, "{canvases}: the answer");
+            assert_eq!(s.undo.len(), depth + 1, "{canvases}: one undo step");
+            s.execute("edit.undo", &json!({})).unwrap();
+        }
     }
 
     /// A locked canvas (#12310) refuses a move, a resize, a turn, a flip, Calibrate and Delete,
@@ -1754,6 +1780,33 @@ mod tests {
             assert_eq!(sketch.curves.iter().filter(|c| c.construction).count(), 4, "four construction sides");
             assert!(s.execute("canvas.frame_sketch", &json!({"canvas": id})).is_err(), "already anchored");
         }
+    }
+
+    /// Before a sketch goes, `timeline.dependents` and the dry run of `selection.delete` name the
+    /// canvases that take their size and place from it (#24348). Other features name none, nor does
+    /// a delete that takes the canvas too.
+    #[test]
+    fn deleting_a_sketch_says_which_canvases_follow_it() {
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length": 40, "width": 30, "height": 10, "corner": [0, 0, 0], "name": "Base"})).unwrap();
+        let r = s.execute("canvas.insert", &json!({"path": png(40, 20), "plane": "XY", "width": 20})).unwrap();
+        let id = r["canvas"].as_u64().unwrap();
+        let sketch = s.execute("canvas.frame_sketch", &json!({"canvas": id})).unwrap()["sketch"].as_u64().unwrap();
+        if s.active_sketch.is_some() {
+            s.execute("sketch.finish", &json!({})).unwrap();
+        }
+        let name = s.doc.canvases[0].name.clone();
+        let deps = s.execute("timeline.dependents", &json!({"feature": sketch})).unwrap();
+        assert_eq!((&deps["lost_canvases"], &deps["would_fail"]), (&json!([name]), &json!([])), "{deps}");
+        assert!(s.execute("timeline.dependents", &json!({"feature": "Base"})).unwrap().get("lost_canvases").is_none());
+        let items = json!([{"type": "feature", "id": sketch}]);
+        let dry = s.execute("selection.delete", &json!({"items": items, "dry_run": true})).unwrap();
+        assert_eq!(dry["lost_canvases"], json!([name]), "{dry}");
+        let both = s.execute("selection.delete", &json!({"items": items, "canvases": [id], "dry_run": true})).unwrap();
+        assert!(both.get("lost_canvases").is_none(), "{both}");
+        let done = s.execute("selection.delete", &json!({"items": items})).unwrap();
+        assert_eq!(done["lost_canvases"], json!([name]), "{done}");
+        assert!(s.doc.feature(sketch).is_none() && s.doc.canvases.len() == 1, "the canvas stays");
     }
 
     /// An image put into the sketch being edited with `frame` gets its rectangle in that sketch,

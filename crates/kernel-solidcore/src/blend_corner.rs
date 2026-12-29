@@ -1097,6 +1097,79 @@ mod tests {
         assert!((v - (before - removed)).abs() < 1e-6 * before, "{v} vs {}", before - removed);
     }
 
+    #[test]
+    fn reblend_between_unequal_rims_keeps_the_upright_and_both_mitre_origins() {
+        let block = box_solid(Vec3::ZERO, Vec3::new(30.0, 20.0, 12.0)).unwrap();
+        let rim = |z| [Vec3::new(15.0, 0.0, z), Vec3::new(30.0, 10.0, z), Vec3::new(15.0, 20.0, z), Vec3::new(0.0, 10.0, z)];
+        let top = fillet(&block, &rim(12.0), 2.5).unwrap();
+        let both = fillet(&top, &rim(0.0), 5.0).unwrap();
+        let pick = [Vec3::new(30.0, 20.0, 7.25)];
+        let (edges, _) = crate::blend_smlib::picked_edges(&both, &pick).unwrap();
+        let upright = edges[0];
+        let (later, _) = later_corners(&both, &edges, &[5.0], crate::FilletTurn::Auto, OnRecord::All).unwrap().unwrap();
+        assert_eq!(later.seams.len(), 2);
+        let (rounded, dropped) = crate::blend_smlib::fillet_removing(&both, &pick, 5.0, crate::FilletTurn::Auto).unwrap();
+        assert!(dropped.is_empty());
+        assert!(rounded.validity().is_empty(), "{:?}", rounded.validity());
+        assert_eq!(rounded.rounds().unwrap().1, &[(upright, 5.0)]);
+        let h = rounded.history().expect("history over the body with both rims");
+        let origin = |edge| FaceOrigin::Edge { operand: 0, edge };
+        let made: Vec<_> = (0..h.faces.len()).filter(|&i| h.faces[i].change == Change::Generated).collect();
+        assert_eq!(made.len(), 3);
+        let cylinder = made.iter().copied().find(|&i| h.faces[i].origins == [origin(upright)]).unwrap();
+        let levels = round_levels(&rounded);
+        assert_eq!(levels.len(), 3);
+        let over_block = &levels[2].1;
+        let (original, _) = crate::blend_smlib::picked_edges(&block, &pick).unwrap();
+        let original_upright = origin(original[0]);
+        assert_eq!(over_block.faces[cylinder].origins, [original_upright]);
+        let topology = rounded.topology();
+        for seam in later.seams {
+            let patch = made.iter().copied().find(|&i| h.faces[i].origins.contains(&origin(seam))).unwrap();
+            assert_eq!(h.faces[patch].origins.len(), 2);
+            assert!(h.faces[patch].origins.contains(&origin(upright)));
+            assert!(!h.edges.iter().any(|e| e.origins.contains(&EdgeOrigin::Edge { operand: 0, edge: seam })));
+
+            // Read adjacency from the two bodies. Swapping the patches' seam labels
+            // would name the other rim's strips, even with both seams accounted for.
+            let sides = topology.face_edge_loops(patch).unwrap();
+            let neighbours: BTreeSet<_> =
+                sides.iter().flatten().flat_map(|&(e, _)| topology.edge_faces(e as usize)).filter(|&i| i != patch).collect();
+            assert!(neighbours.contains(&cylinder));
+
+            // The lower R5 ball has three neighbours and the upper R2.5 torus
+            // four. Pick their rim edges independently on the sharp block.
+            let z = match neighbours.len() {
+                3 => 0.0,
+                4 => 12.0,
+                _ => panic!("unexpected patch neighbours {neighbours:?}"),
+            };
+            let (rim_edges, _) = crate::blend_smlib::picked_edges(&block, &rim(z)[1..=2]).unwrap();
+            let mut expected = [origin(rim_edges[0]), origin(rim_edges[1])];
+            expected.sort_unstable();
+            let strips = both.topology().edge_faces(seam);
+            assert_eq!(strips.len(), 2);
+            let mut adjacent = Vec::new();
+            for face in strips {
+                let strip = neighbours.iter().copied().find(|&i| h.faces[i].origins == [FaceOrigin::Face { operand: 0, face }]).unwrap();
+                let origins = &over_block.faces[strip].origins;
+                assert_eq!(origins.len(), 1);
+                adjacent.push(origins[0]);
+            }
+            adjacent.sort_unstable();
+            assert_eq!(adjacent, expected);
+            let mut patch_origins = [original_upright, expected[0], expected[1]];
+            patch_origins.sort_unstable();
+            assert_eq!(over_block.faces[patch].origins, patch_origins);
+        }
+        // Each of the six planes and eight earlier strips still has one face of its own.
+        assert_eq!(both.face_count(), 14);
+        for face in 0..both.face_count() {
+            let from = FaceOrigin::Face { operand: 0, face };
+            assert_eq!(h.faces.iter().filter(|p| p.origins == [from]).count(), 1);
+        }
+    }
+
     /// Re-blending earlier rounds with a later fillet whose [`crate::FilletTurn`] differs must
     /// keep each earlier Turn corner's own turn choice and preserve rebased history across
     /// sequential corners:
