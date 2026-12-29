@@ -2675,10 +2675,8 @@ impl Assembly<'_> {
         };
         let outer = super::largest_loop(&areas.iter().map(|(_, size)| *size).collect::<Vec<_>>())?;
         for (i, (together, size)) in areas.iter().enumerate() {
-            if together.iter().filter_map(|li| loops.get(*li)).flatten().any(|(e, _)| rim.contains(e)) {
-                if (*size)?.clockwise() != Some(i != outer) {
-                    return Some(false);
-                }
+            if together.iter().filter_map(|li| loops.get(*li)).flatten().any(|(e, _)| rim.contains(e)) && (*size)?.clockwise() != Some(i != outer) {
+                return Some(false);
             }
         }
         Some(true)
