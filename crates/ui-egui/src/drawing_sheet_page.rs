@@ -325,11 +325,9 @@ pub struct Page {
     /// The parts list under the pointer on the last frame. A table is not one of the selection's
     /// objects, so a right-click's menu finds it here ([`parts_list_under`]).
     parts_list: Option<u64>,
-    /// What the last frame drew, in paint order: a right-click's menu lists what is under the
-    /// pointer from it ([`all_under`]).
+    /// What the last frame drew, in paint order: Select Other lists what is under the
+    /// pointer from it ([`everything_under`]).
     objects: Arc<[SheetObject]>,
-    /// What the pointer is on in that list: lit alone on the sheet, to tell it from what covers it.
-    listed: Option<Under>,
     /// What was chosen from that list last, and the list: a right-click that finds the same objects
     /// again is about it.
     chosen: Option<(Vec<Under>, Under)>,
@@ -362,7 +360,6 @@ impl Default for Page {
             hover: None,
             parts_list: None,
             objects: Arc::from([]),
-            listed: None,
             chosen: None,
             drawn_at: None,
             shown: None,
@@ -525,7 +522,7 @@ pub(crate) fn parts_list_under(app: &SolveApp) -> Option<u64> {
     app.drawing_workspace.page.parts_list
 }
 
-/// Something under the pointer on the sheet, as its menu's Select Other lists it.
+/// Something under the pointer on the sheet, as Select Other lists it.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Under {
     /// An object of the drawing, by its id.
@@ -544,27 +541,61 @@ impl Under {
     }
 }
 
-/// Every object of the open drawing under screen point `at` on the sheet the last frame drew: what
-/// a click there selects first, then what lies beneath it.
-pub(crate) fn all_under(app: &SolveApp, at: Pos2) -> Vec<u64> {
+/// One row of Select Other on a sheet.
+#[derive(Clone, Debug)]
+pub(crate) struct Listed {
+    pub under: Under,
+    /// Its name in the browser.
+    pub label: String,
+    pub icon: &'static str,
+}
+
+/// Everything under screen point `at` on the sheet the last frame drew: what a click there selects
+/// first, then what lies beneath it. An automatic centre mark or line comes before the view it is
+/// part of and after what is placed over that; beneath a table, which isn't selected, none is found.
+pub(crate) fn everything_under(app: &SolveApp, at: Pos2) -> Vec<Under> {
     let page = &app.drawing_workspace.page;
     let (Some((_, on_screen)), Ok(drawing)) = (page.drawn_at, app.session.drawing(drawing_scene::CMD)) else { return Vec::new() };
-    let hits = drawing_scene::hits(&page.objects, on_screen.paper(at), HOVER_BAND / on_screen.scale);
-    hits.into_iter().map(|hit| hit.object).filter(|object| drawing.has_object(*object)).collect()
+    let point = on_screen.paper(at);
+    let hits = drawing_scene::hits(&page.objects, point, HOVER_BAND / on_screen.scale);
+    let covered = hits.first().is_some_and(|hit| matches!(hit.kind, ObjectKind::PartsList | ObjectKind::RevisionTable));
+    let mut all: Vec<_> = hits.into_iter().map(|hit| hit.object).filter(|object| drawing.has_object(*object)).collect();
+    let beneath = all.split_off(all.iter().take_while(|object| drawing.view(**object).is_none()).count());
+    let marks = if covered { Vec::new() } else { auto_marks::all_at(app, point, on_screen) };
+    let marks = marks.iter().map(|mark| Under::AutoMark(auto_marks::Which::of(mark)));
+    all.into_iter().map(Under::Object).chain(marks).chain(beneath.into_iter().map(Under::Object)).collect()
 }
 
-/// Light `under` alone on the sheet from the next frame on, or what is hovered and selected again.
-/// Whether that changes anything.
-pub(crate) fn light_listed(app: &mut SolveApp, under: Option<Under>) -> bool {
-    let listed = &mut app.drawing_workspace.page.listed;
-    let changed = *listed != under;
-    *listed = under;
-    changed
+/// The rows of Select Other at screen point `at`: [`everything_under`] it, by name.
+pub(crate) fn listed_under(app: &SolveApp, at: Pos2) -> Vec<Listed> {
+    let Some(sheet) = active_sheet(app) else { return Vec::new() };
+    let row = |under: Under| {
+        let (label, icon) = match &under {
+            Under::Object(id) => crate::drawing_workspace::browser::object_name(app, sheet, *id)?,
+            Under::AutoMark(mark) if mark.line => (tr!(app, "ui.drawing_panel.center_line").to_owned(), "drawing_centre_line"),
+            Under::AutoMark(_) => (tr!(app, "ui.drawing_panel.center_mark").to_owned(), "drawing_centre_mark"),
+        };
+        Some(Listed { under, label, icon })
+    };
+    everything_under(app, at).into_iter().filter_map(row).collect()
 }
 
-/// Keep `chosen` from `list` for the next right-click there ([`chosen_from`]).
-pub(crate) fn keep_chosen(app: &mut SolveApp, list: Vec<Under>, chosen: Under) {
-    app.drawing_workspace.page.chosen = Some((list, chosen));
+/// Select `under`, chosen in Select Other opened at `at`: with `add` beside what is selected, with
+/// `toggle` out of it if it is in. An automatic mark takes the selection's place.
+pub(crate) fn choose(app: &mut SolveApp, at: Pos2, under: Under, add: bool, toggle: bool) {
+    let list = everything_under(app, at);
+    match &under {
+        Under::Object(object) => {
+            let Ok(drawing) = app.session.drawing(drawing_scene::CMD).map(|drawing| drawing.id) else { return };
+            crate::viewport::select(app, Some(solidcraft_engine::Sel::Drawing { drawing, object: *object }), add, toggle);
+        }
+        Under::AutoMark(which) => {
+            if let Some(mark) = auto_marks::find(app, which) {
+                auto_marks::pick(app, mark);
+            }
+        }
+    }
+    app.drawing_workspace.page.chosen = Some((list, under));
 }
 
 /// What was chosen from the things in `list` last, while it is still selected: the menu opened on
@@ -605,20 +636,15 @@ pub(crate) fn clear_view_selection(app: &mut SolveApp) -> bool {
     view_tools::clear(app) || auto_marks::clear(app)
 }
 
-/// The automatic centre mark or line under screen point `at` on the sheet the last frame drew,
-/// inside its view: `None` where something placed on the view is under the pointer (#34859).
-pub(crate) fn auto_marks_under(app: &SolveApp, at: Pos2) -> Vec<drawing_scene::AutoMarkState> {
-    let Some((_, on_screen)) = app.drawing_workspace.page.drawn_at else { return Vec::new() };
-    let over_placed = match &app.drawing_workspace.page.hover {
+/// Whether the pointer was on something placed on a view, or beside one, on the last frame: it
+/// covers the view's automatic centre marks and lines (#34859).
+pub(crate) fn over_placed(app: &SolveApp) -> bool {
+    match &app.drawing_workspace.page.hover {
         Some(solidcraft_engine::Sel::Drawing { object, .. }) => {
             app.session.drawing(drawing_scene::CMD).ok().is_none_or(|drawing| drawing.view(*object).is_none())
         }
         _ => false,
-    };
-    if over_placed {
-        return Vec::new();
     }
-    auto_marks::all_at(app, on_screen.paper(at), on_screen)
 }
 
 /// The sheet's selected drawing view, shared by every camera that shows that sheet.
@@ -843,7 +869,9 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
     ui.painter().rect_filled(canvas, 0.0, stage);
     app.viewport.rect = Some(canvas);
     crate::viewport::refresh_layout(app, ui.ctx());
-    let response = ui.allocate_rect(canvas, Sense::click_and_drag());
+    // While Select Other is open, a press beside it only closes it, and only its row lights up.
+    let listing = crate::select_other::is_open(app);
+    let response = ui.allocate_rect(canvas, if listing { Sense::hover() } else { Sense::click_and_drag() });
     let (view, working) = match scene_for_frame(app, sheet) {
         Ok(view) => view,
         Err(e) => {
@@ -939,7 +967,7 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
     if app.drawing_workspace.page_view != 0 {
         crate::scenario::publish_rect(&format!("sheet:paper:{}", app.drawing_workspace.page_view), sheet_rect);
     }
-    let hover_screen = response.hover_pos().filter(|p| !crate::shell::covered(app, *p));
+    let hover_screen = response.hover_pos().filter(|p| !listing && !crate::shell::covered(app, *p));
     // Views and annotations use sheet coordinates throughout the unobstructed canvas.
     // Preview them with the same clip as their ink. Images and the title block stay on paper.
     let hover = hover_screen.map(|p| at.paper(p)).filter(|p| p.is_finite());
@@ -1094,7 +1122,7 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
         hit.filter(|hit| hit.kind == ObjectKind::PartsList && hovered_object == Some(hit.object)).map(|hit| hit.object);
     app.drawing_workspace.page.drawn_at = Some((sheet, at));
     app.drawing_workspace.page.objects = view.objects.clone();
-    // A choice from the menu's list ends with its selection: selecting the same object again later,
+    // A choice from Select Other ends with its selection: selecting the same object again later,
     // on its own, says nothing about what covers it elsewhere.
     if app.drawing_workspace.page.chosen.as_ref().is_some_and(|(_, chosen)| !chosen.is_selected(app)) {
         app.drawing_workspace.page.chosen = None;
@@ -1162,8 +1190,9 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
         lit.push(balloon_id);
     }
     lit.extend(hit.filter(|hit| drawing.has_object(hit.object) || view_tools::placed(hit.kind)).map(|hit| hit.object));
-    // The menu's list of what is under the pointer lights the one it is on, and nothing else.
-    match &app.drawing_workspace.page.listed {
+    // Select Other lights what its row stands for, and nothing else, to tell it from what covers it.
+    let listed = crate::select_other::hovered_on_sheet(app).cloned();
+    match &listed {
         Some(Under::Object(object)) => lit = vec![*object],
         Some(Under::AutoMark(_)) => lit.clear(),
         None => {}
@@ -1174,7 +1203,7 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
     {
         marks.paint_lit(&painter, &at, visible, ppp as f32, &app.drawing_workspace.page.pictures, &view.objects, &lit, t.accent);
     }
-    match &app.drawing_workspace.page.listed {
+    match &listed {
         Some(Under::Object(_)) => {}
         Some(Under::AutoMark(which)) => auto_marks::paint_listed(app, &painter, at, which),
         None => auto_marks::paint_lit(app, &painter, at, hovered_mark.as_ref()),
@@ -1233,6 +1262,7 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
     // them to that view. The sheet draws no frame-rate readout for the panel to stack on.
     if !app.viewport.card {
         app.frame_rate.top = None;
+        crate::select_other::show(app, ui.ctx());
         crate::operations::show(app, ui, canvas);
     }
     // The shared toasts, as the model and render pages show them: what a command or an export or

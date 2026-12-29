@@ -141,6 +141,7 @@ pub fn enter(app: &mut SolveApp, drawing: bool) -> Result<(), String> {
             app.drawing_workspace.previous_tab = Some(app.ui.tab.clone());
             app.ui.tab = "DRAWING LAYOUT".into();
             swap_selection(app);
+            crate::select_other::close(app);
             sync_history(app);
             open_a_drawing(app);
         }
@@ -149,6 +150,7 @@ pub fn enter(app: &mut SolveApp, drawing: bool) -> Result<(), String> {
         // being edited, for when Drawing is entered again: the model's commands work with either.
         app.ui.tab = app.drawing_workspace.previous_tab.take().unwrap_or_else(|| "MODEL".into());
         swap_selection(app);
+        crate::select_other::close(app);
         sync_history(app);
         app.drawing_workspace.options = None;
         app.drawing_workspace.margins = None;

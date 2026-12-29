@@ -55,7 +55,7 @@ pub(crate) fn find(app: &SolveApp, which: &Which) -> Option<AutoMarkState> {
 }
 
 /// Whether `which` is the mark picked on the sheet.
-pub(super) fn is_picked(app: &SolveApp, which: &Which) -> bool {
+pub(crate) fn is_picked(app: &SolveApp, which: &Which) -> bool {
     picked(app).is_some_and(|mark| which.is(mark))
 }
 
@@ -105,7 +105,7 @@ pub(crate) fn picked(app: &SolveApp) -> Option<&AutoMarkState> {
 }
 
 /// Let go of the picked mark (Escape, or a click on empty paper): whether one was picked.
-pub(super) fn clear(app: &mut SolveApp) -> bool {
+pub(crate) fn clear(app: &mut SolveApp) -> bool {
     app.drawing_workspace.page.auto_marks.picked.take().is_some()
 }
 
@@ -134,7 +134,7 @@ pub(super) fn paint_lit(app: &SolveApp, painter: &egui::Painter, on: OnScreen, h
     paint(painter, on, picked.into_iter().chain(hover), t.accent, t.space_2);
 }
 
-/// Paint `which` alone, for the row of the menu the pointer is on.
+/// Paint `which` alone, for the row of Select Other the pointer is on.
 pub(super) fn paint_listed(app: &SolveApp, painter: &egui::Painter, on: OnScreen, which: &Which) {
     let t = solidcraft_theme::Tokens::get();
     paint(painter, on, find(app, which).as_ref(), t.accent, t.space_2);

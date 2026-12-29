@@ -814,11 +814,11 @@ fn a_right_click_lists_every_object_under_the_pointer_and_keeps_the_chosen_one()
     let view_name = crate::drawing_workspace::browser::name_of(&h.app, front).unwrap();
     let middle = h.app.drawing_workspace.page.objects.iter().find(|o| o.object == note).unwrap().bounds_mm.center();
     let at = on_screen(middle.x, middle.y);
-    let others = |h: &Harness| -> Vec<String> {
-        let menu = crate::context_menu::describe(&h.app);
-        let rows = menu["items"].as_array().cloned().unwrap_or_default();
-        let flyout = rows.into_iter().find(|item| item["label"] == "Select Other").unwrap_or_default();
-        flyout["children"].as_array().into_iter().flatten().filter_map(|item| item["label"].as_str().map(str::to_owned)).collect()
+    // The menu's Select Other opens the list the model view has, where the right-click was.
+    let others = |h: &mut Harness| -> Vec<String> {
+        crate::context_menu::pick(&mut h.app, "Select Other…").unwrap();
+        h.frames(3);
+        listed_rows(h)
     };
     let picked = |h: &Harness| -> Vec<u64> {
         h.app.session.selection.iter().filter_map(|s| if let Sel::Drawing { object, .. } = s { Some(*object) } else { None }).collect()
@@ -831,59 +831,93 @@ fn a_right_click_lists_every_object_under_the_pointer_and_keeps_the_chosen_one()
 
     right_click(&mut h, at, false);
     assert_eq!(picked(&h), [note], "the right-click selects the note, the smaller of the two");
-    assert_eq!(others(&h), ["Note 1".to_owned(), view_name.clone()]);
-    crate::context_menu::pick(&mut h.app, &view_name).unwrap();
-    h.frames(3);
+    assert_eq!(others(&mut h), ["Note 1".to_owned(), view_name.clone()]);
+    assert!(picked(&h).is_empty(), "the list picks instead of the right-click");
+    // The row under the pointer lights its object alone.
+    h.step(&json!({"move": {"handle": "select_other:1"}})).unwrap();
+    h.frames(2);
+    assert_eq!(crate::select_other::hovered_on_sheet(&h.app), Some(&Under::Object(front)));
+    choose_row(&mut h, 1, false);
     assert_eq!(picked(&h), [front], "the view beneath it is selected instead");
-    assert!(h.app.viewport.context_menu.is_none());
+    assert!(!crate::select_other::is_open(&h.app));
 
     // The next right-click there is about the view, and still lists both.
     right_click(&mut h, at, false);
     assert_eq!(picked(&h), [front]);
     let first = crate::context_menu::describe(&h.app)["items"][0]["label"].clone();
     assert_eq!(first, "Edit View");
-    assert_eq!(others(&h), ["Note 1".to_owned(), view_name.clone()]);
-    crate::context_menu::pick(&mut h.app, "Note 1").unwrap();
-    h.frames(3);
+    assert_eq!(others(&mut h), ["Note 1".to_owned(), view_name.clone()]);
+    choose_row(&mut h, 0, false);
     assert_eq!(picked(&h), [note]);
 
-    // Elsewhere on the view, only the view is there: no list.
-    right_click(&mut h, on_screen(118.0, 177.0), false);
+    // A press beside the list only closes it, as Esc does.
+    let aside = on_screen(118.0, 177.0);
+    right_click(&mut h, at, false);
+    others(&mut h);
+    h.step(&json!({"click": aside})).unwrap();
+    h.frames(3);
+    assert!(!crate::select_other::is_open(&h.app));
+    assert_eq!(picked(&h), [note]);
+    right_click(&mut h, at, false);
+    others(&mut h);
+    h.step(&json!({"key": "Escape"})).unwrap();
+    h.frames(2);
+    assert!(!crate::select_other::is_open(&h.app));
+    assert_eq!(picked(&h), [note]);
+
+    // Elsewhere on the view, only the view is there.
+    right_click(&mut h, aside, false);
     assert_eq!(picked(&h), [front]);
-    assert_eq!(others(&h), [""; 0]);
-    crate::context_menu::close(&mut h.app);
+    assert_eq!(others(&mut h), [view_name.clone()]);
+    crate::select_other::close(&mut h.app);
 
     // The choice ends with its selection. The view selected later by a click of its own doesn't
     // take the note's right-click.
     right_click(&mut h, at, false);
-    crate::context_menu::pick(&mut h.app, &view_name).unwrap();
-    h.frames(3);
+    others(&mut h);
+    choose_row(&mut h, 1, false);
     assert_eq!(picked(&h), [front]);
     h.app.session.selection.clear();
     h.frames(2);
-    h.step(&json!({"click": on_screen(118.0, 177.0)})).unwrap();
+    h.step(&json!({"click": aside})).unwrap();
     h.frames(3);
     assert_eq!(picked(&h), [front]);
     right_click(&mut h, at, false);
     assert_eq!(picked(&h), [note]);
     crate::context_menu::close(&mut h.app);
 
-    // With Shift held, the chosen one joins what was selected before the click.
+    // With Shift held at the right-click or at the click on the row, the chosen one joins what was
+    // selected before.
     let dimension = h.app.session.drawing("drawing.inspect").unwrap().dimensions[0].id;
     let drawing = h.app.session.drawing("drawing.inspect").unwrap().id;
-    crate::viewport::select(&mut h.app, Some(Sel::Drawing { drawing, object: dimension }), false, false);
-    h.frames(2);
-    right_click(&mut h, at, true);
-    crate::context_menu::pick(&mut h.app, &view_name).unwrap();
-    h.frames(3);
-    assert_eq!(picked(&h), [dimension, front]);
+    for (at_the_menu, at_the_row) in [(true, false), (false, true)] {
+        crate::viewport::select(&mut h.app, Some(Sel::Drawing { drawing, object: dimension }), false, false);
+        h.frames(2);
+        right_click(&mut h, at, at_the_menu);
+        others(&mut h);
+        choose_row(&mut h, 1, at_the_row);
+        assert_eq!(picked(&h), [dimension, front]);
+    }
 
-    // A row lights its object alone, until the menu closes.
-    assert!(light_listed(&mut h.app, Some(Under::Object(front))));
-    assert!(!light_listed(&mut h.app, Some(Under::Object(front))));
-    crate::context_menu::close(&mut h.app);
-    assert_eq!(h.app.drawing_workspace.page.listed, None);
+    // The list belongs to its sheet.
+    right_click(&mut h, at, false);
+    others(&mut h);
+    crate::drawing_workspace::enter(&mut h.app, false).unwrap();
+    h.frames(2);
+    assert!(!crate::select_other::is_open(&h.app));
     assert_eq!(h.app.session.undo.len(), undo, "nothing in the design changed");
+}
+
+/// What Select Other lists on the sheet.
+fn listed_rows(h: &Harness) -> Vec<String> {
+    let list = crate::select_other::describe(&h.app);
+    list["rows"].as_array().into_iter().flatten().filter_map(|row| row["label"].as_str().map(str::to_owned)).collect()
+}
+
+/// Click row `i` of the open Select Other.
+fn choose_row(h: &mut Harness, i: usize, shift: bool) {
+    h.step(&json!({"click": {"handle": format!("select_other:{i}")}, "shift": shift})).unwrap();
+    h.frames(3);
 }
 
 /// A right-click on the sheet opens the menu a sketch's right-click opens: it selects what is under
@@ -10842,16 +10876,17 @@ fn an_automatic_centre_line_is_picked_hidden_and_shown_again() {
     // the line is chosen, whose row comes first (#37120).
     h.step(&json!({"click": on_line, "button": "right"})).unwrap();
     h.frames(3);
-    let name = crate::drawing_workspace::browser::name_of(&h.app, solidcraft_engine::doc::ids::decode(&view).unwrap()).unwrap();
-    crate::context_menu::pick(&mut h.app, &name).unwrap();
+    crate::context_menu::pick(&mut h.app, "Select Other…").unwrap();
     h.frames(3);
+    choose_row(&mut h, 1, false);
     assert!(auto_marks::picked(&h.app).is_none());
     assert_eq!(h.app.session.selection.len(), 1);
     h.step(&json!({"click": on_line, "button": "right"})).unwrap();
     h.frames(3);
     assert_eq!(menu_labels(&h).first().map(String::as_str), Some("Edit View"));
-    crate::context_menu::pick(&mut h.app, crate::context_menu::SELECT_ON_SHEET).unwrap();
+    crate::context_menu::pick(&mut h.app, "Select Other…").unwrap();
     h.frames(3);
+    choose_row(&mut h, 0, false);
     assert!(auto_marks::picked(&h.app).is_some_and(|mark| mark.line), "the line is picked again");
     assert!(h.app.session.selection.is_empty());
 
@@ -10926,45 +10961,46 @@ fn select_other_tells_marks_apart_and_adds_to_what_was_selected() {
     let right_click = |h: &mut Harness, at: [f32; 2], shift: bool| {
         h.step(&json!({"click": at, "button": "right", "shift": shift})).unwrap();
         h.frames(3);
-        crate::context_menu::sheet_under_rows(&h.app)
     };
-    let choose = |h: &mut Harness, row: &crate::ui_kit::Item| {
-        let at = h.app.viewport.context_menu.unwrap();
-        crate::context_menu::select_listed(&mut h.app, row, at);
-        crate::context_menu::close(&mut h.app);
+    let others = |h: &mut Harness| -> Vec<String> {
+        crate::context_menu::pick(&mut h.app, "Select Other…").unwrap();
         h.frames(3);
+        listed_rows(h)
     };
     let picked = |h: &Harness| -> Vec<u64> {
         h.app.session.selection.iter().filter_map(|s| if let Sel::Drawing { object, .. } = s { Some(*object) } else { None }).collect()
     };
     let line_of = |h: &Harness| auto_marks::picked(&h.app).map(|mark| mark.view);
 
-    let rows = right_click(&mut h, on_lines, false);
-    assert_eq!(rows.iter().filter(|row| row.label == "Center Line").count(), 2, "{rows:?}");
-    assert_eq!(rows.len(), 4);
+    right_click(&mut h, on_lines, false);
     let first = line_of(&h).expect("the right-click picks the line on top");
     let other = views[usize::from(views[0] == first)];
-    choose(&mut h, &rows[1]);
-    assert_eq!(line_of(&h), Some(other), "the line beneath it is picked");
-    let rows = right_click(&mut h, on_lines, false);
-    assert_eq!(line_of(&h), Some(other), "and the next right-click is about it");
+    let rows = others(&mut h);
+    assert_eq!(&rows[..2], ["Center Line"; 2], "{rows:?}");
     assert_eq!(rows.len(), 4);
+    assert_eq!(line_of(&h), None, "the list picks instead of the right-click");
+    choose_row(&mut h, 1, false);
+    assert_eq!(line_of(&h), Some(other), "the line beneath it is picked");
+    right_click(&mut h, on_lines, false);
+    assert_eq!(line_of(&h), Some(other), "and the next right-click is about it");
+    assert_eq!(others(&mut h).len(), 4);
 
     // The view beneath, chosen on the lines, is no choice where only the two views lie.
-    choose(&mut h, &rows[3]);
+    choose_row(&mut h, 3, false);
     let beneath = picked(&h);
     assert_eq!(beneath.len(), 1);
-    let rows = right_click(&mut h, on_screen(middle.x, middle.y + 6.0), false);
-    assert_eq!(rows.len(), 2);
+    right_click(&mut h, on_screen(middle.x, middle.y + 6.0), false);
     assert_ne!(picked(&h), beneath, "the view on top is taken there");
-    crate::context_menu::close(&mut h.app);
+    assert_eq!(others(&mut h).len(), 2);
+    crate::select_other::close(&mut h.app);
 
     // With Shift, the view joins the note, and stays what the next right-click is about.
     crate::viewport::select(&mut h.app, Some(Sel::Drawing { drawing, object: note }), false, false);
     h.frames(2);
-    let rows = right_click(&mut h, on_lines, true);
+    right_click(&mut h, on_lines, true);
     assert!(picked(&h).is_empty() && line_of(&h).is_some(), "the line is picked in the note's place");
-    choose(&mut h, &rows[3]);
+    others(&mut h);
+    choose_row(&mut h, 3, false);
     assert_eq!(picked(&h), [note, beneath[0]]);
     right_click(&mut h, on_lines, false);
     assert_eq!(picked(&h), [note, beneath[0]]);
