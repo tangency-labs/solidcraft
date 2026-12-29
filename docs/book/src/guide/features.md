@@ -1056,6 +1056,13 @@ while you pick. The handles move to the new pivot and the preview resumes. The p
 saved as **Custom** coordinates, which you can also type or edit. **OK** applies the
 preview; **Esc** discards it.
 
+While **Scale** is open, a box shows round the picked bodies at the size they get, with square grips
+to pull. With **Uniform** the grip is at the corner farthest from the base point; with **Per axis**
+each of the three faces away from the base point has one, for its own axis. The base point stays
+where it is, and the factor moves in steps of 0.05. Hold Alt or Ctrl to pull freely. If the factor
+is the name of a parameter, the pull changes that parameter when you press **OK**; a formula has no
+grip.
+
 Press **Delete** on anything selected (bodies, faces, sketches, features, planes, components,
 canvases). It runs as one undoable step and lists the features that would go with it or fail.
 

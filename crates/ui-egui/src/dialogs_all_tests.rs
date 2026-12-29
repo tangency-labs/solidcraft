@@ -1643,6 +1643,301 @@ fn scale_takes_a_factor_per_axis() {
     assert!((size(&h) - Vec3::new(30.0, 30.0, 30.0)).len() < 1e-6, "{:?}", size(&h));
 }
 
+/// Scale's window open on boxes of 20 mm at `corners`, all picked, about the vertex `base` (their
+/// centre without one), with every factor 1.
+fn scale_window(corners: &[[f64; 3]], base: Option<Vec3>, size: (f32, f32)) -> Harness {
+    let mut h = Harness::new();
+    h.call("ui.resize", json!({"width": size.0, "height": size.1}));
+    h.app.home.open = false;
+    for corner in corners {
+        h.app.run("solid.box", json!({"length": 20, "width": 20, "height": 20, "corner": corner})).unwrap();
+    }
+    h.frames(3);
+    h.app.animate_view("fit");
+    h.frames(40);
+    h.app.start("solid.scale");
+    let bodies: Vec<_> = h.app.session.model.state().bodies.iter().map(|b| b.name.clone()).collect();
+    let d = h.app.dialog.as_mut().unwrap();
+    d.inputs[0].items = bodies.iter().map(|name| Sel::Body { name: name.clone() }).collect();
+    d.inputs[1].items = base.map(|point| Sel::Vertex { body: bodies[0].clone(), point }).into_iter().collect();
+    let Kind::Scale { factor, factor_x, factor_y, factor_z, .. } = &mut d.kind else { panic!("not the Scale dialog") };
+    for text in [factor, factor_x, factor_y, factor_z] {
+        *text = "1".into();
+    }
+    h.frames_after_preview(3);
+    h
+}
+
+fn grip_at(h: &mut Harness, name: &str) -> egui::Pos2 {
+    let [x, y] = h.at(&json!({"handle": format!("scale:{name}")})).unwrap();
+    egui::pos2(x as f32, y as f32)
+}
+
+fn grip_button(pos: egui::Pos2, pressed: bool, modifiers: egui::Modifiers) -> egui::Event {
+    egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers }
+}
+
+/// Take grip `name` and move the pointer by as much as takes the model point `from` to `to`; the
+/// button stays down.
+fn pull_grip(h: &mut Harness, name: &str, from: Vec3, to: Vec3, modifiers: egui::Modifiers) -> egui::Pos2 {
+    let grip = grip_at(h, name);
+    let shown = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
+    let end = grip + (shown.to_screen(to).unwrap() - shown.to_screen(from).unwrap());
+    h.frame_with_modifiers(vec![egui::Event::PointerMoved(grip)], modifiers);
+    h.frame_with_modifiers(vec![grip_button(grip, true, modifiers)], modifiers);
+    for part in [0.3, 0.7, 1.0] {
+        h.frame_with_modifiers(vec![egui::Event::PointerMoved(grip + (end - grip) * part)], modifiers);
+    }
+    end
+}
+
+fn drag_grip(h: &mut Harness, name: &str, from: Vec3, to: Vec3) {
+    let none = egui::Modifiers::NONE;
+    let end = pull_grip(h, name, from, to, none);
+    h.frame_with(vec![grip_button(end, false, none)]);
+    h.frames_after_preview(2);
+}
+
+fn scale_texts(h: &Harness) -> [String; 4] {
+    let Some(Kind::Scale { factor, factor_x, factor_y, factor_z, .. }) = h.app.dialog.as_ref().map(|d| &d.kind) else {
+        panic!("not the Scale dialog")
+    };
+    [factor, factor_x, factor_y, factor_z].map(Clone::clone)
+}
+
+fn set_per_axis(h: &mut Harness) {
+    let Some(Kind::Scale { per_axis, .. }) = h.app.dialog.as_mut().map(|d| &mut d.kind) else { panic!("not the Scale dialog") };
+    *per_axis = true;
+    h.frames_after_preview(3);
+}
+
+fn press_ok(h: &mut Harness) {
+    h.step(&json!({"widget": "OK"})).unwrap();
+    h.frames_after_preview(4);
+    assert!(h.app.dialog.is_none(), "OK closes the window: {:?}", h.app.status);
+}
+
+/// The volume and the exact box of body `i`.
+fn scaled_body(h: &Harness, i: usize) -> (f64, Vec3, Vec3) {
+    let state = h.app.session.model.state();
+    let body = &state.bodies[i].body;
+    let b = body.exact_bounds().unwrap();
+    (solidcraft_engine::doc::kernel::measure(body).unwrap().volume, b.min, b.max)
+}
+
+fn assert_scaled(h: &Harness, i: usize, volume: f64, min: [f64; 3], max: [f64; 3]) {
+    let (v, lo, hi) = scaled_body(h, i);
+    assert!((v - volume).abs() < 1e-6 * volume, "volume {v}, not {volume}");
+    assert!((lo - Vec3::from(min)).len() < 1e-6 && (hi - Vec3::from(max)).len() < 1e-6, "{lo:?} {hi:?}");
+}
+
+const FAR: Vec3 = Vec3 { x: 20.0, y: 20.0, z: 20.0 };
+
+/// #41269: a 20 mm cube about its corner, its opposite corner pulled to where the edge is 30 mm:
+/// 1.5, and the corner it is scaled about stays. Edit Feature has the same grip, at the result's
+/// corner; one Undo takes the Scale away. In both window sizes.
+#[test]
+fn scale_corner_grip_pulls_the_uniform_factor() {
+    for size in [(1280.0, 720.0), (960.0, 600.0)] {
+        let mut h = scale_window(&[[0.0; 3]], Some(Vec3::ZERO), size);
+        let view = h.app.viewport.rect.unwrap();
+        let grip = grip_at(&mut h, "corner");
+        let shown = crate::viewport::projection(&h.app, view);
+        assert!(view.contains(grip) && grip.distance(shown.to_screen(FAR).unwrap()) < 0.5, "{size:?}: {grip:?}");
+        for face in ["x", "y", "z"] {
+            assert!(h.at(&json!({"handle": format!("scale:{face}")})).is_err(), "one grip only");
+        }
+        drag_grip(&mut h, "corner", FAR, FAR * 1.5);
+        assert_eq!(scale_texts(&h)[0], "1.5", "{size:?}");
+        let shown = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
+        assert!(grip_at(&mut h, "corner").distance(shown.to_screen(FAR * 1.5).unwrap()) < 0.5, "the grip is where it was pulled to");
+        press_ok(&mut h);
+        assert_scaled(&h, 0, 27_000.0, [0.0; 3], [30.0; 3]);
+
+        let id = h.app.session.doc.features.last().unwrap().id;
+        h.app.dialog = Some(crate::dialogs::for_feature(&h.app, id, None).unwrap());
+        h.frames_after_preview(4);
+        drag_grip(&mut h, "corner", FAR * 1.5, FAR * 2.0);
+        assert_eq!(scale_texts(&h)[0], "2", "{size:?}");
+        press_ok(&mut h);
+        assert_scaled(&h, 0, 64_000.0, [0.0; 3], [40.0; 3]);
+        h.app.run("edit.undo", json!({})).unwrap();
+        assert_scaled(&h, 0, 27_000.0, [0.0; 3], [30.0; 3]);
+        h.app.run("edit.undo", json!({})).unwrap();
+        assert_scaled(&h, 0, 8_000.0, [0.0; 3], [20.0; 3]);
+        assert_eq!(h.app.session.doc.features.len(), 1, "one Undo removes the Scale");
+    }
+}
+
+/// #41269: by factors per axis each of the three faces away from the base has its grip, and the
+/// one on X pulled 20 mm out makes that factor 2 and leaves the others.
+#[test]
+fn scale_face_grips_pull_one_factor_each() {
+    let mut h = scale_window(&[[0.0; 3]], Some(Vec3::ZERO), (1280.0, 720.0));
+    set_per_axis(&mut h);
+    assert!(h.at(&json!({"handle": "scale:corner"})).is_err());
+    grip_at(&mut h, "y");
+    grip_at(&mut h, "z");
+    let face = Vec3::new(20.0, 10.0, 10.0);
+    drag_grip(&mut h, "x", face, face + Vec3::X * 20.0);
+    assert_eq!(scale_texts(&h)[1..], ["2", "1", "1"]);
+    press_ok(&mut h);
+    assert_scaled(&h, 0, 16_000.0, [0.0; 3], [40.0, 20.0, 20.0]);
+
+    // Edit Feature: Z down to half, X stays.
+    let id = h.app.session.doc.features.last().unwrap().id;
+    h.app.dialog = Some(crate::dialogs::for_feature(&h.app, id, None).unwrap());
+    h.frames_after_preview(4);
+    let top = Vec3::new(20.0, 10.0, 20.0);
+    drag_grip(&mut h, "z", top, top - Vec3::Z * 10.0);
+    assert_eq!(scale_texts(&h)[1..], ["2", "1", "0.5"]);
+    press_ok(&mut h);
+    assert_scaled(&h, 0, 8_000.0, [0.0; 3], [40.0, 20.0, 10.0]);
+}
+
+/// #41269: about the centre, which stays; and no pull reaches zero or the mirror side.
+#[test]
+fn scale_grip_stops_above_zero_and_keeps_the_centre() {
+    let mut h = scale_window(&[[0.0; 3]], None, (1280.0, 720.0));
+    drag_grip(&mut h, "corner", FAR, Vec3::new(15.0, 15.0, 15.0));
+    assert_eq!(scale_texts(&h)[0], "0.5");
+    // Far past the centre, to the other side.
+    let end = pull_grip(&mut h, "corner", FAR, FAR * -3.0, egui::Modifiers::NONE);
+    assert_eq!(scale_texts(&h)[0], "0.05");
+    // Back in the same pull.
+    let from = grip_at(&mut h, "corner");
+    assert!(from.distance(end) > 10.0, "the grip stays on the near side");
+    h.frame_with(vec![grip_button(end, false, egui::Modifiers::NONE)]);
+    h.frames_after_preview(2);
+    let near = Vec3::new(10.5, 10.5, 10.5);
+    drag_grip(&mut h, "corner", near, Vec3::new(15.0, 15.0, 15.0));
+    assert_eq!(scale_texts(&h)[0], "0.5");
+    press_ok(&mut h);
+    assert_scaled(&h, 0, 1_000.0, [5.0; 3], [15.0; 3]);
+}
+
+/// #41269: two bodies share one box and one grip.
+#[test]
+fn scale_grips_go_around_all_picked_bodies() {
+    let mut h = scale_window(&[[0.0; 3], [40.0, 0.0, 0.0]], Some(Vec3::ZERO), (1280.0, 720.0));
+    let far = Vec3::new(60.0, 20.0, 20.0);
+    let shown = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
+    assert!(grip_at(&mut h, "corner").distance(shown.to_screen(far).unwrap()) < 0.5);
+    drag_grip(&mut h, "corner", far, far * 0.5);
+    assert_eq!(scale_texts(&h)[0], "0.5");
+    press_ok(&mut h);
+    assert_scaled(&h, 0, 1_000.0, [0.0; 3], [10.0; 3]);
+    assert_scaled(&h, 1, 1_000.0, [20.0, 0.0, 0.0], [30.0, 10.0, 10.0]);
+}
+
+/// #41269: Escape during a pull puts the factor back and leaves the window open; the next one
+/// closes it. After a pull, Undo in the open window takes the pull back.
+#[test]
+fn scale_pull_goes_back_by_escape_and_undo() {
+    let key = |key, pressed, modifiers| egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers };
+    let escape = |pressed| key(egui::Key::Escape, pressed, egui::Modifiers::NONE);
+    let ctrl = egui::Modifiers { ctrl: true, command: true, ..Default::default() };
+    let mut h = scale_window(&[[0.0; 3]], Some(Vec3::ZERO), (1280.0, 720.0));
+    drag_grip(&mut h, "corner", FAR, FAR * 1.5);
+    let end = pull_grip(&mut h, "corner", FAR * 1.5, FAR * 2.0, egui::Modifiers::NONE);
+    assert_eq!(scale_texts(&h)[0], "2");
+    h.frame_with(vec![escape(true)]);
+    h.frame_with(vec![escape(false)]);
+    assert_eq!(scale_texts(&h)[0], "1.5", "the value before this pull");
+    h.frame_with(vec![egui::Event::PointerMoved(end + egui::vec2(15.0, 5.0))]);
+    assert_eq!(scale_texts(&h)[0], "1.5", "the rest of the pull does nothing");
+    h.frame_with(vec![grip_button(end, false, egui::Modifiers::NONE)]);
+    h.frames_after_preview(2);
+    assert_eq!(scale_texts(&h)[0], "1.5");
+
+    h.frame_with_modifiers(vec![key(egui::Key::Z, true, ctrl)], ctrl);
+    h.frame_with(vec![key(egui::Key::Z, false, egui::Modifiers::NONE)]);
+    h.frames(2);
+    assert_eq!(scale_texts(&h)[0], "1", "the pull before the cancelled one");
+    assert_eq!(h.app.session.doc.features.len(), 1);
+    h.frame_with(vec![escape(true)]);
+    h.frame_with(vec![escape(false)]);
+    assert!(h.app.dialog.is_none(), "with no pull, Escape closes the window");
+}
+
+/// #41269: a pull steps by 0.05, freely with the free-drag key; a click on the grip changes
+/// nothing and does not confirm the window.
+#[test]
+fn scale_pull_steps_unless_free() {
+    let mut h = scale_window(&[[0.0; 3]], Some(Vec3::ZERO), (1280.0, 720.0));
+    drag_grip(&mut h, "corner", FAR, FAR * 1.27);
+    assert_eq!(scale_texts(&h)[0], "1.25");
+    let ctrl = egui::Modifiers { ctrl: true, command: true, ..Default::default() };
+    let end = pull_grip(&mut h, "corner", FAR * 1.25, FAR * 1.52, ctrl);
+    h.frame_with_modifiers(vec![grip_button(end, false, ctrl)], ctrl);
+    h.frames_after_preview(2);
+    let free: f64 = scale_texts(&h)[0].parse().unwrap();
+    assert!((free - 1.52).abs() < 0.01 && ((free * 20.0).round() - free * 20.0).abs() > 1e-6, "{free}");
+    let grip = grip_at(&mut h, "corner");
+    h.frame_with(vec![grip_button(grip, true, egui::Modifiers::NONE)]);
+    h.frame_with(vec![grip_button(grip, false, egui::Modifiers::NONE)]);
+    h.frames_after_preview(2);
+    assert_eq!(scale_texts(&h)[0], free.to_string());
+}
+
+/// #41269: a factor that is a parameter's name keeps the name; the pull changes the parameter
+/// with OK, in one undo step, and Cancel drops it. A formula has no grip.
+#[test]
+fn scale_pull_changes_the_parameter_a_factor_names() {
+    let named = |text: &str| {
+        let mut h = scale_window(&[[0.0; 3]], Some(Vec3::ZERO), (1280.0, 720.0));
+        h.app.run("parameters.add", json!({"name": "grow", "expression": "1.5", "unit": ""})).unwrap();
+        let Some(Kind::Scale { factor, .. }) = h.app.dialog.as_mut().map(|d| &mut d.kind) else { panic!("not the Scale dialog") };
+        *factor = text.into();
+        h.frames_after_preview(3);
+        h
+    };
+    let grow = |h: &Harness| h.app.session.doc.param("grow").unwrap().expr.clone();
+    let mut h = named("grow * 2");
+    assert!(h.at(&json!({"handle": "scale:corner"})).is_err(), "a formula is not overwritten");
+
+    h = named("grow");
+    drag_grip(&mut h, "corner", FAR * 1.5, FAR * 2.0);
+    assert_eq!((scale_texts(&h)[0].as_str(), grow(&h).as_str()), ("grow", "1.5"), "held until OK");
+    press_ok(&mut h);
+    assert_eq!(grow(&h), "2");
+    assert_scaled(&h, 0, 64_000.0, [0.0; 3], [40.0; 3]);
+
+    // Edit Feature, and one Undo for the Scale and its parameter.
+    let id = h.app.session.doc.features.last().unwrap().id;
+    h.app.dialog = Some(crate::dialogs::for_feature(&h.app, id, None).unwrap());
+    h.frames_after_preview(4);
+    drag_grip(&mut h, "corner", FAR * 2.0, FAR * 0.5);
+    press_ok(&mut h);
+    assert_eq!(grow(&h), "0.5");
+    assert_scaled(&h, 0, 1_000.0, [0.0; 3], [10.0; 3]);
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(grow(&h), "2");
+    assert_scaled(&h, 0, 64_000.0, [0.0; 3], [40.0; 3]);
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert_eq!((grow(&h).as_str(), h.app.session.doc.features.len()), ("1.5", 1), "one Undo takes both back");
+}
+
+/// #41269: seen along its line, the grip still pulls: up and to the left on screen grows, as for a
+/// head-on Move arrow.
+#[test]
+fn scale_grip_pulls_seen_end_on() {
+    let mut h = scale_window(&[[0.0; 3]], Some(Vec3::ZERO), (1280.0, 720.0));
+    set_per_axis(&mut h);
+    h.app.animate_view("right");
+    h.frames(60);
+    let grip = grip_at(&mut h, "x");
+    let none = egui::Modifiers::NONE;
+    h.frame_with(vec![egui::Event::PointerMoved(grip)]);
+    h.frame_with(vec![grip_button(grip, true, none)]);
+    let end = grip - egui::vec2(40.0, 40.0);
+    h.frame_with(vec![egui::Event::PointerMoved(end)]);
+    h.frame_with(vec![grip_button(end, false, none)]);
+    h.frames_after_preview(2);
+    let [_, x, y, z] = scale_texts(&h);
+    assert!(x.parse::<f64>().unwrap() > 1.0 && y == "1" && z == "1", "{x} {y} {z}");
+}
+
 /// Scale's base point: with none picked, a new Scale grows the bodies about their centre, not the
 /// world origin; a picked vertex is the point that stays put; reopening the Scale keeps its point.
 #[test]

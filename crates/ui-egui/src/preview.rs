@@ -1230,6 +1230,9 @@ fn stream_key(cmds: &[(String, Value)], revision: u64, colors: Colors) -> Option
             // A connector or an end arrow dragged (#16528): each loft shows while the next
             // computes.
             "solid.loft" | "surface.loft" => &["connectors", "leave"],
+            // The factors a grip pulls (#41269), and the parameters it changes in their place.
+            "solid.scale" => &["factor", "factors"],
+            "parameters.change" if renames_an_edit => &["changes"],
             // The sizes of a feature dragged (#37089): what it is made on, its path, axis, type,
             // side, thread and operation are its setup.
             "solid.revolve" => &["angle", "angle2"],

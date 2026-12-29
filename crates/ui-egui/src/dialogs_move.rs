@@ -535,7 +535,7 @@ fn on_moved(moved: &[String], s: &Sel) -> bool {
 
 /// The bodies the picks stand for: the bodies picked, and the bodies of each picked component
 /// (the bodies its placement shows, as a Browser row lists them).
-fn bodies_of(app: &SolveApp, d: &Dialog) -> Vec<String> {
+pub(crate) fn bodies_of(app: &SolveApp, d: &Dialog) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     let st = match d.editing {
         Some((eid, _)) => app.session.model.state_before(eid),

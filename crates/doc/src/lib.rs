@@ -321,6 +321,7 @@ pub use eval::UsedPart;
 pub use eval::align_motion;
 pub use eval::blend_edge_by_name;
 pub use eval::blend_target;
+pub use eval::bodies_box;
 pub use eval::bodies_centre;
 pub use eval::body_frame_in;
 pub use eval::boundary_notice;

@@ -247,6 +247,12 @@ fn keep_now(d: &mut Dialog, before: Values) {
     track.keep(before);
 }
 
+/// Escape put the values back during a drag: nothing is left of it for Undo to take back.
+pub(crate) fn cancelled(d: &mut Dialog) {
+    d.drag_undo.pressed = None;
+    d.drag_undo.dragged = false;
+}
+
 /// The last drag went back by itself (a loft handle dropped where the loft is refused, #16528):
 /// the dialog is as it was before it, so its Undo step goes too, and Undo takes back the drag
 /// before it.
