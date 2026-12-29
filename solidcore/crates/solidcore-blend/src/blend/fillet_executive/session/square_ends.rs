@@ -56,9 +56,9 @@ fn told(answer: Result<bool>) -> Result<bool> {
 /// that leans away from its concave edge, the edge running on along it, and that carried on past
 /// the vertex takes, with the face the round ends on at the edge's other end, the whole of one of
 /// the round's contact lines (but for the edge's tolerance). `false` for any other corner, for a
-/// round that goes on past the edge's other end into the next edge of its chain, for a blend that
-/// rolls no ball of one radius, and where a contact or a carried-on face cannot be told. `blended`
-/// tells the edge uses blended with it.
+/// round that goes on past the edge's other end into the next edge of its chain or comes back to
+/// the leaning face there, for a blend that rolls no ball of one radius, and where a contact or a
+/// carried-on face cannot be told. `blended` tells the edge uses blended with it.
 ///
 /// # Errors
 /// A cancellation.
@@ -109,12 +109,15 @@ fn past_edge(
     let Some(w) = edge::other_vertex(target, e, Some(v))? else {
         return Ok(false);
     };
+    // an edge from a face round to that face again (a boss's foot beside a smaller boss, the root of
+    // a tilted boss whose cap rises out of the plate) has it on neither side: its contact lines
+    // leave the face and come back to it, whatever else meets the edge there
+    if vertex::faces(target, w)?.contains(&leaning) {
+        return Ok(false);
+    }
     let tol = corner.tangency_tol_radians;
     let across = match far_end(k, target, (e, w), sides, tol, blended)? {
         FarEnd::GoesOn => return Ok(false), // this edge is not the whole of it
-        // an edge from a face round to that face again (a boss's foot beside a smaller boss) has
-        // it on neither side: its contact lines leave the face and come back to it
-        FarEnd::OnFace(f) if f == leaning => return Ok(false),
         FarEnd::OnFace(f) => Some(f),
         FarEnd::Else => None,
     };
