@@ -670,6 +670,17 @@ fn tiled_failure_pixel(index: usize, region: [u32; 4]) -> String {
     )
 }
 
+// A driver call is synchronous. Stop before starting the next one.
+fn compile_stages<T>(cancel: &super::CancelToken, mut compile: impl FnMut(&'static str) -> T) -> Result<[T; 5]> {
+    let mut pipe = |name| -> Result<T> {
+        cancel.check()?;
+        Ok(compile(name))
+    };
+    let stages = [pipe("primary")?, pipe("intersect")?, pipe("shade")?, pipe("shadow")?, pipe("accumulate")?];
+    cancel.check()?;
+    Ok(stages)
+}
+
 impl Run {
     pub(super) fn new(
         gpu: Arc<Device>,
@@ -684,6 +695,7 @@ impl Run {
         adaptive: Option<Arc<[u8]>>,
         aging: bool,
         hdr_data: Option<Vec<u8>>,
+        cancel: &super::CancelToken,
     ) -> Result<Self> {
         gpu.ensure_available()?;
         let device = &gpu.device;
@@ -794,6 +806,7 @@ impl Run {
             inactive.push_str(include_str!("aging_wavefront.wgsl"));
             std::borrow::Cow::Owned(inactive)
         };
+        cancel.check()?;
         let allocation = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
         let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let module =
@@ -856,12 +869,10 @@ impl Run {
                 cache: None,
             })
         };
-        let primary = pipe("primary");
-        let intersect = pipe("intersect");
-        let shade = pipe("shade");
-        let shadow = pipe("shadow");
-        let sum = pipe("accumulate");
+        let stages = compile_stages(cancel, pipe);
+        // Always drain both scopes. Preserve allocation errors even on cancellation.
         finish_setup_scopes(validation, allocation)?;
+        let [primary, intersect, shade, shadow, sum] = stages?;
         Ok(Self {
             gpu,
             params,
@@ -999,6 +1010,29 @@ impl Run {
 #[cfg(test)]
 mod layout_tests {
     use super::*;
+
+    #[test]
+    fn pipeline_cancellation_stops_before_the_next_stage() {
+        for stop in 0..=5 {
+            let cancel = super::super::CancelToken::default();
+            let mut calls = 0;
+            if stop == 0 {
+                cancel.cancel();
+            }
+            let err = compile_stages(&cancel, |_| {
+                calls += 1;
+                if calls == stop {
+                    cancel.cancel();
+                }
+            })
+            .unwrap_err();
+            assert_eq!(calls, stop);
+            assert_eq!(super::super::core_setup_error(err).code, solidcraft_render::job::ErrorCode::Cancelled);
+        }
+        let stages = compile_stages(&super::super::CancelToken::default(), |entry| entry).unwrap();
+        assert_eq!(stages, ["primary", "intersect", "shade", "shadow", "accumulate"]);
+    }
+
     fn tri(i: u32) -> Triangle {
         let x = (i / 3) as f32;
         Triangle {
