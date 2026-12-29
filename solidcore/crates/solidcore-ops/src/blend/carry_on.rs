@@ -793,7 +793,9 @@ fn opened<O: CarryOnOps>(
 /// smooth turn back and its blend runs past that ([`runs_past_turn`]), the body's own blend rolls on
 /// over what the face turns into, and the one kept over the face stops short (solidcraft#38792). So
 /// where the body runs on past the edge's ends, the blend is built between them ([`between_ends`]).
-/// Where that doesn't build, something else is in the blend's way, a hole or a tall pin for one, and
+/// Where that one fills a hole in a boss beside the edge ([`CarryOnOps::keeps_features`]), the face
+/// gives way.
+/// Where none builds, something else is in the blend's way, a hole or a tall pin for one, and
 /// the face gives way, unless the blend has the same section there (`past_turn`) and is thinner past
 /// the end than a hair, so that the cut leaves no ledge ([`CarriedFace::ledge_at_turn`]). `Ok(None)`
 /// where no face builds and none failed at a later step.
@@ -858,7 +860,12 @@ pub fn carry_on<O: CarryOnOps>(
         );
         if runs_past_turn(ops, c, &fill, c.past_turn(room.room)) {
             if let Some(made) = between_ends(ops, body, c, (&fill, room.room), &blend) {
-                return Ok(made);
+                // `blend` may leave a hole in a boss to the caller, which this returns without the
+                // check below (solidcraft#43090)
+                let keeps = ops
+                    .keeps_features(&made.body)
+                    .map_err(failed("checking the holes in the bosses beside the edge"))?;
+                return if keeps { Ok(made) } else { Err(None) };
             }
             if past_turn == PastTurn::OtherSection
                 || runs_past_turn(ops, c, &fill, c.ledge_at_turn(room.room))

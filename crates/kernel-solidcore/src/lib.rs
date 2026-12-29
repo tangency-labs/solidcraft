@@ -186,11 +186,13 @@ mod matchsurf;
 mod measure;
 mod memory;
 mod mesh_cache;
+mod mesh_centres;
 mod mesh_export;
 mod meshbody;
 #[cfg(test)]
 mod modify_history_tests;
 pub mod native;
+pub mod neutral;
 pub mod numbered;
 pub mod offset;
 mod offset_backend;
@@ -336,6 +338,7 @@ pub use blend::tangent_chain;
 pub use blend::tangent_chain_beyond_points;
 pub use blend::tangent_chain_closes;
 pub use blend::tangent_chain_edges;
+pub use blend::tangent_chains;
 pub use blend::with_fit_note;
 pub use blend::without_fit_note;
 pub use blend::{ChamferCorner, FilletOverflow, chamfer_corner_scope, chamfers_as_before_scope, fillet_overflow_scope};
@@ -730,6 +733,7 @@ pub use solidcraft_kernel_api::OffsetCorners;
 pub use solidcraft_kernel_api::OffsetKeptApart;
 pub use solidcraft_kernel_api::OffsetsCross;
 pub use solidcraft_kernel_api::op_values::ClosedLoftSection;
+pub use solidcraft_kernel_api::{FurtherSide, OtherThere, ShortSides};
 /// [`solidcraft_smlib::profiled`]: each solidcore-ops call's kernel profile, scoped per call
 /// (feature `solidcore-profile`).
 #[cfg(feature = "solidcore-profile")]
@@ -894,11 +898,13 @@ pub use surface_ruled::RuledCorners;
 pub use surface_ruled::RuledMode;
 pub use surface_ruled::ruled_far_handles;
 pub use surface_ruled::ruled_surface;
-pub use surface_ruled::ruled_surface_with;
+pub use surface_ruled::ruled_surface_noted;
 pub use surface_trim::ToNextEnd;
 pub use surface_trim::TrimKeep;
 pub use surface_trim::extended_to_meet;
 pub use surface_trim::extrude_to_next;
+pub use surface_trim::further_ends;
+pub use surface_trim::kept_ends_to_meet;
 pub use surface_trim::mutual_trim;
 pub use surface_trim::mutual_trim_noted;
 pub use surface_trim::mutual_trim_part;
