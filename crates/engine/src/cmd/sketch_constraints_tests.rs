@@ -384,6 +384,58 @@ fn auto_constrain_fully_constrains_a_rough_sketch() {
     assert!(r["added"].as_array().unwrap().len() >= 3, "{r}");
 }
 
+/// #43692: a line that ends on an arc it touches, both the same size from the centre, is held
+/// there only by the touch. Auto Constrain still makes the two tangent, so the corner stays on
+/// the axis when the size changes; it adds nothing once they are.
+#[test]
+fn auto_constrain_makes_a_line_tangent_to_the_arc_it_only_touches() {
+    let mut s = new_sketch();
+    run(&mut s, "parameters.add", json!({"name": "D", "expression": "0 mm"}));
+    run(&mut s, "sketch.line", json!({"points": [[25.8, 8], [26.101532522, 8]], "infer": false}));
+    run(&mut s, "sketch.arc.center_point", json!({"center": "origin", "start": "l1.end", "end": [19.304015126, 19.304015126]}));
+    run(&mut s, "sketch.line", json!({"points": ["a1.end", [18.243354955, 18.243354955]], "infer": false}));
+    run(&mut s, "sketch.arc.center_point", json!({"center": "origin", "start": "l2.end", "end": [25.8, 0], "clockwise": true}));
+    run(&mut s, "sketch.line", json!({"points": ["a2.end", "l1.start"], "infer": false}));
+    for (entities, kind, value) in [
+        (json!(["a1"]), "radius", "27.3 mm - D"),
+        (json!(["a2"]), "radius", "25.8 mm - D"),
+        (json!(["origin", "l3"]), "distance", "25.8 mm - D"),
+        (json!(["origin", "l1"]), "distance", "8 mm"),
+        (json!(["l2", "x"]), "angle", "45 deg"),
+    ] {
+        run(&mut s, "sketch.dimension", json!({"entities": entities, "type": kind, "value": value, "if_redundant": "driven", "scale_sketch": false}));
+    }
+    let r = run(&mut s, "sketch.auto_constrain_from_datum", json!({}));
+    assert_eq!(r["dof"], 0, "{r}");
+    let sk = sketch(&s);
+    let (arc, line) = (sk.curve_index("a2").unwrap(), sk.curve_index("l3").unwrap());
+    let tangent = |k: &ConstraintKind| matches!(k, ConstraintKind::Tangent { a, b } if [*a, *b] == [arc, line] || [*a, *b] == [line, arc]);
+    assert_eq!(sk.constraints.iter().filter(|c| tangent(&c.kind)).count(), 1, "{:?}", sk.constraints);
+    run(&mut s, "parameters.change", json!({"name": "D", "expression": "0.1 mm"}));
+    let sk = sketch(&s);
+    let Some(CurveKind::Line { a, .. }) = sk.curves.get(line).map(|c| &c.kind) else { panic!("a line") };
+    let corner = sk.point(*a).unwrap();
+    assert!((corner.x - 25.7).abs() < 1e-7 && corner.y.abs() < 1e-7, "{corner:?}");
+    let before = sk.constraints.len();
+    run(&mut s, "sketch.auto_constrain_from_datum", json!({}));
+    assert_eq!(sketch(&s).constraints.len(), before);
+}
+
+/// #43692: a freedom that only touching curves take away, and that Auto Constrain finds nothing
+/// for, is not one it reports: the reply's degrees of freedom are the sketch's.
+#[test]
+fn auto_constrain_reports_the_freedoms_the_sketch_shows() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 5, "id": "c1"}));
+    run(&mut s, "sketch.constraint.fix", json!({"entities": ["c1"]}));
+    run(&mut s, "sketch.point", json!({"point": [5, 0], "id": "p1"}));
+    run(&mut s, "sketch.constraint.coincident", json!({"a": "p1", "b": "c1"}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["origin", "p1"], "type": "distance_x", "value": 5}));
+    run(&mut s, "sketch.line", json!({"points": [[20, 10], [31, 17]], "infer": false}));
+    let r = run(&mut s, "sketch.auto_constrain", json!({"dimensions": false}));
+    assert_eq!((&r["dof"], &r["sketch"]["dof"]), (&json!(4), &json!(4)), "{r}");
+}
+
 /// #40053: judged in groups, the lengths and radii kept are the ones that trying each by itself
 /// keeps, and the dimensions come in the order of the curves and then of the points.
 #[test]
@@ -536,12 +588,12 @@ fn internal_freedom_queries_skip_redundancy_and_keep_constraint_acceptance() {
     assert_eq!(profile.counters.redundancy_checks, 0);
 
     let (rejected, profile) = capture(|| super::solved_with(&sk, [&k]));
-    assert_eq!(rejected.unwrap().1, dof, "a duplicate is no DOF reduction");
+    assert_eq!(rejected.unwrap().1.dof, dof, "a duplicate is no DOF reduction");
     assert_eq!(profile.counters.redundancy_checks, 0);
 
     let (accepted, profile) = capture(|| super::solved_with(&sk, [&ConstraintKind::DistanceX { p: 0, q, value: 6.0 }]));
     let (solved, left) = accepted.unwrap();
-    assert_eq!(left, 0);
+    assert_eq!(left.dof, 0);
     assert_eq!(profile.counters.redundancy_checks, 0);
     sk = solved;
     let full = solidcraft_sketch::solve(&mut sk);
@@ -5834,7 +5886,7 @@ fn the_freedom_left_is_right_wherever_the_limit_of_solves_is_met() {
         let mut dims = super::MeasuredDims { sk: sk.clone(), dof, trials, kept: Vec::new() };
         dims.keep(&group, None);
         let (_, fresh) = super::solved_with(&sk, dims.kept.iter().map(|(_, k)| k)).unwrap();
-        assert_eq!(dims.dof, fresh, "{} solves", super::MAX_TRIALS - trials);
+        assert_eq!(dims.dof, fresh.dof, "{} solves", super::MAX_TRIALS - trials);
         (dims.kept.len(), dims.trials - trials)
     };
     let (all, needed) = judge(0);
