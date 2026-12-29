@@ -4,10 +4,22 @@
 
 use std::collections::BTreeMap;
 
+use cad_geom::plastic_walls::Rim;
+use cad_values::Vec3;
 use serde::{Deserialize, Serialize};
 
 use crate::expr::{Kind, Value};
 use crate::{DocError, Document, Result};
+
+/// The smallest size a plastic feature's lengths may have, in millimetres. Thinner walls and
+/// shorter arms than this are below what the solid booleans can resolve.
+pub const PLASTIC_MIN_SIZE: f64 = 0.01;
+
+/// The rim of `body` a lip or a groove picked at `at` goes on, from its `outside` edge or its inside
+/// one. `None` where there is no rim that takes one.
+pub fn lip_rim(body: &solidcraft_kernel::Body, at: Vec3, outside: bool) -> Option<Rim> {
+    solidcraft_feature_plastic::lip::rim(body, at, outside).ok()
+}
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PlasticRule {

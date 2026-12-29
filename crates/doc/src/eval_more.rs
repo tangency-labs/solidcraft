@@ -4,6 +4,7 @@
 use super::*;
 use crate::apply_point;
 use crate::lineage::{Lineage, Operand};
+use crate::plastic::PLASTIC_MIN_SIZE;
 use crate::sheet;
 use crate::{EmbossFace, RibEndMode};
 use cad_geom::det::DetMath;
@@ -5879,10 +5880,6 @@ fn local_frame(z: Vec3, x: Option<Vec3>) -> Result<(Vec3, Vec3, Vec3)> {
     let y = z.cross(x);
     Ok((x, y, z))
 }
-
-/// The smallest size a plastic feature's lengths may have, in millimetres. Thinner walls and
-/// shorter arms than this are below what the solid booleans can resolve.
-const PLASTIC_MIN_SIZE: f64 = 0.01;
 
 /// `v`, the feature's `what`, when it is at least [`PLASTIC_MIN_SIZE`].
 fn plastic_size(feature: &str, what: &str, v: f64) -> Result<f64> {
