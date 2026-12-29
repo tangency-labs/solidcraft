@@ -68,6 +68,8 @@ pub const TABLE: &[(&str, Class)] = &[
     ("design-preview", Class::Standalone),
     // a picture file's header and EXIF orientation, for doc and render alike (no workspace dependencies)
     ("image-orientation", Class::Standalone),
+    // the reader of bodies saved before scx (solidcore's records), on scx's crates alone (SAVED_BODY_READER)
+    ("solidcore-compat", Class::Standalone),
     ("sketch", Class::Layer(1)),
     // one crate a feature area: SolidCraft's own code on plain values and the shared maths, reaching the
     // kernel only through the adapter's router (above it in the same layer, INTRA_LAYER_ORDER)
@@ -968,6 +970,28 @@ pub const SCX_ADAPTER: &str = "crates/kernel";
 /// [`no_solidcore_check`]), which hands `crates/geom` scx's forms and mesh services.
 pub const SCX_ADAPTER_PACKAGES: &[&str] = &[SCX_ADAPTER, "crates/kernel/services"];
 
+/// The reader of bodies SolidCraft saved before scx, which builds scx bodies itself: outside
+/// [`scx_base_check`]'s rule for the crates of [`SAVED_BODY_READER_USES`] and in no other way.
+pub const SAVED_BODY_READER: &str = "crates/solidcore-compat";
+
+/// The scx crates beyond [`SCX_BASE`] that [`SAVED_BODY_READER`] may use: to build and sew a body,
+/// and in its tests alone to cut, check, make, measure and repair one.
+pub const SAVED_BODY_READER_USES: &[(&str, bool)] = &[
+    // (the crate, whether only the tests may use it)
+    ("scx-brep", false),
+    ("scx-stitch", false),
+    ("scx-boolean", true),
+    ("scx-check", true),
+    ("scx-make", true),
+    ("scx-mass", true),
+    ("scx-repair", true),
+];
+
+/// Whether `d` is a use [`SAVED_BODY_READER_USES`] allows the crate at `path`.
+fn saved_body_reader_use(path: &str, d: &Dep) -> bool {
+    path == SAVED_BODY_READER && SAVED_BODY_READER_USES.iter().any(|(name, tests_only)| *name == d.name && (!tests_only || d.kind == DepKind::Dev))
+}
+
 /// Whether a package name is one of scx's crates.
 fn is_scx_name(name: &str) -> bool {
     name.starts_with("scx-")
@@ -1019,13 +1043,16 @@ pub fn scx_base_check(crates: &[Crate], allow: &str) -> Vec<String> {
 }
 
 /// Each (crate path, scx crate) outside [`SCX_ADAPTER_PACKAGES`] on an scx crate beyond
-/// [`SCX_BASE`], once, sorted.
+/// [`SCX_BASE`], once, sorted; what [`SAVED_BODY_READER_USES`] allows is left out.
 pub fn scx_beyond_base(crates: &[Crate]) -> Vec<(String, String)> {
     let mut used: Vec<(String, String)> = crates
         .iter()
         .filter(|c| !SCX_ADAPTER_PACKAGES.contains(&c.path.as_str()))
         .flat_map(|c| {
-            c.deps.iter().filter(|d| is_scx_name(&d.name) && !SCX_BASE.contains(&d.name.as_str())).map(|d| (c.path.clone(), d.name.clone()))
+            c.deps
+                .iter()
+                .filter(|d| is_scx_name(&d.name) && !SCX_BASE.contains(&d.name.as_str()) && !saved_body_reader_use(&c.path, d))
+                .map(|d| (c.path.clone(), d.name.clone()))
         })
         .collect();
     used.sort();
@@ -1470,6 +1497,27 @@ mod tests {
         let gone = scx_base_check(&[scx_crate("crates/doc", "scx-num", Normal)], list);
         assert!(gone.len() == 1 && gone[0].contains("no longer used"), "{gone:?}");
         assert_eq!(scx_base_check(&[], "crates/doc -> scx-brep\n").len(), 1, "a line needs a reason");
+    }
+
+    #[test]
+    fn the_reader_of_old_bodies_uses_the_scx_crates_named_for_it_and_no_others() {
+        let uses = |path: &str, dep: &str, kind| scx_base_check(&[scx_crate(path, dep, kind)], "").len();
+        for (dep, tests_only) in SAVED_BODY_READER_USES {
+            assert_eq!(uses(SAVED_BODY_READER, dep, Dev), 0, "{dep}");
+            for kind in [Normal, Build] {
+                assert_eq!(uses(SAVED_BODY_READER, dep, kind), usize::from(*tests_only), "{dep} {kind:?}");
+            }
+            for kind in [Normal, Dev, Build] {
+                assert_eq!(uses("crates/doc", dep, kind), 1, "no other crate: {dep} {kind:?}");
+            }
+        }
+        for kind in [Normal, Dev, Build] {
+            assert_eq!(uses(SAVED_BODY_READER, "scx-local", kind), 1);
+        }
+        // It keeps every other rule: no crate of the app under it, and no solidcore.
+        assert_eq!(classify("solidcraft-solidcore-compat"), Some(Class::Standalone));
+        assert!(!check(&[c("solidcraft-solidcore-compat", &[("solidcraft-geom", Normal, true)]), c("solidcraft-geom", &[])]).is_empty());
+        assert_eq!(no_solidcore_check(&[app_crate(SAVED_BODY_READER, "solidcore-topo", Normal)]).len(), 1);
     }
 
     #[test]
