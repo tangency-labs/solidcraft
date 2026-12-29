@@ -508,6 +508,10 @@ impl Document {
     }
 
     pub fn apply_configuration_with_trace<'a>(&mut self, row: impl Into<RowKey<'a>>) -> Result<Vec<RuleTrace>> {
+        self.apply_configuration_with_trace_and_warnings(row).map(|(trace, _)| trace)
+    }
+
+    pub fn apply_configuration_with_trace_and_warnings<'a>(&mut self, row: impl Into<RowKey<'a>>) -> Result<(Vec<RuleTrace>, Vec<String>)> {
         let key = row.into();
         let r = self.configs.row(key).cloned().ok_or_else(|| DocError::Unknown(format!("configuration `{key}`")))?;
         let row = r.name.as_str();
@@ -636,6 +640,7 @@ impl Document {
         }
         next.configs.active = Some(row.to_string());
         let trace = next.evaluate_configuration_rules()?;
+        let suppress_warnings = next.apply_suppression_expressions().format_warnings();
         next.restore_active_configuration_body_names(None);
         // A pattern's, mirror's or moved copy's body follows its seed's new appearance, as when
         // the seed is given one by hand; a copy with an appearance of its own keeps it.
@@ -650,7 +655,7 @@ impl Document {
             .collect();
         next.propagate_copy_appearances(&seeds);
         *self = next;
-        Ok(trace)
+        Ok((trace, suppress_warnings))
     }
 
     /// Feature ids whose suppression is driven by the configuration table (a feature column,

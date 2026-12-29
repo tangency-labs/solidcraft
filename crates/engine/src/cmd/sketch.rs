@@ -2249,7 +2249,7 @@ fn cancel_sketch(s: &mut Session, p: &Value) -> Result<Value> {
     // As Undo does: the session evaluates the design it is given.
     // Undo of Cancel reopens this edit, so retain its return position for a later Finish.
     s.sketch_entry = entry.restore_marker.map(|_| entry.clone());
-    s.doc = entry.doc;
+    s.restore_doc(entry.doc);
     let marker = marker.filter(|m| *m < s.doc.features.len());
     if s.doc.marker != marker {
         s.doc_mut().marker = marker;
@@ -6832,7 +6832,7 @@ fn dimension_result(s: &mut Session, p: &Value) -> Result<DimensionResult> {
     }
     // A dimension must not reference a driven dimension of this sketch or a later sketch (#14426).
     if let Err(err) = s.doc.check_driven_timeline() {
-        s.doc = start;
+        s.restore_doc(start);
         s.refresh();
         return Err(bad(cmd, format!("value: {err}")));
     }
@@ -6842,7 +6842,7 @@ fn dimension_result(s: &mut Session, p: &Value) -> Result<DimensionResult> {
         .map_err(|_| bad(cmd, "that dimension conflicts with the sketch: other constraints already determine it with a different value"))?;
     if let Some(by) = by {
         if str_(p, "if_redundant").is_some_and(|m| m.eq_ignore_ascii_case("driven")) {
-            s.doc = start;
+            s.restore_doc(start);
             let mut q = p.clone();
             q["driven"] = json!(true);
             if let Some(o) = q.as_object_mut() {
@@ -8155,7 +8155,7 @@ fn drag_end(s: &mut Session, p: &Value) -> Result<Value> {
         let params = crate::step_params(c)?;
         // A constraint that cannot be added (it would over-constrain the sketch) is not kept.
         constraint = spec.run_nested(s, &params).unwrap_or_else(|e| {
-            s.doc = start.clone();
+            s.restore_doc(start.clone());
             json!({"error": e.to_string()})
         });
     }

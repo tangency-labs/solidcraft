@@ -168,6 +168,14 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, bodies: &[String],
             };
             start_rename(app, what, at);
         }
+        "ui.suppressExpression" => {
+            if let Some(f) = id_of(p, "feature")
+                && let Some(feat) = app.session.doc.feature(f)
+            {
+                let expr = feat.suppress_expr.as_deref().unwrap_or("");
+                app.dialog = Some(crate::dialogs::Dialog::suppress_expression(f, expr));
+            }
+        }
         "ui.properties" => {
             // On one of several selected placements: all of them, measured together (#32005).
             if p.get("occurrence").is_some() && crate::design_properties::open_selected_placements(app, p.get("path")) {

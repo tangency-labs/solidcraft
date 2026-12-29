@@ -863,6 +863,7 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
             nf.split_names = split.iter().map(|(name, _)| name.clone()).collect();
             nf.touching = f.touching;
             nf.suppressed = f.suppressed;
+            nf.suppress_expr = f.suppress_expr.clone();
             for (old, new) in f.param_names.iter().zip(&nf.param_names).filter(|(old, new)| !old.is_empty() && !new.is_empty()) {
                 parameters.insert(old.clone(), new.clone());
             }
@@ -893,6 +894,9 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
         for pasted in &made {
             if let Some(f) = doc.feature_mut(pasted.id) {
                 f.kind.clone_expressions(&parameters);
+                if let Some(expr) = &mut f.suppress_expr {
+                    *expr = solidcraft_doc::clone_expression(expr, &parameters).into();
+                }
                 if let FeatureKind::Sketch { sketch, .. } = &mut f.kind {
                     super::clipboard_foreign::clone_sketch_word_and_pattern_expressions(sketch, &parameters);
                 }
@@ -925,6 +929,7 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
     for t in &mut turned {
         t.original.clone_expressions(&parameters);
     }
+    s.doc_mut().apply_suppression_expressions();
     s.refresh();
     keep_axes_with_profiles(s, &turned);
     // After that: a pasted revolve has the pieces of its copy only with its axis in place.

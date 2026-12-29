@@ -67,6 +67,8 @@ pub struct HistoryChip<'a> {
     pub hovered: bool,
     pub dim: bool,
     pub suppressed: bool,
+    /// True when the feature's suppression is driven by a parameter expression (`suppress_expr`).
+    pub suppress_expr: bool,
     pub error: bool,
     pub warning: bool,
     /// A row that points at an item listed elsewhere (a sketch under its first feature, #6489):
@@ -170,6 +172,19 @@ impl HistoryChip<'_> {
         }
         if self.suppressed {
             p.line_segment([icon.left_bottom(), icon.right_top()], Stroke::new(1.5, t.text_dim));
+        }
+        if self.suppress_expr {
+            // Small `=` badge in the bottom-right corner of the icon so features controlled by
+            // a suppression expression stand out whether active or suppressed.
+            let w = (icon.width() * 0.42).clamp(6.0, 8.0);
+            let h = (icon.height() * 0.36).clamp(5.0, 7.0);
+            let badge = Rect::from_min_size(pos2(icon.right() - w + 1.0, icon.bottom() - h + 1.0), vec2(w, h));
+            p.rect_filled(badge.expand(1.0), 1.5, t.panel);
+            let ink = if self.suppressed { t.text_dim } else { self.accent.color };
+            let y1 = badge.top() + badge.height() * 0.30;
+            let y2 = badge.top() + badge.height() * 0.72;
+            p.line_segment([pos2(badge.left() + 1.0, y1), pos2(badge.right() - 1.0, y1)], Stroke::new(1.25, ink));
+            p.line_segment([pos2(badge.left() + 1.0, y2), pos2(badge.right() - 1.0, y2)], Stroke::new(1.25, ink));
         }
         if self.error || self.warning {
             let side = if names { t.space_12 } else { t.space_10 };
@@ -329,6 +344,7 @@ mod tests {
                             hovered: false,
                             dim,
                             suppressed: false,
+                            suppress_expr: false,
                             error,
                             warning: false,
                             reference: false,
@@ -393,6 +409,7 @@ mod tests {
                             hovered: false,
                             dim: index == 2,
                             suppressed: false,
+                            suppress_expr: false,
                             error: false,
                             warning: false,
                             reference: false,

@@ -355,6 +355,7 @@ impl Document {
         let mut next = self.clone();
         next.change_params_atomic(values)?;
         let trace = next.evaluate_configuration_rules()?;
+        next.apply_suppression_expressions();
         *self = next;
         Ok(trace)
     }

@@ -80,6 +80,8 @@ pub struct StepState {
     /// After the marker: drawn faded.
     pub rolled_back: bool,
     pub suppressed: bool,
+    /// Driven by a suppression expression (`suppress_expr`).
+    pub suppress_expr: bool,
     /// The last step before the marker (dotted on the floating card).
     pub last_done: bool,
 }
@@ -500,6 +502,7 @@ impl Strip<'_, '_> {
             hovered: resp.hovered() || step.state.highlighted,
             dim: step.state.rolled_back,
             suppressed: step.state.suppressed,
+            suppress_expr: step.state.suppress_expr,
             error: step.error,
             warning: step.warning,
             reference: false,

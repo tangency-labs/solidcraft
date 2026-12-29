@@ -325,9 +325,14 @@ fn wrapped(raw: Value, free: &mut u64, foreign: &mut BTreeMap<u64, Value>) -> Va
     });
     let name = raw.get("name").and_then(Value::as_str).unwrap_or("Unknown feature").to_string();
     let suppressed = raw.get("suppressed").and_then(Value::as_bool).unwrap_or(false);
+    let suppress_expr = raw.get("suppress_expr").and_then(Value::as_str).map(str::to_string);
     let component = raw.get("component").and_then(Value::as_u64).unwrap_or(0);
     foreign.insert(id, raw);
-    json!({"id": id, "name": name, "suppressed": suppressed, "component": component, "type": FOREIGN_TAG, "raw": null})
+    let mut wrapped = json!({"id": id, "name": name, "suppressed": suppressed, "component": component, "type": FOREIGN_TAG, "raw": null});
+    if let (Some(expr), Some(obj)) = (suppress_expr, wrapped.as_object_mut()) {
+        obj.insert("suppress_expr".into(), json!(expr));
+    }
+    wrapped
 }
 
 /// Give the features [`wrapped`] left without one what the file said.
@@ -345,7 +350,7 @@ fn fill_foreign(doc: &mut Document, mut foreign: BTreeMap<u64, Value>) {
 fn unwrapped(feature: &mut Value) {
     let Some(wrapper) = feature.as_object_mut() else { return };
     let Some(Value::Object(mut raw)) = wrapper.remove("raw") else { return };
-    for key in ["id", "name", "suppressed", "component"] {
+    for key in ["id", "name", "suppressed", "suppress_expr", "component"] {
         match wrapper.get(key) {
             // Left out as a writer leaves it out, unless the file said it.
             Some(v) if key != "id" && !raw.contains_key(key) && looks_default(v) => {}

@@ -4294,6 +4294,8 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
         #[serde(default)]
         suppressed: bool,
         #[serde(default)]
+        suppress_expr: Option<crate::Expr>,
+        #[serde(default)]
         body_names: Vec<String>,
         #[serde(default)]
         requested_body_names: Vec<String>,
@@ -4358,6 +4360,7 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
                 id: w.id,
                 name: w.name,
                 suppressed: w.suppressed,
+                suppress_expr: w.suppress_expr,
                 body_names: w.body_names,
                 requested_body_names: w.requested_body_names,
                 param_names: w.param_names,
@@ -4411,6 +4414,8 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
         name: String,
         #[serde(default)]
         suppressed: bool,
+        #[serde(default)]
+        suppress_expr: Option<crate::Expr>,
         #[serde(default)]
         body_names: Vec<String>,
         #[serde(default)]
@@ -4486,6 +4491,7 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
                 id: w.id,
                 name: w.name,
                 suppressed: w.suppressed,
+                suppress_expr: w.suppress_expr,
                 body_names: w.body_names,
                 requested_body_names: w.requested_body_names,
                 param_names: w.param_names,
@@ -4546,6 +4552,8 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
         name: String,
         #[serde(default)]
         suppressed: bool,
+        #[serde(default)]
+        suppress_expr: Option<crate::Expr>,
         #[serde(default)]
         body_names: Vec<String>,
         #[serde(default)]
@@ -4611,6 +4619,7 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
                 id: w.id,
                 name: w.name,
                 suppressed: w.suppressed,
+                suppress_expr: w.suppress_expr,
                 body_names: w.body_names,
                 requested_body_names: w.requested_body_names,
                 param_names: w.param_names,
