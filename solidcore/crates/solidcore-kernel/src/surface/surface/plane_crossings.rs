@@ -23,6 +23,10 @@ use crate::nurbs::crv_basic::Curve as NlCurve;
 /// Points at which the height is read between two crossings.
 const SAMPLES: u32 = 16;
 
+/// The least sine of the angle between a curve and a plane at a crossing that is clear of any rise
+/// or dip beside it ([`crossed_once`]).
+const CLEAR: f64 = 0.1;
+
 /// A parameter where a curve goes through a plane, and how far it is to the nearest other
 /// place where the curve meets the plane (or the end of the interval looked at).
 #[derive(Clone, Copy, Debug)]
@@ -323,7 +327,9 @@ pub(crate) fn dips_between(
 /// `origin` with unit normal `normal` between its meetings with it, where it lies on both sides of
 /// it (not upstream, #37415). Whatever the solves find of such a curve, the body made is to hold
 /// these points on the right side: also where it crosses the plane at a clear angle, as a rise
-/// between two such crossings can be lost too. None for any other curve.
+/// between two such crossings can be lost too. None for any other curve, and none for one that only
+/// crosses the plane once ([`crossed_once`]): it has no rise or dip there to be lost, and a side
+/// that runs past the many teeth of a comb crosses the plane of each tooth's flanks so.
 ///
 /// # Errors
 ///
@@ -342,6 +348,9 @@ pub(crate) fn dips_through(
     let Some(at) = meetings(nurb, &interval, origin, normal) else {
         return Ok(Vec::new());
     };
+    if crossed_once(k, curve, &interval, &at, (origin, normal), tolerance)? {
+        return Ok(Vec::new());
+    }
     let excursions = excursions(k, curve, &interval, at, (origin, normal), tolerance)?;
     let above = excursions.iter().any(|e| e.far > 0.0);
     let below = excursions.iter().any(|e| e.far < 0.0);
@@ -350,6 +359,41 @@ pub(crate) fn dips_through(
     } else {
         Vec::new()
     })
+}
+
+/// Whether `curve` meets the plane only once inside `interval`, at a clear angle ([`CLEAR`]). `at`
+/// are the parameters where it does, in order. An end of `interval` on the plane, to within what
+/// counts as an excursion ([`excursions`]), is a meeting too: a side that starts flush with a face,
+/// rises from it and dips through it meets it twice.
+///
+/// # Errors
+///
+/// Those of the curve's evaluation.
+fn crossed_once(
+    k: &Kernel,
+    curve: &Curve,
+    interval: &Extent1d,
+    at: &[f64],
+    (origin, normal): (Point3, Vec3),
+    tolerance: f64,
+) -> Result<bool> {
+    let (Some(&first), Some(&last)) = (at.first(), at.last()) else {
+        return Ok(false);
+    };
+    // (a crossing at a knot is a root of both its spans, a rounding apart)
+    if last - first > 1e-9 * interval.length() {
+        return Ok(false);
+    }
+    for end in [interval.min(), interval.max()] {
+        let height = normal.dot(curve.evaluate_point(k, end)? - origin);
+        if height.abs() <= 4.0 * tolerance {
+            return Ok(false);
+        }
+    }
+    let along = curve.evaluate(k, first, 1, true, false)?;
+    Ok(along
+        .get(1)
+        .is_some_and(|along| normal.dot(*along).abs() > CLEAR * along.length()))
 }
 
 /// `excursions` as the operation's record takes them.
@@ -475,6 +519,40 @@ mod tests {
             );
             assert!(noted(&[0.0, steep, steep, 0.0]).is_empty());
         }
+    }
+
+    /// #37415: a curve that only crosses the plane once, at a clear angle, has no point noted: no rise
+    /// or dip of it can be lost there. One that starts or ends on the plane, or that lies along it
+    /// where it crosses, still has its points noted.
+    #[test]
+    fn a_curve_that_crosses_the_plane_once_has_no_dip_noted() {
+        // the cubic with control points (i, `heights`) and the inner knots `inner`
+        let noted = |heights: &[f64], inner: &[f64]| {
+            let k = Kernel::default();
+            let cpts = (0_u32..)
+                .zip(heights)
+                .map(|(i, &y)| CPoint::new(f64::from(i), y, 0.0, 1.0))
+                .collect();
+            let knots = [&[0.0; 4][..], inner, &[1.0; 4][..]].concat();
+            let nurb = NlCurve::new(cpts, 3, knots).expect("curve");
+            let curve = Curve::from(BSplineCurve::from_nurb(nurb.clone(), 3, false));
+            let plane = (Point3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0));
+            dips_through(&k, &curve, &nurb, plane, 5e-6)
+                .expect("dips")
+                .len()
+        };
+        // y = 6 t - 3, and the same line with the crossing at a knot
+        assert_eq!(noted(&[-3.0, -1.0, 1.0, 3.0], &[]), 0);
+        assert_eq!(noted(&[-3.0, -2.0, 0.0, 2.0, 3.0], &[0.5]), 0);
+        // y = 8 (t - 1/2)^3: it lies along the plane where it crosses
+        assert_eq!(noted(&[-1.0, 1.0, -1.0, 1.0], &[]), 2);
+        // y = 3 t (1 - t) (1 - 2 t) - t^3: from the plane up, and once through it
+        assert_eq!(noted(&[0.0, 1.0, -1.0, -1.0], &[]), 2);
+        // the same from the other end, and from a start less than a tolerance off the plane
+        assert_eq!(noted(&[-1.0, -1.0, 1.0, 0.0], &[]), 2);
+        assert_eq!(noted(&[1e-6, 1.0, -1.0, -1.0], &[]), 2);
+        // three crossings, each at a clear angle, and both ends far from the plane
+        assert_eq!(noted(&[-1.0, 5.0, -5.0, 1.0], &[]), 4);
     }
 
     /// #36862: a clean crossing is given; one whose rise the bodies' tolerance hides is not; and
