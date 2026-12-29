@@ -30,7 +30,7 @@ pub(super) fn history_dialog(chat: &mut AgentChat, ctx: &egui::Context) {
             if let Some(pending_id) = confirming.as_deref() {
                 ui_kit::assistant_tool_detail(ui, |ui| {
                     ui.set_min_width(ui.available_width().max(260.0));
-                    ui.label(RichText::new(tr!("ui.agent_chat_history_confirm_discard")).color(t.text).size(t.font_body));
+                    ui.add(egui::Label::new(RichText::new(tr!("ui.agent_chat_history_confirm_discard")).color(t.text).size(t.font_body)).wrap());
                     ui.horizontal(|ui| {
                         if ui_kit::button(ui, tr!("ui.agent_chat_history_open_anyway"), ui_kit::Button::Primary).clicked() {
                             open_id = Some(pending_id.to_string());
