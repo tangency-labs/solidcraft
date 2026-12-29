@@ -26907,7 +26907,9 @@ fn feature_tools_with_constructor(
             };
             // Prepare the sketch once, only for a straight prism. All its regions and both
             // the joins and face names use the same owners.
-            let curves = std::cell::LazyCell::new(|| crate::config::ExactSketchCurves::for_extrude(&ss, extent.whole_fit_splines && thin.is_none(), thin.is_none()));
+            let curves = std::cell::LazyCell::new(|| {
+                crate::config::ExactSketchCurves::for_extrude(&ss, extent.whole_fit_splines && thin.is_none(), thin.is_none())
+            });
             // From / To Object: where the face or point lies along the normal, measured over the
             // middle of the profiles. The points are in this feature's component frame, so the
             // model is seen from there: a target in another, moved component where it is shown.
