@@ -449,7 +449,8 @@ fn the_first_solids_that_share_material_are_found() {
 /// Blocks that touch, and rods a few millimetres apart whose boxes touch, share nothing, whichever
 /// comes first.
 ///
-/// Test change: main also counts the polls of solidcore's work, which scx has not.
+/// Test change: main counts the polls of solidcore's work. Here the answer has to come within scx's
+/// budget for a first look ([`CERTIFY_WORK`]).
 #[test]
 fn blocks_that_touch_are_settled_by_the_first_look() {
     let block = |x: f64, y: f64| box_solid(v(x, y, 0.0), v(x + 10.0, y + 10.0, 10.0)).unwrap();
@@ -460,7 +461,7 @@ fn blocks_that_touch_are_settled_by_the_first_look() {
         ("rods 4 mm apart", rod(0.0, 0.0), rod(10.0, 10.0)),
     ] {
         for (a, b) in [(&a, &b), (&b, &a)] {
-            assert_eq!(interiors_disjoint(a, b), Some(true), "{what}");
+            assert_eq!(interiors_disjoint_measured(a, b), Some(true), "{what}");
             assert!(!share_material(a, b, 0.0).unwrap(), "{what}");
         }
     }
@@ -470,7 +471,8 @@ fn blocks_that_touch_are_settled_by_the_first_look() {
 /// round walls that all but touch, where solidcore's certificate searched for seconds (#42836). They
 /// share nothing; a star 2 mm into the other (0.5 mm³) still overlaps it.
 ///
-/// Test change: main also counts the polls of solidcore's work, which scx has not.
+/// Test change: main counts the polls of solidcore's work. Here the answer has to come within scx's
+/// budget for a first look ([`CERTIFY_WORK`]).
 #[test]
 fn solids_whose_round_walls_all_but_touch_are_compared_with_little_work() {
     use solidcraft_values::{Loop2, Plane, Region2, Seg2, Vec2};
@@ -487,6 +489,7 @@ fn solids_whose_round_walls_all_but_touch_are_compared_with_little_work() {
     };
     let (a, b) = (star(0.0), star(20.0 + 1e-7));
     for pair in [[&a, &b], [&b, &a]] {
+        assert_eq!(interiors_disjoint_measured(pair[0], pair[1]), Some(true));
         assert_eq!(first_overlap(&pair, 0.0).unwrap(), None);
     }
     let c = star(18.0);

@@ -1945,6 +1945,14 @@ these ends only, where Run on was refused.
 - **Decided:** this port, 2026-12-29 (APP-136).
 - **Tests:** kernel `a_blend_between_two_outlines_turns_their_corners_and_sews`, `a_corner_no_direction_leads_on_from_is_refused_at_its_place`; engine `a_stitched_blend_between_two_outlines_is_one_solid_at_every_order`, `a_one_face_blend_round_corners_saved_by_0_75_0_opens_as_saved_and_its_picks_hold`, `a_pick_on_a_one_face_blend_finds_the_side_at_its_place_or_nothing`.
 
+### 228. A ruled strip that folds over itself or runs into itself is refused (#40871, #41196)
+- **SolidCraft's main:** since 0.77.0 it builds such a strip and warns. The warning names the point where the edge bends tightest and the widest strip that fits there, or the edge whose strip runs into itself.
+- **The port:** refuses it and says why. Where it runs into itself, the refusal names the place. For a fold it doesn't name the place or the widest strip that fits yet: scx's refusal doesn't carry them. Both are asked for.
+- **Why this is better for the user:** a sheet that lies on itself is not the asked width all along, and it is no sheet to go on with: a Thicken, a Stitch or an Offset of it fails or gives a wrong body later, away from the cause.
+- **Not refused:** a strip that fits. Up to the edge's least radius on the inside of a bend, and at any width on the outside, it builds as in main.
+- **Decided:** the port coordinator, 2026-12-29.
+- **Tests:** kernel `a_strip_folds_from_its_edge_s_least_radius_on`, `a_flat_strip_that_runs_into_itself_is_refused_with_the_place`; engine `a_ruled_strip_wider_than_its_edge_bends_says_so`.
+
 ### 229. (Withdrawn) A side of a surface that stays short of the other surface is named (#36215, scx port)
 - **Rule:** Mutual Trim, Surface Fillet and Surface Chamfer with Extend named each foot they left short of the other surface, because the port brought down only the nearest one.
 - **Withdrawn 2026-12-29, before any build had it:** the port now does what SolidCraft main does (#36215, #37815, #42906). Every side of the surface that comes to the other is extended, so both feet of an arch come down on the floor. A side that can't be is named with the reason, in main's words: "its side at (-4.330, 5.000, 6.500) stops short of the other too, where the other is cut, but is left short: ...".

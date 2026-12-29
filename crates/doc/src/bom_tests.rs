@@ -1435,3 +1435,36 @@ fn a_volume_a_cancel_stopped_is_measured_again() {
     assert!(matches!(bom.total.mass, Mass::Grams(g) if g > 0.0), "{:?}", bom.total.mass);
     assert!(state.bodies.iter().all(|b| b.volume().is_some_and(|v| (v - 1000.0).abs() < 1e-6)));
 }
+
+/// Equal parts stay one part in the list however they are turned, wherever they lie and mirrored too: a
+/// drilled plate with a round post, whose centre and principal planes line up with nothing. A hole 0.001
+/// mm further out is another part. [`same_shape`] allows twice scx's own accuracy, 2e-9 of the size.
+#[test]
+fn a_turned_far_moved_or_mirrored_copy_has_the_same_shape() {
+    use solidcraft_kernel::{BoolOp, boolean, box_solid, cylinder, transform, transform_matrix};
+    let part = |hole: f64| {
+        let plate = box_solid(Vec3::ZERO, Vec3::new(80.0, 50.0, 6.0)).unwrap();
+        let drill = cylinder(Vec3::new(hole, 11.0, -1.0), Vec3::Z, 4.0, 8.0).unwrap();
+        let post = cylinder(Vec3::new(60.0, 35.0, 5.0), Vec3::Z, 7.0, 20.0).unwrap();
+        let drilled = boolean(&plate, &drill, BoolOp::Cut).unwrap().unwrap();
+        boolean(&drilled, &post, BoolOp::Union).unwrap().unwrap()
+    };
+    let held = |body| ModelBody::new("Part".into(), body, 1);
+    let (own, other) = (part(13.0), part(13.001));
+    let first = held(own.clone());
+    let mirror = [[-1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+    let axis = Vec3::new(0.3, -0.5, 0.8);
+    for far in [0.0, 1e3, 1e4, 1e5] {
+        for angle in [0.0, 0.7, 2.9] {
+            for mirrored in [false, true] {
+                let placed = |body: &solidcraft_kernel::Body| {
+                    let body = if mirrored { transform_matrix(body, mirror).unwrap() } else { body.clone() };
+                    held(transform(&body, Vec3::new(far, -0.7 * far, 0.3 * far), Vec3::ZERO, axis, angle).unwrap())
+                };
+                let what = format!("{far} mm away, turned {angle}, mirrored {mirrored}");
+                assert!(same_shape(&first, &placed(&own)), "{what}");
+                assert!(!same_shape(&first, &placed(&other)), "another part, {what}");
+            }
+        }
+    }
+}

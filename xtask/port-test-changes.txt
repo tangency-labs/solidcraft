@@ -65,6 +65,7 @@ crates/doc/src/project.rs::a_degree_elevated_quarter_circle_has_the_expected_are
 crates/doc/src/project.rs::a_full_rational_circle_has_an_exact_signed_area unknown main made the curve as its record and counted pcurve_spans; scx's curve here, its joints among the levels
 crates/doc/src/project.rs::curved_body_and_face_silhouette_projections_are_deterministic unknown main also asserted the body kept the record it prepared for its outline (outline_prepared)
 crates/doc/src/project.rs::included_closed_circular_edge_preserves_vertex_start_for_construction_point unknown main turned the rim circle's frame in the body's record; the same cylinder is read from STEP text here
+crates/doc/src/tests.rs::a_click_on_a_thin_curved_wall_names_the_clicked_side D58 the click is put on the exact face first, so the saved point is read on the exact faces alone
 crates/doc/src/tests.rs::a_fillet_over_several_bodies_keeps_or_rolls_past_edges_on_each D51 the warning names the edge the round rolls past beside, too
 crates/doc/src/tests.rs::a_fillet_wider_than_both_its_faces_says_it_rolls_past_their_far_edges D51 the warning names the edge the round rolls past beside, too
 crates/doc/src/tests.rs::a_knife_chamfer_saved_before_rebuilds_by_the_ball D90+D99+PF5783 main rebuilds the saved-before chamfer by the ball (the chord between the contacts of the ball of radius d)
@@ -497,8 +498,8 @@ crates/kernel/src/delete_face.rs::deleting_two_of_three_tangent_rounds_names_the
 crates/kernel/src/display_plan_tests.rs::a_face_a_display_plan_leaves_out_is_kept_with_the_body D30+D42+D98 this read "the whole proved display replaces the holed sampled one"
 crates/kernel/src/display_plan_tests.rs::a_plan_with_a_face_left_out_is_noted_as_a_hole D98 the notes read "face 2", "edge 3" for face index 2 and edge index 3
 crates/kernel/src/display_plan_tests.rs::the_sampled_display_draws_the_body_as_the_proved_one_does D20+PF4407 this read "analytic faces are proved", deferred_faces() == 0
-crates/kernel/src/distance_tests.rs::blocks_that_touch_are_settled_by_the_first_look unknown main also counts the polls of solidcore's work, which scx has not
-crates/kernel/src/distance_tests.rs::solids_whose_round_walls_all_but_touch_are_compared_with_little_work unknown main also counts the polls of solidcore's work, which scx has not
+crates/kernel/src/distance_tests.rs::blocks_that_touch_are_settled_by_the_first_look unknown main counts the polls of solidcore's work; here the answer comes within scx's budget for a first look
+crates/kernel/src/distance_tests.rs::solids_whose_round_walls_all_but_touch_are_compared_with_little_work unknown main counts the polls of solidcore's work; here the answer comes within scx's budget for a first look
 crates/kernel/src/fill_general_tests.rs::a_saddle_hole_of_fewer_than_three_corners_is_patched_on_any_count_of_edges unknown scx's patch comes stitched to the part, so the closed body is what is checked
 crates/kernel/src/fillet_setback_tests.rs::a_setback_off_the_rounded_corner_is_refused_or_noted D29+PF3114 that corner's setback was refused
 crates/kernel/src/inset_tests.rs::a_curved_or_bent_surface_is_refused_by_name PF9935 the refusal is in the port's words

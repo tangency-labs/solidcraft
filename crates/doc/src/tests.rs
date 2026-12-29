@@ -63,8 +63,13 @@ fn face_points_and_saved_picks_do_not_need_display_triangles() {
     }
 }
 
-/// A click's point lies on a display triangle. On a 0.2 mm wall of radius 200 mm the triangles of
-/// the outside lie nearer the exact inside than the outside, and still name the side clicked.
+/// A click falls on a display triangle. On a 0.2 mm wall of radius 200 mm the triangles of the outside
+/// lie nearer the exact inside than the outside. The pick is put on the exact face of the triangle
+/// clicked, and that point names the side clicked, now and at every rebuild.
+///
+/// Test change (decision 58): main asks for the face at the triangle's own point, and there the
+/// triangle decides. The port puts a click on the exact face first, so a saved point is read on
+/// the exact faces alone.
 #[test]
 fn a_click_on_a_thin_curved_wall_names_the_clicked_side() {
     let outside = solidcraft_kernel::sphere(Vec3::ZERO, 200.0).unwrap();
@@ -76,7 +81,11 @@ fn a_click_on_a_thin_curved_wall_names_the_clicked_side() {
     for (triangle, face) in mesh.triangles.iter().zip(&mesh.tri_face) {
         let [a, b, c] = mesh.tri(triangle).unwrap();
         let middle = (a + b + c) / 3.0;
-        assert_eq!(crate::appearance::face_index_at(&shell, middle), Some(*face as usize), "at {middle}");
+        // Looked at square to the wall, from outside.
+        let (eye, along) = (middle * 2.0, middle * -1.0);
+        let (_, clicked) = shell.body.refined_face_pick(*face as usize, eye.into(), along.into(), middle.into()).unwrap().unwrap();
+        assert_eq!(crate::appearance::face_index_at(&shell, clicked.into()), Some(*face as usize), "at {middle}");
+        assert_eq!(crate::appearance::one_face_at(&shell, clicked.into()), Ok(*face as usize), "at {middle}");
         nearer_the_other_side += usize::from(shell.body.nearest_face(middle).unwrap().1 != *face as usize);
     }
     assert!(nearer_the_other_side > 0, "no triangle is nearer the other side: the wall is too thick for this test");
