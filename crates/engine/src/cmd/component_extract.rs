@@ -1582,6 +1582,7 @@ fn extract_finding_copies(s: &mut Session, p: &Value, find_copies: bool) -> Resu
         return Err(bad(CMD, why));
     }
     let structure = super::keep_param(p, super::tree::Keep::ONE_COMPONENT, CMD)?.structure();
+    let looks = structure.then(|| InnerLooks::of(s, &sc));
     let Swapped { mut part, notices, mut bodies, feature: id, path, mut warnings } = swap_for_link(s, &sc, &file)?;
     // Replace with Link refuses a link that keeps its design's components (`kept_refusal`), so
     // none are offered for one.
@@ -1604,9 +1605,59 @@ fn extract_finding_copies(s: &mut Session, p: &Value, find_copies: bool) -> Resu
         warnings.extend(kept["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string));
         bodies = s.model.state().bodies.iter().filter(|b| b.feature == id).map(|b| b.name.clone()).collect();
         bodies.sort();
+        if let Some(looks) = looks {
+            looks.put_back(s, comp);
+        }
     }
     let copies = named(s, &copies);
     reply(CMD, ExtractResult { component: comp, feature: id, path, file: shown, bodies, notices, warnings, copies, param_warnings: Vec::new() })
+}
+
+/// What this design says of the placements inside the component it extracts: the ones hidden, turned off or
+/// drawn see-through, each by its path here. Where the component's own components stay in this design, so do
+/// these (#30404).
+struct InnerLooks {
+    hidden: Vec<Vec<u64>>,
+    disabled: Vec<Vec<u64>>,
+    opacity: Vec<(Vec<u64>, u8)>,
+    /// The component's own placements: what follows one of them in a path is inside it.
+    own: BTreeSet<u64>,
+}
+
+impl InnerLooks {
+    fn of(s: &Session, sc: &Scope) -> Self {
+        let inside = |path: &[u64]| path.iter().rposition(|o| sc.own.contains(o)).is_some_and(|i| i + 1 < path.len());
+        let paths = |all: &[Vec<u64>]| all.iter().filter(|p| inside(p)).cloned().collect();
+        InnerLooks {
+            hidden: paths(&s.visibility.hidden_occurrences),
+            disabled: paths(&s.visibility.disabled_occurrences),
+            opacity: s.visibility.opacity.placements().filter(|e| inside(&e.path)).map(|e| (e.path, e.percent)).collect(),
+            own: sc.own.clone(),
+        }
+    }
+
+    /// Say it again of the placements linked component `comp` now keeps for the same ones of its design.
+    fn put_back(self, s: &mut Session, comp: u64) {
+        let Some(here) = s.doc.links.get(&comp).and_then(|link| link.tree.as_ref()).map(|tree| tree.occurrences.clone()) else { return };
+        let InnerLooks { hidden, disabled, opacity, own } = self;
+        let now = |path: Vec<u64>| -> Option<Vec<u64>> {
+            let inside = path.iter().rposition(|o| own.contains(o))? + 1;
+            path.iter().enumerate().map(|(i, o)| if i < inside { Some(*o) } else { here.get(o).copied() }).collect()
+        };
+        for (was, list) in [(hidden, &mut s.visibility.hidden_occurrences), (disabled, &mut s.visibility.disabled_occurrences)] {
+            for path in was.into_iter().filter_map(now) {
+                if !list.contains(&path) {
+                    list.push(path);
+                }
+            }
+        }
+        for (path, percent) in opacity {
+            if let Some(path) = now(path) {
+                std::sync::Arc::make_mut(&mut s.visibility.opacity).set_placement(&path, percent);
+            }
+        }
+        s.refresh_display();
+    }
 }
 
 /// What [`swap_for_link`] leaves to write and to say.
@@ -3074,6 +3125,50 @@ mod tests {
         assert_eq!(shapes(&s), before);
         assert!(s.doc.links[&asm].tree.is_none());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #30404: with `structure`, a component hidden, turned off or see-through inside the extracted one stays so,
+    /// at the placement it was set at only, and one Undo gives the old state back.
+    #[test]
+    fn extract_with_structure_keeps_hidden_disabled_and_see_through_components() {
+        let dir = folder("structure-looks");
+        let mut s = Session::default();
+        let asm = run(&mut s, "component.create", json!({"name": "Asm", "grounded": false}));
+        let (asm, first) = (asm["component"].as_u64().unwrap(), asm["occurrence"].as_u64().unwrap());
+        let mut inner = std::collections::BTreeMap::new();
+        for (i, name) in ["Arm", "Base", "Cap", "Pin"].into_iter().enumerate() {
+            let made = run(&mut s, "component.create", json!({"name": name, "parent": asm, "grounded": false}));
+            inner.insert(name, made["occurrence"].as_u64().unwrap());
+            run(&mut s, "solid.box", json!({"corner": [20 * i, 0, 0], "length": 10, "width": 10, "height": 10, "body_name": format!("{name}Body")}));
+        }
+        run(&mut s, "component.activate", json!({"component": 0}));
+        let second = run(&mut s, "occurrence.copy", json!({"occurrence": first, "translate": [0, 50, 0]}))["occurrence"].as_u64().unwrap();
+        run(&mut s, "browser.visibility", json!({"paths": [[first, inner["Arm"]]], "visible": false}));
+        run(&mut s, "occurrence.enable", json!({"paths": [[second, inner["Cap"]]], "enabled": false}));
+        run(&mut s, "browser.opacity", json!({"paths": [[first, inner["Pin"]]], "percent": 40}));
+        // Every path by the names of what it goes through, so the new occurrences read as the old ones did.
+        let looks = |s: &Session| {
+            let named = |path: &[u64]| -> Vec<String> {
+                let component = |o: &u64| s.doc.occurrences.iter().find(|x| x.id == *o).unwrap().component;
+                let name = |o: &u64| s.doc.components.iter().find(|c| c.id == component(o)).unwrap().name.clone();
+                path.iter().map(|o| if [first, second].contains(o) { o.to_string() } else { name(o) }).collect()
+            };
+            let v = &s.visibility;
+            (
+                v.hidden_occurrences.iter().map(|p| named(p)).collect::<Vec<_>>(),
+                v.disabled_occurrences.iter().map(|p| named(p)).collect::<Vec<_>>(),
+                v.opacity.placements().map(|e| (named(&e.path), e.percent)).collect::<Vec<_>>(),
+            )
+        };
+        let at = |o: u64, name: &str| vec![o.to_string(), name.to_string()];
+        let was = looks(&s);
+        assert_eq!(was, (vec![at(first, "Arm")], vec![at(second, "Cap")], vec![(at(first, "Pin"), 40)]));
+        run(&mut s, "component.extract", json!({"component": asm, "path": dir.join("asm.sc"), "structure": true}));
+        assert!(s.doc.links[&asm].tree.is_some());
+        assert_eq!(looks(&s), was);
+        run(&mut s, "edit.undo", json!({}));
+        assert!(s.doc.links.is_empty());
+        assert_eq!(looks(&s), was);
     }
 
     /// #30404: with `structure`, a joint from outside to a face of the extracted component still
