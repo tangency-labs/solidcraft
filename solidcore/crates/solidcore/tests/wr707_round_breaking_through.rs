@@ -154,7 +154,7 @@ fn outline_round_breaking_through_a_thin_wall_reports_valid_fit() {
     let mut bb = boolean_difference(&mut kb, ob, ib).unwrap();
     let eb = pick(&kb, &bb, Point3::new(17.0, 0.0, 0.0));
     fillet_edges(&mut kb, &mut bb, &[eb], fit.size, 1, 2, 0.0)
-        .expect(&format!("fit {} from r=20 must build", fit.size));
+        .unwrap_or_else(|e| panic!("fit {} from r=20 must build: {e:?}", fit.size));
 
     // Same on the 104 x 64 x 42 shell-2 box: r=50 exceeds the 42 mm side face while staying
     // on the 64 mm top face, and must report the closed-form wall limit ~6.8184 (which builds).
@@ -175,5 +175,6 @@ fn outline_round_breaking_through_a_thin_wall_reports_valid_fit() {
     );
     let mut k2b = kernel();
     let mut b2b = shelled(&mut k2b);
-    round(&mut k2b, &mut b2b, fit.size).expect(&format!("fit {} from r=50 must build", fit.size));
+    round(&mut k2b, &mut b2b, fit.size)
+        .unwrap_or_else(|e| panic!("fit {} from r=50 must build: {e:?}", fit.size));
 }
