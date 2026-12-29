@@ -271,6 +271,7 @@ fn ui_state(app: &SolveApp) -> Value {
         o.insert("hiddenProfiles".into(), json!(v.hidden_profiles));
         o.insert("shownDims".into(), json!(v.shown_dimensions));
         o.insert("lockedBodies".into(), json!(v.locked_bodies));
+        o.insert("unpickableBodies".into(), json!(v.unpickable_bodies));
     }
     u
 }
@@ -2011,6 +2012,7 @@ fn same_visibility(a: &solidcraft_engine::Visibility, b: &solidcraft_engine::Vis
             && same_items(&a.hidden_profiles, &b.hidden_profiles)
             && same_items(&a.shown_dimensions, &b.shown_dimensions)
             && same_items(&a.locked_bodies, &b.locked_bodies)
+            && same_items(&a.unpickable_bodies, &b.unpickable_bodies)
             && same_items(&a.hidden_folders, &b.hidden_folders)
             && a.opacity == b.opacity)
 }
@@ -2018,7 +2020,7 @@ fn same_visibility(a: &solidcraft_engine::Visibility, b: &solidcraft_engine::Vis
 /// `ui.set {...UiState fields}`: UI state and what is hidden.
 fn ui_set(app: &mut SolveApp, p: &Value) -> Outcome {
     // What is hidden lives in the session (`browser.visibility`); `ui.set` still sets it.
-    const VIS: [(&str, &str); 10] = [
+    const VIS: &[(&str, &str)] = &[
         ("hiddenBodies", "hidden_bodies"),
         ("hiddenOrigin", "hidden_origin"),
         ("hiddenSketches", "hidden_sketches"),
@@ -2028,6 +2030,7 @@ fn ui_set(app: &mut SolveApp, p: &Value) -> Outcome {
         ("hiddenProfiles", "hidden_profiles"),
         ("shownDims", "shown_dimensions"),
         ("lockedBodies", "locked_bodies"),
+        ("unpickableBodies", "unpickable_bodies"),
         ("hiddenFolders", "hidden_folders"),
     ];
     let mut cur = serde_json::to_value(&app.ui).unwrap_or(json!({}));

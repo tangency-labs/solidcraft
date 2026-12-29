@@ -260,6 +260,7 @@ fn flat_document(doc: &Document, bodies: &BTreeSet<&str>, left_out: &mut Vec<Str
     v.shown_dimensions.clear();
     v.hidden_bodies.retain(keep);
     v.locked_bodies.retain(keep);
+    v.unpickable_bodies.retain(keep);
     if !doc.drawings.is_empty() {
         let names: Vec<&str> = doc.drawings.iter().map(|d| d.name.as_str()).collect();
         left_out.push(format!("the drawings ({}): they are views of the history", names.join(", ")));

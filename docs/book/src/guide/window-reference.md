@@ -166,6 +166,14 @@ folders closed too, and components whatever **Components start open** says: they
 their arrow, **Expand All**, or **Find in Browser** on a body, face or edge in the view, which
 opens just the rows down to that body, and a pick in the view leaves the Browser as it is.
 
+### Bodies you can't select in the view
+
+Right-click a body in the Browser and choose **Make Unselectable** to keep it on screen without
+it getting in the way, such as an imported mesh you trace or a housing you work inside. Clicks,
+selection boxes and snaps in the 3D view go through it to what is behind. Its row gets a
+crossed-out circle and still selects it; **Make Selectable** there puts it back. With several
+bodies selected, the entry sets them all. It is saved with the design.
+
 ### Bodies folders
 
 **Preferences › Interface › Bodies folders** sets when a component's bodies sit in a Bodies folder

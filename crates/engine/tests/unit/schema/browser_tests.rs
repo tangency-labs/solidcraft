@@ -369,6 +369,7 @@ fn the_visibility_reply_type_matches_the_design_s() {
             opacity.into()
         },
         disabled_occurrences: vec![vec![1, 9]],
+        unpickable_bodies: vec!["C".into()],
         // Never saved, so the reply leaves it out too.
         before_isolate: Some(solidcraft_doc::BeforeIsolate::default()),
     };
@@ -452,6 +453,15 @@ fn browser_commands_reply_with_their_schemas() {
             "occurrence.enable",
             json!({"paths": [[occ]], "enabled": enabled}),
             output_schema_for::<crate::schema::browser::OccurrenceEnableResult>(),
+        );
+        assert_eq!(r["changed"], 1, "{r}");
+    }
+    // Make Unselectable, both ways (#8146).
+    for selectable in [false, true] {
+        let r = run(
+            "body.selectable",
+            json!({"bodies": ["A"], "selectable": selectable}),
+            output_schema_for::<crate::schema::browser::BodySelectableResult>(),
         );
         assert_eq!(r["changed"], 1, "{r}");
     }

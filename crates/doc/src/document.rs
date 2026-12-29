@@ -9301,6 +9301,10 @@ pub struct Visibility {
     /// stay pickable, so other parts can be sketched and built against them.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub disabled_occurrences: Vec<Vec<u64>>,
+    /// Bodies the 3D view doesn't pick, by name: drawn as always, but a click, a selection box
+    /// and a snap go through them to what is behind. The browser still selects them.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub unpickable_bodies: Vec<String>,
     /// What Isolate changed, as it was before the first Isolate, for Unisolate. Never saved with
     /// the design: it lives in the session and its undo steps only.
     #[serde(skip)]
@@ -9355,6 +9359,7 @@ impl Visibility {
             && self.hidden_folders.is_empty()
             && self.opacity.is_empty()
             && self.disabled_occurrences.is_empty()
+            && self.unpickable_bodies.is_empty()
     }
 }
 

@@ -2240,6 +2240,13 @@ pub(crate) fn body_shown(app: &SolveApp, name: &str) -> bool {
     (app.body_drawn(name) || (app.preferences.isolate_others_pick && isolate_ghost(app, name).is_some())) && !weld_ghost(app, name)
 }
 
+/// Picks take body `name`: [`body_shown`], and not made unselectable in the browser
+/// (`body.selectable`), which leaves it drawn, lit when selected there, but lets the hover, a
+/// click, a marquee and a snap through to what is behind it.
+pub(crate) fn body_pickable(app: &SolveApp, name: &str) -> bool {
+    app.session.body_selectable(name) && body_shown(app, name)
+}
+
 /// Whether `b` lies outside the component or placement you are working in, before the lighting
 /// exception for a sketch drawn on it ([`work_sketch_host`]).
 fn body_outside_work(app: &SolveApp, b: &solidcraft_engine::doc::ModelBody, active_bodies: &Option<ActiveBodyNames>) -> bool {
@@ -7827,6 +7834,7 @@ fn pick_cached_with(app: &mut SolveApp, proj: &Proj, pos: Pos2, feedback: Option
     app.session.visibility.hidden_folders.hash(&mut h);
     display_opacity_key(app).hash(&mut h);
     app.session.visibility.disabled_occurrences.hash(&mut h);
+    app.session.visibility.unpickable_bodies.hash(&mut h);
     for c in solidcraft_engine::view::shown_point_clouds(&app.session) {
         c.id.hash(&mut h);
         (std::sync::Arc::as_ptr(c.points.values()).cast::<f32>() as usize).hash(&mut h);
@@ -7995,7 +8003,7 @@ fn surface_under_with(app: &mut SolveApp, proj: &Proj, pos: Pos2, options: &Pick
     let (mut enabled, mut disabled): (Option<(f64, Vec3)>, Option<(f64, Vec3)>) = (None, None);
     for i in candidates {
         let Some(b) = st.bodies.get(i) else { continue };
-        if !crate::viewport::body_shown(app, &b.name) || frame_ghosted(app, b) || wire_ghost(app, b) {
+        if !body_pickable(app, &b.name) || frame_ghosted(app, b) || wire_ghost(app, b) {
             continue;
         }
         let end_faces = match &ends {
@@ -8343,8 +8351,9 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
     };
     let sketches = if through { st.sketches.iter().map(|s| s.feature).collect() } else { visible_sketches(app) };
     // A body no face, edge or vertex of is picked: one not shown, unless the pick sees through,
-    // and what the open Weld panel draws that is no part ([`weld_ghost`]), whichever the pick.
-    let passed_over = |name: &str| if through { weld_ghost(app, name) } else { !body_shown(app, name) };
+    // and one made unselectable or drawn by the open Weld panel, which is no part
+    // ([`weld_ghost`]), whichever the pick.
+    let passed_over = |name: &str| if through { weld_ghost(app, name) || !app.session.body_selectable(name) } else { !body_pickable(app, name) };
     let mut hits = Vec::new();
     let (o, d) = proj.ray(pos);
     // MID is an idle sketch selection target. Tools and dialogs keep their existing picks.
@@ -9209,7 +9218,7 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
             for i in body_tree(app, &bounds).candidates(&bounds, contains) {
                 let Some(b) = st.bodies.get(i) else { continue };
                 if bounds.get(i).is_some_and(|(_, bb)| !bb.is_empty() && !contains(bb))
-                    || !body_shown(app, &b.name)
+                    || !body_pickable(app, &b.name)
                     || s.body_disabled(&b.name)
                     || frame_ghosted(app, b)
                     || wire_ghost(app, b)
@@ -16790,7 +16799,7 @@ fn box_select(app: &mut SolveApp, proj: &Proj, bx: BoxSel, add: bool, allow_togg
         let boxes = body_bounds(app, &st);
         for (i, b) in st.bodies.iter().enumerate() {
             // A weld's bead is drawn but no body: the box takes what it is drawn over, not it.
-            if !crate::viewport::body_shown(app, &b.name) || (scoped_bodies && body_out_of_scope(app, b, &active_bodies)) || weld_bead(app, b) {
+            if !body_pickable(app, &b.name) || (scoped_bodies && body_out_of_scope(app, b, &active_bodies)) || weld_bead(app, b) {
                 continue;
             }
             if let Some((name, aabb)) = boxes.get(i)
@@ -16875,7 +16884,7 @@ fn box_select(app: &mut SolveApp, proj: &Proj, bx: BoxSel, add: bool, allow_togg
             let replaced = app.preview.effective_replaced();
             let mut nearest: Option<(f64, f64, Cover)> = None;
             for (i, b) in st.bodies.iter().enumerate() {
-                if !body_shown(app, &b.name) || replaced.contains(&b.name) || frame_ghosted(app, b) || wire_ghost(app, b) {
+                if !body_pickable(app, &b.name) || replaced.contains(&b.name) || frame_ghosted(app, b) || wire_ghost(app, b) {
                     continue;
                 }
                 let bb = bounds.get(i).map(|(_, bb)| *bb);
@@ -18862,6 +18871,33 @@ mod tests {
         let names: Vec<String> = h.app.session.selection.iter().filter_map(named).collect();
         assert!(!names.is_empty(), "the parts in the box are taken: {:?}", h.app.session.selection);
         assert!(names.iter().all(|n| n == "Base" || n == "Stem"), "nothing of the bead: {names:?}");
+    }
+
+    #[test]
+    fn a_marquee_leaves_an_unselectable_body_out() {
+        // #8146: a box round both parts takes the one that can be selected
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("solid.box", json!({"length":10,"width":10,"height":10,"corner":[0,0,0],"body_name":"Part"})).unwrap();
+        h.app.run("solid.box", json!({"length":40,"width":40,"height":2,"corner":[-15,-15,20],"operation":"new","body_name":"Traced"})).unwrap();
+        h.call("ui.view", json!({"view":"top"}));
+        h.call("ui.camera", json!({"target":[5,5,0],"distance":250}));
+        h.frames(2);
+        let mut taken = |h: &mut crate::scenario::Harness| {
+            let proj = projection(&h.app, h.app.viewport.rect.unwrap());
+            let screen = |x: f64, y: f64| proj.to_screen(Vec3::new(x, y, 0.0)).unwrap();
+            h.app.session.selection.clear();
+            box_select(&mut h.app, &proj, BoxSel::from_drag(screen(-40.0, 50.0), screen(50.0, -40.0)), false, true);
+            let names = h.app.session.selection.iter().filter_map(|s| match s {
+                Sel::Body { name } => Some(name.clone()),
+                Sel::Edge { body, .. } | Sel::Face { body, .. } => Some(body.clone()),
+                _ => None,
+            });
+            names.collect::<std::collections::BTreeSet<_>>().into_iter().collect::<Vec<_>>()
+        };
+        assert!(taken(&mut h).contains(&"Traced".to_string()));
+        h.app.run("body.selectable", json!({"body":"Traced","selectable":false})).unwrap();
+        h.frames(2);
+        assert_eq!(taken(&mut h), ["Part"], "the part under it is taken, though the traced body covers it");
     }
 
     #[test]

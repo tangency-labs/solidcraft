@@ -1283,6 +1283,10 @@ pub struct VisibilityState {
     /// Placements turned off with Enable/Disable, by occurrence path. Present when there are any.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub disabled_occurrences: Vec<Vec<u64>>,
+    /// Bodies the 3D view draws but doesn't pick (`body.selectable`), by name. Present when there
+    /// are any.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unpickable_bodies: Vec<String>,
     /// The bodies and placements drawn below 100% opacity (`browser.opacity`). Present when there
     /// are any.
     #[serde(default, skip_serializing_if = "OpacityState::is_empty")]
@@ -1345,6 +1349,7 @@ impl From<&solidcraft_doc::Visibility> for VisibilityState {
             hidden_folders: v.hidden_folders.clone(),
             opacity: OpacityState::from(&*v.opacity),
             disabled_occurrences: v.disabled_occurrences.clone(),
+            unpickable_bodies: v.unpickable_bodies.clone(),
         }
     }
 }
@@ -1531,6 +1536,37 @@ pub struct OccurrenceEnableResult {
     pub changed: usize,
     /// Every placement turned off now, by occurrence path.
     pub disabled_occurrences: Vec<Vec<u64>>,
+    /// In the warn parameter-check mode: what the call's parameters got wrong.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
+/// `body.selectable`: whether the 3D view picks bodies. One that is not selectable is drawn as
+/// always, but clicks, selection boxes and `view.pick` go through it to what is behind; the
+/// browser still selects it. Saved with the design and undone like any other change.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct BodySelectableParams {
+    /// The body, by name. Give this or `bodies`.
+    #[serde(default)]
+    pub body: Option<String>,
+    /// Several bodies, by name. Give this or `body`.
+    #[serde(default)]
+    pub bodies: Option<Vec<String>>,
+    /// `true` (the default) makes them selectable in the 3D view, `false` lets picks through them.
+    #[serde(default)]
+    pub selectable: Option<bool>,
+}
+
+/// What `body.selectable` returns.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct BodySelectableResult {
+    /// What was asked for.
+    pub selectable: bool,
+    /// How many of the bodies changed (those already as asked are not counted).
+    pub changed: usize,
+    /// Every body the 3D view doesn't pick now, by name.
+    pub unpickable_bodies: Vec<String>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,

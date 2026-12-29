@@ -6161,7 +6161,14 @@ fn entry_row(
     // outline until Paste moves it.
     let cut = (folder == "bodies" && crate::edit_clipboard::body_is_cut(app, &e.key))
         || matches!(&e.sel, Some(Sel::Feature { id }) if app.cut.features.contains(id));
-    let badges: &[&str] = if locked { &["lock"] } else { &[] };
+    // Made unselectable (#8146): clicks in the 3D view go through the body.
+    let unpickable = matches!(&e.sel, Some(Sel::Body { name }) if !app.session.body_selectable(name));
+    let badges: &[&str] = match (locked, unpickable) {
+        (true, true) => &["lock", "unpickable"],
+        (true, false) => &["lock"],
+        (false, true) => &["unpickable"],
+        (false, false) => &[],
+    };
     // Cached with the evaluated model; the preference is read as the row is drawn.
     let sketch_state = e.sketch_state.filter(|_| app.preferences.sketch_state_icons);
     let state_tip = sketch_state.map(crate::sketch_state::SketchState::text);

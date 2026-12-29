@@ -91,7 +91,7 @@ fn pick(s: &mut Session, p: &Value) -> Result<Value> {
         .bodies
         .iter()
         .filter(|b| only.as_ref().is_none_or(|o| o.contains(&b.name)))
-        .filter(|b| s.body_visible(&b.name) && s.display_opacity(&b.name) > 0.0)
+        .filter(|b| s.body_visible(&b.name) && s.body_selectable(&b.name) && s.display_opacity(&b.name) > 0.0)
         .collect();
     let clouds: Vec<_> = if clouds_on && cloud_radius > 0.0 { crate::view::shown_point_clouds(s).collect() } else { Vec::new() };
     let cloud_indexes: Vec<Option<solidcraft_geom::PointCloudIndex>> =

@@ -76,6 +76,9 @@ pub(crate) struct VisibilityIndex {
     bodies_at: ListId,
     /// The names of the bodies hidden themselves.
     body_names: std::collections::HashSet<String>,
+    /// Where the bodies the view doesn't pick were when the sets were built, and their names.
+    unpickable_at: ListId,
+    unpickable_names: std::collections::HashSet<String>,
     /// The hidden joints and folders, as they were when the sets were built: they are
     /// compared with these to tell a change of the view from a change of the design alone
     /// (the design changes far more often than the view does).
@@ -83,6 +86,7 @@ pub(crate) struct VisibilityIndex {
     joint_origins: Vec<String>,
     folders: Vec<String>,
     bodies: Vec<String>,
+    unpickable: Vec<String>,
 }
 
 /// Where a list of hidden items was: the address of its buffer and how many items it held.
@@ -108,7 +112,9 @@ impl VisibilityIndex {
         let joint_origin_names: std::collections::HashSet<String> = v.hidden_joint_origins.iter().cloned().collect();
         let folder_keys: std::collections::HashSet<String> = v.hidden_folders.iter().cloned().collect();
         let body_names: std::collections::HashSet<String> = v.hidden_bodies.iter().cloned().collect();
-        visibility_work::built(joint_ids.len() as u64 + joint_origin_names.len() as u64 + folder_keys.len() as u64 + body_names.len() as u64);
+        let unpickable_names: std::collections::HashSet<String> = v.unpickable_bodies.iter().cloned().collect();
+        let named = body_names.len() + unpickable_names.len();
+        visibility_work::built(joint_ids.len() as u64 + joint_origin_names.len() as u64 + folder_keys.len() as u64 + named as u64);
         VisibilityIndex {
             revision,
             joints_at: ListId::of(&v.hidden_joints),
@@ -119,10 +125,13 @@ impl VisibilityIndex {
             folder_keys,
             bodies_at: ListId::of(&v.hidden_bodies),
             body_names,
+            unpickable_at: ListId::of(&v.unpickable_bodies),
+            unpickable_names,
             joints: v.hidden_joints.clone(),
             joint_origins: v.hidden_joint_origins.clone(),
             folders: v.hidden_folders.clone(),
             bodies: v.hidden_bodies.clone(),
+            unpickable: v.unpickable_bodies.clone(),
         }
     }
 
@@ -146,6 +155,9 @@ impl VisibilityIndex {
             && self.bodies_at == ListId::of(&v.hidden_bodies)
             && self.bodies.first() == v.hidden_bodies.first()
             && self.bodies.last() == v.hidden_bodies.last()
+            && self.unpickable_at == ListId::of(&v.unpickable_bodies)
+            && self.unpickable.first() == v.unpickable_bodies.first()
+            && self.unpickable.last() == v.unpickable_bodies.last()
     }
 
     /// Are the hidden joints and folders the ones the sets were built from? A design that
@@ -155,6 +167,7 @@ impl VisibilityIndex {
             && self.joint_origins == v.hidden_joint_origins
             && self.folders == v.hidden_folders
             && self.bodies == v.hidden_bodies
+            && self.unpickable == v.unpickable_bodies
     }
 
     /// The lists are the ones the sets were built from, at another revision.
@@ -164,26 +177,33 @@ impl VisibilityIndex {
         self.joint_origins_at = ListId::of(&v.hidden_joint_origins);
         self.folders_at = ListId::of(&v.hidden_folders);
         self.bodies_at = ListId::of(&v.hidden_bodies);
+        self.unpickable_at = ListId::of(&v.unpickable_bodies);
     }
 }
 
 /// The bodies' names in the placed design, by body and placement ([`Session::placed_body_names`]).
 pub(crate) type PlacedNames = std::collections::HashMap<(String, Vec<u64>), String>;
 
-/// What marks bodies by their placed names: hidden, locked, drawn see-through (percent).
+/// What marks bodies by their placed names: hidden, locked, not picked, drawn see-through (percent).
 pub(crate) struct BodyMarks {
     pub hidden: Vec<String>,
     pub locked: Vec<String>,
+    pub unpickable: Vec<String>,
     pub opacity: std::collections::BTreeMap<String, u8>,
 }
 
 impl BodyMarks {
     pub(crate) fn of(v: &Visibility) -> Self {
-        BodyMarks { hidden: v.hidden_bodies.clone(), locked: v.locked_bodies.clone(), opacity: v.opacity.bodies().clone() }
+        BodyMarks {
+            hidden: v.hidden_bodies.clone(),
+            locked: v.locked_bodies.clone(),
+            unpickable: v.unpickable_bodies.clone(),
+            opacity: v.opacity.bodies().clone(),
+        }
     }
 
     pub(crate) fn is_empty(&self) -> bool {
-        self.hidden.is_empty() && self.locked.is_empty() && self.opacity.is_empty()
+        self.hidden.is_empty() && self.locked.is_empty() && self.unpickable.is_empty() && self.opacity.is_empty()
     }
 }
 
@@ -574,6 +594,7 @@ impl Session {
         let visibility = &mut self.visibility;
         visibility.hidden_bodies.retain(|n| !gone.contains(n));
         visibility.locked_bodies.retain(|n| !gone.contains(n));
+        visibility.unpickable_bodies.retain(|n| !gone.contains(n));
         if let Some(before) = visibility.before_isolate.as_mut() {
             before.hidden_bodies.retain(|n| !gone.contains(n));
             before.shown_bodies.retain(|n| !gone.contains(n));
@@ -725,6 +746,7 @@ impl Session {
             .chain(self.visibility.opacity.bodies().keys())
             .chain(self.opacity_base.bodies().keys())
             .chain(self.visibility.locked_bodies.iter())
+            .chain(self.visibility.unpickable_bodies.iter())
             .chain(self.control_nets.iter().map(|k| &k.body))
             .map(String::as_str)
             .collect();
@@ -748,6 +770,7 @@ impl Session {
         };
         self.visibility.hidden_bodies.retain_mut(remap);
         self.visibility.locked_bodies.retain_mut(remap);
+        self.visibility.unpickable_bodies.retain_mut(remap);
         if let Some(before) = self.visibility.before_isolate.as_mut() {
             before.hidden_bodies.retain_mut(remap);
             let mut shown: Vec<String> = std::mem::take(&mut before.shown_bodies).into_iter().collect();
@@ -820,7 +843,7 @@ impl Session {
         for ((source, path), world) in before {
             let Some(rest) = path.strip_prefix(from) else { continue };
             let percent = marks.opacity.get(world).copied();
-            if !marks.hidden.contains(world) && !marks.locked.contains(world) && percent.is_none() {
+            if !marks.hidden.contains(world) && !marks.locked.contains(world) && !marks.unpickable.contains(world) && percent.is_none() {
                 continue;
             }
             let Some(copy) = body(source) else { continue };
@@ -833,6 +856,9 @@ impl Session {
             }
             if marks.locked.contains(world) && !self.visibility.locked_bodies.contains(name) {
                 self.visibility.locked_bodies.push(name.clone());
+            }
+            if marks.unpickable.contains(world) && !self.visibility.unpickable_bodies.contains(name) {
+                self.visibility.unpickable_bodies.push(name.clone());
             }
             if let Some(percent) = percent.filter(|p| opacity.body(name) != *p) {
                 opacity.set_body(name, percent);
@@ -1864,6 +1890,24 @@ impl Session {
         // The lock is poisoned: answer from the list itself.
         visibility_work::add(self.visibility.hidden_bodies.len() as u64);
         self.visibility.hidden_bodies.iter().any(|n| n == name)
+    }
+
+    /// Does the 3D view pick body `name` (its world name) where it is drawn? One made unselectable
+    /// (`body.selectable`) is drawn as always, but picks go through it to what is behind.
+    ///
+    /// Asked of every body several times a frame, as [`Session::body_visible`] is.
+    #[inline]
+    pub fn body_selectable(&self, name: &str) -> bool {
+        self.visibility.unpickable_bodies.is_empty() || !self.body_unpickable(name)
+    }
+
+    fn body_unpickable(&self, name: &str) -> bool {
+        if let Some(cache) = self.visibility_index() {
+            return cache.as_ref().is_some_and(|c| c.unpickable_names.contains(name));
+        }
+        // The lock is poisoned: answer from the list itself.
+        visibility_work::add(self.visibility.unpickable_bodies.len() as u64);
+        self.visibility.unpickable_bodies.iter().any(|n| n == name)
     }
 
     /// World names of the bodies a hidden placement, folder or group above them hides (their

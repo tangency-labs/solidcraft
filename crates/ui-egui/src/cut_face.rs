@@ -93,7 +93,7 @@ pub(crate) fn borders(app: &SolveApp, proj: &Proj, pos: Pos2, reach: f32) -> Vec
     let (o, d) = proj.ray(pos);
     for sel in &app.cut_faces.found {
         let (Some((body, plane, _)), Some((face, mesh))) = (sel.cut(), known(&app.session, sel)) else { continue };
-        if !crate::viewport::body_shown(app, body) {
+        if !crate::viewport::body_pickable(app, body) {
             continue;
         }
         if crate::viewport::screen_box(proj, &mesh.bounds(), 8.0).is_some_and(|r| !r.contains(pos)) {

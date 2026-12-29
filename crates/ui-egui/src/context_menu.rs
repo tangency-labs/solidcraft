@@ -898,6 +898,11 @@ pub fn items(app: &SolveApp, target: &Target) -> Vec<Item> {
                             item.id = if all_hidden { "ui.show" } else { "ui.hide" }.into();
                             item.params = Some(json!({ "bodies": selected }));
                         }
+                        "body.selectable" => {
+                            let none = !selected.iter().any(|b| app.session.body_selectable(b));
+                            item.label = selectable_label(none).into();
+                            item.params = Some(json!({ "bodies": selected, "selectable": none }));
+                        }
                         "body.edge_lines" => {
                             item.label = if all_edgeless { "Show Edge Lines" } else { "Hide Edge Lines" }.into();
                             item.params = Some(json!({ "bodies": selected, "show": all_edgeless }));
@@ -1954,6 +1959,12 @@ fn all_edgeless(app: &SolveApp, bodies: &[String]) -> bool {
     bodies.iter().all(|b| edgeless.contains(shown.get(b.as_str()).map_or(b.as_str(), |m| m.definition_name())))
 }
 
+/// `body.selectable`'s entry in the browser: it puts back bodies the 3D view doesn't pick, once
+/// `none` of them is picked.
+fn selectable_label(none: bool) -> &'static str {
+    if none { "Make Selectable" } else { "Make Unselectable" }
+}
+
 fn body_items(app: &SolveApp, bodies: &[String], browser: bool) -> Vec<Item> {
     let names = json!(bodies);
     let all_hidden = bodies.iter().all(|b| app.session.visibility.hidden_bodies.contains(b));
@@ -2007,6 +2018,12 @@ fn body_items(app: &SolveApp, bodies: &[String], browser: bool) -> Vec<Item> {
         v.insert(at + 1, identification_color_item(app, json!({"body": name}), tint));
     }
     crate::opacity_menu::add(app, &mut v, &crate::opacity_menu::Targets::bodies(targets));
+    // The browser's menu alone: a body made unselectable can't be right-clicked in the 3D view, so
+    // the way back is here (#8146).
+    if browser && let Some(at) = v.iter().position(|i| i.id == "ui.lock") {
+        let none = !bodies.iter().any(|b| app.session.body_selectable(b));
+        v.insert(at + 1, cmd(app, "body.selectable", selectable_label(none)).with(json!({ "bodies": names, "selectable": none })));
+    }
     if browser {
         let at = v.len() - 1;
         v.insert(at + 1, zoom_item(bodies.iter().map(|name| Sel::Body { name: name.clone() }).collect(), true));

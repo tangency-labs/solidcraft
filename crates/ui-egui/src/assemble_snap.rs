@@ -182,7 +182,7 @@ pub fn gather(app: &SolveApp, path: &[u64], group: &[Vec<u64>], body: &str, face
         let place = placed(&b.name);
         if place.is_some_and(|p| p.starts_with(path)) {
             Some(OWN)
-        } else if place.is_some_and(|p| group.iter().any(|g| p.starts_with(g))) || !crate::viewport::body_shown(app, &b.name) {
+        } else if place.is_some_and(|p| group.iter().any(|g| p.starts_with(g))) || !crate::viewport::body_pickable(app, &b.name) {
             None
         } else {
             Some(1)

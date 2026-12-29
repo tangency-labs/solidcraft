@@ -1005,6 +1005,61 @@ fn a_disabled_part_lets_clicks_through_its_faces_but_not_its_edges() {
     assert_eq!(face(&mouse_pick(&h.app, &proj, over_box)).unwrap().0, plate_body);
 }
 
+/// #8146: a body made unselectable in the Browser stays drawn, but a click on its face, its edge
+/// or its corner, Select Other and a selection box all take what is behind it. Its Browser row
+/// still selects it and makes it selectable again.
+#[test]
+fn an_unselectable_body_lets_every_pick_through() {
+    use crate::context_menu::{Target, items, run_item};
+    use crate::viewport::{Hit, pick as mouse_pick, projection};
+    let mut h = top_view();
+    let below = h.app.session.model.state().bodies[0].name.clone();
+    // A plate on top of the 10 mm box, past its +X side.
+    let plate = json!({"length": 8, "width": 8, "height": 2, "corner": [6, 1, 10], "operation": "new", "body_name": "Plate"});
+    h.app.run("solid.box", plate).unwrap();
+    h.settle();
+    let rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(600.0, 600.0));
+    let proj = projection(&h.app, rect);
+    let at = |x: f64, y: f64, z: f64| proj.to_screen(Vec3::new(x, y, z)).unwrap();
+    let bodies = |hits: &[Hit]| -> std::collections::BTreeSet<String> {
+        let named = |hit: &Hit| match hit {
+            Hit::Face { body, .. } | Hit::Edge { body, .. } | Hit::Vertex { body, .. } => Some(body.clone()),
+            _ => None,
+        };
+        hits.iter().filter_map(named).collect()
+    };
+    let only = |name: &str| std::collections::BTreeSet::from([name.to_string()]);
+    let toggle = |h: &mut crate::scenario::Harness, label: &str| {
+        let row = Target::Body { name: "Plate".into() };
+        let item = items(&h.app, &row).into_iter().find(|i| i.label == label).unwrap_or_else(|| panic!("no {label} on the row"));
+        run_item(&mut h.app, &item, egui::pos2(0.0, 0.0));
+        h.settle();
+    };
+    let (face, edge, corner, overhang) = (at(8.0, 5.0, 12.0), at(6.0, 5.0, 12.0), at(6.0, 1.0, 12.0), at(12.0, 5.0, 12.0));
+    for p in [face, edge, corner, overhang] {
+        assert!(bodies(&mouse_pick(&h.app, &proj, p)).contains("Plate"), "{p:?}");
+    }
+
+    toggle(&mut h, "Make Unselectable");
+    assert!(h.app.body_drawn("Plate"), "still drawn");
+    for p in [face, edge, corner] {
+        assert_eq!(bodies(&mouse_pick(&h.app, &proj, p)), only(&below), "{p:?}");
+    }
+    assert!(bodies(&mouse_pick(&h.app, &proj, overhang)).is_empty(), "nothing is behind the overhang");
+    for hidden in [false, true] {
+        h.app.preferences.select_other_hidden = hidden;
+        let rows: Vec<Hit> = crate::select_other::rows(&h.app, &proj, face).into_iter().map(|row| row.hit).collect();
+        assert_eq!(bodies(&rows), only(&below), "Select Other, through the model: {hidden}");
+    }
+    let r = pick(&mut h, json!({"pixels": [[face.x, face.y]], "width": 600, "height": 600}));
+    assert_eq!(r["hits"][0]["body"], json!(below), "{r}");
+    h.app.run("select.set", json!({"items": [{"type": "body", "name": "Plate"}]})).unwrap();
+    assert_eq!(h.app.session.selection.len(), 1, "the Browser still selects it");
+
+    toggle(&mut h, "Make Selectable");
+    assert!(bodies(&mouse_pick(&h.app, &proj, face)).contains("Plate"), "picked again");
+}
+
 /// `bodies` picks among the named bodies only, as headless `view.pick` does (#24499): a ray over
 /// two stacked boxes meets the lower one when only it is named, a name that is no body is
 /// refused with the headless words, and an empty list meets no body.

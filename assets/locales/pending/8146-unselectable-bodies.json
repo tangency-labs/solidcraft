@@ -1,0 +1,47 @@
+{
+  "en": {
+    "cmd.body_selectable": "Selectable in 3D View",
+    "ui.make_selectable": "Make Selectable",
+    "ui.make_unselectable": "Make Unselectable"
+  },
+  "ar": {
+    "cmd.body_selectable": "قابل للتحديد في العرض ثلاثي الأبعاد",
+    "ui.make_selectable": "جعله قابلًا للتحديد",
+    "ui.make_unselectable": "جعله غير قابل للتحديد"
+  },
+  "de": {
+    "cmd.body_selectable": "In der 3D-Ansicht auswählbar",
+    "ui.make_selectable": "Auswählbar machen",
+    "ui.make_unselectable": "Nicht auswählbar machen"
+  },
+  "fr": {
+    "cmd.body_selectable": "Sélectionnable dans la vue 3D",
+    "ui.make_selectable": "Rendre sélectionnable",
+    "ui.make_unselectable": "Rendre non sélectionnable"
+  },
+  "he": {
+    "cmd.body_selectable": "ניתן לבחירה בתצוגת התלת-ממד",
+    "ui.make_selectable": "אפשר בחירה",
+    "ui.make_unselectable": "מנע בחירה"
+  },
+  "ja": {
+    "cmd.body_selectable": "3D ビューで選択可能",
+    "ui.make_selectable": "選択可能にする",
+    "ui.make_unselectable": "選択不可にする"
+  },
+  "ko": {
+    "cmd.body_selectable": "3D 뷰에서 선택 가능",
+    "ui.make_selectable": "선택 가능하게 하기",
+    "ui.make_unselectable": "선택 불가능하게 하기"
+  },
+  "vi": {
+    "cmd.body_selectable": "Chọn được trong khung nhìn 3D",
+    "ui.make_selectable": "Cho phép chọn",
+    "ui.make_unselectable": "Không cho phép chọn"
+  },
+  "zh": {
+    "cmd.body_selectable": "可在三维视图中选择",
+    "ui.make_selectable": "设为可选择",
+    "ui.make_unselectable": "设为不可选择"
+  }
+}

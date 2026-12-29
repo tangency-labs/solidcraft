@@ -3390,6 +3390,22 @@ fn a_browser_body_menu_material_properties_and_lock_take_every_selected_body() {
     assert!(app.session.visibility.locked_bodies.is_empty());
 }
 
+/// Make Unselectable (#8146) takes every selected body from its Browser row, as Lock does, and
+/// says Make Selectable once none of them can be picked. The 3D view's own menu has no such row.
+#[test]
+fn make_unselectable_takes_every_selected_body_and_is_only_in_the_browser() {
+    let mut app = appearance_selection_app(); // One and Two are selected.
+    app.run("body.selectable", json!({"body": "One", "selectable": false})).unwrap();
+    let row = Target::Body { name: "One".into() };
+    act(&mut app, &row, "Make Unselectable");
+    assert_eq!(app.session.visibility.unpickable_bodies, ["One", "Two"]);
+    act(&mut app, &row, "Make Selectable");
+    assert!(app.session.visibility.unpickable_bodies.is_empty());
+    act(&mut app, &Target::Body { name: "Other".into() }, "Make Unselectable");
+    assert_eq!(app.session.visibility.unpickable_bodies, ["Other"], "a row outside the selection takes only its own");
+    assert!(context_menu::items(&app, &Target::Viewport).iter().all(|i| i.id != "body.selectable"));
+}
+
 #[test]
 fn a_browser_move_cannot_include_a_locked_sibling() {
     let mut app = appearance_selection_app(); // One and Two are selected.
