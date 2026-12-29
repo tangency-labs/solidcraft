@@ -289,6 +289,7 @@ use crate::geom::context::MarkType;
 use crate::geom::expansion as exact;
 use crate::geom::extent1d::Extent1d;
 use crate::geom::extent2d::Extent2d;
+use crate::geom::extent3d::Extent3d;
 use crate::geom::geom_utility::p1::point_project_to_plane;
 use crate::geom::geom_utility::p2::{circle_plane_intersect, ContinuityType, CurveIntersection};
 use crate::geom::global_solver::{ObjectZoneTol, SolutionRequested, SolverOperation};
@@ -314,6 +315,7 @@ use crate::nurbs::knots::Side;
 use crate::nurbs::math::{gamma, NOW, NOZ};
 use crate::nurbs::nurbs_crv::is_clamped;
 use crate::query::brep::BrepFaceServices;
+use crate::query::curve_surface_gap::OffsetBoxes;
 use crate::query::distance_bound::bspline_curve_distance_lower_bound;
 use crate::query::edge::ClosestPoint;
 use crate::query::seam_bound::{curve_b_spline, seam_angle_enclosure};
@@ -337,6 +339,7 @@ use crate::topology::face::p3::create_uv_trim_curves;
 use crate::topology::proto_topology::ProtoGeometry;
 use crate::topology::{Brep, EdgeId, FaceId, VertexId};
 use solidcore_kernel::Beside;
+use std::collections::BTreeSet;
 
 #[cfg(test)]
 use crate::curve::joint_copies::joint_knot_tolerance;
@@ -10862,14 +10865,14 @@ impl OffsetGeometryCreation {
                         brep,
                         executive,
                         [offset_edgeuse, edgeuse],
-                        (face1, &s1, &domain1),
+                        (&s1, &domain1),
                     )?,
                     near_edge(
                         k,
                         brep,
                         executive,
                         [other_offset_edgeuse, other_edgeuse],
-                        (face2, other, &domain2),
+                        (other, &domain2),
                     )?,
                 ],
                 _ => [None, None],
@@ -13680,38 +13683,33 @@ fn is_failed_trace(e: &SolidError) -> bool {
     matches!(e.failure().map(|f| &f.reason), Some(Reason::Intersect(_))) && !e.is_defect()
 }
 
-/// The points of an edge, and the steps to the width of the whole domain, by which
-/// [`near_edge`] looks for the domain's sides.
-const NEAR_POINTS: u32 = 16;
-const NEAR_STEPS: u32 = 256;
+/// The pieces of an edge and of its trim, and the cells of the domain each way, with which
+/// [`near_box`] proves where the new edge is.
+const NEAR_PIECES: u32 = 32;
+const NEAR_CELLS: u32 = 64;
 
-/// The part of `domain`, that of a face's new surface `surface` as extended, that may hold the new
-/// curve of an edge: the UV box of the edge's own trim, each side moved out until the surface
-/// there is farther than twice the edge's own reach ([`OffsetExecutive::edge_meeting_reach`]), or
-/// the face's [`OffsetExecutive::meeting_reach`] where the edge has none, from where it is on the
-/// trim (as [`within_reach`]). `uses` are the edge's use of the new face and of the original
-/// one, whose trim is in the same parameters. `None` without a reach or a trim, and where the
-/// whole domain is that near.
+/// The part of `domain`, that of a face's new surface `surface` as extended, that holds the new
+/// curve of an edge ([`near_box`]), whose own reach ([`OffsetExecutive::edge_meeting_reach`]) says
+/// how far from the edge that curve and its ends are at most. `uses` are the edge's use of the new
+/// face and of the original one, whose trim is in the same parameters. `None` where the edge has no
+/// reach, no trim or no certified box, and where no smaller part is proved to hold the curve: the
+/// domain is then searched whole.
 ///
 /// # Errors
 ///
-/// Those of the evaluations and of the trim's lookup.
+/// Those of the boxes and of the trim's lookup.
 fn near_edge<O: ClassObject + SolutionObject>(
     k: &Kernel,
     brep: &impl OffsetBrep<O>,
     executive: &impl OffsetExecutive<O>,
     uses: [O; 2],
-    (face, surface, domain): (O, &Surface, &Extent2d),
+    (surface, domain): (&Surface, &Extent2d),
 ) -> Result<Option<Extent2d>> {
     let [_, original] = uses;
-    let own = match brep.edgeuse_edge(original)? {
-        Some(edge) => executive.edge_meeting_reach(edge)?,
-        None => None,
+    let Some(edge) = brep.edgeuse_edge(original)? else {
+        return Ok(None);
     };
-    let Some(reach) = (match own {
-        Some(own) => Some(own),
-        None => executive.meeting_reach(face)?,
-    }) else {
+    let Some(reach) = executive.edge_meeting_reach(edge)? else {
         return Ok(None);
     };
     let mut trim = None;
@@ -13720,60 +13718,105 @@ fn near_edge<O: ClassObject + SolutionObject>(
             trim = brep.edgeuse_uv_trim_curve(u)?;
         }
     }
-    let Some(trim) = trim else {
+    let (Some(trim), Some(curve)) = (trim, brep.edge_curve(edge)?) else {
         return Ok(None);
     };
-    let trim = curve_of(brep, trim)?;
-    let over = trim.natural_interval();
-    let mut points = Vec::new();
-    for i in 0..=NEAR_POINTS {
-        let t = over.evaluate(f64::from(i) / f64::from(NEAR_POINTS));
-        let q = trim.evaluate_point(k, t)?;
-        points.push((
-            Point2::new(q.x, q.y),
-            surface.evaluate_point(k, Point2::new(q.x, q.y))?,
-        ));
-    }
-    let ends = |f: fn(&Point2) -> f64| {
-        points
-            .iter()
-            .map(|(q, _)| f(q))
-            .fold([f64::INFINITY, f64::NEG_INFINITY], |[lo, hi], x| {
-                [lo.min(x), hi.max(x)]
-            })
+    near_box(
+        k,
+        (surface, domain),
+        curve_of(brep, trim)?,
+        (curve_of(brep, curve)?, &brep.edge_interval(edge)?),
+        reach,
+    )
+}
+
+/// The part of `domain` that the meeting on `surface` of an edge being moved cannot leave, where
+/// it stays within `reach` of `edge` all the way: the box of the cells of `domain` it can get to
+/// from those the old `trim` runs through, over cells not proved farther than `reach` from every
+/// point of the edge. Each point of the edge moves on from the trim without a jump, so none gets
+/// past cells that are all proved that far, also where the surface beyond them turns back to
+/// the edge. `None` without a certified box of the trim or the edge, and where that part is the whole
+/// domain.
+///
+/// # Errors
+///
+/// Those of the boxes.
+fn near_box(
+    k: &Kernel,
+    (surface, domain): (&Surface, &Extent2d),
+    trim: &Curve,
+    (edge, interval): (&Curve, &Extent1d),
+    reach: f64,
+) -> Result<Option<Extent2d>> {
+    let boxes = |curve: &Curve, over: &Extent1d| -> Result<Option<Vec<Extent3d>>> {
+        let at = |i: u32| over.evaluate(f64::from(i) / f64::from(NEAR_PIECES));
+        let held = (0..NEAR_PIECES)
+            .map(|i| curve.certified_bounding_box(k, &Extent1d::from_min_max(at(i), at(i + 1))))
+            .collect::<Result<Vec<_>>>()?;
+        Ok(held.into_iter().collect())
     };
-    // a side at `from`, moved towards `to` (`at`: a trim point carried to the side)
-    let side = |from: f64, to: f64, at: fn(Point2, f64) -> Point2| -> Result<f64> {
-        for i in 1..NEAR_STEPS {
-            let x = from + (to - from) * f64::from(i) / f64::from(NEAR_STEPS);
-            let mut far = true;
-            for (q, p) in &points {
-                far = far && surface.evaluate_point(k, at(*q, x))?.distance(*p) > 2.0 * reach;
-            }
-            if far {
-                return Ok(x);
+    let (Some(trim), Some(edge)) = (
+        boxes(trim, &trim.natural_interval())?,
+        boxes(edge, interval)?,
+    ) else {
+        return Ok(None);
+    };
+    let (lo, hi) = (domain.min(), domain.max());
+    let line = |i: u32, lo: f64, hi: f64| {
+        if i == NEAR_CELLS {
+            hi
+        } else {
+            lo + (hi - lo) * (f64::from(i) / f64::from(NEAR_CELLS))
+        }
+    };
+    let cells = |[i0, i1, j0, j1]: [u32; 4]| {
+        Extent2d::from_bounds(
+            line(i0, lo.x, hi.x),
+            line(j0, lo.y, hi.y),
+            line(i1, lo.x, hi.x),
+            line(j1, lo.y, hi.y),
+        )
+    };
+    let on_trim = |cell: &Extent2d| {
+        trim.iter().any(|b| {
+            b.min().x <= cell.u_max()
+                && b.max().x >= cell.u_min()
+                && b.min().y <= cell.v_max()
+                && b.max().y >= cell.v_min()
+        })
+    };
+    let mut work: Vec<(u32, u32)> = (0..NEAR_CELLS)
+        .flat_map(|i| (0..NEAR_CELLS).map(move |j| (i, j)))
+        .filter(|&(i, j)| on_trim(&cells([i, i + 1, j, j + 1])))
+        .collect();
+    let offset = OffsetBoxes::of(k, surface)?;
+    let mut seen: BTreeSet<(u32, u32)> = work.iter().copied().collect();
+    let mut kept: Option<[u32; 4]> = None;
+    while let Some((i, j)) = work.pop() {
+        k.check_cancelled(OP_MATE)?;
+        let cell = cells([i, i + 1, j, j + 1]);
+        let held = match &offset {
+            Some(boxes) => boxes.over(&cell)?,
+            None => surface.certified_bounding_box(k, &cell)?,
+        };
+        let far = held.is_some_and(|b| edge.iter().all(|e| b.min_distance(e) > reach));
+        if far && !on_trim(&cell) {
+            continue;
+        }
+        let [i0, i1, j0, j1] = kept.unwrap_or([i, i + 1, j, j + 1]);
+        kept = Some([i0.min(i), i1.max(i + 1), j0.min(j), j1.max(j + 1)]);
+        // (the cells at its corners too: a curve can run through one)
+        for i in i.saturating_sub(1)..=(i + 1).min(NEAR_CELLS - 1) {
+            for j in j.saturating_sub(1)..=(j + 1).min(NEAR_CELLS - 1) {
+                if seen.insert((i, j)) {
+                    work.push((i, j));
+                }
             }
         }
-        Ok(to)
-    };
-    let ([u0, u1], [v0, v1]) = (ends(|q| q.x), ends(|q| q.y));
-    let at_u = |q: Point2, u: f64| Point2::new(u, q.y);
-    let at_v = |q: Point2, v: f64| Point2::new(q.x, v);
-    let near = Extent2d::from_points(
-        Point2::new(
-            side(u0, domain.u_min().min(u0), at_u)?.max(domain.u_min()),
-            side(v0, domain.v_min().min(v0), at_v)?.max(domain.v_min()),
-        ),
-        Point2::new(
-            side(u1, domain.u_max().max(u1), at_u)?.min(domain.u_max()),
-            side(v1, domain.v_max().max(v1), at_v)?.min(domain.v_max()),
-        ),
-    );
-    let smaller = near.u_min() > domain.u_min()
-        || near.u_max() < domain.u_max()
-        || near.v_min() > domain.v_min()
-        || near.v_max() < domain.v_max();
-    Ok((smaller && near.u_min() < near.u_max() && near.v_min() < near.v_max()).then_some(near))
+    }
+    Ok(kept
+        .filter(|&kept| kept != [0, NEAR_CELLS, 0, NEAR_CELLS])
+        .map(cells))
 }
 
 /// The deepest halving of one Bezier segment by [`uv_piece_in_domain`].
@@ -13947,6 +13990,106 @@ mod tests {
     use super::*;
     use crate::kernel::ContactReadings;
     use crate::nurbs::math::CPoint;
+
+    /// [`near_box`] keeps the whole of a trim, also a lobe that points of it 1/16 apart miss, and
+    /// no curve beside the edge leaves the box: the surface along each side of it is farther than
+    /// the reach from every point of the edge. On a plane so is every point left out; a net that
+    /// turns back over the edge far past it has that part left out, which no such curve gets to.
+    /// The same for the offsets of both, which have no certified box of their own.
+    #[test]
+    fn a_box_near_an_edge_holds_its_whole_trim() {
+        let k = Kernel::default();
+        let nurb = |points: &[Point3], knots: &[f64]| {
+            let points = points
+                .iter()
+                .map(|p| CPoint::new(p.x, p.y, p.z, NOW))
+                .collect();
+            crate::nurbs::crv_basic::Curve::new(points, 1, knots.to_vec()).unwrap()
+        };
+        let curve = |dim, points: &[Point3], knots: &[f64]| {
+            Curve::from(BSplineCurve::from_nurb(nurb(points, knots), dim, false))
+        };
+        // along v = 0 but for a lobe up to v = 1 between the sixteenths
+        let p = |x: f64, y: f64| Point3::new(x, y, 0.0);
+        let (lobe, t) = (1.0 / 32.0, [1.0 / 64.0, 3.0 / 64.0]);
+        let points = [
+            p(0.0, 0.0),
+            p(t[0], 0.0),
+            p(lobe, 1.0),
+            p(t[1], 0.0),
+            p(1.0, 0.0),
+        ];
+        let knots = [0.0, 0.0, t[0], lobe, t[1], 1.0, 1.0];
+        let straight = [p(0.0, 0.0), p(1.0, 0.0)];
+        let line = [0.0, 0.0, 1.0, 1.0];
+        let domain = Extent2d::from_bounds(-4.0, -4.0, 4.0, 4.0);
+        // x = u and y = v up to v = 2, then y back to `back` at v = 4
+        let net = |back: f64| {
+            let rows = [-4.0, 4.0].map(|x| {
+                [-4.0, 2.0, back]
+                    .map(|y| CPoint::new(x, y, 0.0, NOW))
+                    .to_vec()
+            });
+            let made = BSplineSurface::from_data(
+                1,
+                2,
+                1,
+                1,
+                3,
+                4,
+                &rows,
+                &[-4.0, -4.0, 4.0, 4.0],
+                &[-4.0, -4.0, 2.0, 4.0, 4.0],
+            );
+            Surface::from(made.unwrap())
+        };
+        let reach = 0.1;
+        let lifted = |s| {
+            let made = OffsetSurface::new(&k, 0.05, s, true, 0);
+            Surface::from(made.unwrap())
+        };
+        for (points, knots, top) in [(&points[..], &knots[..], 1.0), (&straight, &line, 0.0)] {
+            let (trim, edge) = (curve(2, points, knots), curve(3, points, knots));
+            let interval = edge.natural_interval();
+            for (surface, folded) in [
+                (net(4.0), false),
+                (net(-2.0), true),
+                (lifted(net(4.0)), false),
+                (lifted(net(-2.0)), true),
+            ] {
+                let near = near_box(&k, (&surface, &domain), &trim, (&edge, &interval), reach)
+                    .unwrap()
+                    .expect("a part of the domain is far from the edge");
+                assert!(near.u_min() < 0.0 && near.u_max() > 1.0, "{near:?}");
+                assert!(near.v_min() < 0.0 && near.v_max() > top, "{near:?}");
+                assert!(near.v_min() > -1.0 && near.v_max() < 2.0, "{near:?}");
+                let away = |q: Point2| {
+                    let at = surface.evaluate_point(&k, q).unwrap();
+                    (0..=640)
+                        .map(|n| {
+                            let e = edge.evaluate_point(&k, f64::from(n) / 640.0).unwrap();
+                            (e - at).length()
+                        })
+                        .fold(f64::INFINITY, f64::min)
+                };
+                for i in 0..=40 {
+                    let s = f64::from(i) / 40.0;
+                    for (a, b) in [(s, 0.0), (s, 1.0), (0.0, s), (1.0, s)] {
+                        let q = near.evaluate(a, b);
+                        assert!(away(q) > reach, "a side at {q:?}: {}", away(q));
+                    }
+                    for j in 0..=40 {
+                        let q = domain.evaluate(s, f64::from(j) / 40.0);
+                        assert!(
+                            folded || near.contains_point(q, 0.0) || away(q) > reach,
+                            "{q:?} is left out, {} from the edge",
+                            away(q)
+                        );
+                    }
+                }
+            }
+        }
+    }
 
     /// The quadratic `UV(t) = (t, -d - (t - 1/2)^2)` on `[0, 1]`, as a Bezier curve.
     fn dipping_uv_piece(d: f64) -> BSplineCurve {

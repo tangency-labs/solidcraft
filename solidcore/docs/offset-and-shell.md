@@ -605,7 +605,9 @@ face's surface and intersects neighbouring offsets instead of filling convex edg
   whole curve's). A marched piece lying on an exact line or conic of the two surfaces is replaced
   by that curve. In a local operation the trace can fail far from the edge, where a surface folds
   over itself: it is then made once more over the part of each surface near the edge
-  (`near_edge`, twice the reach proved for that edge, or the face's where the edge has none).
+  (`near_edge`): what the edge can get to from its old trim without crossing cells proved farther
+  from it than the reach proved for its new curve. Where that is the whole of both surfaces, the
+  refusal stands.
 - **An edge ending where its two faces touch** (`run_through_contacts`,
   `offset_geometry_creation/contact_branches.rs`; only in a shell's second try, "The rules for a
   touching wall" below): the faces cross along the edge but are tangent

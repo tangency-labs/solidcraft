@@ -1532,6 +1532,95 @@ mod tests {
         }
     }
 
+    /// solidcraft#33512: a dome's sheet at 2, reversed in u or v, in both, or with u and v swapped
+    /// since, offset by 3 more: the dome's own 4 x 4 net, at the distance 5 along the normal it then
+    /// has (each reversal and a swap turn it over), and every point 5 from the dome.
+    #[test]
+    fn a_turned_sheet_of_a_dome_is_offset_from_the_dome() {
+        type Turn = fn(&mut Surface, &Kernel) -> Result<()>;
+        // the dome's parameters at the turned sheet's
+        type Back = fn(Point2) -> Point2;
+        let k = Kernel::default();
+        let net = (0..4)
+            .map(|i| {
+                (0..4)
+                    .map(|j| {
+                        let inner = [i, j].iter().all(|x| (1..3).contains(x));
+                        let z = if inner { 9.0 } else { 0.0 };
+                        CPoint::new(20.0 * f64::from(i), 20.0 * f64::from(j), z, NOW)
+                    })
+                    .collect()
+            })
+            .collect();
+        let ends = vec![0., 0., 0., 0., 1., 1., 1., 1.];
+        let dome = Nurb::new(net, 3, 3, ends.clone(), ends).unwrap();
+        let made = certified_offset(&k, &dome, 2.0, 1e-6).unwrap();
+        let base = Surface::from(BSplineSurface::from_nurb(dome, false));
+        let net = BSplineSurface::from_nurb(made.surface.clone(), false);
+        let bound = sheet_bound(&k, &base, &net, 2.0).unwrap();
+        let sheet = certified_sheet_surface(made.surface, base.clone(), 2.0, bound).unwrap();
+        let turns: [(&str, f64, Turn, Back); 5] = [
+            ("as made", 1.0, |_, _| Ok(()), |q| q),
+            (
+                "reversed in u",
+                -1.0,
+                |s, k| s.reverse(k, SurfParamType::U),
+                |q| Point2::new(1.0 - q.x, q.y),
+            ),
+            (
+                "reversed in v",
+                -1.0,
+                |s, k| s.reverse(k, SurfParamType::V),
+                |q| Point2::new(q.x, 1.0 - q.y),
+            ),
+            (
+                "reversed in both",
+                1.0,
+                |s, k| {
+                    s.reverse(k, SurfParamType::U)?;
+                    s.reverse(k, SurfParamType::V)
+                },
+                |q| Point2::new(1.0 - q.x, 1.0 - q.y),
+            ),
+            ("swapped", -1.0, Surface::swap_uv, |q| Point2::new(q.y, q.x)),
+        ];
+        for (name, side, turn, back) in turns {
+            let mut s = sheet.clone();
+            turn(&mut s, &k).unwrap();
+            assert!(s.offset_definition().is_some(), "{name}: the definition");
+            let moved = s
+                .create_offset_surface(&k, side * 3.0, 1e-6)
+                .unwrap()
+                .unwrap();
+            let SurfaceKind::OffsetSurface(offset) = moved.kind() else {
+                panic!("{name}: an offset surface");
+            };
+            assert_eq!(offset.offset_distance(), side * 5.0, "{name}");
+            let SurfaceKind::BSpline(of) = offset.base_surface().kind() else {
+                panic!("{name}: of the dome's net");
+            };
+            let of = of.gw_nurb().unwrap();
+            assert_eq!((of.n(), of.m(), of.degrees()), (3, 3, (3, 3)), "{name}");
+            for i in 0..=8 {
+                for j in 0..=8 {
+                    let q = Point2::new(f64::from(i) / 8.0, f64::from(j) / 8.0);
+                    let on = back(q);
+                    let d = base
+                        .evaluate(&k, on, 1, 1, EvaluateFlags::default())
+                        .unwrap();
+                    let n = d[1][0].cross(d[0][1]);
+                    let want = d[0][0] + n * (5.0 / n.length());
+                    let off = (moved.evaluate_point(&k, q).unwrap() - want).length();
+                    assert!(off < 1e-10, "{name} at {q:?}: {off:e}");
+                    // and the sheet it was moved from is 2 from the dome, within its bound
+                    let want = d[0][0] + n * (2.0 / n.length());
+                    let off = (s.evaluate_point(&k, q).unwrap() - want).length();
+                    assert!(off <= bound + 1e-12, "{name}, the sheet at {q:?}: {off:e}");
+                }
+            }
+        }
+    }
+
     /// solidcore#3307, solidcraft#33512: an offset of a sheet is its base's by the two distances
     /// together, whatever was done to the sheet's parameters since it was certified: as made, cut,
     /// reversed either way or both, swapped, or on another domain. The parabola's sheet at 2 moved
@@ -1549,7 +1638,10 @@ mod tests {
             }),
             ("reversed in u", |s, k| s.reverse(k, SurfParamType::U)),
             ("reversed in v", |s, k| s.reverse(k, SurfParamType::V)),
-            ("reversed in both", |s, k| s.reverse(k, SurfParamType::Both)),
+            ("reversed in both", |s, k| {
+                s.reverse(k, SurfParamType::U)?;
+                s.reverse(k, SurfParamType::V)
+            }),
             ("swapped", Surface::swap_uv),
             ("reversed, on another domain and swapped", |s, k| {
                 s.reverse(k, SurfParamType::U)?;

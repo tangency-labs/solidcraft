@@ -3298,7 +3298,9 @@ impl OffsetSurface {
     fn remember_uncut(&mut self, domain: Extent2d) {
         self.origin.own.get_or_insert(domain);
         if self.origin.uncut.is_none() {
-            let base = self.with_current_extension(|e| e.unwrap_or(&self.surface).clone());
+            // (bit for bit: a plain copy takes knots close to each other together)
+            let base =
+                self.with_current_extension(|e| e.unwrap_or(&self.surface).clone_exact_bounded());
             self.origin.uncut = Some(Arc::new(base));
         }
     }
@@ -3344,7 +3346,7 @@ impl OffsetSurface {
         if kept == now {
             return Ok(None);
         }
-        let mut whole = uncut.clone();
+        let mut whole = uncut.clone_exact_bounded();
         if kept != all {
             whole.trim_with_domain(k, &mut kept)?;
         }
@@ -9201,5 +9203,35 @@ mod tests {
 
         s.reverse(&k, SurfParamType::U).unwrap();
         assert!(offset(&s).whole_base(&k).unwrap().is_none(), "reversed");
+    }
+
+    /// What an offset's base was cut from comes back bit for bit, two knots nearer each other than a
+    /// plain copy leaves them included.
+    #[test]
+    fn an_offset_keeps_close_knots_of_what_its_base_was_cut_from() {
+        use crate::nurbs::math::{CPoint, NOW};
+        let k = Kernel::default();
+        let u = [0.0, 0.0, 0.0, 0.5, 0.500_000_001, 1.0, 1.0, 1.0];
+        let v = [0.0, 0.0, 1.0, 1.0];
+        let net = [0.0, 0.2, 0.5, 0.8, 1.0]
+            .map(|x: f64| [0.0, 1.0].map(|y| CPoint::new(x, y, x * x, NOW)).to_vec())
+            .to_vec();
+        let nurb = crate::nurbs::srf_basic::Surface::new(net, 2, 1, u.to_vec(), v.to_vec());
+        let nurb = nurb.unwrap();
+        let base = Surface::from(BSplineSurface::keeping_knots(&nurb));
+        let made = OffsetSurface::new(&k, 0.1, base, true, SS_UNKNOWN).unwrap();
+        let mut s = Surface::from(made);
+        s.trim_with_domain(&k, &mut Extent2d::from_bounds(0.1, 0.0, 0.9, 1.0))
+            .unwrap();
+        let SurfaceKind::OffsetSurface(cut) = s.kind() else {
+            panic!("an offset");
+        };
+        let whole = cut.whole_base(&k).unwrap().unwrap();
+        let SurfaceKind::BSpline(whole) = whole.kind() else {
+            panic!("the base is a net");
+        };
+        let whole = whole.gw_nurb().unwrap();
+        assert_eq!(whole.u_knots(), u);
+        assert_eq!(whole.cpts(), nurb.cpts());
     }
 }
