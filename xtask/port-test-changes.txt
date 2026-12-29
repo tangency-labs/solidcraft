@@ -394,7 +394,6 @@ crates/engine/tests/unit/cmd/lineage_face_tests.rs::a_chamfers_piece_picked_in_0
 crates/engine/tests/unit/cmd/loft_rails_tests.rs::a_loft_along_three_rails_saved_by_0_69_0_keeps_its_shape_until_it_is_edited D115 scx has the rule that follows the rails only, so the saved body is kept in front of the loft and the edited...
 crates/engine/tests/unit/cmd/loft_rails_tests.rs::a_small_loft_along_an_arc_every_section_touches_builds D223 the loft bends with its sections: a quarter ring by hand, where main's is up to 1.6 times that
 crates/engine/tests/unit/cmd/loft_rails_tests.rs::an_internal_divider_rail_is_refused_before_covering_within_budget unknown the refusal says how far off the rail is (main #36713), 4/sqrt(2) mm
-crates/engine/tests/unit/cmd/loft_shell_tests.rs::a_loft_along_rails_shells_where_its_seam_curve_runs_ahead D233 the loft is held to its rails within 1e-5 of its size, so its shells have the volumes worked out by hand
 crates/engine/tests/unit/cmd/loft_spacing_tests.rs::a_solid_that_misses_its_sections_is_not_taken_instead D131 the loft is refused by name instead of kept with no volume: its wall crosses itself (natural splines through the half axes)
 crates/engine/tests/unit/cmd/loft_spacing_tests.rs::a_solid_that_passes_through_itself_is_not_taken_instead D131 still refused, in decision 131's words
 crates/engine/tests/unit/cmd/sketch_flip_tests.rs::a_flipped_sketch_extrudes_the_other_way_and_offsets_along_the_planes_own_normal D10 a save here stamps the design with scx's route (owner ruling 2026-12-09

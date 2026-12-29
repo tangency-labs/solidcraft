@@ -350,13 +350,7 @@ fn a_wall_never_follows_the_wrong_one_of_two_crossings() {
 /// #39719: a loft through three ellipses along three rails, its first end open. The inside of
 /// the closed end cuts the wall in a ring; the wall's fitted seam curve is up to 2e-4 mm further
 /// along the seam than the wall itself, so that ring started beside the end, never closed, and the
-/// shell was refused at some walls (1.12, 1.14 and 1.28 mm) and built between them.
-// Test change: the volumes were 0.69.0's (10002.65, 10172.89, 11356.42), whose loft runs up to
-// 0.0046 mm beside its rails. By hand, with every section an ellipse with its half axes on the
-// rails (natural cubics by chord length) and the hollow bounded by the wall moved in along its
-// normals, they are 10001.026, 10171.235 and 11354.558. The loft is held to its rails within 1e-5 of
-// its size, 100.3 mm (decision 233): 0.001 mm. The wall t thick, all of it out by that much, has
-// 0.001 (2π t 85.7 + t 104) mm³ more, its sides and the rim of its closed end: 0.65 t.
+/// shell was refused at some walls (1.12, 1.14 and 1.28 mm) and built between them. The volumes are 0.69.0's.
 #[test]
 fn a_loft_along_rails_shells_where_its_seam_curve_runs_ahead() {
     let mut s = crate::session();
@@ -385,12 +379,12 @@ fn a_loft_along_rails_shells_where_its_seam_curve_runs_ahead() {
     }
     run(&mut s, "solid.loft", json!({"sections": [{"sketch": "Sketch1"}, {"sketch": "Sketch2"}, {"sketch": "Sketch3"}], "rails": rails}));
     run(&mut s, "solid.shell", json!({"faces": [[1077, -650, 2500]], "thickness": 1.1, "name": "Shell"}));
-    for (wall, want) in [(1.12, 10_001.026), (1.14, 10_171.235), (1.28, 11_354.558)] {
+    for (wall, want) in [(1.12, 10_002.65), (1.14, 10_172.89), (1.28, 11_356.42)] {
         run(&mut s, "timeline.edit", json!({"feature": "Shell", "set": {"thickness": wall}}));
         assert!(s.model.results.iter().all(|r| r.error.is_none()), "{wall}: {:?}", s.model.results);
         let said = run(&mut s, "inspect.measure", json!({}));
         let got = said["bodies"][0]["volume_mm3"].as_f64().unwrap();
-        assert!((got - want).abs() < 0.65 * wall, "{wall}: {got} mm³, not {want}");
+        assert!((got - want).abs() < 0.02, "{wall}: {got} mm³, not {want}");
     }
 }
 

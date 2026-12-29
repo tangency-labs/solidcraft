@@ -1979,17 +1979,23 @@ these ends only, where Run on was refused.
 - **Decided:** this port, 2026-12-29.
 - **Tests:** engine `a_surface_chamfer_whose_finished_body_is_refused_keeps_the_nearest_side`.
 
-### 233. A loft or a sweep along rails is held to them within 1e-5 of its size
-- **SolidCraft's main:** within 1e-4 of the size (the diagonal of its sections' points), as the port did until now. 0.76.0's loft through three ellipses along three rails, 100 mm in size, runs 0.0036 to 0.0046 mm beside them.
-- **Now:** 1e-5 of the size, and never below the document's resolution. The points a rail is handed over as lie within a quarter of that, so that they aren't the coarser part.
-- **Before and after** (that loft; by hand 64630.60 mm³):
+### 233. A loft or a sweep along rails is held to them within 1e-5 of its size (withdrawn for now)
+- **Withdrawn on 2026-12-29, before any build had it; to come back in round 53.** The same tolerance decides whether a rail touches a section, so at 1e-5 a loft was refused whose rails pass a section a few microns beside it, and that built before. The three rails of the loft below, moved off its middle section:
 
-| share of the size | volume mm³ | off by | wires | spans | proved bound mm | time s |
-|---|---|---|---|---|---|---|
-| 1e-4 | 64636.529 | 5.93 | 5 | 12 | 8.1e-3 | 0.04 |
-| 1e-5 | 64631.151 | 0.55 | 11 | 30 | 9.8e-4 | 0.06 |
-| 1e-6 | 64630.856 | 0.26 | 32 | 93 | 9.4e-5 | 0.17 |
+| rail beside the section, mm | at 1e-4 | at 1e-5 |
+|---|---|---|
+| up to 0.0009 | builds | builds |
+| 0.0011 to 0.009 | builds | refused |
+| 0.011 | refused | refused |
 
-- **Existing designs:** a saved loft along rails keeps its body until it is rebuilt; then it moves by less than the old tolerance.
+- **So the rule stays SolidCraft's main's:** within 1e-4 of the size (the diagonal of its sections' points). 0.76.0's loft through three ellipses along three rails, 100 mm in size, runs 0.0036 to 0.0046 mm beside them.
+- **What the closer tolerance gives** (that loft; by hand 64630.60 to 64630.79 mm³, as its sections and rails differ by up to 4e-5 mm):
+
+| share of the size | volume mm³ |
+|---|---|
+| 1e-4 | 64636.529 |
+| 1e-5 | 64631.151 |
+| 1e-6 | 64630.856 |
+
+- **To come:** 1e-5 where the rails touch the sections that closely, 1e-4 where they don't.
 - **Decided:** the port coordinator, 2026-12-29.
-- **Tests:** engine `a_loft_along_rails_shells_where_its_seam_curve_runs_ahead`.
