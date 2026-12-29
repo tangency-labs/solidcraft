@@ -1639,36 +1639,54 @@ fn an_old_split_edited_to_planar_curves_is_new_before_and_after_it_is_saved() {
     }
 }
 
-/// A mirror copies an old split with its cut and says so for the copy too: on a plate with two posts
-/// like [`round_wall`], each post's wall ends in the four pieces 0.76.0 cuts one into. Of a new
-/// split there is nothing to copy, as it is refused itself.
+/// A pattern or mirror copies an old split with its cut and warns: the copy cuts the second post's
+/// wall into the pieces 0.76.0 and 0.77.0 make of it with the moved loop drawn there (they copy no
+/// Split Face). Two of the pieces, 2380.567 mm² together, meet along the wall's seam, which lies the
+/// same way round on either post. A pattern's copy lies to the seam as its source does, so its
+/// pieces are the source's. A mirror moves the loop but not the seam of the wall it lands on, so
+/// there the seam parts the same 2380.567 mm² elsewhere.
 #[test]
-fn a_mirror_of_an_old_split_warns_of_the_copys_cut_too() {
-    let mut s = crate::session();
-    run(&mut s, "solid.box", json!({"corner": [-30, -30, -10], "length": 140, "width": 60, "height": 10, "body_name": "B"}));
-    for x in [0, 80] {
-        run(&mut s, "solid.cylinder", json!({"base": [x, 0, 0], "radius": 20, "height": 60, "operation": "join", "targets": ["B"]}));
+fn a_copy_of_an_old_split_cuts_as_the_moved_loop_does_and_warns() {
+    let source = [2.512, 385.385, 1995.182, 5156.743];
+    let mirror = |origin: Value, normal: Value| json!({"features": ["Cut"], "plane": {"origin": origin, "normal": normal}});
+    let cases = [
+        ([80, 0, 0], "solid.pattern.rectangular", json!({"features": ["Cut"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 80}), source),
+        ([80, 0, 0], "solid.mirror", mirror(json!([40, 0, 0]), json!([1, 0, 0])), [2.512, 246.780, 2133.787, 5156.743]),
+        ([80, 80, 0], "solid.mirror", mirror(json!([40, 40, 0]), json!([1, 1, 0])), [2.512, 970.350, 1410.217, 5156.743]),
+    ];
+    for (post, command, params, copy) in cases {
+        let mut s = crate::session();
+        run(&mut s, "solid.box", json!({"corner": [-60, -60, -10], "length": 200, "width": 200, "height": 10, "body_name": "B"}));
+        for base in [[0, 0, 0], post] {
+            run(&mut s, "solid.cylinder", json!({"base": base, "radius": 20, "height": 60, "operation": "join", "targets": ["B"]}));
+        }
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "W"}));
+        run(&mut s, "sketch.options", json!({"sketch_3d": true}));
+        run(&mut s, "sketch.spline3d", json!({"points": loops_on_a_wall()["wide"]}));
+        run(&mut s, "sketch.finish", json!({}));
+        let split = json!({"faces": [[-20, 0, 30]], "body": "B", "sketch": "W", "direction": [1, 0, 0], "name": "Cut"});
+        run(&mut s, "solid.split_face", split);
+        // As a release before the refusal saved it, with no direction.
+        let mut doc: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+        let cut = doc["features"].as_array_mut().unwrap().iter_mut().find(|f| f["type"] == "split_face").unwrap();
+        cut.as_object_mut().unwrap().remove("direction");
+        cut["cuts_off_curve"] = Value::Bool(true);
+        let mut s = crate::session_new(solidcraft_doc::Document::from_json(&doc.to_string()).unwrap());
+        // Every face of the body, smallest first: the pieces of the walls, the posts' two tops of
+        // 400π, and the plate's four sides, its bottom and what the posts leave of its top.
+        let check = |s: &mut Session, walls: &[f64], when: &str| {
+            let top = 400.0 * std::f64::consts::PI;
+            let mut want = [walls, &[top, top, 2000.0, 2000.0, 2000.0, 2000.0, 40000.0, 40000.0 - 2.0 * top]].concat();
+            want.sort_by(f64::total_cmp);
+            let areas = body_faces(s, "B");
+            let same = areas.len() == want.len() && areas.iter().zip(&want).all(|(a, w)| (a - w).abs() < 0.01);
+            assert!(same, "{command} {params}, {when}: {areas:?}, not {want:?}");
+        };
+        check(&mut s, &[&source[..], &[7539.822]].concat(), "before");
+        let r = run(&mut s, command, params.clone());
+        assert!(r["error"].is_null() && r["warning"].as_str().is_some_and(|w| w.contains("too far round the faces")), "{r}");
+        check(&mut s, &[source, copy].concat(), "copied");
     }
-    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "W"}));
-    run(&mut s, "sketch.options", json!({"sketch_3d": true}));
-    run(&mut s, "sketch.spline3d", json!({"points": loops_on_a_wall()["wide"]}));
-    run(&mut s, "sketch.finish", json!({}));
-    let params = json!({"faces": [[-20, 0, 30]], "body": "B", "sketch": "W", "direction": [1, 0, 0], "name": "Cut"});
-    run(&mut s, "solid.split_face", params);
-    // As a release before the refusal saved it, with no direction.
-    let mut doc: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
-    let cut = doc["features"].as_array_mut().unwrap().iter_mut().find(|f| f["type"] == "split_face").unwrap();
-    cut.as_object_mut().unwrap().remove("direction");
-    cut["cuts_off_curve"] = Value::Bool(true);
-    let mut s = crate::session_new(solidcraft_doc::Document::from_json(&doc.to_string()).unwrap());
-    let posts = |s: &mut Session| -> Vec<usize> {
-        let areas = body_faces(s, "B");
-        [2.512, 385.385, 1995.182, 5156.743].iter().map(|piece| areas.iter().filter(|a| (*a - piece).abs() < 0.01).count()).collect()
-    };
-    assert_eq!(posts(&mut s), [1; 4], "{:?}", body_faces(&mut s, "B"));
-    let r = run(&mut s, "solid.mirror", json!({"features": ["Cut"], "plane": {"origin": [40, 0, 0], "normal": [1, 0, 0]}}));
-    assert!(r["error"].is_null() && r["warning"].as_str().is_some_and(|w| w.contains("too far round the faces")), "{r}");
-    assert_eq!(posts(&mut s), [2; 4], "{:?}", body_faces(&mut s, "B"));
 }
 
 /// The same saved split, exported as a script and replayed: each step is read as a design with that
