@@ -2278,7 +2278,7 @@ fn study_export_frames_intermediate_joint_travel_and_preserves_explicit_cameras(
     let record = {
         let seen = seen.clone();
         move |scene: &solidcraft_viewport::Scene, cam: &Camera, w: u32, h: u32| {
-            let right = scene.meshes.iter().map(|m| m.mesh.bounds().max.x as f64).fold(f64::NEG_INFINITY, f64::max);
+            let right = scene.meshes.iter().map(|m| m.mesh.bounds().max.x).fold(f64::NEG_INFINITY, f64::max);
             seen.lock().unwrap().push((*cam, right));
             cpu(scene, cam, w, h)
         }
