@@ -349,6 +349,29 @@ fn a_plane_along_a_path_or_square_to_a_line_goes_on_by_a_distance() {
     assert!(plain["plane"].get("distance").is_none(), "nothing is saved without a distance: {plain}");
 }
 
+/// #14695: in an inch design with `gap` at 0.25 in, a distance of `1 - gap` is 0.75 in (19.05 mm) when
+/// the plane is built, as when it is checked, for both planes and on the saved design.
+#[test]
+fn a_distance_beside_a_parameter_is_in_the_designs_unit() {
+    let mut s = crate::session();
+    run(&mut s, "document.units", json!({"units": "in"}));
+    run(&mut s, "parameters.add", json!({"name": "gap", "expression": "0.25 in"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Path"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [40, 0]], "ids": ["l"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let line = json!({"sketch": "Path", "curve": "l"});
+    run(&mut s, "construct.plane.along_path", json!({"path": line, "t": 0, "distance": "1 - gap", "name": "Along"}));
+    run(&mut s, "construct.plane.square_to_line", json!({"line": line, "point": {"point": [0, 0, 0]}, "distance": "1 - gap", "name": "Square"}));
+    let cold = crate::session_new(solidcraft_doc::format::read(&s.doc.to_json()).unwrap());
+    for s in [&s, &cold] {
+        for name in ["Along", "Square"] {
+            let at = plane(s, name);
+            let along = at.origin.x * at.normal().x.signum();
+            assert!((along - 19.05).abs() < 1e-9, "{name}: {at:?}");
+        }
+    }
+}
+
 /// #14695: the distance is measured along a curved path and along a whole tangent chain, not
 /// straight; past an end of the path, and as anything but a length, it is refused.
 #[test]

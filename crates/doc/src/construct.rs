@@ -2619,13 +2619,13 @@ pub(crate) fn resolve_geo_plane(ctx: &Ctx, p: &PlaneRef) -> Result<Plane> {
             let (_, d) = line(ctx, l)?;
             let plane = Plane::from_normal(point(ctx, at)?, d).ok_or_else(|| bad("the line has no direction"))?;
             let Some(distance) = distance else { return Ok(plane) };
-            Ok(plane.offset(Document::eval_in(ctx.vals, distance, Kind::Length)?))
+            Ok(plane.offset(crate::eval::val(ctx.vals, distance, Kind::Length)?))
         }
         PlaneRef::AlongPath { path, t, distance, chain, lie_along } => {
             let t = Document::eval_in(ctx.vals, t, Kind::Unitless)?;
             let run = resolve_path(ctx, path, *chain)?;
             let t = match distance {
-                Some(d) => further_along(&run, t, Document::eval_in(ctx.vals, d, Kind::Length)?)?,
+                Some(d) => further_along(&run, t, crate::eval::val(ctx.vals, d, Kind::Length)?)?,
                 None => t,
             };
             let (p, tangent) = path_at(&run, t)?;
