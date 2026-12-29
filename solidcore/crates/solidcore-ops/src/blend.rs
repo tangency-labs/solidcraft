@@ -6017,10 +6017,14 @@ fn or_with_swept_walls<T>(
 /// is only the surface's parameterisation: both are asked for the same blend of the same shape,
 /// and each result passes the same checks. Refused both times: the first refusal, or of two size
 /// refusals the one whose largest fit is larger. A refusal without such a seam is not built
-/// again.
+/// again. Inside a blend's last try ([`in_a_last_try`]) there is one build, with those seams
+/// left.
 fn or_with_seams_left<T>(body: &Body, build: impl Fn() -> Result<T>) -> Result<T> {
     if seam_turns() != SeamTurns::Moved {
         return build();
+    }
+    if in_a_last_try() {
+        return with_seam_turns(SeamTurns::Left, build).0;
     }
     let edits = body.edits_now();
     let refused = match with_seam_turns(SeamTurns::Watched(false), &build) {
