@@ -427,6 +427,29 @@ fn hull_inside_support(a: Vec2, b: Vec2, seg: &Seg2) -> bool {
     hull_satisfies(seg, |p| support_side(a, b, p).lo >= 0.0)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many pairs of regions [`absorb_contained_regions`] ran a containment certificate on.
+    static HULL_TESTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+// The box of every point the containment certificates test, or `None` for a loop they refuse.
+// Both prove each of these points inside the polygon, so a hull whose box leaves the polygon's
+// box can have no certificate: comparing the boxes first changes no answer.
+fn hull_bounds(boundary: &Loop2) -> Option<Aabb2> {
+    let mut bounds = Aabb2::EMPTY;
+    boundary
+        .segs
+        .iter()
+        .all(|seg| {
+            hull_satisfies(seg, |p| {
+                bounds.add(p);
+                p.is_finite()
+            })
+        })
+        .then_some(bounds)
+}
+
 // A convex hull disjoint from a polygon's entire boundary has constant containment.
 // Separate each boundary edge from the hull by an outline support, then classify one
 // hull point by directed ray crossings. Using the outline's lines keeps the certificate
@@ -556,14 +579,27 @@ pub fn absorb_contained_regions(regions: Vec<Region2>) -> Vec<Region2> {
     if regions.len() < 2 {
         return regions;
     }
-    let supports: Vec<Option<Loop2>> = regions.iter().map(convex_supports).collect();
+    let supports: Vec<OnceCell<Option<Loop2>>> = vec![OnceCell::new(); regions.len()];
     let boundaries: Vec<Option<&Loop2>> = regions.iter().map(polygon_boundary).collect();
     let areas: Vec<f64> = regions.iter().map(Region2::area).collect();
+    let hulls: Vec<Option<Aabb2>> = regions.iter().map(|r| hull_bounds(&r.outer)).collect();
     let mut absorbed = vec![false; regions.len()];
     let mut containers = vec![false; regions.len()];
     for (i, inner) in regions.iter().enumerate() {
+        let Some(hull) = hulls.get(i).copied().flatten() else {
+            continue;
+        };
         for (j, outer) in boundaries.iter().enumerate() {
             let Some(outer) = outer else { continue };
+            // Most pairs of a large sketch lie apart: four comparisons instead of a certificate.
+            if !hulls.get(j).copied().flatten().is_some_and(|b| {
+                b.min.x <= hull.min.x
+                    && b.min.y <= hull.min.y
+                    && hull.max.x <= b.max.x
+                    && hull.max.y <= b.max.y
+            }) {
+                continue;
+            }
             if !areas
                 .get(i)
                 .zip(areas.get(j))
@@ -572,23 +608,25 @@ pub fn absorb_contained_regions(regions: Vec<Region2>) -> Vec<Region2> {
             {
                 continue;
             }
+            #[cfg(test)]
+            HULL_TESTS.with(|n| n.set(n.get() + 1));
             // Keep the established convex certificate first, including its boundary touches.
-            let contained = supports
+            let support = supports
                 .get(j)
-                .and_then(Option::as_ref)
-                .is_some_and(|support| {
-                    support.segs.iter().all(|edge| {
-                        let Seg2::Line { a, b } = *edge else {
-                            return false;
-                        };
-                        inner
-                            .outer
-                            .segs
-                            .iter()
-                            .all(|seg| hull_inside_support(a, b, seg))
-                    })
+                .zip(regions.get(j))
+                .and_then(|(cell, region)| cell.get_or_init(|| convex_supports(region)).as_ref());
+            let contained = support.is_some_and(|support| {
+                support.segs.iter().all(|edge| {
+                    let Seg2::Line { a, b } = *edge else {
+                        return false;
+                    };
+                    inner
+                        .outer
+                        .segs
+                        .iter()
+                        .all(|seg| hull_inside_support(a, b, seg))
                 })
-                || hull_inside_polygon(&inner.outer, outer);
+            }) || hull_inside_polygon(&inner.outer, outer);
             if contained {
                 if let Some(value) = absorbed.get_mut(i) {
                     *value = true;
@@ -2684,6 +2722,38 @@ pub fn boundary_area_and_probes(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 400 separate squares of growing size, like the holes of a perforated sheet, and one more
+    /// inside the last. Only that pair needs a containment certificate: every other pair is
+    /// settled by its boxes, so many separate shapes stay quick.
+    #[test]
+    fn separate_regions_need_no_containment_certificate() {
+        let square = |x: f64, y: f64, half: f64| Region2 {
+            outer: Loop2::polygon(&[
+                Vec2::new(x - half, y - half),
+                Vec2::new(x + half, y - half),
+                Vec2::new(x + half, y + half),
+                Vec2::new(x - half, y + half),
+            ]),
+            holes: Vec::new(),
+        };
+        let apart: Vec<Region2> = (0..400)
+            .map(|i| {
+                square(
+                    f64::from(i % 20) * 10.0,
+                    f64::from(i / 20) * 10.0,
+                    1.0 + f64::from(i) * 0.005,
+                )
+            })
+            .collect();
+        HULL_TESTS.with(|n| n.set(0));
+        assert_eq!(absorb_contained_regions(apart.clone()), apart);
+        assert_eq!(HULL_TESTS.with(std::cell::Cell::get), 0);
+        let mut nested = apart.clone();
+        nested.push(square(190.0, 190.0, 0.5));
+        assert_eq!(absorb_contained_regions(nested), apart);
+        assert_eq!(HULL_TESTS.with(std::cell::Cell::get), 1);
+    }
 
     /// The cubic lens has x=3t and height 3e*t*(1-t), e=4e-5 mm, hence area
     /// integral(9e*t*(1-t),0..1)=3e/2=6e-5 mm². It lies in the 3×2 rectangle,
