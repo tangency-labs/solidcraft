@@ -10,7 +10,7 @@
 use solidcore_ops::boolean::boolean;
 use solidcore_ops::offset::transform_face;
 use solidcore_ops::prism::extrude_planar_regions;
-use solidcore_ops::{draft, offset_faces, Body, BooleanOp, CheckLevel};
+use solidcore_ops::{draft, make_cylinder, offset_faces, Body, BooleanOp, CheckLevel};
 use solidcore_record::{Loop2, Plane, Region2, Vec2, Vec3};
 
 /// The solid over the polygon `points` of `plane`, from `start` to `end` along its normal.
@@ -867,6 +867,168 @@ fn move_face_and_offset_face_move_a_wall_beside_a_fold_alike() {
             is_right(&b, offset.volume(1e-10).unwrap());
             has_the_corners_of(&b, &offset);
         }
+    }
+}
+
+/// The round of radius 2 about `x`, `y` and along z, from `low` to `high`.
+fn round(x: f64, y: f64, low: f64, high: f64) -> Body {
+    make_cylinder([x, y, low], 2.0, high - low).unwrap()
+}
+
+/// The part of the disc of radius 2 about `x` that lies before `edge`.
+fn disc_before(x: f64, edge: f64) -> f64 {
+    let h = ((edge - x) / 2.0).clamp(-1.0, 1.0);
+    4.0 * (std::f64::consts::FRAC_PI_2 + h.asin() + h * (1.0 - h * h).sqrt())
+}
+
+/// The integral of `area` from `low` to `high` (Simpson).
+fn sum(area: impl Fn(f64) -> f64, low: f64, high: f64) -> f64 {
+    let step = (high - low) / 4000.0;
+    let at = |i: u32| area(low + step * f64::from(i));
+    let inner = (1..4000).map(|i| if i % 2 == 1 { 4.0 } else { 2.0 } * at(i));
+    (at(0) + inner.sum::<f64>() + at(4000)) * step / 3.0
+}
+
+/// A plate's top with holes in it moved out, and with posts on it moved in: each hole and post goes
+/// on. (tangency-labs/solidcraft#42393: nothing reaches them, so no strip is made for each.)
+#[test]
+fn a_plate_with_holes_moves_out_and_one_with_posts_moves_in() {
+    let circle = std::f64::consts::PI * 4.0;
+    let plate = || block([0.0, 40.0], [0.0, 40.0], [0.0, 20.0]);
+    let places = [8.0, 20.0, 32.0];
+    let (mut drilled, mut studded) = (plate(), plate());
+    for x in places {
+        for y in places {
+            drilled = combine(drilled, round(x, y, 12.0, 21.0), BooleanOp::Subtract);
+            studded = combine(studded, round(x, y, 19.0, 25.0), BooleanOp::Union);
+        }
+    }
+    let at = [14.0, 14.0, 20.0];
+    for d in [0.5, 3.0] {
+        let want = 1600.0 * (20.0 + d) - 9.0 * circle * (8.0 + d);
+        is_right(&with_face_moved(&drilled, at, d), want);
+        let want = 1600.0 * (20.0 - d) + 9.0 * circle * (5.0 + d);
+        is_right(&with_face_moved(&studded, at, -d), want);
+    }
+}
+
+/// A slot that widens upwards beside a hole, the top moved out: from 2.1 on the slot runs into the
+/// hole. And a block whose side leans, with a post on its top, the top moved in: the side runs into
+/// the post.
+#[test]
+fn a_moved_wall_whose_sides_run_into_a_hole_or_a_post() {
+    let up = Plane {
+        origin: Vec3::ZERO,
+        x: Vec3::X,
+        y: Vec3::Z,
+    };
+    let circle = std::f64::consts::PI * 4.0;
+
+    // the slot: half as wide as it is high above z = 16, so 2 to each side at the top
+    let slot = |h: f64| (h - 16.0) * 0.5;
+    let b = block([-20.0, 20.0], [-10.0, 10.0], [0.0, 20.0]);
+    let tool = prism(&up, &[[0.0, 16.0], [2.5, 21.0], [-2.5, 21.0]], -3.0, 3.0);
+    let b = combine(b, tool, BooleanOp::Subtract);
+    let b = combine(b, round(5.5, 0.0, 10.0, 21.0), BooleanOp::Subtract);
+    let start = 16000.0 - 48.0 - 10.0 * circle;
+    is_right(&b, start);
+    for d in [1.0, 2.0, 5.0] {
+        let gone = |z: f64| 12.0 * slot(z) + circle - disc_before(5.5, slot(z));
+        let want = start + 800.0 * d - sum(gone, 20.0, 20.0 + d);
+        let at = [-15.0, 0.0, 20.0];
+        if d < 3.0 {
+            is_right(&with_face_moved(&b, at, d), want);
+        } else {
+            is_right_or_refused(&b, at, d, want);
+        }
+    }
+
+    // the side goes from x = 10 at the foot to x = 20 at the top
+    let side = |z: f64| 10.0 + 0.5 * z;
+    let plan = [[-20.0, 0.0], [10.0, 0.0], [20.0, 20.0], [-20.0, 20.0]];
+    let b = prism(&up, &plan, -10.0, 10.0);
+    let b = combine(b, round(16.5, 0.0, 19.0, 25.0), BooleanOp::Union);
+    let start = 14000.0 + 5.0 * circle;
+    is_right(&b, start);
+    for d in [1.0, 2.0, 6.0] {
+        let gone = |z: f64| 20.0 * (20.0 + side(z)) - disc_before(16.5, side(z));
+        let want = start - sum(gone, 20.0 - d, 20.0);
+        let at = [-15.0, 0.0, 20.0];
+        if d < 3.0 {
+            is_right(&with_face_moved(&b, at, -d), want);
+        } else {
+            is_right_or_refused(&b, at, -d, want);
+        }
+    }
+}
+
+/// A wall with a rib and a post on it, moved in until its end passes the ridge of the roof, which lies
+/// further along the next wall. Nothing reaches the post, but the usual move is refused, so the strip
+/// is made all the same.
+#[test]
+fn a_wall_with_a_post_moves_in_past_a_ridge_further_along() {
+    let front = Plane {
+        origin: Vec3::ZERO,
+        x: Vec3::X,
+        y: Vec3::Z,
+    };
+    // the front wall ends at x = 37.5, and the next one goes back by a third; the ridge is at x = 42
+    let (end, ridge) = (37.5, 42.0);
+    let roof = |x: f64| 30.0 + (x - ridge) * if x < ridge { 0.09 } else { 0.63 };
+    let plan = [
+        [0.0, 0.0],
+        [end, 0.0],
+        [60.0, 7.5],
+        [60.0, 40.0],
+        [0.0, 40.0],
+    ];
+    let b = prism(&Plane::XY, &plan, 0.0, 60.0);
+    let outline = [
+        [-5.0, 0.0],
+        [65.0, 0.0],
+        [65.0, roof(65.0)],
+        [ridge, 30.0],
+        [-5.0, roof(-5.0)],
+    ];
+    let b = combine(
+        b,
+        prism(&front, &outline, -50.0, 50.0),
+        BooleanOp::Intersect,
+    );
+    let b = combine(
+        b,
+        block([23.5, 26.5], [-14.0, 10.0], [3.0, 15.0]),
+        BooleanOp::Union,
+    );
+    let ring = Region2 {
+        outer: Loop2::circle(Vec2::new(14.5, 13.0), 2.5),
+        holes: vec![],
+    };
+    // (the plane's normal is -y)
+    let post = extrude_planar_regions(&front, &[ring], -12.0, 8.0).unwrap();
+    let b = combine(b, post, BooleanOp::Union);
+    let circle = std::f64::consts::PI * 6.25;
+
+    // both the roof and the depth are straight between these places
+    let volume = |d: f64| {
+        let turn = end + 3.0 * d;
+        let deep = |x: f64| 40.0 - d.max((x - end) / 3.0);
+        let mut at = [0.0, turn, ridge, 60.0];
+        at.sort_by(f64::total_cmp);
+        let bare: f64 = at
+            .windows(2)
+            .map(|w| {
+                let (p, q) = (w[0], w[1]);
+                let m = (p + q) / 2.0;
+                let [p2, m2, q2] = [p, m, q].map(|x| roof(x) * deep(x));
+                (q - p) / 6.0 * (p2 + 4.0 * m2 + q2)
+            })
+            .sum();
+        bare + 36.0 * (14.0 + d) + circle * (8.0 + d)
+    };
+    is_right(&b, volume(0.0));
+    for d in [1.0, 2.0, 3.0] {
+        is_right(&with_face_moved(&b, [5.0, 0.0, 8.0], -d), volume(d));
     }
 }
 

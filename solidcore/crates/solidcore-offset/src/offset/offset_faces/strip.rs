@@ -23,6 +23,9 @@
 //! The strip goes round what goes on through it: holes in a wall moved out, posts on one moved in. A
 //! rib or a post on a wall moved out is only passed, also one that reaches the wall's edge. A wall
 //! whose corner slides into a rib or a post of its own needs the strip too, with no fold anywhere.
+//! Where only round holes and posts ask for it that nothing reaches on the way ([`stand_clear`]), the
+//! caller's own move is made first and stands: the strip takes one Boolean for each of them. It is
+//! made there only where that move fails.
 //!
 //! The caller's own move is always made first, on a copy, and stands where it takes as much: its faces
 //! keep the names that later features know them by. The volume alone can fit while the faces run
@@ -44,6 +47,7 @@ use crate::curve::curve::Curve;
 use crate::error::{EntityRef, Result, SolidError};
 use crate::geom::attribute::{ids, Attribute, Behavior};
 use crate::geom::axis2_placement::Axis2Placement;
+use crate::geom::extent3d::Extent3d;
 use crate::geom::vector3d::{Point3, Vec3};
 use crate::kernel::Kernel;
 use crate::mass::integrator::properties::{
@@ -53,6 +57,7 @@ use crate::math::det;
 use crate::offset::offset_executive::consumed;
 use crate::offset::offset_executive::p2::copy_local_sweep_attributes;
 use crate::primitive::api_primitives::{create_cylinder_on, planar_polyhedron};
+use crate::query::api_queries::face_reach_box;
 use crate::topology::brep::local_operation::{apply_tool, is_boss};
 use crate::topology::brep::p1::faces;
 use crate::topology::edgeuse::p1 as eu;
@@ -84,6 +89,9 @@ const LEANING_DEG: f64 = 75.0;
 const GENTLE_DEG: f64 = 29.0;
 /// The most sides an outline has: they are tested against each other.
 const MOST_SIDES: usize = 256;
+/// How far, in tolerances, everything has to stay away from a round hole or post for the caller's own
+/// move to need no strip there.
+const CLEAR: f64 = 10.0;
 /// The most corners of a wall that may be read in two ways.
 const MOST_TWO_WAYS: usize = 2;
 /// The most tools made for one move.
@@ -176,6 +184,9 @@ struct Outlines {
     /// Whether the wall may need the strip without a corner of four edges: the strip goes round
     /// something round, or the wall runs into a loop of its own.
     asks: bool,
+    /// Whether it asks only for round holes and posts that nothing reaches ([`stand_clear`]): the
+    /// caller's own move is right for those where it is made at all.
+    clear: bool,
 }
 
 /// One side of a loop of straight and round ones.
@@ -192,6 +203,13 @@ enum RoundLoop {
     /// It goes on through the strip, which goes round it.
     Stands(FaceId, holes::Cylinder),
 }
+
+/// A round loop of the wall: its centre there, its cylinder, and whether the strip goes round it.
+type RoundOnWall = (Point3, holes::Cylinder, bool);
+
+/// A straight edge of the wall: its ends, and the most that one of them goes along the wall in the
+/// move.
+type EdgeOnWall = (Point3, Point3, f64);
 
 /// Which way a wall was moved.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -306,6 +324,18 @@ fn strip_move(
     if !crowded && !outlines.asks {
         return Ok(None);
     }
+    let mut general = Some(general);
+    if !crowded && outlines.clear {
+        // one tool for each of some hundred holes takes longer than the move itself
+        let mut moved = b.clone_standing_for_self()?;
+        match general.take().map(|general| general(k, &mut moved)) {
+            Some(Ok(())) => return Ok(Some(Found::Caller(Box::new(moved)))),
+            Some(Err(e)) if e.is_cancelled() || matches!(e, SolidError::OutOfFuel { .. }) => {
+                return Err(e);
+            }
+            _ => {}
+        }
+    }
     let Some(mut across) = faces_across(k, b, f)? else {
         return Ok(None);
     };
@@ -325,14 +355,14 @@ fn strip_move(
         return Ok(None);
     }
     let mut moved = b.clone_standing_for_self()?;
-    let made = match general(k, &mut moved) {
-        Ok(()) => {
+    let made = match general.map(|general| general(k, &mut moved)) {
+        Some(Ok(())) => {
             brep_volume_default(k, &mut moved.clone_standing_for_self()?, VOLUME_ACCURACY).ok()
         }
-        Err(e) if e.is_cancelled() || matches!(e, SolidError::OutOfFuel { .. }) => {
+        Some(Err(e)) if e.is_cancelled() || matches!(e, SolidError::OutOfFuel { .. }) => {
             return Err(e);
         }
-        Err(_) => None,
+        _ => None,
     };
     // The caller's own move, its area and the body before it, where it has the right volume but corners the strip does
     // not explain: its faces may run through each other.
@@ -1144,6 +1174,8 @@ fn outlines(
     let (mut mixed, mut passed, mut asks) = (Vec::new(), Vec::new(), false);
     // the places on the wall that its inner loops reach, each with a radius about it
     let mut inside: Vec<(Point3, f64)> = Vec::new();
+    // what may tell that no strip is needed for the round ones; `None` where something is not read
+    let mut on_wall: Option<(Vec<RoundOnWall>, Vec<EdgeOnWall>)> = Some((Vec::new(), Vec::new()));
     for (i, edges) in loops.into_iter().enumerate() {
         let is_outer = i == outermost;
         if !is_outer {
@@ -1163,10 +1195,15 @@ fn outlines(
                 let square = cylinder.axis.dot(normal);
                 if square.abs() >= STEEPEST_ROUND {
                     let along = (first_point(b, f)? - cylinder.origin).dot(normal) / square;
-                    inside.push((cylinder.origin + cylinder.axis * along, cylinder.radius));
+                    let at = cylinder.origin + cylinder.axis * along;
+                    inside.push((at, cylinder.radius));
+                    if let Some((rounds, _)) = &mut on_wall {
+                        rounds.push((at, cylinder, stands));
+                    }
+                } else {
+                    on_wall = None;
                 }
                 if stands {
-                    asks = true;
                     rounds.push((g, cylinder));
                 }
                 continue;
@@ -1178,6 +1215,13 @@ fn outlines(
         };
         let round = found.iter().any(|s| matches!(s, LoopSide::Round(..)));
         asks |= round;
+        on_wall = match (on_wall.take(), edges_on_wall(&found, normal, tol)) {
+            (Some((rounds, mut edges)), Some(found)) => {
+                edges.extend(found);
+                Some((rounds, edges))
+            }
+            _ => None,
+        };
         if !is_outer {
             let stands = |s: &LoopSide| match s {
                 LoopSide::Flat(s) => s.ends,
@@ -1271,6 +1315,13 @@ fn outlines(
                 .iter()
                 .any(|&(p, radius)| (p - s.from).dot(s.out) + radius > s.shift.min(0.0) + tol)
     });
+    let clear = match &on_wall {
+        Some((all, edges)) if !asks && !rounds.is_empty() => {
+            stand_clear(k, b, f, (normal, distance), all, edges)?
+        }
+        _ => false,
+    };
+    asks |= !rounds.is_empty();
     Ok(Some(Outlines {
         outer,
         standing,
@@ -1278,7 +1329,116 @@ fn outlines(
         mixed,
         passed,
         asks,
+        clear,
     }))
+}
+
+/// The straight sides `found` of a loop as edges of the wall. `None` where one is round, or where two
+/// that follow each other along one line move apart.
+fn edges_on_wall(found: &[LoopSide], normal: Vec3, tol: f64) -> Option<Vec<EdgeOnWall>> {
+    let sides = found
+        .iter()
+        .map(|s| match s {
+            LoopSide::Flat(s) => Some(s),
+            LoopSide::Round(..) => None,
+        })
+        .collect::<Option<Vec<&Side>>>()?;
+    // the end of each side, and how far that goes
+    let mut ends = Vec::new();
+    for (s, t) in sides.iter().zip(sides.iter().cycle().skip(1)) {
+        let (p, q) = (s.from + s.out * s.shift, t.from + t.out * t.shift);
+        let turn = s.along.cross(t.along).dot(normal);
+        let to = if turn.abs() > SAME_DIRECTION {
+            p + s.along * ((q - p).cross(t.along).dot(normal) / turn)
+        } else if (q - p).dot(s.out).abs() <= tol {
+            q
+        } else {
+            return None;
+        };
+        ends.push((t.from, (to - t.from).length()));
+    }
+    let before = ends.last().copied();
+    Some(
+        before
+            .iter()
+            .chain(&ends)
+            .zip(&ends)
+            .map(|(&(from, one), &(to, other))| (from, to, one.max(other)))
+            .collect(),
+    )
+}
+
+/// Whether nothing reaches the `rounds` of the wall `f` that the strip would go round while the wall
+/// moves by `distance` along `normal`: each is square to the wall, so it stays where it is, and the
+/// wall's other loops and the body's other faces stay [`CLEAR`] of it from the old place to the new
+/// one. The caller's own move only makes such a hole or post longer or shorter, and one strip for
+/// each of some hundred holes takes longer than the move itself.
+///
+/// `false` where that is not certain.
+fn stand_clear(
+    k: &Kernel,
+    b: &Brep,
+    f: FaceId,
+    (normal, distance): (Vec3, f64),
+    rounds: &[RoundOnWall],
+    edges: &[EdgeOnWall],
+) -> Result<bool> {
+    let tol = b.tolerance();
+    let clear = CLEAR * tol;
+    if !rounds.iter().all(|(_, c, _)| c.is_square_to(normal)) {
+        return Ok(false);
+    }
+    let mut others = Vec::new();
+    for g in faces(b, None)? {
+        if g != f {
+            others.push((g, consumed::plane(b, g)?, holes::cylinder_of(k, b, g, tol)?));
+        }
+    }
+    for (i, (at, own, _)) in rounds.iter().enumerate().filter(|(_, r)| r.2) {
+        let reach = own.radius + clear;
+        let meets = |(j, (other, c, _)): (usize, &RoundOnWall)| {
+            i != j && (*other - *at).length() <= reach + c.radius
+        };
+        if rounds.iter().enumerate().any(meets) {
+            return Ok(false);
+        }
+        let runs_in = |&(from, to, drift): &EdgeOnWall| {
+            let run = to - from;
+            let part = (*at - from).dot(run) / run.dot(run).max(f64::MIN_POSITIVE);
+            (from + run * part.clamp(0.0, 1.0) - *at).length() <= reach + drift
+        };
+        if edges.iter().any(runs_in) {
+            return Ok(false);
+        }
+        // what it goes through on the way
+        let ends = [*at, *at + normal * distance];
+        let mut way = Extent3d::default();
+        let wide = |n: f64| reach * (1.0 - n * n).max(0.0).sqrt() + clear;
+        let half = Vec3::new(wide(normal.x), wide(normal.y), wide(normal.z));
+        for p in ends {
+            way.add_point(p + half);
+            way.add_point(p - half);
+        }
+        for (g, plane, cylinder) in &others {
+            if cylinder.is_some_and(|c| c.is_the_same(own, tol)) {
+                continue;
+            }
+            let misses = if let Some(p) = plane {
+                let wide = reach * p.normal.cross(normal).length() + clear;
+                let [one, other] = ends.map(|q| (q - p.origin).dot(p.normal));
+                one.min(other) > wide || one.max(other) < -wide
+            } else if let Some(c) = cylinder.filter(|c| c.is_square_to(normal)) {
+                let off = c.off_axis(*at);
+                off > c.radius + reach || off + reach < c.radius
+            } else {
+                false
+            };
+            if !misses && !face_reach_box(k, b, *g)?.are_disjoint(&way, 0.0) {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
 }
 
 /// Whether the wall `f` has an inner loop, or an edge or a corner past a plain outline's: the only
@@ -1925,6 +2085,7 @@ mod tests {
     #![allow(clippy::unwrap_used)]
 
     use super::*;
+    use crate::boolean::api_brep::boolean_union;
 
     /// Two strips are one only where they lie in the same place: as large is not enough.
     #[test]
@@ -1949,5 +2110,124 @@ mod tests {
             let found = is_the_same_strip(k, (&mut one, volume), (&mut other, its)).unwrap();
             assert_eq!(found, same, "{i}");
         }
+    }
+
+    /// A cylinder of radius 2 from `from` along `axis`, `length` long.
+    fn round(k: &mut Kernel, from: [f64; 3], axis: Vec3, length: f64) -> Brep {
+        let axis = axis.unitize().unwrap();
+        let x = axis.normal_in_plane(Vec3::new(0.0, 1.0, 0.0));
+        let mut frame = Axis2Placement::default();
+        let [a, b, c] = from;
+        frame
+            .set_canonical(Point3::new(a, b, c), x, axis.cross(x))
+            .unwrap();
+        create_cylinder_on(k, &frame, 2.0, length).unwrap()
+    }
+
+    /// The solid between two rectangles about `x`, 0 and square to z: `low` and `high` are the
+    /// height, the half length along x and the half length along y.
+    fn tapered(k: &mut Kernel, x: f64, low: [f64; 3], high: [f64; 3]) -> Brep {
+        let ring = |[z, a, b]: [f64; 3]| {
+            [(-a, -b), (a, -b), (a, b), (-a, b)].map(|(u, v)| Point3::new(x + u, v, z))
+        };
+        let (foot, top) = (ring(low), ring(high));
+        let mut polygons = vec![top.to_vec(), foot.iter().rev().copied().collect()];
+        let next = |r: [Point3; 4]| r.into_iter().cycle().skip(1);
+        for (((a, c), d), e) in foot.into_iter().zip(next(foot)).zip(next(top)).zip(top) {
+            polygons.push(vec![a, c, d, e]);
+        }
+        planar_polyhedron(k, &polygons).unwrap()
+    }
+
+    /// Whether something reaches a hole or post of the top of `b`, at the height 40, moved by
+    /// `distance`.
+    fn something_reaches(k: &Kernel, b: &mut Brep, distance: f64) -> bool {
+        let up = Vec3::new(0.0, 0.0, 1.0);
+        let top = faces(b, None).unwrap().into_iter().find(|&f| {
+            consumed::plane(b, f)
+                .unwrap()
+                .is_some_and(|p| p.normal.dot(up) > 0.9 && (p.origin.z - 40.0).abs() < 1e-6)
+        });
+        let found = outlines(k, b, top.unwrap(), up, distance).unwrap().unwrap();
+        assert!(found.asks);
+        !found.clear
+    }
+
+    /// Holes and posts square to the wall with nothing near them need no strip where the caller's own
+    /// move is made: it costs a Boolean for each.
+    #[test]
+    fn nothing_reaches_holes_and_posts_that_stand_clear() {
+        let k = &mut Kernel::default();
+        let up = Vec3::new(0.0, 0.0, 1.0);
+        let places = [[-10.0, -10.0], [10.0, -10.0], [-10.0, 10.0], [10.0, 10.0]];
+        let mut drilled = tapered(k, 0.0, [0.0, 20.0, 20.0], [40.0, 20.0, 20.0]);
+        let mut studded = drilled.clone_standing_for_self().unwrap();
+        for (i, [x, y]) in places.into_iter().enumerate() {
+            // two go through
+            let from = if i < 2 { -1.0 } else { 30.0 };
+            let tool = round(k, [x, y, from], up, 41.0 - from);
+            drilled = boolean_difference(k, drilled, tool).unwrap();
+            let post = round(k, [x, y, 35.0], up, 15.0);
+            studded = boolean_union(k, studded, post).unwrap();
+        }
+        for d in [0.5, 2.0, 30.0] {
+            assert!(!something_reaches(k, &mut drilled, d), "holes, out by {d}");
+        }
+        for d in [0.5, 2.0, 15.0] {
+            assert!(!something_reaches(k, &mut studded, -d), "posts, in by {d}");
+        }
+    }
+
+    /// One that leans, or that something reaches on the way: the strip is made as well. With a
+    /// shorter move it is not.
+    #[test]
+    fn something_reaches_holes_and_posts_on_the_way() {
+        let k = &mut Kernel::default();
+        let up = Vec3::new(0.0, 0.0, 1.0);
+        let block = |k: &mut Kernel| tapered(k, 0.0, [0.0, 20.0, 20.0], [40.0, 20.0, 20.0]);
+        let hole = |k: &mut Kernel, b: Brep, x: f64| {
+            let tool = round(k, [x, 0.0, 30.0], up, 11.0);
+            boolean_difference(k, b, tool).unwrap()
+        };
+        let post = |k: &mut Kernel, b: Brep, x: f64| {
+            let tool = round(k, [x, 0.0, 39.0], up, 10.0);
+            boolean_union(k, b, tool).unwrap()
+        };
+
+        // the hole leans
+        let b = block(k);
+        let tool = round(k, [0.0, 0.0, 30.0], Vec3::new(0.2, 0.0, 1.0), 15.0);
+        let mut b = boolean_difference(k, b, tool).unwrap();
+        assert!(something_reaches(k, &mut b, 0.5), "leaning hole");
+
+        // a leaning side of the block runs into the post: the edge at x = 20 goes in by half the move
+        let b = tapered(k, 0.0, [0.0, 1.0, 20.0], [40.0, 20.0, 20.0]);
+        let mut b = post(k, b, 15.0);
+        assert!(!something_reaches(k, &mut b, -2.0), "leaning side, short");
+        assert!(something_reaches(k, &mut b, -8.0), "leaning side");
+
+        // a slot that widens upwards runs into the hole: its edge at x = 4 goes out as far as the move
+        let b = block(k);
+        let slot = tapered(k, 0.0, [36.0, 0.5, 3.0], [41.0, 5.0, 3.0]);
+        let b = boolean_difference(k, b, slot).unwrap();
+        let mut b = hole(k, b, 8.0);
+        assert!(!something_reaches(k, &mut b, 0.5), "widening slot, short");
+        assert!(something_reaches(k, &mut b, 4.0), "widening slot");
+
+        // another part of the body over the hole
+        let b = block(k);
+        let over = tapered(k, 0.0, [43.0, 5.0, 5.0], [50.0, 5.0, 5.0]);
+        let b = hole(k, b, 0.0);
+        let mut b = boolean_union(k, b, over).unwrap();
+        assert!(!something_reaches(k, &mut b, 2.0), "below an arm, short");
+        assert!(something_reaches(k, &mut b, 5.0), "below an arm");
+
+        // a bore across below the post, from 34 to 38
+        let b = block(k);
+        let bore = round(k, [-21.0, 0.0, 36.0], Vec3::new(1.0, 0.0, 0.0), 42.0);
+        let b = boolean_difference(k, b, bore).unwrap();
+        let mut b = post(k, b, 0.0);
+        assert!(!something_reaches(k, &mut b, -1.0), "over a bore, short");
+        assert!(something_reaches(k, &mut b, -3.0), "over a bore");
     }
 }
