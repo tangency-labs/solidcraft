@@ -1193,8 +1193,11 @@ On a surface body nothing need close the blend in at its end: a sheet joined to 
 the blend takes off can lie wholly behind it. The trim collects what comes off from face to face, so
 the strip's end edge there is marked with the common edges (`sheet_end_edges`), and the sheet behind
 stays. Where that sheet stands on the blend's own side and the blend did not cut it, or where
-the trim reaches a face a rail keeps some other way, the blend is refused. Test: `blend.rs`
-`a_round_on_a_sewn_sheet_keeps_the_sheets_it_does_not_touch`.
+the trim reaches a face a rail keeps some other way, the blend is refused. Where the trim stops
+there but the blend's faces then do not merge with what is left, the refusal is the same one, the
+trim leaks, not the merge's bare status. Tests: `blend.rs`
+`a_round_on_a_sewn_sheet_keeps_the_sheets_it_does_not_touch`,
+`a_sheet_blend_that_leaks_past_its_other_rail_is_refused_without_dropping_sheets`.
 
 ### 3.3 Folds and room: the checks
 

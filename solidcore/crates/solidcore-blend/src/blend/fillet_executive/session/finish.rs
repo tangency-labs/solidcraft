@@ -1706,8 +1706,17 @@ impl FilletSession<'_> {
             self.with_original_trim_marks(k, |session, k, locks, serial| {
                 let mut deleted = OriginalSurfaceDeletion::default();
                 session.select_and_delete_with_marks(k, locks, serial, &mut deleted)?;
-                session.tag_and_merge_retained(k)?;
-                session.finish_merge(k)
+                let merged = session
+                    .tag_and_merge_retained(k)
+                    .and_then(|()| session.finish_merge(k));
+                match merged {
+                    // The sheets kept behind the blend's end can leave its faces with nothing to
+                    // join. Without the stop there, the trim leaks: that is what is refused.
+                    Err(e) if deleted.stopped_at_sheet_end && !e.is_unported_or_cancelled() => {
+                        Err(session.trim_leak())
+                    }
+                    merged => merged,
+                }
             })?;
         }
         // The final spine-edge scan only emits SM_DBG_WARN in this release build.
