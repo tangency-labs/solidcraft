@@ -2771,11 +2771,14 @@ fn document_units(s: &mut Session, p: &Value) -> Result<Value> {
         Some(other) => return Err(bad(cmd, format!("`units` {}", crate::schema::browser::DesignUnits::refusal(other)))),
     };
     let old = s.doc.units.clone();
-    let reply = |kept: Vec<String>| {
-        serde_json::to_value(DocumentUnitsResult { units: u.to_string(), kept, param_warnings: Vec::new() }).map_err(|e| bad(cmd, e.to_string()))
+    let reply = |kept: Vec<String>, left: Vec<String>| {
+        let warning = (!left.is_empty())
+            .then(|| format!("read in {u} now, not in {old}, so the size may differ: {}; give the numbers a unit", left.join(", ")));
+        serde_json::to_value(DocumentUnitsResult { units: u.to_string(), kept, warning, param_warnings: Vec::new() })
+            .map_err(|e| bad(cmd, e.to_string()))
     };
     if old == u {
-        return reply(Vec::new());
+        return reply(Vec::new(), Vec::new());
     }
     // What the geometry reads: every feature's length inputs.
     let matched_configuration = s.doc.configuration_matches().then(|| s.doc.configs.active.clone()).flatten();
@@ -2815,13 +2818,16 @@ fn document_units(s: &mut Session, p: &Value) -> Result<Value> {
     // A sum or a parameter with no unit typed straight into a feature (`10/2`, `w+1`) keeps the
     // old unit too.
     let values = s.doc.param_values().0;
+    let mut left: Vec<String> = Vec::new();
     let rewritten: Vec<(u64, solidcraft_doc::FeatureKind)> = s
         .doc
         .features
         .iter()
         .filter_map(|f| {
             let mut kind = f.kind.clone();
-            super::clipboard_foreign::keep_length_units(&mut kind, &old, &values).then_some((f.id, kind))
+            let (changed, unkept) = super::clipboard_foreign::keep_length_units(&mut kind, &old, &values);
+            left.extend(unkept.iter().map(|e| format!("`{e}` of {}", f.name)));
+            changed.then_some((f.id, kind))
         })
         .collect();
     for (id, kind) in rewritten {
@@ -2836,7 +2842,7 @@ fn document_units(s: &mut Session, p: &Value) -> Result<Value> {
         form.keep_driven_units(&was, &s.doc)?;
     }
     s.settle_value_edit(&solved)?;
-    reply(kept)
+    reply(kept, left)
 }
 
 fn document_certify_geometry(s: &mut Session, p: &Value) -> Result<Value> {
@@ -7614,6 +7620,42 @@ mod tests {
             run(&mut s, "document.units", json!({"units": to}));
             assert_eq!(shape(&mut s), before, "{from} to {to}");
         }
+    }
+
+    /// A number that is a length inside a product, a function or a branch keeps its size when the units change, on a
+    /// typed sketch point too. A length no unit can be written into keeps its text, and the reply names it and its feature.
+    #[test]
+    fn a_length_with_a_bare_number_inside_keeps_its_size_when_the_design_units_change() {
+        let sizes = |s: &mut Session| -> Vec<f64> {
+            let bbox = run(s, "inspect.measure", json!({}))["bodies"][0]["bbox"].clone();
+            (0..3).map(|k| bbox["max"][k].as_f64().unwrap() - bbox["min"][k].as_f64().unwrap()).collect()
+        };
+        let point = |s: &Session| -> f64 {
+            let sketch = s.doc.features.iter().find_map(|f| match &f.kind {
+                solidcraft_doc::FeatureKind::Sketch { sketch, .. } => Some(sketch.points.iter().map(|p| p.pos.x).fold(0.0, f64::max)),
+                _ => None,
+            });
+            sketch.unwrap()
+        };
+        let mut s = Session::default();
+        run(&mut s, "document.units", json!({"units": "in"}));
+        run(&mut s, "parameters.add", json!({"name": "w", "expression": "10 mm"}));
+        run(&mut s, "sketch.create", json!({"plane": "XY"}));
+        run(&mut s, "sketch.point", json!({"point": ["max(w, 3)", 0]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.box", json!({"length": "w + 2*3", "width": "max(w, 1)", "height": "if(gt(w, 1), w, 2)", "name": "Box"}));
+        let was = (sizes(&mut s), point(&s));
+        assert!(was.0.iter().zip([162.4, 25.4, 50.8]).all(|(a, b)| (a - b).abs() < 1e-6) && (was.1 - 76.2).abs() < 1e-6, "{was:?}");
+        let r = run(&mut s, "document.units", json!({"units": "mm"}));
+        let now = (sizes(&mut s), point(&s));
+        assert!(now.0.iter().zip(&was.0).all(|(a, b)| (a - b).abs() < 1e-6) && (now.1 - was.1).abs() < 1e-6, "{now:?}");
+        assert_eq!(r, json!({"units": "mm", "kept": []}), "nothing to say");
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.doc.units, "in");
+        run(&mut s, "solid.box", json!({"length": "round(3*w)", "width": "1/4", "height": "1", "corner": [500, 0, 0], "name": "Rounded"}));
+        let r = run(&mut s, "document.units", json!({"units": "cm"}));
+        let warning = r["warning"].as_str().unwrap_or_default();
+        assert!(warning.contains("`round(3*w)` of Rounded;") && !warning.contains("Box"), "{r}");
     }
 
     /// A direction's components have no unit: one typed as a sum or a parameter is not given
