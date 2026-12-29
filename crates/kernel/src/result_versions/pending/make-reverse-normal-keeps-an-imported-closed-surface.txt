@@ -1,0 +1,1 @@
+make: Reverse Normal on a surface body that closes on itself, read from a STEP file, leaves a surface body; it became a solid turned inside out (#40402)
