@@ -500,8 +500,11 @@ fn rolled_chord_section(chord: f64) -> f64 {
 /// wall, roll on over the top round as the constant round does, and so do they, that round and a chamfer
 /// on a step that is longer than the plate at both ends, where nothing goes on past the plate's ends.
 /// They were built only as high as the flat wall, with a ledge there, 0.1 to 94 mm³ away from the shape
-/// asked for. The curvature round's sections are its curve summed up: 8.972401 mm² at 5.75 and 11.340823 at
-/// 6.75 (`curvature_added_area` in solidcore-ops' `tests/tangent_rollover.rs` has the formula).
+/// asked for. The curvature round's sections are its curve summed up: of the equal-area profile 8.972401 mm²
+/// at 5.75 and 11.340823 at 6.75, and with the usual lead-in 5.367412 at 3.2, 13.780250 at 5.75 and 16.625629
+/// at 6.75 (`curvature_added_area` in solidcore-ops' `tests/tangent_rollover.rs` has the formulas). On the
+/// longer step each kind is still refused over a few hundredths just past the flat, the lead-in from 2.96 to
+/// 3.01 and the equal-area profile from 5.14 to 5.17, so none of those is here.
 #[test]
 fn blends_at_the_foot_of_a_low_step_roll_on_over_its_top_round() {
     for ends in [[0.0, 30.0], [-3.0, 33.0]] {
@@ -510,8 +513,11 @@ fn blends_at_the_foot_of_a_low_step_roll_on_over_its_top_round() {
             ("solid.fillet", json!({"radius": 6.75}), rolled_round_section(6.75)),
             ("solid.chamfer", json!({"distance": 5.1}), rolled_chamfer_section(5.1)),
             ("solid.chamfer", json!({"distance": 6.75}), rolled_chamfer_section(6.75)),
-            ("solid.fillet", json!({"radius": 5.75, "type": "curvature"}), 8.972401),
-            ("solid.fillet", json!({"radius": 6.75, "type": "curvature"}), 11.340823),
+            ("solid.fillet", json!({"radius": 5.75, "type": "curvature", "profile": "equal_area"}), 8.972401),
+            ("solid.fillet", json!({"radius": 6.75, "type": "curvature", "profile": "equal_area"}), 11.340823),
+            ("solid.fillet", json!({"radius": 3.2, "type": "curvature"}), 5.367412),
+            ("solid.fillet", json!({"radius": 5.75, "type": "curvature"}), 13.780250),
+            ("solid.fillet", json!({"radius": 6.75, "type": "curvature"}), 16.625629),
             ("solid.fillet", json!({"radius": 8.1317, "type": "chord"}), rolled_chord_section(8.1317)),
             ("solid.fillet", json!({"radius": 9.5459, "type": "chord"}), rolled_chord_section(9.5459)),
         ] {
@@ -1668,8 +1674,8 @@ fn a_blend_past_a_low_wall_names_no_hole_that_is_not_in_its_way() {
 /// built between the plate's ends. Without the hole the round covers the boss as before.
 ///
 /// By hand: the plate, the step 36 long and the round's section times the plate's 30, less the hole from
-/// 0.5 over the face the boss stands on up to the ball. The curvature round is held to the part with the
-/// round made first.
+/// 0.5 over the face the boss stands on up to the ball. The curvature round, with its lead-in and of equal
+/// area, is held to the part with the round made first.
 #[test]
 fn a_round_past_a_low_step_s_flat_fills_no_hole_in_a_boss_beside_it() {
     let (bore, off) = (0.25_f64, 1.5_f64);
@@ -1690,14 +1696,17 @@ fn a_round_past_a_low_step_s_flat_fills_no_hole_in_a_boss_beside_it() {
                 })
                 .sum();
             let whole = before + 30.0 * rolled_round_section(r);
-            for kind in ["constant", "curvature"] {
-                let what = format!("{kind} {r}, the boss on {on}");
+            for (kind, profile) in [("constant", None), ("curvature", None), ("curvature", Some("equal_area"))] {
+                let what = format!("{kind} {profile:?} {r}, the boss on {on}");
                 let boss =
                     |s: &mut Session| run(s, "solid.cylinder", json!({"base": base, "axis": axis, "radius": 0.5, "height": 2, "operation": "join"}));
                 let hole = |s: &mut Session| {
                     run(s, "solid.cylinder", json!({"base": mouth, "axis": axis, "radius": bore, "height": 30, "operation": "cut"}))
                 };
-                let round = json!({"edges": [[15, 14, 0]], "radius": r, "type": kind});
+                let mut round = json!({"edges": [[15, 14, 0]], "radius": r, "type": kind});
+                if let Some(profile) = profile {
+                    round["profile"] = json!(profile);
+                }
 
                 let mut s = step_with_a_round_top([-3.0, 33.0]);
                 boss(&mut s);

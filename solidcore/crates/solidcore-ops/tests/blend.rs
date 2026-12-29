@@ -4566,6 +4566,149 @@ fn a_lead_in_round_turns_round_a_boss() {
     }
 }
 
+/// What a lead-in round adds in an inside corner, taken on its own: the rounded part less the part
+/// before. The section leaves the faces as the fourth power of the distance, so beside each contact
+/// line the round lies on its face to far under the tolerance, over a strip some tenths wide. A curve
+/// of the round and that face was looked for all the same, found anywhere in the strip, and kept as an
+/// edge that ended inside both, so the piece was refused at most sizes as faces that bound no material.
+/// The two meet on the contact line alone. The piece is one valid solid whose volume is the length of the
+/// edge times the section's area:
+/// `0.233181799949913 r^2` for the usual lead-in, [`SHORT_LEAD_INS`]' for half of it and
+/// `0.246673826338 r^2`, integrated the same way, for twice it, `size` being `reach * r`.
+#[test]
+fn what_a_lead_in_round_adds_is_a_solid_on_its_own() {
+    use solidcore_ops::boolean::{boolean, BooleanOp};
+    use solidcore_ops::LEAD_IN;
+    all_fixes();
+    let usual = (LEAD_IN, 0.233_181_799_949_913);
+    let half = (SHORT_LEAD_INS[1][0], SHORT_LEAD_INS[1][1]);
+    let twice = (2.82, 0.246_673_826_338);
+    for ((reach, area), length, size) in [
+        (usual, 30.0, 3.1),
+        (usual, 30.0, 6.1),
+        (usual, 30.0, 7.91),
+        (usual, 100.0, 11.24),
+        (half, 10.0, 7.54),
+        (half, 10.0, 11.61),
+        (twice, 30.0, 6.1),
+    ] {
+        let what = format!("reach {reach}, {length} long, {size} wide");
+        let floor = make_box([-20.0, -20.0, 0.0], [60.0, 20.0, length]).unwrap();
+        let wall = make_box([-20.0, -20.0, 0.0], [20.0, 60.0, length]).unwrap();
+        let corner = boolean(floor, wall, BooleanOp::Union).unwrap().unwrap();
+        let rounded = corner.copy().unwrap();
+        let foot = edge_at(&rounded, [0.0, 0.0, 0.5 * length]);
+        let kind = Blend::LeadIn(reach);
+        blend(&rounded, kind, &[foot], &[size], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("{what}: {e:?}"));
+        let added = boolean(rounded, corner, BooleanOp::Subtract)
+            .unwrap_or_else(|e| panic!("{what}: {e:?}"))
+            .unwrap();
+        assert!(added.check(CheckLevel::All).unwrap().is_valid(), "{what}");
+        assert_eq!(added.solid_count().unwrap(), 1, "{what}");
+        let want = area * (size / reach) * (size / reach) * length;
+        let got = volume(&added);
+        assert!((got - want).abs() < 1e-5 * want, "{what}: {got} for {want}");
+    }
+}
+
+/// What a curvature-continuous round adds at the foot of a boss, or takes from its rim, on its own: the
+/// round's contact circles lie on the plate's or the boss's top and on the boss's wall, which are the
+/// other part's faces. The volumes are Pappus's, as [`a_lead_in_round_turns_round_a_boss`]'s. The
+/// round that keeps the circle's area ([`Blend::Curvature`]) was refused here as well: it leaves as
+/// the third power of the distance.
+#[test]
+fn a_curvature_round_about_a_boss_is_a_solid_on_its_own() {
+    use solidcore_ops::boolean::{boolean, BooleanOp};
+    use solidcore_ops::LEAD_IN;
+    all_fixes();
+    let lead = [LEAD_IN, 0.233_181_799_949_913, 0.055_941_063_934_411_6];
+    let [_, [reach, area, moment, _]] = SHORT_LEAD_INS;
+    let half = [reach, area, moment];
+    let equal = [1.0, 1.0 - 0.25 * PI, 0.047_455_967_065_498];
+    for (kind, [reach, area, moment], radius, rim, size) in [
+        (Blend::LeadIn(LEAD_IN), lead, 40.0, false, 3.75),
+        (Blend::LeadIn(LEAD_IN), lead, 4.0, true, 2.14),
+        (Blend::LeadIn(half[0]), half, 12.0, false, 5.0),
+        (Blend::Curvature, equal, 40.0, false, 2.14),
+        (Blend::Curvature, equal, 4.0, true, 2.14),
+    ] {
+        let what = format!("{kind:?} of {size} on a boss of {radius}, rim {rim}");
+        let plate = make_box([-90.0, -90.0, -30.0], [180.0, 180.0, 30.0]).unwrap();
+        let boss = make_cylinder([0.0, 0.0, -4.0], radius, 34.0).unwrap();
+        let sharp = boolean(plate, boss, BooleanOp::Union).unwrap().unwrap();
+        let rounded = sharp.copy().unwrap();
+        let level = if rim { 30.0 } else { 0.0 };
+        let circle = edge_at(&rounded, [0.6 * radius, 0.8 * radius, level]);
+        blend(&rounded, kind, &[circle], &[size], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("{what}: {e:?}"));
+        let (more, less) = if rim {
+            (sharp, rounded)
+        } else {
+            (rounded, sharp)
+        };
+        let piece = boolean(more, less, BooleanOp::Subtract)
+            .unwrap_or_else(|e| panic!("{what}: {e:?}"))
+            .unwrap();
+        assert!(piece.check(CheckLevel::All).unwrap().is_valid(), "{what}");
+        assert_eq!(piece.solid_count().unwrap(), 1, "{what}");
+        let r = size / reach;
+        let side = if rim { -1.0 } else { 1.0 };
+        let want = 2.0 * PI * (radius * area * r * r + side * moment * r * r * r);
+        let got = volume(&piece);
+        assert!((got - want).abs() < 1e-5 * want, "{what}: {got} for {want}");
+    }
+}
+
+/// A tool whose top lies on the plate a rounded boss stands on, cut into the plate beside the boss
+/// or under it. The top lies on the plane the round was made on, and wherever it reaches under the
+/// round the two were intersected in the strip where they part by less than the tolerance: the cut was
+/// refused at many sizes, or valid at one and not at the next. The tool lies wholly in the plate, so
+/// what is cut away is the tool's own volume, and the plate comes away from the boss only under all
+/// of it. The slot at 17.3 has its wall within the strip and crosses the round's seam: its
+/// edge there ended in a remnant 3.4e-9 long, which the check refused.
+#[test]
+fn a_tool_on_the_plate_cuts_beside_a_curvature_round() {
+    use solidcore_ops::boolean::{boolean, BooleanOp};
+    use solidcore_ops::LEAD_IN;
+    all_fixes();
+    let slot = |x: f64| (make_box([x, -20.0, -3.0], [3.0, 40.0, 3.0]), 360.0, 1);
+    let pocket = make_box([10.0, -30.0, -3.0], [25.0, 60.0, 3.0]);
+    let under_all = make_box([-60.0, -60.0, -3.0], [120.0, 120.0, 3.0]);
+    let hole = make_cylinder([12.0, 0.0, -3.0], 4.0, 3.0);
+    let lead = Blend::LeadIn(LEAD_IN);
+    for (what, kind, radius, size, (tool, tool_volume, solids)) in [
+        ("slot at 13", lead, 12.0, 6.1, slot(13.0)),
+        ("slot at 14", lead, 12.0, 6.4, slot(14.0)),
+        ("slot at 15", lead, 12.0, 6.4, slot(15.0)),
+        ("slot at 17.3", lead, 12.0, 6.0, slot(17.3)),
+        ("slot by a pin", lead, 4.0, 1.03, slot(5.0)),
+        ("slot at 14", Blend::Curvature, 12.0, 6.4, slot(14.0)),
+        ("pocket", lead, 12.0, 4.67, (pocket, 4500.0, 1)),
+        ("under all", lead, 12.0, 4.67, (under_all, 43_200.0, 2)),
+        ("round hole", lead, 12.0, 4.67, (hole, 48.0 * PI, 1)),
+    ] {
+        let what = format!("{what}, {kind:?} of {size} on a boss of {radius}");
+        let plate = make_box([-90.0, -90.0, -30.0], [180.0, 180.0, 30.0]).unwrap();
+        let boss = make_cylinder([0.0, 0.0, -4.0], radius, 34.0).unwrap();
+        let part = boolean(plate, boss, BooleanOp::Union).unwrap().unwrap();
+        let foot = edge_at(&part, [0.6 * radius, 0.8 * radius, 0.0]);
+        blend(&part, kind, &[foot], &[size], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("{what}: {e:?}"));
+        let before = volume(&part);
+        let cut = boolean(part, tool.unwrap(), BooleanOp::Subtract)
+            .unwrap_or_else(|e| panic!("{what}: {e:?}"))
+            .unwrap();
+        assert!(cut.check(CheckLevel::All).unwrap().is_valid(), "{what}");
+        assert_eq!(cut.solid_count().unwrap(), solids, "{what}");
+        let got = before - volume(&cut);
+        assert!(
+            (got - tool_volume).abs() < 1e-5 * tool_volume,
+            "{what}: {got} for {tool_volume}"
+        );
+    }
+}
+
 /// #36224: a block 40 wide whose front turns by `turn` degrees at x = 0, its walls drafted 5
 /// degrees either way, the two edges of its foot along the front rounded 2 in one call. Both
 /// walls lean on the foot's face by one angle, so the two rounds have one section profile and

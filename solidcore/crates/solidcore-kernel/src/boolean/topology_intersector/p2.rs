@@ -177,6 +177,7 @@ use super::duplicate_edge_run::{
     drop_duplicate_edge_runs, drop_grazing_edge_spurs, merge_runs_read_on_neighbour_edges,
 };
 use super::edge_along_face::{drop_runs_beside_shared_edges, merge_runs_beside_edges};
+use super::own_support::{drop_runs_on_own_support, touches_own_support};
 use super::p1::{
     add_unique, brep_make_edge_in_face, can_imprint, cc_insert_topology_intersections, contains,
     eval_curve_point, face_face_intersect_curves, find_common_elements, ignore_soft,
@@ -1812,6 +1813,8 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
         // proto topology of theirs yet), so that the contacts a rule declares from them are
         // known before the first of their proto vertices is made.
         let mut intersections = Vec::new();
+        // (the pairs of a round and a face on its own support that touch at its foot alone)
+        let mut on_support: Vec<(O, O)> = Vec::new();
         // Not upstream: each face's edge piece boxes and control net span boxes, made the
         // first time a pair asks (`chords_apart`, `spans_apart`).
         let mut edge_pieces: std::collections::BTreeMap<O, Option<EdgePieces>> =
@@ -1983,6 +1986,16 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
                     continue;
                 }
 
+                // Not upstream: a curvature round and the surface it rounds off to meet along
+                // the round's contact edge alone, which the faces beside it imprint: they make
+                // no curve (module docs of `own_support`)
+                if !are_coincident {
+                    if let Some(pair) = touches_own_support(k, &*brep, [f1, f2])? {
+                        on_support.push(pair);
+                        continue;
+                    }
+                }
+
                 let ang_tol_deg = 20.0;
                 k.work_counters.add_face_intersection();
                 let mut uv_curves1 = Vec::new();
@@ -2039,6 +2052,11 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
                 intersections.push((f1, f2, are_coincident, fi, int_pts));
             }
         }
+
+        // Not upstream: the runs of a round's curves along the edges of a face on its own
+        // support, which it stands over within the tolerance, are no event (module docs of
+        // `own_support`)
+        drop_runs_on_own_support(k, brep, &mut intersections, &on_support, approx_tol)?;
 
         // Not upstream (#18166): a curve over a strip of a face within the tolerance of
         // the other face beside an edge the coincident pairs imprint is no event (module

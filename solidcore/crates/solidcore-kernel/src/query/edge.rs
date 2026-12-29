@@ -91,8 +91,9 @@ use crate::kernel::Kernel;
 use crate::math::{Point3, Vec3, EFF_ZERO, EFF_ZERO_SQ, EFF_ZERO_SQRT, PI};
 use crate::nurbs::b_spline_curve::{BoundingBoxRequest, BoundingBoxes};
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
+use crate::query::face::p1::rounds_off_to;
 use crate::surface::surface::p2::PLANE_TYPE;
-use crate::surface::surface::SurfaceKind;
+use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::edgeuse::p1 as eu1;
 use crate::topology::edgeuse::p2::{evaluate_binormal_step_off_into, BinormalEval, StepOffOptions};
 use crate::topology::{Brep, BrepEdit, EdgeId, EdgeuseId, FaceId, VertexId};
@@ -660,6 +661,29 @@ fn on_other_surfaces(
     };
     *known = Some(apart);
     Ok(apart)
+}
+
+/// Not upstream: whether one of the faces of two loop edge uses is a curvature-continuous round
+/// and the other on a plane, a cylinder or a cone, which it can only touch or cross
+/// ([`rounds_off_to`]): `None` where not, else whether the second (`other_eu`'s) is the round.
+fn rounding_pair(
+    brep: &Brep,
+    eu: EdgeuseId,
+    other: &Brep,
+    other_eu: EdgeuseId,
+) -> Result<Option<bool>> {
+    fn surface(b: &Brep, eu: EdgeuseId) -> Result<Option<&Surface>> {
+        let face = eu1::face(b, eu)?.ok_or_else(|| null(OP_RADIAL, "edge use without face"))?;
+        Ok(b.face(face)?.surface.as_ref())
+    }
+    let (Some(a), Some(b)) = (surface(brep, eu)?, surface(other, other_eu)?) else {
+        return Ok(None);
+    };
+    Ok(if rounds_off_to(b, a) {
+        Some(true)
+    } else {
+        rounds_off_to(a, b).then_some(false)
+    })
 }
 
 /// What [`on_other_surfaces`] knows of the surfaces of two faces.
@@ -1443,6 +1467,18 @@ fn sector_classify(
     let mut other_than_sector: Option<Surfaces> = None;
     let mut other_than_radial: Option<Surfaces> = None;
 
+    // Not upstream: where the classified face and the sector face, or the radial partner, are a
+    // round and a surface it rounds off to, whether the classified face is the round.
+    let round_and = |eu: EdgeuseId| {
+        rounding_pair(
+            &brep,
+            eu,
+            other_brep.as_deref().unwrap_or(&brep),
+            classify_eu,
+        )
+    };
+    let (round_and_sector, round_and_radial) = (round_and(sector_eu)?, round_and(eu_radial)?);
+
     // the step-off vectors (Bin = binormal)
     let mut s1 = StepOffVectors::default();
     let mut s2 = StepOffVectors::default();
@@ -1521,30 +1557,37 @@ fn sector_classify(
         // 1.05e-4 parting as a side and lost the coincidence (status 1001). The G2 blend's
         // faces meet at 5.5e-13 rad and part faster than the square of the step
         // (6.8e-6 at 0.069, 5.6e-4 at 0.21).
+        //
+        // A curvature-continuous round and the plane or round wall beside it are never one
+        // surface, so they are followed at any angle the coincidence test takes: a lead-in is
+        // 6.9e-5 rad off at 0.56, still within the tolerance, and 1.5e-3 away at 1.7, where the
+        // narrow face across the edge has ended.
         if count > 0 && !off3 && off1 != off2 && zero_sector.is_none() {
             let classify_brep = other_brep.as_deref().unwrap_or(&brep);
             let follow = if off2 {
                 ang2 <= ang3 + EFF_ZERO
-                    && ang2 < EFF_ZERO_SQRT
-                    && on_other_surfaces(
-                        k,
-                        &brep,
-                        sector_eu,
-                        classify_brep,
-                        classify_eu,
-                        &mut other_than_sector,
-                    )? != Surfaces::Same
+                    && (round_and_sector.is_some() && ang2 < 0.5 * PI / 180.0
+                        || ang2 < EFF_ZERO_SQRT
+                            && on_other_surfaces(
+                                k,
+                                &brep,
+                                sector_eu,
+                                classify_brep,
+                                classify_eu,
+                                &mut other_than_sector,
+                            )? != Surfaces::Same)
             } else {
                 ang3 <= ang2 + EFF_ZERO
-                    && ang3 < EFF_ZERO_SQRT
-                    && on_other_surfaces(
-                        k,
-                        &brep,
-                        eu_radial,
-                        classify_brep,
-                        classify_eu,
-                        &mut other_than_radial,
-                    )? != Surfaces::Same
+                    && (round_and_radial.is_some() && ang3 < 0.5 * PI / 180.0
+                        || ang3 < EFF_ZERO_SQRT
+                            && on_other_surfaces(
+                                k,
+                                &brep,
+                                eu_radial,
+                                classify_brep,
+                                classify_eu,
+                                &mut other_than_radial,
+                            )? != Surfaces::Same)
             };
             if follow {
                 if off1 {
@@ -1621,8 +1664,19 @@ fn sector_classify(
         }
 
         // distances between the stepOff points
-        let diff2 = s1.point.distance(s3.point);
-        let diff3 = s2.point.distance(s3.point);
+        // (not upstream: a round and a surface it rounds off to are apart by what they are apart
+        // square to that surface while they run together. Along it the steps drift: beside the
+        // seam of a round about a boss the round's step follows the boss, the plane's runs
+        // straight, and they end 2e-2 from each other with the faces 1e-9 apart)
+        let apart = |s: &StepOffVectors, pair: Option<bool>, angle: f64, normal: Vec3| match pair {
+            Some(classified_is_round) if count > 0 && angle < 0.5 * PI / 180.0 => {
+                let square = if classified_is_round { normal } else { norm3 };
+                (s3.point - s.point).dot(square.unitize_or_z()).abs()
+            }
+            _ => s.point.distance(s3.point),
+        };
+        let diff2 = apart(&s1, round_and_sector.filter(|_| !sector_left), ang2, norm1);
+        let diff3 = apart(&s2, round_and_radial.filter(|_| !radial_left), ang3, norm2);
         min_dist = diff2.min(diff3);
 
         // classify the binormal vector set

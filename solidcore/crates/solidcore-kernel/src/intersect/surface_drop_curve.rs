@@ -2185,7 +2185,10 @@ impl<'s> SurfaceDropCurve<'s> {
                 // (end test, AddStartPoint). The port's id `Vec`s do not model that
                 // aliasing; the harness reports such a start list as -3 on both sides.
                 match trace_curve_base(self, k, start, &out.curves_3d) {
-                    Ok(()) => flush_curve(k, &mut self.base, out, Some(self.curve))?,
+                    Ok(()) => {
+                        self.drop_short_end(k)?;
+                        flush_curve(k, &mut self.base, out, Some(self.curve))?;
+                    }
                     Err(e) if e.is_unported_or_cancelled() => return Err(e),
                     Err(_) => {}
                 }
@@ -2193,6 +2196,36 @@ impl<'s> SurfaceDropCurve<'s> {
 
             // all done
             return Ok(());
+        }
+        Ok(())
+    }
+
+    /// Not upstream: a trace that leaves the domain ends in one span, not in one and a remnant.
+    ///
+    /// [`SurfaceDropCurve::next_point`] clips a step where the tangent leaves the domain, so where
+    /// the curve bends the step ends short of the boundary and the next one is what was left:
+    /// 3.4e-9 of the parameter where a slot's wall crosses the seam of a round. The span over it
+    /// has control points 1e-9 apart and a direction made of rounding, which the edge's check
+    /// reads as a cusp. A last span shorter than the least step the tracer takes of itself is
+    /// therefore given to the span before it, where that one still satisfies the tolerance.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidInput` for an unknown curve point; cancellation.
+    fn drop_short_end(&mut self, k: &Kernel) -> Result<()> {
+        let &[.., before, short, end] = self.base.curve_points.as_slice() else {
+            return Ok(());
+        };
+        let (before, short) = (*self.base.point(before)?, *self.base.point(short)?);
+        let end = *self.base.point(end)?;
+        let left = end.curve_parameter - short.curve_parameter;
+        if !(0.0..EFF_ZERO_SQRT).contains(&left) || short.point_type != TracePointType::Normal {
+            return Ok(());
+        }
+        let span = end.curve_parameter - before.curve_parameter;
+        if let Some((_, true)) = ignored(self.span_deviation(k, &before, &end, span))? {
+            let at = self.base.curve_points.len() - 2;
+            self.base.curve_points.remove(at);
         }
         Ok(())
     }
@@ -2714,6 +2747,66 @@ mod tests {
         let id = t.base.new_point(TracePoint::zeroed());
         let mut out = TraceOutput::default();
         assert!(t.trace_curve_2(&k, id, &mut out).is_err());
+    }
+
+    /// A curve that bends out of the domain ends in one span. `x = 5 + 8 t - t^2`,
+    /// `y = 2 t + 3 t^2` leaves the 10 by 10 plane at `t = 4 - √11`. Each step is clipped where the
+    /// tangent leaves, short of that by the square of what was left, so the last one is a remnant:
+    /// with 5.0e-4 left at `x' = 6.6` it is 3.8e-8. The span before it takes the remnant over, ends
+    /// where the curve leaves and still holds the tolerance.
+    #[test]
+    fn a_trace_that_bends_out_of_the_domain_leaves_no_remnant() {
+        let k = &Kernel::default();
+        let s = plane();
+        let points = [
+            Vec3::new(5.0, 0.0, 0.0),
+            Vec3::new(9.0, 1.0, 0.0),
+            Vec3::new(12.0, 5.0, 0.0),
+        ];
+        let c = Curve::from(
+            BSplineCurve::create_canonical(&crate::nurbs::b_spline_curve::CanonicalData {
+                dim: 3,
+                degree: 2,
+                control_points: &points,
+                form: crate::nurbs::b_spline_curve::BSplineCurveForm::Unspecified,
+                knot_multiplicities: &[3, 3],
+                knots: &[0.0, 1.0],
+                knot_type: crate::nurbs::b_spline_curve::KnotType::Unspecified,
+                weights: None,
+                trim: None,
+            })
+            .unwrap(),
+        );
+        let d = Extent2d::from_bounds(0.0, 0.0, 10.0, 10.0);
+        let whole = Extent1d::from_min_max(0.0, 1.0);
+        let mut t = SurfaceDropCurve::new(k, &s, &d, &c, &whole).unwrap();
+        t.working_interval = whole;
+        t.working_uv_domain = d;
+        t.curve_knot_vector = Some(vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0]);
+        let mut start = TracePoint::new();
+        t.compute_point_values_with_prev(k, Vec2::new(5.0, 0.0), &mut start, None)
+            .unwrap();
+        let start = t.base.new_point(start);
+        t.base.curve_points.push(start);
+        trace_curve_base(&mut t, k, start, &[]).unwrap();
+        let at = |t: &SurfaceDropCurve<'_>| -> Vec<f64> {
+            let points = t.base.curve_points.iter();
+            points
+                .map(|&p| t.base.point(p).unwrap().curve_parameter)
+                .collect()
+        };
+        let last = |at: &[f64]| at[at.len() - 1] - at[at.len() - 2];
+        let leaves = 4.0 - 11.0_f64.sqrt();
+        let before = at(&t);
+        assert!(last(&before) < EFF_ZERO_SQRT, "{before:?}");
+        t.drop_short_end(k).unwrap();
+        let after = at(&t);
+        assert_eq!(after.len() + 1, before.len(), "{after:?}");
+        assert!(last(&after) > EFF_ZERO_SQRT, "{after:?}");
+        assert!((after[after.len() - 1] - leaves).abs() < 1e-11, "{after:?}");
+        // (nothing more to take)
+        t.drop_short_end(k).unwrap();
+        assert_eq!(at(&t), after);
     }
 
     /// The ring about the z axis whose tube, of radius `minor`, has its middle at height `up`.

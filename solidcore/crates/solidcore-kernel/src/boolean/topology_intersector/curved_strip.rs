@@ -326,45 +326,8 @@ pub(super) fn drop_strip_crossings<O: ClassObject + SolutionObject + Ord>(
         let Some((_, _, _, fi, _)) = intersections.get_mut(pi) else {
             continue;
         };
-        // Clear the abutting end on A of any immediately adjacent exterior (`Unknown`)
-        // interval on the same curve so dropping the strip does not leave a stray
-        // boundary proto-vertex from the overshoot segment (one interval alone; the
-        // neighbours of a run stay as they are).
-        let a_cc = if a_is_1 {
-            fi.cc1.get_mut(ci)
-        } else {
-            fi.cc2.get_mut(ci)
-        };
-        if let (Some(ca), true) = (a_cc, ll == lm) {
-            let dropped_ivl = *ca.at(ll)?;
-            if let Some(prev) = ll.checked_sub(1) {
-                let p = ca.at_mut(prev)?;
-                if p.mid.point_class() == PointClassType::Unknown
-                    && p.interval.max() == dropped_ivl.interval.min()
-                {
-                    p.end = PointClassification::new(tol);
-                }
-            }
-            if let Some(next) = ll.checked_add(1) {
-                if next < ca.size() {
-                    let n = ca.at_mut(next)?;
-                    if n.mid.point_class() == PointClassType::Unknown
-                        && n.interval.min() == dropped_ivl.interval.max()
-                    {
-                        n.start = PointClassification::new(tol);
-                    }
-                }
-            }
-        }
-        for l in (ll..=lm).rev() {
-            if let Some(c) = fi.cc1.get_mut(ci) {
-                c.remove_at(l)?;
-            }
-            if let Some(c) = fi.cc2.get_mut(ci) {
-                c.remove_at(l)?;
-            }
-            count += 1;
-        }
+        remove_run(fi, [ci, ll, lm], a_is_1, tol)?;
+        count += lm + 1 - ll;
     }
     // (from the last of each curve, so that the ones before keep their places)
     splits.sort_unstable();
@@ -399,6 +362,59 @@ pub(super) fn drop_strip_crossings<O: ClassObject + SolutionObject + Ord>(
         }
     }
     Ok(count)
+}
+
+/// Removes the intervals `ll..=lm` of curve `ci` from both faces' classifications.
+///
+/// The abutting end of any immediately adjacent exterior (`Unknown`) interval is cleared on
+/// the first face with `first`, else on the second, so that the drop does not leave a stray
+/// boundary proto-vertex from the overshoot segment (one interval alone; the neighbours of a
+/// run stay as they are).
+///
+/// # Errors
+///
+/// An interval that is not there.
+pub(super) fn remove_run<O: ClassObject>(
+    fi: &mut super::p1::FaceIntersection<O>,
+    [ci, ll, lm]: [usize; 3],
+    first: bool,
+    tol: f64,
+) -> Result<()> {
+    let cleared = if first {
+        fi.cc1.get_mut(ci)
+    } else {
+        fi.cc2.get_mut(ci)
+    };
+    if let (Some(ca), true) = (cleared, ll == lm) {
+        let dropped_ivl = *ca.at(ll)?;
+        if let Some(prev) = ll.checked_sub(1) {
+            let p = ca.at_mut(prev)?;
+            if p.mid.point_class() == PointClassType::Unknown
+                && p.interval.max() == dropped_ivl.interval.min()
+            {
+                p.end = PointClassification::new(tol);
+            }
+        }
+        if let Some(next) = ll.checked_add(1) {
+            if next < ca.size() {
+                let n = ca.at_mut(next)?;
+                if n.mid.point_class() == PointClassType::Unknown
+                    && n.interval.min() == dropped_ivl.interval.max()
+                {
+                    n.start = PointClassification::new(tol);
+                }
+            }
+        }
+    }
+    for l in (ll..=lm).rev() {
+        if let Some(c) = fi.cc1.get_mut(ci) {
+            c.remove_at(l)?;
+        }
+        if let Some(c) = fi.cc2.get_mut(ci) {
+            c.remove_at(l)?;
+        }
+    }
+    Ok(())
 }
 
 /// Test-only seam ([`crate::kernel::StripProbe`]): makes each run the kernel's probe asks
@@ -2552,7 +2568,11 @@ fn vertex_of<O: ClassObject>(brep: &impl ClassGeometry<O>, b: &Brep, o: O) -> Op
 }
 
 /// The edge a classification object of A's B-rep names (an edge or its use).
-fn edge_of<O: ClassObject>(brep: &impl ClassGeometry<O>, b: &Brep, o: O) -> Option<EdgeId> {
+pub(super) fn edge_of<O: ClassObject>(
+    brep: &impl ClassGeometry<O>,
+    b: &Brep,
+    o: O,
+) -> Option<EdgeId> {
     match ClassGeometry::topology_entity(brep, o)? {
         (ob, EntityRef::Edge(e)) if core::ptr::eq(ob, b) => Some(e),
         (ob, EntityRef::Edgeuse(eu)) if core::ptr::eq(ob, b) => eu1::edge(b, eu).ok()?,
@@ -3388,6 +3408,8 @@ mod tests {
                 extra,
                 event_on_n: false,
             };
+            // (a round and its own support make no curve: `own_support`)
+            k.strip_probe.lock().unwrap().keeps_own_support = true;
             k.strip_probe.lock().unwrap().runs = vec![run([0.0; 3]), run([1.0, 0.0, 0.0])];
             boolean_union(&mut k, body, kept).unwrap();
             let dropped = core::mem::take(&mut k.strip_probe.lock().unwrap().dropped);

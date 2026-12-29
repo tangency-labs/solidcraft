@@ -248,7 +248,8 @@ pub(crate) fn breps_share_a_leaning_wall(k: &Kernel, breps: &[&Brep]) -> Result<
 }
 
 /// Not upstream: whether the definitions show the surfaces of two faces to be different
-/// surfaces: two different analytic kinds ([`Surface::is_other_analytic_kind`]), two planes
+/// surfaces: two different analytic kinds ([`Surface::is_other_analytic_kind`]), a rounding and a
+/// surface no part of it can lie on ([`rounds_off_to`]), two planes
 /// whose faces part by more than their tolerance band ([`planes_part`]), or two quadrics of
 /// one kind that [`Surface::same_analytic_surface`] tells apart within
 /// [`surface_comparison_extent`]. Faces on such surfaces meet in curves and points, however
@@ -271,7 +272,7 @@ pub fn faces_on_other_surfaces(
             .ok_or_else(|| SolidError::invalid_input(OP_FACE_BOX, "face without surface"))
     }
     let (a, b) = (surface(brep, face)?, surface(other, other_face)?);
-    if a.is_other_analytic_kind(b) {
+    if a.is_other_analytic_kind(b) || rounds_off_to(a, b) || rounds_off_to(b, a) {
         return Ok(true);
     }
     if let (SurfaceKind::Plane(pa), SurfaceKind::Plane(pb)) = (a.kind(), b.kind()) {
@@ -290,6 +291,20 @@ pub fn faces_on_other_surfaces(
     let (tol, region) = surface_comparison_extent(k, brep, face, other, other_face)?;
     Ok(a.same_analytic_surface(b, tol, &region) == Some(false)
         && !faces_share_one_wall(k, brep, face, other, other_face)?)
+}
+
+/// Not upstream: whether `round` is a curvature-continuous blend no region of which can lie on
+/// `other`, a plane, a cylinder or a cone, by its definition. Each section is one analytic
+/// curve, tangent at its two ends to supports that stand at an angle there. A stretch of it on
+/// `other` would put all of it there: on a plane it would be straight and could not turn from
+/// one support to the other, and on a round wall it would be a line or a conic, which a section
+/// of order 2 or more is not (its curvature runs from the one support's to a peak and on to the
+/// other's). Such a round may still stand within any tolerance of the surface beside its
+/// contact edge (a lead-in leaves it as the fourth power of the distance), closer than its net
+/// is to its definition: which side it is on shows only where the two part.
+pub(crate) fn rounds_off_to(round: &Surface, other: &Surface) -> bool {
+    matches!(round.kind(), SurfaceKind::ProceduralBlend(blend) if blend.def.order >= 2)
+        && matches!(other.kind(), SurfaceKind::Plane(_) | SurfaceKind::Cone(_))
 }
 
 /// The most halvings of Bézier pieces while one edge's gap to a plane is enclosed

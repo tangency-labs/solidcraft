@@ -463,6 +463,23 @@ event either, and it is dropped once the strip between it and the edge is proved
 tolerance of the round wall (`Wall::holds`, `topology_intersector/curved_strip.rs`; test
 `a_sliver_of_a_face_beside_a_round_wall_is_pressed_past_its_rim`).
 
+**A curvature-continuous round and its own support.** A round of order 2 or more leaves the surface
+it rounds off to as the third or a higher power of the distance from its contact edge, so it stays
+within the tolerance of it over a strip some tenths of a millimetre wide. A tool's face on that same
+plane, cylinder or cone (a slot cut beside a rounded boss, the part before the round taken from the
+part after) meets the round on the contact edge alone. The round's definition names its supports, so
+the pair is decided before it is intersected: the face is cut into pieces, each certified either to
+lie within the zone tolerance beside the contact edge or to be clear of the support
+(`off_surface_range`, `surface/implicit.rs`), and the pair then makes no curve, edge definition or
+vertex definition (`touches_own_support`, `topology_intersector/own_support.rs`). Where a piece is
+neither, the pair is intersected as before. A tool's edge in the strip is met at the contact edge for
+the same reason, and the run of the neighbouring face's curve along it is dropped
+(`drop_runs_on_own_support`). The side test follows such a pair until the two part, and measures the
+gap square to the support (`rounding_pair`, `query/edge.rs`). Tests
+`a_curvature_round_about_a_boss_is_a_solid_on_its_own` and
+`a_tool_on_the_plate_cuts_beside_a_curvature_round` (`solidcore-ops/tests/blend.rs`). A circular round
+leaves its support as the square of the distance and is intersected as any pair.
+
 Two decisions it relies on are made once, before intersecting, for line edges. A vertex of one
 operand within the intersection tolerance of a line edge of the other, off its ends and off its line
 by more than rounding (a near miss), is an event there: the edge is split at the vertex's drop and

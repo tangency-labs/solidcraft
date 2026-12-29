@@ -1849,6 +1849,30 @@ pub fn off_surface_bound(
     a: &Implicit,
     source: &BSplineSurface,
 ) -> Result<Option<f64>> {
+    Ok(off_surface_range(form, a, source)?.map(|[_, most]| most))
+}
+
+/// The least and the largest distance of `form`'s points from the plane or cone `a`
+/// (`source` as for [`off_surface_bound`], which is the largest). The least is a lower bound,
+/// 0 where the surface may be reached.
+///
+/// Per patch, `W^d F` and `W^d` (`d` the equation's degree) are polynomials in one Bernstein
+/// basis with positive `W^d` coefficients, so where every coefficient of the first has one sign,
+/// `|F|` is at least the least quotient of the two, each less `τ`. For a plane that over the
+/// normal's length is the distance. For a cone the equation is `F = ρ² − R²` at the distance `ρ` from the axis,
+/// `R > 0` the cone's radius at that height, and the cone is `|ρ − R| / √(1 + t²)` away. With
+/// `|F| >= m`, `|ρ − R| >= m / (√(R² + m) + R)`: outside it is `√(R² + F) − R`, which grows with
+/// `F`, inside `|F| / (R + ρ)` with `ρ < R`. That falls with `R`, so `R` is the largest over
+/// the patch ([`radius_at_height_ends`]). The points' slack comes off.
+///
+/// # Errors
+///
+/// Those of [`off_surface_bound`].
+pub fn off_surface_range(
+    form: &BSplineSurface,
+    a: &Implicit,
+    source: &BSplineSurface,
+) -> Result<Option<[f64; 2]>> {
     let below = match *a {
         Implicit::Plane { .. } => 0.0,
         Implicit::Cone { axis, .. } => {
@@ -1878,6 +1902,7 @@ pub fn off_surface_bound(
     };
     let (net_absolute, net_wmax) = (from.0.max(own.0), from.1.max(own.1));
     let mut bound = 0.0_f64;
+    let mut least = f64::INFINITY;
     for row in decompose_to_bez(nurb)? {
         for patch in row {
             let (p, q) = patch.degrees();
@@ -1887,12 +1912,14 @@ pub fn off_surface_bound(
                 return Ok(None);
             }
             let mut top = 0.0_f64;
+            let mut low_end = f64::INFINITY;
             for c in &r.coefficients {
                 // (not a number refuses: `max` would drop it)
                 if !c.is_finite() {
                     return Ok(None);
                 }
                 top = top.max(c.abs());
+                low_end = low_end.min(*c);
             }
             let power = match r.degree {
                 1 => Ivl::from(w0),
@@ -1926,7 +1953,16 @@ pub fn off_surface_bound(
                     ) else {
                         return Ok(None);
                     };
-                    (f / Ivl::from(floor)).hi
+                    // `|ρ − R| = |F| / (ρ + R)`, and inside, where `ρ` is the lesser, it is
+                    // `√(R² − |F|)`
+                    let floor = Ivl::from(floor);
+                    let inner = floor * floor - f;
+                    let inner = if inner.lo > 0.0 {
+                        inner.sqrt()
+                    } else {
+                        Ivl::from(0.0)
+                    };
+                    (f / (floor + inner)).hi
                 }
                 Implicit::Sphere { .. } | Implicit::Torus { .. } => return Ok(None),
             };
@@ -1945,10 +1981,59 @@ pub fn off_surface_bound(
                 return Ok(None);
             }
             bound = bound.max(patch_bound);
+            // the least of `|F|`: `W^d F` and `W^d` have one Bernstein basis, so their quotient
+            // is at least the least quotient of their coefficients
+            let Moved { ws, .. } = moved(p, q, patch.rows().flatten(), origin);
+            let heavy = if r.degree == 1 { ws } else { ws.mul(&ws) };
+            let sign = if low_end > 0.0 { 1.0 } else { -1.0 };
+            // (the weights are positive, so their products round relatively)
+            let grown = Ivl::from(1.0 + gamma(4 * r.degree * (p + 1) * (q + 1) + 16));
+            let size = r
+                .coefficients
+                .iter()
+                .zip(&heavy.c)
+                .map(|(c, w)| ((Ivl::from(sign * c) - Ivl::from(r.tol)) / Ivl::from(*w)).lo)
+                .fold(f64::INFINITY, |m, x| if x > 0.0 { m.min(x) } else { 0.0 });
+            let clear = if size > 0.0 && size.is_finite() {
+                let size = Ivl::from(size) / grown;
+                match *a {
+                    Implicit::Plane { normal, .. } => {
+                        size / Ivl::from(normal.length() * (1.0 + 4.0 * f64::EPSILON))
+                    }
+                    Implicit::Cone {
+                        origin,
+                        axis,
+                        radius,
+                        tan_angle,
+                    } => {
+                        let Some((r_lo, r_hi, _)) = radius_at_height_ends(
+                            patch.rows().flatten(),
+                            origin,
+                            axis,
+                            radius,
+                            tan_angle,
+                            0.0,
+                        ) else {
+                            return Ok(None);
+                        };
+                        let most = Ivl::from(r_lo.hi.max(r_hi.hi));
+                        let root = (most * most + size).sqrt();
+                        let lean = Ivl::from(1.0) + Ivl::from(tan_angle) * Ivl::from(tan_angle);
+                        size / ((root + most) * lean.sqrt())
+                    }
+                    Implicit::Sphere { .. } | Implicit::Torus { .. } => return Ok(None),
+                }
+                .lo - slack
+            } else {
+                0.0
+            };
+            // (not a number is no distance)
+            least = least.min(clear.max(0.0));
         }
     }
     let bound = bound * (1.0 + 8.0 * f64::EPSILON);
-    Ok(bound.is_finite().then_some(bound))
+    let least = least * (1.0 - 8.0 * f64::EPSILON);
+    Ok((bound.is_finite() && least.is_finite()).then_some([least, bound]))
 }
 
 /// A complete surface of revolution as the certified line pass's side test reads it
@@ -7686,6 +7771,57 @@ mod tests {
                 None
             );
         }
+    }
+
+    /// [`off_surface_range`] encloses the distances of a flat patch from a plane and from a round
+    /// wall. The patch at x = 2 leans in y from 0.2 to 0.5 off its plane, and from one that crosses it
+    /// the least is 0. From the wall of radius 1 about z, the patch x = 2, y 0 to 1 is 1 away at y = 0
+    /// (`F = 3`, `3 / (2 + 1)`, so the least is that to rounding) and `√5 − 1` at y = 1; the patch
+    /// x = 0.9, y 0 to 0.1 inside it is 0.1 away at y = 0 (`0.19 / (1 + 0.9)`, so the largest is
+    /// that) and `1 − √0.82` at y = 0.1. The largest is never below the true one, nor the least above.
+    #[test]
+    fn the_least_and_the_largest_distance_enclose_a_patch_s_own() {
+        let patch = |[a, b]: [Point3; 2]| {
+            BSplineSurface::create_canonical(&CanonicalSurfaceData {
+                u_degree: 1,
+                v_degree: 1,
+                control_points: &[a, b, a + Vec3::Z, b + Vec3::Z],
+                form: BSplineSurfaceForm::Unspecified,
+                u_multiplicities: &[2, 2],
+                v_multiplicities: &[2, 2],
+                u_knots: &[0.0, 1.0],
+                v_knots: &[0.0, 1.0],
+                knot_type: KnotType::Unspecified,
+                weights: Some(&[1.0; 4]),
+                uv_domain: None,
+            })
+            .unwrap()
+        };
+        let range = |ends, of: &Implicit| {
+            let patch = patch(ends);
+            let [least, most] = off_surface_range(&patch, of, &patch).unwrap().unwrap();
+            assert_eq!(off_surface_bound(&patch, of, &patch).unwrap(), Some(most));
+            [least, most]
+        };
+        let near = |got: f64, want: f64| (got - want).abs() < 1e-11;
+        let plane = Implicit::Plane {
+            origin: Vec3::new(2.0, 0.0, 0.0),
+            normal: Vec3::X,
+        };
+        let leaning = |x: [f64; 2]| [Point3::new(x[0], 0.0, 0.0), Point3::new(x[1], 1.0, 0.0)];
+        for side in [1.0, -1.0] {
+            let [least, most] = range(leaning([0.2, 0.5].map(|d| 2.0 + side * d)), &plane);
+            assert!(least <= 0.2 && near(least, 0.2), "{least:e}");
+            assert!(most >= 0.5 && near(most, 0.5), "{most:e}");
+        }
+        assert_eq!(range(leaning([1.8, 2.5]), &plane)[0], 0.0);
+        let [least, most] = range(leaning([2.0, 2.0]), &cone(1.0, 0.0));
+        assert!(least <= 1.0 && near(least, 1.0), "{least:e}");
+        assert!(most >= 5.0_f64.sqrt() - 1.0, "{most:e}");
+        let inside = [Point3::new(0.9, 0.0, 0.0), Point3::new(0.9, 0.1, 0.0)];
+        let [least, most] = range(inside, &cone(1.0, 0.0));
+        assert!(least > 0.0 && least <= 1.0 - 0.82_f64.sqrt(), "{least:e}");
+        assert!(most >= 0.1 && near(most, 0.1), "{most:e}");
     }
 
     /// [`off_surface_bound`] of a cylinder r 50, z 0 to 100, as the kernel stores it (a

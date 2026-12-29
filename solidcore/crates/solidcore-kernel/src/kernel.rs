@@ -4382,6 +4382,10 @@ pub(crate) struct StripProbe {
     pub(crate) dropped: Vec<usize>,
     /// The run being made.
     pub(crate) active: Option<StripProbeRun>,
+    /// A round and a face on its own support are intersected as any pair
+    /// (`topology_intersector/own_support.rs` leaves them alone), so that their curves reach
+    /// the drop.
+    pub(crate) keeps_own_support: bool,
 }
 
 /// One run of [`StripProbe`]: the drop at tolerance `tol`, with `extra` added to the
