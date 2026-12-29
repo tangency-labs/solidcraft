@@ -25,7 +25,6 @@ solidcore = ["solidcraft-kernel/solidcore"]
 mesh-convert = ["solidcraft-feature-mesh-fit/mesh-convert"]
 
 [dependencies]
-solidcraft-feature-cam = { workspace = true }
 solidcraft-feature-cell-grid = { workspace = true }
 solidcraft-feature-fabrication = { workspace = true }
 solidcraft-feature-frames = { workspace = true }
@@ -65,6 +64,8 @@ getrandom = { workspace = true, features = ["js"] }
 # CpuClock: a test that bounds how long work takes counts the thread's CPU time, which a busy
 # machine doesn't stretch.
 solidcraft-testkit = { workspace = true }
+# A kernel that never gives a record, for tests of what a drawing reads of a body.
+solidcraft-kernel-probe = { workspace = true }
 # Counts what reading a saved model back allocates (tests/saved_model_decode.rs).
 dhat = { workspace = true }
 

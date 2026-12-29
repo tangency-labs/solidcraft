@@ -39,14 +39,32 @@ pub(super) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
             }
             fields
         }
-        Kind::Rib { new_body, thickness, depth, fillet, draft, pull, flip, direction, vector, extend, symmetric, .. } => {
+        Kind::Rib {
+            new_body,
+            draft,
+            pull,
+            thickness,
+            depth,
+            fillet,
+            flip,
+            direction,
+            vector,
+            extend,
+            start_mode,
+            start_offset,
+            end_mode,
+            end_offset,
+            symmetric,
+            ..
+        } => {
+            const STOPS: [&str; 4] = ["ui.rib_path_automatic", "ui.rib_path_endpoint", "ui.distance", "ui.rib_path_support"];
             let has_draft = !draft.trim().is_empty();
             let joined = !*new_body;
             let mut options = vec![Field::toggle("flip", "Flip", flip)];
             if *direction < 2 {
                 options.push(Field::toggle("symmetric", "ui.symmetric", symmetric));
             }
-            if *direction == 0 {
+            if *direction == 0 && (*start_mode == 0 || *end_mode == 0) {
                 options.push(Field::toggle("extend", "ui.rib_extend_ends", extend));
             }
             let by_vector = *direction == 3;
@@ -65,6 +83,23 @@ pub(super) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
             fields.extend([
                 Field::positive("thickness", "Thickness", thickness, ""),
                 Field::positive("depth", "Depth", depth, solidcraft_ui_text::tr_label("to the next face")),
+            ]);
+            let has_distance = *start_mode == 2 || *end_mode == 2;
+            for (key, label, mode, offset_key, offset, offset_label, gap_label) in [
+                ("start_mode", "ui.start", start_mode, "start_offset", start_offset, "ui.rib_start_offset", "ui.rib_start_gap"),
+                ("end_mode", "ui.end", end_mode, "end_offset", end_offset, "ui.rib_end_offset", "ui.rib_end_gap"),
+            ] {
+                let index = *mode;
+                fields.push(Field::choice(key, label, mode, &STOPS));
+                if matches!(index, 2 | 3) {
+                    let (label, hint) = if index == 3 { (gap_label, "0") } else { (offset_label, "") };
+                    fields.push(Field::expr(offset_key, label, offset, hint).with_quantity(Quantity::Length));
+                }
+            }
+            if has_distance {
+                fields.push(Field::hint("distance_sign", tr!("ui.rib_distance_sign")));
+            }
+            fields.extend([
                 Field::binary("operation", "Operation", new_body, ["ui.join", "ui.new_body"]),
                 Field::expr("fillet", "ui.rib_root_fillet", fillet, solidcraft_ui_text::tr_label("none"))
                     .with_quantity(Quantity::Length)

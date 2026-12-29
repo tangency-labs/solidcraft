@@ -733,7 +733,10 @@ pub(crate) fn delete_checked_features(app: &mut SolveApp, ids: Vec<u64>, groups:
     let deleting: Vec<&str> = ids.iter().filter_map(|id| app.session.doc.feature(*id)).map(|f| f.name.as_str()).collect();
     let mut with = std::collections::BTreeSet::new();
     let mut fail = std::collections::BTreeSet::new();
+    let mut canvases = std::collections::BTreeSet::new();
     for deps in reports {
+        // (a canvas is no feature: one with a deleted feature's name is still listed)
+        canvases.extend(crate::delete::names(deps, "lost_canvases"));
         for (key, output) in [("deleted_with_it", &mut with), ("would_fail", &mut fail)] {
             output.extend(
                 deps.get(key)
@@ -746,10 +749,16 @@ pub(crate) fn delete_checked_features(app: &mut SolveApp, ids: Vec<u64>, groups:
             );
         }
     }
-    if with.is_empty() && fail.is_empty() {
+    if with.is_empty() && fail.is_empty() && canvases.is_empty() {
         let _ = app.run_heavy("timeline.delete", delete_params(&ids, &groups));
     } else {
-        app.dialog = Some(crate::dialogs::Dialog::confirm_delete_many(ids, groups, with.into_iter().collect(), fail.into_iter().collect()));
+        app.dialog = Some(crate::dialogs::Dialog::confirm_delete_many(
+            ids,
+            groups,
+            with.into_iter().collect(),
+            fail.into_iter().collect(),
+            canvases.into_iter().collect(),
+        ));
     }
 }
 
@@ -2519,7 +2528,7 @@ mod tests {
         // only B's features; Delete there deletes those.
         crate::timeline::clear_history(&mut h.app);
         let asked = h.app.dialog.take().map(|dialog| dialog.kind);
-        let Some(crate::dialogs::Kind::ConfirmDelete { features, groups, with, fail }) = asked else {
+        let Some(crate::dialogs::Kind::ConfirmDelete { features, groups, with, fail, .. }) = asked else {
             panic!("Clear History asks before deleting a feature A's cut works on");
         };
         assert_eq!((features.as_slice(), with.as_slice(), fail.as_slice()), (&[box_b, box_b2][..], &[][..], &["CutBoth".to_string()][..]));

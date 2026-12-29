@@ -51,7 +51,6 @@ pub(crate) const EVALUATION_CRATES: &[&str] = &[
     "doc",
     "format",
     "image-orientation",
-    "feature-cam",
     "feature-cell-grid",
     "feature-drawing",
     "feature-fabrication",
@@ -69,7 +68,7 @@ pub(crate) const EVALUATION_CRATES: &[&str] = &[
 ];
 /// The other files the saved model depends on, relative to the workspace root.
 pub(crate) const EVALUATION_FILES: &[&str] =
-    &["apps/solidcraft-cli/evaluation_source.rs", "crates/io/src/design/native_cache.rs", ".cargo/config.toml"];
+    &["apps/solidcraft-cli/evaluation_source.rs", "crates/io/src/design/native_cache.rs", "crates/io/src/design/repeats.rs", ".cargo/config.toml"];
 /// The committed trees whose every file computes models, hashed as one tree id each: the vendored
 /// kernel, so any change under `solidcore/` invalidates the models the old kernel computed.
 pub(crate) const EVALUATION_TREES: &[&str] = &["solidcore"];
