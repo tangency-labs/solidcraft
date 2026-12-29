@@ -218,7 +218,7 @@ impl Tokens {
                 [Color32::from_rgb(153, 230, 152), Color32::from_rgb(198, 255, 196), Color32::from_rgb(121, 239, 148)],
                 [Color32::from_rgb(137, 202, 255), Color32::from_rgb(188, 226, 255), Color32::from_rgb(102, 186, 255)],
             ],
-            handle_outline: Color32::from_rgb(17, 38, 48),
+            handle_outline: Color32::BLACK,
             handle_patch: [Color32::from_rgb(103, 147, 165), Color32::from_rgb(72, 186, 169), Color32::from_rgb(32, 157, 138)],
             joint_manipulator: Color32::from_rgb(235, 157, 0),
             joint_axis: Color32::from_rgb(0, 95, 110),
