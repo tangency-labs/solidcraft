@@ -380,6 +380,7 @@ fn pinned() -> BTreeMap<String, BTreeSet<String>> {
                 "continuity/g1-patch-g3-at-a-corner-whose-rounds-clash.json:b13",
                 "continuity/g2-patch-g2-on-a-hole-in-one-sheet.json:b11",
                 "continuity/g3-patch-g3-on-a-hole-in-one-sheet.json:b11",
+                "fillets/41389-fillet-inside-a-shelled-curved-wall.json:b2",
                 "fillets/9-fillet-corner-r5-curvature-default-setback.json:b8",
                 "fillets/cov-fillet-g2-pocket-corner.json:b18",
                 "fillets/every-box-corner-three-edges-r3-curvature-setback-3-5.json:b8",
@@ -396,6 +397,21 @@ fn pinned() -> BTreeMap<String, BTreeSet<String>> {
                 "surfaces/cov-patch-g1-fills-a-240-deg-window-in-a-cylinder.json:b13",
                 "surfaces/cov-patch-g1-fills-a-saddle-window-in-a-torus.json:b13",
                 "surfaces/cov-patch-open-box-rim-and-stitch-closes-it.json:b3",
+            ],
+        ),
+        // a cylinder that solidcore wrote as a cone of no angle, before #13815: it comes back as
+        // the cylinder it is, on the cone's frame (these four faces are the only such cones here)
+        (
+            set(&[
+                ".faces[*].surface.half_angle",
+                ".faces[*].surface.kind: cone -> cylinder",
+                ".faces[*].surface.radius",
+                ".faces[*].surface.radius_at_origin",
+            ]),
+            &[
+                "fillets/11991-chamfer-cylinder-edge-ending-on-a-round-tangent-line.json:b1",
+                "fillets/11991-round-cylinder-edge-ending-on-a-round-tangent-line.json:b1",
+                "fillets/3650-round-plate-edge-past-a-foot-round-onto-a-curved-rib-r2.json:b1",
             ],
         ),
         // a plane through three points: the kernel's plane holds no record of which kind it

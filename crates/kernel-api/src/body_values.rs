@@ -40,6 +40,10 @@ pub struct BodyDistance {
     /// exact geometry gave no answer; or on the faces, by a search that ended while the gap was
     /// still closing).
     pub exact: bool,
+    /// How much less the distance between two edges could still be, where the kernel's search
+    /// stopped before it proved it the least one (#42337): infinite where nothing is known. 0 where
+    /// it is proved, and for everything but two edges, where no search says so.
+    pub unproved: f64,
 }
 
 /// A bounded minimum distance between two solid bodies in their placements.

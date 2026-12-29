@@ -1967,6 +1967,41 @@ fn a_view_waiting_for_its_first_lines_says_projecting() {
     assert_eq!(h.app.session.evaluation_count(), evaluations, "placing and drawing the views evaluates the model no further");
 }
 
+/// #41094: a deferred drawing with no lines (as after opening its file) works on none, so its views
+/// say Needs update where they stand, not Projecting…, until the drawing is updated.
+#[test]
+fn a_deferred_drawing_without_lines_says_it_needs_an_update() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.run("solid.box", json!({"length": 100, "width": 80, "height": 20, "body_name": "Plate"})).unwrap();
+    crate::drawing_workspace::enter(&mut h.app, true).unwrap();
+    h.app.run("drawing.create", json!({"standard_views": true})).unwrap();
+    h.app.run("drawing.set", json!({"updates": "deferred"})).unwrap();
+    settle(&mut h);
+    let texts = |h: &mut Harness| {
+        h.frame();
+        let mut texts = Vec::new();
+        for shape in &h.shapes {
+            if let egui::Shape::Text(text) = &shape.shape {
+                texts.push(text.galley.text().to_owned());
+            }
+        }
+        texts
+    };
+    let said = |texts: &[String], word: &str| texts.iter().filter(|t| t.contains(word)).count();
+    let shown = page(&mut h);
+    assert_eq!((shown["waiting_views"].as_array().map(Vec::len), &shown["waiting_for_update"]), (Some(4), &json!(true)), "{shown}");
+    let words = texts(&mut h);
+    assert_eq!((said(&words, "Needs update"), said(&words, "Projecting")), (4, 0), "{words:?}");
+
+    h.app.run("drawing.update", json!({})).unwrap();
+    settle(&mut h);
+    let shown = page(&mut h);
+    assert_eq!((&shown["waiting_views"], &shown["waiting_for_update"]), (&json!([]), &json!(false)), "{shown}");
+    let words = texts(&mut h);
+    assert_eq!((said(&words, "Needs update"), said(&words, "Projecting")), (0, 0), "{words:?}");
+}
+
 #[test]
 fn dimension_tool_places_text_below_the_paper() {
     let (mut h, front) = plate_sheet();
@@ -2965,21 +3000,26 @@ fn dimension_tool_dimensions_a_cylinders_diameter_from_its_two_outlines() {
     assert_eq!(read["text"], "⌀12.00", "{read}");
 }
 
-/// An outline line and an edge measure nothing the drawing has a dimension for: the second pick is
-/// refused with a reason, the first kept, and no place on the sheet is asked for (#20181). The rod's
-/// outline, then its left end.
+/// A cylinder's outline line and an edge measure as two edges do: the rod's outline, then its left
+/// end, square to it, are both taken and the next click places the 90° between them. A cone's
+/// outline with an edge is still refused with a reason
+/// ([`dimension_tool_takes_a_sphere_outline_after_an_edge_but_refuses_a_cone_and_part_of_one`]).
 #[test]
-fn dimension_tool_refuses_an_outline_and_an_edge_saying_why() {
-    use crate::drawing_workspace::{dimension::picked_shapes, edge_pick::Shape};
+fn dimension_tool_measures_the_angle_between_an_outline_and_an_edge() {
+    use crate::drawing_workspace::{
+        dimension::{picked_shapes, refusal},
+        edge_pick::Shape,
+    };
     let mut h = rod_dimensioning();
-    let before = h.app.session.drawing("drawing.inspect").unwrap().dimensions.len();
+    let before: Vec<u64> = h.app.session.drawing("drawing.inspect").unwrap().dimensions.iter().map(|d| d.id).collect();
     click_paper(&mut h, 140.0, 183.0);
     click_paper(&mut h, 115.0, 180.0);
-    assert!(matches!(picked_shapes(&h.app)[..], [Shape::Straight(_)]), "only the outline stays picked: {:?}", picked_shapes(&h.app));
-    let status = h.app.status.as_ref().map(|(text, _, _)| text.clone()).unwrap_or_default();
-    assert_eq!(status, tr!("ui.drawing_dimension_tool.measures_nothing"));
-    click_paper(&mut h, 100.0, 180.0);
-    assert_eq!(h.app.session.drawing("drawing.inspect").unwrap().dimensions.len(), before + 1, "the outline alone still places its ⌀");
+    assert!(matches!(picked_shapes(&h.app)[..], [Shape::Straight(_), Shape::Straight(_)]), "{:?}", picked_shapes(&h.app));
+    click_paper(&mut h, 130.0, 200.0);
+    assert_eq!(refusal(&h.app), None);
+    let read = added_dimension(&mut h, &before);
+    assert!(read["record"]["kind"]["angle"].is_object(), "{read}");
+    assert!((read["value"].as_f64().unwrap() - 90.0).abs() < 1e-9, "{read}");
 }
 
 /// A Ø between a cylinder's outline lines goes past one of its ends: with both picked and the
@@ -4944,9 +4984,18 @@ fn the_frame_tool_offers_runout_on_a_diameter_dimension() {
     assert_eq!(frames, [(Controls::Dimension(dimension), Characteristic::CircularRunout)]);
 }
 
+/// Adds a fillet symbol to the plate's front view, its arrow on the front top edge.
+fn add_weld_symbol(h: &mut Harness, view: &str, at: [f64; 2]) -> u64 {
+    let side = json!({"kind": "fillet", "size": {"kind": "leg", "mm": 5}, "length_mm": null, "intermittent": null, "contour": null});
+    let weld = json!({"arrow_side": side, "other_side": null, "all_round": false, "field": false, "tail": null});
+    let params = json!({"view": view, "controls": {"edge": [50, 0, 20]}, "at": at, "weld": weld});
+    let added = h.app.run("drawing.manual_weld.add", params).unwrap();
+    solidcraft_engine::doc::ids::decode(added["weld"].as_str().unwrap()).unwrap()
+}
+
 /// Everything placed on a sheet drags by itself as a note does, by the drag a sketch dimension's
-/// text drags by: a GD&T feature control frame and datum feature (their leaders still end on the
-/// edge they control), a revision table (its anchor kept), a revision tag and a view's label. Each
+/// text drags by: a GD&T feature control frame, a datum feature and a weld symbol (their leaders
+/// still end on the edge they control), a revision table (its anchor kept), a revision tag and a view's label. Each
 /// lights up under the pointer, follows it in one undo step, and the undo puts it back.
 #[test]
 fn every_placed_annotation_drags_like_a_note() {
@@ -4957,6 +5006,7 @@ fn every_placed_annotation_drags_like_a_note() {
     let datum = decode(&datum, "datum");
     let frame = json!({"view": front, "controls": {"edge": [50, 0, 20]}, "at": [40, 40], "characteristic": "flatness", "tolerance_mm": 0.05});
     let frame = decode(&h.app.run("drawing.gdt.frame.add", frame).unwrap(), "frame");
+    let weld = add_weld_symbol(&mut h, &front, [-60.0, 40.0]);
     let sheet = solidcraft_engine::doc::ids::encode(h.app.session.drawing("drawing.inspect").unwrap().sheets[0].id);
     let table = decode(&h.app.run("drawing.table.add", json!({"sheet": sheet, "kind": "revision"})).unwrap(), "table");
     let row = h.app.run("drawing.revision.add", json!({"set": {}})).unwrap()["row"].clone();
@@ -4969,6 +5019,7 @@ fn every_placed_annotation_drags_like_a_note() {
     type Place2 = fn(&Drawing, u64) -> [f64; 2];
     let datum_at: Place2 = |d, id| d.datum_feature(id).unwrap().at;
     let frame_at: Place2 = |d, id| d.feature_frame(id).unwrap().at;
+    let weld_at: Place2 = |d, id| d.weld_annotation(id).unwrap().at;
     let tag_at: Place2 = |d, id| d.revisions.tags().iter().find(|tag| tag.id == id).unwrap().at;
     let table_at: Place2 = |d, id| match d.tables.by_id(id).unwrap().place {
         Place::Anchor { offset_mm, .. } => offset_mm,
@@ -4979,6 +5030,7 @@ fn every_placed_annotation_drags_like_a_note() {
     for (object, kind, at) in [
         (frame, ObjectKind::FeatureFrame, frame_at),
         (datum, ObjectKind::DatumFeature, datum_at),
+        (weld, ObjectKind::WeldAnnotation, weld_at),
         (table, ObjectKind::RevisionTable, table_at),
         (tag, ObjectKind::RevisionTag, tag_at),
     ] {
@@ -5635,12 +5687,13 @@ fn esc_during_a_dimension_drag_puts_its_ink_back_without_tessellating() {
 /// before (#30731). Moving a view also moves the views lined up with it and what sits on it, and a
 /// view lined up with its parent keeps to its free axis. On the last frame of the drag, each thing
 /// the preview shows goes as far as the release then moves it: the front view with a note (the right
-/// view follows it up and down, the front view's dimension goes with it), and the right view with a
-/// note (along its free axis only, the front view and its dimension staying).
+/// view follows it up and down, the front view's dimension and weld symbol go with it), and the right view with a
+/// note (along its free axis only, the front view and what sits on it staying).
 #[test]
 fn a_drag_of_a_view_and_a_note_shows_each_thing_where_the_move_puts_it() {
     use solidcraft_engine::doc::drawing::Drawing;
     let (mut h, front) = plate_sheet();
+    let weld = add_weld_symbol(&mut h, &front, [-60.0, 40.0]);
     let front = solidcraft_engine::doc::ids::decode(&front).unwrap();
     let decode = |v: &Value| solidcraft_engine::doc::ids::decode(v["note"].as_str().unwrap()).unwrap();
     let note = decode(&h.app.run("drawing.note.add", json!({"anchor": {"sheet": "Sheet 1"}, "at": [300, 230], "content": "DEBURR"})).unwrap());
@@ -5672,7 +5725,9 @@ fn a_drag_of_a_view_and_a_note_shows_each_thing_where_the_move_puts_it() {
         for v in [front, right] {
             assert!(near(shift(v), went(v)), "{what}: view {v} shown going {:?}, moved {:?}", shift(v), went(v));
         }
-        assert!(near(shift(dimension), went(front)), "{what}: the front view's dimension goes with it: {:?}", shift(dimension));
+        for on_front in [dimension, weld] {
+            assert!(near(shift(on_front), went(front)), "{what}: {on_front} goes with the front view: {:?}", shift(on_front));
+        }
         let note_went = Vec2::from(after.notes.by_id(note).unwrap().at) - Vec2::from(before.notes.by_id(note).unwrap().at);
         assert!(near(shift(note), Some(note_went)), "{what}: the note shown going {:?}, moved {note_went:?}", shift(note));
         h.app.run("edit.undo", json!({})).unwrap();
@@ -9395,6 +9450,41 @@ fn textured(shapes: &[egui::epaint::ClippedShape]) -> Vec<(egui::Mesh, Rect)> {
     out
 }
 
+#[test]
+fn a_shaded_view_names_a_missing_part_and_fails_if_it_was_the_only_part() {
+    for mixed in [true, false] {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.call("ui.resize", json!({"width": 1400, "height": 900}));
+        h.app.run("solid.box", json!({"length": 100, "width": 80, "height": 20, "body_name": "Plate"})).unwrap();
+        h.app.run("drawing.create", json!({})).unwrap();
+        let params = json!({"sheet": "Sheet 1", "scale": "1:2", "position_mm": [140, 180], "visual_style": "shaded"});
+        let front = h.app.run("drawing.view.base", params).unwrap()["view"].as_str().unwrap().to_owned();
+        let before = h.app.session.model.state();
+        let good = before.bodies[0].clone();
+        let bad = crate::test_support::untessellatable_body("Broken", &good);
+        let bodies = if mixed { vec![bad, good] } else { vec![bad] };
+        h.app.session.model.results.last_mut().unwrap().state = std::sync::Arc::new(before.with_bodies(bodies));
+        crate::drawing_workspace::enter(&mut h.app, true).unwrap();
+        settle(&mut h);
+        let page = inspect_now(&h);
+        let state = &page["views"][0];
+        assert_eq!(state["view"], front);
+        assert_eq!(state["status"], if mixed { "drawn" } else { "failed" }, "{state}");
+        let words = state["words"][0].as_str().unwrap();
+        assert!(words.starts_with(if mixed { "Left out" } else { "Can't draw this view" }), "{words}");
+        assert!(words.contains("Broken") && words.contains("missing boss boundary"), "{words}");
+        assert!(crate::scenario::rect_of(&format!("sheet:view:{front}:state")).is_some());
+        let sheet = active_sheet(&h.app).unwrap();
+        let view = drawing_scene::extract(&mut h.app.session, sheet).unwrap();
+        if mixed {
+            assert!(view.pictures.iter().any(|p| !p.stale && p.why.is_none() && p.rows.is_some()));
+        } else {
+            assert!(matches!(&view.views[0].status, Status::Failed(why) if why.contains("Tessellation failed")));
+        }
+    }
+}
+
 /// A shaded view's picture is painted on the sheet page, over the picture's place on the sheet, once
 /// it is drawn: not only its dashed frame (#18413).
 #[test]
@@ -9788,11 +9878,24 @@ fn a_views_state_is_in_words() {
 
     // A view with nothing to draw, or one that can't be drawn, says why, out of date or not.
     use solidcraft_engine::drawing_view::Unmeasured;
-    let nothing = words(&Status::Placeholder(Unmeasured::NothingChosen), false);
+    let nothing = words(&Status::Placeholder(Unmeasured::NothingChosen), None, false);
     assert_eq!(nothing, [format!("Nothing to draw: {}", Unmeasured::NothingChosen)]);
-    let failed = words(&Status::Failed("too many lines".into()), true);
+    let failed = words(&Status::Failed("too many lines".into()), None, true);
     assert_eq!(failed, ["Can't draw this view: too many lines", "Needs update"]);
-    assert!(words(&Status::Drawn, false).is_empty());
+    assert!(words(&Status::Drawn, None, false).is_empty());
+}
+
+#[test]
+fn perforation_omissions_are_localised_on_the_sheet() {
+    use drawing_scene::ViewOmission;
+
+    crate::i18n::install();
+    let _language = solidcraft_ui_text::scope("de");
+    let limit = ViewOmission::PerforationLimit(10000);
+    let warning = words(&Status::Drawn, Some(&limit), false);
+    assert!(warning[0].contains("10000") && warning[0].contains("Blatt") && warning[0].contains("DXF"), "{warning:?}");
+    let invalid = ViewOmission::Perforations("its perforation holes are left out: invalid path".into());
+    assert!(words(&Status::Drawn, Some(&invalid), false)[0].contains("ungültig"));
 }
 
 /// Without a drawing open the page shows the first-sheet start (#18159), and the control channel's
@@ -12040,6 +12143,40 @@ fn center_mark_tool_marks_a_hole_seen_beyond_a_sections_cut() {
     assert_eq!(marks.len(), 1, "one mark: {:?}", status(&h));
     let holes = [1.0, -1.0].map(|y| bush_round_edge(&h, part, [on_circle, y * on_circle, 8.0], 4.5));
     assert!(holes.contains(&marks[0].edge), "it marks the hole's rim: {:?}", marks[0].edge);
+}
+
+/// On a section of the cut face alone, turned into the front view or beside it, Center Mark marks the bolt
+/// hole whose circle is clicked. The cut runs halfway up the flange, so the circle is the hole's wall and
+/// neither of its rims: the mark names a rim of that hole, and is drawn about the circle clicked.
+#[test]
+fn center_mark_tool_marks_a_hole_in_a_cut_face_shown_alone() {
+    use solidcraft_engine::{doc::ids, drawing_scene, geom::Vec2Geom};
+    let on_circle = 22.5 * std::f64::consts::FRAC_1_SQRT_2;
+    // The line z = 4 of the front view is at y = 64 on paper.
+    for (only, centre) in [("revolved", Vec2::new(100.0, 64.0)), ("removed", Vec2::new(190.0, 150.0))] {
+        let (mut h, part) = sectioned_bush_sheet();
+        let d = h.app.session.drawing("drawing.inspect").unwrap();
+        let front = d.views.iter().find(|v| d.view_centre(v.id).unwrap() == Vec2::new(100.0, 80.0)).map(|v| ids::encode(v.id));
+        let mut p = json!({"parent": front, "line": {"kind": "full", "points": [[-40, 4], [40, 4]], "arrows": "right"}, "cut_only": only});
+        if only == "removed" {
+            p["place"] = json!({"at": [centre.x, centre.y]});
+        }
+        let view = h.app.run("drawing.view.section", p).unwrap()["view"].clone();
+        settle(&mut h);
+        assert!(crate::drawing_workspace::start(&mut h.app, "drawing.centre_mark"));
+        h.frames(4);
+        let hole = centre + Vec2::new(on_circle, on_circle);
+        click_paper(&mut h, (hole.x + 4.5) as f32, hole.y as f32);
+        let d = h.app.session.drawing("drawing.inspect").unwrap().clone();
+        assert_eq!(d.centre_marks.len(), 1, "{only}: one mark: {:?}", status(&h));
+        let mark = &d.centre_marks[0];
+        assert_eq!(json!(ids::encode(mark.view)), view, "{only}: on the section");
+        let rims = [1.0, -1.0].map(|y| [0.0, 8.0].map(|z| bush_round_edge(&h, part, [on_circle, y * on_circle, z], 4.5)));
+        assert!(rims.concat().contains(&mark.edge), "{only}: it names the hole's rim: {:?}", mark.edge);
+        let objects = drawing_scene::build(&h.app.session, &d, d.sheets[0].id).unwrap().objects;
+        let drawn = objects.iter().find(|o| o.kind == ObjectKind::CentreMark && o.object == mark.id).unwrap().bounds_mm;
+        assert!(drawn.center().dist(hole) < 1e-6, "{only}: about {hole:?}: {drawn:?}");
+    }
 }
 
 /// On a section through the axis, the Balloon tool passes over a bore wall (the bore's outline, not
