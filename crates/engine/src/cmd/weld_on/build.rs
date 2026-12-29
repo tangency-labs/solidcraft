@@ -1190,7 +1190,7 @@ mod tests {
         is(&boss, 94649.4215, [0.0, 50.0], true);
         let end = of("stud_weld_end", "M8", None);
         assert_eq!((end.foot, end.thread_from_to), (8.0, [100.0, 140.0]));
-        is(&end, 2237.890_625 * PI, [0.0, 140.0], true);
+        is(&end, 2_237.890_625 * PI, [0.0, 140.0], true);
     }
 
     /// Flat bar 15 x 3 x 50 less its slot of 5 x 10 and the mouth from there to its side, 5 x 4: 45 x 50 - 3 x 70 = 2040. Barrel nut M8: 11.1²

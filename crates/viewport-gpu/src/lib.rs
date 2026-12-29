@@ -17,6 +17,7 @@
 // Display only: drawing, colour and interaction maths that never reaches a design, so the
 // platform's libm is fine here (the workspace bans it elsewhere, #13866).
 #![allow(clippy::disallowed_methods)]
+use cad_geom::affine::{apply_point, homogeneous_about, near_point};
 /// The plan a viewport evaluates, as its kernel hands it (re-exported for hosts that pass plans).
 pub use cad_mesh::DisplayPlan;
 #[cfg(not(target_arch = "wasm32"))]
@@ -722,33 +723,6 @@ fn push_curve(data: &mut Vec<f32>, c: &PlanCurve<'_>) -> Result<(u32, u32)> {
     Ok((knots, ctrl))
 }
 
-/// How many times its own size a surface may lie from the origin before it is packed about a point of its own.
-const FAR: f64 = 16.0;
-
-/// The point to give the control points `ctrl` about, exact in f32, where they lie [`FAR`] from the origin for their size. In f32 a tangent
-/// is the difference of numbers as large as the coordinates: 13 m out it is wrong by a micrometre, which near the tip of a small cone is
-/// more than the tangent itself. The point lies outside the surface, so that a pole is never at zero, where the shader's test of one is
-/// relative to its coordinates.
-fn near_point(ctrl: &[[f64; 4]]) -> Option<[f64; 3]> {
-    let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
-    for [x, y, z, w] in ctrl {
-        if !(*w > 0.0) {
-            return None;
-        }
-        for ((lo, hi), c) in lo.iter_mut().zip(&mut hi).zip([x, y, z]) {
-            (*lo, *hi) = (lo.min(c / w), hi.max(c / w));
-        }
-    }
-    let size = lo.iter().zip(&hi).map(|(lo, hi)| hi - lo).fold(0.0, f64::max);
-    let far = lo.iter().chain(&hi).map(|c| c.abs()).fold(0.0, f64::max);
-    (size > 0.0 && far.is_finite() && far > FAR * size).then(|| lo.map(|c| f64::from((c - size) as f32)))
-}
-
-/// The homogeneous control points `ctrl` about the point `o`.
-fn about(ctrl: &[[f64; 4]], [ox, oy, oz]: [f64; 3]) -> Vec<[f64; 4]> {
-    ctrl.iter().map(|[x, y, z, w]| [x - ox * w, y - oy * w, z - oz * w, *w]).collect()
-}
-
 /// Several plans as one: their surfaces one after another, each face's surface index offset by
 /// the surfaces of the plans before it.
 fn pack(plans: &[&dyn DisplayPlan]) -> Result<PackedPlans> {
@@ -778,7 +752,7 @@ fn pack(plans: &[&dyn DisplayPlan]) -> Result<PackedPlans> {
                 head[7] = word(data.len())?;
                 match near_point(ctrl) {
                     Some(o) => {
-                        data.extend(about(ctrl, o).iter().flat_map(|h| h.map(|x| x as f32)));
+                        data.extend(homogeneous_about(ctrl, o).iter().flat_map(|h| h.map(|x| x as f32)));
                         head[8] = word(data.len())?;
                         data.extend(o.map(|x| x as f32));
                     }
@@ -790,10 +764,14 @@ fn pack(plans: &[&dyn DisplayPlan]) -> Result<PackedPlans> {
                 head[1] = word(profile.degree)?;
                 head[3] = word(profile.ctrl.len())?;
                 // (one drawn far from the origin turns about its own axis point, put back by the transform)
-                let own = near_point(profile.ctrl).map(|_| about(profile.ctrl, [origin.x, origin.y, origin.z]));
-                let (origin, transform) = match own {
-                    Some(_) => (Vec3::ZERO, transform.map(|[a, b, c, t]| [a, b, c, a * origin.x + b * origin.y + c * origin.z + t])),
-                    None => (origin, transform),
+                let own = near_point(profile.ctrl).map(|_| homogeneous_about(profile.ctrl, origin.into()));
+                let (origin, transform) = if own.is_some() {
+                    let [a, b, c] = transform;
+                    let map = [[a[0], b[0], c[0], 0.0], [a[1], b[1], c[1], 0.0], [a[2], b[2], c[2], 0.0], [a[3], b[3], c[3], 1.0]];
+                    let at = apply_point(&map, origin.into());
+                    (Vec3::ZERO, [[a[0], a[1], a[2], at[0]], [b[0], b[1], b[2], at[1]], [c[0], c[1], c[2], at[2]]])
+                } else {
+                    (origin, transform)
                 };
                 let profile = PlanCurve { degree: profile.degree, knots: profile.knots, ctrl: own.as_deref().unwrap_or(profile.ctrl) };
                 let (k, c) = push_curve(&mut data, &profile)?;

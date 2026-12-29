@@ -7708,6 +7708,7 @@ dependencies = [
 name = "solidcraft-viewport-gpu"
 version = "0.68.0"
 dependencies = [
+ "cad-geom",
  "cad-mesh",
  "cad-values",
  "log",

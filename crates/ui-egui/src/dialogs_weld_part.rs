@@ -1429,11 +1429,11 @@ mod tests {
     }
 
     /// Turns the row `id` to `to`; the rows the panel shows.
-    fn turn(app: &mut SolveApp, k: &mut WeldPart, inputs: &mut Vec<SelInput>, id: &str, to: &str) -> Vec<String> {
+    fn turn(app: &mut SolveApp, k: &mut WeldPart, inputs: &[SelInput], id: &str, to: &str) -> Vec<String> {
         turned(app, k, inputs, id, to)
     }
 
-    fn turned(app: &SolveApp, k: &mut WeldPart, inputs: &mut Vec<SelInput>, id: &str, to: &str) -> Vec<String> {
+    fn turned(app: &SolveApp, k: &mut WeldPart, inputs: &[SelInput], id: &str, to: &str) -> Vec<String> {
         let mut hand = Hand { turn: Some((id, to)), seen: Vec::new() };
         rows(app, &mut hand, k, inputs);
         assert!(hand.turn.is_none(), "no row {id}: {:?}", hand.seen);
@@ -1450,15 +1450,15 @@ mod tests {
 
     /// The panel with the threaded stud taken, by drawn arc.
     fn new_panel(app: &SolveApp) -> (WeldPart, Vec<SelInput>) {
-        let (mut k, mut inputs) = grid(app);
-        turned(app, &mut k, &mut inputs, "weld_part_tiles", "stud_fd");
-        turned(app, &mut k, &mut inputs, "weld_part_welding", WELDINGS[0]);
+        let (mut k, inputs) = grid(app);
+        turned(app, &mut k, &inputs, "weld_part_tiles", "stud_fd");
+        turned(app, &mut k, &inputs, "weld_part_welding", WELDINGS[0]);
         assert!(k.finding.is_none());
         (k, inputs)
     }
 
     /// Change part, and the tile `to` of the group `group`.
-    fn change(app: &mut SolveApp, k: &mut WeldPart, inputs: &mut Vec<SelInput>, group: &str, to: &str) -> Vec<String> {
+    fn change(app: &mut SolveApp, k: &mut WeldPart, inputs: &[SelInput], group: &str, to: &str) -> Vec<String> {
         turn(app, k, inputs, "weld_part_change", "");
         turn(app, k, inputs, "weld_part_group", group);
         turn(app, k, inputs, "weld_part_tiles", to)
@@ -1466,8 +1466,8 @@ mod tests {
 
     /// The tiles there are after `search` was typed, by their kinds.
     fn searched(app: &SolveApp, search: &str) -> Vec<String> {
-        let (mut k, mut inputs) = grid(app);
-        turned(app, &mut k, &mut inputs, "weld_part_search", search);
+        let (mut k, inputs) = grid(app);
+        turned(app, &mut k, &inputs, "weld_part_search", search);
         let f = k.finding.as_ref().unwrap();
         assert!(f.group.is_none(), "a search goes over all groups, and so does the grid it opens with");
         f.parts.iter().filter(|part| part.has(&f.search.to_lowercase())).map(|part| k.lib[part.kind].id.clone()).collect()
@@ -1519,12 +1519,12 @@ mod tests {
         inputs[0].items = vec![click(-20.0)];
         assert!(k.unchosen() && k.finding.as_ref().is_some_and(|f| f.group.is_none()));
         assert_eq!(commands(&app, &k, &inputs).unwrap_err(), tr_by_id("error.weld_part_choose"));
-        turn(&mut app, &mut k, &mut inputs, "weld_part_tiles", "stud_fd");
+        turn(&mut app, &mut k, &inputs, "weld_part_tiles", "stud_fd");
         assert_eq!((k.kind_id(), k.size_name(), k.unchosen()), ("stud_pt", Some("M8"), false));
         assert_eq!(said(&app, &k, &inputs)["kind"], "stud_pt");
-        let (mut k, mut inputs) = grid(&app);
-        turn(&mut app, &mut k, &mut inputs, "weld_part_search", "m16");
-        turn(&mut app, &mut k, &mut inputs, "weld_part_tiles", "stud_fd");
+        let (mut k, inputs) = grid(&app);
+        turn(&mut app, &mut k, &inputs, "weld_part_search", "m16");
+        turn(&mut app, &mut k, &inputs, "weld_part_tiles", "stud_fd");
         assert_eq!((k.kind_id(), k.size_name()), ("stud_fd", Some("M16")));
     }
 
@@ -1537,8 +1537,8 @@ mod tests {
         let p = said(&app, &k, &inputs);
         assert_eq!(p["process"], "784");
         let id = app.session.execute(PLACE, &p).unwrap()["component"].as_u64().unwrap();
-        let Some((Kind::WeldPart(mut k), mut inputs)) = for_component(&app, id) else { panic!("not the panel") };
-        turn(&mut app, &mut k, &mut inputs, "weld_part_welding", WELDINGS[0]);
+        let Some((Kind::WeldPart(mut k), inputs)) = for_component(&app, id) else { panic!("not the panel") };
+        turn(&mut app, &mut k, &inputs, "weld_part_welding", WELDINGS[0]);
         assert_eq!(said(&app, &k, &inputs), json!({"component": id, "process": "783"}));
     }
 
@@ -1546,11 +1546,11 @@ mod tests {
     #[test]
     fn weld_part_panel_opens_with_the_size_searched_for() {
         let mut app = plate("mm");
-        let (mut k, mut inputs) = grid(&app);
-        let seen = turn(&mut app, &mut k, &mut inputs, "weld_part_search", "nothing");
+        let (mut k, inputs) = grid(&app);
+        let seen = turn(&mut app, &mut k, &inputs, "weld_part_search", "nothing");
         assert!(seen.iter().any(|id| id == "weld_part_none") && !seen.iter().any(|id| id == "weld_part_tiles"), "{seen:?}");
-        turn(&mut app, &mut k, &mut inputs, "weld_part_search", "hexagon m6");
-        turn(&mut app, &mut k, &mut inputs, "weld_part_tiles", "nut_hexagon");
+        turn(&mut app, &mut k, &inputs, "weld_part_search", "hexagon m6");
+        turn(&mut app, &mut k, &inputs, "weld_part_tiles", "nut_hexagon");
         assert_eq!((k.kind_id(), k.size_name()), ("nut_hexagon", Some("M6")));
     }
 
@@ -1563,18 +1563,18 @@ mod tests {
         assert!(k.finding.as_ref().is_some_and(|f| !f.chosen), "nothing to go back to yet");
         let (mut k, mut inputs) = new_panel(&app);
         inputs[0].items = vec![click(-20.0)];
-        turn(&mut app, &mut k, &mut inputs, "weld_part_length", "33.5");
-        turn(&mut app, &mut k, &mut inputs, "weld_part_arrange", ARRANGE[ROW]);
+        turn(&mut app, &mut k, &inputs, "weld_part_length", "33.5");
+        turn(&mut app, &mut k, &inputs, "weld_part_arrange", ARRANGE[ROW]);
         let set_up = said(&app, &k, &inputs);
         for (id, to) in [("weld_part_keep", ""), ("weld_part_tiles", "stud_fd")] {
-            let seen = turn(&mut app, &mut k, &mut inputs, "weld_part_change", "");
+            let seen = turn(&mut app, &mut k, &inputs, "weld_part_change", "");
             assert!(!seen.iter().any(|id| id == "weld_part_size" || id == "weld_part_sketch"), "{seen:?}");
             assert_eq!(said(&app, &k, &inputs), set_up, "in the grid");
-            let seen = turn(&mut app, &mut k, &mut inputs, id, to);
+            let seen = turn(&mut app, &mut k, &inputs, id, to);
             assert!(seen.iter().any(|id| id == "weld_part_size") && k.finding.is_none(), "{seen:?}");
             assert_eq!(said(&app, &k, &inputs), set_up, "{id}");
         }
-        change(&mut app, &mut k, &mut inputs, "nut", "nut_hexagon");
+        change(&mut app, &mut k, &inputs, "nut", "nut_hexagon");
         assert_eq!((k.kind_id(), k.arrange), ("nut_hexagon", ROW));
     }
 
@@ -1583,9 +1583,9 @@ mod tests {
     fn weld_part_panel_edits_without_the_grid() {
         let mut app = plate("mm");
         let id = put(&mut app, "M8", -25.0, json!("single"));
-        let Some((Kind::WeldPart(mut k), mut inputs)) = for_component(&app, id) else { panic!("not the panel") };
+        let Some((Kind::WeldPart(mut k), inputs)) = for_component(&app, id) else { panic!("not the panel") };
         assert!(k.finding.is_none() && k.editing == Some(id));
-        let seen = turn(&mut app, &mut k, &mut inputs, "weld_part_size", "M6");
+        let seen = turn(&mut app, &mut k, &inputs, "weld_part_size", "M6");
         assert!(!seen.iter().any(|id| id == "weld_part_tiles" || id == "weld_part_change" || id == "weld_part_welding"), "{seen:?}");
     }
 
@@ -1593,17 +1593,17 @@ mod tests {
     #[test]
     fn weld_part_panel_takes_an_empty_group() {
         let app = plate("mm");
-        let (mut k, mut inputs) = grid(&app);
+        let (mut k, inputs) = grid(&app);
         let mut lib: Vec<PartKind> = k.lib.iter().filter(|kind| kind.group == "nut").cloned().collect();
         lib[0].group = "of tomorrow".into();
         (k.lib, k.kind) = (Arc::new(lib), 1);
         find(&mut k, false);
         let (unknown, known) = (k.lib[0].clone(), k.lib[1].id.clone());
-        turned(&app, &mut k, &mut inputs, "weld_part_search", &unknown.label);
-        turned(&app, &mut k, &mut inputs, "weld_part_tiles", &unknown.id);
+        turned(&app, &mut k, &inputs, "weld_part_search", &unknown.label);
+        turned(&app, &mut k, &inputs, "weld_part_tiles", &unknown.id);
         assert_eq!(k.kind_id(), unknown.id);
         for (id, to) in [("weld_part_change", ""), ("weld_part_group", "nut"), ("weld_part_tiles", known.as_str())] {
-            turned(&app, &mut k, &mut inputs, id, to);
+            turned(&app, &mut k, &inputs, id, to);
         }
         assert_eq!(k.kind_id(), known);
     }
@@ -1615,8 +1615,8 @@ mod tests {
         let mut app = plate("mm");
         let (mut k, mut inputs) = new_panel(&app);
         inputs[0].items = vec![click(-20.0)];
-        turn(&mut app, &mut k, &mut inputs, "weld_part_size", "M6");
-        turn(&mut app, &mut k, &mut inputs, "weld_part_material", "Stainless Steel");
+        turn(&mut app, &mut k, &inputs, "weld_part_size", "M6");
+        turn(&mut app, &mut k, &inputs, "weld_part_material", "Stainless Steel");
         let of = |lib: &[PartKind], id: &str| {
             let kind = lib.iter().find(|kind| kind.id == id).unwrap();
             kind.sizes.iter().find(|row| row.size == "M6").unwrap().lengths.clone()
@@ -1624,14 +1624,14 @@ mod tests {
         let (arc, tip) = (of(&k.lib, "stud_fd"), of(&k.lib, "stud_pt"));
         let both = *arc.iter().rfind(|mm| tip.contains(mm)).unwrap();
         length_to(&app.session.doc, &mut k, both);
-        let seen = turn(&mut app, &mut k, &mut inputs, "weld_part_welding", WELDINGS[2]);
+        let seen = turn(&mut app, &mut k, &inputs, "weld_part_welding", WELDINGS[2]);
         let p = said(&app, &k, &inputs);
         assert_eq!([&p["kind"], &p["size"], &p["material"]], ["stud_pt", "M6", "Stainless Steel"]);
         assert_eq!(p["length"], json!(both));
         let at = |id: &str| seen.iter().position(|row| row == id).unwrap();
         assert!(at("weld_part_arrange") < at("weld_part_welding") && at("weld_part_welding") + 1 == at("weld_part_no_symbol"), "{seen:?}");
-        turn(&mut app, &mut k, &mut inputs, "weld_part_length", "33.5");
-        turn(&mut app, &mut k, &mut inputs, "weld_part_welding", WELDINGS[0]);
+        turn(&mut app, &mut k, &inputs, "weld_part_length", "33.5");
+        turn(&mut app, &mut k, &inputs, "weld_part_welding", WELDINGS[0]);
         assert_eq!((k.kind_id(), said(&app, &k, &inputs)["length"].as_f64()), ("stud_fd", Some(33.5)), "typed");
     }
 
@@ -1649,23 +1649,23 @@ mod tests {
             assert_eq!(stud_id(rows), kind.id);
         }
         assert!(stud_rows(NOT_OFFERED, [0; 3]).is_none());
-        let (mut k, mut inputs) = new_panel(&app);
+        let (mut k, inputs) = new_panel(&app);
         assert_eq!((k.kind_id(), k.size_name()), ("stud_fd", Some("M8")));
-        turn(&mut app, &mut k, &mut inputs, "weld_part_welding", WELDINGS[2]);
+        turn(&mut app, &mut k, &inputs, "weld_part_welding", WELDINGS[2]);
         assert_eq!(k.kind_id(), "stud_pt");
-        change(&mut app, &mut k, &mut inputs, "stud", "stud_ud");
+        change(&mut app, &mut k, &inputs, "stud", "stud_ud");
         assert_eq!(k.kind_id(), "stud_ut", "still by tip ignition");
-        let seen = change(&mut app, &mut k, &mut inputs, "stud", "stud_sd");
+        let seen = change(&mut app, &mut k, &inputs, "stud", "stud_sd");
         assert_eq!(k.kind_id(), "stud_sd");
         assert!(!seen.iter().any(|id| id == "weld_part_welding" || id == "weld_part_thread_form"), "{seen:?}");
-        change(&mut app, &mut k, &mut inputs, "stud", "stud_fir");
+        change(&mut app, &mut k, &inputs, "stud", "stud_fir");
         assert_eq!(k.kind_id(), "stud_fir_tip");
-        turn(&mut app, &mut k, &mut inputs, "weld_part_welding", WELDINGS[1]);
+        turn(&mut app, &mut k, &inputs, "weld_part_welding", WELDINGS[1]);
         assert_eq!(k.kind_id(), "stud_fir");
-        change(&mut app, &mut k, &mut inputs, "stud", "stud_fd");
+        change(&mut app, &mut k, &inputs, "stud", "stud_fd");
         assert_eq!(k.kind_id(), "stud_ps", "short cycle still");
-        turn(&mut app, &mut k, &mut inputs, "weld_part_welding", WELDINGS[0]);
-        turn(&mut app, &mut k, &mut inputs, "weld_part_thread_form", THREADS[2]);
+        turn(&mut app, &mut k, &inputs, "weld_part_welding", WELDINGS[0]);
+        turn(&mut app, &mut k, &inputs, "weld_part_thread_form", THREADS[2]);
         assert_eq!(k.kind_id(), "stud_rd");
     }
 
@@ -1673,7 +1673,7 @@ mod tests {
     #[test]
     fn weld_part_panel_loses_no_kind() {
         let mut app = plate("mm");
-        let (mut k, mut inputs) = new_panel(&app);
+        let (mut k, inputs) = new_panel(&app);
         let mut lib = k.lib.to_vec();
         for (from, id, label) in [("stud_fd", "stud_new", "Stud of tomorrow"), ("nut_square", "nut_a", "Twin"), ("nut_square", "nut_b", "Twin")] {
             let known = lib.iter().find(|kind| kind.id == from).unwrap().clone();
@@ -1681,7 +1681,7 @@ mod tests {
         }
         k.lib = Arc::new(lib);
         for (group, id) in [("stud", "stud_new"), ("stud", "stud_fd"), ("nut", "nut_a"), ("nut", "nut_b")] {
-            change(&mut app, &mut k, &mut inputs, group, id);
+            change(&mut app, &mut k, &inputs, group, id);
             assert_eq!(k.kind_id(), id);
         }
     }
@@ -1692,13 +1692,13 @@ mod tests {
         let mut app = plate("mm");
         let (mut k, mut inputs) = new_panel(&app);
         inputs[0].items = vec![click(-20.0)];
-        let seen = turn(&mut app, &mut k, &mut inputs, "weld_part_length", "33.5");
+        let seen = turn(&mut app, &mut k, &inputs, "weld_part_length", "33.5");
         assert_eq!(seen.iter().filter(|id| id.contains("length")).count(), 1, "{seen:?}");
-        turn(&mut app, &mut k, &mut inputs, "weld_part_material", "S355");
+        turn(&mut app, &mut k, &inputs, "weld_part_material", "S355");
         let p = said(&app, &k, &inputs);
         assert_eq!((&p["length"], &p["material"], &p["material_like"]), (&json!(33.5), &json!("S355"), &json!("Steel")), "{p}");
         let listed = k.lengths()[0];
-        turn(&mut app, &mut k, &mut inputs, "weld_part_length", &listed.to_string());
+        turn(&mut app, &mut k, &inputs, "weld_part_length", &listed.to_string());
         assert_eq!(k.listed_length, 0);
     }
 
@@ -1712,7 +1712,7 @@ mod tests {
         assert!(lib.iter().all(|kind| !metals(&app.session.doc, &lib, kind).iter().any(|name| name == "Oak" || name == "Glass")));
         // (brass is a metal, but no FD comes in it)
         for name in ["Oak", "glass", "Brass"] {
-            turn(&mut app, &mut k, &mut inputs, "weld_part_material", name);
+            turn(&mut app, &mut k, &inputs, "weld_part_material", name);
             let p = said(&app, &k, &inputs);
             assert_eq!((&p["material"], p.get("material_like")), (&json!("Steel"), None), "{name}");
         }
@@ -1723,8 +1723,8 @@ mod tests {
     #[test]
     fn weld_part_panel_remembers_the_metal() {
         let mut app = plate("mm");
-        let (mut k, mut inputs) = new_panel(&app);
-        turn(&mut app, &mut k, &mut inputs, "weld_part_material", "Stainless Steel");
+        let (mut k, inputs) = new_panel(&app);
+        turn(&mut app, &mut k, &inputs, "weld_part_material", "Stainless Steel");
         assert_eq!(new_panel(&app).0.material, "Steel", "no OK yet");
         remember(&mut app, &k);
         let mut again = SolveApp::new(Session::default(), Services::default());
@@ -1749,8 +1749,8 @@ mod tests {
         assert_eq!(app.preferences.weld_part_material, "Stainless Steel");
 
         // a typed one, in another design
-        let (mut k, mut inputs) = new_panel(&app);
-        turn(&mut app, &mut k, &mut inputs, "weld_part_material", "S355");
+        let (mut k, inputs) = new_panel(&app);
+        turn(&mut app, &mut k, &inputs, "weld_part_material", "S355");
         remember(&mut app, &k);
         again.load_prefs(&app.prefs());
         let (k, _) = new_panel(&again);
@@ -1765,7 +1765,7 @@ mod tests {
         let (mut k, mut inputs) = new_panel(&app);
         inputs[0].items = vec![click(-20.0)];
         assert!(said(&app, &k, &inputs).get("symbol").is_none());
-        turn(&mut app, &mut k, &mut inputs, "weld_part_no_symbol", "");
+        turn(&mut app, &mut k, &inputs, "weld_part_no_symbol", "");
         let p = said(&app, &k, &inputs);
         assert_eq!(p["symbol"], false);
         remember(&mut app, &k);
@@ -1779,10 +1779,10 @@ mod tests {
         shown["at"] = json!([[0, 0, 0]]);
         let marked = app.session.execute(PLACE, &shown).unwrap()["component"].as_u64().unwrap();
         for (component, off) in [(bare, true), (marked, false)] {
-            let Some((Kind::WeldPart(mut k), mut inputs)) = for_component(&app, component) else { panic!("not the panel") };
+            let Some((Kind::WeldPart(mut k), inputs)) = for_component(&app, component) else { panic!("not the panel") };
             assert_eq!(k.no_symbol, off);
             assert_eq!(said(&app, &k, &inputs), json!({"component": component}));
-            turn(&mut app, &mut k, &mut inputs, "weld_part_no_symbol", "");
+            turn(&mut app, &mut k, &inputs, "weld_part_no_symbol", "");
             assert_eq!(said(&app, &k, &inputs), json!({"component": component, "symbol": off}));
             remember(&mut app, &k);
             assert!(app.preferences.weld_part_no_symbol);
@@ -1848,10 +1848,10 @@ mod tests {
         let at = places_of(&app, row);
         assert!(open_one(&mut app, row, at[1]));
         let Some(crate::dialogs::Dialog { kind: Kind::WeldPart(k), inputs, .. }) = app.dialog.take() else { panic!("not the panel") };
-        let (mut k, mut inputs) = (*k, inputs);
+        let (mut k, inputs) = (*k, inputs);
         assert_eq!((k.picked.as_slice(), k.lit().len(), k.whole), (&at[1..2], 1, false));
         assert_eq!(said(&app, &k, &inputs), json!({"component": row}), "nothing changed, nothing split");
-        turn(&mut app, &mut k, &mut inputs, "weld_part_length", "33");
+        turn(&mut app, &mut k, &inputs, "weld_part_length", "33");
         let p = said(&app, &k, &inputs);
         assert_eq!((&p["component"], &p["occurrences"], &p["length"]), (&json!(row), &json!([at[1]]), &json!(33.0)), "{p}");
         ok_in_one_step(&mut app, k, inputs, |app| {

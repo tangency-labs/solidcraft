@@ -2549,7 +2549,7 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
         Kind::Generator(k) => enter |= crate::dialogs_generator::rows(app, host, k),
         Kind::Note(k) => enter |= crate::model_notes::rows(app, host, k, &d.inputs),
         Kind::ModelGdt(k) => enter |= crate::model_gdt::rows(app, host, k, &d.inputs),
-        Kind::WeldPart(k) => enter |= crate::dialogs_weld_part::rows(app, host, k, &mut d.inputs),
+        Kind::WeldPart(k) => enter |= crate::dialogs_weld_part::rows(app, host, k, &d.inputs),
         Kind::WeldsEdit(k) => enter |= crate::dialogs_weld_several::rows(host, k),
         Kind::TabSlot(k) => enter |= crate::dialogs_tab_slot::rows(app, host, k, &mut d.inputs),
         Kind::CellGrid(k) => enter |= crate::dialogs_cell_grid::rows(app, host, k, &d.inputs),

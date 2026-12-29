@@ -330,7 +330,7 @@ pub(crate) fn hole(d: &Detail, dia: f64, [from, to]: [f64; 2], blind: bool) -> O
     let r = dia / 2.0;
     let mouth = |mouth: Option<[f64; 2]>| {
         let [wide, angle] = mouth?;
-        let deep = (wide / 2.0 - r) / (angle / 2.0).to_radians().tan();
+        let deep = (wide / 2.0 - r) / cad_geom::det::tan((angle / 2.0).to_radians());
         (deep > SAME && deep < (to - from) / 4.0).then_some([wide / 2.0, deep])
     };
     let (low, high) = (mouth(d.mouths[0]).filter(|_| !blind), mouth(d.mouths[1]));
