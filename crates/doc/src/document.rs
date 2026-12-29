@@ -4257,6 +4257,13 @@ pub enum FeatureKind {
         /// designs saved before, which go by the index until the patch is edited.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         loops_3d: Vec<Loop3d>,
+        /// Closed loops of 3D sketch curves that lay in no plane when they were picked (#34059),
+        /// each the ids of its curves, sorted, which find it however the sketch's loops come to be
+        /// numbered (picked by index, `sketch.inspect`'s `profiles_3d` past the planar ones). Each
+        /// is filled with one fitted face on its curves, after the patches of `profiles_3d`.
+        /// Designs saved before it have none.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        spatial_loops: Vec<Vec<String>>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         body: Option<BodyName>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]

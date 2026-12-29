@@ -1489,9 +1489,11 @@ fn sheet_sels(app: &SolveApp, sketch: u64, profiles: Option<&ProfileSel>, curves
     sels
 }
 
-/// The planar 3D loops of a sketch that the picked curves bound (#16186). A curve of a 3D sketch
-/// that closes a loop in a plane of its own is the boundary of a patch in that plane, so the loop
-/// is what the patch takes, not the one curve picked. Nothing when the picks are no curves.
+/// The closed 3D loops of a sketch that the picked curves bound (#16186), by their indices in
+/// `sketch.inspect`'s list. A curve of a 3D sketch that closes a loop in a plane of its own is the
+/// boundary of a patch in that plane, and one of a loop that lies in no plane that of a fitted
+/// patch (#34059), so the loop is what the patch takes, not the one curve picked. Nothing when the
+/// picks are no curves.
 ///
 /// A curve can bound two loops: the edge of a hole bounds the plate and the plug that fits it. A curve that stands
 /// for a loop the edited patch was made on (`kept`) means that loop alone; any other means every loop it bounds.
@@ -1518,6 +1520,7 @@ fn patch_3d_loops(app: &SolveApp, picks: &[Sel], kept: &[(u64, usize, Vec<String
     if kept.iter().all(|(sketch, ..)| *sketch == sk) && distinct(&mut ids.iter()) == distinct(&mut kept.iter().flat_map(|(_, _, curves)| curves)) {
         return Ok(Some((sk, kept.iter().map(|(_, i, _)| *i).collect())));
     }
+    let listed = ss.closed_3d_loops();
     let mut loops: Vec<usize> = Vec::new();
     for id in &ids {
         let mut own = kept.iter().filter(|(sketch, _, curves)| *sketch == sk && curves.contains(id)).map(|(_, i, _)| *i).peekable();
@@ -1529,8 +1532,8 @@ fn patch_3d_loops(app: &SolveApp, picks: &[Sel], kept: &[(u64, usize, Vec<String
             }
             continue;
         }
-        for (i, p) in ss.profiles_3d.iter().enumerate() {
-            if (p.outer_curves.contains(id) || p.hole_curves.iter().any(|h| h.contains(id))) && !loops.contains(&i) {
+        for (i, l) in listed.iter().enumerate() {
+            if l.bounded_by(id) && !loops.contains(&i) {
                 loops.push(i);
             }
         }
@@ -2731,7 +2734,7 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
             }
             return Some((Kind::Surface(k), ins, extra));
         }
-        FeatureKind::Patch { sketch, profiles, profiles_3d, loops_3d, edges, crown, continuity, points, .. } => {
+        FeatureKind::Patch { sketch, profiles, profiles_3d, loops_3d, spatial_loops, edges, crown, continuity, points, .. } => {
             let mut sels: Vec<Sel> = edges.iter().filter_map(edge).collect();
             let mut loops = Vec::new();
             let mut loop_gone = None;
@@ -2746,6 +2749,18 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
                             loops.push((sk.0, i, p.outer_curves.clone()));
                         } else {
                             loop_gone = Some(sk.0);
+                        }
+                    }
+                    // Then those that lie in no plane, saved by their curves (#34059).
+                    if !spatial_loops.is_empty() {
+                        let listed = ss.closed_3d_loops();
+                        for ids in spatial_loops {
+                            if let Some((i, l)) = listed.made_of(ids).filter(|(_, l)| l.whole()) {
+                                sels.extend(l.curves().iter().map(|id| crate::selection::curve_pick(id, sk.0, s.active_sketch)));
+                                loops.push((sk.0, i, l.curves().to_vec()));
+                            } else {
+                                loop_gone = Some(sk.0);
+                            }
                         }
                     }
                 }

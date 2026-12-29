@@ -134,6 +134,14 @@ of each edge in the feature's `edge_names`, as a blend does, and finds the edge 
 more than a pick reaches is still the edge the path follows (#35212). A name that finds no edge
 leaves the point to find it, and a path saved without names reads its points as it always did.
 
+Features pasted together (`timeline.paste`) keep the names of their face and edge picks where the
+copy has those faces: on a body the pasted features made on their own, every face of it named
+after them alone (`named_on_copied_bodies`, read as they are copied). Each name is pointed at the
+copies (`copied_topology`), so the copy follows its own face through a later change, as its
+original follows its. A pick on a body something left behind made or changed keeps no name: the
+copy finds it by its point, where the paste put it. A cylinder Emboss, which finds its face by name
+alone, keeps its name in any case.
+
 A command that takes a face as a point can be given a name `model.faces` lists instead
 (`face.delete`, `solid.shell`, `solid.draft`, `solid.offset_face`, `solid.transform_face`, `solid.split_face`, the `faces`
 of `solid.replace_face`, the `face` of `sheet.convert`). It is found with the same lookup
