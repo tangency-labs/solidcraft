@@ -327,6 +327,12 @@ fn a_report_is_never_written_over_a_design() {
         assert!(message.contains("which this would replace"), "{args:?}: {message}");
         assert_eq!(std::fs::read(&design).unwrap(), saved, "{args:?} changed the design");
     }
+    for name in ["x.sc", "x.SCPRT", "x.scasm", "x.solidcraft", "x.scdwg", "x.scdwgt"] {
+        let file = dir.0.join(name);
+        let output = cli().args(["icon", "--out"]).arg(&file).output().unwrap();
+        assert!(String::from_utf8_lossy(&output.stderr).contains("which this would replace"), "{name}");
+        assert!(!file.exists(), "{name}");
+    }
 }
 
 /// A picture that cannot be written in full (a full disk) leaves the file that was there whole:

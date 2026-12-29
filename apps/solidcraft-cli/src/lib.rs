@@ -1286,7 +1286,8 @@ fn json_out(args: &[String]) -> Result<Option<&str>, String> {
 /// often the very file the command reads.
 pub(crate) fn not_a_design(option: &str, file: &str) -> Result<(), String> {
     let ext = std::path::Path::new(file).extension().and_then(|e| e.to_str()).unwrap_or_default();
-    if ["sc", "solidcraft", "scdwg", "scdwgt"].iter().any(|design| ext.eq_ignore_ascii_case(design)) {
+    use solidcraft_engine::io::{DRAWING_EXT, TEMPLATE_EXT, is_design_ext};
+    if is_design_ext(ext) || [DRAWING_EXT, TEMPLATE_EXT].iter().any(|drawing| ext.eq_ignore_ascii_case(drawing)) {
         return Err(format!("{option} {file}: a .{ext} file is a SolidCraft design or drawing, which this would replace; give another name"));
     }
     Ok(())
