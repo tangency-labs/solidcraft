@@ -433,7 +433,15 @@ fn a_later_invalid_family_refuses_the_entire_result() {
 fn supported_line_input_does_not_silently_accept_an_unsupported_hole() {
     let p = [family([0.0, 0.0], 0.0, 10.0, &[])];
     let mut r = region(-2.0, -2.0, 2.0, 2.0);
-    r.holes.push(Loop2::circle(Vec2::ZERO, 0.5).reversed());
+    // A non-canonical partial arc hole remains unsupported and must be refused.
+    r.holes.push(Loop2 {
+        segs: vec![Seg2::Arc {
+            center: Vec2::ZERO,
+            radius: 0.5,
+            start: 0.0,
+            sweep: std::f64::consts::PI,
+        }],
+    });
     assert!(clip(&p, &r).is_err());
 }
 

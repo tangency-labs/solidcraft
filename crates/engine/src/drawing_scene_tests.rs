@@ -11661,6 +11661,37 @@ fn a_detail_of_a_section_cuts_a_filled_face_to_its_region() {
     assert!(across > 19.0, "across the whole region: {across}");
 }
 
+/// A section view cutting through a round flange with a central bore and a 6-hole bolt circle
+/// passes multiple circular holes inside a circular outer boundary through `solidcore-ops` and
+/// hatches cleanly without warning.
+#[test]
+fn a_section_through_a_round_flange_with_bore_and_bolt_circle_hatches() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"base": [0, 0, 0], "radius": 50.0, "height": 10.0, "body_name": "Flange"}));
+    run(&mut s, "solid.hole", json!({"position": [0, 0, 10.0], "diameter": 30.0, "name": "Bore"}));
+    run(&mut s, "solid.hole", json!({"position": [35.0, 0.0, 10.0], "diameter": 8.0, "name": "BoltHole"}));
+    run(
+        &mut s,
+        "solid.pattern.circular",
+        json!({"features": ["BoltHole"], "axis": {"dir": [0, 0, 1], "origin": [0, 0, 0]}, "count": 6, "name": "BoltCircle"}),
+    );
+    run(&mut s, "drawing.create", json!({}));
+    let sheet = s.drawing("test").unwrap().sheets[0].id;
+    let front = run(&mut s, "drawing.view.base", json!({"sheet": ids::encode(sheet), "view": "front", "scale": "1:1", "position_mm": [150, 200]}));
+    let line = json!({"kind": "full", "points": [[-60.0, 5.0], [60.0, 5.0]], "arrows": "right"});
+    let made = run(&mut s, "drawing.view.section", json!({"parent": front["view"], "line": line, "place": {"at": [150.0, 100.0]}}));
+    let section = ids::decode(made["view"].as_str().unwrap()).unwrap();
+    let scene = built(&s, sheet);
+    let state = scene.views.iter().find(|v| v.view == section).unwrap();
+    assert_eq!(state.status, Status::Drawn, "{:?}", state.why);
+    assert!(state.why.is_none(), "expected no hatch refusal warning, got {:?}", state.why);
+    assert!(
+        state.hatches.iter().any(|h| h.body == "Flange" && !h.filled && h.strokes > 0),
+        "expected hatched flange section, got {:?}",
+        state.hatches
+    );
+}
+
 /// A detail of a shaded view draws (#25425). It takes the parent's shaded style with its lines;
 /// its picture fills the window's box and carries the window as its own clip, a circle of 10 mm
 /// round (300, 100) or the 10 mm square round (300, 220), so every writer cuts its pixels to the
