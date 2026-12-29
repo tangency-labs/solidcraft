@@ -34,10 +34,11 @@ pub enum MeasurementItemKind {
     Body,
 }
 
-/// An item's `type`. A section's cut face is refused with the reason: `inspect.measure` takes it.
+/// An item's `type`. A section's cut face, and its edges and corners, are refused with the reason:
+/// `inspect.measure` takes them.
 fn kept_kind<'de, D: Deserializer<'de>>(given: D) -> Result<MeasurementItemKind, D::Error> {
     let word = String::deserialize(given)?;
-    if word == "cut_face" {
+    if matches!(word.as_str(), "cut_face" | "cut_edge" | "cut_vertex") {
         return Err(D::Error::custom(crate::cut_face::NOT_KEPT));
     }
     MeasurementItemKind::deserialize(IntoDeserializer::<D::Error>::into_deserializer(word.as_str()))

@@ -582,7 +582,7 @@ pub enum NotKept {
     Construction,
     /// A face or an edge of a mesh body.
     Mesh,
-    /// The cut face of a section, which goes with the section.
+    /// The cut face of a section, or an edge or a corner of one, which go with the section.
     CutFace,
 }
 
@@ -595,7 +595,7 @@ impl Session {
                 let mesh = self.world_state().is_ok_and(|st| st.body(body).is_some_and(|b| b.body.is_mesh()));
                 mesh.then_some(NotKept::Mesh)
             }
-            Sel::CutFace { .. } => Some(NotKept::CutFace),
+            Sel::CutFace { .. } | Sel::CutEdge { .. } | Sel::CutVertex { .. } => Some(NotKept::CutFace),
             Sel::Vertex { .. } | Sel::PointCloudPoint { .. } => Some(NotKept::Point),
             Sel::SketchCurve { .. }
             | Sel::SketchPoint { .. }

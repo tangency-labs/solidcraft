@@ -1552,8 +1552,14 @@ fn a_sections_cut_face_is_measured_and_never_kept() {
     let e = refusal(&mut s, "measurement.add", json!({"value": "area", "items": [face("Plate", [5.0, 20.0, 5.0])]}));
     assert!(e.contains("at that point"), "the place of the cut is no face of the body: {e}");
     assert!(std::sync::Arc::ptr_eq(&doc, &s.doc), "a refused call changes nothing");
-    let sel: crate::Sel = serde_json::from_value(cut).unwrap();
-    assert_eq!((s.measurement_refusal(&sel), s.measurement_item(&sel)), (Some(crate::NotKept::CutFace), Err(crate::NotKept::CutFace)));
+    // An edge and a corner of the cut face go with it.
+    for (kind, point) in [("cut_face", [5.0, 20.0, 5.0]), ("cut_edge", [0.0, 20.0, 5.0]), ("cut_vertex", [0.0, 20.0, 0.0])] {
+        let item = json!({"type": kind, "body": "Plate", "plane": 1, "point": point});
+        let e = refusal(&mut s, "measurement.add", json!({"value": "distance", "items": [face("Stop", [60.3, 20.0, 5.0]), item]}));
+        assert!(e.contains("a cut face goes with the section on show"), "{kind}: {e}");
+        let sel: crate::Sel = serde_json::from_value(item).unwrap();
+        assert_eq!((s.measurement_refusal(&sel), s.measurement_item(&sel)), (Some(crate::NotKept::CutFace), Err(crate::NotKept::CutFace)), "{kind}");
+    }
 }
 
 /// A component inside another one is found by its path (its parent is a component, not a placement).
