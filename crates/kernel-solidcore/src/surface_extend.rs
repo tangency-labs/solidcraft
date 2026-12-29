@@ -3879,15 +3879,17 @@ pub(crate) fn extend_to_meet(a: &Facing, b: &Facing, within: f64) -> Result<Opti
     let (for_a, for_b) = (Builds::default(), Builds::default());
     match extended_to_meet(a, b, within, &mut MeetingTurn::new([&for_a, &for_b]), false) {
         Ok(Asked::Reached(met)) => Ok(Some(met)),
-        Ok(Asked::NotYet { .. } | Asked::Never) | Err(Unmet::Short(_)) => Ok(None),
-        Err(e) => Err(e.into()),
+        Ok(Asked::NotYet { .. } | Asked::Never) => Ok(None),
+        // One that is refused the length they would meet at doesn't meet the other. A stop is no answer.
+        Err(e @ KernelError::Invalid(_)) if !halts(&e) => Ok(None),
+        Err(e) => Err(e),
     }
 }
 
-/// [`extend_to_meet`], however far, asked at the next length of `turn`. Where one can't be continued as
-/// far as it would take, why is the error, for the refusal that says they don't meet.
+/// [`extend_to_meet`], however far, asked at the next length of `turn`. An extension refused on the way is
+/// the error, for the trim to say why the two don't meet.
 pub(crate) fn extend_to_meet_in_turn(a: &Facing, b: &Facing, turn: &mut MeetingTurn) -> Result<Asked<(Body, Body)>> {
-    Ok(extended_to_meet(a, b, f64::INFINITY, turn, true)?)
+    extended_to_meet(a, b, f64::INFINITY, turn, true)
 }
 
 /// A search for the length at which two surfaces meet ([`extend_to_meet`]), one doubling at a time
@@ -3909,8 +3911,7 @@ impl<'b> MeetingTurn<'b> {
 }
 
 /// [`extend_to_meet`]'s search: made at once, or as far as the next length of `turn` (`in_turn`).
-/// [`Unmet::Short`] where they don't meet at any length both can be continued by.
-fn extended_to_meet(a: &Facing, b: &Facing, within: f64, turn: &mut MeetingTurn, in_turn: bool) -> std::result::Result<Asked<(Body, Body)>, Unmet> {
+fn extended_to_meet(a: &Facing, b: &Facing, within: f64, turn: &mut MeetingTurn, in_turn: bool) -> Result<Asked<(Body, Body)>> {
     let picks = |x: &Facing| picked_edges(&crate::native::brep_record(x.body)?, x.body.size(), x.at);
     let (pa, pb) = (picks(a)?, picks(b)?);
     let longest = within.min(a.body.size().max(b.body.size()).max(1e-6) * REACH);
@@ -3958,12 +3959,10 @@ fn extended_to_meet(a: &Facing, b: &Facing, within: f64, turn: &mut MeetingTurn,
     match searched_in_turn(in_turn.then_some(lengths), first, longest, "other surface", attempt) {
         Ok(Reach::Cut(met)) => Ok(Asked::Reached(met)),
         // A stop seen only as a point not found is no answer.
-        Ok(Reach::Missed | Reach::Folded) | Err(Unmet::Yet | Unmet::Short(_)) if stopped() => {
-            Err(KernelError::Stopped("extend: stopped".into()).into())
-        }
+        Ok(Reach::Missed | Reach::Folded) | Err(Unmet::Yet) if stopped() => Err(KernelError::Stopped("extend: stopped".into())),
         Ok(Reach::Missed | Reach::Folded) => Ok(Asked::Never),
         Err(Unmet::Yet) => Ok(Asked::NotYet { passed: false }),
-        Err(e) => Err(e),
+        Err(e) => Err(e.into()),
     }
 }
 
