@@ -2443,7 +2443,7 @@ fn own_face(own: &[std::collections::BTreeSet<String>], at: usize) -> Option<Str
 /// the curves of its profile, and an outline drawn anew names them after new curves. `None` where
 /// no piece holds the face, or several do.
 fn piece_holding(
-    bodies: &[crate::ModelBody],
+    bodies: &crate::BodySlice,
     families: &[Prepared],
     (id, face): &(u64, String),
     origin: &Arc<crate::naming::NamingOrigin>,
@@ -2474,7 +2474,7 @@ fn piece_holding(
 /// of its pieces holds, as `p.keys` lists them ([`faces_of_body`]). Empty where the body is not
 /// known. A cut records the least one only its piece holds ([`own_face`]), as a join does, beside
 /// the face it made on the piece.
-fn cut_own_faces(bodies: &[crate::ModelBody], p: &Prepared, origin: &Arc<crate::naming::NamingOrigin>) -> Vec<std::collections::BTreeSet<String>> {
+fn cut_own_faces(bodies: &crate::BodySlice, p: &Prepared, origin: &Arc<crate::naming::NamingOrigin>) -> Vec<std::collections::BTreeSet<String>> {
     let (Some(had), Some(was)) = (p.had.as_ref(), source_body(bodies, &p.members, &origin.before)) else { return Vec::new() };
     let body = std::collections::BTreeSet::from([was.name.clone()]);
     p.keys.iter().map(|(_, i)| bodies.get(*i).map(|b| faces_of_body(b, had, &body, origin)).unwrap_or_default()).collect()

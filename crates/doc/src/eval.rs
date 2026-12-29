@@ -8190,7 +8190,7 @@ impl ImportDigests {
             return None;
         }
         let mut steps: Vec<_> = self.steps.iter().map(|(&id, (_, digest, occurrence))| (id, *digest, *occurrence)).collect();
-        steps.sort_unstable();
+        steps.sort_unstable_by_key(|(id, ..)| *id); // one step to an id
         let mut records: Vec<_> = self.records.iter().map(|(&id, (_, digest))| (id, *digest)).collect();
         records.sort_unstable();
         let mut heals: Vec<_> = self.heals.iter().map(|(&id, (digest, _))| (id, *digest)).collect();
