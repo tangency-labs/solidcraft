@@ -58,8 +58,8 @@ pub struct Held {
     pub centre: [f64; 3],
     /// How far that centre is inside the outline of the points the part and what it carries stand
     /// on, seen from above ([`footing`]): negative outside. `None` where this distance doesn't
-    /// decide it, because a contact is not level, one pushes from above, or parts carry each
-    /// other.
+    /// decide it, because a contact slopes, one pushes from above, parts carry each other, or
+    /// contacts from the side are what keeps it up.
     pub margin: Option<f64>,
 }
 
@@ -124,7 +124,10 @@ pub fn standing(loads: &[Load], pushes: &[Push]) -> Option<Vec<Held>> {
     // the part held: the part tips, and what it carries goes with it.
     let mut tipped = vec![false; loads.len()];
     for (i, (s, tips)) in stacks.iter().zip(&mut tipped).enumerate() {
-        if smooth.get(i) == Some(&false) && s.margin.is_some_and(|m| m < -UNBALANCED * s.reach) {
+        if smooth.get(i) == Some(&false)
+            && !s.leans
+            && s.margin.is_some_and(|m| m < -UNBALANCED * s.reach)
+        {
             let other = |part: Option<usize>| part.filter(|p| *p != i);
             let above: Vec<Push> = pushes
                 .iter()
@@ -176,7 +179,9 @@ pub fn standing(loads: &[Load], pushes: &[Push]) -> Option<Vec<Held>> {
             standing,
             carries: s.carries,
             centre: s.centre,
-            margin: s.margin,
+            margin: s
+                .margin
+                .filter(|m| *m >= 0.0 || !s.leans || standing == Standing::Falls),
         }
     });
     Some(held.collect())
@@ -189,6 +194,8 @@ struct Stack {
     centre: [f64; 3],
     mass: f64,
     margin: Option<f64>,
+    /// Something touches it from the side.
+    leans: bool,
     /// How far its lowest contacts are from its centre.
     reach: f64,
 }
@@ -218,10 +225,12 @@ fn stack(part: usize, loads: &[Load], pushes: &[Push]) -> Stack {
         .iter()
         .filter(|p| within(p.on) != within(p.by))
         .collect();
-    let level = outside
-        .iter()
-        .all(|p| within(p.on) && length([p.normal[0], p.normal[1], 0.0]) <= LEVEL);
-    let points: Vec<[f64; 2]> = outside.iter().map(|p| [p.at[0], p.at[1]]).collect();
+    // Contacts from the side bear no weight: over its feet it stands without them.
+    let from_the_side = |p: &Push| p.normal[2].abs() <= LEVEL;
+    let leans = outside.iter().any(|p| from_the_side(p));
+    let feet = || outside.iter().filter(|p| !from_the_side(p));
+    let level = feet().all(|p| within(p.on) && length([p.normal[0], p.normal[1], 0.0]) <= LEVEL);
+    let points: Vec<[f64; 2]> = feet().map(|p| [p.at[0], p.at[1]]).collect();
     let margin = (level && !round && !points.is_empty())
         .then(|| footing(&points, [centre[0], centre[1]]))
         .filter(|f| f.nearest.is_some())
@@ -237,6 +246,7 @@ fn stack(part: usize, loads: &[Load], pushes: &[Push]) -> Stack {
         centre,
         mass,
         margin,
+        leans,
         reach,
     }
 }
@@ -676,6 +686,43 @@ mod tests {
         assert_eq!(super::standing(&over, &one).unwrap()[0].margin, None);
         let both: Vec<Push> = side(1.0).chain(side(-1.0)).collect();
         assert_eq!(standing(&block, &both), Some(vec![Stands]));
+    }
+
+    #[test]
+    fn contacts_from_the_side_leave_the_margin_over_the_feet() {
+        let wall = |x: f64, way: f64| {
+            [[-5.0, 5.0], [5.0, 5.0], [5.0, 15.0], [-5.0, 15.0]].map(|[y, z]| Push {
+                at: [x, y, z],
+                normal: [way, 0.0, 0.0],
+                on: Some(0),
+                by: None,
+            })
+        };
+        let feet = |from: f64, to: f64| {
+            [[from, -5.0], [to, -5.0], [to, 5.0], [from, 5.0]].map(|[x, y]| Push {
+                at: [x, y, 0.0],
+                normal: [0.0, 0.0, 1.0],
+                on: Some(0),
+                by: None,
+            })
+        };
+        let part = [load([0.0, 0.0, 10.0], 1.0)];
+        let held = |pushes: Vec<Push>| {
+            let held = super::standing(&part, &pushes).unwrap().remove(0);
+            (held.standing, held.margin)
+        };
+        // Beside a wall it stands on its feet as it does alone.
+        let beside = feet(-4.0, 4.0).into_iter().chain(wall(-5.0, 1.0)).collect();
+        assert_eq!(held(beside), (Stands, Some(4.0)));
+        // 2 mm past its feet it tips, unless the wall behind it keeps it down by friction.
+        let past: Vec<Push> = feet(-5.0, -2.0)
+            .into_iter()
+            .chain(wall(-5.0, 1.0))
+            .collect();
+        assert_eq!(held(past.clone()), (ByFrictionOnly, None));
+        // Between two walls it can't, and its distance from its feet doesn't say why.
+        let between = past.into_iter().chain(wall(5.0, -1.0)).collect();
+        assert_eq!(held(between), (Stands, None));
     }
 
     #[test]

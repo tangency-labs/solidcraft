@@ -148,6 +148,20 @@ fn contacts_are_read_off_the_faces_that_lie_on_each_other() {
     }
 }
 
+/// A part that touches its neighbour's side keeps the margin its own feet give it.
+#[test]
+fn neighbours_side_by_side_have_their_own_margins() {
+    let mut s = crate::session();
+    part(&mut s, "Table", [100.0, 100.0, 5.0], [-50.0, -50.0, -5.0]);
+    part(&mut s, "A", [10.0, 20.0, 10.0], [-10.0, 0.0, 0.0]);
+    part(&mut s, "B", [16.0, 20.0, 10.0], [0.0, 0.0, 0.0]);
+    let r = check(&mut s, json!({"fixed": ["Table"], "steps": [{"action": "install", "parts": ["A", "B"]}]}));
+    assert_eq!(r["status"], "ok", "{r}");
+    for (name, margin) in [("A", 5.0), ("B", 8.0)] {
+        assert!(close(&group(&r["steps"][0], name)["margin_mm"], margin), "{r}");
+    }
+}
+
 /// Letting go before the prop is there leaves the deck on one foot; after it, it stands.
 #[test]
 fn letting_go_too_early_is_told_apart_from_letting_go_on_the_support() {

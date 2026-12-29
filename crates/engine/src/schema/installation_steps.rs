@@ -145,7 +145,7 @@ pub struct GivenContact {
 pub struct InstallationStepsParams {
     /// The steps in order, 1 to 64. A part whose first step is `install` is not there before it;
     /// every other part stands where the design has it from the start. A grounded part no step
-    /// names, and the design's own bodies, are fixtures.
+    /// moves or holds, and the design's own bodies, are fixtures.
     pub steps: Vec<InstallationStep>,
     /// Temporary supports the steps place and take away (at most 16). None is there at the start.
     #[serde(default)]
@@ -227,8 +227,9 @@ pub struct GroupStanding {
     pub state: GroupState,
     /// How far the centre of mass of these parts and what they carry is inside the outline of the
     /// contacts below them, seen from above, mm: negative outside, as `margin_mm` of
-    /// `assembly.stability`. `null` when that distance doesn't decide it (a contact that is not
-    /// level or pushes from above, parts that carry each other, no contact).
+    /// `assembly.stability`. `null` when that distance doesn't decide it (a contact that slopes
+    /// or pushes from above, parts that carry each other, contacts from the side that hold it, no
+    /// contact, or a group that is undecided).
     pub margin_mm: Option<f64>,
     /// The mass of these parts alone, kg; `null` when it is not known.
     pub mass_kg: Option<f64>,

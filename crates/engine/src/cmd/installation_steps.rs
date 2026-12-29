@@ -57,7 +57,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(CMD, "Check Installatio
          supports?: [name], moves?: [[dx,dy,dz]…] (straight moves, world mm: install from where the parts are fetched to their place in the design, remove from there out), \
          keep_hold?: bool (install: held until a release step), grip?: {jaws: [{name?, min, max (a box, world mm) | part (a part of the design), open?: [dx,dy,dz]}] \
          (where they hold the parts at their place in the design), on?: [parts the jaws may touch], approach?: [[dx,dy,dz]…], withdraw?: [[dx,dy,dz]…]}, name?}]; \
-         supports?: [{name, part?}] (temporary supports the steps place and take away); fixed?: [part] (fixtures besides the grounded parts no step names and the design's own bodies); \
+         supports?: [{name, part?}] (temporary supports the steps place and take away); fixed?: [part] (fixtures besides the grounded parts no step moves or holds and the design's own bodies); \
          contacts?: [{part, on?: part|support name (default: the ground), points: [[x,y,z]…]}] (contact points that push straight up, in place of the ones read off the faces); \
          tolerance?: mm (default 0.01); previous?: [basis…] (of an earlier reply) \
          → status: blocked|unsupported|unresolved|ok, first_unsupported, first_blocked, first_unresolved (step index or null, whatever the end state), parts: [{part, path, at_start: \
