@@ -224,9 +224,8 @@ fn is_rim(body: &Body, faces: &[u32], p: [f64; 3]) -> bool {
 /// Whether both `bodies` lie all along the piece `[a, b]` of the corner `c`, each asked `off` out from it
 /// across its own face.
 pub(super) fn held_along(bodies: [&Body; 2], c: &StraightCorner, off: [f64; 2], [a, b]: [f64; 2]) -> bool {
-    let on: Option<Vec<(&Body, Track)>> = (0..2)
-        .map(|i| Some((bodies[i], Track::Straight { root: c.root, along: c.along, way: vunit(c.toes[i])?, off: off[i] })))
-        .collect();
+    let on: Option<Vec<(&Body, Track)>> =
+        (0..2).map(|i| Some((bodies[i], Track::Straight { root: c.root, along: c.along, way: vunit(c.toes[i])?, off: off[i] }))).collect();
     let Some(Ok(on)) = on.map(<[(&Body, Track); 2]>::try_from) else { return false };
     // (a piece nothing crosses is not asked for by `stretches`)
     let middle = |(body, track): &(&Body, Track)| {
@@ -424,13 +423,7 @@ fn lying(body: &Body, line: &Track, pieces: &[[f64; 2]]) -> Option<Vec<bool>> {
 /// fits is for a toe off its face all along (AlexanderMech, 24 Dec). `ends`: how far both parts reach along the
 /// joint. `off`: whether the face's own shape takes the toe off it ([`runs_off`]), asked only where the toe is off it at
 /// one of them. `None` where an edge cannot be read.
-pub(crate) fn rests(
-    body: &Body,
-    [root, along, toe]: [[f64; 3]; 3],
-    ends: [f64; 2],
-    runs: &[[f64; 2]],
-    off: impl FnOnce() -> bool,
-) -> Option<bool> {
+pub(crate) fn rests(body: &Body, [root, along, toe]: [[f64; 3]; 3], ends: [f64; 2], runs: &[[f64; 2]], off: impl FnOnce() -> bool) -> Option<bool> {
     let line = Track::Straight { root, along, way: vunit(toe)?, off: dot(toe, toe).sqrt() };
     let pieces = track::pieces(places(body, &line)?, Some(ends), LEAST);
     let held = track::stretches(&pieces, &lying(body, &line, &pieces)?, false, LEAST);
@@ -798,8 +791,8 @@ pub(super) fn told(
             let mut past = [true; 2];
             for (part, face, n) in on {
                 // (over a plate's side that the joint crosses at an angle the plate ends, though it goes on beside the bead)
-                let sides = outline_beside(parts[part].1, face, [root, along, cross(n, along)])
-                    .map(|edges| track::sides_across(&edges, [lo, hi], TOUCH));
+                let sides =
+                    outline_beside(parts[part].1, face, [root, along, cross(n, along)]).map(|edges| track::sides_across(&edges, [lo, hi], TOUCH));
                 let ended = sides.map_or([false; 2], |[first, last]| {
                     let at = |side: Option<[f64; 2]>, end: f64| side.is_some_and(|[at, per]| per.abs() > SQUARE_SIDE && (at - end).abs() <= TOUCH);
                     [at(first, lo), at(last, hi)]
@@ -826,12 +819,22 @@ pub(super) fn told(
             let laid = laid_along(bead, &Track::Straight { root, along, way: up, off: 0.0 }, hi - lo).filter(|(_, stopped)| stopped.is_some());
             // (an opening at the joint's end, B1-15: an edge of one part runs on over it, both faces beside it)
             let cut_short = stops.is_some()
-                && edges_along.iter().any(|e| (past[0] && e[0] < lo - TOUCH && e[1] >= hi - TOUCH) || (past[1] && e[1] > hi + TOUCH && e[0] <= lo + TOUCH));
+                && edges_along
+                    .iter()
+                    .any(|e| (past[0] && e[0] < lo - TOUCH && e[1] >= hi - TOUCH) || (past[1] && e[1] > hi + TOUCH && e[0] <= lo + TOUCH));
+            // (or past which no stretch had room for the leg: told alike, the path going on over them)
+            let path = longer.filter(|_| laid.is_none()).and_then(|&ends| {
+                let ways = [up, vunit(vsub(n, vscale(m, dot(n, m))))?];
+                let runs = straight_runs([parts[on[0].0].1, parts[on[1].0].1], root, along, ways, ends)?;
+                let left_out = runs.iter().any(|run| run[0] >= hi || run[1] <= lo);
+                left_out.then_some(runs.last()?[1] - runs.first()?[0])
+            });
+            let cut_short = cut_short || path.is_some();
             if cut_short {
                 stops = None;
             }
             let (at, stopped) = laid.unwrap_or((middle, cut_short.then_some((1, hi - lo))));
-            (-dot(n, m), at, hi - lo, stopped)
+            (-dot(n, m), at, path.unwrap_or(hi - lo), stopped)
         }
         (flat, round) => {
             let (i, origin, axis, radius) = match (flat, round) {
