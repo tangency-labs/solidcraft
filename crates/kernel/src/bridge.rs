@@ -1562,9 +1562,26 @@ pub fn blend_between(
     if !stitch {
         return Ok((blend, gap));
     }
-    // Use the measured distances at the boundary stations to choose a sewing tolerance.
-    let out = crate::surfaces::stitch(&[a, b, &blend], gap * 1.05 + 1e-9)?;
-    Ok((out, gap))
+    // A boundary that runs past a corner of the edges stays off them however many stations it has:
+    // it is sewn within the distance measured. Any other is within what the bodies resolve.
+    let parts = [a, b, &blend];
+    let sewn = if gap > a.tolerance().min(b.tolerance()) {
+        crate::surfaces::stitch_at_requested_tolerance(&parts, gap * 1.05 + 1e-9)
+    } else {
+        crate::surfaces::stitch(&parts, gap)
+    };
+    // Bodies given out unsewn as one open body would lose the solids they were.
+    let given: usize = parts.iter().map(|b| b.shell_count()).sum();
+    let why = match sewn {
+        Ok(out) if out.shell_count() + 2 <= given => return Ok((out, gap)),
+        Err(e @ KernelError::Stopped(_)) => return Err(e),
+        Ok(_) => String::new(),
+        Err(e) => format!(" ({e})"),
+    };
+    Err(KernelError::Invalid(format!(
+        "the blend can't be stitched to both bodies: its boundary lies up to {gap:.4} mm from the picked edges{why}. Turn Stitch off to keep it as a \
+         surface of its own"
+    )))
 }
 
 #[cfg(test)]
