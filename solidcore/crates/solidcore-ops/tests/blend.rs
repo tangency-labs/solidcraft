@@ -42060,6 +42060,339 @@ fn a_round_beside_a_hole_out_of_its_band_keeps_the_hole_whole() {
     assert!(rel(v, want) < 1e-9, "{v} {want}");
 }
 
+/// tangency-labs/solidcraft#43659: a small blind hole or pin straddling the smooth seam where a
+/// flat face meets a round is watched across both faces of that smooth ground and never silently
+/// dropped — at a block's foot (chained and single-edge), at a block's top edge (convex), and at
+/// a pocket's floor — while one clear of the band still builds with exact volume.
+#[test]
+fn hole_or_pin_across_flat_round_seam_is_never_silently_dropped() {
+    all_fixes();
+    let join = |a: Body, b: Body| {
+        solidcore_ops::boolean::boolean(a, b, solidcore_ops::BooleanOp::Union)
+            .unwrap()
+            .unwrap()
+    };
+    let cut = |a: Body, b: Body| {
+        solidcore_ops::boolean::boolean(a, b, solidcore_ops::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap()
+    };
+    let cylinder_y = |base: [f64; 3], r: f64, len: f64| {
+        let b = make_cylinder([0.0; 3], r, len).unwrap();
+        let rot = solidcore_ops::affine::rotation(
+            [0.0; 3],
+            [1.0, 0.0, 0.0],
+            -std::f64::consts::FRAC_PI_2,
+        )
+        .unwrap();
+        b.transform(&rot).unwrap();
+        let tr = solidcore_ops::affine::translation(base).unwrap();
+        b.transform(&tr).unwrap();
+        b
+    };
+
+    // 1. Issue #43659 exact case: 60x50x5 plate + 30x20x20 block at [15,15,5], R6 upright
+    //    fillet at [15,15,15], blind hole r=0.86 at [21,11,5.91] across the seam, R1.82 foot.
+    let make_block_part = || {
+        let plate = make_box([0.0; 3], [60.0, 50.0, 5.0]).unwrap();
+        let block = make_box([15.0, 15.0, 5.0], [30.0, 20.0, 20.0]).unwrap();
+        let b = join(plate, block);
+        let e_vert = edge_at(&b, [15.0, 15.0, 15.0]);
+        blend(&b, Blend::Round, &[e_vert], &[6.0], &[], Corners::Filled).unwrap();
+        b
+    };
+    let foot_chain = |b: &Body| {
+        let a = 15.0 + 6.0 * (1.0 - std::f64::consts::FRAC_1_SQRT_2);
+        vec![
+            edge_at(b, [30.0, 15.0, 5.0]),
+            edge_at(b, [a, a, 5.0]),
+            edge_at(b, [15.0, 28.0, 5.0]),
+        ]
+    };
+    let plain = make_block_part();
+    let plain_edges = foot_chain(&plain);
+    blend(
+        &plain,
+        Blend::Round,
+        &plain_edges,
+        &[1.82],
+        &[],
+        Corners::Filled,
+    )
+    .unwrap();
+    let plain_vol = plain.volume(1e-8).unwrap();
+
+    // Blind hole across the seam (centered at x=21, plus shifted slightly onto flat and round):
+    // must be refused naming Hole (never silently wiped out).
+    for x in [21.0, 21.4, 20.6] {
+        let b = cut(make_block_part(), cylinder_y([x, 11.0, 5.91], 0.86, 9.0));
+        let before = b.volume(1e-8).unwrap();
+        let edges = foot_chain(&b);
+        match blend(&b, Blend::Round, &edges, &[1.82], &[], Corners::Filled) {
+            Err(Error::BandFeatureLost {
+                kind: blend::BandFeatureKind::Hole,
+                at,
+            }) => {
+                assert!(
+                    (at[0] - x).abs() < 1.5
+                        && (at[1] - 15.0).abs() < 1.5
+                        && (at[2] - 5.91).abs() < 1.5,
+                    "x={x}: unexpected hole site {at:?}"
+                );
+                assert_eq!(b.volume(1e-8).unwrap().to_bits(), before.to_bits());
+            }
+            Ok(_) => {
+                let vol = b.volume(1e-8).unwrap();
+                assert!(
+                    (vol - plain_vol).abs() > 1.0,
+                    "x={x}: hole silently wiped out (vol={vol:.4}, plain={plain_vol:.4})"
+                );
+            }
+            Err(other) => panic!("x={x}: unexpected error {other:?}"),
+        }
+    }
+
+    // Single-edge (unchained) fillet beside the seam hole: never silently wiped out.
+    {
+        let b = cut(make_block_part(), cylinder_y([21.0, 11.0, 5.91], 0.86, 9.0));
+        let before = b.volume(1e-8).unwrap();
+        let edges = vec![edge_at(&b, [30.0, 15.0, 5.0])];
+        if blend(&b, Blend::Round, &edges, &[1.82], &[], Corners::Filled).is_err() {
+            assert_eq!(b.volume(1e-8).unwrap().to_bits(), before.to_bits());
+        } else {
+            let vol = b.volume(1e-8).unwrap();
+            assert!(
+                (vol - plain_vol).abs() > 1.0,
+                "unchained: hole silently wiped out (vol={vol:.4}, plain={plain_vol:.4})"
+            );
+        }
+    }
+
+    // Pin across the same seam (radius 0.7, sticking out 3 mm at z=5.8, foot R1.6): must be
+    // refused naming Boss (or kept, never silently dropped).
+    let b_pin = join(make_block_part(), cylinder_y([21.0, 12.0, 5.8], 0.7, 5.0));
+    let before_pin = b_pin.volume(1e-8).unwrap();
+    let pin_edges = foot_chain(&b_pin);
+    match blend(
+        &b_pin,
+        Blend::Round,
+        &pin_edges,
+        &[1.6],
+        &[],
+        Corners::Filled,
+    ) {
+        Err(Error::BandFeatureLost {
+            kind: blend::BandFeatureKind::Boss,
+            at,
+        }) => {
+            assert!(
+                (at[0] - 21.0).abs() < 1.5
+                    && (at[1] - 15.0).abs() < 1.5
+                    && (at[2] - 5.8).abs() < 1.5,
+                "unexpected boss site {at:?}"
+            );
+            assert_eq!(b_pin.volume(1e-8).unwrap().to_bits(), before_pin.to_bits());
+        }
+        Ok(_) => {
+            let vol = b_pin.volume(1e-8).unwrap();
+            let ref_b = make_block_part();
+            let ref_e = foot_chain(&ref_b);
+            blend(&ref_b, Blend::Round, &ref_e, &[1.6], &[], Corners::Filled).unwrap();
+            assert!(
+                vol > ref_b.volume(1e-8).unwrap() + 1.0,
+                "pin silently dropped (vol={vol:.4})"
+            );
+        }
+        Err(other) => panic!("unexpected pin error {other:?}"),
+    }
+
+    // 2. Convex fillet along the block's top edge (z = 25): blind hole and pin across the seam
+    //    must never be silently dropped.
+    let top_chain = |b: &Body| {
+        let a = 15.0 + 6.0 * (1.0 - std::f64::consts::FRAC_1_SQRT_2);
+        vec![
+            edge_at(b, [30.0, 15.0, 25.0]),
+            edge_at(b, [a, a, 25.0]),
+            edge_at(b, [15.0, 28.0, 25.0]),
+        ]
+    };
+    let top_plain = make_block_part();
+    let top_plain_e = top_chain(&top_plain);
+    blend(
+        &top_plain,
+        Blend::Round,
+        &top_plain_e,
+        &[1.82],
+        &[],
+        Corners::Filled,
+    )
+    .unwrap();
+    let top_plain_vol = top_plain.volume(1e-8).unwrap();
+
+    let b_top_hole = cut(
+        make_block_part(),
+        cylinder_y([21.0, 11.0, 24.09], 0.86, 9.0),
+    );
+    let top_e = top_chain(&b_top_hole);
+    match blend(
+        &b_top_hole,
+        Blend::Round,
+        &top_e,
+        &[1.82],
+        &[],
+        Corners::Filled,
+    ) {
+        Err(Error::BandFeatureLost {
+            kind: blend::BandFeatureKind::Hole,
+            ..
+        }) => {}
+        Ok(_) => {
+            let vol = b_top_hole.volume(1e-8).unwrap();
+            assert!(
+                (vol - top_plain_vol).abs() > 1.0,
+                "top-edge hole silently wiped out (vol={vol:.4}, plain={top_plain_vol:.4})"
+            );
+        }
+        Err(other) => panic!("unexpected top-edge hole error {other:?}"),
+    }
+
+    let b_top_pin = join(make_block_part(), cylinder_y([21.0, 12.0, 24.1], 0.7, 5.0));
+    let before_top_pin = b_top_pin.volume(1e-8).unwrap();
+    let top_pin_e = top_chain(&b_top_pin);
+    match blend(
+        &b_top_pin,
+        Blend::Round,
+        &top_pin_e,
+        &[1.82],
+        &[],
+        Corners::Filled,
+    ) {
+        Err(
+            Error::BandFeatureLost {
+                kind: blend::BandFeatureKind::Boss,
+                ..
+            }
+            | Error::NoRoomBecause {
+                why: solidcore_ops::RoomReason::CutsThePart,
+                ..
+            },
+        ) => {
+            assert_eq!(
+                b_top_pin.volume(1e-8).unwrap().to_bits(),
+                before_top_pin.to_bits()
+            );
+        }
+        Ok(_) => {
+            let vol = b_top_pin.volume(1e-8).unwrap();
+            assert!(
+                vol > top_plain_vol + 1.0,
+                "top-edge pin silently dropped (vol={vol:.4}, plain={top_plain_vol:.4})"
+            );
+        }
+        Err(other) => panic!("unexpected top-edge pin error {other:?}"),
+    }
+
+    // 3. Pocket floor (concave): 60x50x25 block with 30x20x15 pocket cut from top, R6 upright
+    //    pocket corner, blind hole and pin across flat-to-round pocket wall seam, R1.82 floor.
+    let make_pocket_part = || {
+        let outer = make_box([0.0; 3], [60.0, 50.0, 25.0]).unwrap();
+        let cav = make_box([15.0, 15.0, 10.0], [30.0, 20.0, 20.0]).unwrap();
+        let b = cut(outer, cav);
+        let e_vert = edge_at(&b, [15.0, 15.0, 18.0]);
+        blend(&b, Blend::Round, &[e_vert], &[6.0], &[], Corners::Filled).unwrap();
+        b
+    };
+    let pocket_chain = |b: &Body| {
+        let a = 15.0 + 6.0 * (1.0 - std::f64::consts::FRAC_1_SQRT_2);
+        vec![
+            edge_at(b, [30.0, 15.0, 10.0]),
+            edge_at(b, [a, a, 10.0]),
+            edge_at(b, [15.0, 28.0, 10.0]),
+        ]
+    };
+    let p_plain = make_pocket_part();
+    let p_plain_e = pocket_chain(&p_plain);
+    blend(
+        &p_plain,
+        Blend::Round,
+        &p_plain_e,
+        &[1.82],
+        &[],
+        Corners::Filled,
+    )
+    .unwrap();
+    let p_plain_vol = p_plain.volume(1e-8).unwrap();
+
+    let b_pocket_hole = cut(
+        make_pocket_part(),
+        cylinder_y([21.0, 10.0, 10.91], 0.86, 8.0),
+    );
+    let p_e = pocket_chain(&b_pocket_hole);
+    match blend(
+        &b_pocket_hole,
+        Blend::Round,
+        &p_e,
+        &[1.82],
+        &[],
+        Corners::Filled,
+    ) {
+        Err(Error::BandFeatureLost {
+            kind: blend::BandFeatureKind::Hole,
+            ..
+        }) => {}
+        Ok(_) => {
+            let vol = b_pocket_hole.volume(1e-8).unwrap();
+            assert!(
+                (vol - p_plain_vol).abs() > 1.0,
+                "pocket-floor hole silently wiped out (vol={vol:.4}, plain={p_plain_vol:.4})"
+            );
+        }
+        Err(other) => panic!("unexpected pocket hole error {other:?}"),
+    }
+
+    let b_pocket_pin = join(make_pocket_part(), cylinder_y([21.0, 13.0, 10.8], 0.7, 5.0));
+    let p_pin_e = pocket_chain(&b_pocket_pin);
+    match blend(
+        &b_pocket_pin,
+        Blend::Round,
+        &p_pin_e,
+        &[1.82],
+        &[],
+        Corners::Filled,
+    ) {
+        Err(Error::BandFeatureLost {
+            kind: blend::BandFeatureKind::Boss,
+            ..
+        }) => {}
+        Ok(_) => {
+            let vol = b_pocket_pin.volume(1e-8).unwrap();
+            assert!(
+                vol > p_plain_vol + 1.0,
+                "pocket-floor pin silently dropped (vol={vol:.4}, plain={p_plain_vol:.4})"
+            );
+        }
+        Err(other) => panic!("unexpected pocket pin error {other:?}"),
+    }
+
+    // 4. Negative control: hole well above the band (z = 15) builds cleanly with exact volume.
+    let b_clear = cut(make_block_part(), cylinder_y([21.0, 11.0, 15.0], 0.86, 9.0));
+    let clear_e = foot_chain(&b_clear);
+    blend(
+        &b_clear,
+        Blend::Round,
+        &clear_e,
+        &[1.82],
+        &[],
+        Corners::Filled,
+    )
+    .expect("hole clear of band must still build");
+    let vol_clear = b_clear.volume(1e-8).unwrap();
+    assert!(
+        plain_vol - vol_clear > 10.0,
+        "clear hole volume missing: plain={plain_vol:.4}, got={vol_clear:.4}"
+    );
+}
+
 /// tangency-labs/solidcraft#33640, #33887: a 10 x 10 x 3 block's top front edge and front-left upright
 /// rounded together at a radius past the block's height. The top edge's round overflows the
 /// 3-high front face, goes first, and takes the upright off whole, whose own round takes off
