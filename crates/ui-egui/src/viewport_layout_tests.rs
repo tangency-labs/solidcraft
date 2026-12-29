@@ -1632,8 +1632,8 @@ fn gizmo_orbit_keeps_tracking_after_the_cursor_hits_the_window_edge() {
 }
 
 #[cfg(feature = "solidcore")]
-fn viewport_manipulation_canvas(mapped: bool) -> solidcraft_ui_intent::Node {
-    use solidcraft_ui_intent::manipulation::{Binding, Datum, Frame, ManipulationSet, Motion, Operation, TurnDomain};
+fn viewport_manipulation_canvas(frame: solidcraft_ui_intent::manipulation::Frame) -> solidcraft_ui_intent::Node {
+    use solidcraft_ui_intent::manipulation::{Binding, Datum, ManipulationSet, Motion, Operation, TurnDomain};
     use solidcraft_ui_intent::{Availability, CommitPolicy, GroupPurpose, Node, NodeId, NodeKind, ValueData, ValueNode, ValueType};
 
     let id = |s: &str| NodeId::new(s).unwrap();
@@ -1652,24 +1652,6 @@ fn viewport_manipulation_canvas(mapped: bool) -> solidcraft_ui_intent::Node {
             }),
         )
     };
-    let op = |key: &str, motion| Operation {
-        id: id(key),
-        datum: Datum { reference: id("fixture/base"), frame: Frame::World, origin_mm: [0.0; 3] },
-        motion,
-    };
-    if mapped {
-        let span = op("fixture/depth_span", Motion::Span { length: id("fixture/depth"), direction: [0.01, 0., 1.] });
-        let set = ManipulationSet::new(vec![Binding::length(id("fixture/depth"))], vec![span]);
-        let fields = node(
-            "fixture/lengths",
-            NodeKind::Group {
-                purpose: GroupPurpose::Section,
-                label: None,
-                children: vec![field("fixture/depth", ValueType::Length, ValueData::Length(12.))],
-            },
-        );
-        return node("fixture/mapped", set.canvas(fields).unwrap());
-    }
     let group = node(
         "fixture/fields",
         NodeKind::Group {
@@ -1683,6 +1665,11 @@ fn viewport_manipulation_canvas(mapped: bool) -> solidcraft_ui_intent::Node {
             ],
         },
     );
+    let op = |key: &str, motion| Operation {
+        id: id(key),
+        datum: Datum { reference: id("fixture/base"), frame: frame.clone(), origin_mm: [0.0; 3] },
+        motion,
+    };
     let x = [1.0, 0.0, 0.0];
     let set = ManipulationSet::new(
         vec![
@@ -1706,11 +1693,11 @@ fn viewport_manipulation_fixture_routes_only_the_chosen_view_and_rolls_back_lost
     use crate::viewport::Proj;
     use crate::viewport_manipulation::{Index, Owner, Press};
     use solidcraft_manipulation::Snap;
-    use solidcraft_ui_intent::manipulation::{Candidate, EditSession};
+    use solidcraft_ui_intent::manipulation::{Candidate, EditSession, Frame};
     use solidcraft_ui_intent::{HostInstance, InstanceEpoch, IntentQueue, NodeId, PointerPrecision, ValueData};
 
     let id = |s: &str| NodeId::new(s).unwrap();
-    let canvas = viewport_manipulation_canvas(false);
+    let canvas = viewport_manipulation_canvas(Frame::World);
     let instance = InstanceEpoch { module: "fixture".into(), instance: 1 };
     let mut cam = Camera::default();
     cam.set_view(StandardView::Top);
@@ -1725,7 +1712,23 @@ fn viewport_manipulation_fixture_routes_only_the_chosen_view_and_rolls_back_lost
         eye.distance = 9.;
         eye.fov = 0.95;
         let mut mapped = Index::new(view, Proj { cam: eye, vp: eye.view_proj(1., 100.), rect, bounds: None });
-        let canvas = viewport_manipulation_canvas(true);
+        use solidcraft_ui_intent::NodeKind;
+        use solidcraft_ui_intent::manipulation::{Binding, Datum, ManipulationSet, Motion, Operation};
+
+        let length = id("fixture/depth");
+        let span = Operation {
+            id: id("fixture/depth_span"),
+            datum: Datum { reference: id("fixture/base"), frame: Frame::World, origin_mm: [0.; 3] },
+            motion: Motion::Span { length: length.clone(), direction: [0.01, 0., 1.] },
+        };
+        let set = ManipulationSet::new(vec![Binding::length(length.clone())], vec![span]);
+        let mut canvas = canvas.clone();
+        let NodeKind::Canvas { fallback, .. } = canvas.kind else { panic!("expected canvas") };
+        let mut fields = *fallback;
+        let NodeKind::Group { children, .. } = &mut fields.kind else { panic!("expected fields") };
+        children.retain(|field| field.id == length);
+        canvas.id = id("fixture/mapped");
+        canvas.kind = set.canvas(fields).unwrap();
         mapped.add(&instance, &canvas).unwrap();
         let key = crate::viewport_manipulation::Key { instance: instance.clone(), canvas: canvas.id.clone(), operation: id("fixture/depth_span") };
         assert_eq!(mapped.marks().count(), 0);
@@ -1915,11 +1918,76 @@ fn viewport_manipulation_fixture_routes_only_the_chosen_view_and_rolls_back_lost
 
 #[cfg(feature = "solidcore")]
 #[test]
+fn viewport_manipulation_handle_style_stays_fixed_during_capture() {
+    use crate::viewport::Proj;
+    use crate::viewport_manipulation::{Index, Owner, Press};
+    use solidcraft_manipulation::Snap;
+    use solidcraft_theme::Tokens;
+    use solidcraft_ui_intent::manipulation::{Candidate, Frame};
+    use solidcraft_ui_intent::{HostInstance, InstanceEpoch, IntentQueue, NodeId, PointerPrecision};
+    use solidcraft_ui_kit::manipulations::{HandleInk, HandleStyle, Mark};
+
+    let canvas = viewport_manipulation_canvas(Frame::World);
+    let instance = InstanceEpoch { module: "fixture".into(), instance: 1 };
+    let mut cam = Camera::default();
+    cam.set_view(StandardView::Top);
+    cam.distance = 1000.0;
+    let rect = Rect::from_min_size(egui::Pos2::ZERO, vec2(640.0, 640.0));
+    let proj = Proj { cam, vp: cam.view_proj(1.0, 1000.0), rect, bounds: None };
+    let view = egui::Id::unique("span style");
+    let mut first = Index::new(view, proj);
+    let mut revised = Index::with_handle_style(view, proj, HandleStyle { scale: 2.0, ..HandleStyle::themed(&Tokens::get()) });
+    for index in [&mut first, &mut revised] {
+        index.add(&instance, &canvas).unwrap();
+    }
+    let queue = IntentQueue::new();
+    let sink = queue.sink(HostInstance(1));
+    let mut local = Index::new(view, proj);
+    let support = Frame::Support(NodeId::new("fixture/base").unwrap());
+    local.add(&instance, &viewport_manipulation_canvas(support)).unwrap();
+    assert_eq!(first.marks().count(), 3);
+    for (key, mark) in first.marks() {
+        let point = mark.grip().unwrap();
+        let revised_mark = revised.marks().find(|(k, _)| *k == key).unwrap().1;
+        let local_mark = local.marks().find(|(k, _)| *k == key).unwrap().1;
+        let initial = match (mark, revised_mark, local_mark) {
+            (Mark::Span { end: a, ink: HandleInk::WorldX, .. }, Mark::Span { end: b, .. }, Mark::Span { ink: HandleInk::Neutral, .. }) => {
+                assert_eq!(a, b);
+                assert_ne!(revised_mark.grip(), Some(point));
+                Candidate::Span(12.0)
+            }
+            (Mark::Turn { ink: HandleInk::WorldZ, .. }, Mark::Turn { .. }, Mark::Turn { ink: HandleInk::Neutral, .. }) => {
+                assert_eq!(revised_mark.grip(), Some(point));
+                Candidate::Turn(0.0)
+            }
+            (
+                Mark::Plane { inks: [HandleInk::WorldX, HandleInk::WorldY], .. },
+                Mark::Plane { .. },
+                Mark::Plane { inks: [HandleInk::Neutral, HandleInk::Neutral], .. },
+            ) => {
+                assert_ne!(revised_mark.grip(), Some(point));
+                Candidate::Translate([2.0, -1.0])
+            }
+            _ => panic!("unexpected mark or frame ink"),
+        };
+        let original_bounds = mark.grip_bounds(PointerPrecision::Fine).unwrap();
+        assert!(revised_mark.grip_bounds(PointerPrecision::Fine).unwrap().width() > original_bounds.width());
+        let press = Press { view, point, owner: Owner::Primary, precision: PointerPrecision::Fine };
+        let mut drag = first.begin(press, key, 1, &sink, |k| k == key).unwrap();
+        assert_eq!(drag.update(&revised, point, Snap::Step(1.0)).unwrap(), initial);
+        assert_eq!(drag.mark().grip(), Some(point));
+        assert_eq!(drag.mark().grip_bounds(PointerPrecision::Fine), Some(original_bounds));
+        drag.cancel().unwrap();
+    }
+}
+
+#[cfg(feature = "solidcore")]
+#[test]
 fn viewport_manipulation_perspective_resumes_and_commits_across_unsolvable_samples() {
     use crate::viewport::Proj;
     use crate::viewport_manipulation::{Index, Owner, Press};
     use solidcraft_manipulation::Snap;
-    use solidcraft_ui_intent::manipulation::Edit;
+    use solidcraft_ui_intent::manipulation::{Edit, Frame};
     use solidcraft_ui_intent::{Act, HostInstance, InstanceEpoch, IntentQueue, Phase, PointerPrecision};
     use solidcraft_ui_kit::manipulations::Mark;
 
@@ -1933,7 +2001,7 @@ fn viewport_manipulation_perspective_resumes_and_commits_across_unsolvable_sampl
     assert!(rect.contains(miss));
     let view = egui::Id::unique("perspective");
     let mut index = Index::new(view, proj);
-    index.add(&InstanceEpoch { module: "fixture".into(), instance: 1 }, &viewport_manipulation_canvas(false)).unwrap();
+    index.add(&InstanceEpoch { module: "fixture".into(), instance: 1 }, &viewport_manipulation_canvas(Frame::World)).unwrap();
 
     let mut queue = IntentQueue::new();
     let sink = queue.sink(HostInstance(1));
@@ -1998,6 +2066,7 @@ fn viewport_manipulation_surface_miss_releases_only_a_published_free_sample() {
         Act, Action, ActionRef, Availability, Cardinality, ChoiceOption, CommitPolicy, GroupPurpose, HostInstance, InstanceEpoch, IntentQueue, Node,
         NodeId, NodeKind, Phase, PointerPrecision, Text, UiAction, ValueData, ValueNode, ValueType,
     };
+    use solidcraft_ui_kit::manipulations::HandleStyle;
     use std::sync::Arc;
 
     let mut h = Harness::new();
@@ -2087,7 +2156,8 @@ fn viewport_manipulation_surface_miss_releases_only_a_published_free_sample() {
     let view = egui::Id::unique("surface_release");
     let mut index = Index::new(view, proj);
     index.add(&key.instance, &canvas).unwrap();
-    index.surface(&key, Arc::new(scene)).unwrap();
+    let scene = Arc::new(scene);
+    index.surface(&key, Arc::clone(&scene)).unwrap();
     let grab = index.marks().next().unwrap().1.grip().unwrap();
     let press = Press { view, point: grab, owner: Owner::Primary, precision: PointerPrecision::Fine };
     let snapped_at = proj.on_screen_at([4., 3., 0.]).unwrap();
@@ -2133,6 +2203,28 @@ fn viewport_manipulation_surface_miss_releases_only_a_published_free_sample() {
             .collect();
         assert_eq!(emitted, expected);
     }
+
+    // A redraw with a different scale can change the idle mark, but it
+    // must keep the original style and location of the captured mark.
+    let style = HandleStyle { scale: 2.0, ..HandleStyle::themed(&solidcraft_theme::Tokens::get()) };
+    let mut revised = Index::with_handle_style(view, proj, style);
+    revised.add(&key.instance, &canvas).unwrap();
+    revised.surface(&key, scene).unwrap();
+    let original = index.marks().next().unwrap().1;
+    let enlarged = revised.marks().next().unwrap().1;
+    let precision = PointerPrecision::Fine;
+    let radius = original.grip_radius(precision);
+    assert_eq!(enlarged.grip(), original.grip());
+    assert!(enlarged.grip_radius(precision) > radius);
+    let mut drag = index.begin(press, &key, 4, &sink, |_| true).unwrap();
+    drag.update(&revised, free_at, Snap::Free).unwrap();
+    let moving = drag.mark().grip().unwrap();
+    assert!(moving.distance(free_at) < 0.01);
+    assert_eq!(drag.mark().grip_radius(precision), radius);
+    let obstacles = revised.obstacles(Some(&drag), precision);
+    assert!(obstacles.iter().any(|bounds| bounds.contains(moving)));
+    assert!(obstacles.iter().all(|bounds| !bounds.contains(grab)));
+    drag.cancel().unwrap();
 }
 
 #[test]

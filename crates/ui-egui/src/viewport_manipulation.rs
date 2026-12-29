@@ -7,14 +7,14 @@ mod picking;
 use crate::viewport::Proj;
 use cad_geom::{affine, det, vector};
 use cad_values::Vec3;
-use egui::{Id, Painter, Pos2, Stroke};
+use egui::{Id, Painter, Pos2, Rect, Stroke};
 use solidcraft_manipulation::surface::Scene;
 use solidcraft_manipulation::{ResolveError, Resolver, Sample, Snap, SpanMap};
 use solidcraft_theme::Tokens;
 use solidcraft_ui_intent::manipulation::surface::Location;
 use solidcraft_ui_intent::manipulation::{Candidate, Capture, Edit, Frame, ManipulationSet, Motion, Operation, TurnDomain};
 use solidcraft_ui_intent::{CanvasKind, InstanceEpoch, IntentSink, Node, NodeId, NodeKind, PointerPrecision, ValueData};
-use solidcraft_ui_kit::manipulations::Mark;
+use solidcraft_ui_kit::manipulations::{HandleInk, HandleStyle, Mark};
 use std::sync::Arc;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -51,16 +51,15 @@ struct Span {
     nearest: Arc<dyn Fn(f64) -> Option<f64> + Send + Sync>,
 }
 
-fn project(proj: &Proj, op: &Operation, initial: Candidate, zero: Option<[f64; 3]>) -> Option<Mark> {
+fn project(proj: &Proj, op: &Operation, initial: &Candidate, zero: Option<[f64; 3]>, handle_style: HandleStyle) -> Option<Mark> {
     let origin = op.datum.origin_mm;
     let screen = |p| proj.on_screen_at(p).filter(|p| p.is_finite());
     let center = Vec3::new(origin[0], origin[1], origin[2]);
-    let t = Tokens::get();
-    let color = |dir: [f64; 3]| match (&op.datum.frame, dir.map(f64::abs)) {
-        (Frame::World, [_, 0.0, 0.0]) => t.axis_x,
-        (Frame::World, [0.0, _, 0.0]) => t.axis_y,
-        (Frame::World, [0.0, 0.0, _]) => t.axis_z,
-        _ => t.manipulator,
+    let ink = |dir: [f64; 3]| match (&op.datum.frame, dir.map(f64::abs)) {
+        (Frame::World, [_, 0.0, 0.0]) => HandleInk::WorldX,
+        (Frame::World, [0.0, _, 0.0]) => HandleInk::WorldY,
+        (Frame::World, [0.0, 0.0, _]) => HandleInk::WorldZ,
+        _ => HandleInk::Neutral,
     };
     let direction = |base, dir| {
         let v = screen(affine::translated_point(base, dir))? - screen(base)?;
@@ -68,23 +67,23 @@ fn project(proj: &Proj, op: &Operation, initial: Candidate, zero: Option<[f64; 3
         Some(egui::vec2(x as f32, y as f32))
     };
     match (&op.motion, initial) {
-        (Motion::Surface(_), Candidate::Surface(location)) => Some(Mark::Surface { pivot: screen(location.point_mm)?, color: t.manipulator }),
+        (Motion::Surface(_), Candidate::Surface(location)) => Some(Mark::Surface { pivot: screen(location.point_mm)?, style: handle_style }),
         (Motion::Span { direction: dir, .. }, Candidate::Span(n)) => {
             let u = affine::directed_unit(*dir)?;
             let pivot = screen(origin)?;
-            let end = screen(affine::translated_point(origin, vector::scaled(u, n)))?;
-            let axis = direction(origin, u)? * if n < 0.0 { -1.0 } else { 1.0 };
-            Some(Mark::Span { pivot, end, axis, color: color(*dir) })
+            let end = screen(affine::translated_point(origin, vector::scaled(u, *n)))?;
+            let axis = direction(origin, u)? * if *n < 0.0 { -1.0 } else { 1.0 };
+            Some(Mark::Span { pivot, end, axis, ink: ink(*dir), style: handle_style })
         }
         (Motion::Translate { directions: [u, v], .. }, Candidate::Translate([x, y])) => {
             let (a, b) = (affine::directed_unit(*u)?, affine::directed_unit(*v)?);
-            let at = affine::parallelogram_point(origin, a, b, x, y);
+            let at = affine::parallelogram_point(origin, a, b, *x, *y);
             let axes = [direction(at, a)?, direction(at, b)?];
             let [a, b] = axes.map(|v| [v.x.into(), v.y.into(), 0.0]);
             if vector::cross(a, b)[2].abs() < 0.1 {
                 return None;
             }
-            Some(Mark::Plane { pivot: screen(at)?, axes, colors: [color(*u), color(*v)] })
+            Some(Mark::Plane { pivot: screen(at)?, axes, inks: [ink(*u), ink(*v)], style: handle_style })
         }
         (Motion::Turn { axis, domain, .. }, Candidate::Turn(angle)) => {
             let [_, u, v] = vector::unit_ortho_vectors(*axis, zero).ok()?;
@@ -93,15 +92,16 @@ fn project(proj: &Proj, op: &Operation, initial: Candidate, zero: Option<[f64; 3
                 TurnDomain::Sweep if zero.is_none() => angle.clamp(-std::f64::consts::TAU, std::f64::consts::TAU),
                 _ => std::f64::consts::FRAC_PI_2,
             };
-            let arc = (0..=48)
-                .map(|i| {
-                    let (s, c) = det::sin_cos(angle - sweep * f64::from(48 - i) / 48.0);
-                    screen(affine::parallelogram_point(origin, u, v, radius * c, radius * s))
-                })
-                .collect::<Option<Vec<_>>>()?;
+            let at = |a| {
+                let (s, c) = det::sin_cos(a);
+                screen(affine::parallelogram_point(origin, u, v, radius * c, radius * s))
+            };
+            let arc = (0..=48).map(|i| at(*angle - sweep * f64::from(48 - i) / 48.0)).collect::<Option<Vec<_>>>()?;
             // Only advertise turns the grab ray can actually resolve.
             cad_geom::displacement::Turn::new(origin, *axis, sample(proj, *arc.last()?))?;
-            Some(Mark::Turn { pivot: screen(origin)?, arc, color: color(*axis) })
+            let step = if sweep < 0.0 { -0.01 } else { 0.01 };
+            let tangent = at(*angle - step).zip(arc.last()).map(|(before, end)| *end - before);
+            Some(Mark::Turn { pivot: screen(origin)?, arc, tangent, ink: ink(*axis), style: handle_style })
         }
         _ => None,
     }
@@ -134,12 +134,17 @@ impl From<&crate::navigation::CameraInput> for Owner {
 pub struct Index {
     view: Id,
     proj: Proj,
+    handle_style: HandleStyle,
     targets: Vec<Target>,
 }
 
 impl Index {
     pub fn new(view: Id, proj: Proj) -> Self {
-        Self { view, proj, targets: Vec::new() }
+        Self::with_handle_style(view, proj, HandleStyle::themed(&Tokens::get()))
+    }
+
+    pub fn with_handle_style(view: Id, proj: Proj, handle_style: HandleStyle) -> Self {
+        Self { view, proj, handle_style, targets: Vec::new() }
     }
 
     /// The canonical fallback stays available even when a projection is singular.
@@ -184,7 +189,7 @@ impl Index {
             };
             // The authored endpoint can be behind the eye while the
             // displayed endpoint (e.g. half of a total span) is visible.
-            let mark = if matches!(op.motion, Motion::Surface(_)) { None } else { project(&self.proj, op, initial.clone(), None) };
+            let mark = if matches!(op.motion, Motion::Surface(_)) { None } else { project(&self.proj, op, &initial, None, self.handle_style) };
             let key = Key { instance: instance.clone(), canvas: canvas.id.clone(), operation: op.id.clone() };
             self.targets.push(Target { key, set: Arc::clone(&set), revision, initial, surface: None, span: None, turn: None, mark });
         }
@@ -202,9 +207,9 @@ impl Index {
         if current.support != initial.support || !surface.accepts(&current) {
             return Err("invalid current support".into());
         }
-        target.initial = Candidate::Surface(current.clone());
+        target.initial = Candidate::Surface(current);
         target.surface = Some(scene);
-        target.mark = project(&self.proj, op, Candidate::Surface(current), None);
+        target.mark = project(&self.proj, op, &target.initial, None, self.handle_style);
         Ok(())
     }
 
@@ -229,7 +234,7 @@ impl Index {
         let op = target.set.operations.iter().find(|op| op.id == key.operation).ok_or("missing operation")?;
         let Candidate::Span(n) = target.initial else { return Err("expected span".into()) };
         let shown = map.display(n).ok_or("invalid span")?;
-        target.mark = project(&self.proj, op, Candidate::Span(shown), None);
+        target.mark = project(&self.proj, op, &Candidate::Span(shown), None, self.handle_style);
         target.mark.as_ref().ok_or("projection unavailable")?;
         target.span = Some(Span { map, stem, reserved, nearest: Arc::new(nearest) });
         Ok(())
@@ -242,7 +247,7 @@ impl Index {
         if !matches!(op.motion, Motion::Turn { .. }) {
             return Err("expected turn".into());
         }
-        target.mark = project(&self.proj, op, target.initial.clone(), Some(zero));
+        target.mark = project(&self.proj, op, &target.initial, Some(zero), self.handle_style);
         target.mark.as_ref().ok_or("projection unavailable")?;
         target.turn = Some(zero);
         Ok(())
@@ -272,6 +277,15 @@ impl Index {
         }
     }
 
+    /// The visible handle geometry and precision hit areas in this pane.
+    /// A valid capture replaces its idle mark with the latest projected mark.
+    pub fn obstacles(&self, drag: Option<&Drag>, precision: PointerPrecision) -> Vec<Rect> {
+        let drag = drag.filter(|d| d.belongs_to(self));
+        let idle = self.marks().filter(|(key, _)| drag.is_none_or(|d| d.key != **key)).flat_map(|(_, mark)| mark.obstacle_bounds(precision, None));
+        let moving = drag.into_iter().flat_map(|d| d.mark.obstacle_bounds(precision, d.mark.grip()));
+        idle.chain(moving).map(|bounds| self.proj.rect.intersect(bounds)).filter(|bounds| bounds.is_positive()).collect()
+    }
+
     /// Pass all close candidates back to Select Other in declaration order.
     /// The host applies its existing occlusion and crossing-selection rules.
     pub fn hits(&self, press: Press, visible: impl Fn(&Key) -> bool) -> Vec<&Key> {
@@ -279,15 +293,20 @@ impl Index {
             return Vec::new();
         }
         let eligible = |t: &&Target| !t.span.as_ref().and_then(|s| s.reserved).is_some_and(|r| r.contains(press.point));
-        let grips: Vec<_> = self
-            .targets
-            .iter()
-            .filter(eligible)
-            .filter_map(|t| {
-                let m = t.mark.as_ref()?;
-                (self.proj.rect.contains(m.grip()?) && m.hit(press.point, press.precision) && visible(&t.key)).then_some(&t.key)
-            })
-            .collect();
+        let hits = |central| {
+            self.targets
+                .iter()
+                .filter(eligible)
+                .filter_map(|t| {
+                    let mark = t.mark.as_ref()?;
+                    let hit = if central { mark.hit_grip(press.point, press.precision) } else { mark.hit(press.point, press.precision) };
+                    (self.proj.rect.contains(mark.grip()?) && hit && visible(&t.key)).then_some(&t.key)
+                })
+                .collect::<Vec<_>>()
+        };
+        // Prefer a primary grip to a neighboring handle's visible wing.
+        let central = hits(true);
+        let grips = if central.is_empty() { hits(false) } else { central };
         if !grips.is_empty() {
             return grips;
         }
@@ -322,10 +341,10 @@ impl Index {
         let start = mark.grip().ok_or("grip unavailable")?;
         // An extended short arrow snaps its tip to the pointer as soon as
         // the drag begins. A stem press preserves its distance to the tip.
-        let grab = match (&target.span, &operation.motion, target.initial.clone()) {
+        let grab = match (&target.span, &operation.motion, &target.initial) {
             (Some(span), Motion::Span { direction, .. }, Candidate::Span(n)) if mark.hit(press.point, press.precision) => {
                 let axis = affine::directed_unit(*direction).ok_or("invalid span direction")?;
-                Sample::Point(affine::translated_point(operation.datum.origin_mm, vector::scaled(axis, span.map.display(n).ok_or("invalid span")?)))
+                Sample::Point(affine::translated_point(operation.datum.origin_mm, vector::scaled(axis, span.map.display(*n).ok_or("invalid span")?)))
             }
             _ => sample(&self.proj, press.point),
         };
@@ -340,6 +359,7 @@ impl Index {
         Ok(Drag {
             view: self.view,
             proj: self.proj,
+            handle_style: self.handle_style,
             key: key.clone(),
             sink: sink.clone(),
             capture,
@@ -380,6 +400,7 @@ enum DragResolver {
 pub struct Drag {
     view: Id,
     proj: Proj,
+    handle_style: HandleStyle,
     key: Key,
     sink: IntentSink,
     capture: Capture,
@@ -452,11 +473,12 @@ impl Drag {
         };
         let (value, mark) = match resolved {
             Ok(value) => {
-                let display = match (&self.span, &value) {
-                    (Some(span), Candidate::Span(n)) => Candidate::Span(span.map.display(*n).ok_or("invalid span")?),
-                    _ => value.clone(),
+                let mapped = match (&self.span, &value) {
+                    (Some(span), Candidate::Span(n)) => Some(Candidate::Span(span.map.display(*n).ok_or("invalid span")?)),
+                    _ => None,
                 };
-                let Some(mark) = project(&self.proj, &self.operation, display, self.zero).filter(|m| m.grip().is_some()) else {
+                let display = mapped.as_ref().unwrap_or(&value);
+                let Some(mark) = project(&self.proj, &self.operation, display, self.zero, self.handle_style).filter(|m| m.grip().is_some()) else {
                     self.stop()?;
                     return Err("projection unavailable".into());
                 };
