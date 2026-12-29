@@ -29080,7 +29080,7 @@ fn grown_cut_tools(
             (false, true) => Ok(t),
             (all, _) => {
                 let faces = if all { None } else { Some(at.as_slice()) };
-                let grow = |t: &Traced| -> Result<Traced> {
+                let grow = |t: &Traced| -> Result<kernel::Body> {
                     // A failure and a refusal passed on whole from the kernel's wrapper (a grown
                     // body that does not contain the tool) both say which offset of which tool.
                     let grown = kernel::offset_tool(&t.body, faces, offset, round).map_err(|e| {
@@ -29109,17 +29109,17 @@ fn grown_cut_tools(
                         kernel::Validation::Off => kernel::not_recordable(),
                         kernel::Validation::EachStep => {}
                     }
-                    Ok(Traced::step(grown, &[t]))
+                    Ok(grown)
                 };
                 let piece = match part.filter(|_| all) {
                     Some(part) => near_part(&t, part, offset, round)?,
                     None => None,
                 };
-                match piece.map(|piece| grow(&piece)) {
+                match piece.map(|piece| grow(&piece).map(|grown| piece.grown_piece(grown))) {
                     Some(Ok(grown)) => Ok(grown),
                     Some(Err(DocError::Kernel(e))) if ends_the_offset(&e) => Err(DocError::Kernel(e)),
                     // refused for the piece, or no piece: the whole tool, whose refusal is the answer
-                    _ => grow(&t),
+                    _ => grow(&t).map(|grown| Traced::step(grown, &[&t])),
                 }
             }
         })

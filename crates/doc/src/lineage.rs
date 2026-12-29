@@ -15,7 +15,7 @@ use std::sync::{Arc, OnceLock};
 use cad_values::{Region2, Vec3};
 use solidcraft_feature_mesh_fit::ops::mesh::{FACE_ORDER_VERSION, ReconstructionKind};
 use solidcraft_kernel::Body;
-use solidcraft_kernel::history::{BodyHistory, Change, EdgeProv, FaceOrigin, FaceProv, History};
+use solidcraft_kernel::history::{BodyHistory, Change, EdgeOrigin, EdgeProv, FaceOrigin, FaceProv, History, Side};
 
 use crate::SolvedSketch;
 
@@ -503,6 +503,22 @@ impl Traced {
         let lineages: Option<Vec<&Lineage>> = inputs.iter().map(|t| t.lineage.as_ref()).collect();
         let lineage = lineages.and_then(|l| Lineage::step(&result, &l));
         Traced { body: result, lineage, recipe: None }
+    }
+
+    /// `grown`, the offset of this body: the piece of a tool a box kept, by one boolean of the tool and the box.
+    ///
+    /// The box makes edges where it cuts through the tool, and an offset with round edges rounds them. No face of
+    /// the tool gives such a round a name, so the history of the whole piece could not be composed: the pieces the
+    /// grown tool then cut a body into were named in the kernel's order, not as the whole tool names them
+    /// (#42436). A round of that kind counts as a part of the box's face beside it, which has no name either.
+    /// Pinned by `combine_cut_offset_names_the_pieces_as_the_whole_tool_does`.
+    pub fn grown_piece(&self, grown: Body) -> Traced {
+        let lineage = self.lineage.as_ref().zip(self.body.history()).zip(grown.history()).and_then(|((lineage, kept), history)| {
+            let mut history = history.clone();
+            rounds_as_box_faces(&mut history, kept);
+            Lineage::from_history(history, &[lineage])
+        });
+        Traced { body: grown, lineage, recipe: None }
     }
 
     /// This body with the pieces its feature split faces into named by their roles there (one per
@@ -1847,6 +1863,32 @@ fn order_legacy_family(bodies: &mut [crate::ModelBody], members: &[usize], doc: 
             b.split_from = from;
             b.separated_from = separated_from;
             b.kept_removed = kept_removed;
+        }
+    }
+}
+
+/// In `grown`, the history of an offset of a tool's piece, the faces made in place of an edge the box made
+/// (`kept` is the history of the tool's boolean with the box, its second operand) come from the box's face beside
+/// that edge instead (see [`Traced::grown_piece`]).
+fn rounds_as_box_faces(grown: &mut History, kept: &History) {
+    let of_box = |face: usize| {
+        let origins = kept.faces.get(face).map_or(&[][..], |f| f.origins.as_slice());
+        !origins.is_empty() && origins.iter().all(|o| matches!(o, FaceOrigin::Face { operand: 1, .. }))
+    };
+    let place = |origin: FaceOrigin| {
+        let FaceOrigin::Edge { operand: 0, edge } = origin else { return origin };
+        let made = kept.edges.get(edge).filter(|e| e.origins.iter().any(|o| matches!(o, EdgeOrigin::Meet { .. })));
+        let beside = made.and_then(|e| e.faces.iter().copied().find(|face| of_box(*face)));
+        beside.map_or(origin, |face| FaceOrigin::Face { operand: 0, face })
+    };
+    for face in &mut grown.faces {
+        let origins: std::collections::BTreeSet<FaceOrigin> = face.origins.iter().map(|o| place(*o)).collect();
+        face.origins = origins.into_iter().collect();
+    }
+    let side = |s: &Side| Side::new(s.origins().iter().map(|o| place(*o))).unwrap_or_else(|| s.clone());
+    for origin in grown.edges.iter_mut().flat_map(|e| &mut e.origins) {
+        if let EdgeOrigin::Meet { a, b } = origin {
+            *origin = EdgeOrigin::meet(side(a), side(b));
         }
     }
 }

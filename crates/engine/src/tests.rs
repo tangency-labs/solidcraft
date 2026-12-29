@@ -14689,6 +14689,66 @@ fn combine_cut_offset_rounded_wider_than_itself_leaves_the_plate_right() {
     }
 }
 
+/// A tube of `height` round a closed spline, with a round hole of 24 mm, cut through the middle of a 60 x 60 x 2
+/// plate `P` across it with a clearance of the parameter `gap` and round edges: the plate and the plug that
+/// was inside the tube are left.
+fn plate_cut_by_a_tube_with_clearance(s: &mut Session, height: f64, gap: &str) {
+    run(s, "parameters.add", json!({"name": "gap", "expression": gap}));
+    run(s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    let points = [[20, 0], [11, 18], [-9, 17], [-21, 1], [-10, -18], [9, -16]];
+    run(s, "sketch.spline.fit_point", json!({"points": points, "periodic": true}));
+    run(s, "sketch.finish", json!({}));
+    run(s, "solid.extrude", json!({"sketch": "S", "distance": height, "operation": "new_body", "body_name": "T"}));
+    run(s, "solid.cylinder", json!({"base": [0, 0, -1], "diameter": 24, "height": height + 2.0, "operation": "cut", "targets": ["T"]}));
+    run(s, "solid.box", json!({"corner": [-30, -30, height / 2.0], "length": 60, "width": 60, "height": 2, "body_name": "P"}));
+    run(
+        s,
+        "solid.combine",
+        json!({"target": "P", "tools": ["T"], "operation": "cut", "keep_tools": true, "offset": "gap", "offset_edges": "round", "offset_radius": "gap*1.25"}),
+    );
+}
+
+/// #42436: a plate cut by a tube with a clearance and round edges keeps its name, and the plug is `P (1)`,
+/// whether the whole tube is grown (10 mm long, it lies within the margin round the plate) or only the
+/// piece near the plate (100 mm long). The volumes are the same, as both tubes have one cross-section, and so is
+/// what the cut records. The plug by hand: a disc of 12 mm less the gap, 2 thick. Before, the long tube's
+/// piece lost its history over the rounds of its own ends, and the plug took the name `P`.
+#[test]
+fn combine_cut_offset_names_the_pieces_as_the_whole_tool_does() {
+    for gap in [1.0, 0.5] {
+        let pieces = |height: f64| {
+            let mut s = Session::default();
+            plate_cut_by_a_tube_with_clearance(&mut s, height, &format!("{gap} mm"));
+            (named_body_volume(&mut s, "P"), named_body_volume(&mut s, "P (1)"), kept_record(&s, "Combine1"))
+        };
+        let (whole, piece) = (pieces(10.0), pieces(100.0));
+        let plug = 2.0 * PI * (12.0 - gap) * (12.0 - gap);
+        assert!(rel(whole.1, plug) < 1e-9 && whole.0 > 4000.0, "the whole tube, {gap}: {whole:?}, the plug {plug}");
+        assert!(rel(piece.0, whole.0) < 1e-7 && rel(piece.1, plug) < 1e-9, "{gap}: {piece:?} against {whole:?}");
+        assert!(whole.2.as_ref().is_some_and(|kept| !kept.is_empty()) && piece.2 == whole.2, "{gap}: {piece:?} against {whole:?}");
+    }
+}
+
+/// #42436: SolidCraft 0.73.0 saved `combine-clearance-pieces-0.73.0.sc` from the cut above by the 100 mm tube at
+/// 1 mm, with the plate as `P`. It opens without a word of a body that came out differently, and a later change of the
+/// clearance reaches both pieces under their names. Before, each piece was rebuilt as the other one.
+#[test]
+fn pieces_of_a_cut_with_clearance_saved_by_0_73_0_follow_a_new_clearance() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/combine-clearance-pieces-0.73.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(!said.contains("came out differently"), "{said}");
+    let mut plates = Vec::new();
+    for gap in [1.0, 0.5] {
+        run(&mut opened, "parameters.change", json!({"name": "gap", "expression": format!("{gap} mm")}));
+        let (plate, plug) = (named_body_volume(&mut opened, "P"), named_body_volume(&mut opened, "P (1)"));
+        assert!(rel(plug, 2.0 * PI * (12.0 - gap) * (12.0 - gap)) < 1e-6, "{gap}: the plug has {plug}");
+        plates.push(plate);
+    }
+    assert!((plates[0] - 4425.931).abs() < 1e-2 && (plates[1] - 4556.704).abs() < 1e-2, "{plates:?}");
+}
+
 /// Of a tool grown for a cut only the piece near the part is grown (#23706), but not where its
 /// grown corner reaches the part from farther away. The knife's tip lies 6 mm from the part, more
 /// than ten offsets of 0.5 mm, and its two sides meet there at a slope of 0.15: grown, they meet
