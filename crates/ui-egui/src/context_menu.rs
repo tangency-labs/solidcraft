@@ -1473,9 +1473,9 @@ fn drawing_items(app: &SolveApp) -> Vec<Item> {
             v.push(act(TITLE_LOGO_REMOVE, "Remove Logo", "delete").with(at.clone()));
         }
         // The same cell takes its text as a QR code (#25100).
-        v.push(
-            act(TITLE_QR_CODE, "QR Code", "drawing_image").with(json!({"sheet": at["sheet"], "cell": at["cell"], "on": !qr_code})).checked(*qr_code),
-        );
+        let code =
+            act(TITLE_QR_CODE, "QR Code", "drawing_image").with(json!({"sheet": at["sheet"], "cell": at["cell"], "on": !qr_code})).checked(*qr_code);
+        v.push(Item::submenu("ui.menu.modify", tr!(app, "ui.menu.modify"), "edit", vec![code]));
         v.push(Item::sep());
     }
     v.push(cmd(app, "edit.undo", "Undo").on(!app.session.undo.is_empty()));

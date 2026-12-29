@@ -4436,6 +4436,9 @@ fn a_title_block_cells_menu_sets_and_removes_its_logo() {
         h.app.status = None;
         h.step(&json!({"click": on_screen(centre.x, centre.y), "button": "right"})).unwrap();
         h.frames(3);
+        let menu = crate::context_menu::shown(&h.app, &crate::context_menu::Target::Viewport);
+        let modify = menu.iter().find(|row| row.id == "ui.menu.modify").unwrap();
+        assert!(modify.children.iter().any(|row| row.label == "QR Code" && row.checked == Some(!on)), "{:?}", modify.children);
         crate::context_menu::pick(&mut h.app, "QR Code").unwrap();
         h.frames(3);
         assert_eq!(code(&h), on);
