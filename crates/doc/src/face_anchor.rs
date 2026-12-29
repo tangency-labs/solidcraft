@@ -241,6 +241,32 @@ fn linked_face_at(old: &ModelBody, new: &ModelBody, name: &str, point: Vec3) -> 
     candidates.next().is_none().then_some(found)
 }
 
+/// Whether a joint picked at `point` on the face `name` of `old` may go to face `index` of `new`, which
+/// lies there now: it still has the name, is the same face, or no other face of either body is on its
+/// surface, so that none can have taken its place.
+fn joint_follows((old, name, point): (&ModelBody, &str, Vec3), (new, index): (&ModelBody, usize)) -> bool {
+    if crate::naming::faces_with_stem(new, name).contains(&index) {
+        return true;
+    }
+    let on = |&was: &usize| old.body.point_lies_on_face(was, point, 1e-6).ok().flatten().is_some();
+    let Some(was) = crate::naming::faces_with_stem(old, name).into_iter().find(on) else { return false };
+    same_place((new, index), (old, was)) || JOINT_ALONE && faces_on_surface(old, (old, was)) == 1 && faces_on_surface(new, (old, was)) == 1
+}
+
+/// Trial: also follow where the face is the only one on its surface.
+const JOINT_ALONE: bool = true;
+
+/// How many faces of `body` lie on the surface of face `face` of `of`.
+fn faces_on_surface(body: &ModelBody, (of, face): (&ModelBody, usize)) -> usize {
+    let (Some(exact), Ok(region)) = (of.body.face_exact(face), body.body.exact_bounds()) else { return 0 };
+    let analytic = solidcraft_kernel::face_surface(&of.body, face).filter(|s| !s.is_lemon());
+    let same = |&index: &usize| match (analytic.as_ref(), solidcraft_kernel::face_surface(&body.body, index).filter(|s| !s.is_lemon())) {
+        (Some(a), Some(b)) => solidcraft_kernel::same_surface(a, &b, 1e-6, &region),
+        _ => body.body.face_exact(index).is_some_and(|b| solidcraft_kernel::same_exact_surface(&exact, &b, 1e-6)),
+    };
+    (0..body.body.face_count()).filter(same).count()
+}
+
 /// The one face of `state` that `target` is, as an attachment finds it: by its certificate, since the
 /// name of a linked face's piece is only the name its pieces share.
 fn target_face<'a>(design: &Document, state: &'a ModelState, target: &ConfigFaceTarget) -> Option<(&'a ModelBody, usize)> {
@@ -338,6 +364,7 @@ impl Document {
                         let local =
                             self.body_offsets.get(old.definition_name()).and_then(crate::mat_inverse).map_or(pick, |m| crate::apply_point(&m, pick));
                         if let Some(index) = linked_face_at(old, new, name, local)
+                            && joint_follows((old, name, local), (new, index))
                             && let Some(replacement) = crate::naming::face_names(new).get(index)
                         {
                             *name = replacement.clone();
