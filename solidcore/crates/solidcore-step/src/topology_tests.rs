@@ -5905,7 +5905,7 @@ fn a_straight_spline_edge_that_turns_back_is_the_segment_between_its_vertices() 
         let solid = w.add(format!("MANIFOLD_SOLID_BREP('block',#{shell})"));
         one_solid(&w.file(&[solid]))
     };
-    let splines = |s: &Solid| s.brep.edges.iter().filter(|e| matches!(e.curve, Curve::Spline { .. })).count();
+    let splines = |s: &Solid| s.brep.edges.iter().filter(|e| matches!(e.curve, solidcore_record::brep::Curve::Spline { .. })).count();
     let note = "1 straight B-spline edges that turn back on themselves read as the segment between their vertices";
     for poles in [[0.0, -0.4, -0.4, 1.0], [0.0, 1.4, 1.4, 1.0], [0.0, 1.8, -0.8, 1.0]] {
         let s = block(poles);
