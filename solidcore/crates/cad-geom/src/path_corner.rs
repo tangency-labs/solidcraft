@@ -525,9 +525,10 @@ impl PathCorner {
     /// part of the walls lies behind the plane; where the side ends the path, a cut on the plane
     /// leaves it out from the corner to the end. `None` where the section is wholly past the plane
     /// first, where the path turns back first ([`PathCorner::turns_back`]), where a segment is not
-    /// known and where the section reaches an arc's centre; and where the side ends with the
-    /// section past or on the plane (within `FLAT`), as a point on it there has walls that end on
-    /// the plane, where those of the other side do.
+    /// known and where the section reaches an arc's centre; where the side ends with the section
+    /// past or on the plane (within `FLAT`), as a point on it there has walls that end on the
+    /// plane, where those of the other side do; and where none of the section is past the plane
+    /// by then either: the plane never crosses that side's walls, and no cut on it truncates them.
     #[must_use]
     pub fn ends_behind(&self, side: CornerSide, section: &SectionReach) -> Option<Vec3> {
         match self.left_behind(side, section)? {
@@ -554,7 +555,8 @@ impl PathCorner {
         let past = |p: Vec2| p.dot(toward) > FLAT;
         let behind = |p: Vec2| p.dot(toward) < -FLAT;
         let behind_at = |p: Vec2| Some(Behind::TurnsBack(self.frame.to_world(p)));
-        // Whether part of the section is behind the plane, off it, where the last step ends.
+        // Whether the plane crosses the section where the last step ends: part of it past the
+        // plane and part behind it, off it either way.
         let mut left_at_end = true;
         for step in self.steps(side) {
             let away = step.ways[0].dot(toward) > 0.0;
@@ -572,7 +574,9 @@ impl PathCorner {
                     if wholly_past(step.to) {
                         return None;
                     }
-                    left_at_end = levels.iter().any(|l| behind(step.to + n * *l));
+                    let at_end = levels.map(|l| step.to + n * l);
+                    left_at_end =
+                        at_end.iter().any(|p| behind(*p)) && at_end.iter().any(|p| past(*p));
                 }
                 Some(r) => {
                     let radii = levels.map(|l| r.radius - r.toward * l);
@@ -606,7 +610,9 @@ impl PathCorner {
                         return None;
                     }
                     let spoke = Vec2::from_angle(r.start + r.turn);
-                    left_at_end = radii.iter().any(|q| behind(r.center + spoke * *q));
+                    let at_end = radii.map(|q| r.center + spoke * q);
+                    left_at_end =
+                        at_end.iter().any(|p| behind(*p)) && at_end.iter().any(|p| past(*p));
                 }
             }
         }
@@ -1230,7 +1236,8 @@ mod tests {
     /// 2.5 sin 75° - 3 sin 45° = 0.2935 past it. A line 0.5 long is past the plane, for a section
     /// reaching d in, d tan 45° = d along: one reaching 1 in is not by its end, at (-0.5, 20), one
     /// reaching 0.4 in is, and one reaching 0.5 in comes onto the plane just there, so its walls
-    /// end on the plane and none are left behind. An eighth of a turn ends where it turns back:
+    /// end on the plane and none are left behind. A section from 0.6 to 1 in is wholly behind the
+    /// plane there: the plane never crosses its walls, and it is not said to leave any behind. An eighth of a turn ends where it turns back:
     /// either way, part of a section reaching 1 in is left behind.
     #[test]
     fn a_side_that_ends_before_the_section_is_past_the_plane_leaves_part_of_it_behind() {
@@ -1267,6 +1274,11 @@ mod tests {
         assert!(
             short
                 .ends_behind(CornerSide::After, &reach(0.5, 1.0))
+                .is_none()
+        );
+        assert!(
+            short
+                .ends_behind(CornerSide::After, &reach(1.0, -0.6))
                 .is_none()
         );
         let eighth = PathCorner::new(&up, &[arc([0.0, 20.0], [0.0, 17.0], PI / 4.0)]).unwrap();

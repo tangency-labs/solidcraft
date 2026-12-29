@@ -4219,6 +4219,13 @@ fn smooth_runs(path: &[crate::PathSeg]) -> Result<Vec<std::ops::Range<usize>>> {
     Ok(runs)
 }
 
+/// How `path` closes: `None` where it ends away from its start, else whether it turns a corner
+/// there (its last direction off its first by more than a run carries on through,
+/// [`smooth_runs`]), as [`crate::PathSeg::closes`] finds it.
+fn closes(path: &[crate::PathSeg]) -> Option<bool> {
+    crate::PathSeg::closes(path, 1e-6, (1e-3f64).det_cos())
+}
+
 /// A surface swept from chains of sketch segments on `plane` along a 3D polyline path: along the
 /// lines between its points, as [`sweep_sheet`] sweeps them.
 pub fn sweep_sheet_points(plane: &Plane, chains: &[Vec<Seg2>], path: &[Vec3]) -> Result<Body> {
@@ -6929,7 +6936,6 @@ mod imp {
     ) -> Result<Vec<(Brep, Vec<FaceProv>)>> {
         let bad = || invalid("a path segment has no direction");
         let start = path.first().map(crate::PathSeg::start).ok_or_else(|| invalid("empty path"))?;
-        let end = path.last().map(crate::PathSeg::end).ok_or_else(|| invalid("empty path"))?;
         let reach = chain
             .iter()
             .flat_map(|(s, _)| (0..=8).map(move |i| s.point_at(f64::from(i) / 8.0)))
@@ -6939,8 +6945,10 @@ mod imp {
         let (first_t, _) = path.first().and_then(crate::PathSeg::tangents).ok_or_else(bad)?;
         let (_, last_t) = path.last().and_then(crate::PathSeg::tangents).ok_or_else(bad)?;
         // A closed path ends where it starts; at a corner there the last run meets the first in a
-        // mitre too.
-        let closing = (end.dist(start) <= 1e-6 && last_t.dot(first_t) < (1e-3f64).det_cos()).then_some(first_t);
+        // mitre too. Only an open path has ends, where its walls stop.
+        let closed = super::closes(path);
+        let closing = closed.filter(|corner| *corner).map(|_| first_t);
+        let open = closed.is_none();
         let over = |turn: f64| if translate { 0.0 } else { reach * (turn * 0.5).det_tan() * 1.1 + reach * 1e-3 + 1e-6 };
         let mut pose = *plane;
         // The mitre the next run starts from: its point, its normal (along the run) and the turn.
@@ -6977,7 +6985,7 @@ mod imp {
             let from = Plane { origin: pose.origin - t0 * pre, ..pose };
             let begins = Plane { origin: from.origin + t0 * pre, ..from };
             if let (Some(_), Some(before)) = (entry, before) {
-                mitre_parts_the_walls(before, segs, (CornerSide::After, exit.is_none()), &begins, chain)?;
+                mitre_parts_the_walls(before, segs, (CornerSide::After, open && exit.is_none()), &begins, chain)?;
             }
             // Kept: after the entry mitre, before the exit one.
             let back = segs.iter().rev().map(crate::PathSeg::reversed);
@@ -7017,7 +7025,7 @@ mod imp {
                     mitre_parts_the_walls(
                         segs,
                         after,
-                        (CornerSide::Before, entry.is_none()),
+                        (CornerSide::Before, open && entry.is_none()),
                         &Plane { origin: at_end.origin - t1 * post, ..at_end },
                         chain,
                     )?;
@@ -8462,6 +8470,41 @@ mod tests {
             .sum();
         let got = measure(&sweep_sheet(&Plane::XZ, &profile, &[up, round]).unwrap()).unwrap().area;
         assert!(rel(got, want) < 1e-6, "{got} vs {want}");
+        // The same D turned half a turn about the middle of its half circle, which is moved to the
+        // origin: the path starts there, half way round the arc (heading up y, the D on its
+        // right as before), and has no end there.
+        let half = |a: Vec3| PathSeg::Arc { a, center: at(r, 0.0), axis: -Vec3::Z, angle: 0.5 * PI };
+        let side = PathSeg::Line { a: at(r, r), b: at(r, -r) };
+        let got = measure(&sweep_sheet(&Plane::XZ, &profile, &[half(at(0.0, 0.0)), side, half(at(r, -r))]).unwrap()).unwrap().area;
+        assert!(rel(got, want) < 1e-6, "started mid-arc: {got} vs {want}");
+    }
+
+    /// A closed square of side 20 drawn to start half way along a side, swept by a circle of
+    /// radius 1 about the path. The path has no end where it starts, so no corner's cut takes it
+    /// for one. A point of the circle d in from the path runs 20 - 2d tan 45° along each side,
+    /// carried on past both corners where d < 0, and the circle's d sums to nothing: 2π × 1 × 80,
+    /// as from a corner. Drawn to start 0.5 before a corner (#43185) it is not refused either.
+    #[test]
+    fn a_closed_square_drawn_to_start_on_a_side_has_no_end_there() {
+        use crate::PathSeg;
+        use std::f64::consts::TAU;
+        let at = |x: f64, y: f64| Vec3::new(x, y, 0.0);
+        let line = |a: Vec3, b: Vec3| PathSeg::Line { a, b };
+        let circle = vec![vec![Seg2::Arc { center: Vec2::ZERO, radius: 1.0, start: 0.0, sweep: TAU }]];
+        let square = |before: f64| {
+            let (top, bottom) = (before, before - 20.0);
+            [
+                line(at(0.0, 0.0), at(0.0, top)),
+                line(at(0.0, top), at(20.0, top)),
+                line(at(20.0, top), at(20.0, bottom)),
+                line(at(20.0, bottom), at(0.0, bottom)),
+                line(at(0.0, bottom), at(0.0, 0.0)),
+            ]
+        };
+        let got = measure(&sweep_sheet(&Plane::XZ, &circle, &square(10.0)).unwrap()).unwrap().area;
+        let want = TAU * 80.0;
+        assert!(rel(got, want) < 1e-6, "{got} vs {want}");
+        assert!(sweep_sheet(&Plane::XZ, &circle, &square(0.5)).is_ok());
     }
 
     /// 20 up y, a right-angle corner and an arc of radius 3 through a twelfth of a turn bending on

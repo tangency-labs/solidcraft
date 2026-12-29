@@ -573,6 +573,18 @@ impl PathSpan {
         }
     }
 
+    /// How `path` closes: `None` where it ends more than `near` from where it starts (or an end of
+    /// it has no direction), else whether it turns a corner there: the cosine between its last
+    /// direction and its first under `smooth`, the cosine of the largest turn a run of it carries
+    /// on through.
+    #[must_use]
+    pub fn closes(path: &[PathSpan], near: f64, smooth: f64) -> Option<bool> {
+        let (first, last) = (path.first()?, path.last()?);
+        let ((start_t, _), (_, end_t)) = (first.tangents()?, last.tangents()?);
+        (len3(last.end() - first.start()) <= near)
+            .then(|| crate::vector::dot(end_t.into(), start_t.into()) < smooth)
+    }
+
     /// Whether `p` lies on or beyond the plane through `corner` square to `normal`, on the side
     /// the normal points to, and no further than `reach` from the corner: what a mitre there cuts
     /// away of a wall, whose path may cross the plane again further off.
@@ -1346,6 +1358,46 @@ mod tests {
     use super::*;
 
     use cad_values::Vec2;
+
+    /// A square of side 20 closes with a corner where it starts at a corner; drawn to start 0.5
+    /// along a side it closes running straight on, and a half circle and its diameter closed at
+    /// the arc's middle run straight on too. Left open by a hundredth it does not close.
+    #[test]
+    fn a_path_closes_at_a_corner_or_running_on() {
+        let p = |x: f64, y: f64| Vec3::new(x, y, 0.0);
+        let line = |a: Vec3, b: Vec3| PathSpan::Line { a, b };
+        let square = |start: f64| {
+            vec![
+                line(p(0.0, start), p(0.0, 20.0)),
+                line(p(0.0, 20.0), p(20.0, 20.0)),
+                line(p(20.0, 20.0), p(20.0, 0.0)),
+                line(p(20.0, 0.0), p(0.0, 0.0)),
+                line(p(0.0, 0.0), p(0.0, start)),
+            ]
+        };
+        let smooth = 0.999_999_5;
+        let mut from_corner = square(0.0);
+        from_corner.pop();
+        assert_eq!(PathSpan::closes(&from_corner, 1e-6, smooth), Some(true));
+        assert_eq!(PathSpan::closes(&square(0.5), 1e-6, smooth), Some(false));
+        let quarter = |a: Vec3| PathSpan::Arc {
+            a,
+            center: p(2.0, 0.0),
+            axis: Vec3::new(0.0, 0.0, -1.0),
+            angle: std::f64::consts::FRAC_PI_2,
+        };
+        let mid_arc = [
+            quarter(p(0.0, 0.0)),
+            line(p(2.0, 2.0), p(2.0, -2.0)),
+            quarter(p(2.0, -2.0)),
+        ];
+        assert_eq!(PathSpan::closes(&mid_arc, 1e-6, smooth), Some(false));
+        let mut open = square(0.5);
+        if let Some(PathSpan::Line { b, .. }) = open.last_mut() {
+            *b = p(0.0, 0.49);
+        }
+        assert_eq!(PathSpan::closes(&open, 1e-6, smooth), None);
+    }
 
     /// A path leaving a right-angle corner along x, the mitre plane halving the corner (normal
     /// (1, 1, 0)/√2): a point `s` along it is `s/√2` beyond the plane, so it is first 1 beyond
