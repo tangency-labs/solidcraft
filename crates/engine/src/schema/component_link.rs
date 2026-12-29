@@ -339,7 +339,7 @@ impl<'de> Deserialize<'de> for InsertDesignParams {
         {
             return Err(D::Error::custom(whole(format!("give either {key} or {k}, not both"))));
         }
-        let keys: InsertDesignKeys = serde_path_to_error::deserialize(&value).map_err(|e| D::Error::custom(located(&e)))?;
+        let keys: InsertDesignKeys = super::path_de::deserialize_value(&value).map_err(|e| D::Error::custom(located(&e)))?;
         if keys.configuration_identity.is_some() && keys.configuration.is_none() {
             return Err(D::Error::custom(whole("`configuration_identity` requires an explicit, non-null `configuration`")));
         }
@@ -482,6 +482,11 @@ pub struct UpdateLinksKeys {
     /// Default `false`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allow_failing_features: Option<bool>,
+    /// A STEP part saved by a version that read an inch as 1 mm where the file writes it as a
+    /// complex instance (up to 0.73.0) keeps the size it was saved with, also where its file
+    /// changed. Default `false`: it gets its real size, with a warning.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keep_units: Option<bool>,
     /// For a linked design that was itself saved without the bodies of its linked designs: which
     /// of those files are read for them. `all` (the default): every file the caller may read.
     /// `folder`: only files in this design's folder or the linked design's own; a linked design
@@ -506,7 +511,7 @@ impl<'de> Deserialize<'de> for UpdateLinksParams {
         if value.get("component").is_some() && value.get("components").is_some() {
             return Err(D::Error::custom(whole("give `component` or `components`, not both")));
         }
-        serde_path_to_error::deserialize(&value).map(UpdateLinksParams).map_err(|e| D::Error::custom(located(&e)))
+        super::path_de::deserialize_value(&value).map(UpdateLinksParams).map_err(|e| D::Error::custom(located(&e)))
     }
 }
 
@@ -1102,7 +1107,7 @@ impl<'de> Deserialize<'de> for ReplaceWithLinkParams {
         if let Some(keys) = value.as_object_mut().filter(|o| o.contains_key("with")) {
             keys.remove("path");
         }
-        serde_path_to_error::deserialize(&value).map(ReplaceWithLinkParams).map_err(|e| D::Error::custom(located(&e)))
+        super::path_de::deserialize_value(&value).map(ReplaceWithLinkParams).map_err(|e| D::Error::custom(located(&e)))
     }
 }
 
