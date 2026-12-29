@@ -692,11 +692,33 @@ pub fn in_opening(
 }
 
 /// Whether two planes `[point, outward normal]` are one, facing the same way: neither's point is
-/// further than `tol` and the rounding of the points off the other.
+/// further off the other than `tol`, what the normals' own error makes over the distance between the
+/// points, and the rounding of the points themselves.
 fn same_plane([a, m]: [Vec3; 2], [b, n]: [Vec3; 2], tol: f64) -> bool {
-    let least = tol + 1e-9 * (a.length() + b.length());
+    let least = tol + 1e-9 * (b - a).length() + 64.0 * f64::EPSILON * (a.length() + b.length());
     m.dot(n) > 0.0
         && m.cross(n).length() <= CORNER * m.length() * n.length()
         && (b - a).dot(m).abs() <= least * m.length()
         && (b - a).dot(n).abs() <= least * n.length()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::same_plane;
+    use crate::Vec3;
+
+    /// Two walls a thousandth apart are two walls, and one wall given by two of its points is one,
+    /// wherever the part lies.
+    #[test]
+    fn walls_are_told_apart_the_same_way_far_from_the_origin() {
+        let normal = Vec3::new(1.0, 0.0, 0.0);
+        for far in [0.0, 1e3, 1e6] {
+            let at = Vec3::new(far, far, 0.0);
+            let beside = Vec3::new(far + 1e-3, far + 5.0, 2.0);
+            let along = Vec3::new(far, far + 5.0, 2.0);
+            assert!(!same_plane([at, normal], [beside, normal], 1e-6), "{far}");
+            assert!(same_plane([at, normal], [along, normal], 1e-6), "{far}");
+            assert!(!same_plane([at, normal], [along, -normal], 1e-6), "{far}");
+        }
+    }
 }
