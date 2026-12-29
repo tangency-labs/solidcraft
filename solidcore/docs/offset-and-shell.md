@@ -509,7 +509,9 @@ the corner is taken out for the inset, the two cylinders mated across it, and th
 from its apex on the axis down to the floor's inset is put back into the result
 (`tube_pinch/corners.rs`, as at a rounded outset's pinched rims). It is done only where no other
 face's inset can reach that piece, and the result is kept only where no wall measured in it is
-under d. A shell with no face open is still refused past r (`a_boss_with_a_rounded_foot_shells_past_its_upright_rounds`,
+under d. With no face open the hollow is a cavity of its own: the pieces are put back into the
+cavity's region (`topology/brep/p3.rs`, `opening_region`), and the mitres, nearer than d until they
+are cut off at the apex, are not taken for excess faces (`a_boss_with_a_rounded_foot_shells_past_its_upright_rounds`,
 `solidcore-ops/src/offset/tests.rs`).
 
 A chamfer that runs round a rounded corner has a sector of such a band there: one loop of four
@@ -849,6 +851,23 @@ back before the merge. The per-face work of those steps therefore does not grow 
 rest of the body, such as the walls of earlier threads in a plate. Copying the faces, the merge and
 the checks before and after the operation still visit every face.
 
+**Round walls beside a moved face.** The extension turns a cylinder, cone, sphere or torus on round
+its axis past either side by at most a quarter of the turn the face leaves open, so that it never
+laps itself. A plate's side that ends on a disc round the plate's corner leaves a quarter turn open
+there and may move by up to the disc's radius, past that share. So each corner of a face in a local
+operation gives the run round the axis from where it is to where the new surfaces beside it meet
+the face's own (`LocalReach::runs`, `offset_executive/reach/turns.rs`), and the extension holds the
+runs (`Surface::extended_sides_to_hold`). Where the quarter share holds them all, the extension is
+the same as without them; runs that together take the whole open turn ask nothing. On a torus they
+are held only where each end stays within its share of the open turn (`turn_share`, `runs_within`).
+A revolved arc that is no torus, or a torus an earlier move carried on, has no runs. An earlier move
+leaves a cylinder or cone a B-spline without its label too; it is read off its form again
+(`ConeForm`), so it has runs and goes on round its axis, not straight (#41816, #41831). The runs only
+say how far to extend, and decide nothing about the result, but for one refusal: a wall whose runs take
+the whole open turn has grown until its two ends meet, so it cannot have shrunk to nothing. Where
+the result has no face of it (the side touches the disc from inside, along one line), the body is
+refused (`closed_wall_lost`, `offset_executive/p1.rs`), as it would be the plate without the disc.
+
 **Tangent edges.** An edge whose faces were tangent in the input is extended and trimmed along its
 old line, unless the reach proves that the new surfaces, a plane and a quadric, cross in every
 normal section of the edge (`LocalReach::crossing`, `local_extension_reach`). The plane then cuts
@@ -870,6 +889,20 @@ its old edge, and the moved one runs on to meet it. Any other pair of curved fac
 of the proof that fails, stays refused (`OffsetFailure::TangentBranchUncertified`). An edge mated next to such a tangent edge, once that one is
 mated, ends at its new vertex (a lamina edge still ends at its vertex's image); where that vertex
 is not on the edge's curve, the mate is refused (`OffsetFailure::TangentEndOffCurve`).
+
+**A face that slides along its walls.** A half ball that ends a pin, or the half-round bottom of a
+slot, touches its walls along their common edges, so those edges cannot be found again as
+crossings. `transform_face` first asks `slide_face` (`topology/brep/slid_face.rs`), for a curved
+face moved without a turn. Where every face beside the moved one is a plane or a cylinder that the
+move runs along, and one of them at least is met smoothly, each wall's surface is the same after
+the move. The face, its edges and its vertices then move as one rigid piece, and the straight
+edges that end on it get longer or shorter; nothing is intersected. The body passes the local
+operation's own final gate, and no moved face or longer wall may run through another
+(`faces_through_others`). Any other move, a wall's straight edge used up, and a hollow or a
+separate piece whose box meets the box of the space the face passes through, is left to the local
+operation (`a_half_ball_on_a_pin_moves_along_the_pin`,
+`a_half_round_slot_bottom_moves_along_the_slots_sides` and
+`a_half_ball_does_not_move_through_another_face`, `solidcore-ops/src/offset/tests.rs`).
 
 **A plane crossing a kept rail.** At a three-face corner, a kept spline and a kept
 quadric can meet tangentially along an edge. The spline's UV trim identifies the
