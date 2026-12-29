@@ -139,6 +139,7 @@ pub mod sketch;
 pub mod space_section;
 pub mod split_curve;
 pub mod spread;
+pub mod standing;
 pub mod stepped_lines;
 pub mod strip;
 pub mod surf;
