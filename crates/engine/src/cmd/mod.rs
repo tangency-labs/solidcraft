@@ -639,6 +639,23 @@ pub(crate) fn newly_failing_joints(s: &Session, before: &BTreeSet<u64>) -> Vec<c
         .collect()
 }
 
+/// Put in a command's `reply` the joints the solve cannot apply now that it could `before` the
+/// command, as `failing_joints`, the field and the words of [`newly_failing_joints`]; nothing when
+/// there are none. Read from what the session's own solve after the command found, so it costs no
+/// solve of its own.
+pub(crate) fn add_failing_joints(reply: &mut Value, s: &Session, before: &crate::JointIssues) {
+    let broken = s.joint_issues().errors.iter().filter(|(id, _)| !before.errors.contains_key(id));
+    let failing: Vec<_> = broken
+        .filter_map(|(id, why)| {
+            let joint = s.doc.assembly.joints.iter().find(|joint| joint.id == *id)?;
+            Some(crate::schema::joints::JointProblem::plain(*id, joint.name.clone(), why.clone()))
+        })
+        .collect();
+    if let Some(out) = reply.as_object_mut().filter(|_| !failing.is_empty()) {
+        out.insert("failing_joints".into(), serde_json::json!(failing));
+    }
+}
+
 /// [`newly_failing_features`] with the history rolled back: the features after the marker are
 /// not built, so the whole history is checked, as it was (`before_doc`, its model `before`) and as
 /// it is now (#3471).
