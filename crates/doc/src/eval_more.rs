@@ -2174,7 +2174,7 @@ fn no_flange_edge(
     let closed = edges.first().filter(|_| body.is_none() && open_picks.first() == Some(&true)).and_then(|e| {
         st.surface_sheets
             .iter()
-            .filter(|s| sheet_within_component(doc, st, s, f.component))
+            .filter(|s| whose(doc, st, s, f.component) < 2)
             .find_map(|s| refuse_closed_pick(st, s, f.edge_names.first(), e.point.0, None).err())
     });
     closed.unwrap_or_else(|| no_free_edge(doc, st, body, edges.first().map(|e| e.point.0), f.component))
