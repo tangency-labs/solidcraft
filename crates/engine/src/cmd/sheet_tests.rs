@@ -18967,6 +18967,36 @@ fn edge_flange_feature_copies_keep_their_segments_on_a_leaning_edge() {
     }
 }
 
+/// #43327: the set-backs of a flange copied onto that leaning edge shorten with it. Mirrored, or turned
+/// half round (50, 0), an end at x on y = -40 is square across from 0.8 x + 22.5 along the edge. Set back
+/// 20 at both ends the flange is 60 long, from x = 20 to 80, and its copy 48, from 38.5 to 86.5. With
+/// the set-backs' own length it was 40 long, from 42.5 to 82.5.
+#[test]
+fn edge_flange_feature_copies_keep_their_ends_on_a_leaning_edge() {
+    let leaning = [[0.0, -77.5], [100.0, -2.5], [100.0, 40.0], [0.0, 40.0]];
+    let mirror = ("solid.mirror", json!({"features": ["F"], "plane": {"origin": [0, 0, 0], "normal": [0, 1, 0]}}));
+    let turn = ("solid.pattern.circular", json!({"features": ["F"], "axis": {"origin": [50, 0, 0], "dir": [0, 0, 1]}, "count": 2}));
+    // The first edge runs from x = 100 to 0: set back 20 and 30, the flange stands from x = 80 to 30.
+    for ((command, params), end_setback, from, to) in
+        [(&mirror, 20.0, 38.5, 86.5), (&turn, 20.0, 38.5, 86.5), (&mirror, 30.0, 46.5, 86.5), (&turn, 30.0, 38.5, 78.5)]
+    {
+        let what = format!("{command}, {end_setback} at the end");
+        let flange = json!({"edges": [[50, 40, 1]], "start_setback": 20, "end_setback": end_setback});
+        let mut s = plate_to_copy_a_flange_on(&leaning, flange, &[]);
+        run(&mut s, command, params.clone());
+        assert!(no_errors_or_warnings(&s), "{what}: {:?}", s.model.results);
+        let mut bends = bend_lengths(&mut s);
+        bends.sort_by(f64::total_cmp);
+        assert!(bends.len() == 2 && (bends[0] - (to - from)).abs() < 1e-6 && (bends[1] - (80.0 - end_setback)).abs() < 1e-6, "{what}: {bends:?}");
+        // In the middle of the wall, 0.5 in from the edge.
+        let wall = |along: f64| [0.8 * along - 0.3, 0.6 * along - 77.5 + 0.4, 10.0];
+        let points = [wall(from - 0.01), wall(from + 0.01), wall(to - 0.01), wall(to + 0.01)];
+        let got = run(&mut s, "inspect.classify_points", json!({"body": "Body1", "points": points}));
+        let found: Vec<&str> = got["results"].as_array().into_iter().flatten().filter_map(|r| r["class"].as_str()).collect();
+        assert_eq!(found, ["outside", "inside", "inside", "outside"], "{what}: {got}");
+    }
+}
+
 /// `flange-copied-to-a-rounded-edge-0.76.0.sc`, saved by the released SolidCraft 0.76.0, is the part of
 /// #43327: a flange 40 long, mirrored onto an edge whose corner was rounded by 10 before, where it came
 /// out 30 long. It opens as saved, says that it came out differently, and Undo shows both 40 long. The
