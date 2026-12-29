@@ -12,6 +12,8 @@ use serde_json::Value;
 use solidcraft_doc::drawing::hole_callout::{self as doc, MAX_DECIMALS};
 use solidcraft_doc::thread_forms::ThreadHand;
 
+use super::drawing_dimension::{FitToleranceParam, PlusMinusToleranceParam};
+
 /// A Hole feature, by its id.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HoleFeatureParam(pub u64);
@@ -55,6 +57,43 @@ impl JsonSchema for DecimalsParam {
     }
 }
 
+/// Only tolerances that leave the hole's nominal in the note.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum MeasurementToleranceParam {
+    Deviations(PlusMinusToleranceParam),
+    Fit(FitToleranceParam),
+}
+
+/// The precision and tolerance of one length. Either can be given alone.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(deny_unknown_fields)]
+pub struct MeasurementParam {
+    /// 0 to 6, default the callout's decimals. Inches keep at least 3.
+    #[serde(default)]
+    pub decimals: Option<DecimalsParam>,
+    /// Deviations from the nominal in the callout's unit, or an ISO 286 fit.
+    #[serde(default)]
+    pub tolerance: Option<MeasurementToleranceParam>,
+}
+
+/// Settings by the length shown, independent of the line it appears on.
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(deny_unknown_fields)]
+pub struct MeasurementsParam {
+    /// The drill diameter where the callout shows it.
+    #[serde(default)]
+    pub pilot_diameter: Option<MeasurementParam>,
+    /// Diameter of the counterbore only.
+    #[serde(default)]
+    pub counterbore_diameter: Option<MeasurementParam>,
+    /// Depth of the counterbore only, never the drill or thread depth.
+    #[serde(default)]
+    pub counterbore_depth: Option<MeasurementParam>,
+}
+
 /// What a drawing's callout of one Hole feature's hole says, worked out from the model. Read-only:
 /// nothing is saved and nothing is placed on a sheet. Works with a drawing open or with none.
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -74,6 +113,9 @@ pub struct CalloutParams {
     /// 0 to 6 (inches show at least 3). Default: 2, as a new dimension's.
     #[serde(default)]
     pub decimals: Option<DecimalsParam>,
+    /// Precision and tolerance overrides for individual measurements.
+    #[serde(default)]
+    pub measurements: Option<MeasurementsParam>,
     /// The content language of the words (`THRU`), a BCP 47 tag. Default: the open drawing's,
     /// else `en`.
     #[serde(default)]
@@ -228,6 +270,9 @@ pub struct CalloutResult {
     /// The lines joined by newlines.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
+    /// Settings without a matching measurement, or rounding outside the requested tolerance.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub measurement_warnings: Vec<String>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,

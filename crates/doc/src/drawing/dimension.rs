@@ -217,14 +217,14 @@ fn limits_shown_mm(d: &Dimension, value: f64, units: &str, format: LengthFormat,
 
 /// How many decimals a tolerance's two `numbers` print with, beside a number with `decimals`: as many as they
 /// need, `scale` turning them into the unit shown.
-fn tolerance_places(decimals: u8, numbers: [f64; 2], scale: f64) -> u8 {
+pub(super) fn tolerance_places(decimals: u8, numbers: [f64; 2], scale: f64) -> u8 {
     numbers.into_iter().fold(decimals, |places, number| places.max(needed_decimals(number * scale))).min(MAX_DECIMALS)
 }
 
 /// Whether showing `shown` for `value` leaves `value` outside the shown nominal's tolerance
 /// (`lower` to `upper` from it, all in model millimetres), as [`DimensionWarning::RoundingOutsideTolerance`]
 /// says for a decimal. A nominal rounding doesn't move never warns.
-fn shown_leaves_tolerance(value: f64, shown: f64, upper: f64, lower: f64) -> bool {
+pub(super) fn shown_leaves_tolerance(value: f64, shown: f64, upper: f64, lower: f64) -> bool {
     // Reading the fraction back through the unit's scale puts an unmoved nominal a few
     // floating-point steps away: allow for that, never a slack at the tolerance bounds.
     let roundoff = 2.0 * f64::EPSILON * shown.abs().max(value.abs());
@@ -5007,7 +5007,7 @@ fn label_prefix(kind: LabelKind) -> &'static str {
 }
 
 /// Whether `plus` and `minus` represent a symmetric ± tolerance (`plus == minus > 0`).
-fn is_symmetric(plus: f64, minus: f64) -> bool {
+pub(super) fn is_symmetric(plus: f64, minus: f64) -> bool {
     plus > 0.0 && (plus - minus).abs() <= 1e-12 * plus.abs().max(1.0)
 }
 

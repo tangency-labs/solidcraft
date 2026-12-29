@@ -8,7 +8,7 @@ use crate::schema::{ParamCheck, input_schema_for, output_schema_for};
 
 #[test]
 fn schemas_and_the_key_check_agree() {
-    assert_keys(input_schema_for::<CalloutParams>(), &["count", "decimals", "feature", "language", "point", "units"]);
+    assert_keys(input_schema_for::<CalloutParams>(), &["count", "decimals", "feature", "language", "measurements", "point", "units"]);
 }
 
 #[test]
@@ -19,6 +19,8 @@ fn strict_keeps_todays_errors() {
         ("drawing.hole_callout", json!({"feature": "Hole1"})),
         ("drawing.hole_callout", json!({"feature": 1, "decimals": 7})),
         ("drawing.hole_callout", json!({"feature": 1, "decimals": 2.5})),
+        ("drawing.hole_callout", json!({"feature": 1, "measurements": {"pilot_diameter": {"decimals": 7}}})),
+        ("drawing.hole_callout", json!({"feature": 1, "measurements": {"counterbore_depth": {"tolerance": {"plus": 1}}}})),
         ("drawing.hole_callout", json!({"feature": 1, "units": 5})),
         ("drawing.hole_callout", json!({"feature": 1, "language": 5})),
     ]);
@@ -40,6 +42,15 @@ fn replies_match_the_output_schema() {
         .clone();
     let replies = [
         run(&mut s, "drawing.hole_callout", json!({"feature": blind})),
+        run(&mut s, "drawing.hole_callout", json!({"feature": blind, "measurements": {"counterbore_depth": {"decimals": 3}}})),
+        run(
+            &mut s,
+            "drawing.hole_callout",
+            json!({"feature": through, "measurements": {
+                "pilot_diameter": {"tolerance": {"fit": "H7"}},
+                "counterbore_diameter": {"decimals": 1, "tolerance": {"plus": 0.01, "minus": 0.02}}
+            }}),
+        ),
         run(&mut s, "drawing.hole_callout", json!({"feature": through, "units": "in", "decimals": 3, "language": "de"})),
         run(&mut s, "drawing.hole_callout", json!({"feature": through, "point": null, "units": null, "decimals": null, "language": null})),
     ];

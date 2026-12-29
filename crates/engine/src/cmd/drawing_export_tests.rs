@@ -2380,6 +2380,37 @@ fn pdf_pages(bytes: &[u8]) -> Vec<([f64; 4], String)> {
         .collect()
 }
 
+/// The read-only command can be run again on a reopened model. A sheet note containing its
+/// returned text is a snapshot: check what a PDF reader gets from that note (#43555).
+#[test]
+fn callout_measurements_read_again_after_reopen_and_print_in_a_note() {
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"length": 60, "width": 30, "height": 30}));
+    let hole = run(
+        &mut s,
+        "solid.hole",
+        json!({
+            "position": [15, 15, 30], "diameter": 8.5, "type": "counterbore", "cb_diameter": 16, "cb_depth": 4
+        }),
+    );
+    run(&mut s, "drawing.create", json!({"units": "mm"}));
+    let request = json!({"feature": hole["feature"], "measurements": {
+        "pilot_diameter": {"decimals": 1, "tolerance": {"plus": 0.05, "minus": 0.05}},
+        "counterbore_diameter": {"decimals": 3, "tolerance": {"plus": 0.025, "minus": 0.015}},
+        "counterbore_depth": {"decimals": 0, "tolerance": {"plus": 0.1, "minus": 0}}
+    }});
+    let answer = run(&mut s, "drawing.hole_callout", request.clone());
+    run(&mut s, "drawing.note.add", json!({"anchor": {"sheet": "Sheet 1"}, "at": [50, 100], "content": answer["text"]}));
+    let drawing = s.open_drawing.unwrap();
+    let mut opened = reopened(&mut s, drawing, "callout-measurements.sc");
+    assert_eq!(run(&mut opened, "drawing.hole_callout", request)["text"], answer["text"]);
+    let pdf = exported(&mut opened, json!({"sheet": "Sheet 1", "format": "pdf", "stamp": false}));
+    let printed = pdf_text(&pdf).join("").replace(' ', "");
+    for value in ["8.5±0.05", "16.000+0.025/−0.015", "4+0.1/0"] {
+        assert!(printed.contains(value), "{value} missing from {printed}");
+    }
+}
+
 /// A sheet's PDF, read back: one page, its MediaBox the sheet's paper in points, its lines vector
 /// paths (moves, lines and strokes, no picture), its title block's text filled outlines. The same
 /// bytes twice, by id or by name, and written to a path.
