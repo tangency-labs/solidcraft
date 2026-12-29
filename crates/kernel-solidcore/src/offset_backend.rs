@@ -385,9 +385,30 @@ pub(crate) fn shell(b: &Body, open: &[Vec3], thickness: f64) -> Result<Body> {
     shell_with_walls(b, open, thickness).map(|(made, _)| made)
 }
 
+/// What a refused shell does about thinner walls.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ThinnerWalls {
+    /// It tries some, each a whole shell, and its message names one that builds.
+    Tried,
+    /// It is refused at once, for a caller that shows nobody the message.
+    Left,
+}
+
 /// [`crate::shell`] through SMLib, with each place where a feature it left solid leaves the wall
 /// thicker than asked.
 pub(crate) fn shell_with_walls(b: &Body, open: &[Vec3], thickness: f64) -> Result<(Body, Vec<solidcraft_kernel_api::ThickWall>)> {
+    shell_and_thinner(b, open, thickness, ThinnerWalls::Tried)
+}
+
+/// [`shell_with_walls`], a refusal of it with or without the thinner walls it tries for its message.
+/// With [`ThinnerWalls::Left`] bars whose open ends part ([`crate::bar_ends`], which shells longer ones
+/// so) are refused as they are too.
+pub(crate) fn shell_and_thinner(
+    b: &Body,
+    open: &[Vec3],
+    thickness: f64,
+    thinner: ThinnerWalls,
+) -> Result<(Body, Vec<solidcraft_kernel_api::ThickWall>)> {
     if !(thickness.is_finite() && thickness > 1e-6) {
         return Err(KernelError::Invalid("shell thickness must be positive".into()));
     }
@@ -470,6 +491,7 @@ pub(crate) fn shell_with_walls(b: &Body, open: &[Vec3], thickness: f64) -> Resul
             // rigor, left or tried, so the evaluation neither keeps nor settles that refusal
             // whatever its kind.
             let error = match failure {
+                _ if thinner == ThinnerWalls::Left => first,
                 // A fold the kernel bounds (the smallest radius the face curves at on the
                 // wall's side) is refused at once with that bound, as a fillet names the
                 // largest radius that fits: trying thinner walls instead cost a whole shell

@@ -13,12 +13,15 @@
 //! outside it, so they get the names they have when the ends part or overlap wholly.
 //!
 //! **Where it declines** (`None`: the shell is refused as before). The open faces are not all the
-//! flat faces of two ends, each square to the one cylinder at its rim, or no edge joins the two; that
-//! edge does not lie in the wall alone ([`solidcore_ops::measure::bar_ends_part_after`]); a face that
-//! is no part of the two bars reaches past an end, where the longer bars could meet it; a step of the
-//! above is refused; or the result is no valid body in as many pieces as the part, has no opening on
-//! one of the ends, or a face whose outer face is not told. Bars that are not round, and one bar with
-//! a slanted cut, are such cases; the offset itself has no rule for two openings that part.
+//! flat faces of two ends, each square to the one cylinder at its rim, or no edge joins the two; the
+//! part has a face besides the bars' sides, ends and bottoms, such as a hole across them or a plate they
+//! stand on (the longer bars' shell was refused for all of these that were tried, after as long a wait
+//! as the first); the ends' edge does not lie in the wall alone
+//! ([`solidcore_ops::measure::bar_ends_part_after`]); a bar's bottom reaches past an end, where the longer
+//! bars could meet it; a step of the above is refused; or the result is no valid body in as many pieces as
+//! the part, has no opening on one of the ends, or a face whose outer face is not told. Bars that are not
+//! round, and one bar with a slanted cut, are such cases; the offset itself has no rule for two openings
+//! that part.
 
 use std::collections::BTreeSet;
 
@@ -29,6 +32,7 @@ use solidcraft_geom::prelude::*;
 
 use crate::body::Body;
 use crate::history::{Change, FaceOrigin, FaceProv, History};
+use crate::offset_backend::{ThinnerWalls, shell_and_thinner};
 use crate::surface_kind::{FaceSurface, face_surface};
 use crate::{BoolOp, Result, record};
 
@@ -73,7 +77,8 @@ fn made(b: &Body, open: &[usize], wall: f64) -> Result<Option<(Body, History)>> 
             long = longer;
         }
         let tops = ends.each_ref().map(|e| e.centre + e.axis * more);
-        let (shelled, thick) = crate::offset_backend::shell_with_walls(&long, &tops, wall)?;
+        // Nobody sees this shell's refusal, so it tries no thinner walls for its message.
+        let (shelled, thick) = shell_and_thinner(&long, &tops, wall, ThinnerWalls::Left)?;
         if !thick.is_empty() {
             return Ok(None);
         }
@@ -100,8 +105,8 @@ fn made(b: &Body, open: &[usize], wall: f64) -> Result<Option<(Body, History)>> 
     .0
 }
 
-/// The two ends whose flat faces `open` are, all of them, with an edge between the two; `None` where
-/// they are anything else.
+/// The two ends whose flat faces `open` are, all of them, with an edge between the two, of a part that
+/// is two round bars and nothing else; `None` where they are anything else.
 fn ends(b: &Body, open: &[usize]) -> Result<Option<[End; 2]>> {
     let mut left: BTreeSet<usize> = open.iter().copied().collect();
     let mut found = Vec::new();
@@ -147,7 +152,15 @@ fn ends(b: &Body, open: &[usize]) -> Result<Option<[End; 2]>> {
     let shared = beside(&one.faces).iter().any(|f| two.faces.contains(f));
     // Every other face at either end is one of the bars' own.
     let of_the_bars = ends.iter().all(|e| beside(&e.faces).iter().all(|&f| ends.iter().any(|e| e.faces.contains(&f) || on_bar(b, f, e, 0.0))));
-    Ok((shared && of_the_bars).then_some(ends))
+    let nothing_else = || (0..b.face_count()).all(|f| ends.iter().any(|e| e.faces.contains(&f) || on_bar(b, f, e, 0.0) || is_bottom(b, f, e)));
+    Ok((shared && of_the_bars && nothing_else()).then_some(ends))
+}
+
+/// Whether face `f` of `body` is flat and faces the way a bar's bottom does, out of the bar of `end`
+/// against its axis. Told by its way alone: a flat of something else comes with sides that lie on
+/// neither bar.
+fn is_bottom(body: &Body, f: usize, end: &End) -> bool {
+    body.planar_face(f).is_some_and(|flat| cosine_between(flat.normal().into(), end.axis.into()) <= -ONE_WAY)
 }
 
 /// The flat faces of `body` in the plane `plane`, each with its normal out of the material. Told by
@@ -171,8 +184,8 @@ fn on_bar(body: &Body, f: usize, end: &End, wall: f64) -> bool {
         && distance_to_line(end.centre.into(), end.axis.into(), origin.into()) <= tolerance
 }
 
-/// Whether a face of `b` that is neither on one of the two bars nor one of their ends reaches past the
-/// plane of an end, by the corners of its box; `None` where the faces have no boxes.
+/// Whether a face of `b` that is neither on one of the two bars nor one of their ends, a bottom, reaches
+/// past the plane of an end, by the corners of its box; `None` where the faces have no boxes.
 fn reached_by_others(b: &Body, ends: &[End; 2]) -> Option<bool> {
     let boxes = b.face_boxes()?;
     Some(boxes.iter().enumerate().any(|(f, held)| {
@@ -386,5 +399,51 @@ mod tests {
         let open = [Vec3::new(-5.0, 0.0, 30.0), Vec3::new(9.6, 0.0, 30.0 - 0.6 * cos / sin)];
         let e = crate::offset_backend::shell(&cut, &open, 2.0).unwrap_err().to_string();
         assert!(e.contains("no longer meet at their corner"), "{e}");
+    }
+
+    /// Only a part that is two bars and nothing else is taken (#43343's review): with a hole across the
+    /// bars, or on a round plate, the longer bars' shell is refused too, and the wait for it was all this
+    /// added. Bars turned in space and a bar whose side is split in halves are taken.
+    #[test]
+    fn a_part_with_more_than_two_bars_is_declined_at_once() {
+        let sizes = [(13.0, 80.0), (13.0, 80.0)];
+        let (b, open) = (bars(17.0, sizes), flats(17.0, sizes));
+        let taken = |b: &Body, open: &[Vec3]| ends(b, &faces_at(b, open)).unwrap().is_some();
+        assert!(taken(&b, &open), "the bars alone");
+
+        let across = cylinder(Vec3::new(5.0, -40.0, 40.0), Vec3::new(0.0, 1.0, 0.0), 3.0, 80.0).unwrap();
+        let with_hole = crate::ops::boolean(&b, &across, BoolOp::Cut).unwrap().unwrap();
+        assert!(!taken(&with_hole, &open), "a hole across the bars");
+        let plate = cylinder(Vec3::new(0.0, 0.0, -10.0), Vec3::new(0.0, 0.0, 1.0), 30.0, 10.0).unwrap();
+        let on_plate = crate::ops::boolean(&b, &plate, BoolOp::Union).unwrap().unwrap();
+        assert!(!taken(&on_plate, &open), "bars on a round plate");
+
+        // The first bar along `up`, the second leaning towards `across`, both unit and square to each other.
+        let (up, across) = (Vec3::new(0.36, 0.48, 0.8), Vec3::new(0.8, -0.6, 0.0));
+        let (sin, cos) = 17.0_f64.to_radians().det_sin_cos();
+        let upright = cylinder(Vec3::ZERO, up, 13.0, 80.0).unwrap();
+        let leaning = cylinder(Vec3::ZERO, across * sin + up * cos, 13.0, 80.0).unwrap();
+        let turned = crate::ops::boolean(&upright, &leaning, BoolOp::Union).unwrap().unwrap();
+        assert!(taken(&turned, &open.map(|p| across * p.x + up * p.z)), "bars turned in space");
+
+        // A plane through the first bar's axis halves its side.
+        let middle = Plane { origin: Vec3::ZERO, x: Vec3::new(0.8, 0.6, 0.0), y: Vec3::new(0.0, 0.0, 1.0) };
+        let side = faces_at(&b, &[Vec3::new(-13.0, 0.0, 40.0)]);
+        let halves = crate::splitface::split_faces(&b, &side, &crate::SplitTool::Plane(middle)).unwrap();
+        assert!(halves.face_count() > b.face_count(), "{} faces of {}", halves.face_count(), b.face_count());
+        assert!(taken(&halves, &open), "a side in halves");
+    }
+
+    /// The shell of the longer bars says nothing of thinner walls, for nobody sees it. The user's own does:
+    /// on a round plate these bars are refused at 2 mm and build at 0.5.
+    #[test]
+    fn only_the_shell_asked_for_tries_thinner_walls() {
+        let sizes = [(13.0, 80.0), (13.0, 80.0)];
+        let plate = cylinder(Vec3::new(0.0, 0.0, -10.0), Vec3::new(0.0, 0.0, 1.0), 30.0, 10.0).unwrap();
+        let b = crate::ops::boolean(&bars(17.0, sizes), &plate, BoolOp::Union).unwrap().unwrap();
+        let refusal = |thinner| shell_and_thinner(&b, &flats(17.0, sizes), 2.0, thinner).unwrap_err().to_string();
+        let (tried, left) = (refusal(ThinnerWalls::Tried), refusal(ThinnerWalls::Left));
+        assert!(tried.contains("a wall of 0.5 mm builds"), "{tried}");
+        assert!(!left.contains("builds"), "{left}");
     }
 }
