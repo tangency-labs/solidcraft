@@ -4430,7 +4430,6 @@ mod tests {
         let slot = |x: f64, past: Region2| Slot {
             panel: 0,
             region: rect(x, x + 2.0, 2.0, 6.0),
-            outline: vec![rect(x, x + 2.0, 2.0, 6.0)],
             past: vec![past],
             along: Vec2::new(1.0, 0.0),
         };
