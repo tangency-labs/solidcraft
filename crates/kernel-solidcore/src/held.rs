@@ -19,12 +19,22 @@ use solidcraft_kernel_api::HeldBody;
 /// A held body and its record once made ([`crate::body::RecordCell::Held`]).
 pub(crate) struct HeldCell {
     pub(crate) body: Arc<dyn HeldBody>,
-    /// The record once made, and why the body did not give one when it did not.
-    made: OnceLock<(Arc<Brep>, Option<String>)>,
+    /// The record once made ([`HeldCell::record`]).
+    made: OnceLock<Made>,
     reads: AtomicU64,
     /// The topology the kernel gave, numbered into canonical order, once asked for; `None` when
     /// it gives none or gives one that does not hold together (the record answers then).
     topology: OnceLock<Option<(crate::topology::Topology, crate::topology::Numbering)>>,
+}
+
+/// What came of asking a held body for its record.
+struct Made {
+    record: Arc<Brep>,
+    /// Why the body did not give one, when it did not.
+    failure: Option<String>,
+    /// What the record does not hold of the body, by its own indices, where solidcore read it from
+    /// the neutral model.
+    not_kept: Vec<solidcraft_kernel_api::NotKept>,
 }
 
 impl std::fmt::Debug for HeldCell {
@@ -64,11 +74,13 @@ impl HeldCell {
         self.topology.get().and_then(Option::as_ref).map(|(_, n)| n)
     }
 
-    /// The record, exported the first time it is read; every read counted at `at`. A body that
-    /// does not export (or panics exporting), or exports a record that fails the record check,
-    /// reads as an empty record, and every operation on it is refused with why
-    /// ([`HeldCell::failure`], [`crate::Body::require_brep`]): never taken as a body with nothing
-    /// in it.
+    /// The record, exported the first time it is read; every read counted at `at`. Where the
+    /// kernel gives no records ([`solidcraft_kernel_api::BackendError::Unsupported`]), solidcore
+    /// reads the body from the neutral model ([`crate::crossing::record_of`]), and what that did
+    /// not keep is named ([`HeldCell::not_kept`]). A body that does not export (or panics
+    /// exporting), or exports a record that fails the record check, reads as an empty record, and
+    /// every operation on it is refused with why ([`HeldCell::failure`],
+    /// [`crate::Body::require_brep`]): never taken as a body with nothing in it.
     pub(crate) fn record(&self, at: &'static Location<'static>) -> &Arc<Brep> {
         self.reads.fetch_add(1, Ordering::Relaxed);
         note(at, false);
@@ -79,24 +91,42 @@ impl HeldCell {
                 let backend = self.body.backend();
                 log::trace!("the record of a body {backend} holds is made, read at {}:{}", at.file(), at.line());
                 let made = crate::guard("held body export", || {
-                    let out = self.body.export().map_err(crate::KernelError::from)?;
-                    crate::body::solid_record(out.record)
+                    let (record, not_kept) = match self.body.export() {
+                        Ok(out) => (out.record, Vec::new()),
+                        // Read once for all who ask, so not under the token of the one asking first.
+                        Err(none @ solidcraft_kernel_api::BackendError::Unsupported(_)) => solidcraft_smlib::stop::unstoppable(|| {
+                            crate::watch::scoped(None, || solidcraft_kernel_api::asked::bypassed(|| crate::crossing::record_of(self)))
+                        })?
+                        .ok_or_else(|| crate::KernelError::from(none))?,
+                        Err(e) => return Err(e.into()),
+                    };
+                    Ok((crate::body::solid_record(record)?, not_kept))
                 });
                 match made {
-                    Ok(record) => (Arc::new(record), None),
+                    Ok((record, not_kept)) => {
+                        for lost in &not_kept {
+                            log::info!("a body {backend} holds did not cross whole to solidcore: {lost}");
+                        }
+                        Made { record: Arc::new(record), failure: None, not_kept }
+                    }
                     Err(e) => {
                         let why = format!("the body {backend} holds gives no record ({e})");
                         log::error!("{why}");
-                        (Arc::new(crate::body::empty_record()), Some(why))
+                        Made { record: Arc::new(crate::body::empty_record()), failure: Some(why), not_kept: Vec::new() }
                     }
                 }
             })
-            .0
+            .record
+    }
+
+    /// What the record, once made, does not hold of the body.
+    pub(crate) fn not_kept(&self) -> &[solidcraft_kernel_api::NotKept] {
+        self.made.get().map_or(&[], |made| &made.not_kept)
     }
 
     /// Why the body gave no record, once its record was read and it did not.
     pub(crate) fn failure(&self) -> Option<&str> {
-        self.made.get().and_then(|(_, why)| why.as_deref())
+        self.made.get().and_then(|made| made.failure.as_deref())
     }
 
     /// Whether the record was made.

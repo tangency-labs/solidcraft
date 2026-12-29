@@ -25,7 +25,7 @@ pub use scx_cadir_model as neutral;
 /// A body written in the neutral model ([`HeldBody::to_neutral`]).
 #[derive(Clone, Debug, PartialEq)]
 pub struct NeutralBody {
-    /// The model: this body alone, a model body for each of its solids, one for its sheets, one for
+    /// The model, in any order: this body alone, a model body for each of its solids, one for its sheets, one for
     /// its wire edges in no solid and one for its free vertices.
     pub model: neutral::Model,
     /// Each face of the body, by its id in [`HeldBody::topology`], with the id of the model face
@@ -33,6 +33,11 @@ pub struct NeutralBody {
     pub faces: Vec<(u64, String)>,
     /// Each edge of the body, wire edges too, by its id in [`HeldBody::topology`], with the id of
     /// the model edge it is written as. One to one.
+    ///
+    /// An edge of no length (the pole of a sphere, the tip of a cone) is no edge here, nor in the
+    /// body's topology, its history or its mesh: a record has none, and every edge after it would
+    /// have another number there. Its loop closes at the vertex, and a loop of nothing else is that
+    /// vertex ([`crate::HeldLoop::Vertex`]).
     pub edges: Vec<(u64, String)>,
     /// What the model does not hold of the body, by the body's own ids.
     pub not_kept: Vec<NotKept>,

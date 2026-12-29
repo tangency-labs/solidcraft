@@ -706,6 +706,18 @@ lazy, so a body another kernel made exports it only when something asks for it.
   hand-over that was stopped is made again by the next operation; one that failed is not. A kernel
   that reads neither is asked once per body, after the body was written. The record stays the first
   choice as long as a kernel reads it.
+- **A kernel that gives no record writes its body in the neutral model.** Where `HeldBody::export`
+  answers `BackendError::Unsupported`, solidcore reads what `HeldBody::to_neutral` writes, the first
+  time something asks for the body's record (`crossing::record_of`). The body was numbered by its
+  kernel's topology, and its history and names use those numbers. A kernel may write the model in any
+  order, so the record is put in the topology's (`own_order::in_own_order`), by the ids that cross
+  with the faces and edges; the vertices follow from the edges. A record that is put together
+  otherwise is refused with the reason. An edge of no length (a sphere's pole, a cone's tip) has no
+  number: a record has no such edge, so a kernel that keeps one leaves it out of the topology, the
+  history and the mesh it gives. (The scx adapter on the branch `scx-prototype` lists them in its
+  topology; that is not to be carried over.) What did not cross whole is
+  kept (`adopt::record_not_kept`) and logged. An export that failed in any other way is a failure as
+  before: the model is not tried.
 
 ### Exact bodies: crossing in memory
 
