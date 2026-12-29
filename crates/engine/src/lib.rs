@@ -1625,6 +1625,16 @@ impl ComputedCommands {
         Ok(reply)
     }
 
+    /// Run one more command on the computed copy, after the ones it holds, as a step and an undo step
+    /// of its own. One that fails is not among them.
+    pub fn execute_after(&mut self, id: &str, params: &Value) -> Result<()> {
+        let stop = self.computed.stop.clone();
+        let step = stop.within(|| ComputedCommand::run(&mut self.computed, id, params))?;
+        self.step_undo = None;
+        self.steps.push(step);
+        Ok(())
+    }
+
     /// The design as the computed commands leave it.
     pub fn computed_doc(&self) -> &Arc<Document> {
         &self.computed.doc
@@ -1713,6 +1723,13 @@ impl ComputedCommands {
         computed.selection_all_bodies = session.selection_all_bodies;
         source.selection.clone_from(&session.selection);
         source.selection_all_bodies = session.selection_all_bodies;
+    }
+
+    /// Commands that select what they made whatever was selected before them (a paste): a pick made
+    /// in `session` while they ran is no reason to compute them again.
+    pub fn whatever_is_selected(&mut self, session: &Session) {
+        self.source.selection.clone_from(&session.selection);
+        self.source.selection_all_bodies = session.selection_all_bodies;
     }
 
     fn selection_is_current(&self, session: &Session) -> bool {
@@ -1942,6 +1959,9 @@ pub struct Session {
     /// Opened read-only (`doc.open {read_only}`, the "open elsewhere" notice): saving to its own
     /// file is refused; Save As to another file is how its changes are kept.
     pub read_only: bool,
+    /// `read_only` is set only because the file was read-only on disk, not because the open asked
+    /// for it: the design can be saved again once the file can ([`Session::recheck_read_only`]).
+    pub read_only_on_disk: bool,
     /// The provenance records the open file carries; a signed save appends one to them.
     pub provenance_chain: Option<solidcraft_io::ProvenanceChain>,
     /// The last provenance verification of this design, when one was asked for.
@@ -2238,6 +2258,13 @@ pub struct Session {
     /// For each join in [`Self::clipboard`], the pieces it had split off its targets as it was
     /// copied (`cmd::component_clone::split_off`).
     pub(crate) clipboard_splits: std::collections::BTreeMap<u64, Vec<(String, String)>>,
+    /// For each feature in [`Self::clipboard`] that picks faces or edges by name, the names of those
+    /// on bodies the copied features made on their own, as they were copied: a paste gives the copy
+    /// these names, pointed at the pasted features (#43004).
+    pub(crate) clipboard_names: std::collections::BTreeMap<u64, std::collections::BTreeSet<String>>,
+    /// The copied features that split a body the copied features made on their own: only there does a
+    /// copy's order of the pieces go by the same names as its original's.
+    pub(crate) clipboard_splits_own: std::collections::BTreeSet<u64>,
     /// The design [`Self::clipboard`] was copied from, as it was then: what its bodies have been
     /// renamed to since is read from the two designs (#39383).
     pub(crate) clipboard_doc: Option<Arc<Document>>,
@@ -2433,6 +2460,7 @@ struct DesignFile {
     source_path: Option<String>,
     disk: Option<solidcraft_io::design_lock::FileStamp>,
     read_only: bool,
+    read_only_on_disk: bool,
     provenance_chain: Option<solidcraft_io::ProvenanceChain>,
     provenance: Option<solidcraft_io::ProvenanceReport>,
     user_named: bool,
@@ -2492,6 +2520,7 @@ impl DesignFile {
             source_path: s.source_path.clone(),
             disk: s.disk,
             read_only: s.read_only,
+            read_only_on_disk: s.read_only_on_disk,
             provenance_chain: s.provenance_chain.clone(),
             provenance: s.provenance.clone(),
             user_named: s.user_named,
@@ -2520,6 +2549,7 @@ impl DesignFile {
         s.source_path = self.source_path;
         s.disk = self.disk;
         s.read_only = self.read_only;
+        s.read_only_on_disk = self.read_only_on_disk;
         s.provenance_chain = self.provenance_chain;
         s.provenance = self.provenance;
         s.user_named = self.user_named;
@@ -3453,6 +3483,7 @@ impl Session {
             checkpoint_list: NEXT_UID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             disk: None,
             read_only: false,
+            read_only_on_disk: false,
             provenance_chain: None,
             provenance: None,
             signing_allowed: false,
@@ -3543,6 +3574,8 @@ impl Session {
             clipboard_ups: Default::default(),
             clipboard_picks: Default::default(),
             clipboard_splits: Default::default(),
+            clipboard_names: Default::default(),
+            clipboard_splits_own: Default::default(),
             clipboard_doc: None,
             sketch_clipboard: None,
             appearance_clipboard: None,
@@ -4336,7 +4369,7 @@ impl Session {
 
     /// `picks` without those naming a feature, placement, joint origin or body this design no
     /// longer has.
-    pub(crate) fn surviving_picks(&self, picks: &[Sel]) -> Vec<Sel> {
+    pub fn surviving_picks(&self, picks: &[Sel]) -> Vec<Sel> {
         let world = picks.iter().any(|pick| pick.body_name().is_some()).then(|| self.world_state().ok()).flatten();
         let survives = |pick: &&Sel| match pick {
             Sel::Feature { id } => self.doc.feature(*id).is_some(),
@@ -8079,6 +8112,7 @@ impl Session {
             checkpoint_list: self.checkpoint_list,
             disk: self.disk,
             read_only: self.read_only,
+            read_only_on_disk: self.read_only_on_disk,
             provenance_chain: self.provenance_chain.clone(),
             provenance: self.provenance.clone(),
             signing_allowed: false,
@@ -8178,6 +8212,8 @@ impl Session {
             clipboard_ups: self.clipboard_ups.clone(),
             clipboard_picks: self.clipboard_picks.clone(),
             clipboard_splits: self.clipboard_splits.clone(),
+            clipboard_names: self.clipboard_names.clone(),
+            clipboard_splits_own: self.clipboard_splits_own.clone(),
             clipboard_doc: self.clipboard_doc.clone(),
             sketch_clipboard: self.sketch_clipboard.clone(),
             appearance_clipboard: self.appearance_clipboard.clone(),
@@ -8387,6 +8423,7 @@ impl Session {
             checkpoint_list: self.checkpoint_list,
             disk: None,
             read_only: self.read_only,
+            read_only_on_disk: self.read_only_on_disk,
             provenance_chain: None,
             provenance: None,
             signing_allowed: false,
@@ -8482,6 +8519,8 @@ impl Session {
             clipboard_ups: Default::default(),
             clipboard_picks: Default::default(),
             clipboard_splits: Default::default(),
+            clipboard_names: Default::default(),
+            clipboard_splits_own: Default::default(),
             clipboard_doc: None,
             sketch_clipboard: None,
             appearance_clipboard: None,
@@ -8724,8 +8763,13 @@ impl Session {
         }
         // Visibility may have changed while the worker ran. Undoing its first command must
         // restore that current view, including sketches, folders and joint glyphs.
-        if let Some(before) = prepared.computed.undo.first_mut() {
-            before.visibility.clone_from(&self.visibility);
+        let shown = &prepared.source.visibility;
+        for (n, before) in prepared.computed.undo.iter_mut().enumerate() {
+            if n == 0 || before.visibility == *shown {
+                before.visibility.clone_from(&self.visibility);
+            } else {
+                rebase_view(&mut before.visibility, &self.visibility, shown);
+            }
         }
         for step in &prepared.steps {
             // Every command folded into the step, in order, as a replay runs them: the first from
@@ -9956,6 +10000,19 @@ fn merge_view(live: &mut Visibility, start: &Visibility, ran: Visibility) {
     if ran.before_isolate.is_some() != start.before_isolate.is_some() || live.before_isolate == start.before_isolate {
         live.before_isolate = ran.before_isolate;
     }
+}
+
+/// A later undo snapshot `step` of a computation that began at `start`, with `live`'s changes since:
+/// what [`merge_view`] merges, here. The hidden bodies and occurrences, folders, joint origins and
+/// the opacity stay the computation's: `accept_computed` rebases those, by the names it gave them.
+/// Pinned by `a_hide_made_while_commands_computed_stays_in_each_undo_step`.
+fn rebase_view(step: &mut Visibility, live: &Visibility, start: &Visibility) {
+    let ran = step.clone();
+    let mut view = live.clone();
+    merge_view(&mut view, start, ran.clone());
+    merge_hidden(&mut view.hidden_weld_symbols, &start.hidden_weld_symbols, &ran.hidden_weld_symbols);
+    let Visibility { hidden_bodies, hidden_occurrences, disabled_occurrences, hidden_folders, hidden_joint_origins, opacity, .. } = ran;
+    *step = Visibility { hidden_bodies, hidden_occurrences, disabled_occurrences, hidden_folders, hidden_joint_origins, opacity, ..view };
 }
 
 /// A computation's undo snapshot `step` (which began at `start`) with `live`'s changes since:

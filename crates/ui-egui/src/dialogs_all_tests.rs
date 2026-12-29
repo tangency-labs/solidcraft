@@ -2681,6 +2681,23 @@ fn surface_chamfer_asks_for_its_reference_surface_with_two_sizes_only() {
 }
 form_case!(thicken, "surface.thicken", ["Thickness", "Direction", "Operation"]);
 form_case!(surface_extend, "surface.extend", ["Extent Type", "Distance", "Continuity"]);
+/// Extend's rows per Extent Type: Back to Bounds has nothing more to choose, and Each Other its
+/// Continuity only.
+#[test]
+fn surface_extend_rows_follow_the_extent_type() {
+    use crate::dialogs_surface::Surf;
+    let own = ["Angle", "Flip", "ui.extend_target_too"];
+    let extent = |back: bool, mutual: bool| {
+        move |d: &mut Dialog| {
+            if let Kind::Surface(Surf::Extend { bounds, each_other, .. }) = &mut d.kind {
+                (*bounds, *each_other) = (back, mutual);
+            }
+        }
+    };
+    check_form_with("surface.extend", &["Extent Type", "Distance", "Type", "Continuity"], &own, extent(false, false));
+    check_form_with("surface.extend", &["Extent Type"], &[&["Distance", "Type", "Continuity"][..], &own].concat(), extent(true, false));
+    check_form_with("surface.extend", &["Extent Type", "Continuity"], &[&["Distance", "Type"][..], &own].concat(), extent(false, true));
+}
 form_case!(surface_trim, "surface.trim", []);
 form_case!(surface_untrim, "surface.untrim", ["Holes"]);
 form_case!(split_face, "solid.split_face", []);
@@ -3248,6 +3265,34 @@ fn surface_extend_editor_keeps_the_edge_a_parameter_moved() {
         }
         assert_eq!(shown(&mut h), before, "{rise}: OK without a change moved the extension");
     }
+}
+
+/// Made higher than wide, the sheet gives its top edge's number to the right-hand edge, and the
+/// extension warns of it (#37158). The window shows the edge the extension uses, through its middle
+/// (100, 0, 70). OK takes the edge shown as picked, as picking it again would: the sheet, extended
+/// by 10 mm to x = 110, stays, and the warning goes.
+#[test]
+fn surface_extend_editor_takes_the_edge_it_shows_as_picked() {
+    let mut h = Harness::new();
+    h.app.run("parameters.add", json!({"name": "H", "expression": "60 mm"})).unwrap();
+    h.app.run("sketch.create", json!({"plane": "XY", "name": "S"})).unwrap();
+    h.app.run("sketch.line", json!({"points": [[0, 0], [100, 0]]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("surface.extrude", json!({"sketch": "S", "curves": ["l1"], "distance": "H", "body_name": "Sheet"})).unwrap();
+    let id = h.app.run("surface.extend", json!({"body": "Sheet", "edges": [[50, 0, 60]], "distance": 10})).unwrap()["feature"].as_u64().unwrap();
+    h.app.run("parameters.change", json!({"name": "H", "expression": "140 mm"})).unwrap();
+    let warning = |h: &Harness| h.app.session.model.result(id).and_then(|r| r.warning.clone()).unwrap_or_default();
+    assert!(warning(&h).contains("[50, 0, 60] (now the edge through [100, 0, 70])"), "{}", warning(&h));
+    h.app.edit_feature(id);
+    let commands = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    crate::dialogs::roll_marker(&mut h.app, None).unwrap();
+    for (name, sent) in commands {
+        h.app.run(&name, sent.clone()).unwrap_or_else(|e| panic!("{name} {sent}: {e:?}"));
+    }
+    let measured = h.app.run("inspect.measure", json!({})).unwrap();
+    let max = |axis: usize| measured["bodies"][0]["bbox"]["max"][axis].as_f64().unwrap();
+    assert!((max(0) - 110.0).abs() < 1e-6 && (max(2) - 140.0).abs() < 1e-6, "{measured}");
+    assert_eq!(warning(&h), "");
 }
 
 /// Edit Feature of a Draft in a turned component sends its pull direction in the same world
