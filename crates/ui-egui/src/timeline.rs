@@ -713,27 +713,37 @@ fn reveal_once(ui: &egui::Ui, reveal: &mut Option<usize>, holds: bool, rect: Rec
 /// Check what deleting `ids` takes with it or makes fail (off the window thread when that takes a
 /// while, #2678), then delete them or ask first.
 pub(crate) fn delete_features(app: &mut SolveApp, ids: Vec<u64>) {
-    let checks = ids.iter().map(|id| ("timeline.dependents".to_string(), json!({ "feature": id }))).collect();
+    let checks = delete_checks(app, &ids);
     app.check_delete(checks, crate::deferred::AfterCheck::Timeline { features: ids, groups: Vec::new() });
+}
+
+/// The check before `ids` are deleted: all of them at once, so the history after them is built once
+/// and not once for each (#6958).
+fn delete_checks(app: &SolveApp, ids: &[u64]) -> Vec<(String, Value)> {
+    if ids.is_empty() {
+        return Vec::new();
+    }
+    vec![("timeline.dependents".to_string(), crate::delete::checked_as_preferred(app, json!({ "features": ids })))]
 }
 
 /// Delete timeline folders with their features (`contents`, nested folders' included) after the
 /// same check as [`delete_features`] (#7219).
 pub(crate) fn delete_folders(app: &mut SolveApp, groups: Vec<ObjectId>, contents: Vec<u64>) {
-    let checks = contents.iter().map(|id| ("timeline.dependents".to_string(), json!({ "feature": id }))).collect();
+    let checks = delete_checks(app, &contents);
     app.check_delete(checks, crate::deferred::AfterCheck::Timeline { features: contents, groups });
 }
 
-/// [`delete_features`] once each feature's `timeline.dependents` report is in; `groups` are
-/// timeline folders deleted with them.
+/// [`delete_features`] once its `timeline.dependents` report is in; `groups` are timeline folders
+/// deleted with them.
 pub(crate) fn delete_checked_features(app: &mut SolveApp, ids: Vec<u64>, groups: Vec<ObjectId>, reports: &[Value]) {
-    // Each report is about one feature alone, so it names the others being deleted too: those
-    // go anyway and are left out of the confirmation.
+    // The features being deleted go anyway and are left out of the confirmation.
     let deleting: Vec<&str> = ids.iter().filter_map(|id| app.session.doc.feature(*id)).map(|f| f.name.as_str()).collect();
     let mut with = std::collections::BTreeSet::new();
     let mut fail = std::collections::BTreeSet::new();
     let mut canvases = std::collections::BTreeSet::new();
+    let mut unchecked = Vec::new();
     for deps in reports {
+        unchecked.extend(crate::delete::unchecked_to_name(app, deps));
         // (a canvas is no feature: one with a deleted feature's name is still listed)
         canvases.extend(crate::delete::names(deps, "lost_canvases"));
         for (key, output) in [("deleted_with_it", &mut with), ("would_fail", &mut fail)] {
@@ -748,16 +758,18 @@ pub(crate) fn delete_checked_features(app: &mut SolveApp, ids: Vec<u64>, groups:
             );
         }
     }
-    if with.is_empty() && fail.is_empty() && canvases.is_empty() {
-        let _ = app.run_heavy("timeline.delete", delete_params(&ids, &groups));
+    if with.is_empty() && fail.is_empty() && canvases.is_empty() && unchecked.is_empty() {
+        let params = crate::delete::checked_as_preferred(app, delete_params(&ids, &groups));
+        let _ = app.run_heavy("timeline.delete", params);
     } else {
-        app.dialog = Some(crate::dialogs::Dialog::confirm_delete_many(
+        let asked = crate::dialogs::Dialog::confirm_delete_many(
             ids,
             groups,
             with.into_iter().collect(),
             fail.into_iter().collect(),
             canvases.into_iter().collect(),
-        ));
+        );
+        app.dialog = Some(asked.naming_unchecked(unchecked));
     }
 }
 
@@ -4810,6 +4822,55 @@ mod tests {
             h.app.run("edit.undo", json!({})).unwrap();
             assert_eq!(names(&h), ["First", "Second", "Third"], "left: {left}");
         }
+    }
+
+    /// Several features are checked in one go before they are deleted. With Design's "Check deletes
+    /// only up to the history marker", the features after the marker are left out: the confirmation
+    /// names them, its box stops that note, and what the delete is known to break is still asked
+    /// about (#6958).
+    #[test]
+    fn a_delete_in_a_rolled_back_history_can_leave_the_later_features_unchecked() {
+        let mut h = three_boxes(true);
+        h.app.run("solid.box", json!({"length": 30, "width": 30, "height": 5, "corner": [200, 0, 0], "operation": "new", "name": "Plate"})).unwrap();
+        for (name, x) in [("Early", 210), ("Late", 220)] {
+            let cut = json!({"base": [x, 10, -1], "radius": 2, "height": 10, "operation": "cut", "name": name});
+            h.app.run("solid.cylinder", cut).unwrap();
+        }
+        let id = |h: &Harness, name: &str| h.app.session.doc.find_feature(name).unwrap().id;
+        let (first, second, plate) = (id(&h, "First"), id(&h, "Second"), id(&h, "Plate"));
+        assert_eq!(super::delete_checks(&h.app, &[first, second]).len(), 1, "one check for both");
+        h.app.run("timeline.roll_to", json!({"position": 5})).unwrap();
+        h.settle();
+        let asked = |h: &Harness| match h.app.dialog.as_ref().map(|dialog| &dialog.kind) {
+            Some(crate::dialogs::Kind::ConfirmDelete { fail, unchecked, .. }) => Some((fail.clone(), unchecked.clone())),
+            _ => None,
+        };
+        let list = |names: &[&str]| names.iter().map(|name| name.to_string()).collect::<Vec<_>>();
+        // As before: the whole history is checked.
+        assert!(!h.app.preferences.delete_check_to_marker);
+        super::delete_features(&mut h.app, vec![plate]);
+        assert_eq!(asked(&h), Some((list(&["Early", "Late"]), Vec::new())));
+        h.app.dialog = None;
+        h.app.preferences.delete_check_to_marker = true;
+        super::delete_features(&mut h.app, vec![plate]);
+        assert_eq!(asked(&h), Some((list(&["Early"]), list(&["Late"]))));
+        h.app.dialog = None;
+        // Nothing is known to go or fail with these: only the note asks.
+        super::delete_features(&mut h.app, vec![first, second]);
+        assert_eq!(asked(&h), Some((Vec::new(), list(&["Late"]))));
+        h.frames(3);
+        let again = crate::scenario::handle_at("sketch_palette:toggle:delete_unchecked_again").expect("the box under the note");
+        h.call("ui.click", json!({"x": again.x, "y": again.y}));
+        assert!(!h.app.preferences.delete_names_unchecked);
+        assert!(h.app.session.doc.feature(first).is_some(), "ticking the box deletes nothing");
+        h.app.dialog = None;
+        super::delete_features(&mut h.app, vec![plate]);
+        assert_eq!(asked(&h), Some((list(&["Early"]), Vec::new())), "a known failure is still asked about");
+        h.app.dialog = None;
+        super::delete_features(&mut h.app, vec![first, second]);
+        assert_eq!(asked(&h), None, "deleted without a question");
+        h.settle();
+        assert!(h.app.session.doc.feature(first).is_none() && h.app.session.doc.feature(second).is_none());
     }
 
     /// With the timeline showing one component's features, the entry counts and deletes that

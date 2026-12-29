@@ -25,7 +25,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new("selection.delete", "De
     .contract(&DELETE_CONTRACT)
     .output(output_schema_for::<SelectionDeleteResult>)
     .params(
-        "items?: [selection items including {type: joint_origin, name}]; components?, occurrences?, canvases?, point_clouds?, joints?: [ids or names] (an occurrence goes alone while its component has others; a component's last occurrence takes the component with it, with its subcomponents, occurrences and features, as component.delete does);preserve_projection_link?: bool (default false, passed to sketch.delete including dry_run); dry_run?: bool → deleted, emptied_ink_sketches (if any), deleted_occurrences (if any: [{occurrence, name}], those asked for and those their component took), deleted_joints, deleted_joint_origins (if any, by name), would_fail, would_fail_joints (if any: names of joints and mates that solved and now cannot, a lost face or origin), lost_canvases (if any: names of canvases that take their size and place from a sketch that went), skipped (one undo step). With a drawing open, items are its views, annotations (feature control frames, datum features and weld annotations too), tables, placed symbols and placed images ({type: drawing, drawing, object}); each view takes its annotations and placed symbols with it; a view with views projected or cut from it is refused, naming them, unless they are in items or contents: delete takes them too → views, dimensions, balloons, notes, tables, centre_marks, centre_lines, centre_circles, tags, placed_symbols, sketches, fills, images?, feature_frames?, datum_features?, weld_annotations?: [the ids that went], deleted: the names of the views that went with those asked for",
+        "items?: [selection items including {type: joint_origin, name}]; components?, occurrences?, canvases?, point_clouds?, joints?: [ids or names] (an occurrence goes alone while its component has others; a component's last occurrence takes the component with it, with its subcomponents, occurrences and features, as component.delete does);preserve_projection_link?: bool (default false, passed to sketch.delete including dry_run); dry_run?: bool; to_marker?: bool (default false; with the history rolled back, check only the features before the marker) → deleted, emptied_ink_sketches (if any), deleted_occurrences (if any: [{occurrence, name}], those asked for and those their component took), deleted_joints, deleted_joint_origins (if any, by name), would_fail, unchecked (if any: the features after the marker, not checked), would_fail_joints (if any: names of joints and mates that solved and now cannot, a lost face or origin), lost_canvases (if any: names of canvases that take their size and place from a sketch that went), skipped (one undo step). With a drawing open, items are its views, annotations (feature control frames, datum features and weld annotations too), tables, placed symbols and placed images ({type: drawing, drawing, object}); each view takes its annotations and placed symbols with it; a view with views projected or cut from it is refused, naming them, unless they are in items or contents: delete takes them too → views, dimensions, balloons, notes, tables, centre_marks, centre_lines, centre_circles, tags, placed_symbols, sketches, fills, images?, feature_frames?, datum_features?, weld_annotations?: [the ids that went], deleted: the names of the views that went with those asked for",
     )];
 
 /// Run another command's body inside this one (so the whole delete is one undo step).
@@ -152,6 +152,7 @@ fn delete_in_drawing(s: &mut Session, p: &Value, items: &[Sel]) -> Result<Value>
             deleted_joint_origins: Vec::new(),
             bodies: Vec::new(),
             would_fail: Vec::new(),
+            unchecked: Vec::new(),
             would_fail_joints: Vec::new(),
             lost_canvases: Vec::new(),
             skipped: Vec::new(),
@@ -319,6 +320,7 @@ fn delete_in_drawing(s: &mut Session, p: &Value, items: &[Sel]) -> Result<Value>
         deleted_joint_origins: Vec::new(),
         bodies: Vec::new(),
         would_fail: Vec::new(),
+        unchecked: Vec::new(),
         would_fail_joints: Vec::new(),
         lost_canvases: Vec::new(),
         skipped: Vec::new(),
@@ -722,7 +724,7 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
         done = true;
     }
     if !features.is_empty() {
-        sub(s, "timeline.delete", json!({ "features": features }))?;
+        sub(s, "timeline.delete", json!({ "features": features, "to_marker": p.get("to_marker") }))?;
         // The sketch itself went, and with it the copies its pattern released.
         if s.active_sketch.is_none() {
             released.clear();
@@ -823,10 +825,10 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
     s.forget_removed_bodies(taken);
     // Features after a rolled-back marker count too (#3471), except during a
     // sketch-only edit: Finish Sketch reports those failures (#24256).
-    let broken = if sketch_only {
-        super::edit::newly_broken(&before, &s.model, &|_| false)
+    let (broken, unchecked) = if sketch_only {
+        (super::edit::newly_broken(&before, &s.model, &|_| false), Vec::new())
     } else {
-        super::edit::newly_broken_in_history(&before_doc, &before, &s.doc, &s.model)
+        super::edit::newly_broken_as_asked(p, &before_doc, &before, &s.doc, &s.model)
     };
     let would_fail: Vec<String> = broken.into_iter().map(|(name, _)| name).collect();
     let would_fail_joints: Vec<String> = super::newly_failing_joints(s, &joints_failing).into_iter().map(|j| j.name).collect();
@@ -844,6 +846,7 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
         deleted_joint_origins,
         bodies,
         would_fail,
+        unchecked,
         would_fail_joints,
         lost_canvases: before_doc.canvases_losing_sketch(&s.doc),
         skipped,
@@ -984,6 +987,64 @@ mod tests {
         // Deleting anyway (rolled back) still reports what it broke.
         let done = run(&mut s, "selection.delete", json!({"items": [{"type": "body", "name": body}]}));
         assert_eq!(done["would_fail"], json!(["Hole"]), "{done}");
+    }
+
+    /// #6958: with `to_marker` a delete in a rolled-back history, its dry run and
+    /// `timeline.dependents` build nothing after the marker: they name what they left unchecked, and
+    /// still say what fails before it. Rolling on shows the failure left for later.
+    #[test]
+    fn a_delete_checked_to_the_marker_builds_nothing_after_it() {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 20]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"distance": 5, "name": "Plate"}));
+        run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [60, 0, 0], "operation": "new", "name": "Spare"}));
+        for (name, x) in [("First", 10), ("Second", 20), ("Third", 30), ("Idle", 35)] {
+            run(&mut s, "solid.cylinder", json!({"base": [x, 10, -1], "radius": 2, "height": 10, "operation": "cut", "name": name}));
+        }
+        run(&mut s, "timeline.suppress", json!({"feature": "Idle", "suppressed": true}));
+        let id = |s: &Session, name: &str| s.doc.find_feature(name).unwrap().id;
+        let (plate, spare) = (id(&s, "Plate"), id(&s, "Spare"));
+        let items = json!([{"type": "feature", "id": plate}, {"type": "feature", "id": spare}]);
+        // First is before the marker, Second and Third after it.
+        run(&mut s, "timeline.roll_to", json!({"position": 4}));
+        *s.model.cache.lock().unwrap() = solidcraft_doc::EvalCache::default();
+        let cached = |s: &Session| s.model.cache.lock().map(|c| c.len()).unwrap_or(0);
+        let doc = s.doc.clone();
+        let deps = run(&mut s, "timeline.dependents", json!({"features": [plate, spare], "to_marker": true}));
+        assert_eq!((&deps["would_fail"], &deps["unchecked"]), (&json!(["First"]), &json!(["Second", "Third"])), "{deps}");
+        assert_eq!(deps["deleted_with_it"], json!([]), "the two asked about are not named: {deps}");
+        let dry = run(&mut s, "selection.delete", json!({"items": items, "dry_run": true, "to_marker": true}));
+        assert_eq!((&dry["would_fail"], &dry["unchecked"]), (&json!(["First"]), &json!(["Second", "Third"])), "{dry}");
+        assert_eq!(*s.doc, *doc, "the checks change nothing");
+        let to_marker = cached(&s);
+        // Without it the whole history is checked, as before, and nothing is left unchecked.
+        let whole = run(&mut s, "timeline.dependents", json!({"features": [plate, spare]}));
+        assert_eq!(whole["would_fail"], json!(["First", "Second", "Third"]), "{whole}");
+        assert!(whole.get("unchecked").is_none(), "{whole}");
+        assert!(cached(&s) > to_marker, "the later features were built only now");
+        for (command, params, fails) in [
+            ("timeline.delete", json!({"features": [plate, spare], "to_marker": true}), "failing"),
+            ("selection.delete", json!({"items": items, "to_marker": true}), "would_fail"),
+        ] {
+            let done = run(&mut s, command, params);
+            assert_eq!(done["unchecked"], json!(["Second", "Third"]), "{command}: {done}");
+            assert_eq!(done[fails].as_array().map(Vec::len), Some(1), "{command}: {done}");
+            run(&mut s, "timeline.roll_to", json!({}));
+            assert!(s.model.result(id(&s, "Third")).is_some_and(|r| r.error.is_some()), "{command}: shown once the marker moves on");
+            run(&mut s, "timeline.roll_to", json!({"position": 2}));
+            run(&mut s, "edit.undo", json!({}));
+            while s.doc.feature(plate).is_none() {
+                run(&mut s, "edit.undo", json!({}));
+            }
+            run(&mut s, "timeline.roll_to", json!({"position": 4}));
+        }
+        // At the end of the history there is nothing to leave out.
+        run(&mut s, "timeline.roll_to", json!({}));
+        let end = run(&mut s, "timeline.dependents", json!({"feature": plate, "to_marker": true}));
+        assert_eq!(end["would_fail"], json!(["First", "Second", "Third"]), "{end}");
+        assert!(end.get("unchecked").is_none(), "{end}");
     }
 
     /// Deleting a dimension of a sketch with a rolled-back history after it (#7253): the sketch

@@ -346,6 +346,14 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                 });
             });
         });
+        ui_kit::settings_section(ui, "delete_checks", tr!(app, "prefs.delete_checks"), |ui| {
+            let to_marker = setting::delete_check_to_marker(app, ui);
+            crate::scenario::publish_target("prefs:delete_check_to_marker", to_marker.rect);
+            ui.add_enabled_ui(app.preferences.delete_check_to_marker, |ui| {
+                let names = setting::delete_names_unchecked(app, ui);
+                crate::scenario::publish_target("prefs:delete_names_unchecked", names.rect);
+            });
+        });
         ui_kit::settings_section(ui, "linked_designs", tr!(app, "prefs.linked_designs"), |ui| {
             let response = setting::update_changed_links(app, ui);
             crate::scenario::publish_target("prefs:update_changed_links", response.rect);

@@ -152,7 +152,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .key("Delete")
         .contract(&DELETE_CONTRACT)
         .output(crate::schema::output_schema_for::<TimelineDeleteResult>)
-        .params("feature: id|name | features: [id|name] | groups: [timeline folder ids] (a folder goes with all its features, joints and nested folders; one undo step; a sketch takes its dependent features with it) → deleted: [feature ids]; joints?: [joint ids]; groups?: [folder ids deleted]; failing?: [{feature, error}] (later features that worked and now fail); warnings?: [{feature, warning}] (the features whose warning the delete gave, changed or ended: the warning now, null when it ended); failing_joints?: [{joint, name, why}] (joints and mates that solved and now cannot, a lost face or origin)"),
+        .params("feature: id|name | features: [id|name] | groups: [timeline folder ids] (a folder goes with all its features, joints and nested folders; one undo step; a sketch takes its dependent features with it) ; to_marker?: bool (default false; with the history rolled back, check only the features before the marker) → deleted: [feature ids]; joints?: [joint ids]; groups?: [folder ids deleted]; unchecked?: [names of the features after the marker, not checked]; failing?: [{feature, error}] (later features that worked and now fail); warnings?: [{feature, warning}] (the features whose warning the delete gave, changed or ended: the warning now, null when it ended); failing_joints?: [{joint, name, why}] (joints and mates that solved and now cannot, a lost face or origin)"),
     CommandSpec::new("timeline.rename", "Rename", crate::checked!("timeline.rename", rename))
         .icon("rename")
         .contract(&RENAME_CONTRACT)
@@ -240,7 +240,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .noundo()
         .contract(&DEPENDENTS_CONTRACT)
         .output(crate::schema::output_schema_for::<TimelineDependentsResult>)
-        .params("feature: id|name → deleted_with_it, would_fail (features), lost_canvases (if any: canvases that take their size and place from a sketch that would go)"),
+        .params("feature: id|name | features: [id|name] (checked as one delete); to_marker?: bool (default false; with the history rolled back, check only the features before the marker) → deleted_with_it, would_fail (features), unchecked (if any: the features after the marker, not checked), lost_canvases (if any: canvases that take their size and place from a sketch that would go)"),
     CommandSpec::new("timeline.suppress", "Suppress Feature", crate::checked!("timeline.suppress", suppress))
         .icon("suppress")
         .contract(&SUPPRESS_CONTRACT)
@@ -974,9 +974,12 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
     let placed = s.placed_names_of_deleted((&placed_doc, &placed_state), &gone_bodies);
     let made = made.into_iter().filter(|(f, _)| gone_ids.contains(f)).map(|(_, name)| name);
     s.forget_deleted_bodies(deleted_bodies.into_iter().chain(placed).chain(made).collect());
-    let failing = match &rolled_back {
-        Some((before_doc, before)) => super::newly_failing_in_history(s, before_doc, before),
-        None => super::newly_failing_features(s, &worked),
+    let (failing, unchecked) = match &rolled_back {
+        Some((before_doc, before)) => {
+            let (broken, unchecked) = newly_broken_as_asked(p, before_doc, before, &s.doc, &s.model);
+            (broken.into_iter().map(|(feature, error)| super::FailingFeature { feature, error }).collect(), unchecked)
+        }
+        None => (super::newly_failing_features(s, &worked), Vec::new()),
     };
     let failing_joints = super::newly_failing_joints(s, &joints_failing);
     let out = TimelineDeleteResult {
@@ -986,6 +989,7 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
         failing: (!failing.is_empty()).then_some(failing),
         warnings: Vec::new(),
         failing_joints: Some(failing_joints).filter(|f| !f.is_empty()),
+        unchecked,
         param_warnings: Vec::new(),
     };
     reply(cmd, out)
@@ -4875,6 +4879,27 @@ pub(super) fn newly_broken_in_history(
     newly_broken_in_history_with_left_out(before_doc, before, after_doc, after, false)
 }
 
+/// [`newly_broken_in_history`], or with `to_marker` in a delete's `p` only up to the history marker,
+/// and the names of the features after it that this left unchecked: those that build something.
+/// Building them again can take minutes, only to ask about the delete (#6958); moving the marker on
+/// checks them.
+pub(super) fn newly_broken_as_asked(
+    p: &Value,
+    before_doc: &solidcraft_doc::Document,
+    before: &solidcraft_doc::Model,
+    after_doc: &solidcraft_doc::Document,
+    after: &solidcraft_doc::Model,
+) -> (Vec<(String, String)>, Vec<String>) {
+    if let Some(marker) = after_doc.marker
+        && p.get("to_marker").and_then(Value::as_bool) == Some(true)
+        && !only_constraints_changed(before_doc, before, after_doc, after)
+    {
+        let unchecked = after_doc.features.iter().skip(marker).filter(|f| !f.suppressed).map(|f| f.name.clone()).collect();
+        return (newly_broken(before, after, &|_| false), unchecked);
+    }
+    (newly_broken_in_history(before_doc, before, after_doc, after), Vec::new())
+}
+
 fn newly_broken_in_history_with_left_out(
     before_doc: &solidcraft_doc::Document,
     before: &solidcraft_doc::Model,
@@ -7874,18 +7899,31 @@ fn keep_end_plate_ends(
 
 fn dependents(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "timeline.dependents";
-    let id = feature_id(s, p.get("feature"), cmd)?;
+    let keys = name_or_id_values(cmd, p, "features")?;
+    if keys.is_empty() && p.get("feature").is_none() {
+        // The refusal a missing `feature` has always had.
+        feature_id(s, None, cmd)?;
+    }
+    let ids = keys.iter().chain(p.get("feature")).map(|v| feature_id(s, Some(v), cmd)).collect::<Result<Vec<_>>>()?;
     let mut next = (*s.doc).clone();
-    let gone = next.delete_feature(id)?;
+    let mut gone = Vec::new();
+    for id in &ids {
+        // One may have gone with another already.
+        if next.feature(*id).is_some() {
+            gone.extend(next.delete_feature(*id)?);
+        }
+    }
     // On a copy of the session's model, which shares its evaluation cache (#2678): the features
     // before this one are reused rather than recomputed, and the delete that usually follows
     // finds the ones after it already computed.
     let mut after = s.model.clone();
     after.evaluate(&next);
-    let names = |ids: &[u64]| -> Vec<String> { ids.iter().filter(|x| **x != id).filter_map(|x| s.doc.feature(*x).map(|f| f.name.clone())).collect() };
-    let broken: Vec<String> = newly_broken_in_history(&s.doc, &s.model, &next, &after).into_iter().map(|(n, _)| n).collect();
+    let names =
+        |all: &[u64]| -> Vec<String> { all.iter().filter(|x| !ids.contains(x)).filter_map(|x| s.doc.feature(*x).map(|f| f.name.clone())).collect() };
+    let (broken, unchecked) = newly_broken_as_asked(p, &s.doc, &s.model, &next, &after);
+    let broken: Vec<String> = broken.into_iter().map(|(n, _)| n).collect();
     let lost_canvases = s.doc.canvases_losing_sketch(&next);
-    reply(cmd, TimelineDependentsResult { deleted_with_it: names(&gone), would_fail: broken, lost_canvases, param_warnings: Vec::new() })
+    reply(cmd, TimelineDependentsResult { deleted_with_it: names(&gone), would_fail: broken, unchecked, lost_canvases, param_warnings: Vec::new() })
 }
 
 #[cfg(test)]

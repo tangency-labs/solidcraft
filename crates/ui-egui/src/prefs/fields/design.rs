@@ -23,6 +23,13 @@ macro_rules! design_preferences {
             default_projection: Projection = Projection::Third, PAGE_DESIGN;
             /// Units of new designs.
             default_units: String = "mm".into(), PAGE_DESIGN;
+            /// With the history rolled back, deleting checks only the features before the marker, and says
+            /// which later ones it left out (#6958). Off (the default): the whole history is built again to
+            /// check them all, as before.
+            delete_check_to_marker: bool = false, PAGE_DESIGN => check_id_help("prefs.delete_check_to_marker", "prefs.delete_check_to_marker_tip");
+            /// A delete checked only up to the marker names the features it left out and asks first. Off:
+            /// it asks only when something is known to go or fail with it ("Don't show this note again").
+            delete_names_unchecked: bool = true, PAGE_DESIGN => check_id("prefs.delete_names_unchecked");
             /// The folder Save and Save As open in for a design that has never been saved (#5522). Empty:
             /// the folder last used, as before. The desktop app reads it; the web app has no folders.
             designs_folder: String = String::new(), PAGE_DESIGN;
