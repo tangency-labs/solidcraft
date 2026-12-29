@@ -273,7 +273,10 @@ messages go as one prompt, in order, when the turn ends normally.
 - **New chat** (the header button, **Ctrl+Shift+L** / **Cmd+Shift+L** with the chat focused)
   stops what runs, clears the conversation, the queue and the files on the chips, and starts a
   fresh session on the same agent, keeping the agent and its mode. It asks first when a message
-  is running or queued, or files are waiting. The design's undo history is untouched.
+  is running or queued, or files are waiting. With an AI provider, a script or batch it stops
+  halfway is undone as with **Stop**, and the new conversation starts by saying so, or by saying
+  that the steps stay because you changed the design in the meantime. The design's undo history is
+  otherwise untouched.
 
 When you change the design yourself between two messages (a parameter, a feature, an undo, the
 History marker), your next message tells the agent so first, in a short note the conversation
