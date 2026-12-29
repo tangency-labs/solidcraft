@@ -221,11 +221,17 @@ fn describe(r: NetworkSurfaceRefusal, u: &[BoundaryCurve], v: &[BoundaryCurve]) 
             unsupported(format!("{} is closed: Tangent or Curvature continuity on a closed curve; set it to Position", label(curve)))
         }
         R::ConditionsBothWays => unsupported("continuity conditions on curves of both directions with fewer than two curves in one of them".into()),
-        R::CurvatureBothWays => unsupported("curvature (G2) continuity on curves of both directions; use Tangent there".into()),
-        R::CreasedCorner { u: uc, v: vc, degrees } => invalid(format!(
-            "the faces along {} and {} meet at {degrees:.2}° where the two curves cross: no surface is tangent to both faces there; set one of the two curves to Position",
+        R::CreasedCorner { u: uc, v: vc, at, degrees } => invalid(format!(
+            "the faces along {} and {} meet at {degrees:.2}° where the two curves cross, at {}: no surface is tangent to both faces there; set one of the two curves to Position",
             label(uc),
-            label(vc)
+            label(vc),
+            point_text(Vec3::from(at))
+        )),
+        R::CornerBends { u: uc, v: vc, at, difference } => invalid(format!(
+            "the faces along {} and {} bend differently where the two curves cross, at {}: their curvatures differ by up to {difference:.5} /mm there, and no surface has both; set one of the two curves to Tangent",
+            label(uc),
+            label(vc),
+            point_text(Vec3::from(at))
         )),
         R::CornerNotFitted { u: uc, v: vc, off } => unsupported(format!(
             "the surface where {} and {} meet (off by {off:.2e} at the best fit) can't be fitted closely enough: their faces bend too differently there",
@@ -323,8 +329,8 @@ fn edge_chain(body: &Body, at: &[Vec3]) -> Result<crate::surfaces::Chain> {
 /// of edges) are rings round a tube: the surface is closed round them, its face on one seam edge
 /// (the first curve across); closed curves both ways, a direction of closed and open curves, and
 /// continuity on a closed curve are refused (#34061). Conditions on curves of both directions
-/// need two curves each way and G1 only, and are refused where the two faces at a corner have
-/// no common tangent plane.
+/// need two curves each way, and are refused where the two faces at a corner have no common
+/// tangent plane or, with G2 on both, bend differently there (#40199).
 pub fn boundary_surface(u: &[BoundaryCurve], v: &[BoundaryCurve]) -> Result<Body> {
     boundary_surface_noted(u, v).map(|(body, _)| body)
 }
