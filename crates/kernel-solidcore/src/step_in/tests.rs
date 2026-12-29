@@ -16,6 +16,7 @@ fn recent_step_lookups_survive_more_than_four_live_imports() {
             tree: Vec::new(),
             warnings: Vec::new(),
             report: ImportReport::default(),
+            representations: Vec::new(),
             schema: String::new(),
             system: String::new(),
             preprocessor: String::new(),
@@ -3607,6 +3608,7 @@ fn check_job(body: &Body, name: &str, times: usize) -> checks::Job {
         closed: true,
         file_faces: n,
         face_origin: (0..n as u64).collect(),
+        face_numbers: None,
         refused: None,
         split_edges: 0,
     });
@@ -3632,6 +3634,7 @@ fn part_jobs(body: &Body, placements: &[M4]) -> (Vec<checks::Job>, checks::Heals
         closed: true,
         file_faces: n,
         face_origin: (0..n as u64).collect(),
+        face_numbers: None,
         refused: None,
         split_edges: 0,
     });
@@ -4279,6 +4282,52 @@ fn hand_written_part_in_inches_with_colour() {
     assert_eq!(imp.tree[0].name, "Widget");
 }
 
+/// #33773: a cube of 1 file unit whose unit is the inch, its conversion factor written as a
+/// complex instance in the alphabetical record order ISO 10303-21 gives, an empty
+/// `LENGTH_MEASURE_WITH_UNIT()` before the `MEASURE_WITH_UNIT` that holds 25.4 mm. It comes in as
+/// the same cube as with the factor written as a simple instance: 25.4 mm on a side, 25.4³ =
+/// 16387.064 mm³. It once came in as a 1 mm cube, the inch read as 1 mm, with no warning.
+#[test]
+fn an_inch_written_as_a_complex_instance_reads_as_an_inch() {
+    let old = StepReadMode { complex_unit_factors: false, ..Default::default() };
+    let cube = |factor: &str, mode: StepReadMode| {
+        let mut t = String::from(HEAD);
+        t += "#8=PRODUCT_DEFINITION_CONTEXT('part definition',#9,'design');\n#9=APPLICATION_CONTEXT('');\n";
+        t += &cube_entities();
+        t += &context(
+            20,
+            &format!(
+                "(CONVERSION_BASED_UNIT('INCH',#30)LENGTH_UNIT()NAMED_UNIT(*));\n#30={factor};\n#31=(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.))"
+            ),
+        );
+        t += &product(50, "Widget");
+        t += "#60=ADVANCED_BREP_SHAPE_REPRESENTATION('',(#101),#20);\n#61=SHAPE_DEFINITION_REPRESENTATION(#54,#62);\n#62=SHAPE_REPRESENTATION('',(),#20);\n#63=SHAPE_REPRESENTATION_RELATIONSHIP('','',#62,#60);\n";
+        t += TAIL;
+        let imp = step_import_selection_shared_mode(&t, None, mode).unwrap();
+        assert!(imp.warnings.is_empty(), "{factor}: {:?}", imp.warnings);
+        assert_eq!(imp.bodies.len(), 1, "{factor}");
+        measure(&imp.bodies[0].body).unwrap()
+    };
+    let inch = 25.4f64;
+    for factor in [
+        "LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE(25.4),#31)",
+        "(LENGTH_MEASURE_WITH_UNIT()MEASURE_WITH_UNIT(LENGTH_MEASURE(25.4),#31))",
+        "(LMWU()MSWTUN(LENGTH_MEASURE(25.4),#31))",
+        "(length_measure_with_unit()measure_with_unit(length_measure(25.4),#31))",
+    ] {
+        let m = cube(factor, StepReadMode::default());
+        assert_eq!(m.faces, 6, "{factor}");
+        assert!(rel(m.volume, inch.det_powi(3)) < 1e-9, "{factor}: volume {}", m.volume);
+        assert!(rel(m.area, 6.0 * inch * inch) < 1e-9, "{factor}: area {}", m.area);
+        assert!(m.bbox.max.dist(Vec3::new(inch, inch, inch)) < 1e-9, "{factor}: {:?}", m.bbox);
+        // An import of a design saved before #33773 keeps the size it had, in the same session: the
+        // inch it could not read was 1 mm.
+        let side = if factor.starts_with('(') { 1.0 } else { inch };
+        let kept = cube(factor, old);
+        assert!(rel(kept.volume, side.det_powi(3)) < 1e-9, "{factor}: kept volume {}", kept.volume);
+    }
+}
+
 /// A part whose length unit the file leaves out, or writes so it cannot be sized, is read as it
 /// always was (a millimetre, or the metre of an unknown prefix); the import's warnings now say so,
 /// with the size it read. A unit that can be read says nothing.
@@ -4647,6 +4696,423 @@ fn ap242_tessellation_stands_in_for_an_exact_solid_that_cannot_be_read() {
         assert_eq!(imp.tree[0].bodies, [0]);
         assert!(imp.warnings.iter().any(|w| w.contains("not imported")), "{:?}", imp.warnings);
     }
+}
+
+const CENTIMETRES: &str = "(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.CENTI.,.METRE.))";
+/// The part's exact shape: the cube #101, given by #61.
+const EXACT: &str = "#60=ADVANCED_BREP_SHAPE_REPRESENTATION('',(#101),#20);\n#61=SHAPE_DEFINITION_REPRESENTATION(#54,#60);\n";
+/// The same part as triangles: the mesh `LOD_1` #770, given by #761, and `LOD_2` #790, given by #764.
+const LOD_1: &str = "#760=TESSELLATED_SHAPE_REPRESENTATION('LOD_1',(#770),#20);\n#761=SHAPE_DEFINITION_REPRESENTATION(#54,#760);\n";
+const LOD_2: &str = "#763=TESSELLATED_SHAPE_REPRESENTATION('LOD_2',(#790),#20);\n#764=SHAPE_DEFINITION_REPRESENTATION(#54,#763);\n";
+const LOD_1_IS_ALTERNATIVE: &str = "#762=NAME_ATTRIBUTE('alternative shape representation',#761);\n";
+const LOD_2_IS_ALTERNATIVE: &str = "#765=NAME_ATTRIBUTE('alternative shape representation',#764);\n";
+
+/// An AP242 part 'Block', a cube of side 1 in `unit`, given by those of its `shapes` listed: an
+/// exact solid, a mesh of 12 triangles and a coarser one (a tetrahedron, a sixth of the cube).
+fn shaped_block(unit: &str, shapes: &[&str]) -> String {
+    let mesh = BOX_FACES.replace(",2.,", ",1.,").replace(",3.)", ",1.)");
+    tessellated_plate(unit, "TESSELLATED_SOLID('',(#781,#782,#783),$)")
+        .replace("'Plate'", "'Block'")
+        .replace("#760=TESSELLATED_SHAPE_REPRESENTATION('',(#770),#20);\n#761=SHAPE_DEFINITION_REPRESENTATION(#54,#760);\n", "")
+        .replace(BOX_FACES, &mesh)
+        .replace(
+            TAIL,
+            &format!(
+                "{}#790={TETRAHEDRON};\n#771=COORDINATES_LIST('',4,((0.,0.,0.),(1.,0.,0.),(0.,1.,0.),(0.,0.,1.)));\n{}{TAIL}",
+                cube_entities(),
+                shapes.concat()
+            ),
+        )
+}
+
+/// Each of the import's bodies: whether it is a mesh, and its volume.
+fn kinds_and_volumes(imp: &StepImport) -> Vec<(bool, f64)> {
+    imp.bodies.iter().map(|b| (b.body.is_mesh(), measure(&b.body).unwrap().volume)).collect()
+}
+
+/// Each shape the import lists: its name, whether it is a mesh, whether it came in.
+fn listed(imp: &StepImport) -> Vec<(&str, bool, bool)> {
+    assert!(imp.representations.iter().all(|s| s.part == "Block"), "{:?}", imp.representations);
+    imp.representations.iter().map(|s| (s.name.as_str(), s.tessellated, s.used)).collect()
+}
+
+const BOTH_COUNT: &str =
+    "part 'Block' came in as an exact body and a mesh body, and both count towards its mass; if they show the same shape, delete one of them";
+
+/// #36644: a part the file gives as an exact solid and as a mesh it names an alternative comes in
+/// once. Of meshes alone the main one does. A mesh and a solid with nothing to say that they are
+/// the same shape both come in, and the import says that both count.
+#[test]
+fn a_part_with_alternative_shapes_comes_in_once() {
+    let linked = LOD_1.replace("#770", "#772") + "#772=TESSELLATED_SOLID('',(#781,#782,#783),#101);\n";
+    for (unit, side) in [(CENTIMETRES, 10.0_f64), (INCHES, 25.4)] {
+        let (exact, mesh) = ((false, side.det_powi(3)), (true, side.det_powi(3)));
+        let used = ("", false, true);
+        let cases: [(&[&str], &[(bool, f64)], &[(&str, bool, bool)], &[&str]); 7] = [
+            (&[EXACT], &[exact], &[], &[]),
+            (&[EXACT, LOD_1, LOD_1_IS_ALTERNATIVE], &[exact], &[used, ("LOD_1", true, false)], &[]),
+            (
+                &[EXACT, LOD_1, LOD_2, LOD_1_IS_ALTERNATIVE, LOD_2_IS_ALTERNATIVE],
+                &[exact],
+                &[used, ("LOD_1", true, false), ("LOD_2", true, false)],
+                &[],
+            ),
+            (&[EXACT, &linked], &[exact], &[], &[]),
+            (&[LOD_1, LOD_2, LOD_2_IS_ALTERNATIVE], &[mesh], &[("LOD_1", true, true), ("LOD_2", true, false)], &[]),
+            (&[EXACT, LOD_1], &[mesh, exact], &[], &[BOTH_COUNT]),
+            // An attribute of no shape changes nothing.
+            (&[EXACT, LOD_1, "#762=NAME_ATTRIBUTE('alternative shape representation',#999);\n"], &[mesh, exact], &[], &[BOTH_COUNT]),
+        ];
+        for (shapes, bodies, representations, warnings) in cases {
+            let imp = step_import(&shaped_block(unit, shapes)).unwrap();
+            let got = kinds_and_volumes(&imp);
+            let mut want = bodies.to_vec();
+            let mut sorted = got.clone();
+            want.sort_by_key(|(mesh, _)| *mesh);
+            sorted.sort_by_key(|(mesh, _)| *mesh);
+            assert_eq!(sorted.len(), want.len(), "{shapes:?}: {:?}", imp.warnings);
+            assert!(sorted.iter().zip(&want).all(|(a, b)| a.0 == b.0 && rel(a.1, b.1) < 1e-9), "{shapes:?}: {got:?}");
+            assert_eq!(listed(&imp), representations, "{shapes:?}");
+            assert_eq!(imp.warnings, warnings, "{shapes:?}");
+            assert_eq!(imp.report.parts, bodies.len(), "a shape left out is no part that failed: {shapes:?}");
+            assert!(imp.bodies.iter().all(|b| b.closed));
+        }
+    }
+}
+
+/// The exact shape comes in also where the file calls the mesh the main one, and the import says so.
+#[test]
+fn an_exact_alternative_comes_in_for_a_mesh_that_is_the_main_shape() {
+    let exact_is_alternative = "#62=NAME_ATTRIBUTE('alternative shape representation',#61);\n";
+    let imp = step_import(&shaped_block(CENTIMETRES, &[EXACT, exact_is_alternative, LOD_1])).unwrap();
+    assert_eq!(kinds_and_volumes(&imp).iter().map(|(mesh, _)| *mesh).collect::<Vec<_>>(), [false]);
+    assert_eq!(listed(&imp), [("", false, true), ("LOD_1", true, false)]);
+    assert_eq!(
+        imp.warnings,
+        ["part 'Block': the file gives a mesh as its main shape and an exact shape as an alternative; the exact shape was imported"]
+    );
+    assert_eq!(imp.report.issues[0].kind, IssueKind::File);
+}
+
+/// Where the shape that stands for a part gives no body, the next best does, and only that one.
+#[test]
+fn the_next_shape_stands_in_for_one_that_cannot_be_read() {
+    let all = [EXACT, LOD_1, LOD_2, LOD_1_IS_ALTERNATIVE, LOD_2_IS_ALTERNATIVE];
+    let no_solid = shaped_block(CENTIMETRES, &all)
+        .replace("(#101),#20", "(#102),#20")
+        .replace(TAIL, &format!("#102=MANIFOLD_SOLID_BREP('',#103);\n#103=CLOSED_SHELL('',());\n{TAIL}"));
+    let no_mesh = no_solid.replace("TESSELLATED_SOLID('',(#781,#782,#783),$)", "TESSELLATED_SOLID('',(),$)");
+    for workers in [1, 8] {
+        for (text, source, name) in [(&no_solid, 770, "LOD_1"), (&no_mesh, 790, "LOD_2")] {
+            let imp = step_import_with_workers(text, workers).unwrap();
+            assert_eq!(imp.bodies.iter().map(|b| b.source_item).collect::<Vec<_>>(), [source], "{:?}", imp.warnings);
+            assert_eq!(imp.representations.iter().filter(|s| s.used).map(|s| s.name.as_str()).collect::<Vec<_>>(), [name]);
+            assert!(imp.warnings.iter().any(|w| w.contains("not imported")), "{:?}", imp.warnings);
+            assert!(!imp.warnings.iter().any(|w| w.contains("both count")), "{:?}", imp.warnings);
+        }
+    }
+}
+
+/// A part placed twice, each time once, at its two places; its own body numbers stay those of
+/// the file's bodies, so one chosen by its number is read whichever shape it is of.
+#[test]
+fn a_part_with_alternative_shapes_is_placed_once_at_each_place() {
+    let mesh = format!("{LOD_1}{LOD_1_IS_ALTERNATIVE}#770=TESSELLATED_SOLID('',(#781,#782,#783),$);\n");
+    let text = two_instance_assembly().replace(TAIL, &format!("{BOX_FACES}{mesh}{TAIL}"));
+    let imp = step_import(&text).unwrap();
+    assert!(imp.warnings.is_empty(), "{:?}", imp.warnings);
+    let boxes: Vec<_> = imp.bodies.iter().map(|b| measure(&b.body).unwrap()).collect();
+    assert_eq!(boxes.len(), 2);
+    assert!(boxes.iter().all(|m| rel(m.volume, 1000.0) < 1e-9));
+    assert!(boxes[0].bbox.min.dist(Vec3::ZERO) < 1e-9 && boxes[1].bbox.min.dist(Vec3::new(90.0, 0.0, 0.0)) < 1e-9);
+    let places: Vec<_> = imp.tree[0].children.iter().map(|n| (n.bodies.as_slice(), n.items.as_slice(), n.left_out.len())).collect();
+    assert_eq!(places, [(&[0][..], &[101][..], 1), (&[1][..], &[101][..], 1)]);
+    assert_eq!(listed(&imp), [("", false, true), ("LOD_1", true, false)], "listed once for the part, not for each place");
+    let mut read = Vec::new();
+    for index in 0..4 {
+        let one = step_import_selection_shared(&text, Some(index)).unwrap();
+        assert_eq!(one.bodies.len(), 1);
+        assert_eq!(one.representations.iter().filter(|s| s.used).count(), 1);
+        read.push(one.bodies[0].source_item);
+    }
+    read.sort();
+    assert_eq!(read, [101, 101, 770, 770]);
+}
+
+const NO_SOLID: &str = "#102=MANIFOLD_SOLID_BREP('',#103);\n#103=CLOSED_SHELL('',());\n";
+
+/// The names of the import's root products, each with the STEP items of its bodies.
+fn root_items(imp: &StepImport) -> Vec<(&str, &[u64])> {
+    imp.tree.iter().map(|n| (n.name.as_str(), n.items.as_slice())).collect()
+}
+
+/// A mesh is an alternative of one part only: another part whose own shape it is keeps it, and a
+/// part whose exact shape gives no body gets it, whatever came in of the first part. Files saved
+/// from either are read again as they were.
+#[test]
+fn a_mesh_two_parts_share_is_left_out_of_each_for_itself() {
+    let shared = format!("{}#961=SHAPE_DEFINITION_REPRESENTATION(#904,#760);\n", product(900, "Cover"));
+    let named = "#962=NAME_ATTRIBUTE('alternative shape representation',#961);\n";
+    let broken = format!(
+        "{shared}{named}{NO_SOLID}#970=ADVANCED_BREP_SHAPE_REPRESENTATION('',(#102),#20);\n#971=SHAPE_DEFINITION_REPRESENTATION(#904,#970);\n"
+    );
+    for (cover, warned) in [(&shared, 0), (&broken, 1)] {
+        let text = shaped_block(CENTIMETRES, &[EXACT, LOD_1, LOD_1_IS_ALTERNATIVE, cover]);
+        for workers in [1, 8] {
+            let imp = step_import_with_workers(&text, workers).unwrap();
+            assert_eq!(root_items(&imp), [("Block", &[101][..]), ("Cover", &[770])], "{:?}", imp.warnings);
+            assert!(imp.bodies.iter().all(|b| rel(measure(&b.body).unwrap().volume, 1000.0) < 1e-9));
+            assert_eq!(imp.warnings.len(), warned, "{:?}", imp.warnings);
+            let used: Vec<_> = imp.representations.iter().filter(|s| s.used).map(|s| (s.part.as_str(), s.tessellated)).collect();
+            assert_eq!(used[0], ("Block", false));
+            assert!(used[1..].iter().all(|s| *s == ("Cover", true)) && used.len() == warned + 1, "{used:?}");
+            assert_eq!(step_import_of_design(&text, None, None, StepReadMode::default(), &imp.tree).unwrap().tree, imp.tree);
+        }
+    }
+}
+
+/// A part 'Block' with a mesh as its alternative, whose exact shape a second part 'Holder' maps
+/// 5 cm along X (and `more` of the block, if anything): the block is no part of its own.
+fn mapped_block(shapes: &[&str], more: &str) -> String {
+    let more_items = if more.is_empty() { "" } else { ",#980" };
+    let holder = format!(
+        "{}#960=SHAPE_REPRESENTATION('',(#963{more_items}),#20);\n#961=SHAPE_DEFINITION_REPRESENTATION(#904,#960);\n#963=MAPPED_ITEM('',#964,#966);\n\
+         #964=REPRESENTATION_MAP(#965,#60);\n#965=AXIS2_PLACEMENT_3D('',#967,$,$);\n#966=AXIS2_PLACEMENT_3D('',#968,$,$);\n\
+         #967=CARTESIAN_POINT('',(0.,0.,0.));\n#968=CARTESIAN_POINT('',(5.,0.,0.));\n{more}",
+        product(900, "Holder")
+    );
+    shaped_block(CENTIMETRES, &[shapes, &[LOD_1, &holder]].concat())
+}
+
+/// A part that is only the mapped shape of another one comes in there, once: the mesh in its place
+/// where the exact shape gives no body, and both where the file maps both. The shapes listed as used
+/// are those that came in.
+#[test]
+fn the_next_shape_of_a_mapped_part_comes_in_where_it_is_mapped() {
+    let no_solid = [&EXACT.replace("#101", "#102"), NO_SOLID, LOD_1_IS_ALTERNATIVE];
+    let both = "#980=MAPPED_ITEM('',#981,#966);\n#981=REPRESENTATION_MAP(#965,#760);\n";
+    for (text, items) in [
+        (mapped_block(&[EXACT, LOD_1_IS_ALTERNATIVE], ""), &[101][..]),
+        (mapped_block(&no_solid, ""), &[770]),
+        (mapped_block(&[EXACT, LOD_1_IS_ALTERNATIVE], both), &[101, 770]),
+        (mapped_block(&[EXACT, LOD_1_IS_ALTERNATIVE], both).replace("(#963,#980)", "(#980,#963)"), &[770, 101]),
+    ] {
+        for workers in [1, 8] {
+            let imp = step_import_with_workers(&text, workers).unwrap();
+            assert_eq!(root_items(&imp), [("Holder", items)], "{:?}", imp.warnings);
+            assert_eq!(listed(&imp), [("", false, items.contains(&101)), ("LOD_1", true, items.contains(&770))]);
+            for b in &imp.bodies {
+                let m = measure(&b.body).unwrap();
+                assert!(rel(m.volume, 1000.0) < 1e-9 && m.bbox.min.dist(Vec3::new(50.0, 0.0, 0.0)) < 1e-6, "{:?}", m.bbox);
+            }
+            assert_eq!(step_import_of_design(&text, None, None, StepReadMode::default(), &imp.tree).unwrap().tree, imp.tree);
+        }
+    }
+}
+
+/// A second main shape of the block, the exact solid #106: the part is made of both.
+const MORE_EXACT: &str = "#106=MANIFOLD_SOLID_BREP('Other half',#100);\n#107=ADVANCED_BREP_SHAPE_REPRESENTATION('',(#106),#20);\n\
+    #108=SHAPE_DEFINITION_REPRESENTATION(#54,#107);\n";
+
+/// A mapping places the shape it names. The part's other main shape is no stand-in for it: it stays
+/// at the part's own place.
+#[test]
+fn a_mapping_brings_no_other_main_shape_with_it() {
+    let text = mapped_block(&[EXACT, MORE_EXACT, LOD_1_IS_ALTERNATIVE], "");
+    for workers in [1, 8] {
+        let imp = step_import_with_workers(&text, workers).unwrap();
+        assert_eq!(root_items(&imp), [("Block", &[106, 101][..]), ("Holder", &[101])], "{:?}", imp.warnings);
+        assert_eq!(step_import_of_design(&text, None, None, StepReadMode::default(), &imp.tree).unwrap().tree, imp.tree);
+    }
+    // Nor does it come in there when the shape mapped gives no body. That place gets the mesh where
+    // no main shape gives one.
+    let unread = |shape: &str| shape.replace("',#100)", "',#109)").replace("(#101)", "(#105)");
+    let none = "#105=MANIFOLD_SOLID_BREP('',#109);\n#109=CLOSED_SHELL('',());\n";
+    let text = mapped_block(&[&unread(EXACT), &unread(MORE_EXACT), none, LOD_1_IS_ALTERNATIVE], "");
+    assert_eq!(root_items(&step_import(&text).unwrap()), [("Block", &[770][..]), ("Holder", &[770])]);
+    let text = mapped_block(&[&unread(EXACT), MORE_EXACT, none, LOD_1_IS_ALTERNATIVE], "");
+    assert_eq!(root_items(&step_import(&text).unwrap()), [("Block", &[106][..]), ("Holder", &[])]);
+}
+
+/// A mesh `Holder LOD` of the holder of [`mapped_block`], an alternative of its main shape.
+const HOLDER_MESH: &str = "#983=TESSELLATED_SHAPE_REPRESENTATION('Holder LOD',(#790),#20);\n#984=SHAPE_DEFINITION_REPRESENTATION(#904,#983);\n\
+    #985=NAME_ATTRIBUTE('alternative shape representation',#984);\n";
+
+/// A shape left out of a part stays out whole, also what it maps of another part: a block that a
+/// second shape of the holder shows again, at another place or the same one, is there once.
+#[test]
+fn a_shape_left_out_brings_no_mapped_part_with_it() {
+    let named = "#992=NAME_ATTRIBUTE('alternative shape representation',#991);\n";
+    let second = "#990=SHAPE_REPRESENTATION('exploded',(#993),#20);\n#991=SHAPE_DEFINITION_REPRESENTATION(#904,#990);\n\
+        #993=MAPPED_ITEM('',#964,#994);\n#994=AXIS2_PLACEMENT_3D('',#995,$,$);\n#995=CARTESIAN_POINT('',(9.,0.,0.));\n";
+    let own = "#980=MANIFOLD_SOLID_BREP('Own',#100);\n";
+    let exact = [EXACT, LOD_1_IS_ALTERNATIVE];
+    let text = |more: &str, main: &str| mapped_block(&exact, &(second.to_string() + named + more)).replace("(#963,#980)", main);
+    let moved = |text: &str, x: &str| text.replace("(9.,0.,0.)", x);
+    // The holder's main shape maps the block too, or is a solid of its own.
+    for (text, items) in [
+        (text("", "(#963)"), vec![("Holder", &[101][..])]),
+        (moved(&text("", "(#963)"), "(5.,0.,0.)"), vec![("Holder", &[101])]),
+        (text(own, "(#980)"), vec![("Block", &[101]), ("Holder", &[980])]),
+    ] {
+        for workers in [1, 8] {
+            let imp = step_import_with_workers(&text, workers).unwrap();
+            assert_eq!(root_items(&imp), items, "{:?}", imp.warnings);
+            assert!(rel(imp.bodies.iter().map(|b| measure(&b.body).unwrap().volume).sum(), 1000.0 * items.len() as f64) < 1e-9);
+            let holder: Vec<_> = imp.representations.iter().filter(|s| s.part == "Holder").map(|s| (s.name.as_str(), s.used)).collect();
+            assert_eq!(holder, [("", true), ("exploded", false)]);
+            assert_eq!(step_import_of_design(&text, None, None, StepReadMode::default(), &imp.tree).unwrap().tree, imp.tree);
+        }
+        // A design from before the reader knew alternatives keeps what it has.
+        for text in [&text, &text.replace(LOD_1, "").replace(LOD_1_IS_ALTERNATIVE, "")] {
+            let then = step_import(&text.replace("NAME_ATTRIBUTE('alternative", "NAME_ATTRIBUTE('other")).unwrap();
+            let kept = step_import_of_design(text, None, None, StepReadMode::default(), &then.tree).unwrap();
+            assert_eq!(root_items(&kept), root_items(&then), "{:?}", kept.warnings);
+        }
+    }
+    // The same for a holder that a third part maps.
+    let top = "#950=PRODUCT_DEFINITION('design','',#951,#8);\n#951=PRODUCT_DEFINITION_FORMATION('','',#952);\n#952=PRODUCT('T','Top','',());\n\
+        #953=PRODUCT_DEFINITION_SHAPE('','',#950);\n#954=SHAPE_REPRESENTATION('',(#956),#20);\n#955=SHAPE_DEFINITION_REPRESENTATION(#953,#954);\n\
+        #956=MAPPED_ITEM('',#957,#966);\n#957=REPRESENTATION_MAP(#965,#960);\n";
+    for (text, items) in
+        [(text(top, "(#963)"), vec![("Top", &[101][..])]), (text(&format!("{own}{top}"), "(#980)"), vec![("Block", &[101]), ("Top", &[980])])]
+    {
+        let imp = step_import(&text).unwrap();
+        assert_eq!(root_items(&imp), items, "{:?}", imp.warnings);
+        assert_eq!(step_import_of_design(&text, None, None, StepReadMode::default(), &imp.tree).unwrap().tree, imp.tree);
+    }
+    // It comes in with the block where the holder's main shape gives no body.
+    let imp = step_import(&text("#980=MANIFOLD_SOLID_BREP('Own',#982);\n#982=CLOSED_SHELL('',());\n", "(#980)")).unwrap();
+    assert_eq!(root_items(&imp), [("Block", &[101][..]), ("Holder", &[101])], "{:?}", imp.warnings);
+}
+
+/// Where a mapped part cannot be read, one body stands in for it, not one for it and one more for
+/// the part that maps it: its own next shape, and the holder's only where the block has none.
+#[test]
+fn one_shape_stands_in_for_a_part_within_a_part() {
+    let text = |named: &str| mapped_block(&[&EXACT.replace("#101", "#102"), NO_SOLID, named, HOLDER_MESH], "");
+    // The block's mesh cannot be read either.
+    let unread = text(LOD_1_IS_ALTERNATIVE).replace("#770=TESSELLATED_SOLID('',(#781,#782,#783),$)", "#770=TESSELLATED_SOLID('',(),$)");
+    for (text, item, holder) in [(text(LOD_1_IS_ALTERNATIVE), 770, false), (unread, 790, true)] {
+        for workers in [1, 8] {
+            let imp = step_import_with_workers(&text, workers).unwrap();
+            assert_eq!(root_items(&imp), [("Holder", &[item][..])], "{:?}", imp.warnings);
+            let used: Vec<_> = imp.representations.iter().filter(|s| s.used && s.tessellated).map(|s| s.part.as_str()).collect();
+            assert_eq!(used, [if holder { "Holder" } else { "Block" }]);
+            assert_eq!(step_import_of_design(&text, None, None, StepReadMode::default(), &imp.tree).unwrap().tree, imp.tree);
+        }
+    }
+}
+
+/// A mesh mapped for itself comes in where it is mapped, beside the exact shape at the part's own
+/// place, and is listed as used. A design from before the reader knew alternatives, with the mesh at
+/// the part's place too, keeps it.
+#[test]
+fn a_mesh_mapped_for_itself_is_listed_as_used() {
+    let file = |named: &str| mapped_block(&[EXACT, named], "").replace("REPRESENTATION_MAP(#965,#60)", "REPRESENTATION_MAP(#965,#760)");
+    let (then, now) = (step_import(&file("")).unwrap(), step_import(&file(LOD_1_IS_ALTERNATIVE)).unwrap());
+    assert_eq!(root_items(&now), [("Block", &[101][..]), ("Holder", &[770])]);
+    assert_eq!(listed(&now), [("", false, true), ("LOD_1", true, true)]);
+    assert_eq!(then.tree[0].items.len(), 2);
+    let kept = step_import_of_design(&file(LOD_1_IS_ALTERNATIVE), None, None, StepReadMode::default(), &then.tree).unwrap();
+    assert_eq!(kept.tree, then.tree);
+    // A link between the two shapes makes a mapping of either one of the block: it comes in once.
+    let linked = LOD_1_IS_ALTERNATIVE.to_string() + "#986=SHAPE_REPRESENTATION_RELATIONSHIP('','',#60,#760);\n";
+    for text in [file(&linked), mapped_block(&[EXACT, &linked], "")] {
+        assert_eq!(root_items(&step_import(&text).unwrap()), [("Holder", &[101][..])]);
+    }
+}
+
+/// The number that chooses one body counts the bodies of every shape and of every part, as it did
+/// before the reader knew alternatives, so the number a design or a script holds means the same
+/// body. A design made then keeps its parts too.
+#[test]
+fn alternative_shapes_do_not_renumber_the_bodies() {
+    let two_parts = |named: &str| mapped_block(&[EXACT, named], "");
+    let one_part = |named: &str| shaped_block(CENTIMETRES, &[EXACT, LOD_1, named]);
+    for (then, now, count) in [(two_parts(""), two_parts(LOD_1_IS_ALTERNATIVE), 3), (one_part(""), one_part(LOD_1_IS_ALTERNATIVE), 2)] {
+        let before = step_import(&then).unwrap();
+        assert_eq!(before.bodies.len(), count);
+        assert_eq!(step_import(&now).unwrap().bodies.len(), 1);
+        for (index, body) in before.bodies.iter().enumerate() {
+            for saved in [&[][..], &before.tree] {
+                let one = step_import_of_design(&now, None, Some(index), StepReadMode::default(), saved).unwrap();
+                assert_eq!((one.bodies.len(), one.bodies[0].source_item, &one.bodies[0].path), (1, body.source_item, &body.path), "{index}");
+                assert_eq!(one.tree, step_import_selection_shared(&then, Some(index)).unwrap().tree);
+                assert_eq!(one.representations.iter().filter(|s| s.used).count(), 1);
+            }
+        }
+        let past = step_import_selection_shared(&now, Some(count)).unwrap_err().to_string();
+        assert!(past.contains(&format!("the file has {count} body slots")), "{past}");
+        assert_eq!(step_import_of_design(&now, None, None, StepReadMode::default(), &before.tree).unwrap().tree, before.tree);
+    }
+}
+
+/// A design holds the shapes it was saved with, not every shape of the part: a third one that no
+/// reader of its time could read stays out, at the part's own place and where the part is mapped.
+#[test]
+fn a_shape_a_design_does_not_hold_stays_out_of_it() {
+    let no_lod_2 = |text: String| text.replace(TETRAHEDRON, "TRIANGULATED_SURFACE_SET('',#771,4,(),(),())");
+    let names = [LOD_1_IS_ALTERNATIVE, LOD_2_IS_ALTERNATIVE];
+    let one = |names: [&str; 2]| shaped_block(CENTIMETRES, &[EXACT, LOD_1, LOD_2, names[0], names[1]]);
+    let mapped = |names: [&str; 2]| mapped_block(&[EXACT, LOD_2, names[0], names[1]], "");
+    let holder = ("Holder", &[101][..]);
+    for (then, now, items) in [
+        (no_lod_2(one(["", ""])), one(names), vec![("Block", &[770, 101][..])]),
+        (no_lod_2(mapped(["", ""])), mapped(names), vec![("Block", &[770, 101]), holder]),
+    ] {
+        let then = step_import(&then).unwrap();
+        assert_eq!(root_items(&then), items);
+        for workers in [1, 8] {
+            let kept = step_import_of_design(&now, Some(workers), None, StepReadMode::default(), &then.tree).unwrap();
+            assert_eq!(root_items(&kept), items, "{:?}", kept.warnings);
+            assert_eq!(kept.representations.iter().map(|s| s.used).collect::<Vec<_>>(), [true, true, false]);
+        }
+    }
+}
+
+/// A design keeps what it was made with: one saved when each shape of a part was a body of its
+/// own is read again with all of them, known by the items its product tree lists; one from before
+/// it listed them is as old. A design that holds only the mesh of a part, because no reader of its
+/// time could read the exact shape, keeps the mesh its later steps work on. A design made now reads
+/// as a new import does.
+#[test]
+fn a_design_saved_with_every_shape_as_a_body_keeps_them() {
+    let text = shaped_block(CENTIMETRES, &[EXACT, LOD_1, LOD_1_IS_ALTERNATIVE]);
+    let now = step_import_shared(&text).unwrap();
+    // The same file without the name is read as 0.71.0 read it with the name.
+    let then = step_import(&shaped_block(CENTIMETRES, &[EXACT, LOD_1])).unwrap();
+    assert_eq!((now.bodies.len(), then.bodies.len()), (1, 2));
+    let mut unnamed = then.tree.clone();
+    unnamed[0].items.clear();
+    let read = |saved: &[StepNode], index| step_import_of_design(&text, None, index, StepReadMode::default(), saved).unwrap();
+    for saved in [&then.tree, &unnamed, &Vec::new()] {
+        let kept = read(saved, None);
+        assert_eq!(kept.tree, then.tree);
+        assert!(kept.bodies.iter().zip(&then.bodies).all(|(a, b)| a.source_item == b.source_item && a.body.is_mesh() == b.body.is_mesh()));
+    }
+    assert_eq!(read(&now.tree, None).tree, now.tree);
+    let mut only_mesh = now.tree.clone();
+    only_mesh[0].items = vec![770];
+    let kept = read(&only_mesh, None);
+    assert_eq!(kinds_and_volumes(&kept).iter().map(|(mesh, _)| *mesh).collect::<Vec<_>>(), [true]);
+    assert_eq!((kept.tree[0].items.as_slice(), listed(&kept)), (&[770][..], vec![("", false, false), ("LOD_1", true, true)]));
+    assert!(kept.warnings.is_empty(), "{:?}", kept.warnings);
+    assert_eq!(read(&then.tree, Some(0)).bodies.len(), 1);
+    // Kept between runs, the read of one shape comes back with the shapes it lists, and is not
+    // taken for the read of every shape. (One a caller still holds is not read again.)
+    use std::sync::atomic::Ordering;
+    let shapes = now.representations.clone();
+    drop(now);
+    let store = Arc::new(MemoryStore::default());
+    for hits in [0, 1] {
+        super::forget_recent_step_imports();
+        let one = super::with_import_store(store.clone(), || step_import_shared(&text)).unwrap();
+        one.report.checks.wait();
+        store.wait_for(1);
+        assert_eq!((one.bodies.len(), &one.representations, store.hits.load(Ordering::SeqCst)), (1, &shapes, hits));
+    }
+    assert_eq!(super::with_import_store(store.clone(), || read(&then.tree, None)).bodies.len(), 2);
 }
 
 #[test]
@@ -6239,6 +6705,105 @@ fn an_open_shell_the_sewing_leaves_open_is_read_as_a_sheet_with_all_its_faces() 
     assert!(rel(measure(&open.body).unwrap().area, 5.0) < 1e-9, "{}", measure(&open.body).unwrap().area);
 }
 
+/// A box of 20 × 10 × 10 mm written as its two halves' ten outside faces and, at `place` of
+/// them, the face at x = 10 that divides it: loose faces of one CLOSED_SHELL, each with vertices
+/// and edges of its own. The second value is the dividing face's entity.
+fn box_with_a_dividing_face(place: Option<usize>) -> (String, Option<u64>) {
+    type Face = ([[f64; 3]; 4], [f64; 3]);
+    // A half from x = `a` to `b`: its four sides and its end at `end`, corners counter-clockwise
+    // seen from outside.
+    let half = |a: f64, b: f64, end: f64| -> Vec<Face> {
+        let end_face = if end == a {
+            ([[a, 0.0, 0.0], [a, 0.0, 10.0], [a, 10.0, 10.0], [a, 10.0, 0.0]], [-1.0, 0.0, 0.0])
+        } else {
+            ([[b, 0.0, 0.0], [b, 10.0, 0.0], [b, 10.0, 10.0], [b, 0.0, 10.0]], [1.0, 0.0, 0.0])
+        };
+        vec![
+            end_face,
+            ([[a, 0.0, 0.0], [b, 0.0, 0.0], [b, 0.0, 10.0], [a, 0.0, 10.0]], [0.0, -1.0, 0.0]),
+            ([[a, 10.0, 0.0], [a, 10.0, 10.0], [b, 10.0, 10.0], [b, 10.0, 0.0]], [0.0, 1.0, 0.0]),
+            ([[a, 0.0, 0.0], [a, 10.0, 0.0], [b, 10.0, 0.0], [b, 0.0, 0.0]], [0.0, 0.0, -1.0]),
+            ([[a, 0.0, 10.0], [b, 0.0, 10.0], [b, 10.0, 10.0], [a, 10.0, 10.0]], [0.0, 0.0, 1.0]),
+        ]
+    };
+    let mut faces = half(0.0, 10.0, 0.0);
+    faces.extend(half(10.0, 20.0, 20.0));
+    if let Some(at) = place {
+        faces.insert(at, ([[10.0, 0.0, 0.0], [10.0, 10.0, 0.0], [10.0, 10.0, 10.0], [10.0, 0.0, 10.0]], [1.0, 0.0, 0.0]));
+    }
+    let list = |v: [f64; 3]| format!("({:?},{:?},{:?})", v[0], v[1], v[2]);
+    let mut t = String::from(HEAD);
+    let mut used = Vec::new();
+    for (i, (corners, normal)) in faces.iter().enumerate() {
+        // Face i's entities are #(100 (i + 1)) on.
+        let id = 100 * (i + 1);
+        let along = |k: usize| {
+            let (p, q) = (corners[k], corners[(k + 1) % 4]);
+            let d = [q[0] - p[0], q[1] - p[1], q[2] - p[2]];
+            // (an edge runs along one axis, so its length is its one step)
+            let length = d.iter().map(|c| c.abs()).sum::<f64>();
+            d.map(|c| c / length)
+        };
+        for (k, corner) in corners.iter().enumerate() {
+            let (point, vertex, next) = (id + k, id + 10 + k, id + 10 + (k + 1) % 4);
+            t += &format!("#{point}=CARTESIAN_POINT('',{});\n#{vertex}=VERTEX_POINT('',#{point});\n", list(*corner));
+            t += &format!("#{}=DIRECTION('',{});\n#{}=VECTOR('',#{},1.);\n", id + 20 + k, list(along(k)), id + 30 + k, id + 20 + k);
+            t += &format!(
+                "#{}=LINE('',#{point},#{});\n#{}=EDGE_CURVE('',#{vertex},#{next},#{},.T.);\n",
+                id + 40 + k,
+                id + 30 + k,
+                id + 50 + k,
+                id + 40 + k
+            );
+            t += &format!("#{}=ORIENTED_EDGE('',*,*,#{},.T.);\n", id + 60 + k, id + 50 + k);
+        }
+        t += &format!("#{}=EDGE_LOOP('',(#{},#{},#{},#{}));\n", id + 70, id + 60, id + 61, id + 62, id + 63);
+        t += &format!("#{}=FACE_OUTER_BOUND('',#{},.T.);\n#{}=DIRECTION('',{});\n", id + 71, id + 70, id + 72, list(*normal));
+        t += &format!("#{}=AXIS2_PLACEMENT_3D('',#{id},#{},#{});\n#{}=PLANE('',#{});\n", id + 73, id + 72, id + 20, id + 74, id + 73);
+        t += &format!("#{}=ADVANCED_FACE('',(#{}),#{},.T.);\n", id + 75, id + 71, id + 74);
+        used.push(format!("#{}", id + 75));
+    }
+    t += &format!("#20=CLOSED_SHELL('',({}));\n#21=MANIFOLD_SOLID_BREP('Halves',#20);\n", used.join(","));
+    t += &context(10, "(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.))");
+    t += "#9=ADVANCED_BREP_SHAPE_REPRESENTATION('Halves',(#21),#10);\n";
+    t += TAIL;
+    (t, place.map(|at| 100 * (at as u64 + 1) + 75))
+}
+
+/// #41762: a face that divides a solid in two was dropped by the sewing that closes the solid,
+/// and nothing said so. Wherever it stands in the file it is now in the body or named, by the
+/// import and by the body itself. The box is 20 · 10 · 10 = 2000 mm³ with 2 (200 + 200 + 100) =
+/// 1000 mm² outside, the dividing face 100 mm².
+#[test]
+fn a_dividing_face_of_a_solid_is_kept_or_named_wherever_it_stands() {
+    let mut solids = 0;
+    for place in 0..=10 {
+        let (t, divider) = box_with_a_dividing_face(Some(place));
+        let divider = divider.unwrap();
+        let imp = step_import(&t).unwrap_or_else(|e| panic!("place {place}: {e}"));
+        assert_eq!(imp.bodies.len(), 1, "place {place}: {:?}", imp.warnings);
+        let made = &imp.bodies[0];
+        let m = measure(&made.body).unwrap();
+        let named = format!("left out: face #{divider}: ");
+        let lost = imp.report.issues.iter().filter(|i| i.kind == IssueKind::FaceLeftOut).collect::<Vec<_>>();
+        if made.closed {
+            solids += 1;
+            assert!(rel(m.volume, 2000.0) < 1e-9 && rel(m.area, 1000.0) < 1e-9, "place {place}: {} mm³, {} mm²", m.volume, m.area);
+            assert!(lost.len() == 1 && lost[0].faces == 1 && lost[0].detail.contains(&named), "place {place}: {lost:?}");
+            assert!(m.notes.iter().any(|n| n.contains(&named)), "place {place}: {:?}", m.notes);
+        } else {
+            assert!(rel(m.area, 1100.0) < 1e-9 && lost.is_empty(), "place {place}: {} mm², {lost:?}", m.area);
+        }
+    }
+    assert!(solids > 0, "a place where the other faces are sewn into the solid");
+    // The same faces without the dividing one: a solid, with nothing left out.
+    let imp = step_import(&box_with_a_dividing_face(None).0).unwrap();
+    assert!(imp.bodies[0].closed, "{:?}", imp.warnings);
+    let m = measure(&imp.bodies[0].body).unwrap();
+    assert!(rel(m.volume, 2000.0) < 1e-9 && !m.notes.iter().any(|n| n.contains("left out")), "{} mm³, {:?}", m.volume, m.notes);
+    assert!(!imp.warnings.iter().any(|w| w.contains("left out")), "{:?}", imp.warnings);
+}
+
 /// Booleans and blends build the same body every time, so an export is byte-identical from
 /// run to run (an export once listed a boolean's faces in hash order of their addresses). The
 /// tee of oracle 35 with its rolling-ball fillet round the junction.
@@ -6415,8 +6980,9 @@ fn knot_multiplicities_are_checked_before_they_are_expanded() {
 #[test]
 fn faces_with_too_many_bounds_are_refused() {
     let good = step_export(&[&box_solid(Vec3::ZERO, Vec3::new(5.0, 5.0, 5.0)).unwrap()], "t").unwrap();
-    // One extra face on the cube's shell, listing its outer bound 100,000 times.
-    let bounds = std::iter::repeat_n("#900001", 100_000).collect::<Vec<_>>().join(",");
+    // One extra face on the cube's shell, listing its outer bound 100,001 times: one more than a
+    // face may have.
+    let bounds = std::iter::repeat_n("#900001", 100_001).collect::<Vec<_>>().join(",");
     let mut extra = format!("#900000=ADVANCED_FACE('',({bounds}),#900010,.T.);\n");
     extra += "#900001=FACE_OUTER_BOUND('',#900002,.T.);\n#900002=EDGE_LOOP('',(#900003));\n";
     extra += "#900003=ORIENTED_EDGE('',*,*,#900004,.T.);\n#900004=EDGE_CURVE('',#900005,#900005,#900007,.T.);\n";
@@ -6428,8 +6994,55 @@ fn faces_with_too_many_bounds_are_refused() {
 
     let start = std::time::Instant::now();
     let imp = step_import(&text).unwrap();
-    assert!(imp.warnings.iter().any(|w| w.contains("face #900000 with 100000 bounds")), "{:?}", imp.warnings);
+    assert!(imp.warnings.iter().any(|w| w.contains("face #900000 with 100001 bounds")), "{:?}", imp.warnings);
     assert!(start.elapsed() < std::time::Duration::from_secs(10), "took {:?}", start.elapsed());
+}
+
+/// A solid over the size limit comes in without its faces of more than 10,000 loops (the top and
+/// bottom of a plate with many thousands of holes), each named with why, as before such faces were
+/// read; a face with 10,000 loops is not left out for them (#8873).
+#[test]
+fn a_solid_over_the_size_limit_leaves_out_its_faces_of_very_many_holes() {
+    let cube = step_export(&[&box_solid(Vec3::ZERO, Vec3::new(5.0, 5.0, 5.0)).unwrap()], "t").unwrap();
+    let too_large = "portable B-rep: the file is valid but too large: 4000001 items, cap 4000000";
+    // The cube's shell with one more face: a disc of radius 200 at z = 50 with holes of diameter 1.
+    let with_disc = |loops: usize| {
+        let mut extra = String::from("#900000=DIRECTION('',(0.,0.,1.));\n#900001=DIRECTION('',(1.,0.,0.));\n");
+        let mut bounds = Vec::new();
+        for i in 0..loops {
+            let [at, frame, circle, start, vertex, edge, used, ring, bound] = std::array::from_fn(|k| 900_010 + 10 * i + k);
+            // The outline first, then the holes on a 2 mm grid.
+            let (x, y, r, name, sense) = match i.checked_sub(1) {
+                None => (0.0, 0.0, 200.0, "FACE_OUTER_BOUND", ".T."),
+                Some(k) => (2.0 * (k % 100) as f64 - 99.0, 2.0 * (k / 100) as f64 - 99.0, 0.5, "FACE_BOUND", ".F."),
+            };
+            extra += &format!("#{at}=CARTESIAN_POINT('',({x:?},{y:?},50.));\n#{frame}=AXIS2_PLACEMENT_3D('',#{at},#900000,#900001);\n");
+            extra += &format!("#{circle}=CIRCLE('',#{frame},{r:?});\n#{start}=CARTESIAN_POINT('',({:?},{y:?},50.));\n", x + r);
+            extra += &format!("#{vertex}=VERTEX_POINT('',#{start});\n#{edge}=EDGE_CURVE('',#{vertex},#{vertex},#{circle},.T.);\n");
+            extra += &format!("#{used}=ORIENTED_EDGE('',*,*,#{edge},{sense});\n#{ring}=EDGE_LOOP('',(#{used}));\n#{bound}={name}('',#{ring},.T.);\n");
+            bounds.push(format!("#{bound}"));
+        }
+        extra += &format!("#900003=PLANE('',#900011);\n#900002=ADVANCED_FACE('',({}),#900003,.T.);\nENDSEC;\nEND-ISO", bounds.join(","));
+        cube.replacen("CLOSED_SHELL('',(", "CLOSED_SHELL('',(#900002,", 1).replacen("ENDSEC;\nEND-ISO", &extra, 1)
+    };
+    let left_out = |text: &str| {
+        let ex = solidcore_step::p21::parse(text).unwrap();
+        let item = ex.entities.iter().find(|(_, e)| e.name() == "MANIFOLD_SOLID_BREP").map(|(id, _)| *id).unwrap();
+        parallel::refused_part(&ex, item, too_large)
+    };
+    let (faces, why) = left_out(&with_disc(10_001)).unwrap();
+    assert_eq!(faces, 6);
+    assert!(matches!(why.as_slice(), [w] if w.contains("face #900002 with 10001 loops") && w.contains("more than the 4000000 points")), "{why:?}");
+    // Beside it a face that can't be read is left out too, with its own reason.
+    let bad = with_disc(10_001).replacen("CLOSED_SHELL('',(", "CLOSED_SHELL('',(#900004,", 1);
+    let bad = bad.replacen("ENDSEC;\nEND-ISO", "#900004=ADVANCED_FACE('',(#900018),$,.T.);\nENDSEC;\nEND-ISO", 1);
+    let (faces, why) = left_out(&bad).unwrap();
+    assert_eq!(faces, 6);
+    assert!(why.len() == 2 && why[0].contains("face #900004") && why[1].contains("face #900002 with 10001 loops"), "{why:?}");
+    // Of the cube alone, or with one loop fewer, no face is left out for its loops.
+    assert_eq!(left_out(&cube), Ok((6, Vec::new())));
+    let fewer = left_out(&with_disc(10_000));
+    assert!(!format!("{fewer:?}").contains("10000 loops"), "{fewer:?}");
 }
 
 /// Independent boxes as one STEP file (about 3 KB a box).
@@ -10143,7 +10756,7 @@ fn an_imported_part_whose_check_fails_is_healed_where_it_is_read() {
     let faces = body.face_count();
     assert_eq!(faces, 8);
     let origin: Vec<u64> = (100..100 + faces as u64).collect();
-    let part = Part { body, closed: true, file_faces: faces, face_origin: origin.clone(), refused: None, split_edges: 0 };
+    let part = Part { body, closed: true, file_faces: faces, face_origin: origin.clone(), face_numbers: None, refused: None, split_edges: 0 };
     let read = heal(&part, 7, None, None);
     assert_eq!(part.body.record(), &source, "the part read stays as it was");
     let Healed::Kept(part, note, check, face_source) = read else { panic!("kept") };
@@ -10183,7 +10796,7 @@ fn an_imported_part_whose_check_fails_is_healed_where_it_is_read() {
     // a part whose check passes is left as it is, with no note
     let clean = hair_step_body(3e-3, 1e-3);
     assert_eq!(crate::validation::failing_check(&clean).unwrap(), crate::validation::Checked::Passed);
-    let part = Part { body: clean, closed: true, file_faces: 8, face_origin: origin.clone(), refused: None, split_edges: 0 };
+    let part = Part { body: clean, closed: true, file_faces: 8, face_origin: origin.clone(), face_numbers: None, refused: None, split_edges: 0 };
     assert!(matches!(heal(&part, 7, None, None), Healed::NotKept));
 }
 
@@ -10295,7 +10908,8 @@ fn a_stopped_heal_changes_nothing() {
     let stop = solidcraft_smlib::stop::Stop::new();
     stop.stop();
     assert_eq!(stop.within(|| crate::heal_tolerance_defects(&hair)).err(), Some(KernelError::Heal(crate::HealFailure::Stopped)));
-    let part = Part { closed: true, file_faces: 8, face_origin: (0..8).collect(), refused: None, split_edges: 0, body: hair.clone() };
+    let part =
+        Part { closed: true, file_faces: 8, face_origin: (0..8).collect(), face_numbers: None, refused: None, split_edges: 0, body: hair.clone() };
     assert!(matches!(stop.within(|| heal(&part, 7, None, None)), Healed::Stopped));
     assert_eq!(part.body.record(), &source);
     // In the import's checks: a stopped run heals nothing and says it was stopped.
@@ -10547,6 +11161,7 @@ fn the_checks_heal_a_shared_import_once_they_end() {
         .map(|k| ImportedBody {
             source_item: 7,
             face_origin: (0..8).collect(),
+            face_numbers: None,
             name: "Hair".into(),
             common_face_name: None,
             body: hair.clone(),
@@ -15271,7 +15886,8 @@ fn a_loose_part_reads_the_same_with_certify_geometry_off() {
     let text = include_str!("../../tests/fixtures/loose_step_part.step");
     let read = |rigor, closed_surface_models| {
         forget_recent_step_imports();
-        with_rigor(rigor, || step_import_selection_shared_mode(text, None, closed_surface_models)).unwrap()
+        let mode = StepReadMode { closed_surface_models, ..Default::default() };
+        with_rigor(rigor, || step_import_selection_shared_mode(text, None, mode)).unwrap()
     };
     let want = read(Rigor::Certified, true);
     let [part] = want.bodies.as_slice() else { panic!("{:?}", want.warnings) };
@@ -15283,6 +15899,98 @@ fn a_loose_part_reads_the_same_with_certify_geometry_off() {
         let stored = crate::decode_native_body(&crate::encode_native_body(&body.body).unwrap()).unwrap();
         assert_eq!(measure(&stored).unwrap().faces, 5, "{rigor:?} {mode}");
     }
+}
+
+/// A bar 20 wide and 10 high from x = 0 into a boss of radius 20 and height 20 about x = 70, whose
+/// wall's seam bends as some files write it: from the bar's top corner at 150° round the boss along
+/// the circle at z = 10 to angle 0, then straight up, both edges used twice by the wall. The wall
+/// came in as a rational spline, and a chamfer that ended on it could be refused. It is a cylinder,
+/// and the bar's top edge at y = 10 takes a chamfer that runs out on it.
+///
+/// Across the bar the wall is at x = 70 − √(400 − y²), and with
+/// `F(y) = ∫ √(400 − y²) dy = (y √(400 − y²)) / 2 + 200 asin(y / 20)`:
+/// - the bar is `10 ∫ (70 − √(400 − y²)) dy` over −10 to 10, so `10 (1400 − 2 F(10))`, and the
+///   boss `8000 π`;
+/// - a 1 mm chamfer takes the height `y − 9` over y from 9 to 10 along the bar to the wall:
+///   `∫ (y − 9)(70 − √(400 − y²)) dy = 35 − [−(400 − y²)^(3/2) / 3 − 9 F(y)]` from 9 to 10.
+#[test]
+fn a_boss_with_a_bent_seam_imports_as_a_cylinder_and_takes_a_chamfer_beside_it() {
+    let mut w = Entities::default();
+    let near = 70.0 - 300.0_f64.sqrt();
+    let points = |w: &mut Entities, x: f64, y: f64| [0.0, 10.0].map(|z| (w.vertex([x, y, z]), [x, y, z]));
+    let [a, b, p, q] = [(0.0, -10.0), (0.0, 10.0), (near, -10.0), (near, 10.0)].map(|(x, y)| points(&mut w, x, y));
+    let [s, t] = [10.0, 20.0].map(|z| (w.vertex([90.0, 0.0, z]), [90.0, 0.0, z]));
+    let line = |w: &mut Entities, (from, a): (usize, [f64; 3]), (to, b): (usize, [f64; 3])| {
+        let d = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+        let o = w.add(format!("CARTESIAN_POINT('',({:?},{:?},{:?}))", a[0], a[1], a[2]));
+        let dir = w.add(format!("DIRECTION('',({:?},{:?},{:?}))", d[0], d[1], d[2]));
+        let v = w.add(format!("VECTOR('',#{dir},1.0)"));
+        let l = w.add(format!("LINE('',#{o},#{v})"));
+        w.add(format!("EDGE_CURVE('',#{from},#{to},#{l},.T.)"))
+    };
+    // Counter-clockwise about the boss from `from` to `to`.
+    let arc = |w: &mut Entities, from: usize, to: usize, z: f64| {
+        let axis = w.axis([70.0, 0.0, z], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+        let c = w.add(format!("CIRCLE('',#{axis},20.0)"));
+        w.add(format!("EDGE_CURVE('',#{from},#{to},#{c},.T.)"))
+    };
+    let [av, bv, pv, qv] = [a, b, p, q].map(|[low, high]| line(&mut w, low, high));
+    let [end0, end1] = [0, 1].map(|k| line(&mut w, a[k], b[k]));
+    let [ap0, ap1] = [0, 1].map(|k| line(&mut w, a[k], p[k]));
+    let [bq0, bq1] = [0, 1].map(|k| line(&mut w, b[k], q[k]));
+    let foot = arc(&mut w, p[0].0, q[0].0, 0.0);
+    let shoulder = arc(&mut w, q[1].0, p[1].0, 10.0);
+    let bend = arc(&mut w, s.0, q[1].0, 10.0);
+    let rise = line(&mut w, s, t);
+    let rim = arc(&mut w, t.0, t.0, 20.0);
+    let plane = |w: &mut Entities, o: [f64; 3], z: [f64; 3], x: [f64; 3]| {
+        let axis = w.axis(o, z, x);
+        w.add(format!("PLANE('',#{axis})"))
+    };
+    let (ex, ey, ez) = ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]);
+    let bottom = plane(&mut w, [0.0; 3], [0.0, 0.0, -1.0], ex);
+    let bottom = w.face(&[(end0, true), (bq0, true), (foot, false), (ap0, false)], bottom);
+    let end = plane(&mut w, [0.0; 3], [-1.0, 0.0, 0.0], ey);
+    let end = w.face(&[(av, true), (end1, true), (bv, false), (end0, false)], end);
+    let right = plane(&mut w, [0.0, -10.0, 0.0], [0.0, -1.0, 0.0], ex);
+    let right = w.face(&[(ap0, true), (pv, true), (ap1, false), (av, false)], right);
+    let left = plane(&mut w, [0.0, 10.0, 0.0], ey, ex);
+    let left = w.face(&[(bv, true), (bq1, true), (qv, false), (bq0, false)], left);
+    let top = plane(&mut w, [0.0, 0.0, 10.0], ez, ex);
+    let top = w.face(&[(ap1, true), (shoulder, false), (bq1, false), (end1, false)], top);
+    let lid = plane(&mut w, [70.0, 0.0, 20.0], ez, ex);
+    let lid = w.face(&[(rim, true)], lid);
+    let axis = w.axis([70.0, 0.0, 0.0], ez, ex);
+    let wall = w.add(format!("CYLINDRICAL_SURFACE('',#{axis},20.0)"));
+    let wall = w.face(
+        &[(foot, true), (qv, true), (bend, false), (rise, true), (rim, false), (rise, false), (bend, true), (shoulder, true), (pv, false)],
+        wall,
+    );
+    let text = w.solid(&[bottom, end, right, left, top, lid, wall]);
+
+    let area = |y: f64| 0.5 * y * (400.0 - y * y).sqrt() + 200.0 * (y / 20.0).det_asin();
+    let volume = 8000.0 * std::f64::consts::PI + 10.0 * (1400.0 - 2.0 * area(10.0));
+    let moment = |y: f64| -(400.0 - y * y) * (400.0 - y * y).sqrt() / 3.0 - 9.0 * area(y);
+    let taken = 35.0 - (moment(10.0) - moment(9.0));
+
+    let imp = step_import(&text).unwrap();
+    assert!(imp.warnings.is_empty(), "{:?}", imp.warnings);
+    let [body] = imp.bodies.as_slice() else { panic!("{} bodies", imp.bodies.len()) };
+    assert!(body.closed && body.refused.is_none());
+    let body = &body.body;
+    let faces = measure(body).unwrap().faces;
+    let round = (0..faces)
+        .filter(|&f| matches!(crate::face_surface_kind(body, f), crate::FaceSurfaceKind::Analytic(crate::FaceSurface::Cylinder { radius, .. }) if (radius - 20.0).abs() < 1e-9))
+        .count();
+    assert_eq!((faces, round), (7, 1), "the boss's wall is its cylinder");
+    let got = body.volume_at(1e-4).unwrap();
+    assert!(rel(got, volume) < 1e-7, "volume {got} vs {volume}");
+
+    let made = crate::chamfer(body, &[Vec3::new(25.0, 10.0, 10.0)], 1.0).unwrap();
+    assert!(made.validity().is_empty(), "{:?}", made.validity());
+    assert_eq!(measure(&made).unwrap().faces, 8);
+    let got = made.volume_at(1e-4).unwrap();
+    assert!((got - (volume - taken)).abs() < 1e-3, "chamfered {got} vs {}", volume - taken);
 }
 
 /// The queue's workers read the parts of a design saved before #35269 too: the reader takes what

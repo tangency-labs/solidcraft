@@ -212,6 +212,7 @@ mod through_holes;
 pub use crate::error::offset::OffsetFacesRefusal;
 pub use edge_rests::{may_rest_on_edges, rounds_left_on_edges};
 pub use slide::slide_out_with_fillets;
+pub use through_holes::close_openings;
 
 const OP: &str = "offset::offset_faces";
 
@@ -5059,7 +5060,10 @@ impl OffsetFacesExecutive {
             body,
             &faces,
             surfaces,
-            rounded_seam_joined,
+            local_operation::Moves {
+                rounded_seam_joined,
+                ..local_operation::Moves::default()
+            },
         )?;
         self.join_across_closed_walls(k, body, &targets, tol, swallowed)
     }

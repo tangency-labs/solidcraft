@@ -6,10 +6,10 @@ members = ["crates/*", "crates/kernel/services", "apps/*", "xtask"]
 exclude = ["solidcore", "vendor"]
 
 [workspace.package]
-version = "0.75.0"
+version = "0.77.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
-rust-version = "1.98"
+rust-version = "1.100"
 authors = ["SolidCraft contributors"]
 repository = "https://github.com/bherbruck/solidcraft"
 
@@ -54,6 +54,9 @@ solidcraft-kernel-solidcore = { path = "crates/kernel-solidcore" }
 solidcraft-kernel-services = { path = "crates/kernel/services" }
 # The kernel interface: the trait a kernel's adapter implements (docs/design/kernel-layer.md)
 solidcraft-kernel-api = { path = "crates/kernel-api" }
+# scx's neutral CAD model (Apache-2.0, the standard library only): how a body crosses between
+# kernels (crates/kernel-api/src/handover.rs). The data types alone; no scx kernel comes with it.
+scx-cadir-model = "=0.1.0"
 # A kernel of its own built against the kernel interface alone (tests of the seam)
 solidcraft-kernel-probe = { path = "crates/kernel-probe" }
 solidcraft-render = { path = "crates/render" }
@@ -183,8 +186,6 @@ semver = "1"
 # Plugin help links are parsed, never hand-split (MIT OR Apache-2.0; already in the lock file).
 url = "2.5"
 
-# constrained Delaunay + Ruppert refinement for trimmed faces (MIT OR Apache-2.0).
-spade = { version = "2.15", default-features = false, features = ["std"] }
 rayon = "1.12"
 # Native render-memory admission; RAM-only queries through a safe MIT-licensed API.
 sysinfo = { version = "0.40.1", default-features = false, features = ["system"] }

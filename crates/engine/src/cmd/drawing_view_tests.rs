@@ -2834,7 +2834,7 @@ fn a_views_source_and_hide_choose_its_copies() {
         assert!((size.x - 10.0).abs() < 1e-6, "{p}: {v}");
     }
     let e = refused(&mut s, json!({"source": {"occurrences": [[first]]}, "hide": [[first]]}));
-    assert!(e.contains("the source and hide leave no bodies to draw"), "{e}");
+    assert!(e.contains("a view must show at least one body"), "{e}");
 }
 
 /// The empty path takes the design's own bodies only: the block made at the top of the design and
@@ -4760,7 +4760,7 @@ fn drawn_lines(s: &Session, id: u64) -> (ShownSet, Extents, crate::drawing_view:
         tangent_edges: false,
         chord_mm: CHORD_MM,
     };
-    let lines = crate::drawing_view::lines(s, &set, &frame, &request, &mut PreparedBodies::default(), "test").unwrap();
+    let lines = crate::drawing_view::lines(s, &set, &frame, &request, &PreparedBodies::default(), "test").unwrap();
     (set.into_owned(), extents, lines)
 }
 
@@ -8274,6 +8274,22 @@ fn a_detail_view_and_a_turned_view_are_kept_apart() {
     assert_eq!(s.drawing("test").unwrap().to_json().unwrap(), before);
 }
 
+/// A detail of a pictorial view is refused as a detail, not as a projected view, and names what works:
+/// a detail of a base view that looks the same way.
+#[test]
+fn a_detail_of_a_pictorial_view_is_refused_in_its_own_words() {
+    let mut s = block_drawing();
+    let (_, front) = create(&mut s, BASE, json!({"sheet": "Sheet 1", "scale": "1:2"}));
+    let (_, iso) = create(&mut s, PROJECTED, json!({"parent": ids::encode(front), "side": "above_right"}));
+    let detail = |parent: u64| json!({"parent": ids::encode(parent), "boundary": {"circle": {"centre": [0.0, 0.0], "radius": 10.0}}, "place": {"at": [60.0, 60.0]}});
+    let why = create_refused(&mut s, "drawing.view.detail", detail(iso));
+    assert!(why.contains("a detail view of a pictorial view; one of a base view that looks the same way works"), "{why}");
+    assert!(!why.contains("projected"), "{why}");
+    let (_, base) = create(&mut s, BASE, json!({"sheet": "Sheet 1", "scale": "1:2", "view": "iso", "position_mm": [200, 60]}));
+    assert_eq!(inspect_view(&mut s, base)["direction"], inspect_view(&mut s, iso)["direction"]);
+    create(&mut s, "drawing.view.detail", detail(base));
+}
+
 /// A direction, an up or an origin of a view, or a detail view's region, with a number past what a
 /// design file holds (1e9 either way) was taken, and the drawing then saved but did not open
 /// again: "damaged drawing: the number 10000000000 is out of range". Each is refused, naming the
@@ -8392,7 +8408,7 @@ fn a_snapshots_hide_bodies_leaves_out_one_body() {
     let e = refused(&mut s, json!({"hide_bodies": [{"path": [7], "body": "Door"}]}));
     assert!(e.contains("hide_bodies: no body `Door` at occurrence path [7]"), "{e}");
     let e = refused(&mut s, json!({"hide_bodies": [{"body": "Door"}, {"body": "Carcass"}]}));
-    assert!(e.contains("the source and hide leave no bodies to draw"), "{e}");
+    assert!(e.contains("a view must show at least one body"), "{e}");
     for (p, why) in [
         (json!({"hide_bodies": [{"body": ""}]}), "named in 1 to 128 characters"),
         (json!({"hide_bodies": [{"body": "D".repeat(129)}]}), "named in 1 to 128 characters"),
@@ -8447,7 +8463,7 @@ fn a_saved_views_hide_bodies_follows_its_chain() {
     let e = edit_refused(&mut s, view, json!({"hide_bodies": [{"body": "Lid"}]}));
     assert!(e.contains("hide_bodies: no body `Lid` among the design's own bodies"), "{e}");
     let e = edit_refused(&mut s, view, json!({"hide_bodies": [{"body": "Door"}, {"body": "Carcass"}]}));
-    assert!(e.contains("the source and hide leave no bodies to draw"), "{e}");
+    assert!(e.contains("a view must show at least one body"), "{e}");
     assert_eq!(s.drawing("test").unwrap().to_json().unwrap(), before);
     let e = create_refused(&mut s, BASE, json!({"sheet": sheet, "hide_bodies": [{"path": [9], "body": "Door"}]}));
     assert!(e.contains("hide_bodies: no body `Door` at occurrence path [9]"), "{e}");
