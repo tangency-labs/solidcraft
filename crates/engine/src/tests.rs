@@ -1694,6 +1694,7 @@ fn edge_picks_on_bodies_apart_keep_the_body_they_lie_on() {
     assert!((low - 11980.0).abs() < 0.02 && (high - 11980.0).abs() < 0.02, "{low} {high}");
 }
 
+mod sheet_cut_into_relief;
 mod sketch_face_plane_saved;
 
 /// The halves of a split box share the edges along the cut: a pick on one is refused naming both
@@ -3495,6 +3496,7 @@ mod one_edge_spline_cuts;
 #[cfg(not(target_arch = "wasm32"))]
 mod openusd;
 mod patch_half_discs_saved;
+mod patch_knots_beside_a_cut_saved;
 mod patch_plate_plug_saved;
 mod patch_round_holes;
 mod path_scope;
