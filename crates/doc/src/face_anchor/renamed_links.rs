@@ -8,8 +8,6 @@ use cad_values::Vec3;
 use serde_json::Value;
 use solidcraft_kernel::api::topology::TopoLoop;
 
-use solidcraft_sketch::LinkSource;
-
 use crate::{Document, FaceMap, FeatureKind, ModelBody, ModelState};
 
 use super::{LINKED_FACE_TOLERANCE, on_surface};
@@ -51,19 +49,6 @@ impl Document {
         for item in self.named_selections.iter_mut().flat_map(|selection| selection.items.iter_mut()) {
             renamed_strings(item, &rename);
         }
-        // A sketch's projection of the face it is on names that face as its attachment does
-        // (`crate::project`), which its pick renewed: the stem of the face's name, for a piece.
-        for f in &mut self.features {
-            let FeatureKind::Sketch { plane, sketch } = &mut f.kind else { continue };
-            let Some(target) = super::plane_face_anchor(plane).map(|anchor| &anchor.target).filter(|t| t.origin_feature == feature) else { continue };
-            for link in sketch.links.iter_mut().filter(|l| l.auto_face && matches!(&l.source, LinkSource::Face { body, .. } if *body == target.body))
-            {
-                let now = link.face_name.as_ref().and_then(|name| map.get(name)).and_then(Option::as_ref);
-                if now.is_some_and(|now| crate::naming::strip_piece(now) == crate::naming::strip_piece(&target.name)) {
-                    link.face_name = Some(target.name.clone());
-                }
-            }
-        }
         let component = self.links.iter().find(|(_, link)| link.feature == feature).map(|(component, _)| *component);
         let placements: Vec<u64> = self.occurrences.iter().filter(|o| Some(o.component) == component).map(|o| o.id).collect();
         let mut remade = Vec::new();
@@ -104,7 +89,8 @@ fn renamed_strings(v: &mut Value, rename: &dyn Fn(&str) -> Option<String>) -> bo
         Value::Array(items) => items.iter_mut().fold(false, |changed, item| renamed_strings(item, rename) | changed),
         Value::Object(fields) if fields.contains_key("certificate") => false,
         Value::Object(fields) => {
-            // A sketch's projection of the face it is on follows the attachment, not the map.
+            // A sketch's projection of the face it is on follows its attachment, renamed with it
+            // (`Document::rename_attached_outlines`), not the map.
             let own_face = fields.get("auto_face") == Some(&Value::Bool(true));
             let fields = fields.iter_mut().filter(|(key, _)| !own_face || key.as_str() != "face_name");
             fields.fold(false, |changed, (_, item)| renamed_strings(item, rename) | changed)

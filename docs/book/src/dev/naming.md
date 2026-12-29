@@ -95,7 +95,7 @@ of its name before, the design's features, named selections and drawings that na
 take the new name (`Document::follow_renamed_linked_faces`). A face that moved, grew, shrank or was
 split is not the same face: what names it still says it is lost. Joints and sketches on a linked
 face are found again by their own picks, on the same surface at the point picked; a sketch's
-projection of the face it sits on takes the name its attachment then has, when that is the same face.
+projection of the face it sits on takes the name its attachment then has.
 
 ### Where there is no history
 
