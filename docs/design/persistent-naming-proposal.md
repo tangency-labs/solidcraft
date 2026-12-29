@@ -38,9 +38,8 @@ number in the list is never part of a name.
   unless it's told: the body of a hole, a tab, an emboss.
 - **With nothing picked, the name comes from the definition.** A grid copy is its column and row,
   so a new row leaves every other copy's name alone, and the design saves no history of the grid.
-- **A clicked spot isn't a pick.** Its coordinates say where the cursor was, not what the feature
-  belongs to. Placement is a sketch point, or a joint origin that sits on geometry. A click on a
-  flat face adds a point to the feature's own sketch, one sketch per feature.
+- **A clicked spot isn't a name.** Its coordinates say where the cursor was, not what was picked. How
+  a tool places something by a click is a question of its own (#43548) and isn't settled here.
 - **A choice is saved once.** A side or a direction is stored with the feature and never worked out
   again from the result.
 - **If a name finds nothing, or several where one is needed, the app says so and asks.**
@@ -89,9 +88,9 @@ rebuilt faces that feature made. It doesn't search space. Change 3 describes whe
 kept.
 
 The stored point is for the click itself, and for showing the user where a lost pick was. It never
-finds an entity: not as a tie-break, and not for a reference saved without a name, which is lost and
-picked again. Freezing a lost reference at its last geometry, as sketches already do, is fine,
-because nothing new gets picked.
+finds an entity, also not as a tie-break. The one exception is a reference saved without a name: its
+point finds it once, when the design is opened (see "Designs that are already saved"). Freezing a lost
+reference at its last geometry, as sketches already do, is fine, because nothing new gets picked.
 
 **Measured in Form Studio,** before names existed, when picks were raw indices (2026-10-05, 3
 scripted histories, 18 features):
@@ -237,7 +236,10 @@ Splits in 0.76.0 go wrong in both ways, also with no message:
 |---|---|
 | A block is moved, then a split is added before the move | one half moves, the other stays behind |
 | The small half is called Finger, then the cutting plane is turned round | the big half is called Finger |
-| Three legs are cut off a comb, the middle one is moved, then the first leg is deleted | the last leg moves |
+| Three legs are cut off a comb, `Body1 (2)` is moved, then the leg that is `Body1 (1)` is deleted | the leg that was `Body1 (3)` moves |
+
+The legs are numbered by their line ids, so where the outline was started decides which leg is `(1)`. The
+last row holds in all six orders.
 
 A cut or a split gives the name to the largest piece the first time (#29302, #39553). That's a fair
 label for the browser. It can't be the identity: later steps then follow the label to one piece.
@@ -253,6 +255,23 @@ behavior, so it can land first and show what each later change buys.
 Two more tests hold the rule. No tool gives a face only a number (`face:<k>`). And in every tool that
 takes several picks, build on the second, remove the first, and check that nothing moved.
 
+## Designs that are already saved
+
+New names are for new steps. A saved design opens with the result it was saved with, and keeps it until
+something in it is edited. When it's opened, each old reference is looked up once in the old way, on
+the unchanged design, and what it finds is saved under its new name. After that the old way isn't used
+again.
+
+- **A pick saved without a name (step 3).** Its point finds it that once, as today, and it takes the
+  name of what was found. If that name is lost later, the app asks.
+- **Names such as `F4:face:8` and `F1:+z@F2.5` (step 5).** They're read as written that once, then
+  saved as the pick they came from. No tool writes them any more.
+- **Bodies saved by their display name, such as `Body2` (step 6).** The body with that name in the
+  opened design is the one meant, and its identity is saved. A step that acts on the largest piece of
+  a split body stays on that piece. Only a step made or picked again on the whole takes every piece.
+- **A step that is suppressed or rolled back** can't be looked up yet. It keeps its old reference until
+  it's built again, and is looked up then.
+
 ## Order of work
 
 Each step is a small PR on one topic:
@@ -262,17 +281,17 @@ Each step is a small PR on one topic:
 3. Lineage fallback for blend edges, then for face references (change 1; #4341, second repro).
 4. Structured names, together with #5861's step 2 (change 3).
 5. The pick in every tool's names, and no ordinals (the rule and change 4; #43476, #39109, #5198).
-6. Body identity (change 6; #5308). It can start before the others, with the face names there are.
+6. Body identity, and a pick on something that was split taking every piece (changes 5 and 6; #5308;
+   question 3). It can start before the others, with the face names there are.
 
-Steps 3, 4 and 6 save something new in a design, so each adds a file under
-`crates/doc/src/format/pending/`. Steps 3, 5 and 6 change what some saved designs
-rebuild to.
+Steps 3 to 6 save something new in a design, or read a saved name in a new way, so each adds a file
+under `crates/doc/src/format/pending/`. Steps 3, 5 and 6 change what a saved design rebuilds to after
+an edit, not what it opens with.
 
 ## Questions for maintainers
 
 1. Where today's point fallback lands on some edge, a lost reference would apply nowhere and the
-   feature would report it. Is that acceptable for saved designs, or should it sit behind a
-   preference?
+   feature would report it. In a saved design that can only happen after an edit. Is that acceptable?
 2. Should names be saved as structured values before #5861's step 2, or instead of it?
 3. Should a split pick resolve to all its pieces by default?
 
@@ -292,4 +311,4 @@ SolidCraft was read at 49c0faa (2026-10-28 UTC). It was not built or run, so the
 2026-10-27 and all pass. The insert measurement is from 2026-10-05, before names existed.
 
 The rule was added and changes 1 and 3 to 6 revised to match on 2026-12-28 (#43476). What is marked
-"Tried in 0.76.0" was run in that release.
+"Tried in 0.76.0" was run in that release, and the comb also on `main` at aff350f.
