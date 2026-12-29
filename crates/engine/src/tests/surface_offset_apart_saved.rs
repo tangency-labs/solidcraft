@@ -125,33 +125,31 @@ fn walls_that_cross_in_a_surface_offset_saved_by_0_72_0_keep_their_shape_and_are
     assert!(warning.contains(&named), "{warning}, not {named}");
 }
 
-/// #44078: SolidCraft 0.77.0 saved `surface-offset-tangent-chain-0.77.0.sc`: a loft (Block) whose two
-/// front walls are flush at half height only and 53 degrees apart at both ends, and the left one
-/// offset by 2 with its Tangent Chain (Off). 0.77.0 looked at the middle of the edge between them
-/// and took both walls, two sheets of one area as the walls are mirror images (x to 40 - x). This
-/// build takes the picked wall alone (the offset family's pending result version,
-/// `offset-tangent-chain-whole-edge.txt`), and says that Off came out differently.
+/// #44078: SolidCraft 0.77.0 saved `surface-offset-mitred-bar-chain-0.77.0.sc`: a round bar of radius 5
+/// bent once at a square mitre, 40 mm to either side (Bar), and one of its two walls offset by 1 with
+/// its Tangent Chain (Off). 0.77.0 looked at the middle of the mitre alone, where the walls are flush,
+/// and took both: 2 (2 pi 6 40). This build takes the picked wall alone (the offset family's pending
+/// result version, `offset-tangent-chain-whole-edge.txt`), and says that Off came out differently.
 #[test]
-fn a_tangent_chain_across_a_corner_saved_by_0_77_0_says_it_came_out_differently() {
-    let off = |s: &mut Session, walls: u64, what: &str| {
+fn a_tangent_chain_over_a_mitre_saved_by_0_77_0_says_it_came_out_differently() {
+    let off = |s: &mut Session, walls: u32, what: &str| {
         let m = run(s, "inspect.measure", json!({"bodies": ["Off"]}));
         let b = &m["bodies"][0];
         let kernel = &b["kernel"];
         assert_eq!(
             ["faces", "edges", "vertices", "shells"].map(|k| kernel[k].as_u64()),
-            [walls, 4 * walls, 4 * walls, walls].map(Some),
+            [1, 4, 3, 1].map(|n| Some(n * u64::from(walls))),
             "{what}: {b}"
         );
-        b["area_mm2"].as_f64().unwrap()
+        assert!(rel(b["area_mm2"].as_f64().unwrap(), f64::from(walls) * 2.0 * PI * 6.0 * 40.0) < 1e-9, "{what}: {b}");
     };
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/surface-offset-tangent-chain-0.77.0.sc");
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/surface-offset-mitred-bar-chain-0.77.0.sc");
     let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
     run(&mut opened, "doc.open", json!({"path": path}));
-    let both = off(&mut opened, 2, "shown as 0.77.0 saved it at first");
+    off(&mut opened, 2, "shown as 0.77.0 saved it at first");
     let said = opened.settle_recheck(true).join(" ");
     assert!(said.contains("came out differently") && said.contains("Off") && said.contains("Undo"), "{said}");
     off(&mut opened, 2, "kept as saved");
     run(&mut opened, "edit.undo", json!({}));
-    let one = off(&mut opened, 1, "rebuilt");
-    assert!(rel(2.0 * one, both) < 1e-9, "one wall of two alike: {one}, {both}");
+    off(&mut opened, 1, "rebuilt");
 }

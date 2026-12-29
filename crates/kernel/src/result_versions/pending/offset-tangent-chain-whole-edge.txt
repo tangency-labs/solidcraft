@@ -1,1 +1,1 @@
-offset: Tangent Chain of a Shell or a Surface Offset takes only the faces joined smoothly all along an edge, not one across an edge that is smooth only at its middle (#44078)
+offset: Tangent Chain of a Shell or a Surface Offset takes only the faces joined smoothly all along an edge, not the one past an edge that is smooth only at its middle, such as the mitre of a bent bar (#44078)
