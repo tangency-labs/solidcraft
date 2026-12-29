@@ -15443,8 +15443,8 @@ pub(crate) fn extrude_heading(app: &SolveApp, d: &Dialog, normal: Vec3) -> Optio
         }
         _ => return None,
     };
-    let step = |measure| cad_geom::extrude::leaning_step(normal, line, measure);
-    Some((step(cad_geom::extrude::LeanMeasure::Along)?, step(cad_geom::extrude::LeanMeasure::Level)?.len()))
+    let heading = cad_geom::extrude::leaning_step(normal, line, cad_geom::extrude::LeanMeasure::Along)?;
+    Some((heading, cad_geom::extrude::leaning_length(normal, line)?))
 }
 
 /// A dialog pick as a construction reference (`construct.*`'s `{face|edge|vertex: [x,y,z]}`,

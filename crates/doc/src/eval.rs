@@ -42810,6 +42810,8 @@ fn eval_feature_kind(
         | FeatureKind::Loft { operation, targets, target_features, .. }
         | FeatureKind::Coil { operation, targets, target_features, .. }
         | FeatureKind::Sweep { operation, targets, target_features, .. } => {
+            let straightened = more::straightened(doc, vals, st, f);
+            let f = straightened.as_ref().unwrap_or(f);
             let resolved_targets = if *operation == Operation::NewBody {
                 crate::plain(targets)
             } else {

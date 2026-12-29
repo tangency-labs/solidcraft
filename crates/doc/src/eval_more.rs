@@ -885,7 +885,8 @@ pub(super) fn rib_direction(
 }
 
 /// The map that leans a straight extrude of `plane` along its direction ([`crate::Extent::along`]);
-/// `None` for one along the normal. Refused with the options that need the straight tool.
+/// `None` for one along the normal, also one whose direction is the normal. Refused with the
+/// options that need the straight tool.
 pub(super) fn extrude_lean(
     doc: &Document,
     vals: &BTreeMap<String, Value>,
@@ -920,15 +921,34 @@ pub(super) fn extrude_lean(
     let shown = targets_as_shown(st, f, &["*".to_string()])?;
     let direction = rib_direction(doc, vals, &shown, f.component, along, "extrude")?;
     let measure = if level { LeanMeasure::Level } else { LeanMeasure::Along };
-    leaning_map(plane, direction, measure).map(Some).ok_or_else(|| {
+    let map = leaning_map(plane, direction, measure).ok_or_else(|| {
         DocError::Invalid("the extrude direction runs along the sketch plane, or within 5° of it: pick one that leaves the plane".into())
-    })
+    })?;
+    Ok((!crate::is_identity(&map)).then_some(map))
+}
+
+/// The extrude `f` without its direction where that is the sketch's own normal: what reads an
+/// extrude as square to its sketch then takes it as one. `None` for any other feature.
+pub(super) fn straightened(doc: &Document, vals: &BTreeMap<String, Value>, st: &ModelState, f: &Feature) -> Option<Feature> {
+    let FeatureKind::Extrude { sketch, extent, .. } = &f.kind else { return None };
+    extent.along.as_ref()?;
+    let seen = super::constructor_profile_in_frame(doc, super::require_sketch(doc, st, sketch.0, "sketch").ok()?, f).ok()?;
+    // (one refused with its direction is refused when its tools are made)
+    if extrude_lean(doc, vals, st, f, extent, &seen.plane).ok()?.is_some() {
+        return None;
+    }
+    let mut straight = f.clone();
+    if let FeatureKind::Extrude { extent, .. } = &mut straight.kind {
+        extent.along = None;
+    }
+    Some(straight)
 }
 
 /// Which way, and how far for each unit of its distance, an extrude along `along` goes from a
 /// plane with the unit `normal`: `level` where its ends are levels (through all, to an object)
-/// rather than lengths. All in the frame of `component`. `None` where the line can't be found or
-/// runs along the plane.
+/// rather than lengths. `along`, `normal` and the answer are in the frame of `component`; `st` is
+/// the model as evaluated, each component's part in its own frame. `None` where the line can't be
+/// found or runs along the plane.
 pub fn extrude_step(
     doc: &Document,
     vals: &BTreeMap<String, Value>,
@@ -939,7 +959,10 @@ pub fn extrude_step(
     level: bool,
 ) -> Option<Vec3> {
     use cad_geom::extrude::{LeanMeasure, leaning_step};
-    let seen = if component == 0 { std::borrow::Cow::Borrowed(st) } else { state_in_frame(doc, st, component).ok()? };
+    // An edge is read on its body where `component` sees it. Sketch lines and axes are brought into
+    // that frame by [`rib_direction`] itself.
+    let on_edge = matches!(along, crate::RibGrowth::Reference { line } if matches!(line.0, crate::construct::GeoRef::Edge { .. }));
+    let seen = if on_edge { state_in_frame(doc, st, component).ok()? } else { std::borrow::Cow::Borrowed(st) };
     let direction = rib_direction(doc, vals, &seen, component, along, "extrude").ok()?;
     leaning_step(normal, direction, if level { LeanMeasure::Level } else { LeanMeasure::Along })
 }

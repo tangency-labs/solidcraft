@@ -87,6 +87,13 @@ pub fn leaning_step(normal: Vec3, direction: Vec3, measure: LeanMeasure) -> Opti
     })
 }
 
+/// How long the line of [`leaning_step`] is for each unit it rises over the plane. `None` where
+/// there is no such line.
+#[must_use]
+pub fn leaning_length(normal: Vec3, direction: Vec3) -> Option<f64> {
+    leaning_step(normal, direction, LeanMeasure::Level).map(Vec3::len)
+}
+
 /// The map (column-major 4x4) that takes an extrusion square to `plane` onto one along
 /// `direction`: points on the plane stay, and the point over one of them at height `h` goes to
 /// the line through it along `direction`, `h` along that line or at the level `h` as `measure`
@@ -243,6 +250,7 @@ mod tests {
             assert!(near(along, Vec3::new(0.0, 0.6, 0.8)));
             let level = leaning_step(Vec3::Z, line, LeanMeasure::Level).unwrap();
             assert!(near(level, Vec3::new(0.0, 0.75, 1.0)));
+            assert!((leaning_length(Vec3::Z, line).unwrap() - 1.25).abs() < 1e-12);
         }
         let rise = |degrees: f64| {
             let (sin, cos) = degrees.to_radians().det_sin_cos();

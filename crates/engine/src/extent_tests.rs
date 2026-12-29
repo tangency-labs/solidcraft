@@ -4146,6 +4146,61 @@ fn an_extrude_along_a_direction_chooses_its_operation_there() {
     }
 }
 
+/// The same in a component turned a quarter about Z, along a sketch line of the design: the line
+/// (0, 3, 4) runs along (3, 0, 4) as the component has it, and the block stands there.
+#[test]
+fn an_extrude_along_a_line_of_the_design_chooses_its_operation_in_a_turned_component() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]}, "name": "Guide"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [30, 40]], "ids": ["l"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let part = run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [10, 10]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.box", json!({"corner": [11, 0, 8], "length": 10, "width": 10, "height": 8, "body_name": "Block"}));
+    run(&mut s, "occurrence.move", json!({"occurrence": part["occurrence"], "axis": [0, 0, 1], "angle": "90 deg"}));
+    run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": 30, "operation": "auto", "along": {"sketch": "Guide", "curve": "l"}}));
+    let cut = matches!(&s.doc.features.last().unwrap().kind, solidcraft_doc::FeatureKind::Extrude { operation: solidcraft_doc::Operation::Cut, .. });
+    assert!(cut);
+}
+
+/// Along the sketch's own normal a cut through a sheet made from surfaces, and one that stops in
+/// it, are the plain extrude's: such a sheet refuses only walls that lean. A plate 60 by 40 and
+/// 2 thick, with a hole of radius 5 through it or 1 deep.
+#[test]
+fn a_cut_along_the_sketch_normal_goes_into_a_sheet_made_from_surfaces() {
+    let plate = |distance: f64, along: Option<Value>| {
+        let mut s = Session::default();
+        let rule = json!({"name": "T2", "thickness": "2", "gap": "1", "bend_radius": "3", "k_factor": 0.44, "relief_width": "3",
+            "relief_depth": "2", "corner_relief": "6", "active": true});
+        run(&mut s, "sheet.manage_rules", rule);
+        run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "Edge"}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [60, 0]], "ids": ["l"]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.extrude", json!({"sketch": "Edge", "curves": ["l"], "distance": 40, "body_name": "Plate"}));
+        run(&mut s, "sheet.convert", json!({"body": "Plate"}));
+        let b = run(&mut s, "inspect.measure", json!({}))["bodies"][0]["bbox"].clone();
+        let (top, y) = (b["max"][2].as_f64().unwrap(), (b["max"][1].as_f64().unwrap() + b["min"][1].as_f64().unwrap()) / 2.0);
+        run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, top], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "Hole"}));
+        run(&mut s, "sketch.circle.center", json!({"center": [30, y], "radius": 5}));
+        run(&mut s, "sketch.finish", json!({}));
+        let mut p = json!({"sketch": "Hole", "distance": -distance, "operation": "cut"});
+        if let Some(along) = along {
+            p["along"] = along;
+        }
+        s.execute("solid.extrude", &p).map(|_| run(&mut s, "inspect.measure", json!({}))["bodies"][0]["volume_mm3"].as_f64().unwrap())
+    };
+    let hole = 25.0 * std::f64::consts::PI;
+    for (distance, taken) in [(5.0, 2.0 * hole), (1.0, hole)] {
+        for along in [None, Some(json!([0, 0, 1])), Some(json!([0, 0, -2]))] {
+            let got = plate(distance, along.clone()).unwrap_or_else(|e| panic!("{distance}, {along:?}: {e}"));
+            assert!((got - (4800.0 - taken)).abs() < 1e-6, "{distance}, {along:?}: {got}");
+        }
+    }
+    assert!(plate(5.0, Some(json!([0, 3, 4]))).is_err());
+}
+
 /// The model saved with a design says that it leans; one saved without, by a version that does
 /// not know the direction, is rebuilt instead of kept.
 #[test]

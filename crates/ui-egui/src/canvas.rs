@@ -1422,6 +1422,9 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
             .and_then(|v| serde_json::from_value::<solidcraft_engine::doc::ExtrudeConvention>(v).ok())
             .unwrap_or(solidcraft_engine::doc::ExtrudeConvention::TotalDistance)
             .symmetric_half_distance(1.0)
+    } else if to_span.is_some() {
+        // To Offset is a height over the object, which the arrow shows along its line.
+        reached(1.0)
     } else {
         1.0
     };
@@ -1918,7 +1921,9 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
     // copy, written back below) until the arrow is grabbed again (#31135).
     let taper_box = taper_box_id(d.opened);
     let taper_before = match &d.kind {
-        Kind::Extrude { direction: 0 | 1, taper, .. } if ui.ctx().data(|m| m.get_temp::<bool>(taper_box)) == Some(true) => Some(taper.clone()),
+        Kind::Extrude { direction: 0 | 1, taper, along: 0, .. } if ui.ctx().data(|m| m.get_temp::<bool>(taper_box)) == Some(true) => {
+            Some(taper.clone())
+        }
         _ => None,
     };
     let keep_clear = matches!(d.kind, Kind::SketchModify(crate::sketch_modify_ui::Mod::Corner { .. }));
@@ -4525,7 +4530,7 @@ fn taper_handle(
 
 /// Whether the extrude window opened as `opened` ([`Dialog::opened`]) shows Taper Angle in the
 /// view's box: its taper handle was grabbed after its distance arrow (#31135).
-fn taper_box_id(opened: u64) -> egui::Id {
+pub(crate) fn taper_box_id(opened: u64) -> egui::Id {
     egui::Id::unique("sc_taper_in_box").with(opened)
 }
 

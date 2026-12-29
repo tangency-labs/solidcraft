@@ -754,7 +754,7 @@ fn auto_operation_in(s: &Session, p: &Value, st: &solidcraft_doc::ModelState, fr
         return Some("new");
     }
     // Along a line the extrude meets what lies that way, not what is straight over the profile.
-    let n = along_step(s, p, st, frame, n);
+    let n = along_step(s, p, frame, n);
     // Match the evaluator's implicit participants: a grouped cut from a component with
     // no body to cut considers every body; otherwise keep the active scope.
     // Explicit participants override either default.
@@ -3529,13 +3529,13 @@ fn along_param(s: &Session, p: &Value, cmd: &str) -> Result<Option<solidcraft_do
 
 /// Which way an extrude with these parameters goes from a profile with the normal `n`, for each
 /// unit of its distance: along `n`, or along its `along`. `n` and the answer are in the frame of
-/// `component`, the model as `st` has it.
-fn along_step(s: &Session, p: &Value, st: &solidcraft_doc::ModelState, component: u64, n: Vec3) -> Vec3 {
+/// `component`.
+fn along_step(s: &Session, p: &Value, component: u64, n: Vec3) -> Vec3 {
     let Ok(Some(along)) = along_param(s, p, "solid.extrude") else { return n };
     let along = if component == 0 { along } else { super::component::line_in_active_frame(s, along) };
     let level = p.get("to").is_some() || through_all_given(p);
     let (vals, _) = s.doc.param_values();
-    solidcraft_doc::extrude_step(&s.doc, &vals, st, component, &along, n, level).unwrap_or(n)
+    solidcraft_doc::extrude_step(&s.doc, &vals, &s.model.state(), component, &along, n, level).unwrap_or(n)
 }
 
 /// What [`object_target`] finds.
