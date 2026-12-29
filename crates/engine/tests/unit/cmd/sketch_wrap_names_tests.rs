@@ -395,6 +395,106 @@ fn a_face_that_changes_its_body_is_found_there() {
     assert_eq!(body, "Plate");
 }
 
+/// Edited with the picks as they were made, on a body that is joined to another since: they are kept, given
+/// with that body or as a bare point.
+#[test]
+fn an_edit_keeps_a_pick_whose_body_was_joined() {
+    for bare in [false, true] {
+        let mut s = crate::session();
+        run(&mut s, "solid.box", json!({"corner": [-20, -20, -5], "length": 120, "width": 40, "height": 5, "body_name": "Plate"}));
+        run(&mut s, "solid.box", json!({"corner": [-5, 15, 0], "length": 10, "width": 5, "height": 30, "operation": "new", "body_name": "Block"}));
+        run(&mut s, "solid.cylinder", json!({"radius": 10, "height": 40, "operation": "new", "name": "A", "body_name": "Post"}));
+        run(&mut s, "solid.combine", json!({"target": "Plate", "tools": ["Post", "Block"], "operation": "join", "name": "Join"}));
+        suppress(&mut s, "Join", true);
+        let w = wrapped(&mut s, json!({"face": [10, 0, 35], "body": "Post", "anchor": {"vertex": [5, 15, 30], "body": "Block"}}));
+        let (first, saved) = (along(&s, &w, 5), link(&s));
+        suppress(&mut s, "Join", false);
+        run(&mut s, "sketch.edit", json!({"sketch": "Marks"}));
+        let anchor = if bare { json!([5, 15, 30]) } else { json!({"vertex": [5, 15, 30], "body": "Block"}) };
+        let r = run(&mut s, WRAP, json!({"source": "Flat", "face": [10, 0, 35], "body": "Post", "anchor": anchor, "link": saved.id}));
+        assert_eq!(wires(&r), std::slice::from_ref(&w));
+        run(&mut s, "sketch.finish", json!({}));
+        assert_eq!(why(&s), None);
+        let now = link(&s);
+        assert_eq!(now.source.bodies(), ["Plate"]);
+        assert_eq!((&now.face_name, &now.vertex_name), (&saved.face_name, &saved.vertex_name));
+        assert!(along(&s, &w, 5).iter().zip(&first).all(|(a, b)| a.dist(*b) < 1e-6), "{bare}");
+    }
+}
+
+/// A pin cuts a plate and is kept, then no longer: the hole's wall has the name of the pin's side, but
+/// looks the other way, so it is not the face picked. Joined to a block instead, the pin's side is found
+/// there, past the hole's wall.
+#[test]
+fn a_wrap_does_not_go_from_a_pin_to_the_hole_it_cut() {
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"corner": [-20, -20, 0], "length": 40, "width": 40, "height": 10, "body_name": "Plate"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 10, "height": 40, "operation": "new", "body_name": "Pin"}));
+    run(&mut s, "solid.box", json!({"corner": [-20, -20, 40], "length": 40, "width": 40, "height": 5, "operation": "new", "body_name": "Block"}));
+    run(&mut s, "solid.combine", json!({"target": "Plate", "tools": ["Pin"], "operation": "cut", "keep_tools": true, "name": "Cut"}));
+    run(&mut s, "solid.combine", json!({"target": "Block", "tools": ["Pin"], "operation": "join", "name": "Join"}));
+    suppress(&mut s, "Join", true);
+    let w = wrapped(&mut s, json!({"face": [10, 0, 30], "body": "Pin"}));
+    starts_at(&s, &w, [10.0, 0.0, 20.0]);
+    assert!(!place(&s).sense.inward);
+    let name = link(&s).face_name.unwrap();
+    let on = |s: &Session| -> Vec<String> {
+        let st = s.model.state();
+        let has = |b: &&solidcraft_doc::ModelBody| solidcraft_doc::naming::face_names(b).contains(&name);
+        st.bodies.iter().filter(has).map(|b| b.name.clone()).collect()
+    };
+
+    suppress(&mut s, "Join", false);
+    let mut both = on(&s);
+    both.sort();
+    assert_eq!(both, ["Block", "Plate"]);
+    starts_at(&s, &w, [10.0, 0.0, 20.0]);
+    assert_eq!(link(&s).source.bodies(), ["Block"]);
+    suppress(&mut s, "Join", true);
+
+    edit(&mut s, "Cut", json!({"keep_tools": false}));
+    assert_eq!(on(&s), ["Plate"], "only the hole's wall is left with the name");
+    fails_saying(&s, &["the face the sketch wrapped round `", "lies on is gone", "pick the face again"]);
+    edit(&mut s, "Cut", json!({"keep_tools": true}));
+    starts_at(&s, &w, [10.0, 0.0, 20.0]);
+
+    // The wall picked itself is one that looks inward.
+    let id = link(&s).id;
+    run(&mut s, "sketch.edit", json!({"sketch": "Marks"}));
+    run(&mut s, WRAP, json!({"source": "Flat", "face": [10, 0, 5], "body": "Plate", "link": id}));
+    run(&mut s, "sketch.finish", json!({}));
+    assert!(place(&s).sense.inward);
+    assert_eq!(why(&s), None);
+}
+
+/// Another face is another choice of the side: from an upright bar to one that lies nearly the way the
+/// sketch faces, an edited wrap is laid as a new one is.
+#[test]
+fn another_face_chooses_the_side_again() {
+    let mut s = crate::session();
+    bar(&mut s);
+    run(
+        &mut s,
+        "solid.cylinder",
+        json!({"radius": 10, "height": 40, "base": [0, 60, 20], "axis": [1, 0, 0.05], "operation": "new", "body_name": "Lying"}),
+    );
+    flat(&mut s, line);
+    let first = run(&mut s, WRAP, json!({"source": "Flat", "face": [10, 0, 20], "body": "B"}));
+    let there = json!({"source": "Flat", "face": [20, 60, 31], "body": "Lying"});
+    let side = |s: &Session, i: usize| {
+        let LinkSource::WrappedOnFace { place, .. } = &s.doc.sketch(s.active_sketch.unwrap()).unwrap().links[i].source else {
+            panic!("a wrapped sketch")
+        };
+        place.sense.side
+    };
+    assert_eq!(side(&s, 0), WrapSide::Front);
+    let mut moved = there.clone();
+    moved["link"] = first["link"].clone();
+    run(&mut s, WRAP, moved);
+    run(&mut s, WRAP, there);
+    assert_eq!((side(&s, 0), side(&s, 1)), (WrapSide::Right, WrapSide::Right));
+}
+
 /// Saved and opened again, a wrap placed by a corner still follows it, and the file keeps the names and
 /// the choices.
 #[test]

@@ -1429,7 +1429,7 @@ mod clone_tests {
                 from: Default::default(),
                 angle: 0.0,
                 flip: false,
-                sense: WrapSense { up: cad_values::Vec3::Z, side: WrapSide::Front },
+                sense: WrapSense { up: cad_values::Vec3::Z, side: WrapSide::Front, inward: false },
             }),
             made: Vec::new(),
         };

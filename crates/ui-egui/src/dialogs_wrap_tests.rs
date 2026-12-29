@@ -384,6 +384,71 @@ fn edit_shows_the_picks_where_they_are_now_and_says_which_is_gone() {
     assert!(h.app.session.model.results.iter().all(|r| r.error.is_none()), "{:?}", h.app.session.model.results);
 }
 
+/// The face is gone, the sketch point the wrap is placed by is not: Edit asks for the face alone, and the
+/// wrap is still placed by the point on the face picked next.
+#[test]
+fn edit_keeps_the_place_when_only_the_face_is_gone() {
+    let mut h = bar(12.0);
+    run(&mut h, "sketch.finish", json!({}));
+    run(
+        &mut h,
+        "solid.cylinder",
+        json!({"radius": 10, "height": 40, "base": [50, 0, 0], "operation": "new", "name": "Second", "body_name": "Other"}),
+    );
+    run(&mut h, "sketch.create", json!({"plane": "XY", "name": "Spot"}));
+    run(&mut h, "sketch.point", json!({"point": [25, 0], "id": "here"}));
+    run(&mut h, "sketch.finish", json!({}));
+    run(&mut h, "sketch.create", json!({"plane": "XY", "name": "Late"}));
+    let p = json!({"source": "Flat", "face": [40, 0, 20], "body": "Other", "anchor": {"sketch": "Spot", "point": "here"}});
+    let link = run(&mut h, COMMAND, p)["link"].as_str().unwrap().to_string();
+    run(&mut h, "sketch.finish", json!({}));
+    run(&mut h, "timeline.suppress", json!({"features": ["Second"], "suppressed": true}));
+    run(&mut h, "sketch.edit", json!({"sketch": "Late"}));
+    settle(&mut h);
+    assert!(edit(&mut h.app, &link));
+    settle(&mut h);
+    let here = Sel::ExternalSketchPoint { sketch: sketch_id(&h, "Spot"), id: "here".into() };
+    let picks = |h: &Harness, i: usize| h.app.dialog.as_ref().unwrap().inputs[i].items.clone();
+    assert!(picks(&h, 1).is_empty(), "the face is asked for");
+    assert_eq!(picks(&h, 2), [here]);
+    assert!(h.widget(tr!("ui.wrap_anchor_lost")).is_none());
+    let face = on_bar(&h, Vec3::new(10.0, 0.0, 20.0));
+    pick(&mut h, FACE, vec![face]);
+    settle(&mut h);
+    press(&mut h, "dialog:ok");
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.status);
+    let placed = wraps(&h).remove(0).2.anchor;
+    assert!(matches!(placed.as_deref(), Some(LinkSource::SketchPoint { point, .. }) if point == "here"), "{placed:?}");
+}
+
+/// The wrap's body was joined to another since, by a feature before the sketch: a wrap placed by a corner of it is
+/// flipped in the window as any other.
+#[test]
+fn edit_changes_a_wrap_whose_body_was_joined() {
+    let mut h = bar(12.0);
+    run(&mut h, "sketch.finish", json!({}));
+    run(&mut h, "solid.box", json!({"corner": [-20, -20, -5], "length": 40, "width": 40, "height": 5, "operation": "new", "body_name": "Plate"}));
+    run(&mut h, "solid.box", json!({"corner": [-5, 15, 0], "length": 10, "width": 5, "height": 30, "operation": "new", "body_name": "Block"}));
+    run(&mut h, "solid.combine", json!({"target": "Plate", "tools": ["Bar", "Block"], "operation": "join", "name": "Join"}));
+    run(&mut h, "timeline.suppress", json!({"features": ["Join"], "suppressed": true}));
+    run(&mut h, "sketch.create", json!({"plane": "XY", "name": "Late"}));
+    let p = json!({"source": "Flat", "face": [10, 0, 35], "body": "Bar", "anchor": {"vertex": [5, 15, 30], "body": "Block"}});
+    let link = run(&mut h, COMMAND, p)["link"].as_str().unwrap().to_string();
+    run(&mut h, "sketch.finish", json!({}));
+    run(&mut h, "timeline.suppress", json!({"features": ["Join"], "suppressed": false}));
+    run(&mut h, "sketch.edit", json!({"sketch": "Late"}));
+    settle(&mut h);
+    assert!(edit(&mut h.app, &link));
+    settle(&mut h);
+    assert!(h.app.dialog.as_ref().unwrap().inputs.iter().all(|i| i.items.len() == 1), "every pick is shown");
+    opts(&mut h).flip = true;
+    press(&mut h, "dialog:ok");
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.status);
+    let place = wraps(&h).remove(0).2;
+    assert!(place.flip);
+    assert!(matches!(place.anchor.as_deref(), Some(LinkSource::Vertex { body, .. }) if body == "Plate"), "{place:?}");
+}
+
 /// A click on the bare face gives no place, as nothing could find the spot again. It is no error: the
 /// window says what places the sketch, and where it lies without.
 #[test]

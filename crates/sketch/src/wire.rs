@@ -1190,7 +1190,7 @@ mod tests {
                 from: Vec2::ZERO,
                 angle: 0.0,
                 flip: false,
-                sense: crate::WrapSense { up: Vec3::Z, side: crate::WrapSide::Front },
+                sense: crate::WrapSense { up: Vec3::Z, side: crate::WrapSide::Front, inward: false },
             }),
             made: made.iter().map(|c| vec![(*c).to_string()]).collect(),
         }

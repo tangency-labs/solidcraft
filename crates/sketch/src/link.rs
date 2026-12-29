@@ -102,6 +102,9 @@ pub struct WrapSense {
     pub up: Vec3,
     /// What says which side of the face the sketch is on, where its place on the face does not.
     pub side: WrapSide,
+    /// Whether the face looks toward its axis, as a hole's wall does. A pin and the hole it cut have sides
+    /// of one name, each on its own body: only one that looks this way is the face picked.
+    pub inward: bool,
 }
 
 /// Which of a wrapped sketch's directions says the side of the face it is on.

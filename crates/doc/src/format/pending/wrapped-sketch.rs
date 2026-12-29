@@ -3,7 +3,7 @@
 //! wrapped at their true size round the cylindrical or conical face of `body` that the link's
 //! `face_name` names (`at`: where it was picked), laid as `place` says (`anchor`, a vertex, an edge or a
 //! sketch point, found by the link's `vertex_name` or `edge_name`; `from`; `angle` in degrees; `flip`;
-//! and `sense`, the way `up` and the `side`, chosen once), and which curves each 3D curve came from
+//! and `sense`, the way `up`, the `side` and whether the face looks `inward`, chosen once), and which curves each 3D curve came from
 //! (`made`). Older designs have no such link, so nothing in them is rewritten. The last release
 //! opens a design that has one with a warning about the newer format, but does not read the sketch that
 //! holds the link: that whole sketch is left out, features built on it fail there, and saving gives it back
