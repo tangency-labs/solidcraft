@@ -187,7 +187,8 @@ impl<'a> SheetValues<'a> {
                 _ => None,
             })
             .collect();
-        let weighs = component_keys.iter().any(|key| *key == "material" || *key == "mass");
+        let reads_mass = component_keys.contains(&"mass");
+        let weighs = reads_mass || component_keys.contains(&"material");
         let sheets = component_keys.iter().any(|key| SHEET_METAL.contains(key));
         // What the model says of the component it documents: a component since deleted, or of a design
         // that can't be read, has nothing.
@@ -195,7 +196,12 @@ impl<'a> SheetValues<'a> {
         let design = documents.map(|documents| s.drawn(d, documents.source).ok());
         let id = documents.map(|documents| documents.component);
         let weighed = id.filter(|_| weighs && matches!(design, Some(Some(design)) if std::ptr::eq(design, s)));
-        let (mass, materials) = weighed.and_then(|id| tree.component(id).ok()).unzip();
+        // A material alone weighs nothing: only a mass is worked out from the bodies' volumes.
+        let (mass, materials): (Option<Mass>, Option<Vec<String>>) = match weighed {
+            Some(id) if reads_mass => tree.component(id).ok().unzip(),
+            Some(id) => (None, tree.component_materials(id).ok()),
+            None => (None, None),
+        };
         let unmade = weighed.map(|id| unmade(tree, d, id)).unwrap_or_default();
         // A mass with a body of no material in it is a guess: it isn't printed (#22084).
         let grams = mass.filter(|_| unmade.is_empty()).and_then(|mass| if let Mass::Grams(grams) = mass { Some(grams) } else { None });

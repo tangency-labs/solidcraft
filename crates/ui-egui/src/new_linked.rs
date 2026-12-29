@@ -96,8 +96,9 @@ pub(crate) fn after_open(app: &mut SolveApp) {
     if !app.session.path.as_deref().is_some_and(|p| crate::documents::same_path(p, &design)) {
         return;
     }
+    // The short reply: the full one weighs the title block's mass on this thread (#36128).
     // In the app's language, as New Drawing's (#19884).
-    let params = crate::prefs::drawing_started_in_app(app, json!({}));
+    let params = crate::prefs::drawing_started_in_app(app, json!({"reply": "short"}));
     let made = app.run("drawing.create", params).and_then(|made| app.run("drawing.save_file", json!({"path": drawing})).map(|saved| (made, saved)));
     match made {
         Ok((made, saved)) => {

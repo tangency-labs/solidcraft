@@ -95,7 +95,7 @@ pub struct DrawingOpenParams {
     pub reply: DrawingReplyKind,
 }
 
-/// How creating or opening a drawing replies.
+/// How creating, opening or changing the settings of a drawing replies.
 #[derive(Clone, Copy, Debug, Default, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum DrawingReplyKind {
@@ -123,6 +123,20 @@ pub struct DrawingSheetShortReply {
     pub name: String,
     /// The number of views on this sheet.
     pub views: usize,
+}
+
+/// `drawing.set`'s short reply (`reply: short`): [`DrawingShortReply`] with the drawing's font.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct DrawingSetShortReply {
+    /// The drawing's id, as `drawing.list` gives it.
+    pub id: String,
+    pub name: String,
+    /// The sheets, in their saved order.
+    pub sheets: Vec<DrawingSheetShortReply>,
+    /// The font family its text is set in ("": the built-in font), as `drawing.inspect` gives it.
+    pub font: String,
+    /// Why its text is set in the built-in font instead, or null, as `drawing.inspect` gives it.
+    pub font_note: Option<String>,
 }
 
 /// Change the open drawing's own settings: one undo step.
@@ -190,6 +204,10 @@ pub struct DrawingSetParams {
     #[serde(default, deserialize_with = "dates", skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "dates_schema")]
     pub dates: Option<DateFormat>,
+    /// What to return: `full`, as `drawing.inspect`, or `short`, the drawing's id and name, each
+    /// sheet's id, name and view count, and its font and font_note. Default: full.
+    #[serde(default)]
+    pub reply: DrawingReplyKind,
 }
 
 /// The JSON schema of a second unit (#22084), as a drawing saves it.
