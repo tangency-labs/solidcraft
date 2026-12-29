@@ -1425,7 +1425,9 @@ mod tests {
         h.app.run("tab.view.preview_selection", json!({"bodies":["Box"]})).unwrap();
         h.frames(3);
         let check = |shapes: &[egui::epaint::ClippedShape], rect: Rect| {
-            let picture: Vec<_> = shapes.iter().filter(|s| s.shape.visual_bounding_rect() == rect).collect();
+            // An empty text elsewhere in the window has no finite bounds, and egui refuses to compare them.
+            let painted = |s: &&egui::epaint::ClippedShape| Some(s.shape.visual_bounding_rect()).filter(|bounds| bounds.is_finite()) == Some(rect);
+            let picture: Vec<_> = shapes.iter().filter(painted).collect();
             let background: Vec<Rect> = picture.iter().filter(|s| matches!(s.shape, egui::Shape::Mesh(_))).map(|s| s.clip_rect).collect();
             let covers = |at: Pos2| background.iter().any(|clip| clip.contains(at));
             // One point in from both sides lies outside an arc of 8 points: 7 * sqrt(2) = 9.9 from its centre.
