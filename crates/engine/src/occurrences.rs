@@ -524,7 +524,7 @@ impl Session {
         for body in &world.bodies {
             gone.remove(&body.name);
         }
-        for name in self.doc.features.iter().flat_map(|f| f.body_names.iter().chain(&f.kept_names)) {
+        for name in self.doc.features.iter().flat_map(|f| f.stored_body_names()) {
             gone.remove(name);
         }
         self.forget_display_of(&gone);
@@ -543,7 +543,7 @@ impl Session {
         if gone.is_empty() || doc.occurrences.is_empty() {
             return out;
         }
-        let held: std::collections::HashSet<&String> = self.doc.features.iter().flat_map(|f| f.body_names.iter().chain(&f.kept_names)).collect();
+        let held: std::collections::HashSet<&String> = self.doc.features.iter().flat_map(|f| f.stored_body_names()).collect();
         let mut by_component: std::collections::HashMap<u64, Vec<&str>> = std::collections::HashMap::new();
         for (feature, name) in gone.iter().filter(|(_, name)| !held.contains(name)) {
             by_component.entry(doc.body_component(name, *feature)).or_default().push(name);
@@ -764,7 +764,12 @@ impl Session {
         for sel in &mut self.selection {
             let name = match sel {
                 Sel::Body { name } => name,
-                Sel::Face { body, .. } | Sel::Edge { body, .. } | Sel::Vertex { body, .. } => body,
+                Sel::Face { body, .. }
+                | Sel::Edge { body, .. }
+                | Sel::Vertex { body, .. }
+                | Sel::CutFace { body, .. }
+                | Sel::CutEdge { body, .. }
+                | Sel::CutVertex { body, .. } => body,
                 _ => continue,
             };
             if let Some(new) = names.get(name.as_str()) {
@@ -840,6 +845,37 @@ impl Session {
         if hid || changed {
             self.refresh_display();
         }
+    }
+
+    /// The placements and browser folders hidden inside the placement `from` are hidden in its copy
+    /// placed at `to` as well (#37526). `from` hidden itself does not hide the copy. `occurrence`
+    /// names a placement in the copy (`None`: not copied); `groups`: the copy has the same browser
+    /// groups, so a hidden one is hidden there too.
+    pub(crate) fn hide_copied_placements(&mut self, (from, to): (&[u64], &[u64]), groups: bool, occurrence: impl Fn(u64) -> Option<u64>) {
+        let copied = |path: &[u64]| -> Option<Vec<u64>> {
+            let rest = path.strip_prefix(from)?.iter().map(|o| occurrence(*o)).collect::<Option<Vec<u64>>>()?;
+            Some([to, &rest].concat())
+        };
+        let v = &self.visibility;
+        let mut paths: Vec<Vec<u64>> = v.hidden_occurrences.iter().filter(|p| p.len() > from.len()).filter_map(|p| copied(p)).collect();
+        let mut folders: Vec<String> = v
+            .hidden_folders
+            .iter()
+            .filter_map(|key| {
+                let (scope, folder) = key.strip_prefix("o:")?.rsplit_once('/')?;
+                let group = folder.strip_prefix('g').is_some_and(|id| id.parse::<u64>().is_ok());
+                let path = scope.split('/').map(|id| id.parse().ok()).collect::<Option<Vec<u64>>>()?;
+                (groups || !group).then(|| copied(&path)).flatten().map(|path| format!("{}/{folder}", Self::folder_scope(&path)))
+            })
+            .collect();
+        paths.retain(|p| !v.hidden_occurrences.contains(p));
+        folders.retain(|k| !v.hidden_folders.contains(k));
+        if paths.is_empty() && folders.is_empty() {
+            return;
+        }
+        self.visibility.hidden_occurrences.extend(paths);
+        self.visibility.hidden_folders.extend(folders);
+        self.refresh_display();
     }
 
     /// The bodies' display opacity follows their names through a move of placements (`moves`: each
@@ -933,7 +969,7 @@ impl Session {
     /// subassemblies have of their parts: a previewed motion's ([`Session::pending_poses`]) in
     /// place of the design's own, in the order lookups search them, whoever listed them. What
     /// [`Self::placed_document`] has, for a lookup that needs no copy of the design.
-    fn shown_poses(&self) -> std::borrow::Cow<'_, [solidcraft_doc::joints::PlacedPose]> {
+    pub(crate) fn shown_poses(&self) -> std::borrow::Cow<'_, [solidcraft_doc::joints::PlacedPose]> {
         match &self.pending_poses {
             Some(poses) => solidcraft_doc::joints::Assembly::poses_in_order(poses),
             None => std::borrow::Cow::Borrowed(self.doc.assembly.poses.as_slice()),

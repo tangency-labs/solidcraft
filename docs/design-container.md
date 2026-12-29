@@ -195,7 +195,9 @@ under (`each_step`, `each_feature` or `off`): a design opened under another mode
 evaluated again. A body made by constant-radius rounds is recorded with the edges they
 rounded and their radii, and the body they were made on (stored like any other body,
 once, though no state holds it): a later round at a corner where those rounds meet
-blends them again with it, in a design opened from the file as in one evaluated anew
+blends them again with it, in a design opened from the file as in one evaluated anew.
+A moved or mirrored copy of such a body is recorded with the body it was moved from
+and the move's matrix, and its rounds are moved again as it is read
 (a thinned cache keeps those bodies with the bodies made from them). States share what they share: a body that
 later features pass through unchanged, its face names and a solved sketch are each
 recorded once. Face names are kept as worked out (saving works out any not asked
@@ -242,8 +244,27 @@ body's slice and display share, and the model's records. A cache is read back on
 when the format, the producer, the evaluation source, the platform, the kernel and both
 digests match: the same source compiled for the same platform computes the same
 numbers on the same kernel; a design opened on the other kernel is evaluated on it. The application version and the commit are recorded, not compared.
+The model of a design with something an older version would build otherwise names it in the format,
+so a version that doesn't know it evaluates the design again: drafted or separate ribs
+(`+rib-draft`, `+rib-new-body`), and distances beside a feature's one distance, such as a thickness
+that varies (`+own-distances`; `own_distances` in the records lists the kinds of features).
 
-The evaluation source (`SOLIDCRAFT_EVALUATION_SOURCE`, `crates/io/build.rs`) is a
+Because the whole of `document.json` is hashed, a tool that edits it in place, even only its
+`metadata` (a PDM or ERP updating a description or a part number), leaves the cache unused: the
+next open evaluates the design again. Where SolidCraft can run, change the properties with it,
+which keeps the cache:
+
+```sh
+solidcraft-cli exec --in part.scprt --save part.scprt document.metadata.set '{"values": {"description": "Bracket"}}'
+```
+
+A model with a custom Rib or Web growth direction uses `solidcraft-model-cache/11` and
+records the direction capability even in a partial cache. Earlier builds skip that
+cache, so opening and saving cannot replace the inclined wall with a fixed import.
+On return, a build that understands the direction rebuilds a model saved without
+that capability from the preserved timeline.
+
+The evaluation source (`SOLIDCRAFT_EVALUATION_SOURCE`, `apps/solidcraft-cli/evaluation_source.rs`) is a
 digest of the committed source a model is computed from: the `doc` crate and every
 workspace crate it is built from (a test checks the list against their manifests),
 the vendored kernel in `solidcore/` and the patched dependencies in `vendor/` (not the
