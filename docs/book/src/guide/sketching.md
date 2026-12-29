@@ -690,7 +690,9 @@ For a plane at any other angle, tick **Rings to turn the plane** in the Sketch P
 runs. Two rings show at the last point: drag the red one to turn the plane about its own X, the
 green one about its Y, or type **X Angle** and **Y Angle** in the palette. A ring stops at every
 5° when it is close to it. The plane stays turned for the next points, and while you orbit, pan or
-zoom; Tab turns it back to the plane it was before. The option is kept for the next time.
+zoom. Tab takes the turn away: the tool draws in the plane you chose with Tab before, or, if you chose
+none, in the one that faces the view now. A ring seen edge-on, as both are in the Top view at first,
+shows as a line: drag along it. The option is kept for the next time.
 
 **Fillet** rounds the corner where two 3D lines share an end point, for the bends of a tube or
 pipe path: pick the two lines and give the radius. Both lines are shortened and a 3D arc in

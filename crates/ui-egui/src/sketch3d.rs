@@ -35,6 +35,7 @@
 use solidcraft_engine::geom::prelude::*;
 use std::cell::{Cell, RefCell};
 
+use cad_geom::plane_geom::{TurnedAxes, square_corners};
 use cad_values::{Plane, Vec2, Vec3};
 use egui::{Pos2, Rect, Shape, Stroke, vec2};
 use serde_json::{Value, json};
@@ -141,25 +142,16 @@ impl DrawPlane {
 /// A drawing plane turned by its rings (#11935): the directions it had before, and the two angles
 /// in degrees, about its x and then about its y as the first turn left it. Two reach every plane.
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct PlaneTurn {
+pub(crate) struct PlaneTurn {
     x: Vec3,
     y: Vec3,
     angles: [f64; 2],
 }
 
 impl PlaneTurn {
-    /// The rings' x, y and z: the first angle alone, so each ring stands still while the other
-    /// angle changes.
-    fn rings(&self) -> [Vec3; 3] {
-        let turn = crate::gizmo::rotation(self.x, self.angles[0].to_radians());
-        let y = crate::gizmo::apply(&turn, self.y);
-        [self.x, y, crate::gizmo::apply(&turn, self.x.cross(self.y))]
-    }
-
-    /// The x and y of the plane both angles make.
-    fn axes(&self) -> (Vec3, Vec3) {
-        let [x, y, _] = self.rings();
-        (crate::gizmo::apply(&crate::gizmo::rotation(y, self.angles[1].to_radians()), x), y)
+    /// The plane's directions as the angles leave them, and those its rings turn about.
+    fn axes(&self) -> TurnedAxes {
+        TurnedAxes::new(self.x, self.y, self.angles.map(f64::to_radians))
     }
 }
 
@@ -215,11 +207,31 @@ fn plane_triad(app: &SolveApp, cmd: &str, proj: &Proj) -> Option<crate::gizmo::T
         center: drawing_plane(app, LINE3D, proj)?.0.origin,
         translate: false,
         rotate: true,
-        frame: turn.rings(),
+        frame: turn.axes().about,
         axes: [false; 3],
         rings: [true, true, false],
         ball: false,
     })
+}
+
+/// The drawing plane of a design's 3D Line tool, kept with the tool while another design is open.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct KeptPlane {
+    chosen: Option<DrawPlane>,
+    turn: Option<PlaneTurn>,
+}
+
+/// Take the drawing plane of the design being left; a ring still held lets go.
+pub(crate) fn take_plane() -> KeptPlane {
+    TURN_FROM.set(None);
+    KeptPlane { chosen: PLANE.take(), turn: TURN.take() }
+}
+
+/// Give the design being shown its drawing plane back.
+pub(crate) fn put_plane(kept: KeptPlane) {
+    TURN_FROM.set(None);
+    PLANE.set(kept.chosen);
+    TURN.set(kept.turn);
 }
 
 /// Whether `pos` is on a ring of the drawing plane: a press there turns the plane, and draws nothing.
@@ -243,7 +255,13 @@ pub(crate) fn plane_rings(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui:
     };
     let Some(drag) = crate::gizmo::show_sticky_rings(ui, painter, proj, id, &triad, 0.0) else { return };
     let crate::gizmo::Change::Rotate { axis, angle } = drag.change else { return };
-    let Some(from) = TURN_FROM.get().filter(|_| !drag.started).or_else(|| plane_turn(app, proj)) else { return };
+    let from = if drag.started { plane_turn(app, proj) } else { TURN_FROM.get() };
+    // Tab, a restart of the tool or another design took the turn back while a ring was held: the
+    // rest of that drag turns nothing.
+    let Some(from) = from else {
+        crate::gizmo::cancel(ui.ctx(), id);
+        return;
+    };
     TURN_FROM.set((!drag.done).then_some(from));
     let mut turn = from;
     if let Some(value) = turn.angles.get_mut(axis) {
@@ -354,6 +372,8 @@ pub(crate) fn tab_shortcut(app: &mut SolveApp, ctx: &egui::Context) {
     }
     // egui would otherwise move the keyboard into the first panel control.
     ctx.memory_mut(|memory| memory.move_focus(egui::FocusDirection::None));
+    // A ring still held lets go, or its drag would turn the plane again.
+    TURN_FROM.set(None);
     if TURN.take().is_none() {
         PLANE.set(Some(draw_plane(app).map_or(DrawPlane::Xy, DrawPlane::next)));
     }
@@ -620,7 +640,8 @@ fn chained(cmd: &str) -> Option<Vec3> {
 pub(crate) fn drawing_plane(app: &SolveApp, cmd: &str, proj: &Proj) -> Option<(Plane, &'static str)> {
     let (mut plane, name) = unturned_plane(app, cmd, proj)?;
     let Some(turn) = TURN.get().filter(|_| cmd == LINE3D && active(app)) else { return Some((plane, name)) };
-    (plane.x, plane.y) = turn.axes();
+    let axes = turn.axes();
+    (plane.x, plane.y) = (axes.x, axes.y);
     Some((plane, "Plane"))
 }
 
@@ -1068,9 +1089,7 @@ const PLANE_MARK_PX: f64 = 90.0;
 pub(crate) fn plane_mark_corners(app: &SolveApp, cmd: &str, proj: &Proj) -> Option<[Vec3; 4]> {
     let (plane, _) = drawing_plane(app, cmd, proj)?;
     let half = crate::gizmo::mm_per_px(proj, plane.origin)? * PLANE_MARK_PX;
-    let (x, y) = (plane.x * half, plane.y * half);
-    let c = plane.origin;
-    Some([c - x - y, c + x - y, c + x + y, c - x + y])
+    Some(square_corners(&plane, half))
 }
 
 /// Show the plane a dedicated 3D tool draws in (#41292), in the colours of the origin planes.

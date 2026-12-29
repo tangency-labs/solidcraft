@@ -474,6 +474,43 @@ pub fn normal_towards(normal: Vec3, dir: Vec3, tol: f64, was_flipped: bool) -> (
     (if flip { -normal } else { normal }, flip)
 }
 
+/// The directions of a plane turned about its own axes: first about `x`, then about `y` as the
+/// first turn left it. Two such turns reach every direction a plane can have.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TurnedAxes {
+    /// The plane's x once both turns are made.
+    pub x: Vec3,
+    /// Its y, which the second turn leaves as it is.
+    pub y: Vec3,
+    /// The axes the two turns go about, and the normal between them: x, y and z after the first
+    /// turn alone, so they stand still while the second angle changes.
+    pub about: [Vec3; 3],
+}
+
+impl TurnedAxes {
+    /// The unit axes `x` and `y`, square to each other, turned by `angles` (radians, right hand).
+    #[must_use]
+    pub fn new(x: Vec3, y: Vec3, angles: [f64; 2]) -> Self {
+        let turn = |v, axis, angle| crate::path::rotate_about(v, Vec3::ZERO, axis, angle);
+        let [first, second] = angles;
+        let y_turned = turn(y, x, first);
+        let z = turn(x.cross(y), x, first);
+        Self {
+            x: turn(x, y_turned, second),
+            y: y_turned,
+            about: [x, y_turned, z],
+        }
+    }
+}
+
+/// The corners of the square on `plane` round its origin, `half` to each side, in turn from the
+/// one at −x −y.
+#[must_use]
+pub fn square_corners(plane: &Plane, half: f64) -> [Vec3; 4] {
+    [(-half, -half), (half, -half), (half, half), (-half, half)]
+        .map(|(x, y)| plane.to_world(Vec2::new(x, y)))
+}
+
 /// Whether two cutting planes, each a point on it and its unit normal, are one cut as stored: the
 /// points within 1e-9 of each other, relative to how far from the origin they lie, and the
 /// normals within 1e-9. Planes copied from one another, or read back from a saved number, are;
@@ -1630,6 +1667,35 @@ mod tests {
         assert_eq!(normal_towards(n, -Vec3::Z, 0.6, false), (n, false));
         assert_eq!(normal_towards(n, Vec3::Y, 0.6, true), (n, false));
         assert_eq!(normal_towards(n, -Vec3::Y, 0.6, false), (-n, true));
+    }
+
+    #[test]
+    fn turned_axes_turn_about_x_and_then_about_the_y_that_leaves() {
+        let near = |a: Vec3, b: Vec3| assert!((a - b).len() < 1e-12, "{a:?} {b:?}");
+        let still = TurnedAxes::new(Vec3::Y, Vec3::Z, [0.0; 2]);
+        assert_eq!(
+            (still.x, still.y, still.about),
+            (Vec3::Y, Vec3::Z, [Vec3::Y, Vec3::Z, Vec3::X])
+        );
+        // a 3-4-5 angle about x, then a quarter turn: x goes to where minus z was
+        let first = 4f64.atan2(3.0);
+        let turned = TurnedAxes::new(Vec3::X, Vec3::Y, [first, std::f64::consts::FRAC_PI_2]);
+        near(turned.y, Vec3::new(0.0, 0.6, 0.8));
+        near(turned.about[0], Vec3::X);
+        near(turned.about[1], turned.y);
+        near(turned.about[2], Vec3::new(0.0, -0.8, 0.6));
+        near(turned.x, Vec3::new(0.0, 0.8, -0.6));
+    }
+
+    #[test]
+    fn a_square_lies_on_its_plane_round_the_origin() {
+        let at = Vec3::new(5.0, 6.0, 7.0);
+        let plane = <Plane as PlaneGeom>::new(at, Vec3::Y, Vec3::Z).unwrap();
+        let want = [(4.0, 5.0), (8.0, 5.0), (8.0, 9.0), (4.0, 9.0)];
+        assert_eq!(
+            square_corners(&plane, 2.0),
+            want.map(|(y, z)| Vec3::new(5.0, y, z))
+        );
     }
 
     #[test]

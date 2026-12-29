@@ -103,6 +103,8 @@ struct DocWork {
     inline_sketch: Option<crate::command_sketch::InlineSketch>,
     editing_state: Option<crate::dialogs::EditingState>,
     tool: Option<crate::tools::Tool>,
+    /// The plane that tool draws in, if it is 3D Line: turned in one design, it is not in another.
+    draw_plane: crate::sketch3d::KeptPlane,
     /// The toolbar tab shown, its contextual tab and the tab a sketch returns to (`None`: the
     /// design was left with both preferences off, or is new, and comes back on MODEL).
     tab: Option<(String, Option<String>, Option<String>)>,
@@ -169,6 +171,7 @@ fn free_forms_off_window(forms: Vec<solidcraft_kernel::LetGoForm>) {
 fn take_work(app: &mut SolveApp, presenting: bool) -> DocWork {
     // Points of a 3D curve half drawn stay in the design they were clicked in.
     crate::sketch3d::clear_chain();
+    let draw_plane = crate::sketch3d::take_plane();
     let bom = app.bom.take();
     // Parameters and Design Properties hold no part of a feature still computing, so they follow
     // the preference alone. Without it they close as their close buttons close them: what was
@@ -193,6 +196,7 @@ fn take_work(app: &mut SolveApp, presenting: bool) -> DocWork {
         inline_sketch: app.inline_sketch.take(),
         editing_state: app.editing_state.take(),
         tool: app.tool.take(),
+        draw_plane,
         tab: Some((app.ui.tab.clone(), app.ui.ribbon_context.clone(), app.ui.mode_return_tab.clone())),
     }
 }
@@ -212,6 +216,7 @@ fn put_work(app: &mut SolveApp, work: DocWork) {
     app.inline_sketch = work.inline_sketch;
     app.editing_state = work.editing_state;
     app.tool = work.tool;
+    crate::sketch3d::put_plane(work.draw_plane);
     match work.tab {
         Some((tab, context, back)) => {
             app.ui.tab = tab;

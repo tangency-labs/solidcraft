@@ -2036,18 +2036,19 @@ fn rings_at_the_last_point_turn_the_plane_3d_line_draws_in() {
     near(plane(&h).normal(), Vec3::Z);
     // The first ring turns the plane about its x, through the last point.
     h.step(&json!({"drag":[ring("rx", 0.0), ring("rx", 30.0)]})).unwrap();
-    let (sin, cos) = 30f64.to_radians().det_sin_cos();
-    near(plane(&h).normal(), Vec3::new(0.0, -sin, cos));
+    let turned = Vec3::new(0.0, -0.5, 0.866_025);
+    near(plane(&h).normal(), turned);
     near(plane(&h).origin, Vec3::new(10.0, 0.0, 0.0));
     // A click on a ring draws nothing; one beside it lands on the turned plane.
     h.step(&json!({"click":ring("ry", 200.0)})).unwrap();
-    let end = Vec3::new(10.0, 0.0, 0.0) + Vec3::X * 60.0 + Vec3::new(0.0, cos, sin) * 15.0;
+    // 60 mm along the plane's x and 15 mm along its y, from the last point.
+    let end = Vec3::new(70.0, 12.990_381, 7.5);
     h.step(&json!({"click":{"world":[end.x, end.y, end.z]}})).unwrap();
     // The plane goes on to that point, as it is turned, also when the view turns to another side.
     near(plane(&h).origin, end);
     h.call("ui.view", json!({"view":"front"}));
     h.frames(3);
-    near(plane(&h).normal(), Vec3::new(0.0, -sin, cos));
+    near(plane(&h).normal(), turned);
     // An angle typed in the palette turns it about its y as well.
     h.step(&json!({"click":{"handle":"dialog:angle:Y Angle"}})).unwrap();
     h.step(&json!({"key":"A","cmd":true})).unwrap();
@@ -2073,6 +2074,66 @@ fn rings_at_the_last_point_turn_the_plane_3d_line_draws_in() {
     assert_eq!((drawn.len(), drawn[0].len()), (1, 2), "{drawn:?}");
     near(drawn[0][0], Vec3::new(10.0, 0.0, 0.0));
     near(drawn[0][1], end);
+}
+
+/// #11935: in the Top view both rings of the XY plane are seen edge-on, as lines, and a drag along
+/// one turns the plane. Tab, a restart of the tool and another design take the turn back also while
+/// a ring is held: the rest of that drag turns nothing. Each design keeps its own turn.
+#[test]
+fn a_held_plane_ring_lets_go_when_the_turn_is_taken_back() {
+    fn button(h: &mut crate::scenario::Harness, at: [f64; 2], pressed: bool) {
+        let pos = egui::pos2(at[0] as f32, at[1] as f32);
+        h.frame_with(vec![
+            egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() },
+        ]);
+    }
+    fn to(h: &mut crate::scenario::Harness, at: [f64; 2]) {
+        h.frame_with(vec![egui::Event::PointerMoved(egui::pos2(at[0] as f32, at[1] as f32))]);
+        h.frames(2);
+    }
+    let angles = crate::sketch3d::plane_angles;
+    let (mut h, sketch) = empty_3d_sketch("top", "sketch.line3d");
+    h.step(&json!({"click":{"world":[10, 0, 0]}})).unwrap();
+    h.step(&json!({"click":{"handle":"sketch_palette:toggle:plane_rings"}})).unwrap();
+    h.frames(3);
+    // The ring about X is the line up and down through the point. The drag goes from half a radius
+    // above it to half a radius below, one radius in all: a radian.
+    let from = h.at(&json!({"gizmo":"rx","turn":60.0})).unwrap();
+    let end = h.at(&json!({"gizmo":"rx","turn":120.0})).unwrap();
+    // Press, drag, then `reset` with the button still down, and drag on.
+    let held = |h: &mut crate::scenario::Harness, reset: &dyn Fn(&mut crate::scenario::Harness)| {
+        to(h, from);
+        button(h, from, true);
+        to(h, end);
+        let [x, y] = angles();
+        assert!((x - 57.3).abs() < 1.0 && y == 0.0, "{x} {y}");
+        reset(h);
+        h.frames(2);
+        assert_eq!(angles(), [0.0; 2], "the turn is taken back");
+        to(h, from);
+        assert_eq!(angles(), [0.0; 2], "and the held ring turns nothing more");
+        button(h, from, false);
+        h.frames(2);
+        assert_eq!(angles(), [0.0; 2]);
+    };
+    held(&mut h, &|h| h.step(&json!({"key":"Tab"})).unwrap());
+    held(&mut h, &|h| {
+        h.app.start("sketch.line3d");
+    });
+    // A drag to its end stays, and the plane is steeper by what was turned.
+    h.step(&json!({"drag":[{"gizmo":"rx","turn":60.0}, {"gizmo":"rx","turn":120.0}]})).unwrap();
+    let turned = angles();
+    assert!((turned[0] - 57.3).abs() < 1.0, "{turned:?}");
+    assert!(h.app.preferences.keep_work_on_tab_switch);
+    crate::documents::open_tab(&mut h.app, solidcraft_engine::Session::default()).unwrap();
+    h.frames(2);
+    assert_eq!(angles(), [0.0; 2], "another design has a plane of its own");
+    crate::documents::switch(&mut h.app, 0);
+    h.frames(2);
+    assert_eq!(h.app.tool.as_ref().map(|t| t.cmd), Some("sketch.line3d"));
+    assert_eq!(angles(), turned, "back in the first one it is as it was left");
+    assert!(fit_points(&h, sketch).is_empty(), "no press on a ring drew anything");
 }
 
 /// From the iso view the 3D Point tool lands on the sketch plane, as it did before the drawing
