@@ -51,10 +51,11 @@ extrude and revolve at 058b6c9807):
 | fillet | 3 | 3 | 3 / 0 / 0 | 0 / 0 |
 | **all** | **30** | **30** | **24 / 0 / 6** | **2 / 0** |
 
-- Unsupported means solidcore ran it. Five are refusals of bad input (a flat box, a zero radius,
-  a torus whose minor radius is above its major, an extrude of zero distance, a revolve of zero
-  turn), which the adapter hands to solidcore so the words match. The sixth is a union of apart
-  cubes, which the STEP crossing returns as two parts.
+- Unsupported means solidcore ran it. Four are refusals of bad input (a flat box, a zero radius,
+  an extrude of zero distance, a revolve of zero turn), which the adapter hands to solidcore so
+  the words match. The fifth is a torus whose minor radius is above its major, which has no hole
+  and which the adapter leaves to solidcore. The sixth is a union of apart cubes, which the STEP
+  crossing returns as two parts.
 - Extrudes and revolves: a rectangle, a plate with a round hole, a disc on a tilted plane with
   whole sides, a tube turned a full turn, a cylinder turned a quarter. Volumes and areas match
   the closed forms to 4e-16 on both kernels. Their parity tests (`backend/occt.rs`) also build a

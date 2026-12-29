@@ -517,7 +517,8 @@ pub fn sweep_helix_radial(
     refused("sweep helix radial")
 }
 
-/// A ring torus about the z axis through `center`; needs `major > minor > 0`.
+/// A torus about the z axis through `center`; needs `major > 0` and `minor > 0`. With `minor` at
+/// least `major` it has no hole: the tube reaches the axis.
 ///
 /// # Errors
 /// Always, in the stub build.

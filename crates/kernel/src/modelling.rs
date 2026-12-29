@@ -51,7 +51,8 @@ pub fn sphere(center: Vec3, radius: f64) -> Result<Body> {
     primitive(&Primitive::Sphere { center, radius })
 }
 
-/// A ring torus about the z axis through `center`; needs `major > minor > 0`.
+/// A torus about the z axis through `center`; needs `major > 0` and `minor > 0`. With `minor` at
+/// least `major` it has no hole: the tube reaches the axis.
 ///
 /// # Errors
 /// The kernel's refusal (radii out of that order).

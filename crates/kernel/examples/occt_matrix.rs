@@ -193,7 +193,7 @@ fn cases() -> Vec<Case> {
             op: "torus",
             name: "minor above major",
             build: || some(solidcraft_kernel::torus(v(0.0, 0.0, 0.0), 1.0, 2.0)),
-            answer: Answer::Refused,
+            answer: Answer::Solid { volume: 2.0 * PI * (8.0 * PI / 3.0 + 3.0 * 3f64.sqrt()), area: Some(8.0 * PI * (2.0 * PI / 3.0 + 3f64.sqrt())) },
         },
         Case {
             op: "extrude",
