@@ -301,7 +301,8 @@ pub fn hint(id: &str) -> String {
         "sketch.slot.center_to_center" | "sketch.slot.overall" => tr!("sketch.hint.slot").into(),
         "sketch.constraint.midpoint" => tr!("sketch.hint.constraint.midpoint").into(),
         "sketch.constraint.fix" => tr!("sketch.hint.constraint.fix").into(),
-        _ if id.starts_with("sketch.constraint.") => tr!("sketch.hint.constraint.generic").into(),
+        // Curvature and Polygon have a hint of their own.
+        _ if id.starts_with("sketch.constraint.") => crate::sketch_tools::hint(id).unwrap_or_else(|| tr!("sketch.hint.constraint.generic").into()),
         _ => crate::sketch_tools::hint(id).unwrap_or_else(|| tr!("sketch.hint.fallback").into()),
     }
 }

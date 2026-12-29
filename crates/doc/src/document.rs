@@ -7934,6 +7934,13 @@ pub struct Feature {
     /// `0.69.0`'s solid reading so downstream cuts and fillets rebuild unchanged.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub closed_surface_models: bool,
+    /// Read a length or angle unit of an `Import` feature's STEP text whose conversion factor is a
+    /// complex instance at its real size (`format/pending/import-complex-unit-factors.rs`, #33773).
+    /// Set on new STEP imports, and by Update Links; absent (`false`) in designs saved before it,
+    /// whose parts keep the size they had (an inch written so read as 1 mm), so a part scaled by
+    /// hand since is not scaled twice.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub complex_unit_factors: bool,
     /// This body Pattern reads its stored `body_names` in the order it makes its copies, as builds
     /// before #12114 read them, instead of by source and copy number. Set on the Patterns of
     /// several bodies in designs saved before then, whose stored names mean that order. The
@@ -8129,6 +8136,11 @@ impl Feature {
             requests.pop();
         }
         requests
+    }
+
+    /// How an `Import` feature reads its STEP text: as it did when it was made.
+    pub fn step_read_mode(&self) -> solidcraft_kernel::StepReadMode {
+        solidcraft_kernel::StepReadMode { closed_surface_models: self.closed_surface_models, complex_unit_factors: self.complex_unit_factors }
     }
 
     /// Where in `body_names` the names of the first `count` bodies the feature builds are kept,
@@ -11592,7 +11604,7 @@ impl Document {
             return Err(DocError::Invalid(format!("another feature is called `{name}`")));
         }
         let id = self.allocate_model_id()?;
-        let closed_surface_models = matches!(&kind, FeatureKind::Import { records: None, .. });
+        let reads_step = matches!(&kind, FeatureKind::Import { records: None, .. });
         let f = Feature {
             id,
             name,
@@ -11625,7 +11637,8 @@ impl Document {
             continuous_pipe_seat: false,
             plate_face_history: false,
             network_face_history: false,
-            closed_surface_models,
+            closed_surface_models: reads_step,
+            complex_unit_factors: reads_step,
             pattern_names_in_order: false,
             pattern_names_by_place: false,
             copy_places: Vec::new(),
