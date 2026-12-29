@@ -76,6 +76,7 @@ fn a_round_only_the_proofs_build_is_not_reduced_to_a_sliver() {
             let (got, want) = (volume(&mut s), oval_tray_rounded(tray, fits));
             assert!((got - want).abs() < 0.01, "asked for {asked}: {got}, want {want}");
             let warning = s.model.results.iter().find(|r| r.name == "Round").and_then(|r| r.warning.clone()).unwrap_or_default();
+            assert_eq!(warning.contains("reduced"), fits < asked, "asked for {asked}: {warning}");
             assert_eq!(warning.contains("the radius is reduced to 5 mm"), fits < asked, "asked for {asked}: {warning}");
         }
     });

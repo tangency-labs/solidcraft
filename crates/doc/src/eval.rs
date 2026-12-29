@@ -1687,7 +1687,7 @@ fn fillet_as_fitted(
         Err(e @ (kernel::KernelError::Failed(_) | kernel::KernelError::Wrapper { .. })) if fit == crate::FilletFit::Reduce => {
             match largest_rounds(body, edges, r, turn, None) {
                 Ok(Some((used, b, gone))) => Ok((b, used.iter().any(|u| *u < r).then_some(used), gone)),
-                Err(stopped) if kernel::watch::cancelled() || crate::progress::cancelled() => Err(stopped),
+                Err(stopped) if work_stopped() => Err(stopped),
                 Ok(None) | Err(_) => Err(e),
             }
         }
@@ -1704,16 +1704,20 @@ fn refused_at_this_size(e: &kernel::KernelError) -> bool {
     matches!(e, kernel::KernelError::TooLarge(_) | kernel::KernelError::Failed(_) | kernel::KernelError::Wrapper { .. })
 }
 
+/// Whether the work on this thread is to stop: its job was cancelled, or its design closed.
+fn work_stopped() -> bool {
+    kernel::stop_token().is_some_and(|token| token.is_cancelled()) || kernel::watch::cancelled() || crate::progress::cancelled()
+}
+
 /// `blend`, run again with the proofs where the fast work refuses its size
 /// ([`refused_at_this_size`]); refused by both, with the fast refusal. A feature that fails is run
 /// again certified as a whole ([`kernel::rigor::CertifiedRetry`]), but a reduced round does not
 /// fail: a smaller radius would be taken for good on the fast work's word alone (#43873).
 fn proved_where_refused<T>(blend: impl Fn() -> std::result::Result<T, kernel::KernelError>) -> std::result::Result<T, kernel::KernelError> {
-    let stopped = || kernel::watch::cancelled() || crate::progress::cancelled();
     match blend() {
-        Err(e) if kernel::rigor::rigor() == kernel::rigor::Rigor::Fast && refused_at_this_size(&e) && !stopped() => {
+        Err(e) if kernel::rigor::rigor() == kernel::rigor::Rigor::Fast && refused_at_this_size(&e) && !work_stopped() => {
             match kernel::with_rigor(kernel::rigor::Rigor::Certified, blend) {
-                Err(stop) if stopped() => Err(stop),
+                Err(stop) if work_stopped() => Err(stop),
                 proved => proved.map_err(|_| e),
             }
         }
@@ -1747,7 +1751,6 @@ fn largest_rounds(
         kernel::rigor::worded_by_rigor();
         return Ok(found);
     };
-    let stopped = || kernel::watch::cancelled() || crate::progress::cancelled();
     let mut reduced: Vec<f64> = used.iter().copied().filter(|u| *u < r).collect();
     reduced.sort_by(f64::total_cmp);
     reduced.dedup();
@@ -1758,11 +1761,11 @@ fn largest_rounds(
             Ok(_) => {
                 return match kernel::with_rigor(kernel::rigor::Rigor::Certified, search) {
                     Ok(Some(proved)) if proved.0.iter().sum::<f64>() > used.iter().sum::<f64>() => Ok(Some(proved)),
-                    Err(stop) if stopped() => Err(stop),
+                    Err(stop) if work_stopped() => Err(stop),
                     _ => Ok(found),
                 };
             }
-            Err(stop) if stopped() => return Err(stop),
+            Err(stop) if work_stopped() => return Err(stop),
             Err(_) => {}
         }
     }
