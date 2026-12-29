@@ -231,9 +231,18 @@ fn old(m: &std::fs::Metadata, now: SystemTime, keep: Duration) -> bool {
     m.is_file() && m.modified().is_ok_and(|t| now.duration_since(t).is_ok_and(|age| age > keep))
 }
 
+/// Locks `held`, opened at `path` to be deleted, and says whether the file there stays: another program holds it, or it is
+/// not old any more. Nor is it `held` when another window deleted that one before the lock and made its own in
+/// its place: the lock and the age are those of the deleted file then, and say nothing of the new one (#36829 review).
+fn in_use(held: &std::fs::File, path: &Path, now: SystemTime, keep: Duration) -> bool {
+    matches!(held.try_lock(), Err(std::fs::TryLockError::WouldBlock))
+        || !held.metadata().is_ok_and(|m| old(&m, now, keep))
+        || !solidcraft_io::vfs::is_at(held, path)
+}
+
 /// Delete the files in `dir` last changed before `now - keep`; how many went. One that another
 /// program holds locked is in use, however old, and one changed since the folder was read is not
-/// old any more: both stay. Asked with the file locked here, so nobody takes it in between.
+/// old any more: both stay. Asked with the file locked here, so nobody takes it in between ([`in_use`]).
 pub fn sweep(dir: &Path, now: SystemTime, keep: Duration) -> usize {
     let Ok(entries) = std::fs::read_dir(dir) else { return 0 };
     let mut gone = 0;
@@ -242,9 +251,7 @@ pub fn sweep(dir: &Path, now: SystemTime, keep: Duration) -> usize {
             continue;
         }
         let held = std::fs::File::open(e.path());
-        let used = held
-            .as_ref()
-            .is_ok_and(|f| matches!(f.try_lock(), Err(std::fs::TryLockError::WouldBlock)) || !f.metadata().is_ok_and(|m| old(&m, now, keep)));
+        let used = held.as_ref().is_ok_and(|f| in_use(f, &e.path(), now, keep));
         if !used && std::fs::remove_file(e.path()).is_ok() {
             gone += 1;
         }
@@ -366,6 +373,26 @@ mod tests {
         assert_eq!((sweep(&dir, later, KEEP), file.exists()), (0, true));
         drop(held);
         assert_eq!((sweep(&dir, later, KEEP), file.exists()), (1, false));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// #36829 review: two windows can sweep one old file at once. While the first is between opening and locking it, the
+    /// second deletes it and makes a new one there, which it holds: that one is in use, though the file the first has
+    /// locked is old and nobody else's. Before, the new one was deleted under the window that had made it.
+    #[test]
+    fn a_file_made_in_place_of_the_one_opened_is_in_use() {
+        let dir = scratch("replaced");
+        let (file, _) = write(&dir, "mark", "none", b"1").unwrap();
+        let later = SystemTime::now() + KEEP + Duration::from_secs(60);
+        let opened = std::fs::File::open(&file).unwrap();
+        assert!(!in_use(&opened, &file, later, KEEP), "old, and the one there");
+        opened.unlock().unwrap();
+        std::fs::remove_file(&file).unwrap();
+        std::fs::write(&file, b"2").unwrap();
+        let other = std::fs::File::open(&file).unwrap();
+        other.try_lock().unwrap();
+        assert!(in_use(&opened, &file, later, KEEP), "the one there is another window's");
+        drop((opened, other));
         std::fs::remove_dir_all(dir).unwrap();
     }
 
