@@ -1482,6 +1482,24 @@ pub(crate) mod doc_copies {
     }
 }
 
+/// Counts the model states searched for the bodies a feature made ([`crate::made_in`]).
+pub(crate) mod made_bodies_read {
+    use std::cell::Cell;
+
+    thread_local! {
+        static COUNT: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub fn record() {
+        COUNT.with(|c| c.set(c.get() + 1));
+    }
+
+    /// The count since the last call.
+    pub fn take() -> usize {
+        COUNT.with(|c| c.replace(0))
+    }
+}
+
 /// How many exact edge lengths this thread worked out for Measure (`cmd::measure_sel::body_edge_len`).
 pub(crate) mod exact_edge_lengths {
     use std::cell::Cell;
@@ -3341,6 +3359,7 @@ mod boundary_network_on_a_face_saved;
 mod chamfer_beside_a_seam_saved;
 mod chamfer_beside_round_faces;
 mod chamfer_foot_v_top_saved;
+mod chamfer_groove_chain_saved;
 mod chamfer_hair_past_step_saved;
 mod chamfer_on_a_shelled_rings_open_end;
 mod chamfer_open_rim_saved;
@@ -3403,6 +3422,7 @@ mod graze_corner_intersect_saved;
 mod graze_side_saved;
 mod groove_a_hair_beside_a_disc;
 mod grown_dome_flat_cap_saved;
+mod held_body_names;
 mod hole_across_two_breaks_saved;
 mod hole_touches_bore_saved;
 mod hollow_ball_trimmed_block_saved;
@@ -3536,6 +3556,7 @@ mod shelled_rim_sweep_saved;
 mod short_pin_under_a_blend;
 mod short_trim_saved;
 mod sketch_line_beside_a_projected_edge;
+mod slope_foot_round_saved;
 mod small_chamfer_on_a_steep_flat_saved;
 mod solid_sweep_saved;
 mod sphere_lens;
@@ -3543,6 +3564,7 @@ mod spindle_torus_flag_saved;
 mod spiral_join;
 mod spline_corner_side_saved;
 mod split_copies;
+mod split_face_past_a_sharp_corner_saved;
 mod split_openings_shelled_saved;
 mod square_bar_ball_corners_saved;
 mod step_ball_blind_hole_saved;
@@ -3573,6 +3595,7 @@ mod torus_round_used_saved;
 mod torus_seam_touched_saved;
 mod touching_holes_saved;
 mod transform_face_through_saved;
+mod trim_past_a_sharp_corner_saved;
 mod trim_three_kept_end_saved;
 mod tspline_sheets_saved;
 mod tube_under_a_fillet;
@@ -4011,9 +4034,9 @@ fn half_revolve_arc_near_axis_joins_closed_body() {
 
 /// SolidCraft 0.69.0 saved `half-turn-dome-join-0.69.0.sc`: the box and the near-axis dome of
 /// [`half_revolve_arc_near_axis_joins_closed_body`], the revolve's angle set to 180 degrees by its
-/// parameter `turn`. 0.69.0 refused that Join, so it left the box alone, 32 mm³. This build makes
-/// the exact pole (`make-circular-meridian-poles.txt`): opened, the design is shown as saved, the
-/// rebuild says the body came out differently and keeps it, and Undo shows the dome joined.
+/// parameter `turn`. 0.69.0 refused that Join, so it left the box alone, 32 mm³. This build makes the
+/// exact pole (`make-circular-meridian-poles.txt`): opened, the design is shown as saved, then with the
+/// dome joined, the note naming the revolve, and Undo shows it as saved.
 #[test]
 fn half_revolve_arc_join_refused_by_0_69_0_is_built_on_reopen() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/half-turn-dome-join-0.69.0.sc");
@@ -4022,9 +4045,9 @@ fn half_revolve_arc_join_refused_by_0_69_0_is_built_on_reopen() {
     run(&mut opened, "doc.open", json!({"path": path}));
     assert!(rel(total(&mut opened), 32.0) < 1e-9, "shown as 0.69.0 saved it");
     let said = opened.settle_recheck(true).join(" ");
-    assert!(said.contains("came out differently"), "{said}");
+    crate::tests::rebuilt_then_undone(&mut opened, &said, "Body1");
     assert!(rel(total(&mut opened), 32.0) < 1e-9, "kept as saved");
-    run(&mut opened, "edit.undo", json!({}));
+    run(&mut opened, "edit.redo", json!({}));
     let want = 32.0 + PI / 2.0 * (3.0 * 3.0_f64.sqrt() - 4.0 * PI / 3.0);
     let got = total(&mut opened);
     assert!(rel(got, want) < 1e-6, "{got} vs {want}");
@@ -11101,9 +11124,8 @@ fn a_variable_fillet_turning_where_a_rim_closes_that_0_70_0_built_stays_as_it_wa
 /// `variable-round-turning-at-the-rims-start-refused-0.69.0.sc` was saved by the 0.69.0 release
 /// CLI (`file.save`) from the cone above with the fillet's radius halfway round a parameter,
 /// `peak`: made at 1 mm, a constant law, then `peak` changed to 2 mm, where 0.69.0 refused it ("a
-/// law corner piece has no face") and saved the cone sharp. Opened, it is shown as saved, the
-/// rebuild says the cone came out differently and keeps it, and Undo shows it filleted, the
-/// volume worked out as above.
+/// law corner piece has no face") and saved the cone sharp. Opened, it is shown as saved, then
+/// filleted, the volume worked out as above, the note naming the fillet, and Undo shows it as saved.
 #[test]
 fn a_variable_fillet_turning_where_a_rim_closes_refused_by_0_69_0_builds_on_open() {
     let (sharp, rounded) = cone_with_its_top_rim_turning();
@@ -11115,10 +11137,10 @@ fn a_variable_fillet_turning_where_a_rim_closes_refused_by_0_69_0_builds_on_open
     let v = volume(&mut opened);
     assert!(rel(v, sharp) < 1e-9, "shown as 0.69.0 saved it: {v}, want {sharp}");
     let said = opened.settle_recheck(true).join(" ");
-    assert!(said.contains("C came out differently") && said.contains("Undo"), "{said}");
+    crate::tests::rebuilt_then_undone(&mut opened, &said, "C");
     let v = volume(&mut opened);
-    assert!(rel(v, sharp) < 1e-9, "kept as saved: {v}, want {sharp}");
-    run(&mut opened, "edit.undo", json!({}));
+    assert!(rel(v, sharp) < 1e-9, "Undo: as saved: {v}, want {sharp}");
+    run(&mut opened, "edit.redo", json!({}));
     assert!(opened.model.results.iter().all(|r| r.error.is_none()), "{:?}", opened.model.results);
     let v = volume(&mut opened);
     assert!((v - rounded).abs() < 0.1, "{v}, want {rounded}");

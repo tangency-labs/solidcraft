@@ -2001,6 +2001,8 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
         made.require_sheet_faces = false;
     }
     s.refresh();
+    // Before anything goes by the new bodies' names.
+    s.step_over_held_names(Some(id));
     // A feature that makes more bodies than it was given names (a multi-profile extrude with one
     // `body_name`) has the rest numbered after the first by the evaluator: `Ribs`, `Ribs (2)`,
     // `Ribs (3)`… (#266, #373). They are stored on the feature, so recomputes and saved designs

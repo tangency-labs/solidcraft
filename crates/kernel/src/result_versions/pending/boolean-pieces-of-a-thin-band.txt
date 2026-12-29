@@ -1,0 +1,1 @@
+boolean: a cylinder, cone, ball or ring that crosses a coaxial ring's wall by a hair keeps the thin band between them where the ring's seam splits it (#31836)
