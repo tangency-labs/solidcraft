@@ -25,6 +25,9 @@ kernel, following [`solidcore/docs/layers.md`](solidcore/docs/layers.md) and
 `.agents/skills/solidcraft-layers/SKILL.md`. SolidCraft's own `crates/kernel`, `crates/smlib` and
 `crates/geom` only shrink toward the seam (ops, tess, record); please don't grow them.
 
+These are the rules today. What changes once the scx kernel can be used in SolidCraft, and what doesn't,
+is in [docs/where-code-goes.md](docs/where-code-goes.md).
+
 solidcore is a general kernel, usable by any CAD application the way OCCT is. Only kernel operations
 go in it. The test: **would any CAD app need this operation, or is it one SolidCraft feature?**
 

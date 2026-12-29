@@ -1,0 +1,99 @@
+# Where code goes: SolidCraft or scx
+
+[scx](https://github.com/tangency-labs/scx) is planned to become SolidCraft's default kernel ([#42580](https://github.com/tangency-labs/solidcraft/issues/42580)). This page says what belongs in SolidCraft and what in scx once it is here, when SolidCraft uses an scx crate directly and when it goes through the kernel interface, and how we get there from today's code.
+
+**Nothing has to move at once.** The rules start in steps, and each part below says which step it belongs to:
+
+| Step | When | What applies |
+|---|---|---|
+| **Today** | until SolidCraft has a build where scx can be turned on (phase 3 of #42580) | The rules we have. This page changes none of them |
+| **With scx** | from then on | Rules 1 to 4, for new code. Code that is already here stays where it is until somebody moves it |
+| **Later** | one feature at a time, with no date | Features and parts of the timeline move into scx |
+
+## These rules can be questioned
+If you have a good reason why a rule here is wrong, or doesn't fit your case, please say so. Raise it on the issue or pull request it affects. Name the rule, show what speaks against it (a shape, a measurement, a case it didn't consider) and say what you would do instead. Carry on with the parts that don't depend on the answer. Until a maintainer answers, follow the rule or keep the pull request in draft. An exception we agree on is written down with its reason. scx's [contribution guide](https://github.com/tangency-labs/scx/blob/main/CONTRIBUTING.md) works the same way.
+
+## Today
+- Kernel work goes in `solidcore/`, as [CONTRIBUTING.md](../CONTRIBUTING.md#kernel-work-goes-in-solidcore) says. Fixes and features for solidcore are welcome.
+- Before you start a big new kernel feature, ask which kernel it should be built in: it would have to be built again in scx.
+- Features live in SolidCraft's `crates/feature-<name>` crates, and reach the kernel through `kernel-api`.
+- `cargo xtask layers` and `cargo xtask app-geometry` check what they check now.
+- SolidCraft uses no scx kernel crate yet.
+
+## Where we want to get
+Most CAD work that can live in a library lives in scx's crates, where any program can use it. SolidCraft is the application built on them. That includes features: a gear or a weld is a helper crate of scx. It works with scx's kernel out of the box, and with any other kernel through a small interface of its own.
+
+Why:
+- **Used once, tested once.** Another CAD program, a script or a test can use a feature without SolidCraft's timeline or windows.
+- **One place for calculations.** Today a feature's geometry is spread over the feature crate, SolidCraft's shared crates and the kernel.
+- **The kernel stays replaceable.** A feature states what it needs from a kernel, so it isn't tied to one, scx included.
+- **SolidCraft gets smaller,** and its reviews can be about how the application behaves.
+
+`scx-gears` is the first example. It is not finished: it still uses two scx crates that belong to the kernel side. Most of scx's other feature crates (frames, sheet metal, welds, plastic parts and more) still call scx's kernel directly.
+
+## Rule 1 (with scx): SolidCraft or scx?
+Ask in this order. The first yes decides.
+
+1. **Does it need SolidCraft itself?** Commands, the design file, parameters and expressions as the user typed them, selection, settings, defaults, windows, texts. Then it goes in SolidCraft.
+2. **Is it only there for SolidCraft's own formats or older SolidCraft files?** SolidCraft.
+3. **Could another CAD program use it?** Geometry, a feature's calculation, a standard's sizes, a solver, a file format such as STEP or DXF. Then it goes in scx.
+4. **Still unsure?** Ask on the issue. If it computes something from coordinates, expect the answer to be scx.
+
+Most features are both. For a gear:
+
+| Part | Where |
+|---|---|
+| Tooth shape, standard sizes, checking the values, the steps that build the body, typed reasons for a refusal | scx (`scx-gears`) |
+| Joining those steps to `kernel-api` | SolidCraft |
+| The command, its dialog, default values, saving it in the design, the words of a message | SolidCraft |
+
+Other cases that come up:
+
+| scx | SolidCraft |
+|---|---|
+| Solving sketch constraints and joints | Sketch tools, dragging, joint dialogs |
+| Hidden lines, hatch lines, section curves | Sheets, templates, title blocks |
+| Triangles for display | Drawing them on the graphics card |
+| What an operation did to each face and edge | Which face a saved pick means after an edit |
+| A typed reason for a refusal, with the size that fits | The sentence the user reads, and its translation |
+
+## Rule 2 (with scx): use the scx crate directly, or go through `kernel-api`?
+**The test: does the call take, give or read a body, or a face or edge of one?** If it does, it goes through the kernel interface.
+
+| Kind of scx crate | Examples | Who may depend on it |
+|---|---|---|
+| **Base:** numbers, curves, surfaces, profiles; no bodies. scx lists them under `[base]` in its `layers.txt` | `scx-num`, `scx-curve`, `scx-planar` | Any SolidCraft crate, directly |
+| **Kernel:** anything with bodies | `scx-brep`, `scx-boolean`, `scx-blend` | Only scx's adapter in SolidCraft. Everything else calls `kernel-api` |
+| **Feature:** a feature's calculation and steps, over its own small interface | `scx-gears` | SolidCraft's code for that feature, directly. It joins the feature's interface to `kernel-api`, so the feature runs on the kernel the design uses |
+| **Ready binding:** a feature joined to scx's kernel | `scx-gears-scx` | Nothing in SolidCraft. scx tests its features with it, and programs without a kernel interface of their own can use it |
+
+A body that crosses from one kernel to another goes through the neutral model, `scx-cadir-model` ([#42711](https://github.com/tangency-labs/solidcraft/pull/42711)).
+
+`kernel-api` grows by general operations that several features need, or that any kernel could offer, never by "make a gear". That is why SolidCraft joins each feature to `kernel-api` itself: the interface doesn't grow with every feature, one join serves every kernel behind it, and the timeline can see a feature's steps. The cost is that this join needs tests of its own.
+
+If the kernel can't do an operation, the feature says so by name. It doesn't fall back to another kernel.
+
+## Rule 3 (with scx): what a feature crate looks like
+1. `scx-<feature>` holds the calculation, the values and the typed errors. It states what it needs from a kernel in one small interface of its own.
+2. It may use scx's base crates, inside and in that interface. It uses no kernel crate and no other feature.
+3. `scx-<feature>-scx` fulfils the interface with scx's kernel.
+4. The feature's tests can run with any binding: scx runs them with its own, SolidCraft with the one to `kernel-api`.
+5. Neither crate has SolidCraft types, texts or settings.
+6. A feature that is only calculation, such as a thread's sizes, needs no interface.
+
+## Rule 4 (with scx): a change that needs both
+- The scx part goes first, with its own test there. SolidCraft's part follows on the scx version that has it.
+- **Fix a bug where the code is.** Nobody has to move a crate to fix something in it.
+- New features start in scx. If waiting for an scx version would hold up something urgent, it can start in SolidCraft as an agreed exception, with an issue for moving it.
+
+## Later: moving what is here
+- **Features move one at a time,** small ones first, each in its own pull requests and with the same results before and after. SolidCraft has 14 `feature-*` crates with about 187,000 lines including tests, so this will take a long time, and some may turn out to be fine where they are.
+- **Gears go first.** That shows what `kernel-api` still lacks, and these rules are corrected by what we learn.
+- **The timeline.** scx already has a crate that records what became of each face and edge through a chain of edits (`scx-fates`). We want to improve it and use it here, together with working out what depends on what and what can be reused after an edit. SolidCraft keeps the commands, the design file, what the user picked and how the timeline looks. Where exactly the line runs is open.
+
+## How it will be checked
+- **Today:** unchanged.
+- **With scx:** `cargo xtask layers` learns rule 2, with a list of agreed exceptions and their reasons. scx's own check keeps its base crates free of kernel crates, and its features apart from each other.
+- **Rule 1** is mostly for review.
+
+When the rules start, CONTRIBUTING.md, AGENTS.md and the `solidcraft-layers` skill change with them. Until then, those three are right where they differ from this page.

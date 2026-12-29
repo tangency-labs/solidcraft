@@ -6,6 +6,7 @@ description: "Use when deciding whether code goes in SolidCraft or in solidcore 
 # Where code goes: SolidCraft or solidcore
 
 Short form of `solidcore/docs/layers.md`. Every job lives in one layer; two implementations of one job are a bug.
+These are today's rules. What is planned once the scx kernel can be used here: `docs/where-code-goes.md`.
 
 ## Decide
 0. **All geometry maths is solidcore's, from every SolidCraft crate** (feature crates, sketch, geom and math too). A `crates/feature-*` crate keeps choices (parameters, tables, which edges, call order); its geometry (cam profile, flat pattern) is solidcore's. Hiding maths from `app-geometry` is the same violation.
