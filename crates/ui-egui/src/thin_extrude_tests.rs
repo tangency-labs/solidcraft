@@ -326,6 +326,14 @@ fn each_way_of_a_two_sided_wall_has_its_arrow() {
     {
         for mut h in thin_squares(3, "two_sides") {
             let way = inward(&mut h, handle, field == 1);
+            // The two stand apart along the side, not one on the other's line.
+            let [a, b] = ["wall", "wall2"].map(|name| h.at(&json!({"handle":name})).unwrap());
+            let [o, along] = [[0.0; 3], [way[1].abs(), way[0].abs(), 0.0]].map(|p| h.at(&json!({"world":p})).unwrap());
+            let across = h.at(&json!({"world":way})).unwrap();
+            // How far apart in mm along the side: `b - a` in the screen's directions of the two.
+            let (u, v, w) = ([along[0] - o[0], along[1] - o[1]], [across[0] - o[0], across[1] - o[1]], [b[0] - a[0], b[1] - a[1]]);
+            let apart = (w[0] * v[1] - w[1] * v[0]) / (u[0] * v[1] - u[1] * v[0]);
+            assert!(apart.abs() > 5.0, "the arrows stand {apart} mm apart along the side");
             esc_takes_back(&mut h, handle, way, |h| walls(h)[field].clone());
             pull(&mut h, handle, way);
             assert_eq!(walls(&h), now, "{handle}");

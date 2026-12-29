@@ -474,7 +474,8 @@ fn wall_pulls(f: &Frame<'_>, d: &Dialog) -> Vec<Pull> {
         0 => vec![pull(Field::Wall, first, 1.0, 0.5, inside, ink)],
         1 => vec![pull(Field::Wall, first, 1.0, 1.0, inside, ink)],
         2 => vec![pull(Field::Wall, first, -1.0, 1.0, None, ink)],
-        _ => vec![pull(Field::Wall, first, 1.0, 1.0, inside, ink), pull(Field::Wall2, first + 1.0, -1.0, 1.0, None, super::second_inks())],
+        // One each side of the middle, so neither lies on the other nor on the distance arrow.
+        _ => vec![pull(Field::Wall, 1.0, 1.0, 1.0, inside, ink), pull(Field::Wall2, -1.0, -1.0, 1.0, None, super::second_inks())],
     }
     .into_iter()
     .flatten()
