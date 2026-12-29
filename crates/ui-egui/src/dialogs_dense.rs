@@ -3896,6 +3896,14 @@ mod tests {
         choose(&mut h, "Drag steps", "Automatic");
         assert!(!h.app.preferences.blend_fixed_steps);
         assert!(crate::prefs::set(&mut h.app, &json!({"blend_step_mm": 0.0})).is_err());
+        // A step no drag can use, from a file changed by hand, reads as the default, and other
+        // settings can still be changed.
+        for saved in [0.0, -1.0, 2000.0] {
+            h.app.preferences = crate::prefs::lenient(&json!({"blend_step_mm": saved}));
+            assert_eq!(h.app.preferences.blend_step_mm, 0.5, "{saved}");
+            crate::prefs::set(&mut h.app, &json!({"length_decimals": 3})).unwrap();
+        }
+        assert_eq!(crate::prefs::lenient(&json!({"blend_step_mm": 0.25})).blend_step_mm, 0.25, "a good step is kept");
     }
     /// #15939: with Tangent Chain unticked, one picked edge is rounded alone, not with the edges
     /// that run on from it smoothly. A 40 x 30 x 20 box with one upright edge rounded: its top

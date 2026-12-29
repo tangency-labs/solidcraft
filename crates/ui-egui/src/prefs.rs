@@ -4866,6 +4866,9 @@ pub fn migrate(mut p: Prefs) -> Prefs {
     if !HOME_FIT_SIZE.contains(&p.navigation.home_fit_size) {
         p.navigation.home_fit_size = Prefs::default().navigation.home_fit_size;
     }
+    if !accepted::blend_step_mm(&p) {
+        p.blend_step_mm = Prefs::default().blend_step_mm;
+    }
     if !accepted::constraint_glyph_scale(&p) {
         p.constraint_glyph_scale = Prefs::default().constraint_glyph_scale;
     }
@@ -5285,6 +5288,9 @@ fn prepare_preferences(
     if !HOME_FIT_SIZE.contains(&new.navigation.home_fit_size) {
         return Err("`home_fit_size` must be 0.1…1".into());
     }
+    if !accepted::blend_step_mm(&new) {
+        return Err("`blend_step_mm` must be 0.001…1000".into());
+    }
     if !accepted::constraint_glyph_scale(&new) {
         return Err("`constraint_glyph_scale` must be 1…3".into());
     }
@@ -5477,9 +5483,6 @@ fn prepare_preferences(
     }
     if !accepted::dimension_step_mm(&new) || !accepted::dimension_step_deg(&new) {
         return Err("`dimension_step_mm` must be 0.001…1000 and `dimension_step_deg` 0.001…180".into());
-    }
-    if !accepted::blend_step_mm(&new) {
-        return Err("`blend_step_mm` must be 0.001…1000".into());
     }
     if !accepted::max_sketch_points(&new) {
         use solidcraft_engine::sketch::limits::{CEILING_POINTS, DEFAULT_POINTS};
