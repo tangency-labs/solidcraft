@@ -25,13 +25,29 @@
 //!   are not flat; it is the ring of structured meshing (an "O-grid"): four patches each on one
 //!   side, two meeting at every point of the loop, about one inner patch ([`Quilt::ring`]).
 //!   Every edge's pcurve is a straight line on its stretch of a patch's side, affine in its
-//!   parameter.
+//!   parameter, to the rounding of the next point.
+//! - **Knots beside a cut.** Mapping an edge's parameter onto the unit interval rounds: the knot
+//!   0.4 of an edge on `[0.1, 0.7]`, its middle, maps to 0.5000000000000001. Cut at 0.5 it would
+//!   leave a half with a knot a rounding error inside its own end. So wherever a curve is cut or
+//!   laid on a side, its knots within [`BREAK_TOL`] of the cut (of the unit interval, the
+//!   rounding that tolerance stands for; [`cut_tol`] at a side's middle, for a parameter
+//!   stored more coarsely than that) are first put exactly on it, and a cut beside one of
+//!   the edge's own knots is that knot in the edge's parameter ([`edge_param`]); a piece's ends
+//!   never move. Where more knots meet than the degree has room for, the ones too many go with
+//!   their control points, which are one point to the same rounding. The boundary is then the
+//!   edge's own curve, and its pcurve affine in the edge's parameter, within that rounding of the
+//!   parameter; with no knot beside a cut nothing is moved.
 //! - **Rational edges** (a circle's arc, as every conic is held) are boundary rows of a rational
 //!   patch: the fill works on homogeneous control points `(w·P, w)`. An edge's homogeneous points
 //!   may be scaled by a constant without changing its curve or its parameter, so each edge is
 //!   scaled for the weights at the loop's corners to agree; that is possible exactly when the
 //!   product of the edges' end-to-start weight ratios round the loop is one (SMLib's conics have
-//!   weight one at their ends), and refused otherwise. Inside, the weights are the Coons blend of
+//!   weight one at their ends). Where it is not, each edge whose own two end weights differ is
+//!   first multiplied, homogeneously, by the linear function of its parameter that evens them:
+//!   the factor cancels in the projection, so the edge keeps its curve and its parameter (and its
+//!   straight pcurve), one degree higher, and every ratio is then one ([`levelled_edges`]; the
+//!   maths is solidcore's `form_fill::level`). Only a loop with such an edge of the highest
+//!   degree already is refused for its weights. Inside, the weights are the Coons blend of
 //!   the boundary's and stay fixed, so the surface `S = Σ R_ij P_ij`, `R_ij = w_ij N_i N_j / W`,
 //!   is linear in the free points and everything below is a linear least-squares problem.
 //! - **The spaces.** Every side, each on `[0, 1]` by an affine map of its parameter (which
@@ -106,7 +122,9 @@
 //!   eliminated onto the unknowns they share, at most 4000 shared scalar coordinates). A
 //!   fill that then still misses the angle tolerance or a point, or folds, is refused; one that
 //!   misses only an order above G1 is the closest the finest space holds, its jumps reported
-//!   ([`Achieved::jumps`]).
+//!   ([`Achieved::jumps`]). Bilinear patches about a centre are seldom smooth across the spokes,
+//!   but often within the tolerance on a fine enough space: where the finest isn't, they are
+//!   filled again at degree two.
 //! - **A crown** fills the middle out along the normals, on control points clear of the rows the
 //!   conditions hold, so the loop and the conditions across it do not move.
 //!
@@ -114,6 +132,7 @@
 //! Input is hostile: sizes are capped and every evaluation checked; nothing here panics.
 
 use crate::bspline::{HPoint, MAX_SPLINE_DEGREE, NurbsSurface, SplineError, SplineResult, check_knots, invalid, segment};
+use crate::compare::Stop;
 use crate::fill_general::Across;
 use crate::fill_solve::Normal;
 use crate::linkage::MAX_CONTINUITY;
@@ -121,8 +140,10 @@ use crate::prelude::*;
 use crate::spline_space::{Cond, Interpolant, Space, embedding};
 use cad_geom::det::DetMath;
 use cad_values::Vec3;
-use solidcore_nurbs::crown_rise::Reach;
-use solidcore_nurbs::form_fill::ring::RingEdge;
+use solidcore_nurbs::form_fill::level::level_ends;
+use solidcore_nurbs::form_fill::ring::{RingEdge, foot_gluing};
+use solidcore_nurbs::form_fill::weights_agree;
+use solidcore_nurbs::knot_cut::{gather_knots, one_point_within};
 
 /// Most spans of the fill's space.
 pub const MAX_ISO_SPANS: usize = 64;
@@ -158,12 +179,6 @@ const CLASH_SHARE: f64 = 0.15;
 /// up are not reported: at a corner the two sides' cross-boundary conditions meet and
 /// overdetermine the fill (the compatibility of boundary data at a vertex).
 const CORNER_SHARE: f64 = 0.1;
-/// The fairing weight of a crown's change at its joins ([`joined`]) relative to the rows that ask
-/// for them: ten times the fill's own
-/// ([`solidcore_nurbs::form_fill::guide_regularization`] without points). With the fill's own
-/// weight the change ripples beside the spokes, and Thicken refused some walls for a kink there;
-/// far heavier, it leaves the joins wider and the spans finer.
-const JOIN_FAIRING: f64 = 1e-6;
 /// How many points each way the fold check samples.
 const FOLD_SAMPLES: usize = 24;
 /// How far, relative to one, the corners' weights may disagree once the edges are scaled.
@@ -220,6 +235,24 @@ impl IsoEdge {
         let w = |i: usize| self.weights.as_ref().and_then(|w| w.get(i)).copied().unwrap_or(1.0);
         self.points.iter().enumerate().map(|(i, p)| HPoint::weighted(*p, w(i))).collect()
     }
+
+    /// The weights at the edge's start and end.
+    fn end_weights(&self) -> [f64; 2] {
+        let w = self.weights.as_ref();
+        [w.and_then(|w| w.first()).copied().unwrap_or(1.0), w.and_then(|w| w.last()).copied().unwrap_or(1.0)]
+    }
+
+    /// The same edge at every parameter, one degree higher, with its start's weight at both ends
+    /// (solidcore's `level_ends`), its end points kept to the bit. `None` where that does not
+    /// exist (the degree is the highest already).
+    fn levelled(&self) -> Option<IsoEdge> {
+        let h: Vec<[f64; 4]> = self.homogeneous().into_iter().map(|h| [h.x, h.y, h.z, h.w]).collect();
+        let (knots, h) = level_ends(self.degree, &self.knots, &h).ok()?;
+        let mut points = h.iter().map(|&[x, y, z, w]| HPoint { x, y, z, w }.project()).collect::<Option<Vec<Vec3>>>()?;
+        *points.first_mut()? = *self.points.first()?;
+        *points.last_mut()? = *self.points.last()?;
+        Some(IsoEdge { degree: self.degree + 1, knots, points, weights: Some(h.iter().map(|&[.., w]| w).collect()) })
+    }
 }
 
 /// What the fill is asked for besides its boundary.
@@ -236,6 +269,9 @@ pub struct IsoSpec<'a> {
     pub corner_turn: f64,
     /// Points the fill passes through.
     pub points: &'a [Vec3],
+    /// The patches' least degree; the edges, the continuity and the points may ask a higher one.
+    /// At 1, patches on lines stay bilinear on every loop where halving their spans joins them.
+    pub least_degree: usize,
 }
 
 /// What a side of a patch is, running the patch's loop counter-clockwise in (u, v) from `uv[0]`
@@ -321,7 +357,10 @@ fn on_unit(edge: &IsoEdge, scale: f64, [a, b]: [f64; 2], reverse: bool) -> Splin
 /// The piece `[a, b]` of the curve of degree `p` on `knots` and homogeneous points `h`, on
 /// `[0, 1]` (run backwards when `reverse`).
 fn piece_on_unit(p: usize, knots: &[f64], h: &[HPoint], [a, b]: [f64; 2], reverse: bool) -> SplineResult<Curve> {
-    let (knots, mut points) = segment(p, knots, h, a, b)?;
+    let (mut knots, mut points) = segment(p, knots, h, a, b)?;
+    // A knot a rounding error inside an end of the piece is that end.
+    let one_point = one_point_within(&points, ONE_POINT);
+    gather_knots(p, &mut knots, &mut points, &[], BREAK_TOL * (b - a), one_point);
     let map = |k: f64| if reverse { (b - k) / (b - a) } else { (k - a) / (b - a) };
     let mut knots: Vec<f64> = knots.iter().map(|k| map(*k)).collect();
     if reverse {
@@ -362,59 +401,82 @@ const BREAK_TOL: f64 = 1e-12;
 /// are singular (#37171: breaks 2·10⁻⁵ apart).
 const NEAR_BREAK: f64 = 1e-3;
 
-/// The knots of `s` with each one within [`BREAK_TOL`] of one of `breaks` moved onto it.
-fn snapped(s: &Space, breaks: &[f64]) -> SplineResult<Space> {
-    let knots = s.knots().iter().map(|k| breaks.iter().copied().find(|b| (b - k).abs() <= BREAK_TOL).unwrap_or(*k)).collect();
-    Space::new(s.degree(), knots)
+/// The most [`cut_tol`] is of a piece, however coarsely its parameter is stored: moving a knot
+/// so little moves the curve by that share of its length, well within a face's tolerance.
+const MOST_CUT_TOL: f64 = 1e-9;
+
+/// How far (mm) a side may move where a knot gathered on a cut takes a control point with it: a
+/// tenth of the kernel's distance for one point.
+const ONE_POINT: f64 = 1e-7;
+
+/// `c` with each knot within [`BREAK_TOL`] of one of `breaks` (increasing) moved onto it, and
+/// each within it of an end of the domain onto the end; the ends themselves never move. Knots
+/// that then repeat more often than the degree allows go with their control points (solidcore's
+/// `gather_knots`), so a valid curve stays one.
+fn snapped(c: &Curve, breaks: &[f64]) -> SplineResult<Curve> {
+    snapped_within(c, breaks, BREAK_TOL)
+}
+
+/// [`snapped`] within `tol`.
+fn snapped_within(c: &Curve, breaks: &[f64], tol: f64) -> SplineResult<Curve> {
+    let p = c.space.degree();
+    let (mut knots, mut points) = (c.space.knots().to_vec(), c.points.clone());
+    let one_point = one_point_within(&points, ONE_POINT);
+    if !gather_knots(p, &mut knots, &mut points, breaks, tol, one_point) {
+        return Ok(c.clone());
+    }
+    Ok(Curve { space: Space::new(p, knots)?, points })
 }
 
 /// One space holding every curve, of degree `q` (at least each curve's), and each curve's
 /// control points there. Each break of a curve keeps that curve's continuity there: a knot of
 /// multiplicity `m` in a curve of degree `p` is one of multiplicity `m + q − p` in the space (as
-/// raising the degree needs, NURBS Book §5.5), the most any curve asks (breaks of different
-/// curves within [`BREAK_TOL`] made one); the breaks `extra` adds are simple knots. Exact: the
-/// space contains every curve, which is carried into it by [`carried`].
+/// raising the degree needs, NURBS Book §5.5), the most any curve asks (breaks within
+/// [`BREAK_TOL`] made one, [`snapped`]: of different curves the most either asks, of one curve
+/// all it has there); the breaks `extra` adds are simple knots. Exact: the space contains every
+/// curve, which is carried into it by [`carried`].
 fn compatible(curves: &[&Curve], extra: &[f64], q: usize) -> SplineResult<(Space, Vec<Vec<HPoint>>)> {
     let q = curves.iter().map(|s| s.space.degree()).max().unwrap_or(1).max(q);
-    let mut need: Vec<(f64, usize)> = Vec::new();
+    // Where the breaks are, the first of those within the tolerance of each other.
+    let mut canonical: Vec<f64> = Vec::new();
     for c in curves {
-        let p = c.space.degree();
-        for (x, m) in interior_knots(&c.space) {
-            let k = (m + q - p).min(q);
-            match need.iter_mut().find(|(y, _)| (*y - x).abs() <= BREAK_TOL) {
-                Some((_, have)) => *have = (*have).max(k),
-                None => need.push((x, k)),
+        for (x, _) in interior_knots(&c.space) {
+            if !canonical.iter().any(|y| (*y - x).abs() <= BREAK_TOL) {
+                canonical.push(x);
             }
         }
     }
     // A curve's break within the tolerance of one `extra` adds is that break exactly: refined
     // beside it, the space would have a span of a rounding error, its energy out of all scale
     // (#27981: a side's joint at 0.5000000000000002, the refinement's middle at 0.5).
-    for (x, _) in need.iter_mut() {
+    for x in &mut canonical {
         if let Some(b) = extra.iter().copied().find(|b| (*b - *x).abs() <= BREAK_TOL) {
             *x = b;
         }
     }
-    need.sort_by(|a, b| a.0.total_cmp(&b.0));
-    // Two breaks snapped onto one: the most either asks.
-    need.dedup_by(|later, kept| {
-        let same = later.0 == kept.0;
-        if same {
-            kept.1 = kept.1.max(later.1);
+    canonical.sort_by(f64::total_cmp);
+    canonical.dedup();
+    let curves = curves.iter().map(|c| snapped(c, &canonical)).collect::<SplineResult<Vec<Curve>>>()?;
+    // How often each is repeated, from the curves as they now are: the space holds them.
+    let mut need: Vec<(f64, usize)> = Vec::new();
+    for c in &curves {
+        let p = c.space.degree();
+        for (x, m) in interior_knots(&c.space) {
+            let k = (m + q - p).min(q);
+            match need.iter_mut().find(|(y, _)| *y == x) {
+                Some((_, have)) => *have = (*have).max(k),
+                None => need.push((x, k)),
+            }
         }
-        same
-    });
+    }
+    need.sort_by(|a, b| a.0.total_cmp(&b.0));
     let mut knots = vec![0.0; q + 1];
     for &(x, k) in &need {
         knots.extend(std::iter::repeat_n(x, k));
     }
     knots.extend(std::iter::repeat_n(1.0, q + 1));
     let target = Space::new(q, knots)?.refined(extra)?;
-    let canonical: Vec<f64> = need.iter().map(|(x, _)| *x).collect();
-    let mut out = Vec::with_capacity(curves.len());
-    for c in curves {
-        out.push(carried(&snapped(&c.space, &canonical)?, &c.points, &target)?);
-    }
+    let out = curves.iter().map(|c| carried(&c.space, &c.points, &target)).collect::<SplineResult<_>>()?;
     Ok((target, out))
 }
 
@@ -541,6 +603,9 @@ fn loop_sides(edges: &[IsoEdge], corner_turn: f64) -> (Vec<Vec<SidePiece>>, bool
     // Each edge's share of its side: its control polygon's length (any positive measure keeps the
     // side exact; this one keeps its speed near the edges' own).
     let length = |k: usize| edges.get(k).map_or(0.0, |e| e.points.windows(2).map(|w| w[0].dist(w[1])).sum::<f64>()).max(f64::MIN_POSITIVE);
+    // About a centre each side is cut at its middle: a joint within the rounding of it is there,
+    // or the side after it would have a sliver of its edge in the half before.
+    let halved = corners.len() > 4;
     let mut sides = Vec::with_capacity(corners.len());
     for (c, &first) in corners.iter().enumerate() {
         let next = corners.get((c + 1) % corners.len()).copied().unwrap_or(first);
@@ -550,7 +615,10 @@ fn loop_sides(edges: &[IsoEdge], corner_turn: f64) -> (Vec<Vec<SidePiece>>, bool
         let mut from = 0.0;
         let mut side = Vec::with_capacity(chain.len());
         for (i, &k) in chain.iter().enumerate() {
-            let to = if i + 1 == chain.len() { 1.0 } else { from + length(k) / total };
+            let mut to = if i + 1 == chain.len() { 1.0 } else { from + length(k) / total };
+            if halved && from < 0.5 && (to - 0.5).abs() <= BREAK_TOL {
+                to = 0.5;
+            }
             side.push(SidePiece { at: [from, to], ..whole(k) });
             from = to;
         }
@@ -577,7 +645,10 @@ fn side_curve(edges: &[IsoEdge], scales: &[f64], side: &[SidePiece]) -> SplineRe
     let mut parts = Vec::with_capacity(side.len());
     for sp in side {
         let e = edges.get(sp.edge).ok_or_else(|| SplineError::Invalid("a side's edge".into()))?;
-        parts.push(on_unit(e, scales.get(sp.edge).copied().unwrap_or(1.0), sp.range, false)?);
+        let part = on_unit(e, scales.get(sp.edge).copied().unwrap_or(1.0), sp.range, false)?;
+        // On the side the piece is shorter: its knots that would lie within the rounding of a
+        // joint there are at the joint.
+        parts.push(snapped_within(&part, &[], BREAK_TOL / (sp.at[1] - sp.at[0]))?);
     }
     let q = parts.iter().map(|c| c.space.degree()).max().unwrap_or(1);
     let mut knots = vec![0.0; q + 1];
@@ -620,10 +691,38 @@ impl Piece {
     }
 }
 
+/// How near (on its side's `[0, 1]`) a knot of the side's piece `sp` is to a cut for it to be at the
+/// cut: [`BREAK_TOL`], or more where the edge's parameter runs far from zero for its length. Each
+/// knot there is stored to a unit in the last place of its own size, not of the length, so the
+/// middle knot of an edge on `[100000.1, 100000.7]` is some 1e-11 of the edge off its middle.
+fn cut_tol(sp: &SidePiece) -> f64 {
+    let ([g0, g1], [r0, r1]) = (sp.at, sp.range);
+    let stored = 8.0 * f64::EPSILON * r0.abs().max(r1.abs()) / (r1 - r0);
+    BREAK_TOL.max(stored.min(MOST_CUT_TOL) * (g1 - g0))
+}
+
+/// The parameter of its edge at the fraction `g` of a side, on the side's piece `sp`: its ends
+/// exactly, and one of the edge's own knots exactly where one is within [`cut_tol`] of `g`. A
+/// face's edge that ended a rounding error off its curve's knot would have a span of that error.
+fn edge_param(edges: &[IsoEdge], sp: &SidePiece, g: f64) -> f64 {
+    let ([g0, g1], [r0, r1]) = (sp.at, sp.range);
+    if g == g0 {
+        return r0;
+    }
+    if g == g1 {
+        return r1;
+    }
+    let t = r0 + (r1 - r0) * (g - g0) / (g1 - g0);
+    let near = cut_tol(sp) * (r1 - r0) / (g1 - g0);
+    let own = edges.get(sp.edge).map_or(&[][..], |e| e.knots.as_slice());
+    let beside = own.iter().copied().filter(|k| *k > r0 && *k < r1 && (k - t).abs() <= near);
+    beside.min_by(|a, b| (a - t).abs().total_cmp(&(b - t).abs())).unwrap_or(t)
+}
+
 /// The edges' pieces on the loop side `side_of` between its fractions `lo` and `hi`, on patch
 /// `patch`'s side `side`, the fraction `lo` of the loop side at the patch side's start and `hi`
 /// at its end.
-fn pieces_between(side: &[SidePiece], side_of: usize, [lo, hi]: [f64; 2], patch: usize, s: usize) -> Vec<Piece> {
+fn pieces_between(edges: &[IsoEdge], side: &[SidePiece], side_of: usize, [lo, hi]: [f64; 2], patch: usize, s: usize) -> Vec<Piece> {
     let mut out = Vec::new();
     for sp in side {
         let [g0, g1] = sp.at;
@@ -631,33 +730,16 @@ fn pieces_between(side: &[SidePiece], side_of: usize, [lo, hi]: [f64; 2], patch:
         if !(a < b) {
             continue;
         }
-        let at = |g: f64| {
-            if g == g0 {
-                sp.range[0]
-            } else if g == g1 {
-                sp.range[1]
-            } else {
-                sp.range[0] + (sp.range[1] - sp.range[0]) * (g - g0) / (g1 - g0)
-            }
-        };
-        let piece = SidePiece { edge: sp.edge, range: [at(a), at(b)], at: [a, b] };
+        let piece = SidePiece { edge: sp.edge, range: [edge_param(edges, sp, a), edge_param(edges, sp, b)], at: [a, b] };
         out.push(Piece { piece, side_of, patch, side: s, along: [(a - lo) / (hi - lo), (b - lo) / (hi - lo)] });
     }
     out
 }
 
 /// Where on the loop the fraction `g` of a side is: (edge, its parameter).
-fn on_side(side: &[SidePiece], g: f64) -> Option<(usize, f64)> {
+fn on_side(edges: &[IsoEdge], side: &[SidePiece], g: f64) -> Option<(usize, f64)> {
     let sp = side.iter().find(|sp| sp.at[0] <= g && g <= sp.at[1])?;
-    let [g0, g1] = sp.at;
-    let t = if g == g0 {
-        sp.range[0]
-    } else if g == g1 {
-        sp.range[1]
-    } else {
-        sp.range[0] + (sp.range[1] - sp.range[0]) * (g - g0) / (g1 - g0)
-    };
-    Some((sp.edge, t))
+    Some((sp.edge, edge_param(edges, sp, g)))
 }
 
 /// A tensor patch in the fill's spaces along u and v, control point `(i, j)` (i along u) at
@@ -804,6 +886,10 @@ struct Seam {
     alpha: [f64; 2],
     beta: [f64; 2],
     ends: [SpokeEnd; 2],
+    /// Whether the foot at `t = 0` is an out-of-plane boundary kink: no G1 join across the spoke
+    /// at `t = 0` can keep the spoke in the opening, so stations within [`CLASH_SHARE`] of `t = 0`
+    /// are left free of the seam's G1 row and angle check.
+    kink_start: bool,
 }
 
 impl Seam {
@@ -822,21 +908,11 @@ impl Seam {
     fn near_inner(&self, t: f64, share: f64) -> bool {
         (matches!(self.ends[0], SpokeEnd::Inner(_)) && t < share) || (matches!(self.ends[1], SpokeEnd::Inner(_)) && t > 1.0 - share)
     }
-}
 
-/// The gluing at a spoke's foot on the loop: `(β, α)` with `D_a + β·D_b = α·L` for the two
-/// patches' derivatives across it away from themselves (there, the loop's two sides' tangents, run
-/// apart) and the spoke's own `L`, least squares in their plane. Where the loop runs straight on,
-/// `α = 0` and `β` is the ratio of the sides' speeds.
-fn foot_gluing(da: Vec3, db: Vec3, l: Vec3) -> (f64, f64) {
-    // [db, −l]·(β, α) = −da.
-    let (a11, a12, a22) = (db.dot(db), -db.dot(l), l.dot(l));
-    let (r1, r2) = (-db.dot(da), l.dot(da));
-    let det = a11 * a22 - a12 * a12;
-    if !(det.abs() > 1e-300) {
-        return (1.0, 0.0);
+    /// Whether `t` is within `share` of an out-of-plane kink foot at `t = 0`.
+    fn near_kink(&self, t: f64, share: f64) -> bool {
+        self.kink_start && t < share
     }
-    ((r1 * a22 - a12 * r2) / det, (a11 * r2 - a12 * r1) / det)
 }
 
 /// The derivative of order one along side `s` of the unit square, in its running direction:
@@ -858,24 +934,34 @@ fn characteristic(valence: usize, towards: bool) -> f64 {
     if towards { a } else { -a }
 }
 
-/// The constants each edge's homogeneous points are scaled by so that the weights at every
-/// corner of the loop agree (module docs); refused when no such constants exist.
-fn corner_scales(edges: &[IsoEdge]) -> SplineResult<Vec<f64>> {
-    let ends = |e: &IsoEdge| {
-        let w = e.weights.as_ref();
-        (w.and_then(|w| w.first()).copied().unwrap_or(1.0), w.and_then(|w| w.last()).copied().unwrap_or(1.0))
-    };
+/// The constants each edge's homogeneous points are scaled by so that the weights agree at every
+/// corner of the loop but its first, where the last edge ends at the weight given second: one
+/// where they agree there too.
+fn chained_scales(edges: &[IsoEdge]) -> (Vec<f64>, f64) {
     let mut scales = Vec::with_capacity(edges.len());
-    let mut c = 1.0 / edges.first().map_or(1.0, |e| ends(e).0);
+    let mut c = 1.0 / edges.first().map_or(1.0, |e| e.end_weights()[0]);
     for (k, e) in edges.iter().enumerate() {
         if k > 0 {
-            let (_, before) = edges.get(k - 1).map(ends).unwrap_or((1.0, 1.0));
-            c *= before / ends(e).0;
+            let [_, before] = edges.get(k - 1).map_or([1.0; 2], IsoEdge::end_weights);
+            c *= before / e.end_weights()[0];
         }
         scales.push(c);
     }
-    let closing = edges.last().map_or(1.0, |e| ends(e).1) * scales.last().copied().unwrap_or(1.0);
-    if !(closing.is_finite() && (closing - 1.0).abs() <= WEIGHT_TOL) {
+    let closing = edges.last().map_or(1.0, |e| e.end_weights()[1]) * scales.last().copied().unwrap_or(1.0);
+    (scales, closing)
+}
+
+/// Whether the scales of [`chained_scales`] close the loop with this weight.
+fn closes(closing: f64) -> bool {
+    closing.is_finite() && (closing - 1.0).abs() <= WEIGHT_TOL
+}
+
+/// The constants each edge's homogeneous points are scaled by so that the weights at every
+/// corner of the loop agree (module docs); refused when no such constants exist, which is where
+/// [`levelled_edges`] could not even an edge's end weights.
+fn corner_scales(edges: &[IsoEdge]) -> SplineResult<Vec<f64>> {
+    let (scales, closing) = chained_scales(edges);
+    if !closes(closing) {
         return Err(SplineError::Unsupported(
             "a patch on rational edges whose weights at the loop's corners cannot be made to agree (their end-to-start ratios round the loop multiply to more or less than one)".into(),
         ));
@@ -883,10 +969,36 @@ fn corner_scales(edges: &[IsoEdge]) -> SplineResult<Vec<f64>> {
     Ok(scales)
 }
 
+/// The loop with every edge whose own two end weights differ made one of equal end weights
+/// ([`IsoEdge::levelled`]: the same curve at the same parameters), where scaling the edges by
+/// constants cannot make the weights agree at the corners of `sides`; `None` where it can (the
+/// edges are then taken as they are), and where an edge cannot be levelled ([`corner_scales`]
+/// then refuses the loop).
+fn levelled_edges(edges: &[IsoEdge], sides: &[Vec<SidePiece>]) -> Option<Vec<IsoEdge>> {
+    let (scales, closing) = chained_scales(edges);
+    // The last edge ends and the first starts at a corner of the region, not inside a side, where
+    // the pieces share one point: there two patch rows meet, whose weights must agree as closely
+    // as `coons` asks. (Weights written with a few digits close the loop to 1e-10, not to that.)
+    let first = edges.first()?;
+    let start = first.domain()[0];
+    let at_corner = sides.iter().filter_map(|s| s.first()).any(|sp| sp.edge == 0 && sp.range[0] == start);
+    let opening = first.end_weights()[0] * scales.first()?;
+    if closes(closing) && (!at_corner || weights_agree(opening, closing)) {
+        return None;
+    }
+    edges
+        .iter()
+        .map(|e| {
+            let [a, b] = e.end_weights();
+            if a == b { Some(e.clone()) } else { e.levelled() }
+        })
+        .collect()
+}
+
 impl Quilt {
     #[cfg(test)]
     fn new(edges: &[IsoEdge], loop_sides: &[Vec<SidePiece>], ring: bool, extra: &[Vec<f64>; 2], degree: usize) -> SplineResult<Quilt> {
-        Quilt::laid(edges, loop_sides, ring, extra, degree, false)
+        Quilt::laid(edges, loop_sides, ring, extra, degree, false, 0.0, &[])
     }
 
     /// The fill's patches over the loop's sides at degree `degree` (at least) in spaces refined
@@ -896,16 +1008,33 @@ impl Quilt {
     /// halves it meets those patches beside.
     /// `align` makes one of each pair of near breaks on a single patch's opposite sides
     /// ([`aligned`]).
-    fn laid(edges: &[IsoEdge], loop_sides: &[Vec<SidePiece>], ring: bool, extra: &[Vec<f64>; 2], degree: usize, align: bool) -> SplineResult<Quilt> {
+    #[allow(clippy::too_many_arguments)]
+    fn laid(
+        edges: &[IsoEdge],
+        loop_sides: &[Vec<SidePiece>],
+        ring: bool,
+        extra: &[Vec<f64>; 2],
+        degree: usize,
+        align: bool,
+        angle_tol: f64,
+        leaves: &[Option<Vec3>],
+    ) -> SplineResult<Quilt> {
         let n = loop_sides.len();
         let scales = corner_scales(edges)?;
         let whole: Vec<Curve> = loop_sides.iter().map(|side| side_curve(edges, &scales, side)).collect::<SplineResult<_>>()?;
+        // About a centre each side is cut at its middle: its knots beside that are on it, to the
+        // tolerance of the piece the middle is in (as [`edge_param`] has the cut).
+        let halved = |(c, side): (&Curve, &Vec<SidePiece>)| {
+            let tol = side.iter().find(|sp| sp.at[0] <= 0.5 && 0.5 <= sp.at[1]).map_or(BREAK_TOL, cut_tol);
+            snapped_within(c, &[0.5], tol)
+        };
+        let whole = if ring || n <= 4 { whole } else { whole.iter().zip(loop_sides).map(halved).collect::<SplineResult<_>>()? };
         let part = |k: usize, range: [f64; 2], reverse: bool| -> SplineResult<Curve> {
             let c = whole.get(k).ok_or_else(|| SplineError::Invalid("sides".into()))?;
             piece_on_unit(c.space.degree(), c.space.knots(), &c.points, range, reverse)
         };
         if ring {
-            return Quilt::ring(loop_sides, &whole, extra, degree);
+            return Quilt::ring(edges, loop_sides, &whole, extra, degree, angle_tol, leaves);
         }
         if n <= 4 {
             // One patch: the loop's sides are its sides (side 2 and 3 run back along their rows).
@@ -949,7 +1078,7 @@ impl Quilt {
                 }
             }
             let unknowns = inner_u * inner_v;
-            let pieces = loop_sides.iter().enumerate().flat_map(|(k, side)| pieces_between(side, k, [0.0, 1.0], 0, k)).collect();
+            let pieces = loop_sides.iter().enumerate().flat_map(|(k, side)| pieces_between(edges, side, k, [0.0, 1.0], 0, k)).collect();
             return Ok(Quilt {
                 patches: vec![patch],
                 slots: vec![slots],
@@ -1051,9 +1180,9 @@ impl Quilt {
         let mut pieces = Vec::with_capacity(2 * n);
         let mut spokes = Vec::with_capacity(n);
         for (k, side) in loop_sides.iter().enumerate() {
-            pieces.extend(pieces_between(side, k, [0.0, 0.5], k, 0));
-            pieces.extend(pieces_between(side, k, [0.5, 1.0], (k + 1) % n, 3));
-            let (edge, t) = on_side(side, 0.5).ok_or_else(|| SplineError::Invalid("a side's middle".into()))?;
+            pieces.extend(pieces_between(edges, side, k, [0.0, 0.5], k, 0));
+            pieces.extend(pieces_between(edges, side, k, [0.5, 1.0], (k + 1) % n, 3));
+            let (edge, t) = on_side(edges, side, 0.5).ok_or_else(|| SplineError::Invalid("a side's middle".into()))?;
             // Spoke k up patch k's u = 1 (from the midpoint to the centre), back along patch
             // k + 1's v = 1; at the midpoint the edge's halves leave it at the same speed.
             spokes.push(Seam {
@@ -1062,6 +1191,7 @@ impl Quilt {
                 alpha: [0.0, characteristic(n, true)],
                 beta: [1.0, 1.0],
                 ends: [SpokeEnd::Loop { edge, t }, SpokeEnd::Inner(0)],
+                kink_start: false,
             });
         }
         let [cu, cv] = patches.first().map(Patch::counts).ok_or_else(|| SplineError::Invalid("patch".into()))?;
@@ -1083,7 +1213,15 @@ impl Quilt {
     /// row in ring patch `k` tied to its points there ([`Quilt::tied`]: the same curve, by knot
     /// insertion), and a side's breaks stay in its own patch: in one space round the ring, the
     /// inner patch would hold every side's breaks both ways, the square of them all.
-    fn ring(loop_sides: &[Vec<SidePiece>], whole: &[Curve], extra: &[Vec<f64>; 2], degree: usize) -> SplineResult<Quilt> {
+    fn ring(
+        edges: &[IsoEdge],
+        loop_sides: &[Vec<SidePiece>],
+        whole: &[Curve],
+        extra: &[Vec<f64>; 2],
+        degree: usize,
+        angle_tol: f64,
+        leaves: &[Option<Vec3>],
+    ) -> SplineResult<Quilt> {
         let bad = || SplineError::Invalid("a ring of four sides".into());
         if whole.len() != 4 || loop_sides.len() != 4 {
             return Err(bad());
@@ -1229,7 +1367,7 @@ impl Quilt {
         }
         slots.push(s);
         tied.push(std::collections::BTreeMap::new());
-        let pieces = loop_sides.iter().enumerate().flat_map(|(k, side)| pieces_between(side, k, [0.0, 1.0], k, 0)).collect();
+        let pieces = loop_sides.iter().enumerate().flat_map(|(k, side)| pieces_between(edges, side, k, [0.0, 1.0], k, 0)).collect();
         // The seams: spoke r_k between ring patches k − 1 (its u = 1) and k (its u = 0), glued at
         // P_k by what the loop's two sides there ask (their derivatives against each other, and
         // the spoke's), at Q_k by the valence-3 characteristic; side i_k between ring patch k
@@ -1240,14 +1378,19 @@ impl Quilt {
             let (Some(a), Some(b)) = (patches.get(prev), patches.get(k)) else { return Err(bad()) };
             let (da, db) = (a.eval(1.0, 0.0, 1, 0)?, b.eval(0.0, 0.0, 1, 0)? * -1.0);
             let l = b.eval(0.0, 0.0, 0, 1)?;
-            let (beta, alpha) = foot_gluing(da, db, l);
+            // When neighbouring faces share a tangent plane at the spoke foot (G1/G2), the solved
+            // patch leaves along their shared `leave` direction rather than along the flat Coons
+            // chord `l`, so evaluate the foot gluing against that tangent-plane direction.
+            let l_ref = leaves.get(k).copied().flatten().map_or(l, |dir| dir * l.len());
+            let gluing = foot_gluing(da, db, l_ref, angle_tol);
             let foot = loop_sides.get(k).and_then(|s| s.first()).map(|sp| SpokeEnd::Loop { edge: sp.edge, t: sp.range[0] }).ok_or_else(bad)?;
             spokes.push(Seam {
                 a: (prev, 1),
                 b: (k, 3),
-                alpha: [alpha, characteristic(3, true)],
-                beta: [beta, 1.0],
+                alpha: [gluing.alpha, characteristic(3, true)],
+                beta: [gluing.beta, 1.0],
                 ends: [foot, SpokeEnd::Inner(k)],
+                kink_start: gluing.kink,
             });
         }
         for k in 0..4 {
@@ -1258,6 +1401,7 @@ impl Quilt {
                 alpha: [-towards, towards],
                 beta: [1.0, 1.0],
                 ends: [SpokeEnd::Inner((k + 1) % 4), SpokeEnd::Inner(k)],
+                kink_start: false,
             });
         }
         let last = ci - 1;
@@ -1481,17 +1625,20 @@ fn targets(s: &Station, c: &[Vec3]) -> Vec<f64> {
 
 /// To what order the neighbours agree at each corner of the region (`[k]`: where side `k`
 /// starts), from their conditions at its two edges' ends ([`corner_agreement`]); no cap
-/// (`usize::MAX`) where either edge asks only G0.
+/// (`usize::MAX`) where either edge asks only G0. Also returns the shared unit `leave` direction
+/// at each corner where both neighbours share a tangent plane (`agreed >= 1`), so a ring spoke
+/// foot on a G1/G2 boundary evaluates its gluing in that tangent plane.
 fn corner_orders(
     edges: &[IsoEdge],
     sides: &[Vec<SidePiece>],
     across: &mut dyn FnMut(usize, &[f64]) -> Result<Vec<Option<Across>>, String>,
     size: f64,
     angle_tol: f64,
-) -> SplineResult<Vec<usize>> {
+) -> SplineResult<(Vec<usize>, Vec<Option<Vec3>>)> {
     let n = sides.len();
     let mut out = vec![usize::MAX; n];
-    for (k, slot) in out.iter_mut().enumerate() {
+    let mut leaves = vec![None; n];
+    for (k, (slot, leave)) in out.iter_mut().zip(&mut leaves).enumerate() {
         // The corner where side k starts: the end of the side before's last edge, the start of
         // its own first.
         let (Some(last), Some(first)) = (sides.get((k + n - 1) % n).and_then(|s| s.last()), sides.get(k).and_then(|s| s.first())) else { continue };
@@ -1501,10 +1648,14 @@ fn corner_orders(
         let before = across(prev, &[end]).map_err(SplineError::Invalid)?.into_iter().next().flatten();
         let after = across(k, &[start]).map_err(SplineError::Invalid)?.into_iter().next().flatten();
         if let (Some(x), Some(y), Some(d0), Some(d1)) = (before, after, ea.tangent(end), eb.tangent(start)) {
-            *slot = corner_agreement(&x, &y, [d0, d1], size, angle_tol);
+            let agreed = corner_agreement(&x, &y, [d0, d1], size, angle_tol);
+            *slot = agreed;
+            if agreed >= 1 {
+                *leave = cad_geom::vector::unit((x.leave + y.leave).into()).map(Vec3::from);
+            }
         }
     }
-    Ok(out)
+    Ok((out, leaves))
 }
 
 /// To what order the neighbours `before` and `after` the loop's corner agree there (where no
@@ -1568,6 +1719,17 @@ pub fn iso_fill(
     across: &mut dyn FnMut(usize, &[f64]) -> Result<Vec<Option<Across>>, String>,
     spec: &IsoSpec,
 ) -> SplineResult<IsoFill> {
+    iso_fill_until(edges, across, spec, &|| false)?.ok_or_else(|| SplineError::Invalid("the fill was stopped".into()))
+}
+
+/// Like [`iso_fill`], stopping early and returning `None` once `stop()` turns true (and stays so): it
+/// is asked before and after each space's solve, and between the rounds of one.
+pub fn iso_fill_until(
+    edges: &[IsoEdge],
+    across: &mut dyn FnMut(usize, &[f64]) -> Result<Vec<Option<Across>>, String>,
+    spec: &IsoSpec,
+    stop: Stop,
+) -> SplineResult<Option<IsoFill>> {
     let n = edges.len();
     if !(1..=MAX_ISO_EDGES).contains(&n) {
         return Err(SplineError::Unsupported(format!("a patch on a loop of {n} edges (one to {MAX_ISO_EDGES})")));
@@ -1625,7 +1787,7 @@ pub fn iso_fill(
     // are constrained tangent below. A tangent-continuous piecewise-linear field is
     // still globally bilinear, so it cannot follow any off-surface guide. Quadratics
     // allow a smooth interior without changing the exact boundary rows.
-    let least = (order + 1).max(if spec.points.is_empty() { 1 } else { 2 });
+    let degree = (order + 1).max(if spec.points.is_empty() { 1 } else { 2 }).max(spec.least_degree).min(MAX_SPLINE_DEGREE);
     if !(spec.corner_turn.is_finite() && spec.corner_turn >= 0.0) {
         return invalid("the corner turn must be a finite angle");
     }
@@ -1636,21 +1798,21 @@ pub fn iso_fill(
             sides.len()
         )));
     }
-    let corners = corner_orders(edges, &sides, &mut *across, size, spec.angle_tol)?;
+    let (corners, leaves) = corner_orders(edges, &sides, &mut *across, size, spec.angle_tol)?;
+    // The same curves at the same parameters, so the sides and the conditions stand.
+    let levelled = levelled_edges(edges, &sides);
+    let edges = levelled.as_deref().unwrap_or(edges);
     // The fill, its spaces refined until it holds what it must; `align` as in [`Quilt::laid`],
     // `heavier` as in [`solve`]: above one, the spaces are not refined.
-    // A crown climbs along the spokes, and the join it must keep there ([`joined`]) takes a
-    // quadratic patch four times the control points a cubic one needs, so a crowned fill is made
-    // cubic and with spans enough for the crown (`smooth`). Where that finer fill can't be made
-    // (it folds on some large openings), the crown goes on the fill as it is made without one.
     let only_folds = std::cell::Cell::new(false);
-    let mut attempt = |smooth: bool, align: bool, heavier: f64| -> SplineResult<IsoFill> {
-        only_folds.set(false);
-        let degree = least.max(if smooth { 3 } else { 1 }).min(MAX_SPLINE_DEGREE);
+    let mut attempt = |align: bool, heavier: f64| -> SplineResult<Option<IsoFill>> {
         let mut extra: [Vec<f64>; 2] = [Vec::new(), Vec::new()];
         let mut spans = [1usize; 2];
         loop {
-            let quilt = Quilt::laid(edges, &sides, !cornered, &extra, degree, align)?;
+            if stop() {
+                return Ok(None);
+            }
+            let quilt = Quilt::laid(edges, &sides, !cornered, &extra, degree, align, spec.angle_tol, &leaves)?;
             if align && quilt.maps.iter().all(Vec::is_empty) {
                 return invalid("no near breaks to make one");
             }
@@ -1658,20 +1820,26 @@ pub fn iso_fill(
             let spaces = quilt.patches.first().map(|p| p.spaces.clone()).ok_or_else(|| SplineError::Invalid("no patch".into()))?;
             let shared = !quilt.spokes.is_empty();
             // Rows enough for the conditions from opposite sides not to share control points, in
-            // every patch.
+            // every patch, and for any out-of-plane kink foot's fixed boundary row `N_0` to vanish
+            // identically before the seam G1 stations start at `CLASH_SHARE`.
             let fewest = |d: usize| quilt.patches.iter().filter_map(|p| p.spaces.get(d).map(Space::count)).min().unwrap_or(0);
-            let cramped = [fewest(0), fewest(1)].map(|c| c < 2 * (order + 1));
+            let kink_cramped = quilt.spokes.iter().any(|s| {
+                s.kink_start
+                    && quilt
+                        .patches
+                        .get(s.a.0)
+                        .and_then(|p| p.spaces.get(s.a.1 % 2))
+                        .is_some_and(|sp| breaks(sp).get(1).copied().unwrap_or(1.0) > CLASH_SHARE)
+            });
+            let cramped = [fewest(0), fewest(1)].map(|c| c < 2 * (order + 1) || kink_cramped);
             if cramped.iter().any(|c| *c) && refinable(&spans, cramped, shared, quilt.unknowns) {
                 halve(&mut extra, &mut spans, &spaces, cramped, shared);
                 continue;
             }
-            // Spans enough for a crown to bend evenly over them.
-            let coarse = spans.map(|s| smooth && s < crown_spans(order, shared));
-            if coarse.iter().any(|c| *c) && refinable(&spans, coarse, shared, quilt.unknowns) {
-                halve(&mut extra, &mut spans, &spaces, coarse, shared);
-                continue;
+            let (quilt, report, along) = solve(quilt, &stations, spec, heavier, stop)?;
+            if stop() {
+                return Ok(None);
             }
-            let (quilt, report, along) = solve(quilt, &stations, spec, heavier)?;
             let folded = quilt.patches.iter().any(folds);
             let mut wanted = along.missing(order, size, spec.angle_tol);
             if folded || report.point_deviation > spec.tol {
@@ -1682,25 +1850,19 @@ pub fn iso_fill(
             let must = !folded && report.point_deviation <= spec.tol && along.angle.iter().all(|a| *a <= spec.angle_tol);
             let refine = refinable(&spans, wanted, shared, quilt.unknowns);
             if !wanted.iter().any(|w| *w) || (must && !refine) {
-                let quilt = crowned(quilt, &stations, spec.crown, size, spec.angle_tol)?;
-                let refine = refinable(&spans, [true; 2], shared, quilt.unknowns);
+                let quilt = crowned(quilt, &stations, spec.crown, size)?;
                 let report = if spec.crown == 0.0 {
                     report
                 } else {
                     let located: Vec<_> = spec.points.iter().map(|point| nearest(&quilt, *point)).collect();
                     let count = quilt.patches.iter().map(|patch| station_count(&patch.spaces[0])).max().unwrap_or(0);
-                    let (report, along) = measure(&quilt, &stations, spec.points, &located, count)?;
-                    // The crown keeps the joins as closely as the fill must, where the spans allow.
-                    if smooth && refine && along.angle.iter().any(|a| *a > spec.angle_tol) {
-                        halve(&mut extra, &mut spans, &spaces, [true; 2], shared);
-                        continue;
-                    }
+                    let (report, _) = measure(&quilt, &stations, spec.points, &located, count)?;
                     if report.point_deviation > spec.tol {
                         return invalid("the crowned fill does not meet the guide tolerance");
                     }
                     report
                 };
-                return finished(quilt, report);
+                return finished(quilt, report).map(Some);
             }
             if !refine || heavier > 1.0 {
                 only_folds.set(folded && report.point_deviation <= spec.tol && along.angle.iter().all(|a| *a <= spec.angle_tol));
@@ -1716,21 +1878,15 @@ pub fn iso_fill(
             halve(&mut extra, &mut spans, &spaces, wanted, shared);
         }
     };
-    if spec.crown != 0.0
-        && order > 0
-        && let Ok(fill) = attempt(true, false, 1.0)
-    {
-        return Ok(fill);
-    }
     // Near breaks are kept while the fit works with them: making them one changes the fill.
-    let first = match attempt(false, false, 1.0) {
+    let first = match attempt(false, 1.0) {
         Err(first) => first,
         made => return made,
     };
     let folds_only = only_folds.get();
     if cornered
         && sides.len() <= 4
-        && let Ok(made) = attempt(false, true, 1.0)
+        && let Ok(made) = attempt(true, 1.0)
     {
         return Ok(made);
     }
@@ -1738,24 +1894,15 @@ pub fn iso_fill(
     // edges moved by a rounding error then fill. A heavier fairing settles it on the coarsest
     // space, and what the fill must hold is checked as before.
     let [heavier, _] = HEAVIER_FAIRING;
-    if folds_only && let Ok(made) = attempt(false, false, heavier) {
+    if folds_only && let Ok(made) = attempt(false, heavier) {
         return Ok(made);
     }
-    Err(first)
-}
-
-/// The spans a crown's rise takes from the loop to its top: its bend is then within half again of
-/// the least a rise can have ([`solidcore_nurbs::crown_rise`]); with two, it is three times that.
-const CROWN_SPANS: usize = 8;
-
-/// The spans each way a crowned fill is given: about a centre they hold a rise, in one patch a
-/// rise and a fall. Nothing is asked of a crown on G0 edges.
-fn crown_spans(order: usize, about_centre: bool) -> usize {
-    match (order, about_centre) {
-        (0, _) => 1,
-        (_, true) => CROWN_SPANS,
-        (_, false) => 2 * CROWN_SPANS,
+    // No space is fine enough for bilinear patches about a centre: quadratic ones can be smooth
+    // across the spokes on a coarse one.
+    if degree == 1 && edges.iter().all(|e| e.degree == 1) && cornered && sides.len() > 4 {
+        return iso_fill_until(edges, across, &IsoSpec { least_degree: 2, ..*spec }, stop);
     }
+    Err(first)
 }
 
 /// Whether the spans may be halved in the `wanted` directions (both when the patches share one
@@ -1846,7 +1993,9 @@ fn finished(quilt: Quilt, achieved: Achieved) -> SplineResult<IsoFill> {
     Ok(IsoFill { patches, spokes, ends: quilt.spokes.iter().map(|s| s.ends).collect(), inner, achieved })
 }
 
-/// The boundary row of side `s` of patch `p` as a curve in the side's running direction.
+/// The boundary row of side `s` of patch `p` as a curve in the side's running direction. (Run
+/// back, `1 − k` keeps the ends 0 and 1 and equal knots equal, and no two breaks of a patch's
+/// space are within a rounding of each other: [`compatible`].)
 fn boundary_row(quilt: &Quilt, (p, s): (usize, usize)) -> SplineResult<IsoEdge> {
     let patch = quilt.patches.get(p).ok_or_else(|| SplineError::Invalid("patch".into()))?;
     let [cu, cv] = patch.counts();
@@ -1931,8 +2080,9 @@ fn stations(
 }
 
 /// The fill's free control points by least squares (module docs), the fairing
-/// `heavier` times its least weight (more where that is singular), and what they achieve.
-fn solve(mut quilt: Quilt, stations: &[Station], spec: &IsoSpec, heavier: f64) -> SplineResult<(Quilt, Achieved, Along)> {
+/// `heavier` times its least weight (more where that is singular), and what they achieve. Once
+/// `stop()` turns true no further round is made.
+fn solve(mut quilt: Quilt, stations: &[Station], spec: &IsoSpec, heavier: f64, stop: Stop) -> SplineResult<(Quilt, Achieved, Along)> {
     if quilt.unknowns == 0 {
         let located = spec.points.iter().map(|point| nearest(&quilt, *point)).collect::<Vec<_>>();
         let count = quilt.patches.iter().map(|patch| station_count(&patch.spaces[0])).max().unwrap_or(0);
@@ -1964,13 +2114,43 @@ fn solve(mut quilt: Quilt, stations: &[Station], spec: &IsoSpec, heavier: f64) -
     // the origin is the one near it moved (see [`least_squares`]).
     let origin = quilt.patches.first().and_then(|p| p.net.first()).copied().unwrap_or(Vec3::ZERO);
     for round in 0..rounds {
+        if round > 0 && stop() {
+            break;
+        }
         let mut rows: Vec<Row> = smooth.clone();
         for s in stations {
             let Some(patch) = quilt.patches.get(s.patch) else { continue };
             // The span across the side: of v for sides 0 and 2, of u for 1 and 3.
             linkage_rows(&mut rows, patch, s, span(patch).get(1 - s.side % 2).copied().unwrap_or(1.0))?;
         }
-        rows.extend(spoke_rows(&quilt, spoke_count)?);
+        // Across each spoke the two patches' derivatives away from it are opposed, up to the
+        // gluing functions (module docs).
+        for seam in &quilt.spokes {
+            let ((pa, sa), (pb, sb)) = (seam.a, seam.b);
+            let (Some(a), Some(b)) = (quilt.patches.get(pa), quilt.patches.get(pb)) else { continue };
+            for i in 0..spoke_count {
+                let t = (i as f64 + 0.5) / spoke_count as f64;
+                if seam.near_kink(t, CLASH_SHARE) {
+                    continue;
+                }
+                let (ua, ub) = seam.at(t);
+                let (alpha, beta) = seam.gluing(t);
+                // Away from each patch: against its derivative into it.
+                let ((_, (da, ea, ga)), (_, (db, eb, gb))) = (station_on(sa, t), station_on(sb, 1.0 - t));
+                let (la, ma, ha) = along_side(sa);
+                let scaled = |row: Vec<(usize, usize, f64)>, c: f64| row.into_iter().map(|(i, j, x)| (i, j, c * x)).collect::<Vec<_>>();
+                on_each_axis(
+                    &mut rows,
+                    &[
+                        (pa, scaled(a.row(ua[0], ua[1], da, ea)?, -ga)),
+                        (pb, scaled(b.row(ub[0], ub[1], db, eb)?, -gb * beta)),
+                        (pa, scaled(a.row(ua[0], ua[1], la, ma)?, -alpha * ha)),
+                    ],
+                    Vec3::ZERO,
+                    1.0,
+                );
+            }
+        }
         for (p, (patch, uv)) in spec.points.iter().zip(&located) {
             let Some(on) = quilt.patches.get(*patch) else { continue };
             on_each_axis(&mut rows, &[(*patch, on.row(uv[0], uv[1], 0, 0)?)], *p - origin, 1.0);
@@ -1996,36 +2176,6 @@ fn solve(mut quilt: Quilt, stations: &[Station], spec: &IsoSpec, heavier: f64) -
         }
     }
     Ok((quilt, report, along))
-}
-
-/// Across each spoke, at `count` stations, the two patches' derivatives away from it are
-/// opposed, up to the gluing functions (module docs).
-fn spoke_rows(quilt: &Quilt, count: usize) -> SplineResult<Vec<Row>> {
-    let mut rows = Vec::new();
-    for seam in &quilt.spokes {
-        let ((pa, sa), (pb, sb)) = (seam.a, seam.b);
-        let (Some(a), Some(b)) = (quilt.patches.get(pa), quilt.patches.get(pb)) else { continue };
-        for i in 0..count {
-            let t = (i as f64 + 0.5) / count as f64;
-            let (ua, ub) = seam.at(t);
-            let (alpha, beta) = seam.gluing(t);
-            // Away from each patch: against its derivative into it.
-            let ((_, (da, ea, ga)), (_, (db, eb, gb))) = (station_on(sa, t), station_on(sb, 1.0 - t));
-            let (la, ma, ha) = along_side(sa);
-            let scaled = |row: Vec<(usize, usize, f64)>, c: f64| row.into_iter().map(|(i, j, x)| (i, j, c * x)).collect::<Vec<_>>();
-            on_each_axis(
-                &mut rows,
-                &[
-                    (pa, scaled(a.row(ua[0], ua[1], da, ea)?, -ga)),
-                    (pb, scaled(b.row(ub[0], ub[1], db, eb)?, -gb * beta)),
-                    (pa, scaled(a.row(ua[0], ua[1], la, ma)?, -alpha * ha)),
-                ],
-                Vec3::ZERO,
-                1.0,
-            );
-        }
-    }
-    Ok(rows)
 }
 
 /// Rows that keep a patch tangent continuous across its own C0 knot lines (a break where a
@@ -2380,7 +2530,7 @@ fn measure(
             if let (Some(na), Some(nb)) = (a.normal(ua[0], ua[1]), b.normal(ub[0], ub[1])) {
                 let a = na.dot(nb).clamp(-1.0, 1.0).det_acos();
                 r.normal_deviation_all = r.normal_deviation_all.max(a);
-                if !seam.near_inner(t, CLASH_SHARE) {
+                if !seam.near_inner(t, CLASH_SHARE) && !seam.near_kink(t, CLASH_SHARE) {
                     r.normal_deviation = r.normal_deviation.max(a);
                     r.normal_excess = r.normal_excess.max(a);
                     along.angle = along.angle.map(|x| x.max(a));
@@ -2485,81 +2635,12 @@ fn folds(patch: &Patch) -> bool {
     false
 }
 
-/// The control values in `space` of the spline with `f`'s values at the space's knot averages
-/// (`f` itself where the space holds it).
-fn coefficients(space: &Space, f: &dyn Fn(f64) -> f64) -> SplineResult<Vec<f64>> {
-    let at = greville(space);
-    let values: Vec<f64> = at.iter().map(|t| f(*t)).collect();
-    let conds = at.into_iter().map(|t| Cond { t, der: 0 }).collect();
-    let fit = Interpolant::new(space.clone(), conds)?;
-    fit.fit(&values)
-}
-
-/// A crown's rise, `moved` (what each unknown moves by; the others stay), made to keep the fill
-/// tangent across its spokes and its own C0 knot lines. Two patches meet at a spoke with the
-/// linear gluing of the module docs, `α ≠ 0` unless four meet: a rise that is only level across
-/// the spoke but climbs along it breaks that, and the patches meet in a crease. The rise nearest
-/// to `moved` is taken, by the fairing energy of the difference, that meets the same rows as the
-/// fill does; the points `moved` leaves out, and the fill's inner vertices, are not moved.
-fn joined(quilt: &Quilt, moved: &mut std::collections::BTreeMap<usize, Vec3>, fairing: usize, angle_tol: f64) -> SplineResult<()> {
-    let count = quilt.patches.iter().map(|p| station_count(&p.spaces[0])).max().unwrap_or(0);
-    let mut rows = spoke_rows(quilt, count)?;
-    rows.extend(knot_line_rows(quilt, angle_tol)?);
-    if rows.is_empty() {
-        return Ok(());
-    }
-    // The change of the rise, on its own unknowns: nought at every point the rise leaves alone.
-    let ids: std::collections::BTreeMap<usize, usize> = moved.keys().enumerate().map(|(new, old)| (*old, new)).collect();
-    let mut change = Quilt {
-        patches: quilt.patches.clone(),
-        slots: quilt.slots.iter().map(|s| s.iter().map(|id| id.and_then(|id| ids.get(&id).copied())).collect()).collect(),
-        tied: quilt
-            .tied
-            .iter()
-            .map(|t| t.iter().map(|(flat, terms)| (*flat, terms.iter().filter_map(|(id, c)| Some((*ids.get(id)?, *c))).collect())).collect())
-            .collect(),
-        unknowns: ids.len(),
-        pieces: Vec::new(),
-        spokes: quilt.spokes.clone(),
-        inner: Vec::new(),
-        layout: quilt.layout,
-        maps: Vec::new(),
-    };
-    for patch in &mut change.patches {
-        patch.net.fill(Vec3::ZERO);
-    }
-    let rise: Vec<Vec3> = moved.values().copied().collect();
-    // Each row on the rise and its change together: the change takes what the rise misses.
-    change.set(&rise);
-    let term = |t: &Term| {
-        let p = change.patches.get(t.patch).map_or(Vec3::ZERO, |p| p.at(t.i, t.j));
-        ([t.along.x, t.along.y, t.along.z], [p.x, p.y, p.z])
-    };
-    for r in &mut rows {
-        r.value -= solidcore_nurbs::form_fill::row_value(r.terms.iter().map(term));
-    }
-    for &(p, i, j) in &quilt.inner {
-        on_each_axis(&mut rows, &[(p, vec![(i, j, 1.0)])], Vec3::ZERO, 1.0);
-    }
-    for patch in &mut change.patches {
-        patch.net.fill(Vec3::ZERO);
-    }
-    let energy: Vec<Vec<(usize, usize, f64)>> = change.patches.iter().map(|p| energy(p, fairing)).collect::<SplineResult<_>>()?;
-    let by = least_squares(&change, &rows, &energy, JOIN_FAIRING, Vec3::ZERO)?;
-    for (v, d) in moved.values_mut().zip(by) {
-        *v += d;
-    }
-    Ok(())
-}
-
 /// The fill with its middle filled out by `crown` times the loop's `size` along the normals (to
 /// the side the neighbours' normals face), on
 /// control points clear of the rows the conditions hold (n + 1 rows from a G^n edge), so the loop and the conditions across it do not move. One patch
-/// rises by a product `r(u)·r(v)` of rises over its two sides; patches about a centre by one of rises up from their sides, nought on the loop and
-/// one at the centre, the same on a spoke from either side; [`joined`] then keeps the patches tangent there. Each factor is a spline of
-/// the patch's own space that starts with the held rows at nought and bends as little as it can
-/// ([`solidcore_nurbs::crown_rise`]), so the rise starts without a step beside them (#37458).
-fn crowned(mut quilt: Quilt, stations: &[Station], crown: f64, size: f64, angle_tol: f64) -> SplineResult<Quilt> {
+/// rises by `16·u(1−u)·v(1−v)`; patches about a centre by `u(2−u)·v(2−v)`, nought on the loop and
+/// one at the centre, the same on a spoke from either side.
+fn crowned(mut quilt: Quilt, stations: &[Station], crown: f64, size: f64) -> SplineResult<Quilt> {
     if crown == 0.0 {
         return Ok(quilt);
     }
@@ -2575,31 +2656,17 @@ fn crowned(mut quilt: Quilt, stations: &[Station], crown: f64, size: f64, angle_
     let out = if facing < 0.0 { -1.0 } else { 1.0 };
     let layout = quilt.layout;
     let about_centre = layout != Layout::One;
-    // The rise is a product of one factor each way: up from the loop and down to it again, up
-    // to a spoke's far end, or one all along. Nothing is asked to lie level at a G0 edge.
-    // Knots too close to fit it on leave the plain power of the same contact.
-    let power = held.min(MAX_CONTINUITY + 1) as i32;
-    let plain = |s: &Space, reach: Reach| match reach {
-        Reach::Over => coefficients(s, &|x| solidcore_nurbs::powi(4.0 * x * (1.0 - x), power)),
-        Reach::Up => coefficients(s, &|x| solidcore_nurbs::powi(x * (2.0 - x), power)),
+    let bump = |k: usize, x: f64, y: f64| match layout {
+        Layout::One => 16.0 * x * (1.0 - x) * y * (1.0 - y),
+        Layout::Centre => x * (2.0 - x) * y * (2.0 - y),
+        // The ring's patches rise from the loop (v = 0) to one at the inner patch, which is one.
+        Layout::Ring if k < 4 => y * (2.0 - y),
+        Layout::Ring => 1.0,
     };
-    let rise = |s: &Space, reach: Reach| if held < 2 { plain(s, reach) } else { s.crown_rise(held, reach).or_else(|_| plain(s, reach)) };
-    let factors = |k: usize, spaces: &[Space; 2]| -> SplineResult<[Vec<f64>; 2]> {
-        let [u, v] = spaces;
-        let flat = |s: &Space| vec![1.0; s.count()];
-        Ok(match layout {
-            Layout::One => [rise(u, Reach::Over)?, rise(v, Reach::Over)?],
-            Layout::Centre => [rise(u, Reach::Up)?, rise(v, Reach::Up)?],
-            // The ring's patches rise from the loop (v = 0) to one at the inner patch, which is one.
-            Layout::Ring if k < 4 => [flat(u), rise(v, Reach::Up)?],
-            Layout::Ring => [flat(u), flat(v)],
-        })
-    };
-    let mut moved = std::collections::BTreeMap::new();
+    let mut moved = std::collections::HashMap::new();
     for (k, patch) in quilt.patches.iter().enumerate() {
         let [cu, cv] = patch.counts();
         let (gu, gv) = (greville(&patch.spaces[0]), greville(&patch.spaces[1]));
-        let [fu, fv] = factors(k, &patch.spaces)?;
         // The rows clear of those the conditions hold: from the loop's sides of each patch (a
         // ring patch's sides across the loop are spokes, the inner patch has none).
         let (ring, inside) = (layout == Layout::Ring && k < 4, layout == Layout::Ring && k >= 4);
@@ -2610,20 +2677,17 @@ fn crowned(mut quilt: Quilt, stations: &[Station], crown: f64, size: f64, angle_
                 let Some(Some(id)) = quilt.slots.get(k).and_then(|s| s.get(patch.flat(i, j))) else { continue };
                 let (x, y) = (gu.get(i).copied().unwrap_or(0.5), gv.get(j).copied().unwrap_or(0.5));
                 let Some(n) = patch.normal(x, y) else { continue };
-                let (Some(a), Some(b)) = (fu.get(i), fv.get(j)) else { continue };
-                moved.entry(*id).or_insert_with(|| n * (out * crown * size * a * b));
+                moved.entry(*id).or_insert_with(|| patch.at(i, j) + n * (out * crown * size * bump(k, x, y)));
             }
         }
     }
     if moved.is_empty() {
         return Err(SplineError::Unsupported("a crown on a fill with no room inside its held rows".into()));
     }
-    // Where the joins can't be solved for, the rise stays as it is: what it leaves is measured.
-    let _ = joined(&quilt, &mut moved, held.max(2), angle_tol);
     let mut values = quilt.values();
     for (id, v) in moved {
         if let Some(x) = values.get_mut(id) {
-            *x += v;
+            *x = v;
         }
     }
     quilt.set(&values);

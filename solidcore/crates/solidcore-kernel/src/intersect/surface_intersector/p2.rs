@@ -81,7 +81,7 @@ use crate::blend::fillet_law::FilletLaw;
 use crate::curve::curve::p8::CurveIntersectOptions;
 use crate::curve::curve::Curve;
 use crate::error::intersect::IntersectFailure;
-use crate::error::{Failure, Result, SolidError};
+use crate::error::{ignored, Failure, Result, SolidError};
 use crate::geom::extent1d::Extent1d;
 use crate::geom::extent2d::Extent2d;
 use crate::geom::extent3d::Extent3d;
@@ -128,15 +128,6 @@ pub const MAX_GAP_SAMPLES: usize = 2000;
 /// `SM_DEG2RAD(deg)`.
 fn deg2rad(deg: f64) -> f64 {
     deg * (PI / 180.0)
-}
-
-/// A status upstream ignores (`Unported` propagates).
-fn ignored<T>(r: Result<T>) -> Result<Option<T>> {
-    match r {
-        Ok(v) => Ok(Some(v)),
-        Err(e) if e.is_unported_or_cancelled() => Err(e),
-        Err(_) => Ok(None),
-    }
 }
 
 /// The result of [`SurfaceIntersector::do_boundary_plane_test`]
@@ -909,14 +900,6 @@ impl SurfaceIntersector<'_> {
         sing_dir: SurfParamType,
         point: &mut TsectPnt,
     ) -> Result<bool> {
-        // a failed evaluation or solve leaves the point as upstream has it
-        fn kept<T>(r: Result<T>) -> Result<Option<T>> {
-            match r {
-                Ok(x) => Ok(Some(x)),
-                Err(e) if e.is_unported_or_cancelled() => Err(e),
-                Err(_) => Ok(None),
-            }
-        }
         let (si, oi) = if s == SrfIndex::First {
             (0, SrfIndex::Second)
         } else {
@@ -943,14 +926,15 @@ impl SurfaceIntersector<'_> {
             return Ok(false);
         }
         // a pole on the other surface's pole is left as upstream has it
-        match kept(is_singularity(k, self.surface(oi), point.uv_pos(oi)))? {
+        // a failed evaluation or solve leaves the point as upstream has it
+        match ignored(is_singularity(k, self.surface(oi), point.uv_pos(oi)))? {
             Some((false, _)) => {}
             _ => return Ok(false),
         }
-        let Some(pole) = kept(self.surface(s).evaluate_point(k, uv))? else {
+        let Some(pole) = ignored(self.surface(s).evaluate_point(k, uv))? else {
             return Ok(false);
         };
-        let Some(Some([fu, fv])) = kept(surface_local_point_solve_normalize(
+        let Some(Some([fu, fv])) = ignored(surface_local_point_solve_normalize(
             k,
             self.surface(oi),
             &odom,
@@ -961,7 +945,7 @@ impl SurfaceIntersector<'_> {
             return Ok(false);
         };
         let foot = Point2::new(fu, fv);
-        let Some(m) = kept(self.surface(oi).evaluate(k, foot, 2, 2, LEFT_UPPER))? else {
+        let Some(m) = ignored(self.surface(oi).evaluate(k, foot, 2, 2, LEFT_UPPER))? else {
             return Ok(false);
         };
         let mut eval = *point.srf_eval_matrix(oi);
@@ -1024,6 +1008,8 @@ impl SurfaceIntersector<'_> {
             .iter()
             .map(|&id| self.point(id).cloned())
             .collect::<Result<Vec<_>>>()?;
+
+        let pnts = self.close_ring_at_its_side(k, pnts)?;
 
         let lone_start_on_found_curve = self.lone_start_on_found_curve.take();
 
@@ -1651,10 +1637,13 @@ impl SurfaceIntersector<'_> {
         // the samples are read against it ([`SurfaceIntersector::is_gap_open`]). Where they
         // cross at less, every boundary is tangent and the curve may cross it square on (wr579,
         // wr580); across a seam the surface goes on, and there is nothing behind it (#19692,
-        // #22813): there the samples are read against themselves, as upstream
-        let crossing = !point
-            .srf_norm(SrfIndex::First)
-            .is_parallel_to(point.srf_norm(SrfIndex::Second), deg2rad(2.0));
+        // #22813): there the samples are read against themselves, as upstream. So are they all
+        // unless thin dips are cut, an operation's further try: read so at first, some beads
+        // that build otherwise were refused
+        let crossing = k.contact_readings().takes_thin_dips()
+            && !point
+                .srf_norm(SrfIndex::First)
+                .is_parallel_to(point.srf_norm(SrfIndex::Second), deg2rad(2.0));
         let mut beside_seam = false;
         for (s, b) in [SrfIndex::First, SrfIndex::Second].into_iter().zip(&bounds) {
             if !b.tangent_u() && !b.tangent_v() {
@@ -2708,8 +2697,8 @@ mod tests {
             .unwrap();
             if p.crv_deriv().x < 0.0 {
                 p.curve_pv[1] = -p.curve_pv[1];
-                for s in 0..2 {
-                    p.uv_curve_pv[s][1] = -p.uv_curve_pv[s][1];
+                for uv in &mut p.uv_curve_pv {
+                    uv[1] = -uv[1];
                 }
             }
             p.curve_parameter = t;
