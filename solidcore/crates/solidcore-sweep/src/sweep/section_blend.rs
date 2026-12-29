@@ -42,6 +42,26 @@ pub fn section_positions(
     leave: Vec3,
     stations: usize,
 ) -> Result<Vec<SectionFrame>> {
+    section_positions_in_parts(k, b, chain, leave, stations, &[WHOLE])?
+        .into_iter()
+        .next()
+        .ok_or_else(|| SolidError::invalid_input(OP_POSITIONS, "a chain of no length"))
+}
+
+/// [`section_positions`] on each of the `parts` of the chain, a part running between two shares
+/// of its length (0 its start, 1 its end), at the stations [`section_frames_in_parts`] puts there.
+///
+/// # Errors
+/// Those of [`section_positions`]; `InvalidInput` for a part that is not in the chain or has no
+/// length.
+pub fn section_positions_in_parts(
+    k: &Kernel,
+    b: &Brep,
+    chain: &[EdgeId],
+    leave: Vec3,
+    stations: usize,
+    parts: &[[f64; 2]],
+) -> Result<Vec<Vec<SectionFrame>>> {
     let invalid = |reason| SolidError::invalid_input(OP_POSITIONS, reason);
     if !(MIN_STATIONS..=MAX_STATIONS).contains(&stations) {
         return Err(invalid("a section's frames take 2 to 257 stations"));
@@ -52,15 +72,16 @@ pub fn section_positions(
     let leave = leave
         .unitize()
         .map_err(|_| invalid("a leave direction of no length"))?;
-    Ok(walk_chain(k, b, chain)?
-        .station_points(k, stations)?
+    let held = |p| SectionFrame {
+        p,
+        leave,
+        bend: Vec3::ZERO,
+        bend_change: Vec3::ZERO,
+    };
+    let points = walk_chain(k, b, chain)?.station_points(k, stations, parts)?;
+    Ok(points
         .into_iter()
-        .map(|p| SectionFrame {
-            p,
-            leave,
-            bend: Vec3::ZERO,
-            bend_change: Vec3::ZERO,
-        })
+        .map(|part| part.into_iter().map(held).collect())
         .collect())
 }
 

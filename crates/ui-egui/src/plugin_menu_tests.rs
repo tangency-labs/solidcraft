@@ -1879,6 +1879,40 @@ fn hook_dialog_harness() -> crate::scenario::Harness {
 }
 
 #[test]
+fn tool_form_plugin_cancel_preserves_metadata_and_close_hides_panel() {
+    use crate::{module_host::Describe, ui_intent::ModuleId};
+    let mut h = hook_dialog_harness();
+    h.app.plugin_menu.dialogs.last_mut().unwrap().hook = None;
+    h.frames(3);
+    let key = format!("tool:plugin:{}", h.app.plugin_menu.dialog().unwrap().id);
+    let describe =
+        |h: &crate::scenario::Harness| h.app.describe_modules(&h.ctx, Describe { module: Some(ModuleId::new(&key).unwrap()), all: false }).unwrap();
+    let instance = describe(&h)["modules"][0]["instance"].clone();
+    let set = |h: &mut crate::scenario::Harness, phase| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let p = json!({"node":format!("{key}/plugin_field_width"),"instance":instance,"act":{"set":{"number":2.0}},"phase":phase});
+        h.app.post_module_intents(&h.ctx, &p, tx).unwrap();
+        h.frames(2);
+        rx.try_recv().unwrap()["result"]["results"][0]["outcome"].clone()
+    };
+    let width = |h: &crate::scenario::Harness| {
+        let fields = h.app.plugin_menu.dialog().unwrap().fields.as_ref().unwrap();
+        let field = &fields.iter().find(|(f, _)| f.key == "width").unwrap().0;
+        (params(fields).unwrap()["width"].clone(), field.edited, field.folder_chosen)
+    };
+    assert_eq!(set(&mut h, "live"), "handled");
+    assert_eq!(width(&h).0, json!(2.0));
+    assert_eq!(set(&mut h, "cancel"), "handled");
+    assert_eq!(width(&h), (json!(1.0), false, false));
+    assert_eq!(set(&mut h, "live"), "handled");
+    assert_eq!(set(&mut h, "commit"), "handled");
+    assert_eq!(width(&h), (json!(2.0), true, false));
+    h.app.plugin_menu.dialogs.clear();
+    assert_eq!(describe(&h)["modules"], json!([]));
+    assert_eq!(set(&mut h, "commit"), "stale");
+}
+
+#[test]
 fn restore_entry_defaults_clears_edits_and_refreshes_the_hook_once() {
     let mut h = hook_dialog_harness();
     let dialog = h.app.plugin_menu.dialogs.last_mut().unwrap();
@@ -4541,6 +4575,89 @@ fn a_directory_field_browses_a_folder_and_an_outside_folder_stays_ungranted() {
     assert_eq!(request.params["params"]["params"], sent);
 }
 
+/// A folder a plugin may read for one run is one the person picked: with Browse, or by typing it
+/// in the window. Any other path needs a folder granted before.
+#[test]
+fn a_plugin_reads_only_the_folder_the_person_picked() {
+    let mut h = crate::scenario::Harness::new();
+    let picked = h.dir.join("picked");
+    let other = h.dir.join("picked2");
+    std::fs::create_dir_all(&picked).unwrap();
+    std::fs::create_dir_all(&other).unwrap();
+    let text = picked.to_string_lossy().into_owned();
+    let mut command = entry("make", "edit", json!([]));
+    command.input_schema = json!({"type":"object","properties":{
+        "library":{"type":"string","title":"Library","format":"directory","x-solidcraft-grant":"read"}
+    }});
+    h.app.plugin_menu.listed = vec![listed("files", vec![command])];
+    h.app.plugin_menu.loaded = true;
+    h.app.home.open = false;
+    let answer = text.clone();
+    h.app.services.pick_folder = Some(Box::new(move |_: &str| Box::pin(std::future::ready(Some(answer.clone())))));
+    let open = |h: &mut crate::scenario::Harness| {
+        h.app.plugin_menu.dialogs.clear();
+        open_entry(&mut h.app, 0, 0);
+        h.app.plugin_menu.dialogs.last_mut().unwrap().preview = false;
+        h.frames(4);
+        crate::scenario::rect_of("plugin_dialog:field:library").expect("the folder field").center()
+    };
+    // The field's text, and the folders its run would be given.
+    let folders = |h: &crate::scenario::Harness| {
+        let dialog = h.app.plugin_menu.dialog().unwrap();
+        let shown = dialog.fields.iter().flatten().find_map(|(_, input)| if let Input::Text(text) = input { Some(text.clone()) } else { None });
+        (shown.unwrap(), dialog.folder_consent().unwrap().folders.into_iter().map(|grant| grant.folder).collect::<Vec<_>>())
+    };
+
+    let at = open(&mut h);
+    h.call("ui.click", json!({"x": at.x, "y": at.y}));
+    h.call("ui.text", json!({"text": text}));
+    h.frames(6);
+    assert_eq!(folders(&h), (text.clone(), Vec::new()), "a script typed it");
+    assert!(run(&mut h.app).unwrap_err().contains("no applicable folder grant"));
+    assert!(h.app.control_held.is_empty(), "nothing runs");
+
+    let at = open(&mut h);
+    for pressed in [true, false] {
+        h.frame_with(crate::test_support::pointer(at, pressed));
+    }
+    h.frame_with(vec![egui::Event::Text(text.clone())]);
+    h.frames(2);
+    let (shown, given) = folders(&h);
+    assert_eq!((shown, given.len()), (text.clone(), 1), "the person typed it");
+    h.call("ui.text", json!({"text": "2"}));
+    h.frames(4);
+    assert_eq!(folders(&h), (other.to_string_lossy().into_owned(), Vec::new()), "a script made it another folder");
+    assert!(run(&mut h.app).is_err());
+
+    open(&mut h);
+    let browse = tr!(h.app, "ui.plugin_dialog_browse").to_owned();
+    h.step(&json!({"widget": browse})).unwrap();
+    h.frames(2);
+    assert_eq!(folders(&h).1.len(), 1, "the person picked it in the folder window");
+}
+
+/// Typing that a frame holds back is still scripted in the frame that gets it.
+#[test]
+fn input_held_for_the_next_frame_keeps_where_it_came_from() {
+    let mut h = crate::scenario::Harness::new();
+    h.frames(2);
+    assert!(!h.app.scripted_input);
+    // A click after typing waits a frame.
+    h.app.synthetic.push(egui::Event::Text("a".into()));
+    h.app
+        .synthetic
+        .extend(crate::test_support::pointer(egui::pos2(5.0, 5.0), true).into_iter().filter(|e| matches!(e, egui::Event::PointerButton { .. })));
+    h.frame();
+    assert!(h.app.synthetic.is_empty() && !h.app.held_click.is_empty(), "the click is held");
+    assert!(h.app.scripted_input);
+    h.frame();
+    assert!(h.app.held_click.is_empty() && h.app.scripted_input, "the frame that gets it");
+    h.frame();
+    assert!(!h.app.scripted_input, "and only that long");
+    h.frame_with(vec![egui::Event::Text("b".into())]);
+    assert!(!h.app.scripted_input, "what the person types is theirs");
+}
+
 #[test]
 fn prefilled_directory_values_keep_extras_and_require_the_install_grant() {
     let mut h = crate::scenario::Harness::new();
@@ -6915,8 +7032,10 @@ fn annotated_folder_fields_grant_only_edited_visible_values_for_the_internal_req
     let browse = crate::scenario::handle_at("plugin_dialog:browse:folder").expect("Browse has a separate handle");
     assert_ne!(editor, browse);
     h.step(&json!({"click":{"handle":"plugin_dialog:field:folder"}})).unwrap();
-    h.step(&json!({"key":"A","ctrl":true,"cmd":true})).unwrap();
-    h.step(&json!({"text":pasted.to_string_lossy()})).unwrap();
+    // Typed in the window: only the person picks the folder a run may read.
+    let all = egui::Modifiers { ctrl: true, command: true, ..Default::default() };
+    h.frame_with_modifiers(vec![egui::Event::Key { key: egui::Key::A, physical_key: None, pressed: true, repeat: false, modifiers: all }], all);
+    h.frame_with_modifiers(vec![egui::Event::Text(pasted.to_string_lossy().into_owned())], egui::Modifiers::NONE);
     let consent = h.app.plugin_menu.dialog().unwrap().folder_consent().unwrap();
     assert_eq!(consent.folders[0].folder, std::fs::canonicalize(&pasted).unwrap());
     run(&mut h.app).unwrap();
@@ -6933,6 +7052,86 @@ fn annotated_folder_fields_grant_only_edited_visible_values_for_the_internal_req
     fields.iter_mut().find(|(f, _)| f.key == "use_library").unwrap().1 = Input::Boolean(false);
     refresh_conditions(fields);
     assert!(dialog.folder_consent().unwrap().folders.is_empty(), "a hidden value adds no grant");
+}
+
+fn directory_intent_harness() -> crate::scenario::Harness {
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    let mut command = entry("load", "read", json!([]));
+    command.input_schema = json!({"type":"object","required":["folder"],"properties":{
+        "folder":{"type":"string","format":"directory","x-solidcraft-grant":"read"}
+    }});
+    h.app.plugin_menu.listed = vec![listed("files", vec![command])];
+    h.app.plugin_menu.loaded = true;
+    h.app.services.pick_folder = Some(Box::new(|_| Box::pin(std::future::pending())));
+    open_entry(&mut h.app, 0, 0);
+    h.frames(3);
+    h
+}
+
+fn set_directory_intent(h: &mut crate::scenario::Harness, phase: &str, path: &std::path::Path) {
+    let id = h.app.plugin_menu.dialog().unwrap().id;
+    let key = format!("tool:plugin:{id}");
+    let p = json!({
+        "node":format!("{key}/plugin_field_folder"),
+        "instance":{"module":key,"instance":id},
+        "act":{"set":{"text":path.to_string_lossy()}},
+        "phase":phase
+    });
+    let (tx, rx) = std::sync::mpsc::channel();
+    h.app.post_module_intents(&h.ctx, &p, tx).unwrap();
+    h.frames(2);
+    assert_eq!(rx.try_recv().unwrap()["result"]["results"][0]["outcome"], "handled");
+}
+
+#[test]
+fn directory_intent_never_grants_consent_for_a_fresh_field() {
+    let mut h = directory_intent_harness();
+    let path = h.dir.clone();
+    set_directory_intent(&mut h, "commit", &path);
+    let dialog = h.app.plugin_menu.dialog().unwrap();
+    let (field, input) = &dialog.fields.as_ref().unwrap()[0];
+    assert_eq!(*input, Input::Text(path.to_string_lossy().into_owned()));
+    assert!(field.edited, "Commit still records the draft edit");
+    assert!(dialog.folder_consent().unwrap().folders.is_empty());
+    assert!(dialog.ready(&h.app).unwrap_err().contains("file path has no applicable folder grant"));
+}
+
+#[test]
+fn directory_intent_revokes_browsed_consent_on_live_and_cancel_cannot_restore_it() {
+    let mut h = directory_intent_harness();
+    let chosen = h.dir.join("chosen");
+    let other = h.dir.join("other");
+    std::fs::create_dir(&chosen).unwrap();
+    std::fs::create_dir(&other).unwrap();
+    let id = h.app.plugin_menu.dialog().unwrap().id;
+    apply_browsed_folder(&mut h.app, id, "folder", chosen.to_string_lossy().into_owned());
+    h.frames(2);
+    let dialog = h.app.plugin_menu.dialog().unwrap();
+    let consent = dialog.folder_consent().unwrap();
+    assert_eq!(consent.folders.len(), 1);
+    assert_eq!(consent.folders[0].folder, std::fs::canonicalize(&chosen).unwrap());
+    assert!(consent.folders[0].read && !consent.folders[0].write);
+    assert!(dialog.ready(&h.app).is_ok());
+
+    for (phase, expected) in [("live", &other), ("cancel", &chosen)] {
+        set_directory_intent(&mut h, phase, &other);
+        let dialog = h.app.plugin_menu.dialog().unwrap();
+        assert_eq!(params(dialog.fields.as_ref().unwrap()).unwrap()["folder"], expected.to_string_lossy().as_ref());
+        assert!(dialog.folder_consent().unwrap().folders.is_empty(), "{phase} cannot grant consent");
+        assert!(dialog.ready(&h.app).unwrap_err().contains("file path has no applicable folder grant"));
+    }
+
+    h.step(&json!({"click":{"handle":"plugin_dialog:field:folder"}})).unwrap();
+    // Typed in the window: only the person picks the folder a run may read.
+    let all = egui::Modifiers { ctrl: true, command: true, ..Default::default() };
+    h.frame_with_modifiers(vec![egui::Event::Key { key: egui::Key::A, physical_key: None, pressed: true, repeat: false, modifiers: all }], all);
+    h.frame_with_modifiers(vec![egui::Event::Text(other.to_string_lossy().into_owned())], egui::Modifiers::NONE);
+    let dialog = h.app.plugin_menu.dialog().unwrap();
+    let consent = dialog.folder_consent().unwrap();
+    assert_eq!(consent.folders.len(), 1);
+    assert_eq!(consent.folders[0].folder, std::fs::canonicalize(&other).unwrap());
+    assert!(dialog.ready(&h.app).is_ok());
 }
 
 #[test]
