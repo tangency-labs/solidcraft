@@ -334,3 +334,35 @@ fn a_chamfer_beside_a_notch_near_the_highest_point_has_its_size() {
     let removed = before - volume(&mut s);
     assert!((removed - 1.159_63).abs() < 0.001, "removed {removed}");
 }
+
+/// #38005: `loft-foot-chamfer-square-0.71.0.sc`, saved by SolidCraft 0.71.0, is a loft from a circle
+/// of radius 10 to a square of side 10, 10 above it, with a chamfer of 1 round its foot. 0.71.0 made
+/// the chamfer 0.83 wide on the flat face at the square's corners, so 257.902 mm² of that face were
+/// left.
+///
+/// With the width at 0.992 to 1.006 all round (worked out beside the kernel's test
+/// `a_loft_foot_chamfer_is_as_wide_as_asked_at_the_polygons_corners`) what is left lies between the
+/// circles of radius 8.994 and 9.008.
+///
+/// The design opens as saved, the note says A came out differently, and Undo shows the new chamfer.
+#[test]
+fn a_chamfer_0_71_0_made_too_narrow_at_a_loft_foots_corners_gets_its_width() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/loft-foot-chamfer-square-0.71.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let bottom = |s: &mut Session| -> f64 {
+        let found = run(s, "model.select", json!({"kind": "face"}));
+        let down = |f: &&Value| f["normal"][2].as_f64().is_some_and(|z| z < -0.999);
+        found["matches"].as_array().unwrap().iter().filter(down).map(|f| f["area"].as_f64().unwrap()).sum()
+    };
+    let shown = bottom(&mut s);
+    assert!((shown - 257.9021).abs() < 1e-3, "shown as saved: {shown}");
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("A came out differently"), "{said}");
+    let kept = bottom(&mut s);
+    assert!((kept - 257.9021).abs() < 1e-3, "kept as saved: {kept}");
+    run(&mut s, "edit.undo", json!({}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    let rebuilt = bottom(&mut s);
+    assert!((8.994_f64 * 8.994 * std::f64::consts::PI..9.008 * 9.008 * std::f64::consts::PI).contains(&rebuilt), "rebuilt: {rebuilt}");
+}
