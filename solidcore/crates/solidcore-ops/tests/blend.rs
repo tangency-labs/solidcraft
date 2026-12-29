@@ -38550,6 +38550,54 @@ fn a_smooth_rim_too_wide_to_hold_is_refused_and_not_built_narrower() {
     assert!((0.9..1.0).contains(&largest), "{largest}");
 }
 
+/// solidcraft#42199: a ring (28.6 and 10.5 mm) with a box cut out up to x = 27.46 and y = 4.2, the
+/// outer rim of the flat this leaves chamfered 5.826 mm. The last step along the chamfer was cut
+/// short at the edge of the ring's face, but counted at its full size, so the line it follows
+/// turned back on itself there. The chamfer then fell back to one offset for the whole rim, which
+/// takes 1228 without a message, while 5.661 and 5.991 mm took 524 and 570.
+///
+/// In the plane z = 0 the ring is a circle of radius 39.1 and the flat a line 27.46 from its
+/// centre. A setback d from where the circle's tangent meets the line puts the foot on the ring
+/// at the angle a off the X axis with `39.1 cos a - d sin a = 27.46`, and the foot on the flat d
+/// below the tangent's meeting `(39.1 - 27.46 cos a) / sin a`.
+///
+/// All along the rim both feet lie d from the line where the tangent planes at them meet, square
+/// to it. The material between the straight lines joining the feet, the flat and the ring, past
+/// the notch's wall, is 547.36 by quadrature.
+#[test]
+fn a_chamfer_whose_last_step_is_cut_short_keeps_its_size_all_along() {
+    use solidcore_ops::{boolean::boolean, make_torus, BooleanOp};
+
+    all_fixes();
+    let (major, minor, wall, d) = (28.6_f64, 10.5_f64, 27.46_f64, 5.826_f64);
+    let out = major + minor;
+    let a = det::acos(wall / (out * out + d * d).sqrt()) - det::atan2(d, out);
+    let (sin, cos) = (det::sin(a), det::cos(a));
+    let ring = make_torus([0.0; 3], major, minor).unwrap();
+    let notch = make_box([-89.84, 4.2, -21.0], [117.3, 117.3, 42.0]).unwrap();
+    let body = boolean(ring, notch, BooleanOp::Subtract).unwrap().unwrap();
+    // the rim's height at y = 7.45
+    let across = (wall * wall + 7.45 * 7.45).sqrt() - major;
+    let rise = (minor * minor - across * across).sqrt();
+    let pick = edge_at(&body, [wall, 7.45, rise]);
+    let rim = tangent_chain(&body, None, &[pick], &[], 2.0 * PI / 180.0)
+        .unwrap()
+        .members;
+    let whole = volume(&body);
+    let sizes = vec![d; rim.len()];
+    blend(&body, Blend::Chamfer, &rim, &sizes, &[], Corners::Filled).unwrap();
+    let report = body.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{}", report.text);
+    for foot in [
+        [out * cos, out * sin, 0.0],
+        [wall, (out - wall * cos) / sin - d, 0.0],
+    ] {
+        assert!(vertex_lies_at(&body, foot), "{foot:?}");
+    }
+    let taken = whole - volume(&body);
+    assert!(rel(taken, 547.36) < 5e-5, "{taken}");
+}
+
 /// #30528: chamfering a closed rim where a sphere cut crosses from a flat top face (90 deg
 /// wedge) onto cylindrical rounds (~31.8 deg narrowest wedge) must keep the requested setback
 /// across the whole rim instead of shrinking the flat-top arcs to the narrowest round wedge's

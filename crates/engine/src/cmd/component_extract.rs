@@ -423,14 +423,14 @@ fn renamed_with(old: &ModelState, new: &[&ModelBody], name: &str, near: Vec3, in
             let held = in_place.then(|| faces_within(b, was, at_point_tolerance(b)));
             let holds = |j: usize| held.as_ref().is_none_or(|h| h.contains(&j));
             let Some(ob) = old_body else {
-                return holds(i).then(|| naming::face_names(b).get(i).cloned()).flatten();
+                return holds(i).then(|| b.picked_face_name(i, was)).flatten();
             };
             let agreement = |j: usize| surface_agreement(ob, hit.face, b, j);
             let tapers_alike = |j: usize| same_taper(ob, hit.face, b, j);
             // A face within 60° of the face named that lies just as it did, or any such face when
             // the face named has no lie to compare: no other face at the point can do better.
             if holds(i) && compatible_face_surface(ob, hit.face, b, i) && (!ranked || (agreement(i) >= 1.0 - 1e-12 && tapers_alike(i))) {
-                return naming::face_names(b).get(i).cloned();
+                return b.picked_face_name(i, was);
             }
             // A point on an edge (an edge snap's) lies on both faces of the edge, and `face_index_at`
             // takes either. Of the faces at the point within 60° of the face named, the one whose
@@ -448,7 +448,7 @@ fn renamed_with(old: &ModelState, new: &[&ModelBody], name: &str, near: Vec3, in
             let equal: Vec<usize> = fits.into_iter().filter(|&(_, a)| a >= most - 1e-9).map(|(j, _)| j).collect();
             let best =
                 equal.iter().copied().find(|&j| tapers_alike(j)).or_else(|| equal.contains(&i).then_some(i)).or_else(|| equal.first().copied())?;
-            naming::face_names(b).get(best).cloned()
+            b.picked_face_name(best, was)
         });
     }
     let (from, p) = old.bodies.iter().find_map(|b| naming::find_edge(b, name, near).ok().map(|p| (b, p)))?;

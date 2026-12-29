@@ -4330,6 +4330,8 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
         #[serde(default)]
         least_face_piece_order: bool,
         #[serde(default)]
+        guessed_side_names: bool,
+        #[serde(default)]
         numbered_piece_order: bool,
         #[serde(default)]
         section_face_order: bool,
@@ -4375,12 +4377,14 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
                 shell_piece_order: w.shell_piece_order,
                 kernel_piece_order: w.kernel_piece_order,
                 least_face_piece_order: w.least_face_piece_order,
+                guessed_side_names: w.guessed_side_names,
                 numbered_piece_order: w.numbered_piece_order,
                 name_kept_by: None,
                 section_face_order: w.section_face_order,
                 section_whole_sides: w.section_whole_sides,
                 continuous_pipe_seat: false,
                 plate_face_history: false,
+                network_face_history: false,
                 sheet_walls: Vec::new(),
                 closed_surface_models: false,
                 pattern_names_in_order: w.pattern_names_in_order,
@@ -4444,6 +4448,8 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
         #[serde(default)]
         least_face_piece_order: bool,
         #[serde(default)]
+        guessed_side_names: bool,
+        #[serde(default)]
         numbered_piece_order: bool,
         #[serde(default)]
         section_face_order: bool,
@@ -4499,12 +4505,14 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
                 shell_piece_order: w.shell_piece_order,
                 kernel_piece_order: w.kernel_piece_order,
                 least_face_piece_order: w.least_face_piece_order,
+                guessed_side_names: w.guessed_side_names,
                 numbered_piece_order: w.numbered_piece_order,
                 name_kept_by: None,
                 section_face_order: w.section_face_order,
                 section_whole_sides: w.section_whole_sides,
                 continuous_pipe_seat: false,
                 plate_face_history: false,
+                network_face_history: false,
                 sheet_walls: Vec::new(),
                 closed_surface_models: w.closed_surface_models,
                 pattern_names_in_order: w.pattern_names_in_order,
@@ -4575,6 +4583,8 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
         #[serde(default)]
         least_face_piece_order: bool,
         #[serde(default)]
+        guessed_side_names: bool,
+        #[serde(default)]
         numbered_piece_order: bool,
         #[serde(default)]
         section_face_order: bool,
@@ -4620,12 +4630,14 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
                 shell_piece_order: w.shell_piece_order,
                 kernel_piece_order: w.kernel_piece_order,
                 least_face_piece_order: w.least_face_piece_order,
+                guessed_side_names: w.guessed_side_names,
                 numbered_piece_order: w.numbered_piece_order,
                 name_kept_by: None,
                 section_face_order: w.section_face_order,
                 section_whole_sides: w.section_whole_sides,
                 continuous_pipe_seat: false,
                 plate_face_history: false,
+                network_face_history: false,
                 sheet_walls: Vec::new(),
                 closed_surface_models: false,
                 pattern_names_in_order: w.pattern_names_in_order,
