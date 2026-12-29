@@ -10658,7 +10658,7 @@ pub(crate) const REVOLVE_LENGTH_POINTS: Accept = selection::EXTERNAL_POINTS | se
 fn revolve_length_point(pick: Option<&Sel>) -> Option<Value> {
     match pick? {
         Sel::ExternalSketchPoint { sketch, id } => Some(json!({"sketch": sketch, "point": id})),
-        Sel::ConstructionPoint { name, feature } => Some(json!({"construct_point": feature.map_or_else(|| json!(name), |id| json!(id))})),
+        Sel::ConstructionPoint { name, feature } => Some(json!({"construct_point": Sel::pick_key(name, *feature)})),
         _ => None,
     }
 }

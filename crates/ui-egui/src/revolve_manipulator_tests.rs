@@ -518,6 +518,61 @@ fn length_turns_a_picked_point_along_its_arc_and_edit_shows_it_again() {
     assert!(length.starts_with("10.47"), "{length}");
 }
 
+/// A Length revolve measured at `point`, with its length set to `length`.
+fn length_at(h: &mut Harness, point: solidcraft_engine::Sel, by: &str) {
+    open(h);
+    h.step(&json!({"click":{"handle":"dialog:Type"}})).unwrap();
+    h.step(&json!({"click":{"handle":"dialog:Type:Length"}})).unwrap();
+    let mut d = h.app.dialog.take().unwrap();
+    d.pick(&h.app.session, point);
+    let crate::dialogs::Kind::Revolve { length, .. } = &mut d.kind else { panic!("revolve") };
+    *length = by.into();
+    h.app.dialog = Some(d);
+    h.frames(4);
+}
+
+/// Type: Length measured at a construction point (#8785), picked by its feature or by its name.
+#[test]
+fn length_is_measured_at_a_construction_point() {
+    for by_name in [false, true] {
+        let mut h = fixture(Harness::new(), json!({}));
+        h.app.run("construct.point.vertex", json!({"point": {"point": [20, 0, 0]}, "name": "Gauge"})).unwrap();
+        h.app.run("timeline.reorder", json!({"feature": "Gauge", "before": "Turn"})).unwrap();
+        let id = h.app.session.doc.find_feature("Gauge").unwrap().id;
+        let point = solidcraft_engine::Sel::ConstructionPoint { name: "Gauge".into(), feature: (!by_name).then_some(id) };
+        // A quarter of the circle of radius 20 mm.
+        length_at(&mut h, point, "10 mm * PI");
+        h.step(&json!({"widget":"OK"})).unwrap();
+        assert!(h.app.dialog.is_none(), "{by_name}: {:?}", h.app.dialog.as_ref().map(|d| &d.error));
+        let FeatureKind::Revolve { length_at: Some(at), .. } = &h.app.session.doc.find_feature("Turn").unwrap().kind else { panic!("by length") };
+        assert_eq!(serde_json::to_value(at).unwrap()["feature"], json!(id), "{by_name}");
+        assert!((volume(&h) - expected_volume(90.0)).abs() < 1e-6, "{by_name}: {}", volume(&h));
+    }
+}
+
+/// Dragged to the whole circle, the length stays within it (#8785): at a radius of 15 mm the
+/// circle is 94.2478 mm long, and 94.25 mm would be refused. The handle is still there after it.
+#[test]
+fn a_length_dragged_to_the_whole_circle_stays_within_it() {
+    for sign in [1.0, -1.0] {
+        let mut h = fixture(Harness::new(), json!({}));
+        h.app.run("construct.point.vertex", json!({"point": {"point": [15, 0, 0]}, "name": "Gauge"})).unwrap();
+        h.app.run("timeline.reorder", json!({"feature": "Gauge", "before": "Turn"})).unwrap();
+        let id = h.app.session.doc.find_feature("Gauge").unwrap().id;
+        let point = solidcraft_engine::Sel::ConstructionPoint { name: "Gauge".into(), feature: Some(id) };
+        length_at(&mut h, point, &format!("{} mm", sign * 60.0));
+        h.step(&json!({"drag":[{"handle":"revolve"},{"world":at_angle(sign * 359.9)}]})).unwrap();
+        let crate::dialogs::Kind::Revolve { length, .. } = &h.app.dialog.as_ref().unwrap().kind else { panic!("revolve") };
+        let written = length.clone();
+        assert!(written.trim_start_matches('-').starts_with("94.2477796"), "{sign}: {written}");
+        h.frames(4);
+        handle_at(&mut h, "revolve", at_angle(0.0));
+        h.step(&json!({"widget":"OK"})).unwrap();
+        assert!(h.app.dialog.is_none(), "{sign}: {:?}", h.app.dialog.as_ref().map(|d| &d.error));
+        assert!((volume(&h) - expected_volume(360.0)).abs() < 1e-3, "{sign}: {}", volume(&h));
+    }
+}
+
 /// To Object takes a plane through the axis (#8527): YZ holds Y, and the profile on XY meets its
 /// half a quarter turn round, either way. Edit Feature shows the plane again.
 #[test]
