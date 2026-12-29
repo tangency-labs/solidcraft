@@ -5338,6 +5338,29 @@ fn loft_through_sections_too_large_to_pair_builds() {
     assert!(rel(m.volume, area * 10.0) < 1e-9, "{} vs {}", m.volume, area * 10.0);
 }
 
+/// Sections too large to match that turn from each other: the same half disc on a block, 120
+/// degrees round the z axis from itself, starts where the first one does. Compared by the corners'
+/// directions in space, which that turn half reverses, it started on the block's back.
+#[test]
+fn turned_sections_too_large_to_match_start_at_the_same_corner() {
+    let profile = Loop2 {
+        segs: vec![
+            Seg2::Line { a: Vec2::new(40.0, 4.0), b: Vec2::new(34.0, 4.0) },
+            Seg2::Line { a: Vec2::new(34.0, 4.0), b: Vec2::new(34.0, -4.0) },
+            Seg2::Line { a: Vec2::new(34.0, -4.0), b: Vec2::new(40.0, -4.0) },
+            Seg2::Arc { center: Vec2::new(40.0, 0.0), radius: 4.0, start: -std::f64::consts::FRAC_PI_2, sweep: std::f64::consts::PI },
+        ],
+    };
+    for sin in [0.75_f64.sqrt(), -0.75_f64.sqrt()] {
+        let planes = [Plane { origin: Vec3::ZERO, x: Vec3::X, y: Vec3::Z }, Plane { origin: Vec3::ZERO, x: Vec3::new(-0.5, sin, 0.0), y: Vec3::Z }];
+        let numbered: Vec<_> = planes.into_iter().zip(crate::numbered::number_loops([&profile, &profile])).collect();
+        let out = crate::build::resplit_numbered_loops(&numbered).unwrap();
+        let starts = |l: &Loop2| l.segs.iter().map(Seg2::start).collect::<Vec<_>>();
+        let (a, b) = (starts(&out[0].1.lp), starts(&out[1].1.lp));
+        assert!(a.iter().zip(&b).all(|(a, b)| a.dist(*b) < 1e-9), "{a:?} against {b:?}");
+    }
+}
+
 /// The re-splitting that sections too large to match fall back to
 /// ([`crate::build::resplit_numbered_loops`]), on a small case: a 40 x 20 rectangle and the same
 /// rectangle with its bottom in thirds, numbered from its top right corner. The rectangle takes

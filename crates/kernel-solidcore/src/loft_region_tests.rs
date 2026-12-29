@@ -274,3 +274,34 @@ fn a_loft_of_lines_and_an_arc_has_planar_walls_on_the_lines() {
         assert!(history.faces.iter().any(|f| f.origins.contains(&crate::history::FaceOrigin::Profile { segment })), "{segment}");
     }
 }
+
+/// V = |sin(theta)| integral r dA for the triangles swept by ruled walls.
+/// The 6 x 8 block contributes 48*(40-3); the r4 half-disc contributes
+/// 8*pi*(40+16/(3*pi)). Their sum M is 2823.9763158 mm^3. At a quarter turn,
+/// the issue's r5, 5 x 10 block at 50 gives 50*(50+12.5*pi)-125+250/3.
+#[test]
+fn solid_lofts_keep_the_apps_pairing_between_turned_radial_sections() {
+    use cad_geom::det::DetMath;
+    use solidcore_record::Seg2;
+    for (r, w, d) in [(4.0, 6.0, 40.0), (5.0, 5.0, 50.0)] {
+        let profile = Loop2 {
+            segs: vec![
+                Seg2::Line { a: Vec2::new(d, r), b: Vec2::new(d - w, r) },
+                Seg2::Line { a: Vec2::new(d - w, r), b: Vec2::new(d - w, -r) },
+                Seg2::Line { a: Vec2::new(d - w, -r), b: Vec2::new(d, -r) },
+                Seg2::Arc { center: Vec2::new(d, 0.0), radius: r, start: -PI / 2.0, sweep: PI },
+            ],
+        };
+        let moment = d * (2.0 * r * w + PI * r * r / 2.0) - r * w * w + 2.0 * r * r * r / 3.0;
+        for degrees in [-120.0, -90.0, -60.0, -30.0, 30.0, 60.0, 90.0, 120.0] {
+            let angle = degrees * PI / 180.0;
+            let planes = [
+                Plane { origin: Vec3::ZERO, x: Vec3::X, y: Vec3::Z },
+                Plane { origin: Vec3::ZERO, x: Vec3::new(angle.det_cos(), angle.det_sin(), 0.0), y: Vec3::Z },
+            ];
+            let sections = planes.map(|p| (p, Region2 { outer: profile.clone(), holes: vec![] }));
+            let body = loft_regions(&sections).unwrap();
+            check(&body, angle.det_sin().abs() * moment, 1e-6);
+        }
+    }
+}

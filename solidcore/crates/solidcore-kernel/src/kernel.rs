@@ -1460,6 +1460,28 @@ impl ShortWalls {
     }
 }
 
+/// Not upstream (tangency-labs/solidcraft#33240): whether an inset takes out the corner patch of a
+/// boss's foot round whose tube passes its axis, its two foot cylinders mated across it. The caller
+/// that asks for it puts the part of the patch short of the axis back into the result; nobody else
+/// may ask, as the wall under a corner without it is thinner than asked.
+#[derive(Debug, Default)]
+pub struct FootCorners {
+    mitred: Cell<bool>,
+}
+
+impl FootCorners {
+    /// Whether such patches are taken out.
+    #[must_use]
+    pub fn mitred(&self) -> bool {
+        self.mitred.get()
+    }
+
+    /// Takes them out from here on, or not. What it was before.
+    pub fn set_mitred(&self, mitred: bool) -> bool {
+        self.mitred.replace(mitred)
+    }
+}
+
 /// Not upstream (tangency-labs/solidcraft#40879): whether an inset leaves out the parts of a flat
 /// that close to no width between an open face and a side that moves up to it, and whether it met
 /// any that it left in. Only a shell asks for it: one that was refused with such a part left in is
@@ -1485,6 +1507,26 @@ impl ClosedLedges {
     /// Leaves them out from here on, or not. Whether one was left in since this was last called.
     pub fn leave_out(&self, leave: bool) -> bool {
         self.left_out.set(leave);
+        self.met.replace(false)
+    }
+}
+
+/// Not upstream (tangency-labs/solidcraft#43041): whether the merge of a closed shell's inset left
+/// it open: a face at an edge of more than two faces with an edge of its own that no other face
+/// has. A shell made of such an inset can still close, and be refused by the body check only.
+#[derive(Debug, Default)]
+pub struct OpenInsets {
+    met: Cell<bool>,
+}
+
+impl OpenInsets {
+    /// Notes that one was left open.
+    pub fn note(&self) {
+        self.met.set(true);
+    }
+
+    /// Whether one was left open since this was last called.
+    pub fn take(&self) -> bool {
         self.met.replace(false)
     }
 }
@@ -4226,6 +4268,9 @@ pub struct Kernel {
     /// Not upstream (tangency-labs/solidcraft#37233): how a shell takes a short wall that closes
     /// up beside a corner of the void.
     pub short_walls: ShortWalls,
+    /// Not upstream (tangency-labs/solidcraft#33240): how an inset takes the corner patches of a
+    /// boss's foot round whose tube passes its axis.
+    pub foot_corners: FootCorners,
     /// Not upstream (tangency-labs/solidcraft#37182): how a shell takes the narrow gaps in its
     /// offset faces' loops.
     pub narrow_gaps: NarrowGaps,
@@ -4237,6 +4282,9 @@ pub struct Kernel {
     /// Not upstream (tangency-labs/solidcraft#40879): how a shell takes a flat beside an open face
     /// that is as wide as its wall is thick.
     pub closed_ledges: ClosedLedges,
+    /// Not upstream (tangency-labs/solidcraft#43041): whether the merge left a closed shell's inset
+    /// open.
+    pub open_insets: OpenInsets,
     /// Not upstream (tangency-labs/solidcore#2489): while `Some`, each fillet session that
     /// finishes filleting appends the faces it made in its target, each with what made it
     /// ([`crate::blend::definition_check`]), for the check that every blend face is a
@@ -4472,10 +4520,12 @@ impl Kernel {
             // (building cache trees insets no face)
             inset_crossings: InsetCrossings::default(),
             short_walls: ShortWalls::default(),
+            foot_corners: FootCorners::default(),
             narrow_gaps: NarrowGaps::default(),
             parted_edges: PartedEdges::default(),
             zone_crossings: ZoneCrossings::default(),
             closed_ledges: ClosedLedges::default(),
+            open_insets: OpenInsets::default(),
             // (building cache trees makes no blend faces)
             blend_face_log: None,
             // (building cache trees rolls no round)
@@ -4678,10 +4728,12 @@ impl Kernel {
             work_counters: WorkCounters::default(),
             inset_crossings: InsetCrossings::default(),
             short_walls: ShortWalls::default(),
+            foot_corners: FootCorners::default(),
             narrow_gaps: NarrowGaps::default(),
             parted_edges: PartedEdges::default(),
             zone_crossings: ZoneCrossings::default(),
             closed_ledges: ClosedLedges::default(),
+            open_insets: OpenInsets::default(),
             blend_face_log: None,
             rolled_creases: Vec::new(),
             coons_tangency_log: RefCell::new(None),
