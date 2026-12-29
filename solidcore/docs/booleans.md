@@ -1219,6 +1219,12 @@ that comes out as everything is checked a little way along the edges, where they
 other's seam, was refused with "Face crosses Seam" at some positions and not at others
 (tangency-labs/solidcraft#41230).
 
+Where the face's edges run on through that vertex along the seam and then bend away from it, the
+seam's side is read from the gap between a point on an edge and one on the seam. The two are taken at
+one distance from the vertex: at different distances the gap is mostly the way between them along the
+seam, and its side says nothing of the seam's. The common of two rings, one touching the other's
+seam, was refused there with "Face crosses Seam" (tangency-labs/solidcraft#18804).
+
 A proto vertex can also stand on a seam that no curve meets. Near a tangent touch a crossing is
 known along an edge only to tolerance / sin θ, so one proto vertex (one point, "One point or two")
 can take in two points on one face of an operand, one just after its seam and one just before it,
