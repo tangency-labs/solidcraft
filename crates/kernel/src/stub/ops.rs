@@ -1906,6 +1906,15 @@ pub fn loft_sheet_square_ends(
     refused("loft sheet square ends")
 }
 
+/// One fitted face filling a closed path of 3D sketch curves that lies in no plane, its edges
+/// the curves. It has no history: the face and its edges are new.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn patch_path(_path: &PointPath, _crown: f64) -> Result<Body> {
+    refused("patch path")
+}
+
 /// A planar surface filling a sketch region. Its history has no operands: the face is new.
 ///
 /// # Errors
@@ -2744,11 +2753,16 @@ pub fn fair_faces(
     refused("fair faces")
 }
 
-/// A patch on the loop of edges at `at` whose picks may lie on several bodies, as `spec` asks.
+/// A patch on the loop of edges at `at` whose picks may lie on several bodies, as `spec` asks, with
+/// what the fill achieved.
 ///
 /// # Errors
 /// Always, in the stub build.
-pub fn patch_edges_across(_bodies: &[&Body], _at: &[Vec3], _spec: &solidcraft_kernel_api::op_values::PatchSpec) -> Result<Body> {
+pub fn patch_edges_across(
+    _bodies: &[&Body],
+    _at: &[Vec3],
+    _spec: &solidcraft_kernel_api::op_values::PatchSpec,
+) -> Result<(Body, solidcraft_kernel_api::op_values::PatchReport)> {
     refused("patch edges across")
 }
 

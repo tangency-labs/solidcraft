@@ -2195,6 +2195,22 @@ pub(crate) fn append_warning(warning: &mut Option<String>, note: String) {
     });
 }
 
+/// Say in `warning` how far `what` ("patch", "surface"), filled over a loop, leaves the heights of
+/// that loop, where the fill's `report` tells it ([`kernel::PatchReport::past`]).
+fn note_past_loop(warning: &mut Option<String>, what: &str, report: &kernel::PatchReport) {
+    let Some(past) = report.past else { return };
+    // Found to a thousandth of itself: three figures.
+    let mm = |v: f64| show_mm(format!("{v:.2e}").parse().unwrap_or(v));
+    append_warning(
+        warning,
+        format!(
+            "the {what} runs {} mm past its loop, which is {} mm high, as a smooth surface can where the loop is nearly straight from above and bends in height",
+            mm(past.distance),
+            mm(past.height)
+        ),
+    );
+}
+
 /// Offset Face's move of the faces at `faces` by `d` ([`kernel::offset_faces`]), done by the
 /// feature itself and by a pattern or mirror that repeats it. A thread's flank is moved exactly,
 /// as a sweep, only when its thread runs along a world axis and its groove starts in a world plane
@@ -5015,6 +5031,12 @@ impl EvalCache {
 }
 
 impl SolvedSketch {
+    /// Its closed 3D loops as `sketch.inspect` lists them under `profiles_3d`: the planar ones
+    /// ([`SolvedSketch::profiles_3d`]), then those that lie in no plane (#34059).
+    pub fn closed_3d_loops(&self) -> solidcraft_sketch::ClosedLoops3D<'_> {
+        solidcraft_sketch::ClosedLoops3D::new(&self.sketch, self.plane, &self.profiles_3d)
+    }
+
     /// Its evaluation-cache key: a digest of its plane and its solved geometry to the quantum
     /// ([`fingerprint_sketch`]), and whether it solved.
     fn key(&self) -> u64 {
@@ -26471,7 +26493,13 @@ struct PreparedForm {
     refused: bool,
 }
 
-fn evaluate_form_surface(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, st: &mut ModelState) -> Result<()> {
+fn evaluate_form_surface(
+    doc: &Document,
+    vals: &BTreeMap<String, Value>,
+    f: &Feature,
+    st: &mut ModelState,
+    warning: &mut Option<String>,
+) -> Result<()> {
     let FeatureKind::Form { definition, tolerance, .. } = &f.kind else {
         return Err(DocError::Invalid("expected a Form Surface".into()));
     };
@@ -26484,7 +26512,8 @@ fn evaluate_form_surface(doc: &Document, vals: &BTreeMap<String, Value>, f: &Fea
     let tolerance = val(vals, tolerance, Kind::Length)?;
     let (base, _) = resolved.resolve(&source)?;
     let name = base.name.clone();
-    let crate::forms::ProfileFit { open, patch, solid, patch_roots, .. } = resolved.fit(&source, &cage, &definition.placement, tolerance)?;
+    let crate::forms::ProfileFit { open, patch, solid, patch_roots, report, .. } = resolved.fit(&source, &cage, &definition.placement, tolerance)?;
+    note_past_loop(warning, "surface", &report);
     let open = Traced::step(open, &[&base.traced()]);
     // The filling's edges come from the open source; its face belongs to this Form.
     let roles = patch_roots.map_or_else(
@@ -29550,13 +29579,14 @@ fn path_points_picked(curves: &[PathCurve], start: Vec3) -> Result<Option<(kerne
 /// along the whole of each (refused where it does not, its holes too), and which loops are its
 /// holes; its sampled region is not used.
 fn loft_loop_3d(ss: &SolvedSketch, sec: &crate::LoftSection) -> Result<(Plane, Region2, Vec<bool>, Vec<String>)> {
-    let found = ss.profiles_3d.iter().find(|p| p.outline_ids() == sec.loop_3d).ok_or_else(|| {
-        DocError::Invalid(format!(
+    let loops = ss.closed_3d_loops();
+    let Some((_, solidcraft_sketch::ClosedLoop3D::Planar(found))) = loops.made_of(&sec.loop_3d) else {
+        return Err(DocError::Invalid(format!(
             "{} has no flat 3D loop through the curves {} any more: pick the section's loop again with `profiles_3d`",
             ss.name,
             sec.loop_3d.join(", ")
-        ))
-    })?;
+        )));
+    };
     // The section is the loop's whole curves, end to end. Where the loop leaves part of one out
     // they are not the loop (two curves that cross and meet at both ends make a figure eight, one
     // lobe of it the loop), so it is refused by name.
@@ -42736,7 +42766,7 @@ fn eval_feature_kind(
         FeatureKind::NewerFileFeature { raw } => Err(DocError::Invalid(raw.why())),
         FeatureKind::Form { definition, operation, .. } => {
             if definition.profile.is_some() {
-                return evaluate_form_surface(doc, vals, f, st);
+                return evaluate_form_surface(doc, vals, f, st, warning);
             }
             if *operation == Operation::NewBody {
                 return place_form(doc, f, st, form_tool(doc, vals, f, st, true)?, warning);
