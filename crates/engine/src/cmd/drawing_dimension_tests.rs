@@ -1281,6 +1281,42 @@ fn an_ordinate_set_reads_each_hole_and_follows_a_model_edit() {
     assert_eq!((crossed["status"].as_str(), read(&crossed)), (Some("ok"), vec!["15.00".to_string()]), "{crossed}");
 }
 
+/// In metres a 4 mm hole reads ⌀0.004, as its callout does, and not ⌀0.00 (#43636): its tolerance has
+/// as many decimals, an ordinate at its origin still reads 0, one 4 mm before it reads -0.004, and a
+/// second unit too coarse for it shows its first digit. In millimetres nothing changes.
+#[test]
+fn a_small_hole_in_metres_reads_its_size_as_its_callout_does() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 80, "width": 40, "height": 30, "body_name": "Box"}));
+    run(&mut s, "solid.hole", json!({"position": [4, 20, 30], "diameter": 4, "name": "Hole"}));
+    let (mut s, view) = drawn_from(s, NamedView::Top);
+    let rim = json!({"body": "Box", "index": round_index(&s, [4.0, 20.0, 30.0], 2.0)});
+    let hole = add(&mut s, view, json!({"radial": {"edge": rim}}));
+    reads(&hole, 4.0, "⌀4.00");
+    let kind = json!({"ordinate": {"origin": {"centre": rim}, "targets": [[0, 0, 30], {"centre": rim}, [80, 0, 30]], "direction": "horizontal"}});
+    let set = add(&mut s, view, kind);
+    let read = |reply: &Value| reply["members"].as_array().unwrap().iter().map(|m| m["text"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+    assert_eq!(read(&set), ["-4.00", "0.00", "76.00"]);
+
+    run(&mut s, "drawing.set", json!({"units": "m"}));
+    let id = hole["dimension"].clone();
+    reads(&run(&mut s, INSPECT, json!({"dimension": id})), 4.0, "⌀0.004");
+    let callout = run(&mut s, "drawing.hole_callout", json!({"feature": 2}));
+    assert_eq!(callout["text"], json!("⌀0.004 THRU"), "{callout}");
+    assert_eq!(read(&run(&mut s, INSPECT, json!({"dimension": set["dimension"]}))), ["-0.004", "0.00", "0.08"]);
+
+    edit(&mut s, &id, json!({"tolerance": {"plus": 0.001, "minus": 0.001}}));
+    reads(&run(&mut s, INSPECT, json!({"dimension": id})), 4.0, "⌀0.004 ±0.001");
+    edit(&mut s, &id, json!({"tolerance": null, "alternate_unit": {"unit": "in", "decimals": 0, "place": "brackets"}}));
+    reads(&run(&mut s, INSPECT, json!({"dimension": id})), 4.0, "⌀0.004 [0.2 in]");
+    // What the sheet prints is what was read.
+    let sheet = sheet_now(&s);
+    let hole = ids::decode(id.as_str().unwrap()).unwrap();
+    let group = sheet.scene.groups.iter().find(|g| g.object == hole).unwrap();
+    let printed = group.items.iter().any(|item| matches!(item, solidcraft_geom::paper::Item::Text(run) if run.text.contains("0.004")));
+    assert!(printed, "{:?}", group.items);
+}
+
 /// A corner 30 mm above the origin has a zero horizontal ordinate. On paper the origin's
 /// leader and 0 cover that distance, and the corner 80 mm along still gets its own leader.
 #[test]

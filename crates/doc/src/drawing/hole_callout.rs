@@ -2301,18 +2301,9 @@ fn length(mm: f64, style: &TextStyle) -> Result<String> {
     if mm.is_nan() || mm <= 0.0 || nonzero(&shown) {
         return Ok(shown);
     }
-    // The decimals of its first significant digit, or one more where the binary value rounds
-    // down there (0.0995 → 0.10).
     let value = mm * display_units::unit_scale(&style.units).0;
-    let first = (-value.det_log10()).ceil();
-    if first.is_finite() && first <= f64::from(MAX_DECIMALS) {
-        let first = (first.max(0.0) as u8).max(style.decimals);
-        for decimals in [first, first.saturating_add(1).min(MAX_DECIMALS)] {
-            let shown = display_units::length_number(mm, &style.units, decimals);
-            if nonzero(&shown) {
-                return Ok(shown);
-            }
-        }
+    if let Some(decimals) = display_units::first_digit_decimals(value, style.decimals, MAX_DECIMALS) {
+        return Ok(display_units::length_number(mm, &style.units, decimals));
     }
     let unit: String = style.units.chars().take(32).collect();
     Err(DocError::Invalid(format!("a length of the hole is too small to show in {} with up to {MAX_DECIMALS} decimals", unit.escape_debug())))
@@ -2454,6 +2445,9 @@ mod tests {
         assert_eq!(text(&tiny, &style("mm", 0, "en")).unwrap(), ["⌀0.05 ↧ 0.2"]);
         assert_eq!(text(&tiny, &style("mm", 3, "en")).unwrap(), ["⌀0.050 ↧ 0.200"]);
         assert_eq!(text(&tiny, &style("um", 0, "en")).unwrap(), ["⌀50 ↧ 200"]);
+        // A millimetre in metres is a digit in the third decimal, not one past it.
+        let small = callout(1, Extent::Blind { depth: 0.1 }, Form::Simple);
+        assert_eq!(text(&HoleCallout { diameter: 1.0, ..small }, &style("m", 2, "en")).unwrap(), ["⌀0.001 ↧ 0.0001"]);
         // Too small to show even with every decimal: refused, never `⌀0`.
         tiny.diameter = 1e-7;
         assert!(text(&tiny, &style("mm", 0, "en")).unwrap_err().to_string().contains("too small to show"));
