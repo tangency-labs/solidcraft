@@ -935,7 +935,8 @@ pub fn transform_face(b: &Body, at: Vec3, translate: Vec3, origin: Vec3, axis: V
 
 /// [`crate::thicken`] through SMLib: the sheet `b` grown by `thickness` along its faces'
 /// normals, or half each way when `symmetric`. Open sheets grow side walls along their rim;
-/// closed single-shell sheets become hollow two-shell solids.
+/// closed single-shell sheets become hollow two-shell solids. A result without a volume is refused
+/// ([`require_volume`]).
 pub(crate) fn thicken(b: &Body, thickness: f64, symmetric: bool) -> Result<Body> {
     thicken_walls(b, thickness, symmetric, false)
 }
@@ -965,6 +966,7 @@ pub(crate) fn thicken_walls(b: &Body, thickness: f64, symmetric: bool, every_wal
         (Ok(made), Some(want)) if !has_volume(&made.0, want, WALL_KEPT)? => exactly_lifted(b, thickness, symmetric, want)?.unwrap_or(made),
         (Ok(made), _) => made,
     };
+    require_volume(&r)?;
     let step = if symmetric { thickness.abs() / 2.0 } else { thickness.abs() };
     // The walls first, while the sheet's edges still carry their tags on both copies.
     let h = h.map(|h| with_edge_walls(h, every_wall)).and_then(|h| with_offsets(&r, b, h, step));
@@ -1026,6 +1028,31 @@ fn exactly_lifted(b: &Body, thickness: f64, symmetric: bool, want: f64) -> Resul
         Err(e) if stopped() => Err(e),
         Err(_) => Ok(None),
     }
+}
+
+/// Refuses a thickened sheet that has no volume. SMLib gives the wall by the topology test alone
+/// (its walls are offset surfaces, on which it takes no volume), and a sheet left open along a seam
+/// whose edges lie on each other can pass that test with walls that cross (#38961). The record `r`
+/// holds has every surface written out, so its volume is measured here, and kept with the body for
+/// whoever asks next. Work that was stopped, and a panic, are passed on as they are. A wall whose
+/// integration fails in any other way (one that does not converge, say) says nothing of the volume,
+/// so it is given as it always was.
+fn require_volume(r: &Body) -> Result<()> {
+    /// How the integration refuses a body that encloses nothing
+    /// (`mass::integrator::properties`).
+    const NO_VOLUME: &str = "nonpositive mass or volume";
+    match crate::measure::measure_mass(r) {
+        Ok(m) if m.volume > 0.0 => return Ok(()),
+        Ok(_) => {}
+        Err(e @ (KernelError::Stopped(_) | KernelError::Internal(_))) => return Err(e),
+        Err(e) if e.to_string().contains(NO_VOLUME) => {}
+        Err(_) => return Ok(()),
+    }
+    Err(KernelError::Failed(
+        "thicken: the walls do not enclose a volume. If the surface was stitched, a seam may still be open: \
+         stitch it again with a larger tolerance"
+            .into(),
+    ))
 }
 
 /// `h`, a symmetric thicken's history (both skins offsets of their source face), with the skin
@@ -1365,4 +1392,25 @@ fn with_edge_walls(mut h: History, every_wall: bool) -> History {
         }
     }
     h
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use solidcore_record::{Loop2, Plane, Region2, Vec2};
+
+    /// [`require_volume`] refuses a body that encloses nothing (#38961), here a flat 10 × 10
+    /// sheet, and passes the wall thickened from it, 10 · 10 · 2 = 200 mm³.
+    #[test]
+    fn a_thickened_body_must_enclose_a_volume() {
+        let square = [[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0]].map(|[x, y]| Vec2::new(x, y));
+        let sheet = crate::patch_region(&Plane::XY, &Region2 { outer: Loop2::polygon(&square), holes: vec![] }).unwrap();
+        let refused = require_volume(&sheet).unwrap_err().to_string();
+        assert!(refused.contains("do not enclose a volume"), "{refused}");
+
+        let wall = thicken(&sheet, 2.0, false).unwrap();
+        require_volume(&wall).unwrap();
+        let volume = crate::measure(&wall).unwrap().volume;
+        assert!((volume - 200.0).abs() < 1e-6, "{volume}");
+    }
 }
