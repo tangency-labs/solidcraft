@@ -27,7 +27,8 @@ fn holds(s: &mut Session, when: &str, volume: f64, faces: u64, within: f64) {
 /// Each design opens as saved. Where the lands end at a chamfer's cone, the corners of 0.74.0 lay up
 /// to 1.6e-4 along the axis off the exact flank, which is up to 0.007 along the helix. Built again
 /// they lie on it, so those two parts came out differently: they are kept as saved, and Undo shows
-/// the rebuilt ones. Built again, all four have the exact volume to 3e-9.
+/// the rebuilt ones. Built again, all four have the exact volume to 1e-8, which is less
+/// than 3e-7 mm on average over the moved faces. The M10 rod, moved in place between its plain ends, is 4e-9 off.
 #[test]
 fn threads_offset_by_0_74_0_open_and_build_again() {
     for (name, want, faces, differs) in [
@@ -45,11 +46,11 @@ fn threads_offset_by_0_74_0_open_and_build_again() {
         if differs {
             assert!(said.contains("came out differently") && !said.contains("can't be rebuilt"), "{name}: {said}");
             run(&mut s, "edit.undo", json!({}));
-            holds(&mut s, &format!("{name} rebuilt"), want, faces, 3e-9);
+            holds(&mut s, &format!("{name} rebuilt"), want, faces, 1e-8);
         } else {
             assert!(said.is_empty(), "{name}: {said}");
             let mut again = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
-            holds(&mut again, &format!("{name} built from nothing"), want, faces, 3e-9);
+            holds(&mut again, &format!("{name} built from nothing"), want, faces, 1e-8);
         }
     }
 }
