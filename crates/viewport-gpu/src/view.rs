@@ -4349,6 +4349,40 @@ impl TriSource {
             _ => fs.to_string(),
         }
     }
+
+    /// The open pass in the Metal reset log (#36939, #33869) was paired with
+    /// `vs_tri_planned`, which never supplies thickness values. On those Macs only,
+    /// keep the unreachable thickness code out of the fragment shader the driver sees.
+    fn planned_section_shader(self, fs: &str, intel_mac: bool, backend: wgpu::Backend, name: &str) -> Option<String> {
+        if self != Self::Planned
+            || fs != "fs_solid_open"
+            || !intel_mac
+            || backend != wgpu::Backend::Metal
+            || !matches!(name.strip_prefix("AMD ").unwrap_or(name), "Radeon Pro 455" | "Radeon Pro 560" | "Radeon Pro 580")
+        {
+            return None;
+        }
+
+        // Omit both the test in solid_shaded and the colours in analysis. Leave the
+        // mode 8 branch itself in place so unmeasured faces still get body shading.
+        let mut shader = String::with_capacity(SHADER.len() + pbr::SOURCE.len() + 1);
+        let mut rest = SHADER;
+        for _ in 0..2 {
+            let Some((before, after)) = rest.split_once("// BEGIN THICKNESS").and_then(|(before, block)| {
+                let (_, after) = block.split_once("// END THICKNESS")?;
+                Some((before, after))
+            }) else {
+                log::error!("Missing thickness markers in viewport shader, using the regular section pass");
+                return None;
+            };
+            shader.push_str(before);
+            rest = after;
+        }
+        shader.push_str(rest);
+        shader.push('\n');
+        shader.push_str(pbr::SOURCE);
+        Some(shader)
+    }
 }
 
 /// A planned body's colours, one per vertex.
@@ -4496,7 +4530,8 @@ impl Renderer {
     /// kind. When the two differ (a 1× window pass with no depth, say, and a multisampled scene
     /// target), the scene is always drawn offscreen and blitted into the window's pass.
     pub fn with_window_target(device: &wgpu::Device, t: GpuTarget, window: GpuTarget, tess: Option<crate::TessGpu>) -> Self {
-        let viewport = gl_shader::viewport_shader(device.adapter_info().backend);
+        let adapter = device.adapter_info();
+        let viewport = gl_shader::viewport_shader(adapter.backend);
         let source = format!("{viewport}\n{}", pbr::SOURCE);
         let module =
             device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("sc_viewport"), source: wgpu::ShaderSource::Wgsl(source.into()) });
@@ -4597,7 +4632,7 @@ impl Renderer {
             ],
         });
         let reversed = t.reversed_depth();
-        let gain = slope_gain(device.adapter_info().backend);
+        let gain = slope_gain(adapter.backend);
         let depth = |compare: wgpu::CompareFunction, write: bool| -> Option<wgpu::DepthStencilState> {
             t.depth.map(|format| wgpu::DepthStencilState {
                 format,
@@ -4802,6 +4837,14 @@ impl Renderer {
         let placed = [Some(shared_layout()), Some(instance_layout())];
         // `colour`: whether the pipeline writes colour (the cap's depth pass writes none).
         let solid_writes = |label: &str, fs: &str, cull: Option<wgpu::Face>, ds: Option<wgpu::DepthStencilState>, source: TriSource, colour: bool| {
+            let section = source
+                .planned_section_shader(fs, cfg!(all(target_os = "macos", target_arch = "x86_64")), adapter.backend, &adapter.name)
+                .map(|code| {
+                    device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                        label: Some("sc_section_planned"),
+                        source: wgpu::ShaderSource::Wgsl(code.into()),
+                    })
+                });
             let fs = source.fragment(fs);
             let (ds, push) = split_push(ds);
             let push = face_push(push);
@@ -4822,7 +4865,7 @@ impl Renderer {
                 depth_stencil: ds,
                 multisample: wgpu::MultisampleState { count: t.samples.max(1), mask: !0, alpha_to_coverage_enabled: false },
                 fragment: Some(wgpu::FragmentState {
-                    module: &module,
+                    module: section.as_ref().unwrap_or(&module),
                     entry_point: Some(&fs),
                     targets: &[Some(wgpu::ColorTargetState {
                         format: t.format,
@@ -8076,6 +8119,99 @@ mod tests {
     fn shader_is_valid() {
         let module = naga::front::wgsl::parse_str(super::SHADER).unwrap_or_else(|e| panic!("{}", e.emit_to_string(super::SHADER)));
         naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::empty()).validate(&module).unwrap();
+    }
+
+    #[test]
+    fn section_rest_only_isolates_plans_on_the_reported_macs() {
+        use super::TriSource::{Built, Instanced, InstancedFlat, Planned};
+        use wgpu::Backend::{Metal, Vulkan};
+
+        let open = "fs_solid_open";
+        for name in ["AMD Radeon Pro 455", "AMD Radeon Pro 560", "AMD Radeon Pro 580", "Radeon Pro 580"] {
+            assert!(Planned.planned_section_shader(open, true, Metal, name).is_some());
+            assert!(Planned.planned_section_shader(open, false, Metal, name).is_none());
+            assert!(Planned.planned_section_shader(open, true, Vulkan, name).is_none());
+            for source in [Built, Instanced, InstancedFlat] {
+                assert!(source.planned_section_shader(open, true, Metal, name).is_none());
+            }
+            for fs in ["fs_section_count", "fs_section_fill", "fs_solid_cut", "fs_solid", "fs_solid_whole", "fs_tri"] {
+                assert!(Planned.planned_section_shader(fs, true, Metal, name).is_none(), "{fs}");
+            }
+        }
+        for name in ["AMD Radeon Pro 560X", "AMD Radeon Pro 580X", "AMD FirePro D500", "Apple M2", ""] {
+            assert!(Planned.planned_section_shader(open, true, Metal, name).is_none(), "{name}");
+        }
+    }
+
+    /// The planned pass can omit Thickness only while the vertex shader leaves
+    /// TOut.hv at its zero initial value. Built triangles are the positive control.
+    #[test]
+    fn section_rest_planned_vertices_do_not_supply_values() {
+        use super::TriSource::{Built, Planned};
+        use naga::{Expression, ShaderStage, TypeInner};
+
+        let module = naga::front::wgsl::parse_str(super::SHADER).unwrap();
+        let info = naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::empty()).validate(&module).unwrap();
+        for (source, measured) in [(Planned, false), (Built, true)] {
+            let (pass, types) =
+                naga::back::pipeline_constants::process_overrides(&module, &info, Some((ShaderStage::Vertex, source.entry())), &Default::default())
+                    .unwrap();
+            let vertex = &pass.entry_points[0].function;
+            let output = vertex.result.as_ref().unwrap().ty;
+            let TypeInner::Struct { members, .. } = &pass.types[output].inner else { panic!("expected TOut") };
+            let hv = members.iter().position(|m| m.name.as_deref() == Some("hv")).unwrap();
+            let sets_value = |f: &naga::Function, types: &naga::valid::FunctionInfo| {
+                f.expressions.iter().any(|(_, expr)| match *expr {
+                    Expression::AccessIndex { base, index } if index as usize == hv => {
+                        matches!(types[base].ty.inner_with(&pass.types), TypeInner::Pointer { base, .. } if *base == output)
+                    }
+                    // A whole new TOut could supply hv without writing its field separately.
+                    Expression::Compose { ty, .. } => ty == output,
+                    _ => false,
+                })
+            };
+            let assigns = sets_value(vertex, types.get_entry_point(0)) || pass.functions.iter().any(|(h, f)| sets_value(f, &types[h]));
+            assert_eq!(assigns, measured, "{}", source.entry());
+        }
+    }
+
+    /// Naga compacts to the functions reachable from one entry point. Check the four
+    /// passes in the 0.72.1 reset log (#36939) without opening a graphics device.
+    #[test]
+    fn section_rest_only_removes_thickness_from_the_call_graph() {
+        use super::TriSource::Planned;
+        use wgpu::Backend::Metal;
+
+        let validate = |source: &str| {
+            let module = naga::front::wgsl::parse_str(source).unwrap_or_else(|e| panic!("{}", e.emit_to_string(source)));
+            let info =
+                naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::empty()).validate(&module).unwrap();
+            (module, info)
+        };
+        let open = "fs_solid_open";
+        let regular = validate(&format!("{}\n{}", super::gl_shader::viewport_shader(Metal), crate::pbr::SOURCE));
+        let isolated = validate(&Planned.planned_section_shader(open, true, Metal, "AMD Radeon Pro 560").unwrap());
+        let calls = |(module, info): &(naga::Module, naga::valid::ModuleInfo), entry: &str| {
+            let (pass, _) =
+                naga::back::pipeline_constants::process_overrides(module, info, Some((naga::ShaderStage::Fragment, entry)), &Default::default())
+                    .unwrap();
+            assert_eq!(pass.entry_points.len(), 1, "{entry}");
+            pass.functions.iter().filter_map(|(_, f)| f.name.clone()).collect::<std::collections::BTreeSet<_>>()
+        };
+        let mut expected = calls(&regular, open);
+        for helper in ["thickness_shaded", "clip_hatch"] {
+            assert!(expected.remove(helper), "measured triangles still need {helper}");
+        }
+        let planned = calls(&isolated, open);
+        assert_eq!(planned, expected);
+        for helper in ["clipped", "curvature", "analysis", "overhanging", "lit", "occlusion"] {
+            assert!(planned.contains(helper), "missing {helper}");
+        }
+        for (fs, helper) in [("fs_section_count", "kept_span"), ("fs_section_fill", "cap_color"), ("fs_solid_cut", "cap_depth")] {
+            let pass = calls(&regular, fs);
+            assert!(pass.contains(helper), "{fs} needs {helper}");
+            assert!(!pass.contains("thickness_shaded") && !pass.contains("clip_hatch"), "{fs}");
+        }
     }
 
     /// Every render shader sent to OpenGL compiles to desktop GLSL without `invariant gl_FragCoord`
