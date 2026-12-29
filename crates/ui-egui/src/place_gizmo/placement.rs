@@ -400,14 +400,22 @@ pub(crate) fn route(app: &mut SolveApp, ui: &Ui, response: &Response, proj: &Pro
 }
 
 fn focus(app: &mut SolveApp, state: &mut State, key: &Key) {
-    let controls = state.controls();
-    if controls.span.as_ref().is_some_and(|span| span.replaces_primary && span.operation == key.operation.as_str()) {
-        if let Some(d) = app.dialog.as_mut() {
-            d.focus = true;
-        }
-    } else if let Some(turn) = controls.turn.as_ref().filter(|turn| turn.operation == key.operation.as_str()) {
-        state.turn_editor = controls.field(turn.field).and_then(|field| Editor::open(&controls.instance, field));
+    let controls = state.tool.controls();
+    let operation = key.operation.as_str();
+    if let Some(span) = controls.span.as_ref().filter(|s| s.replaces_primary && s.operation == operation) {
+        open_reading(app, controls, span.field, &mut state.turn_editor);
+    } else if let Some(turn) = controls.turn.as_ref().filter(|t| t.operation == operation) {
+        open_reading(app, controls, turn.field, &mut state.turn_editor);
     }
+}
+
+fn open_reading(app: &mut SolveApp, controls: &Controls, field: &str, editor: &mut Option<Editor>) {
+    let Some(dialog) = app.dialog.as_mut() else { return };
+    // A viewport press normally restores the previous dialog field after
+    // release. Here the press explicitly picked a different keyboard owner.
+    dialog.restore_value_focus = false;
+    dialog.focus = controls.span.as_ref().is_some_and(|span| span.replaces_primary && span.field == field);
+    *editor = if dialog.focus { None } else { controls.field(field).and_then(|node| Editor::open(&controls.instance, node)) };
 }
 
 fn available(app: &SolveApp, press: Press, revision: u64, key: &Key) -> bool {
@@ -468,9 +476,7 @@ pub(crate) fn readings(app: &mut SolveApp, ui: &mut Ui, proj: &Proj, primary: Op
     let mut items = Vec::new();
     for (key, mark) in state.index.marks() {
         let operation = key.operation.as_str();
-        let path = if operation == controls.position {
-            controls.surface.binding.support.as_str()
-        } else if let Some(turn) = controls.turn.as_ref().filter(|turn| turn.operation == operation) {
+        let path = if let Some(turn) = controls.turn.as_ref().filter(|turn| turn.operation == operation) {
             turn.field
         } else if let Some(span) = controls.span.as_ref().filter(|span| span.operation == operation) {
             if span.replaces_primary && primary.is_some() {
@@ -508,7 +514,7 @@ pub(crate) fn readings(app: &mut SolveApp, ui: &mut Ui, proj: &Proj, primary: Op
                 state.turn_editor = None;
                 app.esc_handled = true;
             } else if response.editor.is_some_and(|r| r.lost_focus()) {
-                let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
+                let enter = ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
                 if enter
                     && let Some(intent) = editor.intent(ui.ctx(), Phase::Commit)
                     && state.dispatch(app, HostInstance::default(), intent, true, 1.0).is_ok()
@@ -523,13 +529,7 @@ pub(crate) fn readings(app: &mut SolveApp, ui: &mut Ui, proj: &Proj, primary: Op
                 }
             }
         } else if let Some((id, _)) = response.values.iter().find(|(_, response)| response.clicked()) {
-            if controls.span.as_ref().is_some_and(|span| span.field == id.as_str() && span.replaces_primary) {
-                if let Some(dialog) = app.dialog.as_mut() {
-                    dialog.focus = true;
-                }
-            } else if let Some(field) = controls.field(id.as_str()) {
-                state.turn_editor = Editor::open(&controls.instance, field);
-            }
+            open_reading(app, controls, id.as_str(), &mut state.turn_editor);
             ui.ctx().request_repaint();
         }
     }

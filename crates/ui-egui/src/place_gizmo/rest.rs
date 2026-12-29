@@ -482,15 +482,13 @@ impl Tool for Description {
     }
 
     fn reading(&self, app: &SolveApp, dialog: &Dialog, operation: &str) -> Option<String> {
-        let Sel::Face { body, index, point } = dialog.inputs.first()?.items.first()? else { return None };
-        let length = |n| crate::canvas::format_len(&app.session.doc, n);
         match operation {
-            POSITION => Some([point.x, point.y, point.z].map(length).join(", ")),
             HEIGHT => {
                 let Kind::Plastic(Pl::Rest { height, .. }) = &dialog.kind else { return None };
-                crate::length_input::eval(&app.session.doc, height, ValueKind::Length).ok().map(length)
+                crate::length_input::eval(&app.session.doc, height, ValueKind::Length).ok().map(|n| crate::canvas::format_len(&app.session.doc, n))
             }
             ROTATE if !self.round => {
+                let Sel::Face { body, index, .. } = dialog.inputs.first()?.items.first()? else { return None };
                 let (_, normal) = crate::dialogs::planar_face(&app.session, body, *index)?;
                 Some(format!("{:.1}°", angle(dialog, normal).to_degrees()))
             }

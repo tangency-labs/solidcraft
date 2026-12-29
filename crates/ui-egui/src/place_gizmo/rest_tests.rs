@@ -182,6 +182,32 @@ fn a_pinned_value_box_clears_the_marker_and_keeps_its_drop_point() {
 }
 
 #[test]
+fn rest_angle_reading_takes_the_keyboard_from_height_and_leaves_width_alone() {
+    let mut h = plate();
+    let made = h.app.run("plastic.rest", json!({"position":[40,25,10],"width":6,"length":16,"height":2})).unwrap();
+    h.step(&json!({"call":"ui.editFeature","params":{"feature":made["name"]}})).unwrap();
+    h.settle();
+    let sizes = |h: &Harness| {
+        let crate::dialogs::Kind::Plastic(crate::dialogs_plastic::Pl::Rest { width, height, .. }) = &h.app.dialog.as_ref().unwrap().kind else {
+            panic!()
+        };
+        (width.clone(), height.clone())
+    };
+    let original = sizes(&h);
+    h.step(&json!({"click":{"handle":"rest:along"}})).unwrap();
+    h.settle();
+    h.step(&json!({"text":"37"})).unwrap();
+    h.step(&json!({"key":"Enter"})).unwrap();
+    h.settle();
+    assert_eq!(sizes(&h), original);
+    let dialog = h.app.dialog.as_ref().unwrap();
+    assert!((super::angle(dialog, Vec3::new(0., 0., 1.)).to_degrees() - 37.).abs() < 1e-6);
+    h.step(&json!({"click":{"handle":"rest:height_mm"}})).unwrap();
+    h.settle();
+    assert!(h.ctx.memory(|m| m.has_focus(egui::Id::unique("sc_canvas_value"))));
+}
+
+#[test]
 fn pinned_rest_height_clears_the_turn_arc_and_keeps_keyboard_focus() {
     use solidcraft_ui_kit::manipulations::Mark;
 
