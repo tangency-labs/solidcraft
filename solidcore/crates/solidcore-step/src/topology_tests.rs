@@ -7528,8 +7528,8 @@ fn swept_and_offset_surfaces_are_the_files_own() {
 }
 
 /// #33823: a cone whose semi-angle is a rounding error from zero is read as the cylinder it is
-/// within the file's tolerance — the same frame and radius, with STEP's normal — while a cone
-/// whose taper over the face exceeds the tolerance is kept as the cone it is written as.
+/// but for that rounding — the same frame and radius, with STEP's normal — while a cone
+/// whose taper over the face exceeds a rounding is kept as the cone it is written as.
 #[test]
 fn a_cone_rounding_error_from_a_cylinder_reads_as_the_cylinder_it_is() {
     // 3.49e-14 rad (the issue's face): over the 5 mm of height the radial taper is 1.7e-13 mm.
@@ -7541,17 +7541,24 @@ fn a_cone_rounding_error_from_a_cylinder_reads_as_the_cylinder_it_is() {
     // A taper of 0.3 rad over 1 mm is 0.31 mm — far over any tolerance: kept as the cone.
     let kept = same_surface("#10=CONICAL_SURFACE('',#4,5.,0.3);", (0.0, TAU), (0.0, 1.0));
     assert!(matches!(kept, BSurface::Cone { .. }), "{kept:?}");
-    // The tolerance boundary itself: a taper of half the file's tolerance over the face's
-    // 10 mm reads as the cylinder, twice it is kept as the cone.
+    // The boundary itself: a taper of half a rounding (1e-6 mm) over the face's 10 mm reads as
+    // the cylinder; twice it is kept as the cone, however coarse the file's tolerance (#42542).
     let ext =
         swept::Extent { points: vec![Vec3::new(5.0, 0.0, 0.0), Vec3::new(5.0, 0.0, 10.0)], seam: Vec::new(), walks: Vec::new(), curves: Vec::new() };
-    for (angle, want_cylinder) in [(0.5e-4, true), (2e-4, false)] {
+    for (angle, tol, want_cylinder) in [
+        (0.5e-7, DEFAULT_TOLERANCE, true),
+        (2e-7, DEFAULT_TOLERANCE, false),
+        (0.5e-7, 0.045, true),
+        (2e-7, 0.045, false),
+        // A finer tolerance than a rounding is still the limit.
+        (0.5e-7, 1e-7, false),
+    ] {
         let data = format!("#10=CONICAL_SURFACE('',#4,5.,{angle:?});");
         let exch = parse(&format!(
             "#1=CARTESIAN_POINT('',(0.,0.,0.));#2=DIRECTION('',(0.,0.,1.));#3=DIRECTION('',(1.,0.,0.));#4=AXIS2_PLACEMENT_3D('',#1,#2,#3);{data}\n"
         ));
         let s = crate::read::Reader::new(&exch, crate::read::Units::default()).surface(10).unwrap();
-        let (record, _) = swept::map_surface(&s, &ext, DEFAULT_TOLERANCE, true).unwrap();
+        let (record, _) = swept::map_surface(&s, &ext, tol, true).unwrap();
         let is_cylinder = matches!(record, BSurface::Cylinder { radius: 5.0, .. });
         assert_eq!(is_cylinder, want_cylinder, "{data}: {record:?}");
     }
@@ -7562,16 +7569,16 @@ fn a_cone_rounding_error_from_a_cylinder_reads_as_the_cylinder_it_is() {
 /// the face cannot see — so the composed geometry, not the basis, is what the cylinder test reads.
 #[test]
 fn an_offset_cone_is_its_cylinder_only_once_composed() {
-    // tan of the semi-angle, over boundary heights ±0.01: at 0.01 the basis taper is 0.0001,
-    // within the file's 0.001 tolerance, but offset by 100 the reference radius shifts by
+    // tan of the semi-angle, over boundary heights ±1e-5: at 0.01 the basis taper is 1e-7,
+    // within a rounding (1e-6), but offset by 100 the reference radius shifts by
     // 100 (sec a − 1) ≈ 0.005 more — the cylinder is the composed one, radius 1 + 100/cos a.
-    // At 0.15 the composed cone's own taper over the heights is 0.0015, over the tolerance:
+    // At 0.15 the composed cone's own taper over the heights is 1.5e-6, over a rounding:
     // kept as the composed cone, at its composed reference radius.
     for (tan, want_cylinder) in [(0.01_f64, true), (0.15, false)] {
         let angle = det::atan(tan);
-        let r_top = 1.0 + 0.01 * tan;
+        let r_top = 1.0 + 1e-5 * tan;
         let ext = swept::Extent {
-            points: vec![Vec3::new(r_top, 0.0, 0.01), Vec3::new(2.0 - r_top, 0.0, -0.01)],
+            points: vec![Vec3::new(r_top, 0.0, 1e-5), Vec3::new(2.0 - r_top, 0.0, -1e-5)],
             seam: Vec::new(),
             walks: Vec::new(),
             curves: Vec::new(),
@@ -7596,8 +7603,8 @@ fn an_offset_cone_is_its_cylinder_only_once_composed() {
 }
 
 /// #33823 review: the cone guards' deviation test reads each boundary curve's support, not only
-/// its nine samples. An oblique boundary circle rises 0.3/√2 above the origin — a deviation of
-/// 0.00212 over the taper, past the file's 0.001 — while the samples at heights ±0.01 alone read
+/// its nine samples. An oblique boundary circle rises 3e-4/√2 above the origin — a deviation of
+/// 2.12e-6 over the taper, past a rounding (1e-6) — while the samples at heights ±1e-5 alone read
 /// the cylinder: the cone is kept. The line through the same samples is exact at its ends, so
 /// it still reads as the cylinder.
 #[test]
@@ -7608,16 +7615,16 @@ fn a_cone_is_kept_when_its_boundary_curve_rises_past_its_samples() {
         "#1=CARTESIAN_POINT('',(0.,0.,0.));#2=DIRECTION('',(0.,0.,1.));#3=DIRECTION('',(1.,0.,0.));#4=AXIS2_PLACEMENT_3D('',#1,#2,#3);{data}\n"
     ));
     let s = crate::read::Reader::new(&exch, crate::read::Units::default()).surface(10).unwrap();
-    let points = vec![Vec3::new(5.0, 0.0, 0.01), Vec3::new(5.0, 0.0, -0.01)];
-    // The circle at 45° to the axis: its height rises 0.3·(1/√2) ≈ 0.212 over the origin, so
-    // its support's deviation is 0.00212, over the tolerance.
+    let points = vec![Vec3::new(5.0, 0.0, 1e-5), Vec3::new(5.0, 0.0, -1e-5)];
+    // The circle at 45° to the axis: its height rises 3e-4·(1/√2) ≈ 2.12e-4 over the origin, so
+    // its support's deviation is 2.12e-6, over a rounding.
     let half = det::sqrt(0.5);
-    let oblique = BCurve::Circle { frame: Frame { origin: [0.0, 0.0, 0.0], x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, half, half] }, radius: 0.3 };
+    let oblique = BCurve::Circle { frame: Frame { origin: [0.0, 0.0, 0.0], x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, half, half] }, radius: 3e-4 };
     let ext = swept::Extent { points: points.clone(), seam: Vec::new(), walks: Vec::new(), curves: vec![(oblique, [0.0, 1.0])] };
     let (record, _) = swept::map_surface(&s, &ext, DEFAULT_TOLERANCE, true).unwrap();
     assert!(matches!(record, BSurface::Cone { .. }), "{data}: {record:?}");
     // The line through the same two samples: exact at its ends, and the cone reads as the cylinder.
-    let line = BCurve::Line { start: [5.0, 0.0, 0.01], end: [5.0, 0.0, -0.01] };
+    let line = BCurve::Line { start: [5.0, 0.0, 1e-5], end: [5.0, 0.0, -1e-5] };
     let ext = swept::Extent { points, seam: Vec::new(), walks: Vec::new(), curves: vec![(line, [0.0, 1.0])] };
     let (record, _) = swept::map_surface(&s, &ext, DEFAULT_TOLERANCE, true).unwrap();
     assert!(matches!(record, BSurface::Cylinder { radius, .. } if radius == 5.0), "{data}: {record:?}");
