@@ -619,7 +619,7 @@ pub(super) fn panel(app: &mut SolveApp, ui: &mut egui::Ui) {
     if let Some(chosen) = chosen
         && let Err(error) = app.run("drawing.gdt.standard", json!({"standard": chosen}))
     {
-        app.set_status(error, true);
+        super::say_refused(app, "drawing.gdt.standard", &error);
     }
     match action {
         Some(Footer::Cancel) => {

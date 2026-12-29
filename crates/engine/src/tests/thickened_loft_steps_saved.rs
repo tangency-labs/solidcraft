@@ -257,9 +257,9 @@ fn the_rims_of_a_split_thickened_loft_take_a_chamfer_and_a_round() {
 /// wall's top from x = 20 to 22, and 0.69.0 refused the thicken and saved the block uncut (#38064).
 ///
 /// At height z the leaning wall is at x = 20 + z / 10 and its offset L = sqrt(1.01) further out, the
-/// upright one's 1. The section of the thickened walls is 20 L + (20 + z / 10) + L, on average
-/// 21 L + 21 over z = 5 to 15, so 210 L + 210 is cut out of 12250. The design opens as
-/// saved, the note says that the block came out differently, and Undo shows it cut.
+/// upright one's 1. The section of the thickened walls is 20 L + (20 + z / 10) + L, on average 21 L +
+/// 21 over z = 5 to 15, so 210 L + 210 is cut out of 12250. The design opens as saved, then shows it
+/// cut, the note naming the step that builds now, and Undo shows it as saved.
 #[test]
 fn a_thicken_of_walls_that_lean_differently_refused_by_0_69_0_builds_when_opened() {
     let block = |s: &Session| solidcraft_kernel::measure(&s.model.state().body("Block").unwrap().body).unwrap().volume;
@@ -268,9 +268,9 @@ fn a_thicken_of_walls_that_lean_differently_refused_by_0_69_0_builds_when_opened
     assert!(rel(block(&s), whole) < 1e-9, "shown as saved: {}", block(&s));
     assert!(s.model.results.iter().any(|r| r.error.is_some()), "0.69.0 refused the thicken");
     let said = s.settle_recheck(true).join(" ");
-    assert!(said.contains("Block came out differently"), "{said}");
+    crate::tests::rebuilt_then_undone(&mut s, &said, "Block");
     assert!(rel(block(&s), whole) < 1e-9, "kept as saved: {}", block(&s));
-    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "edit.redo", json!({}));
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
     assert!(rel(block(&s), cut) < 1e-9, "rebuilt: {} against {cut}", block(&s));
 }
@@ -383,4 +383,17 @@ fn a_half_cut_by_its_mirror_image_in_0_70_0_opens_without_its_slivers() {
     assert!(said.is_empty(), "{said}");
     let (volume, faces) = half(&mut s);
     assert!(rel(volume, saved) < 1e-7 && faces == 11, "rebuilt: {volume} with {faces} faces, against {saved}");
+}
+
+/// Two walls with sloping tops, stitched at a corner of 0.2 degrees and thickened by 0.72 half each way
+/// (#43257), the sheet's area by the thickness. 0.76.0 couldn't rebuild what 0.75.0 saved. Opened, it is
+/// rebuilt to the same body with nothing said.
+#[test]
+fn a_symmetric_thicken_at_a_gentle_corner_saved_by_0_75_0_rebuilds() {
+    let mut s = open("thicken-gentle-corner-symmetric-0.75.0.sc");
+    last_body(&mut s, "T", "volume_mm3", 1730.6882093049423, 9);
+    let said = s.settle_recheck(true);
+    assert!(said.is_empty() && !s.is_dirty(), "{said:?}");
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    last_body(&mut s, "T", "volume_mm3", 1730.6882093049423, 9);
 }

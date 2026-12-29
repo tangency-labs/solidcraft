@@ -631,6 +631,182 @@ fn a_round_that_runs_on_into_an_arc_rounds_it_too_where_that_builds() {
     assert!((v - want).abs() <= 1e-8 * want, "{v}, want {want}");
 }
 
+/// A plate 20 high whose front wall y = 0 turns `turn` degrees through a rounded corner of radius
+/// `c` onto a wall 15 long. That wall ends at x = const, of which only a strip `strip` high is left
+/// under the top: a 45 degree chamfer takes the rest from below. With it a point on each of the
+/// three top edges, front to back.
+#[allow(clippy::disallowed_methods)] // the test's own set-up, not ops computing geometry
+fn plate_with_an_undercut_end(c: f64, turn: f64, strip: f64) -> (Body, [[f64; 3]; 3]) {
+    use solidcore_ops::sweep::{extrude, Curve, DraftCorner};
+    let (sin, cos) = turn.to_radians().sin_cos();
+    let from = [40.0 + c * sin, c * (1.0 - cos)];
+    let to = [from[0] + 15.0 * cos, from[1] + 15.0 * sin];
+    let line = |a: [f64; 2], b: [f64; 2]| Curve::Line {
+        start: [a[0], a[1], 0.0],
+        end: [b[0], b[1], 0.0],
+    };
+    let profile = [
+        line([0.0, 0.0], [40.0, 0.0]),
+        Curve::Arc {
+            center: [40.0, c, 0.0],
+            axis: [0.0, 0.0, 1.0],
+            reference: [0.0, -1.0, 0.0],
+            radius: c,
+            start: 0.0,
+            end: turn.to_radians(),
+        },
+        line(from, to),
+        line(to, [to[0], 60.0]),
+        line([to[0], 60.0], [0.0, 60.0]),
+        line([0.0, 60.0], [0.0, 0.0]),
+    ];
+    let up = [0.0, 0.0, 1.0];
+    let plate = extrude(&profile, up, 20.0, 0.0, DraftCorner::default(), true).unwrap();
+    let under = [to[0], 0.5 * (to[1] + 60.0), 0.0];
+    let under = edges_at(&plate.to_smb(false).unwrap(), &[under]);
+    let depth = [20.0 - strip];
+    blend(&plate, Blend::Chamfer, &under, &depth, &[], Corners::Filled).unwrap();
+    let (sin, cos) = (0.5 * turn).to_radians().sin_cos();
+    let tops = [
+        [20.0, 0.0, 20.0],
+        [40.0 + c * sin, c * (1.0 - cos), 20.0],
+        [0.5 * (from[0] + to[0]), 0.5 * (from[1] + to[1]), 20.0],
+    ];
+    (plate, tops)
+}
+
+/// The volume a round of `r` takes off the three edges of [`plate_with_an_undercut_end`]. Its
+/// section is a square corner less a quarter disc, `area` = (1 - pi/4) r^2, whose first moment from
+/// the wall is `moment` = (5/3 - pi/2) r^3 / 2.
+/// - Along the front wall: 40 `area`.
+/// - Round the corner (Pappus): `turn` (c `area` - `moment`).
+/// - Along the last wall, cut slantwise by the end x = const: 15 `area` + tan(turn) `moment`.
+/// - Less what the undercut had taken from that: `h` under the top the section is
+///   d(h) = r - sqrt(r^2 - (r - h)^2) deep and the undercut reaches h - strip in from the end, so it
+///   is the integral over h from strip to r of (h - strip) d(h) / cos(turn). With u = r - h and
+///   m = r - strip that is (r m^2 / 2 - the integral over u from 0 to m of
+///   (m - u) sqrt(r^2 - u^2)) / cos(turn).
+#[allow(clippy::disallowed_methods)] // the test's expectation, not ops computing geometry
+fn taken_by_a_round(c: f64, turn: f64, strip: f64, r: f64) -> f64 {
+    use std::f64::consts::{FRAC_PI_2, FRAC_PI_4};
+    let turn = turn.to_radians();
+    let area = (1.0 - FRAC_PI_4) * r * r;
+    let moment = 0.5 * (5.0 / 3.0 - FRAC_PI_2) * r.powi(3);
+    let m = (r - strip).max(0.0);
+    let root = (r * r - m * m).sqrt();
+    let sections = 0.5 * (m * root + r * r * (m / r).asin());
+    let undercut = 0.5 * r * m * m - (m * sections - (r.powi(3) - root.powi(3)) / 3.0);
+    55.0 * area + turn * (c * area - moment) + turn.tan() * moment - undercut / turn.cos()
+}
+
+/// A round along a front wall, its rounded corner and the wall after it, which ends on a face lower
+/// than the round is large. That last wall's round overflows the low face and goes first; carried
+/// on straight past the corner it is to end on the front wall, and it misses that wall's edge where
+/// it takes the corner whole (r over c (1 - cos turn), 1.17157 for 4 and 45 degrees). One pass over
+/// the three builds. The sizes lie on both sides of the strip's height, of that limit and of the
+/// corner's own radius.
+#[test]
+fn a_round_past_a_low_end_goes_round_the_corner_before_it() {
+    session::set_thread_fixes(solidcraft_fixes::solidcraft_fix_names()).unwrap();
+    for (c, turn, strip, r) in [
+        (4.0, 45.0, 1.0, 0.9),
+        (4.0, 45.0, 1.0, 1.1),
+        (4.0, 45.0, 1.0, 1.171),
+        (4.0, 45.0, 1.0, 1.172),
+        (4.0, 45.0, 1.0, 2.0),
+        (4.0, 45.0, 1.0, 3.9),
+        (4.0, 20.0, 1.0, 2.0),
+        (8.0, 45.0, 0.3, 3.0),
+    ] {
+        let of = format!("corner {c}, turn {turn}, strip {strip}, r {r}");
+        let (plate, tops) = plate_with_an_undercut_end(c, turn, strip);
+        let edges = edges_at(&plate.to_smb(false).unwrap(), &tops);
+        let before = plate.volume(1e-10).unwrap();
+        let made = blend(&plate, Blend::Round, &edges, &[r], &[], Corners::Filled);
+        assert_eq!(made.expect(&of).dropped, vec![false; 3], "{of}");
+        assert!(plate.check(CheckLevel::All).unwrap().is_valid(), "{of}");
+        let taken = before - plate.volume(1e-10).unwrap();
+        let want = taken_by_a_round(c, turn, strip, r);
+        // chosen: 1e-5 of the round, far under what a missed corner or end leaves behind
+        assert!(
+            (taken - want).abs() <= 1e-5 * want,
+            "{of}: {taken}, want {want}"
+        );
+    }
+}
+
+/// A block 40 wide and 20 high whose end leans out over 45 degrees, its plane x - z = 41. A 10 mm
+/// bevel runs along the edge between that end and the front y = 0, and the edge between the bevel
+/// and the front is rounded by 4, so the top runs round an arc of an ellipse there.
+fn block_with_a_leaning_end() -> Body {
+    use solidcore_ops::sweep::{extrude, Curve, DraftCorner};
+    let block = solidcore_ops::make_box([0.0; 3], [80.0, 40.0, 20.0]).unwrap();
+    let corners = [
+        [36.0, -5.0],
+        [66.0, 25.0],
+        [90.0, 25.0],
+        [90.0, -5.0],
+        [36.0, -5.0],
+    ];
+    let profile: Vec<Curve> = corners
+        .windows(2)
+        .map(|w| Curve::Line {
+            start: [w[0][0], -5.0, w[0][1]],
+            end: [w[1][0], -5.0, w[1][1]],
+        })
+        .collect();
+    let along = [0.0, 1.0, 0.0];
+    let off = extrude(&profile, along, 50.0, 0.0, DraftCorner::default(), true).unwrap();
+    let block = solidcore_ops::boolean::boolean(block, off, solidcore_ops::BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    for (kind, at, size) in [
+        (Blend::Chamfer, [50.5, 0.0, 9.5], 10.0),
+        (Blend::Round, [36.858, 0.0, 10.0], 4.0),
+    ] {
+        let edge = edges_at(&block.to_smb(false).unwrap(), &[at]);
+        blend(&block, kind, &edge, &[size], &[], Corners::Filled).unwrap();
+    }
+    block
+}
+
+/// `block` ([`block_with_a_leaning_end`]) cut off at x = 60, which leaves an upright end 1 high
+/// under its top.
+fn cut_at_60(block: Body) -> Body {
+    let end = solidcore_ops::make_box([60.0, -5.0, -5.0], [90.0, 45.0, 25.0]).unwrap();
+    solidcore_ops::boolean::boolean(block, end, solidcore_ops::BooleanOp::Subtract)
+        .unwrap()
+        .unwrap()
+}
+
+/// The three top edges round the rounded corner of [`block_with_a_leaning_end`], cut off so that the
+/// last ends on a face 1 high. A round of 3 along the arc alone does not fit, as its two ends meet
+/// no round. In the chain it does, for its neighbours run on. The volume is that of the block rounded
+/// before it is cut off, where no round overflows.
+#[test]
+fn an_arc_too_tight_for_a_round_alone_is_rounded_with_its_chain() {
+    session::set_thread_fixes(solidcraft_fixes::solidcraft_fix_names()).unwrap();
+    let tops = [[10.0, 0.0, 20.0], [46.68, 0.304, 20.0], [54.0, 5.05, 20.0]];
+    let rounded = |body: &Body, r: f64| {
+        let edges = edges_at(&body.to_smb(false).unwrap(), &tops);
+        let made = blend(body, Blend::Round, &edges, &[r], &[], Corners::Filled);
+        assert_eq!(made.expect("r").dropped, vec![false; 3], "{r}");
+        assert!(body.check(CheckLevel::All).unwrap().is_valid(), "{r}");
+    };
+    for r in [1.0, 1.9, 2.5, 3.0, 3.5] {
+        let after = cut_at_60(block_with_a_leaning_end());
+        rounded(&after, r);
+        let before = block_with_a_leaning_end();
+        rounded(&before, r);
+        let (v, want) = (
+            after.volume(1e-10).unwrap(),
+            cut_at_60(before).volume(1e-10).unwrap(),
+        );
+        // chosen: the least of these rounds takes off 21 mm3 of 39,000
+        assert!((v - want).abs() <= 1e-7 * want, "r {r}: {v}, want {want}");
+    }
+}
+
 /// tangency-labs/solidcraft#38050: a 60 x 30 x 10 block with a slot cut through it along y, leaning
 /// `deg` degrees up from x (`sin`, `cos` its direction), `w` wide, the centres of its two round ends
 /// at `low` and `high` in the front plane. The slot cuts the top front edge in two.
