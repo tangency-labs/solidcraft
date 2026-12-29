@@ -4627,7 +4627,7 @@ fn move_plane_and_dial_keep_the_last_value_past_the_perspective_horizon() {
             if mode == ROTATE {
                 let e1 = Vec3::Z.any_perp();
                 let e2 = Vec3::Z.cross(e1);
-                let angle = distance * std::f64::consts::FRAC_PI_4;
+                let angle: f64 = distance * std::f64::consts::FRAC_PI_4;
                 let radius = gizmo::ring_radius(&proj, centre).unwrap();
                 proj.to_screen(centre + (e1 * angle.det_cos() + e2 * angle.det_sin()) * radius).unwrap()
             } else {

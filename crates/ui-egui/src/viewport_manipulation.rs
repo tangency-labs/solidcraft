@@ -46,9 +46,24 @@ struct Target {
 #[derive(Clone)]
 struct Span {
     map: SpanMap,
+    offset: egui::Vec2,
     stem: fn(Pos2, Pos2, Pos2) -> bool,
     reserved: Option<egui::Rect>,
     nearest: Arc<dyn Fn(f64) -> Option<f64> + Send + Sync>,
+}
+
+fn offset_span(mut mark: Mark, offset: egui::Vec2) -> Mark {
+    if let Mark::Span { pivot, end, .. } = &mut mark {
+        *pivot += offset;
+        *end += offset;
+    }
+    mark
+}
+
+fn span_leader(mark: &Mark, span: Option<&Span>) -> Option<[Pos2; 2]> {
+    let span = span.filter(|span| span.offset != egui::Vec2::ZERO)?;
+    let pivot = mark.pivot();
+    Some([pivot - span.offset, pivot])
 }
 
 fn project(proj: &Proj, op: &Operation, initial: &Candidate, zero: Option<[f64; 3]>, handle_style: HandleStyle) -> Option<Mark> {
@@ -236,10 +251,39 @@ impl Index {
         let shown = map.display(n).ok_or("invalid span")?;
         target.mark = project(&self.proj, op, &Candidate::Span(shown), None, self.handle_style);
         target.mark.as_ref().ok_or("projection unavailable")?;
-        target.span = Some(Span { map, stem, reserved, nearest: Arc::new(nearest) });
+        target.span = Some(Span { map, offset: egui::Vec2::ZERO, stem, reserved, nearest: Arc::new(nearest) });
         Ok(())
     }
 
+    /// Slide a projected span sideways so its stem and tip clear the support grip.
+    /// The ray for the displaced grip still resolves in the original model frame.
+    pub(crate) fn separate_span_from_surface(&mut self, key: &Key, support: &Key) {
+        let Some(target) = self.targets.iter().position(|target| target.key == *key) else { return };
+        let Some(surface) = self.targets.iter().find(|target| target.key == *support).and_then(|target| target.mark.as_ref()) else { return };
+        let Some(mark @ Mark::Span { axis, .. }) = self.targets[target].mark.as_ref() else { return };
+        let t = Tokens::get();
+        let stride = surface.grip_radius(PointerPrecision::Coarse) + mark.grip_radius(PointerPrecision::Fine) + t.space_4;
+        let sideways = axis.rot90() * stride;
+        let blockers: Vec<_> = self
+            .targets
+            .iter()
+            .filter(|target| target.key != *key)
+            .filter_map(|target| target.mark.as_ref())
+            .flat_map(|mark| mark.obstacle_bounds(PointerPrecision::Fine, None))
+            .collect();
+        for offset in [-sideways, sideways] {
+            let displaced = offset_span(mark.clone(), offset);
+            let fills = displaced.obstacle_bounds(PointerPrecision::Fine, None);
+            if fills.iter().all(|rect| self.proj.rect.contains_rect(*rect) && blockers.iter().all(|blocker| !blocker.intersects(*rect))) {
+                let target = &mut self.targets[target];
+                if let Some(span) = &mut target.span {
+                    span.offset = offset;
+                    target.mark = Some(displaced);
+                }
+                break;
+            }
+        }
+    }
     /// Zero angle follows the tool's evaluated neutral direction.
     pub(crate) fn turn_zero(&mut self, key: &Key, zero: [f64; 3]) -> Result<(), String> {
         let target = self.targets.iter_mut().find(|t| t.key == *key).ok_or("missing target")?;
@@ -260,9 +304,24 @@ impl Index {
         })
     }
 
+    fn span_leaders<'a>(&'a self, drag: Option<&'a Drag>) -> impl Iterator<Item = [Pos2; 2]> + 'a {
+        self.targets.iter().filter_map(move |target| {
+            let mark = if let Some(drag) = drag.filter(|drag| drag.key == target.key) {
+                &drag.mark
+            } else {
+                let mark = target.mark.as_ref()?;
+                self.proj.rect.contains(mark.grip()?).then_some(mark)?
+            };
+            span_leader(mark, target.span.as_ref())
+        })
+    }
+
     pub fn paint(&self, p: &Painter, focus: Option<&Key>, drag: Option<&Drag>) {
         let p = p.with_clip_rect(self.proj.rect);
         let drag = drag.filter(|d| d.belongs_to(self));
+        for ends in self.span_leaders(drag) {
+            self.handle_style.paint_span_leader(&p, ends);
+        }
         for (key, mark) in self.marks() {
             if drag.is_none_or(|d| d.key != *key) {
                 mark.paint(&p, drag.is_none() && focus == Some(key), None);
@@ -283,7 +342,8 @@ impl Index {
         let drag = drag.filter(|d| d.belongs_to(self));
         let idle = self.marks().filter(|(key, _)| drag.is_none_or(|d| d.key != **key)).flat_map(|(_, mark)| mark.obstacle_bounds(precision, None));
         let moving = drag.into_iter().flat_map(|d| d.mark.obstacle_bounds(precision, d.mark.grip()));
-        idle.chain(moving).map(|bounds| self.proj.rect.intersect(bounds)).filter(|bounds| bounds.is_positive()).collect()
+        let leaders = self.span_leaders(drag).map(|ends| self.handle_style.span_leader_bounds(ends));
+        idle.chain(moving).chain(leaders).map(|bounds| self.proj.rect.intersect(bounds)).filter(|bounds| bounds.is_positive()).collect()
     }
 
     /// Pass all close candidates back to Select Other in declaration order.
@@ -346,7 +406,7 @@ impl Index {
                 let axis = affine::directed_unit(*direction).ok_or("invalid span direction")?;
                 Sample::Point(affine::translated_point(operation.datum.origin_mm, vector::scaled(axis, span.map.display(*n).ok_or("invalid span")?)))
             }
-            _ => sample(&self.proj, press.point),
+            _ => sample(&self.proj, press.point - target.span.as_ref().map_or(egui::Vec2::ZERO, |span| span.offset)),
         };
         let resolver = match &target.surface {
             Some(scene) => DragResolver::Surface { scene: Arc::clone(scene), offset: start - press.point },
@@ -457,6 +517,8 @@ impl Drag {
             self.stop()?;
             return Err("capture lost".into());
         }
+        let span_offset = self.span.as_ref().map_or(egui::Vec2::ZERO, |span| span.offset);
+        let model_point = point - span_offset;
         let resolved = if let (DragResolver::Surface { scene, offset }, Motion::Surface(surface)) = (&self.resolver, &self.operation.motion) {
             let at = point + *offset;
             let attachment = hover.map(|app| self.surface_snap(index, app, at)).transpose()?.flatten();
@@ -466,10 +528,10 @@ impl Drag {
         } else if matches!(self.operation.motion, Motion::Turn { .. }) && point == self.mark.pivot() {
             // Rounding near the projected pivot can produce an arbitrary angle.
             Err(ResolveError::Unavailable)
-        } else if let Some(value) = hover.and_then(|app| self.woken(index, app, point)) {
+        } else if let Some(value) = hover.and_then(|app| self.woken(index, app, model_point)) {
             Ok(value)
         } else {
-            self.resolve_sample(sample(&self.proj, point), snap)
+            self.resolve_sample(sample(&self.proj, model_point), snap)
         };
         let (value, mark) = match resolved {
             Ok(value) => {
@@ -478,7 +540,10 @@ impl Drag {
                     _ => None,
                 };
                 let display = mapped.as_ref().unwrap_or(&value);
-                let Some(mark) = project(&self.proj, &self.operation, display, self.zero, self.handle_style).filter(|m| m.grip().is_some()) else {
+                let Some(mark) = project(&self.proj, &self.operation, display, self.zero, self.handle_style)
+                    .map(|mark| offset_span(mark, span_offset))
+                    .filter(|m| m.grip().is_some())
+                else {
                     self.stop()?;
                     return Err("projection unavailable".into());
                 };

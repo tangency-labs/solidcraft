@@ -144,12 +144,16 @@ impl State {
     pub(super) fn index(controls: &Controls, proj: &Proj, view: Id, style: HandleStyle) -> Option<Index> {
         let mut index = Index::with_handle_style(view, *proj, style);
         index.add(&controls.instance, &controls.canvas).ok()?;
-        index.surface(&controls.key(controls.position)?, Arc::clone(&controls.scene)).ok()?;
+        let support = controls.key(controls.position)?;
+        index.surface(&support, Arc::clone(&controls.scene)).ok()?;
         if let Some(turn) = &controls.turn {
             index.turn_zero(&controls.key(turn.operation)?, turn.zero).ok()?;
         }
         if let Some(span) = &controls.span {
-            let _ = index.span(&controls.key(span.operation)?, SpanMap::new(1.0, 0.0)?, |_, _, _| false, None, |_| None);
+            let key = controls.key(span.operation)?;
+            if index.span(&key, SpanMap::new(1.0, 0.0)?, |_, _, _| false, None, |_| None).is_ok() {
+                index.separate_span_from_surface(&key, &support);
+            }
         }
         index.marks().any(|(key, _)| key.operation.as_str() == controls.position).then_some(())?;
         Some(index)

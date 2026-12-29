@@ -96,6 +96,21 @@ impl HandleStyle {
         arrow.paint(p, &[pivot, grip], None, self.color(HandleInk::Neutral, state, &t));
     }
 
+    /// A dashed visual connection to the unchanged model anchor.
+    pub fn paint_span_leader(self, p: &Painter, ends: [Pos2; 2]) {
+        let t = Tokens::get();
+        let ink = self.span_leader_ink(&t);
+        round_guide(p, ends, ink, self.casing(&t), t.space_3 * self.scale(), t.space_3 * self.scale());
+    }
+
+    pub fn span_leader_bounds(self, ends: [Pos2; 2]) -> Rect {
+        let t = Tokens::get();
+        Rect::from_points(&ends).expand(self.span_leader_ink(&t).width * 0.5 + visible_width(self.casing(&t)))
+    }
+
+    fn span_leader_ink(self, t: &Tokens) -> Stroke {
+        Stroke::new(t.space_10 * 0.13 * self.scale(), self.color(HandleInk::Neutral, HandleState::Idle, t))
+    }
     fn bounded(value: f32, min: f32, max: f32, fallback: f32) -> f32 {
         if value.is_finite() { value.clamp(min, max) } else { fallback }
     }

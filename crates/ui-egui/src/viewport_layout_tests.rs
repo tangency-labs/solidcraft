@@ -2148,6 +2148,7 @@ fn viewport_manipulation_surface_miss_releases_only_a_published_free_sample() {
     let faces = query.faces_at(Vec3::ZERO, query.tolerance());
     let [(_, face)] = faces.as_slice() else { panic!("expected one top face") };
     let face = *face;
+    drop(query);
     let scene = Scene { revision, faces: vec![Some(Face { support, body, index: face })], attachment: None, heading: None, span_mm: None };
     let mut cam = Camera { distance: 80., fov: 0., ..Camera::default() };
     cam.set_view(StandardView::Top);
