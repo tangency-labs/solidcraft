@@ -768,6 +768,17 @@ fn is_analytic_loop(sketch: &solidcraft_sketch::Sketch, curves: &[String]) -> bo
     !curves.is_empty() && curves.iter().all(|id| is_analytic(sketch, id))
 }
 
+/// [`is_analytic_loop`] of the curves of the loop that the sketch still has: a deleted one has no
+/// pieces left to count, and its kind can't be told any more. At least one must be left.
+fn is_analytic_but_for_deleted(sketch: &solidcraft_sketch::Sketch, curves: &[String]) -> bool {
+    let mut left = false;
+    curves.iter().all(|id| {
+        let analytic = is_analytic(sketch, id);
+        left |= analytic;
+        analytic || !sketch.curves.iter().any(|curve| curve.id == *id)
+    }) && left
+}
+
 /// Whether curve `id` is an output of one of the sketch's free-form offsets.
 fn is_freeform_offset_output(sketch: &solidcraft_sketch::Sketch, id: &str) -> bool {
     sketch.is_freeform_offset_output(id)
@@ -798,7 +809,8 @@ fn quoted(ids: &[String]) -> String {
 ///
 /// Analytic loops (lines, arcs and circles only) may list a curve more than once, as the pieces a
 /// circle was cut into when the loop was saved; the repeats are one curve here, since a sketch
-/// edit changes how many pieces a curve has but not the region it bounds. The outputs of an
+/// edit changes how many pieces a curve has but not the region it bounds. A deleted curve doesn't
+/// change that ([`is_analytic_but_for_deleted`]). The outputs of an
 /// analytic offset (`sketch.offsets`) in a loop of lines, arcs and circles take step 1 only: their
 /// loop closes on its own or the pick is lost, a partial match by identifiers never stands for it.
 /// Loops with free-form offset outputs, loops with a free curve (a spline, an ellipse, a conic)
@@ -810,7 +822,7 @@ fn quoted(ids: &[String]) -> String {
 /// an analytic one does.
 fn fallback_loop(ss: &SolvedSketch, curves: &[String], out: &StaysOut) -> Option<(Vec<usize>, String)> {
     let sketch = &ss.sketch;
-    let analytic_loop = is_analytic_loop(sketch, curves);
+    let analytic_loop = is_analytic_but_for_deleted(sketch, curves);
     let deduped: Vec<String> = if analytic_loop {
         let mut seen = BTreeSet::new();
         curves.iter().filter(|id| seen.insert(id.as_str())).cloned().collect()
@@ -1096,8 +1108,11 @@ fn selection_indices_in(
                     // Repeated saved IDs of free curves identify exact graph spans. Their
                     // multiplicity must not silently turn into a whole-source certificate on
                     // resize. Lines, arcs and circles are exempt: how many pieces such a curve is
-                    // cut into changes with every line drawn across it (#9368).
-                    if repeated && !is_analytic_loop(&ss.sketch, curves) && !ss.profiles.iter().any(|profile| same_ids(curves, &profile.outer_curves))
+                    // cut into changes with every line drawn across it (#9368). So is a loop of them
+                    // that lost a curve: the others find it as if each was listed once (#8734).
+                    if repeated
+                        && !is_analytic_but_for_deleted(&ss.sketch, curves)
+                        && !ss.profiles.iter().any(|profile| same_ids(curves, &profile.outer_curves))
                     {
                         // A spline cut into more or fewer pieces along the region: the same region.
                         // Only while a feature is evaluated: a command's pick stays exact.
@@ -2915,6 +2930,39 @@ mod tests {
             beside: Vec::new(),
         };
         assert!(crate::select_profiles(&whole, &few).is_err());
+    }
+
+    /// #8734: a line that other outlines touch is listed once for each of its pieces. Deleting
+    /// another curve of the loop, and drawing a new one, must not lose the pick for that.
+    #[test]
+    fn a_loop_with_a_line_in_pieces_is_found_again_after_one_of_its_curves_is_drawn_again() {
+        let pick = |curves: &[&str]| ProfileSel::Curves {
+            loops: vec![curves.iter().map(|id| id.to_string()).collect()],
+            sides: Vec::new(),
+            holes: Vec::new(),
+            beside: Vec::new(),
+        };
+        // A box below the square stands on the middle of its side `a`: three pieces.
+        let ss = solved_square(&[("e", [3., 0., 3., -4.]), ("f", [3., -4., 6., -4.]), ("g", [6., -4., 6., 0.])]);
+        let square = ss.profiles.iter().position(|profile| profile.outer_curves.iter().any(|id| id == "c")).unwrap();
+        assert_eq!(ss.profiles[square].outer_curves.iter().filter(|id| *id == "a").count(), 3, "{:?}", ss.profiles[square].outer_curves);
+        // `old` was deleted and `b` drawn in its place; each piece of `a` is listed, or `a` once.
+        for curves in [&["a", "old", "c", "d", "a", "a"][..], &["a", "old", "c", "d"], &["a", "old", "old", "c", "d", "a", "a"]] {
+            let pick = pick(curves);
+            assert!(profile_selection_indices(&ss, &pick).is_err(), "a command's pick stays exact: {curves:?}");
+            let (indices, notes) = profile_selection_indices_lenient(&ss, &pick).unwrap();
+            assert_eq!(indices, vec![square], "{curves:?}");
+            assert_eq!(
+                notes,
+                [
+                    "no profile of S is bounded by exactly `a`, `old`, `c`, `d` any more (`old` no longer on it, `b` new); using the profile that shares 3 of its 4 curves"
+                ],
+                "{curves:?}"
+            );
+        }
+        // Fewer than half of its curves left: still lost.
+        let lost = pick(&["a", "a", "a", "x", "y"]);
+        assert!(profile_selection_indices_lenient(&ss, &lost).is_err());
     }
 
     #[test]

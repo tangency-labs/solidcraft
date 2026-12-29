@@ -86,6 +86,23 @@ fn an_extrude_survives_a_side_deleted_and_drawn_again() {
     }
 }
 
+/// #8734: the same with another outline standing on the bottom side, which the pick lists once for
+/// each of the three pieces the box parts it into. The pick was lost for that.
+#[test]
+fn an_extrude_beside_another_outline_survives_a_side_deleted_and_drawn_again() {
+    let mut s = crate::session();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S1"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 20]}));
+    run(&mut s, "sketch.line", json!({"points": [[10, 0], [10, -5], [20, -5], [20, 0]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": "10 mm", "profiles": [{"point": [10, 10]}], "name": "E1"}));
+    assert_eq!(result(&s, "E1"), (None, None));
+    assert!((volume(&s) - 8000.0).abs() < 1e-6, "{}", volume(&s));
+    edit(&mut s, &[("sketch.delete", json!({"entities": ["l2"]})), ("sketch.line", json!({"points": [[40, 0], [40, 20]]}))]);
+    assert_survives(&s, "E1", 8000.0, "`l2` no longer on it");
+    assert!(result(&s, "E1").1.unwrap().contains("shares 3 of its 4 curves"));
+}
+
 /// A notch trimmed out of the top side adds curves to the outline: the profile still has all four
 /// sides and takes the notch with it.
 #[test]
