@@ -10,7 +10,8 @@ use cad_values::{Plane, Vec2, Vec3};
 use solidcraft_color::{AnalysisColors, KernelKindColors};
 use solidcraft_geom::Aabb3;
 use solidcraft_sketch::{CurveKind, Sketch};
-use solidcraft_viewport::{AnalysisMode, Camera, Rgb, Scene, SceneAnalysis, SceneLine, SceneMesh};
+use solidcraft_viewport::surface::{OpaqueSurface, is_brushed};
+use solidcraft_viewport::{AnalysisMode, Camera, Rgb, Scene, SceneAnalysis, SceneLine, SceneMesh, Turn};
 
 /// The grid's spacing and reach for a view, shared with the other apps that draw a grid.
 pub use solidcraft_viewport::grid::{GridLadder, grid_ext, grid_step};
@@ -1461,12 +1462,78 @@ pub fn scene_with_motion_slots(
     Ok((scene, tracked))
 }
 
+/// The axis face `face` of `body` was turned about, for the grooves of brushed metal: its
+/// cylinder's, cone's or torus's, or for a flat face bounded only by circles about one centre (a
+/// lug's end, a boss's top) the normal through that centre, or for a sphere its centre and world Z
+/// (rings of latitude, one groove direction all over). `None` for other faces.
+pub fn face_turn(body: &solidcraft_kernel::Body, face: usize) -> Option<Turn> {
+    use solidcraft_kernel::{FaceSurface, edge_circle, face_edge_indices, face_surface};
+    let (at, along) = match face_surface(body, face)? {
+        FaceSurface::Cylinder { origin, axis, .. } => (origin, axis),
+        FaceSurface::Cone { apex, axis, .. } => (apex, axis),
+        FaceSurface::Torus { center, axis, .. } => (center, axis),
+        FaceSurface::Plane { normal, .. } => {
+            let tol = (body.size() * 1e-6).max(1e-6);
+            let mut centre = None;
+            for edge in face_edge_indices(body, face) {
+                let circle = edge_circle(body, edge)?;
+                if !cad_geom::affine::directions_parallel((*circle.axis).into(), (*normal).into(), cad_geom::affine::PARALLEL_ANGLE) {
+                    return None;
+                }
+                match centre {
+                    None => centre = Some(circle.center),
+                    Some(c) if circle.center.dist(c) <= tol => {}
+                    Some(_) => return None,
+                }
+            }
+            (centre?, normal)
+        }
+        FaceSurface::Sphere { center, .. } => return Some(Turn { at: center, along: Vec3::Z, sphere: true }),
+    };
+    Some(Turn { at, along: *along, sphere: false })
+}
+
+/// The turn axes of a body's brushed faces, for a body with finish `finish` and faces with looks
+/// of their own `face_colors`.
+fn brushed_turns(
+    body: &solidcraft_kernel::Body,
+    finish: Option<&OpaqueSurface>,
+    face_colors: &[(u32, Rgb, Option<OpaqueSurface>)],
+) -> Vec<(u32, Turn)> {
+    let brushed = |s: Option<&OpaqueSurface>| s.is_some_and(|s| is_brushed(s.metallic(), s.roughness()));
+    let own: std::collections::HashMap<u32, bool> = face_colors.iter().map(|(f, _, s)| (*f, brushed(s.as_ref()))).collect();
+    let rest = brushed(finish);
+    if !rest && !own.values().any(|b| *b) {
+        return Vec::new();
+    }
+    (0..body.face_count())
+        .filter_map(|f| {
+            let at = u32::try_from(f).ok()?;
+            own.get(&at).copied().unwrap_or(rest).then(|| face_turn(body, f)).flatten().map(|t| (at, t))
+        })
+        .collect()
+}
+
 /// The design's shown bodies in the order they become meshes in a model render.
 pub(crate) fn visible_body_meshes<'a>(
     s: &'a Session,
     state: &'a solidcraft_doc::ModelState,
 ) -> impl Iterator<Item = (usize, &'a solidcraft_doc::ModelBody)> {
     state.bodies.iter().enumerate().filter(|(_, b)| s.body_visible(&b.name) && s.display_opacity(&b.name) > 0.0)
+}
+
+/// Keep the backend's reason and identify the occurrence the viewer could not draw.
+pub fn tessellation_error(body: &solidcraft_doc::ModelBody, error: &solidcraft_kernel::KernelError) -> String {
+    format!("{} {error}", tessellation_hint(body)).replace(char::is_control, " ")
+}
+
+pub(crate) fn tessellation_hint(body: &solidcraft_doc::ModelBody) -> String {
+    format!("{} — Tessellation failed for this body.", body.name).replace(char::is_control, " ")
+}
+
+/// Pictures must account for every visible body before the renderer can write anything.
+pub(crate) fn picture_mesh(body: &solidcraft_doc::ModelBody) -> Result<Arc<solidcraft_geom::Mesh>> {
+    body.try_mesh().map_err(|e| EngineError::Other(tessellation_error(body, &e)))
 }
 
 fn build_scene(
@@ -1624,7 +1691,7 @@ fn build_scene(
         // How much of its opacity the body is shown with.
         let shown = s.display_opacity(&body.name) as f32;
         let selected = selected_occurrences.contains(&body.name) || s.selection.iter().any(|x| matches!(x, Sel::Body { name } if *name == body.name));
-        let mesh = body.mesh();
+        let mesh = picture_mesh(body)?;
         // The body's appearance (or imported colour) and faces with looks of their own, as in
         // the viewport.
         let to8 = |x: f32| (x.clamp(0.0, 1.0) * 255.0).round() as u8;
@@ -1685,11 +1752,13 @@ fn build_scene(
             Some(m) => (Arc::clone(&m.mesh), Some(m.values.clone())),
             None => (Arc::clone(&mesh), None),
         };
+        let turns = brushed_turns(&body.body, finish.as_ref(), &face_colors);
         sc.meshes.push(SceneMesh {
             mesh: drawn_mesh,
             color,
             face_colors,
             finish,
+            turns,
             opacity,
             shown,
             closed: body.is_closed(),
@@ -2455,6 +2524,27 @@ mod tests {
         assert!(sc.meshes.iter().any(|m| Arc::ptr_eq(&m.mesh, &body)));
     }
 
+    #[test]
+    fn snapshot_and_product_scenes_only_require_visible_meshes() {
+        let mut s = Session::default();
+        let cam = Camera::default();
+        let empty = |s: &Session| {
+            assert!(scene(s, &cam).unwrap().meshes.is_empty());
+            assert!(crate::product_scene::extract(s).unwrap().meshes.is_empty());
+        };
+        empty(&s);
+        s.execute("solid.box", &json!({"length": 4, "width": 3, "height": 2, "body_name": "Plate"})).unwrap();
+        let body = s.model.state().bodies[0].clone();
+        s.execute("browser.visibility", &json!({"items": ["Plate"], "visible": false})).unwrap();
+        empty(&s);
+        assert!(!body.reference_ready());
+        s.execute("browser.visibility", &json!({"items": ["Plate"], "visible": true})).unwrap();
+        let mesh = scene(&s, &cam).unwrap().meshes[0].mesh.clone();
+        assert_eq!(mesh.triangles.len(), 12);
+        assert!(Arc::ptr_eq(&mesh, &body.cached_mesh().unwrap()));
+        assert!(Arc::ptr_eq(&mesh, &crate::product_scene::extract(&s).unwrap().meshes[0].mesh));
+    }
+
     /// A render can leave out the ground grid and the origin's axes (a box straddling Z 0 is cut
     /// through by the grid), each on its own; the body's own lines stay.
     #[test]
@@ -2639,6 +2729,30 @@ mod tests {
         let values = m.values.as_ref().expect("thickness values");
         assert_eq!(values.len(), m.mesh.positions.len());
         assert!(values.iter().all(|v| [-20.0, -30.0, -40.0].iter().any(|t| (v - t).abs() < 1e-4)), "{values:?}");
+    }
+
+    /// A picture's brushed faces carry the axis their grooves run around, as the window's do
+    /// (#29067); a face with a polished look of its own, and a body without a finish, have none.
+    #[test]
+    fn a_pictures_brushed_faces_have_turn_axes() {
+        let mut s = Session::default();
+        s.execute("solid.sphere", &json!({"center": [1, 2, 3], "diameter": 40, "body_name": "Ball", "operation": "new"})).unwrap();
+        s.execute("solid.cone", &json!({"base": [60, 0, -20], "axis": [0, 0, 1], "diameter": 30, "top_diameter": 0, "height": 40, "body_name": "Cone", "operation": "new"})).unwrap();
+        s.execute("solid.box", &json!({"length": 5, "width": 5, "height": 5, "corner": [100, 0, 0], "body_name": "Box", "operation": "new"}))
+            .unwrap();
+        let turns = |s: &Session| {
+            let cam = home_camera(s).unwrap();
+            scene(s, &cam).unwrap().meshes.iter().map(|m| m.turns.clone()).collect::<Vec<_>>()
+        };
+        assert!(turns(&s).iter().all(Vec::is_empty), "no finish, no grooves");
+        s.execute("appearance.assign", &json!({"bodies": ["Ball", "Cone", "Box"], "appearance": "Steel - Satin PBR"})).unwrap();
+        let [ball, cone, cube] = turns(&s).try_into().unwrap();
+        assert_eq!(ball, [(0, Turn { at: Vec3::new(1.0, 2.0, 3.0), along: Vec3::Z, sphere: true })]);
+        assert_eq!(cone.len(), 2, "the cone's side and its base: {cone:?}");
+        for (_, t) in &cone {
+            assert!(!t.sphere && (t.at.x - 60.0).abs() < 1e-9 && t.at.y.abs() < 1e-9 && t.along.z.abs() > 1.0 - 1e-9, "{t:?}");
+        }
+        assert!(cube.is_empty(), "a box has no turned face: {cube:?}");
     }
 
     /// The CPU rasterizer (the last tier of headless pictures, `SOLIDCRAFT_GPU=cpu` or no adapter
