@@ -8074,4 +8074,8 @@ fn the_quarter_turn_button_adds_90_degrees_to_the_angle() {
     assert_eq!(quarter_turn("tilt"), "tilt + 90 deg");
     assert_eq!(quarter_turn("tilt + 90 deg"), "tilt + 180 deg");
     assert_eq!(quarter_turn("tilt + 270 deg"), "tilt");
+    assert_eq!(quarter_turn("inf"), "inf + 90 deg");
+    assert_eq!(quarter_turn("269.99999 deg"), "359.99999 deg");
+    assert_eq!(quarter_turn("tilt + 0.00001 deg"), "tilt + 0.00001 deg + 90 deg");
+    assert_eq!(quarter_turn("2 * + 90 deg"), "2 * + 90 deg + 90 deg");
 }

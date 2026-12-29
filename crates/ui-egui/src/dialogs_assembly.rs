@@ -6246,21 +6246,28 @@ fn placement_joint_index(doc: &solidcraft_engine::doc::Document) -> JointIndex {
     index
 }
 
-/// The joint's angle a quarter turn further on. A plain angle stays one, under a full turn; an
-/// expression keeps its text and gains the turn at its end (#44003).
+/// The joint's angle a quarter turn further on. A plain angle stays one, under a full turn, with
+/// its digits; an expression keeps its text and gains the turn at its end (#44003).
 fn quarter_turn(angle: &str) -> String {
-    let degrees = |t: &str| t.trim().trim_end_matches("deg").trim_end_matches('°').trim().parse::<f64>().ok();
     let angle = angle.trim();
     if angle.is_empty() {
         return "90 deg".into();
     }
-    if let Some(a) = degrees(angle) {
-        return num((a + 90.0) % 360.0, "deg");
+    let plain = angle.trim_end_matches("deg").trim_end_matches('°').trim();
+    // `inf` and `nan` can name parameters, so they are expressions here.
+    if let Some(a) = plain.parse::<f64>().ok().filter(|a| a.is_finite()) {
+        return format!("{} deg", ((a + 90.0) % 360.0 * 1e9).round() / 1e9);
     }
-    match angle.rsplit_once(" + ").and_then(|(head, tail)| Some((head, degrees(tail)?))) {
-        Some((head, a)) if (a + 90.0) % 360.0 == 0.0 => head.to_string(),
-        Some((head, a)) => format!("{head} + {}", num((a + 90.0) % 360.0, "deg")),
-        None => format!("{angle} + 90 deg"),
+    // Only a turn this button added is counted up: after an operator the `+` is a sign.
+    let added = |suffix: &str| angle.strip_suffix(suffix).filter(|head| !head.trim_end().ends_with(['+', '-', '*', '/', '^', '(', ',']));
+    if let Some(head) = added(" + 90 deg") {
+        format!("{head} + 180 deg")
+    } else if let Some(head) = added(" + 180 deg") {
+        format!("{head} + 270 deg")
+    } else if let Some(head) = added(" + 270 deg") {
+        head.to_string()
+    } else {
+        format!("{angle} + 90 deg")
     }
 }
 
