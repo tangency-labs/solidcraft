@@ -36,7 +36,7 @@ struct Work<C> {
 impl<C: FnMut() -> bool> Work<C> {
     fn step(&mut self) -> Result<()> {
         self.done = self.done.saturating_add(1);
-        if self.done.is_multiple_of(STRIDE) && (self.cancel)() {
+        if self.done % STRIDE == 0 && (self.cancel)() {
             return Err(SolidError::cancelled(OPERATION));
         }
         if self.done > MOST_WORK {
@@ -135,16 +135,15 @@ pub fn split(
             let source = triangles.get(index).ok_or_else(|| invalid(MISSING))?;
             let mut corners = [0; 3];
             for (corner, from) in corners.iter_mut().zip(source) {
-                *corner = match own.get(from) {
-                    Some(known) => *known,
-                    None => {
-                        let next = u32::try_from(made.positions.len())
-                            .map_err(|_| invalid("too many vertices"))?;
-                        let at = positions.get(*from as usize);
-                        made.positions.push(*at.ok_or_else(|| invalid(MISSING))?);
-                        own.insert(*from, next);
-                        next
-                    }
+                *corner = if let Some(known) = own.get(from) {
+                    *known
+                } else {
+                    let next = u32::try_from(made.positions.len())
+                        .map_err(|_| invalid("too many vertices"))?;
+                    let at = positions.get(*from as usize);
+                    made.positions.push(*at.ok_or_else(|| invalid(MISSING))?);
+                    own.insert(*from, next);
+                    next
                 };
             }
             if !marked.is_empty() {
@@ -238,7 +237,9 @@ pub fn separate_pieces(
                 .get(*index)
                 .and_then(corners)
                 .ok_or_else(|| invalid(MISSING))?;
-            t.iter().for_each(|p| bounds.grow(*p));
+            for p in t {
+                bounds.grow(p);
+            }
             volume.get_or_insert_with(|| Volume::certified(t[0])).add(t);
         }
         if *closed && volume.and_then(|v| v.sign()) == Some(Ordering::Less) {

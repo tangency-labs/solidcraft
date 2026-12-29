@@ -181,7 +181,7 @@ pub const MAX_MESH_PIECES: usize = 1000;
 pub fn split_mesh(body: &Body) -> Result<Vec<Body>> {
     let (positions, triangles) = body.triangle_mesh().ok_or_else(|| KernelError::Invalid("select a mesh body".into()))?;
     let normals = body.triangle_corner_normals().unwrap_or_default();
-    let points: Vec<solidcore::Vec3> = positions.iter().map(|p| solidcore::Vec3::new(p.x, p.y, p.z)).collect();
+    let points: Vec<[f64; 3]> = positions.iter().map(|p| [p.x, p.y, p.z]).collect();
     let run = || solidcore_ops::split_mesh(&points, triangles, body.fan_diagonals().unwrap_or_default());
     let pieces = match solidcraft_smlib::stop::token() {
         Some(token) => solidcore_ops::cancel::within(&token, run),
@@ -200,7 +200,7 @@ pub fn split_mesh(body: &Body) -> Result<Vec<Body>> {
     }
     pieces
         .into_iter()
-        .map(|solidcore::mesh_pieces::MeshPiece { positions, triangles, source_triangles, marked }| {
+        .map(|solidcore_ops::MeshPiece { positions, triangles, source_triangles, marked }| {
             let corner_normals = source_triangles.iter().filter_map(|index| normals.get(*index).copied()).collect();
             let positions = positions.iter().map(|p| Vec3::new(p.x, p.y, p.z)).collect();
             Ok(finish_mesh(TriMesh { positions, triangles, corner_normals, fan_diagonals: marked, closed: false })?.with_color(body.color()))

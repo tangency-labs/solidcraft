@@ -362,6 +362,7 @@ pub use offset::shell;
 pub use offset::thicken;
 pub use offset::thicken_closed;
 pub use order::Order;
+pub use solidcore::mesh_pieces::MeshPiece;
 pub use solidcore::mesh_reduce::ReducedMesh;
 pub use step_assembly::placed_bodies;
 pub use step_assembly::PlacedBody;
@@ -387,11 +388,16 @@ pub fn reduce_mesh(
 /// The separate pieces of a mesh, each over its own vertices, under the current cooperative
 /// cancellation context ([`solidcore::mesh_pieces::split`]).
 pub fn split_mesh(
-    positions: &[solidcore::Vec3],
+    positions: &[[f64; 3]],
     triangles: &[[u32; 3]],
     marked: &[[u32; 2]],
-) -> Result<Vec<solidcore::mesh_pieces::MeshPiece>> {
-    solidcore::mesh_pieces::split(positions, triangles, marked, cancel::is_cancelled)
+) -> Result<Vec<MeshPiece>> {
+    let positions: Vec<_> = positions
+        .iter()
+        .copied()
+        .map(solidcore::Vec3::from)
+        .collect();
+    solidcore::mesh_pieces::split(&positions, triangles, marked, cancel::is_cancelled)
         .map_err(error::status)
 }
 
