@@ -27596,7 +27596,7 @@ mod tests {
         s.execute("solid.cylinder", &json!({"diameter": 20, "height": 12, "base": [0, 0, 0], "body_name": "Fitting"})).unwrap();
         s.execute("solid.cylinder", &json!({"diameter": 14, "height": 14, "base": [0, 0, -1], "operation": "cut", "targets": ["Fitting"]})).unwrap();
         s.execute("solid.thread", &json!({"face": [10, 0, 6], "designation": "M20", "length": 8, "from": [10, 0, 0], "modeled": true})).unwrap();
-        s.execute("solid.fillet", &json!({"edges": [[10, 0, 12]], "radius": 1.5, "type": "g2"})).unwrap();
+        s.execute("solid.fillet", &json!({"edges": [[10, 0, 12]], "radius": 1.5, "type": "g2", "profile": "equal_area"})).unwrap();
         let mut app = SolveApp::new(s, crate::Services::default());
         let st = app.session.world_state().unwrap();
         let body = st.bodies.first().unwrap();

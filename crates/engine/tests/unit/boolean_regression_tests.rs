@@ -8630,7 +8630,7 @@ fn a_block_over_the_rounds_of_a_slab_s_top_edges_joins() {
             let mut s = crate::session();
             for (command, params) in [
                 ("solid.box", json!({"corner": [0, 0, 0], "length": l, "width": w, "height": h, "body_name": "A"})),
-                ("solid.fillet", json!({"edges": [[l / 2.0, w, h]], "radius": radii[0], "type": "curvature", "body": "A"})),
+                ("solid.fillet", json!({"edges": [[l / 2.0, w, h]], "radius": radii[0], "type": "curvature", "profile": "equal_area", "body": "A"})),
                 ("solid.fillet", json!({"edges": [[0, w * 0.4, h]], "radius": radii[1], "body": "A"})),
                 ("solid.box", json!({"corner": [x, -h, h - depth], "length": l / 2.0 - x, "width": y + h, "height": high, "body_name": "B"})),
             ] {

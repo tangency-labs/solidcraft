@@ -2836,6 +2836,88 @@ fn slot_caps_to_their_outer_edges_dimension_the_overall_length() {
     // The right cap's outer edge (x = 25) to the left cap's inner edge (x = −15): 40.
     let d = run(&mut s, "sketch.dimension", json!({"entities": [right, left], "far": [right], "driven": true}));
     assert!((d["measured"].as_f64().unwrap() - 40.0).abs() < 1e-6, "{d}");
+
+    // Lead-ins beside the caps (`continuity` g2) change neither: 0.950366 of the half width is left
+    // for the caps' radius.
+    let mut s = new_sketch();
+    let sl = run(&mut s, "sketch.slot.center_point", json!({"center": [0, 0], "end": [20, 0], "width": 10, "continuity": "g2"}));
+    let curves = ids(&sl["curves"]);
+    let (right, left) = (curves[1].clone(), curves[3].clone());
+    for (far, measured) in [(json!([]), 40.0), (json!([right, left]), 49.50366)] {
+        let d = run(&mut s, "sketch.dimension", json!({"entities": [right, left], "far": far, "driven": true}));
+        assert!((d["measured"].as_f64().unwrap() - measured).abs() < 1e-4, "{d}");
+    }
+}
+
+/// A slot's round end dragged by its arc or by a lead-in beside it takes the cursor's distance from
+/// its centre, and the slot stays one: each lead-in still runs from a side into its arc.
+#[test]
+fn a_slot_with_lead_ins_is_dragged_as_one() {
+    for grab in ["arc", "lead"] {
+        let mut s = new_sketch();
+        let sl = run(&mut s, "sketch.slot.center_to_center", json!({"p0": [0, 0], "p1": [40, 0], "width": 10, "continuity": "g2"}));
+        let curves = ids(&sl["curves"]);
+        // The arc's outer end, and the lead-in's end on it, at 45 degrees.
+        let (entity, from) = if grab == "arc" { (&curves[1], [44.75183, 0.0]) } else { (&curves[4], [43.36005, -3.36005]) };
+        let to = [40.0 + 1.5 * (from[0] - 40.0), 1.5 * from[1]];
+        run(&mut s, "sketch.drag", json!({"entity": entity, "from": from, "to": to}));
+        let mut sk = sketch(&s);
+        let report = solidcraft_sketch::solve(&mut sk);
+        assert!(report.ok(), "{grab}: {report:?}");
+        let arc = |k: usize| sk.radius(sk.curve_index(&curves[k]).unwrap()).unwrap();
+        assert!((arc(1) - 1.5 * 4.75183).abs() < 1e-3 && (arc(1) - arc(3)).abs() < 1e-6, "{grab}: {} and {}", arc(1), arc(3));
+        for lead in &curves[4..] {
+            assert!(sk.curves[sk.curve_index(lead).unwrap()].kind.circle_lead_in().is_some(), "{grab}");
+        }
+    }
+}
+
+/// A slot only just long enough for its lead-ins, or a rounded corner whose lead-ins nearly meet the
+/// far ends of its lines, stops growing where a drag would run its lines back over the lead-ins: it
+/// stays one outline.
+#[test]
+fn a_drag_stops_where_the_lead_ins_have_no_room() {
+    let along = |sk: &solidcraft_sketch::Sketch, line: &str| {
+        let (a, b) = sk.curves[sk.curve_index(line).unwrap()].kind.ends().unwrap();
+        sk.points[b].pos - sk.points[a].pos
+    };
+    for (grab, to) in [("side", [75.0, -15.0]), ("arc", [100.0, -30.0]), ("lead", [100.0, -10.0])] {
+        let mut s = new_sketch();
+        let slot = json!({"p0": [70, -30], "p1": [80, -30], "width": 20, "continuity": "g2", "lead_in": 0.46});
+        let curves = ids(&run(&mut s, "sketch.slot.center_to_center", slot)["curves"]);
+        let before = sketch(&s);
+        let at = |k: usize, t: f64| {
+            let segs = before.segs(before.curve_index(&curves[k]).unwrap());
+            let p = segs[(segs.len() as f64 * t) as usize].point_at(0.5);
+            [p.x, p.y]
+        };
+        let (entity, from) = match grab {
+            "side" => (&curves[2], at(2, 0.5)),
+            "arc" => (&curves[1], at(1, 0.5)),
+            _ => (&curves[4], at(4, 0.7)),
+        };
+        // A drag that can't get there is a drag as far as it can, or none.
+        let _ = s.execute("sketch.drag", &json!({"entity": entity, "from": from, "to": to}));
+        let after = sketch(&s);
+        for side in [&curves[0], &curves[2]] {
+            let (was, is) = (along(&before, side), along(&after, side));
+            assert!(was.dot(is) > 0.0, "{grab}: {is:?} was {was:?}");
+        }
+        assert_eq!(run(&mut s, "sketch.finish", json!({}))["profiles"], 1, "{grab}");
+    }
+    let mut s = new_sketch();
+    run(&mut s, "sketch.line", json!({"points": [[0, 40], [0, 0], [40, 0]]}));
+    let round = run(&mut s, "sketch.fillet", json!({"point": "l1.end", "radius": 20, "type": "curvature"}));
+    let round = round["curves"][0].as_str().unwrap().to_string();
+    let size = sketch(&s).constraints.iter().find(|c| matches!(c.kind, ConstraintKind::Radius { .. })).unwrap().id.clone();
+    run(&mut s, "sketch.delete", json!({"entities": [size]}));
+    let before = sketch(&s);
+    let _ = s.execute("sketch.drag", &json!({"entity": round, "from": [5.857864, 5.857864], "to": [12, 12]}));
+    let after = sketch(&s);
+    for line in ["l1", "l2"] {
+        let (was, is) = (along(&before, line), along(&after, line));
+        assert!(was.dot(is) > 0.0, "{line}: {is:?} was {was:?}");
+    }
 }
 
 /// Two arcs joined by two lines but bulging inward are not a slot's caps: their distance stays

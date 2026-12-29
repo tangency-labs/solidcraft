@@ -723,8 +723,8 @@ pub enum SurfaceFilletType {
     /// A circular arc whose chord (the width across the round, between where it meets the two
     /// surfaces) is the radius value.
     Chord,
-    /// Curvature-continuous (G2) with both surfaces, meeting them where a circular round of the
-    /// radius would.
+    /// Curvature-continuous (G2) with both surfaces, its section as the feature's
+    /// [`CurvatureProfile`] says.
     Curvature,
 }
 
@@ -4960,6 +4960,14 @@ pub enum FeatureKind {
         /// The round's cross-section: circular (the default), by chord, or curvature-continuous.
         #[serde(default, skip_serializing_if = "SurfaceFilletType::is_default")]
         section: SurfaceFilletType,
+        /// The section of a curvature-continuous round, as Fillet's ([`FilletStyle::Curvature`]).
+        /// The other types have the one section each and leave this as a design without it reads.
+        #[serde(default = "CurvatureProfile::missing", skip_serializing_if = "CurvatureProfile::is_equal_area")]
+        profile: CurvatureProfile,
+        /// How long that section's lead-in is, as Fillet's.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[walk(unitless = "Lead-in")]
+        lead_in: Option<Expr>,
         /// Where `a` and `b` keep their points (#37978): set, each in the frame of the body it lies
         /// on; unset, as designs saved before it keep them, in the frame of the feature's component,
         /// and both are read in the first surface's frame, as those designs were built.
@@ -5593,9 +5601,17 @@ pub enum FilletStyle {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         flip: bool,
     },
-    /// A G2 blend matches the curvature of both adjacent faces.
-    /// `radius` sets the equivalent circular setback.
-    Curvature,
+    /// A G2 blend matches the curvature of both adjacent faces. What `radius` sets is the
+    /// profile's to say.
+    Curvature {
+        #[serde(default = "CurvatureProfile::missing", skip_serializing_if = "CurvatureProfile::is_equal_area")]
+        profile: CurvatureProfile,
+        /// How long the lead-in of a [`CurvatureProfile::LeadIn`] is, over the usual one's length
+        /// ([`cad_geom::lead_in::LENGTHS`] says between what): 1 when not given.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[walk(unitless = "Lead-in")]
+        lead_in: Option<Expr>,
+    },
     /// `radius` at the end of each edge nearest `start`, `radius2` at the other; `mid` radii at
     /// positions between (0 to 1 from the start end); straight between them, or `smooth`.
     /// With the fillet's `tangent_chain`, "each edge" is each picked edge's tangent chain when
@@ -5620,6 +5636,45 @@ pub enum FilletStyle {
         #[walk(length = |i: usize, n: usize| if i + 1 == n { "End radius" } else { "Control radius" })]
         radii: Vec<Expr>,
     },
+}
+
+/// The cross-section of a curvature-continuous fillet ([`FilletStyle::Curvature`]) or surface
+/// fillet ([`SurfaceFilletType::Curvature`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CurvatureProfile {
+    /// Through the middle of a circular fillet of `radius`, its curvature climbing from the faces'
+    /// own on either side to one peak there. The lead-in takes room: the fillet starts further out
+    /// on its faces than the circular one, by as much as `lead_in` says. What a new fillet gets.
+    LeadIn,
+    /// Between the lines where a circular fillet of `radius` meets the faces, with that fillet's
+    /// area: tighter than the radius beside each face and flatter in the middle. How every
+    /// curvature-continuous fillet was built before the choice.
+    EqualArea,
+}
+
+impl CurvatureProfile {
+    /// What a new fillet gets.
+    pub const NEW: CurvatureProfile = CurvatureProfile::LeadIn;
+
+    /// What a fillet saved without the field reads as, for serde: designs saved before the choice
+    /// rebuild as they were.
+    pub fn missing() -> Self {
+        CurvatureProfile::EqualArea
+    }
+
+    /// Whether it is the equal-area one (not saved: what a fillet without the field reads as).
+    pub fn is_equal_area(&self) -> bool {
+        *self == CurvatureProfile::EqualArea
+    }
+
+    /// The word `profile` takes in `solid.fillet`.
+    pub fn word(self) -> &'static str {
+        match self {
+            CurvatureProfile::LeadIn => "lead_in",
+            CurvatureProfile::EqualArea => "equal_area",
+        }
+    }
 }
 
 /// A fillet radius too large for the geometry around its edges: refused (`Exact`, the default),
@@ -5652,8 +5707,11 @@ impl FilletStyle {
     /// What the feature's `radius` is in this style (the label of its parameter).
     pub fn radius_label(&self) -> &'static str {
         match self {
-            FilletStyle::Constant | FilletStyle::AcrossChamfer | FilletStyle::FullRound => "Radius",
-            FilletStyle::Curvature => "Equivalent radius",
+            FilletStyle::Constant
+            | FilletStyle::AcrossChamfer
+            | FilletStyle::FullRound
+            | FilletStyle::Curvature { profile: CurvatureProfile::LeadIn, .. } => "Radius",
+            FilletStyle::Curvature { profile: CurvatureProfile::EqualArea, .. } => "Equivalent radius",
             FilletStyle::Chord => "Chord length",
             FilletStyle::TwoDistance { .. } => "Distance 1",
             FilletStyle::Variable { .. } | FilletStyle::Spline { .. } => "Start radius",

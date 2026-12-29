@@ -1,0 +1,50 @@
+{
+  "en": {
+    "cmd.sketch_slot_edit": "Edit Slot",
+    "sketch_panel.slots_hint": "Choose how the round ends of the selected slots meet the sides, then press OK. They keep their width and centers.",
+    "ui.heading_edit_slot": "EDIT SLOT",
+    "ui.slot_lead_in_tip": "How far before each round end its curvature starts to build up on the straight sides. 1 is the usual length, the one a curvature continuous fillet has. Less leaves more of the straight sides in a short slot, more is softer. From 0.2 to 3.\nThe end stays a true arc in the middle, a little smaller than the slot is wide."
+  },
+  "ar": {
+    "cmd.sketch_slot_edit": "تحرير الشق",
+    "sketch_panel.slots_hint": "اختر كيف تلتقي الأطراف المستديرة للشقوق المحددة بجوانبها، ثم اضغط موافق. يبقى عرضها ومراكزها كما هي.",
+    "ui.heading_edit_slot": "تحرير الشق",
+    "ui.slot_lead_in_tip": "إلى أي مدى قبل كل طرف مستدير يبدأ انحناؤه بالازدياد على الجانبين المستقيمين. 1 هو الطول المعتاد، وهو نفسه في التقويس متصل الانحناء. القيمة الأقل تُبقي جزءًا أكبر من الجانبين المستقيمين في الشق القصير، والأكثر أنعم. من 0.2 إلى 3.\nيبقى الطرف قوسًا دائريًا حقيقيًا في الوسط، أصغر قليلًا من عرض الشق."
+  },
+  "de": {
+    "cmd.sketch_slot_edit": "Langloch bearbeiten",
+    "sketch_panel.slots_hint": "Wählen, wie die runden Enden der ausgewählten Langlöcher an die Seiten anschließen, dann OK drücken. Breite und Mittelpunkte bleiben gleich.",
+    "ui.heading_edit_slot": "LANGLOCH BEARBEITEN",
+    "ui.slot_lead_in_tip": "Wie weit vor jedem runden Ende sich die Krümmung an den geraden Seiten aufzubauen beginnt. 1 ist die übliche Länge, wie bei einer krümmungsstetigen Verrundung. Weniger lässt bei einem kurzen Langloch mehr von den geraden Seiten übrig, mehr ist weicher. Von 0.2 bis 3.\nIn der Mitte bleibt das Ende ein echter Kreisbogen, etwas kleiner als das Langloch breit ist."
+  },
+  "he": {
+    "cmd.sketch_slot_edit": "עריכת חריץ",
+    "sketch_panel.slots_hint": "בחרו כיצד הקצוות המעוגלים של החריצים שנבחרו מתחברים לצדדים ולחצו על אישור. הרוחב והמרכזים שלהם נשמרים.",
+    "ui.heading_edit_slot": "עריכת חריץ",
+    "ui.slot_lead_in_tip": "כמה לפני כל קצה מעוגל העקמומיות שלו מתחילה להיבנות על הצדדים הישרים. 1 הוא האורך הרגיל, כמו בעיגול רציף עקמומיות. פחות משאיר יותר מהצדדים הישרים בחריץ קצר, ויותר הוא רך יותר. מ-0.2 עד 3.\nהקצה נשאר קשת מעגל אמיתית באמצע, מעט קטנה מרוחב החריץ."
+  },
+  "ja": {
+    "cmd.sketch_slot_edit": "スロットを編集",
+    "sketch_panel.slots_hint": "選択したスロットの丸い端と側面のつながり方を選び、OK を押します。幅と中心は変わりません。",
+    "ui.heading_edit_slot": "スロットを編集",
+    "ui.slot_lead_in_tip": "直線の側面で、丸い端のどれだけ手前から曲率が高まり始めるか。1 が通常の長さで、曲率連続フィレットと同じです。小さくすると短いスロットでも直線部分が多く残り、大きくするとより柔らかくなります。0.2 から 3 まで。\n端の中央は本物の円弧のままで、スロットの幅より少し小さくなります。"
+  },
+  "ko": {
+    "cmd.sketch_slot_edit": "슬롯 편집",
+    "sketch_panel.slots_hint": "선택한 슬롯의 둥근 끝이 옆면과 만나는 방식을 고른 다음 확인을 누르세요. 폭과 중심은 그대로입니다.",
+    "ui.heading_edit_slot": "슬롯 편집",
+    "ui.slot_lead_in_tip": "직선 옆면에서 둥근 끝보다 얼마나 앞에서 곡률이 커지기 시작하는지입니다. 1이 보통 길이이며 곡률 연속 필렛과 같습니다. 작게 하면 짧은 슬롯에서 직선 옆면이 더 많이 남고, 크게 하면 더 부드럽습니다. 0.2에서 3까지.\n끝의 가운데는 실제 원호로 남으며, 슬롯 폭보다 조금 작습니다."
+  },
+  "vi": {
+    "cmd.sketch_slot_edit": "Sửa rãnh",
+    "sketch_panel.slots_hint": "Chọn cách các đầu tròn của rãnh đã chọn nối với hai cạnh, rồi nhấn OK. Bề rộng và tâm của chúng được giữ nguyên.",
+    "ui.heading_edit_slot": "SỬA RÃNH",
+    "ui.slot_lead_in_tip": "Độ cong bắt đầu tăng trên hai cạnh thẳng từ cách mỗi đầu tròn bao xa. 1 là độ dài thông thường, giống như bo tròn liên tục độ cong. Nhỏ hơn giữ lại nhiều phần cạnh thẳng hơn ở rãnh ngắn, lớn hơn thì mềm hơn. Từ 0.2 đến 3.\nỞ giữa, đầu rãnh vẫn là cung tròn thật, nhỏ hơn bề rộng rãnh một chút."
+  },
+  "zh": {
+    "cmd.sketch_slot_edit": "编辑槽",
+    "sketch_panel.slots_hint": "选择所选槽的圆头与侧边的连接方式，然后按“确定”。宽度和圆心保持不变。",
+    "ui.heading_edit_slot": "编辑槽",
+    "ui.slot_lead_in_tip": "曲率在直边上于圆头之前多远开始上升。1 为通常长度，与曲率连续圆角相同。数值越小，短槽保留的直边越多；越大则越柔和。范围 0.2 到 3。\n圆头中部仍是真正的圆弧，略小于槽宽。"
+  }
+}

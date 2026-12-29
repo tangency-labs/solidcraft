@@ -503,6 +503,7 @@ mod sketch_pick_scope;
 pub mod sketch_report;
 #[cfg(test)]
 mod sketch_side_ui_tests;
+mod sketch_slot;
 mod sketch_state;
 pub(crate) mod sketch_text;
 mod sketch_text_handles;
@@ -640,6 +641,13 @@ pub struct UiState {
     /// G1, the command's default) to 4, kept for the next blend curve. Not saved.
     #[serde(skip)]
     pub blend_curve_continuity: usize,
+    /// The Continuity row of the sketch palette while a straight slot tool runs: how its round ends
+    /// meet the sides, 1 (Tangent, G1, the command's default) or 2, kept for the next slot. Not saved.
+    #[serde(skip)]
+    pub slot_continuity: usize,
+    /// The Lead-in row under it: the text typed there, 1 the usual one. Not saved.
+    #[serde(skip)]
+    pub slot_lead_in: String,
     /// Last contextual body/sketch, only used to select on entry.
     #[serde(skip)]
     pub ribbon_context: Option<String>,
@@ -737,6 +745,8 @@ impl UiState {
             spline_degree,
             spline_degree_last,
             blend_curve_continuity,
+            slot_continuity,
+            slot_lead_in,
             ribbon_context,
             dimension_hide_design_unit,
             constraint_glyphs_selected_only,
@@ -748,6 +758,8 @@ impl UiState {
         self.spline_degree.clone_from(spline_degree);
         self.spline_degree_last = *spline_degree_last;
         self.blend_curve_continuity = *blend_curve_continuity;
+        self.slot_continuity = *slot_continuity;
+        self.slot_lead_in.clone_from(slot_lead_in);
         self.ribbon_context.clone_from(ribbon_context);
         self.dimension_hide_design_unit = *dimension_hide_design_unit;
         self.constraint_glyphs_selected_only = *constraint_glyphs_selected_only;
@@ -767,6 +779,8 @@ impl Default for UiState {
             spline_degree: "3".into(),
             spline_degree_last: 3,
             blend_curve_continuity: 1,
+            slot_continuity: sketch_slot::TANGENT,
+            slot_lead_in: sketch_modify_ui::USUAL_LEAD_IN.into(),
             show_browser: true,
             show_timeline: true,
             show_grid: true,

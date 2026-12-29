@@ -28,7 +28,7 @@ use super::certificate::{
 use super::definition_box::{definition_enclosable, gn_def_face_of, GnDefs};
 use super::form::{
     c1_at, gn_form, gn_form_normalized, hermite_knots, hermite_knots_held, hermite_points_sided,
-    without_double,
+    without_double, Crossing,
 };
 use super::series::{Trunc, VSer};
 use super::shared_profile::SharedProfile;
@@ -37,8 +37,7 @@ use super::station::{
     GnStation, Nurbs, StationOptions,
 };
 use super::tay::{
-    acos_clamped, gn_area_sum, gn_half_angle, gn_invert, gn_target, gn_wedge_cos, GnAreaCells,
-    Ring, Tay,
+    acos_clamped, gn_half_angle, gn_invert, gn_wedge_cos, GnAreaCells, Ring, Tay, WedgeRule,
 };
 use crate::error::blend::{BlendFailure, SectionDegeneracy, SectionInput, SectionLimit};
 use crate::error::{Result, SolidError};
@@ -226,6 +225,29 @@ pub const GN_THUMBWEIGHT_EQUAL_AREA: f64 = 2.0;
 /// section with no thumbweight, before 6148773).
 pub const GN_DEFAULT_THUMBWEIGHT: f64 = GN_THUMBWEIGHT_EQUAL_AREA;
 
+/// The lead-in of a curvature-continuous round: how many times as far over the faces it reaches
+/// as the circular round whose middle it touches. Not upstream.
+///
+/// A section on the rails of the very circle it stands in for has no room to bend gently: it has
+/// to turn as far over the same length starting from no curvature at all, so at equal area on a
+/// square edge it runs up to 1.66 / r beside each face and sags to 0.72 / r in the middle. With
+/// the rails further out the curvature leaves each face at zero, and without a kink (its slope is
+/// zero there too), and climbs to one peak in the middle. Of these sections, all through the
+/// circle's middle, this one bends least on a square edge: the integral of the curvature's square
+/// along it is least at 1.914 (two decimals here), and that of its slope's square, how unevenly it
+/// bends, is least close by, at 1.950. Its peak there is 1.178 / r. A sketch's lead-in round is
+/// the same section between two lines, so the number is the maths crate's.
+pub const GN_LEAD_IN: f64 = cad_geom::lead_in::LEAD_IN;
+
+/// The longest lead-in a section takes ([`WedgeRule::of`]).
+pub const GN_MAX_LEAD_IN: f64 = 16.0;
+
+/// The thumbweight that names the lead-in section: a value outside the thumbweights' range, as
+/// [`GN_THUMBWEIGHT_EQUAL_AREA`] is, that a generator resolves at every station, from that
+/// station's wedge, to the w at which the section passes through the middle of the circular round
+/// of the ball's radius over [`GN_LEAD_IN`] ([`WedgeRule::SharedMiddle`]). Not upstream.
+pub const GN_THUMBWEIGHT_LEAD_IN: f64 = 2.0 * GN_LEAD_IN;
+
 /// `SmGnSectionFSG`: a blend's cross-section of contact order n with its faces along the
 /// rails, `n = 2..=GN_MAX_ORDER`, with thumbweight w. It needs a ball of one radius
 /// (constant offsets).
@@ -233,8 +255,8 @@ pub const GN_DEFAULT_THUMBWEIGHT: f64 = GN_THUMBWEIGHT_EQUAL_AREA;
 pub struct GnSectionFsg {
     /// `m_lOrder`: n.
     pub order: usize,
-    /// `m_dThumbweight`: w, `w < 1`, or [`GN_THUMBWEIGHT_EQUAL_AREA`] (resolved per
-    /// station, not here).
+    /// `m_dThumbweight`: w, `w < 1`, or [`GN_THUMBWEIGHT_EQUAL_AREA`] or a lead-in's
+    /// ([`GN_THUMBWEIGHT_LEAD_IN`]; resolved per station, not here).
     pub thumbweight: f64,
     /// `m_dCertifiedBound`: the last surface built: its certified distance from the blend
     /// (-1: none yet).
@@ -369,6 +391,23 @@ fn face_of(s: &Surface) -> Cow<'_, Surface> {
     }
 }
 
+/// `face`, or its net where the face is a blend by its definition whose net is that definition
+/// ([`crate::surface::procedural_blend::ProceduralBlend::net_is_the_definition`]: a round along
+/// a straight edge between planes, as the walls of a block's rounded corners are; not the
+/// fork's). A section of order 2 and up takes more partials of a face than a definition's
+/// enclosure holds ([`certificate_faces`]), so a curvature-continuous round along the rim of
+/// such a wall was refused, though the wall is a NURBS surface as any other. Taken as its net
+/// it is certified as one, and the new blend's definition nests no other.
+fn exact_net_of<'a>(k: &Kernel, face: Cow<'a, Surface>) -> Result<Cow<'a, Surface>> {
+    let net = match face.kind() {
+        SurfaceKind::ProceduralBlend(d) if d.net_is_the_definition(k)? => {
+            Some(Surface::from(d.net().clone()))
+        }
+        _ => None,
+    };
+    Ok(net.map_or(face, Cow::Owned))
+}
+
 /// `sm_GnSolveStation(apFace, rLeader, s, seed, adR, adSide, sTr, tol, rStation, pR,
 /// n, pSides, NULL, NULL, bBefore)` as `Build` calls it since 3bc54a4: the section's jets
 /// of order n and up are the face curves' normal parts (`pR`: a radius law's series,
@@ -488,10 +527,11 @@ const GN_W_MEMO: usize = 65536;
 /// [`OperationScope`] opens, and when it grows past [`GN_W_MEMO`].
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ThumbweightMemo {
-    roots: BTreeMap<(usize, u64), f64>,
-    /// The area integral's series in w at a thumbweight ([`gn_area_series`]), by order and
-    /// w's bits: not the fork's, which sums it again at every station.
-    series: BTreeMap<(usize, u64), Tay<f64>>,
+    /// (and the rule's, by the bits of the thumbweight that names it)
+    roots: BTreeMap<(usize, u64, u64), f64>,
+    /// The rule's measure's series in w at a thumbweight ([`gn_rule_series`]), by order, rule
+    /// and w's bits: not the fork's, which sums it again at every station.
+    series: BTreeMap<(usize, u64, u64), Tay<f64>>,
 }
 
 impl ThumbweightMemo {
@@ -541,13 +581,20 @@ impl Drop for OperationScope {
 /// kept. The solve is a pure function of exactly the key (the order and u), so a w kept for
 /// one round or definition is the w every other round or definition of the operation would
 /// solve for the same order and u: sharing the memo between them cannot change a result.
+#[cfg(test)]
 pub(crate) fn gn_equal_area_w(k: &Kernel, order: usize, u: f64) -> Result<f64> {
-    let key = (order, u.to_bits());
+    gn_rule_w(k, WedgeRule::EqualArea, order, u)
+}
+
+/// [`gn_equal_area_w`] for any rule: the w `rule` gives the order-n section on a wedge of u,
+/// each order, rule and u solved once in an operation.
+pub(crate) fn gn_rule_w(k: &Kernel, rule: WedgeRule, order: usize, u: f64) -> Result<f64> {
+    let key = (order, rule.thumbweight().to_bits(), u.to_bits());
     if let Some(&w) = k.blend_w_memo.borrow().roots.get(&key) {
         return Ok(w);
     }
     count_area_root(k);
-    let w = gn_equal_area_w_solve(order, u)?;
+    let w = gn_rule_w_solve(rule, order, u)?;
     let mut memo = k.blend_w_memo.borrow_mut();
     if memo.roots.len() >= GN_W_MEMO {
         memo.roots.clear();
@@ -561,14 +608,14 @@ pub(crate) fn gn_equal_area_w(k: &Kernel, order: usize, u: f64) -> Result<f64> {
 /// [`ThumbweightMemo`] (the fork sums it again at every station). The sum is a pure
 /// function of exactly the key (the order and w's bits), so a kept series is the series a
 /// new sum gives: the memo cannot change a result. A station's w is a root the memo keeps
-/// ([`gn_equal_area_w`]), so stations on a wedge of one angle (a boss's or a hole's rim)
-/// share one sum.
-pub(crate) fn gn_area_series(k: &Kernel, order: usize, w: f64) -> Tay<f64> {
-    let key = (order, w.to_bits());
+/// ([`gn_rule_w`]), so stations on a wedge of one angle (a boss's or a hole's rim)
+/// share one sum. Not only I: the measure of `rule`.
+pub(crate) fn gn_rule_series(k: &Kernel, rule: WedgeRule, order: usize, w: f64) -> Tay<f64> {
+    let key = (order, rule.thumbweight().to_bits(), w.to_bits());
     if let Some(&d) = k.blend_w_memo.borrow().series.get(&key) {
         return d;
     }
-    let d = gn_area_sum(order, Tay::of_terms(w, 1.0));
+    let d = rule.measure(order, Tay::of_terms(w, 1.0));
     let mut memo = k.blend_w_memo.borrow_mut();
     if memo.series.len() >= GN_W_MEMO {
         memo.series.clear();
@@ -581,15 +628,20 @@ pub(crate) fn gn_area_series(k: &Kernel, order: usize, w: f64) -> Tay<f64> {
 /// the ball's circle does, for half the angle u between the ball's radii
 /// ([`GnSectionFsg::equal_area_thumbweight`]): the root of `I(w) = target(u)`.
 fn gn_equal_area_w_solve(order: usize, u: f64) -> Result<f64> {
+    gn_rule_w_solve(WedgeRule::EqualArea, order, u)
+}
+
+/// [`gn_equal_area_w_solve`] for any rule: the root of `measure(w) = target(u)`.
+fn gn_rule_w_solve(rule: WedgeRule, order: usize, u: f64) -> Result<f64> {
     const OP_EA: &str = "blend::fillet_section::GnSectionFsg::equal_area_thumbweight";
     if !((2..=GN_MAX_ORDER).contains(&order) && u > 0.0 && u < 0.5 * PI) {
         return Err(SolidError::invalid_input(OP_EA, "order or wedge angle"));
     }
-    let target = gn_target(&Tay::<f64>::lift(u)).at(0);
+    let target = rule.target(&Tay::<f64>::lift(u)).at(0);
     let mut lo = -1.0_f64;
     let mut hi = 1.0 - 1.0e-9;
-    let mut held = target >= gn_area_sum::<f64>(order, hi);
-    while held && gn_area_sum::<f64>(order, lo) < target {
+    let mut held = target >= rule.measure::<f64>(order, hi);
+    while held && rule.measure::<f64>(order, lo) < target {
         hi = lo;
         lo = 2.0 * lo - 1.0;
         held = lo >= -1.0e3;
@@ -597,13 +649,20 @@ fn gn_equal_area_w_solve(order: usize, u: f64) -> Result<f64> {
     if !held {
         return Err(SolidError::invalid_input(
             OP_EA,
-            "no thumbweight gives this wedge's section the ball's circle's area",
+            match rule {
+                WedgeRule::EqualArea => {
+                    "no thumbweight gives this wedge's section the ball's circle's area"
+                }
+                WedgeRule::SharedMiddle { .. } => {
+                    "no thumbweight takes this wedge's section through its round's middle"
+                }
+            },
         ));
     }
     let mut it = 0;
     while it < 200 && hi - lo > 1.0e-15 * (1.0 - lo) {
         let mid = 0.5 * (lo + hi);
-        if gn_area_sum::<f64>(order, mid) > target {
+        if rule.measure::<f64>(order, mid) > target {
             lo = mid;
         } else {
             hi = mid;
@@ -616,10 +675,17 @@ fn gn_equal_area_w_solve(order: usize, u: f64) -> Result<f64> {
 /// `sm_GnStationThumbweight`: a station's equal area thumbweight and its s-derivative: x
 /// from the station's feet and V to first order in s, w the root at its u,
 /// `dw/ds = target' / I'(w)`.
-fn gn_station_thumbweight(k: &Kernel, n: usize, rr: f64, st: &mut GnStation) -> Result<()> {
+/// (Not only the equal area: `rule`'s.)
+fn gn_station_thumbweight(
+    k: &Kernel,
+    rule: WedgeRule,
+    n: usize,
+    rr: f64,
+    st: &mut GnStation,
+) -> Result<()> {
     let u = gn_half_angle(&gn_wedge_cos::<f64>(&st.f, &st.v, rr, 1));
-    let w = gn_equal_area_w(k, n, u.at(0))?;
-    let d = gn_area_series(k, n, w);
+    let w = gn_rule_w(k, rule, n, u.at(0))?;
+    let d = gn_rule_series(k, rule, n, w);
     let falls = d.at(1) < 0.0;
     if !falls {
         // "the section's area does not fall with its thumbweight"
@@ -628,7 +694,7 @@ fn gn_station_thumbweight(k: &Kernel, n: usize, rr: f64, st: &mut GnStation) -> 
             BlendFailure::SectionDegenerate(SectionDegeneracy::AreaDoesNotFall),
         ));
     }
-    let sw = gn_invert(&gn_target(&u), &d, w);
+    let sw = gn_invert(&rule.target(&u), &d, w);
     st.w = w;
     st.wds = sw.at(1);
     Ok(())
@@ -721,14 +787,14 @@ pub(crate) fn crosses_knot(xa: f64, xb: f64, dk: f64) -> bool {
     (xa < dk - margin && xb > dk + margin) || (xa > dk + margin && xb < dk - margin)
 }
 
-/// The varying thumbweight's certificate data: I's enclosures on a grid over the
-/// stations' equal area thumbweights (a little wider: stations put in later lie between
-/// these); empty cells without the equal area thumbweight.
+/// The varying thumbweight's certificate data: the enclosures of `rule`'s measure (I, for the
+/// equal area) on a grid over the stations' thumbweights (a little wider: stations put in later
+/// lie between these); empty cells without a rule.
 pub(crate) fn varying(
     n: usize,
     r: [f64; 2],
     stations: &[GnStation],
-    equal_area: bool,
+    rule: Option<WedgeRule>,
 ) -> GnVarying {
     let mut vary = GnVarying {
         n,
@@ -736,7 +802,8 @@ pub(crate) fn varying(
         cells: GnAreaCells::default(),
         w: [f64::INFINITY, f64::NEG_INFINITY],
     };
-    if equal_area {
+    if let Some(rule) = rule {
+        vary.cells.rule = rule;
         let mut w_lo = f64::INFINITY;
         let mut w_hi = f64::NEG_INFINITY;
         for st in stations {
@@ -751,8 +818,8 @@ pub(crate) fn varying(
 }
 
 /// A blend's station system as `Build` solves it: the faces, the leader, the ball's
-/// offsets and sides, the series' truncation, the section's order, whether the equal area
-/// thumbweight is resolved at each station, and the radius law.
+/// offsets and sides, the series' truncation, the section's order, the rule its thumbweight is
+/// resolved by at each station, and the radius law.
 #[derive(Clone, Copy)]
 pub(crate) struct StationSystem<'a> {
     /// The faces.
@@ -767,8 +834,8 @@ pub(crate) struct StationSystem<'a> {
     pub(crate) tr: Trunc,
     /// n.
     pub(crate) n: usize,
-    /// The equal area thumbweight, resolved per station.
-    pub(crate) equal_area: bool,
+    /// The rule the thumbweight is resolved by per station; `None` for a fixed one.
+    pub(crate) rule: Option<WedgeRule>,
     /// The radius law.
     pub(crate) law: Option<&'a GnLaw<'a>>,
 }
@@ -800,8 +867,8 @@ impl StationSystem<'_> {
             false,
             self.law,
         )?;
-        if self.equal_area {
-            gn_station_thumbweight(k, self.n, self.r[0] * self.r[1], &mut st)?;
+        if let Some(rule) = self.rule {
+            gn_station_thumbweight(k, rule, self.n, self.r[0] * self.r[1], &mut st)?;
         }
         Ok(st)
     }
@@ -827,8 +894,8 @@ impl StationSystem<'_> {
             true,
             self.law,
         )?;
-        if self.equal_area {
-            gn_station_thumbweight(k, self.n, self.r[0] * self.r[1], &mut before)?;
+        if let Some(rule) = self.rule {
+            gn_station_thumbweight(k, rule, self.n, self.r[0] * self.r[1], &mut before)?;
             st.wdsl = before.wds;
         }
         st.xl = before.x;
@@ -1030,13 +1097,13 @@ fn no_surface_built() -> SolidError {
     )
 }
 
-/// The order-n section's control points across: `3 n + 2`, 3 for the ball's circle, 2 for
-/// the chord (#2486).
-pub(crate) const fn section_width(n: usize) -> usize {
+/// The order-n section's control points across: `3 n + 2` (one more for a soft crossing,
+/// [`Crossing::degree`]), 3 for the ball's circle, 2 for the chord (#2486).
+pub(crate) const fn section_width(n: usize, crossing: Crossing) -> usize {
     match n {
         0 => 2,
         1 => 3,
-        _ => 3 * n + 2,
+        _ => crossing.degree(n) + 1,
     }
 }
 
@@ -1126,10 +1193,10 @@ pub(crate) fn net_of_spans(
 pub(crate) struct NetForm {
     /// n.
     pub(crate) n: usize,
-    /// w, or [`GN_THUMBWEIGHT_EQUAL_AREA`].
+    /// w, or the thumbweight that names a rule ([`WedgeRule::of`]).
     pub(crate) thumbweight: f64,
-    /// The thumbweight is the equal area one, resolved per station.
-    pub(crate) equal_area: bool,
+    /// The rule the thumbweight is resolved by per station; `None` for a fixed one.
+    pub(crate) rule: Option<WedgeRule>,
     /// The ball's radius follows a law (n = 1).
     pub(crate) law: bool,
 }
@@ -1150,8 +1217,8 @@ pub(crate) struct StationRows {
 
 impl NetForm {
     /// The section's control points across ([`section_width`]).
-    pub(crate) const fn width(&self) -> usize {
-        section_width(self.n)
+    pub(crate) fn width(&self) -> usize {
+        section_width(self.n, WedgeRule::crossing_of(self.rule))
     }
 
     /// A station's values and s-derivatives of the curves the net interpolates.
@@ -1240,13 +1307,13 @@ impl NetForm {
                     out.wd.push(Vec3::new(wj.at(1), 0.0, 0.0));
                 }
             }
-        } else if self.equal_area {
+        } else if let Some(rule) = self.rule {
             // the station's own form (over W_0): every row W_j P_j and weight W_j, their
             // values and s-derivatives there (the form's in w(s) and the jets'), as the span
             // starting here takes them, then as the one ending here (3bc54a4)
             for l_in in [false, true] {
                 let wds = if l_in { st.in_wds() } else { st.wds };
-                let sf = gn_form_normalized(n, Tay::of_terms(st.w, wds));
+                let sf = gn_form_normalized(n, rule.crossing(), Tay::of_terms(st.w, wds));
                 for j in 0..ld {
                     let mut sv = Vec3::new(0.0, 0.0, 0.0);
                     let mut sd = Vec3::new(0.0, 0.0, 0.0);
@@ -1315,7 +1382,7 @@ impl NetForm {
         };
         let mut homog = vec![Vec3::new(0.0, 0.0, 0.0); 4 * ld];
         let mut wv = vec![0.0_f64; 4 * ld];
-        if self.n == 1 || self.equal_area {
+        if self.n == 1 || self.rule.is_some() {
             for j in 0..ld {
                 let hp = hermite(&ra.v, &ra.d, &rb.v, &rb.d, &rb.d_in, j);
                 let wp = {
@@ -1463,11 +1530,11 @@ impl GnSectionFsg {
     /// `IsValid`: whether an order and a thumbweight make a G^n section:
     /// `2 <= n <= GN_MAX_ORDER`, and `w < 1` (the section's weights `1 - w + w t` and
     /// `1 - w t` stay positive on [0, 1] and its reparametrizations monotone; b9d6a72) or
-    /// the equal area default.
+    /// the name of a rule: the equal area default, or a lead-in ([`WedgeRule::of`]).
     #[must_use]
     pub fn is_valid(order: usize, thumbweight: f64) -> bool {
         (2..=GN_MAX_ORDER).contains(&order)
-            && (thumbweight == GN_THUMBWEIGHT_EQUAL_AREA
+            && (WedgeRule::of(thumbweight).is_some()
                 || (thumbweight.is_finite() && thumbweight < 1.0))
     }
 
@@ -1513,10 +1580,10 @@ impl GnSectionFsg {
     ///
     /// Those of [`GnSectionFsg::equal_area_thumbweight`].
     pub fn thumbweight_at(&self, k: &Kernel, cos_radii: f64) -> Result<f64> {
-        if self.thumbweight != GN_THUMBWEIGHT_EQUAL_AREA {
+        let Some(rule) = WedgeRule::of(self.thumbweight) else {
             return Ok(self.thumbweight);
-        }
-        gn_equal_area_w(k, self.order, 0.5 * acos_clamped(cos_radii))
+        };
+        gn_rule_w(k, rule, self.order, 0.5 * acos_clamped(cos_radii))
     }
 
     /// `CreateSurface`: the blend surface between the solver's rails. The solver's faces
@@ -1538,7 +1605,7 @@ impl GnSectionFsg {
         uvs: [&mut BSplineCurve; 2],
     ) -> Result<Surface> {
         let [s1, s2] = surfaces;
-        let (f1, f2) = (face_of(s1), face_of(s2));
+        let (f1, f2) = (exact_net_of(k, face_of(s1))?, exact_net_of(k, face_of(s2))?);
         let faces = [f1.as_ref(), f2.as_ref()];
         self.build(
             k,
@@ -1881,8 +1948,8 @@ impl GnSectionFsg {
             }
         }
         let scale = smax(1.0, i_max - i_min);
-        // the equal area thumbweight is resolved per station, from its own wedge
-        let equal_area = self.thumbweight == GN_THUMBWEIGHT_EQUAL_AREA;
+        // the equal area thumbweight, or a lead-in's, is resolved per station, from its own wedge
+        let rule = WedgeRule::of(self.thumbweight);
         for c in [center, &*rail1, &*rail2] {
             if law_round.is_some() {
                 break;
@@ -2103,7 +2170,7 @@ impl GnSectionFsg {
             side,
             tr,
             tol,
-            equal_area,
+            rule,
             gn_law,
             law_round.is_some(),
             &mut pieces,
@@ -2127,7 +2194,7 @@ impl GnSectionFsg {
             side,
             tr,
             n,
-            equal_area,
+            rule,
             law: gn_law,
         };
         for st in stations.iter_mut().skip(1) {
@@ -2161,7 +2228,8 @@ impl GnSectionFsg {
             }
         }
 
-        let ld = section_width(n); // the section's control points across
+        // the section's control points across
+        let ld = section_width(n, WedgeRule::crossing_of(rule));
 
         // the jets' Hermite curves along s, all on the stations' knots
         let (u_knots, u_mult) = hermite_knots(&ss);
@@ -2188,7 +2256,7 @@ impl GnSectionFsg {
         let net_form = NetForm {
             n,
             thumbweight: self.thumbweight,
-            equal_area,
+            rule,
             law: law_round.is_some(),
         };
         let mut rows = Vec::new();
@@ -2398,7 +2466,7 @@ impl GnSectionFsg {
         side: [f64; 2],
         tr: Trunc,
         tol: f64,
-        equal_area: bool,
+        rule: Option<WedgeRule>,
         law: Option<&GnLaw<'_>>,
         net_law: bool,
         pieces: &mut usize,
@@ -2420,13 +2488,13 @@ impl GnSectionFsg {
             side,
             tr,
             n: self.order,
-            equal_area,
+            rule,
             law,
         };
         let sampled_form = NetForm {
             n: self.order,
             thumbweight: self.thumbweight,
-            equal_area,
+            rule,
             law: net_law,
         };
         let mut sampled_before: std::collections::HashMap<u64, GnStation> =
@@ -2736,12 +2804,12 @@ impl GnSectionFsg {
         // their range (a little wider: the stations put in later lie between these)
         let n = self.order;
         let rr = r[0] * r[1];
-        if equal_area {
+        if let Some(rule) = rule {
             for st in &mut stations {
-                gn_station_thumbweight(k, n, rr, st)?;
+                gn_station_thumbweight(k, rule, n, rr, st)?;
             }
         }
-        let mut vary = varying(n, r, &stations, equal_area);
+        let mut vary = varying(n, r, &stations, rule);
         // a span's certificate worked out ahead ([`SpanAhead`]). A face that is a blend by its
         // definition keeps the stations it solved, each at the middle of a piece of its net and so
         // the same whichever span asks first: a span ahead solves them on a copy of its own
@@ -2749,7 +2817,7 @@ impl GnSectionFsg {
         let defs_ahead = any_defs.then(|| defs.clone());
         let certify_ahead = |wk: &Kernel, a: &GnStation, b: &GnStation, item: &AheadItem<'_>| {
             let before = wk.blend_counts.get();
-            let mut copy = equal_area.then(|| item.vary.clone());
+            let mut copy = rule.is_some().then(|| item.vary.clone());
             let mut own_defs = defs_ahead.clone();
             let mut reuse = SpanReuse {
                 inherit: item.inherit,
@@ -2951,7 +3019,11 @@ impl GnSectionFsg {
                             side,
                             self.order,
                             target,
-                            if equal_area { Some(&mut vary) } else { None },
+                            if rule.is_some() {
+                                Some(&mut vary)
+                            } else {
+                                None
+                            },
                             law,
                             if any_defs { Some(&mut defs) } else { None },
                             &mut reuse,
@@ -3078,8 +3150,8 @@ impl GnSectionFsg {
                 let mut st = solve_top(
                     k, faces, center, mid, seed, r, side, tr, tol_mid, n, None, false, law,
                 )?;
-                if equal_area {
-                    gn_station_thumbweight(k, n, rr, &mut st)?;
+                if let Some(rule) = rule {
+                    gn_station_thumbweight(k, rule, n, rr, &mut st)?;
                 }
                 next.push(st);
                 next_bounds.push(-1.0);
@@ -3113,7 +3185,8 @@ impl GnSectionFsg {
     /// `ContactOrderAt`: the order of contact k of this section with face `rail` (0 or 1)
     /// at the station of the centre line's parameter `s`: the power at which the section
     /// stands off the face, `c s^k`. The coefficient of `t^(n+1)` in the standoff along the
-    /// face's normal `N_i` is `[(T_o(0) - rho_i) - c_i,n+1 (-1/(1 - w))^(n+1)] . N_i`:
+    /// face's normal `N_i` is `[e (T_o(0) - rho_i) - c_i,n+1 (-1/(1 - w))^(n+1)] . N_i`, e the
+    /// crossing's own coefficient of `t^(n+1)` there ([`Crossing::leaving`], 1 for the plain one):
     /// `k = n + 1` where it is not zero, `n + 2` where it is (two planes).
     ///
     /// # Errors
@@ -3203,7 +3276,8 @@ impl GnSectionFsg {
         let cn = at_vs(ci, n);
         let tau = cn - ni * cn.dot(ni);
         let n1 = at_vs(nci, 1);
-        let coef = ((t_o - foot(&at, i, 0, 0)) - foot(&at, i, 0, n + 1) * scale).dot(ni)
+        let leaving = WedgeRule::crossing_of(WedgeRule::of(self.thumbweight)).leaving();
+        let coef = ((t_o - foot(&at, i, 0, 0)) * leaving - foot(&at, i, 0, n + 1) * scale).dot(ni)
             - tau.dot(n1) * scale;
         let size = foot(&at, 0, 0, 0).distance(foot(&at, 1, 0, 0));
         Ok(if coef.abs() > 1.0e-9 * smax(1.0, size) {
@@ -3497,6 +3571,8 @@ fn add_counts(k: &Kernel, more: &BlendCounts) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::blend::fillet_section::form::{binom, gn_form_t};
+    use crate::blend::fillet_section::tay::gn_area_sum;
     use crate::geom::extent2d::Extent2d;
     use crate::math::Vec2;
     use crate::surface::plane::Plane;
@@ -3703,6 +3779,317 @@ mod tests {
         // radii that coincide or oppose: no wedge
         assert!(g.thumbweight_at(&k, 1.0).is_err());
         assert!(g.thumbweight_at(&k, -1.0).is_err());
+    }
+
+    /// The order-`n` section at `w` between two planes `alpha` apart, for a ball of radius `r`:
+    /// its curvature at `t`, from the point's first two derivatives by its own formula
+    /// (`S = f T1(1 - p1) + (1 - f) T2(p2)`, `T_i(u) = u e_i`), each factor differentiated by hand.
+    fn curvature_between_planes(n: usize, w: f64, alpha: f64, r: f64, t: f64) -> f64 {
+        // a(t) = f(t) (1 - p1(t)), its value and first two derivatives
+        let a = |t: f64| -> [f64; 3] {
+            let m = (n + 1) as f64;
+            let p = |b: f64, k: f64| det::powi(b, k as i32);
+            // f = A / (A + B)
+            let (av, bv) = (p(1.0 - t, m), p(t, m));
+            let (a1, b1) = (-m * p(1.0 - t, m - 1.0), m * p(t, m - 1.0));
+            let (a2, b2) = (
+                m * (m - 1.0) * p(1.0 - t, m - 2.0),
+                m * (m - 1.0) * p(t, m - 2.0),
+            );
+            let (q, q1, q2) = (av + bv, a1 + b1, a2 + b2);
+            let f = av / q;
+            let f1 = (a1 - f * q1) / q;
+            let f2 = (a2 - 2.0 * f1 * q1 - f * q2) / q;
+            // g = 1 - p1 = (1 - w) (1 - t) / (1 - w + w t)
+            let d = 1.0 - w + w * t;
+            let g = (1.0 - w) * (1.0 - t) / d;
+            let g1 = -(1.0 - w) / (d * d);
+            let g2 = 2.0 * w * (1.0 - w) / (d * d * d);
+            [f * g, f1 * g + f * g1, f2 * g + 2.0 * f1 * g1 + f * g2]
+        };
+        let (h, v) = (a(t), a(1.0 - t));
+        let half = 0.5 * alpha;
+        let reach = r * det::cos(half) / det::sin(half);
+        // along the bisector and square to it
+        let x1 = reach * det::cos(half) * (h[1] - v[1]);
+        let x2 = reach * det::cos(half) * (h[2] + v[2]);
+        let y1 = reach * det::sin(half) * (h[1] + v[1]);
+        let y2 = reach * det::sin(half) * (h[2] - v[2]);
+        let speed = (x1 * x1 + y1 * y1).sqrt();
+        (x1 * y2 - y1 * x2).abs() / (speed * speed * speed)
+    }
+
+    /// A lead-in's thumbweight ([`GN_THUMBWEIGHT_LEAD_IN`]) is what its rule says, on every wedge:
+    /// the section's middle is the middle of the circular round of the ball's radius over the
+    /// lead-in. Its curvature leaves the planes at their own (0) with no slope, and on edges up to
+    /// a right angle climbs to one peak in the middle without falling back on the way; on the
+    /// flattest it is within 5 % of its peak there. The section on the ball's own rails
+    /// ([`GN_THUMBWEIGHT_EQUAL_AREA`]) passes a circle's by over half beside the faces of a square
+    /// edge and sags in the middle.
+    #[test]
+    fn a_lead_in_climbs_to_one_peak_where_it_touches_its_round() {
+        const SAMPLES: u32 = 2000;
+        let round = 2.0;
+        let ball = GN_LEAD_IN * round;
+        let k = Kernel::default();
+        // from one face to the middle
+        let climb = |w: f64, alpha: f64, r: f64| -> Vec<f64> {
+            (0..=SAMPLES)
+                .map(|i| {
+                    curvature_between_planes(
+                        2,
+                        w,
+                        alpha,
+                        r,
+                        0.5 * f64::from(i) / f64::from(SAMPLES),
+                    )
+                })
+                .collect()
+        };
+        let most = |c: &[f64]| c.iter().copied().fold(0.0_f64, f64::max);
+        for degrees in [
+            30.0_f64, 45.0, 60.0, 75.0, 90.0, 105.0, 120.0, 135.0, 150.0, 165.0, 175.0,
+        ] {
+            let alpha = degrees.to_radians();
+            let half = det::sin(0.5 * alpha);
+            let mut section = 0.0;
+            for n in 2..=GN_MAX_ORDER {
+                let g = GnSectionFsg::new(n, GN_THUMBWEIGHT_LEAD_IN);
+                // the angle between the ball's radii to its contacts is pi - alpha
+                let w = g.thumbweight_at(&k, det::cos(PI - alpha)).unwrap();
+                assert!(w < 1.0, "{degrees} n {n}: {w}");
+                // both rails' points are d from the edge, and p1 = 1 / (2 - w) at the middle
+                let d = ball * det::cos(0.5 * alpha) / half;
+                let middle = d * det::cos(0.5 * alpha) * (1.0 - 1.0 / (2.0 - w));
+                let circle = round / half - round;
+                assert!(
+                    (middle - circle).abs() < 1e-12 * circle.max(1.0),
+                    "{degrees} n {n}: {middle} from the edge, the round's {circle}"
+                );
+                if n == 2 {
+                    section = w;
+                }
+            }
+            let c = climb(section, alpha, ball);
+            let (from, peak, middle) = (c[0], most(&c), c[c.len() - 1]);
+            assert!(from < 1e-12, "{degrees}: {from}");
+            // no slope at the face: a tenth of the step's curvature a linear start would have
+            assert!(c[1] < 1e-4 * peak, "{degrees}: {} of {peak}", c[1]);
+            assert!(middle >= 0.95 * peak, "{degrees}: {middle} of {peak}");
+            if degrees <= 90.0 {
+                assert!(c.windows(2).all(|p| p[0] < p[1] + 1e-12), "{degrees}");
+            }
+        }
+        // a square edge: (1 - w) / (2 - w) = 1 / (1.91 (1 + 1 / sqrt 2)) and the curvature in the
+        // middle, both worked out apart from this code to 40 digits
+        let w = GnSectionFsg::new(2, GN_THUMBWEIGHT_LEAD_IN)
+            .thumbweight_at(&k, 0.0)
+            .unwrap();
+        assert!((w - 0.557_634_467_527_179_3).abs() < 1e-14, "{w}");
+        let peak = curvature_between_planes(2, w, 0.5 * PI, ball, 0.5) * round;
+        assert!((peak - 1.178_331_274_932_517_9).abs() < 1e-12, "{peak}");
+        // and what it replaces: tight beside the faces, flat in the middle
+        let equal = GnSectionFsg::equal_area_thumbweight(2, 0.5 * PI).unwrap();
+        let c = climb(equal, 0.5 * PI, round);
+        assert!(most(&c) * round > 1.6);
+        assert!(c[c.len() - 1] * round < 0.75);
+    }
+
+    /// A sketch's lead-in round between two lines is this section between two planes, however long
+    /// its lead-in: the same start on each side, and the same curve at every parameter.
+    #[test]
+    fn a_sketch_lead_in_is_this_section_between_two_planes() {
+        let k = Kernel::default();
+        for (lead_in, degrees) in [1.182, 1.273, 1.455, GN_LEAD_IN, 3.73]
+            .into_iter()
+            .flat_map(|l| [20.0_f64, 60.0, 90.0, 135.0, 170.0].map(|d| (l, d)))
+        {
+            let alpha = degrees.to_radians();
+            let half = 0.5 * alpha;
+            let rule = WedgeRule::SharedMiddle { lead_in };
+            let w = GnSectionFsg::new(2, rule.thumbweight())
+                .thumbweight_at(&k, det::cos(PI - alpha))
+                .unwrap();
+            let round = cad_geom::lead_in::LeadIn::opening(half, lead_in).unwrap();
+            let start = round.start(2.0);
+            let ball = lead_in * 2.0 * det::cos(half) / det::sin(half);
+            assert!((start - ball).abs() < 1e-12 * ball, "{lead_in} {degrees}");
+            // both as shares of the way out along the sides: the share of the first side's end,
+            // the section's from the form the kernel builds its surface by (its weights, and the
+            // first jets of face 0: the rail's point a share of 1 out, with a slope of 1)
+            let form = gn_form_t(2, rule.crossing(), w);
+            let share = |t: f64| {
+                let over = |c: &[f64]| bernstein(c, t);
+                (over(&form.g[0][0]) + over(&form.g[0][1])) / over(&form.w)
+            };
+            let weights = round.weights();
+            let end = cad_values::Vec2::new(1.0, 0.0);
+            let [near, far] = round.inner(cad_values::Vec2::ZERO, end).map(|p| p.x);
+            let along = [1.0, near, far, 0.0, 0.0, 0.0, 0.0];
+            let on: Vec<f64> = weights.iter().zip(along).map(|(w, x)| w * x).collect();
+            for i in 0..=100 {
+                let t = f64::from(i) / 100.0;
+                let got = bernstein(&on, t) / bernstein(&weights, t);
+                assert!(
+                    (got - share(t)).abs() < 1e-14,
+                    "{lead_in} {degrees} at {t}: {got} for {}",
+                    share(t)
+                );
+            }
+        }
+    }
+
+    /// The Bernstein sum of `c` at `t`.
+    fn bernstein(c: &[f64], t: f64) -> f64 {
+        let n = c.len() - 1;
+        c.iter()
+            .enumerate()
+            .map(|(j, x)| {
+                let (up, down) = (i32::try_from(j).unwrap(), i32::try_from(n - j).unwrap());
+                x * binom(n, j) * det::powi(t, up) * det::powi(1.0 - t, down)
+            })
+            .sum()
+    }
+
+    /// A short lead-in's section still meets both faces to order 2 and no more, climbs to one peak
+    /// in the middle on edges up to a right angle, and leaves less room: it starts its lead-in times
+    /// the round's own start out. With the plain crossing the same section sags in the middle.
+    #[test]
+    fn a_short_lead_in_climbs_to_one_peak_too() {
+        const SAMPLES: u32 = 1000;
+        let k = Kernel::default();
+        // the section's curvature on planes that open by `alpha`, by differences of its form
+        let climb = |crossing: Crossing, w: f64, alpha: f64, start: f64| -> Vec<f64> {
+            let form = gn_form_t(2, crossing, w);
+            let (sin, cos) = det::sin_cos(0.5 * alpha);
+            let share = |t: f64| {
+                let over = |c: &[f64]| bernstein(c, t);
+                (over(&form.g[0][0]) + over(&form.g[0][1])) / over(&form.w)
+            };
+            let at = |t: f64| {
+                let (a, b) = (start * share(t), start * share(1.0 - t));
+                Point2::new((a + b) * cos, (a - b) * sin)
+            };
+            let h = 1.0 / f64::from(2 * SAMPLES);
+            (1..=SAMPLES)
+                .map(|i| {
+                    let t = h * f64::from(i);
+                    let (p, q, r) = (at(t - h), at(t), at(t + h));
+                    // through three points: 4 times their triangle over its sides
+                    let (a, b, c) = (q - p, r - q, r - p);
+                    2.0 * (a.x * b.y - a.y * b.x).abs() / (a.length() * b.length() * c.length())
+                })
+                .collect()
+        };
+        let sags = |c: &[f64]| c.windows(2).any(|p| p[1] < p[0] * (1.0 - 1e-6));
+        // the peak on edges of 30, 60 and 90 degrees over the round's own curvature, worked out
+        // apart from this code from the section's formula
+        for (lead_in, peaks) in [
+            (1.182, [1.4438, 1.1422, 1.0390]),
+            (1.273, [1.5606, 1.1783, 1.0515]),
+            (1.455, [1.7316, 1.2374, 1.0777]),
+        ] {
+            let rule = WedgeRule::SharedMiddle { lead_in };
+            assert_ne!(rule.crossing(), Crossing::Plain);
+            for (degrees, want) in [30.0_f64, 60.0, 90.0].into_iter().zip(peaks) {
+                let alpha = degrees.to_radians();
+                let w = GnSectionFsg::new(2, rule.thumbweight())
+                    .thumbweight_at(&k, det::cos(PI - alpha))
+                    .unwrap();
+                let start = lead_in * det::cos(0.5 * alpha) / det::sin(0.5 * alpha);
+                let c = climb(rule.crossing(), w, alpha, start);
+                assert!(!sags(&c), "{lead_in} {degrees}");
+                let peak = c[c.len() - 1];
+                assert!(
+                    c[0] < 0.01 * peak,
+                    "{lead_in} {degrees}: {} of {peak}",
+                    c[0]
+                );
+                assert!((peak - want).abs() < 1e-3, "{lead_in} {degrees}: {peak}");
+                if degrees >= 90.0 {
+                    assert!(sags(&climb(Crossing::Plain, w, alpha, start)), "{lead_in}");
+                }
+            }
+        }
+        assert_eq!(
+            WedgeRule::SharedMiddle {
+                lead_in: GN_LEAD_IN
+            }
+            .crossing(),
+            Crossing::Plain
+        );
+    }
+
+    /// [`GN_LEAD_IN`] is the lead-in that bends least on a square edge: the integral of the
+    /// curvature's square along the section, all of them through one round's middle, is more a
+    /// hundredth to either side of 1.914.
+    #[test]
+    fn the_lead_in_is_the_one_that_bends_least() {
+        const STEPS: u32 = 4000;
+        let k = Kernel::default();
+        let bending = |lead_in: f64| {
+            let w = GnSectionFsg::new(2, 2.0 * lead_in)
+                .thumbweight_at(&k, 0.0)
+                .unwrap();
+            let at = |t: f64| {
+                let f = |t: f64| {
+                    let (a, b) = (det::powi(1.0 - t, 3), det::powi(t, 3));
+                    a / (a + b) * (1.0 - t / (1.0 - w + w * t))
+                };
+                Point2::new(lead_in * f(t), lead_in * f(1.0 - t))
+            };
+            // the midpoint rule; the lengths by the chords of its steps
+            (0..STEPS)
+                .map(|i| {
+                    let t = |j: f64| (f64::from(i) + j) / f64::from(STEPS);
+                    let c = curvature_between_planes(2, w, 0.5 * PI, lead_in, t(0.5));
+                    c * c * (at(t(1.0)) - at(t(0.0))).length()
+                })
+                .sum::<f64>()
+        };
+        let least = bending(1.914);
+        assert!(bending(1.904) > least && bending(1.924) > least);
+        assert!((GN_LEAD_IN - 1.914).abs() < 0.005);
+    }
+
+    /// Which thumbweights name a rule, and that each rule's own number gives it back.
+    #[test]
+    fn a_thumbweight_names_its_rule() {
+        assert_eq!(
+            WedgeRule::of(GN_THUMBWEIGHT_EQUAL_AREA),
+            Some(WedgeRule::EqualArea)
+        );
+        let lead = WedgeRule::SharedMiddle {
+            lead_in: GN_LEAD_IN,
+        };
+        assert_eq!(WedgeRule::of(GN_THUMBWEIGHT_LEAD_IN), Some(lead));
+        let short = WedgeRule::SharedMiddle { lead_in: 1.182 };
+        for rule in [WedgeRule::EqualArea, lead, short] {
+            assert_eq!(WedgeRule::of(rule.thumbweight()), Some(rule));
+        }
+        for w in [
+            f64::NEG_INFINITY,
+            -3.0,
+            0.0,
+            0.5,
+            1.0,
+            1.5,
+            2.0 * GN_MAX_LEAD_IN + 1.0,
+            f64::INFINITY,
+            f64::NAN,
+        ] {
+            assert_eq!(WedgeRule::of(w), None, "{w}");
+        }
+        assert!(GnSectionFsg::is_valid(2, GN_THUMBWEIGHT_LEAD_IN));
+        for w in [
+            1.0,
+            1.5,
+            2.0 * GN_MAX_LEAD_IN + 1.0,
+            f64::INFINITY,
+            f64::NAN,
+        ] {
+            assert!(!GnSectionFsg::is_valid(2, w), "{w}");
+        }
     }
 
     /// The marker, passed by name, selects the equal area section: its thumbweight is

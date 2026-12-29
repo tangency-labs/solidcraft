@@ -15,6 +15,7 @@
 
 use solidcore_record::Vec3;
 
+use crate::blend::G2Section;
 use crate::blend_variable::RadiusSpline;
 use crate::body::Body;
 use crate::{FilletTurn, KernelError, Result};
@@ -73,8 +74,8 @@ pub(crate) fn fillet_setback(body: &Body, edges: &[Vec3], radius: f64, setbacks:
 /// Curvature-continuous rounds ([`fillet_g2`]) whose corners at `setbacks` are set back and
 /// filled by solidcore's setback corner: for these sections its fill meets the rounds, the faces
 /// and its own parts to the second order ([`crate::fillet_g2_with_g2_corners`]).
-pub(crate) fn fillet_g2_setback(body: &Body, edges: &[Vec3], radius: f64, setbacks: &[(Vec3, f64)]) -> Result<Body> {
-    imp::blend_setback(body, Kind::Curvature, edges, &vec![radius; edges.len()], setbacks)
+pub(crate) fn fillet_g2_setback(body: &Body, edges: &[Vec3], radius: f64, setbacks: &[(Vec3, f64)], section: G2Section) -> Result<Body> {
+    imp::blend_setback(body, Kind::Curvature(section), edges, &vec![radius; edges.len()], setbacks)
 }
 
 /// Where the rounds' contact lines meet at the corner nearest `corner` with rounds of `radius`
@@ -96,20 +97,27 @@ pub(crate) struct OpenCorners {
 /// [`fillet_setback`] with each set-back corner left open: SMLib builds the rounds up to the
 /// corners' setback sections and the curves on the faces between them, and leaves out the patch
 /// that would fill each corner, for the caller to fill.
-/// `curvature`: the rounds' sections are curvature-continuous ([`fillet_g2`]), else circular.
-pub(crate) fn fillet_setback_open(body: &Body, edges: &[Vec3], radius: f64, setbacks: &[(Vec3, f64)], curvature: bool) -> Result<OpenCorners> {
-    let kind = if curvature { Kind::Curvature } else { Kind::Round(FilletTurn::Mitre) };
+/// `curvature`: the rounds' curvature-continuous section ([`fillet_g2`]), or `None`, circular.
+pub(crate) fn fillet_setback_open(
+    body: &Body,
+    edges: &[Vec3],
+    radius: f64,
+    setbacks: &[(Vec3, f64)],
+    curvature: Option<G2Section>,
+) -> Result<OpenCorners> {
+    let kind = curvature.map_or(Kind::Round(FilletTurn::Mitre), Kind::Curvature);
     imp::blend_setback_open(body, kind, edges, &vec![radius; edges.len()], setbacks)
 }
 
-/// Curvature-continuous rounds with the setback of a round of `radius` ([`crate::fillet_g2`]).
-pub(crate) fn fillet_g2(body: &Body, edges: &[Vec3], radius: f64) -> Result<Body> {
-    fillet_g2_removing(body, edges, radius).map(|(b, _)| b)
+/// Curvature-continuous rounds of `radius`, their cross-section `section` ([`crate::fillet_g2`],
+/// [`crate::fillet_lead_in`]).
+pub(crate) fn fillet_g2(body: &Body, edges: &[Vec3], radius: f64, section: G2Section) -> Result<Body> {
+    fillet_g2_removing(body, edges, radius, section).map(|(b, _)| b)
 }
 
 /// [`fillet_g2`], with the picks whose edges a larger, overflowing round removed whole.
-pub(crate) fn fillet_g2_removing(body: &Body, edges: &[Vec3], radius: f64) -> Result<(Body, Vec<Vec3>)> {
-    let (b, dropped) = imp::blend_dropping(body, "G2 fillet", Kind::Curvature, edges, &vec![radius; edges.len()], false)?;
+pub(crate) fn fillet_g2_removing(body: &Body, edges: &[Vec3], radius: f64, section: G2Section) -> Result<(Body, Vec<Vec3>)> {
+    let (b, dropped) = imp::blend_dropping(body, "G2 fillet", Kind::Curvature(section), edges, &vec![radius; edges.len()], false)?;
     Ok((b, gone(edges, dropped)))
 }
 
@@ -230,7 +238,8 @@ pub(crate) fn edge_still_at(body: &Body, at: Vec3) -> bool {
 enum Kind {
     /// Constant-radius rounds, turning at side edges as the [`FilletTurn`] says.
     Round(FilletTurn),
-    Curvature,
+    /// Curvature-continuous rounds of this section.
+    Curvature(G2Section),
     Chord,
     Chamfer,
 }
@@ -242,7 +251,7 @@ mod imp {
     use solidcore_record::Vec3;
     use solidcraft_smlib::{Blend, Brep, ChamferSecond, Error as SmError, Turn};
 
-    use super::Kind;
+    use super::{G2Section, Kind};
     use crate::blend_corner::OnRecord;
     use crate::blend_variable::RadiusSpline;
     use crate::body::Body;
@@ -423,7 +432,8 @@ mod imp {
     fn blend_kind(kind: Kind) -> Blend {
         match kind {
             Kind::Round(_) => Blend::Round,
-            Kind::Curvature => Blend::Curvature,
+            Kind::Curvature(G2Section::EqualArea) => Blend::Curvature,
+            Kind::Curvature(G2Section::LeadIn(reach)) => Blend::LeadIn(reach),
             Kind::Chord => Blend::Chord,
             Kind::Chamfer => Blend::Chamfer,
         }

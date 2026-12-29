@@ -1192,6 +1192,8 @@ impl<'a> SketchPointVisibility<'a> {
             let interior = curve.kind.point_ids().into_iter().filter(|i| ends.is_none_or(|(a, b)| *i != a && *i != b));
             hidden.extend(interior.filter_map(|i| sk.points.get(i).map(|p| p.id.as_str())));
         }
+        // A lead-in round's helper points lie off it, beside and at the corner it rounds.
+        hidden.extend(sk.lead_in_own_points().into_iter().filter_map(|i| sk.points.get(i).map(|p| p.id.as_str())));
         // The points of a projected curve that pieces were cut from (#8979), where no other curve
         // uses them: the trimmed-away end of a projected edge is not there to snap to.
         let sources = sk.cut_sources();

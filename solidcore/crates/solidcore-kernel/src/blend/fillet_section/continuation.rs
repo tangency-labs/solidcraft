@@ -12,6 +12,9 @@
 //!
 //! Not upstream. Deviations: none. No recursion.
 
+use super::definition_box::bern_range_over;
+use super::form::Crossing;
+use super::interval::Ivl;
 use crate::error::blend::{BlendFailure, SectionLimit, SectionProof};
 use crate::error::{Result, SolidError};
 use crate::math::det;
@@ -21,12 +24,13 @@ use crate::surface::extend::ExtendRefusal;
 
 const OP: &str = "surface::extend::Surface::extended_by_distance";
 
-/// The section's degree in t: the chord's 1, the circle's 2, a G^n section's `3 n + 1`.
-pub(crate) fn section_degree(order: u32) -> usize {
+/// The section's degree in t: the chord's 1, the circle's 2, a G^n section's `3 n + 1`, or its
+/// `crossing`'s ([`Crossing::degree`]).
+pub(crate) fn section_degree(order: u32, crossing: Crossing) -> usize {
     match order {
         0 => 1,
         1 => 2,
-        n => 3 * n as usize + 1,
+        n => crossing.degree(n as usize),
     }
 }
 
@@ -44,13 +48,14 @@ pub(crate) fn growth(m: usize, x: f64, (w_hi, w_lo): (f64, f64), (v_hi, v_lo): (
 /// outward. The chord's is 1; the circle's `1 - 2 t (1 - t) (1 - c)` is at most
 /// `1 + 2 max(0, t (t - 1))` (1 on `[0, 1]`) and at least 1 off `(0, 1)`, above 1/2 on it;
 /// a G^n section's is [`gn_weight_range`] over `thumbweight()`, the thumbweight's proved
-/// `[lo, hi]` (asked for only by a G^n section).
+/// `[lo, hi]`, for its `crossing` (both asked for only by a G^n section).
 ///
 /// # Errors
 ///
 /// Those of `thumbweight` and [`gn_weight_range`].
 pub(crate) fn section_weight_range(
     order: u32,
+    crossing: Crossing,
     certified: [f64; 2],
     ext: [f64; 2],
     thumbweight: impl FnOnce() -> Result<[f64; 2]>,
@@ -75,7 +80,7 @@ pub(crate) fn section_weight_range(
                     "the thumbweight is not enclosed over the section",
                 ));
             }
-            gn_weight_range(n as usize, certified, ext, w)
+            gn_weight_range(n as usize, crossing, certified, ext, w)
         }
     }
 }
@@ -88,7 +93,18 @@ pub(crate) fn section_weight_range(
 /// `C` are bilinear in `(t, w)`, so their extremes on a box are at its corners. A corner of
 /// the extension's box where `B` or `C` is not positive is a weight that vanishes there:
 /// refused ([`ExtendRefusal::WeightVanishes`]).
-fn gn_weight_range(n: usize, src: [f64; 2], ext: [f64; 2], w: [f64; 2]) -> Result<(f64, f64)> {
+///
+/// A soft `crossing`'s `A = a + b` ([`Crossing::sides`]) does not grow with `|t - 1/2|` all the way
+/// (past the section it comes down again, and to zero), so its range on an interval is the hull of
+/// its Bernstein coefficients there ([`bern_range_over`], rounded outward itself), and an `A` not
+/// proved positive over the extension's is refused the same.
+fn gn_weight_range(
+    n: usize,
+    crossing: Crossing,
+    src: [f64; 2],
+    ext: [f64; 2],
+    w: [f64; 2],
+) -> Result<(f64, f64)> {
     let exp = i32::try_from(n).map_err(|_| {
         SolidError::blend(
             OP,
@@ -132,18 +148,32 @@ fn gn_weight_range(n: usize, src: [f64; 2], ext: [f64; 2], w: [f64; 2]) -> Resul
     };
     let (bs, cs) = corners(src);
     let mag = |x: &[f64; 4]| x.iter().fold(0.0_f64, |m, v| m.max(v.abs()));
-    let hi = a(far(src)) * det::powi(mag(&bs), exp) * det::powi(mag(&cs), exp);
+    let vanishes = || SolidError::ExtendRefused {
+        operation: OP,
+        refusal: ExtendRefusal::WeightVanishes,
+        distance: None,
+    };
+    let (a_hi, a_lo) = match crossing {
+        Crossing::Plain => (a(far(src)), a(near(ext))),
+        Crossing::Soft(_) => {
+            let [first, second] = crossing.sides::<Ivl>(n);
+            let sum: Vec<Ivl> = first.iter().zip(&second).map(|(&x, &y)| x + y).collect();
+            let over = |[x, y]: [f64; 2]| bern_range_over(&sum, Ivl::new(x, y));
+            let (Some(over_src), Some(over_ext)) = (over(src), over(ext)) else {
+                return Err(vanishes());
+            };
+            (over_src.mag(), over_ext.lo)
+        }
+    };
+    let hi = a_hi * det::powi(mag(&bs), exp) * det::powi(mag(&cs), exp);
     let (be, ce) = corners(ext);
     let least = |x: &[f64; 4]| x.iter().fold(f64::INFINITY, |m, &v| m.min(v));
     let (bl, cl) = (least(&be), least(&ce));
-    if !(bl > 0.0 && cl > 0.0) {
-        return Err(SolidError::ExtendRefused {
-            operation: OP,
-            refusal: ExtendRefusal::WeightVanishes,
-            distance: None,
-        });
+    // (a plain `A` is positive everywhere)
+    if !(bl > 0.0 && cl > 0.0) || (crossing != Crossing::Plain && a_lo <= 0.0) {
+        return Err(vanishes());
     }
-    let lo = a(near(ext)) * det::powi(bl, exp) * det::powi(cl, exp);
+    let lo = a_lo * det::powi(bl, exp) * det::powi(cl, exp);
     // each a product of 3 n + 2 roundings at most: up and down by gamma_(4 n + 8)
     let g = gamma(4 * n + 8);
     let (hi, lo) = (hi * (1.0 + g), lo * (1.0 - g));
@@ -191,7 +221,8 @@ mod tests {
     #[test]
     fn a_weight_not_proved_positive_is_a_typed_failure() {
         // A(t) is inf - inf at t = 1e200: the weight's bound is not finite
-        let error = gn_weight_range(2, [1e200, 1e200], [0.5, 0.5], [0.5, 0.5]).unwrap_err();
+        let error = gn_weight_range(2, Crossing::Plain, [1e200, 1e200], [0.5, 0.5], [0.5, 0.5])
+            .unwrap_err();
         assert_eq!(
             error,
             SolidError::blend(
@@ -200,5 +231,43 @@ mod tests {
             )
         );
         assert_eq!(error.upstream_status(), Some(crate::error::SM_ERR));
+    }
+
+    /// A soft crossing's weight stays inside its range over a source and an extension past either
+    /// rail, and one that comes down to zero past the section is refused, not taken as growing.
+    #[test]
+    fn a_soft_crossings_weight_is_inside_its_range() {
+        for n in 2..=4_usize {
+            for e in [1.0, 1.4, 3.0, 7.5, 16.0] {
+                let crossing = Crossing::Soft(e);
+                let w = [0.2, 0.3];
+                let weight = |t: f64, w: f64| {
+                    let exp = i32::try_from(n).unwrap();
+                    let s = 1.0 - t;
+                    let a =
+                        det::powi(s, exp + 1) * (s + e * t) + det::powi(t, exp + 1) * (t + e * s);
+                    a * det::powi(1.0 - w + w * t, exp) * det::powi(1.0 - w * t, exp)
+                };
+                for ext in [[-0.02, 0.0], [1.0, 1.05], [0.4, 1.02]] {
+                    let (hi, lo) = gn_weight_range(n, crossing, [0.0, 1.0], ext, w).unwrap();
+                    assert!(lo > 0.0 && hi.is_finite());
+                    for i in 0..=50 {
+                        let u = f64::from(i) / 50.0;
+                        for wt in [w[0], 0.25, w[1]] {
+                            assert!(weight(u, wt) <= hi, "{n} {e} {u}");
+                            let t = ext[0] + (ext[1] - ext[0]) * u;
+                            assert!(weight(t, wt) >= lo, "{n} {e} {t}: {lo}");
+                        }
+                    }
+                }
+                // far enough out `1 - t + e t` is negative before the first rail, and the
+                // weight with it
+                if e >= 3.0 {
+                    assert!(weight(-1.5, w[0]) < 0.0);
+                    let far = gn_weight_range(n, crossing, [0.0, 1.0], [-1.5, 0.0], w);
+                    assert!(far.is_err(), "{n} {e}: {far:?}");
+                }
+            }
+        }
     }
 }

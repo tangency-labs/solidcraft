@@ -241,7 +241,9 @@ pub static COMMANDS: &[CommandSpec] = &[
             "type: full_round takes three flat faces on one solid in order: side, end to round, parallel side. The sides set the radius. Omit edges, between_faces and all size and edge options; ",
             "tangent_chain?: bool (omit for full_round, default false with between_faces, true otherwise: each picked edge's tangent chain is rounded with it; false: exactly the picked edges); ",
             "body?: the body the edges are on (without it, each point is looked up on every placed body, shown or hidden, and a point on edges of 2 bodies is refused, naming them); ",
-            "type?: constant|curvature (alias g2: matches the curvature of both faces, including along a closed spline edge or between lofted spline faces, with the same section area as a circular round between planes. The radius sets the equivalent circular setback. Exact fit only)|chord (radius is the width across)|two_distance (a tangent conic between two face setbacks)|variable (radius at the end nearest start, radius2 at the other; one end may be 0, where the round closes to the corner)|spline (the radius along the edge is a clamped B-spline from the end nearest start: radius is its first control radius, radii the rest, knots its knot vector from 0 to 1; one end may be 0); a variable or spline radius runs along each picked edge's whole tangent chain when tangent_chain is on and the chain has two ends (a chain that closes on itself takes the picked edge alone); ",
+            "type?: constant|curvature (alias g2: matches the curvature of both faces, including along a closed spline edge or between lofted spline faces, its section as `profile` says. Exact fit only)|chord (radius is the width across)|two_distance (a tangent conic between two face setbacks)|variable (radius at the end nearest start, radius2 at the other; one end may be 0, where the round closes to the corner)|spline (the radius along the edge is a clamped B-spline from the end nearest start: radius is its first control radius, radii the rest, knots its knot vector from 0 to 1; one end may be 0); a variable or spline radius runs along each picked edge's whole tangent chain when tangent_chain is on and the chain has two ends (a chain that closes on itself takes the picked edge alone); ",
+            "profile?: lead_in|equal_area (with type: curvature. lead_in, the default: the section touches a circular fillet of the radius in the middle and the curvature climbs to one peak there from each face, so the fillet reaches about 1.91 times as far over its faces as the circular one, or as lead_in says; equal_area: between the lines where a circular fillet of the radius meets the faces, with that fillet's area, as fillets in designs saved before the option are built); ",
+            "lead_in?: number or expr (with type: curvature and profile: lead_in. How long the lead-in is over the usual one, 0.2 to 3, default 1: shorter where there is little room, the curvature still climbing to one peak in the middle at the same radius. On a square edge the fillet starts 1 + 0.91 x lead_in radii from the edge: 1.91 at 1, 1.46 at 0.5, 1.18 at 0.2); ",
             "distance?, distance2?: two positive setback expressions with type: two_distance; flip?: bool swaps their faces; ",
             "radius2?; ",
             "start?: [x,y,z]; ",
@@ -4604,6 +4606,54 @@ fn between_face_picks(s: &Session, p: &Value, cmd: &str) -> Result<(EdgePicks, V
     Ok((picks, faces))
 }
 
+/// `profile` and `lead_in`, the section of a curvature-continuous round (`curvature`: this one is)
+/// and how long its lead-in is over the usual one's length: what a new one gets when not given. The
+/// other types have the one section each and take neither; they read as a design saved without them
+/// does.
+pub(super) fn curvature_section(s: &Session, p: &Value, curvature: bool, cmd: &str) -> Result<(solidcraft_doc::CurvatureProfile, Option<Expr>)> {
+    use solidcraft_doc::CurvatureProfile;
+    let given = match str_(p, "profile").map(str::to_ascii_lowercase).as_deref() {
+        None => None,
+        Some("lead_in") => Some(CurvatureProfile::LeadIn),
+        Some("equal_area") => Some(CurvatureProfile::EqualArea),
+        Some(o) => return Err(bad(cmd, format!("unknown profile `{o}` (lead_in or equal_area)"))),
+    };
+    let lead_in = lead_in_length(s, p, cmd)?;
+    if !curvature {
+        return match (given, lead_in) {
+            (None, None) => Ok((CurvatureProfile::missing(), None)),
+            (Some(_), _) => Err(bad(cmd, "`profile` is the section of a curvature-continuous fillet: give it with `type: curvature`")),
+            (None, Some(_)) => Err(bad(cmd, "`lead_in` is for a curvature-continuous fillet: give it with `type: curvature`")),
+        };
+    }
+    let profile = given.unwrap_or(CurvatureProfile::NEW);
+    if profile.is_equal_area() && lead_in.is_some() {
+        return Err(bad(cmd, "a fillet with `profile: equal_area` has no lead-in to size: leave `lead_in` out, or give `profile: lead_in`"));
+    }
+    // The usual length is what a fillet without the field has.
+    let usual = |e: &Expr| e.trim().parse::<f64>().is_ok_and(|x| x == 1.0);
+    Ok((profile, lead_in.filter(|e| !usual(e))))
+}
+
+/// `lead_in`: how long a curvature-continuous round's lead-in is, over the usual one's length.
+/// Refused outside what the round is made for; one that a parameter takes there later is refused
+/// where the design rebuilds.
+pub(super) fn lead_in_length(s: &Session, p: &Value, cmd: &str) -> Result<Option<Expr>> {
+    let Some(given) = optional_expr(p, "lead_in", cmd)? else { return Ok(None) };
+    let value = typed_value(&s.doc, &given, Kind::Unitless).map_err(|e| bad(cmd, format!("lead_in: {e}")))?;
+    lead_in_in_range(value, cmd)?;
+    Ok(Some(given))
+}
+
+/// `length`, when it is one a lead-in can have.
+pub(super) fn lead_in_in_range(length: f64, cmd: &str) -> Result<f64> {
+    let [least, most] = cad_geom::lead_in::LENGTHS;
+    if !(least..=most).contains(&length) {
+        return Err(bad(cmd, format!("`lead_in` must be between {least} and {most} (1 is the usual length): it is {length}")));
+    }
+    Ok(length)
+}
+
 fn fillet(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "solid.fillet";
     let kind = str_(p, "type").map(str::to_ascii_lowercase);
@@ -4663,6 +4713,8 @@ fn fillet(s: &mut Session, p: &Value) -> Result<Value> {
         check_expr(s, &radius, Kind::Length, cmd, size_key)?;
         radius
     };
+    // The section of a curvature-continuous round; the other types have the one section each.
+    let (profile, lead_in) = curvature_section(s, p, matches!(kind.as_deref(), Some("curvature" | "g2")), cmd)?;
     let style = match kind.as_deref() {
         None | Some("constant") | Some("rolling_ball") => solidcraft_doc::FilletStyle::Constant,
         Some("full_round") => solidcraft_doc::FilletStyle::FullRound,
@@ -4672,7 +4724,7 @@ fn fillet(s: &mut Session, p: &Value) -> Result<Value> {
             check_expr(s, &distance2, Kind::Length, cmd, "distance2")?;
             solidcraft_doc::FilletStyle::TwoDistance { distance2, flip: bool_(p, "flip").unwrap_or(false) }
         }
-        Some("curvature") | Some("g2") => solidcraft_doc::FilletStyle::Curvature,
+        Some("curvature") | Some("g2") => solidcraft_doc::FilletStyle::Curvature { profile, lead_in },
         Some("variable") => {
             let radius2 = req_expr(cmd, p, "radius2")?;
             check_expr(s, &radius2, Kind::Length, cmd, "radius2")?;

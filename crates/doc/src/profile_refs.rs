@@ -178,6 +178,70 @@ pub(crate) fn whole_profile_indices_in(solved: &[solidcraft_sketch::Profile], na
         .collect()
 }
 
+impl ProfileSel {
+    /// The outlines of picks by their curves, after round ends of slots got the lead-ins `made`
+    /// (`[lead-in, side, arc]`) or lost those `gone` ([`crate::Document::follow_lead_ins`]).
+    pub(crate) fn follow_lead_ins(&mut self, made: &[[String; 3]], gone: &[String]) {
+        // Whether the outline is another one now.
+        let follow = |curves: &mut Vec<String>| {
+            let was = curves.len();
+            curves.retain(|id| !gone.contains(id));
+            let lost = curves.len() != was;
+            let on = |curves: &[String], id: &String| curves.iter().position(|c| c == id);
+            let mut got = false;
+            for [lead, side, arc] in made {
+                if on(curves, lead).is_none()
+                    && on(curves, arc).is_some()
+                    && let Some(at) = on(curves, side)
+                {
+                    curves.insert(at + 1, lead.clone());
+                    got = true;
+                }
+            }
+            if got {
+                // An outline with a free curve in it names each of its curves once.
+                let mut seen = BTreeSet::new();
+                curves.retain(|id| seen.insert(id.clone()));
+            }
+            lost || got
+        };
+        // A list that is kept in order.
+        let sorted = |curves: &mut Vec<String>| {
+            if follow(curves) {
+                curves.sort();
+            }
+        };
+        match self {
+            ProfileSel::Curves { loops, sides, holes } => {
+                for (k, curves) in loops.iter_mut().enumerate() {
+                    // The sides saved with an outline are of the curves it had.
+                    if follow(curves)
+                        && let Some(saved) = sides.get_mut(k)
+                    {
+                        saved.clear();
+                    }
+                }
+                if sides.iter().all(Vec::is_empty) {
+                    sides.clear();
+                }
+                for of in holes {
+                    of.iter_mut().for_each(sorted);
+                    of.sort();
+                }
+            }
+            ProfileSel::WholeBoundaries { profiles } => {
+                for profile in profiles {
+                    sorted(&mut profile.outer);
+                    profile.holes.iter_mut().for_each(sorted);
+                    profile.holes.sort();
+                }
+            }
+            ProfileSel::Mixed { picks } => picks.iter_mut().for_each(|pick| pick.follow_lead_ins(made, gone)),
+            _ => {}
+        }
+    }
+}
+
 fn same_ids(a: &[String], b: &[String]) -> bool {
     if a.len() != b.len() {
         return false;

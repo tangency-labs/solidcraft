@@ -10463,7 +10463,7 @@ fn mirror_of_two_holes_placed_from_edges_makes_both_copies() {
 fn copies_of_a_curvature_or_spline_fillet_keep_its_type() {
     let face_types = |s: &mut Session| run(s, "inspect.measure", json!({}))["bodies"][0]["face_types"].clone();
     let fillets = [
-        json!({"body": "Box", "edges": [[30, 0, 30]], "radius": 8, "type": "curvature", "name": "Round"}),
+        json!({"body": "Box", "edges": [[30, 0, 30]], "radius": 8, "type": "curvature", "profile": "equal_area", "name": "Round"}),
         json!({"body": "Box", "edges": [[30, 0, 30]], "radius": 12, "type": "spline", "start": [0, 0, 30], "radii": ["3"], "knots": [0, 0, 1, 1], "name": "Round"}),
     ];
     let copies = [

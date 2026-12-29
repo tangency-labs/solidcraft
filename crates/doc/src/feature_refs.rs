@@ -41,6 +41,36 @@ impl Document {
     }
 }
 
+impl Document {
+    /// Round ends of slots in sketch `sketch` got the lead-ins `made`, each `[lead-in, side, arc]`
+    /// with the side and the arc it is between now, or lost the lead-ins `gone`: every list of curves
+    /// that runs round such an end, and every profile picked by its curves, has it as it is drawn now.
+    pub fn follow_lead_ins(&mut self, sketch: u64, made: &[[String; 3]], gone: &[String]) {
+        for lead in gone {
+            self.follow_split_curve(sketch, lead, &[]);
+        }
+        for [lead, side, arc] in made {
+            self.follow_joined_curve(sketch, [std::slice::from_ref(side), std::slice::from_ref(arc)], &[], lead);
+        }
+        let changed: Vec<(u64, FeatureKind)> = self
+            .features
+            .iter()
+            .filter_map(|f| {
+                let mut kind = f.kind.clone();
+                for (_, picks) in kind.profile_sels_mut().into_iter().filter(|(of, _)| *of == sketch) {
+                    picks.follow_lead_ins(made, gone);
+                }
+                (kind != f.kind).then_some((f.id, kind))
+            })
+            .collect();
+        for (id, kind) in changed {
+            if let Some(f) = self.feature_mut(id) {
+                f.kind = kind;
+            }
+        }
+    }
+}
+
 /// A curve a Fillet or Chamfer drew across a corner: `sides` are the ids of the curves that end
 /// at its two ends, and `gone` the curves it used up whole (removed, or left as construction).
 struct Joined<'a> {

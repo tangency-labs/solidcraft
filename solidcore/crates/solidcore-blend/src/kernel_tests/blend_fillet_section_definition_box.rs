@@ -799,6 +799,20 @@ fn an_equal_area_rounds_jets_hold_its_definition_to_order_4() {
     }
 }
 
+/// [`an_equal_area_rounds_jets_hold_its_definition_to_order_4`] for a round with a lead-in, whose
+/// thumbweight follows the same varying wedge by its own rule (the round's middle): the usual
+/// lead-in, and one so short that its section crosses more softly, one degree up.
+#[test]
+fn a_lead_in_rounds_jets_hold_its_definition_to_order_4() {
+    use crate::blend::fillet_section::section::GN_LEAD_IN;
+    use crate::blend::fillet_section::tay::WedgeRule;
+    for lead_in in [GN_LEAD_IN, 1.273] {
+        let (k, def) = wr698_root_with(2, WedgeRule::SharedMiddle { lead_in }.thumbweight());
+        assert!(section_enclosable(&def) && !definition_enclosable(&def));
+        rows_hold_the_definition_to(&k, &def, 4);
+    }
+}
+
 /// [`a_g2_rounds_jets_hold_its_definition_over_a_box`] at contact order 3 (the most
 /// `fillet_edges` builds) and thumbweight 0.7: four jets of each foot.
 #[test]

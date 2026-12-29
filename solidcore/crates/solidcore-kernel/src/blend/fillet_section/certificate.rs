@@ -174,7 +174,7 @@
 //!   outside reads NaN, which shows in the result); the fork's indices stay inside.
 
 use super::definition_box::{definition_partials_over_box, GnDefFace, GnDefs};
-use super::form::{binom, gn_form_normalized, GnSectionFormT};
+use super::form::{binom, gn_form_normalized, Crossing, GnSectionFormT};
 use super::interval::{cmax, cmin, round_down, round_up, Ivl};
 use super::series::{GnScalar, Ser, Trunc, VSer, MAX_E, MAX_S, TAYLOR, VZ};
 use super::shared_profile::{SharedProfile, StationRule};
@@ -183,7 +183,7 @@ use super::station::{
     knot, smax, solve4, span, GnIncremental, GnStation, GnSystem, Nurbs, Partials, StationOptions,
 };
 use super::tay::{
-    gn_half_angle, gn_invert, gn_target, tay_sqrt, GnAreaCells, Ring, Tay, TayN, TayScalar, TAY,
+    gn_half_angle, gn_invert, tay_sqrt, GnAreaCells, Ring, Tay, TayN, TayScalar, TAY,
 };
 use super::taylor_model::{Tm, TmN};
 use crate::error::blend::{BlendFailure, SectionLimit, SectionProof};
@@ -2743,7 +2743,7 @@ pub fn gn_row_terms_over(
     const K: usize = 4 + TAYLOR;
     let n = vary.n;
     let u = gn_half_angle(&gn_wedge_cos_over(f, centre, fm, cm, vary.r, d));
-    let tg = gn_target(&u);
+    let tg = vary.cells.rule.target(&u);
     let Some(w0) = gn_w_root(k, &mut vary.cells, guess, tg.at(0)) else {
         return false;
     };
@@ -2751,7 +2751,7 @@ pub fn gn_row_terms_over(
     rt.w = [cmin(w_lo, w0.lo), cmax(w_hi, w0.hi)];
     let over_w0 = vary.cells.over(k, w0);
     let sw = gn_invert(&tg, &over_w0, w0);
-    let form = gn_form_normalized(n, sw);
+    let form = gn_form_normalized(n, vary.cells.rule.crossing(), sw);
     // the jets c'_ik as series in s over the piece
     let mut c = [[[Tay::<Ivl>::zero(); 3]; MAX_E + 1]; 2];
     let mut r_max = 0.0_f64;
@@ -4391,13 +4391,19 @@ fn tighten_feet(
 /// Every level's bound is then at least `wbar_j da_lo / wup_j` for each j. Outward
 /// rounding is left to the caller's `1 - 1e-12` (a product and a quotient, each within a
 /// few units in the last place).
-fn varying_rows_floor(n: usize, bar: &GnSectionFormT<Ivl>, rows: &GnRowTerms, da_lo: f64) -> f64 {
+fn varying_rows_floor(
+    n: usize,
+    crossing: Crossing,
+    bar: &GnSectionFormT<Ivl>,
+    rows: &GnRowTerms,
+    da_lo: f64,
+) -> f64 {
     let [lo, hi] = rows.w;
     let held = lo <= hi && lo.is_finite() && hi.is_finite() && da_lo >= 0.0;
     if !held {
         return 0.0;
     }
-    let up = gn_form_normalized(n, Ivl::new(lo, hi));
+    let up = gn_form_normalized(n, crossing, Ivl::new(lo, hi));
     let mut floor = 0.0_f64;
     for (wb, wu) in bar.w.iter().zip(&up.w).take(rows.w_lo.len()) {
         let positive = wu.hi > 0.0 && wu.hi.is_finite() && wb.hi > 0.0 && wb.hi.is_finite();
@@ -4576,7 +4582,10 @@ fn close_level(
         lower = cmax(lower, cmax(if rows_vary { 0.0 } else { sum }, k4 * uvl));
     }
     if let (true, false, Some(v)) = (rows_vary, arc, vary.as_deref()) {
-        lower = cmax(lower, varying_rows_floor(v.n, bar, &acc.rows_old, da_lo));
+        lower = cmax(
+            lower,
+            varying_rows_floor(v.n, v.cells.rule.crossing(), bar, &acc.rows_old, da_lo),
+        );
     }
     if round_down(lower * (1.0 - 1.0e-12)) > ctx.target {
         return Ok((Flow::Stop, certified));
@@ -4945,7 +4954,7 @@ pub fn gn_certify_span_reusing(
                 BlendFailure::SectionNotProved(SectionProof::BoundFinite),
             ));
         }
-        bar = gn_form_normalized(v.n, Ivl::from(a.w));
+        bar = gn_form_normalized(v.n, v.cells.rule.crossing(), Ivl::from(a.w));
         for (q, oq) in o.iter_mut().enumerate() {
             *oq = a.f[0].a.get(q).map_or(f64::NAN, |c| c.at(0, 0));
         }
@@ -5319,7 +5328,8 @@ mod tests {
     fn the_varying_rows_floor_is_under_every_row_s_least_term() {
         let n = 2;
         let wbar = -0.52;
-        let bar = gn_form_normalized(n, Ivl::from(wbar));
+        let plain = Crossing::Plain;
+        let bar = gn_form_normalized(n, plain, Ivl::from(wbar));
         let rows_over = |lo: f64, hi: f64| GnRowTerms {
             w: [lo, hi],
             ..no_rows(bar.w.len())
@@ -5327,16 +5337,16 @@ mod tests {
         // degree 3n + 1: 3n + 2 weights
         assert_eq!(bar.w.len(), 3 * n + 2);
         assert_eq!(
-            varying_rows_floor(n, &bar, &rows_over(wbar, wbar), 0.5),
+            varying_rows_floor(n, plain, &bar, &rows_over(wbar, wbar), 0.5),
             0.5
         );
         let (lo, hi) = (-0.53, -0.52);
-        let floor = varying_rows_floor(n, &bar, &rows_over(lo, hi), 0.5);
+        let floor = varying_rows_floor(n, plain, &bar, &rows_over(lo, hi), 0.5);
         assert!(floor > 0.45 && floor <= 0.5, "{floor}");
-        let up = gn_form_normalized(n, Ivl::new(lo, hi));
+        let up = gn_form_normalized(n, plain, Ivl::new(lo, hi));
         for i in 0..=10 {
             let ws = lo + (hi - lo) * f64::from(i) / 10.0;
-            let pt = gn_form_normalized(n, Ivl::from(ws));
+            let pt = gn_form_normalized(n, plain, Ivl::from(ws));
             let mut least = 0.0_f64;
             for ((u, p), b) in up.w.iter().zip(&pt.w).zip(&bar.w) {
                 assert!(u.hi >= p.hi, "w {ws}: {u:?} under {p:?}");
@@ -5347,25 +5357,34 @@ mod tests {
             assert!(floor <= least, "w {ws}: floor {floor} over {least}");
         }
         assert_eq!(
-            varying_rows_floor(n, &bar, &rows_over(f64::INFINITY, f64::NEG_INFINITY), 0.5),
+            varying_rows_floor(
+                n,
+                plain,
+                &bar,
+                &rows_over(f64::INFINITY, f64::NEG_INFINITY),
+                0.5
+            ),
             0.0
         );
         assert_eq!(
-            varying_rows_floor(n, &bar, &rows_over(f64::NAN, hi), 0.5),
+            varying_rows_floor(n, plain, &bar, &rows_over(f64::NAN, hi), 0.5),
             0.0
         );
-        assert_eq!(varying_rows_floor(n, &bar, &rows_over(lo, hi), -0.5), 0.0);
+        assert_eq!(
+            varying_rows_floor(n, plain, &bar, &rows_over(lo, hi), -0.5),
+            0.0
+        );
         let none = GnRowTerms {
             w: [lo, hi],
             ..no_rows(0)
         };
-        assert_eq!(varying_rows_floor(n, &bar, &none, 0.5), 0.0);
+        assert_eq!(varying_rows_floor(n, plain, &bar, &none, 0.5), 0.0);
         let negative = GnSectionFormT {
             w: vec![Ivl::from(-1.0); 3 * n + 2],
             g: [Vec::new(), Vec::new()],
         };
         assert_eq!(
-            varying_rows_floor(n, &negative, &rows_over(lo, hi), 0.5),
+            varying_rows_floor(n, plain, &negative, &rows_over(lo, hi), 0.5),
             0.0
         );
     }

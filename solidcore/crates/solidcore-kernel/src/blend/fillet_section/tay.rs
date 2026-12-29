@@ -14,6 +14,7 @@ use core::ops::{Add, Div, Mul, Sub};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
+use super::form::Crossing;
 use super::interval::Ivl;
 use super::series::{GnScalar, VSer};
 use crate::kernel::Kernel;
@@ -513,6 +514,130 @@ pub fn gn_target<S: TayScalar>(u: &Tay<S>) -> Tay<S> {
     (s - *u * c) / (s * s * s)
 }
 
+/// The rule a G^n section's thumbweight is resolved by at every station, from the wedge the
+/// ball sits in there (not upstream but for the equal area one): w is the root of
+/// `measure(w) = target(u)`, u half the angle between the ball's radii to its contacts. Each
+/// measure falls as w rises over the whole of `w < 1`, so the root is the only one, and both
+/// sides are written over any [`Ring`], so the root, its s-derivatives and their enclosures
+/// come from one form.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum WedgeRule {
+    /// The section takes off the area the ball's circle does ([`gn_area_sum`], [`gn_target`]).
+    #[default]
+    EqualArea,
+    /// The section passes through the middle of the circular round of the ball's radius over
+    /// `lead_in` ([`gn_middle_reach`]): it leaves the faces `lead_in` times as far out as that
+    /// round does and touches it halfway, its curvature climbing from the faces' own to one peak
+    /// there. Not upstream.
+    SharedMiddle {
+        /// The ball's radius over the circular round's, above 1.
+        lead_in: f64,
+    },
+}
+
+impl WedgeRule {
+    /// The rule a definition's thumbweight names: 2 the equal area
+    /// ([`super::section::GN_THUMBWEIGHT_EQUAL_AREA`]), above 2 the shared middle at a lead-in of
+    /// half of it (exact in floating point, so the stored number gives back the lead-in it was
+    /// made of); `None` for a thumbweight that is itself w.
+    #[must_use]
+    pub fn of(thumbweight: f64) -> Option<Self> {
+        if thumbweight == super::section::GN_THUMBWEIGHT_EQUAL_AREA {
+            return Some(Self::EqualArea);
+        }
+        let lead_in = 0.5 * thumbweight;
+        (lead_in > 1.0 && lead_in <= super::section::GN_MAX_LEAD_IN)
+            .then_some(Self::SharedMiddle { lead_in })
+    }
+
+    /// The thumbweight that names the rule ([`Self::of`]).
+    #[must_use]
+    pub fn thumbweight(self) -> f64 {
+        match self {
+            Self::EqualArea => super::section::GN_THUMBWEIGHT_EQUAL_AREA,
+            Self::SharedMiddle { lead_in } => 2.0 * lead_in,
+        }
+    }
+
+    /// How its section crosses from one face to the other: a lead-in's as softly as its length
+    /// asks ([`cad_geom::lead_in::softness`]), one number for the whole blend, whatever its wedges.
+    /// Neither measure changes with it: the area is the equal area rule's, whose crossing is plain,
+    /// and f is 1/2 in the middle of either.
+    #[must_use]
+    pub fn crossing(self) -> Crossing {
+        match self {
+            Self::EqualArea => Crossing::Plain,
+            Self::SharedMiddle { lead_in } => {
+                let e = cad_geom::lead_in::softness(lead_in);
+                if e > 1.0 {
+                    Crossing::Soft(e)
+                } else {
+                    Crossing::Plain
+                }
+            }
+        }
+    }
+
+    /// The crossing of a section under `rule`; of a thumbweight given as it is, the plain one.
+    #[must_use]
+    pub fn crossing_of(rule: Option<Self>) -> Crossing {
+        rule.map_or(Crossing::Plain, Self::crossing)
+    }
+
+    /// What the rule reads off the order-n section at the thumbweight `w`; a series in w
+    /// gives its w-derivatives.
+    #[must_use]
+    pub fn measure<Z: Ring>(self, n: usize, w: Z) -> Z {
+        match self {
+            Self::EqualArea => gn_area_sum(n, w),
+            Self::SharedMiddle { .. } => gn_middle_reach(w),
+        }
+    }
+
+    /// [`Self::measure`] of a series over an interval of w, the area's sum shared between
+    /// threads ([`gn_area_sum_shared`]).
+    fn measure_over(self, n: usize, w: Tay<Ivl>) -> Tay<Ivl> {
+        match self {
+            Self::EqualArea => gn_area_sum_shared(n, w),
+            Self::SharedMiddle { .. } => gn_middle_reach(w),
+        }
+    }
+
+    /// The measure the rule asks for, for half the angle u between the ball's radii.
+    #[must_use]
+    pub fn target<S: TayScalar>(self, u: &Tay<S>) -> Tay<S> {
+        match self {
+            Self::EqualArea => gn_target(u),
+            Self::SharedMiddle { lead_in } => {
+                let (_, c) = tay_sin_cos(u);
+                Tay::lift(1.0) / (Tay::lift(lead_in) * (Tay::lift(1.0) + c))
+            }
+        }
+    }
+}
+
+/// How far from the edge the middle (t = 1/2) of a section between two planes lies, over
+/// `R sin^2 u / cos u`: R the ball's radius, u half the angle between its radii to its contacts.
+/// Not upstream.
+///
+/// With `e1`, `e2` the rails' points from the edge, both `d = R cot(alpha / 2)` long and `alpha`
+/// apart, `S(t) = f (1 - p1) e1 + (1 - f) p2 e2`. At the middle f is 1/2 and `p1 = 1 - p2 =
+/// 1 / (2 - w)` whatever the order, so S lies on the bisector at `d cos(alpha/2) (1 - w) / (2 - w)`,
+/// and `sin(alpha/2) = cos u`. The circular round of radius r has its middle at
+/// `r / sin(alpha/2) - r = r (1 - cos u) / cos u`: the two are one point where
+///
+/// ```text
+/// (1 - w) / (2 - w) = r (1 - cos u) / (R sin^2 u) = r / (R (1 + cos u)).
+/// ```
+///
+/// Written `1 - 1 / (2 - w)`, which reads an interval of w once. It falls from 1 to 0 over
+/// `w < 1`, and the right side lies between 0 and 1 for every R > r.
+#[must_use]
+pub fn gn_middle_reach<Z: Ring>(w: Z) -> Z {
+    let one = Z::lift(1.0);
+    one - one / (Z::lift(2.0) - w)
+}
+
 /// `sm_GnInvert`: `w(s)` from `I(w(s)) = Tg(s)`, `w(s)` in `w0`: `Tg_i` is the coefficient
 /// of `sigma^i` in `sum_m d_m dw^m`, `d_m = I^(m)(w(s)) / m!` (held by `d` over `w0`), in
 /// which `w_i` enters only through `d_1 w_i`.
@@ -543,6 +668,8 @@ pub fn gn_invert<S: Ring>(tg: &Tay<S>, d: &Tay<S>, w0: S) -> Tay<S> {
 pub struct GnAreaCells {
     /// `lOrder`: n.
     pub order: usize,
+    /// Not upstream: the rule whose measure of w the cells enclose, in place of I alone.
+    pub rule: WedgeRule,
     /// `sE`: the cells' ends.
     pub ends: Vec<f64>,
     /// `sHave`, `sI`, `sOff`, `sAt`: the enclosures, one store shared by this one's copies
@@ -597,7 +724,7 @@ impl PartialEq for GnAreaCells {
     /// The same grid and the same enclosures worked out (one store, or two that hold the
     /// same).
     fn eq(&self, other: &Self) -> bool {
-        if self.order != other.order || self.ends != other.ends {
+        if self.order != other.order || self.rule != other.rule || self.ends != other.ends {
             return false;
         }
         if Arc::ptr_eq(&self.memo, &other.memo) {
@@ -637,6 +764,7 @@ impl GnAreaCells {
     pub fn absorb(&mut self, other: &GnAreaCells) {
         if Arc::ptr_eq(&self.memo, &other.memo)
             || self.order != other.order
+            || self.rule != other.rule
             || self.ends != other.ends
         {
             return;
@@ -665,11 +793,11 @@ impl GnAreaCells {
 
     /// `At`: I at `w`, an enclosure.
     pub fn at(&mut self, k: &Kernel, w: f64) -> Ivl {
-        let order = self.order;
+        let (order, rule) = (self.order, self.rule);
         let slot = Arc::clone(self.memo().at.entry(w.to_bits()).or_default());
         *slot.get_or_init(|| {
             count_area_sum(k);
-            gn_area_sum::<Ivl>(order, Ivl::from(w))
+            rule.measure::<Ivl>(order, Ivl::from(w))
         })
     }
 
@@ -678,7 +806,7 @@ impl GnAreaCells {
     /// reach w = 1 and `w` does not (I's integrand divides by `1 - w + w t` and `1 - w t`,
     /// which vanish there; the sum over `w` stays finite).
     fn off_grid(&mut self, k: &Kernel, w: Ivl) -> (Tay<Ivl>, Ivl) {
-        let order = self.order;
+        let (order, rule) = (self.order, self.rule);
         let wide = snap_out(w);
         let w = if wide.hi >= 1.0 && w.hi < 1.0 {
             w
@@ -689,7 +817,7 @@ impl GnAreaCells {
         let slot = Arc::clone(self.memo().off.entry(key).or_default());
         let series = *slot.get_or_init(|| {
             count_area_sum(k);
-            gn_area_sum_shared(order, Tay::of_terms(w, Ivl::from(1.0)))
+            rule.measure_over(order, Tay::of_terms(w, Ivl::from(1.0)))
         });
         (series, w)
     }
@@ -721,12 +849,12 @@ impl GnAreaCells {
             let (Some(&e0), Some(&e1)) = (self.ends.get(k), self.ends.get(k + 1)) else {
                 continue;
             };
-            let order = self.order;
+            let (order, rule) = (self.order, self.rule);
             let Some(slot) = self.memo().series.get(k).map(Arc::clone) else {
                 continue;
             };
             let sk = *slot.get_or_init(|| {
-                gn_area_sum_shared(order, Tay::of_terms(Ivl::new(e0, e1), Ivl::from(1.0)))
+                rule.measure_over(order, Tay::of_terms(Ivl::new(e0, e1), Ivl::from(1.0)))
             });
             for (rm, &sm) in r.c.iter_mut().zip(&sk.c) {
                 *rm = if k == k0 { sm } else { rm.hull(sm) };
@@ -825,6 +953,36 @@ mod tests {
             // the interval sum holds the double one
             let iv = gn_area_sum(n, Ivl::from(-0.3));
             assert!(iv.lo <= i0 && i0 <= iv.hi && iv.hi - iv.lo < 1e-9);
+        }
+    }
+
+    /// [`gn_middle_reach`] is `(1 - w) / (2 - w)`, falls from 1 to 0 over the whole of w < 1, its
+    /// series' first coefficient is its slope, `-1 / (2 - w)^2`, and its interval series holds it
+    /// and its slope over the interval.
+    #[test]
+    fn the_middle_s_reach_falls_and_its_series_hold_it() {
+        let mut last = 1.0;
+        for i in 0..=400 {
+            // from -99 to 1 - 1e-6
+            let w = 1.0 - 100.0 * f64::from(400 - i) / 400.0 - 1e-6;
+            let at = gn_middle_reach::<f64>(w);
+            assert!(at > 0.0 && at < last, "w {w}: {at} after {last}");
+            assert!((at - (1.0 - w) / (2.0 - w)).abs() < 1e-15, "w {w}: {at}");
+            last = at;
+        }
+        for w in [-20.0, -1.0, 0.0, 0.33, 0.9] {
+            let series = gn_middle_reach(Tay::of_terms(w, 1.0));
+            let slope = -1.0 / ((2.0 - w) * (2.0 - w));
+            assert!((series.at(1) - slope).abs() < 1e-14, "w {w}");
+            let over = gn_middle_reach(Tay::of_terms(Ivl::new(w - 1e-3, w + 1e-3), Ivl::from(1.0)));
+            for x in [w - 1e-3, w, w + 1e-3] {
+                let s = gn_middle_reach(Tay::of_terms(x, 1.0));
+                for m in 0..=1 {
+                    let (o, v) = (over.at(m), s.at(m));
+                    assert!(o.lo <= v && v <= o.hi, "w {x} order {m}: {v} in {o:?}");
+                }
+            }
+            assert!(over.at(1).hi < 0.0, "w {w}: its slope is proved to fall");
         }
     }
 

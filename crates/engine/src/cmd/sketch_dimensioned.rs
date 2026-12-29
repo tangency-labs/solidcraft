@@ -165,8 +165,12 @@ pub(super) fn draw(s: &mut Session, p: &Value) -> Result<Value> {
             params["infer"] = json!(false);
         }
     }
+    super::super::sketch_slot_ends::draw_at_typed_size(create, &mut params, overall_length, slot_width);
     let mut scratch = s.scratch();
     let out = scratch.execute(create, &params)?;
+    // With lead-ins a slot's sides stop short of its arcs' centres, and the arcs are smaller than it
+    // is wide: its length is its centre line's, and its width what its sides are apart.
+    let leads_in = out.get("lead_ins").is_some();
     let curves = out.get("curves").and_then(Value::as_array).cloned().unwrap_or_default();
     let curve = |index: usize| -> Result<Value> {
         curves.get(index).filter(|v| v.is_string()).cloned().ok_or_else(|| bad(cmd, "creator did not return the expected curve"))
@@ -197,6 +201,10 @@ pub(super) fn draw(s: &mut Session, p: &Value) -> Result<Value> {
             // `sketch.dimension` gives an ellipse its major radius as `major`, else its minor one.
             ("sketch.ellipse", "major_radius") => (vec![curve(0)?], "major"),
             ("sketch.ellipse", "minor_radius") => (vec![curve(0)?], "radius"),
+            ("sketch.slot.center_to_center" | "sketch.slot.center_point", "length") if leads_in => {
+                (vec![out.get("centre_line").filter(|v| v.is_string()).cloned().ok_or_else(|| bad(cmd, "slot centre line missing"))?], "length")
+            }
+            (_, "width") if leads_in => (vec![curve(0)?, curve(2)?], "distance"),
             ("sketch.slot.center_to_center" | "sketch.slot.center_point", "length") => (vec![curve(0)?], "length"),
             ("sketch.slot.overall", "length") => (vec![curve(1)?, curve(3)?], "overall_length"),
             (c, "width") if c.starts_with("sketch.slot.") => (vec![curve(1)?], "diameter"),

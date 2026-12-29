@@ -33,7 +33,8 @@ use solidcraft_engine::Sel;
 use solidcraft_engine::doc::Document;
 use solidcraft_engine::doc::expr::Kind as ValueKind;
 use solidcraft_engine::geom::prelude::*;
-use solidcraft_engine::sketch::{PatternAlignment, PatternDistance, VariableUnit};
+use solidcraft_engine::kernel::Continuity;
+use solidcraft_engine::sketch::{PatternAlignment, PatternDistance, RoundShape, StraightSlot, VariableUnit};
 
 use crate::SolveApp;
 use crate::dialogs::tool_body::{ToolBody, render};
@@ -69,6 +70,14 @@ pub const MODIFIERS: &[ToolModifiers] = &[
 
 /// The equation curve's two forms: x(t) and y(t), or y = f(x).
 pub(crate) const EQUATION_FORMS: [&str; 2] = ["Parametric", "Explicit"];
+
+/// How a sketch fillet meets its lines, as the Corner window's `ctype`: tangent (an arc, the
+/// default, not sent) or curvature continuous (`type: curvature`).
+pub(crate) const ROUND_TANGENT: usize = 0;
+pub(crate) const ROUND_CURVATURE: usize = 1;
+
+/// A curvature-continuous round's lead-in when nothing else is said (`lead_in` left out).
+pub(crate) const USUAL_LEAD_IN: &str = "1";
 
 /// The three chamfer types, drawn as the cut each one makes, in `CHAMFER_TYPES` order.
 const CHAMFER_TYPE_ICONS: [&str; 3] = ["sketch_chamfer_equal", "sketch_chamfer_two", "sketch_chamfer_angle"];
@@ -163,8 +172,16 @@ pub enum Mod {
     /// angle). `size` is the radius or the first distance, `distance2` the second distance and
     /// `angle` the angle from the first line. `flip` names the two lines in the other order, so
     /// the first distance lands on the other leg of the corner. For a fillet of two parallel
-    /// lines, `flip` joins them at the other end (the half circle's side).
-    Corner { chamfer: bool, ctype: usize, size: String, distance2: String, angle: String, flip: bool },
+    /// lines, `flip` joins them at the other end (the half circle's side), and `ctype` is the
+    /// round's continuity, [`ROUND_TANGENT`] or [`ROUND_CURVATURE`]; `lead_in` is how long the
+    /// lead-in of a curvature-continuous one is.
+    Corner { chamfer: bool, ctype: usize, size: String, distance2: String, angle: String, flip: bool, lead_in: String },
+    /// `sketch.fillet.edit` on the placed rounds the window's `curves` extra names: their continuity
+    /// and lead-in, as in `Corner`. Their radius is the dimension they have.
+    Rounds { ctype: usize, lead_in: String },
+    /// `sketch.slot.edit` on the placed slots the window's `curves` extra names: the continuity of
+    /// their round ends with the sides and the lead-in, as in `Rounds`.
+    Slots { ctype: usize, lead_in: String },
     /// `sketch.equation_curve` (or `.edit` on the curve the window's `curve` extra names): the
     /// form (an index into [`EQUATION_FORMS`]), x(t) and y(t) (or y(x)), z(t), the variable's
     /// range and how far the curve may stray from the formulas. `three_d` is the 3D Sketch
@@ -207,6 +224,8 @@ impl Mod {
                 | Self::PatternCirc { .. }
                 | Self::Offset { .. }
                 | Self::Corner { .. }
+                | Self::Rounds { .. }
+                | Self::Slots { .. }
                 | Self::Divide { .. }
         )
     }
@@ -242,6 +261,8 @@ impl Mod {
             Mod::PatternCirc { .. } => "CIRCULAR PATTERN",
             Mod::Corner { chamfer: false, .. } => "FILLET",
             Mod::Corner { .. } => "CHAMFER",
+            Mod::Rounds { .. } => "EDIT FILLET",
+            Mod::Slots { .. } => "EDIT SLOT",
             Mod::Equation { .. } => "EQUATION CURVE",
             Mod::Divide { .. } => "DIVIDE CURVE",
             Mod::Group { editing: false, .. } => "MAKE GROUP",
@@ -272,7 +293,7 @@ impl Mod {
             Mod::PatternCirc { angle, .. } => Some(("Angle", ValueKind::Angle, angle)),
             Mod::Corner { chamfer: false, size, .. } => Some(("Radius", ValueKind::Length, size)),
             Mod::Corner { size, .. } => Some(("Distance", ValueKind::Length, size)),
-            Mod::Equation { .. } | Mod::Divide { .. } | Mod::Group { .. } => None,
+            Mod::Rounds { .. } | Mod::Slots { .. } | Mod::Equation { .. } | Mod::Divide { .. } | Mod::Group { .. } => None,
         }
     }
 }
@@ -312,7 +333,7 @@ fn inputs(k: &Mod) -> Vec<SelInput> {
         // alike (`points`). Two lines name the corner between them where more lines meet at its
         // point (#1824), for both.
         Mod::Corner { .. } => vec![SelInput::new("Corners", SKETCH_POINTS | CURVES, true)],
-        Mod::Equation { .. } => Vec::new(),
+        Mod::Rounds { .. } | Mod::Slots { .. } | Mod::Equation { .. } => Vec::new(),
         Mod::Divide { .. } => vec![SelInput::new("Curves", CURVES, true)],
         Mod::Group { editing: true, .. } => vec![SelInput::new("Curves", CURVES | PROFILES, true)],
         // The origin is optional: without it the group's origin goes at its curves' box centre.
@@ -329,6 +350,7 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
         distance2: crate::dialogs::length_default(&app.session, "2"),
         angle: "45 deg".into(),
         flip: false,
+        lead_in: USUAL_LEAD_IN.into(),
     };
     let k = match id {
         "sketch.scale" => Mod::Scale { factor: "2".into() },
@@ -472,6 +494,120 @@ pub fn edit_equation(app: &mut SolveApp, id: &str) -> bool {
     app.tool = None;
     app.dialog = Some(dialog);
     true
+}
+
+/// Open the Edit Fillet window on the rounds `curves` of the sketch being edited, with the shape the
+/// first of them has. OK runs `sketch.fillet.edit` on them all.
+pub fn edit_rounds(app: &mut SolveApp, curves: &[String]) -> bool {
+    let Some(sid) = app.session.active_sketch else { return false };
+    let state = crate::open_meshing::session_world(&app.session);
+    let Some(solved) = state.sketch(sid) else { return false };
+    let shape = |id: &String| solved.sketch.round_shape(solved.sketch.curve_index(id)?);
+    let Some((ctype, lead_in)) = first_shape(curves.iter().map(shape)) else { return false };
+    open_on(app, Mod::Rounds { ctype, lead_in }, curves)
+}
+
+/// Open the Edit Slot window on the straight slots of the sketch being edited that `curves` are of,
+/// one curve of each, with the ends the first of them has. OK runs `sketch.slot.edit` on them all.
+pub fn edit_slots(app: &mut SolveApp, curves: &[String]) -> bool {
+    let Some(sid) = app.session.active_sketch else { return false };
+    let state = crate::open_meshing::session_world(&app.session);
+    let Some(solved) = state.sketch(sid) else { return false };
+    let shape = |id: &String| Some(solved.sketch.slot_of(solved.sketch.curve_index(id)?)?.shape());
+    let Some((ctype, lead_in)) = first_shape(curves.iter().map(shape)) else { return false };
+    open_on(app, Mod::Slots { ctype, lead_in }, curves)
+}
+
+/// What the first of `shapes` is in the rows of a window; `None` when one of them is none.
+fn first_shape(shapes: impl Iterator<Item = Option<RoundShape>>) -> Option<(usize, String)> {
+    let shapes: Vec<RoundShape> = shapes.collect::<Option<_>>()?;
+    Some(match shapes.first()? {
+        RoundShape::Arc => (ROUND_TANGENT, USUAL_LEAD_IN.to_string()),
+        RoundShape::LeadIn { reach } => (ROUND_CURVATURE, shown_lead_in(*reach)),
+    })
+}
+
+/// Open the window `kind` on the placed `curves`.
+fn open_on(app: &mut SolveApp, kind: Mod, curves: &[String]) -> bool {
+    let mut dialog = Dialog::new(Kind::SketchModify(kind), Vec::new());
+    dialog.extra.insert("curves".into(), json!(curves));
+    app.tool = None;
+    app.dialog = Some(dialog);
+    true
+}
+
+/// The `lead_in` of a round that starts `reach` times as far out as an arc, without the last digits
+/// that only come from having worked it out.
+fn shown_lead_in(reach: f64) -> String {
+    let length = cad_geom::lead_in::length_of(reach);
+    let tidy = (length * 1e9).round() / 1e9;
+    format!("{tidy}")
+}
+
+/// The selected curves, when every one of them rounds a corner of two lines in the sketch being
+/// edited.
+pub(crate) fn selected_rounds(app: &SolveApp) -> Option<Vec<String>> {
+    let sid = app.session.active_sketch?;
+    let state = crate::open_meshing::session_world(&app.session);
+    let sketch = &state.sketch(sid)?.sketch;
+    let round = |sel: &Sel| match sel {
+        Sel::SketchCurve { id, .. } if !from_other_sketch(&app.session, sel) => {
+            sketch.round_shape(sketch.curve_index(id)?)?;
+            Some(id.clone())
+        }
+        _ => None,
+    };
+    let rounds: Vec<String> = app.session.selection.iter().map(round).collect::<Option<_>>()?;
+    (!rounds.is_empty()).then_some(rounds)
+}
+
+/// One curve of each straight slot the selection is of, when every selected curve is part of one in
+/// the sketch being edited and every selected area is that of one. Points may be selected with them,
+/// as a box round a slot does.
+pub(crate) fn selected_slots(app: &SolveApp) -> Option<Vec<String>> {
+    let picks: Vec<&Sel> = app.session.selection.iter().filter(|sel| !matches!(sel, Sel::SketchPoint { .. })).collect();
+    slots_of(app, &picks)
+}
+
+/// Whether `sel` is the area of a straight slot in the sketch being edited.
+pub(crate) fn is_slot_area(app: &SolveApp, sel: &Sel) -> bool {
+    matches!(sel, Sel::Profile { .. }) && slots_of(app, &[sel]).is_some()
+}
+
+/// [`selected_slots`] of `picks`.
+fn slots_of(app: &SolveApp, picks: &[&Sel]) -> Option<Vec<String>> {
+    let sid = app.session.active_sketch?;
+    let state = crate::open_meshing::session_world(&app.session);
+    let solved = state.sketch(sid)?;
+    let slots = solved.sketch.straight_slots();
+    let slot_of = |id: &String| {
+        let curve = solved.sketch.curve_index(id)?;
+        let of = |slot: &StraightSlot| {
+            slot.outline().contains(&curve) || slot.centre_line() == Some(curve) || slot.lead_ins().any(|(lead, ..)| lead == curve)
+        };
+        slots.iter().position(of)
+    };
+    let mut named: Vec<(usize, String)> = Vec::new();
+    for sel in picks {
+        let (slot, id) = match sel {
+            Sel::SketchCurve { id, .. } if !from_other_sketch(&app.session, sel) => (slot_of(id)?, id),
+            // The outline is the slot's alone: a line across it makes areas of their own.
+            Sel::Profile { sketch, index } if *sketch == sid => {
+                let outline = &solved.profiles.get(*index)?.outer_curves;
+                let first = outline.first()?;
+                let slot = slot_of(first)?;
+                if !outline.iter().all(|id| slot_of(id) == Some(slot)) {
+                    return None;
+                }
+                (slot, first)
+            }
+            _ => return None,
+        };
+        if named.iter().all(|(seen, _)| *seen != slot) {
+            named.push((slot, id.clone()));
+        }
+    }
+    (!named.is_empty()).then(|| named.into_iter().map(|(_, id)| id).collect())
 }
 
 /// Whether the sketch being edited has its 3D Sketch option on, so an equation curve may leave
@@ -833,6 +969,8 @@ pub(crate) fn command(k: &Mod) -> &'static str {
         Mod::Corner { ctype: 1, .. } => "sketch.chamfer.two_distance",
         Mod::Corner { ctype: 2, .. } => "sketch.chamfer.distance_angle",
         Mod::Corner { .. } => "sketch.chamfer.equal_distance",
+        Mod::Rounds { .. } => "sketch.fillet.edit",
+        Mod::Slots { .. } => "sketch.slot.edit",
         Mod::Equation { .. } => "sketch.equation_curve",
         Mod::Divide { .. } => "sketch.point.divide",
         Mod::Group { editing: false, .. } => "sketch.group.make",
@@ -1183,33 +1321,39 @@ pub fn rows(
             }
             render(host, fields)
         }
-        Mod::Corner { chamfer, ctype, size, distance2, angle, flip } => {
-            let mode = *ctype;
-            let mut fields = Vec::new();
-            if *chamfer {
-                fields.push(Field::control(
-                    "chamfer_type",
-                    Control::Icons {
-                        leading: None,
-                        label: "Chamfer Type",
-                        selected: ctype,
-                        labels: &CHAMFER_TYPES,
-                        icons: &CHAMFER_TYPE_ICONS,
-                        off: None,
-                    },
-                ));
+        Mod::Corner { chamfer: false, ctype, size, flip, lead_in, .. } => {
+            let mut entered = render(host, [Field::expr("radius", size_label(false, *ctype), size, "")]);
+            entered |= round_rows(host, ctype, lead_in, tr!("ui.fillet_lead_in_tip"));
+            if two_parallel_lines && *ctype == ROUND_TANGENT {
+                let other = Field::toggle("other_end", "Other end", flip);
+                return render(host, [Field::section("corner_options", "Options", true, vec![other])]) | entered;
             }
-            fields.push(Field::expr(if *chamfer { "first_distance" } else { "radius" }, size_label(*chamfer, mode), size, ""));
-            if *chamfer && mode == 1 {
+            entered
+        }
+        Mod::Rounds { ctype, lead_in } => round_rows(host, ctype, lead_in, tr!("ui.fillet_lead_in_tip")),
+        Mod::Slots { ctype, lead_in } => round_rows(host, ctype, lead_in, tr!("ui.slot_lead_in_tip")),
+        Mod::Corner { ctype, size, distance2, angle, flip, .. } => {
+            let mode = *ctype;
+            let mut fields = vec![Field::control(
+                "chamfer_type",
+                Control::Icons {
+                    leading: None,
+                    label: "Chamfer Type",
+                    selected: ctype,
+                    labels: &CHAMFER_TYPES,
+                    icons: &CHAMFER_TYPE_ICONS,
+                    off: None,
+                },
+            )];
+            fields.push(Field::expr("first_distance", size_label(true, mode), size, ""));
+            if mode == 1 {
                 fields.push(Field::expr("second_distance", "Distance 2", distance2, ""));
             }
-            if *chamfer && mode == 2 {
+            if mode == 2 {
                 fields.push(Field::expr("angle", "Angle", angle, ""));
             }
-            if *chamfer && mode > 0 {
+            if mode > 0 {
                 fields.push(Field::section("corner_options", "Options", true, vec![Field::toggle("flip", "Flip", flip)]));
-            } else if !*chamfer && two_parallel_lines {
-                fields.push(Field::section("corner_options", "Options", true, vec![Field::toggle("other_end", "Other end", flip)]));
             }
             render(host, fields)
         }
@@ -1295,6 +1439,27 @@ pub fn arrow2(app: &SolveApp, d: &Dialog) -> Option<Vec3> {
         },
     };
     Some(plane.dir_to_world(if (*alignment2 == PatternAlignment::Left) ^ *reversed2 { -dir } else { dir }))
+}
+
+/// How a sketch round meets its lines: the same two rounds Fillet has on a solid's edge, in the same
+/// row, an arc and the round whose curvature climbs from the lines to one peak; and for that one how
+/// long its lead-in is, which `tip` explains. A slot's round ends meet its sides in the same two ways.
+fn round_rows(host: &mut impl ToolBody, ctype: &mut usize, lead_in: &mut String, tip: &str) -> bool {
+    let mut meets = if *ctype == ROUND_CURVATURE { Continuity::G2 } else { Continuity::G1 };
+    crate::dialogs_surface::continuity_row(host, "Continuity", "sketch_fillet_continuity", &mut meets, &[Continuity::G1, Continuity::G2]);
+    *ctype = if meets == Continuity::G2 { ROUND_CURVATURE } else { ROUND_TANGENT };
+    *ctype == ROUND_CURVATURE && crate::dialogs::lead_in_row(host, lead_in, tip)
+}
+
+/// The `type` and `lead_in` a round's rows ask for: neither for an arc, the default, and no
+/// `lead_in` for the usual one.
+fn round_params(p: &mut Value, ctype: usize, lead_in: &str) {
+    if ctype == ROUND_CURVATURE {
+        p["type"] = json!("curvature");
+        if let Some(lead_in) = crate::dialogs::unusual_lead_in(lead_in) {
+            p["lead_in"] = json!(lead_in);
+        }
+    }
 }
 
 /// What the first value means for this corner type.
@@ -2057,13 +2222,13 @@ pub fn commands(app: &SolveApp, k: &Mod, inputs: &[SelInput], extra: &Map<String
                 json!({"entities": entities, "center": center, "count": count, "angle": angle, "alignment": alignment, "reversed": reversed}),
             )
         }
-        Mod::Corner { chamfer: false, size, flip, .. } => {
+        Mod::Corner { chamfer: false, ctype, size, flip, lead_in, .. } => {
             let corners = corner_ids(app, inputs, 0);
             let lines = line_ids(&app.session, inputs, 0);
             // The engine keeps its millimetre API; bare UI values use the design unit.
             // Keep expressions intact so the radius remains a driving dimension.
             let radius = crate::length_input::expression(&app.session.doc, size, ValueKind::Length);
-            match (corners.is_empty(), lines.as_slice()) {
+            let (command, mut p) = match (corners.is_empty(), lines.as_slice()) {
                 (true, []) => return Err("select the corners to round first".into()),
                 (false, []) => ("sketch.fillet", json!({"points": corners, "radius": radius})),
                 // Two lines name their corner even where other lines end at its point (#1824).
@@ -2082,7 +2247,27 @@ pub fn commands(app: &SolveApp, k: &Mod, inputs: &[SelInput], extra: &Map<String
                     ("sketch.fillet", json!({"points": points, "radius": radius}))
                 }
                 _ => return Err("select corner points, or the lines that meet at the corners".into()),
-            }
+            };
+            round_params(&mut p, *ctype, lead_in);
+            (command, p)
+        }
+        // `curves` comes from the window's extra, below. Said in full: a round has what it had where
+        // the command is not told.
+        Mod::Rounds { ctype, lead_in } => {
+            let p = if *ctype == ROUND_CURVATURE {
+                json!({"type": "curvature", "lead_in": crate::dialogs::unusual_lead_in(lead_in).unwrap_or(USUAL_LEAD_IN)})
+            } else {
+                json!({"type": "constant"})
+            };
+            ("sketch.fillet.edit", p)
+        }
+        Mod::Slots { ctype, lead_in } => {
+            let p = if *ctype == ROUND_CURVATURE {
+                json!({"continuity": "g2", "lead_in": crate::dialogs::unusual_lead_in(lead_in).unwrap_or(USUAL_LEAD_IN)})
+            } else {
+                json!({"continuity": "g1"})
+            };
+            ("sketch.slot.edit", p)
         }
         Mod::Corner { ctype, size, distance2, angle, flip, .. } => {
             let flipped = *flip && *ctype > 0;

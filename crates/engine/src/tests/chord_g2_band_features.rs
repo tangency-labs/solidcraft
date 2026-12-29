@@ -10,6 +10,16 @@ fn sizes() -> [(&'static str, f64); 2] {
     [("chord", R * 2f64.sqrt()), ("curvature", R)]
 }
 
+/// The fillet of the wall's foot of [`sizes`]' type `kind` at `size`: a curvature-continuous one with
+/// the section that is as wide as a constant round of its radius.
+fn round_of(kind: &str, size: f64) -> serde_json::Value {
+    let mut p = json!({"edges": [[5, -10, 12]], "radius": size, "type": kind});
+    if kind == "curvature" {
+        p["profile"] = json!("equal_area");
+    }
+    p
+}
+
 /// The body `name` at `x`: a block 20 x 30 x 12 with a wall 9 tall along its back, whose foot (y
 /// -10, z 12) the tests round.
 fn block(s: &mut Session, x: f64, name: &str) {
@@ -74,7 +84,7 @@ fn chord_and_g2_rounds_keep_a_blind_hole_they_roll_over() {
                     hole(&mut s, off);
                 }
                 let before = volume(&mut s);
-                run(&mut s, "solid.fillet", json!({"edges": [[5, -10, 12]], "radius": size, "type": kind}));
+                run(&mut s, "solid.fillet", round_of(kind, size));
                 volume(&mut s) - before
             };
             let blind = added(false);
@@ -129,7 +139,9 @@ fn a_g2_round_over_a_counterbore_whose_pin_touches_its_wall_builds() {
             let mut s = Session::default();
             run(&mut s, "solid.box", json!({"corner": [0, -30, 0], "length": 40, "width": 30, "height": 10, "operation": "new", "body_name": "P"}));
             run(&mut s, "solid.box", json!({"corner": [0, -10, 10], "length": 40, "width": 10, "height": 12, "operation": "join"}));
-            let round = |s: &mut Session| run(s, "solid.fillet", json!({"edges": [[3, -10, 10]], "radius": radius, "type": "curvature"}));
+            let round = |s: &mut Session| {
+                run(s, "solid.fillet", json!({"edges": [[3, -10, 10]], "radius": radius, "type": "curvature", "profile": "equal_area"}))
+            };
             if round_first {
                 round(&mut s);
             }
@@ -162,7 +174,7 @@ fn chord_and_g2_rounds_that_would_remove_a_pin_are_refused() {
             block(&mut s, 0.0, "B");
             pin(&mut s, off, 6.0);
             let before = volume(&mut s);
-            let e = s.execute("solid.fillet", &json!({"edges": [[5, -10, 12]], "radius": size, "type": kind})).unwrap_err().to_string();
+            let e = s.execute("solid.fillet", &round_of(kind, size)).unwrap_err().to_string();
             assert!(e.contains("boss inside its band"), "{kind}, {off} from the wall: {e}");
             assert!((volume(&mut s) - before).abs() < 1e-9, "{kind}, {off} from the wall");
         }
@@ -186,7 +198,7 @@ fn chord_and_g2_rounds_beside_pins_and_holes_build_as_before() {
                     hole(&mut s, off);
                 }
                 let before = volume(&mut s);
-                run(&mut s, "solid.fillet", json!({"edges": [[5, -10, 12]], "radius": size, "type": kind}));
+                run(&mut s, "solid.fillet", round_of(kind, size));
                 let added = volume(&mut s) - before;
                 assert!((added - fill()).abs() < 1e-5, "{kind}, {off} from the wall, pin {is_pin}: {added}");
             }
@@ -195,7 +207,7 @@ fn chord_and_g2_rounds_beside_pins_and_holes_build_as_before() {
         block(&mut s, 0.0, "B");
         pin(&mut s, 0.8, 0.25);
         let before = volume(&mut s);
-        run(&mut s, "solid.fillet", json!({"edges": [[5, -10, 12]], "radius": size, "type": kind}));
+        run(&mut s, "solid.fillet", round_of(kind, size));
         let added = volume(&mut s) - before;
         assert!((added - (fill() - PI * 0.25 * 0.25)).abs() < 1e-5, "{kind}, the low pin: {added}");
     }
@@ -276,7 +288,7 @@ fn rounds_keep_the_piece_of_a_short_pin_that_stands_out() {
             block(&mut s, 0.0, "B");
             pin(&mut s, off, height);
             let before = volume(&mut s);
-            run(&mut s, "solid.fillet", json!({"edges": [[5, -10, 12]], "radius": size, "type": kind}));
+            run(&mut s, "solid.fillet", round_of(kind, size));
             let added = volume(&mut s) - before;
             let want = fill() - under_round(off, height);
             assert!((added - want).abs() < 1e-5, "{kind}, {off} from the wall, {height} high: {added} against {want}");
@@ -296,7 +308,7 @@ fn a_wide_round_that_gets_a_pins_piece_back_loses_nothing_of_itself() {
     // the pin's radius, how far its middle is from the wall, its height over the step, the round
     for (radius, off, height, size) in [(14.8153, 39.5536, 0.50655, 57.9), (12.3618, 21.9595, 9.59292, 56.5), (15.3808, 19.0833, 12.78538, 58.2)] {
         let pin = json!({"base": [200, -100.0 - off, 100], "radius": radius, "height": 20.0 + height, "axis": [0, 0, 1], "operation": "join", "targets": ["P"]});
-        let round = json!({"edges": [[70, -100, 120]], "radius": size, "type": "curvature"});
+        let round = json!({"edges": [[70, -100, 120]], "radius": size, "type": "curvature", "profile": "equal_area"});
         let mut first = Session::default();
         part(&mut first);
         run(&mut first, "solid.fillet", round.clone());
@@ -340,7 +352,7 @@ fn rounds_over_a_pin_they_cover_all_over_build_as_before() {
             block(&mut s, 0.0, "B");
             pin(&mut s, off, height);
             let before = volume(&mut s);
-            run(&mut s, "solid.fillet", json!({"edges": [[5, -10, 12]], "radius": size, "type": kind}));
+            run(&mut s, "solid.fillet", round_of(kind, size));
             let added = volume(&mut s) - before;
             let want = fill() - PI * 0.25 * height;
             assert!((added - want).abs() < 1e-5, "{kind}, {off} from the wall, {height} high: {added} against {want}");

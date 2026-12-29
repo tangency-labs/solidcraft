@@ -3039,7 +3039,11 @@ fn sketch_entity_items(app: &SolveApp) -> Vec<Item> {
         .filter(|id| ss.sketch.constraints.iter().any(|c| &c.id == id && c.kind.value().is_some()))
         .collect();
     let mut v = Vec::new();
+    let slots =
+        crate::sketch_modify_ui::selected_slots(app).map(|curves| act("ui.editSketchSlot", "Edit Slot", "slot").with(json!({ "curves": curves })));
     if curves.is_empty() && points.is_empty() {
+        // The area inside a slot stands for the slot.
+        v.extend(slots);
         if dims.len() == 1 {
             v.push(cmd(app, "sketch.toggle_driven", "Toggle Driven Dimension").with(json!({ "constraint": dims[0] })));
             // A driven dimension without a name gets one here, so another sketch can use what it
@@ -3133,6 +3137,10 @@ fn sketch_entity_items(app: &SolveApp) -> Vec<Item> {
     if let Some(curve) = crate::sketch_modify_ui::selected_equation(app) {
         v.push(act("ui.editEquationCurve", "Edit Equation Curve", "equation_curve").with(json!({ "curve": curve })));
     }
+    if let Some(curves) = crate::sketch_modify_ui::selected_rounds(app) {
+        v.push(act("ui.editSketchFillet", "Edit Fillet", "sketch_fillet").with(json!({ "curves": curves })));
+    }
+    v.extend(slots);
     // An offset curve is a link of the sketch (#22414): its dialog reopens with the link's values.
     if let Some(link) = crate::dialogs_offset_curve::selected(app) {
         v.push(act("ui.editOffsetCurve", "Edit Offset Curve", "surface_offset_curve").with(json!({ "link": link })));
@@ -4079,6 +4087,8 @@ pub fn open(app: &mut SolveApp, at: Pos2, held: crate::tool_modifiers::Held) {
             matches!(sel, Sel::SketchCurve { .. } | Sel::SketchPoint { .. } | Sel::SketchMidpoint { .. })
                 || app.menu.ink_sketch.is_some()
                 || crate::sketch_text::entity_for_selection(app, &sel).is_some()
+                // What is selected already is what the menu is for, wherever it opens.
+                || app.session.selection.is_empty() && crate::sketch_modify_ui::is_slot_area(app, &sel)
                 || matches!(sel, Sel::Profile { sketch, index } if Some(sketch) == app.session.active_sketch && crate::sketch_text::is_letter(&app.session, sketch, index))
         };
         if takes {

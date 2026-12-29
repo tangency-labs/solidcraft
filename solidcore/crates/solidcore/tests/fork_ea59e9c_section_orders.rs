@@ -30,7 +30,9 @@
 
 use solidcore::blend::fillet_executive::api::{fillet_edges, variable_radius_fillet};
 use solidcore::blend::fillet_executive::session::FilletSession;
-use solidcore::blend::fillet_section::section::{GnSectionFsg, GN_THUMBWEIGHT_EQUAL_AREA};
+use solidcore::blend::fillet_section::section::{
+    GnSectionFsg, GN_LEAD_IN, GN_THUMBWEIGHT_EQUAL_AREA, GN_THUMBWEIGHT_LEAD_IN,
+};
 use solidcore::blend::fillet_solver::p1::FilletSurfaceGeneratorType;
 use solidcore::blend::fillet_standard_solver::p1::FilletLaw;
 use solidcore::boolean::api_brep::boolean_union;
@@ -1094,6 +1096,29 @@ fn the_box_edge_at_thumbweight_one_half_is_g3_with_its_planes() {
         0.5,
         0.074_437_252_208_692_5,
     ));
+}
+
+/// The box edge rounded with a lead-in: a ball of `D = GN_LEAD_IN * 3` rolls along it, so the
+/// contacts are D from the edge on both planes, and the section between them is the order-2 one
+/// at the thumbweight that takes it through the middle of the circular round of radius 3. That w,
+/// from `(1 - w) / (2 - w) = 1 / (1.91 (1 + 1 / sqrt 2))`, and the area it takes off over 3^2,
+/// `1.91^2 / 2` times the integral of `a b' - a' b`, were worked out apart from the kernel
+/// (in 50 digits, the integral by Gauss-Legendre on 24 and on 40 intervals).
+#[test]
+fn the_box_edge_with_a_lead_in_is_its_section_and_g3_with_its_planes() {
+    const W: f64 = 0.557_634_467_527_179_3;
+    const CUT: f64 = 0.233_181_799_949_913_1;
+    let d = GN_LEAD_IN * 3.0;
+    let top = [[30.0 - d, 20.0], [-d, 0.0], [0.0, 0.0]];
+    let back = [[30.0, 20.0 - d], [0.0, -d], [0.0, 0.0]];
+    assert_order_2(&Case {
+        blend: Blend::Gn(2, GN_THUMBWEIGHT_LEAD_IN, d),
+        off: Box::new(move |x| {
+            distance_to_curve(&|t| gn_section(2, W, &top, &back, t), [x.y, x.z])
+        }),
+        size: d,
+        ..box_g2("box_edge_g2_lead_in", W, CUT)
+    });
 }
 
 #[test]

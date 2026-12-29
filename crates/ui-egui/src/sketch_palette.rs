@@ -696,6 +696,8 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
     // blend curve. The panel only reads `app`, so it edits a copy.
     let blend_curve = app.tool.as_ref().is_some_and(|t| t.cmd == BLEND_CURVE);
     let mut blend_level = app.ui.blend_curve_continuity;
+    // A straight slot's Continuity and Lead-in rows, kept for the next slot in the same way.
+    let (mut slot_level, mut slot_lead_in) = (app.ui.slot_continuity, app.ui.slot_lead_in.clone());
     let dim_orientation = app.tool.as_ref().filter(|t| crate::dim_view::supports_orientation(app, t)).map(|t| t.dimension_orientation);
     let mut chosen_dim_orientation = None;
     // Automatic placement of new dimension values (#29994): the first row under More, with or
@@ -828,6 +830,9 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
                     if degree_of(&degree_text).is_none() {
                         crate::ui_kit::warning_caption(ui, label, tr!("ui.spline_degree_tip"));
                     }
+                }
+                if crate::sketch_slot::straight(current) {
+                    crate::sketch_slot::rows(ui, &mut slot_level, &mut slot_lead_in);
                 }
                 // Only for a family whose tools a key starts.
                 if family.commands.iter().any(|id| crate::keymap::display_for(app, id).is_some()) {
@@ -1133,6 +1138,8 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
         app.preferences.shortcut_starts_listed_tool = !listed;
     }
     app.ui.blend_curve_continuity = blend_level;
+    app.ui.slot_continuity = slot_level;
+    app.ui.slot_lead_in = slot_lead_in;
     if degree_text != app.ui.spline_degree {
         // Text that is no degree yet (an emptied row, 12) keeps the last degree the tool had.
         if let Some(degree) = degree_of(&degree_text) {
@@ -1991,6 +1998,43 @@ mod tests {
         });
         assert_eq!(degree, Some(7), "{curves:?}");
         assert_eq!(h.app.ui.blend_curve_continuity, 3, "kept for the next blend curve");
+    }
+
+    /// A straight slot tool's Feature Options say how its round ends meet its sides, Tangent (G1) by
+    /// default, and with Curvature (G2) how long the lead-ins are; the slot is drawn that way and both
+    /// stay for the next one. A slot along an arc has neither row.
+    #[test]
+    fn a_straight_slot_draws_the_ends_in_feature_options() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.preferences.language = "en".into();
+        h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+        h.app.run("sketch.line", json!({"points":[[-10,-30],[70,30]],"ids":["base"]})).unwrap();
+        h.step(&json!({"call":"ui.view","params":{"view":"fit"}})).unwrap();
+        h.app.start("sketch.slot.arc_center");
+        h.settle();
+        assert!(h.widget("Continuity").is_none(), "curved sides");
+        h.app.start("sketch.slot.center_to_center");
+        h.settle();
+        assert!(h.widget("Continuity").is_some() && h.widget("Lead-in").is_none(), "plain round ends have no lead-in");
+        h.step(&json!({"click": {"handle": "dialog:Continuity"}})).unwrap();
+        h.step(&json!({"click": {"handle": "dialog:Continuity:Curvature (G2)"}})).unwrap();
+        h.settle();
+        assert!(h.widget("Lead-in").is_some());
+        assert_eq!((h.app.ui.slot_continuity, h.app.ui.slot_lead_in.as_str()), (2, "1"));
+        h.app.ui.slot_lead_in = "0.5".into();
+        h.settle();
+        for at in [[0, 0, 0], [60, 0, 0], [30, 10, 0]] {
+            h.step(&json!({"move":{"world":at}})).unwrap();
+            h.step(&json!({"click":{"world":at}})).unwrap();
+        }
+        let state = h.app.session.model.state();
+        let sketch = &state.sketch(h.app.session.active_sketch.unwrap()).unwrap().sketch;
+        let leads: Vec<_> = sketch.curves.iter().filter_map(|c| c.kind.circle_lead_in()).collect();
+        assert_eq!(leads.len(), 4, "{:?}", h.app.status);
+        for lead in &leads {
+            assert!((lead.shape.reach() - 1.455).abs() < 1e-9, "1 + 0.91 x 0.5");
+        }
+        assert_eq!((h.app.ui.slot_continuity, h.app.ui.slot_lead_in.as_str()), (2, "0.5"), "kept for the next slot");
     }
 
     /// #29333: in Construction mode, Offset and Blend Curve make construction curves, in the

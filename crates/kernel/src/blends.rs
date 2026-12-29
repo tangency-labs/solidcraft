@@ -3,8 +3,8 @@
 //! holds the body first, after solidcore's checks of the inputs (`solidcraft_kernel_solidcore::checks`),
 //! and has the adapter adopt what it made; else it runs the kernel [`which`] names.
 //!
-//! G2 rounds: [`fillet_g2`], [`fillet_g2_corners`], [`fillet_g2_with_g2_corners_removing`]. Other
-//! sections: [`fillet_two_distances`], [`fillet_chord`]. Varying radii: [`fillet_variable`],
+//! G2 rounds: [`fillet_g2`], [`fillet_g2_corners`], [`fillet_g2_with_g2_corners_removing`],
+//! [`fillet_lead_in`], [`fillet_lead_in_with_g2_corners_removing`]. Other sections: [`fillet_two_distances`], [`fillet_chord`]. Varying radii: [`fillet_variable`],
 //! [`fillet_variable_points`], [`fillet_variable_spline`], [`fillet_variable_spline_chain`],
 //! [`fillet_tapered`]. A radius per edge: [`fillet_radii`]. Corners cut off:
 //! [`chamfer_vertices`].
@@ -63,6 +63,47 @@ pub fn fillet_g2(body: &Body, edges: &[Vec3], radius: f64) -> Result<Body> {
     }
     match which(op) {
         Which::Solidcore => crate::held_kernel::reran(op.name(), || adapter::fillet_g2(body, edges, radius)),
+    }
+}
+
+/// Curvature-continuous (G2) fillets with a lead-in: each section touches the circular round of
+/// `radius` in its middle, its curvature climbing from the face's own on either side to one peak
+/// there, and starts `reach` times as far out as that round ([`adapter::fillet_lead_in`]). A registered kernel has no operation for this section, so
+/// solidcore runs it on what that kernel holds.
+///
+/// # Errors
+/// As [`fillet_g2`].
+pub fn fillet_lead_in(body: &Body, edges: &[Vec3], radius: f64, reach: f64) -> Result<Body> {
+    let op = OpKind::Fillet;
+    if let Some(made) = held_body(body, op, || checks::fillet_g2(edges, radius), |_, _| None) {
+        return made;
+    }
+    match which(op) {
+        Which::Solidcore => crate::held_kernel::reran(op.name(), || adapter::fillet_lead_in(body, edges, radius, reach)),
+    }
+}
+
+/// [`fillet_lead_in`] whose corners where three or more rounded edges meet are G2, as
+/// [`fillet_g2_with_g2_corners_removing`] makes them, with the picks whose edges a larger round
+/// removed whole ([`adapter::fillet_lead_in_with_g2_corners_removing`]).
+///
+/// # Errors
+/// As [`fillet_g2_corners`].
+pub fn fillet_lead_in_with_g2_corners_removing(
+    body: &Body,
+    edges: &[Vec3],
+    radius: f64,
+    reach: f64,
+    setbacks: &[(Vec3, f64)],
+) -> Result<(Body, Vec<Vec3>)> {
+    let op = OpKind::Fillet;
+    if let Some(made) = held_checked(body, op, || checks::fillet_g2_corners(radius), |_, _| None) {
+        return made;
+    }
+    match which(op) {
+        Which::Solidcore => {
+            crate::held_kernel::reran(op.name(), || adapter::fillet_lead_in_with_g2_corners_removing(body, edges, radius, reach, setbacks))
+        }
     }
 }
 

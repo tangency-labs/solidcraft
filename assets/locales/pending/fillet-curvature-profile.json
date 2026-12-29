@@ -1,0 +1,90 @@
+{
+  "en": {
+    "cmd.sketch_fillet_edit": "Edit Fillet",
+    "sketch_panel.rounds_hint": "Choose the shape of the selected fillets, then press OK. They keep their radius.",
+    "ui.fillet_lead_in": "Lead-in",
+    "ui.fillet_lead_in_tip": "How far before the fillet proper its curvature starts to build up. 1 is the usual length. Less needs less room beside the corner (0.5 starts the fillet 1.46 times as far out as a circular one, instead of 1.91), more is softer. From 0.2 to 3.\nThe fillet stays curvature continuous with one peak in the middle, and still touches the circular fillet of its radius there.",
+    "ui.fillet_profile": "Profile",
+    "ui.fillet_profile_equal_area": "Equal area",
+    "ui.fillet_profile_lead_in": "Lead-in",
+    "ui.fillet_profile_tip": "Lead-in: the curvature builds up gradually from each face to one peak in the middle, where the fillet touches a circular one of the same radius.\nEqual area: how curvature fillets were built before, tighter beside the faces and flatter in the middle. Switching to Lead-in makes the fillet reach nearly twice as far over its faces.",
+    "ui.heading_edit_fillet": "EDIT FILLET"
+  },
+  "ar": {
+    "cmd.sketch_fillet_edit": "تحرير التقويس",
+    "sketch_panel.rounds_hint": "اختر شكل التقويسات المحددة، ثم اضغط موافق. يبقى نصف قطرها كما هو.",
+    "ui.fillet_lead_in": "التدرّج",
+    "ui.fillet_lead_in_tip": "إلى أي مدى قبل التقويس نفسه يبدأ انحناؤه بالازدياد. 1 هو الطول المعتاد. القيمة الأقل تحتاج إلى مساحة أقل بجانب الزاوية (عند 0.5 يبدأ التقويس أبعد بمقدار 1.46 مرة من التقويس الدائري بدلًا من 1.91)، والأكثر أنعم. من 0.2 إلى 3.\nيبقى التقويس متصل الانحناء بذروة واحدة في الوسط، ويظل يلامس هناك التقويس الدائري بنصف قطره.",
+    "ui.fillet_profile": "المقطع",
+    "ui.fillet_profile_equal_area": "مساحة متساوية",
+    "ui.fillet_profile_lead_in": "تدرّج",
+    "ui.fillet_profile_tip": "تدرّج: يزداد الانحناء تدريجيًا من كل وجه حتى ذروة واحدة في الوسط، حيث يلامس التقويس تقويسًا دائريًا بنصف القطر نفسه.\nمساحة متساوية: كما كانت تقويسات الانحناء تُبنى سابقًا، أضيق بجانب الوجهين وأكثر تسطّحًا في الوسط. التبديل إلى التدرّج يجعل التقويس يمتد على وجهيه إلى ما يقارب الضعف.",
+    "ui.heading_edit_fillet": "تحرير التقويس"
+  },
+  "de": {
+    "cmd.sketch_fillet_edit": "Verrundung bearbeiten",
+    "sketch_panel.rounds_hint": "Form der ausgewählten Verrundungen wählen, dann OK drücken. Ihr Radius bleibt gleich.",
+    "ui.fillet_lead_in": "Einlauf",
+    "ui.fillet_lead_in_tip": "Wie weit vor der eigentlichen Verrundung sich ihre Krümmung aufzubauen beginnt. 1 ist die übliche Länge. Weniger braucht weniger Platz neben der Ecke (bei 0.5 beginnt die Verrundung 1,46-mal so weit außen wie eine kreisförmige statt 1,91-mal), mehr ist weicher. Von 0.2 bis 3.\nDie Verrundung bleibt krümmungsstetig mit einem Höchstwert in der Mitte und berührt dort weiterhin die kreisförmige mit ihrem Radius.",
+    "ui.fillet_profile": "Profil",
+    "ui.fillet_profile_equal_area": "Gleiche Fläche",
+    "ui.fillet_profile_lead_in": "Mit Einlauf",
+    "ui.fillet_profile_tip": "Mit Einlauf: Die Krümmung baut sich von jeder Fläche aus allmählich bis zu einem Höchstwert in der Mitte auf, wo die Verrundung eine kreisförmige mit demselben Radius berührt.\nGleiche Fläche: So wurden krümmungsstetige Verrundungen bisher gebaut, enger neben den Flächen und flacher in der Mitte. Mit Einlauf reicht die Verrundung fast doppelt so weit über ihre Flächen.",
+    "ui.heading_edit_fillet": "VERRUNDUNG BEARBEITEN"
+  },
+  "he": {
+    "cmd.sketch_fillet_edit": "עריכת עיגול פינה",
+    "sketch_panel.rounds_hint": "בחרו את צורת העיגולים שנבחרו ולחצו על אישור. הרדיוס שלהם נשמר.",
+    "ui.fillet_lead_in": "כניסה הדרגתית",
+    "ui.fillet_lead_in_tip": "כמה לפני העיגול עצמו העקמומיות שלו מתחילה להיבנות. 1 הוא האורך הרגיל. פחות דורש פחות מקום ליד הפינה (ב-0.5 העיגול מתחיל רחוק פי 1.46 מעיגול מעגלי, במקום פי 1.91), ויותר הוא רך יותר. מ-0.2 עד 3.\nהעיגול נשאר רציף עקמומיות עם שיא אחד באמצע, ועדיין נוגע שם בעיגול המעגלי ברדיוס שלו.",
+    "ui.fillet_profile": "פרופיל",
+    "ui.fillet_profile_equal_area": "שטח שווה",
+    "ui.fillet_profile_lead_in": "כניסה הדרגתית",
+    "ui.fillet_profile_tip": "כניסה הדרגתית: העקמומיות נבנית בהדרגה מכל פאה עד לשיא אחד באמצע, שם העיגול נוגע בעיגול מעגלי באותו רדיוס.\nשטח שווה: כך נבנו עיגולי עקמומיות בעבר, הדוקים יותר ליד הפאות ושטוחים יותר באמצע. מעבר לכניסה הדרגתית מאריך את העיגול על הפאות כמעט פי שניים.",
+    "ui.heading_edit_fillet": "עריכת עיגול פינה"
+  },
+  "ja": {
+    "cmd.sketch_fillet_edit": "フィレットを編集",
+    "sketch_panel.rounds_hint": "選択したフィレットの形状を選び、OK を押します。半径は変わりません。",
+    "ui.fillet_lead_in": "リードイン",
+    "ui.fillet_lead_in_tip": "フィレット本体のどれだけ手前から曲率が高まり始めるか。1 が通常の長さです。小さくすると角のそばに必要な余地が減り (0.5 では円形フィレットの 1.91 倍ではなく 1.46 倍の位置から始まります)、大きくするとより柔らかくなります。0.2 から 3 まで。\nフィレットは曲率連続のままで、中央に頂点が 1 つあり、そこで同じ半径の円形フィレットに接します。",
+    "ui.fillet_profile": "プロファイル",
+    "ui.fillet_profile_equal_area": "等面積",
+    "ui.fillet_profile_lead_in": "リードイン",
+    "ui.fillet_profile_tip": "リードイン: 曲率は両側の面から徐々に高まり、中央で 1 つの頂点になります。そこで同じ半径の円形フィレットに接します。\n等面積: 以前の曲率フィレットの作り方で、面のそばできつく、中央で平らになります。リードインに切り替えると、フィレットが面の上に約 2 倍近く広がります。",
+    "ui.heading_edit_fillet": "フィレットを編集"
+  },
+  "ko": {
+    "cmd.sketch_fillet_edit": "필렛 편집",
+    "sketch_panel.rounds_hint": "선택한 필렛의 모양을 고른 다음 확인을 누르세요. 반지름은 그대로입니다.",
+    "ui.fillet_lead_in": "리드인",
+    "ui.fillet_lead_in_tip": "필렛 본체보다 얼마나 앞에서 곡률이 커지기 시작하는지입니다. 1이 보통 길이입니다. 작게 하면 모서리 옆에 필요한 공간이 줄고(0.5이면 원형 필렛의 1.91배가 아니라 1.46배 떨어진 곳에서 시작), 크게 하면 더 부드럽습니다. 0.2에서 3까지.\n필렛은 곡률 연속을 유지하고 가운데에 정점이 하나 있으며, 그곳에서 같은 반지름의 원형 필렛에 접합니다.",
+    "ui.fillet_profile": "프로파일",
+    "ui.fillet_profile_equal_area": "등면적",
+    "ui.fillet_profile_lead_in": "리드인",
+    "ui.fillet_profile_tip": "리드인: 곡률이 양쪽 면에서 점차 커져 가운데에서 한 번 정점에 이르고, 그곳에서 같은 반지름의 원형 필렛에 접합니다.\n등면적: 이전의 곡률 필렛 방식으로, 면 옆에서는 더 급하고 가운데는 더 평평합니다. 리드인으로 바꾸면 필렛이 면 위로 거의 두 배 더 넓어집니다.",
+    "ui.heading_edit_fillet": "필렛 편집"
+  },
+  "vi": {
+    "cmd.sketch_fillet_edit": "Sửa bo tròn",
+    "sketch_panel.rounds_hint": "Chọn hình dạng của các bo tròn đã chọn, rồi nhấn OK. Bán kính của chúng được giữ nguyên.",
+    "ui.fillet_lead_in": "Dẫn vào",
+    "ui.fillet_lead_in_tip": "Độ cong bắt đầu tăng từ cách bo tròn chính bao xa. 1 là độ dài thông thường. Nhỏ hơn cần ít chỗ hơn cạnh góc (0.5 bắt đầu bo tròn xa gấp 1.46 lần bo dạng cung tròn, thay vì 1.91), lớn hơn thì mềm hơn. Từ 0.2 đến 3.\nBo tròn vẫn liên tục độ cong với một đỉnh ở giữa, và vẫn chạm bo dạng cung tròn cùng bán kính tại đó.",
+    "ui.fillet_profile": "Biên dạng",
+    "ui.fillet_profile_equal_area": "Diện tích bằng nhau",
+    "ui.fillet_profile_lead_in": "Dẫn vào",
+    "ui.fillet_profile_tip": "Dẫn vào: độ cong tăng dần từ mỗi mặt đến một đỉnh duy nhất ở giữa, nơi bo tròn chạm vào bo tròn dạng cung tròn cùng bán kính.\nDiện tích bằng nhau: cách bo cong được dựng trước đây, gắt hơn cạnh các mặt và phẳng hơn ở giữa. Chuyển sang Dẫn vào làm cho bo tròn vươn xa gần gấp đôi trên các mặt.",
+    "ui.heading_edit_fillet": "SỬA BO TRÒN"
+  },
+  "zh": {
+    "cmd.sketch_fillet_edit": "编辑圆角",
+    "sketch_panel.rounds_hint": "选择所选圆角的形状，然后按“确定”。半径保持不变。",
+    "ui.fillet_lead_in": "渐入",
+    "ui.fillet_lead_in_tip": "曲率在圆角主体之前多远开始上升。1 为通常长度。数值越小，角旁所需空间越少（0.5 时圆角起点是圆形圆角的 1.46 倍远，而不是 1.91 倍）；越大则越柔和。范围 0.2 到 3。\n圆角仍保持曲率连续，中部只有一个峰值，并在该处与相同半径的圆形圆角相切。",
+    "ui.fillet_profile": "轮廓",
+    "ui.fillet_profile_equal_area": "等面积",
+    "ui.fillet_profile_lead_in": "渐入",
+    "ui.fillet_profile_tip": "渐入：曲率从两侧的面逐渐升至中部的唯一峰值，并在该处与相同半径的圆形圆角相切。\n等面积：以前曲率圆角的做法，靠近面处更急、中部更平。切换为渐入后，圆角在面上的范围增大到将近两倍。",
+    "ui.heading_edit_fillet": "编辑圆角"
+  }
+}

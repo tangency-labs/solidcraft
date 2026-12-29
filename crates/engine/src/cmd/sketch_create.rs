@@ -116,7 +116,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .enabled(in_sketch)
         .contract(&SLOT_CENTER_POINT_CONTRACT)
         .output(output_schema_for::<crate::schema::sketch_shapes::SlotResult>)
-        .params(concat!("center: slot centre, end: one arc centre (a coordinate of either may be an expression over the design's parameters, such as [\"L/8\", 0]: the point is then fixed and follows them), width: number or expression (an expression naming a parameter is a dimension driven by it); returns centre_line and middle", sketch_target_doc!(), created_doc!())),
+        .params(concat!("center: slot centre, end: one arc centre (a coordinate of either may be an expression over the design's parameters, such as [\"L/8\", 0]: the point is then fixed and follows them), width: number or expression (an expression naming a parameter is a dimension driven by it), continuity?: g1 (the default) | g2 (curvature-continuous ends), lead_in?: 0.2 to 3 (with g2, default 1); returns centre_line, middle and (g2) lead_ins", sketch_target_doc!(), created_doc!())),
     CommandSpec::new("sketch.slot.arc_three_point", "Three Point Arc Slot", crate::checked!("sketch.slot.arc_three_point", arc_slot_three))
         .in_sketch_part()
         .at("SKETCH", "CREATE")
@@ -1919,7 +1919,7 @@ fn arc_slot(s: &mut Session, p: &Value, cmd: &str, o: Vec2, r: f64, t0: f64, swe
             }
         }
         cons.push(add_c(sk, ConstraintKind::Equal { a: to_s, b: to_e })?);
-        cons.extend(slot_width_dimension(sk, doc, cap_e, w, driven.as_deref())?);
+        cons.extend(slot_width_dimension(sk, doc, ConstraintKind::Diameter { c: cap_e, value: w }, driven.as_deref())?);
         middle = sk.points.get(mid).map(|q| q.id.clone());
         Ok((ids_of(sk, &[outer, cap_e, inner, cap_s]), cons))
     })?;

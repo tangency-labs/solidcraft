@@ -66,8 +66,9 @@ use crate::blend::fillet_section::recertify::recertify_with_thumbweight;
 use crate::blend::fillet_section::recertify::{
     net_distance, precision_floor, span_of_definition, DefinitionSpan,
 };
-use crate::blend::fillet_section::section::{param, param_in, GN_THUMBWEIGHT_EQUAL_AREA};
+use crate::blend::fillet_section::section::{param, param_in};
 use crate::blend::fillet_section::station::GnStation;
+use crate::blend::fillet_section::tay::WedgeRule;
 use crate::error::surface::SurfaceFailure;
 use crate::error::{Failure, Result, SolidError, SM_ERR};
 use crate::geom::extent2d::Extent2d;
@@ -101,7 +102,9 @@ pub(super) fn blend_extended(
     }
     let order = pb.order();
     // the section's degree in t: the chord's 1, the circle's 2, a G^n section's 3 n + 1
-    let section_deg = section_degree(order);
+    // (or one more, as its crossing has it)
+    let crossing = WedgeRule::crossing_of(WedgeRule::of(pb.definition().thumbweight));
+    let section_deg = section_degree(order, crossing);
     // the caller's blend's net (`ProceduralBlend::create` copies the net it is given as is)
     let source_net = pb.net.gw_nurb().ok_or_else(|| {
         Failure::new(OP, SurfaceFailure::NoNurb)
@@ -160,9 +163,10 @@ pub(super) fn blend_extended(
     };
     let m = section_deg + net_degree;
     let x = (2.0 * te - t0 - t1).abs() / (t1 - t0);
-    let (w_hi, w_lo) = section_weight_range(order, [t0, t1], [ts.min(te), ts.max(te)], || {
-        thumbweight(k, pb)
-    })?;
+    let (w_hi, w_lo) =
+        section_weight_range(order, crossing, [t0, t1], [ts.min(te), ts.max(te)], || {
+            thumbweight(k, pb)
+        })?;
     // the source's largest weight: `from`'s net's (`pb`'s over the source's box)
     let from_net = from.net.gw_nurb().ok_or_else(|| {
         Failure::new(OP, SurfaceFailure::NoNurb)
@@ -204,18 +208,18 @@ pub(super) fn blend_extended(
 }
 
 /// The thumbweight of `pb`'s G^n section over its face, `[lo, hi]`: a constant one, or the
-/// equal area one's proved enclosure from its certificate's interval Newton roots
+/// equal area one's (or a lead-in's) proved enclosure from its certificate's interval Newton roots
 /// ([`recertify_with_thumbweight`]).
 fn thumbweight(k: &Kernel, pb: &ProceduralBlend) -> Result<[f64; 2]> {
     let tw = pb.definition().thumbweight;
-    if tw != GN_THUMBWEIGHT_EQUAL_AREA {
+    if WedgeRule::of(tw).is_none() {
         return Ok([tw, tw]);
     }
     recertify_with_thumbweight(k, pb)?
         .1
         .ok_or(SolidError::Unsupported {
             operation: OP,
-            reason: "the equal area thumbweight is not enclosed over the blend",
+            reason: "the thumbweight its wedge gives is not enclosed over the blend",
         })
 }
 

@@ -54,12 +54,12 @@ use super::definition::{t2_pow, tv_dot, T2Of, TvOf};
 use super::feet_tm::Ft;
 use super::form::{gn_form, gn_form_t, GnSectionForm};
 use super::interval::{cmax, cmin, Ivl};
-use super::section::{gn_equal_area_w, GN_MAX_ORDER, GN_THUMBWEIGHT_EQUAL_AREA};
+use super::section::{gn_rule_w, GN_MAX_ORDER};
 use super::series::{Trunc, VSer, MAX_S, V3};
 use super::station::{
     as_b_spline, gn_solve_station_with, knot, smax, Nurbs, Partials, StationOptions,
 };
-use super::tay::{gn_half_angle, gn_invert, gn_target, gn_wedge_cos, GnAreaCells, Tay, TAY};
+use super::tay::{gn_half_angle, gn_invert, gn_wedge_cos, GnAreaCells, Tay, WedgeRule, TAY};
 use crate::error::blend::{BlendFailure, SectionLimit, SectionProof};
 use crate::error::{Failure, Result, SolidError};
 use crate::kernel::Kernel;
@@ -243,7 +243,8 @@ fn is_linear_radius_law(law: &BSplineCurve) -> bool {
 /// [`GN_MAX_ORDER`]) of a fixed thumbweight below 1, of constant offsets (no radius law;
 /// the feet are enclosed on each support's offset) between two NURBS faces, whose form's
 /// coefficients are finite (a thumbweight far enough below 0 overflows them), or at the
-/// equal area thumbweight ([`GN_THUMBWEIGHT_EQUAL_AREA`], the default).
+/// equal area thumbweight ([`super::section::GN_THUMBWEIGHT_EQUAL_AREA`], the default) or a
+/// lead-in's ([`WedgeRule`]).
 /// A G^n section's rows are then one rational form in t ([`gn_form`]) over the feet's jets,
 /// `S = sum_ik c_ik(s) G_ik(t) / W(t)`, which `EvaluateDefinition` makes and the
 /// enclosure takes as it is. The equal area thumbweight is resolved at every station, so
@@ -266,12 +267,12 @@ pub fn section_enclosable(surface: &Surface) -> bool {
             && is_linear_radius_law(law);
     }
     let w = d.def.thumbweight;
-    let equal_area = w == GN_THUMBWEIGHT_EQUAL_AREA;
-    let fixed = !equal_area && w.is_finite() && w < 1.0;
-    if !(2..=GN_MAX_ORDER).contains(&order) || !(fixed || equal_area) || d.law().is_some() {
+    let ruled = WedgeRule::of(w).is_some();
+    let fixed = !ruled && w.is_finite() && w < 1.0;
+    if !(2..=GN_MAX_ORDER).contains(&order) || !(fixed || ruled) || d.law().is_some() {
         return false;
     }
-    if equal_area {
+    if ruled {
         return has_nurbs_supports(d);
     }
     let form = gn_form(order, w);
@@ -365,7 +366,7 @@ fn def_face<'a>(k: &Kernel, def: &'a ProceduralBlend) -> Result<GnDefFace<'a>> {
     let (a, b, swapped) = def.definition_map();
     let order = def.order() as usize;
     let n = if order >= 2 { order } else { 0 };
-    let equal_area = n >= 2 && def.def.thumbweight == GN_THUMBWEIGHT_EQUAL_AREA;
+    let rule = WedgeRule::of(def.def.thumbweight).filter(|_| n >= 2);
     Ok(GnDefFace {
         def,
         sup: [s0, s1],
@@ -388,10 +389,11 @@ fn def_face<'a>(k: &Kernel, def: &'a ProceduralBlend) -> Result<GnDefFace<'a>> {
         failed: Vec::new(),
         ends: [EndContinuation::of(s0), EndContinuation::of(s1)],
         n,
-        form: (n >= 2 && !equal_area).then(|| Arc::new(gn_form(n, def.def.thumbweight))),
-        area: equal_area.then(|| {
+        form: (n >= 2 && rule.is_none()).then(|| Arc::new(gn_form(n, def.def.thumbweight))),
+        area: rule.map(|rule| {
             let mut cells = GnAreaCells::default();
             cells.order = n;
+            cells.rule = rule;
             cells
         }),
         ends_cut: false,
@@ -1166,7 +1168,8 @@ fn form_over(e: &Enclosure, form: &GnSectionForm, n: usize, t: Ivl, lk: usize) -
     Ok(sum)
 }
 
-/// Not the fork's (#13644): the equal area thumbweight `w(s)` of a G^n section of order `n`,
+/// Not the fork's (#13644): the equal area thumbweight `w(s)` of a G^n section of order `n` (or
+/// the one of `cells`' own rule: I below is then that rule's measure, Tg its target),
 /// as `EvaluateDefinition` resolves it at every station: the root of `I(w) = Tg(u(s))`, `u`
 /// half the angle between the ball's radii to its contacts, from their cosine's series `x`
 /// (`x = (F1 - V).(F2 - V) / (r1 r2)`, `u = acos(x) / 2`). Its Taylor coefficients in s to
@@ -1192,12 +1195,12 @@ pub(crate) fn equal_area_w(
     if !u0.is_finite() {
         return Ok(None);
     }
-    let guess = match gn_equal_area_w(k, n, u0.mid()) {
+    let guess = match gn_rule_w(k, cells.rule, n, u0.mid()) {
         Ok(w) => w,
         Err(e) if e.is_defect() || e.is_cancelled() => return Err(e),
         Err(_) => return Ok(None),
     };
-    let tg = gn_target(&u);
+    let tg = cells.rule.target(&u);
     let Some(w0) = gn_w_root(k, cells, guess, tg.at(0)) else {
         return Ok(None);
     };
@@ -1237,7 +1240,7 @@ fn equal_area_over(
             BlendFailure::SectionNotProved(SectionProof::Enclosure),
         ));
     };
-    let form = gn_form_t(n, w);
+    let form = gn_form_t(n, cells.rule.crossing(), w);
     let across = |b: &[Tay<Ivl>]| {
         let mut x = T2::with_order(lk, lk, Ivl::from(0.0), lk);
         for i in 0..=lk.min(TAY) {

@@ -24,8 +24,8 @@ use serde_json::{Value, json};
 use super::check::{located, parse_issue, whole};
 use super::motion::require;
 use super::sketch_ends::SketchTarget;
-use super::sketch_shapes::{CornerPoint, Created, SlotWidth};
-use super::types::{AngleExpr, LengthExpr, Point2, Point3, SketchRef, not_blank_pattern, present};
+use super::sketch_shapes::{CornerPoint, Created, SlotContinuity, SlotLeadIn, SlotWidth};
+use super::types::{AngleExpr, LengthExpr, NumberExpr, Point2, Point3, SketchRef, not_blank_pattern, present};
 use crate::params;
 
 /// Create a reference line in the active sketch: infinite, or a segment of a given length.
@@ -828,6 +828,20 @@ pub struct SlotCenterPointParams {
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "SlotWidth")]
     pub width: Option<SlotWidth>,
+    /// How the round ends meet the sides. `g1` (the default, also `tangent`): arcs tangent to them.
+    /// `g2` (also `curvature`): curvature-continuous. Each arc has a lead-in on both sides of it, the
+    /// one a curvature-continuous fillet has, whose curvature climbs from none at the side to the
+    /// arc's. `end` is still the centre of its arc. The arcs are then a little smaller than the slot is wide (0.95 of
+    /// it at the usual lead-in).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub continuity: Option<SlotContinuity>,
+    /// With `continuity: g2`: how long the lead-ins are, over the usual ones' length. Default 1. Less
+    /// leaves more of a short slot's sides: they start 1.14 half widths behind the arc's centre at 1,
+    /// 0.53 at 0.5 and 0.21 at 0.2. From 0.2 to 3: a number or a unitless expression, of which the
+    /// sketch keeps the number it is now.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "NumberExpr")]
+    pub lead_in: Option<SlotLeadIn>,
     /// Join the new points to the existing points they land on. Default: true.
     #[serde(default)]
     pub connect: Option<bool>,

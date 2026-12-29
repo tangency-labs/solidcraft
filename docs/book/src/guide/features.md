@@ -532,16 +532,31 @@ round the edge between two spline faces of a loft, or the closed rim of an extru
 periodic spline. A closed rim has no end faces. To check the joins, run
 `inspect.continuity` on the body and look for the two seams along the fillet.
 
-At **Curvature (G2)**, **Radius** sets the same contact setback as a circular fillet of that radius,
-and it keeps the value typed when you switch Continuity. Where two
-planes meet at a right angle, the setback equals the entered value. On a curved
-face, the setback can differ even at a right angle. Curvature varies across the round.
-Reduce and Taper to Fit are unavailable for this type.
+At **Curvature (G2)**, **Radius** is that of the circular fillet the round touches in its middle, and
+it keeps the value typed when you switch Continuity. The curvature climbs gradually from each face
+to one peak in the middle, so reflections run into the round without a kink. On a 90 degree edge
+the peak is 1.18 times the curvature of the circular fillet. That lead-in takes room: the round
+starts where a circular fillet 1.91 times as large would, so on a 90 degree edge a 10 mm radius
+reaches 19.1 mm along each face. Reduce and Taper to Fit are unavailable for this type.
 
-On a straight edge between planes, the G2 section has the same area as the circular
-section. With perpendicular ends, both rounds therefore remove the same volume at a
-convex edge or add the same volume at a concave edge. With sloped ends the volumes
-can differ.
+**Lead-in** sets how long that build-up is, from 0.2 to 3 with 1 the usual. Make it shorter where
+there is no room for the usual one: the round starts 1 + 0.91 × Lead-in times as far out as a
+circular fillet, so 1.46 times at 0.5 and 1.18 times at 0.2, instead of 1.91. It keeps its radius in
+the middle and stays curvature-continuous; the curvature only climbs faster. On edges of up to 90
+degrees it still has one peak, in the middle. Between faces that meet at a much more open angle a
+short lead-in dips slightly there: at 150 degrees the middle has about 0.89 of the peak at 0.3 to
+0.5, against 0.97 at 1. A value above 1 is softer and takes more room. It can be an expression, and
+scripts pass it as `lead_in`.
+
+Where three or more of these rounds meet, a curvature-continuous patch joins them. It starts up to
+3.7 times the radius along each edge from the corner, and closer in where an edge is shorter: the
+more room it has, the more evenly it turns.
+
+Curvature fillets in designs saved before this section had another one, and keep it: the round
+starts where a circular fillet of the radius would and takes off the same area, so it bends tighter
+than the radius beside each face and is flatter in the middle. Edit such a fillet and set
+**Profile** to **Lead-in** to give it the section new fillets have. Scripts ask for either with
+`profile: "lead_in"` (the default) or `profile: "equal_area"`.
 
 Scripts and MCP use the same command, for example on a 20 mm box:
 ```json

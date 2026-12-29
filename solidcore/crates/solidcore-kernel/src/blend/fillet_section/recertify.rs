@@ -50,12 +50,14 @@ use super::certificate::{
     gn_certify_span, gn_certify_span_reusing, GnVarying, NurbsCurve, SpanRanOut, SpanReuse,
 };
 use super::continuation::{growth, section_degree, section_weight_range};
+use super::form::Crossing;
 use super::section::{
     certificate_faces, crosses_knot, inner_knots, net_of_spans, param, section_law, varying,
-    NetForm, StationSystem, GN_THUMBWEIGHT_EQUAL_AREA,
+    NetForm, StationSystem,
 };
 use super::series::Trunc;
 use super::station::{as_b_spline, GnStation, Nurbs, STATION_ROUNDING_ULPS, STATION_STEP};
+use super::tay::WedgeRule;
 use crate::error::blend::{BlendFailure, SectionInput, SectionLimit, SectionProof};
 use crate::error::{Result, SolidError};
 use crate::geom::axis2_placement::Axis2Placement;
@@ -841,11 +843,11 @@ fn recertify_in_frame(
     }
     let d = pb.definition();
     let n = d.order as usize;
-    let equal_area = n >= 2 && d.thumbweight == GN_THUMBWEIGHT_EQUAL_AREA;
+    let rule = WedgeRule::of(d.thumbweight).filter(|_| n >= 2);
     let net_form = NetForm {
         n,
         thumbweight: d.thumbweight,
-        equal_area,
+        rule,
         law: d.law.is_some(),
     };
     let ld = net_form.width();
@@ -885,7 +887,7 @@ fn recertify_in_frame(
         side: d.sides,
         tr,
         n,
-        equal_area,
+        rule,
         law: law.as_ref(),
     };
 
@@ -936,10 +938,7 @@ fn recertify_in_frame(
     // the stations the pieces need, on the pieces after them and (but the first) before
     let stations = definition_stations(k, &system, [seed0, seed1], &sigma, &used)?;
     let solved: Vec<GnStation> = stations.iter().flatten().copied().collect();
-    let mut vary = from.map_or_else(
-        || varying(n, r, &solved, equal_area),
-        |from| from.vary.clone(),
-    );
+    let mut vary = from.map_or_else(|| varying(n, r, &solved, rule), |from| from.vary.clone());
 
     // span by span: the nets compared, then the certificate for what the bound leaves
     let mut achieved = from.map_or(0.0_f64, |from| from.achieved);
@@ -954,7 +953,7 @@ fn recertify_in_frame(
     // met over them, and a blend by its definition keeps what they solve
     let first = match from {
         Some(from) => from.first,
-        None => doubt.filter(|_| !equal_area && !any_defs),
+        None => doubt.filter(|_| rule.is_none() && !any_defs),
     };
     let turns = in_turn(spans.len(), first).enumerate().skip(proved_before);
     for (nth, place) in turns {
@@ -1065,9 +1064,10 @@ fn recertify_in_frame(
         // area one, enclosed by the certificate itself (stated limit: then the certificate
         // steers by the pieces in range, and a landing the growth takes over the bound is
         // refused below, never accepted)
-        let early = match (across, equal_area) {
+        let crossing = WedgeRule::crossing_of(rule);
+        let early = match (across, rule.is_some()) {
             (Some(ext), false) => Some(section_growth(
-                d.order,
+                (d.order, crossing),
                 ld,
                 reach,
                 ext,
@@ -1109,14 +1109,18 @@ fn recertify_in_frame(
             d.sides,
             n,
             target,
-            if equal_area { Some(&mut vary) } else { None },
+            if rule.is_some() {
+                Some(&mut vary)
+            } else {
+                None
+            },
             law.as_ref(),
             if any_defs { Some(&mut defs) } else { None },
             &mut reuse,
         )?;
         let late = match (across, early) {
             (Some(ext), None) => Some(section_growth(
-                d.order,
+                (d.order, crossing),
                 ld,
                 reach,
                 ext,
@@ -1153,7 +1157,7 @@ fn recertify_in_frame(
     let [lo, hi] = vary.w;
     Ok(Tried::Proved((
         achieved,
-        (equal_area && lo <= hi).then_some([lo, hi]),
+        (rule.is_some() && lo <= hi).then_some([lo, hi]),
     )))
 }
 
@@ -1170,21 +1174,21 @@ fn recertify_in_frame(
 /// not of the section's degree, a thumbweight not enclosed, a weight of the rows not
 /// positive or a growth not finite.
 fn section_growth(
-    order: u32,
+    (order, crossing): (u32, Crossing),
     ld: usize,
     reach: f64,
     ext: [f64; 2],
     [v_hi, v_lo]: [f64; 2],
     thumbweight: Option<[f64; 2]>,
 ) -> Result<f64> {
-    let degree = section_degree(order);
+    let degree = section_degree(order, crossing);
     if ld != degree + 1 {
         return Err(SolidError::invalid_input(
             OP,
             "the net's rows are not of its section's degree",
         ));
     }
-    let (w_hi, w_lo) = section_weight_range(order, [0.0, 1.0], ext, || {
+    let (w_hi, w_lo) = section_weight_range(order, crossing, [0.0, 1.0], ext, || {
         thumbweight.ok_or_else(|| {
             SolidError::invalid_input(OP, "the thumbweight is not enclosed over the section")
         })
@@ -1384,11 +1388,11 @@ fn spans_of_definition(
 ) -> Result<SpansOfDefinition> {
     let d = pb.definition();
     let n = d.order as usize;
-    let equal_area = n >= 2 && d.thumbweight == GN_THUMBWEIGHT_EQUAL_AREA;
+    let rule = WedgeRule::of(d.thumbweight).filter(|_| n >= 2);
     let net_form = NetForm {
         n,
         thumbweight: d.thumbweight,
-        equal_area,
+        rule,
         law: d.law.is_some(),
     };
     let ld = net_form.width();
@@ -1424,7 +1428,7 @@ fn spans_of_definition(
         side: d.sides,
         tr,
         n,
-        equal_area,
+        rule,
         law: law.as_ref(),
     };
     let needed: Vec<bool> = (0..sigma.len())
@@ -1440,7 +1444,7 @@ fn spans_of_definition(
             BlendFailure::SectionInputInvalid(SectionInput::SpanPastLastStation),
         ));
     }
-    let mut vary = varying(n, r, &solved, equal_area);
+    let mut vary = varying(n, r, &solved, rule);
     let mut spans = Vec::new();
     let mut certified = 0.0_f64;
     for (a, b) in solved.iter().zip(solved.iter().skip(1)) {
@@ -1460,7 +1464,11 @@ fn spans_of_definition(
             d.sides,
             n,
             target,
-            if equal_area { Some(&mut vary) } else { None },
+            if rule.is_some() {
+                Some(&mut vary)
+            } else {
+                None
+            },
             law.as_ref(),
             if any_defs { Some(&mut defs) } else { None },
         )?;
@@ -1507,12 +1515,12 @@ mod tests {
         let ld = 3;
         let m = 2 * (ld - 1);
         let want = cheb(m, reach) * (1.0 * v[0]) / (1.0 * v[1]) * (1.0 + gamma(4 * m + 16));
-        let got = section_growth(1, ld, reach, ext, v, None).unwrap();
+        let got = section_growth((1, Crossing::Plain), ld, reach, ext, v, None).unwrap();
         assert!(
             (got - want).abs() <= 1e-12 * want,
             "circle growth {got}, wanted {want}"
         );
-        let chord = section_growth(0, 2, reach, ext, v, None).unwrap();
+        let chord = section_growth((0, Crossing::Plain), 2, reach, ext, v, None).unwrap();
         let want = cheb(2, reach) * v[0] / v[1] * (1.0 + gamma(4 * 2 + 16));
         assert!((chord - want).abs() <= 1e-12 * want, "chord growth {chord}");
     }
@@ -1522,14 +1530,18 @@ mod tests {
     #[test]
     fn the_circles_weight_past_its_arc_is_above_one() {
         let t = 0.697_676_318_880_472_2;
-        let (hi, lo) =
-            section_weight_range(1, [-t, 0.0], [-2.0 * t, -t], || Ok([0.0, 0.0])).unwrap();
+        let (hi, lo) = section_weight_range(1, Crossing::Plain, [-t, 0.0], [-2.0 * t, -t], || {
+            Ok([0.0, 0.0])
+        })
+        .unwrap();
         assert!(
             (hi - (1.0 + 2.0 * t * (1.0 + t))).abs() <= 1e-15 * hi,
             "hi {hi}"
         );
         assert_eq!(lo, 1.0);
-        let chord = section_weight_range(0, [-t, 0.0], [-2.0 * t, -t], || Ok([0.0, 0.0]));
+        let chord = section_weight_range(0, Crossing::Plain, [-t, 0.0], [-2.0 * t, -t], || {
+            Ok([0.0, 0.0])
+        });
         assert_eq!(chord.unwrap(), (1.0, 1.0));
     }
 

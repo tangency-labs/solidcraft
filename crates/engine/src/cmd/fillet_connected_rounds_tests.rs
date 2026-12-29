@@ -267,12 +267,16 @@ fn sequential_g2_box_rounds_name_a_bound_without_offering_a_fit() {
     run(&mut s, "sketch.rectangle.center", json!({"center":[0,0], "corner":[30,15]}));
     run(&mut s, "sketch.finish", json!({}));
     run(&mut s, "solid.extrude", json!({"distance":20, "body_name":"Block"}));
-    run(&mut s, "solid.fillet", json!({"edges":[[-30,-15,10],[-30,15,10],[30,-15,10],[30,15,10]], "radius":2, "type":"curvature"}));
+    run(
+        &mut s,
+        "solid.fillet",
+        json!({"edges":[[-30,-15,10],[-30,15,10],[30,-15,10],[30,15,10]], "radius":2, "type":"curvature", "profile":"equal_area"}),
+    );
     // Four equal-area sections, extruded 20 mm, remove 80 (1-pi/4) r².
     let want = 36000.0 - 320.0 * (1.0 - std::f64::consts::FRAC_PI_4);
     assert!((valid_volume(&mut s, "Block") - want).abs() < 0.01);
     let before = s.doc.to_json();
-    let error = s.execute("solid.fillet", &json!({"edges":[[0,-15,20]], "radius":2, "type":"curvature"})).unwrap_err();
+    let error = s.execute("solid.fillet", &json!({"edges":[[0,-15,20]], "radius":2, "type":"curvature", "profile":"equal_area"})).unwrap_err();
     assert_eq!(error.largest_fit(), None, "{error}");
     let error = error.to_string();
     assert!(!error.contains("largest radius that fits"), "{error}");
@@ -659,7 +663,11 @@ fn drafted_block_corner_rounded(s: &mut Session) {
     run(s, "sketch.finish", json!({}));
     run(s, "solid.extrude", json!({"sketch": "Base", "distance": 10, "taper": "-15 deg"}));
     let t = 10.0 * 15f64.to_radians().det_tan();
-    run(s, "solid.fillet", json!({"edges": [[15.0, t, 10.0], [t, 10.0, 10.0], [t / 2.0, t / 2.0, 5.0]], "radius": 2, "type": "curvature"}));
+    run(
+        s,
+        "solid.fillet",
+        json!({"edges": [[15.0, t, 10.0], [t, 10.0, 10.0], [t / 2.0, t / 2.0, 5.0]], "radius": 2, "type": "curvature", "profile": "equal_area"}),
+    );
 }
 
 /// The jumps a curvature fillet's G2 corner is held to, as the kernel's own G2 corner tests hold
@@ -818,7 +826,11 @@ fn pocket_corner_rounded() -> Session {
     run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 20, "corner": [0, 0, 0], "body_name": "Body1"}));
     run(&mut s, "solid.box", json!({"length": 30, "width": 20, "height": 15, "corner": [15, 10, 10], "body_name": "Pocket"}));
     run(&mut s, "solid.combine", json!({"target": "Body1", "tools": ["Pocket"], "operation": "cut"}));
-    run(&mut s, "solid.fillet", json!({"edges": [[30, 30, 10], [45, 20, 10], [45, 30, 15]], "radius": 2, "type": "curvature"}));
+    run(
+        &mut s,
+        "solid.fillet",
+        json!({"edges": [[30, 30, 10], [45, 20, 10], [45, 30, 15]], "radius": 2, "type": "curvature", "profile": "equal_area"}),
+    );
     s
 }
 
@@ -3165,7 +3177,7 @@ fn a_g2_round_at_the_feet_of_two_close_bosses_builds_just_under_the_small_boss()
         run(
             &mut s,
             "solid.fillet",
-            json!({"edges":[[6.399999802778684,-4.800000262961745,20]], "radius":radius, "body":"Block", "type":"curvature"}),
+            json!({"edges":[[6.399999802778684,-4.800000262961745,20]], "radius":radius, "body":"Block", "type":"curvature", "profile":"equal_area"}),
         );
         let built = volume(&mut s);
         assert!((built - released).abs() < 1e-3, "radius {radius}: {built}, 0.69.0 {released}");
@@ -3240,7 +3252,7 @@ fn a_curvature_round_along_a_notched_rim_and_round_a_notch_takes_its_section_off
                 json!({"base":[x, y, foot], "radius":notch, "height":height - foot + 1.0, "operation":"cut", "targets":["Block"]}),
             );
         }
-        run(&mut s, "solid.fillet", json!({"edges":edges, "radius":round, "type":"curvature"}));
+        run(&mut s, "solid.fillet", json!({"edges":edges, "radius":round, "type":"curvature", "profile":"equal_area"}));
         let built = volume(&mut s);
         assert!((built - want).abs() < 1e-3, "radius {radius}, round {round}: {built}, closed form {want}");
     }
@@ -3323,7 +3335,11 @@ fn g2_round_past_two_notches(radius: f64, tangent_chain: bool) -> f64 {
     let notches = [[-14.832694475731973, 1.2586383871431084, 20.024], [-10.919563729779515, -10.117120338875269, 20.024]];
     run(&mut s, "solid.chamfer", json!({"edges": notches, "distance": 2.045}));
     let rim = [[18.296747786883156, 6.293871735520702, 20.024], [-18.296747786883152, -6.293871735520704, 20.024]];
-    run(&mut s, "solid.fillet", json!({"edges": rim, "radius": radius, "type": "curvature", "tangent_chain": tangent_chain}));
+    run(
+        &mut s,
+        "solid.fillet",
+        json!({"edges": rim, "radius": radius, "type": "curvature", "profile": "equal_area", "tangent_chain": tangent_chain}),
+    );
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{radius}, chain {tangent_chain}: {:?}", s.model.results);
     volume(&mut s)
 }

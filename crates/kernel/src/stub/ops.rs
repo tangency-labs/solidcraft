@@ -100,6 +100,29 @@ pub fn fillet_g2_with_g2_corners_removing(_body: &Body, _edges: &[Vec3], _radius
     refused("fillet g2 with g2 corners")
 }
 
+/// Curvature-continuous (G2) fillets with a lead-in of the edges nearest `edges`.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn fillet_lead_in(_body: &Body, _edges: &[Vec3], _radius: f64, _reach: f64) -> Result<Body> {
+    refused("fillet lead-in")
+}
+
+/// [`fillet_lead_in`] whose corners where three or more rounded edges meet are G2 patches, with
+/// the picks whose edges a larger round removed whole.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn fillet_lead_in_with_g2_corners_removing(
+    _body: &Body,
+    _edges: &[Vec3],
+    _radius: f64,
+    _reach: f64,
+    _setbacks: &[(Vec3, f64)],
+) -> Result<(Body, Vec<Vec3>)> {
+    refused("fillet lead-in with g2 corners")
+}
+
 /// A tangent conic fillet of the edges nearest `edges` with a setback on each adjacent face.
 ///
 /// # Errors

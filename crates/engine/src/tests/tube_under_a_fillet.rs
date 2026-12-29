@@ -142,7 +142,7 @@ fn a_g2_fillet_beside_a_plain_hole_is_built() {
         "solid.cylinder",
         json!({"base": [15.72719781723696, -10.574786306446178, -5], "axis": [0, 0, 1], "radius": 0.4410502256943252, "height": 17.505735867791564, "operation": "cut"}),
     );
-    run(&mut s, "solid.fillet", json!({"edges": [[3, -10, 10]], "radius": 1.6556407605483192, "type": "curvature"}));
+    run(&mut s, "solid.fillet", json!({"edges": [[3, -10, 10]], "radius": 1.6556407605483192, "type": "curvature", "profile": "equal_area"}));
     let v = volume(&mut s);
     assert!((v - 16_338.962_711).abs() < 1e-4, "{v}");
     assert_eq!(run(&mut s, "inspect.measure", json!({}))["bodies"][0]["faces"], 11);

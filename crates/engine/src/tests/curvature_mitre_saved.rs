@@ -143,7 +143,11 @@ fn curvature_rounds_of_drafted_walls_saved_by_0_69_0_reopen_and_the_refused_ones
         assert!((was - now).abs() < 1e-5, "{was} saved, {now} rebuilt");
     }
     let foot = 10.0 * 22.5f64.to_radians().det_tan();
-    run(&mut opened, "solid.fillet", json!({"edges": [[50, -foot, 0], [70, -foot, 0]], "radius": 2, "type": "curvature", "body": "Sharp"}));
+    run(
+        &mut opened,
+        "solid.fillet",
+        json!({"edges": [[50, -foot, 0], [70, -foot, 0]], "radius": 2, "type": "curvature", "profile": "equal_area", "body": "Sharp"}),
+    );
     for body in ["Wide", "Sharp"] {
         let areas = rounds(&mut opened, body);
         assert!(areas.len() == 2 && (areas[0] - areas[1]).abs() < 1e-5, "{body}: {areas:?}");
@@ -211,7 +215,11 @@ fn curvature_rounds_of_drafted_blocks_0_69_0_built_build_again() {
             }
             if let Some(kind) = kind {
                 let edges = json!([[x / 2.0, lean / 2.0, 0], [-x / 2.0, lean / 2.0, 0]]);
-                run(&mut s, "solid.fillet", json!({"edges": edges, "radius": radius, "type": kind, "tangent_chain": true}));
+                let mut p = json!({"edges": edges, "radius": radius, "type": kind, "tangent_chain": true});
+                if kind == "curvature" {
+                    p["profile"] = json!("equal_area");
+                }
+                run(&mut s, "solid.fillet", p);
             }
             assert!(s.model.results.iter().all(|r| r.error.is_none()), "{kind:?}: {:?}", s.model.results);
             let ([volume, _], faces) = bar(&mut s);

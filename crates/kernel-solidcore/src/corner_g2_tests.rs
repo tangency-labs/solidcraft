@@ -539,6 +539,51 @@ fn a_box_with_every_edge_a_curvature_round_has_eight_g2_corners() {
     assert!(n > 0 && clear <= EXACT_JUMP, "{clear} over {n} stations");
 }
 
+/// The twelve edges of [`a_box_with_every_edge_a_curvature_round_has_eight_g2_corners`] between
+/// rounds with a lead-in, of 3: the same solid of 6 planes, 12 rounds and 8 x 6
+/// fill faces, G2 across every seam round each corner clear of its hole's corners. The rounds'
+/// balls are 3 x 1.91 = 5.73, so a corner starts between that, where the rounds would meet, and half
+/// the shortest edge (10) along its edges. The same with lead-ins three tenths and one and a half
+/// times as long as the usual, whose balls are 3 x 1.273 = 3.819 and 3 x 2.365 = 7.095.
+#[test]
+fn a_box_with_every_edge_a_lead_in_round_has_eight_g2_corners() {
+    let body = box_solid(Vec3::ZERO, Vec3::new(60.0, 40.0, 20.0)).unwrap();
+    let mut edges = Vec::new();
+    for (a, b) in [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)] {
+        edges.push(Vec3::new(30.0, 40.0 * a, 20.0 * b));
+        edges.push(Vec3::new(60.0 * a, 20.0, 20.0 * b));
+        edges.push(Vec3::new(60.0 * a, 40.0 * b, 10.0));
+    }
+    for reach in [solidcore_ops::LEAD_IN, 1.273, 2.365] {
+        let (made, gone) = fillet_lead_in_with_g2_corners_removing(&body, &edges, 3.0, reach, &[]).unwrap();
+        assert!(gone.is_empty(), "{reach}: {gone:?}");
+        assert!(made.validity().is_empty(), "{reach}: {:?}", made.validity());
+        let v = crate::validity::validity(&made);
+        assert!(v.ok(), "{reach}: {v:?}");
+        assert_eq!(measure(&made).unwrap().faces, 6 + 12 + 8 * 6, "{reach}");
+        let (_, clear, n) = corner_seams(&made, 0.15);
+        assert!(n > 0 && clear <= EXACT_JUMP, "{reach}: {clear} over {n} stations");
+    }
+}
+
+/// A round with a lead-in too large for its faces is refused naming the radius it is asked for
+/// by, not its ball's: two rounds along the long edges of a 40 wide face have 20 each,
+/// so their radius is at most 20 / 1.91, and one a little under what is named builds. A shorter
+/// lead-in leaves room for a larger radius: 20 / 1.273.
+#[test]
+fn a_lead_in_round_too_large_names_the_radius_it_is_asked_by() {
+    let body = box_solid(Vec3::ZERO, Vec3::new(60.0, 40.0, 30.0)).unwrap();
+    let edges = [Vec3::new(30.0, 0.0, 30.0), Vec3::new(30.0, 40.0, 30.0)];
+    for (reach, asked) in [(solidcore_ops::LEAD_IN, 15.0), (1.273, 18.0)] {
+        let e = fillet_lead_in(&body, &edges, asked, reach).unwrap_err();
+        let named = e.largest_fit().unwrap_or_else(|| panic!("no size named: {e}"));
+        let most = 20.0 / reach;
+        assert!(named <= most + 1e-5 && named > 0.9 * most, "{reach}: {named} of {most}: {e}");
+        let made = fillet_lead_in(&body, &edges, 0.999 * named, reach).unwrap();
+        assert!(crate::validity::validity(&made).ok(), "{reach}");
+    }
+}
+
 /// Runs `f` with solidcore's setback attempt alone (`crate::blend::setback_attempt`) given
 /// `fuel`, everything else with the fuel it has outside; the attempt's own fuel taken away after,
 /// also on a panic.
@@ -566,7 +611,9 @@ fn a_setback_attempt_out_of_fuel_falls_back_to_the_fitted_patch() {
     use solidcore_ops::fuel::Fuel;
     let (body, edges) = box_corner();
     let set_back = [(Vec3::new(60.0, 40.0, 20.0), crate::corner_g2::DEFAULT_SETBACK_FACTOR * 5.0)];
-    let alone = solidcore_ops::fuel::within(Fuel::Limit(1), || crate::blend_smlib::fillet_g2_setback(&body, &edges, 5.0, &set_back));
+    let alone = solidcore_ops::fuel::within(Fuel::Limit(1), || {
+        crate::blend_smlib::fillet_g2_setback(&body, &edges, 5.0, &set_back, crate::blend::G2Section::EqualArea)
+    });
     eprintln!("setback attempt with one work unit: {alone:?}");
     assert!(alone.as_ref().is_err_and(|e| format!("{e:?}").contains("work units")), "{alone:?}");
     let g2 = with_attempt_fuel(Fuel::Limit(1), || fillet_g2_with_g2_corners(&body, &edges, 5.0, &[])).unwrap();

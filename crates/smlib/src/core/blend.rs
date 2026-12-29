@@ -480,7 +480,9 @@ fn blend_call(
     let input_checked = take_input_checked(body);
     let w = copy(CALL, body)?;
     let picked = resolve_edges(CALL, &w, edges)?;
-    let each: Vec<f64> = picked.first.iter().map(|&i| sizes.get(if one_size { 0 } else { i }).copied().unwrap_or(0.0)).collect();
+    // A round with a lead-in is named by the circular round it touches, and ops takes its ball's radius.
+    let ball = if let Blend::LeadIn(reach) = kind { reach } else { 1.0 };
+    let each: Vec<f64> = picked.first.iter().map(|&i| sizes.get(if one_size { 0 } else { i }).copied().unwrap_or(0.0) * ball).collect();
     let map_turn = |t: Turn| match t {
         Turn::Mitre => solidcore_ops::Turn::Mitre,
         Turn::Swept => solidcore_ops::Turn::Swept,
@@ -515,6 +517,7 @@ fn blend_call(
     let kind = match kind {
         Blend::Round => solidcore_ops::Blend::Round,
         Blend::Curvature => solidcore_ops::Blend::Curvature,
+        Blend::LeadIn(reach) => solidcore_ops::Blend::LeadIn(reach),
         Blend::Chord => solidcore_ops::Blend::Chord,
         Blend::Chamfer => solidcore_ops::Blend::Chamfer,
     };
@@ -545,7 +548,10 @@ fn blend_call(
         .map_err(|e| match e {
             // A corner SMLib does not set back: the first of the caller's points that picked it.
             Error::CornerRefused { corner } => at.first.get(corner).map_or(Error::Unsupported, |&corner| Error::CornerRefused { corner }),
-            e => e,
+            e => match kind {
+                solidcore_ops::Blend::LeadIn(reach) => sized_by_its_round(e, reach),
+                _ => e,
+            },
         })?;
     // Every point that picked an edge an overflowing round removed whole.
     for (flag, &place) in dropped.iter_mut().zip(&picked.place) {
@@ -561,6 +567,22 @@ fn blend_call(
         }
     }
     Ok((w, holes))
+}
+
+/// A refusal of a round with a lead-in of `reach` ([`Blend::LeadIn`]), its ball's radii as those of
+/// the circular round it touches, which the caller sizes it by.
+fn sized_by_its_round(e: Error, reach: f64) -> Error {
+    use solidcore_ops::Error as Ops;
+    match e {
+        Error::TooLarge { size, kind: kind @ crate::FitKind::Radius, at, face, why, builds, below } => {
+            Error::TooLarge { size: size / reach, kind, at, face, why, builds, below: below.map(|b| b / reach) }
+        }
+        Error::Refused(Ops::RoundsCross { at, fit }) => Error::Refused(Ops::RoundsCross { at, fit: fit.map(|f| f / reach) }),
+        Error::Refused(Ops::RoundTooSmall { edge, turn, tolerance, smallest }) => {
+            Error::Refused(Ops::RoundTooSmall { edge, turn, tolerance, smallest: smallest / reach })
+        }
+        e => e,
+    }
 }
 
 /// `smlib_chamfer_sides`: the edges nearest `points` chamfered `distance` back along the face

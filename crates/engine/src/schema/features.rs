@@ -19,9 +19,9 @@ use super::motion::require;
 use super::types::{
     AngleExpr, AxisDirExpr, ChamferCornerParam, ChamferOverflowParam, CombineOperation, ConventionParam, Direction3, DirectionParam,
     DraftCornerParam, EdgeRefs, ExtentKeyword, ExtrudeOperation, FaceRef, FaceRefs, FacesParam, FeatureCommon, FilletCornerParam, FilletFitParam,
-    FilletOverflowParam, FilletTurnParam, FilletTypeParam, FromObject, GeoRefParam, IdOrName, LengthExpr, NumberExpr, OffsetBase, OffsetEdgesParam,
-    OperationParam, PathList, PatternAxis, PlaneAxis, PlaneCommon, PlaneOrFace, PlaneParam, Point3, PointExpr3, ProfilesParam, ScaleFactors,
-    SketchRef, StringList, ThinSideParam, ThreadFromPoint, ToObject, ToObject2, ToolFacesParam, TouchingParam, feature_common, present,
+    FilletOverflowParam, FilletProfileParam, FilletTurnParam, FilletTypeParam, FromObject, GeoRefParam, IdOrName, LengthExpr, NumberExpr, OffsetBase,
+    OffsetEdgesParam, OperationParam, PathList, PatternAxis, PlaneAxis, PlaneCommon, PlaneOrFace, PlaneParam, Point3, PointExpr3, ProfilesParam,
+    ScaleFactors, SketchRef, StringList, ThinSideParam, ThreadFromPoint, ToObject, ToObject2, ToolFacesParam, TouchingParam, feature_common, present,
 };
 use super::types::{RevolveAxis, RevolveConventionParam, RevolveDirection, RevolveToPoint};
 use crate::params::MAX_STRING_LIST;
@@ -1479,8 +1479,9 @@ pub struct FilletParams {
     /// The edges to round: a point on each, or `{body, index}`.
     #[serde(default)]
     pub edges: Option<EdgeRefs>,
-    /// The radius; the chord's width with `type: chord`, the equivalent circular setback with
-    /// `type: curvature`, the start radius with `type: variable` or `spline`. Omit for a full round.
+    /// The radius; the chord's width with `type: chord`, the start radius with `type: variable` or
+    /// `spline`. With `type: curvature`, the radius of the circular fillet the section touches in
+    /// its middle, or meets the faces with at `profile: equal_area`. Omit for a full round.
     #[serde(default)]
     pub radius: Option<LengthExpr>,
     /// `type: two_distance`: the setback on the more upward-facing face.
@@ -1507,6 +1508,15 @@ pub struct FilletParams {
     pub edge_radii: Option<Vec<LengthExpr>>,
     #[serde(default, rename = "type")]
     pub kind: Option<FilletTypeParam>,
+    #[serde(default)]
+    pub profile: Option<FilletProfileParam>,
+    /// With `type: curvature` and `profile: lead_in`: how long the lead-in is, over the usual one's
+    /// length (1, the default), from 0.2 to 3. Shorter where there is little room: on a square edge
+    /// the fillet starts 1 + 0.91 x `lead_in` radii from the edge, so 1.46 at 0.5 and 1.18 at 0.2.
+    /// The radius in the middle stays, the fillet is still curvature-continuous and its curvature
+    /// still climbs to one peak; it only climbs faster.
+    #[serde(default)]
+    pub lead_in: Option<NumberExpr>,
     /// `type: variable`: the radius at the end away from `start`; it or `radius` may be 0, where
     /// the round closes to the corner.
     #[serde(default)]
@@ -1566,6 +1576,8 @@ pub(crate) const FULL_ROUND_FORBIDDEN: &[&str] = &[
     "setbacks",
     "turn",
     "overflow",
+    "profile",
+    "lead_in",
 ];
 
 fn fillet_size(schema: &mut Schema) {

@@ -85,7 +85,10 @@ use solidcore::blend::fillet_executive::FilletLaw;
 use solidcore::blend::fillet_geom::p1::{FilletCornerType, FilletErrorType};
 pub use solidcore::blend::fillet_law::RoundSection;
 use solidcore::blend::fillet_law::{ProofWork, RoundingLetBy, RunOn};
-use solidcore::blend::fillet_section::section::GN_THUMBWEIGHT_EQUAL_AREA;
+use solidcore::blend::fillet_section::section::{
+    GN_LEAD_IN, GN_MAX_LEAD_IN, GN_THUMBWEIGHT_EQUAL_AREA,
+};
+use solidcore::blend::fillet_section::tay::WedgeRule;
 use solidcore::blend::fillet_solver::p1::FilletSurfaceGeneratorType;
 use solidcore::blend::fillet_solver::p5::is_concave_edge;
 use solidcore::blend::fillet_standard_solver::touch_circle::smooth_law_knots_found;
@@ -266,17 +269,30 @@ pub fn delete_fillet_chain(
 /// The largest size, setback or radius the operations take.
 pub const MAX_SIZE: f64 = 1e6;
 
+/// The reach of a [`Blend::LeadIn`] round with the usual lead-in: how many times the radius of the
+/// circular round it shares its middle with its size is. The kernel's ([`GN_LEAD_IN`]).
+pub const LEAD_IN: f64 = GN_LEAD_IN;
+
+/// The largest reach a [`Blend::LeadIn`] round takes; the least is anything above 1.
+pub const MAX_LEAD_IN: f64 = GN_MAX_LEAD_IN;
+
 /// The most control radii a radius law takes.
 pub const MAX_LAW_RADII: usize = 100;
 
 /// What [`blend`] makes along each edge.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Blend {
     /// A rolling ball's round (circular section), the size its radius.
     Round,
     /// The curvature-continuous round: the Gⁿ section of order 2 at the equal-area thumbweight,
     /// the size the radius of the ball whose area it takes off.
     Curvature,
+    /// The curvature-continuous round with a lead-in: the Gⁿ section of order 2 through the middle
+    /// of the circular round of the ball's radius over the reach given ([`LEAD_IN`] the usual one,
+    /// above 1 and at most [`MAX_LEAD_IN`]), its curvature climbing from the faces' own on either side to one
+    /// peak there. The size is the radius of the ball whose contact lines it leaves the faces
+    /// along, the reach times that round's.
+    LeadIn(f64),
     /// A circular round sized by the width of its chord.
     Chord,
     /// A chamfer at equal distances from the edge along both faces, the size the distance; its
@@ -574,6 +590,17 @@ pub enum ChamferSecond {
     Angle(f64),
 }
 
+/// Whether the kernel has a section for `kind`: any but a lead-in of a reach it has no rule for.
+fn kind_ok(kind: Blend) -> bool {
+    match kind {
+        Blend::LeadIn(reach) => {
+            let rule = WedgeRule::SharedMiddle { lead_in: reach };
+            WedgeRule::of(rule.thumbweight()) == Some(rule)
+        }
+        Blend::Round | Blend::Curvature | Blend::Chord | Blend::Chamfer => true,
+    }
+}
+
 /// A size, setback or radius: finite, positive, at most [`MAX_SIZE`].
 fn size_ok(x: f64) -> bool {
     x.is_finite() && x > 0.0 && x <= MAX_SIZE
@@ -612,6 +639,8 @@ impl From<Error> for Refused {
 enum Section<'a> {
     Round(&'a [f64]),
     Curvature(&'a [f64]),
+    /// With its reach.
+    LeadIn(&'a [f64], f64),
     Chord(&'a [f64]),
     /// A radius law; the size is its larger end radius.
     Variable(f64),
@@ -626,6 +655,28 @@ enum Section<'a> {
         sizes: &'a [ChamferSize],
         along: &'a [FaceId],
     },
+}
+
+/// What a round's sizes are of: its [`Section`] but for them.
+#[derive(Clone, Copy)]
+enum Rounded {
+    Ball,
+    Curvature,
+    /// With its reach.
+    LeadIn(f64),
+    Chord,
+}
+
+impl Rounded {
+    /// The section with these sizes.
+    const fn sized(self, sizes: &[f64]) -> Section<'_> {
+        match self {
+            Self::Ball => Section::Round(sizes),
+            Self::Curvature => Section::Curvature(sizes),
+            Self::LeadIn(reach) => Section::LeadIn(sizes, reach),
+            Self::Chord => Section::Chord(sizes),
+        }
+    }
 }
 
 impl Section<'_> {
@@ -1311,7 +1362,7 @@ fn prepare(
         (Section::Variable(size), laws) => {
             s.prepare_variable_radius_edge_laws(k, edges, size, laws, 1, 1)
         }
-        // the equal-area thumbweight by the kernel's name, never its value
+        // the thumbweights' rules by the kernel's names, never their values
         (Section::Curvature(sizes), _) => s.prepare_per_edge_constant_radius(
             k,
             edges,
@@ -1319,6 +1370,14 @@ fn prepare(
             &[FilletSurfaceGeneratorType::BlendCurve],
             2,
             GN_THUMBWEIGHT_EQUAL_AREA,
+        ),
+        (Section::LeadIn(sizes, lead_in), _) => s.prepare_per_edge_constant_radius(
+            k,
+            edges,
+            sizes,
+            &[FilletSurfaceGeneratorType::BlendCurve],
+            2,
+            WedgeRule::SharedMiddle { lead_in }.thumbweight(),
         ),
         (Section::Chord(sizes), _) => {
             s.prepare_per_edge_constant_distance(k, edges, sizes, &circular, 1, 1.0)
@@ -3019,7 +3078,7 @@ fn overflow_first(
     mut fresh: Brep,
     edges: &[EdgeId],
     sizes: &[f64],
-    section: fn(&[f64]) -> Section<'_>,
+    section: Rounded,
     turn: Turn,
     edge_turns: &[EdgeEndTurns],
     overflowing: &[EdgeId],
@@ -3054,7 +3113,7 @@ fn overflow_first(
         let mut stopped = Stopped::default();
         let alone = Pass {
             edges: &[e],
-            section: section(std::slice::from_ref(&size)),
+            section: section.sized(std::slice::from_ref(&size)),
             laws: Vec::new(),
             setbacks: &[],
             earlier: &[],
@@ -3143,7 +3202,7 @@ fn overflow_first(
             &mut fresh,
             together(
                 &again,
-                section(&sizes),
+                section.sized(&sizes),
                 turn,
                 &all_turns,
                 &[],
@@ -3173,7 +3232,7 @@ fn overflow_first(
     };
     let lead_pass = together(
         &lead,
-        section(&lead_sizes),
+        section.sized(&lead_sizes),
         turn,
         &lead_turns,
         &[],
@@ -3228,7 +3287,7 @@ fn overflow_first(
         // the second pass meets the first rounds as one blend: it is handed their faces
         let second = together(
             &rest_edges,
-            section(&rest_sizes),
+            section.sized(&rest_sizes),
             turn,
             &rest_turns,
             &first,
@@ -3357,7 +3416,7 @@ fn chain_as_one(
     b: &Brep,
     mut whole: Brep,
     all: (&[EdgeId], &[f64], &[EdgeEndTurns]),
-    section: fn(&[f64]) -> Section<'_>,
+    section: Rounded,
     turn: Turn,
     expect: Expect,
     contract: Contract,
@@ -3382,7 +3441,15 @@ fn chain_as_one(
         .collect();
     let build = || {
         let proved = proved_as_given(k, &whole, expect, contract)?;
-        let one = together(&again, section(sizes), turn, &turns, &[], contract, trim);
+        let one = together(
+            &again,
+            section.sized(sizes),
+            turn,
+            &turns,
+            &[],
+            contract,
+            trim,
+        );
         if let Err(e) = pass_or_refuse(k, &mut whole, one)? {
             return Ok(Err(e));
         }
@@ -3406,7 +3473,7 @@ struct Alone<'a> {
     sizes: &'a [f64],
     /// Its vertices V ([`concave_chain_ends`], never empty).
     ends: &'a [VertexId],
-    section: fn(&[f64]) -> Section<'_>,
+    section: Rounded,
     turn: Turn,
     edge_turns: &'a [EdgeEndTurns],
 }
@@ -3475,7 +3542,7 @@ fn chain_alone(
         roll_over: RollOverStep::Concave(&ends),
         ..together(
             &chain,
-            section(&sizes),
+            section.sized(&sizes),
             alone.turn,
             &chain_turns,
             &[],
@@ -3600,7 +3667,7 @@ fn roll_over(
     mut fresh: Brep,
     edges: &[EdgeId],
     sizes: &[f64],
-    section: fn(&[f64]) -> Section<'_>,
+    section: Rounded,
     turn: Turn,
     edge_turns: &[EdgeEndTurns],
     roll_overs: &[RollOver],
@@ -3618,7 +3685,7 @@ fn roll_over(
             None => return Ok(Err(Error::Exception)),
         }
     }
-    let companions = cusp_companions(k, b, edges, section(sizes), roll_overs)?;
+    let companions = cusp_companions(k, b, edges, section.sized(sizes), roll_overs)?;
     let (mut lead, mut lead_sizes, mut lead_turns, mut rest) =
         (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     for (i, ((&e, &to), &size)) in edges.iter().zip(&again).zip(sizes).enumerate() {
@@ -3689,7 +3756,7 @@ fn roll_over(
         &mut fresh,
         together(
             &lead,
-            section(&lead_sizes),
+            section.sized(&lead_sizes),
             turn,
             &lead_turns,
             &[],
@@ -3802,7 +3869,7 @@ fn roll_over(
             },
             ..together(
                 &chain,
-                section(&chain_sizes),
+                section.sized(&chain_sizes),
                 turn,
                 &remnant_turns,
                 &first,
@@ -4551,8 +4618,10 @@ fn blend_impl_tried(
     // a round over a hole or boss inside its band: refused where it would lose it
     // ([`band_features`], solidcraft#33635-#33637, #36692)
     let over = || {
-        if matches!(kind, Blend::Round | Blend::Curvature | Blend::Chord)
-            && setbacks.is_empty()
+        if matches!(
+            kind,
+            Blend::Round | Blend::Curvature | Blend::LeadIn(_) | Blend::Chord
+        ) && setbacks.is_empty()
             && edge_turns.is_empty()
             && sizes.iter().all(|&s| s.is_finite() && s > 0.0)
         {
@@ -4766,8 +4835,10 @@ fn blend_impl_tried(
         .filter(|s| sizes.iter().all(|x| x == s));
     let sized = matches!(
         (kind, fit),
-        (Blend::Round | Blend::Curvature, FitKind::Radius)
-            | (Blend::Chord, FitKind::Chord)
+        (
+            Blend::Round | Blend::Curvature | Blend::LeadIn(_),
+            FitKind::Radius
+        ) | (Blend::Chord, FitKind::Chord)
             | (Blend::Chamfer, FitKind::Distance)
     );
     let Some(asked) = asked.filter(|_| sized && !estimated_sizes()) else {
@@ -6135,6 +6206,7 @@ fn blend_routes(
         || repeated
         || !(one_size || sizes.len() == edges.len())
         || !(edge_turns.is_empty() || edge_turns.len() == edges.len())
+        || !kind_ok(kind)
         || !sizes.iter().all(|&s| size_ok(s))
         || !setbacks.iter().all(|s| size_ok(s.distance))
         || (any_swept(turn, edge_turns) && kind != Blend::Round)
@@ -10249,10 +10321,11 @@ fn blend_on_body_inner(
             }
         }
     }
-    let section: fn(&[f64]) -> Section<'_> = match kind {
-        Blend::Round => |s| Section::Round(s),
-        Blend::Curvature => |s| Section::Curvature(s),
-        Blend::Chord => |s| Section::Chord(s),
+    let section = match kind {
+        Blend::Round => Rounded::Ball,
+        Blend::Curvature => Rounded::Curvature,
+        Blend::LeadIn(reach) => Rounded::LeadIn(reach),
+        Blend::Chord => Rounded::Chord,
         Blend::Chamfer => {
             // chamfers whose Ends meet across an unblended edge: in passes (#17026)
             if let Some(made) = crossing_end_passes(
@@ -10498,7 +10571,7 @@ fn blend_on_body_inner(
     let mut stopped = Stopped::default();
     let p = Pass {
         edges: &pass_edges,
-        section: section(&pass_sizes),
+        section: section.sized(&pass_sizes),
         laws: Vec::new(),
         setbacks: &back,
         earlier: &[],
@@ -10724,7 +10797,9 @@ fn blend_on_body_inner(
                 // the input's copy, for an asked edge the overflowing blend took off whole
                 // (of a curvature round neither: the intersection takes half a minute to fail on
                 // its freeform faces)
-                let input = if first_picks.contains(&true) && kind != Blend::Curvature {
+                let input = if first_picks.contains(&true)
+                    && !matches!(kind, Blend::Curvature | Blend::LeadIn(_))
+                {
                     or_nothing(brep_copy(k, b))?
                 } else {
                     None
@@ -10749,7 +10824,7 @@ fn blend_on_body_inner(
                         let turn = edge_turns.get(i).map_or(turn, |et| et.max_turn().turn);
                         let alone = together(
                             std::slice::from_ref(e),
-                            section(std::slice::from_ref(&size)),
+                            section.sized(std::slice::from_ref(&size)),
                             turn,
                             &[],
                             &[],

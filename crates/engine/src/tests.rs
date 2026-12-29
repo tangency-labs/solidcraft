@@ -17439,7 +17439,7 @@ fn a_fillet_keeps_the_round_of_an_edge_its_larger_overflowing_round_removes() {
 fn a_fillet_of_another_section_keeps_the_round_of_an_edge_it_removes() {
     for (options, both) in [
         (json!({"type": "chord", "radius": 21.0 * std::f64::consts::SQRT_2}), true),
-        (json!({"type": "curvature", "radius": 21}), false),
+        (json!({"type": "curvature", "profile": "equal_area", "radius": 21}), false),
         (json!({"corner": "g2", "radius": 21}), true),
     ] {
         let mut s = Session::default();

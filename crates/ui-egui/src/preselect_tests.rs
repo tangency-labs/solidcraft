@@ -2807,6 +2807,36 @@ fn curvature_canvas_value_is_the_radius_when_created_and_reopened() {
     }
 }
 
+/// A curvature continuous fillet's Lead-in goes with the command once it is not the usual one, comes
+/// back when the feature is edited, and goes with no other type and not with the older section,
+/// which has none.
+#[test]
+fn the_lead_in_goes_with_a_curvature_fillet_and_comes_back() {
+    let mut app = boxed();
+    let e = edge(&app, Vec3::new(20.0, 0.0, 20.0));
+    let sent = |app: &SolveApp, d: &Dialog| {
+        let (command, p) = apply_commands(app, d).unwrap().remove(0);
+        (command, p["lead_in"].clone())
+    };
+    let mut d = start(&mut app, vec![e], "solid.fillet");
+    d.extra.insert("type".into(), json!("curvature"));
+    assert!(sent(&app, &d).1.is_null(), "the usual one is not said");
+    d.extra.insert("lead_in".into(), json!("0.5"));
+    let (command, p) = apply_commands(&app, &d).unwrap().remove(0);
+    assert_eq!(p["lead_in"], json!("0.5"));
+    for (key, value) in [("type", "constant"), ("profile", "equal_area")] {
+        let mut other = d.clone();
+        other.extra.insert(key.into(), json!(value));
+        assert!(sent(&app, &other).1.is_null(), "{key} {value}");
+    }
+    app.session.execute(&command, &p).unwrap();
+    let feature = app.session.doc.features.last().unwrap().id;
+    let reopened = crate::dialogs::for_feature(&app, feature, None).unwrap();
+    assert_eq!(reopened.extra.get("lead_in"), Some(&json!("0.5")));
+    let (_, p) = apply_commands(&app, &reopened).unwrap().remove(0);
+    assert_eq!(p["params"]["lead_in"], json!("0.5"), "{p}");
+}
+
 /// The radius arrow points into the body: dragging toward the material grows the round. A
 /// chamfer's arrow runs along the face its distance is measured on (see `blend_arrow_tests`).
 #[test]
@@ -4228,6 +4258,8 @@ fn surface_fillet_and_chamfer_dialogs_pick_a_face_on_each_side() {
         extend: true,
         hold: None,
         section: Default::default(),
+        profile: solidcraft_engine::doc::CurvatureProfile::missing(),
+        lead_in: None,
         picks_on_bodies: true,
     };
     let (k, (id, p)) = edit(&fillet);
@@ -4237,6 +4269,23 @@ fn surface_fillet_and_chamfer_dialogs_pick_a_face_on_each_side() {
         p,
         json!({"a":{"body":"A", "point":[5.0,5.0,10.0]}, "b":{"body":"B", "point":[20.0,5.0,5.0]}, "radius":"3 mm", "trim":"first", "extend":true})
     );
+    // A curvature continuous one keeps its lead-in, which the usual one does not say and the older
+    // section does not have.
+    for (profile, lead_in, sent) in [("lead_in", None, None), ("lead_in", Some("0.4"), Some("0.4")), ("equal_area", None, None)] {
+        let mut fillet = fillet.clone();
+        if let FeatureKind::SurfaceFillet { section, profile: p, lead_in: l, .. } = &mut fillet {
+            *section = solidcraft_engine::doc::SurfaceFilletType::Curvature;
+            *p = if profile == "lead_in" {
+                solidcraft_engine::doc::CurvatureProfile::NEW
+            } else {
+                solidcraft_engine::doc::CurvatureProfile::missing()
+            };
+            *l = lead_in.map(Into::into);
+        }
+        let (_, (_, p)) = edit(&fillet);
+        assert_eq!((&p["type"], p.get("lead_in")), (&json!("curvature"), sent.map(|l| json!(l)).as_ref()), "{p}");
+        assert_eq!(p.get("profile").is_some(), profile == "equal_area", "{p}");
+    }
     let mut chamfer = FeatureKind::SurfaceChamfer {
         a,
         b,
@@ -4329,6 +4378,8 @@ fn surface_fillet_dialog_picks_a_hold_line() {
         extend: false,
         hold: Some(saved),
         section: Default::default(),
+        profile: solidcraft_engine::doc::CurvatureProfile::missing(),
+        lead_in: None,
         picks_on_bodies: true,
     };
     let (kind, inputs, extra) = crate::dialogs_surface::for_feature(&app, &fillet, &IDENTITY, &[]).unwrap();

@@ -52,11 +52,11 @@ use super::super::certificate::{
     arc_rows, centred_tm_n, crosses_a_knot, gn_enclose_over_using, gn_wedge_cos_over,
     partials_hull, touch_offset, ArcRows, Enclosure, NurbsCurve, SpanAt,
 };
-use super::super::form::{binom, gn_form_t, GnSectionForm};
+use super::super::form::{binom, gn_form_t, Crossing, GnSectionForm};
 use super::super::interval::{cmax, cmin, Ivl};
 use super::super::series::{GnScalar, VSer, MAX_S, V3};
 use super::super::station::{knot, span, Nurbs, Partials};
-use super::super::tay::{Tay, TayN, TayScalar, TAY};
+use super::super::tay::{Tay, TayN, TayScalar, WedgeRule, TAY};
 use super::super::taylor_model::TmN;
 use super::{
     bern_range_over, bern_taylor_ivl_over, bern_taylor_over, box_st, def_piece_at,
@@ -398,6 +398,7 @@ pub fn rows_partials(
     let (s, t) = st_of(&f.def, u.lo, u.hi, v.lo, v.hi)?;
     let point = s.lo == s.hi;
     let (form, n) = (f.def.form.clone(), f.def.n);
+    let crossing = WedgeRule::crossing_of(f.def.area.as_ref().map(|cells| cells.rule));
     f.sharpen(k, net, kk, s, t.hi - t.lo)?;
     let leaves = f.leaves_of(k, net, kk)?;
     let mut out: Option<Partials<Ivl>> = None;
@@ -421,7 +422,15 @@ pub fn rows_partials(
             break;
         }
         let got = match &leaf.rows {
-            Some(r) => r.partials(form.as_deref(), n, Ivl::new(lo, hi), t, lk, b, swapped)?,
+            Some(r) => r.partials(
+                form.as_deref(),
+                (n, crossing),
+                Ivl::new(lo, hi),
+                t,
+                lk,
+                b,
+                swapped,
+            )?,
             None => None,
         };
         match got {
@@ -618,7 +627,7 @@ impl Proved {
     fn partials(
         &self,
         form: Option<&GnSectionForm>,
-        n: usize,
+        (n, crossing): (usize, Crossing),
         s: Ivl,
         t: Ivl,
         lk: usize,
@@ -630,7 +639,7 @@ impl Proved {
         };
         let st = match (&local, form, thumb) {
             (Section::Arc(rows), _, _) => quotient(rows, t, lk),
-            (Section::Form(jets), _, Some(w)) => varying_quotient(jets, n, &w, t, lk),
+            (Section::Form(jets), _, Some(w)) => varying_quotient(jets, n, crossing, &w, t, lk),
             (Section::Form(jets), Some(form), None) => form_quotient(jets, &centre, form, t, lk),
             (Section::Form(_), None, None) => None,
         };
@@ -982,6 +991,7 @@ fn form_quotient(
 fn varying_quotient(
     jets: &[Jet<OVER>],
     n: usize,
+    crossing: Crossing,
     w: &[Ivl; OVER],
     t: Ivl,
     lk: usize,
@@ -992,7 +1002,7 @@ fn varying_quotient(
     for (i, c) in w.iter().enumerate().take(TAY + 1) {
         series.set(i, *c);
     }
-    let form = gn_form_t(n, series);
+    let form = gn_form_t(n, crossing, series);
     // a row's coefficients by order in s, each by order in t over `t`
     let over_t = |b: &[Tay<Ivl>]| -> Vec<Vec<Ivl>> {
         (0..=ls)

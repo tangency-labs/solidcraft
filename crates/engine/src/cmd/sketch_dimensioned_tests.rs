@@ -2,6 +2,7 @@ use crate::Session;
 use serde_json::Value;
 use solidcraft_derive::json;
 use solidcraft_geom::prelude::*;
+use solidcraft_kernel::api::record::Vec2;
 use solidcraft_sketch::ConstraintKind;
 
 fn run(s: &mut Session, command: &str, params: Value) -> Value {
@@ -391,11 +392,143 @@ fn halfway(s: &Session, out: &Value, r: f64, sweep: f64) {
     close(turn(m, b), sweep / 2.0);
 }
 
+/// The radius of a slot's arcs with the usual lead-ins, over half its width. A square corner's
+/// curvature-continuous fillet of radius 1 has the curvature 1.178331274932518 in its middle, which
+/// lies 1 - 1/√2 from either side: the arc goes on with it from there.
+fn arc_with_lead_ins() -> (f64, f64) {
+    use std::f64::consts::FRAC_1_SQRT_2;
+    let bend = 1.178_331_274_932_518;
+    // How far the arc's centre is from the side, over the fillet's radius.
+    let side = 1.0 - FRAC_1_SQRT_2 + FRAC_1_SQRT_2 / bend;
+    (1.0 / (bend * side), side)
+}
+
+/// The slot `out` draws has curvature-continuous ends: its arcs, whose centres are `centres` (the one
+/// at the `p1` end first), are of the radius that the lead-ins beside them leave of half its `width`;
+/// each lead-in runs from a side into an arc; and its sides are `width` apart.
+fn has_curvature_ends(s: &Session, out: &Value, centres: [Vec2; 2], width: f64) {
+    use solidcraft_sketch::CurveKind;
+    let sk = sketch(s);
+    let curves: Vec<usize> = out["curves"].as_array().unwrap().iter().map(|c| sk.curve_index(c.as_str().unwrap()).unwrap()).collect();
+    assert_eq!(curves.len(), 8, "{out}");
+    let leads: Vec<usize> = out["lead_ins"].as_array().unwrap().iter().map(|c| sk.curve_index(c.as_str().unwrap()).unwrap()).collect();
+    assert_eq!(leads, curves[4..], "{out}");
+    let ends = |c: usize| sk.curves[c].kind.ends().unwrap();
+    for (k, (arc, centre)) in [curves[1], curves[3]].into_iter().zip(centres).enumerate() {
+        assert!(sk.center(arc).unwrap().dist(centre) < 1e-6, "{:?} != {centre:?}", sk.center(arc));
+        close(sk.radius(arc).unwrap(), 0.5 * width * arc_with_lead_ins().0);
+        for (lead, on) in leads[2 * k..2 * k + 2].iter().zip([ends(arc).0, ends(arc).1]) {
+            assert!(sk.curves[*lead].kind.circle_lead_in().is_some());
+            let (start, end) = ends(*lead);
+            assert_eq!(end, on, "it runs into the arc");
+            assert!([curves[0], curves[2]].iter().any(|side| [ends(*side).0, ends(*side).1].contains(&start)), "it leaves a side");
+        }
+    }
+    let CurveKind::Line { a, b } = sk.curves[curves[0]].kind else { panic!("a side") };
+    let (a, along) = (sk.point(a).unwrap(), (sk.point(b).unwrap() - sk.point(a).unwrap()).normalized().unwrap());
+    for q in [ends(curves[2]).0, ends(curves[2]).1] {
+        close(along.cross(sk.point(q).unwrap() - a).abs(), width);
+    }
+}
+
+/// With `continuity` g2 a straight slot's arcs have a lead-in on both sides. Each command keeps the
+/// meaning of its points, the typed sizes are still the slot's own, and it follows them; what it cuts
+/// out has the area worked out from the lead-in's curve.
+#[test]
+fn a_slots_curvature_ends_lead_into_its_arcs() {
+    for command in ["sketch.slot.center_to_center", "sketch.slot.overall", "sketch.slot.center_point"] {
+        let mut s = session();
+        let undo = s.undo.len();
+        let out = draw(
+            &mut s,
+            command,
+            json!({"p0":[2,3],"p1":[22,3],"center":[12,3],"end":[22,3],"width":4,"continuity":"g2","connect":false}),
+            json!({"length":20,"width":4}),
+        );
+        assert_eq!(s.undo.len(), undo + 1);
+        assert_eq!(clean_solve(&s).dof, 3, "{command}: as free as a slot with plain ends");
+        // The points are the arcs' centres, or the ends of the whole slot, an arc's radius from them.
+        let inset = |width: f64| if command == "sketch.slot.overall" { 0.5 * width * arc_with_lead_ins().0 } else { 0.0 };
+        has_curvature_ends(&s, &out, [Vec2::new(22.0 - inset(4.0), 3.0), Vec2::new(2.0 + inset(4.0), 3.0)], 4.0);
+        for (role, value) in [("length", 30), ("width", 6)] {
+            let name = out["dimensions"][role]["param"].as_str().unwrap();
+            assert_eq!(run(&mut s, "parameters.change", json!({"name":name,"expression":value}))["errors"], json!([]));
+        }
+        let sk = sketch(&s);
+        let centre = |k: usize| sk.center(sk.curve_index(out["curves"][k].as_str().unwrap()).unwrap()).unwrap();
+        let (c1, c0) = (centre(1), centre(3));
+        close(c1.dist(c0), 30.0 - 2.0 * inset(6.0));
+        has_curvature_ends(&s, &out, [c1, c0], 6.0);
+        assert!(point_at(&s, &out["middle"]).dist((c0 + c1) * 0.5) < 1e-6, "{command}");
+
+        // A square corner's fillet of radius 1 with that lead-in leaves out 0.2331817999499131 of the
+        // corner, half of it on either side of its middle.
+        let (radius, side) = arc_with_lead_ins();
+        let back = 1.91 / side - 1.0;
+        let quarter = 1.0 + back - 0.5 * 0.233_181_799_949_913_1 / (side * side) - (0.5 - std::f64::consts::PI / 8.0 * radius * radius);
+        let area = 9.0 * (4.0 * quarter + 2.0 * (c1.dist(c0) / 3.0 - 2.0 * back));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"distance": 10}));
+        let world = s.world_state().unwrap();
+        let body = &world.bodies.last().unwrap().body;
+        let volume = solidcraft_kernel::measure(body).unwrap().volume;
+        assert!((volume - 10.0 * area).abs() < 1e-3, "{command}: {volume} != {}", 10.0 * area);
+        // Two flat faces, two sides, and at each end the arc between its lead-ins.
+        assert_eq!(body.face_count(), 2 + 2 + 2 * 3, "{command}");
+        let saved = solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap();
+        assert_eq!(saved.to_json(), s.doc.to_json());
+    }
+}
+
+/// A slot drawn at a place where the lead-ins have no room gets the size typed with it. One too short
+/// says how long its arcs have to be apart and which lead-in fits, and that one does; one too short
+/// for any lead-in says so.
+#[test]
+fn a_short_slot_takes_the_lead_in_its_refusal_names() {
+    let mut s = session();
+    let out = draw(
+        &mut s,
+        "sketch.slot.center_to_center",
+        json!({"p0":[0,0],"p1":[5,0],"width":30,"continuity":"g2","connect":false}),
+        json!({"length":40,"width":10}),
+    );
+    has_curvature_ends(&s, &out, [Vec2::new(40.0, 0.0), Vec2::new(0.0, 0.0)], 10.0);
+
+    let params = |lead_in: Value| json!({"p0":[0,0],"p1":[8,0],"width":10,"continuity":"G2","lead_in":lead_in,"connect":false});
+    let mut s = session();
+    let before = s.doc.to_json();
+    let mut refused = |params: Value| {
+        let error = s.execute("sketch.slot.center_to_center", &params).unwrap_err().to_string();
+        assert_eq!(s.doc.to_json(), before);
+        error
+    };
+    // The lead-ins start 1.138896 half widths behind the arcs' centres, on both sides.
+    let error = refused(params(json!(null)));
+    assert!(error.contains("8 mm apart and have to be more than 11.38") && error.contains("`lead_in` "), "{error}");
+    let fits = error.split("`lead_in` ").nth(1).and_then(|rest| rest.split(' ').next()).unwrap().to_string();
+    // It is the longest that does, to two places: they start 0.533 behind at 0.5 and 1.139 at 1, and
+    // there is room for 0.8.
+    let longest: f64 = fits.parse().unwrap();
+    assert!(longest > 0.5 && longest < 1.0, "{longest}");
+    refused(params(json!(longest + 0.01)));
+    let error = refused(json!({"p0":[0,0],"p1":[1,0],"width":10,"continuity":"g2"}));
+    assert!(error.contains("`continuity` g1") && !error.contains("`lead_in`"), "{error}");
+    for (params, says) in [
+        (params(json!(7)), "0.2"),
+        (json!({"p0":[0,0],"p1":[40,0],"width":10,"lead_in":0.5}), "`continuity` g2"),
+        (json!({"p0":[0,0],"p1":[40,0],"width":10,"continuity":"g3"}), "`continuity` must be g1"),
+    ] {
+        let error = refused(params);
+        assert!(error.contains(says), "{error}");
+    }
+    let out = run(&mut s, "sketch.slot.center_to_center", params(json!(fits)));
+    assert_eq!(clean_solve(&s).dof, 5, "{out}");
+}
+
 /// Every slot makes its middle point, held in the middle when the slot changes, and the
 /// middle takes no freedom away nor adds any (#7908).
 #[test]
 fn every_slot_keeps_a_middle_point_in_the_middle() {
-    use solidcraft_kernel::api::record::Vec2;
     for command in ["sketch.slot.center_to_center", "sketch.slot.overall", "sketch.slot.center_point"] {
         let mut s = session();
         let out = draw(
@@ -931,7 +1064,6 @@ fn an_arc_takes_a_typed_diameter_as_its_size() {
 /// follows the parameter when it changes (#29886).
 #[test]
 fn slots_and_polygons_follow_points_typed_as_expressions() {
-    use solidcraft_kernel::api::record::Vec2;
     let session_with_l = || {
         let mut s = Session::default();
         run(&mut s, "parameters.add", json!({"name":"L","expression":"40 mm"}));
@@ -951,12 +1083,19 @@ fn slots_and_polygons_follow_points_typed_as_expressions() {
         (centre(3), centre(1))
     };
     let near = |a: Vec2, b: Vec2, what: &str| assert!(a.dist(b) < 1e-6, "{what}: {a:?} != {b:?}");
-    for (command, params, ends) in [
-        ("sketch.slot.center_to_center", json!({"p0":["-L/4",0],"p1":["L/4",0],"width":"2*r"}), false),
-        ("sketch.slot.overall", json!({"p0":["-L/2",0],"p1":["L/2",0],"width":"2*r"}), true),
-        ("sketch.slot.center_point", json!({"center":["L/8",0],"end":["L/8 + L/4","1 mm"],"width":"2*r"}), false),
-    ] {
+    // Tangent ends and curvature-continuous ones, whose arcs are smaller.
+    for (continuity, arc, (command, mut params, ends)) in
+        [("g1", 5.0), ("g2", 5.0 * arc_with_lead_ins().0)].into_iter().flat_map(|(continuity, arc)| {
+            [
+                ("sketch.slot.center_to_center", json!({"p0":["-L/4",0],"p1":["L/4",0],"width":"2*r"}), false),
+                ("sketch.slot.overall", json!({"p0":["-L/2",0],"p1":["L/2",0],"width":"2*r"}), true),
+                ("sketch.slot.center_point", json!({"center":["L/8",0],"end":["L/8 + L/4","1 mm"],"width":"2*r"}), false),
+            ]
+            .map(|case| (continuity, arc, case))
+        })
+    {
         let mut s = session_with_l();
+        params["continuity"] = json!(continuity);
         let out = run(&mut s, command, params);
         // Every point it was given is fixed, the width is driven: nothing is left free.
         assert_eq!(clean_solve(&s).dof, 0, "{command}: {out}");
@@ -965,8 +1104,9 @@ fn slots_and_polygons_follow_points_typed_as_expressions() {
             let (c0, c1) = slot_at(&s, &out);
             let (want0, want1) = match command {
                 "sketch.slot.center_to_center" => (Vec2::new(-l / 4.0, 0.0), Vec2::new(l / 4.0, 0.0)),
-                // The caps' centres are half the width (5) inside the overall ends.
-                "sketch.slot.overall" => (Vec2::new(-l / 2.0 + 5.0, 0.0), Vec2::new(l / 2.0 - 5.0, 0.0)),
+                // The caps' centres are their radius inside the overall ends: half the width (5), or
+                // what the lead-ins leave of it.
+                "sketch.slot.overall" => (Vec2::new(-l / 2.0 + arc, 0.0), Vec2::new(l / 2.0 - arc, 0.0)),
                 // The end's cap at `end`, the other its mirror image through `center`.
                 _ => (Vec2::new(l / 8.0 - l / 4.0, -1.0), Vec2::new(l / 8.0 + l / 4.0, 1.0)),
             };

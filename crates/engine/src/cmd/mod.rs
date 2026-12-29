@@ -529,6 +529,8 @@ pub(crate) use sketch_project::model_ref;
 pub(crate) use sketch_project::ref_form;
 mod sketch_rational;
 pub mod sketch_selection;
+mod sketch_slot_ends;
+pub use sketch_slot_ends::curvature_slot_outline;
 mod sketch_store;
 /// What the command family crates (crates/engine-*) use from this module's private ones. Not
 /// API: it grows and shrinks as families move.

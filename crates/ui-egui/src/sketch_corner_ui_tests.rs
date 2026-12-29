@@ -922,7 +922,7 @@ fn arcs_and_area(h: &crate::scenario::Harness) -> (usize, f64) {
 
 /// A Fillet (`chamfer` false) or Chamfer window's settings: size 3, Distance 2 of 2, Angle 30.
 fn corner_mod(chamfer: bool, ctype: usize, flip: bool) -> crate::sketch_modify_ui::Mod {
-    crate::sketch_modify_ui::Mod::Corner { chamfer, ctype, size: "3".into(), distance2: "2".into(), angle: "30".into(), flip }
+    crate::sketch_modify_ui::Mod::Corner { chamfer, ctype, size: "3".into(), distance2: "2".into(), angle: "30".into(), flip, lead_in: "1".into() }
 }
 
 /// What the corner window would run with `picks` in its Corners row.
@@ -938,6 +938,266 @@ fn corner_commands(
 
 fn curve_sel(id: &str) -> solidcraft_engine::Sel {
     solidcraft_engine::Sel::SketchCurve { id: id.to_string(), sketch: None }
+}
+
+/// Curvature (G2) in the Fillet window's Continuity row asks for the curvature-continuous round
+/// for every way corners are picked, and Tangent (G1), the default, sends no `type`.
+#[test]
+fn the_fillet_windows_continuity_row_asks_for_a_curvature_continuous_round() {
+    use crate::sketch_modify_ui::{ROUND_CURVATURE, ROUND_TANGENT};
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+    h.app.run("sketch.rectangle.two_point", json!({"p0":[5,5],"p1":[45,25]})).unwrap();
+    let lines: Vec<_> = ["l1", "l2", "l3", "l4"].map(curve_sel).to_vec();
+    let point = solidcraft_engine::Sel::SketchPoint { id: "l1.end".into() };
+    for picks in [vec![point], lines[..2].to_vec(), lines.clone()] {
+        let arc = corner_commands(&h, &corner_mod(false, ROUND_TANGENT, false), &picks).unwrap();
+        assert_eq!(arc[0].1.get("type"), None, "{arc:?}");
+        let mut round = corner_commands(&h, &corner_mod(false, ROUND_CURVATURE, false), &picks).unwrap();
+        assert_eq!(round[0].1.as_object_mut().unwrap().remove("type"), Some(json!("curvature")), "{round:?}");
+        assert_eq!(round, arc, "nothing else changes");
+        // A lead-in of another length than the usual goes with such a round, and never with an arc.
+        for (ctype, sent) in [(ROUND_CURVATURE, Some(json!("0.4"))), (ROUND_TANGENT, None)] {
+            let mut k = corner_mod(false, ctype, false);
+            if let crate::sketch_modify_ui::Mod::Corner { lead_in, .. } = &mut k {
+                *lead_in = " 0.4 ".into();
+            }
+            assert_eq!(corner_commands(&h, &k, &picks).unwrap()[0].1.get("lead_in"), sent.as_ref());
+        }
+    }
+    // Chosen in the window: OK makes the four rounds, each touching the 3 mm arc's middle.
+    h.step(&json!({"start":"sketch.fillet"})).unwrap();
+    h.frames(2);
+    h.app.dialog.as_mut().unwrap().inputs[0].items = lines;
+    set_size(&mut h.app, "3");
+    h.frames(2);
+    h.step(&json!({"click": {"handle": "dialog:Continuity"}})).unwrap();
+    h.frames(2);
+    h.step(&json!({"click": {"handle": "dialog:Continuity:Curvature (G2)"}})).unwrap();
+    // The preview draws the rounds, the shortened lines and the points where they meet, and none
+    // of the rounds' helper points.
+    h.step(&json!({"until":{"count":{"name":"sketch_preview_curves","value":8}}})).unwrap();
+    h.frames(2);
+    let previewed = &h.app.preview.sketches[0];
+    assert!((0..4).all(|i| previewed.sketch.sketch.lead_in_round(previewed.curves[4 + i]).is_some()), "{:?}", previewed.curves);
+    assert_eq!(previewed.points.len(), 8, "{:?}", previewed.points);
+    apply(&mut h);
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.status);
+    let st = h.app.session.world_state().unwrap();
+    let ss = st.sketch(h.app.session.active_sketch.unwrap()).unwrap();
+    let radii: Vec<f64> = (0..ss.sketch.curves.len()).filter_map(|i| ss.sketch.lead_in_round(i).map(|(_, r)| r)).collect();
+    assert_eq!(radii.len(), 4, "{:?}", ss.sketch.curves);
+    assert!(radii.iter().all(|r| (r - 3.0).abs() < 1e-9), "{radii:?}");
+    // None of their helper points is there to pick.
+    let shown = solidcraft_engine::view::SketchPointVisibility::new(&ss.sketch);
+    assert_eq!(ss.sketch.points.iter().filter(|p| shown.takes(p)).count(), 9, "the origin and the ends of the four lines");
+}
+
+/// Edit Fillet, in the context menu of rounds already in the sketch, opens on the shape they have
+/// and gives them another at their radius: an arc to a curvature continuous round, a shorter
+/// lead-in, and back. A side of the rectangle, selected with them, is no round and takes it away.
+#[test]
+fn placed_rounds_are_changed_from_their_context_menu() {
+    use crate::sketch_modify_ui::{Mod, ROUND_CURVATURE, ROUND_TANGENT, edit_rounds, selected_rounds};
+    use solidcraft_engine::sketch::RoundShape;
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+    let drawn = h.app.run("sketch.rectangle.two_point", json!({"p0":[5,5],"p1":[45,25]})).unwrap();
+    let corners: Vec<Value> = ["bottom_left", "bottom_right"].map(|name| drawn["corners"][name].clone()).to_vec();
+    let made = h.app.run("sketch.fillet", json!({"points": corners, "radius": 3})).unwrap();
+    let rounds: Vec<String> = made["curves"].as_array().unwrap().iter().map(|c| c.as_str().unwrap().to_string()).collect();
+    h.frames(2);
+    let select = |h: &mut crate::scenario::Harness, ids: &[&str]| h.app.session.selection = ids.iter().map(|id| curve_sel(id)).collect();
+    select(&mut h, &["l1"]);
+    assert_eq!(selected_rounds(&h.app), None);
+    select(&mut h, &[&rounds[0], "l1"]);
+    assert_eq!(selected_rounds(&h.app), None);
+    select(&mut h, &[&rounds[0], &rounds[1]]);
+    assert_eq!(selected_rounds(&h.app).as_ref(), Some(&rounds));
+    let sid = h.app.session.active_sketch.unwrap();
+    let menu = crate::context_menu::items(&h.app, &crate::context_menu::Target::Viewport);
+    let item = menu.iter().find(|i| i.id == "ui.editSketchFillet").expect("rounds offer Edit Fillet");
+    assert_eq!(item.params, Some(json!({"curves": rounds})));
+    let shapes = |h: &crate::scenario::Harness| {
+        let st = h.app.session.world_state().unwrap();
+        let sk = &st.sketch(sid).unwrap().sketch;
+        rounds.iter().map(|id| sk.round_shape(sk.curve_index(id).unwrap()).unwrap()).collect::<Vec<_>>()
+    };
+    let radii = |h: &crate::scenario::Harness| {
+        let st = h.app.session.world_state().unwrap();
+        let sk = &st.sketch(sid).unwrap().sketch;
+        rounds.iter().map(|id| sk.round_radius(sk.curve_index(id).unwrap()).unwrap()).collect::<Vec<_>>()
+    };
+    let opened = |h: &crate::scenario::Harness| match h.app.dialog.as_ref().map(|d| &d.kind) {
+        Some(crate::dialogs::Kind::SketchModify(Mod::Rounds { ctype, lead_in })) => (*ctype, lead_in.clone()),
+        other => panic!("{other:?}"),
+    };
+    let set = |h: &mut crate::scenario::Harness, text: &str| {
+        h.frames(2);
+        retype(h, "dialog:ui.fillet_lead_in", text);
+        h.frames(2);
+    };
+    crate::context_menu::run_item(&mut h.app, item, egui::pos2(0.0, 0.0));
+    assert_eq!(opened(&h), (ROUND_TANGENT, "1".into()));
+    h.frames(2);
+    assert!(crate::scenario::handle_at("dialog:ui.fillet_lead_in").is_none());
+    h.step(&json!({"click": {"handle": "dialog:Continuity"}})).unwrap();
+    h.frames(2);
+    h.step(&json!({"click": {"handle": "dialog:Continuity:Curvature (G2)"}})).unwrap();
+    h.frames(2);
+    assert!(crate::scenario::handle_at("dialog:ui.fillet_lead_in").is_some());
+    // The new shape shows before OK, and only there.
+    preview_in(&mut h);
+    let previewed = h.app.preview.sketches.first().expect("the change is previewed");
+    let sk = &previewed.sketch.sketch;
+    for id in &rounds {
+        assert_eq!(sk.round_shape(sk.curve_index(id).unwrap()), Some(RoundShape::LeadIn { reach: 1.91 }));
+    }
+    // Of the lines, all but the one across from the two rounds got shorter.
+    let shown: Vec<&str> = previewed.curves.iter().map(|ci| sk.curves[*ci].id.as_str()).collect();
+    assert_eq!(shown, ["l1", "l2", "l4", rounds[0].as_str(), rounds[1].as_str()]);
+    assert_eq!(shapes(&h), [RoundShape::Arc; 2]);
+    let undo = h.app.session.undo.len();
+    apply(&mut h);
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.status);
+    assert_eq!(h.app.session.undo.len(), undo + 1);
+    assert_eq!(shapes(&h), [RoundShape::LeadIn { reach: 1.91 }; 2]);
+    assert!(edit_rounds(&mut h.app, &rounds));
+    assert_eq!(opened(&h), (ROUND_CURVATURE, "1".into()));
+    set(&mut h, "0.3");
+    apply(&mut h);
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.status);
+    for shape in shapes(&h) {
+        let RoundShape::LeadIn { reach } = shape else { panic!("{shape:?}") };
+        assert!((reach - 1.273).abs() < 1e-12, "{reach}");
+    }
+    assert!(edit_rounds(&mut h.app, &rounds));
+    assert_eq!(opened(&h), (ROUND_CURVATURE, "0.3".into()), "as it was typed");
+    // One it does not take leaves the window open with the reason.
+    set(&mut h, "7");
+    apply(&mut h);
+    assert!(h.app.dialog.is_some());
+    set(&mut h, "0.3");
+    h.step(&json!({"click": {"handle": "dialog:Continuity"}})).unwrap();
+    h.frames(2);
+    h.step(&json!({"click": {"handle": "dialog:Continuity:Tangent (G1)"}})).unwrap();
+    h.frames(2);
+    apply(&mut h);
+    assert_eq!(shapes(&h), [RoundShape::Arc; 2]);
+    assert!(radii(&h).iter().all(|r| (r - 3.0).abs() < 1e-9), "{:?}", radii(&h));
+    assert!(!edit_rounds(&mut h.app, &["l1".to_string()]), "no window on what is no round");
+}
+
+/// Edit Slot, in the context menu of slots already in the sketch, opens on the ends they have and
+/// gives them others from its Continuity list: a curvature continuous end, a shorter lead-in, and
+/// back. Any curves of a slot stand for it, and a line that is of none takes the entry away.
+#[test]
+fn placed_slots_are_changed_from_their_context_menu() {
+    use crate::sketch_modify_ui::{Mod, ROUND_CURVATURE, ROUND_TANGENT, edit_slots, selected_slots};
+    use solidcraft_engine::sketch::RoundShape;
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+    let mut slot = |y: f64| -> Vec<String> {
+        let made = h.app.run("sketch.slot.center_to_center", json!({"p0":[5,y],"p1":[45,y],"width":10})).unwrap();
+        made["curves"].as_array().unwrap().iter().map(|c| c.as_str().unwrap().to_string()).collect()
+    };
+    let slots = [slot(5.0), slot(25.0)];
+    let line = h.app.run("sketch.line", json!({"points":[[0,50],[20,50]]})).unwrap()["curves"][0].as_str().unwrap().to_string();
+    h.frames(2);
+    let select = |h: &mut crate::scenario::Harness, ids: &[&str]| h.app.session.selection = ids.iter().map(|id| curve_sel(id)).collect();
+    select(&mut h, &[&line]);
+    assert_eq!(selected_slots(&h.app), None);
+    select(&mut h, &[&slots[0][0], &line]);
+    assert_eq!(selected_slots(&h.app), None);
+    select(&mut h, &[&slots[0][0], &slots[0][1], &slots[1][1]]);
+    let named = vec![slots[0][0].clone(), slots[1][1].clone()];
+    assert_eq!(selected_slots(&h.app).as_ref(), Some(&named));
+    let menu = crate::context_menu::items(&h.app, &crate::context_menu::Target::Viewport);
+    assert!(menu.iter().all(|i| i.id != "ui.editSketchFillet"), "a slot's end is no fillet");
+    let item = menu.iter().find(|i| i.id == "ui.editSketchSlot").expect("slots offer Edit Slot");
+    assert_eq!(item.params, Some(json!({"curves": named})));
+    let shapes = |h: &crate::scenario::Harness| {
+        let st = h.app.session.world_state().unwrap();
+        let sk = &st.sketch(h.app.session.active_sketch.unwrap()).unwrap().sketch;
+        named.iter().map(|id| sk.slot_of(sk.curve_index(id).unwrap()).unwrap().shape()).collect::<Vec<_>>()
+    };
+    let opened = |h: &crate::scenario::Harness| match h.app.dialog.as_ref().map(|d| &d.kind) {
+        Some(crate::dialogs::Kind::SketchModify(Mod::Slots { ctype, lead_in })) => (*ctype, lead_in.clone()),
+        other => panic!("{other:?}"),
+    };
+    let choose = |h: &mut crate::scenario::Harness, what: &str| {
+        h.step(&json!({"click": {"handle": "dialog:Continuity"}})).unwrap();
+        h.frames(2);
+        h.step(&json!({"click": {"handle": format!("dialog:Continuity:{what}")}})).unwrap();
+        h.frames(2);
+    };
+    crate::context_menu::run_item(&mut h.app, item, egui::pos2(0.0, 0.0));
+    assert_eq!(opened(&h), (ROUND_TANGENT, "1".into()));
+    h.frames(2);
+    assert!(crate::scenario::handle_at("dialog:ui.fillet_lead_in").is_none());
+    choose(&mut h, "Curvature (G2)");
+    assert!(crate::scenario::handle_at("dialog:ui.fillet_lead_in").is_some());
+    // The new ends show before OK, and only there.
+    preview_in(&mut h);
+    let previewed = h.app.preview.sketches.first().expect("the change is previewed");
+    let sk = &previewed.sketch.sketch;
+    for id in &named {
+        assert_eq!(sk.slot_of(sk.curve_index(id).unwrap()).unwrap().shape(), RoundShape::LeadIn { reach: 1.91 });
+    }
+    assert_eq!(shapes(&h), [RoundShape::Arc; 2]);
+    let undo = h.app.session.undo.len();
+    apply(&mut h);
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.status);
+    assert_eq!(h.app.session.undo.len(), undo + 1);
+    assert_eq!(shapes(&h), [RoundShape::LeadIn { reach: 1.91 }; 2]);
+    assert!(edit_slots(&mut h.app, &named));
+    assert_eq!(opened(&h), (ROUND_CURVATURE, "1".into()));
+    h.frames(2);
+    retype(&mut h, "dialog:ui.fillet_lead_in", "0.3");
+    h.frames(2);
+    apply(&mut h);
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.status);
+    for shape in shapes(&h) {
+        let RoundShape::LeadIn { reach } = shape else { panic!("{shape:?}") };
+        assert!((reach - 1.273).abs() < 1e-12, "{reach}");
+    }
+    assert!(edit_slots(&mut h.app, &named));
+    assert_eq!(opened(&h), (ROUND_CURVATURE, "0.3".into()), "as it was typed");
+    h.frames(2);
+    choose(&mut h, "Tangent (G1)");
+    apply(&mut h);
+    assert_eq!(shapes(&h), [RoundShape::Arc; 2]);
+    assert!(!edit_slots(&mut h.app, &[line]), "no window on what is no slot");
+}
+
+/// A right-click inside a slot is on the slot, so it offers Edit Slot too, but it does not take the
+/// place of what is selected already. Inside a rectangle there is no slot to edit.
+#[test]
+fn a_right_click_inside_a_slot_offers_to_edit_it() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+    h.app.run("sketch.slot.center_to_center", json!({"p0":[5,5],"p1":[45,5],"width":16,"continuity":"g2"})).unwrap();
+    h.app.run("sketch.rectangle.two_point", json!({"p0":[5,-30],"p1":[45,-10]})).unwrap();
+    h.call("ui.camera", json!({"target":[25,-8,0],"yaw":0,"pitch":std::f64::consts::FRAC_PI_2,"distance":140}));
+    h.frames(4);
+    let offered = |h: &mut crate::scenario::Harness, at: [i32; 2]| {
+        h.step(&json!({"click":{"sketch":at},"button":"right"})).unwrap();
+        h.frames(2);
+        let menu = crate::context_menu::items(&h.app, &crate::context_menu::Target::Viewport);
+        let curves = menu.iter().find(|i| i.id == "ui.editSketchSlot").and_then(|i| i.params.clone());
+        h.step(&json!({"key":"Escape"})).unwrap();
+        h.frames(2);
+        curves
+    };
+    let curves = offered(&mut h, [15, 8]).expect("the slot is offered")["curves"].as_array().unwrap().clone();
+    assert_eq!(curves.len(), 1);
+    assert!(crate::sketch_modify_ui::edit_slots(&mut h.app, &[curves[0].as_str().unwrap().to_string()]));
+    h.app.dialog = None;
+    h.app.session.selection.clear();
+    assert_eq!(offered(&mut h, [15, -15]), None);
+    h.app.session.selection = vec![curve_sel("l5")];
+    assert_eq!(offered(&mut h, [15, 8]), None);
+    assert_eq!(h.app.session.selection, vec![curve_sel("l5")], "the menu is for what was selected");
 }
 
 /// #27497: picking the four sides of a centre rectangle (the report's sketch) rounds all four

@@ -8,7 +8,7 @@
 use std::collections::BTreeSet;
 
 use cad_values::{Seg2, Vec2};
-use solidcraft_doc::drawing::SolvedSheetSketch;
+use solidcraft_doc::drawing::{MAX_SHEET_SPLINE_DEGREE, SolvedSheetSketch};
 use solidcraft_doc::ids;
 use solidcraft_geom::drawing_view::ViewFrame;
 use solidcraft_geom::paper::line::LineGroup;
@@ -235,7 +235,10 @@ fn check(solved: &SolvedSheetSketch) -> Result<Vec<(usize, usize)>> {
 fn pieces(solved: &SolvedSheetSketch, curve: &Curve, sk: &Sketch, entities: &mut usize) -> Result<usize> {
     let fail = |why| error(solved, Some(&curve.id), why);
     if let CurveKind::Spline { pts, degree, control, periodic, nurbs, handles } = &curve.kind {
-        if !(2..=MAX_SPLINE_POINTS).contains(&pts.len()) || !(1..=5).contains(degree) || (*control && pts.len() <= usize::from(*degree)) {
+        if !(2..=MAX_SPLINE_POINTS).contains(&pts.len())
+            || !(1..=MAX_SHEET_SPLINE_DEGREE).contains(degree)
+            || (*control && pts.len() <= usize::from(*degree))
+        {
             return Err(fail("invalid sheet spline size or degree"));
         }
         if *periodic && (*control || *degree != 3 || pts.len() < 4) {
@@ -276,6 +279,10 @@ fn pieces(solved: &SolvedSheetSketch, curve: &Curve, sk: &Sketch, entities: &mut
             }
             Ok(1)
         }
+        // A curvature-continuous fillet draws as a run of polynomial pieces.
+        kind if kind.lead_in().is_some() => Ok(cad_geom::lead_in::PIECES),
+        // So does the lead-in beside an arc of a slot's curvature-continuous end.
+        kind if kind.circle_lead_in().is_some() => Ok(cad_geom::circle_lead_in::PIECES),
         CurveKind::Spline { nurbs: Some(nurbs), .. } => Ok(nurbs.knots.windows(2).filter(|pair| pair[0] < pair[1]).count()),
         CurveKind::Spline { pts, degree, control, .. } => Ok(pts.len() - if *control { usize::from(*degree) } else { 1 }),
     }

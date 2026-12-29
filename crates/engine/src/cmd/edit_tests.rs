@@ -406,11 +406,15 @@ fn creating_after_deleting_future_features_keeps_the_new_feature_active() {
 
 #[test]
 fn g2_fillet_survives_edit_undo_and_reopen() {
-    use solidcraft_doc::{Document, FeatureKind, FilletStyle};
+    use solidcraft_doc::{CurvatureProfile, Document, FeatureKind, FilletStyle};
     let mut s = Session::default();
     run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 20, "name": "Base"}));
     run(&mut s, "solid.fillet", json!({"edges": [[20, 0, 10]], "radius": 2, "type": "g2", "name": "Smooth"}));
-    assert!(matches!(&s.doc.find_feature("Smooth").unwrap().kind, FeatureKind::Fillet { style: FilletStyle::Curvature, .. }));
+    let lead_in = |s: &Session| {
+        let kind = &s.doc.find_feature("Smooth").unwrap().kind;
+        matches!(kind, FeatureKind::Fillet { style: FilletStyle::Curvature { profile: CurvatureProfile::LeadIn, lead_in: None }, .. })
+    };
+    assert!(lead_in(&s));
     let before = run(&mut s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
     run(&mut s, "timeline.edit", json!({"feature": "Smooth", "set": {"radius": "3"}}));
     let after = run(&mut s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
@@ -420,7 +424,7 @@ fn g2_fillet_survives_edit_undo_and_reopen() {
     assert!((undo - before).abs() < 1e-6);
     run(&mut s, "edit.redo", json!({}));
     let mut reopened = Session::new(Document::from_json(&s.doc.to_json()).unwrap());
-    assert!(matches!(&reopened.doc.find_feature("Smooth").unwrap().kind, FeatureKind::Fillet { style: FilletStyle::Curvature, .. }));
+    assert!(lead_in(&reopened));
     let volume = run(&mut reopened, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
     assert!((volume - after).abs() < 1e-6);
     assert!(s.execute("solid.fillet", &json!({"edges": [[0, 0, 10]], "radius": 2, "type": "curvature", "fit": "reduce"})).is_err());
@@ -428,7 +432,61 @@ fn g2_fillet_survives_edit_undo_and_reopen() {
 
 #[test]
 fn redefining_a_fillet_as_g2_on_sloped_ends_survives_undo_and_reopen() {
+    // each section's area over r² and first moment over r³ at a square corner (below)
+    redefined_as_g2_on_sloped_ends(json!({"profile": "equal_area"}), 1.0 - std::f64::consts::FRAC_PI_4, 0.0474559669443);
+    redefined_as_g2_on_sloped_ends(json!({"profile": "lead_in"}), 0.233181799949913, 0.0559410639344116);
+    redefined_as_g2_on_sloped_ends(json!({"profile": "lead_in", "lead_in": 0.5}), 0.223674334317, 0.051727398688);
+    redefined_as_g2_on_sloped_ends(json!({"profile": "lead_in", "lead_in": "0.6 / 2"}), 0.220487441498, 0.050353740451);
+}
+
+/// `lead_in` follows a parameter, and one out of its range is refused where it is typed and fails the
+/// fillet where a parameter takes it there. A block of 20 x 30 x 20 loses 30 A r^2 along its edge.
+#[test]
+fn a_g2_fillets_lead_in_follows_a_parameter() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 20, "width": 30, "height": 20, "name": "Base"}));
+    run(&mut s, "parameters.add", json!({"name": "soft", "expression": "0.5", "unit": ""}));
+    run(&mut s, "solid.fillet", json!({"edges": [[20, 15, 20]], "radius": 4, "type": "curvature", "lead_in": "soft", "name": "Round"}));
+    let check = |s: &Session, area: f64| {
+        let volume = solidcraft_kernel::measure(&s.model.state().bodies.first().unwrap().body).unwrap().volume;
+        let expected = 12000.0 - 30.0 * area * 16.0;
+        assert!((volume - expected).abs() < 1e-8 * 12000.0, "{volume} vs {expected}");
+    };
+    check(&s, 0.223674334317);
+    run(&mut s, "parameters.change", json!({"name": "soft", "expression": "0.3"}));
+    check(&s, 0.220487441498);
+    let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    check(&reopened, 0.220487441498);
+    run(&mut reopened, "parameters.change", json!({"name": "soft", "expression": "1"}));
+    check(&reopened, 0.233181799949913);
+    let before = s.doc.to_json();
+    let mut with = |more: Value| {
+        let mut p = json!({"edges": [[0, 15, 20]], "radius": 2});
+        p.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        let e = s.execute("solid.fillet", &p).unwrap_err().to_string();
+        assert!(e.contains("lead_in"), "{p}: {e}");
+    };
+    for lead_in in [json!(0.1), json!(3.5), json!("soft - 1"), json!("1 mm")] {
+        with(json!({"type": "curvature", "lead_in": lead_in}));
+    }
+    with(json!({"lead_in": 0.5}));
+    with(json!({"type": "curvature", "profile": "equal_area", "lead_in": 0.5}));
+    assert_eq!(s.doc.to_json(), before);
+    // Whether the change is refused or the fillet fails, no block without a round comes of it.
+    if s.execute("parameters.change", &json!({"name": "soft", "expression": "0.1"})).is_ok() {
+        let id = s.doc.find_feature("Round").unwrap().id;
+        let error = s.model.result(id).and_then(|r| r.error.clone()).unwrap_or_default();
+        assert!(error.contains("ead-in"), "{error}");
+    }
+}
+
+fn redefined_as_g2_on_sloped_ends(section: Value, area: f64, moment: f64) {
     use solidcraft_doc::{Document, FeatureKind, FilletStyle};
+    let params = |radius: Value| {
+        let mut p = json!({"edges": [[20, 0, 20]], "radius": radius, "type": "curvature"});
+        p.as_object_mut().unwrap().extend(section.as_object().unwrap().clone());
+        p
+    };
     let mut s = Session::default();
     run(&mut s, "sketch.create", json!({"plane": "XY"}));
     run(&mut s, "sketch.line", json!({"points": [[0, 0], [40, 0], [30, 20], [10, 20]], "closed": true}));
@@ -438,14 +496,10 @@ fn redefining_a_fillet_as_g2_on_sloped_ends_survives_undo_and_reopen() {
     let original = s.doc.clone();
     let id = s.doc.find_feature("Fillet1").unwrap().id;
     // #2708: changing an existing constant fillet to Curvature (G2) in Edit Feature.
-    run(
-        &mut s,
-        "timeline.redefine",
-        json!({"feature": id, "command": "solid.fillet", "params": {"edges": [[20, 0, 20]], "radius": "5", "type": "curvature"}}),
-    );
+    run(&mut s, "timeline.redefine", json!({"feature": id, "command": "solid.fillet", "params": params(json!("5"))}));
     let f = s.doc.find_feature("Fillet1").unwrap();
     assert_eq!(f.id, id);
-    assert!(matches!(&f.kind, FeatureKind::Fillet { style: FilletStyle::Curvature, .. }));
+    assert!(matches!(&f.kind, FeatureKind::Fillet { style: FilletStyle::Curvature { profile: p, .. }, .. } if section["profile"] == p.word()));
     // Integrated on the exact faces: a mesh's volume is also wrong where the mesher leaves a face
     // out.
     let volume = |s: &Session| {
@@ -456,9 +510,10 @@ fn redefining_a_fillet_as_g2_on_sloped_ends_survives_undo_and_reopen() {
     // The block is a trapezoid of parallel sides 40 and 20, 20 apart and 20 thick: 12000. At y in
     // from the picked edge it is 40 - y long, so the round takes off 40 A - M, its section's area A
     // and first moment M = ∫y dA. The curvature section at its equal-area thumbweight has
-    // A = (1 - pi/4) r² at the square corner and M = 0.0474559669443 r³ (Green's theorem on the
-    // section).
-    let expected = |r: f64| 12000.0 - 40.0 * (1.0 - std::f64::consts::FRAC_PI_4) * r.det_powi(2) + 0.0474559669443 * r.det_powi(3);
+    // A = (1 - pi/4) r² at the square corner and M = 0.0474559669443 r³, and the one with a lead-in
+    // A = 0.233181799949913 r² and M = 0.0559410639344116 r³, less of both the shorter it is
+    // (Green's theorem on each section, integrated apart from the kernel).
+    let expected = |r: f64| 12000.0 - 40.0 * area * r.det_powi(2) + moment * r.det_powi(3);
     let actual = volume(&s);
     assert!((actual - expected(5.0)).abs() < 1e-8 * 12000.0, "{actual} vs {}", expected(5.0));
     let edited = s.doc.clone();
@@ -471,14 +526,7 @@ fn redefining_a_fillet_as_g2_on_sloped_ends_survives_undo_and_reopen() {
     run(&mut reopened, "timeline.edit", json!({"feature": id, "set": {"radius": "3"}}));
     assert!((volume(&reopened) - expected(3.0)).abs() < 1e-8 * 12000.0);
     let before = reopened.doc.clone();
-    assert!(
-        reopened
-            .execute(
-                "timeline.redefine",
-                &json!({"feature": id, "command": "solid.fillet", "params": {"edges": [[20, 0, 20]], "radius": 100, "type": "curvature"}})
-            )
-            .is_err()
-    );
+    assert!(reopened.execute("timeline.redefine", &json!({"feature": id, "command": "solid.fillet", "params": params(json!(100))})).is_err());
     assert_eq!(reopened.doc, before);
     assert!((volume(&reopened) - expected(3.0)).abs() < 1e-8 * 12000.0);
 }

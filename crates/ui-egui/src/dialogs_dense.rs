@@ -257,6 +257,68 @@ const CHAMFER_CORNERS: [(&str, &str); 2] = [("ui.chamfer_corner_mitre", "mitre")
 /// round the edge where the rolling ball can pass it and mitred elsewhere.
 const FILLET_TURNS: [(&str, &str); 3] = [("ui.fillet_turn_auto", "auto"), ("ui.fillet_turn_mitre", "mitre"), ("ui.fillet_turn_swept", "swept")];
 
+/// The sections of a curvature continuous fillet (`profile`): the one a new fillet has first, then
+/// the one fillets had before the choice.
+pub(crate) const FILLET_PROFILES: [(&str, &str); 2] = [("ui.fillet_profile_lead_in", "lead_in"), ("ui.fillet_profile_equal_area", "equal_area")];
+
+/// The Profile row, shown only for a fillet that was opened with the older equal-area section: it
+/// keeps that until the row says otherwise, so changing its radius does not change its shape too.
+fn fillet_profile_row(host: &mut impl ToolBody, extra: &mut serde_json::Map<String, Value>) {
+    let Some(word) = extra.get("profile").and_then(Value::as_str) else { return };
+    let was = FILLET_PROFILES.iter().position(|(_, w)| *w == word).unwrap_or(0);
+    let mut selected = was;
+    fillet_profile_choice(host, &mut selected);
+    if let Some((_, word)) = FILLET_PROFILES.get(selected).filter(|_| selected != was) {
+        extra.insert("profile".into(), json!(word));
+    }
+}
+
+/// The Profile row itself, an index into [`FILLET_PROFILES`]: Fillet's and Surface Fillet's.
+pub(crate) fn fillet_profile_choice(host: &mut impl ToolBody, selected: &mut usize) {
+    let labels = FILLET_PROFILES.map(|(label, _)| label);
+    render(host, [Field::choice("fi_profile", "ui.fillet_profile", selected, &labels).with_help(tr!("ui.fillet_profile_tip"))]);
+}
+
+/// How long a curvature continuous fillet's lead-in is (`lead_in`), 1 the usual: Fillet's, Surface
+/// Fillet's and a sketch fillet's row.
+pub(crate) fn fillet_lead_in(host: &mut impl ToolBody, lead_in: &mut String) -> bool {
+    lead_in_row(host, lead_in, tr!("ui.fillet_lead_in_tip"))
+}
+
+/// The Lead-in number with the words `tip` that say what it is long for.
+pub(crate) fn lead_in_row(host: &mut impl ToolBody, lead_in: &mut String, tip: &str) -> bool {
+    render(host, [Field::positive("fi_lead_in", "ui.fillet_lead_in", lead_in, "").with_help(tip)])
+}
+
+/// The `lead_in` to send for what its row has: `None` for the usual one, which is what a command
+/// takes without it, and for an emptied row.
+pub(crate) fn unusual_lead_in(lead_in: &str) -> Option<&str> {
+    Some(lead_in.trim()).filter(|text| !text.is_empty() && *text != "1")
+}
+
+/// [`fillet_lead_in`] for Fillet, whose `extra` has a `lead_in` once it is not the usual one. The
+/// older equal-area section has none.
+fn fillet_lead_in_row(host: &mut impl ToolBody, extra: &mut serde_json::Map<String, Value>) -> bool {
+    if !fillet_option_applies(extra, "lead_in") {
+        return false;
+    }
+    let mut lead_in = extra.get("lead_in").and_then(Value::as_str).unwrap_or("1").to_string();
+    let was = lead_in.clone();
+    let entered = fillet_lead_in(host, &mut lead_in);
+    if lead_in != was {
+        extra.insert("lead_in".into(), json!(lead_in));
+    }
+    entered
+}
+
+/// Where an opened fillet's section is in [`FILLET_PROFILES`] when it is not the one a new fillet
+/// gets, for the Profile row to offer the change; `None` for a round of another type (`curvature`
+/// not set) and for the new section.
+pub(crate) fn older_fillet_profile(curvature: bool, profile: solidcraft_engine::doc::CurvatureProfile) -> Option<usize> {
+    let older = curvature && profile != solidcraft_engine::doc::CurvatureProfile::NEW;
+    older.then(|| FILLET_PROFILES.iter().position(|(_, word)| *word == profile.word())).flatten()
+}
+
 /// Which fillet options apply together, exactly as `solid.fillet` takes them (`fillet` in
 /// crates/engine/src/cmd/features.rs):
 ///
@@ -279,6 +341,11 @@ pub(super) fn fillet_option_applies(extra: &serde_json::Map<String, Value>, key:
     match key {
         "radius2" | "mid" | "smooth" => extra.get("type").and_then(Value::as_str) == Some("variable"),
         "radii" | "knots" => extra.get("type").and_then(Value::as_str) == Some("spline"),
+        "profile" => extra.get("type").and_then(Value::as_str) == Some("curvature"),
+        "lead_in" => {
+            let is = |key: &str, word: &str| extra.get(key).and_then(Value::as_str) == Some(word);
+            is("type", "curvature") && !is("profile", "equal_area")
+        }
         "swap_ends" => matches!(extra.get("type").and_then(Value::as_str), Some("variable" | "spline")),
         "tangent_chain" | "overflow" => extra.get("type").and_then(Value::as_str) != Some("full_round"),
         "fit" => constant,
@@ -919,12 +986,14 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
                 Kind::Text(_) => "sketch_panel.text_hint",
                 Kind::TextMove(_) => "sketch_panel.move_hint",
                 Kind::EditParam { .. } => "sketch_panel.dimension_hint",
+                Kind::SketchModify(crate::sketch_modify_ui::Mod::Rounds { .. }) => "sketch_panel.rounds_hint",
+                Kind::SketchModify(crate::sketch_modify_ui::Mod::Slots { .. }) => "sketch_panel.slots_hint",
                 _ => "dialog.selection_guidance",
             };
             tr(key).to_owned()
         };
         render(host, [Field::hint("tool", &prompt).with_help(&prompt)]);
-        if matches!(&d.kind, Kind::SketchModify(k) if k.previews()) {
+        if matches!(&d.kind, Kind::SketchModify(k) if k.previews()) && !d.inputs.is_empty() {
             let label = d.active_input().map(|input| tr(input.label)).unwrap_or_else(|| tr("Objects"));
             let step = tr!("dialog.selection_step", step = &(d.active + 1).to_string(), total = &d.inputs.len().to_string(), input = label);
             render(host, [Field::hint("step", &step).with_help(tr!("dialog.selection_guidance"))]);
@@ -1459,6 +1528,10 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
                     enter |= fillet_corner_rows(host, &app.session, &mut d.extra, &d.inputs, radius, setback);
                 }
                 fillet_turn_row(host, &mut d.extra);
+            }
+            if !*chamfer && rtype == FILLET_CURVATURE {
+                fillet_profile_row(host, &mut d.extra);
+                enter |= fillet_lead_in_row(host, &mut d.extra);
             }
             if *chamfer && *ctype == 1 {
                 enter |= render(host, [Field::positive("distance_2", "Distance 2", distance2, "")]);
@@ -3776,8 +3849,11 @@ mod tests {
         sample(&mut h);
         h.step(&json!({"start":"solid.fillet"})).unwrap();
         h.frames(4);
+        assert!(scenario::handle_at("dialog:ui.fillet_lead_in").is_none(), "a circular fillet has no lead-in");
         choose(&mut h, "Continuity", "Curvature (G2)");
         assert_eq!(h.app.dialog.as_ref().unwrap().extra.get("type"), Some(&json!("curvature")));
+        assert!(scenario::handle_at("dialog:ui.fillet_lead_in").is_some());
+        assert!(!h.app.dialog.as_ref().unwrap().extra.contains_key("lead_in"), "the usual one until it is changed");
         h.step(&json!({"click":{"handle":"dialog:Tangent Chain"}})).unwrap();
         assert!(matches!(h.app.dialog.as_ref().unwrap().kind, Kind::Fillet { chain: false, .. }));
         // Color edges is the remembered preference, not a command parameter.

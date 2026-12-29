@@ -49,6 +49,7 @@ mod dimensioned;
 mod drag;
 #[path = "sketch_face.rs"]
 pub(super) mod face;
+use super::sketch_slot_ends;
 use super::sketch_store;
 pub use dimensioned::dimension_roles;
 use dimensioned::draw as draw_dimensioned;
@@ -271,7 +272,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .enabled(in_sketch)
         .contract(&SLOT_CENTER_TO_CENTER_CONTRACT)
         .output(output_schema_for::<crate::schema::sketch_shapes::SlotResult>)
-        .params(concat!("p0, p1: arc centres (a coordinate may be an expression over the design's parameters, such as [\"-L/4\", 0]: the point is then fixed and follows them) (the first arc in the returned curves is at the p1 end, the second at the p0 end), width: number or expression (an expression naming a parameter is a dimension driven by it); returns centre_line (construction, between the arc centres) and middle (the point held at its midpoint)", sketch_target_doc!(), connect_doc!(), created_doc!())),
+        .params(concat!("p0, p1: arc centres (a coordinate may be an expression over the design's parameters, such as [\"-L/4\", 0]: the point is then fixed and follows them) (the first arc in the returned curves is at the p1 end, the second at the p0 end), width: number or expression (an expression naming a parameter is a dimension driven by it), continuity?: g1 (the default: arcs tangent to the sides) | g2 (curvature-continuous: a lead-in from each side into each arc, whose curves come last), lead_in?: 0.2 to 3 (with g2, default 1; less for a short slot); returns centre_line (construction, between the arc centres), middle (the point held at its midpoint) and (g2) lead_ins", sketch_target_doc!(), connect_doc!(), created_doc!())),
     CommandSpec::new("sketch.slot.overall", "Overall Slot", crate::checked!("sketch.slot.overall", slot_overall))
         .in_sketch_part()
         .at("SKETCH", "CREATE")
@@ -279,7 +280,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .enabled(in_sketch)
         .contract(&SLOT_OVERALL_CONTRACT)
         .output(output_schema_for::<crate::schema::sketch_shapes::SlotResult>)
-        .params(concat!("p0, p1: overall ends (a coordinate may be an expression over the design's parameters, such as [\"-L/4\", 0]: a point is then added there, fixed, and follows them) (the first arc in the returned curves is at the p1 end, the second at the p0 end), width: number or expression (an expression naming a parameter is a dimension driven by it); returns centre_line (construction, between the arc centres) and middle (the point held at its midpoint)", sketch_target_doc!(), connect_doc!(), created_doc!())),
+        .params(concat!("p0, p1: overall ends (a coordinate may be an expression over the design's parameters, such as [\"-L/4\", 0]: a point is then added there, fixed, and follows them) (the first arc in the returned curves is at the p1 end, the second at the p0 end), width: number or expression (an expression naming a parameter is a dimension driven by it), continuity?: g1 (the default: arcs tangent to the sides) | g2 (curvature-continuous: a lead-in from each side into each arc, whose curves come last), lead_in?: 0.2 to 3 (with g2, default 1; less for a short slot); returns centre_line (construction, between the arc centres), middle (the point held at its midpoint) and (g2) lead_ins", sketch_target_doc!(), connect_doc!(), created_doc!())),
     CommandSpec::new("sketch.point", "Point", crate::checked!("sketch.point", draw_point)).in_sketch_part().at("SKETCH", "CREATE").icon("point").enabled(in_sketch).contract(&POINT_CONTRACT).output(output_schema_for::<PointResult>).params(concat!("point: [x,y] (each a number or an expression over the design's parameters and the sketch's other points (\"p1.x\"): the point is then fixed where it comes to and follows them; text naming no parameter, such as \"5\", is just that number, in the design's length unit (a JSON number is mm), and does not itself fix the point) or a snap: \"mid:<line>\" (held at the line's midpoint), \"on:<curve>:x,y\" (on the curve near x,y), \"x:<a>+<b>:x,y\" (at the crossing of two curves near x,y), {vertex: [x,y,z]} or {on_edge: [x,y,z]} of the model; id? (an id naming a point already fixed or placed by expressions puts that point at `point`, keeping its id and constraints)", sketch_target_doc!(), connect_doc!(), created_doc!())),
     CommandSpec::new("sketch.dimension", "Sketch Dimension", crate::checked!("sketch.dimension", dimension))
         .in_sketch_part()
@@ -964,7 +965,7 @@ fn shrunk(before: &Sketch, after: &Sketch) -> Option<String> {
             Some(CurveKind::Line { .. }) => [line_pts(sk, i).map(|(a, b)| a.dist(b)), None],
             Some(CurveKind::Arc { .. }) => [sk.radius(i), arc_len(sk, i)],
             Some(CurveKind::Circle { .. }) => [sk.radius(i), None],
-            _ => [None; 2],
+            _ => [sk.lead_in_round(i).map(|(_, r)| r), None],
         }
     };
     (0..before.curves.len().min(after.curves.len()))
@@ -3251,19 +3252,19 @@ pub(super) fn slot_width(s: &Session, p: &Value, cmd: &str) -> Result<(f64, Opti
     if w > 1e-9 { Ok((w, driven)) } else { Err(bad(cmd, "`width` must be positive")) }
 }
 
-/// The diameter dimension on round end `cap` that a slot whose width was typed as `driven` (an
-/// expression naming parameters) gets: the slot follows the parameters (#15857).
+/// The dimension `width` (the diameter of a round end, or the distance between the sides) that a slot
+/// whose width was typed as `driven` (an expression naming parameters) gets: the slot follows the
+/// parameters (#15857).
 pub(super) fn slot_width_dimension(
     sk: &mut Sketch,
     doc: &mut solidcraft_doc::Document,
-    cap: usize,
-    w: f64,
+    width: ConstraintKind,
     driven: Option<&str>,
 ) -> Result<Option<String>> {
     let Some(e) = driven else { return Ok(None) };
     let unit = solidcraft_doc::expr::length_unit_or_mm(&doc.units).to_string();
     let pname = doc.new_model_param(e, &unit)?;
-    Ok(Some(sk.add_constraint(ConstraintKind::Diameter { c: cap, value: w }, Some(pname))?))
+    Ok(Some(sk.add_constraint(width, Some(pname))?))
 }
 
 /// The radius or diameter dimension on round curve `c` (radius `r` now) for a size typed as the
@@ -3761,7 +3762,8 @@ fn places(e: &PointExprs) -> bool {
 /// (#7908): a point held at the midpoint of a construction line between the arc centres, so it
 /// stays in the middle however the slot is edited or dragged. The middle adds no freedom.
 /// `driven` is the width's expression when it names parameters ([`slot_width`]); `placed`, the
-/// expressions of the points the slot was given by.
+/// expressions of the points the slot was given by. With curvature-continuous ends (`continuity` g2)
+/// a lead-in joins each side to each arc, which is then a little smaller than the slot is wide.
 pub(super) fn slot(s: &mut Session, p: &Value, cmd: &str, c0: Vec2, c1: Vec2, w: f64, driven: Option<&str>, placed: SlotPlaced) -> Result<Value> {
     let reply = slot_parts(s, p, cmd, c0, c1, w, driven, placed)?;
     serde_json::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
@@ -3781,19 +3783,35 @@ pub(super) fn slot_parts(
     let h = w / 2.0;
     let d = (c1 - c0).normalized().ok_or_else(|| bad(cmd, "the slot ends must differ"))?;
     let n = d.perp();
+    let shape = sketch_slot_ends::asked(s, p, cmd)?;
+    // The arcs' radius: half the width, or what the lead-ins leave of it.
+    let r = shape.map_or(h, |shape| shape.radius() * h);
+    if let Some(shape) = &shape {
+        sketch_slot_ends::check_room(&s.doc, cmd, shape, c0.dist(c1), h)?;
+    }
     let mut extra = (None, None);
+    let mut lead_ins = Vec::new();
     let (out, info) = draw_leaving(s, p, cmd, |sk, doc| {
-        let pts: Vec<usize> =
-            [c0 - n * h, c1 - n * h, c1 + n * h, c0 + n * h].iter().map(|q| sk.add_point(*q, None)).collect::<std::result::Result<_, _>>()?;
-        let (p0, p1, p2, p3) = (pts[0], pts[1], pts[2], pts[3]);
-        let l1 = sk.add_line_pts(p0, p1, None)?;
-        let a1 = sk.add_arc(c1, c1 - n * h, c1 + n * h, [None, Some(p1), Some(p2)], None)?;
-        let l2 = sk.add_line_pts(p2, p3, None)?;
-        let a0 = sk.add_arc(c0, c0 + n * h, c0 - n * h, [None, Some(p3), Some(p0)], None)?;
         let mut cons = Vec::new();
-        for (l, a) in [(l1, a1), (l2, a1), (l1, a0), (l2, a0)] {
-            cons.push(add_c(sk, ConstraintKind::Tangent { a: l, b: a })?);
-        }
+        let mut held = Vec::new();
+        let ([l1, l2], [a1, a0]) = if let Some(shape) = &shape {
+            let outline = sketch_slot_ends::outline(sk, shape, c0, c1, d * h)?;
+            cons.extend(outline.hold(sk, &mut held)?);
+            lead_ins = ids_of(sk, &outline.leads.map(|(lead, ..)| lead));
+            (outline.sides, outline.arcs)
+        } else {
+            let pts: Vec<usize> =
+                [c0 - n * h, c1 - n * h, c1 + n * h, c0 + n * h].iter().map(|q| sk.add_point(*q, None)).collect::<std::result::Result<_, _>>()?;
+            let (p0, p1, p2, p3) = (pts[0], pts[1], pts[2], pts[3]);
+            let l1 = sk.add_line_pts(p0, p1, None)?;
+            let a1 = sk.add_arc(c1, c1 - n * h, c1 + n * h, [None, Some(p1), Some(p2)], None)?;
+            let l2 = sk.add_line_pts(p2, p3, None)?;
+            let a0 = sk.add_arc(c0, c0 + n * h, c0 - n * h, [None, Some(p3), Some(p0)], None)?;
+            for (l, a) in [(l1, a1), (l2, a1), (l1, a0), (l2, a0)] {
+                cons.push(add_c(sk, ConstraintKind::Tangent { a: l, b: a })?);
+            }
+            ([l1, l2], [a1, a0])
+        };
         cons.push(add_c(sk, ConstraintKind::Equal { a: a0, b: a1 })?);
         let (k0, k1) = arc_centre(sk, a0).zip(arc_centre(sk, a1)).ok_or_else(|| bad(cmd, "the slot caps lost their centres"))?;
         let axis = sk.add_line_pts(k0, k1, None)?;
@@ -3806,7 +3824,6 @@ pub(super) fn slot_parts(
         let SlotPlaced { centres: [e0, e1], middle, ends } = placed;
         // A middle between two fixed caps, or two fixed ends, is held there already: joined to a
         // point it lands on (the origin, for a slot drawn round it), it would only be redundant.
-        let mut held = Vec::new();
         if (places(&e0) && places(&e1)) || ends.iter().all(places) {
             held.push(mid);
         }
@@ -3823,7 +3840,7 @@ pub(super) fn slot_parts(
         place_point(sk, Some(&mid), middle);
         // An outer end is no point of the slot: one is added where the end was given, held on its
         // cap and on the centre line (which runs on past the cap's centre), and fixed there.
-        for (exprs, (cap, at)) in ends.into_iter().zip([(a0, c0 - d * h), (a1, c1 + d * h)]) {
+        for (exprs, (cap, at)) in ends.into_iter().zip([(a0, c0 - d * r), (a1, c1 + d * r)]) {
             if !places(&exprs) {
                 continue;
             }
@@ -3832,14 +3849,23 @@ pub(super) fn slot_parts(
             cons.push(add_c(sk, ConstraintKind::PointOnCurve { p: end, c: axis })?);
             place_point(sk, Some(&end), exprs);
         }
-        cons.extend(slot_width_dimension(sk, doc, a1, w, driven)?);
+        // The arcs are smaller than the slot is wide where lead-ins run into them: then its width is
+        // what its sides are apart.
+        let width = match sk.curves.get(l1).and_then(|side| side.kind.ends()) {
+            Some((p, _)) if shape.is_some() => ConstraintKind::PointLineDistance { p, l: l2, value: w },
+            _ => ConstraintKind::Diameter { c: a1, value: w },
+        };
+        cons.extend(slot_width_dimension(sk, doc, width, driven)?);
         extra = (sk.curves.get(axis).map(|c| c.id.clone()), sk.points.get(mid).map(|q| q.id.clone()));
-        Ok((ids_of(sk, &[l1, a1, l2, a0]), cons, held))
+        let mut drawn = ids_of(sk, &[l1, a1, l2, a0]);
+        drawn.extend(lead_ins.iter().cloned());
+        Ok((drawn, cons, held))
     })?;
     Ok(crate::schema::sketch_shapes::SlotResult {
         drawn: DrawResult { curves: out.0, constraints: out.1, sketch: info, created: None, param_warnings: Vec::new() },
         centre_line: extra.0,
         middle: extra.1,
+        lead_ins,
     })
 }
 
@@ -3858,7 +3884,9 @@ fn slot_overall(s: &mut Session, p: &Value) -> Result<Value> {
     if a.dist(b) <= w {
         return Err(bad(cmd, "the slot must be longer than it is wide"));
     }
-    slot(s, p, cmd, a + d * (w / 2.0), b - d * (w / 2.0), w, driven.as_deref(), SlotPlaced { ends: [ea, eb], ..SlotPlaced::default() })
+    // The arcs' radius is half the width, or what their lead-ins leave of it.
+    let r = w / 2.0 * sketch_slot_ends::asked(s, p, cmd)?.map_or(1.0, |shape| shape.radius());
+    slot(s, p, cmd, a + d * r, b - d * r, w, driven.as_deref(), SlotPlaced { ends: [ea, eb], ..SlotPlaced::default() })
 }
 
 fn draw_point(s: &mut Session, p: &Value) -> Result<Value> {
@@ -4093,7 +4121,7 @@ fn collapsed(before: &Sketch, after: &Sketch) -> bool {
     let size = |sk: &Sketch, i: usize| match sk.curves.get(i).map(|c| &c.kind) {
         Some(CurveKind::Line { .. }) => line_pts(sk, i).map(|(a, b)| a.dist(b)),
         Some(CurveKind::Arc { .. } | CurveKind::Circle { .. }) => sk.radius(i),
-        _ => None,
+        _ => sk.lead_in_round(i).map(|(_, r)| r),
     };
     (0..before.curves.len()).any(|i| match (size(before, i), size(after, i)) {
         (Some(b), Some(a)) => b > 1e-6 && a < b * 1e-3,
@@ -5221,6 +5249,8 @@ fn equal_kinds(sk: &Sketch, (a, b): (usize, usize), cmd: &str) -> Result<(usize,
         Some(CurveKind::Line { .. }) => Some(Size::Length),
         Some(CurveKind::Circle { .. } | CurveKind::Arc { .. }) => Some(Size::Radius),
         Some(CurveKind::Ellipse { .. }) => Some(Size::HalfAxes),
+        // A curvature-continuous round has a radius as an arc does.
+        Some(kind) if kind.lead_in().is_some() => Some(Size::Radius),
         _ => None,
     };
     match (size(a), size(b)) {
@@ -6154,7 +6184,7 @@ fn dimension_result(s: &mut Session, p: &Value) -> Result<DimensionResult> {
                 }
             }
             ((None, Some(c)), None) => {
-                let r = sk.radius(c).ok_or_else(|| bad(cmd, "cannot dimension that curve"))?;
+                let r = sk.round_radius(c).ok_or_else(|| bad(cmd, "cannot dimension that curve"))?;
                 let diameter = ty == "diameter" || (ty != "radius" && is_circle(c));
                 if diameter { (ConstraintKind::Diameter { c, value: 2.0 * r }, 2.0 * r) } else { (ConstraintKind::Radius { c, value: r }, r) }
             }
@@ -6884,36 +6914,33 @@ fn arc_len(sk: &Sketch, c: usize) -> Option<f64> {
 }
 
 /// Whether two arcs are the two caps of a straight slot: each shares its end points with the same
-/// two lines (the slot's sides), and those sides are tangent to both caps. The distance between
+/// two lines (the slot's sides), or lead-ins join it to them, and those sides are tangent to both
+/// caps. The distance between
 /// the caps is then their centre-to-centre distance, not the gap between their inner edges (#7464).
 fn slot_caps(sk: &Sketch, a: usize, b: usize) -> bool {
     if a == b {
         return false;
     }
-    let arc = |c: usize| match sk.curves.get(c).map(|x| &x.kind) {
-        Some(CurveKind::Arc { c, a, b }) => sk.point(*c).map(|centre| (centre, *a, *b)),
-        _ => None,
-    };
-    let (Some((ca, a0, a1)), Some((cb, b0, b1))) = (arc(a), arc(b)) else {
+    let (Some((ca, ends_a)), Some((cb, ends_b))) = (sketch_slot_ends::cap(sk, a), sketch_slot_ends::cap(sk, b)) else {
         return false;
     };
     // Count the sides that run between the two caps and are tangent to both. Tangency keeps two
     // arcs joined by two lines but bulging inward out of it: for those, centre distance plus both
     // radii is not the overall length.
     let mut sides = 0;
-    for c in &sk.curves {
-        let CurveKind::Line { a: la, b: lb } = &c.kind else {
+    for (i, c) in sk.curves.iter().enumerate() {
+        let CurveKind::Line { a: la, b: lb } = c.kind else {
             continue;
         };
-        let on = |p: &usize, (x, y): (usize, usize)| *p == x || *p == y;
-        let (pa, pb) = if on(la, (a0, a1)) && on(lb, (b0, b1)) {
-            (*la, *lb)
-        } else if on(lb, (a0, a1)) && on(la, (b0, b1)) {
-            (*lb, *la)
-        } else {
+        let on = |p: usize, ends: [(usize, Option<usize>); 2]| ends.into_iter().find(|(end, _)| *end == p);
+        let Some((at_a, at_b)) = on(la, ends_a).zip(on(lb, ends_b)).or_else(|| on(lb, ends_a).zip(on(la, ends_b))) else {
             continue;
         };
-        if tangent_at(sk, pa, pb, ca) && tangent_at(sk, pb, pa, cb) {
+        let meets = |(p, lead): (usize, Option<usize>), (q, _): (usize, Option<usize>), centre: Vec2| match lead {
+            Some(lead) => sketch_slot_ends::leads_from(sk, i, lead),
+            None => tangent_at(sk, p, q, centre),
+        };
+        if meets(at_a, at_b, ca) && meets(at_b, at_a, cb) {
             sides += 1;
         }
     }

@@ -35,6 +35,7 @@
    "params": {
     "radius": 2,
     "type": "curvature",
+    "profile": "equal_area",
     "edges": [
      [
       30,

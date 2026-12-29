@@ -44,6 +44,7 @@ pub(crate) use dense::name_row;
 #[cfg(test)]
 pub(crate) use dense::primitive_label;
 pub(crate) use dense::{AXIS_OFFSETS, axis_offsets};
+pub(crate) use dense::{FILLET_PROFILES, fillet_lead_in, fillet_profile_choice, lead_in_row, older_fillet_profile, unusual_lead_in};
 pub(crate) use targets::AutoTargets;
 #[path = "dialogs_transform_face.rs"]
 pub(crate) mod transform_face;
@@ -8979,7 +8980,9 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         Kind::InsertDrawing(p) => {
             p.dpi == p.measured_dpi && (built.unwrap_or_else(|| apply_commands(app, &d).is_ok()) && app.preview.error.is_none())
         }
-        Kind::SketchModify(crate::sketch_modify_ui::Mod::Corner { .. }) => {
+        Kind::SketchModify(
+            crate::sketch_modify_ui::Mod::Corner { .. } | crate::sketch_modify_ui::Mod::Rounds { .. } | crate::sketch_modify_ui::Mod::Slots { .. },
+        ) => {
             // Corner dialogs: preview errors are visual only; validation errors from
             // `apply_commands` go to `d.error`. OK stays enabled when the preview fails.
             !has_ok || (built.unwrap_or_else(|| apply_commands(app, &d).is_ok()))
@@ -16097,8 +16100,16 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                         d.extra.insert("type".into(), json!("full_round"));
                         dense::fillet_input(&mut d.inputs, &mut d.picked_edges, true);
                     }
-                    FilletStyle::Curvature => {
+                    FilletStyle::Curvature { profile, lead_in } => {
                         d.extra.insert("type".into(), json!("curvature"));
+                        // One with the section a new fillet has says nothing of it; an older one
+                        // keeps its own, and the dialog offers the change (`fillet_profile_row`).
+                        if *profile != solidcraft_engine::doc::CurvatureProfile::NEW {
+                            d.extra.insert("profile".into(), json!(profile.word()));
+                        }
+                        if let Some(lead_in) = lead_in {
+                            d.extra.insert("lead_in".into(), json!(lead_in.to_string()));
+                        }
                     }
                     FilletStyle::Chord => {
                         d.extra.insert("type".into(), json!("chord"));
@@ -16127,7 +16138,7 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                             | FilletStyle::AcrossChamfer
                             | FilletStyle::FullRound
                             | FilletStyle::Chord
-                            | FilletStyle::Curvature
+                            | FilletStyle::Curvature { .. }
                             | FilletStyle::TwoDistance { .. } => {}
                         }
                         // Swap Ends and the start are filled in below, once the faces are picked.

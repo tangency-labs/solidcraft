@@ -42,7 +42,8 @@
      ]
     ],
     "radius": 5,
-    "type": "g2"
+    "type": "g2",
+    "profile": "equal_area"
    }
   },
   {

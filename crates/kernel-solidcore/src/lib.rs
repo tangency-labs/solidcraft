@@ -315,6 +315,8 @@ pub use blend::fillet_g2_corners;
 pub use blend::fillet_g2_corners_removing;
 pub use blend::fillet_g2_with_g2_corners;
 pub use blend::fillet_g2_with_g2_corners_removing;
+pub use blend::fillet_lead_in;
+pub use blend::fillet_lead_in_with_g2_corners_removing;
 pub use blend::fillet_least_setback;
 pub use blend::fillet_max;
 pub use blend::fillet_max_each;

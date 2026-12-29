@@ -107,7 +107,10 @@ use crate::blend::fillet_geom::p1::{
 };
 use crate::blend::fillet_geom::p2::{set_back_frame, set_back_params};
 use crate::blend::fillet_geom::p4::set_edge_curve;
-use crate::blend::fillet_solver::p1::{FilletSolverType, FilletSurfaceGeneratorType};
+use crate::blend::fillet_section::tay::WedgeRule;
+use crate::blend::fillet_solver::p1::{
+    FilletSolverType, FilletSurfaceGenerator, FilletSurfaceGeneratorType,
+};
 use crate::blend::fillet_solver::p5::is_concave_edge;
 use crate::curve::curve::Curve;
 use crate::curve::line::Line;
@@ -1250,6 +1253,56 @@ fn set_backs(
     }))
 }
 
+/// How many times the rule's setback a corner between rounds with a lead-in goes back along its
+/// edges, where they have the room (not the fork's). The fill turns the three rounds into each
+/// other over the length the setback gives it: at the rule's 1.5 times the ball's radius the fill
+/// of a box's corner hollows beside its middle (a curvature of -0.06 / r, r the rounds' own
+/// radius) and is tightest at 0.81 r, where the rounds are at 0.85 r. Both fall away as it goes
+/// back: at 1.3 times the rule's, 1.95 times the ball's radius, the hollow is under 0.03 / r and
+/// the tightest over 0.83 r.
+const LEAD_IN_GROWTH: f64 = 1.3;
+
+/// Whether every round at the corner (`eus`, its ring) is the section with a lead-in
+/// ([`WedgeRule::SharedMiddle`]).
+fn lead_in_rounds(b: &Brep, eus: &[EdgeuseId], solvers: &dyn BallSolvers) -> Result<bool> {
+    for &eu in eus {
+        let id = solver_of_edgeuse_or_mate(b, eu, solvers)?
+            .ok_or_else(|| ring_without_solver(OP_TOPOLOGY, eu))?;
+        let lead_in = match &solvers.solver(id)?.fsg {
+            Some(FilletSurfaceGenerator::GnSection(g)) => {
+                matches!(
+                    WedgeRule::of(g.thumbweight),
+                    Some(WedgeRule::SharedMiddle { .. })
+                )
+            }
+            _ => false,
+        };
+        if !lead_in {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// The rule's `setbacks` taken [`LEAD_IN_GROWTH`] times as far back, or as much of that way as
+/// every edge has room for (`room` less a quarter of its radius, as the rule's are held,
+/// [`set_backs`]): all by one share of it, so that a corner alike along its edges stays so where
+/// one of them is shorter. A setback the room already holds to less than the rule's leaves no
+/// share, and all as they are.
+fn go_further_back(setbacks: &mut [f64], room: &[f64], radii: &[f64]) {
+    let mut share = 1.0;
+    for ((&s, &w), &r) in setbacks.iter().zip(room).zip(radii) {
+        let further = (LEAD_IN_GROWTH - 1.0) * s;
+        let left = smax(0.0, w - 0.25 * r - s);
+        if left < further {
+            share = smin(share, left / further);
+        }
+    }
+    for s in setbacks {
+        *s += share * (LEAD_IN_GROWTH - 1.0) * *s;
+    }
+}
+
 /// `SmBlendCorner::ClassifySetBack` (the fork's 61547af): whether the corner of a filleted
 /// vertex where every edge is blended (`solver_eus`, `all_eus`, three or more) is a Setback:
 /// every face there a plane, every edge a straight line (or, solidcore#2343 from the fork's
@@ -1559,6 +1612,16 @@ pub fn make_setback_topology(
             ))));
         }
     };
+    // rounds with a lead-in go back further than the rule's where their edges have the room
+    if asked.is_none()
+        && fits
+        && sb.fill_order == 2
+        && !curved
+        && lead_in_rounds(target, &all, solvers)?
+    {
+        let radii: Vec<f64> = planes.edges.iter().map(|e| e.radius).collect();
+        go_further_back(&mut sbs, &room, &radii);
+    }
     if asked_overlap.is_some() {
         for ((s, &r), &w) in sbs.iter_mut().zip(&rule).zip(&room) {
             *s = smin(r, 0.5 * w);
@@ -4453,6 +4516,26 @@ mod tests {
     use crate::blend::fillet_geom::p1::{FilletSolverId, FilletVertex};
     use crate::blend::fillet_solver::p1::FilletSolver;
     use crate::topology::Vertex;
+
+    /// The share every edge has room for, by hand: rule's 15 on balls of 10, further 4.5. Rooms of
+    /// 30 (27.5 less 15 is 12.5) take it whole; one of 19.75 leaves 2.25, half of it; one the
+    /// rule's setback already fills leaves none; and unlike setbacks grow by one factor.
+    #[test]
+    fn a_lead_in_s_setbacks_grow_by_one_share_of_their_rooms() {
+        let grown = |setbacks: [f64; 3], room: [f64; 3]| {
+            let mut s = setbacks;
+            go_further_back(&mut s, &room, &[10.0; 3]);
+            s
+        };
+        let near = |a: [f64; 3], b: [f64; 3]| a.iter().zip(&b).all(|(a, b)| (a - b).abs() < 1e-12);
+        assert!(near(grown([15.0; 3], [30.0; 3]), [19.5; 3]));
+        assert!(near(grown([15.0; 3], [30.0, 19.75, 90.0]), [17.25; 3]));
+        assert!(near(grown([15.0; 3], [30.0, 17.5, 90.0]), [15.0; 3]));
+        assert!(near(
+            grown([15.0, 20.0, 15.0], [90.0; 3]),
+            [19.5, 26.0, 19.5]
+        ));
+    }
 
     struct UnplacedSetback;
 

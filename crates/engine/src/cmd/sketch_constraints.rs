@@ -334,6 +334,7 @@ fn run_auto(sk: &mut Sketch, doc: &mut solidcraft_doc::Document, p: &Value, datu
             let k = match sk.curves.get(i).map(|c| c.kind.clone()) {
                 Some(CurveKind::Circle { r, .. }) => Diameter { c: i, value: 2.0 * r },
                 Some(CurveKind::Arc { .. }) => Radius { c: i, value: sk.radius(i).unwrap_or(1.0) },
+                Some(kind) if kind.lead_in().is_some() => Radius { c: i, value: sk.round_radius(i).unwrap_or(1.0) },
                 Some(CurveKind::Line { a, b }) => Length { l: i, value: sk.point(a).zip(sk.point(b)).map(|(x, y)| x.dist(y)).unwrap_or(1.0) },
                 _ => continue,
             };
@@ -762,6 +763,12 @@ fn glyphs(s: &mut Session, p: &Value) -> Result<Value> {
     let st = s.model.state();
     let ss = st.sketch(id).ok_or_else(|| EngineError::Other("that sketch is not evaluated".into()))?;
     let failing = &ss.report.failing;
+    // What holds a curvature-continuous round on its lines shows where they run into it.
+    let round_starts = ss.sketch.lead_in_starts();
+    let at = |k: &ConstraintKind| match *k {
+        ConstraintKind::PointOnCurve { p, c } => round_starts.get(&(p, c)).copied().or_else(|| anchor(&ss.sketch, k)),
+        _ => anchor(&ss.sketch, k),
+    };
     let glyphs: Vec<Glyph> = ss
         .sketch
         .constraints
@@ -773,7 +780,7 @@ fn glyphs(s: &mut Session, p: &Value) -> Result<Value> {
             driven: c.driven,
             value: c.kind.value(),
             param: c.param.clone().or_else(|| c.driven_param.clone()),
-            at: anchor(&ss.sketch, &c.kind).map(|a| [a.x, a.y]),
+            at: at(&c.kind).map(|a| [a.x, a.y]),
             failing: failing.contains(&c.id),
             // Implied by the others (it removes no freedom) but holding: shown dimmed.
             redundant: ss.report.redundant.contains(&c.id),

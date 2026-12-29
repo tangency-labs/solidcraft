@@ -85,6 +85,8 @@ use crate::nurbs::b_spline_surface::{
 };
 use crate::nurbs::b_spline_surface_n_lib::p2::EvaluateFlags;
 use crate::nurbs::knots::Side;
+use crate::nurbs::math::gamma;
+use crate::surface::implicit::plane_of_net;
 use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::database_io::{DatabaseReader, FileType, InputStream};
 use chamfer::{ChamferDefinition, ChamferSize, StationSize};
@@ -751,6 +753,47 @@ fn shared_profile_of(
     SharedProfile::of(k, supports, sides, &feet, bound)
 }
 
+/// Whether `curve` runs along one line at an even pace: a polynomial B-spline is the linear
+/// function that its control points take at their Greville abscissae (linear precision), so each
+/// is where that function puts it, to a few roundings of the points' size.
+fn evenly_along_a_line(curve: &BSplineCurve) -> Result<bool> {
+    let nurb = curve.nurb_ref()?;
+    let degree = nurb.degree();
+    let (points, weights) = curve.control_polygon()?;
+    // (no weights for a polynomial curve)
+    let polynomial = weights
+        .iter()
+        .zip(weights.iter().skip(1))
+        .all(|(a, b)| a == b);
+    if !polynomial || degree == 0 {
+        return Ok(false);
+    }
+    let at: Vec<f64> = nurb
+        .knots()
+        .get(1..)
+        .unwrap_or(&[])
+        .windows(degree)
+        .take(points.len())
+        .map(|w| w.iter().sum::<f64>() / degree as f64)
+        .collect();
+    let (Some(&first), Some(&last), Some(&t0), Some(&t1)) =
+        (points.first(), points.last(), at.first(), at.last())
+    else {
+        return Ok(false);
+    };
+    let span = t1 - t0;
+    let runs = at.len() == points.len() && span > 0.0 && (last - first).length() > 0.0;
+    if !runs {
+        return Ok(false);
+    }
+    let size = points.iter().fold(0.0_f64, |m, p| m.max(p.max_dimension()));
+    let slack = gamma(64) * size;
+    Ok(points.iter().zip(&at).all(|(&p, &t)| {
+        let on = first + (last - first) * ((t - t0) / span);
+        (p - on).length() <= slack
+    }))
+}
+
 fn new_identity() -> Arc<DefinitionIdentity> {
     Arc::new(DefinitionIdentity::default())
 }
@@ -814,7 +857,7 @@ impl ProceduralBlend {
         if order >= 2 && (input.law.is_some() || !thumbweight_is_valid(order, input.thumbweight)) {
             return Err(SolidError::invalid_input(
                 OP_CREATE,
-                "a G^n section needs a ball of one radius and a thumbweight below 1 or the equal area rule",
+                "a G^n section needs a ball of one radius and a thumbweight below 1 or the name of a rule for it",
             ));
         }
         for side in input.sides {
@@ -1351,6 +1394,36 @@ impl ProceduralBlend {
                 Box::new(b.clone_exact_bounded()),
             ]),
         }
+    }
+
+    /// Whether the net is the definition itself, not its approximation (not the fork's): a
+    /// round of one radius along a straight edge between two planes. Every section there is the
+    /// same one moved along the edge, a rational Bezier curve
+    /// ([`crate::blend::fillet_section::form::gn_form_t`]), so the net, that curve's control
+    /// points carried along a line at the leader's own even pace, is the swept section exactly,
+    /// up to the rounding of its stored points. Read from the definition's parts: no law and no
+    /// chamfer, both supports' nets on planes ([`plane_of_net`]) and the leader's control points
+    /// at their Greville abscissae along one line, each to rounding.
+    ///
+    /// # Errors
+    ///
+    /// Those of reading the supports' nets and the leader's control points.
+    pub fn net_is_the_definition(&self, k: &Kernel) -> Result<bool> {
+        if self.def.law.is_some() || self.def.chamfer.is_some() || self.def.order == 0 {
+            return Ok(false);
+        }
+        for support in self.supports() {
+            if matches!(support.kind(), SurfaceKind::ProceduralBlend(_)) {
+                return Ok(false);
+            }
+            let Some(form) = crate::blend::fillet_section::station::as_b_spline(k, support)? else {
+                return Ok(false);
+            };
+            if plane_of_net(&form)?.is_none() {
+                return Ok(false);
+            }
+        }
+        evenly_along_a_line(&self.def.leader)
     }
 
     /// The supports (for walks over the owned geometry).
@@ -2669,7 +2742,7 @@ fn down(x: f64) -> f64 {
 
 /// At least the exact `γ_n`: `n u` and `1 - n u` are exact, the quotient is rounded once.
 fn gamma_up(n: usize) -> f64 {
-    up(crate::nurbs::math::gamma(n))
+    up(gamma(n))
 }
 
 /// At least `|v|`, from `l = L(v)`: `(1 + γ_5) l`.
@@ -3482,7 +3555,7 @@ mod tests {
         let (normals, e) = rounded_normals(chord, [Vec3::new(0.0, 3.0, 0.0); 2]);
         assert_eq!(normals, [Vec3::new(0.0, 0.0, 6.0); 2]);
         // 1.5 γ_4 L(C) L(V), rounded outward
-        let want = 1.5 * crate::nurbs::math::gamma(4) * 6.0;
+        let want = 1.5 * gamma(4) * 6.0;
         assert!(e >= want && e < want * (1.0 + 1e-14), "{e} {want}");
         // a step shorter than TINY gives no radius
         let (_, e) = rounded_normals(chord, [Vec3::new(0.0, 1e-61, 0.0); 2]);

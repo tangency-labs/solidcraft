@@ -13,7 +13,20 @@ use crate::viewport::{Hit, Proj, pick_for_tool as pick, sketch_point_at};
 
 /// Every command added after the viewport inventory needs a checked form
 /// definition for its modes or a reason why it never starts a tool.
-pub const REGISTRATIONS: &[solidcraft_ui_intent::form::registration::Definition] = &[];
+pub const REGISTRATIONS: &[solidcraft_ui_intent::form::registration::Definition] = &[
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "sketch.fillet.edit",
+            reason: "takes rounds already in the sketch: Edit Fillet in their context menu opens its window",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "sketch.slot.edit",
+            reason: "takes slots already in the sketch: Edit Slot in their context menu opens its window",
+        })
+    },
+];
 
 const DRAW_SCOPES: &[Scope] = &[Scope::SketchDraw, Scope::SketchDrag];
 
@@ -1051,6 +1064,7 @@ pub(crate) fn draw(app: &mut SolveApp, t: &Tool, mut params: Value) -> Result<Va
     if matches!(t.cmd, "sketch.spline.control_point" | "sketch.spline.control_point_5") {
         params["control_polygon"] = json!(true);
     }
+    crate::sketch_slot::ask(app, t.cmd, &mut params);
     let dimensions = crate::sketch_dims::dimensions(t);
     let as_drawn = app.preferences.sketch_auto_dimensions && solidcraft_engine::dimension_roles(t.cmd).is_some();
     let locate = as_drawn && app.preferences.sketch_auto_locate;
@@ -2435,13 +2449,11 @@ pub fn preview(app: &SolveApp, t: &Tool, painter: &egui::Painter, proj: &Proj) {
         }
     }
 
-    if let Some(curve) = preview_curve(
-        t,
-        h,
-        crate::sketch_dims::locked_value(app, t, "Sweep"),
-        crate::sketch_dims::locked_value(app, t, "Rho"),
-        crate::sketch_dims::locked_value(app, t, "Width"),
-    ) {
+    let curve = crate::sketch_slot::preview(app, t, h).unwrap_or_else(|| {
+        let locked = |label: &str| crate::sketch_dims::locked_value(app, t, label);
+        preview_curve(t, h, locked("Sweep"), locked("Rho"), locked("Width"))
+    });
+    if let Some(curve) = curve {
         paint_preview_curve(curve, &ss.plane, painter, proj, stroke, crate::sketch_palette::mode(app));
         return;
     }

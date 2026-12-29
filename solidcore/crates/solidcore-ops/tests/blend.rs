@@ -4271,6 +4271,173 @@ fn curvature_rounds_of_an_arc_and_a_line_mitre_section_by_section() {
     }
 }
 
+/// Two short lead-ins, three tenths and half as long as the usual one: each reach, with the area its
+/// section leaves out of a square corner, that area's first moment from the corner's side and the
+/// section's length, over powers of the radius of the round it touches. Integrated apart from the
+/// kernel by the section's formula, on 192 and on 480 points that agree to 13 digits.
+const SHORT_LEAD_INS: [[f64; 4]; 2] = [
+    [
+        1.273,
+        0.220_487_441_498,
+        0.050_353_740_451,
+        2.111_607_513_16,
+    ],
+    [
+        1.455,
+        0.223_674_334_317,
+        0.051_727_398_688,
+        2.473_240_319_89,
+    ],
+];
+
+/// A lead-in of a reach the kernel has no section for is refused as an argument, before anything is
+/// built: one that starts no further out than its round, none at all, and one past the most.
+#[test]
+fn a_lead_in_without_a_section_is_refused() {
+    let b = make_box([0.0; 3], [40.0, 30.0, 20.0]).unwrap();
+    let edges = [edge_at(&b, [20.0, 0.0, 20.0])];
+    for reach in [1.0, 0.5, 0.0, -2.0, 16.5, f64::INFINITY, f64::NAN] {
+        let refused = blend(
+            &b,
+            Blend::LeadIn(reach),
+            &edges,
+            &[3.0],
+            &[],
+            Corners::Filled,
+        );
+        assert!(
+            matches!(refused, Err(Error::Argument)),
+            "{reach}: {refused:?}"
+        );
+    }
+}
+
+/// A curvature-continuous round with a lead-in ([`Blend::LeadIn`]) between planes: on a square edge,
+/// where three square edges meet, and on edges of 60 and 120 degrees, with lead-ins of the usual
+/// reach, of short ones and of a long one. Each is one valid solid with material taken off. On the
+/// straight edge of a square block the area taken off per length is `0.233181799949913 r^2` for the
+/// usual one, r the radius of the round it shares its middle with (worked out apart from the kernel,
+/// as `fork_ea59e9c_section_orders.rs` says), and for the others [`SHORT_LEAD_INS`]'.
+#[test]
+fn a_lead_in_round_builds_where_a_round_does() {
+    use solidcore_ops::LEAD_IN;
+    all_fixes();
+    let block = |points: &[[f64; 2]], high: f64| {
+        let n = points.len();
+        let lines: Vec<Curve> = (0..n)
+            .map(|i| Curve::Line {
+                start: [points[i][0], points[i][1], 0.0],
+                end: [points[(i + 1) % n][0], points[(i + 1) % n][1], 0.0],
+            })
+            .collect();
+        extrude(
+            &lines,
+            [0.0, 0.0, 1.0],
+            high,
+            0.0,
+            DraftCorner::default(),
+            true,
+        )
+        .unwrap()
+    };
+    let change = |what: &str, b: &Body, at: &[[f64; 3]], r: f64, reach: f64| {
+        let before = volume(b);
+        let edges: Vec<usize> = at.iter().map(|p| edge_at(b, *p)).collect();
+        blend(
+            b,
+            Blend::LeadIn(reach),
+            &edges,
+            &[reach * r],
+            &[],
+            Corners::Filled,
+        )
+        .unwrap_or_else(|e| panic!("{what} r {r} reach {reach}: {e:?}"));
+        assert!(
+            b.check(CheckLevel::All).unwrap().is_valid(),
+            "{what} r {r} reach {reach}"
+        );
+        assert_eq!(b.solid_count().unwrap(), 1, "{what} r {r} reach {reach}");
+        volume(b) - before
+    };
+    let [short, half] = SHORT_LEAD_INS;
+    for (r, reach, area) in [
+        (0.5, LEAD_IN, Some(0.233_181_799_949_913)),
+        (3.0, LEAD_IN, Some(0.233_181_799_949_913)),
+        (3.0, short[0], Some(short[1])),
+        (3.0, half[0], Some(half[1])),
+        (3.0, 1.182, None),
+        (2.0, 3.73, None),
+    ] {
+        let b = block(&[[0.0, 0.0], [40.0, 0.0], [40.0, 30.0], [0.0, 30.0]], 20.0);
+        let cut = change("square", &b, &[[20.0, 0.0, 20.0]], r, reach);
+        assert!(cut < 0.0);
+        if let Some(area) = area {
+            let want = -area * r * r * 40.0;
+            assert!(
+                (cut - want).abs() < 1e-6 * want.abs(),
+                "square r {r} reach {reach}: {cut} for {want}"
+            );
+        }
+        let b = block(&[[0.0, 0.0], [40.0, 0.0], [40.0, 30.0], [0.0, 30.0]], 20.0);
+        let corner = [[20.0, 0.0, 20.0], [0.0, 15.0, 20.0], [0.0, 0.0, 10.0]];
+        assert!(change("corner", &b, &corner, r, reach) < 0.0);
+        // a rhombus: 60 degrees at the origin, 120 at (40, 0)
+        let h = 20.0 * 3f64.sqrt();
+        for (what, at) in [("60", [0.0, 0.0, 10.0]), ("120", [40.0, 0.0, 10.0])] {
+            let b = block(&[[0.0, 0.0], [40.0, 0.0], [60.0, h], [20.0, h]], 20.0);
+            assert!(change(what, &b, &[at], r, reach) < 0.0);
+        }
+    }
+}
+
+/// [`Blend::LeadIn`] round a circle: the rim of a boss of radius 10 (material taken off) and its foot
+/// on a plate (material put on). Every section is the square corner's, turned about the axis, so
+/// by Pappus the volume is `2 pi (10 A r^2 -+ M r^3)` with A the section's area
+/// 0.233181799949913 and M its first moment from the corner's side 0.0559410639344116 (both over
+/// powers of r, the radius of the round it shares its middle with, integrated apart from the kernel): the rim's section lies
+/// inside the wall, `10 - y` from the axis, and the foot's outside it, `10 + y`.
+#[test]
+fn a_lead_in_round_turns_round_a_boss() {
+    use solidcore_ops::LEAD_IN;
+    all_fixes();
+    let usual = [LEAD_IN, 0.233_181_799_949_913, 0.055_941_063_934_411_6, 0.0];
+    let [short, half] = SHORT_LEAD_INS;
+    let r = 1.5_f64;
+    for ((what, at, side), [reach, area, moment, _]) in [
+        ("rim", [6.0, 8.0, 12.0], -1.0),
+        ("foot", [6.0, 8.0, 0.0], 1.0),
+    ]
+    .into_iter()
+    .flat_map(|case| [usual, short, half].map(|section| (case, section)))
+    {
+        let plate = make_box([-30.0, -30.0, -8.0], [60.0, 60.0, 8.0]).unwrap();
+        let boss = make_cylinder([0.0, 0.0, -4.0], 10.0, 16.0).unwrap();
+        let b =
+            solidcore_ops::boolean::boolean(plate, boss, solidcore_ops::boolean::BooleanOp::Union)
+                .unwrap()
+                .unwrap();
+        let before = volume(&b);
+        let edges = [edge_at(&b, at)];
+        blend(
+            &b,
+            Blend::LeadIn(reach),
+            &edges,
+            &[reach * r],
+            &[],
+            Corners::Filled,
+        )
+        .unwrap_or_else(|e| panic!("{what} reach {reach}: {e:?}"));
+        assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{what}");
+        assert_eq!(b.solid_count().unwrap(), 1, "{what}");
+        let want = side * 2.0 * PI * (10.0 * area * r * r + side * moment * r * r * r);
+        let got = volume(&b) - before;
+        assert!(
+            (got - want).abs() < 1e-5 * want.abs(),
+            "{what} reach {reach}: {got} for {want}"
+        );
+    }
+}
+
 /// #36224: a block 40 wide whose front turns by `turn` degrees at x = 0, its walls drafted 5
 /// degrees either way, the two edges of its foot along the front rounded 2 in one call. Both
 /// walls lean on the foot's face by one angle, so the two rounds have one section profile and
@@ -37350,7 +37517,7 @@ fn issue_31695_boss_foot_runs_out_over_round_disc_rim() {
                 }
                 sum * dt / 3.0
             }
-            Blend::Curvature | Blend::Chord => unreachable!(),
+            Blend::Curvature | Blend::LeadIn(_) | Blend::Chord => unreachable!(),
         }
     };
 
@@ -37616,7 +37783,7 @@ fn issue_31695_boss_foot_runs_out_over_round_disc_rim() {
                     }
                     sum * dth / 3.0
                 }
-                Blend::Curvature | Blend::Chord => unreachable!(),
+                Blend::Curvature | Blend::LeadIn(_) | Blend::Chord => unreachable!(),
             }
         };
         for (kind, sizes) in [
@@ -47893,4 +48060,166 @@ fn a_shell_whose_end_wall_holds_the_last_piece_of_a_round_builds() {
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// A curvature-continuous round along a rim that runs on over a curvature-continuous round: a
+/// 72 x 72 x 16 block, its upright edge at the origin rounded 14, then the top edges beside it and
+/// the round's own top edge between them as one chain, rounded 1. The round's wall is a blend by
+/// its definition, and the rim was refused at every size ("Fillet Surface Computation Failure"),
+/// as the certificate of a section of order 2 encloses no definition under it; that wall is its
+/// net exactly, and is taken as that. The rim's section is the square corner's all along,
+/// square to a plane curve, so by Pappus it takes `A L - M pi / 2` off: A the section's area, M
+/// its first moment from the corner's side, L the chain's length `2 (72 - 14 c) + 14 l`, with c
+/// where the round starts over its radius, l the length of the round's section over it, and
+/// `pi / 2` the angle the chain turns through. A, M and l integrated apart from the kernel, by the
+/// section's formula.
+fn rim_over_a_curvature_round(kind: Blend, ball: f64, [area, moment, length]: [f64; 3]) {
+    all_fixes();
+    let b = make_box([0.0; 3], [72.0, 72.0, 16.0]).unwrap();
+    let upright = [edge_at(&b, [0.0, 0.0, 8.0])];
+    blend(&b, kind, &upright, &[14.0 * ball], &[], Corners::Filled).unwrap();
+    let before = volume(&b);
+    // the round's top edge: the one nearest the block's corner
+    let over = solidcore_ops::pick::edges(&b, &[[4.3, 4.3, 16.0]], 1.0)
+        .unwrap()
+        .unwrap();
+    let rim = [
+        edge_at(&b, [50.0, 0.0, 16.0]),
+        over[0],
+        edge_at(&b, [0.0, 50.0, 16.0]),
+    ];
+    blend(&b, kind, &rim, &[ball], &[], Corners::Filled)
+        .unwrap_or_else(|e| panic!("{kind:?}: {e:?}"));
+    assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{kind:?}");
+    assert_eq!(b.solid_count().unwrap(), 1, "{kind:?}");
+    let chain = 2.0 * (72.0 - 14.0 * ball) + 14.0 * length;
+    let want = area * chain - moment * 0.5 * PI;
+    let got = before - volume(&b);
+    assert!(
+        (got - want).abs() < 1e-5 * want,
+        "{kind:?}: {got} for {want}"
+    );
+}
+
+/// [`rim_over_a_curvature_round`] with a lead-in.
+#[test]
+fn a_lead_in_rim_runs_on_over_a_lead_in_round() {
+    let section = [
+        0.233_181_799_949_913,
+        0.055_941_063_934_411_6,
+        3.376_826_377_696_1,
+    ];
+    let usual = solidcore_ops::LEAD_IN;
+    rim_over_a_curvature_round(Blend::LeadIn(usual), usual, section);
+    let [_, [reach, area, moment, length]] = SHORT_LEAD_INS;
+    rim_over_a_curvature_round(Blend::LeadIn(reach), reach, [area, moment, length]);
+}
+
+/// [`rim_over_a_curvature_round`] with the equal-area section.
+#[test]
+fn a_curvature_rim_runs_on_over_a_curvature_round() {
+    let section = [1.0 - 0.25 * PI, 0.047_455_967_065_498, 1.572_468_945_102_2];
+    rim_over_a_curvature_round(Blend::Curvature, 1.0, section);
+}
+
+/// The three edges at the origin of a box of `size`, rounded 10 with a lead-in, the corner set
+/// back `asked` along them (`None`: as the kernel chooses).
+fn lead_in_corner(size: [f64; 3], asked: Option<f64>) -> Body {
+    lead_in_corner_of(size, asked, solidcore_ops::LEAD_IN)
+}
+
+/// [`lead_in_corner`] with a lead-in of `reach`.
+fn lead_in_corner_of(size: [f64; 3], asked: Option<f64>, reach: f64) -> Body {
+    all_fixes();
+    let b = make_box([0.0; 3], size).unwrap();
+    let [x, y, z] = size.map(|s| 0.5 * s);
+    let edges = [[x, 0.0, 0.0], [0.0, y, 0.0], [0.0, 0.0, z]].map(|p| edge_at(&b, p));
+    let vertex = vertex_at(&b, [0.0; 3]);
+    let back: Vec<SetBack> = asked
+        .map(|distance| SetBack { vertex, distance })
+        .into_iter()
+        .collect();
+    let kind = Blend::LeadIn(reach);
+    blend(&b, kind, &edges, &[10.0 * reach], &back, Corners::Filled).unwrap();
+    assert!(
+        b.check(CheckLevel::All).unwrap().is_valid(),
+        "{size:?} {asked:?} {reach}"
+    );
+    b
+}
+
+/// The least and the greatest normal curvature of `b`'s faces, seen from outside a convex corner
+/// (a ball's are positive), sampled 41 x 41 over each face's net.
+fn curvatures(b: &Body) -> [f64; 2] {
+    use solidcore::nurbs::b_spline_surface_n_lib::p2::EvaluateFlags;
+    let (k, brep) = kernel_copy(b);
+    let (mut least, mut most) = (f64::MAX, f64::MIN);
+    for &f in brep.face_list() {
+        let s = solidcore::topology::face::p2::surface(&brep, f)
+            .unwrap()
+            .unwrap();
+        let (lo, hi) = (
+            s.natural_uv_domain_if_built().min(),
+            s.natural_uv_domain_if_built().max(),
+        );
+        for i in 0..=40 {
+            for j in 0..=40 {
+                let mut uv = lo;
+                uv.x += (hi.x - lo.x) * f64::from(i) / 40.0;
+                uv.y += (hi.y - lo.y) * f64::from(j) / 40.0;
+                let d = s.evaluate(&k, uv, 2, 2, EvaluateFlags::default()).unwrap();
+                let n = d[1][0].cross(d[0][1]);
+                let area = n.length();
+                if area < 1e-9 {
+                    continue;
+                }
+                // the forms' mean and Gauss curvatures, and the principal ones from them
+                let [e, g, h] = [(1, 0, 1, 0), (1, 0, 0, 1), (0, 1, 0, 1)]
+                    .map(|(a, b, c, e)| d[a][b].dot(d[c][e]));
+                let [l, m, q] = [(2, 0), (1, 1), (0, 2)].map(|(a, b)| d[a][b].dot(n) / area);
+                let det = e * h - g * g;
+                let mean = (e * q - 2.0 * g * m + h * l) / (2.0 * det);
+                let gauss = (l * q - m * m) / det;
+                let apart = (mean * mean - gauss).max(0.0).sqrt();
+                let mean = mean.abs();
+                least = least.min(mean - apart);
+                most = most.max(mean + apart);
+            }
+        }
+    }
+    [least, most]
+}
+
+/// A corner between rounds with a lead-in goes back 1.95 times the ball's radius (37.245 for a
+/// round of 10, its ball 19.1) where its edges have the room: 45 less a quarter of the ball's
+/// radius is 40.225. Asked for by its number it is the same body, and it has no more than a trace
+/// of a hollow beside the corner's middle: under 0.03 / r, half what the rule's 1.5 leaves, and
+/// nowhere tighter than 0.83 r, the rounds' own 0.849 less a fiftieth.
+#[test]
+fn a_lead_in_corner_goes_back_further_where_it_has_room() {
+    let chosen = lead_in_corner([45.0; 3], None);
+    let asked = lead_in_corner([45.0; 3], Some(1.95 * 19.1));
+    let (got, want) = (volume(&chosen), volume(&asked));
+    assert!((got - want).abs() < 1e-9 * want, "{got} for {want}");
+    let [least, most] = curvatures(&chosen);
+    assert!(
+        least > -0.03 / 10.0 && most < 1.0 / 8.3,
+        "{least} to {most}"
+    );
+}
+
+/// Where an edge is short the corner goes back what that edge has room for, along every edge: 36
+/// less a quarter of the ball's radius is 31.225, between the rule's 28.65 and the 37.245 of
+/// [`a_lead_in_corner_goes_back_further_where_it_has_room`].
+#[test]
+fn a_lead_in_corner_goes_back_as_far_as_its_shortest_edge_lets_it() {
+    let chosen = volume(&lead_in_corner([60.0, 60.0, 36.0], None));
+    let asked = volume(&lead_in_corner(
+        [60.0, 60.0, 36.0],
+        Some(36.0 - 0.25 * 19.1),
+    ));
+    assert!(
+        (chosen - asked).abs() < 1e-9 * asked,
+        "{chosen} for {asked}"
+    );
 }

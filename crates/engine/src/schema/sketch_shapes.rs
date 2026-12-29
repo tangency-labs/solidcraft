@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 
 use super::check::whole;
 use super::sketch_ends::SketchTarget;
-use super::types::{Direction2, LengthExpr, Point2, Point3, present};
+use super::types::{Direction2, LengthExpr, NumberExpr, Point2, Point3, present};
 use crate::params;
 
 /// What the coordinates of a point typed as text must be.
@@ -584,6 +584,52 @@ pub struct ArcCenterPointParams {
 // as a circle's radius is (#15857). Whether it is positive is the handler's to check.
 circle_size!(SlotWidth, "width", "A slot's `width`: a number or an expression.");
 
+circle_size!(SlotLeadIn, "lead_in", "A slot's `lead_in`: a number or an expression.");
+
+/// How a straight slot's round ends meet its sides (any case, blank is `g1`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SlotContinuity {
+    /// `g1`, `tangent`.
+    #[default]
+    Tangent,
+    /// `g2`, `curvature`.
+    Curvature,
+}
+
+impl SlotContinuity {
+    fn of(v: &Value) -> Result<Self, String> {
+        match v.as_str().map(|word| word.trim().to_ascii_lowercase()).as_deref() {
+            Some("" | "g1" | "tangent") => Ok(Self::Tangent),
+            Some("g2" | "curvature") => Ok(Self::Curvature),
+            _ => Err("`continuity` must be g1 (tangent) or g2 (curvature)".into()),
+        }
+    }
+
+    /// `p`'s `continuity`, tangent when it is left out.
+    pub fn read(p: &Value) -> Result<Self, String> {
+        p.get("continuity").filter(|v| !v.is_null()).map_or(Ok(Self::Tangent), Self::of)
+    }
+}
+
+impl<'de> Deserialize<'de> for SlotContinuity {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        Self::of(&Value::deserialize(d)?).map_err(|why| D::Error::custom(whole(why)))
+    }
+}
+
+impl JsonSchema for SlotContinuity {
+    fn schema_name() -> Cow<'static, str> {
+        "SlotContinuity".into()
+    }
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        json_schema!({
+            "description": "How a slot's round ends meet its sides: g1 (tangent) or g2 (curvature). Either case.",
+            "type": "string",
+            "enum": ["g1", "g2", "tangent", "curvature", "G1", "G2"]
+        })
+    }
+}
+
 /// Marks `p0`, `p1` and `width` required in a slot's schema. The types hold them as optional
 /// (`#[schemars(required)]` doesn't do this for a key with `serde(default)`), so that a call
 /// that leaves one out reaches the handler, which refuses it with its own message.
@@ -613,6 +659,20 @@ pub struct SlotCenterToCenterParams {
     #[serde(default, deserialize_with = "present")]
     #[schemars(with = "SlotWidth")]
     pub width: Option<SlotWidth>,
+    /// How the round ends meet the sides. `g1` (the default, also `tangent`): arcs tangent to them.
+    /// `g2` (also `curvature`): curvature-continuous. Each arc has a lead-in on both sides of it, the
+    /// one a curvature-continuous fillet has, whose curvature climbs from none at the side to the
+    /// arc's. `p0` and `p1` are still the arcs' centres. The arcs are then a little smaller than the slot is wide (0.95 of
+    /// it at the usual lead-in).
+    #[serde(default)]
+    pub continuity: Option<SlotContinuity>,
+    /// With `continuity: g2`: how long the lead-ins are, over the usual ones' length. Default 1. Less
+    /// leaves more of a short slot's sides: they start 1.14 half widths behind the arc's centre at 1,
+    /// 0.53 at 0.5 and 0.21 at 0.2. From 0.2 to 3: a number or a unitless expression, of which the
+    /// sketch keeps the number it is now.
+    #[serde(default, deserialize_with = "present")]
+    #[schemars(with = "NumberExpr")]
+    pub lead_in: Option<SlotLeadIn>,
     /// Make a new point that lands exactly on an existing point (the origin too) coincident with
     /// it. Default: true.
     #[serde(default)]
@@ -643,6 +703,20 @@ pub struct SlotOverallParams {
     #[serde(default, deserialize_with = "present")]
     #[schemars(with = "SlotWidth")]
     pub width: Option<SlotWidth>,
+    /// How the round ends meet the sides. `g1` (the default, also `tangent`): arcs tangent to them.
+    /// `g2` (also `curvature`): curvature-continuous. Each arc has a lead-in on both sides of it, the
+    /// one a curvature-continuous fillet has, whose curvature climbs from none at the side to the
+    /// arc's. `p0` and `p1` are still the ends of the whole slot. The arcs are then a little smaller than the slot is wide (0.95 of
+    /// it at the usual lead-in).
+    #[serde(default)]
+    pub continuity: Option<SlotContinuity>,
+    /// With `continuity: g2`: how long the lead-ins are, over the usual ones' length. Default 1. Less
+    /// leaves more of a short slot's sides: they start 1.14 half widths behind the arc's centre at 1,
+    /// 0.53 at 0.5 and 0.21 at 0.2. From 0.2 to 3: a number or a unitless expression, of which the
+    /// sketch keeps the number it is now.
+    #[serde(default, deserialize_with = "present")]
+    #[schemars(with = "NumberExpr")]
+    pub lead_in: Option<SlotLeadIn>,
     /// Make a new point that lands exactly on an existing point (the origin too) coincident with
     /// it. Default: true.
     #[serde(default)]
@@ -706,6 +780,10 @@ pub struct SlotResult {
     pub drawn: DrawResult,
     pub centre_line: Option<String>,
     pub middle: Option<String>,
+    /// With `continuity: g2`: the lead-ins beside its arcs, which `curves` has too, last: the two of
+    /// the arc at the `p1` end first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lead_ins: Vec<String>,
 }
 
 /// What `sketch.point` returns.

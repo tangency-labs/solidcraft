@@ -21629,6 +21629,21 @@ fn blend_body(
     Ok((Traced::step(nb.with_preserved_planar_sources(&mb.body)?, &[&from]), used, tapered))
 }
 
+/// How many times as far out as the circular round it touches a curvature-continuous round starts
+/// whose lead-in is `length` times as long as the usual one; the usual one's when not given.
+///
+/// # Errors
+/// An expression that has no value, and a length outside [`cad_geom::lead_in::LENGTHS`].
+pub(crate) fn lead_in_reach(vals: &BTreeMap<String, Value>, length: Option<&crate::Expr>) -> Result<f64> {
+    let Some(length) = length else { return Ok(cad_geom::lead_in::LEAD_IN) };
+    let length = val(vals, length, Kind::Unitless)?;
+    let [least, most] = cad_geom::lead_in::LENGTHS;
+    if !(least..=most).contains(&length) {
+        return Err(DocError::Invalid(format!("the lead-in must be between {least} and {most} times the usual one: it is {}", length)));
+    }
+    Ok(cad_geom::lead_in::reach_of(length))
+}
+
 /// The blended body of [`blend_body`], with the stage its last blend started from (the input,
 /// or the body after the edges before the last for a blend made one edge at a time), the radii a
 /// fitted fillet used and the edges it tapered. Every type, fit, corner and setback of `f` is
@@ -21672,12 +21687,18 @@ fn blend_raw(
         }
         // A curvature-continuous fillet's corners are G2, whatever `corner` says: the kernel's
         // G2 corners refuse a corner rather than leave one only tangent to its rounds.
-        FeatureKind::Fillet { style: crate::FilletStyle::Curvature, setbacks, .. } => {
+        FeatureKind::Fillet { style: crate::FilletStyle::Curvature { profile, lead_in }, setbacks, .. } => {
             let mut corners = Vec::with_capacity(setbacks.len());
             for c in setbacks {
                 corners.push((c.vertex.0, val(vals, &c.distance, Kind::Length)?));
             }
-            let (b, removed) = kernel::fillet_g2_with_g2_corners_removing(&mb.body, edges, r, &corners)?;
+            let (b, removed) = match profile {
+                crate::CurvatureProfile::LeadIn => {
+                    let reach = lead_in_reach(vals, lead_in.as_ref())?;
+                    kernel::fillet_lead_in_with_g2_corners_removing(&mb.body, edges, r, reach, &corners)?
+                }
+                crate::CurvatureProfile::EqualArea => kernel::fillet_g2_with_g2_corners_removing(&mb.body, edges, r, &corners)?,
+            };
             gone = removed;
             (b, input)
         }

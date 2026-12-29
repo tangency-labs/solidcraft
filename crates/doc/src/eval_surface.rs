@@ -415,7 +415,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             };
             round_seam_where_shown(doc, st, f, [a, b], *picks_on_bodies, *trim, *extend, &round)
         }
-        FeatureKind::SurfaceFillet { a, b, radius, trim, extend, hold: None, section, picks_on_bodies } => {
+        FeatureKind::SurfaceFillet { a, b, radius, trim, extend, hold: None, section, profile, lead_in, picks_on_bodies } => {
             let r = val(vals, radius, Kind::Length)?;
             if !(r.is_finite() && r > 0.0) {
                 return Err(DocError::Invalid("Surface Fillet: the radius must be positive".into()));
@@ -424,13 +424,20 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             // Where a seam turns at a sharp edge of one surface, the rounds run on and meet in a
             // mitre, which carries that edge on through them: the edge is not rounded.
             // A chord or curvature-continuous round is Fillet's own of that type.
-            let section = *section;
+            let (section, profile) = (*section, *profile);
+            let reach = match (section, profile) {
+                (crate::SurfaceFilletType::Curvature, crate::CurvatureProfile::LeadIn) => super::lead_in_reach(vals, lead_in.as_ref())?,
+                _ => cad_geom::lead_in::LEAD_IN,
+            };
             let round = |body: &kernel::Body, seams: &[Vec<Vec3>], _whole: bool| -> Result<kernel::Body> {
                 let edges = seams.concat();
                 Ok(match section {
                     crate::SurfaceFilletType::Constant => kernel::fillet_removing(body, &edges, r, kernel::FilletTurn::Mitre)?.0,
                     crate::SurfaceFilletType::Chord => kernel::fillet_chord(body, &edges, r)?,
-                    crate::SurfaceFilletType::Curvature => kernel::fillet_g2(body, &edges, r)?,
+                    crate::SurfaceFilletType::Curvature => match profile {
+                        crate::CurvatureProfile::LeadIn => kernel::fillet_lead_in(body, &edges, r, reach)?,
+                        crate::CurvatureProfile::EqualArea => kernel::fillet_g2(body, &edges, r)?,
+                    },
                 })
             };
             round_seam_where_shown(doc, st, f, [a, b], *picks_on_bodies, *trim, *extend, &round)

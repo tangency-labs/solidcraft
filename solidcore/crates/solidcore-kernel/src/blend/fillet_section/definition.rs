@@ -34,7 +34,7 @@
 //!   evaluates a surface between the two, so it is the same slot. The slot keeps the
 //!   section's form at that series, which the fork builds again at every point of the row
 //!   (a pure function of the order and the series: the same form), and the area integral's
-//!   series at the root is summed once per root ([`super::section::gn_area_series`]).
+//!   series at the root is summed once per root ([`super::section::gn_rule_series`]).
 //! - **Out-params.** `sm_T2Pow` and `EvaluateDefinition` return theirs; the partials are
 //!   `d[i][j]`, not one flat array.
 //! - **Bounds.** `T2` reads 0 past its orders (the fork's operands always share them).
@@ -44,14 +44,14 @@ use core::cmp::Ordering;
 
 use super::form::{gn_form, gn_form_t, Bern, GnSectionFormT};
 use super::interval::Ivl;
-use super::section::gn_equal_area_w;
+use super::section::gn_rule_w;
 use super::series::{Ser, Trunc, VSer, MAX_E, MAX_K, MAX_S};
 use super::shared_profile::StationRule;
 use super::station::{
     feet_on_knots, foot_pieces, gn_solve_station_with, may_kink, FootPiece, GnStation,
     StationOptions,
 };
-use super::tay::{gn_half_angle, gn_invert, gn_target, gn_wedge_cos, Ring, Tay, TAY};
+use super::tay::{gn_half_angle, gn_invert, gn_wedge_cos, Ring, Tay, WedgeRule, TAY};
 use crate::error::blend::{BlendFailure, SectionDegeneracy};
 use crate::error::{Result, SolidError};
 use crate::geom::vector3d::Vec3;
@@ -797,10 +797,10 @@ pub fn evaluate_definition(
     };
 
     let mut sum = Tv::zero(ls, lt);
-    if n >= 2 && def.thumbweight == super::section::GN_THUMBWEIGHT_EQUAL_AREA {
-        // the equal area thumbweight of this station's own wedge, as a series in s (the
+    if let Some(rule) = WedgeRule::of(def.thumbweight).filter(|_| n >= 2) {
+        // the equal area thumbweight, or a lead-in's, of this station's own wedge, as a series in s (the
         // builder's rule, sm_GnStationThumbweight, to every order asked): w(s) solves
-        // I(w) = target(u(s)), u half the angle between the ball's radii to its contacts
+        // I(w) = target(u(s)) (I the rule's measure), u half the angle between the ball's radii to its contacts
         if ls > TAY {
             return Err(SolidError::invalid_input(
                 OP,
@@ -814,8 +814,8 @@ pub fn evaluate_definition(
             form
         } else {
             let u = gn_half_angle(&gn_wedge_cos::<f64>(&at.f, &at.v, r0 * r1, ls));
-            let w0 = gn_equal_area_w(k, n, u.at(0))?;
-            let d = super::section::gn_area_series(k, n, w0);
+            let w0 = gn_rule_w(k, rule, n, u.at(0))?;
+            let d = super::section::gn_rule_series(k, rule, n, w0);
             if d.at(1).partial_cmp(&0.0) != Some(Ordering::Less) {
                 // "the section's area does not fall with its thumbweight"
                 return Err(SolidError::blend(
@@ -823,8 +823,8 @@ pub fn evaluate_definition(
                     BlendFailure::SectionDegenerate(SectionDegeneracy::AreaDoesNotFall),
                 ));
             }
-            let ws = gn_invert(&gn_target(&u), &d, w0);
-            let form = Arc::new(gn_form_t::<Tay<f64>>(n, ws));
+            let ws = gn_invert(&rule.target(&u), &d, w0);
+            let form = Arc::new(gn_form_t::<Tay<f64>>(n, rule.crossing(), ws));
             if let Some(m) = slot {
                 let mut memo = k.blend_station_memo.borrow_mut();
                 if let Some(e) = memo.slots.get_mut(m) {

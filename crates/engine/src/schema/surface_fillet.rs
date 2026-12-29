@@ -10,7 +10,7 @@ use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 
 use super::check::whole;
-use super::types::{AngleExpr, FeatureCommon, LengthExpr, Point3, feature_common};
+use super::types::{AngleExpr, FeatureCommon, LengthExpr, NumberExpr, Point3, feature_common};
 
 /// One of the two faces to round between: a surface body (of any number of faces) or a solid
 /// body, and a point on the face. At most one of the two may be a solid.
@@ -97,10 +97,16 @@ pub struct SurfaceFilletParams {
     /// The round's cross-section, as Fillet's `type` names it. `constant` (the default): a
     /// circular arc of `radius`. `chord`: a circular arc whose chord, the width across the round
     /// between where it meets the two surfaces, is `radius`. `curvature` (also `g2`): a
-    /// curvature-continuous (G2) round, meeting the surfaces where a circular one of `radius`
-    /// would and matching their curvature there.
+    /// curvature-continuous (G2) round, matching the curvature of the surfaces where it meets
+    /// them, its section as `profile` says.
     #[serde(default, rename = "type")]
     pub kind: Option<SurfaceFilletTypeParam>,
+    #[serde(default)]
+    pub profile: Option<super::types::FilletProfileParam>,
+    /// With `type: curvature` and `profile: lead_in`: how long the lead-in is, over the usual one's
+    /// length (1, the default), from 0.2 to 3, as `solid.fillet` takes it.
+    #[serde(default)]
+    pub lead_in: Option<NumberExpr>,
     #[serde(flatten, deserialize_with = "feature_common")]
     pub common: FeatureCommon,
 }

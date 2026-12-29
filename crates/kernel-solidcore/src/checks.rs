@@ -40,6 +40,21 @@ pub fn fillet_g2(edges: &[Vec3], radius: f64) -> Result<()> {
     Ok(())
 }
 
+/// The reach of a round with a lead-in, how many times as far out as the circular round it touches it
+/// starts: refused unless solidcore has a section of it.
+///
+/// # Errors
+/// [`KernelError::Invalid`] naming the input refused.
+pub fn lead_in(reach: f64) -> Result<()> {
+    if !(reach > 1.0 && reach <= solidcore_ops::MAX_LEAD_IN) {
+        return Err(KernelError::Invalid(format!(
+            "a G2 fillet with a lead-in starts further out than the circular round it touches, at most {} times as far",
+            solidcore_ops::MAX_LEAD_IN
+        )));
+    }
+    Ok(())
+}
+
 /// A fillet of `radius` with G2 corner patches, with or without curvature-continuous sections: refused unless its inputs are ones solidcore takes.
 ///
 /// # Errors

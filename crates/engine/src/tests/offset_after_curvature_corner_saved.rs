@@ -17,7 +17,11 @@ fn an_offset_after_a_curvature_corner_saved_by_0_69_0_rebuilds_on_the_exact_corn
     run(&mut fresh, "solid.box", json!({"length": 60, "width": 40, "height": 20, "corner": [0, 0, 0], "body_name": "A"}));
     run(&mut fresh, "solid.box", json!({"length": 30, "width": 20, "height": 15, "corner": [15, 10, 10], "body_name": "B"}));
     run(&mut fresh, "solid.combine", json!({"target": "A", "tools": ["B"], "operation": "cut"}));
-    run(&mut fresh, "solid.fillet", json!({"edges": [[30, 30, 10], [45, 20, 10], [45, 30, 15]], "radius": 2, "type": "curvature"}));
+    run(
+        &mut fresh,
+        "solid.fillet",
+        json!({"edges": [[30, 30, 10], [45, 20, 10], [45, 30, 15]], "radius": 2, "type": "curvature", "profile": "equal_area"}),
+    );
     let corner = volume(&mut fresh);
     run(&mut fresh, "solid.offset_face", json!({"body": "A", "faces": [[0, 20, 8]], "distance": 2}));
     let now = volume(&mut fresh);

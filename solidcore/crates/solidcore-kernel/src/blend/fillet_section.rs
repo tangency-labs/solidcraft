@@ -20,7 +20,8 @@
 //!
 //! Over the common denominator `W(t) = ((1-t)^(n+1) + t^(n+1)) (1 - w + w t)^n (1 - w t)^n`
 //! (degree 3n + 1, positive Bernstein coefficients) S is a rational Bezier curve whose
-//! control points are linear in the jets `c_ik` ([`form`]).
+//! control points are linear in the jets `c_ik` ([`form`]). A round with a short lead-in crosses
+//! by another f, one degree up ([`form::Crossing`], not the fork's).
 //!
 //! | Rust                                  | Fork (`SmFilletSection.cpp`)                     |
 //! |---------------------------------------|--------------------------------------------------|

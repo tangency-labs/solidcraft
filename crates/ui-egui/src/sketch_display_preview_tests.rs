@@ -236,6 +236,46 @@ fn slot_preview_matches_every_committed_side_and_cap() {
     }
 }
 
+/// With curvature-continuous ends chosen, a straight slot's preview has the lead-ins it is drawn with,
+/// and there is none where the slot has no room for them.
+#[test]
+fn slot_preview_has_the_lead_ins_it_is_drawn_with() {
+    let cases = [
+        ("sketch.slot.center_to_center", vec![[0., 0.], [40., 0.]], [20., 8.], json!({"p0":[0,0],"p1":[40,0],"width":16})),
+        ("sketch.slot.overall", vec![[0., 0.], [40., 0.]], [20., -8.], json!({"p0":[0,0],"p1":[40,0],"width":16})),
+        ("sketch.slot.center_point", vec![[0., 0.], [20., 0.]], [10., 8.], json!({"center":[0,0],"end":[20,0],"width":16})),
+    ];
+    for (command, points, hover, mut params) in cases {
+        for lead_in in ["1", "0.4"] {
+            let mut h = Harness::new();
+            h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+            let (t, hover) = (tool(command, &points), Vec2::new(hover[0], hover[1]));
+            assert!(crate::sketch_slot::preview(&h.app, &t, hover).is_none(), "{command}: plain round ends");
+            h.app.ui.slot_continuity = 2;
+            h.app.ui.slot_lead_in = lead_in.into();
+            let preview = crate::sketch_slot::preview(&h.app, &t, hover).flatten().expect(command);
+            assert_eq!(crate::sketch_slot::preview(&h.app, &t, Vec2::new(20.0, 300.0)).map(|p| p.is_some()), Some(false), "{command}: no room");
+            crate::sketch_slot::ask(&h.app, command, &mut params);
+            h.app.run(command, params.clone()).unwrap();
+            let state = h.app.session.world_state().unwrap();
+            let committed = &state.sketch(h.app.session.active_sketch.unwrap()).unwrap().sketch;
+            assert_eq!(preview.curves.len(), committed.curves.len(), "{command}");
+            assert_eq!(committed.curves.iter().filter(|c| c.kind.circle_lead_in().is_some()).count(), 4, "{command}");
+            for index in 0..committed.curves.len() {
+                let of = |sk: &solidcraft_engine::sketch::Sketch| sk.exact_segs(index).unwrap_or_else(|| sk.segs(index));
+                let (a, b) = (of(&preview), of(committed));
+                assert_eq!(a.len(), b.len(), "{command}, curve {index}");
+                assert_eq!(preview.curves[index].construction, committed.curves[index].construction);
+                for (a, b) in a.iter().zip(&b) {
+                    for i in 0..=20 {
+                        assert!(a.point_at(f64::from(i) / 20.0).dist(b.point_at(f64::from(i) / 20.0)) < 1e-7, "{command}, curve {index}");
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn typed_small_slot_width_preview_matches_the_final_click() {
     for (command, length) in [("sketch.slot.center_to_center", 40.0), ("sketch.slot.overall", 40.0), ("sketch.slot.overall", 0.0002)] {

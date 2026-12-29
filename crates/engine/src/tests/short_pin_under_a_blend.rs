@@ -51,7 +51,7 @@ fn a_blend_beside_a_hole_fills_the_space_above_a_short_pin() {
             0.5,
             (1.0 - PI / 4.0) * 640.0 - round_over_hole(),
         ),
-        ("G2", "solid.fillet", json!({"edges": [[3, -10, 10]], "radius": 4, "type": "curvature"}), 0.4, f64::NAN),
+        ("G2", "solid.fillet", json!({"edges": [[3, -10, 10]], "radius": 4, "type": "curvature", "profile": "equal_area"}), 0.4, f64::NAN),
     ] {
         let mut s = Session::default();
         step(&mut s, 0.0, "B", height, true);

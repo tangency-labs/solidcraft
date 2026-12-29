@@ -78,10 +78,10 @@ fn bern_powers<Z: Ring>(a: &[Z], n: usize) -> Vec<Vec<Z>> {
 
 /// `sm_GnSectionFormT`: the section of order n and thumbweight w over the common
 /// denominator, in any ring Z: its weights `W_j` and, for each jet `c_ik`, the coefficient
-/// `g_ik_j` of `c_ik` in `W_j P_j` (`j = 0..3n+1`).
+/// `g_ik_j` of `c_ik` in `W_j P_j` (`j = 0..3n+1`, one more for a [`Crossing::Soft`]).
 #[derive(Clone, Debug, PartialEq)]
 pub struct GnSectionFormT<Z> {
-    /// `W`: the weights, of degree `3n + 1`.
+    /// `W`: the weights, of degree `3n + 1` ([`Crossing::degree`]).
     pub w: Vec<Z>,
     /// `aG[i][k]`: jet k of face i's coefficients.
     pub g: [Vec<Vec<Z>>; 2],
@@ -90,22 +90,72 @@ pub struct GnSectionFormT<Z> {
 /// `sm_GnSectionForm`: the form in doubles.
 pub type GnSectionForm = GnSectionFormT<f64>;
 
+/// How a section crosses from the first face's Taylor polynomial to the second's: `f = a / (a + b)`,
+/// `b(t) = a(1 - t)`. Either way `1 - f` leaves the first rail, and f the second, at order
+/// `n + 1`, so the section meets both faces to order n, and f stays in [0, 1]. Not upstream (whose
+/// sections are all [`Crossing::Plain`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Crossing {
+    /// `a = (1-t)^(n+1)`.
+    #[default]
+    Plain,
+    /// `a = (1-t)^(n+1) (1 - t + e t)`, e above 1: it leaves the rails e times as fast, and is
+    /// the flatter between them for it. e = 1 is the plain one, one degree up.
+    Soft(f64),
+}
+
+impl Crossing {
+    /// The degree in t of the order-n section with this crossing (n at least 2).
+    #[must_use]
+    pub const fn degree(self, n: usize) -> usize {
+        match self {
+            Self::Plain => 3 * n + 1,
+            Self::Soft(_) => 3 * n + 2,
+        }
+    }
+
+    /// The leading coefficient of `b = 1 - f` at the first rail, of `t^(n+1)`.
+    #[must_use]
+    pub const fn leaving(self) -> f64 {
+        match self {
+            Self::Plain => 1.0,
+            Self::Soft(e) => e,
+        }
+    }
+
+    /// `a` and `b` in the Bernstein basis, of order n.
+    #[must_use]
+    pub fn sides<Z: Ring>(self, n: usize) -> [Vec<Z>; 2] {
+        let zero = Z::lift(0.0);
+        let one = Z::lift(1.0);
+        let mut a = vec![zero; n + 2];
+        let mut b = vec![zero; n + 2];
+        if let Some(a0) = a.first_mut() {
+            *a0 = one; // (1 - t)^(n+1)
+        }
+        if let Some(bn) = b.last_mut() {
+            *bn = one; // t^(n+1)
+        }
+        match self {
+            Self::Plain => [a, b],
+            Self::Soft(e) => {
+                let e = Z::lift(e);
+                [bern_mul(&a, &[one, e]), bern_mul(&b, &[e, one])]
+            }
+        }
+    }
+}
+
 /// `sm_GnFormT`: the form of the order-n section with thumbweight w,
 /// `W = ((1-t)^(n+1) + t^(n+1)) (1 - w + w t)^n (1 - w t)^n`,
 /// `g_0k = (1-t)^(n+1) (1 - w t)^n (-t)^k (1 - w + w t)^(n-k)`,
-/// `g_1k = t^(n+1) (1 - w + w t)^n (t - 1)^k (1 - w t)^(n-k)`.
+/// `g_1k = t^(n+1) (1 - w + w t)^n (t - 1)^k (1 - w t)^(n-k)`; with a `crossing` other than the
+/// plain one, its `a` and `b` in place of `(1-t)^(n+1)` and `t^(n+1)`.
 #[must_use]
-pub fn gn_form_t<Z: Ring>(n: usize, w: Z) -> GnSectionFormT<Z> {
+pub fn gn_form_t<Z: Ring>(n: usize, crossing: Crossing, w: Z) -> GnSectionFormT<Z> {
     let zero = Z::lift(0.0);
     let one = Z::lift(1.0);
-    let mut a = vec![zero; n + 2];
-    let mut b = vec![zero; n + 2];
-    if let Some(a0) = a.first_mut() {
-        *a0 = one; // (1 - t)^(n+1)
-    }
-    if let Some(bn) = b.last_mut() {
-        *bn = one; // t^(n+1)
-    }
+    let [a, b] = crossing.sides::<Z>(n);
     let one_minus_wt = [one, one - w]; // 1 - w t
     let one_minus_w_p_wt = [one - w, one]; // 1 - w + w t
     let minus_t = [zero, Z::lift(-1.0)]; // -t
@@ -137,10 +187,11 @@ pub fn gn_form_t<Z: Ring>(n: usize, w: Z) -> GnSectionFormT<Z> {
     }
 }
 
-/// `sm_GnForm`: [`gn_form_t`] in doubles.
+/// `sm_GnForm`: [`gn_form_t`] in doubles, of a thumbweight given as it is, whose crossing is the
+/// plain one.
 #[must_use]
 pub fn gn_form(n: usize, w: f64) -> GnSectionForm {
-    gn_form_t(n, w)
+    gn_form_t(n, Crossing::Plain, w)
 }
 
 /// `sm_GnFormNormalized`: the form over `W_0` (the weight at the first rail, `(1 - w)^n`,
@@ -148,8 +199,8 @@ pub fn gn_form(n: usize, w: f64) -> GnSectionForm {
 /// at the first rail whatever w is, so that rows interpolated along s keep that rail the
 /// jets' own curve.
 #[must_use]
-pub fn gn_form_normalized<Z: Ring>(n: usize, w: Z) -> GnSectionFormT<Z> {
-    let mut form = gn_form_t(n, w);
+pub fn gn_form_normalized<Z: Ring>(n: usize, crossing: Crossing, w: Z) -> GnSectionFormT<Z> {
+    let mut form = gn_form_t(n, crossing, w);
     let Some(&w0) = form.w.first() else {
         return form;
     };
@@ -309,18 +360,27 @@ mod tests {
     }
 
     /// The form is the section: `sum_k g_ik(t) / W(t)` is `f (-p1)^k` for face 0 and
-    /// `(1 - f) (p2 - 1)^k` for face 1, as the module's definition of S has it.
+    /// `(1 - f) (p2 - 1)^k` for face 1, as the module's definition of S has it, for either
+    /// crossing; one of e = 1 is the plain one.
     #[test]
     fn form_is_the_section_of_its_definition() {
-        for n in 2..=4_usize {
+        let crossings = [1.0, 1.0, 2.5, 7.5].map(Crossing::Soft);
+        for (at, n) in (2..=4_usize).flat_map(|n| (0..4).map(move |at| (at, n))) {
+            let crossing = if at == 0 {
+                Crossing::Plain
+            } else {
+                crossings[at]
+            };
+            let e = crossing.leaving();
             for w in [-0.9, -0.5252124, 0.0, 0.0342934, 0.5] {
-                let form = gn_form(n, w);
-                assert_eq!(form.w.len(), 3 * n + 2);
+                let form = gn_form_t(n, crossing, w);
+                assert_eq!(form.w.len(), crossing.degree(n) + 1);
+                assert_eq!(form.w.len(), 3 * n + if at == 0 { 2 } else { 3 });
                 // the weights are positive (thumbweights below 1)
                 assert!(form.w.iter().all(|&x| x > 0.0));
                 for t in [0.1_f64, 0.4, 0.5, 0.9] {
-                    let a = det::powi(1.0 - t, n as i32 + 1);
-                    let b = det::powi(t, n as i32 + 1);
+                    let a = det::powi(1.0 - t, n as i32 + 1) * (1.0 - t + e * t);
+                    let b = det::powi(t, n as i32 + 1) * (t + e * (1.0 - t));
                     let f = a / (a + b);
                     let p1 = t / (1.0 - w + w * t);
                     let p2 = t * (1.0 - w) / (1.0 - w * t);
@@ -399,13 +459,13 @@ mod tests {
         for n in 2..=5_usize {
             for w in [-0.9, -0.5252123889, -1.0e-300, 0.0, 0.0342934, 0.5, 0.999] {
                 assert_eq!(
-                    format!("{:?}", gn_form_t(n, w)),
+                    format!("{:?}", gn_form_t(n, Crossing::Plain, w)),
                     format!("{:?}", gn_form_term_by_term(n, w)),
                     "{n} {w}"
                 );
                 let wi = Ivl::new(w - 1.0e-3, w + 1.0e-3);
                 assert_eq!(
-                    format!("{:?}", gn_form_t(n, wi)),
+                    format!("{:?}", gn_form_t(n, Crossing::Plain, wi)),
                     format!("{:?}", gn_form_term_by_term(n, wi)),
                     "{n} {w}"
                 );
@@ -414,7 +474,7 @@ mod tests {
                 ws.set(3, 1.0e-7);
                 ws.set(4, -0.0);
                 assert_eq!(
-                    format!("{:?}", gn_form_t(n, ws)),
+                    format!("{:?}", gn_form_t(n, Crossing::Plain, ws)),
                     format!("{:?}", gn_form_term_by_term(n, ws)),
                     "{n} {w}"
                 );

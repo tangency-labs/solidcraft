@@ -32,13 +32,18 @@ impl BooleanOp {
 }
 
 /// What [`Brep::blend`] makes of each selected edge.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Blend {
     /// A circular cross-section at a constant radius ([`Brep::fillet`]).
     Round,
     /// A curvature-continuous (G2) cross-section between the contact lines of the round of
     /// that radius.
     Curvature,
+    /// A curvature-continuous (G2) cross-section with a lead-in: through the middle of the circular
+    /// round of the size, its curvature climbing from the faces' own on either side to one peak
+    /// there. It meets the faces where a round as many times as large as the reach it is given
+    /// would ([`solidcore_ops::LEAD_IN`] the usual one).
+    LeadIn(f64),
     /// A circular cross-section of constant width from contact line to contact line: the size
     /// is that width.
     Chord,
@@ -47,13 +52,14 @@ pub enum Blend {
 }
 
 impl Blend {
-    /// The section's name in a trace ([`crate::trace`]).
-    pub fn word(self) -> &'static str {
+    /// The section's name in a trace ([`crate::trace`]); a lead-in's with its reach.
+    pub fn word(self) -> std::borrow::Cow<'static, str> {
         match self {
-            Blend::Round => "round",
-            Blend::Curvature => "curvature",
-            Blend::Chord => "chord",
-            Blend::Chamfer => "chamfer",
+            Blend::Round => "round".into(),
+            Blend::Curvature => "curvature".into(),
+            Blend::LeadIn(reach) => format!("lead_in {reach}").into(),
+            Blend::Chord => "chord".into(),
+            Blend::Chamfer => "chamfer".into(),
         }
     }
 }

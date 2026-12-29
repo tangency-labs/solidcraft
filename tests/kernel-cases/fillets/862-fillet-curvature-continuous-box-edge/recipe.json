@@ -19,7 +19,8 @@
      ]
     ],
     "radius": 6,
-    "type": "curvature"
+    "type": "curvature",
+    "profile": "equal_area"
    }
   }
  ]

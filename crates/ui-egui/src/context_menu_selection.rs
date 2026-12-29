@@ -177,6 +177,12 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, _bodies: &[String]
                 crate::sketch_modify_ui::edit_equation(app, id);
             }
         }
+        "ui.editSketchFillet" => {
+            crate::sketch_modify_ui::edit_rounds(app, &named_curves(p));
+        }
+        "ui.editSketchSlot" => {
+            crate::sketch_modify_ui::edit_slots(app, &named_curves(p));
+        }
         "ui.editSketchPattern" => {
             if let Some(id) = p.get("pattern").and_then(Value::as_str) {
                 crate::sketch_modify_ui::edit_pattern(app, id);
@@ -223,4 +229,9 @@ fn tangent_chain(app: &mut SolveApp) {
     if !out.is_empty() {
         let _ = app.run("select.set", json!({ "items": out }));
     }
+}
+
+/// The curves an item's `params` name.
+fn named_curves(params: &Value) -> Vec<String> {
+    params.get("curves").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect()
 }

@@ -572,6 +572,31 @@ fn call_outputs(c: &Value, ins: &mut [Slot]) -> Result<Result<Vec<Slot>, String>
     ))
 }
 
+/// A traced blend's kind; a lead-in's is followed by its reach.
+fn traced_kind(kind: &Value) -> Option<Blend> {
+    match kind.as_str()? {
+        "round" => Some(Blend::Round),
+        "curvature" => Some(Blend::Curvature),
+        "chord" => Some(Blend::Chord),
+        "chamfer" => Some(Blend::Chamfer),
+        lead_in => {
+            let reach = lead_in.strip_prefix("lead_in ")?;
+            reach.parse().ok().map(Blend::LeadIn)
+        }
+    }
+}
+
+/// A traced blend's sizes as solidcore-ops takes them: SolidCraft gives a round with a lead-in by its
+/// circular round's radius, which its wrapper of ops turns into the ball's.
+fn sizes_for(kind: Blend, sizes: Vec<f64>) -> Vec<f64> {
+    let ball = if let Blend::LeadIn(reach) = kind {
+        reach
+    } else {
+        1.0
+    };
+    sizes.into_iter().map(|s| s * ball).collect()
+}
+
 /// Runs one traced call: its output, or the operation's error as text.
 fn call(c: &Value, ins: &mut [Slot]) -> Result<Result<Slot, String>, Stop> {
     call_with_copy(c, ins, Slot::copied)
@@ -1078,13 +1103,7 @@ fn call_with_copy(
                 .order
                 .as_ref()
                 .ok_or_else(|| Stop::Fail("blend_setback: missing copied order".to_owned()))?;
-            let kind = match p["kind"].as_str() {
-                Some("round") => Blend::Round,
-                Some("curvature") => Blend::Curvature,
-                Some("chord") => Blend::Chord,
-                Some("chamfer") => Blend::Chamfer,
-                _ => return Err(bad("kind")),
-            };
+            let kind = traced_kind(&p["kind"]).ok_or_else(|| bad("kind"))?;
             let edges = record_picks("blend_setback", &p["edges"], "edge", order.edges.len())?;
             let vertices = record_picks(
                 "blend_setback",
@@ -1098,7 +1117,7 @@ fn call_with_copy(
                     .and_then(|a| a.iter().map(Value::as_f64).collect::<Option<Vec<_>>>())
                     .ok_or_else(|| bad(key))
             };
-            let sizes = numbers("sizes")?;
+            let sizes = sizes_for(kind, numbers("sizes")?);
             let distances = numbers("setbacks")?;
             if edges.is_empty()
                 || vertices.is_empty()
@@ -1155,13 +1174,7 @@ fn call_with_copy(
                 Some(Some("mitre_first")) => Turn::MitreFirst,
                 Some(_) => return Err(bad("turn")),
             };
-            let kind = match p["kind"].as_str() {
-                Some("round") => Blend::Round,
-                Some("curvature") => Blend::Curvature,
-                Some("chord") => Blend::Chord,
-                Some("chamfer") => Blend::Chamfer,
-                _ => return Err(bad("kind")),
-            };
+            let kind = traced_kind(&p["kind"]).ok_or_else(|| bad("kind"))?;
             let sizes: Vec<f64> = p["sizes"]
                 .as_array()
                 .ok_or_else(|| bad("sizes"))?
@@ -1169,6 +1182,7 @@ fn call_with_copy(
                 .map(Value::as_f64)
                 .collect::<Option<_>>()
                 .ok_or_else(|| bad("sizes"))?;
+            let sizes = sizes_for(kind, sizes);
             let mut s = copy_for_edit(&first()?)?;
             let (edges, order) = faces(&mut s, &p["edges"])?;
             let one_size = sizes.len() == 1;

@@ -447,7 +447,7 @@ fn a_variable_fillets_end_arcs_read_their_radius_face_on() {
         assert!(matches!(&r.status, Status::Unmeasurable(why) if why.ends_with("isn't a circle or an arc")), "x = {x}: {r:?}");
     };
     for p in [
-        json!({"edges": [[40, 0, 30]], "type": "curvature", "radius": 5, "body": "Box"}),
+        json!({"edges": [[40, 0, 30]], "type": "curvature", "profile": "equal_area", "radius": 5, "body": "Box"}),
         json!({"edges": [[40, 0, 30]], "type": "variable", "radius": 10, "radius2": 2, "start": [0, 0, 30], "body": "Box"}),
     ] {
         run(&mut f.s, "edit.undo", json!({}));

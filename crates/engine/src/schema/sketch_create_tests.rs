@@ -239,7 +239,7 @@ fn creation_schemas_and_the_key_check_agree() {
     assert_keys(input_schema_for::<ArcTangentParams>(), &["curve", "end", "sketch", "start"]);
     assert_keys(input_schema_for::<TwoTangentCircleParams>(), &["curves", "diameter", "near", "radius", "sketch"]);
     assert_keys(input_schema_for::<ThreeTangentCircleParams>(), &["curves", "near", "sketch"]);
-    assert_keys(input_schema_for::<SlotCenterPointParams>(), &["center", "connect", "end", "sketch", "width"]);
+    assert_keys(input_schema_for::<SlotCenterPointParams>(), &["center", "connect", "continuity", "end", "lead_in", "sketch", "width"]);
     assert_keys(input_schema_for::<ArcSlotThreePointParams>(), &["end", "sketch", "start", "through", "width"]);
     assert_keys(input_schema_for::<ArcSlotCenterParams>(), &["center", "end", "sketch", "start", "sweep", "width"]);
     assert_keys(input_schema_for::<EllipseParams>(), &["axes", "center", "construction", "major", "minor", "minor_radius", "sketch"]);

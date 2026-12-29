@@ -107,15 +107,28 @@ crate::dialog_descriptor::dialog_descriptors! {
         // point on each, which also says which side of the other surface stays. An optional hold
         // line (#30367), sketch curves on the first surface, takes the radius's place.
         Fillet("surface.fillet", "cmd.surface_fillet", [("ui.surface_fillet_first", FACES, false), ("ui.surface_fillet_second", FACES, false), ("ui.surface_fillet_hold_line", CURVES, true)],
-            FeatureKind::SurfaceFillet { radius, trim, extend, section, .. }) {
+            FeatureKind::SurfaceFillet { radius, trim, extend, section, profile, lead_in, .. }) {
             radius: String = "2 mm".into() => radius.to_string(),
             trim: usize = 0 => trim_index(trim),
             extend: bool = false => *extend,
             ftype: usize = 0 => SURFACE_FILLET_TYPES.iter().position(|(_, t)| t == section).unwrap_or(0),
+            // For a curvature-continuous round opened with the older equal-area section, an index into
+            // [`crate::dialogs::FILLET_PROFILES`]; `None` for the section a new one gets.
+            profile: Option<usize> = None => crate::dialogs::older_fillet_profile(*section == SurfaceFilletType::Curvature, *profile),
+            lead_in: String = "1".into() => lead_in.as_ref().map_or_else(|| "1".into(), |l| l.to_string()),
         } => {
             let mut p = json!({"radius": radius, "extend": extend});
             if let Some((_, t)) = SURFACE_FILLET_TYPES.get(*ftype).filter(|_| *ftype > 0) {
                 p["type"] = json!(surface_fillet_type_word(*t));
+                if *t == SurfaceFilletType::Curvature {
+                    let word = profile.and_then(|at| crate::dialogs::FILLET_PROFILES.get(at)).map(|(_, word)| *word);
+                    if let Some(word) = word {
+                        p["profile"] = json!(word);
+                    }
+                    if let Some(lead_in) = crate::dialogs::unusual_lead_in(lead_in).filter(|_| word != Some("equal_area")) {
+                        p["lead_in"] = json!(lead_in);
+                    }
+                }
             }
             trim_params(p, *trim)
         };
@@ -862,13 +875,22 @@ pub(crate) fn rows(
         Surf::Match { order } => {
             continuity_row(host, "Continuity", "match_order", order, &Construction::Match.offered());
         }
-        Surf::Fillet { radius, trim, extend, ftype } => {
+        Surf::Fillet { radius, trim, extend, ftype, profile, lead_in } => {
             // A hold line sets the radius along the seam, and its round is circular: nothing to choose.
             if items(inputs, FILLET_HOLD).is_empty() {
                 let labels = SURFACE_FILLET_TYPES.map(|(label, _)| label);
                 render(host, [Field::choice("fillet_type", "Type", ftype, &labels)]);
-                let chord = SURFACE_FILLET_TYPES.get(*ftype).is_some_and(|(_, t)| *t == SurfaceFilletType::Chord);
+                let is = |of: SurfaceFilletType| SURFACE_FILLET_TYPES.get(*ftype).is_some_and(|(_, t)| *t == of);
+                if let Some(at) = profile.as_mut().filter(|_| is(SurfaceFilletType::Curvature)) {
+                    crate::dialogs::fillet_profile_choice(host, at);
+                }
+                let chord = is(SurfaceFilletType::Chord);
+                let curvature = is(SurfaceFilletType::Curvature);
                 enter |= render(host, [Field::positive("radius", if chord { "Chord length" } else { "Radius" }, radius, "")]);
+                let equal_area = profile.and_then(|at| crate::dialogs::FILLET_PROFILES.get(at)).is_some_and(|(_, word)| *word == "equal_area");
+                if curvature && !equal_area {
+                    enter |= crate::dialogs::fillet_lead_in(host, lead_in);
+                }
             }
             enter |= fillet_trim_rows(host, trim, extend);
         }

@@ -2987,6 +2987,10 @@ pub(crate) fn sketch_changes(
     let old_curves = old.into_iter().flat_map(|s| s.sketch.curves.iter().map(|c| (c.id.as_str(), c))).collect::<std::collections::HashMap<_, _>>();
     let old_points =
         old.into_iter().flat_map(|s| s.sketch.points.iter().map(|p| (p.id.as_str(), p.pos))).collect::<std::collections::HashMap<_, _>>();
+    let old_index = old
+        .into_iter()
+        .flat_map(|s| s.sketch.points.iter().enumerate().map(|(i, p)| (p.id.as_str(), i)))
+        .collect::<std::collections::HashMap<_, _>>();
     let indices = sketch
         .sketch
         .curves
@@ -2994,17 +2998,23 @@ pub(crate) fn sketch_changes(
         .enumerate()
         .filter_map(|(index, curve)| {
             let unchanged = old_curves.get(curve.id.as_str()).is_some_and(|previous| {
-                previous.kind == curve.kind && curve.kind.point_ids().iter().all(|i| old.and_then(|s| s.sketch.point(*i)) == sketch.sketch.point(*i))
+                // The points as the old sketch numbered them: one removed renumbers those after it.
+                let was = |i: usize| sketch.sketch.points.get(i).and_then(|p| old_index.get(p.id.as_str())).copied().unwrap_or(usize::MAX);
+                let mut kind = curve.kind.clone();
+                kind.map_points(&was);
+                previous.kind == kind && curve.kind.point_ids().iter().all(|i| old.and_then(|s| s.sketch.point(was(*i))) == sketch.sketch.point(*i))
             });
             if unchanged { None } else { Some(index) }
         })
         .collect::<Vec<_>>();
+    // A lead-in round's helper points are not shown in the sketch either.
+    let helpers = sketch.sketch.lead_in_own_points();
     let points = sketch
         .sketch
         .points
         .iter()
         .enumerate()
-        .filter_map(|(i, p)| if old_points.get(p.id.as_str()) == Some(&p.pos) { None } else { Some(i) })
+        .filter_map(|(i, p)| if old_points.get(p.id.as_str()) == Some(&p.pos) || helpers.contains(&i) { None } else { Some(i) })
         .collect::<Vec<_>>();
     // Drawn 3D curves, and linked ones whose link is new or reads something else now (an Offset
     // Curve added or changed, #22414): a link that stays as it was follows the model, which a
