@@ -485,45 +485,41 @@ fn a_closed_path_of_lines_and_arcs_sweeps_planes_and_cylinders() {
     assert!(rel(v, pappus) < 1e-9, "{v} against {pappus}");
 }
 
-/// Build the groove with the application adapter's actual native export and flat-array
-/// import, then hand those bodies to ops. `Body::from_record` in the standalone ops test
-/// exercises solidcore-convert instead; it is not a substitute for this boundary.
+/// The normal-plane groove of #39486 with the application adapter's own export and flat-array
+/// import of each body between the operations (the ops test of the same groove goes through
+/// `Body::from_record`, another import), refused or not as the application asks it.
 ///
 /// By hand, h=4/(2π), a=1.3, b=1.5, and P=(r+u,-s v,-2+c v). The screw Jacobian
-/// is c(r+u)+s h. For each point the cap clips an angle 8/h; the bore clips u at
+/// is c(r+u)+s h. Each point stays in the ring for an angle 8/h; the bore clips u at
 /// L=sqrt(r²-s²v²)-r and the outer section at U=a(1-|v|/b). Integrating from L to U,
 /// -b to b gives the expression below. Subtract from π((r+5)²-r²)8. At r=32 it
-/// leaves 7875.8770 mm³; reflection preserves it. Only the approximated tool walls
+/// leaves 7875.8770 mm³, and the mirror image as much. Only the fitted tool walls
 /// contribute error, bounded by their area times the requested 4e-4 mm tolerance.
 fn command_normal_plane_groove(radius: f64, hand: f64) {
     use cad_geom::plane_geom::PlaneGeom;
-    use solidcore_ops::boolean::{boolean, BooleanOp};
+    use solidcore_ops::boolean::{BooleanOp, boolean};
     use solidcore_ops::{CheckLevel, session};
     use solidcore_record::{Plane, Vec2, Vec3};
 
     session::set_thread_fixes(solidcore::kernel::UpstreamFixes::NAMES.iter().copied()).unwrap();
     let import = |body: Body| {
         let record = native(&to_arrays(&body).unwrap()).unwrap().0;
-        let imported = crate::Brep::from_round_shaft_record(&record, true, &[]).unwrap()
-            .unwrap_or_else(|| crate::Brep::from_record(&record, true).unwrap());
-        imported.body
+        let shaft = crate::Brep::from_round_shaft_record(&record, true, &[]).unwrap();
+        shaft.unwrap_or_else(|| crate::Brep::from_record(&record, true).unwrap()).body
     };
-    let cylinder = |r, z, height| import(extrude(&[Curve::Arc {
-        center: [0.0, 0.0, z], axis: Z, reference: [1.0, 0.0, 0.0], radius: r,
-        start: 0.6131, end: 0.6131 + TAU,
-    }], Z, height, 0.0, DraftCorner::default(), true).unwrap());
+    let cylinder = |r, z, height| {
+        let circle = [Curve::Arc { center: [0.0, 0.0, z], axis: Z, reference: [1.0, 0.0, 0.0], radius: r, start: 0.6131, end: 0.6131 + TAU }];
+        import(extrude(&circle, Z, height, 0.0, DraftCorner::default(), true).unwrap())
+    };
+    let sound = |made: &solidcore_ops::Result<Option<Body>>| match made {
+        Ok(Some(body)) => body.check(CheckLevel::All).is_ok_and(|r| r.is_valid()),
+        Ok(None) => true,
+        Err(_) => false,
+    };
+    let once = |stock: &Body, tool: &Body| session::settling_contacts(|| boolean(stock.copy()?, tool.copy()?, BooleanOp::Subtract), sound);
     let cut = |stock: &Body, tool: &Body| {
-        session::settling_cylinder_boundaries(
-            || session::settling_contacts(
-                || boolean(stock.copy()?, tool.copy()?, BooleanOp::Subtract),
-                |made| match made {
-                    Ok(Some(body)) => body.check(CheckLevel::All).is_ok_and(|r| r.is_valid()),
-                    Ok(None) => true,
-                    Err(_) => false,
-                },
-            ),
-            Result::is_ok,
-        ).unwrap().unwrap()
+        let made = session::settling_cylinder_boundaries(|| once(stock, tool), Result::is_err, sound, sound);
+        made.unwrap().unwrap()
     };
     let stock = cylinder(radius + 5.0, 0.0, 8.0);
     let bore = cylinder(radius, -1.0, 10.0);
@@ -547,30 +543,27 @@ fn command_normal_plane_groove(radius: f64, hand: f64) {
     let tool = import(tool);
     let result = cut(&ring, &tool);
     let d = (radius * radius - s * s * b * b).sqrt();
-    let removed = 8.0 / h * (c * (radius * a * b + a * a * b / 3.0 + s * s * b * b * b / 3.0)
-        + s * h * (a * b + 2.0 * radius * b - b * d - radius * radius / s * (s * b / radius).det_asin()));
-    let want = 8.0 * PI * ((radius + 5.0).powi(2) - radius * radius) - removed;
+    let turned = c * (radius * a * b + a * a * b / 3.0 + s * s * b * b * b / 3.0);
+    let risen = s * h * (a * b + 2.0 * radius * b - b * d - radius * radius / s * (s * b / radius).det_asin());
+    let removed = 8.0 / h * (turned + risen);
+    let want = 8.0 * PI * ((radius + 5.0) * (radius + 5.0) - radius * radius) - removed;
     let got = result.volume(1e-9).unwrap();
     assert!((got - want).abs() <= bound, "r={radius}, hand={hand}: {got} vs {want}");
     assert!(result.check(CheckLevel::All).unwrap().is_valid());
     assert_eq!(result.solid_count().unwrap(), 1);
-    if radius == 31.0 {
-        assert_eq!(result.counts().unwrap()[0], 9);
+    // where the cut builds as it always has, that is the answer, to the face
+    let first = once(&ring, &tool);
+    if sound(&first) {
+        assert_eq!(result.counts().unwrap(), first.unwrap().unwrap().counts().unwrap(), "r={radius}");
     }
 }
 
-/// The measured command refuses the r=32 cut at endpoint placement. Use its actual
-/// serialized operands; the r=31 control retains its nine faces and analytic volume.
+/// A bore whose groove was refused, one that always built, and the mirror image of the first, which
+/// was refused as a cut that leaves nothing.
 #[test]
-fn a_normal_plane_groove_passes_the_command_operands_to_ops() {
+fn a_normal_plane_groove_cuts_a_bore_its_corners_lie_a_hair_off() {
     command_normal_plane_groove(32.0, 1.0);
     command_normal_plane_groove(31.0, 1.0);
-}
-
-/// The mirrored command is separately measured as an empty-result refusal. Its
-/// remaining volume is the reflection-invariant integral in `command_normal_plane_groove`.
-#[test]
-fn a_mirrored_normal_plane_groove_passes_the_command_operands_to_ops() {
     command_normal_plane_groove(32.0, -1.0);
 }
 

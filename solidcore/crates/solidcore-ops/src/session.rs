@@ -834,7 +834,7 @@ pub fn settling_cylinder_boundaries<T>(
         return first;
     }
     let (words, code) = (take_failure_detail(), take_failure_code());
-    let entry = solidcore::attempts::begin("ops.cut.cylinder_boundaries_apart");
+    let entry = crate::attempts::begin("ops.cut.cylinder_boundaries_apart");
     let second = with_readings(
         own.with_cylinder_boundaries(&CylinderBoundaries::apart()),
         attempt,

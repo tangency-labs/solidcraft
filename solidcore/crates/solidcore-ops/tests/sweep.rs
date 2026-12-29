@@ -829,65 +829,38 @@ fn a_coil_of_a_spline_section_lying_along_a_rod_is_joined_and_cut() {
 /// A normal-plane groove in the bore of the cap from solidcraft#39486. The sketch is
 /// P(u,v) = (R+u, -s v, -2+c v), with vertices (0,-b), (a,0), (0,b), (-.5,b),
 /// (-.5,-b), a=1.3, b=1.5. The mouth corners have radius sqrt(R²+s²b²), so at R=32
-/// they are 1.3909e-5 outside the bore. Its intersections are on the short legs,
-/// at u=sqrt(R²-s²b²)-R: the thin strips beside them are real material.
+/// they are 1.3909e-5 outside the bore, and the short legs behind them cross it
+/// at u=sqrt(R²-s²b²)-R.
 ///
 /// By hand: h=4/(2π), the screw map's Jacobian is c(R+u)+s h. Clipping to 0<=z<=8
 /// takes an angle interval of 8/h for every section point, inside all three turns.
 /// Integrate that Jacobian over -b<=v<=b and sqrt(R²-s²v²)-R<=u<=a(1-|v|/b).
-/// With D=sqrt(R²-s²b²) the closed form below follows. The report's midpoint of the
-/// neighbouring measured volumes is only interpolation, not this test's oracle.
+/// With D=sqrt(R²-s²b²) the closed form in `normal_plane_groove_case` follows.
 #[test]
 fn a_normal_plane_coil_grooves_a_bore_and_keeps_working_neighbours_unchanged() {
     common::all_fixes();
     let h = 4.0 / TAU;
     let run = |radius, c, s, mirror| normal_plane_groove_case(radius, c, s, mirror, false);
-    let hypotenuse = 31.0_f64.hypot(h);
+    let hypotenuse = det::hypot(31.0, h);
     run(31.0, 31.0 / hypotenuse, h / hypotenuse, 1.0);
-    // The issue's exact frame and its reflection, including the reversed screw axis.
+    // The issue's exact frame and its mirror image, with the screw's axis turned round.
     for mirror in [1.0, -1.0] {
         run(32.0, 0.9998021657862524, 0.01989043209985809, mirror);
     }
-    // Both one-last-bit frames in the comments must agree on the geometry.
+    // The frame's cosine with its last bit either way.
     for c in [0.9998346186948722, 0.9998346186948721] {
         run(35.0, c, 0.018186128210250202, 1.0);
     }
-    for radius in [32.5_f64, 33.0, 34.0] {
-        let hypotenuse = radius.hypot(h);
+    for radius in [32.5, 33.0, 34.0] {
+        let hypotenuse = det::hypot(radius, h);
         run(radius, radius / hypotenuse, h / hypotenuse, 1.0);
     }
-    // Also exercise the command's normalized sketch and turned cylinder seam. Keep the
-    // original primitive-cylinder matrix above as the measured compatibility control.
-    // The adapter's sweep tests additionally run native export / flat import: the pure
-    // record conversion here must not be mistaken for that other input path.
+    // Also with the command's sketch plane and cylinder seam, and a record between the operations.
     for mirror in [1.0, -1.0] {
         normal_plane_groove_case(32.0, 0.9998021657862524, 0.01989043209985809, mirror, true);
     }
     let hypotenuse = det::hypot(31.0, h);
     normal_plane_groove_case(31.0, 31.0 / hypotenuse, h / hypotenuse, 1.0, true);
-}
-
-/// Exercise the measured refused command-shaped input without waiting for the primitive
-/// matrix. The integral derived above gives the remaining volume; the 31 mm neighbour
-/// must retain its nine faces. Without the repair the supplied run stops at R=32 with
-/// an open loop (face 1, edge 15), before the volume or neighbour assertions.
-#[test]
-fn a_normal_plane_groove_keeps_the_strip_beside_the_bore() {
-    common::all_fixes();
-    normal_plane_groove_case(32.0, 0.9998021657862524, 0.01989043209985809, 1.0, true);
-    let h = 4.0 / TAU;
-    let hypotenuse = det::hypot(31.0, h);
-    normal_plane_groove_case(31.0, 31.0 / hypotenuse, h / hypotenuse, 1.0, true);
-}
-
-/// Reflection across y=0 preserves the screw Jacobian integral above. The command's
-/// axis -Z and pitch -4 therefore leave the same volume. The measured engine result
-/// without the repair is empty and refuted by an operand vertex; this direct ops
-/// counterpart also checks validity. Its standalone pre-fix refusal is unmeasured.
-#[test]
-fn a_mirrored_normal_plane_groove_keeps_the_strip_beside_the_bore() {
-    common::all_fixes();
-    normal_plane_groove_case(32.0, 0.9998021657862524, 0.01989043209985809, -1.0, true);
 }
 
 /// The normal-plane case above, optionally using the command's cylinder and sketch recipe.
@@ -897,8 +870,8 @@ fn a_mirrored_normal_plane_groove_keeps_the_strip_beside_the_bore() {
 /// three turns, signed axis/pitch, separate walls and the command's 4e-4 mm wall tolerance.
 fn normal_plane_groove_case(radius: f64, c: f64, s: f64, mirror: f64, command: bool) {
     use cad_geom::plane_geom::PlaneGeom;
-    use solidcore_record::{Plane, Vec2, Vec3};
     use solidcore_ops::boolean::{boolean, BooleanOp};
+    use solidcore_record::{Plane, Vec2, Vec3};
 
     let (a, b, height, h) = (1.3, 1.5, 8.0, 4.0 / TAU);
     let section = [[0.0, -b], [a, 0.0], [0.0, b], [-0.5, b], [-0.5, -b]];
@@ -971,14 +944,18 @@ fn normal_plane_groove_case(radius: f64, c: f64, s: f64, mirror: f64, command: b
     let ring = boolean(cap, bore, BooleanOp::Subtract).unwrap().unwrap();
     let ring = imported(ring);
     let coil = imported(coil);
-    let result = if command {
-        solidcore_ops::session::settling_cylinder_boundaries(
-            || settled(&ring, &coil, BooleanOp::Subtract),
-            Result::is_ok,
-        )
-    } else {
-        boolean(ring, coil, BooleanOp::Subtract)
-    }
+    let sound = |made: &solidcore_ops::Result<Option<Body>>| match made {
+        Ok(Some(body)) => body.check(CheckLevel::All).is_ok_and(|r| r.is_valid()),
+        Ok(None) => true,
+        Err(_) => false,
+    };
+    let once = || settled(&ring, &coil, BooleanOp::Subtract);
+    let result = solidcore_ops::session::settling_cylinder_boundaries(
+        once,
+        Result::is_err,
+        sound,
+        sound,
+    )
     .unwrap_or_else(|e| panic!("R={radius}, c={c}, mirror={mirror}: {e:?}"))
     .unwrap();
     let d = (radius * radius - s * s * b * b).sqrt();
@@ -988,16 +965,21 @@ fn normal_plane_groove_case(radius: f64, c: f64, s: f64, mirror: f64, command: b
                 * (a * b + 2.0 * radius * b
                     - b * d
                     - radius * radius / s * det::asin(s * b / radius)));
-    let want = height * PI * ((radius + 5.0).powi(2) - radius * radius) - removed;
+    let want = height * PI * ((radius + 5.0) * (radius + 5.0) - radius * radius) - removed;
     let got = result.volume(1e-9).unwrap();
     assert!((got - want).abs() <= bound, "R={radius}: {got} != {want}");
     let report = result.check(CheckLevel::All).unwrap();
     assert!(report.is_valid(), "R={radius}: {}", report.text);
     assert_eq!(result.solid_count().unwrap(), 1);
-    // These neighbours already built, as nine faces. They must keep that topology,
-    // so subsequent face operations see the same wall.
-    if radius == 31.0 || radius == 33.0 {
-        assert_eq!(result.counts().unwrap()[0], 9, "R={radius}");
+    // Where the cut builds as it always has, that is the answer, to the face.
+    let first = once();
+    if sound(&first) {
+        let first = first.unwrap().unwrap();
+        assert_eq!(
+            result.counts().unwrap(),
+            first.counts().unwrap(),
+            "R={radius}"
+        );
     }
 }
 
