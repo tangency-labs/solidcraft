@@ -3736,7 +3736,7 @@ impl Session {
         self.replacements = replacements;
         self.ids = ids;
         self.redo_watch = redo_watch;
-        self.note_redo_changes(&previous_doc, hidden);
+        self.note_redo_changes(&previous_doc, hidden, false);
         old
     }
 
