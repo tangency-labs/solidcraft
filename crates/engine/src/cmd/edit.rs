@@ -4080,6 +4080,27 @@ fn edge_chord(b: &solidcraft_doc::ModelBody) -> f64 {
     (b.body.size() * 2e-3).max(1e-3)
 }
 
+/// Faces or edges `wanted` of `b` as selected items, each at the point [`selection_item`] picks
+/// it at, found in one pass over the body however many there are. One with no point to stand for
+/// it (a degenerate face or edge) is left out.
+pub(super) fn picks_of(b: &solidcraft_doc::ModelBody, face: bool, wanted: &[usize]) -> Vec<Sel> {
+    if wanted.is_empty() {
+        return Vec::new();
+    }
+    let points: BTreeMap<usize, cad_values::Vec3> = if face {
+        solidcraft_doc::naming::face_spots(b).into_iter().enumerate().filter_map(|(i, spot)| Some((i, spot?.point))).collect()
+    } else {
+        b.body.edges(edge_chord(b)).unwrap_or_default().into_iter().map(|e| (e.index, e.mid)).collect()
+    };
+    let point = |i: &usize| Some((*i, *points.get(i).filter(|p| p.is_finite())?));
+    let body = || b.name.clone();
+    wanted
+        .iter()
+        .filter_map(point)
+        .map(|(index, point)| if face { Sel::Face { body: body(), index, point } } else { Sel::Edge { body: body(), index, point } })
+        .collect()
+}
+
 /// The most items a selection lists: `select.set` refuses more, and Select All lists the shown
 /// bodies up to this many. Above it Select All selects them as a scope
 /// ([`Session::selection_all_bodies`]) instead of a list.
@@ -4620,7 +4641,7 @@ fn step_selection(s: &mut Session, p: &Value, cmd: &str, grow: bool) -> Result<V
     }
     // What each body's faces, or edges, are after the steps, and the ones that came in.
     let mut after: BTreeMap<(String, bool), Vec<bool>> = BTreeMap::new();
-    let mut new: Vec<Value> = Vec::new();
+    let mut new: Vec<Sel> = Vec::new();
     for ((name, face), indices) in picked {
         let Some(body) = state.body(name) else { continue };
         let topology = body.body.topology();
@@ -4654,13 +4675,11 @@ fn step_selection(s: &mut Session, p: &Value, cmd: &str, grow: bool) -> Result<V
                 break;
             }
         }
-        let kind = if face { "face" } else { "edge" };
-        for (index, _) in on.iter().zip(&before).enumerate().filter(|(_, (now, was))| **now && !**was) {
-            if s.selection.len() + new.len() >= MAX_SELECTION {
-                return Err(bad(cmd, "too many items"));
-            }
-            new.push(json!({"type": kind, "body": name, "index": index}));
+        let wanted: Vec<usize> = on.iter().zip(&before).enumerate().filter(|(_, (now, was))| **now && !**was).map(|(index, _)| index).collect();
+        if s.selection.len() + new.len() + wanted.len() > MAX_SELECTION {
+            return Err(bad(cmd, "too many items"));
         }
+        new.extend(picks_of(body, face, &wanted));
         after.insert((name.to_string(), face), on);
     }
     if after.is_empty() {
@@ -4678,8 +4697,7 @@ fn step_selection(s: &mut Session, p: &Value, cmd: &str, grow: bool) -> Result<V
         .cloned()
         .collect();
     drop(state);
-    // An item with no point to stand for it (a degenerate face or edge) is left out.
-    selection.extend(new.into_iter().filter_map(|item| selection_item(s, item).ok()));
+    selection.extend(new);
     s.selection = selection;
     s.selection_all_bodies = false;
     s.refresh_display();

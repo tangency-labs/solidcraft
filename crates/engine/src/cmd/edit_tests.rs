@@ -3352,6 +3352,21 @@ fn a_selection_grows_to_its_neighbours_and_shrinks_from_its_rim() {
     assert_eq!(run(&mut s, "select.shrink", json!({}))["selected"], 1);
     assert_eq!(s.selection, one);
     assert_eq!(run(&mut s, "select.grow", json!({"steps": 3}))["selected"], 12);
+    // What comes in stands at the point `select.set` gives that face or edge.
+    for kind in ["face", "edge"] {
+        run(&mut s, "select.set", json!({"items":[{"type":kind,"body":"Block","index":0}]}));
+        run(&mut s, "select.grow", json!({"steps": 3}));
+        let grown = s.selection.clone();
+        let items: Vec<Value> = grown
+            .iter()
+            .filter_map(|x| match x {
+                Sel::Face { index, .. } | Sel::Edge { index, .. } => Some(json!({"type":kind,"body":"Block","index":index})),
+                _ => None,
+            })
+            .collect();
+        run(&mut s, "select.set", json!({"items": items}));
+        assert_eq!((s.selection.len(), &s.selection), (if kind == "face" { 6 } else { 12 }, &grown));
+    }
 
     for params in [json!({"steps": 0}), json!({"steps": 101}), json!({"steps": 1.5}), json!({"steps": 1, "body": "Block"})] {
         assert!(s.execute("select.grow", &params).is_err(), "{params}");
