@@ -592,7 +592,11 @@ fn beside_the_faces(
     }
     let mut faces = bl::faces(&beside, None)?;
     faces.retain(|&f| !stay.contains(&Some(EntityRef::Face(f))));
-    Ok(remove_faces(k, &mut beside, faces).map(|()| Some(beside)))
+    match remove_faces(k, &mut beside, faces) {
+        Ok(()) => Ok(Ok(Some(beside))),
+        Err(e) if e.is_cancelled() => Err(e),
+        Err(e) => Ok(Err(status(e))),
+    }
 }
 
 /// A body of copies of `b`'s `faces` alone, joined where they are joined in `b`.
