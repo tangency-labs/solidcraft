@@ -11,7 +11,8 @@
 //! The model is hostile until read: every id is looked up and refused where it names nothing, two
 //! things or a thing of another owner; numbers are checked where they are used; counts are capped
 //! as the STEP reader caps them. Each face, loop and coedge is used once, so the work grows with
-//! the model's size alone. A face no shell lists is refused, never left out.
+//! the model's size alone. A face no shell lists is refused, never left out, and one the assembly
+//! leaves out within the tolerance is named as not kept.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -85,23 +86,30 @@ pub fn from_neutral(given: &NeutralBody) -> Result<HandedOver<Body>> {
     let of_faces = originals(&given.faces, &r.ids.faces, "face")?;
     let of_edges = originals(&given.edges, &r.ids.edges, "edge")?;
     let from = faces;
+    let read: HashSet<usize> = from.iter().copied().flatten().collect();
+    let gone = left_out(&given.model.faces, &read, &of_faces)?;
     let (faces, made_faces) = against(&from, &of_faces);
     let (edges, made_edges) = against(&edges, &of_edges);
     let of_face = |f: usize, kind, why: String| Some(NotKept { item: Item::Face(*of_faces.get(&f)?), kind, reason: NotKeptReason::Other(why) });
     let mut not_kept: Vec<NotKept> = extrusions
         .into_iter()
+        .filter(|f| read.contains(f))
         .filter_map(|f| of_face(f, DefinitionKind::Extrusion, "solidcore's record has no extrusion, and holds its exact spline".into()))
         .collect();
     // Proved whatever the calling design builds with: a claim taken as stated is no proof.
     let (body, lost) = with_rigor(Rigor::Certified, || defined(&r, record, &from))?;
     not_kept.extend(lost.into_iter().filter_map(|(f, kind, why)| of_face(f, kind, why)));
+    not_kept.extend(gone);
     let held: HashSet<u64> = edges.iter().map(|(from, _)| *from).collect();
     for (index, edge) in given.model.edges.iter().enumerate() {
         let Some(id) = of_edges.get(&index) else { continue };
-        let lost = if !held.contains(id) && r.collapses(edge)? {
+        let lost = if held.contains(id) {
+            r.edge_form(edge)?
+        } else if r.collapses(edge)? {
             Some((DefinitionKind::Point, NotKeptReason::Other("solidcore's record has a vertex there, and no edge".into())))
         } else {
-            r.edge_form(edge)?
+            not_kept.push(no_edge(*id));
+            None
         };
         not_kept.extend(lost.map(|(kind, reason)| NotKept { item: Item::Edge(*id), kind, reason }));
     }
@@ -146,6 +154,25 @@ fn defined(r: &Reader<'_>, record: Brep, from: &[Option<usize>]) -> Result<(Body
             Ok((Body::from_record(with)?, listed(lost)))
         }
     }
+}
+
+/// The model's faces but those `read`, by index, as not kept: the assembly leaves out a face that
+/// bounds nothing at the tolerance.
+fn left_out(faces: &[model::Face], read: &HashSet<usize>, originals: &HashMap<usize, u64>) -> Result<Vec<NotKept>> {
+    let mut gone = Vec::new();
+    for (index, face) in faces.iter().enumerate().filter(|(i, _)| !read.contains(i)) {
+        let unnamed = || refused(format!("face {} bounds nothing at the tolerance, and no face of the original is named for it", face.id));
+        let item = Item::Face(*originals.get(&index).ok_or_else(unnamed)?);
+        let reason = NotKeptReason::Other("solidcore left the face out, as it bounds nothing at the tolerance".into());
+        gone.push(NotKept { item, kind: DefinitionKind::Whole, reason });
+    }
+    Ok(gone)
+}
+
+/// The original's edge `id` as not kept: no edge of the record is known to be it.
+fn no_edge(id: u64) -> NotKept {
+    let why = "solidcore has no edge known to be it: it has no length, is one with another within the tolerance, or was made again";
+    NotKept { item: Item::Edge(id), kind: DefinitionKind::Whole, reason: NotKeptReason::Other(why.into()) }
 }
 
 fn in_body(id: &str, e: KernelError) -> KernelError {
