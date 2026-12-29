@@ -387,6 +387,10 @@ fn run_auto(sk: &mut Sketch, doc: &mut solidcraft_doc::Document, p: &Value, datu
             }
         }
     }
+    // Curves meet at a corner where they share a point, and where each has its own held on the same
+    // place: two ends drawn on the sketch origin are both coincident with it (#43833).
+    let places = sk.coincident_groups();
+    let place = |p: usize| places.get(p).copied().unwrap_or(p);
     for i in 0..nc {
         for j in (i + 1)..nc {
             let (Some(ci), Some(cj)) = (sk.curves.get(i), sk.curves.get(j)) else { continue };
@@ -395,17 +399,18 @@ fn run_auto(sk: &mut Sketch, doc: &mut solidcraft_doc::Document, p: &Value, datu
                 continue;
             }
             let (Some((a0, a1)), Some((b0, b1))) = (ci.kind.ends(), cj.kind.ends()) else { continue };
-            let Some(sh) = [a0, a1].into_iter().find(|x| *x == b0 || *x == b1) else { continue };
-            let dir = |c: usize| -> Option<Vec2> {
+            let corner = [(a0, b0), (a0, b1), (a1, b0), (a1, b1)].into_iter().find(|(p, q)| place(*p) == place(*q));
+            let Some((end_i, end_j)) = corner else { continue };
+            let dir = |c: usize, end: usize| -> Option<Vec2> {
                 let k = sk.curves.get(c)?.kind.clone();
-                let q = sk.point(sh)?;
+                let q = sk.point(end)?;
                 match k {
                     CurveKind::Line { a, b } => (sk.point(b)? - sk.point(a)?).normalized(),
                     CurveKind::Arc { c, .. } => (q - sk.point(c)?).perp().normalized(),
                     _ => None,
                 }
             };
-            if let (Some(u), Some(v)) = (dir(i), dir(j))
+            if let (Some(u), Some(v)) = (dir(i, end_i), dir(j, end_j))
                 && u.cross(v).abs() <= atol.det_sin()
             {
                 attempt(sk, Tangent { a: i, b: j }, &mut dof);
