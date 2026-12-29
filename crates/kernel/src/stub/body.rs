@@ -2513,6 +2513,14 @@ pub fn thicken(_body: &Body, _thickness: f64, _symmetric: bool) -> Result<Body> 
     refused("thicken")
 }
 
+/// The sheet `body` thickened, the offsets of two nearly flat faces sharing the edge they meet in.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn thicken_creases_meet(_body: &Body, _thickness: f64, _symmetric: bool) -> Result<Body> {
+    refused("thicken")
+}
+
 /// `body` split by face `face` of `sheet` where it cuts.
 ///
 /// # Errors

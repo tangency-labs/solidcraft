@@ -1397,8 +1397,10 @@ fn nearly_flat_floors_beside_a_wall_thicken_in_every_order_they_were_joined_in()
 }
 
 /// #43010: the slab above, its floors turned by 0.01 to 0.45 degrees, with the 100 mm edge along the
-/// front of its underside rounded by 0.2, over the edge the two floors share: (1 - π/4)·0.2²·100 mm³
-/// less, and the mitre in the middle adds or takes less than 1e-4. The Fillet was refused wherever
+/// front of its underside rounded by 0.2, over the edge the two floors share. Under the wall's half
+/// 0.5 thick the turned floor's top lies at z = 0.5/cos a - x·tan a, so the wall is longer there by
+/// ∫(x·tan a - 0.5·(1/cos a - 1)) over 0 to 0.5: 60·(tan a/8 - (1/cos a - 1)/4) mm³ more than 7290. The
+/// round takes (1 - π/4)·0.2²·100, and its mitre in the middle less than 5e-5. The Fillet was refused wherever
 /// that shared edge lay beside the line the two lower faces meet in, which went by the order.
 #[test]
 fn a_fillet_runs_over_nearly_flat_floors_in_every_order_they_were_joined_in() {
@@ -1414,7 +1416,9 @@ fn a_fillet_runs_over_nearly_flat_floors_in_every_order_they_were_joined_in() {
             let body = s.model.state().body("Slab").unwrap_or_else(|| panic!("{what}: no slab")).body.clone();
             assert_eq!(solidcraft_kernel::failing_check(&body), Ok(solidcraft_kernel::Checked::Passed), "{what}");
             let volume = solidcraft_kernel::measure(&body).unwrap_or_else(|e| panic!("{e}")).volume;
-            assert!((volume - 7_290.0 - 7.5 * angle.to_radians() + round).abs() < 1e-4, "{what}: {volume}");
+            let (sin, cos) = cad_geom::det::sin_cos(angle.to_radians());
+            let want = 7_290.0 + 60.0 * (0.125 * sin / cos - 0.25 * (1.0 / cos - 1.0)) - round;
+            assert!((volume - want).abs() < 5e-5, "{what}: {volume}, not {want}");
         }
     }
 }

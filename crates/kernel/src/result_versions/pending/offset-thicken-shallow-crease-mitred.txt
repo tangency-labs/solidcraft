@@ -1,1 +1,0 @@
-offset: thickening a sheet beside others puts the edge between two flat faces that turn by less than half a degree where their offsets meet; it could be left beside both, and a fillet over it was refused (#43010)

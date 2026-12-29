@@ -4299,6 +4299,12 @@ pub enum FeatureKind {
         /// curves instead of offsetting the fitted surface in the kernel.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         form_planar_walls: Option<Vec<bool>>,
+        /// Where two flat faces of the sheet turn by less than half a degree beside another sheet,
+        /// their offsets share the edge they meet in, so a Fillet runs over it (#43010). Written for
+        /// every Thicken made since. Missing in older designs, whose edge stays where it was, so that
+        /// what a later feature picked on it is still there.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        creases_meet: bool,
         operation: Operation,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         targets: Vec<BodyName>,

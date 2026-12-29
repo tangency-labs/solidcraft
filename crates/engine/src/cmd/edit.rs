@@ -7276,6 +7276,10 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     {
         *form_half_walls = Some(saved.clone());
     }
+    // So does it keep where the edge between two nearly flat faces lies (#43010): later features picked it.
+    if let (FeatureKind::Thicken { creases_meet: before, .. }, FeatureKind::Thicken { creases_meet, .. }) = (&old.kind, &mut new.kind) {
+        *creases_meet = *before;
+    }
     // A perforation keeps its outline through an edit that names no sketch (the Perforate dialog has no outline).
     if let (FeatureKind::SheetPerforate { sketch: Some(before), profiles: picked, .. }, FeatureKind::SheetPerforate { sketch, profiles, .. }) =
         (&old.kind, &mut new.kind)

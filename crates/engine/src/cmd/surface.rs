@@ -1819,6 +1819,7 @@ fn thicken_body(s: &mut Session, p: &Value) -> Result<Value> {
         symmetric,
         form_half_walls,
         form_planar_walls,
+        creases_meet: true,
         operation,
         targets: targets.into_iter().map(BodyName).collect(),
         target_features,

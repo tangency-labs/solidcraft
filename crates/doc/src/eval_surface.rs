@@ -303,6 +303,7 @@ pub(super) fn eval(
             symmetric,
             form_half_walls,
             form_planar_walls,
+            creases_meet,
             operation,
             targets,
             target_features,
@@ -400,7 +401,8 @@ pub(super) fn eval(
                         (b, note)
                     };
                     let source = b.traced();
-                    let thickened = kernel::thicken(&source.body, t, *symmetric).map_err(|e| kernel::failure::and_said(e, &note))?;
+                    let thicken = if *creases_meet { kernel::thicken_creases_meet } else { kernel::thicken };
+                    let thickened = thicken(&source.body, t, *symmetric).map_err(|e| kernel::failure::and_said(e, &note))?;
                     if refined_form && let Err(original) = qualify_refined_thicken(&thickened) {
                         if !*symmetric || form_half_walls.is_some() {
                             return Err(original);

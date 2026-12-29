@@ -589,6 +589,21 @@ pub fn shell_with_walls(b: &Body, open: &[Vec3], thickness: f64) -> Result<(Body
 /// # Errors
 /// The kernel's refusal (a sheet that cannot be offset that far).
 pub fn thicken(body: &Body, thickness: f64, symmetric: bool) -> Result<Body> {
+    thickened(body, thickness, symmetric, || Solidcore.thicken(body, thickness, symmetric))
+}
+
+/// [`thicken`], and where two flat faces of the sheet turn by less than half a degree beside
+/// another sheet, their offsets share the edge they meet in, so a fillet runs over it
+/// (tangency-labs/solidcraft#43010). A kernel other than solidcore thickens as it does.
+///
+/// # Errors
+/// Those of [`thicken`].
+pub fn thicken_creases_meet(body: &Body, thickness: f64, symmetric: bool) -> Result<Body> {
+    thickened(body, thickness, symmetric, || solidcraft_kernel_solidcore::thicken_creases_meet(body, thickness, symmetric))
+}
+
+/// The sheet `body` thickened by the kernel the router asks, by `solidcore` where that is solidcore.
+fn thickened(body: &Body, thickness: f64, symmetric: bool, solidcore: impl FnOnce() -> Result<Body>) -> Result<Body> {
     if let Some(made) = held_body(body, OpKind::Thicken, |k, h| k.thicken(h, thickness, symmetric)) {
         return made;
     }
@@ -597,7 +612,7 @@ pub fn thicken(body: &Body, thickness: f64, symmetric: bool) -> Result<Body> {
         return made;
     }
     match which(OpKind::Thicken) {
-        Which::Solidcore => crate::held_kernel::reran(OpKind::Thicken.name(), || Solidcore.thicken(body, thickness, symmetric)),
+        Which::Solidcore => crate::held_kernel::reran(OpKind::Thicken.name(), solidcore),
     }
 }
 
