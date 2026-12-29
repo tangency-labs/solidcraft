@@ -130,7 +130,8 @@ pub struct Declared {
 
 /// The protocol the `FILE_SCHEMA` names `schemas` declare ([`p21::Exchange::schemas`]): the first of
 /// the first [`MAX_SCHEMAS`] names that is AP203, AP214 or AP242, compared without case. An AP242
-/// edition comes from the identifier after the name.
+/// edition comes from the identifier after the name, when nothing but blanks follows it: a second
+/// identifier or other text there leaves the edition open.
 ///
 /// [`p21::Exchange::schemas`]: super::p21::Exchange::schemas
 pub fn declared(schemas: &[String]) -> Declared {
@@ -138,21 +139,21 @@ pub fn declared(schemas: &[String]) -> Declared {
         let (name, identifier) = split(schema);
         let named = |names: &[&str]| names.iter().any(|n| n.eq_ignore_ascii_case(name));
         if name.eq_ignore_ascii_case(AP242) {
-            return Some(match identifier {
-                Identifier::Missing => warned(
+            Some(match identifier {
+                None => warned(
                     Protocol::Ap242(None),
                     "the file declares AP242 without its edition; it is read as AP242".into(),
                 ),
-                Identifier::Malformed(text) => warned(
-                    Protocol::Ap242(None),
-                    format!(
-                        "malformed AP242 identifier in FILE_SCHEMA: {} names no edition. The file is read as AP242",
-                        shown(text)
+                Some((id, after)) => match (edition(id), after) {
+                    (Some(edition), Some("")) => known(Protocol::Ap242(Some(edition))),
+                    (Some(_), Some(after)) => warned(
+                        Protocol::Ap242(None),
+                        format!(
+                            "the file declares AP242 with more text after its identifier, {}, so its edition is not clear; it is read as AP242",
+                            shown(after)
+                        ),
                     ),
-                ),
-                Identifier::Present(id) => match edition(id) {
-                    Some(edition) => known(Protocol::Ap242(Some(edition))),
-                    None => warned(
+                    _ => warned(
                         Protocol::Ap242(None),
                         format!(
                             "the file declares AP242 with the identifier {{ {} }}, which names no edition known here; it is read as AP242",
@@ -160,25 +161,14 @@ pub fn declared(schemas: &[String]) -> Declared {
                         ),
                     ),
                 },
-            });
-        }
-        let protocol = if named(&AP203) {
-            Protocol::Ap203
+            })
+        } else if named(&AP203) {
+            Some(known(Protocol::Ap203))
         } else if named(&AP214) {
-            Protocol::Ap214
+            Some(known(Protocol::Ap214))
         } else {
-            return None;
-        };
-        Some(match identifier {
-            Identifier::Malformed(text) => warned(
-                protocol,
-                format!(
-                    "malformed {protocol} identifier in FILE_SCHEMA: {}. The file is read as {protocol}",
-                    shown(text)
-                ),
-            ),
-            Identifier::Missing | Identifier::Present(_) => known(protocol),
-        })
+            None
+        }
     });
     known.unwrap_or_else(|| {
         let warning = match schemas.first().map(|s| s.trim()).filter(|s| !s.is_empty()) {
@@ -265,29 +255,20 @@ fn warned(protocol: Protocol, warning: String) -> Declared {
     }
 }
 
-enum Identifier<'a> {
-    Missing,
-    Present(&'a str),
-    Malformed(&'a str),
-}
-
-/// A schema name and its optional identifier. Exactly one pair of braces must enclose
-/// the entire suffix of this string. Keep malformed text intact for the warning.
-fn split(schema: &str) -> (&str, Identifier<'_>) {
-    let schema = schema.trim();
-    let Some((name, suffix)) = schema
-        .find(['{', '}'])
-        .and_then(|i| schema.split_at_checked(i))
-    else {
-        return (schema, Identifier::Missing);
-    };
-    let identifier = match suffix.strip_prefix('{').and_then(|s| s.strip_suffix('}')) {
-        Some(id) if !id.trim().is_empty() && !id.contains(['{', '}']) => {
-            Identifier::Present(id.trim())
+/// A schema's name and its identifier, both trimmed: the text inside the braces, and what follows
+/// the `}` that closes it. `None` there means it isn't closed: such an identifier names no edition,
+/// but is shown in the warning.
+fn split(schema: &str) -> (&str, Option<(&str, Option<&str>)>) {
+    match schema.split_once('{') {
+        Some((name, rest)) => {
+            let identifier = match rest.split_once('}') {
+                Some((inside, after)) => (inside.trim(), Some(after.trim())),
+                None => (rest.trim(), None),
+            };
+            (name.trim(), Some(identifier))
         }
-        _ => Identifier::Malformed(suffix),
-    };
-    (name.trim_end(), identifier)
+        None => (schema.trim(), None),
+    }
 }
 
 /// The AP242 edition an identifier's arcs name, if it names one.
@@ -381,24 +362,6 @@ mod tests {
     }
 
     #[test]
-    fn malformed_identifiers_warn_for_ap203_and_ap214() {
-        for schema in [
-            "AUTOMOTIVE_DESIGN }",
-            "AUTOMOTIVE_DESIGN } { 1 0 10303 214 1 1 1 1 }",
-            "CONFIG_CONTROL_DESIGN }",
-            "CONFIG_CONTROL_DESIGN { 1 0 10303 403 2 1 2",
-            "AUTOMOTIVE_DESIGN { 1 0 10303 214 1 1 1 1 } X",
-            "CONFIG_CONTROL_DESIGN { 1 } { 2 }",
-        ] {
-            let warning = of(&[schema]).warning.unwrap();
-            assert!(
-                warning.contains("malformed") && warning.contains("FILE_SCHEMA"),
-                "{schema}"
-            );
-        }
-    }
-
-    #[test]
     fn names_ignore_case_and_spaces() {
         let third = known(Protocol::Ap242(Some(Ap242Edition::Third)));
         for schema in [
@@ -417,35 +380,6 @@ mod tests {
         let d = of(&["AP242_MANAGED_MODEL_BASED_3D_ENGINEERING_MIM_LF"]);
         assert_eq!(d.protocol, Protocol::Ap242(None));
         assert!(d.warning.is_some_and(|w| w.contains("without its edition")));
-    }
-
-    #[test]
-    fn one_ap242_string_must_end_after_one_identifier() {
-        let fourth = ap242("1 0 10303 442 7 1 4");
-        let other = "{ 1 0 10303 442 9 1 4 }";
-        for schema in [
-            format!("{fourth} {other}"),
-            format!("{fourth} X"),
-            format!("{AP242} {other} {{ 1 0 10303 442 7 1 4 }}"),
-            format!("{fourth}}}"),
-            format!("{fourth}{{"),
-            format!("{AP242} {{ {{ 1 0 10303 442 7 1 4 }} }}"),
-            format!("{AP242} }}"),
-            format!("{fourth} {}", "é".repeat(10_000)),
-        ] {
-            let d = of(&[&schema]);
-            assert_eq!(d.protocol, Protocol::Ap242(None), "{schema}");
-            let warning = d.warning.unwrap();
-            assert!(warning.contains("malformed") && warning.contains("FILE_SCHEMA"));
-            assert!(!warning.contains("edition 4") && warning.chars().count() < MAX_SHOWN + 200);
-        }
-        let e4 = known(Protocol::Ap242(Some(Ap242Edition::Fourth)));
-        assert_eq!(of(&[&format!("{fourth}   \t")]), e4);
-        assert_eq!(of(&[&fourth, "AUTOMOTIVE_DESIGN"]), e4);
-        assert_eq!(
-            of(&["AUTOMOTIVE_DESIGN", &format!("{fourth} X")]),
-            known(Protocol::Ap214)
-        );
     }
 
     #[test]
@@ -552,6 +486,55 @@ mod tests {
         }
     }
 
+    /// Text after the identifier's `}` was dropped, so a second edition there went unseen (#42351).
+    #[test]
+    fn text_after_a_known_identifier_is_read_with_a_warning() {
+        let seven = ap242("1 0 10303 442 7 1 4");
+        for after in [
+            "{ 1 0 10303 442 9 1 4 }",
+            "{ 1 0 10303 442 4 1 4 }",
+            "X",
+            "}",
+            "{",
+        ] {
+            for schema in [format!("{seven} {after}"), format!("{seven}{after}  ")] {
+                let d = of(&[&schema]);
+                assert_eq!(d.protocol, Protocol::Ap242(None), "{schema}");
+                let says = format!("more text after its identifier, {after}, so");
+                assert!(d.warning.is_some_and(|w| w.contains(&says)), "{schema}");
+            }
+        }
+        // An unknown identifier is named itself, whatever follows it.
+        let d = of(&[&format!(
+            "{} {{ 1 0 10303 442 7 1 4 }}",
+            ap242("1 0 10303 442 9 1 4")
+        )]);
+        assert_eq!(d.protocol, Protocol::Ap242(None));
+        assert!(
+            d.warning
+                .is_some_and(|w| w.contains("442 9 1 4 }, which names no edition"))
+        );
+    }
+
+    /// Blanks after the identifier, and further names in the list, say nothing about the edition.
+    /// AP203 and AP214 are known by name, whatever follows it.
+    #[test]
+    fn blanks_and_further_names_after_a_known_identifier_are_harmless() {
+        let fourth = known(Protocol::Ap242(Some(Ap242Edition::Fourth)));
+        let seven = ap242("1 0 10303 442 7 1 4");
+        for blanks in ["", " ", "    ", "\t", "\r\n"] {
+            assert_eq!(of(&[&format!("{seven}{blanks}")]), fourth, "{blanks:?}");
+        }
+        let nine = ap242("1 0 10303 442 9 1 4");
+        for next in ["AUTOMOTIVE_DESIGN", "X", nine.as_str()] {
+            assert_eq!(of(&[&seven, next]), fourth, "{next}");
+        }
+        for (name, protocol) in [(AP203[0], Protocol::Ap203), (AP214[0], Protocol::Ap214)] {
+            let schema = format!("{name} {{ 1 0 10303 214 1 1 1 1 }} X");
+            assert_eq!(of(&[&schema]), known(protocol), "{schema}");
+        }
+    }
+
     #[test]
     fn unknown_or_missing_schema_is_read_with_a_warning() {
         for (schemas, says) in [
@@ -646,13 +629,16 @@ mod tests {
                     w.chars().count()
                 );
             }
-            // The first schema decides when it is AP242 with a known identifier.
+            // The first schema decides when it is AP242 with a known identifier: its edition when
+            // nothing follows, else none.
             if let Some(first) = schemas.first()
-                && let (name, Identifier::Present(id)) = split(first)
+                && let (name, Some((id, Some(after)))) = split(first)
                 && name.eq_ignore_ascii_case(AP242)
                 && let Some(edition) = edition(id)
             {
-                assert_eq!(d, known(Protocol::Ap242(Some(edition))), "{first:?}");
+                let edition = after.is_empty().then_some(edition);
+                assert_eq!(d.protocol, Protocol::Ap242(edition), "{first:?}");
+                assert_eq!(d.warning.is_none(), edition.is_some(), "{first:?}");
             }
         }
     }

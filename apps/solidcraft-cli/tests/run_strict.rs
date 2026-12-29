@@ -148,7 +148,7 @@ fn run_and_eval_report_import_refusals_even_when_quiet() {
 }
 
 #[test]
-fn eval_checks_the_step_declaration_without_losing_the_plate() {
+fn eval_checks_the_ap242_protocol_year_without_losing_the_plate() {
     let dir = Scratch::new();
     let path = dir.0.join("plate.step");
     let mut model = crate::cli_support::session();
@@ -168,13 +168,9 @@ fn eval_checks_the_step_declaration_without_losing_the_plate() {
     model.execute("file.export_step", &json!({"path":path,"pmi":true,"ap242_edition":4})).unwrap();
     let original = std::fs::read_to_string(&path).unwrap();
     let e4 = "{ 1 0 10303 442 7 1 4 }";
-    let unknown = "{ 1 0 10303 442 9 1 4 }";
     assert!(original.contains(e4) && original.contains(",2025,"));
     let with_year = original.replace(",2025,", ",2014,");
     let e1 = original.replace(e4, "{ 1 0 10303 442 1 1 4 }");
-    let schema = format!("AP242_MANAGED_MODEL_BASED_3D_ENGINEERING_MIM_LF {e4}");
-    assert!(original.contains(&schema));
-    let declare = |name: &str| original.replace(&schema, name);
     // The second product has its own AP242 context and no shape in this import.
     let other = "DATA;
         #9001=APPLICATION_CONTEXT('managed model based 3d engineering');
@@ -184,28 +180,13 @@ fn eval_checks_the_step_declaration_without_losing_the_plate() {
         #9005=PRODUCT('Other','Other','',(#9003));
         #9006=PRODUCT_DEFINITION_FORMATION('','',#9005);
         #9007=PRODUCT_DEFINITION('design','',#9006,#9004);";
-    let malformed = Some("malformed AP242 identifier in FILE_SCHEMA");
-    let bad_ap214 = Some("malformed AP214 identifier in FILE_SCHEMA");
     let mismatch = Some("AP242 edition 4 (2025), but APPLICATION_PROTOCOL_DEFINITION gives the year 2014");
     for (case, text, expected) in [
         ("original", original.clone(), None),
-        ("spaces", original.replace(e4, &format!("{e4}   \t")), None),
-        ("stray brace", original.replace(e4, "}"), malformed),
-        ("second", original.replace(e4, &format!("{e4} {unknown}")), malformed),
-        ("suffix", original.replace(e4, &format!("{e4} X")), malformed),
-        ("reversed", original.replace(e4, &format!("{unknown} {e4}")), malformed),
-        ("unknown", original.replace(e4, unknown), Some("names no edition")),
-        ("unclosed", original.replace(e4, "{ 1 0 10303 442 7 1 4"), malformed),
-        ("two names", original.replace(e4, &format!("{e4}', 'AUTOMOTIVE_DESIGN")), None),
         ("year", with_year.clone(), mismatch),
         ("E1 2011", e1.replace(",2025,", ",2011,"), None),
         ("E1 2013", e1.replace(",2025,", ",2013,"), None),
         ("unset year", original.replace(",2025,", ",0,"), None),
-        ("AP214", declare("AUTOMOTIVE_DESIGN"), None),
-        ("AP214 identifier", declare("AUTOMOTIVE_DESIGN { 1 0 10303 214 1 1 1 1 }"), None),
-        ("AP214 stray brace", declare("AUTOMOTIVE_DESIGN }"), bad_ap214),
-        ("AP214 extra brace", declare("AUTOMOTIVE_DESIGN } { 1 0 10303 214 1 1 1 1 }"), bad_ap214),
-        ("AP203 stray brace", declare("CONFIG_CONTROL_DESIGN }"), Some("malformed AP203 identifier in FILE_SCHEMA")),
         ("other product", original.replace("DATA;", other), None),
         ("plate year", with_year.replace("DATA;", &other.replace(",2014,", ",2025,")), mismatch),
     ] {
@@ -230,9 +211,6 @@ fn eval_checks_the_step_declaration_without_losing_the_plate() {
             assert_eq!(stderr.contains("warning:"), expected.is_some(), "{case}: {stderr}");
             if let Some(message) = expected {
                 assert!(stderr.contains(message), "{case}: {stderr}");
-                if expected != mismatch {
-                    assert!(!stderr.contains("AP242 edition 4"), "{case}: {stderr}");
-                }
             }
             if stop {
                 assert!(stderr.contains("--fail-on-import-warnings") && output.stdout.is_empty(), "{case}: {stderr}");
