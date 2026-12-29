@@ -89,6 +89,8 @@ fn running_command(app: &SolveApp) -> Option<String> {
         (Some(tool), _) => Some(tool.cmd.to_string()),
         // Create Sketch never lands in last_command (it is not repeatable).
         (None, Some(d)) if matches!(d.kind, crate::dialogs::Kind::Sketch) => Some("sketch.create".to_string()),
+        // Edit Fillet and Edit Slot open from the context menu, so the last command is another one.
+        (None, Some(d)) if crate::sketch_modify_ui::edits_placed(&d.kind) => d.command().map(str::to_string),
         (None, Some(_)) => app.last_command.as_ref().map(|(id, _)| id.clone()),
         _ => None,
     }

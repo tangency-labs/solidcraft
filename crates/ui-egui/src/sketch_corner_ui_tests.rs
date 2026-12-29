@@ -1106,8 +1106,10 @@ fn placed_rounds_are_changed_from_their_context_menu() {
     assert!(h.app.dialog.is_none(), "{:?}", h.app.status);
     assert_eq!(h.app.session.undo.len(), undo + 1);
     assert_eq!(shapes(&h), [RoundShape::LeadIn { reach: 1.91 }; 2]);
+    h.app.last_command = Some(("sketch.chamfer.equal_distance".into(), "Chamfer".into()));
     assert!(edit_rounds(&mut h.app, &rounds));
     assert_eq!(opened(&h), (ROUND_CURVATURE, "1".into()));
+    assert!(!crate::toolbar::shows_pressed(&h.app, "sketch.chamfer.equal_distance"), "the last command's button is not lit");
     set(&mut h, "0.3");
     apply(&mut h);
     assert!(h.app.dialog.is_none(), "{:?}", h.app.status);
@@ -1194,8 +1196,10 @@ fn placed_slots_are_changed_from_their_context_menu() {
     assert!(h.app.dialog.is_none(), "{:?}", h.app.status);
     assert_eq!(h.app.session.undo.len(), undo + 1);
     assert_eq!(shapes(&h), [RoundShape::LeadIn { reach: 1.91 }; 2]);
+    h.app.last_command = Some(("sketch.chamfer.equal_distance".into(), "Chamfer".into()));
     assert!(edit_slots(&mut h.app, &named));
     assert_eq!(opened(&h), (ROUND_CURVATURE, "1".into()));
+    assert!(!crate::toolbar::shows_pressed(&h.app, "sketch.chamfer.equal_distance"), "the last command's button is not lit");
     h.frames(2);
     retype(&mut h, "dialog:ui.fillet_lead_in", "0.3");
     h.frames(2);

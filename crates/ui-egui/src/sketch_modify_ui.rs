@@ -994,6 +994,11 @@ pub(crate) fn command(k: &Mod) -> &'static str {
     }
 }
 
+/// Whether `kind` is Edit Fillet or Edit Slot, the windows on what is already in the sketch.
+pub(crate) fn edits_placed(kind: &Kind) -> bool {
+    matches!(kind, Kind::SketchModify(Mod::Rounds { .. } | Mod::Slots { .. }))
+}
+
 /// Repeatable operations offer Apply for another selection, with the same typed values.
 pub(crate) fn repeatable(k: &Mod) -> bool {
     matches!(k, Mod::Offset { .. } | Mod::Mirror | Mod::PatternRect { .. } | Mod::PatternCirc { .. } | Mod::Divide { .. })
