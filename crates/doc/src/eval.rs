@@ -27870,8 +27870,13 @@ fn feature_tools_with_constructor(
                 let one_sided = extent.one_sided_direction.filter(|_| direction == crate::Direction::Symmetric && extent.distance2.is_none());
                 if let (Some(thin), false) = (thin, close_ends.is_none()) {
                     // `a` is where the extrude starts, but for a negative direction with no second side,
-                    // whose far end `extent_sides` gives first.
-                    let starts_high = if direction == crate::Direction::Negative && extent.distance2.is_none() { b > a } else { a > b };
+                    // whose far end `extent_sides` gives first. A symmetric one runs both ways from the
+                    // sketch: its start is its low end, whatever the sign of its distance.
+                    let starts_high = match (direction, &extent.distance2) {
+                        (crate::Direction::Symmetric, None) => false,
+                        (crate::Direction::Negative, None) => b > a,
+                        _ => a > b,
+                    };
                     let (inside, outside) = thin_distances(vals, thin)?;
                     let closed = if starts_high { [close_ends.end(), close_ends.start()] } else { [close_ends.start(), close_ends.end()] };
                     let span = (run_lo + off, run_hi + off);

@@ -924,6 +924,7 @@ fn a_closed_wall_is_closed_at_the_ends_asked_for() {
     let one = json!({"distance": 10});
     let negative = json!({"distance": 10, "direction": "negative"});
     let symmetric = json!({"distance": 10, "direction": "symmetric"});
+    let symmetric_below = json!({"distance": -10, "direction": "symmetric"});
     let two = json!({"distance": 6, "distance2": 4});
     let two_negative = json!({"distance": 6, "distance2": 4, "direction": "negative"});
     let below = json!({"distance": -10});
@@ -932,6 +933,7 @@ fn a_closed_wall_is_closed_at_the_ends_asked_for() {
         (&one, 0.0, true),
         (&negative, -10.0, false),
         (&symmetric, -5.0, true),
+        (&symmetric_below, -5.0, true),
         (&two, -4.0, true),
         (&two_negative, -6.0, false),
         (&below, -10.0, false),

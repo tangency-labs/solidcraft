@@ -1485,7 +1485,7 @@ impl JsonSchema for ThinEndsParam {
     fn json_schema(_: &mut SchemaGenerator) -> Schema {
         enum_schema(
             &["none", "start", "end", "both"],
-            "Which ends of a thin wall are closed: none (the default), start (the end at the sketch), end (the far end) or both. Matching ignores case and surrounding spaces.",
+            "Which ends of a thin wall are closed: none (the default), start (the end at the sketch, with two sides the second side's end, with symmetric the low end), end (the other end) or both. Matching ignores case and surrounding spaces.",
         )
     }
 }
