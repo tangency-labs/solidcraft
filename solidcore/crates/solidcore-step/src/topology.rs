@@ -2204,13 +2204,13 @@ fn projection_resolution(t: f64) -> f64 {
 /// `S` is bounded from the derivative's control points (Piegl and Tiller, The NURBS Book,
 /// eqs. 3.4 and 4.8): a spline's derivative is `Σ N_{i,p-1} p (P_{i+1} − P_i) / Δ_i` with
 /// `Δ_i = t_{i+p+1} − t_{i+1}` (terms with `Δ_i = 0` vanish), so `|C'| ≤ max p |P_{i+1} − P_i| / Δ_i`;
-/// a rational one's is `Σ N_{i,p-1} p (w_{i+1} (P_{i+1} − C) − w_i (P_i − C)) / (Δ_i W)`. Term `i`
+/// a rational one's is `Σ N_{i,p-1} p (w_{i+1} (P_{i+1} − P_i) + (w_{i+1} − w_i) (P_i − C)) / (Δ_i W)`. Term `i`
 /// is nonzero only on the knot spans `j = i + 1 ..= i + p`, where `C` lies in the hull of
 /// `P_{j-p} ..= P_j` and `W ≥ min w_{j-p ..= j}` (positive weights); both index ranges lie in
-/// `i + 1 − p ..= i + p`, so `|C'| ≤ max p (w_i + w_{i+1}) D_i / (Δ_i m_i)`, with `D_i` the
+/// `i + 1 − p ..= i + p`, so `|C'| ≤ max p (w_{i+1} |P_{i+1} − P_i| + |w_{i+1} − w_i| D_i) / (Δ_i m_i)`, with `D_i` the
 /// diagonal of the box of `P_{i+1-p} ..= P_{i+p}` and `m_i` their least weight (local, so a long
-/// rational curve's bound is not its whole extent over each span). The bound is raised by 16 ε,
-/// past the rounding of the at most 16 operations behind each term (γ_16 is below 8.1 ε). A curve whose bound is not finite is refused (only a file whose spans are far
+/// rational curve's bound is not its whole extent over each span). The bound is raised by 64 ε
+/// to cover rounding in the local distances, weights and each term. A curve whose bound is not finite is refused (only a file whose spans are far
 /// below any rounding of its points gets one).
 fn resolvable(curve: BCurve) -> R<BCurve> {
     let (knots, points, weights): (&[f64], Vec<Vec3>, Option<Vec<f64>>) = match &curve {
@@ -2227,7 +2227,7 @@ fn resolvable(curve: BCurve) -> R<BCurve> {
     let p = degree as f64;
     // The rational bound's factor `D_i / min w` over the points `i + 1 − p ..= i + p` (weights
     // are positive, `check_values`).
-    let spread = |w: &[f64], i: usize| -> Option<f64> {
+    let spread = |w: &[f64], i: usize| -> Option<(f64, f64)> {
         let (from, to) = ((i + 1).saturating_sub(degree), (i + degree).min(n.saturating_sub(1)));
         let (near, weights) = (points.get(from..=to)?, w.get(from..=to)?);
         let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
@@ -2239,7 +2239,7 @@ fn resolvable(curve: BCurve) -> R<BCurve> {
             }
         }
         let least = weights.iter().copied().fold(f64::INFINITY, f64::min);
-        Some(v3(hi).dist(v3(lo)) / least)
+        Some((v3(hi).dist(v3(lo)), least))
     };
     let mut speed: f64 = 0.0;
     for (i, pair) in points.windows(2).enumerate() {
@@ -2252,13 +2252,13 @@ fn resolvable(curve: BCurve) -> R<BCurve> {
         let term = match &weights {
             None => p * b.dist(*a) / span,
             Some(w) => {
-                let (Some(wa), Some(wb), Some(d)) = (w.get(i), w.get(i + 1), spread(w, i)) else { continue };
-                p * (wa + wb) * d / span
+                let (Some(wa), Some(wb), Some((d, least))) = (w.get(i), w.get(i + 1), spread(w, i)) else { continue };
+                p * (wb * b.dist(*a) + (wb - wa).abs() * d) / (span * least)
             }
         };
         speed = speed.max(term);
     }
-    let speed = speed * (1.0 + 16.0 * f64::EPSILON);
+    let speed = speed * (1.0 + 64.0 * f64::EPSILON);
     if !speed.is_finite() {
         return Err("a B-spline curve too fast in its own parameter to rescale".into());
     }
