@@ -1562,7 +1562,7 @@ enum PlaneCrossing {
     /// The ray's segment passes the plane farther off than the reach: no point.
     Clear,
     /// The segment crosses the surface at these points (a plane once, a cylinder's side at
-    /// most twice), none of them within the reach of the segment's ends.
+    /// most twice, a torus at most four times), none of them within the reach of the segment's ends.
     At(Vec<Point3>),
     /// As [`Self::At`], on a sphere. At a pole the face's own classifier may not place a point,
     /// so one it does not know is the B-rep's boundary solve to place, as a solve's is.
@@ -1601,11 +1601,11 @@ fn round_crossing(
     }
 }
 
-/// Where `ray`, over `0..far`, crosses the surface face `f` lies on, in closed form, for a
-/// plane, a cylinder or a sphere: [`PlaneCrossing::Clear`] when it does not come within `reach` of it
-/// there, [`PlaneCrossing::At`] the crossings. [`PlaneCrossing::Solve`] (the solves decide) for a
+/// Where `ray`, over `0..far`, crosses the surface face `f` lies on, without a solve, for a
+/// plane, a cylinder, a sphere or a torus: [`PlaneCrossing::Clear`] when it does not come within
+/// `reach` of it there, [`PlaneCrossing::At`] the crossings. [`PlaneCrossing::Solve`] (the solves decide) for a
 /// face on any other surface; a ray lying within about 3° of a plane (`|n·d| < 0.05`) or of a
-/// cylinder's axis, or passing within `reach` of a cylinder's side without crossing it clearly,
+/// cylinder's axis, or passing within `reach` of a round side without crossing it clearly,
 /// where the solves find stretches and grazes ([`crate::surface::cone::Cone::line_crossings`]);
 /// and a crossing within `reach` of either end of the segment. Whether a crossing is on the face
 /// is the face's to say ([`face_class`]).
@@ -1626,6 +1626,10 @@ fn plane_crossing(b: &Brep, f: FaceId, ray: Ray, far: f64, reach: f64) -> Result
         SurfaceKind::Sphere(sphere) => {
             let at = sphere.line_crossings(ray.origin, ray.direction, reach);
             return Ok(round_crossing(at, ray, far, reach, PlaneCrossing::OnSphere));
+        }
+        SurfaceKind::Torus(torus) => {
+            let at = torus.line_crossings(ray.origin, ray.direction, reach);
+            return Ok(round_crossing(at, ray, far, reach, PlaneCrossing::At));
         }
         _ => return Ok(PlaneCrossing::Solve),
     };
@@ -3463,6 +3467,73 @@ mod tests {
             }
         }
         assert!(told > 60, "{told}");
+    }
+
+    /// A torus is crossed without a solve (`Torus::line_crossings`): rays through a ring of radii
+    /// 10 and 3 enter and leave it where its section's circle says, across it at `10 ± √(9 - z²)`
+    /// on both sides of the axis (its seam among them) and along the axis at `±√(9 - (x - 10)²)`.
+    #[test]
+    fn rays_enter_and_leave_a_ring_where_its_section_says() {
+        let mut k = Kernel::default();
+        let mut ring =
+            crate::primitive::api_primitives::create_torus(&mut k, Point3::ZERO, 10.0, 3.0)
+                .unwrap();
+        let mut told = 0;
+        for i in -11..=11 {
+            let z = f64::from(i) * 0.25;
+            let half = (9.0 - z * z).sqrt();
+            let across = [20.0 - half, 20.0 + half, 40.0 - half, 40.0 + half];
+            let along = [20.0 - half, 20.0 + half];
+            for (o, d, want) in [
+                (
+                    Point3::new(-30.0, 0.0, z),
+                    Vec3::new(1.0, 0.0, 0.0),
+                    across.as_slice(),
+                ),
+                (
+                    Point3::new(0.0, 30.0, z),
+                    Vec3::new(0.0, -1.0, 0.0),
+                    across.as_slice(),
+                ),
+                (
+                    Point3::new(10.0 + z, 0.0, 20.0),
+                    Vec3::new(0.0, 0.0, -1.0),
+                    along.as_slice(),
+                ),
+                (
+                    Point3::new(0.0, -10.0 + z, -20.0),
+                    Vec3::new(0.0, 0.0, 1.0),
+                    along.as_slice(),
+                ),
+            ] {
+                let ray = Ray::new(o, d).unwrap();
+                let face = bp1::faces(&ring, None).unwrap()[0];
+                assert!(matches!(
+                    plane_crossing(&ring, face, ray, 80.0, 1e-3).unwrap(),
+                    PlaneCrossing::At(at) if at.len() == want.len()
+                ));
+                let hits = face_hits(&k, &mut ring, ray).unwrap();
+                assert_eq!(hits.len(), want.len(), "{o:?} {d:?}: {hits:?}");
+                for (n, (hit, want)) in hits.iter().zip(want).enumerate() {
+                    assert!((hit.distance - want).abs() < 1e-9, "{o:?} {d:?}: {hits:?}");
+                    assert!(
+                        hit.enters.is_none_or(|e| e == (n % 2 == 0)),
+                        "{o:?} {d:?}: {hits:?}"
+                    );
+                    told += usize::from(hit.enters.is_some());
+                }
+            }
+        }
+        assert!(told > 60, "{told}");
+        // beside the ring, over it and through its hole: nothing
+        for (o, d) in [
+            (Point3::new(-30.0, 13.5, 0.0), Vec3::new(1.0, 0.0, 0.0)),
+            (Point3::new(-30.0, 0.0, 3.5), Vec3::new(1.0, 0.0, 0.0)),
+            (Point3::new(2.0, 1.0, 30.0), Vec3::new(0.0, 0.0, -1.0)),
+        ] {
+            let hits = face_hits(&k, &mut ring, Ray::new(o, d).unwrap()).unwrap();
+            assert!(hits.is_empty(), "{o:?} {d:?}: {hits:?}");
+        }
     }
 
     /// A hit placed inside its face by the face's own classifier ([`face_class`]) is one the
