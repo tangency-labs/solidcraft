@@ -279,7 +279,7 @@ fn what_is_kept_on_a_standard_parts_faces_follows_change_part_size() {
             let i = solidcraft_doc::appearance::face_index_at(b, Vec3::new(0.0, height * 0.6, height)).unwrap();
             face_names(b)[i].clone()
         };
-        assert_eq!(coloured(&s, "Body1"), [now.clone()], "{change}");
+        assert_eq!(coloured(&s, "Body1"), std::slice::from_ref(&now), "{change}");
         assert_ne!(before, [now], "{change}: the features were built again");
         run(&mut s, "edit.undo", json!({}));
         assert_eq!((read(&mut s), coloured(&s, "Body1")), (all_ok(4), before), "{change}: undone");
