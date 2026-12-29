@@ -7118,7 +7118,8 @@ fn an_import_cancelled_in_its_mesh_check_is_no_import_with_faces_missing() {
     // A text of its own, as the first read above is kept.
     let text = format!("{text}\n");
     let late = StopAtQuestion::new(whole.asked() / 2);
-    assert!(crate::watch::watching(late, || step_import_shared(&text)).is_err());
+    let said = crate::watch::watching(late, || step_import_shared(&text).map(|_| ())).unwrap_err().to_string();
+    assert!(said.contains("cancelled"), "{said}");
     let again = step_import_shared(&text).unwrap();
     assert_eq!((again.bodies[0].body.face_count(), &again.warnings), (faces, &warnings));
 }

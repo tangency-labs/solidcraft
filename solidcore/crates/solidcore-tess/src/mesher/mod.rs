@@ -2987,6 +2987,10 @@ fn relax_crowded_faces(
             ..*rules
         };
         for e in crowded {
+            // Told to stop: [`prepare`] refuses the plan next.
+            if crate::stop::asked() {
+                return kept;
+            }
             let Some(&(_, h)) = jobs.get(e) else { continue };
             // A coarser angle lets a chord sag up to the tolerance; on a band narrower than that
             // (a thread's flank) the chords of its two sides would cross and its triangles fold
@@ -3088,6 +3092,10 @@ fn keep_narrow_faces_open(
     let thin = thin_loop_edges(b, nodes);
     let mut kept = Vec::new();
     for (e, &gap) in gaps.iter().enumerate() {
+        // Told to stop: [`prepare`] refuses the plan next.
+        if crate::stop::asked() {
+            break;
+        }
         // A loop of fewer than three segments (a lens of two arcs) is split evenly on all its
         // edges by [`split_thin_loops`]; a node added to one of them here would make it a
         // triangle with one straight side, which can cross the bent one.

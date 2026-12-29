@@ -60,14 +60,14 @@ pub(crate) fn scoped<R>(stop: Current, f: impl FnOnce() -> R) -> R {
 
 /// Whether this thread's planning is to stop (`false` when nobody can stop it).
 pub(crate) fn asked() -> bool {
-    // Asked with nothing borrowed, so the question may itself make a plan.
     let Some(stop) = current().0 else {
         return false;
     };
     if stop.told.load(Ordering::Relaxed) {
         return true;
     }
-    let yes = (stop.ask)();
+    // Under no question of its own, so that one that plans something does not ask itself again.
+    let yes = scoped(Current::default(), || (stop.ask)());
     if yes {
         stop.told.store(true, Ordering::Relaxed);
     }
