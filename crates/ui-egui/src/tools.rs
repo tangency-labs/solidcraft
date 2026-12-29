@@ -1012,13 +1012,13 @@ pub fn place(app: &mut SolveApp, p: (Vec2, Option<String>)) {
         }
         if tool.pts.len() >= 2 {
             let (a, b) = (tool.pts[tool.pts.len() - 2].clone(), tool.pts[tool.pts.len() - 1].clone());
-            let angled = crate::sketch_dims::has_locked(&tool, "Angle");
+            let infer = app.preferences.sketch_infer_constraints && !crate::sketch_dims::has_locked(&tool, "Angle");
             let dimensioned = tool.dims.iter().any(crate::sketch_dims::is_typed);
-            if let Ok(v) = draw(app, &tool, json!({"points": [arg(&a), arg(&b)], "infer": !angled})) {
+            if let Ok(v) = draw(app, &tool, json!({"points": [arg(&a), arg(&b)], "infer": infer})) {
                 let curves: Vec<String> = v["curves"].as_array().into_iter().flatten().filter_map(|c| c.as_str().map(str::to_string)).collect();
                 // Chain: the next segment starts at this one's end point.
                 if let Some(id) = curves.first() {
-                    if angled {
+                    if !infer {
                         crate::inference::clear();
                         tool.lined.clear();
                     } else {
