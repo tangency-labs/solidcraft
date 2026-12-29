@@ -455,8 +455,23 @@ radius, so once it is negative at the sunk root it is negative at every radius o
 (`section_order.rs`, `Band::closed_at_inner_land`). The mitred cavity is then the inset of the
 rod's core, the cylinder of the root radius between the same caps, and the offset is made from that
 core; the shell's outer operand keeps the thread. The scope is a rod of one single-start thread on
-a coordinate direction that runs from one flat cap to the other. A thread on part of a rod or on a
-larger body, or a wall that leaves some of the ridge, takes the ordinary offset.
+a coordinate direction that runs from one flat cap to the other.
+
+A thread that stands on a flat face of a larger body, or whose free end has a chamfer, is taken off
+the same way (`screw_reach/thread_off.rs`): the body is closed over its foot, the core is put there,
+cut by the chamfer where that reaches into the root, and the offset is made from the result. That
+nothing of the ridge is left is read off its width there. With `g` the width at the root's radius
+and `m1`, `m2` the slopes at which its two flanks close in outwards, a wall `t` leaves nothing once
+`g < t (sqrt(1 + m1^2) - m1 + sqrt(1 + m2^2) - m2)`, for an axis in any direction and for a wall
+that nearly fills the root. A thread that ends in a shank or lines a hole, or a wall that leaves some
+of the ridge, takes the ordinary offset.
+
+A round pocket that breaks out through the rim of a curved face, such as a notch down the side of a
+dome, can break through further on in the inset than on the body: the inset then has edges the body
+has not. Where the offset is refused for that, the shell fills the pocket, hollows what is left, and
+cuts the pocket, grown by the wall, out of that hollow (`broken_pocket.rs`). The filled body less
+the pocket must have the body's volume again, and no wall of the result may be thinner than asked;
+otherwise the refusal stands.
 
 The rod may hold other faces, such as a socket, slots or a bore in an end. None of them may lie
 beside a flank, and each must lie inside the root land's cylinder, which is proved on the face's
