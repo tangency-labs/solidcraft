@@ -12258,16 +12258,35 @@ fn the_note_panel_turns_a_note_and_levels_it_again() {
         h.step(&json!({"click":[at.x,at.y]})).unwrap();
         h.frames(2);
     };
-    let open = |h: &mut Harness| {
+    let reopen = |h: &mut Harness| {
         crate::drawing_workspace::edit_object(&mut h.app, "note", id);
         h.frames(4);
+    };
+    let open = |h: &mut Harness| {
+        reopen(h);
         click(h, "dialog:widget:Angle");
         h.step(&json!({"key":"A","cmd":true})).unwrap();
+    };
+    // What stands in the Angle field.
+    let angle = |h: &Harness| {
+        let field = crate::scenario::rect_of("dialog:widget:Angle").unwrap();
+        h.shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if field.contains(text.visual_bounding_rect().center()) => Some(text.galley.text().to_owned()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
     };
     open(&mut h);
     h.step(&json!({"text":"-30,5"})).unwrap();
     click(&mut h, "dialog:button::OK");
     assert_eq!(saved(&h), 329.5);
+    reopen(&mut h);
+    assert_eq!(angle(&h), ["329.5°"], "the panel shows the turn it saved");
+    click(&mut h, "dialog:button::OK");
+    assert_eq!(saved(&h), 329.5, "OK on an untouched panel keeps the turn");
+    assert!(crate::scenario::rect_of("dialog:widget:Angle").is_none(), "and closes it");
     open(&mut h);
     h.step(&json!({"text":"steep"})).unwrap();
     click(&mut h, "dialog:button::OK");
