@@ -890,6 +890,20 @@ of the proof that fails, stays refused (`OffsetFailure::TangentBranchUncertified
 mated, ends at its new vertex (a lamina edge still ends at its vertex's image); where that vertex
 is not on the edge's curve, the mate is refused (`OffsetFailure::TangentEndOffCurve`).
 
+**A face that slides along its walls.** A half ball that ends a pin, or the half-round bottom of a
+slot, touches its walls along their common edges, so those edges cannot be found again as
+crossings. `transform_face` first asks `slide_face` (`topology/brep/slid_face.rs`), for a curved
+face moved without a turn. Where every face beside the moved one is a plane or a cylinder that the
+move runs along, and one of them at least is met smoothly, each wall's surface is the same after
+the move. The face, its edges and its vertices then move as one rigid piece, and the straight
+edges that end on it get longer or shorter; nothing is intersected. The body passes the local
+operation's own final gate, and no moved face or longer wall may run through another
+(`faces_through_others`). Any other move, a wall's straight edge used up, and a hollow or a
+separate piece whose box meets the box of the space the face passes through, is left to the local
+operation (`a_half_ball_on_a_pin_moves_along_the_pin`,
+`a_half_round_slot_bottom_moves_along_the_slots_sides` and
+`a_half_ball_does_not_move_through_another_face`, `solidcore-ops/src/offset/tests.rs`).
+
 **A plane crossing a kept rail.** At a three-face corner, a kept spline and a kept
 quadric can meet tangentially along an edge. The spline's UV trim identifies the
 isoparametric boundary row and its interval on the kept surface. A Bernstein identity
