@@ -4070,6 +4070,70 @@ fn numbered_round_wall_rim_keeps_its_qualified_cap_on_reopen() {
     assert!(reselect(&reopen(&saved), "Rim").is_some());
 }
 
+/// #6870, #7200: 0.23.1 and 0.24 turned each line of a full revolve into three walls (`F2:side:l2#1`
+/// to `#3`), which are one face now. A sketch that projected such a wall finds the whole one, on a
+/// rebuild and on a design opened with its saved model. A point off the wall finds none, and
+/// neither does a body that a later feature changed.
+#[test]
+fn a_sketch_projected_from_a_third_of_a_revolved_wall_finds_the_whole_wall() {
+    // XZ runs along -Z: a cone from radius 20 at z = 0 to 10 at z = -20.
+    let mut s = crate::session();
+    run(&mut s, "sketch.create", json!({"plane": "XZ"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [20, 0], [10, 20], [0, 20]], "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.revolve", json!({"axis": "y", "angle": "360 deg", "name": "Cone"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Rims"}));
+    run(&mut s, "sketch.project", json!({"refs": [{"body": "Body1", "face": [15, 0, -10]}]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let (cone, rims) = (id(&s, "Cone"), id(&s, "Rims"));
+    let state = s.model.state();
+    let expected = &state.sketch(rims).unwrap().sketch;
+    assert_eq!(expected.link_curves("j1").len(), 2, "the two rims");
+    let wall = expected.links[0].face_name.clone().unwrap();
+    assert!(wall.starts_with(&format!("F{cone}:side:l")) && !wall.contains('#'), "{wall}");
+    let saved = |at: Vec3, rounded: bool| {
+        let mut source = crate::session_new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        if rounded {
+            run(&mut source, "solid.fillet", json!({"edges": [[20, 0, 0]], "radius": 1, "name": "Round"}));
+        }
+        let mut doc: Value = serde_json::from_str(&source.doc.to_json()).unwrap();
+        let features = doc["features"].as_array_mut().unwrap();
+        // The rounded cone's sketch comes after the round.
+        let at_end = features.iter().position(|f| f["name"] == "Rims").unwrap();
+        let mut sketch = features.remove(at_end);
+        let link = &mut sketch["sketch"]["links"][0];
+        link["face_name"] = json!(format!("{wall}#3"));
+        link["source"]["at"] = json!([at.x, at.y, at.z]);
+        features.push(sketch);
+        solidcraft_doc::Document::from_json(&doc.to_string()).unwrap()
+    };
+    // As old designs hold it: a point of the wall's display mesh, 0.02 mm inside it.
+    let on_the_wall = Vec3::new(-7.49, 12.96, -10.0);
+    let mut cold = crate::session_new(saved(on_the_wall, false));
+    assert_eq!(error(&cold, "Rims"), None);
+    let same = |s: &Session| {
+        let state = s.model.state();
+        let now = &state.sketch(rims).unwrap().sketch;
+        assert!(!now.links[0].lost);
+        assert_eq!((&now.curves, &now.points), (&expected.curves, &expected.points));
+    };
+    same(&cold);
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("cone.solidcraft");
+    run(&mut cold, "file.save", json!({"path": path.to_string_lossy()}));
+    let mut opened = crate::session();
+    run(&mut opened, "doc.open", json!({"path": path.to_string_lossy()}));
+    for suppressed in [true, false] {
+        run(&mut opened, "timeline.suppress", json!({"feature": "Rims", "suppressed": suppressed}));
+    }
+    assert_eq!(error(&opened, "Rims"), None);
+    same(&opened);
+    for (at, rounded) in [(Vec3::new(-7.49, 12.96, 25.0), false), (on_the_wall, true)] {
+        let lost = crate::session_new(saved(at, rounded));
+        assert!(error(&lost, "Rims").is_some_and(|e| e.contains("is lost")), "{at:?}, rounded: {rounded}");
+    }
+}
+
 /// A chamfer or round saved on the edge right of a slot stays on that side. The slot moves past
 /// the pick and a second slot splits the right side: the pick now lies only on the left side,
 /// which the saved name's faces do not border, so the edge is asked for again.

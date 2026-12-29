@@ -5078,11 +5078,12 @@ fn recover_numbered_projected_face(body: &ModelBody, name: &str, pick: Vec3) -> 
 }
 
 /// Whether `body` is, as it stands, the new body of the feature that made the face named `stem`
-/// (`F8:side:s1`): a box, an extrusion or a solid loft (#25084: along three or more rails a
-/// loft made one wall per span of a drawn curve, and makes one per curve now), with nothing
-/// built on it since. Then a piece that feature numbered once is part of that face. A changed
-/// body may keep the same face name while the face absorbs a smaller piece: projecting that
-/// larger face could silently grow a downstream feature's material.
+/// (`F8:side:s1`): a box, an extrusion, a revolve (#6870: each wall of a full turn was three
+/// pieces) or a solid loft (#25084: along three or more rails a loft made one wall per span of a
+/// drawn curve, and makes one per curve now), with nothing built on it since. Then a piece that
+/// feature numbered once is part of that face. A changed body may keep the same face name while
+/// the face absorbs a smaller piece: projecting that larger face could silently grow a downstream
+/// feature's material.
 fn built_whole_by_its_maker(body: &ModelBody, stem: &str) -> bool {
     let Some(producer) = stem.strip_prefix('F').and_then(|s| s.split_once(':')).and_then(|(n, _)| n.parse::<u64>().ok()) else {
         return false;

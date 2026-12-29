@@ -1175,13 +1175,14 @@ fn resolve_names_no_mesh(b: &ModelBody, limit: usize) -> Option<Arc<Names>> {
 }
 
 /// Whether a feature of this kind makes a new body on its own, so that the body, until a later
-/// feature changes it, carries only that feature's faces: a box, an extrusion or a solid loft
-/// (#25084). [`NameCell::cached_construction`] keeps it for a body the cache detaches.
+/// feature changes it, carries only that feature's faces: a box, an extrusion, a revolve (#6870) or
+/// a solid loft (#25084). [`NameCell::cached_construction`] keeps it for a body the cache detaches.
 pub(crate) fn makes_body_alone(kind: &FeatureKind) -> bool {
     matches!(
         kind,
         FeatureKind::Box { operation: crate::Operation::NewBody, .. }
             | FeatureKind::Extrude { operation: crate::Operation::NewBody, .. }
+            | FeatureKind::Revolve { operation: crate::Operation::NewBody, .. }
             | FeatureKind::Loft { operation: crate::Operation::NewBody, .. }
     )
 }
