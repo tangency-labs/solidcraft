@@ -1845,7 +1845,10 @@ fn viewport_items(app: &SolveApp) -> Vec<Item> {
         if let [path] = occ_paths.as_slice()
             && let Ok(placement) = app.session.occurrence_placement(path)
         {
-            v.extend(open_design_items(app, placement.component));
+            let open = open_design_items(app, placement.component);
+            if !open.is_empty() {
+                v.push(Item::submenu("ui.menu.modify", tr!("ui.menu.modify"), "edit", open));
+            }
         }
         v.push(zoom_item(occ_paths.into_iter().map(|path| Sel::Occurrence { path }).collect(), true));
     } else if let Some(sketch) = profile_menu_sketch(app, sel) {
@@ -2728,7 +2731,9 @@ fn component_items(app: &SolveApp, id: u64, occurrence: Option<u64>) -> Vec<Item
     if id != 0 && doc.links.get(&id).is_some_and(|link| link.is_design()) {
         v.push(act("ui.editInPlace", "Edit in Place", "edit").with(json!({ "component": id })));
     }
-    v.extend(open_design_items(app, id));
+    // Open Linked Design stays here; the component's own design opens from the Component submenu.
+    let (own_design, linked): (Vec<Item>, Vec<Item>) = open_design_items(app, id).into_iter().partition(|row| row.id == "ui.openComponentDesign");
+    v.extend(linked);
     if edits {
         v.push(activate);
     }
@@ -2760,6 +2765,7 @@ fn component_items(app: &SolveApp, id: u64, occurrence: Option<u64>) -> Vec<Item
     if app.tree.links.get(id).is_some_and(|link| link.state == crate::browser_links::LinkState::Changed) {
         own.push(cmd(app, "component.update_links", "Update Links").with(json!({"component": id})));
     }
+    own.extend(own_design);
     if id == 0 {
         own.push(cmd(app, "component.from_bodies", "Create Components from Bodies").with(json!({ "bodies": names })).on(!bodies.is_empty()));
     }

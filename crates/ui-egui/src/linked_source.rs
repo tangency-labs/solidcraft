@@ -814,11 +814,27 @@ mod tests {
             solidcraft_engine::Sel::Face { body: body.clone(), index: 0, point: Default::default() },
             solidcraft_engine::Sel::Edge { body: body.clone(), index: 0, point: Default::default() },
         ];
+        // The rows inside the submenu `label` of a menu as it is shown.
+        let inside = |app: &SolveApp, target: &Target, label: &str| -> Vec<String> {
+            let menu = context_menu::shown(app, target);
+            menu.into_iter().find(|i| i.label == label).map(|i| i.children.into_iter().map(|row| row.id).collect()).unwrap_or_default()
+        };
+        let both = ["ui.openLinkedDesign", "ui.openComponentDesign"];
         for picked in in_view {
             app.session.selection = vec![picked.clone()];
             assert_eq!(own_file(&app, Target::Viewport).map(|i| i.params), Some(row.params.clone()), "{picked:?}");
+            let modify = inside(&app, &Target::Viewport, "Modify");
+            assert!(both.iter().all(|id| modify.iter().any(|row| row == id)), "{picked:?}: {modify:?}");
         }
+        // A placement picked in the 3D view has the two alone in its Modify submenu.
+        let path = app.session.doc.first_path(kept);
+        app.session.selection = vec![solidcraft_engine::Sel::Occurrence { path }];
+        assert_eq!(inside(&app, &Target::Viewport, "Modify"), both);
         app.session.selection.clear();
+        // The component's own menu keeps Open Linked Design in the list, the other in Component.
+        let menu = context_menu::shown(&app, &Target::Component { id: kept });
+        assert!(menu.iter().any(|i| i.id == both[0]) && menu.iter().all(|i| i.id != both[1]));
+        assert!(inside(&app, &Target::Component { id: kept }, "Component").iter().any(|row| row == both[1]));
         assert!(!items.iter().find(|i| i.id == "ui.moveOccurrence").unwrap().enabled, "held where the unit's design has it");
         // A link that keeps the design in one component offers to keep its components.
         app.run("component.link_mode", json!({"component": linked, "structure": false})).unwrap();

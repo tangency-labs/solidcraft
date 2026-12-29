@@ -796,8 +796,9 @@ To edit the source, right-click a linked component or occurrence in the Browser 
 **Open Linked Design**. It opens the part in another tab and reports if its file is missing.
 A component inside a linked subassembly also has **Open This Component's Design**: it opens the
 file that the subassembly links for this component, at any depth. When the component is no link
-there, it opens the design that holds it. Both rows are also in the menus of its bodies, faces and
-edges in the 3D view.
+there, it opens the design that holds it. It is under **Component** in the component's menu. Both
+rows are also under **Modify** in the menus of its bodies, faces, edges and placements in the 3D
+view.
 **Break Link** (`component.break_link`) brings the linked design's history in: its features,
 sketches, subcomponents, joints, looks and the user parameters they use become the component's
 own (a parameter whose name the assembly already has comes in as `w_2`), and the file is
@@ -891,7 +892,7 @@ these things to one of its components:
 - move a body or a sketch into it or out of it.
 
 To change something, open the linked design (**Open Linked Design** in the component's menu, or
-**Open This Component's Design** for the component's own file),
+**Component › Open This Component's Design** for the component's own file),
 save it, and use **Update Links** here. **Update Links** adds the components that the linked
 design has gained. It removes the components that the linked design has lost. A joint that was
 made to a removed component is removed too, and the reply names it. The other components keep
