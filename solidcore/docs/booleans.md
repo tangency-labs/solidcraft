@@ -1488,7 +1488,21 @@ What the port does today:
   the block's top runs into the box: two faces facing each other across such a strip are two
   bodies touching along a sliver within the tolerance (two cubes, one turned a few degrees,
   `wr_619_imprint_skips_collapsed_definition`), whose overlap is under the tolerance
-  everywhere, and stay the contact of §5's near-coincident strips.
+  everywhere, and stay the contact of §5's near-coincident strips. Between the coincidence and the
+  intersection tolerance (1e-5 and 2e-5) the sector did not read that contact: a wall standing on
+  another's side with one corner 1.1e-5 inside it has its bottom edge related to the line on the
+  side beside it, and at that edge the bottom rises to the side, which by the angle alone is
+  outside the other wall. The union kept both faces and was refused (#40612). So two plane faces
+  facing each other, with every edge of each related to an edge of the other, all lines, and every
+  corner within the intersection tolerance of the other's plane, can be read as coincident, and both
+  are then decided at once (`touching_strip`). The same holds for two such faces facing the same way,
+  whose edges relate one to one: a union and an intersection keep one of the two, a difference
+  neither. That reading leaves out a strip or a wedge up to the tolerance thick, which the angles at
+  the edges resolve where the planes cross (the drafted block above; `solidcore-ops` `boolean.rs`,
+  `a_wedge_a_hair_steep_is_cut_or_empty_never_refused`). So the boolean only notes such a pair, and
+  an operation whose answer stands under none of the readings tried first is done again with it
+  (`ContactReadings::one_patch`, `session::settling_splits`;
+  `a_wall_with_a_corner_a_hair_inside_the_wall_it_stands_on`).
   Two more sites read the same contact where a surface intersection meets such a lens. The
   surface intersection of a curved face with a wall standing on the other face's flat (a
   ball cut flat, or a half torus, under a boss a hair past its rim) finds the lens where it
