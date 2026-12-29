@@ -26,8 +26,9 @@ const OP: &str = "prism::section::plane_section_regions";
 const MAX_DEPTH: u32 = 48;
 const MAX_PIECES: usize = 4096;
 
-/// A probe stays this many times [`CURVE_TOL`] (or `tol`, where that is finer) off the curve it is
-/// of, or decides nothing.
+/// A probe stays this many times off the curve it is of how near its place that curve is, or
+/// decides nothing: [`CURVE_TOL`] (or `tol`, where that is finer) for a section curve, and
+/// [`PROBE_TOL`] for a face's edge, which is read exactly.
 const LEAST_STEP: f64 = 4.0;
 
 /// How near its place a section curve is taken to be.
@@ -344,7 +345,8 @@ impl Sides<'_, '_> {
     }
 
     /// Whether there is material to the left and to the right of `piece`'s middle, nearer than
-    /// any of `others` comes to it. `known_left`: its left side is material and is not looked at.
+    /// any of `others` comes to it. `known_left`: `piece` is a face's edge, read exactly, whose
+    /// left side is material and is not looked at.
     /// `None` where another curve runs too close to it, or the body's boundary does.
     ///
     /// # Errors
@@ -364,7 +366,8 @@ impl Sides<'_, '_> {
         let mut close: Vec<&[Vec<H2>]> = others.iter().map(|o| o.spans.as_slice()).collect();
         close.push(&probe.rest);
         let mut failed = None;
-        while step.is_finite() && step > LEAST_STEP * self.tol.min(CURVE_TOL) {
+        let place = if known_left { PROBE_TOL } else { CURVE_TOL };
+        while step.is_finite() && step > LEAST_STEP * self.tol.min(place) {
             // twice the step, so the probe is as far from the others as from the curve
             close.retain(|c| spans_come_near(c, probe.at, 2.0 * step));
             if close.is_empty() {

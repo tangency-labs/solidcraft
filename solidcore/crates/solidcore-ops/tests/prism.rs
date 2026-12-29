@@ -3839,7 +3839,7 @@ fn level(z: f64) -> Plane {
 /// is still 3 x 2 = 6, a boss's foot on a plate still leaves 24 x 16 = 384, and a ball of radius 5
 /// cut `tolerance` below its top still has a circle of 5^2 - 4.999^2 = 0.009999 squared radius.
 #[test]
-fn a_section_with_a_coarse_tolerance_keeps_its_area() {
+fn a_section_keeps_its_area_at_a_coarse_tolerance_and_on_a_very_thin_strip() {
     all_fixes();
     let bossed = solidcore_ops::boolean::boolean(
         make_box([0.0; 3], [24.0, 16.0, 6.0]).unwrap(),
@@ -3857,6 +3857,14 @@ fn a_section_with_a_coarse_tolerance_keeps_its_area() {
             6.0,
         ),
         ("a boss's foot", bossed, 6.0, 0.1, 384.0),
+        // each side of its top is nearer to another, or shorter, than 16 micrometers
+        (
+            "a very thin strip's top",
+            make_box([0.0; 3], [1e-5, 2.0, 1.0]).unwrap(),
+            1.0,
+            1e-6,
+            2e-5,
+        ),
         (
             "a ball near its top",
             make_sphere([0.0; 3], 5.0).unwrap(),
