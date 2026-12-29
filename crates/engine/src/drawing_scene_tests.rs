@@ -260,6 +260,7 @@ fn labels(record: &Sheet) -> Set {
         &Lettering {
             units: String::new(),
             length_format: Default::default(),
+            show_units: false,
             alternate_unit: None,
             number: Default::default(),
             language: String::new(),
