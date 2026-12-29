@@ -14,22 +14,26 @@
 //! ([`TurnedRim::seams_back`]), where a later round of the wall's other rim starts its law.
 //!
 //! The same turn starts a law where it is asked to start ([`start_rim_at`]): a variable round of a
-//! closed edge runs its law from the edge's point nearest its start point, as it does from the end
-//! nearest it on an open edge. Laid from the edge's vertex, the law began where the seam happened to
-//! be (a cylinder's at 35.1 degrees from its X axis), whatever start was given. So the seams are
-//! turned until the vertex lies at that point, and the law is laid from there unchanged, in the
-//! edge's own direction and the rim's own parameter, turned with it, as on a body whose seam lies
-//! there. A law of one radius, a rim whose vertex is as near the start as any point of it, and an
-//! open edge are laid as they are, and so is a law whose start point lies so near the vertex that,
-//! started there, it changes no radius by more than the vertex's tolerance: turned by a hair, the
-//! wall's seam would go back a hair from the round's own vertex. A rim turned so builds a round no
-//! earlier version built,
-//! so there is no round to keep by trying it as it closes first: a law that turns where it closes
-//! and has a corner inside the rim is turned on by a quarter first ([`turn_rim`]), its corner where
-//! it closes built inside the edge as any other, and joined as it closes only where that fails.
-//! Joined in one section where the round's two ends nearly coincide, the round as it closes builds
-//! at some places of a rim and not at others, and where it builds it is off its balls by up to some
-//! hundredths of a mm3.
+//! closed edge runs its law from its start point where that lies on the edge, within the edge's
+//! tolerance, as it runs from the end nearest the start point on an open edge. A circle's rim is
+//! read along its axis: a start point on the cylinder through it about its axis starts the law at
+//! the rim's point at its angle, so that a rim moved along its axis, a part made taller, keeps its
+//! start. Laid from the edge's vertex, the law began where the seam happened to be (a cylinder's at
+//! 35.1 degrees from its X axis), whatever start was given. So the seams are turned until the
+//! vertex lies at the start, and the law is laid from there unchanged, in the edge's own direction
+//! and the rim's own parameter, turned with it, as on a body whose seam lies there. A start point
+//! off the edge asks for no place on it: one start serves every edge a fillet takes, and the Fillet
+//! window fills in a point of the first, and a start is a fixed point, which a part moved since has
+//! left. Such a rim's law is laid from its vertex as it was, and so are a law of one radius, an
+//! open edge, and a start so near the vertex that the law started there changes no radius by more
+//! than the vertex's tolerance: turned by a hair, the wall's seam would go back a hair from the
+//! round's own vertex. A rim turned so builds a round no earlier version built, so there is no
+//! round to keep by trying it as it closes first: a law that turns where it closes and has a corner
+//! inside the rim is turned on by a quarter first ([`turn_rim`]), its corner where it closes built
+//! inside the edge as any other, and joined as it closes only where that fails. Joined in one
+//! section where the round's two ends nearly coincide, the round as it closes builds at some places
+//! of a rim and not at others, and where it builds it is off its balls by up to some hundredths of
+//! a mm3.
 //!
 //! | Rust                      | What                                                       |
 //! |---------------------------|------------------------------------------------------------|
@@ -208,26 +212,28 @@ pub fn smooth_quarter(law: RadiiLaw<'_>) -> Result<Option<f64>> {
 /// Where a closed rim's radius law starts ([`start_rim_at`]).
 #[derive(Debug)]
 pub enum RimStart {
-    /// Laid as it is, from the edge's vertex: an open edge, a law of one radius, a vertex as near
-    /// the start point as any point of the edge, or one so near the edge's point nearest it that
-    /// the law started there changes no radius by more than the vertex's tolerance.
+    /// Laid as it is, from the edge's vertex: an open edge, a law of one radius, a start point that
+    /// does not lie on the edge (on a circle's, seen along its axis), within its tolerance, or one
+    /// so near the vertex that the law started there changes no radius by more than the vertex's
+    /// tolerance.
     AsLaid,
-    /// Laid from the rim's point nearest the start point, where the turned seams put its vertex.
+    /// Laid from the start point on the rim, where the turned seams put its vertex.
     Turned(Box<TurnedRim>),
     /// Not laid: the start point asks for another place than the vertex, and the edge is no
     /// whole circle whose seams can be turned there (see [`turn_rim`]).
     Unturned,
 }
 
-/// Where the variable round of `rim` by `law` starts: a closed edge's law starts at the edge's
-/// point nearest `start` (see the module). Where that is another place than the vertex, the seams
-/// that end at the vertex are turned so that it lies there ([`TurnedRim`], with the law laid from
-/// it in the rim's own direction), the caller to put them back after the round
-/// ([`TurnedRim::seams_back`]); [`RimStart::Unturned`], with the body left turned or not, where
-/// they cannot be: the caller runs this under a rollback, as it must for an error.
+/// Where the variable round of `rim` by `law` starts: a closed edge's law starts at `start` where
+/// that lies on the edge, within its tolerance (a circle's seen along its axis, at the circle's
+/// point at the start's angle), and from its vertex as laid where it does not (see the module). Where that is another place than the vertex, the seams that end at the vertex are
+/// turned so that it lies there ([`TurnedRim`], with the law laid from it in the rim's own
+/// direction), the caller to put them back after the round ([`TurnedRim::seams_back`]);
+/// [`RimStart::Unturned`], with the body left turned or not, where they cannot be: the caller runs
+/// this under a rollback, as it must for an error.
 ///
 /// # Errors
-/// Those of reading the rim and its nearest point, of the turns and of the law.
+/// Those of reading the rim and its point nearest the start, of the turns and of the law.
 pub fn start_rim_at(
     k: &mut Kernel,
     b: &mut Brep,
@@ -251,7 +257,7 @@ pub fn start_rim_at(
         return Ok(RimStart::Unturned);
     };
     let Some(nearest) = closest_point(k, b, rim, start)? else {
-        return Ok(RimStart::Unturned);
+        return Ok(RimStart::AsLaid);
     };
     let Some(curve) = edge::curve(b, rim)? else {
         return Ok(RimStart::Unturned);
@@ -260,9 +266,19 @@ pub fn start_rim_at(
     let (Some(&to), Some(&along)) = (values.first(), values.get(1)) else {
         return Ok(RimStart::Unturned);
     };
+    // a start point off the rim asks for no place on it: a point of another rim rounded with it,
+    // or one the part has moved away from since. A circle's rim is read along its axis, so that a
+    // rim moved along it (a part made taller) keeps its start
+    let circle = Circle::of(k, b, rim)?;
+    let off = match &circle {
+        Some(c) => (c.off_axis(start) - c.radius).abs(),
+        None => to.distance(start),
+    };
+    if off > edge::tolerance(b, rim)?.max(k.tolerances.zone_tol_3d) {
+        return Ok(RimStart::AsLaid);
+    }
     let within = vertex::tolerance(b, v)?.max(k.tolerances.zone_tol_3d);
-    // (a start on a circle's axis is as near every point of it, its vertex too)
-    if vertex::point(b, v)?.distance(start) <= to.distance(start) + within {
+    if vertex::point(b, v)?.distance(to) <= within {
         return Ok(RimStart::AsLaid);
     }
     // the law started there is the law laid from the vertex turned by the share of the rim between
@@ -274,7 +290,7 @@ pub fn start_rim_at(
     if steepest_slope(&laid)? * share.min(1.0 - share) <= within {
         return Ok(RimStart::AsLaid);
     }
-    let Some(before) = Circle::of(k, b, rim)? else {
+    let Some(before) = circle else {
         return Ok(RimStart::Unturned);
     };
     let Some((edge, backwards, turns)) = turned_to(k, b, rim, &before, v, (to, along))? else {
@@ -419,6 +435,8 @@ fn turned_to(
 struct Circle {
     centre: Point3,
     radius: f64,
+    /// The unit normal of its plane, along its axis.
+    axis: Vec3,
 }
 
 impl Circle {
@@ -440,7 +458,15 @@ impl Circle {
         Ok((c.is_circle() && whole).then(|| Self {
             centre: c.position().origin(),
             radius: c.x_radius(),
+            axis: c.position().z_axis(),
         }))
+    }
+
+    /// How far `p` lies from the circle's axis.
+    fn off_axis(&self, p: Point3) -> f64 {
+        let d = p - self.centre;
+        let along = d.dot(self.axis);
+        (d.dot(d) - along * along).max(0.0).sqrt()
     }
 
     /// The point and the direction of the edge `e`'s curve at the share `s` of its interval.

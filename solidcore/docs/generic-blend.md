@@ -1434,16 +1434,21 @@ Each cause is decided from its own geometry, before the construction that it wou
   and a trimmed blend that keeps no length where no corner takes any, names where the blend stays
   on its faces (`LargestSizeOnItsFaces`, open).
 - **Where a closed edge's law starts.** A variable round runs its law from its edge's end nearest
-  the start point. A closed edge's one vertex is only where the wall's seam ends, so its law starts
-  at the edge's point nearest the start point, in the edge's own direction: on a circular rim whose
-  wall is a surface of revolution the seams there are turned until the vertex lies at that point,
-  the law is laid from it in the turned rim's parameter, and the seams go back to their rulings
-  after the round (`closed_rim::start_rim_at`). Such a round is one no earlier version built, so a
-  law that turns where the rim closes and has a corner inside it is turned on by a quarter first
-  (below), and joined as it closes only where that fails. A law of one radius, a rim whose vertex
-  is as near the start point as any point of it (a start point on its axis), and a start so near the
-  vertex that the law started there changes no radius by more than the vertex's tolerance are laid
-  from the vertex. Any other closed edge whose start point lies elsewhere is refused, saying so.
+  the start point. A closed edge's one vertex is only where the wall's seam ends, so where the start
+  point lies on the closed edge, within the edge's tolerance, its law starts there, in the edge's
+  own direction. A circle is read along its axis: a start on the cylinder through it starts the law
+  at its point at that angle, so that a rim moved along its axis keeps its start. On a circular rim
+  whose wall is a surface of revolution the seams there are turned
+  until the vertex lies at that point, the law is laid from it in the turned rim's parameter, and
+  the seams go back to their rulings after the round (`closed_rim::start_rim_at`). Such a round is
+  one no earlier version built, so a law that turns where the rim closes and has a corner inside it
+  is turned on by a quarter first (below), and joined as it closes only where that fails. A start
+  point off the edge asks for no place on it: one start serves every edge of a fillet, and the
+  Fillet window fills in a point of the first; and a start is a fixed point, which a part moved
+  since has left. Such an edge's law is laid from its vertex, and so are a law of one radius and a
+  start so near the vertex that the law started there changes no radius by more than the vertex's
+  tolerance. Any other closed edge with its start point on it elsewhere (an ellipse's rim) is
+  refused, saying so.
 - **A closed edge's law ending at another radius.** A variable round of a closed edge ends twice at
   its one vertex: with a ball of the law's radius at the edge's start and one of its radius at the
   edge's end. Where the two balls are not one within the body's intersection tolerance (the Join's

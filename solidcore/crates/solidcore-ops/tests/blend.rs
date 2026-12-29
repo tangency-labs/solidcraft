@@ -6715,10 +6715,10 @@ fn a_variable_round_of_a_half_torus_outer_rim_whose_law_turns_where_it_closes_bu
     a_round_turning_where_the_rim_closes(&body, [1.1, 2.2]);
 }
 
-/// A variable round of a closed rim runs its law from the rim's point nearest the start point, in
-/// the rim's own direction, as it runs from the end nearest the start point on an open edge: it is
-/// laid as on a body whose wall's seam lies there (tangency-labs/solidcraft#43216). It ran from the
-/// rim's vertex, where the wall's seam ends, whatever the start point.
+/// A variable round of a closed rim runs its law from the start point where that lies on the rim,
+/// in the rim's own direction, as it runs from the end nearest the start point on an open edge: it
+/// is laid as on a body whose wall's seam lies there (tangency-labs/solidcraft#43216). It ran from
+/// the rim's vertex, where the wall's seam ends, whatever the start point.
 ///
 /// The round leaves the flat face square to the wall, each ball touching it straight above or
 /// below its centre, so its edge on that face runs r from the rim: inward on a cylinder's top rim
@@ -6729,14 +6729,19 @@ fn a_variable_round_of_a_half_torus_outer_rim_whose_law_turns_where_it_closes_bu
 /// half and a quarter of it are a half and a quarter of the turn exactly, 0.3 is 107.1 degrees on.
 /// The volume is [`off_the_rim`]'s, the means of r^2 and r^3 summed over the rim's angle from the
 /// start, as for the hole's rim in `a_variable_round_of_a_hole_s_rim_whose_law_turns_where_it_closes_builds`.
-/// A start point off the rim, above and outside it, takes the rim's point at its own angle. One on
-/// the axis is as near every point of the rim, and the law is laid from the vertex, as before. So is
-/// one 1e-5 radians round from the vertex, 0.0002 from it: started there, the law (whose slope is at
-/// most 4 per share of the rim, 2 over half of it) changes no radius by more than
-/// 4 x 1e-5 / (2 pi) = 6.4e-6, within the vertex's tolerance, 1e-5. The wall's seam is put back
-/// where it was: its other end is still the vertex it was.
+/// A start point 10 above the rim on the cylinder through it, seen along the rim's axis on the
+/// rim at its angle, starts the law there too. The wall's seam is put back where it was: its other
+/// end is still the vertex it was.
+///
+/// A start point off the rim asks for no place on it, and the law is laid from the vertex, as
+/// before: above and outside the rim at 200 degrees, inside the flat face, on the axis, and 30 out
+/// and 15 above 0.0007 radians round from the seam, where its distance from the vertex is within
+/// 1e-5 of its distance from the rim. So is a start on the rim 1e-5 radians round from the vertex,
+/// 0.0002 from it: started there, the law (whose slope is at most 4 per share of the rim, 2 over
+/// half of it) changes no radius by more than 4 x 1e-5 / (2 pi) = 6.4e-6, within the vertex's
+/// tolerance, 1e-5. Each gives the body the start at the vertex gives, to the bit.
 #[test]
-fn a_variable_round_of_a_closed_rim_starts_at_the_rim_s_point_nearest_the_start() {
+fn a_variable_round_of_a_closed_rim_starts_at_its_start_point_on_the_rim() {
     use solidcore_ops::{boolean::boolean, BooleanOp};
     all_fixes();
     let cylinder = || make_cylinder([0.0; 3], 20.0, 60.0).unwrap();
@@ -6804,7 +6809,7 @@ fn a_variable_round_of_a_closed_rim_starts_at_the_rim_s_point_nearest_the_start(
             let turn = 2.0 * PI * share_of_the_rim(at);
             for degrees in [90.0, 200.0, 359.9] {
                 let a = degrees * PI / 180.0;
-                for start in [at_angle(rim, a, z), at_angle(1.5 * rim, a, z + 15.0)] {
+                for start in [at_angle(rim, a, z), at_angle(rim, a, z + 10.0)] {
                     let what = format!("rim {rim}, {degrees} degrees, {middle} at {at}, {start:?}");
                     let b = round(start, at);
                     let v = volume(&b);
@@ -6829,11 +6834,57 @@ fn a_variable_round_of_a_closed_rim_starts_at_the_rim_s_point_nearest_the_start(
             }
         }
         let at_seam = round([rim, 0.0, z], 0.5).to_record().unwrap().0;
-        for start in [[0.0, 0.0, z + 30.0], at_angle(rim, 1e-5, z)] {
+        let a = 200.0 * PI / 180.0;
+        let off_the_rim = [
+            at_angle(1.5 * rim, a, z + 15.0),
+            at_angle(rim + side * 5.0, a, z),
+            [0.0, 0.0, z + 30.0],
+            at_angle(1.5 * rim, 0.0007, z + 15.0),
+        ];
+        for start in off_the_rim.into_iter().chain([at_angle(rim, 1e-5, z)]) {
             let b = round(start, 0.5);
             assert_eq!(b.to_record().unwrap().0, at_seam, "rim {rim}, {start:?}");
         }
     }
+}
+
+/// One start point serves every edge a fillet takes, and the Fillet window fills in a point of the
+/// first: on another rim it lies off that rim and asks for no place on it. A plate 200 x 100 x 30
+/// with two holes of radius 20 through it, at x = -50 and 50: the second hole's rim rounded 4, 2
+/// halfway round and 4 back, started at the first rim's vertex, is the round started at its own
+/// vertex, to the bit. Taken for the second rim's point nearest it, the start turned that round.
+#[test]
+fn a_variable_round_of_a_rim_started_on_another_rim_starts_at_its_own_vertex() {
+    use solidcore_ops::{boolean::boolean, BooleanOp};
+    all_fixes();
+    let plate = || {
+        let mut plate = make_box([-100.0, -50.0, 0.0], [200.0, 100.0, 30.0]).unwrap();
+        for x in [-50.0, 50.0] {
+            let tool = make_cylinder([x, 0.0, -5.0], 20.0, 40.0).unwrap();
+            plate = boolean(plate, tool, BooleanOp::Subtract).unwrap().unwrap();
+        }
+        plate
+    };
+    // the vertex of the top rim of the hole at `x`
+    let vertex = |x: f64| {
+        let b = plate();
+        let e = edge_at(&b, [x, -20.0, 30.0]);
+        let (_, brep) = kernel_copy(&b);
+        let v = edge::start_vertex(&brep, brep.edge_list()[e])
+            .unwrap()
+            .unwrap();
+        let p = brep.vertex(v).unwrap().point;
+        [p.x, p.y, p.z]
+    };
+    let round = |start: [f64; 3]| {
+        let b = plate();
+        let e = edge_at(&b, [50.0, -20.0, 30.0]);
+        let middle = [0.0, 0.0, 0.5, 1.0, 1.0];
+        fillet_variable_from(&b, e, start, 1, &middle, &[4.0, 2.0, 4.0]).unwrap();
+        assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{start:?}");
+        b.to_record().unwrap().0
+    };
+    assert_eq!(round(vertex(-50.0)), round(vertex(50.0)));
 }
 
 /// A law with jumps round the top rim of a cylinder (r 20, 60 high, its seam at (20, 0)) starts at
