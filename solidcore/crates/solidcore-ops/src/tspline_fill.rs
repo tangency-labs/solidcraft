@@ -89,7 +89,14 @@
 //!    chain's vertices placed on the run by arc length between stops (`chain::split_points_pinned`),
 //!    each edge's map affine; then `start_roles` (the frames following the inner row, each kink's
 //!    inner point at `e + λ b`, `b` the kernel's bisector, at a split point inside an edge the
-//!    in-plane normal of the edge's tangent there) and `start_solve`.
+//!    in-plane normal of the edge's tangent there) and `start_solve`. A start that lies in a plane
+//!    and folds there is opened (`TSpline::unfolded`): the solve smooths the grid and nothing in it
+//!    keeps a square from turning over, so in an L or round a hole near a side a flat fill ran back
+//!    over itself, its rim, seams and volume right and only its area too large. The sheet kept open
+//!    is the one the attachment makes along the sides joined by position (`ExactRim`). Where an
+//!    edge asks G1 or G2 the neighbours can take the fill out of its rim's plane, so there the start
+//!    stays as solved, and only where the sheet it leads to turns over is pass 2 made again from an
+//!    opened start, itself opened, and kept if that sheet does not (`start_pass_two`).
 //! 7. **Pass 2 and the sheet** ([`filled_sheet`]): every attachment a fill or a replacement makes,
 //!    new, rebased or built again, takes every side Spread at every order
 //!    (`tspline_attach::Band::Spread`, what an attachment takes unless a thin band is asked for), and
@@ -112,7 +119,8 @@
 //!    had (the G2 attachment refused or failed, or its attach rule would refine the cage past
 //!    the asked orders' rule, so the cage's points would not be the start's) the start is pass 2
 //!    at the asked orders, as before: the G2 rows only seed the shape, so they never turn a fill
-//!    into a refusal. **The start's roles are the asked orders'** on either path: the points the
+//!    into a refusal. So too where an opened start stays folded on them: on a ring of 3 squares across
+//!    they hold every point. **The start's roles are the asked orders'** on either path: the points the
 //!    attachment at the asked orders locks are held, the rest free, never the G2 rows' locks (a
 //!    Tangent side's first inner row is free, as an attachment leaves it). Taking the G2
 //!    rows' locks held every column of a cage two spans across once a split gave each side its own
@@ -172,10 +180,11 @@ use solidcore_nurbs::layout::{
     MAX_LOOP_VERTICES,
 };
 use solidcore_nurbs::tspline::atlas_layout::{
-    fill_plan, fraction_in, interval_at, runs_with_loop, FillPlan, MAX_SPANS,
+    fill_plan, fraction_in, interval_at, interval_speed, runs_with_loop, FillPlan, MAX_SPANS,
 };
-use solidcore_nurbs::tspline::attach::{RunFit, Side};
+use solidcore_nurbs::tspline::attach::{RunFit, SheetRun, Side};
 use solidcore_nurbs::tspline::start::{KinkColumn, Role};
+use solidcore_nurbs::tspline::unfold::{RimAt, RimPlace};
 use solidcore_nurbs::tspline::{SplineError, TSpline};
 use solidcore_record::brep::{Brep, Loop, Surface};
 use solidcore_record::Vec3 as PlainVec3;
@@ -309,6 +318,9 @@ pub struct Filled {
     pub sheet: AttachedSheet,
 }
 
+/// The refusal of islands the layout has no valid grid round.
+const PIECES_TOO_CLOSE: &str = "a fill can't lay its grid round the islands where they stand in this opening. Tip: move this feature before the islands in the timeline, so it fills the opening without them";
+
 fn declined(words: String) -> Error {
     Error::Declined { kind: KIND, words }
 }
@@ -391,7 +403,11 @@ impl Link {
 
     /// The derivative along the loop at the fraction `f` of the link along it.
     fn tangent(&self, f: f64) -> Result<Vec3> {
-        let t = self.param(f, true);
+        self.tangent_at(self.param(f, true))
+    }
+
+    /// The derivative along the loop at the curve's parameter `t`.
+    fn tangent_at(&self, t: f64) -> Result<Vec3> {
         let d = self.curve.derivs(t, self.span_at(t), 1).map_err(status)?;
         let v = d.get(1).copied().ok_or(Error::Degenerate)?;
         Ok(along_loop(v, self.along))
@@ -701,7 +717,7 @@ pub fn fill_start(rim: &FillRim<'_>) -> Result<FillStart> {
 /// where there is one ([`laid_out_on`]).
 fn start_of(rim: &FillRim<'_>, given: Option<&TSpline>) -> Result<FillStart> {
     let laid = laid_out(rim, given)?;
-    let (cage, roles) = pass_one(&laid.cage, &laid)?;
+    let (cage, roles) = pass_one(&laid.cage, &laid, flat_fill(&laid.sides))?;
     let links = laid.links.iter().map(|l| (l.edge, l.along)).collect();
     Ok(FillStart {
         record: laid.record,
@@ -740,11 +756,12 @@ pub fn fill_start_on(rim: &FillRim<'_>, cage: &TSpline) -> Result<(TSpline, Vec<
             reason: "a cage its sides' attach rule would still refine: apply the rule to it first",
         });
     }
-    let (start, roles) = pass_one(&seated(&laid, cage)?, &laid)?;
-    if laid.sides.iter().all(|s| s.order == 0) {
+    let (start, roles) = pass_one(&seated(&laid, cage)?, &laid, flat_fill(&laid.sides))?;
+    if flat_fill(&laid.sides) {
         return Ok((start, roles));
     }
-    let (solved, roles, _) = start_pass_two(&start, &laid.record, &laid.sides)?;
+    let (solved, roles, _) =
+        start_pass_two((&start, &roles), &laid.record, &laid.sides, laid.tolerance)?;
     if solved.points().len() != cage.points().len() {
         return Err(Error::Internal(
             "tspline_fill: the attachment refined a cage its rule had closed".into(),
@@ -871,6 +888,8 @@ struct Laid {
     /// Each kink's bisector as the kernel gave it, in `kinks`' order (Replace maps it into its
     /// face's parameters for ψ).
     bisectors: Vec<Vec3>,
+    /// The body's tolerance.
+    tolerance: f64,
 }
 
 /// The `[first, end)` of the opening's links of the loop link `k` is on.
@@ -1270,7 +1289,14 @@ fn laid_out_on(rim: &FillRim<'_>, face: Option<u32>, given: Option<&TSpline>) ->
             &mut plan, &record, &links, &bounds, &rim.pins, &order, tolerance,
         )?;
     }
-    let cage = plan.cage(&places).map_err(|e| cage_err(&e))?;
+    let cage = plan
+        .cage(&places)
+        .map_err(|e| match (&e, plan.layout.family) {
+            // Cut round several islands, regions can close a ring too short for the cage's functions,
+            // at any spans: the layout's limit, not a defect.
+            (SplineError::Invalid(_), Family::Pieces(_)) => declined(PIECES_TOO_CLOSE.into()),
+            _ => cage_err(&e),
+        })?;
     // 5. the ties
     let bisector_at = |pos: LoopPos| -> Result<Vec3> {
         if let (0.0, Some(&(_, b))) = (pos.at, folds.iter().find(|x| x.0 == pos.edge)) {
@@ -1372,6 +1398,7 @@ fn laid_out_on(rim: &FillRim<'_>, face: Option<u32>, given: Option<&TSpline>) ->
         bounds,
         kinks,
         bisectors,
+        tolerance: rim.body.tolerance()?,
     })
 }
 
@@ -1434,8 +1461,8 @@ fn slow_to_the_room(
 }
 
 /// Pass 1 of the start (module notes, step 6) on `cage`, a cage of `laid`'s layout: the edge rows
-/// at G0 on the rim, then the start's roles and solve.
-fn pass_one(cage: &TSpline, laid: &Laid) -> Result<(TSpline, Vec<Role>)> {
+/// at G0 on the rim, then the start's roles and solve, opened with `open` where it is flat and folds.
+fn pass_one(cage: &TSpline, laid: &Laid, open: bool) -> Result<(TSpline, Vec<Role>)> {
     cancelled()?;
     let sides = &laid.sides;
     let g0: Vec<(usize, Side, usize)> = sides.iter().map(|s| (s.chart, s.side, 0)).collect();
@@ -1472,7 +1499,80 @@ fn pass_one(cage: &TSpline, laid: &Laid) -> Result<(TSpline, Vec<Role>)> {
 
     cancelled()?;
     let start = fitted.start_solve(&roles).map_err(|e| cage_err(&e))?;
+    if !open {
+        return Ok((start, roles));
+    }
+    let rim = ExactRim::of(&start, laid)?;
+    let start = without_folds(start, &roles, laid.tolerance, &|at| rim.at(at))?;
     Ok((start, roles))
+}
+
+/// Whether pass 1's start is the fill's own, so a flat one makes a flat fill: every side joined by
+/// position. At a higher order the neighbours can take the fill out of its rim's plane, and
+/// [`start_pass_two`] looks at what they made.
+fn flat_fill(sides: &[FillSide]) -> bool {
+    sides.iter().all(|s| s.order == 0)
+}
+
+/// The rim as the attachment puts it on the sides joined by position (`tspline::unfold`'s notes, The
+/// rim made exact): per side of order 0 its run, its links in the run's order and their ends on the
+/// run.
+struct ExactRim<'a> {
+    links: &'a [Link],
+    sides: Vec<(SheetRun, Vec<usize>, Vec<f64>)>,
+}
+
+impl ExactRim<'_> {
+    fn of<'a>(cage: &TSpline, laid: &'a Laid) -> Result<ExactRim<'a>> {
+        let mut sides = Vec::new();
+        for s in laid.sides.iter().filter(|s| s.order == 0) {
+            let run = cage.sheet_run(s.chart, s.side).map_err(|e| cage_err(&e))?;
+            let (order, placed) = placed_links(cage, &run, s, &laid.links, &laid.bounds)?;
+            sides.push((run, order, placed));
+        }
+        Ok(ExactRim {
+            links: &laid.links,
+            sides,
+        })
+    }
+
+    /// The rim at `place` and its derivative along the chart's parameter; `None` off these sides.
+    fn at(&self, place: RimPlace) -> Option<[PlainVec3; 2]> {
+        let (part, (run, order, placed)) = self
+            .sides
+            .iter()
+            .find_map(|s| Some((s.0.part_of(place.chart, place.side)?, s)))?;
+        let u = part.in_run(place.at);
+        let below = place.below != part.reversed;
+        let k = placed.windows(2).position(
+            |w| matches!(w, [a, b] if if below { *a < u && u <= *b } else { *a <= u && u < *b }),
+        )?;
+        let (u0, u1) = (*placed.get(k)?, *placed.get(k + 1)?);
+        let l = self.links.get(*order.get(k)?)?;
+        let with_loop = runs_with_loop(run.side);
+        let f = fraction_in(u, [u0, u1]);
+        let t = l.param(f, with_loop);
+        let (point, tangent) = (l.point(t).ok()?, l.tangent_at(t).ok()?);
+        // the link's parameter runs over its interval as the chart's does over [u0, u1]
+        let speed = interval_speed(l.range, [u0, u1], with_loop != part.reversed);
+        Some([point.into(), (tangent * speed).into()])
+    }
+}
+
+/// `start`, solved under `roles`, or where it lies in a plane and folds there, the start opened
+/// (`TSpline::unfolded`; module notes, step 6). One that cannot be opened is given as it is: the
+/// sheet's notes tell that it turns over. `rim` as `TSpline::unfolded` takes it.
+fn without_folds(
+    start: TSpline,
+    roles: &[Role],
+    tolerance: f64,
+    rim: &RimAt<'_>,
+) -> Result<TSpline> {
+    let opened = start
+        .unfolded(roles, tolerance, rim, &crate::cancel::is_cancelled)
+        .map_err(|e| cage_err(&e))?;
+    cancelled()?;
+    Ok(opened.unwrap_or(start))
 }
 
 /// The attachment of `cage` to `record` as a fill makes it (module notes, step 7): each of `sides`
@@ -1491,12 +1591,14 @@ fn side_sheet(
 }
 
 /// Pass 2 of the start (module notes, step 7) from pass 1's `start`: the attachment at the asked
-/// orders locks and fits its rows, and the start is solved again with those held. The solved cage,
-/// its roles and the attachment it was locked by.
+/// orders locks and fits its rows, and the start is solved again with those held, and with `opening`
+/// (the body's tolerance) opened where it is flat and folds. The solved cage, its roles and the
+/// attachment it was locked by.
 fn pass_two(
     start: &TSpline,
     record: &Brep,
     sides: &[FillSide],
+    opening: Option<f64>,
 ) -> Result<(TSpline, Vec<Role>, AttachedSheet)> {
     let first = side_sheet(start, record, sides, Told::Nothing)?;
     cancelled()?;
@@ -1505,6 +1607,10 @@ fn pass_two(
         .locked_roles(&first.locked)
         .map_err(|e| cage_err(&e))?;
     let cage = first.cage.start_solve(&roles).map_err(|e| cage_err(&e))?;
+    let cage = match opening {
+        Some(tolerance) => without_folds(cage, &roles, tolerance, &|_| None)?,
+        None => cage,
+    };
     cancelled()?;
     Ok((cage, roles, first))
 }
@@ -1532,17 +1638,61 @@ fn start_sides(sides: &[FillSide]) -> Vec<FillSide> {
         .collect()
 }
 
-/// Pass 2 of the start on `start`, pass 1's (module notes, step 7): its rows at G2 where G1 is
+/// Pass 2 of the start on `start`, pass 1's with its roles `held` (module notes, step 7): as
+/// [`pass_two_from`] makes it from that start; or where its sheet turns over, or cannot be made, and
+/// that start or the pass's own is flat and folded, from the start opened, if that sheet then does
+/// not turn over. The finished sheet decides: a rim that lies in a plane can have neighbours that
+/// take its fill out of the plane, sound from a pass 1 that is folded in it. A cancel is passed on.
+fn start_pass_two(
+    (start, held): (&TSpline, &[Role]),
+    record: &Brep,
+    sides: &[FillSide],
+    tolerance: f64,
+) -> Result<(TSpline, Vec<Role>, Option<AttachedSheet>)> {
+    let folds = |cage: &TSpline| cage.folds_flat(tolerance).map_err(|e| cage_err(&e));
+    // the pass with its sheet, and whether that is whole: made and nowhere turned over
+    let finished = |(cage, roles, made): (TSpline, Vec<Role>, Option<AttachedSheet>)| {
+        let made = match made {
+            Some(sheet) => Ok(sheet),
+            None => side_sheet(&cage, record, sides, Told::Fill),
+        };
+        match made {
+            Err(Error::Cancelled) => Err(Error::Cancelled),
+            Ok(sheet) => {
+                let whole = sheet.turned_over.is_none();
+                Ok(((cage, roles, Some(sheet)), whole))
+            }
+            Err(_) => Ok(((cage, roles, None), false)),
+        }
+    };
+    let smooth = match pass_two_from(start, record, sides, None).and_then(finished) {
+        Ok((made, true)) => return Ok(made),
+        Ok((made, false)) if folds(start)? || folds(&made.0)? => Ok(made),
+        Err(e) if e != Error::Cancelled && folds(start)? => Err(e),
+        done => return done.map(|(made, _)| made),
+    };
+    let opened = without_folds(start.clone(), held, tolerance, &|_| None)?;
+    match pass_two_from(&opened, record, sides, Some(tolerance)).and_then(finished) {
+        Ok((made, true)) => Ok(made),
+        Err(Error::Cancelled) => Err(Error::Cancelled),
+        Ok(_) | Err(_) => smooth,
+    }
+}
+
+/// Pass 2 of the start on `start` (module notes, step 7): its rows at G2 where G1 is
 /// asked ([`start_sides`]), where the attach rule of those orders leaves the cage as the asked
 /// orders' rule does and the G2 attachment and solve succeed; else at the asked orders. The solved
 /// cage, its roles at the **asked** orders (each point the asked orders' attachment locks held,
 /// every frame point held, the rest free: the points the saved offsets are kept for, module notes,
 /// step 7), and, on the G2 rows, that attachment made on the solved cage (the fill's own, which
-/// [`sheet_of`] keeps). A cancel is passed on, never taken for a failure of the G2 rows.
-fn start_pass_two(
+/// [`sheet_of`] keeps). `opening` as [`pass_two`]'s; with it the asked orders' pass 2 is also taken
+/// where the G2 rows' start stays folded: they can hold every point of a ring 3 squares across. A
+/// cancel is passed on, never taken for a failure of the G2 rows.
+fn pass_two_from(
     start: &TSpline,
     record: &Brep,
     sides: &[FillSide],
+    opening: Option<f64>,
 ) -> Result<(TSpline, Vec<Role>, Option<AttachedSheet>)> {
     let raised = start_sides(sides);
     if raised.as_slice() != sides {
@@ -1550,20 +1700,28 @@ fn start_pass_two(
         if matches!((ruled(&raised), ruled(sides)), (Ok(a), Ok(b)) if a == b) {
             // the G2 rows' start, then the attachment at the asked orders on it: its locks are
             // the roles (a G2 row's first inner row is a G1 side's free row)
-            let seeded = pass_two(start, record, &raised).and_then(|(cage, _, _)| {
+            let seeded = pass_two(start, record, &raised, opening).and_then(|(cage, _, _)| {
                 let sheet = side_sheet(&cage, record, sides, Told::Fill)?;
                 let roles = cage.locked_roles(&sheet.locked).map_err(|e| cage_err(&e))?;
                 Ok((cage, roles, sheet))
             });
             match seeded {
-                Ok((cage, roles, sheet)) => return Ok((cage, roles, Some(sheet))),
+                Ok((cage, roles, sheet)) => {
+                    let folded = match opening {
+                        Some(t) => cage.folds_flat(t).map_err(|e| cage_err(&e))?,
+                        None => false,
+                    };
+                    if !folded {
+                        return Ok((cage, roles, Some(sheet)));
+                    }
+                }
                 Err(Error::Cancelled) => return Err(Error::Cancelled),
                 // the G2 rows only seed the start: the asked orders' pass 2 below
                 Err(_) => {}
             }
         }
     }
-    let (cage, roles, _) = pass_two(start, record, sides)?;
+    let (cage, roles, _) = pass_two(start, record, sides, opening)?;
     Ok((cage, roles, None))
 }
 
@@ -1582,42 +1740,7 @@ fn rim_jets(
         .sheet_run(side.chart, side.side)
         .map_err(|e| cage_err(&e))?;
     let with_loop = runs_with_loop(run.side);
-    let count = side.chain.len();
-    // the run's links in its own order
-    let order: Vec<usize> = (0..count)
-        .map(|i| {
-            let i = if with_loop { i } else { count - 1 - i };
-            step(bounds, side.from, i)
-        })
-        .collect();
-    let curves: Vec<&NurbsCurve> = order
-        .iter()
-        .filter_map(|&k| links.get(k).map(|l| &l.curve))
-        .collect();
-    let [lo, hi] = run.range();
-    let mut pins = Vec::new();
-    for &(i, stop) in &side.layout.stops {
-        if run.closed && i == 0 {
-            continue;
-        }
-        let u = cage
-            .run_stops(&run, &[stop])
-            .map_err(|e| cage_err(&e))?
-            .first()
-            .copied()
-            .ok_or(Error::Argument)?;
-        let k = if with_loop { i } else { count - i };
-        if k == 0 || k == count {
-            continue;
-        }
-        pins.push((k, u));
-    }
-    pins.sort_by_key(|a| a.0);
-    // on the cage's lines, as the attachment places them
-    let placed = chain::settled(
-        &chain::split_points_pinned(&curves, [lo, hi], &pins).map_err(status)?,
-        &cage.run_lines(&run),
-    );
+    let (order, placed) = placed_links(cage, &run, side, links, bounds)?;
     let stations = cage
         .side_stations_on(side.chart, side.side)
         .map_err(|e| cage_err(&e))?;
@@ -1642,6 +1765,55 @@ fn rim_jets(
     Ok(jets)
 }
 
+/// `side`'s links in the order of its `run`, and where the run's parameter puts their ends, the
+/// run's own ends among them, as the attachment places them.
+fn placed_links(
+    cage: &TSpline,
+    run: &SheetRun,
+    side: &FillSide,
+    links: &[Link],
+    bounds: &[[usize; 2]],
+) -> Result<(Vec<usize>, Vec<f64>)> {
+    let with_loop = runs_with_loop(run.side);
+    let count = side.chain.len();
+    // the run's links in its own order
+    let order: Vec<usize> = (0..count)
+        .map(|i| {
+            let i = if with_loop { i } else { count - 1 - i };
+            step(bounds, side.from, i)
+        })
+        .collect();
+    let curves: Vec<&NurbsCurve> = order
+        .iter()
+        .filter_map(|&k| links.get(k).map(|l| &l.curve))
+        .collect();
+    let [lo, hi] = run.range();
+    let mut pins = Vec::new();
+    for &(i, stop) in &side.layout.stops {
+        if run.closed && i == 0 {
+            continue;
+        }
+        let u = cage
+            .run_stops(run, &[stop])
+            .map_err(|e| cage_err(&e))?
+            .first()
+            .copied()
+            .ok_or(Error::Argument)?;
+        let k = if with_loop { i } else { count - i };
+        if k == 0 || k == count {
+            continue;
+        }
+        pins.push((k, u));
+    }
+    pins.sort_by_key(|a| a.0);
+    // on the cage's lines, as the attachment places them
+    let placed = chain::settled(
+        &chain::split_points_pinned(&curves, [lo, hi], &pins).map_err(status)?,
+        &cage.run_lines(run),
+    );
+    Ok((order, placed))
+}
+
 /// A rim filled (module notes): the start, then the attachment at the asked orders, with pass 2
 /// where an edge asks G1 or G2.
 ///
@@ -1658,7 +1830,9 @@ fn sheet_of(rim: &FillRim<'_>) -> Result<Filled> {
     let start = start_of(rim, None)?;
     let above_g0 = start.sides.iter().any(|s| s.order > 0);
     let (cage, sheet) = if above_g0 {
-        let (cage, _, made) = start_pass_two(&start.cage, &start.record, &start.sides)?;
+        let tolerance = rim.body.tolerance()?;
+        let first = (&start.cage, start.roles.as_slice());
+        let (cage, _, made) = start_pass_two(first, &start.record, &start.sides, tolerance)?;
         let sheet = match made {
             Some(sheet) => sheet,
             None => side_sheet(&cage, &start.record, &start.sides, Told::Fill)?,

@@ -8,16 +8,23 @@
 //! trimmed away. [`has_shrinking_neighbour`] detects that geometric condition upfront (an exact
 //! 3-plane corner of three planar neighbours lying strictly inside a shared side edge incident to
 //! the feature loop), so [`remove`] is selected directly from the geometry instead of falling back
-//! after patch failure. Merging each neighbour's full extended surface with its original face
+//! after patch failure. Where the corner lies past that edge's end on the loop, in a face's
+//! material, [`remove`] is tried first and the patch builder after it ([`Shrinks`]). Merging each neighbour's full extended surface with its original face
 //! (`piecewise_merge`), merging the neighbours together, peeling faces with lamina edges off the
 //! untouched outer rim, and stitching the surviving neighbour shell back onto the untouched base
 //! handles both growing and shrinking neighbours in one pass without splitting untouched base
 //! faces.
+//!
+//! A ring of rounds between two loops, all the way round a wall's foot, can do the same: on a
+//! curved floor the rounds along two sides of the wall end at other heights, and one wall runs on
+//! past the corner beside the higher round ([`ring_has_shrinking_neighbour`]). There the floor
+//! meets the ring on an inner loop, and what is inside that loop is added to it, in place of an
+//! extension.
 
 use super::{
-    bp1, copy_faces_carrying, edge_curves, extension_distance, face_edges, manifold_xor, new_brep,
-    on_loop_curve, piecewise_merge, point_in_face, remove_faces, stitch_and_orient, Feature,
-    RebuildBrepType,
+    bp1, copy_faces_carrying, copy_filled_loop, edge_curves, extension_distance, face_edges,
+    manifold_xor, new_brep, on_loop_curve, piecewise_merge, point_in_face, remove_faces,
+    stitch_and_orient, Feature, RebuildBrepType,
 };
 use crate::error::{EntityRef, Result};
 use crate::geom::tol::{self, SmallTopoType};
@@ -36,23 +43,42 @@ use crate::topology::edgeuse::p1::edge_is_lamina;
 use crate::topology::{edge, Brep, EdgeId, FaceId, VertexId};
 use std::collections::{BTreeMap, BTreeSet};
 
+/// Whether a planar neighbour of a feature must shrink when it is removed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Shrinks {
+    /// None is seen to.
+    No,
+    /// The neighbours meet inside a side edge: only [`remove`] can cut the face back.
+    InsideEdge,
+    /// Their planes meet past a side edge's end, in a face's material. Another neighbour may
+    /// close the gap before they do, so the patches are still tried where [`remove`] fails.
+    PastEnd,
+}
+
 /// Decide from the pre-partition geometry whether `feature` is a single-loop `ExtendSurface`
 /// feature whose removal must shrink at least one planar neighbour face.
 ///
 /// A planar neighbour `p3` must shrink when two planar neighbours `(p1, p3)` share a side edge
 /// `e_side` incident to a vertex of `feature`'s loop and a third planar neighbour `p2` meets them
 /// at an exact 3-plane corner `C = plane(p1) ∩ plane(p2) ∩ plane(p3)` lying strictly in the
-/// interior of `e_side` (away from both endpoints by more than tolerance). Every neighbour must
-/// also border the feature on its outer loop and have a supported planar or ruled conical surface.
-pub(super) fn has_shrinking_neighbour(k: &Kernel, base: &Brep, feature: &Feature) -> Result<bool> {
+/// interior of `e_side` (away from both endpoints by more than tolerance). It must also shrink
+/// where that corner lies on `e_side`'s line past its end on the loop and the line runs on from
+/// there through `p1`'s material, as the end walls of a groove do when its floor is taken out
+/// and its sides meet below it. Every neighbour must also border the feature on its outer loop
+/// and have a supported planar or ruled conical surface.
+pub(super) fn has_shrinking_neighbour(
+    k: &mut Kernel,
+    base: &mut Brep,
+    feature: &Feature,
+) -> Result<Shrinks> {
     let [the_loop] = feature.loops.as_slice() else {
-        return Ok(false);
+        return Ok(Shrinks::No);
     };
     if the_loop.base_rb_type != RebuildBrepType::ExtendSurface
         || feature.faces.is_empty()
         || the_loop.base_edges.is_empty()
     {
-        return Ok(false);
+        return Ok(Shrinks::No);
     }
 
     let feature_set: BTreeSet<FaceId> = feature.faces.iter().copied().collect();
@@ -74,20 +100,20 @@ pub(super) fn has_shrinking_neighbour(k: &Kernel, base: &Brep, feature: &Feature
         }
     }
     if neighbours.len() < 3 {
-        return Ok(false);
+        return Ok(Shrinks::No);
     }
 
     let mut planar: Vec<(FaceId, Vec3, f64)> = Vec::new();
     for &n in &neighbours {
         let outer = face_edges(base, n, true)?;
         if !the_loop.base_edges.iter().any(|e| outer.contains(e)) {
-            return Ok(false);
+            return Ok(Shrinks::No);
         }
         let Some(surface) = base.face(n)?.surface.as_ref() else {
-            return Ok(false);
+            return Ok(Shrinks::No);
         };
         if extension_sides(k, surface)?.is_none() {
-            return Ok(false);
+            return Ok(Shrinks::No);
         }
         if let Some(AnalyticSupport::Plane { placement, .. }) = AnalyticSupport::of(surface) {
             let normal = placement.z_axis();
@@ -102,13 +128,14 @@ pub(super) fn has_shrinking_neighbour(k: &Kernel, base: &Brep, feature: &Feature
         }
     }
     if planar.len() < 3 {
-        return Ok(false);
+        return Ok(Shrinks::No);
     }
 
     let tol = tol::brep_zone_tol_3d(k, base, SmallTopoType::default());
     let margin = tol.max(1e-5);
     let planar_set: BTreeSet<FaceId> = planar.iter().map(|&(f, _, _)| f).collect();
 
+    let mut past_end = false;
     for &(p1, n1, d1) in &planar {
         for e_side in face_edges(base, p1, false)? {
             if loop_set.contains(&e_side) {
@@ -151,7 +178,121 @@ pub(super) fn has_shrinking_neighbour(k: &Kernel, base: &Brep, feature: &Feature
                 let rel = c - pa;
                 let line_dist = rel.cross(seg).length() / len;
                 let s = rel.dot(seg) / len;
-                if line_dist <= margin && s > margin && (len - s) > margin {
+                if line_dist > margin {
+                    continue;
+                }
+                if s > margin && (len - s) > margin {
+                    return Ok(Shrinks::InsideEdge);
+                }
+                if past_end {
+                    continue;
+                }
+                let end = if s < -margin && loop_verts.contains(&va) {
+                    pa
+                } else if s > len + margin && loop_verts.contains(&vb) {
+                    pb
+                } else {
+                    continue;
+                };
+                // half way from the edge's end to the corner: inside `p1`, the face covers
+                // ground its neighbour's extension takes
+                if point_in_face(k, base, p1, end + (c - end) * 0.5, tol, None)? {
+                    past_end = true;
+                }
+            }
+        }
+    }
+    Ok(if past_end {
+        Shrinks::PastEnd
+    } else {
+        Shrinks::No
+    })
+}
+
+/// The unit normal and offset of a planar face; `None` for any other.
+fn face_plane(base: &Brep, f: FaceId) -> Result<Option<(Vec3, f64)>> {
+    let Some(surface) = base.face(f)?.surface.as_ref() else {
+        return Ok(None);
+    };
+    let Some(AnalyticSupport::Plane { placement, .. }) = AnalyticSupport::of(surface) else {
+        return Ok(None);
+    };
+    let normal = placement.z_axis();
+    let offset = normal.dot(placement.origin());
+    Ok(offset.is_finite().then_some((normal, offset)))
+}
+
+/// Whether `feature` is an `ExtendSurface` ring between two loops beside which a planar face must
+/// shrink: at the end of a side edge it shares with another planar face, its edge on the ring runs
+/// on across that face's plane, away from the rest of the face. With the ring gone the two meet in
+/// the side edge's line, and the piece past it goes.
+pub(super) fn ring_has_shrinking_neighbour(
+    k: &Kernel,
+    base: &Brep,
+    feature: &Feature,
+) -> Result<bool> {
+    if feature.loops.len() != 2
+        || feature
+            .loops
+            .iter()
+            .any(|l| l.base_rb_type != RebuildBrepType::ExtendSurface)
+    {
+        return Ok(false);
+    }
+    let margin = tol::brep_zone_tol_3d(k, base, SmallTopoType::default()).max(1e-5);
+    let feature_set: BTreeSet<FaceId> = feature.faces.iter().copied().collect();
+    let ends = |e: EdgeId| -> Result<Option<(VertexId, VertexId)>> {
+        let (a, b) = edge::start_end_vertices(base, e)?;
+        Ok(a.zip(b))
+    };
+    for l in &feature.loops {
+        for &e in &l.base_edges {
+            let Some((va, vb)) = ends(e)? else { continue };
+            let Some(f) = edge::faces(base, e, None)?
+                .into_iter()
+                .find(|f| !feature_set.contains(f))
+            else {
+                continue;
+            };
+            if face_plane(base, f)?.is_none() {
+                continue;
+            }
+            let edges = face_edges(base, f, false)?;
+            for &side in edges.iter().filter(|s| !l.base_edges.contains(s)) {
+                let Some((sa, sb)) = ends(side)? else {
+                    continue;
+                };
+                let far = if va == sa || va == sb {
+                    vb
+                } else if vb == sa || vb == sb {
+                    va
+                } else {
+                    continue;
+                };
+                let Some(other) = edge::faces(base, side, None)?.into_iter().find(|g| *g != f)
+                else {
+                    continue;
+                };
+                let Some((normal, offset)) = face_plane(base, other)? else {
+                    continue;
+                };
+                let over = |v: VertexId| -> Result<f64> {
+                    let p = base.vertex(v)?.point;
+                    Ok(normal.x * p.x + normal.y * p.y + normal.z * p.z - offset)
+                };
+                // the side of the other's plane the face is on: that of its farthest corner
+                let mut rest = 0.0_f64;
+                for &e in &edges {
+                    if let Some((a, b)) = ends(e)? {
+                        for d in [over(a)?, over(b)?] {
+                            if d.abs() > rest.abs() {
+                                rest = d;
+                            }
+                        }
+                    }
+                }
+                let past = over(far)?;
+                if past.abs() > margin && past * rest < 0.0 {
                     return Ok(true);
                 }
             }
@@ -161,8 +302,9 @@ pub(super) fn has_shrinking_neighbour(k: &Kernel, base: &Brep, feature: &Feature
 }
 
 /// Remove `feature` from `base` (in its pre-partition state) by rebuilding the faces bordering its
-/// single `ExtendSurface` loop from their extended surfaces and trimming both growing and shrinking
-/// neighbours together.
+/// `ExtendSurface` loops from their extended surfaces and trimming both growing and shrinking
+/// neighbours together. A feature of one loop is bordered by the outer loops of its neighbours
+/// alone; beside a ring, of two loops, a neighbour may have it on an inner loop, which is filled.
 ///
 /// When `pending` features follow in the same batch, every pending feature must lie wholly on
 /// untouched `keep_faces` (disjoint from `feature` and its rebuilt neighbours); its face and
@@ -177,14 +319,25 @@ pub(super) fn remove(
     feature: &mut Feature,
     pending: &mut [Feature],
 ) -> Result<bool> {
-    let [the_loop] = feature.loops.as_slice() else {
+    let ring = feature.loops.len() == 2;
+    let Some(the_loop) = feature.loops.first() else {
         return Ok(false);
     };
-    if the_loop.base_rb_type != RebuildBrepType::ExtendSurface || feature.faces.is_empty() {
+    if feature.loops.len() > 2
+        || feature
+            .loops
+            .iter()
+            .any(|l| l.base_rb_type != RebuildBrepType::ExtendSurface)
+        || feature.faces.is_empty()
+    {
         return Ok(false);
     }
 
-    let loop_edges = the_loop.base_edges.clone();
+    let loop_edges: Vec<EdgeId> = feature
+        .loops
+        .iter()
+        .flat_map(|l| l.base_edges.iter().copied())
+        .collect();
     if loop_edges.is_empty() {
         return Ok(false);
     }
@@ -202,12 +355,19 @@ pub(super) fn remove(
         return Ok(false);
     }
 
-    // Only apply when every neighbour meets the feature loop on its outer loop.
+    // Only apply when every neighbour meets the feature loop on its outer loop, or a ring on one
+    // inner loop: by the edge there.
+    let mut filled: BTreeMap<FaceId, EdgeId> = BTreeMap::new();
     for &n in &neighbours {
         let outer = face_edges(base, n, true)?;
-        if !loop_edges.iter().any(|e| outer.contains(e)) {
-            return Ok(false);
+        if loop_edges.iter().any(|e| outer.contains(e)) {
+            continue;
         }
+        let all = face_edges(base, n, false)?;
+        match loop_edges.iter().find(|e| all.contains(e)) {
+            Some(&inner) if ring => filled.insert(n, inner),
+            _ => return Ok(false),
+        };
     }
 
     let neighbour_set: BTreeSet<FaceId> = neighbours.iter().copied().collect();
@@ -276,6 +436,20 @@ pub(super) fn remove(
     let mut temp_patch = new_brep(k)?;
     crate::topology::brep::p2::set_tolerance(k, &mut temp_patch, tol, true, true)?;
     for &n in &neighbours {
+        if let Some(&inner) = filled.get(&n) {
+            // the face as it is, and what its surface has inside the ring's loop
+            match copy_filled_loop(k, base, n, inner, &mut temp_patch)? {
+                Ok(true) => {}
+                Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                Ok(false) | Err(_) => return Ok(false),
+            }
+            match copy_faces_carrying(k, base, &[n], &mut temp_patch, true) {
+                Ok((_, true)) => {}
+                Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                Ok((_, false)) | Err(_) => return Ok(false),
+            }
+            continue;
+        }
         let Some(surface) = base.face(n)?.surface.clone() else {
             return Ok(false);
         };
@@ -389,7 +563,7 @@ pub(super) fn remove(
             };
             let mut in_original = false;
             for &n in &neighbours {
-                if point_in_face(k, base, n, pt, tol, uv)? {
+                if point_in_face(k, base, n, pt, tol, Some(uv))? {
                     in_original = true;
                     break;
                 }

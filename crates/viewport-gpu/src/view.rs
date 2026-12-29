@@ -113,6 +113,9 @@ pub struct Palette {
     /// PBR materials by palette index ([`Material`]); entries past its end, or with no
     /// material, are not PBR. Only the product preview has any.
     materials: Vec<Material>,
+    /// Per entry, whether it draws the edges of a solid body ([`Palette::set_solid`]); entries past
+    /// its end do not.
+    solid: Vec<bool>,
 }
 
 /// An opaque PBR surface for the entry of the same index: its linear base colour, metallic
@@ -179,7 +182,15 @@ impl Material {
 impl Palette {
     /// A palette whose entries are all stable (the model scene's body/face slots).
     pub fn with_stable(entries: Vec<[u8; 4]>) -> Palette {
-        Palette { stable_len: entries.len(), entries, lookup: Default::default(), hatches: Vec::new(), motions: Vec::new(), materials: Vec::new() }
+        Palette {
+            stable_len: entries.len(),
+            entries,
+            lookup: Default::default(),
+            hatches: Vec::new(),
+            motions: Vec::new(),
+            materials: Vec::new(),
+            solid: Vec::new(),
+        }
     }
 
     /// This palette with each entry's motion slot by index (entries past `motions` have none).
@@ -359,12 +370,34 @@ impl Palette {
         self.hatches.get(i.0 as usize).and_then(|h| h.checked_sub(1)).map(solidcraft_viewport::hatch::Hatch)
     }
 
+    /// Say whether entry `i` draws the edges of a closed body whose faces are all drawn and opaque:
+    /// the shader then leaves out the edges the body itself hides ([`sided_width`]). Entry 0 stays
+    /// as it is: every body shares it once the palette is full, so it speaks for none of them.
+    pub fn set_solid(&mut self, i: PaletteIndex, solid: bool) {
+        let at = i.0 as usize;
+        if at == 0 || at >= self.entries.len() || (!solid && at >= self.solid.len()) {
+            return;
+        }
+        if self.solid.len() <= at {
+            self.solid.resize(at + 1, false);
+        }
+        if let Some(held) = self.solid.get_mut(at) {
+            *held = solid;
+        }
+    }
+
+    /// Whether entry `i` draws a solid body's edges ([`Palette::set_solid`]).
+    pub fn is_solid(&self, i: PaletteIndex) -> bool {
+        self.solid.get(i.0 as usize).copied().unwrap_or(false)
+    }
+
     /// Entry `i` as the shader's `Rg32Uint` texel: the rgba bytes packed little-endian, then
     /// 1 + its hatch (0: the cap's own) in the low byte with its motion slot above it.
     fn texel(&self, i: usize) -> [u32; 2] {
         let colour = self.entries.get(i).map_or(0, |[r, g, b, a]| u32::from_le_bytes([*r, *g, *b, *a]));
         let motion = self.motions.get(i).copied().unwrap_or(UNMOVED_SLOT);
-        [colour, u32::from(self.hatches.get(i).copied().unwrap_or(0)) | (motion << 8)]
+        let solid = u32::from(self.solid.get(i).copied().unwrap_or(false)) << 31;
+        [colour, u32::from(self.hatches.get(i).copied().unwrap_or(0)) | (motion << 8) | solid]
     }
 }
 
@@ -377,6 +410,26 @@ pub fn lifted_width(width: f32, normals: [[f32; 3]; 2]) -> u32 {
     let [a, b] = normals.map(octahedral6);
     0x8000_0000 | (w << 24) | (b << 12) | a
 }
+
+/// The width slot of a model edge that says which faces lie beside it (`sides`), so the shader
+/// can leave it out where its body hides it: the top bits 0111 (as no plain width has them, and a
+/// [`hatch_width`] has 0110), bit 25 set for the thinner edges of a headless picture (1.2 px; else
+/// [`EDGE_WIDTH`]), bit 24 for an inner corner, then the two normals as in [`lifted_width`].
+pub fn sided_width(sides: &solidcraft_viewport::EdgeSides, thin: bool) -> u32 {
+    let [a, b] = sides.normals.map(|n| octahedral6(n.to_f32()));
+    0x7000_0000 | (u32::from(thin) << 25) | (u32::from(sides.inner) << 24) | (b << 12) | a
+}
+
+/// The width word of a cosmetic thread's stroke ([`GpuScene::hatch_line`]): the top bits 0110 (no line
+/// is 2^65 pixels wide, so no plain width has them), then in 14 bits each the diameter of the thread
+/// and how far apart its strokes are, in millimetres. Each is an `f32` from 2^-14 up to 2^18 cut to
+/// its last 5 exponent bits and its first 9 fraction bits (`hatch_mm` in the shader).
+fn hatch_width(apart: f32, diameter: f32) -> u32 {
+    let bits = |mm: f32| ((mm.clamp(HATCH_MM[0], HATCH_MM[1]).to_bits() >> 14) - (HATCH_MM[0].to_bits() >> 14)) & 0x3fff;
+    0x6000_0000 | (bits(diameter) << 14) | bits(apart)
+}
+/// The least and the greatest length a [`hatch_width`] holds: 2^-14 mm, and just under 2^18 mm.
+const HATCH_MM: [f32; 2] = [1.0 / 16384.0, 262_143.0];
 
 /// A unit normal in octahedral form, 6 bits a component (12 bits); a zero or non-finite
 /// normal is 0, which reads back as "unknown".
@@ -877,6 +930,9 @@ pub struct SharedEdges {
     pub levels: Vec<(Vec<u8>, f32)>,
 }
 
+/// A level's simplified edges, each with the index of its edge in the mesh ([`SharedEdges::sided`]).
+pub type EdgePolylines = Vec<(usize, Vec<[f32; 3]>)>;
+
 /// How far (pixels) a coarser level of a placement's edges may stray from its edges: as far as a
 /// body's edges in its block are simplified (`edge_detail::TOLERANCE_PX` in the UI).
 pub const EDGE_PX: f32 = 0.25;
@@ -891,18 +947,31 @@ impl SharedEdges {
     /// with the B-rep edge they are on, and `levels` coarser copies: `(tolerance, simplified
     /// polylines)` from a caller that knows how it simplifies.
     pub fn new(mesh: &cad_mesh::Mesh, shown: impl Fn(usize) -> bool, levels: Vec<(f32, Vec<Vec<[f32; 3]>>)>) -> SharedEdges {
+        let unknown = |polylines: Vec<Vec<[f32; 3]>>| polylines.into_iter().map(|p| (usize::MAX, p)).collect();
+        SharedEdges::sided(mesh, shown, levels.into_iter().map(|(t, polylines)| (t, unknown(polylines))).collect(), &[])
+    }
+
+    /// [`SharedEdges::new`] with the faces beside each edge (`sides`, by edge; none past its end),
+    /// so a solid body's hidden edges are left out. Each level's polylines name their edge.
+    pub fn sided(
+        mesh: &cad_mesh::Mesh,
+        shown: impl Fn(usize) -> bool,
+        levels: Vec<(f32, EdgePolylines)>,
+        sides: &[Option<solidcraft_viewport::EdgeSides>],
+    ) -> SharedEdges {
+        let word = |i: usize| sides.get(i).and_then(Option::as_ref).map_or(0, |s| sided_width(s, false));
         let mut full = Vec::new();
         for (i, polyline) in mesh.edges.iter().enumerate().filter(|(i, _)| shown(*i)) {
             for w in polyline.windows(2) {
-                push_edge_seg(&mut full, w[0].to_f32(), w[1].to_f32(), 0, u32::try_from(i).unwrap_or(u32::MAX));
+                push_edge_seg(&mut full, w[0].to_f32(), w[1].to_f32(), word(i), u32::try_from(i).unwrap_or(u32::MAX));
             }
         }
         let mut out = SharedEdges { levels: vec![(full, 0.0)] };
         for (tolerance, polylines) in levels {
             let mut records = Vec::new();
-            for polyline in &polylines {
+            for (i, polyline) in &polylines {
                 for w in polyline.windows(2) {
-                    push_edge_seg(&mut records, w[0], w[1], 0, u32::MAX);
+                    push_edge_seg(&mut records, w[0], w[1], word(*i), u32::MAX);
                 }
             }
             out.levels.push((records, tolerance));
@@ -1413,6 +1482,11 @@ impl BlockBuilder {
         self.lines.extend_from_slice(&line_record(a, b, c, width.to_bits()));
     }
 
+    /// A model edge with its width word already worked out ([`sided_width`]).
+    pub fn sided_line(&mut self, a: [f32; 3], b: [f32; 3], c: PaletteIndex, word: u32) {
+        self.lines.extend_from_slice(&line_record(a, b, c, word));
+    }
+
     pub fn hidden_line(&mut self, a: [f32; 3], b: [f32; 3], c: PaletteIndex, width: f32) {
         self.hidden.extend_from_slice(&line_record(a, b, c, width.to_bits()));
     }
@@ -1570,6 +1644,12 @@ impl GpuScene {
     pub fn lifted_line_word(&mut self, a: [f32; 3], b: [f32; 3], c: PaletteIndex, word: u32) {
         self.lines.extend_from_slice(&line_record(a, b, c, word));
     }
+    /// A stroke of a cosmetic thread, whose neighbours are `apart` millimetres away on a wall of this
+    /// `diameter`. The shader fades it where either is small on the screen (`hatch_fade`), so the
+    /// scene stays as it is while the view zooms.
+    pub fn hatch_line(&mut self, a: [f32; 3], b: [f32; 3], c: PaletteIndex, [apart, diameter]: [f32; 2]) {
+        self.lines.extend_from_slice(&line_record(a, b, c, hatch_width(apart, diameter)));
+    }
     pub fn line(&mut self, a: [f32; 3], b: [f32; 3], c: PaletteIndex, width: f32, on_top: bool) {
         let out = if on_top { &mut self.overlay } else { &mut self.lines };
         out.extend_from_slice(&line_record(a, b, c, width.to_bits()));
@@ -1588,7 +1668,7 @@ impl GpuScene {
 }
 
 /// One line's [`LINE_SIZE`] bytes: its ends, its palette index and its width word (an `f32`'s
-/// bits, or [`lifted_width`]'s).
+/// bits, [`lifted_width`]'s or [`hatch_width`]'s).
 fn line_record(a: [f32; 3], b: [f32; 3], c: PaletteIndex, width: u32) -> [u8; LINE_SIZE] {
     let mut out = [0u8; LINE_SIZE];
     let words = a.into_iter().chain(b).map(f32::to_bits).chain([c.0, width]);
@@ -1737,7 +1817,8 @@ pub struct Frame {
     pub clouds: Vec<GpuCloud>,
     /// Surface analysis: (mode: 0 none, 1 zebra, 2 draft, 3 curvature, 4 environment,
     /// 5 accessibility, 6 values; parameter; scale, the zebra's white share or the values'
-    /// high end; size) and the pull / access / zebra bar direction.
+    /// high end; size, or 1 for a zebra of isophotes) and the pull / access / zebra bar direction,
+    /// or the isophotes' light.
     pub analysis: [f32; 8],
     /// The analysis colours and the stripe flag ([`analysis_colors`]).
     pub analysis_colors: [f32; 44],
@@ -1898,6 +1979,7 @@ pub fn analysis_uniform(mode: Option<solidcraft_viewport::AnalysisMode>, access:
         Some(A::Zebra { stripes, direction, width }) => {
             [1.0, stripes as f32, width.clamp(0.05, 0.95) as f32, 0.0, direction.x as f32, direction.y as f32, direction.z as f32, 0.0]
         }
+        Some(A::Isophotes { stripes, light }) => [1.0, stripes as f32, 0.5, 1.0, light.x as f32, light.y as f32, light.z as f32, 0.0],
         Some(A::Draft { pull, angle }) => [2.0, angle as f32, 0.0, 0.0, pull.x as f32, pull.y as f32, pull.z as f32, 0.0],
         Some(A::Overhang { direction, angle, plate_level: Some(level) }) => {
             let (sine, cosine) = angle.to_radians().sin_cos();
@@ -2750,7 +2832,6 @@ const MAX_CHUNK_BODIES: usize = 128;
 /// A block's see-through triangles as the global glass stream took them ([`Batches::glass_from`]).
 #[derive(Clone)]
 struct GlassSource {
-    key: u64,
     vertices: Arc<Vec<u8>>,
     glass: Arc<Vec<std::ops::Range<u32>>>,
 }
@@ -3140,16 +3221,13 @@ impl Batches {
                 sc.blocks
                     .iter()
                     .filter(|b| !b.bytes.glass.is_empty())
-                    .map(|b| GlassSource { key: b.key, vertices: b.bytes.vertices.clone(), glass: b.bytes.glass.clone() })
+                    .map(|b| GlassSource { vertices: b.bytes.vertices.clone(), glass: b.bytes.glass.clone() })
                     .collect()
             };
             let same_glass = sc.glass.is_empty()
                 && self.glass_from.as_ref().is_some_and(|was| {
                     was.len() == from.len()
-                        && was
-                            .iter()
-                            .zip(&from)
-                            .all(|(a, b)| a.key == b.key && Arc::ptr_eq(&a.vertices, &b.vertices) && Arc::ptr_eq(&a.glass, &b.glass))
+                        && was.iter().zip(&from).all(|(a, b)| Arc::ptr_eq(&a.vertices, &b.vertices) && Arc::ptr_eq(&a.glass, &b.glass))
                 });
             if !same_glass {
                 self.glass_cpu.clear();
@@ -3831,6 +3909,8 @@ pub struct Renderer {
     /// Group 0 with a one-entry palette: draws that do not read colours (images, AO, depth).
     bind: wgpu::BindGroup,
     linear_out: bool,
+    /// [`slope_gain`] of the device's backend, which the shaders' own slope pushes take as well.
+    slope_gain: f32,
     moving_uniform: wgpu::Buffer,
     moving_bind: wgpu::BindGroup,
     product: Batches,
@@ -4337,6 +4417,23 @@ pub fn depth_bias(reversed: bool, b: wgpu::DepthBiasState) -> wgpu::DepthBiasSta
     if reversed { wgpu::DepthBiasState { constant: -b.constant, slope_scale: -b.slope_scale, clamp: -b.clamp } } else { b }
 }
 
+/// How much more slope a pipeline on `backend` pushes faces back by: the GPU's slope scale and the
+/// slope the section cap's shader pushes its own depth by (`pushed` in viewport.wgsl). On an Apple
+/// GPU (Metal) the same values pushed less than on D3D12 and Vulkan: an edge lying on a face
+/// turned 60° kept 1 pixel row of its 2, the hidden copy of a visible edge showed through the face
+/// beside it, and an edge on a section's cut face lost a tenth of its pixels to the cap
+/// (`crates/gpu/tests/depth.rs`). Twice the slope draws what the other backends draw, with the
+/// washers and edges that lie behind a face still hidden.
+pub fn slope_gain(backend: wgpu::Backend) -> f32 {
+    if backend == wgpu::Backend::Metal { 2.0 } else { 1.0 }
+}
+
+/// `b` with its slope scale multiplied by `gain` ([`slope_gain`]); the constant steps and the clamp
+/// stay as they are.
+pub fn with_slope_gain(b: wgpu::DepthBiasState, gain: f32) -> wgpu::DepthBiasState {
+    wgpu::DepthBiasState { slope_scale: b.slope_scale * gain, ..b }
+}
+
 /// `ds` with its constant depth bias taken off for the vertex shader to apply (`FACE_PUSH` in
 /// viewport.wgsl), and those steps (positive: away from the eye), where depth is reversed. A
 /// float buffer's constant bias counts steps at the triangle's largest depth, so a triangle
@@ -4502,6 +4599,7 @@ impl Renderer {
             ],
         });
         let reversed = t.reversed_depth();
+        let gain = slope_gain(device.adapter_info().backend);
         let depth = |compare: wgpu::CompareFunction, write: bool| -> Option<wgpu::DepthStencilState> {
             t.depth.map(|format| wgpu::DepthStencilState {
                 format,
@@ -4523,7 +4621,7 @@ impl Renderer {
         };
         // Opaque faces pushed back by their own slope (FACE_BIAS); ghosts twice as far.
         let pushed = |compare: wgpu::CompareFunction, write: bool, bias: wgpu::DepthBiasState| -> Option<wgpu::DepthStencilState> {
-            depth(compare, write).map(|d| wgpu::DepthStencilState { bias: depth_bias(reversed, bias), ..d })
+            depth(compare, write).map(|d| wgpu::DepthStencilState { bias: depth_bias(reversed, with_slope_gain(bias, gain)), ..d })
         };
         let pipeline = |label: &str,
                         vs: &str,
@@ -5198,6 +5296,7 @@ impl Renderer {
                 motions,
                 bind,
                 linear_out: t.format.is_srgb(),
+                slope_gain: gain,
                 moving_uniform,
                 moving_bind,
                 product: Batches::default(),
@@ -5893,7 +5992,11 @@ impl Renderer {
         match &cb.moving {
             Some(mv) => {
                 res.pic.moving.sort_glass(queue, local_direction(&mv.transform, cb.back));
-                queue.write_buffer(&res.moving_uniform, 0, &uniform_bytes_moved(cb, res.linear_out, res.target.reversed_depth(), mv.transform));
+                queue.write_buffer(
+                    &res.moving_uniform,
+                    0,
+                    &uniform_bytes_moved(cb, res.linear_out, res.target.reversed_depth(), res.slope_gain, mv.transform),
+                );
                 res.pic.moving_on = true;
             }
             // The drag is over: its buffers go.
@@ -5990,7 +6093,11 @@ impl Renderer {
             res.pic.ground_ao_for = cb.ground;
         }
         res.prepare_shadow(device, queue, encoder, cb);
-        queue.write_buffer(&res.uniform, 0, &uniform_bytes(cb, cb.size_px[0], cb.size_px[1], res.linear_out, res.target.reversed_depth()));
+        queue.write_buffer(
+            &res.uniform,
+            0,
+            &uniform_bytes(cb, cb.size_px[0], cb.size_px[1], res.linear_out, res.target.reversed_depth(), res.slope_gain),
+        );
         if let Some(a) = &cb.access
             && a.version != res.access_version
         {
@@ -7129,13 +7236,13 @@ pub fn clip_hatches(hatch: &[usize]) -> [usize; MAX_SECTION_PLANES] {
 }
 
 /// Uniform bytes for a frame.
-pub fn uniform_bytes(cb: &Frame, w: f32, h: f32, linear: bool, reversed: bool) -> Vec<u8> {
-    uniform_bytes_placing(cb, w, h, linear, reversed, IDENTITY)
+pub fn uniform_bytes(cb: &Frame, w: f32, h: f32, linear: bool, reversed: bool, slope_gain: f32) -> Vec<u8> {
+    uniform_bytes_placing(cb, w, h, linear, reversed, slope_gain, IDENTITY)
 }
 
 /// Uniform bytes for the frame's moving layer: its scene drawn moved by `model`.
-fn uniform_bytes_moved(cb: &Frame, linear: bool, reversed: bool, model: [[f32; 4]; 4]) -> Vec<u8> {
-    uniform_bytes_placing(cb, cb.size_px[0], cb.size_px[1], linear, reversed, model)
+fn uniform_bytes_moved(cb: &Frame, linear: bool, reversed: bool, slope_gain: f32, model: [[f32; 4]; 4]) -> Vec<u8> {
+    uniform_bytes_placing(cb, cb.size_px[0], cb.size_px[1], linear, reversed, slope_gain, model)
 }
 
 /// The world direction `d` in the frame a rigid `model` moves from (its rotation turned back).
@@ -7144,7 +7251,7 @@ fn local_direction(model: &[[f32; 4]; 4], d: [f32; 3]) -> [f32; 3] {
     [column(0), column(1), column(2)]
 }
 
-fn uniform_bytes_placing(cb: &Frame, w: f32, h: f32, linear: bool, reversed: bool, model: [[f32; 4]; 4]) -> Vec<u8> {
+fn uniform_bytes_placing(cb: &Frame, w: f32, h: f32, linear: bool, reversed: bool, slope_gain: f32, model: [[f32; 4]; 4]) -> Vec<u8> {
     let gpu_vp = gpu_view_proj_turned(cb.view_proj, cb.turned_depth, reversed);
     let mut v: Vec<f32> = gpu_vp.iter().flatten().copied().collect();
     v.extend([cb.back[0], cb.back[1], cb.back[2], if linear { 1.0 } else { 0.0 }]);
@@ -7165,7 +7272,7 @@ fn uniform_bytes_placing(cb: &Frame, w: f32, h: f32, linear: bool, reversed: boo
     v.extend(cb.eye);
     v.extend([cb.ao_radius, cb.ao_samples.clamp(1, AO_SAMPLES) as f32, 0.0, 0.0]);
     v.extend(cb.analysis_colors);
-    v.extend([if reversed { 1.0 } else { 0.0 }, FACE_STEPS as f32, FACE_SLOPE, first_moved]);
+    v.extend([if reversed { 1.0 } else { 0.0 }, FACE_STEPS as f32, FACE_SLOPE * slope_gain, first_moved]);
     v.extend(model.iter().flatten());
     v.extend([cb.hover_tint[0], cb.hover_tint[1], cb.hover_tint[2], 0.0]);
     // The fourth: 1 when every shown body is selected, so the solid shaders take the selection
@@ -8051,6 +8158,18 @@ mod tests {
         assert!(saw_fragment > 0);
     }
 
+    /// The zebra's reflection sends what it did before the isophotes, whose switch is the fourth
+    /// value and whose light takes the bars' place.
+    #[test]
+    fn isophotes_are_a_switch_in_the_zebra_uniform() {
+        use super::Vec3;
+        use solidcraft_viewport::AnalysisMode as A;
+        let zebra = A::Zebra { stripes: 12.0, direction: Vec3::new(0.0, 0.0, 1.0), width: 0.5 };
+        assert_eq!(super::analysis_uniform(Some(zebra), None), [1.0, 12.0, 0.5, 0.0, 0.0, 0.0, 1.0, 0.0]);
+        let isophotes = A::Isophotes { stripes: 12.0, light: Vec3::new(0.0, -0.5, 0.25) };
+        assert_eq!(super::analysis_uniform(Some(isophotes), None), [1.0, 12.0, 0.5, 1.0, 0.0, -0.5, 0.25, 0.0]);
+    }
+
     /// The ambient occlusion sample count rides in the uniform's `ao.y`, beside the radius, kept
     /// within the 1 to 32 samples the shader draws (#7165).
     #[test]
@@ -8059,7 +8178,7 @@ mod tests {
             let mut f = cached_frame();
             f.ao_radius = 123.5;
             f.ao_samples = samples;
-            let bytes = super::uniform_bytes(&f, 64.0, 64.0, false, false);
+            let bytes = super::uniform_bytes(&f, 64.0, 64.0, false, false, 1.0);
             let v: Vec<f32> = bytes.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)).collect();
             let radius = v.iter().position(|&x| x == 123.5).unwrap();
             v[radius + 1]
@@ -8077,7 +8196,7 @@ mod tests {
         let last = |sky: [f32; 4]| {
             let mut f = cached_frame();
             f.sky = sky;
-            let bytes = super::uniform_bytes(&f, 64.0, 64.0, false, false);
+            let bytes = super::uniform_bytes(&f, 64.0, 64.0, false, false, 1.0);
             assert_eq!(bytes.len() as u64, super::UNIFORM_SIZE);
             let v: Vec<f32> = bytes.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)).collect();
             v[v.len() - 4..].to_vec()
@@ -8104,7 +8223,7 @@ mod tests {
         let previous = super::frame_key(&frame);
         frame.product_lights = Some(vec![[0.0; 16]]);
         assert_ne!(super::frame_key(&frame), previous);
-        assert_eq!(super::uniform_bytes(&frame, 800.0, 600.0, false, false).len() as u64, super::UNIFORM_SIZE);
+        assert_eq!(super::uniform_bytes(&frame, 800.0, 600.0, false, false, 1.0).len() as u64, super::UNIFORM_SIZE);
         let previous = super::frame_key(&frame);
         frame.product_lights = Some(Vec::new());
         assert_ne!(super::frame_key(&frame), previous);
@@ -8117,7 +8236,7 @@ mod tests {
         let mut f = cached_frame();
         f.view_proj = solidcraft_viewport::Camera::default().view_proj(1.5, 40.0).to_f32();
         for reversed in [false, true] {
-            let bytes = super::uniform_bytes(&f, 64.0, 64.0, false, reversed);
+            let bytes = super::uniform_bytes(&f, 64.0, 64.0, false, reversed, 1.0);
             let v: Vec<f32> = bytes.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)).collect();
             let at = v.len() - 4 - 4 * super::MAX_SECTION_PLANES - 16;
             let vp: [[f32; 4]; 4] = std::array::from_fn(|c| std::array::from_fn(|r| v[4 * c + r]));
@@ -8143,7 +8262,7 @@ mod tests {
         f.clip[super::MAX_SECTION_PLANES - 1] = [0.0, 0.0, 1.0, 7.25];
         f.clip_hatch = super::clip_hatches(&[0, 1, 2, 3, 4, 5]);
         f.view_proj = solidcraft_viewport::Camera::default().view_proj(1.0, 40.0).to_f32();
-        let bytes = super::uniform_bytes(&f, 64.0, 64.0, false, false);
+        let bytes = super::uniform_bytes(&f, 64.0, 64.0, false, false, 1.0);
         assert_eq!(bytes.len() as u64, super::UNIFORM_SIZE);
         let v: Vec<f32> = bytes.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)).collect();
         assert_eq!(v[24..28], [1.0, 0.0, 0.0, 1.0], "the first plane follows the screen");
@@ -8161,7 +8280,7 @@ mod tests {
         assert_ne!(hatch[..2], hatch[4..6], "the first two planes, alike but for their hatch, hatch differently");
         // The hatch goes with the plane, not its slot: the second plane alone keeps its own.
         f.clip_hatch = super::clip_hatches(&[1]);
-        let bytes = super::uniform_bytes(&f, 64.0, 64.0, false, false);
+        let bytes = super::uniform_bytes(&f, 64.0, 64.0, false, false, 1.0);
         let v: Vec<f32> = bytes.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)).collect();
         let [x, y] = solidcraft_viewport::section_hatch(&vp, super::Vec3::X, 1, 64.0, 64.0);
         assert_eq!(hatches(&v)[..2], [x as f32, y as f32]);
@@ -8263,7 +8382,7 @@ mod tests {
         let range = |motions: super::Motions| {
             let mut f = cached_frame();
             f.motions = motions;
-            let bytes = super::uniform_bytes(&f, 64.0, 64.0, false, false);
+            let bytes = super::uniform_bytes(&f, 64.0, 64.0, false, false, 1.0);
             let at = |i: usize| bytes.get(i..i + 4).and_then(|b| b.try_into().ok()).map(f32::from_le_bytes);
             // `depth` is the uniform's floats 120 to 123, `screen` its floats 20 to 23.
             (at(4 * 123), at(4 * 22))
@@ -8283,6 +8402,11 @@ mod tests {
         assert!(p.set_hatch(PaletteIndex(1), solidcraft_viewport::hatch::Hatch(2)));
         assert_eq!(p.texel(1)[1], 3 | (9 << 8), "the hatch byte, the slot above it");
         assert_eq!(p.texel(0)[1], 0);
+        p.set_solid(PaletteIndex(1), true);
+        assert_eq!(p.texel(1)[1], 3 | (9 << 8) | (1 << 31), "a solid body's edges, above the slot");
+        p.set_solid(PaletteIndex(1), false);
+        p.set_solid(PaletteIndex(0), true);
+        assert!(!p.is_solid(PaletteIndex(0)), "the entry bodies share when the palette is full");
         let plain = p.intern([9, 9, 9, 255]);
         let moved = p.intern_moved([9, 9, 9, 255], 12);
         assert_ne!(plain, moved);
@@ -8713,6 +8837,48 @@ mod glass_tests {
         assert_eq!(cut(&[(0, 12), (15, 24)], &[]), r(&[(0, 12), (15, 24)]));
     }
 
+    /// A thread stroke's width word holds its two lengths to a 512th, reads back in the shader's way,
+    /// and is told from every other line's; lengths past what it holds are the nearest it does.
+    #[test]
+    fn a_thread_strokes_width_word_holds_its_sizes() {
+        let is_hatch = |word: u32| word & 0xe000_0000 == 0x6000_0000;
+        let read = |bits: u32| f32::from_bits(((bits & 16383) + 57856) << 14);
+        for apart in [0.000_1f32, 0.2, 0.5, 1.75, 3.5, 100.0] {
+            for diameter in [0.3f32, 3.0, 12.0, 47.9, 200_000.0] {
+                let word = hatch_width(apart, diameter);
+                assert!(is_hatch(word) && word & 0x1000_0000 == 0, "{word:x}");
+                let near = |got: f32, want: f32| got <= want && got > want * (1.0 - 1.0 / 512.0);
+                assert!(near(read(word), apart) && near(read(word >> 14), diameter), "{apart} {diameter}: {word:x}");
+            }
+        }
+        for odd in [f32::NAN, -1.0, 0.0, f32::INFINITY, f32::MAX] {
+            let got = read(hatch_width(odd, odd));
+            assert!(is_hatch(hatch_width(odd, odd)) && (HATCH_MM[0]..=HATCH_MM[1]).contains(&got), "{odd}: {got}");
+        }
+        for width in [0.0f32, 0.85, EDGE_WIDTH, 2.0, 6.0, 64.0, 10_000.0, -1.0] {
+            assert!(!is_hatch(width.to_bits()), "{width}");
+            assert!(!is_hatch(lifted_width(width, [[0.0, 0.0, 1.0], [1.0, 0.0, 0.0]])), "{width}");
+        }
+        let mut sc = GpuScene::default();
+        sc.hatch_line([1.0; 3], [2.0; 3], PaletteIndex(7), [0.5, 3.0]);
+        assert_eq!(sc.lines, line_record([1.0; 3], [2.0; 3], PaletteIndex(7), hatch_width(0.5, 3.0)));
+    }
+
+    /// The shader tells a model edge with the faces beside it from a thread's stroke by the top four
+    /// bits of the width word, whatever the two hold below them.
+    #[test]
+    fn a_sided_edges_width_word_is_no_thread_strokes() {
+        for normals in [[Vec3::Z, Vec3::X], [-Vec3::Z, -Vec3::X]] {
+            for (thin, inner) in [(false, false), (true, false), (false, true), (true, true)] {
+                let word = sided_width(&solidcraft_viewport::EdgeSides { normals, inner }, thin);
+                assert_eq!(word >> 28, 0b0111, "{word:x}");
+            }
+        }
+        for length in [0.0, 0.5, 12.0, f32::MAX] {
+            assert_eq!(hatch_width(length, length) >> 28, 0b0110, "{length}");
+        }
+    }
+
     /// A line is written as one record: its ends, its palette index and its width word, each
     /// four little-endian bytes, as the shader reads them; a lifted line's word is
     /// [`lifted_width`]'s, whether worked out per segment or once for many.
@@ -9043,6 +9209,80 @@ mod glass_tests {
         let shadow = renderer.pic.shadow.as_ref().expect("the ground shadow is drawn");
         assert!(!shadow.kept.first_is_shared(), "the quad has a buffer of its own on a fresh shadow");
         assert_eq!(shadow.kept.made, 2, "one buffer for the quad, one for the placements");
+    }
+
+    /// #25519: the eye looks down on an edge at an inner corner of a face that looks down, as where
+    /// a boss meets the underside of a plate. Its body hides it, so it is not drawn, from a block
+    /// and from a part's shared edges alike. It is where the edge's colour does not say the body is
+    /// drawn solid, where a section may open the body, and where the part is placed mirrored, its
+    /// face looking up. Skipped without a GPU, unless one is required.
+    #[test]
+    fn an_edge_its_solid_body_hides_is_not_drawn() {
+        let (_, device, queue) = match crate::open_headless(crate::test_env::policy()) {
+            Ok(opened) => opened,
+            Err(e @ crate::GpuError::NoAdapter(_)) if crate::test_env::skip_unless_required(crate::test_env::required(), &e) => return,
+            Err(e) => panic!("the edge check needs a GPU: {e}"),
+        };
+        let edges = edges::supported(&device);
+        let sides = solidcraft_viewport::EdgeSides { normals: [Vec3::new(0.0, 0.0, -1.0), Vec3::ZERO], inner: true };
+        let (a, b) = (Vec3::new(-3.0, 0.0, 0.0), Vec3::new(3.0, 0.0, 0.0));
+        let palette = |solid: bool| {
+            let mut p = Palette::with_stable(vec![[0, 0, 255, 255], [255, 0, 0, 255]]);
+            p.set_solid(PaletteIndex(1), solid);
+            p
+        };
+        let block = |solid: bool| {
+            let mut sc = GpuScene::with_palette(palette(solid));
+            let mut out = BlockBuilder::default();
+            out.sided_line(a.to_f32(), b.to_f32(), PaletteIndex(1), sided_width(&sides, false));
+            sc.blocks.push(SceneBlock { key: 1, bytes: out.freeze() });
+            sc
+        };
+        let mesh = cad_mesh::Mesh {
+            positions: vec![a, b, Vec3::Y],
+            normals: vec![Vec3::Z; 3],
+            triangles: vec![[0, 1, 2]],
+            tri_face: vec![0],
+            edges: vec![vec![a, b]],
+            edge_faces: vec![vec![0]],
+            ..Default::default()
+        };
+        let placed = |solid: bool, up: f32| {
+            let mut part = InstancedMesh {
+                key: 1,
+                tris: Arc::new(SharedTris::new(&mesh)),
+                instances: Vec::new(),
+                look: InstanceLook::Opaque,
+                levels: Vec::new(),
+                closed: true,
+                edges: Some(Arc::new(SharedEdges::sided(&mesh, |_| true, Vec::new(), &[Some(sides)]))),
+            };
+            let rows = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, up, 0.0]];
+            part.place_edged(rows, PaletteIndex(0), PaletteIndex(1), PaletteIndex(1));
+            let mut sc = GpuScene::with_palette(palette(solid));
+            sc.instanced.push(part);
+            sc
+        };
+        let target = GpuTarget { format: wgpu::TextureFormat::Rgba8Unorm, depth: None, samples: 1, tess: false, oit: false, edges };
+        let drawn = |scene: GpuScene, cut: bool| {
+            let mut r = Renderer::new(&device, target, None);
+            let mut frame = test_frame(scene, 1.0);
+            if cut {
+                frame.clip[0] = [0.0, 0.0, 1.0, 50.0];
+            }
+            render_frame(&mut r, &device, &queue, &frame, false).as_chunks::<4>().0.iter().any(|p| p[0] > 200 && p[1] < 200)
+        };
+        assert!(!drawn(block(true), false), "hidden by its body");
+        assert!(drawn(block(false), false), "a body not drawn solid");
+        assert!(drawn(block(true), true), "with a section");
+        if !edges {
+            eprintln!("skipping the shared edges: this device does not draw them");
+            return;
+        }
+        assert!(!drawn(placed(true, 1.0), false), "a placement's edge hidden by its body");
+        assert!(drawn(placed(false, 1.0), false), "a placement not drawn solid");
+        assert!(drawn(placed(true, 1.0), true), "a placement with a section");
+        assert!(drawn(placed(true, -1.0), false), "mirrored, its face looks up");
     }
 
     /// A flat colour comes out as the same bytes whether the window's surface is sRGB or not,
@@ -10961,6 +11201,29 @@ mod glass_tests {
         assert!(!windows.is_empty() || !cfg!(target_os = "linux"), "llvmpipe's OpenGL multisamples every window format");
     }
 
+    /// Ambient occlusion draws its own depth map before the scene. On OpenGL ES (Android's emulator)
+    /// that map stayed attached when the scene's depth texture took its place, and the view came out
+    /// empty (#39089). Drawn as the app draws: offscreen, into a window with one sample and no depth.
+    #[test]
+    fn opengl_draws_the_model_with_ambient_occlusion_on() {
+        let Some((adapter, device, queue)) = opengl_window_device() else { return };
+        let window = GpuTarget { format: wgpu::TextureFormat::Rgba8Unorm, depth: None, samples: 1, tess: false, oit: false, edges: false };
+        let depth = Some(crate::depth_format(&device, true));
+        let mut renderer = Renderer::with_window_target(&device, GpuTarget { depth, ..window }, window, None);
+        for (key, ao_radius) in [(1, 0.0), (2, 1.0), (3, 1.0)] {
+            let mut scene = GpuScene::default();
+            let blue = scene.color([40, 80, 220, 255]);
+            for [x, y] in [[-5.0, -5.0], [5.0, -5.0], [5.0, 5.0], [-5.0, -5.0], [5.0, 5.0], [-5.0, 5.0]] {
+                scene.tri([x, y, 0.0], [0.0, 0.0, 1.0], blue);
+            }
+            let frame = Frame { key, ao_radius, ..test_frame(scene, 1.0) };
+            let picture = render_frame(&mut renderer, &device, &queue, &frame, false);
+            let drawn = picture.as_chunks::<4>().0.iter().filter(|p| p[2] > p[0].saturating_add(40)).count();
+            // The square covers half the 64 x 64 view each way.
+            assert!((900..=1150).contains(&drawn), "{}: radius {ao_radius} draws {drawn} pixels of the square", adapter.get_info().name);
+        }
+    }
+
     /// Two see-through squares, one at z = 5 (near) and one at z = -5, in `near` and `far`
     /// colours, given near first or far first.
     fn two_layers(near: [u8; 4], far: [u8; 4], near_first: bool) -> GpuScene {
@@ -11073,6 +11336,33 @@ mod glass_tests {
             assert_ne!(uncapped, Some(applied), "the cap is not what a see-through wall shows, OIT {oit}");
             assert_eq!(pixel(GpuScene::default(), Some(walls(true))), Some(applied), "preview and applied cut, OIT {oit}");
         }
+    }
+
+    /// Two bodies' far walls in one plane, seen through a section: the cut takes one body's
+    /// colour, the earlier hatch's, whichever body is drawn first. Skipped without a GPU adapter.
+    #[test]
+    fn a_section_colours_coincident_far_walls_by_hatch_not_drawing_order() {
+        let walls = |order: [u8; 2]| {
+            let mut palette = Palette::with_stable(vec![[40, 80, 220, 255], [220, 40, 40, 255]]);
+            for hatch in [0, 1] {
+                assert!(palette.set_hatch(PaletteIndex(hatch.into()), solidcraft_viewport::hatch::Hatch(hatch)));
+            }
+            let mut sc = GpuScene::with_palette(palette);
+            for hatch in order {
+                for p in [[-9.0, -9.0, -5.0], [0.0, 9.0, -5.0], [9.0, -9.0, -5.0]] {
+                    sc.tri(p, [0.0, 0.0, -1.0], PaletteIndex(hatch.into()));
+                }
+            }
+            sc
+        };
+        let cut = [0.0, 0.0, 1.0, 0.0];
+        let pixel = |order| middle_pixel_cut(walls(order), GpuScene::default(), false, 1, cut);
+        let Some(first) = pixel([0, 1]) else {
+            crate::test_env::skip_unless_required(crate::test_env::required(), &"no GPU adapter");
+            return;
+        };
+        assert!(first[2] > first[0], "the earlier hatch's body colours the cut: {first:?}");
+        assert_eq!(pixel([1, 0]), Some(first), "drawn the other way round");
     }
 
     /// Order-independent transparency: the same see-through layers give the same picture in

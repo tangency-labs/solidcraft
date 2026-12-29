@@ -35,9 +35,10 @@ const AP203: [&str; 3] = [
 const AP214: [&str; 2] = ["AUTOMOTIVE_DESIGN", "AUTOMOTIVE_DESIGN_CC2"];
 
 /// An edition of AP242.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Ap242Edition {
-    /// Edition 1: `{ 1 0 10303 442 1 1 4 }`.
+    /// Edition 1: `{ 1 0 10303 442 1 1 4 }`. What a written file declares unless asked otherwise.
+    #[default]
     First,
     /// Edition 2: `{ 1 0 10303 442 3 1 4 }`.
     Second,
@@ -56,6 +57,30 @@ impl Ap242Edition {
             Ap242Edition::Third => 3,
             Ap242Edition::Fourth => 4,
         }
+    }
+
+    /// The year ISO published the edition of ISO 10303-242, which a written file states as its
+    /// application protocol's year.
+    pub fn year(self) -> i64 {
+        match self {
+            Ap242Edition::First => 2014,
+            Ap242Edition::Second => 2020,
+            Ap242Edition::Third => 2022,
+            Ap242Edition::Fourth => 2025,
+        }
+    }
+
+    /// The `FILE_SCHEMA` name a written file declares the edition with. Edition 4 is written as
+    /// `442 7 1 4`, the identifier MBx-IF's table gives and NIST's STEP File Analyzer asks for;
+    /// `442 5 1 4` is only read.
+    pub fn schema(self) -> String {
+        let version = match self {
+            Ap242Edition::First => 1,
+            Ap242Edition::Second => 3,
+            Ap242Edition::Third => 4,
+            Ap242Edition::Fourth => 7,
+        };
+        format!("{AP242} {{ 1 0 10303 442 {version} 1 4 }}")
     }
 }
 
@@ -95,7 +120,8 @@ pub struct Declared {
 
 /// The protocol the `FILE_SCHEMA` names `schemas` declare ([`p21::Exchange::schemas`]): the first of
 /// the first [`MAX_SCHEMAS`] names that is AP203, AP214 or AP242, compared without case. An AP242
-/// edition comes from the identifier after the name.
+/// edition comes from the identifier after the name, when nothing but blanks follows it: a second
+/// identifier or other text there leaves the edition open.
 ///
 /// [`p21::Exchange::schemas`]: super::p21::Exchange::schemas
 pub fn declared(schemas: &[String]) -> Declared {
@@ -108,9 +134,16 @@ pub fn declared(schemas: &[String]) -> Declared {
                     Protocol::Ap242(None),
                     "the file declares AP242 without its edition; it is read as AP242".into(),
                 ),
-                Some((id, closed)) => match edition(id).filter(|_| closed) {
-                    Some(edition) => known(Protocol::Ap242(Some(edition))),
-                    None => warned(
+                Some((id, after)) => match (edition(id), after) {
+                    (Some(edition), Some("")) => known(Protocol::Ap242(Some(edition))),
+                    (Some(_), Some(after)) => warned(
+                        Protocol::Ap242(None),
+                        format!(
+                            "the file declares AP242 with more text after its identifier, {}, so its edition is not clear; it is read as AP242",
+                            shown(after)
+                        ),
+                    ),
+                    _ => warned(
                         Protocol::Ap242(None),
                         format!(
                             "the file declares AP242 with the identifier {{ {} }}, which names no edition known here; it is read as AP242",
@@ -153,14 +186,15 @@ fn warned(protocol: Protocol, warning: String) -> Declared {
     }
 }
 
-/// A schema's name and its identifier, both trimmed: the text inside the braces, and whether its
-/// `}` closes it. An identifier that isn't closed names no edition, but is shown in the warning.
-fn split(schema: &str) -> (&str, Option<(&str, bool)>) {
+/// A schema's name and its identifier, both trimmed: the text inside the braces, and what follows
+/// the `}` that closes it. `None` there means it isn't closed: such an identifier names no edition,
+/// but is shown in the warning.
+fn split(schema: &str) -> (&str, Option<(&str, Option<&str>)>) {
     match schema.split_once('{') {
         Some((name, rest)) => {
             let identifier = match rest.split_once('}') {
-                Some((inside, _)) => (inside.trim(), true),
-                None => (rest.trim(), false),
+                Some((inside, after)) => (inside.trim(), Some(after.trim())),
+                None => (rest.trim(), None),
             };
             (name.trim(), Some(identifier))
         }
@@ -224,6 +258,26 @@ mod tests {
         );
     }
 
+    /// What a written file declares, spelled out: the identifiers from MBx-IF's table of EXPRESS
+    /// schemas and the years of ISO 10303-242:2014, :2020, :2022 and :2025. Each reads back as
+    /// its own edition.
+    #[test]
+    fn each_edition_is_declared_by_its_identifier_and_year() {
+        for (edition, id, year) in [
+            (Ap242Edition::First, "1 0 10303 442 1 1 4", 2014),
+            (Ap242Edition::Second, "1 0 10303 442 3 1 4", 2020),
+            (Ap242Edition::Third, "1 0 10303 442 4 1 4", 2022),
+            (Ap242Edition::Fourth, "1 0 10303 442 7 1 4", 2025),
+        ] {
+            assert_eq!((edition.schema(), edition.year()), (ap242(id), year));
+            assert_eq!(
+                of(&[&edition.schema()]),
+                known(Protocol::Ap242(Some(edition)))
+            );
+        }
+        assert_eq!(Ap242Edition::default(), Ap242Edition::First);
+    }
+
     #[test]
     fn ap203_and_ap214_by_name() {
         for name in AP203 {
@@ -275,6 +329,55 @@ mod tests {
                 d.warning.is_some_and(|w| w.contains("names no edition")),
                 "{schema}"
             );
+        }
+    }
+
+    /// Text after the identifier's `}` was dropped, so a second edition there went unseen (#42351).
+    #[test]
+    fn text_after_a_known_identifier_is_read_with_a_warning() {
+        let seven = ap242("1 0 10303 442 7 1 4");
+        for after in [
+            "{ 1 0 10303 442 9 1 4 }",
+            "{ 1 0 10303 442 4 1 4 }",
+            "X",
+            "}",
+            "{",
+        ] {
+            for schema in [format!("{seven} {after}"), format!("{seven}{after}  ")] {
+                let d = of(&[&schema]);
+                assert_eq!(d.protocol, Protocol::Ap242(None), "{schema}");
+                let says = format!("more text after its identifier, {after}, so");
+                assert!(d.warning.is_some_and(|w| w.contains(&says)), "{schema}");
+            }
+        }
+        // An unknown identifier is named itself, whatever follows it.
+        let d = of(&[&format!(
+            "{} {{ 1 0 10303 442 7 1 4 }}",
+            ap242("1 0 10303 442 9 1 4")
+        )]);
+        assert_eq!(d.protocol, Protocol::Ap242(None));
+        assert!(
+            d.warning
+                .is_some_and(|w| w.contains("442 9 1 4 }, which names no edition"))
+        );
+    }
+
+    /// Blanks after the identifier, and further names in the list, say nothing about the edition.
+    /// AP203 and AP214 are known by name, whatever follows it.
+    #[test]
+    fn blanks_and_further_names_after_a_known_identifier_are_harmless() {
+        let fourth = known(Protocol::Ap242(Some(Ap242Edition::Fourth)));
+        let seven = ap242("1 0 10303 442 7 1 4");
+        for blanks in ["", " ", "    ", "\t", "\r\n"] {
+            assert_eq!(of(&[&format!("{seven}{blanks}")]), fourth, "{blanks:?}");
+        }
+        let nine = ap242("1 0 10303 442 9 1 4");
+        for next in ["AUTOMOTIVE_DESIGN", "X", nine.as_str()] {
+            assert_eq!(of(&[&seven, next]), fourth, "{next}");
+        }
+        for (name, protocol) in [(AP203[0], Protocol::Ap203), (AP214[0], Protocol::Ap214)] {
+            let schema = format!("{name} {{ 1 0 10303 214 1 1 1 1 }} X");
+            assert_eq!(of(&[&schema]), known(protocol), "{schema}");
         }
     }
 
@@ -372,13 +475,16 @@ mod tests {
                     w.chars().count()
                 );
             }
-            // The first schema decides when it is AP242 with a known identifier.
+            // The first schema decides when it is AP242 with a known identifier: its edition when
+            // nothing follows, else none.
             if let Some(first) = schemas.first()
-                && let (name, Some((id, true))) = split(first)
+                && let (name, Some((id, Some(after)))) = split(first)
                 && name.eq_ignore_ascii_case(AP242)
                 && let Some(edition) = edition(id)
             {
-                assert_eq!(d, known(Protocol::Ap242(Some(edition))), "{first:?}");
+                let edition = after.is_empty().then_some(edition);
+                assert_eq!(d.protocol, Protocol::Ap242(edition), "{first:?}");
+                assert_eq!(d.warning.is_none(), edition.is_some(), "{first:?}");
             }
         }
     }
