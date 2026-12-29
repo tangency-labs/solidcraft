@@ -865,13 +865,12 @@ pub fn whole_outline(kernel: &Kernel, polygon: &[Point3]) -> Result<Option<Whole
         };
         parted = true;
         for ring in two {
-            // Nothing but a slit: two corners, or no area.
+            // Nothing but a slit: two corners, or no width.
             if ring.len() < 3 {
                 continue;
             }
             let ring = without_slits(kernel, &ring)?.unwrap_or(ring);
-            let round: f64 = sides_of(&ring).map(|(a, b)| (b - a).length()).sum();
-            if turned_about(&ring).length() > 2.0 * zone * round {
+            if has_width(&ring, zone) {
                 waiting.push(ring);
             }
         }
@@ -893,6 +892,16 @@ pub fn whole_outline(kernel: &Kernel, polygon: &[Point3]) -> Result<Option<Whole
 fn sides_of(ring: &[Point3]) -> impl Iterator<Item = (Point3, Point3)> + '_ {
     let ends = ring.iter().cycle().skip(1);
     ring.iter().zip(ends).map(|(a, b)| (*a, *b))
+}
+
+/// Whether a corner of `ring` lies further than `zone` from the line its longest side is on. Its
+/// area is no measure of that: a hole 10 x 0.000015 has less than the zone tolerance times its
+/// length round, and is a hole.
+fn has_width(ring: &[Point3], zone: f64) -> bool {
+    let longest = sides_of(ring)
+        .filter_map(|(a, b)| (b - a).length_and_unit().map(|(length, u)| (length, a, u)))
+        .max_by(|x, y| x.0.total_cmp(&y.0));
+    longest.is_some_and(|(_, on, u)| ring.iter().any(|p| (*p - on).cross(u).length() > zone))
 }
 
 /// Twice the area of `ring`, along the normal it turns left about: summed about its first corner,
@@ -1023,6 +1032,10 @@ type Stretch = (f64, f64, Vec3);
 /// in several pieces (a wall over a slot, and its plate either side) it chooses at each piece anew,
 /// and may join another two: the three then hang together in a ring that turns over, which no
 /// sheet can face one way round. Sewn first, the same two are joined at every piece.
+///
+/// A piece here is an edge, as the sewing has them, not a stretch without a gap: a corner of one of the
+/// three in the middle of a straight side is a vertex the sewing parts the edges of the other two at,
+/// so there too it would choose twice.
 ///
 /// Read for each sheet `stood` marks and each line its sides lie on: of the other sheets that have
 /// a side along two or more of the pieces (or along one, where each of the two also runs along the
@@ -2723,7 +2736,25 @@ mod tests {
             (0.0, 30.0),
         ]);
         let slot = |x: f64, y: f64| at(&[(x, y), (x + 10.0, y), (x + 10.0, 40.0), (x, 40.0)]);
+        // A slit to a corner of a hole 10 x 0.000015, half as wide again as the zone tolerance: a hole.
+        let thin = 30.000015;
+        assert!(k.tolerances.zone_tol_3d < 1.5e-5 && k.tolerances.zone_tol_3d > 0.75e-5);
+        let sliver = at(&[
+            (0.0, 0.0),
+            (90.0, 0.0),
+            (90.0, 90.0),
+            (0.0, 90.0),
+            (0.0, 30.0),
+            (40.0, 30.0),
+            (40.0, thin),
+            (50.0, thin),
+            (50.0, 30.0),
+            (40.0, 30.0),
+            (0.0, 30.0),
+        ]);
+        let sliver_hole = at(&[(40.0, 30.0), (50.0, 30.0), (50.0, thin), (40.0, thin)]);
         let cases = [
+            (sliver, vec![sliver_hole]),
             (one, vec![slot(40.0, 20.0)]),
             (two, vec![slot(20.0, 20.0), slot(40.0, 20.0)]),
             (above, vec![slot(40.0, 30.0)]),
@@ -2857,6 +2888,16 @@ mod tests {
         let none: [[usize; 2]; 0] = [];
         assert_eq!(first([(&near, false), (&wall, true), (&far, false)]), none);
         assert_eq!(first([(&low, false), (&high, false), (&over, false)]), none);
+        // A corner in the middle of a straight side: the sewing parts all three there, and chooses twice.
+        let corner = flat(&[
+            (0.0, 30.0),
+            (45.0, 30.0),
+            (90.0, 30.0),
+            (90.0, 0.0),
+            (0.0, 0.0),
+        ]);
+        let parted = [(&corner, false), (&wall, true), (&far, false)];
+        assert_eq!(first(parted), [[0, 2]]);
         // A slot at the one end in the one half and at the other end in the other: the halves meet in
         // one piece, and each also ends with the wall alone. Not with a slot in the one half only.
         let end_low = flat(&[
