@@ -9,7 +9,7 @@
 //! |---------------|----------|
 //! | [`leaving`], [`leaving_derivative`] | (none) |
 //! | [`turn_at`]   | (none)   |
-//! | [`convex_at`], [`convex_along`] | (none) |
+//! | [`convex_at`], `convex_along` | (none) |
 //! | [`past_corner`] | (none) |
 //! | [`crease_closings`] | (none) |
 //! | [`cylinders_touch`] | (none) |
