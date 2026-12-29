@@ -359,8 +359,16 @@ tenth of the body's tolerance and doubles it while lamina edges remain, up to 1/
 diagonal; the result is a solid when no lamina edge is left and there is more than one region.
 
 `validate_and_update_tolerances` (`assert_valid.rs`) is the other gap repair: it grows a vertex
-whose gap is over its tolerance to twice the gap, and an edge whose edge/face gap is over its
+whose gap is over half its tolerance to twice the gap, and an edge whose edge/face gap is over its
 tolerance to twice the gap when the gap is under 1/800 of the box diagonal; tolerances only grow.
+The check holds a vertex's gap to exactly half its tolerance, and reads the gap again, often off
+another copy of the body (its record read back, a move of it), where the same distance comes out
+some rounding larger. So the vertex's half tolerance covers the gap and that rounding, `γ_32` of
+the body's largest coordinate (`rounding_of_copies`, `geom/tol.rs`, rounded up to a power of two),
+and a vertex whose tolerance leaves less room is grown too: a boolean's imprint covers a
+contact's gap with its rounding where the operands lie then, moved to the origin, so a vertex
+7e-6 off a cone at (1000, 250) was refused by its last digit once the result was moved back and
+read back (#36333).
 The offset executive calls it (`offset/offset_executive/p2.rs`); with `validate_only` it is the
 tolerance pass of `AssertValid`.
 
@@ -433,7 +441,23 @@ no growth is valid whatever the gap.
 
 **Where the code stands.** `Fix_TolSizes` and `validate_and_update_tolerances` take 20-sample gaps, and
 the stitch grows vertices to the glued gap: those are imported data, where the gap is the data's own
-error. In a construction the topology intersector bounds each tolerance update by the entity's current
+error. A record whose pcurves lie off their edges, as a body an earlier version saved can, has
+each edge the record check finds off (it looks at the start, the middle and the end of each use)
+given a bound of its gap proved over the whole edge as its tolerance, with the edge's vertices
+raised to it, or is left as it was where a bound is not proved or a vertex would reach its limit
+(`state_pcurve_gaps`, `solidcore-ops/src/curve_gap.rs`). An edge the check does not find off keeps
+its tolerance, even where its gap between those places is larger.
+An imported side whose edge the check refuses as shorter than its tolerance, because it lies off a face
+by more than half its length, is made one edge. Each edge at its four corners first needs twice the
+sum of its own proved gap and how far a corner moves (in the kernel's tolerance, half the record's);
+the side's two long edges both need the larger of their two. An edge that holds more already keeps it.
+A side is left as it was, whatever becomes of the body's others, where a gap is not proved, where an
+edge would need more than 0.05 mm or 990 times the body's tolerance, or where such a tolerance reaches
+another vertex or the whole of another edge. All of a body's sides are left, where the healed body's
+tubes and balls there are not proved clear of what they do not bound. As in its other uses,
+the proof for a tube passes over the faces and edges that meet the tube's edge at one of its ends
+(`solidcore-kernel/src/heal/narrow_sides.rs`).
+In a construction the topology intersector bounds each tolerance update by the entity's current
 (or inherited) tolerance plus the other entity's, `max(current, this_tol) + neighbour_tol` (a current
 tolerance of 1 and a neighbour of 2 give a bound of 3), and refuses a measured gap past it
 (`update_object_tolerance_within` in `geom/tol.rs`);
@@ -449,7 +473,11 @@ exact curve and their distance is the merge's own identification of the two. The
 the curve imprint (which also serves read-time healing) mark their gaps as imported data's and
 keep upstream's growth, as does the blend's insertion, whose gap is its own δ (the fillet
 surface's approximation and a closed loop's closure residual), which it does not carry in the
-edge's or the face's tolerance yet. The lens collapse
+edge's or the face's tolerance yet. Where a blend carries a face of its input on (past an inside
+corner, or over an end that runs on), the cap it adds lies on that face's surface, and the face
+keeps the tolerance it had: the one the blend is fitted at bounds the blend's surfaces and stays on
+the blend's edges (`restore_target_face_tolerances` in
+`blend/fillet_executive/session/finish.rs`). The lens collapse
 (`topology/brep/p3.rs`, not upstream) gives the kept edge the larger of the two edges' tolerances,
 within their sum, and can therefore leave an edge its tolerance would cover (invariant 7);
 refusing it would leave the zero-area lens, whose two edges already coincide within tolerance, so
@@ -499,6 +527,12 @@ and the tolerance pass.
 
 **Open.**
 - Gaps are sampled (20 samples), not enclosed; every growth path of §8 rests on them.
+- A file import raises an edge's tolerance over a trim by a sampled distance, not an enclosed one: for
+  every trim a face is read with (`Kernel::with_sampled_trim_raise`), and, where the faces of a part
+  with very long edges are sewn, for the trims of those edges (`Kernel::with_long_trims_sampled`). A
+  proof fast enough for them removes both.
+- In every command, the proof of a trim of an edge of more than 4,096 knots stops at a number of
+  pieces (`trim_raise_distance`). Where they run out, the raise is the measured one.
 - No growth is recorded on the body. Imported data (the healer, the stitch) grows to the gap; a
   construction refuses a measured gap past the tolerances its two inputs certify
   (`ToleranceGrowthPastBound`, or `EdgeMergeOverreaches` in the imprint), and the lens collapse
