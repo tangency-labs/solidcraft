@@ -6164,6 +6164,29 @@ mod tests {
     }
 
     #[test]
+    fn replace_reference_explains_why_an_active_occurrence_blocks_editing() {
+        use crate::context_menu::{Target, items};
+
+        let mut h = Harness::new();
+        let _lang = solidcraft_ui_text::scope("en");
+        h.app.home.open = false;
+        h.app.run("solid.box", json!({"length":40,"width":30,"height":10,"body_name":"Block"})).unwrap();
+        h.app.run("solid.fillet", json!({"edges":[[20,0,10]],"radius":1,"body":"Block"})).unwrap();
+        let id = h.app.session.doc.features.last().unwrap().id;
+        h.app.session.active_occurrence_path = Some(vec![44]);
+        for target in [Target::Timeline { feature: id }, Target::Feature { id }] {
+            let item = items(&h.app, &target).into_iter().find(|i| i.id == "ui.replaceReference").unwrap();
+            assert!(!item.enabled);
+            assert!(item.tip.as_deref().is_some_and(|tip| tip.contains("definition") && tip.contains("occurrence")));
+        }
+        crate::timeline_repair::open(&mut h.app, id);
+        assert!(h.app.timeline_repair.is_none());
+        h.app.session.active_occurrence_path = Some(Vec::new());
+        crate::timeline_repair::open(&mut h.app, id);
+        assert!(h.app.timeline_repair.is_some());
+    }
+
+    #[test]
     fn a_plane_replacement_previews_before_ok_and_cancel_keeps_the_old_pick() {
         use crate::test_support::click;
         use solidcraft_engine::{Sel, doc::naming};

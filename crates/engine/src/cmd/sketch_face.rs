@@ -3,7 +3,7 @@ use crate::params::{bad, vec3};
 use crate::{Result, Session};
 use cad_values::Plane;
 use serde_json::Value;
-use solidcraft_doc::{EmbossFace, PlaneRef, apply_point, apply_vector, mat_inverse, mat_mul};
+use solidcraft_doc::{EmbossFace, ModelState, PlaneRef, apply_point, apply_vector, mat_inverse, mat_mul};
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::SketchPlane;
 
@@ -136,8 +136,15 @@ fn wrong_index(requested: usize, at: String, holding: &[(String, usize)]) -> Str
     )
 }
 
+/// Capture an exact pick validated on the input of an existing feature. The final model
+/// may no longer contain this face, or may number it differently.
+pub(in crate::cmd) fn capture_on_input(s: &Session, state: &ModelState, value: &Value, cmd: &str, centred: bool) -> Result<PlaneRef> {
+    capture_impl(s, state, value, cmd, false, true, centred)?.map_err(|NoSuchFace(error)| error)
+}
+
 fn capture_attempt(s: &Session, value: &Value, cmd: &str, internal: bool, index: IndexMode, centred: bool) -> Result<PlaneRef> {
-    let NoSuchFace(refused) = match capture_impl(s, value, cmd, internal, true, centred)? {
+    let state = s.model.state();
+    let NoSuchFace(refused) = match capture_impl(s, &state, value, cmd, internal, true, centred)? {
         Ok(plane) => return Ok(plane),
         Err(none) => none,
     };
@@ -147,7 +154,7 @@ fn capture_attempt(s: &Session, value: &Value, cmd: &str, internal: bool, index:
     // Only a caller that says so retries by the point on the same body, and the retry's own
     // refusal is the answer (two faces holding the point are refused as ambiguous).
     if index == IndexMode::MayBeStale && value.get("index").is_some() {
-        return capture_impl(s, value, cmd, internal, false, centred)?.map_err(|NoSuchFace(error)| error);
+        return capture_impl(s, &state, value, cmd, internal, false, centred)?.map_err(|NoSuchFace(error)| error);
     }
     Err(refused)
 }
@@ -159,6 +166,7 @@ fn capture_attempt(s: &Session, value: &Value, cmd: &str, internal: bool, index:
 /// face's middle ([`capture_centred`]).
 fn capture_impl(
     s: &Session,
+    state: &ModelState,
     value: &Value,
     cmd: &str,
     internal: bool,
@@ -168,7 +176,6 @@ fn capture_impl(
     let FacePickForm { point, fixed, body: requested_body, index: requested_index, path: requested_path } =
         face_pick_form(value).map_err(|why| bad(cmd, why))?;
     let requested_index = requested_index.filter(|_| use_index);
-    let state = s.model.state();
     let doc = s.placed_document();
     let author_path = s.active_occurrence_path.clone().unwrap_or_else(|| doc.first_path(s.active_component));
     let author_frame = EmbossFace::component_frame(&doc, s.active_component, &author_path)?;
@@ -226,7 +233,7 @@ fn capture_impl(
                 if work > 2_000_000 {
                     return Err(bad(cmd, "face capture work limit exceeded; supply exact path"));
                 }
-                if requested != doc.world_body_name(&state, &body.name, component, &path) {
+                if requested != doc.world_body_name(state, &body.name, component, &path) {
                     continue;
                 }
             }
@@ -236,7 +243,7 @@ fn capture_impl(
             let tolerance = (body.body.size() * 1e-4).max(1e-5);
             if body.body.is_mesh() {
                 if requested_body.is_some() || solidcraft_doc::construct::lies_on_mesh(body, local_point) {
-                    mesh_body.get_or_insert_with(|| doc.world_body_name(&state, &body.name, component, &path));
+                    mesh_body.get_or_insert_with(|| doc.world_body_name(state, &body.name, component, &path));
                 }
                 continue;
             }
@@ -264,7 +271,7 @@ fn capture_impl(
             work = work.saturating_add(holding.len());
             for (index, _) in holding {
                 if requested_index.is_some_and(|requested| requested != index) {
-                    elsewhere.push((doc.world_body_name(&state, &body.name, component, &path), index));
+                    elsewhere.push((doc.world_body_name(state, &body.name, component, &path), index));
                     continue;
                 }
                 let known = if fixed {
@@ -299,7 +306,7 @@ fn capture_impl(
                 };
                 let normal = exact_plane.normal();
                 let on_plane = exact_plane.origin;
-                let world_name = doc.world_body_name(&state, &body.name, component, &path);
+                let world_name = doc.world_body_name(state, &body.name, component, &path);
                 if let Some(first) = &chosen_name {
                     return Err(bad(cmd, ambiguous_pick(point, first, &world_name)));
                 }
@@ -368,7 +375,7 @@ fn capture_impl(
     let name = solidcraft_doc::naming::face_names(body).get(index).cloned();
     let anchor = match doc.capture_face_anchor(body, index, &plane, &path, s.active_component, &author_path) {
         Ok(mut anchor) => {
-            solidcraft_doc::Document::hold_to_bend(&mut anchor, &state, body, index);
+            solidcraft_doc::Document::hold_to_bend(&mut anchor, state, body, index);
             Some(Box::new(anchor))
         }
         Err(solidcraft_doc::DocError::Invalid(message))

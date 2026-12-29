@@ -283,7 +283,7 @@ fn source_body<'a>(st: &'a ModelState, f: &Feature, old: Slot<'_>) -> Result<&'a
     Ok(owner)
 }
 
-fn target(st: &ModelState, f: &Feature, old: Slot<'_>, to: &ReferenceTarget) -> Result<(Vec3, String)> {
+fn target(st: &ModelState, f: &Feature, old: Slot<'_>, to: &ReferenceTarget) -> Result<(Vec3, String, usize)> {
     let xyz = match (old.edge(), to.edge, to.face) {
         (true, Some(edge), None) => edge,
         (false, None, Some(face)) => face,
@@ -308,7 +308,7 @@ fn target(st: &ModelState, f: &Feature, old: Slot<'_>, to: &ReferenceTarget) -> 
     if old.copies() != replacement.copies() {
         return Err(refused(f, "the picked geometry belongs to a different pattern or mirror instance"));
     }
-    Ok((p, name))
+    Ok((p, name, i))
 }
 
 fn store_name(names: &mut Vec<String>, index: usize, name: &str) -> Result<()> {
@@ -321,16 +321,16 @@ fn store_name(names: &mut Vec<String>, index: usize, name: &str) -> Result<()> {
 
 fn install(s: &Session, next: &mut Feature, pick: Slot<'_>, to: &ReferenceTarget) -> Result<String> {
     let before = s.model.state_before(next.id);
-    let (p, name) = target(&before, next, pick, to)?;
+    let (p, name, index) = target(&before, next, pick, to)?;
     let i = pick.index;
     let missing = || bad(CMD, "the input no longer exists");
     match &mut next.kind {
         FeatureKind::ConstructionPlane { plane: PlaneRef::Offset { base, .. } } => {
             use crate::cmd::sketch::face;
             let PlaneRef::Face { centred, .. } = &**base else { return Err(missing()) };
-            let value = json!({"face": [p.x, p.y, p.z]});
-            let captured = if *centred { face::capture_centred(s, &value, CMD) } else { face::capture(s, &value, CMD) };
-            let captured = captured.map_err(|why| bad(CMD, format!("{}: {why}", next.name)))?;
+            let body = s.doc.world_body_name(&before, &to.body, next.component, &[]);
+            let value = json!({"face": [p.x, p.y, p.z], "body": body, "index": index});
+            let captured = face::capture_on_input(s, &before, &value, CMD, *centred).map_err(|why| bad(CMD, format!("{}: {why}", next.name)))?;
             let matches = match &captured {
                 PlaneRef::Face { name: Some(n), anchor: Some(a), .. } => {
                     same_face(n, &name)
@@ -383,12 +383,12 @@ impl Session {
         self.doc.feature(id).is_some_and(|f| !f.suppressed && !slots(f).is_empty())
     }
 
-    /// The selection list in the editor uses the command's exact identity check.
-    pub fn reference_users(&self, id: u64, pick: &ReferencePick) -> Result<Vec<(u64, String)>> {
+    /// All slots covered by this input in document order. The editor offers one checkbox
+    /// per feature, but two choices coincide only if they address the same slots.
+    pub fn reference_uses(&self, id: u64, pick: &ReferencePick) -> Result<impl Iterator<Item = (u64, &str, &'static str, usize)>> {
         let from = ReferenceSource { feature: FeatureRef(json!(id)), input: pick.input.clone(), index: pick.index, name: Some(pick.name.clone()) };
-        let mut users: Vec<_> = uses(self, &from, Some(&[FeatureRef(json!(id))]))?.into_iter().map(|(f, _, _)| (f.id, f.name.clone())).collect();
-        users.dedup_by_key(|user| user.0);
-        Ok(users)
+        let found = uses(self, &from, Some(&[FeatureRef(json!(id))]))?;
+        Ok(found.into_iter().map(|(f, slot, _)| (f.id, f.name.as_str(), slot.input, slot.index)))
     }
 
     /// The saved inputs that can be replaced from the feature menu, in definition order.

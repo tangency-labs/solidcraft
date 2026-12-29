@@ -1535,6 +1535,35 @@ fn a_missing_middle_chamfer_pick_keeps_its_index_and_a_suppressed_maker_is_not_l
 }
 
 #[test]
+fn inspecting_a_multi_body_blend_keeps_lost_indices_around_suppressed_and_live_picks() {
+    let mut s = crate::session();
+    for (x, name) in [(0, "Left"), (60, "Hidden"), (120, "Middle"), (180, "Right"), (240, "Last")] {
+        run(&mut s, "solid.box", json!({"corner":[x,0,0],"length":40,"width":30,"height":10,"name":name}));
+    }
+    run(&mut s, "solid.chamfer", json!({"edges":[[20,0,10],[80,0,10],[140,0,10],[200,0,10],[260,0,10]],"distance":1,"name":"Bevel"}));
+    let id = s.doc.features.last().unwrap().id;
+    let picks = s.reference_inputs(id);
+    assert_eq!(picks.len(), 5);
+    assert!(picks.iter().all(|pick| pick.body.is_none() && !pick.name.is_empty()));
+
+    // A saved blend with two missing makers and a third that can come back.
+    let mut saved = (*s.doc).clone();
+    saved.features[1].suppressed = true;
+    saved.features.retain(|f| f.name != "Left" && f.name != "Right");
+    let mut reopened = crate::session_new(saved);
+    let before = reopened.doc.to_json();
+    let bevel = run(&mut reopened, "timeline.inspect", json!({"feature":id}));
+    assert!(bevel["error"].is_string(), "{bevel}");
+    let lost = bevel["lost_references"].as_array().unwrap();
+    assert_eq!(lost.len(), 2, "{bevel}");
+    for (row, index) in lost.iter().zip([0, 3]) {
+        assert_eq!(row["index"], index);
+        assert_eq!(row["name"], picks[index].name);
+    }
+    assert_eq!(reopened.doc.to_json(), before);
+}
+
+#[test]
 fn a_shell_reports_the_missing_side_without_retargeting_it() {
     let mut s = crate::session();
     let id = block_shelled_at_its_first_side(&mut s);
@@ -1669,6 +1698,52 @@ fn replacing_a_base_face_changes_only_the_chosen_planes_even_when_two_coincide()
     assert_eq!(reference_plane_heights(&mut reopened), [18.0, 21.0, 18.0]);
     run(&mut reopened, "timeline.edit", json!({"feature":"New base","set":{"height":"17 mm"}}));
     assert_eq!(reference_plane_heights(&mut reopened), [19.0, 22.0, 18.0]);
+}
+
+fn replace_seat_support(flush_cover: bool) {
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"length":40,"width":30,"height":10,"body_name":"First"}));
+    run(&mut s, "solid.box", json!({"length":40,"width":30,"height":16,"corner":[60,0,0],"body_name":"Second"}));
+    if flush_cover {
+        run(&mut s, "solid.box", json!({"length":40,"width":30,"height":5,"corner":[60,0,16],"body_name":"Cover"}));
+    }
+    run(&mut s, "construct.plane.offset", json!({"base":{"face":[20,15,10]},"offset":2,"name":"Seat"}));
+    let id = s.doc.features.last().unwrap().id;
+    if !flush_cover {
+        run(&mut s, "solid.shell", json!({"faces":[[80,15,16]],"body":"Second","thickness":1}));
+    }
+    let at = Vec3::new(80.0, 15.0, 16.0);
+    let holds = |state: &solidcraft_doc::ModelState, body: &str| {
+        let solid = &state.body(body).unwrap().body;
+        (0..solid.face_count()).any(|i| solid.point_lies_on_face(i, at, 1e-6).unwrap().is_some())
+    };
+    assert!(holds(&s.model.state_before(id), "Second"));
+    assert_eq!(holds(&s.model.state(), "Second"), flush_cover);
+    if flush_cover {
+        assert!(holds(&s.model.state_before(id), "Cover"));
+    }
+    let from = json!({"feature":id,"input":"base","index":0});
+    let to = json!({"body":"Second","face":[80,15,16],"name":"F2:+z"});
+    let before = s.doc.to_json();
+    let preview = run(&mut s, REPLACE_PICK, json!({"from":from,"to":to,"dry_run":true}));
+    assert_eq!(s.doc.to_json(), before);
+    let applied = run(&mut s, REPLACE_PICK, json!({"from":from,"to":to}));
+    assert_eq!(preview["uses"], applied["uses"]);
+    let mut reopened = reopen_repaired(&s);
+    let pick = reopened.reference_inputs(id).pop().unwrap();
+    assert_eq!(pick.body.as_deref(), Some("Second"));
+    assert_eq!(pick.name, "F2:+z");
+    assert_eq!(run(&mut reopened, "inspect.section", json!({"plane":"Seat"}))["section"]["origin"][2], 18.0);
+}
+
+#[test]
+fn replacing_a_plane_base_uses_the_picked_body_at_a_flush_interface() {
+    replace_seat_support(true);
+}
+
+#[test]
+fn replacing_a_plane_base_uses_the_face_before_a_later_shell_opens_it() {
+    replace_seat_support(false);
 }
 
 #[test]

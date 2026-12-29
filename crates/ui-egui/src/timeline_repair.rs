@@ -1,6 +1,7 @@
 //! Replace a saved face or edge from its feature menu. The window leaves the view available
 //! for picking. A preview is valid only for the choices and document it was computed from.
 
+use std::collections::BTreeSet;
 use std::sync::{Arc, mpsc};
 
 use serde_json::{Value, json};
@@ -19,6 +20,7 @@ struct Row {
     lost: bool,
     target: Option<Value>,
     users: Vec<(u64, String, bool)>,
+    uses: Vec<(u64, &'static str, usize)>,
 }
 
 enum Report {
@@ -37,10 +39,16 @@ pub(crate) struct Editor {
     error: Option<String>,
 }
 
+fn occurrence_active(s: &Session) -> bool {
+    s.active_occurrence_path.as_ref().is_some_and(|path| !path.is_empty())
+}
+
 pub(crate) fn menu(app: &SolveApp, id: u64) -> Option<ui_kit::Item> {
-    app.session
-        .has_reference_inputs(id)
-        .then(|| ui_kit::Item::action("ui.replaceReference", tr!("cmd.timeline.replace_reference"), "edit").with(json!({ "feature": id })))
+    app.session.has_reference_inputs(id).then(|| {
+        ui_kit::Item::action("ui.replaceReference", tr!("cmd.timeline.replace_reference"), "edit")
+            .with(json!({ "feature": id }))
+            .off_because(occurrence_active(&app.session).then(|| tr!("ui.reference.definition").to_string()))
+    })
 }
 
 fn inputs(s: &mut Session, id: u64) -> Result<Report, String> {
@@ -61,7 +69,7 @@ fn inputs(s: &mut Session, id: u64) -> Result<Report, String> {
                 .as_array()
                 .is_some_and(|list| list.iter().any(|r| r["input"] == pick.input && r["index"].as_u64() == Some(pick.index as u64)));
             if feature == id || lost {
-                rows.push(Row { feature, label: label.to_owned(), pick, lost, target: None, users: Vec::new() });
+                rows.push(Row { feature, label: label.to_owned(), pick, lost, target: None, users: Vec::new(), uses: Vec::new() });
             }
         }
     }
@@ -106,19 +114,36 @@ impl Editor {
         self.active = index;
         self.error = None;
         if row.users.is_empty() {
-            match app.session.reference_users(row.feature, &row.pick) {
-                Ok(users) => row.users = users.into_iter().map(|(id, name)| (id, name, true)).collect(),
+            match app.session.reference_uses(row.feature, &row.pick) {
+                Ok(uses) => {
+                    for (id, name, input, index) in uses {
+                        row.uses.push((id, input, index));
+                        if row.users.last().is_none_or(|user| user.0 != id) {
+                            row.users.push((id, name.to_owned(), true));
+                        }
+                    }
+                }
                 Err(why) => self.error = Some(why.to_string()),
             }
         }
     }
 
     fn request(&self, dry_run: bool) -> Option<Value> {
-        let mut changes = self.rows.iter().filter_map(|r| {
-            let to = r.target.as_ref()?;
-            let features: Vec<_> = r.users.iter().filter_map(|(id, _, selected)| selected.then_some(*id)).collect();
+        // A shared loss is visible under each failed feature. Combine only identical
+        // repairs. The engine still rejects different targets for an overlapping use.
+        let mut groups: Vec<(&Row, &Value, BTreeSet<u64>)> = Vec::new();
+        for row in &self.rows {
+            let Some(to) = &row.target else { continue };
+            let selected = row.users.iter().filter_map(|(id, _, checked)| checked.then_some(*id));
+            if let Some((_, _, features)) = groups.iter_mut().find(|(r, target, _)| !row.uses.is_empty() && r.uses == row.uses && *target == to) {
+                features.extend(selected);
+            } else {
+                groups.push((row, to, selected.collect()));
+            }
+        }
+        let mut changes = groups.into_iter().map(|(r, to, features)| {
             let from = json!({"feature": r.feature, "input": r.pick.input, "index": r.pick.index, "name": r.pick.name});
-            Some(json!({"from": from, "to": to, "features": features}))
+            json!({"from": from, "to": to, "features": features})
         });
         let mut params = changes.next()?;
         params["also"] = Value::Array(changes.collect());
@@ -195,7 +220,7 @@ fn picked(s: &Session, kind: &str) -> Option<Value> {
 }
 
 pub(crate) fn open(app: &mut SolveApp, feature: u64) {
-    if !app.session.has_reference_inputs(feature) || app.dialog.is_some() || app.deferred.is_some() {
+    if occurrence_active(&app.session) || !app.session.has_reference_inputs(feature) || app.dialog.is_some() || app.deferred.is_some() {
         return;
     }
     let mut editor = Editor {
@@ -219,7 +244,7 @@ pub(crate) fn show(app: &mut SolveApp, ctx: &egui::Context) {
         || app.session.active_component != editor.component
         || app.dialog.is_some()
         || app.deferred.is_some()
-        || app.session.active_occurrence_path.as_ref().is_some_and(|path| !path.is_empty())
+        || occurrence_active(&app.session)
     {
         return;
     }
@@ -274,4 +299,52 @@ pub(crate) fn show(app: &mut SolveApp, ctx: &egui::Context) {
         }
     }
     app.timeline_repair = Some(editor);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::scenario::Harness;
+
+    #[test]
+    fn two_drafts_with_the_same_lost_face_send_one_repair_for_the_union_of_users() {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", json!({"length":40,"width":30,"height":10,"body_name":"Block"})).unwrap();
+        let ids = [0, 30].map(|y| {
+            let params = json!({"faces":[[20,y,5]],"neutral":"XY","angle":"2 deg","body":"Block"});
+            h.app.run("solid.draft", params).unwrap()["feature"].as_u64().unwrap()
+        });
+        // Both drafts in the saved design refer to the same face of a missing maker.
+        for id in ids {
+            h.app.session.doc_mut().feature_mut(id).unwrap().face_names = vec!["F99:-y".into()];
+        }
+        h.app.session.refresh();
+        open(&mut h.app, ids[0]);
+        let mut editor = h.app.timeline_repair.take().unwrap();
+        assert_eq!(editor.rows.len(), 2);
+        for i in 0..2 {
+            editor.select(&h.app, i);
+            let row = &mut editor.rows[i];
+            assert!(row.lost);
+            assert_eq!(row.users.len(), 2);
+            row.target = Some(json!({"body":"Block","face":[20,0,5],"name":"F1:-y"}));
+        }
+        let preview = editor.request(true).unwrap();
+        assert_eq!(preview["features"], json!(ids));
+        assert_eq!(preview["also"], json!([]));
+        editor.rows[0].users[1].2 = false;
+        editor.rows[1].users[0].2 = false;
+        assert_eq!(editor.request(true).unwrap(), preview);
+        let apply = editor.request(false).unwrap();
+        assert_eq!(apply["features"], json!(ids));
+        assert_eq!(apply["also"], json!([]));
+
+        editor.rows[1].users[0].2 = true;
+        editor.rows[1].target = Some(json!({"body":"Block","face":[20,30,5],"name":"F1:+y"}));
+        let conflict = editor.request(true).unwrap();
+        assert_eq!(conflict["also"].as_array().unwrap().len(), 1);
+        let error = h.app.session.execute(COMMAND, &conflict).unwrap_err();
+        assert!(error.to_string().contains("same use was selected twice"), "{error}");
+    }
 }
