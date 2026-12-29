@@ -2064,6 +2064,40 @@ fn path_at(path: &PathRun, t: f64) -> Result<(Vec3, Vec3)> {
     read(piece, local)
 }
 
+/// The exact length of the whole path.
+fn run_length(run: &PathRun) -> Result<f64> {
+    let of = |curves: &[(Curve, [f64; 2])]| curves.iter().map(|(c, i)| kernel::curves::arc_length(c, Some(*i)).unwrap_or(f64::NAN)).sum::<f64>();
+    let length = match run {
+        // A lone edge is walked without its length (`ChainEdge::length`).
+        PathRun::Edges { b, pieces } => match pieces.as_slice() {
+            [only] => {
+                b.body.edge_exact(only.edge).and_then(|e| kernel::curves::arc_length(e.parameters(), Some(e.interval)).ok()).unwrap_or(f64::NAN)
+            }
+            pieces => pieces.iter().map(Piece::length).sum(),
+        },
+        PathRun::Curves(curves) => of(curves),
+        PathRun::SketchChain(pieces) => pieces.iter().map(Piece::length).sum(),
+    };
+    if length.is_finite() && length > 0.0 { Ok(length) } else { Err(bad("the path has no length to measure a distance along")) }
+}
+
+/// The position (0 to 1) `distance` further along the path than `t`: back towards its start for a
+/// negative one. A position past either end is refused with how long the path is (#14695).
+fn further_along(run: &PathRun, t: f64, distance: f64) -> Result<f64> {
+    if !(0.0..=1.0).contains(&t) {
+        // `path_at` refuses the position itself, in its own words.
+        return Ok(t);
+    }
+    let length = run_length(run)?;
+    let at = t * length + distance;
+    let slack = solidcraft_geom::LINEAR_TOL;
+    if !(at >= -slack && at <= length + slack) {
+        let (past, end) = if at < 0.0 { (-at, "start") } else { (at - length, "end") };
+        return Err(bad(format!("the plane would lie {past:.3} mm past the {end} of the path, which is {length:.3} mm long")));
+    }
+    Ok((at / length).clamp(0.0, 1.0))
+}
+
 /// The piece of `pieces` at `t` of the way along them, by length, and how far along that piece
 /// it is (0 to 1). One piece, or a `t` outside 0 to 1, is the first piece at `t` itself, which
 /// the edge refuses in the usual words.
@@ -2581,13 +2615,19 @@ pub(crate) fn resolve_geo_plane(ctx: &Ctx, p: &PlaneRef) -> Result<Plane> {
             let pl = plane(ctx, base)?;
             kernel::datum::plane_perpendicular_through_line(&pl, line(ctx, l)?).map_err(|e| worded(Asked::Perpendicular, e))
         }
-        PlaneRef::SquareToLine { line: l, point: at } => {
+        PlaneRef::SquareToLine { line: l, point: at, distance } => {
             let (_, d) = line(ctx, l)?;
-            Plane::from_normal(point(ctx, at)?, d).ok_or_else(|| bad("the line has no direction"))
+            let plane = Plane::from_normal(point(ctx, at)?, d).ok_or_else(|| bad("the line has no direction"))?;
+            let Some(distance) = distance else { return Ok(plane) };
+            Ok(plane.offset(Document::eval_in(ctx.vals, distance, Kind::Length)?))
         }
-        PlaneRef::AlongPath { path, t, chain, lie_along } => {
+        PlaneRef::AlongPath { path, t, distance, chain, lie_along } => {
             let t = Document::eval_in(ctx.vals, t, Kind::Unitless)?;
             let run = resolve_path(ctx, path, *chain)?;
+            let t = match distance {
+                Some(d) => further_along(&run, t, Document::eval_in(ctx.vals, d, Kind::Length)?)?,
+                None => t,
+            };
             let (p, tangent) = path_at(&run, t)?;
             if *lie_along {
                 return lying_along(&run, t, p, tangent);
@@ -2896,7 +2936,7 @@ impl PlaneRef {
             PlaneRef::Midplane { a, b, .. }
             | PlaneRef::TwoEdges { a, b }
             | PlaneRef::AxisPoint { axis: a, point: b }
-            | PlaneRef::SquareToLine { line: a, point: b } => vec![a.as_mut(), b.as_mut()],
+            | PlaneRef::SquareToLine { line: a, point: b, .. } => vec![a.as_mut(), b.as_mut()],
             PlaneRef::Perpendicular { plane, line } => vec![plane.as_mut(), line.as_mut()],
             PlaneRef::ThreePoints { a, b, c } => vec![a.as_mut(), b.as_mut(), c.as_mut()],
             PlaneRef::Tangent { face, reference, point, .. } => {

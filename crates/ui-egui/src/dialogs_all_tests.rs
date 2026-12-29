@@ -1597,7 +1597,7 @@ fn mesh_convert_sends_replace_source_only_when_unticked() {
 form_case!(axis_two_planes, "construct.axis.two_planes", []);
 form_case!(point_along_path, "construct.point.along_path", ["Position (0 to 1)"]);
 form_case!(angle_plane, "construct.plane.at_angle", ["Angle"]);
-form_case!(path_plane, "construct.plane.along_path", ["Position (0 to 1)"]);
+form_case!(path_plane, "construct.plane.along_path", ["Position (0 to 1)", "Distance"]);
 form_case!(split, "solid.split_body", []);
 form_case!(scale, "solid.scale", ["Type", "Scale factor"]);
 

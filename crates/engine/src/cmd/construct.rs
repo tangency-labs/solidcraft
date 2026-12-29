@@ -156,7 +156,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("plane_along_path")
         .contract(&PLANE_ALONG_PATH_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params("path: edge or sketch curve ref; t: expr, 0…1 along it (default 0.5); chain?: bool (the path runs along its whole tangent chain, an edge's or a sketch curve's; default false); orientation?: \"across\" | \"along\" (across, the default, is square to the path there; along holds the path's tangent, square to the path's own plane, against an upright wall beside a body's edge); reverse?: bool (Reverse normal: the plane faces the other way, in the same place; default false); name?"),
+        .params("path: edge or sketch curve ref; t: expr, 0…1 along it (default 0.5); distance?: length expr (goes on from t by this length along the path; negative: back towards its start); chain?: bool (the path runs along its whole tangent chain, an edge's or a sketch curve's; default false); orientation?: \"across\" | \"along\" (across, the default, is square to the path there; along holds the path's tangent, square to the path's own plane, against an upright wall beside a body's edge); reverse?: bool (Reverse normal: the plane faces the other way, in the same place; default false); name?"),
     CommandSpec::new("construct.plane.perpendicular", "Perpendicular Plane", crate::checked!("construct.plane.perpendicular", plane_perpendicular)).begins_edit()
         .at("SOLID", "CONSTRUCT")
         .icon("plane_perpendicular")
@@ -171,7 +171,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&PLANE_SQUARE_TO_LINE_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
         .params(
-            "line: straight edge, sketch line or axis ref; point: vertex, sketch point, construction point or fixed point; reverse?: bool (Reverse normal: the plane faces the other way, in the same place; default false); name? The plane passes through the point and is square to the line",
+            "line: straight edge, sketch line or axis ref; point: vertex, sketch point, construction point or fixed point; distance?: length expr (moves the plane from the point along the line; negative: the other way); reverse?: bool (Reverse normal: the plane faces the other way, in the same place; default false); name? The plane passes through the point and is square to the line",
         ),
 ];
 
@@ -461,6 +461,16 @@ fn t_param(s: &Session, p: &Value, cmd: &str) -> Result<solidcraft_doc::Expr> {
     Ok(t)
 }
 
+/// `distance` of a plane along a path or square to a line: how far on it goes, when given (#14695).
+fn distance_param(s: &Session, p: &Value, cmd: &str) -> Result<Option<solidcraft_doc::Expr>> {
+    if p.get("distance").is_none_or(Value::is_null) {
+        return Ok(None);
+    }
+    let distance = req_expr(cmd, p, "distance")?;
+    check_expr(s, &distance, solidcraft_doc::expr::Kind::Length, cmd, "distance")?;
+    Ok(Some(distance))
+}
+
 /// `chain` of an along-path command: whether an edge path takes its tangent chain (#26900).
 fn chain_param(p: &Value, cmd: &str) -> Result<bool> {
     flag_param(p, "chain", cmd)
@@ -688,7 +698,9 @@ pub(crate) fn picked_plane_in(s: &Session, cmd: &str, p: &Value, st: &solidcraft
         "construct.plane.axis_point" => PlaneRef::AxisPoint { axis: pick("axis")?, point: pick("point")? },
         "construct.plane.three_points" => PlaneRef::ThreePoints { a: pick("a")?, b: pick("b")?, c: pick("c")? },
         "construct.plane.perpendicular" => PlaneRef::Perpendicular { plane: pick("plane")?, line: pick("line")? },
-        "construct.plane.square_to_line" => PlaneRef::SquareToLine { line: pick("line")?, point: pick("point")? },
+        "construct.plane.square_to_line" => {
+            PlaneRef::SquareToLine { line: pick("line")?, point: pick("point")?, distance: distance_param(s, p, cmd)? }
+        }
         _ => return Ok(None),
     }))
 }
@@ -702,7 +714,7 @@ pub fn picked_plane_refs(plane: &PlaneRef) -> Option<(&'static str, Vec<(&'stati
         PlaneRef::AxisPoint { axis, point } => ("construct.plane.axis_point", vec![("axis", &**axis), ("point", &**point)]),
         PlaneRef::ThreePoints { a, b, c } => ("construct.plane.three_points", vec![("a", &**a), ("b", &**b), ("c", &**c)]),
         PlaneRef::Perpendicular { plane, line } => ("construct.plane.perpendicular", vec![("plane", &**plane), ("line", &**line)]),
-        PlaneRef::SquareToLine { line, point } => ("construct.plane.square_to_line", vec![("line", &**line), ("point", &**point)]),
+        PlaneRef::SquareToLine { line, point, .. } => ("construct.plane.square_to_line", vec![("line", &**line), ("point", &**point)]),
         _ => return None,
     })
 }
@@ -777,6 +789,7 @@ fn plane_along(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "construct.plane.along_path";
     let path = pick_ref(s, p.get("path"), cmd, "path")?;
     let t = t_param(s, p, cmd)?;
+    let distance = distance_param(s, p, cmd)?;
     let chain = chain_param(p, cmd)?;
     let lie_along = match p.get("orientation") {
         None | Some(Value::Null) => false,
@@ -784,7 +797,7 @@ fn plane_along(s: &mut Session, p: &Value) -> Result<Value> {
         Some(Value::String(o)) if o == "along" => true,
         Some(_) => return Err(bad(cmd, "`orientation` must be \"across\" or \"along\"")),
     };
-    plane(s, p, PlaneRef::AlongPath { path: Box::new(path), t, chain, lie_along })
+    plane(s, p, PlaneRef::AlongPath { path: Box::new(path), t, distance, chain, lie_along })
 }
 
 fn plane_perpendicular(s: &mut Session, p: &Value) -> Result<Value> {

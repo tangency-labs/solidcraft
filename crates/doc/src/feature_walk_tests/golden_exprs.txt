@@ -121,7 +121,8 @@ sketch
 sketch_along_path
   inputs:
     Distance (0 to 1) = sketch.t (Unitless)
-  expressions: sketch.t
+    Distance = sketch.further (Length)
+  expressions: sketch.t, sketch.further
 extrude
   inputs:
     Distance = extrude.distance (Length)
@@ -389,6 +390,9 @@ construction_plane
     Offset = cplane.offset (Length)
   expressions: cplane.angle, cplane.offset, 0, 0, 0
 construction_plane_square_to_line
+  inputs:
+    Distance = square.distance (Length)
+  expressions: square.distance
 split
   inputs:
     Angle = split.angle (Angle)

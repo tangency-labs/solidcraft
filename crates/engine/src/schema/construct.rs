@@ -8,7 +8,7 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use super::types::{AngleExpr, AxisCommon, ConstructionCommon, GeoRefParam, NumberExpr, PlaneCommon, Point3, feature_common, present};
+use super::types::{AngleExpr, AxisCommon, ConstructionCommon, GeoRefParam, LengthExpr, NumberExpr, PlaneCommon, Point3, feature_common, present};
 
 /// Add a construction axis along the axis of a cylinder, cone or torus face, or of a circular
 /// edge.
@@ -276,6 +276,11 @@ pub struct PlaneAlongPathParams {
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "NumberExpr")]
     pub t: Option<NumberExpr>,
+    /// A length along the path from `t`: the plane goes on by it towards the path's end, or back
+    /// towards its start for a negative one, and must stay on the path. With `t` 0 it is measured
+    /// from the start, with `t` 1 and a negative length from the end. Default: 0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub distance: Option<LengthExpr>,
     /// Whether the path brings what continues it tangentially, so `t` runs along the whole
     /// chain: an edge the edges Fillet's Tangent chain takes, a sketch curve the curves of its
     /// sketch (#26900). Default: false.
@@ -327,6 +332,10 @@ pub struct PlaneSquareToLineParams {
     /// The point the new plane passes through: a vertex, sketch point, construction point or
     /// fixed point, on the line or off it.
     pub point: GeoRefParam,
+    /// How far the plane is moved from the point along the line, the way the line runs (a
+    /// negative length: the other way). Default: 0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub distance: Option<LengthExpr>,
     #[serde(flatten, deserialize_with = "feature_common")]
     pub common: PlaneCommon,
 }

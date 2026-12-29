@@ -519,13 +519,18 @@ crate::dialog_descriptor::dialog_descriptors! {
                 /// Point At Edge And Plane's Other side (#33741), shown while the edge crosses the
                 /// plane at two points; `None` for the other methods.
                 other_side: Option<bool>,
+                /// How far Plane Through Point, Square To Line is moved along the line, empty for
+                /// not at all (#14695); `None` for the other methods.
+                distance: Option<String>,
             },
             /// Plane, Axis or Point (`construct.plane|axis|point`) while no method takes its picks;
             /// once one does, the dialog is that method's own (`dialogs_auto`).
             ConstructAuto { command: &'static str },
-            /// A plane perpendicular to one selected path at a fractional distance.
+            /// A plane perpendicular to one selected path at a fractional distance, and `distance`
+            /// (a length, empty for none) further along it (#14695).
             PathPlane {
                 t: String,
+                distance: String,
                 sketch: Option<u64>,
                 /// An edge path brings the edges that continue it tangentially (#26900).
                 chain: bool,
@@ -1970,10 +1975,11 @@ impl Dialog {
                 let t = along.then(|| "0.5".to_string());
                 let chain = along.then_some(false);
                 let other_side = (command == "construct.point.edge_plane").then_some(false);
-                Dialog::new(Kind::Construct { command, title, keys, t, chain, other_side }, inputs)
+                let distance = (command == "construct.plane.square_to_line").then(String::new);
+                Dialog::new(Kind::Construct { command, title, keys, t, chain, other_side, distance }, inputs)
             }
             "construct.plane.along_path" => Dialog::new(
-                Kind::PathPlane { t: "0.5".into(), sketch: None, chain: false, lie_along: false },
+                Kind::PathPlane { t: "0.5".into(), distance: String::new(), sketch: None, chain: false, lie_along: false },
                 vec![SelInput::new("Path", CURVES | EDGES, false)],
             ),
             "solid.split_body" => Dialog::new(
@@ -13221,7 +13227,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             }
             ("construct.plane.midplane", p)
         }
-        Kind::Construct { command, keys, t, chain, other_side, .. } => {
+        Kind::Construct { command, keys, t, chain, other_side, distance, .. } => {
             let mut p = serde_json::Map::new();
             for (i, key) in keys.iter().enumerate() {
                 let input = d.inputs.get(i).map_or("", |inp| inp.label);
@@ -13267,10 +13273,13 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             if *other_side == Some(true) {
                 p.insert("other_side".into(), json!(true));
             }
+            if let Some(distance) = distance.as_deref().filter(|d| !d.trim().is_empty()) {
+                p.insert("distance".into(), json!(distance));
+            }
             (*command, Value::Object(p))
         }
         Kind::ConstructAuto { .. } => return Err(auto::refusal(d)),
-        Kind::PathPlane { t, sketch, chain, lie_along } => {
+        Kind::PathPlane { t, distance, sketch, chain, lie_along } => {
             need(0, "a path")?;
             let path = match sels(d, 0).first() {
                 Some(Sel::SketchCurve { id, sketch: Some(named) }) => json!({"sketch": named, "curve": id}),
@@ -13293,6 +13302,9 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                 _ => return Err("pick a sketch curve or model edge".into()),
             };
             let mut p = json!({"path": path, "t": t});
+            if !distance.trim().is_empty() {
+                p["distance"] = json!(distance);
+            }
             if *chain {
                 p["chain"] = json!(true);
             }
@@ -17757,7 +17769,7 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             }
             d
         }
-        FeatureKind::ConstructionPlane { plane: PlaneRef::AlongPath { path, t, chain, lie_along } } => {
+        FeatureKind::ConstructionPlane { plane: PlaneRef::AlongPath { path, t, distance, chain, lie_along } } => {
             let mut d = start("construct.plane.along_path")?;
             let (item, sketch) = match path.as_ref() {
                 solidcraft_engine::doc::construct::GeoRef::SketchCurve { sketch, curve } => {
@@ -17770,7 +17782,8 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                 }
                 _ => return None,
             };
-            d.kind = Kind::PathPlane { t: t.to_string(), sketch, chain: *chain, lie_along: *lie_along };
+            let distance = distance.as_ref().map(ToString::to_string).unwrap_or_default();
+            d.kind = Kind::PathPlane { t: t.to_string(), distance, sketch, chain: *chain, lie_along: *lie_along };
             if let Some(input) = d.inputs.first_mut() {
                 input.items = vec![item];
             }
@@ -17799,13 +17812,21 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             d
         }
         FeatureKind::ConstructionPlane {
-            plane: PlaneRef::AxisPoint { .. } | PlaneRef::TwoEdges { .. } | PlaneRef::ThreePoints { .. } | PlaneRef::Perpendicular { .. },
+            plane:
+                PlaneRef::AxisPoint { .. }
+                | PlaneRef::TwoEdges { .. }
+                | PlaneRef::ThreePoints { .. }
+                | PlaneRef::Perpendicular { .. }
+                | PlaneRef::SquareToLine { .. },
         } => {
             let mut world = f.kind.clone();
             world.transform_geometry(&feature_frame(s, f.component));
             let FeatureKind::ConstructionPlane { plane } = &world else { return None };
             let (command, refs) = solidcraft_engine::cmd::picked_plane_refs(plane)?;
             let mut d = start(command)?;
+            if let (Kind::Construct { distance, .. }, PlaneRef::SquareToLine { distance: Some(saved), .. }) = (&mut d.kind, plane) {
+                *distance = Some(saved.to_string());
+            }
             let keys = match &d.kind {
                 Kind::Construct { keys, .. } => keys.clone(),
                 _ => return None,

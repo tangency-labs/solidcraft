@@ -309,6 +309,86 @@ fn plane_through_point_square_to_line_takes_a_point_on_or_off_the_line() {
     assert!(on_plane(&pl, Vec3::new(40.0, 0.0, 20.0)));
 }
 
+/// #14695: a distance moves a plane square to a line from its point along the line, and one along a
+/// path from its position along the path, either way; it follows a parameter and is saved.
+#[test]
+fn a_plane_along_a_path_or_square_to_a_line_goes_on_by_a_distance() {
+    let mut s = part();
+    run(&mut s, "parameters.add", json!({"name": "gap", "expression": "-25 mm"}));
+    // The edge along X at the front of the 40 long box, from a corner of it that is not on the edge.
+    let (edge, corner) = (json!({"edge": [20, 0, 0]}), json!({"vertex": [40, 30, 0]}));
+    run(&mut s, "construct.plane.square_to_line", json!({"line": edge, "point": corner, "distance": "gap", "name": "From corner"}));
+    let runs = plane(&s, "From corner").normal();
+    assert!(parallel(runs, Vec3::X));
+    // The way the line runs decides the side.
+    let x = |s: &Session, name: &str| plane(s, name).origin.x;
+    assert!((x(&s, "From corner") - (40.0 - 25.0 * runs.x)).abs() < 1e-9);
+    for (name, more, along) in [
+        ("Start", json!({"t": 0, "distance": 12}), 12.0),
+        ("End", json!({"t": 1, "distance": "gap"}), 15.0),
+        ("Middle", json!({"distance": "1 cm"}), 30.0),
+        ("Whole", json!({"t": 0, "distance": 40}), 40.0),
+        ("Plain", json!({"t": 0.25}), 10.0),
+    ] {
+        let mut p = json!({"path": edge, "name": name});
+        p.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        run(&mut s, "construct.plane.along_path", p);
+        let from_start = if plane(&s, name).normal().x > 0.0 { x(&s, name) } else { 40.0 - x(&s, name) };
+        assert!((from_start - along).abs() < 1e-9, "{name}: {from_start}, not {along}");
+    }
+    run(&mut s, "parameters.change", json!({"name": "gap", "expression": "-5 mm"}));
+    assert!((x(&s, "From corner") - (40.0 - 5.0 * runs.x)).abs() < 1e-9);
+
+    let reopened = solidcraft_doc::format::read(&s.doc.to_json()).unwrap();
+    let mut cold = crate::session_new(reopened);
+    cold.refresh();
+    for name in ["From corner", "Start", "End", "Middle", "Plain"] {
+        assert!((x(&s, name) - x(&cold, name)).abs() < 1e-9, "{name} after saving");
+    }
+    let plain = serde_json::to_value(&s.doc.find_feature("Plain").unwrap().kind).unwrap();
+    assert!(plain["plane"].get("distance").is_none(), "nothing is saved without a distance: {plain}");
+}
+
+/// #14695: the distance is measured along a curved path and along a whole tangent chain, not
+/// straight; past an end of the path, and as anything but a length, it is refused.
+#[test]
+fn a_distance_along_a_path_is_measured_on_its_curves_and_stays_on_it() {
+    let mut s = crate::session();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Slot"}));
+    // 30 straight, then a quarter turn of radius 20 up to (50, 20).
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [30, 0]], "ids": ["flat"]}));
+    let mid = [30.0 + 20.0 * 0.5f64.sqrt(), 20.0 - 20.0 * 0.5f64.sqrt()];
+    run(&mut s, "sketch.arc.three_point", json!({"start": [30, 0], "through": mid, "end": [50, 20], "id": "turn"}));
+    run(&mut s, "sketch.finish", json!({}));
+    let quarter = 10.0 * std::f64::consts::PI;
+    // Half the turn along the arc alone, and along the chain from its start.
+    run(&mut s, "construct.plane.along_path", json!({"path": {"sketch": "Slot", "curve": "turn"}, "t": 0, "distance": quarter / 2.0, "name": "Arc"}));
+    run(
+        &mut s,
+        "construct.plane.along_path",
+        json!({"path": {"sketch": "Slot", "curve": "flat"}, "chain": true, "t": 0, "distance": 30.0 + quarter / 2.0, "name": "Chain"}),
+    );
+    for name in ["Arc", "Chain"] {
+        let at = plane(&s, name);
+        assert!(near(at.origin, Vec3::new(mid[0], mid[1], 0.0)), "{name}: {at:?}");
+        assert!(parallel(at.normal(), Vec3::new(1.0, 1.0, 0.0)), "{name}: {at:?}");
+    }
+    let count = s.doc.features.len();
+    for (more, says) in [
+        (json!({"t": 1, "distance": 5}), "5.000 mm past the end of the path, which is 30.000 mm long"),
+        (json!({"t": 0.5, "distance": -20}), "5.000 mm past the start"),
+        (json!({"distance": "30 deg"}), "distance"),
+        (json!({"distance": true}), "distance"),
+        (json!({"t": 2, "distance": 1}), "0 (its start) to 1"),
+    ] {
+        let mut p = json!({"path": {"sketch": "Slot", "curve": "flat"}});
+        p.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        let e = s.execute("construct.plane.along_path", &p).unwrap_err().to_string();
+        assert!(e.contains(says), "{more}: {e}");
+        assert_eq!(s.doc.features.len(), count, "{more} leaves nothing behind");
+    }
+}
+
 #[test]
 fn plane_through_point_square_to_line_accepts_a_model_edge_a_face_axis_and_a_sketch_line() {
     let mut s = part();

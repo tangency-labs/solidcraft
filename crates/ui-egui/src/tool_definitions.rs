@@ -126,8 +126,11 @@ pub(super) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
         }
         Kind::OffsetPlane { offset } if !through_point => vec![Field::expr("offset", "Distance", offset, "")],
         Kind::TangentPlane { angle } if d.inputs.get(1).is_some_and(|i| !i.items.is_empty()) => vec![Field::expr("angle", "Angle", angle, "")],
-        Kind::PathPlane { t, chain, lie_along, .. } => vec![
+        Kind::PathPlane { t, distance, chain, lie_along, .. } => vec![
             Field::expr("position", "Position (0 to 1)", t, ""),
+            Field::expr("distance", "Distance", distance, solidcraft_ui_text::tr_label("none"))
+                .with_quantity(Quantity::Length)
+                .with_help(tr!("ui.path_plane_distance_tip")),
             Field::binary("orientation", "ui.orientation", lie_along, ["ui.path_plane_across", "ui.path_plane_along"]),
             Field::toggle("chain", "Tangent chain", chain),
         ],
@@ -138,6 +141,11 @@ pub(super) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
             }
             fields
         }
+        Kind::Construct { t: None, distance: Some(distance), .. } => vec![
+            Field::expr("distance", "Distance", distance, solidcraft_ui_text::tr_label("none"))
+                .with_quantity(Quantity::Length)
+                .with_help(tr!("ui.square_to_line_distance_tip")),
+        ],
         Kind::MeshConvert { tolerance, method, repair, replace_source } => vec![
             Field::choice("mesh_convert_method", tr!("ui.mesh_convert.method"), method, &super::MESH_CONVERT_METHOD_LABELS)
                 .with_help(tr!("ui.mesh_convert.method_tip")),
@@ -203,7 +211,7 @@ pub(super) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
         | Kind::Remove
         | Kind::ChatContext
         | Kind::PluginPick { .. }
-        | Kind::Construct { t: None, .. } => Vec::new(),
+        | Kind::Construct { t: None, distance: None, .. } => Vec::new(),
         // Each controller listed here supplies its fields through its family module.
         // Classify new dialog kinds explicitly so they cannot inherit an empty form.
         Kind::Shell { .. }

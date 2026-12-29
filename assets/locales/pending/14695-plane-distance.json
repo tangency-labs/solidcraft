@@ -1,0 +1,34 @@
+{
+  "en": {
+    "ui.path_plane_distance_tip": "How much further along the path the plane lies, from its position. A negative distance goes back towards the start of the path.",
+    "ui.square_to_line_distance_tip": "How far the plane is moved from the point along the line. A negative distance moves it the other way."
+  },
+  "ar": {
+    "ui.path_plane_distance_tip": "المسافة التي يتقدم بها المستوى على المسار من موضعه. المسافة السالبة ترجع نحو بداية المسار.",
+    "ui.square_to_line_distance_tip": "المسافة التي ينتقل بها المستوى من النقطة على طول الخط. المسافة السالبة تنقله في الاتجاه الآخر."
+  },
+  "de": {
+    "ui.path_plane_distance_tip": "Wie weit die Ebene von ihrer Position aus weiter auf dem Pfad liegt. Ein negativer Abstand geht zurück zum Anfang des Pfads.",
+    "ui.square_to_line_distance_tip": "Wie weit die Ebene vom Punkt aus entlang der Linie verschoben ist. Ein negativer Abstand verschiebt sie in die andere Richtung."
+  },
+  "he": {
+    "ui.path_plane_distance_tip": "כמה רחוק יותר לאורך המסלול נמצא המישור, מהמיקום שלו. מרחק שלילי חוזר לכיוון תחילת המסלול.",
+    "ui.square_to_line_distance_tip": "כמה רחוק המישור מוזז מהנקודה לאורך הקו. מרחק שלילי מזיז אותו לכיוון השני."
+  },
+  "ja": {
+    "ui.path_plane_distance_tip": "平面を現在の位置からパスに沿ってさらに進める距離です。負の値ではパスの始点側に戻ります。",
+    "ui.square_to_line_distance_tip": "点から線に沿って平面を動かす距離です。負の値では反対側に動きます。"
+  },
+  "ko": {
+    "ui.path_plane_distance_tip": "평면을 현재 위치에서 경로를 따라 더 이동하는 거리입니다. 음수이면 경로의 시작 쪽으로 돌아갑니다.",
+    "ui.square_to_line_distance_tip": "점에서 선을 따라 평면을 이동하는 거리입니다. 음수이면 반대쪽으로 이동합니다."
+  },
+  "vi": {
+    "ui.path_plane_distance_tip": "Khoảng cách mặt phẳng đi tiếp dọc theo đường dẫn từ vị trí của nó. Khoảng cách âm lùi về phía đầu đường dẫn.",
+    "ui.square_to_line_distance_tip": "Khoảng cách mặt phẳng dời khỏi điểm dọc theo đường thẳng. Khoảng cách âm dời theo chiều ngược lại."
+  },
+  "zh": {
+    "ui.path_plane_distance_tip": "平面从其位置沿路径继续前进的距离。负值则退回路径起点方向。",
+    "ui.square_to_line_distance_tip": "平面从该点沿直线移动的距离。负值则向相反方向移动。"
+  }
+}
