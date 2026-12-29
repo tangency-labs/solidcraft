@@ -196,12 +196,13 @@ fn what_is_not_on_a_subcomponent_stays_when_its_plane_goes() {
     let notices: Vec<&str> = out["notices"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
     for said in [
         "datum C on Pin side stays in this design: what it is on is not in unit",
-        "the parallelism frame on Pin side goes into unit without its datum C, which stays in this design",
+        "the ∥ frame on Pin side goes into unit without its datum C, which stays in this design",
     ] {
         assert!(notices.contains(&said), "{said}: {notices:?}");
     }
     let plane = s.doc.annotations.plane(side).unwrap().clone();
-    assert_eq!((plane.component, &plane.datums, plane.frames.len()), (0, &vec![kept], 0));
+    assert_eq!((plane.component, plane.frames.len()), (0, 0));
+    assert_eq!(plane.datums, [kept]);
     let now = frame_of(&s, side);
     assert!(now.origin.dist(at.origin) < 1e-9 && now.x.dist(at.x) < 1e-9 && now.y.dist(at.y) < 1e-9, "{now:?} is not {at:?}");
     let rows = read(&mut s);
