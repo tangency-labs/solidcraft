@@ -1585,6 +1585,31 @@ fn a_new_dimension_in_the_window_steps_previews_and_applies_once() {
     crate::dim_view::cancel();
 }
 
+/// The key chosen for fine steps works in the dimension window's field (#37117): from 20 mm, Up
+/// with it held gives 20.1 and a click on the up arrow with it held 20.2. Its field reads the key
+/// in every frame it has the keyboard, which must not wait for the input it is reading. macOS's
+/// Control+click stays a click on the arrows only where Ctrl makes the fine steps.
+#[test]
+fn the_dimension_window_steps_finely_with_the_chosen_key() {
+    for key in ["alt", "shift", "ctrl"] {
+        let mut h = windowed([20., 0.]);
+        h.call("ui.prefs", json!({"fine_step_key": key}));
+        place(&mut h, &[[10., 0.]], [10., 6.]);
+        h.frames(3);
+        assert_eq!(draft_value(), "20 mm", "{key}");
+        h.step(&json!({"key": "ArrowUp", (key): true})).unwrap();
+        h.frames(2);
+        assert_eq!(draft_value(), "20.1 mm", "{key} and Up");
+        h.step(&json!({"click": {"handle": "dimwin:up"}, (key): true})).unwrap();
+        h.frames(2);
+        assert_eq!(draft_value(), "20.2 mm", "{key} and a click on the arrow");
+        let up = crate::scenario::handle_at("dimwin:up").unwrap();
+        let kept = crate::value_step::control_click_steps(&h.ctx).iter().any(|r| r.contains(up));
+        assert_eq!(kept, key == "ctrl", "{key}");
+        crate::dim_view::cancel();
+    }
+}
+
 /// #25905: the window keeps its value selected until the person takes the field over, so the
 /// first key replaces the measured number instead of being added to it. A field that misses the
 /// keyboard for a frame collapses its selection to a caret (a WebView2 showed it before the value,

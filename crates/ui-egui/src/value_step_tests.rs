@@ -923,7 +923,7 @@ fn the_fine_step_key_is_a_choice() {
     }
 }
 
-/// The key's row shows on Preferences › Design while stepping is on, in a small window too; the
+/// The key's row shows on Preferences › Design, in a small window and with stepping off too; the
 /// choice is saved, and a value the row doesn't offer is refused.
 #[test]
 fn the_fine_step_key_is_chosen_on_the_design_page() {
@@ -931,7 +931,7 @@ fn the_fine_step_key_is_chosen_on_the_design_page() {
     let mut h = Harness::new();
     assert_eq!(h.app.preferences.fine_step_key, FineStepKey::Alt, "Alt as before");
     h.call("ui.resize", json!({"width":900,"height":600}));
-    h.call("ui.prefs", json!({"open":"Design","language":"en","step_values":true}));
+    h.call("ui.prefs", json!({"open":"Design","language":"en","step_values":false}));
     h.frames(5);
     for (target, expected) in [
         ("prefs:fine_step_key:ctrl", FineStepKey::Ctrl),

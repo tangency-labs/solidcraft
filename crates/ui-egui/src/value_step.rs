@@ -74,6 +74,32 @@ pub(crate) fn fine_key(ctx: &egui::Context) -> FineStepKey {
     ctx.data(|d| d.get_temp(fine_key_id()).unwrap_or_default())
 }
 
+/// The step in tenths a click on a step arrow makes with the keys held now, `None` where they make
+/// none. Never call it from inside `ui.input`, which holds the context this reads.
+pub(crate) fn click_tenths(ctx: &egui::Context) -> Option<i64> {
+    let fine = fine_key(ctx);
+    ctx.input(|i| tenths_for(i.modifiers, fine))
+}
+
+fn step_buttons_id() -> egui::Id {
+    egui::Id::unique("value_step_buttons")
+}
+
+/// A step arrow drawn at `rect`: with Ctrl for fine steps, Ctrl and a click there is a step.
+pub(crate) fn note_step_button(ctx: &egui::Context, rect: egui::Rect) {
+    if fine_key(ctx) == FineStepKey::Ctrl {
+        note(ctx, step_buttons_id(), (egui::Id::NULL, rect));
+    }
+}
+
+/// The step arrows of the frame drawn last on which Ctrl and a click is a fine step, so macOS's
+/// Control+click must not open the context menu there (`control_click`).
+pub(crate) fn control_click_steps(ctx: &egui::Context) -> Vec<egui::Rect> {
+    let last = ctx.cumulative_frame_nr().saturating_sub(1);
+    let noted = ctx.data(|d| d.get_temp::<WheelTargets>(step_buttons_id())).unwrap_or_default();
+    if noted.cur_frame >= last { noted.cur.into_iter().map(|(_, rect)| rect).collect() } else { Vec::new() }
+}
+
 /// Most wheel notches one frame may add, so a runaway or hostile delta can't fling the value.
 const MAX_NOTCHES: f32 = 100.0;
 
@@ -90,15 +116,19 @@ fn wheel_targets_id() -> egui::Id {
 }
 
 pub(crate) fn note_wheel_target(ctx: &egui::Context, id: egui::Id, rect: egui::Rect) {
+    note(ctx, wheel_targets_id(), (id, rect));
+}
+
+fn note(ctx: &egui::Context, kept: egui::Id, target: (egui::Id, egui::Rect)) {
     let frame = ctx.cumulative_frame_nr();
     ctx.data_mut(|d| {
-        let targets = d.get_temp_mut_or_default::<WheelTargets>(wheel_targets_id());
+        let targets = d.get_temp_mut_or_default::<WheelTargets>(kept);
         if targets.cur_frame != frame {
             targets.prev_frame = targets.cur_frame;
             targets.prev = std::mem::take(&mut targets.cur);
             targets.cur_frame = frame;
         }
-        targets.cur.push((id, rect));
+        targets.cur.push(target);
     });
 }
 
@@ -195,8 +225,8 @@ pub(crate) fn arrows(ui: &mut egui::Ui, resp: &egui::Response, text: &mut String
     }
     // Modifiers with no step (Cmd, two keys at once, Ctrl unless it makes fine steps) leave the value as Up and Down do, and the
     // arrows' accessible name says the step a click makes now.
-    let fine = fine_key(ui.ctx());
-    let tenths = ui.input(|i| tenths_for(i.modifiers, fine));
+    let tenths = click_tenths(ui.ctx());
+    note_step_button(ui.ctx(), egui::Rect::from_min_max(egui::pos2(resp.rect.right() - width, resp.rect.top()), resp.rect.max));
     let step = match tenths {
         Some(100) => "10",
         Some(1) => "0.1",

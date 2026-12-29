@@ -146,7 +146,7 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                         }
                     }
                 });
-                if target == "step_values" && app.preferences.step_values {
+                if target == "step_values" {
                     fine_step_key(app, ui);
                 }
             }
@@ -636,7 +636,8 @@ pub(super) fn length_decimals_sample(units: &str, decimals: u8) -> String {
     format_length(12.5 / unit_scale(units).0, units, decimals)
 }
 
-/// The key held for fine steps, under the stepping it belongs to (#37117).
+/// The key held for fine steps, under the stepping it belongs to (#37117). Shown with stepping off
+/// too: the dimension window steps then as well.
 fn fine_step_key(app: &mut SolveApp, ui: &mut egui::Ui) {
     let help = if app.preferences.fine_step_key == FineStepKey::Shift {
         tr!(app, "prefs.fine_step_key_tip_alt", alt = &FineStepKey::Alt.label()).to_string()
