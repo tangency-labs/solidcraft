@@ -2587,6 +2587,135 @@ fn a_pasted_frame_keeps_its_names_when_a_split_tube_becomes_whole() {
     assert_eq!((left.len(), c(&left)), (2, c(&before)), "{left:?}");
 }
 
+/// #42812: a later tube that runs through an earlier one is cut where they cross and kept on both sides, however near
+/// its ends are, the middle of its line inside the earlier tube included.
+#[test]
+fn a_later_tube_through_an_earlier_one_keeps_both_its_sides() {
+    let square = json!({"kind": "rect_tube", "width": 60, "height": 60, "wall": 3, "outer_radius": 0});
+    // Its line, and how far below and above the rail (y -30 to 30) the tube reaches.
+    for (a, b) in [([200.0, -55.0], [200.0, 55.0]), ([200.0, -50.0], [200.0, 58.0]), ([270.0, -75.0], [130.0, 75.0]), ([110.0, 60.0], [290.0, -60.0])]
+    {
+        for corner in ["auto", "butt", "mitre"] {
+            for gap in [0.0, 2.0] {
+                let mut s = Session::default();
+                for (name, p, q) in [("F", [0.0, 0.0], [400.0, 0.0]), ("G", a, b)] {
+                    run(&mut s, "sketch.create", json!({"plane": "XY", "name": name}));
+                    run(&mut s, "sketch.line", json!({"points": [p, q]}));
+                    run(&mut s, "sketch.finish", json!({}));
+                }
+                run(&mut s, "frame.member", json!({"sketch": "F", "profile": square, "corner": corner}));
+                let later = json!({"sketch": "G", "profile": square, "corner": corner, "fit_ends": true, "gap": gap});
+                let fid = run(&mut s, "frame.member", later)["feature"].as_u64().unwrap();
+                let what = format!("{a:?} {b:?} {corner} gap {gap}");
+                let made = feature_boxes(&mut s, fid);
+                assert_eq!(made.len(), 2, "{what}: {made:?}");
+                let side = 30.0 + gap;
+                assert!(made.values().any(|b| (b.1[1] + side).abs() < 1e-3), "{what}: none below: {made:?}");
+                assert!(made.values().any(|b| (b.0[1] - side).abs() < 1e-3), "{what}: none above: {made:?}");
+            }
+        }
+    }
+}
+
+/// #42812: so is one that runs through a joint of two earlier tubes, clear of both at its ends.
+#[test]
+fn a_later_tube_through_an_earlier_joint_keeps_both_its_sides() {
+    let square = |size: f64| json!({"kind": "rect_tube", "width": size, "height": size, "wall": 3, "outer_radius": 0});
+    let corner = [([0.0, 0.0], [400.0, 0.0]), ([400.0, 0.0], [400.0, 300.0])];
+    let tee = [([0.0, 0.0], [400.0, 0.0]), ([200.0, 0.0], [200.0, 300.0])];
+    for (what, first, (a, b), (w, v)) in [
+        ("corner", corner, ([468.8, -57.96], [311.2, 57.96]), (40.0, 60.0)),
+        ("tee", tee, ([324.88, -61.83], [75.12, 61.83]), (25.0, 80.0)),
+        ("tee, equal", tee, ([260.0, -60.0], [140.0, 60.0]), (40.0, 40.0)),
+    ] {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "F"}));
+        for (p, q) in first {
+            run(&mut s, "sketch.line", json!({"points": [p, q]}));
+        }
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "G"}));
+        run(&mut s, "sketch.line", json!({"points": [a, b]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "frame.member", json!({"sketch": "F", "profile": square(w), "corner": "auto"}));
+        let later = json!({"sketch": "G", "profile": square(v), "corner": "auto", "fit_ends": true});
+        let fid = run(&mut s, "frame.member", later)["feature"].as_u64().unwrap();
+        let made = feature_boxes(&mut s, fid);
+        let (low, high) = made.values().fold((0.0f64, 0.0f64), |(lo, hi), b| (lo.min(b.0[1]), hi.max(b.1[1])));
+        assert!(low < a[1] && high > b[1], "{what}: {made:?}");
+        assert!(overlap_all(&mut s) < 1e-3, "{what}: {made:?}");
+    }
+}
+
+/// #42812: so is one deeper than the rail that crosses it away from the middle of its line.
+#[test]
+fn a_later_tube_crossing_off_its_middle_keeps_both_its_ends() {
+    let tube = |w: f64, h: f64| json!({"kind": "rect_tube", "width": w, "height": h, "wall": 3, "outer_radius": 0});
+    let bar = json!({"kind": "bar", "width": 60, "height": 60});
+    for (rail, brace, corner, a, b) in [
+        (tube(25.0, 25.0), bar, "butt", [107.09, -163.36], [362.92, 99.64]),
+        (tube(25.0, 38.0), tube(60.0, 60.0), "auto", [281.34, -137.09], [160.9, 84.72]),
+        // A slanted end just clear of the rail, its short side still beside it.
+        (tube(40.0, 40.0), tube(60.0, 60.0), "auto", [100.0, -100.0], [225.0, 25.0]),
+        // The rail ends in the later tube's bore.
+        (tube(25.0, 25.0), tube(80.0, 80.0), "butt", [508.09, -123.84], [271.91, 123.84]),
+    ] {
+        let mut s = Session::default();
+        for (name, p, q) in [("F", [0.0, 0.0], [400.0, 0.0]), ("G", a, b)] {
+            run(&mut s, "sketch.create", json!({"plane": "XY", "name": name}));
+            run(&mut s, "sketch.line", json!({"points": [p, q]}));
+            run(&mut s, "sketch.finish", json!({}));
+        }
+        run(&mut s, "frame.member", json!({"sketch": "F", "profile": rail, "corner": corner}));
+        let later = json!({"sketch": "G", "profile": &brace, "corner": corner, "fit_ends": true});
+        let fid = run(&mut s, "frame.member", later)["feature"].as_u64().unwrap();
+        let made = feature_boxes(&mut s, fid);
+        let (low, high) = made.values().fold((0.0f64, 0.0f64), |(lo, hi), b| (lo.min(b.0[1]), hi.max(b.1[1])));
+        // Its square ends reach past its line's by half its width along the line's slope.
+        let (dx, dy): (f64, f64) = (b[0] - a[0], b[1] - a[1]);
+        let past = brace["width"].as_f64().unwrap() / 2.0 * dx.abs() / (dx * dx + dy * dy).sqrt();
+        assert!((low - (a[1] - past)).abs() < 1e-3 && (high - (b[1] + past)).abs() < 1e-3, "{made:?}");
+        assert!(overlap_all(&mut s) < 1e-3, "{made:?}");
+    }
+}
+
+/// #42812: `frame-fit-ends-side-lost-0.75.0.sc`, saved by 0.75.0: a 60 mm tube over a 25 mm rail, both its ends lost. It
+/// opens as saved and says that it came out differently, and Undo shows it rebuilt with both.
+#[test]
+fn a_frame_that_lost_its_sides_saved_by_0_75_0_is_rebuilt() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/frame-fit-ends-side-lost-0.75.0.sc");
+    let mut s = Session::default();
+    let reply = run(&mut s, "doc.open", json!({"path": path}));
+    let reach = |s: &mut Session| boxes(s).values().fold(0.0f64, |hi, b| hi.max(b.1[1]));
+    let saved = reach(&mut s);
+    assert!(saved < 13.0, "as 0.75.0 saved it: {saved}");
+    let said = format!("{reply} {}", s.settle_recheck(true).join(" "));
+    assert!(said.contains("came out differently"), "{said}");
+    run(&mut s, "edit.undo", json!({}));
+    let rebuilt = reach(&mut s);
+    assert!((rebuilt - (66.0 + 30.0 * std::f64::consts::FRAC_1_SQRT_2)).abs() < 1e-3, "{rebuilt}");
+}
+
+/// #42812: one deeper than the earlier tube it runs through is notched over it, and keeps both its ends.
+#[test]
+fn a_later_tube_deeper_than_the_one_it_runs_through_keeps_both_its_ends() {
+    let square = |size: f64| json!({"kind": "rect_tube", "width": size, "height": size, "wall": 3, "outer_radius": 0});
+    let mut s = Session::default();
+    for (name, p, q) in [("F", [0.0, 0.0], [400.0, 0.0]), ("G", [134.0, -66.0], [266.0, 66.0])] {
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": name}));
+        run(&mut s, "sketch.line", json!({"points": [p, q]}));
+        run(&mut s, "sketch.finish", json!({}));
+    }
+    run(&mut s, "frame.member", json!({"sketch": "F", "profile": square(25.0), "corner": "auto"}));
+    let fid =
+        run(&mut s, "frame.member", json!({"sketch": "G", "profile": square(60.0), "corner": "auto", "fit_ends": true}))["feature"].as_u64().unwrap();
+    let made = feature_boxes(&mut s, fid);
+    let (low, high) = made.values().fold((0.0f64, 0.0f64), |(lo, hi), b| (lo.min(b.0[1]), hi.max(b.1[1])));
+    let end = 66.0 + 30.0 * std::f64::consts::FRAC_1_SQRT_2;
+    assert!((low + end).abs() < 1e-3 && (high - end).abs() < 1e-3, "{made:?}");
+    assert!(overlap_all(&mut s) < 1e-3, "{made:?}");
+}
+
 /// A removed pair's id is never given again: not by an Edit Feature that names a lower
 /// `next_pair`, not by a new Frame Member that names ids, and `timeline.edit` can't lower it.
 #[test]
@@ -15299,8 +15428,12 @@ fn end_plate_split_carries_what_is_set_on_the_plates() {
             assert!(s.model.state().body(body).is_some(), "{when}: {body}");
             assert_eq!(s.doc.body_material(body), material, "{when}: {body}");
         }
-        assert_eq!(s.doc.appearances.bodies.keys().collect::<Vec<_>>(), [plate], "{when}");
-        assert_eq!(s.doc.body_masses.keys().collect::<Vec<_>>(), [&fp], "{when}");
+        assert_eq!(
+            s.doc.appearances.bodies.iter().map(|(body, look)| (body.as_str(), look.hex())).collect::<Vec<_>>(),
+            [(plate, "#112233".to_string())],
+            "{when}"
+        );
+        assert_eq!(s.doc.body_masses.iter().map(|(body, mass)| (body.as_str(), *mass)).collect::<Vec<_>>(), [(fp.as_str(), 2.5)], "{when}");
         assert_eq!(s.visibility.hidden_bodies, [plate], "{when}");
         let state = s.model.state();
         let painted = s.doc.face_colors(state.body(plate).unwrap());
@@ -15326,6 +15459,63 @@ fn end_plate_split_carries_what_is_set_on_the_plates() {
     check(&mut s, "EP-1.3", "undone");
     run(&mut s, "edit.redo", json!({}));
     check(&mut s, "EP-2.3", "redone");
+}
+
+/// Three ends of the posts of [`two_posts`], picked: the top and the bottom of one, the top of the other.
+fn three_ends(s: &Session) -> [Value; 3] {
+    [
+        face_pick(s, "Post", [18.5, 0.0, 300.0], [0.0, 0.0, 1.0]),
+        face_pick(s, "Post", [18.5, 0.0, 0.0], [0.0, 0.0, -1.0]),
+        face_pick(s, "Post2", [218.5, 0.0, 300.0], [0.0, 0.0, 1.0]),
+    ]
+}
+
+/// An unrelated body is called `EP-2.3`, made before the connector or after it. The type an end moves to gets a mark
+/// whose plate names are free, so every plate is built and takes its settings along, and that body stays as it is.
+#[test]
+fn end_plate_split_takes_a_mark_no_body_is_called_after() {
+    for before in [true, false] {
+        let mut s = two_posts(tube());
+        let ends = three_ends(&s);
+        let body = json!({"corner": [600, 0, 0], "length": 10, "width": 10, "height": 10, "operation": "new", "body_name": "EP-2.3"});
+        if before {
+            run(&mut s, "solid.box", body.clone());
+        }
+        run(&mut s, "frame.end_plate", json!({"faces": ends, "name": "Plates", "plate": end_plate_80(12.0)}));
+        if !before {
+            run(&mut s, "solid.box", body);
+        }
+        for (body, material) in [("EP-2.3", "Brass"), ("EP-1.3", "Steel"), ("EP-1.2", "Copper")] {
+            run(&mut s, "material.assign", json!({"bodies": [body], "material": material}));
+        }
+        run(&mut s, "body.mass", json!({"body": "EP-2.3", "mass": 1.5}));
+        run(&mut s, "body.mass", json!({"body": "EP-1.3", "mass": 2.5}));
+        let r = run(&mut s, "frame.end_plate.split", json!({"feature": "Plates", "ends": [2, 3]}));
+        assert_eq!((&r["mark"], &r["would_fail"]), (&json!("EP-3"), &json!([])), "{r}");
+        let mut made: Vec<(String, String)> =
+            s.model.state().bodies.iter().filter(|b| !b.name.starts_with("Post")).map(|b| (b.name.clone(), s.doc.body_material(&b.name))).collect();
+        made.sort();
+        let want = [("EP-1.1", "Default"), ("EP-2.3", "Brass"), ("EP-3.2", "Copper"), ("EP-3.3", "Steel")];
+        assert_eq!(made, want.map(|(name, material)| (name.to_string(), material.to_string())), "box first: {before}");
+        assert!((measured(&mut s, "EP-2.3").1 - 1000.0).abs() < 1e-6, "the box");
+        let masses: Vec<(&str, f64)> = s.doc.body_masses.iter().map(|(body, mass)| (body.as_str(), *mass)).collect();
+        assert_eq!(masses, [("EP-2.3", 1.5), ("EP-3.3", 2.5)]);
+    }
+}
+
+/// A new connector without a mark of its own steps over the names of bodies too, so no end is left out. A mark the
+/// user gives is taken as given: the end whose plate has no free name is skipped and named, as before.
+#[test]
+fn a_new_end_plate_takes_a_mark_no_body_is_called_after() {
+    let mut s = two_posts(tube());
+    let ends = three_ends(&s);
+    run(&mut s, "solid.box", json!({"corner": [600, 0, 0], "length": 10, "width": 10, "height": 10, "operation": "new", "body_name": "EP-1.2"}));
+    let r = run(&mut s, "frame.end_plate", json!({"faces": ends}));
+    assert_eq!((&r["created_bodies"], &r["warning"]), (&json!(["EP-2.1", "EP-2.2", "EP-2.3"]), &Value::Null), "{r}");
+    run(&mut s, "edit.undo", json!({}));
+    let r = run(&mut s, "frame.end_plate", json!({"faces": ends, "mark": "EP-1"}));
+    assert_eq!(r["created_bodies"], json!(["EP-1.1", "EP-1.3"]), "{r}");
+    assert!(r["warning"].as_str().unwrap().contains("another body is already named EP-1.2"), "{r}");
 }
 
 #[test]
