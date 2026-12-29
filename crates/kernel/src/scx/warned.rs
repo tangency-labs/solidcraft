@@ -261,6 +261,18 @@ fn words(what: &str, on: Option<&Body>, w: &Warning, sites: &mut Vec<Site>) -> S
             face(on, w.entity, sites),
             trimmed_mm(reach.mm())
         ),
+        // The body is as asked; the moved face could as well have stopped flush (scx PF10599, D188).
+        WarningKind::EndRunsOn { beside } => {
+            let moved = face(on, w.entity, sites);
+            format!(
+                "the {what}: {moved} goes on past the end of {} beside it instead of stopping flush there: check that the lip or cut this makes is what you want",
+                numbered(on, beside, sites)
+            )
+        }
+        WarningKind::EndRunsOnUnread => format!(
+            "could not check whether the {what} takes {} on past the end of a face beside it: look at its ends",
+            face(on, w.entity, sites)
+        ),
         // The quiet ones, and what a later scx adds.
         other => {
             let name = format!("{other:?}");

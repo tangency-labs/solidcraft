@@ -1968,3 +1968,11 @@ these ends only, where Run on was refused.
 - **Compared with SolidCraft's main:** not decided there yet (#43697). The field is the one proposed to it; if main takes another way, the port follows at the next merge.
 - **Decided:** this port, 2026-12-29 (APP-148).
 - **Tests:** engine `a_ruled_strip_given_another_edge_keeps_its_side`, `a_ruled_strip_given_the_whole_rim_keeps_its_side`, `a_ruled_strip_that_loses_an_edge_keeps_its_side`, `a_ruled_strips_kept_side_is_saved_and_undone_with_the_edit`, `a_ruled_strip_saved_without_a_side_faces_as_it_did`, `a_ruled_strip_keeps_its_side_rolled_back_and_in_a_moved_part`.
+
+### 232. A Surface Chamfer between two legs is made at both where SolidCraft's main falls back to one
+- **SolidCraft's main:** with Extend on, a Surface Chamfer or Fillet is made at every side of the surface that comes to the other one. Where the finished body then fails the check, it is made at the nearest side alone, with a warning (#36215). It does so for a sheet between the two legs of a V, one of them narrower at the top, with a bevel of 2.180033 and 0.872013 mm: 138.6636 mm², the right leg bevelled alone.
+- **Now:** the same body with both bevels is sound in scx and is kept, without a warning: 134.7002 mm², as worked out by hand. The falling back to the nearest side stays for a body that is refused.
+- **Whose choice:** the two picks name the sheet and the stitched V, not one leg, so both seams were asked for.
+- **Existing designs:** a saved design keeps its body until it is rebuilt; then the second bevel comes too, and it is said that the body came out differently.
+- **Decided:** this port, 2026-12-29.
+- **Tests:** engine `a_surface_chamfer_whose_finished_body_is_refused_keeps_the_nearest_side`.

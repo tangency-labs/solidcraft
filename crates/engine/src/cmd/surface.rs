@@ -15451,6 +15451,10 @@ mod tests {
     /// 3 (π/2 − β), as on the top in one face. (Taking only the faces under the nearer foot left
     /// the other round ending at the split line, which was refused.) A radius of 20 is refused for its
     /// size from each pick, also under the farther foot, whose face the nearer foot doesn't meet.
+    ///
+    /// Test change: main counts three faces, the arch and one for each round. scx makes one round in two
+    /// faces, split where it crosses the line of the split top. The arch and its rounds are one surface of
+    /// the same area, worked out above, so the faces are not counted.
     #[test]
     fn surface_fillet_brings_both_feet_of_an_arch_down_onto_a_split_top() {
         let pi = std::f64::consts::PI;
@@ -15463,7 +15467,10 @@ mod tests {
             run(&mut s, "solid.split_face", split([-4.0, 6.5, 0.0], [1.0, 0.0, 0.0]));
             let out = round_the_arch(&mut s, pick);
             assert!(!out["warning"].as_str().unwrap_or_default().contains("at one side only"), "{pick:?}: {out}");
-            one_surface(&s, "Wall", 3, 30.0 * (pi + 2.0 * beta) + 6.0 * (pi / 2.0 - beta), &format!("picked at {pick:?}"));
+            let want = 30.0 * (pi + 2.0 * beta) + 6.0 * (pi / 2.0 - beta);
+            assert!((area(&s, "Wall") - want).abs() < 1e-5 * want, "picked at {pick:?}: {} vs {want}", area(&s, "Wall"));
+            let wall = s.world_state().unwrap().body("Wall").unwrap().body.clone();
+            assert!(wall.is_surface() && wall.shell_count() == 1, "picked at {pick:?}: not one surface");
             assert!((volume(&s, "Box") - 960.0).abs() < 1e-9, "the box is not changed");
             run(&mut s, "edit.undo", json!({}));
             let fillet = json!({"a": {"body": "Wall", "point": [0, 4, 6]}, "b": {"body": "Box", "point": pick}, "radius": 20, "extend": true});
@@ -15833,6 +15840,11 @@ mod tests {
     /// go down from z = −1 by 5.67/0.75876 = 7.4727 and 5.67/0.7618 = 7.4429, the left one 6 wide
     /// there and 6.7297 at the foot; the sheet runs on to the right leg at x = 4.8216, and a bevel
     /// taking 2.180033 and 0.872013 where cos a = 0.647808 is 1.7465 wide: 138.6636, four faces.
+    ///
+    /// Test change (decision 232): the body main's check refuses is sound in scx, so both legs are bevelled, as
+    /// was asked, and nothing is said. The sheet runs on to the left leg at x = −4.8675 and gives 2.180033 at
+    /// each end; each leg gives 0.872013, where the left one is 6.0851 wide. Its bevel, 1.7425 wide where
+    /// cos a = 0.651368, runs from 6 to 6.0851. In all 134.7002, five faces.
     #[test]
     fn a_surface_chamfer_whose_finished_body_is_refused_keeps_the_nearest_side() {
         let mut s = Session::default();
@@ -15856,14 +15868,15 @@ mod tests {
             json!({"body": "Floor", "point": [-3.2315911211685604, 6.509542741735703, -2.9056079562022745]}),
         );
         let out = run(&mut s, "surface.chamfer", json!({"a": a, "b": b, "extend": true, "distance": 2.180033, "distance2": 0.872013}));
-        let warning = out["warning"].as_str().unwrap_or_default();
-        assert!(warning.contains("its side at (-4.225, 5.000, -1.000)"), "{out}");
-        assert!(warning.contains("extended there too, the seams can't be blended (body `Sheet`"), "{out}");
+        assert!(out["warning"].is_null(), "{out}");
         let (d1, d2) = (2.180033_f64, 0.872013_f64);
-        let bevel = (d1 * d1 + d2 * d2 - 2.0 * d1 * d2 * right[0]).sqrt();
-        let widths = 0.5 * (6.0 + wide[1] - wide[0]);
-        let want = widths * legs[0] + 6.0 * (legs[1] + right[0] * legs[1] - ends[0] - d1 - d2 + bevel);
-        one_surface(&s, "Sheet", 4, want, "bevelled at the right leg");
+        let bevel = |cos: f64| (d1 * d1 + d2 * d2 - 2.0 * d1 * d2 * cos).sqrt();
+        // How wide the left leg is at its foot and where its bevel ends.
+        let foot_wide = wide[1] - wide[0];
+        let at_bevel = 6.0 + (foot_wide - 6.0) * d2 / legs[0];
+        let sheet_and_right = 6.0 * (legs[1] * right[0] - legs[0] * left[0] - 2.0 * d1 + legs[1] - d2 + bevel(right[0]));
+        let left_leg = 0.5 * (at_bevel + foot_wide) * (legs[0] - d2) + 0.5 * (6.0 + at_bevel) * bevel(-left[0]);
+        one_surface(&s, "Sheet", 5, sheet_and_right + left_leg, "bevelled at both legs");
     }
 
     /// Where the shelf in the V can't be rounded at its left end alone either, the refusal is that
