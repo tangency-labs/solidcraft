@@ -778,6 +778,7 @@ fn checkpoint(s: &mut Session, p: &Value) -> Result<Value> {
             restored: None,
             form_restored: None,
             document_id: None,
+            recovery_kept: Vec::new(),
             param_warnings: Vec::new(),
         },
     )
@@ -786,7 +787,7 @@ fn checkpoint(s: &mut Session, p: &Value) -> Result<Value> {
 fn restore_checkpoint(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "edit.restore_checkpoint";
     let id = p.get("checkpoint").and_then(Value::as_u64).ok_or_else(|| bad(cmd, "`checkpoint` must be an id from edit.checkpoint"))?;
-    let done = |restored: bool, form_restored: bool, document_id: Option<String>| {
+    let done = |restored: bool, form_restored: bool, document_id: Option<String>, recovery_kept: Vec<String>| {
         reply(
             cmd,
             crate::schema::edit::CheckpointResult {
@@ -795,6 +796,7 @@ fn restore_checkpoint(s: &mut Session, p: &Value) -> Result<Value> {
                 restored: Some(restored),
                 form_restored: form_restored.then_some(true),
                 document_id,
+                recovery_kept,
                 param_warnings: Vec::new(),
             },
         )
@@ -808,8 +810,8 @@ fn restore_checkpoint(s: &mut Session, p: &Value) -> Result<Value> {
         if expected_revision.is_some() {
             return Err(bad(cmd, "`expected_revision` applies to restoring a checkpoint, not `forget`"));
         }
-        s.drop_checkpoint(id);
-        return done(false, false, None);
+        let kept = s.drop_checkpoint(id);
+        return done(false, false, None, kept);
     }
     if let Some(expected) = expected_revision {
         let current = s.design_revision();
@@ -822,7 +824,7 @@ fn restore_checkpoint(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let shown = s.document_id.clone();
     let form_restored = s.restore_checkpoint_keeping(id, keep)?;
-    done(true, form_restored, (s.document_id != shown).then(|| s.document_id.clone()))
+    done(true, form_restored, (s.document_id != shown).then(|| s.document_id.clone()), Vec::new())
 }
 
 fn compute_all(s: &mut Session, _p: &Value) -> Result<Value> {

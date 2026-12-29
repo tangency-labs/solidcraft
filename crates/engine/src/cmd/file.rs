@@ -7826,6 +7826,8 @@ fn recover(s: &mut Session, p: &Value) -> Result<Value> {
     let dir = recovery_dir(p, cmd)?;
     let id = str_(p, "id").ok_or_else(|| bad(cmd, "`id` is required (see doc.recovery_list)"))?;
     let which = super::component_link::LinkedRead::read(p, cmd)?;
+    // As it was before it is read: work written to it since is not what is opened here.
+    let copy = bool_(p, "discard").unwrap_or(false).then(|| crate::recovery::Discard::of(&dir, id));
     let (bytes, entry) = crate::recovery::load_package(&dir, id)?;
     let (mut doc, draft) = solidcraft_io::read_recovery_container(&bytes)?;
     if let Some(stem) = entry.path.as_deref().and_then(|path| default_name_for(&doc.name, path)) {
@@ -7842,8 +7844,8 @@ fn recover(s: &mut Session, p: &Value) -> Result<Value> {
     recovered.read_only = saving.read_only;
     // Where each drawing kept in a file of its own is, so a save writes it there again.
     recovered.drawing_files = crate::recovery::drawing_files(&dir, id, &recovered.doc);
-    if bool_(p, "discard").unwrap_or(false) {
-        crate::recovery::remove(&dir, id)?;
+    if let Some(copy) = copy {
+        s.discard_recovery_copy(copy?)?;
     }
     s.replace_design(recovered);
     let errors = s.model.results.iter().filter(|r| r.error.is_some()).count();
@@ -7860,7 +7862,7 @@ fn recover(s: &mut Session, p: &Value) -> Result<Value> {
     serde_json::to_value(reply).map_err(|e| EngineError::Other(format!("{cmd}: {e}")))
 }
 
-fn recovery_discard(_s: &mut Session, p: &Value) -> Result<Value> {
+fn recovery_discard(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "doc.recovery_discard";
     let dir = recovery_dir(p, cmd)?;
     let ids: Vec<String> = if bool_(p, "all").unwrap_or(false) {
@@ -7868,10 +7870,16 @@ fn recovery_discard(_s: &mut Session, p: &Value) -> Result<Value> {
     } else {
         vec![str_(p, "id").ok_or_else(|| bad(cmd, "`id` or `all` is required"))?.to_string()]
     };
-    for id in &ids {
-        crate::recovery::remove(&dir, id)?;
+    let (mut discarded, mut after_batch) = (Vec::new(), Vec::new());
+    for id in ids {
+        if s.discard_recovery_copy(crate::recovery::Discard::of(&dir, &id)?)? {
+            discarded.push(id);
+        } else {
+            after_batch.push(id);
+        }
     }
-    serde_json::to_value(RecoveryDiscardResult { discarded: ids, param_warnings: Vec::new() }).map_err(|e| EngineError::Other(format!("{cmd}: {e}")))
+    serde_json::to_value(RecoveryDiscardResult { discarded, after_batch, param_warnings: Vec::new() })
+        .map_err(|e| EngineError::Other(format!("{cmd}: {e}")))
 }
 
 #[cfg(test)]

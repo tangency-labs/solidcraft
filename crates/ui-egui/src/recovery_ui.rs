@@ -802,7 +802,19 @@ pub(crate) fn apply(app: &mut SolveApp, entry: Entry, recover: bool) {
         let kind = crate::file_load::Kind::Recover { id: entry.id.clone(), dir: dir_s };
         let _ = crate::file_load::begin_request(app, crate::file_load::Request::new(&entry.name, kind));
     } else {
-        let _ = app.run("doc.recovery_discard", json!({"id": entry.id, "dir": dir_s}));
+        delete(app, &entry.id, dir_s.as_deref());
+    }
+}
+
+/// Delete a recovery copy the person discarded, or whose design is autosaved as ours. At once, not as
+/// `doc.recovery_discard` does while a batch runs in the design shown: this is no step of that batch.
+pub(crate) fn delete(app: &mut SolveApp, id: &str, dir: Option<&str>) {
+    let Some(dir) = dir.map(PathBuf::from).or_else(recovery::default_dir) else { return };
+    // One that is gone already is what was asked for.
+    let _ = recovery::remove(&dir, id);
+    let left = dir.join(format!("{id}.json"));
+    if left.is_file() {
+        app.set_localized_status(format!("a recovery copy could not be deleted: {}", left.display()), true);
     }
 }
 
@@ -1803,6 +1815,27 @@ mod tests {
         h.step(&json!({"widget": "Later"})).unwrap();
         h.frames(2);
         assert!(h.app.recoverable.is_empty(), "Later hides the card for this launch");
+    }
+
+    /// #43621: Discard in the window deletes the copy at once, also while a batch holds its checkpoint
+    /// in the design shown, or left it there because its client ended.
+    #[test]
+    fn discard_in_the_window_does_not_wait_for_a_batch() {
+        let (mut app, dir) = app("discard-held", Duration::from_secs(3600));
+        let mut lost = Session::default();
+        lost.execute("solid.box", &json!({"length": 5, "width": 5, "height": 5})).unwrap();
+        let mut saver = Autosaver::new(&dir, Duration::ZERO).unwrap();
+        assert!(saver.save(&lost).unwrap());
+        drop(saver);
+        let entry = recovery::orphans(&dir).pop().unwrap();
+        app.run("edit.checkpoint", json!({"internal": true, "held": true})).unwrap();
+        apply(&mut app, entry, false);
+        assert!(recovery::orphans(&dir).is_empty());
+        // A copy that is gone already is no error.
+        app.set_status("before", false);
+        delete(&mut app, "1-2-3", dir.to_str());
+        assert_eq!(app.status.as_ref().map(|s| s.0.as_str()), Some("before"));
+        fs::remove_dir_all(dir).unwrap();
     }
 
     /// #9299: Discard all asks first; Cancel keeps every entry, confirming discards them all.
