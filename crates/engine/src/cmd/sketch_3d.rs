@@ -829,6 +829,53 @@ pub(super) fn coincident_3d(s: &mut Session, p: &Value, cmd: &str) -> Result<Opt
     Ok(Some(json!({"constraint": ids.first(), "sketch": info})))
 }
 
+/// `p` with the 3D points under `keys` (a ref, or a list of them) named as the commands name them.
+/// The selection names point `n` of a 3D curve with its sketch, `<sketch id>:<curve>:<n>`; here it
+/// becomes `<curve>@<n>`, or the curve's own id when that is one included point. Only for a point
+/// of the sketch the command works in: any other id stays as given.
+pub(super) fn selected_points<'a>(s: &Session, p: &'a Value, cmd: &str, keys: &[&str]) -> std::borrow::Cow<'a, Value> {
+    use std::borrow::Cow;
+    let parts = |r: &str| {
+        let (sketch, point) = crate::Sel::point_sketch(r)?;
+        let (curve, index) = point.rsplit_once(':')?;
+        Some((sketch, curve.to_string(), index.parse::<usize>().ok()?))
+    };
+    let refs = |v: &Value| match v {
+        Value::Array(list) => list.iter().any(|r| r.as_str().and_then(parts).is_some()),
+        v => v.as_str().and_then(parts).is_some(),
+    };
+    if s.sheet_sketching() || !keys.iter().any(|k| p.get(k).is_some_and(refs)) {
+        return Cow::Borrowed(p);
+    }
+    // A sketch that cannot be found is the command's to report.
+    let Some((id, sk)) = sketch_store::target(s, p, cmd).ok().and_then(|id| Some((id, sketch_store::read(&s.doc, id).ok()?))) else {
+        return Cow::Borrowed(p);
+    };
+    let own = |r: &str| -> Option<String> {
+        let (_, curve, index) = parts(r).filter(|(sketch, ..)| *sketch == id && sk.point_index(r).is_none())?;
+        let wire = sk.wires.iter().find(|w| w.id == curve)?;
+        if wire.link.is_some() {
+            return (wire.pts.len() == 1 && index == 0).then_some(curve);
+        }
+        let named = format!("{curve}@{index}");
+        sk.wire_point(&named).map(|_| named)
+    };
+    let rename = |v: &mut Value| {
+        if let Some(named) = v.as_str().and_then(own) {
+            *v = Value::String(named);
+        }
+    };
+    let mut p = p.clone();
+    for key in keys {
+        match p.get_mut(*key) {
+            Some(Value::Array(list)) => list.iter_mut().for_each(rename),
+            Some(v) => rename(v),
+            None => {}
+        }
+    }
+    Cow::Owned(p)
+}
+
 /// Whether a ref names 3D sketch geometry: a 3D point, a drawn or included 3D curve, or an
 /// included curve's end.
 pub(super) fn is_3d(sk: &solidcraft_sketch::Sketch, r: &str) -> bool {

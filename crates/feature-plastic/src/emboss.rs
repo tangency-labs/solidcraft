@@ -370,6 +370,10 @@ pub fn emboss_project_pieces(body: &Body, face: usize, at: Vec3, plane: &Plane, 
                     missed.push(i);
                     continue;
                 }
+                // Once one is off, the rest are only looked at, to name them all.
+                if !missed.is_empty() {
+                    continue;
+                }
                 let radial = radial0 * theta.det_cos() + tangent0 * theta.det_sin();
                 let tangent = tangent0 * theta.det_cos() - radial0 * theta.det_sin();
                 let at_c = o + a * height + radial * r;
