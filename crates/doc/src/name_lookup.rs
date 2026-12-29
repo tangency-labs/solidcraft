@@ -1131,9 +1131,11 @@ pub(crate) fn recover_complete_round_rim(b: &ModelBody, name: &str, near: Vec3, 
             return None;
         }
     }
-    let hit = locate_edge(b, &whole.join("|"), near).ok().filter(|h| h.verified && h.on_point)?;
-    solidcraft_kernel::edge_distance(&b.body, hit.edge, near).ok().flatten().filter(|d| *d <= pick_reach(b))?;
-    Some(hit)
+    let hit = locate_edge(b, &whole.join("|"), near).ok().filter(|h| h.verified)?;
+    // The only edge between the two faces is the rim, wherever an edit has moved it since the
+    // pick (a boss made taller, #4361). A pick on another edge says otherwise and isn't followed.
+    let (distance, nearest) = solidcraft_kernel::comb_edge_near(&b.body, near).ok().flatten()?;
+    (hit.on_point || nearest == hit.edge || distance > pick_reach(b)).then_some(hit)
 }
 
 /// Pre-format-14 round walls were split into numbered halves, including in the
