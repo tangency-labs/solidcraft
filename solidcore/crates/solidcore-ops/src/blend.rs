@@ -12787,6 +12787,52 @@ pub fn carried_faces_ordered(
     carried_faces_impl(body, Some(order), edge, radius)
 }
 
+/// Of `found`, the faces [`carried_faces_ordered`] gives for a round of `radius` of `edge`, those the
+/// round is the one asked for with, the best first. Where the ball needs the ends of both faces, one
+/// carried on leaves a ledge at its end ([`solidcore::blend::carried_face::ledges_past_both_ends`]). A
+/// ledge no higher than [`EXTRUDE_TOLERANCE`](crate::prism::EXTRUDE_TOLERANCE), as far apart as two
+/// points of a profile are still one, is none; a face with a higher one is left out, and the lower
+/// ledge comes first. All of `found` as they are where the ball does not need both ends, and where a
+/// face's end is not one straight sharp edge.
+///
+/// # Errors
+/// As [`carried_faces_ordered`].
+pub fn carried_without_ledge(
+    body: &Body,
+    order: &crate::Order,
+    edge: usize,
+    radius: f64,
+    found: Vec<CarriedFace>,
+) -> Result<Vec<CarriedFace>> {
+    if !size_ok(radius) {
+        return Err(Error::Argument);
+    }
+    let (copy, mapped) = body.copy_with_order(order)?;
+    let ledges = with_body("ledges_past_both_ends", &copy, |k, b| {
+        let Some(&e) = mapped.edges.get(edge) else {
+            return Ok(Err(Error::Argument));
+        };
+        let ledges = solidcore::blend::carried_face::ledges_past_both_ends(k, b, e, radius)?;
+        let index = |face| mapped.faces.iter().position(|&g| g == face);
+        Ok(Ok(ledges
+            .into_iter()
+            .filter_map(|(face, ledge)| Some((index(face)?, ledge)))
+            .collect::<Vec<_>>()))
+    })??;
+    if ledges.is_empty() {
+        return Ok(found);
+    }
+    let mut kept: Vec<(f64, CarriedFace)> = found
+        .into_iter()
+        .filter_map(|c| {
+            let &(_, ledge) = ledges.iter().find(|(face, _)| *face == c.face)?;
+            (ledge <= crate::prism::EXTRUDE_TOLERANCE).then_some((ledge, c))
+        })
+        .collect();
+    kept.sort_by(|a, b| a.0.total_cmp(&b.0));
+    Ok(kept.into_iter().map(|(_, c)| c).collect())
+}
+
 fn carried_faces_impl(
     body: &Body,
     order: Option<&crate::Order>,
@@ -13376,7 +13422,7 @@ pub fn plane_face_survives(
 
 /// Whether any `(face, edge)` candidate in `rounded` (indexed by `rounded_order`) whose edge
 /// tangent at its middle aligns with `along` meets `other_face` on `body` (indexed by
-/// `body_order`) at an angle past `0.25°`, or past `1e-5` radians on an edge of it (the kernel's
+/// `body_order`) at an angle past `0.25°` (the kernel's
 /// [`solidcore::blend::carried_face::rolled_edge_samples`] and
 /// [`solidcore::blend::carried_face::any_sample_tilted_from_face`]).
 ///

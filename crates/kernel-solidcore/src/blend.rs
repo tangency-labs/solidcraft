@@ -837,8 +837,8 @@ fn carried_on_failure((what, why, cause): FailedStep) -> KernelError {
 /// Whether `rounded` (the blend of `carried`, which extended `c_face` past its outline) built by
 /// rolling off `e`'s other face (`other`) onto a sharp edge of `other`: `other` has no surviving
 /// face in `rounded` and the blend face meets `other`'s far edge (parallel to `along`) at an
-/// angle past 0.25° from `other`'s normal, or past 1e-5 radians on a sharp edge of it (an exact fit is
-/// tangent to `other` there, and a round rolls onto a sharp edge from the first hair past it).
+/// angle past half the kernel's angle tolerance from `other`'s normal (0.25°, whereas an exact fit
+/// is tangent to `other` within that bound and edge-contact rollover is at least 0.5°).
 fn rolled_off_other_face(body: &Body, rec: &Faces, e: usize, c_face: usize, carried: &Body, rounded: &Body, along: [f64; 3]) -> Result<bool> {
     use crate::history::FaceOrigin;
     let Some(other) = rec.faces_of(e).into_iter().map(|f| f as usize).find(|&f| f != c_face) else {
@@ -1044,6 +1044,17 @@ fn carried_on_round(
             Ok(solidcore_ops::OverHoles::No) => {}
             Err(f) => return Err(carried_on_failure(failed_step(f))),
         }
+    }
+    // A ball that needs the ends of both faces: the face to carry on is the one that leaves no ledge,
+    // and with none the round is refused before anything is built (solidcraft#43591).
+    let found = if rolls {
+        solidcore_ops::carried_without_ledge(ops, order, e, reach, found)
+            .map_err(|err| crate::body::ops_failure("measuring the ends of the two faces", err))?
+    } else {
+        found
+    };
+    if found.is_empty() {
+        return Ok(None);
     }
     carried_on_found(body, (&found, &rec, e), (reach, past_turn, beside), blend)
 }
@@ -5772,6 +5783,52 @@ mod tests {
         let (out, _) = fillet_removing(&body, &[foot], r, FilletTurn::Mitre).unwrap();
         let added = crate::measure(&out).unwrap().volume - crate::measure(&body).unwrap().volume;
         assert!((added - 429.1042).abs() < 1e-3, "a bend of 0.05 degrees: added {added}");
+    }
+
+    /// Beside #43591: walls and floors both short of the round by so little that the round with the less
+    /// short of the two carried on is the one that rests on both ends. The first four were refused there;
+    /// the next five came out up to 0.59 mm³ too large, with the shorter one carried on. The next was too
+    /// large by 0.0014 mm³ before, for the block on its end. The last three are short by enough for a ledge
+    /// whichever is carried on, and are refused.
+    #[test]
+    fn a_round_a_hair_too_large_for_both_faces_carries_on_the_less_short_one() {
+        // radius, wall, floor, length, whether a block stands on the far end
+        let built = [
+            (2.0, 1.999_972_7, 1.998_298_2, 10.396, false),
+            (2.0, 1.999_606_2, 1.999_954_5, 3.321, false),
+            (2.0, 1.999_972_8, 1.999_363_3, 6.677, false),
+            (2.4469, 2.442_680_8, 2.446_869_9, 10.726, true),
+            (25.0, 24.999_813_3, 24.909_003_5, 143.616, false),
+            (25.0, 24.999_805, 24.946_823_4, 132.196, false),
+            (25.0, 24.999_799_5, 24.942_017_8, 64.205, false),
+            (5.0, 4.999_933, 4.981_27, 19.546, true),
+            (2.0, 1.999_982_4, 1.993_912_8, 6.143, false),
+            (3.9462, 3.930_711_6, 3.945_889_1, 11.309, true),
+        ];
+        let refused = [(10.0, 9.99, 9.9, 20.0, false), (10.0, 9.9, 9.99, 20.0, false), (25.0, 24.95, 24.95, 60.0, false)];
+        for (fits, (r, high, wide, long, block)) in built.map(|p| (true, p)).into_iter().chain(refused.map(|p| (false, p))) {
+            let b = 1.5 * r;
+            let outline = [(0.0, 0.0), (b + wide, 0.0), (b + wide, b), (b, b), (b, b + high), (0.0, b + high)];
+            let outline: Vec<Vec2> = outline.iter().map(|p| Vec2::new(p.0, p.1)).collect();
+            let mut body =
+                crate::build::extrude(&Plane::XY, &[Region2 { outer: Loop2::polygon(&outline), holes: vec![] }], 0.0, long).unwrap().pop().unwrap();
+            if block {
+                let top = crate::box_solid(Vec3::new(0.0, 0.0, long), Vec3::new(b, b, long + r)).unwrap();
+                body = crate::boolean(&body, &top, crate::BoolOp::Union).unwrap().unwrap();
+            }
+            let case = format!("radius {r}, wall {high}, floor {wide}, length {long}");
+            match fillet_removing(&body, &[Vec3::new(b, b, 0.5 * long)], r, FilletTurn::Mitre) {
+                Ok((out, _)) => {
+                    assert!(fits, "{case}: built");
+                    // the triangle of the corner and the two ends, less the ball's segment over it
+                    let half = ((high * high + wide * wide).sqrt() / (2.0 * r)).det_asin();
+                    let full = long * (0.5 * high * wide - r * r * (half - half.det_sin() * half.det_cos()));
+                    let added = crate::measure(&out).unwrap().volume - crate::measure(&body).unwrap().volume;
+                    assert!((added - full).abs() < 1e-5, "{case}: added {added} of {full}");
+                }
+                Err(e) => assert!(!fits && matches!(e, KernelError::TooLarge(_)), "{case}: {e:?}"),
+            }
+        }
     }
 
     /// The section of [`walled_plate`]'s round of radius `r` whose ball touches the wall and the

@@ -197,6 +197,7 @@ pub use blend::candidate_under;
 pub use blend::carried_faces;
 pub use blend::carried_faces_ordered;
 pub use blend::carried_loop_ordered;
+pub use blend::carried_without_ledge;
 pub use blend::carry_on;
 pub use blend::carry_on_loop;
 pub use blend::chamfer_first_faces_ordered;
