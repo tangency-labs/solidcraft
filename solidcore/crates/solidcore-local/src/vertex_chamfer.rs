@@ -139,11 +139,12 @@ fn grid(v: f64) -> i64 {
     (v / AXIS_TIE).round() as i64
 }
 
-/// The edges of a corner in the order its distances go to them: most along X, then of the others
-/// most along Y, then the last. Edges as much along an axis as each other, to [`AXIS_TIE`], go by
+/// The edges of a corner at `at`, each with its far end, in the order its distances go to them: most
+/// along X, then of the others most along Y, then the last. `None` where an edge has no length. Edges as much along an axis as each other, to [`AXIS_TIE`], go by
 /// their other components (X, then Y, then Z; the absolute values, then the signed ones), then by
 /// where their far ends are: never by the order the corner lists them in.
-fn ordered(at: Vec3, edges: [(usize, Vec3); 3]) -> Option<[(usize, Vec3); 3]> {
+#[must_use]
+pub fn ordered(at: Vec3, edges: [(usize, Vec3); 3]) -> Option<[(usize, Vec3); 3]> {
     type EdgeKey = ([i64; 3], [i64; 3], [f64; 3]);
     let dir = |p: Vec3| (p - at).normalized();
     let [(e0, f0), (e1, f1), (e2, f2)] = edges;

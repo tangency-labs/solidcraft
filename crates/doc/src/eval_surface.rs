@@ -479,7 +479,10 @@ pub(super) fn eval(
             // mitre, which carries that edge on through them: the edge is not rounded.
             // A chord or curvature-continuous round is Fillet's own of that type.
             let section = *section;
-            let round = |body: &kernel::Body, seams: &[Vec<Vec3>], _whole: bool| -> Result<kernel::Body> {
+            let round = |body: &kernel::Body, seams: &[Vec<Vec3>], whole: bool| -> Result<kernel::Body> {
+                if whole {
+                    sides.blends(body, seams, kernel::FirstFace::default());
+                }
                 let edges = seams.concat();
                 Ok(match section {
                     crate::SurfaceFilletType::Constant => kernel::fillet_removing(body, &edges, r, kernel::FilletTurn::Mitre)?.0,
@@ -509,6 +512,9 @@ pub(super) fn eval(
             // `up` is in the frame the two are cut in, as the sewn body is.
             let first = kernel::FirstFace { along: up.map(|[x, y, z]| Vec3::new(x, y, z)), flip: *flip, sewn_from };
             let bevel = |body: &kernel::Body, seams: &[Vec<Vec3>], whole: bool| {
+                if whole {
+                    sides.blends(body, seams, first);
+                }
                 if by_up && whole {
                     one_reference_along_each_seam(body, seams, first)?;
                 }
@@ -2678,6 +2684,8 @@ pub(super) struct SeamSides {
     /// What is said of the ends that a trim of several surfaces kept and could not extend
     /// ([`meet_with_kept_ends`]).
     kept_short: std::cell::RefCell<Vec<String>>,
+    /// Where the first blend of the feature's seams stood, in the frame it was made in.
+    seam: std::cell::Cell<Option<super::BlendedSeam>>,
 }
 
 /// An extended side of a surface that ends on nothing of the other ([`extension_gap`]).
@@ -2712,7 +2720,15 @@ impl SeamSides {
             let_go: std::cell::Cell::default(),
             gap: std::cell::RefCell::default(),
             kept_short: std::cell::RefCell::default(),
+            seam: std::cell::Cell::default(),
         }
+    }
+
+    /// Keeps where a blend of `seams` (each its edges' middles) of `sewn` stands: at the middle
+    /// edge of the first, with the side a chamfer of `first` takes its first distance along.
+    fn blends(&self, sewn: &kernel::Body, seams: &[Vec<Vec3>], first: kernel::FirstFace) {
+        let at = seams.first().and_then(|seam| seam.get(seam.len() / 2)).copied();
+        self.seam.set(at.and_then(|at| kernel::seam_sides(sewn, at, first).map(|into| super::BlendedSeam { at, into })));
     }
 
     /// Forgets the sides a step of a trim of several surfaces left short that are not in what it
@@ -2833,12 +2849,22 @@ fn round_seam_where_shown(
     } else {
         round_seam(doc, st, f, [a, &taken(b)?], trim, extend, round, sides)?;
     }
-    if trim != FilletTrim::None {
+    let seam = sides.seam.take();
+    if trim != FilletTrim::None && seam.is_none() {
         return Ok(());
     }
     let frame = doc.component_transform(f.component);
-    let inverse = crate::mat_inverse(&frame).ok_or_else(|| DocError::Invalid(format!("component {}'s frame cannot be inverted", f.component)))?;
-    let placed = crate::eval::body_frame_in(doc, f.component, &frame, &inverse, &[], first);
+    let inverse = crate::mat_inverse(&frame).ok_or_else(|| DocError::Invalid(format!("component {}'s frame cannot be inverted", f.component)));
+    if trim != FilletTrim::None && inverse.is_err() {
+        return Ok(());
+    }
+    let placed = crate::eval::body_frame_in(doc, f.component, &frame, &inverse?, &[], first);
+    if let Some(seam) = seam {
+        st.blended_seams.insert(f.id, seam.placed(&placed));
+    }
+    if trim != FilletTrim::None {
+        return Ok(());
+    }
     if !crate::is_identity(&placed) {
         for slot in st.bodies.iter_mut().skip(made) {
             let round = slot.traced();

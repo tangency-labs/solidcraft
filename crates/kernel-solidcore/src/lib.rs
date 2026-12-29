@@ -335,7 +335,6 @@ pub use blend::named_fit;
 pub use blend::names_largest_fit;
 pub use blend::paired_riser_rounds;
 pub use blend::scale_fit_note;
-pub use blend::sewn_seam_changing_chamfer_side;
 pub use blend::smooth_picks;
 pub use blend::tangent_chain;
 pub use blend::tangent_chain_beyond_points;
@@ -345,6 +344,7 @@ pub use blend::tangent_chains;
 pub use blend::with_fit_note;
 pub use blend::without_fit_note;
 pub use blend::{ChamferCorner, FilletOverflow, chamfer_corner_scope, chamfers_as_before_scope, fillet_overflow_scope};
+pub use blend::{seam_sides, sewn_seam_changing_chamfer_side};
 pub use blend_corner::fillet_radii;
 pub use blend_variable::RadiusSpline;
 pub use blend_variable::Taper;
@@ -1038,7 +1038,7 @@ pub use validity::blend_attempts_jsonl;
 pub use validity::largest_gap;
 pub use validity::smlib_dump_dir;
 pub use validity::validity;
-pub use vertex_chamfer::chamfer_vertices;
+pub use vertex_chamfer::{chamfer_vertices, vertex_edges};
 
 pub(crate) use solidcraft_kernel_api::error::{BREP_COORDINATE_CEILING, wrapper_words};
 /// The application's error, kernel-api's ([`solidcraft_kernel_api::error`]): solidcore's causes

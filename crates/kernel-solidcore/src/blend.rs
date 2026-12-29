@@ -2800,6 +2800,25 @@ pub fn sewn_seam_changing_chamfer_side(sewn: &Body, seams: &[Vec<Vec3>], first: 
     Ok(None)
 }
 
+/// The directions from the middle of a seam's edge of `sewn` (`at`, as [`sewn_seams`](crate::sewn_seams)
+/// and [`edge_middle`](crate::edge_middle) give it) into its two faces, square to the edge: first
+/// into the face a two-sided chamfer takes its first distance along with `first`, as
+/// [`chamfer_sides`] builds it. `None` where the edge or its faces cannot be told.
+pub fn seam_sides(sewn: &Body, at: Vec3, first: impl Into<FirstFace>) -> Option<[Vec3; 2]> {
+    let first = first.into();
+    let (picked, _) = crate::blend_smlib::picked_edges(sewn, &[at]).ok()?;
+    let form = sewn.ops_body()?;
+    let (ops, order) = &*form;
+    let mut chosen = first_faces(sewn, ops, order, &picked, FirstFace { flip: false, ..first })?;
+    if first.flip {
+        chosen = flipped_first_faces(sewn, ops, order, &picked, &chosen, first)?;
+    }
+    let ([edge], [(face, _)]) = (picked.as_slice(), chosen.as_slice()) else { return None };
+    let [(f0, _), (f1, _)] = solidcore_ops::edge_faces_along_ordered(ops, order, *edge, [0.0, 0.0, 1.0]).ok()?;
+    let into = |face: usize| sewn.edge_inward(*edge, face).ok().map(Vec3::from);
+    Some([into(*face)?, into(if *face == f0 { f1 } else { f0 })?])
+}
+
 /// A thread's end chamfered ([`solidcraft_kernel_api::EndChamfer`]): the cut by its cone, the
 /// construction of an equal chamfer of a rim a modelled thread's groove crosses.
 pub fn chamfer_end(body: &Body, end: &solidcraft_kernel_api::EndChamfer) -> Result<Body> {

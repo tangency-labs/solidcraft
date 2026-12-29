@@ -463,6 +463,7 @@ impl MovePreview {
             evaluated: None,
             report: None,
             tapered: Vec::new(),
+            blended_seam: None,
             grown: None,
             flange_corners: Vec::new(),
             flange_faces: Vec::new(),
