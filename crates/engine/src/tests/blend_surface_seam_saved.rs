@@ -160,6 +160,59 @@ fn a_one_face_blend_round_corners_saved_by_0_75_0_opens_as_saved_and_its_picks_h
     areas(&mut opened, "rebuilt", [2.0 * (side + front), side]);
 }
 
+/// APP-136: what 0.75.0 saved of a pick on the one face of a blend between two outlines (`F3:face:0`, and
+/// for an edge the other face's name or a number with it) means the side at the saved point, on the blend
+/// alone and stitched to its blocks. At a corner two sides meet, and off the blend there is none: then the
+/// name finds nothing, never another side.
+#[test]
+fn a_pick_on_a_one_face_blend_finds_the_side_at_its_place_or_nothing() {
+    use solidcraft_doc::naming::{locate_edge, locate_face, locate_face_on_body};
+    use solidcraft_values::Vec3;
+    for stitch in [false, true] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [-8, -6.4, 0], "length": 16, "width": 12.8, "height": 10, "body_name": "Low"}));
+        run(&mut s, "solid.box", json!({"corner": [-4, -3.2, 40], "length": 8, "width": 6.4, "height": 10, "operation": "new", "body_name": "High"}));
+        let rim = |x: f64, y: f64, z: f64| json!([[0, -y, z], [x, 0, z], [0, y, z], [-x, 0, z]]);
+        let ends = [json!({"body": "Low", "edges": rim(8.0, 6.4, 10.0)}), json!({"body": "High", "edges": rim(4.0, 3.2, 40.0)})];
+        run(&mut s, "surface.blend", json!({"from": ends[0], "to": ends[1], "continuity": ["g0", "g0"], "stitch": stitch}));
+        let state = s.model.state();
+        let joint = state.bodies.last().unwrap();
+        // Half way up the frustum is 6 by 4.8, at z = 25.
+        let mut found = std::collections::BTreeSet::new();
+        for (x, y) in [(6.0, 0.0), (-6.0, 0.0), (0.0, 4.8), (0.0, -4.8)] {
+            let at = Vec3::new(x, y, 25.0);
+            for name in ["F3:face:0", "F3:face:7", "F3:strip:1of6"] {
+                let on = locate_face(&state, name, at).unwrap_or_else(|| panic!("stitch {stitch}: {name} at {at:?}"));
+                assert!(on.on_point && on.point.dist(at) < 1e-6, "stitch {stitch}: {:?} for {at:?}", on.point);
+                assert!(joint.body.point_lies_on_face(on.face, at, 1e-6).unwrap().is_some(), "stitch {stitch}: {at:?}");
+                assert_eq!(locate_face_on_body(&state, Some(&joint.name), name, at).map(|hit| hit.face), Some(on.face));
+                found.insert(on.face);
+            }
+        }
+        assert_eq!(found.len(), 4, "stitch {stitch}: a side for each place");
+        for at in [Vec3::new(6.0, 4.8, 25.0), Vec3::new(20.0, 0.0, 25.0)] {
+            assert!(locate_face(&state, "F3:face:0", at).is_none(), "stitch {stitch}: {at:?} says no side");
+        }
+        // The lower rim: a free edge of the blend alone, and the edge to Low's wall once stitched.
+        let mut edges = std::collections::BTreeSet::new();
+        for (wall, x, y) in [("+x", 8.0, 0.0), ("-x", -8.0, 0.0), ("+y", 0.0, 6.4), ("-y", 0.0, -6.4)] {
+            let at = Vec3::new(x, y, 10.0);
+            let name = if stitch { format!("F1:{wall}|F3:face:0") } else { "F3:face:0~1".to_string() };
+            let on = locate_edge(joint, &name, at).unwrap_or_else(|e| panic!("stitch {stitch}: {name} at {at:?}: {e}"));
+            assert!(on.on_point && on.point.dist(at) < 1e-6, "stitch {stitch}: {:?} for {at:?}", on.point);
+            edges.insert(on.edge);
+        }
+        assert_eq!(edges.len(), 4, "stitch {stitch}: an edge for each place");
+        let name = if stitch { "F1:+x|F3:face:0" } else { "F3:face:0~1" };
+        for at in [Vec3::new(8.0, 6.4, 10.0), Vec3::new(20.0, 0.0, 10.0)] {
+            assert!(locate_edge(joint, name, at).is_err(), "stitch {stitch}: {at:?} says no edge");
+        }
+        if stitch {
+            assert!(locate_edge(joint, name, Vec3::new(0.0, 6.4, 10.0)).is_err(), "the edge to another wall is not the one named");
+        }
+    }
+}
+
 /// #38505: `coaxial-rims-blend-refused-0.69.0.sc`, saved by SolidCraft 0.69.0 (`solidcraft-cli run
 /// --allow-errors --save`), holds two upright cylinders on the z axis, Low of radius 4 from z = 0 and
 /// High of radius 18 and height 10 from z = 15, and a stitched G0 Blend Surface (Joint) from Low's top

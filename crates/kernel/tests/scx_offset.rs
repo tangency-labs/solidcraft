@@ -115,13 +115,17 @@ fn transform_face_moves_and_turns() {
 }
 
 /// The top turned 65 degrees about its middle line reaches 20 tan 65 = 42.9 below it, past the bottom 25 down: the turn
-/// alone is no body. Moved up 30 as well it clears the bottom by 12.1. The two are one motion. The block's height stays
-/// linear across it, so the volume is the base by the height over the middle, 55.
+/// alone meets the bottom 25 / tan 65 before the middle and leaves a wedge from there to the back, without the front
+/// face. Its section is a triangle, 20 + 25 / tan 65 long and 25 + 20 tan 65 high at the back. Moved up 30 as well the
+/// top clears the bottom by 12.1. The two are one motion. The block's height stays linear across it, so the volume is
+/// the base by the height over the middle, 55.
 #[test]
 fn transform_face_turns_and_shifts_in_one_motion() {
     let middle = v(30.0, 20.0, 25.0);
     let turned = |up: f64| solidcraft_kernel::transform_face(&block(), middle, v(0.0, 0.0, up), middle, v(1.0, 0.0, 0.0), 65f64.to_radians());
-    assert!(turned(0.0).is_err(), "the turn alone runs through the bottom");
+    let slope = 65f64.to_radians().det_tan();
+    let wedge = agree("turn the top 65 degrees", || turned(0.0), Some(60.0 * (20.0 + 25.0 / slope) * (25.0 + 20.0 * slope) / 2.0));
+    assert_eq!(wedge.face_count(), 5, "the front face is gone");
     agree("turn the top 65 degrees and lift it 30", || turned(30.0), Some(60.0 * 40.0 * 55.0));
 }
 

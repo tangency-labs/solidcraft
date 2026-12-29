@@ -301,6 +301,10 @@ fn locate_edge_for(b: &ModelBody, name: &str, near: Vec3, line_only: bool) -> Re
     };
     let numbered = wanted.len() != name.len();
     let Some((_, cands)) = best else {
+        // An edge of a blend that was one face and is several now, or the other way round.
+        if let Some(i) = blend_strip_edge(b, &lookup, &faces, wanted, near) {
+            return Ok(at_pick(i));
+        }
         // An edge of the halves of a wall that is one closed wall now.
         if let Some(i) = edge_of_halves(b, &lookup, &faces, wanted, near).map_err(|e| e.to_string())? {
             return Ok(at_pick(i));
@@ -514,6 +518,72 @@ pub(crate) fn numbered_sheet(b: &ModelBody, names: &Names, name: &str, p: Vec3) 
 /// lookups tried after [`locate_face`] found nothing do not take the number either.
 fn sheet_unsure(b: &ModelBody, names: &Names, name: &str, p: Vec3) -> bool {
     matches!(numbered_sheet(b, names, name, p), Some(NumberedSheet::Unsure))
+}
+
+/// The Blend Surface face `name` may be of, and the copy it is on, without what tells its pieces apart: a
+/// face named by its number (`F3:face:0`) or a side of several (`F3:strip:2of4`, which the last says).
+fn blend_part(name: &str) -> Option<(u64, &str, bool)> {
+    let (core, copy) = crate::history_names::instance_suffix(strip_piece(name));
+    let strip = core.contains(naming::BLEND_STRIP);
+    let maker = if strip || crate::history_names::named_by_index(core) { crate::persistent_name::made_by(core) } else { None };
+    maker.map(|maker| (maker, copy, strip))
+}
+
+/// Whether face `own` of a body is one that the blend face saved as `name` may be now: of the same Blend
+/// Surface and copy, which has several faces now or had when `name` was saved.
+fn of_same_blend(own: &str, name: &str) -> bool {
+    blend_part(own)
+        .zip(blend_part(name))
+        .is_some_and(|((maker, copy, strip), (was, on, was_strip))| (maker, copy) == (was, on) && (strip || was_strip))
+}
+
+/// The face a blend face saved as `name` is now, where the blend has another number of faces than it had:
+/// the one the saved point `p` lies on, and the point on it. Builds before made one face of a blend round
+/// corners (decision 227). `None` where the point lies on several of them, as at a corner, or on none:
+/// then nothing says which was meant.
+pub(crate) fn blend_strip_at(b: &ModelBody, names: &Names, name: &str, p: Vec3) -> Option<(usize, Vec3)> {
+    if !p.is_finite() || b.body.is_mesh() {
+        return None;
+    }
+    let sides: Vec<usize> = names.faces.iter().enumerate().filter(|(_, own)| of_same_blend(own, name)).map(|(face, _)| face).collect();
+    if sides.is_empty() {
+        return None;
+    }
+    // A point just off the edge two sides share lies on one of them alone: exactly first.
+    for tolerance in [saved_point_tolerance(b), loose_point_tolerance(b)] {
+        let mut on = Vec::new();
+        for &face in &sides {
+            // A distance that can't be measured leaves it open.
+            on.extend(b.body.point_lies_on_face(face, p, tolerance).ok()?.map(|at| (face, at)));
+        }
+        match on.as_slice() {
+            [] => {}
+            [one] => return Some(*one),
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// The edge of such a blend ([`blend_strip_at`]) that the edge name `wanted` (without its number) meant:
+/// the one the saved point lies on, clear of its ends, between as many faces, each the one the name has or
+/// a face of the same blend.
+fn blend_strip_edge(b: &ModelBody, lookup: &LookupEdges<'_>, faces: &Names, wanted: &str, near: Vec3) -> Option<usize> {
+    let parts = split_top_level_bars(wanted);
+    if !near.is_finite() || !parts.iter().any(|part| faces.faces.iter().any(|own| of_same_blend(own, part))) {
+        return None;
+    }
+    let edge = exact_edge_through(b, near)?;
+    let is = |f: &u32, part: &str| {
+        let f = *f as usize;
+        crate::history_names::matches(faces, f, part).is_some_and(exactly) || faces.faces.get(f).is_some_and(|own| of_same_blend(own, part))
+    };
+    let same = match (lookup.faces().get(edge)?.as_slice(), parts.as_slice()) {
+        ([f], [x]) => is(f, x),
+        ([f, g], [x, y]) => (is(f, x) && is(g, y)) || (is(f, y) && is(g, x)),
+        _ => false,
+    };
+    same.then_some(edge)
 }
 
 /// The one feature that made every face of `names`, each named by its number alone.
@@ -5123,13 +5193,28 @@ fn locate_in<'a>(bodies: impl Iterator<Item = (usize, &'a ModelBody)> + Clone, n
         Some(NumberedSheet::OffTheBody) | None => found((body, b, face)).ok_or(Miss::Gone),
     };
     let Some((level, faces)) = best else {
-        return resuffixed_face(&stem, name, pick, found).map_or_else(|| recover_numbered_sphere_face(bodies.clone(), name, pick), Ok).or_else(
-            |miss| {
+        // A blend that was one face and is several now, or the other way round.
+        let of_blend = |miss: Miss| {
+            let mut on: Vec<FaceHit> = Vec::new();
+            for (p, (body, b)) in pick.into_iter().flat_map(|p| bodies.clone().map(move |at| (p, at))) {
+                if let Some((face, point)) = blend_strip_at(b, &naming::names(b), name, p) {
+                    on.push(FaceHit { body, face, point, verified: false, on_point: true });
+                }
+            }
+            match on.len() {
+                0 => Err(miss),
+                1 => on.pop().ok_or(miss),
+                _ => Err(Miss::Several),
+            }
+        };
+        return resuffixed_face(&stem, name, pick, found)
+            .map_or_else(|| recover_numbered_sphere_face(bodies.clone(), name, pick), Ok)
+            .or_else(|miss| {
                 pick.zip(wanted.as_ref())
-                    .and_then(|(p, wanted)| reconverted_face(bodies, wanted, p, None, &[saved_point_tolerance, loose_point_tolerance]))
+                    .and_then(|(p, wanted)| reconverted_face(bodies.clone(), wanted, p, None, &[saved_point_tolerance, loose_point_tolerance]))
                     .ok_or(miss)
-            },
-        );
+            })
+            .or_else(of_blend);
     };
     if let [one] = faces.as_slice() {
         // A round of several faces, saved as one: the one the saved point is nearest to, not the
