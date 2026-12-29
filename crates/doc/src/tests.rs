@@ -6,6 +6,85 @@ use solidcraft_sketch::{ConstraintKind, Sketch};
 
 use crate::ids::ObjectId;
 use crate::*;
+
+/// Face points and stored picks belong to the B-rep, including faces the display planner
+/// leaves out. A holed cap must never acquire its centroid in the hole as its pick point.
+#[test]
+fn face_points_and_saved_picks_do_not_need_display_triangles() {
+    let cylinder = solidcraft_kernel::cylinder(Vec3::ZERO, Vec3::Z, 4.0, 9.0).unwrap();
+    let block = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(18.0, 18.0, 5.0)).unwrap();
+    let drill = solidcraft_kernel::cylinder(Vec3::new(9.0, 9.0, -1.0), Vec3::Z, 2.0, 7.0).unwrap();
+    let plate = solidcraft_kernel::boolean(&block, &drill, solidcraft_kernel::BoolOp::Cut).unwrap().unwrap();
+    for body in [cylinder, plate] {
+        let original = ModelBody::new("Part".into(), body, 1);
+        let without_triangles = original.clone().with_reference_mesh_for_test(Default::default());
+        let before = crate::naming::face_spots(&original);
+        let after = crate::naming::face_spots(&without_triangles);
+        assert_eq!(before.len(), original.body.face_count());
+        assert_eq!(after.len(), original.body.face_count());
+        for (face, (before, after)) in before.iter().zip(&after).enumerate() {
+            let before = before.as_ref().expect("the established triangle point");
+            let after = after.as_ref().expect("an interior point without display triangles");
+            // Keep existing saved picks where triangles exist. The fallback need not choose
+            // that same point: it must lie inside and pick the same exact trimmed face.
+            assert_eq!(crate::naming::face_spot(&original, face).unwrap().point, before.point);
+            assert_eq!(after.point, original.body.point_inside_face(face).unwrap());
+            assert_eq!(crate::naming::face_spot(&without_triangles, face).unwrap().point, after.point);
+            assert!(original.body.point_lies_on_face(face, after.point, 1e-8).unwrap().is_some());
+            assert_eq!(crate::appearance::face_index_at(&without_triangles, after.point), Some(face));
+            assert_eq!(crate::appearance::face_index_at(&without_triangles, before.point), Some(face));
+        }
+        // Losing just one face's triangles must neither move the other faces' saved points
+        // nor truncate the canonical face list when its last face has no triangles.
+        for missing in [0, original.body.face_count() - 1] {
+            let mut mesh = (*original.mesh()).clone();
+            let kept = mesh.triangles.into_iter().zip(mesh.tri_face).filter(|(_, face)| *face as usize != missing);
+            (mesh.triangles, mesh.tri_face) = kept.unzip();
+            let partial = original.clone().with_reference_mesh_for_test(mesh);
+            let spots = crate::naming::face_spots(&partial);
+            assert_eq!(spots.len(), before.len());
+            for (face, spot) in spots.iter().enumerate() {
+                let expected = if face == missing { after[face].unwrap().point } else { before[face].unwrap().point };
+                assert_eq!(spot.unwrap().point, expected);
+                assert_eq!(crate::naming::face_spot(&partial, face).unwrap().point, expected);
+            }
+        }
+        // Removing the triangles changes neither the representation nor any geometric quantity.
+        assert_eq!(measure(&without_triangles.body).unwrap().volume, measure(&original.body).unwrap().volume);
+    }
+
+    // These are ordinary legacy picks, rather than points made by the new interior query.
+    let body = solidcraft_kernel::cylinder(Vec3::ZERO, Vec3::Z, 4.0, 9.0).unwrap();
+    let original = ModelBody::new("Part".into(), body, 1);
+    let missing = original.clone().with_reference_mesh_for_test(Default::default());
+    for pick in [Vec3::new(4.0, 0.0, 3.0), Vec3::new(1.0, 0.0, 0.0), Vec3::new(1.0, 0.0, 9.0)] {
+        let face = original.body.face_at_point(pick).unwrap().unwrap();
+        assert_eq!(crate::appearance::face_index_at(&missing, pick), Some(face));
+    }
+}
+
+/// A click's point lies on a display triangle. On a 0.2 mm wall of radius 200 mm the triangles of
+/// the outside lie nearer the exact inside than the outside, and still name the side clicked.
+#[test]
+fn a_click_on_a_thin_curved_wall_names_the_clicked_side() {
+    let outside = solidcraft_kernel::sphere(Vec3::ZERO, 200.0).unwrap();
+    let inside = solidcraft_kernel::sphere(Vec3::ZERO, 199.8).unwrap();
+    let shell = solidcraft_kernel::boolean(&outside, &inside, solidcraft_kernel::BoolOp::Cut).unwrap().unwrap();
+    let shell = ModelBody::new("Shell".into(), shell, 1);
+    let mesh = shell.mesh();
+    let mut nearer_the_other_side = 0;
+    for (triangle, face) in mesh.triangles.iter().zip(&mesh.tri_face) {
+        let [a, b, c] = mesh.tri(triangle).unwrap();
+        let middle = (a + b + c) / 3.0;
+        assert_eq!(crate::appearance::face_index_at(&shell, middle), Some(*face as usize), "at {middle}");
+        nearer_the_other_side += usize::from(shell.body.nearest_face(middle).unwrap().1 != *face as usize);
+    }
+    assert!(nearer_the_other_side > 0, "no triangle is nearer the other side: the wall is too thick for this test");
+    for (face, spot) in crate::naming::face_spots(&shell).iter().enumerate() {
+        assert_eq!(crate::appearance::face_index_at(&shell, spot.unwrap().point), Some(face));
+    }
+}
+
 #[cfg(test)]
 mod weld_tests {
     use super::*;
@@ -1103,7 +1182,7 @@ fn a_saved_pick_split_at_a_touch_keeps_the_disc_and_plate() {
 
     // Earlier designs (#9964, #9596) recorded the walk before removing zero-area lobes.
     let whole = ["c1", "c1", "c1", "c1", "l1", "c1", "l1", "l2", "l3", "l4", "c1", "l1", "c1"];
-    let pick = ProfileSel::Curves { loops: vec![whole.map(String::from).to_vec()], sides: Vec::new(), holes: Vec::new() };
+    let pick = ProfileSel::Curves { loops: vec![whole.map(String::from).to_vec()], sides: Vec::new(), holes: Vec::new(), beside: Vec::new() };
     let ss = &state.sketches[0];
     let (pieces, notes) = profile_selection_indices_lenient(ss, &pick).unwrap();
     assert!(notes.is_empty());
