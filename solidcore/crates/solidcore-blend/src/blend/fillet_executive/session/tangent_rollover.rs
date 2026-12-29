@@ -2272,7 +2272,8 @@ fn sides_wholly_off(
 ///
 /// Probing stops at half of `trace_reach_along` (`max_along + 0.5 * radius`) so it covers
 /// the side edges' actual backward excursion without overshooting into unrelated parts of a
-/// face far beyond them.
+/// face far beyond them. The probe does not read a face past its own end: an extension of a
+/// face that ends at the blended edge is not that face, so it cannot show the rail staying on it.
 ///
 /// # Errors
 /// Those of the trace-reach setup, section solves, and point classifications.
@@ -2319,7 +2320,11 @@ fn clear_rails_entering_face_past_ends(
         return Ok(());
     };
     let line = Curve::from(crate::curve::line::Line::infinite(p0, dir, 3, false));
-    let past = read_past(solver, inputs, onto)?;
+    // The probe lies past the blended edge's end, so it must not read past a face's own end:
+    // on a boss's foot beside a slot in a taller block, the boss ends at the edge's end while
+    // the side goes on above the slot. Read on the boss's extension, the rail would look as if
+    // it came back onto the side above the slot and the round would not rest on the slot's edge.
+    let past = [false; 2];
     let probe_reach = 0.5 * reach_along;
     for (backward, seed) in [(true, first_section), (false, last_section)] {
         if !has_onto_off(wholly_off) {

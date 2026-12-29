@@ -7312,6 +7312,61 @@ fn a_boss_foot_round_wider_than_the_strip_to_a_slot_rests_on_its_rim_on_either_s
     }
 }
 
+/// tangency-labs/solidcraft#44060: a round boss on a block's side, 1 mm from a slot, with a
+/// 2 mm round at its foot wider than that strip. The block goes on above both the boss and the
+/// slot. The ball should rest on the slot's rim, as it does when the block is only as high as the
+/// boss, so the round adds 3.3222 mm³. The probe past the blended edge's end used to read the
+/// boss's surface past its top, find the side face above the slot and stop the round from resting
+/// on the rim; the application then carried the side face on and added 4.1950 mm³.
+#[test]
+fn a_boss_foot_round_beside_a_slot_in_a_taller_block_rests_on_the_slot_s_rim() {
+    fixes();
+    let (block_height, boss_height, up, rb, strip, r) =
+        (20.0_f64, 10.0_f64, 0.1_f64, 3.0_f64, 1.0_f64, 2.0_f64);
+    let foot = (rb * rb - up * up).sqrt();
+    let rim = foot + strip;
+    // By hand, as in the test above: the boss centre, foot, rim and ball centre bound the added
+    // section, less a sector of the boss and one of the ball.
+    let apart = det::hypot(rim, up);
+    let along = (det::powi(rb + r, 2) - r * r + apart * apart) / (2.0 * apart);
+    let across = (det::powi(rb + r, 2) - along * along).sqrt();
+    let ball = [
+        (along * rim + across * up) / apart,
+        up + (across * rim - along * up) / apart,
+    ];
+    let corners = [[0.0, up], [foot, 0.0], [rim, 0.0], ball];
+    let twice: f64 = (0..4)
+        .map(|i| {
+            let (p, q) = (corners[i], corners[(i + 1) % 4]);
+            p[0] * q[1] - q[0] * p[1]
+        })
+        .sum();
+    let turn = |at: [f64; 2], a: [f64; 2], b: [f64; 2]| {
+        let ([ax, ay], [bx, by]) = ([a[0] - at[0], a[1] - at[1]], [b[0] - at[0], b[1] - at[1]]);
+        det::atan2(ax * by - ay * bx, ax * bx + ay * by).abs()
+    };
+    let sectors =
+        rb * rb * turn([0.0, up], [foot, 0.0], ball) + r * r * turn(ball, [0.0, up], [rim, 0.0]);
+    let want = boss_height * 0.5 * (twice - sectors);
+
+    let block = make_box([-20.0, -20.0, 0.0], [40.0, 20.0, block_height]).unwrap();
+    let slot = make_box([rim, -5.0, 0.0], [4.0, 5.0, boss_height + 1.0]).unwrap();
+    let cut = boolean(block, slot, BooleanOp::Subtract).unwrap().unwrap();
+    let boss = seamed_cylinder(([0.0, up], rb), 90.0, 0.0, boss_height);
+    let b = boolean(cut, boss, BooleanOp::Union).unwrap().unwrap();
+    let v0 = b.volume(1e-9).unwrap();
+    let e = edge_at(&b, [foot, 0.0, boss_height / 2.0]);
+    blend(&b, Blend::Round, &[e], &[r], &[], Corners::Filled)
+        .unwrap_or_else(|err| panic!("taller block: {err:?}"));
+    let report = b.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "taller block: {report}");
+    let added = b.volume(1e-9).unwrap() - v0;
+    assert!(
+        (added - want).abs() < 1e-6,
+        "taller block: adds {added}, not {want}"
+    );
+}
+
 /// The foot of a pocket's wall that is straight between two arcs, the pocket cut open by the
 /// block's front: a round exactly as wide as the floor before the straight part ends on the
 /// front's edge there and runs past the front along both arcs (#41681: 2.2).
