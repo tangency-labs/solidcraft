@@ -416,18 +416,26 @@ fn face_in_words(body: &solidcraft_kernel::Body, face: usize) -> Option<String> 
     })
 }
 
-/// Refuses a delete of a copy a component pattern places while its original stays: the pattern
-/// would put the copy straight back, with the joints on it gone and the reply saying it went. It
-/// goes along with its original, its pattern or a component that holds it.
-fn pattern_copies_stay(s: &Session, p: &Value, cmd: &str, placements: &[(u64, u64)], features: &[u64]) -> Result<()> {
+/// The chosen copies a component pattern places that stay, each with why: their originals stay, so
+/// the pattern would put them straight back, with the joints on them gone and the reply saying they
+/// went. A copy goes along with its original, its pattern or a component that holds it.
+fn copies_that_stay(s: &Session, p: &Value, cmd: &str, placements: &[(u64, u64)], features: &[u64]) -> Result<Vec<(u64, String)>> {
     if placements.is_empty() {
-        return Ok(());
+        return Ok(Vec::new());
     }
     let seeds = s.doc.pattern_occurrence_seeds();
     let mut components = BTreeSet::new();
     for k in keys(p, "components") {
         components.extend(s.doc.resolve_component(&k).map_err(|error| bad(cmd, error.to_string()))?);
     }
+    // A component goes with its last placement, so choosing them all takes it too.
+    let chosen: BTreeSet<u64> = placements.iter().map(|&(id, _)| id).collect();
+    for &(_, component) in placements {
+        if s.doc.occurrences.iter().filter(|o| o.component == component).all(|o| chosen.contains(&o.id)) {
+            components.insert(component);
+        }
+    }
+    let mut stay = Vec::new();
     for &(id, _) in placements {
         // What the pattern places it from, nearest first: a copy's seed can be a copy itself.
         let chain: Vec<u64> =
@@ -444,16 +452,14 @@ fn pattern_copies_stay(s: &Session, p: &Value, cmd: &str, placements: &[(u64, u6
             continue;
         }
         let name = |id: u64| s.doc.occurrences.iter().find(|o| o.id == id).map(|o| o.name.clone()).unwrap_or_default();
-        return Err(bad(
-            cmd,
-            format!(
-                "{} is a copy a pattern places: edit the pattern (its count or skip list), or delete it together with {}",
-                name(id),
-                name(original)
-            ),
-        ));
+        let why = format!(
+            "{} is a copy a pattern places: edit the pattern (its count or skip list), or delete it together with {}",
+            name(id),
+            name(original)
+        );
+        stay.push((id, why));
     }
-    Ok(())
+    Ok(stay)
 }
 
 /// The delete itself, on `s`: the session, or for `dry_run` a scratch copy of it, which is why
@@ -706,7 +712,11 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
         };
         placements.push((o.id, o.component));
     }
-    pattern_copies_stay(s, p, cmd, &placements, &features)?;
+    // Taken out before anything goes, so that the joints on them stay too.
+    for (stays, why) in copies_that_stay(s, p, cmd, &placements, &features)? {
+        placements.retain(|&(id, _)| id != stays);
+        skip(why);
+    }
     // The names the placements show their bodies under, for the display state that goes with them.
     let placed_before = if placements.is_empty() && bodies.is_empty() { Default::default() } else { s.placed_body_names() };
     let mut done = false;
@@ -1017,6 +1027,39 @@ mod tests {
         assert!(why.contains("together with Pin:1"), "{why}");
         run(&mut s, "selection.delete", json!({"occurrences": [seed, far]}));
         assert!(s.doc.occurrences.iter().all(|o| o.id != seed && o.id != far), "{:?}", s.doc.occurrences);
+        // A copy goes with the last placement of the component that holds its pattern.
+        let mut s = Session::default();
+        let holder = run(&mut s, "component.create", json!({"name": "Holder"}));
+        let (holder, held) = (holder["component"].as_u64().unwrap(), holder["occurrence"].as_u64().unwrap());
+        run(&mut s, "component.activate", json!({"component": holder}));
+        let seed = run(&mut s, "component.create", json!({"name": "Pin"}))["occurrence"].as_u64().unwrap();
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10}));
+        run(&mut s, "component.activate", json!({"component": holder}));
+        run(&mut s, "solid.pattern.rectangular", json!({"components": ["Pin"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 30}));
+        run(&mut s, "component.activate", json!({"component": 0}));
+        let copy = s.doc.occurrences.iter().map(|o| o.id).find(|&id| id != held && id != seed).unwrap();
+        run(&mut s, "selection.delete", json!({"occurrences": [held, copy]}));
+        assert!(s.doc.occurrences.is_empty(), "{:?}", s.doc.occurrences);
+        // Placed twice, the component stays, and so does the copy in it; the placement still goes.
+        run(&mut s, "edit.undo", json!({}));
+        let second = run(&mut s, "occurrence.copy", json!({"occurrence": held, "translate": [0, 40, 0]}))["occurrence"].as_u64().unwrap();
+        for chosen in [held, second] {
+            let reply = run(&mut s, "selection.delete", json!({"occurrences": [chosen, copy], "dry_run": true}));
+            assert_eq!(reply["deleted_occurrences"].as_array().map(Vec::len), Some(1), "{reply}");
+            assert!(reply["skipped"][0].as_str().unwrap().contains("together with Pin:1"), "{reply}");
+        }
+        // What can be deleted goes beside a copy that stays.
+        let mut s = Session::default();
+        for (name, at) in [("Pin", 0), ("Nut", 50)] {
+            run(&mut s, "component.create", json!({"name": name}));
+            run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [0, at, 0]}));
+            run(&mut s, "component.activate", json!({"component": 0}));
+            run(&mut s, "solid.pattern.rectangular", json!({"components": [name], "dir1": [1, 0, 0], "count1": 2, "spacing1": 30}));
+        }
+        let names = |s: &Session| s.doc.occurrences.iter().map(|o| o.name.clone()).collect::<Vec<_>>();
+        let reply = run(&mut s, "selection.delete", json!({"occurrences": ["Pin:2", "Nut:1"]}));
+        assert_eq!(names(&s), ["Pin:1", "Pin:2", "Nut:2"], "{reply}");
+        assert!(reply["skipped"][0].as_str().unwrap().starts_with("Pin:2 is a copy"), "{reply}");
     }
 
     #[test]
