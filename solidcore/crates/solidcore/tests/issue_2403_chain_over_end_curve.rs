@@ -1378,8 +1378,8 @@ fn convex_mixed_radii_and_rotated_frame() {
 
 /// Near misses and axis-crossing cases (#17346 review points 1, 2, 5):
 /// 1. Drafted (tilted) top/base plane (`5 deg` off perpendicular to the vertical `r = 2` corner
-///    cylinder and walls) builds with its volume by hand (#42253); the others are refused.
-/// 2. Drafted wall (`5 deg` off vertical in a pocket) keeps today's `BallDoesNotFit` refusal.
+///    cylinder and walls) builds with its volume by hand (#42253); cases 3 to 5 are refused.
+/// 2. Drafted wall (`5 deg` off vertical in a pocket) builds with its volume by hand as well.
 /// 3. Curved (cylindrical `R_wall = 25`) flanking wall beside a vertical `r = 2` corner cylinder
 ///    keeps today's `BallDoesNotFit` refusal naming `2`.
 /// 4. Standalone convex cylinder top (`r = 2`, `R = 5 > r`) where the ball reaches the cylinder's
@@ -1443,7 +1443,7 @@ fn tight_corner_near_misses_and_axis_crossing_keep_today_refusal() {
         assert!(is_manifold_solid(&b).unwrap());
         assert_tight_corner_faces(&k, &b, 4);
         // By hand, with a = 5 deg, R = 5, r = 2, in plan, z the drop below the tilted top.
-        // Before: (800 - (4 - pi) r^2) (20 + 10 tan a) = 16628.232664.
+        // Before: (800 - (4 - pi) r^2) (20 + 10 tan a) = 16628.232684.
         // A round in an edge of interior angle p takes R^2 (cot(p/2) - (pi - p)/2) per mm:
         // 95 deg at the front, 85 at the back, 90 at the two sloping sides. In plan it reaches
         // m = R (1 - sin a), R (1 + sin a) and R in from its wall. Its ends run straight from
@@ -1456,7 +1456,7 @@ fn tight_corner_near_misses_and_axis_crossing_keep_today_refusal() {
         // The ball clears the corner: C is R from both walls, so R - r further in than the
         // upright round's axis along n0 and n1, and at least that along every
         // (x n0 + y n1) / |x n0 + y n1| with x, y >= 0.
-        // All rounds and corners together take 597.848951. The same sum with a = 0 is the
+        // All rounds and corners together take 597.848971. The same sum with a = 0 is the
         // closed form of `convex_box_top_fillet_larger_than_vertical_corner_fillet`, 590.147624.
         let got = volume(&k, &mut b);
         let want = 16_030.383_713_114;
@@ -1500,11 +1500,24 @@ fn tight_corner_near_misses_and_axis_crossing_keep_today_refusal() {
             5,
             "expected 5 drafted pocket floor edges"
         );
-        let (code, comment) = round_radius(&mut k, &mut b, &floor_edges, 5.0).unwrap_err();
-        assert_eq!(code, FilletErrorType::NoRoom as i32, "{comment}");
+        round_radius(&mut k, &mut b, &floor_edges, 5.0)
+            .unwrap_or_else(|e| panic!("back wall leaning by 5 deg: {e:?}"));
+        let lines = check_brep(&mut k, &mut b, CheckLevel::Level2)
+            .unwrap()
+            .lines();
+        assert!(lines.is_empty(), "back wall leaning by 5 deg: {lines:?}");
+        assert!(is_manifold_solid(&b).unwrap());
+        assert_tight_corner_faces(&k, &b, 2);
+        // The air of the pocket is the block of case 1 with its tilted top down: the floor is
+        // square to the side walls and leans by a = 5 deg against the axes of the r = 2 rounds,
+        // and meets the back wall at 85 deg in the air. The same sum as there gives the fill.
+        // Before: 20000 - 20 (100 - 50 tan a) + 2 (4 - pi) 10 / cos a = 18104.722390.
+        // The two sides, the back and the two corners add 206.363638.
+        let got = volume(&k, &mut b);
+        let want = 18_311.086_028_064;
         assert!(
-            comment.contains("curves tighter than the rolling ball"),
-            "drafted wall near miss changed refusal: {comment}"
+            (got - want).abs() <= 1e-9 * want,
+            "back wall leaning by 5 deg: got {got:.12} want {want:.12}"
         );
     }
 
