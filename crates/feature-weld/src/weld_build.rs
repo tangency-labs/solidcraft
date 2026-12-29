@@ -53,6 +53,7 @@ mod arrow_side;
 mod behind;
 mod bends;
 mod beside;
+mod between_openings;
 mod blended_run;
 mod box_corner;
 mod broken_ring;
@@ -8132,6 +8133,12 @@ fn fillet_side_built(
                 if let Some(body) = quick_fillet(pick, parts, size, face, run_out) {
                     return Some((body, 1.0));
                 }
+                // (an opening at the joint's end, or beside another one under a toe: up to where the legs lie)
+                if run_out.is_none()
+                    && let Some(body) = between_openings::laid(pick, parts, size, face)
+                {
+                    return Some((body, 1.0));
+                }
                 // (round the inside of a bend tighter than the leg: its section up to the bend's axis, W351)
                 if run_out.is_none()
                     && let Some(body) = tight_bends::turned(pick, parts, size, face)
@@ -8244,6 +8251,7 @@ fn fillet_side_built(
                         .map(WeldNotice::Fillet)
                 })
                 .collect();
+            let stopped = told_direct.iter().any(|n| matches!(n, WeldNotice::Fillet(crate::weld_fillet::FilletNotice::StopsAtGap { .. })));
             // a hole under a toe (#24180 W19 item 2), told as the general builder tells it
             let holes = |made: &[Option<(Body, f64)>]| -> Vec<WeldNotice> {
                 // the joints' own parts only (`used`), not every part of the model
@@ -8267,13 +8275,22 @@ fn fillet_side_built(
                     .collect();
                 let bodies: Vec<&Body> = used.iter().map(|&i| parts[i].1).collect();
                 let named = |at: usize| used.get(at).map(|&i| parts[i].0.to_owned()).unwrap_or_default();
-                crate::weld_fillet::holes_told(&bodies, &joints, face)
+                let mut told: Vec<WeldNotice> = crate::weld_fillet::holes_told(&bodies, &joints, face)
                     .into_iter()
                     .map(|n| match n {
                         crate::weld_fillet::FilletNotice::HoleUnderToe { joint, part } => WeldNotice::HoleUnderToe { joint, part: named(part) },
                         n => WeldNotice::Fillet(n),
                     })
-                    .collect()
+                    .collect();
+                // (the kernel reads the whole joint: it tells a hole that a bead stops short of, and none beside
+                // an opening in the joint's own line)
+                for (i, (pick, made)) in quick_picks.iter().zip(made).enumerate().filter(|_| stopped) {
+                    let read = |(_, k): &(Body, f64)| between_openings::under_toes(pick, parts, scaled(*k), face);
+                    let Some(under) = made.as_ref().and_then(read) else { continue };
+                    told.retain(|n| !matches!(n, WeldNotice::HoleUnderToe { joint, .. } if *joint == i + 1));
+                    told.extend(under.into_iter().map(|part| WeldNotice::HoleUnderToe { joint: i + 1, part: parts[part].0.to_owned() }));
+                }
+                told
             };
             drop(concavity_span);
             if let Some(boxed) = boxed {
@@ -8381,8 +8398,9 @@ fn fillet_side_built(
                 crate::weld_fillet::note_direct(parts, joints);
                 quick_bodies = done.into_iter().filter_map(|(_, made)| made.map(|(body, _)| body)).collect();
                 let mut notices = short;
-                notices.extend(holed);
-                notices.extend(told_direct);
+                // (a hole a bead runs on over beside a gap it stops at: after the gap, as the general builder)
+                let (first, then) = if stopped { (told_direct, holed) } else { (holed, told_direct) };
+                notices.extend(first.into_iter().chain(then));
                 if share < 1.0 {
                     notices.push(WeldNotice::SizeReduced { share });
                 }
@@ -10786,22 +10804,20 @@ fn straight_corner(
         .filter(|c| c.runs.len() == 1 && (cut_back || (c.from <= c.ends[0] && c.to >= c.ends[1])))
 }
 
-/// [`straight_corner`], openings in its joint and all: in as many stretches as they leave (its `runs`).
-fn corner_with_openings(
-    pair: [[f64; 3]; 2],
-    on: [(usize, usize, [f64; 3]); 2],
-    parts: &[(&str, &Body)],
-    size: FilletSize,
-    face: FilletFace,
-    run_out: Option<f64>,
-    cut_back: bool,
-) -> Option<StraightCorner> {
+/// The line a straight corner of two flat faces runs on: a point of it, its direction, the way out from it
+/// on each face, how far along it both faces reach, and the sides that lean in over it there.
+struct CornerLine {
+    root: [f64; 3],
+    along: [f64; 3],
+    ways: [[f64; 3]; 2],
+    ends: [f64; 2],
+    sides: Vec<direct::PlateSide>,
+}
+
+/// The [`CornerLine`] of the faces `on`, named by `pair`. `None` where they meet in no line.
+fn corner_line(pair: [[f64; 3]; 2], on: [(usize, usize, [f64; 3]); 2], parts: &[(&str, &Body)]) -> Option<CornerLine> {
     let body = |i: usize| parts[on[i].0].1;
     let touches = |i: usize, p: [f64; 3]| body(i).face_within(p.into(), TOUCH).ok().flatten().is_some();
-    let dip = match face {
-        FilletFace::Concave { depth } => depth,
-        _ => 0.0,
-    };
     let (na, nb) = (on[0].2, on[1].2);
     let along = vunit(cross(na, nb))?;
     let ta = vunit(vsub(nb, vscale(na, dot(na, nb))))?;
@@ -10811,12 +10827,6 @@ fn corner_with_openings(
         return None;
     }
     let root = vadd(pair[0], vscale(ta, dot(vsub(pair[1], pair[0]), nb) / slope));
-    let half = ((1.0 + dot(ta, tb)) / 2.0).max(0.0).sqrt();
-    let [z1, z2] = match size {
-        FilletSize::Legs(legs) => legs,
-        FilletSize::Throat(_) if half < 1e-6 => return None,
-        FilletSize::Throat(a) => [(a + dip) / half; 2],
-    };
     // how far along the corner each face has an edge lying in it
     let span = |i: usize| -> Option<(f64, f64)> {
         let face = on[i].1 as u32;
@@ -10882,6 +10892,32 @@ fn corner_with_openings(
     if to - from <= 0.1 {
         return None;
     }
+    Some(CornerLine { root, along, ways: [ta, tb], ends: [from, to], sides })
+}
+
+/// [`straight_corner`], openings in its joint and all: in as many stretches as they leave (its `runs`).
+fn corner_with_openings(
+    pair: [[f64; 3]; 2],
+    on: [(usize, usize, [f64; 3]); 2],
+    parts: &[(&str, &Body)],
+    size: FilletSize,
+    face: FilletFace,
+    run_out: Option<f64>,
+    cut_back: bool,
+) -> Option<StraightCorner> {
+    let body = |i: usize| parts[on[i].0].1;
+    let touches = |i: usize, p: [f64; 3]| body(i).face_within(p.into(), TOUCH).ok().flatten().is_some();
+    let dip = match face {
+        FilletFace::Concave { depth } => depth,
+        _ => 0.0,
+    };
+    let CornerLine { root, along, ways: [ta, tb], ends: [from, to], sides } = corner_line(pair, on, parts)?;
+    let half = ((1.0 + dot(ta, tb)) / 2.0).max(0.0).sqrt();
+    let [z1, z2] = match size {
+        FilletSize::Legs(legs) => legs,
+        FilletSize::Throat(_) if half < 1e-6 => return None,
+        FilletSize::Throat(a) => [(a + dip) / half; 2],
+    };
     // the stretches between the openings in either part, wherever they lie (B14-1)
     // (an opening at the corner's end shortens it, B1-15; told by [`direct::told`])
     let whole = |runs: &Vec<[f64; 2]>| runs.first().is_some_and(|r| r[0] == from) && runs.last().is_some_and(|r| r[1] == to);
