@@ -10189,6 +10189,95 @@ fn a_tool_flush_with_a_turned_blocks_far_side_across_a_slot_builds() {
     }
 }
 
+#[test]
+fn feature_body_selection_tab_slot_plate_features() {
+    let mut s = crate::session();
+    let bottom = s
+        .execute("solid.box", &json!({"corner": [0, 0, 0], "length": 160, "width": 100, "height": 6, "body_name": "Bottom", "operation": "new"}))
+        .unwrap()["feature"]
+        .as_u64()
+        .unwrap();
+    s.execute("solid.box", &json!({"corner": [20, 15, 6], "length": 120, "width": 6, "height": 60, "body_name": "Wall", "operation": "new"}))
+        .unwrap();
+    let pat =
+        s.execute("solid.pattern.rectangular", &json!({"bodies": ["Wall"], "dir1": [0, 1, 0], "count1": 2, "spacing1": 30})).unwrap()["feature"]
+            .as_u64()
+            .unwrap();
+
+    let ts =
+        s.execute("solid.tab_slot", &json!({"tab_plate_features": [pat], "slot_plate_features": [bottom]})).unwrap()["feature"].as_u64().unwrap();
+    assert!(s.model.result(ts).unwrap().error.is_none());
+    assert!(s.doc.feature(ts).unwrap().kind.has_feature_body_inputs());
+    assert_eq!(s.doc.feature(ts).unwrap().kind.feature_body_ids().iter().map(|id| id.0).collect::<Vec<_>>(), vec![pat, bottom]);
+    let vol_2 = solidcraft_kernel::measure(&s.model.state().body("Bottom").unwrap().body).unwrap().volume;
+
+    // Growing pattern count1 2 -> 3 adds a 2nd patterned wall, cutting more slots in Bottom.
+    s.execute("timeline.edit", &json!({"feature": pat, "set": {"pattern.count1": 3}})).unwrap();
+    assert!(s.model.result(ts).unwrap().error.is_none());
+    let vol_3 = solidcraft_kernel::measure(&s.model.state().body("Bottom").unwrap().body).unwrap().volume;
+    assert!(vol_3 < vol_2 - 1.0, "expected 2nd patterned wall to cut additional slots in Bottom: before={vol_2}, after={vol_3}");
+
+    // Save/reload round-trip preserves tab_plate_features and slot_plate_features.
+    let saved = serde_json::to_string(&*s.doc).unwrap();
+    let loaded = solidcraft_doc::format::read(&saved).unwrap();
+    assert_eq!(loaded.feature(ts).unwrap().kind.feature_body_ids().iter().map(|id| id.0).collect::<Vec<_>>(), vec![pat, bottom]);
+
+    // Suppressing the tab plate feature errors naming it; unsuppressing recovers cleanly.
+    s.execute("timeline.suppress", &json!({"feature": pat, "suppressed": true})).unwrap();
+    assert!(s.model.result(ts).unwrap().error.as_deref().is_some_and(|e| e.contains("suppressed")));
+    s.execute("timeline.suppress", &json!({"feature": pat, "suppressed": false})).unwrap();
+    assert!(s.model.result(ts).unwrap().error.is_none());
+
+    // Width jitter stability across body rename and copy/paste.
+    let make_jitter_design = || {
+        let mut d = crate::session();
+        let floor = d
+            .execute("solid.box", &json!({"corner": [0, 0, 0], "length": 160, "width": 100, "height": 6, "body_name": "Floor", "operation": "new"}))
+            .unwrap()["feature"]
+            .as_u64()
+            .unwrap();
+        let wall = d
+            .execute("solid.box", &json!({"corner": [20, 15, 6], "length": 120, "width": 6, "height": 60, "body_name": "Wall", "operation": "new"}))
+            .unwrap()["feature"]
+            .as_u64()
+            .unwrap();
+        let ribs =
+            d.execute("solid.pattern.rectangular", &json!({"bodies": ["Wall"], "dir1": [0, 1, 0], "count1": 3, "spacing1": 30})).unwrap()["feature"]
+                .as_u64()
+                .unwrap();
+        let joint = d
+            .execute("solid.tab_slot", &json!({"tab_plate_features": [ribs], "slot_plate_features": [floor], "width_jitter": "4 mm", "seed": 5}))
+            .unwrap()["feature"]
+            .as_u64()
+            .unwrap();
+        (d, floor, wall, ribs, joint)
+    };
+    let (mut s_plain, _, wall_plain, ribs_plain, _) = make_jitter_design();
+    let rib2_name = s_plain.model.state().feature_body_names(ribs_plain)[1].to_string();
+    s_plain.execute("timeline.edit", &json!({"feature": wall_plain, "set": {"height": "50 mm"}})).unwrap();
+    let vol_plain = solidcraft_kernel::measure(&s_plain.model.state().body(&rib2_name).unwrap().body).unwrap().volume;
+
+    let (mut s_ren, floor_ren, wall_ren, ribs_ren, joint_ren) = make_jitter_design();
+    let rib2_orig = s_ren.model.state().feature_body_names(ribs_ren)[1].to_string();
+    s_ren.execute("body.rename", &json!({"body": rib2_orig, "name": "RibRenamed"})).unwrap();
+    s_ren.execute("timeline.edit", &json!({"feature": wall_ren, "set": {"height": "50 mm"}})).unwrap();
+    let vol_renamed = solidcraft_kernel::measure(&s_ren.model.state().body("RibRenamed").unwrap().body).unwrap().volume;
+    assert!((vol_plain - vol_renamed).abs() < 1e-3, "renaming a rib must keep identical width_jitter tabs: {vol_plain} vs {vol_renamed}");
+
+    // Copy and paste floor, wall, pattern, and joint: pasted floor volume matches original.
+    let floor_vol_orig = solidcraft_kernel::measure(&s_ren.model.state().body("Floor").unwrap().body).unwrap().volume;
+    let before_len = s_ren.doc.features.len();
+    s_ren.execute("timeline.copy", &json!({"features": [floor_ren, wall_ren, ribs_ren, joint_ren]})).unwrap();
+    s_ren.execute("timeline.paste", &json!({})).unwrap();
+    let pasted_floor_id = s_ren.doc.features[before_len].id;
+    let pasted_floor_name = s_ren.model.state().feature_body_names(pasted_floor_id)[0].to_string();
+    let floor_vol_pasted = solidcraft_kernel::measure(&s_ren.model.state().body(&pasted_floor_name).unwrap().body).unwrap().volume;
+    assert!(
+        (floor_vol_orig - floor_vol_pasted).abs() < 1e-3,
+        "pasted joint must keep identical width_jitter slots: {floor_vol_orig} vs {floor_vol_pasted}"
+    );
+}
+
 /// #32271: a quarter notch cut out of a ball along the axis its poles lie on, the notch's corner
 /// line a gap g to one side of both poles, as modelled and with ball and notch turned and moved
 /// far off. Beside the poles and the seam between them the cut was refused; the ball is turned
