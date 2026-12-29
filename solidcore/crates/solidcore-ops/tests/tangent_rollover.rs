@@ -175,6 +175,177 @@ fn full_length_rollover_builds() {
     }
 }
 
+/// The plate from `x0` to `x1` and from `y0` to `y1` whose two ends lean: they lie at
+/// `z = lean[0] x` and `z = LENGTH + lean[1] x`.
+fn leaning_plate([x0, x1]: [f64; 2], [y0, y1]: [f64; 2], lean: [f64; 2]) -> Body {
+    let q = [
+        [x0, y0, lean[0] * x0],
+        [x0, y0, LENGTH + lean[1] * x0],
+        [x1, y0, LENGTH + lean[1] * x1],
+        [x1, y0, lean[0] * x1],
+    ];
+    let sides: Vec<Curve> = (0..4)
+        .map(|i| Curve::Line {
+            start: q[i],
+            end: q[(i + 1) % 4],
+        })
+        .collect();
+    let up = [0.0, 1.0, 0.0];
+    extrude(&sides, up, y1 - y0, 0.0, DraftCorner::default(), true).unwrap()
+}
+
+/// The volume a round `r` on the convex edge (0, 0) of a plate `length(x)` long removes. The
+/// top is flat for `a` and runs on into a round of radius `r1`, up from the flat where `hollow`
+/// (centre (a, r1)) and down where not (centre (a, -r1)). The ball touches the side x = 0 and
+/// that round, so its centre (r, c) lies `r1 + r` from the hollow round's axis and `r1 - r` from
+/// the other's, and it touches on the line between the two centres. The volume is the integral
+/// over x, from 0 to that contact, of the depth from the top to the ball times the plate's length
+/// there. Simpson's rule over the angle of the ball, `x = r (1 - cos u)`: it is smooth in `u`.
+fn removed_between_leaning_ends(
+    (a, r1, r): (f64, f64, f64),
+    hollow: bool,
+    length: impl Fn(f64) -> f64,
+) -> f64 {
+    let side = if hollow { 1.0 } else { -1.0 };
+    let apart = r1 + side * r;
+    let c = side * (r1 - (det::powi(apart, 2) - det::powi(r - a, 2)).sqrt());
+    let contact = a + (r - a) * r1 / apart;
+    let depth = |x: f64| {
+        let along = (x - a).max(0.0);
+        let top = side * (r1 - (r1 * r1 - along * along).sqrt());
+        top - c - (r * r - (x - r) * (x - r)).max(0.0).sqrt()
+    };
+    let steps = 2000_u32;
+    // two stretches, as the top changes from the flat to the round at x = a
+    let stretch = |from: f64, to: f64| {
+        let [from, to] = [from, to].map(|x| det::acos(1.0 - x / r));
+        let h = (to - from) / f64::from(steps);
+        let sum: f64 = (0..=steps)
+            .map(|i| {
+                let weight = match i {
+                    0 => 1.0,
+                    i if i == steps => 1.0,
+                    i if i % 2 == 1 => 4.0,
+                    _ => 2.0,
+                };
+                let u = from + h * f64::from(i);
+                let x = r * (1.0 - det::cos(u));
+                weight * depth(x) * length(x) * r * det::sin(u)
+            })
+            .sum();
+        sum * h / 3.0
+    };
+    stretch(0.0, a) + stretch(a, contact)
+}
+
+/// How the two ends lean: square, parallel at 0.6, 5.7, 30 and 45 degrees, and not parallel.
+const LEANS: &[[f64; 2]] = &[
+    [0.0, 0.0],
+    [0.01, 0.01],
+    [0.1, 0.1],
+    [0.577, 0.577],
+    [1.0, 1.0],
+    [-1.0, -1.0],
+    [0.3, 0.0],
+    [0.5, -0.5],
+    [-0.2, 0.7],
+];
+
+/// A convex round that rolls over the flat beside it where the plate's ends lean, so that the
+/// flat's far edge starts and ends beside the rounded edge's ends and not opposite them. Before,
+/// the round was built as if the flat went on, and cut into the hollow round behind it with no
+/// word; before a round that falls away it was refused. It takes the ball's volume now.
+#[test]
+fn a_convex_rollover_between_leaning_ends_takes_the_ball_s_volume() {
+    fixes();
+    let hollow = [(0.2, 3.0, 0.8), (0.5, 2.0, 1.0), (1.0, 3.0, 2.5)].map(|c| (true, c));
+    let falling = CONVEX_ROLLOVERS
+        .iter()
+        .map(|&(w, r1, r)| (false, (w - r1, r1, r)));
+    for (hollow, (a, r1, r)) in hollow.into_iter().chain(falling) {
+        for &lean in LEANS {
+            let case = format!("hollow {hollow} a {a} r1 {r1} r {r}, lean {lean:?}");
+            let x = a + r1;
+            let b = if hollow {
+                let plate = leaning_plate([0.0, 7.0], [-10.0, 0.0], lean);
+                let wall = leaning_plate([x, 7.0], [0.0, 10.0], lean);
+                boolean(plate, wall, BooleanOp::Union).unwrap().unwrap()
+            } else {
+                leaning_plate([0.0, x], [-10.0, 0.0], lean)
+            };
+            let e = edge_at(&b, [x, 0.0, LENGTH / 2.0 + x * (lean[0] + lean[1]) / 2.0]);
+            blend(&b, Blend::Round, &[e], &[r1], &[], Corners::Filled).unwrap();
+            let before = b.volume(1e-9).unwrap();
+            let e = edge_at(&b, [0.0, 0.0, LENGTH / 2.0]);
+            blend(&b, Blend::Round, &[e], &[r], &[], Corners::Filled)
+                .unwrap_or_else(|err| panic!("{case}: {err:?}"));
+            let report = b.check(CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "{case}: {report}");
+            let got = before - b.volume(1e-9).unwrap();
+            let length = |x: f64| LENGTH + (lean[1] - lean[0]) * x;
+            let want = removed_between_leaning_ends((a, r1, r), hollow, length);
+            assert!(
+                (got - want).abs() < 1e-6,
+                "{case}: took {got}, by hand {want}"
+            );
+        }
+    }
+}
+
+/// The hollow round's own end cut back more steeply than the flat's: at the end the ball's
+/// contact lies past where the round stops. What was cut off there is not removed again, so the
+/// volume is that of the plate as long as it is after the cut.
+#[test]
+fn a_convex_rollover_onto_a_round_cut_back_at_its_end_takes_the_ball_s_volume() {
+    fixes();
+    let (a, r1, r) = (0.2, 3.0, 0.8);
+    for (lean, steep) in [(0.1, 0.3), (0.1, 4.0), (0.5, 1.0), (0.5, 30.0)] {
+        let plate = leaning_plate([0.0, 7.0], [-10.0, 0.0], [lean, 0.0]);
+        let wall = leaning_plate([a + r1, 7.0], [0.0, 10.0], [lean, 0.0]);
+        let b = boolean(plate, wall, BooleanOp::Union).unwrap().unwrap();
+        let e = edge_at(&b, [a + r1, 0.0, (LENGTH + lean * (a + r1)) / 2.0]);
+        blend(&b, Blend::Round, &[e], &[r1], &[], Corners::Filled).unwrap();
+        // past x = a the end lies at `lean a + steep (x - a)`, up to the plate's other end
+        let low = lean * a;
+        let far = a + (0.8 * LENGTH / steep).min(8.0);
+        let corners = [
+            [a, -11.0, low],
+            [far, -11.0, low + steep * (far - a)],
+            [8.0, -11.0, low + steep * (far - a)],
+            [8.0, -11.0, -5.0],
+            [a, -11.0, -5.0],
+        ];
+        let sides: Vec<Curve> = (0..5)
+            .map(|i| Curve::Line {
+                start: corners[i],
+                end: corners[(i + 1) % 5],
+            })
+            .collect();
+        let up = [0.0, 1.0, 0.0];
+        let wedge = extrude(&sides, up, 22.0, 0.0, DraftCorner::default(), true).unwrap();
+        let b = boolean(b, wedge, BooleanOp::Subtract).unwrap().unwrap();
+        let before = b.volume(1e-9).unwrap();
+        let e = edge_at(&b, [0.0, 0.0, LENGTH / 2.0]);
+        blend(&b, Blend::Round, &[e], &[r], &[], Corners::Filled)
+            .unwrap_or_else(|err| panic!("lean {lean} steep {steep}: {err:?}"));
+        let report = b.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "lean {lean} steep {steep}: {report}");
+        let got = before - b.volume(1e-9).unwrap();
+        let end = |x: f64| {
+            if x <= a {
+                lean * x
+            } else {
+                low + steep * (x.min(far) - a)
+            }
+        };
+        let want = removed_between_leaning_ends((a, r1, r), true, |x| LENGTH - end(x));
+        assert!(
+            (got - want).abs() < 1e-5,
+            "lean {lean} steep {steep}: took {got}, by hand {want}"
+        );
+    }
+}
+
 /// The section area a chamfer at equal distances `d` at the wall's foot adds (the wedge square,
 /// so its feet are those of the point a distance `d` from both faces), the strip flat for `a`
 /// and then a convex round of radius `r1` (centre (a, -r1)): the triangle `d^2 / 2` while the
@@ -7053,6 +7224,87 @@ fn a_post_s_foot_round_too_large_for_its_ledge_names_the_size_the_post_s_top_all
         assert!(
             (volume - want).abs() < 1e-8 * want,
             "r {r}, named {size}: volume {volume}, expected {want}"
+        );
+    }
+}
+
+/// A bar with a round top, swept along z, and beside it a plate 12 high whose end slopes `slope`
+/// degrees: in the section x-y the bar's side x = `side` runs up into a round of radius `side`,
+/// then tangent into the top's round of radius `big` about (-`across`, 1 - `big`). The plate's top is
+/// y = 0, and the slope runs down from z = 5 there.
+fn bar_and_sloped_plate(big: f64, side: f64, across: f64, slope: f64) -> Body {
+    use solidcore::curve::curve::Curve as KCurve;
+    use solidcore::math::Point3;
+    use solidcore::primitive::api_curves::{create_arc, create_line_segment};
+    use solidcore::sweep::api_brep::create_linear_sweep;
+    // the two rounds' centres, and the direction from one to the other, where they meet
+    let low = 1.0 - big;
+    let rise = ((big - side) * (big - side) - across * across).sqrt();
+    let (centre, meet) = (low + rise, det::atan2(rise, across).to_degrees());
+    let bar = common::built(|k| {
+        let p = |x: f64, y: f64| Point3::new(x, y, -20.0);
+        let curves = [
+            KCurve::from(create_line_segment(p(-across, -20.0), p(side, -20.0))?),
+            KCurve::from(create_line_segment(p(side, -20.0), p(side, centre))?),
+            KCurve::from(create_arc(p(0.0, centre), side, 0.0, meet)?),
+            KCurve::from(create_arc(p(-across, low), big, meet, 90.0)?),
+            KCurve::from(create_line_segment(p(-across, 1.0), p(-across, -20.0))?),
+        ];
+        let refs: Vec<Option<&KCurve>> = curves.iter().map(Some).collect();
+        create_linear_sweep(k, &refs, solidcore::Vec3::new(0.0, 0.0, 1.0), 30.0, true)
+    });
+    let plate = common::built(|k| {
+        let foot = 5.0 - 12.0 / det::tan(slope.to_radians());
+        let corners = [(0.0, 5.0), (0.0, 10.0), (-12.0, 10.0), (-12.0, foot)];
+        let mut sides = Vec::new();
+        for (i, &(y, z)) in corners.iter().enumerate() {
+            let (to_y, to_z) = corners[(i + 1) % 4];
+            let line = create_line_segment(Point3::new(0.0, y, z), Point3::new(0.0, to_y, to_z))?;
+            sides.push(KCurve::from(line));
+        }
+        let refs: Vec<Option<&KCurve>> = sides.iter().map(Some).collect();
+        create_linear_sweep(k, &refs, solidcore::Vec3::new(1.0, 0.0, 0.0), 20.0, true)
+    });
+    boolean(bar, plate, BooleanOp::Union).unwrap().unwrap()
+}
+
+/// #43614: the foot of a plate's slope on a round-topped bar, rounded along its whole tangent
+/// chain. The slope thins out where the plate's top meets the bar's top round, so along the chain's
+/// last edge the ball's contact lies past the slope's upper edge, which ends at that edge's own end.
+/// It hangs over that edge only 0.6 to 4.6 degrees short of the plate's top, and there it was
+/// rolled onto it, the round before it on the chain not: no closed solid. It stays on the slope
+/// carried on, cut off at the plate's top, as at smaller radii.
+///
+/// The volume added, by hand: with y the height, the slope is `z = 5 + y cot s`. The ball's centre
+/// runs `r` outside the bar's section, at (cx, cy), at `cz = 5 + cy cot s - r / sin s`. At (x, y) the
+/// round's surface lies at the largest `cz + sqrt(r^2 - (x - cx)^2 - (y - cy)^2)` over the centres,
+/// and the fill is what is left up to the slope, over y from -12 to 0 and x from the bar to the
+/// contact on the slope, `cx` where `cy = y + r cos s`. Integrated numerically, apart from the
+/// kernel (Gauss, 12 and 20 points a piece, which agree within 2e-8).
+#[test]
+fn a_foot_round_on_a_slope_that_thins_out_stays_on_the_slope() {
+    fixes();
+    for (big, side, across, slope, r, want) in [
+        (15.0, 2.5, 5.0, 45.0, 1.0, 3.21472288),
+        (15.0, 2.5, 5.0, 45.0, 1.2, 4.61938428),
+        (12.0, 3.0, 4.0, 40.0, 1.2, 4.92907941),
+        (12.0, 3.0, 4.0, 50.0, 0.8, 1.89984067),
+        (15.0, 3.0, 5.0, 60.0, 0.8, 1.73478260),
+    ] {
+        let case = format!("rounds {big} and {side}, slope {slope}, r {r}");
+        let b = bar_and_sloped_plate(big, side, across, slope);
+        let before = b.volume(1e-10).unwrap();
+        let foot = [side, -8.0, 5.0 - 8.0 / det::tan(slope.to_radians())];
+        let edges = chain_at(&b, foot);
+        assert_eq!(edges.len(), 3, "{case}: the bar's side and both its rounds");
+        blend(&b, Blend::Round, &edges, &[r], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("{case}: {e:?}"));
+        let report = b.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{case}: {report}");
+        let added = b.volume(1e-10).unwrap() - before;
+        assert!(
+            (added - want).abs() < 1e-6,
+            "{case}: adds {added}, not {want}"
         );
     }
 }

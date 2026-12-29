@@ -519,8 +519,9 @@ fn pick_only_in_this_sketch_takes_its_own_profile_under_a_smaller_one() {
     assert_eq!(profile(&h), Some(own), "on: the sketch's own profile");
 }
 
-/// A sketch tool that does nothing with a model face leaves the face under the pointer unlit; an
-/// edge, and a face under a tool that takes faces, light as before.
+/// A sketch tool that does nothing with a model face leaves the face under the pointer unlit; a
+/// face under a tool that takes faces lights as before. An edge is lit only under a tool that
+/// takes edges, not under one that places points.
 #[test]
 fn a_face_is_lit_under_a_sketch_tool_only_when_the_tool_takes_faces() {
     let mut h = Harness::new();
@@ -536,7 +537,7 @@ fn a_face_is_lit_under_a_sketch_tool_only_when_the_tool_takes_faces() {
         h.frames(1);
         assert_eq!(h.app.tool.as_ref().map(|t| t.cmd), Some(cmd));
         assert!(!lights(&h, &top), "{cmd}");
-        assert!(lights(&h, &edge), "{cmd}");
+        assert_eq!(lights(&h, &edge), cmd != "sketch.line", "{cmd}");
     }
     // Project takes faces: its window's input decides the pick, and the face is lit.
     h.app.start("sketch.project");
@@ -546,4 +547,26 @@ fn a_face_is_lit_under_a_sketch_tool_only_when_the_tool_takes_faces() {
     // The tools that click model geometry keep their faces; the ones that click the sketch don't.
     assert!(crate::sketch_tools::picks_model("sketch.include_3d") && crate::sketch_tools::picks_model("sketch.project_to_surface"));
     assert!(!crate::sketch_tools::picks_model("sketch.trim") && !crate::sketch_tools::picks_model("sketch.ellipse"));
+}
+
+/// A tool that places points on a 2D sketch lights neither a body's edge nor a profile's outline,
+/// which its points never snap along, but still lights the corners they do snap to.
+#[test]
+fn a_drawing_tool_lights_only_what_its_points_snap_to() {
+    let mut h = Harness::new();
+    stacked(&mut h);
+    let sketch = h.app.run("sketch.create", json!({"plane": "XY"})).unwrap()["sketch"].as_u64().unwrap();
+    let edge = Hit::Edge { body: "Base".into(), index: 0, mid: Vec3::ZERO, point: Vec3::ZERO };
+    let vertex = Hit::Vertex { body: "Base".into(), point: Vec3::ZERO };
+    let profile = Hit::Profile { sketch, index: 0 };
+    let lights = |h: &Harness, hit: &Hit| crate::pick_policy::lights(&h.app, hit);
+    assert!(lights(&h, &edge) && lights(&h, &profile), "a sketch with no tool");
+    for cmd in ["sketch.line", "sketch.rectangle.two_point", "sketch.circle.center", "sketch.ellipse", "sketch.spline.fit_point"] {
+        h.app.start(cmd);
+        h.frames(1);
+        assert_eq!(h.app.tool.as_ref().map(|t| t.cmd), Some(cmd));
+        assert!(!lights(&h, &edge), "{cmd}: edge");
+        assert!(!lights(&h, &profile), "{cmd}: profile");
+        assert!(lights(&h, &vertex), "{cmd}: vertex");
+    }
 }

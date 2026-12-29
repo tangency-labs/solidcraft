@@ -55,8 +55,10 @@ pub(super) fn paste_from_design(s: &mut Session, p: &Value) -> Result<Value> {
     // free here, else numbered.
     let state = s.model.state();
     // With the history rolled back, the names bodies get after the marker are taken too, and so are
-    // those of bodies that are gone but keep their material.
-    let later = crate::cmd::clipboard::taken_body_names(s);
+    // those of bodies that are gone but keep their material and those of the bodies of suppressed
+    // features.
+    let mut later = crate::cmd::clipboard::taken_body_names(s);
+    later.extend(s.held_body_names());
     let mut names: Vec<String> = Vec::new();
     let mut shapes = Vec::new();
     for (i, seen) in copy.bodies.iter().enumerate() {

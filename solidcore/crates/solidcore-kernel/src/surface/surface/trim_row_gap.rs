@@ -627,6 +627,25 @@ pub(crate) fn norm_upper(v: V3<Ivl>) -> Option<f64> {
     (v.x.is_finite() && v.y.is_finite() && v.z.is_finite() && hi.is_finite()).then_some(hi)
 }
 
+/// `sqrt(x^2 + y^2 + z^2)` of an enclosure, a lower bound (each component's least
+/// magnitude); `None` unless finite.
+pub(crate) fn norm_lower(v: V3<Ivl>) -> Option<f64> {
+    let sq = |a: Ivl| {
+        let m = if a.lo > 0.0 {
+            a.lo
+        } else if a.hi < 0.0 {
+            -a.hi
+        } else {
+            0.0
+        };
+        let m = Ivl::from(m);
+        m * m
+    };
+    let s = sq(v.x) + sq(v.y) + sq(v.z);
+    let lo = s.sqrt().lo.max(0.0);
+    (v.x.is_finite() && v.y.is_finite() && v.z.is_finite() && lo.is_finite()).then_some(lo)
+}
+
 pub(crate) fn minus(a: V3<Ivl>, b: V3<Ivl>) -> V3<Ivl> {
     V3 {
         x: a.x - b.x,
