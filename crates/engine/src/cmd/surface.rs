@@ -61,7 +61,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("surface_patch")
         .contract(&PATCH_CONTRACT)
         .output(output_schema_for::<PatchResult>)
-        .params(concat!("sketch?: id|name and profiles? (planar patches of sketch regions) or profiles_3d: [indices] (the sketch's planar 3D-sketch loops, each patched in its own plane, as listed by sketch.inspect) | edges: [[x,y,z]] (points on a closed loop of a body's edges: one face on them, planar when the loop is, else a smooth B-spline surface) and body?; continuity?: g0|g1|g2|g3|g4 (edges only, default g0: how the patch meets the faces beside the loop — g1 their tangent planes, g2 also their curvature across the edges, g3 also its rate of change, g4 the change of that rate) or [{edge: [x,y,z], g: g0|g1|g2|g3|g4}] (those edges so, the rest g0) or {all, edges}; points?: [[x,y,z]] (edges only, up to 64: points the patch passes through); crown?: number −0.9…3 (default 0: only a fitted patch, whose middle becomes fuller by this many times the loop's size — the bump vanishes on the loop, so the face still meets the picked edges and the continuity across them; a loop that is planar and g0 is the exact plane whatever the crown; with points, crown needs a g1 or higher edge)", feature_common_doc!())),
+        .params(concat!("sketch?: id|name and profiles? (planar patches of sketch regions) or profiles_3d: [indices] (the sketch's closed 3D-sketch loops as listed by sketch.inspect: a planar one patched in its own plane, one that lies in no plane with one smooth B-spline face on its curves, after the planar ones; the patch keeps that loop by its curves, however the list is numbered later) | edges: [[x,y,z]] (points on a closed loop of a body's edges: one face on them, planar when the loop is, else a smooth B-spline surface) and body?; continuity?: g0|g1|g2|g3|g4 (edges only, default g0: how the patch meets the faces beside the loop — g1 their tangent planes, g2 also their curvature across the edges, g3 also its rate of change, g4 the change of that rate) or [{edge: [x,y,z], g: g0|g1|g2|g3|g4}] (those edges so, the rest g0) or {all, edges}; points?: [[x,y,z]] (edges only, up to 64: points the patch passes through); crown?: number −0.9…3 (default 0: only a fitted patch, whose middle becomes fuller by this many times the loop's size — the bump vanishes on the loop, so the face still meets the picked edges and the continuity across them; a loop that is planar and g0 is the exact plane whatever the crown; with points, crown needs a g1 or higher edge)", feature_common_doc!())),
     CommandSpec::new("surface.stitch", "Stitch", crate::checked!("surface.stitch", stitch)).begins_edit()
         .at("SURFACE", "EDIT")
         .icon("surface_stitch")
@@ -203,6 +203,7 @@ fn patch(s: &mut Session, p: &Value) -> Result<Value> {
             profiles: ProfileSel::All,
             profiles_3d: Vec::new(),
             loops_3d: Vec::new(),
+            spatial_loops: Vec::new(),
             body: body.map(BodyName),
             edges: edges.into_iter().map(Position).collect(),
             crown,
@@ -222,12 +223,14 @@ fn patch(s: &mut Session, p: &Value) -> Result<Value> {
         } else {
             super::feature_sketch_profiles(s, p, sketch, cmd)?
         };
+        let (profiles_3d, spatial_loops) = patch_loops(s, sketch, profiles_3d);
         let kind = FeatureKind::Patch {
             sketch: Some(SketchId(sketch)),
             profiles,
             profiles_3d,
             // Named by `add_feature`, as the profiles are.
             loops_3d: Vec::new(),
+            spatial_loops,
             body: None,
             edges: Vec::new(),
             crown,
@@ -251,7 +254,37 @@ fn edge_points(v: Option<&Value>, cmd: &str, message: &str) -> Result<Vec<cad_va
     list.iter().map(vec3).collect::<Option<Vec<_>>>().ok_or_else(|| bad(cmd, message))
 }
 
-/// Indices of the sketch's planar 3D loops (#741): `profiles_3d: [0, 2]`, as listed by
+/// The loops picked by `indices` as `sketch.inspect` lists them under `profiles_3d`, as a Patch
+/// saves them: a planar loop by its index (`add_feature` adds its curves, #36913), and one that
+/// lies in no plane by its curves' ids alone, since those are listed after the planar ones and move
+/// as planar loops are drawn (#34059). A Patch that is edited keeps by its curves a loop it had by
+/// its curves, though the loop has come to lie in a plane since: it stays that patch, in its place
+/// among the others, when the loop is bent out of the plane again. An index past both lists stays
+/// an index, which the patch refuses.
+fn patch_loops(s: &Session, sketch: u64, indices: Vec<usize>) -> (Vec<usize>, Vec<Vec<String>>) {
+    let st = s.model.state();
+    let Some(ss) = st.sketch(sketch) else { return (indices, Vec::new()) };
+    let had: &[Vec<String>] = match s.redefining.and_then(|id| s.doc.feature(id)).map(|f| &f.kind) {
+        Some(FeatureKind::Patch { sketch: Some(of), spatial_loops, .. }) if of.0 == sketch => spatial_loops,
+        _ => &[],
+    };
+    if had.is_empty() && indices.iter().all(|&i| i < ss.profiles_3d.len()) {
+        return (indices, Vec::new());
+    }
+    let loops = ss.closed_3d_loops();
+    let mut by_index = Vec::new();
+    let mut by_curves = Vec::new();
+    for i in indices {
+        match loops.get(i) {
+            Some(l @ solidcraft_sketch::ClosedLoop3D::Spatial(_)) => by_curves.push(l.outline_ids()),
+            Some(l) if l.whole() && had.contains(&l.outline_ids()) => by_curves.push(l.outline_ids()),
+            _ => by_index.push(i),
+        }
+    }
+    (by_index, by_curves)
+}
+
+/// Indices of the sketch's closed 3D loops (#741, #34059): `profiles_3d: [0, 2]`, as listed by
 /// `sketch.inspect`; 1…128 of them, none when the field is absent.
 pub(super) fn profiles_3d_param(p: &Value, cmd: &str) -> Result<Vec<usize>> {
     let Some(v) = p.get("profiles_3d") else { return Ok(Vec::new()) };
