@@ -134,6 +134,9 @@ pub const OCCURRENCES: Accept = 131072;
 pub const CLOUD_POINTS: Accept = 262144;
 /// The place on a sketch curve where it is clicked, picked as a point of no body (#37017).
 pub const CURVE_PLACES: Accept = 524288;
+/// Dimensions of annotation planes, picked by their value text in the view: a `SketchConstraint`
+/// named `"<plane id>:<dimension id>"`, as a constraint's id is its own sketch's.
+pub const DIMENSIONS: Accept = 2_097_152;
 /// Cut faces of the section on show, their edges and corners (#6620): not a body's own, so only
 /// what measures takes them.
 pub const CUT_FACES: Accept = 1_048_576;
@@ -773,6 +776,7 @@ mod shared_geometry_baseline_tests {
             CONSTRUCTION_POINTS,
             SNAP_POINTS,
             CURVE_PLACES,
+            DIMENSIONS,
             CUT_FACES,
             CUT_EDGES,
             CUT_VERTICES,
