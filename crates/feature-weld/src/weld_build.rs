@@ -7781,7 +7781,6 @@ fn corner_with_openings(
     cut_back: bool,
 ) -> Option<StraightCorner> {
     let body = |i: usize| parts[on[i].0].1;
-    let touches = |i: usize, p: [f64; 3]| body(i).face_within(p.into(), TOUCH).ok().flatten().is_some();
     let dip = match face {
         FilletFace::Concave { depth } => depth,
         _ => 0.0,
@@ -7801,49 +7800,23 @@ fn corner_with_openings(
         None if cut_back => vec![[from, to]],
         None => return None,
     };
-    // a toe on its part, or in its material where the face rises past the flat (an I-beam web's
-    // root radius under the toe, item 23: the bead runs onto it); a toe in the air, past a
-    // sheet's edge, is not
-    let toe_held = |i: usize, p: [f64; 3]| touches(i, p) || matches!(body(i).classify_point(p.into()), Ok(solidcraft_kernel::PointClass::Inside));
     let touch_span = solidcraft_profile::span("weld", "quick_fillet_touches");
     // the faces meet, and each leg (and its run-out) lies on its part, at both ends and in the middle
     let run = run_out.unwrap_or(0.0);
-    let holds = |t: f64| {
-        let at = vadd(root, vscale(along, t));
-        let on_both = touches(0, vadd(at, vscale(ta, 0.02))) && touches(1, vadd(at, vscale(tb, 0.02)));
-        on_both && toe_held(0, vadd(at, vscale(ta, (z1 + run) * 0.98))) && toe_held(1, vadd(at, vscale(tb, (z2 + run) * 0.98)))
-    };
-    // (`holds` at `places`, each part asked once for all its points)
-    let all_hold = |places: &[f64]| {
-        let at: Vec<[f64; 3]> = places.iter().map(|&t| vadd(root, vscale(along, t))).collect();
-        [(0, ta, z1), (1, tb, z2)].into_iter().all(|(i, way, leg)| {
-            let step = |far: f64| at.iter().map(move |&p| Vec3::from(vadd(p, vscale(way, far))));
-            let points: Vec<Vec3> = step(0.02).chain(step((leg + run) * 0.98)).collect();
-            let Ok(on) = body(i).points_within_faces(&points, TOUCH) else { return false };
-            let inside = |p: Vec3| matches!(body(i).classify_point(p), Ok(solidcraft_kernel::PointClass::Inside));
-            on.len() == points.len() && on.iter().zip(&points).enumerate().all(|(k, (on, p))| *on || (k >= at.len() && inside(*p)))
-        })
-    };
+    let legs = between_openings::Legs { bodies: [body(0), body(1)], root, along, ways: [ta, tb], legs: [z1 + run, z2 + run] };
+    let holds = |t: f64| legs.hold(&[t]).first() == Some(&true);
     let middle = |[a, b]: [f64; 2]| (a + b) / 2.0;
     // (an opening wider under a toe than at the joint: the stretch stops where the leg does, and one
     // with no room for the leg is left out)
     let count = runs.len();
-    let mut k = 0;
-    runs.retain_mut(|run| {
-        k += 1;
-        let ([a, b], mid) = (*run, middle(*run));
-        let end = |at: f64, way: f64, far: f64| pulled_in(at, way, mid, holds).or_else(|| pulled_far_in(at, way, far, holds));
-        let from = if k > 1 { end(a, 1.0, b) } else { Some(a) };
-        let to = if k < count { end(b, -1.0, a) } else { Some(b) };
-        let (Some(from), Some(to)) = (from, to) else { return false };
-        *run = [from, to];
-        to - from > 2.0 * PULL_IN[0]
-    });
+    if count > 1 {
+        runs = legs.pulled_runs(&runs, [false, false]).into_iter().filter(|[a, b]| b - a > 2.0 * PULL_IN[0]).collect();
+    }
     let (first, last) = (runs.first().copied()?, runs.last().copied()?);
     let (from, to) = (first[0], last[1]);
     let (from, to) = if cut_back && holds(middle(first)) && holds(middle(last)) {
         (pulled_in(from, 1.0, middle(first), holds)?, pulled_in(to, -1.0, middle(last), holds)?)
-    } else if all_hold(&runs.iter().flat_map(|&[a, b]| [a + 0.05, middle([a, b]), b - 0.05]).collect::<Vec<f64>>()) {
+    } else if legs.hold(&runs.iter().flat_map(|&[a, b]| [a + 0.05, middle([a, b]), b - 0.05]).collect::<Vec<f64>>()).iter().all(|held| *held) {
         (from, to)
     } else {
         return None;
@@ -8248,37 +8221,71 @@ const END_FIT: f64 = 0.01;
 /// is cut back under the legs: where both legs lie on their faces (`holds`), found stepping in
 /// towards the `middle` and then halving to [`END_FIT`].
 fn pulled_in(at: f64, way: f64, middle: f64, holds: impl Fn(f64) -> bool) -> Option<f64> {
-    let i = PULL_IN.iter().take_while(|d| (at + way * **d - middle) * way < 0.0).position(|d| holds(at + way * d))?;
-    let mut good = PULL_IN[i];
-    let mut bad = if i == 0 { good } else { PULL_IN[i - 1] };
-    while good - bad > END_FIT {
-        let mid = (bad + good) / 2.0;
-        if holds(at + way * mid) {
-            good = mid;
-        } else {
-            bad = mid;
-        }
-    }
-    // (checked PULL_IN[0] in from the bead's end)
-    Some(at + way * (good - PULL_IN[0]))
+    pulled_in_each(&[(at, way, middle)], |asked| asked.iter().map(|&t| holds(t)).collect()).pop()?
 }
 
-/// [`pulled_in`] where the legs first lie on their faces farther in than it looks, up to the stretch's
-/// other end `far`: beside a hole much wider under a toe than at the joint.
-/// shortcut: a place for the legs shorter than 1/64 of the stretch may be missed.
-fn pulled_far_in(at: f64, way: f64, far: f64, holds: impl Fn(f64) -> bool) -> Option<f64> {
-    let step = (far - at) * way / 64.0;
-    let k = (1..64).map(f64::from).find(|k| holds(at + way * k * step))?;
-    let (mut bad, mut good) = ((k - 1.0) * step, k * step);
-    // (a fixed count: far enough out no number lies between two that are farther apart than that)
-    for _ in 0..64 {
-        if good - bad <= END_FIT {
+/// [`pulled_in`] for many ends `(at, way, middle)`, `holds` asked once a step for all of them.
+fn pulled_in_each(ends: &[(f64, f64, f64)], holds: impl Fn(&[f64]) -> Vec<bool>) -> Vec<Option<f64>> {
+    // (each end's bracket: the last step that did not hold and the first that did)
+    let mut found: Vec<Option<[f64; 2]>> = vec![None; ends.len()];
+    let mut before = PULL_IN[0];
+    for step in PULL_IN {
+        let (which, asked): (Vec<usize>, Vec<f64>) = ends
+            .iter()
+            .enumerate()
+            .filter(|&(i, &(at, way, middle))| found[i].is_none() && (at + way * step - middle) * way < 0.0)
+            .map(|(i, &(at, way, _))| (i, at + way * step))
+            .unzip();
+        if asked.is_empty() {
             break;
         }
-        let mid = (bad + good) / 2.0;
-        if holds(at + way * mid) { good = mid } else { bad = mid }
+        for (i, held) in which.into_iter().zip(holds(&asked)) {
+            if held {
+                found[i] = Some([before, step]);
+            }
+        }
+        before = step;
     }
-    Some(at + way * (good - PULL_IN[0]).max(0.0))
+    halved(ends.iter().map(|&(at, way, _)| (at, way)).zip(&mut found), &holds);
+    // (checked PULL_IN[0] in from the bead's end)
+    ends.iter().zip(found).map(|(&(at, way, _), found)| Some(at + way * (found?[1] - PULL_IN[0]))).collect()
+}
+
+/// Halves each bracket `[bad, good]` (distances in from `at` along `way`) to [`END_FIT`], all together.
+fn halved<'a>(ends: impl Iterator<Item = ((f64, f64), &'a mut Option<[f64; 2]>)>, holds: &impl Fn(&[f64]) -> Vec<bool>) {
+    let mut open: Vec<(f64, f64, &mut [f64; 2])> = ends.filter_map(|((at, way), found)| Some((at, way, found.as_mut()?))).collect();
+    // (a fixed count: far enough out no number lies between two that are farther apart than that)
+    for _ in 0..64 {
+        open.retain(|(_, _, [bad, good])| *good - *bad > END_FIT);
+        if open.is_empty() {
+            break;
+        }
+        let asked: Vec<f64> = open.iter().map(|(at, way, [bad, good])| at + way * ((bad + good) / 2.0)).collect();
+        for ((_, _, [bad, good]), held) in open.iter_mut().zip(holds(&asked)) {
+            let mid = (*bad + *good) / 2.0;
+            if held { *good = mid } else { *bad = mid }
+        }
+    }
+}
+
+/// [`pulled_in_each`] where the legs first lie on their faces farther in than it looks, up to the
+/// stretch's other end `far` (each `(at, way, far)`): beside a hole much wider under a toe than at the
+/// joint.
+/// shortcut: a place for the legs shorter than 1/64 of the stretch may be missed.
+fn pulled_far_in_each(ends: &[(f64, f64, f64)], holds: impl Fn(&[f64]) -> Vec<bool>) -> Vec<Option<f64>> {
+    let step = |&(at, way, far): &(f64, f64, f64)| (far - at) * way / 64.0;
+    let asked: Vec<f64> = ends.iter().flat_map(|end| (1..64).map(move |k| end.0 + end.1 * f64::from(k) * step(end))).collect();
+    let held = holds(&asked);
+    let mut found: Vec<Option<[f64; 2]>> = ends
+        .iter()
+        .zip(held.chunks(63))
+        .map(|(end, held)| {
+            let k = held.iter().position(|held| *held)? as f64;
+            Some([k * step(end), (k + 1.0) * step(end)])
+        })
+        .collect();
+    halved(ends.iter().map(|&(at, way, _)| (at, way)).zip(&mut found), &holds);
+    ends.iter().zip(found).map(|(&(at, way, _), found)| Some(at + way * (found?[1] - PULL_IN[0]).max(0.0))).collect()
 }
 
 /// How far a fillet's leg may reach on the lower of a straight joint's two flat faces ([`leg_room`]).

@@ -2348,14 +2348,34 @@ fn a_fillet_past_two_holes_or_up_to_one_at_its_end_is_built() {
 /// free; and the search ends on a stretch so long that no number lies between two 0.01 apart.
 #[test]
 fn the_search_for_where_the_legs_lie_ends_on_any_length() {
+    let pulled_far_in = |at: f64, way: f64, far: f64, holds: &dyn Fn(f64) -> bool| {
+        super::pulled_far_in_each(&[(at, way, far)], |asked| asked.iter().map(|&t| holds(t)).collect()).pop().unwrap()
+    };
     let from = |start: f64| move |t: f64| t >= start;
-    let end = super::pulled_far_in(0.0, 1.0, 100.0, from(37.3)).unwrap();
+    let end = pulled_far_in(0.0, 1.0, 100.0, &from(37.3)).unwrap();
     assert!((37.25..=37.26).contains(&end), "{end}");
-    let end = super::pulled_far_in(100.0, -1.0, 0.0, |t| t <= 62.7).unwrap();
+    let end = pulled_far_in(100.0, -1.0, 0.0, &|t| t <= 62.7).unwrap();
     assert!((62.74..=62.75).contains(&end), "{end}");
-    let end = super::pulled_far_in(0.0, 1.0, 1e18, from(3.3e17)).unwrap();
+    let end = pulled_far_in(0.0, 1.0, 1e18, &from(3.3e17)).unwrap();
     assert!((end - 3.3e17).abs() < 1e3, "{end}");
-    assert_eq!(super::pulled_far_in(0.0, 1.0, 1e18, |_| false), None);
+    assert_eq!(pulled_far_in(0.0, 1.0, 1e18, &|_| false), None);
+}
+
+/// Many ends pulled in together stop where each one alone does: at a step, between two, or nowhere.
+#[test]
+fn ends_pulled_in_together_stop_where_each_alone_does() {
+    let ends = [(0.0, 1.0, 50.0), (100.0, -1.0, 50.0), (0.0, 1.0, 0.7), (200.0, 1.0, 250.0), (300.0, 1.0, 350.0)];
+    // (legs lie from 3.3 on, up to 99.8, from 200 on; nowhere past 300)
+    let holds = |t: f64| (3.3..=99.8).contains(&t) || (200.0..290.0).contains(&t);
+    let together = super::pulled_in_each(&ends, |asked| asked.iter().map(|&t| holds(t)).collect());
+    let alone: Vec<Option<f64>> = ends.iter().map(|&(at, way, middle)| super::pulled_in(at, way, middle, holds)).collect();
+    assert_eq!(together, alone);
+    for (found, want) in together.into_iter().zip([Some(3.25), Some(99.85), None, Some(200.0), None]) {
+        match (found, want) {
+            (Some(found), Some(want)) => assert!((found - want).abs() < 0.011, "{found}, not {want}"),
+            (found, want) => assert_eq!(found, want),
+        }
+    }
 }
 
 /// B14-1: a bar of radius 25 on a plate, legs 5, a slot through the plate from under the bar out past

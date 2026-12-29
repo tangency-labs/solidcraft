@@ -5,8 +5,8 @@ use solidcraft_kernel::api::{Vec2, Vec3};
 use solidcraft_kernel::{Body, PointClass};
 
 use super::{
-    CornerLine, StraightCorner, TOUCH, arr, corner_line, cross, direct, dot, joint_faces, pulled_far_in, pulled_in, straight_section, vadd, vscale,
-    vsub,
+    CornerLine, StraightCorner, TOUCH, arr, corner_line, cross, direct, dot, joint_faces, pulled_far_in_each, pulled_in_each, straight_section, vadd,
+    vscale, vsub,
 };
 use crate::weld_fillet::{FilletFace, FilletPick, FilletSize};
 
@@ -14,6 +14,86 @@ use crate::weld_fillet::{FilletFace, FilletPick, FilletSize};
 const TOE_ASKED: f64 = 0.98;
 /// How far past a joint's end a part is looked for, to tell an opening there from the part's own end (mm).
 const PAST: f64 = 0.3;
+
+/// Where each of `points` lies against `body`, asked all at once. One the kernel cannot tell is `None`.
+fn classes(body: &Body, points: &[Vec3]) -> Vec<Option<PointClass>> {
+    if points.is_empty() {
+        return Vec::new();
+    }
+    match body.classify_points(points) {
+        Ok(found) if found.len() == points.len() => found.into_iter().map(Some).collect(),
+        // (one it refuses is no answer for the others)
+        _ => points.iter().map(|&p| body.classify_point(p).ok()).collect(),
+    }
+}
+
+/// The legs of a fillet along a straight joint of two `bodies`: its line from `root` `along`, and the way
+/// out on each part with the leg there.
+pub(super) struct Legs<'a> {
+    pub(super) bodies: [&'a Body; 2],
+    pub(super) root: [f64; 3],
+    pub(super) along: [f64; 3],
+    pub(super) ways: [[f64; 3]; 2],
+    pub(super) legs: [f64; 2],
+}
+
+impl Legs<'_> {
+    /// The point `out` from the joint on part `i`, `t` along it.
+    fn at(&self, t: f64, i: usize, out: f64) -> Vec3 {
+        Vec3::from(vadd(self.root, vadd(vscale(self.along, t), vscale(self.ways[i], out))))
+    }
+
+    /// Whether both parts lie beside the joint and each toe lies on its part at each of `places`. A toe in
+    /// its part's material holds too, where the face rises past the flat (an I-beam web's root radius under
+    /// the toe, item 23: the bead runs onto it); one in the air, past a sheet's edge, does not. Each part
+    /// is asked once for all its points.
+    pub(super) fn hold(&self, places: &[f64]) -> Vec<bool> {
+        let mut held = vec![true; places.len()];
+        for (out, inside) in [([0.02; 2], false), (self.legs.map(|leg| leg * TOE_ASKED), true)] {
+            for (i, body) in self.bodies.iter().enumerate() {
+                let which: Vec<usize> = (0..places.len()).filter(|&k| held[k]).collect();
+                let points: Vec<Vec3> = which.iter().map(|&k| self.at(places[k], i, out[i])).collect();
+                let found = body.points_within_faces(&points, TOUCH).unwrap_or_default();
+                let on = |n: usize| found.get(n) == Some(&true);
+                let off: Vec<Vec3> = points.iter().enumerate().filter(|&(n, _)| inside && !on(n)).map(|(_, &p)| p).collect();
+                let mut off = classes(body, &off).into_iter();
+                for (n, k) in which.into_iter().enumerate() {
+                    held[k] = on(n) || inside && off.next() == Some(Some(PointClass::Inside));
+                }
+            }
+        }
+        held
+    }
+
+    /// `runs` with each end pulled in to where the legs lie on their parts, without those that have no
+    /// such place. The joint's own two ends only where `ends` says so.
+    pub(super) fn pulled_runs(&self, runs: &[[f64; 2]], ends: [bool; 2]) -> Vec<[f64; 2]> {
+        let hold = |places: &[f64]| self.hold(places);
+        let last = runs.len().saturating_sub(1);
+        // (each end to pull in: its run, which end of it, from where, which way, and the run's other end)
+        let pulled: Vec<(usize, usize, f64, f64, f64)> = runs
+            .iter()
+            .enumerate()
+            .flat_map(|(k, &[a, b])| [(k, 0, a, 1.0, b), (k, 1, b, -1.0, a)])
+            .filter(|&(k, end, ..)| !(k == 0 && end == 0 && !ends[0] || k == last && end == 1 && !ends[1]))
+            .collect();
+        let near: Vec<(f64, f64, f64)> = pulled.iter().map(|&(_, _, at, way, far)| (at, way, (at + far) / 2.0)).collect();
+        let mut found = pulled_in_each(&near, hold);
+        let missed: Vec<usize> = (0..pulled.len()).filter(|&n| found[n].is_none()).collect();
+        let far: Vec<(f64, f64, f64)> = missed.iter().map(|&n| (pulled[n].2, pulled[n].3, pulled[n].4)).collect();
+        for (n, end) in missed.into_iter().zip(pulled_far_in_each(&far, hold)) {
+            found[n] = end;
+        }
+        let mut out: Vec<Option<[f64; 2]>> = runs.iter().copied().map(Some).collect();
+        for ((k, end, ..), found) in pulled.into_iter().zip(found) {
+            match (&mut out[k], found) {
+                (Some(run), Some(t)) => run[end] = t,
+                (run, _) => *run = None,
+            }
+        }
+        out.into_iter().flatten().collect()
+    }
+}
 
 /// A straight joint's line with the stretches a fillet lies on, and which of the two parts one of its toes
 /// is off of within them.
@@ -43,13 +123,13 @@ fn stretches(pick: &FilletPick, parts: &[(&str, &Body)], size: FilletSize, face:
         FilletSize::Throat(a) => [(a + dip) / half; 2],
     };
     let whole = direct::straight_runs(bodies, root, along, ways, [from, to])?;
-    let at = |t: f64, i: usize, out: f64| Vec3::from(vadd(root, vadd(vscale(along, t), vscale(ways[i], out))));
+    let asked = Legs { bodies, root, along, ways, legs };
+    let at = |t: f64, i: usize, out: f64| asked.at(t, i, out);
     let beside = |t: f64, i: usize| bodies[i].face_within(at(t, i, 0.02), TOUCH).ok().flatten().is_some();
     let toe = |t: f64, i: usize| {
         let p = at(t, i, TOE_ASKED * legs[i]);
         bodies[i].face_within(p, TOUCH).ok().flatten().is_some() || matches!(bodies[i].classify_point(p), Ok(PointClass::Inside))
     };
-    let holds = |t: f64| [0, 1].iter().all(|&i| beside(t, i) && toe(t, i));
     // whether part `i` is opened at the joint's end `t`: gone just past it, or `cut` in the joint's own line
     // before it (the hole may close right at the end), and its face there again beyond
     let opened = |i: usize, t: f64, way: f64, cut: bool| {
@@ -76,14 +156,7 @@ fn stretches(pick: &FilletPick, parts: &[(&str, &Body)], size: FilletSize, face:
     if !cut {
         return None;
     }
-    let runs: Vec<[f64; 2]> = whole
-        .iter()
-        .filter_map(|&[a, b]| {
-            let end = |t: f64, way: f64, far: f64| pulled_in(t, way, (a + b) / 2.0, holds).or_else(|| pulled_far_in(t, way, far, holds));
-            Some([end(a, 1.0, b)?, end(b, -1.0, a)?])
-        })
-        .filter(|[a, b]| b - a > 0.1)
-        .collect();
+    let runs: Vec<[f64; 2]> = asked.pulled_runs(&whole, [true, true]).into_iter().filter(|[a, b]| b - a > 0.1).collect();
     // (asked at least every millimetre, 512 places a stretch at most)
     let places: Vec<f64> = runs
         .iter()
@@ -95,7 +168,8 @@ fn stretches(pick: &FilletPick, parts: &[(&str, &Body)], size: FilletSize, face:
     let off = [0, 1].map(|i| {
         let toes: Vec<Vec3> = places.iter().map(|&t| at(t, i, TOE_ASKED * legs[i])).collect();
         let Ok(on) = bodies[i].points_within_faces(&toes, TOUCH) else { return false };
-        on.iter().zip(&toes).any(|(on, &p)| !on && matches!(bodies[i].classify_point(p), Ok(PointClass::Outside)))
+        let off: Vec<Vec3> = on.iter().zip(&toes).filter(|(on, _)| !**on).map(|(_, &p)| p).collect();
+        classes(bodies[i], &off).contains(&Some(PointClass::Outside))
     });
     (!runs.is_empty()).then_some(Stretches { line, legs, runs, off })
 }
