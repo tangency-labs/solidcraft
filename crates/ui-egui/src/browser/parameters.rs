@@ -28,6 +28,8 @@ pub(super) struct Folder {
     /// A value sent to a change that still computes or waits its turn, and that change's serial:
     /// its row shows what was typed, and its field opens again when the change is refused.
     sent: Option<(u64, Edit)>,
+    /// What was typed for a change that was refused: its field opens with it once its row is shown.
+    refused: Option<Edit>,
 }
 
 /// One parameter as its row shows it.
@@ -129,15 +131,21 @@ pub(super) fn rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, acts: 
     if let Some(at) = r.secondary {
         acts.menu = Some((at, Target::Parameters));
     }
-    let uid = app.session.uid;
     if !open {
-        app.tree.parameters = Folder::default();
+        app.tree.parameters.hide();
         return;
     }
+    let uid = app.session.uid;
     let listed = list(app);
     // A change given up while it waited (Cancel in the operations panel) has no outcome to wait for.
     if app.tree.parameters.sent.as_ref().is_some_and(|(serial, e)| e.session != uid || !app.heavy_waiting(*serial)) {
         app.tree.parameters.sent = None;
+    }
+    // Unless another value is typed by now.
+    if let Some(refused) = app.tree.parameters.refused.take()
+        && app.tree.parameters.edit.is_none()
+    {
+        app.tree.parameters.edit = Some(refused);
     }
     let mut edited = false;
     for parameter in listed.iter() {
@@ -236,14 +244,14 @@ fn field(app: &mut SolveApp, ui: &mut egui::Ui, label: Rect, parameter: &Shown) 
     }
 }
 
-/// The change `serial` has run: one refused opens its value's field again with what was typed,
-/// unless another value is typed by now.
+/// The change `serial` has run: one refused opens its value's field again with what was typed, at
+/// once or when its row is shown again.
 pub(crate) fn heavy_finished(app: &mut SolveApp, serial: u64, refused: bool) {
     let folder = &mut app.tree.parameters;
     let Some((_, mut edit)) = folder.sent.take_if(|(sent, _)| *sent == serial) else { return };
-    if refused && folder.edit.is_none() {
+    if refused {
         edit.focused = false;
-        folder.edit = Some(edit);
+        folder.refused = Some(edit);
     }
 }
 

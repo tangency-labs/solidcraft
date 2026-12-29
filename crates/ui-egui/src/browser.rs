@@ -2559,6 +2559,7 @@ fn rows_scrolling(app: &mut SolveApp, ui: &mut egui::Ui, acts: &mut Actions, shr
         if app.tree.search.hits().is_some_and(|h| h.total() == 0) {
             // No rows are drawn, so no click outside them would hand the keyboard back.
             app.tree.content.current_mut().browser.release_keyboard();
+            app.tree.parameters.hide();
             return;
         }
     }
@@ -2809,6 +2810,7 @@ fn component_rows_inner(
     root: &mut cache::Node,
 ) {
     if id == 0 && crate::render_workspace::active(app) {
+        app.tree.parameters.hide();
         let Some(slot) = root.folders.first_mut() else { return };
         let data = slot.get_or_insert_with(|| cache.folder(app, id, None, "bodies"));
         folder_rows_at(app, rows, id, None, "bodies", depth.saturating_sub(1), acts, data);

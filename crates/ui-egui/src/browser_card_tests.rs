@@ -896,30 +896,45 @@ fn a_text_parameter_is_kept_as_typed_in_the_browser() {
     assert!(tips(&h).iter().any(|tip| tip == "stock = \"PART-\" + number(width, 0)"), "{:?}", tips(&h));
 }
 
-/// #5298: a value typed in the Browser is given up when its row goes out of sight, so the arrows
-/// move through the rows again.
+/// #5298: a value typed in the Browser is given up when its row goes out of sight (the design
+/// folded, a search that finds nothing, Render), so the arrows move through the rows again.
 #[test]
-fn folding_the_design_gives_up_a_parameters_value() {
-    let mut h = parameters_folder(&[("width", "40 mm", "mm")]);
-    type_parameter(&mut h, "width", &[json!({"text":"no_such_name"}), json!({"key":"Enter"})]);
-    assert!(h.app.tree.parameters.editing(), "a refused value stays open");
-    crate::browser::toggle(&mut h.app, "c0", true);
-    h.frames(2);
-    assert!(handle_at("row:parameters").is_none(), "the design is folded");
-    assert!(!h.app.tree.parameters.editing());
+fn a_parameters_value_out_of_sight_is_given_up() {
+    for way in ["design", "folder", "search", "render"] {
+        let mut h = parameters_folder(&[("width", "40 mm", "mm")]);
+        type_parameter(&mut h, "width", &[json!({"text":"no_such_name"}), json!({"key":"Enter"})]);
+        assert!(h.app.tree.parameters.editing(), "a refused value stays open");
+        match way {
+            "design" => crate::browser::toggle(&mut h.app, "c0", true),
+            "folder" => crate::browser::toggle(&mut h.app, "parameters", false),
+            "search" => {
+                h.app.tree.search.show();
+                h.app.tree.search.text = "zzzz".into();
+            }
+            _ => drop(h.call("ui.workspace", json!({"workspace": "render"}))),
+        }
+        h.frames(3);
+        assert!(handle_at("row:parameter:width").is_none(), "{way}: the row is gone");
+        assert!(!h.app.tree.parameters.editing(), "{way}");
+    }
 }
 
 /// #5298: a value typed while another change computes shows in its row, and its field opens again
 /// when it is refused in the end.
 #[test]
 fn a_waiting_parameters_value_comes_back_when_it_is_refused() {
-    for (value, refused) in [("no_such_name", true), ("60 mm", false)] {
+    for (value, refused, folded) in [("no_such_name", true, false), ("60 mm", false, false), ("no_such_name", true, true), ("60 mm", false, true)] {
         let mut h = parameters_folder(&[("width", "40 mm", "mm")]);
         let (job, _hold) = crate::deferred::Deferred::held("parameters.change");
         let first = job.serial;
         h.app.deferred = Some(job);
         type_parameter(&mut h, "width", &[json!({"text":value}), json!({"key":"Enter"})]);
         assert!(handle_at("parameter_value:width").is_none() && painted(&h, "parameter:width", value), "{value} waits in its row");
+        // The folder may be closed by the time the change has run.
+        if folded {
+            crate::browser::toggle(&mut h.app, "parameters", false);
+            h.frames(2);
+        }
         crate::operations::cancel(&mut h.app, &format!("history:{first}")).unwrap();
         for _ in 0..400 {
             h.frames(1);
@@ -929,6 +944,11 @@ fn a_waiting_parameters_value_comes_back_when_it_is_refused() {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         h.frames(2);
+        if folded {
+            assert!(!h.app.tree.parameters.editing(), "{value}: nothing is typed out of sight");
+            crate::browser::toggle(&mut h.app, "parameters", false);
+            h.frames(2);
+        }
         assert_eq!(handle_at("parameter_value:width").is_some(), refused, "{value}");
         assert_eq!(h.app.session.doc.param("width").unwrap().expr, if refused { "40 mm" } else { "60 mm" });
         assert!(painted(&h, "parameter:width", value), "{value} is shown still");
