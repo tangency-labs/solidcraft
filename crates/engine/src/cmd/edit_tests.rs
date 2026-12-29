@@ -2154,6 +2154,55 @@ fn remove_plate_step(s: &mut Session) {
 }
 
 #[test]
+fn inspect_pick_replays_an_isolated_prefix_with_the_session_cache_and_validation() {
+    use solidcraft_kernel::Validation;
+    let mut s = Session::default();
+    checkpoint_plate(&mut s, json!([[100, 40, 7]]));
+    let marker = s.doc.marker;
+    let mut prefix = (*s.doc).clone();
+    prefix.marker = Some(2);
+    for mode in [Validation::Off, Validation::EachStep, Validation::EachFeature] {
+        s.set_validation(mode);
+        let model = crate::cmd::pick_history::replay(&s, &prefix);
+        assert_eq!(model.validation(), mode);
+        assert!(Arc::ptr_eq(&model.cache, &s.model.cache));
+        assert!(model.result(2).unwrap().error.is_none());
+        assert_eq!(s.doc.marker, marker);
+    }
+}
+
+#[test]
+fn inspect_pick_worker_returns_evidence_without_restoring_the_checkpoint() {
+    use crate::browser_ahead::{Mirror, pick_answer, pick_request};
+    let mut s = Session::default();
+    s.set_validation(solidcraft_kernel::Validation::Off);
+    checkpoint_plate(&mut s, json!([[100, 40, 7]]));
+    let checkpoint = s.checkpoint();
+    remove_plate_step(&mut s);
+    let broken = s.checkpoint();
+    let original = s.doc.clone();
+    let mut worker = Mirror::default();
+    let mut p = json!({"feature":"Corner rounds","index":0,"checkpoint":checkpoint,"path":[],"outline":true});
+    let request = pick_request(&s, &p).unwrap();
+    let reply = worker.answer(&request).unwrap();
+    let found = pick_answer(&reply).unwrap();
+    let direct = run(&mut s, "timeline.inspect_pick", p.clone());
+    assert_eq!(found.checkpoint, checkpoint);
+    assert_eq!(direct["name"], found.name);
+    assert_eq!(direct["source_feature"], found.source_feature);
+    assert_eq!(direct["point_mm"], json!(found.point_mm));
+    assert!(found.before.iter().any(|line| line.picked));
+    assert!(!found.now.is_empty() && found.now.iter().all(|line| !line.picked));
+    assert!(worker.answer(&request[..request.len() - 1]).is_err());
+    assert!(pick_answer(&reply[..reply.len() - 1]).is_err());
+    p["checkpoint"] = json!(broken);
+    assert!(pick_answer(&worker.answer(&pick_request(&s, &p).unwrap()).unwrap()).is_err());
+    p["checkpoint"] = json!(s.internal_checkpoint());
+    assert!(pick_request(&s, &p).is_err());
+    assert!(Arc::ptr_eq(&s.doc, &original));
+}
+
+#[test]
 fn inspect_pick_uses_the_checkpoint_input_and_leaves_history_alone() {
     let mut s = Session::default();
     let absent = s.checkpoint();
@@ -2251,6 +2300,9 @@ fn inspect_pick_requires_the_same_placed_source() {
     assert_eq!(hit["source_feature"], original["source_feature"]);
     assert_eq!(hit["path"], json!([copy]));
     assert_eq!(hit["point_mm"], json!([100.0, 40.0, 97.0]));
+    s.pending_moves.insert(copy, shift);
+    assert!(crate::browser_ahead::pick_request(&s, &p).is_err());
+    s.pending_moves.remove(&copy);
     s.doc_mut().occurrences.retain(|o| o.id != copy);
     s.refresh();
     assert!(s.execute(cmd, &p).is_err());

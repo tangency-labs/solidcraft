@@ -6776,10 +6776,6 @@ impl SolveApp {
             if first_pass || !crate::viewport_status::enabled(self) {
                 self.esc_handled = false;
             }
-            if self.pick_history.is_some() && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
-                self.pick_history = None;
-                self.esc_handled = true;
-            }
             if parts_library::takes_esc(ctx) {
                 self.esc_handled = true;
             }

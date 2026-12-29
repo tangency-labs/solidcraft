@@ -51,13 +51,17 @@ fn single<T>(mut hits: impl Iterator<Item = T>) -> Option<T> {
 
 // Count exact stored names before asking for the location. A convenient point, a
 // successor on another solid or a tie broken by enumeration is not evidence.
-fn resolve<'a>(doc: &Document, state: &'a ModelState, component: u64, p: &Pick<'_>) -> Result<(&'a ModelBody, usize, Vec3)> {
+fn resolve<'a>(doc: &Document, state: &'a ModelState, component: u64, p: &Pick<'_>, outline: bool) -> Result<(&'a ModelBody, usize, Vec3)> {
     let mut found = None;
     for b in &state.bodies {
         if b.body.is_mesh() || doc.model_body_component(b) != component || p.owner.is_some_and(|n| n != b.name.as_str()) {
             continue;
         }
         let edge = p.input == "edges";
+        // Edge naming also reads the polylines. Bound that first read, not only the drawing.
+        if edge && outline {
+            samples(b)?;
+        }
         let names = if edge { std::sync::Arc::new(naming::edge_names(b)) } else { naming::face_names(b) };
         let mut hits = names.iter().enumerate().filter(|(_, n)| n.as_str() == p.name);
         let Some((index, _)) = hits.next() else { continue };
@@ -80,26 +84,28 @@ fn world(frame: &Mat, p: Vec3) -> [f64; 3] {
     [p.x, p.y, p.z]
 }
 
+type Samples = std::sync::Arc<Vec<(Vec<u32>, Vec<Vec3>)>>;
+
+fn samples(b: &ModelBody) -> Result<Samples> {
+    b.body.bounded_edge_faces_and_points(100_000, solidcraft_doc::progress::cancelled).ok_or_else(|| {
+        bad(COMMAND, if solidcraft_doc::progress::cancelled() { "comparison cancelled" } else { "cannot sample this outline within the point limit" })
+    })
+}
+
 fn lines(b: &ModelBody, frame: &Mat, highlight: Option<(&str, usize)>) -> Result<Vec<PickLine>> {
-    let mut left = 100_000usize;
-    if b.body.edge_count() > left {
-        return Err(bad(COMMAND, "the body is too large for a comparison outline"));
-    }
-    b.body
-        .edge_faces_and_points()
-        .into_iter()
+    samples(b)?
+        .iter()
         .enumerate()
         .map(|(i, (faces, points))| {
             if solidcraft_doc::progress::cancelled() {
                 return Err(bad(COMMAND, "comparison cancelled"));
             }
-            left = left.checked_sub(points.len().max(1)).ok_or_else(|| bad(COMMAND, "the body is too large for a comparison outline"))?;
             let picked = match highlight {
                 Some(("edges", index)) => i == index,
                 Some((_, index)) => faces.iter().any(|f| *f as usize == index),
                 None => false,
             };
-            Ok(PickLine { picked, points: points.into_iter().map(|p| world(frame, p)).collect() })
+            Ok(PickLine { picked, points: points.iter().map(|&p| world(frame, p)).collect() })
         })
         .collect()
 }
@@ -110,17 +116,32 @@ pub(super) fn run(s: &mut Session, params: &Value) -> Result<Value> {
     serde_json::to_value(result).map_err(|e| bad(COMMAND, e.to_string()))
 }
 
+pub(super) fn replay(s: &Session, prefix: &Document) -> Model {
+    let mut model = Model::new();
+    model.set_validation(s.validation());
+    model.cache = s.model.cache.clone();
+    model.evaluate(prefix);
+    model
+}
+
+pub(crate) fn saved(s: &Session, checkpoint: u64) -> Result<&crate::Checkpoint> {
+    s.checkpoints
+        .iter()
+        .find(|c| c.id == checkpoint && !c.internal && c.document_id == s.document_id)
+        .ok_or_else(|| bad(COMMAND, "no such user checkpoint of this design"))
+}
+
 fn compare(s: &Session, request: InspectPickParams) -> Result<PickEvidence> {
+    let saved = saved(s, request.checkpoint.0)?;
+    compare_at(s, request, &saved.doc, |id| saved.pending_moves.contains_key(id) || s.pending_moves.contains_key(id))
+}
+
+/// The page checks uncaptured moves before sending the two saved documents to its worker.
+pub(crate) fn compare_at(s: &Session, request: InspectPickParams, doc: &Document, pending: impl Fn(&u64) -> bool) -> Result<PickEvidence> {
     let InspectPickParams { feature, index, checkpoint: CheckpointId(checkpoint), path, outline } = request;
     let id = super::edit::feature_id(s, Some(&feature.0), COMMAND)?;
     let current = s.doc.feature(id).ok_or_else(|| bad(COMMAND, "feature unavailable"))?;
     let now = pick(current, index).ok_or_else(|| bad(COMMAND, "no named face or edge at this input index"))?;
-    let saved = s
-        .checkpoints
-        .iter()
-        .find(|c| c.id == checkpoint && !c.internal && c.document_id == s.document_id)
-        .ok_or_else(|| bad(COMMAND, "no such user checkpoint of this design"))?;
-    let doc = &saved.doc;
     let position = doc
         .feature_index(id)
         .filter(|i| doc.marker.is_none_or(|m| *i < m))
@@ -150,20 +171,19 @@ fn compare(s: &Session, request: InspectPickParams) -> Result<PickEvidence> {
     };
     let placement = doc.path_transform(component, &path).ok_or_else(|| bad(COMMAND, "invalid checkpoint occurrence path"))?;
     let current_placement = s.doc.path_transform(component, &path).ok_or_else(|| bad(COMMAND, "the occurrence path has changed"))?;
-    if path.iter().any(|id| saved.pending_moves.contains_key(id) || s.pending_moves.contains_key(id)) {
+    if path.iter().any(pending) {
         return Err(bad(COMMAND, "the occurrence has an uncaptured move"));
     }
 
     // Stop before the consumer. Its result may itself fail because of a different pick.
-    let mut prefix = (**doc).clone();
+    let mut prefix = doc.clone();
     prefix.marker = Some(position);
-    let mut model = Model::new();
-    model.evaluate(&prefix);
+    let model = replay(s, &prefix);
     if solidcraft_doc::progress::cancelled() {
         return Err(bad(COMMAND, "comparison cancelled"));
     }
     let input = model.state();
-    let (body, topology_index, point) = resolve(doc, &input, component, &then)?;
+    let (body, topology_index, point) = resolve(doc, &input, component, &then, outline)?;
     if !model.result(body.feature).is_some_and(|r| !r.skipped && !r.stale && r.error.is_none()) {
         return Err(bad(COMMAND, "the source feature did not build at this checkpoint"));
     }
@@ -181,6 +201,9 @@ fn compare(s: &Session, request: InspectPickParams) -> Result<PickEvidence> {
     .ok_or_else(|| bad(COMMAND, "the original input body is unavailable or ambiguous"))?;
     if !s.model.result(source.feature).is_some_and(|r| !r.skipped && !r.stale && r.error.is_none()) {
         return Err(bad(COMMAND, "the current source feature did not build"));
+    }
+    if outline && now.input == "edges" {
+        samples(source)?;
     }
     let still_present = if now.input == "edges" {
         !solidcraft_doc::lost_blend_picks(&s.doc, &live, current).map_err(|e| bad(COMMAND, e.to_string()))?.contains(&index)

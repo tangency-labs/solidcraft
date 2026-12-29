@@ -1,6 +1,6 @@
 //! A comparison belongs to the report, never to the viewport selection or the undo stack.
 use crate::{SolveApp, ui_kit};
-use egui::{Pos2, Rect, Stroke, pos2, vec2};
+use egui::{Rect, Stroke, pos2, vec2};
 use serde_json::json;
 use solidcraft_engine::cmd::pick_history;
 use solidcraft_engine::doc::progress::Progress;
@@ -8,7 +8,7 @@ use solidcraft_engine::schema::edit::{PickEvidence, PickLine};
 use solidcraft_theme::Tokens;
 use std::sync::{Arc, mpsc};
 
-type Answer = Result<PickEvidence, String>;
+type Answer = solidcraft_engine::browser_ahead::PickAnswer;
 
 struct Pending {
     done: mpsc::Receiver<Answer>,
@@ -74,6 +74,30 @@ impl Panel {
         let Some(checkpoint) = self.checkpoints.get(self.checkpoint) else { return };
         let Some(path) = self.path() else { return };
         let params = json!({"feature": self.feature, "index": self.index, "path": path, "checkpoint": checkpoint, "outline": true});
+        self.answer = None;
+        self.dispatch(app, params);
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn dispatch(&mut self, app: &SolveApp, params: serde_json::Value) {
+        let request = match solidcraft_engine::browser_ahead::pick_request(&app.session, &params) {
+            Ok(request) => request,
+            Err(e) => {
+                self.answer = Some(Err(e.to_string()));
+                return;
+            }
+        };
+        let (send, done) = mpsc::channel();
+        let progress = Arc::new(Progress::default());
+        if app.browser_ahead.as_ref().is_some_and(|host| host.submit_pick(request, send, progress.clone())) {
+            self.pending = Some(Pending { done, progress });
+        } else {
+            self.answer = Some(Err("comparison worker busy or unavailable".into()));
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn dispatch(&mut self, app: &SolveApp, params: serde_json::Value) {
         let commands = [(pick_history::COMMAND.to_owned(), params)];
         let ahead = app.session.ahead_for(&commands);
         let work = move || {
@@ -81,8 +105,6 @@ impl Panel {
             let value = result.map_err(|e| e.to_string())?;
             serde_json::from_value::<PickEvidence>(value).map_err(|e| e.to_string())
         };
-        self.answer = None;
-        #[cfg(not(target_arch = "wasm32"))]
         if app.apply_off_thread.is_some() {
             let (send, done) = mpsc::channel();
             let progress = Arc::new(Progress::default());
@@ -185,39 +207,40 @@ fn draw(ui: &mut egui::Ui, result: &PickEvidence) {
     let caption = format!("{}   ({x:.3}, {y:.3}, {z:.3}) mm", result.body);
     ui_kit::text(ui, &caption, ui_kit::Text::Cell);
     let (area, _) = ui.allocate_exact_size(vec2(ui.available_width(), t.control_height * 6.0), egui::Sense::hover());
-    let project = |[x, y, z]: [f64; 3]| pos2(((x - y) * 0.8660254037844386) as f32, ((x + y) * 0.5 - z) as f32);
-    let point = project(result.point_mm);
-    let mut bounds = Rect::from_min_max(point, point);
-    for line in result.before.iter().chain(&result.now) {
-        for p in &line.points {
-            bounds.extend_with(project(*p));
-        }
+    let mut bounds = solidcraft_viewport::vec::Bounds::EMPTY;
+    for [x, y, z] in result.before.iter().chain(&result.now).flat_map(|line| line.points.iter().copied()).chain([result.point_mm]) {
+        bounds.add(cad_values::Vec3::new(x, y, z));
     }
     let half = area.width() / 2.0;
-    let scale = ((half - t.space_16) / bounds.width().max(f32::EPSILON))
-        .min((area.height() - t.control_height - t.space_16) / bounds.height().max(f32::EPSILON));
-    if !bounds.is_finite() || !scale.is_finite() || scale <= 0.0 {
+    let size = vec2(half - t.space_16, area.height() - t.control_height - t.space_16);
+    let mut cam = solidcraft_viewport::Camera::default();
+    let aspect = f64::from(size.x / size.y);
+    if size.x <= 0.0 || size.y <= 0.0 || !cam.fit_aspect(&bounds, aspect) {
         return;
     }
+    let vp = cam.view_proj_bounds(aspect, &bounds);
     let paint = |left: f32, title: &str, lines: &[PickLine], mark: bool| {
         let rect = Rect::from_min_size(pos2(left, area.top()), vec2(half, area.height()));
         let painter = ui.painter_at(rect);
-        let at = |p: Pos2| rect.center() + vec2(0.0, t.control_height / 2.0) + (p - bounds.center()) * scale;
+        let image = Rect::from_center_size(rect.center() + vec2(0.0, t.control_height / 2.0), size);
+        let projection = crate::viewport::Proj { cam, vp, rect: image, bounds: None };
         painter.text(rect.center_top(), egui::Align2::CENTER_TOP, title, egui::FontId::proportional(t.font_label), t.text);
         for picked in [false, true] {
             let stroke = if picked { Stroke::new(t.space_2 * 1.5, t.accent) } else { Stroke::new(1.0, t.text_dim) };
             for line in lines.iter().filter(|l| l.picked == picked) {
-                if line.points.len() > 1 {
-                    painter.add(egui::Shape::line(line.points.iter().map(|p| at(project(*p))).collect(), stroke));
+                if line.points.len() > 1
+                    && let Some(points) = line.points.iter().map(|p| projection.on_screen_at(*p)).collect::<Option<Vec<_>>>()
+                {
+                    painter.add(egui::Shape::line(points, stroke));
                 }
             }
         }
-        if mark {
-            painter.circle_filled(at(point), t.space_4, t.accent);
+        if mark && let Some(point) = projection.on_screen_at(result.point_mm) {
+            painter.circle_filled(point, t.space_4, t.accent);
         }
     };
     let title = format!("{} #{}", tr!("cmd.edit_checkpoint"), result.checkpoint);
     paint(area.left(), &title, &result.before, true);
     paint(area.center().x, tr!("timeline.pick.current"), &result.now, false);
-    crate::scenario::publish_rect("dialog:pick_history", area);
+    crate::scenario::publish_target("dialog:pick_history", area);
 }

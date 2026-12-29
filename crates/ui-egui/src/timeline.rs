@@ -4249,6 +4249,15 @@ mod tests {
         h.frames(2);
         assert!(h.app.pick_history.is_some());
         crate::test_support::click(&mut h, "dialog:pick_preview");
+        assert!(crate::scenario::handle_at("dialog:pick_history").is_some());
+        assert_eq!(state(&h), before);
+        // A dropdown owns the first Escape. The second closes only the comparison.
+        crate::test_support::click(&mut h, "dialog:Edge");
+        assert!(egui::Popup::is_any_open(&h.ctx));
+        h.step(&json!({"key":"Escape"})).unwrap();
+        h.frames(2);
+        assert!(!egui::Popup::is_any_open(&h.ctx));
+        assert!(h.app.pick_history.is_some());
         assert!(crate::scenario::rect_of("dialog:pick_history").is_some());
         assert_eq!(state(&h), before);
         h.step(&json!({"key":"Escape"})).unwrap();
