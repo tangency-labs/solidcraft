@@ -1025,6 +1025,8 @@ impl SurfaceIntersector<'_> {
             .map(|&id| self.point(id).cloned())
             .collect::<Result<Vec<_>>>()?;
 
+        let pnts = self.close_ring_at_its_side(k, pnts)?;
+
         let lone_start_on_found_curve = self.lone_start_on_found_curve.take();
 
         // check no points to flush.

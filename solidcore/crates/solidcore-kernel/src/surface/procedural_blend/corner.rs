@@ -53,7 +53,7 @@
 use std::sync::Arc;
 
 use crate::blend::blend_corner::mixed::algebra::{self, Crv, Side, V4};
-use crate::blend::blend_corner::tight_spec::TightCornerSpec;
+use crate::blend::blend_corner::tight_spec::{TightCornerSpec, TightCornerSupports};
 use crate::blend::blend_setback::{
     containment_kept, fill_hole_with_spring_lifts, valid_spring_lifts, Face, Fill, FillStats, Round,
 };
@@ -228,18 +228,19 @@ pub struct MixedDefinition {
 
 /// A tight-corner bridge patch's definition (#17346 / solidcore#2546): a round of radius `R >= r`
 /// crossing a same-convexity vertical cylinder of radius `r` (concave pocket corner or convex
-/// outer corner) between two planar walls square to the base plane, derived in closed form from
-/// its four actual support surfaces (`base`, `cylinder`, `walls`) and represented by the exact
-/// `3 x 3` rational biquadratic Bézier patch (bound 0).
+/// outer corner) between walls square to the base plane: two planes, or a plane and a
+/// circular cylinder. The four actual supports (`base`, `cylinder`, `walls`) determine
+/// the exact rational patch (bound 0). Two planes retain the original `3 x 3`
+/// biquadratic construction; a cylindrical wall uses its own exact offsets.
 #[derive(Debug, Clone)]
 pub struct TightCornerDefinition {
     /// The base plane face (floor / top plane `F`).
     pub(crate) base: Box<Surface>,
     /// The vertical corner cylinder face `Cr` of radius `r`.
     pub(crate) cylinder: Box<Surface>,
-    /// The two flanking planar wall faces `[W1, W2]` in `u = 0, u = 1` order.
+    /// The two flanking wall faces `[W1, W2]` in `u = 0, u = 1` order.
     pub(crate) walls: [Box<Surface>; 2],
-    /// The exact geometric specification derived from the supports.
+    /// The original corner frame. The support surfaces retain any wall curvature.
     pub(crate) spec: TightCornerSpec,
     /// The tolerance the construction checked the supports and net within.
     pub(crate) tol: f64,
@@ -258,7 +259,7 @@ impl TightCornerDefinition {
         &self.cylinder
     }
 
-    /// The two flanking planar wall support surfaces `[W1, W2]` in `u = 0, u = 1` order.
+    /// The two flanking wall support surfaces `[W1, W2]` in `u = 0, u = 1` order.
     #[must_use]
     pub fn walls(&self) -> [&Surface; 2] {
         [&self.walls[0], &self.walls[1]]
@@ -277,12 +278,12 @@ impl TightCornerDefinition {
     }
 
     /// Re-certifies `net` against the four actual support surfaces (`base`, `cylinder`, `walls`):
-    /// re-derives the corner centre (intersection of `base` and both walls offset by `R`), virtual
-    /// sharp corner, and exact `3 x 3` rational biquadratic patch directly from the supports,
-    /// verifies agreement with the stored specification, and proves `net` matches the derived
-    /// patch within `self.tol`. As an exact corner kind, returns `Ok(0.0)`.
+    /// re-derives their exact offset geometry and rational patch, verifies agreement
+    /// with the stored frame, and proves `net` matches the construction within
+    /// `self.tol`. The two-plane branch retains its original intersection and
+    /// biquadratic patch arithmetic. As an exact corner kind, returns `Ok(0.0)`.
     fn recertify(&self, k: &Kernel, net: &Surface) -> Result<f64> {
-        let (derived, v_sharp, p_apex) = TightCornerSpec::derive_from_supports(
+        let geometry = TightCornerSpec::derive_support_geometry(
             k,
             &self.base,
             &self.cylinder,
@@ -299,6 +300,10 @@ impl TightCornerDefinition {
                 refuse("a tight corner's supports do not match its exact corner geometry")
             }
         })?;
+        let derived = match &geometry {
+            TightCornerSupports::Planar { spec, .. } => *spec,
+            TightCornerSupports::Cylindrical(offsets) => offsets.frame(),
+        };
         if derived.axis_origin.distance(self.spec.axis_origin) > self.tol
             || (derived.corner_radius - self.spec.corner_radius).abs() > self.tol
         {
@@ -306,12 +311,23 @@ impl TightCornerDefinition {
                 "a tight corner's stored spec disagrees with its support faces",
             ));
         }
-        let patch = derived.patch_from_points(false, v_sharp, p_apex)?;
+        let (patch, mismatch) = match geometry {
+            TightCornerSupports::Planar {
+                spec,
+                sharp_corner,
+                apex,
+            } => (
+                spec.patch_from_points(false, sharp_corner, apex)?,
+                "a tight corner's net is not its exact biquadratic patch",
+            ),
+            TightCornerSupports::Cylindrical(offsets) => (
+                offsets.smooth_patch(false)?,
+                "a tight corner's net is not its exact cylindrical-wall patch",
+            ),
+        };
         match net_distance(&patch, &form_of(k, net)?) {
             Some(d) if d <= self.tol => Ok(0.0),
-            _ => Err(refuse(
-                "a tight corner's net is not its exact biquadratic patch",
-            )),
+            _ => Err(refuse(mismatch)),
         }
     }
 }
@@ -1002,7 +1018,9 @@ impl CornerDefinition {
     }
 
     /// A tight-corner bridge patch's definition on copies of its four support faces (`base`,
-    /// `cylinder`, `walls`) (#17346 / solidcore#2546).
+    /// `cylinder`, `walls`) (#17346 / solidcore#2546). Both planar and cylindrical-wall
+    /// constructions retain their input frame's numbers; curvature remains in the
+    /// support surfaces, from which recertification derives the exact patch.
     ///
     /// # Errors
     ///

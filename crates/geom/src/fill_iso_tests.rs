@@ -1127,3 +1127,133 @@ fn a_loop_constants_close_keeps_its_edges_control_points() {
         }
     }
 }
+
+/// #41578: a round opening of radius 10 whose rim is two half-ellipses lying in two slightly
+/// tilted planes meeting at (±10, 0, 20) and rising by `r1` and `r2` at y = ±10. Previously,
+/// `foot_gluing` projected the vertical crease kink onto the nearly horizontal radial spoke,
+/// yielding a vanishing `alpha` and blowing up the ring into a 214 mm tall dome for a 0.1 mm rise.
+/// Each rise pair must now fill with area between π·10² and the two flat half-ellipses' combined
+/// area, height near the rim's rise, no folds, and non-flat corners.
+#[test]
+fn a_nearly_flat_two_curve_round_opening_fills_near_its_rim() {
+    // Exact rational quadratic half-ellipse on cylinder x^2 + y^2 = 100 in plane z = 20 + (rise/10)*|y|,
+    // built from two quarter-ellipse spans with middle weight cos(45°) = 1/sqrt(2).
+    let half_ellipse = |rise: f64, sign_y: f64| -> IsoEdge {
+        let r = 10.0_f64;
+        let w = std::f64::consts::FRAC_1_SQRT_2;
+        let z_top = 20.0 + rise;
+        let pts = if sign_y > 0.0 {
+            vec![Vec3::new(r, 0.0, 20.0), Vec3::new(r, r, z_top), Vec3::new(0.0, r, z_top), Vec3::new(-r, r, z_top), Vec3::new(-r, 0.0, 20.0)]
+        } else {
+            vec![Vec3::new(-r, 0.0, 20.0), Vec3::new(-r, -r, z_top), Vec3::new(0.0, -r, z_top), Vec3::new(r, -r, z_top), Vec3::new(r, 0.0, 20.0)]
+        };
+        IsoEdge { degree: 2, knots: vec![0.0, 0.0, 0.0, 0.5, 0.5, 1.0, 1.0, 1.0], points: pts, weights: Some(vec![1.0, w, 1.0, w, 1.0]) }
+    };
+
+    // Exact surface area and z range of a quilt by 6-point Gauss–Legendre quadrature per knot span.
+    let measure_quilt = |fill: &IsoFill| -> (f64, f64, f64) {
+        let mut area = 0.0;
+        let (mut z_min, mut z_max) = (f64::INFINITY, f64::NEG_INFINITY);
+        let unique_breaks = |knots: &[f64]| -> Vec<f64> {
+            let mut b = knots.to_vec();
+            b.dedup_by(|x, y| (*x - *y).abs() <= 1e-12);
+            b
+        };
+        for p in &fill.patches {
+            let s = ExactSurface::new(&Surface::RationalSpline {
+                u_knots: p.surface.knots()[0].clone(),
+                v_knots: p.surface.knots()[1].clone(),
+                homogeneous: (0..p.surface.count()[0])
+                    .map(|i| (0..p.surface.count()[1]).map(|j| p.surface.point(i, j)).map(|hp| [hp.x, hp.y, hp.z, hp.w]).collect())
+                    .collect(),
+            })
+            .unwrap();
+            let ub = unique_breaks(&p.surface.knots()[0]);
+            let vb = unique_breaks(&p.surface.knots()[1]);
+            for wu in ub.windows(2) {
+                let (u0, u1) = (wu[0], wu[1]);
+                for wv in vb.windows(2) {
+                    let (v0, v1) = (wv[0], wv[1]);
+                    for &(xu, wu_g) in &GAUSS6 {
+                        let u = 0.5 * (u0 + u1) + 0.5 * (u1 - u0) * xu;
+                        for &(xv, wv_g) in &GAUSS6 {
+                            let v = 0.5 * (v0 + v1) + 0.5 * (v1 - v0) * xv;
+                            let (pt, su, sv) = s.derivs(u, v).unwrap();
+                            area += su.cross(sv).len() * 0.25 * (u1 - u0) * (v1 - v0) * wu_g * wv_g;
+                            z_min = z_min.min(pt.z);
+                            z_max = z_max.max(pt.z);
+                        }
+                    }
+                }
+            }
+        }
+        (area, z_min, z_max)
+    };
+
+    let circle_area = std::f64::consts::PI * 100.0;
+    for (r1, r2) in [(0.1_f64, 0.1_f64), (1.0, 1.0), (3.0, 1.0), (3.0, 3.0), (6.0, 6.0)] {
+        let edges = vec![half_ellipse(r1, 1.0), half_ellipse(r2, -1.0)];
+        let mut g0 = |_k: usize, ts: &[f64]| -> Result<Vec<Option<Across>>, String> { Ok(vec![None; ts.len()]) };
+        let fill = iso_fill(&edges, &mut g0, &IsoSpec { tol: 2e-5, ..spec() }).unwrap_or_else(|e| panic!("rises {r1}/{r2}: {e}"));
+        assert_eq!(fill.patches.len(), 5, "{r1}/{r2}: ring of 5 patches");
+        assert_edges_held(&fill, &edges);
+        assert!(!any_fold(&fill), "{r1}/{r2}: fill folds");
+        let (area, z_min, z_max) = measure_quilt(&fill);
+        let max_area = 0.5 * circle_area * ((1.0 + (r1 / 10.0).det_powi(2)).sqrt() + (1.0 + (r2 / 10.0).det_powi(2)).sqrt());
+        let rise_max = r1.max(r2);
+        let height = z_max - 20.0;
+        assert!(area >= circle_area - 1e-3 && area <= max_area + 1e-3, "{r1}/{r2}: area {area} outside [{circle_area}, {max_area}]");
+        assert!(z_min >= 20.0 - 1e-3 && height <= rise_max + 1e-2, "{r1}/{r2}: z=[{z_min}, {z_max}]");
+    }
+
+    // G1 tangent cap on a radius-10 tube: a tiny off-level perturbation (1e-6 mm or 0.001 mm) must
+    // match the level rim's cap height (~4.77 mm) without jumping, and both 2-arc and 4-arc rims
+    // at 0.1 mm off level must build smooth tangent domes without freeing the seam into a tall cap.
+    let quarter_ellipse = |rise: f64, q: usize| -> IsoEdge {
+        let r = 10.0_f64;
+        let w = std::f64::consts::FRAC_1_SQRT_2;
+        let z_top = 20.0 + rise;
+        let pts = match q {
+            0 => vec![Vec3::new(r, 0.0, 20.0), Vec3::new(r, r, z_top), Vec3::new(0.0, r, z_top)],
+            1 => vec![Vec3::new(0.0, r, z_top), Vec3::new(-r, r, z_top), Vec3::new(-r, 0.0, 20.0)],
+            2 => vec![Vec3::new(-r, 0.0, 20.0), Vec3::new(-r, -r, z_top), Vec3::new(0.0, -r, z_top)],
+            _ => vec![Vec3::new(0.0, -r, z_top), Vec3::new(r, -r, z_top), Vec3::new(r, 0.0, 20.0)],
+        };
+        IsoEdge { degree: 2, knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0], points: pts, weights: Some(vec![1.0, w, 1.0]) }
+    };
+    let radial = |p: Vec3| (Vec3::new(p.x, p.y, 0.0).normalized().unwrap(), Vec3::Z);
+    let s_g1 = IsoSpec { tol: 2e-5, ..spec() };
+    let level_2 = iso_fill(
+        &[half_ellipse(0.0, 1.0), half_ellipse(0.0, -1.0)],
+        &mut beside_by(&[half_ellipse(0.0, 1.0), half_ellipse(0.0, -1.0)], radial),
+        &s_g1,
+    )
+    .unwrap();
+    let (_, _, level_2_zmax) = measure_quilt(&level_2);
+    let level_2_h = level_2_zmax - 20.0;
+    let q4_0: Vec<IsoEdge> = (0..4).map(|q| quarter_ellipse(0.0, q)).collect();
+    let level_4 = iso_fill(&q4_0, &mut beside_by(&q4_0, radial), &s_g1).unwrap();
+    let (_, _, level_4_zmax) = measure_quilt(&level_4);
+    let level_4_h = level_4_zmax - 20.0;
+    for rise in [1e-6_f64, 1e-3, 1e-2, 0.1] {
+        let e2 = vec![half_ellipse(rise, 1.0), half_ellipse(rise, -1.0)];
+        let f2 = iso_fill(&e2, &mut beside_by(&e2, radial), &s_g1).unwrap_or_else(|e| panic!("2-arc g1 rise={rise}: {e}"));
+        assert!(!any_fold(&f2), "2-arc g1 rise={rise} folds");
+        let (_, _, zmax2) = measure_quilt(&f2);
+        let h2 = zmax2 - 20.0;
+
+        let e4: Vec<IsoEdge> = (0..4).map(|q| quarter_ellipse(rise, q)).collect();
+        let f4 = iso_fill(&e4, &mut beside_by(&e4, radial), &s_g1).unwrap_or_else(|e| panic!("4-arc g1 rise={rise}: {e}"));
+        assert!(!any_fold(&f4), "4-arc g1 rise={rise} folds");
+        let (_, _, zmax4) = measure_quilt(&f4);
+        let h4 = zmax4 - 20.0;
+
+        if rise <= 1e-3 {
+            assert!((h2 - level_2_h).abs() < 0.05, "2-arc g1 rise={rise}: h={h2} vs level {level_2_h}");
+            assert!((h4 - level_4_h).abs() < 0.05, "4-arc g1 rise={rise}: h={h4} vs level {level_4_h}");
+        } else {
+            assert!((h2 - level_2_h).abs() < 1.5, "2-arc g1 rise={rise}: h={h2} vs level {level_2_h}");
+            assert!((h4 - level_4_h).abs() < 1.5, "4-arc g1 rise={rise}: h={h4} vs level {level_4_h}");
+        }
+    }
+}
