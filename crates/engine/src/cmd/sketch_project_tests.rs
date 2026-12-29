@@ -3246,6 +3246,90 @@ fn spun_profile_stops_without_adding_a_sketch_link() {
 }
 
 #[test]
+fn spun_profile_of_a_perforated_plate_is_one_line() {
+    use solidcraft_sketch::Shape;
+
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-60, -40], "p1": [60, 40]}));
+    for i in 0..4 {
+        for j in 0..8 {
+            run(&mut s, "sketch.circle.center", json!({"center": [-45 + 30 * i, -33.25 + 9.5 * f64::from(j)], "radius": 2.5}));
+        }
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 8, "body_name": "Plate"}));
+    run(&mut s, "sketch.create", json!({"plane": "XZ"}));
+    run(&mut s, "sketch.spun_profile", json!({"body": "Plate", "axis": "Z"}));
+    let st = s.model.state();
+    let sketch = st.sketch(s.active_sketch.unwrap()).unwrap();
+    let [link] = sketch.sketch.links.as_slice() else { panic!("one profile link") };
+    let curves = sketch.sketch.link_curves(&link.id);
+    let [curve] = curves.as_slice() else { panic!("one profile line, got {}", curves.len()) };
+    let Some(Shape::Line { a, b }) = sketch.sketch.shape(*curve) else { panic!("profile line") };
+    // At every height the same four corners attain the greatest radius.
+    let radius = 60_f64.hypot(40.0);
+    assert!((a.x.abs() - radius).abs() < 1e-6 && (b.x.abs() - radius).abs() < 1e-6, "{a:?}, {b:?}");
+    let za = sketch.plane.to_world(a).z;
+    let zb = sketch.plane.to_world(b).z;
+    assert!(za.min(zb).abs() < 1e-6 && (za.max(zb) - 8.0).abs() < 1e-6, "{za}, {zb}");
+}
+
+#[test]
+fn spun_profile_of_a_tilted_toothed_wheel_stays_inside_its_outer_radius() {
+    use cad_values::Vec2;
+    use solidcraft_sketch::Shape;
+
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    let points: Vec<_> = (0..400)
+        .map(|i| {
+            let a = std::f64::consts::TAU * f64::from(i) / 400.0;
+            let r = if i % 2 == 0 { 23.0 } else { 20.0 };
+            [r * a.cos(), r * a.sin()]
+        })
+        .collect();
+    run(&mut s, "sketch.line", json!({"points": points, "closed": true, "infer": false}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 15, "body_name": "Wheel"}));
+    run(&mut s, "sketch.create", json!({"plane": "XZ"}));
+    let angle = 21_f64.to_radians();
+    let (sin, cos) = angle.sin_cos();
+    run(&mut s, "sketch.line", json!({"points": [[3.0, -2.0], [3.0 + sin, -2.0 - cos]], "ids": ["axis"]}));
+    run(&mut s, "sketch.spun_profile", json!({"body": "Wheel", "axis": "axis"}));
+    let st = s.model.state();
+    let sketch = st.sketch(s.active_sketch.unwrap()).unwrap();
+    let [link] = sketch.sketch.links.as_slice() else { panic!("one profile link") };
+    // For a fixed rim height z, the squared distance to the axis on the
+    // radius-23 disk is a concave quadratic in x with its maximum at x <= -23
+    // on the top disk. The extreme over the whole prism is on an end disk
+    // by convexity along z. The winning tooth is at (-23, 0, 15).
+    let radius = 26.0 * cos + 13.0 * sin;
+    let origin = Vec2::new(3.0, -2.0);
+    let across = Vec2::new(cos, sin);
+    let mut measured = 0.0_f64;
+    let mut circles = 0;
+    for curve in sketch.sketch.link_curves(&link.id) {
+        let distance = |p: Vec2| (p - origin).dot(across).abs();
+        let upper = match sketch.sketch.shape(curve).unwrap() {
+            Shape::Line { a, b } => distance(a).max(distance(b)),
+            shape @ Shape::Round { c, r, start, sweep } => {
+                circles += usize::from(sweep >= std::f64::consts::TAU - 1e-12);
+                let mut max = distance(shape.point(0.0)).max(distance(shape.point(sweep)));
+                for dir in [across, -across] {
+                    if (dir.angle() - start).rem_euclid(std::f64::consts::TAU) <= sweep {
+                        max = max.max(distance(c + dir * r));
+                    }
+                }
+                max
+            }
+        };
+        measured = measured.max(upper);
+    }
+    assert!(circles == 0 && (measured - radius).abs() < 0.15, "{circles} circles, radius {measured} vs {radius}");
+}
+
+#[test]
 fn spun_profile_keeps_a_collar_between_the_regular_stations() {
     spun_collar(0.6);
     spun_collar(0.0003);

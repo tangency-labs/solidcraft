@@ -1131,6 +1131,81 @@ mod tests {
     }
 
     #[test]
+    fn radial_profile_reaches_both_tips_of_tilted_rounds() {
+        let origin = Point3::new(3.0, 0.0, 2.0);
+        let mut errors = Vec::new();
+        for (x, y, base_radius, top_radius, degrees) in [
+            (-1.818, -2.475, 8.986, 8.986, 4.1_f64),
+            (4.77, 0.767, 7.515, 7.515, -51.03),
+            (3.599, -1.941, 8.486, 11.151, -9.04),
+        ] {
+            let mut k = Kernel::default();
+            let base = Point3::new(x, y, -12.0);
+            let mut body = crate::primitive::api_primitives::create_cone(
+                &mut k,
+                base,
+                base_radius,
+                top_radius,
+                50.0,
+            )
+            .unwrap();
+            let angle = degrees.to_radians();
+            let axis = Vec3::new(det::sin(angle), 0.0, det::cos(angle));
+            let line = crate::geom::datum::Line {
+                origin,
+                direction: axis,
+            };
+            let runs = radial_profile(&mut k, &mut body, line, 240, 1e-6)
+                .unwrap()
+                .unwrap();
+            let points: Vec<_> = runs.into_iter().flatten().collect();
+
+            // Height is linear on the round's rulings. The extrema are on its two rims,
+            // at their +/- X tips since the axis has no Y component.
+            let side = axis.x.signum();
+            let lower = base - side * base_radius * Vec3::X;
+            let upper = base + side * top_radius * Vec3::X + 50.0 * Vec3::Z;
+            let station = |point: Point3| {
+                let p = point - origin;
+                [p.dot(axis), (axis.z * p.x - axis.x * p.z).hypot(p.y)]
+            };
+            for (p, want) in [
+                (points.first(), station(lower)),
+                (points.last(), station(upper)),
+            ] {
+                if p.is_none_or(|p| (p[0] - want[0]).abs() > 1e-5 || (p[1] - want[1]).abs() > 1e-5)
+                {
+                    errors.push(format!("{degrees} degrees: {p:?}, expected {want:?}"));
+                }
+            }
+
+            // On an interior station solve for z at each x. The rim equation then gives
+            // both possible y values; the farther uses the sign of the rim centre's y.
+            let [height, radius] = points[points.len() / 2];
+            let expected = (0..=4096)
+                .filter_map(|i| {
+                    let xmax = base_radius.max(top_radius);
+                    let xx = x + xmax * (f64::from(i) / 2048.0 - 1.0);
+                    let zz = origin.z + (height - axis.x * (xx - origin.x)) / axis.z;
+                    let t = (zz - base.z) / 50.0;
+                    let rr = base_radius + t * (top_radius - base_radius);
+                    let dy2 = rr * rr - (xx - x).powi(2);
+                    ((0.0..=1.0).contains(&t) && dy2 >= 0.0).then(|| {
+                        (axis.z * (xx - origin.x) - axis.x * (zz - origin.z))
+                            .hypot(y.abs() + dy2.sqrt())
+                    })
+                })
+                .reduce(f64::max)
+                .unwrap();
+            assert!(
+                (radius - expected).abs() < 0.02,
+                "{degrees} degrees at {height}: {radius} vs {expected}"
+            );
+        }
+        assert!(errors.is_empty(), "{}", errors.join("\n"));
+    }
+
+    #[test]
     fn plane_from_bbox_misses_a_far_box() {
         let k = Kernel::default();
         let bbox = Extent3d::from_points(Point3::ZERO, Point3::new(1.0, 1.0, 1.0));
