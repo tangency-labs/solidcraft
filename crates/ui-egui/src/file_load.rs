@@ -154,6 +154,9 @@ pub struct Request {
     /// Whether this queued request belongs to a confined caller acting on the active design, so
     /// `start` re-checks the shown design's path against `scope` before running (#26031).
     pub confined_active_design: bool,
+    /// The answer this Update Links belongs to, when that took several requests: the ones that land
+    /// one after another are one undo step ([`crate::undo_merge::join_last`], #19299).
+    pub(crate) undo_group: Option<u64>,
     /// Control-channel cancellation ticket so `control.cancel` / disconnect can stop this load.
     pub(crate) ticket: Option<Arc<solidcraft_control::Ticket>>,
 }
@@ -196,6 +199,7 @@ impl Request {
             choose_configuration: false,
             configuration_document: None,
             confined_active_design: false,
+            undo_group: None,
             ticket: None,
         }
     }
@@ -565,6 +569,8 @@ pub struct FileLoad {
     /// Interactive importer failures, each kept until the person acknowledges it.
     refusals: VecDeque<solidcraft_engine::plugin::PluginFailure>,
     pub(crate) queued: VecDeque<Request>,
+    /// The last [`Request::undo_group`] that landed, with the undo step it made.
+    last_group: Option<(u64, solidcraft_engine::StepId)>,
     running: Option<Running>,
     /// Results that are in and wait to land: their design's tab is not shown, or the person is in
     /// the middle of something. They do not hold the worker, so the next request starts while
@@ -595,6 +601,7 @@ impl Default for FileLoad {
             home_at_start: false,
             refusals: VecDeque::new(),
             queued: VecDeque::new(),
+            last_group: None,
             running: None,
             waiting: Vec::new(),
             warm: None,
@@ -1165,6 +1172,11 @@ pub fn begin_request(app: &mut SolveApp, mut request: Request) -> Result<(), Str
     }
 }
 
+/// The undo step on top of the shown design's history.
+fn last_step(app: &SolveApp) -> Option<solidcraft_engine::StepId> {
+    app.session.undo.last().map(|step| step.id)
+}
+
 fn report_export(app: &mut SolveApp, request: &Request, result: &Value) {
     if request.kind == Kind::ExportMesh {
         crate::dialogs_save_mesh::report(app, result);
@@ -1298,9 +1310,13 @@ fn reuse_open(app: &mut SolveApp, request: &Request) -> Option<Result<(), String
             return Ok(None);
         }
         let pending_edit = app.edit_in_place.pending_matches(&design);
+        // Shown by a program, not the user: as for a design it opens, nothing is asked about its links.
+        let quiet = std::mem::replace(&mut app.docs.quiet_open, request.reply.is_some() || request.chat_turn.is_some());
         let reused = crate::agent_chat::with_tool_request(app, request.chat_turn.as_ref(), |app| {
             crate::documents::reuse_path_read_only(app, &design, request_read_only)
-        })?;
+        });
+        app.docs.quiet_open = quiet;
+        let reused = reused?;
         Ok(reused.then_some((design, pending_edit)))
     });
     match reused {
@@ -1473,6 +1489,7 @@ pub fn control(app: &mut SolveApp, req: crate::control::ControlRequest) -> Optio
         choose_configuration: false,
         configuration_document: None,
         confined_active_design,
+        undo_group: None,
         ticket: Some(Arc::clone(&req.ticket)),
     };
     req.ticket.computing(request.kind.exports());
@@ -3069,6 +3086,7 @@ fn land_now(app: &mut SolveApp, mut running: Running) {
                 }
                 Ok(made) if request.reads_again() && running.matches(&app.session) => 'reload: {
                     let (id, _) = request.command();
+                    let top = last_step(app);
                     let accepted = crate::agent_chat::with_tool_request(app, request.chat_turn.as_ref(), |app| {
                         app.session.accept_computed(made.session).map_err(|e| e.to_string())
                     });
@@ -3078,6 +3096,15 @@ fn land_now(app: &mut SolveApp, mut running: Running) {
                         break 'reload;
                     }
                     app.big_operation = true;
+                    // A read that changed nothing made no step: the one on top is then not its own.
+                    if let Some(group) = request.undo_group
+                        && last_step(app) != top
+                    {
+                        if let Some((_, step)) = app.file_load.last_group.filter(|(g, step)| *g == group && Some(*step) == top) {
+                            crate::undo_merge::join_last(&mut app.session.undo, step);
+                        }
+                        app.file_load.last_group = last_step(app).map(|step| (group, step));
+                    }
                     if request.kind == Kind::UpdateLinks {
                         crate::linked_source::read_again(app, &request.options, &made.result);
                         if app.edit_in_place.active.is_some() {

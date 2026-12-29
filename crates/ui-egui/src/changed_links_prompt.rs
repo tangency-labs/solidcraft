@@ -40,10 +40,27 @@ pub(crate) fn ask(app: &mut SolveApp, changed: &[u64]) {
 pub fn answer(app: &mut SolveApp, update: bool) {
     let shown = app.session.uid;
     let Some(at) = app.changed_links_prompt.iter().position(|p| p.session == shown) else { return };
-    let prompt = app.changed_links_prompt.remove(at);
-    let ticked: Vec<u64> = prompt.links.into_iter().filter(|(_, on)| *on).map(|(c, _)| c).collect();
+    let mut prompt = app.changed_links_prompt.remove(at);
+    // One link deleted meanwhile would have the whole read refused.
+    prompt.links.retain(|(c, _)| app.session.doc.links.contains_key(c));
+    let ticked: Vec<u64> = prompt.links.iter().filter(|(_, on)| *on).map(|(c, _)| *c).collect();
     if update && !ticked.is_empty() {
-        crate::linked_source::read_unasked(app, ticked);
+        let left = crate::linked_source::read_unasked(app, ticked);
+        // Too many files are waiting already: the question stays, for what was not read.
+        if !left.is_empty() && !app.changed_links_prompt.iter().any(|p| p.session == shown) {
+            prompt.links.retain(|(c, on)| !*on || left.contains(c));
+            app.changed_links_prompt.push(prompt);
+        }
+    }
+}
+
+/// The questions about the shown design's linked files, one at a time, so that Escape answers only
+/// the one on screen: first the folders to load them from, then the files that changed.
+pub(crate) fn show_next(app: &mut SolveApp, ctx: &egui::Context) {
+    if app.link_folders_prompt.iter().any(|p| p.session == app.session.uid) {
+        crate::link_folders_prompt::show(app, ctx);
+    } else {
+        show(app, ctx);
     }
 }
 
@@ -59,8 +76,12 @@ fn label(app: &SolveApp, component: u64) -> String {
 
 /// The question, when one is waiting for the design shown (one for a design in another tab waits
 /// for its tab to come back).
-pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
+fn show(app: &mut SolveApp, ctx: &egui::Context) {
     let shown = app.session.uid;
+    // A link deleted, or no longer linked, while the question waited is not listed any more.
+    let doc = app.session.doc.clone();
+    app.changed_links_prompt.iter_mut().filter(|p| p.session == shown).for_each(|p| p.links.retain(|(c, _)| doc.links.contains_key(c)));
+    app.changed_links_prompt.retain(|p| p.session != shown || !p.links.is_empty());
     let Some(prompt) = app.changed_links_prompt.iter().find(|p| p.session == shown) else { return };
     let _language = solidcraft_ui_text::scope(&app.preferences.language);
     let mut rows: Vec<(String, bool)> = prompt.links.iter().map(|(c, on)| (label(app, *c), *on)).collect();

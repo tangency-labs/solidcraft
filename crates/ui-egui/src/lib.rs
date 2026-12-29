@@ -7343,6 +7343,7 @@ impl SolveApp {
                 dialogs::poll_apply(self, ui.ctx());
             }
             insert_design_options::show(self, ui.ctx());
+            changed_links_prompt::show_next(self, ui.ctx());
             // Quitting waits for an export, then for its answer, clean view or not. The operations
             // panel is in the clean view too; the card is there for when it can't show the export.
             if self.quit_waits_for_export() {
@@ -7370,8 +7371,7 @@ impl SolveApp {
         open_elsewhere::show(self, ui.ctx());
         network_prompt::show(self, ui.ctx());
         forms_prototype::repair_prompt(self, ui.ctx());
-        link_folders_prompt::show(self, ui.ctx());
-        changed_links_prompt::show(self, ui.ctx());
+        changed_links_prompt::show_next(self, ui.ctx());
         update::show(self, ui.ctx());
         update::at_quit::show(self, ui.ctx());
         install::show(self, ui.ctx());
