@@ -951,7 +951,8 @@ fn a_chamfer_round_rounded_corners_comes_off_in_one_pick() {
 
 /// One flat strip of that chamfer goes alone, its 24 mm of edge sharp again, and the round corners
 /// it ran into end in a small flat face each. The next pick takes the round strip past one of them,
-/// and that end face with it, which the reply says.
+/// and that end face with it, which the reply says. The flat strip on its other side needs no end
+/// face: it runs on up into the round until it reaches the top.
 #[test]
 fn a_flat_strip_of_a_chamfer_goes_alone_and_the_round_one_beside_it_next() {
     let (mut s, _) = chamfered_rounded_plate();
@@ -967,11 +968,15 @@ fn a_flat_strip_of_a_chamfer_goes_alone_and_the_round_one_beside_it_next() {
     let c = 7.5 * std::f64::consts::FRAC_1_SQRT_2;
     let r = run(&mut s, "face.delete", json!({"faces": [[52.0 + c, 8.0 - c, 9.5]], "body": "Plate"}));
     let said = "Delete Face: also removed 1 face (the face left with nothing to close against)";
-    assert_eq!((faces(&s, "Plate"), grown(&s, &r).as_deref()), (18, Some(said)));
+    assert_eq!((faces(&s, "Plate"), grown(&s, &r).as_deref()), (17, Some(said)));
     // a triangle of 1 x 1 swept a quarter turn round the corner, its middle 1/3 inside the wall
     let bend = 0.5 * (8.0 - 1.0 / 3.0) * std::f64::consts::FRAC_PI_2;
+    // The flat strip's plane, run on, cuts off what lies outside it above z 9: x past the round's
+    // start, a triangle with legs of sqrt(64 - x^2) - 7, up to x = sqrt(15), where they are 0.
+    let up = 15.0_f64.sqrt();
+    let cut = 0.5 * (64.0 * up - 5.0 * up - 448.0 * cad_geom::det::atan(up / 7.0));
     let w = volume(&mut s, "Plate");
-    assert!((w - v - bend).abs() < 1e-4, "{v} {w}");
+    assert!((w - v - (bend - cut)).abs() < 1e-4, "{v} {w}");
 }
 
 /// #25617: the round at the foot of a round boss, opened by cutting both sides of the plate off
