@@ -1666,6 +1666,16 @@ Under a feature taken off, the wall may not come out thicker than asked (`thicke
 That is measured to the faces that stay closed only: an open face is no outside of the wall
 (solidcraft#43217).
 
+**The parts of an opened flat end** (`offset/flat_ends.rs`, `Body::rest_of_flat_ends`). Two bars
+from one point that still overlap at their far ends each pass through the other's flat end, so each
+end is two flat faces on one plane that meet at two corners only. Opened at the large faces alone,
+the shell would keep the small ones, and the narrow strips between them, as a lid that touches the
+other walls at corners only. The query gives the faces that lie on the plane of an opened face,
+face the same way and touch it at corners only. It also says when no lid can be made: every closed
+face joined to them across edges stands on an opened face, flat or ruled, and rises over it by no
+more than the wall takes off the height of a level face there. Under such a face the wall holds
+nothing. The query changes no shell; a caller uses it to say which faces to open as well.
+
 **An edge through a point where its two offset faces touch** (`ContactReadings::keeping_edges_whole`,
 solidcraft#37302). Two sides of a loft can turn from meeting convexly to meeting concavely along
 their seam. Their offsets touch there, and two curves they share cross. The seam's offset comes out
