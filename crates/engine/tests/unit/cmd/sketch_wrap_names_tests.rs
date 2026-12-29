@@ -359,11 +359,11 @@ fn an_edit_keeps_the_picks_that_were_not_changed() {
     let saved = link(&s);
     run(&mut s, "sketch.edit", json!({"sketch": "Marks"}));
     let r = run(&mut s, WRAP, json!({"source": "Flat", "face": [10, 0, 30], "body": "Plate", "angle": 90, "link": saved.id}));
-    assert_eq!(wires(&r), [w.clone()]);
+    assert_eq!(wires(&r), std::slice::from_ref(&w));
     starts_at(&s, &w, [90.0, 0.0, 20.0]);
     assert_eq!(link(&s).face_name, saved.face_name);
     let r = run(&mut s, WRAP, json!({"source": "Flat", "face": [50, 0, 30], "link": saved.id}));
-    assert_eq!(wires(&r), [w.clone()]);
+    assert_eq!(wires(&r), std::slice::from_ref(&w));
     starts_at(&s, &w, [50.0, 0.0, 20.0]);
     assert_ne!(link(&s).face_name, saved.face_name);
 
