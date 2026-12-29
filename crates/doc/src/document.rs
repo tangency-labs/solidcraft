@@ -569,6 +569,18 @@ impl MeshConvertMethod {
     }
 }
 
+/// Which sides of its plane Cut Mesh keeps (`mesh.cut`'s `keep`), each as a mesh body of its own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MeshCutKeep {
+    /// The side the plane's normal points to.
+    Positive,
+    /// The other side.
+    Negative,
+    #[default]
+    Both,
+}
+
 /// What a cell grid does with its cells.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -5250,6 +5262,19 @@ pub enum FeatureKind {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         replace_source: bool,
     },
+    /// A mesh body cut by a plane into mesh bodies beside it (`format/pending/mesh-cut.rs`). The
+    /// source body stays as it is.
+    MeshCut {
+        body: BodyName,
+        plane: PlaneRef,
+        /// The plane faces the other way, so the positive and the negative side change places.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        flip: bool,
+        keep: MeshCutKeep,
+        /// Fill the closed loops of the cut, holes left open.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        cap: bool,
+    },
     /// Mesh bodies imported from a 3MF or STL file, embedded in the design.
     MeshImport {
         /// Source file name (display only).
@@ -7102,6 +7127,7 @@ impl FeatureKind {
             FeatureKind::MeshImport { .. } => "MeshFeature",
             FeatureKind::MeshConvert { .. } => "MeshConvertFeature",
             FeatureKind::MeshReduce { .. } => "MeshReduceFeature",
+            FeatureKind::MeshCut { .. } => "MeshCutFeature",
             FeatureKind::Repair { .. } => "RepairFeature",
             FeatureKind::CapturePosition { .. } => "CapturePositionFeature",
         }
@@ -7223,6 +7249,7 @@ impl FeatureKind {
             FeatureKind::Import { .. } => "import",
             FeatureKind::MeshConvert { .. } => "mesh_convert",
             FeatureKind::MeshReduce { .. } => "mesh_reduce",
+            FeatureKind::MeshCut { .. } => "mesh_cut",
             FeatureKind::MeshImport { .. } => "mesh_import",
             FeatureKind::Repair { .. } => "repair",
             FeatureKind::CapturePosition { .. } => "capture_position",
@@ -7345,6 +7372,7 @@ impl FeatureKind {
             "MeshFeature" => "mesh_import",
             "MeshConvertFeature" => "mesh_convert",
             "MeshReduceFeature" => "mesh_reduce",
+            "MeshCutFeature" => "mesh_cut",
             "RepairFeature" => "repair",
             "CapturePositionFeature" => "capture_position",
             _ => return None,
@@ -7481,6 +7509,7 @@ impl FeatureKind {
             FeatureKind::Form { .. } => DefaultFeatureKind::Form,
             FeatureKind::MeshConvert { .. } => DefaultFeatureKind::ConvertMesh,
             FeatureKind::MeshReduce { .. } => DefaultFeatureKind::ReduceMesh,
+            FeatureKind::MeshCut { .. } => DefaultFeatureKind::CutMesh,
             FeatureKind::Repair { .. } => DefaultFeatureKind::Repair,
             FeatureKind::CapturePosition { .. } => DefaultFeatureKind::CapturePosition,
         }
@@ -7753,6 +7782,7 @@ define_default_feature_kinds!(
     Form => ("Form", "feature_name.Form", None),
     ConvertMesh => ("ConvertMesh", "feature_name.ConvertMesh", Some("cmd.mesh_convert")),
     ReduceMesh => ("ReduceMesh", "feature_name.ReduceMesh", Some("cmd.mesh_reduce")),
+    CutMesh => ("CutMesh", "feature_name.CutMesh", Some("cmd.mesh_cut")),
     Repair => ("Repair", "feature_name.Repair", Some("ui.feature_kind.repair")),
     CapturePosition => ("CapturePosition", "feature_name.CapturePosition", Some("cmd.component_capture_position")),
 );
@@ -8181,13 +8211,15 @@ impl Feature {
     /// its slots empty, so the later ends keep their names. A Joint Plate keeps fixed slots per
     /// joint for its plates and each member's packers (`joint_plate::evaluate`). A Mirror of bodies keeps slot `i` for
     /// body `i`'s copy, and a body it leaves out (its feature suppressed) leaves its slot empty. A copied Frame Member
-    /// keeps one for each piece crossings may cut its lines into, empty for a tube that passes one whole.
+    /// keeps one for each piece crossings may cut its lines into, empty for a tube that passes one whole. A
+    /// Cut Mesh keeps slot 0 for the positive side and 1 for the negative one.
     pub fn body_name_slots_left_out(&self, count: usize, left_out: &[usize]) -> Vec<usize> {
         let skip: std::collections::HashSet<u64> = match &self.kind {
             FeatureKind::Import { skip, .. } => skip.iter().copied().collect(),
             FeatureKind::FrameEndPlate { .. }
             | FeatureKind::FrameJointPlate { .. }
             | FeatureKind::FrameMember { .. }
+            | FeatureKind::MeshCut { .. }
             | FeatureKind::Mirror { combine: false, .. } => left_out.iter().map(|s| *s as u64).collect(),
             _ => Default::default(),
         };

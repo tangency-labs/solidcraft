@@ -868,7 +868,10 @@ pub(super) fn prepare_brought_feature(
         && !solidcraft_doc::is_identity(&delta)
     {
         match &mut f.kind {
-            FeatureKind::Sketch { plane, .. } | FeatureKind::ConstructionPlane { plane } | FeatureKind::Mirror { plane, .. } => {
+            FeatureKind::Sketch { plane, .. }
+            | FeatureKind::ConstructionPlane { plane }
+            | FeatureKind::Mirror { plane, .. }
+            | FeatureKind::MeshCut { plane, .. } => {
                 super::super::clipboard::explicit_planes(plane);
             }
             _ => {}

@@ -739,9 +739,9 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
                 anchors.apply(anchor, what, &mut notices)?;
             }
         }
-        // A mirror's plane and a construction plane on a face follow it when its body and the feature
+        // The plane of a mirror or a mesh cut and a construction plane on a face follow it when its body and the feature
         // that made the face are pasted too. On a face the paste leaves behind they stay where they are.
-        if let FeatureKind::Mirror { plane, .. } | FeatureKind::ConstructionPlane { plane } = &mut kind
+        if let FeatureKind::Mirror { plane, .. } | FeatureKind::MeshCut { plane, .. } | FeatureKind::ConstructionPlane { plane } = &mut kind
             && let Some(anchor) = super::sketch::face::anchor_mut(plane)
             && bodies.contains_key(&anchor.target.body)
             && sketches.contains_key(&anchor.target.origin_feature)

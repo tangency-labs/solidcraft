@@ -122,7 +122,10 @@ pub(super) fn move_features(s: &mut Session, p: &Value) -> Result<Value> {
             f.kind.transform_geometry_on_bodies(&delta, &bodies);
         } else if !is_identity(&delta) {
             match &mut f.kind {
-                FeatureKind::Sketch { plane, .. } | FeatureKind::ConstructionPlane { plane } | FeatureKind::Mirror { plane, .. } => {
+                FeatureKind::Sketch { plane, .. }
+                | FeatureKind::ConstructionPlane { plane }
+                | FeatureKind::Mirror { plane, .. }
+                | FeatureKind::MeshCut { plane, .. } => {
                     explicit_planes(plane)
                 }
                 _ => {}

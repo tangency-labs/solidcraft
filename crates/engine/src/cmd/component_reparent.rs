@@ -336,7 +336,7 @@ pub(super) fn reparent(s: &mut Session, p: &Value) -> Result<Value> {
                     rebase(&mut anchor.author_path);
                 }
             }
-            FeatureKind::ConstructionPlane { plane } => {
+            FeatureKind::ConstructionPlane { plane } | FeatureKind::MeshCut { plane, .. } => {
                 if let Some(anchor) = crate::cmd::sketch::face::anchor_mut(plane) {
                     rebase(&mut anchor.path);
                     rebase(&mut anchor.author_path);

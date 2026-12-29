@@ -18210,6 +18210,7 @@ fn cached_feature_replay_clones_carried_bodies_once() {
         living_hinge: None,
         mating: None,
         plane_trim_pieces: None,
+        mesh_cut: None,
         name_kept_by: None,
         pattern_left_out: None,
         moved: None,
