@@ -1930,7 +1930,7 @@ fn faces_move_refused(exec: &OffsetFacesExecutive) -> Option<Error> {
 /// manifold solid; [`Error::NotSolid`] for a symmetric wall on a sheet with a cone's tip on its
 /// rim, or that half the thickness back folds onto one; the kernel's refusals; those of [`finish_closed`].
 pub fn thicken(body: &Body, thickness: f64, symmetric: bool) -> Result<()> {
-    thicken_sheet(body, thickness, symmetric, false, false)
+    thicken_with(body, thickness, symmetric, ThickenOptions::default())
 }
 
 /// [`thicken`] with the sheet's rim edges first cut at their joints ([`has_rim_joints`]), so each
@@ -1942,7 +1942,11 @@ pub fn thicken(body: &Body, thickness: f64, symmetric: bool) -> Result<()> {
 /// # Errors
 /// Those of [`thicken`]; [`Error::NoEffect`] where no rim edge has a joint to cut at.
 pub fn thicken_by_joints(body: &Body, thickness: f64, symmetric: bool) -> Result<()> {
-    thicken_sheet(body, thickness, symmetric, true, false)
+    let options = ThickenOptions {
+        by_joints: true,
+        ..ThickenOptions::default()
+    };
+    thicken_with(body, thickness, symmetric, options)
 }
 
 /// Whether a rim edge (one face only) of `body` is a B-spline of degree two or more with a
@@ -1993,36 +1997,36 @@ fn rim_joints(k: &Kernel, b: &Brep) -> solidcore::Result<Vec<(EdgeId, solidcore:
 /// # Errors
 /// Those of [`thicken`].
 pub fn thicken_lifting_exactly(body: &Body, thickness: f64, symmetric: bool) -> Result<()> {
-    thicken_sheet(body, thickness, symmetric, false, true)
+    let options = ThickenOptions {
+        exact: true,
+        ..ThickenOptions::default()
+    };
+    thicken_with(body, thickness, symmetric, options)
 }
 
-thread_local! {
-    /// [`with_rims_stitched_wider`] is running on this thread.
-    static RIMS_STITCHED_WIDER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+/// How [`thicken_with`] builds a wall. The default is [`thicken`]'s way.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ThickenOptions {
+    /// With the sheet's rim edges cut at their joints first ([`thicken_by_joints`]).
+    pub by_joints: bool,
+    /// With the sheet's trims lifted onto its planes exactly ([`thicken_lifting_exactly`]).
+    pub exact: bool,
+    /// With the walls stitched ever wider also where only the sheet's own rim is open
+    /// ([`Kernel::with_rims_stitched_wider`]): a sheet with corners near together is refused under a
+    /// thick wall, as before solidcraft#41439. For [`crate::carry_on`], where the blend kept over
+    /// such a sheet would be wrong.
+    pub rims_wider: bool,
 }
 
-/// `f`, with every sheet it thickens on this thread stitched as before solidcraft#41439
-/// ([`Kernel::with_rims_stitched_wider`]): one with corners near together is refused under a thick
-/// wall. For [`crate::carry_on`], where the blend kept over such a sheet would be wrong.
-pub fn with_rims_stitched_wider<T>(f: impl FnOnce() -> T) -> T {
-    struct Restore(bool);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            let before = self.0;
-            RIMS_STITCHED_WIDER.with(|c| c.set(before));
-        }
-    }
-    let _restore = Restore(RIMS_STITCHED_WIDER.with(|c| c.replace(true)));
-    f()
-}
-
-/// [`thicken`], or (`by_joints`) [`thicken_by_joints`], or (`exact`) [`thicken_lifting_exactly`].
-fn thicken_sheet(
+/// [`thicken`] built as `options` say.
+///
+/// # Errors
+/// Those of [`thicken`]; with `by_joints`, those of [`thicken_by_joints`].
+pub fn thicken_with(
     body: &Body,
     thickness: f64,
     symmetric: bool,
-    by_joints: bool,
-    exact: bool,
+    options: ThickenOptions,
 ) -> Result<()> {
     if !distance_ok(thickness) {
         return Err(Error::Argument);
@@ -2049,7 +2053,7 @@ fn thicken_sheet(
         } else {
             thickness
         };
-        if by_joints {
+        if options.by_joints {
             let joints: Vec<_> = rim_joints(k, b)?
                 .into_iter()
                 .map(|(e, p)| (e, KernelCutAt::Point(p)))
@@ -2147,22 +2151,21 @@ fn thicken_sheet(
         }
     };
     let lifted = |k: &mut Kernel, b: &mut Brep| {
-        if exact {
+        if options.exact {
             k.with_exact_plane_lift(|k| run(k, b))
         } else {
             run(k, b)
         }
     };
-    let wider = RIMS_STITCHED_WIDER.with(std::cell::Cell::get);
     let made = with_body("SmApiShellBrepFull", body, |k, b| {
-        if wider {
+        if options.rims_wider {
             k.with_rims_stitched_wider(|k| lifted(k, b))
         } else {
             lifted(k, b)
         }
     })?;
     if in_halves.get() {
-        return thicken_in_halves(body, thickness, by_joints, exact);
+        return thicken_in_halves(body, thickness, options);
     }
     made
 }
@@ -2214,7 +2217,7 @@ fn symmetric_from(k: &mut Kernel, b: &Brep, thickness: f64) -> solidcore::Result
 /// # Errors
 /// Those of [`thicken`], one-sided, and of [`crate::boolean::boolean`]; [`Error::Cancelled`];
 /// [`Error::ChangedMeanwhile`] for a sheet changed since the walls were begun.
-fn thicken_in_halves(body: &Body, thickness: f64, by_joints: bool, exact: bool) -> Result<()> {
+fn thicken_in_halves(body: &Body, thickness: f64, options: ThickenOptions) -> Result<()> {
     #[allow(
         clippy::float_arithmetic,
         reason = "half the asked thickness each way for a symmetric thicken: a choice of parameter"
@@ -2222,8 +2225,8 @@ fn thicken_in_halves(body: &Body, thickness: f64, by_joints: bool, exact: bool) 
     let (back, front) = (-0.5 * thickness, 0.5 * thickness);
     let (ahead, seen) = body.copy_counted()?;
     let behind = ahead.copy()?;
-    thicken_sheet(&ahead, front, false, by_joints, exact)?;
-    thicken_sheet(&behind, back, false, by_joints, exact)?;
+    thicken_with(&ahead, front, false, options)?;
+    thicken_with(&behind, back, false, options)?;
     let made =
         crate::boolean::boolean(ahead, behind, crate::BooleanOp::Union)?.ok_or(Error::Empty)?;
     // a union may keep solids that only touch: a thickened sheet is one wall

@@ -268,6 +268,17 @@ pub(crate) fn thicken_lifting_exactly(body: &Body, thickness: f64, symmetric: bo
     Ok(w)
 }
 
+/// [`thicken`] built as `options` say ([`solidcore_ops::offset::thicken_with`]).
+pub(crate) fn thicken_with(body: &Body, thickness: f64, symmetric: bool, options: solidcore_ops::offset::ThickenOptions) -> Result<Body> {
+    if !distance_ok(thickness) {
+        return Err(Error::Argument);
+    }
+    const CALL: &str = "smlib_thicken_with";
+    let w = working_copy(CALL, body)?;
+    ops_as(CALL, &[("brep", body)], offset_error, || solidcore_ops::offset::thicken_with(&w, thickness, symmetric, options))?;
+    Ok(w)
+}
+
 /// Thickens a closed single-shell sheet into a hollow two-shell solid by `thickness` along its
 /// faces' normals (negative: against them), or half each way when `symmetric`.
 pub(crate) fn thicken_closed(body: &Body, thickness: f64, symmetric: bool) -> Result<Body> {

@@ -1338,9 +1338,9 @@ stitch:
    past |d| / 2. Until then the side walls stand open on the sheet's rim. `stitch_merged_offset`,
    which widens its tolerance up to a 200th of the size over other gaps, stops where only that rim
    is left open (`open_at_rim_only`): widened, it welded corners of the rim to each other
-   (solidcraft#41439, `a_sheet_far_smaller_than_its_wall_is_thick_keeps_its_corners_apart`,
+   (`a_sheet_far_smaller_than_its_wall_is_thick_keeps_its_corners_apart`,
    `solidcore-ops/src/offset/tests.rs`). Not for a blend carried on past a flat face
-   (`with_rims_stitched_wider`) with a hole at an angle or one covered in part: kept straight over
+   (`ThickenOptions::rims_wider`) with a hole at an angle or one covered in part: kept straight over
    that face it would be wrong, so its sheet stays refused. With `merge_sheet_side_walls` the side walls of a
    thickened sheet's coplanar edges become one face.
    Where a crease ends partway along a straight rim (a wall on a part of a floor's side), the

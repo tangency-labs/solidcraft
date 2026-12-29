@@ -245,6 +245,7 @@ const ANSWERING: &[&str] = &[
     "thicken_lifting_exactly",
     "thicken_closed",
     "thicken_by_joints",
+    "thicken_with",
     "has_rim_joints",
     "offset_solid",
     "merge_faces",
@@ -469,6 +470,7 @@ fn every_entry_point_answers() {
     says("thicken_by_joints", a.thicken_by_joints(1.0, false));
     says("has_rim_joints", a.has_rim_joints());
     says("thicken_lifting_exactly", a.thicken_lifting_exactly(1.0, false));
+    says("thicken_with", a.thicken_with(1.0, false, solidcore_ops::offset::ThickenOptions { rims_wider: true, ..Default::default() }));
     says("offset_solid", a.offset_solid(1.0, true));
     says("merge_faces", a.merge_faces(&top, 0.1));
     says("merge_faces_keeping_edges", a.merge_faces_keeping_edges(&[0]));

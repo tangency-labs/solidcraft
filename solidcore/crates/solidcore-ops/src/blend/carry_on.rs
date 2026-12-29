@@ -132,7 +132,7 @@ pub trait CarryOnOps {
     fn faces_sheet(&self, faces: &[usize]) -> Result<Self::Body, Self::Error>;
     /// `sheet` thickened by `thickness` to both sides. `straight`: whether what lies straight over
     /// the sheet is all that a blend may add over its faces. Where that isn't known, the sheet is
-    /// thickened as before solidcraft#41439 ([`crate::with_rims_stitched_wider`]).
+    /// thickened as before solidcraft#41439 ([`crate::offset::ThickenOptions::rims_wider`]).
     ///
     /// # Errors
     /// The application's.

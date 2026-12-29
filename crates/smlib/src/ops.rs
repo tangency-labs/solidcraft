@@ -1132,6 +1132,16 @@ impl Brep {
         r
     }
 
+    /// [`Self::thicken`] built as `options` say.
+    pub fn thicken_with(&self, thickness: f64, symmetric: bool, options: solidcore_ops::offset::ThickenOptions) -> Result<Brep> {
+        let r = core::offset::thicken_with(self.core(), thickness, symmetric, options).map(Brep::made_core);
+        trace::made("thicken_with", &[self], &r, || {
+            json!({"thickness": thickness, "symmetric": symmetric,
+            "by_joints": options.by_joints, "exact": options.exact, "rims_wider": options.rims_wider})
+        });
+        r
+    }
+
     /// A closed single-shell sheet thickened into a hollow two-shell solid by `thickness` along
     /// its faces' normals (negative: against them), or half each way when `symmetric`.
     pub fn thicken_closed(&self, thickness: f64, symmetric: bool) -> Result<Brep> {

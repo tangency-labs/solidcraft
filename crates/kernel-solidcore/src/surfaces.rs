@@ -29,6 +29,7 @@ use solidcraft_kernel_api::refusals::NoCroppedSlab;
 use crate::body::Body;
 use crate::history::{Change, EdgeOrigin, EdgeProv, FaceOrigin, FaceProv, History};
 use crate::loft_shape::{self, LoftPoint, LoftShape, LoftShown, Pins};
+use crate::offset_backend::Walls;
 use crate::{FurtherSide, KernelError, OffsetKeptApart, OtherThere, Result, ShortSides, record};
 
 impl Body {
@@ -2417,12 +2418,17 @@ pub(crate) fn stitch_no_worse(bodies: &[&Body], tol: f64, repair_gap: f64, exemp
 /// ([`crate::offset_backend::thicken`]). A closed single-shell sheet becomes a hollow two-shell
 /// solid.
 pub fn thicken(body: &Body, thickness: f64, symmetric: bool) -> Result<Body> {
-    thicken_walls(body, thickness, symmetric, false)
+    thicken_walls(body, thickness, symmetric, Walls::default())
 }
 
-/// [`thicken`]; with `every_wall`, a wall that stands on several of the sheet's edges is recorded
-/// as made in place of each of them ([`crate::offset_backend::thicken_walls`]).
-pub(crate) fn thicken_walls(body: &Body, thickness: f64, symmetric: bool, every_wall: bool) -> Result<Body> {
+/// [`thicken`] with the walls stitched ever wider also where only the sheet's own rim is open
+/// ([`Walls::rims_wider`]): a sheet with corners near together is refused under a thick wall.
+pub(crate) fn thicken_rims_wider(body: &Body, thickness: f64, symmetric: bool) -> Result<Body> {
+    thicken_walls(body, thickness, symmetric, Walls { rims_wider: true, ..Walls::default() })
+}
+
+/// [`thicken`] built and named as `how` says ([`crate::offset_backend::thicken_walls`]).
+pub(crate) fn thicken_walls(body: &Body, thickness: f64, symmetric: bool, how: Walls) -> Result<Body> {
     body.require_brep("thicken")?;
     // SMLib's import gives each face its record's side in its surface, which SMLib thickens along;
     // its thicken grows a sheet one way, so a sheet whose faces face apart is refused by name.
@@ -2452,26 +2458,26 @@ pub(crate) fn thicken_walls(body: &Body, thickness: f64, symmetric: bool, every_
         }
         if sheets.count > 1 {
             let walls =
-                thicken_sheet_by_sheet(body, &sheets, thickness, symmetric, every_wall).map_err(|refused| with_ways_out(body, symmetric, refused))?;
+                thicken_sheet_by_sheet(body, &sheets, thickness, symmetric, how).map_err(|refused| with_ways_out(body, symmetric, refused))?;
             // Only a centred wall can recover a mitre across an open seam. Keep
             // junctions (#37023) and walls that stayed apart sheet by sheet.
             if !symmetric || !meetings.is_empty() || walls.material_region_count() >= sheets.count {
                 return Ok(walls);
             }
-            return match mitred_walls(body, thickness, &walls, every_wall) {
+            return match mitred_walls(body, thickness, &walls, how) {
                 Ok(Some(whole)) => Ok(whole),
                 Err(e @ KernelError::Stopped(_)) => Err(e),
                 Ok(None) | Err(_) => Ok(walls),
             };
         }
     }
-    let in_runs = || match thicken_run_by_run(body, thickness, symmetric, every_wall) {
+    let in_runs = || match thicken_run_by_run(body, thickness, symmetric, how) {
         Ok(Some(whole)) => Some(Ok(whole)),
         Err(e @ KernelError::Stopped(_)) => Some(Err(e)),
         Ok(None) | Err(_) => None,
     };
     let whole = |wall: Body| with_every_face(body, &|_| thickness, symmetric, wall);
-    let (refused, came_short) = match imp::thicken(body, thickness, symmetric, every_wall) {
+    let (refused, came_short) = match imp::thicken(body, thickness, symmetric, how) {
         Ok(wall) => {
             let lost = loses_a_face(body, &wall);
             let missing = match whole(wall) {
@@ -2529,9 +2535,9 @@ fn loses_a_face(sheet: &Body, wall: &Body) -> bool {
 /// past the end or doesn't close. Both walls along a smooth seam end on the surface square to the
 /// sheet there, so the runs' walls meet on it whole and are together the sheet's wall. Cut first
 /// only at the seams that run into the end of a fold, then at every smooth seam. `None` where no
-/// fold ends at a smooth seam, or the runs don't unite into one solid that has every face. `every_wall`
+/// fold ends at a smooth seam, or the runs don't unite into one solid that has every face. `how`
 /// as [`thicken_walls`] has it.
-fn thicken_run_by_run(body: &Body, thickness: f64, symmetric: bool, every_wall: bool) -> Result<Option<Body>> {
+fn thicken_run_by_run(body: &Body, thickness: f64, symmetric: bool, how: Walls) -> Result<Option<Body>> {
     if !body.is_surface() {
         return Ok(None);
     }
@@ -2547,7 +2553,7 @@ fn thicken_run_by_run(body: &Body, thickness: f64, symmetric: bool, every_wall: 
             continue;
         }
         tried = runs.count;
-        match thicken_sheet_by_sheet(body, &runs, thickness, symmetric, every_wall) {
+        match thicken_sheet_by_sheet(body, &runs, thickness, symmetric, how) {
             Ok(whole) if !whole.is_surface() && whole.material_region_count() == 1 && !loses_a_face(body, &whole) => {
                 match with_every_face(body, &|_| thickness, symmetric, whole) {
                     Ok(whole) => return Ok(Some(whole)),
@@ -2687,7 +2693,7 @@ fn faces_thicken_one_by_one(body: &Body) -> bool {
 /// [`cad_geom::sheet_walls::thickened_sheet`] works it out (#38581: where a crease leans against
 /// the rims, SMLib leaves the two rim walls open there). `None` for any other sheet, and where the
 /// faces don't sew into one solid. Its history is over `[body]`, as [`wall_history`] has it: each rim
-/// edge has a wall of its own, so `every_wall` ([`thicken_walls`]) asks for nothing more here.
+/// edge has a wall of its own, so `every_wall` ([`Walls`]) asks for nothing more here.
 fn flat_walls(body: &Body, thickness: f64, symmetric: bool) -> Option<Body> {
     use cad_geom::sheet_walls::{SheetFace, runs_along_segment, thickened_sheet};
     use solidcraft_kernel_api::profiles::{ProfileCurve, Profiles as _};
@@ -2947,10 +2953,10 @@ fn refused_where_sheet_comes_back(body: &Body, at: Vec3) -> KernelError {
 
 /// Thickening together can fill the notches left by the union, but also lose a wall
 /// (#40614) or fill a cavity. Preserve the union's separate solids and cavities, and
-/// require both skins of every face, even when the total volume looks right. `every_wall` as
+/// require both skins of every face, even when the total volume looks right. `how` as
 /// [`thicken_walls`] has it.
-fn mitred_walls(body: &Body, thickness: f64, walls: &Body, every_wall: bool) -> Result<Option<Body>> {
-    let whole = imp::thicken(body, thickness, true, every_wall)?;
+fn mitred_walls(body: &Body, thickness: f64, walls: &Body, how: Walls) -> Result<Option<Body>> {
+    let whole = imp::thicken(body, thickness, true, how)?;
     if whole.is_surface() || whole.material_region_count() != walls.material_region_count() || whole.shell_count() != walls.shell_count() {
         return Ok(None);
     }
@@ -2978,9 +2984,9 @@ const MOST_RUNS: usize = 64;
 
 /// A sheet continues across an edge shared by two faces. Stitch can put several sheets in
 /// one shell at a shared vertex. Thickening them together can turn one wall inside out, so
-/// thicken each sheet on its own and unite the walls where they overlap. `every_wall` as
+/// thicken each sheet on its own and unite the walls where they overlap. `how` as
 /// [`thicken_walls`] has it.
-fn thicken_sheet_by_sheet(body: &Body, sheets: &Pieces, thickness: f64, symmetric: bool, every_wall: bool) -> Result<Body> {
+fn thicken_sheet_by_sheet(body: &Body, sheets: &Pieces, thickness: f64, symmetric: bool, how: Walls) -> Result<Body> {
     let r = body.record();
     let mut groups = vec![Vec::new(); sheets.count];
     for (f, piece) in sheets.piece.iter().enumerate() {
@@ -2990,7 +2996,7 @@ fn thicken_sheet_by_sheet(body: &Body, sheets: &Pieces, thickness: f64, symmetri
     let mut made: Option<Body> = None;
     for picked in &groups {
         let part = taken(body, r, picked)?;
-        let wall = thicken_walls(&part, thickness, symmetric, every_wall)?;
+        let wall = thicken_walls(&part, thickness, symmetric, how)?;
         // The wall's history over `body`, through the sheet taken from it.
         let history = wall.history().cloned().zip(part.history()).and_then(|(mut h, inner)| h.substitute(0, inner).ok().map(|()| h));
         let wall = wall.with_checked_history(history, &record::counts(&[body]));
@@ -6323,8 +6329,8 @@ mod imp {
         Ok((part.brep, unchecked, History { operands: h.operands, faces: kept, edges }))
     }
 
-    pub(super) fn thicken(body: &Body, thickness: f64, symmetric: bool, every_wall: bool) -> Result<Body> {
-        crate::offset_backend::thicken_walls(body, thickness, symmetric, every_wall)
+    pub(super) fn thicken(body: &Body, thickness: f64, symmetric: bool, how: Walls) -> Result<Body> {
+        crate::offset_backend::thicken_walls(body, thickness, symmetric, how)
     }
 
     /// SMLib's refusal of a face's offset by `d`, in the feature's words where the kernel says why
@@ -9822,7 +9828,7 @@ mod tests {
         let b = open_rectangle(Vec3::Y * g, Vec3::Z, Vec3::Y, 18.5, 25.0);
         let sheet = stitch(&[&a, &b], 1e-5).unwrap();
         for (every_wall, unnamed, on_two_edges) in [(false, 2, 0), (true, 0, 2)] {
-            let wall = thicken_walls(&sheet, 1.0, true, every_wall).unwrap();
+            let wall = thicken_walls(&sheet, 1.0, true, Walls { every_wall, ..Walls::default() }).unwrap();
             let volume = measure(&wall).unwrap().volume;
             assert!(rel(volume, (31.0 + 25.0 + 2.0 * g) * 18.5) < 1e-9, "every wall {every_wall}: {volume}");
             let faces = &wall.history().expect("a history").faces;

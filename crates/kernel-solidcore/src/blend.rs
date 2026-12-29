@@ -1442,8 +1442,8 @@ impl solidcore_ops::CarryOnOps for CarryOn<'_> {
                 None => "the flat face beside the edge ends where the edge touches its rim".into(),
             }));
         }
-        let thicken = || crate::thicken(&sheet.body, thickness, true).map(Traced::made);
-        if straight { thicken() } else { solidcore_ops::with_rims_stitched_wider(thicken) }
+        let thicken = if straight { crate::thicken } else { crate::surfaces::thicken_rims_wider };
+        thicken(&sheet.body, thickness, true).map(Traced::made)
     }
 
     fn exact_bounds(&self, b: &Traced) -> Result<solidcraft_geom::Aabb3> {
