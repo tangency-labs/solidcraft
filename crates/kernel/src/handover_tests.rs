@@ -261,10 +261,10 @@ fn solidcore_goes_on_with_a_body_whose_kernel_gives_no_record() {
     assert!((volume - want).abs() < 1e-6, "{volume} != {want}");
     assert_eq!(both.face_count(), 8);
     assert_eq!(written.load(Ordering::Relaxed), 1, "written once, for all of it");
-    // What the kernel could not write is named by the record's own face.
-    let [NotKept { item: Item::Face(f), kind: DefinitionKind::Blend, .. }] = adopt::record_not_kept(&got) else {
-        panic!("{:?}", adopt::record_not_kept(&got))
-    };
+    // What the kernel could not write is named by the record's own face. (The round's two end arcs
+    // are named too: they cross as arcs, and not on the parameters of their splines.)
+    let faces: Vec<&NotKept> = adopt::record_not_kept(&got).iter().filter(|n| matches!(n.item, Item::Face(_))).collect();
+    let [NotKept { item: Item::Face(f), kind: DefinitionKind::Blend, .. }] = faces[..] else { panic!("{faces:?}") };
     let surface = &got.record().faces[*f as usize].surface;
     assert!(matches!(surface, Surface::Cylinder { radius, .. } if (radius - 2.0).abs() < 1e-9), "{surface:?}");
     assert!(adopt::record_not_kept(&solid).is_empty());
