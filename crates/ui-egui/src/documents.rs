@@ -2998,8 +2998,12 @@ pub fn active_is_blank(app: &SolveApp) -> bool {
 }
 
 /// Whether [`adopt`] may replace the active blank design in place rather than opening a new tab.
-/// An active, busy, queued, or starting Assistant turn/prompt on that tab keeps its own tab.
+/// An active, busy, queued, or starting Assistant turn/prompt on that tab keeps its own tab, and so
+/// does a command still computing for that design: a paste into it would land in the other one.
 pub(crate) fn can_replace_blank_on_adopt(app: &SolveApp) -> bool {
+    if app.deferred.is_some() || !app.deferred_queue.is_empty() {
+        return false;
+    }
     if !active_is_blank(app) || crate::plugin_menu::form_waits_with_file(app) {
         return false;
     }
@@ -3762,6 +3766,7 @@ fn close_with_next(app: &mut SolveApp, i: usize, force: bool, discard: bool, nex
         // What it had computing goes with it: the blank design waits for none of it, nor is told
         // which of the closed one's links were broken.
         app.breaking_links.clear();
+        app.pastes.clear();
         app.cancel_computing();
         app.big_operation = false;
         crate::sketch_text_move::cancel_drag(app);
@@ -5296,7 +5301,7 @@ fn revert_now(app: &mut SolveApp) {
         return;
     }
     if !solidcraft_engine::io::vfs::is_file(&path) {
-        app.set_localized_status(format!("{path}: the file is not there to revert to"), true);
+        app.set_localized_status(tr!(app, "file.revert_missing", path = &path), true);
         return;
     }
     // Read again: a file read-only on disk is seen as it is now, and the design keeps the reason.
@@ -8412,14 +8417,14 @@ mod tests {
         h.app.home.open = false;
         let first = h.app.docs.views.active().id;
         let second = view_open(&mut h.app, ViewKind::Model, None, false);
-        h.app.session.analysis = Some(SurfaceAnalysis::Zebra { stripes: 8.0 });
+        h.app.session.analysis = Some(SurfaceAnalysis::Zebra { stripes: 8.0, light: None });
         h.app.session.colored_components = Some(());
         assert!(view_activate(&mut h.app, first));
         assert!(h.app.session.colored_components.is_none());
         assert_eq!(h.app.session.analysis, None, "the first view never had the analysis");
         h.app.session.analysis = Some(SurfaceAnalysis::Environment);
         assert!(view_activate(&mut h.app, second));
-        assert_eq!(h.app.session.analysis, Some(SurfaceAnalysis::Zebra { stripes: 8.0 }));
+        assert_eq!(h.app.session.analysis, Some(SurfaceAnalysis::Zebra { stripes: 8.0, light: None }));
         assert!(h.app.session.colored_components.is_some());
         assert!(view_activate(&mut h.app, first));
         assert_eq!(h.app.session.analysis, Some(SurfaceAnalysis::Environment));
@@ -8431,20 +8436,20 @@ mod tests {
         let mut h = crate::scenario::Harness::new();
         h.app.home.open = false;
         let source = h.app.docs.views.active().id;
-        h.app.session.analysis = Some(SurfaceAnalysis::Zebra { stripes: 7.0 });
+        h.app.session.analysis = Some(SurfaceAnalysis::Zebra { stripes: 7.0, light: None });
         h.app.session.colored_components = Some(());
         let other = view_open(&mut h.app, ViewKind::Model, None, false);
         h.app.session.analysis = Some(SurfaceAnalysis::Environment);
         h.app.session.colored_components = None;
         let copy = view_duplicate(&mut h.app, source).unwrap();
         assert_ne!(copy, source);
-        assert_eq!(h.app.session.analysis, Some(SurfaceAnalysis::Zebra { stripes: 7.0 }));
+        assert_eq!(h.app.session.analysis, Some(SurfaceAnalysis::Zebra { stripes: 7.0, light: None }));
         assert!(h.app.session.colored_components.is_some());
         assert!(view_activate(&mut h.app, other));
         assert_eq!(h.app.session.analysis, Some(SurfaceAnalysis::Environment));
         assert!(h.app.session.colored_components.is_none());
         assert!(view_activate(&mut h.app, copy));
-        assert_eq!(h.app.session.analysis, Some(SurfaceAnalysis::Zebra { stripes: 7.0 }));
+        assert_eq!(h.app.session.analysis, Some(SurfaceAnalysis::Zebra { stripes: 7.0, light: None }));
     }
 
     #[test]
@@ -8454,7 +8459,7 @@ mod tests {
         let mut session = solidcraft_engine_app::session();
         session.execute("solid.cylinder", &serde_json::json!({"name": "Cylinder", "radius": 10, "height": 20})).unwrap();
         session.execute("inspect.curvature_comb", &serde_json::json!({"edges": [[10, 0, 20]], "density": 4})).unwrap();
-        session.analysis = Some(SurfaceAnalysis::Zebra { stripes: 7.0 });
+        session.analysis = Some(SurfaceAnalysis::Zebra { stripes: 7.0, light: None });
         session.colored_components = Some(());
         session.isocurves = vec![IsoPick { body: "Body1".into(), at: Vec3::ZERO, count: 4 }];
         let before = session.comb().unwrap();
@@ -8471,7 +8476,7 @@ mod tests {
         assert_eq!(comb.density, 4, "the requested comb settings remain available");
         assert_eq!(comb.picks.len(), 1);
         assert!(session.continuity.is_empty());
-        assert_eq!(session.analysis, Some(SurfaceAnalysis::Zebra { stripes: 7.0 }));
+        assert_eq!(session.analysis, Some(SurfaceAnalysis::Zebra { stripes: 7.0, light: None }));
         assert!(session.colored_components.is_some());
         assert_eq!(session.isocurves.len(), 1, "face picks are resolved against the current model");
     }
@@ -10350,7 +10355,7 @@ mod tests {
         h.app.session.path = Some(path.clone());
         revert(&mut h.app);
         let said = h.app.status.as_ref().map(|s| s.0.clone()).unwrap_or_default();
-        assert_eq!(said, format!("{path}: the file is not there to revert to"));
+        assert_eq!(said, format!("{path}: Zurücksetzen ist nicht möglich, die Datei existiert nicht mehr"));
         assert!(!said.contains(&stitch), "{said}");
     }
 

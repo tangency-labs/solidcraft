@@ -305,7 +305,7 @@ crate::dialog_descriptor::dialog_descriptors! {
             tangent: bool = false => *tangent,
         } => if *tangent { json!({"angle": angle, "tangent": true}) } else { json!({"angle": angle}) };
         // A point picked as well puts the plane through it instead of at the distance.
-        OffsetPlane("construct.plane.offset", "OFFSET PLANE", [("Plane", PLANES | PLANAR_FACES, false), ("Through point", selection::VERTICES | selection::POINTS | selection::SNAP_POINTS, false)],
+        OffsetPlane("construct.plane.offset", "OFFSET PLANE", [("Plane", PLANES | PLANAR_FACES, false), (SelInput::point("Through point"))],
             FeatureKind::ConstructionPlane { plane: PlaneRef::Offset { distance, .. } }) {
             offset: String = "0 mm".into() => shown_expr(distance, ValueKind::Length),
         } => json!({"offset": offset});
@@ -1302,8 +1302,8 @@ impl DialogComputation {
         // With Allow acceptance of failed features on, OK keeps a feature whose build fails, in its
         // failed state (#34504). Only OK's copy: the preview, scripts and agents still refuse it.
         session.set_keep_failed_features(app.preferences.accept_failed_features);
-        // The window's operation check already evaluated this Join (#6901).
-        if let Some(joined) = app.op_check.joined_for(&cmds, app.session.revision) {
+        // The window's check already evaluated this Join (#6901) or Cut (#35111).
+        if let Some(joined) = app.evaluated_beside(d, &cmds) {
             session.prime(&joined);
         }
         // The live preview built these commands: OK takes its build of a round or chamfer and
@@ -6481,6 +6481,10 @@ fn stored_input_reference_key(d: &Dialog, index: usize) -> Option<&'static str> 
     if matches!(d.kind, Kind::AnglePlane { .. }) && index == 0 {
         return Some("base");
     }
+    // So does its saved pivot, once another point is picked.
+    if matches!(d.kind, Kind::AnglePlane { .. }) && d.inputs.get(index).is_some_and(|i| i.label == "Pivot") {
+        return Some("pivot");
+    }
     if let Kind::Construct {
         command:
             "construct.plane.axis_point"
@@ -7474,6 +7478,29 @@ fn missing_edge_label(s: &Session, p: Vec3) -> String {
     tr!("ui.fillet_missing_edge", point = &at)
 }
 
+/// Says that the window's Cut, or the cuts a Pattern, Mirror or Combine makes, leaves a closed cavity
+/// inside a body, while the cut can still be changed (#35111). A pocket stopped short of the face by
+/// mistake and one made for a magnet look the same here, so the text names both. Its feature keeps
+/// its own warning in the timeline. Under the fold of a long window (a Pattern's), a new note
+/// scrolls into view once, as a refusal does. A window set to another operation says nothing, also
+/// while the preview still shown is that of its Cut.
+fn sealed_cavity_row(app: &SolveApp, d: &Dialog, ui: &mut egui::Ui) {
+    use crate::tool_form::{Field, render_region};
+    let shown_id = egui::Id::unique("sc_dialog_sealed_cavity_shown");
+    let beside = app.cut_check.sealed();
+    let sealed = if beside.is_empty() { &app.preview.sealed } else { beside };
+    if sealed.is_empty() || !crate::op_auto::may_cut(&d.kind) {
+        ui.data_mut(|m| m.remove::<bool>(shown_id));
+        return;
+    }
+    let text = tr!("ui.cut_seals_cavity", bodies = &sealed.join(", "));
+    let note = render_region(ui, [Field::warning("sealed_cavity", &text).target("dialog:sealed_cavity")]);
+    if ui.data(|m| m.get_temp::<bool>(shown_id)).is_none() {
+        ui.scroll_to_rect(note, None);
+        ui.data_mut(|m| m.insert_temp(shown_id, true));
+    }
+}
+
 pub(crate) fn error_rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog, ui: &mut egui::Ui) {
     use crate::tool_form::{Accessory, Content, Field, render, render_region};
     if matches!(d.kind, Kind::SketchModify(_))
@@ -7514,6 +7541,9 @@ pub(crate) fn error_rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog
         }
     } else {
         ui.data_mut(|m| m.remove::<&'static str>(note_shown_id));
+    }
+    if d.error.is_none() && app.preview.error.is_none() {
+        sealed_cavity_row(app, d, ui);
     }
     // A Parting Draft that left holes or inside rounds as drawn through their axis builds, and
     // says which features may need a core.
@@ -8766,6 +8796,7 @@ pub(crate) fn sync_feature_edit(app: &mut SolveApp) {
         }
         app.preview.reset();
         app.op_check.abandon();
+        app.cut_check.abandon();
     }
     let edited = app.dialog.as_ref().and_then(|d| d.editing).and_then(|(id, _)| match &app.session.doc.feature(id)?.kind {
         FeatureKind::Extrude { sketch, .. }
@@ -8975,6 +9006,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     let Some(d) = app.dialog.take() else {
         // The window a check was for closed: it stops (#6901).
         app.op_check.abandon();
+        app.cut_check.abandon();
         return;
     };
     // The plugin's tool window owns the form and actions. This dialog only routes viewport picks.
@@ -9018,7 +9050,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     crate::op_auto::update(app, &mut d);
     // A check running beside the window, or waiting for its inputs to stand still, is taken in
     // (and started) on a later frame.
-    if app.op_check.busy() {
+    if app.op_check.busy() || app.cut_check.busy() {
         ctx.request_repaint_after(std::time::Duration::from_millis(30));
     }
     // After the operation is chosen: Target Bodies come and go with it in the same frame, so the
@@ -10039,6 +10071,10 @@ fn recall(app: &SolveApp, dialog: &mut Dialog) {
         ) => *axis = fresh.clone(),
         (Kind::Surface(crate::dialogs_surface::Surf::Sweep(opts)), Kind::Surface(crate::dialogs_surface::Surf::Sweep(fresh))) => {
             opts.direction = fresh.direction;
+        }
+        // A tolerance that comes back opens the section it is in.
+        (Kind::Surface(crate::dialogs_surface::Surf::Offset { tolerance, show_advanced, .. }), _) => {
+            *show_advanced = !tolerance.trim().is_empty();
         }
         // The distance, tolerance and Flip come back; the link an Edit changed belonged to that
         // curve, so a new Offset Curve adds one of its own.
@@ -11296,10 +11332,10 @@ fn edges_by_body(s: &Session, picks: &[Sel]) -> Vec<(String, Vec<Vec3>)> {
     groups
 }
 
-/// Run the dialog's commands on the window thread, taking the Join its operation check already
-/// evaluated for them (#6901).
+/// Run the dialog's commands on the window thread, taking the Join (#6901) or Cut (#35111) already
+/// evaluated for them beside the window.
 fn run_primed(app: &mut SolveApp, d: &Dialog) -> Result<(), String> {
-    let joined = apply_commands(app, d).ok().and_then(|cmds| app.op_check.joined_for(&cmds, app.session.revision));
+    let joined = apply_commands(app, d).ok().and_then(|cmds| app.evaluated_beside(d, &cmds));
     if let Some(joined) = &joined {
         app.session.prime(joined);
     }
@@ -13325,7 +13361,11 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                 }
             }
             if *direction_only && let Some(pivot) = angle_pivot(d) {
-                p["pivot"] = construct_ref(app, pivot)?;
+                // An edited plane's saved pivot, until another is picked.
+                p["pivot"] = match d.extra.get("pivot") {
+                    Some(saved) => saved.clone(),
+                    None => construct_ref(app, pivot)?,
+                };
             }
             ("construct.plane.at_angle", p)
         }
@@ -14328,6 +14368,10 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             if matches!(d.kind, Kind::OffsetPlane { .. }) && k == "keep_origin" {
                 continue;
             }
+            // An edited Plane at Angle's saved pivot goes with its pick (above), or not at all.
+            if matches!(d.kind, Kind::AnglePlane { .. }) && k == "pivot" {
+                continue;
+            }
             if fillet && !dense::fillet_option_applies(&d.extra, k) {
                 continue;
             }
@@ -15144,6 +15188,20 @@ pub(crate) fn face_sel_shown_on(s: &Session, body: &str, p0: Vec3) -> Option<Sel
     face_sel_on(s, Some(body), p0)
 }
 
+/// [`edge_sel_on`] of a point already where the model shows it, on the body called `body` only, as
+/// the engine picks an edge there: `None` when no body has that very name, or it has no edge near
+/// the point.
+pub(crate) fn edge_sel_shown_on(s: &Session, body: &str, p0: Vec3) -> Option<Sel> {
+    let _world = WorldRefill::start();
+    let Some(Sel::Edge { body: on, point, .. }) = edge_sel_on(s, Some(body), p0) else { return None };
+    if on != body {
+        return None;
+    }
+    let st = crate::open_meshing::session_world(s);
+    let index = solidcraft_engine::kernel::bead::edge_near(&st.body(body)?.body, [point.x, point.y, point.z]).ok()??;
+    Some(Sel::Edge { body: on, index, point })
+}
+
 /// [`face_sel`], searching only the body called `only` when given (a pick saved on that body).
 pub(crate) fn face_sel_on(s: &Session, only: Option<&str>, p0: Vec3) -> Option<Sel> {
     use solidcraft_engine::kernel::{self, FaceSurface};
@@ -15681,6 +15739,11 @@ pub(crate) fn angle_pivot(d: &Dialog) -> Option<&Sel> {
         return None;
     }
     d.inputs.iter().find(|i| i.label == "Pivot").and_then(|i| i.items.first())
+}
+
+/// Show Plane at Angle's Pivot row, or put it away with its pick.
+pub(crate) fn show_angle_pivot(d: &mut Dialog, on: bool) {
+    d.mode_drafts.pick_as(&mut d.inputs, &mut d.active, "Pivot", || SelInput::point("Pivot").follows_control(), on);
 }
 
 /// The direction the Plane at Angle dialog turns about for the sketch line `sel`, drawn along
@@ -17931,10 +17994,15 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                 }
             }
             if *direction_only {
-                const PIVOT: Accept = selection::VERTICES | selection::POINTS | selection::CONSTRUCTION_POINTS;
-                set_object_accepting(&mut d.inputs, &mut d.active, "Pivot", PIVOT, true);
+                show_angle_pivot(&mut d, true);
                 if let Some(inp) = d.inputs.iter_mut().find(|i| i.label == "Pivot") {
                     inp.items = pivot.as_deref().and_then(|g| point_sel(s, g)).into_iter().collect();
+                    // The pick only shows where the pivot was: a middle or a centre sent as that
+                    // place would become the nearest vertex. The saved reference is sent until
+                    // another point is picked, in the component's own frame, as the base is.
+                    if !inp.items.is_empty() {
+                        d.extra.insert("pivot".into(), serde_json::to_value(pivot).ok()?);
+                    }
                 }
             }
             d

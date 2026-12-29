@@ -199,7 +199,7 @@ pub static COMMANDS: &[CommandSpec] = &[
          or routes?: [cable route id or name] (their centrelines; their Cable bodies stay as they are); \
          or features?: [feature id or name] (the bodies they made; path?: [occurrence ids] for only that placement's); \
          or folder?: bodies|sketches|construction|origin|joints|routes|all (all of it; showing also shows its browser folders and groups, and `all` takes in the occurrence hides too); \
-         or tree_folders?: [browser folder or group key: c0/bodies, o:4/sketches, o:4/origin, c0/g7, c0/joints, c0/routes, c0/canvases, c0/point_clouds, c0/annotations, or one kind in it: c0/annotations/dimensions|frames|datums|notes|welds, or one weld's symbol: c0/annotations/welds/<weld id>] (the folder or group itself: its items keep their own state; component origin items use o:4/origin/XY etc. in items), \
+         or tree_folders?: [browser folder or group key: c0/bodies, o:4/sketches, o:4/origin, c0/g7, c0/joints, o:4/joints (the joints a subassembly owns), c0/routes, c0/canvases, c0/point_clouds, c0/annotations, or one kind in it: c0/annotations/dimensions|frames|datums|notes|welds, or one weld's symbol: c0/annotations/welds/<weld id>] (the folder or group itself: its items keep their own state; component origin items use o:4/origin/XY etc. in items), \
          contents?: bool (with tree_folders of groups, Bodies folders, Sketches folders or the Canvases folder only, such as c0/g7, c0/bodies, o:4/sketches or c0/canvases: also the groups inside them and every item in them, in one step); \
          or paths?: [[occurrence ids]] (exact placements and descendants: hiding and then showing one leaves the bodies hidden one by one below it hidden; showing one that is not hidden itself, or whose bodies are all hidden one by one, shows them), isolate?: bool (with paths or items of bodies, and visible:true: everything else is hidden, other placements as placements); \
          or unisolate?: bool (with visible:true and no target: put back what the isolates since the last unisolate hid, or with none in effect show every body and placement, as folder:bodies does; sketches, construction items and joints stay as they are). \
@@ -5150,6 +5150,42 @@ mod tests {
         assert!(copy.answers_import_checks());
         copy.set_background_checks(true);
         assert!(!copy.answers_import_checks());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "solidcore")]
+    /// #37379: opening a STEP file whose part the check refuses says so in the reply, with what to
+    /// change in the file, as an insert's does: on a first read and on a reused import. The block's
+    /// edge is 2e-3 mm off its face, over the 1000 / 4 x 1e-6 = 2.5e-4 mm a part accurate to 1e-6 mm
+    /// may have. A session told not to wait, as a copy is, answers at the speed of the read.
+    #[test]
+    fn opening_a_step_file_names_a_part_the_check_refuses_in_its_reply() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-open-needs-repair-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("block.step");
+        // A name of its own, so no other test's read of the block is reused.
+        std::fs::write(&path, solidcraft_kernel::STEP_BLOCK_EDGE_OFF_ITS_FACE.replace("'Bloco'", "'BlocoNamed'")).unwrap();
+        let said = |r: &Value| -> Vec<String> {
+            let warnings = r["warnings"].as_array().unwrap_or_else(|| panic!("{r}"));
+            warnings.iter().filter_map(Value::as_str).filter(|w| w.contains("needs repair")).map(str::to_string).collect()
+        };
+        for params in [json!({"path": path, "reuse_import": false}), json!({"path": path}), json!({"path": path})] {
+            let mut s = Session::default();
+            let r = run(&mut s, "doc.open", params);
+            let said = said(&r);
+            assert_eq!(said.len(), 1, "said once: {r}");
+            assert!(said[0].starts_with("solid 'BlocoNamed': needs repair before it can be modelled: SMLib's check fails it: "), "{r}");
+            assert!(said[0].ends_with("rebuild the faces there so that they meet, then export it again"), "{r}");
+            assert_eq!(r["bodies"], json!(["BlocoNamed"]), "it is opened all the same");
+            assert!(!s.model.checking_imports());
+        }
+        // Another name again: a read whose check is held open here.
+        std::fs::write(&path, solidcraft_kernel::STEP_BLOCK_EDGE_OFF_ITS_FACE.replace("'Bloco'", "'BlocoCopied'")).unwrap();
+        let open = solidcraft_kernel::ImportChecks::hold_open_for_tests();
+        let mut copy = Session::default().scratch();
+        let r = run(&mut copy, "doc.open", json!({"path": path, "reuse_import": false}));
+        assert!(said(&r).is_empty() && copy.model.checking_imports(), "{r}");
+        drop(open);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
