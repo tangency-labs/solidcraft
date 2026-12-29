@@ -302,6 +302,31 @@ fn a_held_sheet_is_checked_as_it_shows_the_model() {
     assert_eq!(coverage_of(&now, bar)["state"], json!("not_covered"), "{now}");
 }
 
+/// A section view whose saved cutting line a model change leaves off its part shows the part uncut,
+/// and is listed with why until the line crosses it again.
+#[test]
+fn a_section_line_the_part_has_left_is_listed() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.change", json!({"name": "L", "expression": "100 mm"}));
+    run(&mut s, "solid.box", json!({"length": "L", "width": 60, "height": 10, "body_name": "Plate"}));
+    let sheet = run(&mut s, "drawing.create", json!({"omit_first_sheet_title_block": true}))["sheets"][0]["id"].clone();
+    let top = run(&mut s, "drawing.view.base", json!({"sheet": sheet, "view": "top", "scale": "1:1", "position_mm": [150, 100]}));
+    let line = json!({"kind": "full", "points": [[80, -10], [80, 70]], "arrows": "left"});
+    let section = run(&mut s, "drawing.view.section", json!({"parent": top["view"], "line": line, "place": {"at": [300.0, 200.0]}}))["view"].clone();
+    let listed = |s: &mut Session| of_kind(&checked(s, json!({})), "failed");
+    assert!(listed(&mut s).is_empty(), "{}", checked(&mut s, json!({})));
+    with_the_model(&mut s, |s| {
+        run(s, "parameters.change", json!({"name": "L", "expression": "50 mm"}));
+    });
+    assert_eq!(listed(&mut s), [named("view", &section)]);
+    let reply = checked(&mut s, json!({}));
+    assert!(reply.to_string().contains("the cutting line doesn't cross any part of the parent view"), "{reply}");
+    with_the_model(&mut s, |s| {
+        run(s, "parameters.change", json!({"name": "L", "expression": "100 mm"}));
+    });
+    assert!(listed(&mut s).is_empty(), "{}", checked(&mut s, json!({})));
+}
+
 /// A 100 x 60 x 10 mm plate, with length L, and front and left views separated by the default
 /// 20 mm gap. Both views fit on A3 even after their scale doubles.
 fn plate_views() -> (Session, Value, Value) {
@@ -571,6 +596,7 @@ fn each_status_gives_its_kind() {
         hatches: Vec::new(),
         records: None,
         left_out: None,
+        cuts_nothing: false,
     };
     let finding = view_finding(7, &failed).unwrap();
     assert_eq!((finding.kind, finding.why.as_str(), finding.object), (FindingKind::Failed, "too many lines", object_of(CheckedKind::View, 9)));

@@ -998,10 +998,18 @@ pub fn cuts_nothing(s: &Session, drawing: &Drawing, id: u64) -> Option<&'static 
 pub(crate) fn cut_miss_reason(measured: &std::result::Result<(Cow<'_, ShownSet>, Extents), Unmeasured>) -> Option<&'static str> {
     let misses = match measured {
         Err(Unmeasured::CutAway | Unmeasured::NotCut) => true,
-        Ok((set, _)) => set.cut.is_empty() && set.uncut.is_none() && set.bodies.iter().any(|b| !b.reference),
+        Ok((set, _)) => cuts_no_part(set),
         Err(_) => false,
     };
-    misses.then_some("the cutting line doesn't cross any part of the parent view: draw it across the view")
+    misses.then_some(CUT_MISSES)
+}
+
+/// What is said of a cutting line that crosses no part.
+pub(crate) const CUT_MISSES: &str = "the cutting line doesn't cross any part of the parent view: draw it across the view";
+
+/// Whether a section's measured set, which keeps its parts, has cut none of those it could have.
+pub(crate) fn cuts_no_part(set: &ShownSet) -> bool {
+    set.cut.is_empty() && set.uncut.is_none() && set.bodies.iter().any(|b| !b.reference)
 }
 
 /// Why saved view `view` can't be drawn yet, if it can't, as it draws its parts apart (#13048): its

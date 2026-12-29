@@ -266,6 +266,9 @@ pub struct ViewState {
     pub records: Option<usize>,
     /// What a drawn view leaves out, independently of its other notes.
     pub left_out: Option<ViewOmission>,
+    /// A drawn section view whose cutting line crosses none of its parts, as after a model change:
+    /// it shows them uncut.
+    pub cuts_nothing: bool,
 }
 
 /// Missing parts make a sheet unsafe to export. Perforation holes that do not
@@ -1936,6 +1939,8 @@ struct Drawn {
     fonts: Vec<Font>,
     /// The holes of a flat pattern view's perforations, apart from `group`: they join the sheet last.
     holes: Holes,
+    /// [`ViewState::cuts_nothing`].
+    cuts_nothing: bool,
 }
 
 /// A flat pattern view's perforation holes: how many its flat has, and a circle for each, centred on the
@@ -2303,6 +2308,7 @@ fn draw(
         (Some(closed), Some(uncut)) => Some(format!("{closed}; {uncut}")),
         (closed, uncut) => closed.or(uncut),
     };
+    let cuts_nothing = view.cut.is_some() && view.detail.is_none() && measured.as_ref().is_ok_and(|(set, ..)| crate::drawing_view::cuts_no_part(set));
     let why = view_reason(s, view, failing, uncut, overlays.iter().map(|overlay| overlay.as_ref().err().copied()));
     let none = |status| Drawn {
         group: None,
@@ -2319,6 +2325,7 @@ fn draw(
         chord_mm: None,
         fonts: Vec::new(),
         holes: Holes::default(),
+        cuts_nothing: false,
     };
     let styles = Styles::from(&view.view);
     let lines_only = |style: VisualStyle| matches!(style, VisualStyle::Visible | VisualStyle::VisibleHidden);
@@ -2514,6 +2521,7 @@ fn draw(
                 chord_mm: Some(request.chord_mm),
                 fonts: Vec::new(),
                 holes: Holes::default(),
+                cuts_nothing,
             }
         }
         Err(e) => none(Status::Failed(reason(e))),
@@ -2846,6 +2854,7 @@ fn draw_flat(s: &Session, id: u64, view: &DrawnView, of: &FlatOf) -> Drawn {
         chord_mm: None,
         fonts: Vec::new(),
         holes: Holes::default(),
+        cuts_nothing: false,
     };
     if let Some(why) = crate::drawing_view::not_drawable_flat(view) {
         return none(Status::Failed(why.into()));
@@ -2894,6 +2903,7 @@ fn draw_flat(s: &Session, id: u64, view: &DrawnView, of: &FlatOf) -> Drawn {
         chord_mm: Some(CHORD_MM),
         fonts,
         holes: Holes { count: holes.len(), circles },
+        cuts_nothing: false,
     }
 }
 
@@ -4277,6 +4287,7 @@ fn assemble<D: Borrow<Drawn>>(
             label: None,
             hatches: drawn.hatches.clone(),
             records,
+            cuts_nothing: drawn.cuts_nothing && drawn.status == Status::Drawn,
             left_out: drawn
                 .tessellation_failure
                 .as_ref()
