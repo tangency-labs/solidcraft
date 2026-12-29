@@ -23,13 +23,17 @@
 //!   assembly, a datum whose letter another component's datum took (the file holds each letter
 //!   once), frames naming a datum of their component that is not written, frames the standard's
 //!   grammar refuses,
+//!   a distance whose two ends on the model are not as far apart as it says, as of a horizontal one between two corners,
 //!   an angle from the sketch's own axes, arc sweeps and other dimension kinds, distances from a circle's centre, counts
 //!   of like features, a basic dimension with a tolerance, and a fit between two classes.
 
+use cad_geom::vec_geom::line_point_distance;
+use cad_values::Vec3;
 use solidcraft_doc::ModelBody;
 use solidcraft_doc::annotations::{AnnotationPlane, Annotations, ModelControls, annotated_face};
 use solidcraft_doc::model_ref::{ModelEdge, ModelFace, Status};
 use solidcraft_doc::sketch_pmi::{End, On, SketchPmi};
+use solidcraft_geom::Vec3Geom;
 use solidcraft_geom::gdt::{Characteristic, MaterialModifier, ZoneShape};
 use solidcraft_kernel::{
     FaceSurface, PmiDatum, PmiDatumRef, PmiDimension, PmiEdge, PmiFace, PmiFit, PmiItem, PmiMaterial, PmiMeasured, PmiQualifier, PmiSize,
@@ -39,6 +43,10 @@ use solidcraft_sketch::{Constraint, ConstraintKind, CurveKind, DimensionRole, Di
 
 /// How far a Ø or R dimension's saved model point may lie off its face and still find it, mm.
 const ON_FACE: f64 = 1e-4;
+
+/// How far a distance on a plane and that between its ends on the model may differ and still be one, mm: what a STEP
+/// file says two of its points may be apart and be one.
+const SAME_LENGTH: f64 = 2e-5;
 
 /// What a STEP export with PMI wrote, and what it could not.
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize)]
@@ -372,7 +380,85 @@ fn dimension(bodies: &[&ModelBody], plane: &AnnotationPlane, c: &Constraint) -> 
     {
         return Err("both its ends are on one model edge; an edge's own length is not written yet".into());
     }
+    if let PmiMeasured::Distance { from, to } = &measured
+        && let ([from], [to]) = (from.as_slice(), to.as_slice())
+        && let Some(apart) = apart_otherwise(bodies, from, to, value.abs())
+    {
+        let mm = |v: f64| (v * 1e5).round() / 1e5;
+        return Err(format!(
+            "it measures {} mm as its plane shows it, and its two ends on the model are {} mm apart; only the straight distance between them is written yet",
+            mm(value.abs()),
+            mm(apart)
+        ));
+    }
     annotated(c.role, c.tolerance.as_ref(), measured, value)
+}
+
+/// What a distance's end is on the model, as the file names it.
+enum Place {
+    Corner(Vec3),
+    /// The line of a straight edge, with the edge's ends, or a cylinder's axis, which has none.
+    Line {
+        at: Vec3,
+        along: Vec3,
+        ends: Option<[Vec3; 2]>,
+    },
+}
+
+fn place(bodies: &[&ModelBody], item: &PmiItem) -> Option<Place> {
+    Some(match item {
+        PmiItem::Vertex(v) => Place::Corner(bodies.get(v.body)?.body.vertex_point(v.vertex)?),
+        PmiItem::Edge(e) => {
+            let line = bodies.get(e.body)?.body.edge_line(e.edge)?;
+            Place::Line { at: line.start, along: line.direction, ends: Some([line.start, line.end]) }
+        }
+        PmiItem::Centre(f) => {
+            let FaceSurface::Cylinder { origin, axis, .. } = solidcraft_kernel::face_surface(&bodies.get(f.body)?.body, f.face)? else {
+                return None;
+            };
+            Place::Line { at: origin, along: axis.vec(), ends: None }
+        }
+        PmiItem::Face(_) => return None,
+    })
+}
+
+/// How far apart `from` and `to`, the two ends of a distance, are on the model when that is not `value`: the
+/// dimension runs one way only, or its ends lie at different depths of its plane, and a file that gives it between
+/// them would say that they are `value` apart. `None` when they are, or where it isn't told: for an end that is no
+/// corner, straight edge or axis, and between two edges, which a dimension is put on for the faces they bound.
+///
+/// Both are read where the export has them, so it is the same wherever their part stands.
+fn apart_otherwise(bodies: &[&ModelBody], from: &PmiItem, to: &PmiItem, value: f64) -> Option<f64> {
+    if matches!((from, to), (PmiItem::Edge(_), PmiItem::Edge(_))) {
+        return None;
+    }
+    // To an edge: to its line, or to its nearer end where the foot lies past it.
+    let to_line = |p: Vec3, at: Vec3, along: Vec3, ends: Option<[Vec3; 2]>| {
+        let past = ends.into_iter().flatten().map(move |end| end.dist(p));
+        std::iter::once(line_point_distance(at, along, p)).chain(past).collect::<Vec<f64>>()
+    };
+    let gaps = match (place(bodies, from)?, place(bodies, to)?) {
+        (Place::Corner(a), Place::Corner(b)) => vec![a.dist(b)],
+        (Place::Corner(p), Place::Line { at, along, ends }) | (Place::Line { at, along, ends }, Place::Corner(p)) => to_line(p, at, along, ends),
+        (Place::Line { at: p, along: u, ends }, Place::Line { at: q, along: v, ends: other }) => {
+            let lines = match solidcraft_kernel::lines::line_line_closest(p.into(), u.into(), q.into(), v.into()) {
+                Some((t, s)) => (p + u * t).dist(q + v * s),
+                None => line_point_distance(p, u, q),
+            };
+            let ends = ends.into_iter().flatten().map(|end| line_point_distance(q, v, end));
+            let other = other.into_iter().flatten().map(|end| line_point_distance(p, u, end));
+            std::iter::once(lines).chain(ends).chain(other).collect()
+        }
+    };
+    let own = |item: &PmiItem| match item {
+        PmiItem::Vertex(v) => bodies.get(v.body),
+        PmiItem::Edge(e) => bodies.get(e.body),
+        PmiItem::Face(f) | PmiItem::Centre(f) => bodies.get(f.body),
+    };
+    // Two points of a body that are this near are one.
+    let near = own(from)?.body.tolerance().max(own(to)?.body.tolerance()).max(SAME_LENGTH);
+    let apart = *gaps.first()?;
+    (apart.is_finite() && gaps.iter().all(|gap| (gap - value).abs() > near)).then_some(apart)
 }
 
 /// An ISO 286 class (`H7`, `js6`) split into its deviation letters and its grade.
