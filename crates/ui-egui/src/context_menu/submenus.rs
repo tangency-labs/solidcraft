@@ -227,6 +227,22 @@ mod tests {
                 "ui.delete",
             ]
         );
+        let modify = menu.iter().find(|row| row.id == "ui.menu.modify").unwrap();
+        for id in ["solid.shell", "solid.dome"] {
+            assert!(top(&modify.children).contains(&id), "{id}");
+        }
+    }
+
+    /// A body's row in the Render workspace has a short menu, which stays as it is.
+    #[test]
+    fn a_bodys_short_menu_in_the_render_workspace_has_no_submenus() {
+        let mut h = Harness::new();
+        h.app.run("solid.box", json!({"length":10,"width":10,"height":10,"body_name":"A"})).unwrap();
+        crate::render_workspace::enter(&mut h.app, true).unwrap();
+        let target = Target::Body { name: "A".into() };
+        let flat = items(&h.app, &target);
+        assert!(flat.iter().any(|row| row.id == "select.same_look"));
+        assert_eq!(shown(&h.app, &target), flat);
     }
 
     /// A row that has no place in the lists above stays in reach at the top.

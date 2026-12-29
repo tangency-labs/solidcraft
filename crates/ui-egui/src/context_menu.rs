@@ -842,7 +842,8 @@ pub fn radial_items(app: &SolveApp) -> Vec<Item> {
 pub(crate) fn shown(app: &SolveApp, target: &Target) -> Vec<Item> {
     let rows = items(app, target);
     let solid = match target {
-        Target::Body { .. } => true,
+        // The Render workspace's body menu is a few rows already.
+        Target::Body { .. } => !crate::render_workspace::active(app),
         Target::Viewport => {
             !crate::drawing_workspace::active(app)
                 && app.session.active_sketch.is_none()
