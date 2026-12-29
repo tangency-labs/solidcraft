@@ -535,7 +535,8 @@ fn check_control_spline_plain_join(body: &Body, picked: usize, radius: f64) {
         assert_eq!(corners.len(), 1);
         assert!(s.corner(corners[0]).unwrap().is_closed_join());
     });
-    assert_eq!(observed, ClosedRimJoins::Watching(true));
+    // the ends meet at 0.1 degrees, too little for a corner: no second attempt is asked for
+    assert_eq!(observed, ClosedRimJoins::Watching(false));
 }
 
 /// Independently extract six cubic Bezier spans by inserting the uniform simple knots to
