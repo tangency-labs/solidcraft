@@ -937,14 +937,15 @@ fn add_step_bytes(
             Err(why) => not_rebuilt = Some(format!("the feature history was not rebuilt, so the file's solids were imported instead: {why}")),
         }
     }
-    let mut sf = match solidcraft_io::step_import_feature_selection(bytes, path, options.names, options.reader, options.body_index) {
-        Ok(sf) => sf,
-        // A FreeCAD file with no solid or surface to import, only sketches (#26882).
-        Err(e) => match solidcraft_io::is_freecad_path(path).then(|| solidcraft_io::native_cad_shapeless_sketches(bytes, path)).flatten() {
-            Some(sketches) => return add_sketches_alone(s, path, name, options, sketches, bytes),
-            None => return Err(EngineError::Other(format!("{path}: {e}"))),
-        },
-    };
+    let mut sf =
+        match solidcraft_io::step_import_feature_selection(bytes, path, options.names, options.reader, options.body_index, Default::default()) {
+            Ok(sf) => sf,
+            // A FreeCAD file with no solid or surface to import, only sketches (#26882).
+            Err(e) => match solidcraft_io::is_freecad_path(path).then(|| solidcraft_io::native_cad_shapeless_sketches(bytes, path)).flatten() {
+                Some(sketches) => return add_sketches_alone(s, path, name, options, sketches, bytes),
+                None => return Err(EngineError::Other(format!("{path}: {e}"))),
+            },
+        };
     let freecad_history = not_rebuilt.is_some();
     sf.warnings.splice(0..0, not_rebuilt);
     *file_names = super::component_link::file_names(&sf.import, options.names, options.flatten);
@@ -3134,9 +3135,10 @@ impl KeepOpened {
     /// end: the open does not wait for it. The caller asks only when no body came out otherwise
     /// than the file has it ([`opened_design`]), or the next open would not say so. And only when
     /// the open left the design as it was read: one that changed it (a rebuild that differs from the file's stale model keeps the saved
-    /// bodies in new features, an unsaved change) is opened as before the next time.
+    /// bodies in new features, an unsaved change) is opened as before the next time. So is one
+    /// that left a step to undo (the saved bodies, where a step that failed then builds now).
     pub(super) fn write(self, s: &Session) {
-        if s.is_dirty() {
+        if s.is_dirty() || !s.undo.is_empty() {
             return;
         }
         let pending = self.pending;

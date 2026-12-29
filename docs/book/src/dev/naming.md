@@ -64,8 +64,11 @@ curve the profile segment lies on exactly; nothing is sampled.
   their least face name, not the kernel's shell order (which an upstream edit can swap; see
   [Older designs](#older-designs)). A cut made since #29302 that first splits a single body gives
   the body's name to its largest piece, and keeps it on that piece afterwards (`name_kept_by`); a
-  cut that first splits several bodies keeps the order of their faces. A Split Body made since #39553
-  gives the name to its largest piece in the same way, unless `keep_name_at` picks another or a whole
+  cut that first splits several bodies keeps the order of their faces. The cut knows that piece by
+  the least face it made on it and, since #43524, also by the least face of the body that only that
+  piece holds (a bar's end): the cut's faces are named after the curves of its profile, so after its
+  outline is drawn anew only that face of the body still tells the piece. A Split Body made
+  since #39553 gives the name to its largest piece in the same way, unless `keep_name_at` picks another or a whole
   solid cuts, whose inside keeps the name. A copy of a cut, a join or a split carries the record, with
   the ids and face names of the copied features. A cut or a join pasted without the feature that made
   the body chooses the largest piece anew.
