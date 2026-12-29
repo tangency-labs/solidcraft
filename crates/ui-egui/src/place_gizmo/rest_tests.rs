@@ -303,31 +303,37 @@ fn rest_height_moves_its_display_while_keeping_its_model_drag_axis() {
     use solidcraft_manipulation::Snap;
     use solidcraft_ui_intent::{HostInstance, IntentQueue, PointerPrecision, manipulation::Candidate};
 
-    let mut h = plate();
-    let made = h.app.run("plastic.rest", json!({"position": [40, 25, 10], "width": 6, "length": 16, "height": 2})).unwrap();
-    h.step(&json!({"call": "ui.editFeature", "params": {"feature": made["name"]}})).unwrap();
-    h.step(&json!({"call": "ui.view", "params": {"view": "iso"}})).unwrap();
-    h.settle();
-    let state = h.app.viewport.surface_placement.as_ref().unwrap();
-    let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
-    let index = super::placement::State::index(state.controls(), &proj, state.view, super::placement::handle_style()).unwrap();
-    let (_, support) = index.marks().find(|(key, _)| key.operation.as_str() == super::POSITION).unwrap();
-    let (key, height) = index.marks().find(|(key, _)| key.operation.as_str() == super::HEIGHT).unwrap();
-    let offset = height.pivot() - support.pivot();
-    let support_hit = support.grip_bounds(PointerPrecision::Fine).unwrap();
-    assert!(offset.length() > support.grip_radius(PointerPrecision::Fine));
-    assert!(height.obstacle_bounds(PointerPrecision::Fine, None).iter().all(|rect| !rect.intersects(support_hit)));
+    for (base, normal) in [(Vec3::new(40.0, 25.0, 10.0), Vec3::Z), (Vec3::new(80.0, 25.0, 10.0), Vec3::X)] {
+        let mut h = plate();
+        let made = h
+            .app
+            .run("plastic.rest", json!({"position": base, "direction": normal, "along": [0, 1, 0], "width": 6, "length": 16, "height": 2}))
+            .unwrap();
+        h.step(&json!({"call": "ui.editFeature", "params": {"feature": made["name"]}})).unwrap();
+        h.step(&json!({"call": "ui.view", "params": {"view": "iso"}})).unwrap();
+        h.call("ui.camera", json!({"target": [60, 25, 10], "distance": 124}));
+        h.settle();
+        let state = h.app.viewport.surface_placement.as_ref().unwrap();
+        let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
+        let index = super::placement::State::index(state.controls(), &proj, state.view, super::placement::handle_style()).unwrap();
+        let (_, support) = index.marks().find(|(key, _)| key.operation.as_str() == super::POSITION).unwrap();
+        let (key, height) = index.marks().find(|(key, _)| key.operation.as_str() == super::HEIGHT).unwrap();
+        let offset = height.pivot() - support.pivot();
+        let support_hit = support.grip_bounds(PointerPrecision::Fine).unwrap();
+        assert!(offset.length() > support.grip_radius(PointerPrecision::Fine));
+        assert!(height.obstacle_bounds(PointerPrecision::Fine, None).iter().all(|rect| !rect.intersects(support_hit)));
 
-    let queue = IntentQueue::new();
-    let sink = queue.sink(HostInstance::default());
-    let press = Press { view: state.view, point: height.grip().unwrap(), precision: PointerPrecision::Fine, owner: Owner::Primary };
-    let mut drag = index.begin(press, key, 1, &sink, |_| true).unwrap();
-    let gesture = proj.to_screen(Vec3::new(40.0, 25.0, 17.0)).unwrap() + offset;
-    let Candidate::Span(value) = drag.update(&index, gesture, Snap::Step(1.0)).unwrap() else { panic!("expected Height") };
-    assert_eq!(value, 7.0);
-    assert_eq!(drag.mark().pivot(), height.pivot());
-    drag.cancel().unwrap();
-    assert_eq!(position(&h), Vec3::new(40.0, 25.0, 10.0));
+        let queue = IntentQueue::new();
+        let sink = queue.sink(HostInstance::default());
+        let press = Press { view: state.view, point: height.grip().unwrap(), precision: PointerPrecision::Fine, owner: Owner::Primary };
+        let mut drag = index.begin(press, key, 1, &sink, |_| true).unwrap();
+        let gesture = proj.to_screen(base + normal * 7.0).unwrap() + offset;
+        let Candidate::Span(value) = drag.update(&index, gesture, Snap::Step(1.0)).unwrap() else { panic!("expected Height") };
+        assert_eq!(value, 7.0);
+        assert_eq!(drag.mark().pivot(), height.pivot());
+        drag.cancel().unwrap();
+        assert_eq!(position(&h), base);
+    }
 }
 #[test]
 fn rest_height_exact_and_drag_agree_and_cancel_rejects_late_input() {

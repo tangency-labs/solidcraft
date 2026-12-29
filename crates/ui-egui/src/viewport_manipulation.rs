@@ -271,7 +271,8 @@ impl Index {
             .filter_map(|target| target.mark.as_ref())
             .flat_map(|mark| mark.obstacle_bounds(PointerPrecision::Fine, None))
             .collect();
-        for offset in [-sideways, sideways] {
+        // The turning arc can cross both first choices on a steep face.
+        for offset in [-sideways, sideways, -sideways * 2.0, sideways * 2.0] {
             let displaced = offset_span(mark.clone(), offset);
             let fills = displaced.obstacle_bounds(PointerPrecision::Fine, None);
             if fills.iter().all(|rect| self.proj.rect.contains_rect(*rect) && blockers.iter().all(|blocker| !blocker.intersects(*rect))) {
