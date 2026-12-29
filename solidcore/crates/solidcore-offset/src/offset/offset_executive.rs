@@ -27,6 +27,7 @@ mod empty;
 mod empty_lens;
 mod extinct_branches;
 mod face;
+mod foot_corner;
 mod isolated;
 mod left_recess;
 mod lost_bores;
@@ -53,6 +54,7 @@ mod spurs;
 mod step_gaps;
 pub mod tube_pinch;
 mod vertex;
+pub mod written_net;
 
 // Supported public paths; numbered modules are implementation partitions.
 pub use p2::{

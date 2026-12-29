@@ -1,0 +1,1 @@
+offset: Offset Face, Draft and Transform Face no longer close an opened corner on the shared section on the first try: some moves of difficult parts came out wrong without a message (reverts #42611)

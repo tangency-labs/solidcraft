@@ -3334,7 +3334,7 @@ fn outward_normal(s: &Session, path: &[u64], a: Vec3) -> Option<Vec3> {
     let pick = solidcraft_doc::apply_point(&inv, a);
     let occurrence = path.last().copied().unwrap_or(0);
     let st = s.model.state();
-    let o = JointOrigin::new(occurrence, Snap::FaceCenter { pick, face: None, x: None });
+    let o = JointOrigin::new(occurrence, Snap::FaceCenter { pick, face: None, x: None, mesh_centre: false });
     let m = solidcraft_doc::joints::resolve_origin(&placed, &st, &o).ok()?;
     let (c, n) = (Vec3::new(m[3][0], m[3][1], m[3][2]), Vec3::new(m[2][0], m[2][1], m[2][2]));
     // The nearest plane must be the one picked: the point lies on it.
@@ -3893,11 +3893,15 @@ fn hole_wall_in(scene: Option<&HoleScene>, a: Vec3) -> Result<Option<(HoleWall, 
     if !direct_hits.is_empty() {
         return nearest_hole(direct_hits);
     }
+    // A pick deep inside a shaft, nearer its axis than its wall, names the hole the shaft stands in, not
+    // the shaft, whose wall a step of its radius lands on (an M4 bolt's 2 mm).
+    let in_shaft =
+        |c: &solidcraft_kernel::CylinderFace| !c.internal && cad_geom::vec_geom::line_point_distance(c.axis_point, c.axis.vec(), a) < 0.5 * c.radius;
     for step in steps {
         for (b, _, path, _) in &bodies {
             for d in dirs {
                 let q = a + d * step;
-                if let Some(c) = solidcraft_doc::kernel::cylinder_face_at(b, q) {
+                if let Some(c) = solidcraft_doc::kernel::cylinder_face_at(b, q).filter(|c| !in_shaft(c)) {
                     let v = q - c.axis_point;
                     let along = v.dot(c.axis);
                     let on_wall = ((v - c.axis * along).len() - c.radius).abs() < 1e-3 && along > c.start && along < c.end;
