@@ -2163,6 +2163,39 @@ fn away_from_axis(
     Ok((side.abs() > 0.5 * radius.abs() * n.length()).then_some(side > 0.0))
 }
 
+/// Whether every moved screw flank that is another's normal offset keeps its offset and its pitch,
+/// so that the operation carries it by a rigid motion and does not offset it further.
+fn only_carries_flanks(
+    b: &Brep,
+    faces: &[FaceId],
+    surfaces: &[Surface],
+    moved: &[FaceId],
+) -> Result<bool> {
+    let offset_of = |surface: &Surface| {
+        let definition = surface.kept_sweep()?;
+        let source = definition.normal_offset_source()?;
+        Some((
+            source.distance,
+            source.parameters,
+            definition.screw()?.pitch(),
+        ))
+    };
+    for (&face, new) in faces.iter().zip(surfaces) {
+        if !moved.contains(&face)
+            || new
+                .kept_sweep()
+                .is_none_or(|definition| definition.normal_offset_source().is_none())
+        {
+            continue;
+        }
+        let before = face_ops::surface(b, face)?.and_then(offset_of);
+        if before.is_none() || before != offset_of(new) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// [`local_operation`] on the copy of `b` it edits. [`Attempt::SeamsTurnedClear`] turns
 /// periodic cone, cylinder and torus seams clear first and returns `Ok(None)` without running
 /// the executive if no seam was turned, the last two attempts where they are not tried or their
@@ -2415,16 +2448,20 @@ fn local_operation_on(
                 .kept_sweep()
                 .is_some_and(|definition| definition.normal_offset_source().is_some())
     }) {
-        let reach = crate::offset::screw_reach::thread_extension_reach(
+        match crate::offset::screw_reach::thread_extension_reach(
             k, b, &all_faces, &new_list, &moved,
-        )?
-        .ok_or_else(|| {
-            SolidError::invalid_input(
-                OP,
-                "the screw offset's adjacent supports do not have a certified reach",
-            )
-        })?;
-        executive.set_thread_reach(reach, how.ends);
+        )? {
+            Some(reach) => executive.set_thread_reach(reach, how.ends),
+            // Flanks an earlier offset moved, now only carried elsewhere, take the reach every
+            // other face takes, as flanks no offset has moved do.
+            None if only_carries_flanks(b, &all_faces, &new_list, &moved)? => {}
+            None => {
+                return Err(SolidError::invalid_input(
+                    OP,
+                    "the screw offset's adjacent supports do not have a certified reach",
+                ));
+            }
+        }
     }
     if drop_swallowed {
         executive.set_drop_swallowed();

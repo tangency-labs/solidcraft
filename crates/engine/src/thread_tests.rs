@@ -7697,6 +7697,50 @@ fn offset_face_moves_a_flank_whose_corner_passes_a_split_of_the_rim() {
     }
 }
 
+/// Move Face takes a thread's flank along the axis after Offset Face has moved it. The offset flank
+/// keeps its exact definition, and the move was refused with "the screw offset's adjacent supports do
+/// not have a certified reach", as the thread's two flanks then turn about origins that differ.
+///
+/// By hand, for the block less the hole: the offset as in [`offset_face_moves_a_threads_flanks_a_second_time`],
+/// for one flank. A flank carried by `z` along the axis then takes or gives `pi (R^2 - R1^2) z` in each
+/// of the `h / P` turns; here the first flank gives it. The nut with chamfered ends is summed over the
+/// chamfers' height instead, with the thread's profile cut off at the cone's radius. Each volume is over
+/// 5e-4 of itself away from the one before the move.
+#[test]
+fn move_face_carries_a_flank_that_offset_face_moved() {
+    for (designation, width, height, radius, chamfer, distance, rise, want) in [
+        ("M20x2.5", 34.0, 15.28, 8.646_835, 0.0, 0.0274, 0.0792, 13_607.514_30),
+        ("M64x6", 104.4, 40.744, 28.752_405, 0.0, -0.0564, 0.2553, 328_157.094_80),
+        ("M16x2", 27.6, 8.377, 6.917_468, 1.642, -0.0145, 0.0136, 4_865.438_82),
+    ] {
+        let mut s = Session::default();
+        let half = width / 2.0;
+        run(&mut s, "solid.box", json!({"length": width, "width": width, "height": height, "corner": [-half, -half, 0], "body_name": "Nut"}));
+        run(
+            &mut s,
+            "solid.cylinder",
+            json!({"base": [0, 0, -1], "radius": radius, "height": height + 2.0, "axis": [0, 0, 1], "operation": "cut", "targets": ["Nut"]}),
+        );
+        if chamfer > 0.0 {
+            run(&mut s, "solid.chamfer", json!({"edges": [[radius, 0, 0], [radius, 0, height]], "distance": chamfer}));
+        }
+        run(&mut s, "solid.thread", json!({"face": [radius, 0, height / 2.0], "designation": designation, "modeled": true}));
+        let flank = |s: &Session| {
+            let state = s.model.state();
+            let nut = state.body("Nut").unwrap();
+            let i = nut.body.record().faces.iter().position(|f| matches!(f.surface, Surface::Sweep { .. })).unwrap();
+            solidcraft_doc::naming::face_names(nut)[i].clone()
+        };
+        let face = flank(&s);
+        run(&mut s, "solid.offset_face", json!({"body": "Nut", "faces": [face], "distance": distance}));
+        let face = flank(&s);
+        run(&mut s, "solid.transform_face", json!({"body": "Nut", "face": face, "translate": [0, 0, rise]}));
+        let got = exact_volume(&s, "Nut");
+        assert!((got - want).abs() < 5e-7 * want, "{designation}: {got} for {want}");
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{designation}: {:?}", s.model.results);
+    }
+}
+
 /// #16875: a pattern that repeats an Offset Face moves the copied faces as Offset Face does, and
 /// says so in the same way when a copy's flank is moved approximately. An M10 rod threaded along
 /// Z is copied as a body by a first pattern. An Offset Face moves the rod's first flank exactly,
