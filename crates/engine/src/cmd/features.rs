@@ -8864,7 +8864,7 @@ pub(super) fn carry_places_to_renamed_parts(s: &mut Session, id: u64, before: &[
     let names = f.body_names.clone();
     let first = |i: usize, name: &String| names.iter().position(|other| other == name) == Some(i);
     let elsewhere = |name: &String| {
-        s.model.state().bodies.iter().any(|b| b.feature != id && b.name == *name)
+        s.model.state().bodies.iter().any(|b| b.feature != id && b.name == *name && (*keep_mesh || b.name != body.0))
             || (*name != body.0 && s.doc.features.iter().any(|f| f.id != id && f.body_names.contains(name)))
     };
     let offsets = &s.doc.body_offsets;

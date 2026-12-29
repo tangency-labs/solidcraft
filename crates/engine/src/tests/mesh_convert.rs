@@ -1613,6 +1613,8 @@ fn a_standard_solid_follows_a_place_stored_for_it_later() {
 #[cfg(feature = "mesh-convert")]
 fn a_part_that_asks_for_a_taken_name_stays_where_it_was_moved_to() {
     let mut s = mesh_of_blocks(2);
+    run(&mut s, "component.create", json!({"name":"Beside"}));
+    run(&mut s, "component.activate", json!({"component":"root"}));
     run(&mut s, "solid.box", json!({"corner":[0,200,0],"length":10,"width":10,"height":10,"operation":"new_body","body_name":"X"}));
     run(&mut s, "mesh.convert", json!({"body":"Mesh","method":"reconstruct"}));
     let id = s.doc.features.last().unwrap().id;
@@ -1797,7 +1799,8 @@ fn a_configuration_that_builds_the_conversion_keeps_its_parts_default_looks() {
     run(&mut s, "config.activate", json!({"row":"Without"}));
     assert_eq!(body_names(&s), ["Mesh"]);
     // Without their names the parts are new ones when they are built, not those made before.
-    run(&mut s, "timeline.edit", json!({"feature":feature.id,"set":{"body_names":["Mesh","",""]}}));
+    s.doc_mut().feature_mut(feature.id).unwrap().body_names = vec!["Mesh".into(), String::new(), String::new()];
+    s.refresh();
     run(&mut s, "material.assign", json!({"bodies":["Mesh"],"material":"Steel"}));
     run(&mut s, "appearance.assign", json!({"bodies":["Mesh"],"color":"#ffffff","name":"white"}));
     run(&mut s, "config.activate", json!({"row":"With"}));
@@ -2575,6 +2578,8 @@ fn a_part_without_a_name_leaves_the_names_that_later_parts_ask_for() {
 #[cfg(feature = "mesh-convert")]
 fn a_place_stored_under_a_long_numbered_name_moves_the_part() {
     let mut s = mesh_of_blocks(2);
+    run(&mut s, "component.create", json!({"name":"Beside"}));
+    run(&mut s, "component.activate", json!({"component":"root"}));
     let long = "L".repeat(121);
     run(&mut s, "solid.box", json!({"corner":[0,200,0],"length":10,"width":10,"height":10,"operation":"new_body","body_name":long}));
     run(&mut s, "mesh.convert", json!({"body":"Mesh","method":"reconstruct"}));
