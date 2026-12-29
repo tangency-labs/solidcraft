@@ -1,10 +1,11 @@
 //! What a person is told about a design and the geometry kernel it opened with (#42580): the old
-//! kernel opened it because the new one can't build it, or the new one gave it another shape than
-//! it was saved with. Each stays up until it is answered, with a report already filled in, and the
-//! second offers to open the design with the old kernel.
+//! kernel opened it because the new one can't build it or took too long, or the new one gave it
+//! another shape than it was saved with. Each stays up until it is answered, with a report already
+//! filled in, and the last offers to open the design with the old kernel.
 //!
 //! What opens a design calls [`say`]. Nothing does yet: the app has one kernel until the code that
 //! connects the new one lands.
+use std::cell::Cell;
 use std::collections::BTreeMap;
 
 use crate::SolveApp;
@@ -25,6 +26,9 @@ pub enum Opened {
     /// With the old kernel, by itself. `steps` are those the new one can't build; none where it
     /// could not read the design at all, which `why` then says.
     WithOldKernel { steps: Vec<Finding>, why: String },
+    /// With the old kernel, by itself, as the new one gave no answer in time. `why` says how long it
+    /// was given and which step it was at, for the report.
+    TookTooLong { why: String },
     /// With the new kernel, `bodies` with another shape than they were saved with. `open_old` opens
     /// the design with the old kernel instead, and asks first where edits would be lost. It opens
     /// it as a new session: the message belongs to the session it was said of, and stays with it.
@@ -33,22 +37,51 @@ pub enum Opened {
 
 /// What is still to be answered, by the design it is about ([`solidcraft_engine::Session::uid`]).
 #[derive(Default)]
-pub struct State(BTreeMap<u64, Opened>);
+pub struct State {
+    said: BTreeMap<u64, Opened>,
+    /// Whether the design of this session and revision has a rebuilt body to use, as last looked up.
+    rebuilt: Cell<Option<(u64, u64, bool)>>,
+}
 
-/// Says how the design `uid` opened, while its tab is the one shown. Not of a design whose bodies
-/// the app already says came out differently (`SolveApp::offers_rebuilt`): one message a design.
+/// Says how the design `uid` opened, while its tab is the one shown. A design that keeps its bodies
+/// as they were saved needs it too: this takes the place of the app's own message about them
+/// ([`replaces_status`]).
 pub fn say(app: &mut SolveApp, uid: u64, opened: Opened) {
     // What was said of designs closed since goes with them.
-    let closed: Vec<u64> = app.kernel_notices.0.keys().copied().filter(|uid| crate::documents::tab_for_uid(app, *uid).is_none()).collect();
+    let closed: Vec<u64> = app.kernel_notices.said.keys().copied().filter(|uid| crate::documents::tab_for_uid(app, *uid).is_none()).collect();
     for uid in closed {
-        app.kernel_notices.0.remove(&uid);
+        app.kernel_notices.said.remove(&uid);
     }
-    app.kernel_notices.0.insert(uid, opened);
+    app.kernel_notices.said.insert(uid, opened);
 }
 
 /// What there is to say of the design shown now.
 pub(crate) fn current(app: &SolveApp) -> Option<&Opened> {
-    app.kernel_notices.0.get(&app.session.uid)
+    app.kernel_notices.said.get(&app.session.uid)
+}
+
+/// The message offers Use Rebuilt Body: the design came out with another shape, and shows a body as
+/// it was saved.
+pub(crate) fn offers_rebuilt(app: &SolveApp) -> bool {
+    if !matches!(current(app), Some(Opened::OtherShape { .. })) {
+        return false;
+    }
+    let (uid, revision) = (app.session.uid, app.session.revision);
+    match app.kernel_notices.rebuilt.get() {
+        Some((u, r, offered)) if (u, r) == (uid, revision) => offered,
+        _ => {
+            let offered = !app.session.rebuilt_to_use().is_empty();
+            app.kernel_notices.rebuilt.set(Some((uid, revision, offered)));
+            offered
+        }
+    }
+}
+
+/// The status message is the app's own about the same thing, that a body came out differently and is
+/// kept as it was saved: it isn't shown while this one is. One about an edit such a body ignored,
+/// which names its bodies, says something else and is.
+pub(crate) fn replaces_status(app: &SolveApp) -> bool {
+    app.offers_rebuilt() && app.status_rebuilt_bodies.is_empty() && offers_rebuilt(app)
 }
 
 /// The report can open: the organization's policy hasn't turned problem reports off.
@@ -59,6 +92,7 @@ pub(crate) fn offers_report(app: &SolveApp) -> bool {
 /// The message, naming the first step or body and how many more there are.
 pub(crate) fn text(opened: &Opened) -> Text {
     let (found, [none, one, more]) = match opened {
+        Opened::TookTooLong { .. } => return Text::Msg { id: MessageId("kernel_notice.old_slow".into()), args: Default::default() },
         Opened::WithOldKernel { steps, .. } => (steps, ["kernel_notice.old_unread", "kernel_notice.old_step", "kernel_notice.old_steps"]),
         Opened::OtherShape { bodies, .. } => {
             (bodies, ["kernel_notice.other_shape", "kernel_notice.other_shape_body", "kernel_notice.other_shape_bodies"])
@@ -86,14 +120,16 @@ fn report(opened: &Opened) -> (&'static str, String) {
     match opened {
         Opened::WithOldKernel { steps, why } if steps.is_empty() => ("Opened with the old geometry kernel", why.clone()),
         Opened::WithOldKernel { steps, .. } => ("Opened with the old geometry kernel", lines(steps)),
+        Opened::TookTooLong { why } => ("Opened with the old geometry kernel", why.clone()),
         Opened::OtherShape { bodies, .. } => ("Opened with a different shape than it was saved with", lines(bodies)),
     }
 }
 
 /// Answers the message with the button `key`. It stays up while the report it asked for can't
-/// open, as another one is being written.
-pub(crate) fn respond(app: &mut SolveApp, key: &str) {
-    let Some(opened) = current(app).cloned() else { return };
+/// open, as another one is being written. Whether the design was changed.
+pub(crate) fn respond(app: &mut SolveApp, key: &str) -> bool {
+    let Some(opened) = current(app).cloned() else { return false };
+    let mut changed = false;
     let done = match (key, &opened) {
         ("report", _) => {
             let (label, error) = report(&opened);
@@ -103,12 +139,24 @@ pub(crate) fn respond(app: &mut SolveApp, key: &str) {
             open_old(app);
             false
         }
-        ("dismiss", _) => true,
+        ("use_rebuilt", _) => {
+            changed = offers_rebuilt(app) && app.run_heavy("timeline.use_rebuilt", serde_json::json!({})).is_ok();
+            changed
+        }
+        ("dismiss", _) => {
+            // Closed with it, or it would come up now.
+            if replaces_status(app) {
+                app.status = None;
+                app.status_use_rebuilt = false;
+            }
+            true
+        }
         _ => false,
     };
     if done {
-        app.kernel_notices.0.remove(&app.session.uid);
+        app.kernel_notices.said.remove(&app.session.uid);
     }
+    changed
 }
 
 #[cfg(test)]
@@ -120,6 +168,7 @@ mod tests {
 
     const REPORT: &str = "Create Issue…";
     const OPEN_OLD: &str = "Open With Old Kernel";
+    const USE_REBUILT: &str = "Use Rebuilt Body";
 
     fn finding(name: &str, detail: &str) -> Finding {
         Finding { name: name.into(), detail: detail.into() }
@@ -171,8 +220,10 @@ mod tests {
         assert!(said(&old_kernel(vec![])).ends_with("the new one can't read it."));
         assert!(said(&old_kernel(vec![one.clone()])).ends_with("can't build Fillet2."));
         assert!(said(&old_kernel(vec![one.clone(), two.clone(), three])).ends_with("can't build Fillet2 and 2 more."));
-        assert!(said(&other_shape(vec![one.clone()])).starts_with("Fillet2 came out with a different shape"));
-        assert!(said(&other_shape(vec![one, two])).starts_with("Fillet2 and 1 more came out with"));
+        assert_eq!(said(&Opened::TookTooLong { why: "20 s".into() }).split(", ").nth(1), Some("because the new one took too long."));
+        assert!(said(&other_shape(vec![])).ends_with("a different shape than it was saved with."));
+        assert!(said(&other_shape(vec![one.clone()])).ends_with("gives Fillet2 a different shape than it was saved with."));
+        assert!(said(&other_shape(vec![one, two])).ends_with("gives Fillet2 and 1 more a different shape than they were saved with."));
     }
 
     #[test]
@@ -198,7 +249,7 @@ mod tests {
         h.app.session.uid += 1;
         let uid = h.app.session.uid;
         say(&mut h.app, uid, other_shape(vec![finding("Bracket", "smaller")]));
-        assert!(h.app.kernel_notices.0.keys().eq([&uid]));
+        assert!(h.app.kernel_notices.said.keys().eq([&uid]));
     }
 
     #[test]
@@ -225,12 +276,89 @@ mod tests {
     }
 
     #[test]
+    fn a_kernel_that_took_too_long_is_said_without_a_step() {
+        let mut h = harness(Opened::TookTooLong { why: "no answer in 20 s, at Loft1".into() });
+        assert!(h.widget(OPEN_OLD).is_none(), "it is open with it already");
+        click(&mut h, REPORT);
+        h.frames(3);
+        assert!(h.app.issue_report.draft.as_ref().unwrap().body.contains("no answer in 20 s, at Loft1"));
+    }
+
+    /// A plate saved by 0.67.0 that this version rebuilds differently: the app keeps the saved body
+    /// and says so. This message takes that one's place, with its button.
+    fn kept_plate() -> Harness {
+        crate::i18n::install();
+        let mut h = Harness::new();
+        let fixture = concat!(env!("CARGO_MANIFEST_DIR"), "/../engine/src/tests/fixtures/plate-chamfered-bore-0.67.0.sc");
+        let reply = h.app.run("doc.open", json!({"path": fixture})).unwrap();
+        h.app.home.open = false;
+        h.app.set_status(reply["warnings"].to_string(), false);
+        crate::timeline::offer_rebuilt(&mut h.app, &reply);
+        h.frames(3);
+        assert!(h.app.offers_rebuilt() && rect_of("toast:kernel").is_none() && h.widget(USE_REBUILT).is_some(), "the app's own");
+        h
+    }
+
+    fn feed(h: &mut Harness) -> String {
+        let modules = h.call("ui.describe", json!({}))["result"]["modules"].clone();
+        modules.as_array().unwrap().iter().find(|m| m["role"] == "notices").unwrap()["root"].to_string()
+    }
+
+    #[test]
+    fn a_body_kept_as_saved_has_one_message_with_use_rebuilt_body_on_it() {
+        let mut h = kept_plate();
+        let uid = h.app.session.uid;
+        say(&mut h.app, uid, other_shape(vec![finding("Body1", "smaller")]));
+        h.frames(3);
+        let shown = feed(&mut h);
+        assert!(shown.contains("notices/kernel:") && !shown.contains("notices/status:"), "{shown}");
+        for button in [OPEN_OLD, USE_REBUILT, REPORT] {
+            assert!(h.widget(button).is_some(), "{button}");
+        }
+        // The app's own goes after its time; the button stays with this one.
+        h.app.status = None;
+        h.frames(3);
+        click(&mut h, USE_REBUILT);
+        for _ in 0..2000 {
+            if h.app.session.kept_as_saved().is_empty() {
+                break;
+            }
+            h.frame();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(h.app.session.kept_as_saved().is_empty() && current(&h.app).is_none(), "the rebuilt body, and answered");
+    }
+
+    #[test]
+    fn closing_the_message_closes_the_one_it_replaced() {
+        let mut h = kept_plate();
+        let uid = h.app.session.uid;
+        say(&mut h.app, uid, other_shape(vec![finding("Body1", "smaller")]));
+        h.frames(3);
+        respond(&mut h.app, "dismiss");
+        h.frames(3);
+        assert!(current(&h.app).is_none() && h.app.status.is_none());
+    }
+
+    #[test]
+    fn an_edit_a_kept_body_ignores_is_still_said_beside_the_message() {
+        let mut h = kept_plate();
+        let uid = h.app.session.uid;
+        say(&mut h.app, uid, other_shape(vec![finding("Body1", "smaller")]));
+        h.app.run("parameters.change", json!({"name": "d1", "expression": "60 mm"})).unwrap();
+        h.frames(3);
+        let shown = feed(&mut h);
+        assert!(shown.contains("notices/kernel:") && shown.contains("Body1 did not change"), "{shown}");
+    }
+
+    #[test]
     fn only_a_changed_shape_offers_the_old_kernel() {
         let h = harness(old_kernel(vec![finding("Fillet2", "refused")]));
         assert!(h.widget(REPORT).is_some() && h.widget(OPEN_OLD).is_none(), "it is open with it already");
         drop(h);
         let mut h = harness(other_shape(vec![finding("Bracket", "1000 mm³ saved, 990 mm³ now")]));
         let uid = h.app.session.uid;
+        assert!(h.widget(USE_REBUILT).is_none(), "no body is kept as it was saved");
         click(&mut h, OPEN_OLD);
         assert_eq!(h.app.session.uid, uid + 1000, "opened with the old kernel");
         assert!(rect_of("toast:kernel").is_none());
