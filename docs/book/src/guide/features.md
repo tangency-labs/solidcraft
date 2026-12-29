@@ -306,7 +306,9 @@ keeps those further on where the path curves back across that plane. For a profi
 to the path, along lines and arcs in the corner's plane: where an arc just past the corner bends
 back toward that plane before the whole profile is past it, the walls beside the corner and those
 further on can't be told apart on that plane, so the surface sweep is refused and says where. A
-wider arc there, or Sweep, makes it.
+wider arc there, or Sweep, makes it. So is a path that ends past a corner before the whole profile
+is past that plane, which would leave part of the walls out from the corner to the end: a longer
+path there, or Sweep, makes it.
 
 Editing an extrusion retains its signed distances, From/To Object inputs, taper expressions
 and explicit body targets. Revolve edits retain world, sketch, explicit-line and model-edge or face axes, both
