@@ -1005,6 +1005,14 @@ is proved like any other. At a corner this start is the last one tried (`CornerS
 Walls that touch along their edge also cross somewhere far off, and followed first it found that
 crossing: 41 away, for a corner that moves 2.
 
+Where a wall may not be built to the meeting found on its net (`walls_not_followed`), a meeting with a
+plane found by following can be the wrong one: a wall that dips below the plane and rises again meets
+it twice. There the meeting is first looked for near the edge alone. Where that proves nothing, it is
+followed only if the wall is proved to pass the plane one way: every line of its net in one parameter
+direction rises, or every one falls, wherever it is among the heights the edge moves through
+(`passes_one_way`, `reach/net.rs`). What the wall does farther from the plane does not matter, as a
+line that has left those heights cannot come back to them. Unproved, the refusal stands.
+
 **What a face does not use of its surface.** A moved wall's surface can fold over itself beyond the
 face. The face is sound and the check of its whole net is not, so the body was refused. After such a
 refusal the control points that no part of the face depends on are laid out again

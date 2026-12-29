@@ -88,6 +88,10 @@ const GUESS_GRID: u32 = 8;
 /// The most boxes [`Net::runs_one_way`] cuts a net's parameters into in one direction.
 const ONE_WAY_BOXES: usize = 1024;
 
+/// The same where only the heights near a plane count ([`Net::passes_one_way`]): a wall lofted
+/// between two curved outlines, bent both ways, takes some 100,000 of them, about two seconds.
+const NEAR_BOXES: usize = 1 << 17;
+
 /// The most pieces [`rows_coincide`] proves two boundary rows one over before it gives up.
 const ROW_PIECES: usize = 4096;
 
@@ -1608,18 +1612,42 @@ impl Net {
 
     /// Whether the net is proved to rise, or to fall, along `normal` all the way in one of its
     /// parameter directions: each of its lines in that direction then meets a plane across `normal`
-    /// at most once, on the net and on its straight continuation. The partial's sign is enclosed over
-    /// boxes, each halved both ways where it is not decided, at most [`ONE_WAY_BOXES`] of them.
+    /// at most once, on the net and on its straight continuation ([`Net::passes_one_way`]).
+    ///
+    /// # Errors
+    ///
+    /// A cancel.
+    pub(super) fn runs_one_way(&self, normal: Vec3) -> Result<bool> {
+        self.passes_one_way(normal, None)
+    }
+
+    /// Whether each of the net's lines in one of its parameter directions is proved to rise, or each
+    /// to fall, along `normal` wherever it is `near` a plane across it: within a height of a point of
+    /// that plane, or anywhere for `None`. A line that rises wherever it is among those heights cannot
+    /// come back to them once it has left: it goes through them all in one run, and so through the plane
+    /// at most once, on the net and on its straight continuation, with no crest or dip between any two
+    /// of its points there. What it does farther from the plane does not matter.
+    ///
+    /// The partial's sign and the height are enclosed over boxes, each halved both ways where neither
+    /// decides it, at most [`NEAR_BOXES`] of them, or
+    /// [`ONE_WAY_BOXES`] for the whole net. The lines run on straight from their ends, so a box
+    /// clear of the heights at one whose continuation could turn back into them (past them at the lines'
+    /// end, short of them at their start) needs the partial's sign as well, on that end alone.
     ///
     /// # Errors
     ///
     /// A cancel.
     #[allow(clippy::many_single_char_names)] // a box of the parameters and its middle
-    pub(super) fn runs_one_way(&self, normal: Vec3) -> Result<bool> {
+    pub(super) fn passes_one_way(&self, normal: Vec3, near: Option<(Vec3, f64)>) -> Result<bool> {
         let [(u0, u1), (v0, v1)] = self.range;
-        for along_u in [true, false] {
-            // which way it runs: as at the middle of the first box
-            let mut way: Option<f64> = None;
+        // (heights are measured along `normal` as it is, of any length)
+        let near = near.map(|(on, within)| (on, round_up(within * length_bound(point(normal)))));
+        let most = if near.is_some() {
+            NEAR_BOXES
+        } else {
+            ONE_WAY_BOXES
+        };
+        for (along_u, way) in [(true, 1.0), (true, -1.0), (false, 1.0), (false, -1.0)] {
             let mut boxes = vec![[u0, u1, v0, v1]];
             let mut seen = 0_usize;
             let proved = loop {
@@ -1628,31 +1656,55 @@ impl Net {
                 };
                 seen += 1;
                 let (u, v) = (0.5 * (a + b), 0.5 * (c + d));
-                // a middle that runs the other way, or level (round the axis, along an extrusion's
-                // outline), is no proof: the boxes need not be used up on it
                 let Some((about, su, sv)) = self.at(u, v)? else {
                     break false;
                 };
-                let slope = (if along_u { su } else { sv }).dot(normal);
-                let way = *way.get_or_insert_with(|| slope.signum());
-                let runs_on = slope * way > 0.0;
-                if !runs_on {
+                // a middle near the plane that runs the other way, or level (round the axis, along an
+                // extrusion's outline), is no proof: the boxes need not be used up on it
+                let slope = (if along_u { su } else { sv }).dot(normal) * way;
+                let is_near =
+                    near.is_none_or(|(on, within)| (about - on).dot(normal).abs() <= within);
+                if is_near && (slope.is_nan() || slope <= 0.0) {
                     break false;
                 }
-                let decided = self
-                    .jet_as(Ivl::new(a, b), Ivl::new(c, d), Form::Lines, Some(about))?
-                    .map(|jet| dot(if along_u { jet.su } else { jet.sv }, point(normal)))
-                    .is_some_and(|rate| {
-                        if way > 0.0 {
-                            rate.lo > 0.0
-                        } else {
-                            rate.hi < 0.0
-                        }
-                    });
-                if decided {
+                let along = |x: I3| dot(x, point(normal)) * Ivl::from(way);
+                let jet = |u: Ivl, v: Ivl| self.jet_as(u, v, Form::Lines, Some(about));
+                let rises = |jet: Option<Jet>| {
+                    jet.is_some_and(|jet| along(if along_u { jet.su } else { jet.sv }).lo > 0.0)
+                };
+                let (over_u, over_v) = (Ivl::new(a, b), Ivl::new(c, d));
+                let whole = jet(over_u, over_v)?;
+                if rises(whole) {
                     continue;
                 }
-                if seen + boxes.len() + 4 > ONE_WAY_BOXES {
+                let height = near.zip(whole).map(|((on, within), jet)| {
+                    let height = along(sub(jet.p, point(on)));
+                    (height.hi < -within, height.lo > within)
+                });
+                // the end a line could turn back into the heights from, where the box holds it
+                let (at, turns) = match height {
+                    Some((true, _)) if along_u => (a, a <= u0),
+                    Some((true, _)) => (c, c <= v0),
+                    Some((_, true)) if along_u => (b, b >= u1),
+                    Some((_, true)) => (d, d >= v1),
+                    _ => (0.0, true),
+                };
+                let clear = height.is_some_and(|(short, past)| short || past);
+                if clear && !turns {
+                    continue;
+                }
+                if clear {
+                    let end = Ivl::from(at);
+                    let (u, v) = if along_u {
+                        (end, over_v)
+                    } else {
+                        (over_u, end)
+                    };
+                    if rises(jet(u, v)?) {
+                        continue;
+                    }
+                }
+                if seen + boxes.len() + 4 > most {
                     break false;
                 }
                 boxes.extend([[a, u, c, v], [u, b, c, v], [a, u, v, d], [u, b, v, d]]);
@@ -1662,6 +1714,21 @@ impl Net {
             }
         }
         Ok(false)
+    }
+
+    /// How far the net is moved from where its base's normal line through `x` held `x`, a point of
+    /// the wall as it stood: that point is carried so far. `None` for a net that is no offset, and where
+    /// no such line is found.
+    ///
+    /// # Errors
+    ///
+    /// A cancel.
+    pub(super) fn carries(&self, x: Vec3) -> Result<Option<f64>> {
+        let Some(to) = self.offset else {
+            return Ok(None);
+        };
+        let foot = self.normal_foot(x, Vec3::ZERO, None, self.tolerance)?;
+        Ok(foot.map(|foot| (to - foot.root[2]).abs()))
     }
 
     /// Whether the net is taken offset from its stored control net.
@@ -2984,7 +3051,7 @@ pub(super) fn carried_to_plane(
 /// # Errors
 ///
 /// A cancel.
-fn line_meets_near(
+pub(super) fn line_meets_near(
     net: &Net,
     line: (I3, I3),
     mid: (Vec3, Vec3),
@@ -5078,6 +5145,48 @@ mod tests {
             tau.lo <= r && r <= tau.hi && tau.hi - tau.lo < 1e-9,
             "{tau:?}"
         );
+    }
+
+    /// A cubic profile, its height `z` over the control points, extruded 10 along y, and whether it
+    /// passes the plane z = 0 one way within a height of it. A wall that dips far above the plane does,
+    /// and does not run one way as a whole; with the dip among the heights it does not. One that turns
+    /// down far above the plane and ends so comes back to it on its straight continuation. One that
+    /// falls 0.016 below the plane, rises to a crest and falls again passes it both ways.
+    #[test]
+    fn a_wall_passes_a_plane_one_way_whatever_it_does_far_from_it() {
+        let k = Kernel::default();
+        let wall = |z: [f64; 4]| {
+            let rows = z
+                .iter()
+                .zip([0.0, 1.0, 2.0, 3.0])
+                .map(|(&z, x)| vec![CPoint::new(x, 0.0, z, NOW), CPoint::new(x, 10.0, z, NOW)]);
+            let (u, v) = (
+                vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+                vec![0.0, 0.0, 1.0, 1.0],
+            );
+            let patch = Patch::new(rows.collect(), 3, 1, u, v).unwrap();
+            net(&k, &Surface::from(BSplineSurface::from_gw_nurb(&patch)))
+        };
+        let passes = |wall: &Net, within: f64| {
+            let turned = [Vec3::Z, Vec3::Z * -3.0].map(|normal| {
+                wall.passes_one_way(normal, Some((Vec3::new(7.0, 7.0, 0.0), within)))
+                    .unwrap()
+            });
+            assert_eq!(turned[0], turned[1]);
+            turned[0]
+        };
+        // up to 18 by the middle, where it dips by less than 1
+        let dips = wall([-5.0, 40.0, 0.0, 30.0]);
+        assert!(!dips.runs_one_way(Vec3::Z).unwrap());
+        assert!(passes(&dips, 2.0) && passes(&dips, 10.0));
+        assert!(!passes(&dips, 20.0));
+
+        let rises = wall([-5.0, 5.0, 15.0, 20.0]);
+        assert!(rises.runs_one_way(Vec3::Z).unwrap() && passes(&rises, 2.0));
+        assert!(!passes(&wall([-5.0, 5.0, 15.0, 10.0]), 2.0));
+
+        let crest = wall([0.0, -0.4, 7.0, -10.0]);
+        assert!(!passes(&crest, 0.9) && !passes(&crest, 0.1));
     }
 
     /// The plane x = `x` as a bilinear net over y in [−5, 5], z in [−5, 5].

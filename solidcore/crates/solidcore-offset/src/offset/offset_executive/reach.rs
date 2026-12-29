@@ -4868,7 +4868,21 @@ fn plane_net_piece(
     } else {
         let at_middle = (numbers(mline.x0), numbers(mline.u));
         // (beside a piece that needed it the next most often does)
-        let carried = || plane_net_carried((&line, &mline), x0_over, dt, plane, net);
+        let once = followed || start.once;
+        let carried = || {
+            if once {
+                plane_net_carried((&line, &mline), x0_over, dt, plane, net)
+            } else {
+                PieceBound::Unknown
+            }
+        };
+        let about = |line| {
+            if once {
+                net::line_meets(net, line, at_middle, guess).unwrap_or(None)
+            } else {
+                net::line_meets_near(net, line, at_middle, guess).unwrap_or(None)
+            }
+        };
         let aimed = start.aimed.get();
         if aimed {
             if let found @ PieceBound::Value { .. } = carried() {
@@ -4878,7 +4892,7 @@ fn plane_net_piece(
         let still = if followed && !net.is_kept_round() {
             None
         } else {
-            net::line_meets(net, (x0_over, u_over), at_middle, guess).unwrap_or(None)
+            about((x0_over, u_over))
         };
         let Some(tau) = still else {
             let found = if aimed {
@@ -4892,8 +4906,7 @@ fn plane_net_piece(
             return found;
         };
         let middle = (values(mline.x0), values(mline.u));
-        let tau_mid = net::line_meets(net, middle, at_middle, guess);
-        (tau, tau_mid.unwrap_or(None))
+        (tau, about(middle))
     };
     let upper = reach(mean_value(line.foot2, mline.foot2, dt), tau, u_over);
     // a meeting at the middle, from its own box: its distance only steers the halving (it
@@ -4913,12 +4926,47 @@ fn plane_net_piece(
     }
 }
 
+/// How far the wall held as `net` carries its edge `e` as it moves, with the body's tolerance on
+/// either side: read at each of [`SMOOTH_AT`], for a wall moved by one distance carries all of it
+/// alike. `None` where those are not the same to the tolerance, or one is not found
+/// ([`net::Net::carries`]).
+///
+/// # Errors
+///
+/// Those of the topology's queries and of the edge's evaluation; a cancel.
+fn carried_alike(
+    k: &Kernel,
+    b: &Brep,
+    e: crate::topology::EdgeId,
+    net: &net::Net,
+    tolerance: f64,
+) -> Result<Option<f64>> {
+    let Some(curve) = edge::curve(b, e)? else {
+        return Ok(None);
+    };
+    let interval = edge::interval(b, e)?;
+    let (mut least, mut most) = (f64::INFINITY, 0.0_f64);
+    for t in SMOOTH_AT {
+        let Some(by) = net.carries(curve.evaluate_point(k, interval.evaluate(t))?)? else {
+            return Ok(None);
+        };
+        (least, most) = (least.min(by), most.max(by));
+    }
+    // (the edge is within the tolerance of the wall, and so is each of the feet)
+    Ok((most - least <= tolerance).then_some(most + 2.0 * tolerance))
+}
+
 /// What [`plane_net_piece`] carries from piece to piece of an edge: Newton's last root, and
 /// whether a piece was proved by [`plane_net_carried`], which is then tried first.
 #[derive(Default)]
 struct LineStart {
     root: std::cell::Cell<Option<[f64; 3]>>,
     aimed: std::cell::Cell<bool>,
+    /// Whether the net is proved to go through the plane once, and to run one way between there and
+    /// where the edge is carried ([`net::Net::passes_one_way`] among the heights of both): where the
+    /// edge is not followed, only then is a meeting found as the net moves the one the wall can be
+    /// built to.
+    once: bool,
 }
 
 /// The direction of `to` along the plane of normal `raw`, as numbers and enclosed, and how long `to`
@@ -5656,6 +5704,11 @@ impl EdgeBounds {
         self.held.clear();
         self.covered_edges.clear();
         self.covered_vertices.clear();
+    }
+
+    /// Forgets the bound of one quantity of edge `e`, for it to be looked for again.
+    fn forget(&mut self, e: crate::topology::EdgeId, of: EdgeQuantity) {
+        self.held.remove(&(e, of));
     }
 
     /// (solidcraft#18252) Notes `edges` and `vertices` as covered by the move: they have no
@@ -7012,6 +7065,7 @@ pub fn local_extension_reach_across(
                 let pair =
                     EdgeQuantity::Meeting(own_face.min(other_face), own_face.max(other_face));
                 let (reach, _, _) = pieces_to(&piece, Slack::Part, bounds, pair, None)?;
+                found.edges.push((e, reach));
                 found.reach = found.reach.max(reach);
                 if net_moved {
                     found.shift = found.shift.max(reach);
@@ -7390,10 +7444,16 @@ pub fn local_extension_reach_across(
                     }
                 }
                 (&Exact::Plane(plane), Exact::Net(n)) | (Exact::Net(n), &Exact::Plane(plane)) => {
-                    let start = LineStart::default();
                     let followed = n.is_closed() || !not_followed.contains(&e);
-                    let piece = |over: (Dv, Dv), mid: (Dv, Dv), dt: Ivl| {
-                        Ok(plane_net_piece(over, mid, dt, plane, n, &start, followed))
+                    // (the start carries what one try found to its next piece, not to the next try)
+                    let piece_from = |once: bool| {
+                        let start = LineStart {
+                            once,
+                            ..LineStart::default()
+                        };
+                        move |over: (Dv, Dv), mid: (Dv, Dv), dt: Ivl| {
+                            Ok(plane_net_piece(over, mid, dt, plane, n, &start, followed))
+                        }
                     };
                     let pair =
                         EdgeQuantity::Meeting(own_face.min(other_face), own_face.max(other_face));
@@ -7409,7 +7469,26 @@ pub fn local_extension_reach_across(
                     } else {
                         Slack::Tolerance
                     };
-                    match pieces_to(&piece, slack, bounds, pair, surfaces.as_deref()) {
+                    let met = |once: bool, bounds: &mut EdgeBounds| {
+                        let piece = piece_from(once);
+                        pieces_to(&piece, slack, bounds, pair, surfaces.as_deref())
+                    };
+                    let mut found = met(false, bounds);
+                    if !followed && found.as_ref().is_err_and(reach_uncertified) {
+                        // (a long proof, asked for only where the meetings need it)
+                        let near = match carried_alike(k, b, e, n, tolerance)? {
+                            Some(by) => {
+                                let from = hull(&|x| plane_distance(x, plane))?;
+                                Some((plane.point, round_up(from + by)))
+                            }
+                            None => None,
+                        };
+                        if n.passes_one_way(plane.raw, near)? {
+                            bounds.forget(e, pair);
+                            found = met(true, bounds);
+                        }
+                    }
+                    match found {
                         Err(err) if reach_uncertified(&err) => {
                             let flat = Implicit::Plane {
                                 origin: plane.point,
@@ -11116,6 +11195,100 @@ mod tests {
                 // certified, so above; within the part the halving stops at
                 assert!(within(found.reach, by), "d {d}, {f:?}: {found:?}");
                 assert!(within(found.shift, by), "d {d}, {f:?}: {found:?}");
+            }
+        }
+    }
+
+    /// A bound looked for and not found is held as one found is: with a better proof the same quantity
+    /// is only looked for again once it is forgotten ([`EdgeBounds::forget`]), as beside a wall that is
+    /// not followed and is then proved to pass the plane one way.
+    #[test]
+    fn a_bound_not_found_is_looked_for_again_once_it_is_forgotten() {
+        let mut k = Kernel::default();
+        let (b, round, side, _) = rounded_cube(&mut k);
+        let e = edge_between(&b, round, side);
+        let of = EdgeQuantity::Meeting(Some(round), Some(side));
+        let mut held = EdgeBounds::default();
+        let look = |held: &mut EdgeBounds, proved: bool| {
+            let piece = |_: (Dv, Dv), _: (Dv, Dv), _: Ivl| {
+                Ok(if proved {
+                    PieceBound::Value {
+                        upper: 2.0,
+                        lower: 2.0,
+                        crosses: false,
+                    }
+                } else {
+                    PieceBound::Unknown
+                })
+            };
+            let bound = edge_interval_maximum(&k, &b, e, &piece, 1e-3, held, of, Some(&[7]));
+            bound.unwrap().map(|(reach, _, _)| reach)
+        };
+        assert_eq!(look(&mut held, false), None);
+        assert_eq!(look(&mut held, true), None);
+        held.forget(e, of);
+        assert_eq!(look(&mut held, true), Some(2.0));
+        // and the second face takes it
+        assert_eq!(look(&mut held, false), Some(2.0));
+    }
+
+    /// A round about a circle moved with both faces it rolls on touches each along a circle again
+    /// ([`tangent_round`]), and each of its edges has its own bound in [`LocalReach::edges`]: a
+    /// cylinder r 10, 20 high, its top rim rounded 2, every face but the bottom by `d`. The round
+    /// touches the top at (r 8, z 20 + d) and the side at (r 10 + d, z 18), `|d|` from where it did.
+    #[test]
+    fn the_edges_of_a_round_moved_with_the_faces_it_rolls_on_have_their_bounds() {
+        use crate::blend::fillet_executive::api::fillet_edges;
+        use crate::primitive::api_primitives as make;
+        let mut k = Kernel::default();
+        let mut b = make::create_cylinder(&mut k, Point3::ZERO, 10.0, 20.0).unwrap();
+        let level = |b: &Brep, f: FaceId| match b.face(f).unwrap().surface.as_ref().unwrap().kind()
+        {
+            SurfaceKind::Plane(p) => Some(p.position().origin().z),
+            _ => None,
+        };
+        let edges =
+            |b: &Brep, f| crate::topology::face::p4::edges(b, f, None, false, None).unwrap();
+        let mut faces = bp1::faces(&b, None).unwrap().into_iter();
+        let top = faces
+            .find(|&f| level(&b, f).is_some_and(|z| (z - 20.0).abs() < 1e-9))
+            .unwrap();
+        let rim = edges(&b, top);
+        fillet_edges(&mut k, &mut b, &rim, 2.0, 1, 1, 1.0).unwrap();
+
+        let faces = bp1::faces(&b, None).unwrap();
+        assert_eq!(faces.len(), 4);
+        let flat = |z: f64| {
+            let at = |f: &FaceId| level(&b, *f).is_some_and(|l| (l - z).abs() < 1e-9);
+            faces.iter().copied().find(at).unwrap()
+        };
+        let (top, bottom) = (flat(20.0), flat(0.0));
+        let round =
+            |f: &FaceId| *f != top && !edges(&b, *f).iter().any(|e| edges(&b, bottom).contains(e));
+        let round = faces.iter().copied().find(round).unwrap();
+        let side = faces
+            .iter()
+            .copied()
+            .find(|f| ![top, bottom, round].contains(f))
+            .unwrap();
+        for d in [0.5, -0.5] {
+            let raised = Surface::from(crate::surface::plane::Plane::from_normal(
+                Point3::new(0.0, 0.0, 20.0 + d),
+                Vec3::Z,
+            ));
+            let wall = make::create_cylinder_surface(&k, Point3::ZERO, 10.0 + d, 20.0).unwrap();
+            let centre = Point3::new(0.0, 0.0, 18.0);
+            let tube = make::create_torus_surface(&k, centre, 8.0, 2.0 + d).unwrap();
+            let (wall, tube) = (Surface::from(wall), Surface::from(tube));
+            let moved = [(top, &raised), (side, &wall), (round, &tube)];
+            for (f, g) in [(top, round), (round, top), (side, round), (round, side)] {
+                let found = reach_of(&k, &b, f, &moved);
+                let between = edge_between(&b, f, g);
+                let own = found.edges.iter().find(|(e, _)| *e == between);
+                assert!(
+                    own.is_some_and(|(_, reach)| within(*reach, d.abs())),
+                    "d {d}, {f:?} and {g:?}: {found:?}"
+                );
             }
         }
     }

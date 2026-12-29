@@ -1329,7 +1329,7 @@ pub(crate) fn snap(x: &mut f64, knots: &[f64], k: isize) -> bool {
 /// so no other knot moves. A corner beside a knot leaves a narrow patch there, or none.
 ///
 /// The cut is made at parameters 2^80 times as large, or by the largest power of two under that
-/// which leaves every difference of two knots finite, because the span search
+/// which leaves every difference of two knots finite (a half for the largest), because the span search
 /// ([`KnotVector::find_span`]) takes two knots within 1e-12 of each other at an end for one:
 /// there that reaches 1e-36 of the surface's own parameters. A power of two changes no digit of a
 /// knot or of a ratio of knots' differences, so where no corner lies beside a knot this is
@@ -1337,8 +1337,9 @@ pub(crate) fn snap(x: &mut f64, knots: &[f64], k: isize) -> bool {
 ///
 /// # Errors
 ///
-/// Those of [`extract_patch`].
+/// Those of [`extract_patch`]; [`NurbsFailure::Input`] for a knot or a corner that is not finite.
 pub fn extract_patch_unsnapped(sur: &Surface, rect: Rectangle) -> Result<Surface> {
+    const OP: &str = "nurbs::srf_tool::p1::extract_patch_unsnapped";
     const SCALE: f64 = 1_208_925_819_614_629_174_706_176.0; // 2^80
     let scale = |s: &mut Surface, by: f64| {
         for knot in s.u_knots_mut() {
@@ -1349,12 +1350,18 @@ pub fn extract_patch_unsnapped(sur: &Surface, rect: Rectangle) -> Result<Surface
         }
     };
     let corners = [rect.ul, rect.ur, rect.vb, rect.vt];
-    let largest = [sur.u_knots(), sur.v_knots(), &corners]
-        .into_iter()
-        .flatten()
-        .fold(0.0_f64, |most, knot| most.max(knot.abs()));
+    let parameters = || {
+        [sur.u_knots(), sur.v_knots(), &corners]
+            .into_iter()
+            .flatten()
+    };
+    if parameters().any(|knot| !knot.is_finite()) {
+        return Err(SolidError::nurbs(OP, NurbsFailure::Input));
+    }
+    let largest = parameters().fold(0.0_f64, |most, knot| most.max(knot.abs()));
+    // (a half is enough for any finite knot, so this ends)
     let mut by = SCALE;
-    while by > 1.0 && !(2.0 * largest * by).is_finite() {
+    while !(2.0 * (largest * by)).is_finite() {
         by *= 0.5;
     }
     let mut large = sur.clone();
@@ -1743,7 +1750,7 @@ mod tests {
 
         // at any scale, far below the snap's reach or so large that 2^80 times it is no number, the
         // patch asked for: the square of side 1 over the domain, cut to 0.2 to 0.8 each way
-        for size in [1e-39, 1e-30, 1e-10, 1.0, 1e285, 1e307] {
+        let square = |a: f64, b: f64| {
             let net = (0..2)
                 .map(|i| {
                     (0..2)
@@ -1751,8 +1758,11 @@ mod tests {
                         .collect()
                 })
                 .collect();
-            let knots = vec![0.0, 0.0, size, size];
-            let flat = Surface::new(net, 1, 1, knots.clone(), knots).unwrap();
+            let knots = vec![a, a, b, b];
+            Surface::new(net, 1, 1, knots.clone(), knots).unwrap()
+        };
+        for size in [1e-39, 1e-30, 1e-10, 1.0, 1e285, 1e307] {
+            let flat = square(0.0, size);
             let (lo, hi) = (0.2 * size, 0.8 * size);
             let part = extract_patch_unsnapped(&flat, Rectangle::new(lo, hi, lo, hi)).unwrap();
             assert_eq!(part.u_knots(), [lo, lo, hi, hi], "{size:e}");
@@ -1766,6 +1776,18 @@ mod tests {
                 "{size:e}"
             );
         }
+
+        // knots whose own difference is no number: from the middle of them on, the half from 0.5
+        for most in [1e308, f64::MAX] {
+            let part =
+                extract_patch_unsnapped(&square(-most, most), Rectangle::new(0.0, most, 0.0, most));
+            let part = part.unwrap();
+            assert_eq!(part.u_knots(), [0.0, 0.0, most, most]);
+            let (a, b) = (part.cpt(0, 0).unwrap(), part.cpt(1, 1).unwrap());
+            assert_eq!((a.x, a.y, b.x, b.y), (0.5, 0.5, 1.0, 1.0));
+        }
+        let endless = Rectangle::new(0.0, f64::INFINITY, 0.0, 1.0);
+        assert!(extract_patch_unsnapped(&square(0.0, 1.0), endless).is_err());
     }
 
     #[test]

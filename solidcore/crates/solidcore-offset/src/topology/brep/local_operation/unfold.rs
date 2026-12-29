@@ -269,12 +269,15 @@ fn enter(
 fn laid_out(net: &BSplineSurface, spans: &Spans, u_first: bool) -> Result<Option<BSplineSurface>> {
     let (p, q) = (net.degree(SurfParamType::U), net.degree(SurfParamType::V));
     let (nu, nv, flat) = net.control_points()?;
-    let mut points: Vec<Option<(Vec3, f64)>> = Vec::with_capacity(flat.len());
+    let mut points: Vec<Option<(Vec3, f64)>> = Vec::new();
     for (at, c) in flat.iter().enumerate() {
         #[allow(clippy::float_cmp)] // the mark of a point without weight
         let bare = c.w == NOW;
         let w = if bare { 1.0 } else { c.w };
-        let free = spans.free((at / nv, at % nv), (p, q));
+        let (Some(i), Some(j)) = (at.checked_div(nv), at.checked_rem(nv)) else {
+            return Ok(None);
+        };
+        let free = spans.free((i, j), (p, q));
         points.push((!free).then(|| (Vec3::new(c.x / w, c.y / w, c.z / w), c.w)));
     }
     if points.iter().all(Option::is_some) {
@@ -347,7 +350,9 @@ fn laid_out(net: &BSplineSurface, spans: &Spans, u_first: bool) -> Result<Option
     };
     let mut nurb = nurb.clone();
     for (at, (x, w)) in points.into_iter().enumerate() {
-        let (i, j) = (at / nv, at % nv);
+        let (Some(i), Some(j)) = (at.checked_div(nv), at.checked_rem(nv)) else {
+            return Ok(None);
+        };
         if !spans.free((i, j), (p, q)) {
             continue;
         }

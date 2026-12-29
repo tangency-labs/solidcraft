@@ -32711,6 +32711,48 @@ fn two_rows_of_walls_round_a_pointed_cup_move_together_to_their_distance() {
     }
 }
 
+/// A revolved spline wall that dips 0.016 below the end beside it and rises again to a crest, moved
+/// in by 0.9, meets that end's plane twice: at the edge and past the crest. It keeps its crest or is
+/// refused; built past the edge's meeting the volume is off by over 100. The right one is half the
+/// turn times the integral of the radius squared along the spline's normal offset, from the crossing
+/// at the edge (the engine's `a_spline_wall_the_end_meets_twice_keeps_its_lip`).
+#[test]
+#[allow(clippy::disallowed_methods)] // the face's pick, not ops geometry
+fn a_dipping_wall_is_not_built_to_the_far_meeting_with_its_end() {
+    use crate::sweep::{revolve, Curve};
+    all_fixes();
+    let line = |a: [f64; 2], b: [f64; 2]| Curve::Line {
+        start: [a[0], 0.0, a[1]],
+        end: [b[0], 0.0, b[1]],
+    };
+    let points = [[10.0, 0.0], [13.0, -0.4], [13.5, 7.0], [18.0, -10.0]];
+    let profile = [
+        Curve::Nurbs {
+            degree: 3,
+            points: points.map(|[r, z]| [r, 0.0, z, 1.0]).to_vec(),
+            knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+        },
+        line([18.0, -10.0], [0.0, -10.0]),
+        line([0.0, -10.0], [0.0, 0.0]),
+        line([0.0, 0.0], [10.0, 0.0]),
+    ];
+    let turn = 219.17 * PI / 180.0;
+    let made = revolve(&profile, [0.0; 3], [0.0, 0.0, 1.0], turn, true).unwrap();
+    // the spline's middle, half way round
+    let (r, z, half) = (13.4375, 1.225, 0.5 * turn);
+    // as built, and read back from its record, where the wall is a net
+    let read = through_its_record(&made);
+    for b in [made, read] {
+        let o = order(&b);
+        let wall = through(&b, &o, [r * det::cos(half), r * det::sin(half), z]);
+        let moved = offset_faces(&b, &o, &[wall], -0.9);
+        if moved.is_ok() {
+            let measured = volume(&b);
+            assert!((measured - 4495.140).abs() < 1e-2, "{measured}");
+        }
+    }
+}
+
 /// Moves the inner walls of the pointed dome's shell by `d` and holds them to `3 + d` from the
 /// outer ones.
 fn pointed_dome_walls_move_by(d: f64) {

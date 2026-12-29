@@ -14406,7 +14406,9 @@ const NO_NORMAL: f64 = 1e-7;
 /// itself either: no face runs on over a fold of its surface, and beyond one the extension turns back
 /// towards the corner. It ends just before a fold met there, and where the fold is at the corner itself
 /// there is no extension: one within the knot tolerance of the old end would be a span too short to
-/// keep. It only bounds where the ends are looked for.
+/// keep. It only says where the ends are looked for: nothing is proved of it or needs to be. Folds
+/// nearer each other than the steps can stay in it, and the search then meets them as it does on the
+/// whole extension.
 ///
 /// # Errors
 ///

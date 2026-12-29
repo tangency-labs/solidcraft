@@ -2383,11 +2383,9 @@ fn net_speed(net: &Nurb, along: Direction) -> f64 {
         _ => (p, net.u_knots()),
     };
     // over each pair of neighbouring control points, the span their difference goes with
-    let spans: Vec<f64> = knots
-        .windows(degree + 1)
-        .skip(1)
-        .filter_map(|w| Some(w.last()? - w.first()?))
-        .collect();
+    let from = knots.iter().skip(1);
+    let to = from.clone().skip(degree);
+    let spans: Vec<f64> = from.zip(to).map(|(from, to)| to - from).collect();
     let rate = |a: &CPoint, b: &CPoint, span: f64| {
         let per = degree as f64 / span;
         let point = length(b.x - a.x, b.y - a.y, b.z - a.z) * per;
