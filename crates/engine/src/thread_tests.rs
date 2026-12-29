@@ -3409,7 +3409,8 @@ fn a_tapped_holes_class_is_saved_and_kept_through_an_edit() {
         // The class goes in `thread_class`, not after the hole's thread size (as before).
         (json!({"position": [40, 30, 12], "depth": 10, "thread": "M8-6H"}), "unknown tapped thread `M8-6H`"),
         (json!({"position": [40, 30, 12], "depth": 10, "thread": "1/4-20 UNC", "thread_class": "2A"}), "class is 1B, 2B or 3B"),
-        (json!({"position": [40, 30, 12], "depth": 10, "thread": "G 1/4", "thread_class": "2B"}), "has no tolerance class"),
+        // ISO 228-1 gives a G hole one tolerance, with no class letter: `internal`.
+        (json!({"position": [40, 30, 12], "depth": 10, "thread": "G 1/4", "thread_class": "2B"}), "`G 1/4` in a hole takes class internal, not 2B"),
     ] {
         let err = s.execute("solid.hole", &params).unwrap_err().to_string();
         assert!(err.contains(why), "{params}: {err}");

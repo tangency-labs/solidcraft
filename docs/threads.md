@@ -164,7 +164,7 @@ Thread's `class` (a tapped hole's `thread_class`) or written in its designation;
 other side is refused, naming those it takes. A pipe thread's one tolerance a side, which its
 standard gives no class letter (the service names it `internal` or `external`), is no class to
 choose: the windows offer none. Where it has limits of size, a Thread on that side takes it as its
-`class` all the same, and a refusal of any other class names it: ISO 228-1 gives an internal G
+`class` all the same (a tapped hole as its `thread_class`), and a refusal of any other class names it: ISO 228-1 gives an internal G
 thread one tolerance and an external one class A or B, so a G hole takes `internal` (G 1: its minor
 diameter 30.291 to 30.931 mm), as an Rp hole and an NPSL thread take theirs. A taper thread's one
 tolerance (R, Rc, NPT) is gauged, with no limits of size: it takes no class. With a class, the Thread window shows

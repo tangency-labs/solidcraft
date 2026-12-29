@@ -798,14 +798,16 @@ impl ScrewThread {
     /// [`check_class`](Self::check_class) for a tapped hole, the thread's internal side, its refusal
     /// worded as a tapped hole's: an ISO metric tapped hole's class is one of the ISO 965-1 classes
     /// the service gives the size, a Unified one's one of the ASME B1.1 classes, and a thread the
-    /// service gives no internal class has no tolerance class. Another series' refusal is
-    /// `check_class`'s.
+    /// service gives no internal class has no tolerance class. A hole whose standard gives it one
+    /// tolerance with no class letter ([`unlettered_class`](Self::unlettered_class): a G or Rp
+    /// hole's `internal`), and another series, are refused as `check_class` refuses them.
     pub fn check_tapped_class(&self, class: &str) -> Result<(), String> {
         let offered = self.classes_on(true);
         if offered.iter().any(|c| c == class) || self.takes_class(class, true) {
             return Ok(());
         }
         let why = match (offered.is_empty(), family(self.series)) {
+            (true, _) if self.unlettered_class(true).is_some() => return self.check_class(class, true),
             (true, _) => format!("a {} tapped hole has no tolerance class", self.designation),
             (false, Some(ThreadFamily::IsoMetric)) => {
                 format!("an ISO metric tapped hole's class is {} (ISO 965-1), not {}", or_list(&offered), shown(class))
@@ -1675,8 +1677,9 @@ mod tests {
     /// A tapped hole's tolerance class follows its thread's standard: ISO 965-1's internal classes
     /// (grade 4 to 8, position G or H; a pitch-diameter class then a different minor-diameter one of
     /// the same position) for ISO metric, ASME B1.1's 1B, 2B and 3B for Unified (class 1 from 1/4 in
-    /// only: #10-32 UNF takes 2B or 3B), and none for the pipe threads, whose internal threads have
-    /// no class.
+    /// only: #10-32 UNF takes 2B or 3B). A G or Rp hole takes the one tolerance ISO 228-1 and ISO
+    /// 7-1 give an internal thread, with no class letter, as `internal`, and the refusal of any
+    /// other class names it; a taper pipe thread's hole (Rc, NPT), gauged, takes no class.
     #[test]
     fn a_tapped_holes_class_follows_its_threads_standard() {
         let m8 = tapped_thread("M8").unwrap();
@@ -1699,9 +1702,18 @@ mod tests {
             }
         }
         assert!(tapped_thread("#10-32 UNF").unwrap().check_tapped_class("1B").is_err(), "no class 1 under 1/4 in");
-        for name in ["G 1/4", "Rp 1/4", "Rc 1/4", "1/4-18 NPT"] {
+        for name in ["G 1/4", "Rp 1/4"] {
             let pipe = tapped_thread(name).unwrap();
+            assert_eq!(pipe.check_tapped_class("internal"), Ok(()), "{name}");
             for class in ["6H", "2B", "A"] {
+                let e = pipe.check_tapped_class(class).unwrap_err();
+                let named = format!("`{name}` in a hole takes class internal, not {class}: its standard gives a hole one tolerance");
+                assert!(e.contains(&named), "{name} {class}: {e}");
+            }
+        }
+        for name in ["Rc 1/4", "1/4-18 NPT"] {
+            let pipe = tapped_thread(name).unwrap();
+            for class in ["6H", "2B", "A", "internal"] {
                 let e = pipe.check_tapped_class(class).unwrap_err();
                 assert!(e.contains(&format!("a {} tapped hole has no tolerance class", pipe.designation)), "{name} {class}: {e}");
             }

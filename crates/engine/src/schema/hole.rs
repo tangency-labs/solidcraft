@@ -163,8 +163,10 @@ pub struct HoleParams {
     #[schemars(schema_with = "hand_schema")]
     pub hand: Option<String>,
     /// Needs `thread`: the tapped thread's tolerance class, one of the internal classes the
-    /// thread service gives it (6H, 2B, ...); saved for drawings, it bounds a `diameter` given
-    /// and, with `modeled`, sets the size the thread is made at. Blank text is none.
+    /// thread service gives it (6H, 2B, ...); a G or Rp hole takes `internal`, the one tolerance
+    /// its standard gives it, with no class letter. Saved for drawings, it bounds a `diameter`
+    /// given and, with `modeled`, sets the size the thread is made at, the middle of the class.
+    /// Blank text is none.
     #[serde(default)]
     pub thread_class: Option<String>,
     /// Needs `thread`: how deep the thread goes, a positive length independent of the drill's
