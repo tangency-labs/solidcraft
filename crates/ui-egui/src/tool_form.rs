@@ -1,6 +1,7 @@
 //! A tool describes the meaning and binding of each control. Presentation and focus belong here.
 //! A field borrows only its own draft value. Buttons report intent for the controller to process.
 mod accessory;
+pub(crate) mod adapter;
 mod catalog;
 pub(crate) mod draft_id;
 mod geometry_pick;
@@ -34,7 +35,16 @@ pub(crate) fn render_region<'a>(ui: &mut egui::Ui, fields: impl IntoIterator<Ite
 
 /// The result records Enter from any editor. All elements must render even after Enter.
 pub(crate) fn render<'a>(ui: &mut egui::Ui, fields: impl IntoIterator<Item = Field<'a>>) -> bool {
-    render_fields(ui, fields, None)
+    let enabled = ui.is_enabled();
+    let ctx = ui.ctx().clone();
+    render_fields(
+        ui,
+        fields.into_iter().map(|mut field| {
+            adapter::field(&ctx, &mut field, enabled);
+            field
+        }),
+        None,
+    )
 }
 
 /// Only offer to define the name the feature actually refused. The editor also checks
@@ -346,6 +356,77 @@ fn show(
             false
         }
         Element::Content(value) => report::show(ui, id, host_id, value, control_rect),
-        Element::Control(control) => sketch_controls::show(ui, control, scoped),
+        Element::Control(control) => sketch_controls::show(ui, id, control, scoped),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ui_intent::{Act, Intent, NodeKind, Phase, ValueData};
+
+    #[test]
+    fn tool_form_folded_panel_keeps_live_value_until_cancel() {
+        let ctx = egui::Context::default();
+        let draw = |value: &mut String, folded: bool| {
+            adapter::show(&ctx, "tool:card:test", None, host::ToolHeader { icon: "", title: "Test" }, host::ToolActions::confirm(true), || {
+                if !folded {
+                    adapter::field(&ctx, &mut Field::expr("name", "Name", value, ""), true);
+                }
+            });
+        };
+        let mut value = String::from("original");
+        draw(&mut value, false);
+        let instance = adapter::descriptions(&ctx, |_| true).remove(0).instance;
+        let post = |phase| {
+            let node = crate::ui_intent::NodeId::new("tool:card:test/name").unwrap();
+            let act = Act::Set(ValueData::Expression("preview".to_owned()));
+            adapter::enqueue_if(&ctx, Intent { instance: instance.clone(), node, act, phase }, |_| true)
+        };
+        let live = post(Phase::Live);
+        draw(&mut value, false);
+        assert_eq!(live.get(), Some(&adapter::Status::Handled));
+        assert_eq!(value, "preview");
+        draw(&mut value, true);
+        draw(&mut value, true);
+        let cancel = post(Phase::Cancel);
+        draw(&mut value, false);
+        assert_eq!(cancel.get(), Some(&adapter::Status::Handled));
+        assert_eq!(value, "original");
+    }
+
+    #[test]
+    fn numeric_intents_validate_against_the_current_binding() {
+        let ctx = egui::Context::default();
+        let draw = |v: &mut f64, enabled| {
+            adapter::show(&ctx, "tool", Some(1), host::ToolHeader { icon: "", title: "Test" }, host::ToolActions::confirm(true), || {
+                let mut field = Field::numeric("length", Numeric::Continuous("Length", v, 0.0..=50.0));
+                adapter::field(&ctx, &mut field, enabled);
+            })
+        };
+        let mut length = 10.0;
+        draw(&mut length, true);
+        let tree = || adapter::descriptions(&ctx, |_| true).remove(0);
+        let node = || {
+            let NodeKind::Group { children, .. } = tree().root.kind else { panic!() };
+            children[0].clone()
+        };
+        let post = |value| {
+            adapter::enqueue_if(&ctx, Intent { instance: tree().instance, node: node().id, act: Act::Set(value), phase: Phase::Commit }, |_| true)
+        };
+        for value in [ValueData::Number(f64::NAN), ValueData::Number(f64::MAX), ValueData::Number(51.0), ValueData::Bool(true)] {
+            let receipt = post(value);
+            draw(&mut length, true);
+            assert_eq!(receipt.get(), Some(&adapter::Status::Invalid));
+            assert_eq!(length, 10.);
+        }
+        let disabled = post(ValueData::Number(25.0));
+        draw(&mut length, false);
+        assert_eq!(disabled.get(), Some(&adapter::Status::Invalid));
+        assert_eq!(length, 10.);
+        let removed = post(ValueData::Number(25.0));
+        adapter::show(&ctx, "tool", Some(1), host::ToolHeader { icon: "", title: "Test" }, host::ToolActions::confirm(true), || {});
+        assert_eq!(removed.get(), Some(&adapter::Status::Stale));
+        assert_eq!(length, 10.);
     }
 }

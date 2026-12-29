@@ -109,7 +109,7 @@ const OPEN_WINDOWS: &[OpenWindow] = &[
     OpenWindow { commands: &["parameters.change"], open: crate::params_dialog::is_open, close: crate::params_dialog::close },
     OpenWindow {
         commands: &["document.metadata", "document.metadata.set"],
-        open: |app| app.design_properties.is_some(),
+        open: |app| app.design_properties.as_ref().is_some_and(|d| !d.edits_component()),
         close: |app| app.design_properties = None,
     },
     OpenWindow { commands: &["sketch.inspect"], open: |app| app.sketch_report.is_some(), close: |app| app.sketch_report = None },
@@ -1131,6 +1131,8 @@ pub fn save(app: &mut SolveApp) {
     if app.disk_prompt {
         return;
     }
+    // A file that is writable again is saved to, with no question.
+    crate::open_elsewhere::recheck_shown(app);
     if app.session.path.is_none() {
         save_as(app);
     } else if app.session.read_only {
@@ -1262,8 +1264,8 @@ pub(crate) fn download_design(app: &mut SolveApp) {
         .map_err(|e| e.to_string())
         .and_then(|bytes| app.services.download_design.as_ref().map_or(Ok(()), |download| download(&name, &bytes)));
     match result {
-        Ok(()) => app.set_localized_status(format!("Downloaded {name}"), false),
-        Err(e) => app.set_status(format!("Download design: {e}"), true),
+        Ok(()) => app.set_localized_status(tr!(app, "file.downloaded", name = &name), false),
+        Err(e) => app.set_localized_status(tr!(app, "file.download_failed", error = &crate::i18n::tr_diagnostic(&e)), true),
     }
 }
 
@@ -3852,9 +3854,10 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
                 handled.push((press.key, press.raw));
             }
         }
-        // `]` and `[` step the drawing snap while the box shows the cursor's value. In a box with a
-        // typed value they are typing, as a key that can start a value (a letter, a digit, a
-        // decimal point) always is, whatever it is bound to.
+        // `]` and `[` step the drawing snap while the box shows the cursor's value, and so does a
+        // key given to Switch Line and Arc. In a box with a typed value they are typing, as a key
+        // that can start a value (a letter, a digit, a decimal point) always is, whatever it is
+        // bound to.
         if crate::sketch_dims::unlocked_box_focused(app, ctx) {
             let keys: Vec<_> = ctx.input(|i| crate::keymap::chord_keys(i).into_iter().filter(|c| c.pressed).collect());
             let mut ran = Vec::new();
@@ -3863,8 +3866,12 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
                 let plain = key.trim_start_matches("Shift+");
                 let types = plain.len() == 1 || matches!(plain, "Period" | "Comma" | "Minus");
                 let commands = crate::keymap::commands_for(app, &key);
-                if let Some(id) = ["sketch.snap.next", "sketch.snap.previous"].into_iter().find(|id| !types && commands.contains(id)) {
-                    drop(app.run(id, json!({})));
+                let here = ["sketch.line.segment_kind", "sketch.snap.next", "sketch.snap.previous"];
+                if let Some(id) = here.into_iter().find(|id| !types && commands.contains(id)) {
+                    // Held down, the switch happens once; the snap steps on.
+                    if id != "sketch.line.segment_kind" || !press.repeat {
+                        drop(app.run(id, json!({})));
+                    }
                     ran.push(index);
                 }
             }
@@ -3986,6 +3993,10 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
         // Only Esc pressed twice in a row finishes a sketch: any other key in between resets it.
         if k != Key::Escape {
             app.last_escape = None;
+        }
+        // The Browser, drawn later in the frame, has the keyboard and takes this key.
+        if crate::browser::takes_key(app, ctx, k) {
+            continue;
         }
         if shown
             && (crate::keymap::drag_zoom_key(app, k, mods)
@@ -9459,7 +9470,7 @@ mod app_bar_tests {
         let name = format!("{}.{}", h.app.session.doc.name, solidcraft_engine::io::DESIGN_EXT);
         download_design(&mut h.app);
         let status = h.app.status.as_ref().map(|status| status.0.clone()).unwrap_or_default();
-        assert_eq!(status, format!("Downloaded {name}"));
+        assert_eq!(status, format!("{name} heruntergeladen"));
     }
 }
 
