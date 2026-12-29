@@ -443,6 +443,12 @@ pub fn outside_scope(error: &Error) -> bool {
         && ["agent", "plugin"].iter().any(|who| text.contains(&format!("outside the folders this {who} may use")))
 }
 
+/// Whether `error` is an [`outside_scope`] refusal to a plugin a person runs, so that advice about
+/// an agent's folders does not fit.
+pub fn outside_plugin_scope(error: &Error) -> bool {
+    outside_scope(error) && error.to_string().contains("outside the folders this plugin may use")
+}
+
 /// A resolved folder as a person writes it: without the `\\?\` Windows puts before a drive.
 fn plain(folder: &std::path::Path) -> String {
     let text = folder.display().to_string();
