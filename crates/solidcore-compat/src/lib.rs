@@ -20,6 +20,9 @@
 //!
 //! The standard library only (86 R20): no serde, no JSON crate.
 
+// scx's own bans, which its workspace set for this code.
+#![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing, clippy::unimplemented, clippy::todo, clippy::unreachable)]
+#![forbid(unsafe_code)]
 #![cfg_attr(not(test), deny(clippy::let_underscore_must_use))]
 
 /// The digest of this crate's source (build.rs), 32 hex digits. A result stored by a build with
