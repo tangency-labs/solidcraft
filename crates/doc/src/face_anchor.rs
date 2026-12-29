@@ -210,20 +210,22 @@ fn has_face_reference(plane: &PlaneRef) -> bool {
     }
 }
 
+/// The face `name` of `body` picked at `point`: the only one of that name, wherever the point is, since
+/// the face may have moved under its name after the pick; of several, the one the point lies on.
+fn picked_face(body: &ModelBody, name: &str, point: Vec3) -> Option<usize> {
+    let named = crate::naming::faces_with_stem(body, name);
+    if let [only] = named[..] {
+        return Some(only);
+    }
+    let mut under = named.into_iter().filter(|&index| body.body.point_lies_on_face(index, point, 1e-6).ok().flatten().is_some());
+    let face = under.next()?;
+    under.next().is_none().then_some(face)
+}
+
 // Resolve a replacement only from the old surface and this reference's own pick.
 // The kernel checks both surface membership and the trimmed boundary.
 fn linked_face_at(old: &ModelBody, new: &ModelBody, name: &str, point: Vec3) -> Option<usize> {
-    let old_indices = crate::naming::faces_with_stem(old, name);
-    let old_index = if old_indices.len() == 1 {
-        *old_indices.first()?
-    } else {
-        let mut exact = old_indices.into_iter().filter(|&index| old.body.point_lies_on_face(index, point, 1e-6).ok().flatten().is_some());
-        let index = exact.next()?;
-        if exact.next().is_some() {
-            return None;
-        }
-        index
-    };
+    let old_index = picked_face(old, name, point)?;
     let surface = old.body.face_exact(old_index)?;
     let region = new.body.exact_bounds().ok()?;
     let tolerance = 1e-6;
@@ -242,14 +244,13 @@ fn linked_face_at(old: &ModelBody, new: &ModelBody, name: &str, point: Vec3) -> 
 }
 
 /// Whether, and how surely, a joint picked at `point` on the face `name` of `old` may go to face
-/// `index` of `new`, which lies there now: it still has the name, is the same face, or is the only one on that surface that can
-/// be it, since every other one there is accounted for.
+/// `index` of `new`, which lies there now: it still has the name, is the same face, or is the only one
+/// on that surface that can be it, since every other one there is accounted for.
 fn joint_follows((old, name, point): (&ModelBody, &str, Vec3), (new, index): (&ModelBody, usize)) -> Option<Follows> {
     if crate::naming::faces_with_stem(new, name).contains(&index) {
         return Some(Follows::Surely);
     }
-    let on = |&was: &usize| old.body.point_lies_on_face(was, point, 1e-6).ok().flatten().is_some();
-    let was = crate::naming::faces_with_stem(old, name).into_iter().find(on)?;
+    let was = picked_face(old, name, point)?;
     if same_place((new, index), (old, was)) {
         return Some(Follows::Surely);
     }

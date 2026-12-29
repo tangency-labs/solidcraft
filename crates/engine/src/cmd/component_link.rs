@@ -11462,11 +11462,11 @@ mod tests {
         };
         let own = (20.0, 10.0);
         // The second boss as it was made, what is made again (own boss, second boss), what is cut
-        // then, and what becomes of the joint. `None` for a boss that is not touched, a width of
+        // then (or, "edited", the own boss first goes elsewhere by an edit and the links are updated), and what becomes of the joint. `None` for a boss that is not touched, a width of
         // nothing for one that is deleted and not made again.
         type Made = Option<(f64, f64)>;
         let gone = Some((0.0, 0.0));
-        let cases: [(&str, Made, [Made; 2], &str, Then); 21] = [
+        let cases: [(&str, Made, [Made; 2], &str, Then); 23] = [
             ("as it was", None, [Some(own), None], "", Stays),
             ("as it was beside another", Some((45.0, 10.0)), [Some(own), None], "", Stays),
             ("both as they were", Some((45.0, 10.0)), [Some(own), Some((45.0, 10.0))], "", Stays),
@@ -11488,6 +11488,9 @@ mod tests {
             ("gone, the other one in its place", Some((45.0, 14.0)), [gone, Some((22.0, 14.0))], "", Lost),
             // No shape tells these from the boss made again wider: the line says it.
             ("gone, a new one in its place", None, [gone, Some((22.0, 14.0))], "", Said),
+            // The face kept its name when it went away from the pick: it is still the joint's.
+            ("edited away, then made again under the pick", None, [Some(own), None], "edited", Said),
+            ("edited away, then another one under the pick", Some((0.0, 14.0)), [gone, Some((22.0, 14.0))], "edited", Lost),
             ("another part of the plate only", None, [None, Some((45.0, 10.0))], "", Stays),
         ];
         for (case, second, again, cut, then) in cases {
@@ -11513,6 +11516,13 @@ mod tests {
             let seated = json!({"type": "rigid", "name": "Seated", "a": "Seat", "b": {"occurrence": "Pin:1", "face": [200, 0, 0]}});
             run(&mut s, "joint.create", seated);
 
+            if cut == "edited" {
+                let away = json!({"length": 10, "width": 10, "height": 10, "corner": [45, 15, 10], "operation": "join", "name": "Boss"});
+                run(&mut part, "timeline.redefine", json!({"feature": "Boss", "command": "solid.box", "params": away}));
+                run(&mut part, "file.save", json!({}));
+                let update = run(&mut s, "component.update_links", json!({}));
+                assert_eq!((&update["updated"], &update["warnings"]), (&json!(["Base"]), &json!([])), "{case}: {update}");
+            }
             for (name, there, at) in [("Boss", true, again[0]), ("Second", second.is_some(), again[1])] {
                 let Some(at) = at else { continue };
                 if there {
