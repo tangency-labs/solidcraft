@@ -43,21 +43,23 @@ use super::fit_size::{circle_of, support_of, Support};
 use super::{FilletObject, FilletSession, PastWalls, SessionObjects, SolverObject};
 use crate::blend::contact_crossings::{END_CLEARANCE, END_STUB};
 use crate::blend::edge_support::{
-    edge_pipe_between, outward_normal_near, EdgeSupport, FanParameter, FanReach, CURVE_TOL,
-    LINE_SAMPLES,
+    edge_pipe_between, held_by_edge, outward_normal_near, EdgeSupport, FanParameter, FanReach,
+    CURVE_TOL, LINE_SAMPLES,
 };
 use crate::blend::fillet_custom_solver::{OffsetSurface, SurfaceId};
-use crate::blend::fillet_geom::p1::{FilletBrep, FilletSolverId, FilletVertexType};
+use crate::blend::fillet_geom::p1::{FilletBrep, FilletGeomType, FilletSolverId, FilletVertexType};
 use crate::blend::fillet_solver::p1::{
     test_manifold_tangent_rollover, FilletSolver, FilletSurfaceGenerator,
     FilletSurfaceGeneratorType, OffsetSurfaceSlot, RolledEdge, RolloverProof, SeamDomain,
 };
 use crate::blend::fillet_solver::p5::{edge_bounds_material, is_concave_edge};
 use crate::blend::fillet_tangent_rollover::{tangent_rollover_supports, Rollover};
+use crate::curve::curve::p9::CurveSolveOptions;
 use crate::curve::curve::Curve;
 use crate::error::blend::BlendFailure;
 use crate::error::{EntityRef, Failure, Result, SolidError, SM_ERR, SM_ERR_NULL_POINTER};
 use crate::geom::extent2d::Extent2d;
+use crate::geom::global_solver::{SolutionRequested, SolverOperation};
 use crate::geom::tol::ANG_TOL_RAD;
 use crate::intersect::point_class::{PointClassType, PointClassification};
 use crate::intersect::surface_intersector::p1::{SrfIndex, TsectPnt};
@@ -195,6 +197,93 @@ pub(super) struct Inputs {
 }
 
 impl FilletSession<'_> {
+    /// Note the widths of completed chamfers after either pretrace or partial rollover.
+    /// The original edge's wedge does not change when a rail moves onto another support,
+    /// so measuring only that wedge misses the loss of setback (#41948).
+    ///
+    /// This is advisory: an unavailable distance must not refuse a solid that built.
+    /// Failed blend attempts discard their notes through `noting_narrow_rims`.
+    ///
+    /// # Errors
+    /// A cancellation of the distance query.
+    pub(super) fn note_rolled_chamfer_widths(&self, k: &Kernel) -> Result<()> {
+        for object in &self.executive.solvers {
+            let FilletObject::Solver(id) = *object else {
+                continue;
+            };
+            match self.note_rolled_chamfer_width(k, id) {
+                Err(error) if error.is_cancelled() => return Err(error),
+                Ok(()) | Err(_) => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn note_rolled_chamfer_width(&self, k: &Kernel, id: FilletSolverId) -> Result<()> {
+        let base = self.objects.solver(id)?.base();
+        let Some(chamfer) = base.chamfer else {
+            return Ok(());
+        };
+        // Conics share the size preparation. A curved-section conversion stores equivalent
+        // planar sizes, not the asked setbacks, so those cannot be compared here either.
+        if base.chamfer_on_curves || base.fsg != Some(FilletSurfaceGenerator::Linear) {
+            return Ok(());
+        }
+        let Some(edgeuse) = base.edgeuse(0)? else {
+            return Ok(());
+        };
+        let Some(original) = eu1::edge(self.objects.target, edgeuse)? else {
+            return Ok(());
+        };
+        let Some(edge_curve) = edge::evaluation_curve(self.objects.target, original)? else {
+            return Ok(());
+        };
+        let edge_interval = edge::interval(self.objects.target, original)?;
+        for id in base.fillet_geoms() {
+            let geom = self.objects.pseudo.geom(id)?;
+            if geom.fillet_geom_type() != FilletGeomType::TangentRollover
+                && base.rolled_faces.iter().all(Option::is_none)
+            {
+                continue;
+            }
+            // Check both rails: replacing one support also moves the foot on the other.
+            // The preparation puts the definition's setbacks in this same rail order.
+            for (side, asked) in chamfer.setbacks().into_iter().enumerate() {
+                let others = if side == 0 {
+                    &geom.other_rails1
+                } else {
+                    &geom.other_rails2
+                };
+                for rail in geom.rail(side).into_iter().chain(others.iter().copied()) {
+                    let Some(curve) = edge::evaluation_curve(self.objects.pseudo.brep(), rail)?
+                    else {
+                        continue;
+                    };
+                    // Measure the topological rail, not any extension of its backing curve.
+                    // This also applies to the extra rails split off during recovery.
+                    let rail_interval = edge::interval(self.objects.pseudo.brep(), rail)?;
+                    let solutions = curve.global_curve_solve::<NoObject>(
+                        k,
+                        &rail_interval,
+                        &edge_curve,
+                        &edge_interval,
+                        SolverOperation::Minimize,
+                        base.approx_tol_3d,
+                        &CurveSolveOptions::default(),
+                        SolutionRequested::Single,
+                    )?;
+                    if let Some(solution) = solutions.get(0) {
+                        let width = solution.start.solution_value;
+                        if width.is_finite() && width >= 0.0 && width + base.approx_tol_3d < asked {
+                            super::note_narrow_rim_chamfer(width, asked);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// A constant round of circular section, a curvature round or a chamfer (their sections on the
     /// same two offsets, #3465), whose ball's contact lies past a smooth far edge
     /// of a face beside it, all along its edge, rolls on the face beyond: that side's solver
@@ -2467,16 +2556,17 @@ fn edge_pipe_support(
     )
 }
 
-/// Whether the direction `to` lies in the fan between the unit normals `n0` and `n1`, each
-/// at least `tol` radians from it.
+/// Whether the direction `to` lies in the fan between the unit normals `n0` and `n1`, at least
+/// `margins` radians from them, within the greater of the two.
 ///
 /// # Errors
 /// Those of the unit direction of `to` (a zero vector).
-fn in_fan(to: Vec3, n0: Vec3, n1: Vec3, tol: f64) -> Result<bool> {
+fn in_fan(to: Vec3, n0: Vec3, n1: Vec3, margins: [f64; 2]) -> Result<bool> {
+    let [m0, m1] = margins;
     let d = to.unitize()?;
     let angle = |a: Vec3, b: Vec3| crate::math::det::acos(a.dot(b).clamp(-1.0, 1.0));
     let (a0, a1, a01) = (angle(d, n0), angle(d, n1), angle(n0, n1));
-    Ok(a0 >= tol && a1 >= tol && (a0 + a1 - a01).abs() <= tol)
+    Ok(a0 >= m0 && a1 >= m1 && (a0 + a1 - a01).abs() <= m0.max(m1))
 }
 
 /// Whether a side of `rollovers` rolls onto the circular rim of a flat ledge square to the
@@ -2599,7 +2689,14 @@ fn carried_rolled(
     // 9.6 degrees past), and along each edge of a chain, whose straight pieces hang past their
     // ledge as its arcs do (#41649: a wall's foot round a corner, the ledge 4 wide at r 4.5, 6.4
     // degrees past). A ball rolled onto two edges at once keeps the tangency tolerance, as before.
+    // At the end of the fan where the ball touches the face it rolls off, a round along a lone edge
+    // or on such a coaxial ledge has no margin (tangency-labs/solidcraft#41435): its contact lies off
+    // that face, so it is on the edge however little it is past it. A margin there refused a ball
+    // only just too large for the wall, and the caller then built the round on the wall carried on,
+    // up to a ledge beside its edge.
     let one_edge = rollovers.iter().flatten().count() == 1;
+    let off_its_face = one_edge
+        && (sides.onto_edge_only || slight && rolls_off_coaxial_ledge(target, inputs, &rollovers)?);
     let fan_margin = if one_edge && (sides.onto_edge_only || slight) {
         inputs.tangency.min(ANG_TOL_RAD)
     } else {
@@ -2614,7 +2711,8 @@ fn carried_rolled(
             let uv = section.uv_pos(side_of(rail));
             if rollover.onto_edge {
                 // the ball lies in the fan: its direction from the contact is between the
-                // fan's end normals, each at least `fan_margin` from it
+                // fan's end normals, each at least `fan_margin` from it, or none from that of the
+                // face it rolls off (`off_its_face`)
                 let Some((fan_surface, axis, lo, hi, swept)) =
                     fans.get(rail).and_then(Option::as_ref)
                 else {
@@ -2677,7 +2775,23 @@ fn carried_rolled(
                 };
                 let centre =
                     crate::blend::fillet_solver::p2::eval_offset(k, solver.base_mut(), rail, uv)?;
-                if !in_fan(centre - contact, n0, n1, fan_margin)? {
+                let off = match inputs.faces.get(rail) {
+                    Some(&face) if off_its_face => outward_normal_near(k, target, face, contact)?,
+                    _ => None,
+                };
+                let held = match off {
+                    Some(off) => {
+                        let (off, beyond) = if off.dot(n0) >= off.dot(n1) {
+                            (n0, n1)
+                        } else {
+                            (n1, n0)
+                        };
+                        in_fan(centre - contact, off, beyond, [0.0, fan_margin])?
+                            && held_by_edge(centre, contact, off, beyond, tolerance)?
+                    }
+                    None => in_fan(centre - contact, n0, n1, [fan_margin; 2])?,
+                };
+                if !held {
                     return Ok(false);
                 }
                 continue;
@@ -3507,7 +3621,7 @@ fn rail_on_edge(
             None,
             crate::math::BIG_DOUBLE,
             None,
-            crate::geom::global_solver::SolverOperation::Minimize,
+            SolverOperation::Minimize,
         )?;
         if !on.success || on.parameter < edge_ivl.min() || on.parameter > edge_ivl.max() {
             return Ok(false);

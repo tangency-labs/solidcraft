@@ -184,11 +184,11 @@ pub fn patch_region(plane: &Plane, region: &Region2) -> Result<Body> {
     solidcraft_kernel_solidcore::patch_region(plane, region)
 }
 
-/// [`solidcraft_kernel_solidcore::ruled_surface_with`], marking the Loft operation's family used.
+/// [`solidcraft_kernel_solidcore::ruled_surface_noted`], marking the Loft operation's family used.
 #[allow(clippy::too_many_arguments)]
-pub fn ruled_surface_with(body: &Body, at: &[Vec3], r: &Ruled, handles: &[Option<Vec<Vec3>>]) -> Result<Body> {
+pub fn ruled_surface_noted(body: &Body, at: &[Vec3], r: &Ruled, handles: &[Option<Vec<Vec3>>]) -> Result<(Body, Vec<crate::RuledNote>)> {
     let _ = which(OpKind::Loft);
-    solidcraft_kernel_solidcore::ruled_surface_with(body, at, r, handles)
+    solidcraft_kernel_solidcore::ruled_surface_noted(body, at, r, handles)
 }
 
 /// [`solidcraft_kernel_solidcore::sew_touching_traced`], marking the Loft operation's family used.
@@ -478,10 +478,17 @@ pub fn fair_faces(body: &Body, faces: &[usize], opts: &FairOptions) -> Result<(B
 /// a change to either must rebuild a saved match as well. The warning names a trim at the kept
 /// side the match could not keep.
 #[allow(clippy::too_many_arguments)]
-pub fn match_surface(body: &Body, faces: &[Vec3], target: &Body, target_pick: &[Vec3], order: Continuity) -> Result<(Body, Option<String>)> {
+pub fn match_surface(
+    body: &Body,
+    faces: &[Vec3],
+    target: &Body,
+    target_pick: &[Vec3],
+    order: Continuity,
+    turned_side: bool,
+) -> Result<(Body, Option<String>)> {
     let _ = which(OpKind::OffsetFaces);
     crate::result_versions::mark_family(crate::result_versions::Family::Split);
-    solidcraft_kernel_solidcore::match_surface_with_warning(body, faces, target, target_pick, order)
+    solidcraft_kernel_solidcore::match_surface_with_warning(body, faces, target, target_pick, order, turned_side)
 }
 
 /// [`solidcraft_kernel_solidcore::thicken_opposite_sides`], marking the Thicken operation's family used.
