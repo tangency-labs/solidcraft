@@ -507,8 +507,8 @@ impl Sides<'_, '_> {
 /// edge is given back whole; what is left of the edges of the others is given with the curves.
 /// A curve that lies on such an edge is that edge again and is left out, and one in doubt, or on
 /// one of `edges` (`b`'s edges in the plane), is left out where its two sides are proved alike:
-/// both material, or neither. Where there is no room to look beyond a face's edge, the edge's own
-/// turn tells ([`beyond_edge`]). `scratch` is a copy of `b`, its edges under the same ids, for the
+/// both material, or neither. What is beyond a face's edge is told by how the body turns at it
+/// ([`beyond_edge`]), and looked at only where that says nothing. `scratch` is a copy of `b`, its edges under the same ids, for the
 /// evaluations that take the B-rep mutably.
 ///
 /// # Errors
@@ -594,29 +594,20 @@ pub(super) fn bounding_curves(
             bounds.push(false);
             continue;
         }
-        // a region's loops run with its material on their left
-        let looked = sides.of(k, piece, (&all, i), true);
-        if let Ok(Some([_, far])) = looked {
-            bounds.push(!far);
-            continue;
-        }
-        if let Err(stop) = &looked {
-            if stop.is_unported_or_cancelled() {
-                return looked.map(|_| (Vec::new(), Vec::new()));
-            }
-        }
-        // no room to look: the body's edge there tells, where it is the only one and no second
-        // face, of a part that touches the body there, is cut along it
+        // the body's edge there tells, where it is the only one and no second face, of a part
+        // that touches the body there, is cut along it
         let turn = match on_edges.under(piece, tol).as_slice() {
             [one] if on_parts.under(piece, tol).len() < 2 => edges.get(*one),
             _ => None,
         };
-        let far = match turn {
-            Some(at) => beyond_edge(k, scratch, at.edge)?,
-            None => None,
-        };
-        let Some(far) = far else {
-            looked?;
+        if let Some(at) = turn {
+            if let Some(far) = beyond_edge(k, scratch, at.edge)? {
+                bounds.push(!far);
+                continue;
+            }
+        }
+        // a region's loops run with its material on their left
+        let Some([_, far]) = sides.of(k, piece, (&all, i), true)? else {
             return Err(SolidError::Unsupported {
                 operation: OP,
                 reason: "an edge of a face in the plane whose far side is not decided",
