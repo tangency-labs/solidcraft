@@ -22,8 +22,8 @@ fn whole_area(s: &mut Session) -> f64 {
 /// 1000 (G(1/10 − p/100) − G(1/10 − q/100)), G(u) = (u√(1 + u²) + asinh u)/2: each 5…15 as saved.
 /// This build (the split family's pending result version, `split-mutual-trim-both-short.txt`)
 /// continues both until they meet on the z axis, where f(0) = 0, so each runs 0…15 (#36989).
-/// Opened, the design is shown as saved, with the refusal; the rebuild says it came out
-/// differently, and Undo shows the trim built.
+/// Opened, the design is first shown as saved, with the refusal; the rebuild then shows the trim
+/// built and says so, and Undo shows the two as they were saved.
 #[test]
 fn a_mutual_trim_of_two_short_sheets_0_70_0_refused_builds_when_opened() {
     let g = |u: f64| 0.5 * (u * (1.0 + u * u).sqrt() + u.det_asinh());
@@ -35,8 +35,9 @@ fn a_mutual_trim_of_two_short_sheets_0_70_0_refused_builds_when_opened() {
     assert!(error_of(&s, "Meet").is_some_and(|e| e.contains("never meets the extension")), "0.70.0 refused it: {:?}", error_of(&s, "Meet"));
     assert!(rel(whole_area(&mut s), saved) < 1e-6, "shown as saved: {} against {saved}", whole_area(&mut s));
     let said = s.settle_recheck(true).join(" ");
-    assert!(said.contains("came out differently"), "{said}");
-    run(&mut s, "edit.undo", json!({}));
     assert_eq!(error_of(&s, "Meet"), None, "the trim builds now");
     assert!(rel(whole_area(&mut s), built) < 1e-6, "the rebuild: {} against {built}", whole_area(&mut s));
+    crate::tests::rebuilt_then_undone(&mut s, &said, "A");
+    assert!(error_of(&s, "Meet").is_some_and(|e| e.contains("never meets the extension")), "Undo: {:?}", error_of(&s, "Meet"));
+    assert!(rel(whole_area(&mut s), saved) < 1e-6, "Undo shows it as saved: {} against {saved}", whole_area(&mut s));
 }
