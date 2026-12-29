@@ -3167,6 +3167,38 @@ mod tests {
         assert_eq!((h.app.docs.views.len(), h.app.docs.count()), (views, 1), "nothing closed");
     }
 
+    /// #12190: a two-key shortcut starts the sheet's own tool, as one key does, and no model command
+    /// behind the sheet.
+    #[test]
+    fn two_keys_one_after_the_other_start_a_sheet_tool() {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", serde_json::json!({"length":40,"width":20,"height":3})).unwrap();
+        h.app.run("drawing.create", serde_json::json!({})).unwrap();
+        h.frames(4);
+        crate::keymap::bind(&mut h.app, "sketch.dimension", "N D", true).unwrap();
+        crate::keymap::bind(&mut h.app, "solid.cylinder", "K K", true).unwrap();
+        for key in ["K", "K", "N", "D"] {
+            h.step(&serde_json::json!({"key": key})).unwrap();
+            h.frames(2);
+            assert_eq!(crate::keymap::waiting_first(&h.app).is_some(), key == "N", "{key}");
+            assert!(h.app.dialog.is_none(), "{key}: no model command runs");
+        }
+        assert_eq!(h.app.drawing_workspace.options, Some(Tool::Dimension(None)));
+        // A sketch tool and a drawing command may share a key; on the sheet the tool's key is not kept waiting.
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", serde_json::json!({"length":40,"width":20,"height":3})).unwrap();
+        h.app.run("drawing.create", serde_json::json!({})).unwrap();
+        h.frames(4);
+        crate::keymap::bind(&mut h.app, "assembly.bom", "D P", true).unwrap();
+        crate::keymap::bind(&mut h.app, "sketch.dimension", "D", true).unwrap();
+        assert_eq!(crate::keymap::keys(&h.app, "assembly.bom"), ["D P"]);
+        h.step(&serde_json::json!({"key": "D"})).unwrap();
+        h.frames(2);
+        assert_eq!(h.app.drawing_workspace.options, Some(Tool::Dimension(None)));
+    }
+
     /// A blank sheet's ribbon offers every tool that has a working panel: a click opens it.
     #[test]
     fn a_blank_sheets_working_tools_open_from_the_ribbon() {

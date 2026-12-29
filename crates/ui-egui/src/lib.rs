@@ -7350,6 +7350,7 @@ impl SolveApp {
             issue_report::show(self, ui.ctx());
         }
         if !self.home.open {
+            keymap::show_first(self, ui.ctx());
             agent_cursor::paint(self, ui.ctx());
         }
         if self.file_picker_busy() {

@@ -109,7 +109,7 @@ pub(crate) fn parse(id: &'static str, v: &Value) -> Result<Profile, String> {
             };
             if keymap::reserved_for(spec.id, &key) {
                 reserved.push(LeftOut { command: spec.id, key, taken_by: None });
-            } else if !list.contains(&key) {
+            } else if !list.iter().any(|kept| keymap::overlap(kept, &key)) {
                 list.push(key);
             }
         }
@@ -117,7 +117,9 @@ pub(crate) fn parse(id: &'static str, v: &Value) -> Result<Profile, String> {
     }
     // Each command keeps the registered keys no profile key needs: its own after the profile's,
     // and another command's only where the two can share a key (a sketch tool and a model command).
-    let takes = |id: &str, key: &str| mapped.iter().any(|(other, keys)| *other != id && keymap::clash(other, id) && keys.iter().any(|k| k == key));
+    let takes = |id: &str, key: &str| {
+        mapped.iter().any(|(other, keys)| *other != id && keymap::clash(other, id) && keys.iter().any(|k| keymap::overlap(k, key)))
+    };
     let mut base = BTreeMap::new();
     for spec in solidcraft_engine::command_specs() {
         let registered = keymap::default_keys(spec.id, spec.shortcut);
@@ -127,7 +129,7 @@ pub(crate) fn parse(id: &'static str, v: &Value) -> Result<Profile, String> {
         }
         let mut keys: Vec<String> = own.cloned().unwrap_or_default();
         for key in registered {
-            if !takes(spec.id, key) && !keys.iter().any(|k| k == key) {
+            if !takes(spec.id, key) && !keys.iter().any(|k| keymap::overlap(k, key)) {
                 keys.push(key.to_string());
             }
         }

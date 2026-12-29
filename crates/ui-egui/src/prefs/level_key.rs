@@ -109,7 +109,7 @@ impl LevelKey {
                     let names = [Modifiers::NONE, Modifiers::SHIFT].map(|mods| crate::keymap::key_name(pressed, mods));
                     names
                         .iter()
-                        .find_map(|name| crate::keymap::commands_for(app, name).first().copied())
+                        .find_map(|name| crate::keymap::commands_ruling_out(app, name).first().copied())
                         .map(Taken::Shortcut)
                         .or_else(|| mouse_use(prefs, key).map(Taken::Mouse))
                 }
@@ -122,7 +122,7 @@ impl LevelKey {
                 if names.iter().any(|name| crate::keymap::RESERVED.contains(&name.as_str())) {
                     return Some(Taken::App);
                 }
-                names.iter().find_map(|name| crate::keymap::commands_for(app, name).first().copied()).map(Taken::Shortcut)
+                names.iter().find_map(|name| crate::keymap::commands_ruling_out(app, name).first().copied()).map(Taken::Shortcut)
             }
         }
     }
