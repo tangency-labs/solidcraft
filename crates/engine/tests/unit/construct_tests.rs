@@ -3762,6 +3762,41 @@ fn point_where_a_segment_crosses_a_cylinder_keeps_the_side_chosen() {
     assert_eq!(solidcraft_doc::Document::from_json(&json).unwrap().to_json(), json);
 }
 
+/// #36620: the way out stays the way out as the cylinder grows from radius 10 to 12 under the
+/// segment at y = 6, where it is at `x = sqrt(144 - 36)`, and in the saved design.
+#[test]
+fn point_where_a_segment_leaves_a_cylinder_follows_its_radius() {
+    let mut s = crate::session();
+    run(&mut s, "parameters.add", json!({"name": "r", "expression": "10 mm"}));
+    run(&mut s, "solid.cylinder", json!({"base": [0, 0, 0], "radius": "r", "height": 8, "body_name": "Cyl"}));
+    // XZ looks along +y, with x to the right and z down.
+    run(&mut s, "construct.plane.offset", json!({"base": "XZ", "offset": 6, "name": "Level"}));
+    run(&mut s, "sketch.create", json!({"plane": "Level", "name": "Cut"}));
+    run(&mut s, "sketch.line", json!({"points": [[-15, -4], [15, -4]], "ids": ["l"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let (line, side) = (json!({"sketch": "Cut", "curve": "l"}), json!({"face": [0, -10, 4]}));
+    run(&mut s, "construct.point.edge_plane", json!({"edge": line, "plane": side, "crossing": 1, "name": "In"}));
+    run(&mut s, "construct.point.edge_plane", json!({"edge": line, "plane": side, "crossing": 2, "name": "Out"}));
+    let at = |s: &Session, x: f64| {
+        for (name, x) in [("In", -x), ("Out", x)] {
+            let p = point(s, name);
+            assert!(p.dist(Vec3::new(x, 6.0, 4.0)) < 1e-5, "{name} at x = {x}: {p:?}");
+        }
+    };
+    let radius = |s: &mut Session, r: f64| run(s, "parameters.change", json!({"name": "r", "expression": format!("{r} mm")}));
+    let reopen = |s: &Session| crate::session_new(crate::io::read_design(&crate::io::write_design_container(&s.doc).unwrap()).unwrap());
+    at(&s, 8.0);
+    let mut opened = reopen(&s);
+    for s in [&mut s, &mut opened] {
+        radius(s, 12.0);
+        // sqrt(108), by hand
+        at(s, 10.392_304_845);
+    }
+    at(&reopen(&s), 10.392_304_845);
+    run(&mut s, "edit.undo", json!({}));
+    at(&s, 8.0);
+}
+
 /// #36620: a face ends at its edges and a segment at its ends, a stretch the two share is no point,
 /// and what only comes near is not crossed.
 #[test]
