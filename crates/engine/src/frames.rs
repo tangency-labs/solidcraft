@@ -291,6 +291,8 @@ fn table(id: &str) -> &'static [(&'static str, K)] {
             &[("position", Pick), ("direction", Dir), ("hook", Dir), ("along", Dir), ("body", Body)]
         }
         "plastic.lip" => &[("face", Pick), ("body", Body)],
+        // The mold is made in the active component, round the part wherever that is.
+        "plastic.core_cavity" => &[("body", Body), ("plane", HerePlane), ("pull", ActiveDir), ("corners", ActivePicks)],
         "sheet.convert" => &[("face", Pick), ("faces", Picks), ("skip", Picks), ("engrave", Picks), ("bends", Picks), ("body", Body)],
         "sheet.recognize" => &[("face", Pick), ("skip", Picks), ("bends", Picks), ("body", Body)],
         "sheet.flange" | "sheet.hem" => &[("edges", Picks), ("body", Body)],
@@ -2876,6 +2878,7 @@ fn world_vectors(cmd: &str) -> &'static [(&'static str, &'static str, bool)] {
         "plastic.boss" | "plastic.snap_fit" | "plastic.rest" => {
             &[("/direction", "/direction", false), ("/hook", "/hook", false), ("/along", "/along", false)]
         }
+        "plastic.core_cavity" => &[("/pull", "/pull", false), ("/corners/0", "/corners/0", true), ("/corners/1", "/corners/1", true)],
         _ => &[],
     }
 }

@@ -1,0 +1,74 @@
+{
+  "en": {
+    "CORE AND CAVITY": "CORE AND CAVITY",
+    "cmd.plastic_core_cavity": "Core and Cavity",
+    "Shrinkage": "Shrinkage",
+    "ui.core_cavity.flip": "Reverse pull",
+    "ui.core_cavity.body_tip": "The solid part to make a mold of. It stays as it is.",
+    "ui.core_cavity.plane_tip": "The flat plane the mold opens at: a construction plane, an origin plane or a flat face.",
+    "help.plastic.core_cavity": "Makes the two halves of a mold round a part: a box of stock cut at a parting plane, with the part's shape taken out of both halves. It names the faces the mold would lock on. Use it for a simple two-part mold."
+  },
+  "de": {
+    "CORE AND CAVITY": "KERN UND KAVITÄT",
+    "cmd.plastic_core_cavity": "Kern und Kavität",
+    "Shrinkage": "Schwindung",
+    "ui.core_cavity.flip": "Zugrichtung umkehren",
+    "ui.core_cavity.body_tip": "Das Volumenteil, für das die Form entsteht. Es bleibt unverändert.",
+    "ui.core_cavity.plane_tip": "Die ebene Fläche, an der sich die Form öffnet: eine Konstruktionsebene, eine Ursprungsebene oder eine ebene Fläche.",
+    "help.plastic.core_cavity": "Erstellt die beiden Hälften einer Form um ein Teil: ein Quader, an einer Trennebene geteilt, aus dessen Hälften die Form des Teils ausgespart ist. Flächen, an denen die Form klemmen würde, werden genannt. Für einfache zweiteilige Formen."
+  },
+  "ja": {
+    "CORE AND CAVITY": "コアとキャビティ",
+    "cmd.plastic_core_cavity": "コアとキャビティ",
+    "Shrinkage": "収縮率",
+    "ui.core_cavity.flip": "引き抜き方向を反転",
+    "ui.core_cavity.body_tip": "金型を作るソリッド部品です。部品自体は変わりません。",
+    "ui.core_cavity.plane_tip": "金型が開く平面です。作図平面、原点平面、または平らな面を選びます。",
+    "help.plastic.core_cavity": "部品を囲む金型の2つの半分を作ります。パーティング面で分けたブロックから部品の形をくり抜き、型から抜けない面を知らせます。単純な2分割の金型に使います。"
+  },
+  "zh": {
+    "CORE AND CAVITY": "型芯和型腔",
+    "cmd.plastic_core_cavity": "型芯和型腔",
+    "Shrinkage": "收缩率",
+    "ui.core_cavity.flip": "反转拔模方向",
+    "ui.core_cavity.body_tip": "要制作模具的实体零件。零件本身保持不变。",
+    "ui.core_cavity.plane_tip": "模具打开处的平面：构造平面、原点平面或平面。",
+    "help.plastic.core_cavity": "围绕零件生成模具的两半：在分型面处切开的方块，并从两半中去除零件的形状。会指出模具无法脱开的面。用于简单的两件式模具。"
+  },
+  "ko": {
+    "CORE AND CAVITY": "코어와 캐비티",
+    "cmd.plastic_core_cavity": "코어와 캐비티",
+    "Shrinkage": "수축률",
+    "ui.core_cavity.flip": "당김 방향 반전",
+    "ui.core_cavity.body_tip": "금형을 만들 솔리드 부품입니다. 부품은 그대로 유지됩니다.",
+    "ui.core_cavity.plane_tip": "금형이 열리는 평면입니다. 구성 평면, 원점 평면 또는 평평한 면을 선택합니다.",
+    "help.plastic.core_cavity": "부품을 둘러싼 금형의 두 반쪽을 만듭니다. 파팅 평면에서 나눈 블록에서 부품 모양을 빼고, 금형이 빠지지 않는 면을 알려 줍니다. 간단한 2분할 금형에 사용합니다."
+  },
+  "vi": {
+    "CORE AND CAVITY": "LÕI VÀ LÒNG KHUÔN",
+    "cmd.plastic_core_cavity": "Lõi và lòng khuôn",
+    "Shrinkage": "Độ co ngót",
+    "ui.core_cavity.flip": "Đảo hướng rút khuôn",
+    "ui.core_cavity.body_tip": "Chi tiết khối đặc cần làm khuôn. Chi tiết được giữ nguyên.",
+    "ui.core_cavity.plane_tip": "Mặt phẳng nơi khuôn mở ra: mặt phẳng dựng, mặt phẳng gốc hoặc một mặt phẳng của vật thể.",
+    "help.plastic.core_cavity": "Tạo hai nửa khuôn quanh một chi tiết: một khối hộp được cắt tại mặt phân khuôn, với hình dạng chi tiết được khoét khỏi cả hai nửa. Lệnh nêu tên các mặt làm kẹt khuôn. Dùng cho khuôn hai nửa đơn giản."
+  },
+  "ar": {
+    "CORE AND CAVITY": "القلب والتجويف",
+    "cmd.plastic_core_cavity": "القلب والتجويف",
+    "Shrinkage": "الانكماش",
+    "ui.core_cavity.flip": "عكس اتجاه السحب",
+    "ui.core_cavity.body_tip": "القطعة المصمتة التي يُصنع لها القالب. تبقى كما هي.",
+    "ui.core_cavity.plane_tip": "المستوى الذي ينفتح عنده القالب: مستوى إنشاء أو مستوى أصل أو وجه مستوٍ.",
+    "help.plastic.core_cavity": "ينشئ نصفي قالب حول قطعة: كتلة مقطوعة عند مستوى الفصل، مع إزالة شكل القطعة من النصفين. ويذكر الأوجه التي تمنع خروج القطعة. استخدمه لقالب بسيط من جزأين."
+  },
+  "he": {
+    "CORE AND CAVITY": "ליבה וחלל",
+    "cmd.plastic_core_cavity": "ליבה וחלל",
+    "Shrinkage": "התכווצות",
+    "ui.core_cavity.flip": "היפוך כיוון השליפה",
+    "ui.core_cavity.body_tip": "החלק המוצק שעבורו נוצרת התבנית. הוא נשאר כפי שהוא.",
+    "ui.core_cavity.plane_tip": "המישור שבו התבנית נפתחת: מישור בנייה, מישור ראשית או פאה מישורית.",
+    "help.plastic.core_cavity": "יוצר את שני חצאי התבנית סביב חלק: גוש שנחתך במישור החלוקה, וצורת החלק מוסרת משני החצאים. מציין את הפאות שהתבנית תינעל עליהן. מתאים לתבנית פשוטה בת שני חלקים."
+  }
+}

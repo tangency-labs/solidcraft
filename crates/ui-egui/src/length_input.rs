@@ -396,6 +396,7 @@ pub(crate) fn fields<'a>(doc: &Document, kind: &'a mut crate::dialogs::Kind) -> 
                 vec![length, thickness, width, catch_depth, catch_length, base_height]
             }
             Pl::Rest { diameter, width, length, height, thickness, .. } => vec![diameter, width, length, height, thickness],
+            Pl::CoreCavity { margin, .. } => vec![margin],
             Pl::Rules { values, .. } => {
                 let kinds = solidcraft_engine::doc::plastic::PlasticRule::library()
                     .first()
@@ -465,7 +466,7 @@ pub(crate) fn extra(extra: &mut serde_json::Map<String, serde_json::Value>, mut 
         }
     }
     // The field's text an edited feature's kept values go with, reworded as the field is.
-    for (key, field) in [("kept_edge_radii", "radius"), ("kept_margins", "margin")] {
+    for (key, field) in [("kept_edge_radii", "radius"), ("kept_margins", "margin"), ("kept_stock", "margin")] {
         if let Some(value) = extra.get_mut(key).and_then(|kept| kept.get_mut(field))
             && let Some(text) = value.as_str()
         {

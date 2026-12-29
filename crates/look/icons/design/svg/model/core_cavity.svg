@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <title>Core and cavity</title>
+  <path d="M13.32 42.25L32 53.03L32 59.5L13.32 48.72Z" fill="#b8c3cf"/>
+  <path d="M50.68 42.25L32 53.03L32 59.5L50.68 48.72Z" fill="#8e9faf"/>
+  <path d="M32 31.46L50.68 42.25L32 53.03L13.32 42.25Z" fill="#e2e8ef"/>
+  <path d="M32 31.46L50.68 42.25L50.68 48.72L32 59.5L13.32 48.72L13.32 42.25Z" fill="none" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M13.32 42.25L32 53.03L50.68 42.25" fill="none" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M32 53.03L32 59.5" fill="none" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M22.66 33.62L32 39.01L32 47.64L22.66 42.25Z" fill="#328bd3"/>
+  <path d="M41.34 33.62L32 39.01L32 47.64L41.34 42.25Z" fill="#236ead"/>
+  <path d="M32 28.23L41.34 33.62L32 39.01L22.66 33.62Z" fill="#b9ddf8"/>
+  <path d="M32 28.23L41.34 33.62L41.34 42.25L32 47.64L22.66 42.25L22.66 33.62Z" fill="none" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M22.66 33.62L32 39.01L41.34 33.62" fill="none" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M32 39.01L32 47.64" fill="none" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M13.32 15.28L32 26.07L32 33.62L13.32 22.83Z" fill="#b8c3cf"/>
+  <path d="M50.68 15.28L32 26.07L32 33.62L50.68 22.83Z" fill="#8e9faf"/>
+  <path d="M32 4.5L50.68 15.28L32 26.07L13.32 15.28Z" fill="#e2e8ef"/>
+  <path d="M32 4.5L50.68 15.28L50.68 22.83L32 33.62L13.32 22.83L13.32 15.28Z" fill="none" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M13.32 15.28L32 26.07L50.68 15.28" fill="none" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M32 26.07L32 33.62" fill="none" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
+</svg>

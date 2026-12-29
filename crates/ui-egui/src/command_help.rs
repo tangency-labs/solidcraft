@@ -201,6 +201,7 @@ pub const DOCUMENTED: &[&str] = &[
     "parts.resize",
     "plastic.assign_rule",
     "plastic.boss",
+    "plastic.core_cavity",
     "plastic.lip",
     "plastic.manage_rules",
     "plastic.rest",

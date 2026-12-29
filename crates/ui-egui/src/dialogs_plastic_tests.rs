@@ -322,6 +322,45 @@ fn editing_a_snap_fit_keeps_a_catch_direction_the_dialog_does_not_list() {
     assert_eq!(c[0].1["params"]["hook"], json!([0.0, 1.0, 0.0]));
 }
 
+/// Core and Cavity shows the only body as the part and takes a picked parting plane; Edit Feature
+/// refills it, and a stock and a pull that a command gave stay until the Margin field is changed.
+#[test]
+fn a_mold_from_the_dialog_and_its_edit() {
+    let mut app = app_with(&[("solid.box", json!({"length": 40, "width": 30, "height": 20}))]);
+    app.start("plastic.core_cavity");
+    let mut d = app.dialog.clone().unwrap();
+    assert!(matches!(d.inputs[0].items.as_slice(), [Sel::Body { .. }]), "{:?}", d.inputs[0].items);
+    assert!(apply_commands(&app, &d).is_err(), "no parting plane yet");
+    d.inputs[1].items = vec![Sel::Plane { name: "XY".into(), feature: None }];
+    if let Kind::Plastic(Pl::CoreCavity { shrinkage, .. }) = &mut d.kind {
+        *shrinkage = "0.5".into();
+    }
+    let c = apply_commands(&app, &d).unwrap();
+    assert_eq!((&c[0].1["margin"], &c[0].1["shrinkage"]), (&json!("10 mm"), &json!("0.5")), "{:?}", c[0]);
+    run_all(&mut app, c);
+    assert_eq!(app.session.model.state().bodies.len(), 3);
+
+    let corners = json!([[-10, -10, -20], [50, 40, 40]]);
+    app.session.execute("edit.undo", &json!({})).unwrap();
+    app.session.execute("plastic.core_cavity", &json!({"plane": "XY", "pull": [0, 0.6, 0.8], "corners": corners})).unwrap();
+    let id = app.session.doc.features.last().unwrap().id;
+    let mut e = edit_dialog(&app, id, None).unwrap();
+    let c = apply_commands(&app, &e).unwrap();
+    assert_eq!(c[0].0, "timeline.redefine");
+    let p = &c[0].1["params"];
+    assert_eq!((&p["corners"][1][2], p.get("margin")), (&json!(40.0), None), "{p}");
+    assert_eq!(p["pull"], json!([0.0, 0.6, 0.8]));
+    run_all(&mut app, c);
+    let FeatureKind::CoreCavity { corners: Some(kept), .. } = &app.session.doc.feature(id).unwrap().kind else { panic!("the corners are kept") };
+    assert!(kept[0].0.dist(Vec3::new(-10.0, -10.0, -20.0)) < 1e-9, "{:?}", kept[0].0);
+    if let Kind::Plastic(Pl::CoreCavity { margin, .. }) = &mut e.kind {
+        *margin = "5 mm".into();
+    }
+    let c = apply_commands(&app, &e).unwrap();
+    assert_eq!(c[0].1["params"]["margin"], "5 mm");
+    assert!(c[0].1["params"].get("corners").is_none());
+}
+
 /// `shown_expr` adds the unit only to a bare number of a length or an angle.
 #[test]
 fn shown_expr_adds_units_to_bare_numbers() {

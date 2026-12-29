@@ -2,8 +2,8 @@ use serde_json::Value;
 use solidcraft_derive::json;
 
 use super::{
-    AssignRuleParams, AssignRuleResult, BossParams, LipParams, ManageRulesParams, ManageRulesResult, RestParams, RulesParams, RulesResult,
-    SnapFitParams,
+    AssignRuleParams, AssignRuleResult, BossParams, CoreCavityParams, LipParams, ManageRulesParams, ManageRulesResult, RestParams, RulesParams,
+    RulesResult, SnapFitParams,
 };
 use crate::Session;
 use crate::schema::features::FeatureResult;
@@ -291,6 +291,24 @@ fn the_feature_schemas_and_the_key_check_agree() {
             "width",
         ],
     );
+    assert_keys(
+        input_schema_for::<CoreCavityParams>(),
+        &[
+            "body",
+            "body_name",
+            "body_names",
+            "corners",
+            "flip",
+            "margin",
+            "margins",
+            "name",
+            "participants",
+            "plane",
+            "pull",
+            "shrinkage",
+            "touching",
+        ],
+    );
 }
 
 /// #12622: calls to the plastic features that fail today get the same message in strict. They
@@ -430,6 +448,17 @@ fn the_feature_schemas_take_what_the_handlers_take() {
         let schema = input_schema_for::<RestParams>();
         assert_eq!(conforms(schema.as_value(), schema.as_value(), &p), takes, "{p}");
     }
+    let mold = json!({"plane": "XY"});
+    for (p, takes) in [
+        (mold.clone(), true),
+        (with(&mold, "corners", json!([[0, 0, 0], [1, 1, 1]])), true),
+        (with(&mold, "corners", json!([[0, 0, 0]])), false),
+        (with(&mold, "margins", json!([1, 2, 3, 4, 5, "6 mm"])), true),
+        (with(&mold, "margins", json!([1, 2, 3])), false),
+    ] {
+        let schema = input_schema_for::<CoreCavityParams>();
+        assert_eq!(conforms(schema.as_value(), schema.as_value(), &p), takes, "{p}");
+    }
 }
 
 /// #12622: each plastic feature replies as a feature command does, in Warn without warnings: a
@@ -453,6 +482,8 @@ fn plastic_features_reply_with_their_schemas() {
     let r = check(&mut s, "plastic.snap_fit", with(&with(&snap_fit(), "position", json!([30, 30, 4])), "new_body", json!(true)));
     assert_eq!(r["created_bodies"].as_array().map(Vec::len), Some(1), "a body of its own: {r}");
     check(&mut s, "plastic.rest", json!({"position": [30, 10, 4], "width": 6, "length": 8, "along": [1, 0, 0], "height": 2, "thickness": 1}));
+    let r = check(&mut boxed(ParamCheck::Warn), "plastic.core_cavity", json!({"plane": "XY", "pull": [0, 0, 1], "margin": 5, "shrinkage": 0.5}));
+    assert_eq!(r["created_bodies"], json!(["Core", "Cavity"]), "{r}");
     let mut s = shelled(ParamCheck::Warn);
     check(&mut s, "plastic.lip", lip());
     let mut s = shelled(ParamCheck::Warn);

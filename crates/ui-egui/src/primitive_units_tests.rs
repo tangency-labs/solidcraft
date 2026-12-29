@@ -853,6 +853,7 @@ fn operation_length_defaults_follow_every_design_unit() {
         ("plastic.snap_fit", &["10", "1.5", "5", "1", "2", ""]),
         // Round diameter and rectangular width retain separate drafts across shape changes.
         ("plastic.rest", &["10", "10", "15", "2", ""]),
+        ("plastic.core_cavity", &["10"]),
         ("joint.create", &["0", "0", "0"]),
         ("joint.gear", &["10", "20"]),
         ("joint.rack_pinion", &["10", ""]),

@@ -4188,6 +4188,35 @@ pub enum FeatureKind {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         body: Option<BodyName>,
     },
+    /// The two halves of a mold round `body` (`core_cavity`): a stock box cut at the flat
+    /// parting `plane`, less the part, as two new bodies, the core and then the cavity. The part
+    /// stays as it is.
+    CoreCavity {
+        body: BodyName,
+        plane: PlaneRef,
+        /// The way the cavity leaves the part (none: the plane's normal). The core leaves the
+        /// other way.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pull: Option<Dir>,
+        /// The pull the other way round.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        flip: bool,
+        /// How far the stock reaches past the part on every side.
+        #[serde(default = "zero_expr")]
+        #[walk(length = "Margin")]
+        margin: Expr,
+        /// A margin for each side instead of `margin`: -X, +X, -Y, +Y, -Z, +Z.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[walk(length = ["-X margin", "+X margin", "-Y margin", "+Y margin", "-Z margin", "+Z margin"])]
+        margins: Option<[Expr; 6]>,
+        /// The stock box itself, by two opposite corners, instead of margins round the part.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        corners: Option<[Position; 2]>,
+        /// How much larger the part's shape is in the mold, in percent.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[walk(unitless = "Shrinkage")]
+        shrinkage: Option<Expr>,
+    },
     /// Plastic rest: a raised pad on a face (round, or a rectangle), solid or a hollow wall,
     /// with draft.
     Rest {
@@ -7036,6 +7065,7 @@ impl FeatureKind {
             FeatureKind::Lip { .. } => "GrooveFeature",
             FeatureKind::SnapFit { .. } => "SnapFitFeature",
             FeatureKind::Rest { .. } => "RestFeature",
+            FeatureKind::CoreCavity { .. } => "CoreCavityFeature",
             FeatureKind::BoundaryFill { .. } => "BoundaryFillFeature",
             FeatureKind::SheetBase { .. } => "BaseFlangeFeature",
             FeatureKind::SheetContour { .. } => "ContourFlangeFeature",
@@ -7179,6 +7209,7 @@ impl FeatureKind {
             FeatureKind::Lip { .. } => "lip",
             FeatureKind::SnapFit { .. } => "snap_fit",
             FeatureKind::Rest { .. } => "rest",
+            FeatureKind::CoreCavity { .. } => "core_cavity",
             FeatureKind::BoundaryFill { .. } => "boundary_fill",
             FeatureKind::Remove { .. } => "remove",
             FeatureKind::Patch { .. } => "patch",
@@ -7280,6 +7311,7 @@ impl FeatureKind {
             "LipFeature" | "GrooveFeature" => "lip",
             "SnapFitFeature" => "snap_fit",
             "RestFeature" => "rest",
+            "CoreCavityFeature" => "core_cavity",
             "BoundaryFillFeature" => "boundary_fill",
             "BaseFlangeFeature" => "sheet_base",
             "ContourFlangeFeature" => "sheet_contour",
@@ -7415,6 +7447,7 @@ impl FeatureKind {
             FeatureKind::Lip { .. } => DefaultFeatureKind::Groove,
             FeatureKind::SnapFit { .. } => DefaultFeatureKind::SnapFit,
             FeatureKind::Rest { .. } => DefaultFeatureKind::Rest,
+            FeatureKind::CoreCavity { .. } => DefaultFeatureKind::CoreCavity,
             FeatureKind::BoundaryFill { .. } => DefaultFeatureKind::BoundaryFill,
             FeatureKind::SheetBase { .. } => DefaultFeatureKind::BaseFlange,
             FeatureKind::SheetContour { .. } => DefaultFeatureKind::ContourFlange,
@@ -7676,6 +7709,7 @@ define_default_feature_kinds!(
     Groove => ("Groove", "feature_name.Groove", None),
     SnapFit => ("SnapFit", "feature_name.SnapFit", Some("cmd.plastic_snap_fit")),
     Rest => ("Rest", "feature_name.Rest", Some("cmd.plastic_rest")),
+    CoreCavity => ("CoreCavity", "feature_name.CoreCavity", Some("cmd.plastic_core_cavity")),
     BoundaryFill => ("BoundaryFill", "feature_name.BoundaryFill", Some("cmd.solid_boundary_fill")),
     BaseFlange => ("BaseFlange", "feature_name.BaseFlange", None),
     ContourFlange => ("ContourFlange", "feature_name.ContourFlange", None),

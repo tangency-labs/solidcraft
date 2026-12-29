@@ -1,4 +1,5 @@
-//! Plastic dialogs: Boss, Lip / Groove, Snap Fit and Rest (placed by a pick on a face), Manage
+//! Plastic dialogs: Boss, Lip / Groove, Snap Fit and Rest (placed by a pick on a face), Core and
+//! Cavity (a part and a parting plane), Manage
 //! Plastic Rules and Assign Plastic Rule. Values left empty take the body's plastic rule.
 
 use crate::dialogs::put;
@@ -14,7 +15,7 @@ use solidcraft_engine::geom::prelude::*;
 
 use crate::SolveApp;
 use crate::dialogs::{Kind, saved_face_sel, shown_expr};
-use crate::selection::{FACES, PLANAR_FACES, SelInput, point_value as pt};
+use crate::selection::{BODIES, FACES, PLANAR_FACES, PLANES, SelInput, point_value as pt};
 
 crate::dialog_descriptor::dialog_descriptors! {
     #[derive(Clone, Debug)]
@@ -50,6 +51,14 @@ crate::dialog_descriptor::dialog_descriptors! {
             draft: String = String::new() => shown_expr(&s(draft), ValueKind::Angle),
             thickness: String = String::new() => shown_expr(&s(thickness), ValueKind::Length),
         } => json!({"width": if *round { diameter } else { width }, "height": height});
+        CoreCavity("plastic.core_cavity", "CORE AND CAVITY", [
+            (SelInput::new("Body", BODIES, false).tip("ui.core_cavity.body_tip")),
+            (SelInput::new("Parting plane", PLANES | PLANAR_FACES, false).tip("ui.core_cavity.plane_tip")),
+        ], FeatureKind::CoreCavity { margin, shrinkage, flip, .. }) {
+            margin: String = "10 mm".into() => shown_expr(margin, ValueKind::Length),
+            shrinkage: String = String::new() => s(shrinkage),
+            flip: bool = false => *flip,
+        } => json!({});
         ; custom {
             SnapFit {
                 hook: usize,
@@ -76,6 +85,10 @@ crate::dialog_descriptor::dialog_descriptors! {
     }
 }
 
+/// An edited mold's stock when it is not one margin all round, as `dialogs::for_feature` keeps it:
+/// `corners` or `margins`, with the Margin field's text it goes with.
+pub(crate) const KEPT_STOCK: &str = "kept_stock";
+
 impl Pl {
     pub fn title(&self) -> &'static str {
         match self {
@@ -95,6 +108,7 @@ impl Pl {
         Some(match self {
             Pl::Boss { height, .. } | Pl::Lip { height, .. } | Pl::Rest { height, .. } => ("Height", ValueKind::Length, height),
             Pl::SnapFit { length, .. } => ("Length", ValueKind::Length, length),
+            Pl::CoreCavity { margin, .. } => ("Margin", ValueKind::Length, margin),
             _ => return None,
         })
     }
@@ -126,6 +140,13 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
         _ => Pl::simple_start(id)?,
     };
     let mut inputs = inputs;
+    // The mold is made of the only body when none is named: show it.
+    if id == "plastic.core_cavity"
+        && let [only] = app.session.model.state().bodies.as_slice()
+        && let Some(part) = inputs.first_mut()
+    {
+        part.items = vec![Sel::Body { name: only.name.clone() }];
+    }
     // A tool with placement handles snaps its place to sketch points on the face as a Single
     // hole's does, so the marker can be dragged onto one; a bare sketch point is refused by OK as
     // before.
@@ -258,6 +279,17 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Pl, inputs: &[
                 ),
             ]);
             enter |= render(host, fields);
+        }
+        Pl::CoreCavity { margin, shrinkage, flip } => {
+            let none = inherited("%", "none");
+            enter |= render(
+                host,
+                [
+                    Field::expr("margin", "Margin", margin, unit),
+                    Field::expr("shrinkage", "Shrinkage", shrinkage, &none),
+                    Field::toggle("flip", "ui.core_cavity.flip", flip),
+                ],
+            );
         }
         Pl::Rules { pick, name, values, active, loaded } => {
             let rules = app.session.doc.plastic_rules();
@@ -398,6 +430,23 @@ pub fn commands(app: &SolveApp, k: &Pl, inputs: &[SelInput], extra: &Map<String,
             put(&mut p, &[("draft", draft), ("thickness", thickness)]);
             ("plastic.rest", p)
         }
+        Pl::CoreCavity { margin, shrinkage, flip } => {
+            // `plane` is in `extra`: picked, or kept from the feature being edited.
+            let body = crate::selection::items(inputs, 0).first().and_then(|x| if let Sel::Body { name } = x { Some(name.clone()) } else { None });
+            let mut p = json!({"body": body.ok_or("select the part first")?});
+            // A stock given by its corners, or by a margin for each side, goes until the Margin
+            // field is changed.
+            let kept = extra.get(KEPT_STOCK).filter(|kept| kept.get("margin").and_then(Value::as_str) == Some(margin.as_str()));
+            match kept.and_then(|kept| ["corners", "margins"].into_iter().find_map(|key| Some((key, kept.get(key)?.clone())))) {
+                Some((key, value)) => p[key] = value,
+                None => p["margin"] = json!(margin),
+            }
+            put(&mut p, &[("shrinkage", shrinkage)]);
+            if *flip {
+                p["flip"] = json!(true);
+            }
+            ("plastic.core_cavity", p)
+        }
         Pl::Rules { pick, name, values, active, .. } => {
             let rules = app.session.doc.plastic_rules();
             // Preserve exact authored expressions for fields that the user did not change.
@@ -430,7 +479,7 @@ pub fn commands(app: &SolveApp, k: &Pl, inputs: &[SelInput], extra: &Map<String,
     };
     k.fill_simple_params(&mut p);
     if let Value::Object(m) = &mut p {
-        for (key, v) in extra {
+        for (key, v) in extra.iter().filter(|(key, _)| *key != KEPT_STOCK) {
             m.entry(key.clone()).or_insert_with(|| v.clone());
         }
     }
