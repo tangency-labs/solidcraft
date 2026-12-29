@@ -16,7 +16,7 @@ use solidcraft_kernel as kernel;
 use solidcraft_kernel::BoolOp;
 use solidcraft_kernel::api::{Plane, Vec3};
 use solidcraft_kernel::history::FaceOrigin;
-use solidcraft_kernel::pull_side::{NormalsPast, Pull};
+use solidcraft_kernel::pull_side::{Lie, NormalsPast, Pull};
 
 use crate::eval::{body_world, construction_planes_in_frame, half_traced, square_to_axes, unique_body_name, val};
 use crate::expr::{Kind, Value};
@@ -76,11 +76,11 @@ pub(crate) fn evaluate(
     let plane = square_to_axes(&doc.resolve_plane_in(vals, &framed, 0, f.component, Some(st))?);
     let normal = plane.normal();
     let pull = match inputs.pull {
-        Some(d) => d.0.normalized().ok_or_else(|| refused("the pull needs a direction"))?,
+        Some(d) => crate::document::unit_direction(d.0).ok_or_else(|| refused("the pull needs a direction"))?,
         None => normal,
     };
     let pull = if inputs.flip { -pull } else { pull };
-    let crossing = pull.dot(normal);
+    let crossing = kernel::form_maths::component_along(pull, normal);
     if !(crossing.abs() >= LEAST_CROSSING) {
         return Err(refused("the pull runs along the parting plane, so the halves cannot come apart: pick another plane or pull"));
     }
@@ -159,14 +159,8 @@ fn stock_box(vals: &BTreeMap<String, Value>, inputs: &Inputs<'_>, molded: &kerne
         }
     };
     let clear = 1e-6 * (1.0 + molded.size());
-    let sides = [
-        ("-X", part.min.x - min.x),
-        ("+X", max.x - part.max.x),
-        ("-Y", part.min.y - min.y),
-        ("+Y", max.y - part.max.y),
-        ("-Z", part.min.z - min.z),
-        ("+Z", max.z - part.max.z),
-    ];
+    let (below, above) = (part.min - min, max - part.max);
+    let sides = [("-X", below.x), ("+X", above.x), ("-Y", below.y), ("+Y", above.y), ("-Z", below.z), ("+Z", above.z)];
     let short: Vec<&str> = sides.iter().filter(|(_, room)| !(*room > clear)).map(|(name, _)| *name).collect();
     if !short.is_empty() {
         return Err(refused(format!("the stock must reach past the part on every side; it does not on {}", short.join(", "))));
@@ -189,9 +183,11 @@ fn held_faces(part: &ModelBody, plane: &Plane, side: bool, away: Vec3) -> Result
     let mut found = Held::default();
     let (Some(piece), _) = kernel::half_space(&part.body, plane, side)? else { return Ok(found) };
     let on_plane = 1e-7 * (1.0 + piece.size());
-    let normal = plane.normal();
     // Where the part meets the plane, the half does not touch it from the other side.
-    let in_plane = |k: usize| piece.planar_face(k).is_some_and(|p| p.normal().cross(normal).len() < 1e-9 && plane.height(p.origin).abs() <= on_plane);
+    let square = kernel::pull_side_facts(&piece, &Pull { origin: plane.origin, direction: plane.normal(), on_plane })?;
+    let in_plane = |k: usize| {
+        square.get(k).is_some_and(|f| f.lie == Lie::Across) && piece.planar_face(k).is_some_and(|p| plane.height(p.origin).abs() <= on_plane)
+    };
     let faces: Vec<usize> = (0..piece.face_count()).filter(|&k| !in_plane(k)).collect();
     if faces.is_empty() {
         return Ok(found);

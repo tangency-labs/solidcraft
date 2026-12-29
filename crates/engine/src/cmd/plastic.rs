@@ -292,7 +292,11 @@ fn core_cavity(s: &mut Session, p: &Value) -> Result<Value> {
     let given = |k: &str| p.get(k).filter(|v| !v.is_null());
     let plane = super::features::plane_param_named(s, given("plane"), cmd, "plane")?;
     let pull = match given("pull") {
-        Some(v) => Some(direction3(v).and_then(|d| d.normalized()).ok_or_else(|| bad(cmd, "`pull` must be a direction [x, y, z]"))?),
+        Some(v) => Some(
+            direction3(v)
+                .and_then(|d| solidcraft_kernel::points::unit_direction(d.into()))
+                .ok_or_else(|| bad(cmd, "`pull` must be a direction [x, y, z]"))?,
+        ),
         None => None,
     };
     if ["margin", "margins", "corners"].into_iter().filter(|k| given(k).is_some()).count() > 1 {
@@ -334,7 +338,7 @@ fn core_cavity(s: &mut Session, p: &Value) -> Result<Value> {
     let kind = FeatureKind::CoreCavity {
         body: BodyName(body),
         plane,
-        pull: pull.map(Dir),
+        pull: pull.map(|d| Dir(d.into())),
         flip: bool_(p, "flip").unwrap_or(false),
         margin: checked(s, p, "margin", Kind::Length, cmd)?
             .unwrap_or_else(|| if corners.is_some() || margins.is_some() { "0" } else { "10 mm" }.into()),
