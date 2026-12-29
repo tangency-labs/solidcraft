@@ -12199,15 +12199,13 @@ fn eager_capture_occurrences(doc: &Document, model: &Model) -> BTreeMap<u64, Mat
             q.resize(dofs, 0.0);
             for i in 0..dofs {
                 let expr = j.base_exprs.get(i).and_then(|e| e.clone());
-                if let Some(e) = &expr {
-                    let kind = if j.kind.is_angle(i) { crate::expr::Kind::Angle } else { crate::expr::Kind::Length };
-                    if let Ok(v) = super::val(&vals, e, kind)
-                        && v.is_finite()
-                        && v.abs() < 1e9
-                        && let Some(slot) = q.get_mut(i)
-                    {
-                        *slot = v;
-                    }
+                if let Some(e) = &expr
+                    && let Ok(v) = crate::assembly::recorded_joint_value(&vals, j.kind, i, e)
+                    && v.is_finite()
+                    && v.abs() < 1e9
+                    && let Some(slot) = q.get_mut(i)
+                {
+                    *slot = v;
                 }
                 j.exprs.set_value(i, expr);
             }
