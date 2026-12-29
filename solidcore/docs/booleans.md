@@ -1534,7 +1534,7 @@ What the port does today:
   tolerance of the other wall too: a round that starts a hair off its wall's direction (a
   kink of 0.0005° or 0.01°) has the walls nearest just before its start, and they touch at
   its start, where the round meets its wall; the marching loop there left a face in the
-  wrong sector, or every region void (#43006; `solidcore-ops` `boolean.rs`,
+  wrong sector, or every region void (`solidcore-ops` `boolean.rs`,
   `a_cylinder_cut_along_a_pocket_wall_that_meets_its_fillet_at_a_kink_is_valid`). Walls
   overlapping past the tolerance are still met by the marching intersection.
 - **A contact at the tolerance.** Each site decides the contact from its own copy of the two

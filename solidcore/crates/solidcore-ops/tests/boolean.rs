@@ -17893,7 +17893,7 @@ fn a_cylinder_cut_along_a_pocket_wall_that_meets_its_fillet_at_a_kink_is_valid()
     let failures: Vec<String> = [0.0005_f64, -0.0005, 0.01]
         .into_iter()
         .filter_map(|kink_deg| {
-            kinked_fillet_cut(kink_deg.to_radians())
+            kinked_fillet_cut(kink_deg)
                 .err()
                 .map(|e| format!("kink {kink_deg}°: {e}"))
         })
@@ -17902,8 +17902,11 @@ fn a_cylinder_cut_along_a_pocket_wall_that_meets_its_fillet_at_a_kink_is_valid()
 }
 
 /// The cut of [`a_cylinder_cut_along_a_pocket_wall_that_meets_its_fillet_at_a_kink_is_valid`]
-/// with the fillet starting `kink` rad off the wall, checked as one valid solid of its volume.
-fn kinked_fillet_cut(kink: f64) -> Result<(), String> {
+/// with the fillet starting `kink_deg` degrees off the wall, checked as one valid solid of its
+/// volume.
+#[allow(clippy::disallowed_methods)] // the test's operands and closed form, not ops computing geometry
+fn kinked_fillet_cut(kink_deg: f64) -> Result<(), String> {
+    let kink = kink_deg.to_radians();
     let r = 7.55;
     let lean = 2e-6;
     let circle = [Curve::Arc {
@@ -17916,7 +17919,7 @@ fn kinked_fillet_cut(kink: f64) -> Result<(), String> {
     }];
     let bore = PI * r * r * 21.5;
     let cx = -r + lean - 1.0;
-    let top = (cx + kink.cos(), 2.0 + kink.sin());
+    let top = (cx + det::cos(kink), 2.0 + det::sin(kink));
     let at = |(x, y): (f64, f64)| [x, y, -50.0];
     let edge = |a, b| Curve::Line {
         start: at(a),
@@ -17962,7 +17965,7 @@ fn kinked_fillet_cut(kink: f64) -> Result<(), String> {
     // the pocket: its polygon to the fillet's chord, and the fillet's segment beyond it
     let sweep = PI / 2.0 - kink;
     let area = twice_area(&[(-11.0, -2.0), (-r, -2.0), top, (cx, 3.0), (-11.0, 3.0)]) / 2.0
-        + (sweep - sweep.sin()) / 2.0;
+        + (sweep - det::sin(sweep)) / 2.0;
     let want = 30.0 * 30.0 * 100.0 - 100.0 * area - bore;
     one_valid_cut(block, tool, want)
 }
