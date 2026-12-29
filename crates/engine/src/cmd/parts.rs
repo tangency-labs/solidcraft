@@ -4405,7 +4405,10 @@ fn resize(s: &mut Session, p: &Value) -> Result<Value> {
     } else {
         canonical_size(&part.family, &size) == canonical_size(&part.family, &part.size)
     };
-    let length = length_param(p, cmd)?.or(if same_size { part.length } else { None });
+    // Another pitch of the same diameter keeps the length too (#42212).
+    let nominal = |size: &str| part_thread(&part.family, size).map(|t| t.nominal);
+    let same_diameter = same_size || nominal(&size).is_some_and(|n| nominal(&part.size) == Some(n));
+    let length = length_param(p, cmd)?.or(if same_diameter { part.length } else { None });
     let sh = shape(&part.family, &size, length).map_err(|e| bad(cmd, e))?;
     let mode = thread_mode(p, cmd, &part.family, ThreadMode::of(&part))?;
     check_turns(&part.family, &sh, mode).map_err(|e| bad(cmd, e))?;
@@ -6608,6 +6611,11 @@ mod tests {
         let r = run(&mut s, "parts.resize", json!({"component": comp, "size": "M8", "length": 40}));
         assert_eq!(r["name"], "Hex Bolt M8x40", "{r}");
         assert_eq!(part_number(&s, "Hex Bolt").as_deref(), Some("ISO 4017 M8x40"));
+        // Left out, the length stays with the diameter, whatever the pitch; another diameter has its own.
+        for (size, name) in [("M8x1", "Hex Bolt M8x1x40"), ("M8", "Hex Bolt M8x40"), ("M10x1", "Hex Bolt M10x1x25")] {
+            let r = run(&mut s, "parts.resize", json!({"component": comp, "size": size}));
+            assert_eq!(r["name"], name, "{r}");
+        }
     }
 
     /// #42212: a hole tapped with a fine pitch still picks no size by itself; the refusal names the size to

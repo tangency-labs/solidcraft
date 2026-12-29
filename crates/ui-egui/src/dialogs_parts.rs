@@ -155,7 +155,8 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
         {
             pt.family = index;
             pt.sized = pick.size.is_some();
-            pt.size = pick.size.as_ref().and_then(|size| f.sizes.iter().position(|(name, _)| name == size)).unwrap_or_else(|| default_size(f));
+            let named = pick.size.as_ref().and_then(|size| pitched_sizes(f).find(|(.., name)| name == size));
+            (pt.size, pt.pitch) = named.map_or_else(|| (default_size(f), 0), |(size, pitch, _)| (size, pitch));
             pt.length = selected_length(f, pt.size, None);
             // The search may name a material (`m2 a2`): the dialog opens on it.
             pt.grade = pick.grade.as_ref().and_then(|grade| f.materials.iter().position(|m| m.eq_ignore_ascii_case(grade)));
@@ -316,6 +317,23 @@ pub(crate) fn pitched_size(f: &Family, size: usize, pitch: usize) -> Option<Stri
     let (name, _) = f.sizes.get(size)?;
     let fine = pitch.checked_sub(1).and_then(|i| fine_pitches(f, size).get(i).copied());
     Some(fine.map_or_else(|| name.clone(), |p| format!("{name}x{p}")))
+}
+
+/// Every size of a family as the commands take it, with its place in the family's sizes and its place in the Pitch
+/// list: the coarse `M10` first, then `M10x1.25` and `M10x1`.
+pub(crate) fn pitched_sizes(f: &Family) -> impl Iterator<Item = (usize, usize, String)> + '_ {
+    (0..f.sizes.len())
+        .flat_map(move |size| (0..=fine_pitches(f, size).len()).filter_map(move |pitch| pitched_size(f, size, pitch).map(|name| (size, pitch, name))))
+}
+
+/// The standards of a family's parts with a fine pitch, which the parts gallery's search finds it by.
+pub(crate) fn fine_standards(family: &str) -> &'static str {
+    match family {
+        "hex_bolt" => "ISO 8765, ISO 8676",
+        "hex_nut" => "ISO 8673",
+        "socket_head_cap_screw" => "ISO 12474",
+        _ => "",
+    }
 }
 
 /// The entries of the Pitch list for a size: its coarse pitch, then its fine ones. Empty for a size with one pitch.
