@@ -65,6 +65,7 @@ use crate::geom::axis2_placement::Axis2Placement;
 use crate::kernel::Kernel;
 use crate::math::{Point3, Vec3};
 use crate::offset::boss_over_edge::shell_hollowing_bosses;
+use crate::offset::broken_pocket::shell_growing_pockets;
 use crate::offset::offset_executive::consumed::{beyond_shoulder, plane, within_width, Plane};
 use crate::offset::offset_executive::p2::{
     inset_face_collapses, inset_face_folds, shell_brep_simple, ShellOptions,
@@ -111,6 +112,14 @@ pub fn refused_for_a_thin_feature(e: &SolidError) -> bool {
                 | OffsetFailure::Folds { .. }
                 | OffsetFailure::NotCertified { .. }
         ))
+    )
+}
+
+/// Whether `e` is the refusal of an offset whose loops cross in a way it does not resolve.
+fn loops_cross(e: &SolidError) -> bool {
+    matches!(
+        e.failure().map(|f| &f.reason),
+        Some(Reason::Offset(OffsetFailure::LoopsCross { .. }))
     )
 }
 
@@ -716,6 +725,7 @@ fn take_off(
     faces: &[FaceId],
     wall: f64,
     void: bool,
+    open: &[FaceId],
 ) -> Result<Option<(Brep, Brep, Option<ThickWall>)>> {
     let Some((base, mut feature, capped)) = separate(k, b, faces, wall)? else {
         return Ok(None);
@@ -731,7 +741,7 @@ fn take_off(
             let thick = if void {
                 None
             } else {
-                thicker_under_a_cap(k, b, faces, &capped, &caps(b, &capped, faces), wall)?
+                thicker_under_a_cap(k, b, faces, &capped, &caps(b, &capped, faces), open, wall)?
             };
             Some((base, feature, thick))
         }
@@ -911,7 +921,7 @@ fn taking_off(
                 _ => None,
             };
             let Some((base, feature, wall_there)) =
-                take_off(k, &current, &faces, wall, void.is_some())?
+                take_off(k, &current, &faces, wall, void.is_some(), open)?
             else {
                 continue;
             };
@@ -1493,6 +1503,14 @@ fn shell_but_for_parted_rows(
     if inward && !refused.is_unported_or_cancelled() {
         if let Some(made) = shell_hollowing_bosses(k, b, options, open, None)? {
             return Ok((made, Vec::new()));
+        }
+        // (solidcraft#22792) a round pocket that the wall breaks out through the outside. A
+        // refusal that names how the offset's loops cross stands, as a hole through a flat side
+        // that comes back out past the next one (solidcraft#37123)
+        if !loops_cross(&refused) {
+            if let Some(made) = shell_growing_pockets(k, b, options, open)? {
+                return Ok((made, Vec::new()));
+            }
         }
     }
     Err(refused)
