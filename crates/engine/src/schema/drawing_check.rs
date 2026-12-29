@@ -214,6 +214,9 @@ pub struct CheckResult {
     pub sheet: Option<String>,
     /// In sheet order, then by the record each names.
     pub findings: Vec<Finding>,
+    /// Typed dimension text beside the measured number and what restoring it would do.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dimension_overrides: Vec<super::drawing_dimension::DimensionOverride>,
     /// Each kind found, with how many, in the schema's order.
     pub counts: Vec<KindCount>,
     /// Each feature of the design, in timeline order. Not findings: a script reads the two apart.

@@ -91,6 +91,7 @@ pub struct State {
     add_sheet: Option<panels::AddSheet>,
     drawing_settings: Option<drawing_settings::Settings>,
     apply_template: Option<templates::ApplyTemplate>,
+    pub(crate) override_review: Option<crate::drawing_check_job::Review>,
     rename_sheet: Option<u64>,
     /// The view whose Edit View opens with its Name field ready to type in (#24734).
     rename_view: Option<u64>,
@@ -177,6 +178,7 @@ pub fn enter(app: &mut SolveApp, drawing: bool) -> Result<(), String> {
         app.drawing_workspace.add_sheet = None;
         app.drawing_workspace.drawing_settings = None;
         app.drawing_workspace.apply_template = None;
+        app.drawing_workspace.override_review = None;
         app.drawing_workspace.rename_sheet = None;
         app.drawing_workspace.rename_view = None;
         app.drawing_workspace.sheet_menu = None;
@@ -633,6 +635,9 @@ pub(crate) fn finish_tool(app: &mut SolveApp) -> bool {
 /// own: Esc clears the selection, as in a sketch, and the panel goes with it. With no panel open,
 /// Esc closes a window: Apply Drawing Template first, then Drawing Settings.
 pub(crate) fn escape_panel(app: &mut SolveApp) -> bool {
+    if app.drawing_workspace.override_review.take().is_some() {
+        return true;
+    }
     if placing_break(app) && app.drawing_workspace.breaks.as_mut().is_some_and(|draft| draft.first.take().is_some()) {
         return true;
     }
@@ -1684,6 +1689,7 @@ pub(crate) fn show_add_sheet(app: &mut SolveApp, ctx: &egui::Context) {
     table_window::show(app, ctx);
     drawing_settings::show(app, ctx);
     templates::show(app, ctx);
+    crate::drawing_check_job::show_overrides(app, ctx);
     if app
         .drawing_workspace
         .add_sheet
@@ -4243,6 +4249,51 @@ mod tests {
         for id in buttons {
             assert!(h.app.run(id, json!({})).is_err(), "{id}");
         }
+    }
+
+    /// Only the ribbon opens the comparison. Restore uses the checked rows, and an edit while the
+    /// window is open invalidates the old selection.
+    #[test]
+    fn check_drawing_restores_only_the_selected_overrides() {
+        use serde_json::json;
+        use solidcraft_engine::doc::ids;
+
+        let mut h = Harness::new();
+        drawing_with_a_view(&mut h).unwrap();
+        let view = ids::encode(h.app.session.drawing("test").unwrap().views[0].id);
+        let [top, bottom] = [3, 0].map(|z| {
+            let kind = json!({"length": {"edge": [20, 0, z]}});
+            let added = h.app.run("drawing.dimension.add", json!({"view": view, "kind": kind, "override_text": "W = 41"})).unwrap();
+            added["dimension"].as_str().unwrap().to_string()
+        });
+        h.app.ui.tab = "DRAWING REVIEW".into();
+        h.frames(3);
+        h.app.run("drawing.check", json!({})).unwrap();
+        assert!(h.app.drawing_workspace.override_review.is_none());
+        let steps = h.app.session.undo.len();
+        crate::test_support::click(&mut h, "button:drawing.check.planned");
+        h.frames(3);
+        let comparison = tr!(h.app, "ui.drawing_check.compare", typed = "W = 41", measured = "40.00");
+        assert!(h.widget(&comparison).is_some(), "the check shows both numbers");
+        let choose = |h: &mut Harness, id: &str| {
+            h.step(&json!({"click": {"handle": format!("drawing:restore:{id}")}})).unwrap();
+            h.frames(3);
+        };
+        choose(&mut h, &top);
+        h.step(&json!({"click": {"handle": "dialog:ok"}})).unwrap();
+        h.frames(3);
+        assert!(h.app.drawing_workspace.override_review.is_none());
+        assert_eq!(h.app.session.undo.len(), steps + 1);
+        let text = |h: &mut Harness, id: &str| h.app.run("drawing.dimension.inspect", json!({"dimension": id})).unwrap()["text"].clone();
+        assert_eq!(text(&mut h, &top), "W = 40.00");
+        assert_eq!(text(&mut h, &bottom), "W = 41");
+        crate::test_support::click(&mut h, "button:drawing.check.planned");
+        h.frames(3);
+        choose(&mut h, &bottom);
+        h.app.run("edit.undo", json!({})).unwrap();
+        h.frames(3);
+        assert!(h.app.drawing_workspace.override_review.is_none());
+        assert_eq!(text(&mut h, &top), "W = 41");
     }
 
     /// The Check Drawing button checks beside the window (#33686): the click answers nothing yet

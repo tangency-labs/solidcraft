@@ -525,6 +525,99 @@ fn an_edit_names_what_it_changed_and_the_same_again_changes_nothing() {
     reads(&run(&mut s, INSPECT, json!({"dimension": id})), 80.0, "80.0");
 }
 
+/// Compare typed text with the actual measurement, then restore only the selection in one edit.
+#[test]
+fn restore_selected_dimension_overrides() {
+    let (mut s, view) = front_view();
+    let drawing = s.drawing("test").unwrap().id;
+    let [width, height, bottom, live] =
+        [[40, 0, 30], [0, 0, 15], [40, 0, 0], [80, 0, 15]].map(|edge| add(&mut s, view, json!({"length": {"edge": edge}}))["dimension"].clone());
+    edit(&mut s, &width, json!({"override_text": "W = 77.5 REF", "decimals": 1, "tolerance": {"plus": 0.1, "minus": 0.1}}));
+    edit(&mut s, &height, json!({"override_text": "31"}));
+    edit(&mut s, &bottom, json!({"override_text": "79"}));
+    edit(&mut s, &live, json!({"override_text": "H = {value}"}));
+    let original = s.drawing("test").unwrap().to_json().unwrap();
+    let steps = s.undo.len();
+    let checked = run(&mut s, "drawing.check", json!({}));
+    let rows = checked["dimension_overrides"].as_array().unwrap();
+    assert_eq!(rows.len(), 3, "the live template still measures");
+    let row = rows.iter().find(|r| r["dimension"] == width).unwrap();
+    assert_eq!(row["typed_text"], "W = 77.5 REF");
+    assert_eq!(row["measured_text"], "80.0");
+    assert_eq!(row["replacement"], "W = {value} REF");
+    assert_eq!(s.drawing("test").unwrap().to_json().unwrap(), original);
+    for selected in [json!([]), json!([width, width]), json!([width, ids::encode(view)])] {
+        assert!(s.execute(RESTORE, &json!({"dimensions": selected})).is_err());
+        assert_eq!(s.drawing("test").unwrap().to_json().unwrap(), original);
+    }
+    let reply = s.execute(RESTORE, &json!({"dimensions": [width, height, live]})).unwrap();
+    let schema = output_schema_for::<RestoreResult>();
+    assert!(conforms(schema.as_value(), schema.as_value(), &reply), "{reply}");
+    assert_eq!(reply["restored"], json!([width, height]));
+    assert_eq!(reply["skipped"][0]["dimension"], live);
+    assert_eq!(s.undo.len(), steps + 1);
+    let read = run(&mut s, INSPECT, json!({"dimension": width}));
+    assert_eq!(read["status"], "ok");
+    assert_eq!(read["record"]["override_text"], "W = {value} REF");
+    assert_eq!(read["record"]["tolerance"], json!({"plus": 0.1, "minus": 0.1}));
+    assert_eq!(read["record"]["decimals"], 1);
+    assert!(run(&mut s, INSPECT, json!({"dimension": height}))["record"]["override_text"].is_null());
+    assert_eq!(run(&mut s, INSPECT, json!({"dimension": bottom}))["text"], "79");
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.drawing("test").unwrap().to_json().unwrap(), original);
+    run(&mut s, "edit.redo", json!({}));
+    run(&mut s, "drawing.close", json!({}));
+    let mut opened = reopened(&mut s, drawing, "restored.json");
+    let after = run(&mut opened, INSPECT, json!({"dimension": width}));
+    assert_eq!(after["text"], read["text"]);
+    assert_eq!(after["status"], "ok");
+    assert_eq!(after["record"]["override_text"], "W = {value} REF");
+}
+
+/// A missing edge and an edge split into two keep their reference and text. A last good value
+/// is not a new measurement, and skipping everything adds no undo step.
+#[test]
+fn restore_skips_lost_and_ambiguous_dimensions() {
+    for status in ["lost", "ambiguous"] {
+        let (mut s, view) = front_view();
+        let drawing = s.drawing("test").unwrap().id;
+        let id = add(&mut s, view, json!({"length": {"edge": [40, 0, 30]}}))["dimension"].clone();
+        edit(&mut s, &id, json!({"override_text": "76"}));
+        run(&mut s, "drawing.close", json!({}));
+        if status == "lost" {
+            lose_the_edge(&mut s);
+        } else {
+            run(&mut s, "solid.box", json!({"length": 10, "width": 5, "height": 5, "corner": [35, -1, 26], "operation": "cut", "targets": ["Box"]}));
+        }
+        run(&mut s, "drawing.open", json!({"drawing": ids::encode(drawing)}));
+        let before = run(&mut s, INSPECT, json!({"dimension": id}));
+        assert_eq!(before["status"], status);
+        let steps = s.undo.len();
+        let checked = run(&mut s, "drawing.check", json!({}));
+        let row = &checked["dimension_overrides"][0];
+        assert_eq!(row["dimension"], id);
+        assert!(row.get("measured_text").is_none() && row.get("replacement").is_none(), "{row}");
+        let reply = s.execute(RESTORE, &json!({"dimensions": [id]})).unwrap();
+        assert_eq!(reply["restored"], json!([]));
+        assert_eq!(reply["skipped"][0]["why"], row["why"]);
+        assert!(row["why"].as_str().is_some_and(|why| !why.is_empty()));
+        assert_eq!(run(&mut s, INSPECT, json!({"dimension": id}))["record"], before["record"]);
+        assert_eq!(s.undo.len(), steps);
+    }
+}
+
+#[test]
+fn restore_keeps_count_and_words_without_doubling_dimension_symbols() {
+    assert_eq!(restored_text("2× ⌀12,5 THRU", "⌀14.00").as_deref(), Some("2× {value} THRU"));
+    assert_eq!(restored_text("A = 25°", "30.0°").as_deref(), Some("A = {value}"));
+    assert_eq!(restored_text("SEE NOTE", "80"), None);
+    assert_eq!(restored_text("SEE NOTE 2", "80"), None);
+    assert_eq!(restored_text("See detail #3", "80"), None);
+    assert_eq!(restored_text("W = 77.5 REF", "80.0").as_deref(), Some("W = {value} REF"));
+    assert_eq!(restored_text("65 or 75", "80"), None);
+    assert_eq!(restored_text("1 3/8 in", "80"), None);
+}
+
 /// Each end of a dimension ends as its sheet's lines do until it is given a style of its own. An edit
 /// changes only the end it names, `null` hands that end back to the sheet's, and an unknown name is
 /// refused.

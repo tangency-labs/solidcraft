@@ -1,4 +1,4 @@
-//! `drawing.dimension.add`, `.edit`, `.repair`, `.attach`, `.inspect` and `.snaps` (W19d, #4896; B5,
+//! `drawing.dimension.add`, `.edit`, `.restore`, `.repair`, `.attach`, `.inspect` and `.snaps` (W19d, #4896; B5,
 //! #4892; #32542; #29986): a dimension on a saved view of the open drawing, its settings, a new name
 //! for a reference it lost, a reference moved onto something else, what it reads now, and where its
 //! text snaps while it is dragged; and `drawing.dimension_spacing.set`, how far the drawing places a
@@ -20,8 +20,9 @@ use solidcraft_doc::drawing::centre_line::ENDS;
 use solidcraft_doc::drawing::centre_mark::CentreMark;
 use solidcraft_doc::drawing::dimension::{
     AngleArm, AngleLine, Candidate, CentreEnd, CornerPick, DEFAULT_DECIMALS, Dimension, DimensionKind, DimensionRole, DimensionSpacing,
-    DimensionTolerance, EdgePick, Extreme, LinePick, ModelEdge, ModelFace, ModelPoint, Reference, Resolved, RoundFace, SecondUnit, SeenCylinder,
-    SetKind, Silhouette, Status, TextPlace, along_view, check_centre_angle, check_centres, check_chain_length, check_set_targets,
+    DimensionTolerance, EdgePick, Extreme, LinePick, MAX_DIMENSIONS, MAX_TEXT_BYTES, ModelEdge, ModelFace, ModelPoint, Reference, Resolved,
+    RoundFace, SecondUnit, SeenCylinder, SetKind, Silhouette, Status, TextPlace, VALUE_TOKEN, along_view, check_centre_angle, check_centres,
+    check_chain_length, check_set_targets, text_shows_value,
 };
 use solidcraft_doc::drawing::flat_ref::{FlatFeatures, FlatKind, FlatRef};
 use solidcraft_doc::drawing::length_format::LengthFormat;
@@ -48,9 +49,9 @@ use crate::drawing_view::Room;
 use crate::params::bad;
 use crate::schema::drawing_dimension::{
     AddParams, AngleLineParam, ArmParam, ArrowResult, AttachParams, AttachPickParam, BendParam, CandidateResult, CentreEndParam, CentrePickParam,
-    CornerParam, DimensionLayoutResult, DimensionResult, DimensionSet, EdgeParam, EditParams, EditResult, FaceParam, FlatPlaceParam, InspectParams,
-    KindParam, MemberResult, OverallAxis, PickParam, RepairParams, SetPointParam, SilhouetteParam, SlotParam, SnapResult, SnapsParams, SnapsResult,
-    SpacingParams, SpacingResult, ToleranceParam,
+    CornerParam, DimensionLayoutResult, DimensionOverride, DimensionResult, DimensionSet, EdgeParam, EditParams, EditResult, FaceParam,
+    FlatPlaceParam, InspectParams, KindParam, MemberResult, OverallAxis, PickParam, RepairParams, RestoreParams, RestoreResult, SetPointParam,
+    SilhouetteParam, SkippedDimension, SlotParam, SnapResult, SnapsParams, SnapsResult, SpacingParams, SpacingResult, ToleranceParam,
 };
 use crate::schema::sketch_dimension::RoleParam;
 use crate::schema::{TypedContract, output_schema_for};
@@ -60,6 +61,8 @@ const ADD: &str = "drawing.dimension.add";
 const ADD_CONTRACT: TypedContract<AddParams> = TypedContract::new();
 const EDIT: &str = "drawing.dimension.edit";
 const EDIT_CONTRACT: TypedContract<EditParams> = TypedContract::new();
+const RESTORE: &str = "drawing.dimension.restore";
+const RESTORE_CONTRACT: TypedContract<RestoreParams> = TypedContract::new();
 const INSPECT: &str = "drawing.dimension.inspect";
 const INSPECT_CONTRACT: TypedContract<InspectParams> = TypedContract::new();
 const REPAIR: &str = "drawing.dimension.repair";
@@ -135,6 +138,17 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<EditResult>)
         .params(
             "dimension: its id; set: {offset_mm?: signed, as add's, on the view's own axes (positive above or left, and a turned view turns those sides with it; an ordinate set uses the other side, or moves closer, where its own would lie over another view or off the paper), text?: centred or {at: [x, y]}, decimals?: 0..6, text_height?: the height its text is set at, in millimetres, 1 to 50, or null to set it at the drawing's again, length_format?: decimal or fractional_inch, or null to write its length as the drawing does again, fraction_denominator?: 2, 4, 8, 16, 32 or 64 (alone, the fraction of a fractional one), alternate_unit?: drawing (the drawing's again), none, or {unit, decimals, place}, override_text?: its text ({value} is its measured number as it reads alone, {{ and }} a brace each; without {value} it is shown instead of the number), or null to show the number again; first_end?, second_end?: as add's, each filled_arrow, closed_arrow, open_arrow, oblique, dot, open_circle or none, or null for its sheet's; tolerance?: {plus, minus}, {upper, lower}, {fit: \"H7\"}, or null to remove it; role?: normal, auxiliary (in parentheses) or exact (boxed), an auxiliary or exact one without a tolerance; direction?, reading?: a linear or length dimension's, reading? and other_side?: an angle's, diameter?: a radial dimension's, direction?: a chain's, a set's or a silhouettes one's, targets?: a set's {remove?: [numbers from 0, each once], add?: [corners or centre annotations, as add's]}, taken out first, then added after the rest, the set kept as one dimension; a drag (not a set's yet), instead of offset_mm and text: text_to_mm?: [x, y], where its text's centre goes, or line_through_mm?: [x, y], a point its line, arc or leader (a baseline set's nearest line, the end of an ordinate set's leaders) passes through, each in paper mm from the sheet's lower-left corner, as inspect's layout} → {dimension, changed: [fields]}. For cylinder, faces and silhouettes dimensions, a drag can refuse a line between the measured ends. If so, place it past an end. What it measures stays, a set's targets aside: to measure something else, add a new one; a set its view can't measure after the change, or a target on a part the view doesn't draw, is refused. One undo step, none when nothing changes; no model is evaluated.",
+        ),
+    CommandSpec::new(RESTORE, "Restore Measured Values", crate::checked!("drawing.dimension.restore", restore)).begins_edit()
+        .icon("dimension")
+        .in_drawing()
+        .doc_only()
+        .contract(&RESTORE_CONTRACT)
+        .output(output_schema_for::<RestoreResult>)
+        .params(
+            "dimensions: [dimension ids from drawing.check's dimension_overrides, each once] → {restored: [ids], skipped: [{dimension, why}]}. \
+             Recheck the selected dimensions and replace a single typed number with {value}, keeping its surrounding words, precision and tolerance. \
+             Skip a dimension with no unique number or no current measurement. No reference is repaired. One undo step if anything changed.",
         ),
     CommandSpec::new(REPAIR, "Repair Drawing Dimension", crate::checked!("drawing.dimension.repair", repair)).begins_edit()
         .icon("dimension")
@@ -1381,6 +1395,128 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
     let changed = s.edit_drawing(EDIT, |d| change(d, id, set, targets, placed, tolerance))?;
     let reply = EditResult { dimension: ids::encode(id), changed, param_warnings: Vec::new() };
     serde_json::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
+}
+
+/// Replace just one decimal number. A leading count such as "2×" stays, while a drawing's own
+/// diameter sign, radius prefix or degree sign comes back with the measured number.
+fn restored_text(typed: &str, measured: &str) -> Option<String> {
+    let digit = |c: char| c.is_ascii_digit();
+    let first = typed.trim_start();
+    let count = first.trim_start_matches(digit);
+    let body = if count.len() < first.len() { count.trim_start().strip_prefix('×').unwrap_or(typed) } else { typed };
+    let start = typed.len() - body.len() + body.find(digit)?;
+    let (mut before, numeric) = typed.split_at(start);
+    // A single number in a reference to a note, sheet or detail is not a dimension.
+    let label = before.trim_end_matches([' ', '#', '.']).split_whitespace().next_back().unwrap_or_default();
+    if ["note", "sheet", "detail", "item", "fig"].iter().any(|word| label.eq_ignore_ascii_case(word)) {
+        return None;
+    }
+    let mut after = numeric.trim_start_matches(digit);
+    if let Some(fraction) = after.strip_prefix(['.', ',']).filter(|tail| tail.starts_with(digit)) {
+        after = fraction.trim_start_matches(digit);
+    } else if let Some(prefix) = before.strip_suffix(['.', ',']) {
+        before = prefix;
+    }
+    if after.contains(digit) {
+        return None;
+    }
+    before = before.strip_suffix(['-', '−', '+']).unwrap_or(before);
+    for prefix in ["SR", "S⌀", "R", "⌀"] {
+        if measured.starts_with(prefix) {
+            before = before.strip_suffix(prefix).unwrap_or(before);
+            break;
+        }
+    }
+    if measured.ends_with('°') {
+        after = after.strip_prefix('°').unwrap_or(after);
+    }
+    let template = format!("{before}{VALUE_TOKEN}{after}");
+    (template.len() <= MAX_TEXT_BYTES && text_shows_value(&template)).then_some(template)
+}
+
+/// Read the selected dimensions together, each on the assembly state its view draws. Checking and
+/// applying use the same rule, and neither guesses a reference or substitutes a last good value.
+pub(super) fn compare_overrides(s: &Session, d: &Drawing, selected: &[&Dimension]) -> Result<Vec<DimensionOverride>> {
+    if selected.is_empty() {
+        return Ok(Vec::new());
+    }
+    let held = s.drawing_is_held();
+    let mut readings = if held {
+        Vec::new()
+    } else {
+        let wanted: Vec<_> = selected.iter().map(|dim| (dim.id, dim.view)).collect();
+        crate::drawing_view::ViewSessions::new(s)
+            .read_on(d, &wanted, solidcraft_doc::Document::resolve_dimensions)
+            .map_err(|e| bad(RESTORE, e.to_string()))?
+    }
+    .into_iter();
+    let mut rows = Vec::with_capacity(selected.len());
+    for dim in selected {
+        let typed = dim.override_text.as_deref().unwrap_or_default();
+        let read = readings.next();
+        let measured = read.as_ref().and_then(|r| r.number.as_deref());
+        let proposed = match read.as_ref().map(|r| &r.status) {
+            _ if held => Err("update the deferred drawing before comparing its dimensions"),
+            Some(Status::Overridden) => measured.and_then(|number| restored_text(typed, number)).ok_or("the text needs one clear number to replace"),
+            Some(Status::Ok) => Err("the dimension already follows its measured value"),
+            Some(Status::Ambiguous(_)) => Err("the reference is ambiguous"),
+            Some(Status::Suppressed) => Err("a feature it depends on is suppressed or rolled back"),
+            Some(Status::Lost(why, _) | Status::Failed(why) | Status::Unmeasurable(why)) => Err(why.as_str()),
+            None => Err("the dimension could not be read"),
+        };
+        let (replacement, why) = match proposed {
+            Ok(template) => (Some(template), None),
+            Err(why) => (None, Some(why.to_string())),
+        };
+        let sheet = d.view(dim.view).ok_or_else(|| bad(RESTORE, "the dimension has no view"))?.sheet;
+        rows.push(DimensionOverride {
+            dimension: ids::encode(dim.id),
+            sheet: ids::encode(sheet),
+            view: ids::encode(dim.view),
+            typed_text: typed.to_string(),
+            measured_text: measured.map(str::to_string),
+            replacement,
+            why,
+        });
+    }
+    Ok(rows)
+}
+
+fn restore(s: &mut Session, p: &Value) -> Result<Value> {
+    let request: RestoreParams = crate::schema::read(RESTORE, p)?;
+    if request.dimensions.is_empty() || request.dimensions.len() > MAX_DIMENSIONS {
+        return Err(bad(RESTORE, format!("give 1 to {MAX_DIMENSIONS} dimensions")));
+    }
+    let d = s.drawing(RESTORE)?;
+    let mut seen = std::collections::HashSet::new();
+    let mut selected = Vec::with_capacity(request.dimensions.len());
+    for id in request.dimensions {
+        if !seen.insert(id.0) {
+            return Err(bad(RESTORE, "give each dimension once"));
+        }
+        selected.push(d.dimension(id.0).ok_or_else(|| no_dimension(RESTORE, id.0))?);
+    }
+    let rows = compare_overrides(s, d, &selected)?;
+    let mut result = RestoreResult { restored: Vec::new(), skipped: Vec::new(), param_warnings: Vec::new() };
+    let mut edits = Vec::new();
+    for (dim, row) in selected.into_iter().zip(rows) {
+        if let Some(template) = row.replacement {
+            result.restored.push(row.dimension);
+            edits.push((dim.id, (template != VALUE_TOKEN).then_some(template)));
+        } else if let Some(why) = row.why {
+            result.skipped.push(SkippedDimension { dimension: row.dimension, why });
+        }
+    }
+    if !edits.is_empty() {
+        s.edit_drawing(RESTORE, |drawing| {
+            for (id, text) in edits {
+                let set = DimensionSet { override_text: Some(text), ..Default::default() };
+                change(drawing, id, &set, None, None, None)?;
+            }
+            Ok(())
+        })?;
+    }
+    serde_json::to_value(result).map_err(|e| EngineError::Other(e.to_string()))
 }
 
 /// Converts `param` from `units` (or degrees for an angle) into internal units and validates it for

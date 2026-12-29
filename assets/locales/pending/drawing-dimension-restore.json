@@ -1,0 +1,66 @@
+{
+  "en": {
+    "cmd.drawing_dimension_restore": "Restore Measured Values",
+    "ui.drawing_check.compare": "Typed “{typed}” · Measured {measured}",
+    "ui.drawing_check.dimension": "{sheet} · Dimension {id}",
+    "ui.drawing_check.overrides": "Overridden dimensions",
+    "ui.drawing_check.replace": "Restore as {template}",
+    "ui.drawing_check.restored": "Measured values restored ({count})"
+  },
+  "ar": {
+    "cmd.drawing_dimension_restore": "استعادة القيم المقاسة",
+    "ui.drawing_check.compare": "النص المكتوب «{typed}» · القيمة المقاسة {measured}",
+    "ui.drawing_check.dimension": "{sheet} · البعد {id}",
+    "ui.drawing_check.overrides": "الأبعاد ذات القيم المستبدلة",
+    "ui.drawing_check.replace": "استعادة كـ {template}",
+    "ui.drawing_check.restored": "القيم المقاسة المستعادة ({count})"
+  },
+  "de": {
+    "cmd.drawing_dimension_restore": "Gemessene Werte wiederherstellen",
+    "ui.drawing_check.compare": "Eingabe „{typed}“ · Messwert {measured}",
+    "ui.drawing_check.dimension": "{sheet} · Maß {id}",
+    "ui.drawing_check.overrides": "Überschriebene Maße",
+    "ui.drawing_check.replace": "Als {template} wiederherstellen",
+    "ui.drawing_check.restored": "Wiederhergestellte Messwerte ({count})"
+  },
+  "he": {
+    "cmd.drawing_dimension_restore": "שחזור ערכים שנמדדו",
+    "ui.drawing_check.compare": "הטקסט שהוקלד ״{typed}״ · הערך שנמדד {measured}",
+    "ui.drawing_check.dimension": "{sheet} · מידה {id}",
+    "ui.drawing_check.overrides": "מידות שערכיהן נדרסו",
+    "ui.drawing_check.replace": "שחזור בתור {template}",
+    "ui.drawing_check.restored": "ערכים שנמדדו ושוחזרו ({count})"
+  },
+  "ja": {
+    "cmd.drawing_dimension_restore": "実測値に戻す",
+    "ui.drawing_check.compare": "手入力「{typed}」 · 実測値 {measured}",
+    "ui.drawing_check.dimension": "{sheet} · 寸法 {id}",
+    "ui.drawing_check.overrides": "上書きした寸法",
+    "ui.drawing_check.replace": "復元後の書式　{template}",
+    "ui.drawing_check.restored": "{count} 件の寸法を実測値に戻しました"
+  },
+  "ko": {
+    "cmd.drawing_dimension_restore": "측정값 복원",
+    "ui.drawing_check.compare": "입력한 값 ‘{typed}’ · 측정값 {measured}",
+    "ui.drawing_check.dimension": "{sheet} · 치수 {id}",
+    "ui.drawing_check.overrides": "덮어쓴 치수",
+    "ui.drawing_check.replace": "복원할 형식 {template}",
+    "ui.drawing_check.restored": "복원된 측정값 {count}개"
+  },
+  "vi": {
+    "cmd.drawing_dimension_restore": "Khôi phục giá trị đo",
+    "ui.drawing_check.compare": "Đã nhập “{typed}” · Giá trị đo {measured}",
+    "ui.drawing_check.dimension": "{sheet} · Kích thước {id}",
+    "ui.drawing_check.overrides": "Kích thước bị ghi đè",
+    "ui.drawing_check.replace": "Khôi phục thành {template}",
+    "ui.drawing_check.restored": "Đã khôi phục {count} giá trị đo"
+  },
+  "zh": {
+    "cmd.drawing_dimension_restore": "恢复测量值",
+    "ui.drawing_check.compare": "输入值“{typed}” · 测量值 {measured}",
+    "ui.drawing_check.dimension": "{sheet} · 尺寸 {id}",
+    "ui.drawing_check.overrides": "已替代的尺寸",
+    "ui.drawing_check.replace": "恢复为 {template}",
+    "ui.drawing_check.restored": "已恢复 {count} 个测量值"
+  }
+}

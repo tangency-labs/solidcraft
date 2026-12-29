@@ -960,6 +960,49 @@ pub struct EditParams {
     pub set: DimensionSet,
 }
 
+/// The dimensions selected from `drawing.check`, by id. There is no implicit "all".
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(deny_unknown_fields)]
+pub struct RestoreParams {
+    #[schemars(length(min = 1, max = 10000))]
+    pub dimensions: Vec<DimensionIdParam>,
+}
+
+/// A dimension whose typed text hides its measured number. The proposed template keeps the
+/// surrounding words. A dimension without a safe replacement stays as it is.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct DimensionOverride {
+    pub dimension: String,
+    pub sheet: String,
+    pub view: String,
+    pub typed_text: String,
+    /// What `drawing.dimension.inspect` reads now, never a last good value.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub measured_text: Option<String>,
+    /// The proposed text with a live `{value}`. The token on its own clears the override.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub replacement: Option<String>,
+    /// Why the command would skip this dimension.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub why: Option<String>,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct SkippedDimension {
+    pub dimension: String,
+    pub why: String,
+}
+
+/// What `drawing.dimension.restore` changed, and what it could not restore.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct RestoreResult {
+    pub restored: Vec<String>,
+    pub skipped: Vec<SkippedDimension>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
 /// What `drawing.dimension.edit` changes, each only when given. What a dimension measures isn't
 /// one of them, a set's targets aside: to measure something else, add a new one.
 #[derive(Debug, Default, Deserialize, JsonSchema)]
