@@ -103,6 +103,9 @@ pub fn from_neutral(given: &NeutralBody) -> Result<HandedOver<Body>> {
     let held: HashSet<u64> = edges.iter().map(|(from, _)| *from).collect();
     for (index, edge) in given.model.edges.iter().enumerate() {
         let Some(id) = of_edges.get(&index) else { continue };
+        if !used.edges.contains(&index) && !used.wire_edges.contains(edge.id.as_str()) {
+            return Err(refused(format!("edge {} is in no body", edge.id)));
+        }
         let lost = if held.contains(id) {
             r.edge_form(edge)?
         } else if r.collapses(edge)? {
@@ -340,6 +343,8 @@ pub(super) struct Used<'m> {
     faces: HashSet<&'m str>,
     loops: HashSet<&'m str>,
     coedges: HashSet<&'m str>,
+    /// The edges of the faces read, by model index.
+    edges: HashSet<usize>,
     pub(super) wire_edges: HashSet<&'m str>,
     pub(super) free_vertices: HashSet<&'m str>,
 }
@@ -528,6 +533,7 @@ impl<'m> Reader<'m> {
             b.root(v);
         }
         let (one_with, vertices, edges) = (b.one_with, b.vertices, b.edges);
+        used.edges.extend(edges.keys());
         let read = if made.is_empty() { nothing(tolerance) } else { Read::of(b.asm.finish(0, String::new(), made, kind).map_err(refused)?) };
         if !loose {
             return Ok(read);
@@ -1221,12 +1227,12 @@ pub(super) fn loops_of(face: &model::Face) -> (Vec<&String>, Option<usize>) {
 }
 
 /// A model pcurve over the record edge's `interval`, its parameter through `param`; `None` where
-/// it does not run over just that interval, is a conic's, or has its points multiplied by their
-/// weights (the assembly then makes its own from the edge and the surface).
+/// it does not run over just that interval, or is a conic's (the assembly then makes its own from
+/// the edge and the surface).
 fn pcurve(p: &model::Pcurve, param: Param, interval: [f64; 2]) -> Result<Option<Curve2>> {
     let finite = |points: &[[f64; 2]]| points.iter().flatten().all(|x| x.is_finite());
     match p {
-        model::Pcurve::Circle { .. } | model::Pcurve::Ellipse { .. } | model::Pcurve::NurbsWeighted(_) => Ok(None),
+        model::Pcurve::Circle { .. } | model::Pcurve::Ellipse { .. } => Ok(None),
         model::Pcurve::Line { origin, direction } => {
             let [a, b] = interval;
             let at = |t: f64| {
@@ -1280,6 +1286,21 @@ fn pcurve(p: &model::Pcurve, param: Param, interval: [f64; 2]) -> Result<Option<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_rational_pcurve_is_read_with_its_points_stated_either_way() {
+        let knots = vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+        let (points, weights) = (vec![[1.0, 0.0], [3.0, 5.0], [0.0, 1.0]], vec![1.0, 0.5, 2.0]);
+        let times = vec![[1.0, 0.0], [1.5, 2.5], [0.0, 2.0]];
+        let of = |points| model::NurbsPcurve { degree: 2, knots: knots.clone(), points, weights: Some(weights.clone()) };
+        for made in [model::Pcurve::Nurbs(of(points)), model::Pcurve::NurbsWeighted(of(times.clone()))] {
+            let read = pcurve(&made, Param { scale: 1.0, shift: 0.0 }, [0.0, 1.0]).unwrap();
+            let Some(Curve2::RationalSpline { knots: on, homogeneous }) = read else { panic!("{made:?} read as {read:?}") };
+            assert_eq!(on, knots);
+            let want: Vec<[f64; 3]> = times.iter().zip(&weights).map(|(p, w)| [p[0], p[1], *w]).collect();
+            assert_eq!(homogeneous, want, "{made:?}");
+        }
+    }
 
     #[test]
     fn a_pcurve_with_a_knot_beside_its_end_is_not_taken() {

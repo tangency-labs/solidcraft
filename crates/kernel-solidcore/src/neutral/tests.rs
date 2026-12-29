@@ -2169,6 +2169,58 @@ fn an_extrusion_is_read_and_its_spline_named() {
     }
 }
 
+#[test]
+fn a_loop_or_a_face_listed_many_times_is_walked_once() {
+    let given = to_neutral(&block()).unwrap();
+    let uses = given.model.coedges.len();
+    let walked = |bad: &NeutralBody| {
+        super::cover::looks::taken();
+        let e = from_neutral(bad).map(|_| ()).unwrap_err().to_string();
+        assert!(e.contains("is listed twice"), "{e}");
+        super::cover::looks::taken()
+    };
+    let mut loops = given.clone();
+    let of = loops.model.faces[0].id.clone();
+    let l = loops.model.loops.iter().find(|l| l.face == of).unwrap().id.clone();
+    loops.model.faces[0].loops = model::FaceLoops::Unspecified(vec![l; 1000]);
+    let mut faces = given.clone();
+    faces.model.shells[0].faces.extend(vec![of; 1000]);
+    for bad in [loops, faces] {
+        let n = walked(&bad);
+        assert!(n > 0 && n <= uses, "{n} uses of an edge walked, and the block has {uses}");
+    }
+}
+
+#[test]
+fn an_original_edge_of_no_length_is_named_as_not_kept() {
+    // A block with an edge from a corner to itself put in where two edges of a face meet: with no curve,
+    // and on a curve that is that corner.
+    for on_a_point in [false, true] {
+        let mut given = to_neutral(&block()).unwrap();
+        let m = &mut given.model;
+        let l = m.loops[0].id.clone();
+        let model::Boundary::Ring(ring) = &mut m.loops[0].boundary else { panic!("a ring") };
+        let first = m.coedges.iter().find(|c| c.id == ring[0]).unwrap();
+        let edge = m.edges.iter().find(|e| e.id == first.edge).unwrap();
+        // Where the ring's first edge starts, as the ring runs it.
+        let corner = if first.sense == model::Sense::Forward { edge.start.clone() } else { edge.end.clone() };
+        ring.insert(0, "short use".into());
+        let at = m.vertices.iter().find(|x| x.id == corner).unwrap().point;
+        let carrier = if on_a_point { model::EdgeCarrier::Curve("a point".into()) } else { model::EdgeCarrier::Free };
+        if on_a_point {
+            m.curves.push(model::Curve { id: "a point".into(), carrier: model::CurveCarrier::Degenerate { point: at } });
+        }
+        m.edges.push(model::Edge { id: "short".into(), carrier, start: corner.clone(), end: corner, tolerance: None });
+        m.coedges.push(model::Coedge { id: "short use".into(), owner_loop: l, edge: "short".into(), sense: model::Sense::Forward, pcurve: None });
+        given.edges.push((99, "short".into()));
+        let back = from_neutral(&given).unwrap();
+        assert_eq!((back.edges.len(), back.body.edge_count()), (12, 12), "the block's own");
+        assert!(back.edges.iter().all(|(from, _)| *from != 99));
+        let [NotKept { item: Item::Edge(99), kind: DefinitionKind::Point, .. }] = back.not_kept.as_slice() else { panic!("{:?}", back.not_kept) };
+        close("a block", measure_mass(&back.body).unwrap().volume, 400.0, 1.0);
+    }
+}
+
 /// How far the upper wall of [`ledged`] stands out over the lower one at its middle, mm.
 const LEDGE: f64 = 1e-3;
 
@@ -2222,55 +2274,66 @@ fn a_face_left_out_within_the_tolerance_is_named_as_not_kept() {
 }
 
 #[test]
-fn a_loop_or_a_face_listed_many_times_is_walked_once() {
-    let given = to_neutral(&block()).unwrap();
-    let uses = given.model.coedges.len();
-    let walked = |bad: &NeutralBody| {
-        super::cover::looks::taken();
-        let e = from_neutral(bad).map(|_| ()).unwrap_err().to_string();
-        assert!(e.contains("is listed twice"), "{e}");
-        super::cover::looks::taken()
+fn a_wire_from_a_corner_two_sheets_have_at_one_place_ends_on_its_own_sheet() {
+    // Two squares of 10 that touch in a corner alone, each with a corner of its own there, and a
+    // wire up from the second's, then from the first's.
+    let sheets = [0.0, 10.0].map(|by| {
+        let turn = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [by, by, 0.0, 1.0]];
+        let brep = crate::transform_matrix(&flat_sheet(), turn).unwrap().record().clone();
+        let (faces, edges) = (vec![None; brep.faces.len()], vec![None; brep.edges.len()]);
+        super::read::Read { brep, faces, edges }
+    });
+    let both = super::read::side_by_side(sheets.into()).unwrap().brep;
+    let mut corners: Vec<u32> = Vec::new();
+    for (i, a) in both.vertices.iter().enumerate() {
+        if both.vertices.iter().enumerate().any(|(j, b)| i != j && a.point == b.point) {
+            corners.push(i as u32);
+        }
+    }
+    assert_eq!(corners.len(), 2, "a corner of each at one place");
+    let on = |b: &solidcore_record::brep::Brep, f: u32, at: u32| {
+        b.faces[f as usize].loops.iter().any(|l| match l {
+            solidcore_record::brep::Loop::Edges { edges } => edges.iter().any(|u| b.edges[u.edge as usize].vertices.contains(&at)),
+            solidcore_record::brep::Loop::Vertex { vertex } => *vertex == at,
+        })
     };
-    let mut loops = given.clone();
-    let of = loops.model.faces[0].id.clone();
-    let l = loops.model.loops.iter().find(|l| l.face == of).unwrap().id.clone();
-    loops.model.faces[0].loops = model::FaceLoops::Unspecified(vec![l; 1000]);
-    let mut faces = given.clone();
-    faces.model.shells[0].faces.extend(vec![of; 1000]);
-    for bad in [loops, faces] {
-        let n = walked(&bad);
-        assert!(n > 0 && n <= uses, "{n} uses of an edge walked, and the block has {uses}");
+    for corner in corners {
+        let mut b = both.clone();
+        let (t, foot) = (b.tolerance, b.vertices[corner as usize].point);
+        let top = [foot[0], foot[1], foot[2] + 3.0];
+        let (n, e) = (b.vertices.len() as u32, b.edges.len() as u32);
+        b.vertices.push(Vertex { point: top, tolerance: t });
+        let curve = Curve::Line { start: foot, end: top };
+        b.edges.push(Edge { curve, nurbs: None, interval: [0.0, 1.0], vertices: [corner, n], tolerance: t, uses: Vec::new() });
+        let own = (0..b.faces.len() as u32).find(|&f| on(&b, f, corner)).expect("the corner's sheet");
+        for shell in &mut b.shells {
+            if let Shell::Faces { faces, wires, .. } = shell
+                && faces.iter().any(|f| f.face == own)
+            {
+                wires.push(e);
+            }
+        }
+        let part = b.canonical().unwrap();
+        let own = part.faces.iter().position(|&f| f == own).expect("the sheet") as u64;
+        let (_, back) = crossed("two sheets and a wire", &Body::from_record(part.brep).unwrap());
+        assert_eq!((back.faces.len(), back.edges.len()), (2, 9));
+        let is = back.body.record();
+        let own = back.faces.iter().find(|(from, _)| *from == own).expect("the sheet read").1 as u32;
+        let wire = is.edges.iter().find(|e| e.uses.is_empty()).expect("the wire read");
+        let foot = wire.vertices.into_iter().find(|&x| (is.vertices[x as usize].point[2] - foot[2]).abs() <= LINEAR).expect("its foot");
+        let ends_on: Vec<u32> = (0..is.faces.len() as u32).filter(|&f| on(is, f, foot)).collect();
+        assert_eq!(ends_on, [own], "on the sheet whose corner it was, and not the other");
     }
 }
 
 #[test]
-fn an_original_edge_of_no_length_is_named_as_not_kept() {
-    // A block with an edge from a corner to itself put in where two edges of a face meet: with no curve,
-    // and on a curve that is that corner.
-    for on_a_point in [false, true] {
-        let mut given = to_neutral(&block()).unwrap();
-        let m = &mut given.model;
-        let l = m.loops[0].id.clone();
-        let model::Boundary::Ring(ring) = &mut m.loops[0].boundary else { panic!("a ring") };
-        let first = m.coedges.iter().find(|c| c.id == ring[0]).unwrap();
-        let edge = m.edges.iter().find(|e| e.id == first.edge).unwrap();
-        // Where the ring's first edge starts, as the ring runs it.
-        let corner = if first.sense == model::Sense::Forward { edge.start.clone() } else { edge.end.clone() };
-        ring.insert(0, "short use".into());
-        let at = m.vertices.iter().find(|x| x.id == corner).unwrap().point;
-        let carrier = if on_a_point { model::EdgeCarrier::Curve("a point".into()) } else { model::EdgeCarrier::Free };
-        if on_a_point {
-            m.curves.push(model::Curve { id: "a point".into(), carrier: model::CurveCarrier::Degenerate { point: at } });
-        }
-        m.edges.push(model::Edge { id: "short".into(), carrier, start: corner.clone(), end: corner, tolerance: None });
-        m.coedges.push(model::Coedge { id: "short use".into(), owner_loop: l, edge: "short".into(), sense: model::Sense::Forward, pcurve: None });
-        given.edges.push((99, "short".into()));
-        let back = from_neutral(&given).unwrap();
-        assert_eq!((back.edges.len(), back.body.edge_count()), (12, 12), "the block's own");
-        assert!(back.edges.iter().all(|(from, _)| *from != 99));
-        let [NotKept { item: Item::Edge(99), kind: DefinitionKind::Point, .. }] = back.not_kept.as_slice() else { panic!("{:?}", back.not_kept) };
-        close("a block", measure_mass(&back.body).unwrap().volume, 400.0, 1.0);
-    }
+fn a_definition_is_written_again_as_it_was() {
+    // Its net's bound is kept from the first time, and the proof's pieces are needed again.
+    let round = crate::fillet(&block(), &[v(10.0, 5.0, 4.0)], 1.0).unwrap();
+    let first = to_neutral(&round).unwrap();
+    assert!(first.model.surfaces.iter().any(|s| matches!(s.carrier, model::SurfaceCarrier::Defined(_))), "a round by its definition");
+    assert_eq!(to_neutral(&round).unwrap(), first);
+    assert!(from_neutral(&first).unwrap().not_kept.iter().all(|n| n.kind != DefinitionKind::Blend));
 }
 
 #[test]
@@ -2305,6 +2368,13 @@ fn what_cannot_be_read_is_refused_by_name() {
         },
         "placements",
     );
+    let mut unused = given.clone();
+    let mut edge = unused.model.edges[0].clone();
+    edge.id = "loose".into();
+    unused.model.edges.push(edge);
+    unused.edges.push((99, "loose".into()));
+    let e = from_neutral(&unused).map(|_| ()).expect_err("an edge nothing uses").to_string();
+    assert!(e.contains("edge loose is in no body"), "{e}");
     let mut twice = given.clone();
     twice.faces[1].1 = twice.faces[0].1.clone();
     assert!(from_neutral(&twice).is_err(), "two originals of one face");

@@ -277,7 +277,7 @@ fn proof_of(level: &CertifiedLevel) -> Option<ProofSpan> {
     // both are about the feet solved at its ends
     let over = |p: &CertifiedPiece| {
         let long = p.roots.iter().find(|r| r.at.s.lo < r.at.s.hi);
-        long.or(p.roots.get(1)).map(|r| r.at)
+        long.or_else(|| p.roots.get(1)).map(|r| r.at)
     };
     let (first, last) = (level.pieces.first()?, level.pieces.last()?);
     let pieces = level.pieces.iter().map(|p| {
