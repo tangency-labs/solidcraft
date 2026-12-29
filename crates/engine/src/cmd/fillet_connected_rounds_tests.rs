@@ -320,6 +320,29 @@ fn uprights_between_unequal_rims_one_fillet_after_another() {
     }
 }
 
+/// The same with uprights smaller than a rim (#43664): 2.5 mm meets the small rim in a ball, 1.5 mm
+/// neither. Where the rim is the larger, the corner loses the upright's own section times two
+/// thirds of the rim's height, whatever is rounded at the other end.
+#[test]
+fn uprights_smaller_than_a_rim_one_fillet_after_another() {
+    use std::f64::consts::PI;
+    let (k, t) = (1.0 - PI / 4.0, 5.0 / 3.0 - PI / 2.0);
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner":[0,0,0],"length":30,"width":20,"height":12,"body_name":"P"}));
+    for (z, radius) in [(12.0, 5.0), (0.0, 2.5)] {
+        let edges = [[15.0, 0.0, z], [30.0, 10.0, z], [15.0, 20.0, z], [0.0, 10.0, z]];
+        run(&mut s, "solid.fillet", json!({"body":"P","edges":edges,"radius":radius,"tangent_chain":false}));
+    }
+    let mut want = 7200.0 - 100.0 * k * (25.0 + 6.25) + 4.0 * t * (125.0 + 15.625);
+    for ([x, y], r) in [([30, 20], 2.5), ([0, 0], 1.5), ([0, 20], 5.0)] {
+        run(&mut s, "solid.fillet", json!({"body":"P","edges":[[x,y,4.75]],"radius":r,"tangent_chain":true}));
+        let corner = |rim: f64| if r < rim { r * r * rim * 2.0 / 3.0 } else { r * r * rim - 2.0 * k * r * rim * rim + t * rim * rim * rim };
+        want -= k * (corner(5.0) + corner(2.5) + r * r * 4.5);
+        let got = valid_volume(&mut s, "P");
+        assert!((got - want).abs() < 1e-6, "{x} {y}: {got} against {want}");
+    }
+}
+
 /// The equal-area G2 section has a 2 mm footprint but a minimum curvature radius
 /// about 1.2072 mm. The top loop's rolling ball cannot fit at r2; its refusal
 /// must retain that bound without offering it as a size that builds.

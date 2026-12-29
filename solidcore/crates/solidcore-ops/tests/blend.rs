@@ -36811,8 +36811,15 @@ fn uprights_between_rims(what: &str, bottom: f64, corners: &[(f64, f64, f64)], c
     for r in [top, bottom] {
         let (first, second) = (k * r * r, (5.0 / 3.0 - PI / 2.0) * det::powi(r, 3));
         want -= 2.0 * (l + w) * first - 4.0 * second;
-        for &(_, _, big) in corners {
-            want -= k * (big * big * r - 2.0 * big * first + second);
+        for &(_, _, up) in corners {
+            // a torus or a ball; under the rim's radius the `tight_corner` patch: at each depth
+            // the upright's arc shrunk about the rails' crossing by `sqrt(1 - t^2)`, `t` from 0
+            // at the patch's foot to 1 on the cap
+            want -= if up < r {
+                k * up * up * r * 2.0 / 3.0
+            } else {
+                k * (up * up * r - 2.0 * up * first + second)
+            };
         }
     }
     for &(_, _, big) in corners {
@@ -36869,8 +36876,8 @@ fn uprights_between_rims(what: &str, bottom: f64, corners: &[(f64, f64, f64)], c
 }
 
 /// #43664: with more than one upright, or with a hole or a pocket in the faces the rims go
-/// round, each corner lost up to 12 % too much. A corner is told by its own upright and its own
-/// outline, so neither matters.
+/// round, each corner lost up to 12 % too much, and so did one upright as large as the smaller
+/// rim. A corner is told by its own upright and its own outline, so none of it matters.
 #[test]
 fn several_uprights_between_unequal_rims_and_openings_in_their_faces() {
     all_fixes();
@@ -36891,28 +36898,13 @@ fn several_uprights_between_unequal_rims_and_openings_in_their_faces() {
     uprights_between_rims("one the rim's size, one past it", 2.5, &beside, None);
     uprights_between_rims("equal rims", 5.0, &four, Some(&hole));
     uprights_between_rims("the bottom rim sharp", 0.0, &four[..2], None);
-}
-
-/// One upright smaller than a rim beside one that closes its corners with a ball and a torus: the
-/// rule above takes every upright or none, so both go the way they went before it, to the same
-/// volume. That volume can still be wrong (#43664, open for uprights smaller than a rim), so this
-/// asks only that the body stays valid.
-#[test]
-fn an_upright_smaller_than_a_rim_beside_one_as_large_builds() {
-    all_fixes();
-    let body = make_box([0.0; 3], [30.0, 20.0, 12.0]).unwrap();
-    let mut picks = vec![([0.0, 0.0, 6.0], 5.0), ([30.0, 0.0, 6.0], 3.5)];
-    for (z, r) in [(0.0, 2.5), (12.0, 5.0)] {
-        for [x, y] in [[15.0, 0.0], [30.0, 10.0], [15.0, 20.0], [0.0, 10.0]] {
-            picks.push(([x, y, z], r));
-        }
-    }
-    let edges: Vec<_> = picks.iter().map(|p| edge_at(&body, p.0)).collect();
-    let sizes: Vec<_> = picks.iter().map(|p| p.1).collect();
-    let result = blend(&body, Blend::Round, &edges, &sizes, &[], Corners::Filled).unwrap();
-    assert_eq!(result.dropped, vec![false; picks.len()]);
-    body.check_solid().unwrap();
-    assert!(body.check(CheckLevel::All).unwrap().is_valid());
+    let small = [up(a, 2.5), up(b, 2.5), up(c, 2.5), up(d, 2.5)];
+    uprights_between_rims("one, the small rim's size", 2.5, &small[..1], None);
+    uprights_between_rims("four, the small rim's size", 2.5, &small, Some(&hole));
+    let between = [up(a, 5.0), up(b, 3.5)];
+    uprights_between_rims("one between the rims", 2.5, &between, None);
+    let each = [up(a, 1.5), up(b, 2.5), up(c, 5.0), up(d, 7.0)];
+    uprights_between_rims("each of its own size", 2.5, &each, Some(&pocket));
 }
 
 /// The volume a chamfer of distance `d` takes off the edge where a sphere of radius `r`

@@ -78,8 +78,9 @@ struct SaddleCorner {
     /// Equal-radius convex corner whose rolling ball reaches or dips past the far cliff
     /// end of `odd_pick`, so pass 2 intentionally consumes pass 1's cylinder whole.
     overflows_odd: bool,
-    /// The larger upright of an all-convex corner, square to the pair's plane.
-    convex_torus: bool,
+    /// An all-convex corner whose upright is square to the pair's plane and has another radius:
+    /// a torus where the upright's is the larger, a `tight_corner` patch where it is the smaller.
+    convex_unequal: bool,
 }
 
 /// One corner of [`leaning_rim_plan`]: the edges of `pair_picks` share `shared_face` at one
@@ -622,12 +623,12 @@ impl PickedCorner {
             setback_odd,
             shared_face,
             overflows_odd,
-            convex_torus: square && self.concave == [false; 3] && r_odd > r_a && !eq_r(r_odd, r_a),
+            convex_unequal: square && self.concave == [false; 3] && !eq_r(r_odd, r_a),
         }))
     }
 }
 
-/// The other ends of the uprights of `tori`, where their radius is the rim's: on that cap the
+/// The other ends of the uprights of `unequal`, where their radius is the rim's: on that cap the
 /// cylinder's offset by its own radius collapses to its axis, and both neighbouring rounds close
 /// the arc at the same ball. Take these pairs of ends only for uprights and whole constant-radius
 /// rims, every picked edge one of them, with every wall square to its cap, including the walls
@@ -638,12 +639,12 @@ fn opposite_balls(
     b: &Brep,
     picked: &[EdgeId],
     sizes: &[f64],
-    tori: &[SaddleCorner],
+    unequal: &[SaddleCorner],
     balls: &[(VertexId, PickedCorner)],
 ) -> Result<Option<Vec<SaddleCorner>>> {
     let mut remaining: std::collections::BTreeMap<_, _> =
         picked.iter().copied().zip(sizes.iter().copied()).collect();
-    let all_convex = tori.iter().all(|t| t.convex_torus);
+    let all_convex = unequal.iter().all(|t| t.convex_unequal);
     if balls.is_empty() || !all_convex || remaining.len() != picked.len() {
         return Ok(None);
     }
@@ -651,11 +652,11 @@ fn opposite_balls(
     for (v, ball) in balls {
         k.check_cancelled(OP)?;
         let [radius, ..] = ball.radii;
-        // the one upright of this corner that has a torus at its other end
+        // the one upright of this corner whose other end meets a rim of another radius
         let mut slots = (0..3).filter(|&slot| {
-            ball.picks
-                .get(slot)
-                .is_some_and(|&(pick, _)| tori.iter().any(|t| t.odd_pick == pick && t.vertex != *v))
+            ball.picks.get(slot).is_some_and(|&(pick, _)| {
+                unequal.iter().any(|t| t.odd_pick == pick && t.vertex != *v)
+            })
         });
         let (Some(slot), None) = (slots.next(), slots.next()) else {
             return Ok(None);
@@ -668,15 +669,11 @@ fn opposite_balls(
         };
         ends.push(end);
     }
-    let corners = || tori.iter().chain(&ends);
+    let corners = || unequal.iter().chain(&ends);
     for corner in corners() {
-        if let (Some(&upright), Some(&radius)) =
-            (picked.get(corner.odd_pick), sizes.get(corner.odd_pick))
-        {
-            // both ends of an upright name it
-            if remaining.remove(&upright).is_some_and(|r| r != radius) {
-                return Ok(None);
-            }
+        // both ends of an upright name it
+        if let Some(upright) = picked.get(corner.odd_pick) {
+            remaining.remove(upright);
         }
     }
     let mut rims = Vec::new();
