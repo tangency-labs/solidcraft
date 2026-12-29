@@ -2207,6 +2207,27 @@ fn a_piece_an_edit_splits_off_later_keeps_the_bodys_material_and_appearance() {
     check(&s, "reopened");
 }
 
+/// #42976: the same when the change is made in the open sketch of the cut, where the later features are rolled
+/// back until the sketch is finished.
+#[test]
+fn a_piece_split_off_by_an_edit_in_the_open_sketch_keeps_the_bodys_material() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"center": [0, 0, 0], "length": 40, "width": 20, "height": 10, "body_name": "blk"}));
+    run(&mut s, "material.assign", json!({"bodies": ["blk"], "material": "Steel"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Hole"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [100, 0], "radius": 12, "id": "c"}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Hole", "distance": 20, "direction": "symmetric", "operation": "new", "body_name": "gap"}));
+    run(&mut s, "solid.combine", json!({"target": "blk", "tools": ["gap"], "operation": "cut"}));
+    assert_eq!(s.model.state().bodies.len(), 1);
+    // Wider than the block, the hole cuts it in two.
+    run(&mut s, "sketch.edit", json!({"sketch": "Hole"}));
+    run(&mut s, "sketch.move_point", json!({"sketch": "Hole", "point": "c.center", "to": [0, 0]}));
+    run(&mut s, "sketch.finish", json!({}));
+    assert!(s.model.state().body("blk (1)").is_some());
+    assert_eq!(s.doc.materials.get("blk (1)").map(String::as_str), Some("Steel"));
+}
+
 /// In an active configuration whose row gives a piece the default material and no appearance, an
 /// edit that brings the piece back copies neither from the body over them.
 #[test]
@@ -3315,6 +3336,7 @@ mod bore_rim_box_side;
 mod boss_on_cut_corner_saved;
 mod boundary_crown_saved;
 mod boundary_crown_thicken;
+mod boundary_network_on_a_face_saved;
 mod chamfer_beside_a_seam_saved;
 mod chamfer_beside_round_faces;
 mod chamfer_foot_v_top_saved;
@@ -3439,6 +3461,7 @@ mod offset_flanged_plate;
 mod offset_flat_past_round_saved;
 mod offset_over_a_piece_saved;
 mod offset_over_features;
+mod offset_part_turn_saved;
 mod offset_part_turn_twice;
 mod offset_side_beside_foot_round;
 mod offset_two_bosses_saved;
@@ -3451,6 +3474,7 @@ mod patch_half_discs_saved;
 mod patch_plate_plug_saved;
 mod patch_round_holes;
 mod path_scope;
+mod patterned_chamfer_split_rims_saved;
 mod patterned_cut_saved;
 mod pin_tilted_past_side_join_refused_saved;
 mod pleat_join;
@@ -3474,6 +3498,7 @@ mod round_end_at_square_crease_saved;
 mod round_just_past_a_wall;
 mod round_names_settled;
 mod round_over_two_holes_saved;
+mod round_past_slanted_wall_saved;
 mod round_under_taller_wall_saved;
 mod rounded_boxes_join;
 mod rounded_loft_face;
@@ -3495,6 +3520,7 @@ mod shell_lost_pocket_saved;
 mod shell_lost_top_saved;
 mod shell_off_centre_reducer;
 mod shell_one_face_round;
+mod shell_outward_void_saved;
 mod shell_post_with_a_side_boss;
 mod shell_ring_open_end_saved;
 mod shell_round_past_corner_saved;
@@ -3526,6 +3552,7 @@ mod surface_offset_apart_saved;
 mod surface_offset_far_saved;
 mod surface_pick_near_edge_end_saved;
 mod surface_pick_on_seam_saved;
+mod surface_sweep_corner_saved;
 mod sweep_into_itself;
 mod tab_slot_moved_saved;
 mod tangent_split_refused_saved;
@@ -3615,6 +3642,7 @@ fn fillet_the_edges_between_two_overlapping_cylinders() {
     assert!(rel(v, expect) < 2e-4, "{v} vs {expect}");
 }
 
+mod extend_cut_the_other_leg_off_saved;
 mod letter_raised_off_the_body_saved;
 
 /// #16613: a hook on a post of radius 34: an arc of radius 23 about (45, 0) from the post's
@@ -9089,6 +9117,68 @@ fn a_sweep_follows_the_edge_it_was_picked_on_when_an_earlier_feature_moves_it() 
     {
         assert!((got - want).abs() < 1e-6, "{bb}");
     }
+}
+
+/// A path's saved points sent again by `timeline.edit` after the part changed size mean the edges
+/// the path is on, as `timeline.inspect` gives them back. A 100 x 60 x 20 box, the path on its back
+/// top edge picked at (70, 60, 20). With the box then 70 x 80, that point lies on the right edge:
+/// the path moved to it without a word. With the box 100 x 80, it lies on no edge: the edit was
+/// refused ("no edge near a picked point").
+#[test]
+fn path_edges_sent_again_keep_the_edges_they_were_on() {
+    let base = |cmd: &str| {
+        let mut s = Session::default();
+        run(&mut s, "parameters.add", json!({"name": "W", "expression": "100"}));
+        run(&mut s, "parameters.add", json!({"name": "D", "expression": "60"}));
+        run(&mut s, "solid.box", json!({"length": "W", "width": "D", "height": 20, "body_name": "Block"}));
+        let mut params = json!({"path_body": "Block", "path_edges": [[70, 60, 20]]});
+        if cmd == "solid.pipe" {
+            params["diameter"] = json!(4);
+        } else {
+            run(&mut s, "sketch.create", json!({"plane": "YZ", "name": "Prof"}));
+            run(&mut s, "sketch.circle.center", json!({"center": ["D", 20], "radius": 2}));
+            run(&mut s, "sketch.finish", json!({}));
+            params["sketch"] = json!("Prof");
+        }
+        let id = run(&mut s, cmd, params)["feature"].as_u64().unwrap();
+        (s, id)
+    };
+    let shape = |s: &mut Session| {
+        let m = run(s, "inspect.measure", json!({}));
+        m["bodies"].as_array().unwrap().iter().map(|b| (b["volume_mm3"].clone(), b["bbox"].clone())).collect::<Vec<_>>()
+    };
+    let names = |s: &Session, id| s.doc.feature(id).map(|f| f.edge_names.clone()).unwrap();
+    for cmd in ["solid.pipe", "solid.sweep", "surface.sweep"] {
+        for (width, depth) in [("70", "80"), ("100", "80")] {
+            let (mut s, id) = base(cmd);
+            run(&mut s, "parameters.change", json!({"name": "W", "expression": width}));
+            run(&mut s, "parameters.change", json!({"name": "D", "expression": depth}));
+            let (was, before) = (names(&s, id), shape(&mut s));
+            let sent = run(&mut s, "timeline.inspect", json!({"feature": id}))["definition"]["path_edges"].clone();
+            run(&mut s, "timeline.edit", json!({"feature": id, "set": {"path_edges": sent}}));
+            assert_eq!(names(&s, id), was, "{cmd} {width} x {depth}");
+            assert_eq!(shape(&mut s), before, "{cmd} {width} x {depth}");
+            // Rolled back before the box, the same points keep the same edges.
+            run(&mut s, "timeline.rollback", json!({"position": 0}));
+            run(&mut s, "timeline.edit", json!({"feature": id, "set": {"path_edges": sent}}));
+            run(&mut s, "timeline.rollback", json!({}));
+            assert_eq!(names(&s, id), was, "{cmd} {width} x {depth} rolled back");
+            assert_eq!(shape(&mut s), before, "{cmd} {width} x {depth} rolled back");
+        }
+    }
+    // Rolled back, one point of two changed: the other keeps its edge's name.
+    let (mut s, id) = base("solid.pipe");
+    run(&mut s, "timeline.edit", json!({"feature": id, "set": {"path_edges": [[70, 60, 20], [100, 30, 20]]}}));
+    let was = names(&s, id);
+    assert_eq!(was.len(), 2);
+    run(&mut s, "timeline.rollback", json!({"position": 0}));
+    run(&mut s, "timeline.edit", json!({"feature": id, "set": {"path_edges": [[70, 60, 20], [100, 20, 20]]}}));
+    assert_eq!(names(&s, id), [was[0].clone(), String::new()]);
+    // A point the edit moved is its own pick: the right edge.
+    let (mut s, id) = base("solid.pipe");
+    let was = names(&s, id);
+    run(&mut s, "timeline.edit", json!({"feature": id, "set": {"path_edges": [[100, 30, 20]]}}));
+    assert_ne!(names(&s, id), was);
 }
 
 /// #35212, the report: a Pipe along the rim of an Offset Surface (a 1000 mm box's +X face, offset

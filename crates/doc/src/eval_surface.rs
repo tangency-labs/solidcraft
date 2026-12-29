@@ -226,7 +226,21 @@ pub(super) fn eval(
                         (false, true) => kernel::stitch_sheets_at_requested_tolerance(bodies, tol),
                         (false, false) => kernel::stitch_at_requested_tolerance(bodies, tol),
                     })?;
-                (sewn, kernel::stitch_distance(&refs, tol))
+                let distance = kernel::stitch_distance(&refs, tol);
+                // The kernel's history is over the bodies in this order, each as it was sewn, so a
+                // face keeps the name it had on its own body (#20633).
+                let sources: Vec<Traced> = idx
+                    .iter()
+                    .zip(placed)
+                    .filter_map(|(&i, p)| {
+                        let kept = st.bodies.get(i)?.traced();
+                        Some(match p {
+                            Some(moved) => Traced::step(moved, &[&kept]),
+                            None => kept,
+                        })
+                    })
+                    .collect();
+                (Traced::step(sewn, &sources.iter().collect::<Vec<_>>()), distance)
             };
             let mut consumed = vec![false; st.bodies.len()];
             for &i in &idx {
@@ -255,12 +269,12 @@ pub(super) fn eval(
                 }
                 None => (mb.name, mb.feature),
             };
-            let open = sewn.open_edge_count()?;
+            let open = sewn.body.open_edge_count()?;
             if open > 0 && !*allow_open {
                 append_warning(warning, format!("Stitch result `{name}` remains open (boundary edges: {open})."));
-                note_shared_edges(&sewn, distance, warning)?;
+                note_shared_edges(&sewn.body, distance, warning)?;
             }
-            let mut out = ModelBody::new(name, sewn, creator);
+            let mut out = ModelBody::traced_new(name, sewn, creator);
             // Sewn closed, the result is a solid unless the Stitch keeps it a surface body.
             out.sheet = *stays_surface;
             out.component = mb.component;
@@ -974,11 +988,18 @@ pub(super) fn eval(
                 }
                 return Ok(());
             }
-            let name = new_name(st, f, 0);
-            st.bodies.push(ModelBody::new(name, made, f.id));
+            // Its face named by its place from history, so a sketch on a flat one keeps it. One saved
+            // before that (`Feature::network_face_history`) is named from geometry, as its stored
+            // names mean.
+            if f.network_face_history {
+                push_sheet(st, f, numbered(made));
+            } else {
+                let name = new_name(st, f, 0);
+                st.bodies.push(ModelBody::new(name, made, f.id));
+            }
             Ok(())
         }
-        FeatureKind::SurfaceMatch { body, faces, target, edges, order } => {
+        FeatureKind::SurfaceMatch { body, faces, target, edges, order, turned_side } => {
             let i = st.bodies.iter().position(|b| &b.name == body).ok_or_else(|| DocError::Unknown(format!("body `{body}`")))?;
             let Some(mb) = st.bodies.get(i).cloned() else { return Err(DocError::Invalid("body".into())) };
             let tb = st.body(target).ok_or_else(|| DocError::Unknown(format!("body `{target}`")))?.body.clone();
@@ -994,7 +1015,7 @@ pub(super) fn eval(
             };
             // A trim at the kept side the match could not keep is named in the warning: the face
             // is rebuilt without it, as before such trims were carried (#34302).
-            let (made, trims) = kernel::match_surface(&mb.body, &picked, &tb, &crate::plain(edges), *order)?;
+            let (made, trims) = kernel::match_surface(&mb.body, &picked, &tb, &crate::plain(edges), *order, *turned_side)?;
             if let Some(trims) = trims {
                 append_warning(warning, trims);
             }
@@ -1898,10 +1919,17 @@ pub(super) fn eval(
             let r = kernel::Ruled { distance: d, mode, flip: *flip, corners, face: face.map(|p| where_shown(placed.as_ref(), p.0)) };
             let handles: Vec<Option<Vec<Vec3>>> = far.iter().map(|h| h.as_ref().map(|pts| shown(pts))).collect();
             let edges = shown(edges);
+            let notes = std::cell::RefCell::new(Vec::new());
             let made = from_shown(doc, st, f, *shown_pick, |st| {
                 let mb = st.body(body).ok_or_else(|| DocError::Unknown(format!("body `{body}`")))?;
-                Ok(Traced::step(kernel::ruled_surface_with(&mb.body, &edges, &r, &handles)?, &[&mb.traced()]))
+                let (strip, said) = kernel::ruled_surface_noted(&mb.body, &edges, &r, &handles)?;
+                notes.replace(said);
+                Ok(Traced::step(strip, &[&mb.traced()]))
             })?;
+            // Never silent: a strip that can't be as wide as asked all along its edge (#40871).
+            for said in notes.take().iter().filter_map(|n| ruled_note(n, d)) {
+                super::append_warning(warning, said);
+            }
             let name = new_name(st, f, 0);
             st.bodies.push(ModelBody::traced_new(name, made, f.id));
             stays_a_surface(st, *stays_surface);
@@ -2197,9 +2225,9 @@ fn stays_a_surface(st: &mut ModelState, stays_surface: bool) {
 }
 
 /// A surface the feature built whose faces have no role of their own (a Patch, a Boundary Surface
-/// through a loop): each face named by its place in it (`face:<k>`), the name geometry gives a
-/// face that lies on no other body, but from exact history, so a sketch on a flat one finds it
-/// again when the surface is rebuilt (#5054).
+/// through a loop or a curve network): each face named by its place in it (`face:<k>`), the name
+/// geometry gives a face that lies on no other body, but from exact history, so a sketch on a flat
+/// one finds it again when the surface is rebuilt (#5054).
 fn numbered(body: kernel::Body) -> crate::lineage::Traced {
     let roles = (0..body.face_count()).map(|k| vec![format!("face:{k}")]).collect();
     crate::lineage::Traced::made(body, Some(roles))
@@ -4907,6 +4935,31 @@ fn middle_only(n: &kernel::ExtendNote, d: f64) -> Option<String> {
     }
 }
 
+/// What Ruled Surface says of a strip `d` wide that can't be that far out from its edge all along
+/// ([`kernel::RuledNote`]), naming the edge by a point on it to a thousandth of a mm; nothing for
+/// a note it does not know. The widest strip is rounded down, so it builds when typed.
+fn ruled_note(n: &kernel::RuledNote, d: f64) -> Option<String> {
+    let mm = |v: f64| super::show_mm((v * 1000.0).round() / 1000.0 + 0.0);
+    let at = |p: &Vec3| format!("[{}, {}, {}]", mm(p.x), mm(p.y), mm(p.z));
+    match n {
+        kernel::RuledNote::Folds { at: tightest, up_to } => {
+            let widest = (up_to * 1000.0).floor() / 1000.0;
+            let said = format!(
+                "the strip folds over itself, so it is not {} mm wide all along: its edge bends too tightly for that at {}",
+                super::show_mm(d),
+                at(tightest)
+            );
+            Some(if widest > 0.0 { format!("{said}. Up to {} mm fits there", super::show_mm(widest)) } else { said })
+        }
+        kernel::RuledNote::CrossesItself { at: middle } => Some(format!(
+            "the strip along the edge through {} is {} mm wide and runs into itself, so it may not be that wide all along: try a shorter distance",
+            at(middle),
+            super::show_mm(d)
+        )),
+        _ => None,
+    }
+}
+
 /// What Surface Extend says about an extension that could not be checked for running back
 /// through the face it extends ([`kernel::ExtendNote::SelfCrossingUnchecked`], #34464): it is
 /// built as asked, and the user is told it was not checked and what to do. The kernel's reason
@@ -5127,6 +5180,29 @@ mod tests {
         let mut alone = None;
         say_distance_notes(&[other.clone(), n], 20.0, "Extend1", &mut alone);
         assert_eq!(alone, Some(format!("{}; {sentence}", middle_only(&other, 20.0).unwrap_or_default())));
+    }
+
+    /// #40871: a ruled strip wider than its edge's tightest bend says so, with the widest that
+    /// fits rounded down; so does a flat one that runs into itself.
+    #[test]
+    fn a_ruled_strip_that_folds_says_so() {
+        let at = Vec3::new(10.0, 7.99999, -0.0001);
+        assert_eq!(
+            ruled_note(&kernel::RuledNote::Folds { at, up_to: 4.16679 }, 6.0).as_deref(),
+            Some(
+                "the strip folds over itself, so it is not 6 mm wide all along: its edge bends too tightly for that at [10, 8, 0]. Up to 4.166 mm fits there"
+            )
+        );
+        assert_eq!(
+            ruled_note(&kernel::RuledNote::Folds { at, up_to: 0.0004 }, 6.0).as_deref(),
+            Some("the strip folds over itself, so it is not 6 mm wide all along: its edge bends too tightly for that at [10, 8, 0]")
+        );
+        assert_eq!(
+            ruled_note(&kernel::RuledNote::CrossesItself { at }, 6.5).as_deref(),
+            Some(
+                "the strip along the edge through [10, 8, 0] is 6.5 mm wide and runs into itself, so it may not be that wide all along: try a shorter distance"
+            )
+        );
     }
 
     /// #40106: two offsets that cross are named by the numbers a person reads and the indices a
@@ -5412,6 +5488,7 @@ mod tests {
             profiles: solidcraft_sketch::find_profiles(sketch),
             profiles_3d: Vec::new(),
             ends: Default::default(),
+            guessed_side_names: false,
         };
         let smooth = |ss: &SolvedSketch, profiles: Option<ProfileSel>, curves: &[&str]| {
             let curves = curves.iter().map(|c| c.to_string()).collect();

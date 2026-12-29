@@ -632,7 +632,8 @@ fn face_name(target: &ModelBody, face: usize) -> Result<(String, RoundFace<'_>)>
     )))
 }
 
-/// Finds the vertex or edge `anchor` by its point, and its name.
+/// Finds the vertex or edge `anchor` by its point, and its name: on a side made from several sketch lines
+/// by the line under the point, as every pick there is kept, where that name finds it.
 fn pick_anchor(st: &ModelState, body: &str, anchor: &mut LinkSource, surface: &RoundSurface, names: &mut WrapNames) -> Result<()> {
     match anchor {
         LinkSource::SketchPoint { sketch, point } => {
@@ -642,9 +643,11 @@ fn pick_anchor(st: &ModelState, body: &str, anchor: &mut LinkSource, surface: &R
             let (b, vertex) = nearest(st, of, body, |b| naming::vertex_near(b, *at)).ok_or_else(|| nothing_at("corner", *at))?;
             let index = naming::vertex_name_index(b);
             let own = index.names.get(vertex).cloned().unwrap_or_default();
+            let picked = crate::merged_side_names::named_by_line_at(b, &own, *at);
             let faces: std::collections::BTreeSet<_> = index.incident.get(vertex).into_iter().flatten().collect();
             let finds = |name: &String| name_lookup::vertices_called(b, name) == [vertex];
-            let name = [crate::piece_names::strip_qualifiers(&own), own].into_iter().find(finds).filter(|_| faces.len() >= 3);
+            let mut written = [picked, own].into_iter().flat_map(|name| [crate::piece_names::strip_qualifiers(&name), name]);
+            let name = written.find(finds).filter(|_| faces.len() >= 3);
             names.vertex = Some(name.ok_or_else(|| {
                 DocError::Invalid(format!("this corner of `{}` can't be told from another one by its name: pick an edge or a sketch point", b.name))
             })?);
@@ -661,11 +664,13 @@ fn pick_anchor(st: &ModelState, body: &str, anchor: &mut LinkSource, surface: &R
                 return Err(DocError::Invalid("this edge runs neither round the face's axis nor along the face, so it gives no place on it: pick one that does, a corner or a sketch point".into()));
             }
             let own = naming::edge_name_index(b).names.get(edge).cloned().unwrap_or_default();
+            let picked = b.picked_edge_name(edge, *at).unwrap_or_default();
             let finds = |name: &String| {
                 let found = name_lookup::edges_called(b, name);
                 found.contains(&edge) && edges_give(b, &found, surface).is_some()
             };
-            let name = [crate::piece_names::strip_edge_piece(&own), crate::piece_names::strip_edge_number(&own).to_string()].into_iter().find(finds);
+            let written = |name: String| [crate::piece_names::strip_edge_piece(&name), crate::piece_names::strip_edge_number(&name).to_string()];
+            let name = [picked, own].into_iter().flat_map(written).find(finds);
             names.edge = Some(name.ok_or_else(|| {
                 DocError::Invalid(format!("this edge of `{}` can't be told from another one by its name: pick a corner or a sketch point", b.name))
             })?);

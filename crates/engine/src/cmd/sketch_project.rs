@@ -15,8 +15,8 @@ use super::{CommandSpec, in_sketch};
 use crate::params::{bad, bool_, direction3, str_, vec3};
 use crate::schema::sketch_project::{
     AutoProjectParams, AutoProjectResult, FitCurvesParams, FitSectionResult, Include3dParams, IntersectParams, IntersectionCurveParams,
-    IsoCurveParams, LinkMade, MAX_REFS, ProjectParams, ProjectResult, ProjectToSurfaceParams, ProjectToSurfaceResult, ProjectedLink,
-    SketchBreakLinkParams, SketchBreakLinkResult, SketchLinkResult, SkippedCurve, SpunProfileParams,
+    IsoCurveParams, LinkMade, MAX_REFS, MAX_TARGET_FACES, ProjectParams, ProjectResult, ProjectToSurfaceParams, ProjectToSurfaceResult,
+    ProjectedLink, SketchBreakLinkParams, SketchBreakLinkResult, SketchLinkResult, SkippedCurve, SpunProfileParams,
 };
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
@@ -1248,9 +1248,7 @@ fn resolve_new_placed_fit(
     // A mesh body's face is found again by its point, not a name (#13464), as on the ordinary path.
     let named = |body: &str| raw.body(body).filter(|body| !body.body.is_mesh());
     let face_name = match (&r.source, r.face_index) {
-        (LinkSource::Face { body, .. }, Some(index)) => {
-            named(body).and_then(|body| solidcraft_doc::naming::face_names(body).get(index).filter(|name| !name.is_empty()).cloned())
-        }
+        (LinkSource::Face { body, at }, Some(index)) => named(body).and_then(|body| body.picked_face_name(index, *at)),
         (LinkSource::Face { body, at }, None) => named(body).and_then(|body| solidcraft_doc::naming::face_name_at_body(body, *at)),
         _ => None,
     };
@@ -1431,11 +1429,7 @@ fn add_link_unless_present(
     // the point instead (#13464), as an edge of a mesh body keeps no name.
     let name = if let LinkSource::Face { body, at } = &r.source {
         st.body(body).filter(|body| !body.body.is_mesh()).and_then(|body| {
-            if let Some(index) = r.face_index {
-                solidcraft_doc::naming::face_names(body).get(index).filter(|name| !name.is_empty()).cloned()
-            } else {
-                solidcraft_doc::naming::face_name_at_body(body, *at)
-            }
+            if let Some(index) = r.face_index { body.picked_face_name(index, *at) } else { solidcraft_doc::naming::face_name_at_body(body, *at) }
         })
     } else {
         None
@@ -1823,22 +1817,21 @@ pub(super) fn project_entities(s: &mut Session, p: &Value, cmd: &str) -> Result<
 
 /// Add one link from `src` to the active sketch and report it.
 pub(super) fn one_link(s: &mut Session, cmd: &str, kind: LinkKind, src: LinkSource) -> Result<LinkMade> {
-    one_link_noting_cut(s, cmd, kind, src).map(|(made, _)| made)
-}
-
-/// [`one_link`], and whether a projection continued past its face's edge stopped short of the
-/// curve's end ([`add_link_noting_cut`]).
-pub(super) fn one_link_noting_cut(s: &mut Session, cmd: &str, kind: LinkKind, src: LinkSource) -> Result<(LinkMade, bool)> {
     let id = sketch_store::active(s).ok_or_else(|| EngineError::Other("no sketch is being edited".into()))?;
     check_link_source(s, id, &src, cmd)?;
     sketch_store::update(s, id, |s, doc, sk| {
         refresh(s, doc, id, sk);
         let what = src.describe();
-        let (l, cut) = add_link_noting_cut(s, doc, id, sk, kind, src, None).map_err(|e| bad(cmd, format!("{what}: {e}")))?;
-        let (curves, points) = link_parts(sk, &l);
-        let wires: Vec<String> = sk.link_wires(&l).iter().filter_map(|w| sk.wires.get(*w).map(|w| w.id.clone())).collect();
-        Ok((LinkMade { link: l, curves, points, wires, dropped_constraints: Vec::new() }, cut))
+        let link = add_link(s, doc, id, sk, kind, src, None).map_err(|e| bad(cmd, format!("{what}: {e}")))?;
+        Ok(link_made(sk, link))
     })
+}
+
+/// What `link` made in `sk`, for a reply.
+fn link_made(sk: &Sketch, link: String) -> LinkMade {
+    let (curves, points) = link_parts(sk, &link);
+    let wires = sk.link_wires(&link).iter().filter_map(|w| sk.wires.get(*w).map(|w| w.id.clone())).collect();
+    LinkMade { link, curves, points, wires, dropped_constraints: Vec::new() }
 }
 
 /// Change link `link` of the active sketch, a link that makes only 3D curves and whose source
@@ -1913,16 +1906,14 @@ pub(super) fn relink<T>(
             }
         }
         sk.set_link_lost(link, false);
-        let wires: Vec<String> = sk.link_wires(link).iter().filter_map(|w| sk.wires.get(*w).map(|w| w.id.clone())).collect();
-        let (curves, points) = link_parts(sk, link);
-        Ok((LinkMade { link: link.to_string(), curves, points, wires, dropped_constraints }, checked))
+        Ok((LinkMade { dropped_constraints, ..link_made(sk, link.to_string()) }, checked))
     })
 }
 
 /// Whether `e`, a Project to Surface link's refusal, says the curve misses the face: the
 /// projection found no curve on it (SMLib's empty answer, `curves_error`'s `Empty` in
 /// kernel-solidcore), or every piece it found lies behind the side the projection meets first
-/// (the link's "projects to nothing"). `one_link` gives its refusals as words, so the words are
+/// (the link's "projects to nothing"). A link's refusal comes as words, so the words are
 /// read; any other refusal is not a miss.
 fn misses_the_face(e: &EngineError) -> bool {
     const MISSES: [&str; 2] = ["no curve on the face", "projects to nothing on this sketch plane"];
@@ -1930,10 +1921,32 @@ fn misses_the_face(e: &EngineError) -> bool {
     MISSES.iter().any(|m| said.contains(m))
 }
 
+/// The faces `sketch.project_to_surface` projects onto, each its body (empty: any body the point is
+/// on) and a point on it: `face`, on `body`, then the `faces`, each `{face, body?}` (#41886). The
+/// same face given twice in the same words counts once.
+fn target_faces(p: &Value, cmd: &str) -> Result<Vec<(String, Vec3)>> {
+    const FACES: &str = "`faces` must list 1…100 faces, each {face: [x,y,z], body?}";
+    let mut faces = Vec::new();
+    let more = p.get("faces").filter(|v| !v.is_null());
+    if more.is_none() || p.get("face").is_some() {
+        let at = p.get("face").and_then(vec3).ok_or_else(|| bad(cmd, "`face` must be a point [x,y,z] on the target face"))?;
+        faces.push((str_(p, "body").unwrap_or("").to_string(), at));
+    }
+    if let Some(more) = more {
+        let list = more.as_array().filter(|list| (1..=MAX_TARGET_FACES).contains(&list.len())).ok_or_else(|| bad(cmd, FACES))?;
+        for v in list {
+            let Ok(RefForm::Face { body, at }) = ref_form(v) else { return Err(bad(cmd, FACES)) };
+            if !faces.contains(&(body.clone(), at)) {
+                faces.push((body, at));
+            }
+        }
+    }
+    Ok(faces)
+}
+
 fn project_to_surface(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "sketch.project_to_surface";
-    let at = p.get("face").and_then(vec3).ok_or_else(|| bad(cmd, "`face` must be a point [x,y,z] on the target face"))?;
-    let body = str_(p, "body").unwrap_or("").to_string();
+    let faces = target_faces(p, cmd)?;
     let direction = match p.get("direction") {
         None => SurfaceDirection::Sketch,
         Some(Value::String(d)) if d.eq_ignore_ascii_case("sketch") => SurfaceDirection::Sketch,
@@ -1961,41 +1974,71 @@ fn project_to_surface(s: &mut Session, p: &Value) -> Result<Value> {
         }
         sources.push((sketch, curve));
     }
-    // A curve that misses the face (it lies beside it, seen along the direction) is left out and
+    if sources.len() * faces.len() > MAX_PROJECTED_ENTITIES {
+        return Err(bad(cmd, format!("{} curves onto {} faces: at most {MAX_PROJECTED_ENTITIES} curves times faces", sources.len(), faces.len())));
+    }
+    // Each curve goes onto each face, so one that runs over several faces gets its piece on each.
+    // A curve that misses every face (it lies beside them, seen along the direction) is left out and
     // named, so the curves that do land are still projected: a logo wider than the face, or a
     // rectangle whose sides run past it. Only when none lands is the command refused, with the
     // first curve's reason. Any other failure (a lost face, a projection that failed on a curve
     // that does land) refuses the command with its own reason: a curve is never dropped as a miss
     // when it did not miss.
+    let id = sketch_store::active(s).ok_or_else(|| EngineError::Other("no sketch is being edited".into()))?;
     let mut out = Vec::new();
     let mut cut_at_edge = Vec::new();
     let mut skipped = Vec::new();
-    let mut first_error = None;
-    for (sketch, curve) in sources {
-        let on_surface =
-            LinkSource::OnSurface { sketch, curve: curve.clone(), body: body.clone(), at, direction, past_edge, whole: false, fitted_turns: false };
-        match one_link_noting_cut(s, cmd, LinkKind::Project, on_surface) {
-            Ok((made, cut)) => {
-                if cut {
-                    cut_at_edge.push(made.link.clone());
+    let mut landed = 0;
+    // One change to the sketch for them all: its other links are worked out again once, not once for
+    // each curve and face.
+    sketch_store::update(s, id, |s, doc, sk| {
+        refresh(s, doc, id, sk);
+        let mut first_error = None;
+        for (sketch, curve) in sources {
+            let mut missed = None;
+            let before = out.len();
+            for (body, at) in &faces {
+                let src = LinkSource::OnSurface {
+                    sketch,
+                    curve: curve.clone(),
+                    body: body.clone(),
+                    at: *at,
+                    direction,
+                    past_edge,
+                    whole: false,
+                    fitted_turns: false,
+                };
+                check_link_source(s, id, &src, cmd)?;
+                let what = src.describe();
+                match add_link_noting_cut(s, doc, id, sk, LinkKind::Project, src, None).map_err(|e| bad(cmd, format!("{what}: {e}"))) {
+                    Ok((link, cut)) => {
+                        if cut {
+                            cut_at_edge.push(link.clone());
+                        }
+                        out.push(link_made(sk, link));
+                    }
+                    Err(e) if misses_the_face(&e) => {
+                        missed.get_or_insert(e);
+                    }
+                    Err(e) => return Err(e),
                 }
-                out.push(made);
             }
-            Err(e) if misses_the_face(&e) => {
+            if out.len() > before {
+                landed += 1;
+            } else if let Some(e) = missed {
                 skipped.push(SkippedCurve { sketch, curve, reason: e.to_string() });
                 first_error.get_or_insert(e);
             }
-            Err(e) => return Err(e),
         }
-    }
-    if out.is_empty()
-        && let Some(e) = first_error
-    {
-        return Err(e);
-    }
+        match first_error {
+            Some(e) if out.is_empty() => Err(e),
+            _ => Ok(()),
+        }
+    })?;
     let warning = (!skipped.is_empty()).then(|| {
         let names: Vec<&str> = skipped.iter().map(|c| c.curve.as_str()).collect();
-        format!("{} of {} curves miss the face and were left out: {}", skipped.len(), skipped.len() + out.len(), names.join(", "))
+        let target = if faces.len() == 1 { "the face" } else { "the faces" };
+        format!("{} of {} curves miss {target} and were left out: {}", skipped.len(), skipped.len() + landed, names.join(", "))
     });
     reply(cmd, ProjectToSurfaceResult { links: out, skipped, warning, cut_at_edge, created: None, param_warnings: Vec::new() })
 }
@@ -2352,13 +2395,14 @@ pub(super) fn snap_points(s: &mut Session, p: &Value, cmd: &str) -> Result<Value
 
 /// Private compatibility projection for generated face profiles. Named legacy links follow
 /// edits, but cannot provide the construction certificate required by public attachments.
-pub(super) fn project_internal_face(s: &mut Session, id: u64, body: &str, index: usize) -> Result<String> {
-    project_internal_faces(s, id, body, &[index])?.pop().ok_or_else(|| bad("face profile", "empty face projection"))
+pub(super) fn project_internal_face(s: &mut Session, id: u64, body: &str, face: (usize, Vec3)) -> Result<String> {
+    project_internal_faces(s, id, body, &[face])?.pop().ok_or_else(|| bad("face profile", "empty face projection"))
 }
 
-/// Capture individual replay names together, against the same unchanged source body.
-pub(super) fn project_internal_faces(s: &mut Session, id: u64, body: &str, indices: &[usize]) -> Result<Vec<String>> {
-    if indices.len() > 1024 {
+/// Capture individual replay names together, against the same unchanged source body: each face's
+/// index and where it was picked, in the body's own coordinates.
+pub(super) fn project_internal_faces(s: &mut Session, id: u64, body: &str, faces: &[(usize, Vec3)]) -> Result<Vec<String>> {
+    if faces.len() > 1024 {
         return Err(bad("face profile", "too many faces"));
     }
     let mut doc = (*s.doc).clone();
@@ -2366,17 +2410,16 @@ pub(super) fn project_internal_faces(s: &mut Session, id: u64, body: &str, indic
     let component = doc.sketch_component(id);
     let state = solidcraft_doc::state_in_frame_at(&doc, &raw, component, owner_frame(s, &doc, component))?;
     let plane = sketch_plane(&doc, id, &state)?;
-    let names = state.body(body).map(solidcraft_doc::naming::face_names).unwrap_or_default();
 
     let mut sk = sketch_store::read(&doc, id)?.clone();
-    let mut links = Vec::with_capacity(indices.len());
-    for &index in indices {
+    let mut links = Vec::with_capacity(faces.len());
+    for &(index, clicked) in faces {
         let resolved =
             solidcraft_doc::project::resolve_face_indices(&state, &plane, LinkKind::Project, body, &[index], &Default::default(), None, false)?;
         let link = sk.add_link_with_wires(LinkKind::Project, resolved.source, &resolved.geom, &resolved.wires)?;
         sk.set_link_curve_edges(&link, &resolved.geom, &resolved.edge_names);
         if let Some(entry) = sk.links.iter_mut().find(|entry| entry.id == link) {
-            entry.face_name = names.get(index).cloned();
+            entry.face_name = raw.body(body).and_then(|source| source.picked_face_name(index, clicked));
         }
         links.push(link);
     }
