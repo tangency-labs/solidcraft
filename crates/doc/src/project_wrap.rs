@@ -337,7 +337,9 @@ pub(super) fn wrap_by_name(st: &ModelState, src: &LinkSource, names: &WrapNames)
         Some(surface @ (Surface::Cylinder { .. } | Surface::Cone { .. })) => surface,
         _ => return Err(not_round().into()),
     };
-    let accept = (target.body.size() * 1e-6).max(1e-6);
+    // Never so tight that ends the sketch counts as one point can't meet within it: they may be a
+    // tolerance apart, and each fold may take a third of this.
+    let accept = (target.body.size() * 1e-6).max(4.0 * crate::eval::CHAIN_ENDS_MEET);
     let up = along_up(round.surface.axis, place.sense.up.into()).ok_or_else(|| {
         let wrong = format!("the face the sketch wrapped round `{body}` lies on has turned square to the way that was up for the sketch");
         asks(wrong, "", "edit the wrap to choose the way up again")

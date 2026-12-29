@@ -69,7 +69,7 @@
 //! end to move), else the earlier curve's. A line's end is moved there; of a B-spline the end point and
 //! the one beside it are moved alike, which keeps its direction. The weights of the moved points are
 //! never below 0 and add to at most 1, so no point moves further than the farther moved end, and
-//! the bound grows by that. Two arcs in a row whose ends are one point but for their rounding are left
+//! the bound grows by that; a curve whose bound then passes the target is refused. Two arcs in a row whose ends are one point but for their rounding are left
 //! as they are; further apart (two lines nearly along a parallel, at two heights), the later one is
 //! followed by cubic pieces instead, whose end can move.
 //!
@@ -663,11 +663,13 @@ pub struct ChainRefusal {
 /// `anchor` as [`fold_curve`] folds one, with one point at each joint (module docs): between a curve
 /// and the next, and where the chain is `closed` between the last and the first (two arcs that meet
 /// there are left with their own rounding). Each lies within
-/// `target` of its fold, or that and what the drawn ends were apart. A curve with no length is left out,
-/// and its neighbours meet over it; no curve comes back where none has a length.
+/// `target` of its fold, what it was moved to meet its neighbours included. A curve with no length is
+/// left out, and its neighbours meet over it; no curve comes back where none has a length. Drawn ends
+/// less than a quarter of `target` apart always meet within it.
 ///
 /// # Errors
-/// [`ChainRefusal`]: the first curve that [`fold_curve`] refuses.
+/// [`ChainRefusal`]: the first curve that [`fold_curve`] refuses, or `NotCertified` for the first one
+/// moved out of `target` to meet a neighbour, as where the drawn ends are too far apart.
 pub fn fold_chain(
     k: &Kernel,
     anchor: &FlatAnchor,
@@ -709,8 +711,17 @@ pub fn fold_chain(
             meet(&mut made, &mut moved, [last, 0]);
         }
     }
-    for (folded, by) in made.iter_mut().zip(moved) {
+    for ((folded, by), (i, _)) in made.iter_mut().zip(moved).zip(&drawn) {
         folded.bound = (folded.bound + by) * (1.0 + ROUNDING);
+        // The drawn ends can be too far apart to meet within the target.
+        if !(folded.bound <= target) {
+            let (bound, t) = (folded.bound, folded.span);
+            let why = DevelopFailure::NotCertified { t, bound, target };
+            return Err(ChainRefusal {
+                curve: *i,
+                why: Box::new(fail(why)),
+            });
+        }
     }
     Ok(made)
 }
