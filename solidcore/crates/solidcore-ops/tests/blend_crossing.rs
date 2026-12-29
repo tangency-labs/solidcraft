@@ -3083,12 +3083,14 @@ fn a_low_rib_rounded_by_two_radii_is_never_built_too_low() {
 #[test]
 fn a_low_frames_feet_start_on_the_edge_its_top_rounds_leave() {
     all_fixes();
-    let plate = make_box([0.0, 0.0, 0.0], [60.0, 50.0, 8.0]).unwrap();
-    let outer = make_box([21.57, 17.15, 8.0], [16.86, 15.7, 1.28]).unwrap();
-    let inner = make_box([22.28, 17.86, 8.0], [15.44, 14.28, 2.28]).unwrap();
-    let frame = boolean(outer, inner, BooleanOp::Subtract).unwrap().unwrap();
-    let part = boolean(plate, frame, BooleanOp::Union).unwrap().unwrap();
-    let edges = [
+    let boxes = || {
+        [
+            make_box([0.0, 0.0, 0.0], [60.0, 50.0, 8.0]).unwrap(),
+            make_box([21.57, 17.15, 8.0], [16.86, 15.7, 1.28]).unwrap(),
+            make_box([22.28, 17.86, 8.0], [15.44, 14.28, 2.28]).unwrap(),
+        ]
+    };
+    let picks = [
         [30.0, 17.15, 9.28],
         [30.0, 32.85, 9.28],
         [21.57, 25.0, 9.28],
@@ -3097,13 +3099,35 @@ fn a_low_frames_feet_start_on_the_edge_its_top_rounds_leave() {
         [30.0, 32.14, 8.0],
         [22.28, 25.0, 8.0],
         [37.72, 25.0, 8.0],
-    ]
-    .map(|at| edge_at(&part, at));
+    ];
     let bare = 24_000.0 + 1.28 * (16.86 * 15.7 - 15.44 * 14.28);
     let along = [2.0 * (16.86 + 15.7), 2.0 * (15.44 + 14.28)];
     let want = bare + rolled_past(1.23, [0.71, 1.28], along, 8.0);
     assert!((want - 24_055.782_79).abs() < 1e-4, "{want}");
+    // a block joined to the plate and then cut out: 0.76.0 builds this one, and so must this
+    let [plate, outer, inner] = boxes();
+    let block = boolean(plate, outer, BooleanOp::Union).unwrap().unwrap();
+    let part = boolean(block, inner, BooleanOp::Subtract).unwrap().unwrap();
+    let edges = picks.map(|at| edge_at(&part, at));
+    let reversed = part.copy().unwrap();
     assert!(right_or_refused(&part, &edges, &[1.23], want, "frame"));
+    // The same shape with the picks the other way round, or with the frame made first and then
+    // joined. 0.76.0 refuses both: it changes with the order of the picks and with how the part was
+    // made, not with the shape. Refused is allowed here, a wrong volume is not.
+    let mut backwards = edges;
+    backwards.reverse();
+    right_or_refused(
+        &reversed,
+        &backwards,
+        &[1.23],
+        want,
+        "frame, picks reversed",
+    );
+    let [plate, outer, inner] = boxes();
+    let frame = boolean(outer, inner, BooleanOp::Subtract).unwrap().unwrap();
+    let joined = boolean(plate, frame, BooleanOp::Union).unwrap().unwrap();
+    let edges = picks.map(|at| edge_at(&joined, at));
+    right_or_refused(&joined, &edges, &[1.23], want, "frame joined whole");
 }
 
 /// The same for an L-shaped rib: its two outer top edges meet, so their rounds roll past the far
