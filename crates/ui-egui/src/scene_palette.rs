@@ -65,9 +65,9 @@ pub(crate) struct PaletteArena {
     /// The shared bodies the last scene drew from their own triangles in the shared face slots
     /// ([`Self::drawn_in_shared`]): nothing moves them with their motion.
     unmoved: std::collections::HashSet<String>,
-    /// The slot of each mesh body's triangle lines ([`Self::triangle_edge`]): only mesh bodies
-    /// take one, so a solid's slots are as many as before.
-    triangle_edges: HashMap<String, PaletteIndex>,
+    /// The slot of each body's faint lines ([`Self::faint_edge`]): only a body that shows its
+    /// triangles or its seams takes one, so any other's slots are as many as before.
+    faint_edges: HashMap<String, PaletteIndex>,
     /// PBR finishes by slot (none past its end): the model and highlight scenes both draw them.
     materials: Vec<Material>,
     /// The motion slot each entry names (none past its end), and how many slots bodies have taken.
@@ -89,8 +89,8 @@ impl PaletteArena {
 
     /// Keep a drawn body's slots and motion when its name changes.
     pub fn rename_body(&mut self, old: &str, new: &str) {
-        if let Some(slot) = self.triangle_edges.remove(old) {
-            self.triangle_edges.insert(new.to_owned(), slot);
+        if let Some(slot) = self.faint_edges.remove(old) {
+            self.faint_edges.insert(new.to_owned(), slot);
         }
         if let Some(slots) = self.bodies.remove(old) {
             self.bodies.insert(new.to_owned(), slots);
@@ -142,11 +142,12 @@ impl PaletteArena {
         slots
     }
 
-    /// The slot of mesh body `name`'s triangle lines, taken the first time it is asked for and
-    /// moved with the body's motion; `None` when the arena is full (its triangles go undrawn).
-    /// Ask after [`Self::body`] or [`Self::shared`], which give the body its motion slot.
-    pub fn triangle_edge(&mut self, name: &str) -> Option<PaletteIndex> {
-        if let Some(slot) = self.triangle_edges.get(name) {
+    /// The slot of body `name`'s faint lines (a mesh body's triangles, a solid's seams), taken the
+    /// first time it is asked for and moved with the body's motion; `None` when the arena is full
+    /// (they go undrawn). Ask after [`Self::body`] or [`Self::shared`], which give the body its
+    /// motion slot.
+    pub fn faint_edge(&mut self, name: &str) -> Option<PaletteIndex> {
+        if let Some(slot) = self.faint_edges.get(name) {
             return Some(*slot);
         }
         let slot = self.push();
@@ -155,7 +156,7 @@ impl PaletteArena {
         }
         let motion = self.bodies.get(name).map_or(UNMOVED_SLOT, |s| s.motion);
         self.name_motion(slot.0 as usize, 1, motion);
-        self.triangle_edges.insert(name.to_string(), slot);
+        self.faint_edges.insert(name.to_string(), slot);
         Some(slot)
     }
 
@@ -340,7 +341,7 @@ impl PaletteArena {
             self.bodies.clear();
             self.shared.clear();
             self.unmoved.clear();
-            self.triangle_edges.clear();
+            self.faint_edges.clear();
             self.generation = self.generation.wrapping_add(1);
         }
     }
@@ -350,7 +351,8 @@ impl PaletteArena {
 mod tests {
     use super::*;
 
-    /// Only a mesh body asks for a triangle-line slot: a solid's slots are as many as before.
+    /// Only a body that shows its triangles or seams asks for a slot for them: another body's
+    /// slots are as many as before.
     /// The slot is taken once, follows a rename, moves with its body and is never the stand-in.
     #[test]
     fn a_mesh_bodys_triangle_slot_is_taken_once_and_follows_its_body() {
@@ -358,14 +360,14 @@ mod tests {
         let solid = arena.body("Solid", 1);
         let after_solid = arena.entries().len();
         let mesh = arena.body("Mesh", 1);
-        let slot = arena.triangle_edge("Mesh").unwrap();
+        let slot = arena.faint_edge("Mesh").unwrap();
         assert_eq!(arena.entries().len(), after_solid + 6, "the mesh's 4 slots, its face and its triangle lines");
         assert_ne!(slot, PaletteIndex(0));
-        assert_eq!(arena.triangle_edge("Mesh"), Some(slot), "taken once");
+        assert_eq!(arena.faint_edge("Mesh"), Some(slot), "taken once");
         assert_eq!(arena.motions.get(slot.0 as usize).copied(), Some(mesh.motion), "moves with its body");
         assert_ne!(mesh.motion, solid.motion);
         arena.rename_body("Mesh", "Renamed");
-        assert_eq!(arena.triangle_edge("Renamed"), Some(slot), "kept across a rename");
+        assert_eq!(arena.faint_edge("Renamed"), Some(slot), "kept across a rename");
     }
 
     #[test]

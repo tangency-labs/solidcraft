@@ -99,6 +99,9 @@ macro_rules! graphics_preferences {
             /// before. Off by default: a selected body is tinted, and neither hover nor selection shows
             /// the edges the model hides.
             show_selected_hidden_edges: bool = false, PAGE_GRAPHICS => check_id("prefs.show_selected_hidden_edges");
+            /// Draw the seams of round faces faintly, the edges with the same face on both sides, so
+            /// it shows where a face closes on itself. Off by default, and never picked.
+            show_seam_edges: bool = false, PAGE_GRAPHICS => check_id("prefs.show_seam_edges");
             /// Show the view's pitch, yaw and roll and its projection under the orientation gizmo (#6032).
             /// Off by default; View ▸ View angles and `view.angle_readout` turn it on.
             show_view_angles: bool = false, PAGE_GRAPHICS;

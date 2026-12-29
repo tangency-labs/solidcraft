@@ -1,0 +1,34 @@
+{
+  "en": {
+    "prefs.show_seam_edges": "Show seam edges",
+    "prefs.show_seam_edges_help": "Draw a faint line where a round face closes on itself. Seams cannot be picked"
+  },
+  "ar": {
+    "prefs.show_seam_edges": "إظهار حواف الالتحام",
+    "prefs.show_seam_edges_help": "رسم خط باهت حيث ينغلق الوجه المستدير على نفسه. لا يمكن تحديد خطوط الالتحام"
+  },
+  "de": {
+    "prefs.show_seam_edges": "Nahtkanten anzeigen",
+    "prefs.show_seam_edges_help": "Zeichnet eine blasse Linie, wo sich eine runde Fläche schließt. Nähte können nicht ausgewählt werden"
+  },
+  "he": {
+    "prefs.show_seam_edges": "הצגת קצוות תפר",
+    "prefs.show_seam_edges_help": "ציור קו חיוור במקום שבו פאה עגולה נסגרת על עצמה. לא ניתן לבחור תפרים"
+  },
+  "ja": {
+    "prefs.show_seam_edges": "シームエッジを表示",
+    "prefs.show_seam_edges_help": "丸い面が閉じる位置に薄い線を描きます。シームは選択できません"
+  },
+  "ko": {
+    "prefs.show_seam_edges": "심 모서리 표시",
+    "prefs.show_seam_edges_help": "둥근 면이 스스로 닫히는 곳에 흐린 선을 그립니다. 심은 선택할 수 없습니다"
+  },
+  "vi": {
+    "prefs.show_seam_edges": "Hiện cạnh đường nối",
+    "prefs.show_seam_edges_help": "Vẽ một đường mờ tại nơi mặt tròn tự khép kín. Không thể chọn đường nối"
+  },
+  "zh": {
+    "prefs.show_seam_edges": "显示接缝边",
+    "prefs.show_seam_edges_help": "在圆形面自身闭合处绘制淡线。接缝无法选取"
+  }
+}

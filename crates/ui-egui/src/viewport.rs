@@ -1564,6 +1564,7 @@ fn view_keys(
     app.ui.visual_style.hash(&mut h);
     app.preferences.weld_section_lines.hash(&mut h);
     app.preferences.vertex_markers.hash(&mut h);
+    app.preferences.show_seam_edges.hash(&mut h);
     // The cached ground AO receiver and the ellipse share the selected ground plane.
     app.preferences.ground_shadow_follows_model.hash(&mut h);
     // The level this window draws at, not the process-wide one another window may have set.
@@ -3647,6 +3648,10 @@ struct BodyDraw {
     /// ([`Mesh::triangle_sides`](solidcraft_engine::geom::Mesh::triangle_sides)), so its
     /// triangles show on the model. `None` for a body not set to show them and any other body.
     triangle_edge: Option<crate::gpu::PaletteIndex>,
+    /// The slot for a solid's seams (`Prefs::show_seam_edges`): the edges with the same face on
+    /// both sides, drawn as faint, thin lines wherever its other edges are. `None` while the
+    /// option is off and for a mesh body, which has no seams.
+    seam_edge: Option<crate::gpu::PaletteIndex>,
 }
 
 impl BodyDraw {
@@ -3673,6 +3678,7 @@ impl BodyDraw {
             .hash(&mut h);
         self.no_edges.hash(&mut h);
         self.triangle_edge.map(|s| s.0).hash(&mut h);
+        self.seam_edge.map(|s| s.0).hash(&mut h);
         self.shaded_bead.hash(&mut h);
         // The block holds the slot its box is tested under: another slot is another block.
         self.motion.hash(&mut h);
@@ -3766,12 +3772,26 @@ impl BodyDraw {
         }
         // A whole lit body's edges are drawn again from these lines; its markers are not edges.
         out.end_edges();
+        // Its seams, thin and faint, and not lit with its edges: they show where a face closes on
+        // itself, and are never picked. Drawn here for a placed copy too, whose other edges are its
+        // part's shared ones.
+        if let Some(slot) = self.seam_edge.filter(|_| edges && !self.wire) {
+            for e in m.edges.iter().enumerate().filter(|(ei, _)| !m.edge_visible(*ei)).map(|(_, e)| e) {
+                let mut points: Vec<Vec3> = e.iter().map(|p| placed(*p)).collect();
+                if self.edge_tol > 0.0 && points.len() > 2 {
+                    points = crate::edge_detail::simplify(&points, self.edge_tol);
+                }
+                for w in points.windows(2) {
+                    out.line(w[0].to_f32(), w[1].to_f32(), slot, FAINT_LINE_PX);
+                }
+            }
+        }
         // A mesh body's triangles: thinner and fainter than its outlines, and not lit with them.
         // Set on the body, they show in every visual style and with its edge lines hidden: the
         // switch is how its triangles are inspected, whatever else is drawn.
         if let Some(slot) = self.triangle_edge.filter(|_| !self.wire && m.triangles.len() <= TRIANGLE_LINES_MAX) {
             for [a, b] in m.triangle_sides() {
-                out.line(at(a), at(b), slot, TRIANGLE_LINE_PX);
+                out.line(at(a), at(b), slot, FAINT_LINE_PX);
             }
         }
         // Vertex markers follow the edges: drawn where they are, faint behind the model where
@@ -3788,8 +3808,8 @@ impl BodyDraw {
     }
 }
 
-/// How wide a mesh body's triangle lines are on the screen, in pixels: under the 1.3 px edges.
-const TRIANGLE_LINE_PX: f32 = 0.7;
+/// How wide a mesh body's triangle lines and a solid's seams are on the screen, in pixels: under the 1.3 px edges.
+const FAINT_LINE_PX: f32 = 0.7;
 
 /// The most triangles a mesh body may have for its triangle lines to be drawn: past that they
 /// fill the body in a solid grey on most views and only cost memory.
@@ -5029,8 +5049,8 @@ fn body_scene(
     // Vertex markers are an option (#7834), off by default.
     let markers = app.preferences.vertex_markers;
     let hidden_col = c4(wire_ink().gamma_multiply(0.35));
-    // A mesh body's triangle lines: its edges' colour, half seen through.
-    let triangle_col = c4((if shaded { tk.body_edge } else { wire_ink() }).gamma_multiply(0.4));
+    // A mesh body's triangle lines and a solid's seams: the edges' colour, half seen through.
+    let faint_col = c4((if shaded { tk.body_edge } else { wire_ink() }).gamma_multiply(0.4));
     // Every shown body, and the ones this scene takes. The arena and the appearance cache
     // keep every shown body, so a scene of some of them (a drag drawn as a layer) leaves the
     // others' slots and looks as they were.
@@ -5098,7 +5118,9 @@ fn body_scene(
                 // A mesh body set to show its triangle edges (`body.triangle_edges`) takes a slot of
                 // its own for them; no other body takes one.
                 let triangle_edge =
-                    if b.body.is_mesh() && s.doc.triangle_edge_bodies.contains(b.definition_name()) { arena.triangle_edge(&b.name) } else { None };
+                    if b.body.is_mesh() && s.doc.triangle_edge_bodies.contains(b.definition_name()) { arena.faint_edge(&b.name) } else { None };
+                // So does a solid while its seams are shown.
+                let seam_edge = if edges && app.preferences.show_seam_edges && !b.body.is_mesh() { arena.faint_edge(&b.name) } else { None };
                 let resolved = match appearance.bodies.get(&b.name) {
                     Some((key, resolved)) if *key == identity => resolved.clone(),
                     _ => {
@@ -5107,7 +5129,7 @@ fn body_scene(
                         resolved
                     }
                 };
-                (faded, slots, copy, triangle_edge, resolved)
+                (faded, slots, copy, triangle_edge, seam_edge, resolved)
             })
             .collect();
         // Every shown body has its entries, so only a larger map holds bodies no longer shown.
@@ -5140,7 +5162,7 @@ fn body_scene(
     let mut thread_markings = solidcraft_engine::cosmetic_threads::Markings::new(&st.threads);
     let bead_looks = if app.preferences.process_textures && shaded { s.weld_bead_looks() } else { Default::default() };
     let mut bead_pictures = BeadPictures::new();
-    for (b, (faded, slots, copy, triangle_edge, resolved)) in shown.into_iter().zip(keyed) {
+    for (b, (faded, slots, copy, triangle_edge, seam_edge, resolved)) in shown.into_iter().zip(keyed) {
         // What an Isolate hid, shown as its edges: faint edges, no faces, never from a plan or an
         // instance (whose faces those draw).
         let wire = wire_ghost(app, b);
@@ -5151,8 +5173,8 @@ fn body_scene(
         };
         set_palette_color(&mut arena, &mut sc.palette, slots.edge, at_display(if wire { ghost_edge() } else { edge_col }, display));
         set_palette_color(&mut arena, &mut sc.palette, slots.hidden_edge, at_display(hidden_col, display));
-        if let Some(slot) = triangle_edge {
-            set_palette_color(&mut arena, &mut sc.palette, slot, at_display(triangle_col, display));
+        if let Some(slot) = triangle_edge.or(seam_edge) {
+            set_palette_color(&mut arena, &mut sc.palette, slot, at_display(faint_col, display));
         }
         // Cosmetic thread markings are always shown (no setting since 2026-12-14). They fade as they
         // get small on the screen (`hatch_fade` in the shader), and have gone where a body is too
@@ -5385,6 +5407,7 @@ fn body_scene(
                 running_on: running_on.clone(),
                 values: None,
                 triangle_edge,
+                seam_edge,
             },
             None => BodyDraw {
                 name,
@@ -5411,6 +5434,7 @@ fn body_scene(
                 running_on,
                 values: thickness.map(|m| m.values.clone()),
                 triangle_edge,
+                seam_edge,
             },
         };
         sc.defer_block_edges &= !wire && triangle_edge.is_none() && body.mesh.triangle_count() > 0;
@@ -23413,6 +23437,7 @@ mod tests {
             running_on: Default::default(),
             values: None,
             triangle_edge: None,
+            seam_edge: None,
         };
         let lines = |d: &BodyDraw| {
             let block = build_block(std::slice::from_ref(d), true, &|d, out| d.build(out, true, true, false, false));
@@ -23506,6 +23531,7 @@ mod tests {
             running_on: Default::default(),
             values: None,
             triangle_edge: None,
+            seam_edge: None,
         };
         let build = |d: &BodyDraw, out: &mut crate::gpu::BlockBuilder| d.build(out, true, false, false, false);
         let all = 0..u32::try_from(3 * mesh.triangles.len()).unwrap();
@@ -27579,6 +27605,78 @@ mod tests {
         let colours = EdgeColours::new(&mut sc, t.hover_edge, t.hover_edge_halo);
         edge_lines(&mut sc, &[Vec3::new(0.0, 0.0, 0.0), Vec3::new(1.0, 0.0, 0.0)], colours, 1.5, &[]);
         assert!(!sc.hidden.is_empty(), "a single lit edge still shows where the model hides it");
+    }
+
+    /// The seams of every shown body and the segments they are drawn with.
+    fn seam_segments(app: &SolveApp) -> usize {
+        let world = crate::open_meshing::shown_world(app);
+        let seams = |m: &solidcraft_engine::geom::Mesh| {
+            m.edges.iter().enumerate().filter(|(i, _)| !m.edge_visible(*i)).map(|(_, e)| e.len() - 1).sum::<usize>()
+        };
+        world.bodies.iter().map(|b| seams(&b.mesh())).sum()
+    }
+
+    /// With Preferences › Graphics › Show seam edges on, the wall of a cylinder shows the line
+    /// where it closes on itself (#37275): fainter and thinner than its rims, in every style that
+    /// draws edges, never behind the model, and never picked. Off, the default, draws none.
+    #[test]
+    fn seam_edges_are_drawn_faintly_when_asked_and_never_picked() {
+        let mut app = cylinder_app();
+        app.ui.show_grid = false;
+        app.ui.ground_shadow = false;
+        app.fit_view();
+        assert!(!crate::prefs::Prefs::default().show_seam_edges, "off by default");
+        let seam = seam_segments(&app);
+        assert!(seam > 0, "a cylinder's wall has a seam");
+        let word = |line: &[u8; crate::gpu::LINE_SIZE], at: usize| u32::from_le_bytes(line[at..at + 4].try_into().unwrap());
+        for style in 0..4 {
+            app.ui.visual_style = style;
+            app.preferences.show_seam_edges = false;
+            let off_key = scene_key(&app);
+            let off = build_scene(&app).merged();
+            app.preferences.show_seam_edges = true;
+            assert_ne!(scene_key(&app), off_key, "style {style}: turning it on draws the view again");
+            let on = build_scene(&app).merged();
+            let old: std::collections::HashSet<_> = off.lines.as_chunks::<{ crate::gpu::LINE_SIZE }>().0.iter().map(|l| l[..24].to_vec()).collect();
+            let (rims, seams): (Vec<_>, Vec<_>) = on.lines.as_chunks::<{ crate::gpu::LINE_SIZE }>().0.iter().partition(|l| old.contains(&l[..24]));
+            assert_eq!(rims.len() * crate::gpu::LINE_SIZE, off.lines.len(), "style {style}: the other edges as before");
+            assert_eq!(seams.len(), if style == 1 { 0 } else { seam }, "style {style}: the seam where edges are drawn");
+            assert_eq!(on.hidden.len(), off.hidden.len(), "style {style}: not shown behind the model");
+            for line in seams {
+                let alpha = |line| on.palette.entries()[word(line, 24) as usize][3];
+                assert!(alpha(line) < alpha(rims[0]), "style {style}: fainter than a rim");
+                assert!(f32::from_bits(word(line, 28)) < 1.3, "style {style}: thinner than a rim");
+            }
+        }
+        app.ui.visual_style = 0;
+        let body = crate::open_meshing::shown_world(&app).bodies[0].clone();
+        let mesh = body.mesh();
+        let proj = projection(&app, Rect::from_min_size(Pos2::ZERO, vec2(800., 600.)));
+        for e in mesh.edges.iter().enumerate().filter(|(i, _)| !mesh.edge_visible(*i)).map(|(_, e)| e) {
+            let hits = pick_all(&app, &proj, proj.to_screen((e[0] + e[e.len() - 1]) * 0.5).unwrap());
+            assert!(!hits.iter().any(|h| matches!(h, Hit::Edge { .. })), "{hits:?}");
+        }
+        // A body whose edge lines are hidden (`body.edge_lines`) shows no seam either.
+        app.session.doc_mut().edgeless_bodies.insert(body.definition_name().to_string());
+        assert!(build_scene(&app).merged().lines.is_empty());
+    }
+
+    /// Every placement of a part shows its seam where it stands, also where the renderer draws the
+    /// placements' other edges from the part's shared ones (#37275).
+    #[test]
+    fn placed_copies_show_their_seams() {
+        let mut app = three_placed_parts(PARTS[1]);
+        let seam = seam_segments(&app);
+        assert!(seam >= 3, "one seam for each placement");
+        for shared in [false, true] {
+            app.viewport.gpu = app.viewport.gpu.map(|g| GpuTarget { edges: shared, ..g });
+            let lines = |app: &SolveApp| build_scene(app).blocks.iter().map(|b| b.bytes.lines.len() / crate::gpu::LINE_SIZE).sum::<usize>();
+            app.preferences.show_seam_edges = false;
+            let off = lines(&app);
+            assert_eq!(off == 0, shared, "the other edges are the part's shared ones");
+            app.preferences.show_seam_edges = true;
+            assert_eq!(lines(&app), off + seam, "shared edges {shared}");
+        }
     }
 
     /// A selected whole body is tinted and shows none of its hidden edges by default. With
