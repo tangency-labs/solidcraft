@@ -97,3 +97,19 @@ test("one complete EXR sequence is required before encoding; no PNG fallback or 
   }
   assert.equal(exportPlan(clip, source, { mode: "preview" }).format, "png");
 });
+test("missing animation receipts or readbacks cannot borrow a previous sequence's entries", () => {
+  const source = snapshot();
+  const clip = makeClip(source, { ...settings, frames: 3 });
+  const plan = exportPlan(clip, source, { mode: "final", qualification: authorization(clip) });
+  const rows = Array.from({ length: 3 }, (_, i) => receipt(plan, i));
+  const hashes = rows.map(row => row.sha256);
+  const missingMiddle = values => {
+    const partial = values.slice();
+    delete partial[1];
+    // Keep this fallback local to the test array.
+    return Object.setPrototypeOf(partial, values);
+  };
+  assert.throws(() => verifyFrameReceipts(plan, missingMiddle(rows), hashes), /Frame 1/);
+  assert.throws(() => verifyFrameReceipts(plan, rows, missingMiddle(hashes)), /Frame 1/);
+  assert.equal(verifyFrameReceipts(plan, rows, hashes), 3);
+});

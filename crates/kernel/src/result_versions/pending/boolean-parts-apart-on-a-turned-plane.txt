@@ -1,0 +1,1 @@
+boolean: patterns on a turned plane are united without intersecting parts that lie apart, so a pattern where two parts touch or overlap can list its pieces in another order and give a joined flat face another of its parts' axes; its shape is the same (#35333)

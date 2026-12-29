@@ -3555,6 +3555,55 @@ pub(crate) fn curve_runs_along(
     other_interval: &Extent1d,
     tol: f64,
 ) -> Result<bool> {
+    runs_along(
+        k,
+        (curve, interval),
+        (other, other_interval),
+        tol,
+        CoplanarCircles::prepare,
+    )
+}
+
+/// Not upstream (#41733): [`curve_runs_along`] without its acceptance allowance for two coplanar
+/// circles, so `true` means within `tol` for every kind of curve.
+///
+/// # Errors
+///
+/// Those of [`curve_runs_along`].
+pub(crate) fn curve_runs_along_strictly(
+    k: &Kernel,
+    curve: &Curve,
+    interval: &Extent1d,
+    other: &Curve,
+    other_interval: &Extent1d,
+    tol: f64,
+) -> Result<bool> {
+    runs_along(
+        k,
+        (curve, interval),
+        (other, other_interval),
+        tol,
+        |curve, other, tol| {
+            CoplanarCircles::prepare(curve, other, tol).map(|pair| CoplanarCircles {
+                allowance: 0.0,
+                ..pair
+            })
+        },
+    )
+}
+
+/// [`curve_runs_along`], the pair of coplanar circles, if the curves are one, from `circles`.
+///
+/// # Errors
+///
+/// Those of the evaluations and of the drops.
+fn runs_along(
+    k: &Kernel,
+    (curve, interval): (&Curve, &Extent1d),
+    (other, other_interval): (&Curve, &Extent1d),
+    tol: f64,
+    circles: impl Fn(&Curve, &Curve, f64) -> Option<CoplanarCircles>,
+) -> Result<bool> {
     let (t0, t1) = (interval.min(), interval.max());
     let (u0, u1) = (other_interval.min(), other_interval.max());
     let start = curve.evaluate_point(k, t0)?;
@@ -3571,7 +3620,7 @@ pub(crate) fn curve_runs_along(
         // form when their chords' enclosures are not tight enough
         if pieces_apart_bound(k, &mine, &piece, &theirs, [s0, s1], tol)?.is_some_and(|d| d < tol)
             || circle_pair
-                .get_or_insert_with(|| CoplanarCircles::prepare(curve, other, tol))
+                .get_or_insert_with(|| circles(curve, other, tol))
                 .as_mut()
                 .is_some_and(|pair| pair.arcs_within(curve, &piece, other, [s0, s1], tol))
         {
@@ -6679,6 +6728,21 @@ mod tests {
         );
         assert!(certified > tol, "the chords alone refuse: {certified:e}");
         assert!(curve_runs_along(&k, &boss, &piece, &edge, &edge_piece, tol).expect("run"));
+    }
+
+    /// The strict form has no allowance: it refuses that arc, whose gap is above the band by less
+    /// than the coordinates' resolution, and proves it with a band just above the gap.
+    #[test]
+    fn an_arc_past_the_band_by_a_rounding_does_not_run_along_strictly() {
+        let k = Kernel::default();
+        let tol = 2.0e-5;
+        let (boss, edge) = boss_and_edge(&k, 2.33002);
+        let (piece, edge_piece) = apex_piece(&k, &boss, &edge, tol);
+        let strictly = |tol: f64| {
+            curve_runs_along_strictly(&k, &boss, &piece, &edge, &edge_piece, tol).expect("run")
+        };
+        assert!(!strictly(tol));
+        assert!(strictly(tol + 1.0e-14));
     }
 
     /// #18065: the closed form refuses a real defect near the accepted case: the boss's centre
