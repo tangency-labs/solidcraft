@@ -62,9 +62,9 @@ use solidcore::blend::blend_refusal::{
 };
 use solidcore::blend::blend_setback::keep_curved_fills;
 use solidcore::blend::chain_seams::{
-    seam_turns_for_open_round, seam_turns_off_chain, seam_turns_off_chain_ends, seams_back,
-    sphere_seam_turns_off_chain, sphere_seam_turns_off_corners, sphere_seam_turns_onto_pole_edges,
-    turn_seams, TurnedSeam,
+    blend_over_pole, seam_turns_for_open_round, seam_turns_off_chain, seam_turns_off_chain_ends,
+    seams_back, sphere_seam_turns_off_chain, sphere_seam_turns_off_corners,
+    sphere_seam_turns_onto_pole_edges, turn_seams, BlendReach, TurnedSeam,
 };
 use solidcore::blend::chain_touches::{split_smooth_touches, touches_smooth_edges};
 use solidcore::blend::chamfer_side::{
@@ -634,6 +634,25 @@ enum Section<'a> {
 impl Section<'_> {
     const fn chamfer(self) -> bool {
         matches!(self, Section::Chamfer { .. })
+    }
+
+    /// How far the largest of these sizes reaches from its edge, a chamfer's setback at a right
+    /// wedge.
+    fn reach(self) -> BlendReach {
+        let largest = |sizes: &[f64]| sizes.iter().copied().fold(0.0, f64::max);
+        match self {
+            Section::Round(sizes) | Section::Curvature(sizes) => BlendReach::Ball(largest(sizes)),
+            Section::Variable(size) => BlendReach::Ball(size),
+            Section::Chord(sizes) => {
+                BlendReach::Setback(ChamferSize::Chord(largest(sizes)).right_wedge_reach())
+            }
+            Section::Conic { sizes, .. } | Section::Chamfer { sizes, .. } => BlendReach::Setback(
+                sizes
+                    .iter()
+                    .map(ChamferSize::right_wedge_reach)
+                    .fold(0.0, f64::max),
+            ),
+        }
     }
 }
 
@@ -1979,11 +1998,12 @@ fn pass_from_seam(
     if turns.is_empty() && spheres.is_empty() {
         return crate::attempts::run_nested("ops.pass", || pass_on(k, b, p, stopped, &[], None));
     }
-    // the failures a turn answers: a rail across a cylinder's or (#22901) a sphere's seam, or
+    // the failures a turn answers: a rail across a cylinder's seam (with cylinders to turn), or
     // (#25576) a round's end on a sphere across its seam (with spheres to turn)
-    let answered =
-        |e: &Error| seam_crossing(e) || (!spheres.is_empty() && side_face_across_seam(e));
-    // (#22901) a chamfer whose rail crosses a sphere's seam can also build, without most of its
+    let answered = |e: &Error| {
+        (!turns.is_empty() && seam_crossing(e)) || (!spheres.is_empty() && side_face_across_seam(e))
+    };
+    // (#22901) a rail across a sphere's seam is refused, or a chamfer builds without most of its
     // band: seen by the seam, which that band cuts and one clear of it leaves as it was
     let seams = sphere_seams(k, b, &spheres)?;
     let as_given = if seams.is_empty() {
@@ -2000,29 +2020,35 @@ fn pass_from_seam(
     })?;
     let failed = match &first {
         Err(Refused::Error(e)) if answered(e) => e.clone(),
-        Ok(_) => {
-            let Some(as_given) = as_given else {
+        _ => {
+            let crossed = match &first {
+                Ok(_) => !seams_stand(b, &seams)?,
+                Err(Refused::Error(e)) => seam_crossing(e),
+                Err(_) => false,
+            };
+            let Some(as_given) = as_given.filter(|_| crossed) else {
                 return Ok(first);
             };
-            if seams_stand(b, &seams)? {
-                return Ok(first);
-            }
             let trim = p.trim;
             let as_made = PassState::of(k, b, stopped, trim)?;
             as_given.put_back(k, b, stopped, trim);
-            let turned =
-                crate::attempts::run_nested("ops.pass.turning_crossed_sphere_seams", || {
-                    pass_turning_seams_sound(k, b, p, stopped, spheres)
-                });
-            match turned {
-                Ok(Ok(made)) => return Ok(Ok(made)),
-                Err(e) if e.is_cancelled() => return Err(e),
-                Ok(Err(_)) | Err(_) => {}
+            let off = off_poles(k, b, &p, spheres)?;
+            if !off.is_empty() {
+                let turned =
+                    crate::attempts::run_nested("ops.pass.turning_crossed_sphere_seams", || {
+                        pass_turning_seams_sound(k, b, p, stopped, off)
+                    });
+                match turned {
+                    Ok(Ok(made)) => return Ok(Ok(made)),
+                    Err(e) if e.is_cancelled() => return Err(e),
+                    Ok(Err(_)) | Err(_) => {}
+                }
             }
+            // the first pass's result with all it left behind: the passes after a refusal go by
+            // where it stopped
             as_made.put_back(k, b, stopped, trim);
             return Ok(first);
         }
-        _ => return Ok(first),
     };
     *stopped = given;
     crate::session::note_back(note);
@@ -2042,6 +2068,28 @@ fn pass_from_seam(
     *stopped = given;
     crate::session::note_back(note);
     Ok(Err(Refused::Error(failed)))
+}
+
+/// The `turns` of the spheres whose pole the blend does not lie over ([`blend_over_pole`],
+/// #22901): over it the seam ends however the sphere is turned, and the turned pass can take
+/// minutes to be refused.
+///
+/// # Errors
+/// Those of [`blend_over_pole`].
+fn off_poles(
+    k: &Kernel,
+    b: &mut Brep,
+    p: &Pass<'_>,
+    turns: Vec<(FaceId, TurnedSeam)>,
+) -> solidcore::Result<Vec<(FaceId, TurnedSeam)>> {
+    let reach = p.section.reach();
+    let mut off = Vec::new();
+    for (f, turn) in turns {
+        if !blend_over_pole(k, b, f, p.edges, reach)? {
+            off.push((f, turn));
+        }
+    }
+    Ok(off)
 }
 
 /// A body and what a pass on it leaves behind besides it, as [`kept_or_put_back`] lists them.

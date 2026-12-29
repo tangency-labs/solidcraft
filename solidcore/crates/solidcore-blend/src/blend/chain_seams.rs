@@ -33,12 +33,14 @@
 //! gap the chain's arcs leave (the notch's). The blend's caller makes that turn only after that
 //! failure, after one of a rail across a seam, or where the blend built but cut the sphere's seam:
 //! a chamfer whose rail crosses the seam twice between two points of a closed rim can build with
-//! most of its band missing (solidcraft#22901). It keeps the pass only where its result is as
-//! sound as its input: a small ball's trim curves, made again on the turned sphere, can come out
-//! with coincident control points (the cone's case above), and that round keeps its refusal. Its
-//! seam is not put back after the blend ([`seams_back`] puts back
-//! cylinders): back at the old ruling it would cross the round's end again, as
-//! [`crate::blend::seam_pieces`] leaves its turns.
+//! most of its band missing (solidcraft#22901). In the last two cases it leaves out a sphere whose
+//! pole the blend lies over ([`blend_over_pole`]): the seam ends there however the sphere is
+//! turned, and the turned pass can take minutes to be refused. It keeps the pass only where its
+//! result is as sound as its input: a small ball's trim curves, made again on the turned sphere,
+//! can come out with coincident control points (the cone's case above), and that round keeps its
+//! refusal. Its seam is not put back after the blend ([`seams_back`] puts back cylinders): back at
+//! the old ruling it would cross the round's end again, as [`crate::blend::seam_pieces`] leaves
+//! its turns.
 //!
 //! | Rust                      | What                                                       |
 //! |---------------------------|------------------------------------------------------------|
@@ -47,6 +49,7 @@
 //! | [`sphere_seam_turns_off_corners`] | a sphere whose seam ends at a corner of the chain, turned about its axis so the seam leaves it (T-7759) |
 //! | [`sphere_seam_turns_onto_pole_edges`] | a sphere with a seam at a pole the chain reaches, turned so its seam runs along an edge of the chain there |
 //! | [`seam_turns_off_chain_ends`] | a cylinder the chain lies or ends on, turned so its seam is as far from the chain's ends as it goes (solidcraft#41231) |
+//! | [`blend_over_pole`]       | whether a blend of the chain lies over a pole of a sphere, which no turn takes its seam off |
 //! | [`turn_seams`]            | those turns made ([`turn_seam`])                           |
 //! | [`seams_back`]            | the turned seams put back once the blend has built         |
 //! | [`analytic_seam_in_gap`]  | a cylinder, cone, sphere, torus or other surface of revolution turned so its seam lies in the middle of the widest gap the chain's edges leave ([`seam_into_widest_gap`]) |
@@ -84,13 +87,18 @@
 //!
 //! Deviations: none (not a port). No recursion.
 
+use crate::blend::fillet_overflow::distance_to_surface;
+use crate::blend::fillet_solver::p5::is_concave_edge;
 use crate::curve::curve::{Curve, CurveKind};
 use crate::curve::step_edge::{edge_interval, EdgeVertices};
 use crate::error::{Result, SolidError};
 use crate::geom::axis2_placement::Axis2Placement;
 use crate::geom::extent1d::Extent1d;
 use crate::kernel::Kernel;
-use crate::math::{det, PI};
+use crate::math::{det, Point3, PI};
+use crate::nurbs::knots::Side;
+use crate::prism::measure::outward_is_natural;
+use crate::query::edge::closest_point;
 use crate::surface::spline_seam::spline_seam_at;
 use crate::surface::step_seam::seam_into_widest_gap;
 use crate::surface::step_window::{has_exact_nurb, BoundaryEdge};
@@ -147,6 +155,118 @@ pub fn sphere_seam_turns_off_chain(
     chain: &[EdgeId],
 ) -> Result<Vec<(FaceId, TurnedSeam)>> {
     chain_seam_turns(k, b, chain, false, true)
+}
+
+/// How far a blend reaches from its chain, for [`blend_over_pole`].
+#[derive(Clone, Copy, Debug)]
+pub enum BlendReach {
+    /// A round's: its ball's radius.
+    Ball(f64),
+    /// A chamfer's: its setback along the face.
+    Setback(f64),
+}
+
+/// Whether a blend of the chain `chain` lies over a pole of the sphere face `f` that is a vertex
+/// of the face (#22901). Every seam of the sphere ends there whichever way it is turned about its
+/// axis, so no turn takes the seam out of such a blend. A round lies over the pole where its ball,
+/// touching the sphere there on the round's side, reaches into the face across the chain, however
+/// the two faces meet; a chamfer where an edge of the chain passes nearer to the pole than its
+/// setback. `false` for a face that is no sphere, and where the round's side is not known (an
+/// open sheet).
+///
+/// # Errors
+/// Those of the topology walks, the convexity test and the distances.
+pub fn blend_over_pole(
+    k: &Kernel,
+    b: &mut Brep,
+    f: FaceId,
+    chain: &[EdgeId],
+    reach: BlendReach,
+) -> Result<bool> {
+    let Some(surface) = b.face(f)?.surface.clone() else {
+        return Ok(false);
+    };
+    let SurfaceKind::Sphere(sphere) = surface.kind() else {
+        return Ok(false);
+    };
+    let position = *sphere.base().position();
+    let centre = position.origin();
+    let edges = face4::edges(b, f, None, false, None)?;
+    let mut poles = Vec::new();
+    for &e in &edges {
+        let (start, end) = edge::start_end_vertices(b, e)?;
+        for v in [start, end].into_iter().flatten() {
+            let at = vertex::point(b, v)?;
+            if angle_about(&position, at).is_none() && !poles.contains(&at) {
+                poles.push(at);
+            }
+        }
+    }
+    for at in poles {
+        for &c in chain.iter().filter(|c| edges.contains(c)) {
+            let Some(near) = edge_closest(k, b, c, at)? else {
+                continue;
+            };
+            let radius = match reach {
+                BlendReach::Setback(setback) => {
+                    if near.0 < setback {
+                        return Ok(true);
+                    }
+                    continue;
+                }
+                BlendReach::Ball(radius) => radius,
+            };
+            // the other pole is on the sphere's far side from this edge
+            if (near.1 - centre).dot(at - centre) <= 0.0 {
+                continue;
+            }
+            let Some(outward) = outward_radial(k, b, f, &surface, centre)? else {
+                continue;
+            };
+            // the ball lies in the material at a convex edge, outside it at a concave one
+            let inward = outward != is_concave_edge(k, b, c)?;
+            let along = (at - centre).unitize()?;
+            let ball = at + along * if inward { -radius } else { radius };
+            for g in edge::faces(b, c, None)? {
+                if g != f && distance_to_surface(k, b, g, ball)? < radius {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Whether the sphere face `f`'s outward normal (out of the material) points away from the
+/// sphere's `centre`; `None` for a face that does not part material from void.
+fn outward_radial(
+    k: &Kernel,
+    b: &Brep,
+    f: FaceId,
+    surface: &Surface,
+    centre: Point3,
+) -> Result<Option<bool>> {
+    let Some(natural) = outward_is_natural(b, f) else {
+        return Ok(None);
+    };
+    let uv = surface.natural_uv_domain_with_nurb(k)?.evaluate(0.5, 0.5);
+    let radial = surface.evaluate_point(k, uv)? - centre;
+    let normal = surface.evaluate_normal(k, uv, Side::Left, Side::Left)?;
+    Ok(Some((normal.dot(radial) > 0.0) == natural))
+}
+
+/// The distance from `p` to the edge `e` and the edge's point there; `None` where none is found.
+fn edge_closest(k: &Kernel, b: &Brep, e: EdgeId, p: Point3) -> Result<Option<(f64, Point3)>> {
+    let Some(near) = closest_point(k, b, e, p)? else {
+        return Ok(None);
+    };
+    let Some(curve) = edge::curve(b, e)? else {
+        return Ok(None);
+    };
+    Ok(Some((
+        near.distance,
+        curve.evaluate_point(k, near.parameter)?,
+    )))
 }
 
 /// (T-7759) The turns the spheres beside the chain `chain` take where the sphere's seam ends at

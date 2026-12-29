@@ -26,6 +26,7 @@ use common::{all_fixes, edge_at, kernel_copy, rel, volume};
 use solidcore::topology::edge;
 use solidcore_ops::affine::rotation;
 use solidcore_ops::boolean::boolean;
+use solidcore_ops::cancel::{self, CancelToken};
 use solidcore_ops::{
     blend, make_box, make_cylinder, make_sphere, Blend, Body, BooleanOp, CheckLevel, Corners,
 };
@@ -378,5 +379,45 @@ fn a_blend_on_a_rim_beside_the_balls_seam_is_the_one_on_a_rim_away_from_it() {
             (beside / away - 1.0).abs() < 1e-5,
             "{op:?}, {kind:?}: {beside} beside the seam, {away} away from it"
         );
+    }
+}
+
+/// The most cancellation polls a refused round takes in
+/// [`a_round_over_the_balls_pole_is_refused_without_turning_the_ball`]: 19,112 and 12,420 there,
+/// and 89,279 and 41,680 with the ball turned as well.
+const MOST_POLLS: u64 = 30_000;
+
+/// #22901: a bore's rim nearer to the ball's pole than the round's size. The round lies over the
+/// pole, where the ball's seam ends however the ball is turned, so the turn is not tried: its pass
+/// took up to minutes to be refused like the pass before it.
+#[test]
+fn a_round_over_the_balls_pole_is_refused_without_turning_the_ball() {
+    all_fixes();
+    for (ball, bore, off, turn, r) in [
+        (94.45, 30.698, 31.17, 252.17_f64, 0.9209),
+        (32.384, 13.182, 13.402, 155.92, 1.0546),
+    ] {
+        let (s, c) = turn.to_radians().sin_cos();
+        let cylinder = make_cylinder([off * c, off * s, -3.0 * ball], bore, 6.0 * ball).unwrap();
+        let part = boolean(
+            make_sphere([0.0; 3], ball).unwrap(),
+            cylinder,
+            BooleanOp::Subtract,
+        )
+        .unwrap()
+        .unwrap();
+        // the rim's point nearest the ball's axis
+        let near = off - bore;
+        let at = [near * c, near * s, (ball * ball - near * near).sqrt()];
+        let edge = common::nearest_edge(&part, at);
+        let whole = volume(&part);
+        let counted = CancelToken::after_polls(u64::MAX);
+        let made = cancel::within(&counted, || {
+            blend(&part, Blend::Round, &[edge], &[r], &[], Corners::Filled)
+        });
+        assert!(made.is_err(), "ball {ball}: {made:?}");
+        let polls = counted.polls().unwrap();
+        assert!(polls < MOST_POLLS, "ball {ball}: {polls} polls");
+        assert!(rel(volume(&part), whole) < 1e-12, "ball {ball}");
     }
 }
