@@ -1170,7 +1170,7 @@ impl Follow<'_> {
                 points.push(start.p.to_array());
             }
             let inner = hermite::cubic_inner(start.p, start.d, end.p, end.d, t1 - t0);
-            points.extend(inner.map(|p| p.to_array()));
+            points.extend(inner.map(Vec3::to_array));
         }
         points.push(last.ends[1].p.to_array());
         knots.extend([b; 4]);
