@@ -56,6 +56,7 @@ Before the first build call, write a table: what must be true, the command that 
 **Mass and stability**
 - `assembly.mass_properties {}`: mass, centre of mass and inertia per occurrence and per rigid group. Hidden bodies count, here and in `measure`: to leave them out, add up the `mass_g` that `measure` gives for the bodies whose `visible` in `inspect_design` is `true` (a body has the same `name` in both replies).
 - `assembly.stability {"contacts":[{"point":[x,y,z]}, ...], "study":..., "payload":{"mass_kg":..., "point":[x,y,z]}}`: `stable`, `margin_mm` (negative outside the support polygon) and, with a study, the margin at every sample.
+- `inspect.installation_steps {"steps":[{"action":"install","parts":["Beam:1"],"moves":[[0,0,-80]]}, ...], "supports":[{"name":"jack","part":"Jack:1"}]}` checks an order of assembly or removal step by step: `first_unsupported` is the first step that leaves a part with nothing that holds it, even if everything stands at the end, and `first_blocked` the first where a part or the `grip` it is carried with doesn't get through. Read each step's `groups` (`state`, `margin_mm`, `rests_on`, `lost`), `path[].stopped_by`, `unchecked` and `not_checked`. `unresolved` is not a pass. Parts put in one after the other are one piece only from a `fasten` step on. It says nothing about strength, friction, clamping force or motion.
 
 **Manufacturability**
 - `inspect.machinability {"bodies":[...], "machine":"3plus2", "min_internal_radius_mm":3, "tool_diameters_mm":[6,10]}`: `summary.errors`, `summary.machinable_in_setups`, and each `issues` entry with its `location`. Only planes and cylinders are judged for undercuts: read `unjudged_faces` (cone, sphere, torus and spline faces) and `warnings` before trusting `machinable_in_setups`.
@@ -98,6 +99,7 @@ Base grounded; J1 revolute about Z (±170°), J2 shoulder and J3 elbow revolute 
 | Machinable | `inspect.machinability {"bodies":["UpperArm","Forearm"],"machine":"3plus2","tool_diameters_mm":[6,10]}` | `summary.errors` 0, `machinable_in_setups` true |
 | Walls | `inspect.thickness {"min":"3 mm"}` | `complete` is true and `thinnest.thickness` at least 3 |
 | Bearing bores | `inspect.holes {"body":"UpperArm"}` | diameters and centres from your plan |
+| Goes together | `inspect.installation_steps` with the steps, their `moves`, supports and grips | `status: ok`, and `not_checked` holds only what you left out on purpose |
 | Doesn't tip | `assembly.stability` with the base's feet as `contacts`, the study, `"payload": {"mass_kg":2, ...}` | `stable` at every sample, `margin_mm` above your margin |
 
 ## Report

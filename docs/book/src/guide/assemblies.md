@@ -1263,6 +1263,72 @@ out. Standard parts already placed (a washer's hole) are left out unless named i
 Walls that are not one cylinder or cone — a hole another feature has cut into, or a tapped
 hole with its threads modelled — are not found.
 
+## Check installation steps
+
+Everything can stand at the end and still have fallen over on the way there. **Check
+Installation Steps** (`inspect.installation_steps`) goes through an order of assembly or
+removal steps and names the first one that leaves a part with nothing that holds it
+(`first_unsupported`), and the first one where a part, or the gripper that carries it, does
+not get through (`first_blocked`). It changes nothing in the design.
+
+A deck is lowered onto its back foot, let go, and only then propped at the front:
+
+```json
+{"command": "inspect.installation_steps", "params": {
+  "fixed": ["Back foot"],
+  "supports": [{"name": "prop", "part": "Front foot"}],
+  "steps": [
+    {"action": "install", "parts": ["Deck"], "moves": [[0, 0, -60]], "keep_hold": true},
+    {"action": "release", "parts": ["Deck"]},
+    {"action": "place_support", "supports": ["prop"]}
+  ]}}
+```
+
+The reply has `first_unsupported: 1`: once let go, the deck `rests_on` the back foot alone and
+its `margin_mm` is negative, since its centre of mass lies that far outside its contacts.
+`with_support` says that with the prop in place it would stand, and with how much to spare.
+
+**Steps.** `install` and `remove` bring parts in and take them out, `hold` and `release` take
+hold and let go, `fasten` and `unfasten` make parts one rigid piece or take them apart, and
+`place_support` and `remove_support` do so with the temporary supports listed in `supports`.
+A part whose first step is `install` is not there before it. Grounded parts that no step moves
+are fixtures, as are the ones in `fixed`. Rigid joints of the design hold what is there at the
+start together; parts put in one after the other are joined only by a `fasten` step.
+
+**What holds a part** is read off the flat faces that lie on each other. Where the contact is
+something else, or isn't modelled, give its points in `contacts`. Each group that doesn't stand
+is reported as `falls` (its contacts can't carry its weight), `free` (it touches nothing that
+is held up) or `unresolved` (it can't be told from the contacts, for example of a round bar on
+a table, and `why` says so). `lost` names what held it before the step.
+
+**The way in and out** is a list of straight `moves` in world mm. An installed part moves along
+them to its place in the design, a removed one from there. Add a `grip` to check what carries
+it, given as boxes (`min`, `max`) or as parts of the design, where they hold the part at its
+place:
+
+```json
+{"action": "install", "parts": ["Bar"], "moves": [[0, 0, -60]], "grip": {
+  "jaws": [
+    {"name": "left jaw", "min": [-7, -4, 8], "max": [-4, 4, 16], "open": [-2, 0, 0]},
+    {"name": "right jaw", "min": [4, -4, 8], "max": [7, 4, 16], "open": [2, 0, 0]}],
+  "approach": [[0, 0, -40]],
+  "withdraw": [[0, 0, 40]]}}
+```
+
+`path` lists the approach, the grip, the carrying, the release and the way back, with what
+each was `stopped_by`. The jaws may touch only the parts they hold (or the ones in `on`), and
+no longer once they are open. What you leave out is listed under `not_checked`, and pairs that
+could not be measured, such as a mesh in the way, under `unchecked`; the step is then
+`unresolved` and the ones after it are still checked.
+
+**After a change**, send the `basis` of each step of an earlier reply as `previous`. The checks
+that another grip, another order or a changed part affects come back under `invalidated`.
+
+The check looks at one moment at a time, at rest and without friction. A margin above 0 says
+that the parts stand where they are. It says nothing about strength, friction, the force of a
+clamp or a gripper, or about what happens when something is pushed, tilted or moved quickly.
+Turns on the way in are not checked. It takes up to 64 steps and 256 bodies.
+
 ## Finding things in the browser
 
 The magnifier in the Browser panel's header (or Ctrl+F with the pointer over the browser, unless you gave Ctrl+F to a command) opens a
