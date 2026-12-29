@@ -1874,6 +1874,22 @@ impl Body {
         }
     }
 
+    /// A box `[[u0, u1], [v0, v1]]` that holds the whole of face `face` (canonical index) on the
+    /// parameters of its surface as [`Body::face_exact`] gives it (`form` where there is one,
+    /// else `surface`). It may be larger than the face, or fit it tightly; solidcore's own is the
+    /// record's `domain`. [`crate::face_parameter_span`] works out the tight one. `None` past the
+    /// body's faces. A body another kernel holds asks its kernel
+    /// ([`solidcraft_kernel_api::HeldBody::face_domain`]) and reads its record (counted here)
+    /// only when its kernel gives no topology or no answer.
+    #[track_caller]
+    pub fn face_domain(&self, face: usize) -> Option<[[f64; 2]; 2]> {
+        match self.held_item_answer("face domain", face, crate::topology::Numbering::face_id, |b, id| b.face_domain(id)) {
+            Err(()) => None,
+            Ok(Some(domain)) => Some(domain),
+            Ok(None) => self.record().faces.get(face).map(|f| f.domain),
+        }
+    }
+
     /// Which way face `face` (canonical index) faces: `true` when its normal out of the
     /// material is the normal of its surface ([`Body::face_exact`]'s `surface`), `false` when
     /// the reverse. `None` past the body's faces, or when the side cannot be read. A body
@@ -5471,6 +5487,32 @@ impl Body {
             Err(()) => Some(Err(KernelError::Invalid(format!("stored edge pick: edge {edge} is past the body's edges")))),
             Ok(found) => found.map(|near| Ok(near.is_some_and(|(_, distance)| distance <= allowance))),
         }
+    }
+
+    /// An extrusion's edge pick as the kernel holding this body answers it, with the face
+    /// numbered into the body's order. Only an absent answer leaves the pick to the record.
+    pub fn held_edge_end(&self, point: [f64; 3], direction: [f64; 3], tolerance: f64) -> Option<Result<solidcraft_kernel_api::points::EdgeEnd>> {
+        use solidcraft_kernel_api::points::EdgeEnd;
+
+        let held = self.held_body()?;
+        guard("edge pick", || {
+            if !point.iter().all(|v| v.is_finite())
+                || solidcore_ops::unit_direction(direction).is_none()
+                || !(tolerance > 0.0 && tolerance < solidcore_ops::pick::MAX_TOLERANCE)
+            {
+                return Err(KernelError::Invalid("edge pick: invalid point, direction or tolerance".into()));
+            }
+            let answer = held.edge_end(point, direction, tolerance).transpose().map_err(KernelError::from)?;
+            let Some(EdgeEnd::Face(id)) = answer else { return Ok(answer) };
+            // Without topology, the id is already a record index, as for a ray.
+            // Check any supplied count without exporting a body just to count its faces.
+            let face = self
+                .held_face_index(id)
+                .filter(|&i| held.counts().is_none_or(|(faces, _)| i < faces))
+                .ok_or_else(|| KernelError::Invalid(format!("edge pick: the body has no face {id}")))?;
+            Ok(Some(EdgeEnd::Face(face)))
+        })
+        .transpose()
     }
 
     /// The allowance of a stored pick at `point` on a body another kernel holds, from the box and
