@@ -3116,17 +3116,18 @@ impl<'t> Assembly<'t> {
         // The areas the loops' pcurves enclose, each within bounds the kernel proves: which loop
         // is the largest and which way each runs are decided by them, as the record check and
         // Repair decide a loop's sense, never by samples (the chords of a thin ring's long arc can
-        // fall past its other side). A loop they don't decide is left the way the file has it.
+        // fall past its other side). A loop they don't decide is left the way the file has it,
+        // and turned only with the whole face.
         let areas = loop_areas(&edge_loops, &pcs, periods, &[])?;
         let clockwise = |i: usize| areas.get(i).copied().flatten().and_then(|a| a.clockwise());
         let all_close = areas.iter().all(Option::is_some);
         let face = self.faces.get_mut(fi).ok_or("face reference")?;
         let marked = face.outer.and_then(|o| positions.iter().position(|p| *p == o));
         // Certainly the largest; else the file's own outer bound; else, with nothing better, the
-        // largest measured.
+        // one proved to enclose the most at least.
         let largest = largest_loop(&areas).or(marked).or_else(|| {
-            let middle = |a: LoopArea| a.size().iter().sum::<f64>();
-            areas.iter().enumerate().filter_map(|(i, a)| a.map(|a| (i, middle(a)))).max_by(|a, b| a.1.total_cmp(&b.1)).map(|(i, _)| i)
+            let least = |a: LoopArea| a.size()[0];
+            areas.iter().enumerate().filter_map(|(i, a)| a.map(|a| (i, least(a)))).max_by(|a, b| a.1.total_cmp(&b.1)).map(|(i, _)| i)
         });
         let outer = match (marked, largest) {
             // A marked outer loop that closes in (u, v) but another encloses more: that one.

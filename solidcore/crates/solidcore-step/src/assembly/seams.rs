@@ -2692,22 +2692,23 @@ impl Assembly<'_> {
         let tip = ax.poles.iter().flatten().next().copied();
         let about = Perpendicular::about(tip.unwrap_or(ax.origin), ax.z);
         let mut areas = Vec::new();
-        let within = |area: f64, error: f64| Some(LoopArea { lo: area - error, hi: area + error, cells: 0 });
-        let (mut round, mut turns, mut area, mut error) = (Vec::new(), 0, 0.0, 0.0);
+        let bounds = |area: Ivl| Some(LoopArea { lo: area.lo, hi: area.hi, cells: 0 });
+        let (mut round, mut turns, mut area) = (Vec::new(), 0, Ivl::from(0.0));
         // A slit encloses nothing: the wall's seam, written as a bound of its own.
         for (li, l) in loops.iter().enumerate().filter(|(_, l)| !super::seam_only(l)) {
             let s = self.sweep(l, &about)?;
+            let swept = Ivl::from(s.area) + Ivl::new(-s.error, s.error);
             if s.turns == 0 {
-                areas.push((vec![li], within(s.area, s.error)));
+                areas.push((vec![li], bounds(swept)));
             } else {
                 round.push(li);
-                (turns, area, error) = (turns + s.turns, area + s.area, error + s.error);
+                (turns, area) = (turns + s.turns, area + swept);
             }
         }
         match (round.len(), turns) {
             (0, _) => {}
-            (2, 0) => areas.push((round, within(area, error))),
-            (1, 1 | -1) if tip.is_some() => areas.push((round, within(area, error))),
+            (2, 0) => areas.push((round, bounds(area))),
+            (1, 1 | -1) if tip.is_some() => areas.push((round, bounds(area))),
             _ => return None,
         }
         Some(areas)
@@ -2814,7 +2815,8 @@ impl Assembly<'_> {
                 gap = gap.max(off);
                 length += along;
             }
-            strips.push(gap * length * scale);
+            // (rounded up, with the scale's and the products' rounding)
+            strips.push(gap * length * scale * (1.0 + gamma(32)));
         }
         // The loop could lie anywhere within its gap: a strip that wide along it is not known.
         self.areas_on(surface, edge_loops, &forms, &strips)
@@ -5267,14 +5269,16 @@ fn nurbs_form(curve: &BCurve, interval: [f64; 2]) -> Option<(BCurve, [f64; 2])> 
 /// Move a NURBS curve square onto the plane through `origin` with unit `normal`, control point by
 /// control point: the curve's own projection, since that is affine. Returns how far off the plane
 /// its control points were at most, so no point of the curve was further, and the length of their
-/// polygon, which the curve's is no longer than. `None` for a curve in no NURBS form.
+/// polygon, which the curve's is no longer than, each rounded up. `None` for a curve in no NURBS
+/// form.
 fn on_plane(curve: &mut BCurve, origin: Vec3, normal: Vec3) -> Option<(f64, f64)> {
-    let (mut gap, mut length, mut last) = (0.0_f64, 0.0, None::<Vec3>);
+    let (mut gap, mut length, mut last, mut points_placed) = (0.0_f64, 0.0, None::<Vec3>, 0_usize);
     let mut place = |p: Vec3| {
         let off = (p - origin).dot(normal);
         let foot = p - normal * off;
-        gap = gap.max(off.abs());
+        gap = gap.max(off.abs() + gamma(16) * (p - origin).len());
         length += last.replace(foot).map_or(0.0, |l| (foot - l).len());
+        points_placed += 1;
         foot
     };
     match curve {
@@ -5291,6 +5295,7 @@ fn on_plane(curve: &mut BCurve, origin: Vec3, normal: Vec3) -> Option<(f64, f64)
         }
         _ => return None,
     }
+    let length = length * (1.0 + gamma(points_placed.saturating_add(16)));
     (gap.is_finite() && length.is_finite()).then_some((gap, length))
 }
 

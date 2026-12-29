@@ -1769,6 +1769,7 @@ fn a_dense_polynomial_loop_takes_one_cell_per_span() {
     let (p, r) = (area(&polynomial), area(&rational));
     assert!(p.lo > 0.99 * circle && p.hi < circle, "area {p:?} against the circle's {circle}");
     assert!(p.lo <= r.hi && r.lo <= p.hi, "{p:?} against {r:?}");
+    assert!(p.hi - p.lo < 1e-3 * circle && r.hi - r.lo < 1e-3 * circle, "bounds {p:?} and {r:?}");
     assert_eq!((p.cells, r.cells), (spans, spans), "cells of the polynomial and the rational loop");
 }
 
