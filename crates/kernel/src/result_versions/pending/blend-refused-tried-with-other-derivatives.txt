@@ -1,0 +1,1 @@
+blend: a variable round, or a chamfer beside a sliver of a spline face, that was refused can now build, on a second try with that face's derivatives taken the other way (#40024)

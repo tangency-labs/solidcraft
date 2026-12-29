@@ -1605,7 +1605,9 @@ thread_local! {
 ///
 /// Only `Some(true)` is taken as it is. A result it does not pass goes to the level-2 check
 /// as before, which names the test the result fails (or keeps it), so a judge can only spare
-/// a check, never refuse a result the check passes.
+/// a check, never refuse a result the check passes. Two results it fails are not taken
+/// all the same: a blend at a size a refusal would name, and one built only with a seam turned
+/// after the blend was refused (solidcraft#43145).
 #[derive(Clone, Copy)]
 pub struct FinishJudge(pub fn(Body) -> Option<bool>);
 
