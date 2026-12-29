@@ -1,0 +1,1 @@
+blend: two-distance and distance-and-angle chamfers close their corners with a facet when asked

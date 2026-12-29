@@ -426,7 +426,7 @@ fn any_auto(turn: Turn, edge_turns: &[EdgeTurn]) -> bool {
     }
 }
 
-/// How chamfers close a corner where every edge at a vertex is chamfered between planes (the
+/// How chamfers close a corner where every edge at a vertex is chamfered (the
 /// kernel's blend corner, `solidcore::blend::blend_corner::chamfer`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ChamferCorner {
@@ -439,6 +439,7 @@ pub enum ChamferCorner {
     /// The corner is cut off by the plane through the points where the chamfers' rails cross:
     /// a flat facet, a triangle where three chamfers meet. Four or more whose crossings are not
     /// in one plane close as the kernel's corner patch.
+    /// At a cylindrical step, a facet side on the arc's chamfer is curved.
     Facet,
 }
 
@@ -5152,21 +5153,23 @@ fn blend_impl_tried(
         (None, None) => (body, order),
     };
     let build = |body: &Body, order: Option<&crate::Order>, sizes: &[f64]| {
-        or_without_knot_stops(|| {
-            or_with_swept_walls(body, order, edges, || {
-                blend_impl_in(
-                    body,
-                    order,
-                    kind,
-                    edges,
-                    sizes,
-                    edge_turns,
-                    setbacks,
-                    corners,
-                    options,
-                    InTurn::No,
-                    SplitEnds::No,
-                )
+        or_with_corner_splits_out(body, order, edges, || {
+            or_without_knot_stops(|| {
+                or_with_swept_walls(body, order, edges, || {
+                    blend_impl_in(
+                        body,
+                        order,
+                        kind,
+                        edges,
+                        sizes,
+                        edge_turns,
+                        setbacks,
+                        corners,
+                        options,
+                        InTurn::No,
+                        SplitEnds::No,
+                    )
+                })
             })
         })
     };
@@ -5988,6 +5991,117 @@ fn beside_swept_walls(body: &Body, order: Option<&crate::Order>, edges: &[usize]
         None => measure_body("beside_swept_walls", body, |k, b| {
             let list = b.edge_list().to_vec();
             run(k, b, &list)
+        }),
+    };
+    match asked {
+        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => Err(e),
+        asked => Ok(asked.unwrap_or(false)),
+    }
+}
+
+thread_local! {
+    /// [`or_with_corner_splits_out`] is building its second time on this thread.
+    static CORNER_SPLITS_OUT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn corner_splits_out() -> bool {
+    CORNER_SPLITS_OUT
+        .try_with(std::cell::Cell::get)
+        .unwrap_or(false)
+}
+
+/// What `build` makes of the blend of `edges` of `body`, and where it is refused and two of them
+/// meet at a vertex with no face in common ([`picks_part_at_a_vertex`]), what it makes with the
+/// splits at the picks' vertices taken out even where another edge of the body is left there
+/// ([`without_splits_at_picks`]): a wall joined on one cylinder is left in two along a seam, and
+/// at the foot of a step the seam parts the two edges that bound that wall (#35976). Refused both
+/// times: the first refusal.
+fn or_with_corner_splits_out<T>(
+    body: &Body,
+    order: Option<&crate::Order>,
+    edges: &[usize],
+    build: impl Fn() -> Result<T>,
+) -> Result<T> {
+    let refused = match build() {
+        Err(
+            e @ (Error::Argument
+            | Error::Cancelled
+            | Error::OutOfFuel { .. }
+            | Error::ChangedMeanwhile),
+        ) => return Err(e),
+        Err(e) if !corner_splits_out() => e,
+        made => return made,
+    };
+    // Read the edit count after the first build is refused: a refused first build restores the
+    // body's geometry but may have bumped the edit count via internal reads/restores.
+    let edits = body.edits_now();
+    // the first refusal keeps its own code and words, whatever is asked or tried after it
+    let failed = crate::session::failed_so_far();
+    let parted = crate::body::expecting_unchanged(body, edits, || {
+        picks_part_at_a_vertex(body, order, edges)
+    })?;
+    if !parted {
+        crate::session::failure_back(failed);
+        return Err(refused);
+    }
+    if body.edits_now() != edits {
+        return Err(Error::ChangedMeanwhile);
+    }
+    let was = CORNER_SPLITS_OUT.try_with(|c| c.replace(true));
+    let again = build();
+    let _ = CORNER_SPLITS_OUT.try_with(|c| c.set(was.unwrap_or(false)));
+    match again {
+        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => Err(e),
+        Err(_) => {
+            crate::session::failure_back(failed);
+            Err(refused)
+        }
+        made => made,
+    }
+}
+
+/// Whether two of `edges` share a vertex and no face, as only a vertex four or more edges share
+/// lets them. `false` where the question cannot be asked: asked only of a blend that has been
+/// refused, it decides whether that is built once more, and the refusal stands.
+///
+/// # Errors
+/// A cancellation, or the fuel run out.
+fn picks_part_at_a_vertex(
+    body: &Body,
+    order: Option<&crate::Order>,
+    edges: &[usize],
+) -> Result<bool> {
+    let run = |b: &mut Brep, list: &[EdgeId]| {
+        let picked: Vec<EdgeId> = edges.iter().filter_map(|&i| list.get(i).copied()).collect();
+        for (i, &e) in picked.iter().enumerate() {
+            let (s, z) = edge::start_end_vertices(b, e)?;
+            let faces = edge::faces(b, e, None)?;
+            for &other in picked.iter().skip(i + 1) {
+                let (os, oz) = edge::start_end_vertices(b, other)?;
+                let meet = [s, z]
+                    .into_iter()
+                    .flatten()
+                    .any(|v| os == Some(v) || oz == Some(v));
+                if meet
+                    && !edge::faces(b, other, None)?
+                        .iter()
+                        .any(|f| faces.contains(f))
+                {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    };
+    let asked = match order {
+        Some(order) => body.copy_with_order(order).and_then(|(copy, mapped)| {
+            with_body("picks_part_at_a_vertex", &copy, |_, b| {
+                run(b, &mapped.edges)
+            })
+        }),
+        None => measure_body("picks_part_at_a_vertex", body, |_, b| {
+            let list = b.edge_list().to_vec();
+            run(b, &list)
         }),
     };
     match asked {
@@ -9992,9 +10106,9 @@ fn sides_turned_over_in_turns(
     order: Option<&crate::Order>,
     edges: &[usize],
     along: Along<'_>,
-    sides: (f64, ChamferSecond, Contract),
+    sides: (f64, ChamferSecond, Contract, ChamferCorner),
 ) -> Result<bool> {
-    let (distance, second, contract) = sides;
+    let (distance, second, contract, chamfer_corner) = sides;
     let Some(turn) = turned_over_second(body, order, edges)? else {
         return Ok(false);
     };
@@ -10034,6 +10148,7 @@ fn sides_turned_over_in_turns(
             distance,
             second,
             contract,
+            chamfer_corner,
         },
         caps: None,
         whole: false,
@@ -10121,6 +10236,7 @@ enum TurnBuild<'a> {
         distance: f64,
         second: ChamferSecond,
         contract: Contract,
+        chamfer_corner: ChamferCorner,
     },
 }
 
@@ -10424,6 +10540,7 @@ fn in_turns_noting(
                 distance,
                 second,
                 contract,
+                chamfer_corner,
                 ..
             } => chamfer_sides_impl(
                 &out,
@@ -10433,6 +10550,7 @@ fn in_turns_noting(
                 distance,
                 second,
                 contract,
+                chamfer_corner,
                 InTurn::Yes,
             )
             .map(|()| Vec::new()),
@@ -11256,6 +11374,26 @@ fn blend_on_body_inner(
         None => blend_expect(k, b, contract)?,
     }
     .judged_by(options.judge);
+    // A chamfer built once more with the splits at its picks' vertices out
+    // ([`or_with_corner_splits_out`], #35976): they come out before any of its passes is planned,
+    // which would meet the corner they make. The rounds' come out below.
+    let mut picked = picked;
+    let mut left = each.to_vec();
+    // each pick's place among the asked edges
+    let mut asked_at: Vec<usize> = (0..picked.len()).collect();
+    if kind == Blend::Chamfer && back.is_empty() && corner_splits_out() {
+        if let Some(d) = without_splits_with_ends(k, b, &picked, each)? {
+            *b = d.body;
+            left = d
+                .kept
+                .iter()
+                .filter_map(|&i| each.get(i).copied())
+                .collect();
+            picked = d.picks;
+            asked_at = d.kept;
+        }
+    }
+    let each = left.as_slice();
     let mut dropped = vec![false; edges.len()];
     if picked.len() > 1
         && back.is_empty()
@@ -11417,7 +11555,10 @@ fn blend_on_body_inner(
             };
             if let Some(e) = refused {
                 // (#19967) for [`crossing_in_turns`]
-                let at = |e: &EdgeId| picked.iter().position(|a| a == e);
+                let at = |e: &EdgeId| {
+                    let i = picked.iter().position(|a| a == e)?;
+                    asked_at.get(i).copied()
+                };
                 let (pairs, _) = stopped.meeting.as_chunks::<2>();
                 crossing.extend(pairs.iter().filter_map(|[x, y]| Some([at(x)?, at(y)?])));
                 return Ok(Err(e));
@@ -12094,7 +12235,8 @@ struct WithoutSplitsDetail {
 /// which edges are such splits (`SmBrep::RemoveTopologicalEdgesAndVertices`); every other edge
 /// and vertex of the body stays. A vertex where an edge that is no such split meets the picks
 /// too (the four-edge corner of #10876: two picks, a seam and a sharp edge) is a corner of the
-/// body and keeps its splits. `None` when no two picks share a vertex with another edge, no
+/// body and keeps its splits, except in a blend refused with them
+/// (`or_with_corner_splits_out`). `None` when no two picks share a vertex with another edge, no
 /// vertex has only splits beside its picks, no pick is left, or a pick is gone into another (the
 /// removal joins two picks where it takes out the vertex between them) while the `sizes` asked
 /// differ (#16654). The blend then runs through those vertices as along one edge; SolidCraft's
@@ -12149,7 +12291,8 @@ fn without_splits_with_ends(
     let pairs: HashSet<Vec<usize>> = at.values().cloned().collect();
     let mut only_splits = pairs.clone();
     for (&v, pair) in &at {
-        if all.vertex_list().contains(&v)
+        if !corner_splits_out()
+            && all.vertex_list().contains(&v)
             && vertex::edges(&all, v, None)?
                 .iter()
                 .any(|e| !picks.contains(e))
@@ -15577,6 +15720,30 @@ pub fn chamfer_sides_with(
     second: ChamferSecond,
     contract: Contract,
 ) -> Result<()> {
+    chamfer_sides_with_corner(
+        body,
+        edges,
+        along,
+        distance,
+        second,
+        contract,
+        ChamferCorner::Mitre,
+    )
+}
+
+/// [`chamfer_sides_with`] closing corners where every edge is chamfered as `chamfer_corner` says.
+///
+/// # Errors
+/// As [`chamfer_sides`].
+pub fn chamfer_sides_with_corner(
+    body: &Body,
+    edges: &[usize],
+    along: &[usize],
+    distance: f64,
+    second: ChamferSecond,
+    contract: Contract,
+    chamfer_corner: ChamferCorner,
+) -> Result<()> {
     chamfer_sides_impl(
         body,
         None,
@@ -15585,6 +15752,7 @@ pub fn chamfer_sides_with(
         distance,
         second,
         contract,
+        chamfer_corner,
         InTurn::No,
     )
 }
@@ -15634,6 +15802,7 @@ pub fn chamfer_sides_ordered_with(
         distance,
         second,
         contract,
+        ChamferCorner::Mitre,
         InTurn::No,
     )
 }
@@ -15673,6 +15842,31 @@ pub fn chamfer_sides_facing_with(
     facing: [f64; 3],
     contract: Contract,
 ) -> Result<()> {
+    chamfer_sides_facing_with_corner(
+        body,
+        edges,
+        distance,
+        second,
+        facing,
+        contract,
+        ChamferCorner::Mitre,
+    )
+}
+
+/// [`chamfer_sides_facing_with`] closing corners where every edge is chamfered as `chamfer_corner`
+/// says.
+///
+/// # Errors
+/// As [`chamfer_sides_facing`].
+pub fn chamfer_sides_facing_with_corner(
+    body: &Body,
+    edges: &[usize],
+    distance: f64,
+    second: ChamferSecond,
+    facing: [f64; 3],
+    contract: Contract,
+    chamfer_corner: ChamferCorner,
+) -> Result<()> {
     if !facing.iter().all(|x| x.is_finite()) || facing.iter().all(|&x| x == 0.0) {
         return Err(Error::Argument);
     }
@@ -15684,6 +15878,7 @@ pub fn chamfer_sides_facing_with(
         distance,
         second,
         contract,
+        chamfer_corner,
         InTurn::No,
     )
 }
@@ -15703,6 +15898,29 @@ pub fn chamfer_sides_facing_each(
     second: ChamferSecond,
     facing: &[[f64; 3]],
 ) -> Result<()> {
+    chamfer_sides_facing_each_with_corner(
+        body,
+        edges,
+        distance,
+        second,
+        facing,
+        ChamferCorner::Mitre,
+    )
+}
+
+/// [`chamfer_sides_facing_each`] closing corners where every edge is chamfered as `chamfer_corner`
+/// says.
+///
+/// # Errors
+/// As [`chamfer_sides_facing_each`].
+pub fn chamfer_sides_facing_each_with_corner(
+    body: &Body,
+    edges: &[usize],
+    distance: f64,
+    second: ChamferSecond,
+    facing: &[[f64; 3]],
+    chamfer_corner: ChamferCorner,
+) -> Result<()> {
     if !facing
         .iter()
         .all(|d| d.iter().all(|x| x.is_finite()) && d.iter().any(|&x| x != 0.0))
@@ -15717,6 +15935,7 @@ pub fn chamfer_sides_facing_each(
         distance,
         second,
         Contract::Closed,
+        chamfer_corner,
         InTurn::No,
     )
 }
@@ -15834,12 +16053,21 @@ fn chamfer_sides_impl(
     distance: f64,
     second: ChamferSecond,
     contract: Contract,
+    chamfer_corner: ChamferCorner,
     in_turn: InTurn,
 ) -> Result<()> {
     let turns = TurnsNoted::from_here();
     let made = or_with_trace_ends_closed(|| {
         chamfer_sides_tried(
-            body, order, edges, along, distance, second, contract, in_turn,
+            body,
+            order,
+            edges,
+            along,
+            distance,
+            second,
+            contract,
+            chamfer_corner,
+            in_turn,
         )
     });
     turns.or_refused_as_its_turns(made)
@@ -15855,13 +16083,22 @@ fn chamfer_sides_tried(
     distance: f64,
     second: ChamferSecond,
     contract: Contract,
+    chamfer_corner: ChamferCorner,
     in_turn: InTurn,
 ) -> Result<()> {
     let equal = matches!(second, ChamferSecond::Distance(d) if d == distance);
     let executives = |body: &Body, order: Option<&crate::Order>| {
         or_refused_at_the_wall(|| {
             chamfer_sides_by_executives(
-                body, order, edges, along, distance, second, contract, in_turn,
+                body,
+                order,
+                edges,
+                along,
+                distance,
+                second,
+                contract,
+                chamfer_corner,
+                in_turn,
             )
         })
     };
@@ -15883,7 +16120,17 @@ fn chamfer_sides_tried(
     match made {
         Err(refused) if equal && in_turn == InTurn::No => {
             let each = vec![distance; edges.len()];
-            cut_where_refused(body, order, edges, &each, contract, None, true, refused).map(|_| ())
+            cut_where_refused(
+                body,
+                order,
+                edges,
+                &each,
+                contract,
+                None,
+                chamfer_corner == ChamferCorner::Mitre,
+                refused,
+            )
+            .map(|_| ())
         }
         made => made,
     }
@@ -15991,12 +16238,23 @@ fn chamfer_sides_by_executives(
     distance: f64,
     second: ChamferSecond,
     contract: Contract,
+    chamfer_corner: ChamferCorner,
     in_turn: InTurn,
 ) -> Result<()> {
-    or_with_swept_walls(body, order, edges, || {
-        chamfer_sides_impl_in(
-            body, order, edges, along, distance, second, contract, in_turn,
-        )
+    or_with_corner_splits_out(body, order, edges, || {
+        or_with_swept_walls(body, order, edges, || {
+            chamfer_sides_impl_in(
+                body,
+                order,
+                edges,
+                along,
+                distance,
+                second,
+                contract,
+                chamfer_corner,
+                in_turn,
+            )
+        })
     })
 }
 
@@ -16011,11 +16269,20 @@ fn chamfer_sides_impl_in(
     distance: f64,
     second: ChamferSecond,
     contract: Contract,
+    chamfer_corner: ChamferCorner,
     in_turn: InTurn,
 ) -> Result<()> {
     let once = || {
         chamfer_sides_once(
-            body, order, edges, along, distance, second, contract, in_turn,
+            body,
+            order,
+            edges,
+            along,
+            distance,
+            second,
+            contract,
+            chamfer_corner,
+            in_turn,
         )
     };
     match in_turn {
@@ -16213,6 +16480,7 @@ fn chamfer_sides_once(
     distance: f64,
     second: ChamferSecond,
     contract: Contract,
+    chamfer_corner: ChamferCorner,
     in_turn: InTurn,
 ) -> Result<()> {
     if !sides_ok(edges, along, distance, second) {
@@ -16222,7 +16490,13 @@ fn chamfer_sides_once(
     // the chamfers of one distance
     if in_turn == InTurn::No
         && crate::attempts::run("ops.chamfer_sides.turned_over_in_turns", || {
-            sides_turned_over_in_turns(body, order, edges, along, (distance, second, contract))
+            sides_turned_over_in_turns(
+                body,
+                order,
+                edges,
+                along,
+                (distance, second, contract, chamfer_corner),
+            )
         })?
     {
         return Ok(());
@@ -16261,7 +16535,18 @@ fn chamfer_sides_once(
     }
     let size = side_size(distance, second);
     let sized = (distance, second, size);
-    let run = |length| chamfer_sides_session(body, order, edges, along, sized, contract, length);
+    let run = |length| {
+        chamfer_sides_session(
+            body,
+            order,
+            edges,
+            along,
+            sized,
+            contract,
+            chamfer_corner,
+            length,
+        )
+    };
     let reaches = vec![size.right_wedge_reach(); edges.len()];
     let refused = match run(PieceLength::Short) {
         // once more with the edge whole, as in [`blend_session`] (solidcraft#32172)
@@ -16282,6 +16567,7 @@ fn chamfer_sides_once(
 
 /// [`chamfer_sides_impl`]'s kernel session on `body`, the pieces of `length` taken off the seams
 /// that split the chain.
+#[allow(clippy::too_many_arguments)]
 fn chamfer_sides_session(
     body: &Body,
     order: Option<&crate::Order>,
@@ -16289,25 +16575,49 @@ fn chamfer_sides_session(
     along: Along<'_>,
     (distance, second, size): (f64, ChamferSecond, ChamferSize),
     contract: Contract,
+    chamfer_corner: ChamferCorner,
     length: PieceLength,
 ) -> Result<()> {
     ConcaveTrim::run_or_retry(|trim| {
         with_body("chamfer_sides", body, |k, b| {
             let edge_order = order.map_or_else(|| b.edge_list(), |o| o.edges.as_slice());
-            let picked = match each_once(edge_order, edges) {
+            let mut picked = match each_once(edge_order, edges) {
                 Ok(p) => p,
                 Err(e) => return Ok(Err(e)),
             };
             if picked.iter().any(|e| !b.edge_list().contains(e)) {
                 return Ok(Err(Error::Argument));
             }
-            let Some(faces) = first_faces(k, b, order, &picked, along)? else {
-                return Ok(Err(Error::Argument));
-            };
             let expect = blend_expect(k, b, contract)?;
             // a piece of the chain a closed face's seam cuts off shorter than the chamfer reaches:
             // the seam moved off the chain first, the pieces joined (#19691)
             let reach = size.right_wedge_reach();
+            let along_each_owned;
+            let along = if !matches!(along, Along::Faces(_)) && corner_splits_out() {
+                let sizes = vec![reach; picked.len()];
+                if let Some(d) = without_splits_with_ends(k, b, &picked, &sizes)? {
+                    *b = d.body;
+                    picked = d.picks;
+                    match along {
+                        Along::FacingEach(each) => {
+                            along_each_owned = d
+                                .kept
+                                .iter()
+                                .filter_map(|&i| each.get(i).copied())
+                                .collect::<Vec<_>>();
+                            Along::FacingEach(&along_each_owned)
+                        }
+                        other => other,
+                    }
+                } else {
+                    along
+                }
+            } else {
+                along
+            };
+            let Some(faces) = first_faces(k, b, order, &picked, along)? else {
+                return Ok(Err(Error::Argument));
+            };
             // each edge's face across from the one the chamfer runs along, for a face a seam
             // split's join takes out (#23833); a face not of its edge is refused by the pass, on
             // the body as it is
@@ -16372,7 +16682,7 @@ fn chamfer_sides_session(
                 // a swept turn is a round's: these are chamfers
                 turn: Turn::Mitre,
                 edge_turns: &[],
-                chamfer_corner: ChamferCorner::Mitre,
+                chamfer_corner,
                 roll_over: RollOverStep::No,
                 contract,
                 trim,
