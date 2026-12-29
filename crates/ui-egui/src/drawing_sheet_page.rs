@@ -1006,6 +1006,7 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
         response: &response,
         drawing: &drawing,
         sheet,
+        scene: &view.scene,
         objects: &view.objects,
         stale: &view.stale,
         balloons: &view.balloons,
@@ -1018,11 +1019,11 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
     }
     let selected_balloon = view_tools::sole_selected_balloon(app, &drawing);
     let hovered_balloon_tip = hover_screen.filter(|_| !placing).and_then(|p| view_tools::balloon_tip_at(&view.balloons, selected_balloon, p, at));
-    let hit = hover.filter(|_| !placing).and_then(|p| drawing_scene::hit(&view.objects, p, HOVER_BAND / at.scale)).or(annotation);
-    // An automatic centre mark or line lights under the pointer inside its view, not over what sits on it.
-    let hovered_mark = hover
-        .filter(|_| owns_tools && !placing && hovered_balloon_tip.is_none() && hit.is_none_or(|hit| hit.kind == ObjectKind::View))
-        .and_then(|p| auto_marks::at(app, p, at));
+    // An automatic centre mark or line lights under the pointer inside its view, not over what sits on
+    // it. Nearer than a dimension round it, it is what is under the pointer, and the dimension isn't.
+    let (hit, mark) = hover.filter(|_| !placing).map(|p| auto_marks::under(app, &view.scene, &view.objects, p, at)).unwrap_or_default();
+    let hit = hit.or(annotation);
+    let hovered_mark = mark.filter(|_| owns_tools && hovered_balloon_tip.is_none());
     let hovered_object = hovered_balloon_tip.map(|(id, _)| id).or_else(|| hit.map(|hit| hit.object));
     app.drawing_workspace.page.hover =
         hovered_object.filter(|object| drawing.has_object(*object)).map(|object| solidcraft_engine::Sel::Drawing { drawing: drawing.id, object });

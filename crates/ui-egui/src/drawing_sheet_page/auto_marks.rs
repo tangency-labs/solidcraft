@@ -10,9 +10,9 @@ use cad_values::Vec2;
 use egui::{Color32, Pos2, Stroke};
 use serde_json::{Value, json};
 use solidcraft_engine::doc::ids::encode;
-use solidcraft_engine::drawing_scene::{self, AutoMarkState};
+use solidcraft_engine::drawing_scene::{self, AutoMarkState, Hit, SheetObject};
 use solidcraft_engine::geom::Seg2Geom;
-use solidcraft_engine::geom::paper::Item;
+use solidcraft_engine::geom::paper::{Item, Scene};
 
 use super::{HOVER_BAND, OnScreen};
 use crate::SolveApp;
@@ -42,6 +42,15 @@ pub(super) fn keep(app: &mut SolveApp, drawn: Arc<[AutoMarkState]>) {
 pub(super) fn at(app: &SolveApp, point: Vec2, on: OnScreen) -> Option<AutoMarkState> {
     let drawn = &app.drawing_workspace.page.auto_marks.drawn;
     drawing_scene::auto_mark_hit(drawn, point, HOVER_BAND / on.scale).and_then(|index| drawn.get(index)).cloned()
+}
+
+/// What is under paper point `point` within the page's hover band: the object, and the automatic mark
+/// picked there ([`drawing_scene::hit_with_auto_marks`]). The hover and the click both ask this, so
+/// what lights is what a click takes.
+pub(super) fn under(app: &SolveApp, scene: &Scene, objects: &[SheetObject], point: Vec2, on: OnScreen) -> (Option<Hit>, Option<AutoMarkState>) {
+    let drawn = &app.drawing_workspace.page.auto_marks.drawn;
+    let (hit, mark) = drawing_scene::hit_with_auto_marks(scene, objects, drawn, point, HOVER_BAND / on.scale);
+    (hit, mark.and_then(|index| drawn.get(index)).cloned())
 }
 
 /// Pick `mark`, in place of the selection, as a click on anything else replaces it.
