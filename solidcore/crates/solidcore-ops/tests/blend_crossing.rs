@@ -3105,8 +3105,7 @@ fn a_low_frames_feet_never_start_on_an_edge_its_top_rounds_take() {
     let want = bare + rolled_past(1.23, [0.71, 1.28], along, 8.0);
     assert!((want - 24_055.782_79).abs() < 1e-4, "{want}");
     // Whether the kernel builds this frame in one blend changes with the order of the picks and with
-    // how the part was made, not with its shape, so here it may refuse. A wrong volume it may not
-    // give. SolidCraft's own test (`fillet_rib_top_and_foot_saved.rs`) asks for a frame that is built.
+    // how the part was made, not with its shape, so it may refuse. A wrong volume it may not give.
     let [plate, outer, inner] = boxes();
     let block = boolean(plate, outer, BooleanOp::Union).unwrap().unwrap();
     let cut = boolean(block, inner, BooleanOp::Subtract).unwrap().unwrap();
