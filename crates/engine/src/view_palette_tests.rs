@@ -184,6 +184,24 @@ fn minor_grid_lines_fade_by_screen_spacing() {
     assert!(faint < 0.05, "minors at {gone_px} px fade away: {faint}");
 }
 
+/// A grid 25 mm long has a major line at each end, 12.5 mm from the origin, whatever its step, and
+/// no line past them, also where it is not centred on the origin (#42936).
+#[test]
+fn a_grid_with_an_end_has_a_line_on_its_edge_and_none_past_it() {
+    let ctx = GridDrawContext { ladder: GridLadder::DEFAULT.sized(25.0), viewport_height_px: 0.0 };
+    for at in [0.0, 10.0, -20.0] {
+        for hh in [5.0, 50.0, 5000.0] {
+            let mut places: Vec<(f64, f32)> = grid_lines_with(hh, at, 200.0, 4000, ctx).iter().map(|l| (l.offset + at, l.major)).collect();
+            places.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let (first, last) = (places[0], places[places.len() - 1]);
+            assert_eq!((first, last), ((-12.5, 1.0), (12.5, 1.0)), "at {at}, half height {hh}");
+            assert!(places.iter().any(|(x, _)| x.abs() < 1e-9), "a line through the origin at {at}, half height {hh}");
+        }
+    }
+    assert_eq!(GridLadder::DEFAULT.sized(25.0).on_grid(10.0, -100.0, 100.0), Some((-22.5, 2.5)));
+    assert_eq!(GridLadder::DEFAULT.sized(25.0).on_grid(20.0, 0.0, 5.0), None, "past the edge");
+}
+
 /// #9570: nested constant-radix levels cross-fade together; major multiples never shift off minor
 /// lines. Lines every 10 mm stay at full strength through each switch.
 #[test]

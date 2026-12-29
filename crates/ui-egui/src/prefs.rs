@@ -581,6 +581,10 @@ pub enum DimensionInput {
 pub const DIMENSION_STEP_MM: std::ops::RangeInclusive<f64> = 0.001..=1000.0;
 pub const DIMENSION_STEP_DEG: std::ops::RangeInclusive<f64> = 0.001..=180.0;
 
+/// How long a side of a ground grid that ends may be, in millimetres (Preferences › Design › Grid,
+/// #42936).
+pub const GRID_SIZE_MM: std::ops::RangeInclusive<f64> = 1.0..=1_000_000.0;
+
 /// How far a sketch dimension's text may be scaled (Preferences › Sketch › Dimension text size).
 pub const DIMENSION_TEXT_SCALE: std::ops::RangeInclusive<f32> = 0.5..=2.5;
 
@@ -1036,11 +1040,13 @@ pub fn grid_base_unit_mm(p: &Prefs, doc_units: &str) -> f64 {
     if per_mm > 0.0 { 1.0 / per_mm } else { 1.0 }
 }
 
-/// The nested viewport grid ladder from Design preferences, with hostile values clamped.
+/// The nested viewport grid ladder from Design preferences, and where the grid ends, with hostile
+/// values clamped.
 pub fn grid_ladder(p: &Prefs, doc_units: &str) -> solidcraft_viewport::grid::GridLadder {
     let base = grid_base_unit_mm(p, doc_units);
     let radix = if accepted::grid_subdivisions(p) { p.grid_subdivisions } else { 10 };
-    solidcraft_viewport::grid::GridLadder::sanitized(base, radix)
+    let ladder = solidcraft_viewport::grid::GridLadder::sanitized(base, radix);
+    if p.grid_ends && accepted::grid_size(p) { ladder.sized(p.grid_size) } else { ladder }
 }
 
 /// Draw and snap the viewport grid with the user's Design grid settings.
@@ -5152,6 +5158,9 @@ fn prepare_preferences(
     if p.get("grid_subdivisions").is_some() && !accepted::grid_subdivisions(&new) {
         return Err("`grid_subdivisions` must be 2…1000".into());
     }
+    if p.get("grid_size").is_some() && !accepted::grid_size(&new) {
+        return Err("`grid_size` must be 1…1000000 (mm)".into());
+    }
     let new = migrate(new);
     crate::plugins::host_limits(&new)
         .validate()
@@ -5457,6 +5466,23 @@ mod tests {
         let ok = super::prepare_preferences(&app, &base, None, &json!({"grid_units": "cm", "grid_subdivisions": 2})).unwrap();
         assert_eq!(ok.grid_units, "cm");
         assert_eq!(ok.grid_subdivisions, 2);
+    }
+
+    /// The ground grid ends only when asked to (#42936), and at a size it can be drawn at.
+    #[test]
+    fn a_grid_ends_only_when_asked_and_at_a_size_it_takes() {
+        let app = crate::SolveApp::new(Default::default(), Default::default());
+        let base = super::Prefs::default();
+        assert_eq!(super::grid_ladder(&base, "mm").half_size, f64::INFINITY);
+        for size in [0.5, 2e6, -10.0] {
+            let refused = super::prepare_preferences(&app, &base, None, &json!({"grid_size": size}));
+            assert!(refused.as_ref().is_err_and(|e| e.contains("`grid_size` must be")), "{size}: {refused:?}");
+        }
+        let asked = super::prepare_preferences(&app, &base, None, &json!({"grid_ends": true, "grid_size": 300.0})).unwrap();
+        assert_eq!(super::grid_ladder(&asked, "in").half_size, 150.0);
+        // A saved size out of range, a hand edit: the grid goes on as if it had no end.
+        let edited = super::Prefs { grid_size: f64::NAN, ..asked };
+        assert_eq!(super::grid_ladder(&edited, "mm").half_size, f64::INFINITY);
     }
 
     fn host_page(page: &prefs_window::Page<SolveApp>) -> &prefs_window::HostPage<SolveApp> {

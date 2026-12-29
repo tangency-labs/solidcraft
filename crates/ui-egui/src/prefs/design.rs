@@ -12,7 +12,9 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
         "ui.mass_unit",
         "ui.mass_decimals",
         "prefs.parameter_list_rows",
+        "prefs.grid_ends",
         "prefs.grid_match_design_unit",
+        "prefs.grid_size",
         "prefs.grid_step",
         "prefs.grid_unit",
         "prefs.origin_plane_names",
@@ -558,6 +560,18 @@ fn viewport_grid(app: &mut SolveApp, ui: &mut egui::Ui, label_width: f32) {
             .backing_on_hover_text(tr!(app, "prefs.grid_unit_hint"));
             ui_kit::row(ui, tr!(app, "prefs.grid_step"), |ui| ui_kit::whole_number_field(ui, &mut app.preferences.grid_subdivisions, 2..=1000, ""))
                 .backing_on_hover_text(tr!(app, "prefs.grid_subdivisions_hint"));
+            let ends = ui_kit::row(ui, tr!(app, "prefs.grid_ends"), |ui| ui_kit::checkbox(ui, "", &mut app.preferences.grid_ends))
+                .backing_on_hover_text(tr!(app, "prefs.grid_ends_hint"));
+            crate::scenario::publish_target("prefs:grid_ends", ends.rect);
+            let (units, decimals) = (app.session.doc.units.clone(), app.preferences.length_decimals);
+            let size = ui_kit::row(ui, tr!(app, "prefs.grid_size"), |ui| {
+                ui.add_enabled_ui(app.preferences.grid_ends, |ui| {
+                    ui_kit::bounded_length_field(ui, &mut app.preferences.grid_size, &units, decimals, GRID_SIZE_MM, 1.0)
+                })
+                .inner
+            })
+            .backing_on_hover_text(tr!(app, "prefs.grid_size_hint"));
+            crate::scenario::publish_target("prefs:grid_size", size.rect);
         });
     });
 }

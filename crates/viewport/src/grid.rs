@@ -26,6 +26,9 @@ pub struct GridLadder {
     /// Spacing at level `0` (default one design unit, e.g. 1 mm).
     pub base_unit: f64,
     pub mode: GridLadderMode,
+    /// How far the grid goes from its plane's origin along each of its axes, in millimetres:
+    /// infinite, or half the size of a square grid (#42936).
+    pub half_size: f64,
 }
 
 impl Default for GridLadder {
@@ -35,13 +38,33 @@ impl Default for GridLadder {
 }
 
 impl GridLadder {
-    pub const DEFAULT: Self = Self { base_unit: 1.0, mode: GridLadderMode::Uniform { factor: 10 } };
+    pub const DEFAULT: Self = Self { base_unit: 1.0, mode: GridLadderMode::Uniform { factor: 10 }, half_size: f64::INFINITY };
 
     /// Default uniform ladder from preferences (`base_unit`, subdivision/multiple factor `N`).
     pub fn sanitized(base_unit: f64, uniform_factor: u32) -> Self {
         let base_unit = if base_unit.is_finite() && base_unit > 0.0 { base_unit.clamp(1e-12, 1e12) } else { 1.0 };
         let factor = uniform_factor.clamp(2, 10_000);
-        Self { base_unit, mode: GridLadderMode::Uniform { factor } }
+        Self { base_unit, mode: GridLadderMode::Uniform { factor }, half_size: f64::INFINITY }
+    }
+
+    /// The same spacing on a square grid of the given size round the origin; a size that is no
+    /// positive length leaves the grid without an end.
+    #[must_use]
+    pub fn sized(self, size: f64) -> Self {
+        Self { half_size: if size > 0.0 { size * 0.5 } else { f64::INFINITY }, ..self }
+    }
+
+    /// The same spacing on a grid without an end.
+    #[must_use]
+    pub fn endless(self) -> Self {
+        Self { half_size: f64::INFINITY, ..self }
+    }
+
+    /// The part of `from..to` on this grid, both measured from a point `at` along the axis from the
+    /// grid's origin. `None` when it lies past the grid's edge.
+    pub fn on_grid(&self, at: f64, from: f64, to: f64) -> Option<(f64, f64)> {
+        let (from, to) = (from.max(-self.half_size - at), to.min(self.half_size - at));
+        (from < to).then_some((from, to))
     }
 
     /// Step 1 uniform factor `N` (major/minor subdivision count); hostile mode values are not stored.
