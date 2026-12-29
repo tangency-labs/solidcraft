@@ -1048,9 +1048,6 @@ fn once(
         ));
     }
     let n = outer.len();
-    if n == 2 {
-        return Err(unsupported("an outer loop of two edges"));
-    }
     let picked = outer
         .get(at)
         .cloned()
@@ -1075,6 +1072,9 @@ fn once(
         return Err(unsupported(
             "it is one piece of a curve kept in several edges, which would have to move together",
         ));
+    }
+    if n == 2 {
+        return Err(unsupported("an outer loop of two edges"));
     }
     let (v0, v1) = (picked.start(k)?, picked.end(k)?);
 
