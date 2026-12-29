@@ -169,6 +169,83 @@ fn a_curve_projected_to_a_face_that_is_gone_says_so() {
     says_its_face_is_gone("sketch.project_to_surface");
 }
 
+/// The height of post `A` set to `height`.
+fn post_height(s: &mut Session, height: i32) {
+    run(s, "timeline.edit", json!({"feature": "A", "set": {"height": height}}));
+}
+
+/// A line up the side of a post stays where it was picked round it when the post gets shorter than
+/// the pick is high, or just as high, and higher again. Picked at two opposite places, so a point of
+/// the face that is not the nearest to the pick can't be right for both.
+#[test]
+fn a_line_up_a_face_stays_at_its_angle_when_the_face_ends_below_the_pick() {
+    for side in [1.0, -1.0] {
+        let (x, y) = (4.8 * side, 20.0 + 6.4 * side);
+        let mut s = crate::session();
+        posts(&mut s);
+        run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "S"}));
+        run(&mut s, "sketch.isoparametric_curve", json!({"face": [x, y, 20], "direction": "v"}));
+        run(&mut s, "sketch.finish", json!({}));
+        let id = feature(&s, "S");
+        for height in [30, 15, 20, 30] {
+            post_height(&mut s, height);
+            built(&s, "a line up the post");
+            let pts = points(&s, id);
+            assert!(!pts.is_empty());
+            for p in pts {
+                assert!((p[0] - x).abs() < 1e-3 && (p[1] - y).abs() < 1e-3, "picked at {x}, {y}, post {height} high: {p:?}");
+            }
+        }
+    }
+}
+
+/// A line round a post picked just below its top edge stays at that height when the sketch is built
+/// again: the pick is on the face, however near an edge.
+#[test]
+fn a_line_round_a_face_picked_near_its_edge_stays_at_its_height() {
+    let mut s = crate::session();
+    posts(&mut s);
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "S"}));
+    run(&mut s, "sketch.isoparametric_curve", json!({"face": [4.8, 26.4, 29.9], "direction": "u"}));
+    run(&mut s, "sketch.finish", json!({}));
+    let id = feature(&s, "S");
+    for x in [0, 5, 0] {
+        move_post(&mut s, "A", x);
+        built(&s, "a line round the post");
+        let pts = points(&s, id);
+        assert!(!pts.is_empty());
+        for p in pts {
+            assert!((p[2] - 29.9).abs() < 1e-6, "post at {x}: {p:?}");
+        }
+    }
+}
+
+/// A curve projected to one side of a post from a sketch through its middle stays on that side when
+/// the post gets shorter than the pick is high, or just as high, and higher again.
+#[test]
+fn a_projected_curve_stays_on_its_side_when_the_face_ends_below_the_pick() {
+    for side in [1.0, -1.0] {
+        let mut s = crate::session();
+        posts(&mut s);
+        run(&mut s, "sketch.create", json!({"plane": "XZ", "offset": 20, "name": "Middle"}));
+        run(&mut s, "sketch.line", json!({"points": [[-30, -10], [130, -10]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "S"}));
+        let pick = json!([0, 20.0 + 8.0 * side, 20]);
+        run(&mut s, "sketch.project_to_surface", json!({"face": pick, "curves": [{"sketch": "Middle", "curve": "l1"}]}));
+        run(&mut s, "sketch.finish", json!({}));
+        let id = feature(&s, "S");
+        for height in [30, 15, 20, 30] {
+            post_height(&mut s, height);
+            built(&s, "a projected curve");
+            let pts = points(&s, id);
+            let far = pts.iter().map(|p| (p[1] - 20.0) * side).fold(f64::NEG_INFINITY, f64::max);
+            let near = pts.iter().map(|p| (p[1] - 20.0) * side).fold(f64::INFINITY, f64::min);
+            assert!((far - 8.0).abs() < 0.1 && near > -0.1, "side {side}, post {height} high: {near} to {far} from the middle");
+        }
+    }
+}
+
 #[test]
 fn a_pipe_along_a_helix_goes_with_the_helixs_face() {
     let mut s = on_a("sketch.helix");
