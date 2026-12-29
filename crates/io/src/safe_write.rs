@@ -744,9 +744,23 @@ fn check_expected(path: &Path, expected: Option<&FileStamp>) -> std::io::Result<
     }
 }
 
+/// A failed write to a name Windows keeps for a device (`NUL`, `COM1:`) says so, before the
+/// system's own words, which speak of another disk drive. Not for `NUL.step`: Windows 11 writes
+/// an ordinary file of that name, so its save failed for another reason.
+fn explain_device(error: std::io::Error, path: &Path, windows: bool) -> std::io::Error {
+    let text = path.to_string_lossy();
+    let name = text.rsplit(['/', '\\']).next().unwrap_or("");
+    let plain_file = name.contains('.') && !name.contains(':');
+    if !windows || plain_file || !crate::vfs::device_name(name) {
+        return error;
+    }
+    std::io::Error::new(error.kind(), format!("Windows keeps the name `{name}` for a device: give the file another name ({error})"))
+}
+
 /// The bare "Permission denied (os error 13)" of a refused save becomes a [`WriteDenied`] naming
 /// the file. A refusal already explained (the Windows one) and any other error stay as they are.
 fn explain_denied(error: std::io::Error, path: &Path) -> std::io::Error {
+    let error = explain_device(error, path, cfg!(windows));
     if error.kind() == std::io::ErrorKind::PermissionDenied && error.raw_os_error().is_some() {
         log::debug!("save of {} refused: {error}", path.display());
         return std::io::Error::new(std::io::ErrorKind::PermissionDenied, WriteDenied { path: path.to_path_buf() });
@@ -2862,6 +2876,32 @@ mod rename_retry_tests {
         assert!(stale_temps(&path).is_empty());
         fs::set_permissions(&path, writable).unwrap();
         fs::remove_dir_all(directory).unwrap();
+    }
+
+    /// A save to a device's name fails with a message about the name; any other failure, and any
+    /// other system, keeps the system's own words.
+    #[test]
+    fn a_failed_save_to_a_device_name_says_so() {
+        let failed = |path: &str, windows| super::explain_device(std::io::Error::other("disk words"), Path::new(path), windows).to_string();
+        for (path, name) in [("NUL", "NUL"), (r"C:\work\NUL:", "NUL:"), ("C:/work/com1", "com1"), ("NUL:x.step", "NUL:x.step")] {
+            let text = failed(path, true);
+            assert!(text.contains(&format!("keeps the name `{name}` for a device")) && text.contains("disk words"), "{text}");
+            assert_eq!(failed(path, false), "disk words");
+        }
+        // A file in such a folder, and a name an ordinary file can have on Windows 11.
+        for path in [r"C:\nul\plate.step", "NUL.step"] {
+            assert_eq!(failed(path, true), "disk words");
+        }
+    }
+
+    /// The same through a real save on Windows.
+    #[cfg(windows)]
+    #[test]
+    fn a_save_to_nul_is_refused_with_its_name() {
+        for name in ["NUL", "NUL:"] {
+            let text = write_atomic(Path::new(name), b"x", false).unwrap_err().to_string();
+            assert!(text.contains(&format!("keeps the name `{name}` for a device")), "{text}");
+        }
     }
 
     /// A save Windows refuses because the design is read-only leaves its backup as it was: still
