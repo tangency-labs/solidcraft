@@ -5925,6 +5925,9 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         "sheet-bend-end-beside-a-rounded-cut-38093".hash(&mut h);
         // And edge flanges that ran through a wall past the panel beside them (#41347).
         "sheet-flange-clears-walls-41347".hash(&mut h);
+        // And edge flanges whose corner beside another bend is torn, where bends of different
+        // angles stayed joined in the flat short of where they start (#43188).
+        "sheet-torn-corner-of-unlike-bends-43188".hash(&mut h);
     }
     if matches!(f.kind, FeatureKind::SheetFlange { .. } | FeatureKind::SheetPath { .. }) {
         // Rebuild saved edge and path flanges whose side cuts could repeat a tear on a

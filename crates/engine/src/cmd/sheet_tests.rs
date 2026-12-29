@@ -16685,6 +16685,46 @@ fn a_flat_saved_by_0_76_0_without_its_tear_beside_a_leg_gets_it_when_opened() {
     assert_cuts(&cuts, &[[20.0, 27.5, 20.0, 41.0 + 0.72 * PI]], "saved by 0.76.0");
 }
 
+/// A torn corner between two flanges bent by different angles parts the bends in the flat all the
+/// way to where their start lines cross (#43188: the tear stopped short of it, joining the bends).
+/// A 60 x 60 plate, T 2, R 2, its flanges inside on the edges at x = 60 (bent `a`) and y = 60
+/// (bent `b`), 20 high from the outer sharp: each bend starts (R + T)·tan(angle / 2) inside its
+/// edge. The cases are the issue's, at K 0.44 and at K 0.31, each gap from 1 down to 0.2.
+#[test]
+fn a_torn_corner_between_flanges_of_different_angles_is_parted_to_where_the_bends_start() {
+    let cases = [(90.0, 90.0), (60.0, 90.0), (45.0, 90.0), (80.0, 90.0), (30.0, 75.0), (30.0, 120.0)];
+    for k in [0.44, 0.31] {
+        for (a, b) in cases {
+            for gap in [1.0, 0.5, 0.2] {
+                let mut s = torn_corner(k, a, b, gap);
+                assert!(no_errors_or_warnings(&s), "K {k}, {a}° / {b}°, gap {gap}: {:?}", s.model.results);
+                let start = |deg: f64| 60.0 - 4.0 * (deg.to_radians() / 2.0).det_tan();
+                let crossing = cad_values::Vec2::new(start(a), start(b));
+                let outline: Vec<Vec<[f64; 2]>> = serde_json::from_value(flat(&mut s)["outline"].clone()).unwrap_or_default();
+                let short = outline.iter().flatten().map(|p| cad_values::Vec2::new(p[0], p[1]).dist(crossing)).fold(f64::INFINITY, f64::min);
+                assert!(short < 1e-6, "K {k}, {a}° / {b}°, gap {gap}: the tear stops {short} short of {crossing:?}");
+            }
+        }
+    }
+}
+
+/// The plate of [`a_torn_corner_between_flanges_of_different_angles_is_parted_to_where_the_bends_start`]
+/// under a tear corner relief, K `k` and gap `gap`, its flanges bent `a` and `b`.
+fn torn_corner(k: f64, a: f64, b: f64, gap: f64) -> Session {
+    let mut s = Session::default();
+    let rule = json!({"name": "R", "thickness": "2 mm", "bend_radius": "2 mm", "k_factor": k, "gap": format!("{gap} mm"),
+        "corner_relief_shape": "tear", "active": true});
+    run(&mut s, "sheet.manage_rules", rule);
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [60, 60]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.flange", json!({"sketch": "Base"}));
+    for (edge, angle) in [([60, 30, 0], a), ([30, 60, 0], b)] {
+        run(&mut s, "sheet.flange", json!({"edges": [edge], "height": 20, "angle": angle, "position": "inside", "height_from": "outer"}));
+    }
+    s
+}
+
 /// The cut between two segments of an edge that turn opposite ways, with no tear, leaves out the side
 /// of a hole that lies on it (#39416). A plate 60 x 40, T 1, R 1, K 0.44, its edge at x = 60 split at
 /// y = 20 into two walls 15 high: one up from z = 0 (y 0 … 20), one down from z = 1 (y 20 … 40). The
