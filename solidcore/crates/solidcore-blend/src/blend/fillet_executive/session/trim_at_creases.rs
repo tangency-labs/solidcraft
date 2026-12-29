@@ -364,6 +364,154 @@ fn runs_along(k: &Kernel, extensions: &[Extension], curve: &Curve, tol: f64) -> 
     Ok(false)
 }
 
+/// Whether any loop segment of `ext` lies along `rail_curve` (as a sub-segment or whole):
+/// `piece`'s start, middle and end all drop onto `rail_curve` within `tol`.
+fn extension_uses_rail(k: &Kernel, ext: &Extension, rail_curve: &Curve, tol: f64) -> Result<bool> {
+    let rail_ivl = rail_curve.natural_interval();
+    for piece in &ext.lp {
+        let p_ivl = piece.curve.natural_interval();
+        let mut on_rail = true;
+        for share in [0.0, 0.5, 1.0] {
+            let p = piece.curve.evaluate_point(k, p_ivl.evaluate(share))?;
+            if !matches!(drop_on(k, rail_curve, &rail_ivl, p)?, Some((_, d)) if d <= tol) {
+                on_rail = false;
+                break;
+            }
+        }
+        if on_rail {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Outward unit normal of wall face `w` at `point` (exact plane normal for planar walls,
+/// surface normal for curved walls).
+fn wall_outward_normal_at(
+    k: &Kernel,
+    target: &mut Brep,
+    w: FaceId,
+    point: Point3,
+    tol: f64,
+) -> Result<Option<Vec3>> {
+    if let Ok((_, out)) = crate::blend::fillet_overflow::outward_plane(k, target, w) {
+        return Ok(Some(out));
+    }
+    let Some(outer) = face::p2::outer_faceuse(target, w)? else {
+        return Ok(None);
+    };
+    Ok(
+        crate::query::api_queries::face_normal_at_point(k, target, w, point, tol, outer)?
+            .map(|u| u.value),
+    )
+}
+
+/// Unit tangent of `lc` leaving its loop start (`at_start == true`) or leaving its loop end
+/// backward along `lc` (`at_start == false`), together with that endpoint.
+fn loop_curve_tangent_from_end(
+    k: &Kernel,
+    lc: &crate::blend::fillet_overflow::LoopCurve,
+    at_start: bool,
+) -> Result<Option<(Point3, Vec3)>> {
+    use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
+    let ivl = lc.curve.natural_interval();
+    let at_min = match (lc.orient, at_start) {
+        (OrientType::Same, true) | (OrientType::Opposite, false) => true,
+        (OrientType::Same, false) | (OrientType::Opposite, true) => false,
+        (OrientType::Unknown, _) => return Ok(None),
+    };
+    let t = if at_min { ivl.min() } else { ivl.max() };
+    let derivs = lc.curve.evaluate(k, t, 1, !at_min, true)?;
+    let (Some(&pt), Some(&d1)) = (derivs.first(), derivs.get(1)) else {
+        return Ok(None);
+    };
+    let dir = if at_min { d1 } else { -d1 };
+    let Ok(unit) = dir.unitize() else {
+        return Ok(None);
+    };
+    Ok(Some((pt, unit)))
+}
+
+/// Whether `ext` (an in-material extension of a convex blend's own support face `f`) cuts behind
+/// a protruding solid feature standing on `f` (such as a rib or boss), rather than extending
+/// across a single straight floor/step edge or past a concave cavity's filled corner.
+///
+/// A protruding feature on `f` has concave foot walls bounding a convex solid protrusion into `f`:
+/// either two adjacent concave foot edges in `ext.boundary` whose tangents leaving their shared
+/// vertex point into each other's wall material (`t2 · (-n1) > 0` and `t1 · (-n2) > 0`), or a
+/// curved concave foot edge whose chord midpoint lies strictly on its wall's material side.
+fn extension_cuts_behind_protrusion(
+    k: &Kernel,
+    target: &mut Brep,
+    f: FaceId,
+    ext: &Extension,
+    tol: f64,
+) -> Result<bool> {
+    let mut concave_walls: Vec<Option<(EdgeId, FaceId, usize)>> =
+        Vec::with_capacity(ext.boundary.len());
+    for &(e, lp_idx) in &ext.boundary {
+        if !is_concave_edge(k, target, e)? {
+            concave_walls.push(None);
+            continue;
+        }
+        let faces = edge::faces(target, e, None)?;
+        let wall = match faces.as_slice() {
+            [a, b] if *a == f => *b,
+            [a, b] if *b == f => *a,
+            _ => {
+                concave_walls.push(None);
+                continue;
+            }
+        };
+        if let Some(lc) = ext.lp.get(lp_idx) {
+            let ivl = lc.curve.natural_interval();
+            let p0 = lc.curve.evaluate_point(k, ivl.min())?;
+            let pm = lc.curve.evaluate_point(k, ivl.evaluate(0.5))?;
+            let p1 = lc.curve.evaluate_point(k, ivl.max())?;
+            let chord = p0.distance(p1);
+            if chord > tol {
+                let sag = ((p0 - pm) + (p1 - pm)) * 0.5;
+                if let Some(nw) = wall_outward_normal_at(k, target, wall, pm, tol)? {
+                    if sag.dot(-nw) > 1e-6 * chord {
+                        return Ok(true);
+                    }
+                }
+            }
+        }
+        concave_walls.push(Some((e, wall, lp_idx)));
+    }
+    for pair in concave_walls.windows(2) {
+        let [Some((e1, w1, lp1)), Some((e2, w2, lp2))] = *pair else {
+            continue;
+        };
+        if e1 == e2 {
+            continue;
+        }
+        let (Some(lc1), Some(lc2)) = (ext.lp.get(lp1), ext.lp.get(lp2)) else {
+            continue;
+        };
+        let Some((p1, t1)) = loop_curve_tangent_from_end(k, lc1, false)? else {
+            continue;
+        };
+        let Some((p2, t2)) = loop_curve_tangent_from_end(k, lc2, true)? else {
+            continue;
+        };
+        if p1.distance(p2) > 10.0 * tol {
+            continue;
+        }
+        let (Some(n1), Some(n2)) = (
+            wall_outward_normal_at(k, target, w1, p1, tol)?,
+            wall_outward_normal_at(k, target, w2, p2, tol)?,
+        ) else {
+            continue;
+        };
+        if t2.dot(-n1) > 1e-4 && t1.dot(-n2) > 1e-4 {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// A step the executive's own construction guarantees, failed ([`BlendFailure::Defect`],
 /// status `SM_ERR`), `why` saying why it is the kernel's fault.
 fn defect(why: &'static str) -> SolidError {
@@ -4538,6 +4686,7 @@ impl FilletSession<'_> {
         let mut void_loops: Vec<Curve> = Vec::new();
         for &f in &target_faces {
             let mut rails = Vec::new();
+            let mut own_convex_rails = Vec::new();
             let mut cliff_rails = Vec::new();
             let rim = continued_walls.get(&f);
             for (&e, on) in lamina_edges.iter().zip(&on_faces) {
@@ -4559,6 +4708,28 @@ impl FilletSession<'_> {
                     if fills_void {
                         cliff_rails.push(rail);
                     } else {
+                        let is_own_convex =
+                            edge::faces(&sheet, e, None)?
+                                .iter()
+                                .try_fold(false, |acc, &s| {
+                                    if acc {
+                                        return Ok(true);
+                                    }
+                                    let round = piece_round.get(&s).or_else(|| round_of.get(&s));
+                                    let Some(&i) = round else {
+                                        return Ok(false);
+                                    };
+                                    if adds.get(i).copied().unwrap_or(false) {
+                                        return Ok(false);
+                                    }
+                                    let Some(&be) = blended_edges.get(i) else {
+                                        return Ok(false);
+                                    };
+                                    Ok(edge::faces(self.objects.target, be, None)?.contains(&f))
+                                })?;
+                        if is_own_convex {
+                            own_convex_rails.push(e);
+                        }
                         rails.push(rail);
                     }
                 }
@@ -4620,6 +4791,55 @@ impl FilletSession<'_> {
                         );
                     }
                     ExtendOutcome::Extended(made) => {
+                        // solidcraft#43489: extending a convex blend's own rolled support face
+                        // into material behind a standing protrusion (such as a rib or boss)
+                        // exposes the back of that feature facing into the blend cut, leaving a
+                        // slit behind it. Refuse with `RailRunsPastFaceIntoMaterial` so callers
+                        // stop the blend cleanly on the standing wall instead.
+                        if rim.is_none()
+                            && !all_obstacle_walls.contains(&f)
+                            && !made.is_empty()
+                            && !own_convex_rails.is_empty()
+                        {
+                            let mut cuts_behind_protrusion = false;
+                            for ext in &made {
+                                let mut uses_own_rail = false;
+                                for &re in &own_convex_rails {
+                                    if extension_uses_rail(
+                                        k,
+                                        ext,
+                                        &edge_curve(k, &sheet, re)?,
+                                        tol,
+                                    )? {
+                                        uses_own_rail = true;
+                                        break;
+                                    }
+                                }
+                                if uses_own_rail
+                                    && extension_cuts_behind_protrusion(
+                                        k,
+                                        self.objects.target,
+                                        f,
+                                        ext,
+                                        tol,
+                                    )?
+                                {
+                                    cuts_behind_protrusion = true;
+                                    break;
+                                }
+                            }
+                            if cuts_behind_protrusion {
+                                let face =
+                                    FilletObject::Topology(FilletBody::Target, EntityRef::Face(f));
+                                self.executive
+                                    .note_fit_on_face(k, &mut self.objects, face)?;
+                                return refuse_no_room(
+                                    note,
+                                    NoRoomReason::RailRunsPastFaceIntoMaterial,
+                                    "Fillet Error: a blend's rail runs off its face into material standing on it",
+                                );
+                            }
+                        }
                         for &(e, _) in &only_near {
                             if runs_along(k, &made, &edge_curve(k, &sheet, e)?, tol)? {
                                 extended_to.insert((e, f));

@@ -51043,3 +51043,201 @@ fn a_round_rolls_onto_the_top_edge_of_a_leaning_or_peaked_low_wall() {
         );
     }
 }
+
+/// solidcraft#43489: a chamfer on the top front edge of a block above a rib standing on its front
+/// face (leaning inward, flaring outward, straight floating, straight flush-bottom, or with a
+/// rounded top corner) must stop on the rib or refuse cleanly instead of cutting a slit behind the
+/// rib's top.
+///
+/// Closed-form removed volume for a block of length `len`, chamfer `d`, and rib of width `w_block`
+/// at `y = 0` and `w_end` at `y = -depth` with top `drop` below the edge:
+/// `V = len * d^2 / 2 - (w_block * a^2 / 2 + ((w_block - w_end) / depth) * a^3 / 6)`
+/// where `a = (d - drop).max(0.0)`.
+#[test]
+fn a_chamfer_above_a_rib_stops_on_the_rib_without_cutting_a_slit() {
+    use solidcore_ops::{boolean::boolean, BooleanOp, FitKind, RoomReason};
+
+    struct RibCase {
+        len: f64,
+        height: f64,
+        w_block: f64,
+        w_end: f64,
+        depth: f64,
+        z0: f64,
+        drop: f64,
+        d: f64,
+    }
+
+    all_fixes();
+    let make_rib_block =
+        |len: f64, height: f64, w_block: f64, w_end: f64, depth: f64, z0: f64, drop: f64| {
+            let block = make_box([-0.5 * len, 0.0, 0.0], [len, 40.0, height]).unwrap();
+            let pts = [
+                [-0.5 * w_block, 0.0, z0],
+                [-0.5 * w_end, -depth, z0],
+                [0.5 * w_end, -depth, z0],
+                [0.5 * w_block, 0.0, z0],
+            ];
+            let profile: Vec<Curve> = (0..4)
+                .map(|i| Curve::Line {
+                    start: pts[i],
+                    end: pts[(i + 1) % 4],
+                })
+                .collect();
+            let rib = extrude(
+                &profile,
+                [0.0, 0.0, 1.0],
+                height - drop - z0,
+                0.0,
+                DraftCorner::default(),
+                true,
+            )
+            .unwrap();
+            boolean(block, rib, BooleanOp::Union).unwrap().unwrap()
+        };
+
+    let case = |len, height, w_block, w_end, depth, z0, drop, d| RibCase {
+        len,
+        height,
+        w_block,
+        w_end,
+        depth,
+        z0,
+        drop,
+        d,
+    };
+
+    // Tapered/flaring ribs (from #43489 and its comments, plus a drop/overhang sweep) and a
+    // floating straight rib (closed 4-edge foot on the front face): all stop cleanly on the rib.
+    let mut build_cases = vec![
+        case(100.0, 30.0, 20.0, 16.0, 10.0, 0.0, 1.25, 2.66),
+        case(80.0, 25.0, 16.0, 12.0, 8.0, 0.0, 1.0, 2.0),
+        case(80.0, 25.0, 16.0, 12.0, 8.0, 0.0, 1.0, 3.0),
+        case(80.0, 25.0, 12.0, 16.0, 8.0, 0.0, 1.0, 3.0),
+        case(120.0, 30.0, 30.0, 24.0, 12.0, 0.0, 2.0, 5.0),
+        case(80.0, 25.0, 16.0, 12.0, 8.0, 0.0, 1.0, 0.8),
+        case(80.0, 25.0, 16.0, 16.0, 8.0, 4.0, 1.0, 3.0),
+    ];
+    for &(w_block, w_end) in &[(20.0, 14.0), (14.0, 20.0)] {
+        for &drop in &[1.0, 2.5, 4.0] {
+            for &extra in &[0.3, 1.5, 3.0] {
+                build_cases.push(case(
+                    100.0,
+                    30.0,
+                    w_block,
+                    w_end,
+                    10.0,
+                    0.0,
+                    drop,
+                    drop + extra,
+                ));
+            }
+        }
+    }
+    for RibCase {
+        len,
+        height,
+        w_block,
+        w_end,
+        depth,
+        z0,
+        drop,
+        d,
+    } in build_cases
+    {
+        let body = make_rib_block(len, height, w_block, w_end, depth, z0, drop);
+        let before = volume(&body);
+        let e = edge_at(&body, [-0.5 * len + 1.0, 0.0, height]);
+        blend(&body, Blend::Chamfer, &[e], &[d], &[], Corners::Filled).unwrap_or_else(|err| {
+            panic!("case {len}x{height} w={w_block}->{w_end} z0={z0} drop={drop} d={d}: {err:?}")
+        });
+        let report = body.check(CheckLevel::All).unwrap();
+        assert!(
+            report.is_valid(),
+            "case {len}x{height} w={w_block}->{w_end} z0={z0} drop={drop} d={d}: {}",
+            report.text
+        );
+        let a = (d - drop).max(0.0);
+        let behind = w_block * 0.5 * a * a + ((w_block - w_end) / depth) * a * a * a / 6.0;
+        let want = len * 0.5 * d * d - behind;
+        let removed = before - volume(&body);
+        assert!(
+            (removed - want).abs() < 1e-4,
+            "case {len}x{height} w={w_block}->{w_end} z0={z0} drop={drop} d={d}: removed {removed:.6} vs {want:.6}"
+        );
+    }
+
+    // Flush-bottom straight square-sided rib: open 3-wall square run (which Fillet also refuses),
+    // so Chamfer refuses cleanly naming the size that fits instead of cutting a slit.
+    {
+        let body = make_rib_block(80.0, 25.0, 16.0, 16.0, 8.0, 0.0, 1.0);
+        let before = volume(&body);
+        let e = edge_at(&body, [-39.0, 0.0, 25.0]);
+        let refused = blend(&body, Blend::Chamfer, &[e], &[3.0], &[], Corners::Filled).unwrap_err();
+        assert!(
+            matches!(
+                refused,
+                Error::TooLarge {
+                    size,
+                    kind: FitKind::Distance,
+                    why: Some(RoomReason::RunsIntoMaterial),
+                    builds: true,
+                    ..
+                } if size > 0.9 && size < 1.0
+            ),
+            "flush straight rib: {refused:?}"
+        );
+        assert!((volume(&body) - before).abs() < 1e-9);
+    }
+
+    // Unequal chamfer (two distances) above a rib: never cuts a slit.
+    {
+        use solidcore_ops::blend::{chamfer_sides_facing, ChamferSecond};
+        let body = make_rib_block(100.0, 30.0, 20.0, 16.0, 10.0, 0.0, 1.25);
+        let before = volume(&body);
+        let e = edge_at(&body, [-49.0, 0.0, 30.0]);
+        let refused = chamfer_sides_facing(
+            &body,
+            &[e],
+            3.0,
+            ChamferSecond::Distance(2.0),
+            [0.0, -1.0, 0.0],
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                refused,
+                Error::TooLarge {
+                    why: Some(RoomReason::RunsIntoMaterial),
+                    ..
+                }
+            ),
+            "unequal chamfer: {refused:?}"
+        );
+        assert!((volume(&body) - before).abs() < 1e-9);
+    }
+
+    // Straight rib with a rounded top corner (curved concave foot arc on the front face): never
+    // cuts a slit; refuses cleanly naming the size below the rib top.
+    {
+        let body = make_rib_block(100.0, 30.0, 20.0, 20.0, 10.0, 0.0, 2.0);
+        let corner = edge_at(&body, [-10.0, -5.0, 28.0]);
+        blend(&body, Blend::Round, &[corner], &[3.0], &[], Corners::Filled).unwrap();
+        let before = volume(&body);
+        let e = edge_at(&body, [-49.0, 0.0, 30.0]);
+        let refused = blend(&body, Blend::Chamfer, &[e], &[4.0], &[], Corners::Filled).unwrap_err();
+        assert!(
+            matches!(
+                refused,
+                Error::TooLarge {
+                    size,
+                    kind: FitKind::Distance,
+                    why: Some(RoomReason::RunsIntoMaterial | RoomReason::OverflowKeepsNothing),
+                    ..
+                } if size > 1.9 && size < 2.0
+            ),
+            "rounded-top rib: {refused:?}"
+        );
+        assert!((volume(&body) - before).abs() < 1e-9);
+    }
+}
