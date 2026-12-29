@@ -73,7 +73,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::cliff_overflow::SOLVER_EDGE;
-use super::end_under_a_ceiling::ceiling_over_an_end;
 use super::law_corners::RoundBody;
 use super::{invalid, FilletBody, FilletExecutive, FilletObject, FilletSession, SessionObjects};
 use crate::blend::fillet_cliff_overflow::{
@@ -2165,7 +2164,7 @@ impl SolutionObject for CapSectionOperand {
 }
 
 /// Unit tangent of `e` leaving vertex `v`, or `None` if the curve is missing or degenerate.
-pub(super) fn edge_unit_dir_leaving(
+fn edge_unit_dir_leaving(
     k: &Kernel,
     b: &Brep,
     e: EdgeId,
@@ -2198,7 +2197,7 @@ pub(super) fn edge_unit_dir_leaving(
 /// Crossing of `curve` with the plane `(plane_origin, plane_unit_normal)` nearest `anchor`,
 /// or `None` if they do not meet.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn curve_plane_crossing(
+fn curve_plane_crossing(
     k: &Kernel,
     curve: &Curve,
     plane: &Surface,
@@ -2969,7 +2968,7 @@ impl SessionObjects<'_> {
             let mut section_ends: Vec<(SectionEnd, bool)> = Vec::new();
             // each section end's solver, whose round it ends (#2314)
             let mut section_solvers: Vec<FilletObject> = Vec::new();
-            for (index, end) in open_ends.iter().enumerate() {
+            for end in &open_ends {
                 let FilletObject::Solver(id) = end.solver else {
                     return Err(invalid("open end solver is not a solver"));
                 };
@@ -3017,26 +3016,6 @@ impl SessionObjects<'_> {
                     let several = executive.took_concave_overflow_trim && !executive.roll_over_pass;
                     let fit_tol = smos_min(solver_tol, self.target.tolerance()) * SECTION_FIT;
                     let on_tol = 10.0 * approx.iter().fold(0.0, |tol, &a| smos_max(tol, a));
-                    // not the fork's (#42145): a face that looks back at the end stops the blend
-                    // before the end face continued does. A search that fails is one that finds none: such
-                    // an end is cut by its end face, as before, and a blend that builds that way still
-                    // does
-                    let ceiling = match ceiling_over_an_end(
-                        k,
-                        &mut *self.target,
-                        fil_edge,
-                        v,
-                        end_face,
-                        &sheet,
-                        &sheet_faces,
-                        solver_tol,
-                    ) {
-                        Err(e) if e.is_cancelled() => return Err(e),
-                        found => found.ok().flatten(),
-                    };
-                    if let Some(noted) = executive.open_ends.get_mut(index) {
-                        noted.ceiling = ceiling.map(|c| c.face);
-                    }
                     // an end this cannot tell, or cannot cap, is cut by its end face as before
                     let narrow_cap = match narrow_end_cap_section(
                         k,
@@ -3051,7 +3030,6 @@ impl SessionObjects<'_> {
                         tangency_tol,
                     ) {
                         Err(e) if e.is_cancelled() => return Err(e),
-                        _ if ceiling.is_some() => None,
                         Ok(Some(cap))
                             if cap_section_closes(
                                 k,
@@ -3069,10 +3047,7 @@ impl SessionObjects<'_> {
                         }
                         _ => None,
                     };
-                    if let Some(ceiling) = ceiling {
-                        cut_vertex_point = ceiling.at;
-                        Surface::from(Plane::from_normal(ceiling.at, ceiling.away))
-                    } else if let Some(cap) = narrow_cap {
+                    if let Some(cap) = narrow_cap {
                         section_ends.push((cap, false));
                         section_solvers.push(end.solver);
                         cut_vertex_point = cap.at;
@@ -4618,18 +4593,11 @@ impl FilletSession<'_> {
                 }
             }
             let mut own: Vec<FaceId> = Vec::new();
-            let mut ceilings: Vec<FaceId> = Vec::new();
             for s in edge::faces(&sheet, e, None)? {
                 let round = piece_round.get(&s).or_else(|| round_of.get(&s));
                 if let Some(&be) = round.and_then(|&i| blended_edges.get(i)) {
                     own.extend(edge::faces(self.objects.target, be, None)?);
                 }
-                let solver = round.and_then(|&i| solvers.get(i));
-                let ends = self.executive.open_ends.iter();
-                ceilings.extend(
-                    ends.filter(|end| Some(&end.solver) == solver)
-                        .filter_map(|end| end.ceiling),
-                );
             }
             let mut off = Vec::new();
             for &f in &on {
@@ -4650,11 +4618,6 @@ impl FilletSession<'_> {
             on.retain(|&f| !only_near.contains(&(e, f)));
             if on.iter().any(|f| own.contains(f)) {
                 on.retain(|f| own.contains(f));
-            }
-            // (tangency-labs/solidcraft#42145) a blend stopped by a face that looks back at its
-            // end lays that face open, not another in its plane
-            if on.iter().any(|f| ceilings.contains(f)) {
-                on.retain(|f| ceilings.contains(f));
             }
             // (a blend that ends there crosses the wall from one of its faces to the other: one
             // wider than the notch comes back to the face it left, and does not end on it)
