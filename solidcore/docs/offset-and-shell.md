@@ -793,6 +793,18 @@ face's surface and intersects neighbouring offsets instead of filling convex edg
   that has the input's face one wall behind it and none with it one wall ahead (a point solve
   along the normal). If all or none are cavity, every region is kept. This is a local test, not
   S4's winding number.
+- **A wall carried on past its floor** (`crossing_loops.rs`, `extend_walls_across`). Two pockets
+  with floors at different heights overlap, and a corner c of the deeper one stands on the higher
+  one's floor just short of that pocket's wall W. The insets of the two walls at c meet at a mitre,
+  which moves out by more than the wall t, and can pass W's inset W'. The floor's inset is
+  then cut there, and W' runs on below it as a strip, to cut the corner off. The strip was t wide,
+  so with the deeper floor more than about t lower the cavity stayed open below its end and the
+  shell was refused. It is now as wide as the corner needs: down to where the insets of the
+  corner's two walls meet that of the face their edge ends on (`reach/deep_corner.rs`, solved
+  from the input's planes; only planes are read). The piece cut off lies beyond W', which is
+  farther than t from the deeper pocket too, c being on W's open side, so no wall comes out
+  thinner than t (`a_deeper_pockets_corner_that_passes_the_wall_beside_it_is_cut_off_to_its_floor`,
+  `solidcore-ops/tests/shell_slots_meet.rs`).
 - **A corner of four faces** opens in the offset into two corners and an edge between them
   (`corner_split` for four planes with their edges all convex, `curved_corner_split` where a face
   is curved, `step_gaps.rs`). Which two faces that edge joins, the offsets decide: each end is
