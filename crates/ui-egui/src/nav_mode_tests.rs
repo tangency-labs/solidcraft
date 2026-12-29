@@ -297,3 +297,70 @@ fn look_around_shows_perspective_and_leaves_sketches_alone() {
     assert!(!crate::navigation::looking_around(&h.app));
     assert_eq!(h.app.viewport.nav, None);
 }
+
+/// Several keys at once go as fast as one, on a tilted view too, where up and forward aren't square
+/// to each other; keys against each other move nothing.
+#[test]
+fn look_around_goes_no_faster_with_two_keys() {
+    let (mut h, _) = setup();
+    h.app.run("view.look_around", json!({"on": true})).unwrap();
+    for pitch in [-1.0, 0.0, 1.0] {
+        h.app.cam.pitch = pitch;
+        h.settle();
+        let mut length = |keys: &[Key]| {
+            let before = h.app.cam.eye();
+            hold(&mut h, keys, Modifiers::NONE, 10);
+            (h.app.cam.eye() - before).len()
+        };
+        let one = length(&[Key::W]);
+        assert!(one > 1e-3);
+        for keys in [&[Key::W, Key::E][..], &[Key::S, Key::E], &[Key::W, Key::D], &[Key::W, Key::D, Key::Q]] {
+            let several = length(keys);
+            assert!((several / one - 1.0).abs() < 1e-6, "pitch {pitch}, {keys:?}: {several} and {one}");
+        }
+        assert_eq!(length(&[Key::W, Key::S]), 0.0);
+    }
+}
+
+/// Pan, Orbit and Zoom Mode take over from Look Around, as the other navigation tools do.
+#[test]
+fn a_pointer_mode_ends_look_around() {
+    for (id, mode) in crate::navigation::TOGGLE_MODES {
+        let (mut h, _) = setup();
+        h.app.ui.perspective = false;
+        h.app.ui.auto_ortho_faces = false;
+        h.app.run("view.look_around", json!({"on": true})).unwrap();
+        h.app.run(id, json!({"on": false})).unwrap();
+        assert!(crate::navigation::looking_around(&h.app), "{id} was not on: nothing to end");
+        h.app.run(id, json!({"on": true})).unwrap();
+        assert!(!crate::navigation::looking_around(&h.app) && !h.app.perspective_view(), "{id}");
+        assert_eq!((h.app.viewport.nav, h.app.viewport.nav_toggle), (None, Some(mode)));
+        h.app.run(id, json!({"on": false})).unwrap();
+        assert!(!crate::navigation::looking_around(&h.app), "{id}: and it doesn't come back");
+    }
+}
+
+/// The Touchpad preset orbits by Alt and plain motion; while looking around that leaves the camera
+/// where it stands.
+#[test]
+fn look_around_leaves_out_the_touchpad_presets_orbit() {
+    let (mut h, at) = setup();
+    h.app.preferences.navigation.nav = crate::prefs::TOUCHPAD_NAV.into();
+    let alt_motion = |h: &mut Harness| {
+        let before = h.app.cam;
+        h.frame_with(vec![Event::PointerMoved(at), Event::ModifiersChanged(Modifiers::ALT)]);
+        for step in 1..=3 {
+            h.frame_with(vec![Event::PointerMoved(at + vec2(12.0, 5.0) * step as f32)]);
+        }
+        h.frame_with(vec![Event::ModifiersChanged(Modifiers::NONE)]);
+        (before, h.app.cam)
+    };
+    h.app.run("view.look_around", json!({"on": true})).unwrap();
+    h.settle();
+    let (before, after) = alt_motion(&mut h);
+    assert_eq!(before, after);
+    h.app.run("view.look_around", json!({"on": false})).unwrap();
+    h.settle();
+    let (before, after) = alt_motion(&mut h);
+    assert_ne!(before, after, "the gesture orbits again");
+}

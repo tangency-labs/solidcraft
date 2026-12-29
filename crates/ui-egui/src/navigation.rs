@@ -658,6 +658,8 @@ pub(crate) fn modifier_motion(
         && (app.viewport.nav_toggle.is_some()
             || !hover.is_some_and(|p| app.viewport.layout.as_ref().is_some_and(|l| l.navigation.contains(p))));
     let wanted = app.viewport.nav_toggle.or_else(|| crate::prefs::nav_preset(&app.preferences.navigation.nav).motion_mode(mods));
+    // Look Around turns the view by a drag only: a modifier's orbit would take the camera away.
+    let wanted = wanted.filter(|mode| *mode != NavMode::Orbit || !looking_around(app));
     let next = wanted.zip(hover.filter(|p| owns && p.is_finite()));
     let previous = app.viewport.modifier_nav;
     if previous.map(|(m, _)| m) != next.map(|(m, _)| m) {
@@ -942,17 +944,16 @@ pub(crate) fn step_look_around(app: &mut SolveApp, ctx: &egui::Context) {
         }
         (held, i.modifiers.shift, f64::from(i.unstable_dt))
     });
-    let ways = held.iter().filter(|way| **way != 0.0).count();
-    if ways == 0 {
-        return;
-    }
     let (right, _, back) = app.cam.basis();
     let way = right * held[0] + app.cam.up_dir() * held[1] - back * held[2];
+    // Up and down follow the world, forward the view, so on a tilted view the two aren't square to
+    // each other: the way they add up to is taken as one direction, and several keys go no faster
+    // than one. Keys against each other move nothing.
+    let Some(way) = solidcraft_kernel::affine::directed_unit(way.into()) else { return };
+    let way = Vec3::from(way);
     ctx.request_repaint();
     let seconds = if dt.is_finite() { dt.clamp(0.0, 0.1) } else { 0.0 };
-    // Two or three keys at once go no faster than one.
-    let share = 1.0 / (ways as f64).sqrt();
-    let speed = app.cam.distance * LOOK_MOVE_PER_SECOND * share * if fast { LOOK_MOVE_FAST } else { 1.0 };
+    let speed = app.cam.distance * LOOK_MOVE_PER_SECOND * if fast { LOOK_MOVE_FAST } else { 1.0 };
     let target = app.cam.target + way * (speed * seconds);
     if target.is_finite() {
         app.cancel_view_animation();

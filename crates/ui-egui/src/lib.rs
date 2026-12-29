@@ -3132,6 +3132,7 @@ impl SolveApp {
                     let mode = navigation::toggle_mode(mode_id);
                     let active = self.viewport.nav_toggle == mode;
                     if v.get("on").and_then(Value::as_bool).unwrap_or(!active) {
+                        crate::navigation::look_around(self, Some(false));
                         self.viewport.nav_toggle = mode;
                     } else if active {
                         self.viewport.nav_toggle = None;
