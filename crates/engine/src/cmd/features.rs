@@ -1808,6 +1808,8 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
     let section_face_order = matches!(kind, FeatureKind::FrameMember { .. });
     // ... and makes one wall of each smooth run of free-form section segments (#33294).
     let section_whole_sides = section_face_order;
+    let continuous_pipe_seat = matches!(&kind, FeatureKind::FrameTrim { to, .. }
+        if to.iter().filter(|t| matches!(t, solidcraft_doc::frame::TrimTarget::Member { side: None, .. })).nth(1).is_some());
     // A Tab and Slot made now keeps its plates' face history (#26957).
     let plate_face_history = matches!(kind, FeatureKind::TabSlot { .. });
     let one_piece = solidcraft_doc::offset_face_names_one_piece(&s.model.state(), &kind, &face_names);
@@ -1818,6 +1820,7 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
     if let Some(f) = s.doc_mut().feature_mut(id) {
         f.section_face_order = section_face_order;
         f.section_whole_sides = section_whole_sides;
+        f.continuous_pipe_seat = continuous_pipe_seat;
         f.sheet_walls = sheet_walls;
         f.plate_face_history = plate_face_history;
         // A cut, a join or a split made now gives a body's name to its largest piece (#29302, #37253, #39553).
@@ -2203,9 +2206,56 @@ fn show_volume(v: f64) -> String {
 
 type FaceProfile = (u64, Option<ProfileSel>, Option<String>);
 
+/// The pieces of cut tubes that Frame Members of `doc` make now and did not make in `before`, each with
+/// the body on the line it is cut from: `(piece, body)`. Found by the member each body is
+/// ([`solidcraft_doc::frame::members_of_bodies`]), so a renamed piece is not new.
+fn late_frame_pieces(
+    s: &Session,
+    state: &solidcraft_doc::ModelState,
+    before: &solidcraft_doc::ModelState,
+    doc: &solidcraft_doc::Document,
+) -> Vec<(String, String)> {
+    use solidcraft_doc::frame;
+    // Each body of the feature by the member it is; two pieces that one tube cuts off another share one id.
+    let members = |doc: &solidcraft_doc::Document, st: &solidcraft_doc::ModelState, f: &solidcraft_doc::Feature| -> Vec<(String, String)> {
+        let bodies: Vec<&str> = st.bodies.iter().filter(|b| b.feature == f.id).map(|b| b.name.as_str()).collect();
+        let ids = frame::members_of_bodies(doc, st, f, &bodies).unwrap_or_default();
+        ids.into_iter().zip(bodies).filter_map(|(id, body)| Some((id?, body.to_string()))).collect()
+    };
+    let named_before: std::collections::HashSet<&str> = before.bodies.iter().map(|b| b.name.as_str()).collect();
+    let with_new_names: std::collections::HashSet<u64> =
+        state.bodies.iter().filter(|b| !named_before.contains(b.name.as_str())).map(|b| b.feature).collect();
+    let mut pieces = Vec::new();
+    for f in s.doc.features.iter().filter(|f| with_new_names.contains(&f.id) && matches!(f.kind, FeatureKind::FrameMember { .. })) {
+        let Some(old) = doc.feature(f.id) else { continue };
+        let (was, now) = (members(doc, before, old), members(&s.doc, state, f));
+        // Not built then (rolled back, suppressed): which of its pieces are new can't be told.
+        if was.is_empty() {
+            continue;
+        }
+        let lines = frame::member_line_ids(state, &f.kind).unwrap_or_default();
+        let count = |list: &[(String, String)], id: &str| list.iter().filter(|(i, _)| i == id).count();
+        for (id, piece) in now.iter().filter(|(id, piece)| !named_before.contains(piece.as_str()) && count(&now, id) > count(&was, id)) {
+            // The line it is cut from: a crossing's later piece is itself among the ids.
+            let mut line = id.as_str();
+            loop {
+                let others: Vec<String> = lines.iter().filter(|l| *l != line).cloned().collect();
+                match frame::overlap_parent(&others, line).and_then(|l| line.get(..l.len())) {
+                    Some(whole) => line = whole,
+                    None => break,
+                }
+            }
+            let body = now.iter().chain(&was).find(|(i, _)| i == line).map(|(_, body)| body.clone());
+            pieces.extend(body.filter(|_| line != id).map(|body| (piece.clone(), body)));
+        }
+    }
+    pieces
+}
+
 /// A piece an edit splits off later (a step moved, a value changed) is made of what its body was,
 /// as a piece of the step that first split it is: it takes the body's physical material and
-/// appearance, unless it has its own. `before` is the model and `doc` the design before the edit;
+/// appearance, unless it has its own. So does a piece of a Frame Member's tube that another tube
+/// now cuts in two (#42976). `before` is the model and `doc` the design before the edit;
 /// a step the edit itself added has given its pieces theirs already. True when something was given.
 pub(crate) fn carry_looks_to_late_pieces(s: &mut Session, before: &solidcraft_doc::ModelState, doc: &solidcraft_doc::Document) -> bool {
     let state = s.model.state();
@@ -2226,19 +2276,20 @@ pub(crate) fn carry_looks_to_late_pieces(s: &mut Session, before: &solidcraft_do
     }
     let had = count(before);
     let now = count(&state);
-    if now.is_empty() {
+    let mut pieces = late_frame_pieces(s, &state, before, doc);
+    if now.is_empty() && pieces.is_empty() {
         return false;
     }
     let names: std::collections::HashSet<&str> = before.bodies.iter().map(|b| b.name.as_str()).collect();
-    let pieces: Vec<(String, String)> = state
+    let split = state
         .bodies
         .iter()
         .filter_map(|b| b.split_from.clone().map(|from| (b, from)))
         .filter(|(b, _)| !names.contains(b.name.as_str()) && doc.feature(b.feature).is_some())
         // A renamed piece is new by name only: the body has no more pieces than it had.
         .filter(|(_, from)| now.get(from) > had.get(from))
-        .map(|(b, from)| (b.name.clone(), from))
-        .collect();
+        .map(|(b, from)| (b.name.clone(), from));
+    pieces.extend(split);
     let design = s.doc.clone();
     carry_looks(s, &pieces);
     !std::sync::Arc::ptr_eq(&design, &s.doc)
@@ -2423,13 +2474,10 @@ fn carry_painted_faces(s: &mut Session, before: &solidcraft_doc::ModelState, pie
                 if s.doc.appearances.faces.len().saturating_add(faces.len()) >= 100_000 {
                     return Err(EngineError::Other("too many face appearances".into()));
                 }
-                let point = solidcraft_kernel::guard("face appearance", || {
-                    solidcraft_kernel::point_closest(Vec3::ZERO, &target.body, solidcraft_kernel::Members::Faces(&[index]))
-                })?;
-                let Some(point) = point else { continue };
+                let Some(point) = face_look_point(&target.body, index)? else { continue };
                 faces.push(solidcraft_doc::appearance::FaceLook {
                     body: target.definition_name().to_string(),
-                    point: point.to,
+                    point,
                     look: look.clone(),
                     name: Some(name.clone()),
                     strict_name: false,
@@ -5748,11 +5796,22 @@ fn world_move(s: &Session, p: &Value) -> Result<Value> {
 /// A copying move of components (`occurrences`, with `copy`): each picked placement's component is
 /// copied as an independent component, as Paste New copies it (`component.paste_new`), placed where
 /// the placement is; the copy then moves by the move's translation and turn in the world, as
-/// `occurrence.move` moves a placement. The bodies listed are copied as bodies (see
-/// `move_body_feature`) in the same command, so the whole move is one undo step.
+/// `occurrence.move` moves a placement. That move is a Capture Position step after the copy's
+/// features, so they build where the original's do and keep its shape (#42663). The bodies listed
+/// are copied as bodies (see `move_body_feature`) in the same command, so the whole move is one
+/// undo step.
 fn copy_components(s: &mut Session, p: &Value, paths: Vec<Vec<u64>>) -> Result<Value> {
     let cmd = "solid.move";
-    let transform = world_move(s, p)?;
+    // Checked as numbers, then given as typed: the step keeps the expressions, as Move does.
+    let mut transform = world_move(s, p)?;
+    for key in ["translate", "origin"] {
+        if let Some(typed) = point_param(s, p, key, cmd)? {
+            transform[key] = json!(typed);
+        }
+    }
+    if let Some(angle) = expr(p, "angle") {
+        transform["angle"] = json!(angle);
+    }
     let paste = super::find_command("component.paste_new").ok_or_else(|| EngineError::UnknownCommand("component.paste_new".into()))?;
     let mover = super::find_command("occurrence.move").ok_or_else(|| EngineError::UnknownCommand("occurrence.move".into()))?;
     // A component inside another one copied here comes with its parent's copy.
@@ -5792,9 +5851,11 @@ fn copy_components(s: &mut Session, p: &Value, paths: Vec<Vec<u64>>) -> Result<V
         q["occurrence"] = json!(copy);
         q["path"] = json!(at);
         q["space"] = json!("world");
+        q["capture"] = json!(false);
         mover.run_nested(s, &q)?;
         copies.push(copy);
     }
+    super::component::capture_moves_of(s, &copies)?;
     // The reply is a solid.move reply: the bodies' feature reply, with the copies made alongside.
     let mut out = match (split, bodies) {
         (Some(moves), _) => move_split(s, &moves)?,
@@ -6376,11 +6437,8 @@ fn add_copy_of_features(
         kind.transform_geometry(&into_owner);
         // An axis origin the evaluator accepts in the world can leave its range in the
         // component's frame (1e9 is the limit). Keep the pattern at the top level then, as before.
-        if let (Some(world_kind), FeatureKind::Pattern { pattern: solidcraft_doc::PatternKind::Circular { origin, .. }, .. }) = (world_kind, &kind) {
-            let number = |e: &solidcraft_doc::Expr| e.trim().trim_end_matches("mm").trim().parse::<f64>().ok();
-            if origin.iter().any(|e| number(e).is_some_and(|v| !(v.is_finite() && v.abs() < 1e9))) {
-                return add_feature_in(s, p, world_kind, true);
-            }
+        if let Some(world_kind) = world_kind.filter(|_| !axis_origin_in_range(&kind)) {
+            return add_feature_in(s, p, world_kind, true);
         }
         mirror_plane_into(s, &mut kind, &owner_frame);
     }
@@ -6883,11 +6941,60 @@ fn face_pattern(s: &mut Session, p: &Value, pattern: solidcraft_doc::PatternKind
     let points = face_points(s, p, cmd)?;
     let body = pattern_faces_body(s, p, &points, cmd)?;
     let picked = faces_body(s, p, &points);
+    // A Circular Pattern made at the top level about a typed axis goes into the component of the
+    // faces' body, so its copies follow that component, as a pattern of features does (#33678).
+    let owner = body.as_deref().and_then(|name| s.model.state().body(name).filter(|b| !b.envelope).map(|b| b.component));
+    let into = match owner {
+        Some(owner) if owner != 0 => circular_faces_in_component(s, &mut kind, owner, cmd)?,
+        _ => false,
+    };
     if let FeatureKind::Pattern { faces, faces_body, .. } = &mut kind {
         *faces = points.into_iter().map(solidcraft_doc::FacePick).collect();
         *faces_body = body.map(BodyName);
     }
-    add_face_feature(&picked, s, p, kind)
+    let Some(owner) = owner.filter(|_| into) else { return add_face_feature(&picked, s, p, kind) };
+    let saved = (s.active_component, s.active_occurrence_path.take());
+    s.active_component = owner;
+    // The axis is in the owner's frame now and the picks are in their body's: nothing moves again.
+    let reply = add_feature_in(s, p, kind, false);
+    (s.active_component, s.active_occurrence_path) = saved;
+    match reply {
+        Ok(out) => Ok(picked.warn(out)),
+        Err(e) => Err(picked.explain(s, e)),
+    }
+}
+
+/// Whether the face pattern `kind` (no picks yet) goes into component `owner`: a Circular Pattern
+/// about a typed axis, made with the top level active and not being edited. Its axis is then put
+/// in that component's frame.
+fn circular_faces_in_component(s: &Session, kind: &mut FeatureKind, owner: u64, cmd: &str) -> Result<bool> {
+    if s.active_component != 0 || s.redefining.is_some() {
+        return Ok(false);
+    }
+    if !matches!(kind, FeatureKind::Pattern { pattern: solidcraft_doc::PatternKind::Circular { axis_ref: None, axis_feature: None, .. }, .. }) {
+        return Ok(false);
+    }
+    let to_owner = solidcraft_doc::mat_inverse(&s.placed_document().component_transform(owner))
+        .ok_or_else(|| bad(cmd, "the component holding the picked faces is in a singular frame, so the pattern cannot be placed"))?;
+    // A component at identity keeps the typed text (an axis origin written with parameters).
+    if solidcraft_doc::is_identity(&to_owner) {
+        return Ok(true);
+    }
+    let mut moved = kind.clone();
+    moved.transform_geometry(&to_owner);
+    if !axis_origin_in_range(&moved) {
+        return Ok(false);
+    }
+    *kind = moved;
+    Ok(true)
+}
+
+/// Whether the typed origin of a circular pattern's axis is one the evaluator accepts: putting it
+/// in a component's frame can take it past the limit (1e9).
+fn axis_origin_in_range(kind: &FeatureKind) -> bool {
+    let FeatureKind::Pattern { pattern: solidcraft_doc::PatternKind::Circular { origin, .. }, .. } = kind else { return true };
+    let number = |e: &solidcraft_doc::Expr| e.trim().trim_end_matches("mm").trim().parse::<f64>().ok();
+    !origin.iter().any(|e| number(e).is_some_and(|v| !(v.is_finite() && v.abs() < 1e9)))
 }
 
 fn pattern_rect(s: &mut Session, p: &Value) -> Result<Value> {
@@ -7644,6 +7751,20 @@ fn mirror(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(reply)
 }
 
+/// The point a face appearance given to a copy is saved at: the point of face `index` nearest the
+/// origin, moved clear of the face's edges. The nearest point itself is often a corner, which a
+/// pick takes for the faces beside it as well, so clearing one of them took this one's colour.
+/// `None` for a face with no exact geometry.
+fn face_look_point(body: &solidcraft_kernel::Body, index: usize) -> Result<Option<Vec3>> {
+    let near = solidcraft_kernel::guard("face appearance", || {
+        solidcraft_kernel::point_closest(Vec3::ZERO, body, solidcraft_kernel::Members::Faces(&[index]))
+    })?;
+    let Some(near) = near else { return Ok(None) };
+    // As far from the edges as a face found again is picked (`FaceHit::pick_point`).
+    let reach = 4.0 * (body.size() * 1e-3).max(1e-3);
+    Ok(Some(body.face_point_clear_of_edges(index, near.to, reach).ok().flatten().unwrap_or(near.to)))
+}
+
 /// Copies are made of what the bodies they were made from are: each takes its source's body and
 /// face appearances, unless it has its own (kept under its name from before), and what `body.mass`
 /// says of its source, as a pattern's copies do. Physical material is
@@ -7688,11 +7809,8 @@ pub(super) fn copies_keep_looks(s: &mut Session, reply: &Value, sources: &[Strin
                 return Err(bad("solid.mirror", "too many face appearances"));
             }
             // The name chooses the face; the exact trimmed face supplies its saved point.
-            let point = solidcraft_kernel::guard("mirror face appearance", || {
-                solidcraft_kernel::point_closest(Vec3::ZERO, &copy.body, solidcraft_kernel::Members::Faces(&[index]))
-            })?
-            .ok_or_else(|| bad("solid.mirror", "the copied face has no exact geometry for its appearance"))?
-            .to;
+            let point =
+                face_look_point(&copy.body, index)?.ok_or_else(|| bad("solid.mirror", "the copied face has no exact geometry for its appearance"))?;
             faces.push(solidcraft_doc::appearance::FaceLook {
                 body: copy.definition_name().to_string(),
                 point,
@@ -9983,11 +10101,6 @@ fn body_with_face_at(
             if b.body.exact_bounds().is_ok_and(|bounds| out_of_pick_reach(&bounds, p, tolerance)) {
                 return None;
             }
-            // A body whose display mesh lies out of reach has no face within the tolerance: the
-            // scan of its triangles would drop it, so it is dropped without one (#28134).
-            if out_of_pick_reach(&b.mesh_bounds(), p, tolerance) {
-                return None;
-            }
             #[cfg(test)]
             body_face_at_tests::count_scan(b);
             let (d, _) = solidcraft_doc::appearance::nearest_face(b, p)?;
@@ -9997,17 +10110,14 @@ fn body_with_face_at(
         .map(|(_, b)| b)
 }
 
-/// Whether no face of a body whose display mesh has the box `bounds` is within `tolerance` of `p`.
+/// Whether no face of a body whose exact box is `bounds` is within `tolerance` of `p`.
 ///
-/// `true` when `p` lies outside the box ([`solidcraft_doc::ModelBody::mesh_bounds`]) grown by
-/// the tolerance and a margin. `false` (read every triangle) for a point, box or tolerance that
+/// `true` when `p` lies outside the box ([`solidcraft_kernel::Body::exact_bounds`]) grown by
+/// the tolerance and a margin. `false` (query the faces) for a point, box or tolerance that
 /// is not finite, an empty box and values past 1e60.
 ///
-/// The nearest point `nearest_face` measures each triangle to lies in its corners' box up to a
-/// few eps of the scale; the margin, 1e-9 of the scale and of the tolerance, dwarfs that rounding.
-///
-/// `face::face_at_state` passes a body's exact box ([`solidcraft_kernel::Body::exact_bounds`]),
-/// which holds every face, so a body skipped here has no face as near.
+/// The exact box holds every face, so a body skipped here has no face as near. The margin,
+/// 1e-9 of the scale and of the tolerance, covers rounding at the box boundary.
 pub(super) fn out_of_pick_reach(bounds: &solidcraft_geom::Aabb3, p: Vec3, tolerance: f64) -> bool {
     const LARGEST: f64 = 1e60;
     if bounds.is_empty() || !tolerance.is_finite() || !p.is_finite() || !bounds.min.is_finite() || !bounds.max.is_finite() {
