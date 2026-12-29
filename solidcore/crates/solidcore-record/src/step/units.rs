@@ -95,6 +95,22 @@ pub fn unit_factor(ex: &Exchange, id: u64) -> Option<(UnitKind, f64)> {
     factor(ex, id, 0, None)
 }
 
+/// The value and unit of the conversion factor `m` of a `CONVERSION_BASED_UNIT`: the parameters of
+/// its measure record (the record named `...MEASURE_WITH_UNIT` that holds both), whichever record a
+/// complex factor lists first. ISO 10303-21 lists a complex instance's records in alphabetical
+/// order, so an inch can be written with an empty `LENGTH_MEASURE_WITH_UNIT()` before the
+/// `MEASURE_WITH_UNIT(LENGTH_MEASURE(25.4),#mm)` that holds its size (#33773). A factor with no
+/// such record gives its first record's parameters, and so does every factor of a file read with
+/// [`Exchange::first_record_factors`].
+fn measure_params<'a>(ex: &Exchange, m: &'a Entity) -> &'a [Param] {
+    m.records
+        .iter()
+        .find(|r| {
+            !ex.first_record_factors && r.name.ends_with("MEASURE_WITH_UNIT") && r.params.len() >= 2
+        })
+        .map_or_else(|| m.params(), |r| &r.params[..])
+}
+
 /// Source evidence cannot use the context's fallback for an unknown unit. Check each
 /// definition and factor in the same bounded traversal used for context units.
 pub(super) fn source_unit_factor(
@@ -207,7 +223,7 @@ fn factor(
             }
             source_measure(m, kind)?
         } else {
-            m.params()
+            measure_params(ex, m)
         };
         let v = mp.first()?.as_f64()?;
         let (base_kind, f) = factor(ex, mp.get(1)?.as_ref_id()?, depth + 1, source)?;
@@ -595,5 +611,19 @@ mod tests {
             "#20,#21,#99",
         );
         assert_eq!(c.uncertainty, Some(1e-4 * (1e-3 * 1000.0)));
+    }
+
+    #[test]
+    fn complex_inch_factor_is_read_from_its_measure_record() {
+        let c = ctx(
+            &format!(
+                "{MM}#6=(LENGTH_MEASURE_WITH_UNIT()MEASURE_WITH_UNIT(LENGTH_MEASURE(25.4),#1));\
+                 #7=(CONVERSION_BASED_UNIT('INCH',#6)LENGTH_UNIT()NAMED_UNIT(#8));\
+                 #8=DIMENSIONAL_EXPONENTS(1.,0.,0.,0.,0.,0.,0.);"
+            ),
+            "#7",
+            "",
+        );
+        assert_eq!(c.units.len, 25.4);
     }
 }

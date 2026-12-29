@@ -108,7 +108,7 @@ use crate::blend::fillet_law::FilletLaw;
 use crate::curve::curve::Curve;
 use crate::curve::hermite_curve::HermiteCurve;
 use crate::error::intersect::IntersectFailure;
-use crate::error::{Failure, Result, SolidError};
+use crate::error::{ignored, Failure, Result, SolidError};
 use crate::geom::axis2_placement::axes_are_orthonormal;
 use crate::geom::extent1d::{Extent1d, ExtentPointType};
 use crate::geom::extent2d::Extent2d;
@@ -343,15 +343,6 @@ fn par(e: &SolutionEnd, i: usize) -> f64 {
 fn unlink(list: &mut Vec<TsectId>, id: TsectId) {
     if let Some(pos) = list.iter().position(|&x| x == id) {
         list.remove(pos);
-    }
-}
-
-/// A status upstream ignores (`Unported` propagates).
-fn ignored<T>(r: Result<T>) -> Result<Option<T>> {
-    match r {
-        Ok(v) => Ok(Some(v)),
-        Err(e) if e.is_unported_or_cancelled() => Err(e),
-        Err(_) => Ok(None),
     }
 }
 

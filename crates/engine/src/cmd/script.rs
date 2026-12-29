@@ -682,7 +682,7 @@ script_fields! {
     other: [
         // File, load, naming and allocation state.
         load_warnings, faces_renumbered, pieces_named_before, rounds_named_before, renamed_faces, pieces_never_asked, tangents_estimated, kept_faces, joins_saved_as_one, body_name_log,
-        param_name_log, newer_file, container_generator, weld_touches, kernel, next_id, reserved_body_names, first_box_picks, deleted_feature_names,
+        param_name_log, remade_log, newer_file, container_generator, weld_touches, kernel, next_id, reserved_body_names, first_box_picks, deleted_feature_names,
         copied_bodies, next_component_color_index, linked_bodies_left_out, plugin_data_omissions,
         // Additional weld and review records.
         weld_bodies, weld_sequence, markup_images,
@@ -1769,8 +1769,12 @@ fn joint_origin_arg(origin: &solidcraft_doc::joints::JointOrigin, doc: &Document
                 arg.insert("x".into(), json!(dir(*x)));
             }
         }
-        Snap::CircleCenter { pick, end, x, .. } => {
-            arg.insert("circle".into(), json!(world(*pick)));
+        Snap::CircleCenter { pick, face, end, past_chamfer, x } => {
+            let circle = if *past_chamfer { face.as_ref().map(|name| json!(name)) } else { None };
+            arg.insert("circle".into(), circle.unwrap_or_else(|| json!(world(*pick))));
+            if *past_chamfer {
+                arg.insert("past_chamfer".into(), json!(true));
+            }
             if let Some(end) = end {
                 arg.insert("end".into(), json!(end));
             }

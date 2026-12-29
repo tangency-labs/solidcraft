@@ -285,6 +285,13 @@ pub trait HeldQueries {
     /// first, and the first face it could not test, if any.
     fn ray_known(&self, origin: [f64; 3], direction: [f64; 3], accept: f64, reach: f64) -> (Vec<(f64, u64, [f64; 3])>, Option<u64>);
 
+    /// As [`HeldQueries::ray_known`], for a short ray through a wall: a kernel that can enclose
+    /// where the ray meets a face it cannot meet exactly may answer more. Every meeting given is
+    /// certain here too. By default [`HeldQueries::ray_known`]'s answer.
+    fn ray_known_in_segment(&self, origin: [f64; 3], direction: [f64; 3], accept: f64, reach: f64) -> (Vec<(f64, u64, [f64; 3])>, Option<u64>) {
+        self.ray_known(origin, direction, accept, reach)
+    }
+
     /// Whether cylinder face `face`'s parameters put the angle round its axis in `v` and its
     /// axial coordinate in `u`. `None` when `face` is not a cylinder or cannot be read.
     fn cylinder_angle_in_v(&self, face: u64) -> Option<bool>;
@@ -777,6 +784,16 @@ pub trait HeldBody: Send + Sync + std::fmt::Debug + 'static {
         None
     }
 
+    /// A box `[[u0, u1], [v0, v1]]` on the parameters of face `face` (its id in
+    /// [`HeldBody::topology`]) that holds the whole face, each side in ascending order. The
+    /// parameters are those of the surface [`HeldBody::face_exact`] gives ([`FaceExact::form`]
+    /// where there is one, else [`FaceExact::surface`]). The box may be larger than the face, or
+    /// fit it tightly: a caller that needs the tight size works it out from the face's edges.
+    /// `None`: the router reads the record's.
+    fn face_domain(&self, _face: u64) -> Option<Result<[[f64; 2]; 2], BackendError>> {
+        None
+    }
+
     /// The body made ready for exact queries ([`HeldQueries`]), once for a run of them. `None`:
     /// the router makes the record ready for them instead.
     fn queries(&self) -> Option<Result<Box<dyn HeldQueries + '_>, BackendError>> {
@@ -1079,6 +1096,18 @@ pub trait HeldKernel: Send + Sync + std::fmt::Debug + 'static {
         &self,
         _body: &dyn HeldBody,
         _edges: &[crate::Vec3],
+        _start: crate::Vec3,
+        _law: &crate::op_values::RadiusSpline,
+    ) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
+        None
+    }
+
+    /// Several tangent chains of `body` rounded together, each of `chains` as
+    /// [`HeldKernel::fillet_variable_chain`] rounds one. `None`: the router runs solidcore's.
+    fn fillet_variable_chains(
+        &self,
+        _body: &dyn HeldBody,
+        _chains: &[Vec<crate::Vec3>],
         _start: crate::Vec3,
         _law: &crate::op_values::RadiusSpline,
     ) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
@@ -1766,6 +1795,22 @@ pub trait HeldKernel: Send + Sync + std::fmt::Debug + 'static {
         _keep_b: crate::TrimKeep<'_>,
         _extend: bool,
     ) -> Option<Result<(std::sync::Arc<dyn HeldBody>, std::sync::Arc<dyn HeldBody>), BackendError>> {
+        None
+    }
+
+    /// As [`Self::mutual_trim`], except `b` is extended only when its gap all along the nearest
+    /// boundary edge(s) is at most `max_second_gap` mm (`0.0` never extends it). Returns
+    /// [`crate::op_values::SecondTrim::Short`] with the measured gap when `b` stops short beyond
+    /// that limit. `None`: the router runs solidcore's.
+    fn mutual_trim_extending_first(
+        &self,
+        _a: &dyn HeldBody,
+        _b: &dyn HeldBody,
+        _keep_a: crate::TrimKeep<'_>,
+        _keep_b: crate::TrimKeep<'_>,
+        _extend_a: bool,
+        _max_second_gap: f64,
+    ) -> Option<Result<crate::op_values::SecondTrim<std::sync::Arc<dyn HeldBody>>, BackendError>> {
         None
     }
 

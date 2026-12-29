@@ -81,7 +81,7 @@ use crate::boolean::wall_strips::{
     is_cylinder_wall, outside_sliver, strip_witness, touching_strip,
 };
 use crate::error::boolean::{BooleanFailure, BooleanStage};
-use crate::error::{Failure, Result, SolidError};
+use crate::error::{ignored, Failure, Result, SolidError};
 use crate::geom::a_object::BooleanOperation;
 use crate::geom::attribute::{
     ids, Attribute, AttributeStore, Behavior, MergeRegionData, ObjectKey,
@@ -111,6 +111,9 @@ mod kernel_adapter;
 mod notification_keys;
 pub(crate) use kernel_adapter::MatedRegions;
 pub use kernel_adapter::{adopt_namespace_owners, entity_of_notification_key, notification_key};
+pub(crate) use kernel_adapter::{
+    adopt_namespace_owners_preserving, snapshot_caller_namespace_keys,
+};
 pub use kernel_adapter::{KernelManifoldIntersector, ManifoldKernelAdapter};
 pub use notification_keys::ManifoldNotificationKeys;
 
@@ -564,14 +567,6 @@ fn linked<T>(value: Option<T>, stage: BooleanStage, why: &'static str) -> Result
 fn operand(slot: &mut Option<Brep>) -> Result<&mut Brep> {
     slot.as_mut()
         .ok_or_else(|| SolidError::boolean(OP, BooleanFailure::MergeWithoutOperands))
-}
-
-fn ignored<T>(result: Result<T>) -> Result<Option<T>> {
-    match result {
-        Ok(value) => Ok(Some(value)),
-        Err(error) if error.is_unported_or_cancelled() => Err(error),
-        Err(_) => Ok(None),
-    }
 }
 
 fn pairs<A>(a: &[A], b: &[A]) -> Result<()> {
@@ -2927,7 +2922,7 @@ fn leaving_nothing<T>(
 /// How far from the other operand's boundary a point has to lie to show that a piece was put on
 /// the wrong side of a cut whose intersection loop is closed. A sliver thinner than this, left on
 /// one side or the other, is within what a boolean's tolerances leave open, and is no fault.
-const LOST_PIECE_DEPTH: f64 = 5e-4;
+pub const LOST_PIECE_DEPTH: f64 = 5e-4;
 
 /// A class the clear edges of a face set refute ([`clear_edges_disagree`]).
 struct Refuted {
