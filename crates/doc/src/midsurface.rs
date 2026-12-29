@@ -3395,10 +3395,12 @@ fn drafted_pair(look: &Look, faces: [usize; 2], a: &Flat, b: &Flat, d: &DraftedP
         notes.push(format!("partial: the faces overlap on only {:.0}% of the smaller one", coverage * 100.0));
     }
     // Probed where both faces have material (their openings left out), as the steep check is:
-    // over a blind pocket's filled footprint the ray would meet the pocket's floor. Where they
-    // share no material, in the sheet.
+    // over a blind pocket's filled footprint the ray would meet the pocket's floor, and between a
+    // tapered window's section and its wider opening the window's own side. Where they share no
+    // material, in the sheet.
     let largest = |rs: &[Region2]| rs.iter().max_by(|x, y| x.area().total_cmp(&y.area())).cloned();
-    let biggest = largest(&material).filter(|r| r.area() > tol * tol).or_else(|| largest(&polygons));
+    let open = if sections.is_empty() { Vec::new() } else { boolean(std::slice::from_ref(&ra), std::slice::from_ref(&rb), BoolOp::Intersect)? };
+    let biggest = [&open, &material].into_iter().find_map(|rs| largest(rs).filter(|r| r.area() > tol * tol)).or_else(|| largest(&polygons));
     let mut blocked = false;
     if let Some(r) = &biggest {
         match between(r.interior_point(), &bore_faces)? {
