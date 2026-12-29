@@ -2225,6 +2225,22 @@ fn a_refused_import_from_home_leaves_an_edited_design_on_screen() {
     assert!(h.widget("the model has no solids").is_some(), "the refusal still explains itself");
 }
 
+#[test]
+#[cfg(all(not(target_arch = "wasm32"), any(target_arch = "x86_64", target_arch = "aarch64")))]
+fn a_refused_import_from_home_keeps_the_cable_route_tool_on_screen() {
+    let (mut h, path) = importer_window("home-cable", b"I", "the model has no solids");
+    h.app.home.open = false;
+    h.app.file_load.home_at_start = true;
+    h.app.open_path_async(&path);
+    // Only a frame receives the refusal. The draft starts before it but has
+    // not changed the session, so a revision check alone cannot protect it.
+    h.app.start("route.create");
+    assert!(h.app.cable_route.is_some());
+    finish_import(&mut h);
+    assert!(!h.app.home.open && h.app.cable_route.is_some());
+    assert!(h.widget("the model has no solids").is_some());
+}
+
 /// A trap is not a refusal, but an interactive import that failed still keeps the plugin's
 /// explanation on screen, not only in the status line, until the person acknowledges it.
 #[test]

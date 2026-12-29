@@ -15,9 +15,10 @@ design · **3** Save · **4** Export: meshes, STEP, a DXF of the view, URDF, JSO
 | `.scprt` part and `.scasm` assembly (the same design file as `.sc`, under another name) | yes | yes |
 | `.scdwg` drawing file (a drawing beside the design it draws) | yes | yes |
 | `.json` (self-contained plain JSON design) | yes | yes |
-| STEP (AP203, AP214, AP242) | solids, assemblies, units, names, colours, layers (as body folders) | AP242 with names, colours, the component tree and body folders (as layers) |
+| STEP (AP203, AP214, AP242) | solids, assemblies, units, names, colours, layers (as body folders) | AP242 with names, colours, the component tree and body folders (as layers); the curves of sketches when asked for |
 | Packed STEP (`.stpZ`, `.step.gz`) | as STEP: the one STEP file inside, packed with ZIP or GZip | |
-| IGES 5.3 | manifold solids, or trimmed surfaces sewn into solids | manifold solids with names and colours |
+| STEP XML `.stpx` (AP242 Edition 3) | the assembly: parts, names and positions, with the solids of the STEP files it names in its folder (desktop app and command line) | |
+| IGES 5.3 | manifold solids, or trimmed surfaces sewn into solids | manifold solids with names and colours; the curves of sketches when asked for |
 | FreeCAD `.FCStd` | sketches and features (Pad, Pocket, Revolution, Groove, Fillet, Chamfer, primitives, Mirrored, patterns, a body's BaseFeature as its solid), else solids and sketches, through cadmpeg | |
 | Rhino `.3dm` | solids, through cadmpeg | Rhino 8, through cadmpeg: bodies with flat faces and straight edges exact, others as meshes; names and colours (desktop only) |
 | Creo `.prt` part, `.asm` assembly (also versioned, `part.prt.3`) | solids cadmpeg can read, through cadmpeg; an assembly's parts and subassemblies from the files beside it, each where the assembly places it (desktop and CLI; the browser reads parts only) | |
@@ -80,7 +81,7 @@ joint, with a warning. Cams, suppressed joints and links of other joint kinds ar
 For a robot a simulator loads as it is: `floating_base: true` leaves the grounded placements free instead
 of fixed to the world (the articulation stays rooted there); `physics_scene: false` leaves the scene out,
 for an asset loaded into a simulator's own scene; `name` names the root prim; and
-`link_names: component` names each part placed once after its component (`Arm`, not `Arm_1`). The joints
+`link_names: component` names each part placed once after its component (`Arm`, not `Arm_1`). `base_frame` names a joint origin on a part placed in the design itself: that part's link is written about the origin's point, with its own axes (an IMU's point, so the base's velocity is the one it measures); its meshes, mass and joint frames follow, so nothing moves in the world. The joints
 keep their names. Each revolute or slider joint's saved dynamics (`joint.dynamics`) go with it: a
 position drive as a `UsdPhysics` drive limited by the effort, the armature and speed limit as
 PhysX joint attributes, and the friction as PhysX's per-axis friction effort; Newton, which reads its own
@@ -94,8 +95,8 @@ come along when a design is inserted into another or pasted there; a built-in ma
 values this design gives it, if any.
 An open surface has no collision unless `box`, `sphere` or `cylinder` is
 chosen for it, and a warning says so. A cylindrical, planar or ball joint is written without its saved
-drive and dynamics, with a warning. With bodies chosen, or a placement that is not rigid, no physics is written, and a
-warning says why. With `render_setup: <name>` and a `.usdz` path, the images that render setup gives the
+drive and dynamics, with a warning. With bodies chosen, a placement that is not rigid, or copies of a
+flexible subassembly in different poses, no physics is written, and a warning says why. With `render_setup: <name>` and a `.usdz` path, the images that render setup gives the
 bodies (base colour, roughness, metallic, and a normal map the file can show as the renderer does) go
 into the package, on each body's mesh; a `.usda` or `.usdc` file is written without them, with a warning.
 With `images: true` and a `.usdz` path, each picture shown on the model (a decal or a placed image) goes
@@ -115,9 +116,10 @@ colour. A face's own colour is not written. The reply's warnings name each body 
 FreeCAD files cannot be exported yet: cadmpeg only writes back a FreeCAD file it read. Rhino export is
 not available in the browser yet.
 
-An IGES file can hold only ASCII characters in names. In a body name, any other character, such as `ä` or
-`板`, is written as `_`, and a number is added when another body already has that name in the file: `底板` and
-`盖板` become `__` and `__ (2)`. The reply's warnings give the old and the new name of each body this changes.
+An IGES file can hold only ASCII characters in names. In the name of a body or a sketch, any other
+character, such as `ä` or `板`, is written as `_`, and a number is added when another body or sketch already
+has that name in the file: `底板` and `盖板` become `__` and `__ (2)`. The reply's warnings give the old and
+the new name of each one this changes.
 STEP keeps such names as they are.
 
 STEP and IGES are written by SolidCraft's own writers. To compare them with cadmpeg's, turn on
@@ -136,6 +138,15 @@ writes the file, with the same model and PMI: only the schema identifier and yea
 A STEP export by SolidCraft's own writer warns about each body with edges shorter than 0.001 mm. The file
 holds the exact shape, but a slicer that meshes it may leave gaps beside edges that short. For 3D
 printing, export the body as 3MF.
+
+A STEP or IGES file can also hold the curves of your sketches, such as a rim line or a cable path.
+Check **Sketch curves** under File › Export › CAD & 2D › STEP options or IGES options, or pass
+`"sketch_curves": true` to `file.export`; a list such as `["Rim line"]` writes only those sketches.
+To send one sketch without the bodies, right-click it in the **Browser** and choose
+**Export STEP or IGES…** (`"sketch_curves_only": true` in a script).
+Each sketch is one named set of curves where the design has it, and a design with no bodies exports
+too. Construction curves are left out. The details are in
+[`docs/formats/sketch-curves.md`](https://github.com/tangency-labs/solidcraft/blob/main/docs/formats/sketch-curves.md).
 
 When you insert a STEP assembly with `file.insert_step`, the file becomes a component in the
 design. Exporting the whole design adds a level above that component. To keep the same assembly
@@ -192,7 +203,7 @@ or with a path that leads out of its folder, is refused as well. The file is unp
 never changed, and nothing keeps a link to it. As with any STEP file, opening it makes a new,
 unsaved design, and inserting it adds its bodies to the current design. With **Save as separate
 files**, the parts are written as `.sc` designs, and the top one of these is opened or inserted.
-STEP packages (`.stpA`) and STEP XML (`.stpx`, `.stpxZ`) are not read.
+STEP packages (`.stpA`) and packed STEP XML (`.stpxZ`) are not read.
 
 A FreeCAD or Rhino object whose shape lists loose edges or points beside its faces (a compound
 made from a vendor STEP often holds the solids' own edges a second time) comes in as its solids:
@@ -211,6 +222,20 @@ components go: each part and subassembly is read from the file of that name in t
 folder (the latest version when several are saved, `bracket.prt.3` over `bracket.prt.2`), and a
 component whose file is not there is left out with a warning naming the file. Placing a part
 twice brings it in once, placed twice. Creo files are not written.
+
+A STEP XML file (`.stpx`) holds no shapes. It says which parts an assembly has and where they go,
+and names the STEP file each part's shape is in. SolidCraft reads AP242 Edition 3 and opens the
+`.stp` and `.step` files from the folder of the STEP XML file and the folders below it, so keep
+them together. Each part becomes a component named after it, placed as often as the file says, and
+each part file is read once. If a part file is missing, the other parts open and a warning
+names the file and the part. The same goes for a part in a format SolidCraft doesn't read there (JT,
+or another `.stpx`), and for a path that leaves the folder: SolidCraft never opens such a file. An
+assembly can name a STEP file of its own beside its parts, and both are read. A warning names it,
+because its bodies may be there twice if that file holds the whole assembly. What else the file
+holds, such as properties and documents, is not read, and a warning says how much of each kind there
+was. A file of another edition is refused with its edition named. So is a file with none of its part
+files beside it, as in the browser, which hands over only the file you pick. STEP XML files are not
+written, and an assembly opened from one keeps no link to it.
 
 The stand-up offer for STEP and IGES files remembers your answer for unchanged files; Preferences › Design lets you turn this memory off or forget all remembered answers.
 
@@ -529,6 +554,12 @@ link points to, so the link stays. Unsaved changes in every open tab are autosav
 entries in a recovery folder, and the next launch offers to recover each design. Saving or
 closing one tab removes only its recovery entry. Older design files are upgraded on open, and files
 from a newer version open with a warning.
+
+Some shared folders on Windows let you change a file but not delete it, so a new file can't take the
+old one's place. There SolidCraft copies the old version to `<file>.bak`, then writes the design in
+place. A crash during that write can leave the design incomplete. To recover the previous version,
+copy `<file>.bak` to a new name ending in `.sc`. An export has no backup, so SolidCraft does not
+replace an existing export in such a folder: export under another name.
 
 **Save** writes a container by default; files named `.json` keep JSON on subsequent saves.
 **Save As** offers a container or plain JSON on
@@ -885,18 +916,25 @@ Drive) can be open on two computers at once. The desktop app watches for two wri
 - **Read-only on disk.** A design whose file is read-only on disk (a PDM marks a checked-in file
   that way: no write permission on Linux and macOS, the read-only attribute on Windows) opens
   read-only, the same as **Open Read-Only** and `solidcraft --read-only`, and SolidCraft says
-  why. Save asks for a new file, and nothing replaces the read-only one. If the file becomes
-  read-only after you opened it, Save stops before writing anything and says so: use **Save As**
-  to keep your changes in another file.
+  why. Save asks for a new file, and nothing replaces the read-only one. When the file is writable
+  again, the open design is too: Save writes to it, and you don't have to close and open the
+  design. SolidCraft looks at the file when you save, when you open it again and when you come
+  back to the window. A design you opened with **Open Read-Only** or `--read-only` stays
+  read-only, and so does one that another SolidCraft has open. If the file becomes read-only after
+  you opened it, Save stops before writing anything and says so: use **Save As** to keep your
+  changes in another file.
 - **Changed on disk.** If a sync service changes only the file's modification time, SolidCraft
   checks the contents and saves normally when they match. If another program edits the file,
-  Save offers **Save a Copy** (the default), **Overwrite** and **Cancel**.
+  Save offers **Save a Copy** (the default), **Overwrite** and **Cancel**. SolidCraft
+  checks once more right before it replaces the file, so it also asks when the edit lands while it
+  is still saving. An edit that lands after that last check isn't noticed.
 
 Scripts, the CLI and the control channel never get these questions. `doc.open` opens the design
 and reports `open_elsewhere` in its result (`read_only: true` opens it read-only; a file that is
 read-only on disk opens read-only too, with `read_only_on_disk: true` in the result), and
 `file.save` over a file that changed on disk fails with an error until it is given
 `overwrite: true`. `file.save` and `file.save_as` never replace a file that is read-only on disk.
+`file.save` works again as soon as the file is writable.
 
 `solidcraft-cli run SCRIPT --save FILE` still saves when a fresh lock shows the design is open
 in another SolidCraft window. It prints a warning to standard error, even with `--quiet`.

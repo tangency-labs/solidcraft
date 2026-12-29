@@ -69,12 +69,17 @@ impl BatchCaller {
 
 enum SaveDone {
     Single(Receiver<(Session, solidcraft_engine::Result<Value>)>),
-    All { done: Receiver<Vec<SaveAllOutcome>>, skipped: Vec<SaveAllSkippedEntry> },
+    /// `unlanded`: why a part drag's release behind another tab was refused ([`land_behind`]).
+    All {
+        done: Receiver<Vec<SaveAllOutcome>>,
+        skipped: Vec<SaveAllSkippedEntry>,
+        unlanded: Option<String>,
+    },
 }
 
 enum SaveFinished {
     Single(Box<Option<(Session, solidcraft_engine::Result<Value>)>>),
-    All { outcomes: Option<Vec<SaveAllOutcome>>, skipped: Vec<SaveAllSkippedEntry> },
+    All { outcomes: Option<Vec<SaveAllOutcome>>, skipped: Vec<SaveAllSkippedEntry>, unlanded: Option<String> },
 }
 
 struct SaveAllSkippedEntry {
@@ -165,19 +170,19 @@ impl Saving {
                 };
                 Ok((SaveFinished::Single(Box::new(outcome)), request))
             }
-            SaveDone::All { done, skipped } => {
+            SaveDone::All { done, skipped, unlanded } => {
                 let outcomes = if wait {
                     done.recv().ok()
                 } else {
                     match done.try_recv() {
                         Ok(outcomes) => Some(outcomes),
                         Err(TryRecvError::Empty) => {
-                            return Err(Self { command, done: SaveDone::All { done, skipped }, progress, request, save_as });
+                            return Err(Self { command, done: SaveDone::All { done, skipped, unlanded }, progress, request, save_as });
                         }
                         Err(TryRecvError::Disconnected) => None,
                     }
                 };
-                Ok((SaveFinished::All { outcomes, skipped }, request))
+                Ok((SaveFinished::All { outcomes, skipped, unlanded }, request))
             }
         }
     }
@@ -392,6 +397,9 @@ fn start_worker(app: &mut SolveApp, command: &'static str, params: &Value, check
 fn finish_control(app: &mut SolveApp, command: &'static str, outcome: Option<(Session, solidcraft_engine::Result<Value>)>, request: ControlSave) {
     let ControlSave { reply, params, check, scope, chat_turn, batch, exported_with_save } = request;
     let cancelled = matches!(&outcome, Some((_, Err(solidcraft_engine::EngineError::Cancelled(_)))));
+    // As a save written here says them; not when another design is shown now.
+    let shown = outcome.as_ref().is_some_and(|(copy, _)| app.session.uid == copy.uid && app.session.document_id == copy.document_id);
+    let before = (batch.is_none() && shown).then(|| app.session.design_revision());
     let (r, batch_reply) = solidcraft_engine::io::vfs::scoped(scope, || {
         crate::agent_chat::with_tool_request(app, chat_turn.as_ref(), |app| {
             let r = take_up_control(app, command, &params, outcome, cancelled, exported_with_save);
@@ -406,7 +414,11 @@ fn finish_control(app: &mut SolveApp, command: &'static str, outcome: Option<(Se
         Err(e) => crate::operations::Outcome::Failed(crate::friendly_error(command, e)),
     };
     crate::operations::ended(app, &format!("save:{command}"), ended);
-    let _ = reply.send(crate::control::save_reply(batch_reply.map_or(r, Ok), check));
+    let mut answer = crate::control::save_reply(batch_reply.map_or(r, Ok), check);
+    if let Some(before) = before {
+        crate::control::say_revisions(&mut answer, before, app.session.design_revision());
+    }
+    let _ = reply.send(answer);
 }
 
 fn take_up_control(
@@ -704,8 +716,11 @@ fn take_up_saves(app: &mut SolveApp, wait: bool) {
                 crate::documents::saved_for_close(app);
             }
         }
-        SaveFinished::All { outcomes, skipped } => match outcomes {
-            Some(outcomes) => finish_save_all(app, outcomes, skipped),
+        SaveFinished::All { outcomes, skipped, unlanded } => match outcomes {
+            Some(outcomes) => {
+                finish_save_all(app, outcomes, skipped);
+                say_unlanded(app, unlanded);
+            }
             None => {
                 let msg = format!("{command}: the save stopped");
                 crate::operations::ended(app, "save:file.save_all", crate::operations::Outcome::Failed(msg.clone()));
@@ -846,6 +861,9 @@ fn collect_save_all_targets(app: &mut SolveApp) -> (Vec<SaveAllTarget>, Vec<Save
     let mut skipped = Vec::new();
 
     crate::documents::for_each_session_mut(app, |cable, _, session| {
+        if session.is_dirty() {
+            session.recheck_read_only();
+        }
         let refreshing =
             refreshing_assembly.as_deref().is_some_and(|asm| session.path.as_deref().is_some_and(|p| crate::documents::same_path(p, asm)));
         let host_busy = pending_uids.contains(&session.uid)
@@ -988,15 +1006,23 @@ fn start_all_host(app: &mut SolveApp, targets: Vec<SaveAllTarget>, mut skipped: 
 }
 
 /// Land the releases still computing for designs behind the shown one, before all are saved. One
-/// outside the folders of the agent asking, which its save skips, goes on computing.
-pub(crate) fn land_behind(app: &mut SolveApp) {
+/// outside the folders of the agent asking, which its save skips, goes on computing. Returns why
+/// the first one refused was, to say with [`say_unlanded`].
+#[must_use]
+pub(crate) fn land_behind(app: &mut SolveApp) -> Option<String> {
     let refused: Vec<_> = app
         .docs
         .background_mut()
         .filter(|slot| solidcraft_engine::save_all_skip_reason(&slot.session) != Some("outside_allowed_paths"))
         .filter_map(|slot| crate::joint_drag::land_behind(slot).err())
         .collect();
-    if let Some(e) = refused.into_iter().next() {
+    refused.into_iter().next()
+}
+
+/// Say that a release behind another tab was refused, after a save's own message, which would
+/// take the status line from it.
+pub(crate) fn say_unlanded(app: &mut SolveApp, refused: Option<String>) {
+    if let Some(e) = refused {
         app.set_status(crate::friendly_error("joint.reach", &e), true);
     }
 }
@@ -1009,7 +1035,7 @@ pub fn start_all(app: &mut SolveApp) -> bool {
         return false;
     }
     crate::joint_drag::land(app);
-    land_behind(app);
+    let unlanded = land_behind(app);
     let mut params = crate::toolbar::provenance_params(app);
     crate::also_export::not_in_the_save(&mut params);
     // Each design takes its own level (#39412), so the defaults are added per target.
@@ -1017,10 +1043,13 @@ pub fn start_all(app: &mut SolveApp) -> bool {
     let (targets, skipped) = collect_save_all_targets(app);
     if targets.is_empty() {
         report_save_all_status(app, &[], &skipped, &[], 0);
+        say_unlanded(app, unlanded);
         return false;
     }
     if app.services.persist_design.is_some() {
-        return start_all_host(app, targets, skipped, &params);
+        let started = start_all_host(app, targets, skipped, &params);
+        say_unlanded(app, unlanded);
+        return started;
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
@@ -1061,7 +1090,13 @@ pub fn start_all(app: &mut SolveApp) -> bool {
             let _ = tx.send(outcomes);
         });
         if job.is_ok() {
-            app.saving = Some(Saving { command: "file.save_all", done: SaveDone::All { done: rx, skipped }, progress, request: None, save_as: None });
+            app.saving = Some(Saving {
+                command: "file.save_all",
+                done: SaveDone::All { done: rx, skipped, unlanded },
+                progress,
+                request: None,
+                save_as: None,
+            });
             return true;
         }
         false
@@ -1086,6 +1121,7 @@ pub fn start_all(app: &mut SolveApp) -> bool {
             }
         }
         report_save_all_status(app, &saved_paths, &skipped, &errors, 0);
+        say_unlanded(app, unlanded);
         false
     }
 }
@@ -1107,7 +1143,7 @@ pub(crate) fn run_save_all(app: &mut SolveApp, p: &Value) -> Result<Value, Strin
     if app.services.persist_design.is_some() {
         return Err("file.save_all cannot run synchronously with browser host storage".into());
     }
-    land_behind(app);
+    let unlanded = land_behind(app);
     let refreshing_assembly = app.edit_in_place.refreshing_assembly_path().map(str::to_owned);
     let pending_uids: Vec<u64> = app.host_saves.iter().map(|s| s.copy.uid).collect();
     let pending_paths: Vec<String> =
@@ -1171,15 +1207,15 @@ pub(crate) fn run_save_all(app: &mut SolveApp, p: &Value) -> Result<Value, Strin
                         }
                     }
                     Err(e) => {
-                        let err_str = e.to_string();
-                        errors.push((session.doc.name.clone(), err_str.clone()));
+                        errors.push((session.doc.name.clone(), e.to_string()));
+                        let (reason, error) = solidcraft_engine::save_all_failure(&e);
                         let path = session.path.clone().filter(|p| solidcraft_engine::io::vfs::check(p).is_ok());
                         skipped.push(SaveAllSkipped {
                             document_id: session.document_id.clone(),
                             name: session.doc.name.clone(),
                             path,
-                            reason: "error".to_owned(),
-                            error: Some(err_str),
+                            reason,
+                            error,
                         });
                     }
                 }
@@ -1206,6 +1242,7 @@ pub(crate) fn run_save_all(app: &mut SolveApp, p: &Value) -> Result<Value, Strin
     }
     let saved_paths: Vec<String> = saved.iter().map(|s| s.path.clone()).collect();
     report_save_all(app, &replies, &saved_paths, &skipped_entries, &errors, 0);
+    say_unlanded(app, unlanded);
     let result = SaveAllResult { saved_count: saved.len(), skipped_count: skipped.len(), saved, skipped, param_warnings: Vec::new() };
     serde_json::to_value(result).map_err(|e| format!("file.save_all: {e}"))
 }
@@ -2430,6 +2467,35 @@ mod tests {
         assert!(bh.app.session.is_dirty(), "untitled active tab remains dirty");
     }
 
+    /// An agent's Save All gives a design whose file another program writes during its save the reason
+    /// it gives one changed before: `changed_on_disk`, with no `error`.
+    #[test]
+    fn a_programmatic_save_all_says_a_file_changed_during_its_save_as_one_changed_before() {
+        /// The other program: writes the file when the save says it is writing its own.
+        struct Meanwhile(std::path::PathBuf);
+        impl solidcraft_engine::kernel::watch::Watch for Meanwhile {
+            fn cancelled(&self) -> bool {
+                false
+            }
+            fn progress(&self, stage: &'static str, _: usize, _: usize) {
+                if stage == "writing" {
+                    std::fs::write(&self.0, b"theirs").unwrap();
+                }
+            }
+        }
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        let path = h.dir.join("changed.sc");
+        h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        h.app.run("file.save_as", json!({"path": path.to_string_lossy()})).unwrap();
+        h.app.run("solid.sphere", json!({"diameter": 4})).unwrap();
+        let watch = std::sync::Arc::new(Meanwhile(path.clone()));
+        let reply = solidcraft_engine::kernel::watch::watching(watch, || h.app.run("file.save_all", json!({}))).unwrap();
+        assert_eq!((&reply["skipped"][0]["reason"], &reply["skipped"][0]["error"]), (&json!("changed_on_disk"), &Value::Null), "{reply}");
+        assert_eq!(std::fs::read(&path).unwrap(), b"theirs");
+        assert!(h.app.session.is_dirty());
+    }
+
     /// Save All says what each design's save warned of, naming the design, as Save does.
     #[test]
     fn save_all_says_each_designs_save_warnings_by_name() {
@@ -2676,6 +2742,9 @@ mod tests {
             assert_eq!(reply["result"]["path"], path.as_ref());
             reply["result"]["path"] = json!("<file>");
         }
+        // The numbers go on from one save to the next: only whether the save changed the design.
+        let moved = reply["revisions"]["after"].as_u64().unwrap() > reply["revisions"]["before"].as_u64().unwrap();
+        reply["revisions"] = json!(moved);
         let status = h.app.status.as_ref().map(|(text, _, error)| (named(text), *error));
         (reply, status, h.app.session.log.last().map(|line| named(line)), h.app.session.is_dirty())
     }

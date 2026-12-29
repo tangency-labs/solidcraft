@@ -1,0 +1,50 @@
+{
+  "ar": {
+    "ui.cable.other_failures": "عدد العينات الأخرى التي تعذّر حلّها: {count}.",
+    "ui.cable.short_section": "هذا الجزء من الكابل أقصر من أن يصل إلى نقطة الإرساء الجديدة. قرّب النقطة أو غيّر طول القطع.",
+    "ui.cable.shortest": "عدد العينات التي لم يكفِ فيها طول الكابل: {count}. أكبر نقص: {deficit} في المقطع {span} عند العينة {sample}.",
+    "ui.cable.unfitted": "العينة {sample}: تعذّر تقريب مسار الكابل بأقواس. نصف قطر الانحناء غير معروف."
+  },
+  "de": {
+    "ui.cable.other_failures": "Weitere Abtastpunkte ohne Lösung: {count}.",
+    "ui.cable.short_section": "Dieser Kabelabschnitt ist zu kurz für den neuen Anker. Verschieben Sie den Anker näher heran oder ändern Sie die Schnittlänge.",
+    "ui.cable.shortest": "Abtastpunkte mit zu kurzem Kabel: {count}. Größte Fehllänge: {deficit} in Abschnitt {span} bei Abtastpunkt {sample}.",
+    "ui.cable.unfitted": "Abtastpunkt {sample}: Der Kabelverlauf ließ sich nicht mit Bögen annähern. Der Biegeradius ist unbekannt."
+  },
+  "en": {
+    "ui.cable.other_failures": "Other unsolved samples: {count}.",
+    "ui.cable.short_section": "This section of cable is too short to reach the new anchor. Move the anchor closer or change the cut length.",
+    "ui.cable.shortest": "Samples where the cable is too short: {count}. Largest deficit: {deficit} on span {span}, sample {sample}.",
+    "ui.cable.unfitted": "Sample {sample}: arcs could not be fitted to the cable. The bend radius is unknown."
+  },
+  "he": {
+    "ui.cable.other_failures": "דגימות נוספות ללא פתרון: {count}.",
+    "ui.cable.short_section": "קטע הכבל הזה קצר מכדי להגיע לעוגן החדש. יש לקרב את העוגן או לשנות את אורך החיתוך.",
+    "ui.cable.shortest": "דגימות שבהן הכבל קצר מדי: {count}. החוסר הגדול ביותר: {deficit} במקטע {span}, בדגימה {sample}.",
+    "ui.cable.unfitted": "דגימה {sample}: לא ניתן להתאים קשתות לכבל. רדיוס הכיפוף אינו ידוע."
+  },
+  "ja": {
+    "ui.cable.other_failures": "その他の解が得られなかったサンプル数: {count}。",
+    "ui.cable.short_section": "この区間のケーブルは新しいアンカーに届きません。アンカーを近づけるか、切断長を変更してください。",
+    "ui.cable.shortest": "長さが不足したサンプル数: {count}。最大不足量: {deficit}（区間 {span}、サンプル {sample}）。",
+    "ui.cable.unfitted": "サンプル {sample}：ケーブルに円弧を当てはめられませんでした。曲げ半径は不明です。"
+  },
+  "ko": {
+    "ui.cable.other_failures": "해를 구하지 못한 그 밖의 샘플 수: {count}.",
+    "ui.cable.short_section": "이 구간의 케이블이 너무 짧아 새 앵커에 닿지 않습니다. 앵커를 더 가까이 옮기거나 절단 길이를 변경하세요.",
+    "ui.cable.shortest": "케이블 길이가 부족한 샘플 수: {count}. 최대 부족 길이: {deficit} (구간 {span}, 샘플 {sample}).",
+    "ui.cable.unfitted": "샘플 {sample}: 케이블에 원호를 맞출 수 없습니다. 굽힘 반지름을 알 수 없습니다."
+  },
+  "vi": {
+    "ui.cable.other_failures": "Số mẫu khác chưa tìm được nghiệm: {count}.",
+    "ui.cable.short_section": "Đoạn cáp này quá ngắn để tới điểm neo mới. Hãy đưa điểm neo lại gần hơn hoặc thay đổi chiều dài cắt.",
+    "ui.cable.shortest": "Số mẫu thiếu chiều dài cáp: {count}. Mức thiếu lớn nhất: {deficit} trên đoạn {span}, mẫu {sample}.",
+    "ui.cable.unfitted": "Mẫu {sample}: không thể khớp các cung tròn với cáp. Chưa xác định được bán kính uốn."
+  },
+  "zh": {
+    "ui.cable.other_failures": "其他未求解的采样数：{count}。",
+    "ui.cable.short_section": "这段线缆不够长，无法到达新锚点。请将锚点移近或修改裁切长度。",
+    "ui.cable.shortest": "线缆过短的采样数：{count}。最大缺口为 {deficit}，位于第 {span} 段，采样 {sample}。",
+    "ui.cable.unfitted": "采样 {sample}：无法为线缆拟合圆弧，弯曲半径未知。"
+  }
+}

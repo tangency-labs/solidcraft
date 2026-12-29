@@ -5,11 +5,11 @@
 use crate::SolveApp;
 use crate::assemble_snap::REACH;
 use crate::cable_route::{CableDraft, Pick, Pull, point};
-use crate::viewport::exact_pick::{self, Snap, Target};
+use crate::viewport::exact_pick::{self, EdgeSite, Snap, Target};
 use crate::viewport::{Hit, Proj, primary_released_at, tool_click_at};
 use cad_geom::lean_geom::GuideProfile;
 use cad_values::{Plane, Vec3};
-use egui::{Color32, CursorIcon, Painter, PointerButton, Pos2, Stroke, vec2};
+use egui::{Color32, CursorIcon, Painter, PointerButton, Pos2, Stroke};
 use serde_json::Value;
 use solidcraft_engine::geom::PlaneGeom as _;
 use solidcraft_theme::Tokens;
@@ -125,6 +125,32 @@ fn placement(session: &solidcraft_engine::Session, body: &str) -> Option<(Vec<u6
     }
 }
 
+/// A midpoint keeps an ordinary hover stable and avoids picking a vertex. But a
+/// neighbour can share only the middle of this edge. If the preview refused it,
+/// retry the exact hit, keeping that witness only while hovering this placed edge.
+fn guide_witness(draft: &CableDraft, previous: Option<&Hit>, snap: &Snap, click: bool, ctx: &egui::Context) -> Option<Vec3> {
+    let Hit::Edge { mid, point, .. } = snap.hit else { return None };
+    let last = draft.hover_edge.filter(|_| previous.is_some_and(|hit| crate::viewport::same_target(hit, &snap.hit)));
+    let site = snap.edge_site?;
+    if matches!(site, EdgeSite::End) {
+        return Some(last.filter(|_| draft.hover.is_some()).unwrap_or(mid));
+    }
+    // Even a hidden copy may share the clicked point. Let route.guide decide
+    // uniqueness there, never at a different station chosen to avoid that copy.
+    if click {
+        return Some(point);
+    }
+    if matches!(site, EdgeSite::Shared) || last.is_some_and(|at| at != mid || draft.error.is_some()) {
+        // Don't launch a job per pixel as the pointer moves along an invalid edge.
+        if last.is_some() && previous != Some(&snap.hit) {
+            ctx.request_repaint();
+            return last;
+        }
+        return Some(point);
+    }
+    Some(last.unwrap_or(mid))
+}
+
 pub(crate) fn input(
     app: &mut SolveApp,
     ui: &egui::Ui,
@@ -179,16 +205,13 @@ pub(crate) fn input(
     let pos = if click { tool_click_at(app, ui.ctx(), proj.rect, primary_released_at(ui).unwrap_or(pos)) } else { pos };
     let snap = exact_pick::nearest(app, proj, pos, target);
     let draft = app.cable_route.as_mut()?;
-    let edge = match snap.as_ref().map(|s| &s.hit) {
-        Some(Hit::Edge { mid, .. }) => Some(*mid),
-        _ => None,
-    };
+    let edge = snap.as_ref().and_then(|s| guide_witness(draft, app.viewport.hover.as_ref(), s, click, ui.ctx()));
     if draft.pick == Pick::Guide && draft.hover_edge(edge) {
         ui.ctx().request_repaint();
     }
     if click && let Some(snap) = &snap {
         match &snap.hit {
-            Hit::Edge { mid, .. } => draft.pick_edge(*mid),
+            Hit::Edge { .. } => draft.pick_edge(edge?),
             Hit::Vertex { body, point } => {
                 let (path, label) = placement(&app.session, body)?;
                 draft.pick_point(path, label, *point);
@@ -208,6 +231,16 @@ fn profile(guide: &Value) -> Option<GuideProfile> {
         guide.get("radius")?.as_f64()?,
         0.0,
     )
+}
+
+/// Close grips can leave room beside them but not above or below. Don't put
+/// the connector's number on the far side of its clip, or vice versa.
+fn anchor_number(p: Pos2, digits: usize, view: egui::Rect, grips: &[Option<Pos2>], chips: &[egui::Rect]) -> Option<egui::Rect> {
+    crate::tools::chip_spot(p, digits, view, &|spot| {
+        let centre = spot.center();
+        chips.iter().any(|chip| chip.intersects(spot))
+            || grips.iter().flatten().any(|&q| q != p && (spot.distance_to_pos(q) < 7.0 || centre.distance_sq(q) < centre.distance_sq(p)))
+    })
 }
 
 pub(crate) fn paint(draft: &CableDraft, painter: &Painter, proj: &Proj, snap: Option<&Snap>) {
@@ -256,11 +289,18 @@ pub(crate) fn paint(draft: &CableDraft, painter: &Painter, proj: &Proj, snap: Op
     for (ends, fill) in segments {
         painter.line_segment(ends, fill);
     }
-    for (i, anchor) in draft.anchors.iter().enumerate() {
-        let Some(p) = anchor.point.and_then(|at| screen(proj, at)) else { continue };
+    // A clip can be only a few pixels from its connector. Keep the numbers
+    // off each other and the other grips without moving any pick target.
+    let grips: Vec<_> = draft.anchors.iter().map(|a| a.point.and_then(|at| screen(proj, at))).collect();
+    let mut chips: Vec<egui::Rect> = Vec::new();
+    for (i, grip) in grips.iter().enumerate() {
+        let Some(p) = *grip else { continue };
         let edge = if draft.pick == Pick::Replace(i) { t.hover_edge } else { t.sel_edge };
         painter.circle(p, 6.0, t.sel_vertex, Stroke::new(2.0, edge));
-        crate::icons::markers::pick_number(painter, &t, p + vec2(14.0, -14.0), &(i + 1).to_string());
+        let number = (i + 1).to_string();
+        if let Some(spot) = anchor_number(p, number.len(), proj.rect, &grips, &chips) {
+            chips.push(crate::icons::markers::pick_number(painter, &t, spot.center(), &number));
+        }
     }
     if draft.dragging
         && let Some(p) = draft.drag.and_then(|drag| screen(proj, drag.at))
@@ -271,7 +311,7 @@ pub(crate) fn paint(draft: &CableDraft, painter: &Painter, proj: &Proj, snap: Op
         painter.circle_stroke(p, REACH, Stroke::new(5.0, t.sketch_halo));
         painter.circle_stroke(p, REACH, Stroke::new(3.0, t.warning));
     }
-    if let Some(Snap { hit: Hit::Vertex { point, .. }, kind: Some(kind) }) = snap
+    if let Some(Snap { hit: Hit::Vertex { point, .. }, kind: Some(kind), .. }) = snap
         && let Some(p) = screen(proj, *point)
     {
         crate::snap_wake::glyph(painter, p, *kind);
@@ -281,7 +321,22 @@ pub(crate) fn paint(draft: &CableDraft, painter: &Painter, proj: &Proj, snap: Op
 #[cfg(test)]
 mod tests {
     use super::*;
+    use egui::vec2;
     use solidcraft_engine::geom::Vec3Geom as _;
+
+    #[test]
+    fn cable_numbers_do_not_swap_at_a_close_connector_and_clip() {
+        let view = egui::Rect::from_min_size(Pos2::ZERO, vec2(960.0, 600.0));
+        let (a, b) = (egui::pos2(309.0, 326.0), egui::pos2(312.0, 326.0));
+        for (p, q) in [(a, b), (b, a)] {
+            let grips = [Some(p), None, Some(q)];
+            let first = anchor_number(p, 1, view, &grips, &[]).unwrap();
+            let second = anchor_number(q, 1, view, &grips, &[first]).unwrap();
+            assert!(!first.intersects(second));
+            assert!(first.center().distance(p) < first.center().distance(q));
+            assert!(second.center().distance(q) < second.center().distance(p));
+        }
+    }
 
     #[test]
     fn cable_pull_keeps_world_arc_fraction_depth_and_grab_offset_in_perspective() {

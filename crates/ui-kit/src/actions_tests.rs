@@ -101,6 +101,41 @@ fn footer_clicks_and_keyboard_respect_validation_and_editor_focus() {
     assert_eq!(action, Action::None);
 }
 
+#[test]
+fn enter_leaving_a_number_field_does_not_also_apply_the_form() {
+    let enter = |pressed| egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE };
+    for (handle, typed, expected) in [
+        ("dialog:widget:Samples", "24", (24, 0.0, 0.0)),
+        ("dialog:widget:Angle", "3.5", (17, 3.5, 0.0)),
+        ("dialog:length:Length", "7.25", (17, 0.0, 7.25)),
+    ] {
+        let ctx = context();
+        let (mut samples, mut angle, mut length) = (17_i64, 0.0, 0.0);
+        let mut run = |events| {
+            let mut action = Action::None;
+            frame(&ctx, events, |ui| {
+                row(ui, "Samples", |ui| whole_number_field(ui, &mut samples, 2..=500, ""));
+                row(ui, "Angle", |ui| number_field(ui, &mut angle, -90.0..=90.0, 1.0, "°"));
+                row(ui, "Length", |ui| bounded_length_field(ui, &mut length, "mm", 2, 0.0..=100.0, 0.1));
+                action = footer(ui, "Apply", "Cancel", true, Footer::default());
+            });
+            ((samples, angle, length), action)
+        };
+        run(vec![]);
+        let at = registry::rect_of(handle).unwrap().center();
+        run(pointer(at, true));
+        run(pointer(at, false));
+        run(vec![]);
+        assert!(ctx.memory(|m| m.focused().is_some()));
+        run(vec![egui::Event::Text(typed.into())]);
+        assert_eq!(run(vec![enter(true)]), (expected, Action::None), "{handle}: Enter only finishes editing");
+        assert!(ctx.memory(|m| m.focused().is_none()));
+        assert!(ctx.input(|i| i.key_pressed(egui::Key::Enter)), "an explicit host handler can still read Enter");
+        assert_eq!(run(vec![enter(false), enter(true)]), (expected, Action::Ok), "a fresh Enter can apply immediately");
+        assert_eq!(run(vec![enter(true)]), (expected, Action::None), "holding Enter is not another press");
+    }
+}
+
 /// #33830: a click on a row icon does the action and leaves the keyboard free, so the
 /// next shortcut is not swallowed as typing.
 #[test]
@@ -437,4 +472,64 @@ fn icon_toggle_paints_and_reports_its_on_state() {
         run(pointer(rect.center(), false));
         assert!(clicked.get(), "on {on}: a click reaches the caller");
     }
+}
+
+/// #41358: Tab shows which button it reached, also on the buttons that paint their own frame: an
+/// outline inside the button, in a colour that reads on it, and nothing else changes.
+#[test]
+fn buttons_that_paint_their_own_frame_show_the_keyboard_focus() {
+    use solidcraft_theme::Tokens;
+    type Draw = fn(&mut Ui) -> egui::Response;
+    let variants: [(&str, bool, Draw); 7] = [
+        ("icon and label", false, |ui| icon_label_button(ui, "Rebuild All", "select", true, false)),
+        ("danger", false, |ui| icon_label_button(ui, "Remove", "close", true, true)),
+        ("primary", true, |ui| icon_label_action(ui, "Import", Some("select"), true, true)),
+        ("compact with label", false, |ui| compact_icon_label_button(ui, "Paint", "appearance", true)),
+        ("icon alone", false, |ui| icon_action(ui, "Remove", "close", true, false)),
+        ("compact", false, |ui| compact_button(ui, "…", "More", true, false)),
+        ("compact toggle", false, |ui| compact_toggle(ui, "★", "Favorite", true, false)),
+    ];
+    let previous = solidcraft_theme::is_dark();
+    for dark in [false, true] {
+        solidcraft_theme::set_dark(dark);
+        let t = Tokens::get();
+        for (name, filled, draw) in variants {
+            let ctx = context();
+            solidcraft_theme::apply(&ctx);
+            let button = std::cell::Cell::new(egui::Rect::NOTHING);
+            let focused = std::cell::Cell::new(false);
+            // The outlines without a fill inside the button, and how many shapes were painted.
+            let run = |events| {
+                let output = raw_frame(&ctx, egui::RawInput { events, focused: true, ..Default::default() }, |ui| {
+                    let response = draw(ui);
+                    button.set(response.rect);
+                    focused.set(response.has_focus());
+                });
+                let outlines: Vec<_> = output
+                    .shapes
+                    .iter()
+                    .filter_map(|shape| match &shape.shape {
+                        egui::Shape::Rect(r) if r.fill == egui::Color32::TRANSPARENT && !r.stroke.is_empty() => Some((r.rect, r.stroke.color)),
+                        _ => None,
+                    })
+                    .collect();
+                (outlines, output.shapes.len())
+            };
+            run(vec![]);
+            let (outlines, count) = run(vec![]);
+            assert!(outlines.is_empty() && !focused.get(), "{name}, dark {dark}: no outline without the focus");
+            let size = button.get();
+            run(key(egui::Key::Tab));
+            let (outlines, with_focus) = run(vec![]);
+            assert!(focused.get(), "{name}, dark {dark}: Tab reaches it");
+            assert_eq!(button.get(), size, "{name}, dark {dark}: it keeps its size");
+            assert_eq!(with_focus, count + 1, "{name}, dark {dark}: only the outline is added");
+            let [(outline, color)] = outlines[..] else { panic!("{name}, dark {dark}: one outline: {outlines:?}") };
+            assert!(size.contains_rect(outline), "{name}, dark {dark}: the outline stays inside the button");
+            let fill = if filled { t.form_primary } else { t.control_fill };
+            let contrast = solidcraft_theme::contrast_ratio(color, fill);
+            assert!(contrast >= 3.0, "{name}, dark {dark}: the outline reads on the button: {contrast}");
+        }
+    }
+    solidcraft_theme::set_dark(previous);
 }

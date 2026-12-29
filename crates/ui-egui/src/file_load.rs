@@ -462,13 +462,15 @@ fn board_tab_gone(asked: Option<u64>, active: u64) -> bool {
 }
 
 /// Files read in stages: STEP to insert or open (not IGES, FreeCAD or Rhino, which are first
-/// restated as STEP), by the reader the request names, and designs to open (#10198).
+/// restated as STEP, nor STEP XML, whose solids are in other files), by the reader the request
+/// names, and designs to open (#10198).
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 fn staged_kind(request: &Request) -> bool {
     let p = &request.path;
     let step = matches!(request.kind, Kind::Insert | Kind::Open)
         && solidcraft_engine::io::is_step_path(p)
         && !solidcraft_engine::io::is_iges_path(p)
+        && !solidcraft_engine::io::is_step_xml_path(p)
         && !solidcraft_engine::io::is_native_cad_path(p);
     step || (request.kind == Kind::Open && solidcraft_engine::io::is_design_path(p))
 }
@@ -986,7 +988,10 @@ pub(crate) fn preferred_options(app: &SolveApp, path: &str) -> serde_json::Map<S
         out.insert("history".into(), json!("solids"));
     }
     let step = solidcraft_engine::io::is_step_file_path(path);
-    let cadmpeg_reads = step || solidcraft_engine::io::is_iges_path(path) || solidcraft_engine::io::is_native_cad_path(path);
+    let cadmpeg_reads = step
+        || solidcraft_engine::io::is_step_xml_path(path)
+        || solidcraft_engine::io::is_iges_path(path)
+        || solidcraft_engine::io::is_native_cad_path(path);
     if cadmpeg_reads && app.preferences.cadmpeg_import {
         out.insert("reader".into(), json!("cadmpeg"));
     } else if step && crate::toolbar::STEP_PMI_BY_DEFAULT {
@@ -1125,7 +1130,7 @@ pub fn begin_request(app: &mut SolveApp, mut request: Request) -> Result<(), Str
             Kind::Export { .. } => {
                 let (command, params) = request.command();
                 let r = app.run(command, params);
-                let has_pmi = app.session.doc.annotations.has_pmi();
+                let has_pmi = app.session.doc.has_pmi();
                 say_export(app, &request, &r, has_pmi);
                 r
             }
@@ -1185,7 +1190,7 @@ pub(crate) fn export_command(app: &mut SolveApp, path: &str, command: &'static s
     if app.saving.is_some() || crate::edit_in_place::saving_finish_host(app) || app.file_load_holds() || app.session.provisional {
         let (command, params) = request.command();
         let r = app.run(command, params);
-        let has_pmi = app.session.doc.annotations.has_pmi();
+        let has_pmi = app.session.doc.has_pmi();
         say_export(app, &request, &r, has_pmi);
         return;
     }
@@ -1338,8 +1343,7 @@ fn reuse_open(app: &mut SolveApp, request: &Request) -> Option<Result<(), String
             };
             let s = crate::documents::session_at(app, &design).unwrap_or(&app.session);
             let path = s.path.as_deref().unwrap_or(&request.path);
-            let asked = request.options.get("read_only").and_then(Value::as_bool) == Some(true);
-            let mut reply = match crate::documents::reused_open_reply(s, path, asked) {
+            let mut reply = match crate::documents::reused_open_reply(s, path) {
                 Ok(reply) => reply,
                 Err(e) => {
                     request.answer(Err(e.clone()));
@@ -1511,7 +1515,7 @@ fn recovered(app: &mut SolveApp, request: &Request) {
     let Kind::Recover { id, dir } = &request.kind else { return };
     let kept = app.autosave.as_mut().map(|a| a.save(&app.session));
     if let Some(Ok(_)) = kept {
-        let _ = app.session.execute("doc.recovery_discard", &json!({"id": id, "dir": dir}));
+        crate::recovery_ui::delete(app, id, dir.as_deref());
     }
     app.set_localized_status(format!("recovered {}: save it to keep it", request.path), false);
     app.say_newer_file();
@@ -1526,7 +1530,7 @@ fn recovered_behind(app: &mut SolveApp, uid: u64, id: &str, dir: Option<&str>) {
     let Some(slot) = docs.background_slot_mut(uid) else { return };
     let kept = autosave.as_mut().map(|a| a.save_background(slot));
     if let Some(Ok(_)) = kept {
-        let _ = slot.session.execute("doc.recovery_discard", &json!({"id": id, "dir": dir}));
+        crate::recovery_ui::delete(app, id, dir);
     }
 }
 
@@ -2617,7 +2621,7 @@ fn show_provisional(app: &mut SolveApp) {
 fn adopt_preview(app: &mut SolveApp, session: Session) {
     let Some(r) = app.file_load.running.as_ref() else { return };
     let progressive = browser_progress(r).is_some();
-    let name = solidcraft_ui_text::Locale::for_language(&app.preferences.language).given_name(&session.doc.name);
+    let name = solidcraft_ui_text::Locale::for_language(&app.preferences.language).design_name(&session.doc.name);
     // The rebuilt design takes this one's place and keeps its folders (`replace_provisional`).
     let scope = r.request.link_scope();
     app.open_meshing_next = true;
@@ -2751,6 +2755,7 @@ const MAX_TRIES: u8 = 3;
 fn quiet(app: &SolveApp, r: &Running) -> bool {
     app.dialog.is_none()
         && app.tool.is_none()
+        && app.cable_route.is_none()
         && app.session.active_sketch.is_none_or(|sketch| r.sketch == Some(sketch))
         && app.applying.is_none()
         && app.deferred.is_none()
@@ -2983,7 +2988,7 @@ fn land_now(app: &mut SolveApp, mut running: Running) {
         && matches!(running.ready, Some(Ok(_)))
         && let Some(Ok(made)) = running.ready.take()
     {
-        let name = solidcraft_ui_text::Locale::for_language(&app.preferences.language).given_name(&made.session.doc.name);
+        let name = solidcraft_ui_text::Locale::for_language(&app.preferences.language).design_name(&made.session.doc.name);
         if crate::documents::replace_provisional_behind(app, tab, made.session) {
             app.set_localized_status(tr!("file_load.provisional_done", name = &name), false);
             running.request.answer(Ok(made.result));
@@ -3034,7 +3039,7 @@ fn land_now(app: &mut SolveApp, mut running: Running) {
             match job {
                 Ok(mut made) if matches!(request.kind, Kind::Export { .. }) => {
                     let said = std::mem::take(&mut made.session.log);
-                    let has_pmi = made.session.doc.annotations.has_pmi();
+                    let has_pmi = made.session.doc.has_pmi();
                     let r = export_landed(app, request, said, Ok(made.result), has_pmi);
                     request.answer(r);
                 }
@@ -3246,7 +3251,7 @@ fn land_now(app: &mut SolveApp, mut running: Running) {
                                         .map_or_else(|| request.path.clone(), |n| n.to_string_lossy().into_owned())
                                 })
                             } else {
-                                language.given_name(&app.session.doc.name)
+                                language.design_name(&app.session.doc.name)
                             };
                             // A blank design is replaced in place; anything else gets a tab of its own.
                             let key = if request.insert() {
@@ -3302,7 +3307,7 @@ fn land_now(app: &mut SolveApp, mut running: Running) {
                 }
                 Err(failure) => {
                     request.answer_failure(&failure);
-                    if request.from_home && failure.refusal.is_some() && running.matches(&app.session) {
+                    if request.from_home && failure.refusal.is_some() && running.matches(&app.session) && app.cable_route.is_none() {
                         app.home.open = true;
                     }
                     // Only an interactive Open asks for acknowledgement. Programs get the error, and
@@ -3773,7 +3778,9 @@ mod tests {
             let browse = crate::scenario::handle_at("plugin_dialog:browse:library").expect("Browse has its own handle");
             assert_ne!(editor, browse);
             h.step(&json!({"click":{"handle":"plugin_dialog:field:library"}})).unwrap();
-            h.step(&json!({"text":library.to_string_lossy()})).unwrap();
+            // Typed in the window: only the person picks the folder a run may read.
+            h.frame_with(vec![egui::Event::Text(library.to_string_lossy().into_owned())]);
+            h.frames(2);
             let id = h.app.plugin_menu.dialogs.last().unwrap().id;
             choose_file(&mut h.app);
             // Keep file execution queued while inspecting the exact request the form submits.
@@ -4163,7 +4170,8 @@ M30
     /// A STEP or IGES file is read by SolidCraft's own reader, which keeps the STEP text (an IGES
     /// file restated as STEP); with "Import with cadmpeg" on, by cadmpeg's STEP or IGES decoder
     /// into records, with no STEP text kept. Both bring the same washer, packed or not, and the same
-    /// 10 × 20 × 30 mm box (6000 mm³) written as an IGES manifold solid.
+    /// 10 × 20 × 30 mm box (6000 mm³) written as an IGES manifold solid. The part files of a STEP
+    /// XML assembly follow the preference too.
     #[test]
     fn cadmpeg_import_preference_reads_step_and_iges_with_cadmpeg_into_records() {
         use cad_values::Vec3;
@@ -4185,6 +4193,8 @@ M30
             for on in [false, true] {
                 let mut app = SolveApp::new(Session::default(), Default::default());
                 app.preferences.cadmpeg_import = on;
+                let part_files = preferred_options(&app, "assembly.stpx").get("reader").cloned();
+                assert_eq!(part_files, on.then(|| serde_json::json!("cadmpeg")), "the part files of a STEP XML file: preference {on}");
                 app.insert_path(&path);
                 let import = app.session.doc.features.iter().find_map(|f| match &f.kind {
                     solidcraft_engine::doc::FeatureKind::Import { step, records, .. } => Some((step.is_empty(), records.is_some())),
@@ -4647,6 +4657,148 @@ M30
         permissions.set_readonly(false);
         std::fs::set_permissions(&file, permissions).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Set or clear the read-only attribute of a design's file, as a PDM does for a checked-in file.
+    #[allow(clippy::permissions_set_readonly_false)]
+    fn mark_file_read_only(path: &str, read_only: bool) {
+        let mut permissions = std::fs::metadata(path).unwrap().permissions();
+        permissions.set_readonly(read_only);
+        std::fs::set_permissions(path, permissions).unwrap();
+    }
+
+    /// Look at an open design again: open it again, ask the window about its tabs, or focus the
+    /// window. Returns the reply of the first two; a focus waits until the check of the files has
+    /// answered.
+    fn look_again(h: &mut crate::scenario::Harness, how: &str, file: &str) -> Value {
+        match how {
+            "doc.open" => h.call_queued("engine.execute", json!({"command": "doc.open", "params": {"path": file}})).0,
+            "ui.documents" => h.call("ui.documents", json!({})),
+            _ => {
+                h.frame_with(vec![egui::Event::WindowFocused(true)]);
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+                while h.app.writable_check.is_some() && std::time::Instant::now() < deadline {
+                    h.frames(1);
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                h.frames(2);
+                Value::Null
+            }
+        }
+    }
+
+    /// A design read-only only because its file is read-only on disk is saved to that file once the
+    /// file is writable: Save writes to it and does not ask for a new file (#42728).
+    #[test]
+    fn a_design_read_only_on_disk_is_saved_to_its_own_file_once_that_is_writable() {
+        let mut h = crate::scenario::Harness::new();
+        let file = h.dir.join("checked-in.sc").to_string_lossy().into_owned();
+        h.app.run("solid.box", json!({"length": 3, "width": 4, "height": 5})).unwrap();
+        h.app.run("file.save_as", json!({"path": file})).unwrap();
+        h.app.run("file.new", json!({})).unwrap();
+        mark_file_read_only(&file, true);
+        h.app.run("doc.open", json!({"path": file})).unwrap();
+        assert!(h.app.session.read_only && h.app.session.read_only_on_disk);
+        h.app.run("solid.sphere", json!({"diameter": 4})).unwrap();
+        mark_file_read_only(&file, false);
+        let asked = std::rc::Rc::new(std::cell::Cell::new(false));
+        let flag = asked.clone();
+        h.app.services.pick_save = Some(Box::new(move |_, _| {
+            flag.set(true);
+            Box::pin(std::future::ready(None))
+        }));
+        crate::toolbar::save(&mut h.app);
+        h.settle();
+        assert!(!asked.get(), "Save did not ask for a new file");
+        assert!(!h.app.session.read_only && !h.app.session.is_dirty(), "{:?}", h.app.status);
+        assert_eq!(solidcraft_engine::io::read_design(&std::fs::read(&file).unwrap()).unwrap().features.len(), 2);
+    }
+
+    /// An open tab read-only only because its file is read-only on disk follows the file when the
+    /// design is opened again, asked about or the window is focused. A tab asked for read-only does
+    /// not (#42728).
+    #[test]
+    fn an_open_tab_follows_its_file_when_opened_again_asked_about_or_focused() {
+        // Read before the first window is made, which installs the messages otherwise.
+        crate::i18n::install();
+        let said = tr!("document.writable_again").to_string();
+        for how in ["doc.open", "ui.documents", "focus"] {
+            let mut h = crate::scenario::Harness::new();
+            let file = h.dir.join("checked-in.sc").to_string_lossy().into_owned();
+            h.app.run("solid.box", json!({"length": 3, "width": 4, "height": 5})).unwrap();
+            h.app.run("file.save_as", json!({"path": file})).unwrap();
+            h.app.run("file.new", json!({})).unwrap();
+            mark_file_read_only(&file, true);
+            h.app.run("doc.open", json!({"path": file})).unwrap();
+            assert!(h.app.session.read_only, "{how}");
+            mark_file_read_only(&file, false);
+            let reply = look_again(&mut h, how, &file);
+            h.settle();
+            assert!(!h.app.session.read_only, "{how}: the tab follows its file");
+            match how {
+                "doc.open" => assert!(reply["result"]["already_open"] == json!(true) && reply["result"]["read_only"] != json!(true), "{reply}"),
+                "ui.documents" => assert_eq!(reply["result"]["read_only"], json!(false), "{reply}"),
+                _ => {}
+            }
+            assert!(h.app.status.as_ref().is_some_and(|s| s.0.contains(&said)), "{how}: {:?}", h.app.status);
+
+            let mut h = crate::scenario::Harness::new();
+            let file = h.dir.join("checked-in.sc").to_string_lossy().into_owned();
+            h.app.run("solid.box", json!({"length": 3, "width": 4, "height": 5})).unwrap();
+            h.app.run("file.save_as", json!({"path": file})).unwrap();
+            h.app.run("file.new", json!({})).unwrap();
+            mark_file_read_only(&file, true);
+            h.app.run("doc.open", json!({"path": file, "read_only": true})).unwrap();
+            mark_file_read_only(&file, false);
+            look_again(&mut h, how, &file);
+            h.settle();
+            assert!(h.app.session.read_only, "{how}: asked for read-only, it stays so");
+            assert!(!h.app.status.as_ref().is_some_and(|s| s.0.contains(&said)), "{how}: {:?}", h.app.status);
+        }
+    }
+
+    /// A background tab read-only on disk becomes writable on focus too, with the shown tab (#42728).
+    #[test]
+    fn a_background_tab_becomes_writable_on_focus_too() {
+        let mut h = crate::scenario::Harness::new();
+        let [a, b] = ["a.sc", "b.sc"].map(|name| h.dir.join(name).to_string_lossy().into_owned());
+        for file in [&a, &b] {
+            h.app.run("solid.box", json!({"length": 3, "width": 4, "height": 5})).unwrap();
+            h.app.run("file.save_as", json!({"path": file})).unwrap();
+            h.app.run("file.new", json!({})).unwrap();
+            mark_file_read_only(file, true);
+        }
+        h.app.run("doc.open", json!({"path": a})).unwrap();
+        crate::documents::new_tab(&mut h.app);
+        h.app.run("doc.open", json!({"path": b})).unwrap();
+        assert!(h.app.session.read_only && h.app.docs.background().all(|s| s.read_only));
+        for file in [&a, &b] {
+            mark_file_read_only(file, false);
+        }
+        look_again(&mut h, "focus", &b);
+        h.settle();
+        assert!(!h.app.session.read_only && h.app.docs.background().all(|s| !s.read_only));
+    }
+
+    /// A design opened again while its tab is behind the one shown comes to the front writable, and
+    /// the status line says so (#42728).
+    #[test]
+    fn a_tab_behind_the_shown_one_is_writable_when_it_is_opened_again() {
+        let mut h = crate::scenario::Harness::new();
+        let file = h.dir.join("checked-in.sc").to_string_lossy().into_owned();
+        h.app.run("solid.box", json!({"length": 3, "width": 4, "height": 5})).unwrap();
+        h.app.run("file.save_as", json!({"path": file})).unwrap();
+        h.app.run("file.new", json!({})).unwrap();
+        mark_file_read_only(&file, true);
+        h.app.run("doc.open", json!({"path": file})).unwrap();
+        crate::documents::new_tab(&mut h.app);
+        assert!(h.app.docs.background().all(|s| s.read_only));
+        mark_file_read_only(&file, false);
+        look_again(&mut h, "doc.open", &file);
+        assert_eq!(h.app.session.path.as_deref(), Some(file.as_str()));
+        assert!(!h.app.session.read_only, "{:?}", h.app.status);
+        let said = tr!("document.writable_again");
+        assert!(h.app.status.as_ref().is_some_and(|s| s.0.contains(said)), "{:?}", h.app.status);
     }
 
     #[test]
@@ -5786,7 +5938,11 @@ M30
         let mut app = SolveApp::new(Session::default(), Default::default());
         let bodies = |app: &SolveApp| app.session.world_state().unwrap().bodies.len();
         assert!(staged_kind(&Request::new(&path, Kind::Insert)) && staged_kind(&Request::new(&path, Kind::Open)));
-        assert!(!staged_kind(&Request::new("part.igs", Kind::Insert)) && !staged_kind(&Request::new("part.solidcraft", Kind::Insert)));
+        assert!(
+            !staged_kind(&Request::new("part.igs", Kind::Insert))
+                && !staged_kind(&Request::new("assembly.stpx", Kind::Open))
+                && !staged_kind(&Request::new("part.solidcraft", Kind::Insert))
+        );
         app.file_load.queued.push_back(Request::new(&path, Kind::Insert));
         start_staged(&mut app);
         tick(&mut app, &ctx);

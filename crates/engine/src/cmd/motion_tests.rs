@@ -2544,6 +2544,248 @@ fn export_animation_reuses_sequence_with_slot_motions_for_study_and_explode() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Two plates hinged about +Z through (0, 8, 4.5). The arm starts at
+/// (0, 6, 3)..(18, 10, 6), so quarter turns give (-2, 8, 3)..(2, 26, 6),
+/// (-18, 6, 3)..(0, 10, 6), then (-2, -10, 3)..(2, 8, 6).
+fn video_hinge() -> Session {
+    let mut s = Session::default();
+    for (name, size, corner) in [("Base", [28, 16, 3], [0, 0, 0]), ("Arm", [18, 4, 3], [0, 6, 3])] {
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        run(&mut s, "component.create", json!({"name": name}));
+        run(&mut s, "solid.box", json!({"length": size[0], "width": size[1], "height": size[2], "corner": corner}));
+    }
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let base = occ(&s, "Base");
+    run(&mut s, "occurrence.ground", json!({"occurrence": base, "grounded": true}));
+    let side = |name: &str| json!({"occurrence": name, "point": [0, 8, 4.5], "z": [0, 0, 1]});
+    run(&mut s, "joint.create", json!({"type": "revolute", "name": "Swing", "flip": true, "a": side("Base"), "b": side("Arm")}));
+    s
+}
+
+#[derive(Default)]
+struct AnimationSlotLog {
+    begins: usize,
+    frames: Vec<Vec<[i64; 6]>>,
+    motions: Vec<Vec<crate::capture::SlotMotion>>,
+}
+
+/// Apply the exporter's actual row-major slot matrices to its uploaded vertices, as the GPU
+/// does. Compare places in micrometres, without depending on a GPU or raster coverage.
+fn animation_slot_boxes(parts: &[(u32, Vec<Vec3>)], motions: &[crate::capture::SlotMotion]) -> Vec<[i64; 6]> {
+    let mut boxes: Vec<_> = parts
+        .iter()
+        .map(|(slot, points)| {
+            let mut delta = solidcraft_doc::IDENTITY;
+            if let Some((_, rows)) = motions.iter().find(|(s, _)| s == slot) {
+                for (c, column) in delta.iter_mut().enumerate() {
+                    for (r, row) in rows.iter().enumerate() {
+                        column[r] = f64::from(row[c]);
+                    }
+                }
+            }
+            let mut bounds = [f64::INFINITY, f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
+            for p in points {
+                let p = solidcraft_doc::apply_point(&delta, *p);
+                for (i, v) in [p.x, p.y, p.z].into_iter().enumerate() {
+                    bounds[i] = bounds[i].min(v);
+                    bounds[i + 3] = bounds[i + 3].max(v);
+                }
+            }
+            bounds.map(|v| (v * 1e3).round() as i64)
+        })
+        .collect();
+    boxes.sort_unstable();
+    boxes
+}
+
+fn animation_slot_renderer(log: std::sync::Arc<std::sync::Mutex<AnimationSlotLog>>) -> Box<crate::capture::SequenceRenderer> {
+    struct Probe {
+        parts: Vec<(u32, Vec<Vec3>)>,
+        log: std::sync::Arc<std::sync::Mutex<AnimationSlotLog>>,
+        width: u32,
+        height: u32,
+    }
+    impl crate::capture::Sequence for Probe {
+        fn render(&mut self, _cam: &solidcraft_viewport::Camera, motions: &[crate::capture::SlotMotion]) -> Result<crate::capture::Picture, String> {
+            let mut log = self.log.lock().unwrap();
+            log.frames.push(animation_slot_boxes(&self.parts, motions));
+            log.motions.push(motions.to_vec());
+            Ok(crate::capture::Picture { rgba: vec![200; (self.width * self.height * 4) as usize], renderer: "gpu" })
+        }
+    }
+    Box::new(move |scene, width, height| {
+        log.lock().unwrap().begins += 1;
+        let parts = scene
+            .meshes
+            .iter()
+            .map(|m| {
+                assert!(m.motion_slot > 0, "the hinge must take the cached sequence path");
+                (m.motion_slot, m.mesh.positions.clone())
+            })
+            .collect();
+        Ok(Some(Box::new(Probe { parts, log: log.clone(), width, height })))
+    })
+}
+
+fn animation_view_boxes(s: &Session, cam: &solidcraft_viewport::Camera) -> Vec<[i64; 6]> {
+    let scene = crate::view::scene(s, cam).unwrap();
+    let parts: Vec<_> = scene.meshes.iter().map(|m| (0, m.mesh.positions.clone())).collect();
+    animation_slot_boxes(&parts, &[])
+}
+
+#[test]
+fn export_animation_flexible_hinge_study_matches_the_view_at_each_step() {
+    use std::sync::{Arc, Mutex};
+    let dir = out_dir("flexible-hinge-study");
+    let path = dir.join("hinge.sc");
+    run(&mut video_hinge(), "file.save", json!({"path": path}));
+    let mut s = Session::default();
+    run(&mut s, "component.insert_design", json!({"path": path, "flexible": true, "translate": [11, -7, 23]}));
+    let driven = s.doc.assembly.joints[0].id;
+    run(&mut s, "component.insert_design", json!({"path": path, "reuse": true, "flexible": true, "translate": [61, -7, 23]}));
+    let held = s.doc.assembly.joints.iter().find(|j| j.id != driven).unwrap().id;
+    run(&mut s, "joint.drive", json!({"joint": driven, "value": 90}));
+    run(&mut s, "joint.drive", json!({"joint": held, "value": 180}));
+    run(&mut s, "motion.study", json!({"name": "Swing", "steps": 2, "keys": [{"joint": driven, "points": [[0, 90], [2, 270]]}]}));
+    let before = s.doc.clone();
+    let cam = crate::view::home_camera(&s).unwrap();
+    let mut expected = Vec::new();
+    for step in 0..3 {
+        let mut view = s.scratch();
+        run(&mut view, "motion.play", json!({"study": "Swing", "step": step}));
+        assert_eq!(view.doc.occurrences, before.occurrences, "flexible motion changes poses, not the shared parts");
+        expected.push(animation_view_boxes(&view, &cam));
+    }
+    // Add the insertion's (11, -7, 23) to the arm's hand-derived quarter-turn boxes above.
+    // The other copy stays at 180 degrees, with x shifted by 61 instead of 11.
+    for (frame, arm) in expected.iter().zip([
+        [9000, 1000, 26000, 13000, 19000, 29000],
+        [-7000, -1000, 26000, 11000, 3000, 29000],
+        [9000, -17000, 26000, 13000, 1000, 29000],
+    ]) {
+        let mut hand = vec![
+            [11000, -7000, 23000, 39000, 9000, 26000],
+            [61000, -7000, 23000, 89000, 9000, 26000],
+            [43000, -1000, 26000, 61000, 3000, 29000],
+            arm,
+        ];
+        hand.sort_unstable();
+        assert_eq!(*frame, hand);
+    }
+    let log = Arc::new(Mutex::new(AnimationSlotLog::default()));
+    let renderer = animation_slot_renderer(log.clone());
+    super::animation::export_with_sequence(
+        &s,
+        &json!({"study": "Swing", "path": dir.join("swing.gif"), "samples": 3, "width": 16, "height": 16}),
+        None,
+        Some(&*renderer),
+    )
+    .unwrap();
+    let log = log.lock().unwrap();
+    assert_eq!(log.begins, 1, "all frames must reuse the first scene");
+    // The old occurrence-only lookup returned both arms to angle zero after the upload,
+    // because neither copy's shared occurrence transform changes during the study.
+    assert_eq!(log.frames, expected);
+    assert!(log.motions[0].is_empty());
+    assert_eq!(s.doc, before, "export leaves the design and its poses alone");
+}
+
+#[test]
+fn export_animation_flexible_hinge_explode_keeps_its_shown_pose() {
+    use std::sync::{Arc, Mutex};
+    let dir = out_dir("flexible-hinge-explode");
+    let path = dir.join("hinge.sc");
+    run(&mut video_hinge(), "file.save", json!({"path": path}));
+    let mut s = Session::default();
+    run(&mut s, "component.insert_design", json!({"path": path, "flexible": true, "translate": [11, -7, 23]}));
+    run(&mut s, "joint.drive", json!({"joint": "Swing", "value": 90}));
+    let arm = occ(&s, "Arm");
+    run(&mut s, "explode.create", json!({"name": "Lift", "moves": [{"occurrence": arm, "translate": [0, 0, 14]}]}));
+    let cam = crate::view::home_camera(&s).unwrap();
+    let assembled = animation_view_boxes(&s, &cam);
+    run(&mut s, "explode.show", json!({"view": "Lift"}));
+    let lifted = animation_view_boxes(&s, &cam);
+    // The arm stays at 90 degrees: x 9..13, y 1..19, with only z lifted 14 mm.
+    assert!(lifted.contains(&[9000, 1000, 40000, 13000, 19000, 43000]));
+    let log = Arc::new(Mutex::new(AnimationSlotLog::default()));
+    let renderer = animation_slot_renderer(log.clone());
+    super::animation::export_with_sequence(
+        &s,
+        &json!({"view": "Lift", "back": true, "path": dir.join("lift.gif"), "samples": 3, "width": 16, "height": 16}),
+        None,
+        Some(&*renderer),
+    )
+    .unwrap();
+    let log = log.lock().unwrap();
+    assert_eq!(log.begins, 1);
+    assert_eq!(log.frames, [assembled.clone(), lifted, assembled]);
+    assert!(log.motions[2].is_empty(), "returning to the posed base must not jump back to the definition");
+}
+
+/// The previous exporter's arithmetic, used only for designs with no flexible poses. Exact
+/// equality of every slot matrix means the renderer receives exactly the same frame inputs.
+fn legacy_animation_slot_motions(s: &Session, tracked: &[crate::view::TrackedOccurrence]) -> Vec<crate::capture::SlotMotion> {
+    assert!(s.doc.assembly.poses.is_empty() && s.pending_poses.is_none());
+    tracked
+        .iter()
+        .filter_map(|tr| {
+            let mut world = solidcraft_doc::IDENTITY;
+            for id in &tr.path {
+                let o = s.doc.occurrences.iter().find(|o| o.id == *id).unwrap();
+                world = solidcraft_doc::mat_mul(&world, s.pending_moves.get(id).unwrap_or(&o.transform));
+            }
+            let delta = solidcraft_doc::mat_mul(&world, &tr.inv_base);
+            if solidcraft_doc::is_identity(&delta) {
+                None
+            } else {
+                Some((tr.slot, std::array::from_fn(|r| std::array::from_fn(|c| delta[c][r] as f32))))
+            }
+        })
+        .collect()
+}
+
+#[test]
+fn export_animation_without_flexible_components_keeps_exact_slot_motions() {
+    use std::sync::{Arc, Mutex};
+    let mut s = rail();
+    run(&mut s, "motion.study", json!({"name": "Push", "steps": 2, "keys": [{"joint": "Rail", "points": [[0, 10], [2, 0]]}]}));
+    run(&mut s, "explode.create", json!({"name": "Apart", "scale": 1}));
+    let dir = out_dir("unchanged-slot-motions");
+    for selector in [json!({"study": "Push"}), json!({"view": "Apart", "back": true})] {
+        let cam = crate::view::home_camera(&s).unwrap();
+        let (_, tracked) =
+            crate::view::scene_with_motion_slots(&s, &cam, &[], &crate::view::Palette::DEFAULT, crate::view::Guides::default()).unwrap();
+        let tracked = tracked.unwrap();
+        let mut expected = Vec::new();
+        let mut boxes = Vec::new();
+        // The study puts B at x 20, 15, 10. Explode puts the cubes 10 mm apart and back.
+        s.visit_animation_poses(
+            &selector,
+            3,
+            0..3,
+            || false,
+            |_, pose| {
+                expected.push(legacy_animation_slot_motions(pose, &tracked));
+                boxes.push(animation_view_boxes(pose, &cam));
+                Ok(())
+            },
+        )
+        .unwrap();
+        let log = Arc::new(Mutex::new(AnimationSlotLog::default()));
+        let renderer = animation_slot_renderer(log.clone());
+        let mut params = selector;
+        params["path"] = json!(dir.join("same.gif"));
+        params["samples"] = json!(3);
+        params["width"] = json!(16);
+        params["height"] = json!(16);
+        super::animation::export_with_sequence(&s, &params, None, Some(&*renderer)).unwrap();
+        let log = log.lock().unwrap();
+        assert_eq!(log.begins, 1);
+        assert_eq!(log.motions, expected, "every f32 matrix entry must match the previous exporter exactly");
+        assert_eq!(log.frames, boxes);
+    }
+}
+
 #[test]
 fn export_animation_falls_back_on_sequence_setup_or_frame_error() {
     use std::collections::BTreeSet;
@@ -4876,6 +5118,46 @@ fn route_check_refuses_what_is_no_route() {
 }
 
 #[test]
+fn route_check_installed_needs_the_flexible_routes_own_geometry() {
+    let mut s = Session::default();
+    let anchors = json!([{"occurrence": "root", "point": [0, 0, 0]}, {"occurrence": "root", "point": [30, 0, 0]}]);
+    let call = json!({"route": "Line", "installed": true, "current_pose": true});
+    run(&mut s, "route.create", json!({"name": "Line", "anchors": anchors, "od": 2}));
+    assert!(s.execute("route.check", &call).is_err());
+    assert!(s.execute("route.check", &json!({"anchors": anchors, "lengths": [30], "current_pose": true, "installed": true})).is_err());
+    run(&mut s, "route.edit", json!({"route": "Line", "lengths": [30]}));
+    for (key, value) in [("od", json!(4)), ("wall", json!({"occurrence":"root", "point":[0,0,-10], "normal":[0,0,1]}))] {
+        let mut other = call.clone();
+        other[key] = value;
+        assert!(s.execute("route.check", &other).is_err(), "{other}");
+    }
+    let check = run(&mut s, "route.check", call);
+    assert_eq!(check["shape"]["samples"][0]["result"], "solved");
+    assert!(check["shape"]["tightest"].is_null());
+}
+
+#[test]
+fn route_check_cannot_follow_a_saved_installation_missing_a_span_or_an_anchor() {
+    let mut s = Session::default();
+    let anchors = json!([{"occurrence": "root", "point": [0, 0, 0]}, {"occurrence": "root", "point": [30, 0, 0]}]);
+    run(&mut s, "route.create", json!({"name": "Line", "anchors": anchors, "od": 2, "lengths": [33]}));
+    run(&mut s, "route.accept", json!({"route":"Line"}));
+    let call = json!({"route":"Line", "current_pose":true, "installed":true});
+    assert_eq!(run(&mut s, "route.check", call.clone())["shape"]["followed_accepted"], true);
+    for missing_span in [true, false] {
+        let mut broken = s.scratch();
+        let accepted = broken.doc_mut().cable_routes[0].accepted.as_mut().unwrap();
+        if missing_span {
+            accepted.spans.clear();
+        } else {
+            accepted.anchors.pop();
+        }
+        let error = broken.execute("route.check", &call).unwrap_err().to_string();
+        assert!(error.contains("installation"), "{error}");
+    }
+}
+
+#[test]
 fn route_check_reports_the_spare_length_and_its_deepest_loop() {
     let mut s = arm();
     let checked = run(
@@ -5734,6 +6016,196 @@ fn lid() -> Session {
     s
 }
 
+#[test]
+fn installed_cable_follows_a_roll_of_its_part_after_reopening() {
+    let mut s = lid();
+    let anchors = json!([{"occurrence":"Lid", "point":[-30,10,14]}, {"occurrence":"Lid", "point":[30,10,14]}]);
+    run(&mut s, "route.create", json!({"name":"Loop", "anchors":anchors, "cut_length":66, "od":4}));
+    run(&mut s, "route.accept", json!({"route":"Loop", "pull":{"span":0,"fraction":0.5,"point":[0,10,3]}}));
+    run(&mut s, "route.body", json!({"route":"Loop", "body_name":"Wire"}));
+    let mut s = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    let points = |s: &mut Session| {
+        run(s, "route.preview", json!({"route":"Loop"}))["spans"][0]["points"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| crate::params::vec3(p).unwrap())
+            .collect::<Vec<_>>()
+    };
+    let centroid = |s: &Session| crate::kernel::measure(&s.model.state().body("Wire").unwrap().body).unwrap().centroid;
+    let rotate = |p: Vec3| Vec3::new(p.x, -p.z, p.y);
+    let before = points(&mut s);
+    let center = centroid(&s);
+    run(&mut s, "joint.drive", json!({"joint":"Hinge", "value":90}));
+    let after = points(&mut s);
+    assert_eq!(before.len(), after.len());
+    assert!(before.iter().zip(after).all(|(&p, q)| rotate(p).dist(q) < 1e-6));
+    assert!(rotate(center).dist(centroid(&s)) < 1e-6);
+    let report = run(&mut s, "route.check", json!({"route":"Loop", "installed":true, "current_pose":true}));
+    assert_eq!(report["shape"]["followed_accepted"], true);
+    // The frame transports a seed, not the world reference for displacement. Even
+    // the two ends are now on the other side of y = 0.
+    assert!(report["shape"]["displacement"]["max_mm"].as_f64().unwrap() > 10.0, "{report}");
+}
+
+/// The eye shares its two spans' stock, but a rigid turn of all three anchors cannot
+/// change that split or leave the bow in its old plane. A small stop at the rotated
+/// midpoint checks that the motion report follows the same bow as the preview.
+#[test]
+fn installed_cable_through_a_sliding_eye_turns_with_its_part() {
+    let mut s = lid();
+    let anchors = [-30, 0, 30].map(|x| json!({"occurrence": "Lid", "point": [x, 38, 14], "slides": x == 0}));
+    run(&mut s, "route.create", json!({"name": "Loop", "anchors": anchors, "lengths": [37.2, 32.4], "od": 2}));
+    run(&mut s, "route.accept", json!({"route": "Loop"}));
+    let midpoint = |s: &mut Session| {
+        let shown = run(s, "route.preview", json!({"route": "Loop"}));
+        let spans = shown["spans"].as_array().unwrap();
+        let length: f64 = spans.iter().map(|sp| sp["length_mm"].as_f64().unwrap()).sum();
+        assert!((length - 69.6).abs() < 1e-6);
+        let points = spans[0]["points"].as_array().unwrap();
+        crate::params::vec3(&points[points.len() / 2]).unwrap()
+    };
+    let p = midpoint(&mut s);
+    let turned = Vec3::new(p.x, -p.z, p.y);
+    run(&mut s, "component.create", json!({"name": "Stop", "parent": "root", "grounded": true}));
+    run(&mut s, "solid.box", json!({"corner": [turned.x - 0.25, turned.y - 0.25, turned.z - 0.25], "length": 0.5, "width": 0.5, "height": 0.5}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let sweep = run(
+        &mut s,
+        "route.check",
+        json!({"route": "Loop", "installed": true, "joint": "Hinge", "from": 0, "to": 90, "samples": 4, "solved_against": ["Stop:1"]}),
+    );
+    run(&mut s, "joint.drive", json!({"joint": "Hinge", "value": 90}));
+    assert!(midpoint(&mut s).dist(turned) < 1e-6);
+    let hit = &sweep["solved_interference"]["samples"][3]["parts"][0];
+    assert_eq!(hit["result"], "overlap", "{hit}");
+    assert!((hit["volume_mm3"].as_f64().unwrap() - 0.125).abs() < 1e-6);
+}
+
+/// The same bow can roll differently if its chord is advanced by many small turns.
+/// A 2 mm cube inside the actual cable at the last pose witnesses that difference.
+#[test]
+fn installed_cable_checks_the_same_stop_in_either_direction_and_at_any_sample_count() {
+    let mut s = Session::default();
+    for (name, x) in [("Base", -64), ("Lid", 4)] {
+        run(&mut s, "component.create", json!({"name":name,"parent":"root","grounded":name=="Base"}));
+        run(&mut s, "solid.box", json!({"corner":[x,0,-4],"length":60,"width":38,"height":4}));
+    }
+    run(&mut s, "component.activate", json!({"component":"root"}));
+    run(
+        &mut s,
+        "joint.create",
+        json!({"type":"revolute","name":"Hinge","flip":true,
+        "a":{"occurrence":"Base","point":[0,0,0],"z":[0,-1,0]}, "b":{"occurrence":"Lid","point":[0,0,0],"z":[0,-1,0]}}),
+    );
+    run(&mut s, "component.create", json!({"name":"Clip","parent":"root","grounded":true}));
+    run(&mut s, "solid.box", json!({"corner":[-85,-3,62],"length":2,"width":2,"height":2,"body_name":"Post"}));
+    run(&mut s, "component.activate", json!({"component":"root"}));
+    let chord = (128.0_f64 * 128.0 + 38.0 * 38.0).sqrt();
+    run(
+        &mut s,
+        "route.create",
+        json!({"name":"Cable", "od":4, "cut_length":chord+chord/10.0, "anchors":[
+        {"occurrence":"Base:1","point":[-64,0,0]}, {"occurrence":"Lid:1","point":[64,38,0]}]}),
+    );
+    run(&mut s, "route.accept", json!({"route":"Cable"}));
+    run(&mut s, "route.body", json!({"route":"Cable","body_name":"Wire"}));
+    let mut s = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    for (from, to, n, at) in [(0, 120, 2, 1usize), (0, 120, 13, 12), (120, 0, 13, 0), (0, 120, 25, 24)] {
+        let report = run(
+            &mut s,
+            "route.check",
+            json!({"route":"Cable","joint":"Hinge","from":from,"to":to,"samples":n,"installed":true,"solved_against":["Clip:1"]}),
+        );
+        let hits = &report["solved_interference"];
+        assert_eq!(hits["decided"], n);
+        let stop = &hits["samples"][at]["parts"][0];
+        assert_eq!(stop["result"], "overlap", "{stop}");
+        assert!((stop["volume_mm3"].as_f64().unwrap() - 8.0).abs() < 1e-6);
+        if n == 25 {
+            // The finer grid also visits 115°, where the cube is only partly inside.
+            run(&mut s, "joint.drive", json!({"joint":"Hinge","value":115}));
+            let actual = run(&mut s, "inspect.interference", json!({"bodies":["Wire","Post"]}));
+            let volume = actual["interferences"][0]["volume_mm3"].as_f64().unwrap();
+            assert!(volume > 0.0 && volume < 8.0);
+            assert!((hits["samples"][23]["parts"][0]["volume_mm3"].as_f64().unwrap() - volume).abs() < 1e-6);
+        }
+    }
+    run(&mut s, "joint.drive", json!({"joint":"Hinge","value":120}));
+    let actual = run(&mut s, "inspect.interference", json!({"bodies":["Wire","Post"]}));
+    assert!((actual["interferences"][0]["volume_mm3"].as_f64().unwrap() - 8.0).abs() < 1e-6);
+}
+
+#[test]
+fn a_cable_check_limit_does_not_stale_the_body_cache() {
+    let mut s = Session::default();
+    let anchors = json!([{"occurrence":"root", "point":[-50,0,0]}, {"occurrence":"root", "point":[50,0,0]}]);
+    run(&mut s, "route.create", json!({"name":"Loop", "anchors":anchors, "cut_length":110, "od":4}));
+    run(&mut s, "route.accept", json!({"route":"Loop"}));
+    run(&mut s, "route.body", json!({"route":"Loop"}));
+    for limit in [Some(22), None] {
+        run(&mut s, "route.edit", json!({"route":"Loop", "min_bend_radius":limit}));
+        assert!(s.model.is_current(&s.doc));
+        let saved = s.model.saved(&s.doc).unwrap();
+        assert!(solidcraft_doc::Model::adopt(&s.doc, &saved).unwrap().is_current(&s.doc));
+    }
+}
+
+#[test]
+fn a_cable_check_reports_a_clamped_link_even_with_its_driver_suppressed() {
+    let mut s = lid();
+    run(&mut s, "component.create", json!({"name":"Dial", "parent":"root", "activate":false}));
+    run(&mut s, "joint.as_built", json!({"name":"Knob", "type":"revolute", "a":"Base:1", "b":"Dial:1", "limits":[[0,30]]}));
+    run(&mut s, "joint.motion_link", json!({"a":"Knob", "b":"Hinge", "ratio":1}));
+    run(&mut s, "joint.edit", json!({"joint":"Knob", "suppressed":true}));
+    let check = json!({"anchors":[{"occurrence":"Base:1","point":[0,0,0]}, {"occurrence":"Lid:1","point":[0,10,0]}],
+        "joint":"Knob", "from":0, "to":120, "samples":2});
+    let clamped = run(&mut s, "route.check", check.clone());
+    assert!(clamped["warnings"][0].as_str().is_some_and(|w| w.contains("Knob") && w.contains("30 deg")), "{clamped}");
+    run(&mut s, "joint.limits", json!({"joint":"Knob", "min":0, "max":120}));
+    let reached = run(&mut s, "route.check", check);
+    assert!(reached.get("warnings").is_none(), "{reached}");
+}
+
+#[test]
+fn a_cable_check_reports_a_keyed_follower_overridden_by_its_driver() {
+    let mut s = lid();
+    run(&mut s, "component.create", json!({"name":"Dial", "parent":"root", "activate":false}));
+    run(&mut s, "joint.as_built", json!({"name":"Knob", "type":"revolute", "a":"Base:1", "b":"Dial:1"}));
+    run(&mut s, "joint.motion_link", json!({"a":"Knob", "b":"Hinge", "ratio":1}));
+    let anchors = json!([{"occurrence":"Base:1","point":[0,0,0]}, {"occurrence":"Lid:1","point":[0,10,0]}]);
+    run(&mut s, "route.create", json!({"name":"Wire", "anchors":anchors, "lengths":[11], "od":1}));
+    // Both joints move. At 1:1 the lid actually turns 15 and 30 degrees, not 30 and 60.
+    for (name, angle) in [("Matching", 30), ("Overridden", 60)] {
+        run(
+            &mut s,
+            "motion.study",
+            json!({"name":name, "steps":2, "keys":[
+                {"joint":"Knob", "points":[[0,0],[2,30]]}, {"joint":"Hinge", "points":[[0,0],[2,angle]]}
+            ]}),
+        );
+        let report = run(&mut s, "route.check", json!({"route":"Wire", "installed":true, "study":name}));
+        assert_eq!(report["samples"], 3, "{report}");
+        if angle == 30 {
+            assert!(report.get("warnings").is_none(), "{report}");
+        } else {
+            assert_eq!(report["warnings"].as_array().map(Vec::len), Some(1), "{report}");
+            assert!(report["warnings"][0].as_str().is_some_and(|w| w.contains("Hinge") && w.contains("sample 2 of 3")), "{report}");
+        }
+    }
+}
+
+#[test]
+fn route_check_refuses_an_invalid_saved_study_index_before_sampling() {
+    let mut s = lid();
+    run(&mut s, "motion.study", json!({"name":"Swing", "steps":2, "keys":[{"joint":"Hinge", "points":[[0,0],[2,30]]}]}));
+    // A revolute joint only has value 0. The same check must bound any index read from a file.
+    s.doc_mut().assembly.studies[0].keys[0].index = 1;
+    let anchors = json!([{"occurrence":"Base:1","point":[0,0,0]}, {"occurrence":"Lid:1","point":[0,10,0]}]);
+    let error = s.execute("route.check", &json!({"anchors":anchors,"study":"Swing"})).unwrap_err().to_string();
+    assert!(error.contains("Hinge") && error.contains("value 1"), "{error}");
+}
+
 /// The lid's cable across the hinge, its base tie turned back (`folded`) or in line, and
 /// the one run along the hinge axis.
 fn lid_cable(folded: bool) -> Value {
@@ -6082,6 +6554,17 @@ fn solved_interference_follows_the_branch_the_motion_arrived_on() {
     for c in collisions {
         assert!(c["last_step"].as_f64().unwrap() < 5.0, "the fresh solve misses both blocks at the symmetric pose: {found}");
     }
+    // An installed check follows the body, not the history above, even without an acceptance.
+    let installed = run(
+        &mut s,
+        "route.check",
+        json!({"route":"Hairpin", "installed":true, "solved_against":["Side block:1", "Mirror block:1"], "study":"Swing"}),
+    );
+    let samples = &installed["solved_interference"]["samples"];
+    assert_eq!(verdict(&samples[0], "Mirror block:1")["result"], "overlap", "{installed}");
+    for block in ["Side block:1", "Mirror block:1"] {
+        assert_eq!(verdict(&samples[5], block)["result"], "no_overlap", "{installed}");
+    }
 }
 
 /// A part that moves with the motion is placed where each pose leaves it. The rider block on
@@ -6428,6 +6911,56 @@ fn a_refused_cable_pull_leaves_the_installation_and_history_alone() {
         for cmd in ["route.preview", "route.accept"] {
             assert!(s.execute(cmd, &json!({"route": "Cable", "pull": pull})).is_err(), "{cmd}: {pull}");
             assert_eq!((&*s.doc, s.undo.len(), s.redo.len()), (&*doc, undo, redo));
+        }
+    }
+}
+
+/// Compare the fitted centreline with a separate measurement of the swept solid. The
+/// discrete curvature can fall either side of the arc radius; neither bounds the other.
+#[test]
+fn installed_cable_checks_the_same_bends_as_the_swept_solid() {
+    let clamped = json!([
+        {"occurrence":"root", "point":[0,0,0], "direction":[1,0,0]},
+        {"occurrence":"root", "point":[100,0,0], "direction":[1,0,0]}
+    ]);
+    let quarter = Value::Array(
+        (0..=8)
+            .map(|i| {
+                let (sin, cos) = (f64::from(i) * std::f64::consts::PI / 16.0).det_sin_cos();
+                json!({"occurrence":"root", "point":[20.0*sin,20.0*(1.0-cos),0], "direction":[cos,sin,0]})
+            })
+            .collect(),
+    );
+    for (anchors, length, minimum, below) in [(clamped, 120.0, 20, 1), (quarter, 10.0 * std::f64::consts::PI, 18, 0)] {
+        let mut s = Session::default();
+        run(&mut s, "route.create", json!({"name":"Cable", "anchors":anchors, "cut_length":length, "od":4, "min_bend_radius":minimum}));
+        run(&mut s, "route.accept", json!({"route":"Cable"}));
+        run(&mut s, "route.body", json!({"route":"Cable", "body_name":"Wire"}));
+        let faces = run(&mut s, "model.faces", json!({"body":"Wire"}));
+        let radius = faces["faces"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|f| f["exact"] == true)
+            .filter_map(|f| f["torus"]["major"].as_f64())
+            .reduce(f64::min)
+            .unwrap();
+        if below == 0 {
+            assert!((radius - 20.0).abs() < 1e-6, "{radius}");
+        }
+        let check = run(&mut s, "route.check", json!({"route":"Cable", "installed":true, "current_pose":true}));
+        let shape = &check["shape"];
+        assert!((shape["tightest"]["radius_mm"].as_f64().unwrap() - radius).abs() < 1e-6, "{radius} {check}");
+        assert_eq!(shape["samples"][0]["tightest_mm"], shape["tightest"]["radius_mm"]);
+        assert_eq!(shape["poses_below_radius"], below, "{check}");
+        if below == 0 {
+            // A quarter of a radius-20 circle with its exact length and tangents.
+            // Refitting its arcs must not turn equality into a violation.
+            for (limit, count) in [(20.0 - 1e-6, 0), (20.0, 0), (20.0 + 1e-6, 1)] {
+                let once = run(&mut s, "route.check", json!({"route":"Cable", "installed":true, "current_pose":true, "radius":limit}));
+                assert_eq!(once["shape"]["poses_below_radius"], count, "{once}");
+                assert_eq!(once["shape"]["tightest"], shape["tightest"]);
+            }
         }
     }
 }
@@ -7160,6 +7693,9 @@ fn the_installed_cable_follows_its_saved_guide() {
     run(&mut s, "route.body", json!({"route": "Fixed cut", "body_name": "Cable"}));
     let (wrap_volume, wrap_centroid) = cable_measure(&s);
     assert!((wrap_volume - std::f64::consts::PI * 4.0 * 104.0).abs() < 0.01 * wrap_volume, "{wrap_volume}");
+    let sweep = run(&mut s, "route.check", json!({"route":"Fixed cut","installed":true,"joint":"Turn","from":-45,"to":30,"samples":4}));
+    assert_eq!(sweep["shape"]["wall"][0]["result"], "contact", "{sweep}");
+    assert_eq!(sweep["shape"]["wall"][3]["result"], "free", "{sweep}");
     // The rebuild runs as the arm turns: the solve with the support settles at each pose.
     run(&mut s, "joint.drive", json!({"joint": "Turn", "value": -45}));
     let checked = run(&mut s, "route.check", json!({"route": "Fixed cut", "od": 4, "current_pose": true}));

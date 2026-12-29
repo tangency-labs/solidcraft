@@ -7,6 +7,7 @@ use crate::SolveApp;
 use crate::assemble_snap::REACH;
 use cad_values::Vec3;
 use egui::Pos2;
+use solidcraft_engine::geom::Vec3Geom as _;
 use solidcraft_engine::snap::SnapKind;
 use solidcraft_kernel::{self as kernel, Body, api::body_values::EdgeCurveKind};
 
@@ -18,6 +19,16 @@ pub(crate) enum Target {
 pub(crate) struct Snap {
     pub hit: Hit,
     pub kind: Option<SnapKind>,
+    pub edge_site: Option<EdgeSite>,
+}
+
+/// A visible overlap is a reason to show the command the hit itself, not to
+/// choose between the candidates. Only the command can check every placement.
+#[derive(Clone, Copy)]
+pub(crate) enum EdgeSite {
+    Interior,
+    End,
+    Shared,
 }
 
 /// A circular edge may be trimmed. A drop on its supporting circle is not enough:
@@ -107,7 +118,7 @@ pub(crate) fn nearest(app: &SolveApp, proj: &Proj, pos: Pos2, target: Target) ->
             }
         }
         candidates.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
-        'candidate: for (_, _, p, b, at, index, kind) in candidates {
+        'candidate: for &(_, _, p, b, at, index, kind) in &candidates {
             // Test visibility on the ray through the snap, not through the cursor
             // (which may be several pixels away). Wireframe sees through faces.
             if app.ui.visual_style != 2 {
@@ -124,15 +135,30 @@ pub(crate) fn nearest(app: &SolveApp, proj: &Proj, pos: Pos2, target: Target) ->
                 }
             }
             let hit = if let Some(index) = index {
-                // Use one stable interior witness as the pointer moves. The command
-                // checks uniqueness against *all* placements and validates the round.
                 let Some(mid) = kernel::edge_middle(&b.body, index)? else { continue };
                 Hit::Edge { body: b.name.clone(), index, mid, point: at }
             } else {
                 Hit::Vertex { body: b.name.clone(), point: at }
             };
             if snap_allowed(app, true, &hit) {
-                return Ok(Some(Snap { hit, kind }));
+                let edge_site = index.map(|index| {
+                    let tol = b.body.tolerance();
+                    // Inspect only the candidates already under the pointer. Don't replace
+                    // an overlap with one body's unique midpoint, even at a vertex.
+                    if candidates.iter().any(|(_, _, _, other, point, _, _)| other.name != b.name && at.dist(*point) <= tol) {
+                        EdgeSite::Shared
+                    } else if b
+                        .body
+                        .topology()
+                        .edge_vertices(index)
+                        .is_some_and(|ends| ends.into_iter().any(|v| b.body.vertex_point(v as usize).is_some_and(|p| at.dist(p) <= tol)))
+                    {
+                        EdgeSite::End
+                    } else {
+                        EdgeSite::Interior
+                    }
+                });
+                return Ok(Some(Snap { hit, kind, edge_site }));
             }
         }
         Ok(None)

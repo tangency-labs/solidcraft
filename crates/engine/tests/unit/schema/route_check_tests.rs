@@ -16,6 +16,7 @@ fn route_check_params_list_their_keys() {
             "from",
             "guide",
             "index",
+            "installed",
             "joint",
             "lengths",
             "od",
@@ -66,6 +67,14 @@ fn route_check_schema_separates_current_pose_from_motion() {
     let root = input.as_value();
     for (call, valid) in [
         (json!({"route": 1, "current_pose": true}), true),
+        (json!({"route": 1, "current_pose": true, "installed": true}), true),
+        (json!({"route": 1, "study": "Scan", "installed": true}), true),
+        (json!({"route": 1, "current_pose": true, "installed": "yes"}), false),
+        (json!({"route": 1, "current_pose": true, "installed": true, "od": 4}), false),
+        (json!({"route": 1, "current_pose": true, "installed": true, "lengths": [30]}), false),
+        (json!({"route": 1, "current_pose": true, "installed": true, "lengths": null}), true),
+        (json!({"route": 1, "current_pose": true, "installed": true, "against": [2]}), false),
+        (json!({"route": 1, "current_pose": true, "installed": true, "solved_against": [2]}), true),
         (json!({"route": 1, "study": "Scan"}), true),
         (json!({"route": 1, "current_pose": false, "joint": "Turn", "from": 0, "to": 90, "samples": 2}), true),
         (json!({"route": 1}), false),

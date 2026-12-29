@@ -309,7 +309,7 @@ fn cable_route_checks_the_released_shape_and_commits_the_body_in_one_undo() {
     assert!(bottom.z < 0.0 && bottom.dist(point) > 1e-3);
     assert_eq!(d.anchors.len(), 2);
     assert!(!d.risks.is_empty(), "a bend below R100 is flagged, not silently reshaped");
-    d.joint = Some(joint);
+    d.motion_source = crate::cable_route::MotionSource::Joint(joint);
     d.from = 0.0;
     d.to = 120.0;
     d.samples = 13;
@@ -387,6 +387,43 @@ fn cable_route_rename_keeps_an_unspecified_diameter_and_an_unsupported_edit_keep
 }
 
 #[test]
+fn cable_route_checks_a_study_by_id_without_leaving_the_model_at_its_tightest_pose() {
+    use crate::cable_route::MotionSource;
+
+    let (mut app, joint) = cable_on_boxes();
+    crate::cable_route::escape(&mut app);
+    app.run("motion.study", json!({"name":"Fold", "steps":2})).unwrap();
+    let keys = json!([{"joint":joint, "points":[[0,0],[2,120],[4,0]]}]);
+    let study = app.run("motion.study", json!({"name":"Fold", "steps":4, "keys":keys})).unwrap()["study"].as_u64().unwrap();
+    let (before, undo) = (app.session.doc.clone(), app.session.undo.len());
+    let (a, b) = (occ(&app, "A"), occ(&app, "B"));
+    app.start("route.create");
+    let d = app.cable_route.as_mut().unwrap();
+    d.pick_point(vec![a], "A:1".into(), Vec3::new(-50.0, 0.0, 0.0));
+    d.pick_point(vec![b], "B:1".into(), Vec3::new(50.0, 0.0, 0.0));
+    let ctx = egui::Context::default();
+    crate::cable_route::tick(&mut app, &ctx);
+    let d = app.cable_route.as_mut().unwrap();
+    d.motion_source = MotionSource::Study(study);
+    d.study_samples = 5;
+    d.check_motion();
+    crate::cable_route::tick(&mut app, &ctx);
+    let d = app.cable_route.as_mut().unwrap();
+    let report = d.motion.as_ref().unwrap_or_else(|| panic!("{:?} {:?}", d.error, d.motion_error));
+    assert_eq!(report["samples"], 5);
+    assert_eq!(report["shape"]["followed_accepted"], true);
+    // Two R50 attachments: the chord is 100 cos(angle/2), not the fixed 110 mm cut.
+    for (sample, reach) in [(0, 100.0), (2, 50.0), (4, 100.0)] {
+        assert!((report["lengths_mm"][sample].as_f64().unwrap() - reach).abs() < 1e-6);
+    }
+    d.motion_source = MotionSource::Current;
+    crate::cable_route::tick(&mut app, &ctx);
+    assert!(app.cable_route.as_ref().unwrap().motion.is_none());
+    assert_eq!(app.session.doc, before);
+    assert_eq!(app.session.undo.len(), undo);
+}
+
+#[test]
 fn cable_route_rejects_an_old_motion_read_and_a_late_apply() {
     let (mut app, joint) = cable_on_boxes();
     let (before, undo) = (app.session.doc.clone(), app.session.undo.len());
@@ -402,7 +439,7 @@ fn cable_route_rejects_an_old_motion_read_and_a_late_apply() {
     };
     tick(&mut app);
     let d = app.cable_route.as_mut().unwrap();
-    d.joint = Some(joint);
+    d.motion_source = crate::cable_route::MotionSource::Joint(joint);
     d.samples = 3;
     d.check_motion();
     leave_reply(&mut app);
@@ -594,6 +631,272 @@ fn cable_route_only_pins_on_request_and_keeps_the_grabbed_material_split() {
     assert_eq!(d.anchors.len(), 2);
     assert_eq!(d.length_mm, Some(110.0));
     assert!(app.session.doc.cable_routes.is_empty());
+}
+
+fn cable_harness() -> crate::scenario::Harness {
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    h.app.session.param_check = solidcraft_engine::schema::ParamCheck::Strict;
+    h
+}
+
+fn apply_cable(h: &mut crate::scenario::Harness) {
+    crate::cable_route::tick(&mut h.app, &h.ctx);
+    let d = h.app.cable_route.as_mut().unwrap();
+    assert!(d.can_apply(), "{:?}", d.error);
+    d.apply();
+    crate::cable_route::tick(&mut h.app, &h.ctx);
+    assert!(h.app.cable_route.is_none(), "{:?}", h.app.cable_route.as_ref().and_then(|d| d.error.as_ref()));
+}
+
+#[test]
+fn cable_route_metadata_and_no_op_do_not_install_an_existing_cable() {
+    let mut h = cable_harness();
+    let anchors = json!([{"occurrence":[],"point":[-50,0,0]}, {"occurrence":[],"point":[50,0,0]}]);
+    let id = h.app.run("route.create", json!({"anchors":anchors,"od":4,"lengths":[110]})).unwrap()["route"].as_u64().unwrap();
+    h.app.run("route.body", json!({"route":id})).unwrap();
+    let before = h.app.session.doc.clone();
+    let undo = h.app.session.undo.len();
+    crate::cable_route::open(&mut h.app, Some(id));
+    apply_cable(&mut h);
+    assert!(h.app.session.doc.cable_routes[0].accepted.is_none());
+    assert_eq!(h.app.session.doc, before);
+    assert_eq!(h.app.session.undo.len(), undo);
+
+    crate::cable_route::open(&mut h.app, Some(id));
+    let d = h.app.cable_route.as_mut().unwrap();
+    d.name = "Power".into();
+    d.min_bend_radius = Some(20.0);
+    d.check_motion();
+    crate::cable_route::tick(&mut h.app, &h.ctx);
+    let d = h.app.cable_route.as_ref().unwrap();
+    for report in [&d.report, &d.motion] {
+        assert_ne!(report.as_ref().unwrap()["shape"]["followed_accepted"], true);
+    }
+    apply_cable(&mut h);
+    let mut expected = before.cable_routes[0].clone();
+    expected.name = "Power".into();
+    expected.min_bend_radius = Some(20.0);
+    assert_eq!(h.app.session.doc.cable_routes[0], expected);
+    assert_eq!(h.app.session.undo.len(), undo + 1);
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(h.app.session.doc.cable_routes, before.cable_routes);
+    h.app.run("edit.redo", json!({})).unwrap();
+    let reopened = solidcraft_engine::doc::Document::from_json(&h.app.session.doc.to_json()).unwrap();
+    assert_eq!(reopened.cable_routes[0], expected);
+
+    // A deliberate release, unlike a check, does pick an installation.
+    crate::cable_route::open(&mut h.app, Some(id));
+    let d = h.app.cable_route.as_mut().unwrap();
+    d.drag_span(crate::cable_route::Pull { span: 0, fraction: 0.5, point: Vec3::new(0.0, 0.0, -18.0) });
+    d.release();
+    apply_cable(&mut h);
+    let span = &h.app.session.doc.cable_routes[0].accepted.as_ref().unwrap().spans[0];
+    assert!(span.points[span.points.len() / 2].z < 0.0);
+}
+
+#[test]
+fn cable_route_both_reports_check_the_installed_bends() {
+    let mut h = cable_harness();
+    // The fitted torus is tighter than R20 here; the discrete estimate is not.
+    let anchors = [0, 100].map(|x| json!({"occurrence":[],"point":[x,0,0],"direction":[1,0,0]}));
+    let id = h.app.run("route.create", json!({"anchors":anchors,"od":4,"cut_length":120,"min_bend_radius":20})).unwrap()["route"].as_u64().unwrap();
+    crate::cable_route::open(&mut h.app, Some(id));
+    h.app.cable_route.as_mut().unwrap().check_motion();
+    crate::cable_route::tick(&mut h.app, &h.ctx);
+    let d = h.app.cable_route.as_ref().unwrap();
+    for report in [&d.report, &d.motion] {
+        assert_eq!(report.as_ref().unwrap()["shape"]["poses_below_radius"], 1);
+    }
+}
+
+#[test]
+fn cable_route_inserting_after_a_pin_cannot_borrow_from_the_other_side() {
+    let mut h = cable_harness();
+    crate::cable_route::open(&mut h.app, None);
+    let d = h.app.cable_route.as_mut().unwrap();
+    d.body = false;
+    for x in [-50.0, 50.0] {
+        d.pick_point(Vec::new(), "root".into(), Vec3::new(x, 0.0, 0.0));
+    }
+    d.drag_span(crate::cable_route::Pull { span: 0, fraction: 0.4, point: Vec3::new(-12.0, 0.0, -12.0) });
+    d.release();
+    crate::cable_route::tick(&mut h.app, &h.ctx);
+    let d = h.app.cable_route.as_mut().unwrap();
+    d.pin();
+    assert_eq!(d.anchors.len(), 3);
+    // 40% of 110 is tied off. Each new chord on the right needs sqrt(1141) > 33.
+    d.pick = crate::cable_route::Pick::Point;
+    d.pick_point(Vec::new(), "root".into(), Vec3::new(19.0, 12.0, -6.0));
+    crate::cable_route::tick(&mut h.app, &h.ctx);
+    let short = crate::tr!(h.app, "ui.cable.short_section");
+    let d = h.app.cable_route.as_mut().unwrap();
+    assert!(!d.can_apply() && !d.busy && d.report.is_none());
+    assert_eq!(d.error.as_deref(), Some(short));
+    assert!(h.app.session.doc.cable_routes.is_empty());
+    // Back within reach, both chords are equal and the 66 mm split equally.
+    d.drag_anchor(2, Vec3::new(19.0, 4.0, -6.0));
+    d.release();
+    crate::cable_route::tick(&mut h.app, &h.ctx);
+    let d = h.app.cable_route.as_mut().unwrap();
+    assert!(d.can_apply(), "{:?}", d.error);
+    // Now tied: moving 2 mm right needs more than 33 mm to its left, even
+    // though both chords together would still fit within 66 mm.
+    d.drag_anchor(2, Vec3::new(21.0, 4.0, -6.0));
+    crate::cable_route::tick(&mut h.app, &h.ctx);
+    let d = h.app.cable_route.as_mut().unwrap();
+    assert!(!d.can_apply() && d.error.is_some());
+    d.cancel_drag();
+    apply_cable(&mut h);
+    let route = &h.app.session.doc.cable_routes[0];
+    assert!(route.accepted.is_some());
+    for (actual, expected) in route.lengths.as_ref().unwrap().iter().zip([44.0, 33.0, 33.0]) {
+        assert!((actual - expected).abs() < 1e-9);
+    }
+}
+
+#[test]
+fn cable_route_saved_stock_survives_removal_while_a_check_is_pending() {
+    let mut h = cable_harness();
+    let anchors = [0, 10, 20, 30].map(|x| json!({"occurrence":[],"point":[x,0,0]}));
+    let id = h.app.run("route.create", json!({"anchors":anchors,"lengths":[12,12,15]})).unwrap()["route"].as_u64().unwrap();
+    crate::cable_route::open(&mut h.app, Some(id));
+    crate::cable_route::tick(&mut h.app, &h.ctx);
+    let mut d = h.app.cable_route.take().unwrap();
+    assert!(d.can_apply(), "{:?}", d.error);
+    d.check_motion();
+    d.start_if_needed(&h.app, &h.ctx); // Leave the synchronous reply in its channel.
+    assert!(d.busy);
+    d.remove(1);
+    h.app.cable_route = Some(d);
+    crate::cable_route::tick(&mut h.app, &h.ctx); // Discard the old reply.
+    apply_cable(&mut h);
+    assert_eq!(h.app.session.doc.cable_routes[0].lengths.as_deref(), Some([24.0, 15.0].as_slice()));
+    h.app.run("edit.undo", json!({})).unwrap();
+    crate::cable_route::open(&mut h.app, Some(id));
+    let d = h.app.cable_route.as_mut().unwrap();
+    d.remove(0);
+    assert_eq!(d.cut_length, 27.0);
+    apply_cable(&mut h);
+    assert_eq!(h.app.session.doc.cable_routes[0].lengths.as_deref(), Some([12.0, 15.0].as_slice()));
+}
+
+#[test]
+fn cable_route_insert_shares_saved_stock_only_through_sliding_eyes() {
+    let mut h = cable_harness();
+    let anchors = [0, 10, 20, 50].map(|x| json!({"occurrence":[],"point":[x,0,0],"slides":x==20}));
+    // 20 + 20 reaches from the tie at x=10 through the eye to x=50, even
+    // though the nominal stock of the last span alone would be 10 mm short.
+    let id = h.app.run("route.create", json!({"anchors":anchors,"lengths":[13,20,20]})).unwrap()["route"].as_u64().unwrap();
+    crate::cable_route::open(&mut h.app, Some(id));
+    let d = h.app.cable_route.as_mut().unwrap();
+    d.pick = crate::cable_route::Pick::Point;
+    d.pick_point(Vec::new(), "root".into(), Vec3::new(30.0, 0.0, 0.0));
+    apply_cable(&mut h);
+    let route = &h.app.session.doc.cable_routes[0];
+    assert!(route.anchors[2].slides);
+    let lengths = route.lengths.as_ref().unwrap();
+    assert_eq!(lengths[0], 13.0);
+    assert_eq!(lengths[1] + lengths[2], 20.0);
+    assert_eq!(lengths[3], 20.0);
+}
+
+#[test]
+fn cable_route_inserts_clips_until_stopped_but_replaces_only_once() {
+    use crate::cable_route::{CableDraft, Pick};
+    use solidcraft_engine::schema::route_check::MAX_ANCHORS;
+
+    let mut d = CableDraft::default();
+    let pick = |d: &mut CableDraft, x| d.pick_point(Vec::new(), "root".into(), Vec3::new(x, 0.0, 0.0));
+    pick(&mut d, 0.0);
+    pick(&mut d, 100.0);
+    assert_eq!(d.pick, Pick::None);
+    d.pick = Pick::Point;
+    for x in 1..=5 {
+        pick(&mut d, f64::from(x));
+    }
+    assert_eq!(d.anchors.iter().map(|a| a.point.unwrap().x).collect::<Vec<_>>(), [0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 100.0]);
+    d.pick = Pick::Replace(3);
+    pick(&mut d, 3.5);
+    assert_eq!(d.pick, Pick::None);
+    assert_eq!(d.anchors[3].point.unwrap().x, 3.5);
+    d.pick = Pick::Point;
+    for x in 6..=MAX_ANCHORS {
+        pick(&mut d, x as f64);
+    }
+    assert_eq!(d.pick, Pick::None);
+    assert_eq!(d.anchors.len(), MAX_ANCHORS);
+    assert_eq!(d.anchors.last().unwrap().point.unwrap().x, 100.0);
+    assert_eq!(d.cut_length, 110.0);
+}
+
+#[test]
+fn cable_route_new_unpinned_picks_keep_sharing_the_whole_cut() {
+    let mut h = cable_harness();
+    crate::cable_route::open(&mut h.app, None);
+    let d = h.app.cable_route.as_mut().unwrap();
+    d.body = false;
+    for x in [0.0, 100.0, 40.0, 80.0] {
+        d.pick = crate::cable_route::Pick::Point;
+        d.pick_point(Vec::new(), "root".into(), Vec3::new(x, 0.0, 0.0));
+    }
+    crate::cable_route::tick(&mut h.app, &h.ctx);
+    let d = h.app.cable_route.as_mut().unwrap();
+    d.remove(1);
+    crate::cable_route::tick(&mut h.app, &h.ctx);
+    let d = h.app.cable_route.as_mut().unwrap();
+    // The last 20 mm chord becomes two 14.14 mm chords. The whole 110 mm
+    // cut reaches, but freezing the last preview's 22 mm here would not.
+    d.pick = crate::cable_route::Pick::Point;
+    d.pick_point(Vec::new(), "root".into(), Vec3::new(90.0, 10.0, 0.0));
+    apply_cable(&mut h);
+    let lengths = h.app.session.doc.cable_routes[0].lengths.as_ref().unwrap();
+    assert!((lengths.iter().sum::<f64>() - 110.0).abs() < 1e-9);
+    assert!(lengths[1] + lengths[2] > 28.0);
+}
+
+#[test]
+fn cable_route_rebinding_a_broken_corner_keeps_its_round_and_radius() {
+    let mut h = cable_harness();
+    *h.app = two_boxes();
+    let anchors = json!([{"occurrence":[],"point":[0,0,0]}, {"occurrence":"B:1","point":[40,0,0],"round":true,"radius":8},
+                         {"occurrence":[],"point":[40,40,0]}]);
+    let id = h.app.run("route.create", json!({"anchors":anchors})).unwrap()["route"].as_u64().unwrap();
+    h.app.run("component.delete", json!({"component":"B"})).unwrap();
+    crate::cable_route::open(&mut h.app, Some(id));
+    let d = h.app.cable_route.as_mut().unwrap();
+    assert!(d.anchors[1].point.is_none());
+    d.pick = crate::cable_route::Pick::Replace(1);
+    d.pick_point(Vec::new(), "root".into(), Vec3::new(40.0, 0.0, 0.0));
+    crate::cable_route::tick(&mut h.app, &h.ctx);
+    let d = h.app.cable_route.as_ref().unwrap();
+    // Two 32 mm legs and one quarter-circle of radius 8 mm.
+    assert!((d.length_mm.unwrap() - (64.0 + 4.0 * std::f64::consts::PI)).abs() < 1e-9);
+    apply_cable(&mut h);
+    let corner = &h.app.session.doc.cable_routes[0].anchors[1];
+    assert!(corner.round && corner.radius == Some(8.0));
+}
+
+#[test]
+fn cable_route_rebinding_a_broken_eye_requires_a_new_world_direction() {
+    let mut h = cable_harness();
+    *h.app = two_boxes();
+    let anchors = json!([{"occurrence":[],"point":[0,0,0]}, {"occurrence":"B:1","point":[40,0,0],"slides":true,"radius":8,"direction":[1,0,0]},
+                         {"occurrence":[],"point":[80,0,0]}]);
+    let id = h.app.run("route.create", json!({"anchors":anchors,"lengths":[40,40]})).unwrap()["route"].as_u64().unwrap();
+    h.app.run("component.delete", json!({"component":"B"})).unwrap();
+    crate::cable_route::open(&mut h.app, Some(id));
+    let d = h.app.cable_route.as_mut().unwrap();
+    d.pick = crate::cable_route::Pick::Replace(1);
+    d.pick_point(Vec::new(), "root".into(), Vec3::new(40.0, 0.0, 0.0));
+    crate::cable_route::tick(&mut h.app, &h.ctx);
+    let d = h.app.cable_route.as_mut().unwrap();
+    assert!(!d.can_apply() && d.error.as_ref().is_some_and(|e| e.contains("direction")), "{:?}", d.error);
+    d.anchors[1].direction = Some([1.0, 0.0, 0.0]);
+    apply_cable(&mut h);
+    let eye = &h.app.session.doc.cable_routes[0].anchors[1];
+    assert!(eye.slides && eye.direction == Some(Vec3::X));
+    assert_eq!(eye.radius, Some(8.0));
 }
 
 fn round_plates() -> SolveApp {
@@ -2734,6 +3037,38 @@ fn a_picked_snap_is_measured_once_not_every_frame() {
     assert!(picked_snap(&h.app, &wall).unwrap().at.dist(hole.at) < 1e-9, "the grounded Plate stays");
 }
 
+/// Make an as-built joint, undo it, and play another one (#43084): the new joint takes an id past
+/// the undone one, and that is the joint the preview moves.
+#[test]
+fn as_built_animation_moves_the_new_joint_after_an_undo() {
+    let mut app = two_boxes();
+    let play = |app: &mut SolveApp| {
+        app.session.selection = vec![Sel::Body { name: "Body1".into() }, Sel::Body { name: "Body2".into() }];
+        app.start("joint.as_built");
+        let mut d = app.dialog.take().unwrap();
+        let Kind::Assembly(Asm::Joint(f)) = &mut d.kind else { panic!("expected joint dialog") };
+        f.kind = 1;
+        f.animate = true;
+        f.phase = 0.25;
+        preview_commands(app, &d).unwrap()
+    };
+    let first = play(&mut app);
+    let (made, params) = &first[0];
+    app.run(made, params.clone()).unwrap();
+    let undone = app.session.doc.assembly.joints[0].id;
+    app.run("edit.undo", json!({})).unwrap();
+    assert!(app.session.doc.assembly.joints.is_empty());
+
+    let cmds = play(&mut app);
+    let mut preview = app.session.scratch();
+    for (command, params) in &cmds {
+        preview.execute(command, params).unwrap_or_else(|e| panic!("{command} {params}: {e}"));
+    }
+    let joint = &preview.doc.assembly.joints[0];
+    assert!(joint.id > undone, "an undone id is not given out again");
+    assert!((joint.values[0] - std::f64::consts::FRAC_PI_2).abs() < 1e-9, "a quarter turn: {:?}", joint.values);
+}
+
 #[test]
 fn as_built_animation_drives_the_new_shared_id_and_handles_exhaustion() {
     let mut app = two_boxes();
@@ -3109,6 +3444,53 @@ fn text_at(out: &egui::FullOutput, text: &str) -> Option<egui::Pos2> {
     })
 }
 
+/// #42511: Apply makes the joint and keeps the window open for the next pair, one undo step each.
+/// The type stays; what was set for the pair just joined does not go into the next joint. Editing
+/// a joint has no Apply.
+#[test]
+fn apply_makes_a_joint_and_the_window_waits_for_the_next_pair() {
+    let mut h = crate::scenario::Harness::new();
+    *h.app = two_boxes();
+    let steps = h.app.session.undo.len();
+    let pick = |h: &mut crate::scenario::Harness, at: [Vec3; 2]| {
+        let mut d = h.app.dialog.take().unwrap();
+        for p in at {
+            d.pick(&h.app.session, face_sel(&h.app.session, p).unwrap());
+        }
+        h.app.dialog = Some(d);
+    };
+    h.app.start("joint.create");
+    pick(&mut h, [Vec3::new(10.0, 10.0, 10.0), Vec3::new(40.0, 10.0, 0.0)]);
+    let Kind::Assembly(Asm::Joint(f)) = &mut h.app.dialog.as_mut().unwrap().kind else { panic!("the Joint window") };
+    let doc = h.app.session.doc.clone();
+    f.select_kind(1, &doc);
+    (f.name, f.flip, f.angle, f.capture_position) = ("Hinge".into(), true, "30 deg".into(), false);
+    f.limits[0].0 = true;
+    h.settle();
+    assert!(h.widget("Done").is_some() && h.widget("OK").is_none(), "a window with Apply ends the run with Done");
+    h.step(&json!({"click": {"handle": "dialog:apply"}})).unwrap();
+    h.settle();
+
+    let joints = &h.app.session.doc.assembly.joints;
+    assert_eq!(joints.iter().map(|j| (j.name.as_str(), j.kind)).collect::<Vec<_>>(), [("Hinge", JointKind::Revolute)]);
+    assert_eq!(h.app.session.undo.len(), steps + 1, "one undo step");
+    let d = h.app.dialog.as_ref().expect("Apply keeps the window open");
+    assert!(d.inputs.iter().all(|i| i.items.is_empty()) && d.active == 0, "the next joint starts with no picks");
+    assert!(!h.app.preview.active, "the preview of the joint just made is gone");
+    assert_eq!(h.app.preview.error, None, "nothing is wrong before the next pick");
+    let Kind::Assembly(Asm::Joint(f)) = &d.kind else { panic!("still the Joint window") };
+    assert_eq!((f.kind, f.capture_position), (1, false), "the type and the options stay");
+    assert_eq!((f.name.as_str(), f.flip, f.angle.as_str(), f.limits[0].0), ("", false, "0 deg", false), "the last pair's own values do not");
+
+    let first = h.app.session.doc.assembly.joints[0].id;
+    crate::dialogs::cancel(&mut h.app);
+    h.settle();
+    assert_eq!(h.app.session.doc.assembly.joints.len(), 1, "Cancel keeps the joint already made");
+    h.app.dialog = edit_joint(&h.app, first);
+    h.settle();
+    assert!(h.widget("OK").is_some() && h.widget("Done").is_none(), "Edit Joint has no Apply");
+}
+
 /// OK pressed while the animated preview is computing and released once it is not (the busy
 /// spinner coming and going between the two frames) still applies the joint.
 #[test]
@@ -3135,7 +3517,7 @@ fn ok_click_survives_a_busy_preview() {
     };
     frame(&mut app, false, vec![]);
     let out = frame(&mut app, false, vec![]);
-    let ok = text_at(&out, "OK").expect("an OK button");
+    let ok = text_at(&out, "Done").expect("a Done button");
     let button = |pressed| egui::Event::PointerButton { pos: ok, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
     frame(&mut app, true, vec![egui::Event::PointerMoved(ok)]);
     frame(&mut app, true, vec![button(true)]);
@@ -4136,6 +4518,51 @@ fn drive_slider_previews_intermediate_positions_before_release() {
     assert!(h.app.dialog.is_none());
     assert!(!h.app.preview.active);
     assert_eq!(h.app.session.doc, before, "cancel leaves the joint at its original angle");
+}
+
+#[test]
+fn tool_form_drive_scrub_cancel_restores_the_original_expression() {
+    use crate::{module_host::Describe, ui_intent::ModuleId};
+    let mut h = crate::scenario::Harness::new();
+    *h.app = two_boxes();
+    h.app.home.open = false;
+    let (a, b) = (occ(&h.app, "A"), occ(&h.app, "B"));
+    h.app
+        .run(
+            "joint.create",
+            json!({"type":"revolute","a":{"occurrence":a,"face":[10,10,10]},"b":{"occurrence":b,"face":[40,10,0]},
+                "limits":[["-45 deg","45 deg"]]}),
+        )
+        .unwrap();
+    h.app.start("joint.drive");
+    let Some(Dialog { kind: Kind::Assembly(Asm::Drive { values, .. }), .. }) = h.app.dialog.as_mut() else { panic!("drive dialog") };
+    values[0] = "1 rad".to_owned();
+    h.frames(3);
+    let view = h.app.describe_modules(&h.ctx, Describe { module: Some(ModuleId::new("tool").unwrap()), all: false }).unwrap();
+    let panel = &view["modules"][0];
+    let node = panel["root"]["kind"]["group"]["children"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|n| n["id"].as_str().is_some_and(|id| id.ends_with("_slider")))
+        .unwrap();
+    let set = |h: &mut crate::scenario::Harness, phase| {
+        let p = json!({"node":node["id"],"instance":panel["instance"],"act":{"set":{"number":12.34}},"phase":phase});
+        let (tx, rx) = std::sync::mpsc::channel();
+        h.app.post_module_intents(&h.ctx, &p, tx).unwrap();
+        h.frames(3);
+        assert_eq!(rx.try_recv().unwrap()["result"]["results"][0]["outcome"], "handled");
+    };
+    let value = |h: &crate::scenario::Harness| {
+        let Some(Dialog { kind: Kind::Assembly(Asm::Drive { values, .. }), .. }) = h.app.dialog.as_ref() else { panic!("drive dialog") };
+        values[0].clone()
+    };
+    // The source is about 57.3 degrees, outside the slider's admissible edits.
+    assert_eq!(value(&h), "1 rad");
+    set(&mut h, "live");
+    assert_eq!(value(&h), "12.3 deg");
+    set(&mut h, "cancel");
+    assert_eq!(value(&h), "1 rad");
 }
 
 /// Dragging the slider rewrites the value box, which keeps its focus (a drag is not a click) and
@@ -5543,6 +5970,80 @@ fn joint_picking_component_1() -> crate::scenario::Harness {
     h
 }
 
+/// #40808: a right-click on a part while the Joint window is open offers to hide or isolate it, and
+/// one beside the parts to show everything again. The window and its picks stay as they are.
+#[test]
+fn a_right_click_hides_a_part_while_the_joint_window_is_open() {
+    use crate::context_menu::{Target, items, run_item};
+    let mut h = joint_picking_component_1();
+    h.step(&json!({ "click": { "world": [40, 10, 10] } })).unwrap();
+    let picks = |h: &crate::scenario::Harness| h.app.dialog.as_ref().unwrap().inputs.iter().map(|i| i.items.clone()).collect::<Vec<_>>();
+    let picked = picks(&h);
+    assert_eq!(picked.iter().map(Vec::len).sum::<usize>(), 1, "{picked:?}");
+    let right_click = |h: &mut crate::scenario::Harness, at: [f64; 3]| {
+        h.step(&json!({ "click": { "world": at }, "button": "right" })).unwrap();
+        assert!(h.app.viewport.context_menu.is_some(), "a menu at {at:?}");
+        let Target::JointPart { body } = h.app.menu.target.clone() else { panic!("{:?}", h.app.menu.target) };
+        (body, items(&h.app, &h.app.menu.target))
+    };
+    let run = |h: &mut crate::scenario::Harness, menu: &[crate::ui_kit::Item], label: &str| {
+        let item = menu.iter().find(|i| i.label == label && i.enabled).unwrap_or_else(|| panic!("no {label} in {menu:?}")).clone();
+        crate::context_menu::close(&mut h.app);
+        run_item(&mut h.app, &item, egui::pos2(0.0, 0.0));
+        h.settle();
+    };
+    let hidden = |h: &crate::scenario::Harness| h.app.session.visibility.hidden_bodies.len();
+
+    let (body, menu) = right_click(&mut h, [10.0, 10.0, 10.0]);
+    assert_eq!(menu.iter().map(|i| i.label.as_str()).collect::<Vec<_>>(), ["Show/Hide", "Isolate"]);
+    run(&mut h, &menu, "Show/Hide");
+    assert!(h.app.session.visibility.hidden_bodies.contains(body.as_ref().expect("the part under the pointer")));
+    assert_eq!(picks(&h), picked, "the window keeps its picks");
+
+    // Where the hidden part was there is nothing now.
+    let (none, menu) = right_click(&mut h, [10.0, 10.0, 10.0]);
+    assert_eq!(none, None);
+    run(&mut h, &menu, "Show All");
+    assert_eq!(hidden(&h), 0);
+
+    // Show All is offered too when only a joint origin or a weld symbol is hidden.
+    let show_all = |h: &crate::scenario::Harness| {
+        let menu = items(&h.app, &Target::JointPart { body: None });
+        menu.iter().find(|i| i.label == "Show All").unwrap().enabled
+    };
+    assert!(!show_all(&h));
+    h.app.session.visibility.hidden_joint_origins.push("Pin".into());
+    assert!(show_all(&h));
+    h.app.session.visibility.hidden_joint_origins.clear();
+    h.app.session.visibility.hidden_weld_symbols.push(1);
+    assert!(show_all(&h));
+    h.app.session.visibility.hidden_weld_symbols.clear();
+
+    // On the cut a section makes through the part, the menu is about that part too.
+    h.app.run("inspect.section", json!({ "plane": "XY", "at": 5 })).unwrap();
+    h.settle();
+    let (cut, menu) = right_click(&mut h, [10.0, 10.0, 5.0]);
+    assert_eq!(cut, body);
+    assert_eq!(menu.iter().map(|i| i.label.as_str()).collect::<Vec<_>>(), ["Show/Hide", "Isolate"]);
+    crate::context_menu::close(&mut h.app);
+    h.app.run("inspect.section", json!({ "clear": true })).unwrap();
+    h.settle();
+
+    let (_, menu) = right_click(&mut h, [40.0, 10.0, 10.0]);
+    run(&mut h, &menu, "Isolate");
+    let (_, menu) = right_click(&mut h, [40.0, 10.0, 10.0]);
+    run(&mut h, &menu, "Exit Isolation");
+    let (body, _) = right_click(&mut h, [10.0, 10.0, 10.0]);
+    assert!(body.is_some(), "the other part is back");
+    crate::context_menu::close(&mut h.app);
+    assert_eq!(picks(&h), picked);
+
+    // With Right-click confirms on, the right-click goes to the window as before.
+    h.app.preferences.right_click_confirms = true;
+    h.step(&json!({ "click": { "world": [10, 10, 10] }, "button": "right" })).unwrap();
+    assert!(h.app.viewport.context_menu.is_none());
+}
+
 /// Hovering an edge in a joint input wakes the points of the face beside it (#11227, #11476): the
 /// edge's middle, clicked from past the edge's own reach, lies on that face, with the face's
 /// normal as z rather than the edge's direction, kept by the edge's and the face's names.
@@ -6212,6 +6713,22 @@ fn a_joint_origin_a_few_points_inside_a_face_is_the_face() {
     assert!(matches!(near.as_slice(), [Sel::Edge { .. } | Sel::Vertex { .. }]), "right on the edge: {near:?}");
     let inside = pick_at(4.5);
     assert!(matches!(inside.as_slice(), [Sel::Face { body, .. }] if body == "Body1"), "inside the face: {inside:?}");
+}
+
+/// #39869: where no face can be meant, a joint origin takes an edge from past `JOINT_EDGE_REACH`, as
+/// other inputs do: inside a face with Faces unchecked, and on the empty side of an outline edge.
+#[test]
+fn a_joint_origin_takes_an_edge_from_the_normal_reach_where_no_face_can_be_meant() {
+    for (what, edge, dy, off) in [("Faces unchecked", [15, 0, 10], 4.5, vec!["faces".to_string()]), ("empty space", [5, 20, 10], -4.5, vec![])] {
+        let mut h = joint_picking_component_1();
+        h.app.ui.pick_off = off;
+        let at = h.call("ui.at", json!({ "world": edge }))["result"].clone();
+        let p = json!([at[0].as_f64().unwrap(), at[1].as_f64().unwrap() + dy]);
+        h.step(&json!({ "move": p })).unwrap();
+        h.step(&json!({ "click": p })).unwrap();
+        let picked = &h.app.dialog.as_ref().unwrap().inputs[0].items;
+        assert!(matches!(picked.as_slice(), [Sel::Edge { .. } | Sel::Vertex { .. }]), "{what}: {picked:?}");
+    }
 }
 
 #[test]
@@ -7134,6 +7651,8 @@ fn interference_window_copies_its_results() {
 /// Ruled and Morph also keep a direction, which is stored in the component's frame. So did the stored points the form shows no pick for: a Blend's seam and
 /// align points, a Patch's point off the faces and an Extend's up-to point off its target.
 /// Surface Loft and Boundary Surface on edges were refused, or went to another edge (#40102).
+/// Surface Extrude to a point, Rib, Web and the planes along a path, tangent and in the middle did
+/// it too (#40140).
 #[test]
 fn edit_surface_picks_in_a_moved_component_keep_their_saved_points() {
     fn sketch(h: &mut crate::scenario::Harness, name: &str, plane: Value, p0: [i32; 2], p1: [i32; 2]) {
@@ -7167,7 +7686,72 @@ fn edit_surface_picks_in_a_moved_component_keep_their_saved_points() {
         p[key] = points;
         h.app.run("surface.blend", p).unwrap()["feature"].as_u64().unwrap()
     }
+    fn rib(h: &mut crate::scenario::Harness, command: &'static str) -> u64 {
+        h.app.run("sketch.create", json!({"plane": {"origin": [0, 20, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "R"})).unwrap();
+        h.app.run("sketch.line", json!({"points": [[0, 30], [60, 30]], "ids": ["a"]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.app.run(command, json!({"sketch": "R", "curves": ["a"], "thickness": 3, "draft": "2 deg", "pull": [0, 0, 1]})).unwrap()["feature"]
+            .as_u64()
+            .unwrap()
+    }
     let cases: Vec<(&str, Make)> = vec![
+        (
+            "surface.extrude to a point in the air",
+            Box::new(|h| {
+                sketch(h, "S", json!("XY"), [0, 0], [40, 40]);
+                h.app.run("surface.extrude", json!({"sketch": "S", "profiles": [0], "to": [20, 15, 30]})).unwrap()["feature"].as_u64().unwrap()
+            }),
+        ),
+        (
+            "surface.extrude to a face",
+            Box::new(move |h| {
+                block(h);
+                sketch(h, "S", json!("XY"), [5, 5], [15, 15]);
+                h.app.run("surface.extrude", json!({"sketch": "S", "profiles": [0], "to": [30, 20, 20]})).unwrap()["feature"].as_u64().unwrap()
+            }),
+        ),
+        (
+            "solid.rib",
+            Box::new(move |h| {
+                block(h);
+                rib(h, "solid.rib")
+            }),
+        ),
+        (
+            "solid.web",
+            Box::new(move |h| {
+                block(h);
+                rib(h, "solid.web")
+            }),
+        ),
+        (
+            "construct.plane.tangent",
+            Box::new(move |h| {
+                h.app.run("solid.cylinder", json!({"base": [10, 10, 0], "diameter": 20, "height": 20, "body_name": "Cyl"})).unwrap();
+                run("construct.plane.tangent", json!({"face": {"face": [20, 10, 10]}, "at": [20, 10, 10]}))(h)
+            }),
+        ),
+        (
+            "construct.plane.midplane",
+            Box::new(move |h| {
+                block(h);
+                run("construct.plane.midplane", json!({"a": {"face": [0, 20, 10]}, "b": {"face": [60, 20, 10]}}))(h)
+            }),
+        ),
+        (
+            "construct.plane.along_path",
+            Box::new(move |h| {
+                block(h);
+                run("construct.plane.along_path", json!({"path": {"edge": [30, 40, 20]}, "t": 0.25}))(h)
+            }),
+        ),
+        (
+            "construct.point.along_path",
+            Box::new(move |h| {
+                block(h);
+                run("construct.point.along_path", json!({"path": {"edge": [30, 40, 20]}, "t": 0.25}))(h)
+            }),
+        ),
         ("surface.blend seam", Box::new(|h| blend(h, "seam", json!([[40, 10, 0], [50, 10, 0]])))),
         ("surface.blend align", Box::new(|h| blend(h, "align", json!([[45, 20, 0], [45, 20, 0]])))),
         (
@@ -7434,8 +8018,36 @@ fn edit_surface_picks_in_a_moved_component_keep_their_saved_points() {
     assert!(failed.is_empty(), "after an unchanged OK:\n{}", failed.join("\n"));
 }
 
+/// Edit Feature of a Surface Extrude to a point in a moved part doesn't take the face of another
+/// part that lies where the point would be without the move.
+#[test]
+fn edit_surface_extrude_in_a_moved_part_leaves_another_parts_face_alone() {
+    let mut h = crate::scenario::Harness::new();
+    // Its top holds [20, 15, 30], the point as the moved part saves it.
+    h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 5, "corner": [0, 0, 25], "body_name": "Other"})).unwrap();
+    h.app.run("component.create", json!({"name": "Part", "grounded": false})).unwrap();
+    h.app.run("occurrence.move", json!({"occurrence": "Part:1", "translate": [100, 15, 5]})).unwrap();
+    h.app.run("component.activate", json!({"component": "Part"})).unwrap();
+    h.app.run("sketch.create", json!({"plane": "XY", "name": "S"})).unwrap();
+    h.app.run("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 40]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    let made = h.app.run("surface.extrude", json!({"sketch": "S", "profiles": [0], "to": [120, 30, 35]})).unwrap();
+    let id = made["feature"].as_u64().unwrap();
+    let to = |app: &SolveApp| match &app.session.doc.feature(id).unwrap().kind {
+        solidcraft_engine::doc::FeatureKind::SurfaceExtrude { extent, .. } => extent.to.unwrap().0,
+        other => panic!("{other:?}"),
+    };
+    let saved = Vec3::new(20.0, 15.0, 30.0);
+    assert!((to(&h.app) - saved).len() < 1e-9, "{:?}", to(&h.app));
+    h.app.edit_feature(id);
+    let d = h.app.dialog.take().unwrap();
+    crate::dialogs::run_dialog(&mut h.app, &d).unwrap();
+    assert!((to(&h.app) - saved).len() < 1e-6, "after an unchanged OK: {:?}", to(&h.app));
+}
+
 /// Edit Feature of a surface change made with the root active on a sheet of a moved part: OK on an
-/// unchanged form keeps the saved points, which the command takes where the sheet is shown.
+/// unchanged form keeps the saved points, which the command takes where the sheet is shown; the
+/// places of a Thicken's varying thickness among them.
 #[test]
 fn edit_surface_change_made_from_the_root_on_a_moved_part_keeps_its_points() {
     let cases = [
@@ -7453,6 +8065,8 @@ fn edit_surface_change_made_from_the_root_on_a_moved_part_keeps_its_points() {
             "surface.chamfer",
             json!({"a": {"body": "Post", "point": [113, 5, 5]}, "b": {"body": "Sheet", "point": [118, 5, 0]}, "distance": 1, "trim": "first"}),
         ),
+        // Its window shows the size at the first place alone.
+        ("surface.thicken", json!({"bodies": ["Next"], "thickness": {"sizes": [{"at": [130, 0, 0], "size": 1}, {"at": [150, 0, 0], "size": 3}]}})),
     ];
     for (command, params) in cases {
         let mut h = crate::scenario::Harness::new();

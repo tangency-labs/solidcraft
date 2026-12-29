@@ -218,6 +218,12 @@ impl solidcraft_kernel_api::HeldKernel for LoopbackKernel {
         Some(Ok(solidcraft_kernel_api::Imported { body: Arc::new(Loopback { body }), faces, edges }))
     }
 
+    /// Its ids are its record's indices, as [`Self::import`]'s.
+    fn from_neutral(&self, given: &solidcraft_kernel_api::NeutralBody) -> Option<Result<solidcraft_kernel_api::HandedOver, BackendError>> {
+        let read = crate::neutral::from_neutral(given).map_err(BackendError::from);
+        Some(read.map(|crossed| crossed.map(|body| Arc::new(Loopback { body }) as Arc<dyn HeldBody>)))
+    }
+
     fn primitive(&self, p: &solidcraft_kernel_api::Primitive) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
         use solidcraft_kernel_api::Modelling as _;
         Self::held(crate::backend::Solidcore.primitive(p))
@@ -331,6 +337,16 @@ impl solidcraft_kernel_api::HeldKernel for LoopbackKernel {
         law: &solidcraft_kernel_api::op_values::RadiusSpline,
     ) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
         Self::held(crate::fillet_variable_spline_chain(Self::own(body)?, edges, start, law))
+    }
+
+    fn fillet_variable_chains(
+        &self,
+        body: &dyn HeldBody,
+        chains: &[Vec<solidcore_record::Vec3>],
+        start: solidcore_record::Vec3,
+        law: &solidcraft_kernel_api::op_values::RadiusSpline,
+    ) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
+        Self::held(crate::fillet_variable_spline_chains(Self::own(body)?, chains, start, law))
     }
 
     fn fillet_tapered(
@@ -1057,6 +1073,10 @@ impl HeldBody for Loopback {
         self
     }
 
+    fn to_neutral(&self) -> Option<Result<solidcraft_kernel_api::NeutralBody, BackendError>> {
+        Some(crate::neutral::to_neutral(&self.body).map_err(BackendError::from))
+    }
+
     fn tolerance(&self) -> Option<f64> {
         Some(self.body.tolerance())
     }
@@ -1704,7 +1724,7 @@ mod tests {
         // A variable round's face is a spline: charged its knots and control points, held or not.
         let round = crate::fillet_variable(&boxed(), Vec3::new(5.0, 0.0, 30.0), Vec3::new(0.0, 0.0, 30.0), 3.0, 2.9).unwrap();
         assert!(round.record().faces.iter().any(|f| matches!(
-            f.nurbs.as_ref().unwrap_or(&f.surface),
+            f.nurbs.as_deref().unwrap_or(&f.surface),
             solidcore_record::brep::Surface::Spline { .. } | solidcore_record::brep::Surface::RationalSpline { .. }
         )));
         for (what, solid) in [("drilled box", drilled), ("variable round", round)] {

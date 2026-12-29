@@ -4,6 +4,8 @@
 
 use cad_values::Vec3;
 use serde::{Deserialize, Serialize};
+pub use solidcraft_feature_route::shape::lengths_for_cut;
+use solidcraft_feature_route::shape::{MAX_SEGMENTS, Rigid3, Shape, SpanShape, moved_shape};
 
 use crate::Document;
 
@@ -132,6 +134,31 @@ pub struct CableRoute {
     pub support: Option<RouteSupport>,
 }
 
+impl CableRoute {
+    /// Compare and fingerprint the same inputs without copying installed centrelines. Keep
+    /// the field order and omissions of a route with no bend target for existing model caches.
+    pub(crate) fn body_inputs(&self) -> impl PartialEq + Serialize + '_ {
+        #[derive(PartialEq, Serialize)]
+        struct Inputs<'a> {
+            id: &'a u64,
+            name: &'a str,
+            anchors: &'a [RouteAnchor],
+            #[serde(skip_serializing_if = "Option::is_none")]
+            od: &'a Option<f64>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            lengths: &'a Option<Vec<f64>>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            section: &'a Option<RouteSection>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            accepted: &'a Option<AcceptedInstallation>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            support: &'a Option<RouteSupport>,
+        }
+        let Self { id, name, anchors, od, min_bend_radius: _, lengths, section, accepted, support } = self;
+        Inputs { id, name, anchors, od, lengths, section, accepted, support }
+    }
+}
+
 /// A saved route's rounded-edge support: the guide its cable was installed against. The
 /// parameters are kept as the part they sit on sees them — the exact instance path, the
 /// component it expects at the leaf, the point and directions in that component's own
@@ -166,6 +193,7 @@ pub enum RouteSection {
 
 /// The installation a route's user accepted, as it stood where it was accepted.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "InstallationRecord")]
 pub struct AcceptedInstallation {
     /// Each span's centreline, in world mm at the accepted pose: its length and its points,
     /// one a segment end.
@@ -177,6 +205,32 @@ pub struct AcceptedInstallation {
     /// and arrived.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub directions: Vec<Option<Vec3>>,
+    /// The first anchor's part's world x and y axes at acceptance. Its origin is the first
+    /// saved anchor. Older installations have no axes and keep their world-space seed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_axes: Option<[Vec3; 2]>,
+}
+
+#[derive(Deserialize)]
+struct InstallationRecord {
+    spans: Vec<AcceptedSpan>,
+    anchors: Vec<Vec3>,
+    #[serde(default)]
+    directions: Vec<Option<Vec3>>,
+    first_axes: Option<[Vec3; 2]>,
+}
+
+impl TryFrom<InstallationRecord> for AcceptedInstallation {
+    type Error = &'static str;
+
+    fn try_from(record: InstallationRecord) -> Result<Self, Self::Error> {
+        let InstallationRecord { spans, anchors, directions, first_axes } = record;
+        let saved = Self { spans, anchors, directions, first_axes };
+        if first_axes.is_some() && saved.first_frame().is_none() {
+            return Err("the cable installation needs a first anchor and two perpendicular unit axes");
+        }
+        Ok(saved)
+    }
 }
 
 /// One span of an accepted installation's centreline.
@@ -189,16 +243,37 @@ pub struct AcceptedSpan {
 }
 
 impl AcceptedInstallation {
-    /// The saved installation as the shape solver's seed: its centrelines stood up as a shape.
+    /// Bound the work before copying any stations. A solve can add one rounding segment
+    /// and one extra endpoint per span to the route's segment budget.
+    pub(crate) fn fits_seed_budget(&self) -> bool {
+        let count = self.spans.len();
+        count <= MAX_SEGMENTS && self.spans.iter().fold(0usize, |n, s| n.saturating_add(s.points.len())) <= MAX_SEGMENTS + 2 * count
+    }
+
+    pub(crate) fn first_frame(&self) -> Option<Rigid3> {
+        let [x, y] = self.first_axes?;
+        Rigid3::frame(*self.anchors.first()?, x, y)
+    }
+
+    /// The original world shape, including for measuring displacement from the installation.
     /// `None` for a broken centreline: the caller solves cold and says so. Consecutive
     /// points may coincide only on a zero-length span, where they must all coincide.
-    pub fn seed(&self) -> Option<solidcraft_feature_route::shape::Shape> {
-        let spans = self
-            .spans
-            .iter()
-            .map(|span| solidcraft_feature_route::shape::SpanShape::from_points(span.length_mm, span.points.clone()))
-            .collect::<Option<Vec<_>>>()?;
-        Some(solidcraft_feature_route::shape::Shape { spans, energy: 0.0, iterations: 0, taut: false })
+    pub fn seed(&self) -> Option<Shape> {
+        if !self.fits_seed_budget() {
+            return None;
+        }
+        let spans = self.spans.iter().map(|span| SpanShape::from_points(span.length_mm, span.points.clone())).collect::<Option<Vec<_>>>()?;
+        Some(Shape { spans, energy: 0.0, iterations: 0, taut: false })
+    }
+
+    /// Carry the seed and its tangents with the first anchor's part before solving for
+    /// relative movement. Keep the original points when either frame is unknown or unchanged.
+    pub fn seed_at(&self, frame: Option<Rigid3>) -> Option<Shape> {
+        let seed = self.seed()?;
+        match (self.first_frame(), frame) {
+            (Some(then), Some(now)) if then != now => Some(moved_shape(&seed, &then.inverse().then(&now))),
+            _ => Some(seed),
+        }
     }
 }
 
@@ -252,15 +327,10 @@ impl Document {
     /// that differs in `other` (changed, added or gone). A change to the bend check alone
     /// cannot move a part or change a cable body.
     pub fn cable_body_reads_changed_route(&self, other: &Document) -> bool {
-        // Compare borrowed inputs: copying every installed centreline on every
-        // unrelated command would make this check as costly as saving the routes.
-        fn inputs(r: &CableRoute) -> impl PartialEq + '_ {
-            let CableRoute { id, name, anchors, od, min_bend_radius: _, lengths, section, accepted, support } = r;
-            (id, name, anchors, od, lengths, section, accepted, support)
-        }
         self.features.iter().chain(&other.features).any(|f| match f.kind {
             crate::FeatureKind::CableBody { route: id, .. } => {
-                self.cable_routes.iter().find(|r| r.id == id).map(inputs) != other.cable_routes.iter().find(|r| r.id == id).map(inputs)
+                self.cable_routes.iter().find(|r| r.id == id).map(CableRoute::body_inputs)
+                    != other.cable_routes.iter().find(|r| r.id == id).map(CableRoute::body_inputs)
             }
             _ => false,
         })

@@ -111,7 +111,9 @@ use super::view::{MAX_BODY_BYTES, ResolvedView, ViewKind};
 use super::{Drawing, Units, add_by_id, in_id_order, require};
 use crate::config::MAX_REFERENCE_NAME_BYTES;
 use crate::construct::{MAX_VERTEX_EDGES, point_tolerance, shared_ends};
-use crate::display_units::{NumberFormat, decimal_text, format_value, unit_scale};
+use crate::display_units::{
+    AlternateLengthText, AlternatePlacement, AlternateUnit, NumberFormat, Shown, alternate_length, decimal_text, format_value, unit_scale,
+};
 use crate::expr;
 use crate::format::MAX_REAL;
 use crate::tolerance::{
@@ -173,6 +175,50 @@ fn fraction_shown_mm(mm: f64, units: &str, format: LengthFormat) -> Option<f64> 
     let (scale, _) = unit_scale(units);
     let inch = unit_scale("in").0;
     (scale == inch).then(|| rounded_to_fraction(mm * scale, denominator)).flatten().map(|inches| inches / inch)
+}
+
+/// What a length of `mm` reads on paper ([`length_in_format`]), read back in model millimetres: the
+/// fraction or the rounded decimal it is written as; `mm` itself for one no number can show.
+fn length_shown_mm(mm: f64, units: &str, decimals: u8, format: LengthFormat, number: &NumberFormat) -> f64 {
+    fraction_shown_mm(mm, units, format).unwrap_or_else(|| {
+        let (scale, unit) = unit_scale(units);
+        format_value(mm, expr::Kind::Length, unit, decimals, number).map_or(mm, |shown| shown.value / scale)
+    })
+}
+
+/// The lower and the upper limit the text of `d`, measuring `value`, allows as it is printed, in model
+/// millimetres: 25.44 mm printed 25.4 ±0.1 allows 25.3 to 25.5, and each deviation or limit counts as rounded
+/// too. None without a tolerance, or with a fit code, whose limits are ISO 286's.
+fn limits_shown_mm(d: &Dimension, value: f64, units: &str, format: LengthFormat, number: &NumberFormat) -> Option<(f64, f64)> {
+    // The tolerance's own numbers are always decimals, in the default style.
+    let shown = |mm: f64, places: u8| length_shown_mm(mm, units, places, LengthFormat::Decimal, &NumberFormat::default());
+    let scale = unit_scale(units).0;
+    let places = |numbers| tolerance_places(d.decimals, numbers, scale);
+    // Every number shown has few decimals, so a sum of two has too: what the arithmetic adds past them goes,
+    // or a limit near zero would keep the rounding of the larger numbers it is worked out from.
+    let sum = |mm: f64| {
+        const PARTS: f64 = 1e9;
+        (mm * scale * PARTS).round() / PARTS / scale
+    };
+    match d.tolerance.as_ref()? {
+        DimensionTolerance::PlusMinus { plus, minus } => {
+            let (nominal, places) = (length_shown_mm(value, units, d.decimals, format, number), places([*plus, *minus]));
+            // One printed after a ± is the upper one.
+            let minus = if is_symmetric(*plus, *minus) { plus } else { minus };
+            Some((sum(nominal - shown(*minus, places)), sum(nominal + shown(*plus, places))))
+        }
+        DimensionTolerance::Limits { upper, lower } => {
+            let places = places([*upper, *lower]);
+            Some((shown(*lower, places), shown(*upper, places)))
+        }
+        DimensionTolerance::Fit { .. } => None,
+    }
+}
+
+/// How many decimals a tolerance's two `numbers` print with, beside a number with `decimals`: as many as they
+/// need, `scale` turning them into the unit shown.
+fn tolerance_places(decimals: u8, numbers: [f64; 2], scale: f64) -> u8 {
+    numbers.into_iter().fold(decimals, |places, number| places.max(needed_decimals(number * scale))).min(MAX_DECIMALS)
 }
 
 /// Whether showing `shown` for `value` leaves `value` outside the shown nominal's tolerance
@@ -359,6 +405,10 @@ pub struct Dimension {
     /// always a decimal.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub length_format: Option<LengthFormat>,
+    /// Its own second unit (#22084): none, or a unit of its own; otherwise the drawing's
+    /// ([`super::Drawing::alternate_unit`]). An angle never shows one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alternate_unit: Option<SecondUnit>,
     /// Tolerance or ISO 286 fit code on this dimension.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tolerance: Option<DimensionTolerance>,
@@ -385,6 +435,84 @@ pub struct Dimension {
     /// dimension saved before then, so an older drawing draws as it did.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub extension_from_point: bool,
+}
+
+impl Dimension {
+    /// The second unit its lengths show (#22084): its own choice, else the drawing's.
+    pub fn second_unit<'a>(&'a self, drawing: &'a Drawing) -> Option<&'a AlternateUnit> {
+        match &self.alternate_unit {
+            None => drawing.alternate_unit.as_ref(),
+            Some(SecondUnit::None) => None,
+            Some(SecondUnit::Unit(unit)) => Some(unit),
+        }
+    }
+}
+
+/// A dimension's own choice of second unit, over the drawing's (#22084).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SecondUnit {
+    /// No second value, whatever the drawing shows.
+    None,
+    /// This unit, its decimals and its place.
+    Unit(AlternateUnit),
+}
+
+/// A length's second value in `alternate`'s unit (#22084), converted from the unrounded `mm` with
+/// the drawing's number rules: none in the first unit itself, or for a value no unit can write. A
+/// length before its origin that reads as zero is at it, as the first value is.
+fn second_value(mm: f64, units: &str, alternate: &AlternateUnit, number: &NumberFormat) -> Option<AlternateLengthText> {
+    let scale = |unit: &str| expr::unit_info(unit).map(|(_, scale)| scale);
+    if scale(units).is_some_and(|first| Some(first) == scale(&alternate.unit)) {
+        return None;
+    }
+    let at = |mm: f64| alternate_length(mm, units, alternate, number).ok();
+    let shown = at(mm)?;
+    if mm < 0.0 && at(-mm).zip(at(0.0)).is_some_and(|(away, zero)| away.number.text == zero.number.text) {
+        return at(0.0);
+    }
+    Some(shown)
+}
+
+/// The second unit's limits for a tolerance from `lower` to `upper` (model millimetres, #22084),
+/// each rounded inward at its decimals so its range never reaches past the first unit's: the upper
+/// limit down and the lower up. Written `upper/lower`, as limits are, with the unit's mark. None
+/// where [`second_value`] shows none, or when the decimals are too few to show any of the range.
+fn second_limits(lower: f64, upper: f64, units: &str, alternate: &AlternateUnit, number: &NumberFormat) -> Option<AlternateLengthText> {
+    let mark = second_value(upper, units, alternate, number)?.unit;
+    let scale = expr::unit_info(&alternate.unit).map(|(_, scale)| scale)?;
+    let step = 10_f64.det_powi(i32::from(alternate.decimals));
+    // A limit already on a step stays there, however its millimetres round: only by what the arithmetic
+    // can lose, a thousandth of a step at most, never by a share of a long length.
+    let inward = |mm: f64, up: bool| {
+        let steps = mm / scale * step;
+        let slack = (8.0 * f64::EPSILON * steps.abs()).clamp(1e-9, 1e-3);
+        (if up { (steps - slack).ceil() } else { (steps + slack).floor() }) / step * scale
+    };
+    let (high, low) = (inward(upper, false), inward(lower, true));
+    if high < low {
+        return None;
+    }
+    let (high, low) = (second_value(high, units, alternate, number)?, second_value(low, units, alternate, number)?);
+    let number = Shown { text: format!("{}/{}", high.number.text, low.number.text), value: high.number.value };
+    Some(AlternateLengthText { number, unit: mark, place: alternate.place })
+}
+
+/// `text`, a dimension's text showing `number`, with that number's `second` value: in brackets
+/// after the number (a `{value}` in the dimension's own `template` carries both), or on a line
+/// under the whole text.
+fn with_second_value(text: Option<String>, number: &str, template: Option<&str>, second: &AlternateLengthText) -> Option<String> {
+    match second.place {
+        AlternatePlacement::Brackets => {
+            let mut both = number.to_owned();
+            second.push_to(&mut both);
+            Some(template.map_or_else(|| both.clone(), |template| text_shown(template, Some(&both))))
+        }
+        AlternatePlacement::Below => text.map(|mut text| {
+            second.push_to(&mut text);
+            text
+        }),
+    }
 }
 
 /// One of the model's own dimensions, by what defines it: ids, so it is still the same one after
@@ -921,6 +1049,9 @@ impl Drawing {
         require(d.length_format.is_none_or(|format| format.validate().is_ok()), || {
             "its length format rounds to 1/2, 1/4, 1/8, 1/16, 1/32 or 1/64".into()
         })?;
+        require(!matches!(&d.alternate_unit, Some(SecondUnit::Unit(unit)) if unit.validate().is_err()), || {
+            "its second unit is a length unit with at most 8 decimals".into()
+        })?;
         require(d.last_good.is_none_or(is_last_good), || format!("its last good value is from 0 to {MAX_REAL}"))?;
         let name_fits = |model: &ModelDimension| {
             let name = model.name();
@@ -1195,6 +1326,9 @@ pub struct Resolved {
     pub label: Option<LabelKind>,
     /// Structured tolerance layout when the dimension displays a tolerance or fit code.
     pub tolerance: Option<ResolvedTolerance>,
+    /// The second unit's line under a stacked `tolerance` (#22084), which is laid out from its
+    /// parts; `text` has it after a line break. None otherwise.
+    pub second_line: Option<String>,
     /// Warnings about how the dimension reads (such as rounding moving the nominal outside tolerance).
     pub warnings: Vec<String>,
     /// A chain's members, from its first point to its last, or a set's, one for each target in its
@@ -1240,6 +1374,16 @@ pub enum EdgePick {
     Index { body: String, index: usize },
 }
 
+impl EdgePick {
+    /// The point picked, in the design's frame.
+    fn point(&self) -> Option<Vec3> {
+        match self {
+            EdgePick::Point(p) => Some(*p),
+            EdgePick::Index { .. } => None,
+        }
+    }
+}
+
 /// How a command names a line for a virtual sharp intersection: a straight edge (or round edge
 /// seen edge-on) or the axis of a cylinder or cone face, each with its own occurrence path.
 #[derive(Clone, Debug, PartialEq)]
@@ -1283,7 +1427,7 @@ impl Document {
     pub fn edge_reference(&self, model: &Model, pick: &EdgePick, path: &[u64]) -> Result<ModelEdge> {
         let mut picker = Picker::new(self, model, path);
         let (body, edge) = picker.edge(pick)?;
-        let (body, origin_feature, mut names) = picker.names(body, &[edge])?;
+        let (body, origin_feature, mut names) = picker.names(body, &[(edge, pick.point())])?;
         Ok(ModelEdge { body, origin_feature, name: names.remove(0), path: path.to_vec() })
     }
 
@@ -1313,7 +1457,7 @@ impl Document {
         let mut picker = Picker::new(self, model, path);
         let (body, face) = picker.face(pick)?;
         let b = picker.state.bodies.get(body).ok_or_else(|| DocError::Invalid("the body picked no longer exists".into()))?;
-        let name = face_names(b).get(face).filter(|n| !n.is_empty()).cloned();
+        let name = picker.face_name(b, face, pick);
         let name = name.ok_or_else(|| DocError::Invalid(format!("{} of `{}` has no name", crate::face_numbers::face(face), b.name)))?;
         Ok(ModelFace { body: b.name.clone(), origin_feature: b.feature, name, path: path.to_vec() })
     }
@@ -1494,7 +1638,7 @@ impl Document {
     /// draws it: the test `radial` reads it by ([`Lookup::whole_arc`]), one for the engine and the
     /// drawing UI alike.
     fn round_in_view(&self, model: &Model, picker: &Picker<'_>, body: usize, edge: usize, path: &[u64], basis: &Plane) -> bool {
-        let Ok((name, feature, names)) = picker.names(body, &[edge]) else { return false };
+        let Ok((name, feature, names)) = picker.names(body, &[(edge, None)]) else { return false };
         names.into_iter().next().is_some_and(|name_of_edge| {
             let edge = ModelEdge { body: name, origin_feature: feature, name: name_of_edge, path: path.to_vec() };
             Lookup::new(self, model).whole_arc(&edge, basis).is_ok()
@@ -1515,7 +1659,7 @@ impl Document {
     fn extreme_of(&self, model: &Model, pick: &EdgePick, path: &[u64], along: Vec3, side: Extreme) -> Result<BodyPoint> {
         let mut picker = Picker::new(self, model, path);
         let (body, edge) = picker.edge(pick)?;
-        let (body, origin_feature, edges) = picker.names(body, &[edge])?;
+        let (body, origin_feature, edges) = picker.names(body, &[(edge, pick.point())])?;
         Ok(BodyPoint {
             body,
             origin_feature,
@@ -1724,7 +1868,9 @@ impl Document {
     /// are, and says so when `body` is the name of a feature rather than of a body.
     fn no_exact_body(&self, bodies: &[ModelBody], body: &str) -> DocError {
         if bodies.iter().any(|b| b.name == body) {
-            return DocError::Invalid(format!("body `{body}` is a mesh body, which has no exact faces to measure"));
+            return DocError::Invalid(format!(
+                "body `{body}` is a mesh body, which has no exact faces to measure; use Convert Mesh to make it a solid first"
+            ));
         }
         const SHOWN: usize = 8;
         let mut names: Vec<String> = bodies.iter().filter(|b| !b.body.is_mesh()).map(|b| format!("`{}`", b.name)).collect();
@@ -2100,12 +2246,13 @@ impl Document {
     /// kernel finds the face in, out of the material, and the middle its area's centroid, never its
     /// mesh. What a tolerance zone is described on (#36626). A blend or a revolution the kernel finds
     /// flat is flat too. `None` for a face that isn't; an error says why it isn't found as one face.
+    /// [`FlatFace::exact`] says whether it is surely the face the name was given to.
     pub fn flat_face(&self, model: &Model, face: &ModelFace) -> std::result::Result<Option<FlatFace>, Status> {
         let mut lookup = Lookup::new(self, model);
         let (body, own_place) = lookup.body(&face.body, face.origin_feature, &face.path)?;
         let state = Arc::clone(&lookup.state);
         let b = state.bodies.get(body).ok_or_else(|| Status::lost("its body no longer exists"))?;
-        let (found, _) = faces_named(b, &face.name);
+        let (found, exact) = faces_named(b, &face.name);
         let index = match *found.as_slice() {
             [index] => index,
             [] => return Err(lookup.lost_face(body, &face.name)),
@@ -2132,7 +2279,9 @@ impl Document {
         Ok(Some(FlatFace {
             middle: apply_point(&frame, plane.to_world(plane.to_local(centroid))),
             normal: apply_vector(&frame, plane.normal()),
+            exact,
             part: (body, face.path.clone(), index),
+            own: (plane, frame),
         }))
     }
 
@@ -2194,7 +2343,7 @@ impl Document {
                         "edge {edge} of `{body_name}` isn't straight or circular: give a straight edge or a cylinder or cone axis"
                     )));
                 }
-                let (body, origin_feature, mut names) = picker.names(body, &[edge])?;
+                let (body, origin_feature, mut names) = picker.names(body, &[(edge, pick.point())])?;
                 let name = names.drain(..).next().ok_or_else(|| DocError::Invalid(format!("edge {edge} has no name")))?;
                 Ok(ModelLine::Edge(ModelEdge { body, origin_feature, name, path: path.clone() }))
             }
@@ -2209,7 +2358,7 @@ impl Document {
                         b.name
                     )));
                 }
-                let name = face_names(b).get(face).filter(|n| !n.is_empty()).cloned();
+                let name = picker.face_name(b, face, pick);
                 let name = name.ok_or_else(|| DocError::Invalid(format!("{} of `{}` has no name", crate::face_numbers::face(face), b.name)))?;
                 Ok(ModelLine::Axis(ModelFace { body: b.name.clone(), origin_feature: b.feature, name, path: path.clone() }))
             }
@@ -2278,7 +2427,7 @@ impl Document {
                     return Ok(crossing);
                 }
                 match picker.corner_among(*p, found)? {
-                    Some(corner) => corner,
+                    Some((body, edges)) => (body, edges.into_iter().map(|e| (e, Some(*p))).collect()),
                     // No corner of the model: on a section, where an edge crosses its cut.
                     None => {
                         let no_corner = format!("no corner at {}", at(&EdgePick::Point(*p)));
@@ -2298,7 +2447,7 @@ impl Document {
                 if edges.len() != 1 {
                     picker.meeting(body, &edges)?;
                 }
-                (body, edges)
+                (body, edges.into_iter().zip(picks.iter().map(EdgePick::point)).collect())
             }
             CornerPick::Centre(pick) => {
                 let (body, edge) = picker.edge(pick)?;
@@ -2309,12 +2458,12 @@ impl Document {
                         return Err(refused);
                     }
                 }
-                (body, vec![edge])
+                (body, vec![(edge, pick.point())])
             }
             // Its edge is checked below, as the midpoint will be read.
             CornerPick::Midpoint(pick) => {
                 let (body, edge) = picker.edge(pick)?;
-                (body, vec![edge])
+                (body, vec![(edge, pick.point())])
             }
             CornerPick::SlotCentre(pick) => {
                 let (body, edge) = picker.edge(pick)?;
@@ -2322,7 +2471,7 @@ impl Document {
                 let other = other.ok_or_else(|| {
                     DocError::Invalid(format!("edge {edge} isn't a round end of a slot: two equal arcs joined by two straight edges on one face"))
                 })?;
-                (body, vec![edge, other])
+                (body, vec![(edge, pick.point()), (other, None)])
             }
             CornerPick::Intersection { .. } => return Err(DocError::Invalid("unexpected intersection pick".into())),
             CornerPick::Extreme { .. } => return Err(DocError::Invalid(EXTREME_NEEDS_DIRECTION.into())),
@@ -2413,7 +2562,7 @@ impl Document {
     fn extreme_at(&self, model: &Model, at: Vec3, path: &[u64], drawn: impl Fn(&str) -> bool, along: Vec3) -> Option<ModelPoint> {
         let mut picker = Picker::new(self, model, path);
         let (body, edge) = picker.edge_drawn(&EdgePick::Point(at), drawn).ok()?;
-        let (body, origin_feature, edges) = picker.names(body, &[edge]).ok()?;
+        let (body, origin_feature, edges) = picker.names(body, &[(edge, Some(at))]).ok()?;
         let mut lookup = Lookup::new(self, model);
         [Extreme::Low, Extreme::High].into_iter().find_map(|side| {
             let point = BodyPoint {
@@ -2470,7 +2619,7 @@ impl Document {
                 return Err(DocError::Invalid(format!("{} is where {} edges cross the section's cut", at(&EdgePick::Point(p)), several.len())));
             }
         };
-        let (name, origin_feature, mut names) = picker.names(body, &[e])?;
+        let (name, origin_feature, mut names) = picker.names(body, &[(e, Some(p))])?;
         let edge = ModelEdge { body: name, origin_feature, name: names.remove(0), path: path.to_vec() };
         // It must be found again from its name, as the dimension will read it.
         let point = EdgeCrossing { edge, near: p };
@@ -2725,8 +2874,13 @@ pub struct FlatFace {
     pub middle: Vec3,
     /// Its unit normal, out of the material.
     pub normal: Vec3,
+    /// Its name was found by exact history. Otherwise it may be another face: one named from
+    /// geometry, or the piece that is left of a split face when the one named is gone.
+    pub exact: bool,
     /// Which face it is: its body, the occurrences that place it, and its index.
-    part: (usize, Vec<u64>, usize),
+    pub(crate) part: (usize, Vec<u64>, usize),
+    /// Its plane in the body's own frame, and where that frame is in the design's.
+    pub(crate) own: (Plane, Mat),
 }
 
 impl FlatFace {
@@ -3077,7 +3231,7 @@ fn own_ends(b: &ModelBody, edge: usize) -> Option<[Vec3; 2]> {
 
 /// How a reference stands when what it names isn't found, by the features that made it: suppressed
 /// or rolled back, failed, or else lost, and why.
-fn gone(model: &Model, makers: &[FeatureId], lost: String) -> Status {
+pub(crate) fn gone(model: &Model, makers: &[FeatureId], lost: String) -> Status {
     let results = || model.results.iter().filter(|r| makers.iter().any(|m| m.0 == r.id));
     if results().any(|r| r.skipped) {
         return Status::Suppressed;
@@ -3125,35 +3279,74 @@ impl<'a> Lookup<'a> {
         Lookup { doc, model, state: model.state(), named: BTreeMap::new(), curved: BTreeMap::new(), leads: BTreeMap::new(), flats: BTreeMap::new() }
     }
 
-    fn resolve(
-        &mut self,
-        drawing: &Drawing,
-        d: &Dimension,
-        view: &ResolvedView,
-        units: &str,
-        format: LengthFormat,
-        number: NumberFormat,
-    ) -> Resolved {
+    fn resolve(&mut self, drawing: &Drawing, d: &Dimension, view: &ResolvedView, units: &str, format: LengthFormat, rules: NumberFormat) -> Resolved {
+        let alternate = d.second_unit(drawing);
+        // A text that shows the measured number follows the model, as a plain dimension does: only
+        // one that hides the number is typed over it.
+        let hides_number = d.override_text.as_deref().is_some_and(|text| !text_shows_value(text));
         let (status, found) = match self.measure(drawing, d, view) {
-            // A text that shows the measured number follows the model, as a plain dimension does:
-            // only one that hides the number is typed over it.
-            Ok(found) => {
-                (if d.override_text.as_deref().is_some_and(|text| !text_shows_value(text)) { Status::Overridden } else { Status::Ok }, Some(found))
-            }
+            Ok(found) => (if hides_number { Status::Overridden } else { Status::Ok }, Some(found)),
             Err(status) => (status, None),
         };
         let measured = found.as_ref().map(|f| f.measured);
         let label = found.as_ref().and_then(|f| f.label.or_else(|| label_of(&d.kind)));
-        let length = |m: Measured| profiled_label(LabelKind::Length, m.value, units, d.decimals, format, number);
-        let number = measured.zip(label).map(|(m, kind)| profiled_label(kind, m.value, units, d.decimals, format, number));
+        let second = |mm: f64| alternate.and_then(|alternate| second_value(mm, units, alternate, &rules));
+        let length = |m: Measured| {
+            let mut text = profiled_label(LabelKind::Length, m.value, units, d.decimals, format, rules);
+            if let Some(second) = second(m.value) {
+                second.push_to(&mut text);
+            }
+            text
+        };
+        let number = measured.zip(label).map(|(m, kind)| profiled_label(kind, m.value, units, d.decimals, format, rules));
         let (members, points, reach, exact) = found.map_or_else(Default::default, |f| (f.members, f.points, f.reach, f.exact));
-        let (text, tolerance, warnings) = resolve_display(d, measured, label, number.as_deref(), units, format);
+        let (mut text, tolerance, mut warnings) = resolve_display(d, measured, label, number.as_deref(), units, format);
+        // The second unit goes on a length the text shows: never an angle or a text that hides
+        // the number. With a tolerance it shows the limits it allows, after or under the whole text.
+        let mut tolerance = tolerance;
+        let mut second_line = None;
+        if let (Some(m), Some(kind), Some(shown), Some(alternate)) = (measured, label, number.as_deref(), alternate)
+            && kind != LabelKind::Angle
+            && !hides_number
+            && let Some(nominal) = second(m.value)
+        {
+            let second = match limits_shown_mm(d, m.value, units, format, &rules) {
+                None => Some(nominal),
+                Some((lower, upper)) => second_limits(lower, upper, units, alternate, &rules),
+            };
+            match (second, &mut tolerance) {
+                (None, _) => warnings.push("the second unit's decimals can't show this tolerance inside the first unit's".into()),
+                (Some(second), _) if d.tolerance.is_none() => text = with_second_value(text, shown, d.override_text.as_deref(), &second),
+                (Some(second), Some(ResolvedTolerance::Stacked { after, .. } | ResolvedTolerance::Limits { after, .. })) => {
+                    // A stacked tolerance is laid out from its parts: the second value goes after
+                    // them, or on a line of its own under them.
+                    if second.place == AlternatePlacement::Brackets {
+                        second.push_to(after);
+                    } else {
+                        let mut line = String::new();
+                        second.push_to(&mut line);
+                        second_line = Some(line.trim_start().to_owned());
+                    }
+                    text = text.map(|mut text| {
+                        second.push_to(&mut text);
+                        text
+                    });
+                }
+                (Some(second), _) => {
+                    text = text.map(|mut text| {
+                        second.push_to(&mut text);
+                        text
+                    })
+                }
+            }
+        }
         Resolved {
             status,
             text: text.map(|text| in_role(d.role, text)),
             number,
             label,
             tolerance,
+            second_line,
             warnings,
             members: members.into_iter().map(|m| Member { measured: m, text: length(m) }).collect(),
             exact,
@@ -4907,7 +5100,7 @@ fn resolve_display(
             (Some(wrap_override(&core)), Some(ResolvedTolerance::Inline(fit.clone())), warnings)
         }
         DimensionTolerance::PlusMinus { plus, minus } => {
-            let tol_decimals = d.decimals.max(needed_decimals(*plus * display_scale)).max(needed_decimals(*minus * display_scale)).min(MAX_DECIMALS);
+            let tol_decimals = tolerance_places(d.decimals, [*plus, *minus], display_scale);
             let style = DimensionStyle {
                 unit: unit.into(),
                 number: NumberFormat::default(),
@@ -4973,7 +5166,7 @@ fn resolve_display(
             }
         }
         DimensionTolerance::Limits { upper, lower } => {
-            let tol_decimals = d.decimals.max(needed_decimals(*upper * display_scale)).max(needed_decimals(*lower * display_scale)).min(MAX_DECIMALS);
+            let tol_decimals = tolerance_places(d.decimals, [*upper, *lower], display_scale);
             let style = DimensionStyle {
                 unit: unit.into(),
                 number: NumberFormat::default(),
@@ -5179,12 +5372,16 @@ impl<'a> Picker<'a> {
     }
 
     /// The one body called `body` that the path places here, for a pick of its `what` (edge or
-    /// face) by index.
+    /// face) by index. A mesh body placed here is refused as one, with the way out (#41170).
     fn named(&mut self, body: &str, what: &str) -> Result<usize> {
         let named: Vec<usize> = (0..self.state.bodies.len()).filter(|i| self.state.bodies.get(*i).is_some_and(|b| b.name == *body)).collect();
-        let placed: Vec<usize> = named.into_iter().filter(|i| self.placed(*i).is_some()).collect();
+        let placed: Vec<usize> = named.iter().copied().filter(|i| self.placed(*i).is_some()).collect();
+        let mesh_here = |i: &usize| self.state.bodies.get(*i).is_some_and(|b| b.body.is_mesh() && self.doc.body_frame_at(b, self.path).is_ok());
         match placed.as_slice() {
             [b] => Ok(*b),
+            [] if named.iter().any(mesh_here) => Err(DocError::Invalid(format!(
+                "`{body}` is a mesh body, which has no edges or faces to pick; use Convert Mesh to make it a solid first"
+            ))),
             [] => Err(DocError::Invalid(format!("no body `{body}` with edges is placed here"))),
             _ => Err(DocError::Invalid(format!("more than one body is called `{body}`: give a point on the {what}"))),
         }
@@ -5316,12 +5513,29 @@ impl<'a> Picker<'a> {
     }
 
     /// Body `body`'s `edges` as a reference names them: the body's name, the feature that made
-    /// it, and each edge's persistent name.
-    fn names(&self, body: usize, edges: &[usize]) -> Result<(String, u64, Vec<String>)> {
+    /// it, and each edge's persistent name: where the point it was picked at is given, by the
+    /// sketch line under it ([`crate::merged_side_names::named_by_line_at`]).
+    fn names(&self, body: usize, edges: &[(usize, Option<Vec3>)]) -> Result<(String, u64, Vec<String>)> {
         let b = self.state.bodies.get(body).ok_or_else(|| DocError::Invalid("the body picked no longer exists".into()))?;
         let named = BodyEdges::new(b);
-        let names = edges.iter().map(|e| named.name(*e).map(str::to_string).ok_or_else(|| DocError::Invalid(format!("edge {e} has no name"))));
+        let names = edges.iter().map(|(e, at)| {
+            let name = named.name(*e).ok_or_else(|| DocError::Invalid(format!("edge {e} has no name")))?;
+            Ok(at.and_then(|at| self.on_body(b, at)).map_or_else(|| name.into(), |p| crate::merged_side_names::named_by_line_at(b, name, p)))
+        });
         Ok((b.name.clone(), b.feature, names.collect::<Result<_>>()?))
+    }
+
+    /// The name of face `face` of `b`, which `pick` picks, as [`Picker::names`] names an edge.
+    fn face_name(&self, b: &ModelBody, face: usize, pick: &EdgePick) -> Option<String> {
+        match pick.point().and_then(|at| self.on_body(b, at)) {
+            Some(p) => b.picked_face_name(face, p),
+            None => face_names(b).get(face).filter(|n| !n.is_empty()).cloned(),
+        }
+    }
+
+    /// `at`, a point in the design's frame, in the own coordinates of `b`.
+    fn on_body(&self, b: &ModelBody, at: Vec3) -> Option<Vec3> {
+        Some(apply_point(&crate::mat_inverse(&self.doc.body_frame_at(b, self.path).ok()?)?, at))
     }
 }
 

@@ -5,7 +5,10 @@
 use crate::SolveApp;
 use cad_values::Vec3;
 use serde_json::{Value, json};
-use solidcraft_engine::doc::FeatureKind;
+use solidcraft_engine::doc::{
+    FeatureKind,
+    routes::{RouteAnchor, lengths_for_cut},
+};
 use solidcraft_engine::geom::Vec3Geom as _;
 use solidcraft_engine::schema::route_check::MAX_ANCHORS;
 use solidcraft_engine::{ComputedCommands, Session, kernel::Stop};
@@ -17,6 +20,13 @@ pub(crate) enum Pick {
     Replace(usize),
     Guide,
     None,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MotionSource {
+    Current,
+    Joint(u64),
+    Study(u64),
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -41,30 +51,34 @@ fn xyz(p: Vec3) -> [f64; 3] {
 }
 
 impl Anchor {
-    fn listed(a: &Value) -> Self {
+    fn listed(a: &Value, saved: &RouteAnchor) -> Self {
+        // A broken row has no placement. Its corner and hold still belong to the
+        // anchor, but the old part's local direction is not a world direction.
+        // Leave the direction control on with a zero vector: the command requires
+        // a new axis (or explicitly switching it off) before the repair can land.
+        let direction = serde_json::from_value(a["direction"].clone()).ok().or_else(|| saved.direction.map(|_| [0.0; 3]));
         Self {
-            path: serde_json::from_value(a["path"].clone()).unwrap_or_default(),
+            path: saved.occurrence.clone(),
             label: a["occurrence"].as_str().unwrap_or_default().to_owned(),
             point: point(&a["at"]),
-            direction: serde_json::from_value(a["direction"].clone()).ok(),
-            slides: a["slides"] == true,
-            radius: a["radius"].as_f64(),
-            round: a["round"] == true,
+            direction,
+            slides: saved.slides,
+            radius: saved.radius,
+            round: saved.round,
         }
     }
 
     fn params(&self, flexible: bool, interior: bool) -> Value {
         let mut a = json!({"occurrence": self.path, "point": self.point.map(xyz)});
-        if flexible {
-            if let Some(direction) = self.direction {
-                a["direction"] = json!(direction);
-            }
-            a["slides"] = json!(interior && self.slides);
-        } else {
+        if let Some(direction) = self.direction.filter(|d| flexible || *d != [0.0; 3]) {
+            a["direction"] = json!(direction);
+        }
+        if let Some(radius) = self.radius {
+            a["radius"] = json!(radius);
+        }
+        a["slides"] = json!(interior && self.slides);
+        if !flexible {
             a["round"] = json!(interior && self.round);
-            if let Some(radius) = self.radius {
-                a["radius"] = json!(radius);
-            }
         }
         a
     }
@@ -91,6 +105,7 @@ struct Layout {
     anchors: Vec<Anchor>,
     flexible: bool,
     cut_length: f64,
+    split: Option<Vec<f64>>,
 }
 
 #[derive(Clone, Copy, Default, PartialEq)]
@@ -127,10 +142,11 @@ pub(crate) struct CableDraft {
     pub length_mm: Option<f64>,
     pub report: Option<Value>,
     pub error: Option<String>,
-    pub joint: Option<u64>,
+    pub motion_source: MotionSource,
     pub from: f64,
     pub to: f64,
     pub samples: usize,
+    pub study_samples: usize,
     pub against: Vec<u64>,
     pub motion: Option<Value>,
     pub motion_error: Option<String>,
@@ -139,13 +155,13 @@ pub(crate) struct CableDraft {
     source: (u64, u64, u64),
     original: Layout,
     suggest_length: bool,
-    // Only an explicit pin changes the material split. A later move of that pin
-    // must not let cable pass through a tied clip.
+    // Only saved stock and an explicit Pin tie off lengths. A new cut is
+    // distributed by the engine; previews never turn it into a fixed split.
     split: Option<Vec<f64>>,
     solved_lengths: Vec<f64>,
     saved_guide: Option<Value>,
     guide_choice: Guide,
-    hover_edge: Option<Vec3>,
+    pub(crate) hover_edge: Option<Vec3>,
     before_drag: Option<Vec<Anchor>>,
     held: Option<Pull>,
     pulled_layout: Option<Layout>,
@@ -182,10 +198,11 @@ impl Default for CableDraft {
             length_mm: None,
             report: None,
             error: None,
-            joint: None,
+            motion_source: MotionSource::Current,
             from: 0.0,
             to: 120.0,
             samples: 13,
+            study_samples: 2,
             against: Vec::new(),
             motion: None,
             motion_error: None,
@@ -230,21 +247,23 @@ pub(crate) fn open(app: &mut SolveApp, route: Option<u64>) {
             Ok(list) => list,
             Err(e) => return app.set_status(e.to_string(), true),
         };
-        let Some(r) = listed["routes"].as_array().and_then(|rows| rows.iter().find(|r| r["route"] == id)) else {
+        let row = listed["routes"].as_array().and_then(|rows| rows.iter().find(|r| r["route"] == id));
+        let Some((r, saved)) = row.zip(app.session.doc.cable_routes.iter().find(|route| route.id == id)) else {
             return app.set_status(crate::tr!(app, "cable.changed").to_owned(), true);
         };
-        if !r["section"].is_null() {
+        if saved.section.is_some() {
             return app.set_status(crate::tr!(app, "cable.round_only").to_owned(), true);
         }
-        draft.name = r["name"].as_str().unwrap_or_default().to_owned();
-        draft.od = r["od"].as_f64();
-        draft.anchors = r["anchors"].as_array().into_iter().flatten().map(Anchor::listed).collect();
-        draft.flexible = r["lengths"].is_array();
-        if let Some(lengths) = r["lengths"].as_array() {
-            draft.cut_length = lengths.iter().filter_map(Value::as_f64).sum();
+        draft.name.clone_from(&saved.name);
+        draft.od = saved.od;
+        draft.anchors = r["anchors"].as_array().into_iter().flatten().zip(&saved.anchors).map(|(a, saved)| Anchor::listed(a, saved)).collect();
+        draft.flexible = saved.lengths.is_some();
+        if let Some(lengths) = &saved.lengths {
+            draft.cut_length = lengths.iter().sum();
+            draft.split = Some(lengths.clone());
             draft.suggest_length = false;
         }
-        draft.min_bend_radius = r["min_bend_radius"].as_f64();
+        draft.min_bend_radius = saved.min_bend_radius;
         draft.saved_guide = r.get("support").filter(|v| !v.is_null()).cloned();
         draft.guide.clone_from(&draft.saved_guide);
         let state = app.session.model.state();
@@ -284,7 +303,29 @@ impl CableDraft {
     }
 
     fn layout(&self) -> Layout {
-        Layout { anchors: self.anchors.clone(), flexible: self.flexible, cut_length: self.cut_length }
+        Layout { anchors: self.anchors.clone(), flexible: self.flexible, cut_length: self.cut_length, split: self.split.clone() }
+    }
+
+    // Point picks insert just before the end. Only the last run of sliding
+    // eyes can pay for the new spans; earlier ties keep their exact lengths.
+    // Until all the picks fit, leave the tail unsplit so a replacement or a
+    // drag back into reach can still distribute it at the corrected points.
+    fn split_tail(&self) -> Option<Vec<f64>> {
+        let lengths = self.split.as_ref()?;
+        if lengths.is_empty() || lengths.len() + 1 >= self.anchors.len() {
+            return None;
+        }
+        let start = self.anchors.get(..lengths.len())?.iter().rposition(|a| !a.slides).unwrap_or(0);
+        let points = self.anchors[start..].iter().map(|a| a.point).collect::<Option<Vec<_>>>()?;
+        let tail = lengths_for_cut(&points, lengths[start..].iter().sum())?;
+        Some(lengths[..start].iter().copied().chain(tail).collect())
+    }
+
+    fn anchors_changed(&mut self) {
+        if let Some(lengths) = self.split_tail() {
+            self.split = Some(lengths);
+        }
+        self.reset_pull();
     }
 
     pub(crate) fn pick_point(&mut self, path: Vec<u64>, label: String, point: Vec3) {
@@ -315,28 +356,39 @@ impl CableDraft {
                         self.suggest_length = false;
                     }
                 }
-                self.split = None;
                 self.anchors.insert(if interior { n - 1 } else { n }, Anchor { path, label, point: Some(point), ..Default::default() });
             }
             _ => return,
         }
-        self.pick = if self.anchors.len() < 2 { Pick::Point } else { Pick::None };
-        self.reset_pull();
+        // Choosing the two ends finishes the initial pick. Add anchor stays active
+        // for a row of clips before the same end; replacing one pick never does.
+        let n = self.anchors.len();
+        let inserting = self.pick == Pick::Point && n > 2 && n < MAX_ANCHORS;
+        self.pick = if n < 2 || inserting { Pick::Point } else { Pick::None };
+        self.anchors_changed();
     }
 
     pub(crate) fn remove(&mut self, i: usize) {
         if i < self.anchors.len() && !self.applying {
-            self.split = if self.flexible && i > 0 && i + 1 < self.anchors.len() && self.solved_lengths.len() + 1 == self.anchors.len() {
-                let mut lengths = self.solved_lengths.clone();
-                let after = lengths.remove(i);
-                lengths[i - 1] += after;
-                Some(lengths)
-            } else {
-                None
-            };
+            if self.anchors.len() <= 2 {
+                self.split = None;
+            } else if let Some(lengths) = &mut self.split {
+                // Remove end stock with its endpoint. A pending pick in the
+                // unsplit tail hasn't tied off any material yet.
+                if i == 0 && lengths.len() > 1 {
+                    lengths.remove(0);
+                    self.cut_length = lengths.iter().sum();
+                } else if i + 1 == self.anchors.len() && i == lengths.len() {
+                    lengths.pop();
+                    self.cut_length = lengths.iter().sum();
+                } else if i > 0 && i < lengths.len() {
+                    let after = lengths.remove(i);
+                    lengths[i - 1] += after;
+                }
+            }
             self.anchors.remove(i);
             self.pick = if self.anchors.len() < 2 { Pick::Point } else { Pick::None };
-            self.reset_pull();
+            self.anchors_changed();
         }
     }
 
@@ -395,7 +447,7 @@ impl CableDraft {
             self.pulls.push(pull);
             self.pulled_layout = Some(self.layout());
         } else if self.before_drag.take().is_some() {
-            self.reset_pull();
+            self.anchors_changed();
         }
         self.dragging = false;
         self.drag = None;
@@ -436,12 +488,16 @@ impl CableDraft {
     }
 
     fn check_params(&self) -> Value {
-        let mut p = match self.joint {
-            None => json!({"current_pose":true}),
-            Some(joint) => json!({"joint":joint, "from":self.from, "to":self.to, "samples":self.samples}),
+        let mut p = match self.motion_source {
+            MotionSource::Current => json!({"current_pose":true}),
+            MotionSource::Joint(joint) => json!({"joint":joint, "from":self.from, "to":self.to, "samples":self.samples}),
+            MotionSource::Study(study) => json!({"study":study, "samples":self.study_samples}),
         };
-        if self.flexible && !self.against.is_empty() {
-            p["solved_against"] = json!(self.against);
+        if self.flexible {
+            p["installed"] = json!(true);
+            if !self.against.is_empty() {
+                p["solved_against"] = json!(self.against);
+            }
         }
         p
     }
@@ -460,7 +516,10 @@ impl CableDraft {
             && !self.applying
             && !self.dragging
             && self.error.is_none()
-            && self.report.as_ref().is_some_and(|r| !self.flexible || r["shape"]["samples"][0]["result"] == "solved")
+            && self.report.as_ref().is_some_and(|r| {
+                let result = &r["shape"]["samples"][0]["result"];
+                !self.flexible || result == "solved" || (result == "unfitted" && !self.body && !self.has_body)
+            })
             && self.anchors.len() >= 2
             && self.anchors.iter().all(|a| a.point.is_some())
     }
@@ -472,13 +531,17 @@ impl CableDraft {
         }
     }
 
-    fn request(&self) -> Request {
+    fn request(&self) -> Option<Request> {
+        let n = self.anchors.len();
+        if n < 2 || self.anchors.iter().any(|a| a.point.is_none()) {
+            return None;
+        }
         let mut params = json!({});
         if let Some(od) = self.od {
             params["od"] = json!(od);
         }
         if !self.name.trim().is_empty() {
-            params["name"] = json!(self.name.trim());
+            params["name"] = json!(if self.route.is_some() { self.name.as_str() } else { self.name.trim() });
         }
         if let Some(id) = self.route {
             params["route"] = json!(id);
@@ -486,14 +549,19 @@ impl CableDraft {
         if self.min_bend_radius.is_some() || self.route.is_some() {
             params["min_bend_radius"] = json!(self.min_bend_radius);
         }
-        let n = self.anchors.len();
         let switched = self.flexible != self.original.flexible;
         if self.route.is_none() || switched || self.anchors != self.original.anchors {
             params["anchors"] = Value::Array(self.anchors.iter().enumerate().map(|(i, a)| a.params(self.flexible, i > 0 && i + 1 < n)).collect());
         }
         if self.flexible {
             if let Some(lengths) = &self.split {
-                params["lengths"] = json!(lengths);
+                if lengths.len() + 1 < n {
+                    // A drag can bring the pick into reach. Until then there is
+                    // no valid split to send to the engine, even for a preview.
+                    params["lengths"] = json!(self.split_tail()?);
+                } else if self.split != self.original.split {
+                    params["lengths"] = json!(lengths);
+                }
             } else if self.route.is_none() || switched || self.cut_length != self.original.cut_length || self.original.anchors.len() != n {
                 params["cut_length"] = json!(self.cut_length);
             }
@@ -516,7 +584,7 @@ impl CableDraft {
         };
         let hovered = if self.flexible && self.pick == Pick::Guide { self.hover_edge.map(guide) } else { None };
         let pulls = if self.flexible && self.before_drag.is_none() && hovered.is_none() { self.pulls.clone() } else { Vec::new() };
-        Request {
+        Some(Request {
             params,
             edge,
             hovered,
@@ -525,7 +593,7 @@ impl CableDraft {
             motion: self.check.clone(),
             add_body: self.body && !self.has_body,
             apply: self.applying,
-        }
+        })
     }
 }
 
@@ -598,7 +666,11 @@ impl Request {
         };
         let mut p = json!({"route":route});
         let installed = batch.computed_doc().cable_routes.iter().find(|r| route == r.id);
-        let accept = installed.is_some_and(|r| r.lengths.is_some() && r.accepted.is_none());
+        let flexible = installed.is_some_and(|r| r.lengths.is_some());
+        // An existing cable with no accepted seed is intentional too. A check,
+        // rename or body alone must not install a cold solve at today's pose.
+        let laying_out = self.edge.is_some() || ["anchors", "lengths", "cut_length", "guide"].iter().any(|key| self.params.get(*key).is_some());
+        let accept = laying_out && flexible && installed.is_some_and(|r| r.accepted.is_none());
         for pull in self.pulls.iter().skip(done) {
             batch.execute_step("route.accept", &json!({"route":route, "pull":pull.params()}))?;
         }
@@ -631,8 +703,15 @@ impl Request {
             .collect();
         let length_mm = shape["length_mm"].as_f64();
         // Never show the unheld cable's bend report on the held centreline.
-        let report =
-            if self.held.is_some() || hover { None } else { Some(view.execute("route.check", &json!({"route":route,"current_pose":true}))?) };
+        let report = if self.held.is_some() || hover {
+            None
+        } else {
+            let mut check = json!({"route":route,"current_pose":true});
+            if flexible {
+                check["installed"] = json!(true);
+            }
+            Some(view.execute("route.check", &check)?)
+        };
         let motion = self.motion.clone().map(|mut params| {
             params["route"] = route.clone();
             view.execute("route.check", &params).map_err(|e| e.to_string())
@@ -712,7 +791,10 @@ impl CableDraft {
         if !self.dragging && self.pulled_layout.as_ref().is_some_and(|original| *original != self.layout()) {
             self.reset_pull();
         }
-        if self.anchors.len() < 2 || self.anchors.iter().any(|a| a.point.is_none()) {
+        if self.check.as_ref().is_some_and(|check| *check != self.check_params()) || self.dragging || self.applying || self.hover_edge.is_some() {
+            self.check = None;
+        }
+        let Some(mut request) = self.request() else {
             if let Some(job) = &self.running {
                 job.stop.stop();
             }
@@ -726,13 +808,11 @@ impl CableDraft {
             self.clear_report();
             if self.anchors.iter().any(|a| a.point.is_none()) {
                 self.error = Some(crate::tr!(app, "ui.cable.missing").to_owned());
+            } else if self.anchors.len() >= 2 {
+                self.error = Some(crate::tr!(app, "ui.cable.short_section").to_owned());
             }
             return;
-        }
-        if self.check.as_ref().is_some_and(|check| *check != self.check_params()) || self.dragging || self.applying || self.hover_edge.is_some() {
-            self.check = None;
-        }
-        let mut request = self.request();
+        };
         if self.wanted.as_ref() == Some(&request) {
             return;
         }

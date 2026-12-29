@@ -4421,6 +4421,7 @@ impl<'t, O: SolutionObject + 't> CpGlobalSolver<'t, O> {
     ///
     /// Those of the base test and of the tree queries; [`SolidError::Unported`] once
     /// the curve span data is needed.
+    #[allow(clippy::neg_cmp_op_on_partial_ord)] // keeps the answer for a NaN
     pub fn may_contain_answers(&self, branch: &Branch) -> Result<bool> {
         // Use general BranchMayContainAnswers() check for all cases but NORMALIZE
         if self.base.operation != SolverOperation::Normalize {
@@ -4461,10 +4462,7 @@ impl<'t, O: SolutionObject + 't> CpGlobalSolver<'t, O> {
         let (ang_deg_from_perp, _t) = segment_point_angle_deg_to_perp(pt0, pt1, test_pnt);
 
         // cull cases where no perp drop point is possible
-        if ang_deg_from_perp * 0.99 - EFF_ZERO > turn {
-            return Ok(false);
-        }
-        Ok(true)
+        Ok(!(ang_deg_from_perp * 0.99 - EFF_ZERO > turn))
     }
 }
 
@@ -4912,8 +4910,8 @@ impl<'t, O: SolutionObject + 't> CurvePropertyGs<'t, O> {
 impl<O: SolutionObject> CurvePropertyGs<'_, O> {
     /// Not upstream (tangency-labs/solidcraft#31834): for
     /// [`CurvePropertyType::PlaneIntersection`], whether the curve lies farther from the plane
-    /// than two bodies' tolerances together over the middle of the way between two of its
-    /// single crossings with it, so that they are two crossings and not one contact.
+    /// than two bodies' tolerances together on the way between two of its single
+    /// crossings with it, so that they are two crossings and not one contact.
     ///
     /// [`GlobalSolver::identical_solutions`] calls two crossings one wherever their parameters
     /// agree within 1e-4 of the curve's interval. On a circle of radius `r` that is an arc whose
@@ -4928,20 +4926,23 @@ impl<O: SolutionObject> CurvePropertyGs<'_, O> {
     /// limit by more than its rounding: the evaluated point's
     /// ([`Curve::point_error_bound`]) and the four rounded terms of its distance from the plane
     /// ([`gamma`]: Higham, *Accuracy and Stability of Numerical Algorithms*, §3.1). Nothing is
-    /// ever read from a point that is not past the limit: with any such reading, or a curve
+    /// ever read from a point that is not past the limit: with only such readings, or a curve
     /// kind without a rounding bound, the two stay one solution, as before.
     ///
-    /// Any one reading is a proof. All of 1/4, 1/2 and 3/4 of the way are asked for only to keep
-    /// more thin stretches as they were: with the middle alone, a plane 2.02e-5 to 2.2e-5
-    /// inside a torus of tube radius 8000 gave both circles and the boolean then refused, where
-    /// it had left the torus whole. It fits how a boolean places faces, by stepping off the
-    /// crossing into the stretch beside it, where faces no farther apart than the limit read as
-    /// lying on each other.
+    /// Any one reading is a proof, and all of 1/4, 1/2 and 3/4 of the way past the limit give two
+    /// crossings. Where only some are, the dip is as thin as the tolerance, and either answer can
+    /// be the one a boolean builds from: it places faces by stepping off the crossing into the
+    /// stretch beside it, where faces no farther apart than the limit read as lying on each other.
+    /// Such a dip is noted, and is one solution unless the kernel's readings take thin dips
+    /// ([`crate::kernel::ContactReadings::taking_thin_dips`]): an operation that fails with it as
+    /// one contact is done again with it as two crossings.
     ///
     /// On a closed curve two crossings either side of its ends have parameters a whole interval
     /// apart and are never called identical, so the way between them never runs through the
     /// ends. A plane the curve touches, or runs along within the bound, keeps one solution.
     fn curve_leaves_plane_between(&self, sol1: &Solution<O>, sol2: &Solution<O>) -> Result<bool> {
+        /// How far along the way between the crossings the curve is read.
+        const AT: [f64; 3] = [0.25, 0.5, 0.75];
         if self.property != CurvePropertyType::PlaneIntersection
             || sol1.solution_type != SolutionType::SingleValue
             || sol2.solution_type != SolutionType::SingleValue
@@ -4954,7 +4955,8 @@ impl<O: SolutionObject> CurvePropertyGs<'_, O> {
         let (k, normal) = (self.kernel, self.opt(0)?);
         let bound = xsect_tol_3d(k, SmallTopoType::NormalSize).max(self.base.tolerance_3d);
         let (t1, t2) = (sol1.start.param(0)?, sol2.start.param(0)?);
-        for f in [0.25, 0.5, 0.75] {
+        let mut past = 0;
+        for f in AT {
             let t = t1 + (t2 - t1) * f;
             let Some(point) = ignored(curve.evaluate_point(k, t))? else {
                 return Ok(false);
@@ -4970,11 +4972,14 @@ impl<O: SolutionObject> CurvePropertyGs<'_, O> {
                 + offset.abs();
             let along = normal.x.abs() + normal.y.abs() + normal.z.abs();
             let rounding = (error * along + gamma(4) * terms) * (1.0 + gamma(8));
-            if !(gap.is_finite() && gap > bound + rounding) {
-                return Ok(false);
-            }
+            past += usize::from(gap.is_finite() && gap > bound + rounding);
         }
-        Ok(true)
+        if (1..AT.len()).contains(&past) {
+            let readings = k.contact_readings();
+            readings.note_thin_dip();
+            return Ok(readings.takes_thin_dips());
+        }
+        Ok(past == AT.len())
     }
 }
 
@@ -4994,6 +4999,15 @@ impl<'t, O: SolutionObject + 't> GlobalSolve<'t, O> for CurvePropertyGs<'t, O> {
     // neither its culls nor its local solves read the list while it is filling
     fn sorted_run(&mut self) -> Option<&mut Option<SortedRun<O>>> {
         Some(&mut self.run)
+    }
+
+    // (its `identical_solutions` only tells more solutions apart than the shared rule)
+    fn first_parameter_reach(&self, solution: &Solution<O>) -> Option<f64> {
+        let domains = TreeCurves {
+            trees: [self.base.trees[0], None],
+            curves: [self.curve, None],
+        };
+        GlobalSolver::first_parameter_reach_in(solution, &domains)
     }
 
     fn solve_branch(&mut self, branch: &Branch) -> Result<()> {
@@ -5056,6 +5070,8 @@ pub struct CciGlobalSolver<'t, O> {
     /// The kernel the local solves run in (upstream reaches it through the curves'
     /// context); `None` until set with [`CciGlobalSolver::with_curves`].
     pub kernel: Option<&'t Kernel>,
+    /// The long solution list of a solve in progress ([`SortedRun`]).
+    run: Option<SortedRun<O>>,
 }
 
 impl<'t, O: SolutionObject + 't> CciGlobalSolver<'t, O> {
@@ -5080,6 +5096,17 @@ impl<'t, O: SolutionObject + 't> CciGlobalSolver<'t, O> {
             self_intersection: core::ptr::eq(tree1, tree2),
             curves: None,
             kernel: None,
+            run: None,
+        }
+    }
+
+    /// The parameter domains of the curves the solutions name.
+    fn domains(&self) -> TreeCurves<'_, O> {
+        TreeCurves {
+            trees: [self.base.trees[0], self.base.trees[1]],
+            curves: self
+                .curves
+                .map_or([None, None], |[c1, c2]| [Some(c1), Some(c2)]),
         }
     }
 
@@ -5105,6 +5132,20 @@ impl<'t, O: SolutionObject + 't> GlobalSolve<'t, O> for CciGlobalSolver<'t, O> {
         &mut self.base
     }
 
+    // only the intersection test, which keeps one solution up to date, reads the list
+    // while it is filling
+    fn sorted_run(&mut self) -> Option<&mut Option<SortedRun<O>>> {
+        (self.base.operation != SolverOperation::IntersectionTest).then_some(&mut self.run)
+    }
+
+    fn first_parameter_reach(&self, solution: &Solution<O>) -> Option<f64> {
+        GlobalSolver::first_parameter_reach_in(solution, &self.domains())
+    }
+
+    fn solve_branch(&mut self, branch: &Branch) -> Result<()> {
+        solve_branch_in_run(self, branch)
+    }
+
     fn local_solve(&mut self, branch: &Branch) -> Result<bool> {
         self.local_solve_branch(branch)
     }
@@ -5117,11 +5158,7 @@ impl<'t, O: SolutionObject + 't> GlobalSolve<'t, O> for CciGlobalSolver<'t, O> {
         sol1: &Solution<O>,
         sol2: &Solution<O>,
     ) -> Result<(SolutionPairType, Option<PreferredSolution>)> {
-        let trees = [self.base.trees[0], self.base.trees[1]];
-        let curves = self
-            .curves
-            .map_or([None, None], |[c1, c2]| [Some(c1), Some(c2)]);
-        let domains = TreeCurves { trees, curves };
+        let domains = self.domains();
         self.base.identical_solutions_in(sol1, sol2, &domains)
     }
 }

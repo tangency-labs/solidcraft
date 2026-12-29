@@ -19,14 +19,20 @@
 //! each point in whichever piece of the flat holds its fiber (a panel, a tab, or a bend's zone,
 //! unwrapped round its axis), its outline drawn in the flat, one curve across tangent lines and
 //! seams. Where such a folded sheet's walls reach its outline (#21602, #24897), each open piece of
-//! the outline is closed along the outline of the flat, round the hole's side. Refused: walls that
+//! the outline is closed along the outline of the flat, round the hole's side. An opening the sheet
+//! had parts such a cut's walls where they meet it (#41519): one stretch of them runs from the
+//! outer outline to the opening, the next on from there, and neither closes alone
+//! ([`Unread::Open`]); read together, they close along both. So it is on a single
+//! roll, along the roll's own outline, where each wall that reaches it runs square through the
+//! roll: a plane square to its axis, or one holding the axis. Refused: walls that
 //! don't run through the thickness from face to face (a rounded or chamfered face edge, a drill
 //! point, a recess, a cut that stops inside a bend), walls that reach the sheet's outline on a
-//! single panel at a slant, on a roll, laid out flat, or at a slant to every flat panel, and walls
-//! whose shapes in the flat overlap.
+//! single flat panel at a slant, on a cone, leaning on a roll, laid out flat, or at a slant to
+//! every flat panel, and walls whose shapes in the flat overlap.
 
+use cad_geom::cylinder::plane_square_through_wall;
 use cad_geom::det::DetMath;
-use cad_geom::loop_close::{OpenChain, close_chains, orient_open_chain as orient_chain, unhook_ends};
+use cad_geom::loop_close::{OpenChain, close_chains, on_turn_near, orient_open_chain as orient_chain, unhook_ends};
 use cad_geom::vector::square_or_parallel_to_any;
 use solidcraft_geom::prelude::*;
 use std::cell::OnceCell;
@@ -67,6 +73,16 @@ pub(crate) struct Slab<'a> {
     place: Rigid3,
     from: Rigid3,
     t: f64,
+    /// A roll's outline in its parameters, for a cut that runs out through it.
+    outline: Option<&'a Region2>,
+}
+
+/// A roll whose outline can close a cut that runs out through it: the outline in the roll's
+/// parameters, and a point and the direction of its axis.
+pub(crate) struct Roll<'a> {
+    outline: &'a Region2,
+    origin: Vec3,
+    axis: Vec3,
 }
 
 /// A point of space in a panel's slab: how deep it lies into the material from the panel's face,
@@ -95,6 +111,10 @@ pub(crate) trait Fibers {
     fn boundary_closure(&self) -> Option<(&[(Carrier<'_>, Region2)], Vec<Vec3>)> {
         None
     }
+    /// The roll read, when it is one whose outline can close a cut that runs out through it.
+    fn roll(&self) -> Option<Roll<'_>> {
+        None
+    }
 }
 
 fn turned(v: f64, inward: bool) -> f64 {
@@ -103,7 +123,12 @@ fn turned(v: f64, inward: bool) -> f64 {
 
 impl<'a> Slab<'a> {
     pub(crate) fn new(surface: &'a Surface, place: Rigid3, t: f64) -> Slab<'a> {
-        Slab { surface, place, from: place.inverse(), t }
+        Slab { surface, place, from: place.inverse(), t, outline: None }
+    }
+
+    /// The same slab, of a panel whose outline in its parameters is `outline`.
+    pub(crate) fn within_outline(self, outline: &'a Region2) -> Slab<'a> {
+        Slab { outline: Some(outline), ..self }
     }
 }
 
@@ -147,6 +172,11 @@ impl Fibers for Slab<'_> {
 
     fn rigid(&self, _: Vec3) -> Option<(Rigid3, Rigid2)> {
         matches!(self.surface, Surface::Plane).then_some((self.place, Rigid2::IDENTITY))
+    }
+
+    fn roll(&self) -> Option<Roll<'_>> {
+        let outline = self.outline.filter(|_| matches!(self.surface, Surface::Cylinder { .. }))?;
+        Some(Roll { outline, origin: self.place.shift, axis: self.place.vector(Vec3::Z) })
     }
 }
 
@@ -826,6 +856,55 @@ impl Reader<'_> {
 /// known, and a wall face bounding it (for orienting open boundary chains).
 struct Piece(Vec<Vec3>, Vec<Seg2>, Option<usize>);
 
+/// Why a shadow is not read.
+pub(crate) enum Unread {
+    /// The walls' open outline does not close along the flat's outlines by itself: it may with the
+    /// cut's other walls that reach an outline.
+    Open(String),
+    /// Anything else.
+    Refused(String),
+}
+
+impl Unread {
+    /// The reason, for the user.
+    pub(crate) fn why(self) -> String {
+        match self {
+            Unread::Open(why) | Unread::Refused(why) => why,
+        }
+    }
+}
+
+impl From<String> for Unread {
+    fn from(why: String) -> Unread {
+        Unread::Refused(why)
+    }
+}
+
+/// Whether `walls` run out through an outline the sheet had: an edge of theirs borders a face that
+/// is none of them and lies on neither side of the sheet. A wall that isn't a face of `q`'s record
+/// is [`crate::DocError::Missing`].
+pub(crate) fn opens(q: &Query, fibers: &dyn Fibers, walls: &[usize], tol: f64, sag: f64) -> DocResult<bool> {
+    let mine: BTreeSet<usize> = walls.iter().copied().collect();
+    for &f in walls {
+        for l in &face_loops(q, f)? {
+            let TopoLoop::Edges(edges) = l else { continue };
+            for oe in edges {
+                let e = oe.0 as usize;
+                if q.edge_faces(e).iter().all(|g| mine.contains(g)) {
+                    continue;
+                }
+                let depths: Vec<f64> =
+                    q.edge_points(e, sag).unwrap_or_default().into_iter().filter_map(|(_, p)| fibers.depth(p).map(|d| d.w)).collect();
+                let on = |level: f64| depths.iter().all(|w| (w - level).abs() <= tol * 10.0);
+                if !on(0.0) && !on(fibers.thickness()) {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    Ok(false)
+}
+
 /// Whether round wall `f`, run on along its axis or round it past its ends through what an older
 /// cut left empty, comes out of the sheet at depth `side`: the hole goes through there, and would show it
 /// had it been cut first.
@@ -889,10 +968,7 @@ fn metal_beyond(now: &Body, q: &Query, slab: &dyn Fibers, f: usize, side: f64, t
     Ok(false)
 }
 
-/// The shadow on the panel `name` in `slab` of what a cut took through it, from the body `now`
-/// it left and the faces it made there (`walls`, faces of `now`), as regions of the panel's
-/// parameters within a half turn of `around` round a roll. `tol`: points this near are one;
-/// `sag`: edges are read within this of their chords.
+/// [`read_shadow`], its refusal as text.
 pub(crate) fn shadow(
     now: &Body,
     q: &Query,
@@ -903,6 +979,23 @@ pub(crate) fn shadow(
     tol: f64,
     sag: f64,
 ) -> Result<Vec<Region2>, String> {
+    read_shadow(now, q, slab, walls, name, around, tol, sag).map_err(Unread::why)
+}
+
+/// The shadow on the panel `name` in `slab` of what a cut took through it, from the body `now`
+/// it left and the faces it made there (`walls`, faces of `now`), as regions of the panel's
+/// parameters within a half turn of `around` round a roll. `tol`: points this near are one;
+/// `sag`: edges are read within this of their chords.
+pub(crate) fn read_shadow(
+    now: &Body,
+    q: &Query,
+    slab: &dyn Fibers,
+    walls: &[usize],
+    name: &str,
+    around: f64,
+    tol: f64,
+    sag: f64,
+) -> Result<Vec<Region2>, Unread> {
     let rec = q.record();
     let mine: BTreeSet<usize> = walls.iter().copied().collect();
     let wall = |f: usize, face: &solidcraft_kernel::api::record::brep::Face| -> Option<Wall> {
@@ -962,7 +1055,7 @@ pub(crate) fn shadow(
         if !(near && far) {
             let level = depths.first().is_none_or(|d0| depths.iter().all(|w| (w - d0).abs() <= tol * 10.0));
             if level {
-                return Err(format!("leaves a recess in {name}: not supported yet at a slant, on a roll or in a bend"));
+                return Err(format!("leaves a recess in {name}: not supported yet at a slant, on a roll or in a bend").into());
             }
             let short = format!(
                 "{} and don't run through it on {name}: not supported yet (a rounded or chamfered face edge, a drill point)",
@@ -975,23 +1068,34 @@ pub(crate) fn shadow(
             let went_through =
                 ends && near != far && (runs_on_to(now, q, slab, f, other, tol, sag)? || !metal_beyond(now, q, slab, f, other, tol, sag)?);
             if !went_through {
-                return Err(short);
+                return Err(short.into());
             }
             stops_short.get_or_insert(short);
         }
     }
-    let sheet_outline = if has_boundary {
-        let slanted =
-            || stops_short.clone().unwrap_or_else(|| format!("reaches the edge of {name}: not supported yet at a slant, on a roll or across a bend"));
+    let slanted =
+        || stops_short.clone().unwrap_or_else(|| format!("reaches the edge of {name}: not supported yet at a slant, on a roll or across a bend"));
+    // The outline a cut that runs out through it is closed along.
+    let sheet_outline: Option<Vec<Region2>> = if !has_boundary {
+        None
+    } else if let Some(roll) = r.slab.roll() {
+        // The walls that reach it; the others lie inside the roll and may lean.
+        let at_outline = edges.iter().filter_map(|e| match e.kind {
+            Kind::Boundary { wall } => Some(wall),
+            _ => None,
+        });
+        if !square_through_roll(now, at_outline, &roll, tol * 10.0) {
+            return Err(slanted().into());
+        }
+        Some(vec![roll.outline.clone()])
+    } else {
         let Some((sheet_pieces, panel_normals)) = r.slab.boundary_closure() else {
-            return Err(slanted());
+            return Err(slanted().into());
         };
         if !walls_aligned(now, walls, &panel_normals) {
-            return Err(slanted());
+            return Err(slanted().into());
         }
-        Some(sheet_pieces)
-    } else {
-        None
+        Some(sheet_pieces.iter().map(|(_, region)| region.clone()).collect())
     };
     for edge in &mut edges {
         r.corners(edge)?;
@@ -1088,7 +1192,7 @@ pub(crate) fn shadow(
             pieces.push(Piece(pts, segs, edge.kind.wall()));
         }
     }
-    let loops = assemble(&r, pieces, around, sheet_outline)?;
+    let loops = assemble(&r, pieces, around, sheet_outline.as_deref())?;
     let regions = nest(loops)?;
     // The holes the walls leave in both faces lie within the shadow, or, where a wall is one face
     // with an older cut's, along an edge the sheet already had (#40692).
@@ -1101,12 +1205,13 @@ pub(crate) fn shadow(
                 let at = Vec2::new(at.x, at.y + if slab.angular() { ((around - at.y) / TAU).round() * TAU } else { 0.0 });
                 let near = regions.iter().any(|g| region_holds(g, at) || outline_distance(g, at) <= near_rim);
                 let mut on_an_old_edge = || {
-                    let old = before
-                        .get_or_insert_with(|| sheet_outline.and_then(|pieces| flat_outline(&r, pieces, &String::new).ok()).unwrap_or_default());
+                    let old = before.get_or_insert_with(|| {
+                        sheet_outline.as_deref().and_then(|regions| flat_outline(&r, regions, &String::new).ok()).unwrap_or_default()
+                    });
                     old.iter().any(|g| outline_distance(g, at) <= near_rim)
                 };
                 if !near && !on_an_old_edge() {
-                    return Err(format!("its walls on {name} overlap in the flat: not supported yet"));
+                    return Err(format!("its walls on {name} overlap in the flat: not supported yet").into());
                 }
             }
         }
@@ -1120,7 +1225,7 @@ pub(crate) fn around(region: &Region2) -> f64 {
     ys.iter().sum::<f64>() / ys.len().max(1) as f64
 }
 
-/// Those of `walls` that lie in the panel `region` of `slab`: every point of their edges within
+/// Those of `walls` that lie in the panel `region` of `slab`: every point read of their edges within
 /// the thickness and on the region, or on its outline within `near`. A wall that isn't a face of
 /// `q`'s record is [`crate::DocError::Missing`].
 pub(crate) fn within(q: &Query, slab: &Slab, region: &Region2, walls: &[usize], near: f64, sag: f64) -> DocResult<Vec<usize>> {
@@ -1134,7 +1239,13 @@ pub(crate) fn within(q: &Query, slab: &Slab, region: &Region2, walls: &[usize], 
     let mut out = Vec::new();
     for &f in walls {
         let inside = face_loops(q, f)?.iter().all(|l| match l {
-            TopoLoop::Edges(edges) => edges.iter().all(|oe| q.edge_points(oe.0 as usize, sag).is_some_and(|pts| pts.iter().all(|(_, p)| on(*p)))),
+            // A straight edge's points are its ends: its middle says whether it runs across a
+            // corner outside the region (#37307).
+            TopoLoop::Edges(edges) => edges.iter().all(|oe| {
+                let e = oe.0 as usize;
+                let middle = q.edge_interval(e).and_then(|[a, b]| q.edge_at(e, 0.5 * (a + b)));
+                middle.is_none_or(|(p, _)| on(p)) && q.edge_points(e, sag).is_some_and(|pts| pts.iter().all(|(_, p)| on(*p)))
+            }),
             TopoLoop::Vertex(_) => true,
         });
         if inside {
@@ -1152,13 +1263,26 @@ fn outline_distance(g: &Region2, p: Vec2) -> f64 {
         .fold(f64::INFINITY, f64::min)
 }
 
+/// How far (radians) a wall's direction may be off square or parallel to what it is read against.
+const ALIGN_TOL: f64 = 1e-4;
+
+/// Whether each of `walls` is a plane that runs square through `roll`: square to its axis, or
+/// holding it, within `near`.
+fn square_through_roll(now: &Body, mut walls: impl Iterator<Item = usize>, roll: &Roll, near: f64) -> bool {
+    let at = |v: Vec3| [v.x, v.y, v.z];
+    walls.all(|f| match face_surface(now, f) {
+        Some(FaceSurface::Plane { normal, point }) => {
+            plane_square_through_wall(at(point), at(normal.vec()), at(roll.origin), at(roll.axis), ALIGN_TOL, near)
+        }
+        _ => false,
+    })
+}
+
 /// Whether every cut wall is aligned with at least one flat panel's normal (either square to
 /// it or parallel to it), distinguishing prism/extrude notches across bends from genuinely
 /// slanted 3D cuts across a bend edge. Each wall's direction (a plane's normal, a cylinder's
 /// axis) is tested by [`square_or_parallel_to_any`].
 fn walls_aligned(now: &Body, walls: &[usize], panel_normals: &[Vec3]) -> bool {
-    // How far (radians) a direction may be off square or parallel to a panel's normal.
-    const ALIGN_TOL: f64 = 1e-4;
     if panel_normals.is_empty() {
         return false;
     }
@@ -1173,7 +1297,7 @@ fn walls_aligned(now: &Body, walls: &[usize], panel_normals: &[Vec3]) -> bool {
 
 /// The pieces joined end to end into closed outlines in the panel's parameters, closing open
 /// chains reaching the sheet's outer boundary when `sheet_outline` is given.
-fn assemble(r: &Reader, pieces: Vec<Piece>, around: f64, sheet_outline: Option<&[(Carrier<'_>, Region2)]>) -> Result<Vec<Loop2>, String> {
+fn assemble(r: &Reader, pieces: Vec<Piece>, around: f64, sheet_outline: Option<&[Region2]>) -> Result<Vec<Loop2>, Unread> {
     let name = r.name;
     let broken = || format!("the cut's outline on {name} can't be followed round");
     // The pieces' ends, as points one within the edges' tolerance; a piece all within it is a
@@ -1184,7 +1308,7 @@ fn assemble(r: &Reader, pieces: Vec<Piece>, around: f64, sheet_outline: Option<&
     let mut ends: Vec<[usize; 2]> = Vec::new();
     for Piece(p, ..) in &pieces {
         let mut end = [0; 2];
-        let (Some(&first), Some(&last)) = (p.first(), p.last()) else { return Err(broken()) };
+        let (Some(&first), Some(&last)) = (p.first(), p.last()) else { return Err(broken().into()) };
         for (slot, x) in end.iter_mut().zip([first, last]) {
             *slot = match nodes.iter().position(|n| n.dist(x) <= join) {
                 Some(i) => i,
@@ -1205,7 +1329,7 @@ fn assemble(r: &Reader, pieces: Vec<Piece>, around: f64, sheet_outline: Option<&
     }
     let valid_degrees = if sheet_outline.is_some() { degree.iter().all(|d| matches!(*d, 1 | 2)) } else { degree.iter().all(|d| *d == 2) };
     if !valid_degrees {
-        return Err(broken());
+        return Err(broken().into());
     }
     let mut used = vec![false; pieces.len()];
     let (mut loops, mut junctions) = (Vec::new(), Vec::new());
@@ -1213,8 +1337,8 @@ fn assemble(r: &Reader, pieces: Vec<Piece>, around: f64, sheet_outline: Option<&
     let mut open_chains: Vec<(Vec<Seg2>, Vec<Vec2>, Vec2)> = Vec::new();
 
     // Open paths starting at degree-1 endpoints (ending at another degree-1 endpoint).
-    if let Some(sheet_pieces) = sheet_outline.filter(|_| degree.contains(&1)) {
-        let outline = flat_outline(r, sheet_pieces, &broken)?;
+    if let Some(regions) = sheet_outline.filter(|_| degree.contains(&1)) {
+        let outline = flat_outline(r, regions, &broken)?;
         for start_node in 0..nodes.len() {
             if degree.get(start_node) != Some(&1) {
                 continue;
@@ -1228,7 +1352,7 @@ fn assemble(r: &Reader, pieces: Vec<Piece>, around: f64, sheet_outline: Option<&
                 // What of it runs along an edge the sheet already had is no part of this cut's
                 // outline (a wall in one plane with an older cut's is one face with it, #40692).
                 segs = cad_geom::loop_close::without_runs_along(segs, &outline, r.tol);
-                let probe = orient_open_chain(r, &pieces, &cycle, &mut segs, &broken)?;
+                let probe = orient_open_chain(r, &pieces, &cycle, &mut segs, around, &broken)?;
                 chain_juncs.extend(segs.first().map(Seg2::start));
                 chain_juncs.extend(segs.last().map(Seg2::end));
                 open_chains.push((segs, chain_juncs, probe));
@@ -1249,14 +1373,14 @@ fn assemble(r: &Reader, pieces: Vec<Piece>, around: f64, sheet_outline: Option<&
         let [first, _] = *nth(&ends, start, "outline piece")?;
         let (cycle, at) = walk_chain(start, first, &ends, &mut used, &broken)?;
         if at != first {
-            return Err(broken());
+            return Err(broken().into());
         }
         if let Some((segs, mut c_juncs)) = cycle_to_segs(r, &pieces, &cycle, true, around, &broken)? {
             junctions.append(&mut c_juncs);
             loops.push(Loop2 { segs });
         }
     }
-    crossed(&loops, &junctions, r.tol).map_or(Ok(loops), |_| Err(format!("its walls on {name} overlap in the flat: not supported yet")))
+    crossed(&loops, &junctions, r.tol).map_or(Ok(loops), |_| Err(format!("its walls on {name} overlap in the flat: not supported yet").into()))
 }
 
 /// Walk connected pieces starting from piece `start` entering at node `first`, returning the
@@ -1371,7 +1495,9 @@ fn cycle_to_segs(
     }
     let first = runs.first().and_then(Run::start).ok_or_else(broken)?;
     let finish = runs.last().and_then(Run::end).ok_or_else(broken)?;
-    if r.slab.angular() && (first.y - finish.y).abs() > 1.0 {
+    // An open chain ends on the outline, at whatever angle of a roll; a closed one back where it
+    // started, or a turn on from there.
+    if closed && r.slab.angular() && (first.y - finish.y).abs() > 1.0 {
         return Err(format!("cuts all round {}: not supported yet", r.name));
     }
     if closed {
@@ -1446,6 +1572,7 @@ fn orient_open_chain(
     pieces: &[Piece],
     cycle: &[(usize, bool)],
     segs: &mut Vec<Seg2>,
+    around: f64,
     broken: &dyn Fn() -> String,
 ) -> Result<Vec2, String> {
     let h = (r.step * 0.05).max(r.tol * 100.0).min(0.05);
@@ -1468,7 +1595,9 @@ fn orient_open_chain(
         for pt in interior {
             let Some((on, n)) = r.onto(f, pt, reach) else { continue };
             let (Some(from), Some(to)) = (r.slab.depth(on), r.slab.depth(on + n * h)) else { continue };
-            steps.push([from.at, to.at]);
+            // Round a roll, on the turn the chain is drawn on.
+            let turn = |at: Vec2| if r.slab.angular() { on_turn_near(at, around) } else { at };
+            steps.push([turn(from.at), turn(to.at)]);
         }
     }
     // A step from a stretch taken off the chain lies in an older cut, and tells nothing of this one.
@@ -1479,29 +1608,29 @@ fn orient_open_chain(
     orient_chain(segs, &steps, h).map_err(|_| broken())
 }
 
-/// The outline of the flat: the union of `sheet_pieces`' regions.
-fn flat_outline(r: &Reader, sheet_pieces: &[(Carrier<'_>, Region2)], broken: &dyn Fn() -> String) -> Result<Vec<Region2>, String> {
-    let raw: Vec<Region2> = sheet_pieces.iter().map(|(_, reg)| reg.clone()).filter(|reg| !reg.outer.segs.is_empty()).collect();
+/// The sheet's outline in the chart: the union of `regions` (the flat's pieces, or one roll's own).
+fn flat_outline(r: &Reader, regions: &[Region2], broken: &dyn Fn() -> String) -> Result<Vec<Region2>, String> {
+    let raw: Vec<Region2> = regions.iter().filter(|reg| !reg.outer.segs.is_empty()).cloned().collect();
     if raw.is_empty() {
         return Err(broken());
     }
     if raw.len() == 1 { Ok(raw) } else { planar_regions_boolean(&raw[..1], &raw[1..], BoolOp::Union, r.tol).map_err(|_| broken()) }
 }
 
-/// Close open chains ending on the sheet's outer boundary along the `outline` of the flat, its
-/// loops walked by [`close_chains`]. Each chain comes with a
+/// Close open chains ending on the sheet's outlines, its outer one and its openings', along
+/// `outline` in the chart, its loops walked by [`close_chains`]. Each chain comes with a
 /// point of the hole beside it, which the outline it closes must hold: else the chain was closed
-/// round the material, and the cut is refused.
+/// round the material. Chains that do not close so are [`Unread::Open`].
 fn close_open_chains(
     r: &Reader,
     outline: &[Region2],
     chains: Vec<(Vec<Seg2>, Vec<Vec2>, Vec2)>,
     broken: &dyn Fn() -> String,
-) -> Result<(Vec<Loop2>, Vec<Vec2>), String> {
+) -> Result<(Vec<Loop2>, Vec<Vec2>), Unread> {
     let max_snap = (r.tol * 100.0).max(r.sag * 2.0);
     let mut junctions: Vec<Vec2> = chains.iter().flat_map(|(_, juncs, _)| juncs.iter().copied()).collect();
     let open: Vec<OpenChain> = chains.into_iter().map(|(segs, _, probe)| OpenChain { segs, probe }).collect();
-    let closed = close_chains(&open, outline, max_snap).map_err(|_| broken())?;
+    let closed = close_chains(&open, outline, max_snap).map_err(|_| Unread::Open(broken()))?;
     junctions.extend(closed.ends.iter().flatten().copied());
     Ok((closed.loops, junctions))
 }

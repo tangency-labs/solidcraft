@@ -1107,7 +1107,10 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
     if owns_tools {
         view_tools::set_balloon_tip_cursor(ui, hovered_balloon_tip.is_some());
     }
-    let first_lines = waiting_views(&painter, &at, &drawing, &view);
+    // Only asked where a view has no lines yet: a held drawing opened from its file (#41094).
+    let undrawn = undrawn_views(&view);
+    let held = !undrawn.is_empty() && app.session.drawing_is_held();
+    say_undrawn(&painter, &at, &drawing, &undrawn, held);
     // Views a deferred drawing holds stay out of date without being worked on: their words say so.
     let waiting = view.stale.len() + view.stale_dimensions.len();
     if working {
@@ -1141,7 +1144,8 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
         "lines": colours[1..].iter().copied().map(hex).collect::<Vec<_>>(),
         "generation": view.generation,
         "views": states,
-        "waiting_views": first_lines.iter().copied().map(encode).collect::<Vec<_>>(),
+        "waiting_views": undrawn.iter().copied().map(encode).collect::<Vec<_>>(),
+        "waiting_for_update": held,
         "pictures": app.drawing_workspace.page.pictures.inspect(),
         "working": working,
         "hover": hit.map(|h| json!({"object": encode(h.object), "kind": kind_name(h.kind), "on_edge": h.on_edge, "lit": lit.contains(&h.object)})),
@@ -1245,7 +1249,7 @@ fn view_states(
     let mut said = Vec::new();
     for state in views {
         let out_of_date = stale.contains(&state.view);
-        let words = words(&state.status, out_of_date);
+        let words = words(&state.status, state.left_out.as_ref(), out_of_date);
         let colour = match &state.status {
             Status::Drawn => t.warning,
             Status::Placeholder(_) => t.text_dim,
@@ -1287,46 +1291,63 @@ fn view_states(
 /// A view's state in words on a chip above its box `r`, for every state alike.
 fn say(painter: &egui::Painter, r: Rect, text: String, colour: Color32, view: u64) {
     let t = Tokens::get();
-    let galley = painter.layout_no_wrap(text, egui::FontId::proportional(t.font_label), colour);
-    let at = r.left_top() + vec2(t.space_4, -(galley.size().y + t.space_8));
+    // A backend diagnostic can be wider than the space to the right of this view.
+    let clip = painter.clip_rect().shrink(t.space_4);
+    let galley = painter.layout(text, egui::FontId::proportional(t.font_label), colour, clip.width().max(1.0));
+    let mut at = r.left_top() + vec2(t.space_4, -(galley.size().y + t.space_8));
+    if r.intersects(clip) {
+        at.x = at.x.min(clip.right() - galley.size().x).max(clip.left());
+        if at.y < clip.top() && r.bottom() + t.space_8 + galley.size().y <= clip.bottom() {
+            at.y = r.bottom() + t.space_8;
+        }
+    }
     let chip = Rect::from_min_size(at, galley.size()).expand2(vec2(t.space_4, t.space_2));
     painter.rect_filled(chip, chip.height() / 2.0, t.panel);
     painter.galley(at, galley, colour);
     crate::scenario::publish_rect(&format!("sheet:view:{}:state", solidcraft_engine::doc::ids::encode(view)), chip);
 }
 
-/// The views placed on the sheet whose first lines are still being worked out: each says
-/// "Projecting…" at its place on the sheet, from the frame it is placed, so a view that takes long
-/// is never silence. Their ids, for `ui.inspect`. Where it says so is the view's centre, which the
-/// drawing has without measuring anything: the window never works a view's extents out for it. A
-/// view drawn before keeps its last lines and says Needs update instead ([`view_states`]).
-fn waiting_views(
-    painter: &egui::Painter,
-    at: &OnScreen,
-    drawing: &solidcraft_engine::doc::drawing::Drawing,
-    view: &drawing_scene::SheetView,
-) -> Vec<u64> {
+/// The views placed on the sheet that have no lines yet. Their ids, for `ui.inspect` too.
+fn undrawn_views(view: &drawing_scene::SheetView) -> Vec<u64> {
+    view.stale.iter().copied().filter(|id| !view.objects.iter().any(|o| o.kind == ObjectKind::View && o.object == *id)).collect()
+}
+
+/// Each of the `undrawn` views says "Projecting…" at its place on the sheet, from the frame it is
+/// placed, so a view that takes long is never silence. In a deferred drawing that is `held`, nobody
+/// is working on it: it says Needs update, as a held view that has its last lines does
+/// ([`view_states`]). Where it says so is the view's centre, which the drawing has without
+/// measuring anything: the window never works a view's extents out for it.
+fn say_undrawn(painter: &egui::Painter, at: &OnScreen, drawing: &solidcraft_engine::doc::drawing::Drawing, undrawn: &[u64], held: bool) {
     let t = Tokens::get();
-    let waiting: Vec<u64> =
-        view.stale.iter().copied().filter(|id| !view.objects.iter().any(|o| o.kind == ObjectKind::View && o.object == *id)).collect();
-    for id in &waiting {
+    let (text, colour) = if held {
+        (format!("⟳ {}", tr!("ui.sheet_page.needs_update")), t.warning)
+    } else {
+        (tr!("ui.sheet_page.projecting").to_owned(), t.text_dim)
+    };
+    for id in undrawn {
         let Ok(centre) = drawing.view_centre(*id) else { continue };
         // The words alone, on the chip the other states use: no outline round an empty place.
         let place = Rect::from_center_size(at.screen(centre), egui::Vec2::ZERO);
-        say(painter, place, tr!("ui.sheet_page.projecting").to_owned(), t.text_dim, *id);
+        say(painter, place, text.clone(), colour, *id);
     }
-    waiting
 }
 
-/// What is said beside a view: why it draws nothing, and whether it needs an update (D26's
-/// "Needs update"). Nothing for a
-/// view drawn and current.
-pub(crate) fn words(status: &Status, out_of_date: bool) -> Vec<String> {
+/// What is missing from a view, why it draws nothing, and whether it needs an update.
+fn words(status: &Status, left_out: Option<&drawing_scene::ViewOmission>, out_of_date: bool) -> Vec<String> {
     let mut words = Vec::new();
     match status {
-        Status::Drawn => {}
+        Status::Drawn => match left_out {
+            Some(drawing_scene::ViewOmission::Tessellation(why)) => {
+                words.push(tr!("ui.sheet_page.left_out", reason = &crate::i18n::tr_diagnostic(why)))
+            }
+            Some(drawing_scene::ViewOmission::PerforationLimit(count)) => {
+                words.push(tr!("ui.sheet_page.perforation_limit", count = &count.to_string()))
+            }
+            Some(drawing_scene::ViewOmission::Perforations(_)) => words.push(tr!("ui.sheet_page.perforations_invalid").to_owned()),
+            None => {}
+        },
         Status::Placeholder(why) => words.push(tr!("ui.sheet_page.placeholder", reason = &why.to_string())),
-        Status::Failed(why) => words.push(tr!("ui.sheet_page.failed", reason = why)),
+        Status::Failed(why) => words.push(tr!("ui.sheet_page.failed", reason = &crate::i18n::tr_diagnostic(why))),
     }
     if out_of_date {
         words.push(tr!("ui.sheet_page.needs_update").to_owned());

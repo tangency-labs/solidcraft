@@ -310,7 +310,11 @@ pub fn text_button(ui: &mut Ui, label: &str, enabled: bool) -> Response {
 pub fn keyboard(ctx: &egui::Context, ok_enabled: bool) -> Action {
     if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
         Action::Cancel
-    } else if ok_enabled && ctx.memory(|m| m.focused().is_none()) && ctx.input(|i| i.key_pressed(egui::Key::Enter)) {
+    } else if ok_enabled
+        && ctx.memory(|m| m.focused().is_none())
+        && ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Key { key: egui::Key::Enter, pressed: true, repeat: false, .. })))
+        && !super::number_owned_enter(ctx)
+    {
         Action::Ok
     } else {
         Action::None
@@ -845,6 +849,18 @@ pub fn native_button_focus(ui: &Ui, response: &Response, rect: egui::Rect) -> eg
     egui::Shape::rect_stroke(rect, Tokens::get().radius_sm, visuals.bg_stroke, egui::StrokeKind::Inside)
 }
 
+/// The outline of a button that paints its own frame while it has the keyboard focus. On a button
+/// filled with the accent (`filled`) it lies inside the edge, in the colour of the label.
+/// Tokens: form_primary, on_accent, control_radius, space_2.
+fn painted_button_focus(ui: &Ui, response: &Response, rect: egui::Rect, filled: bool) {
+    if !(response.enabled() && response.has_focus()) {
+        return;
+    }
+    let t = Tokens::get();
+    let (rect, ink) = if filled { (rect.shrink(t.space_2), t.on_accent) } else { (rect, t.form_primary) };
+    ui.painter().rect_stroke(rect, t.control_radius, egui::Stroke::new(1.5, ink), egui::StrokeKind::Inside);
+}
+
 fn button_widget(label: egui::WidgetText, options: Button) -> impl egui::Widget {
     move |ui: &mut Ui| {
         let widget = match options {
@@ -1012,7 +1028,8 @@ pub fn action_menu(ui: &mut Ui, label: &str, items: &[super::Item]) -> Option<su
 
 /// Borderless compact table actions. Existing star glyphs keep their identities; arrows
 /// use the kit chevron rather than a font-dependent triangle. Tokens: form_close_size,
-/// space_4, control_radius, form_primary/dim/ink, selected_bg, hover, font_label.
+/// space_4, control_radius, form_primary/dim/ink, selected_bg, hover, font_label; form_primary
+/// outlines the button with the keyboard focus.
 pub fn compact_button(ui: &mut Ui, glyph: &str, tooltip: &str, enabled: bool, selected: bool) -> Response {
     compact_button_presentation(ui, glyph, tooltip, enabled, selected, false)
 }
@@ -1040,9 +1057,7 @@ fn compact_button_presentation(ui: &mut Ui, glyph: &str, tooltip: &str, enabled:
                 };
                 ui.painter().rect_filled(rect, t.control_radius, fill);
             }
-            if toggle && response.has_focus() {
-                ui.painter().rect_stroke(rect, t.control_radius, egui::Stroke::new(1.5, t.form_primary), egui::StrokeKind::Inside);
-            }
+            painted_button_focus(ui, &response, rect, false);
             let ink = if !ui.is_enabled() {
                 t.form_dim.gamma_multiply(0.35)
             } else if selected {
@@ -1187,6 +1202,7 @@ fn icon_label_presentation(ui: &mut Ui, label: &str, icon: Option<&str>, enabled
             if primary { egui::Stroke::NONE } else { t.control_border_stroke(t.control_border) },
             egui::StrokeKind::Inside,
         );
+        painted_button_focus(ui, &response, rect, primary);
         let mut left = rect.left()
             + if primary {
                 t.space_16

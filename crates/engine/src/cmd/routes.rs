@@ -936,7 +936,7 @@ fn rounded_guide(hit: &EdgeHit<'_>, face: usize, given: Option<f64>, cmd: &str) 
 /// The Cable feature and its placement digest read the design, not a flexible copy's pose.
 /// Do not preview or pull against a different placement from the one shown and checked.
 /// Uncaptured moves and exploded views are still ignored, not grounds for refusal.
-fn check_preview_pose(s: &Session, route: &CableRoute, cmd: &str) -> Result<()> {
+pub(super) fn check_preview_pose(s: &Session, route: &CableRoute, cmd: &str) -> Result<()> {
     if s.doc.assembly.poses.is_empty() {
         return Ok(());
     }
@@ -1033,6 +1033,7 @@ pub(super) fn accept(s: &mut Session, p: &Value) -> Result<Value> {
         spans: solved.spans.into_iter().map(|span| AcceptedSpan { length_mm: span.length_mm, points: span.points }).collect(),
         anchors: placed.iter().map(|&(point, _)| point).collect(),
         directions: placed.iter().map(|&(_, direction)| direction).collect(),
+        first_axes: route.first_part_frame(&s.doc, &placed).map(|f| [f.x, f.y]),
     };
     let reply = RouteAccepted { route: route.id, name: route.name.clone(), spans: accepted.spans.len(), length_mm, param_warnings: Vec::new() };
     if route.accepted.as_ref() != Some(&accepted) {
