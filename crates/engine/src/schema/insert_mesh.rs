@@ -14,7 +14,9 @@
 //! - `names` and `folder` are read only when `up` is given for a glTF file: the handler checks
 //!   them there, as it does for a STEP file, and they change nothing for a mesh;
 //! - `units` is read whatever the file (a glTF or 3MF file is refused it afterwards, which the
-//!   handler says).
+//!   handler says);
+//! - `geometry` is read only for an OpenUSD file (any other file is refused it with the
+//!   handler's own message).
 //!
 //! A value of the wrong type that the handler reads as if the key were left out (a `name` that is
 //! not text) is refused by the contract, as schemas.md has it: that difference is what warn and
@@ -28,6 +30,7 @@ use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
+use solidcraft_io::formats;
 
 use super::check::{located, whole};
 use super::types::{not_blank_pattern, whitespace_class};
@@ -119,8 +122,8 @@ fn unit_names() -> String {
 pub struct InsertMeshKeys {
     // Optional in the type and required in the schema (`path_required`): left out, the handler
     // refuses it with its own message.
-    /// The file to insert: `.3mf`, `.stl`, `.obj`, `.ply` (with faces), `.glb` or `.gltf` (any
-    /// case), not blank and fewer than 4096 UTF-8 bytes. Any other kind of file is refused. Its
+    /// The file to insert: `.3mf`, `.stl`, `.obj`, `.ply` (with faces), `.glb`, `.gltf`, or
+    /// OpenUSD's `.usd`, `.usda`, `.usdc` or `.usdz` (any case), not blank and fewer than 4096 UTF-8 bytes. Any other kind of file is refused. Its
     /// meshes join the design as mesh bodies in a new component, placed in the active component.
     #[serde(default, deserialize_with = "path_key", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "String")]
@@ -129,24 +132,25 @@ pub struct InsertMeshKeys {
     /// without its extension.
     #[serde(default)]
     pub name: Option<String>,
-    /// For a glTF file only (any other file is refused it): `y` (the default: glTF has Y up)
-    /// turns the import's component a quarter turn about X, so Y becomes Z, and the reply gives
-    /// its occurrence as `stand_up`; `z` keeps the file's axes. Any case.
+    /// For a glTF or OpenUSD file only (any other file is refused it): `y` turns the import's
+    /// component a quarter turn about X, so Y becomes Z, and the reply gives its occurrence as
+    /// `stand_up`; `z` keeps the file's axes. Any case. Default: `y` for glTF (glTF has Y up), and
+    /// for OpenUSD the axis the file says is up (Y when it says nothing).
     #[serde(default, deserialize_with = "up_key", skip_serializing_if = "Option::is_none")]
     pub up: Option<UpAxis>,
-    /// Read only when `up` is given for a glTF file, where it is checked and changes nothing:
-    /// `auto`, `solid`, `product` or `instance`, in any case. It is how a STEP file's bodies are
+    /// Read only when `up` is given for a glTF or OpenUSD file, where it is checked and changes
+    /// nothing: `auto`, `solid`, `product` or `instance`, in any case. It is how a STEP file's bodies are
     /// named (`file.insert_step`).
     #[serde(default, deserialize_with = "names_key", skip_serializing_if = "Option::is_none")]
     pub names: Option<StepNamesParam>,
-    /// Read only when `up` is given for a glTF file, where it is checked and changes nothing:
-    /// true or false. It is whether a STEP import goes into a history folder (`file.insert_step`).
+    /// Read only when `up` is given for a glTF or OpenUSD file, where it is checked and changes
+    /// nothing: true or false. It is whether a STEP import goes into a history folder (`file.insert_step`).
     #[serde(default, deserialize_with = "folder_key", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Option<bool>")]
     pub folder: Option<bool>,
     /// For an STL, OBJ or PLY file: the unit its coordinates are in, scaled to millimetres as the
-    /// file is read: `mm`, `cm`, `m`, `in` or `ft`, in any case. Default: mm. A 3MF or glTF file
-    /// states its own, and is refused `units`. The design keeps the millimetre mesh and not the
+    /// file is read: `mm`, `cm`, `m`, `in` or `ft`, in any case. Default: mm. A 3MF, glTF or
+    /// OpenUSD file states its own, and is refused `units`. The design keeps the millimetre mesh and not the
     /// unit, so insert the file again to try another.
     #[serde(default, deserialize_with = "units_key", skip_serializing_if = "Option::is_none")]
     pub units: Option<MeshUnits>,
@@ -164,6 +168,41 @@ pub struct InsertMeshKeys {
     #[serde(default, deserialize_with = "crease_angle_key", skip_serializing_if = "Option::is_none")]
     #[schemars(range(min = 0.0, max = 180.0))]
     pub crease_angle_degrees: Option<f64>,
+    /// For an OpenUSD file only (any other file is refused it): what it brings in. `meshes` (the
+    /// default) reads its meshes as mesh bodies, as before; `exact` reads its exact B-rep where it
+    /// has one (a `BrepArray`'s solids and shells) as B-rep bodies of an Import
+    /// feature, and only its meshes with no B-rep as mesh bodies, the reply saying `geometry:
+    /// "exact"` (`crease_angle_degrees` is refused with it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub geometry: Option<GeometryParam>,
+}
+
+/// `geometry` of `file.insert_mesh` and `doc.open` for an OpenUSD file: `meshes` or `exact`, read
+/// as the handler reads it.
+#[derive(Clone, Copy, Debug)]
+pub struct GeometryParam(pub solidcraft_io::UsdGeometry);
+
+impl<'de> Deserialize<'de> for GeometryParam {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        Value::deserialize(d)?
+            .as_str()
+            .and_then(solidcraft_io::UsdGeometry::parse)
+            .map(GeometryParam)
+            .ok_or_else(|| D::Error::custom(whole(crate::cmd::GEOMETRY_MESSAGE)))
+    }
+}
+
+impl JsonSchema for GeometryParam {
+    fn schema_name() -> Cow<'static, str> {
+        "GeometryParam".into()
+    }
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        json_schema!({
+            "description": "For an OpenUSD file: meshes (the default) reads its meshes as mesh bodies; exact reads its exact B-rep where it has one as B-rep bodies of an Import feature, and only its meshes with no B-rep as mesh bodies. Matching ignores case and surrounding spaces.",
+            "type": "string",
+            "pattern": words_pattern(&["meshes", "exact"], true)
+        })
+    }
 }
 
 /// Leaves out the keys the handler does not read for this call, in the order it looks at them.
@@ -172,20 +211,25 @@ fn leave_unread(value: &mut Value) {
     let Some(path) = keys.get("path").and_then(Value::as_str).filter(|p| !p.trim().is_empty() && p.len() < 4096).map(str::to_string) else {
         return;
     };
-    if !solidcraft_io::is_mesh_path(&path) && !solidcraft_io::is_ply_path(&path) {
+    if !formats::reads_as(&path, formats::ImportTarget::Mesh) {
         // Refused for its kind before anything else is read.
-        for key in ["name", "up", "names", "folder", "units", "origin", "crease_angle_degrees"] {
+        for key in ["name", "up", "names", "folder", "units", "origin", "crease_angle_degrees", "geometry"] {
             keys.remove(key);
         }
         return;
     }
     let up_given = keys.get("up").is_some_and(|u| !u.is_null());
-    if !(up_given && solidcraft_io::is_gltf_path(&path)) {
+    let takes_up = formats::takes(&path, "up");
+    if !(up_given && takes_up) {
         keys.remove("names");
         keys.remove("folder");
     }
-    if !solidcraft_io::is_gltf_path(&path) {
+    if !takes_up {
         keys.remove("up");
+    }
+    // Any other file is refused `geometry` with the handler's own message.
+    if !formats::takes(&path, "geometry") {
+        keys.remove("geometry");
     }
 }
 
@@ -327,6 +371,95 @@ impl JsonSchema for MeshUnits {
     }
 }
 
+/// The keys `file.stl_to_step` reads. See [`StlToStepParams`], which checks them in the
+/// handler's order.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields, transform = stl_to_step_shapes)]
+pub struct StlToStepKeys {
+    /// The STL file to convert: a `.stl` path (any case), not blank and fewer than 4096 UTF-8 bytes.
+    pub input: String,
+    /// The STEP file to write: a `.step` or `.stp` path (any case), not blank and fewer than
+    /// 4096 UTF-8 bytes.
+    pub output: String,
+    /// The unit the STL's coordinates are in: `mm`, `cm`, `m`, `in` or `ft`, in any case.
+    /// Default: mm.
+    #[serde(default, deserialize_with = "units_key", skip_serializing_if = "Option::is_none")]
+    pub units: Option<MeshUnits>,
+    /// How far the converted faces may lie from the mesh, as a length expression in text, not
+    /// blank (`"0.05 mm"`). Default: 0.05 mm.
+    #[serde(default)]
+    pub tolerance: Option<String>,
+}
+
+/// The paths and the tolerance are not blank, and a path is fewer than 4096 bytes (`maxLength`
+/// counts characters, so 4095 is as close as the schema gets).
+fn stl_to_step_shapes(schema: &mut Schema) {
+    let Some(props) = schema.get_mut("properties").and_then(Value::as_object_mut) else { return };
+    for (key, longest) in [("input", Some(4095)), ("output", Some(4095)), ("tolerance", None)] {
+        let Some(shape) = props.get_mut(key).and_then(Value::as_object_mut) else { continue };
+        shape.insert("pattern".into(), not_blank_pattern().into());
+        if let Some(longest) = longest {
+            shape.insert("maxLength".into(), longest.into());
+        }
+    }
+}
+
+/// Convert an STL file to a STEP file in a temporary design, leaving the open design unchanged.
+#[derive(Debug)]
+pub struct StlToStepParams(pub StlToStepKeys);
+
+/// What the handler says first of these keys, in the order it looks at them.
+fn stl_to_step_refusal(keys: &serde_json::Map<String, Value>) -> Option<String> {
+    let path = |key: &str| keys.get(key).and_then(Value::as_str).filter(|p| crate::cmd::usable_path(p));
+    let Some(input) = path("input") else { return Some("`input` is required".into()) };
+    let Some(output) = path("output") else { return Some("`output` is required".into()) };
+    let extension = |p: &str| std::path::Path::new(p).extension().and_then(|e| e.to_str()).unwrap_or_default().to_ascii_lowercase();
+    if extension(input) != "stl" {
+        return Some("`input` must be an STL (.stl) file".into());
+    }
+    if !["step", "stp"].contains(&extension(output).as_str()) {
+        return Some("`output` must use the .step or .stp extension".into());
+    }
+    match keys.get("tolerance") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(text)) if !text.trim().is_empty() => None,
+        Some(other) => Some(format!("`tolerance` must be a length expression, not {other}")),
+    }
+}
+
+impl<'de> Deserialize<'de> for StlToStepParams {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let value = Value::deserialize(d)?;
+        if let Some(message) = value.as_object().and_then(stl_to_step_refusal) {
+            return Err(D::Error::custom(whole(message)));
+        }
+        serde_path_to_error::deserialize(&value).map(StlToStepParams).map_err(|e| D::Error::custom(located(&e)))
+    }
+}
+
+impl JsonSchema for StlToStepParams {
+    fn schema_name() -> Cow<'static, str> {
+        "StlToStepParams".into()
+    }
+    fn json_schema(generator: &mut SchemaGenerator) -> Schema {
+        let mut schema = StlToStepKeys::json_schema(generator);
+        schema.insert("description".into(), "Convert an STL file to a STEP file in a temporary design, leaving the open design unchanged.".into());
+        schema
+    }
+}
+
+/// What `file.stl_to_step` returns.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct StlToStepResult {
+    /// The STEP file written, with its size and the export's warnings.
+    #[serde(flatten)]
+    pub export: super::file::ExportResult,
+    /// The STL file read, as given.
+    pub input: String,
+    /// The mesh bodies converted, by name.
+    pub converted_bodies: Vec<String>,
+}
+
 /// What `file.insert_mesh` returns.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct MeshInserted {
@@ -351,9 +484,9 @@ pub struct MeshInserted {
     /// How many components were made below it (a glTF file's nodes). Only when there are some.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subcomponents: Option<usize>,
-    /// How many rigid joints hold its contents together. Only when `subcomponents` is given.
+    /// How many occurrences its rigid group holds together. Only when `subcomponents` is given.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub rigid_joints: Option<usize>,
+    pub rigid_members: Option<usize>,
     /// With `origin`: the shift, [x, y, z] in mm, that moved the import to the origin; absent
     /// when it was not moved.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -364,11 +497,11 @@ pub struct MeshInserted {
     /// For a glTF file stood up from Y up to Z up: the occurrence that was turned.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stand_up: Option<u64>,
+    /// `exact` when an OpenUSD file was read for its exact geometry (`geometry: "exact"`): the
+    /// feature is then an Import feature, its B-reps B-rep bodies. Absent for meshes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub geometry: Option<String>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
 }
-
-#[cfg(test)]
-#[path = "insert_mesh_tests.rs"]
-mod tests;

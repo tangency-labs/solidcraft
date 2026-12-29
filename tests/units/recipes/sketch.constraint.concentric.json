@@ -1,0 +1,160 @@
+[
+  {
+    "call": {
+      "command": "sketch.constraint.concentric",
+      "params": {
+        "a": {
+          "edge": [
+            203.2,
+            25.4,
+            "$V"
+          ]
+        },
+        "b": "c1"
+      }
+    },
+    "field": ".a<SketchOperand>.edge",
+    "read": {
+      "path": "dof",
+      "query": {
+        "command": "sketch.inspect",
+        "params": {}
+      }
+    },
+    "recorded": {
+      "number": "taken",
+      "reads": {
+        "number": 1.0,
+        "text": "refused",
+        "unit": "refused"
+      },
+      "text": "refused",
+      "units": "takes no units",
+      "why": "call step 1 (sketch.constraint.concentric): invalid parameters for `sketch.constraint.concentric`: cannot project {\"edge\":[203.2,25.4,\"0.25 in\"]}"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "4 in",
+          "length": "4 in",
+          "width": "4 in"
+        }
+      },
+      {
+        "command": "solid.cylinder",
+        "params": {
+          "base": [
+            "8 in",
+            0,
+            0
+          ],
+          "height": "4 in",
+          "radius": "1 in"
+        }
+      },
+      {
+        "command": "sketch.create",
+        "params": {
+          "plane": "XY"
+        }
+      },
+      {
+        "command": "sketch.circle.center",
+        "params": {
+          "center": [
+            "1 in",
+            "1 in"
+          ],
+          "id": "c1",
+          "radius": "0.5 in"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "sketch.constraint.concentric",
+      "params": {
+        "a": {
+          "vertex": [
+            "$V",
+            0,
+            0
+          ]
+        },
+        "b": "c1"
+      }
+    },
+    "field": ".a<SketchOperand>.vertex",
+    "read": {
+      "path": "dof",
+      "query": {
+        "command": "sketch.inspect",
+        "params": {}
+      }
+    },
+    "recorded": {
+      "number": "taken",
+      "reads": {
+        "number": 1.0,
+        "text": "refused",
+        "unit": "refused"
+      },
+      "text": "refused",
+      "units": "takes no units",
+      "why": "call step 1 (sketch.constraint.concentric): invalid parameters for `sketch.constraint.concentric`: cannot project {\"vertex\":[\"0.25 in\",0,0]}"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "4 in",
+          "length": "4 in",
+          "width": "4 in"
+        }
+      },
+      {
+        "command": "solid.cylinder",
+        "params": {
+          "base": [
+            "8 in",
+            0,
+            0
+          ],
+          "height": "4 in",
+          "radius": "1 in"
+        }
+      },
+      {
+        "command": "sketch.create",
+        "params": {
+          "plane": "XY"
+        }
+      },
+      {
+        "command": "sketch.circle.center",
+        "params": {
+          "center": [
+            "1 in",
+            "1 in"
+          ],
+          "id": "c1",
+          "radius": "0.5 in"
+        }
+      }
+    ],
+    "value": 0.25
+  }
+]

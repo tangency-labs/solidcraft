@@ -6,7 +6,10 @@
 //! lines where they are visible; edges above it are thick black lines drawn over
 //! everything.
 
+use std::collections::{HashMap, HashSet};
+
 use crate::body::{EdgeInfo, Mesh};
+use solidcore::math::det;
 
 /// The view direction: the azimuth turns about z, the elevation tilts towards z (degrees).
 #[derive(Clone, Copy)]
@@ -18,8 +21,8 @@ pub struct View {
 impl View {
     /// `p` as (right, down, depth), depth growing away from the viewer.
     pub fn project(self, p: [f64; 3]) -> [f64; 3] {
-        let (sa, ca) = self.azimuth.to_radians().sin_cos();
-        let (se, ce) = self.elevation.to_radians().sin_cos();
+        let (sa, ca) = det::sin_cos(self.azimuth.to_radians());
+        let (se, ce) = det::sin_cos(self.elevation.to_radians());
         let [x, y, z] = p;
         let across = ca * x - sa * y;
         let along = sa * x + ca * y;
@@ -32,6 +35,59 @@ pub struct Style {
     pub highlight: Vec<usize>,
     pub see_through: Vec<usize>,
     pub edges_above: f64,
+    /// Between two highlighted faces, an edge where they meet within this angle (degrees) is not
+    /// drawn, so a surface built of several smooth faces shows as one. 0 draws every edge.
+    pub smooth_highlight: f64,
+}
+
+/// Whether `e` lies between two highlighted faces that meet smoothly along it: the triangles of
+/// the two faces nearest the edge's middle face the same way within `style.smooth_highlight`.
+fn smooth(
+    e: &EdgeInfo,
+    mesh: &Mesh,
+    triangles_of: &HashMap<usize, Vec<usize>>,
+    style: &Style,
+) -> bool {
+    let [first, second] = e.faces.as_slice() else {
+        return false;
+    };
+    let Some(&middle) = e.points.get(e.points.len() / 2) else {
+        return false;
+    };
+    let apart = |p: &[f64; 3]| {
+        det::powi(p[0] - middle[0], 2)
+            + det::powi(p[1] - middle[1], 2)
+            + det::powi(p[2] - middle[2], 2)
+    };
+    // The unit normal of the face's triangle with a corner nearest the edge's middle.
+    let normal = |face: &usize| -> Option<[f64; 3]> {
+        let mut best: Option<(f64, [f64; 3])> = None;
+        for &t in triangles_of.get(face)? {
+            let tri = mesh.triangles.get(t)?;
+            let corner = |i: u32| mesh.positions.get(i as usize);
+            let (a, b, c) = (corner(tri[0])?, corner(tri[1])?, corner(tri[2])?);
+            let (u, v) = (
+                [b[0] - a[0], b[1] - a[1], b[2] - a[2]],
+                [c[0] - a[0], c[1] - a[1], c[2] - a[2]],
+            );
+            let n = [
+                u[1] * v[2] - u[2] * v[1],
+                u[2] * v[0] - u[0] * v[2],
+                u[0] * v[1] - u[1] * v[0],
+            ];
+            let len = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+            let near = apart(a).min(apart(b)).min(apart(c));
+            if len > 0.0 && !best.is_some_and(|(d, _)| near >= d) {
+                best = Some((near, n.map(|x| x / len)));
+            }
+        }
+        best.map(|(_, n)| n)
+    };
+    let (Some(n), Some(m)) = (normal(first), normal(second)) else {
+        return false;
+    };
+    first != second
+        && n[0] * m[0] + n[1] * m[1] + n[2] * m[2] >= det::cos(style.smooth_highlight.to_radians())
 }
 
 /// An RGB picture, rows top to bottom.
@@ -119,10 +175,21 @@ pub fn draw(
     // An edge lies on its faces, which the mesh only approximates: a visible edge may sit
     // up to the mesh's chord tolerance behind them.
     let slack = mesh.size * 3e-3;
+    // The highlighted faces' triangles, for telling which edges between them are smooth joins.
+    let mut triangles_of: HashMap<usize, Vec<usize>> = HashMap::new();
+    if style.smooth_highlight > 0.0 {
+        let lit: HashSet<usize> = style.highlight.iter().copied().collect();
+        for (t, face) in mesh.triangle_face.iter().enumerate() {
+            if lit.contains(face) {
+                triangles_of.entry(*face).or_default().push(t);
+            }
+        }
+    }
     for large in [false, true] {
         for e in edges
             .iter()
             .filter(|e| (e.tolerance > style.edges_above) == large)
+            .filter(|e| triangles_of.is_empty() || !smooth(e, mesh, &triangles_of, style))
         {
             let pts: Vec<[f64; 3]> = e.points.iter().map(|&p| screen(p)).collect();
             if large {
@@ -266,7 +333,7 @@ impl Canvas {
         let r = width / 2.0;
         for seg in pts.windows(2) {
             let [a, b] = [seg.first(), seg.get(1)].map(|p| p.copied().unwrap_or([0.0; 3]));
-            let len = ((b[0] - a[0]).powi(2) + (b[1] - a[1]).powi(2)).sqrt();
+            let len = (det::powi(b[0] - a[0], 2) + det::powi(b[1] - a[1], 2)).sqrt();
             let steps = (len / (r * 0.5).max(0.5)).ceil().max(1.0) as usize;
             for s in 0..=steps {
                 let t = s as f64 / steps as f64;

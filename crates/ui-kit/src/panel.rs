@@ -30,6 +30,7 @@ pub fn collapsible_header(ui: &mut Ui, icon: &str, title: &str, collapsed: &mut 
     header_impl(ui, (icon, None), title, Some(collapsed), true, on_close);
 }
 
+#[inline]
 fn header_impl(
     ui: &mut Ui,
     icon: (&str, Option<egui::Color32>),
@@ -38,18 +39,21 @@ fn header_impl(
     closeable: bool,
     on_close: impl FnOnce(),
 ) {
-    header_actions(ui, icon, title, collapsed, closeable, on_close, None);
+    if header_actions(ui, icon, title, collapsed, closeable, None, true) {
+        on_close();
+    }
 }
 
+#[inline(never)]
 fn header_actions(
     ui: &mut Ui,
     icon: (&str, Option<egui::Color32>),
     title: &str,
     collapsed: Option<&mut bool>,
     closeable: bool,
-    on_close: impl FnOnce(),
     actions: Option<(f32, &mut dyn FnMut(&mut Ui))>,
-) {
+    rule: bool,
+) -> bool {
     let t = Tokens::get();
     let (rect, _) = ui.allocate_exact_size(vec2(dimension(ui.available_width()), header_height()), egui::Sense::hover());
     // Shared card chrome: 12 pt left inset, 19 pt icon, 8 pt gap and 26 pt close target.
@@ -68,15 +72,28 @@ fn header_actions(
         egui::pos2((rect.right() - t.space_8 - t.form_close_size / 2.0).max(rect.left()), rect.center().y),
         vec2(t.form_close_size, t.form_close_size),
     );
-    if closeable {
-        let close = icon_button_at(ui, close_rect, "close", "Close");
+    let closed = if closeable {
+        let close = icon_button_at(ui, close_rect, "close", "ui.close");
         solidcraft_ui_registry::publish_handle("dialog:close", close.rect.center());
-        if close.clicked() {
-            on_close();
+        close.clicked()
+    } else {
+        false
+    };
+    // The fold sits just left of the close button (at the bar's right end without one); the
+    // accessory starts left of the fold, so a page window can offer both (Preferences search).
+    let mut right = if closeable { close_rect.left() } else { rect.right() - t.space_8 };
+    if let Some(collapsed) = collapsed {
+        let fold = egui::Rect::from_min_size(egui::pos2(right - t.form_close_size - t.space_4, close_rect.top()), close_rect.size());
+        let response =
+            super::disclosure_button_at(ui, fold, !*collapsed, solidcraft_ui_text::tr_label(if *collapsed { "Expand" } else { "Collapse" }));
+        solidcraft_ui_registry::publish_handle("dialog:collapse", response.rect.center());
+        if response.clicked() {
+            *collapsed = !*collapsed;
         }
+        right = fold.left();
     }
     let right = if let Some((width, actions)) = actions {
-        let end = if closeable { close_rect.left() - t.space_8 } else { rect.right() - t.space_8 };
+        let end = if closeable { right - t.space_8 } else { right };
         let width = if closeable { width.min((end - icon_rect.right() - t.space_24 * 4.0).max(0.0)) } else { width };
         let action_rect = egui::Rect::from_center_size(
             egui::pos2(end - width / 2.0, rect.center().y),
@@ -91,19 +108,8 @@ fn header_actions(
         actions(&mut action_ui);
         solidcraft_ui_registry::publish_rect("dialog:header:accessory", action_rect);
         action_rect.left() - t.space_8
-    } else if let Some(collapsed) = collapsed {
-        let fold = egui::Rect::from_min_size(egui::pos2(close_rect.left() - t.form_close_size - t.space_4, close_rect.top()), close_rect.size());
-        let response =
-            super::disclosure_button_at(ui, fold, !*collapsed, solidcraft_ui_text::tr_label(if *collapsed { "Expand" } else { "Collapse" }));
-        solidcraft_ui_registry::publish_handle("dialog:collapse", response.rect.center());
-        if response.clicked() {
-            *collapsed = !*collapsed;
-        }
-        fold.left()
-    } else if closeable {
-        close_rect.left()
     } else {
-        rect.right() - t.space_8
+        right
     };
     let left = (icon_rect.right() + t.space_8).min(right);
     let title_rect = egui::Rect::from_min_max(egui::pos2(left, rect.top()), egui::pos2(right.max(left), rect.bottom()));
@@ -111,7 +117,13 @@ fn header_actions(
     let title_response = ui.interact(title_rect, ui.make_persistent_id("title_text"), egui::Sense::hover());
     title_response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, ui.is_enabled(), title));
     solidcraft_ui_registry::publish_rect("dialog:header", rect);
-    t.secondary_hline(ui.painter(), rect.x_range(), rect.bottom(), t.dialog_rule);
+    // The rule separates the band from what follows it. The folded window's bar has nothing
+    // under it — the bar is the whole card — and a straight rule spanning the band would poke
+    // past the card's rounded corners at both ends.
+    if rule {
+        t.secondary_hline(ui.painter(), rect.x_range(), rect.bottom(), t.dialog_rule);
+    }
+    closed
 }
 
 /// Where a feature panel's OK, Cancel and Apply sit (Preferences › Interface › Dialog buttons,
@@ -176,7 +188,7 @@ impl<'a> TopHeader<'a> {
             solidcraft_ui_registry::publish_handle("dialog:close", cancel_rect.center());
         } else {
             let close_rect = target(right);
-            let response = icon_button_at(ui, close_rect, "close", "Close");
+            let response = icon_button_at(ui, close_rect, "close", "ui.close");
             solidcraft_ui_registry::publish_handle("dialog:close", response.rect.center());
             if response.clicked() {
                 *close = true;
@@ -259,7 +271,7 @@ pub fn inspector_header(ui: &mut Ui, icon: &str, title: &str, kind: &str, names:
         egui::pos2(rect.right() - (t.space_16 + t.space_4), rect.center().y),
         vec2(t.form_close_size, t.form_close_size),
     );
-    let close = super::icon_button_at(ui, close_rect, "close", solidcraft_ui_text::tr_label("Close"));
+    let close = super::icon_button_at(ui, close_rect, "close", solidcraft_ui_text::tr_label("ui.close"));
     solidcraft_ui_registry::publish_target(names.close, close.rect);
     if close.clicked() {
         action = Some(InspectorAction::Close);
@@ -268,12 +280,11 @@ pub fn inspector_header(ui: &mut Ui, icon: &str, title: &str, kind: &str, names:
     {
         let mut more_ui = ui.new_child(egui::UiBuilder::new().id_salt("inspector_more").max_rect(more_rect));
         let ui = &mut more_ui;
-        super::Menu::text(ui, "…", |ui| {
-            if super::MenuItem::new(names.remove, names.remove_label, "").show(ui).clicked() {
-                action = Some(InspectorAction::Remove);
-                ui.close();
-            }
-        });
+        let more = super::text_button(ui, "\u{2026}", true);
+        let items = [super::Item::action(names.remove, names.remove_label, "")];
+        if super::Menu::button_items(&more, &items).is_some() {
+            action = Some(InspectorAction::Remove);
+        }
     }
     let badge_width = ui.painter().layout_no_wrap(kind.to_owned(), crate::type_face::semibold(t.font_small), t.form_ink).size().x + t.space_16;
     let badge = egui::Rect::from_center_size(
@@ -300,6 +311,7 @@ pub struct Panel<'a> {
     pub id: egui::Id,
     pub anchor: egui::Pos2,
     pub viewport: egui::Rect,
+    pub height_bottom: Option<f32>,
     pub side: crate::frame::Side,
     pub frame: egui::Frame,
     pub width: f32,
@@ -308,8 +320,10 @@ pub struct Panel<'a> {
     pub ok: &'a str,
     pub cancel: &'a str,
     pub reset_scroll: bool,
+    /// The body keeps its own bar at the top, so content isn't faded out there.
+    pub pinned_top: bool,
     pub joined: Option<super::DockEdges>,
-    pub grow_key: Option<egui::Id>,
+    pub grow_key: Option<(egui::Id, f32)>,
 }
 
 pub struct WorkspaceOptions<'a> {
@@ -350,7 +364,115 @@ pub enum Part {
     Footer,
 }
 
+/// A card height that can be drawn: finite and never negative (an unmeasured card reports nothing).
+fn sane(height: f32) -> f32 {
+    if height.is_finite() { height.max(0.0) } else { 0.0 }
+}
+
+/// One card of a [`Panel::stack_bounds`] column: the height its content needs, and the least height
+/// it can be given and still be usable (its header plus at least one row).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct StackCard {
+    pub content: f32,
+    pub minimum: f32,
+}
+
+/// Where [`Panel::stack_bounds`] put one card of the column.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct StackSlot {
+    pub rect: egui::Rect,
+    /// The card got less than its content needs, so the host scrolls it.
+    pub scrolls: bool,
+    /// The column had no room even for every card's minimum, so this card folds to its header.
+    pub folded: bool,
+}
+
 impl<'a> Panel<'a> {
+    /// Places N cards down one column of `column`, with the standard gap between them.
+    ///
+    /// A host stacks several cards on one side of the viewport: a command form, the selected item's
+    /// properties, a results panel, a command reply. Placing them one after the other with their
+    /// content height runs off the column as soon as there are more than two, so the space is
+    /// shared instead:
+    /// - a card whose content fits is given exactly its content height, and the rest of the column
+    ///   goes to the cards that would otherwise scroll, in proportion to what each one lacks;
+    /// - every card keeps `minimum`, and cards are `space_8` apart;
+    /// - when not even the minimums fit, the lowest cards fold to their header (`folded`), they
+    ///   never overlap, and the rest keep their minimum.
+    ///
+    /// The result always fits inside `column` and never overlaps, so a host can paint each rect as
+    /// it is. `scrolls` on a card means its content is taller than its rect: scroll it.
+    pub fn stack_bounds(column: egui::Rect, cards: &[StackCard]) -> Vec<StackSlot> {
+        let t = Tokens::get();
+        let gap = sane(t.space_8);
+        let header = sane(t.form_header_height);
+        let n = cards.len();
+        if n == 0 {
+            return Vec::new();
+        }
+        // A degenerate column (inverted, or a measurement that is not a number) is treated as
+        // empty rather than drawn outside itself.
+        let column = egui::Rect::from_min_max(
+            egui::pos2(sane(column.min.x), sane(column.min.y)),
+            egui::pos2(column.max.x.max(column.min.x), column.max.y.max(column.min.y)),
+        );
+        let room = (sane(column.height()) - gap * (n - 1) as f32).max(0.0);
+        let want: Vec<f32> = cards.iter().map(|c| sane(c.content).max(sane(c.minimum))).collect();
+        let floor: Vec<f32> = cards.iter().map(|c| sane(c.minimum)).collect();
+        let sum = |heights: &[f32]| heights.iter().sum::<f32>();
+        let mut heights = want.clone();
+        let mut folded = vec![false; n];
+        if sum(&heights) > room {
+            if sum(&floor) <= room {
+                // Every card keeps its floor; what is left over is shared by what each one lacks.
+                let spare = room - sum(&floor);
+                let lacks: f32 = (0..n).map(|i| (want[i] - floor[i]).max(0.0)).sum();
+                heights = (0..n).map(|i| if lacks > 0.0 { floor[i] + spare * (want[i] - floor[i]).max(0.0) / lacks } else { floor[i] }).collect();
+            } else {
+                // Not even the floors fit: fold the lowest cards to their header until they do.
+                heights = floor.clone();
+                let mut folded_sum = sum(&heights);
+                for i in (0..n).rev() {
+                    if folded_sum <= room {
+                        break;
+                    }
+                    let to = header.min(heights[i]);
+                    folded_sum -= heights[i] - to;
+                    heights[i] = to;
+                    folded[i] = true;
+                }
+                // A column too short even for every header: share what there is, still without
+                // overlapping, so a host never gets a rect outside the column.
+                if folded_sum > room && folded_sum > 0.0 {
+                    let scale = room / folded_sum;
+                    for height in &mut heights {
+                        *height *= scale;
+                    }
+                }
+            }
+        }
+        // A column too short even for the gaps and the headers gets everything scaled down, so the
+        // rects still fit inside it and never overlap: a host paints what it is given.
+        let mut gap = gap;
+        let total: f32 = heights.iter().sum::<f32>() + gap * (n - 1) as f32;
+        if total > sane(column.height()) && total > 0.0 {
+            let scale = sane(column.height()) / total;
+            for height in &mut heights {
+                *height *= scale;
+            }
+            gap *= scale;
+        }
+        let mut y = column.top();
+        (0..n)
+            .map(|i| {
+                let height = heights[i].max(0.0);
+                let rect = egui::Rect::from_min_size(egui::pos2(column.left(), y), egui::vec2(column.width(), height));
+                y += height + gap;
+                StackSlot { rect, scrolls: sane(cards[i].content) > height + 0.5, folded: folded[i] }
+            })
+            .collect()
+    }
+
     /// Shared vertical dock policy: reserve room for a second card, then place it
     /// below the measured first card with the standard container gap.
     pub fn stack_first_bounds(mut bounds: egui::Rect) -> egui::Rect {
@@ -380,6 +502,54 @@ impl<'a> Panel<'a> {
             .show(ui, add)
     }
 
+    /// A contextual environment's card (Sketch, Assemble, Form): its body rows above, and
+    /// Cancel and Finish as one wide pair pinned at the foot, or at the top where the person
+    /// keeps dialog buttons there. `body` draws the rows; returns the Cancel and Finish buttons
+    /// and the height the card's content takes.
+    pub fn environment_card(
+        ui: &mut Ui,
+        key: &'static str,
+        cancel: &str,
+        finish: &str,
+        body: impl FnOnce(&mut Ui),
+    ) -> (egui::Response, egui::Response, f32) {
+        let mut body = Some(body);
+        Self::environment_card_dyn(ui, key, cancel, finish, &mut |ui| {
+            if let Some(body) = body.take() {
+                body(ui);
+            }
+        })
+    }
+
+    fn environment_card_dyn(
+        ui: &mut Ui,
+        key: &'static str,
+        cancel: &str,
+        finish: &str,
+        body: &mut dyn FnMut(&mut Ui),
+    ) -> (egui::Response, egui::Response, f32) {
+        let at_top = DialogButtons::current(ui.ctx()) == DialogButtons::Top;
+        let pair = |ui: &mut Ui| super::wide_secondary_and_primary(ui, cancel, finish);
+        let ((cancel_button, finish_button), footer) = if at_top {
+            (pair(ui), 0.0)
+        } else {
+            let footer = Self::pinned_footer(ui, key, 1, pair);
+            (footer.inner, footer.response.rect.height())
+        };
+        let options = egui::ScrollArea::vertical()
+            .id_salt((key, "options"))
+            .min_scrolled_height(0.0)
+            .auto_shrink([false, true])
+            .show(ui, |ui| egui::Frame::NONE.inner_margin(Self::environment_inset()).show(ui, body));
+        (cancel_button, finish_button, options.content_size.y + footer)
+    }
+
+    /// The inner margin of an environment card's body, between the card's edge and its rows.
+    pub fn environment_inset() -> egui::Margin {
+        let t = Tokens::get();
+        egui::Margin::symmetric((t.space_12 - t.space_4) as i8, t.space_6 as i8)
+    }
+
     /// One-row editor footer, pinned inside the shared workspace card.
     pub fn editor_footer<R>(ui: &mut Ui, key: &'static str, add: impl FnOnce(&mut Ui) -> R) -> egui::InnerResponse<R> {
         let t = Tokens::get();
@@ -403,6 +573,24 @@ impl<'a> Panel<'a> {
 
     /// Shared strip composition reserves actions at the right and scrolls choices at the left.
     pub fn strip_contents(ui: &mut egui::Ui, right: impl FnOnce(&mut egui::Ui), choices: impl FnOnce(&mut egui::Ui)) {
+        let mut right = Some(right);
+        let mut choices = Some(choices);
+        Self::strip_contents_dyn(
+            ui,
+            &mut |ui| {
+                if let Some(right) = right.take() {
+                    right(ui);
+                }
+            },
+            &mut |ui| {
+                if let Some(choices) = choices.take() {
+                    choices(ui);
+                }
+            },
+        );
+    }
+
+    fn strip_contents_dyn(ui: &mut egui::Ui, right: &mut dyn FnMut(&mut egui::Ui), choices: &mut dyn FnMut(&mut egui::Ui)) {
         ui.spacing_mut().item_spacing.x = Tokens::get().space_8;
         ui.horizontal_centered(|ui| {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -461,14 +649,14 @@ impl<'a> Panel<'a> {
             width,
             false,
             |ui, options| {
-                header_actions(
+                let _ = header_actions(
                     ui,
                     (options.icon, None),
                     options.title,
                     None,
                     false,
-                    || {},
                     actions.map(|actions| (Tokens::get().control_height * 2.0, actions)),
+                    true,
                 );
             },
             add,
@@ -544,15 +732,12 @@ impl<'a> Panel<'a> {
                     .interact(grip_rect, ui.scope_id().with("workspace_grip"), egui::Sense::click_and_drag())
                     .on_hover_cursor(egui::CursorIcon::Grab);
                 solidcraft_ui_registry::publish_target(&format!("{}:grip", options.id), grip.rect);
-                super::Menu::context(&grip, |ui| {
-                    let (target, label) = if left { ("right", "Move to right side") } else { ("left", "Move to left side") };
-                    let item = super::MenuItem::new(options.move_command, label, "").show(ui);
-                    solidcraft_ui_registry::publish_target(&format!("{}:move_side", options.id), item.rect);
-                    if item.clicked() {
-                        move_side = Some(target);
-                        ui.close();
-                    }
-                });
+                let (target, label) = if left { ("right", "Move to right side") } else { ("left", "Move to left side") };
+                let mut item = super::Item::action(options.move_command, label, "");
+                item.aliases.push(format!("{}:move_side", options.id));
+                if super::Menu::context_items(&grip, &[item]).is_some() {
+                    move_side = Some(target);
+                }
                 header(ui, &options);
                 solidcraft_ui_registry::publish_rect(&format!("{}:header", options.id), band);
                 if grip.dragged() {
@@ -594,7 +779,7 @@ impl<'a> Panel<'a> {
                 card.y_range(),
             );
             let resize =
-                ui.interact(rail, ui.scope_id().with("workspace_resize"), egui::Sense::drag()).on_hover_cursor(egui::CursorIcon::ResizeHorizontal);
+                ui.interact(rail, ui.scope_id().with("workspace_resize"), egui::Sense::DRAG).on_hover_cursor(egui::CursorIcon::ResizeHorizontal);
             solidcraft_ui_registry::publish_target(&format!("{}:resize", options.id), rail);
             if resize.dragged() && !options.compact {
                 let delta = ui.input(|i| i.pointer.delta().x) * if left { 1.0 } else { -1.0 };
@@ -632,6 +817,7 @@ impl<'a> Panel<'a> {
             id,
             anchor,
             viewport,
+            height_bottom: None,
             side,
             frame,
             width: Tokens::get().form_card_width,
@@ -640,6 +826,7 @@ impl<'a> Panel<'a> {
             ok: "OK",
             cancel: "Cancel",
             reset_scroll: false,
+            pinned_top: false,
             joined: None,
             grow_key: None,
         }
@@ -650,6 +837,23 @@ impl<'a> Panel<'a> {
     pub fn joined(mut self, edges: super::DockEdges) -> Self {
         self.joined = Some(edges);
         self
+    }
+
+    /// For a body that draws its own bar at the top: no fade over it while scrolled.
+    pub fn pinned_top(mut self) -> Self {
+        self.pinned_top = true;
+        self
+    }
+
+    /// The card's height ends here, if that leaves room for its header and footer.
+    pub fn height_bottom(mut self, bottom: Option<f32>) -> Self {
+        self.height_bottom = bottom.filter(|b| b.is_finite());
+        self
+    }
+
+    fn height_limit(&self, ctx: &egui::Context) -> f32 {
+        let bottom = self.viewport.bottom();
+        self.height_bottom.filter(|b| b - self.bounded_anchor(ctx).y >= self.chrome(ctx)).map_or(bottom, |b| b.min(bottom))
     }
 
     /// A newly opened manager starts at its first section. Later frames retain user scrolling.
@@ -664,10 +868,33 @@ impl<'a> Panel<'a> {
     }
 
     /// The feature card's form measures its labels and publishes the width it needs under
-    /// this key, so the card can widen for the current language (#10620).
-    pub fn grow_label(mut self, key: egui::Id) -> Self {
-        self.grow_key = Some(key);
+    /// `key`, so the card can widen for the current language (#10620). `base_width` is the
+    /// card's width before any growth so narrow and wide cards each keep their own label
+    /// column baseline as they widen.
+    pub fn grow_label(mut self, key: egui::Id, base_width: f32) -> Self {
+        self.grow_key = Some((key, dimension(base_width)));
         self
+    }
+
+    /// Where a card with [`Self::grow_label`] publishes the card width its row of footer actions
+    /// needs in the current language (0 when it has no such row), for the host to widen it to.
+    pub fn actions_width_key(grow_key: egui::Id) -> egui::Id {
+        grow_key.with("actions_width")
+    }
+
+    /// Where a card with [`Self::grow_label`] publishes the card width its dropdowns need to show
+    /// their longest choice in full alongside the form's label column (0 when it has no dropdowns),
+    /// derived from text metrics so the width settles without rounding feedback (#30979).
+    pub fn choice_width_key(grow_key: egui::Id) -> egui::Id {
+        grow_key.with("choice_width")
+    }
+
+    pub(super) fn label_needed_key(grow_key: egui::Id) -> egui::Id {
+        grow_key.with("label_needed")
+    }
+
+    pub(super) fn choice_needed_key(grow_key: egui::Id) -> egui::Id {
+        grow_key.with("choice_needed")
     }
 
     /// The footer's primary and closing actions when they are not OK and Cancel. An empty `ok`
@@ -698,6 +925,19 @@ impl<'a> Panel<'a> {
         self
     }
 
+    /// How much taller the card with this `id` wanted to be on the last frame than it was: the
+    /// part of its body that scrolled out of sight. A card placed by its bottom edge is placed for
+    /// its whole height.
+    pub fn wanted_height(ctx: &egui::Context, id: egui::Id) -> f32 {
+        ctx.data(|d| d.get_temp::<f32>(id.with("body_wants"))).filter(|h| h.is_finite()).unwrap_or(0.0)
+    }
+
+    /// How far up from the bottom of a feature card's scrolling body its fade reaches while more
+    /// rows follow below (at most half the body). A row shown in full sits above it.
+    pub fn body_fade() -> f32 {
+        Tokens::get().space_24
+    }
+
     /// The scrolling body's height on the last frame, for a card the user resizes.
     pub fn last_body_height(&self, ctx: &egui::Context) -> Option<f32> {
         ctx.data(|d| d.get_temp(self.id.with("body_height")))
@@ -708,6 +948,15 @@ impl<'a> Panel<'a> {
     /// A resize grip on that edge must stay out of this rectangle (#13422 review).
     pub fn last_body_scrollbar(&self, ctx: &egui::Context) -> Option<egui::Rect> {
         ctx.data(|d| d.get_temp(self.id.with("body_scrollbar")))
+    }
+
+    /// The outer height the card `id` takes with its whole body shown, from the last frame: the
+    /// height egui kept for its window plus what its room cut off ([`Self::wanted_height`]).
+    /// `None` before the card's first frame. A card that stands on a bottom edge puts its top
+    /// this far above it.
+    pub fn last_full_height(ctx: &egui::Context, id: egui::Id) -> Option<f32> {
+        let outer = ctx.memory(|m| m.area_rect(id))?.height();
+        Some(outer + Self::wanted_height(ctx, id)).filter(|h| h.is_finite())
     }
 
     /// The painted anchor also drives dragging, including the shell's edge clearance.
@@ -722,9 +971,14 @@ impl<'a> Panel<'a> {
             ),
             crate::frame::Side::Left => within(self.anchor.x, viewport.left(), viewport.right() - width),
         };
-        let t = Tokens::get();
-        let chrome = t.form_header_height + t.form_footer_height + t.form_gap_y * 2.0 + self.frame.total_margin().sum().y + gap;
+        let chrome = self.chrome(ctx);
         egui::pos2(x, self.anchor.y.clamp(viewport.top(), (viewport.bottom() - chrome).max(viewport.top())))
+    }
+
+    fn chrome(&self, ctx: &egui::Context) -> f32 {
+        let t = Tokens::get();
+        let gap = super::Container::new(ctx, super::Surface::Feature).gap();
+        t.form_header_height + t.form_footer_height + t.form_gap_y * 2.0 + self.frame.total_margin().sum().y + gap
     }
 
     /// One positioned frame supplies both the outer surface and its footer corners.
@@ -758,7 +1012,7 @@ impl<'a> Panel<'a> {
         let margin = frame.total_margin();
         let width = self.width.min(viewport.width().max(0.0));
         let inner_width = (width - margin.sum().x).max(0.0);
-        let height = (viewport.bottom() - anchor.y - gap).max(0.0);
+        let height = (self.height_limit(ctx) - anchor.y - gap).max(0.0);
         // Place the card by its left edge, worked out from the outer width the window is held to.
         // Pivoting on the right edge subtracts the size egui measured last frame, and at a
         // fractional display scale rounding the left edge to a physical pixel changes the next
@@ -827,9 +1081,91 @@ impl<'a> Panel<'a> {
         heading: FeatureOptions<'_>,
         disabled: bool,
         valid: bool,
-        mut collapsed: Option<&mut bool>,
+        collapsed: Option<&mut bool>,
         body: impl FnOnce(&mut Ui) -> ComputeStatus,
     ) -> (bool, super::Action) {
+        let mut body = Some(body);
+        self.feature_contents_dyn(
+            ui,
+            heading,
+            disabled,
+            valid,
+            collapsed,
+            &mut |ui| body.take().map_or(ComputeStatus { text: None, busy: disabled, applying: disabled }, |f| f(ui)),
+            None,
+            None,
+        )
+    }
+
+    /// Feature card with an explicit left footer control. Keeps the bottom action row together
+    /// even when the general dialog preference places actions at the top.
+    pub fn feature_with_left(
+        &self,
+        ui: &mut Ui,
+        heading: FeatureOptions<'_>,
+        disabled: bool,
+        valid: bool,
+        body: impl FnOnce(&mut Ui) -> ComputeStatus,
+        left: impl FnOnce(&mut Ui),
+    ) -> (bool, super::Action) {
+        let mut body = Some(body);
+        let mut left = Some(left);
+        self.feature_contents_dyn(
+            ui,
+            heading,
+            disabled,
+            valid,
+            None,
+            &mut |ui| body.take().map_or(ComputeStatus { text: None, busy: disabled, applying: disabled }, |f| f(ui)),
+            Some(&mut |ui| {
+                if let Some(left) = left.take() {
+                    left(ui);
+                }
+            }),
+            None,
+        )
+    }
+
+    /// Standard feature chrome with a fixed-height diagram between the scrolling form and actions.
+    pub fn feature_with_diagram(
+        &self,
+        ui: &mut Ui,
+        heading: FeatureOptions<'_>,
+        state: (bool, bool),
+        body: impl FnOnce(&mut Ui) -> ComputeStatus,
+        diagram: (f32, impl FnOnce(&mut Ui)),
+    ) -> (bool, super::Action) {
+        let mut body = Some(body);
+        let (diagram_height, diagram_fn) = diagram;
+        let mut diagram_fn = Some(diagram_fn);
+        self.feature_contents_dyn(
+            ui,
+            heading,
+            state.0,
+            state.1,
+            None,
+            &mut |ui| body.take().map_or(ComputeStatus { text: None, busy: state.0, applying: state.0 }, |f| f(ui)),
+            None,
+            Some((diagram_height, &mut |ui| {
+                if let Some(diagram_fn) = diagram_fn.take() {
+                    diagram_fn(ui);
+                }
+            })),
+        )
+    }
+
+    fn feature_contents_dyn(
+        &self,
+        ui: &mut Ui,
+        heading: FeatureOptions<'_>,
+        disabled: bool,
+        valid: bool,
+        mut collapsed: Option<&mut bool>,
+        body: &mut dyn FnMut(&mut Ui) -> ComputeStatus,
+        left: Option<&mut dyn FnMut(&mut Ui)>,
+        diagram: Option<(f32, &mut dyn FnMut(&mut Ui))>,
+    ) -> (bool, super::Action) {
+        let pinned = diagram.is_some();
         let card = |ui: &mut Ui| {
             let t = Tokens::get();
             let min = ui.cursor().min;
@@ -840,7 +1176,7 @@ impl<'a> Panel<'a> {
                 crate::frame::drag_dock(ui, band, heading.drag_key, heading.moved, self.bounded_anchor(ui.ctx()) - heading.docked);
             }
             let mut close = false;
-            let top = if DialogButtons::current(ui.ctx()) == DialogButtons::Top {
+            let top = if !pinned && left.is_none() && DialogButtons::current(ui.ctx()) == DialogButtons::Top {
                 Some(TopHeader::new(ui, self.ok, heading.apply_label, self.cancel, collapsed.as_deref_mut(), &mut close))
             } else {
                 if let Some(collapsed) = collapsed.as_deref_mut() {
@@ -850,12 +1186,33 @@ impl<'a> Panel<'a> {
                 }
                 None
             };
-            let bottom = self.viewport.bottom()
+            let bottom = self.height_limit(ui.ctx())
                 - super::Container::new(ui.ctx(), super::Surface::Feature).gap()
                 - self.frame.inner_margin.bottomf()
                 - self.frame.stroke.width;
+            if let Some((key, _)) = self.grow_key {
+                // Translated Cancel, Apply and Done wider than the card (#29323): the card width
+                // their one row needs is published beside the label growth, and the host widens
+                // the card to it. A card with its own left control or a pinned Apply keeps its width.
+                let needed = if top.is_none() && !pinned && left.is_none() {
+                    let chrome = (self.width - ui.available_width()).max(0.0);
+                    super::actions::footer_row_width(ui, self.ok, self.cancel, heading.apply_label) + chrome
+                } else {
+                    0.0
+                };
+                let key = Self::actions_width_key(key);
+                let previous = ui.ctx().data(|d| d.get_temp::<f32>(key)).unwrap_or(0.0);
+                // Only a change the host acts on draws the frame again: a row that fits the card
+                // as it is asks for no second pass.
+                if (needed.max(self.width) - previous.max(self.width)).abs() > 0.5 {
+                    ui.ctx().request_discard("dialog actions width");
+                }
+                ui.ctx().data_mut(|d| d.insert_temp(key, needed));
+            }
             let footer_height = if top.is_some() { 0.0 } else { t.form_footer_height };
-            let fields_height = (bottom - ui.cursor().top() - footer_height - ui.spacing().item_spacing.y).max(0.0);
+            let diagram_height = diagram.as_ref().map_or(0.0, |(height, _)| *height);
+            let gaps = if pinned { 2.0 } else { 1.0 };
+            let fields_height = (bottom - ui.cursor().top() - footer_height - diagram_height - gaps * ui.spacing().item_spacing.y).max(0.0);
             let fields_height = match self.body_height {
                 Some(height) => fields_height.min(height),
                 None => self.body_rows.map_or(fields_height, |rows| fields_height.min(rows * t.control_height + t.space_12 * 2.0)),
@@ -863,6 +1220,7 @@ impl<'a> Panel<'a> {
             let fields_rect = egui::Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(), fields_height));
             let state = if collapsed.as_deref().copied().unwrap_or(false) {
                 solidcraft_ui_registry::publish_count("dialog:body:content_height", 0.0);
+                ui.ctx().data_mut(|d| d.insert_temp(self.id.with("body_wants"), 0.0_f32));
                 ComputeStatus { text: None, busy: disabled, applying: disabled }
             } else {
                 ui.scope_builder(egui::UiBuilder::new().max_rect(fields_rect), |ui| {
@@ -889,11 +1247,49 @@ impl<'a> Panel<'a> {
                                 .show(ui, body)
                                 .inner
                         });
+                    // egui's `inner_rect` is the room the body may take; a body that shrinks to
+                    // short content is shown at its content's height (#23917).
+                    let shown =
+                        if self.body_height.is_none() { scroll.inner_rect.height().min(scroll.content_size.y) } else { scroll.inner_rect.height() };
                     ui.ctx().data_mut(|d| {
-                        d.insert_temp(self.id.with("body_height"), scroll.inner_rect.height());
+                        d.insert_temp(self.id.with("body_height"), shown);
+                        // Only what the room cut off: a body held to a set height or row count
+                        // hides the rest by design.
+                        let cap = match self.body_height {
+                            Some(height) => height,
+                            None => self.body_rows.map_or(f32::INFINITY, |rows| rows * t.control_height + t.space_12 * 2.0),
+                        };
+                        d.insert_temp(self.id.with("body_wants"), (scroll.content_size.y.min(cap) - shown).max(0.0));
                         let scrolls = scroll.content_size.y > scroll.inner_rect.height() + 0.5;
                         d.insert_temp(self.id.with("body_scrollbar"), scrolls.then_some(scroll.inner_rect));
                     });
+                    // Content running on past either end of the viewport fades out into the card, so a
+                    // field cut by the header or the footer reads as "scroll for more" rather than as a
+                    // clipped dialog.
+                    let (view, offset) = (scroll.inner_rect, scroll.state.clamped_offset().y);
+                    let band = Self::body_fade().min(view.height() / 2.0);
+                    let edges = [
+                        (offset > 0.5 && !self.pinned_top, view.top(), view.top() + band, self.frame.fill, egui::Color32::TRANSPARENT),
+                        (
+                            offset + view.height() < scroll.content_size.y - 0.5,
+                            view.bottom() - band,
+                            view.bottom(),
+                            egui::Color32::TRANSPARENT,
+                            self.frame.fill,
+                        ),
+                    ];
+                    for (more, top, bottom, top_colour, bottom_colour) in edges {
+                        if more {
+                            let mut mesh = egui::Mesh::default();
+                            mesh.colored_vertex(egui::pos2(view.left(), top), top_colour);
+                            mesh.colored_vertex(egui::pos2(view.right(), top), top_colour);
+                            mesh.colored_vertex(egui::pos2(view.right(), bottom), bottom_colour);
+                            mesh.colored_vertex(egui::pos2(view.left(), bottom), bottom_colour);
+                            mesh.add_triangle(0, 1, 2);
+                            mesh.add_triangle(0, 2, 3);
+                            ui.painter().add(mesh);
+                        }
+                    }
                     solidcraft_ui_registry::publish_count("dialog:body:content_height", f64::from(scroll.content_size.y));
                     solidcraft_ui_registry::publish_count("dialog:body:scroll_y", f64::from(scroll.state.clamped_offset().y));
                     solidcraft_ui_registry::publish_rect("dialog:body:viewport", scroll.inner_rect);
@@ -901,6 +1297,37 @@ impl<'a> Panel<'a> {
                 })
                 .inner
             };
+            if let Some((key, base_width)) = self.grow_key
+                && !collapsed.as_deref().copied().unwrap_or(false)
+            {
+                let pass = ui.ctx().cumulative_pass_nr();
+                let choice = ui
+                    .ctx()
+                    .data(|d| d.get_temp::<(u64, f32)>(Self::choice_needed_key(key)))
+                    .filter(|(seen, _)| *seen == pass)
+                    .map_or(0.0, |(_, width)| width);
+                let needed = if choice > 0.0 {
+                    let frame_margin = self.positioned_frame(ui.ctx()).total_margin().sum().x;
+                    let chrome = frame_margin * 2.0 + f32::from(t.space_12 as i8) * 2.0 + ui.spacing().scroll.allocated_width();
+                    let base_row_width = (base_width - chrome).max(0.0);
+                    let label = ui
+                        .ctx()
+                        .data(|d| d.get_temp::<(u64, f32)>(Self::label_needed_key(key)))
+                        .filter(|(seen, _)| *seen == pass)
+                        .map_or_else(|| super::metrics::base_label_width(base_row_width), |(_, width)| width);
+                    let gap = super::metrics::base_label_gap(base_row_width);
+                    let scale = ui.ctx().pixels_per_point();
+                    let pixel = if scale.is_finite() && scale > 0.0 { 1.0 / scale } else { 1.0 };
+                    // One physical pixel absorbs sub-pixel rounding at fractional display scales.
+                    chrome + label + gap + choice + pixel
+                } else {
+                    0.0
+                };
+                ui.ctx().data_mut(|d| d.insert_temp(Self::choice_width_key(key), needed));
+            }
+            if let Some((_, paint)) = diagram {
+                paint(ui);
+            }
             if let Some(top) = &top {
                 let action = top.finish(ui, heading.icon, heading.title, &state, valid && !state.applying);
                 super::Container::finish_content(ui, self.positioned_frame(ui.ctx()));
@@ -914,8 +1341,18 @@ impl<'a> Panel<'a> {
                 self.ok,
                 self.cancel,
                 valid && !state.applying,
-                super::Footer { apply: heading.apply_label, status: state.text.as_deref(), corners: Some(corners), ..Default::default() },
+                super::Footer {
+                    apply: heading.apply_label,
+                    status: state.text.as_deref(),
+                    corners: Some(corners),
+                    secondary_left: pinned,
+                    nothing_to_apply: pinned && (!valid || state.applying),
+                    ..Default::default()
+                },
                 |ui| {
+                    if let Some(left) = left {
+                        left(ui);
+                    }
                     if state.busy {
                         let (rect, _) = ui.allocate_exact_size(vec2(t.space_16, ui.available_height()), egui::Sense::hover());
                         egui::Spinner::new().size(t.space_14).paint_at(ui, rect);
@@ -930,7 +1367,13 @@ impl<'a> Panel<'a> {
             (close, action)
         };
         match self.grow_key {
-            Some(key) => super::scope_grow(ui, key, card),
+            Some((key, base_width)) => {
+                let t = Tokens::get();
+                let frame_margin = self.positioned_frame(ui.ctx()).total_margin().sum().x;
+                let chrome = frame_margin * 2.0 + f32::from(t.space_12 as i8) * 2.0 + ui.spacing().scroll.allocated_width();
+                let base_row_width = (base_width - chrome).max(0.0);
+                super::scope_grow(ui, key, base_row_width, card)
+            }
             None => super::scope(ui, card),
         }
     }
@@ -938,6 +1381,10 @@ impl<'a> Panel<'a> {
     /// Palette composition retains its compact padding and whole-card scrolling on short views.
     /// Tokens: space_24 and form_footer_height; header/body/footer own their historical padding.
     pub fn palette(&self, ui: &mut Ui, bottom: f32, top: f32, mut add: impl FnMut(&mut Ui, Part)) {
+        self.palette_dyn(ui, bottom, top, &mut add);
+    }
+
+    fn palette_dyn(&self, ui: &mut Ui, bottom: f32, top: f32, add: &mut dyn FnMut(&mut Ui, Part)) {
         let t = Tokens::get();
         // Dialog buttons at top (#9860): the footer row moves under the header, above the options.
         let at_top = DialogButtons::current(ui.ctx()) == DialogButtons::Top;
@@ -993,7 +1440,7 @@ impl<'a> Panel<'a> {
 }
 
 /// System window built on Panel's shared floating card: 40 pt header, bounded content,
-/// optional page list, and 48 pt actions with a left slot. Existing IDs and editor policies
+/// optional page list, and a footer with a left slot. Existing IDs and editor policies
 /// survive the migration. All geometry and colours derive from Tokens.
 pub struct Window<'a> {
     id: egui::Id,
@@ -1014,7 +1461,9 @@ pub struct Window<'a> {
     page_padding: egui::Margin,
     page_chrome: bool,
     left_slot: bool,
+    wrap_actions: bool,
     page_header_in_titlebar: bool,
+    takes_keyboard: bool,
 }
 
 impl<'a> Window<'a> {
@@ -1039,8 +1488,17 @@ impl<'a> Window<'a> {
             page_padding: egui::Margin::same(Tokens::get().space_16 as i8),
             page_chrome: false,
             left_slot: false,
+            wrap_actions: false,
             page_header_in_titlebar: false,
+            takes_keyboard: true,
         }
+    }
+
+    /// A window that appears on its own (an offer after a file opens, a status card) leaves the
+    /// view its keys when it opens; a press on it still takes them (#33290).
+    pub fn leave_keys_to_view(mut self) -> Self {
+        self.takes_keyboard = false;
+        self
     }
 
     /// Pin the card at `align` of the screen, `offset` away (it then no longer moves).
@@ -1059,6 +1517,13 @@ impl<'a> Window<'a> {
     /// leaves the primary action out.
     pub fn actions(mut self, ok: &'a str, cancel: &'a str, apply: Option<&'a str>) -> Self {
         (self.ok, self.cancel, self.apply) = (ok, cancel, apply);
+        self
+    }
+
+    /// Stack the footer actions if their labels do not fit in a row. Windows with a separate
+    /// pinned left slot retain the single-row footer.
+    pub fn wrap_actions(mut self) -> Self {
+        self.wrap_actions = true;
         self
     }
 
@@ -1121,40 +1586,116 @@ impl<'a> Window<'a> {
         self
     }
 
-    /// A standard closable window for platform content and reports. Uses the same header,
-    /// bounded scrolling body and fixed outer chrome as every other system window.
-    /// Returns whether the shared header's close action was clicked.
-    pub fn show_body(self, ctx: &egui::Context, body: impl FnOnce(&mut Ui)) -> bool {
-        self.fields().actions("", "", None).show(ctx, true, body).0
+    #[inline(never)]
+    fn show_dyn(self, ctx: &egui::Context, valid: bool, body: &mut dyn FnMut(&mut Ui)) -> (bool, super::Action) {
+        self.surface_dyn(ctx, false, &mut |ui| self.content_dyn(ui, valid, body, &mut |_| {}))
     }
 
-    /// Show a temporary status window with no header dismissal or dialog shortcuts.
-    pub fn show_passive_body(mut self, ctx: &egui::Context, body: impl FnOnce(&mut Ui)) {
+    #[inline(never)]
+    fn show_with_left_dyn(
+        mut self,
+        ctx: &egui::Context,
+        valid: bool,
+        body: &mut dyn FnMut(&mut Ui),
+        left: &mut dyn FnMut(&mut Ui),
+    ) -> (bool, super::Action) {
+        self.left_slot = true;
+        self.surface_dyn(ctx, false, &mut |ui| self.content_dyn(ui, valid, body, left))
+    }
+
+    #[inline(never)]
+    fn prep_show_body(self) -> Self {
+        self.fields().actions("", "", None)
+    }
+
+    #[inline(never)]
+    fn prep_show_passive_body(mut self) -> Self {
         self.closeable = false;
         // No footer handles either key, so leave both in the shared input queue.
         self.enter_submits = true;
         self.escape_closes = true;
-        self.actions("", "", None).show(ctx, true, body);
+        self.leave_keys_to_view().actions("", "", None)
+    }
+
+    /// A standard closable window for platform content and reports. Uses the same header,
+    /// bounded scrolling body and fixed outer chrome as every other system window.
+    /// Returns whether the shared header's close action was clicked.
+    #[inline]
+    pub fn show_body(self, ctx: &egui::Context, body: impl FnOnce(&mut Ui)) -> bool {
+        let mut body = Some(body);
+        self.prep_show_body()
+            .show_dyn(ctx, true, &mut |ui| {
+                if let Some(body) = body.take() {
+                    body(ui);
+                }
+            })
+            .0
+    }
+
+    /// Show a temporary status window with no header dismissal or dialog shortcuts.
+    #[inline]
+    pub fn show_passive_body(self, ctx: &egui::Context, body: impl FnOnce(&mut Ui)) {
+        let mut body = Some(body);
+        self.prep_show_passive_body().show_dyn(ctx, true, &mut |ui| {
+            if let Some(body) = body.take() {
+                body(ui);
+            }
+        });
     }
 
     /// Draw shared header, content and optional footer, retaining the caller's IDs.
+    #[inline]
     pub fn show(self, ctx: &egui::Context, valid: bool, body: impl FnOnce(&mut Ui)) -> (bool, super::Action) {
-        self.surface(ctx, false, |ui| self.content(ui, valid, body, |_| {}))
+        let mut body = Some(body);
+        self.show_dyn(ctx, valid, &mut |ui| {
+            if let Some(body) = body.take() {
+                body(ui);
+            }
+        })
     }
 
     /// A pinned left action slot, independent of the right-aligned footer buttons.
-    pub fn show_with_left(
-        mut self,
-        ctx: &egui::Context,
-        valid: bool,
-        body: impl FnOnce(&mut Ui),
-        left: impl FnOnce(&mut Ui),
-    ) -> (bool, super::Action) {
-        self.left_slot = true;
-        self.surface(ctx, false, |ui| self.content(ui, valid, body, left))
+    #[inline]
+    pub fn show_with_left(self, ctx: &egui::Context, valid: bool, body: impl FnOnce(&mut Ui), left: impl FnOnce(&mut Ui)) -> (bool, super::Action) {
+        let mut body = Some(body);
+        let mut left = Some(left);
+        self.show_with_left_dyn(
+            ctx,
+            valid,
+            &mut |ui| {
+                if let Some(body) = body.take() {
+                    body(ui);
+                }
+            },
+            &mut |ui| {
+                if let Some(left) = left.take() {
+                    left(ui);
+                }
+            },
+        )
     }
 
+    #[inline]
     pub fn content(&self, ui: &mut Ui, valid: bool, body: impl FnOnce(&mut Ui), left: impl FnOnce(&mut Ui)) -> (bool, super::Action) {
+        let mut body = Some(body);
+        let mut left = Some(left);
+        self.content_dyn(
+            ui,
+            valid,
+            &mut |ui| {
+                if let Some(body) = body.take() {
+                    body(ui);
+                }
+            },
+            &mut |ui| {
+                if let Some(left) = left.take() {
+                    left(ui);
+                }
+            },
+        )
+    }
+
+    fn content_dyn(&self, ui: &mut Ui, valid: bool, body: &mut dyn FnMut(&mut Ui), left: &mut dyn FnMut(&mut Ui)) -> (bool, super::Action) {
         super::scope(ui, |ui| {
             let t = Tokens::get();
             ui.spacing_mut().item_spacing.y = 0.0;
@@ -1162,11 +1703,16 @@ impl<'a> Window<'a> {
             if !self.page_header_in_titlebar {
                 header_impl(ui, (self.icon, self.page_chrome.then_some(t.form_primary)), self.title, None, self.closeable, || close = true);
             }
+            let stacked_height = if self.wrap_actions && !self.left_slot {
+                super::actions::stacked_footer_height(ui, self.ok, self.cancel, self.apply, valid)
+            } else {
+                None
+            };
+            let footer_height = stacked_height.unwrap_or(t.form_footer_height);
             egui::Frame::NONE.inner_margin(if self.body_padding { t.space_12 } else { 0.0 }).show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = t.form_gap_y;
                 if self.body_padding {
-                    let height =
-                        (dimension(ui.ctx().content_rect().height()) - t.form_header_height - t.form_footer_height - t.space_24 * 2.0).max(0.0);
+                    let height = (dimension(ui.ctx().content_rect().height()) - t.form_header_height - footer_height - t.space_24 * 2.0).max(0.0);
                     // Offer the body all the room the screen leaves, not just the height the card
                     // had last frame: a card first laid out on a tiny page (a browser canvas not
                     // sized yet) would otherwise keep a body of no height, its buttons hidden (#9472).
@@ -1189,12 +1735,13 @@ impl<'a> Window<'a> {
             let action = if self.ok.is_empty() && self.cancel.is_empty() && self.apply.is_none() && !self.left_slot {
                 super::Action::None
             } else {
-                super::actions::footer_with_left(
+                super::actions::draw_footer(
                     ui,
                     self.ok,
                     self.cancel,
                     valid,
                     super::Footer { apply: self.apply, nothing_to_apply: self.nothing_to_apply, ..Default::default() },
+                    stacked_height,
                     left,
                 )
             };
@@ -1216,8 +1763,11 @@ impl<'a> Window<'a> {
         self.show_pages_inner(ctx, selected, pages, state, None, left)
     }
 
-    /// Page navigation with a strip above the page body (Preferences search), a hook for a page
-    /// tab's click and an optional block under the list.
+    /// Page navigation with a strip above the page body (Preferences search) and a hook for a
+    /// page tab's click. The fold is the frame's: the title bar draws the fold button, and while
+    /// the window is folded it is collapsed to its title bar (the search, the page list, the
+    /// pages and the footer stay hidden) — see [`Self::unfold`]. The button needs
+    /// [`Self::page_header_in_titlebar`], whose title bar the page header shares.
     pub fn show_pages_with_header<S>(
         self,
         ctx: &egui::Context,
@@ -1247,36 +1797,72 @@ impl<'a> Window<'a> {
         let (icon, title, closeable) = (self.icon, self.title, self.closeable);
         let header = hooks.map(|hooks| hooks.header);
         let header_closed = std::cell::Cell::new(false);
-        let result = self.show_with_left(
-            ctx,
-            true,
-            |ui| {
-                if in_titlebar {
-                    ui.spacing_mut().item_spacing.y = 0.0;
-                    let mut accessory = |ui: &mut Ui| {
-                        if let Some(header) = header {
-                            header(ui, state);
-                        }
-                    };
-                    header_actions(
-                        ui,
-                        (icon, Some(Tokens::get().form_primary)),
-                        title,
-                        None,
-                        closeable,
-                        || header_closed.set(true),
-                        Some((Tokens::get().space_24 * 9.0 + Tokens::get().space_14, &mut accessory)),
-                    );
+        // The fold is the frame's, not a caller's: the button lives in the shared title bar and
+        // the flag is remembered per window in egui's memory, so every window drawn through this
+        // frame folds the same way and the caller passes nothing. Without the shared title bar
+        // there is no button to expand with, so the fold waits.
+        let id = self.id;
+        let mut folded = in_titlebar && ctx.data(|d| d.get_temp::<bool>(id.with("folded")).unwrap_or(false));
+        let was_folded = folded;
+        let fold = if in_titlebar { Some(&mut folded) } else { None };
+        let result = if fold.as_deref().copied().unwrap_or(false) {
+            // Collapsed to its title bar: the search, the page list, the pages and the footer
+            // stay hidden until the fold expands the window again.
+            self.actions("", "", None).show(ctx, true, |ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                if header_actions(ui, (icon, Some(Tokens::get().form_primary)), title, fold, closeable, None, false) {
+                    header_closed.set(true);
                 }
-                page_list_sized(ui, selected, pages, state, rows, padding, if in_titlebar { None } else { header }, hooks, header.is_some());
-            },
-            left,
-        );
+            })
+        } else {
+            self.show_with_left(
+                ctx,
+                true,
+                |ui| {
+                    if in_titlebar {
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        let mut accessory = |ui: &mut Ui| {
+                            if let Some(header) = header {
+                                header(ui, state);
+                            }
+                        };
+                        if header_actions(
+                            ui,
+                            (icon, Some(Tokens::get().form_primary)),
+                            title,
+                            fold,
+                            closeable,
+                            Some((Tokens::get().space_24 * 9.0 + Tokens::get().space_14, &mut accessory)),
+                            true,
+                        ) {
+                            header_closed.set(true);
+                        }
+                    }
+                    page_list_sized(ui, selected, pages, state, rows, padding, if in_titlebar { None } else { header }, hooks, header.is_some());
+                },
+                left,
+            )
+        };
+        if folded != was_folded {
+            ctx.data_mut(|d| d.insert_temp(id.with("folded"), folded));
+        }
         (result.0 || header_closed.get(), result.1)
+    }
+
+    /// Unfold the window with this Id again: a page opened programmatically (the control
+    /// channel, a search result) and a window opened again show their pages, not their bar. The
+    /// fold is the frame's, so a host asks the frame instead of carrying a flag.
+    pub fn unfold(ctx: &egui::Context, id: egui::Id) {
+        ctx.data_mut(|d| d.insert_temp(id.with("folded"), false));
     }
 
     /// The same bounded card frame, either movable or an input-blocking modal.
     pub(super) fn surface(&self, ctx: &egui::Context, modal: bool, add: impl FnOnce(&mut Ui) -> (bool, super::Action)) -> (bool, super::Action) {
+        let mut add = Some(add);
+        self.surface_dyn(ctx, modal, &mut |ui| add.take().map_or((false, super::Action::None), |f| f(ui)))
+    }
+
+    fn surface_dyn(&self, ctx: &egui::Context, modal: bool, add: &mut dyn FnMut(&mut Ui) -> (bool, super::Action)) -> (bool, super::Action) {
         let frame = if self.page_chrome {
             // A system window covers what is behind it, like every other window (#9078).
             super::navigation_popup_frame().inner_margin(0).fill(Tokens::get().dialog_body)
@@ -1316,6 +1902,12 @@ impl<'a> Window<'a> {
             (None, Some((pivot, pos))) => window.pivot(pivot).default_pos(pos),
             (None, None) => window.pivot(egui::Align2::CENTER_CENTER).default_pos(ctx.content_rect().center() - vec2(0.0, row_height() * 2.5)),
         };
+        // egui remembers a Window's position as its pivot point, and the opening placement
+        // centres that pivot, so the frame after a size change — the title bar's fold — would
+        // slide the card to keep the old centre: the folded bar jumps to the middle of where
+        // the window was. The card lays out from the top-left it already had, so re-anchor the
+        // remembered pivot to that corner, the way a LEFT_TOP-pivoted window behaves.
+        let before = if self.anchor.is_none() { egui::containers::AreaState::load(ctx, self.id) } else { None };
         let shown = super::container::FeatureWindow::new(window, self.id, frame).show(ctx, |ui| {
             let result = add(ui);
             super::Container::finish_content(ui, frame);
@@ -1323,9 +1915,71 @@ impl<'a> Window<'a> {
         });
         if let Some(shown) = &shown {
             solidcraft_ui_registry::publish_rect("dialog:window", shown.response.rect);
+            self.track_keyboard(ctx, shown.response.layer_id);
+            if let Some(before) = before.filter(|state| state.pivot_pos.is_some() && state.size.is_some())
+                && let Some(mut state) = egui::containers::AreaState::load(ctx, self.id)
+            {
+                // Area::begin constrained the window and snapped its corner to a pixel.
+                // Area::end kept that pivot but replaced the size. Recover the painted
+                // corner with the previous size so a resize keeps the snap (#33158).
+                let drawn = egui::containers::AreaState { size: before.size, ..state };
+                state.set_left_top_pos(drawn.left_top_pos());
+                let layer = shown.response.layer_id;
+                ctx.memory_mut(|mem| mem.areas_mut().set_state(layer, state));
+            }
         }
         shown.and_then(|r| r.inner).unwrap_or((false, super::Action::None))
     }
+
+    /// Whether a system window has the keyboard of the OS window being drawn (#33290): one that just
+    /// opened or was clicked last, shown this frame or the one before (the view's keys may run
+    /// before it draws).
+    pub fn holds_keyboard(ctx: &egui::Context) -> bool {
+        let frame = ctx.cumulative_frame_nr();
+        ctx.data(|d| d.get_temp::<KeyboardOwner>(keyboard_owner_key(ctx.viewport_id()))).is_some_and(|owner| owner.frame + 1 >= frame)
+    }
+
+    /// A window takes the keyboard when it opens or is pressed; a press on a panel or the view
+    /// behind it (egui's background layers) gives the keys back.
+    fn track_keyboard(&self, ctx: &egui::Context, layer: egui::LayerId) {
+        let frame = ctx.cumulative_frame_nr();
+        let seen = self.id.with("sc_keyboard_seen");
+        let opened = ctx.data(|d| d.get_temp::<u64>(seen)).is_none_or(|last| last + 1 < frame);
+        // egui forgets `press_origin` when the release comes in the same frame (a quick tap), so
+        // the press event's own position is the one to read.
+        let pressed = ctx.input(|i| {
+            i.events.iter().find_map(|event| match event {
+                egui::Event::PointerButton { pos, pressed: true, .. } => Some(*pos),
+                _ => None,
+            })
+        });
+        let pressed_layer = pressed.and_then(|at| ctx.layer_id_at(at));
+        let key = keyboard_owner_key(ctx.viewport_id());
+        ctx.data_mut(|d| {
+            d.insert_temp(seen, frame);
+            let mine = d.get_temp::<KeyboardOwner>(key).is_some_and(|owner| owner.id == self.id);
+            if (opened && self.takes_keyboard) || pressed_layer == Some(layer) {
+                d.insert_temp(key, KeyboardOwner { id: self.id, frame });
+            } else if mine && pressed.is_some() && pressed_layer.is_none_or(|l| l.order == egui::Order::Background) {
+                d.remove::<KeyboardOwner>(key);
+            } else if mine {
+                d.insert_temp(key, KeyboardOwner { id: self.id, frame });
+            }
+        });
+    }
+}
+
+/// The system window that has the keyboard, and the last frame it was shown.
+#[derive(Clone, Copy)]
+struct KeyboardOwner {
+    id: egui::Id,
+    frame: u64,
+}
+
+/// Each OS window has its own keyboard owner: Preferences open in the main window leaves the keys
+/// of a panel or view in a window of its own alone.
+fn keyboard_owner_key(viewport: egui::ViewportId) -> egui::Id {
+    egui::Id::unique(("sc_window_keyboard_owner", viewport))
 }
 
 /// A page's icon, translated label key, stable handle and draw callback.
@@ -1369,8 +2023,18 @@ fn page_list_sized<S>(
     // The search strip, the gap under it, and the following item spacing sit above the page.
     // They must not eat the rows the page already had, or the graphics checkboxes fall out of view.
     let header_band = if header.is_some() { t.control_height + t.form_gap_y + t.space_8 } else { 0.0 };
+    // The window grows to show its whole page list when the screen has room, so opening a page low
+    // in the list never scrolls the ones at the top out of reach. Each row and group heading is as
+    // the list below allocates it, with the item gap after it.
+    let list_needs = pages
+        .iter()
+        .map(|page| t.control_height + t.space_4 + t.space_2 + if page.group.is_some() { t.space_8 + t.space_24 + t.space_2 } else { 0.0 })
+        .sum::<f32>()
+        + t.space_6
+        + if sidebar_footer.is_some() { t.space_10 } else { t.space_6 }
+        + sidebar_footer.map_or(0.0, |(height, _)| dimension(height));
     let height = (dimension(ui.ctx().content_rect().height()) - t.form_header_height - t.form_footer_height - t.space_24 * 3.0)
-        .clamp(0.0, t.control_height * rows + header_band);
+        .clamp(0.0, (t.control_height * rows + header_band).max(list_needs));
     let (body, _) = ui.allocate_exact_size(vec2(dimension(ui.available_width()), height), egui::Sense::hover());
     let width = if body.width() + 2.0 * super::NAV_BORDER < WINDOW_PAGES_NARROW_AT {
         WINDOW_PAGES_NARROW_WIDTH
@@ -1405,9 +2069,16 @@ fn page_list_sized<S>(
                     ui.add_space(t.space_8);
                     let (rect, _) = ui.allocate_exact_size(vec2(dimension(ui.available_width()), t.space_24), egui::Sense::hover());
                     let rect = rect.shrink2(vec2(t.space_10, 0.0));
-                    paint_text(ui, rect, &solidcraft_ui_text::tr(group).to_uppercase(), crate::type_face::semibold(t.font_small), t.form_dim, true);
+                    paint_text(
+                        ui,
+                        rect,
+                        &solidcraft_ui_text::tr_by_id(group).to_uppercase(),
+                        crate::type_face::semibold(t.font_small),
+                        t.form_dim,
+                        true,
+                    );
                 }
-                let label = solidcraft_ui_text::tr(page.label);
+                let label = solidcraft_ui_text::tr_by_id(page.label);
                 let (rect, response) =
                     ui.allocate_exact_size(vec2(dimension(ui.available_width()), t.control_height + t.space_4), egui::Sense::click());
                 if response.clicked() {
@@ -1423,7 +2094,8 @@ fn page_list_sized<S>(
                 if on || response.hovered() || response.has_focus() {
                     ui.painter().rect_filled(rect, t.control_radius, if on { t.selected_bg } else { t.hover });
                 }
-                let ink = if on { t.form_primary } else { t.form_ink };
+                // On SolidCraft 95 and CGA the primary colour is the selected fill: the selection ink reads instead.
+                let ink = if on { super::layout::selection_ink(&t) } else { t.form_ink };
                 let icon =
                     egui::Rect::from_center_size(egui::pos2(rect.left() + t.space_10 + t.space_8, rect.center().y), vec2(t.space_16, t.space_16));
                 match page.icon {

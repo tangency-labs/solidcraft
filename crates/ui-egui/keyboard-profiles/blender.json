@@ -1,0 +1,16 @@
+{
+  "label": "Blender",
+  "provenance": "Written for SolidCraft. The keys are Blender's default number pad view keys, as described in the public Blender manual and in issue #26220.",
+  "keys": {
+    "view.back": "Ctrl+1",
+    "view.bottom": "Ctrl+7",
+    "view.fit": ".",
+    "view.front": "1",
+    "view.home": "0",
+    "view.left": "Ctrl+3",
+    "view.normal_to": "Shift+7",
+    "view.perspective": "5",
+    "view.right": "3",
+    "view.top": "7"
+  }
+}

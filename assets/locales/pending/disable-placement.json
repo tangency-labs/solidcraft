@@ -1,0 +1,42 @@
+{
+  "en": {
+    "cmd.occurrence_enable": "Enable/Disable",
+    "ui.occurrence_disable": "Disable",
+    "ui.occurrence_enable": "Enable"
+  },
+  "ar": {
+    "cmd.occurrence_enable": "تمكين/تعطيل",
+    "ui.occurrence_disable": "تعطيل",
+    "ui.occurrence_enable": "تمكين"
+  },
+  "de": {
+    "cmd.occurrence_enable": "Aktivieren/Deaktivieren",
+    "ui.occurrence_disable": "Deaktivieren",
+    "ui.occurrence_enable": "Aktivieren"
+  },
+  "he": {
+    "cmd.occurrence_enable": "הפעלה/השבתה",
+    "ui.occurrence_disable": "השבת",
+    "ui.occurrence_enable": "הפעל"
+  },
+  "ja": {
+    "cmd.occurrence_enable": "有効/無効",
+    "ui.occurrence_disable": "無効にする",
+    "ui.occurrence_enable": "有効にする"
+  },
+  "ko": {
+    "cmd.occurrence_enable": "활성화/비활성화",
+    "ui.occurrence_disable": "비활성화",
+    "ui.occurrence_enable": "활성화"
+  },
+  "vi": {
+    "cmd.occurrence_enable": "Bật/Tắt",
+    "ui.occurrence_disable": "Tắt",
+    "ui.occurrence_enable": "Bật"
+  },
+  "zh": {
+    "cmd.occurrence_enable": "启用/禁用",
+    "ui.occurrence_disable": "禁用",
+    "ui.occurrence_enable": "启用"
+  }
+}

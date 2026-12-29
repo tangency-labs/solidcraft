@@ -1,0 +1,991 @@
+[
+  {
+    "after": [
+      {
+        "command": "solid.move",
+        "params": {
+          "angle": "45 deg",
+          "axis": [
+            0,
+            0,
+            1
+          ],
+          "bodies": [
+            "A"
+          ],
+          "origin": [
+            0,
+            0,
+            0
+          ]
+        }
+      }
+    ],
+    "call": {
+      "command": "solid.fillet",
+      "params": {
+        "distance": "$V",
+        "distance2": "0.9 in",
+        "edges": [
+          [
+            101.6,
+            0,
+            12.7
+          ]
+        ],
+        "type": "two_distance"
+      }
+    },
+    "field": ".distance",
+    "note": "not measurable: the bbox tip after the cut is not linear in the distance for a two-distance round (readings 67.964, 65.189, 63.249 mm for 0.25, 0.5, 0.75 in); model.faces/model.edges order is not stable between values",
+    "read": {
+      "bbox": "x",
+      "stat": "max"
+    },
+    "recorded": {
+      "skip": "the reading isn't linear in the length (3v in reads as 17.139482971771592 mm)",
+      "unit": 67.963963
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "A",
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "1 in",
+          "length": "4 in",
+          "width": "2 in"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "after": [
+      {
+        "command": "solid.move",
+        "params": {
+          "angle": "45 deg",
+          "axis": [
+            0,
+            0,
+            1
+          ],
+          "bodies": [
+            "A"
+          ],
+          "origin": [
+            0,
+            0,
+            0
+          ]
+        }
+      }
+    ],
+    "call": {
+      "command": "solid.fillet",
+      "params": {
+        "distance": "0.9 in",
+        "distance2": "$V",
+        "edges": [
+          [
+            101.6,
+            0,
+            12.7
+          ]
+        ],
+        "type": "two_distance"
+      }
+    },
+    "field": ".distance2",
+    "note": "not measurable: the bbox tip after the cut is not linear in the distance for a two-distance round (readings 67.964, 65.189, 63.249 mm for 0.25, 0.5, 0.75 in); model.faces/model.edges order is not stable between values",
+    "read": {
+      "bbox": "x",
+      "stat": "max"
+    },
+    "recorded": {
+      "skip": "the reading isn't linear in the length (3v in reads as 17.13948297177156 mm)",
+      "unit": 67.963963
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "A",
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "1 in",
+          "length": "4 in",
+          "width": "2 in"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "after": [
+      {
+        "command": "solid.move",
+        "params": {
+          "angle": "45 deg",
+          "axis": [
+            0,
+            0,
+            1
+          ],
+          "bodies": [
+            "A"
+          ],
+          "origin": [
+            0,
+            0,
+            0
+          ]
+        }
+      }
+    ],
+    "call": {
+      "command": "solid.fillet",
+      "params": {
+        "corner": "rolling",
+        "edge_radii": [
+          "$V"
+        ],
+        "edges": [
+          [
+            101.6,
+            0,
+            12.7
+          ]
+        ],
+        "fit": "exact",
+        "radius": "0.9 in",
+        "tangent_chain": false,
+        "turn": "mitre",
+        "type": "constant"
+      }
+    },
+    "field": ".edge_radii[]",
+    "note": "reads the x max of the body turned 45 deg about Z after the round, so the corner tip reads the round (the other radius or distance is 0.9 in, larger than the tested one in every run)",
+    "read": {
+      "bbox": "x",
+      "stat": "max"
+    },
+    "recorded": {
+      "number": "design",
+      "reads": {
+        "number": 69.211793,
+        "text": 69.211793,
+        "unit": 69.211793
+      },
+      "text": "design"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "A",
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "1 in",
+          "length": "4 in",
+          "width": "2 in"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "after": [
+      {
+        "command": "solid.move",
+        "params": {
+          "angle": "45 deg",
+          "axis": [
+            0,
+            0,
+            1
+          ],
+          "bodies": [
+            "A"
+          ],
+          "origin": [
+            0,
+            0,
+            0
+          ]
+        }
+      }
+    ],
+    "call": {
+      "command": "solid.fillet",
+      "params": {
+        "edges": [
+          [
+            101.6,
+            0,
+            "$V"
+          ]
+        ],
+        "radius": "0.25 in"
+      }
+    },
+    "field": ".edges<EdgeRefs>[]<EdgeRef>",
+    "note": "reads the x max of the body turned 45 deg about Z after the round, so the corner tip reads the round (the other radius or distance is 0.9 in, larger than the tested one in every run)",
+    "read": {
+      "bbox": "x",
+      "stat": "max"
+    },
+    "recorded": {
+      "number": "taken",
+      "reads": {
+        "number": 69.211793,
+        "text": "refused",
+        "unit": "refused"
+      },
+      "text": "refused",
+      "units": "takes no units",
+      "why": "call step 1 (solid.fillet): invalid parameters for `solid.fillet`: an edge is a point [x,y,z], {point} or {body, index}"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "A",
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "1 in",
+          "length": "4 in",
+          "width": "2 in"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "after": [
+      {
+        "command": "solid.move",
+        "params": {
+          "angle": "45 deg",
+          "axis": [
+            0,
+            0,
+            1
+          ],
+          "bodies": [
+            "A"
+          ],
+          "origin": [
+            0,
+            0,
+            0
+          ]
+        }
+      }
+    ],
+    "call": {
+      "command": "solid.fillet",
+      "params": {
+        "edges": [
+          {
+            "point": [
+              101.6,
+              0,
+              "$V"
+            ]
+          }
+        ],
+        "radius": "0.25 in"
+      }
+    },
+    "field": ".edges<EdgeRefs>[]<EdgeRef>.point",
+    "note": "reads the x max of the body turned 45 deg about Z after the round, so the corner tip reads the round (the other radius or distance is 0.9 in, larger than the tested one in every run)",
+    "read": {
+      "bbox": "x",
+      "stat": "max"
+    },
+    "recorded": {
+      "number": "taken",
+      "reads": {
+        "number": 69.211793,
+        "text": "refused",
+        "unit": "refused"
+      },
+      "text": "refused",
+      "units": "takes no units",
+      "why": "call step 1 (solid.fillet): invalid parameters for `solid.fillet`: an edge is a point [x,y,z], {point} or {body, index}"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "A",
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "1 in",
+          "length": "4 in",
+          "width": "2 in"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "after": [
+      {
+        "command": "solid.move",
+        "params": {
+          "angle": "45 deg",
+          "axis": [
+            0,
+            0,
+            1
+          ],
+          "bodies": [
+            "A"
+          ],
+          "origin": [
+            0,
+            0,
+            0
+          ]
+        }
+      }
+    ],
+    "call": {
+      "command": "solid.fillet",
+      "params": {
+        "faces": [
+          [
+            50,
+            "$V",
+            25.4
+          ]
+        ],
+        "radius": "0.25 in"
+      }
+    },
+    "field": ".faces<FaceRefs>[]<FaceRef>",
+    "note": "reads the x max of the body turned 45 deg about Z after the round, so the corner tip reads the round (the other radius or distance is 0.9 in, larger than the tested one in every run)",
+    "read": {
+      "bbox": "x",
+      "stat": "max"
+    },
+    "recorded": {
+      "number": "taken",
+      "reads": {
+        "number": 71.842049,
+        "text": "refused",
+        "unit": "refused"
+      },
+      "text": "refused",
+      "units": "takes no units",
+      "why": "call step 1 (solid.fillet): invalid parameters for `solid.fillet`: a face is a point [x, y, z] on it, or its name from model.faces"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "A",
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "1 in",
+          "length": "4 in",
+          "width": "2 in"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "after": [
+      {
+        "command": "solid.move",
+        "params": {
+          "angle": "45 deg",
+          "axis": [
+            0,
+            0,
+            1
+          ],
+          "bodies": [
+            "A"
+          ],
+          "origin": [
+            0,
+            0,
+            0
+          ]
+        }
+      }
+    ],
+    "call": {
+      "command": "solid.fillet",
+      "params": {
+        "faces": [
+          {
+            "point": [
+              50,
+              "$V",
+              25.4
+            ]
+          }
+        ],
+        "radius": "0.25 in"
+      }
+    },
+    "field": ".faces<FaceRefs>[]<FaceRef>.point",
+    "note": "reads the x max of the body turned 45 deg about Z after the round, so the corner tip reads the round (the other radius or distance is 0.9 in, larger than the tested one in every run)",
+    "read": {
+      "bbox": "x",
+      "stat": "max"
+    },
+    "recorded": {
+      "number": "taken",
+      "reads": {
+        "number": 71.842049,
+        "text": "refused",
+        "unit": "refused"
+      },
+      "text": "refused",
+      "units": "takes no units",
+      "why": "call step 1 (solid.fillet): invalid parameters for `solid.fillet`: a face is a point [x, y, z] on it, or its name from model.faces"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "A",
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "1 in",
+          "length": "4 in",
+          "width": "2 in"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "after": [
+      {
+        "command": "solid.move",
+        "params": {
+          "angle": "45 deg",
+          "axis": [
+            0,
+            0,
+            1
+          ],
+          "bodies": [
+            "A"
+          ],
+          "origin": [
+            0,
+            0,
+            0
+          ]
+        }
+      }
+    ],
+    "call": {
+      "command": "solid.fillet",
+      "params": {
+        "edges": [
+          [
+            101.6,
+            0,
+            12.7
+          ]
+        ],
+        "mid": [
+          [
+            0.5,
+            "$V"
+          ]
+        ],
+        "radius": "0.9 in",
+        "radius2": "0.9 in",
+        "start": [
+          101.6,
+          0,
+          0
+        ],
+        "type": "variable"
+      }
+    },
+    "field": ".mid[]",
+    "note": "not measurable linearly: variable round tip readings (x max after a 45 deg turn) are not linear in the radius (e.g. 69.406, 66.744, 63.988 mm for 0.25, 0.5, 0.75 in); model.faces/model.edges order is not stable; with mid the blend also fails in the kernel (SMLib status 1001) for 0.9 in end radii",
+    "read": {
+      "bbox": "x",
+      "stat": "max"
+    },
+    "recorded": {
+      "skip": "a run with units failed: 69.211793",
+      "unit": 69.211793
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "A",
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "1 in",
+          "length": "4 in",
+          "width": "2 in"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "after": [
+      {
+        "command": "solid.move",
+        "params": {
+          "angle": "45 deg",
+          "axis": [
+            0,
+            0,
+            1
+          ],
+          "bodies": [
+            "A"
+          ],
+          "origin": [
+            0,
+            0,
+            0
+          ]
+        }
+      }
+    ],
+    "call": {
+      "command": "solid.fillet",
+      "params": {
+        "edges": [
+          [
+            101.6,
+            0,
+            12.7
+          ]
+        ],
+        "knots": [
+          0,
+          0,
+          1,
+          1
+        ],
+        "radii": [
+          "$V"
+        ],
+        "radius": "0.9 in",
+        "start": [
+          101.6,
+          0,
+          0
+        ],
+        "type": "spline"
+      }
+    },
+    "field": ".radii[]",
+    "note": "not measurable linearly: variable round tip readings (x max after a 45 deg turn) are not linear in the radius (e.g. 69.406, 66.744, 63.988 mm for 0.25, 0.5, 0.75 in); model.faces/model.edges order is not stable",
+    "read": {
+      "bbox": "x",
+      "stat": "max"
+    },
+    "recorded": {
+      "skip": "the reading isn't linear in the length (3v in reads as 19.275446756202825 mm)",
+      "unit": 69.406205
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "A",
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "1 in",
+          "length": "4 in",
+          "width": "2 in"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "after": [
+      {
+        "command": "solid.move",
+        "params": {
+          "angle": "45 deg",
+          "axis": [
+            0,
+            0,
+            1
+          ],
+          "bodies": [
+            "A"
+          ],
+          "origin": [
+            0,
+            0,
+            0
+          ]
+        }
+      }
+    ],
+    "call": {
+      "command": "solid.fillet",
+      "params": {
+        "edges": [
+          [
+            101.6,
+            0,
+            12.7
+          ]
+        ],
+        "radius": "$V"
+      }
+    },
+    "field": ".radius",
+    "note": "reads the x max of the body turned 45 deg about Z after the round, so the corner tip reads the round (the other radius or distance is 0.9 in, larger than the tested one in every run)",
+    "read": {
+      "bbox": "x",
+      "stat": "max"
+    },
+    "recorded": {
+      "number": "design",
+      "reads": {
+        "number": 69.211793,
+        "text": 69.211793,
+        "unit": 69.211793
+      },
+      "text": "design"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "A",
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "1 in",
+          "length": "4 in",
+          "width": "2 in"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "after": [
+      {
+        "command": "solid.move",
+        "params": {
+          "angle": "45 deg",
+          "axis": [
+            0,
+            0,
+            1
+          ],
+          "bodies": [
+            "A"
+          ],
+          "origin": [
+            0,
+            0,
+            0
+          ]
+        }
+      }
+    ],
+    "call": {
+      "command": "solid.fillet",
+      "params": {
+        "edges": [
+          [
+            101.6,
+            0,
+            12.7
+          ]
+        ],
+        "radius": "0.9 in",
+        "radius2": "$V",
+        "start": [
+          101.6,
+          0,
+          0
+        ],
+        "type": "variable"
+      }
+    },
+    "field": ".radius2",
+    "note": "not measurable linearly: variable round tip readings (x max after a 45 deg turn) are not linear in the radius (e.g. 69.406, 66.744, 63.988 mm for 0.25, 0.5, 0.75 in); model.faces/model.edges order is not stable",
+    "read": {
+      "bbox": "x",
+      "stat": "max"
+    },
+    "recorded": {
+      "skip": "the reading isn't linear in the length (3v in reads as 19.275446756202825 mm)",
+      "unit": 69.406205
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "A",
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "1 in",
+          "length": "4 in",
+          "width": "2 in"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.fillet",
+      "params": {
+        "edges": [
+          [
+            25.4,
+            0,
+            0
+          ],
+          [
+            0,
+            25.4,
+            0
+          ],
+          [
+            0,
+            0,
+            25.4
+          ]
+        ],
+        "radius": "0.001 in",
+        "setbacks": [
+          {
+            "distance": "$V",
+            "vertex": [
+              0,
+              0,
+              0
+            ]
+          }
+        ]
+      }
+    },
+    "field": ".setbacks[]<SetbackParam>.distance",
+    "note": "reading is a placeholder (bbox x size does not change with the setback); the corner patch changes no extent, and model.faces/model.edges order is not stable, so no linear reading was found",
+    "read": {
+      "bbox": "x",
+      "stat": "size"
+    },
+    "recorded": {
+      "skip": "the reading doesn't change with the value (50.8)",
+      "unit": 50.8
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "A",
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "2 in",
+          "length": "2 in",
+          "width": "2 in"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.fillet",
+      "params": {
+        "edges": [
+          [
+            25.4,
+            0,
+            0
+          ],
+          [
+            0,
+            25.4,
+            0
+          ],
+          [
+            0,
+            0,
+            25.4
+          ]
+        ],
+        "radius": "0.001 in",
+        "setbacks": [
+          {
+            "distance": "0.1 in",
+            "vertex": [
+              "$V",
+              0,
+              0
+            ]
+          }
+        ]
+      }
+    },
+    "field": ".setbacks[]<SetbackParam>.vertex",
+    "read": {
+      "bbox": "x",
+      "stat": "size"
+    },
+    "recorded": {
+      "number": "taken",
+      "reads": {
+        "number": 50.8,
+        "text": "refused",
+        "unit": "refused"
+      },
+      "text": "refused",
+      "units": "takes no units",
+      "why": "call step 1 (solid.fillet): invalid parameters for `solid.fillet`: each setback needs `vertex`: [x,y,z] at the corner"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "A",
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "2 in",
+          "length": "2 in",
+          "width": "2 in"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "after": [
+      {
+        "command": "solid.move",
+        "params": {
+          "angle": "45 deg",
+          "axis": [
+            0,
+            0,
+            1
+          ],
+          "bodies": [
+            "A"
+          ],
+          "origin": [
+            0,
+            0,
+            0
+          ]
+        }
+      }
+    ],
+    "call": {
+      "command": "solid.fillet",
+      "params": {
+        "edges": [
+          [
+            101.6,
+            0,
+            12.7
+          ]
+        ],
+        "radius": "0.25 in",
+        "radius2": "0.5 in",
+        "start": [
+          101.6,
+          0,
+          "$V"
+        ],
+        "type": "variable"
+      }
+    },
+    "field": ".start",
+    "note": "reads the x max of the body turned 45 deg about Z after the round, so the corner tip reads the round (the other radius or distance is 0.9 in, larger than the tested one in every run)",
+    "read": {
+      "bbox": "x",
+      "stat": "max"
+    },
+    "recorded": {
+      "number": "taken",
+      "reads": {
+        "number": 69.2449,
+        "text": "refused",
+        "unit": "refused"
+      },
+      "text": "refused",
+      "units": "takes no units",
+      "why": "call step 1 (solid.fillet): invalid parameters for `solid.fillet`: a variable fillet needs `start`: [x,y,z] near the end that takes `radius`"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "A",
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "1 in",
+          "length": "4 in",
+          "width": "2 in"
+        }
+      }
+    ],
+    "value": 0.25
+  }
+]

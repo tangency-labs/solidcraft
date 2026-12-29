@@ -1,0 +1,1 @@
+| assets/locales/pending/es-catchup-20261212.json | SolidCraft contributors | Original Spanish translations of SolidCraft English interface messages left out of the catalog and its pending files | MIT OR Apache-2.0 |

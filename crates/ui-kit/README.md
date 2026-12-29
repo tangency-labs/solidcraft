@@ -22,8 +22,11 @@ there are no built-in themes.
 | `icons` | The icon renderer over the host's installed icon set |
 | `type_face` | The kit's font weights over the host's fonts |
 | `ribbon`, `app_bar`, `history_bar`, `nav_bar`, `navigation_bar`, `view_compass`, `prefs_window`, `start_page`, `window_chrome` | Components: plain data in, the action chosen out |
+| `prefs_appearance`, `prefs_appearance_page` | The Appearance page of Preferences: `AppearanceSettings` (theme, day and night themes, accent, colour vision, interface scale and font) with its defaults and the helpers that apply the scale; `appearance_page` draws it for a host that implements `AppearanceHost`, whose hooks draw the rows only the host has (fonts, view rows, theme options) and give the browser what only the host has (imported themes, option values, a followed theme file, file dialogs) |
+| `prefs_appearance_themes`, `prefs_appearance_figures` | The Appearance page's defaults: the theme browser (Light, Dark, the built-in, imported and plugin theme files; one theme, or Day and Night following the system), the rules for the theme in use and its accent, `apply_appearance` (theme, accent, colour vision, the native window's appearance through `sync_window_theme`, and scale into effect for a host without palettes of its own), and the scale preview and colour vision figures |
 | `browser` | The Browser panel: the host emits its rows each frame, the panel returns events (select, fold, eye, rename, move, menu, reveal) and never changes host state |
 | `frame` | Dock dragging and bounded anchors |
+| `panel_runtime` | App-neutral panel placement runtime: docking, stacking, tabbing, floating, desktop pop-out windows, and `PanelLayoutStore` persistence, built atop the low-level `panel_host` chrome widgets |
 | `blur` | The blurred backing behind translucent panels |
 | `theme_files`, `theme_options` | Theme files: reading, validating, resolving to `Tokens`, their options; the host's built-in themes |
 
@@ -36,6 +39,4 @@ See `docs/ui-kit.md` for the controls and their rules.
 
 ## Licence
 
-This crate is part of SolidCraft's brand and interface, under the SolidCraft Brand and Interface
-Licence ([LICENSE](LICENSE)). Use it as part of SolidCraft; using it in another program or product
-needs the maintainers' written permission first.
+MIT OR Apache-2.0, like the rest of SolidCraft.

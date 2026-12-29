@@ -1,6 +1,8 @@
 use super::*;
+use cad_geom::det::DetMath;
 #[cfg(not(target_arch = "wasm32"))]
 use image::ImageEncoder;
+use solidcraft_derive::json;
 #[cfg(feature = "bundled-render-library")]
 use solidcraft_render::job::textures::{BaseColorMode, TextureMap};
 
@@ -37,6 +39,44 @@ fn authored_library_search_is_bounded_and_concepts_are_not_runtime_presets() {
         assert!(s.execute("render.library.list", &params).is_err());
     }
     assert_eq!(s.execute("render.library.list", &json!({"kind":"surfaces","query":"SURF-001"})).unwrap()["total"], 1);
+}
+
+/// The catalogs are embedded compressed: each unpacks to its source file, byte for byte, and a cut
+/// one is an error.
+#[test]
+fn the_packed_catalogs_unpack_to_their_source_files() {
+    let sources = [
+        ("materials", include_str!(concat!(env!("OUT_DIR"), "/package-inputs/assets/render/catalog/materials.json"))),
+        ("lighting", include_str!(concat!(env!("OUT_DIR"), "/package-inputs/assets/render/catalog/lighting.json"))),
+        ("environments", include_str!(concat!(env!("OUT_DIR"), "/package-inputs/assets/render/catalog/environments.json"))),
+        ("surfaces", include_str!(concat!(env!("OUT_DIR"), "/package-inputs/assets/render/starter/materials/source/recipes.json"))),
+        ("surface_manifest", include_str!(concat!(env!("OUT_DIR"), "/package-inputs/assets/render/starter/materials/manifest.json"))),
+        ("selene_appearances", include_str!(concat!(env!("OUT_DIR"), "/package-inputs/assets/render/selene/materials/appearance-pack.json"))),
+        ("selene_shots", include_str!(concat!(env!("OUT_DIR"), "/package-inputs/assets/render/selene/scenes/shots.json"))),
+        ("hdr", include_str!(concat!(env!("OUT_DIR"), "/package-inputs/assets/render/starter/environments/manifest.json"))),
+        ("rigs", include_str!(concat!(env!("OUT_DIR"), "/package-inputs/assets/render/starter/lighting/exports/rigs.json"))),
+        ("scenes", include_str!(concat!(env!("OUT_DIR"), "/package-inputs/assets/render/catalog/scene-presets.json"))),
+        ("quality", include_str!(concat!(env!("OUT_DIR"), "/package-inputs/assets/render/catalog/quality-presets.json"))),
+        ("capabilities", include_str!(concat!(env!("OUT_DIR"), "/package-inputs/assets/render/catalog/capabilities.json"))),
+    ];
+    assert_eq!(sources.map(|(kind, _)| kind), KINDS);
+    for (kind, source) in sources {
+        let packed = super::super::library_data::catalog(kind).unwrap();
+        assert!(crate::packed_text::unpack(packed).unwrap() == source, "{kind} differs from its source");
+        assert!(crate::packed_text::unpack(&packed[..packed.len() / 2]).is_err(), "{kind} cut in half");
+    }
+}
+
+/// A target search may be a whole body name a rename gives: a hundred CJK characters are 300
+/// bytes, under `MAX_BODY_NAME_BYTES`; a longer query is refused.
+#[test]
+fn a_target_search_takes_a_whole_long_body_name() {
+    let mut s = Session::default();
+    let long = "中".repeat(100);
+    s.execute("solid.box", &json!({"length":20,"width":15,"height":10,"body_name":long})).unwrap();
+    let targets = s.execute("render.library.targets", &json!({"query":long})).unwrap();
+    assert_eq!(targets["items"][0]["name"], json!(long));
+    assert!(s.execute("render.library.targets", &json!({"query":"x".repeat(513)})).is_err());
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -82,7 +122,7 @@ fn imported_wood_maps_reopen_without_source_and_keep_geometry_history_and_resour
     std::fs::remove_file(&path).unwrap();
     let saved = s.doc.to_json();
     assert!(!saved.contains(path.to_str().unwrap()));
-    let mut reopened = Session::new(solidcraft_doc::Document::from_json(&saved).unwrap());
+    let mut reopened = Session::new(solidcraft_io::read_design(&solidcraft_io::write_design_container(&s.doc).unwrap()).unwrap());
     reopened.execute("render.scene", &json!({})).unwrap();
     let scene = crate::product_scene::extract(&reopened).unwrap();
     let bindings = &reopened.doc.render.setups["Wood"].surfaces;
@@ -94,7 +134,7 @@ fn imported_wood_maps_reopen_without_source_and_keep_geometry_history_and_resour
     assert!(captured.bindings()[0].roughness.as_ref().unwrap().gpu_mip_filtering());
     assert_eq!(map.dimensions(), [2, 2]);
     let pixels = map.decode(&solidcraft_render::job::CancelToken::default()).unwrap();
-    let expected = ((128.0_f64 / 255.0 + 0.055) / 1.055).powf(2.4);
+    let expected = ((128.0_f64 / 255.0 + 0.055) / 1.055).det_powf(2.4);
     assert!((f64::from(pixels[0]) - expected).abs() < 1e-7);
     assert_eq!(captured.bindings()[0].frame.u, [20.0, 0.0, 0.0]);
     assert_eq!(captured.bindings()[0].frame.v, [0.0, 40.0, 0.0]);
@@ -215,7 +255,7 @@ fn builtin_hdr_capture_is_atomic_undoable_deduplicated_and_path_independent() {
     let id = options.hdr.unwrap().resource;
     assert_eq!(s.doc.render.resources.required(&id).unwrap().bytes(), super::super::library_data::asset("HDR-001").unwrap().0);
     let saved = s.doc.to_json();
-    let reopened = solidcraft_doc::Document::from_json(&saved).unwrap();
+    let reopened = solidcraft_io::read_design(&solidcraft_io::write_design_container(&s.doc).unwrap()).unwrap();
     assert_eq!(reopened.render.resources.required(&id).unwrap().id(), id);
     let before = s.undo.len();
     assert!(s.execute("render.library.environment.apply", &request).is_err(), "replacement must be explicit");
@@ -334,8 +374,7 @@ fn saved_wood_grain_angle_reopens_and_rotates_with_only_its_occurrence() {
     )
     .unwrap();
     assert_eq!((s.doc.materials.clone(), s.doc.features.clone()), physical);
-    let saved = s.doc.to_json();
-    let mut reopened = Session::new(solidcraft_doc::Document::from_json(&saved).unwrap());
+    let mut reopened = Session::new(solidcraft_io::read_design(&solidcraft_io::write_design_container(&s.doc).unwrap()).unwrap());
     reopened.execute("render.scene", &json!({})).unwrap();
     let bindings = reopened.doc.render.setups["Grain"].surfaces.clone();
     let lower = |session: &Session| {
@@ -427,8 +466,7 @@ fn saved_authored_maps_roundtrip_and_resolve_without_paths_or_captured_ordinals(
     assert_eq!(s.doc.materials, before.materials);
     assert_eq!(s.doc.appearances, before.appearances);
     assert_eq!(s.doc.features, before.features);
-    let saved = s.doc.to_json();
-    let mut reopened = Session::new(solidcraft_doc::Document::from_json(&saved).unwrap());
+    let mut reopened = Session::new(solidcraft_io::read_design(&solidcraft_io::write_design_container(&s.doc).unwrap()).unwrap());
     reopened.execute("render.scene", &json!({})).unwrap();
     let scene = crate::product_scene::extract(&reopened).unwrap();
     let bindings = &reopened.doc.render.setups["Portable"].surfaces;
@@ -551,7 +589,7 @@ fn saved_passive_ground_keeps_cad_unchanged_and_is_revalidated_after_product_mot
     super::super::staging::apply(&mut staged, &setup, "test").unwrap();
     assert_eq!(staged.meshes.len(), 2);
     assert!(Arc::ptr_eq(&staged.meshes[0].mesh, &original.meshes[0].mesh));
-    let reopened = solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap();
+    let reopened = solidcraft_io::read_design(&solidcraft_io::write_design_container(&s.doc).unwrap()).unwrap();
     assert_eq!(reopened.render.setups["Stage"], setup);
     assert!(s.execute("render.stage.ground", &request).is_err(), "never replace a stage silently");
     s.execute("render.stage.clear", &json!({"name":"Stage"})).unwrap();
@@ -657,7 +695,7 @@ fn cpu_saved_surface_binding_is_offline_undoable_portable_and_preserves_geometry
     let setup = s.doc.render.setups["CPU maps"].clone();
     assert_eq!(setup.surfaces.len(), 1);
     assert_eq!(setup.camera, camera);
-    let reopened = solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap();
+    let reopened = solidcraft_io::read_design(&solidcraft_io::write_design_container(&s.doc).unwrap()).unwrap();
     assert_eq!(reopened, *s.doc);
     let snapshot = s.doc.clone();
     let history = (s.revision, s.undo.len(), s.redo.len());
@@ -738,7 +776,7 @@ fn cpu_path_maps_bind_beside_saved_glass_and_targeted_aging_without_weakening_ta
     assert_eq!(saved.features, before.features);
     assert_eq!(saved.materials, before.materials);
     assert_eq!(saved.appearances, before.appearances);
-    assert_eq!(solidcraft_doc::Document::from_json(&saved.to_json()).unwrap(), *saved);
+    assert_eq!(solidcraft_io::read_design(&solidcraft_io::write_design_container(&saved).unwrap()).unwrap(), *saved);
     s.execute("edit.undo", &json!({})).unwrap();
     assert_eq!(s.doc, before);
     s.execute("edit.redo", &json!({})).unwrap();
@@ -899,4 +937,29 @@ fn cpu_sun_rig_keeps_existing_path_adaptive_seed_and_profile_and_rejects_unknown
     assert!(s.execute("render.library.studio.prepare", &prepare).is_err());
     assert!(Arc::ptr_eq(&doc, &s.doc));
     assert_eq!(s.undo.len(), undo);
+}
+
+#[test]
+fn removing_a_surface_binding_or_a_stage_from_a_setup_that_does_not_exist_is_refused_and_creates_nothing() {
+    let mut s = Session::default();
+    s.execute("solid.box", &json!({"length":10,"width":10,"height":4,"body_name":"Panel"})).unwrap();
+    s.execute("render.settings.set", &json!({"name":"Real","set":{"job":{"method":"gpu_path","options":{}}}})).unwrap();
+    let target = json!({"definition":"Panel","feature":1,"component":0,"occurrence_path":[]});
+    let before = s.doc.clone();
+    let history = (s.revision, s.undo.len(), s.redo.len());
+    for (command, params) in [
+        ("render.library.surface.unbind", json!({"name":"Typo","target":target})),
+        ("render.library.surface.unbind", json!({"name":"Typo","target":target,"set":{}})),
+        ("render.stage.clear", json!({"name":"Typo"})),
+        ("render.stage.clear", json!({"name":"Typo","set":{}})),
+    ] {
+        let error = s.execute(command, &params).unwrap_err().to_string();
+        assert!(error.contains("there is no render setup named `Typo`"), "{command}: {error}");
+        assert_eq!(*s.doc, *before, "{command} left the design changed");
+        assert!(!s.doc.render.setups.contains_key("Typo"), "{command} created a setup");
+        assert_eq!((s.revision, s.undo.len(), s.redo.len()), history, "{command} left an undo step");
+    }
+    // A setup that exists still unbinds and clears, with or without a binding to remove.
+    s.execute("render.library.surface.unbind", &json!({"name":"Real","target":target})).unwrap();
+    s.execute("render.stage.clear", &json!({"name":"Real"})).unwrap();
 }

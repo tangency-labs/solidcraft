@@ -37,23 +37,51 @@ fn panel_arrow_bindings_and_cleared_defaults_survive_profile_export_import_and_a
 #[test]
 fn a_profile_holds_input_and_interface_settings_but_not_the_machine() {
     let keys: Vec<&str> = keys().collect();
-    assert_eq!(keys.len(), 97, "include the live panel drag preference among the current portable settings");
+    // Test change: show_design_view_switcher is a portable key; 110 -> 109 because the
+    // wide_panel_grab key left Preferences, so one fewer portable key; 109 -> 107 because the
+    // documents browser's show_document_browser and library_thumbnail_size left with it (#8206);
+    // 108 -> 109 because Turn Around adds one portable Navigation preference; 110 -> 111 because
+    // the keyboard profile (#15302) is a portable Shortcuts preference; 111 -> 113 because the Roll
+    // key and the twist's roll (roll_key, trackpad_twist_rolls, #22691) are two more portable
+    // Navigation preferences; 113 -> 115 because show_discord_button and show_donate_button ride
+    // along so a profile can deploy the common setup (#25189); 115 -> 117 because
+    // ribbon_small_icons and ribbon_help (#6165) are two more portable Layout preferences;
+    // 117 -> 119 because touch_twist_turns and touch_twist_snap (two-finger twist and its snap
+    // step) are two more portable Pen & Touch preferences; 119 -> 121 because arcball_orbit and
+    // arcball_sensitivity (the Rounded Arcball orbit and its speed) are two more portable
+    // Navigation preferences; 121 -> 122 because sketch_state_marks ((-) and (+) before sketch
+    // names) is one more portable Sketch preference; 122 -> 124 because browser_indent_guides and
+    // browser_color_tabs (#27671) are two more portable Layout preferences.
+    // 124 -> 125 because navigator_position (#28233) is one more portable Navigation preference.
+    // 125 -> 126 because the Keep level key (level_key, #29141) is one more portable Navigation preference.
+    // 126 -> 127 because radial_tools adds one portable Navigation preference (the radial menu tool lists).
+    // Count against the independent list below so adding two portable settings in separate
+    // changes cannot leave the same stale count in both tests.
+    assert_eq!(
+        keys.len(),
+        expected_profile_keys().len(),
+        "include the repeated-shortcut preference, the browser scroll wheel preferences and the centred command search among the current portable settings"
+    );
     for key in [
         "nav",
         "maya_horizontal_zoom",
         "mouse_gestures",
         "radial_context_menu",
+        "radial_tools",
         "zoom_reverse",
         "theme",
         "theme_day",
         "theme_night",
         "ui_scale",
         "ui_font",
+        "navigator_position",
         "navigator_style",
+        "navigator_turn_around",
         "nav_bridge_enabled",
         "nav_bridge_port",
         "language",
         "suppress_sketch_snap",
+        "browser_scroll_wheel",
     ] {
         assert!(keys.contains(&key), "{key} belongs in a profile");
     }
@@ -65,6 +93,7 @@ fn a_profile_holds_input_and_interface_settings_but_not_the_machine() {
         "space_mouse_axis_speed",
         "space_mouse_reverse",
         "space_mouse_buttons",
+        "space_mouse_long_buttons",
         "space_mouse_enabled",
         "dark_parts_shading",
         "msaa",
@@ -121,13 +150,13 @@ fn profile_panel_layout_is_checked_separately_from_ordinary_preferences() {
 fn switching_profiles_applies_every_setting_at_once() {
     let mut h = Harness::new();
     h.app.preferences.ui_scale = 1.0;
-    h.app.preferences.nav = "fusion".into();
+    h.app.preferences.navigation.nav = "fusion".into();
     assert_eq!(run(&mut h, "settings.profile.save", json!({"name": "Laptop"})), json!({"name": "Laptop"}));
 
     h.app.preferences.ui_scale = 1.5;
-    h.app.preferences.nav = "solidworks".into();
-    h.app.preferences.mouse_gestures.enabled = true;
-    h.app.preferences.radial_context_menu = true;
+    h.app.preferences.navigation.nav = "solidworks".into();
+    h.app.preferences.navigation.mouse_gestures.enabled = true;
+    h.app.preferences.navigation.radial_context_menu = true;
     h.app.keymap.custom.insert("solid.extrude".into(), vec!["E".into(), "Shift+E".into()]);
     h.app.sbox.pinned = vec!["solid.fillet".into()];
     h.app.toolbar_custom.panels.insert("DESIGN/SOLID/CREATE".into(), vec!["solid.box".into()]);
@@ -136,14 +165,14 @@ fn switching_profiles_applies_every_setting_at_once() {
 
     let out = run(&mut h, "settings.profile.apply", json!({"name": "Laptop"}));
     assert_eq!((out["name"].as_str(), out["skipped"].as_array().map(Vec::len)), (Some("Laptop"), Some(0)), "{out}");
-    assert_eq!((h.app.preferences.ui_scale, h.app.preferences.nav.as_str()), (1.0, "fusion"));
-    assert!(!h.app.preferences.mouse_gestures.enabled && !h.app.preferences.radial_context_menu);
+    assert_eq!((h.app.preferences.ui_scale, h.app.preferences.navigation.nav.as_str()), (1.0, "fusion"));
+    assert!(!h.app.preferences.navigation.mouse_gestures.enabled && !h.app.preferences.navigation.radial_context_menu);
     assert!(h.app.keymap.custom.is_empty() && h.app.sbox.pinned.is_empty() && h.app.toolbar_custom.panels.is_empty());
     assert_eq!(h.app.settings_profiles.active.as_deref(), Some("Laptop"));
 
     run(&mut h, "settings.profile.apply", json!({"name": "Large monitor"}));
-    assert_eq!((h.app.preferences.ui_scale, h.app.preferences.nav.as_str()), (1.5, "solidworks"));
-    assert!(h.app.preferences.mouse_gestures.enabled && h.app.preferences.radial_context_menu);
+    assert_eq!((h.app.preferences.ui_scale, h.app.preferences.navigation.nav.as_str()), (1.5, "solidworks"));
+    assert!(h.app.preferences.navigation.mouse_gestures.enabled && h.app.preferences.navigation.radial_context_menu);
     assert_eq!(h.app.keymap.custom.get("solid.extrude").map(Vec::as_slice), Some(&["E".to_string(), "Shift+E".to_string()][..]));
     assert_eq!(h.app.sbox.pinned, ["solid.fillet"]);
     assert_eq!(h.app.toolbar_custom.panels.get("DESIGN/SOLID/CREATE"), Some(&vec!["solid.box".to_string()]));
@@ -284,20 +313,20 @@ fn export_and_import_go_through_one_file_and_import_never_switches() {
     let path = dir.join("laptop.json");
     let path = path.to_str().unwrap();
     let mut h = Harness::new();
-    h.app.preferences.zoom_reverse = true;
+    h.app.preferences.navigation.zoom_reverse = true;
     run(&mut h, "settings.profile.save", json!({"name": "Laptop"}));
     let out = run(&mut h, "settings.profile.export", json!({"name": "Laptop", "path": path}));
     assert_eq!(out["profile"]["format"], FORMAT);
     let written: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
     assert_eq!(written, out["profile"]);
 
-    h.app.preferences.zoom_reverse = false;
+    h.app.preferences.navigation.zoom_reverse = false;
     run(&mut h, "settings.profile.save", json!({"name": "Desk"}));
     assert_eq!(run(&mut h, "settings.profile.import", json!({"path": path})), json!({"name": "Laptop 2"}));
     assert_eq!(h.app.settings_profiles.active.as_deref(), Some("Desk"), "an import doesn't switch");
-    assert!(!h.app.preferences.zoom_reverse);
+    assert!(!h.app.preferences.navigation.zoom_reverse);
     run(&mut h, "settings.profile.apply", json!({"name": "Laptop 2"}));
-    assert!(h.app.preferences.zoom_reverse);
+    assert!(h.app.preferences.navigation.zoom_reverse);
     assert_eq!(run(&mut h, "settings.profile.import", json!({"profile": written, "name": "Travel"})), json!({"name": "Travel"}));
 
     let big = dir.join("big.json");
@@ -348,7 +377,7 @@ fn hostile_profiles_are_refused_or_cut_down_without_panicking() {
     let out = run(&mut h, "settings.profile.apply", json!({"name": "Odd"}));
     assert_eq!((out["applied"].as_u64(), out["skipped"].clone()), (Some(1), json!(["ui_scale"])), "{out}");
     assert_eq!(h.app.preferences.ui_scale, before);
-    assert!(h.app.preferences.zoom_reverse);
+    assert!(h.app.preferences.navigation.zoom_reverse);
 
     for i in h.app.settings_profiles.list.len()..MAX_PROFILES {
         run(&mut h, "settings.profile.save", json!({ "name": format!("P{i}") }));
@@ -446,16 +475,16 @@ fn typing_a_profile_name_keeps_focus_out_of_preferences_search() {
 fn choosing_a_profile_in_preferences_applies_it() {
     let mut h = Harness::new();
     run(&mut h, "settings.profile.save", json!({"name": "Laptop"}));
-    h.app.preferences.zoom_reverse = true;
+    h.app.preferences.navigation.zoom_reverse = true;
     run(&mut h, "settings.profile.save", json!({"name": "Large monitor"}));
     run(&mut h, "settings.profile.apply", json!({"name": "Laptop"}));
-    assert!(!h.app.preferences.zoom_reverse);
+    assert!(!h.app.preferences.navigation.zoom_reverse);
     h.call("ui.prefs", json!({"open": "General"}));
     h.frames(3);
     h.step(&json!({"click": {"handle": "prefs:profile:Large monitor:apply"}})).unwrap();
     h.frames(3);
     assert_eq!(h.app.settings_profiles.active.as_deref(), Some("Large monitor"));
-    assert!(h.app.preferences.zoom_reverse);
+    assert!(h.app.preferences.navigation.zoom_reverse);
 }
 
 #[test]
@@ -528,7 +557,7 @@ fn general_profile_rows_save_replace_apply_and_show_real_state_in_both_themes() 
             assert!((computer.top() - held.bottom() - 8.0).abs() < 0.5);
         }
         assert!((profiles.top() - heading.bottom() - 38.0).abs() < 0.5, "{theme}: the first section has the same breathing room as later sections");
-        for (previous, next) in [("profiles", "language"), ("language", "saving")] {
+        for (previous, next) in [("profiles", "language"), ("language", "startup"), ("startup", "saving")] {
             let previous_body = crate::scenario::rect_of(&format!("prefs:section:{previous}:body")).unwrap();
             let next_header = crate::scenario::rect_of(&format!("prefs:section:{next}")).unwrap();
             assert!((next_header.top() - previous_body.bottom() - 38.0).abs() < 0.5, "{theme}: {previous} to {next}");
@@ -570,7 +599,7 @@ fn general_profile_rows_save_replace_apply_and_show_real_state_in_both_themes() 
         );
         assert!(crate::scenario::rect_of("prefs:profile:Laptop:active").is_some());
         assert!(crate::scenario::rect_of("prefs:profile:Laptop:apply").is_none());
-        h.app.preferences.zoom_reverse = true;
+        h.app.preferences.navigation.zoom_reverse = true;
         h.frames(3);
         assert!(crate::scenario::rect_of("prefs:profile:Laptop:edited").is_some());
         assert!(crate::scenario::rect_of("prefs:profile:edited").is_some());
@@ -581,7 +610,7 @@ fn general_profile_rows_save_replace_apply_and_show_real_state_in_both_themes() 
         assert_eq!(h.app.settings_profiles.list[0]["preferences"]["zoom_reverse"], true);
         assert!(crate::scenario::rect_of("prefs:profile:Laptop:edited").is_none());
         assert!(crate::scenario::rect_of("prefs:profile:edited").is_none());
-        h.app.preferences.zoom_reverse = false;
+        h.app.preferences.navigation.zoom_reverse = false;
         h.step(&json!({"click":{"handle":"dialog:Profile name"}})).unwrap();
         h.step(&json!({"key":"A", "cmd":true})).unwrap();
         h.step(&json!({"text":"Desk"})).unwrap();
@@ -614,7 +643,7 @@ fn general_profile_rows_save_replace_apply_and_show_real_state_in_both_themes() 
         h.step(&json!({"click":{"handle":"prefs:profile:Laptop:apply"}})).unwrap();
         h.frames(3);
         assert_eq!(h.app.settings_profiles.active.as_deref(), Some("Laptop"));
-        assert!(h.app.preferences.zoom_reverse);
+        assert!(h.app.preferences.navigation.zoom_reverse);
         assert_eq!(
             h.output
                 .accesskit_update
@@ -627,7 +656,7 @@ fn general_profile_rows_save_replace_apply_and_show_real_state_in_both_themes() 
             Some("Desk"),
             "applying a different row preserves the user-typed draft"
         );
-        h.app.preferences.zoom_reverse = false;
+        h.app.preferences.navigation.zoom_reverse = false;
         h.step(&json!({"click":{"handle":"dialog:Profile name"}})).unwrap();
         h.step(&json!({"key":"A", "cmd":true})).unwrap();
         h.step(&json!({"text":"Laptop"})).unwrap();
@@ -656,9 +685,9 @@ fn general_profile_rows_save_replace_apply_and_show_real_state_in_both_themes() 
 fn general_inactive_profile_rows_export_rename_import_and_delete_without_applying() {
     let mut h = Harness::new();
     h.app.home.open = false;
-    h.app.preferences.zoom_reverse = true;
+    h.app.preferences.navigation.zoom_reverse = true;
     run(&mut h, "settings.profile.save", json!({"name":"Laptop"}));
-    h.app.preferences.zoom_reverse = false;
+    h.app.preferences.navigation.zoom_reverse = false;
     run(&mut h, "settings.profile.save", json!({"name":"Desk"}));
     h.call("ui.prefs", json!({"language":"en", "open":"General"}));
     assert_eq!(h.app.settings_profiles.active.as_deref(), Some("Desk"));
@@ -681,7 +710,7 @@ fn general_inactive_profile_rows_export_rename_import_and_delete_without_applyin
     assert_eq!(exported["name"], "Laptop");
     assert_eq!(exported["preferences"]["zoom_reverse"], true);
     assert_eq!(h.app.settings_profiles.active.as_deref(), Some("Desk"));
-    assert!(!h.app.preferences.zoom_reverse);
+    assert!(!h.app.preferences.navigation.zoom_reverse);
 
     h.step(&json!({"click":{"handle":"prefs:profile:Laptop:rename"}})).unwrap();
     h.frames(3);
@@ -691,7 +720,7 @@ fn general_inactive_profile_rows_export_rename_import_and_delete_without_applyin
     h.frames(3);
     assert_eq!(h.app.settings_profiles.names(), ["Travel", "Desk"]);
     assert_eq!(h.app.settings_profiles.active.as_deref(), Some("Desk"));
-    assert!(!h.app.preferences.zoom_reverse);
+    assert!(!h.app.preferences.navigation.zoom_reverse);
     assert!(h.app.prefs_window.shell.open && h.app.prefs_window.shell.filter.is_empty());
     assert_eq!(
         h.output
@@ -716,7 +745,7 @@ fn general_inactive_profile_rows_export_rename_import_and_delete_without_applyin
     }
     assert_eq!(h.app.settings_profiles.names(), ["Travel", "Desk", "Laptop"]);
     assert_eq!(h.app.settings_profiles.active.as_deref(), Some("Desk"));
-    assert!(!h.app.preferences.zoom_reverse, "import keeps the active settings");
+    assert!(!h.app.preferences.navigation.zoom_reverse, "import keeps the active settings");
     h.step(&json!({"click":{"handle":"dialog:Profile name"}})).unwrap();
     h.step(&json!({"text":"Next profile"})).unwrap();
     h.step(&json!({"click":{"handle":"prefs:profile:Travel:delete"}})).unwrap();
@@ -726,7 +755,7 @@ fn general_inactive_profile_rows_export_rename_import_and_delete_without_applyin
     h.step(&json!({"click":{"handle":"prefs:profile:Desk:delete"}})).unwrap();
     h.frames(3);
     assert_eq!(h.app.settings_profiles.active, None);
-    assert!(!h.app.preferences.zoom_reverse, "deleting never applies another row");
+    assert!(!h.app.preferences.navigation.zoom_reverse, "deleting never applies another row");
     assert_eq!(
         h.output
             .accesskit_update
@@ -798,18 +827,31 @@ fn general_profile_row_rename_keeps_validation_and_unchanged_name_noop() {
     }
 }
 
-#[test]
-fn profile_keys_cover_the_current_portable_preferences() {
-    let expected = [
+fn expected_profile_keys() -> &'static [&'static str] {
+    &[
+        "arcball_orbit",
+        "arcball_sensitivity",
         "browser_bodies_folders",
+        "browser_color_tabs",
         "browser_eye_left",
+        "browser_indent_guides",
+        "browser_scroll_wheel",
+        "catia_edge_roll",
         "center_arc_follows_cursor",
         "color_vision",
+        "command_search_centred",
+        "design_reopen_views",
+        "design_reuse_views",
+        "design_sub_tab_render",
+        "design_sub_tab_sheets",
+        "design_views_as_tabs",
         "dialog_buttons",
         "direct_interaction",
         "escape_twice_finishes_sketch",
         "free_orbit",
+        "free_orbit_key",
         "free_orbit_upright",
+        "freecad_edge_roll",
         "hidden_toolbar_tabs",
         "hide_constraint_glyphs_zoomed_out",
         "history_in_browser",
@@ -819,8 +861,10 @@ fn profile_keys_cover_the_current_portable_preferences() {
         "invert_navigator_arrows",
         "keep_hover_while_navigating",
         "keep_work_on_tab_switch",
+        "keyboard_profile",
         "language",
         "layout",
+        "level_key",
         "line_drag_draws_one",
         "line_hover_tangent_arc",
         "live_panel_drag_preview",
@@ -834,9 +878,12 @@ fn profile_keys_cover_the_current_portable_preferences() {
         "nav",
         "nav_bridge_enabled",
         "nav_bridge_port",
+        "nav_button_map",
         "navigation_bar",
         "navigator_fit",
+        "navigator_position",
         "navigator_style",
+        "navigator_turn_around",
         "orbit_around",
         "orbit_reverse",
         "origin_plane_names",
@@ -847,17 +894,26 @@ fn profile_keys_cover_the_current_portable_preferences() {
         "project_options_dialog",
         "quick_measure",
         "radial_context_menu",
+        "radial_tools",
         "ribbon_click_ends_tool",
+        "ribbon_help",
         "ribbon_icon_grid",
         "ribbon_labels",
         "ribbon_menus_follow_hover",
         "ribbon_menus_skip_pinned",
         "ribbon_reveal",
+        "ribbon_small_icons",
         "ribbon_tabs_only",
         "right_drag_orbits",
+        "roll_key",
         "select_other_hidden",
         "selection_shift_add_only",
+        "shortcut_again_ends_tool",
         "shortcut_cycles_modes",
+        "show_design_view_switcher",
+        "show_discord_button",
+        "show_donate_button",
+        "show_selected_hidden_edges",
         "sketch_align_points",
         "sketch_auto_dimensions",
         "sketch_auto_locate",
@@ -869,6 +925,7 @@ fn profile_keys_cover_the_current_portable_preferences() {
         "sketch_recent_snap",
         "sketch_snap_to_visible_grid",
         "sketch_state_icons",
+        "sketch_state_marks",
         "sketch_tab_always",
         "sketch_tracking_guides",
         "sketch_tracking_points",
@@ -882,7 +939,10 @@ fn profile_keys_cover_the_current_portable_preferences() {
         "theme_options",
         "timeline_origin_bodies",
         "toast_place",
+        "touch_twist_snap",
+        "touch_twist_turns",
         "trackpad_pan",
+        "trackpad_twist_rolls",
         "trackpad_twist_turns",
         "trackpad_zoom_modifier",
         "ui_font",
@@ -898,10 +958,33 @@ fn profile_keys_cover_the_current_portable_preferences() {
         "zoom_reverse",
         "zoom_stop_at_model",
         "zoom_to_cursor",
-    ];
+    ]
+}
+
+#[test]
+fn profile_keys_cover_the_current_portable_preferences() {
+    let expected = expected_profile_keys();
     let mut actual: Vec<_> = keys().collect();
     actual.sort_unstable();
-    assert_eq!(expected.len(), 97);
+    // Test change: one more portable key, show_design_view_switcher, the setting the owner asked for.
+    // Test change: one more portable key, nav_button_map (what each mouse button drags).
+    // Test change: one more portable key, free_orbit_key (the key that makes one orbit drag free).
+    // Test change: two more portable keys, roll_key and trackpad_twist_rolls (rolling the view, #22691).
+    // Test change: two fewer portable keys, show_document_browser and library_thumbnail_size, gone with the document browser;
+    // Turn Around adds one portable Navigation preference to the 108 keys on main.
+    // Test change: one more portable key, keyboard_profile (the keyboard profile your keys sit on, #15302).
+    // Test change: two more portable keys, show_discord_button and show_donate_button (#25189).
+    // Test change: two more portable keys, ribbon_small_icons and ribbon_help (#6165).
+    // Touchscreen twist and its snap step add two portable Pen & Touch preferences.
+    // Test change: two more portable keys, arcball_orbit and arcball_sensitivity (Rounded Arcball orbit).
+    // Test change: one more portable key, sketch_state_marks ((-) and (+) before sketch names).
+    // Test change: two more portable keys, browser_indent_guides and browser_color_tabs (#27671).
+    // Test change: one more portable key, navigator_position (which corner of the viewport shows the view navigator, #28233).
+    // Test change: one more portable key, level_key.
+    // Test change: one more portable key, radial_tools.
+    // Test change: the independent inventory also checks the count above. Require every key
+    // exactly once, in order, even if a duplicate were added to both lists.
+    assert!(expected.windows(2).all(|pair| pair[0] < pair[1]));
     assert_eq!(actual, expected);
 }
 
@@ -911,7 +994,7 @@ fn moved_profile_settings_survive_saved_roundtrip_and_apply() {
     let defaults = crate::prefs::Prefs::default();
     assert!(!defaults.keep_work_on_tab_switch && !defaults.line_hover_tangent_arc && !defaults.ribbon_menus_follow_hover);
     for (key, page) in [("keep_work_on_tab_switch", crate::prefs::PAGE_LAYOUT), ("line_hover_tangent_arc", crate::prefs::PAGE_SKETCH)] {
-        let homes: Vec<_> = crate::prefs::FIELD_PAGES.iter().filter_map(|(field, page)| (*field == key).then_some(*page)).collect();
+        let homes: Vec<_> = crate::prefs::field_pages().into_iter().filter_map(|(field, page)| (field == key).then_some(page)).collect();
         assert_eq!(homes, [Some(page)], "{key} keeps its new page home");
     }
     h.app.preferences.nav_bridge_enabled = true;
@@ -922,9 +1005,11 @@ fn moved_profile_settings_survive_saved_roundtrip_and_apply() {
     h.app.preferences.viewport_analysis_status = false;
     h.app.preferences.keep_work_on_tab_switch = true;
     h.app.preferences.line_hover_tangent_arc = true;
-    h.app.preferences.navigator_fit = true;
-    h.app.preferences.invert_navigator_arrows = true;
-    h.app.preferences.home_fit_size = 0.5;
+    h.app.preferences.navigation.navigator_fit = true;
+    h.app.preferences.navigation.navigator_turn_around = false;
+    h.app.preferences.navigation.invert_navigator_arrows = true;
+    h.app.preferences.navigation.freecad_edge_roll = true;
+    h.app.preferences.navigation.home_fit_size = 0.5;
     h.app.preferences.ribbon_click_ends_tool = false;
     h.app.preferences.ribbon_menus_follow_hover = true;
     h.app.preferences.sketch_face_activates_part = true;
@@ -934,9 +1019,11 @@ fn moved_profile_settings_survive_saved_roundtrip_and_apply() {
     assert_eq!(doc["preferences"]["keep_work_on_tab_switch"], true);
     assert_eq!(doc["preferences"]["line_hover_tangent_arc"], true);
     for (key, value) in [
+        ("freecad_edge_roll", json!(true)),
         ("home_fit_size", json!(0.5)),
         ("invert_navigator_arrows", json!(true)),
         ("navigator_fit", json!(true)),
+        ("navigator_turn_around", json!(false)),
         ("ribbon_click_ends_tool", json!(false)),
         ("ribbon_menus_follow_hover", json!(true)),
         ("sketch_face_activates_part", json!(true)),
@@ -963,9 +1050,11 @@ fn moved_profile_settings_survive_saved_roundtrip_and_apply() {
     h.app.preferences.viewport_analysis_status = true;
     h.app.preferences.keep_work_on_tab_switch = false;
     h.app.preferences.line_hover_tangent_arc = false;
-    h.app.preferences.navigator_fit = defaults.navigator_fit;
-    h.app.preferences.invert_navigator_arrows = defaults.invert_navigator_arrows;
-    h.app.preferences.home_fit_size = defaults.home_fit_size;
+    h.app.preferences.navigation.navigator_fit = defaults.navigation.navigator_fit;
+    h.app.preferences.navigation.navigator_turn_around = defaults.navigation.navigator_turn_around;
+    h.app.preferences.navigation.invert_navigator_arrows = defaults.navigation.invert_navigator_arrows;
+    h.app.preferences.navigation.freecad_edge_roll = defaults.navigation.freecad_edge_roll;
+    h.app.preferences.navigation.home_fit_size = defaults.navigation.home_fit_size;
     h.app.preferences.ribbon_click_ends_tool = defaults.ribbon_click_ends_tool;
     h.app.preferences.ribbon_menus_follow_hover = defaults.ribbon_menus_follow_hover;
     h.app.preferences.sketch_face_activates_part = defaults.sketch_face_activates_part;
@@ -979,7 +1068,7 @@ fn moved_profile_settings_survive_saved_roundtrip_and_apply() {
         let imported = run(&mut h, "settings.profile.import", json!({"profile":invalid, "name":"Invalid fit"}));
         let out = run(&mut h, "settings.profile.apply", json!({"name":imported["name"]}));
         assert_eq!(out["skipped"], json!(["home_fit_size"]));
-        assert_eq!(h.app.preferences.home_fit_size, 0.5, "an out-of-range profile value is refused");
+        assert_eq!(h.app.preferences.navigation.home_fit_size, 0.5, "an out-of-range profile value is refused");
     }
 }
 
@@ -996,7 +1085,7 @@ fn theme_day_and_night_are_captured_restored_and_saved_in_appearance_profiles() 
     run(&mut h, "settings.profile.apply", json!({"name":"System pair"}));
     assert_eq!((&h.app.preferences.theme_day[..], &h.app.preferences.theme_night[..]), ("akari", "onyx"));
     for key in ["theme_day", "theme_night"] {
-        let pages: Vec<_> = crate::prefs::FIELD_PAGES.iter().filter(|(field, _)| *field == key).map(|(_, page)| *page).collect();
+        let pages: Vec<_> = crate::prefs::field_pages().into_iter().filter(|(field, _)| *field == key).map(|(_, page)| page).collect();
         assert_eq!(pages, [Some(crate::prefs::PAGE_APPEARANCE)]);
     }
 }
@@ -1007,7 +1096,7 @@ fn profile_sidebar_switches_saves_and_marks_edits_with_existing_commands() {
     h.app.home.open = false;
     h.app.preferences.language = "en".into();
     run(&mut h, "settings.profile.save", json!({"name":"Laptop"}));
-    h.app.preferences.zoom_reverse = true;
+    h.app.preferences.navigation.zoom_reverse = true;
     run(&mut h, "settings.profile.save", json!({"name":"Desk"}));
     h.call("ui.prefs", json!({"open":"Tools"}));
     h.frames(3);
@@ -1015,17 +1104,17 @@ fn profile_sidebar_switches_saves_and_marks_edits_with_existing_commands() {
     let card = crate::scenario::rect_of("prefs:profile").unwrap();
     h.step(&json!({"click":[card.left() + 3.0, card.center().y]})).unwrap();
     h.frames(2);
-    assert!(crate::scenario::rect_of("dialog:list:Laptop").is_some(), "the card's padding opens its real menu");
+    assert!(crate::scenario::rect_of("menu:Laptop").is_some(), "the card's padding opens its real menu");
     h.step(&json!({"key":"Escape"})).unwrap();
     assert!(h.app.prefs_window.shell.open);
-    assert!(crate::scenario::rect_of("dialog:list:Laptop").is_none(), "Escape dismisses the sidebar menu itself");
+    assert!(crate::scenario::rect_of("menu:Laptop").is_none(), "Escape dismisses the sidebar menu itself");
     h.step(&json!({"key":"Enter"})).unwrap();
     h.frames(2);
-    assert!(crate::scenario::rect_of("dialog:list:Laptop").is_some(), "the same trigger opens from the keyboard");
-    h.step(&json!({"click":{"handle":"dialog:list:Laptop"}})).unwrap();
+    assert!(crate::scenario::rect_of("menu:Laptop").is_some(), "the same trigger opens from the keyboard");
+    h.step(&json!({"click":{"handle":"menu:Laptop"}})).unwrap();
     h.frames(3);
     assert_eq!(h.app.settings_profiles.active.as_deref(), Some("Laptop"));
-    assert!(!h.app.preferences.zoom_reverse);
+    assert!(!h.app.preferences.navigation.zoom_reverse);
     h.step(&json!({"widget":"General"})).unwrap();
     assert_eq!(
         h.output
@@ -1053,7 +1142,7 @@ fn profile_sidebar_switches_saves_and_marks_edits_with_existing_commands() {
     assert_eq!(saved["profile"]["preferences"]["direct_interaction"], true);
     h.step(&json!({"click":{"handle":"prefs:profile"}})).unwrap();
     h.frames(2);
-    let profiles_label = h.app.tr("prefs.profiles").to_string();
+    let profiles_label = h.app.tr_by_id("prefs.profiles").to_string();
     h.step(&json!({"widget":profiles_label})).unwrap();
     h.frames(3);
     assert_eq!(h.app.prefs_window.shell.section, crate::prefs::PAGE_GENERAL);
@@ -1073,7 +1162,7 @@ fn profile_sidebar_switches_saves_and_marks_edits_with_existing_commands() {
     h.step(&json!({"text":"Next profile"})).unwrap();
     h.step(&json!({"click":{"handle":"prefs:profile"}})).unwrap();
     h.frames(2);
-    h.step(&json!({"click":{"handle":"dialog:list:Desk"}})).unwrap();
+    h.step(&json!({"click":{"handle":"menu:Desk"}})).unwrap();
     h.frames(3);
     assert_eq!(h.app.settings_profiles.active.as_deref(), Some("Desk"));
     assert_eq!(
@@ -1113,24 +1202,24 @@ fn a_profile_carries_the_view_navigators_body_and_one_without_leaves_it_alone() 
     h.app.run("solid.box", json!({"length": 40, "width": 20, "height": 10})).unwrap();
     let body = h.app.session.world_state().unwrap().bodies[0].name.clone();
     // Not the defaults, so the profile has something to carry.
-    run(&mut h, "view.navigator", json!({"style": "custom", "body": body, "texture": "modeled", "arrows": false, "home": false}));
+    run(&mut h, "view.navigator", json!({"style": "custom", "body": body, "texture": "themed", "arrows": false, "home": false}));
     run(&mut h, "settings.profile.save", json!({"name": "Gizmo"}));
     let exported = capture(&h.app, "Gizmo");
-    assert!(exported["view_gizmo"]["v"].is_string(), "the body is packed into the profile: {}", exported["view_gizmo"]);
+    assert!(exported["view_gizmo"]["v"].is_array(), "the body is carried in the profile as plain numbers: {}", exported["view_gizmo"]);
     assert!(exported.to_string().len() < 64 * 1024, "a box costs little");
 
-    // Elsewhere: a design without that body, the cube, and no custom body yet.
+    // Elsewhere: a design without that body, the signed axes, and no custom body yet.
     let mut other = Harness::new();
     run(&mut other, "settings.profile.save", json!({"name": "Plain"}));
     assert_eq!(run(&mut other, "settings.profile.import", json!({"profile": exported})), json!({"name": "Gizmo"}));
-    assert!(other.app.preferences.navigator_arrows && other.app.preferences.navigator_home, "before the profile: the defaults");
+    assert!(other.app.preferences.navigation.navigator_arrows && other.app.preferences.navigation.navigator_home, "before the profile: the defaults");
     run(&mut other, "settings.profile.apply", json!({"name": "Gizmo"}));
     let shape = other.app.view_gizmo.shape.as_ref().expect("the profile brings the body along");
-    assert!(!other.app.preferences.navigator_arrows && !other.app.preferences.navigator_home, "and the arrows and Home");
+    assert!(!other.app.preferences.navigation.navigator_arrows && !other.app.preferences.navigation.navigator_home, "and the arrows and Home");
     assert_eq!(shape.name, body);
     assert_eq!(shape.mesh.triangles.len(), h.app.view_gizmo.shape.as_ref().unwrap().mesh.triangles.len());
-    assert_eq!(other.app.preferences.navigator_style, crate::prefs::NavigatorStyle::Custom);
-    assert_eq!(other.app.preferences.navigator_texture, crate::prefs::NavigatorTexture::Modeled);
+    assert_eq!(other.app.preferences.navigation.navigator_style, crate::prefs::NavigatorStyle::Custom);
+    assert_eq!(other.app.preferences.navigation.navigator_texture, crate::prefs::NavigatorTexture::Themed);
 
     // A profile saved before a body was chosen keeps the current body.
     run(&mut other, "settings.profile.apply", json!({"name": "Plain"}));
@@ -1144,4 +1233,56 @@ fn a_profile_carries_the_view_navigators_body_and_one_without_leaves_it_alone() 
     broken["view_navigator"] = json!({"texture": "glossy", "arrows": "yes", "home": true, "extra": 1});
     assert_eq!(sanitize(&broken).unwrap()["view_navigator"], json!({"home": true}), "only what this version reads");
     assert_eq!(checked["preferences"]["navigator_style"], "custom");
+}
+
+/// A profile file that holds only a few settings, such as a shared view navigator, changes only
+/// those: the keyboard shortcuts, the toolbar and the S box favourites it doesn't hold stay as
+/// they are. One that holds them, even empty, still sets them.
+#[test]
+fn a_profile_without_shortcuts_toolbar_or_favourites_leaves_them_alone() {
+    let mut h = Harness::new();
+    crate::keymap::bind(&mut h.app, "panel.sash.left", "Ctrl+Left", false).unwrap();
+    crate::toolbar_custom::quick_add(&mut h.app, "solid.fillet").unwrap();
+    h.app.sbox.pinned = vec!["solid.extrude".into()];
+    let partial = json!({"format": FORMAT, "name": "Navigator only", "preferences": {"navigator_fit": true}});
+    let checked = sanitize(&partial).unwrap();
+    for section in ["shortcuts", "toolbar", "favourites"] {
+        assert!(checked.get(section).is_none(), "`{section}` is not made up: {checked}");
+    }
+    run(&mut h, "settings.profile.import", json!({"profile": partial}));
+    run(&mut h, "settings.profile.apply", json!({"name": "Navigator only"}));
+    assert!(h.app.preferences.navigation.navigator_fit, "the setting the profile holds applies");
+    assert_eq!(crate::keymap::keys(&h.app, "panel.sash.left"), ["Ctrl+Left"]);
+    assert_eq!(h.app.toolbar_custom.quick_access, ["solid.fillet"]);
+    assert_eq!(h.app.sbox.pinned, ["solid.extrude"]);
+
+    let full = json!({"format": FORMAT, "name": "Clean", "shortcuts": {}, "toolbar": {"version": 3}, "favourites": []});
+    run(&mut h, "settings.profile.import", json!({"profile": full}));
+    run(&mut h, "settings.profile.apply", json!({"name": "Clean"}));
+    assert_ne!(crate::keymap::keys(&h.app, "panel.sash.left"), ["Ctrl+Left"], "an empty list of shortcuts still sets them");
+    assert!(h.app.toolbar_custom.quick_access.is_empty());
+    assert!(h.app.sbox.pinned.is_empty());
+}
+
+/// A profile that follows the system's light or dark setting wears its Day and Night themes, so
+/// the imported ones travel with it to another computer.
+#[test]
+fn a_follow_system_profile_carries_its_imported_day_and_night_themes() {
+    let mut h = Harness::new();
+    for name in ["Day Mine", "Night Mine"] {
+        let out = h.call("ui.prefs", json!({"theme_import":{"format":"solidcraft-theme/1","name":name,"base":"dark"}}));
+        assert!(out["error"].is_null(), "{out}");
+    }
+    let out = h.call("ui.prefs", json!({"theme":"system", "theme_day":"day-mine", "theme_night":"night-mine"}));
+    assert!(out["error"].is_null(), "{out}");
+    run(&mut h, "settings.profile.save", json!({"name":"Follow"}));
+    let profile = run(&mut h, "settings.profile.export", json!({"name":"Follow"}))["profile"].clone();
+
+    let mut other = Harness::new();
+    run(&mut other, "settings.profile.import", json!({"profile":profile}));
+    let out = run(&mut other, "settings.profile.apply", json!({"name":"Follow"}));
+    assert_eq!(out["skipped"], json!([]));
+    let themes: Vec<&str> = other.app.preferences.custom_themes.iter().map(|t| t.id.as_str()).collect();
+    assert_eq!(themes, ["day-mine", "night-mine"]);
+    assert_eq!((other.app.preferences.theme_day.as_str(), other.app.preferences.theme_night.as_str()), ("day-mine", "night-mine"));
 }

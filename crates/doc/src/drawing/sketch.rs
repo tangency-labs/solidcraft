@@ -5,9 +5,9 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
+use cad_values::Vec2;
 use serde::{Deserialize, Serialize, Serializer};
 use serde_json::Value;
-use solidcore_record::Vec2;
 use solidcraft_sketch::{ConstraintKind, CurveKind, MAX_CONSTRAINTS, MAX_COORD, MAX_CURVES, MAX_POINTS, MAX_SPLINE_POINTS, Sketch};
 
 use super::{Drawing, MAX_DRAWING_BYTES, check_name, require};
@@ -20,21 +20,80 @@ const MAX_ENTITIES: usize = MAX_POINTS + MAX_CURVES + MAX_CONSTRAINTS;
 const MAX_VALIDATION_WORK: usize = 2_000_000;
 const MAX_STORED_TEXT_BYTES: usize = 4096;
 const MAX_LOCAL_ID_BYTES: usize = 512;
-const AUXILIARY: [&str; 6] = ["links", "patterns", "offsets", "freeform_offsets", "wires", "equations"];
+const AUXILIARY: [&str; 7] = ["links", "patterns", "offsets", "freeform_offsets", "freeform_chain_offsets", "wires", "equations"];
 
-/// Authored sheet geometry. Points and lengths are paper XY millimetres, regardless
-/// of the drawing's display units. The origin is the sheet's lower-left corner,
-/// with x right and y up, not the border corner. No view scale or source path.
+/// What a drawing sketch belongs to. A sheet's sketch is in paper millimetres, from the sheet's
+/// lower-left corner. A view's sketch is in model millimetres in the view's plane, in the plane's
+/// own coordinates (from its basis's origin, as the view's section curves are), and is placed on
+/// paper at the view's scale, so it moves and scales with its view.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Owner {
+    Sheet(#[serde(with = "crate::ids")] u64),
+    View(#[serde(with = "crate::ids")] u64),
+}
+
+impl Owner {
+    /// The view it moves with, if any.
+    pub fn view(self) -> Option<u64> {
+        match self {
+            Owner::Sheet(_) => None,
+            Owner::View(view) => Some(view),
+        }
+    }
+}
+
+/// Authored drawing geometry, in its owner's frame ([`Owner`]), regardless of the drawing's
+/// display units. A sheet sketch's origin is the sheet's lower-left corner, with x right and
+/// y up, not the border corner. No source path.
 /// Expressions are retained verbatim; interpreting them is the later read-only store's job.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SheetSketch {
     #[serde(with = "crate::ids")]
     pub id: u64,
-    #[serde(with = "crate::ids")]
-    pub sheet: u64,
+    pub owner: Owner,
     pub name: String,
     pub sketch: Sketch,
+    /// Part of its sheet's format, as an imported template brings its line work (#3875): only on a
+    /// sheet, read-only to the sketch commands, and replaced when a template is applied.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub format: bool,
+}
+
+impl SheetSketch {
+    /// This sketch with every dimension and point expression rewritten by `rename`, which renames
+    /// parameter `old` to `new`, and how many changed. `None` when none does.
+    pub fn with_params_renamed(&self, old: &str, new: &str, rename: &dyn Fn(&str) -> String) -> Result<Option<(SheetSketch, usize)>> {
+        let point_exprs =
+            |sketch: &Sketch| sketch.points.iter().any(|p| p.exprs.as_ref().is_some_and(|e| e.list().iter().any(|(_, e)| rename(e) != **e)));
+        if !point_exprs(&self.sketch) && !self.sketch.constraints.iter().filter_map(|c| c.param.as_ref()).any(|e| rename(e) != *e) {
+            return Ok(None);
+        }
+        let mut next = self.clone();
+        let mut n = 0;
+        let mut rewrite = |e: &mut String| -> Result<()> {
+            let r = rename(e);
+            crate::params::check_rewritten_len(old, new, e, &r, &format!("drawing sketch `{}` expression", self.name))?;
+            if r != *e {
+                *e = r;
+                n += 1;
+            }
+            Ok(())
+        };
+        for constraint in &mut next.sketch.constraints {
+            constraint.param.as_mut().map_or(Ok(()), &mut rewrite)?;
+        }
+        for at in 0..next.sketch.points.len() {
+            // Only a point placed by expressions is touched: the list is shared until one changes.
+            if next.sketch.points[at].exprs.is_some()
+                && let Some(exprs) = &mut next.sketch.points[at].exprs
+            {
+                exprs.list_mut().into_iter().try_for_each(&mut rewrite)?;
+            }
+        }
+        Ok(Some((next, n)))
+    }
 }
 
 fn invalid(message: impl Into<String>) -> DocError {
@@ -66,9 +125,22 @@ fn identity<'a>(seen: &mut BTreeSet<&'a str>, id: &'a str) -> Result<()> {
 /// Every collection is bounded before serde allocates the typed sketch payload.
 /// A raw JSON Value already exists here; the drawing reader separately caps encoded bytes.
 pub(super) fn check_raw(value: &Value) -> Result<()> {
+    check_raw_bounds(value)?;
+    for record in value.get("sketches").and_then(Value::as_array).into_iter().flatten() {
+        check_raw_support(record)?;
+    }
+    Ok(())
+}
+
+/// Bound the whole drawing's sketches, including any records the reader will set aside.
+pub(super) fn check_raw_bounds(value: &Value) -> Result<()> {
     let Some(records) = value.get("sketches") else { return Ok(()) };
     let records = records.as_array().ok_or_else(|| invalid("sketches must be an array"))?;
     require(records.len() <= MAX_SHEET_SKETCHES, || "too many sheet sketches".into())?;
+    check_raw_records(records)
+}
+
+pub(super) fn check_raw_records<'a>(records: impl IntoIterator<Item = &'a Value>) -> Result<()> {
     let mut total = 0;
     let mut nodes = 0;
     let mut bytes = 0;
@@ -83,9 +155,10 @@ pub(super) fn check_raw(value: &Value) -> Result<()> {
             }
         }
         for key in AUXILIARY {
-            if let Some(array) = sketch.get(key) {
-                let array = array.as_array().ok_or_else(|| invalid(format!("{key} must be an array")))?;
-                require(array.is_empty(), || format!("not supported yet: sheet sketch {key}"))?;
+            if let Some(array) = sketch.get(key)
+                && !array.is_array()
+            {
+                return Err(invalid(format!("{key} must be an array")));
             }
         }
         if let Some(curves) = sketch.get("curves").and_then(Value::as_array) {
@@ -99,6 +172,18 @@ pub(super) fn check_raw(value: &Value) -> Result<()> {
         if let Some(counters) = sketch.get("counters").and_then(Value::as_object) {
             require(counters.len() <= 64, || "sheet sketch counter prefix limit exceeded".into())?;
             require(counters.keys().all(|key| key.len() <= MAX_LOCAL_ID_BYTES), || "sheet sketch counter prefix too long".into())?;
+        }
+    }
+    Ok(())
+}
+
+/// Reject unsupported auxiliary arrays in one sketch after checking the drawing's raw bounds.
+pub(super) fn check_raw_support(record: &Value) -> Result<()> {
+    if let Some(sketch) = record.get("sketch") {
+        for key in AUXILIARY {
+            if let Some(array) = sketch.get(key).and_then(Value::as_array) {
+                require(array.is_empty(), || format!("not supported yet: sheet sketch {key}"))?;
+            }
         }
     }
     Ok(())
@@ -180,12 +265,20 @@ pub(super) fn check_drawing(drawing: &Drawing) -> Result<()> {
 // solver, while the Session's publication boundary checks the complete drawing.
 fn check_payload(record: &SheetSketch) -> Result<()> {
     check_name(&record.name, "sheet sketch")?;
+    require(!record.format || matches!(record.owner, Owner::Sheet(_)), || "a sketch of a sheet's format is on a sheet".into())?;
     let sk = &record.sketch;
-    require(sk.links.is_empty() && sk.patterns.is_empty() && sk.offsets.is_empty() && sk.freeform_offsets.is_empty() && sk.wires.is_empty(), || {
-        "not supported yet: sheet sketch links, patterns, offsets or 3D wires".into()
-    })?;
+    require(
+        sk.links.is_empty()
+            && sk.patterns.is_empty()
+            && sk.offsets.is_empty()
+            && sk.freeform_offsets.is_empty()
+            && sk.freeform_chain_offsets.is_empty()
+            && sk.wires.is_empty(),
+        || "not supported yet: sheet sketch links, patterns, offsets or 3D wires".into(),
+    )?;
     require(sk.equations.is_empty(), || "not supported yet: sheet sketch equations".into())?;
     require(!sk.view.three_d && !sk.view.slice, || "model-only sketch view is not a sheet sketch".into())?;
+    sk.validate_groups().map_err(|e| invalid(format!("groups: {e}")))?;
     let origin = sk.points.first().ok_or_else(|| invalid("missing sketch origin"))?;
     require(origin.id == "origin" && origin.pos == Vec2::ZERO && origin.fixed && origin.link.is_none() && origin.exprs.is_none(), || {
         "sheet sketch point zero must be its fixed local origin".into()
@@ -203,7 +296,9 @@ fn check_payload(record: &SheetSketch) -> Result<()> {
     }
     for curve in &sk.curves {
         identity(&mut seen, &curve.id)?;
-        require(!curve.centerline, || "not supported yet: paper centerline styling".into())?;
+        require(!curve.centerline || (!curve.construction && !curve.infinite && matches!(curve.kind, CurveKind::Line { .. })), || {
+            "a sheet sketch centerline must be a finite, non-construction line".into()
+        })?;
         require(curve.link.is_none(), || "not supported yet: linked sheet sketch curve".into())?;
         if let CurveKind::Spline { pts, degree, control, .. } = &curve.kind {
             require(
@@ -259,6 +354,19 @@ pub struct SolvedSheetSketch {
     pub id: u64,
     pub sketch: Sketch,
     pub report: solidcraft_sketch::SolveReport,
+    /// The parameters its expressions name that the design doesn't have, held at the values the
+    /// sketch was saved with. Always empty from a solve that refuses them.
+    pub missing: BTreeSet<String>,
+}
+
+/// What a solve does with an expression that names a parameter the design doesn't have.
+#[derive(Clone, Copy, PartialEq)]
+enum Missing {
+    /// Refuse the sketch: its sizes are not known.
+    Refuse,
+    /// Keep the size or place it was saved with, for an expression the stored sketch already had
+    /// (#39397), so that the sketch opens and can be repaired. A new one is refused.
+    Hold,
 }
 
 impl crate::Document {
@@ -282,7 +390,17 @@ impl Drawing {
         self.validate_structure()?;
         check_budget(self.sketches.iter().map(AsRef::as_ref))?;
         let original = self.sheet_sketch(sketch).ok_or_else(|| invalid("the selected drawing has no such sheet sketch"))?;
-        solve_record(design, self, original, (**original).clone())
+        solve_record(design, self, original, (**original).clone(), Missing::Refuse)
+    }
+
+    /// Like [`Drawing::solve_sheet_sketch`], for showing and editing the sketch: a dimension or
+    /// coordinate whose parameter is gone keeps its stored value, and
+    /// [`SolvedSheetSketch::missing`] names the parameter. Never for a result such as an export.
+    pub fn open_sheet_sketch(&self, design: &crate::Document, sketch: u64) -> Result<SolvedSheetSketch> {
+        self.validate_structure()?;
+        check_budget(self.sketches.iter().map(AsRef::as_ref))?;
+        let original = self.sheet_sketch(sketch).ok_or_else(|| invalid("the selected drawing has no such sheet sketch"))?;
+        solve_record(design, self, original, (**original).clone(), Missing::Hold)
     }
 
     /// Stage an atomic edit of one sketch on this drawing, without writing to the
@@ -302,15 +420,26 @@ impl Drawing {
     ) -> Result<(T, SolvedSheetSketch)> {
         self.validate_structure()?;
         let original = self.sheet_sketch(sketch).cloned().ok_or_else(|| invalid("the selected drawing has no such sheet sketch"))?;
+        require(!original.format, || "this sketch is part of its sheet's format, so it can't be edited".into())?;
         check_budget(self.sketches.iter().map(AsRef::as_ref))?;
         check_payload(&original)?;
         let mut candidate = (*original).clone();
         let out = change(&mut candidate.sketch)?;
-        check_budget(self.sketches.iter().map(|record| if record.id == sketch { &candidate } else { record.as_ref() }))?;
-        let solved = solve_record(design, self, &original, candidate)?;
+        let records = || self.sketches.iter().map(|record| if record.id == sketch { &candidate } else { record.as_ref() });
+        check_budget(records())?;
+        if let Some(file) = &self.newer_file {
+            file.check_sketch_budget(records())?;
+        }
+        let solved = solve_record(design, self, &original, candidate, Missing::Hold)?;
+        // The solve can move a tangent handle far enough that its curve no longer fits; check the result too.
+        solved.sketch.validate_spline_handles().map_err(|e| invalid(e.to_string()))?;
         if solved.sketch != original.sketch {
             let next = SheetSketch { sketch: solved.sketch.clone(), ..(*original).clone() };
-            check_budget(self.sketches.iter().map(|record| if record.id == sketch { &next } else { record.as_ref() }))?;
+            let records = || self.sketches.iter().map(|record| if record.id == sketch { &next } else { record.as_ref() });
+            check_budget(records())?;
+            if let Some(file) = &self.newer_file {
+                file.check_sketch_budget(records())?;
+            }
             let slot = self.sketches.iter_mut().find(|record| record.id == sketch).ok_or_else(|| invalid("sheet sketch disappeared"))?;
             *slot = Arc::new(next);
         }
@@ -318,11 +447,18 @@ impl Drawing {
     }
 }
 
-fn solve_record(design: &crate::Document, owner: &Drawing, original: &SheetSketch, mut candidate: SheetSketch) -> Result<SolvedSheetSketch> {
+fn solve_record(
+    design: &crate::Document,
+    owner: &Drawing,
+    original: &SheetSketch,
+    mut candidate: SheetSketch,
+    on_missing: Missing,
+) -> Result<SolvedSheetSketch> {
     // Only the candidate is admitted before the solver sees its input-derived
     // indices. No link/pattern/offset or 3D path bypasses the existing checks.
     check_payload(&candidate)?;
     let names = parameter_names(&candidate.sketch)?;
+    let mut missing = BTreeSet::new();
     let mut values = if names.is_empty() {
         std::collections::BTreeMap::new()
     } else {
@@ -332,10 +468,23 @@ fn solve_record(design: &crate::Document, owner: &Drawing, original: &SheetSketc
             if let Some(why) = errors.get(name) {
                 return Err(invalid(format!("source parameter `{name}`: {why}")));
             }
-            require(values.contains_key(name), || format!("sheet sketch: unknown source parameter `{name}`"))?;
+            if !values.contains_key(name) {
+                missing.insert(name.clone());
+            }
         }
         values
     };
+    if let Some(name) = missing.first() {
+        let unknown = |name: &String| invalid(format!("unknown source parameter `{name}`"));
+        if on_missing == Missing::Refuse {
+            return Err(unknown(name));
+        }
+        let had = parameter_names(&original.sketch)?;
+        if let Some(new) = missing.iter().find(|name| !had.contains(*name)) {
+            return Err(unknown(new));
+        }
+    }
+    let held = Held::take(&mut candidate.sketch, &missing);
     // A sheet dimension owns its authored expression, not a model parameter. Keep
     // original source parameter values intact and add expression results under
     // their exact stored keys, which the shared sketch solver already consumes.
@@ -356,10 +505,68 @@ fn solve_record(design: &crate::Document, owner: &Drawing, original: &SheetSketc
     }
     let stored = original.sketch.driving_values();
     let report = design.solve_sketch(&values, &mut candidate.sketch, &stored, None)?;
+    held.put_back(&mut candidate.sketch);
     require(report.keeps_orientation(), || report.failure(|conflicts| format!("sheet sketch edit would conflict with {conflicts}")))?;
     check_budget(std::iter::once(&candidate))?;
     check_payload(&candidate)?;
-    Ok(SolvedSheetSketch { drawing: owner.id, sheet: original.sheet, id: original.id, sketch: candidate.sketch, report })
+    let sheet = owner.sketch_sheet(original).ok_or_else(|| invalid("its owner is not in this drawing"))?;
+    Ok(SolvedSheetSketch { drawing: owner.id, sheet, id: original.id, sketch: candidate.sketch, report, missing })
+}
+
+/// The expressions taken out of a sketch for one solve, as they name parameters that are gone: a
+/// dimension without one keeps its number, and a point its place.
+struct Held {
+    constraints: Vec<(usize, String)>,
+    points: Vec<(usize, solidcraft_sketch::PointExprs)>,
+}
+
+impl Held {
+    fn take(sketch: &mut Sketch, missing: &BTreeSet<String>) -> Held {
+        let mut held = Held { constraints: Vec::new(), points: Vec::new() };
+        if missing.is_empty() {
+            return held;
+        }
+        let gone = |e: &str| crate::expr::references(e).iter().any(|name| missing.contains(name));
+        for (at, constraint) in sketch.constraints.iter_mut().enumerate() {
+            if constraint.param.as_deref().is_some_and(gone)
+                && let Some(e) = constraint.param.take()
+            {
+                held.constraints.push((at, e));
+            }
+        }
+        let placed: Vec<usize> = sketch
+            .points
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.exprs.as_ref().is_some_and(|e| e.list().iter().any(|(_, e)| gone(e))))
+            .map(|(at, _)| at)
+            .collect();
+        for at in placed {
+            // Its other coordinate still follows its expression, and the point stays a placed one.
+            let Some(exprs) = sketch.points[at].exprs.as_deref_mut() else { continue };
+            held.points.push((at, exprs.clone()));
+            for slot in [&mut exprs.x, &mut exprs.y] {
+                if slot.as_deref().is_some_and(gone) {
+                    *slot = None;
+                }
+            }
+        }
+        held
+    }
+
+    // The solver moves geometry; it neither adds nor removes any, so the places still hold.
+    fn put_back(self, sketch: &mut Sketch) {
+        for (at, e) in self.constraints {
+            if let Some(constraint) = sketch.constraints.get_mut(at) {
+                constraint.param = Some(e);
+            }
+        }
+        for (at, exprs) in self.points {
+            if at < sketch.points.len() {
+                sketch.points[at].exprs = Some(Box::new(exprs));
+            }
+        }
+    }
 }
 
 /// Names are collected after record admission, with cumulative expression work

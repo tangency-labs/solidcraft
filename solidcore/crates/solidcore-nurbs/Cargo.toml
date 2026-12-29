@@ -1,0 +1,27 @@
+[package]
+name = "solidcore-nurbs"
+description = "The B-spline basis shared by kernels and the applications on them: basis functions, their derivatives and the knot span search, on plain knot vectors. Belongs to no kernel."
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+rust-version.workspace = true
+repository = "https://github.com/tangency-labs/solidcore"
+keywords = ["cad", "nurbs", "b-spline"]
+categories = ["mathematics"]
+
+# Layers §3: a kernel-neutral crate depends on no kernel. Its functions take knots and parameters
+# as plain numbers, and the plan evaluator (`plan`) takes and gives the plain value vector of
+# `cad-values`. `solidcore-numerics` gives the one-ulp steps (`next_up`/`next_down`) its rim gap
+# bound rounds outward with; `cad-geom`, the other open maths crate below it, gives `det` (the
+# transcendental functions with the same bits on every platform) and the cross product the
+# evaluator uses. `thiserror` derives the spline types' error (`spline::SplineError`, moved from
+# solidcraft-geom).
+[dependencies]
+solidcore-numerics = { version = "0.1.0", path = "../solidcore-numerics" }
+cad-values = { version = "0.1.0", path = "../cad-values" }
+cad-geom = { version = "0.1.0", path = "../cad-geom" }
+solidcore-par = { version = "0.1.0", path = "../solidcore-par" }
+thiserror.workspace = true
+
+[lints]
+workspace = true

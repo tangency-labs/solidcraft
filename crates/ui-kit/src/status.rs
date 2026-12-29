@@ -1,4 +1,4 @@
-//! Status heading and constraint meter; Tokens: font_label, text, text_dim, accent, dialog_rule, sketch_accent, spacing.
+//! Status heading, constraint meter and a feature's status tooltip; Tokens: font_label, text, text_dim, accent, dialog_rule, sketch_accent, error, spacing.
 use crate::BackingTooltipExt as _;
 use crate::type_face::RichTextExt as _;
 use egui::{RichText, vec2};
@@ -66,7 +66,8 @@ pub fn progress(ui: &mut egui::Ui, key: &str, fraction: f32) -> egui::Response {
 /// Steps of a running operation, one row each: a tick for the ones done, a spinner for the one
 /// under way and a ring for the ones to come. The three marks share one box the height of the
 /// text, centred on its capitals, and one stroke. `detail` (how far the current step is) goes at
-/// the end of its row. Pair it with `progress` for the current step.
+/// the end of its row. Pair it with `progress` for the current step. A label cut to fit its row
+/// shows in full as a tooltip on hover.
 /// Tokens: `font_label, control_height, form_ink/dim/primary, space_2/3/8`.
 pub fn steps(ui: &mut egui::Ui, key: &str, labels: &[&str], current: usize, detail: Option<&str>) {
     let t = Tokens::get();
@@ -97,6 +98,7 @@ pub fn steps(ui: &mut egui::Ui, key: &str, labels: &[&str], current: usize, deta
         job.wrap.max_rows = 1;
         job.wrap.overflow_character = Some('\u{2026}');
         let galley = ui.fonts_mut(|fonts| fonts.layout_job(job));
+        let cut = galley.elided;
         let at = egui::pos2(snap(text_left), snap(row.center().y - galley.size().y / 2.0));
         // The mark is centred on the label's capitals (its first glyph's ink), not on the line box.
         let caps = galley
@@ -133,6 +135,9 @@ pub fn steps(ui: &mut egui::Ui, key: &str, labels: &[&str], current: usize, deta
             std::cmp::Ordering::Greater => "next",
         };
         response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, ui.is_enabled(), *label));
+        if cut {
+            response.on_hover_text(*label);
+        }
         solidcraft_ui_registry::publish_rect(&format!("dialog:step:{key}:{i}:{state}"), row);
         solidcraft_ui_registry::publish_rect(&format!("dialog:step_mark:{key}:{i}"), slot);
     }
@@ -252,4 +257,41 @@ pub fn progress_action(ui: &mut egui::Ui, key: &str, name: &str, status: &str, f
         response
     })
     .inner
+}
+
+/// What a feature's mark says in a tooltip (#8834), the same wherever the mark shows: lines
+/// before the message (its name and type), the error, the warning, then lines after it (the
+/// time, a hint). The error is in the error colour so it doesn't read like a warning, and every
+/// line wraps instead of being cut off. Parts left empty are not shown.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StatusTip {
+    pub head: String,
+    pub error: Option<String>,
+    pub warning: Option<String>,
+    pub tail: String,
+}
+
+impl StatusTip {
+    /// Each part shown, and whether it is the error.
+    fn parts(&self) -> impl Iterator<Item = (&str, bool)> {
+        let parts =
+            [(Some(self.head.as_str()), false), (self.error.as_deref(), true), (self.warning.as_deref(), false), (Some(self.tail.as_str()), false)];
+        parts.into_iter().filter_map(|(part, error)| part.filter(|part| !part.is_empty()).map(|part| (part, error)))
+    }
+
+    /// The tooltip as plain text, a part a line: what Copy Error Message copies and what a
+    /// screen reader is given.
+    pub fn plain(&self) -> String {
+        self.parts().map(|(part, _)| part).collect::<Vec<_>>().join("\n")
+    }
+
+    /// Paints the tooltip's body, at most a tooltip wide.
+    pub fn show(&self, ui: &mut egui::Ui) {
+        let t = Tokens::get();
+        ui.set_max_width(ui.spacing().tooltip_width);
+        for (part, error) in self.parts() {
+            let text = if error { RichText::new(part).color(t.error) } else { RichText::new(part) };
+            ui.add(egui::Label::new(text).wrap());
+        }
+    }
 }

@@ -20,10 +20,7 @@ fn report(tag: &str, k: &Kernel, b: &mut Brep, f: FaceId) {
         return;
     };
     let Some(fu) = face.faceuse else { return };
-    let loopuses = b
-        .faceuse(fu)
-        .map(|r| r.loopuses.clone())
-        .unwrap_or_default();
+    let loopuses = b.faceuse(fu).map_or_default(|r| r.loopuses.clone());
     for lu in loopuses {
         let Ok(LoopuseStart::Edgeuse(Some(start))) = b.loopuse(lu).map(|r| r.start) else {
             continue;
@@ -82,7 +79,9 @@ fn main() {
     };
     let Some(body) = std::fs::read(file)
         .ok()
-        .and_then(|b| step_export::import(&b, &step_export::Limits::default()).ok())
+        .and_then(|b| {
+            solidcore_step_export::import(&b, &solidcore_step_export::Limits::default()).ok()
+        })
         .and_then(|m| m.bodies.into_iter().nth(bi))
     else {
         eprintln!("no body {bi}");

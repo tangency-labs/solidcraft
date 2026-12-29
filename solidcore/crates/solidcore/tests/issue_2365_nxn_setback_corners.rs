@@ -18,7 +18,7 @@
 //! session: circular rounds per edge, each set-back vertex marked (`add_set_back_vertex`)
 //! before the corners are made, then `set_corner_setback` on the vertex's corner, and with
 //! a G2 corner the corner's patch marked (`set_mark_corner_patches`) for SolidCraft to
-//! replace; then `StitchAndOrient`. The fixes are the corpus's `fixes.json`. The values are
+//! replace; then `StitchAndOrient`. The fixes are SolidCraft's preset. The values are
 //! those the same calls give on the Setback (solidcore#2933), every one: counts, the
 //! patch's faces and the volume to 1e-9. The rig's values are the N x N corner's (013's
 //! filled corner) or SolidCraft's G2 patch's, so here the corner's own Setback fill is
@@ -32,6 +32,9 @@
     clippy::indexing_slicing
 )] // test helpers
 
+#[path = "support/solidcraft_fixes.rs"]
+mod solidcraft_fixes;
+
 use solidcore::blend::blend_refusal::{BlendRefusal, SetbackTooShortWhy};
 use solidcore::blend::fillet_executive::session::FilletSession;
 use solidcore::blend::fillet_geom::p1::FilletCornerType;
@@ -39,7 +42,6 @@ use solidcore::blend::fillet_solver::p1::FilletSurfaceGeneratorType;
 use solidcore::boolean::api_brep::{boolean_difference, boolean_union};
 use solidcore::geom::attribute::{AttributeStore, ObjectKey};
 use solidcore::geom::global_solver::SolverOperation;
-use solidcore::kernel::UpstreamFixes;
 use solidcore::mass::integrator::properties::{brep_volume, PropertyAttributes};
 use solidcore::math::{Point3, BIG_DOUBLE};
 use solidcore::primitive::api_primitives::{create_box, create_cylinder};
@@ -49,22 +51,12 @@ use solidcore::topology::brep::p5::{stitch_and_orient, StitchAndOrientOptions};
 use solidcore::topology::{edge, EdgeId, VertexId};
 use solidcore::{Brep, Kernel, SolidError};
 
-/// The corpus's fix list (`tests/kernel_cases/fixes.json`, SolidCraft's), and
-/// `closed_smooth_pole_tangent_limit`, which the rig run turned on too.
+/// SolidCraft's whole preset (`support/solidcraft_fixes.rs`). That includes
+/// `closed_smooth_pole_tangent_limit`, which the rig run also turned on. Every value here
+/// is unchanged under it.
 fn solidcraft_fixes() -> Kernel {
-    let names: Vec<String> = serde_json::from_str(include_str!("kernel_cases/fixes.json")).unwrap();
-    let mut f = UpstreamFixes::default();
-    for name in names
-        .iter()
-        .map(String::as_str)
-        .chain(["closed_smooth_pole_tangent_limit"])
-    {
-        if let Some(flag) = f.flag_mut(name) {
-            *flag = true;
-        }
-    }
     Kernel {
-        fixes: f,
+        fixes: solidcraft_fixes::solidcraft_fixes(),
         ..Kernel::default()
     }
 }
@@ -289,10 +281,19 @@ fn ladder_015_and_9_g2_corner_patch_is_marked() {
 /// fillets/every-box-corner-three-edges-r3-curvature-setback-3-5: a 40 x 30 x 20 box's
 /// corner (40, 30, 20), three r3 rounds, the G2 corner set back 3.5 (rig: V 23830.420377,
 /// 10 faces, 24 edges, SolidCraft's G2 patch). The Setback's G1 fill stays convex only from
-/// a setback of 3.5595: 3.5 is refused (`NoRoom`), naming it, where the N x N corner built
+/// a setback of 3.56306: 3.5 is refused (`NoRoom`), naming it, where the N x N corner built
 /// a patch (V 23826.811198). The refusal carries it as data
 /// (`SetbackTooShort { why: ConvexFill }`, tangency-labs/solidcraft#13913), and a setback of
 /// it builds.
+///
+/// The named setback is the least whose fill on the real rounds is certified convex, tried
+/// in order: the model's (scale 1.017, 3.5595), its next thousandth (1.018, 3.563), then the
+/// growth's. Each certificate is a convexity margin of the fill's least-energy solution, so
+/// at the margin its verdict moves with the last bits of `det`'s sines and cosines: the
+/// platform's libm certified 1.017 on Linux and macOS and 1.018 on Windows
+/// (tangency-labs/solidcraft#14813); `det`, the same on every platform since #13866,
+/// certifies neither, and the growth names 1.018017 (MEASURED: least 3.5630594999999996).
+/// All three build; the test pins the one every platform now names.
 #[test]
 fn every_box_corner_r3_setback_3_5_is_refused_naming_the_setback_that_builds() {
     let at = [[20.0, 30.0, 20.0], [40.0, 15.0, 20.0], [40.0, 30.0, 10.0]];
@@ -304,7 +305,7 @@ fn every_box_corner_r3_setback_3_5_is_refused_naming_the_setback_that_builds() {
         round_set_back(&mut k, &mut b, &at, 3.0, corner, 3.5, true).unwrap_err();
     assert_eq!(code, 8, "{comment}");
     assert!(
-        comment.contains("a setback of 3.5595 builds it"),
+        comment.contains("a setback of 3.56306 builds it"),
         "{comment}"
     );
     let SolidError::BlendRefused {
@@ -320,8 +321,8 @@ fn every_box_corner_r3_setback_3_5_is_refused_naming_the_setback_that_builds() {
         panic!("{error:?}");
     };
     assert_eq!(vertex, v);
-    // the scale on a grid of thousandths: 1.017 of the 3.5 asked
-    assert!((least - 3.5595).abs() <= 1e-12, "{least}");
+    // the growth's scale, 1.018017 of the 3.5 asked
+    assert!((least - 3.5630594999999996).abs() <= 1e-12, "{least}");
     // set back that far, the corner builds
     let mut k = solidcraft_fixes();
     let mut b = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 40.0, 30.0, 20.0).unwrap();

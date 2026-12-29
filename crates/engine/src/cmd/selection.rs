@@ -3,8 +3,8 @@
 
 use std::collections::BTreeMap;
 
+use cad_values::{Vec2, Vec3};
 use serde_json::{Map, Value, json};
-use solidcore_record::Vec3;
 use solidcraft_geom::prelude::*;
 
 use super::CommandSpec;
@@ -19,14 +19,15 @@ const CONTRACT: TypedContract<SelectionGetParams> = TypedContract::new();
 pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new("selection.get", "Get Selection", crate::checked!("selection.get", selection_get))
     .icon("select")
     .noundo()
+    .read_only()
     .contract(&CONTRACT)
     .output(output_schema_for::<SelectionGetResult>)
     .params(
     "detail?: bool (default true: resolve each item's geometry) → {count, items: [{kind (= type: body|face|edge|vertex|feature|sketch_curve|\
-     sketch_point|sketch_midpoint|sketch_constraint|profile|plane|axis|construction_point|occurrence…), the selection's own fields as select.set takes them (body, index, point, \
+     sketch_point|sketch_midpoint|sketch_constraint|profile|plane|axis|construction_point|joint_origin|occurrence…), the selection's own fields as select.set takes them (body, index, point, \
      id, sketch, path…), and with detail: face: name (persistent face name), name_exact, surface ({type: plane|cylinder|cone|sphere|torus|\
      other, normal/point, origin/axis/radius…}), area_mm2, planar; edge: name (persistent edge name), curve (line|circle|arc|other), \
-     length_mm, start, end, center/axis/radius for round edges; body: volume_mm3, feature, visible; any body item: component {id, name} \
+     length_mm, start, end, center/axis/radius for round edges; body: volume_mm3, feature, visible; joint origin: name, visible, position when resolved; any body item: component {id, name} \
      and occurrence_path in an assembly; sketch items: sketch (its id, as select.set takes it), sketch_name, entity (line|circle|arc|point|midpoint|…), position for points and midpoints}]}; read-only, [] when nothing is \
      selected",
 )];
@@ -40,6 +41,7 @@ fn selection_get(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let s: &Session = s;
     let mut ctx = Context::new(s)?;
+    let scoped = s.all_bodies_selected();
     let items: Vec<SelectionItem> = s
         .selection
         .iter()
@@ -53,7 +55,7 @@ fn selection_get(s: &mut Session, p: &Value) -> Result<Value> {
         })
         .collect();
     let detail_limit = (detail && s.selection.len() > MAX_DETAIL).then_some(MAX_DETAIL);
-    let reply = SelectionGetResult { count: items.len(), items, detail_limit, param_warnings: Vec::new() };
+    let reply = SelectionGetResult { count: s.selected_count()?, all_bodies: scoped, items, detail_limit, param_warnings: Vec::new() };
     serde_json::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
 }
 
@@ -148,6 +150,14 @@ impl<'a> Context<'a> {
             // The midpoint of a line (`id` names the line): its sketch and where it is.
             Sel::SketchMidpoint { id } => self.sketch_entity(None, id, Entity::Midpoint, v),
             Sel::ExternalSketchPoint { sketch, id } => self.sketch_entity(Some(*sketch), id, Entity::Point, v),
+            // On another copy of its part: where it is there, and that copy.
+            Sel::PlacedSketchPoint { sketch, id, path } => {
+                if let Some((at, _)) = self.st.placed_sketch_point(*sketch, path, id) {
+                    v.insert("position".into(), json!(at));
+                }
+                v.insert("occurrence_path".into(), json!(path));
+                self.sketch_entity(Some(*sketch), id, Entity::Point, v);
+            }
             Sel::SketchConstraint { id } => self.sketch_entity(None, id, Entity::Constraint, v),
             Sel::Profile { sketch, .. } => {
                 if let Some(ss) = self.st.sketch(*sketch) {
@@ -163,6 +173,25 @@ impl<'a> Context<'a> {
                     v.insert("bodies".into(), json!(o.bodies.iter().map(|b| &b.world).collect::<Vec<_>>()));
                 }
             }
+            Sel::JointOrigin { name } => {
+                v.insert("visible".into(), json!(self.s.joint_origin_drawn(name)));
+                if let Some(position) = anchor_of(self.s, sel) {
+                    v.insert("position".into(), json!(position));
+                }
+            }
+            Sel::PointCloudPoint { cloud, point, .. } => {
+                if let Some(c) = self.s.doc.point_clouds.iter().find(|c| c.id == *cloud) {
+                    v.insert("cloud_name".into(), json!(c.name));
+                }
+                v.entry("position").or_insert_with(|| json!(point));
+            }
+            Sel::CutFace { body, .. } => {
+                self.body_info(body, v);
+                if let Some(d) = dir {
+                    v.insert("surface".into(), json!({"type": "plane", "normal": d}));
+                }
+            }
+            Sel::CutEdge { body, .. } | Sel::CutVertex { body, .. } => self.body_info(body, v),
             // What these are (origin, direction, position) comes from the measurement above.
             Sel::Plane { .. } | Sel::Axis { .. } | Sel::ConstructionPoint { .. } | Sel::Drawing { .. } => {}
         }
@@ -257,6 +286,104 @@ enum Entity {
     Constraint,
 }
 
+/// The point a note anchors to when the caller names none: where the selection points, the
+/// newest item first, or the origin when nothing is selected (#16015).
+pub(super) fn anchor_from_selection(s: &Session) -> Vec3 {
+    s.selection.iter().rev().find_map(|sel| anchor_of(s, sel)).unwrap_or(Vec3::ZERO)
+}
+
+/// The point a selected item points at, when it names one. An item that names no point (a
+/// feature, a constraint, a profile) leaves the anchor to the next selected item.
+fn anchor_of(s: &Session, sel: &Sel) -> Option<Vec3> {
+    match sel {
+        // A picked face, edge, vertex, point-cloud point or cut: the point it was picked at.
+        Sel::Face { point, .. }
+        | Sel::Edge { point, .. }
+        | Sel::Vertex { point, .. }
+        | Sel::PointCloudPoint { point, .. }
+        | Sel::CutFace { point, .. }
+        | Sel::CutEdge { point, .. }
+        | Sel::CutVertex { point, .. } => point.is_finite().then_some(*point),
+        // A body: the middle of its box.
+        Sel::Body { name } => {
+            let st = s.world_state().ok()?;
+            st.body(name).map(|b| b.outline_bounds().center())
+        }
+        Sel::JointOrigin { name } => {
+            let origin = s.doc.assembly.origins.iter().find(|origin| &origin.name == name)?;
+            // Where its triad is shown: with its part, when that has a move not captured yet.
+            let frame = s.placed_document().origin_world(&s.model.state(), &origin.origin).ok()?;
+            Some(solidcraft_doc::apply_point(&frame, Vec3::ZERO))
+        }
+        // A construction or origin point: where it sits.
+        Sel::ConstructionPoint { name, feature } => super::measure_sel::construction_point_at(s, name, *feature),
+        // A datum plane or axis: the point it passes through.
+        Sel::Plane { name, feature } => super::measure_sel::plane_named(s, name, *feature).map(|(p, _)| p),
+        Sel::Axis { name, feature } => super::measure_sel::axis_named(s, name, *feature).map(|(p, _)| p),
+        // A sketch point: where it is in the world.
+        Sel::SketchPoint { id } => sketch_point(s, None, id),
+        Sel::ExternalSketchPoint { sketch, id } => sketch_point(s, Some(*sketch), id),
+        Sel::PlacedSketchPoint { sketch, id, path } => s.world_state().ok()?.placed_sketch_point(*sketch, path, id).map(|(at, _)| at),
+        // A sketch line's midpoint.
+        Sel::SketchMidpoint { id } => sketch_midpoint(s, id),
+        // A sketch curve: its middle.
+        Sel::SketchCurve { id, sketch } => sketch_curve_point(s, *sketch, id),
+        Sel::ExternalSketchCurve { sketch, id } => sketch_curve_point(s, Some(*sketch), id),
+        // An occurrence: where it is placed in the world.
+        Sel::Occurrence { path } => s.occurrence_placement(path).ok().map(|p| solidcraft_doc::apply_point(&p.world, Vec3::ZERO)),
+        Sel::Feature { .. } | Sel::SketchConstraint { .. } | Sel::Profile { .. } | Sel::Drawing { .. } => None,
+    }
+}
+
+/// A sketch point's world position. The id of a point of any sketch may name its sketch
+/// ("<sketch id>:<point id>").
+fn sketch_point(s: &Session, sketch: Option<u64>, id: &str) -> Option<Vec3> {
+    let st = s.world_state().ok()?;
+    let (sketch, id) = match id.split_once(':').and_then(|(k, p)| k.parse::<u64>().ok().map(|k| (k, p))) {
+        Some((k, p)) if sketch.is_none() => (Some(k), p),
+        _ => (sketch, id),
+    };
+    let ss = sketch_of(s, &st, sketch, |sk| sk.point_index(id).is_some())?;
+    let pt = ss.sketch.point_index(id).and_then(|i| ss.sketch.points.get(i))?;
+    Some(ss.plane.to_world(pt.pos))
+}
+
+/// A sketch line's midpoint, in world space.
+fn sketch_midpoint(s: &Session, id: &str) -> Option<Vec3> {
+    let st = s.world_state().ok()?;
+    let ss = sketch_of(s, &st, None, |sk| sk.curve_index(id).is_some())?;
+    let curve = ss.sketch.curve_index(id).and_then(|i| ss.sketch.curves.get(i))?;
+    let solidcraft_sketch::CurveKind::Line { a, b } = curve.kind else { return None };
+    let (a, b) = (ss.sketch.point(a)?, ss.sketch.point(b)?);
+    Some(ss.plane.to_world(a.lerp(b, 0.5)))
+}
+
+/// The middle of a sketch curve, in world space: the middle of a line, the centre of a circle
+/// or an ellipse, and the point halfway along an arc.
+fn sketch_curve_point(s: &Session, sketch: Option<u64>, id: &str) -> Option<Vec3> {
+    let st = s.world_state().ok()?;
+    let ss = sketch_of(s, &st, sketch, |sk| sk.curve_index(id).is_some())?;
+    let curve = ss.sketch.curve_index(id).and_then(|i| ss.sketch.curves.get(i))?;
+    let at = |i: usize| ss.sketch.point(i);
+    match curve.kind {
+        solidcraft_sketch::CurveKind::Line { a, b } => {
+            let (a, b) = (at(a)?, at(b)?);
+            Some(ss.plane.to_world(a.lerp(b, 0.5)))
+        }
+        solidcraft_sketch::CurveKind::Circle { c, .. } | solidcraft_sketch::CurveKind::Ellipse { c, .. } => Some(ss.plane.to_world(at(c)?)),
+        solidcraft_sketch::CurveKind::Arc { c, a, b } => {
+            let (centre, a, b) = (at(c)?, at(a)?, at(b)?);
+            let radius = (a - centre).len();
+            let start = (a - centre).angle();
+            // The arc runs counter-clockwise from `a` to `b` about its centre.
+            let sweep = ((b - centre).angle() - start).rem_euclid(std::f64::consts::TAU);
+            let mid = centre + Vec2::from_angle(start + sweep / 2.0) * radius;
+            Some(ss.plane.to_world(mid))
+        }
+        _ => None,
+    }
+}
+
 /// The `type` tag of a serialized sketch curve or constraint.
 fn kind_name(v: Option<Value>) -> Value {
     v.and_then(|v| v.get("type").cloned()).unwrap_or_else(|| json!("other"))
@@ -271,8 +398,10 @@ fn surface(s: Option<solidcraft_kernel::FaceSurface>, planar: Option<Vec3>) -> V
         Some(F::Cylinder { origin, axis, radius }) => json!({"type": "cylinder", "origin": origin, "axis": axis, "radius": radius}),
         Some(F::Cone { apex, axis, half_angle }) => json!({"type": "cone", "apex": apex, "axis": axis, "half_angle_deg": half_angle.to_degrees()}),
         Some(F::Sphere { center, radius }) => json!({"type": "sphere", "center": center, "radius": radius}),
+        // A lemon's ring radius is negative in the kernel (#34092); as in inspect and measure, the
+        // reply's is more than 0, its tube then wider than its ring.
         Some(F::Torus { center, axis, major, minor }) => {
-            json!({"type": "torus", "center": center, "axis": axis, "major_radius": major, "minor_radius": minor})
+            json!({"type": "torus", "center": center, "axis": axis, "major_radius": major.abs(), "minor_radius": minor})
         }
         None => match planar {
             Some(n) => json!({"type": "plane", "normal": n}),

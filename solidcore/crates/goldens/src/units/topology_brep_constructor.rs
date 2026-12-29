@@ -14,7 +14,7 @@
 //! Built-in cases: solids from prisms (cubes, polygons, boxes with square and polygonal
 //! holes through them), cylinders (seam edges), a vertex-loop sphere, a box with a void,
 //! open shells, a non-manifold fan of three faces on one edge, the hand-written STEP
-//! tetrahedron and disk of `step-export`'s import tests, each with limits from vertex points or curve
+//! tetrahedron and disk of `solidcore-step-export`'s import tests, each with limits from vertex points or curve
 //! parameters, reversed faces, and as separate edges stitched by `EndShell(TRUE)`; faces
 //! bounded by lifted UV lines and B-splines; and malformed call sequences (calls out of
 //! state, null curves, decreasing limits, missing curves). Generated cases: random shapes,
@@ -37,6 +37,7 @@ use crate::script::{
 use crate::constructor::{self, blocks, Deferred};
 use crate::runner::default_cases;
 use crate::{Case, CaseContext, HarnessError, Output, Rng, UnitDiff};
+use solidcore::math::det;
 
 const UNIT: &str = "topology.brep_constructor";
 
@@ -338,7 +339,7 @@ fn ngon(n: usize, r: f64, phase: f64) -> Vec<[f64; 2]> {
     (0..n)
         .map(|i| {
             let a = phase + i as f64 * std::f64::consts::TAU / n as f64;
-            [r * a.cos(), r * a.sin()]
+            [r * det::cos(a), r * det::sin(a)]
         })
         .collect()
 }
@@ -455,7 +456,7 @@ fn fan(angles: &[f64]) -> Body {
     let mut edges = vec![line_edge(0, 1, vertices[0], vertices[1])];
     let mut faces = Vec::new();
     for &a in angles {
-        let d = [a.to_radians().cos(), a.to_radians().sin(), 0.0];
+        let d = [det::cos(a.to_radians()), det::sin(a.to_radians()), 0.0];
         let (v2, v3) = (vertices.len(), vertices.len() + 1);
         vertices.push(d);
         vertices.push([d[0], d[1], 1.0]);
@@ -477,7 +478,7 @@ fn fan(angles: &[f64]) -> Body {
 /// A cone frustum about the Z axis: bottom radius `r0`, height `h`, semi-angle `deg`
 /// (the radius grows along +Z), with circular edges and a seam line.
 fn cone(r0: f64, h: f64, deg: f64) -> Body {
-    let r1 = r0 + h * deg.to_radians().tan();
+    let r1 = r0 + h * det::tan(deg.to_radians());
     let mut b = cylinder(r0, h, [0.0; 3]);
     if let Some(e) = b.edges.get_mut(1) {
         if let Curve::Circle { radius, .. } = &mut e.curve {
@@ -620,9 +621,8 @@ fn reverse_plane(b: &mut Body, fi: usize) {
 const TETRA_STEP: &str = include_str!("topology_brep_constructor_tetra.stp");
 
 fn step_bodies() -> Vec<Body> {
-    step_export::import(TETRA_STEP.as_bytes(), &step_export::Limits::default())
-        .map(|m| m.bodies)
-        .unwrap_or_default()
+    solidcore_step_export::import(TETRA_STEP.as_bytes(), &solidcore_step_export::Limits::default())
+        .map_or_default(|m| m.bodies)
 }
 
 fn shapes() -> Vec<(String, Body)> {
@@ -744,7 +744,7 @@ fn shapes() -> Vec<(String, Body)> {
 }
 
 fn random_shape(rng: &mut Rng) -> Body {
-    let scale = 10f64.powf(rng.unit() * 6.0 - 3.0);
+    let scale = det::powf(10f64, rng.unit() * 6.0 - 3.0);
     let p = rng.point3(-100.0, 100.0);
     let offset = [p[0] * scale, p[1] * scale, p[2] * scale];
     let mut b = match rng.below(7) {
@@ -1392,4 +1392,103 @@ fn builtin() -> Vec<(String, Script)> {
     }
     v.extend(malformed());
     v
+}
+
+#[cfg(test)]
+mod wr446_tests {
+    use super::*;
+    use solidcore::topology::brep::validation;
+    use solidcore::topology::edgeuse::p1 as eu1;
+    use solidcore::topology::loopuse::notify_ref;
+
+    /// The edge uses of `b` that hold a UV trim, and those without one whose
+    /// counter-clockwise neighbour (the edge use whose `cw` they are) holds one: the
+    /// trims upstream's pointer check would make (`sm_CheckEdgeuseGeometry` evaluates the
+    /// clockwise neighbour with `ok_to_make_uv_trim_curve`).
+    fn trims(b: &solidcore::topology::Brep) -> (Vec<String>, usize) {
+        let mut with = Vec::new();
+        let mut missing = 0;
+        for eu in b.edgeuses().ids().collect::<Vec<_>>() {
+            if eu1::uv_trim_curve(b, eu).unwrap().0.is_none() {
+                continue;
+            }
+            with.push(format!("{eu:?}"));
+            if let Some(cw) = b.edgeuse(eu).unwrap().cw {
+                if eu1::uv_trim_curve(b, cw).unwrap().0.is_none() {
+                    missing += 1;
+                }
+            }
+        }
+        (with, missing)
+    }
+
+    /// WR-446: the pointer check (`ValidatePointers`, run by `EndShell(TRUE)`) checks a
+    /// body and does not edit it, so it makes no UV trim. For every case of the unit that
+    /// builds a body, a second pointer check stores no new UV trim (the edge uses with one
+    /// are the same before and after); and the rows the WR-446 retirement moved
+    /// (`fan_four_shared_stitched`, `fan_three_shared_stitched`, `gen0011`) build bodies
+    /// where an edge use with a trim has a clockwise neighbour without one: upstream's
+    /// check would have made that trim at `EndShell`, so its absence is the check
+    /// leaving the body alone (the kernel's own `issue_891_tests` check the same on a
+    /// half disc).
+    #[test]
+    fn the_pointer_check_makes_no_uv_trims() {
+        // the cases that build no body (the malformed scripts the unit refuses on purpose,
+        // and deferred ones), exact: a new refusal or a fixed one fails the test
+        const UNBUILT: [&str; 10] = [
+            // a generated script the constructor refuses
+            "gen0002",
+            // the unit's malformed scripts (`malformed()`), refused on purpose
+            "empty",
+            "end_brep_without_start",
+            "calls_without_brep",
+            "start_vertex_without_brep",
+            "start_vertex_of_loop_without_brep",
+            "set_face_surface_without_face",
+            "square_no_curve_on_edge",
+            "square_null_3d_curve",
+            "square_curve_set_twice",
+        ];
+        // the built bodies the pointer check refuses (malformed scripts), exact
+        const CHECK_FAILED: [&str; 1] = [
+            // a malformed script whose square has no end loop: a missing topology link
+            "square_without_end_loop: InvalidInput",
+        ];
+        let ctx = CaseContext {
+            root: crate::case::repo_root(),
+            seeds: 16,
+        };
+        let moved = ["fan_four_shared_stitched", "fan_three_shared_stitched", "gen0011"];
+        let (mut bodies, mut seen) = (0, 0);
+        let mut unbuilt = Vec::new();
+        let mut check_failed: Vec<String> = Vec::new();
+        for case in Runner.cases(&ctx).unwrap() {
+            let name = case.name.as_str();
+            let i: Inputs = case.parse().unwrap_or_else(|e| panic!("{name}: {e:?}"));
+            let s = script::decode(&i.script).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+            let (k, b, deferred) = constructor::build_brep(&s);
+            let (Some(mut b), None) = (b, deferred) else {
+                // a case that builds no body is not judged: it must be on `UNBUILT`
+                unbuilt.push(name.to_string());
+                continue;
+            };
+            bodies += 1;
+            let (before, missing) = trims(&b);
+            if moved.contains(&name) {
+                seen += 1;
+                assert!(missing > 0, "{name}: every neighbour has its trim: the check made them");
+            }
+            // a check that fails still must not have stored a trim; which cases fail it is
+            // pinned by name below
+            if let Err(e) = validation::validate_pointers(&k, &mut b, None, 0, false, &notify_ref) {
+                check_failed.push(format!("{name}: {:?}", e.kind()));
+            }
+            let (after, _) = trims(&b);
+            assert_eq!(before, after, "{name}: the pointer check stored UV trims");
+        }
+        assert_eq!(seen, moved.len(), "the moved rows ran");
+        assert_eq!(unbuilt, UNBUILT, "the cases that build no body are exactly the expected ones");
+        assert_eq!(check_failed, CHECK_FAILED, "the bodies the pointer check refuses are exactly the expected ones");
+        assert!(bodies > 100, "{bodies} bodies");
+    }
 }

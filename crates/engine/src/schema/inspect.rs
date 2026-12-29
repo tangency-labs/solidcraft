@@ -40,6 +40,7 @@ fn command_id<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error
 pub struct DescribeResult {
     pub id: String,
     pub label: String,
+    pub state: crate::cmd::state::CommandState,
     /// The command's parameter documentation, as prose.
     pub params: String,
     /// The parameters' JSON Schema, or `null` when the command has no contract yet.
@@ -51,12 +52,130 @@ pub struct DescribeResult {
     pub param_warnings: Vec<String>,
 }
 
+/// Which commands' TypeScript declarations to write.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct ScriptTypesParams {
+    /// Command ids or families (`solid.box`, `sketch`); the declarations of these only, with the
+    /// runtime's own. Left out: every command a script can call (large: over a megabyte).
+    #[serde(default)]
+    pub commands: Option<Vec<String>>,
+}
+
+/// What `engine.script_types` returns.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ScriptTypesResult {
+    /// The `.d.ts` text: the globals of a TypeScript code-mode script.
+    pub declarations: String,
+    /// How many commands it declares.
+    pub commands: usize,
+}
+
 /// List a body's edges or faces, with what picks each one.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct BodyListParams {
     /// The body, by name.
     pub body: String,
+}
+
+/// Maximum points in one exact classification or distance request.
+pub const MAX_CLASSIFY_POINTS: usize = 256;
+
+/// Classify world-space points against an exact body. In the interior of a face the gap may
+/// reach the sum of the body and face tolerances (0.00002 mm if each is 0.00001 mm).
+/// At a vertex the combined body and vertex tolerances apply separately along each axis.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct ClassifyPointsParams {
+    /// The body's name (1–512 UTF-8 bytes), including a placed copy's name for an occurrence.
+    #[schemars(length(min = 1, max = 512))]
+    pub body: String,
+    /// One to 256 world-space points in mm. Coordinates must be finite and below 1e9 in size.
+    #[serde(deserialize_with = "body_points")]
+    #[schemars(length(min = 1, max = 256))]
+    pub points: Vec<super::types::Point3>,
+    /// A face name from model.faces or a point on the face, in world coordinates.
+    /// Default: the first face in model.faces order containing each boundary point.
+    /// Selects the normal's face for every `on` point; inside/outside classes remain body-wide.
+    #[serde(default, deserialize_with = "super::types::present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "super::types::FaceRef")]
+    pub face: Option<super::types::FaceRef>,
+}
+
+fn body_points<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<super::types::Point3>, D::Error> {
+    let value = Value::deserialize(d)?;
+    let points = value.as_array().ok_or_else(|| D::Error::custom("must be a list of points"))?;
+    if points.is_empty() || points.len() > MAX_CLASSIFY_POINTS {
+        return Err(D::Error::custom("must contain 1 to 256 points"));
+    }
+    points.iter().map(|p| serde_json::from_value(p.clone()).map_err(D::Error::custom)).collect()
+}
+
+/// Measure signed distances from world-space points to a closed, exact body.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct DistanceToBodyParams {
+    /// The body's name (1–512 UTF-8 bytes), including a placed copy's name for an occurrence.
+    #[schemars(length(min = 1, max = 512))]
+    pub body: String,
+    /// One to 256 world-space points in mm. Coordinates must be finite and below 1e9 in size.
+    #[serde(deserialize_with = "body_points")]
+    #[schemars(length(min = 1, max = 256))]
+    pub points: Vec<super::types::Point3>,
+}
+
+/// Exact distances to the body's trimmed faces, in input order.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct DistanceToBodyResult {
+    /// The body's world-space name.
+    pub body: String,
+    /// One answer per input point.
+    pub results: Vec<BodyDistance>,
+    /// In the warn parameter-check mode: what the call's parameters got wrong.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
+/// Signed distance to the material boundary and a point attaining it.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct BodyDistance {
+    /// Negative in material, positive outside (including cavities), zero on the boundary at modelling tolerance.
+    pub distance_mm: f64,
+    /// Closest point on the trimmed surface, in world-space mm.
+    pub closest: [f64; 3],
+    /// Persistent name from model.faces of a face containing the closest point.
+    pub face: String,
+}
+
+/// Exact point classes, in input order.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ClassifyPointsResult {
+    /// The body's world-space name.
+    pub body: String,
+    /// One answer per input point. A cavity is outside the material.
+    pub results: Vec<ClassifiedPoint>,
+    /// In the warn parameter-check mode: what the call's parameters got wrong.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
+/// A point's relation to material, with the named face and outward unit normal on its boundary.
+#[derive(Debug, Serialize, JsonSchema)]
+#[serde(tag = "class", rename_all = "snake_case")]
+pub enum ClassifiedPoint {
+    /// In the body's material.
+    Inside,
+    /// Outside the body or in a hole or cavity.
+    Outside,
+    /// On a face, edge or vertex. At a vertex the per-axis test can accept a point farther
+    /// from the reported face than the combined body and face tolerances.
+    On {
+        /// Persistent face name, as model.faces lists it.
+        face: String,
+        /// Outward unit normal in world coordinates, away from material (into a hole).
+        normal: [f64; 3],
+    },
 }
 
 /// List the design's cosmetic threads.
@@ -71,6 +190,220 @@ pub struct BodyFeaturesParams {
     /// One body, by name (a placed copy's name means the body it shows); every body when left out.
     #[serde(default)]
     pub body: Option<String>,
+}
+
+/// Show or hide the temporary component colours (`inspect.colored_components`): the one flag
+/// the command reads, as its handler reads it (`cmd/inspect.rs`'s `colored_components`).
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct ColoredComponentsParams {
+    /// True shows the colours, false hides them; left out, the command toggles them.
+    #[serde(default, deserialize_with = "enabled_flag", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "bool")]
+    pub enabled: Option<bool>,
+}
+
+/// `true` or `false`; anything else, `null` included, is the handler's own message.
+fn enabled_flag<'de, D: Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error> {
+    match Value::deserialize(d)? {
+        Value::Bool(b) => Ok(Some(b)),
+        _ => Err(D::Error::custom(whole("enabled must be a boolean"))),
+    }
+}
+
+/// What `inspect.colored_components` returns: whether the colours are shown now.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ColoredComponentsResult {
+    /// Whether the temporary component colours are shown. They are a view setting: never saved
+    /// with the design, and no appearance is changed.
+    pub enabled: bool,
+    /// In the warn parameter-check mode: what the call's parameters got wrong.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
+/// Show or hide the Surface Types colours (`inspect.surface_types`), the Inspect panel's toggle.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct SurfaceTypesParams {
+    /// True colours every face by how the kernel holds it, false shows the model's own looks;
+    /// left out, the command toggles them.
+    #[serde(default, deserialize_with = "enabled_flag", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "bool")]
+    pub enabled: Option<bool>,
+}
+
+/// What `inspect.surface_types` returns: whether the Surface Types colours are shown now.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct SurfaceTypesResult {
+    /// Whether every face is coloured by how the kernel holds it. A view setting: never saved
+    /// with the design, and no appearance is changed.
+    pub enabled: bool,
+    /// In the warn parameter-check mode: what the call's parameters got wrong.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
+/// What the kernel holds for one face (`inspect.face_kernel_info`).
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct FaceKernelInfoParams {
+    /// The body, by name.
+    pub body: String,
+    /// The face's zero-based index, in `model.faces` order.
+    pub face: usize,
+}
+
+/// The surface label the kernel stores a face on. A flat face held as a B-spline is a `spline`:
+/// the label is read, not the face's shape.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum KernelFaceKind {
+    /// A plane given by a frame.
+    Plane,
+    /// A plane given by three points, as its producer held it.
+    PlaneThrough,
+    Cylinder,
+    Cone,
+    Sphere,
+    /// The rational patch on a sphere where three equal rounds meet.
+    BallPatch,
+    Torus,
+    /// A non-rational B-spline surface.
+    Spline,
+    /// A rational B-spline (NURBS) surface.
+    Nurbs,
+    /// A profile revolved about an axis and placed.
+    Revolution,
+    /// A blend held by its definition (`blend` says which).
+    Blend,
+    /// A screw-swept wall (a thread flank, a coil) held by its definition.
+    Sweep,
+    /// The one face of a mesh body.
+    Mesh,
+    /// Anything else the kernel holds.
+    Other,
+}
+
+/// The definition a `blend` face is held by.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum KernelBlendKind {
+    Procedural,
+    ExactRound,
+    Offset,
+    BlendOffset,
+}
+
+/// The curve label the kernel stores an edge (or a revolved profile) on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum KernelCurveKind {
+    Line,
+    Circle,
+    Ellipse,
+    Polyline,
+    Spline,
+    Nurbs,
+    /// The intersection of two surfaces, traced.
+    Intersection,
+}
+
+/// How many of a face's edges lie on one kind of curve.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct KernelEdgeCurves {
+    pub curve: KernelCurveKind,
+    pub count: usize,
+}
+
+/// The spline net a face's (u, v) are on.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct KernelSplineNet {
+    /// The degree along u and along v.
+    pub degree: [usize; 2],
+    /// Control points along u and along v.
+    pub points: [usize; 2],
+    /// Knots along u and along v, each counted as often as it is repeated.
+    pub knots: [usize; 2],
+    /// Whether it is rational (NURBS).
+    pub rational: bool,
+}
+
+/// A feature of the timeline and how long its last build took.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct KernelFeatureTime {
+    /// The feature's id.
+    pub id: u64,
+    /// Its name in the timeline.
+    pub name: String,
+    /// How long its last build took (ms); `null` when that is not known: the feature has no result,
+    /// or the design was opened from a file that keeps no times (all but a model cache too large
+    /// to hold every state) and the feature was not built since.
+    pub ms: Option<f64>,
+}
+
+/// What `inspect.face_kernel_info` returns.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct FaceKernelInfo {
+    pub body: String,
+    /// The face's index.
+    pub face: usize,
+    /// Its persistent name; `null` when it has none.
+    pub name: Option<String>,
+    /// Whether the name follows the face's exact history.
+    pub exact: bool,
+    /// The surface label the kernel stores it on.
+    pub kind: KernelFaceKind,
+    /// For a `blend` face: the definition it is held by.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub blend: Option<KernelBlendKind>,
+    /// For a `revolution` face: its profile's curve.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub profile: Option<KernelCurveKind>,
+    /// Whether the face is parameterised on a NURBS form kept beside its label.
+    pub nurbs_form: bool,
+    /// The spline net its (u, v) are on, when that is a spline.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub net: Option<KernelSplineNet>,
+    /// Whether its normal in its shell runs with the surface's natural normal; `null` when no
+    /// shell uses it or the kernel does not say.
+    pub forward: Option<bool>,
+    /// Its loops: one outer, the rest inner.
+    pub loops: usize,
+    /// Distinct edges of its loops.
+    pub edges: usize,
+    /// Edges its loops run along twice (seams).
+    pub seam_edges: usize,
+    /// Distinct vertices of its loops.
+    pub vertices: usize,
+    /// How many of its edges lie on each kind of curve.
+    pub edge_curves: Vec<KernelEdgeCurves>,
+    /// The modelled rectangle in its (u, v): `[[u0, u1], [v0, v1]]`.
+    pub domain: Option<[[f64; 2]; 2]>,
+    /// The largest tolerance of its edges and vertices (mm).
+    pub tolerance: Option<f64>,
+    /// Its area (mm²); `null` when it could not be measured.
+    pub area: Option<f64>,
+    /// For a cylindrical face: its axis and radius.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cylinder: Option<FaceCylinder>,
+    /// For a conical face: its apex, axis and half-angle.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cone: Option<FaceCone>,
+    /// For a spherical face: its centre and radius.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sphere: Option<FaceSphere>,
+    /// For a toroidal face: its centre, axis and radii.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub torus: Option<FaceTorus>,
+    /// The feature that made the face, read from its name (`F<id>:…`); `null` when the name does
+    /// not say. The kernel keeps no time per face: `ms` is the whole feature's.
+    pub made_by: Option<KernelFeatureTime>,
+    /// The feature that last built the body.
+    pub body_built_by: Option<KernelFeatureTime>,
+    /// In the warn parameter-check mode: what the call's parameters got wrong.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
 }
 
 /// What `model.body_features` returns.
@@ -159,19 +492,104 @@ pub struct ModelFace {
     pub area: f64,
     /// Its centroid, which isn't always on the face.
     pub centroid: [f64; 3],
-    /// Its outward unit normal if it is planar, else `null`.
+    /// Its outward unit normal if it is planar (measured on its display triangles; see
+    /// `surface_type`), else `null`.
     pub plane_normal: Option<[f64; 3]>,
     /// A point on the face that picks it; `null` when none was found.
     pub point: Option<[f64; 3]>,
     /// For a cylindrical face: its axis and radius.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cylinder: Option<FaceCylinder>,
-    /// For a folded sheet's face: `sheet:<body>:<panel>:<side>`, where the panel is `base` or a
-    /// flange's tag `F<feature>.<k>` and the side is `top`, `bottom`, `rim.<edge>`, `bend.inner`
-    /// or `bend.outer`. It is taken wherever a face name is, and holds while sizes change and
-    /// flanges come and go.
+    /// The kind of surface the face lies on, as the kernel recognises it. The analytic kinds
+    /// carry their data in a field of their own: `cylinder` in `cylinder`, `cone` in `cone`,
+    /// `sphere` in `sphere`, `torus` in `torus`; each of these is always present on a face of
+    /// its kind and absent on every other face. A rounded edge or corner reports the surface it
+    /// is (a constant round between two planes is a `cylinder`, the corner where three equal
+    /// rounds meet a `sphere`, a round along a circular edge a `torus`). `surface_type` and
+    /// `plane_normal` come from different sources: `plane_normal` is measured on the face's
+    /// display triangles, so a flat face held as a B-spline (`spline`) or a flat mesh body
+    /// (`other`; a mesh body is listed as one face) can have one, and a `plane` face with no
+    /// display triangles has `null`.
+    /// To find flat faces, read `plane_normal`; to find what the kernel holds, read
+    /// `surface_type`.
+    pub surface_type: SurfaceType,
+    /// For a conical face: its apex, axis and half-angle.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub sheet_face: Option<String>,
+    pub cone: Option<FaceCone>,
+    /// For a spherical face (a whole sphere, a part of one, or the corner patch where three
+    /// equal rounds meet): its centre and radius.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sphere: Option<FaceSphere>,
+    /// For a toroidal face (a torus, or a constant round along a circular edge): its centre,
+    /// axis and radii.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub torus: Option<FaceTorus>,
+}
+
+/// The kind of surface a face lies on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SurfaceType {
+    /// A face on a plane; `plane_normal` is its outward normal (`null` when the face has no
+    /// display triangles).
+    Plane,
+    /// A face on a cylinder; `cylinder` gives its axis and radius.
+    Cylinder,
+    /// A face on a cone; `cone` gives its apex, axis and half-angle.
+    Cone,
+    /// A face on a sphere; `sphere` gives its centre and radius.
+    Sphere,
+    /// A face on a torus; `torus` gives its centre, axis and radii.
+    Torus,
+    /// A face the kernel holds as a B-spline or NURBS surface (a loft, a fitted or imported
+    /// surface) and does not recognise as one of the kinds above; no data of its own. The
+    /// kernel's label is read, not the face's shape: a flat face held as a B-spline is a
+    /// `spline` (its `plane_normal` says it is flat).
+    Spline,
+    /// Anything else, with no data of its own: a variable or curvature-continuous round or a
+    /// sweep held by its definition; a face held as a revolved profile, even one whose profile
+    /// is a line or an arc (such a face, as a STEP file's surface of revolution often is, is
+    /// not read as a cone, cylinder, sphere or torus); a plane, cylinder, cone, sphere or torus
+    /// face whose outward side or numbers the kernel could not read; a face of a mesh body.
+    Other,
+}
+
+/// A conical face's apex, axis and half-angle, in the design's world coordinates.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct FaceCone {
+    /// The apex, where the cone narrows to a point (mm, world coordinates). It may lie off the
+    /// face, as a frustum's does.
+    pub apex: [f64; 3],
+    /// The axis direction, a unit vector from the apex into the cone (towards its wide end).
+    /// Its sign is defined: two cones that open the same way have the same axis.
+    pub axis: [f64; 3],
+    /// The half-angle between the axis and the cone's side (degrees, more than 0 and less
+    /// than 90).
+    pub half_angle_deg: f64,
+}
+
+/// A spherical face's centre and radius, in the design's world coordinates.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct FaceSphere {
+    /// The sphere's centre (mm, world coordinates).
+    pub center: [f64; 3],
+    /// The radius (mm, more than 0).
+    pub radius: f64,
+}
+
+/// A toroidal face's centre, axis and radii, in the design's world coordinates.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct FaceTorus {
+    /// The centre of the ring (mm, world coordinates).
+    pub center: [f64; 3],
+    /// The axis the ring turns about, a unit vector. Its sign is not defined: compare two
+    /// tori's axes up to sign (`|a · b|` near 1).
+    pub axis: [f64; 3],
+    /// The major radius: from the axis to the centre of the tube (mm, more than 0).
+    pub major: f64,
+    /// The minor radius: the tube's (mm, more than 0). Usually less than `major`; a face held
+    /// as a tube that reaches the axis can have it larger.
+    pub minor: f64,
 }
 
 /// A cylindrical face's axis and radius.
@@ -188,21 +606,21 @@ pub struct FaceCylinder {
 /// What `model.threads` returns.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct ModelThreads {
-    /// The cosmetic threads, in timeline order.
+    /// The threads, cosmetic and modelled, in timeline order.
     pub threads: Vec<ModelThread>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
 }
 
-/// A cosmetic thread: on which cylinder, its size, and the threaded part of the axis.
+/// A thread: on which cylinder, its size, and the threaded part of the axis.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct ModelThread {
     /// The id of the thread feature.
     pub feature: u64,
     /// The body it is on.
     pub body: String,
-    /// Its size, such as `M6x1`.
+    /// Its size and any tolerance class, such as `M6x1`, `M8-6g` or `1/4-20 UNC-2A`.
     pub designation: String,
     /// Its major diameter (mm).
     pub major_diameter: f64,
@@ -212,8 +630,12 @@ pub struct ModelThread {
     pub pitch: f64,
     /// Whether it is cut into a hole rather than on a shaft.
     pub internal: bool,
-    /// Its form.
-    pub form: ThreadForm,
+    /// Its series in the thread catalogue, by its key.
+    pub series: ThreadSeries,
+    /// Its tolerance class as written (a Thread's `class`, a tapped hole's `thread_class`), such as
+    /// `6g` or `2B`. Left out when none was given.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub class: Option<String>,
     /// Which way it turns.
     pub hand: ThreadHand,
     /// How many starts it has.
@@ -238,26 +660,41 @@ pub enum ThreadHand {
     Both,
 }
 
-/// A thread form: ISO metric 60°, metric trapezoidal 30°, Acme 29°, metric buttress 3°/30°,
-/// buttress inch 7°/45°, square, and the 55° and 60° pipe threads.
-#[derive(Clone, Copy, Debug, Serialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum ThreadForm {
-    Metric,
-    Trapezoidal,
-    Acme,
-    Buttress,
-    ButtressAsme,
-    Square,
-    Bspp,
-    Rp,
-    Bspt,
-    Npt,
+/// A series of the thread catalogue, by its key (`iso_metric_coarse`, `unc`): an item of the
+/// thread service's catalogue (`solidcraft_kernel::threads::ThreadItem`). Its schema is the
+/// service's own list ([`solidcraft_kernel::threads::items`]): every item's key, in the
+/// catalogue's order, under the catalogue's name for it, the last a custom thread off the
+/// standards' lists.
+#[derive(Clone, Copy, Debug, Serialize)]
+#[serde(transparent)]
+pub struct ThreadSeries(pub solidcraft_kernel::threads::ThreadItem);
+
+impl From<solidcraft_kernel::threads::ThreadItem> for ThreadSeries {
+    fn from(item: solidcraft_kernel::threads::ThreadItem) -> Self {
+        ThreadSeries(item)
+    }
+}
+
+impl JsonSchema for ThreadSeries {
+    fn schema_name() -> Cow<'static, str> {
+        "ThreadSeries".into()
+    }
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        // Each item as its key, as a design saves it, and the catalogue's name for it.
+        let items: Vec<Value> = solidcraft_kernel::threads::items()
+            .into_iter()
+            .filter_map(|i| Some(json!({"type": "string", "const": serde_json::to_value(i.item).ok()?, "description": format!("{}.", i.name)})))
+            .collect();
+        json_schema!({
+            "description": "A series of the thread catalogue, by its key: the items of the thread service's catalogue, in its order, each under the catalogue's name for it; the last, custom, a thread off the standards' lists, made from its designation (`Custom 10x1.5x60` for a 60 degree V, `Custom Tr20x2.5`).",
+            "oneOf": items
+        })
+    }
 }
 
 impl From<&solidcraft_doc::ThreadInfo> for ModelThread {
     fn from(t: &solidcraft_doc::ThreadInfo) -> Self {
-        use solidcraft_doc::thread_forms::{ThreadForm as Form, ThreadHand as Hand};
+        use solidcraft_doc::thread_forms::ThreadHand as Hand;
         ModelThread {
             feature: t.feature,
             body: t.body.clone(),
@@ -266,18 +703,8 @@ impl From<&solidcraft_doc::ThreadInfo> for ModelThread {
             radius: t.radius,
             pitch: t.pitch,
             internal: t.internal,
-            form: match t.form {
-                Form::Metric => ThreadForm::Metric,
-                Form::Trapezoidal => ThreadForm::Trapezoidal,
-                Form::Acme => ThreadForm::Acme,
-                Form::Buttress => ThreadForm::Buttress,
-                Form::ButtressAsme => ThreadForm::ButtressAsme,
-                Form::Square => ThreadForm::Square,
-                Form::Bspp => ThreadForm::Bspp,
-                Form::Rp => ThreadForm::Rp,
-                Form::Bspt => ThreadForm::Bspt,
-                Form::Npt => ThreadForm::Npt,
-            },
+            series: t.series.into(),
+            class: t.class.clone(),
             hand: match t.hand {
                 Hand::Right => ThreadHand::Right,
                 Hand::Left => ThreadHand::Left,
@@ -285,7 +712,7 @@ impl From<&solidcraft_doc::ThreadInfo> for ModelThread {
             },
             starts: t.starts,
             axis_point: t.axis_point.into(),
-            axis: solidcore_record::Vec3::from(t.axis).into(),
+            axis: cad_values::Vec3::from(t.axis).into(),
             start: t.start,
             end: t.end,
         }
@@ -307,8 +734,11 @@ fn require_keys(schema: &mut Schema, keys: &[&str]) {
     schema.insert("required".into(), Value::Array(required));
 }
 
+/// `material.assign` takes its bodies and one of `material` and `entry`.
 fn bodies_and_material_required(schema: &mut Schema) {
-    require_keys(schema, &["bodies", "material"]);
+    require_keys(schema, &["bodies"]);
+    schema.insert("anyOf".into(), json!([{"required": ["material"]}, {"required": ["entry"]}]));
+    schema.insert("not".into(), json!({"required": ["material", "entry"]}));
 }
 
 /// The message of a handler's parameter error, for a reader the contract shares.
@@ -330,6 +760,39 @@ fn body_names_schema(_: &mut SchemaGenerator) -> Schema {
     json_schema!({"anyOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"}, "maxItems": params::MAX_STRING_LIST}, {"type": "null"}]})
 }
 
+/// `inspect.measure` counts and pages bodies, not `items`.
+pub(crate) const MEASURE_ITEMS_NO_PAGING: &str = "`count_only`, `limit` and `offset` cannot be combined with `items`";
+
+/// `limit`: a positive whole number (at least 1); absent or `null` means all entries.
+pub(crate) fn read_limit(v: Option<&Value>) -> std::result::Result<Option<usize>, &'static str> {
+    match v {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Number(n)) => {
+            n.as_u64().filter(|&k| k >= 1).and_then(|k| usize::try_from(k).ok()).map(Some).ok_or("`limit` must be a whole number of at least 1")
+        }
+        Some(_) => Err("`limit` must be a whole number of at least 1"),
+    }
+}
+
+/// `offset`: a non-negative whole number (at least 0); absent or `null` means 0.
+pub(crate) fn read_offset(v: Option<&Value>) -> std::result::Result<Option<usize>, &'static str> {
+    match v {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Number(n)) => n.as_u64().and_then(|k| usize::try_from(k).ok()).map(Some).ok_or("`offset` must be a whole number of at least 0"),
+        Some(_) => Err("`offset` must be a whole number of at least 0"),
+    }
+}
+
+fn page_limit<'de, D: Deserializer<'de>>(d: D) -> Result<Option<usize>, D::Error> {
+    let v = Value::deserialize(d)?;
+    read_limit(Some(&v)).map_err(|e| D::Error::custom(whole(e)))
+}
+
+fn page_offset<'de, D: Deserializer<'de>>(d: D) -> Result<Option<usize>, D::Error> {
+    let v = Value::deserialize(d)?;
+    read_offset(Some(&v)).map_err(|e| D::Error::custom(whole(e)))
+}
+
 /// Read the design: its name, units, properties, parameters, timeline, bodies and sketches, the
 /// selection and the undo and redo depth. Read-only.
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -342,16 +805,32 @@ pub struct DocumentInspectParams {
     /// Give each sketch also its plane and its number of points and constraints. Default: false.
     #[serde(default)]
     pub sketch_counts: Option<bool>,
+    /// Also name the undo and redo steps, as `undo_history` and `redo_history`: what `edit.undo`
+    /// and `edit.redo` would take next, the next one first, without undoing anything. Only the
+    /// steps of the part they act on are listed (the open drawing's, else the model's), while
+    /// `undo` and `redo` count all parts. In a sketch opened and not yet changed, `edit.undo`
+    /// closes the sketch instead of taking the first label. Default: false (only how many
+    /// there are).
+    #[serde(default)]
+    pub history: Option<bool>,
     /// How much of the timeline to give: true (the default) each feature with its state and
     /// timing; `"summary"` each as its id, name and type, with `error`, `warning`, `suppressed`
-    /// and `rolled_back` only when it has them (a reply a large design keeps small); false leaves
-    /// `timeline` out.
+    /// and `rolled_back` only when it has them (a reply a large design keeps small). Both include
+    /// `timeline_folders`; false leaves out `timeline` and `timeline_folders`.
     #[serde(default)]
     pub timeline: Option<TimelineDetail>,
     /// How much of each body to give: true (the default) as `measure` says; `"names"` only their
     /// names, nothing measured; false leaves `bodies` out.
     #[serde(default)]
     pub bodies: Option<BodiesDetail>,
+    /// At most this many entries in `bodies` and in `timeline`. Default: all.
+    #[serde(default, deserialize_with = "page_limit")]
+    #[schemars(range(min = 1))]
+    pub limit: Option<usize>,
+    /// Skip this many entries first in `bodies` and in `timeline` (default 0). With `limit` or
+    /// `offset`, the reply adds totals and truncation flags for the included lists.
+    #[serde(default, deserialize_with = "page_offset")]
+    pub offset: Option<usize>,
 }
 
 /// `document.inspect`'s `timeline`: the whole timeline, a summary of it, or none.
@@ -461,9 +940,36 @@ pub struct DocumentInspectResult {
     /// `timeline: false`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub timeline: Option<Vec<TimelineRow>>,
+    /// Total features in the timeline; present only when `limit` or `offset` is given and
+    /// `timeline` is included.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeline_total: Option<usize>,
+    /// Whether more timeline features follow this page; present only when `limit` or `offset` is
+    /// given and `timeline` is included.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeline_truncated: Option<bool>,
+    /// Its timeline folders, including empty folders. Left out with `timeline: false`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timeline_folders: Option<Vec<TimelineFolder>>,
     /// Its bodies (only their names with `bodies: "names"`); left out with `bodies: false`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bodies: Option<DocumentBodies>,
+    /// Total bodies in the design; present only when `limit` or `offset` is given and `bodies` is
+    /// included.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bodies_total: Option<usize>,
+    /// Whether more bodies follow this page; present only when `limit` or `offset` is given and
+    /// `bodies` is included.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bodies_truncated: Option<bool>,
+    /// Starting index applied to `bodies` and `timeline`; present only when `limit` or `offset`
+    /// is given and at least one of those lists is included.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offset: Option<usize>,
+    /// Whether either `bodies` or `timeline` has more entries after this page; present only when
+    /// `limit` or `offset` is given and at least one of those lists is included.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub truncated: Option<bool>,
     /// Its sketches.
     pub sketches: Vec<DocumentSketch>,
     /// What is selected, each as the selection commands take it.
@@ -473,11 +979,66 @@ pub struct DocumentInspectResult {
     pub undo: usize,
     /// How many redo steps there are.
     pub redo: usize,
+    /// With `history`: the undo steps `edit.undo` would take, the next one first. Left out
+    /// otherwise, and when there are none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub undo_history: Vec<HistoryStep>,
+    /// With `history`: the redo steps `edit.redo` would take, the next one first. Left out
+    /// otherwise, and when there are none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub redo_history: Vec<HistoryStep>,
     /// The parts of the origin that are hidden, by name.
     pub hidden_origin: Vec<String>,
+    /// What imports found wrong with the geometry of the parts they brought in, as the Browser
+    /// marks it; left out when nothing is.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub defects: Vec<GeometryDefect>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
+}
+
+/// One undo or redo step in `document.inspect`'s `history`.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct HistoryStep {
+    /// The step's label, as `edit.undo` answers it in `undone` (`Update Links`).
+    pub label: String,
+    /// How many commands the step takes back at once: 1, or more for a step that grouped several.
+    pub steps: usize,
+}
+
+/// A folder in `document.inspect`'s timeline.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct TimelineFolder {
+    /// The folder id, as `timeline.inspect {group}` takes it.
+    #[schemars(with = "u64")]
+    pub id: solidcraft_doc::ids::ObjectId,
+    pub name: String,
+    /// The parent folder id, or `null` at the top level.
+    #[schemars(with = "Option<u64>")]
+    pub parent: Option<solidcraft_doc::ids::ObjectId>,
+    /// The feature ids directly in this folder.
+    pub features: Vec<u64>,
+    /// The joint ids directly in this folder.
+    pub joints: Vec<u64>,
+}
+
+/// What an import found wrong with a part's geometry: on the body made of the part, or, for a
+/// part that was not imported, on the component that would have held it.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct GeometryDefect {
+    /// The body made of the part; absent for a part that was not imported.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub body: Option<String>,
+    /// The component (id) that holds a part that was not imported, or the nearest one above it
+    /// that the import made.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub component: Option<u64>,
+    /// What kind of problem: `imported_as_surfaces`, `face_left_out`, `open_body`,
+    /// `faces_not_shown`, `needs_repair`, `repaired`, `not_imported` or `refused`.
+    pub kind: String,
+    /// The import's note, in its own words.
+    pub detail: String,
 }
 
 /// A parameter of the design.
@@ -488,13 +1049,40 @@ pub struct DocumentParam {
     pub expression: String,
     /// `mm`, `deg` or empty (no unit).
     pub unit: String,
-    /// What the expression comes to; `null` when it doesn't evaluate.
+    /// What the expression comes to, in mm for a length and degrees for an angle; `null` when
+    /// it doesn't evaluate.
     pub value: Option<f64>,
+    /// Its value in its own unit, as the Parameters window shows it; `null` when it doesn't evaluate.
+    pub display_value: Option<f64>,
     /// Whether a dimension or feature made it, not the user.
     pub model: bool,
     pub comment: String,
     /// Why the expression doesn't evaluate; `null` when it does.
     pub error: Option<String>,
+}
+
+/// A failed kernel call's stable code: equal for two failures of one kind at one place in the
+/// kernel, whatever the design, its numbers or its names, so failures are grouped by it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ErrorCodeReply {
+    /// The kernel call that failed, such as `blend`.
+    pub call: String,
+    /// The kernel's number for the kind of failure, never reused; 0 for one the kernel's
+    /// operations library decided itself.
+    pub kind: u16,
+    /// The kernel routine that failed (a module path), or for kind 0 the library's name of the
+    /// error.
+    pub operation: String,
+    /// The kernel's class of the error: `refusal` (a fact of the geometry: change the input),
+    /// `defect` (the kernel's fault), `port_failure` (a part of the kernel not ported, or a
+    /// preparation it needs), or `unclassed` (none of them, and every failure of kind 0).
+    pub class: String,
+}
+
+impl From<&solidcraft_kernel::ErrorCode> for ErrorCodeReply {
+    fn from(c: &solidcraft_kernel::ErrorCode) -> Self {
+        ErrorCodeReply { call: c.call.clone(), kind: c.kind, operation: c.operation.clone(), class: c.class.clone() }
+    }
 }
 
 /// A feature of the timeline.
@@ -510,8 +1098,19 @@ pub struct TimelineEntry {
     pub rolled_back: bool,
     /// Why it failed; `null` when it did not.
     pub error: Option<String>,
+    /// The stable code of the kernel call it failed with; present only when it failed with one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<ErrorCodeReply>,
     pub warning: Option<String>,
-    /// How long it took to evaluate (ms); `null` when it has no result.
+    /// An informational message when a hole's start moved to the first face.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    /// A notice when a join kept touching bodies separate, with the edit to make one body.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub notice: Option<super::features::FeatureNotice>,
+    /// How long it took to evaluate (ms); `null` when it has no result, or the design was opened
+    /// from a file that keeps no times (all but a model cache too large to hold every state) and
+    /// the feature was not evaluated since.
     pub ms: Option<f64>,
 }
 
@@ -534,9 +1133,18 @@ pub struct TimelineSummary {
     /// Why it failed; present only when it did.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// The stable code of the kernel call it failed with; present only when it failed with one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<ErrorCodeReply>,
     /// Present only when it has one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub warning: Option<String>,
+    /// An informational message when a hole's start moved to the first face.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    /// A notice when a join kept touching bodies separate, with the edit to make one body.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub notice: Option<super::features::FeatureNotice>,
     /// Present, and true, only when it is suppressed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub suppressed: Option<bool>,
@@ -558,7 +1166,8 @@ pub enum DocumentBodies {
 pub struct DocumentBody {
     #[serde(flatten)]
     pub detail: DocumentBodyDetail,
-    /// Whether it is shown.
+    /// Whether it is shown: false when it is hidden itself, by a placement above it, by its
+    /// Browser folder or by an Isolate.
     pub visible: bool,
     /// Present, and true, when the timeline is rolled back and the body is deleted further on.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -607,8 +1216,9 @@ pub struct BodyFigures {
     /// Its centre of mass at uniform density; `null` unless it is closed.
     pub center_of_mass: Option<[f64; 3]>,
     pub bbox: BoundingBox,
-    /// Faces, with split pieces of one analytic surface counted once (a sheet metal body's in
-    /// `inspect.measure`: with its round holes counted as the design shows them).
+    /// Faces, with split pieces of one analytic surface counted once. These, the edges and the
+    /// vertices count the body's stored B-rep: a sheet metal body's perforation holes, which its
+    /// volume, area and centre of mass leave out, are not in it and are not counted.
     pub faces: i64,
     pub edges: i64,
     pub vertices: i64,
@@ -627,8 +1237,8 @@ pub struct BodyFigures {
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct BodyFailure {
     pub error: String,
-    /// `inspect.measure` only, for a sheet metal body: its hole-corrected count, which has
-    /// nothing to correct.
+    /// The counts known of a body that could not be measured, where a reply has them
+    /// (`inspect.measure` has none).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub faces: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -638,7 +1248,7 @@ pub struct BodyFailure {
 }
 
 /// An axis-aligned box (mm).
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Clone, Debug, Serialize, JsonSchema)]
 pub struct BoundingBox {
     pub min: [f64; 3],
     pub max: [f64; 3],
@@ -659,9 +1269,11 @@ pub struct DocumentSketch {
     /// Its feature id.
     pub id: u64,
     pub name: String,
-    /// Its remaining degrees of freedom (0: fully constrained).
+    /// Its remaining degrees of freedom (0: fully constrained), its drawn 3D curves' included.
     pub dof: usize,
     pub status: SketchStatus,
+    /// Whether its 3D constraints hold (true when it has none, #10608).
+    pub wires_ok: bool,
     /// How many curves it has.
     pub curves: usize,
     /// How many profiles it closes.
@@ -697,7 +1309,81 @@ impl From<solidcraft_sketch::SolveStatus> for SketchStatus {
     }
 }
 
-/// How `inspect.measure` selects: bodies, or one or two picked items. With `items`, `bodies` and
+/// The design's id and the revision its contents were last seen under (`document.revision`):
+/// the command reads no keys.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct DocumentRevisionParams {}
+
+/// What `document.revision` returns.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct RevisionResult {
+    /// The design's persistent identity, kept through saving and reopening.
+    pub document_id: String,
+    /// What the design was last seen under: a new number whenever the design, what is hidden or a
+    /// component's uncaptured position changes, never on a selection or a view; from one counter
+    /// for the whole run, so it never repeats.
+    pub revision: u64,
+    /// In the warn parameter-check mode: what the call's parameters got wrong.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
+/// `doc.info` reads no keys.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct DocInfoParams {}
+
+/// A design file's size and time when the design was opened from it or last saved to it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+pub struct DiskStamp {
+    /// The file's size in bytes.
+    pub len: u64,
+    /// Its modification time in nanoseconds since the Unix epoch, as a decimal string (larger than a
+    /// JSON number holds exactly); null where the file system keeps no time.
+    pub modified_ns: Option<String>,
+}
+
+/// What `doc.info` returns. In a plugin run: the design the run started on, as it was before the run.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+pub struct DocInfoResult {
+    /// The design's file; null until it is first saved.
+    pub path: Option<String>,
+    /// Opened read-only: a save to its own file is refused.
+    pub read_only: bool,
+    /// It has changes its file does not hold (as `document.inspect`'s `dirty`).
+    pub unsaved: bool,
+    /// The file's size and time when the design was opened or last saved; null without a file, in
+    /// the browser, or when they could not be read then.
+    pub disk: Option<DiskStamp>,
+    /// This open design's id, as `document.revision` gives it.
+    pub document_id: String,
+    /// The SolidCraft version that answers this, from its running build. A plug-in records it with
+    /// what it writes, to say which SolidCraft made it.
+    pub version: String,
+    /// In the warn parameter-check mode: what the call's parameters got wrong.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
+/// The world-coordinate box used to filter measured bodies.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct MeasureRegion {
+    pub min: super::types::Point3,
+    pub max: super::types::Point3,
+}
+
+/// How a body's bounding box must meet the query region.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum MeasureRegionMode {
+    Intersects,
+    Inside,
+}
+
+/// How `inspect.measure` selects: bodies, or picked items (one or two, or three or more round
+/// ones for their spacing). With `items`, `bodies` and
 /// `names_only` are not read, so the check leaves them alone.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
@@ -710,16 +1396,52 @@ pub struct MeasureKeys {
     /// with `items`.
     #[serde(default)]
     pub names_only: Option<bool>,
+    /// Keep only the stage-check fields per body (`name`, `volume_mm3`, `bbox`, `faces`, `closed`,
+    /// or `name` and `error`) and `total` (`volume_mm3`, `bbox`). Default: false. Ignored with
+    /// `items`, `count_only` or `names_only`.
+    #[serde(default)]
+    pub summary: Option<bool>,
+    /// Return only `body_count` (matching `bodies` and `within`/`mode`), without listing or
+    /// measuring bodies. Default: false. Refused with `items`.
+    #[serde(default)]
+    pub count_only: Option<bool>,
+    /// At most this many bodies in the reply; adds `offset` and `truncated`, while `body_count`
+    /// keeps the total matching count and `total` sums the returned page. Default: all. Refused
+    /// with `items`, not read with `count_only`.
+    #[serde(default, deserialize_with = "page_limit")]
+    #[schemars(range(min = 1))]
+    pub limit: Option<usize>,
+    /// Skip this many matching bodies first (default 0); adds `offset` and `truncated`. Refused
+    /// with `items`, not read with `count_only`.
+    #[serde(default, deserialize_with = "page_offset")]
+    pub offset: Option<usize>,
+    /// Limit the bodies to a world-coordinate box (mm), inclusive of its boundary.
+    #[serde(default, deserialize_with = "super::types::present")]
+    #[schemars(with = "MeasureRegion")]
+    pub within: Option<MeasureRegion>,
+    /// Intersects (default) includes touching boxes; inside requires full containment.
+    #[serde(default, deserialize_with = "super::types::present")]
+    #[schemars(with = "MeasureRegionMode")]
+    pub mode: Option<MeasureRegionMode>,
     /// One or two selections to measure, instead of bodies: a face or edge `{type, body, point}`,
     /// `{type, body, index}` (as `model.faces` and `model.edges` list it) or both, or a body,
-    /// vertex, sketch curve or profile as `Sel` has it.
+    /// vertex, sketch curve or profile as `Sel` has it. Or 3 to 64 round edges or cylinder faces
+    /// with parallel axes (a row of holes, a bolt circle), for their `spacing`. Or 2 to 64 edges of
+    /// one body that make one closed flat loop, in any order, for the area inside (`enclosed`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "items_schema")]
     pub items: Option<Vec<Value>>,
 }
 
+/// The most items `inspect.measure` takes.
+pub(crate) const MEASURE_MAX_ITEMS: usize = 64;
+/// What `inspect.measure` says of a number of items it cannot measure together.
+pub(crate) const MEASURE_ITEM_COUNT: &str = "measure one or two items, three or more round edges or holes, or the edges of one closed flat loop";
+/// What `inspect.measure` says of more than [`MEASURE_MAX_ITEMS`] items.
+pub(crate) const MEASURE_TOO_MANY: &str = "measure at most 64 items";
+
 fn items_schema(_: &mut SchemaGenerator) -> Schema {
-    json_schema!({"type": "array", "items": {"type": "object"}, "minItems": 1, "maxItems": 1000})
+    json_schema!({"type": "array", "items": {"type": "object"}, "minItems": 1, "maxItems": 64})
 }
 
 /// `inspect.measure`'s parameters: [`MeasureKeys`], read as the handler reads them: with `items`
@@ -732,10 +1454,29 @@ impl<'de> Deserialize<'de> for MeasureParams {
         let value = Value::deserialize(d)?;
         if let Some(items) = value.get("items") {
             let list = items.as_array().ok_or_else(|| D::Error::custom(whole("`items` must be a list of selections")))?;
-            if list.is_empty() || list.len() > 1000 {
-                return Err(D::Error::custom(whole("measure one or two items")));
+            if list.is_empty() {
+                return Err(D::Error::custom(whole(MEASURE_ITEM_COUNT)));
             }
-            return Ok(MeasureParams(MeasureKeys { bodies: None, names_only: None, items: Some(list.clone()) }));
+            if list.len() > MEASURE_MAX_ITEMS {
+                return Err(D::Error::custom(whole(MEASURE_TOO_MANY)));
+            }
+            if value.get("within").is_some() || value.get("mode").is_some() {
+                return Err(D::Error::custom(whole("`within` and `mode` cannot be combined with `items`")));
+            }
+            if ["count_only", "limit", "offset"].iter().any(|k| value.get(k).is_some()) {
+                return Err(D::Error::custom(whole(MEASURE_ITEMS_NO_PAGING)));
+            }
+            return Ok(MeasureParams(MeasureKeys {
+                bodies: None,
+                names_only: None,
+                summary: None,
+                count_only: None,
+                limit: None,
+                offset: None,
+                within: None,
+                mode: None,
+                items: Some(list.clone()),
+            }));
         }
         serde_path_to_error::deserialize(&value).map(MeasureParams).map_err(|e| D::Error::custom(located(&e)))
     }
@@ -766,10 +1507,24 @@ pub struct MeasureResult {
 pub enum Measured {
     /// With `items`.
     Items(Box<MeasuredItems>),
+    /// With `count_only`.
+    Count(BodyCount),
     /// With `names_only`.
     Names(BodyNames),
+    /// With `summary`.
+    Summary(MeasuredSummary),
     /// Bodies.
     Bodies(MeasuredBodies),
+}
+
+/// How many world bodies matched (`count_only: true`).
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct BodyCount {
+    pub body_count: usize,
+    /// What the reply says of itself, such as bodies of an assembly too large to walk whole left
+    /// out of the count. Omitted when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 /// Each world body's name and its definition's.
@@ -777,6 +1532,16 @@ pub enum Measured {
 pub struct BodyNames {
     pub body_count: usize,
     pub bodies: Vec<BodyName>,
+    /// Starting index applied to `bodies`; present only when `limit` or `offset` is given.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offset: Option<usize>,
+    /// Whether more bodies follow this page; present only when `limit` or `offset` is given.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub truncated: Option<bool>,
+    /// What the reply says of itself, such as bodies of an assembly too large to walk whole left
+    /// out of the list. Omitted when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 /// A body by its name and its definition's.
@@ -791,7 +1556,30 @@ pub struct BodyName {
 pub struct MeasuredBodies {
     pub body_count: usize,
     pub bodies: Vec<MeasuredBody>,
+    /// Starting index applied to `bodies`; present only when `limit` or `offset` is given.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offset: Option<usize>,
+    /// Whether more bodies follow this page; present only when `limit` or `offset` is given.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub truncated: Option<bool>,
     pub total: MeasureTotal,
+    /// The bodies that could not be measured at all, with why. They are in none of the totals
+    /// (not in `open_bodies_skipped` either, which counts bodies that enclose no volume).
+    /// Omitted when every body measured.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub unmeasured_bodies: Vec<UnmeasuredBody>,
+    /// What the reply says of itself, such as bodies left out of the totals. Omitted when empty.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+}
+
+/// A body `inspect.measure` could not measure.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct UnmeasuredBody {
+    /// Its name.
+    pub body: String,
+    /// Why it has no measurement.
+    pub reason: String,
 }
 
 /// A body measured, with its material and mass.
@@ -804,7 +1592,8 @@ pub struct MeasuredBody {
     /// The material's density; only for a body with a volume.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub density_g_cm3: Option<f64>,
-    /// Its mass (g); only for a body with a volume.
+    /// Its mass (g); only for a body with a volume, and 0 for one left out of the mass
+    /// (`body.mass`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mass_g: Option<f64>,
     /// True for a sheet metal body, whose counts are its own, with round holes as the design
@@ -824,10 +1613,73 @@ pub struct MeasureTotal {
     pub faces: u64,
     pub edges: u64,
     pub vertices: u64,
+    /// Union of the measured bodies' bounding boxes in the returned page (mm). Omitted when no
+    /// measured body has finite bounds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bbox: Option<BoundingBox>,
 }
 
-/// One or two picked items measured: each item, then what its shape gives (for one item) or what
-/// lies between the two.
+/// Summary of measured bodies (`summary: true`). Omits `unmeasured_bodies`; failed bodies carry
+/// `{name, error}` in `bodies`.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct MeasuredSummary {
+    pub body_count: usize,
+    pub bodies: Vec<SummaryBody>,
+    /// Starting index applied to `bodies`; present only when `limit` or `offset` is given.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offset: Option<usize>,
+    /// Whether more bodies follow this page; present only when `limit` or `offset` is given.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub truncated: Option<bool>,
+    pub total: SummaryTotal,
+    /// What the reply says of itself, such as bodies left out of the totals. Omitted when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+}
+
+/// One body in a `summary: true` reply.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct SummaryBody {
+    pub name: String,
+    #[serde(flatten)]
+    pub outcome: SummaryBodyOutcome,
+}
+
+/// The summary fields for a measured body, or the error when it could not be measured.
+#[derive(Debug, Serialize, JsonSchema)]
+#[serde(untagged)]
+pub enum SummaryBodyOutcome {
+    Measured(SummaryBodyFigures),
+    Failed(SummaryBodyFailure),
+}
+
+/// The stage-check figures of one measured body.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct SummaryBodyFigures {
+    pub closed: bool,
+    pub volume_mm3: Option<f64>,
+    pub bbox: BoundingBox,
+    pub faces: i64,
+}
+
+/// Why a body could not be measured in a summary reply.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct SummaryBodyFailure {
+    pub error: String,
+}
+
+/// The summary totals over the returned page.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct SummaryTotal {
+    pub volume_mm3: f64,
+    /// Union of the measured bodies' bounding boxes in the returned page (mm). Omitted when no
+    /// measured body has finite bounds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bbox: Option<BoundingBox>,
+}
+
+/// The picked items measured: each item, then what its shape gives (for one item), what lies
+/// between the two, the spacing of three or more round ones, or the area inside a loop of edges.
 #[derive(Debug, Default, Serialize, JsonSchema)]
 pub struct MeasuredItems {
     /// Each item described: its kind, what it is and its own figures.
@@ -887,6 +1739,16 @@ pub struct MeasuredItems {
     /// Two items: the closest distance, as `distance_mm`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub min: Option<f64>,
+    /// Two items: `false` when the closest distance is approximate: between edges, faces,
+    /// vertices or whole bodies of a solid or surface body, measured on the display mesh because
+    /// the kernel's exact solve gave no answer for them, or between two edges, on their exact
+    /// curves but not proved the closest (`closest_note` says why, and how much less it could be).
+    /// Absent where it is exact, and for mesh bodies, whose triangles are their geometry.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub closest_exact: Option<bool>,
+    /// Two items: why the closest distance is approximate (`closest_exact` false).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub closest_note: Option<String>,
     /// Two items: the farthest distance (mm).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max: Option<f64>,
@@ -904,6 +1766,93 @@ pub struct MeasuredItems {
     /// Two items: which distance is the one to read, `center` or `min`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub measure: Option<MeasureKind>,
+    /// Three or more round items: their spacing, centre to centre.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub spacing: Option<Spacing>,
+    /// Two or more edges of one body that make one closed flat loop: the area inside it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub enclosed: Option<EnclosedArea>,
+    /// One flat face of a solid or surface body, or such a face and a straight line that runs along
+    /// it: the face's second moments of area.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub area_moments: Option<AreaMoments>,
+}
+
+/// What a closed flat loop of edges bounds, whether or not there is a face across it.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, JsonSchema)]
+pub struct EnclosedArea {
+    /// The area inside the loop (mm²).
+    pub area_mm2: f64,
+    /// The length of its edges together (mm).
+    pub perimeter_mm: f64,
+}
+
+/// A flat face's second moments of area about axes in the face through its centroid.
+#[derive(Clone, Debug, PartialEq, Serialize, JsonSchema)]
+pub struct AreaMoments {
+    /// The face's centroid.
+    pub centroid: [f64; 3],
+    /// The direction of the X axis: along the picked line, else along the world's X as seen on the
+    /// face, or its Y on a face square to X.
+    pub x_axis: [f64; 3],
+    /// The direction of the Y axis: a quarter turn to the left of X, seen from outside the body.
+    pub y_axis: [f64; 3],
+    /// ∫ y² dA (mm⁴): bending about the X axis.
+    pub ixx_mm4: f64,
+    /// ∫ x² dA (mm⁴): bending about the Y axis.
+    pub iyy_mm4: f64,
+    /// ∫ x·y dA (mm⁴).
+    pub ixy_mm4: f64,
+}
+
+/// What the centres of three or more round items lie on, seen along their axis.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SpacingPattern {
+    /// One straight line: a row of holes.
+    Line,
+    /// One circle: a bolt circle.
+    Circle,
+    /// Neither: the gaps are in the order the items were given.
+    None,
+}
+
+/// The spacing of three or more round items with parallel axes (holes along a row or round a
+/// bolt circle): the centre-to-centre gaps of neighbours, measured in the plane through the
+/// first item's centre square to its axis.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct Spacing {
+    pub pattern: SpacingPattern,
+    /// The items (indices into `items`) in order along the row or round the circle (about the
+    /// first item's axis, from the first item); for `none`, as given.
+    pub order: Vec<usize>,
+    /// The centre-to-centre distance (mm) of each neighbouring pair in `order`. A circle has
+    /// one more: from the last item back to the first.
+    pub gaps: Vec<f64>,
+    /// The two centres each gap lies between.
+    pub gap_points: Vec<[[f64; 3]; 2]>,
+    /// The distance (mm) from the first centre in `order` to the last.
+    pub span: f64,
+    /// Whether every gap is the same.
+    pub even: bool,
+    /// The gap (mm) when they are even; otherwise the gap most of the others share, absent when
+    /// no two gaps are the same.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pitch: Option<f64>,
+    /// The gaps (indices into `gaps`) that differ from `pitch`.
+    pub odd_gaps: Vec<usize>,
+    /// A circle: the pitch-circle diameter (mm).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pcd: Option<f64>,
+    /// A circle: the pitch circle's centre.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pcd_center: Option<[f64; 3]>,
+    /// A circle: the angle at its centre between neighbours, in degrees, one for each gap.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub angle_deg: Option<Vec<f64>>,
+    /// A circle with even gaps: the angle between neighbouring holes, in degrees.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub angle_pitch_deg: Option<f64>,
 }
 
 /// Which of two items' distances is the one to read.
@@ -914,7 +1863,7 @@ pub enum MeasureKind {
     Min,
 }
 
-/// List every command: its id, label, place on the toolbar, icon, shortcut, parameter prose and
+/// List every command: its id, label, category, ribbon placements, icon, shortcut, parameter prose and
 /// whether it can run now.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
@@ -925,17 +1874,21 @@ pub struct CommandsParams {}
 pub struct CommandEntry {
     /// The command's id, such as `solid.extrude`.
     pub id: String,
+    /// The command’s own label, not its ribbon caption.
     pub label: String,
-    /// The toolbar tab it is on; empty when it is on none.
+    /// The command’s legacy tab category, not its ribbon placement.
     pub tab: String,
-    /// The panel of that tab.
+    /// The command’s own category, not its ribbon placement.
     pub panel: String,
+    /// Default built-in ribbon placements, in English; empty when absent.
+    pub ribbon: Vec<crate::ribbon::Placement>,
     pub icon: String,
     pub shortcut: Option<String>,
     /// The parameter documentation, as prose (`engine.describe` has the schemas).
     pub params: String,
     /// Whether it can run in the session's state now.
     pub enabled: bool,
+    pub state: crate::cmd::state::CommandState,
     /// Why it can't; `null` when it can.
     pub disabled_reason: Option<String>,
     /// For a command that is planned and not built yet: what is planned.
@@ -950,10 +1903,12 @@ impl From<crate::cmd::CommandInfo> for CommandEntry {
             label: c.label.into(),
             tab: c.tab.into(),
             panel: c.panel.into(),
+            ribbon: c.ribbon,
             icon: c.icon.into(),
             shortcut: c.shortcut.map(Into::into),
             params: c.params.into(),
             enabled: c.enabled,
+            state: c.state,
             disabled_reason: c.disabled_reason,
             planned: c.planned.map(Into::into),
         }
@@ -1014,6 +1969,11 @@ pub struct MaterialAssignParams {
     #[serde(default, deserialize_with = "material_name", skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "material_schema")]
     pub material: Option<String>,
+    /// A library material entry's id (`library.entry.list`), in place of `material`: it is copied
+    /// into the design with a receipt (`library.entry.status`) and assigned in the same undo step.
+    /// One of SolidCraft's old built-in materials (Steel, ...) is named, not copied.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry: Option<String>,
 }
 
 fn material_bodies_schema(_: &mut SchemaGenerator) -> Schema {
@@ -1031,6 +1991,13 @@ pub struct MaterialAssignResult {
     pub bodies: Vec<String>,
     /// The material's name as the design has it.
     pub material: String,
+    /// The library entry given, when `entry` named the material.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry: Option<String>,
+    /// Whether an earlier copy of the entry was used; absent when nothing was copied (an old
+    /// built-in material is named, not copied).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reused: Option<bool>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -1076,21 +2043,51 @@ pub struct SketchInspectParams {
     pub sketch: Option<SketchTarget>,
 }
 
+/// A sketch plane: its origin and orthonormal axes. Its normal is `x_dir` crossed with `y_dir`.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct SketchPlaneReply {
+    /// The sketch origin, in mm.
+    pub origin: [f64; 3],
+    /// Sketch X, a unit direction.
+    pub x_dir: [f64; 3],
+    /// Sketch Y, a unit direction perpendicular to X.
+    pub y_dir: [f64; 3],
+}
+
+impl From<cad_values::Plane> for SketchPlaneReply {
+    fn from(plane: cad_values::Plane) -> Self {
+        Self { origin: plane.origin.into(), x_dir: plane.x.into(), y_dir: plane.y.into() }
+    }
+}
+
 /// What `sketch.inspect` returns.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct SketchInspected {
     /// The sketch's feature id.
     pub id: u64,
     pub name: String,
-    /// Where it lies, as saved.
-    #[schemars(with = "Map<String, Value>")]
-    pub plane: Value,
+    /// The evaluated plane in its component's coordinates, including resolved face attachments.
+    pub plane: SketchPlaneReply,
+    /// The frame used by `points[].world`, including pending moves and the active authoring path.
+    /// Without an explicit authoring path for the sketch's component, uses its first placement.
+    /// If the placed model has no copy of the sketch, uses the component-local `plane`, as the points do.
+    pub world_plane: SketchPlaneReply,
     pub status: SketchStatus,
     /// Its remaining degrees of freedom (0: fully constrained).
     pub dof: usize,
     pub fully_constrained: bool,
+    /// The planar sketch's own degrees of freedom, its drawn 3D curves' left out (#10608) and
+    /// its infinite lines' points sliding along them counted (#28843).
+    pub planar_dof: usize,
     /// The constraints still violated after a failed solve.
     pub failing: Vec<String>,
+    /// The 3D constraints' solve (#10608): `{ok, dof, failing, ...}`, or null for a sketch with
+    /// no drawn 3D curves. Its freedoms are counted in `dof`.
+    #[schemars(with = "Option<Map<String, Value>>")]
+    pub wires_solve: Value,
+    /// The 3D constraints and dimensions, as saved.
+    #[schemars(with = "Vec<Map<String, Value>>")]
+    pub wire_constraints: Value,
     pub curves: Vec<SketchCurve>,
     pub points: Vec<SketchPoint>,
     pub constraints: Vec<SketchConstraint>,
@@ -1208,7 +2205,23 @@ pub struct SketchPoint {
     pub fixed: bool,
     /// For a linked point: the link that owns it; `null` otherwise.
     pub link: Option<String>,
+    /// For a point placed by parameters: the expressions that place it (a coordinate without one
+    /// is the number in `at`). Such a point is `fixed` and follows them; release it with
+    /// `sketch.constraint.fix` and `fixed: false`. Absent otherwise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fixed_by: Option<PointFixedBy>,
     pub fully_constrained: bool,
+}
+
+/// The expressions that place a point, over the design's parameters.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct PointFixedBy {
+    /// The x coordinate's expression; absent when x is a plain number.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub x: Option<String>,
+    /// The y coordinate's expression; absent when y is a plain number.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub y: Option<String>,
 }
 
 /// A constraint or dimension: its id, its kind's name and the kind's own fields (`type`, then
@@ -1229,6 +2242,24 @@ pub struct SketchConstraint {
     pub kind: Map<String, Value>,
 }
 
+/// One trimmed boundary piece of a profile loop, in the loop's direction of travel.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ProfilePiece {
+    /// The sketch curve this piece lies on.
+    pub curve: String,
+    /// Start point `[x, y]` in the sketch's plane (mm).
+    pub start: [f64; 2],
+    /// End point `[x, y]` in the sketch's plane (mm).
+    pub end: [f64; 2],
+    /// Normalized parameter range `[t_start, t_end]` on the curve:
+    /// lines, arcs and conics run in `[0.0, 1.0]` along the curve's stored direction; circles start
+    /// at angle `0` (`center + [radius, 0]`) and run counter-clockwise to `1.0`; ellipses and
+    /// multi-span splines use `(segment + u) / segment_count`; free-form curves without exact spans
+    /// use arc-length fraction in `[0.0, 1.0]`. A piece crossing the seam of a closed curve continues
+    /// past `1.0`; `t_start > t_end` means the loop traverses the curve backwards.
+    pub params: [f64; 2],
+}
+
 /// A region the sketch closes.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct SketchProfile {
@@ -1240,6 +2271,10 @@ pub struct SketchProfile {
     pub curves: Vec<String>,
     /// The curves of each hole's loop.
     pub holes: Vec<Vec<String>>,
+    /// The trimmed boundary pieces of its outer loop, in counter-clockwise loop order.
+    pub outer_pieces: Vec<ProfilePiece>,
+    /// The trimmed boundary pieces of each hole's loop, in clockwise loop order (aligned with `holes`).
+    pub hole_pieces: Vec<Vec<ProfilePiece>>,
 }
 
 /// A 3D curve a sketch carries.
@@ -1250,10 +2285,29 @@ pub struct SketchWire {
     pub points: usize,
     pub start: Option<[f64; 3]>,
     pub end: Option<[f64; 3]>,
+    /// Brush stroke diameter in millimetres, when set.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ink_diameter: Option<f64>,
+    /// Custom brush stroke sRGB color, when set.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ink_color: Option<[u8; 3]>,
     /// For a linked curve: the link that owns it; `null` otherwise.
     pub link: Option<String>,
     /// For an exact circular arc: its geometry; `null` otherwise.
     pub arc: Option<WireArcInfo>,
+    /// For a control point spline: its degree and control points; left out otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub control: Option<WireControlInfo>,
+}
+
+/// A control point spline of a 3D sketch: the B-spline over its control points.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct WireControlInfo {
+    /// The degree of the curve (3: cubic). With fewer control points than the degree plus one,
+    /// the curve has one less than their count.
+    pub degree: u8,
+    /// The control points, in order. The curve passes through the first and the last only.
+    pub points: Vec<[f64; 3]>,
 }
 
 /// An exact circular arc of a 3D curve.

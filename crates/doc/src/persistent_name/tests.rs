@@ -150,6 +150,47 @@ fn inner_walls_nest_a_face() {
     assert_eq!(offsets.stem(), made(2, Role::Top));
 }
 
+/// A sheet's corner relief wall holds the edge between the rims its two bends stand on, as a
+/// blend holds the edge it rounds: one face, whatever `|` its edge holds, its role kept as
+/// written; an edge beside it is two faces, and a qualifier after the `)` is the wall's own.
+#[test]
+fn a_relief_wall_holds_the_edge_of_its_corner() {
+    let corner = "F4:relief(F2:side:l1|F2:side:l2)";
+    let f = face(&format!("{corner}#[F2:bottom,F2:top]#1"));
+    assert!(matches!(f.suffixes.as_slice(), [Suffix::Piece(Qualifier { tie: Some(1), .. })]));
+    assert_eq!(f.stem(), made(4, other("relief(F2:side:l1|F2:side:l2)")));
+    let e = edge(&format!("F2:top|{corner}#[F4:bend.inner:F2:side:l1]"));
+    assert_eq!(e.faces.len(), 2);
+    assert_eq!(e.faces[1].stem().to_string(), corner);
+    // Its edge must read.
+    assert!(FaceName::parse("F4:relief(F2:side:l1|)").is_err());
+}
+
+/// A converted sheet's rim holds the edge of the body it was (`F3:side(…)`), and a wing bent up
+/// from it is told apart by that rim (`F4:edge:…`, #38345): both read, and a copy's features take
+/// the place of the ones copied inside them too, as in a relief wall.
+#[test]
+fn a_converted_rim_and_the_wing_on_it_are_copied_with_the_features_inside_them() {
+    let rim = "F3:side(F2:side:l2|F2:top)";
+    assert_eq!(face(rim), made(3, other("side(F2:side:l2|F2:top)")));
+    let wing = format!("F4:top#[F4:edge:{rim}]");
+    let read = face(&wing);
+    let [Suffix::Piece(q)] = read.suffixes.as_slice() else { panic!("{wing}") };
+    assert_eq!(q.around, [made(4, other(&format!("edge:{rim}")))]);
+    assert_eq!(edge(&format!("{wing}|{rim}#1")).faces.len(), 2);
+    let ids = std::collections::BTreeMap::from([(2, 12), (3, 13), (4, 14)]);
+    let copied = |name: &str| face(name).map(&mut |id, _| ids.get(&id.0).map(|n| FeatureId(*n)), &mut |_| None).map(|n| n.to_string());
+    assert_eq!(copied(rim).as_deref(), Some("F13:side(F12:side:l2|F12:top)"));
+    assert_eq!(copied(&wing).as_deref(), Some("F14:top#[F14:edge:F13:side(F12:side:l2|F12:top)]"));
+    assert_eq!(copied("F4:relief(F2:side:l1|F2:side:l2)#1").as_deref(), Some("F14:relief(F12:side:l1|F12:side:l2)#1"));
+    // The side of a converted sheet opposite the face it was.
+    assert_eq!(copied("F3:bottom:F2:top").as_deref(), Some("F13:bottom:F12:top"));
+    assert_eq!(copied("F3:bottom:F2:top#[F3:side(F2:side:l2|F2:top)]").as_deref(), Some("F13:bottom:F12:top#[F13:side(F12:side:l2|F12:top)]"));
+    assert_eq!(copied("F3:bottom:F9:top").as_deref(), Some("F13:bottom:F9:top"), "no copy of F9: as written");
+    // A name inside them that has no copy leaves the whole without one.
+    assert_eq!(copied("F3:side(F9:side:l2|F2:top)"), None);
+}
+
 #[test]
 fn what_made_a_face_and_its_kind() {
     assert_eq!(made_by("F2:side:l1@F7.2"), Some(2));
@@ -184,6 +225,10 @@ fn features_in_text_order() {
     assert_eq!(ids("F2:top#[F2:side:l2,F4:side:l2]"), vec![2, 2, 4]);
     assert_eq!(ids("F1:side:曲線F10"), vec![1]);
     assert!(ids("Body1:face:3").is_empty());
+    // A sheet's roles name an edge or a rim; a face a role is only written after is not counted.
+    assert_eq!(ids("F4:relief(F2:side:l1|F3:side:l2)#1"), vec![4, 2, 3]);
+    assert_eq!(ids("F4:top#[F4:edge:F3:side(F2:side:l2|F2:top)]"), vec![4, 4, 3, 2, 2]);
+    assert_eq!(ids("F13:bottom:F2:top"), vec![13]);
 }
 
 #[test]
@@ -215,6 +260,53 @@ fn errors_say_where() {
     assert_eq!(FaceName::parse("F2:blend("), Err(NameError::Expected { at: 9, what: "`)`" }));
 }
 
+/// Each side of an edge nests as deep as a name may, whichever face comes first and also where the other
+/// one is a blend in the older form, which could hold it. That takes a reading of each side at no more
+/// places than names nest, however long the name is and however many blends follow each other.
+#[test]
+fn each_side_of_an_edge_nests_as_deep_as_a_name() {
+    let inner = |deep: usize| format!("{}F2:top{}", "F1:inner(".repeat(deep), ")".repeat(deep));
+    let reads = || FACE_PARSES.with(|n| n.get());
+    assert!(FaceName::parse(&inner(MAX_DEPTH)).is_ok());
+    assert_eq!(FaceName::parse(&inner(MAX_DEPTH + 1)), Err(NameError::TooDeep));
+    // A blend of one face, and as many blends of blends as a name holds.
+    let most = format!("{}F2:top", "F5:blend:".repeat(MAX_DEPTH / 2));
+    for blend in ["F45:blend:F2:top", &most] {
+        assert!(FaceName::parse(blend).is_ok(), "{blend}");
+        for deep in [0, MAX_DEPTH - 1, MAX_DEPTH, MAX_DEPTH + 1, 100 * MAX_DEPTH] {
+            let other = inner(deep);
+            for (one, two) in [(blend, other.as_str()), (other.as_str(), blend)] {
+                let wanted = if deep <= MAX_DEPTH { vec![one.len()] } else { Vec::new() };
+                assert_eq!(EdgeName::splits(&format!("{one}|{two}")), wanted, "{blend}, {deep} deep, first: {}", one == blend);
+            }
+        }
+    }
+    // And each is as long as a name may be: the two halves of a name are 1 MiB each at most.
+    let sized = |face: &str, len: usize| format!("{face}{}", "x".repeat(len - face.len()));
+    for (one, two) in [("F2:side:", "F3:side:"), ("F45:blend:F2:side:", "F3:side:"), ("F2:side:", "F45:blend:F3:side:")] {
+        for (first, second) in [(0, 0), (1, 0), (0, 1), (MAX_NAME_LEN - 100, 0), (0, MAX_NAME_LEN - 100)] {
+            // The one side is that much longer than a name may be, or the other shorter by as much.
+            let long = |more: usize| if more == 1 { MAX_NAME_LEN + 1 } else { MAX_NAME_LEN - more };
+            let name = format!("{}|{}", sized(one, long(first)), sized(two, long(second)));
+            let wanted = if first == 1 || second == 1 { Vec::new() } else { vec![long(first)] };
+            assert_eq!(EdgeName::splits(&name), wanted, "{one} of {} bytes and {two} of {}", long(first), long(second));
+        }
+    }
+    // Blends that each hold the next one as their second face, `most` of them in a name: each takes two
+    // levels, and a piece one more.
+    let piece = format!("F1:+z#[{}]", vec!["F1:+x"; 40].join(","));
+    for (face, most) in [("F2:top", MAX_DEPTH / 2), (&piece, (MAX_DEPTH - 1) / 2)] {
+        let blend = format!("F5:blend:{face}");
+        for many in [2, most, most + 1, 2 * most, 2 * most + 1, 3000] {
+            let wanted: Vec<usize> =
+                (1..many).filter(|first| *first <= most && many - first <= most).map(|first| first * (blend.len() + 1) - 1).collect();
+            let before = reads();
+            assert_eq!(EdgeName::splits(&vec![blend.as_str(); many].join("|")), wanted, "{many} blends of {} bytes", blend.len());
+            assert!(reads() - before <= 2 * MAX_DEPTH, "{many} blends: {} readings", reads() - before);
+        }
+    }
+}
+
 #[test]
 fn hostile_names_never_panic() {
     let long = "x".repeat(MAX_NAME_LEN + 1);
@@ -239,6 +331,15 @@ fn hostile_names_never_panic() {
         "F1:blend()",
         "F1:inner(",
         "F1:blend(a|b",
+        "F1:relief(",
+        "F1:relief()",
+        "F1:relief(a|b",
+        "F1:relief(a|b)x",
+        "F1:side(",
+        "F1:side(a|b)x",
+        "F1:edge:F2",
+        "F1:edge:F2:",
+        "F1:edge:F2:side(a|b)#1",
         "@F",
         "x@F1.",
         "x@F",

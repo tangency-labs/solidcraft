@@ -4,14 +4,17 @@
 
 #![allow(clippy::needless_range_loop)]
 
+use cad_geom::det::DetMath;
+use cad_geom::expected_measure::{DEFAULT_REL, ExpectedMeasure, MEASURE_ACCURACY};
+use cad_values::Vec3;
 use serde_json::{Value, json};
-use solidcore_record::Vec3;
 
 use crate::spatial::{self, Tri};
 use crate::{read_json, recipe};
 
-/// Default relative tolerance for volume and area (our curved-face tessellation is within ~2e-4).
-pub const REL_TOL: f64 = 1e-3;
+/// Default relative tolerance for volume and area (our curved-face tessellation is within ~2e-4):
+/// the kernel cases' ([`DEFAULT_REL`]).
+pub const REL_TOL: f64 = DEFAULT_REL;
 /// Default tolerance for centre of mass and bounding box, as a fraction of the bbox diagonal.
 pub(crate) const ABS_FRAC: f64 = 1e-3;
 /// Chord tolerance used to triangulate our part for the surface-distance check (mm).
@@ -68,7 +71,7 @@ impl Checks {
         self.list.push(json!({"check": what, "got": got, "want": want, "ok": ok}));
     }
     pub(crate) fn rel(&mut self, what: &str, g: f64, w: Option<f64>, rel: f64) {
-        let ok = w.is_some_and(|w| g.is_finite() && (g - w).abs() <= rel * w.abs().max(1.0));
+        let ok = w.is_some_and(|w| ExpectedMeasure::Value(w).admits(g, rel, MEASURE_ACCURACY));
         self.push(what, json!(g), json!(w), ok);
     }
     pub(crate) fn vec(&mut self, what: &str, g: [f64; 3], w: Option<[f64; 3]>, tol: f64) {
@@ -104,12 +107,48 @@ fn check_case(dir: &str) -> Value {
         return json!({"case": name, "pass": false, "skipped": true, "error": "no expected.json yet", "got": got_json});
     };
     let only: Option<Vec<String>> = want["compare"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect());
+    let mut c = Checks { list: Vec::new(), pass: true };
+    compare_totals(&mut c, &got, &want);
+    let stl = format!("{dir}/reference.stl");
+    if std::path::Path::new(&stl).is_file() && only.as_ref().is_none_or(|o| o.iter().any(|x| x == "surface")) {
+        let tol = want["tolerance"]["surface_mm"].as_f64().unwrap_or(0.05);
+        reference_checks(&s, &stl, tol, &mut c);
+    }
+    // Our STEP export of the rebuilt part: well formed, and read back with no warnings and the
+    // same volume.
+    let (ok, note) = step_export_check(&s, got.volume);
+    c.push("step_export", json!(note), json!("valid, re-imports cleanly"), ok);
+    // Parameter sweeps (issue #25): change dimensions, rebuild, compare at the same values.
+    // Only a genuinely absent file means no sweeps; a sweep.json that cannot be read or parsed,
+    // or whose root is not an array, is a failed check.
+    let sweep_path = format!("{dir}/sweep.json");
+    if std::path::Path::new(&sweep_path).is_file() {
+        match read_json(&sweep_path) {
+            Err(e) => c.push("sweep.json", json!(e), json!("an array of sweep entries"), false),
+            Ok(sweeps) if !sweeps.is_array() => c.push("sweep.json", json!("not an array"), json!("an array of sweep entries"), false),
+            Ok(sweeps) => {
+                for entry in sweeps.as_array().unwrap_or(&Vec::new()) {
+                    sweep_check(&recipe, entry, &mut c);
+                }
+            }
+        }
+    }
+    let mut out = json!({"case": name, "pass": c.pass, "source": want["source"], "checks": c.list, "got": got_json});
+    if let Some(n) = want["note"].as_str() {
+        out["note"] = json!(n);
+    }
+    out
+}
+
+/// Compare the measured totals with an expected.json-style object (the base case or one sweep
+/// entry). Only checks keys the object names, restricted by its optional `compare` list.
+fn compare_totals(c: &mut Checks, got: &Got, want: &Value) {
+    let only: Option<Vec<String>> = want["compare"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect());
     let wanted = |k: &str| want.get(k).is_some_and(|v| !v.is_null()) && only.as_ref().is_none_or(|o| o.iter().any(|x| x == k));
     let rel = want["tolerance"]["rel"].as_f64().unwrap_or(REL_TOL);
-    let diag = |b: ([f64; 3], [f64; 3])| ((b.1[0] - b.0[0]).powi(2) + (b.1[1] - b.0[1]).powi(2) + (b.1[2] - b.0[2]).powi(2)).sqrt();
+    let diag = |b: ([f64; 3], [f64; 3])| ((b.1[0] - b.0[0]).det_powi(2) + (b.1[1] - b.0[1]).det_powi(2) + (b.1[2] - b.0[2]).det_powi(2)).sqrt();
     let want_bbox = v3(&want["bbox"]["min"]).zip(v3(&want["bbox"]["max"]));
     let abs = want["tolerance"]["abs_mm"].as_f64().unwrap_or_else(|| ABS_FRAC * want_bbox.map(diag).unwrap_or_else(|| diag(got.bbox)).max(1.0));
-    let mut c = Checks { list: Vec::new(), pass: true };
     if wanted("body_count") {
         let ok = want["body_count"].as_u64() == Some(got.body_count as u64);
         c.push("body_count", json!(got.body_count), want["body_count"].clone(), ok);
@@ -131,26 +170,62 @@ fn check_case(dir: &str) -> Value {
         let ok = want["faces"].as_u64() == Some(got.faces);
         c.push("faces", json!(got.faces), want["faces"].clone(), ok);
     }
-    let stl = format!("{dir}/reference.stl");
-    if std::path::Path::new(&stl).is_file() && only.as_ref().is_none_or(|o| o.iter().any(|x| x == "surface")) {
-        let tol = want["tolerance"]["surface_mm"].as_f64().unwrap_or(0.05);
-        reference_checks(&s, &stl, tol, &mut c);
+}
+
+/// One entry of `sweep.json`: set parameters on a freshly rebuilt part and compare the result
+/// with the analytic reference at those same values (issue #25: a parameter sweep). Each entry
+/// rebuilds from the recipe, so one entry's parameter changes cannot leak into the next. Entries
+/// use the same schema as `expected.json`, plus `parameters` (name to a number in mm or an
+/// expression string).
+fn sweep_check(recipe: &Value, entry: &Value, c: &mut Checks) {
+    let label = entry["name"].as_str().unwrap_or("sweep").to_string();
+    let fail = |c: &mut Checks, what: String| c.push(&format!("sweep {label}"), json!(what), json!("rebuild"), false);
+    let Some(expected) = entry.get("expected").filter(|e| e.is_object()) else {
+        return fail(c, "no expected object".into());
+    };
+    let Some(params) = entry["parameters"].as_object() else {
+        return fail(c, "no parameters object".into());
+    };
+    let mut s = solidcraft_engine::Session::default();
+    let script = match recipe::to_script(recipe) {
+        Ok(s) => s,
+        Err(e) => return fail(c, format!("recipe: {e}")),
+    };
+    if let Err(e) = s.run_script(&script) {
+        return fail(c, format!("rebuild: {e}"));
     }
-    // Our STEP export of the rebuilt part: well formed, and read back with no warnings and the
-    // same volume.
-    let (ok, note) = step_export_check(&s, got.volume);
-    c.push("step_export", json!(note), json!("valid, re-imports cleanly"), ok);
-    let mut out = json!({"case": name, "pass": c.pass, "source": want["source"], "checks": c.list, "got": got_json});
-    if let Some(n) = want["note"].as_str() {
-        out["note"] = json!(n);
+    for (name, value) in params {
+        let expression = match value {
+            Value::String(e) => e.clone(),
+            v => format!("{v} mm"),
+        };
+        if let Err(e) = s.execute("parameters.change", &json!({"name": name, "expression": expression, "unit": "mm"})) {
+            return fail(c, format!("{name}: {e}"));
+        }
     }
-    out
+    let Ok(m) = s.execute("inspect.measure", &json!({})) else {
+        return fail(c, "measure after rebuild failed".into());
+    };
+    let got = totals(&m);
+    let mut sc = Checks { list: Vec::new(), pass: true };
+    compare_totals(&mut sc, &got, expected);
+    if sc.list.is_empty() {
+        return fail(c, "expected names no comparable measurement".into());
+    }
+    for mut chk in sc.list {
+        if let Some(o) = chk.as_object_mut() {
+            let k = o["check"].as_str().unwrap_or("").to_string();
+            o.insert("check".into(), json!(format!("sweep {label}: {k}")));
+        }
+        c.list.push(chk);
+    }
+    c.pass &= sc.pass;
 }
 
 /// Export the session's bodies as STEP, validate the file and import it again.
 fn step_export_check(s: &solidcraft_engine::Session, volume: f64) -> (bool, String) {
     let st = s.model.state();
-    let bytes = match solidcraft_engine::io::export(&st, &[], solidcraft_engine::io::Format::Step, "oracle") {
+    let bytes = match solidcraft_engine::io::export(&st, &[], solidcraft_engine::io::Format::STEP, "oracle") {
         Ok(b) => b,
         Err(e) => return (false, format!("export: {e}")),
     };
@@ -173,7 +248,7 @@ fn step_export_check(s: &solidcraft_engine::Session, volume: f64) -> (bool, Stri
             let (a, a0): (f64, f64) = (m.iter().map(|x| x.area).sum(), m0.iter().map(|x| x.area).sum());
             let faces: usize = imp.bodies.iter().map(|b| b.file_faces).sum();
             let faces0: usize = m0.iter().map(|x| x.merged.faces).sum();
-            let close = |x: f64, y: f64| (x - y).abs() <= REL_TOL * y.abs().max(1.0);
+            let close = |x: f64, y: f64| ExpectedMeasure::Value(y).admits(x, REL_TOL, MEASURE_ACCURACY);
             let faces_raw: usize = st.bodies.iter().map(|b| b.body.face_count()).sum();
             // (Fewer is fine: pieces of one plane, cylinder, cone, sphere or torus are written as one face.)
             let ok = close(v, volume) && close(a, a0) && faces <= faces_raw;

@@ -1,0 +1,141 @@
+{
+  "scope": "native true transverse crossing for one exact glass box and one inset opaque slab cut with typed shading",
+  "original_opus_geometry_rendered": false,
+  "original_asset_modified": false,
+  "normal_app_registration_changed": false,
+  "crossing_hit_order_uses_compensated_packed_plane_comparison": true,
+  "unresolved_crossing_hit_order_refused": true,
+  "reflected_path_keeps_incident_medium": true,
+  "supported_synthetic_shading": [
+    "ideal absorber",
+    "fixed passive mirror",
+    "synthetic complex-index conductor"
+  ],
+  "original_authored_rough_metal_supported": false,
+  "finite_light_or_general_crossing_supported": false,
+  "successful_frames_per_backend": 16,
+  "quantitative_checks_per_backend": 10,
+  "backends": {
+    "radeon": {
+      "quantitative_checks": {
+        "front": {
+          "maximum_absolute_linear_rgb_error": 1.2771415723589197e-08,
+          "threshold": 3e-05,
+          "reference_ior_matched_glass_mm": 6.0
+        },
+        "front-conductor": {
+          "maximum_absolute_linear_rgb_error": 1.8628793438391078e-08,
+          "threshold": 3e-05,
+          "reference_ior_matched_glass_mm": 6.0
+        },
+        "front-black": {
+          "maximum_absolute_linear_rgb_error": 0.0,
+          "threshold": 0.0,
+          "reference_ior_matched_glass_mm": 6.0
+        },
+        "rear": {
+          "maximum_absolute_linear_rgb_error": 0.0,
+          "threshold": 3e-05,
+          "reference_ior_matched_glass_mm": 0.0
+        },
+        "rear-conductor": {
+          "maximum_absolute_linear_rgb_error": 6.513358243864786e-07,
+          "threshold": 3e-05,
+          "reference_ior_matched_glass_mm": 0.0
+        },
+        "rear-black": {
+          "maximum_absolute_linear_rgb_error": 0.0,
+          "threshold": 0.0,
+          "reference_ior_matched_glass_mm": 0.0
+        },
+        "oblique": {
+          "maximum_absolute_linear_rgb_error": 2.069863865368504e-06,
+          "threshold": 3e-05,
+          "reference_ior_matched_glass_mm": 6.708203932499369
+        },
+        "oblique-conductor": {
+          "maximum_absolute_linear_rgb_error": 7.686617002039542e-06,
+          "threshold": 3e-05,
+          "reference_ior_matched_glass_mm": 6.708203932499369
+        },
+        "oblique-black": {
+          "maximum_absolute_linear_rgb_error": 0.0,
+          "threshold": 0.0,
+          "reference_ior_matched_glass_mm": 6.708203932499369
+        },
+        "front-refracting": {
+          "maximum_absolute_mean_linear_rgb_error": 8.148432288140883e-05,
+          "threshold": 0.0007,
+          "glass_index": 1.48,
+          "round_trip_mm_at_normal": 6
+        }
+      },
+      "captured_order_byte_identical": true,
+      "coverage_identical_to_black_overview": true,
+      "prior_exports_byte_identical": 80,
+      "prior_conductor_exr_tiny_rgb_drift_count": 8,
+      "prior_conductor_exr_max_absolute_rgb_drift": 2.384185791015625e-07
+    },
+    "software": {
+      "quantitative_checks": {
+        "front": {
+          "maximum_absolute_linear_rgb_error": 1.2771415723589197e-08,
+          "threshold": 3e-05,
+          "reference_ior_matched_glass_mm": 6.0
+        },
+        "front-conductor": {
+          "maximum_absolute_linear_rgb_error": 2.2354083736852992e-08,
+          "threshold": 3e-05,
+          "reference_ior_matched_glass_mm": 6.0
+        },
+        "front-black": {
+          "maximum_absolute_linear_rgb_error": 0.0,
+          "threshold": 0.0,
+          "reference_ior_matched_glass_mm": 6.0
+        },
+        "rear": {
+          "maximum_absolute_linear_rgb_error": 0.0,
+          "threshold": 3e-05,
+          "reference_ior_matched_glass_mm": 0.0
+        },
+        "rear-conductor": {
+          "maximum_absolute_linear_rgb_error": 5.321265348356974e-07,
+          "threshold": 3e-05,
+          "reference_ior_matched_glass_mm": 0.0
+        },
+        "rear-black": {
+          "maximum_absolute_linear_rgb_error": 0.0,
+          "threshold": 0.0,
+          "reference_ior_matched_glass_mm": 0.0
+        },
+        "oblique": {
+          "maximum_absolute_linear_rgb_error": 2.0726589465211442e-06,
+          "threshold": 3e-05,
+          "reference_ior_matched_glass_mm": 6.708203932499369
+        },
+        "oblique-conductor": {
+          "maximum_absolute_linear_rgb_error": 7.686617002039542e-06,
+          "threshold": 3e-05,
+          "reference_ior_matched_glass_mm": 6.708203932499369
+        },
+        "oblique-black": {
+          "maximum_absolute_linear_rgb_error": 0.0,
+          "threshold": 0.0,
+          "reference_ior_matched_glass_mm": 6.708203932499369
+        },
+        "front-refracting": {
+          "maximum_absolute_mean_linear_rgb_error": 8.148506220181928e-05,
+          "threshold": 0.0007,
+          "glass_index": 1.48,
+          "round_trip_mm_at_normal": 6
+        }
+      },
+      "captured_order_byte_identical": true,
+      "coverage_identical_to_black_overview": true,
+      "prior_exports_byte_identical": 88,
+      "prior_conductor_exr_tiny_rgb_drift_count": 0,
+      "prior_conductor_exr_max_absolute_rgb_drift": 0.0
+    }
+  },
+  "gallery_sha256": "8b3b066c094f1c6f5ebac54735891129b116b8c1e20e4b38c05f4ddddb7964d9"
+}

@@ -2,10 +2,10 @@
 
 use std::borrow::Cow;
 
+use cad_values::{MAX_BEZIER_CTRL, MAX_BEZIER_DEGREE, Seg2};
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use solidcore_record::{MAX_BEZIER_CTRL, MAX_BEZIER_DEGREE, Seg2};
 use solidcraft_doc::ids;
 use solidcraft_geom::paper::ObjectKind;
 
@@ -27,10 +27,9 @@ pub struct SheetSceneParams {
 /// sheet's lower-left corner: the drawing border's (object: the sheet), then each image's picture
 /// (object and source: the placement), then each view's strokes (object: the view), then each
 /// dimension's lines and arrowheads (object: the dimension), each note of a view (object: the
-/// note), each view's label (object: the view) and each balloon's circle, number and leader (object:
-/// the balloon), then each parts list's and revision table's (object: the table), then each note on
-/// the sheet, each revision tag's triangle and text (object: the tag), each fill and each sheet
-/// sketch, then the title block's (object: the sheet).
+/// note), each view's label, balloons, centre marks and centre lines, then parts lists and revision
+/// tables, sheet notes and revision tags, sheet fills and sketches, placed symbols (object: the
+/// placement), and the title block.
 #[derive(Debug, Serialize)]
 #[serde(transparent)]
 pub struct SheetPaperScene(pub solidcraft_geom::paper::Scene);
@@ -49,11 +48,14 @@ impl JsonSchema for SheetPaperScene {
                 ObjectKind::Dimension,
                 ObjectKind::Note,
                 ObjectKind::ViewLabel,
+                ObjectKind::CentreMark,
+                ObjectKind::CentreLine,
                 ObjectKind::Balloon,
                 ObjectKind::PartsList,
                 ObjectKind::RevisionTable,
                 ObjectKind::Fill,
                 ObjectKind::Sketch,
+                ObjectKind::PlacedSymbol,
                 ObjectKind::RevisionTag,
                 ObjectKind::TitleBlock,
             ],
@@ -87,7 +89,8 @@ impl JsonSchema for SheetPathSegResult {
 }
 
 /// One view on the sheet: `drawn`, `placeholder` (nothing to measure, so no lines) or `failed`,
-/// with why. A drawn view can say why too, as a note does: its position names joints that are gone.
+/// with why. A drawn view can say why too, as a note does: its position names joints that are gone, or
+/// a flat pattern view leaves its perforations' holes out.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct SheetSceneView {
     pub view: String,
@@ -123,7 +126,7 @@ impl From<ViewState> for SheetSceneView {
         SheetSceneView {
             view: ids::encode(v.view),
             status: v.status.name(),
-            reason: v.status.reason().or(v.why),
+            reason: v.status.reason().or(v.why).or(v.left_out),
             stats: v.stats.map(Into::into),
             label,
             hatches: v
@@ -174,6 +177,44 @@ pub struct SheetSceneNote {
     pub drawn: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub why: Option<String>,
+}
+
+/// A centre annotation omitted from the scene and why.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct SheetAnnotationFailure {
+    pub object: String,
+    pub view: String,
+    #[schemars(with = "String")]
+    pub kind: ObjectKind,
+    pub reason: String,
+}
+
+/// One automatic centre mark or centre line on the sheet, with the rim that names it.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct SheetAutoMark {
+    pub view: String,
+    /// A centre line along a round feature's axis, not a mark across a circle.
+    pub line: bool,
+    /// The rim, as `drawing.auto_center_mark.exclude` takes it in `reference`.
+    pub reference: serde_json::Value,
+    pub bounds_mm: BoxResult,
+}
+
+impl From<crate::drawing_scene::AutoMarkState> for SheetAutoMark {
+    fn from(mark: crate::drawing_scene::AutoMarkState) -> Self {
+        Self {
+            view: ids::encode(mark.view),
+            line: mark.line,
+            reference: serde_json::to_value(&mark.reference).unwrap_or(serde_json::Value::Null),
+            bounds_mm: BoxResult { min: mark.bounds_mm.min.into(), max: mark.bounds_mm.max.into() },
+        }
+    }
+}
+
+impl From<crate::drawing_scene::AnnotationFailure> for SheetAnnotationFailure {
+    fn from(failure: crate::drawing_scene::AnnotationFailure) -> Self {
+        Self { object: ids::encode(failure.object), view: ids::encode(failure.view), kind: failure.kind, reason: failure.reason }
+    }
 }
 
 /// One table on the sheet: `ok`, or `failed` when it can't be read or laid out, and whether its lines
@@ -280,6 +321,9 @@ pub struct SheetLineParams {
     /// when not given).
     #[serde(default = "one_mm")]
     pub band_mm: f64,
+    /// Prefer a hidden model edge in the band. The ordinary nearest line wins by default.
+    #[serde(default)]
+    pub prefer_hidden: bool,
 }
 
 fn one_mm() -> f64 {
@@ -301,10 +345,27 @@ pub struct LineHitResult {
     pub distance_mm: f64,
 }
 
+/// A place of a flat pattern view's flat a point names (#19754): a straight edge, a bend line or a
+/// round cut-out.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct FlatHitResult {
+    pub view: String,
+    /// The sheet metal body whose flat the view draws.
+    pub body: String,
+    /// `{edge: [x, y]}`, `{bend: [x, y]}` or `{hole: [x, y]}`: a point on it (a hole's centre) in the
+    /// flat's own millimetres, as `drawing.dimension.add`'s flat kinds take a place.
+    #[schemars(with = "serde_json::Value")]
+    pub place: serde_json::Value,
+    pub distance_mm: f64,
+}
+
 /// What `drawing.scene.line` returns: the line, or null when the point names none.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct SheetLineResult {
     pub line: Option<LineHitResult>,
+    /// On a flat pattern view, which draws no model lines: the place of its flat the point names.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flat: Option<FlatHitResult>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
 }
@@ -442,6 +503,12 @@ pub struct SheetSceneResult {
     /// Each note of a view on the sheet, by view and id, then each note on the sheet, by id.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<SheetSceneNote>,
+    /// Centre annotations omitted and why.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub annotation_failures: Vec<SheetAnnotationFailure>,
+    /// Each automatic centre mark and centre line drawn, in paint order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub auto_marks: Vec<SheetAutoMark>,
     /// Each balloon of a view on the sheet, by view and id.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub balloons: Vec<SheetSceneBalloon>,

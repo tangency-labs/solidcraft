@@ -1,31 +1,45 @@
 //! What a face measures on the surface behind it (#9086), and around it (#12048).
 //!
 //! A curved face's area is the area of the surface it lies on: a cylinder's band is
-//! r·θ·h and a whole sphere 4πr². The display mesh's triangles run inside a curve, so
-//! their sum falls short of it.
+//! r·θ·h and a whole sphere 4πr². A face on a sphere, cone or torus, cut or whole, and a
+//! cylinder face that is no plain band take the kernel's exact face area (#22556, #32385).
+//! The display mesh's triangles run inside a curve, so their sum falls short of it.
 //!
 //! A flat face's area is the area its exact edges enclose (#12372): its outer loop's area
 //! less its holes'. The display mesh's polygon for a round hole runs inside the circle, so
 //! the mesh's holes are too small and the face reads too big.
 
-use std::f64::consts::PI;
-
-use solidcore_record::Vec3;
-use solidcore_record::brep::{Curve, Loop};
+use cad_geom::det::DetMath;
+use cad_values::Vec2;
 use solidcraft_geom::prelude::*;
 use solidcraft_geom::{Mesh, UnitVec3};
+use solidcraft_kernel::api::eval::{CurveEval as _, RecordEval as _};
+use solidcraft_kernel::api::record::Vec3;
+use solidcraft_kernel::api::record::brep::Curve;
 use solidcraft_kernel::{Body, FaceSurface};
 
 /// The area of the patch of faces `patch` of `body`, worked out on the surface behind
-/// them: a flat patch, a cylinder's band, or a sphere. `None` where the surface does not
+/// them: a flat patch, a cylinder's band, or on a sphere, cone or torus the sum of the faces'
+/// exact areas. A cylinder patch that is no band between two rims (a hole split out of it, a
+/// bore through the wall) is that sum as well (#32385). `None` where the surface does not
 /// give one, and the caller keeps the measure of the mesh.
 pub(crate) fn patch_area(body: &Body, mesh: &Mesh, patch: &[usize]) -> Option<f64> {
     match solidcraft_kernel::face_surface(body, *patch.first()?)? {
         FaceSurface::Plane { normal, point } => flat_patch(body, patch, normal, point),
-        FaceSurface::Cylinder { origin, axis, radius } => cylinder_band(body, mesh, patch, origin, axis, radius),
-        FaceSurface::Sphere { radius, .. } => sphere(body, patch, radius),
-        _ => None,
+        FaceSurface::Cylinder { origin, axis, radius } => {
+            cylinder_band(body, mesh, patch, origin, axis, radius).or_else(|| surface_faces(body, patch, radius * 1e-6))
+        }
+        FaceSurface::Sphere { radius, .. } => surface_faces(body, patch, radius * 1e-6),
+        FaceSurface::Cone { .. } => surface_faces(body, patch, body.size() * 1e-6),
+        // A lemon's ring radius is negative (#34092): the torus's size is its ring's length.
+        FaceSurface::Torus { major, minor, .. } => surface_faces(body, patch, (major.abs() + minor) * 1e-6),
     }
+}
+
+/// The exact area of one face, from its surface and trim by the kernel
+/// ([`Body::face_area`]), with no display mesh (#22556). `None` where the kernel gives none.
+pub(crate) fn face_area(body: &Body, face: usize) -> Option<f64> {
+    body.face_area(face).ok().flatten().filter(|a| a.is_finite())
 }
 
 /// Two orthonormal directions in a plane and a point on it: the plane's own 2D coordinates.
@@ -84,11 +98,10 @@ fn flat_patch(body: &Body, patch: &[usize], normal: UnitVec3, point: Vec3) -> Op
 /// enclose. The outer loop is the one that encloses the most: every hole lies inside it.
 fn flat_face(body: &Body, face: usize, frame: &PlaneFrame, tol: f64) -> Option<f64> {
     let mut loops: Vec<f64> = Vec::new();
-    for l in &body.record().faces.get(face)?.loops {
-        let Loop::Edges { edges } = l else { continue };
+    for edges in body.topology().face_edge_loops(face)? {
         let mut enclosed = 0.0;
-        for used in edges {
-            enclosed += edge_sweep(body, used.edge as usize, used.forward, frame, tol)?;
+        for (edge, forward) in edges {
+            enclosed += edge_sweep(body, edge as usize, forward, frame, tol)?;
         }
         loops.push(enclosed.abs());
     }
@@ -105,19 +118,59 @@ const GAUSS4: [(f64, f64); 4] = [
     (0.861_136_311_594_052_6, 0.347_854_845_137_453_8),
 ];
 
-/// Gauss panels along an edge that is neither a line nor a circle.
+/// Gauss panels along an edge that is neither a line, a circle nor a conic.
 const SWEEP_PANELS: usize = 64;
 
 /// The signed area that edge `edge` sweeps about the frame's origin, `½∫(x dy − y dx)`, run
 /// along the loop's direction (`forward`: from the edge's start to its end). Summed round a
 /// loop, it is the area the loop encloses (by Green's theorem). A circle or an arc of one is
-/// worked out in closed form: the triangle to its chord and the circular segment beyond it.
+/// worked out in closed form: the triangle to its chord and the circular segment beyond it. So is
+/// a conic, each of its arcs: the triangle to its chord and the conic's segment beyond it.
 /// `None` for an edge off the plane, or one whose curve gives no derivative.
 fn edge_sweep(body: &Body, edge: usize, forward: bool, frame: &PlaneFrame, tol: f64) -> Option<f64> {
     let triangle = |a: Vec3, b: Vec3| {
         let ((ax, ay), (bx, by)) = (frame.point(a), frame.point(b));
         0.5 * (ax * by - bx * ay)
     };
+    let off = |p: Vec3, e_tolerance: f64| (p - frame.origin).dot(frame.normal).abs() > tol.max(e_tolerance);
+    let e = body.edge_exact(edge);
+    // A conic: a rational spline of degree 2 (three knots more than its points), each of whose
+    // spans is a conic arc. The segment between an arc and its chord is exact at any weight
+    // ([`cad_geom::conic_segment::moments`]); even steps of the parameter miss most of the arc of
+    // a conic of large weight. An arc lies in the triangle of its ends and its control point (its
+    // weights are positive), so the three on the plane put it there. A conic is read before the
+    // circle below, which is found from points along the edge: a conic near a circle is no circle.
+    if let Some(e) = &e
+        && let Curve::RationalSpline { knots, homogeneous } = &e.curve
+        && knots.len().checked_sub(homogeneous.len()) == Some(3)
+    {
+        let e_tolerance = body.edge_tolerance(edge)?;
+        let c = solidcraft_kernel::record_eval().curve(e.parameters()).ok()?;
+        let [t0, t1] = e.interval;
+        // The edge's ends as its curve gives them, as a line's are.
+        let (start, end) = (c.point(t0)?, c.point(t1)?);
+        // No budget of its own: `source_curve` refuses a spline over its size limit.
+        let mut work = usize::MAX;
+        let mut arcs = Vec::new();
+        for piece in solidcraft_kernel::form_maths::source_curve(e.parameters(), e.interval, &mut work).ok()? {
+            let ([a, apex, b], w) = cad_geom::conic_segment::arc(&piece)?;
+            if [a, apex, b].into_iter().any(|p| off(p, e_tolerance)) {
+                return None;
+            }
+            let from_start = [a, apex, b].map(|p| {
+                let (x, y) = frame.dir(p - start);
+                Vec2::new(x, y)
+            });
+            arcs.push((from_start, w));
+        }
+        // The triangle to the edge's chord, `start × (end − start) / 2`, and the area between the
+        // chord and the arcs: both from the edge's start, so that a short edge far from the frame's
+        // origin keeps its digits.
+        let ((x, y), (dx, dy)) = (frame.point(start), frame.dir(end - start));
+        let swept = 0.5 * (x * dy - y * dx) + cad_geom::conic_segment::chain_area(&arcs);
+        let swept = if forward { swept } else { -swept };
+        return swept.is_finite().then_some(swept);
+    }
     if let Some(c) = solidcraft_kernel::edge_circle(body, edge) {
         let along = c.axis.vec().dot(frame.normal);
         if along.abs() < 1.0 - 1e-9 || (c.center - frame.origin).dot(frame.normal).abs() > tol {
@@ -125,21 +178,21 @@ fn edge_sweep(body: &Body, edge: usize, forward: bool, frame: &PlaneFrame, tol: 
         }
         // The arc runs counter-clockwise about its axis from its start to its end.
         let (a, b, turn) = if forward { (c.start, c.end, along.signum()) } else { (c.end, c.start, -along.signum()) };
-        let segment = 0.5 * c.radius * c.radius * (c.angle - c.angle.sin());
+        let segment = 0.5 * c.radius * c.radius * (c.angle - c.angle.det_sin());
         return Some(triangle(a, b) + turn * segment);
     }
-    let e = body.record().edges.get(edge)?;
+    let e = e?;
+    let e_tolerance = body.edge_tolerance(edge)?;
     if matches!(e.curve, Curve::Line { .. }) {
-        let c = solidcraft_geom::brep::eval::CurveEval::new(e.parameters()).ok()?;
+        let c = solidcraft_kernel::record_eval().curve(e.parameters()).ok()?;
         let [t0, t1] = e.interval;
         let (a, b) = (c.point(t0)?, c.point(t1)?);
-        let off = |p: Vec3| (p - frame.origin).dot(frame.normal).abs() > tol.max(e.tolerance);
-        if off(a) || off(b) {
+        if off(a, e_tolerance) || off(b, e_tolerance) {
             return None;
         }
         return Some(if forward { triangle(a, b) } else { triangle(b, a) });
     }
-    let c = solidcraft_geom::brep::eval::CurveEval::new(e.parameters()).ok()?;
+    let c = solidcraft_kernel::record_eval().curve(e.parameters()).ok()?;
     let [t0, t1] = e.interval;
     let h = (t1 - t0) / SWEEP_PANELS as f64;
     let mut swept = 0.0;
@@ -147,7 +200,7 @@ fn edge_sweep(body: &Body, edge: usize, forward: bool, frame: &PlaneFrame, tol: 
         let start = t0 + h * panel as f64;
         for (x, w) in GAUSS4 {
             let (p, d) = c.derivs(start + 0.5 * h * (x + 1.0))?;
-            if (p - frame.origin).dot(frame.normal).abs() > tol.max(e.tolerance) {
+            if off(p, e_tolerance) {
                 return None;
             }
             let ((px, py), (dx, dy)) = (frame.point(p), frame.dir(d));
@@ -247,11 +300,11 @@ fn loop_root(loop_of: &[usize], mut edge: usize) -> usize {
 
 /// Whether edge `edge` is a straight line parallel to `axis`.
 fn straight_along(body: &Body, edge: usize, axis: UnitVec3) -> bool {
-    let Some(e) = body.record().edges.get(edge) else { return false };
+    let Some(e) = body.edge_exact(edge) else { return false };
     if !matches!(e.curve, Curve::Line { .. }) {
         return false;
     }
-    let Ok(c) = solidcraft_geom::brep::eval::CurveEval::new(e.parameters()) else { return false };
+    let Ok(c) = solidcraft_kernel::record_eval().curve(e.parameters()) else { return false };
     let [t0, t1] = e.interval;
     let (Some(a), Some(b)) = (c.point(t0), c.point(t1)) else { return false };
     (b - a).normalized().is_some_and(|d| d.dot(axis.vec()).abs() >= 1.0 - 1e-9)
@@ -318,30 +371,23 @@ fn cylinder_band(body: &Body, mesh: &Mesh, patch: &[usize], origin: Vec3, axis: 
     Some(radius * low_turn * height)
 }
 
-/// The area of a sphere: 4πr², when the body is the whole of it.
-fn sphere(body: &Body, patch: &[usize], radius: f64) -> Option<f64> {
-    if !(radius.is_finite() && radius > 0.0) {
+/// The area of a patch of faces on one curved surface: the sum of its faces' exact areas, each
+/// from the kernel ([`face_area`]). Every face must lie on the first face's surface within `tol`
+/// inside the body's box ([`solidcraft_kernel::same_surface`]); `None` otherwise, or where the
+/// kernel gives a face no area. The display mesh's chords run inside the curve, so its sum
+/// falls short (#22556, #32385).
+fn surface_faces(body: &Body, patch: &[usize], tol: f64) -> Option<f64> {
+    if !(tol.is_finite() && tol > 0.0) {
         return None;
     }
-    // The whole patch lies on one sphere.
-    for f in patch {
-        match solidcraft_kernel::face_surface(body, *f)? {
-            FaceSurface::Sphere { radius: r, .. } if (r - radius).abs() <= radius * 1e-6 => {}
-            _ => return None,
-        }
-    }
-    // The body is the whole sphere: every face of it lies on that sphere and the patch
-    // holds them all. A body with a face of its own (a sphere that was cut) is a piece of
-    // the sphere, whose area this does not work out: the measure of the mesh stands in
-    // for it.
-    for f in 0..body.record().faces.len() {
-        match solidcraft_kernel::face_surface(body, f)? {
-            FaceSurface::Sphere { radius: r, .. } if (r - radius).abs() <= radius * 1e-6 => {}
-            _ => return None,
-        }
-        if !patch.contains(&f) {
+    let first = solidcraft_kernel::face_surface(body, *patch.first()?)?;
+    let region = body.exact_bounds().unwrap_or_else(|_| body.outline_bounds());
+    let mut total = 0.0;
+    for &face in patch {
+        if !solidcraft_kernel::same_surface(&first, &solidcraft_kernel::face_surface(body, face)?, tol, &region) {
             return None;
         }
+        total += face_area(body, face)?;
     }
-    Some(4.0 * PI * radius * radius)
+    (total.is_finite() && total > 0.0).then_some(total)
 }

@@ -22,23 +22,28 @@
 //! the dialog would send from a picked place move the axis but not the section.
 
 use std::cell::RefCell;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
+use cad_values::Vec3;
 use serde_json::Value;
-use solidcore_record::Vec3;
 use solidcraft_engine::doc::expr::Kind as ValueKind;
 use solidcraft_engine::geom::prelude::*;
 
 use solidcraft_engine::Sel;
 
-use super::{PlaceSource, Spec, circle, face_pick, rect, vec3_of};
+use super::{PlaceSource, Spec, circle, face_pick, rect};
 use crate::SolveApp;
 use crate::dialogs::{Dialog, Kind};
 use crate::viewport::Hit;
 
 pub(super) static SPEC: Spec = Spec {
     name: "primitive",
-    serves: |app, d| super::on(app) && matches!(d.kind, Kind::Primitive { .. }) && !coil_with_profile(d),
+    serves: |app, d| {
+        super::on(app)
+            && matches!(d.kind, Kind::Primitive { .. })
+            && !coil_with_profile(d)
+            && !(matches!(d.kind, Kind::Primitive { cmd: "solid.coil", .. }) && d.active == 1)
+    },
     snap_commands: &[],
     move_tip: "Drag to place it on another face.",
     many: false,
@@ -54,14 +59,15 @@ pub(super) static SPEC: Spec = Spec {
 type FacePlane = (Vec3, Vec3, [Vec3; 2]);
 
 thread_local! {
-    /// The planes of the planar faces of the model state last asked about, found once per state.
-    static PLANES: RefCell<(Option<Arc<solidcraft_engine::doc::ModelState>>, Arc<Vec<FacePlane>>)> = RefCell::new((None, Arc::new(Vec::new())));
+    /// The planes of the planar faces of the model state last asked about (held weakly: a closed
+    /// design's is freed), found once per state.
+    static PLANES: RefCell<(Weak<solidcraft_engine::doc::ModelState>, Arc<Vec<FacePlane>>)> = RefCell::new((Weak::new(), Arc::new(Vec::new())));
 }
 
 /// The planes of the model's planar faces.
 fn planes(app: &SolveApp) -> Arc<Vec<FacePlane>> {
     let st = crate::open_meshing::session_world(&app.session);
-    if let Some(known) = PLANES.with(|c| c.borrow().0.as_ref().filter(|k| Arc::ptr_eq(k, &st)).map(|_| c.borrow().1.clone())) {
+    if let Some(known) = PLANES.with_borrow(|(of, known)| std::ptr::eq(of.as_ptr(), Arc::as_ptr(&st)).then(|| known.clone())) {
         return known;
     }
     let found: Vec<FacePlane> = st
@@ -85,13 +91,13 @@ fn planes(app: &SolveApp) -> Arc<Vec<FacePlane>> {
         })
         .collect();
     let found = Arc::new(found);
-    PLANES.with(|c| *c.borrow_mut() = (Some(st), found.clone()));
+    PLANES.with(|c| *c.borrow_mut() = (Arc::downgrade(&st), found.clone()));
     found
 }
 
 /// Is this a Coil whose section comes from a sketch (its Profile input holds something)?
 fn coil_with_profile(d: &Dialog) -> bool {
-    matches!(&d.kind, Kind::Primitive { cmd: "solid.coil", .. }) && d.inputs.iter().any(|i| !i.items.is_empty())
+    matches!(&d.kind, Kind::Primitive { cmd: "solid.coil", .. }) && d.inputs.first().is_some_and(|i| !i.items.is_empty())
 }
 
 /// A size field's value (mm), zero when it is missing or does not evaluate, read as OK reads it
@@ -171,20 +177,71 @@ fn box_frame(app: &SolveApp, d: &Dialog) -> Option<(Vec3, Vec3)> {
     Some((side(n), n))
 }
 
+fn coil_reference_frame(app: &SolveApp, value: &Value) -> Option<(Vec3, Vec3)> {
+    use solidcraft_engine::doc::{AxisRef, construct};
+    let s = &app.session;
+    let reference = solidcraft_engine::view::coil_axis_reference(s, value)?;
+    match &reference {
+        AxisRef::Line { origin, .. } => {
+            let origin = s.doc.eval_point(origin).ok()?;
+            let direction = serde_json::from_value::<solidcraft_engine::schema::AxisDir>(value.get("dir")?.clone()).ok()?;
+            Some((origin, direction.0))
+        }
+        // A dialog pick of a placement's edge: the marker stands where a fresh pick of it would.
+        AxisRef::Model { geo: geo @ construct::GeoRef::PlacedEdge { .. } } => {
+            let (body, index, point) = construct::placed_edge_pick(&s.placed_document(), &s.model.state(), geo)?;
+            crate::dialogs::coil_axis_preview(app, &Sel::Edge { body, index, point })
+        }
+        AxisRef::Model { geo } => construct::model_axis_in(Some(&s.doc), &crate::open_meshing::session_world(s), geo, 0).ok(),
+        AxisRef::Construction { feature } => {
+            let geo = construct::GeoRef::Axis { feature: *feature };
+            construct::model_axis_in(Some(&s.doc), &crate::open_meshing::session_world(s), &geo, 0).ok()
+        }
+        _ => crate::dialogs::axis_of(app, &crate::dialogs::axis_reference_pick(s, &reference, None)?),
+    }
+}
+
 fn frame(app: &SolveApp, d: &Dialog) -> Option<(Vec3, Vec3)> {
     let Kind::Primitive { cmd, at, .. } = &d.kind else { return None };
-    let axis = || d.extra.get("axis").and_then(vec3_of).and_then(|a| a.normalized()).unwrap_or(Vec3::Z);
+    let axis = || {
+        d.extra
+            .get("axis")
+            .and_then(|v| serde_json::from_value::<solidcraft_engine::schema::AxisDir>(v.get("dir").unwrap_or(v).clone()).ok())
+            .map(|a| a.0)
+            .unwrap_or(Vec3::Z)
+    };
+    if *cmd == "solid.coil" {
+        let picked = d
+            .inputs
+            .get(1)
+            .and_then(|input| input.items.first())
+            .and_then(|sel| crate::dialogs::coil_axis_preview(app, sel))
+            .or_else(|| d.extra.get("axis").and_then(|axis| coil_reference_frame(app, axis)));
+        let (origin, direction) = picked.unwrap_or_else(|| {
+            let origin = d
+                .extra
+                .get("axis")
+                .and_then(|v| v.get("origin"))
+                .and_then(|v| expr_point(app, v))
+                .or_else(|| at.map(|(p, _)| p))
+                .unwrap_or_else(|| d.extra.get("base").and_then(|v| expr_point(app, v)).unwrap_or(Vec3::ZERO));
+            let direction = if d.extra.contains_key("axis") { axis() } else { at.and_then(|(_, n)| n).unwrap_or(Vec3::Z) };
+            (origin, direction)
+        });
+        let reversed = d.extra.get("reversed").and_then(Value::as_bool).unwrap_or(false);
+        return Some((origin, if reversed { -direction } else { direction }));
+    }
     match (*cmd, at) {
         (_, Some((p, Some(n)))) => return Some((*p, *n)),
-        // A box at a vertex or on a curved face is centred on the point: the marker at its bottom.
-        ("solid.box", Some((p, None))) => return Some((*p - Vec3::Z * (box_size(app, d).z * 0.5), Vec3::Z)),
+        // A box or wedge at a vertex or on a curved face is centred on the point: the marker at its bottom.
+        ("solid.box" | "solid.wedge", Some((p, None))) => return Some((*p - Vec3::Z * (box_size(app, d).z * 0.5), Vec3::Z)),
         // No face to stand on: the axis it is made along, the stored one or the command's.
         ("solid.cylinder" | "solid.coil" | "solid.cone", Some((p, None))) => return Some((*p, axis())),
         (_, Some((p, None))) => return Some((*p, Vec3::Z)),
         (_, None) => {}
     }
     match *cmd {
-        "solid.box" => box_frame(app, d),
+        "solid.box" | "solid.wedge" => box_frame(app, d),
         "solid.cylinder" | "solid.coil" | "solid.cone" => Some((d.extra.get("base").and_then(|v| expr_point(app, v)).unwrap_or(Vec3::ZERO), axis())),
         _ => Some((d.extra.get("center").and_then(|v| expr_point(app, v)).unwrap_or(Vec3::ZERO), Vec3::Z)),
     }
@@ -234,18 +291,25 @@ fn move_to(app: &SolveApp, d: &mut Dialog, hits: &[Hit], _: usize) -> bool {
         _ => String::new(),
     });
     let Kind::Primitive { cmd, at, .. } = &mut d.kind else { return false };
+    if *cmd == "solid.coil" && n.is_some() {
+        // A new placement face sets the axis; the field can override it afterwards.
+        d.extra.remove("axis");
+        if let Some(input) = d.inputs.get_mut(1) {
+            input.items.clear();
+        }
+    }
     match *cmd {
         "solid.cone" | "solid.coil" if n.is_none() => return false,
-        "solid.box" => {
+        "solid.box" | "solid.wedge" => {
             if at.is_none() {
-                // Typed fields stand the box square to the world: on a curved face, the way out of
-                // it at the point; a tilted face or a curved one whose way out there is off the
-                // axes, which has no outline for it, does not take it.
+                // Typed fields stand the box or wedge square to the world: on a curved face, the way
+                // out of it at the point; a tilted face or a curved one whose way out there is off
+                // the axes, which has no outline for it, does not take it.
                 let n = n.or_else(|| solidcraft_engine::doc::hole_direction_at(&crate::open_meshing::session_world(s), p, &[]).map(|d| -d));
                 if n.is_some_and(|n| !STANDS_ON.iter().any(|axis| square_to(n, *axis))) {
                     return false;
                 }
-                crate::primitive_placement::dropped(s, &mut d.extra, p, n.unwrap_or(Vec3::Z), sz, [&texts[0], &texts[1], &texts[2]]);
+                crate::primitive_placement::dropped(s, cmd, &mut d.extra, p, n.unwrap_or(Vec3::Z), sz, [&texts[0], &texts[1], &texts[2]]);
             } else {
                 *at = Some((p, n));
             }
@@ -267,7 +331,7 @@ fn move_to(app: &SolveApp, d: &mut Dialog, hits: &[Hit], _: usize) -> bool {
 /// radius of its place), for the dialog to take it as usual.
 pub(super) fn pick_held(app: &SolveApp, d: &mut Dialog, sel: &Sel) -> bool {
     let s = &app.session;
-    if !matches!(d.kind, Kind::Primitive { cmd: "solid.cylinder", .. }) || d.active != 0 {
+    if !matches!(d.kind, Kind::Primitive { cmd, .. } if crate::hole_refs::stands(cmd)) || d.active != 0 {
         return false;
     }
     let Sel::Face { body, index, point } = sel else { return false };
@@ -287,7 +351,7 @@ pub(super) fn pick_held(app: &SolveApp, d: &mut Dialog, sel: &Sel) -> bool {
 fn footprint(app: &SolveApp, d: &Dialog, base: Vec3, n: Vec3) -> Vec<Vec3> {
     let Kind::Primitive { cmd, .. } = &d.kind else { return Vec::new() };
     match *cmd {
-        "solid.box" => {
+        "solid.box" | "solid.wedge" => {
             let sz = box_size(app, d) * 0.5;
             if square_to(n, Vec3::Z) {
                 rect(base, n, Vec3::X, sz.x, sz.y)

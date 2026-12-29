@@ -1,0 +1,164 @@
+{
+  "scope": "real retained Opus bonded geometry chosen on GPU; separate synthetic aligned-box GGX ImageHost render",
+  "application_render_enabled": false,
+  "original_asset_modified": false,
+  "original_scene_rendered": false,
+  "original_indices_assigned": false,
+  "original_glass_triangles": 6728,
+  "original_carrier_triangles": 12,
+  "frozen_retained_payloads_match": true,
+  "capture_orders_per_geometry_backend": 2,
+  "single_scatter_only": true,
+  "numerical_quadrature_discretization_error": 1e-10,
+  "gallery_sha256": "08e45fc6ce6a71619b7b836c6dc2f2bec1c61770365e82002a1d588c2692f69b",
+  "backends": {
+    "radeon": {
+      "real_geometry": {
+        "certified_patch_primitives": 100,
+        "owned_native_hits": 100,
+        "nonpatch_native_hits": 32,
+        "combined_glass_first": 93,
+        "combined_carrier_first": 39,
+        "reversed_input_first_kind_matches": true,
+        "both_orders_reconcile_to_same_certified_event": true,
+        "both_orders_gpu_arbitrated_bond_hits": 200,
+        "gpu_nonbond_controls_per_order": 32,
+        "angled_patch_hits_per_order": [
+          100,
+          100,
+          100
+        ],
+        "nearer_blocker_refusals_per_order": 16,
+        "unchanged_prior_exports": 52
+      },
+      "synthetic_geometry": {
+        "certified_patch_primitives": 6,
+        "owned_native_hits": 2,
+        "nonpatch_native_hits": 32,
+        "combined_glass_first": 33,
+        "combined_carrier_first": 1,
+        "reversed_input_first_kind_matches": true,
+        "both_orders_reconcile_to_same_certified_event": true,
+        "both_orders_gpu_arbitrated_bond_hits": 4,
+        "gpu_nonbond_controls_per_order": 32,
+        "angled_patch_hits_per_order": [
+          2,
+          2,
+          2
+        ],
+        "nearer_blocker_refusals_per_order": 2
+      },
+      "rough_image_validation": {
+        "matched-normal": {
+          "observed": [
+            0.6501903629585286,
+            0.46336619820649505,
+            0.3105660802546481
+          ],
+          "expected": [
+            0.6499763632421984,
+            0.46321371014529145,
+            0.3104634320954594
+          ],
+          "max_absolute_error": 0.0002139997163301821
+        },
+        "matched-oblique": {
+          "observed": [
+            0.6430263964968617,
+            0.45842468811461,
+            0.3081675568479113
+          ],
+          "expected": [
+            0.6427108757325827,
+            0.45820026510743156,
+            0.3080192075541379
+          ],
+          "max_absolute_error": 0.000315520764278987
+        },
+        "reflected_glass_attenuation": {
+          "minimum_pixel_delta": 0.019732773303985596,
+          "mean_channel_deltas": [
+            0.3103337585926056,
+            0.14033269882202148,
+            0.03269709646701813
+          ]
+        },
+        "wide_changed_pixels_vs_polished": 1260
+      }
+    },
+    "software": {
+      "real_geometry": {
+        "certified_patch_primitives": 100,
+        "owned_native_hits": 100,
+        "nonpatch_native_hits": 32,
+        "combined_glass_first": 94,
+        "combined_carrier_first": 38,
+        "reversed_input_first_kind_matches": true,
+        "both_orders_reconcile_to_same_certified_event": true,
+        "both_orders_gpu_arbitrated_bond_hits": 200,
+        "gpu_nonbond_controls_per_order": 32,
+        "angled_patch_hits_per_order": [
+          100,
+          100,
+          100
+        ],
+        "nearer_blocker_refusals_per_order": 16,
+        "unchanged_prior_exports": 52
+      },
+      "synthetic_geometry": {
+        "certified_patch_primitives": 6,
+        "owned_native_hits": 2,
+        "nonpatch_native_hits": 32,
+        "combined_glass_first": 33,
+        "combined_carrier_first": 1,
+        "reversed_input_first_kind_matches": true,
+        "both_orders_reconcile_to_same_certified_event": true,
+        "both_orders_gpu_arbitrated_bond_hits": 4,
+        "gpu_nonbond_controls_per_order": 32,
+        "angled_patch_hits_per_order": [
+          2,
+          2,
+          2
+        ],
+        "nearer_blocker_refusals_per_order": 2
+      },
+      "rough_image_validation": {
+        "matched-normal": {
+          "observed": [
+            0.6501903792086523,
+            0.46336621075752193,
+            0.31056608823200804
+          ],
+          "expected": [
+            0.6499763632421984,
+            0.46321371014529145,
+            0.3104634320954594
+          ],
+          "max_absolute_error": 0.00021401596645387322
+        },
+        "matched-oblique": {
+          "observed": [
+            0.6430264029520913,
+            0.4584246943049948,
+            0.30816755993510014
+          ],
+          "expected": [
+            0.6427108757325827,
+            0.45820026510743156,
+            0.3080192075541379
+          ],
+          "max_absolute_error": 0.00031552721950867113
+        },
+        "reflected_glass_attenuation": {
+          "minimum_pixel_delta": 0.019732728600502014,
+          "mean_channel_deltas": [
+            0.3103336989879608,
+            0.1403326839208603,
+            0.03269706293940544
+          ]
+        },
+        "wide_changed_pixels_vs_polished": 1260
+      }
+    }
+  }
+}

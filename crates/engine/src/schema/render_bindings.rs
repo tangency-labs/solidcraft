@@ -25,7 +25,8 @@ fn no_change() -> Value {
 /// The fields of a render setup, as `render.settings.get` gives them. A `set` patch may give up
 /// to 13 of them; `patched_settings` reads the patched setup as a `RenderSetup`, which refuses any
 /// other key.
-const SETUP_FIELDS: &[&str] = &[
+#[doc(hidden)]
+pub const SETUP_FIELDS: &[&str] = &[
     "backend",
     "mode",
     "camera",
@@ -184,7 +185,7 @@ pub struct SurfaceBindParams {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SurfaceUnbindParams {
-    /// The render setup.
+    /// The saved render setup. A name that no setup has is refused.
     pub name: String,
     #[schemars(schema_with = "target_schema")]
     pub target: RenderBodyTarget,
@@ -275,7 +276,3 @@ pub struct OpticsUnbound {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
 }
-
-#[cfg(test)]
-#[path = "render_bindings_tests.rs"]
-mod tests;

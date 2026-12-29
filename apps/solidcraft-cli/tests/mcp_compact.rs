@@ -2,14 +2,14 @@
 //! server's tools are as they always were.
 
 use std::io::Write;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 use serde_json::{Value, json};
 
 /// `inspect_design`'s input schema as `solidcraft-cli mcp` with `args` and `env` lists it, or
 /// the server's stderr when it does not start.
 fn inspect_schema(args: &[&str], env: Option<&str>) -> Result<Value, String> {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_solidcraft-cli"));
+    let mut cmd = crate::cli_support::command();
     // --headless: never bridge to (and read the preference of) an app the developer has running.
     cmd.args(["mcp", "--headless", "--allow-any-path"]).args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
     match env {
@@ -35,12 +35,15 @@ fn inspect_schema(args: &[&str], env: Option<&str>) -> Result<Value, String> {
 fn compact_output_is_off_unless_asked() {
     let plain = inspect_schema(&[], None).unwrap();
     assert_eq!(plain["properties"]["sketches"]["type"], "boolean", "{plain}");
-    assert_eq!(plain["properties"]["bodies"]["type"], json!(["boolean", "string"]), "no list of names: {plain}");
+    assert_eq!(plain["properties"]["bodies"]["anyOf"], json!([{"type": "boolean"}, {"type": "string"}]), "no list of names: {plain}");
     assert_eq!(inspect_schema(&[], Some("0")).unwrap(), plain);
 
     for (args, env) in [(&["--compact"][..], None), (&[][..], Some("1")), (&[][..], Some("true"))] {
         let compact = inspect_schema(args, env).unwrap();
-        assert!(compact["properties"]["bodies"]["type"].as_array().is_some_and(|t| t.contains(&json!("array"))), "{args:?} {env:?}: {compact}");
+        assert!(
+            compact["properties"]["bodies"]["anyOf"].as_array().is_some_and(|t| t.contains(&json!({"type": "array", "items": {"type": "string"}}))),
+            "{args:?} {env:?}: {compact}"
+        );
     }
 
     let e = inspect_schema(&[], Some("maybe")).unwrap_err();

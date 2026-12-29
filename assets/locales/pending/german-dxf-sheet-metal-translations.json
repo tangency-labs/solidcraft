@@ -1,0 +1,8 @@
+{
+  "de": {
+    "Offset": "Versatz",
+    "ui.insert_keep_z": "Z-Koordinate beibehalten (3D-Skizze)",
+    "ui.insert_keep_z_tip": "Importiert die DXF-Datei dreidimensional: Linien, Punkte und Polylinien behalten ihre Z-Koordinaten. Linien und Polylinien werden als 3D-Liniensegmente importiert, Punkte als einzelne Punkte. Wird gerade keine Skizze bearbeitet, wird für jeden Layer eine eigene 3D-Skizze erstellt. Wird bereits eine Skizze bearbeitet, werden alle Layer in diese Skizze importiert und die Skizze wird in eine 3D-Skizze umgewandelt. Bögen, Kreise, Splines und Texte werden nicht importiert. Ist die Option deaktiviert, wird die Zeichnung auf die Skizzenebene projiziert.",
+    "ui.sheet_jog.measure": "Messbezug"
+  }
+}

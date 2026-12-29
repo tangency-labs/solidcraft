@@ -1,5 +1,5 @@
+use crate::drawing::measure::{LinearDirection, Reading};
 use serde_json::json;
-use solidcraft_geom::drawing_measure::{LinearDirection, Reading};
 use solidcraft_geom::drawing_sheet::{Margins, Orientation, PaperSize, SheetSize};
 use solidcraft_geom::drawing_view::{NamedView, ProjectedSide};
 use solidcraft_geom::paper::line::LineGroup;
@@ -49,6 +49,9 @@ pub(crate) fn plate() -> Drawing {
         documents: Some(SheetComponent { source: plate_id, component: 0 }),
         excluded: Excluded { count: false, print: true },
         line_group: None,
+        terminator: None,
+        saved_zones: false,
+        scale: None,
     }));
     Arc::make_mut(&mut d.sheets[0]).documents = Some(SheetComponent { source: plate_id, component: 7 });
     Arc::make_mut(&mut d.properties).set(crate::metadata::Owner::Design, "author", json!("Jane Doe")).unwrap();
@@ -56,7 +59,19 @@ pub(crate) fn plate() -> Drawing {
     let (assembly, bolt_sheet) = (d.sheets[0].id, d.sheets[1].id);
     let mut add = |d: &mut Drawing, sheet, kind, place, settings, reference_shown_percent| {
         let id = d.allocate_id(&mut id_source).unwrap();
-        d.add_views([Arc::new(View { id, sheet, kind, place, settings, reference_shown_percent, label: None })]);
+        d.add_views([Arc::new(View {
+            id,
+            sheet,
+            kind,
+            place,
+            settings,
+            reference_shown_percent,
+            centre_marks: None,
+            breaks: None,
+            label: None,
+            rotation: 0.0,
+            name: String::new(),
+        })]);
         id
     };
     let half = ViewOverrides { scale: Some("1:2".parse().unwrap()), ..ViewOverrides::default() };
@@ -70,12 +85,17 @@ pub(crate) fn plate() -> Drawing {
     let iso = ViewKind::Base { source: plate_id, view: ViewDirection::Named(NamedView::IsoFrontRight) };
     let full_size = ViewOverrides { scale: Some("1:1".parse().unwrap()), tangent_edges: Some(TangentEdges::Show), ..ViewOverrides::default() };
     add(&mut d, bolt_sheet, iso, ViewPlace::At([105.0, 148.5]), full_size, 5.0);
-    let corner = |edges: [&str; 2]| ModelPoint {
-        body: "Plate".into(),
-        origin_feature: 1,
-        edges: edges.map(String::from).to_vec(),
-        centre: false,
-        path: Vec::new(),
+    let corner = |edges: [&str; 2]| {
+        ModelPoint::Body(crate::drawing::dimension::BodyPoint {
+            body: "Plate".into(),
+            origin_feature: 1,
+            edges: edges.map(String::from).to_vec(),
+            centre: false,
+            end_of_first: None,
+            extreme: None,
+            extreme_along: None,
+            path: Vec::new(),
+        })
     };
     let edge = |name: &str| ModelEdge { body: "Plate".into(), origin_feature: 1, name: name.into(), path: vec![3, 7] };
     let measures = [
@@ -86,7 +106,7 @@ pub(crate) fn plate() -> Drawing {
             reading: Reading::Projected,
         },
         DimensionKind::Length { edge: edge("F1:front|F1:top"), direction: LinearDirection::Along(Vec2::new(1.0, 1.0)), reading: Reading::Projected },
-        DimensionKind::Angle { a: edge("F1:front|F1:top"), b: edge("F2:chamfer|F1:front"), reading: Reading::True, other_side: true },
+        DimensionKind::Angle { a: edge("F1:front|F1:top").into(), b: edge("F2:chamfer|F1:front").into(), reading: Reading::True, other_side: true },
     ];
     let texts = [(TextPlace::Centred, None), (TextPlace::At([0.0, -20.0]), None), (TextPlace::At([12.5, 30.0]), Some("≈45°".to_string()))];
     for (kind, (text, override_text)) in measures.into_iter().zip(texts) {
@@ -99,14 +119,37 @@ pub(crate) fn plate() -> Drawing {
             text,
             decimals: 1,
             override_text,
+            tolerance: None,
+            role: Default::default(),
             last_good: None,
             from_model: None,
+            text_height: None,
+            length_format: None,
+            alternate_unit: None,
+            first_end: None,
+            second_end: None,
+            extension_from_point: false,
         })]);
     }
     let id = d.allocate_id(&mut id_source).unwrap();
-    d.balloons.add([Arc::new(Balloon { id, view: front, edge: edge("F1:front|F1:top"), at: [60.0, 45.0], parts_list: None })]);
+    d.balloons.add([Arc::new(Balloon {
+        id,
+        view: front,
+        edge: edge("F1:front|F1:top"),
+        at: [60.0, 45.0],
+        parts_list: None,
+        along: None,
+        tip: None,
+    })]);
     d.validate().unwrap();
     d
+}
+
+/// The drawing SolidCraft 0.69.0 saved (`asme-zone-strip-0.69.0.sc`), as its file has it: one ANSI B
+/// sheet with the built-in title block and the part template's words over two of its cells.
+pub(crate) fn saved_by_0_69_0() -> Value {
+    let design: Value = serde_json::from_str(include_str!("../../engine/src/tests/fixtures/asme-zone-strip-0.69.0.sc")).unwrap();
+    design["drawings"][0].clone()
 }
 
 /// One A4 sheet that documents nothing, no sources: the base the caps grow from.
@@ -133,6 +176,45 @@ fn refused(d: &Drawing, edit: impl FnOnce(&mut Value)) -> String {
     let mut v = file(d);
     edit(&mut v);
     refusal(&v)
+}
+
+/// An ANSI sheet's border stays where the default zones put it until the drawing is set to ASME, whose
+/// wider strip then moves only the drawing border in. A drafting profile saved with the drawing goes
+/// before that setting. (A drawing 0.69.0 saved as ASME keeps its border:
+/// `an_asme_drawing_saved_by_0_69_0_keeps_its_border_until_asme_is_set_again`, in the engine.)
+#[test]
+fn saved_ansi_borders_only_move_for_explicit_asme_zones() {
+    use crate::drafting_profile::DraftingProfile;
+    use solidcraft_geom::drawing_sheet::LabelAlign;
+
+    let mut drawing = bare();
+    let sheet = Arc::make_mut(&mut drawing.sheets[0]);
+    sheet.sheet = drawing_sheet::Sheet::standard(PaperSize::AnsiB, Orientation::Landscape);
+    sheet.border = Some(DrawingBorderProfile::iso());
+
+    let assert_zone_cap = |layout: &SheetLayout, cap_mm| {
+        let labels = layout.frame_labels();
+        assert!(labels.iter().any(|label| label.align == LabelAlign::Centre));
+        assert!(labels.iter().filter(|label| label.align == LabelAlign::Centre).all(|label| label.cap_mm == cap_mm));
+    };
+    let original = sheet.border_layout().unwrap().unwrap();
+    let saved = read(&file(&drawing)).unwrap();
+    let sheet = &saved.sheets[0];
+    assert_eq!(saved.sheet_border_layout(sheet).unwrap().as_ref(), Some(&original));
+    assert_eq!(saved.sheet_drawing_space(sheet).unwrap(), original.drawing_border);
+    assert_zone_cap(&original, 3.5);
+
+    drawing.gdt_standard = Some(solidcraft_geom::gdt::Standard::AsmeY14_5_2018);
+    let saved = read(&file(&drawing)).unwrap();
+    let sheet = &saved.sheets[0];
+    let asme = saved.sheet_border_layout(sheet).unwrap().unwrap();
+    assert!(asme.drawing_border.min.x > original.drawing_border.min.x);
+    assert_eq!(asme.grid_border, original.grid_border);
+    assert_zone_cap(&asme, 6.0);
+
+    drawing.drafting_profile = Some(DraftingProfile::default());
+    let saved = read(&file(&drawing)).unwrap();
+    assert_eq!(saved.sheet_border_layout(&saved.sheets[0]).unwrap().as_ref(), Some(&original));
 }
 
 /// A drawing reads back as it was saved, and save, open and save again writes the same bytes, as
@@ -363,6 +445,24 @@ fn a_drawings_line_group_is_always_saved_and_an_older_one_reads_0_5() {
     }
 }
 
+/// A drawing always saves its dimension text height, so a later default never changes it, and an
+/// older drawing, which saved none, reads 3.5; anything but a height in 1 to 50 mm is refused.
+#[test]
+fn a_drawings_text_height_is_always_saved_and_an_older_one_reads_3_5() {
+    let d = bare();
+    let v = file(&d);
+    assert_eq!(v["text_height"], json!(3.5));
+    let mut older = v.clone();
+    older.as_object_mut().unwrap().remove("text_height");
+    assert_eq!(read(&older).unwrap().text_height, 3.5);
+    let mut taller = v;
+    taller["text_height"] = json!(7.0);
+    assert_eq!(read(&taller).unwrap().text_height, 7.0);
+    for hostile in [json!(0.5), json!(50.5), json!(null), json!("3.5"), json!([3.5])] {
+        assert_ne!(refused(&d, |v| v["text_height"] = hostile.clone()), "read", "{hostile}");
+    }
+}
+
 /// A sheet saves a line group only when it sets one of its own; otherwise it follows the drawing's.
 #[test]
 fn a_sheets_line_group_is_saved_only_when_it_sets_one() {
@@ -416,7 +516,15 @@ fn full_block() -> TitleBlock {
     use solidcraft_geom::cell::{Content, Fit, HAlign, Part};
     let cell = |i: usize| {
         let (x, y) = ((i % 8) as f64 * 20.0 - 160.0, (i / 8) as f64 * 6.75);
-        let value = TextCell { content: Content(vec![Part::Text("-".into())]), cap_mm: 2.5, align: HAlign::Left, fit: Fit::default(), image: None };
+        let value = TextCell {
+            content: Content(vec![Part::Text("-".into())]),
+            cap_mm: 2.5,
+            align: HAlign::Left.into(),
+            fit: Fit::default(),
+            image: None,
+            mass_unit: None,
+            date_format: false,
+        };
         Cell { name: format!("cell_{i}"), rect_mm: [x, y, x + 20.0, y + 6.75], label: None, kind: CellKind::Text(value) }
     };
     TitleBlock { size_mm: Vec2::new(160.0, 54.0), outline_line_mm: 0.7, cell_line_mm: 0.35, cells: (0..64).map(cell).collect() }
@@ -462,7 +570,7 @@ fn a_sheets_title_block_outline() {
     assert_eq!(d.sheets[0].title_block_outline().unwrap(), None);
     Arc::make_mut(&mut d.sheets[0]).title_block = Some(solidcraft_geom::title_block::default_block());
     let outline = d.sheets[0].title_block_outline().unwrap().unwrap();
-    assert_eq!((outline.min, outline.max), (Vec2::new(230.0, 10.0), Vec2::new(410.0, 59.0)));
+    assert_eq!((outline.min, outline.max), (Vec2::new(240.0, 10.0), Vec2::new(410.0, 55.0)));
 }
 
 /// The most a drawing's blocks can ask of every edit's check: 1000 sheets, each with a 64-cell block.
@@ -567,7 +675,7 @@ fn damaged_files_are_refused_and_never_patched() {
     let unknown: [fn(&mut Value); 8] = [
         |v| v["annotations"] = json!([]),
         |v| v["sources"][0]["name"] = json!("Plate"),
-        |v| v["sheets"][0]["scale"] = json!(1),
+        |v| v["sheets"][0]["zoom"] = json!(1),
         |v| v["sheets"][0]["sheet"]["colour"] = json!("white"),
         |v| v["sheets"][0]["border"]["style"] = json!("iso"),
         |v| v["sheets"][0]["documents"]["view"] = json!(1),
@@ -850,7 +958,11 @@ fn a_design_keeps_its_drawings_inline_in_plain_json() {
     assert_eq!(crate::Document::from_json(&saved).unwrap().to_json(), saved, "save, open, save: the same bytes");
     let v: Value = serde_json::from_str(&saved).unwrap();
     assert_eq!(v["drawings"][3], file(&plate()));
-    assert!(v["format_pending"].as_array().is_some_and(|names| names.contains(&json!("drawings"))), "{}", v["format_pending"]);
+    // Drawings in a design are a change of design format 59 (folded for 0.45.0-rc.1): a design
+    // that holds drawings is written at 59 or later, and no longer names the change as pending.
+    let format = v["format"].as_str().and_then(crate::format::version_of);
+    assert!(format.is_some_and(|n| n >= 59), "{}", v["format"]);
+    assert!(!v["format_pending"].as_array().is_some_and(|names| names.contains(&json!("drawings"))), "{}", v["format_pending"]);
     let empty: Value = serde_json::from_str(&crate::Document::new("Plate").to_json()).unwrap();
     assert_eq!(empty.get("drawings"), None);
 }
@@ -980,16 +1092,17 @@ fn a_newer_builds_drawing_opens_and_keeps_what_it_cant_read() {
     // A field and a second sheet it can't read stay out, named, and go back.
     file["future_views"] = json!([{"id": "a"}]);
     let mut future_sheet = file["sheets"][0].clone();
+    future_sheet["id"] = json!(ids::encode(3));
     future_sheet["name"] = json!("Future");
     future_sheet["future_layers"] = json!([1]);
-    file["sheets"].as_array_mut().unwrap().push(future_sheet);
+    file["sheets"].as_array_mut().unwrap().insert(1, future_sheet);
     let opened = Drawing::from_json(&file.to_string()).unwrap();
     assert_eq!(opened.sheets, d.sheets);
     let said = &opened.newer_file.as_ref().unwrap().not_understood;
     assert!(said.iter().any(|what| what.contains("future_views")) && said.iter().any(|what| what.contains("Future")), "{said:?}");
     let again: Value = serde_json::from_str(&opened.to_json().unwrap()).unwrap();
     assert_eq!(again["future_views"], file["future_views"]);
-    assert_eq!(again["sheets"].as_array().unwrap().len(), d.sheets.len() + 1);
+    assert_eq!(again["sheets"], file["sheets"], "an unreadable sheet keeps its place");
     assert_eq!(again["format"], json!(newer));
     // A source of another design's file reads; one it can't read (a field a later build adds) stays
     // out, named by its path, and goes back.
@@ -1006,20 +1119,356 @@ fn a_newer_builds_drawing_opens_and_keeps_what_it_cant_read() {
     assert_eq!(again["sources"].as_array().unwrap().last(), Some(&bolt));
 }
 
+#[test]
+fn a_newer_drawing_loads_its_saved_drafting_profile() {
+    let profile = crate::drafting_profile::DraftingProfile::library().into_iter().find(|p| p.id == "asme_y14_5").unwrap();
+    let profile = serde_json::to_value(profile).unwrap();
+    let mut saved = file(&bare());
+    saved["format"] = json!(DRAWING.format_string(DRAWING.current() + 1));
+    saved["drafting_profile"] = profile.clone();
+
+    let opened = read(&saved).unwrap();
+    assert!(opened.newer_file.is_some(), "the drawing opens through the newer-file reader");
+    // Serialize the editable drawing directly, before the file writer restores unreadable fields.
+    let editable = serde_json::to_value(&opened).unwrap();
+    assert_eq!(editable.get("drafting_profile"), Some(&profile), "the newer-file reader loads the saved drafting profile");
+}
+
+#[test]
+fn a_custom_drafting_profile_keeps_trailing_zeros_outside_mm() {
+    let mut profile = crate::drafting_profile::DraftingProfile {
+        id: "shop_rules".into(),
+        trailing_zeros_outside_mm: true,
+        ..crate::drafting_profile::DraftingProfile::default()
+    };
+    profile.number.trailing_zeros = false;
+    let mut saved = file(&bare());
+    saved["drafting_profile"] = serde_json::to_value(profile).unwrap();
+    let drawing = read(&saved).unwrap();
+
+    assert!(!drawing.dimension_number_format("mm").trailing_zeros);
+    assert!(drawing.dimension_number_format("in").trailing_zeros);
+
+    saved["drafting_profile"]["trailing_zeros_outside_mm"] = json!(false);
+    assert!(!read(&saved).unwrap().dimension_number_format("in").trailing_zeros);
+
+    // An older saved profile without the opt-in still follows its own number format.
+    saved["drafting_profile"].as_object_mut().unwrap().remove("trailing_zeros_outside_mm");
+    assert!(!read(&saved).unwrap().dimension_number_format("in").trailing_zeros);
+
+    let mut built_in = bare();
+    built_in.gdt_standard = Some(solidcraft_geom::gdt::Standard::AsmeY14_5_2018);
+    assert!(!built_in.dimension_number_format("mm").trailing_zeros);
+    assert!(built_in.dimension_number_format("in").trailing_zeros);
+}
+
+#[test]
+fn a_sheet_border_uses_saved_zone_dimensions_not_the_profile_name() {
+    use crate::drafting_profile::{BorderZones, DraftingProfile};
+    use solidcraft_geom::drawing_sheet::LabelAlign;
+
+    let mut drawing = bare();
+    let record = Arc::make_mut(&mut drawing.sheets[0]);
+    record.sheet = drawing_sheet::Sheet::standard(PaperSize::A3, Orientation::Landscape);
+    record.border = Some(DrawingBorderProfile::iso());
+    let base = record.border.unwrap();
+    let iso = base.layout(&record.sheet).unwrap();
+    let profile = DraftingProfile {
+        id: "house_border".into(),
+        border_zones: Some(BorderZones { cap_mm: 6.0, min_cap_mm: 6.0, strip_mm: 10.0, tight_strip_mm: 8.5 }),
+        ..DraftingProfile::default()
+    };
+    drawing.drafting_profile = Some(profile);
+    let opened = read(&file(&drawing)).unwrap();
+    let sheet = &opened.sheets[0];
+    let resolved = opened.sheet_border_layout(sheet).unwrap().unwrap();
+    assert_eq!(sheet.border, Some(base));
+    assert_eq!(resolved.grid_border, iso.grid_border);
+    assert!(resolved.drawing_border.min.x > iso.drawing_border.min.x);
+    let labels = resolved.frame_labels();
+    assert!(labels.iter().any(|label| label.align == LabelAlign::Centre));
+    assert!(labels.iter().filter(|label| label.align == LabelAlign::Centre).all(|label| label.cap_mm == 6.0));
+}
+
+#[test]
+fn a_title_block_keeps_its_space_with_the_tighter_zone_strip() {
+    use solidcraft_geom::drawing_sheet::{LabelAlign, SheetSize};
+    use solidcraft_geom::gdt::Standard;
+
+    let mut drawing = bare();
+    drawing.gdt_standard = Some(Standard::AsmeY14_5_2018);
+    let sheet = Arc::make_mut(&mut drawing.sheets[0]);
+    sheet.sheet = drawing_sheet::Sheet { size: SheetSize::Custom { sides_mm: [205.0, 90.0] }, orientation: Orientation::Landscape };
+    sheet.border = Some(DrawingBorderProfile::iso());
+    sheet.title_block = Some(solidcraft_geom::title_block::iso_7200_block());
+    let original = sheet.border.unwrap().layout(&sheet.sheet).unwrap();
+    let sheet = &drawing.sheets[0];
+    let tight = drawing.sheet_border_layout(sheet).unwrap().unwrap();
+    assert_eq!(tight.drawing_border, original.drawing_border);
+    assert!(drawing.sheet_title_block_layout(sheet).unwrap().is_some());
+    let labels = tight.frame_labels();
+    assert!(labels.iter().any(|label| label.align == LabelAlign::Centre));
+    assert!(labels.iter().filter(|label| label.align == LabelAlign::Centre).all(|label| label.cap_mm == 6.0));
+}
+
+#[test]
+fn newer_drawing_list_elements_are_reported_and_restored() {
+    use table::{Kind, Place, SheetTable};
+
+    let mut with_annotations = plate();
+    let sheet = with_annotations.sheets[0].id;
+    let kind = Kind::Revision;
+    with_annotations.tables.add([Arc::new(SheetTable { id: 52, sheet, table: kind.default_table(), place: Place::At([10.0, 20.0]), kind })]);
+    with_annotations.symbols.add([Arc::new(Symbol {
+        id: 53,
+        name: "Mark".into(),
+        pieces: vec![symbol::Piece::Text {
+            at: [0.0, 0.0],
+            content: serde_json::from_value(json!([{"text": "Mark"}])).unwrap(),
+            cap_mm: None,
+            align: Default::default(),
+        }],
+    })]);
+    let mut annotated = file(&with_annotations);
+    annotated["notes"] = json!([{"id": ids::encode(54), "anchor": {"sheet": ids::encode(sheet)}, "at": [4, 6], "content": [{"text": "Note"}]}]);
+    let (doc, drawing, _) = w38d_record_fixture(false);
+    let filled = file(doc.drawing(drawing).unwrap());
+
+    for (original, key, kind) in [
+        (&annotated, "views", "view"),
+        (&annotated, "dimensions", "dimension"),
+        (&annotated, "balloons", "balloon"),
+        (&annotated, "notes", "note"),
+        (&annotated, "tables", "table"),
+        (&annotated, "symbols", "symbol"),
+        (&filled, "sketches", "sketch"),
+        (&filled, "fills", "fill"),
+        (&filled, "patterns", "pattern"),
+    ] {
+        assert!(read(original).is_ok(), "{key}: {}", refusal(original));
+        let mut future = original.clone();
+        future[key][0]["future_field"] = json!({"mode": "v2", "inset": [2, 5]});
+        assert!(read(&future).is_err(), "{key}");
+        future["format"] = json!(DRAWING.format_string(DRAWING.current() + 1));
+        let opened = read(&future).unwrap_or_else(|why| panic!("{key}: {why}"));
+        let notice = &opened.newer_file.as_ref().unwrap().not_understood;
+        assert!(notice.iter().any(|entry| entry.starts_with(kind)), "{key}: {notice:?}");
+        let round_trip = file(&opened);
+        assert_eq!(round_trip[key], future[key], "{key}");
+        if key == "sketches" {
+            assert!(opened.fills.is_empty());
+            assert_eq!(round_trip["fills"], future["fills"]);
+        }
+    }
+}
+
+#[test]
+fn a_newer_drawing_counts_retained_sources_towards_the_edit_limit() {
+    let mut saved = file(&bare());
+    saved["format"] = json!(DRAWING.format_string(DRAWING.current() + 1));
+    let source = |i: u64| json!({"id": ids::encode(1000 + i), "path": format!("source-{i}.sc")});
+    let mut sources: Vec<_> = (0..MAX_SOURCES as u64).map(source).collect();
+    sources[0]["future_source"] = json!(true);
+    saved["sources"] = json!(sources);
+    let mut opened = read(&saved).unwrap();
+    assert_eq!(opened.sources.len(), MAX_SOURCES - 1);
+    opened.name = "Renamed at the limit".into();
+    assert_eq!(Drawing::from_json(&opened.to_json().unwrap()).unwrap().name, opened.name);
+    opened.sources.push(serde_json::from_value(source(MAX_SOURCES as u64)).unwrap());
+    let expected = format!("sources must be a list of at most {MAX_SOURCES} records");
+    assert!(opened.validate().unwrap_err().to_string().contains(&expected));
+    assert!(opened.to_json().unwrap_err().to_string().contains(&expected));
+}
+
+#[test]
+fn a_newer_drawing_refuses_a_sketch_edit_over_the_combined_entity_budget() {
+    use solidcraft_sketch::{MAX_CONSTRAINTS, MAX_CURVES, MAX_POINTS, Sketch};
+
+    let mut d = bare();
+    d.sketches.push(Arc::new(SheetSketch {
+        id: 1000,
+        owner: Owner::Sheet(d.sheets[0].id),
+        name: "Editable sketch".into(),
+        sketch: Sketch::new(),
+        format: false,
+    }));
+    let mut saved = file(&d);
+    saved["format"] = json!(DRAWING.format_string(DRAWING.current() + 1));
+    // The readable origin and the unknown sketch entities together use the full budget.
+    let mut remaining = MAX_POINTS + MAX_CURVES + MAX_CONSTRAINTS - d.sketches[0].sketch.points.len();
+    for id in 1001.. {
+        if remaining == 0 {
+            break;
+        }
+        let take = remaining.min(MAX_POINTS);
+        saved["sketches"].as_array_mut().unwrap().push(json!({
+            "id": ids::encode(id), "sketch": {"points": vec![Value::Null; take]}, "future_geometry": true
+        }));
+        remaining -= take;
+    }
+
+    let mut open = read(&saved).unwrap();
+    let before = open.to_json().unwrap();
+    let original = open.sheet_sketch(1000).unwrap().clone();
+    let change = |sketch: &mut Sketch| {
+        sketch.add_point(Vec2::new(3.0, 4.0), Some("extra"))?;
+        Ok(())
+    };
+    let error = open.edit_sheet_sketch(&crate::Document::default(), 1000, change).unwrap_err().to_string();
+    assert!(error.contains("drawing sketch entity limit exceeded"), "{error}");
+    assert!(Arc::ptr_eq(open.sheet_sketch(1000).unwrap(), &original));
+    assert_eq!(open.to_json().unwrap(), before);
+    assert_eq!(Drawing::from_json(&before).unwrap().sketches.len(), 1);
+    let mut candidate = (*original).clone();
+    change(&mut candidate.sketch).unwrap();
+    open.sketches[0] = Arc::new(candidate);
+    assert!(open.validate().unwrap_err().to_string().contains("drawing sketch entity limit exceeded"));
+}
+
+#[test]
+fn a_newer_drawing_refuses_a_fill_edit_over_the_combined_region_budget() {
+    let (doc, id, _) = w38d_record_fixture(false);
+    let d = doc.drawing(id).unwrap();
+    let live_pieces: usize = d.fills[0].last_region.loops().map(|boundary| boundary.segs.len()).sum();
+    let mut saved = file(d);
+    saved["format"] = json!(DRAWING.format_string(DRAWING.current() + 1));
+    saved["fills"].as_array_mut().unwrap().push(json!({
+        "id": ids::encode(1000), "future_fill": true,
+        "last_region": {"outer": {"segs": vec![Value::Null; MAX_FILL_REGION_PIECES - live_pieces]}}
+    }));
+    let mut opened = read(&saved).unwrap();
+    assert_eq!(opened.fills.len(), 1);
+    assert_eq!(Drawing::from_json(&opened.to_json().unwrap()).unwrap().fills.len(), 1);
+    let mut another = (*opened.fills[0]).clone();
+    another.id = 1001;
+    opened.fills.push(Arc::new(another));
+    let error = opened.validate().unwrap_err().to_string();
+    assert!(error.contains("raw retained regions exceed"), "{error}");
+}
+
+#[test]
+fn a_newer_drawing_keeps_an_unreadable_sheet_before_its_surviving_neighbour() {
+    let mut saved = file(&bare());
+    saved["format"] = json!(DRAWING.format_string(DRAWING.current() + 1));
+    let a = saved["sheets"][0].clone();
+    let mut future = a.clone();
+    future["id"] = json!(ids::encode(1000));
+    future["name"] = json!("Future");
+    future["future_layers"] = json!([1]);
+    let mut b = a.clone();
+    b["id"] = json!(ids::encode(1001));
+    b["name"] = json!("B");
+    saved["sheets"] = json!([a, future, b]);
+    let mut opened = read(&saved).unwrap();
+    let first = opened.sheets[0].id;
+    opened.remove_sheet(first);
+    assert_eq!(file(&opened)["sheets"], json!([future, b]));
+    assert_eq!(Drawing::from_json(&opened.to_json().unwrap()).unwrap().sheets[0].name, "B");
+}
+
+#[test]
+fn a_newer_drawing_withholds_an_unsupported_sketch_and_its_fill() {
+    let (doc, id, _) = w38d_record_fixture(false);
+    let mut saved = file(doc.drawing(id).unwrap());
+    let curve = saved["sketches"][0]["sketch"]["curves"][0]["id"].clone();
+    saved["sketches"][0]["sketch"]["equations"] = json!([{
+        "curve": curve, "y": "x", "start": "0", "end": "1", "tolerance": 0.01, "variable_unit": "number"
+    }]);
+    assert!(refusal(&saved).contains("not supported yet: sheet sketch equations"));
+    saved["format"] = json!(DRAWING.format_string(DRAWING.current() + 1));
+
+    let opened = read(&saved).unwrap();
+    assert!(!opened.sheets.is_empty());
+    assert!(opened.sketches.is_empty() && opened.fills.is_empty());
+    let notice = &opened.newer_file.as_ref().unwrap().not_understood;
+    assert!(notice.iter().any(|item| item.contains("sheet sketch equations")), "{notice:?}");
+    assert!(notice.iter().any(|item| item.starts_with("fill ") && item.contains("unavailable object")), "{notice:?}");
+    let written = file(&opened);
+    assert_eq!(written["sketches"], saved["sketches"]);
+    assert_eq!(written["fills"], saved["fills"]);
+}
+
+#[test]
+fn a_newer_drawing_leaves_out_a_view_and_its_dependents() {
+    let drawing = plate();
+    let mut saved = file(&drawing);
+    let front = drawing.views.iter().find(|v| matches!(v.kind, ViewKind::Base { .. }) && v.sheet == drawing.sheets[0].id).unwrap();
+    let front_id = json!(ids::encode(front.id));
+    let views = saved["views"].as_array_mut().unwrap();
+    views.iter_mut().find(|v| v["id"] == front_id).unwrap()["future_settings"] = json!({"curves": [1, 2, 3]});
+    let note = json!({"id": ids::encode(42), "anchor": {"view": front_id}, "at": [5.0, 12.0], "content": [{"text": "On the front"}]});
+    saved["notes"] = json!([note]);
+    assert!(read(&saved).is_err(), "this version's drawings are still strict");
+    saved["format"] = json!(DRAWING.format_string(DRAWING.current() + 1));
+
+    let mut opened = read(&saved).unwrap();
+    assert_eq!(opened.sheets, drawing.sheets);
+    assert_eq!(opened.views.len(), 1, "both projected generations follow their parent");
+    assert!(opened.dimensions.is_empty() && opened.balloons.is_empty() && opened.notes.is_empty());
+    let notice = &opened.newer_file.as_ref().unwrap().not_understood;
+    for kind in ["view", "dimension", "balloon", "note"] {
+        assert!(notice.iter().any(|entry| entry.starts_with(kind)), "{notice:?}");
+    }
+    opened.name = "Renamed drawing".into();
+    let again = file(&opened);
+    assert_eq!(again["name"], "Renamed drawing");
+    for key in ["views", "dimensions", "balloons", "notes"] {
+        assert_eq!(again[key], saved[key], "{key}");
+    }
+    assert_eq!(file(&read(&again).unwrap()), again);
+}
+
+#[test]
+fn a_newer_revision_row_and_its_tag_round_trip_with_the_readable_rows() {
+    let mut saved = file(&bare());
+    saved["format"] = json!(DRAWING.format_string(DRAWING.current() + 1));
+    let row = json!({"id": ids::encode(41), "revision": "A", "future_approval": ["CAD"]});
+    let tag = json!({"id": ids::encode(42), "row": row["id"], "sheet": saved["sheets"][0]["id"], "at": [5.0, 10.0], "size_mm": 8.3});
+    saved["revisions"] = json!({"rows": [row, {"id": ids::encode(43), "revision": "B"}], "tags": [tag]});
+
+    let opened = read(&saved).unwrap();
+    assert_eq!(opened.revisions.rows()[0].revision, "B");
+    assert!(opened.revisions.tags().is_empty());
+    let written = file(&opened);
+    assert_eq!(written["revisions"]["rows"][0], row);
+    assert_eq!(written["revisions"]["tags"][0], tag);
+    assert!(read(&written).is_ok());
+}
+
+#[test]
+fn a_newer_drawing_keeps_unknown_references_valid_when_edited() {
+    let drawing = plate();
+    let mut saved = file(&drawing);
+    let sheet = drawing.sheets[1].id;
+    let view = drawing.views.iter().find(|v| v.sheet == sheet).unwrap().id;
+    let mut seed = IdSource::seeded(17);
+    let placement = drawing.allocate_id(&mut seed).unwrap();
+    saved["format"] = json!(DRAWING.format_string(DRAWING.current() + 1));
+    saved["placed_symbols"] = json!([{"id": ids::encode(placement), "on": {"view": ids::encode(view)}}]);
+    let mut opened = read(&saved).unwrap();
+    assert_ne!(opened.allocate_id(&mut IdSource::seeded(17)).unwrap(), placement);
+    Arc::make_mut(&mut opened.sheets[1]).name = "Renamed sheet".into();
+    assert_eq!(file(&opened)["placed_symbols"], saved["placed_symbols"]);
+    opened.sheets.retain(|s| s.id != sheet);
+    opened.views.retain(|v| v.id != view);
+    let why = opened.to_json().unwrap_err().to_string();
+    assert!(why.contains(&ids::encode(view)) && why.contains("newer SolidCraft"), "{why}");
+}
+
 // W38a: original paper-mm payload, independent of any Drawing UI or model solver.
 fn paper_sketch_file() -> Value {
     let mut d = file(&plate());
     let mut sketch = solidcraft_sketch::Sketch::new();
     let pts = [(15.0, 10.0), (55.0, 10.0), (55.0, 30.0), (15.0, 30.0)];
     for (i, (x, y)) in pts.into_iter().enumerate() {
-        sketch.add_point(solidcore_record::Vec2::new(x, y), Some(&format!("p{i}"))).unwrap();
+        sketch.add_point(cad_values::Vec2::new(x, y), Some(&format!("p{i}"))).unwrap();
     }
     for i in 0..4 {
         sketch.add_line_pts(i + 1, (i + 1) % 4 + 1, Some(&format!("l{i}"))).unwrap();
     }
     sketch.add_constraint(solidcraft_sketch::ConstraintKind::Length { l: 0, value: 40.0 }, Some("Width".into())).unwrap();
     sketch.points[1].exprs = Some(Box::new(solidcraft_sketch::PointExprs { x: Some("Inset + 5 mm".into()), y: None }));
-    d["sketches"] = json!([{"id": ids::encode(41), "sheet": d["sheets"][0]["id"], "name":"Detail outline", "sketch": sketch}]);
+    d["sketches"] = json!([{"id": ids::encode(41), "owner": {"sheet": d["sheets"][0]["id"]}, "name":"Detail outline", "sketch": sketch}]);
     d
 }
 
@@ -1037,11 +1486,45 @@ fn sheet_sketch_records_round_trip_in_paper_millimetres() {
 }
 
 #[test]
+fn sheet_sketch_load_restores_a_missing_spline_tangent_line() {
+    use solidcraft_sketch::{CurveKind, Sketch};
+    let mut sketch = Sketch::new();
+    for (x, y) in [(10.0, 10.0), (30.0, 20.0), (15.0, 15.0), (25.0, 20.0)] {
+        sketch.add_point(cad_values::Vec2::new(x, y), None).unwrap();
+    }
+    sketch
+        .add_curve(CurveKind::Spline { pts: vec![1, 2], handles: vec![3, 4], degree: 3, control: false, periodic: false, nurbs: None }, Some("s1"))
+        .unwrap();
+    let line = sketch.add_line_pts(1, 3, Some("h1")).unwrap();
+    sketch.curves[line].construction = true;
+    sketch.curves[line].spline_handle_of = Some("s1".into());
+    assert!(sketch.validate_spline_handles().is_err());
+    let mut input = paper_sketch_file();
+    input["sketches"][0]["sketch"] = json!(sketch);
+    let expected = format!("{} sketch: spline s1 was missing 1 tangent line; it was restored", input["sheets"][0]["name"].as_str().unwrap());
+    let loaded = read(&input).unwrap();
+    assert_eq!(loaded.load_warnings, std::slice::from_ref(&expected));
+    let repaired = &loaded.sketches[0].sketch;
+    repaired.validate_spline_handles().unwrap();
+    assert!(repaired.curves.iter().any(|curve| {
+        curve.construction && curve.spline_handle_of.as_deref() == Some("s1") && matches!(curve.kind, CurveKind::Line { a: 2, b: 4 })
+    }));
+    assert!(read(&file(&loaded)).unwrap().load_warnings.is_empty());
+
+    // Embedded drawings report the same repair through the design's load warnings.
+    let mut design = serde_json::to_value(crate::Document::new("Sheet repair")).unwrap();
+    design["drawings"] = json!([input]);
+    let design = crate::format::read(&design.to_string()).unwrap();
+    assert_eq!(design.load_warnings, [expected]);
+    design.drawings[0].sketches[0].sketch.validate_spline_handles().unwrap();
+}
+
+#[test]
 fn sheet_sketch_records_are_ordered_by_id_without_reordering_sheets_or_geometry() {
     let mut input = paper_sketch_file();
     let mut second = input["sketches"][0].clone();
     second["id"] = json!(ids::encode(40));
-    second["sheet"] = input["sheets"][1]["id"].clone();
+    second["owner"] = json!({"sheet": input["sheets"][1]["id"]});
     input["sketches"].as_array_mut().unwrap().push(second);
     let d = read(&input).unwrap();
     assert_eq!(d.sketches.iter().map(|s| s.id).collect::<Vec<_>>(), [40, 41]);
@@ -1050,7 +1533,7 @@ fn sheet_sketch_records_are_ordered_by_id_without_reordering_sheets_or_geometry(
     reverse.sketches.reverse();
     assert_eq!(reverse.to_json().unwrap(), d.to_json().unwrap());
     assert_eq!(reverse.sketches[0].id, 41, "saving must not mutate the live record");
-    assert_eq!(d.sheet_sketch(41).unwrap().sheet, d.sheets[0].id);
+    assert_eq!(d.sheet_sketch(41).unwrap().owner, Owner::Sheet(d.sheets[0].id));
     assert!(bare().sheet_sketch(41).is_none(), "lookup must not fall back to another drawing");
 }
 
@@ -1063,9 +1546,9 @@ fn sheet_sketch_ids_share_the_drawing_namespace_and_owners_must_resolve() {
         assert!(read(&v).is_err());
     }
     let mut v = good.clone();
-    v["sketches"][0]["sheet"] = good["sources"][0]["id"].clone();
-    assert!(refusal(&v).contains("owner does not exist"));
-    v["sketches"][0]["sheet"] = json!(ids::encode(999));
+    v["sketches"][0]["owner"] = json!({"sheet": good["sources"][0]["id"]});
+    assert!(refusal(&v).contains("owner"));
+    v["sketches"][0]["owner"] = json!({"sheet": ids::encode(999)});
     assert!(read(&v).is_err());
     let mut duplicate = good;
     let record = duplicate["sketches"][0].clone();
@@ -1077,6 +1560,128 @@ fn sheet_sketch_ids_share_the_drawing_namespace_and_owners_must_resolve() {
     let taken = generator.next(&BTreeSet::new()).unwrap();
     Arc::make_mut(&mut d.sketches[0]).id = taken;
     assert_ne!(d.allocate_id(&mut IdSource::seeded(777)).unwrap(), taken);
+}
+
+// W38b: a drawing sketch belongs to a sheet (paper millimetres) or to a view (model millimetres in
+// the view's plane). The iso view on the second sheet has no projected views, dimensions or balloons.
+fn iso_view(d: &Drawing) -> (u64, u64) {
+    let view = d.views.iter().find(|view| view.sheet == d.sheets[1].id).unwrap();
+    (view.id, view.sheet)
+}
+
+/// `paper_sketch_file` with a second sketch, id 40, owned by the iso view.
+fn view_sketch_file() -> Value {
+    let mut v = paper_sketch_file();
+    let (view, _) = iso_view(&read(&v).unwrap());
+    let mut on_view = v["sketches"][0].clone();
+    on_view["id"] = json!(ids::encode(40));
+    on_view["owner"] = json!({"view": ids::encode(view)});
+    on_view["name"] = json!("Weld symbol outline");
+    v["sketches"].as_array_mut().unwrap().insert(0, on_view);
+    v
+}
+
+#[test]
+fn drawing_sketches_belong_to_a_sheet_or_a_view_and_owners_must_resolve() {
+    let good = view_sketch_file();
+    let d = read(&good).unwrap();
+    let (view, view_sheet) = iso_view(&d);
+    assert_eq!(d.sketches.iter().map(|record| record.owner).collect::<Vec<_>>(), [Owner::View(view), Owner::Sheet(d.sheets[0].id)]);
+    assert_eq!(d.sketches.iter().map(|record| d.sketch_sheet(record)).collect::<Vec<_>>(), [Some(view_sheet), Some(d.sheets[0].id)]);
+    assert_eq!(file(&d)["sketches"], good["sketches"]);
+
+    // An owner names one of this drawing's sheets or views, of the kind its tag says.
+    let id = |n: u64| json!(ids::encode(n));
+    let dimension = d.dimensions[0].id;
+    let balloon = d.balloons.iter().next().unwrap().id;
+    let wrong = [
+        ("sheet", id(view)),
+        ("sheet", id(dimension)),
+        ("view", id(d.sheets[0].id)),
+        ("view", id(dimension)),
+        ("view", id(balloon)),
+        ("view", good["sources"][0]["id"].clone()),
+        ("view", good["id"].clone()),
+        ("view", id(999)),
+    ];
+    for (tag, named) in wrong {
+        let mut v = good.clone();
+        v["sketches"][0]["owner"] = Value::Object(serde_json::Map::from_iter([(tag.to_string(), named.clone())]));
+        let why = refusal(&v);
+        assert!(why.contains("owner"), "{tag} {named}: {why}");
+    }
+    // A damaged owner is refused, never guessed: missing, two tags, an unknown tag, a bare id, and
+    // the older `sheet` field beside or instead of it in a current file.
+    let sheet = good["sheets"][0]["id"].clone();
+    for broken in [json!({}), json!({"sheet": sheet, "view": id(view)}), json!({"note": sheet}), sheet.clone(), Value::Null] {
+        let mut v = good.clone();
+        v["sketches"][1]["owner"] = broken.clone();
+        assert!(read(&v).is_err(), "{broken}");
+    }
+    let mut both = good.clone();
+    both["sketches"][1]["sheet"] = sheet.clone();
+    assert!(read(&both).is_err());
+    let mut older_field = good;
+    let record = older_field["sketches"][1].as_object_mut().unwrap();
+    record.remove("owner");
+    record.insert("sheet".into(), sheet);
+    assert!(read(&older_field).is_err(), "a current file never takes the older field");
+}
+
+#[test]
+fn a_view_sketch_goes_with_its_view_and_with_its_views_sheet() {
+    let d = read(&view_sketch_file()).unwrap();
+    let (view, view_sheet) = iso_view(&d);
+    let with = d.with_contents(vec![view]);
+    assert_eq!(with.sketches, [40]);
+    assert_eq!(d.on_sheet(view_sheet).sketches, [40]);
+    assert_eq!(d.on_sheet(d.sheets[0].id).sketches, [41]);
+
+    let mut without_view = d.clone();
+    without_view.remove_objects(&with);
+    assert_eq!(without_view.sketches.iter().map(|record| record.id).collect::<Vec<_>>(), [41]);
+    without_view.validate().unwrap();
+
+    let mut without_sheet = d.clone();
+    let on = without_sheet.remove_sheet(view_sheet);
+    assert_eq!((on.views, on.sketches), (vec![view], vec![40]));
+    without_sheet.validate().unwrap();
+
+    // The view taken out without its sketch leaves an owner that doesn't resolve.
+    let mut dangling = d.clone();
+    let mut only_the_view = d.with_contents(vec![view]);
+    only_the_view.sketches.clear();
+    dangling.remove_objects(&only_the_view);
+    let why = dangling.validate().unwrap_err().to_string();
+    assert!(why.contains("owner"), "{why}");
+}
+
+/// A drawing saved before view sketches (format 5, which they came with, its `format_pending`
+/// lacking `view-sketches`) opens with each sheet sketch's `sheet` as its owner, keeps its id and
+/// geometry, and saves the same bytes again.
+#[test]
+fn an_older_drawings_sheet_sketches_open_with_their_sheet_as_owner() {
+    let current = file(&read(&view_sketch_file()).unwrap());
+    let mut older = current.clone();
+    // The drawing as an older build saved it: format 5, the one that holds the sheet-owner change
+    // (`drawing/format/v5/view-sketches.rs`), with an empty list of the changes it has, so that
+    // change runs as it opens. Not `DRAWING.current()` with `pending_names()` less this change:
+    // another pending change moves the current number past 5, and the change never ran.
+    older["format"] = json!(DRAWING.format_string(5));
+    older["format_pending"] = json!([]);
+    let mut record = current["sketches"][1].clone();
+    let object = record.as_object_mut().unwrap();
+    object.remove("owner");
+    object.insert("sheet".into(), current["sheets"][0]["id"].clone());
+    older["sketches"] = json!([record]);
+
+    let d = read(&older).unwrap();
+    assert_eq!(d.sketches.iter().map(|record| (record.id, record.owner)).collect::<Vec<_>>(), [(41, Owner::Sheet(d.sheets[0].id))]);
+    let saved = file(&d);
+    assert_eq!(saved["sketches"], json!([current["sketches"][1]]));
+    assert_eq!(saved["format_pending"], current["format_pending"]);
+    let text = d.to_json().unwrap();
+    assert_eq!(Drawing::from_json(&text).unwrap().to_json().unwrap(), text);
 }
 
 #[test]
@@ -1105,7 +1710,7 @@ fn sheet_sketches_keep_current_views_dimensions_balloons_and_revisions() {
         assert!(Drawing::from_json(&serde_json::to_string(&duplicate).unwrap()).is_err());
     }
     let mut without = d.clone();
-    let sheet = d.sketches[0].sheet;
+    let sheet = d.sketch_sheet(&d.sketches[0]).unwrap();
     let on = without.remove_sheet(sheet);
     assert_eq!(on.sketches, vec![d.sketches[0].id]);
     assert!(!on.is_empty());
@@ -1121,7 +1726,8 @@ fn drawings_without_sketches_keep_their_old_shape_and_gain_only_the_pending_form
     let v = file(&old);
     assert!(v.get("sketches").is_none());
     assert!(read(&v).unwrap().sketches.is_empty());
-    assert!(DRAWING.pending_names().iter().any(|n| n == "sheet-sketches"));
+    // Sheet sketches are a change of drawing format 2 (folded for 0.45.0-rc.1), no longer pending.
+    assert!(DRAWING.current() >= 2 && !DRAWING.pending_names().iter().any(|n| n == "sheet-sketches"));
     let mut explicit_empty = v;
     explicit_empty["sketches"] = json!([]);
     assert!(file(&read(&explicit_empty).unwrap()).get("sketches").is_none());
@@ -1307,7 +1913,7 @@ fn sheet_sketch_resolution_reads_source_values_without_changing_the_record_or_mo
     assert_eq!(solved.report.dof, 0);
     let (width, height) = sheet_rectangle_size(&solved.sketch);
     assert!((width - 40.0).abs() < 1e-6 && (height - 20.0).abs() < 1e-6);
-    assert_eq!(solved.sketch.points[1].pos, solidcore_record::Vec2::new(15.0, 10.0));
+    assert_eq!(solved.sketch.points[1].pos, cad_values::Vec2::new(15.0, 10.0));
     assert_eq!(solved.sketch.points[1].exprs, owner.sketches[0].sketch.points[1].exprs);
     assert_eq!(solved.sketch.constraints[0].param.as_deref(), Some("Width"));
     assert_eq!(doc.to_json(), before);
@@ -1362,6 +1968,92 @@ fn sheet_sketch_edit_solves_and_commits_only_its_own_drawing() {
     assert_eq!(only_model.to_json(), before.to_json(), "no other document field changed");
     let reopened = crate::Document::from_json(&doc.to_json()).unwrap();
     assert_eq!(reopened.drawing(id).unwrap().sketches[0].sketch, solved.sketch);
+}
+
+/// A renamed parameter keeps its name in the sketches on the drawings' sheets, inside a longer
+/// expression and in a point's coordinate too (#39397).
+#[test]
+fn renaming_a_parameter_reaches_the_sheet_sketches_that_use_it() {
+    let (mut doc, id) = sheet_edit_design();
+    let d = Arc::make_mut(doc.drawings.iter_mut().find(|d| d.id == id).unwrap());
+    let sketch = &mut Arc::make_mut(&mut d.sketches[0]).sketch;
+    sketch.constraints[0].param = Some("2 * Width - Width_2".into());
+    sketch.points[1].exprs.as_mut().unwrap().x = Some("Width / 4".into());
+    doc.set_param("Width_2", "Width", Some("mm"), None).unwrap();
+    let mut other = (**doc.drawing(id).unwrap()).clone();
+    other.id += 1;
+    other.sketches.clear();
+    other.fills.clear();
+    let other_id = other.id;
+    doc.put_drawing(Arc::new(other));
+    let (before, untouched) = (doc.solve_sheet_sketch(id, 41).unwrap(), doc.drawing(other_id).unwrap().clone());
+
+    // The dimension, the coordinate and the other parameter.
+    assert_eq!(doc.rename_param("Width", "Plate").unwrap(), 3);
+    let kept = &doc.drawing(id).unwrap().sketches[0].sketch;
+    assert_eq!(kept.constraints[0].param.as_deref(), Some("2 * Plate - Width_2"));
+    assert_eq!(kept.points[1].exprs.as_ref().unwrap().x.as_deref(), Some("Plate / 4"));
+    let places = |solved: &SolvedSheetSketch| solved.sketch.points.iter().map(|p| p.pos).collect::<Vec<_>>();
+    assert_eq!(places(&doc.solve_sheet_sketch(id, 41).unwrap()), places(&before), "no size changes");
+    assert!(Arc::ptr_eq(doc.drawing(other_id).unwrap(), &untouched), "a drawing without the name is left alone");
+
+    let long = format!("Plate{}", " + 0 mm".repeat(580));
+    let d = Arc::make_mut(doc.drawings.iter_mut().find(|d| d.id == id).unwrap());
+    Arc::make_mut(&mut d.sketches[0]).sketch.constraints[0].param = Some(long);
+    let before = doc.to_json();
+    let why = doc.rename_param("Plate", &"P".repeat(60)).unwrap_err().to_string();
+    assert!(why.contains("longer than 4096"), "{why}");
+    assert_eq!(doc.to_json(), before);
+}
+
+/// A sheet sketch whose parameter is gone opens at its saved sizes and can be edited and repaired,
+/// while a result (an export) still refuses it (#39397).
+#[test]
+fn a_sheet_sketch_with_a_missing_parameter_opens_and_can_be_repaired() {
+    let (mut doc, id) = sheet_edit_design();
+    let corner = doc.solve_sheet_sketch(id, 41).unwrap().sketch.points[1].pos;
+    doc.params.clear();
+    let names = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<BTreeSet<String>>();
+    let strict = doc.solve_sheet_sketch(id, 41).unwrap_err().to_string();
+    assert!(strict.contains("unknown source parameter"), "{strict}");
+    let opened = doc.drawing(id).unwrap().open_sheet_sketch(&doc, 41).unwrap();
+    assert_eq!(opened.missing, names(&["Inset", "Width"]));
+    assert!((sheet_rectangle_size(&opened.sketch).0 - 40.0).abs() < 1e-6);
+    assert_eq!(opened.sketch.points[1].pos, corner);
+    let stored = &doc.drawing(id).unwrap().sketches[0].sketch;
+    assert_eq!((&opened.sketch.constraints, &opened.sketch.points[1].exprs), (&stored.constraints, &stored.points[1].exprs), "no expression is lost");
+
+    // Another dimension changes; the ones without their parameter hold.
+    let (_, edited) = edit_sheet_fixture(&mut doc, id, 41, |sketch| {
+        sketch.constraints.last_mut().unwrap().kind.set_value(25.0);
+        Ok(())
+    })
+    .unwrap();
+    let (width, height) = sheet_rectangle_size(&edited.sketch);
+    assert!((width - 40.0).abs() < 1e-6 && (height - 25.0).abs() < 1e-6, "{width} x {height}");
+    assert_eq!(edited.sketch.constraints[0].param.as_deref(), Some("Width"));
+    // A name it didn't have is still refused.
+    let before = doc.to_json();
+    let new_name = edit_sheet_fixture(&mut doc, id, 41, |sketch| {
+        sketch.constraints[0].param = Some("Wdith".into());
+        Ok(())
+    });
+    assert!(new_name.unwrap_err().to_string().contains("`Wdith`"));
+    assert_eq!(doc.to_json(), before);
+
+    // One at a time: the size, then the point.
+    let (_, repaired) = edit_sheet_fixture(&mut doc, id, 41, |sketch| {
+        sketch.constraints[0].param = Some("50 mm".into());
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(repaired.missing, names(&["Inset"]));
+    assert!((sheet_rectangle_size(&repaired.sketch).0 - 50.0).abs() < 1e-6);
+    doc.set_param("Inset", "12", Some("mm"), None).unwrap();
+    let solved = doc.solve_sheet_sketch(id, 41).unwrap();
+    assert!(solved.missing.is_empty());
+    // `Inset + 5 mm`
+    assert!((solved.sketch.points[1].pos.x - 17.0).abs() < 1e-9, "the coordinate follows its parameter again");
 }
 
 #[test]
@@ -1537,8 +2229,8 @@ fn staged_sheet_sketch_edit_changes_only_the_given_drawing_not_the_source_design
     assert!((sheet_rectangle_size(&staged.sheet_sketch(41).unwrap().sketch).0 - 60.0).abs() < 1e-6);
     assert_eq!(doc.to_json(), source, "a staged Drawing operation never publishes to the source design");
     assert!(Arc::ptr_eq(doc.drawing(id).unwrap().sheet_sketch(41).unwrap(), &old_record));
-    assert_eq!(staged.sheet_sketch(41).unwrap().sketch.points[0].pos, solidcore_record::Vec2::ZERO);
-    assert_eq!(staged.sheet_sketch(41).unwrap().sheet, staged.sheets[0].id);
+    assert_eq!(staged.sheet_sketch(41).unwrap().sketch.points[0].pos, cad_values::Vec2::ZERO);
+    assert_eq!(staged.sheet_sketch(41).unwrap().owner, Owner::Sheet(staged.sheets[0].id));
 }
 
 #[test]
@@ -1547,10 +2239,16 @@ fn staged_sheet_sketch_edit_checks_the_cumulative_entity_cap_before_solving() {
     let mut d = bare();
     let mut payload = Sketch::new();
     for i in 1..80 {
-        payload.add_point(solidcore_record::Vec2::new(i as f64, 10.0), Some(&format!("p{i}"))).unwrap();
+        payload.add_point(cad_values::Vec2::new(i as f64, 10.0), Some(&format!("p{i}"))).unwrap();
     }
     for i in 0..1000 {
-        d.sketches.push(Arc::new(SheetSketch { id: 1000 + i, sheet: d.sheets[0].id, name: format!("Sketch {i}"), sketch: payload.clone() }));
+        d.sketches.push(Arc::new(SheetSketch {
+            id: 1000 + i,
+            owner: Owner::Sheet(d.sheets[0].id),
+            name: format!("Sketch {i}"),
+            sketch: payload.clone(),
+            format: false,
+        }));
     }
     assert_eq!(d.sketches.len(), MAX_SHEET_SKETCHES);
     assert_eq!(d.sketches.iter().map(|s| s.sketch.points.len()).sum::<usize>(), MAX_POINTS + MAX_CURVES + MAX_CONSTRAINTS);
@@ -1559,7 +2257,7 @@ fn staged_sheet_sketch_edit_checks_the_cumulative_entity_cap_before_solving() {
     let record = d.sheet_sketch(1000).unwrap().clone();
     let e = d
         .edit_sheet_sketch(&crate::Document::default(), 1000, |sketch| {
-            sketch.add_point(solidcore_record::Vec2::new(3.0, 4.0), Some("over_cap"))?;
+            sketch.add_point(cad_values::Vec2::new(3.0, 4.0), Some("over_cap"))?;
             Ok(())
         })
         .unwrap_err()
@@ -1571,7 +2269,7 @@ fn staged_sheet_sketch_edit_checks_the_cumulative_entity_cap_before_solving() {
 
 #[test]
 fn sheet_sketch_validation_preserves_the_slot_work_allowance() {
-    use solidcore_record::Vec2;
+    use cad_values::Vec2;
     use solidcraft_sketch::{Constraint, ConstraintKind as K, Sketch};
     let mut sk = Sketch::new();
     let line = sk.add_line(Vec2::new(20.0, 15.0), Vec2::new(60.0, 15.0), None, None, None).unwrap();
@@ -1581,7 +2279,17 @@ fn sheet_sketch_validation_preserves_the_slot_work_allowance() {
     // current deduplication only in this hostile-size fixture, preserving the
     // original validation work at both sides of the production limit.
     for i in 0..703 {
-        sk.constraints.push(Constraint { id: format!("budget_h{i}"), kind: K::Horizontal { l: line }, param: None, driven: false, text: None });
+        sk.constraints.push(Constraint {
+            id: format!("budget_h{i}"),
+            kind: K::Horizontal { l: line },
+            param: None,
+            driven: false,
+            driven_param: None,
+            text: None,
+            tolerance: None,
+            role: Default::default(),
+            count: None,
+        });
     }
     sk.add_constraint(K::Radius { c: a, value: 5.0 }, None).unwrap();
     sk.add_constraint(K::Radius { c: b, value: 5.0 }, None).unwrap();
@@ -1589,13 +2297,23 @@ fn sheet_sketch_validation_preserves_the_slot_work_allowance() {
     assert_eq!(sk.constraints.len(), 706);
     assert_eq!(4 * sk.constraints.len().pow(2) + sk.constraints.len() - 1, 1_994_449);
     let mut d = bare();
-    d.sketches.push(Arc::new(SheetSketch { id: 41, sheet: d.sheets[0].id, name: "Slot".into(), sketch: sk }));
+    d.sketches.push(Arc::new(SheetSketch { id: 41, owner: Owner::Sheet(d.sheets[0].id), name: "Slot".into(), sketch: sk, format: false }));
     // 705 ordinary charges plus 4*706^2 for the one slot: 1,994,449.
     d.validate().unwrap();
     let before = d.clone();
     let e = d
         .edit_sheet_sketch(&crate::Document::default(), 41, |sketch| {
-            sketch.constraints.push(Constraint { id: "budget_h703".into(), kind: K::Horizontal { l: line }, param: None, driven: false, text: None });
+            sketch.constraints.push(Constraint {
+                id: "budget_h703".into(),
+                kind: K::Horizontal { l: line },
+                param: None,
+                driven: false,
+                driven_param: None,
+                text: None,
+                tolerance: None,
+                role: Default::default(),
+                count: None,
+            });
             assert_eq!(sketch.constraints.len(), 707);
             assert_eq!(4 * sketch.constraints.len().pow(2) + sketch.constraints.len() - 1, 2_000_102);
             Ok(())
@@ -1640,7 +2358,7 @@ fn w38d_record_fixture(hole: bool) -> (crate::Document, u64, crate::WholeProfile
         .unwrap()
         .boundary;
     let region = drawing.sheet_fill_region(&doc, 41, &boundary).unwrap();
-    drawing.patterns.push(Arc::new(PatternSnapshot { id: 71, pattern: solidcore_record::hatch::Pattern::lines_45() }));
+    drawing.patterns.push(Arc::new(PatternSnapshot { id: 71, pattern: crate::drawing::hatch::Pattern::lines_45() }));
     drawing.fills.push(Arc::new(SketchFill { id: 70, sketch: 41, boundary: boundary.clone(), paint: FillPaint::Solid, last_region: region }));
     drawing.validate().unwrap();
     doc.put_drawing(Arc::new(drawing));
@@ -1667,7 +2385,7 @@ fn sheet_fill_records_keep_sorted_snapshots_global_ids_and_sheet_ownership() {
     let mut collision = reopened.clone();
     Arc::make_mut(&mut collision.patterns[0]).id = 70;
     assert!(collision.validate().unwrap_err().to_string().contains("two objects have the id"));
-    let sheet = reopened.sketches[0].sheet;
+    let sheet = reopened.sketch_sheet(&reopened.sketches[0]).unwrap();
     let mut removed = reopened.clone();
     let on = removed.remove_sheet(sheet);
     assert_eq!(on.fills, [70, 73]);
@@ -1675,6 +2393,66 @@ fn sheet_fill_records_keep_sorted_snapshots_global_ids_and_sheet_ownership() {
     assert_eq!(removed.patterns, reopened.patterns, "patterns belong to the drawing, not a removed sheet");
     removed.validate().unwrap();
     assert_eq!(file(&reopened), value);
+}
+
+/// A template's format sketches bring their fills, on the copies, and a hatch's pattern once: the
+/// drawing's own when it has one just like it. The same format, its sketches in another order or
+/// read back from a file, changes nothing; another fill is another format.
+#[test]
+fn a_templates_format_brings_its_fills_and_compares_in_any_order() {
+    use crate::drawing::template;
+    use crate::ids::IdSource;
+    let (doc, id, _) = w38d_record_fixture(false);
+    let source = (**doc.drawing(id).unwrap()).clone();
+    let mut chosen = template::built_in("iso-a3-part").unwrap().unwrap();
+    let on = chosen.sheets[0].id;
+    let framed = SheetSketch { id: 41, owner: Owner::Sheet(on), format: true, ..(*source.sketches[0]).clone() };
+    let other = SheetSketch { id: 42, name: "Second frame".into(), ..framed.clone() };
+    chosen.sketches.extend([Arc::new(framed), Arc::new(other)]);
+    chosen.patterns.push(source.patterns[0].clone());
+    let solid = (*source.fills[0]).clone();
+    let hatched = SketchFill { id: 73, paint: FillPaint::Hatch { pattern: 71, pen_width_mm: 0.25 }, ..solid.clone() };
+    let second = SketchFill { id: 74, sketch: 42, ..hatched.clone() };
+    chosen.fills.extend([solid, hatched, second].map(Arc::new));
+    template::check(&chosen).unwrap();
+    let target =
+        template::instantiate(&template::built_in("iso-a3-part").unwrap().unwrap(), "Filled", &BTreeSet::new(), &mut IdSource::seeded(1)).unwrap();
+    let mut ids = IdSource::seeded(2);
+    let (applied, changed) = template::apply(&target, &chosen, &mut ids).unwrap();
+    assert!(changed[0].format, "{changed:?}");
+    assert_eq!((applied.sketches.len(), applied.fills.len(), applied.patterns.len()), (2, 3, 1), "one pattern for both hatches");
+    let copies: BTreeSet<u64> = applied.sketches.iter().map(|s| s.id).collect();
+    assert!(applied.fills.iter().all(|f| copies.contains(&f.sketch) && ![70, 73, 74].contains(&f.id)), "{:?}", applied.fills);
+    let pattern = applied.patterns[0].id;
+    let hatches = applied.fills.iter().filter(|f| matches!(f.paint, FillPaint::Hatch { .. }));
+    assert!(hatches.clone().count() == 2 && hatches.into_iter().all(|f| f.paint == FillPaint::Hatch { pattern, pen_width_mm: 0.25 }));
+    let mut turned = applied.clone();
+    turned.sketches.reverse();
+    let reopened = read(&file(&applied)).unwrap();
+    for d in [&applied, &turned, &reopened] {
+        let (again, changed) = template::apply(d, &chosen, &mut ids).unwrap();
+        assert!(changed.is_empty(), "{changed:?}");
+        assert_eq!(again.patterns.len(), 1);
+    }
+    let mut refilled = chosen.clone();
+    Arc::make_mut(&mut refilled.fills[0]).paint = FillPaint::Hatch { pattern: 71, pen_width_mm: 0.5 };
+    let (again, changed) = template::apply(&applied, &refilled, &mut ids).unwrap();
+    assert!(changed[0].format, "{changed:?}");
+    assert_eq!((again.fills.len(), again.patterns.len()), (3, 1), "the old fills go, and the pattern is the one it has");
+}
+
+/// A fill's region is in its sketch's units and goes on paper as it is. A view sketch's are model
+/// millimetres in its view, so a fill on one is refused until fills are placed through their view.
+#[test]
+fn a_fill_on_a_view_sketch_is_refused_until_fills_go_through_their_view() {
+    let (doc, id, _) = w38d_record_fixture(false);
+    let mut drawing = (**doc.drawing(id).unwrap()).clone();
+    let (view, _) = iso_view(&drawing);
+    Arc::make_mut(&mut drawing.sketches[0]).owner = Owner::View(view);
+    let why = drawing.validate().unwrap_err().to_string();
+    assert!(why.contains("not supported yet: a fill on a view sketch"), "{why}");
+    drawing.fills.clear();
+    drawing.validate().unwrap();
 }
 
 #[test]
@@ -1822,7 +2600,7 @@ fn sheet_fill_typed_caps_cover_zero_piece_holes_and_cumulative_identity_storage(
     let (doc, id, _) = w38d_record_fixture(false);
     let original = doc.drawing(id).unwrap();
     let mut holes = (**original).clone();
-    Arc::make_mut(&mut holes.fills[0]).last_region.holes = vec![solidcore_record::Loop2 { segs: vec![] }; 129];
+    Arc::make_mut(&mut holes.fills[0]).last_region.holes = vec![cad_values::Loop2 { segs: vec![] }; 129];
     assert!(holes.validate().unwrap_err().to_string().contains("128 holes"));
     let mut families = (**original).clone();
     let family = families.patterns[0].pattern.families[0].clone();
@@ -1885,7 +2663,7 @@ fn sheet_fill_profile_search_refuses_shared_conic_clamping_and_tiny_arc_widening
             let CurveKind::Conic { rho, .. } = source.curves[0].kind else { panic!("missing authored conic") };
             assert!(rho > 0.0 && rho < 1.0 && 1.0 - rho < 1e-9);
             let pieces = source.exact_segs(0).unwrap();
-            let solidcore_record::Seg2::Conic { w, .. } = pieces[0] else { panic!("missing shared conic") };
+            let cad_values::Seg2::Conic { w, .. } = pieces[0] else { panic!("missing shared conic") };
             assert!(w < rho / (1.0 - rho), "precondition: shared conversion clamps the actual authored weight");
         } else {
             let CurveKind::Arc { c, a, b } = source.curves[0].kind else { panic!("missing authored arc") };
@@ -1894,7 +2672,7 @@ fn sheet_fill_profile_search_refuses_shared_conic_clamping_and_tiny_arc_widening
             let authored = ((end - center).angle() - (start - center).angle()).rem_euclid(std::f64::consts::TAU);
             assert!(authored > 0.0 && authored <= 1e-12);
             let pieces = source.segs(0);
-            let solidcore_record::Seg2::Arc { sweep, .. } = pieces[0] else { panic!("missing shared arc") };
+            let cad_values::Seg2::Arc { sweep, .. } = pieces[0] else { panic!("missing shared arc") };
             assert!(sweep >= std::f64::consts::TAU, "precondition: shared conversion widens the actual noncoincident tiny arc");
         }
         let why = reopened.sheet_fill_profiles(&doc, 41).unwrap_err().to_string();
@@ -1904,22 +2682,26 @@ fn sheet_fill_profile_search_refuses_shared_conic_clamping_and_tiny_arc_widening
 }
 
 #[test]
-fn sheet_sketch_unsupported_equations_and_centerlines_are_refused_before_solving_or_saving() {
+fn sheet_sketch_equations_and_construction_centerlines_are_refused_before_solving_or_saving() {
     for centerline in [false, true] {
         let mut drawing = read(&paper_sketch_file()).unwrap();
         let record = Arc::make_mut(&mut drawing.sketches[0]);
         let expected = if centerline {
             record.sketch.curves[0].centerline = true;
+            record.sketch.curves[0].construction = true;
             "centerline"
         } else {
             record.sketch.equations.push(solidcraft_sketch::EquationCurve {
                 curve: record.sketch.curves[0].id.clone(),
                 x: None,
                 y: "x".into(),
+                z: None,
                 start: "0".into(),
                 end: "1".into(),
                 tolerance: 0.01,
                 variable_unit: solidcraft_sketch::VariableUnit::Number,
+                radians_trig: false,
+                units: None,
             });
             "equations"
         };
@@ -1929,4 +2711,213 @@ fn sheet_sketch_unsupported_equations_and_centerlines_are_refused_before_solving
         let raw = serde_json::to_value(&drawing).unwrap();
         assert!(refusal(&raw).contains(expected));
     }
+}
+
+/// A drawing saved with a projection cell at the old smallest room (15.4 by 7.35 mm, which held the
+/// 3.5 mm symbol before it grew to 5.5 h by 2.5 h) opens as before, and its cell holds the 2.5 mm symbol.
+#[test]
+fn a_drawing_saved_with_the_old_smallest_symbol_cell_opens() {
+    let mut d = Drawing::new(
+        "Old block",
+        "en",
+        "Sheet",
+        drawing_sheet::Sheet::standard(PaperSize::A3, Orientation::Landscape),
+        Some(DrawingBorderProfile::iso()),
+        &BTreeSet::new(),
+        &mut IdSource::seeded(SEED),
+    )
+    .unwrap();
+    let mut block = solidcraft_geom::title_block::iso_7200_block();
+    let cell = &mut block.cells[11];
+    assert_eq!(cell.name, "projection");
+    cell.label = Some(solidcraft_geom::title_block::Label {
+        text: solidcraft_geom::cell::PaperText::typed("Projection"),
+        cap_mm: 4.125,
+        align: Default::default(),
+    });
+    cell.rect_mm[0] = -17.925;
+    Arc::make_mut(&mut d.sheets[0]).title_block = Some(block);
+    let read = Drawing::from_json(&d.to_json().unwrap()).unwrap();
+    let layout = read.sheets[0].title_block_layout().unwrap().unwrap();
+    assert_eq!(layout.cells.iter().filter_map(|c| c.symbol_mm).collect::<Vec<_>>(), [2.5]);
+}
+
+/// Issue #21257: current-version drawings take the direct streaming path without building a
+/// whole-document `serde_json::Value` tree, while keeping legacy v1 upgrades and error contracts.
+#[test]
+fn current_version_drawing_direct_path_matches_round_trip_and_errors() {
+    assert!(!DRAWING.needs_upgrade(DRAWING.current(), None));
+    assert!(DRAWING.needs_upgrade(1, None));
+
+    let d = plate();
+    let text = d.to_json().unwrap();
+    assert_eq!(Drawing::from_json(&text).unwrap(), d);
+
+    // Format 1 drawing still upgrades cleanly via the bounded Value path.
+    let f1 = DRAWING.format_string(1);
+    let legacy = format!(
+        r#"{{"format":"{f1}","id":"0000000000002","name":"Legacy","sources":[],"language":"en","sheets":[{{"id":"0000000000003","name":"S","sheet":{{"size":{{"standard":"a4"}}}}}}]}}"#,
+    );
+    let upgraded = Drawing::from_json(&legacy).unwrap();
+    assert_eq!(upgraded.format, DRAWING.format_string(DRAWING.current()));
+    assert_eq!(upgraded.name, "Legacy");
+
+    // Current-version unknown fields, deep nesting, and out-of-range floats keep exact errors.
+    let current = DRAWING.format_string(DRAWING.current());
+    let deep = format!(r#"{{"format":"{current}","annotations":{}1{}}}"#, "[".repeat(70), "]".repeat(70));
+    assert_eq!(Drawing::from_json(&deep).unwrap_err().to_string(), "damaged drawing: nested too deeply");
+    let huge = format!(r#"{{"format":"{current}","annotations":1e10}}"#);
+    let why = Drawing::from_json(&huge).unwrap_err().to_string();
+    assert!(why.starts_with("damaged drawing: the number ") && why.ends_with(" is out of range"), "{why}");
+
+    // `"images": null` without `image_files` is rejected (matching `from_value`), while
+    // set-aside `image_files` + `placed_images` still restore cleanly when `"images": null` is present.
+    let mut null_images: Value = serde_json::from_str(&text).unwrap();
+    null_images["images"] = Value::Null;
+    assert!(Drawing::from_json(&null_images.to_string()).is_err());
+
+    let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+    png.extend(16u32.to_be_bytes());
+    png.extend(16u32.to_be_bytes());
+    png.extend([8, 6, 0, 0, 0]);
+    let mut with_image = plate();
+    let mut id_source = IdSource::seeded(SEED + 99);
+    let img_id = with_image.allocate_id(&mut id_source).unwrap();
+    let placed_id = with_image.allocate_id(&mut id_source).unwrap();
+    with_image.images.add([Arc::new(image::ImageFile::from_file(img_id, &png).unwrap())]);
+    with_image.sheet_images.add([Arc::new(image::SheetImage {
+        id: placed_id,
+        sheet: with_image.sheets[0].id,
+        rect_mm: [10.0, 20.0, 40.0, 50.0],
+        image: img_id,
+    })]);
+    let (saved, parts) = crate::blob::collecting_parts(|| with_image.to_json());
+    let mut with_null_legacy: Value = serde_json::from_str(&saved.unwrap()).unwrap();
+    with_null_legacy["images"] = Value::Null;
+    let restored = crate::blob::with_parts(parts.into_iter().collect(), || Drawing::from_json(&with_null_legacy.to_string())).unwrap();
+    assert_eq!(restored, with_image);
+}
+
+/// The field names a derived `Deserialize` of a struct asks its deserializer for (serde's own
+/// list: renames applied, skipped fields left out).
+fn serde_fields<'a, T: serde::Deserialize<'a>>() -> Vec<&'static str> {
+    use serde::de::{self, Visitor};
+    struct Probe<'a>(&'a mut Vec<&'static str>);
+    impl<'de> de::Deserializer<'de> for Probe<'_> {
+        type Error = de::value::Error;
+        fn deserialize_any<V: Visitor<'de>>(self, _: V) -> std::result::Result<V::Value, Self::Error> {
+            Err(de::Error::custom("not a struct"))
+        }
+        fn deserialize_struct<V: Visitor<'de>>(
+            self,
+            _: &'static str,
+            fields: &'static [&'static str],
+            _: V,
+        ) -> std::result::Result<V::Value, Self::Error> {
+            self.0.extend_from_slice(fields);
+            Err(de::Error::custom("fields read"))
+        }
+        serde::forward_to_deserialize_any! {
+            bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string bytes byte_buf option unit
+            unit_struct newtype_struct seq tuple tuple_struct map enum identifier ignored_any
+        }
+    }
+    let mut fields = Vec::new();
+    let _ = T::deserialize(Probe(&mut fields));
+    fields
+}
+
+/// The streamed reader of a current drawing (`DrawingWire`, #21257) refuses any field it doesn't
+/// list, so a field a drawing saves and the reader misses makes every drawing that has it fail to
+/// open (`placed_symbols` and `centre_circles` were missed in two merges). Each field
+/// [`Drawing`] saves is one the reader reads, and the reader reads exactly [`RECORD_FIELDS`].
+#[test]
+fn the_streamed_reader_reads_every_field_a_drawing_saves() {
+    let mut wire = serde_fields::<DrawingWire>();
+    let drawing = serde_fields::<Drawing>();
+    assert!(!drawing.is_empty() && !wire.is_empty(), "serde lists both structs' fields");
+    let missed: Vec<_> = drawing.iter().filter(|f| !wire.contains(f)).collect();
+    assert!(missed.is_empty(), "Drawing saves {missed:?}, which DrawingWire doesn't read");
+    let mut record = RECORD_FIELDS.to_vec();
+    wire.sort_unstable();
+    record.sort_unstable();
+    assert_eq!(wire, record, "DrawingWire reads exactly RECORD_FIELDS");
+}
+
+/// A design whose drawings alone changed is told from one that changed more by one field-by-field
+/// compare that leaves the named parts out (#30731), with no copy of either design.
+#[test]
+fn a_design_differs_only_in_its_drawings_when_nothing_else_changed() {
+    use crate::DesignPart;
+    let mut before = crate::Document::new("Plate");
+    before.drawings = vec![Arc::new(plate())];
+    let mut after = before.clone();
+    after.drawings = vec![Arc::new(Drawing { name: "Details".into(), ..plate() })];
+    assert!(after.differs_only_in_drawings(&before));
+    assert!(after.same_apart_from(&before, &[DesignPart::Drawings]));
+    assert!(after != before && !after.same_apart_from(&before, &[]), "the drawings differ");
+    assert!(!after.same_apart_from(&before, &[DesignPart::Render]), "only the parts named are left out");
+    let mut more = after.clone();
+    more.name = "Plate 2".into();
+    assert!(!more.differs_only_in_drawings(&before), "its name changed too");
+    assert!(!more.same_apart_from(&before, &[DesignPart::Drawings]));
+    let mut id = before.clone();
+    id.next_id += 1;
+    assert!(id.same_apart_from(&before, &[DesignPart::Browser]), "a new browser group takes an id");
+    assert!(!id.same_apart_from(&before, &[DesignPart::Drawings]));
+    assert!(before.clone() == before, "a copy is the same design");
+}
+
+/// A new drawing's dates are in ISO 8601's form (#22084), which saves nothing; a format chosen is
+/// saved by name and read back, and a name no format has is refused. A drawing saved before it had a
+/// date format (drawing format 35 without this change in its `format_pending`, or format 1) keeps the
+/// order its computer writes dates in, saves that and reads it back, and its rows' dates are as they
+/// were. Nothing else of it changes, and one that already says its format keeps it.
+#[test]
+fn a_new_drawings_dates_are_iso_and_an_older_ones_follow_the_computer() {
+    use solidcraft_geom::date::DateFormat;
+    let mut d = plate();
+    let mut id_source = IdSource::seeded(22084);
+    for date in ["21/12/2026", "12/21/2026", "2026-12-21", "TBC"] {
+        let row = d.allocate_id(&mut id_source).unwrap();
+        let record = Arc::make_mut(&mut d.revisions);
+        record.add(None, row).unwrap();
+        record.set(row, solidcraft_geom::revision::Field::Date, date).unwrap();
+    }
+    assert_eq!(d.dates, DateFormat::Iso);
+    let new = file(&d);
+    assert!(new.get("dates").is_none(), "{new}");
+    assert_eq!(read(&new).unwrap(), d);
+    for (format, name) in [
+        (DateFormat::DayMonthYearSlash, "day_month_year_slash"),
+        (DateFormat::MonthDayYearSlash, "month_day_year_slash"),
+        (DateFormat::DayMonthYearDot, "day_month_year_dot"),
+        (DateFormat::Computer, "computer"),
+    ] {
+        let mut chosen = d.clone();
+        chosen.dates = format;
+        let saved = file(&chosen);
+        assert_eq!(saved["dates"], name);
+        assert_eq!(read(&saved).unwrap(), chosen);
+    }
+    assert_ne!(refused(&d, |v| v["dates"] = json!("year_week")), "read");
+
+    let mut older = new;
+    // As a build just before the change saved it: format 35, with the other changes of format 36 in
+    // its list, so this one alone runs as it opens.
+    older["format"] = json!(DRAWING.format_string(35));
+    older["format_pending"] = json!(["alternate-unit", "centre-lines-catch-up", "paper-text-messages", "start-alignment"]);
+    let opened = read(&older).unwrap();
+    let mut expected = d.clone();
+    expected.dates = DateFormat::Computer;
+    assert_eq!(opened, expected, "its dates' format alone, each row's date as it was");
+    assert_eq!(read(&file(&opened)).unwrap(), opened, "and keeps it");
+    older["dates"] = json!("day_month_year_dot");
+    assert_eq!(read(&older).unwrap().dates, DateFormat::DayMonthYearDot);
+
+    let first = json!({
+        "format": DRAWING.format_string(1), "id": "0000000000002", "name": "Old", "sources": [], "language": "en",
+        "sheets": [{"id": "0000000000001", "name": "S", "sheet": {"size": {"standard": "a4"}}}]
+    });
+    assert_eq!(read(&first).unwrap().dates, DateFormat::Computer);
 }

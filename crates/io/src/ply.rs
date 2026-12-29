@@ -5,7 +5,7 @@
 //! and property (normals, intensity, edges, …) is passed over. The file is untrusted: counts are
 //! checked against its size and capped.
 
-use solidcore_record::Vec3;
+use cad_values::Vec3;
 
 use crate::threemf::MeshObject;
 use crate::{IoError, Result};
@@ -150,17 +150,20 @@ pub(crate) fn header(bytes: &[u8]) -> Result<Header> {
         return Err(invalid("not a PLY file (it must start with `ply`)"));
     }
     let head = bytes.get(..bytes.len().min(MAX_HEADER)).unwrap_or(bytes);
-    let end = head.windows(10).position(|w| w == b"end_header").ok_or_else(|| invalid("no `end_header` in the first megabyte"))?;
-    // The rows start after the end of that line (`\n`, `\r\n` or a lone `\r`).
-    let mut body = end + 10;
-    while head.get(body).is_some_and(|b| *b == b' ' || *b == b'\t') {
+    // Comments and obj_info may mention the marker. Only a complete directive line ends the header.
+    let mut offset = 0;
+    let (end, mut body) = head
+        .split_inclusive(|b| matches!(b, b'\n' | b'\r'))
+        .find_map(|line| {
+            let start = offset;
+            offset += line.len();
+            let complete = line.ends_with(b"\n") || line.ends_with(b"\r") || offset == bytes.len();
+            (complete && line.trim_ascii() == b"end_header").then_some((start, offset))
+        })
+        .ok_or_else(|| invalid("no `end_header` in the first megabyte"))?;
+    // split_inclusive stops at CR; consume the LF of CRLF without consuming any binary data.
+    if bytes.get(body.saturating_sub(1)) == Some(&b'\r') && bytes.get(body) == Some(&b'\n') {
         body += 1;
-    }
-    match (head.get(body), head.get(body + 1)) {
-        (Some(b'\r'), Some(b'\n')) => body += 2,
-        (Some(b'\n' | b'\r'), _) => body += 1,
-        (None, _) => {}
-        _ => return Err(invalid("`end_header` is not on a line of its own")),
     }
     let text = String::from_utf8_lossy(head.get(..end).unwrap_or_default());
     let mut encoding = None;
@@ -226,6 +229,16 @@ fn space(b: &u8) -> bool {
     b.is_ascii_whitespace()
 }
 
+/// Whether `s` is "not a number" as a C library prints it: `nan`, `-nan(ind)`, `1.#QNAN`, or `-1.#IND00`
+/// with zeros up to the asked precision. A word that only starts like one of them is not.
+fn is_printed_nan(s: &str) -> bool {
+    let bare = s.strip_prefix(['+', '-']).unwrap_or(s).to_ascii_lowercase();
+    if let Some(payload) = bare.strip_prefix("nan") {
+        return payload.is_empty() || (payload.starts_with('(') && payload.ends_with(')'));
+    }
+    ["1.#qnan", "1.#snan", "1.#ind"].iter().any(|name| bare.strip_prefix(name).is_some_and(|rest| rest.bytes().all(|b| b == b'0')))
+}
+
 impl<'a> Rows<'a> {
     pub(crate) fn new(h: &Header, bytes: &'a [u8]) -> Rows<'a> {
         let b = bytes.get(h.body..).unwrap_or_default();
@@ -248,8 +261,12 @@ impl<'a> Rows<'a> {
                     continue;
                 }
                 let s = std::str::from_utf8(tok).map_err(|_| invalid("a value is not a number"))?;
-                // Integers written as decimals (`255.0`) are taken too.
-                return s.parse::<f64>().map_err(|_| invalid(format!("`{}` is not a number", s.chars().take(32).collect::<String>())));
+                // Integers written as decimals (`255.0`) are taken too, and "not a number" however a
+                // C library prints it: programs write it for a normal or a quality they don't have.
+                return match s.parse::<f64>() {
+                    Err(_) if is_printed_nan(s) => Ok(f64::NAN),
+                    value => value.map_err(|_| invalid(format!("`{}` is not a number", s.chars().take(32).collect::<String>()))),
+                };
             },
         }
     }
@@ -320,13 +337,17 @@ impl Wanted {
 pub(crate) type Vertex = ([f64; 3], Option<[u8; 3]>);
 
 /// A PLY file's vertices, rows `keep` says to keep, and their count in the file. Faces are read
-/// into `faces` (a fan of triangles per face) when given.
+/// into `faces` when given: a fan of triangles per face, and for each face of more than three
+/// corners where its fan starts and how many triangles it has.
 struct Read {
     vertices: u64,
     bad_faces: usize,
 }
 
-fn walk(bytes: &[u8], keep: &mut dyn FnMut(u64) -> bool, on_vertex: &mut dyn FnMut(Vertex), mut faces: Option<&mut Vec<[u32; 3]>>) -> Result<Read> {
+/// The triangles of a file's faces, and the fans among them of faces with more than three corners.
+type Faces<'a> = (&'a mut Vec<[u32; 3]>, &'a mut Vec<(usize, usize)>);
+
+fn walk(bytes: &[u8], keep: &mut dyn FnMut(u64) -> bool, on_vertex: &mut dyn FnMut(Vertex), mut faces: Option<Faces<'_>>) -> Result<Read> {
     let h = header(bytes)?;
     let vertex = h.elements.iter().find(|e| e.name == "vertex").ok_or_else(|| invalid("no `vertex` element"))?;
     let w = Wanted::of(vertex);
@@ -429,12 +450,15 @@ fn walk(bytes: &[u8], keep: &mut dyn FnMut(u64) -> bool, on_vertex: &mut dyn FnM
                     let rgb = w.rgb.map(|c| c.map(|(i, t)| t.channel(v(i))));
                     on_vertex(([v(x), v(y), v(z)], rgb));
                 }
-            } else if wanted_faces && let Some(tris) = faces.as_deref_mut() {
+            } else if wanted_faces && let Some((tris, fans)) = faces.as_mut() {
                 let n = out.vertices;
                 let idx: Option<Vec<u32>> =
                     face.iter().map(|v| (*v >= 0.0 && *v < n as f64 && v.fract() == 0.0).then(|| u32::try_from(*v as u64).ok()).flatten()).collect();
                 match idx {
                     Some(p) if p.len() >= 3 => {
+                        if p.len() > 3 {
+                            fans.push((tris.len(), p.len() - 2));
+                        }
                         for k in 1..p.len() - 1 {
                             tris.push([p[0], p[k], p[k + 1]]);
                         }
@@ -453,6 +477,21 @@ fn walk(bytes: &[u8], keep: &mut dyn FnMut(u64) -> bool, on_vertex: &mut dyn FnM
     Ok(out)
 }
 
+/// The faces among `fans` (where each starts in `triangles`, and how many triangles it has) that a
+/// fan does not fill, a concave one such as an L, split into triangles inside their outlines.
+fn split_concave_faces(positions: &[Vec3], triangles: &mut [[u32; 3]], fans: &[(usize, usize)]) {
+    for &(start, count) in fans {
+        let Some(fan) = triangles.get_mut(start..start + count) else { continue };
+        let Some(&[first, second, _]) = fan.first() else { continue };
+        let face: Vec<u32> = [first, second].into_iter().chain(fan.iter().map(|t| t[2])).collect();
+        let corners: Vec<Vec3> = face.iter().filter_map(|i| positions.get(*i as usize).copied()).collect();
+        let Some(split) = crate::polygon::beyond_a_fan(&corners) else { continue };
+        for (to, places) in fan.iter_mut().zip(split) {
+            *to = places.map(|i| face.get(i).copied().unwrap_or(first));
+        }
+    }
+}
+
 /// How many vertices and faces a PLY file says it has (from its header alone).
 pub fn ply_counts(bytes: &[u8]) -> Result<(u64, u64)> {
     let h = header(bytes)?;
@@ -460,7 +499,7 @@ pub fn ply_counts(bytes: &[u8]) -> Result<(u64, u64)> {
     Ok((count("vertex"), count("face")))
 }
 
-/// A PLY file's faces as a mesh named `name` (a fan of triangles per face; colours, normals and
+/// A PLY file's faces as a mesh named `name` (each face split into triangles; colours, normals and
 /// texture coordinates are not read), with what could not be read.
 pub fn read_ply_mesh(bytes: &[u8], name: &str) -> Result<(Vec<MeshObject>, Vec<String>)> {
     let (vertices, faces) = ply_counts(bytes)?;
@@ -472,6 +511,9 @@ pub fn read_ply_mesh(bytes: &[u8], name: &str) -> Result<(Vec<MeshObject>, Vec<S
     }
     let mut positions: Vec<Vec3> = Vec::new();
     let mut triangles: Vec<[u32; 3]> = Vec::new();
+    // Each face of more than three corners: where its fan starts, and its length. The faces may
+    // come before the vertices, so concave ones are split once all of both are read.
+    let mut fans: Vec<(usize, usize)> = Vec::new();
     let mut finite = true;
     let r = walk(
         bytes,
@@ -480,7 +522,7 @@ pub fn read_ply_mesh(bytes: &[u8], name: &str) -> Result<(Vec<MeshObject>, Vec<S
             finite &= x.is_finite() && y.is_finite() && z.is_finite();
             positions.push(Vec3::new(x, y, z));
         },
-        Some(&mut triangles),
+        Some((&mut triangles, &mut fans)),
     )?;
     if !finite {
         return Err(invalid("a vertex is not a finite number"));
@@ -488,6 +530,7 @@ pub fn read_ply_mesh(bytes: &[u8], name: &str) -> Result<(Vec<MeshObject>, Vec<S
     if triangles.is_empty() {
         return Err(invalid("no face could be read"));
     }
+    split_concave_faces(&positions, &mut triangles, &fans);
     let mut warnings = Vec::new();
     if r.bad_faces > 0 {
         warnings.push(format!("{} face(s) could not be read and were left out", r.bad_faces));
@@ -557,6 +600,22 @@ mod tests {
         assert_eq!(v[3], ([0.0, 1.0, 0.0], Some([128, 128, 128])));
         let (mesh, _) = read_ply_mesh(src.as_bytes(), "Quad").unwrap();
         assert_eq!(mesh[0].triangles, [[0, 1, 2], [0, 2, 3]]);
+        // The same corners with one pushed in, from a corner that does not see the one opposite:
+        // the quad is cut along its other diagonal. Its faces may come before its vertices.
+        let (vertex, face) =
+            ("element vertex 4\nproperty float x\nproperty float y\nproperty float z\n", "element face 1\nproperty list uchar uint vertex_index\n");
+        let (points, corners) = ("4 0 0\n1 1 0\n0 4 0\n0 0 0\n", "4 0 1 2 3\n");
+        for (elements, rows) in [(format!("{vertex}{face}"), format!("{points}{corners}")), (format!("{face}{vertex}"), format!("{corners}{points}"))]
+        {
+            let src = format!("ply\nformat ascii 1.0\n{elements}end_header\n{rows}");
+            let (mesh, _) = read_ply_mesh(src.as_bytes(), "Dart").unwrap();
+            let mut triangles = mesh[0].triangles.clone();
+            for t in &mut triangles {
+                t.sort_unstable();
+            }
+            triangles.sort_unstable();
+            assert_eq!(triangles, [[0, 1, 3], [1, 2, 3]]);
+        }
         // Only points (as the glim maps are written): no colours, no faces.
         let points =
             "ply\nformat ascii 1.0\nelement vertex 2\nproperty float32 x\nproperty float32 y\nproperty float32 z\nend_header\n1 2 3\n4 5 6\n";
@@ -567,6 +626,82 @@ mod tests {
         let (v, _, _) = vertices(points.as_bytes(), 1).unwrap();
         assert_eq!(v, [([1.0, 2.0, 3.0], None)]);
         assert!(read_ply_mesh(points.as_bytes(), "x").is_err(), "a point cloud is not a mesh");
+    }
+
+    /// "Not a number" in a property that is not used, a missing normal say, does not refuse the file,
+    /// however the program's C library prints it. In a position it is still refused.
+    #[test]
+    fn an_unused_value_that_is_not_a_number_does_not_refuse_the_file() {
+        let src = |x: &str, nx: &str| {
+            format!(
+                "ply\nformat ascii 1.0\nelement vertex 3\nproperty float x\nproperty float y\nproperty float z\nproperty float nx\n\
+                 element face 1\nproperty list uchar int vertex_indices\nend_header\n{x} 0 0 {nx}\n1 0 0 0\n0 1 0 0\n3 0 1 2\n"
+            )
+        };
+        for nan in ["nan", "-nan", "-nan(ind)", "nan(0x8000000000000)", "1.#QNAN", "-1.#IND", "1.#QNAN0", "-1.#IND00"] {
+            let (mesh, warnings) = read_ply_mesh(src("0", nan).as_bytes(), "Tri").unwrap();
+            assert!(warnings.is_empty(), "{nan}: {warnings:?}");
+            assert_eq!((mesh[0].positions.len(), &mesh[0].triangles[..]), (3, &[[0, 1, 2]][..]), "{nan}");
+            assert_eq!(vertices(src("0", nan).as_bytes(), 3).unwrap().0.len(), 3, "{nan}");
+            assert!(read_ply_mesh(src(nan, "0").as_bytes(), "Tri").is_err(), "{nan} as a position");
+        }
+        for word in ["north", "nanobot", "nan(ind", "1.#one", "1.#QNANs"] {
+            let refused = read_ply_mesh(src("0", word).as_bytes(), "Tri").unwrap_err().to_string();
+            assert!(refused.contains(&format!("`{word}` is not a number")), "{refused}");
+        }
+    }
+
+    #[test]
+    fn header_marker_inside_comments_does_not_end_the_header() {
+        for ending in ["\n", "\r\n", "\r"] {
+            for comment in ["comment end_header", "comment end_header marks the data", "comment prefix_end_header", "obj_info end_header"] {
+                let src = format!(
+                    "ply\nformat ascii 1.0\n{comment}\nelement vertex 3\nproperty float x\nproperty float y\nproperty float z\n\
+                     element face 1\nproperty list uchar int vertex_indices\nend_header\n0 0 0\n1 0 0\n0 1 0\n3 0 1 2\n"
+                )
+                .replace('\n', ending);
+                assert_eq!(ply_counts(src.as_bytes()).unwrap(), (3, 1), "{comment:?}, {ending:?}");
+                let (mesh, warnings) = read_ply_mesh(src.as_bytes(), "Tri").unwrap();
+                assert!(warnings.is_empty());
+                assert_eq!(mesh[0].positions, [Vec3::ZERO, Vec3::X, Vec3::Y]);
+                assert_eq!(mesh[0].triangles, [[0, 1, 2]]);
+            }
+        }
+    }
+
+    #[test]
+    fn binary_header_marker_in_comment_keeps_the_data_offset() {
+        for big in [false, true] {
+            let original = binary(big);
+            let mut src = b"ply\r\ncomment end_header\r\n".to_vec();
+            src.extend_from_slice(&original[5..]);
+            assert_eq!(ply_counts(&src).unwrap(), (3, 1));
+            let (mesh, warnings) = read_ply_mesh(&src, "Tri").unwrap();
+            assert!(warnings.is_empty());
+            assert_eq!(mesh[0].positions, [Vec3::ZERO, Vec3::new(1.5, 0.0, 0.0), Vec3::new(0.0, 2.5, -3.0)]);
+            assert_eq!(mesh[0].triangles, [[0, 1, 2]]);
+        }
+    }
+
+    #[test]
+    fn header_limit_preserves_complete_directives_and_line_endings() {
+        let padded = |len: usize| {
+            let mut bytes = b"ply\nformat ascii 1.0\ncomment ".to_vec();
+            bytes.resize(len - 1, b' ');
+            bytes.push(b'\n');
+            bytes
+        };
+        let mut bytes = padded(MAX_HEADER - b"end_header".len());
+        bytes.extend(b"end_header_suffix\n");
+        assert!(header(&bytes).is_err(), "a line cut off by the header limit is not a directive");
+        bytes.truncate(MAX_HEADER);
+        assert_eq!(header(&bytes).unwrap().body, MAX_HEADER, "a complete directive at EOF needs no newline");
+
+        let mut bytes = padded(MAX_HEADER - b"end_header\r".len());
+        bytes.extend(b"end_header\r\npayload");
+        let body = header(&bytes).unwrap().body;
+        assert_eq!(body, MAX_HEADER + 1, "consume both bytes of CRLF at the header limit");
+        assert_eq!(&bytes[body..], b"payload");
     }
 
     #[test]

@@ -7,7 +7,7 @@
 //! (`SmLocalOperationGeometryCreation::FaceuseOffset`), and the mark travels with that
 //! face through the extended offset and the copy back (`CopyFaces`) as upstream's does
 //! with the surface. The one difference (a merge that keeps an unpicked survivor) is
-//! `plan/findings/topology.brep_local_operation--1875-face-mark-for-surface-mark.md`.
+//! finding `topology.brep_local_operation--1875-face-mark-for-surface-mark`.
 
 #![allow(clippy::expect_used, clippy::indexing_slicing)] // test helpers
 

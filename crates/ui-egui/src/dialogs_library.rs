@@ -1,9 +1,11 @@
 //! The first local appearance-library consumer, inside the existing Appearance panel.
+use crate::dialogs::tool_body::ToolBody;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::dialogs_appearance::selected_params;
+use crate::tool_form::Field;
 #[cfg(not(target_arch = "wasm32"))]
-use crate::ui_kit::BackingTooltipExt as _;
-use crate::{SolveApp, dialogs_appearance::Ap, selection::SelInput, ui_kit};
+use crate::tool_form::{Accessory, CatalogItem, Content};
+use crate::{SolveApp, dialogs_appearance::Ap, selection::SelInput};
 use serde_json::json;
 use solidcraft_engine::io::catalog::Catalog;
 #[cfg(not(target_arch = "wasm32"))]
@@ -21,6 +23,22 @@ pub struct LocalLibrary {
     pub overwrite: bool,
     pub materials: bool,
     pub material_name: String,
+    /// The remembered library (`Prefs::appearance_library`) was looked at when the panel opened.
+    pub restored: bool,
+}
+
+/// Hand the kept local library (`Prefs::appearance_library`) to `session`, so
+/// `appearance.assign` finds its looks by name (#23643).
+pub(crate) fn sync(session: &mut solidcraft_engine::Session, prefs: &crate::prefs::Prefs) {
+    if session.appearance_library.as_deref().unwrap_or_default() != prefs.appearance_library {
+        session.appearance_library = (!prefs.appearance_library.is_empty()).then(|| prefs.appearance_library.clone());
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn visible_entry(entry: &solidcraft_engine::io::catalog::Entry, materials: bool, query: &str) -> bool {
+    matches!(&entry.definition, Definition::Material(_)) == materials
+        && (entry.definition.name().to_lowercase().contains(query) || entry.id.to_lowercase().contains(query))
 }
 
 fn display_order(mut catalog: Catalog) -> Catalog {
@@ -108,6 +126,41 @@ fn export(app: &mut SolveApp, k: &mut Ap, path: String, overwrite: bool) {
     });
 }
 
+/// The first time the panel draws, the library it was asked to keep (`Prefs::appearance_library`) is
+/// loaded again, unless a library is already named. A library that no longer reads says why in the note.
+#[cfg(not(target_arch = "wasm32"))]
+fn restore(app: &mut SolveApp, k: &mut Ap) {
+    if std::mem::replace(&mut k.local.restored, true) || !k.local.path.is_empty() || app.preferences.appearance_library.is_empty() {
+        return;
+    }
+    k.local.path = app.preferences.appearance_library.clone();
+    k.note = Some(load(app, &mut k.local).unwrap_or_else(|error| error));
+}
+
+/// The appearances of the loaded local library, as the panel's swatches show them.
+pub(crate) fn local_looks(k: &Ap) -> Vec<crate::dialogs_appearance::Look> {
+    k.local
+        .catalog
+        .iter()
+        .flat_map(|catalog| &catalog.entries)
+        .filter_map(|entry| match &entry.definition {
+            solidcraft_engine::io::catalog::Definition::Appearance(look) => Some(crate::dialogs_appearance::Look {
+                preset: None,
+                name: look.name.clone(),
+                category: catalog_name(k),
+                color: look.color,
+                opacity: look.opacity,
+                pbr: look.pbr,
+            }),
+            _ => None,
+        })
+        .collect()
+}
+
+fn catalog_name(k: &Ap) -> String {
+    k.local.catalog.as_ref().map(|c| c.name.clone()).unwrap_or_default()
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 fn load(app: &mut SolveApp, library: &mut LocalLibrary) -> Result<String, String> {
     let result = app.run("library.inspect", json!({"path":library.path}))?;
@@ -119,191 +172,184 @@ fn load(app: &mut SolveApp, library: &mut LocalLibrary) -> Result<String, String
     Ok(note)
 }
 
-pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Ap, inputs: &[SelInput]) {
-    ui_kit::section(ui, "local_library", "Local library", true, |ui| {
-        #[cfg(not(target_arch = "wasm32"))]
-        import_rows(app, ui, k, inputs);
-        #[cfg(target_arch = "wasm32")]
-        {
-            let _ = inputs;
-            ui_kit::text(
-                ui,
-                solidcraft_ui_text::tr_label("Open local libraries in the desktop app. You can export this design's library here."),
-                ui_kit::Text::Note("library_platform"),
-            );
-        }
-        ui_kit::checkbox(ui, solidcraft_ui_text::tr_label("Replace existing library file"), &mut k.local.overwrite);
-        let save = ui_kit::button(ui, solidcraft_ui_text::tr_label("Export design library..."), ui_kit::Button::Normal);
-        crate::scenario::publish_handle("library:export", save.rect.center());
-        if save.clicked() {
-            if app.services.pick_save.is_some() {
-                save_library(app, k.local.token.clone(), k.local.overwrite);
-            } else if !k.local.path.is_empty() {
-                export(app, k, k.local.path.clone(), k.local.overwrite);
-            }
-        }
-        ui_kit::text(
-            ui,
+/// Shared export fields for local and browser sessions.
+fn export_fields<'a>(overwrite: &'a mut bool, save: &'a mut bool) -> Vec<Field<'a>> {
+    vec![
+        Field::toggle("library_overwrite", "Replace existing library file", overwrite),
+        Field::action("library_export", "Export design library...", true, save).target("library:export"),
+        Field::hint(
+            "library_export_hint",
             solidcraft_ui_text::tr_label("Apply your appearance first. Exports assigned appearances and materials created in this design."),
-            ui_kit::Text::Note("library_export"),
-        );
-    });
+        ),
+    ]
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Ap, _: &[SelInput]) {
+    let mut save = false;
+    let mut fields = vec![Field::hint(
+        "library_platform",
+        solidcraft_ui_text::tr_label("Open local libraries in the desktop app. You can export this design's library here."),
+    )];
+    fields.extend(export_fields(&mut k.local.overwrite, &mut save));
+    host.show([Field::section("local_library", "Local library", true, fields)]);
+    if save {
+        export_selected(app, k);
+    }
+}
+
+fn export_selected(app: &mut SolveApp, k: &mut Ap) {
+    if app.services.pick_save.is_some() {
+        save_library(app, k.local.token.clone(), k.local.overwrite);
+    } else if !k.local.path.is_empty() {
+        export(app, k, k.local.path.clone(), k.local.overwrite);
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn import_rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Ap, inputs: &[SelInput]) {
-    let path = ui_kit::row(ui, "Library file", |ui| {
-        let id = ui.make_persistent_id("library_path");
-        ui_kit::cell_editor(ui, id, &mut k.local.path, "Library file", false)
-    });
-    crate::scenario::publish_handle("library:path", path.rect.center());
-    if path.changed() {
+pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Ap, inputs: &[SelInput]) {
+    restore(app, k);
+    let local = &k.local;
+    let path = local.path.clone();
+    let search = local.search.clone();
+    let materials = local.materials;
+    let kept = !path.is_empty() && path == app.preferences.appearance_library;
+    let picked = inputs.first().map(|input| input.items.as_slice()).unwrap_or_default();
+    let selected = selected_params(k, picked);
+    let entry = local
+        .catalog
+        .as_ref()
+        .and_then(|cat| {
+            cat.entries.iter().find(|e| Some(&e.id) == local.selected.as_ref() && matches!(&e.definition, Definition::Material(_)) == materials)
+        })
+        .cloned();
+    let (mut open, mut load_selected, mut apply, mut copy, mut save, mut keep) = (false, false, false, false, false, kept);
+    let mut chosen = None;
+    let material = entry.as_ref().and_then(|entry| if let Definition::Material(m) = &entry.definition { Some(m) } else { None });
+    let density = material.map(|m| format!("{}: {} g/cm³", tr!("material.editor.assigned_density"), m.density_g_cm3));
+    let record = material.and_then(|m| m.physical_card.as_ref());
+    let make_report = || record.map(crate::material_card_review::record_rows).unwrap_or_default();
+    let can_import = entry.is_some() && !local.material_name.trim().is_empty();
+    let mut fields = vec![
+        Field::text("library_path", "Library file", &mut k.local.path, "Library file").target("library:path"),
+        Field::action("library_open", "Open library...", true, &mut open),
+        Field::action("library_load", "Load library", !path.is_empty(), &mut load_selected).target("library:load"),
+        Field::toggle("library_keep", tr!(app, "appearance.keep_library"), &mut keep)
+            .enabled(k.local.catalog.is_some() || kept)
+            .target("library:keep"),
+    ];
+    if let Some(catalog) = &k.local.catalog {
+        fields.extend([
+            Field::hint("library_name", &catalog.name),
+            Field::toggle("library_materials", "Physical material definitions", &mut k.local.materials).target("library:materials"),
+            Field::content(
+                "library_search",
+                Content::Filter { label: "Search this library", query: &mut k.local.search, placeholder: "Search this library" },
+            )
+            .target("library:search"),
+        ]);
+        let query = search.trim().to_lowercase();
+        let items: Vec<_> = catalog
+            .entries
+            .iter()
+            .filter(|entry| visible_entry(entry, materials, &query))
+            .enumerate()
+            .map(|(index, entry)| {
+                let appearance = match &entry.definition {
+                    Definition::Appearance(look) => Some(look),
+                    Definition::Material(m) => m.appearance.as_ref(),
+                };
+                CatalogItem {
+                    key: entry.id.clone(),
+                    label: entry.definition.name().to_owned(),
+                    image: None,
+                    color: appearance.map(|look| look.color),
+                    removable: false,
+                    target: format!("library:entry:{index}"),
+                    tip: format!(
+                        "{} · {} · {}",
+                        entry.id,
+                        entry.provenance.license,
+                        entry.provenance.source_url.as_deref().unwrap_or("Local definition")
+                    ),
+                }
+            })
+            .collect();
+        if items.is_empty() {
+            fields.push(Field::hint(
+                "empty",
+                solidcraft_ui_text::tr_label(if materials { "No matching physical materials." } else { "No matching appearance presets." }),
+            ));
+        }
+        fields.push(Field::accessory(
+            "local_library_entries",
+            Accessory::List { items, selected: k.local.selected.as_deref(), chosen: &mut chosen, visible_rows: 5 },
+        ));
+    }
+    if materials {
+        fields.push(Field::text("material_name", "Name on import", &mut k.local.material_name, "").target("library:material-name"));
+        if let Some(density) = &density {
+            fields.push(Field::hint("library_material_density", density));
+        }
+        if record.is_some() {
+            fields.push(Field::content(
+                "saved_physical_card",
+                Content::ReportSection { label: tr!("ui.material_review.properties"), rows: &make_report },
+            ));
+        }
+        fields.extend([
+            Field::hint(
+                "library_material_copy",
+                solidcraft_ui_text::tr_label("Copies the definition only. Assign it from Physical Material when ready."),
+            ),
+            Field::action("copy_material", "Import material into design", can_import, &mut copy).target("library:material-import"),
+        ]);
+    } else {
+        fields.push(Field::action("apply", "Apply library appearance", entry.is_some() && selected.is_some(), &mut apply).target("library:apply"));
+    }
+    fields.extend(export_fields(&mut k.local.overwrite, &mut save));
+    host.show([Field::section("local_library", "Local library", true, fields)]);
+    if k.local.path != path {
         k.local.catalog = None;
         k.local.selected = None;
     }
-    ui.horizontal(|ui| {
-        if ui_kit::button(ui, solidcraft_ui_text::tr_label("Open library..."), ui_kit::Button::Normal).clicked() {
-            open_library(app, k.local.token.clone());
-        }
-        let load_button = ui_kit::button(ui, "Load library", ui_kit::Button::Enabled(!k.local.path.is_empty()));
-        crate::scenario::publish_handle("library:load", load_button.rect.center());
-        if load_button.clicked() {
-            k.local.catalog = None;
-            k.local.selected = None;
-            k.note = Some(load(app, &mut k.local).unwrap_or_else(|error| error));
-        }
-    });
-    if let Some(catalog) = &k.local.catalog {
-        ui_kit::text(ui, &catalog.name, ui_kit::Text::Report("library_name", false));
-        let mode = ui_kit::checkbox(ui, solidcraft_ui_text::tr_label("Physical material definitions"), &mut k.local.materials);
-        crate::scenario::publish_handle("library:materials", mode.rect.center());
-        if mode.changed() {
-            k.local.selected = None;
-            k.local.material_name.clear();
-        }
-        let search = ui_kit::row(ui, "Search this library", |ui| {
-            let id = ui.make_persistent_id("library_search");
-            ui_kit::search_field(ui, id, &mut k.local.search, "Search this library")
-        });
-        crate::scenario::publish_handle("library:search", search.rect.center());
-        if search.changed() {
-            k.local.selected = None;
-        }
-        let query = k.local.search.trim().to_lowercase();
-        let appearances: Vec<_> = catalog
-            .entries
-            .iter()
-            .filter(|entry| {
-                matches!(&entry.definition, Definition::Material(_)) == k.local.materials
-                    && (entry.definition.name().to_lowercase().contains(&query) || entry.id.contains(&query))
-            })
-            .collect();
-        if appearances.is_empty() {
-            let message = if k.local.materials { "No matching physical materials." } else { "No matching appearance presets." };
-            ui_kit::text(ui, solidcraft_ui_text::tr_label(message), ui_kit::Text::Note("library_empty"));
-        }
-        let row_height = ui_kit::row_height();
-        ui_kit::list_frame(ui, "local_library_entries", |ui| {
-            egui::ScrollArea::vertical().id_salt("local_library_entries").max_height(row_height * 5.0).show_rows(
-                ui,
-                row_height,
-                appearances.len(),
-                |ui, range| {
-                    for index in range {
-                        let Some(entry) = appearances.get(index) else { continue };
-                        ui.horizontal(|ui| {
-                            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
-                            let look = match &entry.definition {
-                                Definition::Appearance(look) => Some(look),
-                                Definition::Material(material) => material.appearance.as_ref(),
-                            };
-                            if let Some(look) = look {
-                                let [r, g, b] = look.color;
-                                ui_kit::color_thumbnail(
-                                    ui,
-                                    ui.scope_id().with((&entry.id, "sample")),
-                                    egui::Color32::from_rgb(r, g, b),
-                                    &look.name,
-                                    (),
-                                );
-                            }
-                            let button =
-                                ui_kit::list_picker(ui, &entry.id, entry.definition.name(), k.local.selected.as_deref() == Some(entry.id.as_str()))
-                                    .backing_on_hover_text(format!(
-                                        "{} · {} · {}",
-                                        entry.id,
-                                        entry.provenance.license,
-                                        entry.provenance.source_url.as_deref().unwrap_or("Local definition")
-                                    ));
-                            crate::scenario::publish_handle(&format!("library:entry:{index}"), button.rect.center());
-                            if button.clicked() {
-                                k.local.selected = Some(entry.id.clone());
-                                k.local.material_name = entry.definition.name().to_string();
-                            }
-                        });
-                    }
-                },
-            );
-        });
+    if materials != k.local.materials {
+        k.local.selected = None;
+        k.local.material_name.clear();
     }
-    let entry = k
-        .local
-        .catalog
-        .as_ref()
-        .and_then(|catalog| {
-            catalog.entries.iter().find(|entry| {
-                Some(&entry.id) == k.local.selected.as_ref() && matches!(&entry.definition, Definition::Material(_)) == k.local.materials
-            })
-        })
-        .cloned();
-    if k.local.materials {
-        let name = ui_kit::row(ui, "Name on import", |ui| {
-            let id = ui.make_persistent_id("library_material_name");
-            ui_kit::cell_editor(ui, id, &mut k.local.material_name, "Name on import", false)
-        });
-        crate::scenario::publish_handle("library:material-name", name.rect.center());
-        if let Some(entry) = &entry
-            && let Definition::Material(material) = &entry.definition
-        {
-            ui_kit::text(
-                ui,
-                &format!("{}: {} g/cm³", solidcraft_ui_text::tr("material.editor.assigned_density"), material.density_g_cm3),
-                ui_kit::Text::Report("library_material_density", false),
-            );
-            if let Some(card) = &material.physical_card {
-                crate::material_card_review::show_record(ui, card);
-            }
-        }
-        ui_kit::text(
-            ui,
-            solidcraft_ui_text::tr_label("Copies the definition only. Assign it from Physical Material when ready."),
-            ui_kit::Text::Note("library_material_copy"),
-        );
-        let copy = ui_kit::button(
-            ui,
-            solidcraft_ui_text::tr_label("Import material into design"),
-            ui_kit::Button::Enabled(entry.is_some() && !k.local.material_name.trim().is_empty()),
-        );
-        crate::scenario::publish_handle("library:material-import", copy.rect.center());
-        if copy.clicked()
-            && let Some(entry) = entry
-        {
-            k.note = Some(
-                match app.run("library.apply", json!({"path":k.local.path,"entry":entry.id,"revision":entry.revision,"name":k.local.material_name})) {
-                    Ok(_) => solidcraft_ui_text::tr_label("Material copied. Existing body assignments are unchanged.").to_string(),
-                    Err(error) => error,
-                },
-            );
-        }
-        return;
-    }
-    let picked = inputs.first().map(|input| input.items.as_slice()).unwrap_or(&[]);
-    let selected = selected_params(k, picked);
-    let apply = ui_kit::button(ui, "Apply library appearance", ui_kit::Button::Enabled(entry.is_some() && selected.is_some()));
-    crate::scenario::publish_handle("library:apply", apply.rect.center());
-    if apply.clicked()
-        && let (Some(entry), Some(selected)) = (entry, selected)
+    if search != k.local.search && entry.as_ref().is_some_and(|entry| !visible_entry(entry, k.local.materials, &k.local.search.trim().to_lowercase()))
     {
+        k.local.selected = None;
+    }
+    if keep != kept {
+        app.preferences.appearance_library = if keep { k.local.path.clone() } else { String::new() };
+    }
+    if let Some(id) = chosen
+        && let Some(chosen) = k.local.catalog.as_ref().and_then(|cat| cat.entries.iter().find(|e| e.id == id))
+    {
+        k.local.selected = Some(id);
+        k.local.material_name = chosen.definition.name().to_owned();
+    }
+    if open {
+        open_library(app, k.local.token.clone());
+    }
+    if load_selected {
+        k.local.catalog = None;
+        k.local.selected = None;
+        k.note = Some(load(app, &mut k.local).unwrap_or_else(|error| error));
+    }
+    if save {
+        export_selected(app, k);
+    }
+    if copy && let Some(entry) = &entry {
+        k.note = Some(
+            match app.run("library.apply", json!({"path":k.local.path,"entry":entry.id,"revision":entry.revision,"name":k.local.material_name})) {
+                Ok(_) => solidcraft_ui_text::tr_label("Material copied. Existing body assignments are unchanged.").to_string(),
+                Err(error) => error,
+            },
+        );
+    }
+    if apply && let (Some(entry), Some(selected)) = (entry, selected) {
         let mut targets = serde_json::Map::new();
         for key in ["bodies", "faces", "components"] {
             if let Some(value) = selected.get(key) {

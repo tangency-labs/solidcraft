@@ -1,12 +1,12 @@
 //! Stable configuration style targets. Display indices and placement names are never saved.
 use super::Column;
 use crate::{DocError, Document, FeatureKind, ModelState, Result};
+use cad_values::Vec3;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use solidcore_record::Vec3;
 use solidcraft_geom::prelude::*;
 
-pub(crate) fn shell_plane_family(planes: impl IntoIterator<Item = Option<solidcore_record::Plane>>) -> bool {
+pub(crate) fn shell_plane_family(planes: impl IntoIterator<Item = Option<cad_values::Plane>>) -> bool {
     let mut planes = planes.into_iter();
     let Some(Some(first)) = planes.next() else { return false };
     first.origin.is_finite() && first.x.is_finite() && first.y.is_finite() && planes.all(|plane| plane == Some(first))
@@ -15,13 +15,32 @@ pub(crate) fn shell_plane_family(planes: impl IntoIterator<Item = Option<solidco
 /// The longest face or edge name a saved model reference keeps, in bytes.
 pub const MAX_REFERENCE_NAME_BYTES: usize = 512;
 
+/// Whether `value` is a literal 0 of `kind` (`0`, `0 mm`, `0 deg`). No parameter values are at
+/// hand here, so an expression that works out to 0 does not count.
+fn literal_zero(value: &str, kind: crate::expr::Kind) -> bool {
+    crate::expr::is_literal(value)
+        && crate::expr::eval_with(value, &|name| Err(DocError::Unknown(name.into())))
+            .ok()
+            .and_then(|value| value.to_kind(kind).ok())
+            .is_some_and(|value| value.abs() < 1e-12)
+}
+
+/// A taper of 0 builds a straight extrude, whose caps and sides are certified as with no taper
+/// (the Extrude dialog saves a taper of 0, #15413). Both sides' tapers count: a second side's
+/// draft leans its walls as the first side's does.
+pub(crate) fn untapered(extent: &crate::Extent) -> bool {
+    [&extent.taper, &extent.taper2].into_iter().all(|taper| taper.as_deref().is_none_or(|value| literal_zero(value, crate::expr::Kind::Angle)))
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ConfigFaceTarget {
     pub body: String,
     pub origin_feature: u64,
     pub name: String,
-    /// Definition-frame point for diagnostics and rendering; never a resolver fallback.
+    /// Definition-frame point for diagnostics and rendering. It finds a face only where another
+    /// build renamed a converted mesh's faces ([`crate::name_lookup::reconverted_face_on`]).
+    /// Anchored planes keep their own pick in PlaneRef::Face.at.
     pub point: Vec3,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub certificate: Option<super::FaceCertificate>,
@@ -39,7 +58,7 @@ impl ConfigFaceTarget {
             certificate.validate()?;
         }
         if self.body.is_empty()
-            || self.body.len() > 128
+            || self.body.chars().count() > 128
             || self.name.is_empty()
             || self.name.len() > MAX_REFERENCE_NAME_BYTES
             || self.origin_feature == 0
@@ -55,7 +74,7 @@ pub fn validate_face_target_json(target: &Value) -> Result<()> {
     let fields = target.as_object().ok_or_else(|| DocError::Invalid("face target must be an object".into()))?;
     if !(4..=5).contains(&fields.len())
         || fields.keys().any(|key| !["body", "origin_feature", "name", "point", "certificate"].contains(&key.as_str()))
-        || fields.get("body").and_then(Value::as_str).is_none_or(|body| body.is_empty() || body.len() > 128)
+        || fields.get("body").and_then(Value::as_str).is_none_or(|body| body.is_empty() || body.chars().count() > 128)
         || fields.get("name").and_then(Value::as_str).is_none_or(|name| name.is_empty() || name.len() > MAX_REFERENCE_NAME_BYTES)
         || fields.get("origin_feature").and_then(Value::as_u64).is_none_or(|id| id == 0)
         || fields.get("point").and_then(Value::as_array).is_none_or(|point| {
@@ -72,39 +91,70 @@ pub fn validate_face_target_json(target: &Value) -> Result<()> {
 
 /// Budget malformed style nodes before decoding their typed representation.
 pub fn validate_styles_json(value: &Value) -> Result<()> {
-    if let Some(columns) = value.get("configs").and_then(|v| v.get("columns")).and_then(Value::as_array) {
-        if columns.len() > super::MAX_COLUMNS {
-            return Err(DocError::Invalid("too many configuration columns".into()));
-        }
-        for column in columns {
-            if let Some(target) = column.get("face_appearance") {
-                validate_face_target_json(target)?;
-            }
-            if let Some(id) = column.get("component_appearance")
-                && id.as_u64().is_none_or(|id| id == 0)
-            {
-                return Err(DocError::Invalid("configuration component ID must be nonzero".into()));
-            }
-        }
+    if let Some(columns) = value.get("configs").and_then(|v| v.get("columns")) {
+        // The list rules (at most `MAX_COLUMNS`) are the design validator's: one function.
+        crate::format::validate_columns_list(&columns.to_string())?;
     }
     if let Some(faces) = value.get("appearances").and_then(|value| value.get("faces")).and_then(Value::as_array) {
         for face in faces {
-            if let Some(certificate) = face.get("certificate") {
-                super::validate_certificate_json(certificate)?;
-                if !certificate.is_null()
-                    && (face.get("strict_name").and_then(Value::as_bool) != Some(true)
-                        || face.get("body").and_then(Value::as_str).is_none_or(|body| body.is_empty() || body.len() > 128)
-                        || face.get("name").and_then(Value::as_str).is_none_or(|name| name.is_empty() || name.len() > MAX_REFERENCE_NAME_BYTES)
-                        || face.get("point").and_then(Value::as_array).is_none_or(|point| {
-                            point.len() != 3 || point.iter().any(|value| value.as_f64().is_none_or(|value| !value.is_finite() || value.abs() > 1e9))
-                        }))
-                {
-                    return Err(DocError::Invalid("invalid certified face appearance".into()));
-                }
-            }
+            validate_face_appearance_value(face)?;
         }
     }
     Ok(())
+}
+
+pub(crate) fn validate_column_value(column: &Value) -> Result<()> {
+    if let Some(target) = column.get("face_appearance") {
+        validate_face_target_json(target)?;
+    }
+    if let Some(id) = column.get("component_appearance")
+        && id.as_u64().is_none_or(|id| id == 0)
+    {
+        return Err(DocError::Invalid("configuration component ID must be nonzero".into()));
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_face_appearance_value(face: &Value) -> Result<()> {
+    let Some(certificate) = face.get("certificate") else { return Ok(()) };
+    super::validate_certificate_json(certificate)?;
+    if certificate.is_null() {
+        return Ok(());
+    }
+    let problem =
+        if face.get("strict_name").and_then(Value::as_bool) != Some(true) {
+            "only a configuration's face appearance may keep a face certificate".to_string()
+        } else if face.get("body").and_then(Value::as_str).is_none_or(|body| body.is_empty() || body.chars().count() > 128) {
+            "its body name is missing, empty or longer than 128 characters".to_string()
+        } else if face.get("name").and_then(Value::as_str).is_none_or(|name| name.is_empty() || name.len() > MAX_REFERENCE_NAME_BYTES) {
+            format!("its face name is missing, empty or longer than {MAX_REFERENCE_NAME_BYTES} bytes")
+        } else if face.get("point").and_then(Value::as_array).is_none_or(|point| {
+            point.len() != 3 || point.iter().any(|value| value.as_f64().is_none_or(|value| !value.is_finite() || value.abs() > 1e9))
+        }) {
+            "its point is not three numbers within 1e9 mm of the origin".to_string()
+        } else {
+            return Ok(());
+        };
+    Err(DocError::Invalid(format!("invalid certified face appearance ({}): {problem}", describe_face_appearance(face))))
+}
+
+/// A stored face appearance as a person can find it again: its body, face name, point and appearance name.
+/// Each value is cut short, so a damaged record cannot make the message huge.
+fn describe_face_appearance(face: &Value) -> String {
+    fn short(text: &str, limit: usize) -> String {
+        let mut cut: String = text.chars().take(limit).collect();
+        if text.chars().nth(limit).is_some() {
+            cut.push_str("...");
+        }
+        cut
+    }
+    let quoted = |value: Option<&Value>| value.and_then(Value::as_str).map(|text| format!("{:?}", short(text, 64)));
+    let body = quoted(face.get("body")).map_or_else(|| "no body".to_string(), |body| format!("body {body}"));
+    let name = quoted(face.get("name")).map_or_else(|| "no face name".to_string(), |name| format!("face {name}"));
+    let point = face.get("point").map_or_else(|| "no point".to_string(), |point| format!("point {}", short(&point.to_string(), 80)));
+    let look = quoted(face.get("look").and_then(|look| look.get("name")))
+        .map_or_else(|| "no appearance name".to_string(), |look| format!("appearance {look}"));
+    format!("{body}, {name}, {point}, {look}")
 }
 
 impl Document {
@@ -114,9 +164,9 @@ impl Document {
         match (certificate, &feature.kind) {
             (FaceCertificate::Box { .. }, FeatureKind::Box { operation: crate::Operation::NewBody | crate::Operation::Join, .. }) => true,
             (FaceCertificate::CylinderCap { .. }, FeatureKind::Cylinder { operation: crate::Operation::NewBody | crate::Operation::Join, .. }) => true,
-            (FaceCertificate::ExtrudeCap { sketch, .. }, FeatureKind::Extrude { sketch: current, extent, operation: crate::Operation::NewBody | crate::Operation::Join, .. }) => sketch == current && extent.taper.is_none(),
+            (FaceCertificate::ExtrudeCap { sketch, .. }, FeatureKind::Extrude { sketch: current, extent, operation: crate::Operation::NewBody | crate::Operation::Join, .. }) => sketch == current && untapered(extent),
             (FaceCertificate::ExtrudeSide { sketch, curve }, FeatureKind::Extrude { sketch: current, extent, operation: crate::Operation::NewBody | crate::Operation::Join, .. }) => {
-                sketch == current && extent.taper.is_none()
+                sketch == current && untapered(extent)
                     && self.feature(*sketch).is_some_and(|feature| matches!(&feature.kind, FeatureKind::Sketch { sketch, .. } if sketch.curves.iter().any(|candidate| candidate.id == *curve && !candidate.construction && matches!(candidate.kind, solidcraft_sketch::CurveKind::Line { .. } | solidcraft_sketch::CurveKind::Circle { .. } | solidcraft_sketch::CurveKind::Arc { .. }))))
             }
             (FaceCertificate::Imported { .. }, FeatureKind::Import { .. }) => true,
@@ -147,16 +197,18 @@ impl Document {
                     role == super::cylinder_cap_role(*high)
                 }
                 (super::FaceCertificate::ExtrudeCap { sketch, high, outer, holes }, FeatureKind::Extrude { sketch: producer_sketch, extent, operation: crate::Operation::NewBody | crate::Operation::Join, .. }) => {
-                    sketch == producer_sketch && extent.taper.is_none()
+                    sketch == producer_sketch && untapered(extent)
                         && role == format!("cap:{}:{}", if *high { "high" } else { "low" }, super::cap_key(outer, holes))
                 }
                 (super::FaceCertificate::ExtrudeSide { sketch, curve }, FeatureKind::Extrude { sketch: producer_sketch, extent, operation: crate::Operation::NewBody | crate::Operation::Join, .. }) => {
-                    sketch == producer_sketch && extent.taper.is_none() && role == format!("side:{curve}")
+                    sketch == producer_sketch && untapered(extent) && role == format!("side:{curve}")
                         && self.feature(*sketch).is_some_and(|feature| matches!(&feature.kind, FeatureKind::Sketch { sketch, .. } if sketch.curves.iter().any(|candidate| candidate.id == *curve && !candidate.construction && matches!(candidate.kind, solidcraft_sketch::CurveKind::Line { .. } | solidcraft_sketch::CurveKind::Circle { .. } | solidcraft_sketch::CurveKind::Arc { .. }))))
                 }
-                // A linked design's face is named after its name there (`link:…`, see lineage::link_role).
+                // A linked design's face is named after its name there (`link:…`, see lineage::link_role), and
+                // one of a hollow the file lists before the solid round it `within:<k>` (lineage::imported_tool).
                 (super::FaceCertificate::Imported { .. }, FeatureKind::Import { .. }) => {
-                    role.strip_prefix("face:").is_some_and(|index| index.parse::<usize>().is_ok()) || role.starts_with("link:")
+                    ["face:", "within:"].iter().any(|of| role.strip_prefix(of).is_some_and(|index| index.parse::<usize>().is_ok()))
+                        || role.starts_with("link:")
                 }
                 (super::FaceCertificate::Lineage, _) => !role.is_empty(),
                 (super::FaceCertificate::ShellPlanar { source_producer, source, inner }, FeatureKind::Shell { .. }) => {
@@ -171,17 +223,12 @@ impl Document {
         let valid = match &feature.kind {
             FeatureKind::Box { .. } => ["+x", "-x", "+y", "-y", "+z", "-z"].contains(&role),
             FeatureKind::Cylinder { .. } => ["top", "bottom", "side"].contains(&role),
+            FeatureKind::Sphere { .. } => role == "side",
             // Curved side lineage currently uses centroid/nearest-curve heuristics;
             // certify caps only until the naming layer supplies proven curve provenance.
             FeatureKind::Extrude { extent, .. } => {
                 extent.from.is_none()
-                    && extent.start_offset.as_deref().is_none_or(|value| {
-                        crate::expr::is_literal(value)
-                            && crate::expr::eval_with(value, &|name| Err(DocError::Unknown(name.into())))
-                                .ok()
-                                .and_then(|value| value.to_kind(crate::expr::Kind::Length).ok())
-                                .is_some_and(|value| value.abs() < 1e-12)
-                    })
+                    && extent.start_offset.as_deref().is_none_or(|value| literal_zero(value, crate::expr::Kind::Length))
                     && extent.distance2.is_none()
                     && ["start", "top", "bottom"].contains(&role)
             }
@@ -192,6 +239,25 @@ impl Document {
             return Err(DocError::Invalid("this face has no supported stable semantic lineage".into()));
         }
         Ok(())
+    }
+    /// The cap a straight extrude certified, as a history-name target, once an edit has drafted
+    /// that extrude (a thin wall's cap and any other producer are not read this way): the cap
+    /// closing the same end, by the end's name without its loop. `None` for any other target and
+    /// while the extrude is straight, which the certificate answers itself.
+    fn drafted_cap_target(&self, target: &ConfigFaceTarget) -> Option<ConfigFaceTarget> {
+        let Some(super::FaceCertificate::ExtrudeCap { sketch, .. }) = &target.certificate else { return None };
+        let feature = self.feature(target.origin_feature)?;
+        let FeatureKind::Extrude {
+            sketch: producer_sketch, extent, operation: crate::Operation::NewBody | crate::Operation::Join, thin: None, ..
+        } = &feature.kind
+        else {
+            return None;
+        };
+        if sketch != producer_sketch || untapered(extent) {
+            return None;
+        }
+        let name = crate::history_names::cap_end_name(&target.name).into_owned();
+        Some(ConfigFaceTarget { name, certificate: Some(super::FaceCertificate::Lineage), ..target.clone() })
     }
     /// A face target for messages: its role on its feature where the certificate tells it, else
     /// its name, and its body (`the top cap of E1 on `Body1``).
@@ -206,6 +272,7 @@ impl Document {
                 format!("the {}{} side", if *high { "+" } else { "-" }, ["x", "y", "z"].get(usize::from(*axis)).copied().unwrap_or("?"))
             }
             Some(super::FaceCertificate::ExtrudeSide { curve, .. }) => format!("the side along `{curve}`"),
+            Some(super::FaceCertificate::Imported { .. }) => "the imported face".to_string(),
             _ => format!("face `{}`", target.name),
         };
         format!("{role} of {feature} on `{}`", target.body)
@@ -213,6 +280,16 @@ impl Document {
 
     /// Verify the current named pieces describe one surface, not ambiguous generated roles.
     pub fn configuration_face_indices(&self, body: &crate::ModelBody, target: &ConfigFaceTarget) -> Result<Vec<usize>> {
+        // A cap certified while its extrude was straight: an edit that drafts the extrude later
+        // leaves no certified cap (only straight extrudes are certified), but the cap keeps the
+        // name of the end it closes. The one face that name finds is the cap.
+        if let Some(by_end) = self.drafted_cap_target(target) {
+            let found = self.configuration_face_indices(body, &by_end)?;
+            return match found.as_slice() {
+                [_] => Ok(found),
+                _ => Err(DocError::Invalid(format!("{} no longer exists", self.describe_face_target(target)))),
+            };
+        }
         self.certify_config_face(target)?;
         if body.body.is_mesh() || body.definition_name() != target.body {
             return Err(DocError::Invalid("configured face definition does not match".into()));
@@ -221,13 +298,44 @@ impl Document {
             return self.lineage_face_indices(body, &target.name);
         }
         if let Some(super::FaceCertificate::ShellPlanar { source_producer, source, inner }) = &target.certificate {
-            let indices: Vec<_> = body.body.face_sources().into_iter().flatten().enumerate().filter_map(|(index, current)| {
-                matches!(current, Some(solidcraft_kernel::FaceSource::ShellPlanar { producer: Some(producer), source: current_source, inner: current_inner, .. }) if *producer == target.origin_feature && inner == current_inner && super::flat_source_matches(source, current_source, *source_producer)).then_some(index)
-            }).collect();
+            // Suppression deliberately removes the support feature. It is not a
+            // timeline move to the original face before an enabled Shell.
+            let original_support = !*inner && self.feature(target.origin_feature).is_some_and(|feature| !feature.suppressed);
+            let indices: Vec<_> = body
+                .body
+                .face_sources()
+                .into_iter()
+                .flatten()
+                .enumerate()
+                .filter_map(|(index, current)| {
+                    let matched = match current {
+                        Some(solidcraft_kernel::FaceSource::ShellPlanar {
+                            producer: Some(producer),
+                            source: current_source,
+                            inner: current_inner,
+                            ..
+                        }) => {
+                            *producer == target.origin_feature
+                                && inner == current_inner
+                                && super::flat_source_matches(source, current_source, *source_producer)
+                        }
+                        // The outer face is the original support, not an offset of it. A
+                        // timeline move can put its sketch before the shell: the exact source
+                        // certificate still identifies that support there. Inner faces exist
+                        // only after shelling and must retain their shell certificate.
+                        Some(current) if original_support => super::flat_source_matches(source, current, *source_producer),
+                        _ => false,
+                    };
+                    matched.then_some(index)
+                })
+                .collect();
             // A shell can split one original support into several pieces. All pieces
             // must retain the same canonical frame, not merely lie on a common plane.
             if !shell_plane_family(indices.iter().map(|index| body.body.face_plane(*index))) {
-                return Err(DocError::Unknown("shell planar face certificate is missing or ambiguous".into()));
+                return Err(DocError::Unknown(format!(
+                    "{}: shell planar face certificate is missing or ambiguous",
+                    self.describe_face_target(target),
+                )));
             }
             return Ok(indices);
         }
@@ -294,7 +402,14 @@ impl Document {
                     .collect();
             }
             if indices.is_empty() {
-                return Err(DocError::Unknown("constructed side certificate no longer exists".into()));
+                // No face carries the side's certificate now (an edit before it changed how the
+                // side was built, or what made it failed): the side's history name still finds
+                // it when it is there (T-5161). A side that is gone fails the feature plainly, as
+                // a lost cap does, never with the certificate's own wording.
+                return self
+                    .lineage_face_indices(body, &target.name)
+                    .map(|indices| self.without_copies(body, indices))
+                    .map_err(|_| DocError::Invalid(format!("{} no longer exists", self.describe_face_target(target))));
             }
             return Ok(self.without_copies(body, indices));
         }
@@ -328,7 +443,7 @@ impl Document {
                     Vec::new()
                 };
                 if named.is_empty() {
-                    return Err(DocError::Unknown("immutable import face certificate no longer exists".into()));
+                    return Err(DocError::Invalid(format!("{} no longer exists", self.describe_face_target(target))));
                 }
                 return Ok(self.without_copies(body, named));
             }
@@ -413,14 +528,36 @@ impl Document {
         Ok(result)
     }
     /// Maintain columns and row cell alignment when component definitions are deleted.
+    pub fn remove_configuration_bodies(&mut self, gone: &std::collections::BTreeSet<String>) {
+        let keep: Vec<bool> =
+            self.configs.columns.iter().map(|c| !matches!(c, Column::Material(body) | Column::Appearance(body) if gone.contains(body))).collect();
+        self.retain_configuration_columns(&keep);
+    }
+
     pub fn remove_configuration_components(&mut self, ids: &[u64]) {
         let keep: Vec<bool> = self.configs.columns.iter().map(|c| !matches!(c,Column::ComponentAppearance(id) if ids.contains(id))).collect();
-        let mut mask = keep.iter();
-        self.configs.columns.retain(|_| mask.next().copied().unwrap_or(false));
-        for row in &mut self.configs.rows {
-            let mut mask = keep.iter();
-            row.cells.retain(|_| mask.next().copied().unwrap_or(false));
-        }
+        self.retain_configuration_columns(&keep);
         self.appearances.components.retain(|id, _| !ids.contains(id));
+    }
+
+    /// Removing a placement also removes its suppression column, that column's cells and the
+    /// suppression the active row applied to it.
+    pub fn remove_configuration_occurrences(&mut self, ids: &std::collections::BTreeSet<u64>) {
+        self.configs.suppressed_occurrences.retain(|id| !ids.contains(id));
+        let keep: Vec<bool> = self.configs.columns.iter().map(|c| !matches!(c, Column::SuppressOccurrence(id) if ids.contains(id))).collect();
+        self.retain_configuration_columns(&keep);
+    }
+
+    fn retain_configuration_columns(&mut self, keep: &[bool]) {
+        // Rows another snapshot shares are copied only when a column actually goes.
+        if keep.contains(&false) {
+            let mut mask = keep.iter();
+            self.configs.columns.retain(|_| mask.next().copied().unwrap_or(false));
+            for row in &mut self.configs.rows {
+                let row = std::sync::Arc::make_mut(row);
+                let mut mask = keep.iter();
+                row.cells.retain(|_| mask.next().copied().unwrap_or(false));
+            }
+        }
     }
 }

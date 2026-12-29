@@ -36,6 +36,7 @@ use solidcore::SolidError;
 use crate::case::CaseContext;
 use crate::runner::default_cases;
 use crate::{Case, HarnessError, Output, Rng, UnitDiff};
+use solidcore::math::det;
 
 /// The runner.
 pub struct Runner;
@@ -1077,7 +1078,7 @@ fn gen_curve(rng: &mut Rng, p: &PlaneIn, s: f64) -> CurveIn {
         k => {
             let c = q(rng);
             let ang = rng.uniform(0.0, std::f64::consts::TAU);
-            let (ca, sa) = (ang.cos(), ang.sin());
+            let (ca, sa) = (det::cos(ang), det::sin(ang));
             let ex = add(mul(x, ca), mul(y, sa));
             let ey = add(mul(x, -sa), mul(y, ca));
             let ey = if rng.chance(0.3) { mul(ey, -1.0) } else { ey };
@@ -1244,7 +1245,7 @@ fn gen_case(rng: &mut Rng) -> Inputs {
                 rng.uniform(d[1] - 0.5, d[3] + 0.5),
             );
             let ang = rng.uniform(0.0, std::f64::consts::TAU);
-            let (ca, sa) = (ang.cos(), ang.sin());
+            let (ca, sa) = (det::cos(ang), det::sin(ang));
             let ex = add(mul(x, ca), mul(y, sa));
             let ey = add(mul(x, -sa), mul(y, ca));
             let ey = if rng.chance(0.3) { mul(ey, -1.0) } else { ey };
@@ -1324,5 +1325,454 @@ impl UnitDiff for Runner {
 
     fn run_rust(&self, case: &Case) -> Result<Output, HarnessError> {
         rust(&case.parse()?)
+    }
+}
+
+
+/// `TrimCurve` truths (WR-455, #17404, moved point contacts to curve-interval ends): every
+/// case of the unit is trimmed by the library and judged against what trimming to the
+/// domain means, with certified bounds (PROVEN asserted here; ARGUED noted in the docs).
+#[cfg(test)]
+mod wr455 {
+    use super::*;
+    use solidcore::math::Point2;
+    use solidcore::nurbs::math::gamma;
+
+    /// A certified upper bound on the distance from `q` to the trimmed region: the plane
+    /// over `dom` clamped to its own domain, which is where `trim_curve_to_plane_domain`'s
+    /// boundary corners are (`Plane::evaluate_point` clamps them). The bound is the distance
+    /// to one point of the region (the clamped least-squares parameters of `q`, evaluated
+    /// by the library, which clamps again into the same intersection), plus the rounding of
+    /// that evaluation (`o + u s_x X + v s_y Y`: two products and two sums per coordinate,
+    /// `gamma(4)` of the absolute terms; `gamma(8)` taken) and of the distance (as
+    /// `certify::nearest`). Any point of the region bounds the distance from above, so the
+    /// projection's own rounding does not matter. NaN gives NaN, which every `<=` refuses.
+    fn region_gap_above(plane: &Plane, dom: [f64; 4], q: Vec3) -> f64 {
+        let pos = plane.position();
+        let (o, x, y) = (pos.origin(), pos.x_axis(), pos.y_axis());
+        let s = plane.uv_scale();
+        let (ex, ey) = (x * s.x, y * s.y);
+        let d = q - o;
+        let (g11, g12, g22) = (ex.dot(ex), ex.dot(ey), ey.dot(ey));
+        let (r1, r2) = (d.dot(ex), d.dot(ey));
+        let det = g11 * g22 - g12 * g12;
+        let u = ((r1 * g22 - r2 * g12) / det).clamp(dom[0], dom[2]);
+        let v = ((r2 * g11 - r1 * g12) / det).clamp(dom[1], dom[3]);
+        let p = plane.evaluate_point(Point2::new(u, v));
+        let reach = o.max_dimension()
+            + dom[0].abs().max(dom[2].abs()) * s.x.abs() * x.max_dimension()
+            + dom[1].abs().max(dom[3].abs()) * s.y.abs() * y.max_dimension();
+        q.distance(p)
+            + gamma(8) * reach * 3.0_f64.sqrt()
+            + gamma(8) * q.max_dimension().max(p.max_dimension()) * 3.0_f64.sqrt()
+    }
+
+    /// A certified upper bound on the distance from every point of a piece to the region.
+    /// A non-rational degree-1 B-spline is the polyline of its control points and the
+    /// distance to a convex set is convex along a segment, so the control points' bounds
+    /// cover it (PROVEN). An ellipse piece is bounded in closed form by [`arc_gap_above`].
+    ///
+    /// With the bound, the rounding allowance it holds (zero for a degree-1 piece, whose
+    /// point bounds keep theirs within the slack, so its check stays exact; `gamma(64)` of
+    /// the absolute terms for an arc, [`arc_gap_above`]). The judge flags a piece when its
+    /// bound, less that allowance, is still above `tol` plus the slack: the piece is
+    /// provably off the region. It does not prove an arc inside: the allowance can exceed
+    /// the slack, and at zero tolerance an arc ending exactly on a side cannot be proved
+    /// inside within rounding (#32305).
+    fn piece_gap_above(plane: &Plane, dom: [f64; 4], c: &Curve) -> (f64, f64) {
+        match c.kind() {
+            CurveKind::BSpline(bs) => {
+                let nurb = bs.gw_nurb().expect("a NURB");
+                assert_eq!(nurb.degree(), 1, "a degree-1 piece");
+                let mut worst = 0.0_f64;
+                for p in nurb.cpts() {
+                    assert!(p.w == NOW, "a non-rational piece");
+                    let g = region_gap_above(plane, dom, Vec3::new(p.x, p.y, p.z));
+                    assert!(!g.is_nan());
+                    worst = worst.max(g);
+                }
+                (worst, 0.0)
+            }
+            CurveKind::Ellipse(e) => arc_gap_above(plane, dom, e),
+            _ => panic!("an unexpected piece kind"),
+        }
+    }
+
+    /// The least and greatest of `f0 + a cos t + b sin t` over `t` in `[t0, t1]`
+    /// (radians): `f0 + R cos(t - phi)` with `R = hypot(a, b)`, `phi = atan2(b, a)`, whose
+    /// extremes on an interval are at its ends or at `phi` (greatest) and `phi + pi`
+    /// (least) plus whole turns when the interval holds one (PROVEN; exact up to the
+    /// rounding [`arc_gap_above`] allows for).
+    fn sinusoid_range(f0: f64, a: f64, b: f64, t0: f64, t1: f64) -> (f64, f64) {
+        use core::f64::consts::{PI, TAU};
+        let r = det::hypot(a, b);
+        let phi = det::atan2(b, a);
+        let holds = |x: f64| x + TAU * ((t0 - x) / TAU).ceil() <= t1;
+        let f = |t: f64| f0 + a * det::cos(t) + b * det::sin(t);
+        let (fa, fb) = (f(t0), f(t1));
+        let hi = if holds(phi) { f0 + r } else { fa.max(fb) };
+        let lo = if holds(phi + PI) { f0 - r } else { fa.min(fb) };
+        (lo, hi)
+    }
+
+    /// A certified upper bound on the distance from an elliptic arc
+    /// `o + r_x cos t X + r_y sin t Y` (its STEP interval, degrees) to the region `dom` of
+    /// the plane `O + u e_u + v e_v`, in closed form: `u` and `v` are linear in the point,
+    /// so along the arc each is a sinusoid in `t` whose range [`sinusoid_range`] gives
+    /// exactly. With `du`, `dv` the most the arc leaves `[dom[0], dom[2]]` and
+    /// `[dom[1], dom[3]]` by, every arc point is within `du |e_u| + dv |e_v|` of a region
+    /// point in the plane (move it back along the axes), plus the arc's distance from the
+    /// plane, `|n.(o - O)| + |r_x| |n.X| + |r_y| |n.Y|`, for the unit normal `n` (PROVEN).
+    /// Rounding: `gamma(64)` of the absolute terms (ARGUED: a few dozen operations, `cos`,
+    /// `sin`, `atan2` within an ulp as the platform libm documents), returned as the
+    /// second value: the bound less it is what the judge compares, so an arc is flagged
+    /// only when provably off the region, at any tolerance including zero.
+    fn arc_gap_above(plane: &Plane, dom: [f64; 4], e: &Ellipse) -> (f64, f64) {
+        let pos = plane.position();
+        let s = plane.uv_scale();
+        let (eo, eu, ev) = (pos.origin(), pos.x_axis() * s.x, pos.y_axis() * s.y);
+        let (g11, g12, g22) = (eu.dot(eu), eu.dot(ev), ev.dot(ev));
+        let det = g11 * g22 - g12 * g12;
+        let lu = |w: Vec3| (w.dot(eu) * g22 - w.dot(ev) * g12) / det;
+        let lv = |w: Vec3| (w.dot(ev) * g11 - w.dot(eu) * g12) / det;
+        let ap = e.position();
+        let (o, x, y) = (ap.origin(), ap.x_axis(), ap.y_axis());
+        let (rx, ry) = (e.x_radius(), e.y_radius());
+        let ivl = e.step_interval();
+        let (t0, t1) = (ivl.min().to_radians(), ivl.max().to_radians());
+        let (umin, umax) = sinusoid_range(lu(o - eo), rx * lu(x), ry * lu(y), t0, t1);
+        let (vmin, vmax) = sinusoid_range(lv(o - eo), rx * lv(x), ry * lv(y), t0, t1);
+        let du = (umax - dom[2]).max(dom[0] - umin).max(0.0);
+        let dv = (vmax - dom[3]).max(dom[1] - vmin).max(0.0);
+        let n = eu.cross(ev) * (1.0 / eu.cross(ev).length());
+        let off = n.dot(o - eo).abs() + rx.abs() * n.dot(x).abs() + ry.abs() * n.dot(y).abs();
+        let terms = (o - eo).length() + rx.abs() * x.length() + ry.abs() * y.length();
+        let reach = terms * (1.0 + g11.sqrt() + g22.sqrt())
+            * (1.0 + g11 * g22 / det)
+            + dom.iter().fold(0.0_f64, |m, d| m.max(d.abs())) * (g11.sqrt() + g22.sqrt());
+        let rounding = gamma(64) * reach;
+        let g = du * g11.sqrt() + dv * g22.sqrt() + off + rounding;
+        assert!(!g.is_nan());
+        (g, rounding)
+    }
+
+    /// The in-plane depth of `q` inside the domain (3D distance to the nearest boundary
+    /// line, negative outside) and its distance from the plane: `q`'s least-squares
+    /// parameters `(u, v)` on `o + u s_x X + v s_y Y`, the plane's foot there, and the
+    /// distance from `(u, v)` to the lines `u = dom[0]`, `u = dom[2]`, `v = dom[1]`,
+    /// `v = dom[3]` (`|du| sqrt(det) / |e_y|` and `|dv| sqrt(det) / |e_x|` for the Gram
+    /// determinant `det`: the height of the parallelogram the axes span).
+    fn depth_and_offset(plane: &Plane, dom: [f64; 4], q: Vec3) -> (f64, f64) {
+        let pos = plane.position();
+        let (o, x, y) = (pos.origin(), pos.x_axis(), pos.y_axis());
+        let s = plane.uv_scale();
+        let (ex, ey) = (x * s.x, y * s.y);
+        let d = q - o;
+        let (g11, g12, g22) = (ex.dot(ex), ex.dot(ey), ey.dot(ey));
+        let (r1, r2) = (d.dot(ex), d.dot(ey));
+        let det = g11 * g22 - g12 * g12;
+        let u = (r1 * g22 - r2 * g12) / det;
+        let v = (r2 * g11 - r1 * g12) / det;
+        let foot = o + ex * u + ey * v;
+        let h = det.sqrt();
+        let (hu, hv) = (h / g22.sqrt(), h / g11.sqrt());
+        let depth = ((u - dom[0]) * hu)
+            .min((dom[2] - u) * hu)
+            .min((v - dom[1]) * hv)
+            .min((dom[3] - v) * hv);
+        (depth, q.distance(foot))
+    }
+
+    /// The rounding allowance of positions near the plane over `dom`: `gamma(16)` of the
+    /// largest coordinate the evaluation sums (as [`region_gap_above`]'s `reach`), times 4.
+    fn slack(plane: &Plane, dom: [f64; 4], c: &Curve, k: &Kernel) -> f64 {
+        let pos = plane.position();
+        let s = plane.uv_scale();
+        let ivl = c.natural_interval();
+        let ends = [ivl.min(), ivl.max()]
+            .map(|t| c.evaluate_point(k, t).map_or(f64::INFINITY, Vec3::max_dimension));
+        let reach = pos.origin().max_dimension()
+            + dom[0].abs().max(dom[2].abs()) * s.x.abs() * pos.x_axis().max_dimension()
+            + dom[1].abs().max(dom[3].abs()) * s.y.abs() * pos.y_axis().max_dimension()
+            + ends[0].max(ends[1]);
+        4.0 * gamma(16) * reach * 3.0_f64.sqrt()
+    }
+
+    /// The point of a degenerate piece (a B-spline whose control points are all one point).
+    fn degenerate_point(c: &Curve) -> Option<Vec3> {
+        let CurveKind::BSpline(bs) = c.kind() else {
+            return None;
+        };
+        let cpts = bs.gw_nurb()?.cpts();
+        let first = cpts.first()?;
+        cpts.iter()
+            .all(|q| q.x == first.x && q.y == first.y && q.z == first.z)
+            .then(|| Vec3::new(first.x, first.y, first.z))
+    }
+
+    /// Every `TrimCurve` case of the unit, trimmed by the library, against what trimming
+    /// to the domain means (none of it is a recorded answer):
+    ///
+    /// - the result is deterministic: a second run gives the same pieces, bit for bit;
+    /// - every piece is a stretch of the input curve: its natural interval lies in the
+    ///   curve's, the pieces are in curve order, and two of them overlap only along the
+    ///   domain's boundary (a stretch on a boundary line, which the trim can report twice);
+    /// - two pieces meet only within `tol` of the domain's boundary: a stretch deeper inside
+    ///   is never split;
+    /// - nothing inside is omitted: every sample of the curve (4097 per curve) that lies on
+    ///   the plane and inside the domain is in a piece's interval, or within `tol` of a
+    ///   piece's end or a point piece. The boundary intersections are found within `tol`
+    ///   of the boundary lines, so the stretch they cut off inside is within `tol` of
+    ///   where they are reported; a longer stretch inside is never dropped (the gen0702
+    ///   stretch, 5.9 long, main dropped);
+    /// - every piece end is the curve's end or within `tol` of the domain's boundary (the
+    ///   gen0907 contact on the domain corner);
+    /// - a point piece (a tangency, or a stretch shorter than `tol`) is in the region;
+    /// - no degree-1 or conic piece is provably more than `tol` off the trimmed region
+    ///   ([`piece_gap_above`]: exact for degree-1 pieces; an arc's bound less its own
+    ///   rounding allowance, since at zero tolerance being inside cannot be proved within
+    ///   rounding).
+    ///
+    /// Only curves that lie on the plane are judged (every sample within `tol / 4` of it;
+    /// the generator lifts a fifth of the curves off the plane, where the drop decides).
+    /// Where the domain runs past the plane's own, only the omission, order and split
+    /// checks are made: the trim keeps or doubles stretches outside there (gen0099, gen0045;
+    /// tangency-labs/solidcraft#32270).
+    #[test]
+    fn every_trim_keeps_exactly_the_in_domain_stretch() {
+        const N: usize = 4096;
+        // the `TrimCurve` cases whose inputs do not convert or whose trim refuses, with
+        // the error kind: each is a case that cannot be judged, so the list is exact and a
+        // new refusal (or a fixed one) fails the test
+        const REFUSED: [&str; 0] = [];
+        // the pieces (degree-1 or conic) provably more than `tol` off the region, known
+        // kernel defects with their issue: exact, so a new one fails and a fixed one must
+        // leave the list
+        const UNSOUND: [&str; 0] = [];
+        let ctx = CaseContext {
+            root: crate::case::repo_root(),
+            seeds: 0,
+        };
+        let (mut judged, mut deep, mut ends, mut whole, mut twice, mut past) = (0, 0, 0, 0, 0, 0);
+        let mut refused = Vec::new();
+        let mut unsound: Vec<String> = Vec::new();
+        let mut corner_touch = false;
+        for case in Runner.cases(&ctx).unwrap() {
+            let name = case.name.as_str();
+            let inputs: Inputs = case.parse().unwrap_or_else(|e| panic!("{name}: {e:?}"));
+            let Inputs::TrimCurve {
+                a,
+                dom,
+                curve,
+                tol,
+            } = inputs
+            else {
+                continue;
+            };
+            let k = Kernel::default();
+            // a case that cannot run counts as a refusal and must be on `REFUSED`
+            let (Ok(plane), Ok(c)) = (rust_plane(&a), rust_curve(&k, &curve)) else {
+                refused.push(format!("{name}: inputs"));
+                continue;
+            };
+            let pieces = match plane.trim_curve_to_plane_domain(&k, &ext(dom), &c, tol) {
+                Ok(pieces) => pieces,
+                Err(e) => {
+                    refused.push(format!("{name}: {:?}", e.kind()));
+                    continue;
+                }
+            };
+            let again = plane.trim_curve_to_plane_domain(&k, &ext(dom), &c, tol).unwrap();
+            assert_eq!(format!("{pieces:?}"), format!("{again:?}"), "{name}: not deterministic");
+
+            // the trimmed region: the domain's corners clamped into the plane's own
+            // (`Plane::evaluate_point` clamps them, so the boundary lines run there)
+            let region = {
+                let plane_dom = plane.step_uv_domain();
+                let (lo, hi) = (plane_dom.min(), plane_dom.max());
+                [
+                    dom[0].clamp(lo.x, hi.x),
+                    dom[1].clamp(lo.y, hi.y),
+                    dom[2].clamp(lo.x, hi.x),
+                    dom[3].clamp(lo.y, hi.y),
+                ]
+            };
+            // a domain past the plane's own: the boundary lines run on the clamped corners
+            // while the intervals are classified against `dom` itself, so a stretch between
+            // the two is kept (gen0099) or reported twice (gen0045), #32270. There only the
+            // omission and split checks hold; the soundness checks are for `own` cases.
+            let own = region == dom;
+            let ivl = c.natural_interval();
+            let (lo, hi) = (ivl.min(), ivl.max());
+            #[allow(clippy::cast_precision_loss)]
+            let ts: Vec<f64> =
+                (0..=N).map(|i| if i == N { hi } else { lo + (hi - lo) * (i as f64 / N as f64) }).collect();
+            let samples: Vec<(f64, f64, f64)> = ts
+                .iter()
+                .map(|&t| {
+                    let (depth, off) = depth_and_offset(&plane, region, c.evaluate_point(&k, t).unwrap());
+                    (t, depth, off)
+                })
+                .collect();
+            if samples.iter().any(|&(_, _, off)| off.is_nan() || off > tol / 4.0) {
+                continue;
+            }
+            judged += 1;
+            past += usize::from(!own);
+            if name == "adv_tc_segment_diag_corner_touch" {
+                // the segment touches the domain at its corner (5, 3, 0) only: the trim
+                // reports that touch as a point piece there
+                corner_touch = true;
+                let corner = Vec3::new(5.0, 3.0, 0.0);
+                assert!(
+                    pieces.iter().filter_map(degenerate_point).any(|q| q.distance(corner) <= tol + 1e-12),
+                    "{name}: no point piece at the corner (pieces {pieces:?})"
+                );
+            }
+            let sl = slack(&plane, region, &c, &k);
+            let span = (hi - lo).abs().max(lo.abs()).max(hi.abs());
+            let teps = 1e-12 * span;
+
+            // a tangency (two outside intervals in a row) or a stretch shorter than the
+            // tolerance is reported as a degenerate curve at its point, in the region
+            let (mut stretches, mut points) = (Vec::new(), Vec::new());
+            for (i, p) in pieces.iter().enumerate() {
+                let Some(q) = degenerate_point(p) else {
+                    stretches.push(p);
+                    continue;
+                };
+                points.push(q);
+                ends += 1;
+                let gap = region_gap_above(&plane, region, q);
+                assert!(
+                    !own || gap <= tol + sl,
+                    "{name} piece {i}: a point piece {gap:e} from the region (tol {tol:e})"
+                );
+            }
+            let ivls: Vec<[f64; 2]> = stretches
+                .iter()
+                .map(|p| {
+                    let i = p.natural_interval();
+                    [i.min(), i.max()]
+                })
+                .collect();
+            for (i, w) in ivls.iter().enumerate() {
+                assert!(
+                    w[0] >= lo - teps && w[1] <= hi + teps && w[0] <= w[1],
+                    "{name} piece {i}: {w:?} is not a stretch of [{lo}, {hi}]"
+                );
+            }
+            // each stretch is the input curve over its interval: at its ends and middle
+            for (i, (p, w)) in stretches.iter().zip(&ivls).enumerate() {
+                for t in [w[0], (w[0] + w[1]) / 2.0, w[1]] {
+                    let d = p.evaluate_point(&k, t).unwrap().distance(c.evaluate_point(&k, t).unwrap());
+                    assert!(d <= tol + sl, "{name} piece {i}: {d:e} off the input curve at t = {t}");
+                }
+            }
+            // two stretches over one parameter (any pair, not only neighbours): only along
+            // the boundary
+            for i in 0..ivls.len() {
+                for j in i + 1..ivls.len() {
+                    let (a, b) = (ivls[i][0].max(ivls[j][0]), ivls[i][1].min(ivls[j][1]));
+                    if b <= a + teps || !own {
+                        continue;
+                    }
+                    for m in 0..=32 {
+                        let t = a + (b - a) * f64::from(m) / 32.0;
+                        let (depth, _) = depth_and_offset(&plane, region, c.evaluate_point(&k, t).unwrap());
+                        assert!(
+                            depth <= tol + sl,
+                            "{name} pieces {i}, {j}: {:?} and {:?} overlap at t = {t}, {depth:e} \
+                             inside the domain (tol {tol:e})",
+                            ivls[i],
+                            ivls[j]
+                        );
+                    }
+                    twice += 1;
+                }
+            }
+            for (i, pair) in ivls.windows(2).enumerate() {
+                assert!(pair[0][0] <= pair[1][0], "{name} pieces {i}, {}: out of order", i + 1);
+                if pair[0][1] > pair[1][0] + teps {
+                    continue;
+                }
+                if pair[1][0] - pair[0][1] <= teps {
+                    // two pieces meet only at a contact with the boundary (within `tol` of
+                    // it): a stretch deeper inside is never split
+                    let q = c.evaluate_point(&k, pair[0][1]).unwrap();
+                    let (depth, _) = depth_and_offset(&plane, region, q);
+                    assert!(
+                        depth <= tol + sl,
+                        "{name} pieces {i}, {}: split at t = {}, {depth:e} inside the domain \
+                         (tol {tol:e})",
+                        i + 1,
+                        pair[0][1]
+                    );
+                }
+            }
+            // the piece ends (the boundary intersections, each within `tol` of a boundary
+            // line) and the point pieces
+            let mut near = points.clone();
+            for w in &ivls {
+                for t in *w {
+                    near.push(c.evaluate_point(&k, t).unwrap());
+                }
+            }
+            for &(t, depth, _) in &samples {
+                if depth > sl {
+                    deep += 1;
+                    let q = c.evaluate_point(&k, t).unwrap();
+                    assert!(
+                        ivls.iter().any(|w| w[0] - teps <= t && t <= w[1] + teps)
+                            || near.iter().any(|p| p.distance(q) <= tol + sl),
+                        "{name}: t = {t} lies {depth:e} inside the domain and no piece has it \
+                         (pieces {ivls:?})"
+                    );
+                }
+            }
+            for (i, w) in ivls.iter().enumerate().filter(|_| own) {
+                for t in *w {
+                    if (t - lo).abs() <= teps || (t - hi).abs() <= teps {
+                        continue;
+                    }
+                    ends += 1;
+                    let q = c.evaluate_point(&k, t).unwrap();
+                    let (depth, _) = depth_and_offset(&plane, region, q);
+                    let gap = region_gap_above(&plane, region, q);
+                    assert!(
+                        depth <= tol + sl && gap <= tol + sl,
+                        "{name} piece {i}: end t = {t} is {depth:e} inside the domain \
+                         (gap {gap:e}, tol {tol:e}): not on the boundary"
+                    );
+                }
+            }
+            for (i, p) in stretches.iter().enumerate().filter(|_| own) {
+                let judge = match p.kind() {
+                    CurveKind::Ellipse(_) => true,
+                    CurveKind::BSpline(bs) => bs
+                        .gw_nurb()
+                        .is_some_and(|n| n.degree() == 1 && n.cpts().iter().all(|q| q.w == NOW)),
+                    _ => false,
+                };
+                if judge {
+                    whole += 1;
+                    // flagged when the bound, less its own rounding allowance, is still
+                    // above tol + slack: provably off the region (at zero tolerance being
+                    // inside cannot be proved within rounding)
+                    let (g, rounding) = piece_gap_above(&plane, region, p);
+                    if g > tol + sl + rounding {
+                        unsound.push(format!("{name} piece {i}"));
+                    }
+                }
+            }
+        }
+        assert!(corner_touch, "adv_tc_segment_diag_corner_touch was not judged");
+        assert_eq!(refused, REFUSED, "the cases that refuse are exactly the expected ones");
+        assert_eq!(unsound, UNSOUND, "the pieces off the region are exactly the known ones");
+        eprintln!(
+            "judged {judged} curves: {deep} deep samples, {ends} piece ends, {whole} whole \
+             pieces, {twice} boundary stretches reported twice; {past} of them past the plane's domain"
+        );
+        assert!(judged >= 100 && deep > 0 && ends > 0 && whole > 0, "{judged} {deep} {ends} {whole}");
     }
 }

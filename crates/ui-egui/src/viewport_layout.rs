@@ -1,6 +1,7 @@
 //! Floating controls reserve drawing space without changing rendering or picking projection.
+use cad_geom::det::DetMath;
+use cad_values::Vec3;
 use egui::{Pos2, Rect, pos2, vec2};
-use solidcore_record::Vec3;
 use solidcraft_engine::geom::Aabb3;
 use solidcraft_engine::geom::prelude::*;
 use solidcraft_viewport::Camera;
@@ -12,6 +13,7 @@ pub(crate) struct Layout {
     /// The view without the panels (Browser, Assistant, workspace panels), but still counting
     /// the floating controls as drawn over it: where a fit puts the middle of the model. The
     /// compass and the navigation bar take room out of `drawable` without moving this.
+    /// Hosts keep a sweep-piece summary here; explicit framing resolves `panel_obstacles`.
     pub middle: Rect,
     pub content: Rect,
     pub axis_view: Rect,
@@ -21,12 +23,18 @@ pub(crate) struct Layout {
     /// Full bounded contour for the opt-in host. Legacy layouts keep their
     /// existing rectangle policy; rendering always uses `viewport`.
     pub usable: Option<crate::panel_runtime::HostUsableRegion>,
+    /// Panel footprints before floating controls. Keep the spanning-rectangle search
+    /// on explicit framing requests rather than every layout frame.
+    pub panel_obstacles: Option<Vec<solidcraft_engine::panels::LogicalRect>>,
 }
 
 /// How far the OK and Cancel pair sits in from the content's top right corner, and the space
 /// between it and the axis view moved down below it.
 const CORNER_INSET: f32 = 8.0;
 const CORNER_GAP: f32 = 4.0;
+/// Beyond this many obstacles, use a safe sweep piece rather than searching
+/// every spanning rectangle on the window thread.
+const MAX_SPANNING_OBSTACLES: usize = 16;
 
 /// Enumerate rectangles whose edges meet the viewport or a bounded number of overlays.
 ///
@@ -64,7 +72,7 @@ fn free_rect_search(view: Rect, obstacles: &[Rect]) -> Rect {
     let mut xs = vec![view.left(), view.right()];
     let mut ys = vec![view.top(), view.bottom()];
     let obstacles: Vec<_> = obstacles.iter().map(|r| r.intersect(view)).filter(|r| r.is_positive() && r.is_finite()).collect();
-    if obstacles.len() > 16 {
+    if obstacles.len() > MAX_SPANNING_OBSTACLES {
         let obstacles: Vec<_> = obstacles.iter().copied().map(crate::panel_runtime::logical_rect).collect();
         return crate::panel_runtime::resolve_usable_region(crate::panel_runtime::logical_rect(view), &obstacles)
             .ok()
@@ -97,16 +105,18 @@ fn free_rect_search(view: Rect, obstacles: &[Rect]) -> Rect {
 impl Layout {
     /// Place independent controls within the whole contour. No placement step
     /// changes camera state or reduces the rendering/picking domain.
-    pub fn host(
+    pub(crate) fn host_at(
         viewport: Rect,
         usable: &crate::panel_runtime::HostUsableRegion,
         style: crate::prefs::NavigatorStyle,
+        position: crate::prefs::NavigatorPosition,
         corner: egui::Vec2,
         navigation: Rect,
     ) -> Self {
-        Self::host_with_axis(viewport, usable, style, corner, navigation, true)
+        Self::host_with_axis_at(viewport, usable, style, position, corner, navigation, true)
     }
 
+    #[cfg(test)]
     pub(crate) fn host_with_axis(
         viewport: Rect,
         usable: &crate::panel_runtime::HostUsableRegion,
@@ -115,9 +125,22 @@ impl Layout {
         navigation: Rect,
         show_axis: bool,
     ) -> Self {
-        Self::host_impl(viewport, usable, style, corner, navigation, show_axis, None)
+        Self::host_with_axis_at(viewport, usable, style, crate::prefs::NavigatorPosition::TopRight, corner, navigation, show_axis)
     }
 
+    pub(crate) fn host_with_axis_at(
+        viewport: Rect,
+        usable: &crate::panel_runtime::HostUsableRegion,
+        style: crate::prefs::NavigatorStyle,
+        position: crate::prefs::NavigatorPosition,
+        corner: egui::Vec2,
+        navigation: Rect,
+        show_axis: bool,
+    ) -> Self {
+        Self::host_impl(viewport, usable, style, position, corner, navigation, show_axis, None)
+    }
+
+    #[cfg(test)]
     pub(crate) fn host_with_retained_confirm(
         viewport: Rect,
         usable: &crate::panel_runtime::HostUsableRegion,
@@ -126,19 +149,34 @@ impl Layout {
         navigation: Rect,
         show_axis: bool,
     ) -> Self {
-        Self::host_impl(viewport, usable, style, egui::Vec2::ZERO, navigation, show_axis, Some(confirm))
+        Self::host_with_retained_confirm_at(viewport, usable, style, crate::prefs::NavigatorPosition::TopRight, confirm, navigation, show_axis)
     }
 
+    pub(crate) fn host_with_retained_confirm_at(
+        viewport: Rect,
+        usable: &crate::panel_runtime::HostUsableRegion,
+        style: crate::prefs::NavigatorStyle,
+        position: crate::prefs::NavigatorPosition,
+        confirm: Rect,
+        navigation: Rect,
+        show_axis: bool,
+    ) -> Self {
+        Self::host_impl(viewport, usable, style, position, egui::Vec2::ZERO, navigation, show_axis, Some(confirm))
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn host_impl(
         viewport: Rect,
         usable: &crate::panel_runtime::HostUsableRegion,
         style: crate::prefs::NavigatorStyle,
+        position: crate::prefs::NavigatorPosition,
         corner: egui::Vec2,
         navigation: Rect,
         show_axis: bool,
         retained_confirm: Option<Rect>,
     ) -> Self {
         use crate::panel_runtime::{egui_rect, logical_rect, resolve_usable_region};
+        use crate::prefs::NavigatorPosition;
         use solidcraft_engine::panels::{Point, Size};
         let clearance = solidcraft_theme::Tokens::get().space_4;
         let mut obstacles = usable.obstacles.clone();
@@ -169,41 +207,97 @@ impl Layout {
         }
         let before_axis = resolve_usable_region(usable.domain, &obstacles).ok();
         let extent = super::viewport::axis_view_size(style);
+        let preferred_center = match position {
+            NavigatorPosition::TopLeft => Point { x: viewport.left() + extent / 2.0 + clearance, y: viewport.top() + extent / 2.0 + clearance },
+            NavigatorPosition::TopRight => Point { x: viewport.right() - extent / 2.0 - clearance, y: viewport.top() + extent / 2.0 + clearance },
+            NavigatorPosition::BottomLeft => Point { x: viewport.left() + extent / 2.0 + clearance, y: viewport.bottom() - extent / 2.0 - clearance },
+            NavigatorPosition::BottomRight => {
+                Point { x: viewport.right() - extent / 2.0 - clearance, y: viewport.bottom() - extent / 2.0 - clearance }
+            }
+        };
         let axis_view = before_axis
             .as_ref()
             .filter(|_| show_axis)
-            .and_then(|region| {
-                region.place_footprint(
-                    Size { width: extent, height: extent },
-                    Point { x: viewport.right() - extent / 2.0 - clearance, y: viewport.top() + extent / 2.0 + clearance },
-                    clearance,
-                )
-            })
+            .and_then(|region| region.place_footprint(Size { width: extent, height: extent }, preferred_center, clearance))
             .map(egui_rect)
             .unwrap_or(Rect::NOTHING);
         if axis_view.is_positive() {
             obstacles.push(logical_rect(axis_view));
         }
         let region = resolve_usable_region(usable.domain, &obstacles).ok();
-        // Compatibility summaries use an existing safe sweep piece. Searching
-        // all spanning rectangles belongs only to an explicit Fit request.
-        let largest_piece = |region: &crate::panel_runtime::HostUsableRegion| {
-            region
-                .free
-                .iter()
-                .max_by(|a, b| (a.size.width * a.size.height).total_cmp(&(b.size.width * b.size.height)))
-                .copied()
-                .map(egui_rect)
-                .unwrap_or(Rect::NOTHING)
-        };
         let middle = largest_piece(usable);
         let drawable = region.as_ref().map(largest_piece).unwrap_or(Rect::NOTHING);
-        Self { viewport, drawable, middle, content: viewport, axis_view, navigation, confirm, usable: region }
+        Self {
+            viewport,
+            drawable,
+            middle,
+            content: viewport,
+            axis_view,
+            navigation,
+            confirm,
+            usable: region,
+            panel_obstacles: Some(usable.obstacles.clone()),
+        }
+    }
+
+    /// Move the axis view to the top of the view, right against the left of `beside` (the
+    /// leftmost of the dialogs that take the view's full height, [`crate::shell::navigator_clears`]),
+    /// instead of the free spot nearest the corner, which can be below a short dialog or right of
+    /// one dragged off the edge. Where nothing fits left of `beside`, it stays where it was placed.
+    /// Only the axis view moves: call [`Self::beneath`] afterwards for the room and region.
+    pub(crate) fn axis_left_of(mut self, beside: Option<Rect>) -> Self {
+        use crate::panel_runtime::{egui_rect, logical_rect, resolve_usable_region};
+        use solidcraft_engine::panels::{Point, Size};
+        let (Some(beside), Some(usable)) = (beside.filter(|b| b.is_finite() && b.is_positive()), self.usable.as_ref()) else {
+            return self;
+        };
+        if !self.axis_view.is_positive() {
+            return self;
+        }
+        let clearance = solidcraft_theme::Tokens::get().space_4;
+        let domain = usable.domain;
+        let old = logical_rect(self.axis_view);
+        let mut left_only: Vec<_> = usable.obstacles.iter().copied().filter(|o| *o != old).collect();
+        // Everything from the dialog's left edge rightwards is out of bounds for this search.
+        let right = Rect::from_min_max(pos2(beside.left(), egui_rect(domain).top()), egui_rect(domain).max);
+        if right.is_positive() {
+            left_only.push(logical_rect(right));
+        }
+        let size = self.axis_view.size();
+        let wanted = Point { x: beside.left() - clearance - size.x / 2.0, y: self.viewport.top() + clearance + size.y / 2.0 };
+        let Some(axis) = resolve_usable_region(domain, &left_only)
+            .ok()
+            .and_then(|left| left.place_footprint(Size { width: size.x, height: size.y }, wanted, clearance))
+        else {
+            return self;
+        };
+        // `beneath`, which always follows, works out the room and the usable region again.
+        self.axis_view = egui_rect(axis);
+        self
+    }
+
+    /// Keep the controls placed without the floating dialogs, and count `full` (the region
+    /// with them) for the room, the fit middle and the usable contour (#24928).
+    pub(crate) fn beneath(mut self, full: &crate::panel_runtime::HostUsableRegion) -> Self {
+        use crate::panel_runtime::{logical_rect, resolve_usable_region};
+        let mut obstacles = full.obstacles.clone();
+        for placed in [self.navigation, self.confirm, self.axis_view].into_iter().filter(|r| r.is_positive() && r.is_finite()).map(logical_rect) {
+            if !obstacles.contains(&placed) {
+                obstacles.push(placed);
+            }
+        }
+        let region = resolve_usable_region(full.domain, &obstacles).ok();
+        self.middle = largest_piece(full);
+        self.drawable = region.as_ref().map(largest_piece).unwrap_or(Rect::NOTHING);
+        self.usable = region;
+        self.panel_obstacles = Some(full.obstacles.clone());
+        self
     }
 
     /// `corner` is the size of the OK and Cancel pair (#6709; zero while it is not shown): it is
     /// held in the top right corner of the content, and the axis view moves down below it.
     /// `navigation` is the measured rectangle of the navigation bar (nothing while it is hidden).
+    #[cfg(test)]
     pub fn with_content(
         viewport: Rect,
         content: Rect,
@@ -213,6 +307,21 @@ impl Layout {
         corner: egui::Vec2,
         navigation: Rect,
     ) -> Self {
+        Self::with_content_at(viewport, content, docks, scale, style, crate::prefs::NavigatorPosition::TopRight, corner, navigation)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn with_content_at(
+        viewport: Rect,
+        content: Rect,
+        docks: &[Rect],
+        scale: f32,
+        style: crate::prefs::NavigatorStyle,
+        position: crate::prefs::NavigatorPosition,
+        corner: egui::Vec2,
+        navigation: Rect,
+    ) -> Self {
+        use crate::prefs::NavigatorPosition;
         let scale = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
         let mut obstacles: Vec<_> = docks.iter().copied().filter(|r| r.is_finite()).map(|r| r.expand(4.0)).collect();
         // Navigation is anchored to the viewport, never to transient dialog space.
@@ -237,26 +346,66 @@ impl Layout {
             }
         };
         let confirm = below_bar(confirm);
-        // The axis view starts below the pair while it is shown.
-        let top = if confirm.is_positive() { confirm.bottom() + CORNER_GAP } else { available.top() };
-        let cube_size = super::viewport::axis_view_size(style);
-        let axis_left = |size| available.right() - size;
-        let top = below_bar(Rect::from_min_size(pos2(axis_left(cube_size), top), vec2(cube_size, cube_size))).top();
-        let mut axis_view = if available.width() >= cube_size && available.bottom() - top >= cube_size {
-            Rect::from_min_size(pos2(axis_left(cube_size), top), vec2(cube_size, cube_size))
-        } else {
-            Rect::NOTHING
-        };
-        // On tiny viewports keep the bottom controls usable rather than overlapping them.
-        // This decision depends only on viewport size, never on an overlay.
-        if axis_view.intersect(navigation).is_positive() {
-            let compact = (navigation.top() - top - 4.0).min(cube_size);
-            axis_view = if style != crate::prefs::NavigatorStyle::Axes && compact >= 96.0 {
-                Rect::from_min_size(pos2(axis_left(compact), top), vec2(compact, compact))
+        let axis_size = super::viewport::axis_view_size(style);
+        let axis_left = |size| if position.is_left() { available.left() } else { available.right() - size };
+        let axis_view = if position.is_top() {
+            // The axis view starts below the pair while it shares the top right corner.
+            let top = if position == NavigatorPosition::TopRight && confirm.is_positive() { confirm.bottom() + CORNER_GAP } else { available.top() };
+            let top = below_bar(Rect::from_min_size(pos2(axis_left(axis_size), top), vec2(axis_size, axis_size))).top();
+            let mut axis_view = if available.width() >= axis_size && available.bottom() - top >= axis_size {
+                Rect::from_min_size(pos2(axis_left(axis_size), top), vec2(axis_size, axis_size))
             } else {
                 Rect::NOTHING
             };
-        }
+            // On tiny viewports keep the bottom controls usable rather than overlapping them.
+            // This decision depends only on viewport size, never on an overlay.
+            if axis_view.intersect(navigation).is_positive() {
+                let compact = (navigation.top() - top - 4.0).min(axis_size);
+                axis_view = if style != crate::prefs::NavigatorStyle::Axes && compact >= 96.0 {
+                    Rect::from_min_size(pos2(axis_left(compact), top), vec2(compact, compact))
+                } else {
+                    Rect::NOTHING
+                };
+            }
+            if axis_view.intersect(confirm).is_positive() {
+                axis_view = Rect::NOTHING;
+            }
+            axis_view
+        } else {
+            let bar_on_bottom = navigation.is_positive() && !bar_on_top;
+            let mut bottom = available.bottom();
+            let candidate = Rect::from_min_size(pos2(axis_left(axis_size), bottom - axis_size), vec2(axis_size, axis_size));
+            if bar_on_bottom && candidate.intersect(navigation).is_positive() {
+                bottom = navigation.top() - CORNER_GAP;
+            }
+            let mut top_limit = available.top();
+            if position == NavigatorPosition::BottomRight && confirm.is_positive() {
+                let placed = Rect::from_min_size(pos2(axis_left(axis_size), bottom - axis_size), vec2(axis_size, axis_size));
+                if placed.intersect(confirm).is_positive() {
+                    top_limit = top_limit.max(confirm.bottom() + CORNER_GAP);
+                }
+            }
+            if bar_on_top {
+                let placed = Rect::from_min_size(pos2(axis_left(axis_size), bottom - axis_size), vec2(axis_size, axis_size));
+                if placed.intersect(navigation).is_positive() {
+                    top_limit = top_limit.max(navigation.bottom() + CORNER_GAP);
+                }
+            }
+            let mut axis_view = if available.width() >= axis_size && bottom - top_limit >= axis_size {
+                Rect::from_min_size(pos2(axis_left(axis_size), bottom - axis_size), vec2(axis_size, axis_size))
+            } else {
+                let compact = (bottom - top_limit).min(axis_size);
+                if available.width() >= compact && style != crate::prefs::NavigatorStyle::Axes && compact >= 96.0 {
+                    Rect::from_min_size(pos2(axis_left(compact), bottom - compact), vec2(compact, compact))
+                } else {
+                    Rect::NOTHING
+                }
+            };
+            if axis_view.intersect(navigation).is_positive() || axis_view.intersect(confirm).is_positive() {
+                axis_view = Rect::NOTHING;
+            }
+            axis_view
+        };
         let within = viewport;
         // Only the panels decide where the middle of the view is; the controls below are drawn
         // over the view and would otherwise push the model into a corner of it.
@@ -268,7 +417,7 @@ impl Layout {
             }
         }
         let drawable = free_rect(within, &obstacles).shrink(16.0 / scale);
-        Self { viewport, drawable, middle, content, axis_view, navigation, confirm, usable: None }
+        Self { viewport, drawable, middle, content, axis_view, navigation, confirm, usable: None, panel_obstacles: None }
     }
 }
 
@@ -322,6 +471,9 @@ pub(crate) fn host_projection_layout(layout: &Layout, usable: &crate::panel_runt
         axis_view: Rect::NOTHING,
         confirm: Rect::NOTHING,
         usable: Some(region),
+        // Resolving these against the projection clips the panels without treating
+        // the controls baked into `usable` as panels that move the middle.
+        panel_obstacles: layout.panel_obstacles.clone(),
     })
 }
 
@@ -345,7 +497,7 @@ pub(crate) fn fit_host_bounds(
 }
 
 fn host_framing_room(cam: Camera, bounds: &Aabb3, layout: &Layout, usable: &crate::panel_runtime::HostUsableRegion) -> Option<Rect> {
-    use crate::panel_runtime::egui_rect;
+    use crate::panel_runtime::{egui_rect, logical_rect, resolve_usable_region};
     use solidcraft_engine::panels::Point;
     if bounds.is_empty() || !bounds.min.is_finite() || !bounds.max.is_finite() || !cam.is_valid() {
         return None;
@@ -359,18 +511,48 @@ fn host_framing_room(cam: Camera, bounds: &Aabb3, layout: &Layout, usable: &crat
     }
     let aspect = (width / height).clamp(0.0001, 10000.0) as f32;
     let region = framing_region(layout, usable)?;
-    let room = region.fit_rect_with_clearance(
-        aspect,
-        Point { x: layout.viewport.center().x, y: layout.viewport.center().y },
-        solidcraft_theme::Tokens::get().space_8,
-    )?;
-    let room = egui_rect(room);
+    let middle = match &layout.panel_obstacles {
+        Some(panels) => {
+            let panels = resolve_usable_region(region.domain, panels).ok()?;
+            let room = if panels.obstacles.len() <= MAX_SPANNING_OBSTACLES {
+                panels.largest_rect()
+            } else {
+                panels.free.iter().max_by(|a, b| (a.size.width * a.size.height).total_cmp(&(b.size.width * b.size.height))).copied()
+            }?;
+            egui_rect(room).center()
+        }
+        None => layout.middle.center(),
+    };
+    let clearance = solidcraft_theme::Tokens::get().space_8;
+    // A largest movable footprint can sit beside the navigation bar and jump
+    // sides as the window changes size. Keep the panel-only centre and shrink
+    // the footprint, including its clearance, around the floating controls.
+    let mut low = 0.0_f32;
+    let mut high = region.domain.size.height.min(region.domain.size.width / aspect);
+    let mut centred = None;
+    for _ in 0..32 {
+        let height = low + (high - low) * 0.5;
+        if height <= low || height >= high {
+            break;
+        }
+        let room = Rect::from_center_size(middle, vec2(height * aspect, height));
+        if room.is_positive() && region.contains_rect(logical_rect(room.expand(clearance))) {
+            low = height;
+            centred = Some(room);
+        } else {
+            high = height;
+        }
+    }
+    // A floating control may cover the centre itself. In that case, use any
+    // available safe room rather than refusing to fit a visible model.
+    let room = centred.or_else(|| region.fit_rect_with_clearance(aspect, Point { x: middle.x, y: middle.y }, clearance).map(egui_rect))?;
     room.is_positive().then_some(room)
 }
 
-/// Reposition an explicitly selected focus at the current zoom. Perspective
-/// corners are checked after translation; an oversized selection falls back to
-/// centring only its requested focus, never silently changing distance.
+/// Reposition an explicitly selected focus at the current zoom, with the selection in view: with both
+/// where they fit, else with the selection alone. Perspective corners are checked after translation;
+/// an oversized selection falls back to centring only its requested focus, never silently changing
+/// distance.
 pub(crate) fn centre_host_camera(
     mut cam: Camera,
     bounds: Option<&Aabb3>,
@@ -418,27 +600,29 @@ pub(crate) fn centre_host_camera(
                 .then(|| pos2(layout.viewport.left() + x as f32, layout.viewport.top() + y as f32))
         })
     };
+    // The selection's place on screen, moved clear of the panels, when it fits there at this zoom.
+    let landed = |shown: &[Vec3]| {
+        let footprint = |camera: Camera| {
+            let points: Option<Vec<_>> = shown.iter().map(|p| project(camera, *p)).collect();
+            points.map(|points| points.iter().fold(Rect::NOTHING, |rect, p| rect.union(Rect::from_min_max(*p, *p))))
+        };
+        let now = footprint(cam)?;
+        let size = now.size().max(vec2(1.0, 1.0));
+        let landing = region.place_footprint(
+            Size { width: size.x, height: size.y },
+            Point { x: layout.viewport.center().x, y: layout.viewport.center().y },
+            solidcraft_theme::Tokens::get().space_8,
+        )?;
+        let candidate = translate(layout.viewport.center() + (egui_rect(landing).center() - now.center()));
+        let there = footprint(candidate)?;
+        region.contains_rect(logical_rect(there.expand(solidcraft_theme::Tokens::get().space_4))).then_some(candidate)
+    };
     let mut result = translate(room.center());
     if !corners.is_empty() {
-        let projected: Option<Vec<_>> = corners.iter().map(|p| project(cam, *p)).collect();
-        if let Some(points) = projected {
-            let footprint = points.iter().fold(Rect::NOTHING, |rect, p| rect.union(Rect::from_min_max(*p, *p)));
-            let size = footprint.size().max(vec2(1.0, 1.0));
-            if let Some(landing) = region.place_footprint(
-                Size { width: size.x, height: size.y },
-                Point { x: layout.viewport.center().x, y: layout.viewport.center().y },
-                solidcraft_theme::Tokens::get().space_8,
-            ) {
-                let at = layout.viewport.center() + (egui_rect(landing).center() - footprint.center());
-                let candidate = translate(at);
-                let final_points: Option<Vec<_>> = corners.iter().map(|p| project(candidate, *p)).collect();
-                if let Some(points) = final_points {
-                    let footprint = points.iter().fold(Rect::NOTHING, |rect, p| rect.union(Rect::from_min_max(*p, *p)));
-                    if region.contains_rect(logical_rect(footprint.expand(solidcraft_theme::Tokens::get().space_4))) {
-                        result = candidate;
-                    }
-                }
-            }
+        // The focus can lie outside the selection, as the centre of a short arc does.
+        let with_focus: Vec<_> = corners.iter().copied().chain([focus]).collect();
+        if let Some(camera) = landed(&with_focus).or_else(|| landed(&corners)) {
+            result = camera;
         }
     }
     result.fov = original_fov;
@@ -555,7 +739,7 @@ pub(crate) fn fit_bounds_sized(mut cam: Camera, bounds: &Aabb3, layout: &Layout,
     }
     let hh = (hx * h / f64::from(room.width())).max(hy * h / f64::from(room.height())).max(0.5) / share;
     let offset = room.center() - layout.viewport.center();
-    let tangent = if perspective { (fov * 0.5).tan() } else { 0.4 };
+    let tangent = if perspective { (fov * 0.5).det_tan() } else { 0.4 };
     cam.distance = hh / tangent + if perspective { depth } else { 0.0 };
     // Offset the target so the model projects into the free rectangle in the original viewport.
     // Perspective needs a bounded correction because corners have different depths.
@@ -580,6 +764,18 @@ pub(crate) fn fit_bounds_sized(mut cam: Camera, bounds: &Aabb3, layout: &Layout,
     None
 }
 
+/// Compatibility summaries use an existing safe sweep piece. Searching all
+/// spanning rectangles belongs only to an explicit Fit request.
+fn largest_piece(region: &crate::panel_runtime::HostUsableRegion) -> Rect {
+    region
+        .free
+        .iter()
+        .max_by(|a, b| (a.size.width * a.size.height).total_cmp(&(b.size.width * b.size.height)))
+        .copied()
+        .map(crate::panel_runtime::egui_rect)
+        .unwrap_or(Rect::NOTHING)
+}
+
 #[cfg(test)]
 #[path = "viewport_layout_tests.rs"]
-mod tests;
+pub(crate) mod tests;

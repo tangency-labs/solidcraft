@@ -1,0 +1,253 @@
+{
+  "area": "shell",
+  "bodies": {
+    "b2": {
+      "keeping_splines": false,
+      "trusted": true
+    },
+    "b7": {
+      "keeping_splines": false,
+      "trusted": true
+    }
+  },
+  "calls": [
+    {
+      "inputs": [],
+      "op": "extrude",
+      "outputs": [
+        "b1"
+      ],
+      "params": {
+        "cap": true,
+        "corner": "curvature",
+        "direction": [
+          0.0,
+          0.0,
+          1.0
+        ],
+        "distance": 20.0,
+        "draft": 0.0,
+        "profile": [
+          {
+            "line": {
+              "end": [
+                32.5,
+                0.0,
+                0.0
+              ],
+              "start": [
+                0.0,
+                0.0,
+                0.0
+              ]
+            }
+          },
+          {
+            "line": {
+              "end": [
+                32.5,
+                32.5,
+                0.0
+              ],
+              "start": [
+                32.5,
+                0.0,
+                0.0
+              ]
+            }
+          },
+          {
+            "line": {
+              "end": [
+                0.0,
+                32.5,
+                0.0
+              ],
+              "start": [
+                32.5,
+                32.5,
+                0.0
+              ]
+            }
+          },
+          {
+            "arc": {
+              "axis": [
+                0.0,
+                0.0,
+                1.0
+              ],
+              "center": [
+                8.203125,
+                16.25,
+                0.0
+              ],
+              "end": 4.244902618646886,
+              "radius": 18.203125,
+              "reference": [
+                1.0,
+                0.0,
+                0.0
+              ],
+              "start": 2.0382826885326994
+            }
+          }
+        ]
+      }
+    },
+    {
+      "inputs": [
+        "b2"
+      ],
+      "op": "copy",
+      "outputs": [
+        "b4"
+      ],
+      "params": {}
+    },
+    {
+      "inputs": [
+        "b4"
+      ],
+      "op": "tagged",
+      "outputs": [
+        "b5"
+      ],
+      "params": {
+        "operand": 0
+      }
+    },
+    {
+      "inputs": [
+        "b5"
+      ],
+      "op": "blend_dropping",
+      "outputs": [
+        "b6"
+      ],
+      "params": {
+        "edges": {
+          "kind": "edge",
+          "picked": [
+            {
+              "at": [
+                [
+                  0.0,
+                  32.5,
+                  0.0
+                ],
+                [
+                  -1.0658141036401503e-14,
+                  3.552713678800501e-15,
+                  0.0
+                ]
+              ],
+              "index": 1
+            }
+          ],
+          "points": [
+            [
+              -10.0,
+              16.250000000000007,
+              0.0
+            ]
+          ],
+          "tolerance": 2.8569149146989656
+        },
+        "kind": "round",
+        "sizes": [
+          3.0
+        ],
+        "turn": "auto"
+      }
+    },
+    {
+      "inputs": [
+        "b7"
+      ],
+      "op": "copy",
+      "outputs": [
+        "b9"
+      ],
+      "params": {}
+    },
+    {
+      "inputs": [
+        "b9"
+      ],
+      "op": "tagged",
+      "outputs": [
+        "b10"
+      ],
+      "params": {
+        "operand": 0
+      }
+    },
+    {
+      "code": {
+        "call": "SmApiShellBrepFull",
+        "kind": 203,
+        "operation": "offset::offset_executive::step_gaps"
+      },
+      "error": "the offset is refused: an edge of its offset closes to nothing: a vertex moves onto or past the edge's other end: ",
+      "inputs": [
+        "b10"
+      ],
+      "op": "shell",
+      "params": {
+        "open_faces": {
+          "kind": "face",
+          "picked": [
+            {
+              "at": [],
+              "index": 7
+            }
+          ]
+        },
+        "thickness": -1.5
+      }
+    }
+  ],
+  "case": "25734-shell-d-plate-with-a-round-along-its-arc-bottom-edge",
+  "expected": {
+    "body_count": 1,
+    "method": "no closed form is known for the round's ends, where it runs out on the flat sides at the 153 degree corners, so only the outcome, the validity and the count are graded. The shell exists: the plate is 20 mm tall and at least 32.5 mm across, and the round's 3 mm radius is twice the wall, so its offset keeps a 1.5 mm radius; the same plate builds at walls of 1 and 0.375 mm, with rounds of r1, 3.5 and 4 at 1.5 mm, and with straight sides in place of the arc. The result is one closed solid",
+    "outcome": "solid",
+    "source": "invariants",
+    "sources": [
+      "tangency-labs/solidcraft#25734"
+    ],
+    "what": "a 32.5 mm square closed on its left by an arc bulging 10 (radius 18.203, centre (8.203, 16.25)), extruded 20, the arc face's bottom edge rounded r3, shelled 1.5 mm with the top open. SMLib refuses it as 'an edge of the wall closes to nothing (a thin crest)', though no part of the body is under 20 mm thick; with the round at r3 a wall of 1 or 0.375 mm builds and 0.75 or 0.5 mm fails with a bare status 1001; rounds of r1, 3.5 and 4 build at 1.5 mm, r2 and 2.5 do not, and the same plate with straight sides in place of the arc builds (robustness fuzzer seed 288)"
+  },
+  "expressible": true,
+  "operation_expressible": true,
+  "outcome": {
+    "engine_error": "step 7 (solid.shell): invalid input: shell: a wall of 1.5 mm does not fit: an edge of the wall closes to nothing, where the wall is as thick as the part is there (a thin crest or ridge, for example); a wall of 0.375 mm builds",
+    "kernel_error": "the offset is refused: an edge of its offset closes to nothing: a vertex moves onto or past the edge's other end: ",
+    "ran": false
+  },
+  "records": "25734-shell-d-plate-with-a-round-along-its-arc-bottom-edge.bodies.json.gz",
+  "result": [],
+  "rig": {
+    "error": "step 7 (solid.shell): invalid input: shell: a wall of 1.5 mm does not fit: an edge of the wall closes to nothing, where the wall is as thick as the part is there (a thin crest or ridge, for example); a wall of 0.375 mm builds",
+    "known_failing": null,
+    "measured": null,
+    "refused_with": null,
+    "status": "fail"
+  },
+  "sources": [
+    "tangency-labs/solidcraft#25734"
+  ],
+  "traced_ops": [
+    "extrude",
+    "copy",
+    "tagged",
+    "blend_dropping",
+    "copy",
+    "tagged",
+    "shell"
+  ],
+  "ungraded": [],
+  "what": "a 32.5 mm square closed on its left by an arc bulging 10 (radius 18.203, centre (8.203, 16.25)), extruded 20, the arc face's bottom edge rounded r3, shelled 1.5 mm with the top open. SMLib refuses it as 'an edge of the wall closes to nothing (a thin crest)', though no part of the body is under 20 mm thick; with the round at r3 a wall of 1 or 0.375 mm builds and 0.75 or 0.5 mm fails with a bare status 1001; rounds of r1, 3.5 and 4 build at 1.5 mm, r2 and 2.5 do not, and the same plate with straight sides in place of the arc builds (robustness fuzzer seed 288)",
+  "why_not": []
+}

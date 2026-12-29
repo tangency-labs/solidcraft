@@ -10,7 +10,30 @@ use crate::SolveApp;
 
 /// A view being drawn on a worker thread.
 pub struct Drawing {
-    done: std::sync::mpsc::Receiver<Done>,
+    /// The work, and how long the worker took over it.
+    done: std::sync::mpsc::Receiver<(Done, std::time::Duration)>,
+    /// The view being drawn (none: a picture's setup), and when it was asked for.
+    view: Option<u64>,
+    asked: web_time::Instant,
+}
+
+/// One line in the log for each view drawn: how long its lines took to work out, how long they
+/// then waited for the window to take them, and the two together. A view that takes long says
+/// where the time went.
+fn log_view(view: u64, worked: std::time::Duration, total: std::time::Duration) {
+    let waited = total.saturating_sub(worked);
+    log::info!(
+        "drawing view {}: worked out in {:.3} s, waited {:.3} s for the window, {:.3} s in all",
+        solidcraft_engine::doc::ids::encode(view),
+        worked.as_secs_f64(),
+        waited.as_secs_f64(),
+        total.as_secs_f64()
+    );
+}
+
+/// Whether no drawing view is being drawn on a worker thread.
+pub fn idle(app: &SolveApp) -> bool {
+    app.drawing_job.is_none()
 }
 
 /// Takes up what a worker has done, then starts on the next view out of date or picture to set up,
@@ -19,7 +42,10 @@ pub struct Drawing {
 pub fn tick(app: &mut SolveApp) -> bool {
     if let Some(drawing) = &app.drawing_job {
         match drawing.done.try_recv() {
-            Ok(done) => {
+            Ok((done, worked)) => {
+                if let Some(view) = drawing.view {
+                    log_view(view, worked, drawing.asked.elapsed());
+                }
                 drawing_scene::finish(&mut app.session, done);
             }
             Err(std::sync::mpsc::TryRecvError::Empty) => return true,
@@ -34,11 +60,14 @@ pub fn tick(app: &mut SolveApp) -> bool {
         // picture set up draws its bands for a few milliseconds, as `step` does.
         let Some(job) = drawing_scene::begin(&mut app.session) else { return drawing_scene::step(&mut app.session) };
         let (tx, rx) = std::sync::mpsc::channel();
+        let (view, asked) = (job.view(), web_time::Instant::now());
         let worker = std::thread::Builder::new().name("drawing view".into()).spawn(move || {
-            let _ = tx.send(job.run());
+            let began = web_time::Instant::now();
+            let done = job.run();
+            let _ = tx.send((done, began.elapsed()));
         });
         if worker.is_ok() {
-            app.drawing_job = Some(Drawing { done: rx });
+            app.drawing_job = Some(Drawing { done: rx, view, asked });
             return true;
         }
         // No thread to draw on: draw here, as before.
@@ -56,6 +85,44 @@ mod tests {
     use solidcraft_engine::doc::drawing_view::{ViewDirection, ViewOverrides};
     use solidcraft_engine::drawing_scene;
     use solidcraft_engine::geom::drawing_view::NamedView;
+
+    #[test]
+    fn startup_recovery_wakes_after_the_last_drawing_job_finishes() {
+        use crate::recovery_ui::{Startup, app_up};
+        use std::time::Duration;
+
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", json!({"length": 100, "width": 80, "height": 20})).unwrap();
+        let dir = h.dir.join("recovery");
+        let mut saver = solidcraft_engine::recovery::Autosaver::new(&dir, Duration::ZERO).unwrap();
+        assert!(saver.save(&h.app.session).unwrap());
+        drop(saver);
+        Startup::scan(&dir).install(&mut h.app, Duration::MAX);
+        h.app.run("drawing.create", json!({})).unwrap();
+        h.app.run("drawing.view.base", json!({"sheet": "Sheet 1", "position_mm": [140, 180]})).unwrap();
+        crate::drawing_workspace::enter(&mut h.app, true).unwrap();
+
+        // Hold a real result until all startup repaints have expired. The sheet
+        // consumes it after recovery has already checked for work in that frame.
+        let sheet = h.app.session.drawing("test").unwrap().sheets[0].id;
+        drawing_scene::extract(&mut h.app.session, sheet).unwrap();
+        let job = drawing_scene::begin(&mut h.app.session).unwrap();
+        let (tx, done) = std::sync::mpsc::channel();
+        h.app.drawing_job = Some(super::Drawing { done, view: job.view(), asked: web_time::Instant::now() });
+        app_up(&mut h.app);
+        h.frames_at_rest(2.0, 0.05);
+        assert!(!super::idle(&h.app) && h.widget("Later").is_none());
+        tx.send((job.run(), Duration::from_secs(2))).unwrap();
+        h.frames_at_rest(0.99, 0.01);
+        assert!(super::idle(&h.app));
+        h.frame();
+        assert!(!crate::recovery_ui::offer_ready(&h.app), "still within the quiet second after the sheet finished");
+        h.frame();
+        assert!(!crate::recovery_ui::offer_ready(&h.app), "the first frame past the deadline lets the sheet settle");
+        h.frames_at_rest(0.2, 0.01);
+        assert!(h.widget("Later").is_some(), "no input needed after the sheet finished");
+    }
 
     /// Ticked until nothing is being drawn, the window ends at the sheet built at once, byte for
     /// byte, its dimension read too, with the design and its undo steps as they were.
@@ -81,7 +148,11 @@ mod tests {
                 place: ViewPlace::At(at),
                 settings: ViewOverrides { scale: Some("1:2".parse().unwrap()), ..ViewOverrides::default() },
                 reference_shown_percent: 0.0,
+                centre_marks: None,
+                breaks: None,
                 label: None,
+                rotation: 0.0,
+                name: String::new(),
             })]);
         }
         h.app.session.doc_mut().put_drawing(Arc::new(d));

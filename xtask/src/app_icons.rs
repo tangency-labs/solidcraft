@@ -1,7 +1,7 @@
 //! Regenerate all exports of the shared app mark together. Packaging copies these files.
 use std::path::Path;
 
-#[path = "../../assets/icons/app/shared/source/app_icon.rs"]
+#[path = "../../crates/viewport/src/app_icon.rs"]
 mod app_icon;
 #[path = "../../assets/icons/app/shared/source/windows_ico.rs"]
 mod windows_ico;

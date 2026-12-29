@@ -1,0 +1,1 @@
+runs a rib to mesh bodies only using indexed triangles; exact bodies use exact probes unless their query fails without a stop

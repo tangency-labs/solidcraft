@@ -19,7 +19,9 @@
 //! The certified bounds are solidcore's own since #2559: its intervals take knot
 //! differences, factorials and radii outward-rounded, where the fork rounds them to
 //! nearest first, so a bound is a few ulps of the part above the fork's. The spans and
-//! points are the fork's, bit for bit.
+//! points are the fork's, bit for bit, but the replaced rail's: since #30754 it holds a
+//! station's knot twice where it is C1 there (the fork three times), the same curve to
+//! rounding, so its points are the fork's to that rounding ([`assert_rail_pt`]).
 
 #![allow(
     clippy::unwrap_used,
@@ -46,10 +48,8 @@ const L: f64 = 10.0;
 const R: f64 = 2.0;
 const N: usize = 40;
 
-fn kernel(definition: bool) -> Kernel {
-    let mut k = Kernel::default();
-    k.fixes.fillet_round_as_definition = definition;
-    k
+fn kernel() -> Kernel {
+    Kernel::default()
 }
 
 fn plane_a() -> Surface {
@@ -219,6 +219,7 @@ fn generator_round(
                 chamfer: None,
                 ang_tol_rad: 0.1,
                 law: None,
+                keeps_own_offset: false,
             }),
         )
         .unwrap()
@@ -268,7 +269,7 @@ fn dump_for_the_fork() {
     if std::env::var("DUMP").is_err() {
         return;
     }
-    let k = kernel(true);
+    let k = kernel();
     let [r1, r2, w1, w2] = inputs(&k);
     for (name, c) in [("r1", &r1), ("r2", &r2), ("w1", &w1), ("w2", &w2)] {
         for i in [0, 7, 20, 33, 40] {
@@ -303,6 +304,22 @@ fn assert_pt(got: Point3, want: [f64; 3], what: &str) {
     assert_eq!([got.x, got.y, got.z], want, "{what}");
 }
 
+/// `got`, a point of the replaced `rail`, is the fork's `want` to the rounding of a rail that
+/// leaves out the point of a station it holds twice (#30754). With `M` the largest coordinate
+/// of its control points: the point left out is the one inserting the knot again puts back, to
+/// the 8 epsilon of `|v| + |P-| + |P+|` the build allows (16 u of three points, at most
+/// gamma(48) M), and evaluating either curve rounds by at most gamma(18) M (three levels of de
+/// Boor, six roundings each); a convex combination moves no more than its control points, so
+/// each coordinate moves by at most gamma(84) M.
+fn assert_rail_pt(rail: &BSplineCurve, got: Point3, want: [f64; 3], what: &str) {
+    let m = rail.control_points().unwrap().iter().fold(0.0_f64, |m, p| {
+        m.max(p.x.abs()).max(p.y.abs()).max(p.z.abs())
+    });
+    let bound = 3.0_f64.sqrt() * solidcore::nurbs::math::gamma(84) * m;
+    let d = got.distance(Point3::new(want[0], want[1], want[2]));
+    assert!(d <= bound, "{what}: {d:e} from the fork's, past {bound:e}");
+}
+
 const RAIL_037: [f64; 3] = [3.700_000_000_000_001_07, 0.0, 2.090_715_071_385_112_81];
 
 /// `Build` with the solver's radius: the fork's certificate, replaced rail and points, bit
@@ -310,14 +327,22 @@ const RAIL_037: [f64; 3] = [3.700_000_000_000_001_07, 0.0, 2.090_715_071_385_112
 /// bounds and spans, the replaced rail and the net's and the definition's points).
 #[test]
 fn the_ball_s_build_is_the_fork_s() {
-    let k = kernel(true);
+    let k = kernel();
     let (s, bound, spans, rail) = build(&k, 2.0);
     let s = s.unwrap();
     assert!(matches!(s.kind(), SurfaceKind::ProceduralBlend(_)));
     // the fork's bound 5.403_205_167_109_537_5e-9; tighter here since #13984 (each proved
-    // feet's box tightened, the series' structural zeros left out), the spans the fork's
+    // feet's box tightened, the series' structural zeros left out; the offset point
+    // enclosed as one expansion from #16652 to #19306, 5.402_761_736_480_28e-9, though
+    // the ball is far from a focal distance of the plane or the low bump), the spans the
+    // fork's
     assert_eq!((spans, bound), (40, 5.402_814_802_230_933e-9));
-    assert_pt(rail.evaluate_point(0.37).unwrap(), RAIL_037, "rail (0.37)");
+    assert_rail_pt(
+        &rail,
+        rail.evaluate_point(0.37).unwrap(),
+        RAIL_037,
+        "rail (0.37)",
+    );
     let uv = Point2::new(0.37, 0.5);
     assert_pt(
         net_of(&s).evaluate_point(uv).unwrap(),
@@ -343,7 +368,7 @@ fn the_ball_s_build_is_the_fork_s() {
 /// nothing is built and the rails are left as they were, as in the fork.
 #[test]
 fn rails_that_are_not_the_ball_s_feet_build_nothing() {
-    let k = kernel(true);
+    let k = kernel();
     let (s, bound, spans, rail) = build(&k, 2.2);
     assert!(s.is_none());
     assert_eq!((spans, bound), (0, -1.0));
@@ -364,15 +389,20 @@ fn is_definition(s: &Surface) -> bool {
 /// stations' (the same as `Build`'s).
 #[test]
 fn the_exact_circle_s_round_is_its_definition() {
-    let k = kernel(true);
+    let k = kernel();
     let (s, rail) = generator_round(&k, &mut exact(), [R, R]);
     assert!(is_definition(&s));
-    assert_pt(rail.evaluate_point(0.37).unwrap(), RAIL_037, "rail (0.37)");
+    assert_rail_pt(
+        &rail,
+        rail.evaluate_point(0.37).unwrap(),
+        RAIL_037,
+        "rail (0.37)",
+    );
 }
 
 /// Otherwise the round is built as before (a B-spline, the rails as they were): the
-/// approximated circle (asked for explicitly: the cross-section type 1), the flag
-/// off, a ball whose rails are not its feet, and two radii.
+/// approximated circle (asked for explicitly: the cross-section type 1), a ball whose
+/// rails are not its feet, and two radii.
 #[test]
 fn otherwise_the_round_is_built_as_before() {
     let before = |k: &Kernel, g: &mut FilletSurfaceGenerator, radii: [f64; 2], what: &str| {
@@ -385,14 +415,13 @@ fn otherwise_the_round_is_built_as_before() {
         );
         assert_eq!([a.x, a.y, a.z], [b.x, b.y, b.z], "{what}");
     };
-    let on = kernel(true);
+    let on = kernel();
     before(
         &on,
         &mut FilletSurfaceGenerator::circular_default(),
         [R, R],
         "approximated",
     );
-    before(&kernel(false), &mut exact(), [R, R], "flag off");
     before(&on, &mut exact(), [2.2, 2.2], "not the feet");
     before(&on, &mut exact(), [R, 2.5], "two radii");
 }
@@ -420,7 +449,7 @@ fn quarter(dim: u64, r: f64, z: f64, a: f64, b: f64) -> BSplineCurve {
 /// the ball of radius 2 revolve a torus, which the round stays.
 #[test]
 fn a_revolved_torus_stays_the_torus() {
-    let k = kernel(true);
+    let k = kernel();
     let c = 20.0;
     let grid = |cps: &[Point3], du: usize, w: Option<&[f64]>| {
         Surface::from(
@@ -492,6 +521,7 @@ fn a_revolved_torus_stays_the_torus() {
                 chamfer: None,
                 ang_tol_rad: 0.1,
                 law: None,
+                keeps_own_offset: false,
             }),
         )
         .unwrap()

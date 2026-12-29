@@ -1,17 +1,19 @@
 //! Point clouds: scanned points (a PLY or XYZ file) kept in the design as a reference to model
 //! from (#5151). They are not bodies: nothing is built from them, they are drawn as points.
-//! The points travel inside the design file (a binary part of the container, base64 in plain
-//! JSON), so it reopens without the original file. They are single precision, relative to the
+//! The points travel inside the design file, as binary parts of the container, so it reopens
+//! without the original file; the design holds them as numbers, never text, and a plain JSON
+//! design can't hold them ([`crate::Document::binary_data`]). They are single precision, relative to the
 //! cloud's own `origin` (double precision), so a scan far from the design's origin keeps its
 //! detail.
 
 use solidcraft_geom::prelude::*;
 use std::sync::Arc;
 
+use cad_values::Vec3;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use solidcore_record::Vec3;
 
-use crate::canvas::{base64_decode, base64_encode};
+use crate::canvas::base64_decode;
+use crate::ids::ObjectId;
 pub use crate::point_cloud_complex::{Column, Complex, Filter, Floats, Indices, Keep, MAX_CELLS, MAX_COLUMNS, MAX_NAMES, Names, On};
 use crate::{DocError, IDENTITY, Mat, Result};
 
@@ -23,6 +25,8 @@ pub const MAX_COORD: f64 = 1e9;
 pub const POINT_SIZE: std::ops::RangeInclusive<f64> = 0.5..=16.0;
 /// Most filters on one cloud.
 pub const MAX_FILTERS: usize = 8;
+/// Filters the view applies: a cloud's first ones.
+pub const VIEW_FILTERS: usize = 4;
 /// Properties every cloud has besides its file's: the coordinates in the design.
 pub const COORDINATES: [&str; 3] = ["x", "y", "z"];
 /// Length units a point cloud file may be in, and millimetres per unit.
@@ -35,7 +39,8 @@ pub fn unit_scale(unit: &str) -> Option<f64> {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PointCloud {
-    pub id: u64,
+    #[serde(deserialize_with = "read_numbered_cloud_id")]
+    pub id: ObjectId,
     pub name: String,
     /// The file it was read from (its name only).
     #[serde(default)]
@@ -53,6 +58,9 @@ pub struct PointCloud {
     /// The file's length unit (one of [`UNITS`]): the points were scaled from it to millimetres.
     #[serde(default = "mm")]
     pub units: String,
+    /// The file's up axis: the points were turned from it to stand on the design's Z (#8609).
+    #[serde(default, skip_serializing_if = "Up::is_z")]
+    pub up: Up,
     /// Where the cloud sits in the design: a rigid move of its points.
     #[serde(default = "identity", skip_serializing_if = "is_identity")]
     pub transform: Mat,
@@ -89,6 +97,13 @@ pub struct PointCloud {
     pub max_points: Option<u64>,
 }
 
+// A point cloud's id loads only as a whole number, as before point clouds held an ObjectId: no
+// version writes a text id yet. This refusal stays until the stage that gives point clouds random
+// ids (#1017).
+fn read_numbered_cloud_id<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<ObjectId, D::Error> {
+    u64::deserialize(d).map(ObjectId::numbered)
+}
+
 /// Where a property's values come from on one kind of element.
 #[derive(Clone, Copy, Debug)]
 pub enum Source<'a> {
@@ -98,6 +113,138 @@ pub enum Source<'a> {
     Corners(&'a [f32]),
     /// A column on the element itself.
     Element(&'a [f32]),
+}
+
+/// The axis a point cloud file has up. Many scanners and phone scanning apps write Y up, so
+/// such a scan, read as it is, lies on its back in a Z-up design (#8609).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Up {
+    /// The file's Z is up, as the design's is: the points are as the file has them.
+    #[default]
+    Z,
+    /// The file's Y is up: the points are turned a quarter turn about X, Y to Z.
+    Y,
+}
+
+impl Up {
+    fn is_z(&self) -> bool {
+        *self == Up::Z
+    }
+    /// From its name (`z` or `y`).
+    pub fn parse(s: &str) -> Option<Up> {
+        match s {
+            "z" => Some(Up::Z),
+            "y" => Some(Up::Y),
+            _ => None,
+        }
+    }
+    pub fn name(self) -> &'static str {
+        match self {
+            Up::Z => "z",
+            Up::Y => "y",
+        }
+    }
+    /// A point of a file with this axis up, in a frame with Z up.
+    pub fn stand(self, [x, y, z]: [f64; 3]) -> [f64; 3] {
+        match self {
+            Up::Z => [x, y, z],
+            Up::Y => [x, -z, y],
+        }
+    }
+    /// The inverse of [`Up::stand`]: a point with Z up, back as the file has it.
+    pub fn lay(self, [x, y, z]: [f64; 3]) -> [f64; 3] {
+        match self {
+            Up::Z => [x, y, z],
+            Up::Y => [x, z, -y],
+        }
+    }
+}
+
+/// Pre-resolved filters for point-level visibility checks (`PointCloud::point_filter`).
+#[derive(Clone, Debug)]
+pub struct PointFilter<'a> {
+    entries: Vec<(Source<'a>, &'a Keep)>,
+}
+
+impl PointFilter<'_> {
+    /// Whether this cloud has no point-level filters active.
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Whether point `index` at design-space position `world` passes every active point filter.
+    pub fn keeps(&self, index: usize, world: Vec3) -> bool {
+        for (source, keep) in &self.entries {
+            let val = match *source {
+                Source::Coordinate(0) => world.x,
+                Source::Coordinate(1) => world.y,
+                Source::Coordinate(2) => world.z,
+                Source::Coordinate(_) => continue,
+                Source::Corners(v) | Source::Element(v) => match v.get(index) {
+                    Some(x) => f64::from(*x),
+                    None => return false,
+                },
+            };
+            if !val.is_finite() {
+                return false;
+            }
+            let ok = match keep {
+                Keep::Range { range: [lo, hi] } => (*lo..=*hi).contains(&val),
+                Keep::Values { values } => {
+                    let rounded = val.round();
+                    (f64::from(i32::MIN)..=f64::from(i32::MAX)).contains(&rounded) && values.contains(&(rounded as i32))
+                }
+            };
+            if !ok {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// What a filter keeps as the view reads it ([`PointCloud::view_keep`]): the shaders compare in
+/// single precision, and know a set of values as 32 bits from the property's smallest named one.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ViewKeep {
+    /// The values within a range, ends included.
+    Range([f32; 2]),
+    /// The whole values `offset + i` for each bit `i` set in `mask`.
+    Values { offset: i32, mask: u32 },
+}
+
+impl ViewKeep {
+    /// Whether the view shows a point with the value `v`. The same steps as `cloud_keeps` in the
+    /// viewport's shader (`viewport.wgsl`): change both together.
+    pub fn keeps(self, v: f32) -> bool {
+        match self {
+            ViewKeep::Range([lo, hi]) => v >= lo && v <= hi,
+            ViewKeep::Values { offset, mask } => {
+                let bit = (v.round_ties_even() as i32).wrapping_sub(offset as f32 as i32);
+                v.is_finite() && (0..32).contains(&bit) && (mask >> bit) & 1 == 1
+            }
+        }
+    }
+}
+
+/// The filters of a cloud as the view applies them to its points ([`PointCloud::view_filter`]).
+#[derive(Clone, Debug)]
+pub struct ViewFilter<'a> {
+    entries: Vec<(Source<'a>, ViewKeep)>,
+}
+
+impl ViewFilter<'_> {
+    /// Whether the view shows point `index`, which is at `world` in the design.
+    pub fn keeps(&self, index: usize, world: Vec3) -> bool {
+        self.entries.iter().all(|(source, keep)| {
+            let value = match *source {
+                Source::Coordinate(k) => [world.x, world.y, world.z].get(k).map(|v| *v as f32),
+                Source::Corners(v) | Source::Element(v) => v.get(index).copied(),
+            };
+            value.is_some_and(|v| keep.keeps(v))
+        })
+    }
 }
 
 /// How a cloud's points are coloured.
@@ -203,6 +350,20 @@ impl PointCloud {
     pub fn len(&self) -> usize {
         self.points.len()
     }
+    /// Turn the points (and their origin) from the file's axis as it was read with `self.up`
+    /// to `up`, in the cloud's own frame. The turns are quarter turns, so the coordinates are
+    /// only swapped and negated, never rounded. The placement (`transform`) is left alone.
+    pub fn set_up(&mut self, up: Up) {
+        if up == self.up {
+            return;
+        }
+        let turn = |p: [f64; 3]| up.stand(self.up.lay(p));
+        let o = turn([self.origin.x, self.origin.y, self.origin.z]);
+        let points: Vec<f32> = self.points.iter().flat_map(|p| turn(p.map(f64::from)).map(|v| v as f32)).collect();
+        self.origin = Vec3::new(o[0], o[1], o[2]);
+        self.points = Points::new(points.into());
+        self.up = up;
+    }
     pub fn is_empty(&self) -> bool {
         self.points.len() == 0
     }
@@ -211,6 +372,46 @@ impl PointCloud {
         let p = self.points.get(i)?;
         let local = self.origin + Vec3::new(f64::from(p[0]), f64::from(p[1]), f64::from(p[2]));
         Some(crate::apply_point(&self.transform, local))
+    }
+    /// Transform a world-space ray `(o, d)` into the raw `points` frame (before `origin` and
+    /// `transform`). Because `transform` is rigid, distances along and perpendicular to the ray
+    /// are preserved exactly.
+    pub fn local_ray(&self, o: Vec3, d: Vec3) -> Option<(Vec3, Vec3)> {
+        let dir = d.normalized()?;
+        if crate::is_identity(&self.transform) {
+            return Some((o - self.origin, dir));
+        }
+        let inv = crate::mat_inverse(&self.transform)?;
+        let lo = crate::apply_point(&inv, o) - self.origin;
+        let ld = (crate::apply_point(&inv, o + dir) - crate::apply_point(&inv, o)).normalized()?;
+        Some((lo, ld))
+    }
+    /// Pre-resolved filter test for points of this cloud: every filter as it is written, in
+    /// double precision, on `On::Point` properties and design coordinates (`x`, `y`, `z`).
+    /// [`PointCloud::view_filter`] tells which points the view shows.
+    pub fn point_filter(&self) -> PointFilter<'_> {
+        let entries = self.filters.iter().filter_map(|f| self.source(&f.property, On::Point).map(|source| (source, &f.keep))).collect();
+        PointFilter { entries }
+    }
+    /// What `filter` keeps in the view.
+    pub fn view_keep(&self, filter: &Filter) -> ViewKeep {
+        match &filter.keep {
+            Keep::Range { range } => ViewKeep::Range(range.map(|v| v as f32)),
+            Keep::Values { values } => {
+                let offset = self.complex.names(&filter.property).and_then(|n| n.values.iter().map(|(v, _)| *v).min()).unwrap_or(0);
+                let mask = values
+                    .iter()
+                    .filter_map(|v| u32::try_from(i64::from(*v) - i64::from(offset)).ok())
+                    .filter(|i| *i < 32)
+                    .fold(0u32, |m, i| m | 1 << i);
+                ViewKeep::Values { offset, mask }
+            }
+        }
+    }
+    /// The filters the view applies to this cloud's points, its first [`VIEW_FILTERS`].
+    pub fn view_filter(&self) -> ViewFilter<'_> {
+        let filters = self.filters.iter().take(VIEW_FILTERS);
+        ViewFilter { entries: filters.filter_map(|f| self.source(&f.property, On::Point).map(|s| (s, self.view_keep(f)))).collect() }
     }
     /// The corners of the box around the points, in the cloud's placement (mm), or `None` for
     /// an empty cloud.
@@ -337,6 +538,10 @@ impl PointCloud {
     /// The cloud is whole: as many colours as points, finite coordinates within range, a size
     /// on screen in range and a rigid placement.
     pub fn check(&self) -> Result<()> {
+        self.check_inner(true)
+    }
+
+    fn check_inner(&self, check_complex: bool) -> Result<()> {
         let bad = |what: &str| Err(DocError::Invalid(format!("point cloud `{}`: {what}", self.name)));
         if self.points.len() > MAX_POINTS {
             return bad("too many points");
@@ -366,7 +571,9 @@ impl PointCloud {
         if !rigid(&self.transform) {
             return bad("its placement is not a rigid move");
         }
-        self.complex.check(self.points.len())?;
+        if check_complex {
+            self.complex.check(self.points.len())?;
+        }
         if self.filters.len() > MAX_FILTERS
             || self.filters.iter().any(|f| match &f.keep {
                 Keep::Range { range: [lo, hi] } => !(lo.is_finite() && hi.is_finite() && lo <= hi),
@@ -468,12 +675,16 @@ impl PartialEq for Points {
     }
 }
 
+/// Never the points themselves: a container writes them to a part of their own and its record keeps
+/// this empty text, which older releases read as "in the part".
 impl Serialize for Points {
     fn serialize<S: Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
-        s.serialize_str(&base64_encode(&self.to_bytes()))
+        s.serialize_str("")
     }
 }
 
+/// The empty text a container's record keeps, or an older plain JSON design's base64 points,
+/// decoded once as it opens.
 impl<'de> Deserialize<'de> for Points {
     fn deserialize<D: Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
         let s = String::deserialize(d)?;
@@ -511,12 +722,14 @@ impl PartialEq for Colors {
     }
 }
 
+/// Never the colours themselves, as [`Points`].
 impl Serialize for Colors {
     fn serialize<S: Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
-        s.serialize_str(&base64_encode(&self.0))
+        s.serialize_str("")
     }
 }
 
+/// As [`Points`]: empty, or an older plain JSON design's base64 colours.
 impl<'de> Deserialize<'de> for Colors {
     fn deserialize<D: Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
         let s = String::deserialize(d)?;
@@ -530,9 +743,17 @@ impl<'de> Deserialize<'de> for Colors {
 
 /// Every cloud of a design is whole ([`PointCloud::check`]) and has its own id.
 pub fn check_all(clouds: &[PointCloud]) -> Result<()> {
+    check_all_inner(clouds, true)
+}
+
+pub(crate) fn check_all_for_read(clouds: &[PointCloud], check_complex: bool) -> Result<()> {
+    check_all_inner(clouds, check_complex)
+}
+
+fn check_all_inner(clouds: &[PointCloud], check_complex: bool) -> Result<()> {
     let mut ids = std::collections::BTreeSet::new();
     for c in clouds {
-        c.check()?;
+        c.check_inner(check_complex)?;
         if !ids.insert(c.id) {
             return Err(DocError::Invalid(format!("two point clouds have the id {}", c.id)));
         }
@@ -546,7 +767,7 @@ mod tests {
 
     fn cloud(points: Vec<f32>, colors: Vec<u8>) -> PointCloud {
         PointCloud {
-            id: 7,
+            id: ObjectId::numbered(7),
             name: "Scan".into(),
             file: "scan.ply".into(),
             origin: Vec3::new(1000.0, 0.0, 0.0),
@@ -554,6 +775,7 @@ mod tests {
             colors: Colors(colors.into()),
             source_points: 2,
             units: "m".into(),
+            up: Up::Z,
             transform: IDENTITY,
             point_size: 2.0,
             color_by: ColorBy::File,
@@ -568,11 +790,16 @@ mod tests {
         }
     }
 
+    /// The points are never written as text (a container keeps them as a part); an older plain JSON
+    /// design's base64 points and colours still read, once, and copies share them.
     #[test]
-    fn points_round_trip_through_json_and_stay_shared() {
+    fn older_base64_points_read_none_are_written_as_text_and_copies_share_them() {
         let c = cloud(vec![0.0, 1.0, 2.0, -3.5, 4.25, 1e6], vec![255, 0, 10, 1, 2, 3]);
-        let json = serde_json::to_string(&c).unwrap();
-        let back: PointCloud = serde_json::from_str(&json).unwrap();
+        let mut json = serde_json::to_value(&c).unwrap();
+        assert_eq!((json["points"].clone(), json["colors"].clone()), (serde_json::json!(""), serde_json::json!("")), "never as text");
+        json["points"] = crate::canvas::base64_encode(&c.points.to_bytes()).into();
+        json["colors"] = crate::canvas::base64_encode(&c.colors.0).into();
+        let back: PointCloud = serde_json::from_value(json).unwrap();
         assert_eq!(back, c);
         assert_eq!(back.points.get(1), Some([-3.5, 4.25, 1e6]));
         assert_eq!(back.colors.get(0), Some([255, 0, 10]));
@@ -606,7 +833,8 @@ mod tests {
     fn damaged_clouds_are_refused() {
         // Not whole points, not finite, not base64.
         for points in ["AAAA", "AADAfwAAwH8AAMB/", "!!!!"] {
-            let json = serde_json::to_string(&cloud(vec![0.0; 3], Vec::new())).unwrap().replace("\"AAAAAAAAAAAAAAAA\"", &format!("\"{points}\""));
+            let json =
+                serde_json::to_string(&cloud(vec![0.0; 3], Vec::new())).unwrap().replace("\"points\":\"\"", &format!("\"points\":\"{points}\""));
             assert!(serde_json::from_str::<PointCloud>(&json).is_err(), "{points}");
         }
         assert!(cloud(vec![0.0; 6], vec![1, 2, 3]).check().is_err(), "one colour for two points");
@@ -654,7 +882,10 @@ mod tests {
         c.transform[3][2] = 100.0;
         assert_eq!(c.shade(c.color_range())(0), height_ramp(1.0));
         assert_eq!((height_ramp(0.0), height_ramp(1.0), height_ramp(f64::NAN)), ([40, 70, 200], [230, 70, 50], [40, 70, 200]));
-        let back: PointCloud = serde_json::from_str(&serde_json::to_string(&c).unwrap()).unwrap();
+        // The settings read back; the points themselves are a container's part, never text.
+        let mut back: PointCloud = serde_json::from_str(&serde_json::to_string(&c).unwrap()).unwrap();
+        assert!(back.points.is_empty());
+        (back.points, back.colors) = (c.points.clone(), c.colors.clone());
         assert_eq!(back, c);
     }
 }

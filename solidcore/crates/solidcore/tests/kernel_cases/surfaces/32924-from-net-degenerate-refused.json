@@ -1,0 +1,80 @@
+{
+  "area": "surfaces",
+  "bodies": {},
+  "calls": [
+    {
+      "error": "solidcore: the surface spans no area: its control points lie on one point or one curve",
+      "inputs": [],
+      "op": "sheet_from_net",
+      "params": {
+        "degree": [
+          1,
+          1
+        ],
+        "knots": null,
+        "points": [
+          [
+            [
+              0.0,
+              0.0,
+              0.0
+            ],
+            [
+              5.0,
+              0.0,
+              0.0
+            ]
+          ],
+          [
+            [
+              10.0,
+              0.0,
+              0.0
+            ],
+            [
+              15.0,
+              0.0,
+              0.0
+            ]
+          ]
+        ],
+        "weights": null
+      }
+    }
+  ],
+  "case": "32924-from-net-degenerate-refused",
+  "expected": {
+    "method": "every point of a bilinear surface is an affine combination of its control points, so all of it lies on their line: no area, which no face is",
+    "outcome": "refused",
+    "refusal": "spans no area",
+    "source": "invariants",
+    "sources": [
+      32924
+    ],
+    "what": "a bilinear net whose four points lie on the x axis: a surface of no area, refused"
+  },
+  "expressible": true,
+  "operation_expressible": true,
+  "outcome": {
+    "engine_error": "step 1 (surface.from_net): Surface from Net: the surface spans no area: its control points lie on one point or one curve (degenerate)",
+    "kernel_error": "solidcore: the surface spans no area: its control points lie on one point or one curve",
+    "ran": false
+  },
+  "result": [],
+  "rig": {
+    "error": null,
+    "known_failing": null,
+    "measured": null,
+    "refused_with": "step 1 (surface.from_net): Surface from Net: the surface spans no area: its control points lie on one point or one curve (degenerate)",
+    "status": "pass"
+  },
+  "sources": [
+    32924
+  ],
+  "traced_ops": [
+    "sheet_from_net"
+  ],
+  "ungraded": [],
+  "what": "a bilinear net whose four points lie on the x axis: a surface of no area, refused",
+  "why_not": []
+}

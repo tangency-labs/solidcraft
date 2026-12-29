@@ -1,6 +1,7 @@
-//! `solid.move` with `copy: true`: the original body stays where it was, a new body is
+//! `solid.move`: with `copy: true` the original body stays where it was, a new body is
 //! pushed at the transform, and an older design file (no `copy` key at all) still loads.
 use super::*;
+use solidcraft_derive::json;
 
 fn run(s: &mut Session, cmd: &str, p: Value) -> Value {
     s.execute(cmd, &p).unwrap()
@@ -36,6 +37,165 @@ fn copy_of(s: &Session, source: &str, translate: Vec3) -> String {
 /// The name of the body a command made, as the command reported it.
 fn created(reply: &Value) -> String {
     reply["created_bodies"].as_array().and_then(|a| a.first()).and_then(Value::as_str).expect("the command must report the body it made").to_string()
+}
+
+#[test]
+fn a_body_copy_keeps_its_placed_position_in_another_component() {
+    for rotated in [false, true] {
+        for target in ["root", "Source", "Target"] {
+            let mut s = Session { param_check: crate::schema::ParamCheck::Strict, ..Session::default() };
+            run(&mut s, "component.create", json!({"name": "Source", "grounded": false}));
+            run(&mut s, "solid.box", json!({"length": 10, "width": 20, "height": 30, "body_name": "Cube"}));
+            let mut placement = json!({"occurrence": "Source:1", "translate": [50, 10, 20]});
+            if rotated {
+                placement["axis"] = json!([0, 0, 1]);
+                placement["angle"] = json!("90 deg");
+            }
+            run(&mut s, "occurrence.move", placement);
+            run(&mut s, "component.activate", json!({"component": "root"}));
+            if target == "Target" {
+                run(&mut s, "component.create", json!({"name": "Target", "grounded": false}));
+                run(&mut s, "occurrence.move", json!({"occurrence": "Target:1", "translate": [100, 30, -10], "axis": [0, 0, 1], "angle": "90 deg"}));
+            } else {
+                run(&mut s, "component.activate", json!({"component": target}));
+            }
+            let before = s.doc.clone();
+            let owner = s.active_component;
+            let original = s.world_state().unwrap().body("Cube").unwrap().body.exact_bounds().unwrap();
+            let reply = run(&mut s, "solid.move", json!({"bodies": ["Cube"], "copy": true, "translate": [5, 0, 0]}));
+            let copy = created(&reply);
+            assert_eq!(s.doc.feature(reply["feature"].as_u64().unwrap()).unwrap().component, owner);
+            let want_min = if rotated { Vec3::new(35.0, 10.0, 20.0) } else { Vec3::new(55.0, 10.0, 20.0) };
+            let want_max = if rotated { Vec3::new(55.0, 20.0, 50.0) } else { Vec3::new(65.0, 30.0, 50.0) };
+            for session in [&s, &Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap())] {
+                let state = session.world_state().unwrap();
+                let bounds = state.body(&copy).unwrap().body.exact_bounds().unwrap();
+                assert!(bounds.min.dist(want_min) < 1e-7 && bounds.max.dist(want_max) < 1e-7, "{rotated}, {target}: {bounds:?}");
+                assert_eq!(state.body("Cube").unwrap().body.exact_bounds().unwrap(), original);
+                assert!((volume(state.body(&copy).unwrap()) - 6000.0).abs() < 1e-6);
+            }
+            run(&mut s, "edit.undo", json!({}));
+            assert_eq!(s.doc, before);
+            run(&mut s, "edit.redo", json!({}));
+            assert!(s.world_state().unwrap().body(&copy).unwrap().body.exact_bounds().unwrap().min.dist(want_min) < 1e-7);
+        }
+    }
+}
+
+#[test]
+fn copies_of_two_placements_of_one_body_keep_their_separate_positions() {
+    let mut s = Session::default();
+    let (_, first) = part_with_cube(&mut s);
+    run(&mut s, "occurrence.move", json!({"occurrence": first, "translate": [50, 10, 20]}));
+    let second = run(&mut s, "occurrence.copy", json!({"component": "Part", "translate": [100, 0, 0]}))["occurrence"].as_u64().unwrap();
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let mut names = s.occurrence_bodies(&[first], true).unwrap();
+    names.extend(s.occurrence_bodies(&[second], true).unwrap());
+    let reply = run(&mut s, "solid.move", json!({"bodies": names, "translate": [5, 0, 0], "copy": true}));
+    let copies = reply["created_bodies"].as_array().unwrap();
+    assert_eq!(copies.len(), 2);
+    let mut xs: Vec<_> =
+        copies.iter().map(|name| s.world_state().unwrap().body(name.as_str().unwrap()).unwrap().body.exact_bounds().unwrap().min.x).collect();
+    xs.sort_by(f64::total_cmp);
+    assert_eq!(xs, [55.0, 155.0]);
+}
+
+#[test]
+fn editing_a_copy_keeps_the_selected_placement_after_the_source_moves() {
+    let mut s = Session { param_check: crate::schema::ParamCheck::Strict, ..Session::default() };
+    let (_, first) = part_with_cube(&mut s);
+    let second = run(&mut s, "occurrence.copy", json!({"component": "Part", "translate": [100, 0, 0]}))["occurrence"].as_u64().unwrap();
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let name = s.occurrence_bodies(&[second], true).unwrap().remove(0);
+    let reply = run(&mut s, "solid.move", json!({"bodies": [name], "translate": [5, 0, 0], "copy": true}));
+    let copy = created(&reply);
+    // Return every occurrence to the identity: saved copy frames must survive even when
+    // the command boundary no longer sees a placed component.
+    run(&mut s, "occurrence.move", json!({"occurrence": second, "translate": [-100, 0, 0]}));
+    run(&mut s, "selection.delete", json!({"occurrences": [second]}));
+    assert!(s.doc.occurrences.iter().any(|o| o.id == first));
+    assert!(!crate::frames::placed(&s));
+    run(
+        &mut s,
+        "timeline.redefine",
+        json!({"feature": reply["feature"], "command": "solid.move", "params": {"bodies": ["Peg"], "translate": [6, 0, 0], "copy": true}}),
+    );
+    let bounds = s.world_state().unwrap().body(&copy).unwrap().body.exact_bounds().unwrap();
+    assert!(bounds.min.dist(Vec3::new(106.0, 0.0, 0.0)) < 1e-7, "{bounds:?}");
+}
+
+#[test]
+fn a_copy_keeps_a_transferred_bodys_effective_placement() {
+    let mut s = Session::default();
+    cube20(&mut s, "Cube");
+    run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+    run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "translate": [50, 10, 20]}));
+    run(&mut s, "component.move_bodies", json!({"component": "Part", "bodies": ["Cube"]}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let reply = run(&mut s, "solid.move", json!({"bodies": ["Cube"], "translate": [5, 0, 0], "copy": true}));
+    let bounds = s.world_state().unwrap().body(&created(&reply)).unwrap().body.exact_bounds().unwrap();
+    assert!(bounds.min.dist(Vec3::new(5.0, 0.0, 0.0)) < 1e-7, "{bounds:?}");
+}
+
+#[test]
+fn a_copy_from_root_into_a_turned_component_keeps_its_world_rotation() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 20, "height": 30, "body_name": "Cube"}));
+    run(&mut s, "component.create", json!({"name": "Target", "grounded": false}));
+    run(&mut s, "occurrence.move", json!({"occurrence": "Target:1", "translate": [50, 10, 20], "axis": [0, 0, 1], "angle": "90 deg"}));
+    let reply = run(
+        &mut s,
+        "solid.move",
+        json!({"bodies": ["Cube"], "copy": true, "translate": [5, 0, 0], "origin": [0, 0, 0], "axis": [0, 0, 1], "angle": "90 deg"}),
+    );
+    let bounds = s.world_state().unwrap().body(&created(&reply)).unwrap().body.exact_bounds().unwrap();
+    assert!(bounds.min.dist(Vec3::new(-15.0, 0.0, 0.0)) < 1e-7 && bounds.max.dist(Vec3::new(5.0, 10.0, 30.0)) < 1e-7, "{bounds:?}");
+}
+
+#[test]
+fn selecting_another_occurrence_when_editing_a_copy_captures_that_occurrence() {
+    let mut s = Session::default();
+    let (_, first) = part_with_cube(&mut s);
+    let second = run(&mut s, "occurrence.copy", json!({"component": "Part", "translate": [100, 0, 0]}))["occurrence"].as_u64().unwrap();
+    let reply = run(&mut s, "solid.move", json!({"bodies": ["Peg"], "copy": true, "translate": [5, 0, 0]}));
+    let name = s.occurrence_bodies(&[second], true).unwrap().remove(0);
+    run(
+        &mut s,
+        "timeline.redefine",
+        json!({"feature": reply["feature"], "command": "solid.move", "params": {"bodies": [name], "copy": true, "translate": [6, 0, 0]}}),
+    );
+    let bounds = s.world_state().unwrap().body(&created(&reply)).unwrap().body.exact_bounds().unwrap();
+    assert!(bounds.min.dist(Vec3::new(106.0, 0.0, 0.0)) < 1e-7, "{bounds:?}");
+    assert_eq!(world_min(&s, &[first]), Vec3::ZERO);
+}
+
+#[test]
+fn saved_copy_placements_are_validated_and_missing_ones_keep_legacy_geometry() {
+    let mut s = Session::default();
+    let (_, occurrence) = part_with_cube(&mut s);
+    run(&mut s, "occurrence.move", json!({"occurrence": occurrence, "translate": [50, 10, 20]}));
+    let reply = run(&mut s, "solid.move", json!({"bodies": ["Peg"], "copy": true, "translate": [5, 0, 0]}));
+    let id = reply["feature"].as_u64().unwrap();
+    let mut old: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    let feature = old["features"].as_array_mut().unwrap().iter_mut().find(|f| f["id"] == id).unwrap();
+    feature.as_object_mut().unwrap().remove("copy_frames");
+    let mut reopened = Session::new(solidcraft_doc::Document::from_json(&old.to_string()).unwrap());
+    assert_eq!(reopened.world_state().unwrap().body(&created(&reply)).unwrap().body.exact_bounds().unwrap().min, Vec3::new(5.0, 0.0, 0.0));
+    run(
+        &mut reopened,
+        "timeline.redefine",
+        json!({"feature": id, "command": "solid.move", "params": {"bodies": ["Peg"], "copy": true, "translate": [5, 0, 0]}}),
+    );
+    assert_eq!(reopened.world_state().unwrap().body(&created(&reply)).unwrap().body.exact_bounds().unwrap().min, Vec3::new(5.0, 0.0, 0.0));
+    let mut scaled = solidcraft_doc::IDENTITY;
+    scaled[0][0] = 2.0;
+    for frames in [json!([solidcraft_doc::IDENTITY, solidcraft_doc::IDENTITY]), json!([scaled])] {
+        let mut invalid = old.clone();
+        let feature = invalid["features"].as_array_mut().unwrap().iter_mut().find(|f| f["id"] == id).unwrap();
+        feature["copy_frames"] = frames;
+        let reopened = Session::new(solidcraft_doc::Document::from_json(&invalid.to_string()).unwrap());
+        assert!(reopened.model.result(id).unwrap().error.is_some());
+    }
 }
 
 #[test]
@@ -115,7 +275,7 @@ fn a_copied_body_keeps_the_material_of_the_body_it_came_from() {
     let reply = run(&mut s, "solid.move", json!({"bodies": ["Cube"], "translate": [30, 0, 0], "copy": true}));
     let copy = created(&reply);
     let source = s.doc.materials.get("Cube").expect("the source body keeps its material").clone();
-    assert_eq!(s.doc.materials.get(&copy), Some(&source), "the copy must keep the material of the body it came from");
+    assert_eq!(s.doc.resolved_body_material(&copy), Some(source.as_str()), "the copy must keep the material of the body it came from");
 }
 
 #[test]
@@ -147,8 +307,8 @@ fn each_copied_body_keeps_the_look_and_the_material_of_the_body_it_came_from() {
         "the copy of Alpha must keep the look of Alpha"
     );
     assert_eq!(s.doc.appearances.bodies.get(&beta).map(|l| l.name.clone()), Some(beta_look.clone()), "the copy of Beta must keep the look of Beta");
-    assert_eq!(s.doc.materials.get(&alpha).map(String::as_str), Some("Aluminum"), "the copy of Alpha must keep the material of Alpha");
-    assert_eq!(s.doc.materials.get(&beta).map(String::as_str), Some("Steel"), "the copy of Beta must keep the material of Beta");
+    assert_eq!(s.doc.resolved_body_material(&alpha), Some("Aluminum"), "the copy of Alpha must keep the material of Alpha");
+    assert_eq!(s.doc.resolved_body_material(&beta), Some("Steel"), "the copy of Beta must keep the material of Beta");
 }
 
 #[test]
@@ -387,6 +547,7 @@ fn invalid_move_transforms_are_refused_without_changing_the_design() {
         json!({"axis": "no"}),
         json!({"angle": false}),
         json!({"copy": "true"}),
+        json!({"copy": true, "_copy_frames": [solidcraft_doc::IDENTITY]}),
         json!({"matrix": [1, 2, 3]}),
         json!({"matrix": [2, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0]}),
         json!({"matrix": [-1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0]}),
@@ -478,4 +639,308 @@ fn origins_and_matrices_preserve_component_copies_and_split_body_moves() {
         run(&mut s, "edit.undo", json!({}));
         assert_eq!(s.doc, before, "one undo restores both moved bodies");
     }
+}
+
+/// The 40 × 30 × 10 mm box of #17974, `Body1`, with a 10° turn about its top right edge (along Y,
+/// through x = 40, z = 10) as `Move1`, the edge kept as `about` when `about` is set, then a 20 mm
+/// move along X as `Move2`.
+fn box_turned_then_moved(about: bool) -> Session {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 30]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 10}));
+    let mut turn = json!({"bodies": ["Body1"], "origin": [40, 0, 10], "axis": [0, 1, 0], "angle": "10 deg"});
+    if about {
+        turn["about"] = json!({"edge": [40, 15, 10], "body": "Body1"});
+    }
+    run(&mut s, "solid.move", turn);
+    run(&mut s, "solid.move", json!({"bodies": ["Body1"], "translate": [20, 0, 0]}));
+    s
+}
+
+/// `Body1`'s bounding box corners.
+fn body1_box(s: &Session) -> (Vec3, Vec3) {
+    let b = s.model.state().body("Body1").expect("Body1 is in the model").mesh().bounds();
+    (b.min, b.max)
+}
+
+/// Whether two boxes have the same corners, coordinate by coordinate within 1e-6 mm.
+fn same_box(a: (Vec3, Vec3), b: (Vec3, Vec3)) -> bool {
+    let coordinates = |(min, max): (Vec3, Vec3)| [min.x, min.y, min.z, max.x, max.y, max.z];
+    coordinates(a).iter().zip(coordinates(b)).all(|(x, y)| (x - y).abs() < 1e-6)
+}
+
+/// `Move1`'s error and warning.
+fn move1_notes(s: &Session) -> (Option<String>, Option<String>) {
+    let id = s.doc.find_feature("Move1").expect("Move1 is in the timeline").id;
+    let r = s.model.result(id).expect("Move1 was computed");
+    (r.error.clone(), r.warning.clone())
+}
+
+#[test]
+fn a_turn_about_a_picked_edge_follows_the_edge_when_a_move_is_dragged_before_it() {
+    let turned_then_moved = body1_box(&box_turned_then_moved(true));
+    // #17974's numbers for turn, then move: the box's lowest point stays above the XY plane.
+    assert!((turned_then_moved.0.z - 0.15).abs() < 0.01, "{turned_then_moved:?}");
+    let mut s = box_turned_then_moved(true);
+    run(&mut s, "timeline.reorder", json!({"feature": "Move2", "position": 2}));
+    // The edge moved with the box to x = 60 and the turn turns about it there: the same box as
+    // turning first and moving after, not one that dips 3.3 mm below the XY plane.
+    assert!(same_box(body1_box(&s), turned_then_moved), "{:?} vs {turned_then_moved:?}", body1_box(&s));
+    assert_eq!(move1_notes(&s), (None, None));
+    let reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    assert!(same_box(body1_box(&reopened), turned_then_moved), "{:?}", body1_box(&reopened));
+}
+
+#[test]
+fn a_turn_saved_without_an_edge_still_turns_about_the_saved_line() {
+    // As in designs made before #17974: the turn keeps turning about x = 40, so with the move
+    // dragged before it the box dips below the XY plane, as the issue measured.
+    let mut s = box_turned_then_moved(false);
+    run(&mut s, "timeline.reorder", json!({"feature": "Move2", "position": 2}));
+    assert!((body1_box(&s).0.z + 3.32).abs() < 0.01, "{:?}", body1_box(&s));
+    assert!(!s.doc.to_json().contains("rotate_about"), "a move without `about` saves no `rotate_about`");
+}
+
+#[test]
+fn a_turn_whose_edge_is_not_found_turns_about_the_saved_line_and_says_so() {
+    let mut s = box_turned_then_moved(true);
+    run(&mut s, "timeline.reorder", json!({"feature": "Move2", "position": 2}));
+    // Point the kept reference at the box's flat top face, which has no axis to turn about.
+    let saved = s.doc.to_json();
+    assert!(saved.contains("rotate_about"), "the move keeps the picked edge");
+    let mut doc: Value = serde_json::from_str(&saved).unwrap();
+    fn retarget(v: &mut Value) {
+        match v {
+            Value::Object(o) => {
+                if o.contains_key("rotate_about") {
+                    o.insert("rotate_about".into(), json!({"type": "face", "at": [50, 15, 10]}));
+                }
+                o.values_mut().for_each(retarget);
+            }
+            Value::Array(a) => a.iter_mut().for_each(retarget),
+            _ => {}
+        }
+    }
+    retarget(&mut doc);
+    let reopened = Session::new(solidcraft_doc::Document::from_json(&doc.to_string()).unwrap());
+    let (error, warning) = move1_notes(&reopened);
+    assert_eq!(error, None);
+    let warning = warning.expect("the move says its edge was not found");
+    assert!(warning.contains("the edge this turn was picked on was not found"), "{warning}");
+    // It turns about the saved line instead, as a move without the edge does.
+    assert!((body1_box(&reopened).0.z + 3.32).abs() < 0.01, "{:?}", body1_box(&reopened));
+}
+
+#[test]
+fn a_move_about_an_edge_needs_an_axis_and_an_angle() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10, "body_name": "Body1"}));
+    let about = json!({"edge": [40, 15, 10], "body": "Body1"});
+    let e = s.execute("solid.move", &json!({"bodies": ["Body1"], "about": about})).unwrap_err().to_string();
+    assert!(e.contains("needs `axis` and `angle`"), "{e}");
+    let e = s
+        .execute("solid.move", &json!({"bodies": ["Body1"], "axis": [0, 1, 0], "angle": "10 deg", "about": {"edge": [500, 0, 0]}}))
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("no edge"), "{e}");
+}
+
+#[test]
+fn a_turn_about_an_edge_of_a_body_in_a_turned_component_is_taken() {
+    // A 40 × 30 × 10 mm block in a component turned a quarter about Z and moved 100 mm along X,
+    // turned 10° about a top edge of the block as the world shows it (along X), with the world
+    // line the dialog would send. The move is taken and keeps the edge. With a box of the root
+    // moved too, the move is split into one Move per frame.
+    for with_root_box in [false, true] {
+        let mut s = Session::default();
+        if with_root_box {
+            run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [-50, 0, 0], "body_name": "Root box"}));
+        }
+        run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+        run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10, "body_name": "Block"}));
+        run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "translate": [100, 0, 0], "axis": [0, 0, 1], "angle": "90 deg"}));
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        let before = s.world_state().unwrap().body("Block").unwrap().body.exact_bounds().unwrap();
+        assert!(((before.max.x - before.min.x) - 30.0).abs() < 1e-6, "the block lies along Y in the world: {before:?}");
+        let (x, y, z) = ((before.min.x + before.max.x) / 2.0, before.max.y, before.max.z);
+        let bodies = if with_root_box { json!(["Block", "Root box"]) } else { json!(["Block"]) };
+        let turn = json!({"bodies": bodies, "origin": [before.min.x, y, z], "axis": [1, 0, 0], "angle": "10 deg",
+            "about": {"edge": [x, y, z], "body": "Block"}});
+        let reply = run(&mut s, "solid.move", turn);
+        let id = reply["feature"].as_u64().unwrap();
+        let r = s.model.result(id).unwrap();
+        assert_eq!((r.error.clone(), r.warning.clone()), (None, None), "{with_root_box}");
+        assert!(s.doc.to_json().contains("rotate_about"), "{with_root_box}: the move keeps the picked edge");
+        // Turned 10° about a top edge, the block's top is no longer level.
+        let after = s.world_state().unwrap().body("Block").unwrap().body.exact_bounds().unwrap();
+        assert!(after.max.z > 11.0 || after.min.z < -1.0, "{with_root_box}: {after:?}");
+    }
+}
+
+#[test]
+fn filleted_spline_extrusion_moved_far_from_origin_still_measures() {
+    // Regression for #29322: a small extruded closed fit-point spline with a closed-form
+    // plane-and-wall round moved >= 9000 mm (with or without rotation) must still recertify
+    // and measure identically to the unmoved body.
+    let cases = [
+        json!({"bodies": ["Part"], "translate": [9000.0, 0.0, 0.0]}),
+        json!({"bodies": ["Part"], "translate": [10000.0, 0.0, 0.0]}),
+        json!({"bodies": ["Part"], "translate": [-10000.0, 0.0, 0.0]}),
+        json!({"bodies": ["Part"], "translate": [0.0, 10000.0, 0.0]}),
+        json!({"bodies": ["Part"], "translate": [10000.0, -5000.0, 3000.0], "axis": [1, 2, 3], "angle": "37 deg"}),
+    ];
+    let mut base_vol = None;
+    let mut base_area = None;
+    for move_params in cases {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"name": "Outline", "plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}}));
+        run(
+            &mut s,
+            "sketch.spline.fit_point",
+            json!({
+                "periodic": true,
+                "points": [[2.0, 0.0], [1.51, 1.14], [0.0, 1.35], [-1.51, 1.14], [-2.0, 0.0], [-1.31, -0.986], [0.0, -1.65], [1.31, -0.986]]
+            }),
+        );
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "Outline", "distance": 2.0, "operation": "new", "body_name": "Part"}));
+        run(&mut s, "solid.fillet", json!({"edges": [[0.0, -1.65, 2.0]], "radius": 0.17}));
+        if base_vol.is_none() {
+            let m = solidcraft_kernel::measure(&s.model.state().body("Part").unwrap().body).unwrap();
+            assert_eq!((m.faces, m.edges), (4, 5));
+            base_vol = Some(m.volume);
+            base_area = Some(m.area);
+        }
+        run(&mut s, "solid.move", move_params.clone());
+        let moved = solidcraft_kernel::measure(&s.model.state().body("Part").unwrap().body)
+            .unwrap_or_else(|e| panic!("moved body should measure for {move_params}: {e}"));
+        assert_eq!((moved.faces, moved.edges), (4, 5), "{move_params}");
+        let bv = base_vol.unwrap();
+        let ba = base_area.unwrap();
+        assert!((moved.volume - bv).abs() < 1e-5, "{move_params}: volume {} != {bv}", moved.volume);
+        assert!((moved.area - ba).abs() < 1e-5, "{move_params}: area {} != {ba}", moved.area);
+    }
+}
+
+/// A move of a part in a component turned 90 degrees about Z, welded to a block in the root, takes
+/// the block along, both by the world vector given (#24180): the move is split by frame once, not
+/// mapped into the part's frame first and then split again.
+#[test]
+fn a_part_in_a_turned_component_welded_to_a_root_part_moves_with_it_by_the_world_vector() {
+    let mut s = Session::default();
+    let (_, occurrence) = part_with_cube(&mut s);
+    run(&mut s, "occurrence.move", json!({"occurrence": occurrence, "axis": [0, 0, 1], "angle": "90 deg"}));
+    cube20_at(&mut s, "Block", [0, 0, -20]);
+    let peg = s.occurrence_bodies(&[occurrence], true).unwrap()[0].clone();
+    let pick = |body: &str| solidcraft_doc::weld::WeldPick {
+        point: None,
+        edge: None,
+        face: Some([0.0, 0.0, 0.0]),
+        body: Some(body.into()),
+        index: Some(0),
+        name: None,
+        from_edges: None,
+        source: None,
+    };
+    let mut settings = solidcraft_doc::weld::WeldSettings::default();
+    settings.picks.insert("line".into(), vec![pick(&peg), pick("Block")]);
+    s.doc_mut().welds.push(solidcraft_doc::weld::WeldRecord {
+        id: 900,
+        number: 1,
+        label: None,
+        settings,
+        symbol: None,
+        symbol_place: None,
+        suppressed: false,
+        symbol_deleted: false,
+    });
+    let min = |s: &Session, name: &str| s.world_state().unwrap().body(name).unwrap().mesh().bounds().min;
+    let (peg_was, block_was) = (min(&s, &peg), min(&s, "Block"));
+    let reply = run(&mut s, "solid.move", json!({"bodies": [peg.clone()], "translate": [10, 0, 0]}));
+    assert!(reply["note"].as_str().is_some_and(|n| n.contains("`Block`")), "{reply}");
+    let ten = Vec3::new(10.0, 0.0, 0.0);
+    assert!(min(&s, &peg).dist(peg_was + ten) < 1e-6, "the part: {:?} from {peg_was:?}", min(&s, &peg));
+    assert!(min(&s, "Block").dist(block_was + ten) < 1e-6, "the welded block: {:?} from {block_was:?}", min(&s, "Block"));
+}
+
+/// The x extent of a body's exact box.
+fn x_extent(s: &Session, body: &str) -> [f64; 2] {
+    let b = s.model.state().body(body).expect("the body is in the model").body.exact_bounds().unwrap();
+    [b.min.x, b.max.x]
+}
+
+fn assert_x(s: &Session, body: &str, want: [f64; 2]) {
+    let got = x_extent(s, body);
+    assert!((got[0] - want[0]).abs() < 1e-6 && (got[1] - want[1]).abs() < 1e-6, "{body}: {got:?}, not {want:?}");
+}
+
+/// A 40 x 20 x 10 box moved 250 along X, then copied with a half turn about the line along Z
+/// through `origin` and a move of -100. Returns the first move's id and the copy's name.
+fn turned_copy(s: &mut Session, origin: [&str; 3], follow: bool) -> (u64, String) {
+    run(s, "solid.box", json!({"length": 40, "width": 20, "height": 10, "body_name": "A"}));
+    let first = run(s, "solid.move", json!({"bodies": ["A"], "translate": [250, 0, 0]}))["feature"].as_u64().unwrap();
+    let p = json!({"bodies": ["A"], "copy": true, "origin": origin, "axis": [0, 0, 1], "angle": "180 deg",
+        "translate": ["-100 mm", "0 mm", "0 mm"], "follow_bodies": follow});
+    let copy = created(&run(s, "solid.move", p));
+    (first, copy)
+}
+
+fn move_to(s: &mut Session, feature: u64, x: &str) {
+    run(s, "timeline.edit", json!({"feature": feature, "set": {"translate": [x, "0 mm", "0 mm"]}}));
+}
+
+/// #36706: the box stands at x 250..290, centre (270, 10, 5). A half turn about that centre keeps
+/// the extent and -100 puts the copy at 150..190. With the box moved to 280..320 the centre is
+/// (300, 10, 5), so the copy is at 180..220. A turn left at (270, 10) would give
+/// 540 - [280, 320] - 100 = 120..160.
+#[test]
+fn a_turn_about_the_bodies_centre_follows_them() {
+    let mut s = Session::default();
+    let (first, copy) = turned_copy(&mut s, ["270 mm", "10 mm", "5 mm"], true);
+    assert_x(&s, &copy, [150.0, 190.0]);
+    move_to(&mut s, first, "280 mm");
+    assert_x(&s, "A", [280.0, 320.0]);
+    assert_x(&s, &copy, [180.0, 220.0]);
+
+    // A turn point given by an edit stays where it is given: about (300, 10) the copy stays at
+    // 180..220, and after the box goes back to 250..290 it is at 600 - [250, 290] - 100.
+    let turn = s.doc.features.last().unwrap().id;
+    run(&mut s, "timeline.edit", json!({"feature": turn, "set": {"origin": ["300 mm", "10 mm", "5 mm"]}}));
+    move_to(&mut s, first, "250 mm");
+    assert_x(&s, &copy, [210.0, 250.0]);
+}
+
+/// A point off the centre keeps its place from it: (250, 0) is 20 and 10 short of (270, 10).
+/// 500 - [250, 290] - 100 = 110..150, then about (280, 0): 560 - [280, 320] - 100 = 140..180.
+/// Without `follow_bodies` the point stays: 500 - [280, 320] - 100 = 80..120.
+#[test]
+fn an_origin_follows_the_bodies_only_when_asked() {
+    for (follow, after) in [(true, [140.0, 180.0]), (false, [80.0, 120.0])] {
+        let mut s = Session::default();
+        let (first, copy) = turned_copy(&mut s, ["250 mm", "0 mm", "0 mm"], follow);
+        assert_x(&s, &copy, [110.0, 150.0]);
+        move_to(&mut s, first, "280 mm");
+        assert_x(&s, &copy, after);
+    }
+    let mut s = Session::default();
+    cube20(&mut s, "A");
+    assert!(s.execute("solid.move", &json!({"bodies": ["A"], "angle": "90 deg", "follow_bodies": true})).is_err());
+}
+
+/// 0.69.0 saved this turned copy with its point as plain numbers, (270, 10, 5). It opens with the
+/// copy at 150..190 and, the point staying there, the box moved to 280..320 gives 120..160, as
+/// 0.69.0 builds it.
+#[test]
+fn a_turned_copy_saved_by_0_69_0_keeps_its_turn_point() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/move-copy-turned-about-centre-0.69.0.sc");
+    let mut s = Session::default();
+    run(&mut s, "doc.open", json!({"path": path}));
+    let first = s.doc.features.iter().find(|f| f.name == "Move 1").expect("the first move").id;
+    let copy = s.model.state().bodies.iter().find(|b| b.name != "A").expect("the copy").name.clone();
+    assert_x(&s, &copy, [150.0, 190.0]);
+    move_to(&mut s, first, "280 mm");
+    assert_x(&s, "A", [280.0, 320.0]);
+    assert_x(&s, &copy, [120.0, 160.0]);
 }

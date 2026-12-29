@@ -1,0 +1,130 @@
+[
+  {
+    "call": {
+      "command": "sketch.construction_line.tangent_two",
+      "params": {
+        "at": [
+          10,
+          8
+        ],
+        "curve": "circle",
+        "curve2": "c2",
+        "length": "$V"
+      }
+    },
+    "field": ".length",
+    "note": "this method refuses length (only the horizontal, vertical, angle, parallel, perpendicular methods take length; only parallel, horizontal, vertical take offset)",
+    "read": {
+      "path": "curves.2.end_at.0",
+      "query": {
+        "command": "sketch.inspect",
+        "params": {}
+      }
+    },
+    "recorded": {
+      "number": "rejected",
+      "reads": {
+        "number": "refused",
+        "text": "refused",
+        "unit": "refused"
+      },
+      "text": "rejected",
+      "why": "call step 1 (sketch.construction_line.tangent_two): invalid parameters for `sketch.construction_line`: `length` is for the horizontal, vertical, angle, parallel and perpendicular methods"
+    },
+    "setup": [
+      {
+        "command": "sketch.create",
+        "params": {
+          "plane": "XY"
+        }
+      },
+      {
+        "command": "sketch.circle.center",
+        "params": {
+          "center": [
+            0,
+            0
+          ],
+          "id": "circle",
+          "radius": 5
+        }
+      },
+      {
+        "command": "sketch.circle.center",
+        "params": {
+          "center": [
+            100,
+            0
+          ],
+          "id": "c2",
+          "radius": 3
+        }
+      }
+    ],
+    "value": 0.5
+  },
+  {
+    "call": {
+      "command": "sketch.construction_line.tangent_two",
+      "params": {
+        "at": [
+          10,
+          8
+        ],
+        "curve": "circle",
+        "curve2": "c2",
+        "offset": "$V"
+      }
+    },
+    "field": ".offset",
+    "note": "this method refuses offset (only the horizontal, vertical, angle, parallel, perpendicular methods take length; only parallel, horizontal, vertical take offset)",
+    "read": {
+      "path": "curves.2.end_at.0",
+      "query": {
+        "command": "sketch.inspect",
+        "params": {}
+      }
+    },
+    "recorded": {
+      "number": "rejected",
+      "reads": {
+        "number": "refused",
+        "text": "refused",
+        "unit": "refused"
+      },
+      "text": "rejected",
+      "why": "call step 1 (sketch.construction_line.tangent_two): invalid parameters for `sketch.construction_line`: `offset` applies to a parallel, horizontal or vertical construction line"
+    },
+    "setup": [
+      {
+        "command": "sketch.create",
+        "params": {
+          "plane": "XY"
+        }
+      },
+      {
+        "command": "sketch.circle.center",
+        "params": {
+          "center": [
+            0,
+            0
+          ],
+          "id": "circle",
+          "radius": 5
+        }
+      },
+      {
+        "command": "sketch.circle.center",
+        "params": {
+          "center": [
+            100,
+            0
+          ],
+          "id": "c2",
+          "radius": 3
+        }
+      }
+    ],
+    "value": 0.25
+  }
+]

@@ -8,9 +8,9 @@
 //! [`default_block`] is the built-in definition. [`TitleBlock::validate`] checks a definition on
 //! its own, as when one is read, and
 //! [`TitleBlock::layout`] places it on one sheet by the cell text rule: each cell's rectangle, where
-//! its label goes and the box its value goes in, and [`TitleBlockLayout::paper`] draws its lines and
-//! the projection symbol ([`projection_symbol`]) in the drawing's projection. Text values are set in
-//! their boxes once the paper scene has text.
+//! its label goes and the box its value goes in, and [`TitleBlockLayout::paper`] draws its lines. The
+//! drawing draws the projection symbol in the cells that hold it, at the size the layout gives, in its
+//! projection. Text values are set in their boxes once the paper scene has text.
 //!
 //! The outline is drawn `outline_line_mm` wide and the lines between cells `cell_line_mm`, each
 //! centred on its edge. The block's right and bottom edges lie on the drawing border, whose line is
@@ -21,19 +21,21 @@
 use serde::{Deserialize, Serialize};
 
 use crate::Aabb2;
-use crate::cell::{self, Content, Fit, Format, HAlign, Part, Projection, Source, is_snake_case};
+use crate::cell::{self, CellAlign, Content, Fit, Format, PaperText, Part, Source, is_snake_case};
 use crate::drawing_sheet::SheetLayout;
 use crate::paper::{Group, Item, MAX_LINE_MM, ObjectKind};
-use solidcore_record::{Loop2, Seg2, Vec2};
+use cad_values::{Loop2, Seg2, Vec2};
 
 /// The most cells a block may have.
 pub const MAX_CELLS: usize = 64;
 const MIN_BLOCK_SIDE_MM: f64 = 1.0;
 const MAX_BLOCK_SIDE_MM: f64 = 1000.0;
 
-/// The projection symbol's sizes (ISO 5456-2, table A.1): `h`, the diameter of the cone's smaller
-/// end, which is also the height of the capital letters it goes with.
-pub const SYMBOL_SIZES_MM: [f64; 6] = [3.5, 5.0, 7.0, 10.0, 14.0, 20.0];
+/// The projection symbol's sizes: `h`, the diameter of the cone's smaller end, which is also the
+/// height of the capital letters it goes with. ISO 5456-2's table A.1 gives 3.5 to 20 mm; 2.5 mm,
+/// ISO 3098's lettering size below them, keeps every cell that held the 3.5 mm symbol at its old
+/// `4.4 h` by `2.1 h` holding one at its `5.5 h` by `2.5 h` (13.75 by 6.25 mm, inside 15.4 by 7.35).
+pub const SYMBOL_SIZES_MM: [f64; 7] = [2.5, 3.5, 5.0, 7.0, 10.0, 14.0, 20.0];
 
 /// A title block's definition.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -60,12 +62,18 @@ pub struct Cell {
     pub kind: CellKind,
 }
 
-/// A cell's label, such as "Created by": one line at its top left.
+/// A cell's label, such as "Created by": one line at its top, at the side its alignment gives.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Label {
-    pub text: String,
+    /// Typed, or a built-in message: `drawing.paper.cell.<the cell's name>` in the built-in blocks.
+    pub text: PaperText,
     pub cap_mm: f64,
+    /// Where it sits across the cell: the start side in the built-in blocks (#22084), so it reads
+    /// from the right in Arabic or Hebrew. Left when not given, as every label sat before, and saved
+    /// only when it isn't.
+    #[serde(default, skip_serializing_if = "CellAlign::is_left")]
+    pub align: CellAlign,
 }
 
 /// What a cell's value is. Externally tagged (`{"text": {...}}`, `"projection_symbol"`), as serde
@@ -79,20 +87,47 @@ pub enum CellKind {
     ProjectionSymbol,
 }
 
+/// Which mass unit a title block text cell shows for `component.mass`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MassUnit {
+    #[default]
+    Kg,
+    G,
+    Auto,
+    Both,
+}
+
 /// A text value: its content, its cap height, where its lines sit across the value box (left when
-/// not given) and what it should fit (nothing when not given).
+/// not given; words at their start side in the built-in blocks, #22084) and what it should fit
+/// (nothing when not given).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TextCell {
     pub content: Content,
     pub cap_mm: f64,
     #[serde(default)]
-    pub align: HAlign,
+    pub align: CellAlign,
     #[serde(default)]
     pub fit: Fit,
     /// The drawing's image file shown in place of the text: a logo (ISO 7200: a name or a logo).
     #[serde(default, with = "crate::ids::option", skip_serializing_if = "Option::is_none")]
     pub image: Option<u64>,
+    /// Which mass unit `component.mass` shows in this cell (`kg` when not given).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mass_unit: Option<MassUnit>,
+    /// A date's cell prints the drawing's date format (`DD/MM/YYYY`) small under its date (#22084), where
+    /// the cell has room for it. Only a block made since that hint says so: one saved before has no such
+    /// field, and prints as it did.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub date_format: bool,
+}
+
+impl TextCell {
+    /// Which mass unit `component.mass` shows in this cell.
+    pub fn mass_unit(&self) -> MassUnit {
+        self.mass_unit.unwrap_or_default()
+    }
 }
 
 /// A block placed on one sheet: what a writer draws, before the values are set.
@@ -140,67 +175,139 @@ impl Cell {
     }
 }
 
-/// The largest of [`SYMBOL_SIZES_MM`] whose symbol fits `room`: `4.3 h` by `2 h` on its lines'
-/// centres, so `4.4 h` by `2.1 h` with its `h / 10` lines.
+/// The largest of [`SYMBOL_SIZES_MM`] whose symbol fits `room`: `5.5 h` by `2.5 h` to its centre
+/// lines' ends, which run `h / 4` past its outlines (`5 h` by `2 h` on their lines' centres, so
+/// `5.1 h` by `2.1 h` with their `h / 10` lines).
 fn symbol_size(room: Vec2) -> Option<f64> {
-    SYMBOL_SIZES_MM.into_iter().rev().find(|h| 4.4 * h <= room.x && 2.1 * h <= room.y)
+    SYMBOL_SIZES_MM.into_iter().rev().find(|h| 5.5 * h <= room.x && 2.5 * h <= room.y)
 }
 
-/// The projection symbol in `projection`, `h` across the cone's smaller end and centred on `centre`
-/// (ISO 5456-2, figures A.1 and A.2): a truncated cone `2 h` long, from its `h` end on the left to its
-/// `2 h` end, and the cone seen end on, circles `2 h` and `h` across, `3 h / 10` from it: on the right
-/// in first angle, on the left in third. Its lines are `h / 10` wide. The centrelines, which the
-/// standard lets go, are left out.
-pub fn projection_symbol(projection: Projection, h: f64, centre: Vec2) -> [Item; 3] {
-    let gap = 0.3 * h;
-    let left = centre.x - (4.0 * h + gap) / 2.0;
-    let (cone_at, circles_at) = match projection {
-        Projection::First => (left, left + 3.0 * h + gap),
-        Projection::Third => (left + 2.0 * h + gap, left + h),
-    };
-    let y = centre.y;
-    let cone = [(cone_at, y - h / 2.0), (cone_at + 2.0 * h, y - h), (cone_at + 2.0 * h, y + h), (cone_at, y + h / 2.0)];
-    let cone = Loop2::polygon(&cone.map(|(x, y)| Vec2::new(x, y)));
-    let circles = Vec2::new(circles_at, y);
-    let stroke = |path: Loop2| Item::Stroke { path: path.segs, closed: true, width_mm: h / 10.0, pattern: None };
-    // Two half circles, as the symbol has always been drawn: `Loop2::circle` is one whole arc now.
-    let circle = |radius: f64| {
-        let half = |start: f64| Seg2::Arc { center: circles, radius, start, sweep: std::f64::consts::PI };
-        Loop2 { segs: vec![half(0.0), half(std::f64::consts::PI)] }
-    };
-    [stroke(cone), stroke(circle(h)), stroke(circle(h / 2.0))]
-}
-
-/// The built-in block, 180 x 49 mm: the twelve cells of the layout approved on #3875, each under a
-/// 2.5 mm label, and no type, status or scale cell. Values come from the component the sheet
-/// documents, the drawing, its newest revision and the sheet; the legal owner is the drawing's
-/// `organization`, and the general tolerances start empty, for a shop's own.
+/// The built-in block, 170 x 45 mm (#22084): sixteen cells in four rows, narrow enough for an A4 sheet
+/// with room beside it. Labels are 1.8 mm high (ISO 3098-0's smallest lettering), values 2.5 mm, and the
+/// title and the reference, which share the bottom row, 3.5 mm. Values come from the component the sheet
+/// documents, the drawing, its newest revision and the sheet, as in [`iso_7200_block`]; the title is the
+/// documented component's description, or its name while it has none (`component.title`), and the
+/// reference is the name of the file the drawing is in (`drawing.file_name`). The document type and the
+/// general tolerances start empty: a template writes its own there.
+///
+/// It is narrower than ISO 7200's 180 mm and has a reference for its identification number. It leaves
+/// out the revision, the status and the department: [`iso_7200_block`] has them.
 pub fn default_block() -> TitleBlock {
-    use HAlign::{Centre, Left};
-    use Source::{Component, Drawing, Revision};
-    let field = |source, key: &str| Part::Field { source, key: key.into(), format: Format::default() };
-    let text = |cap_mm, align, fit, parts| CellKind::Text(TextCell { content: Content(parts), cap_mm, align, fit, image: None });
-    let most = |n| Fit { max_chars: Some(n), ..Fit::default() };
+    use CellAlign::{Centre, Left, Start};
+    use Source::{Component, Drawing, Revision, Sheet};
     let (whole, wrap) = (Fit::default(), Fit { wrap: true, ..Fit::default() });
-    let title = Fit { max_chars: Some(25), wide_max_chars: Some(30), wrap: false };
-    let sheet = vec![field(Source::Sheet, "number"), Part::Text("/".into()), field(Source::Sheet, "count")];
+    let mut date = text_value(2.5, Left, most(10), vec![field(Revision, "date")]);
+    if let CellKind::Text(cell) = &mut date {
+        cell.date_format = true;
+    }
     let cells = [
-        ("title", [-180.0, 0.0, -68.0, 14.0], "Title", text(5.0, Left, title, vec![field(Component, "name")])),
-        ("identification_number", [-68.0, 0.0, 0.0, 14.0], "Identification number", text(5.0, Left, most(16), vec![field(Drawing, "number")])),
-        ("created_by", [-180.0, 14.0, -121.0, 24.0], "Created by", text(3.5, Left, most(20), vec![field(Revision, "designer")])),
-        ("approved_by", [-121.0, 14.0, -62.0, 24.0], "Approved by", text(3.5, Left, most(20), vec![field(Revision, "checker")])),
-        ("date_of_issue", [-62.0, 14.0, -30.0, 24.0], "Date of issue", text(3.5, Left, most(10), vec![field(Revision, "date")])),
-        ("sheet", [-30.0, 14.0, 0.0, 24.0], "Sheet", text(3.5, Centre, most(9), sheet)),
-        ("material", [-180.0, 24.0, -100.0, 34.0], "Material", text(3.5, Left, whole, vec![field(Component, "material")])),
-        ("finish", [-100.0, 24.0, -30.0, 34.0], "Finish", text(3.5, Left, whole, vec![field(Component, "properties.finish")])),
-        ("mass", [-30.0, 24.0, 0.0, 34.0], "Mass", text(3.5, Centre, whole, vec![field(Component, "mass")])),
-        ("legal_owner", [-180.0, 34.0, -100.0, 49.0], "Legal owner", text(3.5, Left, wrap, vec![field(Drawing, "organization")])),
-        ("general_tolerances", [-100.0, 34.0, -30.0, 49.0], "General tolerances", text(2.5, Left, wrap, Vec::new())),
-        ("projection", [-30.0, 34.0, 0.0, 49.0], "Projection", CellKind::ProjectionSymbol),
+        // A description, often longer than a name: it takes two rows, and says itself when it is too long.
+        ("title", [-170.0, 0.0, -100.0, 10.0], text_value(3.5, Start, whole, vec![field(Component, "title")])),
+        ("reference", [-100.0, 0.0, -30.0, 10.0], text_value(3.5, Start, whole, vec![field(Drawing, "file_name")])),
+        ("document_type", [-30.0, 0.0, 0.0, 10.0], text_value(2.5, Start, most(24), Vec::new())),
+        ("created_by", [-170.0, 10.0, -120.0, 20.0], text_value(2.5, Start, most(20), vec![field(Revision, "designer")])),
+        ("approved_by", [-120.0, 10.0, -70.0, 20.0], text_value(2.5, Start, most(20), vec![field(Revision, "checker")])),
+        // Tall enough for the date with its format under it.
+        ("date_of_issue", [-70.0, 10.0, -40.0, 20.0], date),
+        ("language", [-40.0, 10.0, -20.0, 20.0], text_value(2.5, Centre, most(5), vec![field(Drawing, "language")])),
+        ("sheet", [-20.0, 10.0, 0.0, 20.0], text_value(2.5, Centre, most(9), sheet_of_count())),
+        ("material", [-170.0, 20.0, -120.0, 30.0], text_value(2.5, Start, whole, vec![field(Component, "material")])),
+        ("finish", [-120.0, 20.0, -70.0, 30.0], text_value(2.5, Start, whole, vec![field(Component, "finish")])),
+        ("mass", [-70.0, 20.0, -40.0, 30.0], text_value(2.5, Centre, whole, vec![field(Component, "mass")])),
+        ("scale", [-40.0, 20.0, -20.0, 30.0], text_value(2.5, Centre, most(9), vec![field(Sheet, "scale")])),
+        ("units", [-20.0, 20.0, 0.0, 30.0], text_value(2.5, Centre, most(8), vec![field(Drawing, "units")])),
+        ("legal_owner", [-170.0, 30.0, -107.5, 45.0], text_value(2.5, Start, wrap, vec![field(Drawing, "organization")])),
+        ("general_tolerances", [-107.5, 30.0, -40.0, 45.0], text_value(2.5, Start, wrap, Vec::new())),
+        ("projection", [-40.0, 30.0, 0.0, 45.0], CellKind::ProjectionSymbol),
     ];
-    let label = |text: &str| Some(Label { text: text.into(), cap_mm: 2.5 });
-    let cells = cells.into_iter().map(|(name, rect_mm, text, kind)| Cell { name: name.into(), rect_mm, label: label(text), kind }).collect();
-    TitleBlock { size_mm: Vec2::new(180.0, 49.0), outline_line_mm: 0.7, cell_line_mm: 0.35, cells }
+    built_in(Vec2::new(170.0, 45.0), 1.8, cells)
+}
+
+/// The ISO 7200 block, 180 x 61 mm, the built-in one until #22084: the twelve cells of the layout
+/// approved on #3875 and, above them in a 12 mm row (a 10 mm one, on the block's top edge, would leave
+/// no room under a thick line), the six ISO 7200 fields a drawing sent to a shop carries (#20121) plus
+/// the primary linear units declaration (ASME Y14.5-2018 §1.6; ISO 129-1): scale, document type,
+/// status, language, revision, units and department, each under a 2.5 mm label. Values come from the
+/// component the sheet documents, the drawing, its newest revision and the sheet; the legal owner is
+/// the drawing's `organization`, the scale is the sheet's, the language and units are the drawing's
+/// and the revision is the newest revision row's. The general tolerances, the document type, the
+/// status and the department start empty, for a shop's own.
+pub fn iso_7200_block() -> TitleBlock {
+    // Words start at the drawing's start side (#22084); the numbers and the codes keep a side of the
+    // paper: the drawing's number, the date, the sheet, the mass, the scale, the language, the
+    // revision and the units.
+    use CellAlign::{Centre, Left, Start};
+    use Source::{Component, Drawing, Revision, Sheet};
+    let (whole, wrap) = (Fit::default(), Fit { wrap: true, ..Fit::default() });
+    let cells = [
+        ("title", [-180.0, 0.0, -68.0, 14.0], text_value(5.0, Start, title_fit(), vec![field(Component, "name")])),
+        ("identification_number", [-68.0, 0.0, 0.0, 14.0], text_value(5.0, Left, most(16), vec![field(Drawing, "number")])),
+        ("created_by", [-180.0, 14.0, -121.0, 24.0], text_value(3.5, Start, most(20), vec![field(Revision, "designer")])),
+        ("approved_by", [-121.0, 14.0, -62.0, 24.0], text_value(3.5, Start, most(20), vec![field(Revision, "checker")])),
+        ("date_of_issue", [-62.0, 14.0, -30.0, 24.0], text_value(3.5, Left, most(10), vec![field(Revision, "date")])),
+        ("sheet", [-30.0, 14.0, 0.0, 24.0], text_value(3.5, Centre, most(9), sheet_of_count())),
+        ("material", [-180.0, 24.0, -100.0, 34.0], text_value(3.5, Start, whole, vec![field(Component, "material")])),
+        ("finish", [-100.0, 24.0, -30.0, 34.0], text_value(3.5, Start, whole, vec![field(Component, "finish")])),
+        ("mass", [-30.0, 24.0, 0.0, 34.0], text_value(3.5, Centre, whole, vec![field(Component, "mass")])),
+        ("legal_owner", [-180.0, 34.0, -100.0, 49.0], text_value(3.5, Start, wrap, vec![field(Drawing, "organization")])),
+        ("general_tolerances", [-100.0, 34.0, -30.0, 49.0], text_value(2.5, Start, wrap, Vec::new())),
+        ("projection", [-30.0, 34.0, 0.0, 49.0], CellKind::ProjectionSymbol),
+        ("scale", [-180.0, 49.0, -158.0, 61.0], text_value(3.5, Centre, most(9), vec![field(Sheet, "scale")])),
+        ("document_type", [-158.0, 49.0, -116.0, 61.0], text_value(3.5, Start, most(24), Vec::new())),
+        ("document_status", [-116.0, 49.0, -86.0, 61.0], text_value(3.5, Start, most(16), Vec::new())),
+        ("language", [-86.0, 49.0, -68.0, 61.0], text_value(3.5, Centre, most(5), vec![field(Drawing, "language")])),
+        ("revision", [-68.0, 49.0, -48.0, 61.0], text_value(3.5, Centre, most(6), vec![field(Revision, "revision")])),
+        ("units", [-48.0, 49.0, -22.0, 61.0], text_value(3.5, Centre, most(8), vec![field(Drawing, "units")])),
+        ("department", [-22.0, 49.0, 0.0, 61.0], text_value(3.5, Start, most(11), Vec::new())),
+    ];
+    built_in(Vec2::new(180.0, 61.0), 2.5, cells)
+}
+
+/// The twelve-cell block, 180 x 49 mm: the built-in block as it was before ISO 7200's six cells came in
+/// (#20121), kept for the sheets and the scripts that ask for it by its name, `compact`.
+pub fn compact_block() -> TitleBlock {
+    let mut block = iso_7200_block();
+    block.cells.retain(|cell| cell.rect_mm[1] < COMPACT_HEIGHT_MM);
+    block.size_mm = Vec2::new(block.size_mm.x, COMPACT_HEIGHT_MM);
+    block
+}
+
+/// The compact block's height: the top of its twelve cells.
+const COMPACT_HEIGHT_MM: f64 = 49.0;
+
+/// A built-in block's field `key` of `source`, as its source gives it.
+fn field(source: Source, key: &str) -> Part {
+    Part::Field { source, key: key.into(), format: Format::default() }
+}
+
+/// A built-in block's text value.
+fn text_value(cap_mm: f64, align: CellAlign, fit: Fit, parts: Vec<Part>) -> CellKind {
+    CellKind::Text(TextCell { content: Content(parts), cap_mm, align, fit, image: None, mass_unit: None, date_format: false })
+}
+
+/// At most `n` characters.
+fn most(n: u32) -> Fit {
+    Fit { max_chars: Some(n), ..Fit::default() }
+}
+
+/// A title's fit: ISO 7200's 25 characters, or 30 wide ones.
+fn title_fit() -> Fit {
+    Fit { max_chars: Some(25), wide_max_chars: Some(30), wrap: false }
+}
+
+/// The sheet's number of how many: `1/3`.
+fn sheet_of_count() -> Vec<Part> {
+    vec![field(Source::Sheet, "number"), Part::Text("/".into()), field(Source::Sheet, "count")]
+}
+
+/// A built-in block of `cells`, each under a label `label_mm` high at its start side: the built-in
+/// message named after its cell (`drawing.paper.cell.legal_owner`, "Legal owner" in English), so it
+/// prints in the drawing's language.
+fn built_in<const N: usize>(size_mm: Vec2, label_mm: f64, cells: [(&str, [f64; 4], CellKind); N]) -> TitleBlock {
+    let label =
+        |name: &str| Some(Label { text: PaperText::built_in(&format!("drawing.paper.cell.{name}")), cap_mm: label_mm, align: CellAlign::Start });
+    let cells = cells.into_iter().map(|(name, rect_mm, kind)| Cell { name: name.into(), rect_mm, label: label(name), kind }).collect();
+    TitleBlock { size_mm, outline_line_mm: 0.7, cell_line_mm: 0.35, cells }
 }
 
 impl TitleBlock {
@@ -236,13 +343,14 @@ impl TitleBlock {
             require(room.x > 0.0 && room.y > 0.0, "a cell has room for its value below its label")?;
             let symbol_mm = match &cell.kind {
                 CellKind::Text(text) => {
-                    let one_line = cell::place_lines(value_box, 1, text.cap_mm, text.cap_mm, text.align, false);
+                    // Whether a line fits doesn't hang on the side it sits on, so either direction checks it.
+                    let one_line = cell::place_lines(value_box, 1, text.cap_mm, text.cap_mm, text.align.on_paper(false), false);
                     require(matches!(one_line, Ok((_, None))), "a value's cap height is above 0 and one line of it fits its value box")?;
                     None
                 }
                 CellKind::ProjectionSymbol => {
                     let size = symbol_size(room);
-                    require(size.is_some(), "a projection symbol's cell has room for its smallest size, 15.4 x 7.35 mm")?;
+                    require(size.is_some(), "a projection symbol's cell has room for its smallest size, 13.75 x 6.25 mm")?;
                     size
                 }
             };
@@ -272,7 +380,7 @@ impl TitleBlock {
             require(earlier().all(|other| !other.rect(Vec2::ZERO).overlaps(&rect)), "no two cells overlap")?;
             if let Some(label) = &cell.label {
                 require(label.cap_mm.is_finite() && label.cap_mm > 0.0, "a label's cap height is finite and above 0")?;
-                cell::check_label(&label.text).map_err(|cell::Invalid(message)| Invalid(message))?;
+                label.text.check().map_err(|cell::Invalid(message)| Invalid(message))?;
             }
             if let CellKind::Text(text) = &cell.kind {
                 text.content.validate().map_err(|cell::Invalid(message)| Invalid(message))?;
@@ -316,11 +424,10 @@ impl TitleBlock {
 impl TitleBlockLayout {
     /// The block as one paper group of `object` (its sheet): the outline as a closed stroke
     /// `outline_line_mm` wide, then every cell edge inside it `cell_line_mm` wide, across from the top
-    /// down and then up and down from the left, then the projection symbol in `projection` centred
-    /// in each cell that holds it. Each line is drawn once, centred on its edge: neighbours' shared
-    /// edges, and edges that meet end to end along one line, are one stroke. The cells' text isn't
-    /// here yet.
-    pub fn paper(&self, object: u64, projection: Projection) -> Group {
+    /// down and then up and down from the left. Each line is drawn once, centred on its edge:
+    /// neighbours' shared edges, and edges that meet end to end along one line, are one stroke. The
+    /// cells' text and the projection symbol aren't here.
+    pub fn paper(&self, object: u64) -> Group {
         let Aabb2 { min, max } = self.outline;
         let corners = [min, Vec2::new(max.x, min.y), max, Vec2::new(min.x, max.y)];
         let mut items = vec![Item::Stroke { path: Loop2::polygon(&corners).segs, closed: true, width_mm: self.outline_line_mm, pattern: None }];
@@ -335,11 +442,6 @@ impl TitleBlockLayout {
         let line = |a, b| Item::Stroke { path: vec![Seg2::Line { a, b }], closed: false, width_mm: self.cell_line_mm, pattern: None };
         items.extend(joined(&across).into_iter().map(|(y, x0, x1)| line(Vec2::new(x0, y), Vec2::new(x1, y))));
         items.extend(joined(&down).into_iter().map(|(x, y0, y1)| line(Vec2::new(x, y0), Vec2::new(x, y1))));
-        for cell in &self.cells {
-            if let Some(h) = cell.symbol_mm {
-                items.extend(projection_symbol(projection, h, cell.value_box.center()));
-            }
-        }
         Group { object, kind: ObjectKind::TitleBlock, items }
     }
 }

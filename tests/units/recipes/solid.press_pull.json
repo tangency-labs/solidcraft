@@ -1,0 +1,193 @@
+[
+  {
+    "call": {
+      "command": "solid.press_pull",
+      "params": {
+        "distance": "$V",
+        "face": [
+          25.4,
+          25.4,
+          25.4
+        ]
+      }
+    },
+    "field": ".distance",
+    "read": {
+      "bbox": "z",
+      "stat": "max"
+    },
+    "recorded": {
+      "number": "design",
+      "reads": {
+        "number": 31.75,
+        "text": 31.75,
+        "unit": 31.75
+      },
+      "text": "design"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "A",
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "1 in",
+          "length": "2 in",
+          "width": "2 in"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.press_pull",
+      "params": {
+        "distance": "0.25 in",
+        "edges": [
+          [
+            "$V",
+            0,
+            25.4
+          ]
+        ]
+      }
+    },
+    "field": ".edges<EdgeRefs>[]<EdgeRef>",
+    "note": "a pick on an edge; the reading doesn't scale with it",
+    "read": {
+      "bbox": "z",
+      "stat": "max"
+    },
+    "recorded": {
+      "number": "taken",
+      "reads": {
+        "number": 25.4,
+        "text": "refused",
+        "unit": "refused"
+      },
+      "text": "refused",
+      "units": "takes no units",
+      "why": "call step 1 (solid.press_pull): invalid parameters for `solid.fillet`: an edge is a point [x,y,z], {point} or {body, index}"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "A",
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "1 in",
+          "length": "2 in",
+          "width": "2 in"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.press_pull",
+      "params": {
+        "distance": "0.25 in",
+        "edges": [
+          {
+            "point": [
+              "$V",
+              0,
+              25.4
+            ]
+          }
+        ]
+      }
+    },
+    "field": ".edges<EdgeRefs>[]<EdgeRef>.point",
+    "note": "a pick on an edge; the reading doesn't scale with it",
+    "read": {
+      "bbox": "z",
+      "stat": "max"
+    },
+    "recorded": {
+      "number": "taken",
+      "reads": {
+        "number": 25.4,
+        "text": "refused",
+        "unit": "refused"
+      },
+      "text": "refused",
+      "units": "takes no units",
+      "why": "call step 1 (solid.press_pull): invalid parameters for `solid.fillet`: an edge is a point [x,y,z], {point} or {body, index}"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "A",
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "1 in",
+          "length": "2 in",
+          "width": "2 in"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.press_pull",
+      "params": {
+        "distance": "0.25 in",
+        "face": [
+          "$V",
+          12,
+          25.4
+        ]
+      }
+    },
+    "field": ".face",
+    "note": "a pick on the top face; the reading doesn't scale with it",
+    "read": {
+      "bbox": "z",
+      "stat": "max"
+    },
+    "recorded": {
+      "number": "taken",
+      "reads": {
+        "number": 31.75,
+        "text": "refused",
+        "unit": "refused"
+      },
+      "text": "refused",
+      "units": "takes no units",
+      "why": "call step 1 (solid.press_pull): invalid parameters for `solid.press_pull`: `face` must be a point [x, y, z]"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "A",
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "1 in",
+          "length": "2 in",
+          "width": "2 in"
+        }
+      }
+    ],
+    "value": 0.25
+  }
+]

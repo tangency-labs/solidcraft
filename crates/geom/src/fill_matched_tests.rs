@@ -1,5 +1,6 @@
 use super::*;
 use crate::fill_general::Across;
+use cad_geom::det::DetMath;
 use std::f64::consts::FRAC_PI_2;
 
 /// The face tolerance of the 60 x 40 x 20 box the corner is cut from (10⁻⁶ of its size).
@@ -25,7 +26,7 @@ fn setback_hole(r: f64, s: f64, g2: bool) -> impl FnMut(usize, &[f64]) -> Result
         ts.iter()
             .map(|t| {
                 let a = t * FRAC_PI_2;
-                let (sin, cos) = a.sin_cos();
+                let (sin, cos) = a.det_sin_cos();
                 let (p, normal, leave) = match k {
                     0 => (Vec3::new(-s, -r + r * sin, -r + r * cos), Vec3::new(0.0, sin, cos), Vec3::X),
                     1 => (Vec3::new(-s + rho * sin, 0.0, -s + rho * cos), Vec3::Y, Vec3::new(sin, 0.0, cos)),
@@ -104,11 +105,11 @@ fn a_hole_in_a_cylinder_is_filled_with_the_cylinder_to_the_second_order() {
         ts.iter()
             .map(|t| {
                 let a = t * std::f64::consts::TAU;
-                let (x, y) = (2.0 * a.cos(), 2.0 * a.sin());
+                let (x, y) = (2.0 * a.det_cos(), 2.0 * a.det_sin());
                 let z = (r * r - y * y).sqrt() - r;
                 let p = Vec3::new(x, y, z);
                 let normal = Vec3::new(0.0, y, z + r).normalized().ok_or("normal")?;
-                let tangent = Vec3::new(-a.sin(), a.cos(), -a.cos() * y / (z + r)).normalized().ok_or("tangent")?;
+                let tangent = Vec3::new(-a.det_sin(), a.det_cos(), -a.det_cos() * y / (z + r)).normalized().ok_or("tangent")?;
                 // Into the hole, square to the rim in the cylinder.
                 let leave = tangent.cross(normal).normalized().ok_or("leave")?;
                 let leave = if leave.dot(Vec3::new(-x, -y, 0.0)) > 0.0 { leave } else { leave * -1.0 };
@@ -136,7 +137,7 @@ fn hostile_matched_fills_are_refused() {
             .iter()
             .map(|t| {
                 let a = t * std::f64::consts::TAU / 3.0;
-                let p = Vec3::new(a.cos(), a.sin(), 0.0);
+                let p = Vec3::new(a.det_cos(), a.det_sin(), 0.0);
                 Station { p, up: Vec3::Z, across: Some(Across { leave: Vec3::Z, normal: p, bend: None, jet: None }), corner: false, clash: false }
             })
             .collect())

@@ -28,8 +28,7 @@ mod offset_fixture;
 use offset_fixture::Notifications;
 use solidcore::error::offset::OffsetFailure;
 use solidcore::error::{ErrorKind, Reason};
-use solidcore::geom::attribute::{AttributeStore, ObjectKey};
-use solidcore::geom::object::ObjectRef;
+use solidcore::geom::attribute::AttributeStore;
 use solidcore::offset::offset_executive::p1::{OffsetExecutive, OffsetOperation};
 use solidcore::offset::offset_executive::p2::SolidOffsetOptions;
 use solidcore::topology::brep::p10::TopologyEnv;
@@ -37,7 +36,7 @@ use solidcore::topology::brep::p7::read_from_file;
 use solidcore::topology::database_io::FileType;
 use solidcore::topology::topology::NotifyRecords;
 use solidcore::topology::FaceId;
-use solidcore::{Brep, EntityRef, Kernel, SolidError};
+use solidcore::{Brep, Kernel, SolidError};
 
 fn fillet2(k: &mut Kernel) -> Option<Brep> {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -54,10 +53,7 @@ fn fillet2(k: &mut Kernel) -> Option<Brep> {
     let mut b = Brep::new_with_infinite_region().unwrap();
     let mut records = NotifyRecords::new();
     let mut attributes = AttributeStore::default();
-    let key = |_: EntityRef| ObjectRef {
-        key: ObjectKey(0),
-        type_code: 0,
-    };
+    let key = solidcore::topology::loopuse::notify_ref;
     let mut env = TopologyEnv {
         all_attributes: &[],
         attributes: &mut attributes,
@@ -71,12 +67,12 @@ fn fillet2(k: &mut Kernel) -> Option<Brep> {
 }
 
 /// `DoSolidOffset` of the part at `distance`, face 0 the shell face, and the part's
-/// face 2; `None` (the test is skipped) without the pinned upstream checkout.
+/// face 6; `None` (the test is skipped) without the pinned upstream checkout.
 fn offset(distance: f64, skip_stitch_merge: bool) -> Option<(Result<Brep, SolidError>, FaceId)> {
     let mut k = Kernel::default();
     let mut part = fillet2(&mut k)?;
     let faces = part.face_list();
-    let (face, face2) = (faces[0], faces[2]);
+    let (face, face6) = (faces[0], faces[6]);
     let mut exec = OffsetExecutive::new(OffsetOperation::SolidOffset, distance, 1e-5);
     exec.set_inset(false);
     exec.set_extend_convex_edges(false);
@@ -89,13 +85,13 @@ fn offset(distance: f64, skip_stitch_merge: bool) -> Option<(Result<Brep, SolidE
         SolidOffsetOptions { skip_stitch_merge },
         &mut notifications.context(),
     );
-    Some((result, face2))
+    Some((result, face6))
 }
 
 #[test]
-fn rounded_outsets_past_face_2s_radius_are_refused_naming_it() {
+fn rounded_outsets_past_face_6s_radius_are_refused_naming_it() {
     for (distance, skip_stitch_merge) in [(5.6, true), (11.2, true), (11.2, false)] {
-        let Some((result, face2)) = offset(distance, skip_stitch_merge) else {
+        let Some((result, face6)) = offset(distance, skip_stitch_merge) else {
             return;
         };
         let e = result.unwrap_err();
@@ -104,15 +100,19 @@ fn rounded_outsets_past_face_2s_radius_are_refused_naming_it() {
             face,
             distance: d,
             largest,
+            ..
         })) = e.failure().map(|f| &f.reason)
         else {
             panic!("{e}");
         };
-        assert_eq!(face, face2);
+        assert_eq!(face, face6);
         assert_eq!(d, distance);
-        // face 2's least radius of curvature on the outset side, measured: 3.9579840524301826
+        // face 2, the first face found folding, has its least radius of curvature on the outset
+        // side at 3.9579840524301826 (measured); face 6 curves tighter on that side, at
+        // 1.796519181984652 (measured, the same search), so the outset folds there first as it
+        // grows and the refusal names face 6 with that radius: the least over every face (T-5017)
         assert!(
-            (largest - 3.957_984_052_430_182_6).abs() < 1e-9,
+            (largest - 1.796_519_181_984_652).abs() < 1e-9,
             "largest {largest}"
         );
     }

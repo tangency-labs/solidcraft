@@ -1,9 +1,10 @@
-//! A knife edge chamfered by its sizes (`FilletSession::prepare_chamfers`) at equal distances
-//! `d`: the kernel rig's `fillets/851-chamfer-knife-edge-tip-*` (#2793). The faces fold back
-//! on each other along the edge, so there is no wedge for a chamfer's definition. The chamfer
-//! is the chord between the contacts of the ball of radius `d` that fits there, as
-//! `tests/wr_611_steep_fillet_trims_its_face.rs` makes it through the linear section. Other
-//! sizes have no such chord and stay refused.
+//! A knife edge chamfered by its sizes (`FilletSession::prepare_chamfers`): the kernel rig's
+//! `fillets/851-chamfer-knife-edge-tip-*` (#2793). The faces fold back on each other along the
+//! edge, so there is no wedge for a chamfer's definition. Each distance is the straight line
+//! from the edge to its foot on its face, in the plane square to the edge, as on any other
+//! edge: the chamfer is the line between the feet, built as the linear section on the offsets
+//! that stand off both faces there. An angle or a chord has no wedge to be read at and stays
+//! refused, and a distance with no foot on its face is refused as a chamfer that runs off it.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -14,9 +15,13 @@
 use std::f64::consts::PI;
 
 use solidcore::blend::fillet_executive::session::FilletSession;
+use solidcore::blend::fillet_executive::session::{FilletBody, FilletObject};
+use solidcore::blend::fillet_executive::NoRoomReason;
 use solidcore::curve::curve::Curve;
+use solidcore::error::blend::BlendFailure;
 use solidcore::geom::attribute::{AttributeStore, ObjectKey};
 use solidcore::mass::integrator::properties::{brep_volume, PropertyAttributes};
+use solidcore::math::det;
 use solidcore::math::{Point3, Vec3};
 use solidcore::primitive::api_curves::{create_arc, create_line_segment};
 use solidcore::surface::procedural_blend::chamfer::ChamferSize;
@@ -25,7 +30,7 @@ use solidcore::topology::brep::p2::is_manifold_solid;
 use solidcore::topology::brep::p5::{stitch_and_orient, StitchAndOrientOptions};
 use solidcore::topology::edge;
 use solidcore::topology::EdgeId;
-use solidcore::{Brep, Kernel};
+use solidcore::{Brep, EntityRef, Kernel};
 
 const R: f64 = 21.0;
 const TIP: f64 = 62.0 + 1.0 / 6.0;
@@ -34,7 +39,6 @@ const H: f64 = 10.0;
 fn kernel() -> Kernel {
     let mut k = Kernel::default();
     k.fixes.fillet_knife_edge_rounds = true;
-    k.fixes.fillet_trim_inside_by_best_dot = true;
     k
 }
 
@@ -79,36 +83,50 @@ fn volume(k: &Kernel, b: &mut Brep) -> f64 {
     brep_volume(k, b, 1e-11, &attrs).unwrap()
 }
 
-/// What the chord takes off: the triangle back contact, tip, wall contact, less the wall's
-/// circular segment, over the height.
-fn removed(d: f64) -> f64 {
-    let flat = TIP - (4.0 * R * d).sqrt();
-    let wy = -R + (R - d) * R / (R + d);
-    let triangle = 0.5 * ((TIP - flat) * wy).abs();
-    let b = ((R - d) / (R + d)).acos();
-    (triangle - 0.5 * R * R * (b - b.sin())) * H
+/// What the chamfer of `on_back` along the back face and `on_wall` round the wall takes off,
+/// each the straight line from the tip to its foot on its face in the plane square to the
+/// edge, as on any other edge: the back face's foot is `on_back` from the tip; the wall's is the
+/// chord `on_wall` of its circle, `phi = 2 asin(on_wall / 2R)` round from the tip, so
+/// `on_wall^2 / 2R` below the back face. The chamfer takes the triangle tip, back foot, wall
+/// foot (`on_back on_wall^2 / 4R`) less the wall's circular segment `R^2 (phi - sin phi) / 2`
+/// between the tip and its foot, over the height.
+fn removed(on_back: f64, on_wall: f64) -> f64 {
+    let phi = 2.0 * det::asin(on_wall / (2.0 * R));
+    let triangle = on_back * on_wall * on_wall / (4.0 * R);
+    (triangle - 0.5 * R * R * (phi - det::sin(phi))) * H
 }
 
+fn before() -> f64 {
+    (TIP - R) * R * H + R * R * (1.0 - PI / 4.0) * H
+}
+
+/// The knife edge chamfered by `size` with the kernel the rig runs: the part's volume.
+fn chamfered(size: ChamferSize) -> f64 {
+    let mut k = kernel();
+    let mut b = part(&mut k);
+    let e = knife_edge(&k, &b);
+    {
+        let mut s = FilletSession::new(&mut k, &mut b).unwrap();
+        s.prepare_chamfers(&k, &[e], &[size])
+            .unwrap_or_else(|err| panic!("{size:?}: {err:?}"));
+        s.do_fillet(&mut k)
+            .unwrap_or_else(|err| panic!("{size:?}: {err:?}"));
+    }
+    stitch_and_orient(&mut k, &mut b, &StitchAndOrientOptions::default()).unwrap();
+    assert!(is_manifold_solid(&b).unwrap(), "{size:?}: not a solid");
+    volume(&k, &mut b)
+}
+
+/// Equal distances `d` are `d` along each face from the tip, not the contacts of the ball of
+/// radius `d` (which put the back face's foot `sqrt(84 d)` from the tip: 13 for 2): at 2 the
+/// chamfer takes 0.6347 (the rig's `fillets/851-chamfer-knife-edge-tip-2-*`), at 5 9.8994.
 #[test]
-fn equal_distances_are_the_chord_between_the_balls_contacts() {
-    let before = (TIP - R) * R * H + R * R * (1.0 - PI / 4.0) * H;
-    // the rig's values: 9432.157649 at d 2, 9027.684392 at d 5
-    assert!((before - removed(2.0) - 9_432.157_648_674_35).abs() < 1e-6);
-    assert!((before - removed(5.0) - 9_027.684_392_451_565).abs() < 1e-6);
-    for d in [0.5, 2.0, 5.0] {
-        let mut k = kernel();
-        let mut b = part(&mut k);
-        let e = knife_edge(&k, &b);
-        {
-            let mut s = FilletSession::new(&mut k, &mut b).unwrap();
-            s.prepare_chamfers(&k, &[e], &[ChamferSize::Distances([d, d])])
-                .unwrap();
-            s.do_fillet(&mut k).unwrap();
-        }
-        stitch_and_orient(&mut k, &mut b, &StitchAndOrientOptions::default()).unwrap();
-        assert!(is_manifold_solid(&b).unwrap(), "d {d}: not a solid");
-        let v = volume(&k, &mut b);
-        let want = before - removed(d);
+fn equal_distances_are_along_each_face_from_the_tip() {
+    assert!((before() - removed(2.0, 2.0) - 9_590.759_395_004_457).abs() < 1e-6);
+    assert!((before() - removed(5.0, 5.0) - 9_581.494_715_888_106).abs() < 1e-6);
+    for d in [0.5, 2.0, 5.0, 20.0] {
+        let v = chamfered(ChamferSize::Distances([d, d]));
+        let want = before() - removed(d, d);
         assert!(
             (v - want).abs() <= 1e-9 * want,
             "d {d}: volume {v}, expected {want}"
@@ -116,10 +134,16 @@ fn equal_distances_are_the_chord_between_the_balls_contacts() {
     }
 }
 
+/// An angle or a chord has no wedge to be read at on a knife edge: refused. So are distances
+/// apart enough that the point standing off both feet lies on the far side of a face (at the
+/// tip the faces' normals are one line, so it runs far off as the feet part: 2 along the back
+/// face and 3 round the wall put it 7.1 off the back face and -7.0 off the wall): the linear
+/// section on positive offsets cannot hold them, and no other size is built in their place.
 #[test]
 fn other_sizes_stay_refused() {
     for size in [
         ChamferSize::Distances([2.0, 3.0]),
+        ChamferSize::Distances([3.0, 2.0]),
         ChamferSize::DistanceAngle {
             distance: 2.0,
             angle: 0.5,
@@ -135,4 +159,91 @@ fn other_sizes_stay_refused() {
             "{size:?} was accepted on a knife edge"
         );
     }
+}
+
+/// Equal distances at or below the body's resolution are refused as too small, naming the
+/// edge, as any other chamfer's setbacks are (#21004).
+#[test]
+fn a_distance_below_resolution_is_refused_on_a_knife_edge() {
+    let mut k = kernel();
+    let mut b = part(&mut k);
+    let e = knife_edge(&k, &b);
+    let tolerance = b.tolerance();
+    let d = tolerance;
+    let mut s = FilletSession::new(&mut k, &mut b).unwrap();
+    let err = s
+        .prepare_chamfers(&k, &[e], &[ChamferSize::Distances([d, d])])
+        .unwrap_err();
+    let Some(&BlendFailure::SizeBelowResolution { size, tolerance: t }) = err.blend_failure()
+    else {
+        panic!("{err:?}");
+    };
+    assert_eq!(size, d);
+    assert_eq!(t, tolerance);
+    assert_eq!(err.entity(), Some(EntityRef::Edge(e)), "{err:?}");
+}
+
+/// The wall is a quarter of the circle, so its far end, `(TIP - R, -R)`, is `R sqrt 2 = 29.70`
+/// from the tip in a straight line: no distance round it reaches farther, and a longer one, or
+/// one past the circle's diameter (42), has no foot on the wall. Refused as a chamfer that
+/// would run off that face (no room), naming the edge and the wall; no other size is built in
+/// its place. One a little shorter builds. (200 is past both faces: refused naming the first.)
+#[test]
+fn a_distance_past_the_walls_end_is_refused_naming_the_wall() {
+    let reach = R * 2f64.sqrt();
+    for d in [reach + 0.01, 42.5] {
+        let mut k = kernel();
+        let mut b = part(&mut k);
+        let e = knife_edge(&k, &b);
+        let wall = edge::faces(&b, e, None)
+            .unwrap()
+            .into_iter()
+            .find(|&f| {
+                !matches!(
+                    solidcore::topology::face::p2::surface(&b, f)
+                        .unwrap()
+                        .unwrap()
+                        .kind(),
+                    solidcore::surface::surface::SurfaceKind::Plane(_)
+                )
+            })
+            .expect("the wall");
+        let mut s = FilletSession::new(&mut k, &mut b).unwrap();
+        let err = s
+            .prepare_chamfers(&k, &[e], &[ChamferSize::Distances([d, d])])
+            .expect_err("refused");
+        assert_eq!(
+            err.blend_failure(),
+            Some(&BlendFailure::NoRoom(NoRoomReason::RailLeavesFace)),
+            "d {d}: {err:?}"
+        );
+        assert_eq!(err.entity(), Some(EntityRef::Edge(e)), "{err:?}");
+        assert!(
+            matches!(
+                s.error_info().side_face,
+                Some(FilletObject::Topology(FilletBody::Target, EntityRef::Face(f))) if f == wall
+            ),
+            "d {d}: {:?}",
+            s.error_info().side_face
+        );
+    }
+    let mut k = kernel();
+    let mut b = part(&mut k);
+    let e = knife_edge(&k, &b);
+    let mut s = FilletSession::new(&mut k, &mut b).unwrap();
+    let err = s
+        .prepare_chamfers(&k, &[e], &[ChamferSize::Distances([200.0, 200.0])])
+        .expect_err("refused");
+    assert_eq!(
+        err.blend_failure(),
+        Some(&BlendFailure::NoRoom(NoRoomReason::RailLeavesFace)),
+        "200: {err:?}"
+    );
+    let d = reach - 0.01;
+    let v = chamfered(ChamferSize::Distances([d, d]));
+    let want = before() - removed(d, d);
+    assert!(
+        (v - want).abs() <= 1e-9 * want,
+        "d {d}: volume {v}, expected {want}"
+    );
 }

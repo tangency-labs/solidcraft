@@ -1,8 +1,11 @@
-"""Fast failure-path checks for the desktop Flatpak and snap process probes."""
+"""Flatpak bundle permissions and failure paths for desktop package probes."""
 import importlib.util
 import itertools
 import json
+import os
 import struct
+import subprocess
+import tempfile
 import zlib
 from pathlib import Path
 import unittest
@@ -71,6 +74,55 @@ class Control:
         if index == 0:
             reply["result"]["viewport"] = next(self.viewports)
         return json.dumps(reply) + "\n"
+
+
+class FlatpakSite(unittest.TestCase):
+    def test_pages_requires_both_summaries_before_advertising_the_feed(self):
+        # Exercise the publication script with no earlier feed and no bundles in this
+        # release. Simulate a successful build-update-repo that left one file empty.
+        driver = r"""
+gh() { if [[ $* == *published_at* ]]; then echo "$RELEASE_TAG"; fi; }
+curl() { return 1; }
+ostree() { [[ $2 == init ]]; }
+flatpak() {
+    [[ $1 == build-update-repo ]] || return 1
+    for name in summary summary.idx; do
+        if [[ $name == "$EMPTY" ]]; then
+            : > "${!#}/$name"
+        else
+            echo data > "${!#}/$name"
+        fi
+    done
+}
+source "$0" "$1"
+"""
+        for empty in ("summary", "summary.idx", ""):
+            with self.subTest(empty=empty), tempfile.TemporaryDirectory() as tmp:
+                site = Path(tmp) / "site"
+                (site / "app").mkdir(parents=True)
+                for page in ("index.html", "app/index.html"):
+                    (site / page).write_text("ok")
+                result = subprocess.run(
+                    ["bash", "-c", driver, ROOT / "packaging/flatpak-site.sh", site],
+                    env=dict(os.environ, TMPDIR=tmp, RELEASE_TAG="v1.0.0", EMPTY=empty,
+                             GITHUB_REPOSITORY="test/repo", PAGES_BASE_URL="https://example.org"),
+                    capture_output=True, text=True,
+                )
+                self.assertEqual(result.returncode == 0, not empty, result.stderr)
+                self.assertEqual((site / "flatpak/solidcraft.flatpakrepo").exists(), not empty)
+                if empty:
+                    self.assertIn(empty, result.stderr)
+
+
+class BundlePermissions(unittest.TestCase):
+    def test_hosted_ai_can_connect_and_store_api_keys(self):
+        manifest = ROOT / "packaging/linux/flatpak/io.tangencylabs.solidcraft.bundle.yml"
+        finish_args = manifest.read_text().split("finish-args:\n", 1)[1].split("\nmodules:", 1)[0]
+        permissions = {line.strip()[2:] for line in finish_args.splitlines()
+                       if line.strip().startswith("- ")}
+        for permission in ("--share=network", "--talk-name=org.freedesktop.secrets"):
+            with self.subTest(permission=permission):
+                self.assertIn(permission, permissions)
 
 
 class SnapStartup(unittest.TestCase):
