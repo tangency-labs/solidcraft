@@ -91,9 +91,9 @@ fn rolled_past(r: f64, [w, h]: [f64; 2], [outer, inner]: [f64; 2]) -> f64 {
 /// edges in any Fillet, so the feet start on the lower edges they leave. A bar meant for a straight rib
 /// once refused this part.
 ///
-/// It builds for exactly these numbers and this order of the picks. Moved by 0.01 mm it is refused, in
-/// 0.76.0 too. So if this test fails with a refusal, the kernel hasn't built a wrong part: check
-/// whether the change behind it was meant to touch such ribs at all.
+/// The test holds for exactly these numbers. Whether the kernel builds such a rib changes when it is
+/// moved, by 0.01 mm too, and with the order of the picks, and 0.76.0 is the same. So a refusal here is
+/// not a wrong part.
 #[test]
 fn an_l_shaped_rib_is_rounded_past_its_far_edges_in_one_fillet() {
     let ([x, y], [xi, yi]) = ([-2.306421111028907, -0.24283362559302013], [-0.5285236915464218, 1.535063793889465]);
