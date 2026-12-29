@@ -34,7 +34,7 @@ fn pinned(s: &mut Session) {
 
 #[test]
 fn a_sweep_reports_where_a_hole_and_its_joint_are_lost_and_leaves_the_design_alone() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     pinned(&mut s);
     let r = run(&mut s, "inspect.parameter_sweep", json!({"parameter": "hx", "values": [10, "30 mm", 80]}));
     let results = r["results"].as_array().cloned().unwrap_or_default();
@@ -56,7 +56,7 @@ fn a_sweep_reports_where_a_hole_and_its_joint_are_lost_and_leaves_the_design_alo
 
 #[test]
 fn a_sweep_reports_a_sketch_plane_that_turns_over() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "parameters.add", json!({"name": "tilt", "expression": "30 deg"}));
     run(&mut s, "construct.plane.at_angle", json!({"base": "XY", "axis": "X", "angle": "tilt", "name": "Tilted"}));
     run(&mut s, "sketch.create", json!({"plane": "Tilted", "name": "OnTilted"}));
@@ -73,7 +73,7 @@ fn a_sweep_reports_a_sketch_plane_that_turns_over() {
 
 #[test]
 fn a_sweep_refuses_what_it_cannot_sweep() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     pinned(&mut s);
     for bad in [
         json!({"parameter": "nope", "values": [1]}),
@@ -91,7 +91,7 @@ fn a_sweep_refuses_what_it_cannot_sweep() {
 
 #[test]
 fn variants_rebuild_together_start_from_the_original_and_report_regressions() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "parameters.add", json!({"name": "span", "expression": "40 mm"}));
     run(&mut s, "parameters.add", json!({"name": "depth", "expression": "10 mm"}));
     run(&mut s, "solid.box", json!({"length": "span", "width": "depth", "height": 5}));
@@ -137,7 +137,7 @@ fn variants_rebuild_together_start_from_the_original_and_report_regressions() {
 
 #[test]
 fn variants_refuse_unknown_names_and_unbounded_or_ambiguous_input() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "parameters.add", json!({"name": "span", "expression": "40 mm"}));
     let candidate = json!({"name": "Wide", "set": {"span": 60}});
     for p in [

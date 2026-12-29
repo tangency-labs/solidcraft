@@ -6,11 +6,12 @@
 //! about the insertion point. A placement anchored to an edge or a corner is drawn from its view's
 //! centre like a view's, with no leader to what it points at.
 
+use cad_geom::det::DetMath;
 use cad_values::{Loop2, Region2, Vec2};
 use solidcraft_geom::cell::HAlign;
 use solidcraft_sketch::{PaperFonts, TextAlign, TextStyle};
 
-use crate::drawing_dimension_paper::{OnPaper, TEXT_MM, Text, placed as set_runs};
+use crate::drawing_dimension_paper::{Layout, OnPaper, TEXT_MM, Text, placed as set_runs, text_box};
 use solidcraft_doc::drawing::symbol::{Piece, PlacedSymbol, Symbol};
 use solidcraft_geom::Similarity2;
 use solidcraft_geom::paper::line::LineGroup;
@@ -61,8 +62,9 @@ pub fn text_group(placed: &PlacedSymbol, symbol: &Symbol, texts: &[String], lett
     let Some(map) = Similarity2::new(placed.scale, placed.angle, Vec2::new(placed.at[0], placed.at[1])) else {
         return empty(Some("its place, scale or angle isn't a finite number".to_string()));
     };
-    let dir = Vec2::new(placed.angle.cos(), placed.angle.sin());
+    let dir = Vec2::new(placed.angle.det_cos(), placed.angle.det_sin());
     let (mut items, mut fonts, mut why, mut pending) = (Vec::new(), Vec::new(), None, false);
+    let mut layout = Layout::default();
     let mut read = texts.iter();
     for piece in &symbol.pieces {
         let Piece::Text { at, cap_mm, align, .. } = piece else { continue };
@@ -86,6 +88,9 @@ pub fn text_group(placed: &PlacedSymbol, symbol: &Symbol, texts: &[String], lett
         };
         let place = map.apply(Vec2::new(at[0], at[1]));
         let centre = place + dir * reach;
+        if !set.runs.is_empty() {
+            layout.text_boxes.push(text_box(centre, dir, set.half));
+        }
         items.extend(set_runs(set.runs, set.half, cap_mm, centre, dir));
         for font in set.fonts {
             if !fonts.contains(&font) {
@@ -93,5 +98,5 @@ pub fn text_group(placed: &PlacedSymbol, symbol: &Symbol, texts: &[String], lett
             }
         }
     }
-    OnPaper { group: Group { object: placed.id, kind: ObjectKind::PlacedSymbol, items }, fonts, why, pending, layout: Default::default() }
+    OnPaper { group: Group { object: placed.id, kind: ObjectKind::PlacedSymbol, items }, fonts, why, pending, layout }
 }

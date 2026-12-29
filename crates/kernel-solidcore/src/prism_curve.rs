@@ -2,6 +2,7 @@
 //! record edges. A record's lines and circles are read as they are; a spline is read span by
 //! span (its Bézier pieces): samples propose a circle, and only positive rational Bernstein
 //! bounds accept it.
+use cad_geom::det::DetMath;
 use solidcore_ops::eval_curve::ExactCurve;
 use solidcore_record::brep::{Brep, Curve};
 use solidcore_record::{Plane, Seg2, Vec2, Vec3};
@@ -91,9 +92,9 @@ fn ellipse_spans(o: Vec3, x: Vec3, y: Vec3, radii: [f64; 2], t0: f64, t1: f64, w
     }
     let n = (span.abs() / std::f64::consts::FRAC_PI_2).ceil().max(1.0) as usize;
     charge(work, n.checked_mul(3)?)?;
-    let at = |t: f64, scale: f64| o + (x * (radii[0] * t.cos()) + y * (radii[1] * t.sin())) * scale;
+    let at = |t: f64, scale: f64| o + (x * (radii[0] * t.det_cos()) + y * (radii[1] * t.det_sin())) * scale;
     let h = span / n as f64 / 2.0;
-    let w = h.cos();
+    let w = h.det_cos();
     Some(
         (0..n)
             .map(|i| {
@@ -254,7 +255,7 @@ fn circle_span(c: &[H], center: Vec2, radius: f64, tol: f64, source_error: f64, 
     }
     let (xx, yy, ww) = (product(&x, &x, work)?, product(&y, &y, work)?, product(&w, &w, work)?);
     let max = |v: &[f64]| v.iter().map(|x| x.abs()).fold(0., f64::max);
-    let scale = max(&x).powi(2) + max(&y).powi(2) + radius * radius * max(&w).powi(2);
+    let scale = max(&x).det_powi(2) + max(&y).det_powi(2) + radius * radius * max(&w).det_powi(2);
     let coordinate_error = source_error + (center.len() + radius) * f64::EPSILON * (depth + 1) as f64 * 128. * c.len() as f64;
     let roundoff = scale * f64::EPSILON * 256. * (c.len() * c.len()) as f64;
     let residual = xx.iter().zip(&yy).zip(&ww).map(|((a, b), w)| (a + b - radius * radius * w).abs()).fold(0., f64::max);
@@ -274,7 +275,7 @@ fn circle_span(c: &[H], center: Vec2, radius: f64, tol: f64, source_error: f64, 
     let half_plane = mid.len() > radius * 1e-8 && c.iter().all(|p| (point(*p) - center).dot(mid) > coordinate_error * mid.len());
     if (positive || negative) && half_plane {
         let cross = a.x * b.y - a.y * b.x;
-        let sweep = cross.atan2(a.dot(b));
+        let sweep = cross.det_atan2(a.dot(b));
         if (positive && sweep > 0.) || (negative && sweep < 0.) {
             return Some(sweep);
         }
@@ -419,7 +420,7 @@ fn circle(o: Vec3, x: Vec3, y: Vec3, radius: f64, ts: f64, te: f64, a: Vec2, b: 
         return None;
     }
     let start = (a - center).angle();
-    let end = center + Vec2::new((start + sweep).cos(), (start + sweep).sin()) * radius;
+    let end = center + Vec2::new((start + sweep).det_cos(), (start + sweep).det_sin()) * radius;
     if end.dist(b) + error > tol.min(ARC_END_TOL) || (a.dist(center) - radius).abs() > tol {
         return None;
     }
@@ -552,7 +553,7 @@ fn arc(
         sweep += ds;
     }
     let start = (a - center).angle();
-    let end = center + Vec2::new((start + sweep).cos(), (start + sweep).sin()) * radius;
+    let end = center + Vec2::new((start + sweep).det_cos(), (start + sweep).det_sin()) * radius;
     // The arc ends where the curve does, as closely as a profile loop must close: within `tol`
     // only (which grows with the model), a curve that is merely near a circle (a font's) would
     // come back as an arc ending off the next segment's start, and the loop would not close.
@@ -582,6 +583,7 @@ fn arc(
 #[allow(clippy::unwrap_used, clippy::panic)]
 mod tests {
     use super::*;
+    use cad_geom::det::DetMath;
 
     fn choose(n: usize, k: usize) -> f64 {
         (0..k).fold(1., |v, i| v * (n - i) as f64 / (i + 1) as f64)
@@ -683,10 +685,10 @@ mod tests {
         });
         for k in 0..=16 {
             let p = at(&circle, k as f64 / 16.);
-            assert!((p.x.hypot(p.y) - 10.).abs() < 1e-9, "old sample locations must see a circle");
+            assert!((p.x.det_hypot(p.y) - 10.).abs() < 1e-9, "old sample locations must see a circle");
         }
         let p = at(&circle, 1. / 32.);
-        assert!((p.x.hypot(p.y) - 11.).abs() < 1e-9);
+        assert!((p.x.det_hypot(p.y) - 11.).abs() < 1e-9);
         assert!(segment(&run(&circle, true), &Plane::XY, 1e-3, &mut 2_000_000).is_none());
     }
 
@@ -745,8 +747,12 @@ mod tests {
         let tol = 7.7e-5;
         // A rational quadratic piece of the ellipse (a cos t, b sin t) from t0 to t0 + 2h.
         let piece = |a: f64, b: f64, t0: f64, h: f64| {
-            let (w, mid, t1) = (h.cos(), t0 + h, t0 + 2. * h);
-            let homogeneous = vec![[a * t0.cos(), b * t0.sin(), 0., 1.], [a * mid.cos(), b * mid.sin(), 0., w], [a * t1.cos(), b * t1.sin(), 0., 1.]];
+            let (w, mid, t1) = (h.det_cos(), t0 + h, t0 + 2. * h);
+            let homogeneous = vec![
+                [a * t0.det_cos(), b * t0.det_sin(), 0., 1.],
+                [a * mid.det_cos(), b * mid.det_sin(), 0., w],
+                [a * t1.det_cos(), b * t1.det_sin(), 0., 1.],
+            ];
             Curve::RationalSpline { knots: bezier_knots(2), homogeneous }
         };
         // 0.036 mm of a circle of radius 15 (its sagitta 1.08e-5), and 0.08 mm of an ellipse of
@@ -755,7 +761,7 @@ mod tests {
         let h = 0.0012;
         let k = 0.04 / 30.;
         for (c, mid) in [
-            (piece(15., 15., 0., h), Vec2::new(15. * h.cos(), 15. * h.sin())),
+            (piece(15., 15., 0., h), Vec2::new(15. * h.det_cos(), 15. * h.det_sin())),
             (piece(30., 15., std::f64::consts::FRAC_PI_2 - k, k), Vec2::new(0., 15.)),
         ] {
             for forward in [true, false] {
@@ -792,8 +798,8 @@ mod tests {
         for i in 0..8 {
             let a = i as f64 * std::f64::consts::FRAC_PI_2;
             let b = a + std::f64::consts::FRAC_PI_2;
-            points.push(p(10. * ((a + b) / 2.).cos(), 10. * ((a + b) / 2.).sin(), w));
-            points.push(p(10. * b.cos(), 10. * b.sin(), 1.));
+            points.push(p(10. * ((a + b) / 2.).det_cos(), 10. * ((a + b) / 2.).det_sin(), w));
+            points.push(p(10. * b.det_cos(), 10. * b.det_sin(), 1.));
             knots.extend([i as f64 + 1.; 2]);
         }
         knots.push(8.);

@@ -8,7 +8,8 @@
 //!
 //! Hostile input is refused with [`Refused`], never a panic.
 
-use std::f64::consts::FRAC_PI_3;
+use cad_geom::det::DetMath;
+use std::f64::consts::{FRAC_PI_3, PI};
 
 use cad_values::{Seg2, Vec2};
 use solidcraft_math::prelude::*;
@@ -87,10 +88,33 @@ pub fn weld_contour_mark(face: Vec2, tangent: Vec2, outward: Vec2, size: f64, co
             let center = middle - outward * (bulge * offset);
             // The arc starts 120 degrees from the face tangent, on the side the outward normal
             // turns to; the tangent's own angle carries any tilt of the face.
-            let start = sign * (bulge * 2.0 * FRAC_PI_3) + tangent.y.atan2(tangent.x);
+            let start = sign * (bulge * 2.0 * FRAC_PI_3) + tangent.y.det_atan2(tangent.x);
             Seg2::Arc { center, radius, start, sweep: -sign * bulge * FRAC_PI_3 }
         }
     })
+}
+
+/// The toes-blended sign over the weld face at `face` (ISO 2553:2019 Table 3 No. 4): two half
+/// circles side by side bulging towards the face, and a stem standing out from where they meet.
+/// Directions and `size` `g` as [`weld_contour_mark`]. Each half circle has radius `0.25 g` (the
+/// pair is `g` across), their lowest points stand `0.2 g` off the face and the stem reaches
+/// `0.7 g` past their centres, the standard's proportions. Returned as the left cup, the right
+/// cup (one stroke between them) and the stem.
+///
+/// # Errors
+/// As [`weld_contour_mark`].
+pub fn toes_blended_mark(face: Vec2, tangent: Vec2, outward: Vec2, size: f64) -> Result<[Seg2; 3]> {
+    // the contour mark's checks: finite input, non-zero perpendicular directions, a positive size
+    weld_contour_mark(face, tangent, outward, size, WeldContour::Flush)?;
+    let unit = |v: Vec2| v * (1.0 / v.len2().sqrt());
+    let (tangent, outward) = (unit(tangent), unit(outward));
+    let sign = (tangent.x * outward.y - tangent.y * outward.x).signum();
+    let radius = 0.25 * size;
+    let middle = face + outward * (0.2 * size + radius);
+    // each cup from its end behind the tangent, half a turn through its lowest point
+    let start = tangent.y.det_atan2(tangent.x) + PI;
+    let cup = |center: Vec2| Seg2::Arc { center, radius, start, sweep: sign * PI };
+    Ok([cup(middle - tangent * radius), cup(middle + tangent * radius), Seg2::Line { a: middle, b: middle + outward * (0.7 * size) }])
 }
 
 /// The depth of a sixty-degree (equilateral) V groove of the given opening `width`.

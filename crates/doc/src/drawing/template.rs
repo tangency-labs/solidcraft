@@ -12,9 +12,10 @@
 //!
 //! The built-ins ([`BUILT_INS`]) are made in code when asked for, never stored: ISO A4 to A0, each
 //! for a part and for an assembly, one sheet with the ISO border and the built-in title block
-//! ([`default_block`](title_block::default_block)), the kind's general tolerances typed over its
-//! cell ([`PART_NOTE`], [`ASSEMBLY_NOTE`]) and its document type over its type cell ([`PART_TYPE`],
-//! [`ASSEMBLY_TYPE`]). A part's drawing starts from ISO A3 and an assembly's from
+//! ([`default_block`](title_block::default_block)), the kind's general tolerances over its cell
+//! ([`PART_NOTE`], [`ASSEMBLY_NOTE`]) and its document type over its type cell ([`PART_TYPE`],
+//! [`ASSEMBLY_TYPE`]), each a built-in message that prints in the drawing's language (#19884) until
+//! someone types over it. A part's drawing starts from ISO A3 and an assembly's from
 //! ISO A2 ([`default_for`]). A drawing saved as a template replaces or changes them: a copy of a
 //! built-in with a company's changes, its own note among them, is a template like any other. A later
 //! built-in never changes a drawing made from an earlier one: a drawing keeps copies, never names.
@@ -24,16 +25,17 @@ use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use solidcraft_geom::cell::Part;
+use solidcraft_geom::cell::{PaperText, Part, Source};
+use solidcraft_geom::date::DateFormat;
 use solidcraft_geom::drawing_sheet::{self, DrawingBorderProfile, Orientation, PaperSize};
 use solidcraft_geom::revision::RevisionRecord;
 use solidcraft_geom::title_block::{self, CellKind, TitleBlock};
 
 use super::image::ImageFile;
-use super::note::Anchor;
-use super::sketch::Owner;
+use super::note::{Anchor, Note};
+use super::sketch::{Owner, SheetSketch};
 use super::table::Kind;
-use super::{Drawing, FillPaint, SheetComponent};
+use super::{Drawing, FillPaint, OnSheet, PatternSnapshot, SheetComponent, SketchFill};
 use crate::format::DRAWING;
 use crate::ids::{self, IdSource};
 use crate::{DocError, Document, Result};
@@ -57,15 +59,17 @@ const BUILT_IN_SEED: u64 = 3875;
 const SIZES: [(PaperSize, &str); 5] =
     [(PaperSize::A4, "A4"), (PaperSize::A3, "A3"), (PaperSize::A2, "A2"), (PaperSize::A1, "A1"), (PaperSize::A0, "A0")];
 
-/// The general tolerances a part's built-ins carry.
-pub const PART_NOTE: &str = "Unless stated: linear ±0.2 mm, angles ±0.5°. Break sharp edges 0.2 mm.";
-/// The general tolerances an assembly's built-ins carry.
-pub const ASSEMBLY_NOTE: &str = "Unless stated: positions ±0.5 mm, angles ±1°. Part tolerances: part drawings.";
-/// The title block cell the notes are typed over.
+/// The built-in message of the general tolerances a part's built-ins carry ("Unless stated: linear
+/// ±0.2 mm, …" in English).
+pub const PART_NOTE: &str = "drawing.paper.template.part_note";
+/// The built-in message of the general tolerances an assembly's built-ins carry.
+pub const ASSEMBLY_NOTE: &str = "drawing.paper.template.assembly_note";
+/// The title block cell the notes are given over.
 const TOLERANCES_CELL: &str = "general_tolerances";
-/// What a part's built-ins and an assembly's call their document, typed over the block's type cell.
-pub const PART_TYPE: &str = "Part drawing";
-pub const ASSEMBLY_TYPE: &str = "Assembly";
+/// The built-in messages a part's built-ins and an assembly's call their document by ("Part drawing",
+/// "Assembly" in English), over the block's type cell.
+pub const PART_TYPE: &str = "drawing.paper.template.part_type";
+pub const ASSEMBLY_TYPE: &str = "drawing.paper.template.assembly_type";
 const TYPE_CELL: &str = "document_type";
 
 /// The built-in a new drawing starts from when nothing else is chosen: ISO A3 for a part, ISO A2 for
@@ -95,8 +99,10 @@ pub fn check(template: &Drawing) -> Result<()> {
         (!template.balloons.is_empty(), "balloons"),
         (!template.centre_marks.is_empty(), "centre marks"),
         (!template.centre_lines.is_empty(), "centre lines"),
+        (!template.centre_circles.is_empty(), "centre circles"),
         (!template.feature_frames.is_empty(), "feature control frames"),
         (!template.datum_features.is_empty(), "datum features"),
+        (!template.weld_annotations.is_empty(), "weld annotations"),
         (template.revisions.ids().next().is_some(), "revision rows"),
         (template.sheets.iter().any(|sheet| sheet.documents.is_some()), "a sheet that documents a component"),
         (!template.sheet_images.is_empty(), "images placed on its sheets"),
@@ -108,9 +114,9 @@ pub fn check(template: &Drawing) -> Result<()> {
     Err(DocError::Invalid(format!("a template draws no design, and this one has {}", has.join(", "))))
 }
 
-/// A new drawing named `name` from `template`: a copy with the format this build writes, an id
-/// none of `taken` has (its design's drawings'), and each sheet an id of its own, all from
-/// `id_source`.
+/// A new drawing named `name` from `template`: a copy with an id none of `taken` has
+/// (its design's drawings') and each sheet an id of its own, all from `id_source`.
+/// A template with retained newer data keeps the format markers needed to read that data.
 pub fn instantiate(template: &Drawing, name: &str, taken: &BTreeSet<u64>, id_source: &mut IdSource) -> Result<Drawing> {
     check(template)?;
     let mut in_use: BTreeSet<_> = template.object_ids().collect();
@@ -118,16 +124,22 @@ pub fn instantiate(template: &Drawing, name: &str, taken: &BTreeSet<u64>, id_sou
     // Allocate in record order, starting with the drawing and its sheets as for a built-in.
     let ids: BTreeMap<_, _> = template.object_ids().map(|old| Ok((old, id_source.next(&in_use)?))).collect::<Result<_>>()?;
     let fresh = |id: u64| ids.get(&id).copied().ok_or_else(|| DocError::Invalid(format!("the template has no object {}", ids::encode(id))));
-    let mut drawing = Drawing {
-        format: DRAWING.format_string(DRAWING.current()),
-        format_pending: DRAWING.pending_names(),
-        id: fresh(template.id)?,
-        name: name.into(),
-        ..template.clone()
-    };
+    let mut drawing = Drawing { id: fresh(template.id)?, name: name.into(), ..template.clone() };
+    if drawing.newer_file.is_none() {
+        drawing.format = DRAWING.format_string(DRAWING.current());
+        drawing.format_pending = DRAWING.pending_names();
+    }
+    // A new drawing has no dates yet, so it takes the format new drawings have rather than what a
+    // template from before there was a choice has for its own. The computer's order someone chose stays.
+    if drawing.prints_as_saved && drawing.dates == DateFormat::Computer {
+        drawing.dates = DateFormat::default();
+    }
+    drawing.prints_as_saved = false;
     for sheet in &mut drawing.sheets {
         let sheet = Arc::make_mut(sheet);
         sheet.id = fresh(sheet.id)?;
+        // A new drawing has nothing placed against the border an older template was saved with.
+        sheet.saved_zones = false;
         if let Some(block) = &mut sheet.title_block {
             for cell in &mut block.cells {
                 if let CellKind::Text(text) = &mut cell.kind {
@@ -253,14 +265,18 @@ pub struct Restyled {
     pub paper: bool,
     pub border: bool,
     pub title_block: bool,
+    /// Its format's sketches and notes were replaced.
+    pub format: bool,
     /// The cells whose typed text is dropped: the new block has no text cell of that name.
     pub lost: Vec<String>,
 }
 
 /// `drawing` in `template`'s sheet formats: each sheet takes the paper, drawing border and title
 /// block of the template's sheet in its place (its last for the sheets past its own), and keeps the
-/// text typed over a cell while the new block has a text cell of that name. Nothing on a sheet
-/// moves. Answers the drawing, and what changed on each sheet that did.
+/// text typed over a cell while the new block has a text cell of that name. The sketches and notes of
+/// its format give way to the template's, with the fills of those sketches; people's own stay. A
+/// property the template's format notes read comes along when the drawing has none of that name.
+/// Nothing on a sheet moves. Answers the drawing, and what changed on each sheet that did.
 pub fn apply(drawing: &Drawing, template: &Drawing, id_source: &mut IdSource) -> Result<(Drawing, Vec<Restyled>)> {
     check(template)?;
     let mut d = drawing.clone();
@@ -269,23 +285,169 @@ pub fn apply(drawing: &Drawing, template: &Drawing, id_source: &mut IdSource) ->
     for at in 0..d.sheets.len() {
         let Some(from) = template.sheets.get(at).or(template.sheets.last()) else { continue };
         let block = from.title_block.as_ref().map(|block| with_logos(block, &logos));
-        let Some(sheet) = d.sheets.get_mut(at) else { continue };
+        let Some(sheet) = d.sheets.get(at) else { continue };
+        let sheet_id = sheet.id;
         let paper = sheet.sheet != from.sheet;
         let (border, title_block) = (sheet.border != from.border, sheet.title_block != block);
         // A sheet's typed text is always its own block's ([`Drawing::validate`]), so the same block loses none.
-        if !(paper || border || title_block) {
+        // A property the template's format notes read comes along whether or not the format changes.
+        restore_properties(&mut d, template, from.id);
+        let format = !same_format(&d, sheet_id, template, from.id)?;
+        if !(paper || border || title_block || format) {
             continue;
         }
+        if format {
+            replace_format(&mut d, sheet_id, template, from.id, id_source)?;
+        }
+        let Some(sheet) = d.sheets.get_mut(at) else { continue };
         let sheet = Arc::make_mut(sheet);
         sheet.sheet = from.sheet;
         sheet.border = from.border;
         let lost = sheet.set_title_block(block);
-        changed.push(Restyled { sheet: sheet.id, paper, border, title_block, lost });
+        changed.push(Restyled { sheet: sheet.id, paper, border, title_block, format, lost });
     }
     // A logo goes with the block that showed it.
     d.drop_unused_images();
     d.validate()?;
     Ok((d, changed))
+}
+
+/// The sketches and notes of sheet `sheet`'s format in `d`.
+fn format_of(d: &Drawing, sheet: u64) -> (Vec<&SheetSketch>, Vec<&Note>) {
+    let sketches = d.sketches.iter().map(AsRef::as_ref).filter(|s| s.format && s.owner == Owner::Sheet(sheet));
+    let notes = d.notes.iter().map(AsRef::as_ref).filter(|n| n.format && n.anchor == Anchor::Sheet(sheet));
+    (sketches.collect(), notes.collect())
+}
+
+/// Whether sheet `on` of `d` has the format of sheet `from` of `template`, whatever its records'
+/// ids and order: the same sketches, each with the same fills (a hatch by its pattern's content,
+/// not its id), and the same notes.
+fn same_format(d: &Drawing, on: u64, template: &Drawing, from: u64) -> Result<bool> {
+    let ((sketches, notes), (new_sketches, new_notes)) = (format_of(d, on), format_of(template, from));
+    if sketches.len() != new_sketches.len() || notes.len() != new_notes.len() {
+        return Ok(false);
+    }
+    let json = |value: serde_json::Value| value.to_string();
+    // A sketch by its name, its geometry and its fills' boundaries and paint.
+    let sketch_key = |drawing: &Drawing, s: &SheetSketch| -> Result<String> {
+        let mut fills = drawing
+            .fills
+            .iter()
+            .filter(|fill| fill.sketch == s.id)
+            .map(|fill| {
+                let paint = match &fill.paint {
+                    FillPaint::Hatch { pattern, pen_width_mm } => {
+                        let pattern = drawing.patterns.iter().find(|p| p.id == *pattern).map(|p| &p.pattern);
+                        serde_json::json!({"hatch": serde_json::to_value(pattern).ok(), "pen_width_mm": pen_width_mm})
+                    }
+                    paint => serde_json::to_value(paint).unwrap_or_default(),
+                };
+                json(serde_json::json!({"boundary": serde_json::to_value(&fill.boundary).ok(), "paint": paint}))
+            })
+            .collect::<Vec<_>>();
+        fills.sort_unstable();
+        let sketch = serde_json::to_value(&s.sketch).map_err(|e| DocError::Invalid(e.to_string()))?;
+        Ok(json(serde_json::json!({"name": s.name, "sketch": sketch, "fills": fills})))
+    };
+    let sorted_sketches = |drawing: &Drawing, sketches: &[&SheetSketch]| -> Result<Vec<String>> {
+        let mut all = sketches.iter().map(|s| sketch_key(drawing, s)).collect::<Result<Vec<_>>>()?;
+        all.sort_unstable();
+        Ok(all)
+    };
+    if sorted_sketches(d, &sketches)? != sorted_sketches(template, &new_sketches)? {
+        return Ok(false);
+    }
+    // Notes are listed by id, so the same ones may come in another order: compared sorted.
+    let sorted = |notes: &[&Note]| -> Result<Vec<String>> {
+        let text = |n: &&Note| serde_json::to_string(&Note { id: 0, anchor: Anchor::Sheet(0), ..(*n).clone() });
+        let mut all = notes.iter().map(text).collect::<std::result::Result<Vec<_>, _>>().map_err(|e| DocError::Invalid(e.to_string()))?;
+        all.sort_unstable();
+        Ok(all)
+    };
+    Ok(sorted(&notes)? == sorted(&new_notes)?)
+}
+
+/// Gives `d` each property the notes of sheet `from`'s format in `template` read and `d` lacks,
+/// as the template has it. One the drawing can't take is left out: its note shows none.
+fn restore_properties(d: &mut Drawing, template: &Drawing, from: u64) {
+    let (_, notes) = format_of(template, from);
+    for note in notes {
+        for part in &note.content.0 {
+            if let Part::Field { source: Source::Drawing, key, .. } = part
+                && let Some(name) = key.strip_prefix("properties.")
+                && let Some(value) = template.properties.get(name)
+                && d.properties.get(name).is_none()
+            {
+                let _ = Arc::make_mut(&mut d.properties).set(crate::metadata::Owner::Design, name, value.clone());
+            }
+        }
+    }
+}
+
+/// Gives sheet `on` of `d` the format of sheet `from` of `template`, with ids of its own, in place of
+/// the one it has.
+fn replace_format(d: &mut Drawing, on: u64, template: &Drawing, from: u64, id_source: &mut IdSource) -> Result<()> {
+    let (old_sketches, old_notes) = format_of(d, on);
+    let mut gone =
+        OnSheet { sketches: old_sketches.iter().map(|s| s.id).collect(), notes: old_notes.iter().map(|n| n.id).collect(), ..OnSheet::default() };
+    gone.sketches.sort_unstable();
+    gone.notes.sort_unstable();
+    gone.fills = d.fills.iter().filter(|fill| gone.sketches.binary_search(&fill.sketch).is_ok()).map(|fill| fill.id).collect();
+    gone.fills.sort_unstable();
+    // Ids are taken from before the old ones go, so none of those is given again.
+    let mut taken: BTreeSet<u64> = d.object_ids().collect();
+    // Taken out one list at a time, not with `remove_objects`: that drops the images nothing shows,
+    // and a logo the template brought shows only once its sheet's new block is set (`apply`).
+    d.sketches.retain(|s| gone.sketches.binary_search(&s.id).is_err());
+    d.notes.retain(|n| gone.notes.binary_search(&n.id).is_err());
+    d.fills.retain(|fill| gone.fills.binary_search(&fill.id).is_err());
+    let mut fresh = || -> Result<u64> {
+        let id = id_source.next(&taken)?;
+        taken.insert(id);
+        Ok(id)
+    };
+    let (sketches, notes) = format_of(template, from);
+    // Each hatch pattern comes once, however many fills use it, and not at all when the drawing has
+    // one just like it: patterns are the drawing's, so applying again adds none.
+    let mut patterns: BTreeMap<u64, u64> = BTreeMap::new();
+    for sketch in sketches {
+        let id = fresh()?;
+        d.sketches.push(Arc::new(SheetSketch { id, owner: Owner::Sheet(on), ..sketch.clone() }));
+        // The fills on it come along, on the copy, each with an id of its own.
+        for fill in template.fills.iter().filter(|fill| fill.sketch == sketch.id) {
+            let mut paint = fill.paint.clone();
+            if let FillPaint::Hatch { pattern, .. } = &mut paint {
+                let copied = match patterns.get(pattern) {
+                    Some(copied) => *copied,
+                    None => {
+                        let snapshot = template
+                            .patterns
+                            .iter()
+                            .find(|p| p.id == *pattern)
+                            .ok_or_else(|| DocError::Invalid(format!("the template has no pattern {}", ids::encode(*pattern))))?;
+                        let copied = match d.patterns.iter().find(|p| p.pattern == snapshot.pattern) {
+                            Some(same) => same.id,
+                            None => {
+                                let id = fresh()?;
+                                d.patterns.push(Arc::new(PatternSnapshot { id, ..(**snapshot).clone() }));
+                                id
+                            }
+                        };
+                        patterns.insert(*pattern, copied);
+                        copied
+                    }
+                };
+                *pattern = copied;
+            }
+            d.fills.push(Arc::new(SketchFill { id: fresh()?, sketch: id, paint, ..(**fill).clone() }));
+        }
+    }
+    let mut added = Vec::with_capacity(notes.len());
+    for note in notes {
+        added.push(Arc::new(Note { id: fresh()?, anchor: Anchor::Sheet(on), ..note.clone() }));
+    }
+    d.notes.add(added);
+    Ok(())
 }
 
 /// Each logo file `template` shows, brought into `d` once however many of its sheets show it: the
@@ -345,16 +507,16 @@ pub fn built_in(name: &str) -> Option<Result<Drawing>> {
     Some(made(&title, drawing_sheet::Sheet::standard(size, Orientation::Landscape), note, kind))
 }
 
-/// One sheet of `paper` with the ISO border and the built-in title block, `note` typed over its
-/// general tolerances and `kind` over its document type.
+/// One sheet of `paper` with the ISO border and the built-in title block, the built-in messages
+/// `note` over its general tolerances and `kind` over its document type.
 fn made(title: &str, paper: drawing_sheet::Sheet, note: &str, kind: &str) -> Result<Drawing> {
     let mut id_source = IdSource::seeded(BUILT_IN_SEED);
     let mut d = Drawing::new(title, "en", "Sheet 1", paper, Some(DrawingBorderProfile::iso()), &BTreeSet::new(), &mut id_source)?;
     if let Some(first) = d.sheets.first_mut() {
         let first = Arc::make_mut(first);
         first.title_block = Some(title_block::default_block());
-        first.title_block_overrides.insert(TOLERANCES_CELL.into(), note.into());
-        first.title_block_overrides.insert(TYPE_CELL.into(), kind.into());
+        first.title_block_overrides.insert(TOLERANCES_CELL.into(), PaperText::built_in(note));
+        first.title_block_overrides.insert(TYPE_CELL.into(), PaperText::built_in(kind));
     }
     check(&d)?;
     Ok(d)

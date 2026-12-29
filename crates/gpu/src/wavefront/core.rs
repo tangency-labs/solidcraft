@@ -6,7 +6,6 @@ use std::{
     },
     time::Duration,
 };
-use wgpu::util::DeviceExt;
 pub(super) type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 pub(super) type V3 = [f32; 3];
 /// Pop both setup scopes even when allocation failed. An invalid resource
@@ -63,6 +62,7 @@ pub(super) struct Triangle {
     pub(super) dielectric_f0: f32,
     pub(super) passive_stage: bool,
     pub(super) multiple_scattering: bool,
+    pub(super) caustic_receiver_front: bool,
     pub(super) brush: [f32; 4],
     pub(super) vertices: [V3; 3],
     pub(super) color: [f32; 4],
@@ -160,15 +160,13 @@ fn pack_triangles(len: usize, triangles: impl IntoIterator<Item = Triangle>) -> 
         words(&mut geom, t.color);
         words(&mut geom, t.brush);
         for (index, n) in t.normals.into_iter().enumerate() {
-            vec4(
-                &mut geom,
-                n,
-                match index {
-                    0 => t.dielectric_f0,
-                    1 => f32::from(u8::from(t.passive_stage)),
-                    _ => 0.0,
-                },
-            );
+            let metadata = match index {
+                0 => t.dielectric_f0,
+                1 => f32::from(u8::from(t.passive_stage)),
+                2 => f32::from(u8::from(t.caustic_receiver_front)),
+                _ => 0.0,
+            };
+            vec4(&mut geom, n, metadata);
         }
         words(&mut geom, t.optics_or_coat);
     }
@@ -465,16 +463,16 @@ impl Device {
             compilation_options: Default::default(),
             cache: None,
         });
-        let init = |label, contents, usage| device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some(label), contents, usage });
+        let init = |label: &str, contents: &[u8], usage| solidcraft_viewport_gpu::buffer_init(device, label, contents, usage);
         let empty =
             |label, usage| device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size: bytes, usage, mapped_at_creation: false });
-        let c = init("camera", camera, B::UNIFORM);
-        let g = init("geometry", &geometry, B::STORAGE);
-        let n = init("nodes", &nodes, B::STORAGE);
-        let query = init("rays", &input, B::STORAGE);
+        let c = init("camera", camera, B::UNIFORM)?;
+        let g = init("geometry", &geometry, B::STORAGE)?;
+        let n = init("nodes", &nodes, B::STORAGE)?;
+        let query = init("rays", &input, B::STORAGE)?;
         let mut support_bytes = Vec::with_capacity(48);
         words(&mut support_bytes, support);
-        let witness = init("bond footprint", &support_bytes, B::UNIFORM);
+        let witness = init("bond footprint", &support_bytes, B::UNIFORM)?;
         let out = empty("receipt", B::STORAGE | B::COPY_SRC);
         let read = empty("readback", B::MAP_READ | B::COPY_DST);
         let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -556,12 +554,12 @@ impl Device {
             compilation_options: Default::default(),
             cache: None,
         });
-        let init = |label, contents, usage| device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some(label), contents, usage });
+        let init = |label: &str, contents: &[u8], usage| solidcraft_viewport_gpu::buffer_init(device, label, contents, usage);
         let empty =
             |label, usage| device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size: bytes, usage, mapped_at_creation: false });
-        let c = init("camera", camera, B::UNIFORM);
-        let g = init("geometry", &geometry, B::STORAGE);
-        let n = init("nodes", &nodes, B::STORAGE);
+        let c = init("camera", camera, B::UNIFORM)?;
+        let g = init("geometry", &geometry, B::STORAGE)?;
+        let n = init("nodes", &nodes, B::STORAGE)?;
         let out = empty("pinhole guide", B::STORAGE | B::COPY_SRC);
         let read = empty("pinhole readback", B::MAP_READ | B::COPY_DST);
         let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -655,6 +653,19 @@ pub(super) struct Run {
     adaptive: Option<Arc<[u8]>>,
     pub(super) sample: u32,
 }
+/// Maps a film-buffer index to its full-frame sample and output pixel. Jobs
+/// report both because a 2× raster has four paths per output footprint.
+fn tiled_failure_pixel(index: usize, region: [u32; 4]) -> String {
+    let [tile_x, tile_y, sampled_width, scale] = region.map(|v| v as usize);
+    let sample_x = tile_x * scale + index % sampled_width;
+    let sample_y = tile_y * scale + index / sampled_width;
+    format!(
+        "tile pixel {index}, full-frame sample ({sample_x}, {sample_y}), output pixel ({}, {}), tile origin ({tile_x}, {tile_y}), supersampling {scale}×",
+        sample_x / scale,
+        sample_y / scale,
+    )
+}
+
 impl Run {
     pub(super) fn new(
         gpu: Arc<Device>,
@@ -778,23 +789,24 @@ impl Run {
         let module =
             device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("wavefront proof"), source: wgpu::ShaderSource::Wgsl(source) });
         use wgpu::BufferUsages as B;
-        let init = |label, contents, usage| device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some(label), contents, usage });
+        let init = |label: &str, contents: &[u8], usage| solidcraft_viewport_gpu::buffer_init(device, label, contents, usage);
         let empty = |label, size, usage| device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size, usage, mapped_at_creation: false });
-        let params = init("camera", &camera, B::UNIFORM | B::COPY_DST);
-        let triangles = init("triangles", &geo, B::STORAGE);
-        let bvh = init("nodes", &node, B::STORAGE);
+        let params = init("camera", &camera, B::UNIFORM | B::COPY_DST)?;
+        let triangles = init("triangles", &geo, B::STORAGE)?;
+        let bvh = init("nodes", &node, B::STORAGE)?;
         let paths = empty("path states", u64::from(pixels) * 144, B::STORAGE);
         let q0 = empty("even queue", 4 + u64::from(pixels) * 4, B::STORAGE | B::COPY_DST);
         let q1 = empty("odd queue", 4 + u64::from(pixels) * 4, B::STORAGE | B::COPY_DST);
         let film_bytes = u64::from(pixels) * if selected == 0 { 16 } else { 32 };
         let film = empty("linear film", film_bytes, B::STORAGE | B::COPY_SRC | B::COPY_DST);
         let readback = empty("readback", film_bytes, B::COPY_DST | B::MAP_READ);
-        let lights = init("studio lights", &light_data, B::UNIFORM);
+        let lights = init("studio lights", &light_data, B::UNIFORM)?;
         let auxiliary = caustic_data
             .as_ref()
             .map(|data| init("fixture caustic irradiance", data, B::STORAGE))
-            .or_else(|| texture_data.as_ref().map(|data| init("immutable planar textures", data, B::STORAGE)));
-        let hdr = hdr_data.as_ref().map(|data| init("immutable HDRI table", data, B::STORAGE));
+            .or_else(|| texture_data.as_ref().map(|data| init("immutable planar textures", data, B::STORAGE)))
+            .transpose()?;
+        let hdr = hdr_data.as_ref().map(|data| init("immutable HDRI table", data, B::STORAGE)).transpose()?;
         let entries: Vec<_> = (0..(8 + u32::from(auxiliary.is_some()) + u32::from(hdr.is_some())))
             .map(|binding| wgpu::BindGroupLayoutEntry {
                 binding,
@@ -911,6 +923,12 @@ impl Run {
         Ok(())
     }
     pub(super) fn snapshot(&self) -> Result<Vec<[f32; 4]>> {
+        self.snapshot_with_region(None)
+    }
+    pub(super) fn snapshot_in_tile(&self, x: u32, y: u32, width: u32, scale: u32) -> Result<Vec<[f32; 4]>> {
+        self.snapshot_with_region(Some([x, y, width * scale, scale]))
+    }
+    fn snapshot_with_region(&self, region: Option<[u32; 4]>) -> Result<Vec<[f32; 4]>> {
         if self.sample == 0 {
             return Err("wavefront film contains no completed pass".into());
         }
@@ -935,12 +953,15 @@ impl Run {
                 *value = f32::from_le_bytes(*bytes) / denom;
             }
             if !v.iter().all(|x| x.is_finite() && *x >= 0.0) || v[3] > 1.0 {
-                return Err(format!(
-                    "wavefront invalid linear film or diagnostics at pixel {i} after {} passes: {:?}",
+                let pixel = region.map_or_else(|| format!("pixel {i}"), |r| tiled_failure_pixel(i, r));
+                let error = format!(
+                    "wavefront invalid linear film or diagnostics at {pixel} after {} passes: {:?}",
                     self.sample,
                     v.map(|x| x * self.sample as f32)
-                )
-                .into());
+                );
+                drop(mapped);
+                self.readback.unmap();
+                return Err(error.into());
             }
             debug_assert!(i < self.pixels as usize);
             image.push(v);
@@ -963,6 +984,7 @@ mod layout_tests {
             dielectric_f0: 0.0,
             passive_stage: false,
             multiple_scattering: false,
+            caustic_receiver_front: false,
             brush: [0.0; 4],
             vertices: [[x, 0.0, 0.0], [x, 1.0, 0.0], [x, 0.0, 1.0]],
             color: [0.2, 0.3, 0.4, 0.0],
@@ -970,6 +992,63 @@ mod layout_tests {
             optics_or_coat: [0.0; 4],
         }
     }
+    #[test]
+    fn certified_caustic_front_tag_survives_bvh_reorder_and_rounded_plane_mismatch() {
+        use cad_geom::mesh_qualification::{Axis3, certify_box_front};
+        let lo = [-6.0, -18.0, 40.0];
+        let hi = [122.0, -17.8, 168.0];
+        let corners: [[f64; 3]; 8] = std::array::from_fn(|m| {
+            std::array::from_fn(|axis| if m & (1 << axis) == 0 { lo[axis] + if axis == 1 { 1e-6 } else { 0.0 } } else { hi[axis] })
+        });
+        let mut faces =
+            [[0, 4, 6], [0, 6, 2], [1, 3, 7], [1, 7, 5], [0, 1, 5], [0, 5, 4], [2, 6, 7], [2, 7, 3], [0, 2, 3], [0, 3, 1], [4, 5, 7], [4, 7, 6]];
+        let origin_y = -1042.0 - 2_f64.powi(-14);
+        let packed_centre_y = (lo[1] - origin_y) as f32;
+        let packed_front_y = (corners[0][1] - origin_y) as f32;
+        assert_eq!(packed_front_y - packed_centre_y, f32::EPSILON * 1024.0);
+        let cache = LayoutCache::default();
+        for order in [false, true] {
+            if order {
+                faces.reverse();
+            }
+            let front = certify_box_front(corners, &faces, lo, hi, 2e-6, Axis3::Y).unwrap();
+            let records: Vec<_> = faces
+                .iter()
+                .enumerate()
+                .map(|(i, face)| {
+                    let mut t = tri(0);
+                    t.vertices = face.map(|idx| {
+                        let p = corners[idx as usize];
+                        [p[0] as f32, (p[1] - origin_y) as f32, p[2] as f32]
+                    });
+                    t.caustic_receiver_front = front.contains(&i);
+                    t
+                })
+                .collect();
+            let packed = pack(records.clone()).unwrap();
+            assert_eq!(cache.pack(records.clone(), true).unwrap(), packed);
+            assert_eq!(cache.pack(records.clone(), true).unwrap(), packed);
+            let mut no_receiver = records.clone();
+            for record in &mut no_receiver {
+                record.caustic_receiver_front = false;
+            }
+            let untagged = cache.pack(no_receiver.clone(), true).unwrap();
+            assert_eq!(untagged, pack(no_receiver).unwrap());
+            assert_eq!(untagged.1, packed.1);
+            assert!(untagged.0.as_chunks::<{ TRIANGLE_BYTES as usize }>().0.iter().all(|record| record[124..128] == [0; 4]));
+            assert_eq!(cache.pack(records, true).unwrap(), packed);
+            let mut tags = 0;
+            for record in packed.0.as_chunks::<{ TRIANGLE_BYTES as usize }>().0 {
+                let float = |at| f32::from_le_bytes(record[at..at + 4].try_into().unwrap());
+                let front_vertices = [4, 20, 36].into_iter().all(|at| float(at) == packed_front_y);
+                let tag = float(124); // Triangle.nc.w; 7 vec4s, then .w
+                assert_eq!(tag, f32::from(u8::from(front_vertices)));
+                tags += usize::from(tag == 1.0);
+            }
+            assert_eq!(tags, 2);
+        }
+    }
+
     #[test]
     fn exact_reuse_reapplies_the_permutation_to_fresh_appearance() {
         let cache = LayoutCache::default();
@@ -1022,5 +1101,19 @@ mod layout_tests {
         assert_eq!(s.bvh_builds, 3);
         assert_eq!(s.layout_hits, 1);
         assert_eq!(s.retained_bytes, before);
+    }
+}
+
+#[cfg(test)]
+mod tiled_diagnostic_tests {
+    use super::*;
+    #[test]
+    fn addresses_match_nonzero_tiles_and_supersampling() {
+        let p = tiled_failure_pixel(2 * 64 + 13, [256, 128, 64, 2]);
+        assert!(p.contains("full-frame sample (525, 258)"));
+        assert!(p.contains("output pixel (262, 129)"));
+        let p = tiled_failure_pixel(2 * 18 + 13, [768, 384, 18, 1]);
+        assert!(p.contains("full-frame sample (781, 386)"));
+        assert!(p.contains("output pixel (781, 386)"));
     }
 }

@@ -12,7 +12,7 @@ fn run(s: &mut Session, command: &str, params: Value) -> Value {
     s.execute(command, &params).unwrap_or_else(|error| panic!("{command}: {error}"))
 }
 fn rounded() -> (Session, u64, String) {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "sketch.create", json!({"plane":"XY","name":"Rounded"}));
     let sketch = s.active_sketch.unwrap();
     run(&mut s, "sketch.rectangle.two_point", json!({"p0":[-38,-33],"p1":[38,33]}));
@@ -103,7 +103,7 @@ fn offset_guard_live_child_follows_radius_then_retirement_is_honest() {
         Ok(_) => {
             assert!(s.model.results.iter().any(|r| r.error.is_some()), "retired parent must not keep a stale successful child");
             assert!(s.world_state().unwrap().body("Child").is_none());
-            let reopened = Session::new(Document::from_json(&s.doc.to_json()).unwrap());
+            let reopened = crate::session_new(Document::from_json(&s.doc.to_json()).unwrap());
             assert!(reopened.model.results.iter().any(|r| r.error.is_some()));
             assert!(reopened.world_state().unwrap().body("Child").is_none());
         }
@@ -179,7 +179,7 @@ fn offset_guard_complete_delete_keeps_dangling_profile_loadable_without_circle_r
         assert!(s.world_state().unwrap().body("Selected").is_none(), "dangling selection must never adopt the unrelated circle");
     };
     check(&s);
-    let reopened = Session::new(Document::from_json(&saved).unwrap());
+    let reopened = crate::session_new(Document::from_json(&saved).unwrap());
     check(&reopened);
     assert_eq!(reopened.doc.to_json(), saved);
 }
@@ -187,7 +187,7 @@ fn offset_guard_complete_delete_keeps_dangling_profile_loadable_without_circle_r
 /// A 4-span fit point spline `s1` and its 2 mm offset: one compact fit point spline, kept with
 /// its source as a one-source chain offset. Returns the sketch and the offset's curve id.
 fn compact_offset() -> (Session, u64, String) {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "sketch.create", json!({"plane":"XY"}));
     let sketch = s.active_sketch.unwrap();
     run(&mut s, "sketch.spline.fit_point", json!({"points":[[0,0],[10,5],[20,-3],[30,4],[40,0]],"ids":["s1"]}));
@@ -324,7 +324,7 @@ fn compact_offset_follows_a_live_drag_of_its_source() {
 
 #[test]
 fn offset_guard_unfix_refuses_offset_pinned_point_until_broken() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "sketch.create", json!({"plane": "XY"}));
     let sketch = s.active_sketch.unwrap();
     run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-20, -12], "p1": [20, 12]}));

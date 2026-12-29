@@ -5,12 +5,16 @@
 
 #[path = "chamfer_no_size_builds.rs"]
 mod chamfer_no_size_builds;
+#[path = "draft_regressions.rs"]
+mod draft_regressions;
 #[path = "mesh_export_regressions.rs"]
 mod mesh_export_regressions;
 #[path = "pleat_regressions.rs"]
 mod pleat_regressions;
 #[path = "save_as_cache.rs"]
 mod save_as_cache;
+#[path = "sheet_3d_first.rs"]
+mod sheet_3d_first;
 #[path = "sheetmetal_documented_examples.rs"]
 mod sheetmetal_documented_examples;
 #[path = "shell_opening_regressions.rs"]
@@ -25,6 +29,9 @@ mod sketch_analysis;
 mod sketch_drag_target;
 #[path = "step_merge_regressions.rs"]
 mod step_merge_regressions;
+
+// Sessions with every command family installed: `crate::session()` and the like.
+include!("support/session.rs");
 
 // The engine's tests moved out of src/ (tests/unit/mod.rs). The library's public items and
 // these modules are in scope at the root, so `crate::Session` and `crate::cmd::...` still resolve.

@@ -1,7 +1,6 @@
 use solidcraft_derive::json;
 
 use super::PlateParams;
-use crate::Session;
 use crate::schema::features::FeatureResult;
 use crate::schema::tests::{assert_keys, conforms};
 use crate::schema::{ParamCheck, input_schema_for, output_schema_for};
@@ -32,7 +31,7 @@ fn plate_contract_and_reply_agree() {
             "y_offset",
         ],
     );
-    let mut s = Session::default();
+    let mut s = crate::session();
     s.execute("solid.box", &json!({"length":40,"width":40,"height":100})).unwrap();
     s.param_check = ParamCheck::Strict;
     for mut params in [

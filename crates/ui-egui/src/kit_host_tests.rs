@@ -123,7 +123,7 @@ mod checks {
     #[test]
     fn checkbox_icon_draws_the_icon_between_box_and_label_and_toggles_on_it() {
         let t = Tokens::get();
-        let icon = solidcraft_engine::find_command("solid.extrude").map(|c| c.icon).unwrap_or_default();
+        let icon = solidcraft_engine_app::find_command("solid.extrude").map(|c| c.icon).unwrap_or_default();
         assert!(!icon.is_empty());
         let ctx = crate::fonts::test_context();
         let viewport = Rect::from_min_size(egui::Pos2::ZERO, vec2(400.0, 120.0));
@@ -636,9 +636,7 @@ mod layout {
                             PictureChoice {
                                 key: "axes",
                                 label: "Axes (signed)",
-                                figure: |p, rect| {
-                                    paint_navigation_axes(p, rect, &crate::viewport::navigator_axes(&solidcraft_viewport::Camera::default()))
-                                },
+                                figure: |p, rect| paint_navigation_axes(p, rect, &solidcraft_ui_kit::prefs_navigation_page::default_navigator_axes()),
                             },
                             PictureChoice { key: "custom", label: "Custom", figure: paint_navigation_custom },
                         ],

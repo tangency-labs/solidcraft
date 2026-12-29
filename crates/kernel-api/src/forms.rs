@@ -245,6 +245,7 @@ pub fn edge_on<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cad_geom::det::DetMath;
 
     /// An arc from inside a quarter to past the fourth quarter line on from it needs five quarters
     /// of its frame's grid; its form is cut to the arc, as solidcore's is (one implementation,
@@ -262,7 +263,7 @@ mod tests {
         assert!(on[1] - on[0] <= 4.0, "more than one turn: {on:?}");
         let point = |h: &[f64; 4]| [h[0] / h[3], h[1] / h[3], h[2] / h[3]];
         for (h, t) in [(&homogeneous[0], t0), (&homogeneous[homogeneous.len() - 1], t1)] {
-            let (p, want) = (point(h), [1.0 + r * t.cos(), 2.0 + r * t.sin(), 3.0]);
+            let (p, want) = (point(h), [1.0 + r * t.det_cos(), 2.0 + r * t.det_sin(), 3.0]);
             assert!((0..3).all(|i| (p[i] - want[i]).abs() <= 1e-13 * r), "{p:?} vs {want:?}");
         }
     }

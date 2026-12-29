@@ -5,6 +5,7 @@
 //! two planar faces the band a radius law takes from the faces is checked against the faces
 //! first, which also gives a [`taper`] its room along the edge.
 
+use cad_geom::det::DetMath;
 use solidcore_ops::eval_curve::ExactCurve;
 use solidcore_record::Vec3;
 use solidcraft_geom::prelude::*;
@@ -38,7 +39,7 @@ fn edge_frame(rec: &Faces, e: usize) -> Result<EdgeFrame> {
         rec.direction_into_face(f, u)
     };
     let (Some(t1), Some(t2)) = (into(i1), into(i2)) else { return Err(KernelError::Failed("blend: edge direction".into())) };
-    let phi = t1.dot(t2).clamp(-1.0, 1.0).acos();
+    let phi = t1.dot(t2).clamp(-1.0, 1.0).det_acos();
     let convex = n1.dot(t2) < -1e-9 && n2.dot(t1) < -1e-9;
     let concave = n1.dot(t2) > 1e-9 && n2.dot(t1) > 1e-9;
     if !(phi > 1e-3 && phi < std::f64::consts::PI - 1e-3) || !(convex || concave) {
@@ -53,162 +54,7 @@ pub fn fillet_variable(body: &Body, edge_at: Vec3, start: Vec3, r0: f64, r1: f64
     fillet_variable_points(body, edge_at, start, &[(0.0, r0), (1.0, r1)], false)
 }
 
-/// A fillet radius along an edge: a clamped B-spline of the position along it (0 at one end, 1
-/// at the other), given by its degree, knots and control radii. The radius is a smooth curve
-/// shaped by its control radii, each pulling it toward itself near its Greville position.
-#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
-pub struct RadiusSpline {
-    pub degree: usize,
-    pub knots: Vec<f64>,
-    pub radii: Vec<f64>,
-}
-
-impl RadiusSpline {
-    /// Through (position, radius) points sorted by position from 0 to 1: straight between them,
-    /// or `smooth` (cubic pieces with Catmull-Rom slopes, C¹ through every point).
-    pub fn through(pts: &[(f64, f64)], smooth: bool) -> RadiusSpline {
-        if !smooth || pts.len() < 3 {
-            let mut knots = vec![0.0];
-            knots.extend(pts.iter().map(|p| p.0));
-            knots.push(1.0);
-            return RadiusSpline { degree: 1, knots, radii: pts.iter().map(|p| p.1).collect() };
-        }
-        let n = pts.len();
-        let at = |i: usize| pts.get(i).copied().unwrap_or((0.0, 0.0));
-        let slope = |i: usize| {
-            let (a, b) = (at(i.saturating_sub(1)), at((i + 1).min(n - 1)));
-            if b.0 > a.0 { (b.1 - a.1) / (b.0 - a.0) } else { 0.0 }
-        };
-        let mut knots = vec![0.0; 4];
-        let mut radii = vec![at(0).1];
-        for i in 0..n - 1 {
-            let ((t0, r0), (t1, r1)) = (at(i), at(i + 1));
-            let h = t1 - t0;
-            radii.extend([r0 + slope(i) * h / 3.0, r1 - slope(i + 1) * h / 3.0, r1]);
-            knots.extend(if i + 2 == n { vec![1.0; 4] } else { vec![t1; 3] });
-        }
-        RadiusSpline { degree: 3, knots, radii }
-    }
-
-    /// [`RadiusSpline::through`] (position, radius) points in any order, checked: 2 to 100 of
-    /// them, positions from 0 to 1 with both ends given (points at one position are one).
-    pub fn of_points(points: &[(f64, f64)], smooth: bool) -> Result<RadiusSpline> {
-        if points.len() < 2 || points.len() > 100 {
-            return Err(KernelError::Invalid("a variable radius needs 2…100 points".into()));
-        }
-        if points.iter().any(|(t, _)| !(t.is_finite() && (0.0..=1.0).contains(t))) {
-            return Err(KernelError::Invalid("radius positions run from 0 to 1 along the edge".into()));
-        }
-        let mut pts = points.to_vec();
-        pts.sort_by(|a, b| a.0.total_cmp(&b.0));
-        pts.dedup_by(|a, b| (a.0 - b.0).abs() < 1e-9);
-        if pts.first().map(|p| p.0) != Some(0.0) || pts.last().map(|p| p.0) != Some(1.0) || pts.len() < 2 {
-            return Err(KernelError::Invalid("give the radius at both ends of the edge".into()));
-        }
-        Ok(RadiusSpline::through(&pts, smooth))
-    }
-
-    /// Greville abscissae: where each control radius sits along the edge.
-    pub fn greville(&self) -> Vec<f64> {
-        (0..self.radii.len()).map(|j| self.knots.iter().skip(j + 1).take(self.degree).sum::<f64>() / self.degree as f64).collect()
-    }
-
-    /// The radius at position `t`.
-    pub fn eval(&self, t: f64) -> f64 {
-        use solidcraft_geom::bspline::{Side, local_basis};
-        let t = t.clamp(0.0, 1.0);
-        // At the end of the domain the closing span's left limit holds.
-        let side = if t >= 1.0 { Side::Left } else { Side::Right };
-        self.radii.iter().enumerate().filter_map(|(j, r)| Some(local_basis(self.knots.get(j..=j + self.degree + 1)?, t, side, 0).first()? * r)).sum()
-    }
-
-    /// The same radius with its positions taken from the other end.
-    pub fn reversed(&self) -> RadiusSpline {
-        RadiusSpline {
-            degree: self.degree,
-            knots: self.knots.iter().rev().map(|k| 1.0 - k).collect(),
-            radii: self.radii.iter().rev().copied().collect(),
-        }
-    }
-
-    /// The same radius with one more control radius: the knot `u` inserted (Boehm), which leaves
-    /// the curve as it was. None for `u` at or beyond an end, on an existing knot, or a spline
-    /// already at 100 control radii.
-    pub fn insert(&self, u: f64) -> Option<RadiusSpline> {
-        let (n, p) = (self.radii.len(), self.degree);
-        if !(u > 1e-6 && u < 1.0 - 1e-6) || n >= 100 || self.knots.iter().any(|k| (k - u).abs() < 1e-6) {
-            return None;
-        }
-        // The span holding u: knots[k] <= u < knots[k + 1], p <= k < n.
-        let k = (p..n).rev().find(|i| self.knots.get(*i).is_some_and(|x| *x <= u))?;
-        let mut radii = Vec::with_capacity(n + 1);
-        radii.extend_from_slice(self.radii.get(..=k - p)?);
-        for i in k - p + 1..=k {
-            let (lo, hi) = (*self.knots.get(i)?, *self.knots.get(i + p)?);
-            let a = (u - lo) / (hi - lo);
-            radii.push((1.0 - a) * self.radii.get(i - 1)? + a * self.radii.get(i)?);
-        }
-        radii.extend_from_slice(self.radii.get(k..)?);
-        let mut knots = self.knots.clone();
-        knots.insert(k + 1, u);
-        Some(RadiusSpline { degree: self.degree, knots, radii })
-    }
-
-    /// The same spline without control radius `j` and the inner knot nearest its position: the
-    /// curve changes around it, the ends stay. None for an end radius or a spline with no inner
-    /// knot to remove.
-    pub fn remove(&self, j: usize) -> Option<RadiusSpline> {
-        let (n, p) = (self.radii.len(), self.degree);
-        if j == 0 || j + 1 >= n || n <= p + 1 {
-            return None;
-        }
-        let at = *self.greville().get(j)?;
-        let inner = p + 1..n;
-        let drop = inner.min_by(|a, b| (self.knots[*a] - at).abs().total_cmp(&(self.knots[*b] - at).abs()))?;
-        let mut knots = self.knots.clone();
-        knots.remove(drop);
-        let mut radii = self.radii.clone();
-        radii.remove(j);
-        Some(RadiusSpline { degree: self.degree, knots, radii })
-    }
-
-    /// Refused unless it is a clamped B-spline from 0 to 1 of degree 1 to 3 with 2 to 100 control
-    /// radii, positive along the edge and zero at most at one end.
-    pub(crate) fn check(&self) -> Result<()> {
-        let (n, deg) = (self.radii.len(), self.degree);
-        if !(1..=3).contains(&deg) || !(2..=100).contains(&n) || n <= deg || self.knots.len() != n + deg + 1 {
-            return Err(KernelError::Invalid("a radius spline has degree 1…3, 2…100 control radii and as many knots as both and one more".into()));
-        }
-        let clamped = self.knots.iter().take(deg + 1).all(|k| *k == 0.0) && self.knots.iter().skip(n).all(|k| *k == 1.0);
-        if !clamped || !self.knots.iter().all(|k| k.is_finite()) || self.knots.windows(2).any(|w| w[1] < w[0]) {
-            return Err(KernelError::Invalid("radius spline knots rise from 0 to 1, repeated degree + 1 times at each end".into()));
-        }
-        if self.radii.iter().any(|r| !(r.is_finite() && (*r == 0.0 || *r > 1e-6) && *r < 1e6)) {
-            return Err(KernelError::Invalid("fillet radii must be positive (zero only at an end)".into()));
-        }
-        let zeros: Vec<usize> = (0..n).filter(|i| self.radii.get(*i) == Some(&0.0)).collect();
-        if !matches!(zeros[..], [] | [0]) && zeros[..] != [n - 1] {
-            return Err(KernelError::Invalid("the radius may be zero at one end of the edge only".into()));
-        }
-        // Positive inside the edge (a zero end is given exactly, as a control radius).
-        if (1..200).any(|k| self.eval(k as f64 / 200.0) <= 1e-6) {
-            return Err(KernelError::Invalid("the radius must stay positive along the edge".into()));
-        }
-        Ok(())
-    }
-}
-
-impl From<&RadiusSpline> for solidcraft_kernel_api::RadiusLaw {
-    fn from(s: &RadiusSpline) -> Self {
-        solidcraft_kernel_api::RadiusLaw { degree: s.degree, knots: s.knots.clone(), radii: s.radii.clone() }
-    }
-}
-
-impl From<solidcraft_kernel_api::RadiusLaw> for RadiusSpline {
-    fn from(l: solidcraft_kernel_api::RadiusLaw) -> Self {
-        RadiusSpline { degree: l.degree, knots: l.knots, radii: l.radii }
-    }
-}
+pub use solidcraft_kernel_api::op_values::RadiusSpline;
 
 /// Fillet one straight edge with a radius that varies along it: (position, radius) points with
 /// positions 0 (the end nearest `start`) to 1 (the other end) and any between, the radius
@@ -239,13 +85,176 @@ pub fn fillet_variable_spline_chain(body: &Body, edges: &[Vec3], start: Vec3, sp
     let checked = || crate::checks::fillet_variable_chain(edges, start, spline);
     body.require_brep("fillet")?;
     checked()?;
-    let made = crate::blend_smlib::fillet_variable_chain(body, edges, start, spline)?;
+    checked_chain(crate::blend_smlib::fillet_variable_chain(body, edges, start, spline)?)
+}
+
+/// A round along a chain, passed on where its body checks.
+fn checked_chain(made: Body) -> Result<Body> {
     // SMLib can build a law that varies along a chain through a curved edge with its round's
     // edges off its surfaces; refused here, so a caller can round the picked edge alone instead
-    if let Some(failure) = crate::validation::failing_check(&made)? {
+    // GATE: kept only on a check that ran; one SMLib's check does not run on is refused (gate)
+    if let Some(failure) = crate::validation::failing_check(&made)?.gate()? {
         return Err(KernelError::Failed(format!("SMLib's check refuses the round along the chain: {failure}")));
     }
     Ok(made)
+}
+
+/// The seam at `edges` rounded with the rolling ball whose contact with one of its faces follows
+/// the hold line `hold`: the law of [`hold_line_points`], which it is built with as read off the
+/// seam, at the seam's own parameter. It keeps the round within the first of [`HOLD_SHARES`] of the
+/// line's length whose law and round both come out: smooth where it can and straight between
+/// points where the line has corners.
+pub fn fillet_hold_line(body: &Body, edges: &[Vec3], hold: &[Vec3], first: usize, at: Vec3) -> Result<Body> {
+    let _span = solidcraft_profile::span("kernel", "fillet_hold_line");
+    let points = hold_line_points(body, edges, hold, first, at)?;
+    let start = hold.first().copied().unwrap_or(at);
+    let length: f64 = hold.iter().zip(hold.iter().skip(1)).map(|(a, b)| a.dist(*b)).sum();
+    let corner = has_corner(hold);
+    let mut refused = None;
+    // A law that keeps close to a corner turns too sharply for a round: only the loosest are tried.
+    for share in HOLD_SHARES.into_iter().skip(if corner { 3 } else { 0 }) {
+        let Some(law) = RadiusSpline::following(&points, share * length)? else { continue };
+        crate::checks::fillet_variable_chain(edges, start, &law)?;
+        match crate::blend_smlib::fillet_measured_chain(body, edges, start, &law).and_then(checked_chain) {
+            Ok(made) => return Ok(made),
+            Err(KernelError::TooLarge(_)) if !corner => {
+                return Err(no_round("the round along it is larger than the surfaces beside the seam have room for: draw the line nearer the seam"));
+            }
+            Err(e @ (KernelError::Failed(_) | KernelError::Wrapper { .. } | KernelError::TooLarge(_))) => refused = Some(e),
+            Err(e) => return Err(e),
+        }
+    }
+    let Some(e) = refused else {
+        return Err(no_round(if turns(hold).map(|(turn, _)| turn).sum::<f64>() > BENT {
+            "it bends too often for the radius to follow it: use a line with fewer bends"
+        } else {
+            "the radius along it changes too often or too sharply to follow, as where the seam winds, or curves about as tightly as the round would: draw the line nearer the seam"
+        }));
+    };
+    // A round refused without its proofs may build with them: this wording is not final then.
+    if crate::rigor::rigor() == crate::rigor::Rigor::Fast && !matches!(e, KernelError::TooLarge(_)) {
+        crate::rigor::worded_by_rigor();
+    }
+    Err(no_round(if corner {
+        CORNER
+    } else {
+        "the round along it could not be built: draw the line nearer the seam, or give a radius (a line far from a seam that curves tightly asks for a round the seam has no room for)"
+    }))
+}
+
+/// A hold line refused, `why` read after "the hold line gives no round".
+fn no_round(why: &str) -> KernelError {
+    KernelError::Invalid(format!("the hold line gives no round: {why}"))
+}
+
+/// Why a hold line with a corner whose round does not build is refused.
+const CORNER: &str = "it has a corner, and the round cannot turn there: round the corner off with an arc, or draw the line as a spline";
+
+/// How far (mm) a line of straight pieces may stray from a curve it is read from, taken well above
+/// what the caller reads a hold line to (0.0001 mm): pieces that stray further meet in a corner.
+const CORNER_STRAY: f64 = 1e-3;
+
+/// The angle (radians) by which the pieces before and after each inner point of `hold` turn, with
+/// the length of the shorter piece.
+fn turns(hold: &[Vec3]) -> impl Iterator<Item = (f64, f64)> + '_ {
+    hold.windows(3).filter_map(|w| {
+        let [a, b, c] = w else { return None };
+        let (before, after) = (*b - *a, *c - *b);
+        let turn = solidcore_ops::affine::turn_between([before.x, before.y, before.z], [after.x, after.y, after.z]).map_or(0.0, |(_, turn)| turn);
+        Some((turn, a.dist(*b).min(b.dist(*c))))
+    })
+}
+
+/// Whether the line `hold` turns at a point by more than a smooth curve read as straight pieces
+/// does: two pieces of length `l` turning by `t` stray by `l t / 8` from the curve through them.
+fn has_corner(hold: &[Vec3]) -> bool {
+    turns(hold).any(|(turn, length)| length * turn / 8.0 > CORNER_STRAY)
+}
+
+/// Whether the line whose law's points are `law` (each `[position, radius, reach]`) crosses the
+/// chain between its ends: its distance from the chain, `reach`, comes down to a point and goes up
+/// again as steeply, from less than the step between points.
+fn crosses(law: &[[f64; 3]]) -> bool {
+    law.windows(3).any(|w| {
+        let [[_, _, a], [_, _, b], [_, _, c]] = w else { return false };
+        b <= a && b <= c && *b <= (a - b).max(c - b)
+    })
+}
+
+/// How far (radians) a line turns in all to be called bent.
+const BENT: f64 = 0.02;
+
+/// How close the round of a hold line keeps to it, as shares of the line's length, tried in turn
+/// ([`fillet_hold_line`]): 0.01 mm to 0.06 mm on a line of 1 m. A share, so that a shape builds at
+/// every size. The closest may ask for more radii than a law may have, and a round that does not
+/// come out along one law often does along the next: its surface runs through other sections.
+const HOLD_SHARES: [f64; 5] = [1e-5, 1.5e-5, 2.5e-5, 4e-5, 6e-5];
+
+/// The radius along the edges at `edges` (one tangent chain between the same two faces of the
+/// sewn body `body`), 0 at the chain's end nearest the first point of `hold`, of the rolling ball
+/// whose contact with one of the faces follows the hold line `hold` (points on or near that face,
+/// from one end of the chain to the other), as points `[position, radius, reach]`
+/// ([`RadiusSpline::following`]).
+/// The face is the one sewn from body `first` of the stitch that made `body` (0 or 1); where its
+/// history does not say, the one nearest `at`. A hold line that gives no radius somewhere (it
+/// touches the other face, turns back along the chain or stops short of an end) is refused with
+/// why, and so is one wholly past the seam, on the part of its surface cut away.
+fn hold_line_points(body: &Body, edges: &[Vec3], hold: &[Vec3], first: usize, at: Vec3) -> Result<Vec<[f64; 3]>> {
+    let _span = solidcraft_profile::span("kernel", "hold_line_points");
+    body.require_brep("fillet")?;
+    let start = *hold.first().ok_or_else(|| KernelError::Invalid("a hold line needs its points".into()))?;
+    let face = seam_face(body, edges, first)?;
+    let on = match face {
+        Some(face) => crate::splitface::inner_points(body)?.get(face).copied().flatten().unwrap_or(at),
+        None => at,
+    };
+    let law = crate::blend_smlib::hold_line_radii(body, edges, start, hold, on)?;
+    if crosses(&law) {
+        return Err(no_round("it crosses the seam: keep it on the side of the seam that is kept"));
+    }
+    if let Some(face) = face
+        && past_the_seam(body, edges, hold, face)?
+    {
+        return Err(no_round("it lies past where the surfaces meet, on the part of its surface that is cut away: draw it on the side kept"));
+    }
+    Ok(law)
+}
+
+/// Whether every point of `hold` is as near the seam at `edges` as it is the face `face` beside
+/// it: the face lies on the seam's other side, and the line on the part of its surface cut away.
+fn past_the_seam(body: &Body, edges: &[Vec3], hold: &[Vec3], face: usize) -> Result<bool> {
+    use crate::distance::{Members, point_closest};
+    let seam = crate::blend_smlib::picked_edges(body, edges)?.0;
+    let near = body.size() * 1e-9;
+    for p in hold {
+        let (Some(to_face), Some(to_seam)) = (point_closest(*p, body, Members::Faces(&[face]))?, point_closest(*p, body, Members::Edges(&seam))?)
+        else {
+            return Ok(false);
+        };
+        if to_face.distance < to_seam.distance - near {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// The face beside the seam edge at `edges`' first point that was sewn from body `first` of the
+/// stitch that made `body`; `None` where the stitch's history does not say.
+fn seam_face(body: &Body, edges: &[Vec3], first: usize) -> Result<Option<usize>> {
+    use crate::history::FaceOrigin;
+    let Some(history) = body.history() else { return Ok(None) };
+    let Some(&pick) = edges.first() else { return Ok(None) };
+    let Some(&edge) = crate::blend_smlib::picked_edges(body, &[pick])?.0.first() else { return Ok(None) };
+    let from_first = |f: usize| {
+        history.faces.get(f).is_some_and(|h| {
+            let mut operands = h.origins.iter().filter_map(|o| match o {
+                FaceOrigin::Face { operand, .. } => Some(*operand),
+                _ => None,
+            });
+            operands.next() == Some(first) && operands.all(|o| o == first)
+        })
+    };
+    Ok(body.record().edges.get(edge).and_then(|e| e.uses.iter().map(|u| u.face as usize).find(|f| from_first(*f))))
 }
 
 /// A straight edge between two planar faces as the variable blend sees it: the body's record,
@@ -280,7 +289,7 @@ impl EdgeSetup {
 
     /// How far a blend of radius `r` reaches into each face from the edge.
     fn back(&self, r: f64) -> f64 {
-        r / (self.fr.phi / 2.0).tan()
+        r / (self.fr.phi / 2.0).det_tan()
     }
 
     /// Whether the band a blend of radius `r` takes from the faces at position `u` (strictly
@@ -326,7 +335,7 @@ impl EdgeSetup {
                 return None;
             }
             let other = if a == v { b } else { a };
-            room = room.min((self.rec.point(other)? - self.rec.point(v)?).dot(t) * (self.fr.phi / 2.0).tan());
+            room = room.min((self.rec.point(other)? - self.rec.point(v)?).dot(t) * (self.fr.phi / 2.0).det_tan());
         }
         Some(room)
     }
@@ -425,12 +434,7 @@ const TAPER_SHARE: f64 = 0.9;
 /// Spans of the cubic radius spline a taper builds.
 const TAPER_SPANS: usize = 8;
 
-/// The radius a taper gives one edge: its positions from `start`.
-#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
-pub struct Taper {
-    pub start: Vec3,
-    pub spline: RadiusSpline,
-}
+pub use solidcraft_kernel_api::op_values::Taper;
 
 /// The radius spline that tapers `radius` on the straight edge at `edge_at` to the room along
 /// it: `radius` where that fits, following the room down where it doesn't, to zero at an end
@@ -514,12 +518,24 @@ pub fn fillet_tapered(body: &Body, edges: &[Vec3], radius: f64) -> Result<(Body,
 /// angle along the edge. The chord round of a single concave edge whose contact line runs off
 /// the flat face it rolls on is built by carrying that face on ([`crate::blend::or_carried_on`]).
 pub fn fillet_chord(body: &Body, edges: &[Vec3], chord: f64) -> Result<Body> {
+    fillet_chord_removing(body, edges, chord).map(|(b, _)| b)
+}
+
+/// [`fillet_chord`], with the picks whose edges a larger, overflowing round removed whole.
+pub fn fillet_chord_removing(body: &Body, edges: &[Vec3], chord: f64) -> Result<(Body, Vec<Vec3>)> {
     let _span = solidcraft_profile::span("kernel", "fillet_chord");
     let checked = || crate::checks::fillet_chord(edges, chord);
     body.require_brep("fillet")?;
     checked()?;
-    let plain = crate::blend_smlib::fillet_chord(body, edges, chord);
-    crate::blend::or_carried_on(plain, body, edges, chord, |carried| crate::blend_smlib::fillet_chord(carried, edges, chord))
+    crate::blend::then_at_end_rims(|| {
+        let mut gone = Vec::new();
+        let plain = crate::blend_smlib::fillet_chord_removing(body, edges, chord).map(|(b, dropped)| {
+            gone = dropped;
+            b
+        });
+        let b = crate::blend::or_carried_on(plain, body, edges, chord, |carried| crate::blend_smlib::fillet_chord(carried, edges, chord))?;
+        Ok((b, gone))
+    })
 }
 
 #[cfg(test)]
@@ -527,6 +543,7 @@ pub fn fillet_chord(body: &Body, edges: &[Vec3], chord: f64) -> Result<Body> {
 mod tests {
     use super::*;
     use crate::{box_solid, measure};
+    use cad_geom::det::DetMath;
 
     /// The number of edge uses of each face of `b`, and its vertex points.
     fn faces_and_vertices(b: &Body) -> (Vec<usize>, Vec<Vec3>) {
@@ -629,6 +646,37 @@ mod tests {
                 let inset = d + offset;
                 assert_eq!(f.classify_point(Vec3::new(10.0 - inset, y, 30.0 - inset)).unwrap(), class);
             }
+        }
+    }
+
+    /// The issue #29712 commands: a 1 → 2 → 1 mm round must fit the notched Ø40 rim.
+    #[test]
+    fn variable_radius_on_a_notched_cylinder_rim() {
+        use crate::{BoolOp, boolean, cylinder};
+
+        let cylinder = cylinder(Vec3::ZERO, Vec3::new(0.0, 0.0, 1.0), 20.0, 60.0).unwrap();
+        let notch = box_solid(Vec3::new(-2.4, 17.6, 40.0), Vec3::new(2.4, 22.4, 60.0)).unwrap();
+        let body = boolean(&cylinder, &notch, BoolOp::Cut).unwrap().unwrap();
+        let at = Vec3::new(0.0, -20.0, 60.0);
+        let start = Vec3::new(2.4, 19.8555, 60.0);
+        // Only the circular rim is selected; the notch's three top edges stay sharp.
+        // Both constant limiting radii fit, as does the monotone law in the report.
+        for radius in [1.0, 2.0] {
+            crate::fillet(&body, &[at], radius).unwrap();
+        }
+        let monotone = fillet_variable(&body, at, start, 1.0, 2.0).unwrap();
+        let cornered = fillet_variable_points(&body, at, start, &[(0.0, 1.0), (0.5, 2.0), (1.0, 1.0)], false).unwrap();
+        // The notch takes from the disc, over |x| <= a, the strip between y = y0 and the circle:
+        // cap = a sqrt(R² - a²) + R² asin(a / R) - 2 a y0, over a depth of 20. A round of radius
+        // at most 2 removes material only in the top ring 18 <= rho <= 20, 58 <= z <= 60.
+        let a = 2.4_f64;
+        let cap = a * (400.0 - a * a).sqrt() + 400.0 * (a / 20.0).det_asin() - 2.0 * a * 17.6;
+        let original = std::f64::consts::PI * 400.0 * 60.0 - 20.0 * cap;
+        let ring = std::f64::consts::PI * (400.0 - 324.0) * 2.0;
+        for rounded in [monotone, cornered] {
+            let volume = measure(&rounded).unwrap().volume;
+            assert!(volume > original - ring && volume < original, "{volume}");
+            assert_eq!(rounded.unmeshed_faces(), 0);
         }
     }
 
@@ -762,7 +810,7 @@ mod tests {
             if rr > 0.0 && disc >= 0.0 { p - disc.sqrt() } else { f64::INFINITY }
         };
         let rho = |x: f64, t: f64| {
-            let (c, sn) = (t.cos(), t.sin());
+            let (c, sn) = (t.det_cos(), t.det_sin());
             let (lo, hi, scan) = (x - 1.5 * big, x + 1.5 * big, 400);
             let step = (hi - lo) / scan as f64;
             let (mut best, mut at) = (f64::INFINITY, x);
@@ -790,10 +838,10 @@ mod tests {
             let q = std::f64::consts::PI;
             simpson(
                 |u: f64| {
-                    let t = q / 4.0 * (1.0 - (q * u).cos());
+                    let t = q / 4.0 * (1.0 - (q * u).det_cos());
                     let p = rho(x, t).min(room(x, t));
                     let p = if p.is_finite() { p } else { 0.0 };
-                    0.5 * p * p * q * q / 4.0 * (q * u).sin()
+                    0.5 * p * p * q * q / 4.0 * (q * u).det_sin()
                 },
                 0.0,
                 1.0,
@@ -814,7 +862,7 @@ mod tests {
     /// The 10 x 20 x 30 box's section about its edge x = 10, z = 30: 10 along the top, 30 down
     /// the side.
     fn slab(_x: f64, t: f64) -> f64 {
-        (10.0 / t.cos().max(1e-300)).min(30.0 / t.sin().max(1e-300))
+        (10.0 / t.det_cos().max(1e-300)).min(30.0 / t.det_sin().max(1e-300))
     }
 
     /// The material a right-angled blend with the radius `law` removes along an edge of length L
@@ -859,7 +907,7 @@ mod tests {
         // of the 16 × 16 square at the edge outside the circle about (16, 16): integrated along x.
         let cut = |w: f64| {
             let (r, s, t) = (16.0f64, 16.0f64.min(w), 15.0);
-            let f = |v: f64| 0.5 * (v * (r * r - v * v).max(0.0).sqrt() + r * r * (v / r).clamp(-1.0, 1.0).asin());
+            let f = |v: f64| 0.5 * (v * (r * r - v * v).max(0.0).sqrt() + r * r * (v / r).clamp(-1.0, 1.0).det_asin());
             let s1 = (r - (r * r - (r - t) * (r - t)).sqrt()).min(s);
             t * s1 + r * (s - s1) - (f(r - s1) - f(r - s))
         };
@@ -908,6 +956,145 @@ mod tests {
         // circles, which never fold, built it to 726.53 removed against the union's 332.2).
         let big = RadiusSpline { radii: vec![2.0, 2.0, 40.0, 3.0, 2.0], ..law };
         assert!(matches!(fillet_variable_spline(&b, at, start, &big), Err(KernelError::TooLarge(_))));
+    }
+
+    /// #39682: a smooth radius (6.46, 8.61, 10.22, 5.00) along the free-form side of a pointed
+    /// slab, wide enough to take the whole top. The round's contact line runs past the two
+    /// straight sides, off the top face, over its whole length, and the round was refused for
+    /// lack of room. It is one face, beside the bottom and the three walls: five in all.
+    ///
+    /// The second side has its derivatives rounded to three decimals: it still runs smoothly, but
+    /// its curvature jumps by about 1e-5 per mm at its joints. One face was refused there; the
+    /// round is built in several, so only its volume is asserted.
+    ///
+    /// Expected volume: over each point of the outline the body goes up to the highest of the
+    /// balls there. The ball at a point of the edge has the law's radius `r` at that share of the
+    /// edge's length, and its centre `r` in from the wall and `r` below the top.
+    #[test]
+    fn a_smooth_variable_round_takes_the_whole_top_of_a_pointed_slab() {
+        // The side as a natural cubic spline: at each knot its point and its derivative. The
+        // derivatives solve for a continuous curvature.
+        let side = [
+            (0.0, (101.594, 0.0), (-21.360364086810144, -3.1188158642493278)),
+            (1.0, (80.427, -3.684), (-20.780271826379675, -4.814368271501344)),
+            (1.901, (61.673, -8.459), (-21.406070639260324, -4.7425718479411545)),
+            (3.063, (36.701, -8.487), (-20.17831315719267, 7.350028364363095)),
+            (4.123, (16.175, 1.381), (-20.206943520030375, 4.078881578327678)),
+            (4.879, (0.0, 0.0), (-21.98978220823882, -4.779520154243206)),
+        ];
+        let (round, volume) = whole_top_round(&side);
+        assert_eq!(round.face_count(), 5);
+        let v = measure(&round).unwrap().volume;
+        assert!(rel(v, volume) < 1e-4, "{v} vs {volume}");
+
+        let near = |x: f64| (x * 1e3).round() / 1e3;
+        let jumping = side.map(|(t, at, (dx, dy))| (t, at, (near(dx), near(dy))));
+        let (round, volume) = whole_top_round(&jumping);
+        let v = measure(&round).unwrap().volume;
+        assert!(rel(v, volume) < 1e-4, "curvature jumps: {v} vs {volume}");
+    }
+
+    /// #39682: a smooth radius through two middle points 0.0001 mm apart on a 100 mm edge. The law
+    /// turns in the short piece between them by no more than rounding there allows, so its round is
+    /// first made in one face. That was refused; divided at the joints it builds, as before.
+    #[test]
+    fn a_smooth_round_refused_as_one_face_is_built_in_strips() {
+        let b = box_solid(Vec3::ZERO, Vec3::new(100.0, 40.0, 30.0)).unwrap();
+        let radii = [(0.0, 3.0), (0.5, 4.0), (0.500001, 4.000002), (1.0, 5.0499999)];
+        let f = fillet_variable_points(&b, Vec3::new(50.0, 0.0, 30.0), Vec3::new(0.0, 0.0, 30.0), &radii, true).unwrap();
+        let (v, want) = (fine_volume(&f), removed(&RadiusSpline::through(&radii, true), 100.0));
+        assert!(rel(120_000.0 - v, want) < 1e-3, "{} vs {want}", 120_000.0 - v);
+        assert!(f.validity().is_empty(), "{:?}", f.validity());
+    }
+
+    /// The slab of [`a_smooth_variable_round_takes_the_whole_top_of_a_pointed_slab`] with the
+    /// spline `side` (at each knot its point and its derivative), rounded, and the volume that
+    /// leaves.
+    fn whole_top_round(side: &[(f64, (f64, f64), (f64, f64)); 6]) -> (Body, f64) {
+        use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2};
+        let height = 36.133;
+        let apex = Vec2::new(50.797, -15.987);
+        let point = |i: usize| Vec2::new(side[i].1.0, side[i].1.1);
+        let pieces: Vec<[Vec2; 4]> = (0..5)
+            .map(|i| {
+                let (third, a, b) = ((side[i + 1].0 - side[i].0) / 3.0, side[i].2, side[i + 1].2);
+                let (p, q) = (point(i), point(i + 1));
+                [p, Vec2::new(p.x + a.0 * third, p.y + a.1 * third), Vec2::new(q.x - b.0 * third, q.y - b.1 * third), q]
+            })
+            .collect();
+        let mut segs = vec![Seg2::Line { a: point(5), b: apex }, Seg2::Line { a: apex, b: point(0) }];
+        segs.extend(pieces.iter().map(|p| Seg2::Cubic { p0: p[0], p1: p[1], p2: p[2], p3: p[3] }));
+        let region = Region2 { outer: Loop2 { segs }, holes: vec![] };
+        let one_curve = |a: &Seg2, b: &Seg2| matches!((a, b), (Seg2::Cubic { .. }, Seg2::Cubic { .. }));
+        let slab = crate::extrude_whole_sides(&Plane::XY, &[region], 0.0, height, &one_curve).unwrap().pop().unwrap();
+        assert_eq!(slab.face_count(), 5);
+
+        let radii = [(0.0, 6.457), (1.0 / 3.0, 8.606), (2.0 / 3.0, 10.218), (1.0, 4.995)];
+        let at = Vec3::new(point(1).x, point(1).y, height);
+        let round = fillet_variable_points(&slab, at, Vec3::new(point(0).x, point(0).y, height), &radii, true).unwrap();
+        assert_eq!(round.unmeshed_faces(), 0);
+
+        // The side's points and its directions, evenly in each piece's parameter.
+        let per = 800;
+        let mut edge: Vec<(f64, f64, f64, f64)> = Vec::new();
+        for (i, p) in pieces.iter().enumerate() {
+            for j in usize::from(i > 0)..=per {
+                let t = j as f64 / per as f64;
+                let u = 1.0 - t;
+                let on = |a: f64, b: f64, c: f64, d: f64| u * u * u * a + 3.0 * u * u * t * b + 3.0 * u * t * t * c + t * t * t * d;
+                let along = |a: f64, b: f64, c: f64, d: f64| u * u * (b - a) + 2.0 * u * t * (c - b) + t * t * (d - c);
+                let (dx, dy) = (along(p[0].x, p[1].x, p[2].x, p[3].x), along(p[0].y, p[1].y, p[2].y, p[3].y));
+                let l = cad_geom::det::hypot(dx, dy);
+                edge.push((on(p[0].x, p[1].x, p[2].x, p[3].x), on(p[0].y, p[1].y, p[2].y, p[3].y), dx / l, dy / l));
+            }
+        }
+        let mut length = vec![0.0];
+        for w in edge.windows(2) {
+            length.push(length[length.len() - 1] + cad_geom::det::hypot(w[1].0 - w[0].0, w[1].1 - w[0].1));
+        }
+        let whole = length[length.len() - 1];
+        let law = RadiusSpline::through(&radii, true);
+        // The outline runs counter-clockwise, so its inside is on the left of the direction.
+        let balls: Vec<[f64; 3]> = edge
+            .iter()
+            .zip(&length)
+            .map(|((x, y, dx, dy), l)| {
+                let r = law.eval(l / whole);
+                [x - r * dy, y + r * dx, r]
+            })
+            .collect();
+        // How far below the top the ball `k` reaches over (x, y): its radius right at the wall,
+        // where it touches in one point, and more than that where it is not there.
+        let depth = |k: usize, x: f64, y: f64| {
+            let [a, b, r] = balls[k];
+            let d = r * r - (x - a) * (x - a) - (y - b) * (y - b);
+            r - d.abs().sqrt().copysign(d)
+        };
+        let largest = balls.iter().map(|b| b[2]).fold(0.0, f64::max);
+        // Columns across x; in each, points closer together towards the wall, where the round is
+        // steep: y = top - (top - low) q^2.
+        let (columns, rows, stride) = (300, 100, 20);
+        let (wide, mut volume) = (point(0).x, 0.0);
+        for i in 0..columns {
+            let x = wide * (i as f64 + 0.5) / columns as f64;
+            // The side runs towards smaller x all the way.
+            let k = edge.partition_point(|e| e.0 > x);
+            let (p, q) = (edge[k - 1], edge[k]);
+            let top = p.1 + (q.1 - p.1) * (x - p.0) / (q.0 - p.0);
+            let low = if x <= apex.x { apex.y * x / apex.x } else { apex.y * (wide - x) / (wide - apex.x) };
+            for j in 0..rows {
+                let q = (j as f64 + 0.5) / rows as f64;
+                let y = top - (top - low) * q * q;
+                let least = |ks: &mut dyn Iterator<Item = usize>| {
+                    ks.map(|k| (depth(k, x, y), k)).fold((f64::INFINITY, 0), |a, b| if b.0 < a.0 { b } else { a })
+                };
+                let (_, near) = least(&mut (0..balls.len()).step_by(stride));
+                let (d, _) = least(&mut (near.saturating_sub(stride)..(near + stride + 1).min(balls.len())));
+                assert!(d < largest + 0.05, "no ball over ({x}, {y})");
+                volume += (height - d) * (top - low) * 2.0 * q / rows as f64 * wide / columns as f64;
+            }
+        }
+        (round, volume)
     }
 
     #[test]

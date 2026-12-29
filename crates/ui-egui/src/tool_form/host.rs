@@ -1,6 +1,6 @@
 //! Desktop placement and presentation of a tool's portable title and completion actions.
 use crate::ui_kit;
-pub(crate) use solidcraft_panel_layout::tool::{SecondaryAction, ToolActions, ToolHeader};
+pub(crate) use solidcraft_ui_intent::tool::{SecondaryAction, ToolActions, ToolHeader};
 
 pub(crate) struct ToolHost<'a> {
     pub panel: ui_kit::Panel<'a>,

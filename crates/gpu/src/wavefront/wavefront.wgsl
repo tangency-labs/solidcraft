@@ -23,7 +23,7 @@ struct Triangle {
     a: vec4<f32>, b: vec4<f32>, c: vec4<f32>,
     color: vec4<f32>, // w is emitted radiance multiplier
     brush: vec4<f32>, // positive w: direction, negative w: turned center; abs(w) is cross roughness squared
-    na: vec4<f32>, nb: vec4<f32>, nc: vec4<f32>, // authored opaque corners; na.w holds dielectric F0
+    na: vec4<f32>, nb: vec4<f32>, nc: vec4<f32>, // authored opaque corners; na.w holds dielectric F0, nb.w passive-stage, nc.w certified receiver-front
     glass: vec4<f32>, // if w>0: RGB extinction and IOR. Else xyz stores an opaque coat
 };
 struct Node { lo: vec3<f32>, start: u32, hi: vec3<f32>, count: u32 };
@@ -373,15 +373,34 @@ fn shell_triangle_hit(t:Triangle,o:vec3<f32>,d:vec3<f32>,end:f32,near_shell:bool
     let edge_scale=max(abs(u),max(abs(v),abs(w)));
     let edge_margin=min(abs(u),min(abs(v),abs(w)));
     let carried=any(origin_low!=vec3(0.0));
-    if det==0.0 && !carried {return end;}
-    if !carried {
-        if edge_margin<=8.0e-6*edge_scale {
-            if shell_precise_triangle_distance(t,o,d,vec3(0.0),end)>=end {return end;}
-        } else if min(u,min(v,w))<0.0 && max(u,max(v,w))>0.0 {return end;}
-    }
     var dist=end;
-    if carried {dist=shell_precise_triangle_distance(t,o,d,origin_low,end);}
-    else {dist=(u*a[kz]+v*b[kz]+w*c[kz])/(det*d[kz]);}
+    if camera.optical_upper.y!=0u {
+        // The projected terms subtract two distant O(scene) terms. The edge
+        // uncertainty is absolute in the centered coordinates, not only a
+        // relative fraction of the small projected cross products.
+        let world=max(max(abs(t.a.xyz),max(abs(t.b.xyz),abs(t.c.xyz))),abs(o));
+        let magnitude=max(1.0,max(world.x,max(world.y,world.z)));
+        let projection_error=9.6e-7*magnitude;
+        let projected=max(max(abs(ax),abs(ay)),max(max(abs(bx),abs(by)),max(abs(cx),abs(cy))));
+        let edge_error=4.0*projection_error*(projected+projection_error)+8.0e-6*edge_scale;
+        let use_compensated=carried || det==0.0 || edge_margin<=edge_error;
+        dist=end;
+        if use_compensated {
+            dist=shell_precise_triangle_distance(t,o,d,origin_low,end);
+        } else {
+            if min(u,min(v,w))<0.0 && max(u,max(v,w))>0.0 {return end;}
+            dist=(u*a[kz]+v*b[kz]+w*c[kz])/(det*d[kz]);
+        }
+    } else {
+        if det==0.0 && !carried {return end;}
+        if !carried {
+            if edge_margin<=8.0e-6*edge_scale {
+                if shell_precise_triangle_distance(t,o,d,vec3(0.0),end)>=end {return end;}
+            } else if min(u,min(v,w))<0.0 && max(u,max(v,w))>0.0 {return end;}
+        }
+        if carried {dist=shell_precise_triangle_distance(t,o,d,origin_low,end);}
+        else {dist=(u*a[kz]+v*b[kz]+w*c[kz])/(det*d[kz]);}
+    }
     if dist>EPS && dist<end {return dist;}
     if near_shell && dist>=0.0 && dist<end {
         let orientation=dot(cross(t.b.xyz-t.a.xyz,t.c.xyz-t.a.xyz),d);

@@ -1,6 +1,7 @@
 //! A pattern of a suppressed feature has nothing to copy (#42): its copies go too, and the
 //! pattern says so.
 
+use cad_geom::det::DetMath;
 use serde_json::Value;
 use solidcraft_derive::json;
 use solidcraft_geom::prelude::*;
@@ -20,7 +21,7 @@ fn volume(s: &Session, body: &str) -> f64 {
 
 #[test]
 fn suppressing_a_patterned_feature_removes_its_copies() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     let script: Value =
         serde_json::from_str(include_str!(concat!(env!("OUT_DIR"), "/package-inputs/examples/acceptance/sensor_enclosure.json"))).unwrap();
     s.run_script(&script).unwrap();
@@ -39,7 +40,7 @@ fn suppressing_a_patterned_feature_removes_its_copies() {
 
 #[test]
 fn enclosure_datums_follow_wall_height_and_board_depth_with_material_proofs() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     let script: Value =
         serde_json::from_str(include_str!(concat!(env!("OUT_DIR"), "/package-inputs/examples/acceptance/sensor_enclosure.json"))).unwrap();
     s.run_script(&script).unwrap();
@@ -89,7 +90,7 @@ fn enclosure_datums_follow_wall_height_and_board_depth_with_material_proofs() {
         assert!(lid.contains(cad_values::Vec3::new(-31.5, -28.5, 32.)));
     };
     assert_material(&s);
-    let reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    let reopened = crate::session_new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
     assert!(reopened.model.results.iter().all(|result| result.error.is_none()));
     assert_material(&reopened);
 }
@@ -100,7 +101,7 @@ fn enclosure_arc_extinction_keeps_a_real_sharp_inner_lip_after_resize_and_reopen
     use solidcraft_doc::FeatureKind;
     use solidcraft_sketch::CurveKind;
 
-    let mut s = Session::default();
+    let mut s = crate::session();
     let script: Value =
         serde_json::from_str(include_str!(concat!(env!("OUT_DIR"), "/package-inputs/examples/acceptance/sensor_enclosure.json"))).unwrap();
     s.run_script(&script).unwrap();
@@ -177,7 +178,7 @@ fn enclosure_arc_extinction_keeps_a_real_sharp_inner_lip_after_resize_and_reopen
         // Only the outer arcs incur chord error: their tolerance-wide boundary
         // strip bounds the volume error without changing CAD or export tolerances.
         let actual_tol = 1e-6_f64.max(ring[0].size() * 1e-6);
-        let discretization_bound = height * (arc_perimeter * actual_tol + std::f64::consts::PI * actual_tol.powi(2));
+        let discretization_bound = height * (arc_perimeter * actual_tol + std::f64::consts::PI * actual_tol.det_powi(2));
         let measured = precise_ring.measure().volume.abs();
         assert!(
             (measured - analytic_volume).abs() <= discretization_bound,
@@ -204,7 +205,7 @@ fn enclosure_arc_extinction_keeps_a_real_sharp_inner_lip_after_resize_and_reopen
     };
     check(&s);
     let saved = s.doc.to_json();
-    let reopened = Session::new(solidcraft_doc::Document::from_json(&saved).unwrap());
+    let reopened = crate::session_new(solidcraft_doc::Document::from_json(&saved).unwrap());
     check(&reopened);
     assert_eq!(reopened.doc.to_json(), saved);
 }

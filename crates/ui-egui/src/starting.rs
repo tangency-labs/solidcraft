@@ -196,7 +196,8 @@ impl<R: Send + 'static> Worker<R> {
         Self::spawn_with_wake(name, move || wake.request_repaint(), work)
     }
 
-    fn spawn_with_wake(name: &str, wake: impl FnOnce() + Send + 'static, work: impl FnOnce() -> R + Send + 'static) -> std::io::Result<Self> {
+    /// Like [`Self::spawn`], with a custom wake called after the result is available to [`Self::poll`].
+    pub fn spawn_with_wake(name: &str, wake: impl FnOnce() + Send + 'static, work: impl FnOnce() -> R + Send + 'static) -> std::io::Result<Self> {
         let (send, done) = std::sync::mpsc::channel();
         std::thread::Builder::new().name(name.to_owned()).spawn(move || {
             let _ = send.send(work());
@@ -220,7 +221,16 @@ impl<R: Send + 'static> Worker<R> {
     /// Wait up to `limit` for the work to end (the app is closing: the GPU must not go away under
     /// a compile). Whether it ended in time; its result is dropped.
     pub fn wait(&self, limit: std::time::Duration) -> bool {
-        !matches!(self.done.recv_timeout(limit), Err(std::sync::mpsc::RecvTimeoutError::Timeout))
+        !matches!(self.wait_for(limit), Poll::Running)
+    }
+
+    /// Wait up to `limit` for the work's result: [`Poll::Running`] when it isn't done in time.
+    pub fn wait_for(&self, limit: std::time::Duration) -> Poll<R> {
+        match self.done.recv_timeout(limit) {
+            Ok(result) => Poll::Done(result),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Poll::Running,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Poll::Failed,
+        }
     }
 }
 

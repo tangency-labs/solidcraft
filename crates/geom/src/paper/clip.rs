@@ -23,6 +23,7 @@
 //!   whole here, and [`GridItem::Picture`](super::grid::GridItem::Picture) gives its writer the clip
 //!   to cut it at. Text isn't supported yet.
 
+use cad_geom::det::DetMath;
 use std::f64::consts::TAU;
 
 use super::{Budget, Clip, Dashes, Group, Invalid, Item, RECORD_LIMIT, Result, meet};
@@ -201,13 +202,13 @@ fn arc_angles(clip: Clip, center: Vec2, radius: f64) -> Vec<f64> {
             for x in [min.x, max.x] {
                 let c = (x - center.x) / radius;
                 if meets(c) {
-                    angles.extend(if touches(c) { vec![c.signum().acos()] } else { vec![c.acos(), -c.acos()] });
+                    angles.extend(if touches(c) { vec![c.signum().det_acos()] } else { vec![c.det_acos(), -c.det_acos()] });
                 }
             }
             for y in [min.y, max.y] {
                 let s = (y - center.y) / radius;
                 if meets(s) {
-                    angles.extend(if touches(s) { vec![s.signum().asin()] } else { vec![s.asin(), std::f64::consts::PI - s.asin()] });
+                    angles.extend(if touches(s) { vec![s.signum().det_asin()] } else { vec![s.det_asin(), std::f64::consts::PI - s.det_asin()] });
                 }
             }
             angles
@@ -220,7 +221,7 @@ fn arc_angles(clip: Clip, center: Vec2, radius: f64) -> Vec<f64> {
             }
             // The cosine rule: the angle at `center` between `other` and either crossing. Circles within
             // EPS of touching, either side, only touch: one angle there.
-            let half = ((radius * radius + d * d - r * r) / (2.0 * radius * d)).clamp(-1.0, 1.0).acos();
+            let half = ((radius * radius + d * d - r * r) / (2.0 * radius * d)).clamp(-1.0, 1.0).det_acos();
             if (radius + r - d).abs().min((d - (radius - r).abs()).abs()) <= EPS {
                 return vec![apart.angle() + half];
             }
@@ -252,7 +253,9 @@ pub(super) fn clipped_in(group: &Group, clip: &Clip, mut budget: Option<&mut Bud
             }
             Item::Text(_) => return Err(Invalid("not supported yet: text in a clipped object (#4890 A8)")),
             Item::Picture(picture) => {
-                if clip.meets(&picture.rect) {
+                // A picture with its own clip is cut to that in place of its object's, as the grid
+                // cuts it: it stays while that window meets it.
+                if picture.clip.as_ref().unwrap_or(clip).meets(&picture.rect) {
                     charge(budget.as_deref_mut(), item.records())?;
                     items.push(item.clone());
                 }

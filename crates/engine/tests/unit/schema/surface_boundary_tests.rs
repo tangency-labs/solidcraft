@@ -29,7 +29,21 @@ fn square(s: &mut Session) -> [String; 4] {
 fn schemas_and_the_key_check_agree() {
     assert_keys(
         input_schema_for::<BoundaryParams>(),
-        &["body_name", "body_names", "continuity", "crown", "curves", "name", "operation", "participants", "samples", "sketch", "u", "v"],
+        &[
+            "body_name",
+            "body_names",
+            "continuity",
+            "crown",
+            "curves",
+            "name",
+            "omit_construction",
+            "operation",
+            "participants",
+            "samples",
+            "sketch",
+            "u",
+            "v",
+        ],
     );
 }
 
@@ -38,7 +52,7 @@ fn schemas_and_the_key_check_agree() {
 /// sketch, with no curves to name).
 #[test]
 fn strict_keeps_todays_errors() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     let [a, b, ..] = square(&mut s);
     let many: Vec<Value> = (0..33).map(|_| json!(a)).collect();
     let point = json!([0, 0, 0]);

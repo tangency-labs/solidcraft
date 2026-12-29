@@ -8,6 +8,7 @@
 //! answer, which a rigid chassis makes exact. The tilt that tips the assembly is the angle
 //! from vertical about the nearest edge, `atan(margin / height)`.
 
+use cad_geom::det::DetMath;
 use serde_json::Value;
 
 use super::CommandSpec;
@@ -71,7 +72,14 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
     if let (Some(pl), Some(raw)) = (params.payload.as_ref(), p.get("payload")) {
         let mass = pl.mass_kg;
         if !(mass.is_finite() && mass > 0.0 && mass < 1e12) {
-            return Err(bad(CMD, "`payload.mass_kg` must be a positive number of kg"));
+            return Err(bad(
+                CMD,
+                if mass.is_finite() && mass > 0.0 {
+                    "`payload.mass_kg` must be a number of kg above 0 and below 1e12"
+                } else {
+                    "`payload.mass_kg` must be a positive number of kg"
+                },
+            ));
         }
         let occurrence = match (&pl.occurrence, raw.get("occurrence")) {
             (Some(_), Some(v)) => Some(occurrence_id(s, Some(v), CMD)?),
@@ -253,7 +261,7 @@ fn distance_to_segment(p: [f64; 2], a: [f64; 2], b: [f64; 2]) -> (f64, bool) {
     let t = (ap[0] * ab[0] + ap[1] * ab[1]) / len2;
     let clamped = t.clamp(0.0, 1.0);
     let q = [a[0] + ab[0] * clamped, a[1] + ab[1] * clamped];
-    let d = ((p[0] - q[0]).powi(2) + (p[1] - q[1]).powi(2)).sqrt();
+    let d = ((p[0] - q[0]).det_powi(2) + (p[1] - q[1]).det_powi(2)).sqrt();
     (d, (0.0..=1.0).contains(&t))
 }
 
@@ -291,7 +299,7 @@ fn tip_about(
         return None;
     }
     let about = [polygon[i], polygon[(i + 1) % polygon.len()]];
-    Some(TipInfo { about, angle_deg: (margin / height).atan().to_degrees() })
+    Some(TipInfo { about, angle_deg: (margin / height).det_atan().to_degrees() })
 }
 
 /// Warnings about the contacts' own shape: standing on a line, or not level.

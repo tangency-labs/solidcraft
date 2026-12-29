@@ -33,6 +33,7 @@ use crate::geom::certified::{
 use crate::geom::extent1d::Extent1d;
 use crate::geom::vector3d::{Point3, Vec3};
 use crate::kernel::Kernel;
+use crate::nurbs::b_spline_curve::p1::Ends;
 use crate::nurbs::crv_common::DEFAULT_ANGLE_TOL;
 
 const OP_ARC: &str = "curve::arc::Ellipse::arc";
@@ -351,6 +352,192 @@ pub fn curves_meet(k: &Kernel, a: &Curve, b: &Curve, tol: f64) -> Result<Verdict
     Ok(distance(ea.end, eb.start).at_most(tol))
 }
 
+/// Whether another curve than `i` and `j` starts or ends where `i` ends and `j` starts, to
+/// `tol`: loops of one region that touch there. `ends` are the curves' ends ([`Curve::ends`]).
+/// A distance too near `tol` to tell counts as one.
+#[must_use]
+pub fn others_at_joint(ends: &[Ends], i: usize, j: usize, tol: f64) -> bool {
+    let Some(joint) = ends.get(i).map(|e| e.end) else {
+        return false;
+    };
+    let there = |p: Point3| distance(p, joint).at_most(tol) != Verdict::No;
+    ends.iter()
+        .enumerate()
+        .any(|(x, e)| (x != i && there(e.end)) || (x != j && there(e.start)))
+}
+
+/// A straight or round piece of a flat profile, for [`cuts_where_touching`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum FlatPiece<'a> {
+    /// The line from the first point to the second.
+    Line([Point3; 2]),
+    /// The arc.
+    Arc(&'a ArcDefinition),
+}
+
+/// A point inside a piece where another touches it ([`cuts_where_touching`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Cut {
+    /// Where on the piece: the length from a line's start, or the arc's angle, between its start
+    /// and its end.
+    pub at: f64,
+    /// The point.
+    pub point: Point3,
+}
+
+/// Where two pieces touch: the point, and how near it one lies within the tolerance of the
+/// other, so that an end of either there is that point to the tolerance.
+struct Touch {
+    point: Point3,
+    reach: f64,
+}
+
+/// Where a piece holds a point of its line or circle.
+enum Held {
+    /// At this end of the piece.
+    End(Point3),
+    /// Inside it.
+    Inside,
+    /// Past its ends.
+    Not,
+}
+
+impl FlatPiece<'_> {
+    fn ends(&self) -> Result<[Point3; 2]> {
+        Ok(match self {
+            Self::Line(ends) => *ends,
+            Self::Arc(a) => [a.point_at(a.start)?, a.point_at(a.end)?],
+        })
+    }
+
+    /// The point of its line or circle nearest to `p`, an arc's angle there from its start on.
+    fn nearest(&self, p: Point3) -> Result<Cut> {
+        Ok(match self {
+            Self::Line([start, end]) => {
+                let way = (*end - *start).unitize()?;
+                let along = (p - *start).dot(way);
+                Cut {
+                    at: along,
+                    point: *start + along * way,
+                }
+            }
+            Self::Arc(a) => {
+                let mut along = (a.angle_of(p)? - a.start) % TAU;
+                if along < 0.0 {
+                    along += TAU;
+                }
+                let at = a.start + along;
+                Cut {
+                    at,
+                    point: a.point_at(at)?,
+                }
+            }
+        })
+    }
+
+    fn holds(&self, touch: &Touch) -> Result<Held> {
+        for end in self.ends()? {
+            if (end - touch.point).length() <= touch.reach {
+                return Ok(Held::End(end));
+            }
+        }
+        let at = self.nearest(touch.point)?.at;
+        let (first, last) = match self {
+            Self::Line([start, end]) => (0.0, (*end - *start).length()),
+            Self::Arc(a) => (a.start, a.end),
+        };
+        Ok(if at > first && at < last {
+            Held::Inside
+        } else {
+            Held::Not
+        })
+    }
+
+    /// Where the line or circle of `self` touches that of `other`, to `tol`: one of them a
+    /// circle, and the two tangent. Within the reach, `sqrt (2 tol / k)` with `k` how much more
+    /// the one bends than the other, they part by less than `tol`.
+    fn touches(&self, other: &Self, tol: f64) -> Result<Option<Touch>> {
+        let touch = |point: Point3, bend: f64, most: f64| Touch {
+            point,
+            reach: (2.0 * tol / bend).sqrt().min(most),
+        };
+        Ok(match (self, other) {
+            (Self::Line(_), Self::Line(_)) => None,
+            (Self::Arc(_), Self::Line(_)) => return other.touches(self, tol),
+            (Self::Line(_), Self::Arc(a)) => {
+                let foot = self.nearest(a.centre)?.point;
+                let out = foot - a.centre;
+                let level = out.dot(a.axis.unitize()?).abs() <= tol;
+                (level && (out.length() - a.radius).abs() <= tol)
+                    .then(|| touch(foot, 1.0 / a.radius, 0.5 * a.radius))
+            }
+            (Self::Arc(a), Self::Arc(b)) => {
+                let across = b.centre - a.centre;
+                let apart = across.length();
+                let (sum, less) = (a.radius + b.radius, (a.radius - b.radius).abs());
+                if apart <= tol || across.dot(a.axis.unitize()?).abs() > tol {
+                    return Ok(None);
+                }
+                let least = 0.5 * a.radius.min(b.radius);
+                let way = across / apart;
+                if (apart - sum).abs() <= tol {
+                    let bend = 1.0 / a.radius + 1.0 / b.radius;
+                    Some(touch(a.centre + a.radius * way, bend, least))
+                } else if (apart - less).abs() <= tol {
+                    let bend = (1.0 / a.radius - 1.0 / b.radius).abs();
+                    let out = if a.radius > b.radius { way } else { -way };
+                    Some(touch(a.centre + a.radius * out, bend, least))
+                } else {
+                    None
+                }
+            }
+        })
+    }
+}
+
+/// Where each of `pieces`, the lines and arcs round one flat region (`None` for any other
+/// curve), is touched inside by another of them, to `tol`: the points to cut it at so that the
+/// region's outline has a vertex wherever it touches itself, in order along the piece. Where the
+/// other piece ends there already, the cut is at that end.
+///
+/// # Errors
+///
+/// Those of the arcs' placements.
+pub fn cuts_where_touching(pieces: &[Option<FlatPiece<'_>>], tol: f64) -> Result<Vec<Vec<Cut>>> {
+    let mut cuts: Vec<Vec<Cut>> = vec![Vec::new(); pieces.len()];
+    for (i, a) in pieces.iter().enumerate() {
+        for (j, b) in pieces.iter().enumerate().skip(i + 1) {
+            let (Some(a), Some(b)) = (a, b) else {
+                continue;
+            };
+            let Some(touch) = a.touches(b, tol)? else {
+                continue;
+            };
+            let point = match (a.holds(&touch)?, b.holds(&touch)?) {
+                (Held::Not, _) | (_, Held::Not) | (Held::End(_), Held::End(_)) => continue,
+                (Held::End(p), Held::Inside) | (Held::Inside, Held::End(p)) => p,
+                (Held::Inside, Held::Inside) => touch.point,
+            };
+            for (piece, x) in [(a, i), (b, j)] {
+                if !matches!(piece.holds(&touch)?, Held::Inside) {
+                    continue;
+                }
+                let cut = piece.nearest(point)?;
+                if let Some(list) = cuts.get_mut(x) {
+                    let again = |c: &Cut| (c.point - cut.point).length() <= touch.reach;
+                    if !list.iter().any(again) {
+                        list.push(cut);
+                    }
+                }
+            }
+        }
+    }
+    for list in &mut cuts {
+        list.sort_by(|a, b| a.at.total_cmp(&b.at));
+    }
+    Ok(cuts)
+}
+
 /// Whether `p` lies within `tol` of the point of `circle` at angle `t` (given within
 /// `t_bound`), certified: the distance's rounding plus
 /// [`ArcDefinition::point_at_bounded`]'s.
@@ -403,6 +590,8 @@ pub enum Join {
     /// longest piece (the first of those longer than the others by no more than the
     /// tolerance at the rim).
     ClosedAtMiddleOfLongest,
+    /// The full circle, its seam where the run starts.
+    ClosedAtRunStart,
 }
 
 /// The one arc of a run of arcs on one circle, end to end, on the first piece's circle
@@ -479,6 +668,7 @@ pub fn join_arcs(
     let (start, end) = match join {
         Join::Open => (first.start, total),
         Join::ClosedAtFrameStart => (0.0, TAU),
+        Join::ClosedAtRunStart => (first.start, first.start + TAU),
         Join::ClosedAtMiddleOfLongest => {
             // The first piece unless another is proved longer at the rim than the
             // tolerance: pieces equal to within it keep the earliest.
@@ -511,8 +701,84 @@ pub fn join_arcs(
         end,
         ..*first
     };
+    let joined = match (join, run.first(), run.last()) {
+        (Join::Open, Some(a), Some(z)) => {
+            let (s, e) = (a.curve().ends(k)?.start, z.curve().ends(k)?.end);
+            // Proved apart from one of the run's ends, beyond the running angle's error and
+            // the point's rounding ([`at_angle`] at no tolerance): moved to meet both.
+            let apart = at_angle(&joined, start, 0.0, s, 0.0)? == Verdict::No
+                || at_angle(&joined, end, total_bound, e, 0.0)? == Verdict::No;
+            if apart {
+                through_ends(&joined, s, e, &arcs, tol)?.unwrap_or(joined)
+            } else {
+                joined
+            }
+        }
+        _ => joined,
+    };
     let curve = Ellipse::arc(k, &joined)?;
     Ok((joined, curve))
+}
+
+/// The open arc `joined` moved to run from `s` to `e`, the ends of the run it joins, where
+/// every piece of the run is proved on its circle to `tol` ([`arcs_on_one_circle`]); `None`
+/// otherwise (the run then joins as before, on the first piece's circle), and for ends within
+/// `tol` of each other. [`join_arcs`] asks only for a joined arc proved apart from one of the
+/// run's ends: a join of pieces of one circle stays exactly as it was. On the first piece's circle, the
+/// joined arc ends where the running angle reaches: each piece is held to `tol` there, so two
+/// arcs of nearly one circle join into one that ends up to `tol` from the curve after them, a
+/// gap the profile never had and that a body swept from it fails its check over (#29629).
+/// Its centre moves along the chord's direction to the chord's bisector, its radius to the
+/// centre's distance from `s`, its axis and reference kept; its sweep is the one between the
+/// ends nearest `joined`'s.
+///
+/// # Errors
+///
+/// Those of [`ArcDefinition::placement`] and [`arcs_on_one_circle`].
+fn through_ends(
+    joined: &ArcDefinition,
+    s: Point3,
+    e: Point3,
+    pieces: &[&ArcDefinition],
+    tol: f64,
+) -> Result<Option<ArcDefinition>> {
+    let chord = e - s;
+    let length = chord.length();
+    if length.is_nan() || length <= tol {
+        return Ok(None);
+    }
+    let along = chord * (1.0 / length);
+    let middle = s + chord * 0.5;
+    let centre = joined.centre + along * (middle - joined.centre).dot(along);
+    let radius = (s - centre).length();
+    let frame = joined.placement()?;
+    let (x, y) = (frame.x_axis(), frame.y_axis());
+    let angle = |p: Point3| det::atan2((p - centre).dot(y), (p - centre).dot(x));
+    let start = angle(s);
+    let mut sweep = angle(e) - start;
+    let want = joined.sweep();
+    while sweep - want > PI {
+        sweep -= TAU;
+    }
+    while want - sweep > PI {
+        sweep += TAU;
+    }
+    if !(radius.is_finite() && sweep > 0.0 && sweep <= TAU) {
+        return Ok(None);
+    }
+    let moved = ArcDefinition {
+        centre,
+        radius,
+        start,
+        end: start + sweep,
+        ..*joined
+    };
+    for piece in pieces {
+        if !arcs_on_one_circle(&moved, piece, tol)?.circle.is_yes() {
+            return Ok(None);
+        }
+    }
+    Ok(Some(moved))
 }
 
 #[cfg(test)]
@@ -907,6 +1173,62 @@ mod tests {
         let ends = e.base().ends().unwrap();
         assert!(near(ends.start, def(0.0, 1.0).point_at(0.25).unwrap()));
         assert!(near(ends.end, def(0.0, 1.0).point_at(2.5).unwrap()));
+    }
+
+    /// #29629: two arcs of nearly one circle (centres 6.4e-6 apart, radii 0.5 and 0.5000059,
+    /// from an imported drawing) join into an arc from the first's start to the second's end,
+    /// to rounding, both proved on its circle to the tolerance. On the first's circle, the
+    /// arc ended 5.7e-6 from the second's end, where the next curve of the profile starts.
+    #[test]
+    fn an_open_run_of_nearly_one_circle_joins_end_to_end() {
+        let k = Kernel::default();
+        // As drawn, and moved 1e6 mm along x, where the rounding is a million times larger
+        // but still far under the 5.7e-6 gap.
+        for shift in [0.0, 1e6] {
+            let arc = |c: [f64; 2], radius: f64, from: f64, to: f64| ArcDefinition {
+                centre: Point3::new(c[0] + shift, c[1], 0.0),
+                axis: Vec3::new(0.0, 0.0, 1.0),
+                reference: Vec3::new(1.0, 0.0, 0.0),
+                radius,
+                start: from.to_radians(),
+                end: to.to_radians(),
+            };
+            let a = arc(
+                [-5.930429996274423, -22.47064000154307],
+                0.4999999868724225,
+                314.9999998231548,
+                359.99999896937163,
+            );
+            let b = arc(
+                [-5.930435892062919, -22.470642463827772],
+                0.5000058826669371,
+                0.00028112310683724997,
+                52.775691578052836,
+            );
+            let tol = 1e-5;
+            let run = pieces(&k, &[a, b]);
+            let (joined, e) = join_arcs(&k, &run, Join::Open, tol).unwrap();
+            let ends = e.base().ends().unwrap();
+            let (s, z) = (a.point_at(a.start).unwrap(), b.point_at(b.end).unwrap());
+            let close = 1e-13 * (1.0 + shift);
+            assert!(
+                (ends.start - s).length() < close,
+                "{shift}: {:?} {s:?}",
+                ends.start
+            );
+            assert!(
+                (ends.end - z).length() < close,
+                "{shift}: {:?} {z:?}",
+                ends.end
+            );
+            for piece in [a, b] {
+                assert!(arcs_on_one_circle(&joined, &piece, tol)
+                    .unwrap()
+                    .circle
+                    .is_yes());
+            }
+            assert!((joined.sweep() - (b.end + TAU - a.start)).abs() < 1e-5);
+        }
     }
 
     #[test]

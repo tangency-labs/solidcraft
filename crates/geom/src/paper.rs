@@ -169,6 +169,8 @@ pub enum ObjectKind {
     FeatureFrame,
     /// A GD&T datum feature: its boxed letters, with the leader to its filled triangle.
     DatumFeature,
+    /// A weld symbol's strokes, fills, lettering and its leader to what it welds.
+    WeldAnnotation,
     /// An export's provenance stamp: the line naming the design version it was made from, drawn
     /// only into an exported file, never on the sheet page.
     Provenance,
@@ -198,6 +200,7 @@ impl ObjectKind {
             ObjectKind::PlacedSymbol => "PLACED_SYMBOL",
             ObjectKind::FeatureFrame => "FEATURE_FRAME",
             ObjectKind::DatumFeature => "DATUM_FEATURE",
+            ObjectKind::WeldAnnotation => "WELD_ANNOTATION",
             ObjectKind::Provenance => "PROVENANCE",
         }
     }
@@ -218,7 +221,8 @@ impl ObjectKind {
             | ObjectKind::ViewLabel
             | ObjectKind::Balloon
             | ObjectKind::FeatureFrame
-            | ObjectKind::DatumFeature => 3,
+            | ObjectKind::DatumFeature
+            | ObjectKind::WeldAnnotation => 3,
             ObjectKind::Note => match of {
                 DrawnFor::View => 3,
                 DrawnFor::Sheet => 5,
@@ -283,6 +287,9 @@ pub struct Picture {
     pub rect: Aabb2,
     /// Above 0, up to 1 (as its pixels are).
     pub opacity: f64,
+    /// What its pixels are cut to in place of its object's clip, as a detail view's window cuts them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clip: Option<Clip>,
 }
 
 impl Picture {
@@ -530,7 +537,7 @@ impl Scene {
                     }
                 }
                 Item::Text(_) => {}
-                Item::Picture(Picture { rect, opacity, .. }) => {
+                Item::Picture(Picture { rect, opacity, clip, .. }) => {
                     let within = |v: f64| v.abs() <= MAX_COORDINATE_MM;
                     let corners = [rect.min.x, rect.min.y, rect.max.x, rect.max.y];
                     require(
@@ -538,6 +545,7 @@ impl Scene {
                         "a picture's rectangle is within 1e5 mm and above 0 on each side",
                     )?;
                     require(*opacity > 0.0 && *opacity <= 1.0, "a picture's opacity is above 0 and at most 1")?;
+                    clip.iter().try_for_each(Clip::check)?;
                 }
             }
         }

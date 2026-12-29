@@ -1,4 +1,5 @@
 #![allow(clippy::unwrap_used, clippy::panic)]
+use cad_geom::det::DetMath;
 use serde_json::Value;
 use solidcraft_derive::json;
 use solidcraft_doc::{Document, FeatureKind, ProfileSel};
@@ -11,7 +12,7 @@ fn run(session: &mut Session, command: &str, params: Value) -> Value {
 }
 
 fn rounded_offset(radius: f64) -> (Session, u64, String, String) {
-    let mut session = Session::default();
+    let mut session = crate::session();
     run(&mut session, "sketch.create", json!({"plane":"XY","name":"Rounded"}));
     let sketch = session.active_sketch.unwrap();
     run(&mut session, "sketch.rectangle.two_point", json!({"p0":[-37.-radius,-32.-radius],"p1":[37.+radius,32.+radius]}));
@@ -46,14 +47,14 @@ fn a_pick_of_an_offset_loop_and_a_drawn_loop_saves_sides_for_the_drawn_loop() {
     let extrusion =
         run(&mut session, "solid.extrude", json!({"sketch":sketch,"profiles":[0, 1],"distance":2,"name":"Both"}))["feature"].as_u64().unwrap();
     healthy(&session);
-    let Some(FeatureKind::Extrude { profiles: ProfileSel::Curves { loops, sides }, .. }) = session.doc.feature(extrusion).map(|f| &f.kind) else {
+    let Some(FeatureKind::Extrude { profiles: ProfileSel::Curves { loops, sides, .. }, .. }) = session.doc.feature(extrusion).map(|f| &f.kind) else {
         panic!("saved as {:?}", session.doc.feature(extrusion).map(|f| &f.kind));
     };
     assert_eq!((loops.len(), sides.len()), (2, 2), "one list of sides per loop: {sides:?}");
     assert_eq!(sides.iter().filter(|sided| sided.is_empty()).count(), 1, "the offset loop has no sides: {sides:?}");
     let drawn = sides.iter().find(|sided| !sided.is_empty()).cloned().unwrap();
     let saved = session.doc.to_json();
-    let reopened = Session::new(Document::from_json(&saved).unwrap());
+    let reopened = crate::session_new(Document::from_json(&saved).unwrap());
     healthy(&reopened);
     assert_eq!(reopened.doc.to_json(), saved);
     // Breaking the offset renames the curves of its loop: that loop stays without sides, and the
@@ -78,13 +79,16 @@ fn legacy_offset_capture_persists_reserved_curves_without_a_transient_associatio
     assert_eq!(reserved.len(), 8);
     raw.offsets[0].topology = None;
     document.format = "solidcraft/11".into();
-    let mut session = Session::new(Document::from_json(&document.to_json()).unwrap());
+    let mut session = crate::session_new(Document::from_json(&document.to_json()).unwrap());
     assert!(session.doc.sketch(sketch).unwrap().offsets[0].topology.is_none());
     let state = session.model.state();
     let solved = state.sketch(sketch).unwrap();
     assert!(solved.sketch.offsets[0].topology.is_some(), "legacy upgrade belongs only to the evaluated copy");
-    let index =
-        solidcraft_doc::profile_selection_indices(solved, &ProfileSel::Curves { loops: vec![reserved.clone()], sides: Vec::new() }).unwrap()[0];
+    let index = solidcraft_doc::profile_selection_indices(
+        solved,
+        &ProfileSel::Curves { loops: vec![reserved.clone()], sides: Vec::new(), holes: Vec::new() },
+    )
+    .unwrap()[0];
     let extrusion = run(&mut session, "solid.extrude", json!({"sketch":sketch,"profiles":[index],"distance":2,"name":"Legacy inner"}))["feature"]
         .as_u64()
         .unwrap();
@@ -102,7 +106,7 @@ fn legacy_offset_capture_persists_reserved_curves_without_a_transient_associatio
         session.model.state().bodies.last().unwrap().mesh().bounds()
     );
     let saved = session.doc.to_json();
-    let mut reopened = Session::new(Document::from_json(&saved).unwrap());
+    let mut reopened = crate::session_new(Document::from_json(&saved).unwrap());
     healthy(&reopened);
     assert_eq!(reopened.doc.to_json(), saved);
     assert!(reopened.doc.sketch(sketch).unwrap().offsets[0].topology.is_none());
@@ -162,7 +166,7 @@ fn pasted_offset_boundary_has_scoped_identity_and_independent_dimensions_and_mat
     );
     assert_eq!(session.doc.materials.get(&source_body).map(String::as_str), Some("Brass"));
     assert_eq!(session.doc.materials.get(&copied_body).map(String::as_str), Some("Aluminum"));
-    let reopened = Session::new(Document::from_json(&session.doc.to_json()).unwrap());
+    let reopened = crate::session_new(Document::from_json(&session.doc.to_json()).unwrap());
     healthy(&reopened);
     assert!((volume(&reopened, extrusion) - sharp).abs() < 1e-6);
     assert!((volume(&reopened, copied_extrusion) - rounded).abs() < 0.002);
@@ -184,7 +188,7 @@ fn offsets_of_a_design_saved_before_closed_picks_joined_replay_as_saved() {
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures");
     let path = dir.join("sketch-offsets-0.46.2.sc");
     let saved: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-    let mut session = Session::default();
+    let mut session = crate::session();
     run(&mut session, "doc.open", json!({"path": path.to_string_lossy()}));
     healthy(&session);
 
@@ -240,12 +244,12 @@ fn offsets_of_a_design_saved_before_closed_picks_joined_replay_as_saved() {
     // round adds in a corner. Cap is the part above the top line of the circle of the arc's centre
     // and radius less gap. Ring is the rectangle less the one offset inwards all round.
     let solids = |session: &Session, gap: f64| {
-        let radius = (10f64.powi(2) + 6.2f64.powi(2)) / (2. * 6.2);
+        let radius = (10f64.det_powi(2) + 6.2f64.det_powi(2)) / (2. * 6.2);
         let below = radius - 6.2;
         let r = radius - gap;
         let frame = 400. - (20. - 2. * gap) * (20. - gap) + (1. - std::f64::consts::FRAC_PI_4) * 0.25;
-        let cap = r * r * (below / r).acos() - below * (r * r - below * below).sqrt();
-        let ring = 400. - (20. - 2. * gap).powi(2);
+        let cap = r * r * (below / r).det_acos() - below * (r * r - below * below).sqrt();
+        let ring = 400. - (20. - 2. * gap).det_powi(2);
         for (name, area) in [("Frame", frame), ("Cap", cap), ("Ring", ring)] {
             let body = session.model.state().bodies.iter().find(|b| b.name == name).unwrap().clone();
             let volume = solidcraft_kernel::measure(&body.body).unwrap().volume;
@@ -262,7 +266,7 @@ fn offsets_of_a_design_saved_before_closed_picks_joined_replay_as_saved() {
     assert_eq!(names(&session), recorded);
 
     // Saved and opened again, or a sketch opened for editing and finished, it is the same.
-    let mut reopened = Session::new(Document::from_json(&session.doc.to_json()).unwrap());
+    let mut reopened = crate::session_new(Document::from_json(&session.doc.to_json()).unwrap());
     healthy(&reopened);
     assert_eq!(replays_as_saved(&reopened), unjoined);
     assert_eq!(names(&reopened), recorded);

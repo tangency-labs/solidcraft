@@ -1,4 +1,5 @@
 use super::*;
+use cad_geom::det::DetMath;
 use solidcraft_engine::geom::prelude::*;
 
 /// A sphere mesh of about `2 n²` triangles, each corner its own point.
@@ -6,9 +7,12 @@ fn sphere(n: u32) -> Arc<Mesh> {
     use cad_values::Vec3;
     let at = |i: u32, j: u32| {
         let (t, p) = (std::f64::consts::PI * f64::from(i) / f64::from(n), std::f64::consts::TAU * f64::from(j) / f64::from(2 * n));
-        let (st, sp, cp) =
-            (if i == 0 || i == n { 0.0 } else { t.sin() }, if j == 2 * n { 0.0 } else { p.sin() }, if j == 2 * n { 1.0 } else { p.cos() });
-        Vec3::new(50.0 * st * cp, 50.0 * st * sp, 50.0 * t.cos())
+        let (st, sp, cp) = (
+            if i == 0 || i == n { 0.0 } else { t.det_sin() },
+            if j == 2 * n { 0.0 } else { p.det_sin() },
+            if j == 2 * n { 1.0 } else { p.det_cos() },
+        );
+        Vec3::new(50.0 * st * cp, 50.0 * st * sp, 50.0 * t.det_cos())
     };
     let mut m = Mesh::default();
     for i in 0..n {
@@ -220,4 +224,27 @@ fn a_level_of_a_smooth_mesh_is_lit_smoothly() {
     for (tris, _) in make(&sphere(40), None) {
         assert!(tris.flat, "a mesh of flat facets keeps its levels flat");
     }
+}
+
+#[test]
+fn repeated_web_mesh_levels_are_bounded_and_cancelled_with_the_scene() {
+    let lods = MeshLods::default();
+    let track = sphere(18);
+    let roller = sphere(16);
+    assert!(!lods.queue_repeated(&track, 1));
+    assert!(!lods.queue_repeated(&sphere(40), 96));
+    assert!(lods.queue_repeated(&track, 96));
+    assert!(lods.queue_repeated(&track, 96));
+    assert!(lods.queue_repeated(&roller, 16));
+    lods.retain(&HashSet::from([Arc::as_ptr(&track) as usize]));
+    let before = lods.generation();
+    lods.step_repeated();
+    assert!(!lods.busy());
+    assert_ne!(lods.generation(), before);
+    let levels = lods.levels(&track, None).unwrap();
+    assert!(!levels.is_empty());
+    assert!(levels[0].0.indices.len() < track.triangles.len() * 3);
+    assert!(!lods.queue_repeated(&track, 96));
+    lods.retain(&HashSet::new());
+    assert!(lods.queue_repeated(&track, 96));
 }

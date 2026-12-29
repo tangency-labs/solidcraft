@@ -83,10 +83,8 @@ pub struct ZoomTool {
     pub on: Option<bool>,
 }
 
-/// Show or hide a viewport display setting: the Grid, the Ground Shadow or Continuous Orbit. The
-/// three commands read the one key the same way (`cmd/view_navigation.rs`'s `view_toggle`), so one
-/// contract describes all three. Omitting the key asks the UI to toggle the setting; `null` is not
-/// omitting it, which is what the handlers have always refused.
+/// Viewport settings such as Grid and Quick Measurement share `view_toggle` and this contract.
+/// Omitting the key asks the UI to toggle the setting. An explicit `null` is invalid.
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct DisplayToggleParams {
@@ -215,10 +213,12 @@ pub struct StandardViewParams {
     pub camera: Option<CameraParam>,
 }
 
-/// Look straight at the first selected planar face or plane, centred on the point it was picked
-/// at (a plane: its origin); asked again while already facing it, look from the other side.
-/// Keeps the camera's distance, projection and up axis. Needs a planar face or plane in the
-/// selection. Display only: the design isn't changed and nothing is added to undo.
+/// Look along a straight model edge or normal to a planar edge, planar face, plane or
+/// finished sketch curve or profile, or squarely at the cut of a `section`. Uses the first
+/// supported selection when no `section` is given. Targets the pick on model geometry, the
+/// centre for circular edges and arcs, the origin for planes and the centroid for profiles.
+/// Repeat to flip sides. Keeps the camera's distance, projection and up axis without editing
+/// the design or adding undo history.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct NormalToParams {
@@ -227,15 +227,44 @@ pub struct NormalToParams {
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "CameraParam")]
     pub camera: Option<CameraParam>,
+    /// Face this section instead of the selection, from its open side, centred on what its plane
+    /// cuts.
+    pub section: Option<FacedSection>,
 }
 
-/// What the standard views and `view.normal_to` return: the camera after the turn, which the
-/// session keeps as its view.
+/// A section for `view.normal_to` to face.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum FacedSection {
+    /// The id of a plane of the Section Analysis, on show or hidden.
+    Plane(u64),
+    /// The name of a saved section: its first plane is faced.
+    Saved(String),
+}
+
+/// What the standard views return: the camera after the turn, which the session keeps as its view.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct CameraReply {
     /// The camera now.
     #[schemars(with = "CameraParam")]
+    #[serde(serialize_with = "solidcraft_viewport::serialize_captured")]
     pub camera: solidcraft_viewport::Camera,
+    /// In the warn parameter-check mode: what the call's parameters got wrong.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
+/// What `view.normal_to` returns: the camera after the turn, which the session keeps as its view.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct NormalToReply {
+    /// The camera now.
+    #[schemars(with = "CameraParam")]
+    #[serde(serialize_with = "solidcraft_viewport::serialize_captured")]
+    pub camera: solidcraft_viewport::Camera,
+    /// With `section`: whether its plane cuts a visible body. The view is centred on that cut, else
+    /// it keeps looking where it did.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cuts: Option<bool>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -448,9 +477,12 @@ pub struct NavigatorParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub style: Option<NavigatorStyle>,
     /// A body of the open design for the custom navigator to draw; the app keeps a snapshot of
-    /// it, so it stays when the design closes. `null`: no body (the signed axes again). A body over
-    /// 10,000 triangles, or whose thinnest width is under a fifth of its widest, is refused.
-    /// Default: unchanged.
+    /// it, so it stays when the design closes. `null`: no body (the signed axes again). A body of
+    /// up to 10,000 triangles is kept exactly. A body with more is thinned to fit when it can be
+    /// (outlines lose their collinear points and flat faces are triangulated again, then outlines
+    /// move by at most 0.025%, 0.05% and 0.1% of its longest side, the least that fits; every face
+    /// and its colour stays), and is refused when it cannot be. A body whose thinnest width is
+    /// under a fifth of its widest is refused. Default: unchanged.
     #[serde(default, deserialize_with = "nullable", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Option<String>")]
     pub body: Option<Option<String>>,
@@ -620,6 +652,7 @@ pub struct HistoryLayoutResult {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum GraphicsPreset {
+    Default,
     Performance,
     Quality,
 }
@@ -632,17 +665,17 @@ pub enum PresetQuality {
     Normal,
 }
 
-reads!(graphics_preset_value -> GraphicsPreset, "preset must be performance or quality");
+reads!(graphics_preset_value -> GraphicsPreset, "preset must be default, performance or quality");
 
 /// `view.graphics_preset`: one preset for ambient occlusion, tessellation and supersampling.
-/// Quality: ambient occlusion on, Fine, adaptive 2x supersampling. Performance: no ambient
+/// Default: ambient occlusion on, Normal, no supersampling. Quality: ambient occlusion on, Fine, adaptive 2x supersampling. Performance: no ambient
 /// occlusion, Normal, no supersampling. MSAA stays independent. A display setting the app keeps;
 /// the design is not changed.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = preset_required)]
 pub struct GraphicsPresetParams {
     // Optional in the type and required in the schema (`preset_required`), as `mode` above.
-    /// `performance` or `quality`.
+    /// `default`, `performance` or `quality`.
     #[serde(default, deserialize_with = "graphics_preset_value", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "GraphicsPreset")]
     pub preset: Option<GraphicsPreset>,
@@ -655,7 +688,7 @@ pub struct GraphicsPresetResult {
     /// Ambient occlusion on or off.
     pub enabled: bool,
     pub display_quality: PresetQuality,
-    /// The supersampling factor: 2 for Quality, 1 for Performance.
+    /// The supersampling factor: 2 for Quality, else 1.
     pub supersampling: f64,
     pub supersampling_adaptive: bool,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
@@ -763,6 +796,8 @@ pub enum NavigateAction {
     Counterclockwise,
     /// Turn half a turn about the screen's vertical axis, retaining screen up.
     TurnAround,
+    /// Roll back to zero, keeping where the camera looks.
+    Level,
     /// The isometric view, framed on the whole model.
     Home,
     /// Frame the whole model.
@@ -846,7 +881,7 @@ reads!(navigate_free_orbit -> bool, "free_orbit must be a boolean");
 /// A pan or orbit's `delta` and an orbit's `viewport` are read in two steps, as the handler
 /// does: a point, then its bounds, each with its own message.
 fn bounded_point_key<'de, D: Deserializer<'de>>(d: D, key: &str, in_bounds: fn(Vec2) -> bool, out_of_bounds: &str) -> Result<Option<Vec2>, D::Error> {
-    let point = read_with(d, &format!("`{key}` must be a point [x, y]"), crate::params::vec2)?;
+    let point = read_with(d, &format!("`{key}` must be a point [x, y] of numbers (each below 1e9 in size)"), crate::params::vec2)?;
     match point {
         Some(p) if !in_bounds(p) => Err(serde::de::Error::custom(whole(out_of_bounds))),
         point => Ok(point),
@@ -894,8 +929,8 @@ pub struct NavigateParams {
     #[schemars(schema_with = "point3_schema")]
     pub direction: Option<Vec3>,
     /// A turn without `direction`: left, right, up or down turn the view `degrees`, clockwise and
-    /// counterclockwise roll it a quarter turn, home shows the isometric view framed, fit frames
-    /// the model. Turn Around turns half a turn about screen up.
+    /// counterclockwise roll it a quarter turn, level rolls it back to zero, home shows the
+    /// isometric view framed, fit frames the model. Turn Around turns half a turn about screen up.
     #[serde(default, deserialize_with = "navigate_action", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "NavigateAction")]
     pub action: Option<NavigateAction>,
@@ -1006,6 +1041,7 @@ fn navigate_form(p: &serde_json::Map<String, Value>) -> Result<NavigateParams, s
 pub struct NavigateResult {
     /// The camera now.
     #[schemars(with = "CameraParam")]
+    #[serde(serialize_with = "solidcraft_viewport::serialize_captured")]
     pub camera: solidcraft_viewport::Camera,
     /// Frame the whole model from the new direction.
     pub fit: bool,

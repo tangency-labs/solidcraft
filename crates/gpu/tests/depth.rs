@@ -5,6 +5,9 @@
 //! device draws with (a 32-bit float buffer, reversed, where it has one) and with the 24-bit
 //! fallback. Skipped, with the reason printed, without a GPU adapter (`SOLIDCRAFT_REQUIRE_GPU=1`
 //! makes that a failure).
+// Display only: drawing, colour and interaction maths that never reaches a design, so the
+// platform's libm is fine here (the workspace bans it elsewhere, #13866).
+#![allow(clippy::disallowed_methods)]
 // Test helpers outside #[test] functions print what they skip or measure; clippy.toml
 // `allow-print-in-tests` covers only #[test] functions and #[cfg(test)] code.
 #![allow(clippy::print_stderr)]
@@ -62,7 +65,7 @@ fn red(p: [u8; 4]) -> bool {
 }
 
 fn session(script: &[(&str, serde_json::Value)]) -> Session {
-    let mut s = Session::default();
+    let mut s = solidcraft_engine_app::session();
     for (c, p) in script {
         s.execute(c, p).unwrap();
     }
@@ -70,7 +73,19 @@ fn session(script: &[(&str, serde_json::Value)]) -> Session {
 }
 
 fn picture(c: &Capturer, s: &Session, cam: &Camera, w: u32, h: u32) -> Vec<u8> {
-    c.rgba(&view::scene_with_guides(s, cam, &[], Guides { grid: false, axes: false }).unwrap(), cam, w, h).unwrap()
+    c.rgba(
+        &view::scene_with_guides(
+            s,
+            cam,
+            &[],
+            Guides { grid: false, axes: false, viewport_height_px: 0, ladder: solidcraft_engine::view::GridLadder::DEFAULT },
+        )
+        .unwrap(),
+        cam,
+        w,
+        h,
+    )
+    .unwrap()
 }
 
 fn differing(a: &[u8], b: &[u8]) -> usize {
@@ -167,7 +182,7 @@ fn front(mesh: Mesh, lines: Vec<SceneLine>, radius: f64, fov: f64, section: bool
 }
 
 fn red_line(a: Vec3, b: Vec3, on_top: bool) -> SceneLine {
-    SceneLine { points: vec![a, b], color: Rgb(255, 0, 0), alpha: 1.0, width: 1.2, on_top, motion_slot: 0 }
+    SceneLine { points: vec![a, b], color: Rgb(255, 0, 0), alpha: 1.0, width: 1.2, on_top, motion_slot: 0, sides: None }
 }
 
 fn red_pixels(c: &Capturer, scene: &Scene, cam: &Camera) -> usize {
@@ -215,8 +230,9 @@ fn highlight(a: Vec3, b: Vec3, n: Vec3) -> solidcraft_viewport_gpu::view::GpuSce
 /// band 5 mm behind a face seen square, beside faces seen square, stays hidden.
 #[test]
 fn a_selected_edge_on_a_grazing_face_draws_whole() {
-    let reference =
-        |a: Vec3, b: Vec3| vec![SceneLine { points: vec![a, b], color: Rgb(255, 0, 0), alpha: 1.0, width: 6.0, on_top: true, motion_slot: 0 }];
+    let reference = |a: Vec3, b: Vec3| {
+        vec![SceneLine { points: vec![a, b], color: Rgb(255, 0, 0), alpha: 1.0, width: 6.0, on_top: true, motion_slot: 0, sides: None }]
+    };
     for (mode, c) in capturers() {
         for tilt in [60.0_f64, 80.0, 85.0, 88.0] {
             let tr = tilt.to_radians();
@@ -675,6 +691,7 @@ fn a_visible_edge_beside_a_face_seen_edge_on_has_no_hidden_copy() {
                         width: 1.3,
                         on_top: false,
                         motion_slot: 0,
+                        sides: None,
                     })
                     .collect();
                 let scene =
@@ -855,7 +872,13 @@ fn a_body_standing_on_another_keeps_its_own_cap_seen_at_an_angle() {
                     let mut cam = view::home_camera(&s).unwrap();
                     (cam.target, cam.yaw, cam.pitch, cam.distance, cam.fov) = (case.camera.0, case.camera.1, case.camera.2, case.camera.3, fov);
                     // Without the origin's axes: the Z axis runs through the samples at x = 0.
-                    let scene = view::scene_with_guides(&s, &cam, &s.section, Guides { grid: false, axes: false }).unwrap();
+                    let scene = view::scene_with_guides(
+                        &s,
+                        &cam,
+                        &s.section,
+                        Guides { grid: false, axes: false, viewport_height_px: 0, ladder: solidcraft_engine::view::GridLadder::DEFAULT },
+                    )
+                    .unwrap();
                     let img = c.rgba(&scene, &cam, 400, 400).unwrap();
                     let vp = cam.view_proj(1.0, scene.radius);
                     let at = |p: Vec3| {
@@ -874,6 +897,39 @@ fn a_body_standing_on_another_keeps_its_own_cap_seen_at_an_angle() {
                     );
                 }
             }
+        }
+    }
+}
+
+/// #25519: a 1 m plate 0.5 mm thick with a boss of the same body on its underside, seen from above,
+/// near square on and at a slant. The rim where the boss meets the plate lies 0.5 mm behind the
+/// plate's top, less than a pixel, and stays hidden: the picture is the plate's alone. From below
+/// it shows, and so it does through a see-through plate.
+#[test]
+fn a_bodys_own_edges_do_not_show_through_its_thin_wall() {
+    let plate = ("solid.box", json!({"length": 1000, "width": 1000, "height": 0.5, "corner": [-500, -500, 0], "body_name": "plate"}));
+    let boss = ("solid.cylinder", json!({"radius": 200, "height": 60, "base": [0, 0, -60], "axis": "Z", "operation": "join"}));
+    let glass = ("appearance.assign", json!({"bodies": ["plate"], "color": [120, 140, 160], "opacity": 0.4}));
+    let without = session(std::slice::from_ref(&plate));
+    let with = session(&[plate.clone(), boss.clone()]);
+    let see_through = session(&[plate.clone(), boss, glass.clone()]);
+    let see_through_without = session(&[plate, glass]);
+    for (mode, c) in capturers() {
+        for fov in [0.0, 0.6] {
+            let cam =
+                |pitch: f64| Camera { target: Vec3::new(0.0, 0.0, 0.25), yaw: 0.0, pitch, roll: 0.0, distance: 1500.0, fov, ..Default::default() };
+            // Within the plate: its own border is another design's, whose depth range differs.
+            let middle = |s: &Session, pitch: f64| -> Vec<u8> {
+                let img = picture(c, s, &cam(pitch), 400, 400);
+                img.as_chunks::<{ 4 * 400 }>().0.iter().skip(100).take(200).flat_map(|row| row[4 * 100..4 * 300].to_vec()).collect()
+            };
+            let between = |a: &Session, b: &Session, pitch: f64| differing(&middle(a, pitch), &middle(b, pitch));
+            for pitch in [1.0, 1.5] {
+                let n = between(&with, &without, pitch);
+                assert_eq!(n, 0, "{mode} depth, fov {fov}, pitch {pitch}: the rim shows through the plate in {n} pixels");
+            }
+            assert!(between(&with, &without, -1.0) > 100, "{mode} depth, fov {fov}: the boss from below");
+            assert!(between(&see_through, &see_through_without, 1.5) > 100, "{mode} depth, fov {fov}: the boss through a see-through plate");
         }
     }
 }

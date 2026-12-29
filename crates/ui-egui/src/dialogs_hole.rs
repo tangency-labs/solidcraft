@@ -9,11 +9,12 @@ use crate::dialogs::{HoleOpts, Kind};
 use crate::tool_form::{Accessory, Field};
 #[cfg(test)]
 use crate::ui_kit::hole_figure::paint;
+use cad_geom::det::DetMath;
 #[cfg(test)]
 use egui::{Pos2, Rect, Shape, pos2, vec2};
 use solidcraft_engine::doc::expr::Kind as ValueKind;
-pub(crate) use solidcraft_panel_layout::form::HoleDimension as Dim;
-use solidcraft_panel_layout::form::HoleSection as Section;
+pub(crate) use solidcraft_ui_intent::form::HoleDimension as Dim;
+use solidcraft_ui_intent::form::HoleSection as Section;
 
 /// The clearance fits, as the Hole dialog lists them: (label id, the command's `fit`).
 pub(crate) const CLEARANCE_FITS: [(&str, &str); 3] = [("ui.fit_close", "close"), ("ui.fit_normal", "normal"), ("ui.fit_loose", "loose")];
@@ -63,6 +64,61 @@ pub(crate) fn head_counterbore_texts(opts: &HoleOpts) -> Option<(String, String)
     head_texts(opts, 1)
 }
 
+/// Whether the head sized the recess `diameter` shows, as the hole's record or a preset says
+/// (#36051, [`crate::dialogs::HoleOpts::recess_record`]), for the bolt size and head shown.
+pub(crate) fn head_sized_record(opts: &HoleOpts, diameter: &str) -> bool {
+    opts.recess_record.as_ref().is_some_and(|r| r.3 && (r.0.as_str(), r.1, r.2.as_str()) == (opts.clearance_size.trim(), opts.head, diameter.trim()))
+}
+
+/// The `head_gap` a head-sized recess of Hole Type `kind` (1 counterbore, 2 countersink) is the
+/// head's with, its diameter `text` a plain length (one naming a parameter: none, it goes as
+/// typed and follows it): the default gap moved by half the difference to the head's default.
+pub(crate) fn head_gap_of(doc: &solidcraft_engine::doc::Document, opts: &HoleOpts, kind: usize, text: &str) -> Option<f64> {
+    if !solidcraft_engine::doc::expr::references(text).is_empty() {
+        return None;
+    }
+    let w = crate::length_input::eval(doc, text, ValueKind::Length).ok()?;
+    let standard = head_for(opts, kind)?;
+    let d = match kind {
+        2 => solidcraft_engine::cmd::head_countersink(standard, &opts.clearance_size)?,
+        _ => solidcraft_engine::cmd::head_counterbore(standard, &opts.clearance_size)?.0,
+    };
+    let gap = solidcraft_engine::cmd::HEAD_GAP_MM + (w - d) / 2.0;
+    Some((gap * 1e6).round() / 1e6).filter(|g| g.is_finite() && *g >= 0.0)
+}
+
+/// The head's diameter (mm) for the options' bolt size, as the command writes it into a recess
+/// sized with a gap parameter: the default recess less the default gap each side.
+fn head_dk(opts: &HoleOpts, kind: usize) -> Option<f64> {
+    let standard = head_for(opts, kind)?;
+    let d = match kind {
+        2 => solidcraft_engine::cmd::head_countersink(standard, &opts.clearance_size)?,
+        _ => solidcraft_engine::cmd::head_counterbore(standard, &opts.clearance_size)?.0,
+    };
+    Some(d - 2.0 * solidcraft_engine::cmd::HEAD_GAP_MM)
+}
+
+/// The gap expression of a recess diameter `text` the command wrote for a `head_gap` given as a
+/// parameter (#36051): `{dk} mm + 2 * ({gap})` with this head's `dk`, else none. None too while the
+/// gap comes to a size the command takes none of (0 to `dk`): the recess then goes as typed.
+pub(crate) fn head_gap_formula(doc: &solidcraft_engine::doc::Document, opts: &HoleOpts, kind: usize, text: &str) -> Option<String> {
+    let (written, rest) = text.trim().split_once(" mm + 2 * (")?;
+    let inner = rest.strip_suffix(')')?.trim();
+    let dk = head_dk(opts, kind).filter(|dk| written.trim().parse::<f64>().is_ok_and(|a| (a - dk).abs() <= 1e-6))?;
+    let gap = length_as_cut(doc, inner)?;
+    (0.0..=dk).contains(&gap).then(|| inner.to_string())
+}
+
+/// Whether counterbore depth `text` is the one the command wrote with the gap expression `gap`:
+/// `{k} mm + ({gap})`, `k` the head's height.
+pub(crate) fn head_gap_depth(opts: &HoleOpts, text: &str, gap: &str) -> bool {
+    let Some(standard) = head_for(opts, 1) else { return false };
+    let Some((_, h)) = solidcraft_engine::cmd::head_counterbore(standard, &opts.clearance_size) else { return false };
+    let Some((k, rest)) = text.trim().split_once(" mm + (") else { return false };
+    rest.strip_suffix(')').is_some_and(|g| g.trim() == gap)
+        && k.trim().parse::<f64>().is_ok_and(|k| (k - (h - solidcraft_engine::cmd::HEAD_GAP_MM)).abs() <= 1e-6)
+}
+
 /// Why a clearance recess's head gives no recess in a hole of Hole Type `kind`: the head's
 /// standard has no head for the bolt size. None when it does, or without a head of that kind.
 pub(crate) fn head_problem_for(opts: &HoleOpts, kind: usize) -> Option<String> {
@@ -99,6 +155,33 @@ impl RecessDrafts {
             self.values.insert(key.clone(), (top.to_owned(), second.to_owned()));
         }
     }
+}
+
+/// Hole Type switched from `from` to `to`, Counterbore (1) and Countersink (2): both size the
+/// recess by its top diameter, so the one typed for `from` (`from_top`) goes to `to_top` (owner,
+/// 2026-12-17). One still at its type's default (`from_default`), or as a screw head filled it,
+/// was not typed and leaves `to`'s own value. With a Clearance tap the Head row keeps each type's
+/// diameter aside and puts it back on return; the carried one replaces it there too, so a later
+/// visit shows the diameter typed last, not the one typed before. Depth and angle stay apart.
+pub(crate) fn carry_top_diameter(
+    opts: &mut HoleOpts,
+    from: usize,
+    to: usize,
+    from_top: &str,
+    from_default: &str,
+    to_top: &mut String,
+    to_second: &str,
+) {
+    let head_filled = head_texts(opts, from).is_some_and(|(d, _)| d == from_top);
+    if from == to || from_top == from_default || head_filled {
+        return;
+    }
+    to_top.clear();
+    to_top.push_str(from_top);
+    let head = opts.recess_drafts.selected.get(&to).copied().unwrap_or(0);
+    let key = (to, head, if head == 0 { String::new() } else { opts.clearance_size.trim().to_owned() });
+    let second = opts.recess_drafts.values.get(&key).map_or_else(|| to_second.to_owned(), |v| v.1.clone());
+    opts.recess_drafts.values.insert(key, (from_top.to_owned(), second));
 }
 
 /// A clearance recess's Head row, for a hole of Hole Type `kind`: a counterbore lists the cap
@@ -157,7 +240,12 @@ pub(crate) fn head_row(host: &mut impl ToolBody, opts: &mut HoleOpts, kind: usiz
 /// as an editable default (as the tap drill is for a tapped hole). A new size or fit goes back
 /// to its own diameter. Returns whether Enter was accepted in the diameter field.
 pub(crate) fn clearance_rows(host: &mut impl ToolBody, opts: &mut HoleOpts) -> bool {
-    let sizes = solidcraft_engine::cmd::clearance_sizes();
+    let mut sizes = solidcraft_engine::cmd::clearance_sizes();
+    // A bolt parameter that comes to a size the table lacks (`M7`, #36051) shows that size, last,
+    // until another is picked: OK refuses it, and the hole is never drilled at M1.6 unseen.
+    if opts.clearance_follows.is_some() && !sizes.iter().any(|s| s.eq_ignore_ascii_case(opts.clearance_size.trim())) {
+        sizes.push(opts.clearance_size.trim().to_string());
+    }
     let labels: Vec<&str> = sizes.iter().map(String::as_str).collect();
     let before = (opts.clearance_size.clone(), opts.clearance_fit);
     let mut selected = sizes.iter().position(|s| s.eq_ignore_ascii_case(opts.clearance_size.trim())).unwrap_or(0);
@@ -236,10 +324,57 @@ pub(crate) fn dims(kind: usize, opts: &HoleOpts, to_object: bool) -> Vec<Dim> {
     v
 }
 
-/// Tapped bores use the thread service's drill for the size, of any series: the size a text
-/// parameter or expression comes to now. A custom size's draft or a Custom series' row with an
-/// error must not illustrate its stale, last valid designation.
+/// The print allowance the options drill the hole with (#36051), in mm, a bare number in the
+/// design's unit as the command reads it: 0 for none, for one that does not evaluate, and on a
+/// modelled thread, which takes none.
+pub(crate) fn allowance_mm(doc: &solidcraft_engine::doc::Document, opts: &HoleOpts) -> f64 {
+    let text = opts.allowance.trim();
+    if text.is_empty() || (opts.tapped && opts.modeled) {
+        return 0.0;
+    }
+    length_as_cut(doc, text).unwrap_or(0.0)
+}
+
+/// A length typed in the window, in mm, as the hole made from it reads it: a bare number in the
+/// design's unit, on its own or beside a parameter (`gap + 0.01`, #36051).
+fn length_as_cut(doc: &solidcraft_engine::doc::Document, text: &str) -> Option<f64> {
+    let text = crate::length_input::expression(doc, text, ValueKind::Length);
+    solidcraft_engine::doc::Document::eval_as_features(&doc.evaluation_values(), &text, ValueKind::Length).ok().filter(|v| v.is_finite())
+}
+
+/// The counterbore's or countersink's diameter of Hole Type `kind` as it is cut, `top` as typed:
+/// one the screw head sized grows by the allowance with the hole (#36051), one typed does not.
+/// Edit Hole knows that from the hole's record while bolt, head and recess are as it opened
+/// ([`HoleOpts::recess_record`]), as OK keeps it; otherwise it is the head's text for the gap.
+pub(crate) fn recess_diameter(
+    doc: &solidcraft_engine::doc::Document,
+    opts: &HoleOpts,
+    kind: usize,
+    top: &str,
+    eval: &dyn Fn(&str, ValueKind) -> Option<f64>,
+) -> Option<f64> {
+    let d = eval(top, ValueKind::Length).filter(|v| v.is_finite() && *v > 0.0)?;
+    let recorded = opts.recess_record.as_ref().filter(|r| (r.0.as_str(), r.1, r.2.as_str()) == (opts.clearance_size.trim(), opts.head, top.trim()));
+    let head_sized = opts.clearance && recorded.map_or_else(|| head_texts(opts, kind).is_some_and(|(head, _)| head == top.trim()), |r| r.3);
+    Some(if head_sized { d + allowance_mm(doc, opts) } else { d })
+}
+
+/// The bore's diameter as the options drill it, with their print allowance (#36051). Tapped bores
+/// use the thread service's drill for the size, of any series: the size a text parameter or
+/// expression comes to now. A custom size's draft or a Custom series' row with an error must not
+/// illustrate its stale, last valid designation.
 pub(crate) fn bore_diameter(
+    doc: &solidcraft_engine::doc::Document,
+    diameter: &str,
+    opts: &HoleOpts,
+    eval: &dyn Fn(&str, ValueKind) -> Option<f64>,
+) -> Option<f64> {
+    let nominal = nominal_bore_diameter(doc, diameter, opts, eval)?;
+    Some(nominal + allowance_mm(doc, opts)).filter(|d| *d > 0.0)
+}
+
+/// [`bore_diameter`] without the allowance.
+fn nominal_bore_diameter(
     doc: &solidcraft_engine::doc::Document,
     diameter: &str,
     opts: &HoleOpts,
@@ -310,7 +445,7 @@ fn section(doc: &solidcraft_engine::doc::Document, k: &Kind, to_object: bool, ev
     let angle = |e: &str, lo: f64, hi: f64, or: f64| eval(e, ValueKind::Angle).filter(|v| v.is_finite()).map_or(or, |v| (v / 2.0).clamp(lo, hi));
     let top = if kind == 2 { cs_diameter.as_str() } else { cb_diameter.as_str() };
     let bore = bore_diameter(doc, diameter, opts, eval);
-    let ratio = match (bore, len(top)) {
+    let ratio = match (bore, recess_diameter(doc, opts, kind, top, eval)) {
         (Some(d), Some(t)) if kind != 0 => (d / t).clamp(0.3, 0.8) as f32,
         _ if kind != 0 => 0.55,
         _ => 1.0,
@@ -343,7 +478,9 @@ fn section(doc: &solidcraft_engine::doc::Document, k: &Kind, to_object: bool, ev
             let recess = match kind {
                 1 => len(cb_depth.as_str()).unwrap_or(0.0),
                 2 => match (bore, len(cs_diameter.as_str())) {
-                    (Some(d), Some(top)) => hc + (top - d).max(0.0) / (2.0 * angle(cs_angle.as_str(), 0.35, 1.3, std::f64::consts::FRAC_PI_4).tan()),
+                    (Some(d), Some(top)) => {
+                        hc + (top - d).max(0.0) / (2.0 * angle(cs_angle.as_str(), 0.35, 1.3, std::f64::consts::FRAC_PI_4).det_tan())
+                    }
                     _ => 0.0,
                 },
                 _ => 0.0,
@@ -580,6 +717,45 @@ mod tests {
         assert_eq!(diameter, "head_clearance");
     }
 
+    /// Owner, 2026-12-17: a mode switch keeps what was typed. With a Clearance tap the Head row
+    /// keeps each Hole Type's diameter aside; a round trip Counterbore -> Countersink ->
+    /// Counterbore shows the diameter typed last, not the one the counterbore had before.
+    #[test]
+    fn a_typed_top_diameter_survives_a_counterbore_countersink_round_trip() {
+        crate::i18n::install();
+        let ctx = crate::fonts::test_context();
+        let mut opts = HoleOpts { clearance: true, clearance_size: "M5".into(), ..Default::default() };
+        let (mut cb, mut depth) = ("9 mm".to_string(), "5 mm".to_string());
+        let (mut cs, mut angle) = ("10 mm".to_string(), "90 deg".to_string());
+        let draw = |opts: &mut HoleOpts, kind: usize, top: &mut String, second: &mut String| {
+            let mut output = ctx.run_ui(Default::default(), |ui| head_row(ui, opts, kind, top, second));
+            output.textures_delta.clear();
+        };
+        draw(&mut opts, 1, &mut cb, &mut depth);
+        cb = "12 mm".into();
+        draw(&mut opts, 1, &mut cb, &mut depth);
+        carry_top_diameter(&mut opts, 1, 2, &cb, "9 mm", &mut cs, &angle);
+        draw(&mut opts, 2, &mut cs, &mut angle);
+        assert_eq!(cs, "12 mm", "first visit to Countersink");
+        cs = "14 mm".into();
+        draw(&mut opts, 2, &mut cs, &mut angle);
+        carry_top_diameter(&mut opts, 2, 1, &cs, "10 mm", &mut cb, &depth);
+        draw(&mut opts, 1, &mut cb, &mut depth);
+        assert_eq!((cb.as_str(), depth.as_str()), ("14 mm", "5 mm"), "back on Counterbore: the diameter typed last, its own depth");
+        carry_top_diameter(&mut opts, 1, 2, &cb, "9 mm", &mut cs, &angle);
+        draw(&mut opts, 2, &mut cs, &mut angle);
+        assert_eq!((cs.as_str(), angle.as_str()), ("14 mm", "90 deg"), "and on Countersink again");
+
+        // A diameter a socket head filled was not typed: the countersink keeps its own.
+        draw(&mut opts, 1, &mut cb, &mut depth);
+        opts.head = 1;
+        draw(&mut opts, 1, &mut cb, &mut depth);
+        assert_eq!(cb, "9.5 mm", "M5 socket head");
+        let before = cs.clone();
+        carry_top_diameter(&mut opts, 1, 2, &cb, "9 mm", &mut cs, &angle);
+        assert_eq!(cs, before, "a head's table diameter is not carried");
+    }
+
     #[test]
     fn clearance_section_uses_the_table_or_the_typed_diameter() {
         let mut opts = HoleOpts { clearance: true, clearance_size: "M4".into(), ..HoleOpts::default() };
@@ -599,6 +775,72 @@ mod tests {
         assert_eq!(bore_diameter(&solidcraft_engine::doc::Document::new("preview"), "9 mm", &opts, &typed), Some(4.6), "a typed diameter wins");
         opts.clearance = false;
         assert_eq!(bore_diameter(&solidcraft_engine::doc::Document::new("preview"), "9 mm", &opts, &stale_diameter), Some(9.0));
+    }
+
+    /// #36051: the preview draws the hole as it is drilled, with its allowance: the M3 clearance
+    /// bore 3.4 + 0.2 mm, and a counterbore the screw head filled in (ISO 4762 M3, 6.5 mm) 0.2 mm
+    /// wider too, a counterbore typed by hand not. A modelled thread takes no allowance.
+    #[test]
+    fn the_preview_draws_the_hole_with_its_allowance() {
+        let socket = SCREW_HEADS.iter().position(|h| h.1 == Some("ISO 4762")).unwrap();
+        let mut opts = HoleOpts { clearance: true, clearance_size: "M3".into(), allowance: "0.2 mm".into(), head: socket, ..HoleOpts::default() };
+        let eval = |e: &str, _: ValueKind| e.trim().trim_end_matches(" mm").parse::<f64>().ok();
+        let doc = solidcraft_engine::doc::Document::new("preview");
+        let mm = |v: Option<f64>| v.map(|v| (v * 1e6).round() / 1e6);
+        assert_eq!(mm(bore_diameter(&doc, "9 mm", &opts, &eval)), Some(3.6));
+        assert_eq!(mm(recess_diameter(&doc, &opts, 1, "7 mm", &eval)), Some(7.0), "typed");
+        assert_eq!(mm(recess_diameter(&doc, &opts, 1, "6.5 mm", &eval)), Some(6.7), "sized to the head");
+        opts.clearance = false;
+        opts.tapped = true;
+        opts.modeled = true;
+        assert_eq!(allowance_mm(&doc, &opts), 0.0, "a modelled thread");
+    }
+
+    /// #36051: a bare allowance is in the design's unit, as the command reads it: 0.01 in an inch
+    /// design is 0.254 mm on the bore (3.4 mm for M3) in the picture and the footprint, and
+    /// `gap + 0.01` with `gap` 0.1 mm is 0.354 mm.
+    #[test]
+    fn the_preview_reads_a_bare_allowance_in_the_designs_unit() {
+        let mut doc = solidcraft_engine::doc::Document::new("preview");
+        doc.units = "in".into();
+        doc.set_param("gap", "0.1 mm", Some("mm"), None).unwrap();
+        for (allowance, mm) in [("0.01", 0.254), ("gap + 0.01", 0.354), ("0.01 mm", 0.01)] {
+            let opts = HoleOpts { clearance: true, clearance_size: "M3".into(), allowance: allowance.into(), ..HoleOpts::default() };
+            assert_eq!((allowance_mm(&doc, &opts) * 1e6).round() / 1e6, mm, "{allowance}");
+        }
+    }
+
+    /// #36051: a gap given as a parameter goes as `head_gap` only while it comes to a size the
+    /// command takes, read in the design's unit as the command reads it: in an inch design
+    /// `gap - 0.02` is 0.01 in with `gap` 0.03 in, and -0.01 in with 0.01 in.
+    #[test]
+    fn a_gap_formula_goes_as_the_gap_only_in_the_commands_range() {
+        let socket = SCREW_HEADS.iter().position(|h| h.1 == Some("ISO 4762")).unwrap();
+        let opts = HoleOpts { clearance: true, clearance_size: "M3".into(), head: socket, ..HoleOpts::default() };
+        for (gap, sent) in [("0.03 in", Some("gap - 0.02")), ("0.01 in", None), ("1 in", None)] {
+            let mut doc = solidcraft_engine::doc::Document::new("inch");
+            doc.units = "in".into();
+            doc.set_param("gap", gap, Some("mm"), None).unwrap();
+            assert_eq!(head_gap_formula(&doc, &opts, 1, "5.5 mm + 2 * (gap - 0.02)").as_deref(), sent, "{gap}");
+        }
+    }
+
+    /// #36051: Edit Hole draws the recess from the hole's record while bolt, head and recess are as
+    /// it opened: one typed at the head's 6.5 mm stays 6.5, one the head sized with a 0.3 mm gap
+    /// (6.1 mm) grows by 0.2 mm to 6.3. A new size or head is guessed from the head's text again.
+    #[test]
+    fn edit_hole_draws_the_recess_its_record_says() {
+        let socket = SCREW_HEADS.iter().position(|h| h.1 == Some("ISO 4762")).unwrap();
+        let mut opts = HoleOpts { clearance: true, clearance_size: "M3".into(), allowance: "0.2 mm".into(), head: socket, ..HoleOpts::default() };
+        let eval = |e: &str, _: ValueKind| e.trim().trim_end_matches(" mm").parse::<f64>().ok();
+        let doc = solidcraft_engine::doc::Document::new("preview");
+        let mm = |v: Option<f64>| v.map(|v| (v * 1e6).round() / 1e6);
+        opts.recess_record = Some(("M3".into(), socket, "6.5 mm".into(), false));
+        assert_eq!(mm(recess_diameter(&doc, &opts, 1, "6.5 mm", &eval)), Some(6.5), "typed at the head's size");
+        opts.recess_record = Some(("M3".into(), socket, "6.1 mm".into(), true));
+        assert_eq!(mm(recess_diameter(&doc, &opts, 1, "6.1 mm", &eval)), Some(6.3), "the head's, with another gap");
+        opts.clearance_size = "M4".into();
+        assert_eq!(mm(recess_diameter(&doc, &opts, 1, "6.1 mm", &eval)), Some(6.1), "a new size: the head's text decides");
     }
 
     #[test]
@@ -709,6 +951,11 @@ mod tests {
         assert_eq!(dims(1, &clearance, false), vec![TopDiameter, CbDepth, Depth, TipAngle]);
         assert_eq!(TopDiameter.label(1), "Counterbore Ø");
         assert_eq!(TopDiameter.label(2), "Countersink Ø");
+        // Stable dialog handles keep their old IDs while the captions use the diameter sign.
+        crate::i18n::install();
+        let english = solidcraft_ui_text::Locale::for_language("en");
+        assert_eq!(english.label(TopDiameter.label(1)), "Counterbore ⌀");
+        assert_eq!(english.label(TopDiameter.label(2)), "Countersink ⌀");
     }
 
     #[test]

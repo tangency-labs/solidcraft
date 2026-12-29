@@ -5,6 +5,7 @@ use super::geom::*;
 use super::mesh::Mesh;
 use super::surface::{Kind, Surface};
 use super::watch::Watch;
+use cad_geom::det::DetMath;
 use std::collections::{HashSet, VecDeque};
 
 pub type Region = HashSet<usize>;
@@ -39,7 +40,7 @@ pub fn crease_for(mesh: &Mesh, kind: Kind) -> f64 {
 /// (distance tolerance, cos of the angle tolerance) of growth (regionGrow.lowPolyDefaults).
 pub fn tolerances(mesh: &Mesh) -> (f64, f64) {
     let (tol_scale, angle) = if mesh.step_angle < LOWPOLY_STEP { (0.5, 15.0) } else { (0.75, (1.5 * mesh.step_angle).max(15.0)) };
-    (tol_scale * mesh.median_size, angle.to_radians().cos())
+    (tol_scale * mesh.median_size, angle.to_radians().det_cos())
 }
 
 /// Facets joined to `seed` through `allowed` facets across edges below `crease`.

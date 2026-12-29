@@ -180,6 +180,7 @@ fn req(r: &ImageRequest, b: TextureBinding) -> R<ImageRequest> {
     Ok(rr)
 }
 fn main() -> R<()> {
+    solidcraft_engine_app::install();
     let args: Vec<_> = std::env::args_os().collect();
     if args.len() != 4 {
         return Err("usage: machined NORMAL_FILE NEW_OUT all|quick".into());

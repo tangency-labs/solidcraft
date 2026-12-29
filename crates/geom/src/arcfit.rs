@@ -17,6 +17,7 @@
 //! the curve meets the biarc's joint, so most cells lie along one piece and few are needed.
 
 use crate::prelude::*;
+use cad_geom::det::DetMath;
 use std::f64::consts::{PI, TAU};
 
 use cad_values::{Loop2, Region2, Seg2, Vec2};
@@ -354,9 +355,9 @@ fn homogeneous(s: &Seg2) -> Option<Few<H>> {
 fn split(c: &[H], t: f64) -> (Few<H>, Few<H>) {
     let mut w = Few::of(c.iter().copied());
     let (mut left, mut right) = (w, w);
-    for i in 0..w.n {
+    for (i, l) in left.v.iter_mut().enumerate().take(w.n) {
         let last = w.n - 1 - i;
-        left.v[i] = w.v[0];
+        *l = w.v[0];
         right.v[last] = w.v[last];
         for j in 0..last {
             w.v[j] = std::array::from_fn(|k| w.v[j][k] + (w.v[j + 1][k] - w.v[j][k]) * t);
@@ -418,7 +419,7 @@ fn bound(c: &[H], piece: &Seg2) -> Option<f64> {
     if !w_min.is_finite() || w_min <= 0.0 {
         return None;
     }
-    let slack = 2f64.powi(-40);
+    let slack = 2f64.det_powi(-40);
     match *piece {
         Seg2::Arc { center, radius, start, sweep } => {
             let p = Few::of(c.iter().map(|h| h[0] - center.x * h[2]));

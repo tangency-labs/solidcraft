@@ -79,7 +79,7 @@ fn strict_keeps_todays_errors() {
         json!({"parameter": "w", "from": 0, "to": 1, "steps": 200}),
     ] {
         let error = |level: ParamCheck| {
-            let mut s = Session::default();
+            let mut s = crate::session();
             run(&mut s, "parameters.add", json!({"name": "w", "expression": "10 mm"}));
             s.param_check = level;
             s.execute("inspect.parameter_sweep", &p).err().map(|e| e.to_string())

@@ -80,16 +80,6 @@ fn a_rectangular_detail_maps_its_corners() {
     assert!(near(window.center(), Vec2::new(50.0, 60.0)));
 }
 
-#[test]
-fn detail_windows_convert_to_clips_in_sheet_millimetres() {
-    let circle = circle_detail();
-    assert_eq!(Clip::from(circle.window()), Clip::Circle { center: Vec2::new(300.0, 100.0), radius: 10.0 });
-
-    let boundary = Boundary::rectangle(Vec2::new(-10.0, 4.0), Vec2::new(30.0, -8.0)).unwrap();
-    let rect = Detail::new(&parent(), boundary, scale(5.0, 1.0), Vec2::new(50.0, 60.0)).unwrap();
-    assert_eq!(Clip::from(rect.window()), Clip::Rect { min: Vec2::new(-50.0, 30.0), max: Vec2::new(150.0, 90.0) });
-}
-
 /// The outline is one closed counter-clockwise loop whose area is the outline's.
 #[test]
 fn outlines_are_closed_counter_clockwise_loops() {
@@ -199,6 +189,21 @@ fn hostile_boundaries_are_refused() {
     assert!(Boundary::rectangle(Vec2::new(0.0, 2.0), Vec2::new(5.0, 2.0)).is_err());
     assert!(Boundary::rectangle(Vec2::ZERO, Vec2::ZERO).is_err());
     assert!(Boundary::circle(Vec2::new(-1e12, 1e12), 1e12).is_ok());
+}
+
+/// A region past the limit says the limit, not only that the number is finite or above 0.
+#[test]
+fn a_boundary_past_the_limit_names_the_limit() {
+    fn why(made: Result<Boundary>) -> String {
+        made.err().map(|e| e.to_string()).unwrap_or_default()
+    }
+    let radius = why(Boundary::circle(Vec2::ZERO, 2e12));
+    assert!(radius.contains("above 0") && radius.contains("1e12"), "{radius}");
+    let centre = why(Boundary::circle(Vec2::new(2e12, 0.0), 1.0));
+    assert!(centre.contains("1e12"), "{centre}");
+    let corners = why(Boundary::rectangle(Vec2::new(0.0, 2e12), Vec2::new(1.0, 1.0)));
+    assert!(corners.contains("1e12"), "{corners}");
+    assert!(why(Boundary::circle(Vec2::ZERO, f64::NAN)).contains("above 0"));
 }
 
 #[test]

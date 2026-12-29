@@ -99,7 +99,7 @@ fn pi() -> Ivl {
     Ivl::new(PI, next_up(PI))
 }
 
-/// The value `v` of `cos`, `sin` or `atan2`, enclosed: the platform's libm returns them
+/// The value `v` of `cos`, `sin` or `atan2`, enclosed: `det` returns them
 /// within one ulp of the true value (the convention of [`crate::geom::certified`]: two
 /// roundings), and one ulp of a normal `v` is at most `2u |v|` = `gamma(2) |v|` to first
 /// order; `f64::MIN_POSITIVE` covers a subnormal's ulp.

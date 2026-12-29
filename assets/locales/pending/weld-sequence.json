@@ -1,0 +1,9 @@
+{
+  "en": { "cmd.weld.sequence": "Weld Sequence" },
+  "ar": { "cmd.weld.sequence": "تسلسل اللحام" },
+  "de": { "cmd.weld.sequence": "Schweißfolge" },
+  "he": { "cmd.weld.sequence": "סדר ריתוך" },
+  "ja": { "cmd.weld.sequence": "溶接順序" },
+  "vi": { "cmd.weld.sequence": "Trình tự hàn" },
+  "zh": { "cmd.weld.sequence": "焊接顺序" }
+}

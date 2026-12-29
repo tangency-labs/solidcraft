@@ -46,6 +46,7 @@ fn filter_if_useful(
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
+    solidcraft_engine_app::install();
     let args = std::env::args_os().skip(1).collect::<Vec<_>>();
     let [flux, out] = args.as_slice() else {
         return Err("Usage: penumbra_caustic_camera MAP.f32 NEW_OUTPUT_DIR".into());

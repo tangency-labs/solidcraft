@@ -8,8 +8,8 @@
     "diagnostic.curve_pick_ambiguous": "{sketch} 中有 {count} 个轮廓恰好由 {curves} 这些曲线围成；请添加一条曲线来区分它们，或按索引或点选取"
   },
   "ar": {
-    "diagnostic.curve_pick_missing": "لا يوجد مقطع في {sketch} محاط تماماً بالمنحنيات {curves} (تم حذف منحنى، أو أن منحنى آخر يقطع المنطقة الآن)",
-    "diagnostic.curve_pick_ambiguous": "{count} مقاطع في {sketch} محاطة تماماً بالمنحنيات {curves}؛ أضف منحنى للتمييز بينها، أو اختر حسب الفهرس أو النقطة"
+    "diagnostic.curve_pick_missing": "لا يوجد مقطع في {sketch} محاط تمامًا بالمنحنيات {curves} (تم حذف منحنى، أو أن منحنى آخر يقطع المنطقة الآن)",
+    "diagnostic.curve_pick_ambiguous": "{count} مقاطع في {sketch} محاطة تمامًا بالمنحنيات {curves}؛ أضف منحنى للتمييز بينها، أو اختر حسب الفهرس أو النقطة"
   },
   "he": {
     "diagnostic.curve_pick_missing": "אין פרופיל ב-{sketch} שתחום בדיוק על ידי העקומים {curves} (עקום נמחק, או שעקום אחר חותך כעת את האזור)",
@@ -25,7 +25,7 @@
   },
   "de": {
     "diagnostic.curve_pick_missing": "kein Profil von {sketch} wird mehr genau durch die Kurven {curves} begrenzt (eine Kurve wurde gelöscht, oder eine andere Kurve schneidet jetzt den Bereich)",
-    "diagnostic.curve_pick_ambiguous": "{count} Profile von {sketch} werden genau durch die Kurven {curves} begrenzt; füge eine Kurve hinzu, um sie zu unterscheiden, oder wähle nach Index oder Punkt"
+    "diagnostic.curve_pick_ambiguous": "{count} Profile von {sketch} werden genau durch die Kurven {curves} begrenzt; fügen Sie eine Kurve hinzu, um sie zu unterscheiden, oder wählen Sie nach Index oder Punkt"
   },
   "ko": {
     "diagnostic.curve_pick_missing": "{sketch}에 {curves} 곡선으로 정확히 둘러싸인 프로필이 없습니다(곡선이 삭제되었거나 다른 곡선이 해당 영역을 가르기 때문입니다)",

@@ -16,6 +16,7 @@
 //! client could use (docs/layers.md §1). No recursion. Inputs are hostile: a direction that has
 //! no length, a face of no size, numbers that are not finite give a refusal or a plain answer,
 //! never a panic.
+use cad_geom::det::DetMath;
 use std::f64::consts::FRAC_PI_2;
 
 use cad_values::{Plane, Vec2, Vec3};
@@ -177,7 +178,7 @@ pub fn chord_gap(axis: Vec3, a: Vec3, b: Vec3) -> ChordGap {
 #[must_use]
 pub fn centre_angle(plane: &Plane, min: Vec3, max: Vec3) -> f64 {
     let centre = (min + max) * 0.5 - plane.origin;
-    centre.dot(plane.y).atan2(centre.dot(plane.x))
+    centre.dot(plane.y).det_atan2(centre.dot(plane.x))
 }
 
 /// The angle a tool made about the middle line at the angle `from` is turned by about the axis to
@@ -194,7 +195,7 @@ pub fn copy_turn(from: f64, to: f64, back: bool) -> f64 {
 /// sense puts the copy in nearly the same place (or the angles are not numbers).
 #[must_use]
 pub fn turn_tells_sense(from: f64, to: f64) -> bool {
-    (to - from).sin().abs() > TELLING_TURN
+    (to - from).det_sin().abs() > TELLING_TURN
 }
 
 /// Whether a copy turned by [`copy_turn`] from `from` to `to` (not back) lies about the mirror of
@@ -206,7 +207,7 @@ pub fn lies_turned_back(plane: &Plane, min: Vec3, max: Vec3, from: f64, to: f64)
     let lies = centre_angle(plane, min, max);
     let mirror = from - (to - from);
     // Nearer the short way round is a larger cosine of the angle between.
-    (lies - mirror).cos() > (lies - to).cos()
+    (lies - mirror).det_cos() > (lies - to).det_cos()
 }
 
 /// The quarter turn that takes a section on the plane into the shaft (radians): a quarter turn

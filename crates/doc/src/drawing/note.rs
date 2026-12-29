@@ -15,6 +15,10 @@
 //! - **The branches** (#13059) are more leaders of a note on a view, each to an edge or a corner of
 //!   the view's model, saved by name as the anchor's are. A note on a view alone has its first branch
 //!   as its first leader.
+//! - **A centre annotation** of the note's view (#32487) can end a leader too, the anchor's or a
+//!   branch's: named by id as a dimension between centres names it ([`CentreEnd`]), it ends on a
+//!   mark's or a pitch circle's centre, on one of a centre line's own ends, or on a centre line's
+//!   middle, and is lost while that annotation is deleted.
 //! - **The leaders** are worked out, never saved, from where the anchor and each branch stand with
 //!   the model now ([`Document::resolve_notes`]). A lost reference loses only its own leader: the note
 //!   and its text stay where they are.
@@ -22,8 +26,8 @@
 //! The rules, beside the record's: its sheet or view is one of the drawing's; an edge or a corner
 //! keeps a dimension's reference rules; branches only on a note on a view, and at most
 //! [`MAX_LEADERS`] leaders in all ([`leaders_refused`]); its place is on paper
-//! ([`is_paper_coordinate`]); its text height is [`CAP_MM`]; at most [`MAX_NOTES`] notes, listed by
-//! id.
+//! ([`is_paper_coordinate`]); its text height is [`CAP_MM`], and the width it wraps to
+//! [`WRAP_MM`]; at most [`MAX_NOTES`] notes, listed by id.
 
 use std::ops::RangeInclusive;
 
@@ -34,7 +38,7 @@ use solidcraft_geom::drawing_view::is_paper_coordinate;
 use solidcraft_geom::paper::MAX_SIDE_MM;
 
 use super::by_id::Record;
-use super::dimension::{Lookup, ModelEdge, ModelPoint, Reference, Status, check_edge, check_point};
+use super::dimension::{CentreEnd, Lookup, ModelEdge, ModelPoint, Reference, Status, check_edge, check_point};
 use super::hardware_callout::{self, HardwareRef};
 use super::{Drawing, require};
 use crate::{DocError, Document, Model, Result, ids};
@@ -45,6 +49,9 @@ pub const MAX_NOTES: usize = 10_000;
 pub const MAX_LEADERS: usize = 16;
 /// The text heights a note may set, in millimetres of paper.
 pub const CAP_MM: RangeInclusive<f64> = 0.5..=100.0;
+/// The widths a note's lines may wrap to, in millimetres of paper: from a word's width up to the
+/// largest paper.
+pub const WRAP_MM: RangeInclusive<f64> = 1.0..=MAX_SIDE_MM;
 
 /// What a note belongs to.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -69,6 +76,13 @@ pub enum Anchor {
         view: u64,
         point: ModelPoint,
     },
+    /// A centre annotation of a view, by id (#32487): its leader ends on a mark's or a pitch circle's
+    /// centre, on one of a centre line's own ends, or on a centre line's middle.
+    Centre {
+        #[serde(with = "crate::ids")]
+        view: u64,
+        on: CentreEnd,
+    },
 }
 
 impl Anchor {
@@ -76,23 +90,34 @@ impl Anchor {
     pub fn view(&self) -> Option<u64> {
         match self {
             Anchor::Sheet(_) => None,
-            Anchor::View(view) | Anchor::Edge { view, .. } | Anchor::Corner { view, .. } => Some(*view),
+            Anchor::View(view) | Anchor::Edge { view, .. } | Anchor::Corner { view, .. } | Anchor::Centre { view, .. } => Some(*view),
         }
     }
 
-    /// The model references its leader points at (empty for a sheet or view anchor; one for an
-    /// edge or body corner/centre; two for a line intersection).
+    /// The model references its leader points at (empty for a sheet or view anchor and a centre
+    /// annotation, whose own are the annotation's; one for an edge or body corner/centre; two for a
+    /// line intersection).
     pub fn references(&self) -> Vec<Reference<'_>> {
         match self {
             Anchor::Sheet(_) | Anchor::View(_) => Vec::new(),
             Anchor::Edge { edge, .. } => vec![Reference::Edge(edge)],
             Anchor::Corner { point, .. } => point.references(),
+            Anchor::Centre { on, .. } => on.references(),
         }
     }
 
-    /// Whether its leader points at the model (an edge or a corner).
+    /// Whether it has a leader: to the model (an edge or a corner) or to a centre annotation.
     pub fn on_model(&self) -> bool {
-        matches!(self, Anchor::Edge { .. } | Anchor::Corner { .. })
+        matches!(self, Anchor::Edge { .. } | Anchor::Corner { .. } | Anchor::Centre { .. })
+    }
+
+    /// The centre annotation its leader ends on, to name another in its place: a view's copy names
+    /// the copies of its annotations.
+    pub fn centre_mut(&mut self) -> Option<&mut CentreEnd> {
+        match self {
+            Anchor::Centre { on, .. } => Some(on),
+            Anchor::Sheet(_) | Anchor::View(_) | Anchor::Edge { .. } | Anchor::Corner { .. } => None,
+        }
     }
 
     /// Whether it is on sheet `sheet` or in one of `views` (listed by id): it goes with them.
@@ -100,20 +125,21 @@ impl Anchor {
         sheet.is_some_and(|sheet| *self == Anchor::Sheet(sheet)) || self.view().is_some_and(|v| views.binary_search(&v).is_ok())
     }
 
-    /// Where its leader stands with the model now: a sheet or a view alone reads no model
-    /// ([`End::NONE`]). A note's and anything else placed as one is.
-    pub(super) fn end(&self, lookup: &mut Lookup<'_>, basis: Option<&Plane>) -> End {
+    /// Where its leader stands with the model now, a centre annotation's read in `drawing`: a sheet or
+    /// a view alone reads no model ([`End::NONE`]). A note's and anything else placed as one is.
+    pub(super) fn end(&self, lookup: &mut Lookup<'_>, drawing: &Drawing, basis: Option<&Plane>) -> End {
         match self {
             Anchor::Sheet(_) | Anchor::View(_) => End::NONE,
             Anchor::Edge { edge, along, .. } => End::edge(lookup, edge, *along),
             Anchor::Corner { point, .. } => End::corner(lookup, point, basis),
+            Anchor::Centre { on, .. } => End::centre(lookup, drawing, on, basis),
         }
     }
 
     /// The same anchor on view `view`, when it is on one.
     pub fn on_view(&self, view: u64) -> Anchor {
         let mut anchor = self.clone();
-        if let Anchor::View(on) | Anchor::Edge { view: on, .. } | Anchor::Corner { view: on, .. } = &mut anchor {
+        if let Anchor::View(on) | Anchor::Edge { view: on, .. } | Anchor::Corner { view: on, .. } | Anchor::Centre { view: on, .. } = &mut anchor {
             *on = view;
         }
         anchor
@@ -128,15 +154,18 @@ pub enum Branch {
     Edge(ModelEdge),
     /// It ends on the corner or the centre.
     Corner(ModelPoint),
+    /// It ends on a centre annotation of the note's view, as an anchor on one does (#32487).
+    Centre(CentreEnd),
 }
 
 impl Branch {
     /// The model references it points at (one for an edge or body corner; two for a line
-    /// intersection).
+    /// intersection; none for a centre annotation, whose own are the annotation's).
     pub fn references(&self) -> Vec<Reference<'_>> {
         match self {
             Branch::Edge(edge) => vec![Reference::Edge(edge)],
             Branch::Corner(point) => point.references(),
+            Branch::Centre(on) => on.references(),
         }
     }
 }
@@ -167,6 +196,12 @@ pub struct Note {
     /// The height of its capitals on paper, when it sets its own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cap_mm: Option<f64>,
+    /// The width its lines wrap to on paper, in millimetres, when it sets one (#25829): a line longer
+    /// than that breaks between words, a word wider than it stands on a line of its own, and the
+    /// note's own line breaks stay. None, as every note was before wrapping: each line is as long as
+    /// its text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wrap_mm: Option<f64>,
     /// Which end of its text sits at its place, and how each line stands in the block: left starts at the
     /// place, centre centres on it, right ends at it, each line of several the same way (#20122). None
     /// is the layout every note had before alignments: the block centred on the place, its lines
@@ -182,6 +217,10 @@ pub struct Note {
     /// A flat pattern view's leader ends on that hole.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hardware: Option<HardwareRef>,
+    /// Part of its sheet's format, as an imported template brings its text (#3875): only on a sheet,
+    /// read-only to the note commands, and replaced when a template is applied.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub format: bool,
 }
 
 impl Note {
@@ -198,6 +237,21 @@ impl Note {
     /// Whether one of its leaders points at the model ([`Note::references`]).
     pub fn on_model(&self) -> bool {
         self.references().next().is_some()
+    }
+
+    /// Each centre annotation end its leaders name, the anchor's then each branch's, to name another
+    /// in its place: a view's copy names the copies of its annotations.
+    pub fn centre_ends_mut(&mut self) -> impl Iterator<Item = &mut CentreEnd> {
+        let branches = self.branches.iter_mut().filter_map(|branch| if let Branch::Centre(on) = branch { Some(on) } else { None });
+        self.anchor.centre_mut().into_iter().chain(branches)
+    }
+
+    /// The drawing's centre annotations its leaders end on, by id: a sheet reads it again when one of
+    /// them changes or is deleted, as it reads a dimension that measures one.
+    pub fn centre_annotations(&self) -> Vec<u64> {
+        let anchor = if let Anchor::Centre { on, .. } = &self.anchor { Some(on) } else { None };
+        let branches = self.branches.iter().filter_map(|branch| if let Branch::Centre(on) = branch { Some(on) } else { None });
+        anchor.into_iter().chain(branches).filter_map(CentreEnd::annotation).collect()
     }
 }
 
@@ -240,11 +294,22 @@ impl Drawing {
                 })?;
             }
             Anchor::Corner { point, .. } => check_point(point)?,
+            Anchor::Centre { view, on } => self.check_centre_leader(on, *view)?,
         }
         match anchor.view() {
             Some(view) => require(self.view(view).is_some(), || format!("it is on view {}, which the drawing doesn't have", ids::encode(view))),
             None => Ok(()),
         }
+    }
+
+    /// A leader's end on centre annotation `on`, for a note or anything placed as one on view `view`:
+    /// a mark, a line or one of its ends, or a pitch circle, on the same view, as a dimension's end is
+    /// ([`Drawing::check_centre_end`]). A model point or edge is a corner's or an edge's.
+    fn check_centre_leader(&self, on: &CentreEnd, view: u64) -> Result<()> {
+        require(on.annotation().is_some(), || {
+            "a leader on a centre annotation names a mark, a line, a line's end or a pitch circle: a model point is a corner, an edge an edge".into()
+        })?;
+        self.check_centre_end(on, view)
     }
 
     fn check_note(&self, n: &Note) -> Result<()> {
@@ -253,10 +318,13 @@ impl Drawing {
         if let Some(why) = leaders_refused(n.anchor.view().is_some(), n.branches.len(), leaders) {
             return Err(DocError::Invalid(why));
         }
+        // Branches are only on a note on a view (just above), so it has one.
+        let view = n.anchor.view().unwrap_or_default();
         for branch in &n.branches {
             match branch {
                 Branch::Edge(edge) => check_edge(edge)?,
                 Branch::Corner(point) => check_point(point)?,
+                Branch::Centre(on) => self.check_centre_leader(on, view)?,
             }
         }
         if let Some(hole) = &n.hardware {
@@ -264,12 +332,16 @@ impl Drawing {
             require(n.anchor.view().is_some(), || "a hardware callout is on a view".into())?;
         }
         require(!n.content.0.is_empty(), || "it has some text".into())?;
+        require(!n.format || matches!(n.anchor, Anchor::Sheet(_)), || "a note of a sheet's format is on a sheet".into())?;
         n.content.validate().map_err(|e| DocError::Invalid(e.0.into()))?;
         let can_read = |part: &Part| !matches!(part, Part::Field { source: Source::Prompt | Source::Row, .. });
         require(n.content.0.iter().all(can_read), || "its fields read the drawing, its sheet, its component or its newest revision".into())?;
         let [x, y] = n.at;
         require(is_paper_coordinate(x) && is_paper_coordinate(y), || format!("its place is at most {MAX_SIDE_MM} mm on paper"))?;
-        require(n.cap_mm.is_none_or(|cap| CAP_MM.contains(&cap)), || format!("its text height is {} to {} mm", CAP_MM.start(), CAP_MM.end()))
+        require(n.cap_mm.is_none_or(|cap| CAP_MM.contains(&cap)), || format!("its text height is {} to {} mm", CAP_MM.start(), CAP_MM.end()))?;
+        require(n.wrap_mm.is_none_or(|width| WRAP_MM.contains(&width)), || {
+            format!("the width it wraps to is {} to {} mm", WRAP_MM.start(), WRAP_MM.end())
+        })
     }
 }
 
@@ -293,8 +365,19 @@ impl End {
     }
 
     fn corner(lookup: &mut Lookup<'_>, point: &ModelPoint, basis: Option<&Plane>) -> End {
-        match lookup.point(point, basis) {
+        // A note names no crossing ([`ModelPoint::Crossing`]): it reads no section's cut.
+        match lookup.point(point, basis, None, None) {
             Ok(resolved) => End { status: Status::Ok, point: Some(resolved.at), exact: resolved.exact },
+            Err(status) => End { status, point: None, exact: false },
+        }
+    }
+
+    /// The leader on centre annotation `on` of `drawing`, on the view through `basis` (none: its view
+    /// can't be read).
+    fn centre(lookup: &mut Lookup<'_>, drawing: &Drawing, on: &CentreEnd, basis: Option<&Plane>) -> End {
+        let Some(basis) = basis else { return End { status: Status::Unmeasurable("its view can't be read".into()), point: None, exact: false } };
+        match lookup.centre_tip(drawing, on, basis) {
+            Ok((at, exact)) => End { status: Status::Ok, point: Some(at), exact },
             Err(status) => End { status, point: None, exact: false },
         }
     }
@@ -322,10 +405,11 @@ impl Document {
             .map(|id| {
                 let n = drawing.notes.by_id(*id).ok_or_else(|| DocError::Unknown(format!("note {}", ids::encode(*id))))?;
                 let basis = n.anchor.view().and_then(|v| drawing.resolve_view(v).ok().map(|r| r.basis));
-                let anchor = n.anchor.end(&mut lookup, basis.as_ref());
+                let anchor = n.anchor.end(&mut lookup, drawing, basis.as_ref());
                 let mut branch = |branch: &Branch| match branch {
                     Branch::Edge(edge) => End::edge(&mut lookup, edge, None),
                     Branch::Corner(point) => End::corner(&mut lookup, point, basis.as_ref()),
+                    Branch::Centre(on) => End::centre(&mut lookup, drawing, on, basis.as_ref()),
                 };
                 let mut anchor = anchor;
                 if let Some(hole) = &n.hardware

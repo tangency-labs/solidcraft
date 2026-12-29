@@ -2,14 +2,15 @@
 //!
 //! Browsers expose no device identity, and a smooth wheel sends the small, evenly spaced vertical
 //! steps a two-finger swipe does, so the viewport pans where the user expects a zoom. The default
-//! stays two-finger pan (what most browser users, on trackpads, want). When the first scrolls in the
-//! viewport look like a perfectly steady vertical wheel, a small notice asks once whether to make
-//! the wheel zoom (Preferences › Navigation › Scroll wheel in the browser, Always zoom), or never to
-//! ask again. Nothing here changes how the view moves until the user says so.
+//! stays two-finger pan (what trackpad users expect). When the first scrolls in the viewport look
+//! like a steady vertical wheel, a small notice asks once whether to make the wheel zoom
+//! (Preferences › Navigation › Scroll wheel, Always zoom), or never to ask again. Nothing here
+//! changes how the view moves until the user says so.
 //!
 //! The browser's own hints decide first (`hint`): a wheel that reports `wheelDeltaY` in multiples
-//! of 120 that are not `-3 × deltaY` is a notched wheel. A line-mode wheel and steps of at least
-//! 40 points already zoom, so they are never asked about. What is left is the step-timing check.
+//! of 120 (or fractional high-resolution steps) that differ from `-3 × deltaY` is a mouse wheel. A
+//! line-mode wheel and steps of at least 40 points already zoom, so they are never asked about.
+//! What is left is the step-timing check (using the browser's per-event timestamps).
 
 use crate::SolveApp;
 use crate::prefs::BrowserScrollWheel;
@@ -47,14 +48,21 @@ const IDLE: f64 = 0.1;
 /// Scrolls looked at before giving up: a trackpad user is never asked.
 const MAX_SCROLLS: u8 = 3;
 /// How long the notice stays when nobody points at it.
-pub(crate) const SHOW_SECONDS: f64 = 30.0;
+pub(crate) use crate::ui_kit::present::notices::OFFER_SECONDS as SHOW_SECONDS;
 
 /// What the browser's hints say about a small point-mode step, before any timing.
 pub fn hint(delta_y: f64, wheel_delta_y: Option<f64>) -> Option<Verdict> {
     let legacy = wheel_delta_y?;
-    // A trackpad reports `-3 × deltaY`; a notched wheel reports whole multiples of 120 that differ.
-    let notched = legacy != 0.0 && legacy % 120.0 == 0.0 && (legacy - -3.0 * delta_y).abs() > 1e-6;
-    notched.then_some(Verdict::Wheel)
+    if !legacy.is_finite() || !delta_y.is_finite() || legacy == 0.0 {
+        return None;
+    }
+    // A trackpad reports about `-3 × deltaY` (scaling with browser page zoom if `wheelDeltaY`
+    // isn't scaled alongside `deltaY`). Notched wheels send multiples of 120 that differ from
+    // `-3 × deltaY`; fractional high-resolution wheels report ~`1.2 × deltaY`, so require
+    // `|wheelDeltaY| < 1.4 × |deltaY|` to leave zoomed trackpads out (#20825).
+    let wheel =
+        if legacy % 120.0 == 0.0 { (legacy - -3.0 * delta_y).abs() > 1e-6 } else { legacy * delta_y < 0.0 && legacy.abs() < 1.4 * delta_y.abs() };
+    wheel.then_some(Verdict::Wheel)
 }
 
 /// The timing check over a scroll's first steps: same direction and within 10% of the first step's
@@ -177,13 +185,6 @@ impl Action {
             Self::Dismiss => "ui.browser_wheel_hint_dismiss",
         }
     }
-
-    pub(crate) fn kind(self) -> crate::viewport::ToastKind {
-        match self {
-            Self::Zoom => crate::viewport::ToastKind::Primary,
-            Self::Dismiss => crate::viewport::ToastKind::Dismiss,
-        }
-    }
 }
 
 /// Handles of the notice for scripts: its rect, its buttons in order and its close.
@@ -224,7 +225,7 @@ pub(crate) fn due(app: &mut SolveApp, ctx: &egui::Context) -> Option<String> {
     }
     let now = ctx.input(|i| i.time);
     let since = *app.wheel_hint.since.get_or_insert(now);
-    if !(now - since).is_finite() || now - since >= SHOW_SECONDS {
+    if crate::ui_kit::present::notices::expired(since, now, SHOW_SECONDS) {
         app.wheel_hint.hidden = true;
         return None;
     }
@@ -239,8 +240,8 @@ pub(crate) fn left(app: &SolveApp, ctx: &egui::Context) -> f32 {
 
 /// The notice was drawn at `rect`: a pointer on it keeps it up.
 pub(crate) fn keep(app: &mut SolveApp, ctx: &egui::Context, rect: egui::Rect) {
-    if ctx.input(|i| i.pointer.hover_pos()).is_some_and(|pos| rect.contains(pos)) {
-        app.wheel_hint.since = Some(ctx.input(|i| i.time));
+    if let Some(now) = crate::ui_kit::present::notices::hover_time(ctx, rect) {
+        app.wheel_hint.since = Some(now);
     }
 }
 
@@ -281,11 +282,20 @@ mod tests {
     #[test]
     fn the_browsers_hints_decide_before_the_timing() {
         assert_eq!(hint(3.0, Some(-120.0)), Some(Verdict::Wheel));
+        assert_eq!(hint(12.5, Some(-15.0)), Some(Verdict::Wheel), "fractional high-res wheel tick");
+        assert_eq!(hint(25.0, Some(-30.0)), Some(Verdict::Wheel), "quarter-notch high-res wheel tick");
         assert_eq!(hint(3.0, Some(-9.0)), None, "-3 x deltaY is what a trackpad reports");
+        assert_eq!(hint(10.0, Some(-29.0)), None, "minor rounding on a trackpad stays unknown");
+        assert_eq!(hint(8.0, Some(-30.0)), None, "trackpad at 125% page zoom");
+        assert_eq!(hint(12.5, Some(-30.0)), None, "trackpad at 80% page zoom");
         assert_eq!(hint(40.0, Some(-120.0)), None, "120 = -3 x -40 cannot tell");
+        assert_eq!(hint(3.0, Some(0.0)), None);
+        assert_eq!(hint(f64::NAN, Some(-120.0)), None);
         assert_eq!(hint(3.0, None), None);
         let sample = WheelSample { wheel_delta_y: Some(-120.0), ..step(0.0, 3.0) };
         assert_eq!(run([sample]), vec![Verdict::Wheel], "one step is enough when the hint says wheel");
+        let high_res = WheelSample { wheel_delta_y: Some(-15.0), ..step(0.0, 12.5) };
+        assert_eq!(run([high_res]), vec![Verdict::Wheel], "one fractional high-res step is enough");
     }
 
     #[test]

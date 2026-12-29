@@ -5,7 +5,7 @@ use serde_json::Value;
 use solidcraft_derive::json;
 
 use super::{
-    ActivateParams, ActivateResult, CapturePositionParams, CapturePositionResult, CopyParams, CopyResult, CreateParams, CreateResult,
+    About, ActivateParams, ActivateResult, CapturePositionParams, CapturePositionResult, CopyParams, CopyResult, CreateParams, CreateResult,
     CycleColorParams, CycleColorResult, DeleteParams, DeleteResult, DragParams, DragResult, EditInPlaceParams, FinishEditParams, FromBodiesParams,
     FromBodiesResult, GroundParams, GroundResult, HistoryVisibilityParams, HistoryVisibilityResult, ListParams, ListResult, MirrorComponentsParams,
     MirrorComponentsResult, MoveBodiesParams, MoveBodiesResult, MoveFeaturesParams, MoveParams, MoveResult, MoveSketchesParams, MoveSketchesResult,
@@ -25,11 +25,15 @@ fn schemas_and_the_key_check_agree() {
     assert_keys(
         input_schema_for::<OccurrenceAlignParams>(),
         &[
+            "angle",
             "capture",
+            "coaxial",
             "flip",
             "from",
             "from_face",
+            "from_frame",
             "from_plane",
+            "match_axes",
             "move_grounded",
             "occurrence",
             "occurrences",
@@ -37,6 +41,7 @@ fn schemas_and_the_key_check_agree() {
             "paths",
             "to",
             "to_face",
+            "to_frame",
             "to_plane",
         ],
     );
@@ -49,7 +54,7 @@ fn schemas_and_the_key_check_agree() {
     assert_keys(input_schema_for::<ListParams>(), &["bodies", "compact"]);
     assert_keys(input_schema_for::<PropertiesParams>(), &["about", "component", "descendants"]);
     assert_keys(input_schema_for::<RenameParams>(), &["component", "name"]);
-    assert_keys(input_schema_for::<DeleteParams>(), &["component"]);
+    assert_keys(input_schema_for::<DeleteParams>(), &["component", "components"]);
     assert_keys(input_schema_for::<UnlockParams>(), &["component"]);
     assert_keys(input_schema_for::<HistoryVisibilityParams>(), &["component"]);
     assert_keys(input_schema_for::<CycleColorParams>(), &["component"]);
@@ -77,10 +82,11 @@ fn schemas_and_the_key_check_agree() {
             "to_matrix",
             "tolerance",
             "translate",
+            "until_contact",
         ],
     );
     assert_keys(input_schema_for::<DragParams>(), &["at", "continuous", "occurrence", "path", "point", "rotate"]);
-    assert_keys(input_schema_for::<OccurrencePropertiesParams>(), &["about", "descendants", "occurrence", "path"]);
+    assert_keys(input_schema_for::<OccurrencePropertiesParams>(), &["about", "descendants", "occurrence", "path", "with"]);
     assert_keys(input_schema_for::<MoveBodiesParams>(), &["bodies", "component", "component_path", "from_path"]);
     assert_keys(input_schema_for::<MoveSketchesParams>(), &["component", "sketches"]);
 }
@@ -135,6 +141,13 @@ fn strict_keeps_todays_errors() {
         ("component.delete", json!({})),
         ("component.delete", json!({"component": false})),
         ("component.delete", json!({"component": 0})),
+        ("component.delete", json!({"components": null})),
+        ("component.delete", json!({"components": []})),
+        ("component.delete", json!({"components": "Part"})),
+        ("component.delete", json!({"components": [true]})),
+        ("component.delete", json!({"components": [0]})),
+        ("component.delete", json!({"components": ["no such part"]})),
+        ("component.delete", json!({"component": 0, "components": [0]})),
         ("component.unlock", json!({})),
         ("component.unlock", json!({"component": [0]})),
         ("component.unlock", json!({"component": 0})),
@@ -228,7 +241,17 @@ fn the_schemas_take_what_the_handlers_read() {
     // `conforms` doesn't read patterns: pin the text that keeps blank names out.
     let rename = input_schema_for::<RenameParams>();
     assert_eq!(rename.as_value()["$defs"]["ComponentName"]["pattern"], crate::schema::types::not_blank_pattern());
-    takes(input_schema_for::<DeleteParams>(), &[(json!({"component": 2}), true), (json!({}), false)]);
+    takes(
+        input_schema_for::<DeleteParams>(),
+        &[
+            (json!({"component": 2}), true),
+            (json!({"components": [2, "Arm"]}), true),
+            (json!({}), false),
+            (json!({"components": []}), false),
+            (json!({"components": "Arm"}), false),
+            (json!({"component": 2, "components": ["Arm"]}), false),
+        ],
+    );
     takes(input_schema_for::<UnlockParams>(), &[(json!({"component": "rig"}), true), (json!({}), false)]);
     takes(
         input_schema_for::<HistoryVisibilityParams>(),
@@ -284,6 +307,36 @@ fn the_check_reads_keys_as_the_handlers_do() {
     assert_eq!(issues("component.from_bodies", json!({"bodies": ["a", "a"]})), ["bodies must list 1..1000 distinct existing definition bodies"]);
     assert_eq!(issues("component.properties", json!({"about": [1]})), ["`about` must be a point [x, y, z] in mm"]);
     assert_eq!(issues("component.properties", json!({"about": null})), none);
+    // An axis or a point to pick (#10998), refused as the command itself refuses it.
+    for about in [
+        json!({"axis": {"edge": [20, 0, 0]}}),
+        json!({"axis": {"edge": [20, 0, 0], "body": "Block (Block:2)"}}),
+        json!({"axis": {"type": "face", "at": [1, 2, 3], "name": "F1:side"}}),
+        json!({"axis": "Hinge"}),
+        json!({"axis": {"origin": ["r", 0, 0], "dir": [0, 0, 1]}}),
+        json!({"axis": {"sketch": "Line", "curve": "l1"}}),
+        json!({"point": {"vertex": [0, 0, 0], "body": "Block"}}),
+        json!({"point": {"construct_point": "Middle"}}),
+        json!({"point": "Middle"}),
+        json!({"point": {"x": 1, "y": 2, "z": 3}}),
+    ] {
+        assert_eq!(issues("component.properties", json!({"about": about})), none, "{about}");
+        assert_eq!(issues("occurrence.properties", json!({"occurrence": 1, "about": about})), none, "{about}");
+        let schema = input_schema_for::<About>();
+        assert!(conforms(schema.as_value(), schema.as_value(), &about), "{about}");
+    }
+    for (about, why) in [
+        (json!({"frame": "CS1"}), "`about` must be a point [x, y, z] in mm, {\"axis\": …} or {\"point\": …}"),
+        (json!({"axis": "X", "point": [0, 0, 0]}), "`about` takes `axis` or `point`, not both"),
+        (json!({"axis": {"dir": [0, 0, 0]}}), "axis needs a non-zero `dir`"),
+    ] {
+        assert_eq!(issues("component.properties", json!({"about": about})), [why], "{about}");
+    }
+    for about in [json!({"axis": 7}), json!({"axis": {"vertex": [0, 0, 0]}}), json!({"point": {"edge": [0, 0, 0]}}), json!({"point": 7})] {
+        assert_eq!(issues("component.properties", json!({"about": about})).len(), 1, "{about}");
+        let schema = input_schema_for::<About>();
+        assert!(!conforms(schema.as_value(), schema.as_value(), &about), "{about}");
+    }
     assert_eq!(issues("component.properties", json!({"descendants": null})), ["`descendants` must be a boolean"]);
     assert_eq!(issues("component.properties", json!({"component": null})), ["`component` must be a component id or name"]);
     assert_eq!(issues("component.hide_history", json!({"component": false})), ["`component` must be a component id or name"]);
@@ -541,6 +594,9 @@ fn replies_match_the_output_schemas_of_the_component_commands() {
         json!({"component": "root", "about": [10, 0, 0]}),
         json!({"about": {"x": 1, "y": 2, "z": 3}, "descendants": true}),
         json!({"about": null}),
+        json!({"component": "root", "about": {"axis": "Z"}}),
+        json!({"component": "root", "about": {"axis": {"origin": [1, 2, 3], "dir": [0, 1, 0]}}}),
+        json!({"component": "root", "about": {"point": [1, 2, 3]}}),
         json!({"component": "Top"}),
     ] {
         let measured = run("component.properties", p.clone());
@@ -594,14 +650,14 @@ fn create_refuses_an_unknown_key_as_before() {
         assert!(e.contains("unknown parameter `nme`") ^ (level == ParamCheck::Strict), "{level:?}: {e}");
         assert!(e.contains("nme"), "{e}");
     }
-    let mut s = Session::default();
+    let mut s = crate::session();
     let e = s.execute("component.create", &json!({"bodies": ["A"]})).unwrap_err().to_string();
     assert!(e.contains("use component.move_bodies or component.from_bodies"), "{e}");
 }
 
 #[test]
 fn editing_in_place_outside_the_window_only_checks_the_component() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     let made = s.execute("component.create", &json!({"name": "Bracket"})).unwrap_or_else(|e| panic!("{e}"));
     let e = s.execute("component.edit_in_place", &json!({"component": made["component"]})).unwrap_err().to_string();
     assert!(e.contains("not linked"), "{e}");
@@ -611,7 +667,7 @@ fn editing_in_place_outside_the_window_only_checks_the_component() {
 
 #[test]
 fn finishing_an_edit_outside_the_window_changes_nothing() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10})).unwrap_or_else(|e| panic!("{e}"));
     let (doc, undo) = (s.doc.clone(), s.undo.len());
     let r = s.execute("component.finish_edit", &json!({})).unwrap_or_else(|e| panic!("{e}"));
@@ -626,8 +682,9 @@ fn replies_match_the_output_schema() {
     let required: Vec<&str> = schema.get("required").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).collect();
     assert!(!required.contains(&"param_warnings"));
     assert!(!required.contains(&"shared"), "`shared` is left out when nothing shared moved");
+    assert!(!required.contains(&"reverted") && !required.contains(&"warning"), "`reverted` and `warning` are left out when nothing was put back");
 
-    let mut s = Session::default();
+    let mut s = crate::session();
     let comp = s.execute("component.create", &json!({"name": "Extrusion"})).unwrap_or_else(|e| panic!("{e}"));
     let comp_id = comp["component"].as_u64().unwrap_or(0);
     s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 40})).unwrap_or_else(|e| panic!("{e}"));
@@ -672,7 +729,7 @@ fn mirror_replies_match_the_output_schema() {
 fn a_mirror_plane_user_matches_the_parameter_users_schema() {
     let schema = output_schema_for::<crate::schema::parameters::ParamUsersResult>();
     let schema = schema.as_value();
-    let mut s = Session::default();
+    let mut s = crate::session();
     s.execute("component.create", &json!({"name": "Part", "grounded": false})).unwrap();
     s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 4, "corner": [20, 0, 0]})).unwrap();
     s.execute("component.activate", &json!({"component": "root"})).unwrap();
@@ -693,7 +750,7 @@ fn sketch_square(s: &mut Session) {
 /// sketch "OnFace" on the box's top face and a sketch "OnXY" on XY. Returns the session, the
 /// part, its placement and the two sketches.
 fn sketch_on_a_part_face() -> (Session, u64, u64, u64, u64) {
-    let mut s = Session::default();
+    let mut s = crate::session();
     let run = |s: &mut Session, c: &str, p: Value| s.execute(c, &p).unwrap_or_else(|e| panic!("{c}: {e}"));
     let part = run(&mut s, "component.create", json!({"name":"Part","parent":0,"grounded":false}));
     let (component, occurrence) = (part["component"].as_u64().unwrap(), part["occurrence"].as_u64().unwrap());
@@ -761,7 +818,7 @@ fn sketches_to_parts_moves_the_sketch_given_when_another_is_named_like_its_id() 
 fn sketches_moved_to_a_part_while_an_exploded_view_is_shown_save_what_they_save_without_it() {
     let run = |s: &mut Session, c: &str, p: Value| s.execute(c, &p).unwrap_or_else(|e| panic!("{c}: {e}"));
     let moved = |exploded: bool| {
-        let mut s = Session::default();
+        let mut s = crate::session();
         let part = run(&mut s, "component.create", json!({"name":"Part","parent":0,"grounded":false}));
         let occurrence = part["occurrence"].as_u64().unwrap();
         run(&mut s, "solid.box", json!({"length":10,"width":10,"height":10,"body_name":"Base"}));
@@ -1337,6 +1394,8 @@ fn replies_match_the_output_schemas_of_the_occurrence_commands() {
         json!({"occurrence": pl, "about": [1, 2, 3]}),
         json!({"occurrence": plate_name, "about": {"x": 1, "y": 2, "z": 3}, "descendants": true}),
         json!({"occurrence": base_at, "about": null}),
+        json!({"occurrence": pl, "about": {"axis": "X"}}),
+        json!({"occurrence": pl, "about": {"point": {"type": "origin"}}}),
     ] {
         let measured = run("occurrence.properties", p.clone());
         matches(output_schema_for::<OccurrencePropertiesResult>(), "occurrence.properties", &measured);

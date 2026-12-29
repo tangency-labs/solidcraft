@@ -271,6 +271,7 @@ fn large(s: &mut Session, out: &std::path::Path, profile: &str) -> Result<(), Bo
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
+    solidcraft_engine_app::install();
     let mut args = std::env::args_os().skip(1);
     let output = args
         .next()

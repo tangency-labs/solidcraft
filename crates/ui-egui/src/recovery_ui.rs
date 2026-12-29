@@ -20,6 +20,7 @@ const MIN_CADENCE_DELAY: Duration = Duration::from_millis(100);
 pub struct Autosaves {
     pub dir: PathBuf,
     pub interval: Duration,
+    offer: Offer,
     pub(crate) active: Option<Autosaver>,
     last_at: Instant,
     /// The desktop app's crash restart (`apps/solidcraft/src/watchdog.rs`): every change a design
@@ -38,6 +39,10 @@ pub struct Autosaves {
     record_writer: Option<RecordWriter>,
     /// The record last written here (no writer thread) failed.
     record_failed: bool,
+    /// Copies of designs no file dialog could save ([`Autosaves::keep_copy`]), by session. Each
+    /// holds its lock while the app runs, and its entry stays for the next launch. One is brought
+    /// up to date before its design closes or is discarded ([`settle_kept_copy`]).
+    kept: Vec<(u64, Autosaver)>,
 }
 
 /// The thread that writes the record of open designs ([`Autosaves::record`]), and removes it when
@@ -150,6 +155,35 @@ impl Autosaves {
 }
 
 impl Autosaves {
+    /// Keep a second copy of `session`, under an entry of its own that closing its tab or Don't
+    /// Save does not discard: for a design that no file dialog can be made to save.
+    pub(crate) fn keep_copy(&mut self, session: &Session) -> EngineResult<()> {
+        if let Some((_, copy)) = self.kept.iter_mut().find(|(uid, _)| *uid == session.uid) {
+            copy.save(session)?;
+            return Ok(());
+        }
+        let mut copy = Autosaver::new(&self.dir, SHARED_CADENCE)?;
+        copy.save(session)?;
+        self.kept.push((session.uid, copy));
+        Ok(())
+    }
+
+    /// `session`'s tab is closing, or its unsaved changes are about to be discarded. A design that
+    /// has been saved to a file of its own needs its copy no more; any other leaves the copy
+    /// holding the design as it is now.
+    fn settle_copy(&mut self, session: &Session) -> EngineResult<()> {
+        let Some(i) = self.kept.iter().position(|(uid, _)| *uid == session.uid) else { return Ok(()) };
+        if has_own_file(session) {
+            self.kept.remove(i).1.discard();
+        } else if session.is_dirty()
+            && let Some((_, copy)) = self.kept.get_mut(i)
+        {
+            // A clean design is not written: that would delete the copy.
+            copy.save(session)?;
+        }
+        Ok(())
+    }
+
     /// Save the active design immediately, including when taking over a recovered entry.
     pub fn save(&mut self, session: &Session) -> EngineResult<bool> {
         save_slot(&self.dir, &mut self.active, session, true, None)
@@ -190,10 +224,59 @@ fn save_slot(dir: &Path, slot: &mut Option<Autosaver>, session: &Session, due: b
     }
 }
 
+/// Whether File > Save writes `session` with no dialog. A read-only design has a path, but its
+/// changes are not in that file.
+pub(crate) fn has_own_file(session: &Session) -> bool {
+    session.path.is_some() && !session.read_only
+}
+
+/// [`Autosaves::settle_copy`] for the open design `uid`. False, with why in the status bar, when
+/// the copy could not be written: the design must then stay open.
+pub(crate) fn settle_kept_copy(app: &mut SolveApp, uid: u64) -> bool {
+    if !app.autosave.as_ref().is_some_and(|a| a.kept.iter().any(|(kept, _)| *kept == uid)) {
+        return true;
+    }
+    // The copy has the part where a release still computing puts it.
+    if app.session.uid == uid {
+        crate::joint_drag::land(app);
+    } else if let Some(Err(e)) = app.docs.background_slot_mut(uid).map(crate::joint_drag::land_behind) {
+        log::warn!("a dragged part went back: {e}");
+    }
+    let Some(a) = app.autosave.as_mut() else { return true };
+    let Some(session) = app.docs.background().chain([&app.session]).find(|s| s.uid == uid) else { return true };
+    let Err(error) = a.settle_copy(session) else { return true };
+    let message = format!("{} {error}", tr!(app, "file.picker_keep_open"));
+    app.set_status(message, true);
+    false
+}
+
+/// The designs in the copies [`Autosaves::keep_copy`] made, as they would be offered back.
+#[cfg(test)]
+pub(crate) fn kept_copies(app: &SolveApp) -> Vec<solidcraft_engine::doc::Document> {
+    let Some(a) = app.autosave.as_ref() else { return Vec::new() };
+    a.kept.iter().filter_map(|(_, copy)| recovery::load(&a.dir, &copy.id).ok()).map(|(doc, _)| doc).collect()
+}
+
+/// A design saved to a file of its own since [`Autosaves::keep_copy`] needs its copy no more.
+fn drop_saved_copies(app: &mut SolveApp) {
+    let Some(a) = app.autosave.as_mut() else { return };
+    if a.kept.is_empty() {
+        return;
+    }
+    for session in app.docs.background().chain([&app.session]) {
+        if has_own_file(session)
+            && let Some(i) = a.kept.iter().position(|(uid, _)| *uid == session.uid)
+        {
+            a.kept.remove(i).1.discard();
+        }
+    }
+}
+
 /// Autosave every open design on the shared cadence, or a tab after its big operation.
 /// Returns the next cadence delay. In-flight writes wake the window when they finish.
 pub fn tick(app: &mut SolveApp, ctx: &egui::Context) -> Option<Duration> {
     let big = std::mem::take(&mut app.big_operation);
+    drop_saved_copies(app);
     let a = app.autosave.as_mut()?;
     let now = Instant::now();
     let elapsed = now.duration_since(a.last_at);
@@ -269,27 +352,129 @@ pub fn tick(app: &mut SolveApp, ctx: &egui::Context) -> Option<Duration> {
     repaint
 }
 
-/// Start autosaving into `dir` and queue the designs that crashed apps left there.
-pub fn start(app: &mut SolveApp, dir: &std::path::Path, interval: std::time::Duration) {
-    match Autosaver::new(dir, SHARED_CADENCE) {
-        Ok(a) => {
-            app.recoverable = recovery::orphans(dir);
-            app.autosave = Some(Autosaves {
-                dir: dir.to_path_buf(),
-                interval,
-                active: Some(a),
-                last_at: Instant::now(),
-                keep_current: false,
-                recorded: None,
-                copy_failed: None,
-                copy_started: None,
-                #[cfg(not(target_arch = "wasm32"))]
-                record_writer: None,
-                record_failed: false,
-            });
-        }
-        Err(e) => app.set_status(format!("autosave is off: {e}"), true),
+/// The desktop runs the folder work on a startup worker. Install the lock and the
+/// snapshot together, before any tab starts autosaving.
+pub struct Startup(EngineResult<(Autosaver, Vec<Entry>)>);
+
+impl Startup {
+    pub fn scan(dir: &Path) -> Self {
+        let result = Autosaver::new(dir, SHARED_CADENCE).map(|a| (a, recovery::orphans(dir)));
+        recovery::prune_open_designs(dir);
+        Self(result)
     }
+
+    pub fn install(self, app: &mut SolveApp, interval: Duration) {
+        match self.0 {
+            Ok((a, entries)) => {
+                app.recoverable = entries;
+                app.autosave = Some(Autosaves {
+                    dir: a.dir.clone(),
+                    interval,
+                    offer: Offer::Starting,
+                    active: Some(a),
+                    last_at: Instant::now(),
+                    keep_current: false,
+                    recorded: None,
+                    copy_failed: None,
+                    copy_started: None,
+                    #[cfg(not(target_arch = "wasm32"))]
+                    record_writer: None,
+                    record_failed: false,
+                    kept: Vec::new(),
+                });
+            }
+            Err(e) => app.set_status(format!("autosave is off: {e}"), true),
+        }
+    }
+}
+
+/// Start autosaving in an already running app.
+pub fn start(app: &mut SolveApp, dir: &Path, interval: Duration) {
+    Startup::scan(dir).install(app, interval);
+    wait_for_offer(app, 0.0);
+}
+
+const QUIET_SECONDS: f64 = 1.0;
+
+/// The watchdog can restore its own entries immediately. Only the offer to the
+/// user waits for the host, then a full frame with the restored designs in place.
+#[derive(Clone, Copy)]
+enum Offer {
+    Starting,
+    Waiting { quiet_until: f64 },
+    Settling,
+    Ready,
+}
+
+/// The desktop has presented its first app frame and finished viewport setup.
+pub fn app_up(app: &mut SolveApp) {
+    // Give the newly usable page a quiet second, even if input arrived before
+    // the recovery scan finished and the app started receiving frames.
+    wait_for_offer(app, app.now + QUIET_SECONDS);
+}
+
+fn wait_for_offer(app: &mut SolveApp, quiet_until: f64) {
+    if let Some(a) = &mut app.autosave {
+        a.offer = if app.recoverable.is_empty() && app.file_load.idle() { Offer::Ready } else { Offer::Waiting { quiet_until } };
+    }
+}
+
+/// Home's Recover action can also rescan an empty list. Keep it disabled until
+/// the initial list can be shown, including while automatic restores are running.
+pub(crate) fn offer_ready(app: &SolveApp) -> bool {
+    app.autosave.as_ref().is_none_or(|a| matches!(a.offer, Offer::Ready))
+}
+
+pub(crate) fn offered(app: &SolveApp) -> &[Entry] {
+    if offer_ready(app) { &app.recoverable } else { &[] }
+}
+
+pub(crate) fn advance_offer(app: &mut SolveApp, ctx: &egui::Context) {
+    let Some(offer @ (Offer::Waiting { .. } | Offer::Settling)) = app.autosave.as_ref().map(|a| a.offer) else { return };
+    if ctx.current_pass_index() != 0 || app.view_windows.is_child() {
+        return;
+    }
+    // A drawing can finish later in this very pass, when the sheet takes the
+    // worker's answer and stops asking for frames. Check again even then.
+    let drawing = crate::drawing_workspace::active(app);
+    let drawing_busy = drawing && !crate::drawing_jobs::idle(app);
+    if drawing_busy {
+        ctx.request_repaint_after(Duration::from_millis(100));
+    }
+    // imports_waiting includes command dialogs and file questions. The hidden
+    // offer itself must not count as a question.
+    let busy = app.viewport.gpu_preparing
+        || app.imports_waiting()
+        || crate::open_meshing::framing(app)
+        || drawing_busy
+        || app.quit_requested
+        || app.docs.quitting.is_some();
+    // A pause between picks is still part of the command. Read raw events so
+    // even keys already consumed by shortcuts postpone the first Discard button.
+    let interacting = app.tool.is_some()
+        || app.session.active_sketch.is_some()
+        || app.session.active_sheet_sketch.is_some()
+        || app.applying.is_some()
+        || app.computing_since().is_some()
+        || (drawing && crate::drawing_workspace::tool_active(app))
+        || ctx.input(|i| i.pointer.any_down() || !i.keys_down.is_empty() || !i.raw.events.is_empty());
+    let Some(a) = &mut app.autosave else { return };
+    let quiet_until = match offer {
+        _ if interacting || busy => app.now + QUIET_SECONDS,
+        Offer::Waiting { quiet_until } => quiet_until,
+        _ => app.now,
+    };
+    a.offer = if busy || quiet_until > app.now {
+        if !busy && let Ok(delay) = Duration::try_from_secs_f64(quiet_until - app.now) {
+            ctx.request_repaint_after(delay);
+        }
+        Offer::Waiting { quiet_until }
+    } else if matches!(offer, Offer::Waiting { .. }) {
+        ctx.request_repaint();
+        Offer::Settling
+    } else {
+        Offer::Ready
+    };
 }
 
 /// The app is closing: keep unsaved work for the next launch, drop everything else. Returns the
@@ -302,6 +487,18 @@ pub fn close(app: &mut SolveApp) -> Vec<String> {
         let name = if session.doc.name.trim().is_empty() { "Untitled" } else { session.doc.name.trim() };
         unkept.push(format!("{name}: {why}"));
     };
+    // A part let go whose move still computes is unsaved work too: the design takes it now.
+    for slot in app.docs.background_mut() {
+        if let Err(e) = crate::joint_drag::land_behind(slot) {
+            lost(&slot.session, e);
+        }
+    }
+    if let Some(released) = app.take_release()
+        && let Err(e) = released.run_on(&mut app.session)
+    {
+        lost(&app.session, e);
+    }
+    drop_saved_copies(app);
     let Some(mut a) = app.autosave.take() else {
         for session in app.docs.background().chain([&app.session]) {
             if session.is_dirty() {
@@ -310,7 +507,17 @@ pub fn close(app: &mut SolveApp) -> Vec<String> {
         }
         return unkept;
     };
+    // A quit asks nothing about an import only looked at: its file holds it all, so no copy of it
+    // is kept, as when its tab is closed (#15111). A close the host forces keeps it.
+    let quit = app.docs.quit_chosen;
+    let looked_at = |session: &Session| quit && session.unchanged_import();
     for slot in app.docs.background_mut() {
+        if looked_at(&slot.session) {
+            if let Some(saver) = slot.autosave.take() {
+                saver.discard();
+            }
+            continue;
+        }
         if let Err(e) = save_slot(&a.dir, &mut slot.autosave, &slot.session, true, None) {
             lost(&slot.session, e.to_string());
         }
@@ -318,11 +525,17 @@ pub fn close(app: &mut SolveApp) -> Vec<String> {
             saver.close(&slot.session);
         }
     }
-    if let Err(e) = a.save(&app.session) {
-        lost(&app.session, e.to_string());
-    }
-    if let Some(saver) = a.active.take() {
-        saver.close(&app.session);
+    if looked_at(&app.session) {
+        if let Some(saver) = a.active.take() {
+            saver.discard();
+        }
+    } else {
+        if let Err(e) = a.save(&app.session) {
+            lost(&app.session, e.to_string());
+        }
+        if let Some(saver) = a.active.take() {
+            saver.close(&app.session);
+        }
     }
     if a.keep_current {
         // The writer removes the record after anything it still had to write, so nothing brings it
@@ -380,7 +593,7 @@ pub fn ago_between(now: u64, secs: u64) -> String {
 }
 
 pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
-    if app.recoverable.is_empty() {
+    if offered(app).is_empty() {
         app.recovery_discard_all = false;
         return;
     }
@@ -442,8 +655,8 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     }
 }
 
-/// The prompt as the control channel's `ui.inspect` reports it (`dialog`), or `None` when
-/// nothing waits to be recovered.
+/// Control requests run after the startup scan in logic, even when the window
+/// is covered and never paints. Only the on-screen buttons wait for quiet.
 pub fn describe(app: &SolveApp) -> Option<serde_json::Value> {
     if app.recoverable.is_empty() {
         return None;
@@ -516,7 +729,7 @@ pub fn browser_copies_window(ctx: &egui::Context, language: &str, copies: &[Brow
     let _language = solidcraft_ui_text::scope(language);
     copies.first()?;
     let title = match copies {
-        [one] => tr!("recovery.restore_title_one", name = &crate::i18n::tr_name(one.name), when = &one.when),
+        [one] => tr!("recovery.restore_title_one", name = &crate::i18n::tr_design_name(one.name), when = &one.when),
         _ => tr!("recovery.restore_title").to_string(),
     };
     let mut act = None;
@@ -525,7 +738,7 @@ pub fn browser_copies_window(ctx: &egui::Context, language: &str, copies: &[Brow
         for (index, c) in copies.iter().enumerate() {
             if copies.len() > 1 {
                 ui_kit::divider(ui, &format!("entry:{index}"));
-                let row = tr!("recovery.restore_row", name = &crate::i18n::tr_name(c.name), when = &c.when);
+                let row = tr!("recovery.restore_row", name = &crate::i18n::tr_design_name(c.name), when = &c.when);
                 ui_kit::text(ui, &row, ui_kit::Text::Report(&format!("row:{index}"), false));
             }
             ui.horizontal(|ui| {
@@ -827,7 +1040,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("solidcraft-recovery-after-crash-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         // Another run's entry, from long ago (its id names another process).
-        let mut other = Session::default();
+        let mut other = solidcraft_engine_app::session();
         other.execute("solid.box", &json!({"length": 1, "width": 1, "height": 1})).unwrap();
         let mut theirs = Autosaver::new(&dir, Duration::ZERO).unwrap();
         theirs.save(&other).unwrap();
@@ -1154,6 +1367,39 @@ mod tests {
         }
     }
 
+    /// Don't Save and a noninteractive forced quit also discard what is not in the document yet:
+    /// a component move not captured, and an active Form.
+    #[test]
+    fn a_confirmed_discard_quit_keeps_no_recovery_of_uncaptured_moves_or_a_form() {
+        use crate::control::{ControlRequest, handle};
+
+        for forced in [false, true] {
+            let (mut app, dir) = app(if forced { "forced-pending" } else { "dont-save-pending" }, Duration::ZERO);
+            edit(&mut app);
+            app.run("component.from_bodies", json!({"bodies": [app.session.model.state().bodies[0].name.clone()]})).unwrap();
+            let occurrence = app.session.doc.occurrences[0].id;
+            app.run("occurrence.move", json!({"occurrence": occurrence, "translate": [7, 0, 0], "capture": false, "move_grounded": true})).unwrap();
+            assert!(app.session.moved_uncaptured());
+            documents::new_tab(&mut app);
+            app.run("form.prototype.create", json!({"size": 10, "segments": [1, 1, 1], "levels": 1})).unwrap();
+            tick_and_wait(&mut app);
+            assert_eq!(entries(&dir).len(), 2);
+            if forced {
+                let (req, _rx) = ControlRequest::new("app.quit", json!({"ask": false, "force": true}));
+                handle(&mut app, &egui::Context::default(), &req);
+            } else {
+                documents::request_quit(&mut app);
+                documents::answer_prompt(&mut app, documents::Answer::DontSave);
+                documents::answer_prompt(&mut app, documents::Answer::DontSave);
+            }
+            assert!(app.quit_requested);
+            assert_eq!(close(&mut app), Vec::<String>::new());
+            let offered: Vec<_> = recovery::orphans(&dir).into_iter().map(|e| e.name).collect();
+            assert!(offered.is_empty(), "forced {forced}: offered again {offered:?}");
+            fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
     #[test]
     fn cadence_and_big_operations_follow_the_document_and_preferences() {
         let (mut app, dir) = app("cadence", Duration::from_secs(3600));
@@ -1177,6 +1423,41 @@ mod tests {
         assert_eq!(entries(&dir).len(), 2, "changed preferences apply to every tab");
         drop(app);
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// An opened STEP file only looked at: quit asks nothing about it, so no copy of it is left
+    /// to offer, as when its tab is closed. A shutdown without a quit keeps it, and a Form on it
+    /// is work to ask about.
+    #[test]
+    fn quitting_with_an_unchanged_import_open_leaves_nothing_to_recover() {
+        let step = std::env::temp_dir().join(format!("solidcraft-recovery-import-{}.step", std::process::id()));
+        let mut maker = solidcraft_engine_app::session();
+        maker.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        maker.execute("file.export", &json!({"path": step.to_string_lossy()})).unwrap();
+        for (tag, quit, forced) in [("import-shutdown", false, false), ("import-forced", false, true), ("import-quit", true, false)] {
+            let (mut app, dir) = app(tag, Duration::ZERO);
+            app.run("doc.open", json!({"path": step.to_string_lossy()})).unwrap();
+            tick_and_wait(&mut app);
+            assert_eq!(entries(&dir).len(), 1, "a crash now brings the import back");
+            // As a system shutdown or a lost GPU closes the app: nobody was asked.
+            app.quit_requested = forced;
+            if quit {
+                documents::request_quit(&mut app);
+                assert!(app.quit_requested, "nothing to ask about");
+            }
+            assert_eq!(close(&mut app), Vec::<String>::new());
+            assert_eq!(recovery::orphans(&dir).len(), usize::from(!quit));
+            fs::remove_dir_all(dir).unwrap();
+        }
+
+        let (mut app, dir) = app("import-form", Duration::ZERO);
+        app.run("doc.open", json!({"path": step.to_string_lossy()})).unwrap();
+        app.run("form.prototype.create", json!({"size": 10, "segments": [1, 1, 1], "levels": 1})).unwrap();
+        documents::request_quit(&mut app);
+        assert!(!app.quit_requested && app.docs.closing == Some(0), "the Form is asked about");
+        close(&mut app);
+        fs::remove_dir_all(dir).unwrap();
+        fs::remove_file(step).unwrap();
     }
 
     #[test]
@@ -1273,6 +1554,220 @@ mod tests {
 
     fn entry(id: &str, name: &str) -> Entry {
         Entry { id: id.into(), path: None, name: name.into(), saved_at: 0, features: 3 }
+    }
+
+    fn crashed_designs(dir: &Path, count: usize) -> Vec<Entry> {
+        let mut crashed = SolveApp::new(Session::default(), Services::default());
+        for i in 0..count {
+            name(&mut crashed, &format!("Design {i}"));
+            edit(&mut crashed);
+            let mut saver = Autosaver::new(dir, Duration::ZERO).unwrap();
+            assert!(saver.save(&crashed.session).unwrap());
+        }
+        let copies = recovery::orphans(dir);
+        assert_eq!(copies.len(), count);
+        copies
+    }
+
+    #[test]
+    fn covered_window_serves_recovery_requests_before_any_app_frame() {
+        let h = crate::scenario::Harness::new();
+        let dir = h.dir.join("recovery");
+        let copies = crashed_designs(&dir, 2);
+        let mut app = SolveApp::new(Session::default(), Services::default());
+        let (tx, rx) = std::sync::mpsc::channel();
+        app.control_rx = Some(rx);
+        let (inspect, listed) = crate::ControlRequest::new("ui.inspect", json!({}));
+        let (discard, answered) = crate::ControlRequest::new("ui.recover", json!({"action": "discard", "id": copies[1].id}));
+        tx.send(inspect).unwrap();
+        tx.send(discard).unwrap();
+
+        let mut input = egui::RawInput::default();
+        input.viewports.entry(egui::ViewportId::ROOT).or_default().occluded = Some(true);
+        let mut setup = crate::starting::Starting::default().then("starting.recovery", move |app, _| {
+            Startup::scan(&dir).install(app, Duration::MAX);
+        });
+        let _ = h.ctx.run_logic(&input, |ctx| {
+            assert!(!setup.logic(&mut app, ctx));
+            app.logic(ctx);
+        });
+        assert!(!offer_ready(&app));
+        let dialog = &listed.try_recv().unwrap()["result"]["dialog"];
+        assert_eq!(dialog["kind"], "recover_unsaved");
+        assert_eq!(dialog["designs"].as_array().unwrap().len(), 2);
+        let reply = answered.try_recv().unwrap();
+        assert_eq!(reply["ok"], true, "{reply}");
+        assert_eq!(reply["result"]["dialog"]["designs"][0]["id"], copies[0].id);
+        assert_eq!(recovery::orphans(&h.dir.join("recovery")), copies[..1]);
+    }
+
+    #[test]
+    fn startup_recovery_cannot_take_the_second_corner_of_a_rectangle() {
+        let mut h = crate::scenario::Harness::new();
+        let dir = h.dir.join("recovery");
+        let copies = crashed_designs(&dir, 5);
+        // Aim at the actual button centre in a window of the same size.
+        let discard = {
+            let mut other = crate::scenario::Harness::new();
+            other.app.home.open = false;
+            other.app.recoverable = copies.clone();
+            other.frames(4);
+            other.widget("Discard").unwrap()
+        };
+        h.app.home.open = false;
+        Startup::scan(&dir).install(&mut h.app, Duration::MAX);
+        h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+        h.step(&json!({"start": "sketch.rectangle.two_point"})).unwrap();
+        h.step(&json!({"click": {"sketch": [0, 0]}})).unwrap();
+        assert_eq!(h.app.tool.as_ref().unwrap().pts.len(), 1);
+        app_up(&mut h.app);
+        h.frames_at_rest(2.0, 0.01);
+        assert!(h.widget("Discard").is_none());
+        let undo = h.app.session.undo.len();
+        h.step(&json!({"click": discard})).unwrap();
+        assert!(h.app.session.undo.len() > undo, "the second click completed the rectangle");
+        assert_eq!(recovery::orphans(&dir).len(), 5);
+
+        h.step(&json!({"key": "Escape"})).unwrap();
+        assert!(h.app.tool.is_none() && h.app.session.active_sketch.is_some());
+        h.frames_at_rest(2.0, 0.01);
+        assert!(h.widget("Discard").is_none());
+        h.step(&json!({"start": "sketch.finish"})).unwrap();
+        assert!(h.app.session.active_sketch.is_none());
+        h.frames_at_rest(1.3, 0.01);
+        assert!(h.widget("Discard").is_some());
+        assert_eq!(offered(&h.app).len(), 5);
+    }
+
+    #[test]
+    fn startup_recovery_waits_for_home_then_later_keeps_all_five_copies() {
+        let mut h = crate::scenario::Harness::new();
+        let dir = h.dir.join("recovery");
+        let copies = crashed_designs(&dir, 5);
+        let contents = || {
+            copies
+                .iter()
+                .map(|e| {
+                    let read = |ext: &str| fs::read(dir.join(format!("{}.{ext}", e.id))).unwrap();
+                    (read("json"), read("sc"))
+                })
+                .collect::<Vec<_>>()
+        };
+        let before = contents();
+        h.app.preferences.reopen_designs = false;
+        let files = documents::designs_to_reopen(&h.app);
+        h.app.home.open = h.app.preferences.home_on_launch(!files.is_empty(), false, false);
+        Startup::scan(&dir).install(&mut h.app, Duration::MAX);
+        for _ in 0..4 {
+            h.frame();
+            assert!(crate::scenario::handle_at("home:recovery:recover").is_none());
+            assert!(offered(&h.app).is_empty());
+        }
+        assert_eq!(describe(&h.app).unwrap()["designs"].as_array().unwrap().len(), 5);
+        app_up(&mut h.app);
+        h.frames_at_rest(0.7, 0.01);
+        assert!(offered(&h.app).is_empty(), "Home alone during the initial pause");
+        for pressed in [true, false] {
+            h.frame_with(vec![egui::Event::PointerButton {
+                pos: egui::pos2(1500.0, 920.0),
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            }]);
+            assert!(offered(&h.app).is_empty(), "a click on Home cannot land on Discard");
+        }
+        h.frames_at_rest(0.7, 0.01);
+        assert!(offered(&h.app).is_empty(), "the click restarted the pause");
+        h.frame_with(vec![egui::Event::PointerMoved(egui::pos2(800.0, 500.0))]);
+        h.frames_at_rest(0.7, 0.01);
+        assert!(offered(&h.app).is_empty(), "pointer motion restarted the pause");
+        h.frame_with(vec![egui::Event::Text(" ".into())]);
+        h.frames_at_rest(0.7, 0.01);
+        assert!(offered(&h.app).is_empty(), "typing restarted the pause");
+        h.frames_at_rest(0.6, 0.01);
+        assert!(crate::scenario::handle_at("home:recovery:recover").is_some());
+        assert!(h.widget("Later").is_none());
+        assert!(documents::active_is_blank(&h.app));
+        h.step(&json!({"click": {"handle": "home:recovery:recover"}})).unwrap();
+        h.frames(2);
+        for i in 0..5 {
+            assert!(crate::scenario::handle_at(&format!("home:recovery:{i}:recover")).is_some());
+            assert!(crate::scenario::handle_at(&format!("home:recovery:{i}:discard")).is_some());
+        }
+        h.app.home.open = false;
+        h.frames(3);
+        h.step(&json!({"widget": "Later"})).unwrap();
+        h.frames(3);
+        assert!(describe(&h.app).is_none());
+        assert!(close(&mut h.app).is_empty());
+        assert_eq!(contents(), before);
+        let mut next = crate::scenario::Harness::new();
+        start(&mut next.app, &dir, Duration::MAX);
+        next.frames(3);
+        assert_eq!(offered(&next.app).len(), 5);
+        assert!(copies.iter().all(|entry| offered(&next.app).contains(entry)));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn startup_recovery_waits_for_reopened_tabs_and_only_acts_on_the_chosen_copy() {
+        let mut h = crate::scenario::Harness::new();
+        let dir = h.dir.join("recovery");
+        let copies = crashed_designs(&dir, 5);
+        h.app.home.open = false;
+        h.app.preferences.reopen_designs = true;
+        for i in 0..2 {
+            let path = h.dir.join(format!("part{i}.sc"));
+            fs::write(&path, solidcraft_engine::io::write_design(&h.app.session.doc).unwrap()).unwrap();
+            h.app.preferences.open_designs.push(path.to_string_lossy().into_owned());
+        }
+        let (started, worker) = std::sync::mpsc::channel();
+        let (release, wait) = std::sync::mpsc::channel();
+        h.app.file_load.worker_gate = Some((started, wait));
+        let files = documents::designs_to_reopen(&h.app);
+        h.app.open_handed_files(files.into_iter().map(|file| (file, false)));
+        Startup::scan(&dir).install(&mut h.app, Duration::MAX);
+        worker.recv_timeout(Duration::from_secs(60)).unwrap();
+        h.frame();
+        assert!(h.widget("Later").is_none());
+        app_up(&mut h.app);
+        h.frames_at_rest(1.3, 0.05);
+        assert!(!h.app.file_load.idle());
+        assert!(h.widget("Later").is_none() && offered(&h.app).is_empty());
+        release.send(()).unwrap();
+        h.settle();
+        assert_eq!(h.app.docs.count(), 2);
+        h.frames_at_rest(1.3, 0.01);
+        assert!(h.widget("Later").is_some());
+        assert_eq!(describe(&h.app).unwrap()["designs"].as_array().unwrap().len(), 5);
+        answer(&mut h.app, "discard", Some(&copies[1].id)).unwrap();
+        assert!(!recovery::orphans(&dir).contains(&copies[1]));
+        answer(&mut h.app, "recover", Some(&copies[3].id)).unwrap();
+        h.settle();
+        assert_eq!(h.app.session.doc.name, copies[3].name);
+        assert!(h.app.session.is_dirty());
+        let remaining = recovery::orphans(&dir);
+        assert_eq!(remaining.len(), 3);
+        for i in [0, 2, 4] {
+            assert!(remaining.contains(&copies[i]) && offered(&h.app).contains(&copies[i]));
+        }
+    }
+
+    #[test]
+    fn closing_before_the_recovery_offer_keeps_old_and_new_work_separate() {
+        let mut h = crate::scenario::Harness::new();
+        let dir = h.dir.join("recovery");
+        let old = crashed_designs(&dir, 1);
+        Startup::scan(&dir).install(&mut h.app, Duration::ZERO);
+        name(&mut h.app, "New work");
+        edit(&mut h.app);
+        h.frame();
+        assert!(offered(&h.app).is_empty());
+        assert!(close(&mut h.app).is_empty());
+        let copies = recovery::orphans(&dir);
+        assert_eq!(copies.len(), 2);
+        assert!(copies.contains(&old[0]));
+        assert!(copies.iter().any(|e| e.name == "New work"));
     }
 
     #[test]

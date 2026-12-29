@@ -13,12 +13,14 @@
 //! the dense matrices: values the constructive seed placed stay constants for LM, and the rank
 //! analysis runs only on what remains.
 
+use cad_geom::det::DetMath;
 use cad_values::{Seg2, Vec2};
 use serde::{Deserialize, Serialize};
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::curves::{CurveAt, CurveOrder};
 
 use crate::decompose::Budget;
+use crate::dims::LinearAxis;
 use crate::linalg::{Mat, Reduced, solve as lin_solve, solve_unless};
 use crate::model::{ConstraintKind, CurveKind, Sketch, TwoCircles};
 #[cfg(feature = "solver-profiling")]
@@ -53,7 +55,7 @@ const SPARSE_MIN_VARS: usize = 64;
 /// its geometry left alone.
 pub const MAX_COMPONENT_VARS: usize = 4_000;
 /// Converged when every residual is below this (mm).
-const TOL: f64 = 1e-9;
+pub const TOL: f64 = 1e-9;
 /// A solution is accepted when every residual is below this (mm).
 const ACCEPT: f64 = 1e-6;
 /// A solve that only asks whether it succeeds ([`Analysis::StatusOnly`], the held solves of a
@@ -89,8 +91,16 @@ pub enum SolveStatus {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SolveReport {
     pub status: SolveStatus,
-    /// Remaining degrees of freedom (0 = fully constrained).
+    /// Remaining degrees of freedom as the rank of the constraints counts them: with each
+    /// infinite line's defining points free to slide along it ([`SolveReport::shown_dof`] and
+    /// [`SolveReport::fully_constrained`] leave those out).
     pub dof: usize,
+    /// Of `dof`, the defining points of infinite lines that slide along their line moving nothing
+    /// (#28843): an infinite line has no ends, so where they sit is no freedom of the drawing.
+    /// [`SolveReport::shown_dof`] leaves them out; `dof` keeps them, so a constraint that ties
+    /// such a point still counts as removing a freedom.
+    #[serde(default)]
+    pub sliding: usize,
     pub iterations: usize,
     pub max_residual: f64,
     /// Constraints still violated after a failed solve, and the ones in `folded`.
@@ -130,15 +140,27 @@ pub struct SolveReport {
 }
 
 impl SolveReport {
+    /// Take the points `gone` (indices, ascending) out, as the sketch did.
+    pub fn forget_points(&mut self, gone: &[usize]) {
+        let mut index = 0;
+        self.point_determined.retain(|_| {
+            index += 1;
+            gone.binary_search(&(index - 1)).is_err()
+        });
+    }
+
     pub fn ok(&self) -> bool {
         self.status == SolveStatus::Solved
     }
+    /// No freedom left in the planar sketch, its infinite lines' points sliding along them aside
+    /// (#28843).
     pub fn fully_constrained(&self) -> bool {
-        self.dof == 0
+        self.dof.saturating_sub(self.sliding) == 0
     }
-    /// The freedoms left to show: the planar sketch's and its 3D curves'.
+    /// The freedoms left to show: the planar sketch's, less its infinite lines' points sliding
+    /// along them, and its 3D curves'.
     pub fn shown_dof(&self) -> usize {
-        self.dof.saturating_add(self.wires.as_ref().map_or(0, |w| w.dof))
+        self.dof.saturating_sub(self.sliding).saturating_add(self.wires.as_ref().map_or(0, |w| w.dof))
     }
     /// The 3D constraints hold (or there are none).
     pub fn wires_ok(&self) -> bool {
@@ -246,8 +268,8 @@ fn layout(sk: &Sketch, hold: &Hold) -> Layout {
         .enumerate()
         .map(|(i, c)| match c.kind {
             CurveKind::Circle { .. } | CurveKind::Ellipse { .. }
-                if c.link.is_none()
-                    && !c.fixed
+                if !c.fixed
+                    && (c.link.is_none() || sk.is_closed_group_text_curve(i))
                     && !hold.radii.contains(&i)
                     && !sk.offset_circle_follows_source(i)
                     && open.as_ref().is_none_or(|inside| inside.get(i).copied().unwrap_or(false)) =>
@@ -545,7 +567,7 @@ impl State<'_> {
                 let delta = q - center;
                 let x = delta.dot(u) / (a * a);
                 let y = delta.cross(u) / (a * r);
-                return (x.hypot(y) - 1.0) * a.min(r);
+                return (x.det_hypot(y) - 1.0) * a.min(r);
             }
             Some(CurveKind::Spline { pts, control, periodic, degree, nurbs, .. }) => {
                 let p = self.spline_points(pts, *periodic && !*control);
@@ -718,25 +740,40 @@ impl State<'_> {
         if curve.reversed { -sweep } else { sweep }
     }
     /// What a line-to-circle distance measures: the gap from line `l` to the edge of circle or
-    /// arc `c`, or (`inside`) how far the edge reaches past the line.
-    fn line_circle_gap(&self, l: usize, c: usize, inside: bool) -> f64 {
+    /// arc `c`, or (`inside`) how far the edge reaches past the line, or (`far`) the distance
+    /// to the far edge of the circle.
+    fn line_circle_gap(&self, l: usize, c: usize, inside: bool, far: bool) -> f64 {
         let (a, b) = self.line(l);
         let (cc, r) = self.round(c);
         let d = line_dist(cc, a, b).abs();
-        if inside { r - d } else { d - r }
+        if far {
+            d + r
+        } else if inside {
+            r - d
+        } else {
+            d - r
+        }
     }
     /// What a point-to-circle distance measures: the gap from point `p` to the edge of circle
-    /// or arc `c`, or (`inside`) how far within the edge the point lies.
-    fn point_circle_gap(&self, p: usize, c: usize, inside: bool) -> f64 {
+    /// or arc `c`, or (`inside`) how far within the edge the point lies, or (`far`) the distance
+    /// to the far edge, across the centre; along `axis`.
+    fn point_circle_gap(&self, p: usize, c: usize, inside: bool, far: bool, axis: LinearAxis) -> f64 {
         let (cc, r) = self.round(c);
-        let d = self.p(p).dist(cc);
-        if inside { r - d } else { d - r }
+        cad_geom::sketch::circle_edge_gap(cad_geom::sketch::apart_along(cc, self.p(p), axis.dir()).0, r, inside, far)
     }
-    /// What a distance between two circles or arcs measures, as they lie (`circles`).
-    fn circle_circle_gap(&self, a: usize, b: usize, circles: TwoCircles) -> f64 {
+    /// What a distance between two circles or arcs measures, as they lie (`circles`), along
+    /// `axis`.
+    fn circle_circle_gap(&self, a: usize, b: usize, circles: TwoCircles, axis: LinearAxis) -> f64 {
         let (ca, ra) = self.round(a);
         let (cb, rb) = self.round(b);
-        circles.gap(ca.dist(cb), ra, rb)
+        circles.gap(cad_geom::sketch::apart_along(ca, cb, axis.dir()).0, ra, rb)
+    }
+    /// What a distance between two circles or arcs reads, as they lie: the gap, kept a distance
+    /// when a far edge has since moved inside the other circle ([`TwoCircles::measured`]).
+    fn circle_circle_measured(&self, a: usize, b: usize, circles: TwoCircles, axis: LinearAxis) -> f64 {
+        let (ca, ra) = self.round(a);
+        let (cb, rb) = self.round(b);
+        circles.measured(cad_geom::sketch::apart_along(ca, cb, axis.dir()).0, ra, rb)
     }
     fn slot_length(&self, a: usize, b: usize) -> f64 {
         let (ca, ra) = self.round(a);
@@ -768,11 +805,45 @@ impl State<'_> {
             }
         }
     }
-    /// Unit tangent of any curve at its point `p` (an end point for open free-form curves).
+    /// Direction of curve `c` where it passes nearest `q` (not of unit length), read from its
+    /// exact pieces, or for a general weighted spline (no `Seg2` form) from its rational curve,
+    /// as [`State::freeform_dist`] reads it.
+    fn direction_nearest(&self, c: usize, q: Vec2) -> Option<Vec2> {
+        if let Some(CurveKind::Spline { pts, control, periodic, degree, nurbs: Some(n), .. }) = self.sk.curves.get(c).map(|c| &c.kind) {
+            let p = self.spline_points(pts, *periodic && !*control);
+            if let Some(record) = self.memoized(c, |m| &mut m.records, spline_memo::record_size, || n.rational_record(&p, *degree)) {
+                let hit = solidcraft_kernel::curves::closest_point(&record, [q.x, q.y, 0.0], 1e-9).ok().flatten()?;
+                let Some(CurveAt::Velocity { first, .. }) =
+                    solidcraft_kernel::curves::curve_at(&record, hit.parameter, CurveOrder::Velocity).ok().flatten()
+                else {
+                    return None;
+                };
+                return Some(Vec2::new(first.x, first.y));
+            }
+        }
+        let mut best: Option<(f64, Vec2)> = None;
+        for seg in self.segs(c) {
+            let t = seg.closest_param(q);
+            let d = q.dist(seg.point_at(t));
+            if best.is_none_or(|(b, _)| d < b) {
+                best = Some((d, seg.derivative(t)));
+            }
+        }
+        best.map(|(_, d)| d)
+    }
+    /// Unit tangent of any curve at point `p`: at its own end for an open free-form curve, else
+    /// where its exact pieces pass nearest `p` (a point held on it, or the end of another curve
+    /// joined to it by Coincident).
     fn tangent_at(&self, c: usize, p: usize) -> Option<Vec2> {
         match self.sk.curves.get(c).map(|c| &c.kind)? {
-            CurveKind::Line { a, b } => (self.p(*b) - self.p(*a)).normalized(),
+            CurveKind::Line { a, b } => cad_geom::sketch::line_direction(self.p(*a), self.p(*b)),
             CurveKind::Circle { .. } | CurveKind::Arc { .. } => (self.p(p) - self.round(c).0).perp().normalized(),
+            // Not at its own end: a point held on the curve, or another curve's end joined to it.
+            // An ellipse has no end.
+            kind @ (CurveKind::Spline { .. } | CurveKind::Conic { .. }) if kind.ends().is_none_or(|(s, e)| p != s && p != e) => {
+                self.direction_nearest(c, self.p(p))?.normalized()
+            }
+            CurveKind::Ellipse { .. } => self.direction_nearest(c, self.p(p))?.normalized(),
             CurveKind::Spline { pts, control, periodic, handles, .. } => {
                 let q = self.spline_points(pts, *periodic && !*control);
                 if handles.is_empty() {
@@ -785,17 +856,9 @@ impl State<'_> {
             CurveKind::Conic { a, b, apex, .. } => {
                 if p == *a {
                     (self.p(*apex) - self.p(*a)).normalized()
-                } else if p == *b {
-                    (self.p(*b) - self.p(*apex)).normalized()
                 } else {
-                    None
+                    (self.p(*b) - self.p(*apex)).normalized()
                 }
-            }
-            CurveKind::Ellipse { .. } => {
-                let poly = self.poly(c);
-                let q = self.p(p);
-                let k = (0..poly.len().saturating_sub(1)).min_by(|i, j| poly[*i].dist(q).total_cmp(&poly[*j].dist(q)))?;
-                (*poly.get(k + 1)? - *poly.get(k)?).normalized()
             }
         }
     }
@@ -883,6 +946,8 @@ fn line_dist(p: Vec2, a: Vec2, b: Vec2) -> f64 {
 /// Residual rows of one constraint.
 fn residuals(s: &State, k: &ConstraintKind, out: &mut Vec<f64>) {
     use ConstraintKind::*;
+    #[cfg(test)]
+    crate::tests::count_constraint_check();
     match *k {
         PatternPoint { p, q, center, angle, mut offset, directions } => {
             for (l, distance) in directions.into_iter().flatten() {
@@ -892,7 +957,7 @@ fn residuals(s: &State, k: &ConstraintKind, out: &mut Vec<f64>) {
             }
             let c = center.map(|c| s.p(c)).unwrap_or(Vec2::ZERO);
             let d = s.p(p) - c;
-            let (sin, cos) = angle.sin_cos();
+            let (sin, cos) = angle.det_sin_cos();
             let delta = s.p(q) - c - Vec2::new(d.x * cos - d.y * sin, d.x * sin + d.y * cos) - offset;
             out.extend([delta.x, delta.y]);
         }
@@ -935,6 +1000,12 @@ fn residuals(s: &State, k: &ConstraintKind, out: &mut Vec<f64>) {
         }
         HorizontalPoints { p, q } => out.push(s.p(q).y - s.p(p).y),
         VerticalPoints { p, q } => out.push(s.p(q).x - s.p(p).x),
+        // A line normal to a circle or arc (#29416): its line runs through the centre.
+        Perpendicular { a, b } if !(s.is_line(a) && s.is_line(b)) => {
+            let (l, c) = if s.is_line(a) { (a, b) } else { (b, a) };
+            let (p0, p1) = s.line(l);
+            out.push(line_dist(s.round(c).0, p0, p1));
+        }
         Parallel { a, b } | Perpendicular { a, b } => {
             let (a0, a1) = s.line(a);
             let (b0, b1) = s.line(b);
@@ -968,8 +1039,7 @@ fn residuals(s: &State, k: &ConstraintKind, out: &mut Vec<f64>) {
                     let (p0, p1) = s.line(o);
                     poly.iter().map(|q| line_dist(*q, p0, p1)).collect()
                 } else if s.is_freeform(o) {
-                    let other = s.poly(o);
-                    poly.iter().map(|q| crate::curves::polyline_signed_dist(&other, *q)).collect()
+                    crate::curves::polyline_signed_dists(&s.poly(o), &poly)
                 } else {
                     let (cc, r) = s.round(o);
                     poly.iter().map(|q| q.dist(cc) - r).collect()
@@ -1070,9 +1140,9 @@ fn residuals(s: &State, k: &ConstraintKind, out: &mut Vec<f64>) {
             // At zero this is point-on-line; the signed distance retains its slope.
             out.push(if value.abs() <= TOL { d } else { d.abs() - value });
         }
-        LineCircleDistance { l, c, value, inside } => out.push(s.line_circle_gap(l, c, inside) - value),
-        PointCircleDistance { p, c, value, inside } => out.push(s.point_circle_gap(p, c, inside) - value),
-        CircleCircleDistance { a, b, value, circles } => out.push(s.circle_circle_gap(a, b, circles) - value),
+        LineCircleDistance { l, c, value, inside, far } => out.push(s.line_circle_gap(l, c, inside, far) - value),
+        PointCircleDistance { p, c, value, inside, far, axis } => out.push(s.point_circle_gap(p, c, inside, far, axis) - value),
+        CircleCircleDistance { a, b, value, circles, axis } => out.push(s.circle_circle_gap(a, b, circles, axis) - value),
         // A length within convergence tolerance of zero means the line's two ends meet:
         // the component rows keep both directions constrained even when they do, the way a
         // coincidence does (the same treatment a distance of zero gets above).
@@ -1102,7 +1172,7 @@ fn residuals(s: &State, k: &ConstraintKind, out: &mut Vec<f64>) {
             let (a0, a1) = s.line(a);
             let (b0, b1) = s.line(b);
             let (da, db) = (a1 - a0, b1 - b0);
-            let ang = da.cross(db).atan2(da.dot(db));
+            let ang = da.cross(db).det_atan2(da.dot(db));
             let scale = 0.5 * (da.len() + db.len());
             let target = if flip { value + std::f64::consts::PI } else { value };
             out.push(wrap_angle(ang - target) * scale.max(1e-6));
@@ -1149,9 +1219,10 @@ fn measure(s: &State, k: &ConstraintKind) -> Option<f64> {
             let (a, b) = s.line(l);
             line_dist(s.p(p), a, b).abs()
         }
-        LineCircleDistance { l, c, inside, .. } => s.line_circle_gap(l, c, inside),
-        PointCircleDistance { p, c, inside, .. } => s.point_circle_gap(p, c, inside),
-        CircleCircleDistance { a, b, circles, .. } => s.circle_circle_gap(a, b, circles),
+        LineCircleDistance { l, c, inside, far, .. } => s.line_circle_gap(l, c, inside, far),
+        // A reference dimension whose point has since crossed the edge still reads a distance.
+        PointCircleDistance { p, c, inside, far, axis, .. } => s.point_circle_gap(p, c, inside, far, axis).abs(),
+        CircleCircleDistance { a, b, circles, axis, .. } => s.circle_circle_measured(a, b, circles, axis),
         Length { l, .. } => {
             let (a, b) = s.line(l);
             a.dist(b)
@@ -1168,7 +1239,7 @@ fn measure(s: &State, k: &ConstraintKind) -> Option<f64> {
             let (a0, a1) = s.line(a);
             let (b0, b1) = s.line(b);
             let (da, db) = (a1 - a0, b1 - b0);
-            let ang = da.cross(db).atan2(da.dot(db)) - if flip { std::f64::consts::PI } else { 0.0 };
+            let ang = da.cross(db).det_atan2(da.dot(db)) - if flip { std::f64::consts::PI } else { 0.0 };
             ang.rem_euclid(std::f64::consts::TAU)
         }
         ArcLength { c, .. } => s.arc_length(c),
@@ -1325,11 +1396,13 @@ fn block_residuals(s: &State, b: &Block, out: &mut Vec<f64>) {
     }
 }
 
-/// Every (point, curve) pair of a point-on-curve constraint, sorted (for [`touch_point`]).
+/// Every (point, curve) pair of a point-on-curve constraint, sorted (for [`touch_point`]). A
+/// driven one holds nothing, so it is left out.
 pub(crate) fn points_on_curves(sk: &Sketch) -> Vec<(usize, usize)> {
     let mut on: Vec<(usize, usize)> = sk
         .constraints
         .iter()
+        .filter(|c| !c.driven)
         .filter_map(|c| match c.kind {
             ConstraintKind::PointOnCurve { p, c } => Some((p, c)),
             _ => None,
@@ -1350,6 +1423,8 @@ pub(crate) struct TouchIndex {
     /// Non-driven `Midpoint` points with `p < sk.points.len()`, grouped by line index in exact
     /// constraint order.
     midpoints_by_line: std::collections::HashMap<usize, Vec<usize>>,
+    /// Where a `Coincident` root is held: the position of a fixed point of its class.
+    held: std::collections::HashMap<usize, Vec2>,
 }
 
 impl TouchIndex {
@@ -1380,7 +1455,13 @@ impl TouchIndex {
                 on_curve_by_curve.entry(c).or_default().push(p);
             }
         }
-        Self { roots: parent, on_curve_by_curve, midpoints_by_line }
+        let mut held = std::collections::HashMap::new();
+        for ((point, root), fixed) in sk.points.iter().zip(&parent).zip(sk.fixed_points()) {
+            if fixed {
+                held.entry(*root).or_insert(point.pos);
+            }
+        }
+        Self { roots: parent, on_curve_by_curve, midpoints_by_line, held }
     }
 
     fn root(&self, p: usize) -> usize {
@@ -1394,10 +1475,16 @@ impl TouchIndex {
     fn midpoints(&self, c: usize) -> &[usize] {
         self.midpoints_by_line.get(&c).map_or(&[], Vec::as_slice)
     }
+
+    /// Where point `p` is held: fixed, or tied by `Coincident` to a fixed point.
+    fn held_at(&self, p: usize) -> Option<Vec2> {
+        self.held.get(&self.root(p)).copied()
+    }
 }
 
-/// A point where a tangency must happen: an end point shared by the two curves, or a line end
-/// point constrained onto the round curve (`on_curve` from [`points_on_curves`]).
+/// A point where a tangency must happen: an end point shared by the two curves, a line end
+/// point constrained onto the round curve (`on_curve` from [`points_on_curves`]), one reached
+/// through `Coincident` constraints, or a point of one curve held on the other, fixed, curve.
 pub(crate) fn touch_point(sk: &Sketch, k: &ConstraintKind, on_curve: &[(usize, usize)], index: &mut Option<TouchIndex>) -> Option<usize> {
     let ConstraintKind::Tangent { a, b } = *k else { return None };
     let ends = |c: usize| sk.curves.get(c).and_then(|c| c.kind.ends()).map(|(p, q)| [p, q]);
@@ -1413,6 +1500,46 @@ pub(crate) fn touch_point(sk: &Sketch, k: &ConstraintKind, on_curve: &[(usize, u
     }
     let index = index.get_or_insert_with(|| TouchIndex::build(sk, on_curve));
     contact_through_coincident(sk, a, b, ea, eb, index)
+        .or_else(|| contact_on_fixed_curve(sk, a, ea, b, index))
+        .or_else(|| contact_on_fixed_curve(sk, b, eb, a, index))
+}
+
+/// A point of curve `a` (an end in `ends`, a point-on-curve or a line's middle) that is held
+/// where it lies on the fixed curve `b`. The two curves then meet there, so a tangency can only
+/// touch there. Without this the distance form is left, and the touch point is its double root
+/// (see [`contact_through_coincident`]). Lines, circles and arcs only.
+fn contact_on_fixed_curve(sk: &Sketch, a: usize, ends: &[usize], b: usize, index: &TouchIndex) -> Option<usize> {
+    let plain =
+        |c: usize| matches!(sk.curves.get(c).map(|c| &c.kind), Some(CurveKind::Line { .. } | CurveKind::Circle { .. } | CurveKind::Arc { .. }));
+    if !plain(a) || !plain(b) {
+        return None;
+    }
+    let held = |p: usize| index.held_at(p);
+    // A held point lies on a fixed curve by the solver's own measure, as an earlier solve may have
+    // left it there: a data test on constants, not a search for a point that is merely near.
+    let on = |gap: f64| gap.abs() <= TOL;
+    let curve = sk.curves.get(b)?;
+    let lies: Box<dyn Fn(Vec2) -> bool> = match curve.kind {
+        CurveKind::Line { a: p, b: q } => {
+            let (p, q) = (held(p)?, held(q)?);
+            if p.dist(q) <= TOL {
+                return None;
+            }
+            Box::new(move |at| on(line_dist(at, p, q)))
+        }
+        CurveKind::Circle { c, r } if curve.fixed || curve.link.is_some() => {
+            let c = held(c)?;
+            Box::new(move |at| on(at.dist(c) - r))
+        }
+        CurveKind::Arc { c, a: p, b: q } => {
+            let (c, p, _) = (held(c)?, held(p)?, held(q)?);
+            let r = c.dist(p);
+            Box::new(move |at| on(at.dist(c) - r))
+        }
+        _ => return None,
+    };
+    let n = sk.points.len();
+    ends.iter().chain(index.on_curve(a)).chain(index.midpoints(a)).copied().find(|&p| p < n && held(p).is_some_and(&lies))
 }
 
 /// Whether curve `c` is a straight line.
@@ -1581,6 +1708,10 @@ fn block_refs(sk: &Sketch, b: &Block) -> Vec<Ref> {
             Horizontal { l } | Vertical { l } | Length { l, .. } | LineAngle { l, .. } => vec![L(l)],
             // Another kind reads a constant value, whatever its points: as good as any.
             ArcSweep { c, .. } | Radius { c, .. } | Diameter { c, .. } | ArcLength { c, .. } => vec![C(c)],
+            Perpendicular { a, b } if !(line(a) && line(b)) => {
+                let (l, c) = if line(a) { (a, b) } else { (b, a) };
+                vec![L(l), R(c)]
+            }
             Parallel { a, b } | Perpendicular { a, b } | Collinear { a, b } | Angle { a, b, .. } => vec![L(a), L(b)],
             Equal { a, b } if line(a) => vec![L(a), L(b)],
             // Two ellipses compare their centres, major-axis ends and minor radii.
@@ -1610,14 +1741,23 @@ fn distance_opening_slope(s: &State, b: &Block, v: usize) -> Option<f64> {
         _ => 0.0,
     };
     match b {
-        Block::User(_, ConstraintKind::Distance { p, q, value }) if *value > TOL => {
-            let d = s.p(*q) - s.p(*p);
+        // A line's length is the distance between its two ends.
+        Block::User(_, k) if matches!(**k, ConstraintKind::Distance { value, .. } | ConstraintKind::Length { value, .. } if value > TOL) => {
+            let (p, q) = match **k {
+                ConstraintKind::Distance { p, q, .. } => (p, q),
+                ConstraintKind::Length { l, .. } => match s.sk.curves.get(l).map(|c| &c.kind) {
+                    Some(CurveKind::Line { a, b }) => (*a, *b),
+                    _ => return None,
+                },
+                _ => return None,
+            };
+            let d = s.p(q) - s.p(p);
             if d.len() > TOL {
                 return None;
             }
             // Unequal nonzero components avoid symmetry with axes and 45-degree guides.
             let direction = d.normalized().unwrap_or(Vec2::new(0.6, 0.8));
-            Some(point(*q, direction) - point(*p, direction))
+            Some(point(q, direction) - point(p, direction))
         }
         // The same for a horizontal or vertical distance: the magnitude has no slope where the
         // two points line up, so open towards `q` being past `p` along the axis.
@@ -1628,6 +1768,47 @@ fn distance_opening_slope(s: &State, b: &Block, v: usize) -> Option<f64> {
         Block::User(_, ConstraintKind::DistanceY { p, q, value }) if *value > TOL && (s.p(*q).y - s.p(*p).y).abs() <= TOL => {
             let axis = Vec2::new(0.0, 1.0);
             Some(point(*q, axis) - point(*p, axis))
+        }
+        // Two circles measured along x or y: where their centres line up across the axis, open
+        // towards the second centre being past the first along it, as for two points. The gap
+        // between crossing or nested circles shrinks as their centres move apart, so its slope
+        // that way is negative. Only the centres need this: a radius keeps its own slope.
+        Block::User(_, ConstraintKind::CircleCircleDistance { a, b, value, circles, axis }) => {
+            let dir = axis.dir()?;
+            let centre = |c: usize| match s.sk.curves.get(c).map(|x| &x.kind) {
+                Some(CurveKind::Circle { c: centre, .. } | CurveKind::Arc { c: centre, .. }) => Some(*centre),
+                _ => None,
+            };
+            let (p, q) = (centre(*a)?, centre(*b)?);
+            let apart = circles.centres_apart(*value, s.round(*a).1, s.round(*b).1);
+            let moves = |c: usize| matches!(s.lay.pvar.get(c).copied().flatten(), Some(first) if v == first || v == first + 1);
+            if apart <= TOL || !(moves(p) || moves(q)) || cad_geom::sketch::apart_along(s.p(p), s.p(q), Some(dir)).0 > TOL {
+                return None;
+            }
+            let shrinks = matches!(circles, TwoCircles::Crossing | TwoCircles::Nested);
+            Some(if shrinks { -1.0 } else { 1.0 } * (point(q, dir) - point(p, dir)))
+        }
+        // The same from a point to the edge of a circle, where the point lies at the centre, or
+        // level with it across the axis. Along an axis a zero offset needs the slope too: there
+        // the dimension holds the point level with the centre. An arc's radius follows its centre
+        // and start.
+        Block::User(_, ConstraintKind::PointCircleDistance { p, c, value, inside, far, axis }) => {
+            let (centre, start) = match s.sk.curves.get(*c).map(|x| &x.kind) {
+                Some(CurveKind::Circle { c: centre, .. }) => (*centre, None),
+                Some(CurveKind::Arc { c: centre, a, .. }) => (*centre, Some(*a)),
+                _ => return None,
+            };
+            let moves = |q: usize| matches!(s.lay.pvar.get(q).copied().flatten(), Some(first) if v == first || v == first + 1);
+            let apart = cad_geom::sketch::apart_for_circle_edge_gap(*value, s.round(*c).1, *inside, *far);
+            if !(moves(centre) || moves(*p))
+                || (axis.is_aligned() && apart <= TOL)
+                || cad_geom::sketch::apart_along(s.p(centre), s.p(*p), axis.dir()).0 > TOL
+            {
+                return None;
+            }
+            let dir = axis.dir().unwrap_or(Vec2::new(0.6, 0.8));
+            let (of_point, of_start) = cad_geom::sketch::circle_edge_gap_opening(s.p(centre), start.map(|a| s.p(a)), dir, *inside, *far);
+            Some(point(*p, of_point) + start.map_or(0.0, |a| point(a, of_start)) - point(centre, of_point + of_start))
         }
         Block::User(_, ConstraintKind::PointLineDistance { p, l, value }) if *value > TOL => {
             let (a, b) = s.line(*l);
@@ -1723,6 +1904,7 @@ fn system(sk: &Sketch, lay: &Layout, blocks: &[(Block, Vec<usize>)], x: &mut [f6
     let _jacobian_timer = profiling::timer(Phase::Jacobian);
     let mut j = Mat::zeros(r.len(), lay.n);
     let mut row = 0;
+    let mut base = Vec::new();
     let mut plus = Vec::new();
     let mut minus = Vec::new();
     for (b, vars) in blocks {
@@ -1735,9 +1917,9 @@ fn system(sk: &Sketch, lay: &Layout, blocks: &[(Block, Vec<usize>)], x: &mut [f6
             row += 1;
             continue;
         }
-        plus.clear();
-        block_residuals(&State { sk, lay, x }, b, &mut plus);
-        let rows = plus.len();
+        base.clear();
+        block_residuals(&State { sk, lay, x }, b, &mut base);
+        let rows = base.len();
         for &v in vars {
             let Some(x0) = x.get(v).copied() else { continue };
             let opening = distance_opening_slope(&State { sk, lay, x }, b, v);
@@ -1756,7 +1938,7 @@ fn system(sk: &Sketch, lay: &Layout, blocks: &[(Block, Vec<usize>)], x: &mut [f6
                 *xv = x0;
             }
             for k in 0..rows {
-                let d = (plus.get(k).copied().unwrap_or(0.0) - minus.get(k).copied().unwrap_or(0.0)) / (2.0 * h);
+                let d = difference_quotient(b, k, &base, &plus, &minus, h);
                 j.set(row + k, v, if k == 0 { opening.unwrap_or(d) } else { d });
             }
         }
@@ -1784,6 +1966,7 @@ fn local_system(
     let (r, _, owner) = system(sk, lay, blocks, x, false);
     let mut j = Mat::zeros(r.len(), ncols);
     let mut row = 0;
+    let mut base = Vec::new();
     let mut plus = Vec::new();
     let mut minus = Vec::new();
     for (b, vars) in blocks {
@@ -1796,9 +1979,9 @@ fn local_system(
             row += 1;
             continue;
         }
-        plus.clear();
-        block_residuals(&State { sk, lay, x }, b, &mut plus);
-        let rows = plus.len();
+        base.clear();
+        block_residuals(&State { sk, lay, x }, b, &mut base);
+        let rows = base.len();
         for &v in vars {
             let Some(c) = col.get(v).copied().filter(|c| *c < ncols) else { continue };
             let Some(x0) = x.get(v).copied() else { continue };
@@ -1818,7 +2001,7 @@ fn local_system(
                 *xv = x0;
             }
             for k in 0..rows {
-                let d = (plus.get(k).copied().unwrap_or(0.0) - minus.get(k).copied().unwrap_or(0.0)) / (2.0 * h);
+                let d = difference_quotient(b, k, &base, &plus, &minus, h);
                 j.set(row + k, c, if k == 0 { opening.unwrap_or(d) } else { d });
             }
         }
@@ -1878,6 +2061,7 @@ impl SparseSystem {
     fn fill(&mut self, sk: &Sketch, lay: &Layout, blocks: &[(Block, Vec<usize>)], x: &mut [f64], r: &[f64], g: &mut [f64]) -> bool {
         let _memo = spline_memo::open();
         self.normal.clear();
+        let mut base = Vec::new();
         let mut plus = Vec::new();
         let mut minus = Vec::new();
         let mut row = 0;
@@ -1896,9 +2080,9 @@ impl SparseSystem {
                 }
                 1
             } else {
-                plus.clear();
-                block_residuals(&State { sk, lay, x }, b, &mut plus);
-                let rows = plus.len();
+                base.clear();
+                block_residuals(&State { sk, lay, x }, b, &mut base);
+                let rows = base.len();
                 self.jac.clear();
                 self.jac.resize(rows * m, 0.0);
                 for (i, &(v, _)) in cols.vars.iter().enumerate() {
@@ -1919,7 +2103,7 @@ impl SparseSystem {
                         *xv = x0;
                     }
                     for k in 0..rows {
-                        let d = (plus.get(k).copied().unwrap_or(0.0) - minus.get(k).copied().unwrap_or(0.0)) / (2.0 * h);
+                        let d = difference_quotient(b, k, &base, &plus, &minus, h);
                         if let Some(slot) = self.jac.get_mut(k * m + i) {
                             *slot = if k == 0 { opening.unwrap_or(d) } else { d };
                         }
@@ -1980,6 +2164,23 @@ fn direction_difference_step(s: &State<'_>, block: &Block<'_>, variable: usize, 
     step.max(value.abs() * f64::EPSILON * 8.0)
 }
 
+/// The difference quotient for row `k` of `block`, from its residuals `base` at the pose and
+/// `plus` / `minus` a step `h` either way. Central, except where an arc length's two samples
+/// straddle the jump of its sweep from nothing to a full turn: an arc closed to almost nothing
+/// (a length of 0 saved before #35313) reads as a whole circle on one side. A smooth arc length
+/// moves at most about 2 + 2π per unit a point moves, so samples more than `40 h` apart (over
+/// twice that) can only be that jump; the side that stays near the pose gives the slope (#40435).
+fn difference_quotient(block: &Block<'_>, k: usize, base: &[f64], plus: &[f64], minus: &[f64], h: f64) -> f64 {
+    let (p, m) = (plus.get(k).copied().unwrap_or(0.0), minus.get(k).copied().unwrap_or(0.0));
+    let central = (p - m) / (2.0 * h);
+    if !matches!(block, Block::User(_, ConstraintKind::ArcLength { .. })) || (p - m).abs() <= 40.0 * h {
+        return central;
+    }
+    let Some(&r0) = base.get(k) else { return central };
+    let (up, down) = (p - r0, r0 - m);
+    if up.abs() <= down.abs() { up / h } else { down / h }
+}
+
 fn max_abs(v: &[f64]) -> f64 {
     v.iter().fold(0.0_f64, |m, x| if x.is_finite() { m.max(x.abs()) } else { f64::INFINITY })
 }
@@ -1998,7 +2199,7 @@ fn lm_in(
     lay: &Layout,
     blocks: &[(Block, Vec<usize>)],
     vars: &[usize],
-    x: &mut Vec<f64>,
+    x: &mut [f64],
     col: &[usize],
     budget: &mut Budget,
     give_up: bool,
@@ -2020,7 +2221,7 @@ fn lm_capped(
     lay: &Layout,
     blocks: &[(Block, Vec<usize>)],
     vars: &[usize],
-    x: &mut Vec<f64>,
+    x: &mut [f64],
     col: &[usize],
     max_iters: usize,
 ) -> (usize, f64) {
@@ -2035,7 +2236,7 @@ fn lm_capped_with_budget(
     lay: &Layout,
     blocks: &[(Block, Vec<usize>)],
     vars: &[usize],
-    x: &mut Vec<f64>,
+    x: &mut [f64],
     col: &[usize],
     max_iters: usize,
     budget: Option<&mut Budget>,
@@ -2050,7 +2251,7 @@ fn lm_run(
     lay: &Layout,
     blocks: &[(Block, Vec<usize>)],
     vars: &[usize],
-    x: &mut Vec<f64>,
+    x: &mut [f64],
     col: &[usize],
     max_iters: usize,
     budget: Option<&mut Budget>,
@@ -2067,7 +2268,7 @@ fn lm_run_with(
     lay: &Layout,
     blocks: &[(Block, Vec<usize>)],
     vars: &[usize],
-    x: &mut Vec<f64>,
+    x: &mut [f64],
     col: &[usize],
     max_iters: usize,
     mut budget: Option<&mut Budget>,
@@ -2147,33 +2348,35 @@ fn run_key(
 
 /// Iterations [`polish`] takes at most.
 const POLISH_ITERS: usize = 3;
-/// What [`polish`] asks of the axis: a tenth of [`TOL`] at the members it places.
-const POLISH_SHARE: f64 = 0.1;
-/// Below this share of the component's largest coordinate a residual is rounding:
-/// [`polish`] asks no less (64 units in the last place).
+/// Below this share of the largest coordinate solved a residual is rounding: what [`polish`]
+/// asks (64 units in the last place).
 const POLISH_RESOLUTION: f64 = 64.0 * f64::EPSILON;
 
-/// A few more iterations on a component LM solved that places group members left out of the
-/// solve ([`carried`]): a member placed from its group's axis is off by the axis' error times
-/// how far it reaches ([`carried::Moments::reach`]), so the axis is solved until that is a
-/// tenth of [`TOL`], or down to the rounding of the component's coordinates. Its work
-/// counts against `budget` as LM's does. Returns the largest residual left.
+/// A few more iterations on what LM solved, down to the rounding of its coordinates. LM stops
+/// once every residual is below [`TOL`], which leaves errors that grow away from where they are
+/// measured: a direction row (parallel, perpendicular, horizontal, vertical) has no length in
+/// it, so a residual left there is an angle (a line held perpendicular to an exact one stayed
+/// 1e-10 rad off), and a group member left out of the solve ([`carried`]) is off by its axis'
+/// error times how far it reaches. Its work counts against `budget` as LM's does. Returns the
+/// largest residual left.
 fn polish(
     sk: &Sketch,
     lay: &Layout,
     blocks: &[(Block, Vec<usize>)],
     vars: &[usize],
-    x: &mut Vec<f64>,
+    x: &mut [f64],
     col: &[usize],
     residual: f64,
     budget: &mut Budget,
 ) -> f64 {
-    let reach = blocks.iter().filter_map(|(b, _)| if let Block::Carried(m) = b { Some(m.reach()) } else { None }).fold(1.0_f64, f64::max);
     let size = vars.iter().filter_map(|v| x.get(*v)).fold(1.0_f64, |s, v| s.max(v.abs()));
-    let tol = (TOL * POLISH_SHARE / reach).max(size * POLISH_RESOLUTION);
+    let tol = size * POLISH_RESOLUTION;
     if !(residual >= tol) {
         return residual;
     }
+    // The variables LM was given are counted once, at the solve this one finishes.
+    #[cfg(test)]
+    let _quiet = lm_vars::Quiet::new();
     if !budget.counts_numeric() {
         return lm_compute(sk, lay, blocks, vars, x, col, POLISH_ITERS, None, false, tol).map_or(residual, |(_, r)| r);
     }
@@ -2189,7 +2392,7 @@ fn lm_compute(
     lay: &Layout,
     blocks: &[(Block, Vec<usize>)],
     vars: &[usize],
-    x: &mut Vec<f64>,
+    x: &mut [f64],
     col: &[usize],
     max_iters: usize,
     mut budget: Option<&mut Budget>,
@@ -2215,6 +2418,27 @@ fn lm_compute(
     let run = profiling::start_run(n, r.len(), max_iters, f);
     // The sum of squares at the start of each iteration, while giving up is allowed.
     let mut costs = Vec::new();
+    // Damping by distance moved, not by JᵀJ's diagonal (Marquardt): of the steps that fit the
+    // residuals equally well it takes the shortest, so what the constraints leave free moves
+    // as little as it can. (Scaled by the diagonal, a variable the residuals see weakly is
+    // cheap to move: a point held on a line made the line's far end swing round instead of
+    // the point sliding along it.) A point held on a curve is cheaper still, so it slides
+    // rather than the curve's ends moving.
+    let weight: Vec<f64> = vars
+        .iter()
+        .map(|&v| {
+            if lay.heavy.get(v).copied().unwrap_or(false) {
+                MIRROR_AXIS_WEIGHT
+            } else if lay.slide.get(v).copied().unwrap_or(false) {
+                SLIDE_WEIGHT
+            } else {
+                1.0
+            }
+        })
+        .collect();
+    // Scratch every attempt refills: the damping, the right-hand side, and the component's
+    // values a trial step moves (put back when the step is rejected).
+    let (mut shift, mut rhs, mut saved) = (Vec::new(), Vec::new(), Vec::new());
     for it in 0..max_iters {
         if cancelled() {
             #[cfg(feature = "solver-profiling")]
@@ -2266,26 +2490,12 @@ fn lm_compute(
         #[cfg(feature = "solver-profiling")]
         drop(normal_timer);
         let mut improved = false;
-        // Damping by distance moved, not by JᵀJ's diagonal (Marquardt): of the steps that fit the
-        // residuals equally well it takes the shortest, so what the constraints leave free moves
-        // as little as it can. (Scaled by the diagonal, a variable the residuals see weakly is
-        // cheap to move: a point held on a line made the line's far end swing round instead of
-        // the point sliding along it.) A point held on a curve is cheaper still, so it slides
-        // rather than the curve's ends moving.
-        let weight: Vec<f64> = vars
-            .iter()
-            .map(|&v| {
-                if lay.heavy.get(v).copied().unwrap_or(false) {
-                    MIRROR_AXIS_WEIGHT
-                } else if lay.slide.get(v).copied().unwrap_or(false) {
-                    SLIDE_WEIGHT
-                } else {
-                    1.0
-                }
-            })
-            .collect();
         // Group members left out of the solve weigh on their axis as they did when in it.
         let carried = carried::damping(sk, lay, blocks, x, col, n);
+        rhs.clear();
+        rhs.extend(g.iter().map(|v| -v));
+        // The sparse matrix made dense for the fallback below: the same in every attempt.
+        let mut normal_dense = None;
         for _attempt in 0..30 {
             let linear_work = n.saturating_mul(n).saturating_mul(n).saturating_add(evaluation_work);
             if !within_budget(&mut budget, linear_work) {
@@ -2293,11 +2503,11 @@ fn lm_compute(
                 profiling::finish_run(run, StopReason::WorkBudget, max_abs(&r));
                 return Some((it, max_abs(&r)));
             }
-            let shift: Vec<f64> = weight.iter().map(|w| lambda * w + 1e-12).collect();
+            shift.clear();
+            shift.extend(weight.iter().map(|w| lambda * w + 1e-12));
             // A member kept in the solve took `1/(1 + λ)` of its axis' move in a step and left
             // the rest to its rows: its damping weighed `λ/(1 + λ)` of that move.
             let carried_lambda = lambda / (1.0 + lambda);
-            let rhs: Vec<f64> = g.iter().map(|v| -v).collect();
             #[cfg(feature = "solver-profiling")]
             let linear_timer = profiling::timer(Phase::LinearSolve);
             let dense = |a: &Mat| {
@@ -2326,10 +2536,10 @@ fn lm_compute(
                 (None, Some(sys)) if carried.is_empty() => sys
                     .pattern
                     .solve_bound(&sys.normal, &sys.slots, &shift, &rhs, &cancelled)
-                    .or_else(|| if cancelled() { None } else { dense(&sys.normal.dense()) }),
+                    .or_else(|| if cancelled() { None } else { dense(normal_dense.get_or_insert_with(|| sys.normal.dense())) }),
                 (None, Some(sys)) => damped(sys)
                     .and_then(|normal| sys.pattern.solve_bound(&normal, &sys.slots, &shift, &rhs, &cancelled))
-                    .or_else(|| if cancelled() { None } else { dense(&sys.normal.dense()) }),
+                    .or_else(|| if cancelled() { None } else { dense(normal_dense.get_or_insert_with(|| sys.normal.dense())) }),
                 (None, None) => None,
             };
             #[cfg(feature = "solver-profiling")]
@@ -2345,13 +2555,10 @@ fn lm_compute(
                 lambda *= 10.0;
                 continue;
             };
-            let mut trial = x.clone();
-            for (li, &v) in vars.iter().enumerate() {
-                if let (Some(t), Some(s)) = (trial.get_mut(v), step.get(li)) {
-                    *t += s;
-                }
-            }
-            let (rt, _, _) = system(sk, lay, blocks, &mut trial, false);
+            // The step is tried in place: only the component's values move (a copy of every
+            // value in the sketch per attempt made a small component's solve cost the sketch's size).
+            take_step(x, vars, &step, &mut saved);
+            let (rt, _, _) = system(sk, lay, blocks, x, false);
             let ft = norm2(&rt);
             #[cfg(feature = "solver-profiling")]
             profiling::record_trial(
@@ -2367,13 +2574,13 @@ fn lm_compute(
                 if ft.is_finite() && ft < f { Decision::Accepted } else { Decision::Rejected },
             );
             if ft.is_finite() && ft < f {
-                *x = trial;
                 r = rt;
                 f = ft;
                 lambda = (lambda / 3.0).max(1e-12);
                 improved = true;
                 break;
             }
+            put_back(x, vars, &saved);
             lambda *= 4.0;
             if lambda > 1e12 {
                 break;
@@ -2395,13 +2602,39 @@ fn cancelled() -> bool {
     crate::cancel::is_cancelled()
 }
 
+/// Moves `x` by `step` at the component's variables `vars` (`step[k]` at `vars[k]`), keeping
+/// their values before it in `saved` for [`put_back`].
+fn take_step(x: &mut [f64], vars: &[usize], step: &[f64], saved: &mut Vec<f64>) {
+    saved.clear();
+    saved.extend(vars.iter().map(|&v| x.get(v).copied().unwrap_or(0.0)));
+    #[cfg(test)]
+    lm_trial_copies::add(saved.len(), x.len());
+    for (li, &v) in vars.iter().enumerate() {
+        if let (Some(t), Some(s)) = (x.get_mut(v), step.get(li)) {
+            *t += s;
+        }
+    }
+}
+
+/// Undoes [`take_step`]: every value saved before the step (all of them saved before any moved,
+/// so a variable listed twice gets its value from before the step back).
+fn put_back(x: &mut [f64], vars: &[usize], saved: &[f64]) {
+    for (&v, s) in vars.iter().zip(saved) {
+        if let Some(t) = x.get_mut(v) {
+            *t = *s;
+        }
+    }
+}
+
 /// The dense normal matrix `JᵀJ` of a component's Jacobian `j` (`n` columns), adding `Jᵀr` to
 /// `g`.
 fn normal_equations(j: &Mat, r: &[f64], n: usize, g: &mut [f64]) -> Mat {
     let mut a = Mat::zeros(n, n);
+    let mut nz = Vec::new();
     for row in 0..j.rows {
         let ri = r.get(row).copied().unwrap_or(0.0);
-        let nz: Vec<(usize, f64)> = (0..n).map(|li| (li, j.get(row, li))).filter(|(_, d)| *d != 0.0).collect();
+        nz.clear();
+        nz.extend((0..n).map(|li| (li, j.get(row, li))).filter(|(_, d)| *d != 0.0));
         for &(li, di) in &nz {
             if let Some(gi) = g.get_mut(li) {
                 *gi += di * ri;
@@ -2431,11 +2664,30 @@ pub(crate) mod lm_vars {
     thread_local! {
         static VARS: Cell<usize> = const { Cell::new(0) };
         static RUNS: Cell<usize> = const { Cell::new(0) };
+        static QUIET: Cell<bool> = const { Cell::new(false) };
     }
 
     pub(super) fn add(n: usize) {
+        if QUIET.with(Cell::get) {
+            return;
+        }
         VARS.with(|c| c.set(c.get() + n));
         RUNS.with(|c| c.set(c.get() + 1));
+    }
+
+    /// While one lives, runs are not counted: [`super::polish`] finishes a counted solve.
+    pub(super) struct Quiet(bool);
+
+    impl Quiet {
+        pub(super) fn new() -> Self {
+            Quiet(QUIET.with(|c| c.replace(true)))
+        }
+    }
+
+    impl Drop for Quiet {
+        fn drop(&mut self) {
+            QUIET.with(|c| c.set(self.0));
+        }
     }
 
     /// The variables since the last call.
@@ -2457,15 +2709,42 @@ pub(crate) mod lm_work {
 
     thread_local! {
         static WORK: Cell<usize> = const { Cell::new(0) };
+        static LARGEST: Cell<usize> = const { Cell::new(0) };
     }
 
     pub(super) fn add(n: usize) {
         WORK.with(|c| c.set(c.get() + n));
+        LARGEST.with(|c| c.set(c.get().max(n)));
     }
 
     /// The work since the last call.
     pub(crate) fn take() -> usize {
         WORK.with(|c| c.replace(0))
+    }
+
+    /// The variables of the largest system since the last call: a step costs more than its share there.
+    pub(crate) fn take_largest() -> usize {
+        LARGEST.with(|c| c.replace(0))
+    }
+}
+
+/// The values LM's trial steps saved on this thread, and the values of the whole sketch at
+/// those steps (what a copy of them per trial took, #28656).
+#[cfg(test)]
+pub(crate) mod lm_trial_copies {
+    use std::cell::Cell;
+
+    thread_local! {
+        static SAVED: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
+    }
+
+    pub(super) fn add(saved: usize, whole: usize) {
+        SAVED.with(|c| c.set((c.get().0 + saved, c.get().1 + whole)));
+    }
+
+    /// The values saved and the whole sketch's values, since the last call.
+    pub(crate) fn take() -> (usize, usize) {
+        SAVED.with(|c| c.replace((0, 0)))
     }
 }
 
@@ -2703,7 +2982,7 @@ fn accumulate(sk: &Sketch, lay: &Layout, b: &Block, unit: &[usize], x: &mut [f64
         if let Some(xv) = x.get_mut(v) {
             *xv = x0;
         }
-        *dk = plus.iter().zip(&minus).map(|(p, m)| (p - m) / (2.0 * h)).collect();
+        *dk = (0..plus.len().min(minus.len())).map(|k| difference_quotient(b, k, &r, &plus, &minus, h)).collect();
     }
     let [d0, d1] = &d;
     for k in 0..r.len() {
@@ -2722,7 +3001,7 @@ fn full_rank(gram: [f64; 3], width: usize) -> bool {
     let (min, max) = if width == 1 {
         (a, a)
     } else {
-        let max = 0.5 * (a + c + ((a - c).powi(2) + 4.0 * b * b).sqrt());
+        let max = 0.5 * (a + c + ((a - c).det_powi(2) + 4.0 * b * b).sqrt());
         (if max > 0.0 { (a * c - b * b) / max } else { 0.0 }, max)
     };
     min.is_finite() && max.is_finite() && min >= PIN_RANK && min >= PIN_CONDITION * max
@@ -3098,10 +3377,11 @@ fn solved_for(sk: &Sketch, old: &DrivingValues) -> bool {
 /// sketch (or turn it half round a point) and still report it solved. Empty when the two
 /// sketches are not the same entities (a link was rebuilt).
 pub fn flips_from_stored(solved: &Sketch, stored: &Sketch) -> Vec<String> {
-    flips(solved, stored, Turned::Both, 0.0)
+    flips(solved, stored, Turned::WithAxes, 0.0)
 }
 
-/// [`flips_from_stored`] without the senses of parallel and perpendicular lines: the turns a
+/// [`flips_from_stored`] without the senses of parallel and perpendicular lines and the sides of
+/// level and upright ones along the axes: the turns a
 /// solve after a link move must not make. A turned sense only asks for the walk
 /// ([`solve_after_link_move`]): where the walk cannot keep it either, the links may run the line
 /// through zero length, which turns it end for end as the only solution.
@@ -3117,6 +3397,8 @@ enum Turned {
     /// The senses of parallel and perpendicular lines ([`senses`]).
     Senses,
     Both,
+    /// Both, and the sides of level and upright lines along the axes ([`level_sides`]).
+    WithAxes,
 }
 
 /// [`flips_from_stored`] of the orientations `which` names; a sense is no reference for a line
@@ -3136,10 +3418,12 @@ fn flips(solved: &Sketch, stored: &Sketch, which: Turned, reach: f64) -> Vec<Str
     let before = State { sk: stored, lay: &lay_before, x: &x_before };
     let now = State { sk: solved, lay: &lay_now, x: &x_now };
     let (blocks, _) = build_blocks(stored, &lay_before, &points_on_curves(stored));
-    let mut checked = Vec::new();
-    if which != Turned::Senses {
-        checked = orients(&before, &blocks);
+    let mut checked = orients(&before, &blocks);
+    let across = if which == Turned::WithAxes { level_sides(&before, &now, &blocks, &checked, reach) } else { Vec::new() };
+    if which == Turned::Senses {
+        checked.clear();
     }
+    checked.extend(across);
     if which != Turned::Sides {
         checked.extend(senses(&before, &now, &blocks, reach));
     }
@@ -3163,8 +3447,43 @@ const LINK_STEPS: usize = 4096;
 /// The walk's first step (in [`LINK_STEPS`]), small enough to stay on the stored solution's
 /// branch; the secant of it predicts the next.
 const LINK_FIRST_STEP: usize = 4;
-/// Most solves one [`solve_after_link_move`] may spend.
+/// Most solves the walks of one [`solve_after_link_move`] may spend together.
 const LINK_STEP_SOLVES: usize = 400;
+/// Fewest solves they may spend, however large the sketch: more than a walk that arrives takes
+/// (up to 53 in 6,000 random moves, #42500), so a large sketch isn't left mirrored where a walk
+/// would keep it.
+const LINK_STEP_SOLVES_LARGE: usize = 60;
+/// The work they may spend between the two: the sketch's unknowns, once for each iteration (a solve
+/// that fails takes hundreds) and [`LINK_SOLVE_WORK`] times for each solve. About half a second on a
+/// fast desktop. Work and not time, so that a design solves alike on a slow computer.
+const LINK_STEP_WORK: usize = 1_000_000;
+/// What a solve costs beside its iterations, in iterations (measured, #42500).
+const LINK_SOLVE_WORK: usize = 4;
+
+/// What the walks of one [`solve_after_link_move`] may still spend.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct LinkAllowance {
+    pub(crate) solves: usize,
+    pub(crate) work: usize,
+}
+
+impl LinkAllowance {
+    pub(crate) const FULL: LinkAllowance = LinkAllowance { solves: LINK_STEP_SOLVES, work: LINK_STEP_WORK };
+
+    /// Takes the next solve; `None` when there is none left.
+    fn take_solve(&mut self) -> Option<()> {
+        if self.work == 0 && self.solves <= LINK_STEP_SOLVES - LINK_STEP_SOLVES_LARGE {
+            return None;
+        }
+        self.solves = self.solves.checked_sub(1)?;
+        Some(())
+    }
+
+    /// Takes the work of a solve of `unknowns` unknowns.
+    fn charge(&mut self, unknowns: usize, iterations: usize) {
+        self.work = self.work.saturating_sub(unknowns.saturating_mul(iterations.saturating_add(LINK_SOLVE_WORK)));
+    }
+}
 /// In a finest step of the walk, a sense is no reference for a line no longer than this many
 /// times the farthest a linked point moves in the step: the links may run such a line through
 /// zero length within the step, which turns it end for end as the only solution.
@@ -3182,18 +3501,67 @@ const THROUGH_ZERO: f64 = 4.0;
 /// its new values applied (what [`solve_after_edit`] takes), `old` the values `stored` is
 /// solved for. `None` (and `sk` left as it was) when nothing moved, the point lists differ (a
 /// link was rebuilt), or the walk does not reach the end.
+///
+/// The walk keeps the sides of level and upright lines too ([`level_sides`]), and those can stop it
+/// where the links take a point across such a line. Then it is walked again without them, unless
+/// `sk`, as the jump left it, is solved and turned nothing else.
+///
+/// The walks share one allowance ([`LinkAllowance`]), so a large sketch is not followed for seconds.
 pub fn solve_after_link_move(sk: &mut Sketch, stored: &Sketch, old: &DrivingValues, analysis: Analysis) -> Option<SolveReport> {
+    walk_links_within(sk, stored, old, analysis, &mut { LinkAllowance::FULL })
+}
+
+/// [`solve_after_link_move`] with what is `left` to spend, which it counts down.
+pub(crate) fn walk_links_within(
+    sk: &mut Sketch,
+    stored: &Sketch,
+    old: &DrivingValues,
+    analysis: Analysis,
+    left: &mut LinkAllowance,
+) -> Option<SolveReport> {
+    let mut stopped = false;
+    let walked = walk_links(sk, stored, old, analysis, Turned::WithAxes, &mut stopped, left);
+    if walked.is_some() || !stopped {
+        return walked;
+    }
+    let jump_stands = solved_for(sk, &sk.driving_values()) && flips(sk, stored, Turned::Both, 0.0).is_empty();
+    if jump_stands { None } else { walk_links(sk, stored, old, analysis, Turned::Both, &mut stopped, left) }
+}
+
+/// One walk of [`solve_after_link_move`], each step keeping what `keep` names. `stopped` is set where a
+/// step kept everything but the side of a level or upright line. It takes its solves from `left` and
+/// gives up when there are none.
+fn walk_links(
+    sk: &mut Sketch,
+    stored: &Sketch,
+    old: &DrivingValues,
+    analysis: Analysis,
+    keep: Turned,
+    stopped: &mut bool,
+    left: &mut LinkAllowance,
+) -> Option<SolveReport> {
     let aligned = sk.points.len() == stored.points.len() && sk.points.iter().zip(&stored.points).all(|(p, q)| p.id == q.id);
     if !aligned || sk.curves.len() != stored.curves.len() {
         return None;
     }
     let to: Vec<Vec2> = sk.points.iter().map(|p| p.pos).collect();
     let from: Vec<Vec2> = stored.points.iter().map(|p| p.pos).collect();
-    let moving: Vec<usize> =
-        sk.points.iter().enumerate().filter(|(i, p)| (p.fixed || p.link.is_some()) && from.get(*i) != to.get(*i)).map(|(i, _)| i).collect();
+    let moving: Vec<usize> = sk
+        .points
+        .iter()
+        .enumerate()
+        .filter(|(i, p)| {
+            let locked = match p.link.as_deref() {
+                Some(_) => !sk.is_closed_group_text_point(*i),
+                None => p.fixed,
+            };
+            locked && from.get(*i) != to.get(*i)
+        })
+        .map(|(i, _)| i)
+        .collect();
     // Linked circles keep their radius as a constant: it is walked with the points.
-    let radius = |c: &crate::model::Curve| match c.kind {
-        CurveKind::Circle { r, .. } | CurveKind::Ellipse { r, .. } if c.link.is_some() => Some(r),
+    let radius = |i: usize, c: &crate::model::Curve| match c.kind {
+        CurveKind::Circle { r, .. } | CurveKind::Ellipse { r, .. } if c.link.is_some() && !sk.is_closed_group_text_curve(i) => Some(r),
         _ => None,
     };
     let radii: Vec<(usize, f64, f64)> = sk
@@ -3201,7 +3569,7 @@ pub fn solve_after_link_move(sk: &mut Sketch, stored: &Sketch, old: &DrivingValu
         .iter()
         .zip(&stored.curves)
         .enumerate()
-        .filter_map(|(i, (c, s))| Some((i, radius(s)?, radius(c)?)))
+        .filter_map(|(i, (c, s))| Some((i, radius(i, s)?, radius(i, c)?)))
         .filter(|(_, a, b)| a != b)
         .collect();
     if moving.is_empty() && radii.is_empty() {
@@ -3247,18 +3615,16 @@ pub fn solve_after_link_move(sk: &mut Sketch, stored: &Sketch, old: &DrivingValu
     }
     let mut solved = walked(&first);
     let values = target.driving_values();
+    let unknowns = layout(&target, &Hold::default()).n;
     // Predictor and corrector: each step starts from the last two solutions carried on along
     // their secant (a tangent to a moving circle moves with it instead of hopping to the
     // circle's other side) and is solved from there. A tiny first step gives the secant; a
     // step grows while it solves, and stays below one that failed (a failed solve costs the
     // iteration's whole budget) until a run of solved steps lets it grow again.
     let mut prev: Option<(usize, Walked)> = None;
-    let (mut t, mut h, mut cap, mut run, mut spent) = (0usize, LINK_FIRST_STEP, LINK_STEPS, 0usize, 0usize);
+    let (mut t, mut h, mut cap, mut run) = (0usize, LINK_FIRST_STEP, LINK_STEPS, 0usize);
     while t < LINK_STEPS {
-        if spent >= LINK_STEP_SOLVES {
-            return None;
-        }
-        spent += 1;
+        left.take_solve()?;
         let next = (t + h).min(LINK_STEPS);
         let start: Walked = match &prev {
             Some((tp, pp)) if *tp < t => {
@@ -3276,9 +3642,14 @@ pub fn solve_after_link_move(sk: &mut Sketch, stored: &Sketch, old: &DrivingValu
         // A sense that turns in a larger step halves it; in a finest one, a line the links move
         // across zero length may come out end for end.
         let reach = if h == 1 { THROUGH_ZERO * span * (next - t) as f64 / LINK_STEPS as f64 } else { 0.0 };
-        if solve_after_edit_with_analysis(&mut step, &values, before.as_deref(), Analysis::StatusOnly).keeps_orientation()
-            && flips(&step, &last, Turned::Both, reach).is_empty()
-        {
+        let report = solve_after_edit_with_analysis(&mut step, &values, before.as_deref(), Analysis::StatusOnly);
+        left.charge(unknowns, report.iterations);
+        let solves = report.keeps_orientation();
+        let kept = solves && flips(&step, &last, keep, reach).is_empty();
+        if solves && !kept && keep == Turned::WithAxes && !*stopped {
+            *stopped = flips(&step, &last, Turned::Both, reach).is_empty();
+        }
+        if kept {
             prev = Some((t, std::mem::replace(&mut solved, walked(&step))));
             t = next;
             run += 1;
@@ -4144,10 +4515,36 @@ fn orients(s: &State, sub: &[(Block, Vec<usize>)]) -> Vec<(Orient, Vec<usize>)> 
             ConstraintKind::CircleCircleDistance { a, b, circles: TwoCircles::Nested, .. } => {
                 out.push((Orient::RadiusOrder(a, b), vec![*ci]));
             }
+            // Measured along x or y, the circles keep their sides along it, as the points of a
+            // horizontal or vertical distance do.
+            ConstraintKind::CircleCircleDistance { a, b, value, circles, axis } if !axis.is_aligned() => {
+                let centre = |c: usize| match s.sk.curves.get(c).map(|x| &x.kind) {
+                    Some(CurveKind::Circle { c: centre, .. } | CurveKind::Arc { c: centre, .. }) => Some(*centre),
+                    _ => None,
+                };
+                if let (Some(p), Some(q)) = (centre(a), centre(b))
+                    && (free(p) || free(q))
+                {
+                    let apart = circles.centres_apart(value, s.round(a).1, s.round(b).1);
+                    let side = if axis == LinearAxis::Horizontal { Orient::SideX(p, q, apart) } else { Orient::SideY(p, q, apart) };
+                    out.push((side, vec![*ci]));
+                }
+            }
+            // Measured along x or y, the point keeps its side of the circle's centre too.
+            ConstraintKind::PointCircleDistance { p, c, value, inside, far, axis } if !axis.is_aligned() => {
+                if let Some(CurveKind::Circle { c: centre, .. } | CurveKind::Arc { c: centre, .. }) = s.sk.curves.get(c).map(|x| &x.kind)
+                    && (free(p) || free(*centre))
+                {
+                    let apart = cad_geom::sketch::apart_for_circle_edge_gap(value, s.round(c).1, inside, far);
+                    let side = if axis == LinearAxis::Horizontal { Orient::SideX(*centre, p, apart) } else { Orient::SideY(*centre, p, apart) };
+                    out.push((side, vec![*ci]));
+                }
+            }
             // The circle stays on its side of the line: the distance is unsigned.
-            ConstraintKind::LineCircleDistance { l, c, value, .. } => {
+            ConstraintKind::LineCircleDistance { l, c, value, far, .. } => {
                 if let Some(CurveKind::Circle { c: centre, .. } | CurveKind::Arc { c: centre, .. }) = s.sk.curves.get(c).map(|x| &x.kind) {
-                    out.push((Orient::OfLine(*centre, l, value + s.round(c).1), vec![*ci]));
+                    let r = s.round(c).1;
+                    out.push((Orient::OfLine(*centre, l, if far { value - r } else { value + r }), vec![*ci]));
                 }
             }
             // A line tangent to a circle: the circle stays on its side (away from their ends, the
@@ -4265,6 +4662,48 @@ fn orients(s: &State, sub: &[(Block, Vec<usize>)]) -> Vec<(Orient, Vec<usize>)> 
         }
     }
     out
+}
+
+/// The `sides` that [`orients`] reads along a line that `sub` holds level or upright, read along the axis
+/// across it instead: above or below, left or right. A line that comes back end for end on the other
+/// side of its point keeps the side read along it (#42192). Where the links leave no other solution
+/// that is no fault, so, as a sense does, it only asks for the walk; and as there, a line no longer
+/// than `reach` in either state has none.
+fn level_sides(before: &State, now: &State, sub: &[(Block, Vec<usize>)], sides: &[(Orient, Vec<usize>)], reach: f64) -> Vec<(Orient, Vec<usize>)> {
+    let ends = |l: usize| match before.sk.curves.get(l).map(|c| &c.kind) {
+        Some(CurveKind::Line { a, b }) => Some((*a, *b)),
+        _ => None,
+    };
+    // By the two ends of the line, in order: whether it is level.
+    let held: std::collections::BTreeMap<(usize, usize), bool> = sub
+        .iter()
+        .filter_map(|(b, _)| {
+            let Block::User(_, kind) = b else { return None };
+            let ((p, q), level) = match **kind {
+                ConstraintKind::Horizontal { l } => (ends(l)?, true),
+                ConstraintKind::Vertical { l } => (ends(l)?, false),
+                ConstraintKind::HorizontalPoints { p, q } => ((p, q), true),
+                ConstraintKind::VerticalPoints { p, q } => ((p, q), false),
+                _ => return None,
+            };
+            Some(((p.min(q), p.max(q)), level))
+        })
+        .collect();
+    if held.is_empty() {
+        return Vec::new();
+    }
+    let length = |s: &State, l: usize| {
+        let (a, b) = s.line(l);
+        a.dist(b)
+    };
+    let across = |(o, cs): &(Orient, Vec<usize>)| {
+        let Orient::OfLine(p, l, size) = *o else { return None };
+        let (a, b) = ends(l)?;
+        let level = *held.get(&(a.min(b), a.max(b)))?;
+        let short = length(before, l).min(length(now, l)) <= reach;
+        (!short).then_some((if level { Orient::SideY(a, p, size) } else { Orient::SideX(a, p, size) }, cs.clone()))
+    };
+    sides.iter().filter_map(across).collect()
 }
 
 /// The senses of the lines the driving constraints of `sub` hold parallel or square to each other
@@ -4504,6 +4943,10 @@ fn turn(before: &ArcSense, after: &ArcSense) -> Turn {
             Some((l, is != Some(was)))
         })
         .collect();
+    // With no line's sense to go by, nothing shows that the corner mirrored.
+    if lines.is_empty() {
+        return Turn::Kept;
+    }
     let (all, any) = (lines.iter().all(|(_, f)| *f), lines.iter().any(|(_, f)| *f));
     match (jump, any, all) {
         (false, false, _) if flip => Turn::Swap,
@@ -4690,7 +5133,7 @@ fn keep_symmetry_lengths(
     lay: &Layout,
     sub: &[(Block, Vec<usize>)],
     vars: &[usize],
-    x: &mut Vec<f64>,
+    x: &mut [f64],
     x0: &[f64],
     col: &[usize],
     edit: Option<&ValueEdit>,
@@ -4775,6 +5218,62 @@ fn keep_symmetry_lengths(
     (its, None)
 }
 
+/// The points that may slide along an infinite line moving nothing (#28843), each with its line:
+/// a defining point of an infinite line that is a variable, used by no other curve, and not
+/// carried with a group. Whether its slide really moves nothing is up to the rows that read it.
+fn slide_candidates(sk: &Sketch, lay: &Layout, left_out: &[bool]) -> Vec<(usize, usize)> {
+    // How many curves use each point, in one pass over the curves.
+    let mut uses = vec![0_usize; sk.points.len()];
+    for c in &sk.curves {
+        for p in c.kind.point_ids() {
+            if let Some(n) = uses.get_mut(p) {
+                *n = n.saturating_add(1);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for (l, curve) in sk.curves.iter().enumerate() {
+        let CurveKind::Line { a, b } = curve.kind else { continue };
+        if !curve.infinite || a == b {
+            continue;
+        }
+        for p in [a, b] {
+            let variable = lay.pvar.get(p).copied().flatten().is_some();
+            let carried = left_out.get(p).copied().unwrap_or(false);
+            if variable && !carried && uses.get(p).copied() == Some(1) {
+                out.push((p, l));
+            }
+        }
+    }
+    out
+}
+
+/// Whether sliding the points on the column pairs `points` together along the unit direction
+/// `d` moves none of the rows of `j` (to first order, as the rank analysis reads them, and to
+/// its pivot tolerance: the rows are central differences).
+fn slide_moves_no_row(j: &Mat, points: &[(usize, usize)], d: Vec2) -> bool {
+    (0..j.rows).all(|r| {
+        let (mut value, mut size) = (0.0_f64, 0.0_f64);
+        for &(cx, cy) in points {
+            let (x, y) = (j.get(r, cx), j.get(r, cy));
+            value += cad_geom::sketch::along(Vec2::new(x, y), d);
+            size += x.abs() + y.abs();
+        }
+        value.abs() <= 1e-7 * (1.0 + size)
+    })
+}
+
+/// Whether the rows behind `reduced` fix the functional `Σ coefficient · δ(column)`: it is zero
+/// on every null vector. With no columns (all pinned) it is fixed.
+fn functional_fixed(reduced: &Reduced, terms: &[(usize, f64)]) -> bool {
+    let cols: Vec<usize> = terms.iter().map(|(c, _)| *c).collect();
+    reduced.null_on(&cols).iter().all(|v| {
+        let value: f64 = v.iter().zip(terms).map(|(x, (_, k))| x * k).sum();
+        let size: f64 = v.iter().map(|x| x.abs()).sum();
+        value.abs() <= 1e-7 * (1.0 + size)
+    })
+}
+
 fn solve_inner(
     sk: &mut Sketch,
     hold: &Hold,
@@ -4794,6 +5293,7 @@ fn solve_inner(
         return SolveReport {
             status: SolveStatus::Failed,
             dof: 0,
+            sliding: 0,
             iterations: 0,
             max_residual: f64::MAX,
             failing: Vec::new(),
@@ -4807,6 +5307,8 @@ fn solve_inner(
             wires: None,
         };
     }
+    sk.prune_patterns();
+    sk.prune_groups();
     sk.prune_patterns();
     sk.prune_groups();
     sk.refresh_pattern_shapes();
@@ -4833,6 +5335,42 @@ fn solve_inner(
     // reads follow their group's axis: left out of the solve (and of the seed), placed after it.
     let (blocks, reads_constant) = build_blocks(sk, &lay, &on_curve);
     let (blocks, reads_constant, left_out) = carried::carry(sk, &lay, blocks, reads_constant);
+    // Infinite lines' points that may slide along them moving nothing (#28843). One no row reads
+    // slides freely; the others are decided with their component's rows below.
+    let candidates = if analysis == Analysis::StatusOnly { Vec::new() } else { slide_candidates(sk, &lay, &left_out.point_mask(sk.points.len())) };
+    let mut slides = vec![false; sk.points.len()];
+    let mut offset_fixed = vec![false; sk.points.len()];
+    // Per variable: some block reads it (in one pass over the blocks); the candidate whose point
+    // it is the first variable of, so each component finds its own among its variables; and
+    // whether it is a point's first variable.
+    let mut read_var = vec![false; if candidates.is_empty() { 0 } else { lay.n }];
+    let mut candidate_at: Vec<Option<(usize, usize)>> = vec![None; read_var.len()];
+    let mut point_start = vec![false; read_var.len()];
+    if !candidates.is_empty() {
+        for v in blocks.iter().flat_map(|(_, bv)| bv) {
+            if let Some(slot) = read_var.get_mut(*v) {
+                *slot = true;
+            }
+        }
+        for v in lay.pvar.iter().flatten() {
+            if let Some(slot) = point_start.get_mut(*v) {
+                *slot = true;
+            }
+        }
+    }
+    let is_read = |v: usize| read_var.get(v).copied().unwrap_or(false);
+    for &(p, l) in &candidates {
+        let Some(v) = lay.pvar.get(p).copied().flatten() else { continue };
+        if let Some(slot) = candidate_at.get_mut(v) {
+            *slot = Some((p, l));
+        }
+        if !is_read(v)
+            && !is_read(v + 1)
+            && let Some(slot) = slides.get_mut(p)
+        {
+            *slot = true;
+        }
+    }
     // Start from the constructed positions of the points the constraints pin down (see
     // `construct`); LM still verifies every constraint from there. A touching placement does
     // not pin a point down well and is left where it is (`Placement::anchors`). `unseeded`
@@ -4973,6 +5511,9 @@ fn solve_inner(
                     iterations += its;
                     residual = r;
                     solved = residual < ACCEPT;
+                    if solved && !rest.is_empty() {
+                        residual = residual.min(polish(sk, &lay, &rest_blocks, &rest, &mut x, &col, residual, budget));
+                    }
                     if !solved {
                         // The rest cannot be solved with the pinned values: the whole component is.
                         for (&v, s0) in vars.iter().zip(&start) {
@@ -5011,8 +5552,10 @@ fn solve_inner(
                 iterations += its;
                 residual = r;
             }
-            // Only success matters to a status-only solve (a drag's held one): not polished.
-            if residual < ACCEPT && !give_up && sub.iter().any(|(b, _)| matches!(b, Block::Carried(_))) {
+            // A status-only solve is polished too: it places the geometry as a full one (a drag
+            // keeps what it places). A pinned solve that succeeded was polished above, with its
+            // pins.
+            if residual < ACCEPT && !solved {
                 columns(&mut col, vars, vars);
                 residual = residual.min(polish(sk, &lay, &sub, vars, &mut x, &col, residual, budget));
             }
@@ -5195,15 +5738,22 @@ fn solve_inner(
         let rest = unpinned(vars, &pin_flags, pin.anchor());
         columns(&mut col, &rest, vars);
         let reading = blocks_reading(&sub, &rest);
-        let (_, j, _) = local_system(sk, &lay, &reading, &mut *pose, &col, rest.len());
+        let (r_rest, j, owner_rest) = local_system(sk, &lay, &reading, &mut *pose, &col, rest.len());
         let reduced = Reduced::of(&j, 1e-7);
         let (rest_det, rest_rank) = if j.rows > 0 { reduced.determined() } else { (vec![false; rest.len()], 0) };
         let near = Nearby { blocks: &reading, rest: &rest, col: &col };
-        let mut nearby = near.determined(sk, &lay, lifted.as_deref().unwrap_or(&x), &j, &rest_det, rest_rank, false);
+        let mut nearby = near.determined(sk, &lay, pose, &j, &rest_det, rest_rank, false);
+        let locks = if max_abs(&r) < ACCEPT && rest_rank < rest.len() && j.rows > rest_rank && vars.len() <= redundancy::MAX_REDUNDANCY_VARS {
+            Some(redundancy::second_order_locks(sk, &lay, &reading, &rest, &col, pose, &r_rest, &j, &owner_rest, &reduced, rest_rank))
+        } else {
+            None
+        };
+        let locked_rank = locks.as_ref().map_or(0, |l| l.locked_rank);
         let comp_rank = pin_flags.iter().filter(|p| **p).count() + rest_rank;
-        rank += comp_rank;
+        let effective_comp_rank = comp_rank + locked_rank;
+        rank += effective_comp_rank;
         // More rows than rank: some constraint may be implied by the others.
-        if analysis == Analysis::Full && r.len() > comp_rank && vars.len() <= redundancy::MAX_REDUNDANCY_VARS {
+        if analysis == Analysis::Full && r.len() > effective_comp_rank && vars.len() <= redundancy::MAX_REDUNDANCY_VARS {
             let (dependent, _) = redundancy::dependent_blocks(sk, &lay, &sub, vars, &mut x, lifted.as_deref_mut(), None);
             for ((b, _), d) in sub.iter().zip(dependent) {
                 if d && let Some(c) = redundancy::block_constraint(b).and_then(|ci| sk.constraints.get(ci))
@@ -5246,6 +5796,101 @@ fn solve_inner(
                 left_out.unsettle(&lay, &frames, &carried::Pose { sk, reduced: &n.reduced, x: &n.x }, &col, rest.len(), &mut det);
             }
         }
+        // This component's infinite-line points (#28843): one slides moving nothing when no row
+        // reads its slide, here and a short way off this pose (along every freedom, so a row that
+        // reads it only to second order is caught), and its line's offset there is fixed when
+        // every freedom, here and there, leaves it. A floating component has no columns for its
+        // anchor, whose slide is the translation along the line (no row reads that) less the
+        // other points' slides: it slides moving nothing when theirs together move no row. Its
+        // translation moves the line, so no offset of it is fixed.
+        let here: Vec<(usize, usize, usize)> = vars.iter().filter_map(|&v| candidate_at.get(v).copied().flatten().map(|(p, l)| (p, l, v))).collect();
+        if !here.is_empty() {
+            let floating = matches!(pin, Pin::Floating(_));
+            let base: &[f64] = lifted.as_deref().unwrap_or(&x);
+            let in_rest = |var: usize| col.get(var).copied().filter(|c| *c < rest.len());
+            // A pose a short way off this one, whether or not the rank analysis took one: a row
+            // that reads a slide only to second order holds it there.
+            let near_slide = if nearby.is_none() { near.determined(sk, &lay, base, &j, &rest_det, rest_rank, true) } else { None };
+            let near_pose = nearby.as_ref().or(near_slide.as_ref());
+            let near_rows = near_pose.map(|n| {
+                let mut y = n.x.clone();
+                let rows = local_system(sk, &lay, &reading, &mut y, &col, rest.len()).1;
+                (rows, n.x.clone())
+            });
+            let mut poses: Vec<(&Mat, &[f64])> = vec![(&j, base)];
+            if let Some((rows, at)) = &near_rows {
+                poses.push((rows, at.as_slice()));
+            }
+            // The point's slide, and the line's direction at each pose. A slide some row reads is
+            // only judged with a pose a short way off to hold it to second order; without one
+            // (a component too large to step, say) it stays a freedom.
+            // The residuals here, for a read slide's step below.
+            let scale = vars.iter().filter_map(|v| base.get(*v)).fold(0.0_f64, |m, x| m.max(x.abs()));
+            let mut at_base = base.to_vec();
+            let here_residuals = system(sk, &lay, &reading, &mut at_base, false).0;
+            let slides_at = |moved: &[usize], l: usize| {
+                let cols: Vec<(usize, usize)> = moved.iter().filter_map(|&w| in_rest(w).zip(in_rest(w + 1))).collect();
+                if cols.len() != moved.len() {
+                    return false;
+                }
+                let read = cols.iter().any(|&(cx, cy)| (0..j.rows).any(|r| j.get(r, cx) != 0.0 || j.get(r, cy) != 0.0));
+                if read && near_rows.is_none() {
+                    return false;
+                }
+                let first_order = poses.iter().all(|(m, at)| {
+                    let (a, b) = State { sk, lay: &lay, x: at }.line(l);
+                    cad_geom::sketch::line_direction(a, b).is_some_and(|d| slide_moves_no_row(m, &cols, d))
+                });
+                // A row may read the slide at second order so weakly that the pose a short way
+                // off barely sees it (a distance to a point far off, square across the line). The
+                // points slid a real step along the line, half the gap between its own points,
+                // leave every row's residual where it was only when no row reads the slide.
+                first_order
+                    && (!read || {
+                        let (a, b) = State { sk, lay: &lay, x: base }.line(l);
+                        let mut y = base.to_vec();
+                        let slid = moved.iter().all(|&w| {
+                            let p = Vec2::new(base.get(w).copied().unwrap_or(f64::NAN), base.get(w + 1).copied().unwrap_or(f64::NAN));
+                            let Some(to) = cad_geom::sketch::slid_along(a, b, p) else { return false };
+                            for (k, value) in [(w, to.x), (w + 1, to.y)] {
+                                match y.get_mut(k) {
+                                    Some(slot) => *slot = value,
+                                    None => return false,
+                                }
+                            }
+                            true
+                        });
+                        slid && {
+                            let there = system(sk, &lay, &reading, &mut y, false).0;
+                            there.len() == here_residuals.len()
+                                && there.iter().zip(&here_residuals).all(|(r1, r0)| (r1 - r0).abs() <= 1e-9 * (1.0 + scale))
+                        }
+                    })
+            };
+            for &(p, l, v) in &here {
+                let slide = if pin.anchor() == Some(v) {
+                    // The other points of the component, each slid along the line.
+                    let others: Vec<usize> = vars.iter().copied().filter(|w| *w != v && point_start.get(*w).copied().unwrap_or(false)).collect();
+                    let points = vars.iter().filter(|w| lay.is_point(**w)).count();
+                    (others.len() + 1) * 2 == points && slides_at(&others, l)
+                } else {
+                    slides_at(&[v], l)
+                };
+                if let Some(slot) = slides.get_mut(p) {
+                    *slot = slide;
+                }
+                if !floating {
+                    let (a, b) = State { sk, lay: &lay, x: base }.line(l);
+                    let Some(d) = cad_geom::sketch::line_direction(a, b) else { continue };
+                    let terms: Vec<(usize, f64)> =
+                        [(in_rest(v), -d.y), (in_rest(v + 1), d.x)].into_iter().filter_map(|(c, k)| c.map(|c| (c, k))).collect();
+                    let fixed = functional_fixed(&reduced, &terms) && near_pose.is_none_or(|n| functional_fixed(&n.reduced, &terms));
+                    if let Some(slot) = offset_fixed.get_mut(p) {
+                        *slot = fixed;
+                    }
+                }
+            }
+        }
         #[cfg(test)]
         {
             columns(&mut col, vars, vars);
@@ -5257,6 +5902,21 @@ fn solve_inner(
         for (v, near) in rest.iter().zip(nearby.iter().flat_map(|n| &n.determined)) {
             if !near && let Some(slot) = det.get_mut(*v) {
                 *slot = false;
+            }
+        }
+        // Upgrade variables locked at second order (never overwriting variables `Nearby` un-determined).
+        if let Some(locks) = locks.as_ref().filter(|l| l.locked_rank > 0) {
+            let moves = matches!(pin, Pin::Floating(_));
+            for (c, &v) in rest.iter().enumerate() {
+                let near_ok = nearby.as_ref().is_none_or(|n| n.determined.get(c).copied().unwrap_or(true));
+                if !rest_det.get(c).copied().unwrap_or(false)
+                    && near_ok
+                    && !(moves && lay.is_point(v))
+                    && locks.remaining_null.iter().all(|nv| nv.get(c).copied().unwrap_or(0.0).abs() <= 1e-7)
+                    && let Some(slot) = det.get_mut(v)
+                {
+                    *slot = true;
+                }
             }
         }
     }
@@ -5322,7 +5982,7 @@ fn solve_inner(
     } else {
         None
     };
-    let status = if max_residual < ACCEPT { SolveStatus::Solved } else { SolveStatus::Failed };
+    let mut status = if max_residual < ACCEPT { SolveStatus::Solved } else { SolveStatus::Failed };
     if status == SolveStatus::Failed {
         for id in named {
             if !failing.contains(&id) {
@@ -5335,24 +5995,29 @@ fn solve_inner(
             failing.push(id.clone());
         }
     }
-    let use_x = if status == SolveStatus::Solved { &x } else { &x0 };
-    // Write back.
-    for (i, p) in sk.points.iter_mut().enumerate() {
-        if let Some(v) = lay.pvar.get(i).copied().flatten() {
-            p.pos = Vec2::new(use_x.get(v).copied().unwrap_or(p.pos.x), use_x.get(v + 1).copied().unwrap_or(p.pos.y));
+    let write_back = |sk: &mut Sketch, vals: &[f64]| {
+        for (i, p) in sk.points.iter_mut().enumerate() {
+            if let Some(v) = lay.pvar.get(i).copied().flatten() {
+                p.pos = Vec2::new(vals.get(v).copied().unwrap_or(p.pos.x), vals.get(v + 1).copied().unwrap_or(p.pos.y));
+            }
         }
-    }
-    for (i, c) in sk.curves.iter_mut().enumerate() {
-        if let (CurveKind::Circle { r, .. } | CurveKind::Ellipse { r, .. }, Some(v)) = (&mut c.kind, lay.rvar.get(i).copied().flatten()) {
-            *r = use_x.get(v).copied().unwrap_or(*r).abs().max(1e-9);
+        for (i, c) in sk.curves.iter_mut().enumerate() {
+            if let (CurveKind::Circle { r, .. } | CurveKind::Ellipse { r, .. }, Some(v)) = (&mut c.kind, lay.rvar.get(i).copied().flatten()) {
+                *r = vals.get(v).copied().unwrap_or(*r).abs().max(1e-9);
+            }
         }
-    }
+    };
+    write_back(sk, if status == SolveStatus::Solved { &x } else { &x0 });
     if status == SolveStatus::Solved
         && let Some(positions) = periodic_positions
     {
         for (point, position) in sk.points.iter_mut().zip(positions) {
             point.pos = position;
         }
+    }
+    if status == SolveStatus::Solved && !sk.sync_group_sources() {
+        status = SolveStatus::Failed;
+        write_back(sk, &x0);
     }
     if status == SolveStatus::Failed {
         for (ci, a_before, b_before, reversed) in orientation_before.into_iter().rev() {
@@ -5371,17 +6036,32 @@ fn solve_inner(
         None => true,
     };
     refresh_driven_dimensions(sk);
+    // An infinite line is determined when, at each of its points, the point is or its line's
+    // offset there is (#28843): where a point sliding moving nothing sits is no freedom.
+    let line_point_det = |p: usize| pdet(p) || (slides.get(p).copied().unwrap_or(false) && offset_fixed.get(p).copied().unwrap_or(false));
     let (dof, point_determined, curve_determined) = match analysis {
         Analysis::Full | Analysis::Freedom => (
             lay.n.saturating_sub(rank),
             (0..sk.points.len()).map(pdet).collect(),
-            sk.curves.iter().enumerate().map(|(i, c)| c.kind.point_ids().into_iter().all(pdet) && vdet(lay.rvar.get(i).copied().flatten())).collect(),
+            sk.curves
+                .iter()
+                .enumerate()
+                .map(|(i, c)| {
+                    let infinite_line = c.infinite && matches!(c.kind, CurveKind::Line { .. });
+                    let point = |p: usize| if infinite_line { line_point_det(p) } else { pdet(p) };
+                    c.kind.point_ids().into_iter().all(point) && vdet(lay.rvar.get(i).copied().flatten())
+                })
+                .collect(),
         ),
         Analysis::StatusOnly => (0, Vec::new(), Vec::new()),
     };
+    // Only a solved pose's rows hold the slides still (an angle, for one, does so at its value).
+    let slid = slides.iter().filter(|s| **s).count();
+    let sliding = if status == SolveStatus::Solved { slid.min(dof) } else { 0 };
     SolveReport {
         status,
         dof,
+        sliding,
         iterations,
         max_residual: if max_residual.is_finite() { max_residual } else { f64::MAX },
         failing,
@@ -5498,6 +6178,7 @@ mod continuation_unit_tests {
 #[cfg(test)]
 mod typed_dimension_tests {
     use super::*;
+    use cad_geom::det::DetMath;
 
     #[test]
     fn failed_signed_sweep_restores_arc_orientation_and_coordinates() {
@@ -5552,7 +6233,7 @@ mod typed_dimension_tests {
             sk.add_constraint(ConstraintKind::Midpoint { p, l: arc }, None).unwrap();
             let rep = solve(&mut sk);
             assert!(rep.ok(), "{rep:?}");
-            let want = Vec2::new(r * middle_angle.to_radians().cos(), r * middle_angle.to_radians().sin());
+            let want = Vec2::new(r * middle_angle.to_radians().det_cos(), r * middle_angle.to_radians().det_sin());
             assert!(sk.points[p].pos.dist(want) < 1e-6, "{:?} should be {want:?}", sk.points[p].pos);
             assert!(rep.point_determined[p], "{rep:?}");
             assert_eq!(rep.dof, 0, "{rep:?}");
@@ -5578,7 +6259,7 @@ mod typed_dimension_tests {
             sweep += std::f64::consts::TAU;
         }
         let half = (start - centre).angle() + sweep / 2.0;
-        let want = centre + Vec2::new(20.0 * half.cos(), 20.0 * half.sin());
+        let want = centre + Vec2::new(20.0 * half.det_cos(), 20.0 * half.det_sin());
         assert!(sk.points[p].pos.dist(want) < 1e-5, "{:?} should be {want:?}", sk.points[p].pos);
     }
 
@@ -5650,6 +6331,7 @@ mod typed_dimension_tests {
 #[cfg(test)]
 mod touch_gap_tests {
     use super::touch_gap;
+    use cad_geom::det::DetMath;
 
     /// #11535: an open curve that touches the other at its end (the gap y = 9t^2 - 8t^3 starts at
     /// zero with zero slope, and has its interior maximum 1.63 further on) has residual zero.
@@ -5662,7 +6344,7 @@ mod touch_gap_tests {
     /// A crossing's zero, with a bigger extremum beside it, is not a touch.
     #[test]
     fn a_crossing_is_not_a_touch() {
-        let gaps: Vec<f64> = (0..=100).map(|i| (f64::from(i) / 100.0 - 0.5) * 4.0 + 0.2 * (f64::from(i) / 8.0).sin()).collect();
+        let gaps: Vec<f64> = (0..=100).map(|i| (f64::from(i) / 100.0 - 0.5) * 4.0 + 0.2 * (f64::from(i) / 8.0).det_sin()).collect();
         assert!(touch_gap(&gaps, false).abs() > 0.5);
     }
 }
@@ -5743,6 +6425,16 @@ mod lift_unit_tests {
 #[cfg(test)]
 mod touch_index_tests {
     use super::*;
+
+    /// An arc whose touch point ends no line has no sense to lose: a sweep that jumps by more
+    /// than half a turn (or by exactly half) is no mirrored corner.
+    #[test]
+    fn an_arc_with_no_line_sense_is_not_swapped() {
+        let arc = |sweep: f64| ArcSense { arc: 0, sweep, lines: vec![(1, 2, 0, None)] };
+        for (before, after) in [(5.8, 1.6), (4.0, 4.0 - std::f64::consts::PI)] {
+            assert!(matches!(turn(&arc(before), &arc(after)), Turn::Kept), "{before} -> {after}");
+        }
+    }
 
     /// Exact pre-optimization `touch_point` + `contact_through_coincident` reference logic.
     fn touch_point_reference(sk: &Sketch, k: &ConstraintKind, on_curve: &[(usize, usize)]) -> Option<usize> {
@@ -6186,7 +6878,8 @@ mod spline_memo_tests {
             ((state >> 11) as f64 / (1u64 << 53) as f64 - 0.5) * 0.02
         };
         let mut sk = Sketch::new();
-        let fit = (0..8).map(|i| sk.add_point(Vec2::new(10.0 * f64::from(i), 6.0 * (0.6 * f64::from(i)).sin() + jitter()), None).unwrap()).collect();
+        let fit =
+            (0..8).map(|i| sk.add_point(Vec2::new(10.0 * f64::from(i), 6.0 * (0.6 * f64::from(i)).det_sin() + jitter()), None).unwrap()).collect();
         let s =
             sk.add_curve(CurveKind::Spline { pts: fit, control: false, degree: 3, periodic: false, nurbs: None, handles: Vec::new() }, None).unwrap();
         for k in 0..12 {
@@ -6320,7 +7013,7 @@ mod spline_memo_tests {
     #[test]
     fn rational_records_count_their_payload_against_the_room() {
         let n = 100;
-        let ctrl: Vec<Vec2> = (0..n).map(|i| Vec2::new(f64::from(i), 3.0 * (0.3 * f64::from(i)).sin())).collect();
+        let ctrl: Vec<Vec2> = (0..n).map(|i| Vec2::new(f64::from(i), 3.0 * (0.3 * f64::from(i)).det_sin())).collect();
         let knots = (0..n + 4).map(|i| f64::from(i.clamp(3, n) - 3)).collect();
         let weights = (0..n).map(|i| if i % 2 == 0 { 1.0 } else { 1.5 }).collect();
         let nurbs = crate::Nurbs { knots, weights };
@@ -6350,5 +7043,134 @@ mod spline_memo_tests {
         // One record at the pose and two per control coordinate; the memo keeps only some.
         let records = 1 + 4 * 100;
         assert!(records < built_after && built_after < built_before, "{built_after} records built, {built_before} before, {records} distinct");
+    }
+}
+
+/// #28656: LM tries each step in place on the component's own values, not on a copy of the
+/// whole sketch's, and reuses its scratch from one attempt and one row to the next.
+#[cfg(test)]
+mod lm_buffer_tests {
+    use super::*;
+
+    /// A fixed-seed generator (xorshift64*).
+    struct Rng(u64);
+
+    impl Rng {
+        fn next_u64(&mut self) -> u64 {
+            self.0 ^= self.0 >> 12;
+            self.0 ^= self.0 << 25;
+            self.0 ^= self.0 >> 27;
+            self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        }
+
+        fn below(&mut self, n: usize) -> usize {
+            (self.next_u64() % n as u64) as usize
+        }
+
+        /// A value in [-10, 10), now and then zero, non-finite or huge.
+        fn value(&mut self) -> f64 {
+            match self.below(12) {
+                0..=2 => 0.0,
+                3 => f64::NAN,
+                4 => f64::INFINITY,
+                5 => -1e300,
+                _ => (self.next_u64() >> 11) as f64 / (1u64 << 53) as f64 * 20.0 - 10.0,
+            }
+        }
+    }
+
+    fn bits(v: &[f64]) -> Vec<u64> {
+        v.iter().map(|x| x.to_bits()).collect()
+    }
+
+    /// The old normal equations, which made a vector of each row's entries.
+    fn normal_equations_before(j: &Mat, r: &[f64], n: usize, g: &mut [f64]) -> Mat {
+        let mut a = Mat::zeros(n, n);
+        for row in 0..j.rows {
+            let ri = r.get(row).copied().unwrap_or(0.0);
+            let nz: Vec<(usize, f64)> = (0..n).map(|li| (li, j.get(row, li))).filter(|(_, d)| *d != 0.0).collect();
+            for &(li, di) in &nz {
+                if let Some(gi) = g.get_mut(li) {
+                    *gi += di * ri;
+                }
+                for &(lk, dk) in &nz {
+                    a.add(li, lk, di * dk);
+                }
+            }
+        }
+        a
+    }
+
+    /// The old trial: a copy of every value, moved at the component's variables.
+    fn trial_before(x: &[f64], vars: &[usize], step: &[f64]) -> Vec<f64> {
+        let mut trial = x.to_vec();
+        for (li, &v) in vars.iter().enumerate() {
+            if let (Some(t), Some(s)) = (trial.get_mut(v), step.get(li)) {
+                *t += s;
+            }
+        }
+        trial
+    }
+
+    /// Zeros, NaN, infinities and a residual vector shorter than the rows: the same matrix and
+    /// gradient bit for bit.
+    #[test]
+    fn normal_equations_match_the_old_ones_bit_for_bit() {
+        let mut rng = Rng(0x2865_6001);
+        for _ in 0..300 {
+            let (rows, n) = (rng.below(9), 1 + rng.below(8));
+            let mut j = Mat::zeros(rows, n);
+            for d in &mut j.data {
+                *d = rng.value();
+            }
+            let r: Vec<f64> = (0..rows.saturating_sub(rng.below(2))).map(|_| rng.value()).collect();
+            let (mut g, mut g_before) = (vec![0.0; n], vec![0.0; n]);
+            let a = normal_equations(&j, &r, n, &mut g);
+            let before = normal_equations_before(&j, &r, n, &mut g_before);
+            assert_eq!(bits(&a.data), bits(&before.data));
+            assert_eq!(bits(&g), bits(&g_before));
+        }
+    }
+
+    /// A step taken in place gives the old trial's values bit for bit and [`put_back`] the values
+    /// before it: variables listed twice or past the end, steps shorter than the variables,
+    /// non-finite values.
+    #[test]
+    fn a_step_in_place_is_the_old_trial_and_is_put_back_exactly() {
+        let mut rng = Rng(0x2865_6002);
+        let mut saved = Vec::new();
+        for _ in 0..500 {
+            let len = 1 + rng.below(40);
+            let start: Vec<f64> = (0..len).map(|_| rng.value()).collect();
+            let vars: Vec<usize> = (0..rng.below(12)).map(|_| rng.below(len + 3)).collect();
+            let step: Vec<f64> = (0..vars.len().saturating_sub(rng.below(3))).map(|_| rng.value()).collect();
+            let mut x = start.clone();
+            take_step(&mut x, &vars, &step, &mut saved);
+            assert_eq!(bits(&x), bits(&trial_before(&start, &vars, &step)));
+            put_back(&mut x, &vars, &saved);
+            assert_eq!(bits(&x), bits(&start));
+        }
+    }
+
+    /// 300 separate corners of two lines, each held at 75° where it was drawn at 60°: LM solves
+    /// each corner and its trials save the corner's 6 values, where a copy of the sketch's 1800
+    /// values was made before.
+    #[test]
+    fn a_small_component_saves_its_own_values_not_the_sketch() {
+        let mut sk = Sketch::new();
+        for k in 0..300 {
+            let (ox, oy) = (f64::from(k % 20) * 30.0, f64::from(k / 20) * 30.0);
+            let a = sk.add_point(Vec2::new(ox, oy), None).unwrap();
+            let b = sk.add_point(Vec2::new(ox + 10.0, oy), None).unwrap();
+            let c = sk.add_point(Vec2::new(ox + 15.0, oy + 8.66), None).unwrap();
+            let (l1, l2) = (sk.add_line_pts(a, b, None).unwrap(), sk.add_line_pts(b, c, None).unwrap());
+            sk.add_constraint(ConstraintKind::Angle { a: l1, b: l2, value: 75f64.to_radians(), flip: false }, None).unwrap();
+        }
+        lm_trial_copies::take();
+        let rep = solve(&mut sk);
+        assert!(rep.ok(), "{rep:?}");
+        let (saved, whole) = lm_trial_copies::take();
+        assert!(saved >= 300 * 6, "every corner went to LM: saved {saved}");
+        assert!(saved * 100 <= whole, "saved {saved}, whole sketch {whole}");
     }
 }

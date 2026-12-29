@@ -39,7 +39,7 @@ fn rect(place: &SheetImage) -> Aabb2 {
 /// picture, whose pixels a [`Provider`] has under the placement's id.
 pub fn groups(d: &Drawing, sheet: u64) -> Vec<Group> {
     let group = |place: &SheetImage| {
-        let picture = Picture { source: place.id, rect: rect(place), opacity: 1.0 };
+        let picture = Picture { source: place.id, rect: rect(place), opacity: 1.0, clip: None };
         Group { object: place.id, kind: ObjectKind::SheetImage, items: vec![Item::Picture(picture)] }
     };
     on_sheet(d, sheet).map(group).collect()
@@ -67,8 +67,7 @@ fn fitted(room: Aabb2, pixels: [u32; 2]) -> Aabb2 {
 /// none: the scene refuses it.
 fn logos(d: &Drawing, sheet: u64) -> Vec<Logo<'_>> {
     let Some(record) = d.sheets.iter().find(|record| record.id == sheet) else { return Vec::new() };
-    let (Some(block), Some(border)) = (&record.title_block, &record.border) else { return Vec::new() };
-    let Some(layout) = border.layout(&record.sheet).ok().and_then(|on_sheet| block.layout(&on_sheet).ok()) else { return Vec::new() };
+    let (Some(block), Ok(Some(layout))) = (&record.title_block, d.sheet_title_block_layout(record)) else { return Vec::new() };
     let mut taken: BTreeSet<u64> = on_sheet(d, sheet).map(|place| place.id).collect();
     taken.extend(crate::drawing_picture::sources_on(d, sheet));
     let mut sources = (1u64..).filter(|source| !taken.contains(source));
@@ -83,7 +82,7 @@ fn logos(d: &Drawing, sheet: u64) -> Vec<Logo<'_>> {
 /// Each logo on sheet `sheet` of `d` as a picture, for its block's group, whose pixels a [`Provider`]
 /// has under the same source.
 pub fn logo_items(d: &Drawing, sheet: u64) -> Vec<Item> {
-    logos(d, sheet).iter().map(|logo| Item::Picture(Picture { source: logo.source, rect: logo.rect, opacity: 1.0 })).collect()
+    logos(d, sheet).iter().map(|logo| Item::Picture(Picture { source: logo.source, rect: logo.rect, opacity: 1.0, clip: None })).collect()
 }
 
 /// One image on a sheet, placed or a logo.

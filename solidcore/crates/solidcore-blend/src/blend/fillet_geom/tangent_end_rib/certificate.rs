@@ -53,8 +53,8 @@ use crate::math::det;
 use core::cell::RefCell;
 
 use crate::blend::fillet_section::certificate::{
-    curve_derivs_over, knot_cuts, nurbs_partials_over_piece, nurbs_partials_over_piece_about,
-    partials_hull, NurbsCurve,
+    curve_derivs_over, knot_cuts, nurbs_partials_over_piece, partials_hull, partials_over_piece,
+    NurbsCurve, Shift,
 };
 use crate::blend::fillet_section::definition_box::{
     definition_enclosable, definition_partials_over_box, gn_def_face_of, GnDefFace,
@@ -293,10 +293,16 @@ fn cells(n: &Nurbs, u: Ivl, v: Ivl, continuity: usize, past_knots: bool) -> Opti
 type CellCuts = (Vec<(f64, f64, usize)>, Vec<(f64, f64, usize)>);
 
 /// The partials `P[a][b]`, `a + b <= lk`, of `S − o` over `u x v`, enclosed: for NURBS data
-/// the hull over the pieces the box covers ([`nurbs_partials_over_piece_about`]: a rational
-/// face's quotient then scales with the size of `S − o`, not with its distance from the
-/// origin); for a definition its enclosure ([`definition_partials`]) less `o`, which is
-/// not taken about `o`. `None` where a part is not enclosed.
+/// the hull over the pieces the box covers, each taken about `o` ([`partials_over_piece`]
+/// with [`Shift::ControlAbout`]): every control point is taken less `o` before the basis
+/// products are summed, so the sum's terms are of the size of the net's distances from
+/// `o`, not from the origin, and its rounding with them (a sum's rounding grows with the
+/// size of its terms; a control point of a weight `w` other than 1 is taken less `o w`,
+/// which is rounded once at the size of `o w`). A rational face's quotient scales with the
+/// size of `S − o`. Near a tangent end the faces stand apart by less than the rounding of
+/// a sum taken as the net lies ([`Rib::separation_over`]). For a definition its enclosure
+/// ([`definition_partials`]) less `o`, which is not taken about `o`. `None` where a part
+/// is not enclosed.
 fn partials_about(f: &Face<'_>, u: Ivl, v: Ivl, lk: usize, o: [f64; 3]) -> Option<Partials<Ivl>> {
     let (n, past_knots) = match f {
         Face::Nurbs { net, past_knots } => (net, *past_knots),
@@ -312,7 +318,8 @@ fn partials_about(f: &Face<'_>, u: Ivl, v: Ivl, lk: usize, o: [f64; 3]) -> Optio
     let mut out: Option<Partials<Ivl>> = None;
     for &(a0, a1, ku) in &us {
         for &(b0, b1, kv) in &vs {
-            let p = nurbs_partials_over_piece_about(n, ku, kv, a0, a1, b0, b1, lk, o).ok()?;
+            let shift = Shift::ControlAbout(o);
+            let p = partials_over_piece(n, ku, kv, a0, a1, b0, b1, lk, None, shift).ok()?;
             out = Some(match out {
                 None => p,
                 Some(h) => partials_hull(h, &p, lk),
@@ -676,6 +683,15 @@ impl Rib<'_, '_> {
     /// Krawczyk's test runs on `z = y − c(t)`, `c` the quadratic through the three Newton
     /// roots: `F(t, c(t))` is enclosed by its mean-value form about the middle, which
     /// shrinks with the piece's width squared where a fixed centre's shrinks with it once.
+    /// Its slope is `S_sigma sigma′ + F_y c′` (with a standoff, plus `lambda′ n`),
+    /// `c′ = beta + 2 (t − t_m) gamma`, taken as `F_y beta + 2 (t − t_m) (F_y gamma)`: each
+    /// product is summed over the Jacobian's columns before the piece's `t − t_m` scales it.
+    /// Near a tangent end the roots are ill conditioned along the Jacobian's least singular
+    /// direction, and `gamma`, their second difference over `h²`, carries their rounding
+    /// magnified by `1 / h²`. Where that rounding lies along the direction the columns
+    /// cancel in, `F_y gamma` stays small, while columns scaled each by its own
+    /// `beta_i + 2 (t − t_m) gamma_i` are as wide as `gamma_i` is large, and their widths
+    /// add: `F(t, c(t))` then keeps a width that no halving shrinks (#28037).
     /// `None` also where an end's box ([`End::root`]) is not inside the path there: its
     /// errors are then not proved to be the path's.
     fn path_over(&self, a: &End, b: &End, mid: [f64; 3]) -> Result<Option<Path>> {
@@ -701,7 +717,10 @@ impl Rib<'_, '_> {
         let d = t - Ivl::from(tm);
         let two = Ivl::from(2.0);
         let c = coef.map(|(m, be, ga)| Ivl::from(m) + Ivl::from(be) * d + Ivl::from(ga) * (d * d));
-        let [dc0, dc1, dc2] = coef.map(|(_, be, ga)| Ivl::from(be) + two * Ivl::from(ga) * d);
+        let [be, ga] = [
+            coef.map(|(_, be, _)| Ivl::from(be)),
+            coef.map(|(_, _, ga)| Ivl::from(ga)),
+        ];
         let shift = |[z0, z1, z2]: [Ivl; 3]| {
             let [c0, c1, c2] = c;
             [c0 + z0, c1 + z1, c2 + z2]
@@ -719,9 +738,17 @@ impl Rib<'_, '_> {
             let Some(e) = partials_over(self.end, cu, cv, 1) else {
                 return Ok(None);
             };
+            // F_y c′ = F_y beta + 2 (t − t_m) (F_y gamma): each product summed over the
+            // Jacobian's columns before t − t_m scales it
+            let jac = |[c0, c1, c2]: [Ivl; 3]| {
+                v_add(
+                    v_scale(s(0, 1), c0),
+                    neg(v_add(v_scale(e.at(1, 0), c1), v_scale(e.at(0, 1), c2))),
+                )
+            };
             let slope = v_add(
-                v_add(v_scale(s(1, 0), ds), v_scale(s(0, 1), dc0)),
-                neg(v_add(v_scale(e.at(1, 0), dc1), v_scale(e.at(0, 1), dc2))),
+                v_add(v_scale(s(1, 0), ds), jac(be)),
+                v_scale(jac(ga), two * d),
             );
             // (with a standoff F's derivative in t gains lambda' n)
             let slope = match self.shift(t) {

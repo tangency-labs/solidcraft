@@ -1,0 +1,66 @@
+{
+  "en": {
+    "ui.contact_unchecked_mesh": "Not checked: {body} in {occurrence} is a mesh body, which Check Contact does not check.",
+    "ui.contact_unchecked_not_in_component": "Not checked: {body} is in no component. Enable All Contact checks the bodies of components.",
+    "ui.contact_unchecked_other": "Not checked: {body} in {occurrence}.",
+    "ui.contact_unchecked_partly": "Partly checked: {body} in {occurrence} has more points than Check Contact tests against another body, and none of those tested collides.",
+    "ui.contact_unchecked_placement": "Not checked: the placement of {body} in {occurrence} could not be applied.",
+    "ui.contact_unchecked_tessellation": "Not checked: {body} in {occurrence} could not be tessellated."
+  },
+  "de": {
+    "ui.contact_unchecked_mesh": "Nicht geprüft: {body} in {occurrence} ist ein Netzkörper, den „Kontakt prüfen“ nicht prüft.",
+    "ui.contact_unchecked_not_in_component": "Nicht geprüft: {body} liegt in keiner Komponente. „Alle Kontakte aktivieren“ prüft die Körper von Komponenten.",
+    "ui.contact_unchecked_other": "Nicht geprüft: {body} in {occurrence}.",
+    "ui.contact_unchecked_partly": "Teilweise geprüft: {body} in {occurrence} hat mehr Punkte, als „Kontakt prüfen“ gegen einen anderen Körper testet, und keiner der getesteten kollidiert.",
+    "ui.contact_unchecked_placement": "Nicht geprüft: Die Platzierung von {body} in {occurrence} konnte nicht angewendet werden.",
+    "ui.contact_unchecked_tessellation": "Nicht geprüft: {body} in {occurrence} konnte nicht tesselliert werden."
+  },
+  "ar": {
+    "ui.contact_unchecked_mesh": "لم يُفحص: {body} في {occurrence} جسم شبكي، و«فحص التلامس» لا يفحص الأجسام الشبكية.",
+    "ui.contact_unchecked_not_in_component": "لم يُفحص: {body} ليس في أي مكوّن. «تفعيل كل التلامس» يفحص أجسام المكوّنات.",
+    "ui.contact_unchecked_other": "لم يُفحص: {body} في {occurrence}.",
+    "ui.contact_unchecked_partly": "فُحص جزئيًا: لدى {body} في {occurrence} نقاط أكثر مما يختبره «فحص التلامس» مقابل جسم آخر، ولا يتصادم أيٌّ من النقاط المختبرة.",
+    "ui.contact_unchecked_placement": "لم يُفحص: تعذّر تطبيق موضع {body} في {occurrence}.",
+    "ui.contact_unchecked_tessellation": "لم يُفحص: تعذّر تقسيم {body} في {occurrence} إلى مثلثات."
+  },
+  "he": {
+    "ui.contact_unchecked_mesh": "לא נבדק: {body} ב-{occurrence} הוא גוף רשת, ו\"בדיקת מגע\" אינה בודקת גופי רשת.",
+    "ui.contact_unchecked_not_in_component": "לא נבדק: {body} אינו נמצא באף רכיב. \"הפעלת כל המגעים\" בודקת את הגופים של רכיבים.",
+    "ui.contact_unchecked_other": "לא נבדק: {body} ב-{occurrence}.",
+    "ui.contact_unchecked_partly": "נבדק חלקית: ל-{body} ב-{occurrence} יש יותר נקודות ממה ש\"בדיקת מגע\" בודקת מול גוף אחר, ואף אחת מהנקודות שנבדקו אינה מתנגשת.",
+    "ui.contact_unchecked_placement": "לא נבדק: לא ניתן היה להחיל את המיקום של {body} ב-{occurrence}.",
+    "ui.contact_unchecked_tessellation": "לא נבדק: לא ניתן היה לחלק את {body} ב-{occurrence} למשולשים."
+  },
+  "ja": {
+    "ui.contact_unchecked_mesh": "未チェック: {occurrence} の {body} はメッシュボディのため、「接触を確認」の対象外です。",
+    "ui.contact_unchecked_not_in_component": "未チェック: {body} はどのコンポーネントにも属していません。「すべての接触を有効化」はコンポーネントのボディをチェックします。",
+    "ui.contact_unchecked_other": "未チェック: {occurrence} の {body}。",
+    "ui.contact_unchecked_partly": "一部のみチェック: {occurrence} の {body} は、「接触を確認」が別のボディに対して調べる数より多くの点を持ち、調べた点に衝突はありません。",
+    "ui.contact_unchecked_placement": "未チェック: {occurrence} の {body} の配置を適用できませんでした。",
+    "ui.contact_unchecked_tessellation": "未チェック: {occurrence} の {body} をテッセレーションできませんでした。"
+  },
+  "ko": {
+    "ui.contact_unchecked_mesh": "검사 안 함: {occurrence}의 {body}은(는) 메시 바디이므로 '접촉 확인' 대상이 아닙니다.",
+    "ui.contact_unchecked_not_in_component": "검사 안 함: {body}은(는) 어떤 컴포넌트에도 속하지 않습니다. '모든 접촉 활성화'는 컴포넌트의 바디를 검사합니다.",
+    "ui.contact_unchecked_other": "검사 안 함: {occurrence}의 {body}.",
+    "ui.contact_unchecked_partly": "일부만 검사함: {occurrence}의 {body}은(는) '접촉 확인'이 다른 바디와 비교하는 수보다 점이 많으며, 검사한 점 중 충돌하는 것은 없습니다.",
+    "ui.contact_unchecked_placement": "검사 안 함: {occurrence}의 {body} 배치를 적용할 수 없습니다.",
+    "ui.contact_unchecked_tessellation": "검사 안 함: {occurrence}의 {body}을(를) 테셀레이션할 수 없습니다."
+  },
+  "vi": {
+    "ui.contact_unchecked_mesh": "Chưa kiểm tra: {body} trong {occurrence} là thân lưới, Kiểm tra tiếp xúc không kiểm tra loại này.",
+    "ui.contact_unchecked_not_in_component": "Chưa kiểm tra: {body} không thuộc thành phần nào. Bật tất cả tiếp xúc kiểm tra các thân của thành phần.",
+    "ui.contact_unchecked_other": "Chưa kiểm tra: {body} trong {occurrence}.",
+    "ui.contact_unchecked_partly": "Kiểm tra một phần: {body} trong {occurrence} có nhiều điểm hơn số Kiểm tra tiếp xúc thử với một thân khác, và không điểm nào đã thử bị va chạm.",
+    "ui.contact_unchecked_placement": "Chưa kiểm tra: không áp dụng được vị trí của {body} trong {occurrence}.",
+    "ui.contact_unchecked_tessellation": "Chưa kiểm tra: không thể tạo lưới tam giác cho {body} trong {occurrence}."
+  },
+  "zh": {
+    "ui.contact_unchecked_mesh": "未检查：{occurrence} 中的 {body} 是网格实体，“检查接触”不检查网格实体。",
+    "ui.contact_unchecked_not_in_component": "未检查：{body} 不属于任何组件。“启用全部接触”检查组件中的实体。",
+    "ui.contact_unchecked_other": "未检查：{occurrence} 中的 {body}。",
+    "ui.contact_unchecked_partly": "部分检查：{occurrence} 中的 {body} 的点数多于“检查接触”对另一实体测试的数量，已测试的点均无碰撞。",
+    "ui.contact_unchecked_placement": "未检查：无法应用 {occurrence} 中 {body} 的放置。",
+    "ui.contact_unchecked_tessellation": "未检查：无法对 {occurrence} 中的 {body} 进行三角剖分。"
+  }
+}

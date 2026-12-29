@@ -58,10 +58,9 @@ use serde_json::{Map, Value, json};
 
 use crate::backend::Backend;
 
-/// Relative tolerance of every comparison (see the module docs).
-pub(crate) const REL_TOL: f64 = 1e-9;
-/// Absolute floor of every comparison: mm³, g, mm² or mm.
-pub(crate) const ABS_TOL: f64 = 1e-9;
+/// The relative tolerance of every comparison and its absolute floor (mm³, g, mm² or mm), the
+/// same as a step's `delta` uses (see the module docs).
+pub(crate) use solidcraft_engine::step_delta::{ABS_TOL, REL_TOL};
 
 /// Relative tolerance on the inertia invariants and on the tensor's own entries (a mesh body's
 /// tensor comes from its triangles; a B-rep body's is integrated on its exact surfaces).
@@ -548,11 +547,6 @@ impl Failures {
         Failures(listed.ok().filter(|d| d["timeline"].is_array()).map(|d| features_of(&d)))
     }
 
-    /// Whether the timeline could be read.
-    pub(crate) fn is_read(&self) -> bool {
-        self.0.is_some()
-    }
-
     /// The features that fail in `after` and did not fail here, or were not here (`new_feature`):
     /// `[{id, name, type, error, new_feature}]`.
     pub(crate) fn newly_failing(&self, after: &Failures) -> Vec<Value> {
@@ -664,6 +658,7 @@ pub(crate) fn attach(b: &mut dyn Backend, before: Option<&Snapshot>, reply: &mut
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+    use cad_geom::det::DetMath;
 
     fn body(name: &str, feature: u64, volume: f64, com: Xyz, bbox: (Xyz, Xyz)) -> Body {
         Body {
@@ -672,7 +667,7 @@ mod tests {
             closed: true,
             volume: Some(volume),
             mass_g: Some(volume * 0.0078),
-            area: Some(volume.cbrt().powi(2) * 6.0),
+            area: Some(volume.det_cbrt().det_powi(2) * 6.0),
             com: Some(com),
             bbox: Some(bbox),
             faces: Some(6),

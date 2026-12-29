@@ -41,6 +41,27 @@ fn strict_keeps_todays_errors() {
     }
 }
 
+#[test]
+fn joint_origin_selection_checks_the_name_and_resolves_its_world_position() {
+    let mut s = crate::schema::tests::session_at(ParamCheck::Strict);
+    run(&mut s, "joint.origin", json!({"occurrence":0,"point":[3,4,5],"name":"Seat"}));
+    let seat = json!({"type":"joint_origin","name":"Seat"});
+    run(&mut s, "select.set", json!({"items":[seat,seat]}));
+    let reply = run(&mut s, "selection.get", json!({}));
+    let schema = output_schema_for::<SelectionGetResult>();
+    assert!(conforms(schema.as_value(), schema.as_value(), &reply), "{reply}");
+    assert_eq!(reply["count"], 1);
+    let item = &reply["items"][0];
+    assert_eq!(item["kind"], "joint_origin");
+    assert_eq!(item["position"], json!([3.0, 4.0, 5.0]));
+    assert_eq!(item["visible"], true);
+    for invalid in [json!({"type":"joint_origin"}), json!({"type":"joint_origin","name":"seat"})] {
+        assert!(s.execute("select.set", &json!({"items":[invalid]})).is_err());
+    }
+    let identity = run(&mut s, "selection.get", json!({"detail":false}));
+    assert_eq!(identity["items"], json!([{"type":"joint_origin","kind":"joint_origin","name":"Seat"}]));
+}
+
 /// #15900: the reply as the output schema says, in Warn without warnings for good calls and with
 /// them for a misspelt key; with nothing selected, with items resolved, and without detail.
 #[test]

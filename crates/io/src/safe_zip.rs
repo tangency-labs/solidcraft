@@ -29,6 +29,8 @@ pub enum Error {
     NotAZip(String),
     #[error("the .zip has an unsafe entry `{entry}`: {reason}")]
     UnsafeEntry { entry: String, reason: &'static str },
+    #[error("the .zip is encrypted (`{entry}` needs a password); only archives without a password can be read")]
+    Encrypted { entry: String },
     #[error("the .zip has more than {0} entries")]
     TooManyEntries(usize),
     #[error("`{entry}` unpacks to more than {limit} bytes")]
@@ -37,12 +39,17 @@ pub enum Error {
     TooLarge { limit: u64 },
 }
 
+/// Longest path [`checked_path`] takes, in bytes.
+pub const MAX_PATH_BYTES: usize = 4096;
+/// Most names in a path [`checked_path`] takes, that of the file with those of its folders.
+pub const MAX_PATH_PARTS: usize = 64;
+
 /// The checked relative path of an entry name: `a/b/c`, never absolute, never `..`, `.` or empty
 /// parts, no backslashes, drive letters or control characters. Directory names keep no trailing `/`.
 /// A package folder read as its `.zip` would be (`plugin.check`) goes through it too, so a folder
 /// and its `.zip` get the same answer.
 pub fn checked_path(name: &str) -> Result<String, &'static str> {
-    if name.len() > 4096 || name.split('/').count() > 64 {
+    if name.len() > MAX_PATH_BYTES || name.split('/').count() > MAX_PATH_PARTS {
         return Err("a path that is too long or too deep");
     }
     if name.is_empty() {
@@ -78,7 +85,7 @@ pub fn checked_path(name: &str) -> Result<String, &'static str> {
 // Keep directory components once, rather than storing a full path for every prefix.
 // This bounds memory by the names in the archive, including deeply nested paths.
 #[derive(Default)]
-struct Names(BTreeMap<String, Name>);
+pub(crate) struct Names(BTreeMap<String, Name>);
 struct Name {
     spelling: String,
     directory: bool,
@@ -86,7 +93,7 @@ struct Name {
     children: BTreeMap<String, Name>,
 }
 impl Names {
-    fn insert(&mut self, path: &str, directory: bool) -> Result<(), &'static str> {
+    pub(crate) fn insert(&mut self, path: &str, directory: bool) -> Result<(), &'static str> {
         let mut names = &mut self.0;
         let mut parts = path.split('/').peekable();
         while let Some(part) = parts.next() {
@@ -112,6 +119,14 @@ impl Names {
     }
 }
 
+/// The entry names of the `.zip` that `reader` reads, from its central directory only: no entry
+/// is inflated and the file is not read whole, so it suits a file too large to [`read`]. The names
+/// are as stored, unchecked: for telling what the archive is, never for unpacking it.
+pub fn entry_names(reader: &mut dyn crate::vfs::ReadSeek) -> Result<Vec<String>, Error> {
+    let archive = zip::ZipArchive::new(reader).map_err(|e| Error::NotAZip(e.to_string()))?;
+    archive.file_names().map(|name| name.map(|name| name.into_owned()).map_err(|e| Error::NotAZip(e.to_string()))).collect()
+}
+
 /// Every file of `zip`, after the checks above. Directory entries are checked and left out.
 pub fn read(zip: &[u8], limits: Limits) -> Result<Vec<File>, Error> {
     let mut archive = zip::ZipArchive::new(Cursor::new(zip)).map_err(|e| Error::NotAZip(e.to_string()))?;
@@ -126,10 +141,12 @@ pub fn read(zip: &[u8], limits: Limits) -> Result<Vec<File>, Error> {
     let mut advertised = 0u64;
     for index in 0..archive.len() {
         let entry = archive.by_index_raw(index).map_err(|e| Error::NotAZip(e.to_string()))?;
-        if entry.size() > limits.max_entry_bytes {
-            return Err(Error::EntryTooLarge {
-                entry: entry.name().map_err(|e| Error::NotAZip(e.to_string()))?.chars().filter(|c| !c.is_control()).take(200).collect(),
-                limit: limits.max_entry_bytes,
+        if entry.encrypted() || entry.size() > limits.max_entry_bytes {
+            let shown = entry.name().map_err(|e| Error::NotAZip(e.to_string()))?.chars().filter(|c| !c.is_control()).take(200).collect();
+            return Err(if entry.encrypted() {
+                Error::Encrypted { entry: shown }
+            } else {
+                Error::EntryTooLarge { entry: shown, limit: limits.max_entry_bytes }
             });
         }
         advertised =
@@ -197,7 +214,7 @@ pub fn write(files: &[(&str, &[u8])]) -> std::io::Result<Vec<u8>> {
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     const LIMITS: Limits = Limits { max_entries: 16, max_entry_bytes: 1 << 20, max_total_bytes: 2 << 20 };
@@ -211,6 +228,23 @@ mod tests {
         zip.start_file(name, options).unwrap();
         zip.write_all(bytes).unwrap();
         zip.finish().unwrap().into_inner()
+    }
+
+    /// `zip` with every entry marked as encrypted, in its own header and in the directory.
+    pub(crate) fn marked_encrypted(mut zip: Vec<u8>) -> Vec<u8> {
+        for (header, flags) in [(b"PK\x03\x04", 6), (b"PK\x01\x02", 8)] {
+            let starts: Vec<usize> = zip.windows(4).enumerate().filter(|(_, w)| w == header).map(|(at, _)| at).collect();
+            for at in starts {
+                zip[at + flags] |= 1;
+            }
+        }
+        zip
+    }
+
+    #[test]
+    fn refuses_an_encrypted_entry_by_name() {
+        let zip = marked_encrypted(write(&[("a.stp", b"text")]).unwrap());
+        assert_eq!(read(&zip, LIMITS).unwrap_err(), Error::Encrypted { entry: "a.stp".into() });
     }
 
     #[test]

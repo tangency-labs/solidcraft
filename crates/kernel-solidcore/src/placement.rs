@@ -8,6 +8,7 @@
 //! ([`reflected`]) keeps a record of planes, splines, lines and conics with its parameters too,
 //! each face used from its other side and the edges numbered again; of other geometry it is
 //! the kernel's as well.
+use cad_geom::det::DetMath;
 use solidcore_record::brep::blend::{
     BlendDefinition, BlendDefinitionRecord, NurbsCurveRecord, NurbsSurfaceRecord, PlaneSupportRecord, ProceduralBlendRecord, RevolutionRecord,
     SupportRecord,
@@ -27,6 +28,9 @@ pub struct Rigid {
 const ORTHONORMAL: f64 = 1e-9;
 
 impl Rigid {
+    /// No motion.
+    const STILL: Rigid = Rigid { rotation: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], translation: [0.0; 3] };
+
     /// The rigid motion of a column-major affine matrix (columns 0–2 the images of x, y and z,
     /// column 3 the translation), or `None` when its linear part scales, shears or reflects.
     pub fn of_matrix(m: &[[f64; 4]; 4]) -> Option<Rigid> {
@@ -189,8 +193,8 @@ impl Rigid {
             // The definition moves as the kernel moves it: its supports, leader and centre. A
             // procedural blend's bound takes in the motion's rounding, from its net ([`moved`]).
             Surface::Blend { definition } => Surface::Blend { definition: Box::new(self.blend(definition)?) },
-            // A screw sweep moves exactly with a proper rigid motion: its profile, axis and law
-            // direction; the pitch, stations and map stay, as does the handedness.
+            // A screw sweep moves exactly with a proper rigid motion: its profile, axis, law
+            // direction and offset source move. The pitch, stations and map stay.
             Surface::Sweep { definition } => Surface::Sweep { definition: Box::new(self.sweep(definition)?) },
         })
     }
@@ -202,6 +206,9 @@ impl Rigid {
         }
         let mut d = d.clone();
         d.profile = self.curve(&d.profile)?;
+        if let Some(offset) = &mut d.normal_offset {
+            offset.points = offset.points.map(|point| self.point(point));
+        }
         let SweepMotion::Screw { origin, axis, law, .. } = &mut d.motion;
         *origin = self.point(*origin);
         *axis = self.direction(*axis);
@@ -284,11 +291,11 @@ impl Rigid {
             Surface::RationalSpline { homogeneous, .. } => homogeneous.iter().flatten().all(|h| self.stored_homogeneous_fits(*h)),
             Surface::PlacedRevolution { matrix, .. } => self.placement_fits(matrix),
             Surface::Blend { .. } => true,
-            // A sweep's profile and axis point move; its axis, law direction and numbers that
-            // are not coordinates stay within the ceiling.
             Surface::Sweep { definition } => {
                 let SweepMotion::Screw { origin, .. } = &definition.motion;
-                self.curve_fits(&definition.profile) && self.stored_point_fits(*origin)
+                self.curve_fits(&definition.profile)
+                    && self.stored_point_fits(*origin)
+                    && definition.normal_offset.is_none_or(|offset| offset.points.into_iter().all(|point| self.stored_point_fits(point)))
             }
         }
     }
@@ -514,7 +521,7 @@ pub fn moved(brep: &Brep, motion: &Rigid) -> Option<Brep> {
             Err(e) => {
                 log::warn!("face {i} of a moved record keeps its net alone: its offset's bound was not proved again ({e})");
                 if let Some(net) = f.nurbs.take() {
-                    f.surface = net;
+                    f.surface = net.into_inner();
                 }
             }
         }
@@ -528,8 +535,8 @@ pub(crate) fn moved_record(brep: &Brep, motion: &Rigid) -> Option<Brep> {
     let mut out = brep.clone();
     for f in &mut out.faces {
         f.surface = motion.surface(&f.surface)?;
-        f.nurbs = match &f.nurbs {
-            Some(n) => Some(motion.surface(n)?),
+        f.nurbs = match f.nurbs.as_deref() {
+            Some(n) => Some(motion.surface(n)?.into()),
             None => None,
         };
         // A procedural blend's net is the face's NURBS form: its bound takes in the rounding of
@@ -537,11 +544,11 @@ pub(crate) fn moved_record(brep: &Brep, motion: &Rigid) -> Option<Brep> {
         if let Surface::Blend { definition } = &mut f.surface
             && let BlendDefinition::Procedural(d) = definition.as_mut()
         {
-            d.bound = widened(d.bound, face_net(f.nurbs.as_ref()?)?);
+            d.bound = widened(d.bound, face_net(f.nurbs.as_deref()?)?);
         }
         // So is a screw sweep's.
         if let Surface::Sweep { definition } = &mut f.surface {
-            definition.bound = widened(definition.bound, face_net(f.nurbs.as_ref()?)?);
+            definition.bound = widened(definition.bound, face_net(f.nurbs.as_deref()?)?);
         }
     }
     for e in &mut out.edges {
@@ -552,8 +559,8 @@ pub(crate) fn moved_record(brep: &Brep, motion: &Rigid) -> Option<Brep> {
             return None;
         }
         e.curve = motion.curve(&e.curve)?;
-        e.nurbs = match &e.nurbs {
-            Some(n) => Some(motion.curve(n)?),
+        e.nurbs = match e.nurbs.as_deref() {
+            Some(n) => Some(motion.curve(n)?.into()),
             None => None,
         };
     }
@@ -561,6 +568,50 @@ pub(crate) fn moved_record(brep: &Brep, motion: &Rigid) -> Option<Brep> {
         v.point = motion.point(v.point);
     }
     Some(out)
+}
+
+/// Whether `brep` is `source` moved by `motion`, whatever made it: the same record, its vertices
+/// and the numbers of its planes, lines and splines within `source`'s tolerance of where `motion`
+/// puts them (a motion made in several steps rounds otherwise).
+pub(crate) fn is_moved(brep: &Brep, source: &Brep, motion: &Rigid) -> bool {
+    // Moved nowhere: the record as it is, whatever kinds of surface it has. Moving it all the same
+    // rounds the numbers of a torus, say, which are compared exactly below.
+    if *motion == Rigid::STILL && brep == source {
+        return true;
+    }
+    let Some(mut moved) = moved_record(source, motion) else { return false };
+    let mut brep = brep.clone();
+    let (want, at) = (points_of(&mut moved), points_of(&mut brep));
+    if want.len() != at.len() {
+        return false;
+    }
+    for (want, at) in want.into_iter().zip(at) {
+        if want.iter().zip(&*at).all(|(a, b)| (a - b).abs() <= source.tolerance) {
+            *want = *at;
+        }
+    }
+    moved == brep
+}
+
+/// The vertices of a record and the numbers of its planes, lines and splines.
+fn points_of(brep: &mut Brep) -> Vec<&mut [f64; 3]> {
+    let mut points = Vec::new();
+    for s in brep.faces.iter_mut().flat_map(|f| std::iter::once(&mut f.surface).chain(f.nurbs.as_deref_mut())) {
+        match s {
+            Surface::Plane { origin, u_axis, v_axis } => points.extend([origin, u_axis, v_axis]),
+            Surface::Spline { points: net, .. } => points.extend(net.iter_mut().flatten()),
+            _ => {}
+        }
+    }
+    for c in brep.edges.iter_mut().flat_map(|e| std::iter::once(&mut e.curve).chain(e.nurbs.as_deref_mut())) {
+        match c {
+            Curve::Line { start, end } => points.extend([start, end]),
+            Curve::Spline { points: controls, .. } => points.extend(controls),
+            _ => {}
+        }
+    }
+    points.extend(brep.vertices.iter_mut().map(|v| &mut v.point));
+    points
 }
 
 /// A linear map that keeps handedness (rows of a matrix with positive determinant) and a
@@ -618,8 +669,8 @@ impl Affine {
         };
         let p = self.direction(frame.x_axis).map(|x| x * radii[0]);
         let q = self.direction(frame.y_axis).map(|x| x * radii[1]);
-        let t0 = 0.5 * (2.0 * dot(p, q)).atan2(dot(p, p) - dot(q, q));
-        let (sin, cos) = t0.sin_cos();
+        let t0 = 0.5 * (2.0 * dot(p, q)).det_atan2(dot(p, p) - dot(q, q));
+        let (sin, cos) = t0.det_sin_cos();
         let e1: [f64; 3] = std::array::from_fn(|i| cos * p[i] + sin * q[i]);
         let e2: [f64; 3] = std::array::from_fn(|i| cos * q[i] - sin * p[i]);
         let (r1, x_axis) = unit(e1)?;
@@ -706,9 +757,9 @@ pub fn mapped(brep: &Brep, m: &[[f64; 4]; 4]) -> Option<Brep> {
         f.surface = map.surface(&f.surface)?;
     }
     for e in &mut out.edges {
-        match &e.nurbs {
+        match e.nurbs.as_deref() {
             Some(nurbs) => {
-                e.nurbs = Some(map.curve(nurbs)?);
+                e.nurbs = Some(map.curve(nurbs)?.into());
                 e.curve = match e.curve {
                     Curve::Circle { .. } | Curve::Ellipse { .. } => map.conic(&e.curve)?,
                     _ => map.curve(&e.curve)?,
@@ -723,6 +774,11 @@ pub fn mapped(brep: &Brep, m: &[[f64; 4]; 4]) -> Option<Brep> {
         v.tolerance *= stretch;
     }
     Some(out)
+}
+
+/// Whether a column-major affine matrix keeps lengths: a rigid motion or a reflection.
+pub(crate) fn keeps_lengths(m: &[[f64; 4]; 4]) -> bool {
+    Rigid::of_matrix(m).is_some() || Reflection::of_matrix(m).is_some()
 }
 
 /// A reflection: an orthonormal linear part with determinant −1 (a mirror in a plane, with any
@@ -775,11 +831,23 @@ impl Reflection {
         })
     }
 
-    /// The surface reflected with its (u, v): planes and splines.
+    /// The column-major affine matrix of this reflection.
+    fn matrix(&self) -> [[f64; 4]; 4] {
+        let (l, t) = (self.0.linear, self.0.translation);
+        [[l[0][0], l[1][0], l[2][0], 0.0], [l[0][1], l[1][1], l[2][1], 0.0], [l[0][2], l[1][2], l[2][2], 0.0], [t[0], t[1], t[2], 1.0]]
+    }
+
+    /// The surface reflected with its (u, v): planes and splines. A plane's axes go as a rigid
+    /// motion carries them ([`Rigid`]): a reflection keeps lengths and angles too, so each axis
+    /// keeps its length and square axes stay square. `rigid_plane_axes` reads no handedness: it
+    /// keeps the new v on the side of the mapped v, so the pair it gives is the reflected pair,
+    /// and the plane's normal comes out against the image of the old one. A plane's axes are not
+    /// always unit: a scaling maps them with the plane's parameters ([`mapped`]), and made unit
+    /// here they put every pcurve off its edge (tangency-labs/solidcore#3675).
     fn surface(&self, s: &Surface) -> Option<Surface> {
         Some(match s {
             Surface::Plane { origin, u_axis, v_axis } => {
-                let [u_axis, v_axis] = solidcore_ops::affine::orthonormal_axes(self.0.direction(*u_axis), self.0.direction(*v_axis)).ok()?;
+                let [u_axis, v_axis] = solidcore_ops::affine::rigid_plane_axes(&self.matrix(), *u_axis, *v_axis).ok()?;
                 Surface::Plane { origin: self.0.point(*origin), u_axis, v_axis }
             }
             other => self.0.surface(other)?,
@@ -811,8 +879,8 @@ pub fn reflected(brep: &Brep, m: &[[f64; 4]; 4]) -> Option<solidcore_record::bre
         f.surface = map.surface(&f.surface)?;
     }
     for e in &mut out.edges {
-        e.nurbs = match &e.nurbs {
-            Some(n) => Some(map.curve(n)?),
+        e.nurbs = match e.nurbs.as_deref() {
+            Some(n) => Some(map.curve(n)?.into()),
             None => None,
         };
         e.curve = map.curve(&e.curve)?;

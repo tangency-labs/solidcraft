@@ -51,7 +51,7 @@ fn a_profile_picked_from_below_extrudes_down() {
     }
 }
 
-/// A 20 x 20 x 10 box and an extrude from its top: the top face itself (Press Pull), or a
+/// A 20 x 20 x 10 box and an extrude from its top: the top face itself, or a
 /// 10 x 10 square sketched on it.
 fn box_with_top_extrude(face: bool) -> Harness {
     let mut h = Harness::new();
@@ -66,7 +66,7 @@ fn box_with_top_extrude(face: bool) -> Harness {
     h.step(&json!({"call":"ui.view","params":{"view":"fit"}})).unwrap();
     h.settle();
     if face {
-        h.step(&json!({"start":"solid.press_pull"})).unwrap();
+        h.step(&json!({"start":"solid.extrude"})).unwrap();
         h.step(&json!({"click":{"world":[10,10,10]}})).unwrap();
     } else {
         // The new sketch's profile is taken at once.
@@ -83,7 +83,7 @@ fn drag_to(h: &mut Harness, z: f64) {
 }
 
 /// Pushed into the box the top cuts; dragged on far past the bottom it stays a Cut (a cut
-/// through), for a face (Press Pull) and a profile on it alike.
+/// through), for a face and a profile on it alike.
 #[test]
 fn a_drag_past_the_far_side_stays_a_cut() {
     for face in [true, false] {
@@ -118,7 +118,7 @@ fn reversing_past_the_start_joins_again() {
 #[test]
 fn an_explicit_reverse_keeps_the_operation() {
     let mut h = box_with_top_extrude(true);
-    h.step(&json!({"widget":"Reverse Direction"})).unwrap();
+    h.step(&json!({"widget":"Reverse direction"})).unwrap();
     h.frames(2);
     assert_eq!(state(&h), (1, JOIN, false), "reversed into the box, the operation stays as it was");
     drag_to(&mut h, 2.0);
@@ -147,8 +147,8 @@ fn choosing_cut_points_the_extrude_into_the_body() {
 
     // A direction chosen first is kept.
     let mut h = box_with_top_extrude(false);
-    h.step(&json!({"widget":"Reverse Direction"})).unwrap();
-    h.step(&json!({"widget":"Reverse Direction"})).unwrap();
+    h.step(&json!({"widget":"Reverse direction"})).unwrap();
+    h.step(&json!({"widget":"Reverse direction"})).unwrap();
     h.frames(2);
     assert_eq!(state(&h).0, 0);
     choose_cut(&mut h);
@@ -218,59 +218,39 @@ fn press_pull_drags_a_hole_wall() {
     assert!((v - (24000.0 - std::f64::consts::PI * 9.0 * 20.0)).abs() / v < 5e-4, "{v}");
 }
 
-/// Pressing on a top face and pulling it up extrudes it by the distance dragged, without any
-/// tool being started; letting go leaves the window open until OK.
-#[test]
-fn pulling_a_face_up_extrudes_it() {
+/// A 20 x 20 x 10 box with direct interaction on, `sketched` with a 10 x 10 square on its top.
+fn box_to_pull(sketched: bool) -> Harness {
     let mut h = Harness::new();
     h.app.preferences.direct_interaction = true;
     h.app.run("solid.box", json!({"length":20,"width":20,"height":10,"corner":[0,0,0]})).unwrap();
+    if sketched {
+        h.app.run("sketch.create", json!({"plane":{"origin":[0,0,10],"x_dir":[1,0,0],"y_dir":[0,1,0]}})).unwrap();
+        h.app.run("sketch.rectangle.two_point", json!({"p0":[5,5],"p1":[15,15]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.app.run("select.clear", json!({})).unwrap();
+    }
     h.step(&json!({"call":"ui.view","params":{"view":"home"}})).unwrap();
     h.step(&json!({"call":"ui.view","params":{"view":"fit"}})).unwrap();
     h.settle();
-    h.step(&json!({"drag":[{"world":[10,10,10]},{"world":[10,10,20]}]})).unwrap();
-    h.frames(4);
-    assert!(h.app.dialog.is_some(), "the window stays open after the release");
-    assert_eq!(state(&h), (0, JOIN, true), "pulled out: Join");
-    h.step(&json!({"key":"Enter"})).unwrap();
-    assert!(h.app.dialog.is_none(), "OK applied the extrude");
-    let (lo, hi) = bounds_z(&h);
-    assert!(lo.abs() < 1e-6 && hi > 10.5, "the box grew upward: z {lo}..{hi}");
+    h
 }
 
-/// In Creative Mode the release applies the pull: no window is left waiting for OK.
+/// Pressing on a top face and pulling it moves it, as Press Pull does, by the distance dragged, up
+/// or down into the body, without any tool being started; letting go leaves the window open until OK.
 #[test]
-fn in_creative_mode_the_release_applies_the_pull() {
-    let mut h = Harness::new();
-    h.app.preferences.creative_mode = true;
-    h.app.run("solid.box", json!({"length":20,"width":20,"height":10,"corner":[0,0,0]})).unwrap();
-    h.step(&json!({"call":"ui.view","params":{"view":"home"}})).unwrap();
-    h.step(&json!({"call":"ui.view","params":{"view":"fit"}})).unwrap();
-    h.settle();
-    h.step(&json!({"drag":[{"world":[10,10,10]},{"world":[10,10,20]}]})).unwrap();
-    h.frames(6);
-    h.settle();
-    assert!(h.app.dialog.is_none(), "the release applied the extrude");
-    let (lo, hi) = bounds_z(&h);
-    assert!(lo.abs() < 1e-6 && hi > 10.5, "the box grew upward: z {lo}..{hi}");
-}
-
-/// In Creative Mode the pull applies where the pointer was let go: pulled from the top face at
-/// z = 10 to z = 20, the box ends at 20, the release frame's movement included.
-#[test]
-fn in_creative_mode_the_pull_applies_where_it_was_let_go() {
-    let mut h = Harness::new();
-    h.app.preferences.creative_mode = true;
-    h.app.run("solid.box", json!({"length":20,"width":20,"height":10,"corner":[0,0,0]})).unwrap();
-    h.step(&json!({"call":"ui.view","params":{"view":"home"}})).unwrap();
-    h.step(&json!({"call":"ui.view","params":{"view":"fit"}})).unwrap();
-    h.settle();
-    h.step(&json!({"drag":[{"world":[10,10,10]},{"world":[10,10,20]}]})).unwrap();
-    h.frames(6);
-    h.settle();
-    assert!(h.app.dialog.is_none(), "the release applied the extrude");
-    let (_, hi) = bounds_z(&h);
-    assert!((hi - 20.0).abs() < 0.5, "the top is where the pointer was let go: z {hi}");
+fn pulling_a_face_moves_it() {
+    for to in [20.0, 5.0] {
+        let mut h = box_to_pull(false);
+        h.step(&json!({"drag":[{"world":[10,10,10]},{"world":[10,10,to]}]})).unwrap();
+        h.frames(4);
+        assert!(h.app.dialog.is_some(), "the window stays open after the release");
+        assert!(matches!(h.app.dialog.as_ref().unwrap().kind, Kind::OffsetFaces { .. }), "the face moves");
+        h.step(&json!({"key":"Enter"})).unwrap();
+        assert!(h.app.dialog.is_none(), "OK applied the move");
+        let (lo, hi) = bounds_z(&h);
+        assert!(lo.abs() < 1e-6 && (hi - to).abs() < 0.5, "the top follows the pull to {to}: z {lo}..{hi}");
+        assert!((volume(&h) - 400.0 * hi).abs() < 1e-6, "still a whole box: {}", volume(&h));
+    }
 }
 
 /// A pull that goes on over a floating panel (the Bill of Materials) keeps following the pointer
@@ -297,7 +277,11 @@ fn a_pull_keeps_following_the_pointer_over_a_floating_panel() {
         .filter(|r| r.min.x > a.x && r.min.y < a.y - 120.0)
         .min_by(|p, q| p.min.x.total_cmp(&q.min.x))
         .expect("the Bill of Materials floats up and right of the face");
-    let b = egui::pos2(panel.center().x, panel.min.y + 60.0);
+    // Test change: aimed 200 px above the face, kept 20 to 60 px into the panel, not always 60 px
+    // into it. The panels below the view navigator put the panel's top at y 289 instead of 165, so
+    // the old aim gave only a 90 px pull that ended at 12 mm with and without the panel. A panel
+    // as high as before keeps the old aim.
+    let b = egui::pos2(panel.center().x, (a.y - 200.0).clamp(panel.min.y + 20.0, panel.min.y + 60.0));
     let mut tops = Vec::new();
     for open in [true, false] {
         let (mut h, a) = setup(open);
@@ -337,8 +321,8 @@ fn a_move_that_arrives_with_the_release_still_moves_the_pull() {
         }
         h.frames(3);
         match h.app.dialog.as_ref().map(|d| &d.kind) {
-            Some(Kind::Extrude { distance, .. }) => distance.clone(),
-            other => panic!("one frame {one_frame}: no extrude window ({})", other.is_some()),
+            Some(Kind::OffsetFaces { distance }) => distance.clone(),
+            other => panic!("one frame {one_frame}: no Press Pull window ({})", other.is_some()),
         }
     };
     assert_eq!(pull(false), "7.00 mm", "the release alone");
@@ -401,18 +385,27 @@ fn a_sideways_box_drag_released_with_an_upward_move_does_not_extrude() {
     assert!(h.app.dialog.is_none(), "no extrude window");
 }
 
-/// Pulling a face down into the body cuts, and the window waits for OK as well.
+/// Extrude on a face pulled down into the body cuts, and the window waits for OK as well.
 #[test]
 fn pulling_a_face_down_into_the_body_cuts() {
-    let mut h = Harness::new();
-    h.app.preferences.direct_interaction = true;
-    h.app.run("solid.box", json!({"length":20,"width":20,"height":10,"corner":[0,0,0]})).unwrap();
-    h.step(&json!({"call":"ui.view","params":{"view":"home"}})).unwrap();
-    h.step(&json!({"call":"ui.view","params":{"view":"fit"}})).unwrap();
-    h.settle();
-    h.step(&json!({"drag":[{"world":[10,10,10]},{"world":[10,10,5]}]})).unwrap();
-    h.frames(4);
+    let mut h = box_to_pull(false);
+    h.step(&json!({"start":"solid.extrude"})).unwrap();
+    h.step(&json!({"click":{"world":[10,10,10]}})).unwrap();
+    h.frames(2);
+    drag_to(&mut h, 5.0);
     assert_eq!(state(&h).1, CUT, "pushed into the box: Cut");
+}
+
+/// Pressing on a sketch profile and pulling it, with no tool started, extrudes it: up out of the
+/// body joins, down into it cuts.
+#[test]
+fn pulling_a_profile_extrudes_it() {
+    for (to, operation) in [(20.0, JOIN), (5.0, CUT)] {
+        let mut h = box_to_pull(true);
+        h.step(&json!({"drag":[{"world":[10,10,10]},{"world":[10,10,to]}]})).unwrap();
+        h.frames(4);
+        assert_eq!(state(&h).1, operation, "pulled to {to}");
+    }
 }
 
 /// The automatic operation probes the bodies' triangles: an open window asks for it once per
@@ -434,4 +427,35 @@ fn an_open_extrude_asks_for_its_operation_only_when_something_changes() {
     h.frames(2);
     assert!(crate::dialogs::auto_operation_asked() > after_drag, "a changed design is asked about");
     assert_eq!(state(&h), (0, CUT, true), "still into the box: Cut");
+}
+
+/// #9083: the Extrude window's Options show "Reverse Direction" and "Thin Extrude" whole at
+/// 1280 x 720: one line each, no ellipsis, inside the window's clip.
+#[test]
+fn the_extrude_options_show_their_labels_whole() {
+    let mut h = box_with_top_extrude(false);
+    h.call("ui.resize", json!({"width": 1280, "height": 720}));
+    h.frames(3);
+    for label in ["Thin extrude", "Reverse direction"] {
+        let mut painted = Vec::new();
+        for shape in &h.shapes {
+            let clip = shape.clip_rect;
+            crate::test_support::each_shape(&shape.shape, &mut |shape| {
+                if let egui::Shape::Text(text) = shape
+                    && text.galley.job.text == label
+                {
+                    painted.push((
+                        text.galley.rows.iter().map(|row| row.text()).collect::<Vec<_>>(),
+                        egui::Rect::from_min_size(text.pos, text.galley.size()),
+                        clip,
+                    ));
+                }
+            });
+        }
+        assert!(!painted.is_empty(), "{label} is painted");
+        for (rows, rect, clip) in painted {
+            assert_eq!(rows, [label], "{label}: one line, no ellipsis");
+            assert!(rect.right() <= clip.right() + 0.5, "{label}: {rect:?} is not clipped by {clip:?}");
+        }
+    }
 }

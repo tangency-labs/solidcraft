@@ -3,6 +3,7 @@
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -19,12 +20,17 @@ def valid_pair(shell, other):
     index = int(other[6:])
     return index < 1024 and other == f"other-{index:03}"
 
+def checker_command(binary):
+    # argparse must preserve the spelling: Path("./checker") drops "./".
+    command = os.fspath(binary)
+    return Path(command).resolve(strict=True) if os.path.dirname(command) else command
+
 def digest(path):
     with path.open("rb") as f:
         return hashlib.file_digest(f,"sha256").hexdigest()
 
 def compare(binary, directory):
-    binary = binary.resolve(strict=True)
+    binary = checker_command(binary)
     pairs=json.loads((directory/"private-other-pairs.json").read_text())
     require(len(pairs) <= 4096, "pair audit exceeds 4096 candidates")
     counts={"contact_confirmed_both":0,"no_surface_contact_both":0,
@@ -56,7 +62,8 @@ def compare(binary, directory):
 
 if __name__=="__main__":
     p=argparse.ArgumentParser(description=__doc__)
-    for n in ("binary","directory","private_receipt"):p.add_argument(n,type=Path)
+    p.add_argument("binary")
+    for n in ("directory","private_receipt"):p.add_argument(n,type=Path)
     a=p.parse_args()
     summary,details=compare(a.binary,a.directory)
     with a.private_receipt.open("x") as f:json.dump(details,f,indent=2)

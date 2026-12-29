@@ -72,9 +72,10 @@ pub(super) fn frames(definition: &Definition, body: &Body, owners: Option<&[usiz
 }
 
 fn agrees(normals: &BTreeMap<usize, Vec3>) -> bool {
-    normals.values().next().is_some_and(|first| {
-        normals.values().all(|other| solidcraft_kernel::services::form_curves::component_along(*first, *other) >= SAME_DIRECTION)
-    })
+    normals
+        .values()
+        .next()
+        .is_some_and(|first| normals.values().all(|other| solidcraft_kernel::form_maths::component_along(*first, *other) >= SAME_DIRECTION))
 }
 fn agreed_axes(samples: &[EdgeSample]) -> Option<[Vec3; 3]> {
     let (x, normals) = edge_samples(samples)?;
@@ -211,7 +212,7 @@ impl<'a> Eval<'a> {
             DisplayGuidePoint::Surface(_) => None,
             DisplayGuidePoint::Edge { edge, parameter } => {
                 let (edge, use_) = self.edge_use(face, edge)?;
-                let pcurve = &use_.pcurve;
+                let pcurve = &*use_.pcurve;
                 let (knots, count) = match pcurve {
                     Curve2::Spline { knots, points } => (knots, points.len()),
                     Curve2::RationalSpline { knots, homogeneous } => {
@@ -268,7 +269,7 @@ impl<'a> Eval<'a> {
             let chart = use_.face as usize;
             let uv = self.station_uv(chart, DisplayGuidePoint::Edge { edge: id, parameter }, false, remaining)?;
             let (on, _, _, normal) = self.surface_jet(chart, uv, remaining)?;
-            if on.dist(station) > tolerance || solidcraft_kernel::services::form_curves::component_along(tangent, normal).abs() > 1e-4 {
+            if on.dist(station) > tolerance || solidcraft_kernel::form_maths::component_along(tangent, normal).abs() > 1e-4 {
                 return None;
             }
             samples.push(EdgeSample { chart, point: station, tangent, normal });
@@ -300,7 +301,7 @@ impl<'a> Eval<'a> {
             // the guide's directional derivative, not the trim tangent.
             let mut samples = self.intrinsic(segment.face, edge, parameter, 1.0, remaining)?;
             for sample in &mut samples {
-                if solidcraft_kernel::services::form_curves::component_along(tangent, sample.normal).abs() > 1e-4 {
+                if solidcraft_kernel::form_maths::component_along(tangent, sample.normal).abs() > 1e-4 {
                     return None;
                 }
                 sample.tangent = tangent;

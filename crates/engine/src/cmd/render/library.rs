@@ -1,5 +1,6 @@
 //! Built-in authored resources and explicit runtime projections. The source catalogs
 //! retain their original authoring status; unsupported concepts never become fake presets.
+use cad_geom::det::DetMath;
 use solidcraft_geom::MeshGeom;
 use std::{
     collections::BTreeMap,
@@ -69,7 +70,8 @@ fn catalog(kind: &str, command: &str) -> Result<&'static [Value]> {
         let mut catalogs = BTreeMap::new();
         for &kind in KINDS {
             let source = super::library_data::catalog(kind).ok_or_else(|| format!("missing built-in catalog {kind}"))?;
-            let value: Value = serde_json::from_str(source).map_err(|e| format!("invalid built-in catalog {kind}: {e}"))?;
+            let source = crate::packed_text::unpack(source).map_err(|e| format!("invalid built-in catalog {kind}: {e}"))?;
+            let value: Value = serde_json::from_str(&source).map_err(|e| format!("invalid built-in catalog {kind}: {e}"))?;
             if !value.get("items").is_some_and(Value::is_array) {
                 return Err(format!("built-in catalog {kind} has no items"));
             }
@@ -659,7 +661,7 @@ pub(super) fn prepare_surface(s: &mut Session, params: &Value) -> Result<Value> 
     }
     let tile: [f64; 2] = serde_json::from_value(value["tile_mm"].clone()).map_err(|e| bad(command, e.to_string()))?;
     let (u, v) = (tile[0] * input.scale, tile[1] * input.scale);
-    let (sin, cos) = input.rotation_rad.sin_cos();
+    let (sin, cos) = input.rotation_rad.det_sin_cos();
     // Rotate the unit directions before applying the two physical repeat lengths.
     // Mixing the already-scaled vectors would skew non-square wood tiles.
     let (u, v) = match input.plane {

@@ -2,6 +2,7 @@
 //! and the record motions' ([`crate::placement`]) and face flux's ([`crate::face_flux`]).
 use crate::placement;
 use crate::services::brep::{eval, form};
+use cad_geom::det::DetMath;
 use solidcore_ops::{label, pcurve, record_check as check};
 use solidcore_record::Vec3;
 use solidcore_record::brep::*;
@@ -41,14 +42,14 @@ fn on_forms(b: &mut Brep) {
         if f.nurbs.is_none()
             && let Some((n, d)) = form::surface(&f.surface, f.domain)
         {
-            (f.nurbs, f.domain) = (Some(n), d);
+            (f.nurbs, f.domain) = (Some(n.into()), d);
         }
     }
     for e in &mut b.edges {
         if e.nurbs.is_none()
             && let Some((label, _, Some((n, iv)))) = form::edge(&e.curve, e.interval, &frames, b.tolerance)
         {
-            (e.curve, e.nurbs, e.interval) = (label, Some(n), iv);
+            (e.curve, e.nurbs, e.interval) = (label, Some(n.into()), iv);
         }
     }
 }
@@ -81,7 +82,7 @@ fn fit_pcurves(b: &mut Brep) {
         for (l, pcs) in f.loops.iter_mut().zip(fitted) {
             if let Loop::Edges { edges } = l {
                 for (u, pc) in edges.iter_mut().zip(pcs) {
-                    u.pcurve = pc;
+                    u.pcurve = pc.into();
                 }
             }
         }
@@ -123,7 +124,7 @@ fn faceted(points: &[[f64; 3]], shells: &[&[&[usize]]], regions: Vec<Region>) ->
                         (e, true)
                     }
                 };
-                loop_.push(OrientedEdge { edge, forward, pcurve: segment(0., 1.) });
+                loop_.push(OrientedEdge { edge, forward, pcurve: segment(0., 1.).into() });
             }
             uses.push(OrientedFace { face: b.faces.len() as u32, forward: true });
             // The plane through the cycle's first three points: its natural normal is the cycle's.
@@ -179,10 +180,10 @@ fn tube() -> Brep {
             domain: [[0., TAU], [0., 5.]],
             loops: vec![Loop::Edges {
                 edges: vec![
-                    OrientedEdge { edge: 0, forward: true, pcurve: segment(0., TAU) },
-                    OrientedEdge { edge: 1, forward: true, pcurve: segment(0., 1.) },
-                    OrientedEdge { edge: 2, forward: false, pcurve: segment(0., TAU) },
-                    OrientedEdge { edge: 1, forward: false, pcurve: segment(0., 1.) },
+                    OrientedEdge { edge: 0, forward: true, pcurve: segment(0., TAU).into() },
+                    OrientedEdge { edge: 1, forward: true, pcurve: segment(0., 1.).into() },
+                    OrientedEdge { edge: 2, forward: false, pcurve: segment(0., TAU).into() },
+                    OrientedEdge { edge: 1, forward: false, pcurve: segment(0., 1.).into() },
                 ],
             }],
         }],
@@ -210,7 +211,9 @@ fn one_face(surface: Surface, domain: [[f64; 2]; 2], edges: Vec<(Curve, [f64; 2]
             nurbs: None,
             surface,
             domain,
-            loops: vec![Loop::Edges { edges: uses.iter().map(|&(edge, forward)| OrientedEdge { edge, forward, pcurve: segment(0., 1.) }).collect() }],
+            loops: vec![Loop::Edges {
+                edges: uses.iter().map(|&(edge, forward)| OrientedEdge { edge, forward, pcurve: segment(0., 1.).into() }).collect(),
+            }],
         }],
         edges: edges
             .into_iter()
@@ -310,7 +313,7 @@ fn one_defect_fixtures_on_forms_are_refused() {
         ("pcurve interval", "pcurve interval differs from its edge's", {
             let mut b = tube();
             if let Loop::Edges { edges } = &mut b.faces[0].loops[0] {
-                edges[0].pcurve = segment(0., TAU - 1e-3);
+                edges[0].pcurve = segment(0., TAU - 1e-3).into();
             }
             b
         }),
@@ -347,7 +350,7 @@ fn one_defect_fixtures_on_forms_are_refused() {
 fn formed(b: &mut Brep, surface: Surface, domain: [[f64; 2]; 2]) {
     let (nurbs, domain) = form::surface(&surface, domain).expect("a form");
     let f = &mut b.faces[0];
-    (f.surface, f.nurbs, f.domain) = (surface, Some(nurbs), domain);
+    (f.surface, f.nurbs, f.domain) = (surface, Some(nurbs.into()), domain);
 }
 fn pcurve_of(b: &mut Brep, face: usize, position: usize) -> &mut Curve2 {
     let Loop::Edges { edges } = &mut b.faces[face].loops[0] else { panic!("an edge loop") };
@@ -502,7 +505,7 @@ fn hostile_records_never_panic_the_geometry_check() {
     b.faces[0].loops[1] = Loop::Vertex { vertex: u32::MAX };
     cases.push(b);
     let mut b = tube();
-    if let Some(Surface::RationalSpline { homogeneous, .. }) = &mut b.faces[0].nurbs {
+    if let Some(Surface::RationalSpline { homogeneous, .. }) = b.faces[0].nurbs.as_deref_mut() {
         homogeneous[0][0][0] = f64::NAN;
     }
     cases.push(b);
@@ -541,7 +544,7 @@ fn frames_planes_placements_and_apexes_are_the_kernels() {
     let bad = Surface::PlacedRevolution { profile: line, origin: [0.; 3], axis: [0., 0., 1.], matrix: flat, forward: true };
     assert_eq!(check::surface(&bad).map_err(|e| e.0), Err("singular revolution placement"));
     // A cone narrowing along z (a negative half angle, as SMLib makes them) lies below its apex.
-    let apex = 2. / 0.2f64.tan();
+    let apex = 2. / 0.2f64.det_tan();
     let narrowing = Surface::Cone { frame: f, radius_at_origin: 2., half_angle: -0.2 };
     assert_eq!(label::surface_natural(&narrowing)[1], Natural::Range(f64::NEG_INFINITY, apex));
     // A record with a skewed frame is structurally valid, and refused by the kernel's check.
@@ -567,9 +570,11 @@ fn a_hole_beside_the_seam_lies_in_its_face_turn() {
     let (r, h) = (20.0f64, 60.0);
     let cylinder = Surface::Cylinder { frame: Frame { origin: [0.; 3], x_axis: [1., 0., 0.], y_axis: [0., 1., 0.] }, radius: r };
     let s = -10f64.to_radians();
-    let at = |a: f64, z: f64| [r * a.cos(), r * a.sin(), z];
-    let ring =
-        |z: f64| Curve::Circle { frame: Frame { origin: [0., 0., z], x_axis: [s.cos(), s.sin(), 0.], y_axis: [-s.sin(), s.cos(), 0.] }, radius: r };
+    let at = |a: f64, z: f64| [r * a.det_cos(), r * a.det_sin(), z];
+    let ring = |z: f64| Curve::Circle {
+        frame: Frame { origin: [0., 0., z], x_axis: [s.det_cos(), s.det_sin(), 0.], y_axis: [-s.det_sin(), s.det_cos(), 0.] },
+        radius: r,
+    };
     let (bottom, top) = (ring(0.), ring(h));
     let seam = Curve::Line { start: at(s, 0.), end: at(s, h) };
     let (a0, a1) = (15f64.to_radians(), 25f64.to_radians());
@@ -697,7 +702,7 @@ fn curve_jets_are_exact_on_every_record() {
     assert_eq!(jet(&Curve::Line { start: [0.; 3], end: [1., 2., 3.] }, 0.4).curvature, Vec3::ZERO);
     // The plane z = 3 and a sphere of radius 5: a circle of radius 4 about (0, 0, 3).
     let z = Frame { origin: [0.; 3], x_axis: [1., 0., 0.], y_axis: [0., 1., 0.] };
-    let leader = Curve::Polyline { points: (0..=12).map(|k| (k as f64 * TAU / 12.0).sin_cos()).map(|(s, c)| [4.1 * c, 4.1 * s, 3.2]).collect() };
+    let leader = Curve::Polyline { points: (0..=12).map(|k| (k as f64 * TAU / 12.0).det_sin_cos()).map(|(s, c)| [4.1 * c, 4.1 * s, 3.2]).collect() };
     let cut = Curve::SurfaceIntersection {
         surfaces: [
             Box::new(Surface::Plane { origin: [0., 0., 3.], u_axis: [1., 0., 0.], v_axis: [0., 1., 0.] }),
@@ -740,7 +745,7 @@ fn a_form_on_arcs_of_its_own_is_the_surface_and_does_not_close_around_an_open_fa
         for j in 0..=12 {
             let uv = [domain[0][0] + (domain[0][1] - domain[0][0]) * i as f64 / 8., v0 + (v1 - v0) * j as f64 / 12.];
             let p = own_at.point(uv).unwrap() - solidcore_record::Vec3::new(1., 2., 3.);
-            let off = ((p.x.hypot(p.y) - 5.).powi(2) + p.z.powi(2)).sqrt() - 1.5;
+            let off = ((p.x.det_hypot(p.y) - 5.).det_powi(2) + p.z.det_powi(2)).sqrt() - 1.5;
             assert!(off.abs() < 1e-12, "{uv:?}: {off}");
         }
     }
@@ -772,7 +777,7 @@ fn the_flux_of_p_over_3_out_of_a_tetrahedron_is_its_volume() {
                 .loops
                 .iter()
                 .map(|l| match l {
-                    Loop::Edges { edges } => edges.iter().map(|e| (&e.pcurve, e.forward)).collect(),
+                    Loop::Edges { edges } => edges.iter().map(|e| (&*e.pcurve, e.forward)).collect(),
                     _ => Vec::new(),
                 })
                 .collect();
@@ -823,11 +828,11 @@ fn a_disc_scaled_and_sheared_is_a_plane_bounded_by_an_ellipse() {
     let edge = &mapped.edges[0];
     let Curve::Ellipse { frame, radii } = &edge.curve else { panic!("{:?}", edge.curve) };
     let (o, x, y) = (Vec3::from(frame.origin), Vec3::from(frame.x_axis), Vec3::from(frame.y_axis));
-    let form = eval::CurveEval::new(edge.nurbs.as_ref().unwrap()).unwrap();
+    let form = eval::CurveEval::new(edge.nurbs.as_deref().unwrap()).unwrap();
     for k in 0..12 {
         let t = edge.interval[0] + (edge.interval[1] - edge.interval[0]) * k as f64 / 12.0;
         let d = form.jet(t).unwrap().point - o;
-        let on = (d.dot(x) / radii[0]).powi(2) + (d.dot(y) / radii[1]).powi(2);
+        let on = (d.dot(x) / radii[0]).det_powi(2) + (d.dot(y) / radii[1]).det_powi(2);
         assert!((on - 1.0).abs() < 1e-9 && d.dot(x.cross(y)).abs() < 1e-9, "{t}: {on}");
     }
     let mirror = [[-1., 0., 0., 0.], [0., 1., 0., 0.], [0., 0., 1., 0.], [0., 0., 0., 1.]];
@@ -894,7 +899,7 @@ mod native_ray {
                             OrientedEdge {
                                 edge: index,
                                 forward: true,
-                                pcurve: Curve2::Spline { knots: vec![0.0, 0.0, 1.0, 1.0], points: vec![wire[i], wire[next]] },
+                                pcurve: Curve2::Spline { knots: vec![0.0, 0.0, 1.0, 1.0], points: vec![wire[i], wire[next]] }.into(),
                             }
                         })
                         .collect();
@@ -980,11 +985,14 @@ mod native_ray {
                 chamfer: None,
             }))),
         };
-        context.faces[0].nurbs = Some(Surface::Spline {
-            u_knots: knots.clone(),
-            v_knots: knots,
-            points: vec![vec![[0.0, 0.0, 1.0], [0.0, 1.0, 1.0]], vec![[1.0, 0.0, 1.0], [1.0, 1.0, 1.0]]],
-        });
+        context.faces[0].nurbs = Some(
+            (Surface::Spline {
+                u_knots: knots.clone(),
+                v_knots: knots,
+                points: vec![vec![[0.0, 0.0, 1.0], [0.0, 1.0, 1.0]], vec![[1.0, 0.0, 1.0], [1.0, 1.0, 1.0]]],
+            })
+            .into(),
+        );
         let scene = Scene::prepare(&rear, &[Some(7)], &[&context], &mut 2_000_000).unwrap();
         assert_eq!(scene.front([-0.1, 0.4, 0.0], [0.0, 0.0, 1.0], [0.0, 10.0], &mut 2_000_000).unwrap(), Front::Unresolved);
     }
@@ -996,7 +1004,7 @@ mod native_ray {
         let shifted = |displacement: f64| {
             let mut context = exact.clone();
             let Loop::Edges { edges } = &mut context.faces[0].loops[0] else { return None };
-            let Curve2::Spline { points, .. } = &mut edges[0].pcurve else { return None };
+            let Curve2::Spline { points, .. } = &mut *edges[0].pcurve else { return None };
             let original = points[0];
             points[0][0] -= original[0].signum() * displacement;
             Some((context, original))
@@ -1033,7 +1041,7 @@ mod native_ray {
         let shifted = |x, y| {
             let mut result = exact.clone();
             let Loop::Edges { edges } = &mut result.faces[0].loops[0] else { panic!("one edge loop") };
-            let Curve2::Spline { points, .. } = &mut edges[0].pcurve else { panic!("a linear pcurve") };
+            let Curve2::Spline { points, .. } = &mut *edges[0].pcurve else { panic!("a linear pcurve") };
             assert_eq!(points[0], [0.0, 0.0]);
             points[0] = [x, y];
             result
@@ -1129,7 +1137,7 @@ fn aligned_to_frame_turns_coaxial_surfaces_onto_one_quarter_grid() {
     let ref_frame = Frame { origin: [0., 0., 0.], x_axis: [1., 0., 0.], y_axis: [0., 1., 0.] };
     // Cone turned 100° about Z with anti-parallel axis (-Z) — as a cone roll's rim wall has.
     let a = 100_f64.to_radians();
-    let (s, c) = a.sin_cos();
+    let (s, c) = a.det_sin_cos();
     let x = [c, s, 0.];
     let y = [s, -c, 0.]; // (-Z) × x
     let rim = Surface::Cone { frame: Frame { origin: [0., 0., 40.], x_axis: x, y_axis: y }, radius_at_origin: 30., half_angle: 0.6 };
@@ -1225,7 +1233,7 @@ fn big_circle_spline(n: usize, p: usize) -> Curve {
     let points = (0..n)
         .map(|i| {
             let t = TAU * (i as f64) / (n as f64);
-            [10.0 * t.cos(), 10.0 * t.sin(), 0.0]
+            [10.0 * t.det_cos(), 10.0 * t.det_sin(), 0.0]
         })
         .collect();
     Curve::Spline { knots, points }
@@ -1587,6 +1595,7 @@ mod segments {
 /// prints, per kind and quantity, the cases whose outcome differs (one gives a value, the other
 /// none), the largest relative difference and how many differ at all.
 mod differential {
+    use cad_geom::det::DetMath;
     use solidcore_ops::eval_curve::ExactCurve;
     use solidcore_ops::eval_surface::{self as ops, ExactSurface};
     use solidcore_record::Vec3;
@@ -1729,7 +1738,7 @@ mod differential {
                     let r = self.range(1.0, 20.0);
                     let cyl = Surface::Cylinder { frame: Frame { origin: [0.0; 3], x_axis: [1., 0., 0.], y_axis: [0., 1., 0.] }, radius: r };
                     let a = self.range(0.0, std::f64::consts::TAU);
-                    let (s, c) = a.sin_cos();
+                    let (s, c) = a.det_sin_cos();
                     let plane = Surface::Plane { origin: [0.0; 3], u_axis: [c, s, 0.0], v_axis: [0.0, 0.0, 1.0] };
                     let near = |h: f64| [r * c * 1.001, r * s * 1.001, h];
                     Curve::SurfaceIntersection {

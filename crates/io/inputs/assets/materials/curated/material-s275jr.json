@@ -1,0 +1,122 @@
+{
+  "id": "material-s275jr",
+  "look": "appearance-steel-satin",
+  "card": {
+    "schema_version": 2,
+    "designation": "S275JR",
+    "family": "metal",
+    "description": "Non-alloy structural steel to EN 10025-2. Arvedi's yield table prints e ≤ 16 and e > 16 columns; the card keeps the e ≤ 16 yield.\nE, ν and α are the values steelconstruction.info states for structural steel; EN 1993-1-1 is the design standard it names. The page cites no clause for them.\nElongation is cited from Salzgitter, which names the sample position \"l/t\". Arvedi prints the same numbers with no direction. The card keeps the first printed band (position l, 3 ≤ s ≤ 25 mm).\nThe density is from the grade's own Ovako Steel Navigator page (variant SB1412, +AR flat bar), a bar product; the other values are from the flat-product sources (Arvedi, Salzgitter) and steelconstruction.info. Ovako's page says its data are general guidance only, with no warranty.",
+    "designations": [
+      "1.0044"
+    ],
+    "sources": [
+      {
+        "id": "S39",
+        "title": "Acciaieria Arvedi, \"Non-alloyed structural steels as per EN10025-2\", live page",
+        "kind": "public_reference",
+        "license": "Facts cited from Acciaieria Arvedi's public page; the page is not copied or redistributed.",
+        "reference": "https://www.arvedi.it/en/acciaieria/products/hot-rolled-steels/non-alloyed-structural-steels-as-per-en-10025-2/"
+      },
+      {
+        "id": "S2",
+        "title": "Salzgitter Flachstahl GmbH, \"Non-alloy structural steels\", live page",
+        "kind": "public_reference",
+        "license": "Facts cited from Salzgitter Flachstahl GmbH's public page; the page is not copied or redistributed.",
+        "reference": "https://www.salzgitter-flachstahl.de/en/products/hot-rolled-products/steel-grades/non-alloy-structural-steels.html"
+      },
+      {
+        "id": "NEW-3",
+        "title": "steelconstruction.info, \"Steel material properties\", live page",
+        "kind": "public_reference",
+        "license": "Facts cited from steelconstruction.info's public page; the page is not copied or redistributed.",
+        "reference": "https://steelconstruction.info/topics/design/steel-material-properties/"
+      },
+      {
+        "id": "NEW-D2",
+        "title": "Ovako AB, Steel Navigator, material data sheet, steel grade \"S275JR\", last revised 31 Jan 2025",
+        "kind": "public_reference",
+        "license": "Facts cited from Ovako AB's public page; the page is not copied or redistributed.",
+        "reference": "https://steelnavigator.ovako.com/steel-grades/s275jr/"
+      }
+    ],
+    "properties": [
+      {
+        "data": {
+          "kind": "yield_strength",
+          "pa": 275000000
+        },
+        "source_id": "S39",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "e ≤ 16 (the page does not define \"e\"); kind \"Yield point\""
+        },
+        "basis": "minimum"
+      },
+      {
+        "data": {
+          "kind": "elongation_break",
+          "ratio": 0.23
+        },
+        "source_id": "S2",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "position l; 3 ≤ s ≤ 25; L0 = 5,65 √S0"
+        },
+        "basis": "minimum"
+      },
+      {
+        "data": {
+          "kind": "elasticity",
+          "model": {
+            "symmetry": "isotropic",
+            "young_modulus_pa": 210000000000,
+            "poisson_ratio": 0.3
+          }
+        },
+        "source_id": "NEW-3",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "basis not stated on the page; no temperature printed for E or ν"
+        }
+      },
+      {
+        "data": {
+          "kind": "thermal_expansion",
+          "per_k": [
+            0.000012,
+            0.000012,
+            0.000012
+          ],
+          "axes": "material123"
+        },
+        "source_id": "NEW-3",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "basis not stated on the page; \"in the ambient temperature range\""
+        }
+      },
+      {
+        "data": {
+          "kind": "density",
+          "kg_m3": 7800
+        },
+        "source_id": "NEW-D2",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "\"Other properties (typical values)\"; no temperature printed; Ovako S275JR grade page (variant SB1412, +AR flat bar)"
+        },
+        "basis": "typical"
+      }
+    ]
+  }
+}

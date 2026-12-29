@@ -91,11 +91,33 @@ deployment. The stable Flatpak repository is not automatically updated with nigh
    format changes of designs (`crates/doc/src/format/pending/*.rs`) and of drawings
    (`crates/doc/src/drawing/format/pending/*.rs`) into each one's next `v<N>/` folder, so the
    release writes and reads those numbers for good, and does nothing for a family with nothing
-   pending. Commit the move with the version files. (CONTRIBUTING.md, "Changing the design
-   file format".)
+   pending. It then folds the kernel's pending result changes
+   (`crates/kernel/src/result_versions/pending/*.txt`) into the `BASE` table of
+   `crates/kernel/src/result_versions.rs`, which leaves every number as it was. Commit both with
+   the version files. (CONTRIBUTING.md, "Changing the design file format" and "Changing a kernel
+   result".)
 4. Run `cargo xtask ci` and the packaging checks in `.github/workflows/packaging-lint.yml`.
    Commit the version files through the normal review flow and land them on `main`.
    Do not use `[skip ci]`. Record the exact commit SHA to release. If it changes, revalidate it.
+5. Open the version PR from the owner's account on a branch named `release-<version>` (for
+   example `release-0.62.0` or `release-0.40.0-rc.4`), cut from current `main` and holding steps 2
+   and 3 and nothing else: any other fix goes in its own PR. Nothing is tested again for it:
+   - On the PR, Select checks replays the release steps on the PR's merge base
+     (`scripts/ci/release_pr.py`) and compares the result with the PR's tree, file by file. The
+     only difference it allows is text that names a moved format file by its new `v<N>/` folder
+     instead of `pending/`. When the tree matches, nothing else runs but the `Release version PR`
+     job, which marks the head as a verified version PR. The title is never read. A PR from
+     another account, a fork or another branch name, or with any other change, runs the normal
+     pull request CI.
+   - The merge batch takes a release PR alone, directly on `main` (`batch/<id>-release-jump`).
+     When the batch is that head on the very `main` it was cut from (a merge commit or a
+     fast-forward; the batch's tree is what is checked), Select checks says so
+     and `ci` passes without running anything: the result is tested `main` plus the deterministic
+     version bump and fold. If `main` moved since the cut, the batch fails and asks for a re-cut:
+     run steps 2 and 3 again on current `main` and push. The release build itself proves it
+     compiles.
+   - The push to `main` that lands it does not test it either; it builds the caches the new
+     Cargo.lock needs (`warm`).
 
 ## Build the draft
 
@@ -219,6 +241,13 @@ change release infrastructure does not itself request publication of the applica
    When the run has pushed and Cloudflare Pages has deployed, `curl -s https://solidcraft.io/download/`
    (no JavaScript) shows the new version in its links. A failed run leaves the site on the older
    release, so check it rather than assume.
+7. Check that the web app's container image followed: `docker.yml` moves `solidcraft-web:latest` to a
+   release when it becomes Latest, and leaves it alone for a pre-release. A release event runs the
+   workflow as it is at the release's tag, so for a tag older than a change to that workflow, move it by hand:
+
+   ```sh
+   gh workflow run docker.yml -R tangency-labs/solidcraft -f tag=v0.70.0 -f latest=true
+   ```
 
 ## Dry runs and retries
 
@@ -235,9 +264,13 @@ for 7 days (`solidcraft-<shortsha>-<platform>`).
 
 - Actions > Test build > Run workflow: a `ref` (default `main`) and a platform (`windows-portable`,
   `linux-appimage`, `macos-dmg` or `all`), or `gh workflow run test-build.yml -f ref=<ref> -f platform=<platform>`.
+  The ref must be a branch or tag of this repository, or a commit already on main or release; a fork
+  PR's commit is refused (use the label).
 - On a pull request, a maintainer adds `build:windows`, `build:linux`, `build:macos` or `build:all`.
-  The PR's head is built (fork PRs too, with no secrets), one comment on the PR is edited with the
-  artifact link and the SHA, and the label comes off so it can be added again.
+  The PR's head is built (fork PRs too) on `pull_request`, so a fork's build has no secrets, a
+  read-only token and only its own PR's cache. Then `test-build-comment.yml` edits one comment on the
+  PR with the artifact link and the SHA, and takes the label off so it can be added again. Read the
+  diff before adding a label: the PR's code runs on our runners.
 
 The packaging is the release's own scripts. The Windows build is just the portable zip
 (`solidcraft.exe` and the CLI), Linux is the x86_64 AppImage, macOS is an ad-hoc signed Apple Silicon
@@ -402,7 +435,8 @@ other asset. Wheel versions follow PEP 440: `0.52.0`, `0.52.0rc1`, and
 `0.52.0.dev<date><run><attempt>` for a nightly.
 
 `pypi.yml` uploads the release's wheel with PyPI trusted publishing, so no token is stored.
-Publishing a pre-release sends its wheels to TestPyPI only. The release reaches PyPI when it becomes
+Publishing a pre-release sends its wheels to TestPyPI only, once the repository variable
+`TESTPYPI_PUBLISH` is `true` (step 4 below). The release reaches PyPI when it becomes
 a full release: flipping the pre-release to a release (or publishing one as a release) uploads its
 wheels to PyPI with no manual run, and the flip doesn't upload to TestPyPI again. A pre-release
 never goes to PyPI. Like `winget.yml`, an event made with `GITHUB_TOKEN` (every nightly) doesn't
@@ -427,6 +461,7 @@ The workflow does nothing until the owner turns it on, once:
    from its tag, so releases are unaffected. Requiring a reviewer on `pypi` adds a manual approval
    before each upload.
 3. Set the repository variable: `gh variable set PYTHON_PUBLISH -R tangency-labs/solidcraft --body true`.
+4. For TestPyPI, once its trusted publisher exists: `gh variable set TESTPYPI_PUBLISH -R tangency-labs/solidcraft --body true`.
 
 A platform wheel holds the whole `solidcraft-cli`. PyPI's default limit is 100 MB per file, and the
 macOS binary may come close to it: the `python` job's log lists every wheel's size. If one

@@ -33,5 +33,6 @@ The kernel is `solidcore/`. Where code goes is in `.agents/skills/solidcraft-lay
 
 ## The PR
 - A kernel result change is not a changed default: write `Changes a default: no`.
+- Another result raises its family's number: add `crates/kernel/src/result_versions/pending/<family>-<slug>.txt` with one line, `<family>: <why>`. Never edit the table.
 - Give expected and measured values, and the unit or rig results before and after.
 - Follow `solidcore/AGENTS.md` and its reference docs for the area.

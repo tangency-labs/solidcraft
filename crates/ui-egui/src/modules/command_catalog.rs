@@ -70,6 +70,10 @@ pub(super) fn label(source: &str, resolved: &str) -> Text {
 }
 
 fn heading(app: &SolveApp, name: &str) -> Text {
+    // A tab the person renamed reads as its tab does.
+    if let Some(given) = app.toolbar_custom.tab_names.get(name) {
+        return Text::User(given.clone());
+    }
     let raw = workspace::tab_label(name);
     let caption = toolbar::ribbon_label(app, name);
     catalog_label(&workspace::word_cased(raw), &caption).unwrap_or_else(|| label(raw, &caption))
@@ -160,6 +164,8 @@ struct TabLayout {
     tab: Option<&'static str>,
     active_component: bool,
     editing: bool,
+    /// Annotate mode is open: the Annotate tab's Finish and Cancel show (#28812).
+    annotating: bool,
     sheet_views: bool,
     legacy_surface: bool,
     construction_lines: bool,
@@ -182,6 +188,7 @@ impl TabLayout {
             tab,
             active_component: toolbar::panel_shown(app, "MODEL", "ACTIVE COMPONENT"),
             editing: toolbar::panel_shown(app, "MODEL", "FINISH EDITING"),
+            annotating: toolbar::panel_shown(app, "ANNOTATE", "FINISH ANNOTATE"),
             sheet_views: tab == Some("DRAWING LAYOUT") && workspace::sheet_body(app).is_some(),
             legacy_surface: p.legacy_surface_toolbar,
             construction_lines: p.sketch_construction_lines,
@@ -207,6 +214,8 @@ struct CachedTab {
     profile: String,
     variants: crate::sketch_families::Choices,
     bindings: BTreeMap<String, Vec<String>>,
+    /// Where the view is and the shortcut preferences the shown keys depend on (#35620).
+    keys: crate::keymap::KeyContext,
     customization: toolbar_custom::ToolbarCustom,
     commands: Commands,
     description: Arc<Described>,
@@ -219,6 +228,7 @@ impl CachedTab {
             && self.profile == app.preferences.keyboard_profile
             && self.variants == app.preferences.sketch_variants
             && self.bindings == app.keymap.custom
+            && self.keys == crate::keymap::KeyContext::read(app)
             && self.customization.panels == app.toolbar_custom.panels
             && self.customization.small == app.toolbar_custom.small
             && self.customization.menus == app.toolbar_custom.menus
@@ -270,7 +280,9 @@ impl<'a> Section<'a> {
                 // The compact button face can omit part of the command name. Its
                 // tooltip and accessible name still identify the complete command.
                 help: (source != info.label).then(|| label(info.label, self.app.tr_command(command.id, info.label))),
-                shortcut: if place == RibbonPlace::Menu {
+                // A split button's primary action follows the remembered sketch variant.
+                // Show the key that starts it, just as its menu row does.
+                shortcut: if place == RibbonPlace::Menu || (place == RibbonPlace::Button && owner.is_some()) {
                     crate::keymap::display_starting(self.app, command.id)
                 } else {
                     crate::keymap::display_for(self.app, command.id)
@@ -544,6 +556,7 @@ impl Module<SolveApp> for CommandCatalog {
             profile: app.preferences.keyboard_profile.clone(),
             variants: app.preferences.sketch_variants.clone(),
             bindings: app.keymap.custom.clone(),
+            keys: crate::keymap::KeyContext::read(app),
             customization: app.toolbar_custom.clone(),
         });
         description
@@ -674,6 +687,43 @@ mod tests {
         assert!(find(&full.modules[0].root, "catalog/model").is_some());
         workspace::enter(&mut h.app, "render").unwrap();
         assert!(find(&next_ribbon(&mut h).root, "catalog/render/jobs/render.start").is_some());
+    }
+
+    /// #35620: the keys the ribbon shows depend on where the view is and on Keep model keys out of
+    /// sketches, so the cached tab is rebuilt when either changes, as it is for a rebinding.
+    #[test]
+    fn ribbon_keys_follow_the_open_sketch_and_the_keep_model_keys_preference() {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        let id = "catalog/model/create/solid.extrude";
+        assert_eq!(action(&next_ribbon(&mut h), id).shortcut.as_deref(), Some("E"));
+        h.app.run("sketch.create", serde_json::json!({"plane":"XY"})).unwrap();
+        h.app.ui.tab = "MODEL".into();
+        assert_eq!(action(&next_ribbon(&mut h), id).shortcut.as_deref(), Some("E"), "E still extrudes from a sketch");
+        h.app.preferences.sketch_keys_only = true;
+        assert_eq!(action(&next_ribbon(&mut h), id).shortcut, None, "the preference keeps E out of the sketch");
+        h.app.preferences.sketch_keys_only = false;
+        assert_eq!(action(&next_ribbon(&mut h), id).shortcut.as_deref(), Some("E"));
+    }
+
+    #[test]
+    fn ribbon_split_tooltip_follows_the_key_that_starts_the_selected_variant() {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.run("sketch.create", serde_json::json!({"plane":"XY"})).unwrap();
+        h.settle();
+        let first = "sketch.rectangle.two_point";
+        let selected = "sketch.rectangle.three_point";
+        h.app.preferences.sketch_variants.remember(selected);
+        let id = "catalog/sketch/create/sketch.rectangle.three_point:split:sketch.rectangle.two_point:primary";
+        assert_eq!(action(&next_ribbon(&mut h), id).shortcut.as_deref(), Some("R"));
+        h.app.keymap.custom.insert(first.into(), vec!["F9".into()]);
+        assert_eq!(action(&next_ribbon(&mut h), id).shortcut.as_deref(), Some("F9"));
+        h.app.preferences.shortcut_starts_listed_tool = true;
+        assert_eq!(action(&next_ribbon(&mut h), id).shortcut, None);
+        h.app.preferences.shortcut_starts_listed_tool = false;
+        crate::keymap::bind(&mut h.app, selected, "G", true).unwrap();
+        assert_eq!(action(&next_ribbon(&mut h), id).shortcut.as_deref(), Some("G"));
     }
 
     #[test]

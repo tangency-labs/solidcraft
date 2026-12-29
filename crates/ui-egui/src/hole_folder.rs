@@ -5,6 +5,7 @@
 //! it on its own does.
 
 use serde_json::{Value, json};
+use solidcraft_engine::doc::ids::ObjectId;
 
 use crate::SolveApp;
 use crate::dialogs::Dialog;
@@ -15,7 +16,7 @@ const OPENED: &str = "hole_folder_opened";
 
 /// The holes of folder `id`, in History order, when it (with the folders inside it) holds holes
 /// only and no joints.
-pub(crate) fn holes(app: &SolveApp, id: u64) -> Option<Vec<u64>> {
+pub(crate) fn holes(app: &SolveApp, id: ObjectId) -> Option<Vec<u64>> {
     let doc = &app.session.doc;
     let mut pending = vec![id];
     let mut seen = std::collections::BTreeSet::new();
@@ -48,18 +49,36 @@ pub(crate) fn active(d: &Dialog) -> bool {
 /// How many holes the open folder dialog edits, and the folder's name.
 pub(crate) fn summary(app: &SolveApp, d: &Dialog) -> Option<(usize, String)> {
     let folder = d.extra.get(FOLDER)?;
-    let id = folder.get("group").and_then(Value::as_u64)?;
+    let id = folder.get("group").and_then(ObjectId::from_json)?;
     let count = folder.get("holes").and_then(Value::as_array).map_or(0, Vec::len);
     let name = app.session.doc.timeline_groups.iter().find(|group| group.id == id).map(|group| group.name.clone())?;
     Some((count, name))
 }
 
 /// Open the Hole dialog for every hole in folder `id`.
-pub(crate) fn open(app: &mut SolveApp, id: u64) -> Result<(), String> {
+pub(crate) fn open(app: &mut SolveApp, id: ObjectId) -> Result<(), String> {
     let ids = holes(app, id).ok_or("the folder holds something other than holes")?;
     let first = *ids.first().ok_or("the folder holds no holes")?;
     crate::dialogs::cancel(app);
     let mut d = crate::dialogs::for_feature(app, first, None).ok_or("the hole can't be edited here")?;
+    // It opens as a clearance hole only when every hole is one (#17948): a new bolt size, fit or
+    // head then goes to each as the bolt it is sized for. A hole made from its numbers (or a
+    // tapped one) would keep them and take the size as a record only, so a folder with any such
+    // hole opens from the first hole's numbers, as Edit Hole opened every hole before.
+    let all_clearance = ids.iter().all(|id| {
+        matches!(
+            app.session.doc.feature(*id).map(|f| &f.kind),
+            Some(solidcraft_engine::doc::FeatureKind::Hole { clearance: Some(_), thread: None, .. })
+        )
+    });
+    if !all_clearance && let crate::dialogs::Kind::Hole { opts, .. } = &mut d.kind {
+        opts.clearance = false;
+        opts.clearance_diameter = None;
+        opts.clearance_follows = None;
+        opts.head = 0;
+        opts.head_filled = None;
+        opts.recess_record = None;
+    }
     d.editing = None;
     d.inputs.clear();
     d.active = 0;
@@ -88,8 +107,21 @@ pub(crate) fn commands(app: &SolveApp, d: &Dialog, edited: Vec<(String, Value)>)
     let Some(opened) = d.extra.get(OPENED) else { return Ok(edited) };
     let edited = hole_params(&edited)?;
     let (Some(opened), Some(edited)) = (opened.as_object(), edited.as_object()) else { return Err("the hole's fields are not a map".into()) };
-    let changed: Vec<(&String, Option<&Value>)> =
-        opened.keys().chain(edited.keys()).filter(|key| opened.get(*key) != edited.get(*key)).map(|key| (key, edited.get(key))).collect();
+    // A bolt the first hole follows as a text parameter is sent written out once a screw head is
+    // chosen (#36051): that is no new bolt size, and each hole keeps its own (below).
+    let written_out = match &d.kind {
+        crate::dialogs::Kind::Hole { opts, .. } => opts.clearance_follows.as_ref().is_some_and(|(given, size)| {
+            opened.get("clearance").and_then(Value::as_str) == Some(given.as_str())
+                && edited.get("clearance").and_then(Value::as_str) == Some(size.as_str())
+        }),
+        _ => false,
+    };
+    let changed: Vec<(&String, Option<&Value>)> = opened
+        .keys()
+        .chain(edited.keys())
+        .filter(|key| opened.get(*key) != edited.get(*key) && !(written_out && key.as_str() == "clearance"))
+        .map(|key| (key, edited.get(key)))
+        .collect();
     let ids: Vec<u64> = d
         .extra
         .get(FOLDER)
@@ -120,6 +152,37 @@ pub(crate) fn commands(app: &SolveApp, d: &Dialog, edited: Vec<(String, Value)>)
                     params.remove(*key);
                 }
             }
+        }
+        // A clearance hole's screw head sits only in its own recess (#17948). A folder opened
+        // from numbers (a mixed one) that changes the Hole Type takes the head off: the folder's
+        // own numbers size the new recess, and the hole keeps its bolt size and fit.
+        let fits = |head: &str| match params.get("type").and_then(Value::as_str) {
+            None => true,
+            Some("counterbore") => crate::dialogs_hole::head_hole_kind(head) == 1,
+            Some("countersink") => crate::dialogs_hole::head_hole_kind(head) == 2,
+            Some(_) => false,
+        };
+        if params.get("head").and_then(Value::as_str).is_some_and(|head| !fits(head)) {
+            params.remove("head");
+        }
+        // A head sizes its recess for the bolt as it is now (#36051): a hole that follows a text
+        // parameter takes the size it comes to, written out, as the dialog sends it for one hole.
+        if params.contains_key("head")
+            && let Some(bolt) = params.get("clearance").and_then(Value::as_str)
+            && !solidcraft_engine::doc::hole_clearance::is_written_size(bolt)
+        {
+            let doc = &app.session.doc;
+            let now = doc
+                .hole_bolt_size(bolt, &doc.param_values().0)
+                .ok()
+                .and_then(|now| solidcraft_engine::doc::hole_clearance::clearance_size_name(&now));
+            let now = now.ok_or_else(|| format!("`{bolt}` comes to no bolt size from M1.6 to M64, so no screw head can size the recess"))?;
+            params.insert("clearance".into(), json!(now));
+        }
+        // A modelled thread sets its own wall and takes no allowance, as the dialog leaves it out
+        // for one such hole: the folder's allowance goes to the others.
+        if params.get("modeled").and_then(Value::as_bool) == Some(true) && params.contains_key("thread") {
+            params.remove("allowance");
         }
         out.push((cmd, redefine));
     }

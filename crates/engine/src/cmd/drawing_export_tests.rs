@@ -150,6 +150,39 @@ fn a_title_blocks_text_is_written_as_filled_outlines() {
     assert_eq!(png, scene_png(&s, sheet, PngOptions { dpi: 50.0, colour: PngColour::Grey }));
 }
 
+/// A drawing held until it is updated is read as the sheet page shows it, but an export never goes
+/// without a text whose font the window is still searching for. The character is this test's alone.
+#[test]
+fn a_held_drawings_export_waits_for_a_texts_font() {
+    let (mut s, sheet, _) = front_and_top();
+    let block = serde_json::to_value(solidcraft_geom::title_block::default_block()).unwrap();
+    run(&mut s, "drawing.sheet.set", json!({"sheet": ids::encode(sheet), "title_block": block}));
+    run(&mut s, "drawing.set", json!({"updates": "deferred"}));
+    let hold = solidcraft_sketch::fallback::gate::hold('\u{31f0}');
+    run(&mut s, "drawing.sheet.set", json!({"sheet": ids::encode(sheet), "title_block_overrides": {"title": "Plate \u{31f0}"}}));
+    // Its views are drawn: only the text is left to wait for.
+    run(&mut s, "drawing.update", json!({}));
+    let svg = exported(&mut s, json!({"sheet": ids::encode(sheet)}));
+    drop(hold);
+    assert_eq!(String::from_utf8(svg).unwrap(), String::from_utf8(scene_svg(&s, sheet)).unwrap());
+}
+
+/// The same for a dimension's text in such a drawing.
+#[test]
+fn a_held_drawings_export_waits_for_a_dimensions_font() {
+    let (mut s, sheet, [front, _]) = front_and_top();
+    run(&mut s, "drawing.set", json!({"updates": "deferred"}));
+    let hold = solidcraft_sketch::fallback::gate::hold('\u{31f1}');
+    let p = json!({"view": ids::encode(front), "kind": {"length": {"edge": [50, 0, 20]}}});
+    let added = run(&mut s, "drawing.dimension.add", p)["dimension"].clone();
+    run(&mut s, "drawing.dimension.edit", json!({"dimension": added, "set": {"override_text": "\u{31f1} 100"}}));
+    // Its views are drawn: only the text is left to wait for.
+    run(&mut s, "drawing.update", json!({}));
+    let svg = exported(&mut s, json!({"sheet": ids::encode(sheet)}));
+    drop(hold);
+    assert_eq!(String::from_utf8(svg).unwrap(), String::from_utf8(scene_svg(&s, sheet)).unwrap());
+}
+
 /// With a path the file holds the same SVG and the reply names it instead.
 #[test]
 fn a_path_gets_the_svg_written_to_it() {
@@ -164,6 +197,25 @@ fn a_path_gets_the_svg_written_to_it() {
         (Some(path.as_str()), None, Some(written.len() as u64)),
         "{reply}"
     );
+}
+
+#[test]
+fn a_new_sheet_file_does_not_replace_an_existing_destination() {
+    let (mut s, sheet, _) = front_and_top();
+    let folder = Folder::new("drawing-export-new-file");
+    let path = folder.path("sheet.svg");
+    let sheet = ids::encode(sheet);
+    assert!(refused(&mut s, json!({"sheet": sheet, "new_file": true})).contains("needs a `path`"));
+
+    std::fs::write(&path, b"keep this file").unwrap();
+    refused(&mut s, json!({"sheet": sheet, "path": path, "new_file": true}));
+    assert_eq!(std::fs::read(&path).unwrap(), b"keep this file");
+    // Existing callers still replace the path they selected.
+    run(&mut s, CMD, json!({"sheet": sheet, "path": path}));
+    let expected = std::fs::read(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    run(&mut s, CMD, json!({"sheet": sheet, "path": path, "new_file": true}));
+    assert_eq!(std::fs::read(&path).unwrap(), expected);
 }
 
 /// A PNG export stopped part way (the window's background export, cancelled once its first band is
@@ -216,6 +268,103 @@ fn a_view_with_hidden_lines_exports_dashed() {
     // round caps (`Dashes::under_round_caps`).
     assert_eq!(svg.matches("stroke-dasharray=\"2.75 1\" stroke-dashoffset=\"3.625\"").count(), 7, "{svg}");
     assert_eq!(svg.as_bytes(), scene_svg(&s, sheet).as_slice());
+    // A file's lines are black unless asked for by kind (#18991): `lines: kinds` draws each hidden
+    // line in the hidden lines' colour (#18989), with the same dashes. A print is black too.
+    let [r, g, b] = solidcraft_io::paper::SheetLines::LIGHT.hidden;
+    let hidden = format!("stroke=\"#{r:02X}{g:02X}{b:02X}\" stroke-width");
+    assert_eq!(svg.matches(&hidden).count(), 0, "black when not asked: {svg}");
+    let kinds = run(&mut s, CMD, json!({"sheet": ids::encode(sheet), "lines": "kinds"}))["svg"].as_str().unwrap().to_string();
+    let dashed = "stroke-dasharray=\"2.75 1\" stroke-dashoffset=\"3.625\"";
+    assert_eq!((kinds.matches(&hidden).count(), kinds.matches(dashed).count()), (7, 7), "kinds keeps the same dashes: {kinds}");
+    assert_eq!(run(&mut s, CMD, json!({"sheet": ids::encode(sheet), "lines": "black"}))["svg"].as_str(), Some(svg));
+    let print: crate::schema::drawing_export::PrintParams = serde_json::from_value(json!({"path": "Drawing.pdf"})).unwrap();
+    assert_eq!(print.lines, crate::schema::drawing_export::ExportLines::Black, "a print's lines are black when not asked");
+    assert!(refused(&mut s, json!({"sheet": ids::encode(sheet), "lines": "blue"})).contains("lines"));
+    // Your own hidden line colour (Preferences › Design › Drawings) in place of ours, by kind of line;
+    // none in black, chosen or by default.
+    let colours = json!({"hidden": [0x12, 0x34, 0x56]});
+    let mine = json!({"sheet": ids::encode(sheet), "lines": "kinds", "line_colours": colours.clone()});
+    let chosen = run(&mut s, CMD, mine)["svg"].as_str().unwrap().to_string();
+    assert_eq!((chosen.matches("stroke=\"#123456\" stroke-width").count(), chosen.matches(&hidden).count()), (7, 0), "{chosen}");
+    for lines in [json!("black"), Value::Null] {
+        let mut params = json!({"sheet": ids::encode(sheet), "line_colours": colours.clone()});
+        if !lines.is_null() {
+            params["lines"] = lines;
+        }
+        assert!(!run(&mut s, CMD, params)["svg"].as_str().unwrap().contains("#123456"));
+    }
+    assert!(refused(&mut s, json!({"sheet": ids::encode(sheet), "line_colours": {"ink": [0, 0, 0]}})).contains("ink"));
+}
+
+/// A hole through a slot whose floor leans 2.5 µm over its 6.2 mm width meets it in a long, nearly
+/// straight piece of ellipse. Once the bar is turned and moved, its iso view used to take that piece
+/// for an arc of a circle far off the sheet and refuse the whole sheet ("non-finite or excessive
+/// coordinate", #33502); it is drawn with the rest.
+#[test]
+fn an_iso_view_of_a_hole_meeting_a_slightly_leaning_floor_exports() {
+    let mut s = Session::default();
+    let floor = json!([
+        [-3.10294, 8.3],
+        [3.102941171047, 8.299997522549],
+        [3.102941171047, 13],
+        [4, 13],
+        [4, 15],
+        [15, 15],
+        [15, -15],
+        [-15, -15],
+        [-15, 15],
+        [-4, 15],
+        [-4, 13],
+        [-3.10294, 13]
+    ]);
+    for (command, params) in [
+        ("sketch.create", json!({"plane": "XY", "name": "S1"})),
+        ("sketch.line", json!({"points": floor, "closed": true})),
+        ("sketch.finish", json!({})),
+        ("solid.extrude", json!({"sketch": "S1", "profiles": [0], "distance": 580, "direction": "symmetric", "body_name": "B"})),
+        ("sketch.create", json!({"plane": "YZ", "name": "S2"})),
+        ("sketch.circle.center", json!({"center": [0.023, 240], "radius": 10.5})),
+        ("sketch.finish", json!({})),
+        ("solid.extrude", json!({"sketch": "S2", "profiles": [0], "distance": 40, "direction": "symmetric", "operation": "cut"})),
+        ("solid.move", json!({"bodies": ["B"], "matrix": [0, 1, 0, 0, 0, 0, 1, 0, 1, 0, 0, 0]})),
+        ("solid.move", json!({"bodies": ["B"], "translate": [1350, 320, 760]})),
+        ("drawing.create", json!({})),
+        ("drawing.view.base", json!({"view": "iso", "scale": "1:5", "position_mm": [200, 150], "sheet": "Sheet 1"})),
+    ] {
+        run(&mut s, command, params);
+    }
+    let reply = run(&mut s, CMD, json!({"sheet": "Sheet 1"}));
+    let statuses: Vec<_> = reply["views"].as_array().unwrap().iter().map(|v| v["status"].clone()).collect();
+    assert_eq!(statuses, [json!("drawn")], "{reply}");
+}
+
+/// #34580: a full section view of a part with a modelled internal thread whose cutting line is
+/// slightly off the thread axis (e.g. 0.1 mm or 0.5 mm over 90 mm, or 1 mm over 200 mm) must
+/// still draw and export instead of failing with "paper scene: non-finite or excessive coordinate".
+#[test]
+fn a_section_view_slightly_off_axis_on_a_modeled_internal_thread_exports() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"diameter": 30, "height": 25, "base": [0, 0, 0], "body_name": "Plug"}));
+    run(&mut s, "solid.cylinder", json!({"diameter": 8.5, "height": 27, "base": [0, 0, -1], "operation": "cut", "targets": ["Plug"]}));
+    run(&mut s, "solid.thread", json!({"face": [4.25, 0, 12], "designation": "M10", "modeled": true}));
+    run(&mut s, "drawing.create", json!({}));
+    for (label, pts) in [
+        ("vertical", json!([[0.0, -100.0], [0.0, 100.0]])),
+        ("0.01/90", json!([[0.0, -45.0], [0.01, 45.0]])),
+        ("0.1/90", json!([[0.0, -45.0], [0.1, 45.0]])),
+        ("0.5/90", json!([[0.0, -45.0], [0.5, 45.0]])),
+        ("1/200", json!([[0.0, -100.0], [1.0, 100.0]])),
+        ("2/90", json!([[0.0, -45.0], [2.0, 45.0]])),
+        ("10/90", json!([[0.0, -45.0], [10.0, 45.0]])),
+    ] {
+        let sheet = run(&mut s, "drawing.sheet.add", json!({}))["sheet"].clone();
+        let base = run(&mut s, "drawing.view.base", json!({"sheet": sheet, "view": "front", "scale": "1:1", "position_mm": [110, 150]}));
+        let line = json!({"kind": "full", "points": pts, "arrows": "right"});
+        run(&mut s, "drawing.view.section", json!({"parent": base["view"], "line": line, "place": {"at": [110, 70]}}));
+        let reply = run(&mut s, CMD, json!({"sheet": sheet}));
+        let statuses: Vec<_> = reply["views"].as_array().unwrap().iter().map(|v| v["status"].clone()).collect();
+        assert_eq!(statuses, [json!("drawn"), json!("drawn")], "tilt {label}: {reply}");
+    }
 }
 
 /// An offset section cuts on both parallel legs. The front view's horizontal axis is model X,
@@ -254,6 +403,37 @@ fn a_sheet_with_an_offset_section_exports_both_cuts() {
         let hatch = hatches.iter().find(|h| h["body"] == body).unwrap();
         assert!(hatch["strokes"].as_u64().is_some_and(|n| n > 0), "{hatch}");
     }
+}
+
+/// A half section exports and is drawn (#13046): the line cuts along Z = 10 to X = 20 and turns up,
+/// so the section looks down on the box's left half cut, hatched, and its right half whole.
+#[test]
+fn a_sheet_with_a_half_section_exports_its_one_cut() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 20, "height": 20, "body_name": "Block"}));
+    run(&mut s, "drawing.create", json!({}));
+    let sheet = s.drawing("test").unwrap().sheets[0].id;
+    let front = run(&mut s, "drawing.view.base", json!({"sheet": ids::encode(sheet), "view": "front", "scale": "1:1", "position_mm": [150, 150]}));
+    let section = run(
+        &mut s,
+        "drawing.view.section",
+        json!({
+            "parent": front["view"],
+            "line": {"kind": "half", "points": [[-10, 10], [20, 10], [20, 30]], "arrows": "right"},
+            "place": {"at": [150, 90]},
+        }),
+    );
+    let params = json!({"sheet": ids::encode(sheet)});
+    let exported = run(&mut s, CMD, params.clone());
+    let view = exported["views"].as_array().unwrap().iter().find(|v| v["view"] == section["view"]).unwrap();
+    assert_eq!(view["status"], "drawn", "{view}");
+    assert_eq!(exported["svg"].as_str().unwrap().as_bytes(), scene_svg(&s, sheet).as_slice());
+
+    let scene = run(&mut s, "drawing.scene", params);
+    let view = scene["views"].as_array().unwrap().iter().find(|v| v["view"] == section["view"]).unwrap();
+    let hatches = view["hatches"].as_array().unwrap();
+    assert_eq!(hatches.len(), 1, "{view}");
+    assert!(hatches[0]["body"] == "Block" && hatches[0]["strokes"].as_u64().is_some_and(|n| n > 0), "{view}");
 }
 
 /// An outline edge of a section, in the model: whether it runs level on paper, its midpoint
@@ -339,6 +519,7 @@ fn a_lost_edge_is_excused_by_its_length_against_the_tolerance() {
     assert_eq!(unexcused_losses(&all, &[edge(true, 0.0, 0.0, 0.3)], tol, size), all.to_vec());
 }
 
+#[cfg(feature = "solidcore")]
 /// An offset section of a box is cut exactly, closed with the view saying so, or refused in
 /// words, at every part size and jog, and never drawn as less than it is with nothing said.
 ///
@@ -822,9 +1003,6 @@ fn a_sheet_with_an_offset_section_draws_only_the_jog_beside_a_blind_pocket() {
 /// The cubic side of a 100 × 40 × 1 mm plate's round lies a little off its circular rims.
 #[test]
 fn a_thin_section_across_a_spline_round_fills_and_exports() {
-    use solidcraft_geom::Region2Geom;
-    use solidcraft_geom::paper::{Item, ObjectKind};
-
     let folder = Folder::new("drawing-thin-section-spline-round");
     let step = folder.path("plate.step");
     std::fs::write(&step, include_bytes!("../../../../tests/step-regressions/thin_plate_spline_round.step")).unwrap();
@@ -838,14 +1016,26 @@ fn a_thin_section_across_a_spline_round_fills_and_exports() {
         "drawing.view.section",
         json!({"parent": std["top"], "line": {"kind": "full", "points": [[-10, 37], [110, 37]], "arrows": "left"}}),
     );
-    let reply = run(&mut s, "drawing.scene", json!({"sheet": "Sheet 1"}));
+    let (solid, pdf, dxf) = thin_section_exports(&mut s, &section, false);
+    assert_eq!(solid, 0);
+    run(&mut s, "drawing.view.edit", json!({"view": section["view"], "set": {"hatch_thin_faces": true}}));
+    let (strokes, hatched_pdf, hatched_dxf) = thin_section_exports(&mut s, &section, true);
+    assert_eq!((hatched_pdf, hatched_dxf), (pdf + strokes, dxf + strokes));
+}
+
+/// Compare the number of new strokes in both vector exports with the sheet's hatching.
+fn thin_section_exports(s: &mut Session, section: &Value, lines: bool) -> (usize, usize, usize) {
+    use solidcraft_geom::Region2Geom;
+    use solidcraft_geom::paper::{Item, ObjectKind};
+
+    let reply = run(s, "drawing.scene", json!({"sheet": "Sheet 1"}));
     let view = reply["views"].as_array().unwrap().iter().find(|v| v["view"] == section["view"]).unwrap();
     assert_eq!(view["status"], "drawn", "{view}");
-    assert_eq!(view["hatches"][0]["filled"], true, "{view}");
+    assert_eq!(view["hatches"][0]["filled"], !lines, "{view}");
 
     let sheet = s.drawing("test").unwrap().sheets[0].id;
     let id = ids::decode(section["view"].as_str().unwrap()).unwrap();
-    let scene = sheet_scene(&s, sheet);
+    let scene = sheet_scene(s, sheet);
     let group = scene.groups.iter().find(|g| g.object == id && g.kind == ObjectKind::View).unwrap();
     let fills: Vec<_> = group
         .items
@@ -855,16 +1045,35 @@ fn a_thin_section_across_a_spline_round_fills_and_exports() {
             _ => None,
         })
         .collect();
-    assert_eq!(fills.len(), 1);
     // The cut is a 1 mm tall rectangle ending where y = 37 meets the r = 10 round centered at (90, 30).
     let expected_area = 90.0 + 51.0_f64.sqrt();
-    let area = fills[0].area();
-    assert!((area - expected_area).abs() < 1e-4, "filled area {area} mm², expected {expected_area} mm²");
+    let area = if lines {
+        use crate::drawing_view::{drawn_view, hatches, measured, shown, view_frame};
 
-    let pdf = exported(&mut s, json!({"sheet": "Sheet 1", "format": "pdf"}));
+        assert!(fills.is_empty());
+        assert!(view["hatches"][0]["strokes"].as_u64().is_some_and(|n| n > 0), "{view}");
+        // Strokes carry no area in the paper scene. Measure the projected section that supplied them.
+        let section = drawn_view(s, s.drawing("test").unwrap(), id).unwrap();
+        let source = shown(s);
+        let (set, extents) = measured(&source, &section).unwrap();
+        let frame = view_frame(&section, &extents, cad_values::Vec2::ZERO, "test").unwrap();
+        let hatch = hatches(&set, section.cut.as_ref().unwrap(), &frame, section.line_group.value);
+        assert_eq!(hatch.bodies.len(), 1);
+        assert_eq!(hatch.bodies[0].regions.len(), 1);
+        hatch.bodies[0].regions[0].area()
+    } else {
+        assert_eq!(fills.len(), 1);
+        fills[0].area()
+    };
+    assert!((area - expected_area).abs() < 1e-4, "section area {area} mm², expected {expected_area} mm²");
+
+    let pdf = exported(s, json!({"sheet": "Sheet 1", "format": "pdf"}));
     assert!(pdf.starts_with(b"%PDF-"));
-    let dxf = exported(&mut s, json!({"sheet": "Sheet 1", "format": "dxf"}));
-    solidcraft_io::read_dxf_file(std::str::from_utf8(&dxf).unwrap()).unwrap();
+    let dxf = exported(s, json!({"sheet": "Sheet 1", "format": "dxf"}));
+    let dxf = solidcraft_io::read_dxf_file(std::str::from_utf8(&dxf).unwrap()).unwrap();
+    let thin = dxf.entities().iter().filter(|entry| dxf.layer(entry.layer()).unwrap().name() == "THIN").count();
+    let pdf_strokes = pdf_pages(&pdf)[0].1.lines().filter(|line| *line == "S").count();
+    (view["hatches"][0]["strokes"].as_u64().unwrap() as usize, pdf_strokes, thin)
 }
 
 /// Intersect the rendered hatch strokes with two horizontal lines through a blind pocket.
@@ -1053,6 +1262,66 @@ fn a_sheet_with_an_offset_section_keeps_a_jog_beside_an_uncut_front_wall() {
         assert_eq!(upright.len(), expected_x.len(), "block y-width {width}: {upright:?}");
         assert!(upright.iter().zip(expected_x).all(|(a, b)| (a - b).abs() < EPS), "block y-width {width}: {upright:?}");
     }
+}
+
+/// Sections that show their cut faces alone (#37702) reach every vector export as the sheet draws them:
+/// on the 80 x 16 x 10 mm bar at 1:1, the four sides of the revolved 16 x 10 mm face about its line and
+/// of the removed one at its place, both hatched, with none of the bar behind either. SVG is the scene
+/// as written; the DXF holds each side where it lies on the sheet, the revolved ones on the thin layer;
+/// the PDF gains a stroke for each side and hatch line.
+#[test]
+fn a_sheet_with_cut_only_sections_exports_their_faces() {
+    use solidcraft_geom::paper::{Item, ObjectKind};
+    use solidcraft_io::DxfShape;
+
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 80, "width": 16, "height": 10, "center": [0, 0, 0], "body_name": "Bar"}));
+    run(&mut s, "drawing.create", json!({}));
+    let sheet = s.drawing("test").unwrap().sheets[0].id;
+    let named = ids::encode(sheet);
+    let front = run(&mut s, "drawing.view.base", json!({"sheet": named, "view": "front", "scale": "1:1", "position_mm": [210, 148.5]}));
+    let strokes = |s: &mut Session| {
+        let pdf = exported(s, json!({"sheet": named, "format": "pdf"}));
+        pdf_pages(&pdf)[0].1.lines().filter(|line| *line == "S").count()
+    };
+    let before = strokes(&mut s);
+    let line = json!({"kind": "full", "points": [[210, 135], [210, 160]], "arrows": "right"});
+    let revolved = run(&mut s, "drawing.view.section", json!({"parent": front["view"], "line_mm": line, "cut_only": "revolved"}));
+    let drawn = |s: &Session, view: &Value| {
+        let id = ids::decode(view["view"].as_str().unwrap()).unwrap();
+        let scene = sheet_scene(s, sheet);
+        let group = scene.groups.iter().find(|g| g.object == id && g.kind == ObjectKind::View).unwrap();
+        group.items.iter().filter(|item| matches!(item, Item::Stroke { .. })).count()
+    };
+    let one = drawn(&s, &revolved);
+    assert!(one > 4, "four sides and hatching: {one}");
+    // Revolved, it has no letter and no cutting line, so its own strokes are all that is new.
+    assert_eq!(strokes(&mut s), before + one);
+
+    let place = json!({"at": [320, 100]});
+    let removed = run(&mut s, "drawing.view.section", json!({"parent": front["view"], "line_mm": line, "cut_only": "removed", "place": place}));
+    assert_eq!(drawn(&s, &removed), one, "the same face, hatched the same way");
+    let reply = run(&mut s, CMD, json!({"sheet": named}));
+    assert_eq!(reply["svg"].as_str().map(str::as_bytes), Some(scene_svg(&s, sheet).as_slice()));
+    for view in reply["views"].as_array().unwrap() {
+        assert_eq!(view["status"], "drawn", "{view}");
+    }
+
+    let dxf = exported(&mut s, json!({"sheet": named, "format": "dxf"}));
+    let dxf = solidcraft_io::read_dxf_file(std::str::from_utf8(&dxf).unwrap()).unwrap();
+    let sides = |low: [f64; 2], high: [f64; 2]| {
+        let on = |v: f64, a: f64, b: f64| (v - a).abs() < 1e-6 || (v - b).abs() < 1e-6;
+        let corner = |p: solidcraft_kernel::api::Vec2| on(p.x, low[0], high[0]) && on(p.y, low[1], high[1]);
+        // Every stroke is written as a polyline, a side of the face as one of two vertices.
+        let found = dxf.entities().iter().filter(|entry| match entry.geometry() {
+            DxfShape::Polyline { points } => points.len() == 2 && points.iter().all(|p| corner(*p)),
+            _ => false,
+        });
+        found.map(|entry| dxf.layer(entry.layer()).unwrap().name().to_string()).collect::<Vec<_>>()
+    };
+    assert_eq!(sides([202.0, 143.5], [218.0, 153.5]), vec!["THIN"; 4]);
+    let wide = sides([312.0, 95.0], [328.0, 105.0]);
+    assert!(wide.len() == 4 && wide.iter().all(|layer| layer != "THIN"), "{wide:?}");
 }
 
 struct ShallowBlindSectionCase<'a> {
@@ -1674,7 +1943,7 @@ fn failed_sheet_sketches_are_named_before_any_file_is_written() {
     run(&mut s, "sketch.line", json!({"points": [["Inset", "30"], ["Inset + 40", "30"]], "infer": false}));
     run(&mut s, "sketch.finish", json!({}));
     // The stored sketch is admissible, but its source can later become unresolved. Exercise
-    // the exporter guard with that source failure; unsupported centerlines are refused on entry.
+    // the exporter guard with that source failure.
     s.doc_mut().params.iter_mut().find(|param| param.name == "Inset").unwrap().expr = "Missing + 1 mm".into();
     s.drawing("test").unwrap().validate().unwrap();
     let scene = run(&mut s, "drawing.scene", json!({"sheet": ids::encode(sheet)}));
@@ -1942,10 +2211,13 @@ fn the_milestone_plate_runs_the_m2_checkpoint_by_commands_alone() {
     // The checkpoint is about views and dimensions. Its title block documents nothing: a held
     // drawing's views wait for an update, while the design's mass in a title block follows the model.
     run(&mut s, "drawing.sheet.set", json!({"sheet": "Sheet 1", "documents": null}));
+    // It names its file, so the design has the name it is saved under below from the start.
+    let folder = Folder::new("m2-checkpoint");
+    run(&mut s, "file.save_as", json!({"path": folder.path("plate.solidcraft")}));
     let dimensions: Vec<Value> = made.into_iter().map(|(id, ..)| id).collect();
     let texts = |given: [Option<&str>; 3]| given.map(|t| t.map(str::to_string)).to_vec();
-    let plate = texts([Some("100.00"), Some("80.00"), Some("Ø10.00")]);
-    let wide = texts([Some("100.00"), Some("100.00"), Some("Ø10.00")]);
+    let plate = texts([Some("100.00"), Some("80.00"), Some("⌀10.00")]);
+    let wide = texts([Some("100.00"), Some("100.00"), Some("⌀10.00")]);
 
     // Made, then deferred and updated: the same files.
     assert_eq!(read_and_shown(&mut s, &dimensions), (plate.clone(), plate.clone()));
@@ -1986,7 +2258,7 @@ fn the_milestone_plate_runs_the_m2_checkpoint_by_commands_alone() {
     let steps = s.undo.len();
     let pick = json!({"dimension": dimensions[2], "slot": "edge", "pick": {"edge": [25, 20, 20]}});
     let repaired = run(&mut s, "drawing.dimension.repair", pick);
-    assert_eq!((&repaired["status"], &repaired["text"], s.undo.len()), (&json!("ok"), &json!("Ø10.00"), steps + 1), "{repaired}");
+    assert_eq!((&repaired["status"], &repaired["text"], s.undo.len()), (&json!("ok"), &json!("⌀10.00"), steps + 1), "{repaired}");
     let (fixed, waiting) = sheet_1_exported(&mut s);
     assert!(waiting == 0 && fixed != unrepaired, "the repaired dimension is drawn");
     assert_eq!(read_and_shown(&mut s, &dimensions), (wide.clone(), wide.clone()));
@@ -2009,6 +2281,60 @@ fn the_milestone_plate_runs_the_m2_checkpoint_by_commands_alone() {
     }
     assert!(updated(&mut s) == (first, 0), "all undone, the first files");
     assert_eq!(read_and_shown(&mut s, &dimensions), (plate.clone(), plate));
+}
+
+/// The text a reader takes from a PDF, one string for each text object, in page order: each `Tj`
+/// read through its font's `ToUnicode` map, and a span's `ActualText` in place of the glyphs it covers.
+fn pdf_text(bytes: &[u8]) -> Vec<String> {
+    use std::collections::BTreeMap;
+    let text: String = bytes.iter().map(|&b| if b.is_ascii() { b as char } else { '?' }).collect();
+    let object = |n: &str| {
+        let at = text.find(&format!("\n{n} 0 obj")).unwrap_or_else(|| panic!("object {n}"));
+        &text[at..at + text[at..].find("endobj").unwrap()]
+    };
+    let after = |dict: &str, key: &str| dict[dict.find(key).unwrap() + key.len()..].split_whitespace().next().unwrap().to_string();
+    let hex = |hex: &str| {
+        let digits = hex.trim_matches(|c| c == '<' || c == '>').trim_start_matches("FEFF");
+        let units: Vec<u16> = (0..digits.len()).step_by(4).map(|i| u16::from_str_radix(&digits[i..i + 4], 16).unwrap()).collect();
+        String::from_utf16(&units).unwrap()
+    };
+    // Each font a page names, `/TF0 12 0 R`, to its codes' text.
+    let mut maps: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+    let words: Vec<&str> = text.split_whitespace().collect();
+    for (i, word) in words.iter().enumerate() {
+        if !word.starts_with("/TF") || words.get(i + 2) != Some(&"0") || words.get(i + 3) != Some(&"R") || maps.contains_key(*word) {
+            continue;
+        }
+        let cmap = object(&after(object(words[i + 1]), "/ToUnicode "));
+        let cmap = &cmap[cmap.find("stream\n").unwrap() + 7..cmap.find("endstream").unwrap()];
+        let mut map = BTreeMap::new();
+        for line in cmap.lines().filter(|line| line.starts_with('<') && line.matches('<').count() == 2) {
+            let (code, to) = line.split_once(' ').unwrap();
+            if to.len() % 4 == 2 {
+                map.insert(code.to_string(), hex(to)); // not the code space range
+            }
+        }
+        maps.insert(word.trim_start_matches('/').to_string(), map);
+    }
+    let mut runs = Vec::new();
+    for (_, content) in pdf_pages(bytes) {
+        let (mut run, mut font, mut spans) = (String::new(), String::new(), 0usize);
+        let tokens: Vec<&str> = content.split_whitespace().collect();
+        for (i, token) in tokens.iter().enumerate() {
+            match *token {
+                "Tf" => font = tokens[i - 2].trim_start_matches('/').to_string(),
+                "BDC" if tokens[i - 3] == "/ActualText" => {
+                    run.push_str(&hex(tokens[i - 2]));
+                    spans += 1;
+                }
+                "EMC" => spans = spans.saturating_sub(1),
+                "Tj" if spans == 0 => run.push_str(&maps[&font][tokens[i - 1]]),
+                "ET" => runs.push(std::mem::take(&mut run)),
+                _ => {}
+            }
+        }
+    }
+    runs
 }
 
 /// A PDF read back: each page's MediaBox in points and its content stream, inflated, in page order.
@@ -2148,6 +2474,59 @@ fn a_shaded_view_is_embedded_in_the_pdf() {
     assert_eq!(exported(&mut s, json!({"sheet": ids::encode(sheet), "format": "pdf"})), bytes, "the same bytes twice");
 }
 
+/// The width and height of each image XObject in a PDF (a picture, or its soft mask), in file order.
+fn pdf_image_sizes(bytes: &[u8]) -> Vec<[u32; 2]> {
+    // ASCII only: the dictionaries are, and a stream's bytes are never read.
+    let text: String = bytes.iter().map(|&b| if b.is_ascii() { b as char } else { '?' }).collect();
+    let number = |dict: &str, key: &str| -> u32 {
+        let at = dict.find(key).unwrap_or_else(|| panic!("{key} in {dict}")) + key.len();
+        dict[at..].split_whitespace().next().unwrap().trim_end_matches(|c: char| !c.is_ascii_digit()).parse().unwrap()
+    };
+    text.split(" 0 obj")
+        .skip(1)
+        .filter_map(|object| {
+            let dict = &object[..object.find("stream").unwrap_or(object.len())];
+            dict.contains("/Subtype /Image").then(|| [number(dict, "/Width "), number(dict, "/Height ")])
+        })
+        .collect()
+}
+
+/// A sheet's shaded views are embedded in its PDF at the sheet's own dpi (#34586), not always at
+/// 300. The issue's view: a 50.8 by 25.4 mm front face at 1:1 is a picture exactly 2 by 1 inches,
+/// so its grid ([`solidcraft_geom::paper::Picture::grid`]) is 2 × dpi by dpi pixels. Main passed
+/// `DEFAULT_DPI` (300) for every page, so each export below held a 600 × 300 image. A sheet finer
+/// than a picture is ever drawn (2400 dpi, which the sheet takes) is embedded at that finest,
+/// 1200, as `drawing.view.snapshot` reports it, never refused. Each page of a PDF of several
+/// sheets has its own sheet's.
+#[test]
+fn a_pdfs_shaded_views_are_embedded_at_their_sheets_dpi() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 50.8, "width": 30, "height": 25.4}));
+    run(&mut s, "drawing.create", json!({"name": "Sampling", "template": "iso-a4-part"}));
+    let first = ids::encode(s.drawing("test").unwrap().sheets[0].id);
+    let base = |s: &mut Session, sheet: &str, at: [f64; 2]| {
+        let view = json!({"sheet": sheet, "view": "front", "position_mm": at, "scale": "1:1", "visual_style": "shaded"});
+        run(s, "drawing.view.base", view);
+    };
+    base(&mut s, &first, [120.0, 130.0]);
+    for (dpi, pixels) in [(150.0, [300, 150]), (300.0, [600, 300]), (600.0, [1200, 600]), (2400.0, [2400, 1200])] {
+        run(&mut s, "drawing.sheet.set", json!({"sheet": first, "dpi": dpi}));
+        let bytes = exported(&mut s, json!({"sheet": first, "format": "pdf", "stamp": false}));
+        let sizes = pdf_image_sizes(&bytes);
+        assert!(!sizes.is_empty() && sizes.iter().all(|size| *size == pixels), "{dpi} dpi: {sizes:?}, not {pixels:?}");
+    }
+    // Two sheets, each at its own: the 600 dpi sheet's page first, then the 150 dpi sheet's.
+    run(&mut s, "drawing.sheet.set", json!({"sheet": first, "dpi": 600}));
+    let added = run(&mut s, "drawing.sheet.add", json!({"size": {"standard": "a4"}, "orientation": "portrait"}));
+    let second = added["sheet"].as_str().unwrap().to_owned();
+    base(&mut s, &second, [105.0, 150.0]);
+    run(&mut s, "drawing.sheet.set", json!({"sheet": second, "dpi": 150}));
+    let bytes = exported(&mut s, json!({"sheets": [first, second], "format": "pdf", "stamp": false}));
+    let sizes = pdf_image_sizes(&bytes);
+    assert!(sizes.contains(&[1200, 600]) && sizes.contains(&[300, 150]), "{sizes:?}");
+    assert!(sizes.iter().all(|size| [[1200, 600], [300, 150]].contains(size)), "{sizes:?}");
+}
+
 /// A DXF read back: each entity's type, its layer (group 8) and its own weight (group 370), in
 /// file order, and each layer's name, linetype and weight from the LAYER table.
 fn dxf_entities(text: &str) -> (Vec<(String, String, Option<i32>)>, Vec<(String, String, i32)>) {
@@ -2255,6 +2634,27 @@ fn print_is_the_whole_drawings_pdf() {
         let message = s.execute("drawing.print", &p).unwrap_err().to_string();
         assert!(message.contains(why), "{p}: {message}");
     }
+}
+
+/// #31807: a sheet left out of printing (`excluded.print`) is not in Print's PDF, from the command
+/// and from the app's own print; an export still writes every sheet. With every sheet left out,
+/// Print refuses.
+#[test]
+fn print_leaves_out_the_sheets_not_printed() {
+    let (mut s, first, _) = front_and_top();
+    let second = run(&mut s, "drawing.sheet.add", json!({"excluded": {"print": true}}))["sheet"].clone();
+    let folder = Folder::new("drawing-print-excluded");
+    let path = folder.path("Drawing.pdf");
+    let printed = run(&mut s, "drawing.print", json!({"path": path}));
+    assert_eq!(printed["pages"], json!([ids::encode(first)]), "only the printed sheet: {printed}");
+    let bytes = std::fs::read(&path).unwrap();
+    assert_eq!(super::print_pdf(&mut s).unwrap().bytes, bytes, "the app's print: the same bytes");
+    let (exported, _) = export_file(&mut s, json!({"format": "pdf"}));
+    assert_eq!(exported["pages"], json!([ids::encode(first), second]), "an export writes every sheet: {exported}");
+    run(&mut s, "drawing.sheet.set", json!({"sheet": ids::encode(first), "excluded": {"print": true}}));
+    let message = s.execute("drawing.print", &json!({"path": path})).unwrap_err().to_string();
+    assert!(message.contains("every sheet is left out of printing"), "{message}");
+    assert!(super::print_pdf(&mut s).unwrap_err().to_string().contains("every sheet is left out of printing"));
 }
 
 /// What `drawing.check` lists as outside the sheet: for one sheet, or for every sheet.
@@ -2404,6 +2804,272 @@ fn a_plate_with_a_grid_of_holes_exports_as_dxf() {
     }
 }
 
+/// G2, the paper pseudo-language (#19884, plan §1.9): every word SolidCraft gives a drawing prints
+/// through the drawing's language. In the test catalogs' pseudo-language
+/// ([`crate::paper_words::PSEUDO`]) each built-in message and default name is its English between
+/// `‹` and `›`, so a word on paper that isn't wrapped was printed some other way.
+///
+/// - It lays out every built-in template (part and assembly, A4 to A0), a sheet of every paper size
+///   with each built-in title block, and on the assembly template's sheet, documenting the design, a
+///   parts list, a revision table and its row, a view placed apart with its label, and a detail.
+/// - It walks every text run of each sheet's scene and of the scene its exports read
+///   ([`Scene::prepare`](solidcraft_geom::paper::Scene::prepare)). SVG, PDF, DXF and PNG each draw a
+///   run as its glyphs' outlines, so the words in a file are those runs: each export of the
+///   assembly's sheet is that walked scene's, byte for byte, with no text of its own (no SVG `<text>`,
+///   no PDF text object, no DXF TEXT or MTEXT).
+/// - The words of each object's runs must be wrapped, a number or symbol, or on one of the lists
+///   below, each entry with its reason. Each list entry must be found, so a word that comes to print
+///   in the drawing's language drops its entry, as a fix drops its line from
+///   `tests/KNOWN_FAILING_TESTS`. Every built-in message that prints, and the design's default name,
+///   must be found wrapped, so a word left off the sheet can't pass unseen.
+///
+/// What it misses: an object the fixture doesn't lay out (a dimension, a note, a balloon, a revision
+/// tag, a sheet sketch or fill, a section's hatch, a hole callout, a press-in hardware callout or parts
+/// list row, a flat pattern's bend note) needs its line here, as `i18n_painted_tests.rs` says for the
+/// screen. The words of the last three are held to their language in tests of their own
+/// (`a_callout_names_its_hardware_in_the_drawings_language`,
+/// `hardware_rows_are_named_in_the_drawings_language`, `a_bend_note_is_in_the_drawings_language`).
+#[test]
+fn every_word_a_drawing_prints_comes_from_its_language() {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    use solidcraft_doc::drawing::template;
+    use solidcraft_geom::drawing_sheet::{PaperSize, SheetSize};
+    use solidcraft_geom::paper::{Group, Item};
+    use solidcraft_geom::table::BALLOONED;
+    use solidcraft_io::paper::paper_pdf_pages_with;
+
+    use crate::paper_words::{MESSAGES, PSEUDO, PSEUDO_CLOSE, PSEUDO_OPEN, UNTITLED};
+
+    /// Allowed: what the fixture typed or its design names, printed as given.
+    const TYPED: [&str; 5] = ["Plate", "Bolt", "First issue", "JS", "AB"];
+    /// Allowed: the drawing's language as its Language cell writes it, an identifier.
+    const LANGUAGE_CELL: &str = "QPS-PLOC";
+    /// Allowed: unit symbols.
+    const SYMBOLS: [&str; 3] = ["x", "mm", "kg"];
+
+    /// The words between the pseudo-language's marks in `text`, and the rest of it, a space where
+    /// each was. A mark with no partner stays in the rest. A word the fit rule clipped (its opening
+    /// mark, then the start of exactly one message's English, then the ellipsis) is that message: the
+    /// pseudo-language's marks make a word longer than any language's, so it can outgrow a narrow
+    /// cell that the word itself fits.
+    fn unwrapped(text: &str) -> (Vec<String>, String) {
+        let ellipsis = crate::title_block_text::ELLIPSIS;
+        let english = || MESSAGES.iter().map(|(_, english)| *english).chain([UNTITLED.0]);
+        let (mut words, mut rest, mut from) = (Vec::new(), String::new(), text);
+        while let Some((before, after)) = from.split_once(PSEUDO_OPEN) {
+            let clipped = after.split_once(ellipsis).filter(|(kept, _)| !kept.contains(PSEUDO_CLOSE)).and_then(|(kept, next)| {
+                let kept = one_line(kept);
+                let mut starts = english().filter(|whole| !kept.is_empty() && whole.starts_with(kept.as_str()));
+                match (starts.next(), starts.next()) {
+                    (Some(whole), None) => Some((whole.to_string(), next)),
+                    _ => None,
+                }
+            });
+            let (word, next) = match clipped {
+                Some(found) => found,
+                None => match after.split_once(PSEUDO_CLOSE) {
+                    Some((word, next)) => (one_line(word), next),
+                    None => break,
+                },
+            };
+            rest.push_str(before);
+            rest.push(' ');
+            words.push(word);
+            from = next;
+        }
+        rest.push_str(from);
+        (words, rest)
+    }
+
+    /// `text`'s words one space apart: the lines a value wraps to, joined.
+    fn one_line(text: &str) -> String {
+        text.split_whitespace().collect::<Vec<_>>().join(" ")
+    }
+
+    /// `text` (its words one space apart) without each whole-word `phrase` in it, and whether it had one.
+    fn without(text: &str, phrase: &str) -> (String, bool) {
+        let (mut padded, needle) = (format!(" {text} "), format!(" {phrase} "));
+        let had = padded.contains(&needle);
+        while padded.contains(&needle) {
+            padded = padded.replace(&needle, " ");
+        }
+        (padded.trim().to_string(), had)
+    }
+
+    /// A word no language writes: a number, a date, a scale, a unit, or one capital letter (a zone's,
+    /// a view's or a revision's).
+    fn symbol(word: &str) -> bool {
+        let letter = word.len() == 1 && word.bytes().all(|b| b.is_ascii_uppercase());
+        !word.contains([PSEUDO_OPEN, PSEUDO_CLOSE]) && (!word.chars().any(char::is_alphabetic) || SYMBOLS.contains(&word) || letter)
+    }
+
+    // A clipped word counts only as the one message whose English it starts.
+    let ellipsis = crate::title_block_text::ELLIPSIS;
+    assert_eq!(unwrapped(&format!("{PSEUDO_OPEN}Departm{ellipsis}")).0, ["Department"]);
+    for stray in [format!("{PSEUDO_OPEN}Qzx{ellipsis}"), format!("{PSEUDO_OPEN}{ellipsis}")] {
+        assert!(unwrapped(&stray).0.is_empty(), "{stray} is no message's start");
+    }
+
+    crate::paper_words::install_test_catalogs();
+    // Allowed: each paper size's name as its standard gives it, in the frame's lower left. A0 to A5 are
+    // symbols; Letter, Legal, ANSI and Arch are proper names, left as they are unless a language names
+    // them otherwise (plan §4, slice 6).
+    let sizes: Vec<&str> = PaperSize::ALL.iter().map(|size| size.label()).collect();
+    // Allowed: the pattern of the drawing's date format, beside the date's label: the same letters in every
+    // language, as the format's list shows it.
+    let pattern = solidcraft_geom::date::DateFormat::default().pattern().unwrap();
+    // Still to translate: words SolidCraft gives a drawing that print in English whatever its language,
+    // each a named follow-up of #19884 (review.md, "Slice 3 build (G2)"). None is left: a new one goes
+    // here with its reason.
+    let to_translate: [(&str, &str); 0] = [];
+    let listed: Vec<&str> =
+        to_translate.iter().map(|(phrase, _)| *phrase).chain(TYPED).chain(sizes.iter().copied()).chain([pattern, LANGUAGE_CELL]).collect();
+    let (mut wrapped, mut found, mut stray) = (BTreeSet::new(), BTreeSet::new(), BTreeMap::new());
+    let mut walk = |at: &str, groups: &[Group]| {
+        for group in groups {
+            let runs: Vec<&str> =
+                group.items.iter().filter_map(|item| if let Item::Text(run) = item { Some(run.text.as_str()) } else { None }).collect();
+            let (words, rest) = unwrapped(&runs.join(" "));
+            wrapped.extend(words);
+            let mut rest = one_line(&rest);
+            for phrase in &listed {
+                let (left, had) = without(&rest, phrase);
+                if had {
+                    found.insert(*phrase);
+                }
+                rest = left;
+            }
+            // The Language cell's code, clipped by the fit rule where its cell is too narrow for it (the
+            // pseudo-language's long one, on every built-in block since its cells were narrowed).
+            let clipped = |word: &str| {
+                word.strip_suffix(crate::title_block_text::ELLIPSIS).is_some_and(|kept| !kept.is_empty() && LANGUAGE_CELL.starts_with(kept))
+            };
+            for word in rest.split_whitespace().filter(|word| !symbol(word)) {
+                // Clipped, the code is still the Language cell's entry printing.
+                if clipped(word) {
+                    found.insert(LANGUAGE_CELL);
+                    continue;
+                }
+                stray.entry(format!("{}: {word}", group.kind.layer())).or_insert_with(|| at.to_string());
+            }
+        }
+    };
+
+    // An assembly: a plate, and a bolt placed twice on it.
+    let mut s = Session::default();
+    for (name, size, corner) in [("Plate", [100, 50, 20], [0, 0, 0]), ("Bolt", [10, 10, 10], [45, 20, 20])] {
+        run(&mut s, "component.create", json!({"name": name}));
+        let [length, width, height] = size;
+        run(
+            &mut s,
+            "solid.box",
+            json!({"length": length, "width": width, "height": height, "corner": corner, "body_name": name, "operation": "new"}),
+        );
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        // One of the library's, in the Material cell and the parts list's MATERIAL.
+        run(&mut s, "material.assign", json!({"bodies": [name], "material": "Steel"}));
+    }
+    run(&mut s, "occurrence.copy", json!({"component": "Bolt", "translate": [0, 20, 0]}));
+    for name in template::BUILT_INS {
+        run(&mut s, "drawing.close", json!({}));
+        run(&mut s, "drawing.create", json!({"template": name, "name": name, "language": PSEUDO}));
+    }
+    let host = s.doc.drawings.iter().find(|d| d.name == template::default_for(true)).map(|d| d.id).unwrap();
+    run(&mut s, "drawing.close", json!({}));
+    run(&mut s, "drawing.open", json!({"drawing": ids::encode(host)}));
+    let d = s.drawing("test").unwrap().clone();
+    let (sheet, source) = (ids::encode(d.sheets[0].id), ids::encode(d.sources[0].id));
+    run(&mut s, "drawing.sheet.set", json!({"sheet": sheet, "documents": {"source": source, "component": 0}}));
+    run(&mut s, "drawing.table.add", json!({"sheet": sheet, "kind": "parts_list"}));
+    run(&mut s, "drawing.table.add", json!({"sheet": sheet, "kind": "revision"}));
+    run(&mut s, "drawing.revision.add", json!({"set": {"description": "First issue", "designer": "JS", "checker": "AB", "date": "2026-11-25"}}));
+    let front = run(&mut s, "drawing.view.base", json!({"sheet": sheet, "scale": "1:2", "position_mm": [150.0, 150.0]}))["view"].clone();
+    run(&mut s, "drawing.view.projected", json!({"parent": front, "side": "above", "place": {"at": [150.0, 230.0]}}));
+    let region = json!({"circle": {"centre": [0.0, 0.0], "radius": 5.0}});
+    run(&mut s, "drawing.view.detail", json!({"parent": front, "boundary": region, "place": {"at": [300.0, 100.0]}}));
+    for size in PaperSize::ALL {
+        for block in ["built-in", "iso-7200", "compact"] {
+            let paper = serde_json::to_value(SheetSize::Standard(size)).unwrap();
+            run(&mut s, "drawing.sheet.add", json!({"size": paper, "orientation": "landscape", "title_block": block}));
+        }
+    }
+
+    // The assembly's sheet as each export writes it: the scene walked, byte for byte, and no text of
+    // the file's own.
+    let d = s.drawing("test").unwrap().clone();
+    let record = d.sheets[0].clone();
+    let scene = crate::drawing_scene::build(&s, &d, record.id).unwrap().scene;
+    let prepared = scene.prepare().unwrap();
+    walk(&format!("{} / {} (exported)", d.name, record.name), prepared.groups());
+    let svg = run(&mut s, CMD, json!({"sheet": sheet}))["svg"].as_str().unwrap().to_string();
+    assert!(
+        svg.as_bytes() == solidcraft_io::paper::paper_svg(&prepared, &NoPictures, DEFAULT_DPI).unwrap().0.as_slice(),
+        "the SVG is the scene walked"
+    );
+    assert!(!svg.contains("<text"), "an SVG's words are its runs' outlines");
+    let dxf = run(&mut s, CMD, json!({"sheet": sheet, "format": "dxf"}))["dxf"].as_str().unwrap().to_string();
+    let group = record.line_group.unwrap_or(d.line_group);
+    let wide = |object: u64| LineKind::Visible.width_mm(d.resolve_view(object).map_or(group, |view| view.line_group.value));
+    assert!(dxf == solidcraft_io::paper::paper_dxf(&prepared, &wide).unwrap().0, "the DXF is the scene walked");
+    let (entities, _) = dxf_entities(&dxf);
+    let kinds: BTreeSet<&str> = entities.iter().map(|(kind, ..)| kind.as_str()).collect();
+    assert!(["TEXT", "MTEXT", "HATCH"].iter().all(|kind| !kinds.contains(kind)), "a DXF's words are its runs' outlines: {kinds:?}");
+    // Unstamped: a PDF is stamped with the design's metadata unless asked not to, which the scene doesn't hold.
+    let pdf = exported(&mut s, json!({"sheet": sheet, "format": "pdf", "stamp": false}));
+    let none: [&dyn Pictures; 1] = [&NoPictures];
+    let options = PdfOptions { title: Some(d.name.clone()), ..PdfOptions::default() };
+    let pictures = PdfPictures { pages: &none, dpi: &[DEFAULT_DPI] };
+    assert!(
+        pdf == paper_pdf_pages_with(std::slice::from_ref(&prepared), &options, solidcraft_io::paper::Lines::Black, Some(pictures)).unwrap().0,
+        "the PDF is the scene walked"
+    );
+    // The PDF sets each run's words as real text (#20124): what a reader takes from it is the runs'
+    // own words, walked above, and none of the file's own.
+    let one = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let runs: BTreeSet<String> = prepared
+        .groups()
+        .iter()
+        .flat_map(|group| &group.items)
+        .filter_map(|item| if let Item::Text(run) = item { Some(one(&run.text)) } else { None })
+        .collect();
+    let read = pdf_text(&pdf);
+    assert!(!read.is_empty(), "the PDF sets its runs as text");
+    let own: Vec<&String> = read.iter().filter(|text| !runs.contains(&one(text))).collect();
+    assert!(own.is_empty(), "a PDF's words are its runs' words: {own:?}");
+    let png = exported(&mut s, json!({"sheet": sheet, "format": "png", "dpi": 25}));
+    let mut drawn = Vec::new();
+    paper_png(&prepared, PngOptions { dpi: 25.0, colour: PngColour::Grey }, &NoPictures, &mut drawn).unwrap();
+    assert!(png == drawn, "the PNG is the scene walked");
+
+    // Every sheet of every drawing, as its page draws it and as its exports read it.
+    for d in s.doc.drawings.clone() {
+        for record in &d.sheets {
+            let at = format!("{} / {}", d.name, record.name);
+            let scene = crate::drawing_scene::build(&s, &d, record.id).unwrap_or_else(|e| panic!("{at}: {e}")).scene;
+            walk(&at, scene.groups.as_slice());
+            walk(&format!("{at} (exported)"), scene.prepare().unwrap().groups());
+        }
+    }
+
+    println!("G2: words still to translate, each a follow-up of #19884:");
+    for (phrase, why) in &to_translate {
+        println!("  {phrase:?}: {why}");
+    }
+    let lines: Vec<String> = stray.iter().map(|(word, at)| format!("  {word} (first on {at})")).collect();
+    assert!(lines.is_empty(), "printed outside the drawing's language and on no list:\n{}", lines.join("\n"));
+    let ballooned = format!("drawing.paper.heading.{BALLOONED}");
+    // The design is never named, so its Title and Identification number cells print its default name.
+    // Callouts, press-in hardware, bend notes and the ribbon's First Issue are on none of its sheets.
+    let elsewhere = ["drawing.paper.bend.", "drawing.paper.callout.", "drawing.paper.hardware.", "revision."];
+    let here = |id: &str| id != ballooned && !elsewhere.iter().any(|start| id.starts_with(start));
+    let messages = MESSAGES.iter().filter(|(id, _)| here(id)).map(|(_, english)| *english);
+    let printed: BTreeSet<String> = messages.chain([UNTITLED.0, "Steel"]).map(str::to_string).collect();
+    assert_eq!(wrapped, printed, "every built-in word and default name a sheet prints, in the drawing's language");
+    let unseen: Vec<&&str> = listed.iter().filter(|phrase| !found.contains(*phrase)).collect();
+    assert!(unseen.is_empty(), "on a list but never printed, so its entry goes: {unseen:?}");
+}
+
 /// `file.verify_export` on `path`, against the design's own file.
 fn verify_export(s: &mut Session, path: &str) -> Value {
     let reply = run(s, "file.verify_export", json!({"path": path}));
@@ -2449,6 +3115,56 @@ fn a_pdf_of_a_sheet_drawn_to_the_record_limit_is_written_unstamped_not_refused()
     assert!(note.starts_with("not stamped: ") && note.contains("100000"), "{note}");
     // The same sheet as an SVG, which is stamped only when asked, is written whole.
     assert!(run(&mut s, CMD, json!({"sheet": ids::encode(sheet)}))["svg"].is_string());
+}
+
+/// The provenance line keeps clear of a sheet's tables as it does of its title block (#40404): a
+/// revision table in its default place, the drawing border's bottom left corner, is where the line
+/// starts, so the line moves above the table instead of printing through its last row.
+#[test]
+fn the_provenance_line_stands_above_a_revision_table_in_its_corner() {
+    use solidcraft_geom::Aabb2;
+    use solidcraft_geom::paper::{Item, ObjectKind};
+    use solidcraft_kernel::api::Vec2;
+    let (mut s, sheet, _) = front_and_top();
+    run(&mut s, "drawing.revision.add", json!({"set": {"description": "First issue"}}));
+    run(&mut s, "drawing.revision_table", json!({"sheet": ids::encode(sheet)}));
+    let d = s.drawing("test").unwrap().clone();
+    let mut drawn = vec![drawn_sheet(&mut s, &d, sheet).unwrap()];
+    let table = drawn[0].objects.iter().find(|o| o.kind == ObjectKind::RevisionTable).map(|o| o.bounds_mm).expect("the revision table is drawn");
+    let space = d.resolved_sheet(d.sheets.iter().find(|one| one.id == sheet).unwrap()).unwrap().drawing_space().unwrap();
+    // The table stands in the corner the line starts from: without a check the two meet.
+    assert!(table.min.x - space.min.x < 1e-6 && table.min.y - space.min.y < 1e-6, "{table:?} in {space:?}");
+
+    let (_, line) = stamp_sheets(&s, &d, &[sheet], &mut drawn).unwrap();
+    assert!(line.contains("Rev 1"), "{line}");
+    let group = drawn[0].scene.groups.iter().find(|g| g.kind == ObjectKind::Provenance).expect("the line is drawn");
+    let runs: Vec<_> = group.items.iter().filter_map(|item| if let Item::Text(run) = item { Some(run) } else { None }).collect();
+    assert!(!runs.is_empty(), "{group:?}");
+    // The line's box: along each run's baseline, from a descender's depth to above its capitals.
+    let along = runs
+        .iter()
+        .fold(Aabb2::EMPTY, |b, run| b.union(&Aabb2 { min: run.origin - Vec2::new(0.0, 0.6), max: run.origin + Vec2::new(run.reach(), 2.4) }));
+    assert!(!along.overlaps(&table), "the line {along:?} runs into the revision table {table:?}");
+    if let Some(block) = d.resolved_sheet(d.sheets.iter().find(|one| one.id == sheet).unwrap()).unwrap().title_block_outline().unwrap() {
+        assert!(!along.overlaps(&block), "the line {along:?} runs into the title block {block:?}");
+    }
+    assert!(along.max.y <= space.max.y, "the line {along:?} stays inside the drawing space {space:?}");
+
+    // A table as tall as the sheet leaves no room above it: the line stays in its corner, on the
+    // paper, and the export says it is stamped (the review on #40461).
+    let table_id = s.drawing("test").unwrap().tables[0].id;
+    run(&mut s, "drawing.table.edit", json!({"table": ids::encode(table_id), "set": {"row_height_mm": 1000.0}}));
+    let d = s.drawing("test").unwrap().clone();
+    let mut drawn = vec![drawn_sheet(&mut s, &d, sheet).unwrap()];
+    let table = drawn[0].objects.iter().find(|o| o.kind == ObjectKind::RevisionTable).map(|o| o.bounds_mm).expect("the revision table is drawn");
+    assert!(table.max.y > space.max.y, "the table {table:?} runs past the drawing space {space:?}");
+    stamp_sheets(&s, &d, &[sheet], &mut drawn).unwrap();
+    let group = drawn[0].scene.groups.iter().find(|g| g.kind == ObjectKind::Provenance).expect("the line is drawn");
+    let origins: Vec<Vec2> = group.items.iter().filter_map(|item| if let Item::Text(run) = item { Some(run.origin) } else { None }).collect();
+    assert!(!origins.is_empty(), "{group:?}");
+    for origin in origins {
+        assert!(space.contains(origin) && origin.y < space.min.y + 3.0, "the line at {origin:?} stays in the corner of {space:?}");
+    }
 }
 
 /// The provenance stamp (owner request 2026-12-04): a drawing PDF is stamped unless asked not to,
@@ -2586,4 +3302,52 @@ fn a_signed_designs_export_names_the_signed_save_it_came_from() {
     let later = folder.path("Later.pdf");
     let stamp = run(&mut s, CMD, json!({"sheet": ids::encode(sheet), "format": "pdf", "path": later}))["stamp"].clone();
     assert!(stamp.get("signer").is_none() && stamp["line"].as_str().unwrap().ends_with("| Not signed"), "{stamp}");
+}
+
+/// The sheet's SVG for a box with the views `place` makes, without the object ids each group names
+/// (a PDF doesn't hold them).
+fn svg_without_ids(place: impl FnOnce(&mut Session, &str)) -> String {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 50, "width": 30, "height": 16, "corner": [-25, -15, 0]}));
+    run(&mut s, "drawing.create", json!({}));
+    let sheet = ids::encode(s.drawing("test").unwrap().sheets[0].id);
+    place(&mut s, &sheet);
+    let svg = run(&mut s, CMD, json!({"sheet": sheet}))["svg"].as_str().unwrap().to_string();
+    assert_eq!(svg.matches("data-kind=\"view\"").count(), 2, "both views draw");
+    let mut parts = svg.split("data-object=\"");
+    let start = parts.next().unwrap_or_default().to_string();
+    parts.fold(start, |all, part| all + part.split_once('"').map_or(part, |(_, rest)| rest))
+}
+
+/// #30857: view ids are random, so the order they sort in must not show in the file.
+#[test]
+fn the_same_drawing_made_again_exports_the_same_bytes() {
+    let export = || {
+        svg_without_ids(|s, sheet| {
+            let top = run(s, "drawing.view.base", json!({"sheet": sheet, "view": "top", "scale": "1:1", "position_mm": [150, 180]}));
+            let line = json!({"kind": "full", "points": [[-30, 0], [30, 0]], "arrows": "right"});
+            run(s, "drawing.view.section", json!({"parent": top["view"], "line": line, "place": {"at": [150, 80]}}));
+        })
+    };
+    let first = export();
+    // Each build sorts its two views either way round: twelve all agreeing by chance is 1 in 2048.
+    for _ in 0..11 {
+        assert_eq!(export(), first);
+    }
+}
+
+/// Two views with one centre have no position to tell them apart by: what they drew does.
+#[test]
+fn views_sharing_a_centre_export_the_same_bytes_too() {
+    let export = || {
+        svg_without_ids(|s, sheet| {
+            for view in ["top", "front"] {
+                run(s, "drawing.view.base", json!({"sheet": sheet, "view": view, "scale": "1:1", "position_mm": [150, 100]}));
+            }
+        })
+    };
+    let first = export();
+    for _ in 0..11 {
+        assert_eq!(export(), first);
+    }
 }

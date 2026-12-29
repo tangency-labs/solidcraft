@@ -3,6 +3,8 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 use super::{body_with_face_at, out_of_pick_reach};
 use crate::Session;
+use cad_geom::det::DetMath;
+use cad_geom::simplify::closest_on_triangle;
 use cad_values::Vec3;
 use serde_json::{Value, json};
 use solidcraft_doc::appearance::{nearest_face, pick_tolerance};
@@ -50,43 +52,6 @@ fn scanned_before(st: &ModelState, keep: impl Fn(&ModelBody) -> bool) -> (usize,
     st.bodies.iter().filter(|b| !b.body.is_mesh() && keep(b)).fold((0, 0), |(n, t), b| (n + 1, t + b.mesh().triangles.len()))
 }
 
-/// `appearance::closest_on_triangle` (private to the document crate), word for word: the point
-/// `nearest_face` measures each triangle to.
-fn closest_on_triangle(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> Vec3 {
-    let (ab, ac, ap) = (b - a, c - a, p - a);
-    let (d1, d2) = (ab.dot(ap), ac.dot(ap));
-    if d1 <= 0.0 && d2 <= 0.0 {
-        return a;
-    }
-    let bp = p - b;
-    let (d3, d4) = (ab.dot(bp), ac.dot(bp));
-    if d3 >= 0.0 && d4 <= d3 {
-        return b;
-    }
-    let vc = d1 * d4 - d3 * d2;
-    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
-        return a + ab * (d1 / (d1 - d3));
-    }
-    let cp = p - c;
-    let (d5, d6) = (ab.dot(cp), ac.dot(cp));
-    if d6 >= 0.0 && d5 <= d6 {
-        return c;
-    }
-    let vb = d5 * d2 - d1 * d6;
-    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
-        return a + ac * (d2 / (d2 - d6));
-    }
-    let va = d3 * d6 - d5 * d4;
-    if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
-        return b + (c - b) * ((d4 - d3) / ((d4 - d3) + (d5 - d6)));
-    }
-    let den = va + vb + vc;
-    if den.abs() < 1e-300 {
-        return a;
-    }
-    a + ab * (vb / den) + ac * (vc / den)
-}
-
 /// A fixed-seed xorshift: the same numbers on every run.
 struct Rng(u64);
 
@@ -108,7 +73,7 @@ impl Rng {
     }
     /// A vector of size `10^e`, `e` taken in `lo..hi`.
     fn scaled(&mut self, lo: f64, hi: f64) -> Vec3 {
-        let size = 10f64.powf(self.range(lo, hi));
+        let size = 10f64.det_powf(self.range(lo, hi));
         self.vec(size)
     }
 }
@@ -299,13 +264,12 @@ fn no_nearest_point_of_a_triangle_lies_in_reach_of_a_point_said_out_of_reach() {
             _ => (Vec3::new(a.x + d.x, a.y + d.y, a.z), Vec3::new(a.x - d.y, a.y + d.x * rng.unit(), a.z)),
         };
         let bounds: Aabb3 = [a, b, c].into_iter().collect();
-        let far = 10f64.powf(rng.range(-3.0, 1.0));
+        let far = 10f64.det_powf(rng.range(-3.0, 1.0));
         let p = bounds.center() + rng.vec((bounds.diagonal() + 1e-9) * far);
         let q = closest_on_triangle(p, a, b, c);
         // The point lies in the corners' box, up to rounding: what `out_of_pick_reach` rests on.
         let scale = [a, b, c].iter().fold(0.0_f64, |m, v| m.max(v.x.abs()).max(v.y.abs()).max(v.z.abs()));
-        // (NaN where two corners are one point: 0 / 0 on their edge.)
-        assert!(!q.is_finite() || bounds.inflated(1e-13 * scale + 1e-300).contains(q), "{a:?} {b:?} {c:?} at {p:?}: {q:?}");
+        assert!(bounds.inflated(1e-13 * scale + 1e-300).contains(q), "{a:?} {b:?} {c:?} at {p:?}: {q:?}");
         for tol in tolerances(&mut rng, gap(&bounds, p)) {
             if out_of_pick_reach(&bounds, p, tol) {
                 skipped += 1;
@@ -379,7 +343,7 @@ fn bench_triangles_read_by_a_pick() {
     let ring: Vec<Vec3> = (0..500)
         .map(|_| {
             let (angle, r) = (rng.range(0.0, std::f64::consts::TAU), rng.range(140.0, 160.0));
-            Vec3::new(r * angle.cos(), r * angle.sin(), rng.range(-2.0, 12.0))
+            Vec3::new(r * angle.det_cos(), r * angle.det_sin(), rng.range(-2.0, 12.0))
         })
         .collect();
     let scenarios: [(&str, Vec<Vec3>); 4] = [

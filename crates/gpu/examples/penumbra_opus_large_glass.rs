@@ -18,6 +18,7 @@ use std::{
 };
 
 fn main() -> Result<(), Box<dyn Error>> {
+    solidcraft_engine_app::install();
     let a: Vec<_> = std::env::args_os().collect();
     if a.len() != 4 {
         return Err("usage: penumbra_opus_optics_probe RECOVERED_FINE DESIGN_SETUP_JSON NEW_OUTPUT_DIR".into());

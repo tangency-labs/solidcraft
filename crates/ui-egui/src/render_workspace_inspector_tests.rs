@@ -132,6 +132,54 @@ fn render_workspace_shot_and_scene_widgets_fit_inspector_content_width() {
 }
 
 #[test]
+fn render_settings_keeps_sections_collapsed_from_before_the_inset() {
+    let mut h = fixture();
+    select_editor(&mut h.app, Editor::Scene);
+    let ctx = crate::fonts::test_context();
+    // Seed the two saved states in the original scroll area and editor scope.
+    let mut output = ctx.run_ui(Default::default(), |ui| {
+        egui::ScrollArea::vertical().id_salt(("render_inspector", "scene", h.app.docs.active)).show(ui, |ui| {
+            ui.scope(|ui| {
+                for section in ["render_quick_setup", "render_scene_stages"] {
+                    let id = ui.make_persistent_id(section);
+                    ui.ctx().data_mut(|data| data.insert_persisted(id, false));
+                }
+            });
+        });
+    });
+    output.textures_delta.clear();
+    let mut output = ctx.run_ui(Default::default(), |ui| {
+        crate::scenario::clear_handles();
+        super::super::inspector_panel::shared_body(&mut h.app, ui);
+    });
+    output.textures_delta.clear();
+    ordered_sections(&["render.quick_setup", "render.scene_stages"], &h.app);
+    assert!(crate::scenario::rect_of("render:quick:quality:quick").is_none());
+    assert!(crate::scenario::rect_of("render:scene:look").is_none());
+}
+
+#[test]
+fn render_settings_has_an_inset_and_a_foldable_resolution_section() {
+    let mut h = fixture();
+    select_editor(&mut h.app, Editor::Scene);
+    h.frames(3);
+    let (title, _) = super::super::inspector_panel::shared_title(&h.app);
+    assert_eq!(title, h.app.tr_by_id("render.page_settings"));
+    assert_ne!(title, h.app.tr_by_id("render.page_scene"));
+
+    let section = format!("dialog:section:{}", h.app.tr_by_id("render.quick_resolution"));
+    let heading = reveal_inspector_target(&mut h, &section);
+    let stages = crate::scenario::rect_of(&format!("dialog:section:{}", h.app.tr_by_id("render.scene_stages"))).unwrap();
+    let editor = crate::scenario::rect_of("render:editor:scene").unwrap();
+    assert!(heading.left() > editor.left() && heading.right() < editor.right());
+    assert!((heading.left() - stages.left()).abs() < 0.5);
+    assert!(crate::scenario::rect_of("render:quick:resolution").is_some());
+    h.step(&json!({"click":{"handle":section}})).unwrap();
+    h.frames(2);
+    assert!(crate::scenario::rect_of("render:quick:resolution").is_none());
+}
+
+#[test]
 fn render_workspace_scene_overview_selection_order_links_and_readiness_are_read_only() {
     let mut h = fixture();
     h.call("ui.resize", json!({"width":1440,"height":1600}));
@@ -4747,4 +4795,36 @@ fn output_children_focus_survives_clearing_an_object_pick() {
         assert!(h.app.session.selection.is_empty());
         assert!(Arc::ptr_eq(&document, &h.app.session.doc));
     }
+}
+
+#[test]
+fn render_start_after_render_camera_set_uses_set_camera_not_fit_in_desktop_window() {
+    let mut h = fixture();
+    h.app.run("render.camera.fit", json!({})).unwrap();
+    h.app.follow_view_request(false);
+
+    let custom = solidcraft_viewport::Camera {
+        target: cad_values::Vec3::new(2.0, -3.0, 4.0),
+        yaw: 0.85,
+        pitch: 0.25,
+        roll: 0.0,
+        distance: 55.0,
+        fov: 0.55,
+        up: solidcraft_viewport::UpAxis::Z,
+        ..Default::default()
+    };
+    h.app.run("render.camera.set", json!({"camera": custom})).unwrap();
+    h.app.follow_view_request(false);
+    assert!(h.app.session.camera.is_none(), "follow_view_request consumes transient viewport camera");
+
+    let got = h.app.run("render.camera.get", json!({})).unwrap();
+    assert_eq!(got["explicit_view"], json!(true));
+    // Test change: a reply's camera always says its frame, null for none (#6455).
+    assert_eq!(got["camera"], json!(custom.captured()));
+
+    let scratch_preflight = h.app.session.scratch().execute("render.preflight", &json!({})).unwrap();
+    assert_eq!(scratch_preflight["request"]["camera"], json!(custom));
+
+    let no_camera_settings = h.app.run("render.preflight", json!({"settings": {"width": 64, "height": 48}})).unwrap();
+    assert_eq!(no_camera_settings["request"]["camera"], json!(custom));
 }

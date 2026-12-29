@@ -2,6 +2,7 @@
 //! expected value is derived by hand from the fixture's geometry. (Thin walls need faces whose
 //! trims the query can decide on; the engine's tests cover them on real bodies.)
 
+use cad_geom::det::DetMath;
 use cad_values::Vec3;
 use solidcraft_kernel::api::record::brep::{
     Brep, Curve, Curve2, Edge, EdgeUseRef, Face, Frame, Loop, OrientedEdge, OrientedFace, Shell, Surface, Vertex,
@@ -11,7 +12,7 @@ use solidcraft_math::prelude::*;
 
 use super::{
     ACCEPT, BACK, CENTER_OUT, GRID, Gap, Grid, LEVEL, Limits, MAX_CHECKS, MAX_PAIRS, PARALLEL, Report, Row, SAG, Slab, ThinWall, across, analyse,
-    boundary, collect_slabs, extent, gaps_with, label_forward, overlap, probe, thin_walls_with,
+    boundary, collect_slabs, extent, farthest, gaps_with, label_forward, overlap, probe, thin_walls_with,
 };
 
 fn frame(origin: [f64; 3]) -> Frame {
@@ -34,7 +35,11 @@ fn arc(origin: [f64; 3], radius: f64, interval: [f64; 2]) -> Edge {
 
 /// The face's use of `edge`: the pcurve is never read here.
 fn used(edge: usize, forward: bool) -> OrientedEdge {
-    OrientedEdge { edge: edge as u32, forward, pcurve: Curve2::Spline { knots: vec![0.0, 0.0, 1.0, 1.0], points: vec![[0.0, 0.0], [0.0, 1.0]] } }
+    OrientedEdge {
+        edge: edge as u32,
+        forward,
+        pcurve: Curve2::Spline { knots: vec![0.0, 0.0, 1.0, 1.0], points: vec![[0.0, 0.0], [0.0, 1.0]] }.into(),
+    }
 }
 
 /// A face on `surface` with one loop of `uses`.
@@ -116,7 +121,7 @@ fn corner(inside: bool) -> Brep {
 /// edge along (sin, cos) of the angle in the xy plane (+x at 90°), its normal pointing into the
 /// void.
 fn wedge(inside: bool, degrees: f64) -> Brep {
-    let (s, c) = degrees.to_radians().sin_cos();
+    let (s, c) = degrees.to_radians().det_sin_cos();
     let wall = |u: [f64; 3], v: [f64; 3], runs_up: bool| {
         face(Surface::Plane { origin: [0.0, 0.0, 0.0], u_axis: u, v_axis: v }, [[0.0, 10.0], [0.0, 5.0]], vec![used(0, runs_up)])
     };
@@ -190,6 +195,28 @@ fn an_overhang_is_an_undercut_but_the_stocks_underside_is_not() {
     assert!(run(&overhang(), &[Vec3::X]).undercuts.is_empty());
 }
 
+/// A shadow ray is followed as far as the body can reach (#41968): from its edges, about a sphere's
+/// centre, and without a limit where a face can lie anywhere.
+#[test]
+fn a_shadow_ray_goes_as_far_as_the_body() {
+    let far = |extra: Option<Surface>| {
+        let mut r = quarter(false, false);
+        r.faces.extend(extra.map(|s| Face { surface: s, nurbs: None, domain: [[0.0, 1.0], [0.0, 1.0]], loops: Vec::new() }));
+        let q = Query::new(&r);
+        let samples: Vec<Vec<Vec3>> =
+            (0..r.edges.len()).map(|e| q.edge_points(e, SAG).unwrap_or_default().into_iter().map(|(_, p)| p).collect()).collect();
+        let bounds: Vec<Vec<Vec3>> = r.faces.iter().map(|f| boundary(&r, f, &samples)).collect();
+        farthest(&r, &samples, &bounds)
+    };
+    // The wall's corners are up to √(3² + 3² + 2²) = 4.69 mm apart.
+    let wall = far(None);
+    assert!(wall > 4.69 && wall < 50.0, "{wall}");
+    let ball = far(Some(Surface::Sphere { frame: frame([0.0, 0.0, 0.0]), radius: 40.0 }));
+    assert!(ball > 80.0 && ball < 1000.0, "{ball}");
+    let torus = Surface::Torus { frame: frame([0.0, 0.0, 0.0]), major_radius: 5.0, minor_radius: 1.0, tube_start: 0.0 };
+    assert_eq!(far(Some(torus)), f64::INFINITY);
+}
+
 #[test]
 fn a_call_the_module_cannot_read_is_refused() {
     let record = overhang();
@@ -230,7 +257,7 @@ impl Soup {
             .map(|i| OrientedEdge {
                 edge: (first + i) as u32,
                 forward: true,
-                pcurve: Curve2::Spline { knots: vec![0.0, 0.0, 1.0, 1.0], points: vec![uv[i], uv[(i + 1) % 4]] },
+                pcurve: (Curve2::Spline { knots: vec![0.0, 0.0, 1.0, 1.0], points: vec![uv[i], uv[(i + 1) % 4]] }).into(),
             })
             .collect();
         self.faces.push(face(surface, [[0.0, du], [0.0, dv]], uses));
@@ -376,7 +403,7 @@ fn tilted(n: Vec3, delta: f64, rng: &mut Rng) -> Vec3 {
         return n;
     };
     let about = if rng.below(2) == 0 { u } else { v };
-    (n * delta.cos() + about * delta.sin()).normalized().unwrap_or(n)
+    (n * delta.det_cos() + about * delta.det_sin()).normalized().unwrap_or(n)
 }
 
 fn random_soup(rng: &mut Rng) -> Soup {
@@ -468,7 +495,7 @@ fn normals_a_tolerance_from_opposite_are_judged_as_before() {
     // stays inside the 1e-6 a point may be off a face.
     for delta in [0.0_f64, 1e-5, 4.0e-5, 4.4e-5, 4.47e-5, 4.48e-5, 4.5e-5, 5.0e-5, 1e-4, 1e-3] {
         for lean in [Vec3::X, Vec3::Y, Vec3::new(1.0, 1.0, 0.0).normalized().unwrap_or(Vec3::X)] {
-            let m = -(Vec3::Z * delta.cos() + lean * delta.sin());
+            let m = -(Vec3::Z * delta.det_cos() + lean * delta.det_sin());
             let mut soup = Soup::default();
             soup.plate(Vec3::Z, 1.0, -0.005, -0.005, 0.01, 0.01);
             soup.plate(m, 0.0, -0.005, -0.005, 0.01, 0.01);
