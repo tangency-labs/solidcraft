@@ -411,6 +411,8 @@ fn choose(app: &SolveApp, tool: &'static str, picks: Vec<Sel>, was: Option<&Dial
         }
         // Reverse stays ticked whichever method the picks or the Type row choose.
         d.reverse = w.reverse;
+        // A chosen crossing is let go once it finds other picks than it was chosen for.
+        d.crossing_choice.clone_from(&w.crossing_choice);
     }
     // A method the window was not before: its rows that hold a saved pick send its reference.
     if was.is_some_and(|w| w.command() != d.command()) {

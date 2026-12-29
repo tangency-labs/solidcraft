@@ -8598,6 +8598,69 @@ fn point_at_edge_and_plane_chooses_between_two_crossings() {
     assert!(now.x.abs() < 1e-6 && (now.y + other.y).abs() < 1e-6, "unticked, the point is on the first side: {now:?}");
 }
 
+/// #36620: a curved face takes the place of the plane, and the window offers every crossing of the
+/// curve with it: the preview follows the choice, OK saves it, Edit Feature brings it back and an
+/// unchanged OK leaves the design as it was. New picks start at their own first crossing.
+#[test]
+fn point_at_edge_and_face_offers_every_crossing() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("solid.cylinder", json!({"base": [0, 0, 0], "radius": 10, "height": 8})).unwrap();
+    h.app.run("sketch.create", json!({"plane": "XZ", "name": "S"})).unwrap();
+    h.app.run("sketch.line", json!({"points": [[-15, -4], [15, -4]], "ids": ["through"]})).unwrap();
+    h.app.run("sketch.line", json!({"points": [[0, -5], [15, -5]], "ids": ["out"]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.set_origin_shown(false);
+    h.settle();
+    let sketch = h.app.session.doc.find_feature("S").unwrap().id;
+    let world = h.app.session.world_state().unwrap();
+    let side = Vec3::new(0.0, -10.0, 4.0);
+    let index = solidcraft_engine::doc::appearance::face_index_at(&world.bodies[0], side).unwrap();
+    let face = Sel::Face { body: world.bodies[0].name.clone(), index, point: side };
+    h.app.start("construct.point.edge_plane");
+    h.frames(2);
+    let shown = || crate::scenario::handle_at("dialog:Crossing").is_some();
+    let pick = |h: &mut crate::scenario::Harness, id: &str| {
+        let d = h.app.dialog.as_mut().unwrap();
+        d.inputs[0].items = vec![crate::selection::curve_pick(id, sketch, None)];
+        d.inputs[1].items = vec![face.clone()];
+        wait_feature_preview(h);
+    };
+    assert!(!shown(), "nothing picked yet");
+    pick(&mut h, "through");
+    assert!(shown(), "two crossings");
+    let first = format!("{:?}", h.app.preview.points);
+    h.app.dialog.as_mut().unwrap().extra.insert("crossing".into(), json!(2));
+    wait_feature_preview(&mut h);
+    assert_ne!(format!("{:?}", h.app.preview.points), first, "the preview moves to the other crossing");
+    pick(&mut h, "out");
+    assert!(!shown(), "one crossing: nothing to choose");
+    assert!(!h.app.dialog.as_ref().unwrap().extra.contains_key("crossing"), "the choice went with its picks");
+    pick(&mut h, "through");
+    h.app.dialog.as_mut().unwrap().extra.insert("crossing".into(), json!(2));
+    wait_feature_preview(&mut h);
+    h.step(&json!({"key": "Enter"})).unwrap();
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog);
+    let id = h.app.session.doc.features.last().unwrap().id;
+    let at = |h: &crate::scenario::Harness| {
+        solidcraft_engine::view::construction_points(&h.app.session).into_iter().find(|p| p.0 == id).map(|p| p.2).unwrap()
+    };
+    // The segment along x at y = 0 leaves the cylinder of radius 10 at x = 10.
+    assert!(at(&h).dist(Vec3::new(10.0, 0.0, 4.0)) < 1e-5, "{:?}", at(&h));
+    let before = h.app.session.doc.to_json();
+    h.app.edit_feature(id);
+    h.frames(3);
+    assert!(shown(), "editing it shows the crossings");
+    h.step(&json!({"key": "Enter"})).unwrap();
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog);
+    assert_eq!(h.app.session.doc.to_json(), before, "OK unchanged keeps it");
+    h.app.edit_feature(id);
+    h.frames(3);
+    h.app.dialog.as_mut().unwrap().extra.insert("crossing".into(), json!(1));
+    h.frames(2);
+    h.step(&json!({"key": "Enter"})).unwrap();
+    assert!(at(&h).dist(Vec3::new(-10.0, 0.0, 4.0)) < 1e-5, "{:?}", at(&h));
+}
+
 /// #33788 review: in a moved component, YZ is the component's own plane, so its round edge crosses
 /// it at two points and Other side shows, while the point is made and while it is edited from the
 /// root.
