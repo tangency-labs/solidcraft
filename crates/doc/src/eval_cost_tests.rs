@@ -3857,7 +3857,7 @@ fn model_with_feature_bodies() -> (Document, Model) {
         if i == 9 {
             bodies.remove(&first);
         }
-        Arc::make_mut(&mut result.state).feature_bodies = bodies.clone();
+        Arc::make_mut(&mut result.state).feature_bodies = bodies.iter().map(|(id, names)| (*id, names.clone())).collect();
     }
     (doc, model)
 }
