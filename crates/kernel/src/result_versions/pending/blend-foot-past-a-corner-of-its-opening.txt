@@ -1,0 +1,1 @@
+blend: a round or chamfer at a round boss's foot, set to reduce its size to fit, gets the size asked for where it reaches past a corner of the opening the foot ends at; it was reduced (#43895)
