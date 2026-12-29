@@ -3216,8 +3216,15 @@ impl FilletCorner {
                 None,
                 SolverOperation::Minimize,
             )?;
+            // (W at an end of the edge is not inside it: the drop's parameter can lie past the
+            // end by rounding, and the piece cut off there would have no length)
+            let mut at_end = false;
+            for t in [ivl.min(), ivl.max()] {
+                at_end |= c.evaluate_point(env.k, t)?.distance(cap.seam_point) <= tol;
+            }
             let inside = d.success
                 && d.distance <= tol
+                && !at_end
                 && d.parameter > ivl.min()
                 && d.parameter < ivl.max();
             if inside {
