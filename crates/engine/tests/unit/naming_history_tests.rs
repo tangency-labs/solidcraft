@@ -2151,6 +2151,35 @@ fn an_extrude_to_object_keeps_the_face_history_of_the_body_its_end_stays_on() {
     }
 }
 
+/// Beside a second side the end on the To face has the name of the cap at that end, not one by its
+/// height, which the other end can have too (#43436): a 10 x 10 profile starts at z 20 and runs down To
+/// a ramp and 10 up, straight and tapered. Both ends lie above the sketch, and each has a name of its
+/// own, so a sketch on the upper one keeps its attachment, as it did before the lower one had a name.
+#[test]
+fn both_ends_of_a_two_sided_extrude_to_object_have_a_name_of_their_own() {
+    for taper in ["0 deg", "2 deg"] {
+        let mut s = crate::session();
+        run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 20, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}}));
+        run(&mut s, "sketch.line", json!({"points": [[-20, 5], [40, 5], [40, 18], [-20, 12]], "closed": true}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"distance": 40, "operation": "new", "body_name": "Ramp"}));
+        run(&mut s, "sketch.create", json!({"plane": "XY"}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 0], [10, 10], [0, 10]], "closed": true}));
+        run(&mut s, "sketch.finish", json!({}));
+        let sides =
+            json!({"start_offset": 20, "to": [5, 5, 14.5], "distance2": 10, "taper": taper, "operation": "new", "name": "Two", "body_name": "Two"});
+        run(&mut s, "solid.extrude", sides);
+        let two = id(&s, "Two");
+        let named = names(&s, "Two");
+        for end in ["top", "bottom"] {
+            assert!(named.contains(&(format!("F{two}:{end}"), true)), "{taper}, {end}: {named:?}");
+        }
+        let made = run(&mut s, "sketch.create", json!({"plane": {"face": [5, 5, 30]}}));
+        assert_eq!(made["attachment"], "exact_face", "{taper}: {made}");
+        run(&mut s, "sketch.finish", json!({}));
+    }
+}
+
 /// Designs the SolidCraft 0.76.0 release saved while the body lost its history (#43436): the lug of
 /// [`an_extrude_to_object_keeps_the_face_history_of_the_body_its_end_stays_on`], mirrored in one and
 /// stopped 3 short in the other, with a round of 1 on a lug edge ("Round") and a lug end pushed out by

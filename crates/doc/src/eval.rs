@@ -26559,7 +26559,7 @@ fn feature_tools_with_constructor(
                             base + b,
                             extent.extend_to_face,
                             edge_end,
-                            extent.to_guessed_end,
+                            at(base + b).0.filter(|_| !extent.to_guessed_end).as_deref(),
                             trim_operand,
                             &mut at_body,
                         )?;
@@ -26712,7 +26712,7 @@ fn feature_tools_with_constructor(
                         base + sign * len,
                         extent.extend_to_face,
                         edge_end,
-                        extent.to_guessed_end,
+                        (!extent.to_guessed_end).then(|| crate::lineage::extrude_cap_role(base + sign * len)).as_deref(),
                         trim_operand,
                         &mut at_body,
                     )?;
@@ -26894,6 +26894,11 @@ fn feature_tools_with_constructor(
             {
                 let start = if hi > 0.0 { lo + off } else { hi + off };
                 let far = if hi > 0.0 { hi + off } else { lo + off };
+                // The end takes the name of the cap it replaces: beside a second side that is not by its height.
+                let cap_roles = if extent.distance2.is_some() { CapRoles::TwoSided } else { CapRoles::ByHeight };
+                let ([low, high], _) = extrude_cap_names(cap_roles, lo + off, hi + off, None);
+                let replaced = if hi > 0.0 { high } else { low };
+                let end = replaced.filter(|_| !extent.to_guessed_end);
                 tools = trim_to_curved_face(
                     tools,
                     tb,
@@ -26905,7 +26910,7 @@ fn feature_tools_with_constructor(
                     far,
                     extent.extend_to_face,
                     edge_end,
-                    extent.to_guessed_end,
+                    end.as_deref(),
                     trim_operand,
                     &mut at_body,
                 )?;
@@ -38849,8 +38854,8 @@ fn trim_to_face(
 }
 
 /// `part` of `tool`, cut where it reaches the To face: its end takes the role `end`, the one the
-/// extrude's cap there has at a distance or a plane ([`trim_to_plane`]). `None` leaves it without
-/// one, as older designs have it ([`crate::Extent::to_guessed_end`]).
+/// extrude's cap there has at a distance. `None` leaves it without one, as older designs have it
+/// ([`crate::Extent::to_guessed_end`]).
 fn end_on_face(tool: &Traced, part: Body, end: Option<&str>) -> Traced {
     match end {
         Some(role) => tool.cut_at_surface(part, role),
@@ -38986,7 +38991,8 @@ fn cut_stops_short(operation: Operation, at_body: bool, target: &str, warning: &
 
 /// Tools run from level `start` along `plane`'s normal out to `far`, through `target`, cut back
 /// to its curved To face `face` (`to` is the To pick): to the face itself ([`trim_to_face`]), or
-/// with a To offset to the face's offset surface ([`trim_to_offset_face`], #12617).
+/// with a To offset to the face's offset surface ([`trim_to_offset_face`], #12617). The end takes
+/// the role `end`, that of the cap at `far` it replaces ([`end_on_face`]).
 #[allow(clippy::too_many_arguments)]
 fn trim_to_curved_face(
     tools: Vec<Traced>,
@@ -38999,12 +39005,10 @@ fn trim_to_curved_face(
     far: f64,
     extend: bool,
     exact: bool,
-    guessed_end: bool,
+    end: Option<&str>,
     operand: fn(&ModelBody) -> Traced,
     at_body: &mut bool,
 ) -> Result<Vec<Traced>> {
-    let role = (!guessed_end).then(|| crate::lineage::extrude_cap_role(far));
-    let end = role.as_deref();
     if to_offset.abs() <= 1e-9 {
         return trim_to_face(tools, target, face, to, plane, start, far, extend, exact, end, operand, at_body);
     }
@@ -39081,7 +39085,7 @@ fn tapered_reach(
         base + sign * through,
         false,
         false,
-        false,
+        None,
         ModelBody::traced,
         &mut false,
     ) {
