@@ -64,7 +64,8 @@ pub struct HoleParams {
     #[schemars(schema_with = "blank_or_length_schema")]
     pub diameter: Option<LengthExpr>,
     /// A clearance hole for a metric bolt size, `M1.6` to `M64` (or with its pitch, `M4x0.7`), its
-    /// diameter from ISO 273 for `fit`. Ignored for the size when `diameter` is given.
+    /// diameter from ISO 273 for `fit`; or a text parameter or words expression that comes to one,
+    /// which the hole follows. Ignored for the size when `diameter` is given.
     #[serde(default)]
     pub clearance: Option<String>,
     /// With `clearance`: close, normal or loose (ISO 273; fine, medium and coarse are older names
@@ -83,6 +84,14 @@ pub struct HoleParams {
     /// An expression with parameters is kept, so the recess follows them. Default: 0.5 mm.
     #[serde(default)]
     pub head_gap: Option<LengthExpr>,
+    /// A print allowance added to the diameter the hole has without it (`diameter`, the
+    /// `clearance` bolt's ISO 273 size or the `thread`'s drill), negative to drill smaller; kept as
+    /// given, so the hole follows its parameters while it keeps its standard. A recess `head` sizes
+    /// grows by it too; one given keeps its size. Not with `modeled`. Blank text is the same as
+    /// left out. Default: none.
+    #[serde(default, deserialize_with = "blank_or_length")]
+    #[schemars(schema_with = "blank_or_length_schema")]
+    pub allowance: Option<LengthExpr>,
     /// How deep, measured from the face the hole enters (for a sketch point inside a body, from
     /// the sketch plane), or with `measure_from: "position"` from `position` along the axis.
     /// Default: through all. Blank text is the same as left out.
@@ -177,9 +186,14 @@ pub struct HoleParams {
     /// face, that body; else the bodies at `position` (the shown ones while some are hidden).
     #[serde(default)]
     pub targets: Option<StringList>,
+    /// Upstream features whose live created or modified bodies are dynamically drilled alongside
+    /// `targets`.
+    #[serde(default)]
+    pub target_features: Option<super::types::FeatureRefList>,
     /// The body the position was picked on: the point is read in that body's frame (a moved
     /// component's). With no `targets` or `participants` it is the only body drilled; when either
-    /// is given it must be among them (or `["*"]`). A name that no body has is refused.
+    /// is given it must be among them (or `["*"]`). `target_features` count like `targets`: the
+    /// bodies they make are among those named. A name that no body has is refused.
     #[serde(default)]
     pub body: Option<String>,
     /// Sketch points: a point inside a body starts its hole at the body's surface whatever plane
@@ -277,9 +291,8 @@ fn is_blank(v: &Value) -> bool {
     v.as_str().is_some_and(|t| t.trim().is_empty())
 }
 
-/// A length as [`LengthExpr`] reads it, where blank text and `null` are left out, as the handler
-/// leaves them out (`depth`, `diameter`).
-fn blank_or_length<'de, D: Deserializer<'de>>(d: D) -> Result<Option<LengthExpr>, D::Error> {
+/// A length as [`LengthExpr`] reads it, where blank text and `null` are left out.
+pub(super) fn blank_or_length<'de, D: Deserializer<'de>>(d: D) -> Result<Option<LengthExpr>, D::Error> {
     let v = Value::deserialize(d)?;
     if v.is_null() || is_blank(&v) {
         return Ok(None);
@@ -287,7 +300,7 @@ fn blank_or_length<'de, D: Deserializer<'de>>(d: D) -> Result<Option<LengthExpr>
     LengthExpr::deserialize(v).map(Some).map_err(D::Error::custom)
 }
 
-fn blank_or_length_schema(generator: &mut SchemaGenerator) -> Schema {
+pub(super) fn blank_or_length_schema(generator: &mut SchemaGenerator) -> Schema {
     let length = generator.subschema_for::<LengthExpr>();
     json_schema!({"anyOf": [length, blank_text(), {"type": "null"}]})
 }

@@ -529,7 +529,7 @@ fn same_class<O: ClassObject>(a: &PointClassification<O>, b: &PointClassificatio
 }
 
 /// Merges interval `ll` of `cc` with interval `ll + 1`, optionally updating its middle.
-fn merge_interval_with_next<O: ClassObject>(
+pub(super) fn merge_interval_with_next<O: ClassObject>(
     cc: &mut CurveClassification<O>,
     ll: usize,
     new_mid: Option<PointClassification<O>>,

@@ -3,6 +3,13 @@ use super::*;
 /// Runs `commands`, each with its parameters; the last must combine two bodies. The volume of what it
 /// leaves, or its error.
 fn combined(commands: &[(&str, Value)]) -> std::result::Result<f64, String> {
+    let pieces = combined_pieces(commands)?;
+    assert_eq!(pieces.len(), 1, "{pieces:?}");
+    Ok(pieces[0])
+}
+
+/// As [`combined`], with the volume of each body it leaves.
+fn combined_pieces(commands: &[(&str, Value)]) -> std::result::Result<Vec<f64>, String> {
     let mut s = Session::default();
     let ((id, params), before) = commands.split_last().expect("commands");
     for (id, params) in before {
@@ -10,9 +17,7 @@ fn combined(commands: &[(&str, Value)]) -> std::result::Result<f64, String> {
     }
     s.execute(id, params).map_err(|e| e.to_string())?;
     let m = run(&mut s, "inspect.measure", json!({}));
-    let bodies = m["bodies"].as_array().unwrap();
-    assert_eq!(bodies.len(), 1, "{m}");
-    Ok(bodies[0]["volume_mm3"].as_f64().unwrap())
+    Ok(m["bodies"].as_array().unwrap().iter().map(|b| b["volume_mm3"].as_f64().unwrap()).collect())
 }
 
 /// #36862: a plate whose side is within 6e-5 of a box's top from x = 1.354 on, and starts 7.6e-6 below
@@ -180,10 +185,42 @@ fn plate_with_side(points: &[[f64; 2]], degree: usize, thick: f64) -> Vec<(&'sta
     ]
 }
 
+/// #35484: three more sides that rise a little above a box's top and then dip through it, whose first
+/// result the check refuses with "Certify geometry" off. The certified second try gave a body without the
+/// thin gap under the rise: 0.113266 and 0.155836 mm³ of overlap, and 264.000000 mm³ left by a cut. Each is
+/// the integral of the side, or refused in the words of the first try.
+#[test]
+fn a_second_try_does_not_lose_the_gap_under_a_low_rise() {
+    let side = |ends: f64, count: usize, at: usize, rise: f64, dip: f64| {
+        let mut points: Vec<[f64; 2]> = (0..count).map(|x| [x as f64, 0.0]).collect();
+        (points[0][1], points[1][1], points[at][1], points[at + 1][1]) = (ends, ends, rise, dip);
+        points
+    };
+    let mut first = side(-0.015359586892169746, 16, 10, 0.010592747110862548, -0.04362597663769994);
+    first[2][1] = -0.0004246302294928772;
+    let second = side(-0.0017021832988646807, 13, 10, 0.011566482468777839, -0.030855737331215077);
+    let third = side(-0.008251418851187702, 12, 9, 0.01653503727569753, -0.052064670985232625);
+    for (points, degree, thick, operation, exact) in
+        [(first, 3, 2.0, "intersect", 0.120225), (second, 4, 8.0, "intersect", 0.181874), (third, 4, 8.0, "cut", 263.966369)]
+    {
+        let mut commands = plate_with_side(&points, degree, thick);
+        let length = points.len() + 1;
+        commands.push((
+            "solid.box",
+            json!({"corner": [-1, -5, -1], "length": length, "width": 5, "height": thick + 2.0, "operation": "new", "body_name": "Box"}),
+        ));
+        commands.push(("solid.combine", json!({"target": "Plate", "tools": ["Box"], "operation": operation})));
+        match solidcraft_kernel::rigor::following_designs(|| combined(&commands)) {
+            Ok(volume) => assert!((volume - exact).abs() < 1e-4, "{operation}: {volume}, not {exact}"),
+            Err(why) => assert!(why.contains("SMLib's check refuses the result"), "{operation}: {why}"),
+        }
+    }
+}
+
 /// #36862: a side that starts 0.006 below a box's top, rises 0.0002 above it, dips 0.044 through it and
 /// then runs flush. With its crossings split, the piece with the second dip and the flush run was taken
 /// for flush all along: the overlap was 0.075346 mm³ and the cut 360.629870. Each is the integral,
-/// 0.706145 and 359.999072 mm³, or refused.
+/// 0.706145 (one piece for each dip) and 359.999072 mm³, or refused.
 #[test]
 fn a_second_dip_before_a_flush_run_is_not_lost() {
     let mut points: Vec<[f64; 2]> = (0..16).map(|x| [f64::from(x), 0.0]).collect();
@@ -191,12 +228,12 @@ fn a_second_dip_before_a_flush_run_is_not_lost() {
     points[1][1] = -0.006041811619078899;
     points[5][1] = 0.0028596693534500106;
     points[6][1] = -0.08139031766507335;
-    for (operation, exact) in [("intersect", 0.706145), ("cut", 359.999072)] {
+    for (operation, count, exact) in [("intersect", 2, 0.706145), ("cut", 1, 359.999072)] {
         let mut commands = plate_with_side(&points, 5, 8.0);
         commands.push(("solid.box", json!({"corner": [-1, -5, -1], "length": 17, "width": 5, "height": 10, "operation": "new", "body_name": "Box"})));
         commands.push(("solid.combine", json!({"target": "Plate", "tools": ["Box"], "operation": operation})));
-        match combined(&commands) {
-            Ok(volume) => assert!((volume - exact).abs() < 2e-4, "{operation}: {volume}"),
+        match combined_pieces(&commands) {
+            Ok(pieces) => assert!(pieces.len() == count && (pieces.iter().sum::<f64>() - exact).abs() < 2e-4, "{operation}: {pieces:?}"),
             Err(why) => assert!(why.contains("SMLib boolean"), "{operation}: {why}"),
         }
     }
@@ -219,5 +256,83 @@ fn a_split_along_a_flush_side_that_dips_gives_no_material_twice() {
         let m = run(&mut s, "inspect.measure", json!({}));
         let pieces: Vec<f64> = m["bodies"].as_array().unwrap().iter().map(|b| b["volume_mm3"].as_f64().unwrap()).collect();
         assert!((pieces.iter().sum::<f64>() - 84.785045).abs() < 1e-4, "{pieces:?}");
+    }
+}
+
+/// #41551: joins of a plate and a box 5 deep whose face the plate's side runs along in low waves, each
+/// against the integral of the side. The first side rises 0.0023 over the face, dips 0.0044 under it
+/// and ends with a wave 0.00024 high: that last crossing was left out as too shallow, and the whole
+/// side past the first one was taken for the face (299.982855 mm³). The second only dips under the
+/// face, touching it at both ends and along one stretch between, so the join is the box; a dip between
+/// two touches was taken for the face too (219.948413 mm³). The third is #41653's, inside the box like the
+/// second (179.983148 mm³).
+#[test]
+fn a_shallow_wave_along_a_face_does_not_lose_the_dip_beside_it() {
+    let rises_and_dips = [
+        0.0,
+        0.0,
+        0.0,
+        0.004308307093408153,
+        -0.004930108360244756,
+        -0.004250994423851819,
+        -0.003985325842979835,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        -0.0004000604362617588,
+        0.0005366735067926098,
+        0.0,
+    ];
+    let only_dips = [0.0, 0.0, -0.0027433912569958074, -0.005588872222175514, 0.0, 0.0, 0.0, 0.0, -0.019560114606859476, 0.0];
+    let inside = [0.0, 0.0, 0.0, 0.0, -0.002065593126462084, -0.002127940847344858, -0.004791905552981235, 0.0];
+    for (heights, exact) in [(&rises_and_dips[..], 300.005848), (&only_dips[..], 220.0), (&inside[..], 180.0)] {
+        let points: Vec<[f64; 2]> = (0_u32..).zip(heights).map(|(x, y)| [f64::from(x), *y]).collect();
+        let length = points[points.len() - 1][0];
+        let spans = length - 2.0;
+        let mut knots = vec![0.0; 4];
+        knots.extend((1_u32..).map(f64::from).take_while(|u| *u < spans));
+        knots.extend([spans; 4]);
+        let volume = combined(&[
+            ("sketch.create", json!({"plane": "XY", "name": "S"})),
+            ("sketch.spline.control_knots", json!({"points": points, "degree": 3, "knots": knots})),
+            ("sketch.line", json!({"points": [[0.0, 0.0], [0, -3.0], [length, -3.0], [length, 0.0]]})),
+            ("sketch.finish", json!({})),
+            ("solid.extrude", json!({"sketch": "S", "distance": 2.0, "operation": "new", "body_name": "A"})),
+            (
+                "solid.box",
+                json!({"corner": [-1.0, -5.0, -1.0], "length": length + 2.0, "width": 5.0, "height": 4.0, "operation": "new", "body_name": "B"}),
+            ),
+            ("solid.combine", json!({"target": "A", "tools": ["B"], "operation": "join"})),
+        ]);
+        assert!(volume.as_ref().is_ok_and(|v| (v - exact).abs() < 1e-6), "{exact}: {volume:?}");
+    }
+}
+
+/// #41551, review: a plate whose side starts with a wave 0.00017 over a box's face, dips 0.0014 through
+/// it and rises 0.00026 again. With every crossing split the first wave was still taken for the face, and
+/// as it is too low to be placed the overlap came out as 2999.666523 mm³ and the cut as 0.048954 mm³. Each
+/// is the integral of the side, or refused.
+#[test]
+fn a_wave_too_low_to_be_placed_is_not_lost_without_a_word() {
+    let heights = [0.0, 0.0005417376851903249, -0.00115064205279384, -0.0017159242050389897, 0.0, 0.0004332088748510983, 0.0, 0.0];
+    let points: Vec<[f64; 2]> = (0_u32..).zip(heights).map(|(x, y)| [f64::from(x) * 100.0 / 7.0, y]).collect();
+    for (operation, exact) in [("intersect", 2999.647347), ("cut", 0.068130)] {
+        let volume = combined(&[
+            ("sketch.create", json!({"plane": "XY", "name": "S"})),
+            (
+                "sketch.spline.control_knots",
+                json!({"points": points, "degree": 3, "knots": [0.0, 0.0, 0.0, 0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 5.0, 5.0, 5.0]}),
+            ),
+            ("sketch.line", json!({"points": [[0, 0], [0, -3], [100, -3], [100, 0]]})),
+            ("sketch.finish", json!({})),
+            ("solid.extrude", json!({"sketch": "S", "distance": 10.0, "operation": "new", "body_name": "P"})),
+            ("solid.box", json!({"corner": [-1, -5, -1], "length": 102, "width": 5, "height": 12.0, "operation": "new", "body_name": "B"})),
+            ("solid.combine", json!({"target": "P", "tools": ["B"], "operation": operation})),
+        ]);
+        match volume {
+            Ok(volume) => assert!((volume - exact).abs() < 1e-5, "{operation}: {volume}"),
+            Err(why) => assert!(why.contains("SMLib boolean"), "{operation}: {why}"),
+        }
     }
 }
