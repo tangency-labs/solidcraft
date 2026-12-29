@@ -2198,8 +2198,9 @@ fn sharp_end(
         let points = points_along(k, b, rim, origin)?;
         let points: Vec<[f64; 2]> = points.iter().map(|p| [p.dot(along), p.dot(off)]).collect();
         let crossed = points
-            .windows(2)
-            .filter(|w| (w[0][0] > middle) != (w[1][0] > middle))
+            .iter()
+            .zip(points.iter().skip(1))
+            .filter(|(p, q)| (p[0] > middle) != (q[0] > middle))
             .count();
         if crossed == 0 {
             continue;
@@ -2391,7 +2392,7 @@ mod tests {
             } else {
                 (wide, high)
             };
-            let past = (625.0_f64 - (25.0 - other).powi(2)).sqrt() - own;
+            let past = (625.0_f64 - (25.0 - other) * (25.0 - other)).sqrt() - own;
             let by_hand = past * past / 50.0;
             assert!(
                 (ledge - by_hand).abs() < 1e-3 * by_hand + 1e-13,
