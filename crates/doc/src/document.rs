@@ -9566,10 +9566,17 @@ fn splits_by_planar_curves(f: &Feature) -> bool {
     matches!(&f.kind, FeatureKind::Sketch { sketch, .. } if !sketch.splits_with_wires())
 }
 
+/// Whether `kind` splits faces by the planar curves of its sketch, as `planar` tells of an id.
+fn is_planar_split(kind: &FeatureKind, planar: impl Fn(u64) -> bool) -> bool {
+    matches!(kind, FeatureKind::SplitFace { sketch: Some(sketch), wires, .. } if wires.is_empty() && planar(sketch.0))
+}
+
 /// `cuts_off_curve` off for a split by the planar curves of its sketch, as `planar` tells of an id.
 fn clear_planar_cut_off_curve(kind: &mut FeatureKind, planar: impl Fn(u64) -> bool) {
-    if let FeatureKind::SplitFace { sketch: Some(sketch), wires, cuts_off_curve, .. } = kind {
-        *cuts_off_curve &= !(wires.is_empty() && planar(sketch.0));
+    if is_planar_split(kind, planar)
+        && let FeatureKind::SplitFace { cuts_off_curve, .. } = kind
+    {
+        *cuts_off_curve = false;
     }
 }
 
@@ -11180,6 +11187,12 @@ impl Document {
         for f in &mut self.features {
             clear_planar_cut_off_curve(&mut f.kind, |sketch| planar.contains(&sketch));
         }
+    }
+
+    /// Whether `kind` splits faces by the planar curves of a sketch of this design. Such a split
+    /// has no `cuts_off_curve`: opening, replaying and editing it all go by this.
+    pub fn splits_by_planar_curves(&self, kind: &FeatureKind) -> bool {
+        is_planar_split(kind, |sketch| self.feature(sketch).is_some_and(splits_by_planar_curves))
     }
 
     /// What this design holds that a plain JSON design can't carry: binary data, which only a

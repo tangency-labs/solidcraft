@@ -1540,6 +1540,73 @@ fn a_loop_too_far_round_edited_field_by_field_is_an_old_split_only_by_its_own_sk
     assert!(refused(&s, &r), "{r:?}");
 }
 
+/// An old split by one 3D curve of a sketch that has planar curves too, edited to split by those
+/// (`wires: []`), is a new split from then on: picking the sketch's wide loop after it is refused in
+/// the session that edited it as in one that saved and opened it between, by either edit command.
+#[test]
+fn an_old_split_edited_to_planar_curves_is_new_before_and_after_it_is_saved() {
+    let wall_loop = |half: f64| -> Vec<[f64; 3]> {
+        (0..=72)
+            .map(|i| {
+                let t = std::f64::consts::TAU * f64::from(i % 72) / 72.0;
+                let u = (180.0 + half * t.det_cos()).to_radians();
+                [20.0 * u.det_cos(), 20.0 * u.det_sin(), 30.0 + 12.0 * t.det_sin()]
+            })
+            .collect()
+    };
+    let split = |s: &Session| s.doc.features.iter().rev().find(|f| matches!(f.kind, solidcraft_doc::FeatureKind::SplitFace { .. })).unwrap().clone();
+    let marked = |s: &Session| matches!(split(s).kind, solidcraft_doc::FeatureKind::SplitFace { cuts_off_curve: true, .. });
+    let reopened = |json: &str| crate::session_new(solidcraft_doc::Document::from_json(json).unwrap());
+    for redefine in [true, false] {
+        let edit = |s: &mut Session, wires: Value| {
+            let id = split(s).id;
+            if redefine {
+                let params = json!({"faces": [on_wall(180.0)], "body": "B", "sketch": "Both", "wires": wires});
+                s.execute("timeline.redefine", &json!({"feature": id, "command": "solid.split_face", "params": params}))
+            } else {
+                s.execute("timeline.edit", &json!({"feature": id, "set": {"wires": wires}}))
+            }
+        };
+        let mut s = round_wall();
+        run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Both"}));
+        run(&mut s, "sketch.line", json!({"points": [[-30, -50], [30, -50]]}));
+        run(&mut s, "sketch.options", json!({"sketch_3d": true}));
+        run(&mut s, "sketch.spline3d", json!({"points": wall_loop(40.0)}));
+        run(&mut s, "sketch.spline3d", json!({"points": wall_loop(100.0)}));
+        run(&mut s, "sketch.finish", json!({}));
+        let ids: Vec<String> = s
+            .doc
+            .features
+            .iter()
+            .find_map(|f| match &f.kind {
+                solidcraft_doc::FeatureKind::Sketch { sketch, .. } => Some(sketch.wires.iter().map(|w| w.id.clone()).collect()),
+                _ => None,
+            })
+            .unwrap();
+        let [small, wide] = &ids[..] else { panic!("{ids:?}") };
+        run(&mut s, "solid.split_face", json!({"faces": [on_wall(180.0)], "body": "B", "sketch": "Both", "wires": [small]}));
+        let mut doc: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+        doc["features"].as_array_mut().unwrap().iter_mut().find(|f| f["type"] == "split_face").unwrap()["cuts_off_curve"] = Value::Bool(true);
+        let mut s = reopened(&doc.to_string());
+        assert!(marked(&s), "an old split by a 3D curve it names");
+        edit(&mut s, json!([small])).unwrap();
+        assert!(marked(&s), "redefine {redefine}: the same curve");
+        // The line at z = 50 cuts the wall into 2π · 20 · 50 and 2π · 20 · 10.
+        edit(&mut s, json!([])).unwrap();
+        let pieces = wall_pieces(&mut s);
+        assert!(pieces.iter().any(|a| (a - 2000.0 * std::f64::consts::PI).abs() < 1e-3), "{pieces:?}");
+        let mut opened = reopened(&s.doc.to_json());
+        for (from, s) in [("edited", &mut s), ("reopened", &mut opened)] {
+            assert!(!marked(s), "redefine {redefine}, {from}");
+            let said = match edit(s, json!([wide])) {
+                Err(e) => e.to_string(),
+                Ok(_) => s.model.result(split(s).id).unwrap().error.clone().unwrap_or_default(),
+            };
+            assert!(said.contains("too far round the faces"), "redefine {redefine}, {from}: {said}");
+        }
+    }
+}
+
 /// The same saved split, exported as a script and replayed: each step is read as a design with that
 /// one feature, and the split keeps its four pieces and the warning. So does a script the 0.76.0
 /// release exported, whose steps don't have the mark and whose `about` names that release's format.
