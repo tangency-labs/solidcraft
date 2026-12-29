@@ -20421,10 +20421,10 @@ fn fillet_fit_reduce_keeps_the_radius_where_it_fits() {
 /// A stepped ring, 22 high with a top 4 wide, turned 200 degrees. A round wider than 4 on the top's
 /// inner edge takes the ring's whole top off, and the edge at its end with it. With `fit: reduce` the
 /// fillet says so beside the note of the reduced radius: where one edge alone is reduced (the slanted
-/// edge at the far end, asked 6) and where all take one radius (with the lowest upright there,
-/// asked 9). The part is the same as without the end edge picked, where nothing is said of it. The end
-/// edge and the slanted one, asked 6, are reduced too, but no round of theirs takes an edge away at any
-/// size that builds: only the reduced radius is said.
+/// edge at the far end, asked 6) and where all take one radius (with the slanted edge at the near end,
+/// on one face with the end edge). The part is the same as without the end edge picked, at the radii
+/// used, where nothing is said of it. The end edge and the slanted one, asked 6, are reduced too, but
+/// no round of theirs takes an edge away at any size that builds: only the reduced radius is said.
 #[test]
 fn a_reduced_fillet_names_the_edge_its_larger_round_removes() {
     let mut s = Session::default();
@@ -20441,10 +20441,11 @@ fn a_reduced_fillet_names_the_edge_its_larger_round_removes() {
     let (top, end) = ([-0.695, 3.939, 22.0], [6.0, 0.0, 22.0]);
     let gone = "the edge at (6, 0, 22) was removed by the larger round, so it is not rounded";
     assert_eq!(round(&[top, end], 6.0).0, gone, "nothing reduced");
-    for (far, radius) in [([-12.686, -4.617, 10.0], 6.0), ([-16.914, -6.156, 3.0], 9.0)] {
-        let (said, without) = round(&[top, far], radius);
-        assert!(said.starts_with("the radius is reduced to ") && !said.contains("removed"), "{said}");
-        let (said, v) = round(&[top, end, far], radius);
+    // Without the end edge, the top's edge takes the radius asked: where all take one, that one is asked.
+    for (far, one) in [([-12.686, -4.617, 10.0], None), ([13.5, 0.0, 10.0], Some(5.407))] {
+        let (said, without) = round(&[top, far], one.unwrap_or(6.0));
+        assert!(said.starts_with("the radius is reduced to ") == one.is_none() && !said.contains("removed"), "{said}");
+        let (said, v) = round(&[top, end, far], 6.0);
         let reduced = said.strip_suffix(gone).and_then(|note| note.strip_suffix("; "));
         assert!(reduced.is_some_and(|note| note.starts_with("the radius is reduced to ")), "{said}");
         assert!(rel(v, without) < 1e-9, "{v}, without the end edge {without}");

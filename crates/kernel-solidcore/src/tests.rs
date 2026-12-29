@@ -796,10 +796,10 @@ fn fillet_max_each_reduces_only_where_the_radius_does_not_fit() {
 /// A stepped ring, 22 high with a top 4 wide, turned 200 degrees. A round wider than 4 on the top's
 /// inner edge takes the ring's whole top off, and the edge at its end with it: a reduced fillet gives
 /// that pick back, where one edge alone is reduced (the slanted edge at the far end, asked 6) and
-/// where all take one radius (with the lowest upright there, asked 9). The body is the same as
-/// without the end edge picked. The end edge and the slanted one, asked 6, are reduced too, but no
-/// round of theirs takes an edge away at any size that builds: none is given back, whether the search
-/// starts from a size the refusal named or not.
+/// where all take one radius (with the slanted edge at the near end, on one face with the end edge).
+/// The body is the same as without the end edge picked, at the radii used. The end edge and the
+/// slanted one, asked 6, are reduced too, but no round of theirs takes an edge away at any size that
+/// builds: none is given back, whether the search starts from a size the refusal named or not.
 #[test]
 fn a_reduced_fillet_gives_back_the_edge_its_larger_round_removes() {
     let section = [(4.0, 0.0), (18.0, 0.0), (18.0, -6.0), (9.0, -14.0), (8.0, -22.0), (4.0, -22.0)];
@@ -808,14 +808,14 @@ fn a_reduced_fillet_gives_back_the_edge_its_larger_round_removes() {
     let ring = revolve(&Plane::XZ, &[Region2 { outer, holes: vec![] }], Vec2::ZERO, Vec2::new(0.0, -1.0), turn).unwrap().pop().unwrap();
     let at = |angle: f64, r: f64, z: f64| Vec3::new(r * angle.det_cos(), r * angle.det_sin(), z);
     let (top, end) = (at(turn / 2.0, 4.0, 22.0), at(0.0, 6.0, 22.0));
-    let (slanted, upright) = (at(turn, 13.5, 10.0), at(turn, 18.0, 3.0));
+    let (slanted, near) = (at(turn, 13.5, 10.0), at(0.0, 13.5, 10.0));
     let led = |picks: &[Vec3], radius: f64, hint: Option<f64>| {
         let made = fillet_max_each_removing(&ring, picks, radius, FilletTurn::Mitre, hint).unwrap();
         let (radii, b, gone) = made.unwrap_or_else(|| panic!("{picks:?} at {radius}: nothing builds"));
         (radii, measure(&b).unwrap().volume, gone)
     };
     let reduced = |picks: &[Vec3], radius: f64| led(picks, radius, None);
-    for (far, radius, one_for_all) in [(slanted, 6.0, false), (upright, 9.0, true)] {
+    for (far, radius, one_for_all) in [(slanted, 6.0, false), (near, 6.0, true)] {
         let (without_radii, without, gone) = reduced(&[top, far], radius);
         assert_eq!(gone, vec![], "{without_radii:?}");
         for picks in [[top, end, far], [far, end, top]] {
@@ -823,6 +823,8 @@ fn a_reduced_fillet_gives_back_the_edge_its_larger_round_removes() {
             assert_eq!(gone, vec![end], "{radii:?}");
             assert!(radii.iter().any(|r| *r < radius) && radii.iter().all(|r| *r > 4.0), "{radii:?}");
             assert_eq!(radii.iter().all(|r| *r == radii[0]), one_for_all, "{radii:?}");
+            // On its own the top's edge takes the radius asked, so where all take one, that one is set.
+            let without = if one_for_all { measure(&fillet(&ring, &[top, far], radii[0]).unwrap()).unwrap().volume } else { without };
             assert!(rel(v, without) < 1e-9, "{v}, without the end edge {without}");
         }
     }
@@ -830,6 +832,34 @@ fn a_reduced_fillet_gives_back_the_edge_its_larger_round_removes() {
         let (radii, _, gone) = led(&[end, slanted], 6.0, hint);
         assert!(radii.iter().any(|r| *r < 6.0) && gone.is_empty(), "{hint:?}: {radii:?}, {gone:?}");
     }
+}
+
+/// The same ring: the round of its top's inner edge and that of the lowest upright at the far end
+/// touch no common face, and 8 to 8.535 fits each. Both together build too, and take off what each
+/// takes off alone. So a reduced fillet of the two and the end edge, asked 9, does not fall back to one
+/// smaller radius for all: the upright is rounded as alone, the other two as without it.
+#[test]
+fn a_ring_s_top_and_upright_round_together_at_the_sizes_each_takes_alone() {
+    let section = [(4.0, 0.0), (18.0, 0.0), (18.0, -6.0), (9.0, -14.0), (8.0, -22.0), (4.0, -22.0)];
+    let outer = Loop2::polygon(&section.map(|(x, y)| Vec2::new(x, y)));
+    let turn = 200f64.to_radians();
+    let ring = revolve(&Plane::XZ, &[Region2 { outer, holes: vec![] }], Vec2::ZERO, Vec2::new(0.0, -1.0), turn).unwrap().pop().unwrap();
+    let at = |angle: f64, r: f64, z: f64| Vec3::new(r * angle.det_cos(), r * angle.det_sin(), z);
+    let (top, end, upright) = (at(turn / 2.0, 4.0, 22.0), at(0.0, 6.0, 22.0), at(turn, 18.0, 3.0));
+    let volume = |b: &Body| measure(b).unwrap().volume;
+    let whole = volume(&ring);
+    let taken = |picks: &[Vec3], radius: f64| whole - volume(&fillet(&ring, picks, radius).unwrap());
+    for radius in [8.0, 8.4, 8.535] {
+        let (together, apart) = (taken(&[top, upright], radius), taken(&[top], radius) + taken(&[upright], radius));
+        assert!(rel(together, apart) < 1e-8, "{radius}: {together}, one by one {apart}");
+    }
+    let reduced = |picks: &[Vec3]| {
+        let (radii, b, _) = fillet_max_each_removing(&ring, picks, 9.0, FilletTurn::Mitre, None).unwrap().unwrap();
+        (radii, whole - volume(&b))
+    };
+    let ((pair_radii, pair), (alone_radii, alone), (radii, all)) = (reduced(&[top, end]), reduced(&[upright]), reduced(&[top, end, upright]));
+    assert_eq!(radii, [pair_radii, alone_radii].concat());
+    assert!(rel(all, pair + alone) < 1e-8, "{all}, apart {pair} and {alone}");
 }
 
 /// R21 on an edge of a 20 mm cube overflows on its tangent sides, which a round may, taking all
