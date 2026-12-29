@@ -824,6 +824,39 @@ fn coincident_3d_joins_points_puts_a_point_on_a_line_and_keeps_planar_geometry_a
     assert_eq!(r["result"]["changed"], 2, "{r}");
 }
 
+/// #40956: a drawn 3D curve's point named as the selection names it, `<sketch id>:<curve>:<n>`, is
+/// that point to Coincident, Midpoint, Fix and the dimension; a point of another sketch is not.
+#[test]
+fn constraints_take_a_selected_3d_point_by_the_selections_name() {
+    let mut s = Session::default();
+    let sketch = run(&mut s, "sketch.create3d", json!({}))["sketch"].as_u64().unwrap();
+    let line = |s: &mut Session, points: Value| run(s, "sketch.line3d", json!({"points": points}))["curves"][0].as_str().unwrap().to_string();
+    let a = line(&mut s, json!([[0, 0, 0], [20, 0, 10]]));
+    let b = line(&mut s, json!([[40, 10, 5], [60, 20, 0]]));
+    let c = line(&mut s, json!([[0, 50, 5], [10, 60, 0]]));
+    let point = run(&mut s, "sketch.point", json!({"point": [5, 30]}))["point"].as_str().unwrap().to_string();
+    let named = |curve: &str, n: usize| format!("{sketch}:{curve}:{n}");
+
+    s.selection = vec![crate::Sel::SketchPoint { id: named(&a, 0) }, crate::Sel::SketchPoint { id: point.clone() }];
+    let operands = crate::sketch_selection::coincident_operands(&s.selection).unwrap();
+    run(&mut s, "sketch.constraint.fix", json!({"entity": point}));
+    run(&mut s, "sketch.constraint.coincident", operands);
+    near(fit(&s, &a, 0), Vec3::new(5.0, 30.0, 0.0));
+
+    run(&mut s, "sketch.constraint.fix", json!({"entities": [named(&b, 0), named(&b, 1)]}));
+    run(&mut s, "sketch.constraint.midpoint", json!({"a": named(&a, 1), "b": b}));
+    near(fit(&s, &a, 1), Vec3::new(50.0, 15.0, 2.5));
+
+    let d = run(&mut s, "sketch.dimension", json!({"entities": [named(&c, 0), named(&c, 1)], "value": 30}));
+    assert_eq!(d["type"], "distance", "{d}");
+    assert!((fit(&s, &c, 0).dist(fit(&s, &c, 1)) - 30.0).abs() < 1e-6);
+
+    for id in [format!("{}:{a}:0", sketch + 1), named(&a, 9)] {
+        let refused = s.execute("sketch.constraint.coincident", &json!({"a": id, "b": format!("{c}.start")}));
+        assert!(refused.is_err(), "{id} was taken for a point of this sketch");
+    }
+}
+
 #[test]
 fn a_constrained_3d_line_follows_its_constraints_through_a_drag() {
     let mut s = Session::default();

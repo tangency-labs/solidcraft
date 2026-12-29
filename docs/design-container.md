@@ -305,6 +305,11 @@ with each state naming its entries as sorted runs of table positions. These are 
 found before a feature ran: a pattern or mirror of a cut needs them when the cut split its
 target face. Thinning keeps and budgets the whole table. A cache without this table is
 discarded, so opening rebuilds the points from the design's history.
+The bodies each feature made or changed (`feature_bodies`) are stored the same way since 0.77,
+as a list of `[feature, body names]` that the states name by runs of places. Versions 0.68 to
+0.76 wrote the entries into every state after the feature, which grew with the square of the
+features (160 of the 182 MB of a 5,484-feature design's records). Caches written that way are
+still read. Those versions discard a cache with the list and evaluate the design.
 When the rest of the
 manifest (the bodies' table, the slices) then leaves too little room, the choice
 is made again within that much less, and the final state alone is always tried.

@@ -1209,6 +1209,99 @@ fn ctrl_click_placement_eye_isolates_the_selected_copy() {
     assert!(!h.app.session.occurrence_hidden(&[a]) && !h.app.session.occurrence_hidden(&[b]));
 }
 
+/// #42537: hidden and shown again by its eye, V or the menu, a component keeps its two hidden bodies hidden.
+#[test]
+fn hiding_and_showing_a_component_keeps_its_hidden_bodies_hidden() {
+    for control in ["eye", "V", "menu"] {
+        let mut h = Harness::new();
+        h.app.preferences.browser_components_open = true;
+        let part = h.app.run("component.create", json!({"name":"Part"})).unwrap()["occurrence"].as_u64().unwrap();
+        for n in 1..=5 {
+            h.app.run("solid.box", json!({"length":1,"width":1,"height":1,"corner":[n * 3,0,0],"body_name":format!("Body{n}")})).unwrap();
+        }
+        h.app.run("component.activate", json!({"component":0})).unwrap();
+        h.app.run("component.create", json!({"name":"Other"})).unwrap();
+        h.app.run("solid.box", json!({"length":1,"width":1,"height":1,"body_name":"Other body"})).unwrap();
+        h.app.run("browser.visibility", json!({"items":["Body1","Body2"],"visible":false})).unwrap();
+        let before = h.app.session.visibility.clone();
+        let target = Target::Occurrence { path: vec![part] };
+        h.settle();
+        for show in [false, true] {
+            if show {
+                h.app.run("component.activate", json!({"component":0})).unwrap();
+                h.settle();
+            }
+            match control {
+                "eye" => h.step(&json!({"click":{"handle":format!("eye:occurrence:{part}")}})).unwrap(),
+                "V" => {
+                    h.app.run("select.set", json!({"items":[Sel::Occurrence {path:vec![part]}]})).unwrap();
+                    h.step(&json!({"key":"V"})).unwrap();
+                }
+                _ => {
+                    let item = crate::context_menu::items(&h.app, &target).into_iter().find(|i| i.label == "Show/Hide").unwrap();
+                    assert_eq!(item.params.as_ref().unwrap()["paths"], json!([[part]]));
+                    crate::context_menu::run_item(&mut h.app, &item, egui::Pos2::ZERO);
+                }
+            }
+            // By hand: hidden, none of the five is drawn; shown, all but Body1 and Body2, whose
+            // own eyes stay off throughout. The body of the other component stays drawn.
+            assert_eq!(h.app.session.occurrence_hidden(&[part]), !show, "{control}");
+            for n in 1..=5 {
+                let name = format!("Body{n}");
+                assert_eq!(body_hidden(&h, &name), n <= 2, "{control}: {name}'s own eye");
+                assert_eq!(h.app.body_drawn(&name), show && n > 2, "{control}: {name} drawn");
+            }
+            assert!(h.app.body_drawn("Other body"));
+            h.settle();
+        }
+        h.app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(h.app.session.visibility.hidden_bodies, before.hidden_bodies);
+        assert!((1..=5).all(|n| !h.app.body_drawn(&format!("Body{n}"))));
+        h.app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(h.app.session.visibility, before);
+        for n in 1..=5 {
+            assert_eq!(h.app.body_drawn(&format!("Body{n}")), n > 2);
+        }
+    }
+}
+
+/// #42537: leaving isolation puts each body's own eye back as it was.
+#[test]
+fn isolate_component_eye_and_exit_restore_the_two_hidden_body_eyes() {
+    let mut h = Harness::new();
+    h.app.preferences.browser_components_open = true;
+    let part = h.app.run("component.create", json!({"name":"Part"})).unwrap()["occurrence"].as_u64().unwrap();
+    for n in 1..=5 {
+        h.app.run("solid.box", json!({"length":1,"width":1,"height":1,"corner":[n * 3,0,0],"body_name":format!("Body{n}")})).unwrap();
+    }
+    h.app.run("component.activate", json!({"component":0})).unwrap();
+    h.app.run("component.create", json!({"name":"Other"})).unwrap();
+    h.app.run("solid.box", json!({"length":1,"width":1,"height":1,"body_name":"Other body"})).unwrap();
+    h.app.run("browser.visibility", json!({"items":["Body1","Body2"],"visible":false})).unwrap();
+    let before = h.app.session.visibility.clone();
+    h.settle();
+    h.step(&json!({"click":{"handle":format!("eye:occurrence:{part}")},"ctrl":true})).unwrap();
+    // By hand: five bodies in the isolated placement show temporarily, and Other does not.
+    assert!((1..=5).all(|n| !body_hidden(&h, &format!("Body{n}")) && h.app.body_drawn(&format!("Body{n}"))));
+    assert!(!h.app.body_drawn("Other body"));
+    let isolated = h.app.session.visibility.clone();
+    h.app.run("component.activate", json!({"component":0})).unwrap();
+    let exit = crate::context_menu::items(&h.app, &Target::Occurrence { path: vec![part] }).into_iter().find(|i| i.id == "ui.unisolate").unwrap();
+    crate::context_menu::run_item(&mut h.app, &exit, egui::Pos2::ZERO);
+    assert_eq!(h.app.session.visibility, before);
+    for n in 1..=5 {
+        assert_eq!(body_hidden(&h, &format!("Body{n}")), n <= 2);
+        assert_eq!(h.app.body_drawn(&format!("Body{n}")), n > 2);
+    }
+    assert!(h.app.body_drawn("Other body"));
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(h.app.session.visibility, isolated);
+    assert!(!h.app.body_drawn("Other body"));
+    h.app.run("edit.redo", json!({})).unwrap();
+    assert_eq!(h.app.session.visibility, before);
+    assert!(h.app.body_drawn("Other body"));
+}
+
 /// #26012: Alt-clicking a group's eye shows everything in the group, the group inside it included.
 /// When all of it shows, the same click hides it all. Each click is one undo step, and a body
 /// outside the group keeps its state. A plain click still hides the group alone, and the group's
@@ -1882,6 +1975,36 @@ fn semantic_click(h: &mut Harness, owners: &[ContentOwner], at: Pos2, modifiers:
     semantic_frame(h, owners, vec![egui::Event::PointerMoved(at)], modifiers);
     semantic_frame(h, owners, vec![semantic_button(at, egui::PointerButton::Primary, true, modifiers)], modifiers);
     semantic_frame(h, owners, vec![semantic_button(at, egui::PointerButton::Primary, false, modifiers)], modifiers);
+}
+
+/// The Bodies rows at the top of the History take the arrows as the Browser's do, so a click on one
+/// keeps them from the view too, plain and with Shift.
+#[test]
+fn arrows_in_the_historys_bodies_rows_leave_the_view_alone() {
+    let mut h = Harness::new();
+    three_bodies(&mut h);
+    h.app.preferences.navigation.look_at_anim = false;
+    h.app.ui.show_browser = false;
+    h.app.run("view.history_layout", json!({"dock":"left","width":260})).unwrap();
+    h.app.preferences.timeline_origin_bodies = true;
+    h.frames(4);
+    let body = semantic_at(ContentOwner::HISTORY, "One");
+    h.step(&json!({"click":[body.x, body.y]})).unwrap();
+    h.frames(2);
+    let before = h.app.cam;
+    h.step(&json!({"key": "ArrowDown"})).unwrap();
+    h.frames(2);
+    assert_eq!(h.app.session.selection, [Sel::Body { name: "Two".into() }], "Down goes to the next body");
+    assert_eq!(h.app.cam, before, "and does not turn the view");
+    h.step(&json!({"key": "ArrowDown", "shift": true})).unwrap();
+    h.frames(2);
+    assert_eq!(h.app.session.selection.len(), 2, "Shift+Down adds the third body");
+    assert_eq!(h.app.cam, before, "and does not turn the view");
+    // Closed, the History gives the arrows up at once, with no frame drawn in between.
+    h.app.run("view.timeline", json!({"visible": false})).unwrap();
+    h.step(&json!({"key": "ArrowLeft"})).unwrap();
+    h.frames(2);
+    assert!((h.app.cam.yaw - before.yaw).abs() > 0.1, "Left turns the view once the History is closed");
 }
 
 #[test]
