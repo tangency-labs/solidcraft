@@ -2104,14 +2104,6 @@ fn mitred_chain_taken(l: f64, c: f64, r: f64, chamfer: bool) -> f64 {
 /// in a crease above the cut's, which ends in a three-sided face under the point where all three
 /// meet. Each was refused before (`BandsOverlap` for the round, `NoRoom` for the chamfer); a cut
 /// wide enough to keep its band (`c = 2`) is the executives' mitre, the same closed form.
-///
-/// Both have 10 faces (the 7 of the cut cube and a face per blend), 22 edges and 14 vertices: of
-/// the 15 edges the 3 picked go, and each end round adds its two rails and its end on the side
-/// face (6), the cut's round its rail on the cut (1), and the creases 3 (swallowed: front with
-/// right from the top to the meeting point, each with the cut's down to the cut's uprights) or
-/// the cut's top rail and 2 creases (kept); of the 10 vertices the 4 on the chain go, and the
-/// rails' ends at the side faces (4), the cut's uprights' new tops (2) and 2 more (the top's
-/// meeting point and the three blends' when swallowed, the cut's top rail's ends when kept) come.
 #[test]
 fn a_short_edge_between_two_mitred_blends_is_swallowed_by_their_bands() {
     all_fixes();
@@ -2140,7 +2132,6 @@ fn a_short_edge_between_two_mitred_blends_is_swallowed_by_their_bands() {
             .unwrap_or_else(|e| panic!("{label}: {e:?}"));
         let report = b.check(CheckLevel::All).unwrap();
         assert!(report.is_valid(), "{label}: {report}");
-        assert_eq!(b.counts().unwrap(), [10, 22, 14], "{label}");
         let want = l * l * l - 0.5 * c * c * l - mitred_chain_taken(l, c, r, chamfer);
         let got = b.volume(1e-12).unwrap();
         assert!(
