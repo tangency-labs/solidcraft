@@ -219,6 +219,57 @@ mod tests {
         assert!(offset_surface(&c, &side, -10.5, 0.01).is_err());
     }
 
+    /// The side of a cone with its point at the origin and its sides 2 long, of half angle `half`
+    /// and turned by `turn` (degrees), as a sheet of one face.
+    fn cone_side(half: f64, turn: f64) -> Body {
+        use solidcore_record::{Plane, Seg2, Vec2};
+        let plane = Plane { origin: Vec3::ZERO, x: Vec3::X, y: Vec3::Z };
+        let (s, c) = half.to_radians().det_sin_cos();
+        let side = vec![Seg2::Line { a: Vec2::ZERO, b: Vec2::new(2.0 * s, 2.0 * c) }];
+        crate::surfaces::revolve_sheet(&plane, &[side], Vec2::ZERO, Vec2::new(0.0, 1.0), 0.0, turn.to_radians()).unwrap()
+    }
+
+    /// A cone's side turned part of the way moved by `d` along its normal: every radius grows by
+    /// `d · cos h` (h the half angle), so the side is `T / 2 · (R² - r²) / sin h` with
+    /// `R = 2 · sin h + d · cos h`, and `r = d · cos h` where the point opens into an arc (moved
+    /// outward: four edges) or 0 where the sides meet in a new point. Flat cones open into arcs
+    /// down to 0.00003 long, far below the tolerance of 0.01 for sewing two faces, and keep them.
+    #[test]
+    fn a_flat_cones_point_opens_into_a_small_arc() {
+        for half in [80.0, 85.0, 89.0, 89.9] {
+            for turn in [10.0, 50.0, 180.0, 300.0, 350.0] {
+                let side = cone_side(half, turn);
+                let (s, c) = f64::to_radians(half).det_sin_cos();
+                let area = |d: f64| {
+                    let (outer, inner) = (2.0 * s + d * c, (d * c).max(0.0));
+                    f64::to_radians(turn) / 2.0 * (outer * outer - inner * inner) / s
+                };
+                let moved = [0.1, -0.1].map(|d| {
+                    let (out, notes) = offset_surface_with(&side, &[0], d, 0.01, OffsetCorners::Extended)
+                        .unwrap_or_else(|e| panic!("{half}° turned {turn}° by {d}: {e}"));
+                    assert!(notes.is_empty() && out.face_count() == 1, "{half}° turned {turn}° by {d}");
+                    offsets_of(&out, &[0]);
+                    (measure(&out).unwrap().area, edges(&out))
+                });
+                // (which of the two goes outward is the sheet's side)
+                let [out, inward] = if moved[0].0 > moved[1].0 { moved } else { [moved[1], moved[0]] };
+                assert!((out.0 - area(0.1)).abs() < 1e-5 && (inward.0 - area(-0.1)).abs() < 1e-5, "{half}° turned {turn}°: {moved:?}");
+                assert_eq!(out.1, 4, "{half}° turned {turn}°: the arc is an edge");
+            }
+        }
+    }
+
+    /// Moved by so little that its point opens by less than the face's own tolerance, a flat cone
+    /// keeps a point: by 0.0001 at 89.9°, an arc of radius 0.0000002.
+    #[test]
+    fn a_flat_cone_moved_a_hair_keeps_its_point() {
+        let side = cone_side(89.9, 50.0);
+        for d in [1e-4, -1e-4] {
+            let out = offset_surface_with(&side, &[0], d, 0.01, OffsetCorners::Extended).unwrap().0;
+            assert_eq!((out.face_count(), edges(&out)), (1, 3), "{d}");
+        }
+    }
+
     /// A tube's bore moved by +1 goes into the bore (radius 17), by -1 into the wall (19); a box's bottom by +5 goes down.
     #[test]
     fn a_face_used_from_its_surfaces_back_moves_out_of_the_body() {
