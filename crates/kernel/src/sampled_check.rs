@@ -363,7 +363,7 @@ impl SampledCheck {
             Owed::SeamRatesSampled | Owed::CreaseTurns | Owed::TangentSampled | Owed::RadialOrderAtPoint | Owed::LensBends | Owed::JoinMatch => {
                 Self::FacesMeet
             }
-            Owed::CrossPairs | Owed::OwnEdgeCross => Self::SelfCrossing,
+            Owed::CrossPairs | Owed::OwnEdgeCross | Owed::RuledStripClear => Self::SelfCrossing,
             Owed::SeededNearest | Owed::ColumnRise => Self::Distance,
             Owed::WallReading | Owed::InradiusGrid => Self::WallSize,
             Owed::ChordArrangement => Self::Profile,
