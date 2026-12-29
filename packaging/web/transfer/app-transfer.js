@@ -6,6 +6,10 @@
 // a button to save each as a file, for browsers that keep a frame's storage apart from the
 // address's own (Safari may; it couldn't be tested). Framed by anything else it does nothing.
 //
+// Opened on its own with ?channel=rc it lists the designs saved in release candidates (/app-rc/)
+// instead. They stay in the browser when a release replaces the candidate, but /app-rc/ is then
+// only a notice (packaging/web-channels.sh), which links here. A frame always gets the stable app's.
+//
 // It only ever reads: no write and no delete. It leaves the remembered disk files (IndexedDB) alone:
 // a browser only lets the origin that picked a file use its handle, and the file is on the disk anyway.
 //
@@ -23,8 +27,11 @@
   /** The format number of a larger file isn't worth reading into memory. */
   const MAX_FORMAT_SCAN_BYTES = 64 * 1024 * 1024;
   const MAX_SETTING_CHARS = 8 * 1024 * 1024;
-  /** apps/solidcraft-web/src/files.rs: the stable channel's names, newest first. */
-  const LOCAL_PREFIXES = ["solidcraft.file."];
+  const FRAMED = window.parent !== window;
+  /** The channel whose designs are listed (apps/solidcraft-web/src/channel.rs): "rc", or "" for stable. */
+  const CHANNEL = !FRAMED && new URLSearchParams(window.location.search).get("channel") === "rc" ? "rc" : "";
+  /** apps/solidcraft-web/src/files.rs: the channel's names, newest first. */
+  const LOCAL_PREFIXES = [`${CHANNEL ? `${CHANNEL}:` : ""}solidcraft.file.`];
   const RECOVERY = ["recovery.sc", "recovery.solidcraft"];
   const RECOVERY_META = "recovery.json";
   /** Everything else in this site's local storage belongs to the documentation. */
@@ -53,11 +60,14 @@
     let root = null;
     try {
       root = await navigator.storage.getDirectory();
+      // A pre-release channel has a folder of its own, there once the channel has been used.
+      if (CHANNEL) root = await root.getDirectoryHandle(`channel-${CHANNEL}`);
     } catch {
-      // No private file storage: only local storage can hold designs here.
+      // No private file storage, or no folder: only local storage can hold designs here.
+      root = null;
     }
     if (root) {
-      // Pre-release channels keep folders of their own: only the stable app's files are in the root.
+      // Only the channel's own files: the root also holds the pre-release channels' folders.
       for await (const handle of root.values()) {
         if (handle.kind !== "file" || handle.name.endsWith(".crswap")) continue;
         if (files.size >= MAX_FILES) break;
@@ -199,11 +209,14 @@
   const size = (bytes) => (bytes < 1024 * 1024 ? `${Math.max(1, Math.round(bytes / 1024))} KB` : `${(bytes / 1024 / 1024).toFixed(1)} MB`);
 
   async function show() {
+    for (const part of document.querySelectorAll("[data-channel]")) part.hidden = part.dataset.channel !== (CHANNEL || "stable");
     document.getElementById("page").hidden = false;
     const status = document.getElementById("status");
     const entries = [...(await listing()).values()].sort((a, b) => a.name.localeCompare(b.name));
     if (entries.length === 0) {
-      status.textContent = "This browser keeps no designs for the old address. Designs you saved to a file on your computer are still there: open them at app.solidcraft.io with File > Open.";
+      status.textContent = CHANNEL
+        ? "This browser keeps no designs from a release candidate. Designs you saved to a file on your computer are still there: open them in SolidCraft with File > Open."
+        : "This browser keeps no designs for the old address. Designs you saved to a file on your computer are still there: open them at app.solidcraft.io with File > Open.";
       return;
     }
     status.textContent = entries.length === 1 ? "1 design found." : `${entries.length} designs found.`;
@@ -223,9 +236,9 @@
     }
   }
 
-  if (window.parent === window) {
+  if (!FRAMED) {
     show().catch((error) => {
-      document.getElementById("status").textContent = `This browser would not let the page read its storage: ${error?.message ?? error}. Use the old app below.`;
+      document.getElementById("status").textContent = `This browser would not let the page read its storage: ${error?.message ?? error}.${CHANNEL ? "" : " Use the old app below."}`;
     });
     return;
   }

@@ -125,7 +125,9 @@ until the first one is out) and the [edge build](../app-edge/) (the current `mai
 every change). **Both can break, and a design saved in them may not open in the release.** Each
 keeps its designs, settings and recovery copies apart from the release's, so trying one never
 changes what the release sees, and nothing is copied between them: to move a design, save it to
-a file in one and open the file in the other. Search engines are told to skip both.
+a file in one and open the file in the other. Designs saved in a release candidate stay in the
+browser when the release replaces it: [save them as files](../app-transfer.html?channel=rc).
+Search engines are told to skip both.
 
 After the first visit the web app works offline: the browser keeps a copy of it. Online, each
 launch gets the latest published build (the browser downloads it once when it changes); offline,
