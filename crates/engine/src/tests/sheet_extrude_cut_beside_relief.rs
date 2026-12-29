@@ -213,3 +213,19 @@ fn a_cut_beside_a_bend_with_no_room_for_its_relief_brings_nothing_back() {
     box_cut(&mut s, [-5.0, 2.0, 32.0, 45.0]);
     near(&mut s, folded - 16.0, "cut with a box");
 }
+
+/// `cut-beside-a-wide-bend-relief-0.77.0.sc` is the plate with wide obround reliefs and its corner
+/// cut off up to the relief at x = 2, saved by the 0.77.0 release with the relief beside the bend
+/// filled up. It opens as saved and says so; built again, the relief is open and both slivers stay.
+#[test]
+fn a_cut_beside_a_wide_relief_saved_by_0_77_0_opens_as_saved() {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/src/tests/fixtures/cut-beside-a-wide-bend-relief-0.77.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    near(&mut s, 5558.725636, "opened as saved");
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently"), "{said:?}");
+    near(&mut s, 5558.725636, "kept as saved");
+    run(&mut s, "timeline.use_rebuilt", json!({}));
+    near(&mut s, 5540.460199, "rebuilt");
+}
