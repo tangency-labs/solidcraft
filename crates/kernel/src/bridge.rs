@@ -1570,10 +1570,14 @@ pub fn blend_between(
     } else {
         crate::surfaces::stitch(&parts, gap)
     };
-    // Bodies given out unsewn as one open body would lose the solids they were.
-    let given: usize = parts.iter().map(|b| b.shell_count()).sum();
+    // Bodies given out unsewn as one open body would lose the solids they were. Sewn, the blend has no
+    // free edge left but its two ends, and neither has a sheet along its picked edges.
+    let free_off = |body: &Body, chain: &Chain| -> Result<usize> {
+        Ok(body.view()?.open_edges().iter().filter(|e| !chain.iter().any(|(c, _)| c == *e)).count())
+    };
+    let left = free_off(a, &chain_a)? + free_off(b, &chain_b)? + if line_a.closed { 0 } else { 2 };
     let why = match sewn {
-        Ok(out) if out.shell_count() + 2 <= given => return Ok((out, gap)),
+        Ok(out) if out.open_edge_count()? <= left => return Ok((out, gap)),
         Err(e @ KernelError::Stopped(_)) => return Err(e),
         Ok(_) => String::new(),
         Err(e) => format!(" ({e})"),

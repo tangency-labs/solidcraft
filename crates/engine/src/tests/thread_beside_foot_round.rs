@@ -62,7 +62,8 @@ fn a_thread_sets_the_shaft_s_size_and_a_round_on_the_collar_follows() {
 fn a_thread_and_a_spline_beside_a_round_on_the_collar_s_rim_are_refused() {
     let splined = |shaft: f64| {
         json!({"shaft_face": [shaft, 0, 30], "shaft_start": [0, 0, 40], "type": "straight", "teeth": 6, "length": 10,
-            "major_diameter": 20, "minor_diameter": 17, "tooth_width": 5, "side_clearance": 0, "major_clearance": 0})
+            "major_diameter": 20, "minor_diameter": 17, "tooth_width": 5, "side_clearance": 0, "major_clearance": 0,
+            "minor_clearance": 0})
     };
     for (command, params) in [("solid.thread", &thread as &dyn Fn(f64) -> serde_json::Value), ("shaft_spline.insert", &splined)] {
         for shaft in [9.7, 9.9] {
