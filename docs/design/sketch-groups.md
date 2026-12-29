@@ -328,8 +328,12 @@ How each existing command treats a group member:
 - **AutoConstrain** (`sketch_constraints.rs:217-309`) skips constraints whose entities are all
   members. Left alone, a horizontal on a group line would lock the group's turn and a DistanceX
   would pin its position.
-- **Pattern** of a whole group: phase 5. Until then, a pattern refuses members ("patterns of
-  groups are not supported yet").
+- **Pattern** of a whole group: `sketch.pattern.rectangular` and `sketch.pattern.circular` copy closed
+  groups into one copy group per instance, driven only through the two endpoints of each copy
+  group's axis so every member stays eligible for `carried::carry`, and editing the seed group
+  updates every copy. A group can also carry sketch patterns inside it (`SketchGroup::patterns`):
+  naming any curve of a pattern brings the whole pattern into the group, holding its relations
+  while the group is closed and rotating or scaling them with the group (#38115).
 
 ## Editing a group in place (Edit Group Contents)
 
@@ -382,8 +386,9 @@ its contents, and an open group that loses every member stays until it closes.
 `Sketch::close_group` captures the new shape into the same group:
 
 - **Members:** the members still there, then every curve not in `outside` (and not the axis), in
-  sketch order. A curve that can't be a member (a projection, an offset output, pattern
-  geometry, text on a path outside the group) stays in the sketch outside the group and is reported as `left_out`, and the UI says so;
+  sketch order. A curve that can't be a member (a projection, an offset output, a pattern spanning
+  outside the group, text on a path outside the group) stays in the sketch outside the group and is
+  reported as `left_out`, and the UI says so;
   the curves of a group made while it was open stay that group's and are not reported. Splines
   bring their guide lines. A point on no curve made while it was open joins as a member on its own
   (`SketchGroup::loose`). A group left with no curve goes with its axis.
@@ -564,7 +569,6 @@ records what each side of the change sees:
      it (see "Editing a group in place").
 5. **Later:**
    - one group per DXF `BLOCK`
-   - patterns of groups
    - shared definitions with linked instances, if wanted, as a separate proposal
 
 ## Decisions

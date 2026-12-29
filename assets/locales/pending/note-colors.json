@@ -1,0 +1,94 @@
+{
+  "en": {
+    "ui.note_color": "Color",
+    "ui.note_color_blue": "Blue",
+    "ui.note_color_default": "Default",
+    "ui.note_color_green": "Green",
+    "ui.note_color_orange": "Orange",
+    "ui.note_color_purple": "Purple",
+    "ui.note_color_red": "Red",
+    "ui.note_color_tip": "Colors the note, for example red for important, yellow for open and green for done. Saved with the design.",
+    "ui.note_color_yellow": "Yellow"
+  },
+  "ar": {
+    "ui.note_color": "اللون",
+    "ui.note_color_blue": "أزرق",
+    "ui.note_color_default": "افتراضي",
+    "ui.note_color_green": "أخضر",
+    "ui.note_color_orange": "برتقالي",
+    "ui.note_color_purple": "بنفسجي",
+    "ui.note_color_red": "أحمر",
+    "ui.note_color_tip": "يلوّن الملاحظة، مثل الأحمر للمهم والأصفر للمفتوح والأخضر للمنجز. يُحفظ مع التصميم.",
+    "ui.note_color_yellow": "أصفر"
+  },
+  "de": {
+    "ui.note_color": "Farbe",
+    "ui.note_color_blue": "Blau",
+    "ui.note_color_default": "Standard",
+    "ui.note_color_green": "Grün",
+    "ui.note_color_orange": "Orange",
+    "ui.note_color_purple": "Violett",
+    "ui.note_color_red": "Rot",
+    "ui.note_color_tip": "Färbt die Notiz, zum Beispiel Rot für wichtig, Gelb für offen und Grün für erledigt. Wird mit der Konstruktion gespeichert.",
+    "ui.note_color_yellow": "Gelb"
+  },
+  "en-GB": {
+    "ui.note_color": "Colour",
+    "ui.note_color_tip": "Colours the note, for example red for important, yellow for open and green for done. Saved with the design."
+  },
+  "he": {
+    "ui.note_color": "צבע",
+    "ui.note_color_blue": "כחול",
+    "ui.note_color_default": "ברירת מחדל",
+    "ui.note_color_green": "ירוק",
+    "ui.note_color_orange": "כתום",
+    "ui.note_color_purple": "סגול",
+    "ui.note_color_red": "אדום",
+    "ui.note_color_tip": "צובע את ההערה, למשל אדום לחשוב, צהוב לפתוח וירוק לבוצע. נשמר עם התכן.",
+    "ui.note_color_yellow": "צהוב"
+  },
+  "ja": {
+    "ui.note_color": "色",
+    "ui.note_color_blue": "青",
+    "ui.note_color_default": "既定",
+    "ui.note_color_green": "緑",
+    "ui.note_color_orange": "オレンジ",
+    "ui.note_color_purple": "紫",
+    "ui.note_color_red": "赤",
+    "ui.note_color_tip": "メモに色を付けます。たとえば、赤は重要、黄は未完了、緑は完了です。設計と一緒に保存されます。",
+    "ui.note_color_yellow": "黄"
+  },
+  "ko": {
+    "ui.note_color": "색상",
+    "ui.note_color_blue": "파랑",
+    "ui.note_color_default": "기본값",
+    "ui.note_color_green": "초록",
+    "ui.note_color_orange": "주황",
+    "ui.note_color_purple": "보라",
+    "ui.note_color_red": "빨강",
+    "ui.note_color_tip": "메모에 색을 지정합니다. 예: 빨강은 중요, 노랑은 진행 중, 초록은 완료. 디자인과 함께 저장됩니다.",
+    "ui.note_color_yellow": "노랑"
+  },
+  "vi": {
+    "ui.note_color": "Màu",
+    "ui.note_color_blue": "Xanh dương",
+    "ui.note_color_default": "Mặc định",
+    "ui.note_color_green": "Xanh lá",
+    "ui.note_color_orange": "Cam",
+    "ui.note_color_purple": "Tím",
+    "ui.note_color_red": "Đỏ",
+    "ui.note_color_tip": "Tô màu ghi chú, ví dụ đỏ cho quan trọng, vàng cho đang mở và xanh lá cho đã xong. Được lưu cùng thiết kế.",
+    "ui.note_color_yellow": "Vàng"
+  },
+  "zh": {
+    "ui.note_color": "颜色",
+    "ui.note_color_blue": "蓝色",
+    "ui.note_color_default": "默认",
+    "ui.note_color_green": "绿色",
+    "ui.note_color_orange": "橙色",
+    "ui.note_color_purple": "紫色",
+    "ui.note_color_red": "红色",
+    "ui.note_color_tip": "为备注着色，例如红色表示重要、黄色表示未完成、绿色表示已完成。随设计一起保存。",
+    "ui.note_color_yellow": "黄色"
+  }
+}
