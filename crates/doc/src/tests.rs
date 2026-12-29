@@ -7057,6 +7057,28 @@ fn a_percentage_reduction_of_a_reduced_mesh_is_the_same_in_a_build_that_leaves_o
     assert_ne!(inputs(&one, ReducedTo::Triangles(50)), inputs(&one, ReducedTo::Percentage(50.)));
 }
 
+/// The pieces of a split mesh carry what a mesh the kernel worked out was made from, each its own;
+/// those of a mesh as given, or changed since, carry nothing.
+#[test]
+fn the_pieces_of_a_reduced_mesh_carry_what_it_was_made_from() {
+    use crate::lineage::MeshInputs;
+    let (mut doc, reduce, convert) = reduced_and_converted_cube(12, "0.01 mm");
+    doc.feature_mut(convert).unwrap().suppressed = true;
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    let body = |name: &str| model.state().bodies.iter().find(|b| b.name == name).unwrap().clone();
+    let mut reduced = model.state().bodies.iter().find(|b| b.feature == reduce).unwrap().clone();
+    let given = body("Mesh");
+    assert_eq!(MeshInputs::of_split(&given), None);
+    let source = MeshInputs::of_split(&reduced).unwrap();
+    let of = |index| serde_json::to_value(MeshInputs::of_piece(&source, index, None, &reduced.body).unwrap()).unwrap();
+    assert_eq!(of(0), of(0));
+    assert_eq!(of(0)["mesh"], of(1)["mesh"]);
+    assert_ne!(of(0)["inputs"], of(1)["inputs"]);
+    reduced.body = given.body;
+    assert_eq!(MeshInputs::of_split(&reduced), None, "the record is of another mesh");
+}
+
 /// The digest of a conversion's inputs outlives the saved model: a reduced mesh read back from it
 /// converts to the same face names as one worked out again.
 #[cfg(feature = "mesh-convert")]

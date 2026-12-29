@@ -47,7 +47,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .enabled(not_in_sketch)
         .contract(&MESH_SPLIT_CONTRACT)
         .output(output_schema_for::<MeshSplitResult>)
-        .params("body?: mesh body name (default: the selected mesh body); body_names?: names for the new bodies, in order; name?: feature name. Parts a mesh body into its separate pieces, each a mesh body in the source's component with its colour and placement, as one timeline feature. Triangles that share an edge stay together; pieces that only touch at a corner come apart; the wall of a closed hollow stays with the piece round it. The first piece keeps the source's name and the others are numbered after it. Refused when the mesh is one connected piece or has more than 1000 → bodies: the pieces' names, the source's first"),
+        .params("body?: mesh body name (default: the selected mesh body); body_names?: names for the new bodies, in order; name?: feature name. Parts a mesh body into its separate pieces, each a mesh body in the source's component and place, as one timeline feature. Triangles that share an edge stay together; pieces that only touch at a corner come apart; the wall of a closed hollow stays with the piece round it. The first piece keeps the source's name and any colour given to the body in the design, and the others are numbered after it; a colour from the file goes to every piece. Refused when the mesh is one connected piece or has more than 1000 → bodies: the pieces' names, the source's first"),
     CommandSpec::new("mesh.section_stack", "Section Stack", crate::checked!("mesh.section_stack", section_stack))
         .icon("fit_section")
         .enabled(not_in_sketch)

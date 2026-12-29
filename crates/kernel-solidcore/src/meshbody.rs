@@ -173,11 +173,13 @@ pub const MAX_MESH_PIECES: usize = 1000;
 
 /// The separate pieces of a mesh body, each a mesh body of its own with the source's colour:
 /// triangles that share an edge stay together, and a hollow's wall stays with the piece round it.
-/// The pieces come in the order of their first triangle, each triangle and shading normal as it
-/// was. One body, as the source, when the mesh is one piece.
+/// The pieces come in the order of their first triangle, with the source's vertices and shading
+/// normals. A closed mesh body is wound outward, so a piece that was inside out by itself is
+/// turned, as it is when it comes in alone. One body, as the source, when the mesh is one piece.
 ///
 /// # Errors
-/// When `body` is no mesh body, or has more than [`MAX_MESH_PIECES`] pieces.
+/// When `body` is no mesh body or has more than [`MAX_MESH_PIECES`] pieces, and
+/// [`KernelError::Stopped`] when the work is stopped before all bodies are made.
 pub fn split_mesh(body: &Body) -> Result<Vec<Body>> {
     let (positions, triangles) = body.triangle_mesh().ok_or_else(|| KernelError::Invalid("select a mesh body".into()))?;
     let normals = body.triangle_corner_normals().unwrap_or_default();
@@ -190,6 +192,7 @@ pub fn split_mesh(body: &Body) -> Result<Vec<Body>> {
     .map_err(|e| match e {
         e @ solidcore_ops::Error::Refused { .. } => KernelError::Invalid(format!("the mesh can't be split: {e}")),
         solidcore_ops::Error::Internal(m) => KernelError::Internal(format!("mesh split: {m}")),
+        solidcore_ops::Error::Cancelled => KernelError::Stopped("mesh split: cancelled".into()),
         e => KernelError::Failed(format!("the mesh can't be split: {e}")),
     })?;
     if pieces.len() < 2 {
@@ -198,14 +201,16 @@ pub fn split_mesh(body: &Body) -> Result<Vec<Body>> {
     if pieces.len() > MAX_MESH_PIECES {
         return Err(KernelError::Invalid(format!("the mesh has {} separate pieces; at most {MAX_MESH_PIECES} can become bodies", pieces.len())));
     }
-    pieces
-        .into_iter()
-        .map(|solidcore_ops::MeshPiece { positions, triangles, source_triangles, marked }| {
-            let corner_normals = source_triangles.iter().filter_map(|index| normals.get(*index).copied()).collect();
-            let positions = positions.iter().map(|p| Vec3::new(p.x, p.y, p.z)).collect();
-            Ok(finish_mesh(TriMesh { positions, triangles, corner_normals, fan_diagonals: marked, closed: false })?.with_color(body.color()))
-        })
-        .collect()
+    let mut bodies = Vec::new();
+    for solidcore_ops::MeshPiece { positions, triangles, source_triangles, marked } in pieces {
+        let corner_normals = source_triangles.iter().filter_map(|index| normals.get(*index).copied()).collect();
+        let positions = positions.iter().map(|p| Vec3::new(p.x, p.y, p.z)).collect();
+        bodies.push(finish_mesh(TriMesh { positions, triangles, corner_normals, fan_diagonals: marked, closed: false })?.with_color(body.color()));
+        if solidcraft_smlib::stop::current().is_some_and(|s| s.is_stopped()) {
+            return Err(KernelError::Stopped("mesh split: cancelled".into()));
+        }
+    }
+    Ok(bodies)
 }
 
 /// A mesh with optional independent, finite nonzero shading normals per triangle corner.
@@ -477,6 +482,61 @@ mod reduction_tests {
             assert_eq!(piece.color(), source.color());
         }
         assert_eq!(split_mesh(pieces.first().unwrap()).unwrap().len(), 1, "one piece stays as it is");
+    }
+
+    #[test]
+    fn a_split_stopped_at_any_check_gives_no_bodies() {
+        let points: Vec<Vec3> = (0..4).flat_map(|k| [0., 1., 2.].map(|i| Vec3::new(3. * f64::from(k) + i, i * i, 0.))).collect();
+        let source = mesh_body(&points, &[[0, 1, 2], [3, 4, 5], [6, 7, 8], [9, 10, 11]]).unwrap();
+        let mut stopped = 0;
+        for polls in 1..100 {
+            let (made, spent) = solidcraft_smlib::stop::within_polls(polls, || split_mesh(&source));
+            if !spent {
+                assert_eq!(made.unwrap().len(), 4);
+                break;
+            }
+            assert!(matches!(made, Err(KernelError::Stopped(_))), "stopped at check {polls}");
+            stopped = polls;
+        }
+        assert!((4..99).contains(&stopped), "a check after each body: {stopped}");
+    }
+
+    #[test]
+    fn a_piece_that_is_inside_out_by_itself_is_turned_outward() {
+        // A tetrahedron, and a smaller one apart from it that looks inward: the whole counts as
+        // wound outward, so the small one comes in as it is.
+        let at = |x: f64, s: f64| [Vec3::new(x, 0., 0.), Vec3::new(x + s, 0., 0.), Vec3::new(x, s, 0.), Vec3::new(x, 0., s)];
+        let points: Vec<Vec3> = at(0., 4.).into_iter().chain(at(9., 1.)).collect();
+        let outward = [[0, 2, 1], [0, 1, 3], [0, 3, 2], [1, 2, 3]];
+        let facets: Vec<[u32; 3]> = outward.into_iter().chain(outward.map(|[a, b, c]| [a + 4, c + 4, b + 4])).collect();
+        let source = mesh_body(&points, &facets).unwrap();
+        assert_eq!(source.triangle_mesh().unwrap().1, facets);
+        let pieces = split_mesh(&source).unwrap();
+        assert_eq!(pieces.len(), 2);
+        for (piece, corners) in pieces.iter().zip([at(0., 4.), at(9., 1.)]) {
+            let alone = mesh_body(&corners, &outward).unwrap();
+            assert!(piece.is_closed_mesh());
+            assert_eq!(corners_of(piece), corners_of(&alone));
+        }
+    }
+
+    /// Each triangle's corners, from its least one on, sorted.
+    fn corners_of(body: &Body) -> Vec<[[u64; 3]; 3]> {
+        let (positions, triangles) = body.triangle_mesh().unwrap();
+        let mut all: Vec<_> = triangles
+            .iter()
+            .map(|t| {
+                let mut corners = t.map(|i| {
+                    let p = positions.get(i as usize).unwrap();
+                    [p.x, p.y, p.z].map(f64::to_bits)
+                });
+                let least = (0..3).min_by_key(|i| corners.get(*i).copied()).unwrap();
+                corners.rotate_left(least);
+                corners
+            })
+            .collect();
+        all.sort_unstable();
+        all
     }
 
     #[test]

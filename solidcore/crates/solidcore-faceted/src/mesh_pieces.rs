@@ -11,11 +11,12 @@
 use std::cmp::Ordering;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
+use crate::mesh_reduce::nesting::{file_rounding, met_shells};
 use crate::mesh_reduce::volume::{triangle_solid_angle, Volume};
 use crate::{Result, SolidError, Vec3};
 
 const OPERATION: &str = "mesh.split";
-const MISSING: &str = "a triangle refers to a missing vertex";
+const MISSING: &str = "a triangle has a corner that is missing or not finite";
 /// Triangles read between two looks at the cancel request.
 const STRIDE: u64 = 4096;
 /// Most triangles read to find the pieces round the hollows: about half a minute.
@@ -160,6 +161,9 @@ pub fn split(
         made.marked = sides.into_iter().collect();
         out.push(made);
     }
+    if cancel() {
+        return Err(SolidError::cancelled(OPERATION));
+    }
     Ok(out)
 }
 
@@ -186,8 +190,10 @@ pub fn separate_pieces(
     let mut group: Vec<usize> = (0..triangles.len()).collect();
     // Each edge: a triangle on it, and how many more run along it one way than the other.
     let mut edges: HashMap<(u32, u32), (usize, i64)> = HashMap::new();
-    for (index, &[a, b, c]) in triangles.iter().enumerate() {
+    for (index, triangle) in triangles.iter().enumerate() {
         work.step()?;
+        corners(triangle).ok_or_else(|| invalid(MISSING))?;
+        let &[a, b, c] = triangle;
         for (from, to) in [(a, b), (b, c), (c, a)] {
             let way = if from < to { 1 } else { -1 };
             let (first, runs) = edges
@@ -247,13 +253,10 @@ pub fn separate_pieces(
         }
     }
 
-    // The piece each hollow is in. What holds a hollow is itself no hollow, so none waits for
-    // another.
-    let mut into: Vec<(usize, usize)> = Vec::new();
-    for &hollow in &inward {
-        let (Some(shell), Some(own)) = (shells.get(hollow), bounds.get(hollow)) else {
-            continue;
-        };
+    // The pieces each hollow may be in, by their boxes, the smallest first.
+    let mut around: Vec<Vec<usize>> = Vec::new();
+    for hollow in &inward {
+        let own = bounds.get(*hollow).unwrap_or(&Bounds::EMPTY);
         let mut round: Vec<(f64, usize)> = Vec::new();
         for (slot, b) in bounds.iter().enumerate() {
             work.step()?;
@@ -262,10 +265,47 @@ pub fn separate_pieces(
             }
         }
         round.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
-        for (_, slot) in round {
+        around.push(round.into_iter().map(|(_, slot)| slot).collect());
+    }
+    // One point of a hollow says whether a piece holds all of it only where the two do not cross.
+    let walls: BTreeSet<usize> = around.iter().flatten().copied().collect();
+    let walls: Vec<usize> = walls.into_iter().collect();
+    let mut stopped = None;
+    let met = met_shells(
+        positions,
+        triangles,
+        &shells,
+        &inward,
+        &walls,
+        file_rounding,
+        || match work.step() {
+            Ok(()) => false,
+            Err(e) => {
+                stopped = Some(e);
+                true
+            }
+        },
+    );
+    let met = met.map_err(|e| stopped.unwrap_or(e))?;
+
+    // The piece each hollow is in. What holds a hollow is itself no hollow, so none waits for
+    // another.
+    let mut into: Vec<(usize, usize)> = Vec::new();
+    for ((&hollow, round), met) in inward.iter().zip(around).zip(&met) {
+        let Some(shell) = shells.get(hollow) else {
+            continue;
+        };
+        for slot in round {
             let Some(wall) = shells.get(slot) else {
                 continue;
             };
+            if let Some(beside) = met.get(&slot) {
+                if beside.outside {
+                    continue;
+                }
+                into.push((hollow, slot));
+                break;
+            }
             let mut turns = None;
             for index in shell.iter().step_by((shell.len() / TRIES).max(1)) {
                 let Some([a, b, c]) = triangles.get(*index).and_then(corners) else {
@@ -413,6 +453,51 @@ mod tests {
     }
 
     #[test]
+    fn an_inward_box_that_crosses_a_wall_is_in_no_order_a_hollow_of_it() {
+        // An L-shaped prism whose box holds the inward box, which passes through both sides of
+        // the L's notch.
+        let foot = [
+            [0., 0.],
+            [10., 0.],
+            [10., 5.],
+            [5., 5.],
+            [5., 10.],
+            [0., 10.],
+        ];
+        let mut points: Vec<Vec3> = [0., 10.]
+            .iter()
+            .flat_map(|&z| foot.map(|[x, y]| Vec3::new(x, y, z)))
+            .collect();
+        let mut facets = Vec::new();
+        for [a, b, c] in [[0, 1, 2], [0, 2, 3], [0, 3, 4], [0, 4, 5]] {
+            facets.extend([[a, c, b], [a + 6, b + 6, c + 6]]);
+        }
+        for a in 0..6 {
+            let b = (a + 1) % 6;
+            facets.extend([[a, b, b + 6], [a, b + 6, a + 6]]);
+        }
+        let prism = facets.len();
+        // One that crosses and one, smaller, that is whole in the prism.
+        let (more, inward) = boxes(&[([4., 4., 4.], 4., true), ([1., 1., 1.], 2., true)]);
+        points.extend(more);
+        let inward: Vec<_> = inward.iter().map(|t| t.map(|i| i + 12)).collect();
+        for first in 0..12 {
+            let mut all = facets.clone();
+            all.extend((0..12).map(|k| inward[(first + k) % 12]));
+            all.extend(&inward[12..]);
+            let found = separate_pieces(&points, &all, || false).unwrap();
+            let sizes: Vec<_> = found.iter().map(Vec::len).collect();
+            assert_eq!(sizes, [prism + 12, 12], "first facet {first}");
+        }
+    }
+
+    #[test]
+    fn a_hollow_that_touches_its_wall_stays_with_it() {
+        let (points, facets) = boxes(&[([0., 2., 2.], 4., true), ([0., 0., 0.], 10., false)]);
+        assert_eq!(pieces(&points, &facets), [[0, 1]]);
+    }
+
+    #[test]
     fn boxes_that_share_an_edge_are_one_piece_and_a_corner_two() {
         let (points, facets) = boxes(&[([0., 0., 0.], 5., false), ([5., 5., 0.], 5., false)]);
         // Corner 2 and 6 of the first box are 0 and 4 of the second.
@@ -459,6 +544,26 @@ mod tests {
     fn a_missing_corner_and_a_cancel_are_refused() {
         let (points, facets) = boxes(&[([0., 0., 0.], 5., false), ([9., 0., 0.], 5., false)]);
         assert!(separate_pieces(&points[..12], &facets, || false).is_err());
+        // Also where the mesh is one piece.
+        for bad in [f64::NAN, f64::INFINITY] {
+            let mut points = points.clone();
+            points[3].y = bad;
+            assert!(separate_pieces(&points, &facets[..12], || false).is_err());
+        }
+        assert!(separate_pieces(&points[..7], &facets[..12], || false).is_err());
+        // A cancel that comes only once the last piece is made still counts.
+        let polls = std::cell::Cell::new(0);
+        let made = split(&points, &facets, &[], || {
+            polls.set(polls.get() + 1);
+            false
+        });
+        assert_eq!(made.unwrap().len(), 2);
+        let last = polls.replace(0);
+        let late = split(&points, &facets, &[], || {
+            polls.set(polls.get() + 1);
+            polls.get() == last
+        });
+        assert!(late.is_err());
         let many: Vec<_> = facets.iter().copied().cycle().take(5000).collect();
         assert!(separate_pieces(&points, &many, || true).is_err());
     }

@@ -45522,7 +45522,11 @@ fn eval_feature_kind(
             let mut names = BodyNames::new(st);
             // The first piece takes the source's place and name, as a reduction that replaces its
             // source does, so its placement and component keep applying to it.
-            let inputs = crate::lineage::MeshInputs::of_piece(&source, 0, None, &first);
+            let source_inputs = crate::lineage::MeshInputs::of_split(&source);
+            let inputs_of = |k: usize, offset: Option<&Mat>, piece: &Body| {
+                source_inputs.as_deref().and_then(|source| crate::lineage::MeshInputs::of_piece(source, k, offset, piece))
+            };
+            let inputs = inputs_of(0, None, &first);
             let mut kept = ModelBody::new(source.name.clone(), first, source.feature);
             kept.mesh_inputs = inputs.map(Arc::new);
             let target = st.bodies.get_mut(index).ok_or_else(|| DocError::Unknown(format!("body `{body}`")))?;
@@ -45535,7 +45539,7 @@ fn eval_feature_kind(
                     Some(offset) => kernel::transform_matrix(&piece, offset)?,
                     None => piece,
                 };
-                let inputs = crate::lineage::MeshInputs::of_piece(&source, k + 1, offset.as_ref(), &piece);
+                let inputs = inputs_of(k + 1, offset.as_ref(), &piece);
                 let mut made = ModelBody::new(name, piece, f.id);
                 made.mesh_inputs = inputs.map(Arc::new);
                 st.bodies.push(made);

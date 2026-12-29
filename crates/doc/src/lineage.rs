@@ -1146,11 +1146,17 @@ impl MeshInputs {
         Some(MeshInputs { mesh: mesh_digest(positions, triangles), inputs: format!("{:x}", hash.finalize()) })
     }
 
-    /// The inputs of `piece`, the piece number `index` of `source`, placed by `offset`: `None`
-    /// where the source is a mesh as given, whose pieces hold its own triangles.
-    pub(crate) fn of_piece(source: &crate::ModelBody, index: usize, offset: Option<&crate::Mat>, piece: &Body) -> Option<MeshInputs> {
+    /// The digest of what `source`, a mesh to split, came from, worked out once for all its pieces:
+    /// `None` where it is a mesh as given, whose pieces hold its own triangles.
+    pub(crate) fn of_split(source: &crate::ModelBody) -> Option<String> {
+        source.mesh_inputs.as_ref()?;
+        MeshInputs::of_body(source).and_then(|(derived, inputs)| derived.then_some(inputs))
+    }
+
+    /// The inputs of `piece`, the piece number `index` of a mesh whose own are `source`
+    /// ([`MeshInputs::of_split`]), placed by `offset`.
+    pub(crate) fn of_piece(source: &str, index: usize, offset: Option<&crate::Mat>, piece: &Body) -> Option<MeshInputs> {
         use sha2::{Digest, Sha256};
-        let (true, source) = MeshInputs::of_body(source)? else { return None };
         let mut hash = Sha256::new();
         hash.update(b"solidcraft-mesh-piece-inputs-v1");
         hash.update(source.as_bytes());

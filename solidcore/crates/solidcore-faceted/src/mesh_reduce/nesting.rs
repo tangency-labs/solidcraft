@@ -41,6 +41,32 @@ struct Facet {
     across: [Option<Point>; 3],
 }
 
+/// How far a text file with three decimals (in millimetres) moves a coordinate: half a unit in
+/// its last place.
+const TEXT_DECIMALS_ROUNDING: f64 = 5e-4;
+
+/// How far a text file with six significant digits (`%.6g`, an ASCII STL) moves a coordinate, as
+/// a share of the coordinate: half a unit in the sixth digit.
+const TEXT_DIGITS_ROUNDING: f64 = 5e-6;
+
+/// The rounding of a pair of facets read from a file, in millimetres, for [`met_shells`].
+///
+/// A file rounds each coordinate before it is read. The coarsest are text files: three decimals
+/// move a coordinate by up to half a thousandth of a millimetre, six significant digits (`%.6g`)
+/// by up to 5e-6 of its size. Single precision (a binary STL) moves it by half a unit in its last
+/// place, less than either. A corner then moves by at most the root of 3 times that, and two
+/// facets that touched pass through each other by at most twice as much. The size is that of the
+/// two facets' own coordinates: a shell far away does not make a deep crossing a touch.
+#[must_use]
+pub fn file_rounding(wall: &[[f64; 3]; 3], facet: &[[f64; 3]; 3]) -> f64 {
+    let largest = wall
+        .iter()
+        .chain(facet)
+        .flatten()
+        .fold(0f64, |m, c| m.max(c.abs()));
+    2. * 3f64.sqrt() * TEXT_DECIMALS_ROUNDING.max(TEXT_DIGITS_ROUNDING * largest)
+}
+
 /// Where a surface is beside the lines where it meets a shell.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Beside {
