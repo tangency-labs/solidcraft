@@ -113,6 +113,13 @@ impl Default for Options {
     }
 }
 
+/// Minimum overlap share of the smaller face for a flat or drafted pair to be confident.
+const MIN_COVERAGE: f64 = 0.5;
+/// Relative slack for dimensionless confidence thresholds (`MIN_COVERAGE` and `min_aspect`), so
+/// exact boundary geometries (a 50% stepped plate or a 5:1 wall) do not flip under rigid
+/// rotations from floating-point rounding (#41483).
+const RATIO_TOL: f64 = 1e-6;
+
 /// The share of a freeform wall's thickness its sheet may lie off the true mid-surface by default.
 pub const FREE_TOLERANCE_SHARE: f64 = 0.01;
 
@@ -1277,7 +1284,7 @@ fn round_pair(
     }
     let overlap_area = area * mid_radius;
     let aspect = overlap_area.sqrt() / thickness;
-    if aspect < opts.min_aspect {
+    if aspect < opts.min_aspect * (1.0 - RATIO_TOL) {
         notes.push(format!(
             "chunky: spans about {:.1} times its thickness ({:.3} mm), below {:.1}; a shell may not represent it",
             aspect, thickness, opts.min_aspect
@@ -1456,7 +1463,7 @@ fn free_pair(look: &Look, w: &OffsetWall) -> Result<FreeRead> {
     let coverage = met_share(w);
     let overlap_area = area * coverage;
     let aspect = overlap_area.sqrt() / thickness;
-    if aspect < opts.min_aspect {
+    if aspect < opts.min_aspect * (1.0 - RATIO_TOL) {
         notes.push(format!(
             "chunky: spans about {aspect:.1} times its thickness ({thickness:.3} mm), below {:.1}; a shell may not represent it",
             opts.min_aspect
@@ -2779,13 +2786,13 @@ fn pair_of(look: &Look, faces: [usize; 2], a: &Flat, b: &Flat, gap: f64, mid: Ou
     let smaller = a.region.area().min(b_in_a.area()).max(f64::MIN_POSITIVE);
     let coverage = (exact / smaller).clamp(0.0, 1.0);
     let aspect = overlap_area.sqrt() / gap;
-    if aspect < opts.min_aspect {
+    if aspect < opts.min_aspect * (1.0 - RATIO_TOL) {
         notes.push(format!(
             "chunky: spans about {:.1} times its thickness ({:.3} mm), below {:.1}; a shell may not represent it",
             aspect, gap, opts.min_aspect
         ));
     }
-    if coverage < 0.5 {
+    if coverage < MIN_COVERAGE - RATIO_TOL {
         notes.push(format!("partial: the faces overlap on only {:.0}% of the smaller one", coverage * 100.0));
     }
     // Anything solid-side between the two faces, seen from the middle of the biggest overlap?
@@ -3370,13 +3377,13 @@ fn drafted_pair(look: &Look, faces: [usize; 2], a: &Flat, b: &Flat, d: &DraftedP
     let smaller = ra.area().min(rb.area()).max(f64::MIN_POSITIVE);
     let coverage = (exact / smaller).clamp(0.0, 1.0);
     let aspect = overlap_area.sqrt() / thickest;
-    if aspect < opts.min_aspect {
+    if aspect < opts.min_aspect * (1.0 - RATIO_TOL) {
         notes.push(format!(
             "chunky: spans about {:.1} times its thickest ({:.3} mm), below {:.1}; a shell may not represent it",
             aspect, thickest, opts.min_aspect
         ));
     }
-    if coverage < 0.5 {
+    if coverage < MIN_COVERAGE - RATIO_TOL {
         notes.push(format!("partial: the faces overlap on only {:.0}% of the smaller one", coverage * 100.0));
     }
     // Probed where both faces have material (their openings left out), as the steep check is:
@@ -10836,6 +10843,71 @@ mod tests {
         assert_eq!(halves.len(), 2, "{built:?}");
         for half in halves {
             assert!(six.iter().any(|f| half.notes.iter().any(|n| n.contains(&format!("{f} was not made")))), "{:?}", half.notes);
+        }
+    }
+
+    /// #41483: a stepped plate whose top faces overlap each bottom half by exactly 50% (and a
+    /// wall whose aspect ratio sits exactly on `min_aspect`) must keep the same confidence and
+    /// full sheet area under arbitrary rigid rotations and translations, while genuinely smaller
+    /// overlaps or chunkier walls still report for review.
+    #[test]
+    fn a_stepped_plate_keeps_all_its_pairs_when_turned() {
+        let rect_at = |x0: f64, y0: f64, x1: f64, y1: f64| Region2 {
+            outer: Loop2::polygon(&[Vec2::new(x0, y0), Vec2::new(x1, y0), Vec2::new(x1, y1), Vec2::new(x0, y1)]),
+            holes: vec![],
+        };
+        let build_stepped = |origin: Vec3, x_dir: Vec3, y_dir: Vec3, split: f64| -> Body {
+            let z_dir = x_dir.cross(y_dir);
+            let p0 = Plane { origin, x: x_dir, y: y_dir };
+            let p1 = Plane { origin: origin + z_dir, x: x_dir, y: y_dir };
+            let p3 = Plane { origin: origin + z_dir * 3.0, x: x_dir, y: y_dir };
+            let left = extrude(&p0, &[rect_at(0.0, 0.0, split, 60.0)], 0.0, 3.0).unwrap().pop().unwrap();
+            let right = extrude(&p1, &[rect_at(split, 0.0, 100.0, 60.0)], 0.0, 2.0).unwrap().pop().unwrap();
+            let wall = extrude(&p3, &[rect_at(0.0, 28.5, 100.0, 31.5)], 0.0, 20.0).unwrap().pop().unwrap();
+            union(&union(&left, &right), &wall)
+        };
+        // Exact 37 deg rotation about (1, 2, 3) from #41483, plus another translated 3D frame.
+        let turned_x = Vec3::new(0.8130186879010576, 0.5112918471750422, -0.2785341274170473);
+        let turned_y = Vec3::new(-0.45375913575998295, 0.856168221462352, 0.24714089761175967);
+        let other_x = Vec3::new(2.0, -1.0, 5.0).normalized().unwrap();
+        let other_y = Vec3::new(1.0, 3.0, 0.2).cross(other_x).normalized().unwrap();
+        let frames = [
+            ("aligned", Vec3::ZERO, Vec3::X, Vec3::Y),
+            ("turned-37", Vec3::ZERO, turned_x, turned_y),
+            ("translated-tilted", Vec3::new(1000.0, -500.0, 250.0), other_x, other_y),
+        ];
+        // Analytic total area: 6000 mm² for the 100 x 60 plate plus 2100 mm² for the 100 x 21 wall
+        // sheet joined to the 2 mm step's mid-plane = 8100 mm².
+        for (label, origin, x_dir, y_dir) in frames {
+            let part = build_stepped(origin, x_dir, y_dir, 50.0);
+            let a = analyze(&part, &Options::default()).unwrap();
+            assert_eq!(a.pairs.len(), 5, "{label}: {a:?}");
+            assert!(a.pairs.iter().all(|p| p.confidence == Confidence::High && p.notes.is_empty()), "{label}: {:?}", a.pairs);
+            let conf = confident(&a);
+            assert_eq!(conf.len(), 5, "{label}");
+            let built = sheets(&part, &conf).unwrap();
+            assert!((sheet_area(&built) - 8100.0).abs() < 1e-3, "{label}: area {}", sheet_area(&built));
+
+            // Safety control: genuinely below 50% overlap (split at 49.9 mm -> 49.9% on left half)
+            // still reports for review with a partial note in every orientation.
+            let partial = build_stepped(origin, x_dir, y_dir, 49.9);
+            let ap = analyze(&partial, &Options::default()).unwrap();
+            let partial_pairs: Vec<_> =
+                ap.pairs.iter().filter(|p| p.confidence == Confidence::Review && p.notes.iter().any(|n| n.starts_with("partial:"))).collect();
+            assert_eq!(partial_pairs.len(), 2, "{label}: left half (49.9%) has 2 partial pairs: {:?}", ap.pairs);
+
+            // Boundary aspect ratio: 10 x 10 x 2 mm has aspect = sqrt(100)/2 = 5.0 == min_aspect.
+            let p_sq = Plane { origin, x: x_dir, y: y_dir };
+            let exact_aspect = extrude(&p_sq, &[rect_at(0.0, 0.0, 10.0, 10.0)], 0.0, 2.0).unwrap().pop().unwrap();
+            let aa = analyze(&exact_aspect, &opts(5.0)).unwrap();
+            assert_eq!(aa.pairs.len(), 1, "{label}");
+            assert_eq!(aa.pairs[0].confidence, Confidence::High, "{label}: exact 5:1 wall stays high: {:?}", aa.pairs[0]);
+
+            // Safety control: 9.9 x 9.9 x 2 mm (aspect = 4.95 < 5.0) stays chunky in every frame.
+            let chunky = extrude(&p_sq, &[rect_at(0.0, 0.0, 9.9, 9.9)], 0.0, 2.0).unwrap().pop().unwrap();
+            let ac = analyze(&chunky, &opts(5.0)).unwrap();
+            assert_eq!(ac.pairs[0].confidence, Confidence::Review, "{label}: 4.95 wall stays chunky");
+            assert!(ac.pairs[0].notes.iter().any(|n| n.starts_with("chunky:")), "{label}: {:?}", ac.pairs[0].notes);
         }
     }
 }

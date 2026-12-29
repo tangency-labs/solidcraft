@@ -384,3 +384,16 @@ fn a_half_cut_by_its_mirror_image_in_0_70_0_opens_without_its_slivers() {
     let (volume, faces) = half(&mut s);
     assert!(rel(volume, saved) < 1e-7 && faces == 11, "rebuilt: {volume} with {faces} faces, against {saved}");
 }
+
+/// Two walls with sloping tops, stitched at a corner of 0.2 degrees and thickened by 0.72 half each way
+/// (#43257), the sheet's area by the thickness. 0.76.0 couldn't rebuild what 0.75.0 saved. Opened, it is
+/// rebuilt to the same body with nothing said.
+#[test]
+fn a_symmetric_thicken_at_a_gentle_corner_saved_by_0_75_0_rebuilds() {
+    let mut s = open("thicken-gentle-corner-symmetric-0.75.0.sc");
+    last_body(&mut s, "T", "volume_mm3", 1730.6882093049423, 9);
+    let said = s.settle_recheck(true);
+    assert!(said.is_empty() && !s.is_dirty(), "{said:?}");
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    last_body(&mut s, "T", "volume_mm3", 1730.6882093049423, 9);
+}

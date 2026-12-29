@@ -45,13 +45,16 @@ use solidcore::offset::offset_executive::by_shell::{
 use solidcore::offset::offset_executive::closed_thicken::{
     orient_closed_sheet_outward, thicken_closed_symmetric,
 };
-use solidcore::offset::offset_executive::p1::certified_offset_surface_with_joints;
+use solidcore::offset::offset_executive::p1::{
+    certified_offset_surface_with_joints, seam_passes_on_net, seamed_implicit_offset_faces,
+};
 use solidcore::offset::offset_executive::p2::{
-    cone_tip_on_rim, inset_cutting_necks, local_operation_simple, offset_brep_simple,
-    offset_leaves_out_a_face, shell_brep_simple, OffsetOptions, ShellOptions,
+    cone_tip_on_rim, inset_cutting_necks, offset_brep_simple, offset_leaves_out_a_face,
+    seamed_faces_onto_nets_simple, shell_brep_simple, OffsetOptions, ShellOptions,
 };
 use solidcore::offset::offset_executive::past_axis::torus_grown_past_its_hole;
 use solidcore::offset::offset_executive::tube_pinch::offset_with_pinched_rims;
+use solidcore::offset::offset_executive::written_net;
 use solidcore::offset::offset_faces::{
     may_rest_on_edges, outward_move, rounds_left_on_edges as rounds_left_on_edges_of,
     slide_out_with_fillets, OffsetFacesExecutive, OffsetFacesRefusal,
@@ -66,7 +69,9 @@ use solidcore::topology::brep::local_events::{
     classify_planar, Decision, EventKind as LocalKind, EventReport,
     Unclassified as LocalUnclassified,
 };
-use solidcore::topology::brep::local_operation::{transformed_face_surface, FaceMotion};
+use solidcore::topology::brep::local_operation::{
+    local_operation_moved, transformed_face_surface, FaceMotion,
+};
 use solidcore::topology::brep::p2::is_manifold_solid;
 use solidcore::topology::brep::p3::edit_brep;
 use solidcore::topology::brep::sheet::turn_over_sheet;
@@ -803,7 +808,10 @@ pub fn shell(body: &Body, order: &Order, open: &[usize], thickness: f64) -> Resu
 /// by that check alone, so a caller under [`Contract::Closed`] asks for it itself. A
 /// refused shell of a body with a curved wall at a corner of four faces is made once more by the
 /// rules for such a wall ([`ShellRules::TouchingWalls`], solidcore#3776). Where those are refused
-/// too, the first refusal is the answer.
+/// too, and a march along a crossing curve turned aside where two branches meet, the shell is made
+/// once more by the usual rules with the marches going on there
+/// ([`crate::session::stepping_over_meetings`], solidcraft#41868). Where that is refused as well,
+/// the first refusal is the answer.
 ///
 /// # Errors
 /// Those of [`shell`], the result's under `contract`; under [`Contract::Closed`] a closed
@@ -817,16 +825,23 @@ pub fn shell_with(
 ) -> Result<()> {
     let by = |rules| shell_with_walls(body, order, open, thickness, contract, rules).map(|_| ());
     let stands = |r: &Result<()>| matches!(r, Ok(()) | Err(Error::Cancelled));
-    let left = shells_leaving_a_closing_hair();
-    let mut first = by(ShellRules::Usual);
-    let invalid = matches!(
-        first,
-        Err(Error::NotSolidBecause(crate::SolidTest::Invalid))
-    );
-    if invalid && shells_leaving_a_closing_hair() != left {
-        first = crate::session::settling_by(first, || by(ShellRules::ClosingHairs), stands);
+    let (first, turned_aside) = crate::session::noting_meetings(|| {
+        let left = shells_leaving_a_closing_hair();
+        let mut first = by(ShellRules::Usual);
+        let invalid = matches!(
+            first,
+            Err(Error::NotSolidBecause(crate::SolidTest::Invalid))
+        );
+        if invalid && shells_leaving_a_closing_hair() != left {
+            first = crate::session::settling_by(first, || by(ShellRules::ClosingHairs), stands);
+        }
+        crate::session::settling_by(first, || by(ShellRules::TouchingWalls), stands)
+    });
+    if !turned_aside {
+        return first;
     }
-    crate::session::settling_by(first, || by(ShellRules::TouchingWalls), stands)
+    let over = || crate::session::stepping_over_meetings(|| by(ShellRules::Usual));
+    crate::session::settling_by(first, over, stands)
 }
 
 std::thread_local! {
@@ -1335,7 +1350,7 @@ pub fn rounds_left_on_edges(
     with_body(CALL, &copy, |k, b| {
         let onto = match (&motion, picked.as_slice()) {
             (Some(motion), [one]) => match transformed_face_surface(k, b, *one, motion)? {
-                Some(surface) => Some(surface),
+                Some(moved) => Some(moved.surface),
                 None => return Ok(Vec::new()),
             },
             _ => None,
@@ -1467,7 +1482,7 @@ fn transform_face_once(
         if !expect.solid() {
             return Ok(Err(Error::Argument));
         }
-        let surface = match transformed_face_surface(k, b, picked, &motion) {
+        let moved = match transformed_face_surface(k, b, picked, &motion) {
             Ok(Some(s)) => s,
             Ok(None) => return Ok(Ok(false)),
             Err(e) => return Ok(Err(status(e, &in_order(order)))),
@@ -1477,9 +1492,9 @@ fn transform_face_once(
         // stood in a pit as deep as the move, or on a step as high as it, which nobody modelled.
         // A fillet that cannot be taken along leaves the move as without this, and so do a turn
         // and a move in that Offset Face has no room for, whose results designs already hold.
-        if angle == 0.0 && matches!(surface.kind(), SurfaceKind::Plane(_)) {
+        if angle == 0.0 && matches!(moved.surface.kind(), SurfaceKind::Plane(_)) {
             let by = Vec3::from_array(translate);
-            match moved_with_fillets(k, b, picked, by, &surface, contract, expect, kept) {
+            match moved_with_fillets(k, b, picked, by, &moved.surface, contract, expect, kept) {
                 Ok(Ok(false)) => {}
                 Ok(stop) => return Ok(stop),
                 Err(e) if e.is_cancelled() => return Ok(Err(status(e, &in_order(order)))),
@@ -1498,13 +1513,13 @@ fn transform_face_once(
         // half ball on a pin or a slot's half-round bottom, touches that wall and does not cross
         // it: it is moved as it is, and the wall gets longer or shorter.
         let slid = angle == 0.0
-            && !matches!(surface.kind(), SurfaceKind::Plane(_))
+            && !matches!(moved.surface.kind(), SurfaceKind::Plane(_))
             && match slide_face(k, b, picked, Vec3::from_array(translate)) {
                 Ok(slid) => slid,
                 Err(e) => return Ok(Err(status(e, &in_order(order)))),
             };
         if !slid {
-            if let Err(e) = local_operation_simple(k, b, &[picked], vec![surface]) {
+            if let Err(e) = local_operation_moved(k, b, picked, moved) {
                 return Ok(Err(status(e, &in_order(order))));
             }
         }
@@ -2205,10 +2220,13 @@ fn thicken_in_halves(body: &Body, thickness: f64, by_joints: bool, exact: bool) 
 /// offsets' fit, and the walls' own offsets then need not meet there within what the
 /// construction can prove. The halves both start from the sheet's own faces and edges. `back` is
 /// half the thickness, against the normals. `None` where a half or their union gives no closed
-/// solid, for the caller's own refusal.
+/// solid, or one that fails the validity check in more than the sheet does, for the caller's own
+/// refusal: at a corner of a fraction of a degree the halves' rims lie almost on each other, and
+/// a body with such a face, given as built, kept SolidCraft from building the wall face by face
+/// (solidcraft#43257).
 ///
 /// # Errors
-/// Cancellation, and those of the topology test on a wall made.
+/// Cancellation, and those of the topology test and the validity check on a wall made.
 fn thicken_by_halves(
     k: &mut Kernel,
     given: Option<&Brep>,
@@ -2230,12 +2248,30 @@ fn thicken_by_halves(
         return Ok(None);
     };
     match solidcore::boolean::api_brep::boolean_union(k, std::mem::take(&mut solid), behind) {
-        Ok(joined) => Ok(replace_closed(k, &mut solid, joined, expect)?
-            .is_ok()
-            .then_some(solid)),
+        Ok(joined) => {
+            let stands = replace_closed(k, &mut solid, joined, expect)?.is_ok()
+                && !fails_beyond(k, &solid, given)?;
+            Ok(stands.then_some(solid))
+        }
         Err(e) if e.is_cancelled() => Err(e),
         Err(_) => Ok(None),
     }
+}
+
+/// Whether `made` fails the validity check in more than `given`, the body it was made from, does.
+/// `false` where the check can't be run ([`level2`](crate::body::level2)).
+///
+/// # Errors
+/// The kernel's from the check, a cancellation among them.
+fn fails_beyond(k: &mut Kernel, made: &Brep, given: &Brep) -> solidcore::Result<bool> {
+    let mut check = |b: &Brep| {
+        let mut copy = b.clone_standing_for_self_keeping_definitions()?;
+        crate::body::level2(k, &mut copy)
+    };
+    let Some(now) = check(made)?.filter(|c| c.failures().next().is_some()) else {
+        return Ok(false);
+    };
+    Ok(check(given)?.is_none_or(|before| !now.failures_beyond(&before).is_empty()))
 }
 
 /// One wall of [`thicken_by_halves`]: a copy of `given` thickened by `half` to one side, directly
@@ -2564,11 +2600,74 @@ pub fn offset_solid(body: &Body, distance: f64, round: bool) -> Result<()> {
                         reason: "the grown body does not contain the body it was grown from",
                     }));
                 }
+                // (the nets are made at the tolerances the faces state once a runaway offset
+                // fit has raised the body's, as [`replace_closed`] states them)
+                solidcore::topology::face::p3::raise_faces_to_body_tolerance(&mut made)?;
+                if let Err(e) = seams_onto_written_nets(k, &mut made) {
+                    return Ok(Err(status(e, &|_| None)));
+                }
                 replace_closed(k, b, made, Expect::SOLID)
             }
             Err(e) => Ok(Err(status(e, &in_list(b)))),
         }
     })?
+}
+
+/// The faces of the grown body `made` that hold an implicit offset and have a seam edge, each
+/// given the net SolidCraft's writer of its flat arrays writes for it
+/// ([`written_net::written_face_surface`]) as a plain net, and its seam edge put on that net's
+/// seam. Such a face's seam edge was lifted from the exact offset, so it lies within the face's
+/// tolerance of the written net but not on the net's seam, and the check of the body read back
+/// from those arrays refuses a vertex an edge leaves beside the seam (`SmFace` test #36, "Face
+/// Near missing Seam"). A face with no seam edge has no such edge: it stays the implicit offset,
+/// written as before. So does a face whose seam edge would get a curve on the net that the
+/// body's check refuses ([`seam_passes_on_net`], asked of each face before anything is changed).
+/// `Body::to_record` writes the faces changed here as the plain nets they
+/// now are, without the offset as their definition. `made`'s faces must state the tolerances
+/// that writer states ([`solidcore::topology::face::p3::raise_faces_to_body_tolerance`]).
+///
+/// # Errors
+/// The kernel's: a net that cannot be made within the face's tolerance (the flat arrays could
+/// not be written either), and those of the swap and of the seam's curve.
+fn seams_onto_written_nets(k: &mut Kernel, made: &mut Brep) -> solidcore::Result<()> {
+    let seamed = seamed_implicit_offset_faces(made)?;
+    if seamed.is_empty() {
+        return Ok(());
+    }
+    let record =
+        written_net::record_tolerance(made, written_net::max_zone_tol(made).map_err(|(_, e)| e)?);
+    let mut nets = Vec::with_capacity(seamed.len());
+    for f in seamed {
+        // (a face of `seamed` has a surface, an implicit offset; one without would have no
+        // net, the defect below)
+        let net = match made.face(f)?.surface.as_ref() {
+            Some(surface) => written_net::written_face_surface(k, made, f, surface, record)
+                .map_err(|(_, e)| e)?,
+            None => None,
+        };
+        let mut net = net.ok_or_else(|| {
+            solidcore::error::Failure::new(
+                "offset_solid",
+                OffsetFailure::Defect {
+                    why: "the fit of a face's offset surface gave no surface",
+                },
+            )
+            .into_error()
+        })?;
+        if !seam_passes_on_net(k, made, f, &net)? {
+            continue;
+        }
+        // The flat arrays hold the net alone, so the body read back from them has no
+        // definition on this face. Kept here, `Body::to_record` would write the face with the
+        // offset as its definition, which is no plain net to Edit Face
+        // (`surface_cvs::untrimmed_face` refuses it).
+        net.clear_definition();
+        nets.push((f, net));
+    }
+    if nets.is_empty() {
+        return Ok(());
+    }
+    seamed_faces_onto_nets_simple(k, made, nets)
 }
 
 /// Where each vertex of `b` lies.
