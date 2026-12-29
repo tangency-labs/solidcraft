@@ -2203,6 +2203,10 @@ fn scale_type_switched(kind: &mut Kind, was: usize) {
 /// changed becomes the new bodies', one that was typed stays.
 fn show_scale_size(app: &SolveApp, d: &mut Dialog) {
     let Kind::Scale { by: super::SCALE_TO_SIZE, size, present, .. } = &mut d.kind else { return };
+    // A field left empty follows the picks again.
+    for ((typed, size), present) in d.mode_drafts.scale_typed.iter_mut().zip(size.iter()).zip(present.iter()) {
+        *typed = !size.trim().is_empty() && (*typed || size != present);
+    }
     let picks = selection::items(&d.inputs, 0);
     if d.mode_drafts.scale_picks.as_deref() == Some(picks) {
         return;
@@ -2212,8 +2216,8 @@ fn show_scale_size(app: &SolveApp, d: &mut Dialog) {
     let now = solidcraft_engine::cmd::scale_size::present_size(&app.session, &picks.body_names(), &features, d.editing.map(|(id, _)| id))
         .map(|now| now.map(|mm| if mm > 1e-9 { crate::length_input::model(&app.session.doc, mm) } else { String::new() }))
         .unwrap_or_default();
-    for ((size, present), now) in size.iter_mut().zip(present.iter_mut()).zip(now) {
-        if size.trim().is_empty() || *size == *present {
+    for (((size, present), now), typed) in size.iter_mut().zip(present.iter_mut()).zip(now).zip(d.mode_drafts.scale_typed) {
+        if !typed {
             size.clone_from(&now);
         }
         *present = now;

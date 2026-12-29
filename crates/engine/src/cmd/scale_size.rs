@@ -5,7 +5,7 @@ use super::features::{built_length, check_expr, resolved_body_names, typed_lengt
 use crate::params::{bad, expr, expr_problem};
 use crate::{Result, Session};
 use serde_json::Value;
-use solidcraft_doc::expr::{Kind, is_bare_number, without_formula_marker};
+use solidcraft_doc::expr::{Kind, eval_with_units_given, is_bare_number, unit_info, with_unit_on_added_numbers, without_formula_marker};
 use solidcraft_doc::{Expr, FeatureId, FeatureKind, Mat, ModelState};
 use solidcraft_geom::Aabb3;
 
@@ -36,6 +36,12 @@ fn measured(s: &Session, st: &ModelState, bodies: &[String], body_features: &[Fe
     // Each body by its own name and with where its part is placed.
     let placed = !(s.doc.occurrences.is_empty() && s.doc.body_offsets.is_empty());
     let frames = if placed { s.placed_document().body_frames_with_source(st) } else { Vec::new() };
+    let own_name =
+        |name: &str| frames.iter().find(|(world, own, ..)| world == name || own == name).map_or(name.to_string(), |(_, own, ..)| own.clone());
+    if !body_features.is_empty() {
+        // Beside features, a listed body that is gone is skipped, as the Scale itself skips it.
+        names.retain(|name| st.body(&own_name(name)).is_some());
+    }
     let square = turn.map(|t| solidcraft_doc::mat_inverse(t).ok_or_else(|| bad(CMD, "the scale's `turn` is not a rotation"))).transpose()?;
     let mut first: Option<Mat> = None;
     let mut all: Option<Aabb3> = None;
@@ -86,42 +92,67 @@ pub(super) fn factors(s: &Session, size: &Value, bodies: &[String], body_feature
         if !(now > NO_SIZE) {
             return Err(bad(CMD, format!("the bodies are flat along {axis}, so no factor gives them a size there: leave it out")));
         }
-        *factor = format!("({}) / ({now} mm)", with_unit(s, &length)).into();
+        let Some(length) = with_unit(s, &length) else {
+            return Err(bad(CMD, format!("`size` along {axis}: give each number in `{length}` that is a length its unit")));
+        };
+        *factor = format!("({length}) / ({now} mm)").into();
     }
     Ok(out)
 }
 
-/// `length` with the unit it is read in where its value has none, as a part of a larger expression
-/// needs it.
-fn with_unit(s: &Session, length: &str) -> String {
+/// `length` with the units it is read in written out, as a part of a larger expression needs it: that
+/// one is a plain number, whose bare lengths count in mm whatever the design's unit is. `None` where a
+/// number has no place for its unit (`max(w, 1)`).
+fn with_unit(s: &Session, length: &str) -> Option<String> {
     let inner = without_formula_marker(length).trim();
     let unit = typed_length_unit(s);
     if is_bare_number(length) {
-        format!("{inner} {unit}")
-    } else if s.doc.eval(length, Kind::Unitless).is_ok() {
-        format!("({inner}) * 1 {unit}")
-    } else {
-        inner.to_string()
+        return Some(format!("{inner} {unit}"));
     }
+    if s.doc.eval(length, Kind::Unitless).is_ok() {
+        return Some(format!("({inner}) * 1 {unit}"));
+    }
+    let values = s.doc.evaluation_values();
+    let look = |n: &str| values.get(n).copied().ok_or_else(|| solidcraft_doc::DocError::Expr(format!("unknown parameter `{n}`")));
+    let scale = unit_info(&unit).map_or(1.0, |(_, scale)| scale);
+    if scale == 1.0 || eval_with_units_given(inner, &look).is_some() {
+        return Some(inner.to_string());
+    }
+    with_unit_on_added_numbers(inner, &unit, scale, &look)
 }
 
-/// The lengths `factors` were made from, `None` for an axis that keeps its size, or `None` where
-/// they are plain factors.
-pub fn sizes_of(factors: &[Expr; 3]) -> Option<[Option<String>; 3]> {
-    let mut any = false;
-    let mut out = [None, None, None];
-    for (size, factor) in out.iter_mut().zip(factors) {
+/// The sizes Scale feature `id` can be edited as: the lengths its factors were made from, `None` for
+/// an axis that keeps its size. `None` where asking for those sizes again would not give the factors
+/// it has: plain ones, or ones made while its bodies had another size, which now are factors like any
+/// others.
+pub fn saved_sizes(s: &Session, id: u64) -> Option<[Option<String>; 3]> {
+    let FeatureKind::Scale { bodies, body_features, factors: Some(factors), .. } = &s.doc.feature(id)?.kind else { return None };
+    let made = made_from(factors)?;
+    let bodies: Vec<String> = bodies.iter().map(|b| b.0.clone()).collect();
+    let now = present_size(s, &bodies, body_features, Some(id)).ok()?;
+    let same = made.iter().zip(now).all(|(made, now)| match made {
+        Some((length, over)) => (over - now).abs() <= 1e-9 * now && with_unit(s, length).as_deref() == Some(*length),
+        None => true,
+    });
+    same.then(|| made.map(|made| made.map(|(length, _)| length.to_string())))
+}
+
+/// The length and the size in mm each of `factors` is written as (see [`factors`]), `None` for a
+/// factor of 1, or `None` where they are plain factors.
+fn made_from(factors: &[Expr; 3]) -> Option<[Option<(&str, f64)>; 3]> {
+    let mut out = [None; 3];
+    for (made, factor) in out.iter_mut().zip(factors) {
         let factor = factor.trim();
-        match factor.strip_prefix('(').and_then(|f| f.strip_suffix(" mm)")).and_then(|f| f.rsplit_once(") / (")) {
-            Some((length, over)) if over.parse::<f64>().is_ok() && closed(length) => {
-                *size = Some(length.to_string());
-                any = true;
-            }
-            _ if factor == "1" => {}
-            _ => return None,
+        if factor == "1" {
+            continue;
         }
+        let (length, over) = factor.strip_prefix('(')?.strip_suffix(" mm)")?.rsplit_once(") / (")?;
+        if !closed(length) {
+            return None;
+        }
+        *made = Some((length, over.parse().ok()?));
     }
-    any.then_some(out)
+    out.iter().any(Option::is_some).then_some(out)
 }
 
 /// Whether every parenthesis of `text` opens and closes within it.

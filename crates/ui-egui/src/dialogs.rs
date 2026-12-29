@@ -329,16 +329,15 @@ crate::dialog_descriptor::dialog_descriptors! {
             FeatureKind::Scale { factor, factors, .. }) {
             factor: String = "2".into() => factor.to_string(),
             factor_x: String = "2".into() => factors.as_ref().map_or_else(|| factor.to_string(), |f| f[0].to_string()),
-            // Uniform, Per axis or To size, in the order of `SCALE_TYPES`.
+            // Uniform, Per axis or To size, in the order of `SCALE_TYPES`; `seed_scale_sizes` finds To size.
             by: usize = 0 => match factors {
-                Some(f) if solidcraft_engine::cmd::scale_size::sizes_of(f).is_some() => SCALE_TO_SIZE,
                 Some(_) => SCALE_PER_AXIS,
                 None => 0,
             },
             factor_y: String = "2".into() => factors.as_ref().map_or_else(|| factor.to_string(), |f| f[1].to_string()),
             factor_z: String = "2".into() => factors.as_ref().map_or_else(|| factor.to_string(), |f| f[2].to_string()),
             // The sizes typed; one left at what the bodies have now (`present`) keeps it exactly.
-            size: [String; 3] = Default::default() => scale_sizes(factors.as_ref()),
+            size: [String; 3] = Default::default() => Default::default(),
             present: [String; 3] = Default::default() => Default::default(),
         } => match *by {
             SCALE_TO_SIZE => json!({"size": typed_scale_sizes(size, present)}),
@@ -10278,6 +10277,8 @@ pub(crate) struct ModeDrafts {
     path_length_other: Option<String>,
     /// Scale To size: the picks `present` was measured for.
     scale_picks: Option<Vec<Sel>>,
+    /// The axes of Scale's To size whose size was typed: they keep it whatever is picked next.
+    scale_typed: [bool; 3],
     /// Coil: the height of the measure not shown (centre line or overall).
     coil_height_other: Option<String>,
     pub(crate) surface_directions: [Option<usize>; 2],
@@ -10688,9 +10689,15 @@ pub(crate) const SCALE_TYPES: [&str; 3] = ["scale.uniform", "scale.per_axis", "s
 pub(crate) const SCALE_PER_AXIS: usize = 1;
 pub(crate) const SCALE_TO_SIZE: usize = 2;
 
-/// The sizes a saved Scale was made with, empty for an axis that keeps its size.
-fn scale_sizes(factors: Option<&[solidcraft_engine::doc::Expr; 3]>) -> [String; 3] {
-    factors.and_then(solidcraft_engine::cmd::scale_size::sizes_of).unwrap_or_default().map(Option::unwrap_or_default)
+/// A saved Scale opens as To size, an axis that keeps its size left empty, where OK would make the
+/// same factors again; any other keeps its factors.
+fn seed_scale_sizes(s: &Session, d: &mut Dialog, id: u64) {
+    if let Kind::Scale { by, size, .. } = &mut d.kind
+        && let Some(sizes) = solidcraft_engine::cmd::scale_size::saved_sizes(s, id)
+    {
+        *by = SCALE_TO_SIZE;
+        *size = sizes.map(Option::unwrap_or_default);
+    }
 }
 
 /// What Scale's To size sends: null for a size left empty or at the one the bodies have, so that
@@ -18229,6 +18236,7 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
         }
     };
     note_missing_bodies(s, &mut d, &f);
+    seed_scale_sizes(s, &mut d, id);
     // Join, Cut and Intersect show their stored target bodies so the picks can be edited.
     targets::seed_edit(&mut d, &f);
     crate::dialogs_new_component::seed_edit(app, &mut d, id);
