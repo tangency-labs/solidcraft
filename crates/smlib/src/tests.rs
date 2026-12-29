@@ -260,8 +260,9 @@ const ANSWERING: &[&str] = &[
     "untrim_face",
     "extend_sheet",
     "extend_sheet_measured",
-    "extend_sheet_keeping_splits",
+    "extend_sheet_keeping",
     "extend_pick",
+    "side_is_uniform",
     "extend_distances_at_corners",
     "extend_room_to_a_turn",
     "face_points",
@@ -376,7 +377,7 @@ fn every_entry_point_is_in_the_guard() {
 #[test]
 fn every_entry_point_answers() {
     use crate::sweeps::{Affine, Curve, DraftCorner, Ends, SweepFrame};
-    use crate::trim::{Continuation, Holes, Measure};
+    use crate::trim::{Continuation, Holes, Keeping, Measure};
     use crate::{Blend, BooleanOp, ChamferSecond, CheckLevel, Turn};
     fn says<T>(_name: &str, r: Result<T>) -> Option<T> {
         r.ok()
@@ -491,12 +492,15 @@ fn every_entry_point_answers() {
     says("untrim_face", sheet.untrim_face(p(5.0, 5.0, 5.0), 0.1, Holes::All, true, false));
     says("extend_sheet", sheet.extend_sheet(p(5.0, 5.0, 5.0), 0.1, 1.0, Continuation::Natural));
     says("extend_sheet_measured", sheet.extend_sheet_measured(p(5.0, 5.0, 5.0), 0.1, 1.0, Continuation::Natural, Measure::AtMiddle));
-    says("extend_sheet_keeping_splits", sheet.extend_sheet_keeping_splits(p(5.0, 5.0, 5.0), 0.1, 1.0, Continuation::Natural, Measure::AtMiddle));
+    let keep = Keeping { corners: &[p(0.0, 5.0, 5.0)], side_splits: true, geodesics_only: false };
+    says("extend_sheet_keeping", sheet.extend_sheet_keeping(p(5.0, 5.0, 5.0), keep, 0.1, 1.0, Continuation::Natural, Measure::AtMiddle));
     assert!(matches!(says("extend_pick", sheet.extend_pick(p(5.0, 0.0, 5.0), 0.1)), Some(Some(_))));
-    says("extend_distances_at_corners", sheet.extend_distances_at_corners(&[p(5.0, 0.0, 5.0)], 0.1, 1.0, Continuation::Natural));
+    says("side_is_uniform", sheet.side_is_uniform(p(5.0, 5.0, 5.0), 0.1, Continuation::Natural));
+    assert!(sheet.side_is_uniform(p(5.0, 5.0, 5.0), f64::NAN, Continuation::Natural).is_err());
+    says("extend_distances_at_corners", sheet.extend_distances_at_corners(&[p(5.0, 0.0, 5.0)], 0.1, 1.0, Continuation::Natural, false));
     says("extend_room_to_a_turn", sheet.extend_room_to_a_turn(&[p(5.0, 0.0, 5.0)], 0.1));
-    assert!(sheet.extend_distances_at_corners(&[], 0.1, 1.0, Continuation::Natural).is_err());
-    assert!(a.extend_distances_at_corners(&[p(5.0, 10.0, 10.0)], 0.1, f64::NAN, Continuation::Natural).is_err());
+    assert!(sheet.extend_distances_at_corners(&[], 0.1, 1.0, Continuation::Natural, false).is_err());
+    assert!(a.extend_distances_at_corners(&[p(5.0, 10.0, 10.0)], 0.1, f64::NAN, Continuation::Natural, false).is_err());
     says("face_points", a.face_points());
     says("face_point", a.face_point(0));
     says("trim_by_dropped_curves", sheet.trim_by_dropped_curves(std::slice::from_ref(&lines), &[p(5.0, 5.0, 5.0)], 1e-6));
@@ -1275,4 +1279,26 @@ fn a_tagged_union_is_the_union_of_tagged_copies() {
     let after = Brep::union_all_tagged(&operands).unwrap();
     assert_eq!(after.to_native_ordered().unwrap(), before.to_native_ordered().unwrap());
     assert_eq!(after.history().unwrap(), before.history().unwrap());
+}
+
+/// A traced pick of the nearest edge names the edge Extend takes at that point: at a corner the first
+/// of the two in the face's loop, which need not be the first of the body's.
+#[test]
+fn a_traced_pick_at_a_corner_is_the_edge_extended() {
+    let corners = [[0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [10.0, 10.0, 0.0], [0.0, 10.0, 0.0]];
+    let line = |i: usize| crate::sweeps::Curve::Line { start: corners[i], end: corners[(i + 1) % 4] };
+    let mut apart = 0;
+    for order in [[0, 1, 2, 3], [0, 3, 2, 1], [2, 0, 3, 1]] {
+        let sheet = Brep::planar_faces(&order.map(line)).unwrap();
+        for c in corners {
+            let taken = sheet.extend_pick(c, 0.1).unwrap().unwrap();
+            let traced = crate::trace::picks(&sheet, crate::trace::PickKind::NearestEdge, &[c], 0.1);
+            assert_eq!(traced["picked"][0]["index"], taken, "{order:?} {c:?}: {traced}");
+            let (body, all) = (sheet.core(), sheet.core().own_order());
+            let near = |e: &usize| body.edge_closest_point(&all, *e, c).unwrap().is_some_and(|d| d.distance < 1e-9);
+            let first = (0..4).find(near).unwrap();
+            apart += usize::from(first != taken);
+        }
+    }
+    assert!(apart > 0, "the two orders never differ here");
 }

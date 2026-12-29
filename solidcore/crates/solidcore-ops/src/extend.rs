@@ -34,13 +34,24 @@
 //! before, said so ([`ExtendNote::MiddleOnly`]). A caller that grows a sheet's faces one by one
 //! and sews them asks the middle ([`Measure::AtMiddle`]).
 //!
+//! A caller that extends several sides of one such face, one after the other, asks first which of
+//! them grow the surface alike all along ([`side_is_uniform`]). The first to grow its trim
+//! instead leaves the face trimmed within its surface: a side that has to grow the surface comes
+//! before it.
+//!
 //! A face on a curved surface that is not its surface's whole box, or whose edge is not all of
 //! one side of it (a trimmed edge), or that has holes, grows its trim within the surface the
 //! same way, the plane's straight lines the surface's geodesics, as the kernel's
-//! [`extend_trim_on_surface`] makes it: the edge moved `distance` outward across the surface
-//! (its geodesic offset), its neighbours carried on along the geodesics leaving their ends
-//! along their tangents to meet it, its holes kept, and the surface continued as asked past
-//! the sides of its box the new trim crosses.
+//! [`extend_trim_keeping_on_surface`] makes it: the edge moved `distance` outward across the
+//! surface (its geodesic offset), its neighbours carried on to meet it, each as one longer edge:
+//! along the surface's own parameter line where it runs along one, else along the geodesic
+//! leaving its end along its tangent (or, at a rounded or an inside corner, kept or cut back; one
+//! whose corner another face has too by an edge of its own, [`extend_sheet_keeping`]), its holes
+//! kept, and the surface continued as asked past the sides of its box the new trim crosses. Where
+//! that offset cannot be built the edge moves by one step of the surface's parameters instead, the
+//! distance met at its middle ([`extend_trim_at_middle_on_surface`]), said so as for a whole side
+//! ([`ExtendNote::MiddleOnly`]): so a side can still be extended after another one, moved all
+//! along, has left the face trimmed.
 //!
 //! The edge is a record index ([`Order`]); which edge a pick means is the application's.
 //!
@@ -50,6 +61,7 @@
 //! free past the corner, or into it, where it may not.
 
 use solidcore::curve::curve::Curve;
+use solidcore::error::native_failure;
 use solidcore::geom::extent2d::Extent2d;
 use solidcore::kernel::Kernel;
 use solidcore::query::api_queries::edge_closest_point;
@@ -67,9 +79,10 @@ use solidcore::topology::brep::sheet::{
     merged_faces, one_surface, preserve_side_splits, sheet_of, sheet_on, Pieces,
 };
 use solidcore::topology::brep::side_extend::{extended_side, faces_of};
-use solidcore::topology::brep::trim_extend::corner::corner_distances;
+use solidcore::topology::brep::trim_extend::corner::{corner_distances, Growth};
 use solidcore::topology::brep::trim_extend::curved::{
-    extend_closed_cylindrical_rim, extend_trim_on_surface, extend_trim_past_the_sides_told,
+    extend_closed_cylindrical_rim, extend_trim_at_middle_on_surface,
+    extend_trim_keeping_on_surface, Neighbours,
 };
 use solidcore::topology::brep::trim_extend::turn::room_to_a_turn;
 /// The room a sheet's edges have round their cylinder ([`extend_room_to_a_turn`]).
@@ -113,9 +126,10 @@ pub enum Measure {
     /// across the surface. A curved face that is its surface's whole box grows its surface past
     /// the side only where one extension parameter makes the same length on every row
     /// ([`Surface::distance_is_uniform`]); otherwise its trim grows within the surface
-    /// ([`extend_trim_on_surface`]: the edge's geodesic offset), and where that cannot be built
-    /// the surface grows past the side as [`Measure::AtMiddle`] has it, with
-    /// [`ExtendNote::MiddleOnly`].
+    /// ([`extend_trim_keeping_on_surface`]: the edge's geodesic offset), and where that cannot be
+    /// built the surface grows past the side as [`Measure::AtMiddle`] has it, with
+    /// [`ExtendNote::MiddleOnly`]. A face trimmed within its surface is extended the same way
+    /// whichever is asked.
     AllAlong,
     /// At the middle of the side of its surface's box the edge runs along, for a curved face
     /// that is that whole box: one extension parameter for the whole side, solved there
@@ -126,7 +140,8 @@ pub enum Measure {
     /// As [`Measure::AtMiddle`], for a sheet grown long only to be cut back to a target, which
     /// sets the final boundary. A closed planar rim trimmed on a cylinder then grows along its
     /// rulings instead of by a geodesic offset ([`extend_closed_cylindrical_rim`]), also past
-    /// the distance at which a band of constant width would fold.
+    /// the distance at which a band of constant width would fold. Not with
+    /// [`Keeping::geodesics_only`]: no release to 0.76.0 did.
     ToTarget,
 }
 
@@ -134,10 +149,11 @@ pub enum Measure {
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub enum ExtendNote {
-    /// Asked [`Measure::AllAlong`], the distance is met at the middle of the side only: the
-    /// edge's offset across the surface could not be built at that distance (it folds over
-    /// itself, leaves the surface, or the surface cannot be continued under it), so the surface
-    /// grew past the side by one parameter, as [`Measure::AtMiddle`] has it.
+    /// The distance is met at the middle of the edge only: the edge's offset across the surface
+    /// could not be built at that distance (it folds over itself, leaves the surface, or the
+    /// surface cannot be continued under it), so the surface grew past the side by one parameter, as
+    /// [`Measure::AtMiddle`] has it; or, a face trimmed within its surface, the edge moved by one
+    /// step of that parameter ([`extend_trim_at_middle_on_surface`]), whatever was asked.
     MiddleOnly {
         /// The longest distance the offset route names that it builds, where it names one.
         uniform_up_to: Option<f64>,
@@ -316,7 +332,7 @@ const NOT_WHOLE_BOX: &str = "a face that is not its surface's whole box";
 
 /// Whether [`whole_box_side`]'s refusal says the face is trimmed within its surface, the edge
 /// not a side of its box (holes, a box not the face's, an edge along no side of it): the face
-/// whose trim grows within the surface instead ([`extend_trim_on_surface`]).
+/// whose trim grows within the surface instead ([`extend_trim_keeping_on_surface`]).
 fn trimmed_within(e: &Error) -> bool {
     matches!(e, Error::Unsupported(r) if [NOT_A_SIDE, NOT_ALL_OF_A_SIDE, HOLED, NOT_WHOLE_BOX].contains(r))
 }
@@ -390,10 +406,11 @@ fn extension(
 ///   moved `distance` outward, its neighbours carried along their tangents or, at a rounded or an
 ///   inside corner, kept or cut back), the same for every `how`; so is a whole one whose surface's widening is refused. A curved face that is not its
 ///   surface's whole box, has holes, or whose edge is not all of one side of the box (a trimmed
-///   edge) grows its trim within its surface ([`extend_trim_on_surface`]: the edge moved
-///   `distance` outward across the surface, its neighbours carried on along the geodesics
-///   leaving their ends along their tangents), the surface continued past its box as `how` says
-///   where the new trim crosses it.
+///   edge) grows its trim within its surface ([`extend_trim_keeping_on_surface`]: the edge moved
+///   `distance` outward across the surface, its neighbours carried on along the surface's
+///   parameter lines they run along, else along the geodesics leaving their ends along their
+///   tangents, or, at a rounded or an inside corner, kept or cut back), the surface continued
+///   past its box as `how` says where the new trim crosses it.
 /// - A sheet of several faces that are the pieces of one surface, as the kernel splits a
 ///   surface into faces ([`one_surface`]: a skin through a section with a double knot is two
 ///   faces): the edge all of one side of its face, that side on the side of the surface's whole
@@ -413,8 +430,9 @@ fn extension(
 /// - [`Error::Unsupported`] (with what): a sheet with no faces, plane faces that do not merge
 ///   into one, an edge between two faces, a side whose collapse is undecided, a surface with no
 ///   exact extension; on a curved face trimmed within its surface, the trim refused
-///   ([`extend_trim_on_surface`]: an outer loop of fewer than three edges, a neighbour that never
-///   meets the moved edge, neighbours meeting it the wrong way round); on a plane, the trim refused ([`extend_trim`]:
+///   ([`extend_trim_keeping_on_surface`]: an outer loop of fewer than three edges, a neighbour
+///   that leaves outward and never meets the moved edge, neighbours meeting it the wrong way
+///   round); on a plane, the trim refused ([`extend_trim`]:
 ///   neighbours that cross, a moved edge crossing the others); across a curved face
 ///   and the planes beside it, the sheet not that ([`extended_side`]'s refusals: a plane's edge
 ///   that does not run on into a curved face, faces beyond the curved face and the planes beside
@@ -461,52 +479,75 @@ pub fn extend_sheet_measured(
     how: Continuation,
     measure: Measure,
 ) -> Result<(Body, Option<ExtendNote>)> {
-    extend_sheet_with_splits(sheet, order, edge, distance, how, measure, false)
+    extend_sheet_keeping(
+        sheet,
+        order,
+        edge,
+        Keeping::default(),
+        distance,
+        how,
+        measure,
+    )
 }
 
-/// [`extend_sheet_measured`] preserving interior split vertices along ungrown sides of a
-/// whole-box face (`preserve_side_splits`), for a caller growing one face taken from a
-/// multi-face sheet whose edge count or neighbour sewing relies on those splits (#34349).
+/// What an extension of one face keeps for the faces it is to be sewn to again
+/// ([`extend_sheet_keeping`]). Nothing by default: a sheet by itself.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Keeping<'a> {
+    /// The sides, record edges beside the picked one, whose corner there another face has too. On a
+    /// curved face that grows its trim each stays the edge it was up to that corner, carried on past
+    /// it by an edge of its own ([`extend_trim_keeping_on_surface`]); a side no other face meets
+    /// there becomes one longer edge. Nothing else reads it: a surface that grows past its box keeps
+    /// each side one edge, and a plane's trim keeps its curved ones as they are.
+    pub corners: &'a [usize],
+    /// Whether the interior split vertices along the ungrown sides of a whole-box face stay
+    /// (`preserve_side_splits`), for a sheet whose edge count or neighbour sewing relies on them
+    /// (#34349).
+    pub side_splits: bool,
+    /// Whether a curved face's trim grows only as releases to 0.75.0 grew it, for a design made with
+    /// one ([`Neighbours::geodesics_only`]): what they refused is refused, as a caller that goes on
+    /// after a refusal (with a shorter distance, without that side) made its result so. For saved
+    /// designs only: why it is there and how far it reaches is said there.
+    pub geodesics_only: bool,
+}
+
+/// [`extend_sheet_measured`] for a sheet of one face taken from a larger sheet, to be sewn to the
+/// rest again: `keep` says what of it must stay for that.
 ///
 /// # Errors
-/// Those of [`extend_sheet_measured`].
-pub fn extend_sheet_keeping_splits(
+/// Those of [`extend_sheet_measured`], and [`Error::Argument`] for a corner's edge past the
+/// record's list.
+pub fn extend_sheet_keeping(
     sheet: &Body,
     order: &Order,
     edge: usize,
+    keep: Keeping<'_>,
     distance: f64,
     how: Continuation,
     measure: Measure,
-) -> Result<(Body, Option<ExtendNote>)> {
-    extend_sheet_with_splits(sheet, order, edge, distance, how, measure, true)
-}
-
-fn extend_sheet_with_splits(
-    sheet: &Body,
-    order: &Order,
-    edge: usize,
-    distance: f64,
-    how: Continuation,
-    measure: Measure,
-    keep_side_splits: bool,
 ) -> Result<(Body, Option<ExtendNote>)> {
     if !(distance.is_finite() && distance > 0.0) {
         return Err(Error::Argument);
     }
     let picked = *order.edges.get(edge).ok_or(Error::Argument)?;
-    let how = match how {
-        Continuation::Natural => Continuity::Natural,
-        Continuation::Tangent => Continuity::Tangent,
-        Continuation::Curvature => Continuity::Curvature,
-        Continuation::Ruled => Continuity::Ruled,
-    };
+    let corners = keep
+        .corners
+        .iter()
+        .map(|&e| order.edges.get(e).copied().ok_or(Error::Argument))
+        .collect::<Result<Vec<EdgeId>>>()?;
+    let how = continuity(how);
     // the sheet is only read: the result is a new body, and the record's edge is the sheet's own
     read_body("extend_sheet", sheet, |k, b| {
         let faces = brep_p1::faces(b, None)?;
         match faces.as_slice() {
             [] => return Ok(Err(Error::Unsupported("a sheet with no faces"))),
             [f] => {
-                return one_face(k, b, *f, picked, how, distance, measure, keep_side_splits);
+                let keep = Kept {
+                    corners: &corners,
+                    side_splits: keep.side_splits,
+                    geodesics_only: keep.geodesics_only,
+                };
+                return one_face(k, b, *f, picked, keep, how, distance, measure);
             }
             _ => {}
         }
@@ -526,22 +567,78 @@ fn extend_sheet_with_splits(
     .and_then(|r| r.map(|(b, note)| (Body::new(b), note)))
 }
 
+/// The kernel's name for `how`.
+fn continuity(how: Continuation) -> Continuity {
+    match how {
+        Continuation::Natural => Continuity::Natural,
+        Continuation::Tangent => Continuity::Tangent,
+        Continuation::Curvature => Continuity::Curvature,
+        Continuation::Ruled => Continuity::Ruled,
+    }
+}
+
+/// Whether record edge `edge` of `sheet`, one curved face that is its surface's whole box, the
+/// edge all of one side of it, extended as `how` says grows the surface by one distance all along
+/// it ([`Surface::distance_is_uniform`]), and so leaves the face its surface's whole box. Where
+/// it does not, [`Measure::AllAlong`] grows its trim, or the surface at the side's middle. `None`
+/// for any other sheet or edge. Nothing is built.
+///
+/// # Errors
+/// [`Error::Argument`] for an edge past the record's list; the kernel's errors.
+pub fn side_is_uniform(
+    sheet: &Body,
+    order: &Order,
+    edge: usize,
+    how: Continuation,
+) -> Result<Option<bool>> {
+    let picked = *order.edges.get(edge).ok_or(Error::Argument)?;
+    let how = continuity(how);
+    read_body("side_is_uniform", sheet, |k, b| {
+        let faces = brep_p1::faces(b, None)?;
+        let [f] = faces.as_slice() else {
+            return Ok(None);
+        };
+        let Some(surf) = face_p2::surface(b, *f)?.cloned() else {
+            return Ok(None);
+        };
+        if surf.reaches_past_trims() {
+            return Ok(None);
+        }
+        let holed = face_p2::loops(b, *f, false, None)?.len() != 1;
+        let dom = face_p2::uv_domain(b, *f)?;
+        match whole_box_side(k, b, *f, &surf, &dom, holed, picked)? {
+            Ok(side) => Ok(Some(surf.distance_is_uniform(k, side, how)?)),
+            Err(_) => Ok(None),
+        }
+    })
+}
+
 /// An extension with nothing to say about it.
 fn plain(b: Brep) -> (Brep, Option<ExtendNote>) {
     (b, None)
 }
 
-/// [`extend_sheet`] on a sheet of one face `f`, the distance met where `measure` says.
+/// [`Keeping`], its corners' sides as edges of the body.
+#[derive(Clone, Copy, Default)]
+struct Kept<'a> {
+    corners: &'a [EdgeId],
+    side_splits: bool,
+    /// As [`Keeping::geodesics_only`].
+    geodesics_only: bool,
+}
+
+/// [`extend_sheet`] on a sheet of one face `f`, the distance met where `measure` says, with what
+/// `keep` says kept ([`extend_sheet_keeping`]).
 #[allow(clippy::too_many_arguments)]
 fn one_face(
     k: &mut Kernel,
     b: &Brep,
     f: FaceId,
     picked: EdgeId,
+    keep: Kept<'_>,
     how: Continuity,
     distance: f64,
     measure: Measure,
-    keep_side_splits: bool,
 ) -> solidcore::Result<Result<(Brep, Option<ExtendNote>)>> {
     let Some(surf) = face_p2::surface(b, f)?.cloned() else {
         return Ok(Err(Error::Unsupported("a face with no surface")));
@@ -564,7 +661,9 @@ fn one_face(
                 // A target sets the final boundary. A closed rim can grow along the cylinder's
                 // rulings without the focal limit of a constant-width geodesic offset. Decide
                 // from its geometry, before building: a failure of this construction is kept.
+                // (releases to 0.76.0 moved such a rim by its offset, or refused it)
                 let along = if measure == Measure::ToTarget
+                    && !keep.geodesics_only
                     && how == Continuity::Natural
                     && distance > b.tolerance()
                 {
@@ -573,9 +672,19 @@ fn one_face(
                     None
                 };
                 if let Some(made) = along {
-                    return Ok(finish_curved_trim(k, b, f, picked, made)?.map(plain));
+                    return Ok(curved_trim_finished(k, b, f, picked, made)?.map(plain));
                 }
-                return Ok(curved_trim_grown(k, b, f, picked, how, distance, true)?.map(plain));
+                let beside = Neighbours {
+                    kept: keep.corners,
+                    geodesics_only: keep.geodesics_only,
+                    ..Neighbours::default()
+                };
+                if keep.geodesics_only {
+                    // (those releases had no other way for a face trimmed within its surface)
+                    let made = curved_trim_grown(k, b, f, picked, how, distance, beside)?;
+                    return Ok(made.map(plain));
+                }
+                return trimmed_side(k, b, f, picked, how, distance, beside);
             }
             Err(e) => return Ok(Err(e)),
         };
@@ -590,22 +699,11 @@ fn one_face(
                 picked,
                 how,
                 distance,
-                keep_side_splits,
+                keep.side_splits,
             )?
             .map(plain));
         }
-        return all_along(
-            k,
-            b,
-            f,
-            &surf,
-            &dom,
-            grow,
-            picked,
-            how,
-            distance,
-            keep_side_splits,
-        );
+        return all_along(k, b, f, &surf, &dom, grow, picked, keep, how, distance);
     }
     // a face on a surface that goes on past its trims (a plane) grows the surface as any face
     // does when it is the surface's whole box (the plane widened); otherwise, or where that is
@@ -624,7 +722,7 @@ fn one_face(
             picked,
             how,
             distance,
-            keep_side_splits,
+            keep.side_splits,
         )? {
             return Ok(r.map(plain));
         }
@@ -653,27 +751,29 @@ fn all_along(
     dom: &Extent2d,
     grow: BoxSide,
     picked: EdgeId,
+    keep: Kept<'_>,
     how: Continuity,
     distance: f64,
-    keep_side_splits: bool,
 ) -> solidcore::Result<Result<(Brep, Option<ExtendNote>)>> {
     // The offset route is tried first and the box route kept where it does not build: a case
     // that built on main (measured at the middle) must still build. Which route builds is not
     // known before trying (a fold, a surface that cannot be continued under the trim, a
     // geodesic that does not settle); its refusal is kept in the note, typed, not dropped.
-    // The surface is continued past the sides told at first only: where the trim passes another,
-    // the box route below made the sheet before this route could, and later steps rely on it.
-    let why = match curved_trim_grown(k, b, f, picked, how, distance, false) {
+    // The offset route takes only corners its carried neighbours meet at, the surface continued
+    // past the sides told at first only: any other is refused, as it was, for the box route below,
+    // which made the sheet before this route could, and later steps rely on it.
+    let beside = Neighbours {
+        kept: keep.corners,
+        all_carried: true,
+        geodesics_only: keep.geodesics_only,
+    };
+    let why = match curved_trim_grown(k, b, f, picked, how, distance, beside) {
         Ok(Ok(r)) => return Ok(Ok(plain(r))),
         Err(e) if e.is_cancelled() => return Err(e),
         Ok(Err(why)) => why,
         Err(e) => refused(e),
     };
-    let uniform_up_to = match why {
-        Error::TooFar { largest, .. } => largest,
-        _ => None,
-    };
-    let note = Some(ExtendNote::MiddleOnly { uniform_up_to, why });
+    let note = Some(middle_only(why));
     Ok(surface_grown(
         k,
         b,
@@ -684,9 +784,74 @@ fn all_along(
         picked,
         how,
         distance,
-        keep_side_splits,
+        keep.side_splits,
     )?
     .map(|r| (r, note)))
+}
+
+/// [`one_face`] on a curved face trimmed within its surface: its trim grown by the edge's offset
+/// across the surface ([`curved_trim_grown`]), or where that is refused by one step of the surface's
+/// parameters, the distance met at the edge's middle ([`trim_grown_at_middle`]), as [`all_along`]
+/// has it for a whole side. Said ([`ExtendNote::MiddleOnly`], with why the offset was refused) but
+/// where that step is the distance all along the edge too. Refused as the offset is where neither is
+/// built, the step's solve not settling included: the offset's reason says which shorter distance to
+/// ask, which a caller searching for one goes by.
+///
+/// The second is another construction with its own meaning, asked for by name and said in the reply, not
+/// the first tried again with looser bounds. It does follow a refusal, which `solidcore/AGENTS.md` (4b)
+/// asks to avoid. What the shape tells beforehand is asked beforehand (a whole side, a closed rim on a
+/// cylinder). Whether the offset exists is not among it: its geodesics may fold between two stations,
+/// run off the surface continued, or miss the neighbours, and following them all is how one finds out,
+/// which is the construction itself.
+///
+/// # Errors
+/// A stop or a port defect of either ([`native_failure`]): neither is a refusal of this edge.
+fn trimmed_side(
+    k: &mut Kernel,
+    b: &Brep,
+    f: FaceId,
+    picked: EdgeId,
+    how: Continuity,
+    distance: f64,
+    beside: Neighbours<'_>,
+) -> solidcore::Result<Result<(Brep, Option<ExtendNote>)>> {
+    let why = match curved_trim_grown(k, b, f, picked, how, distance, beside)? {
+        Ok(r) => return Ok(Ok(plain(r))),
+        // no route extends an edge of a hole, or by less than the tolerance
+        Err(why @ (Error::Argument | Error::NoEffect)) => return Ok(Err(why)),
+        Err(why) => why,
+    };
+    let made = trim_grown_at_middle(k, b, f, picked, how, distance, beside);
+    match native_failure(made)? {
+        Some(Ok((r, true))) => Ok(Ok(plain(r))),
+        Some(Ok((r, false))) => Ok(Ok((r, Some(middle_only(why))))),
+        Some(Err(_)) | None => Ok(Err(why)),
+    }
+}
+
+/// [`ExtendNote::MiddleOnly`] of an edge whose offset was refused for `why`.
+fn middle_only(why: Error) -> ExtendNote {
+    let uniform_up_to = match why {
+        Error::TooFar { largest, .. } => largest,
+        _ => None,
+    };
+    ExtendNote::MiddleOnly { uniform_up_to, why }
+}
+
+/// The face `f` of `b` with its trim grown past `picked`, the edge moved by one step of the surface's
+/// parameters with the distance met at its middle ([`extend_trim_at_middle_on_surface`]), and whether
+/// that is the distance all along it.
+fn trim_grown_at_middle(
+    k: &mut Kernel,
+    b: &Brep,
+    f: FaceId,
+    picked: EdgeId,
+    how: Continuity,
+    distance: f64,
+    beside: Neighbours<'_>,
+) -> solidcore::Result<Result<(Brep, bool)>> {
+    let made = extend_trim_at_middle_on_surface(k, b, f, picked, distance, how, beside)?;
+    Ok(trim_finished(k, b, f, Some(picked), made.trim)?.map(|r| (r, made.uniform)))
 }
 
 /// Natural extension by a distance of the entire outer rim of a one-face sheet. Returns
@@ -767,13 +932,14 @@ fn trim_finished(
 }
 
 /// [`one_face`] on a curved face trimmed within its surface by its trim
-/// ([`extend_trim_on_surface`]): the edge, on its outer loop, moved `distance` outward across the
-/// surface, its neighbours carried on along the geodesics leaving their ends along their
-/// tangents, the surface continued as `how` says past the sides of its box the new trim crosses.
-/// `further`: also past a side only found crossed once the others are continued
-/// ([`extend_trim_past_the_sides_told`] without). An offset or geodesic not within a tenth of the
-/// tolerance is `Unsupported` with its own reason (not the box route's `NotExact`: no distance is
-/// too far for it).
+/// ([`extend_trim_keeping_on_surface`]): the edge, on its outer loop, moved `distance` outward
+/// across the surface, its neighbours carried on along the surface's parameter lines they run
+/// along, else along the geodesics leaving their ends along their tangents, or at a rounded or an
+/// inside corner kept or cut back, the surface continued as `how` says past the sides of its box
+/// the new trim crosses, one found crossed only once the others are continued too. Neither of the
+/// last two where `beside` asks for neighbours carried on: refused ([`Neighbours::all_carried`]).
+/// An offset or geodesic not within a tenth of the tolerance is `Unsupported` with its own
+/// reason (not the box route's `NotExact`: no distance is too far for it).
 fn curved_trim_grown(
     k: &mut Kernel,
     b: &Brep,
@@ -781,7 +947,7 @@ fn curved_trim_grown(
     picked: EdgeId,
     how: Continuity,
     distance: f64,
-    further: bool,
+    beside: Neighbours<'_>,
 ) -> solidcore::Result<Result<Brep>> {
     // the trim grows past an edge of its outer loop, not of a hole
     if !face_p4::edges(b, f, None, true, None)?.contains(&picked) {
@@ -791,17 +957,13 @@ fn curved_trim_grown(
     if distance <= b.tolerance() {
         return Ok(Err(Error::NoEffect));
     }
-    let grown = if further {
-        extend_trim_on_surface(k, b, f, picked, distance, how)
-    } else {
-        extend_trim_past_the_sides_told(k, b, f, picked, distance, how)
-    };
-    finish_curved_trim(k, b, f, picked, grown)
+    let grown = extend_trim_keeping_on_surface(k, b, f, picked, distance, how, beside);
+    curved_trim_finished(k, b, f, picked, grown)
 }
 
 /// Carries the source's attributes onto a curved trim's result, with the same typed refusals
 /// for either boundary construction.
-fn finish_curved_trim(
+fn curved_trim_finished(
     k: &mut Kernel,
     b: &Brep,
     f: FaceId,
@@ -1050,10 +1212,10 @@ fn merged_extended(
         &merged.brep,
         *f,
         edge,
+        Kept::default(),
         how,
         distance,
         Measure::AllAlong,
-        false,
     )
 }
 
@@ -1144,7 +1306,7 @@ pub fn past_corner_ordered(
 /// [`extend_sheet_measured`]'s route for it at [`Measure::AtMiddle`], and the caller sews them.
 ///
 /// Ops tells the kernel which faces grow their trim within their surfaces (the faces
-/// [`extend_sheet`] routes to [`extend_trim`] or [`extend_trim_on_surface`]): only
+/// [`extend_sheet`] routes to [`extend_trim`] or [`extend_trim_keeping_on_surface`]): only
 /// corners with such a face are solved; a corner of faces that grow their surfaces past a side of
 /// their boxes keeps `distance` on both, as they meet today. It computes nothing.
 ///
@@ -1154,7 +1316,7 @@ pub fn past_corner_ordered(
 /// - [`Error::Unsupported`] (with what): an edge between two faces; the kernel's refusals (a face
 ///   with another picked edge that must move on to meet a corner, a face that would move more than four times the distance to meet a corner, faces that carry their
 ///   shared side along different curves, corners that do not settle) and those of each face's
-///   grown trim ([`extend_trim`], [`extend_trim_on_surface`]);
+///   grown trim ([`extend_trim`], [`extend_trim_keeping_on_surface`]);
 /// - [`Error::NotExact`]: an offset or a corner not met to the kernel's stop;
 /// - the kernel's errors.
 pub fn extend_distances_at_corners(
@@ -1163,6 +1325,7 @@ pub fn extend_distances_at_corners(
     edges: &[usize],
     distance: f64,
     how: Continuation,
+    geodesics_only: bool,
 ) -> Result<Vec<f64>> {
     if !(distance.is_finite() && distance > 0.0) || edges.is_empty() {
         return Err(Error::Argument);
@@ -1171,11 +1334,9 @@ pub fn extend_distances_at_corners(
         .iter()
         .map(|&e| order.edges.get(e).copied().ok_or(Error::Argument))
         .collect::<Result<Vec<EdgeId>>>()?;
-    let how = match how {
-        Continuation::Natural => Continuity::Natural,
-        Continuation::Tangent => Continuity::Tangent,
-        Continuation::Curvature => Continuity::Curvature,
-        Continuation::Ruled => Continuity::Ruled,
+    let how = Growth {
+        how: continuity(how),
+        geodesics_only,
     };
     read_body("extend_distances_at_corners", sheet, |k, b| {
         let faces = brep_p1::faces(b, None)?;
@@ -1195,7 +1356,7 @@ pub fn extend_distances_at_corners(
                 return Ok(Err(Error::Argument));
             };
             picks.push((f, e));
-            trimmed.push(grows_its_trim(k, b, f, e, how, distance)?);
+            trimmed.push(grows_its_trim(k, b, f, e, how.how, distance)?);
         }
         Ok(
             match corner_distances(k, b, &picks, &trimmed, distance, how) {
@@ -1870,18 +2031,34 @@ mod tests {
         let top = edge_at(&sheet, &order, [9.84807753012208, 1.7364817766693033, 20.0]);
         for d in [0.0, -1.0, f64::NAN, f64::INFINITY] {
             assert_eq!(
-                extend_distances_at_corners(&sheet, &order, &[top], d, Continuation::Natural).err(),
+                extend_distances_at_corners(
+                    &sheet,
+                    &order,
+                    &[top],
+                    d,
+                    Continuation::Natural,
+                    false
+                )
+                .err(),
                 Some(Error::Argument),
                 "{d}"
             );
         }
         assert_eq!(
-            extend_distances_at_corners(&sheet, &order, &[], 1.0, Continuation::Natural).err(),
+            extend_distances_at_corners(&sheet, &order, &[], 1.0, Continuation::Natural, false)
+                .err(),
             Some(Error::Argument)
         );
         assert_eq!(
-            extend_distances_at_corners(&sheet, &order, &[top, 99], 1.0, Continuation::Natural)
-                .err(),
+            extend_distances_at_corners(
+                &sheet,
+                &order,
+                &[top, 99],
+                1.0,
+                Continuation::Natural,
+                false
+            )
+            .err(),
             Some(Error::Argument)
         );
     }

@@ -279,6 +279,8 @@ pub use solidcraft_kernel_api::op_values::{
 pub use solidcraft_kernel_api::op_values::{CurveSide, OffsetToward};
 /// The record's planar region boundaries and their history, as solidcore's adapter names them.
 pub use solidcraft_kernel_api::record::{BoundaryLoop, InputBoundary, RegionWithHistory};
+/// The result rules a feature is made by, the same in every build.
+pub use solidcraft_kernel_api::result_rules;
 pub use solidcraft_kernel_api::validation::{Recorded, Validation};
 pub use solidcraft_kernel_api::watch;
 /// kernel-api's value types the application names at the root, in every build: the same items the

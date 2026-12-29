@@ -99,6 +99,7 @@ pub mod pull_side;
 pub mod query;
 pub mod refusals;
 pub mod regions;
+pub mod result_rules;
 pub mod rigor;
 pub mod route;
 pub mod runtime;

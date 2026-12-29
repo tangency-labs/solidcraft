@@ -423,6 +423,8 @@ pub(super) fn paste(s: &mut Session, p: &Value) -> Result<Value> {
             added.network_face_history = feature.network_face_history;
             // A copied Import keeps its original's closed-surface-model reading (#35269).
             added.closed_surface_models = feature.closed_surface_models;
+            // A copy is built by the rules its original is.
+            added.rules = feature.rules.clone();
             // A pasted cut or join chooses anew which piece keeps a body's name (#29302).
             added.name_kept_by = solidcraft_doc::records_kept_piece(added).then(Vec::new);
             for name in &mut added.param_names {

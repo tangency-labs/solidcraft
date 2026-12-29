@@ -5,6 +5,7 @@
 use super::*;
 use crate::{FaceAt, FilletTrim, RuledCorners, RuledMode, SheetSection};
 use cad_values::Seg2;
+use solidcraft_kernel::result_rules::{self, Rule};
 
 /// Qualify the portable result, which can differ from the native body checked
 /// before export. A bad edge lift must leave the source and timeline intact.
@@ -725,7 +726,7 @@ pub(super) fn eval(
             // The picks where their edges are now (#37145).
             let edges: Vec<Vec3> = match into_sheet {
                 Some(m) => edges.iter().map(|p| crate::apply_point(&m, p.0)).collect(),
-                None => followed(&[&mb], &f.edge_names, edges),
+                None => extension_picks(&mb, &f.edge_names, edges),
             };
             let target = |name: &str| -> Result<(ModelBody, ModelBody, Option<crate::Mat>)> {
                 let own = st.body(name).cloned().ok_or_else(|| DocError::Unknown(format!("body `{name}`")))?;
@@ -2354,10 +2355,25 @@ fn followed(bodies: &[&ModelBody], names: &[String], picks: &[crate::Position]) 
     picks.iter().enumerate().map(|(i, p)| names.get(i).filter(|n| !n.is_empty()).and_then(|n| now(n, p.0)).unwrap_or(p.0)).collect()
 }
 
-/// The picks of an extension of `sheet`, the model before it, where their edges are now
-/// (`names`, its `Feature::edge_names`), as evaluating it finds them: what its Edit window shows.
-pub fn extend_picks_now(sheet: &ModelBody, names: &[String], picks: &[crate::Position]) -> Vec<crate::Position> {
-    followed(&[sheet], names, picks).into_iter().map(crate::Position).collect()
+/// The picks of an extension of `sheet` as the rules this thread builds by find them: since 0.76.0
+/// ([`Rule::ExtendFollowsEdges`]) as [`followed`] says; before, a pick that still lies on its edge stayed
+/// where it is, also at a corner, where the edge it picks can be the other one.
+fn extension_picks(sheet: &ModelBody, names: &[String], picks: &[crate::Position]) -> Vec<Vec3> {
+    if result_rules::has(Rule::ExtendFollowsEdges) {
+        return followed(&[sheet], names, picks);
+    }
+    let now = |(i, p): (usize, &crate::Position)| {
+        let name = names.get(i).filter(|n| !n.is_empty())?;
+        crate::naming::find_edge(sheet, name, p.0).ok()
+    };
+    picks.iter().enumerate().map(|(i, p)| now((i, p)).unwrap_or(p.0)).collect()
+}
+
+/// The picks of extension `f` (its picks `picks`) of `sheet`, the model before it, where their edges are
+/// now, as evaluating it finds them by its own rules: what its Edit window shows, and sends back.
+pub fn extend_picks_now(sheet: &ModelBody, f: &Feature, picks: &[crate::Position]) -> Vec<crate::Position> {
+    let _own = result_rules::hold(crate::saved_rules::built_by(f));
+    extension_picks(sheet, &f.edge_names, picks).into_iter().map(crate::Position).collect()
 }
 
 /// The names of the edges of `bodies` picked at `picks`, one a pick: empty for a pick that lies
@@ -4437,7 +4453,7 @@ pub(super) fn stopped(e: &DocError) -> bool {
 
 /// Whether `e` is no answer about the input: work that was [`stopped`], or a failure inside the
 /// kernel (a defect, never a refusal to try another way after).
-fn halted(e: &DocError) -> bool {
+pub(super) fn halted(e: &DocError) -> bool {
     stopped(e) || matches!(e, DocError::Kernel(kernel::KernelError::Internal(_)))
 }
 

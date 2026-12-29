@@ -697,6 +697,7 @@ pub fn read(s: &str) -> Result<Document> {
         keep_mesh_parts_apart(&mut d, header.version, header.applied.as_deref());
         keep_mesh_centres(&mut d, header.version, header.applied.as_deref());
         mark_sampled_sections(&mut d, header.version, header.applied.as_deref());
+        mark_followed_edges(&mut d, header.version, header.applied.as_deref());
         keep_numbered_pieces(&mut d, header.version, header.applied.as_deref());
         if DESIGN.predates_change(header.version, header.applied.as_deref(), CAPS_NAMED_BY_END) {
             crate::old_cap_names::mark(&mut d);
@@ -1267,6 +1268,19 @@ fn mark_sampled_sections(d: &mut Document, version: u32, applied: Option<&[Strin
     }
 }
 
+/// The change since which features name the rules they are made by.
+const RULES_NAMED: &str = "feature-result-rules";
+/// The format 0.76.0 writes, the first release that followed the edges picked for an extension.
+const EDGES_FOLLOWED: u32 = 105;
+
+/// The extensions of `d`, just read from a design 0.76.0 saved, say that they follow their edges
+/// ([`crate::saved_rules::mark_followed_edges`]).
+fn mark_followed_edges(d: &mut Document, version: u32, applied: Option<&[String]>) {
+    if version >= EDGES_FOLLOWED && DESIGN.predates_change(version, applied, RULES_NAMED) {
+        crate::saved_rules::mark_followed_edges(d);
+    }
+}
+
 /// The change since which a two-sided extrude's caps are named by the end they close: see
 /// [`crate::old_cap_names`].
 const CAPS_NAMED_BY_END: &str = "two-sided-cut-cap-names";
@@ -1341,6 +1355,8 @@ pub(crate) fn decode(
     validate_design_value(&v)?;
     let mut d: Document = serde_json::from_value(v).map_err(|e| DocError::Invalid(format!("design file: {e}")))?;
     told.tell(&mut d);
+    // (here, and so for a design a newer build saved too, whole or read around what this one can't read)
+    mark_followed_edges(&mut d, version, applied);
     finish_decode(d, drawings, legacy_wires, &unit_words, &recovered)
 }
 

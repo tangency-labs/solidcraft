@@ -19,7 +19,8 @@ mod common;
 
 use solidcore_ops::eval_curve::ExactCurve;
 use solidcore_ops::extend::{
-    extend_sheet, extend_sheet_measured, Continuation, ExtendNote, ExtendRefusal, Measure,
+    extend_sheet, extend_sheet_measured, side_is_uniform, Continuation, ExtendNote, ExtendRefusal,
+    Measure,
 };
 use solidcore_ops::sweep::{extrude, loft, planar_faces, Curve, DraftCorner};
 use solidcore_ops::trim::trim_sheet;
@@ -97,6 +98,11 @@ fn quarter(p0: [f64; 2], p1: [f64; 2], p2: [f64; 2], z: f64) -> Curve {
         ],
         knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
     }
+}
+
+/// The quarter ellipse (10 cos t, 6 sin t) at z = 0: a quarter circle stretched, so its weights.
+fn quarter_ellipse() -> Curve {
+    quarter([10.0, 0.0], [10.0, 6.0], [0.0, 6.0], 0.0)
 }
 
 /// The compound arch, 10 high: the quarter circle of radius 5 about the origin from (5, 0) to
@@ -366,11 +372,11 @@ fn a_trimmed_curved_face_grows_its_trim_across_its_surface() {
 /// The issue's wall (#30989): cut at a slant, its top moved up 5 across the cylinder, in every
 /// continuity (the surface left only along its rulings, where it is itself): the area derived
 /// in closed form, the moved top carried on to the sides at z = 15 + 2.5 sqrt 5, one face.
-/// Moved 25, the top's ends (sloping at atan(1/2) unrolled) go round the axis
-/// 25 sin(atan(1/2)) = 11.2, past the half cylinder's continuation (a quarter of its open
-/// turn, 5 pi / 2 = 7.85): refused as too far, by the kernel's reason (it leaves the surface),
-/// naming no distance (the fold past the top's radius of curvature, 20, is the kernel's own test
-/// on a whole cylinder).
+/// Moved 25, the top is past its radius of curvature, 20 at its middle (unrolled it is
+/// z = 15 - 5 sin(s / 10)): the offset folds, so the top goes up the rulings instead, 25 along
+/// each, whichever measure is asked, and the note says so with the kernel's reason and no distance.
+/// The surface runs on along its rulings for that, however little of its turn is left open round
+/// the axis. The strip added is 10 pi by 25.
 #[test]
 fn a_slanted_trim_of_a_cylinder_grows_up_it() {
     let (sheet, order) = half_wall(false, SLANTED_CUT);
@@ -389,12 +395,27 @@ fn a_slanted_trim_of_a_cylinder_grows_up_it() {
             assert!(has_vertex(&out, [x, 0.0, SLANTED_CORNER]), "{how:?}: {x}");
         }
     }
-    match extend_sheet(&sheet, &order, top, 25.0, Continuation::Natural) {
-        Err(Error::TooFar {
-            largest: None,
-            why: ExtendRefusal::LeavesSurface,
-        }) => {}
-        other => panic!("{other:?}"),
+    let was = sheet.area(1e-9).unwrap();
+    for measure in [Measure::AllAlong, Measure::AtMiddle] {
+        let natural = Continuation::Natural;
+        let (out, note) = extend_sheet_measured(&sheet, &order, top, 25.0, natural, measure)
+            .unwrap_or_else(|e| panic!("{measure:?}: {e:?}"));
+        assert_eq!(
+            note,
+            Some(ExtendNote::MiddleOnly {
+                uniform_up_to: None,
+                why: Error::TooFar {
+                    largest: None,
+                    why: ExtendRefusal::Folds,
+                },
+            }),
+            "{measure:?}"
+        );
+        let a = out.area(1e-9).unwrap();
+        assert!(rel(a, was + 250.0 * PI) < 1e-6, "{measure:?}: {a}");
+        for x in [10.0, -10.0] {
+            assert!(has_vertex(&out, [x, 0.0, 40.0]), "{measure:?}: {x}");
+        }
     }
     // a distance within the body's tolerance moves nothing
     for d in [1e-9, f64::MIN_POSITIVE] {
@@ -403,6 +424,56 @@ fn a_slanted_trim_of_a_cylinder_grows_up_it() {
             Some(Error::NoEffect),
             "{d:e}"
         );
+    }
+}
+
+/// A quarter of an ellipse extruded, its slanted top moved far up it. The wall stands 20 high on
+/// (10 cos t, 6 sin t), t from 0 to 90 degrees, cut at z = 14 + 0.3 x. Unrolled (s the length along
+/// the ellipse, s' = f = sqrt(100 sin^2 t + 36 cos^2 t), 12.763499431699 in all) the top is
+/// z = 14 + 3 cos t, of slope p = -3 sin t / f, which only falls the steeper along s: it bends away
+/// from the side it moves to, so its offset never folds. Moved by d it is the curve
+/// S = s - d p / sqrt(1 + p^2), Z = z + d / sqrt(1 + p^2). At t = 0 it ends on the side x = 10, at
+/// z = 17 + d; at the other end it runs past the side x = 0 and is cut there, at the t where
+/// S = 12.763499431699. The area is the integral of Z dS up to that t. Both by Simpson's rule.
+///
+/// The 20 are why the surface goes as far as it can along each of its directions: it does not run
+/// on round the ellipse by the three times 20 asked of it, and held to the same along its rulings
+/// it ended below z = 37.
+#[test]
+fn a_slanted_top_of_an_elliptic_wall_goes_up_past_what_is_left_round_it() {
+    let wall = extrude(
+        &[quarter_ellipse()],
+        [0.0, 0.0, 1.0],
+        20.0,
+        0.0,
+        DraftCorner::default(),
+        false,
+    )
+    .unwrap();
+    let cut = planar_faces(&[
+        line([-20.0, -20.0, 8.0], [20.0, -20.0, 20.0]),
+        line([20.0, -20.0, 20.0], [20.0, 20.0, 20.0]),
+        line([20.0, 20.0, 20.0], [-20.0, 20.0, 8.0]),
+        line([-20.0, 20.0, 8.0], [-20.0, -20.0, 8.0]),
+    ])
+    .unwrap();
+    let sheet = trim_sheet(&wall, &cut, &[[10.0 * W, 6.0 * W, 1.0]]).unwrap();
+    let (_, order) = sheet.to_record().unwrap();
+    let top = edge_where(&sheet, |p| p[2] > 13.0);
+    for (d, area, end) in [
+        (14.0, 384.361_829_817_528, 28.604_513_723_647),
+        (20.0, 462.420_645_043_285, 34.845_465_465_663),
+    ] {
+        let natural = Continuation::Natural;
+        let (out, note) = extend_sheet_measured(&sheet, &order, top, d, natural, Measure::AllAlong)
+            .unwrap_or_else(|e| panic!("{d}: {e:?}"));
+        assert_eq!(note, None, "{d}");
+        assert_eq!(out.counts().unwrap(), [1, 4, 4], "{d}");
+        let a = out.area(1e-9).unwrap();
+        assert!(rel(a, area) < 1e-6, "{d}: {a}");
+        for p in [[10.0, 0.0, 17.0 + d], [0.0, 6.0, end]] {
+            assert!(has_vertex(&out, p), "{d}: {p:?} {:?}", vertices(&out));
+        }
     }
 }
 
@@ -685,6 +756,46 @@ fn a_lofted_sheet_is_extended_the_distance_all_along_its_edge() {
     // at the middle 20, but 18.6 at the flat row (the issue measured up to 41.75 on its own
     // sections)
     assert!(at.iter().any(|&a| a < 19.5), "{at:?}");
+}
+
+/// Whether one step of the surface is one distance all along a side is told before anything is
+/// built: a cylinder up its axis, not a loft whose rows differ. An edge that is not all of a side
+/// of its surface's box (the top of a wall cut flat below its surface's) and a plane's are neither.
+#[test]
+fn a_side_says_whether_one_step_extends_it_alike() {
+    let how = Continuation::Natural;
+    let wall = extrude(
+        &[half_circle([0.0, 0.0, 0.0], 10.0)],
+        [0.0, 0.0, 1.0],
+        20.0,
+        0.0,
+        DraftCorner::default(),
+        false,
+    )
+    .unwrap();
+    let (_, order) = wall.to_record().unwrap();
+    let top = edge_through(&wall, &order, [0.0, 10.0, 20.0]);
+    assert_eq!(side_is_uniform(&wall, &order, top, how), Ok(Some(true)));
+    let (loft, order) = issue_loft();
+    let far = edge_through(&loft, &order, [50.0, 120.0, 2.25]);
+    assert_eq!(side_is_uniform(&loft, &order, far, how), Ok(Some(false)));
+    assert_eq!(
+        side_is_uniform(&loft, &order, 99, how),
+        Err(Error::Argument)
+    );
+    let (cut, order) = half_wall(true, flat_cut(15.0));
+    let top = edge_through(&cut, &order, [0.0, 10.0, 15.0]);
+    assert_eq!(side_is_uniform(&cut, &order, top, how), Ok(None));
+    let plane = planar_faces(&[
+        line([0.0, 0.0, 0.0], [9.0, 0.0, 0.0]),
+        line([9.0, 0.0, 0.0], [9.0, 8.0, 0.0]),
+        line([9.0, 8.0, 0.0], [0.0, 8.0, 0.0]),
+        line([0.0, 8.0, 0.0], [0.0, 0.0, 0.0]),
+    ])
+    .unwrap();
+    let (_, order) = plane.to_record().unwrap();
+    let side = edge_through(&plane, &order, [9.0, 4.0, 0.0]);
+    assert_eq!(side_is_uniform(&plane, &order, side, how), Ok(None));
 }
 
 /// The cubic section at `y` with the simple interior knots `knots` (twice differentiable there,

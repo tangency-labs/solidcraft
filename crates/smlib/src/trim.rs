@@ -43,6 +43,22 @@ fn trace_outer(outer: Outer) -> serde_json::Value {
     }
 }
 
+/// What an extension of one face keeps for the faces it is to be sewn to again
+/// ([`Brep::extend_sheet_keeping`]). Nothing by default: a sheet by itself.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Keeping<'a> {
+    /// The sides beside the picked edge that keep their corners there, each by a point on it: those
+    /// whose corner another face of the sheet has too. A face that grows its surface past a side of
+    /// its box, not its trim, lengthens its sides whole and reads none of them.
+    pub corners: &'a [[f64; 3]],
+    /// Whether interior split vertices along the ungrown sides of a whole-box face stay, for a sheet
+    /// whose edge count or neighbour sewing relies on them.
+    pub side_splits: bool,
+    /// Whether a curved face's trim grows only as releases to 0.75.0 grew it, for a design made
+    /// with one ([`solidcore_ops::extend::Keeping::geodesics_only`]).
+    pub geodesics_only: bool,
+}
+
 impl Brep {
     /// A copy trimmed by the complete bounded cutting sheet, retaining the connected regions
     /// nearest `points`. The kernel's intersection edges separate regions; picks use exact
@@ -140,38 +156,21 @@ impl Brep {
         how: Continuation,
         measure: Measure,
     ) -> Result<(Brep, Option<ExtendNote>)> {
-        self.extend_sheet_impl(point, tolerance, distance, how, measure, false)
+        self.extend_sheet_keeping(point, Keeping::default(), tolerance, distance, how, measure)
     }
 
-    /// [`Brep::extend_sheet_measured`] preserving interior split vertices along ungrown sides of a
-    /// whole-box face, for a caller growing one face taken from a multi-face sheet whose edge
-    /// count or neighbour sewing relies on those splits.
-    pub fn extend_sheet_keeping_splits(
+    /// [`Brep::extend_sheet_measured`] for a face taken from a sheet of several, to be sewn to the
+    /// others again, with what they need of it kept ([`Keeping`]).
+    pub fn extend_sheet_keeping(
         &self,
         point: [f64; 3],
+        keep: Keeping<'_>,
         tolerance: f64,
         distance: f64,
         how: Continuation,
         measure: Measure,
     ) -> Result<(Brep, Option<ExtendNote>)> {
-        self.extend_sheet_impl(point, tolerance, distance, how, measure, true)
-    }
-
-    fn extend_sheet_impl(
-        &self,
-        point: [f64; 3],
-        tolerance: f64,
-        distance: f64,
-        how: Continuation,
-        measure: Measure,
-        keep_side_splits: bool,
-    ) -> Result<(Brep, Option<ExtendNote>)> {
-        let res = if keep_side_splits {
-            core::trim::extend_sheet_keeping_splits(self.core(), point, tolerance, distance, how, measure)
-        } else {
-            core::trim::extend_sheet_measured(self.core(), point, tolerance, distance, how, measure)
-        };
-        let (r, note) = match res {
+        let (r, note) = match core::trim::extend_sheet_keeping(self.core(), point, keep, tolerance, distance, how, measure) {
             Ok((b, note)) => (Ok(Brep::made_core(b)), note),
             Err(e) => (Err(e), None),
         };
@@ -183,11 +182,18 @@ impl Brep {
                 Continuation::Ruled => "ruled",
             };
             let edge = trace::picks(self, trace::PickKind::NearestEdge, &[point], tolerance);
-            match measure {
+            let mut params = match measure {
                 Measure::AllAlong => json!({"edge": edge, "distance": distance, "how": how}),
                 Measure::AtMiddle => json!({"edge": edge, "distance": distance, "how": how, "measure": "middle"}),
                 Measure::ToTarget => json!({"edge": edge, "distance": distance, "how": how, "measure": "target"}),
+            };
+            if let (false, Some(params)) = (keep.corners.is_empty(), params.as_object_mut()) {
+                params.insert("kept".into(), trace::picks(self, trace::PickKind::NearestEdge, keep.corners, tolerance));
             }
+            if let (true, Some(params)) = (keep.geodesics_only, params.as_object_mut()) {
+                params.insert("geodesics_only".into(), json!(true));
+            }
+            params
         });
         r.map(|b| (b, note))
     }
@@ -197,6 +203,15 @@ impl Brep {
     /// loop order. `None` where it is near none.
     pub fn extend_pick(&self, point: [f64; 3], tolerance: f64) -> Result<Option<usize>> {
         core::trim::extend_pick(self.core(), point, tolerance)
+    }
+
+    /// Whether the edge [`Brep::extend_pick`] picks at `point` (within `tolerance`), extended as
+    /// `how` says, grows the surface of `self` by one distance all along it, leaving the face its
+    /// surface's whole box: solidcore-ops' [`solidcore_ops::extend::side_is_uniform`]. `None` where
+    /// the edge is not all of one side of the box of a curved one-face sheet. Nothing is built. For a
+    /// caller that extends several sides and has to choose their order.
+    pub fn side_is_uniform(&self, point: [f64; 3], tolerance: f64, how: Continuation) -> Result<Option<bool>> {
+        core::trim::side_is_uniform(self.core(), point, tolerance, how)
     }
 
     /// How far each edge of `self` nearest one of `points` (within `tolerance`) moves across its
@@ -210,8 +225,16 @@ impl Brep {
     /// [`crate::Error::NotExact`]; a distance too far for a face's surface is
     /// [`crate::Error::ExtendTooFar`]; bad picks are [`crate::Error::NoMatch`] or
     /// [`crate::Error::Argument`].
-    pub fn extend_distances_at_corners(&self, points: &[[f64; 3]], tolerance: f64, distance: f64, how: Continuation) -> Result<Vec<f64>> {
-        core::trim::extend_distances_at_corners(self.core(), points, tolerance, distance, how)
+    /// With `geodesics_only` the faces grow as [`Keeping::geodesics_only`] says.
+    pub fn extend_distances_at_corners(
+        &self,
+        points: &[[f64; 3]],
+        tolerance: f64,
+        distance: f64,
+        how: Continuation,
+        geodesics_only: bool,
+    ) -> Result<Vec<f64>> {
+        core::trim::extend_distances_at_corners(self.core(), points, tolerance, distance, how, geodesics_only)
     }
 
     /// How far the edges of `self` nearest `points` (within `tolerance`) may be extended together

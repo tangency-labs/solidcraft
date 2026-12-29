@@ -12446,8 +12446,17 @@ mod tests {
             let len = edges.iter().map(|ps| length(ps)).sum::<f64>();
             (area(&s, "Sheet"), edges.concat(), len)
         };
-        // the pins: 12 mm, and the issue's 1 mm on the same edge
-        for (d, want) in [(12.0, 14197.3410881104), (1.0, 12876.066080069)] {
+        // 12 mm, and the issue's 1 mm on the same edge, the sheet's sides carried on
+        // along its borders x = 0 and 100 (#37094). Worked out apart from the kernel: the exact
+        // surface and its curvature continuation, the moved edge by integrating the geodesics
+        // from 4000 and 8000 stations, the area between it, the old edge and the two border lines
+        // by Gauss and Simpson sums, taken to the limit: 14199.053902038 and 12876.066934825.
+        // Built to within a millionth of a millimetre along 110 mm of edge, the area may be
+        // 1.1e-4 off that, and is held to 2e-4 of it. The same
+        // sums with the sides carried on along the geodesics of their tangents, as up to 0.70.0,
+        // give the pins that stood here, 14197.3410896 and 12876.0660770:
+        // the strip then stopped short of the border's own line by 1.71 and 0.00086 mm²
+        for (d, want) in [(12.0, 14199.053902038), (1.0, 12876.066934825)] {
             let (a, far_points, l_d) = far(d);
             let interior: Vec<f64> = far_points
                 .iter()
@@ -12465,7 +12474,7 @@ mod tests {
             let (_, _, l_half) = far(d / 2.0);
             let simpson = d / 6.0 * (l0 + 4.0 * l_half + l_d);
             assert!((a - a0 - simpson).abs() <= 2e-4 * simpson, "{d} mm: the strip {} against {simpson}", a - a0);
-            assert!((a - want).abs() < 1e-6, "{d} mm: {a}");
+            assert!((a - want).abs() < 2e-4, "{d} mm: {a}");
         }
         // The side edge x = 100 at 30 mm: the middle extension, as before, and said
         let (s, said) = extended([100.0, 60.0, 0.5], 30.0);
@@ -12530,23 +12539,26 @@ mod tests {
     /// meets the distance all along the edge (the offset family's pending result version,
     /// `offset-extend-distance-all-along.txt`), so the saved extension is not this build's
     /// result: opened, it is shown as saved, the rebuild says the sheet came out differently and
-    /// keeps it, and Undo shows it rebuilt, as the design built fresh here.
+    /// keeps it, and Undo shows it rebuilt as 0.75.0 rebuilds it, 14197.3410881104 mm² by its CLI: a
+    /// saved extension stays that release's.
     ///
-    /// The rebuilt area, 14197.3410881104, is the pin of
-    /// [`extend_a_lofted_sheet_s_edge_in_curvature_mode_at_any_distance`], derived there: in
+    /// The area of the same extension made new, 14199.053902038, is the pin of
+    /// [`extend_a_lofted_sheet_s_edge_in_curvature_mode_at_any_distance`], derived there (it was
+    /// 14197.3410896269 while the sheet's sides were carried on along their tangents, not along the
+    /// sheet's own borders, #37094). In
     /// coordinates along the old edge and across the surface from it (distance `t`), the new
     /// strip's area is `∫₀ᵈ L(t) dt`, with `L(t)` the length of the curve at distance `t`, which
     /// is the new edge of the extension by `t`. Simpson's rule gives
     /// `d/6 (L(0) + 4 L(d/2) + L(d))`, exact for a cubic `L`; the measured lengths of the old edge
     /// and of the far edges of the extensions by `d/2` and `d` give the strip to within 2e-4 of
-    /// it, and that test then pins the area to 1e-6, the tolerance held here.
+    /// it, and that test then holds the area to 2e-4 of its derived value, the tolerance held here.
     #[test]
     fn a_curvature_extension_of_a_lofted_edge_saved_by_0_67_0_says_it_came_out_differently() {
-        let (saved, rebuilt) = (14502.493509956439, 14197.3410881104);
+        let (saved, by_0_75_0, rebuilt) = (14502.493509956439, 14197.3410881104, 14199.053902038);
         let mut fresh = fit_point_loft();
         run(&mut fresh, "surface.extend", json!({"body": "Sheet", "edges": [[30.0, 120.0, 10.0]], "distance": 12, "mode": "curvature"}));
         let now = area(&fresh, "Sheet");
-        assert!((now - rebuilt).abs() < 1e-6, "built here: {now}");
+        assert!((now - rebuilt).abs() < 2e-4, "built here: {now}");
 
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/extend-lofted-edge-curvature-0.67.0.sc");
         let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
@@ -12556,7 +12568,64 @@ mod tests {
         assert!(said.contains("came out differently"), "{said}");
         assert!((area(&opened, "Sheet") - saved).abs() < 1e-6, "kept as saved: {}", area(&opened, "Sheet"));
         run(&mut opened, "edit.undo", json!({}));
-        assert!((area(&opened, "Sheet") - rebuilt).abs() < 1e-6, "rebuilt as built here: {}", area(&opened, "Sheet"));
+        assert!((area(&opened, "Sheet") - by_0_75_0).abs() < 1e-6, "rebuilt as 0.75.0 rebuilds it: {}", area(&opened, "Sheet"));
+    }
+
+    /// A sheet ruled between a wavy spline at z = 0 and a gentler one at z = 2, nearly flat, so the
+    /// wavy side bends within the sheet: moved 6 out it folds over itself, and its distance is met at
+    /// its middle only, which needs the face to be its surface's whole box. The side opposite is met
+    /// all along, which leaves the face trimmed. 0.69.2 built the two together with the wavy one
+    /// picked first, 1765.1309954300457 mm², and refused them picked the other way round. Now the
+    /// wavy one goes first either way, and only it is said to be met at its middle.
+    #[test]
+    fn a_side_met_at_its_middle_goes_before_one_met_all_along() {
+        let (wavy, top) = ([20.0, 5.0, 0.0], [20.0, 32.0, 2.0]);
+        for mode in ["natural", "tangent", "curvature"] {
+            for edges in [[wavy, top], [top, wavy]] {
+                let mut s = Session::default();
+                let sections = [(0, [[0, 0], [10, 0], [20, 5], [30, 0], [40, 0]]), (2, [[0, 30], [10, 31], [20, 32], [30, 33], [40, 36]])];
+                for (z, points) in sections {
+                    let plane = json!({"origin": [0, 0, z], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]});
+                    run(&mut s, "sketch.create", json!({"name": format!("S{z}"), "plane": plane}));
+                    run(&mut s, "sketch.spline.fit_point", json!({"points": points}));
+                    run(&mut s, "sketch.finish", json!({}));
+                }
+                let sections = json!([{"sketch": "S0", "curves": ["s1"]}, {"sketch": "S2", "curves": ["s1"]}]);
+                run(&mut s, "surface.loft", json!({"sections": sections, "body_name": "Sheet"}));
+                let reply = run(&mut s, "surface.extend", json!({"body": "Sheet", "edges": edges, "mode": mode, "distance": 6}));
+                let said = reply["warning"].as_str().unwrap_or_default();
+                assert_eq!(said.matches("at its middle only").count(), 1, "{mode} {edges:?}: {reply}");
+                assert!(said.contains("the edge at [20, 5, 0]") && said.contains("folds over itself"), "{mode} {edges:?}: {said}");
+                let got = area(&s, "Sheet");
+                assert!((got - 1765.1309954300457).abs() < 1e-4, "{mode} {edges:?}: {got}");
+            }
+        }
+    }
+
+    /// Part of a cone's wall about z, radius 30 at z = 0 and 12 at z = 20, its straight side at
+    /// y = 0 and its small rim extended together, the side picked first. The rim's distance is one
+    /// all along it, so the surface grows past it; the side's offset leaves the surface, so the
+    /// surface grows past it too, by the distance at its middle. That middle is nearer the apex once
+    /// the rim has grown: 308° round and 15 mm the side then goes round into the other, and 300° and
+    /// 12 mm the sheet comes out larger (3927.28 mm²). So the two keep the order picked, and both
+    /// come out as 0.69.2 built them.
+    #[test]
+    fn two_sides_that_both_grow_the_surface_keep_the_order_picked() {
+        for (angle, distance, want) in [(308.0_f64, 15.0, 4078.9763906659587), (300.0, 12.0, 3838.0444984563933)] {
+            let mut s = Session::default();
+            run(&mut s, "sketch.create", json!({"name": "S", "plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}}));
+            run(&mut s, "sketch.line", json!({"points": [[30, 0], [12, 20]]}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "surface.revolve", json!({"sketch": "S", "curves": ["l1"], "axis": "Z", "angle": angle, "body_name": "Sheet"}));
+            let (sin, cos) = (0.5 * angle).to_radians().det_sin_cos();
+            let edges = json!([[21, 0, 10], [12.0 * cos, -12.0 * sin, 20]]);
+            let reply = run(&mut s, "surface.extend", json!({"body": "Sheet", "edges": edges, "mode": "natural", "distance": distance}));
+            let said = reply["warning"].as_str().unwrap_or_default();
+            assert_eq!(said.matches("at its middle only").count(), 1, "{angle}: {reply}");
+            assert!(said.contains("the edge at [21, 0, 10]"), "{angle}: {said}");
+            let got = area(&s, "Sheet");
+            assert!((got - want).abs() < 1e-4, "{angle}: {got}");
+        }
     }
 
     /// Extend a cylinder strip: naturally 5 along its axis (10 · π/2 · 25, one face, still a
@@ -13128,8 +13197,9 @@ mod tests {
     /// to the whole block: the top's offset folds past 20 (its radius of curvature on the
     /// cylinder, unrolled), far short of the long extension an up-to builds first, so a shorter
     /// one is built; at most 15 is needed (z 10 to 25 at its middle). Each is the half cylinder
-    /// 25 high, π · 10 · 25 = 250π, one face. Extended 25 (past the fold) it is refused with the
-    /// kernel's reason, not as a failure, and the design is as it was.
+    /// 25 high, π · 10 · 25 = 250π, one face. Extended 25 (past the fold) the top goes up the
+    /// rulings, 25 along each, and the reply says it is met at its middle only and why: the half
+    /// cylinder up to the cut, 150π - 100, and 10π · 25 more.
     #[test]
     fn extend_a_slanted_trimmed_edge_up_to_a_target_and_past_its_fold() {
         let want = 250.0 * std::f64::consts::PI;
@@ -13156,14 +13226,12 @@ mod tests {
             assert_eq!(s.world_state().unwrap().body("Half").unwrap().body.face_count(), 1, "{ask}");
             run(&mut s, "edit.undo", json!({}));
         }
-        let before = s.doc.features.len();
-        let was = area(&s, "Half");
-        let far = json!({"body": "Half", "edges": [top], "distance": 25});
-        let e = s.execute("surface.extend", &far).unwrap_err().to_string();
-        assert!(e.contains("cannot be extended 25 mm") && e.contains("folds over itself"), "{e}");
-        assert!(!e.contains("failed"), "{e}");
-        assert_eq!(s.doc.features.len(), before);
-        assert_eq!(area(&s, "Half"), was);
+        let reply = run(&mut s, "surface.extend", json!({"body": "Half", "edges": [top], "distance": 25}));
+        let said = reply["warning"].as_str().unwrap_or_default();
+        assert!(said.contains("extended 25 mm at its middle only") && said.contains("folds over itself"), "{reply}");
+        let (a, want) = (area(&s, "Half"), 400.0 * std::f64::consts::PI - 100.0);
+        assert!((a - want).abs() < want * 1e-6, "{a} vs {want}");
+        assert_eq!(s.world_state().unwrap().body("Half").unwrap().body.face_count(), 1);
     }
 
     /// #30989 on a sheet of two faces: an S of two half circles r 10 meeting tangent at the
