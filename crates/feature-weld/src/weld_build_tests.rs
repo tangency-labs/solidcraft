@@ -8074,6 +8074,20 @@ fn a_fillet_beside_a_hole_that_reaches_a_little_under_the_web_is_built() {
     }
 }
 
+/// The end of a stretch whose legs lie on their faces from 37.3 on is found to `END_FIT`, 0.05 of it kept
+/// free; and the search ends on a stretch so long that no number lies between two 0.01 apart.
+#[test]
+fn the_search_for_where_the_legs_lie_ends_on_any_length() {
+    let from = |start: f64| move |t: f64| t >= start;
+    let end = super::pulled_far_in(0.0, 1.0, 100.0, from(37.3)).unwrap();
+    assert!((37.25..=37.26).contains(&end), "{end}");
+    let end = super::pulled_far_in(100.0, -1.0, 0.0, |t| t <= 62.7).unwrap();
+    assert!((62.74..=62.75).contains(&end), "{end}");
+    let end = super::pulled_far_in(0.0, 1.0, 1e18, from(3.3e17)).unwrap();
+    assert!((end - 3.3e17).abs() < 1e3, "{end}");
+    assert_eq!(super::pulled_far_in(0.0, 1.0, 1e18, |_| false), None);
+}
+
 /// The block from `lo` to `hi` less the block from `cut_lo` to `cut_hi`.
 fn block_less(lo: [f64; 3], hi: [f64; 3], cut_lo: [f64; 3], cut_hi: [f64; 3]) -> Body {
     solidcraft_kernel::boolean(&block(lo, hi), &block(cut_lo, cut_hi), BoolOp::Cut).unwrap().unwrap()
