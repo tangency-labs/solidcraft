@@ -1714,7 +1714,10 @@ fn handle_input(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::
         decide_orbit_roll(app, button, mods);
         let level_held = !ui.ctx().text_edit_focused() && level_key.held(app, ui.input(|i| i.modifiers));
         decide_orbit_level(app, level_key, level_held, button, mods);
-        if left_right_tilt {
+        if let Some(axis) = crate::prefs::axis_orbit::held(app) {
+            let now = ui.input(|i| i.pointer.latest_pos());
+            axis_orbit_drag(app, rect, press, now, delta, axis);
+        } else if left_right_tilt {
             // Gesture's two-button sideways drag tilts around the view's line of sight.
             let (pivot, kept) = orbit_pivot(app, rect, (app.viewport.orbit_pivot, app.viewport.orbit_pivot_at), press.unwrap_or(rect.center()));
             (app.viewport.orbit_pivot, app.viewport.orbit_pivot_at) = kept;
@@ -3251,6 +3254,26 @@ fn roll_drag(app: &mut SolveApp, rect: Rect, press: Option<Pos2>, now: Option<Po
     if turn != 0.0 {
         let coords = app.cam.frame_coords(about);
         app.cam.roll_by(turn);
+        app.cam.place(about, coords);
+    }
+}
+
+/// One step of a mouse orbit drag with X, Y or Z held (#5398): the model turns about that world
+/// direction through the orbit point and nothing else ([`Camera::axis_drag_turn`]).
+fn axis_orbit_drag(app: &mut SolveApp, rect: Rect, press: Option<Pos2>, now: Option<Pos2>, delta: egui::Vec2, axis: Vec3) {
+    let (pivot, kept) = orbit_pivot(app, rect, (app.viewport.orbit_pivot, app.viewport.orbit_pivot_at), press.unwrap_or(rect.center()));
+    (app.viewport.orbit_pivot, app.viewport.orbit_pivot_at) = kept;
+    app.viewport.orbit_mark = orbit_mark(app, pivot);
+    app.viewport.orbit_from = None;
+    app.viewport.orbit_free = None;
+    let Some(now) = now else { return };
+    let about = pivot.unwrap_or(app.cam.target);
+    let centre = projection(app, rect).to_screen(about).filter(|c| c.is_finite()).unwrap_or(rect.center());
+    let point = |p: Pos2| [f64::from(p.x), f64::from(p.y)];
+    let turn = app.cam.axis_drag_turn(axis, point(centre), point(now - delta), point(now), ROLL_DEAD_ZONE);
+    if turn != 0.0 {
+        let coords = app.cam.frame_coords(about);
+        app.cam.turn_model(axis, turn);
         app.cam.place(about, coords);
     }
 }
@@ -5351,6 +5374,94 @@ mod tests {
             assert!(tilt_of_horizon(cam) < 1e-9, "step {i}: level while the key is held");
         }
         assert!(tilt_of_horizon(&h.app.cam) > 1e-3, "let go, a free orbit tilts the horizon: {:?}", h.app.cam);
+    }
+
+    /// #5398: X, Y or Z pressed during an orbit drag holds the turn to that axis until it is let go,
+    /// in every orbit style; the key is the drag's own, so its shortcut doesn't run.
+    #[test]
+    fn x_y_or_z_pressed_during_an_orbit_drag_turns_about_that_axis_only() {
+        use cad_values::Vec3;
+        use egui::{Event, Key, Modifiers, PointerButton, vec2};
+        let start = solidcraft_viewport::Camera { yaw: 0.5, pitch: 0.6, ..Default::default() };
+        let on_screen = |cam: &solidcraft_viewport::Camera, v: Vec3| {
+            let (r, u, b) = cam.basis();
+            Vec3::new(v.dot(r), v.dot(u), v.dot(b))
+        };
+        let key = |key, pressed| Event::Key { key, physical_key: Some(key), pressed, repeat: false, modifiers: Modifiers::NONE };
+        for (on, free, arcball) in [(true, false, false), (true, true, false), (true, false, true), (false, false, false)] {
+            for (letter, axis) in [(Key::X, Vec3::X), (Key::Y, Vec3::Y), (Key::Z, Vec3::Z)] {
+                let mut h = crate::scenario::Harness::new();
+                h.app.preferences.navigation.nav = "fusion".into();
+                h.app.preferences.navigation.free_orbit = free;
+                h.app.preferences.navigation.arcball_orbit = arcball;
+                h.app.preferences.axis_orbit_keys = on;
+                h.app.keymap.custom.insert("view.fit".into(), vec![letter.name().into()]);
+                h.app.home.open = false;
+                h.frames(2);
+                h.app.cam = start;
+                let at = h.app.viewport.rect.map_or(egui::pos2(600.0, 400.0), |r| r.center());
+                let button = |pressed, pos| Event::PointerButton { pos, button: PointerButton::Secondary, pressed, modifiers: Modifiers::NONE };
+                h.frame_with(vec![Event::PointerMoved(at)]);
+                h.frame_with(vec![button(true, at)]);
+                // Before the pointer has moved: the button is down, so the key is the drag's.
+                h.frame_with(vec![key(letter, true)]);
+                assert_eq!(h.app.keymap.axis_down.is_empty(), !on, "{letter:?}");
+                assert_eq!(h.app.cam_anim.is_some(), !on, "{letter:?}: the key's own shortcut runs only with the setting off");
+                let mut pos = at;
+                for _ in 0..12 {
+                    pos += vec2(12.0, 9.0);
+                    h.frame_with(vec![Event::PointerMoved(pos)]);
+                }
+                let held = h.app.cam;
+                let moved = on_screen(&held, axis).dist(on_screen(&start, axis));
+                if !on {
+                    assert!(h.app.keymap.axis_down.is_empty());
+                    continue;
+                }
+                assert!(moved < 1e-9, "{letter:?} free {free} arcball {arcball}: the axis stays put: {moved}");
+                assert!(held.back().dist(start.back()) > 1e-2, "{letter:?}: the view turned");
+                // Let go, the same drag orbits as before.
+                h.frame_with(vec![key(letter, false)]);
+                for _ in 0..12 {
+                    pos += vec2(-3.0, 12.0);
+                    h.frame_with(vec![Event::PointerMoved(pos)]);
+                }
+                assert!(on_screen(&h.app.cam, axis).dist(on_screen(&held, axis)) > 1e-2, "{letter:?}: an ordinary orbit again");
+                h.frame_with(vec![button(false, pos)]);
+                h.frames(2);
+                // With no drag under way the key is its shortcut's again.
+                h.frame_with(vec![key(letter, true)]);
+                assert!(h.app.keymap.axis_down.is_empty(), "{letter:?}: not the orbit's between drags");
+            }
+        }
+    }
+
+    /// #5398: with two of the keys down the one pressed last counts, and going back to the first
+    /// takes only letting the second go. A key already down when the drag starts isn't the drag's,
+    /// and nothing stays held when the window loses the focus.
+    #[test]
+    fn the_axis_key_pressed_last_counts_and_older_presses_are_left_alone() {
+        use cad_values::Vec3;
+        use egui::{Event, Key, Modifiers, PointerButton, vec2};
+        let mut h = crate::scenario::Harness::new();
+        h.app.preferences.navigation.nav = "fusion".into();
+        h.app.preferences.axis_orbit_keys = true;
+        h.app.home.open = false;
+        h.frames(2);
+        let at = h.app.viewport.rect.map_or(egui::pos2(600.0, 400.0), |r| r.center());
+        let key = |key, pressed, repeat| Event::Key { key, physical_key: Some(key), pressed, repeat, modifiers: Modifiers::NONE };
+        let held = |h: &crate::scenario::Harness| crate::prefs::axis_orbit::held(&h.app);
+        h.frame_with(vec![Event::PointerMoved(at), key(Key::Y, true, false)]);
+        h.frame_with(vec![Event::PointerButton { pos: at, button: PointerButton::Secondary, pressed: true, modifiers: Modifiers::NONE }]);
+        h.frame_with(vec![Event::PointerMoved(at + vec2(30.0, 0.0)), key(Key::Y, true, true)]);
+        assert_eq!(held(&h), None, "Y was down before the drag");
+        h.frame_with(vec![key(Key::X, true, false)]);
+        h.frame_with(vec![key(Key::Z, true, false)]);
+        assert_eq!(held(&h), Some(Vec3::Z));
+        h.frame_with(vec![key(Key::Z, false, false)]);
+        assert_eq!(held(&h), Some(Vec3::X));
+        h.frame_with(vec![Event::WindowFocused(false)]);
+        assert_eq!(held(&h), None);
     }
 
     #[test]

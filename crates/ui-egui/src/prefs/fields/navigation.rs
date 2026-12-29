@@ -10,6 +10,9 @@
 macro_rules! navigation_preferences {
     ($next:ident $(, $rest:ident)* ; $($fields:tt)*) => {
         $next! { $($rest),* ; $($fields)*
+            /// X, Y or Z pressed during a mouse orbit drag turns the model about that axis alone while
+            /// the key is held (#5398). Off by default.
+            axis_orbit_keys: bool = false, PAGE_NAVIGATION;
             /// Browser-only wheel classification; native platforms keep their scroll phases.
             browser_scroll_wheel: BrowserScrollWheel = BrowserScrollWheel::Automatic, PAGE_NAVIGATION;
             /// The browser's one-time question to make a smooth mouse wheel zoom was answered "don't ask again".

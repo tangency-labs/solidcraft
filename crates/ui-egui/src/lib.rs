@@ -6763,6 +6763,7 @@ impl SolveApp {
             self.hovered_sketch_plane = None;
         }
         prefs::level_key::track(self, ctx);
+        prefs::axis_orbit::track(self, ctx);
         let fresh_input = take_fresh_pass_input(ctx);
         self.control_click.enabled = ctx.os() == egui::os::OperatingSystem::Mac;
         pattern_skip::update(self, ctx);
@@ -6953,6 +6954,7 @@ impl SolveApp {
     pub(crate) fn view_window_logic(&mut self, ctx: &egui::Context) {
         // The Keep level key is read in the window that has the keyboard (#29141).
         prefs::level_key::track(self, ctx);
+        prefs::axis_orbit::track(self, ctx);
         let fresh_input = take_fresh_pass_input(ctx);
         let _language = solidcraft_ui_text::scope(&self.preferences.language);
         self.now = ctx.input(|i| i.time);

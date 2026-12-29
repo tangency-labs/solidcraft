@@ -128,6 +128,10 @@ pub fn dial_turn(centre: [f64; 2], from: [f64; 2], to: [f64; 2], dead_zone: f64)
     if turn.is_finite() { turn } else { 0.0 }
 }
 
+/// The cosine of 15 degrees: from here on an axis counts as seen on end
+/// ([`Camera::axis_drag_turn`]).
+const AXIS_ON_END: f64 = 0.965_925_826_289_068_3;
+
 /// A unit quaternion (w, x, y, z).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Quat {
@@ -876,6 +880,29 @@ impl Camera {
         if let Some(turned) = self.with_frame(rotate(right), rotate(back)) {
             *self = turned;
         }
+    }
+    /// Turn the model on screen by `radians` about the unit world direction `axis`, counter-clockwise as
+    /// seen by a viewer the axis points at.
+    pub fn turn_model(&mut self, axis: Vec3, radians: f64) {
+        // The camera goes the other way round for the model to turn this way.
+        self.rotate_in_view(self.seen_direction(axis) * -radians);
+    }
+    /// The unit world direction `v` along the camera's right, up and back axes.
+    fn seen_direction(&self, v: Vec3) -> Vec3 {
+        Camera { target: Vec3::ZERO, ..*self }.frame_coords(v)
+    }
+    /// One step of a drag that turns the model about the unit world direction `axis` alone, as `turn_model`
+    /// takes it. The side facing the viewer follows the pointer at the orbit's own rate: only the
+    /// motion across the axis counts. An axis within 15 degrees of the line of sight has no side to
+    /// pull, so there the pointer goes around `centre` (where the axis is on screen) like a dial.
+    pub fn axis_drag_turn(&self, axis: Vec3, centre: [f64; 2], from: [f64; 2], to: [f64; 2], dead_zone: f64) -> f64 {
+        let seen = self.seen_direction(axis);
+        // The way a point on the near side goes on the screen (whose y grows downwards).
+        let Some(way) = cad_geom::vector::unit([seen.y, seen.x, 0.0]).filter(|_| seen.z.abs() < AXIS_ON_END) else {
+            return -dial_turn(centre, from, to, dead_zone) * seen.z.signum();
+        };
+        let turn = cad_geom::vector::distance_along([to[0], to[1], 0.0], [from[0], from[1], 0.0], way) * 0.008;
+        if turn.is_finite() { turn } else { 0.0 }
     }
     /// This camera as the view commands give it back, with its frame always stated.
     pub fn captured(&self) -> Captured {
@@ -1657,6 +1684,49 @@ mod tests {
         // A point that isn't a number counts as inside.
         assert!(dial_enters_circle(c, [f64::NAN, 30.], [30., 36.], 5.));
         assert!(dial_enters_circle(c, [10., 36.], [30., f64::NAN], 5.));
+    }
+
+    /// #5398: a drag held to one axis turns the model about that axis and nothing else, and the
+    /// side facing the viewer goes with the pointer.
+    #[test]
+    fn an_axis_drag_turns_about_that_axis_only() {
+        use std::f64::consts::FRAC_PI_2;
+        let c = [400.0, 300.0];
+        let mut front = Camera::default();
+        front.set_view(StandardView::Front);
+        // From the front X is to the right and Z is up: 100 points across an axis are 0.8 radians,
+        // and motion along it is nothing.
+        let turn = |cam: &Camera, axis, dx: f64, dy: f64| cam.axis_drag_turn(axis, c, [500.0, 300.0], [500.0 + dx, 300.0 + dy], 12.0);
+        assert!((turn(&front, Vec3::Z, 100.0, 0.0) - 0.8).abs() < 1e-12);
+        assert!(turn(&front, Vec3::Z, 0.0, 100.0).abs() < 1e-12);
+        assert!((turn(&front, Vec3::X, 0.0, 100.0) - 0.8).abs() < 1e-12);
+        assert!(turn(&front, Vec3::X, 100.0, 0.0).abs() < 1e-12);
+        // Y goes straight into the screen: from right of the centre to 45 degrees below it is an
+        // eighth turn clockwise as the viewer sees it, which is counter-clockwise from behind.
+        assert!((turn(&front, Vec3::Y, 0.0, 100.0) - FRAC_PI_2 / 2.0).abs() < 1e-12);
+        assert_eq!(front.axis_drag_turn(Vec3::Z, c, [f64::NAN, 0.0], [1.0, 1.0], 12.0), 0.0);
+        // Along Z the drag is the turntable orbit's own sideways turn.
+        let mut turned = front;
+        turned.turn_model(Vec3::Z, 0.8);
+        let mut orbited = front;
+        orbited.orbit(100.0, 0.0);
+        assert!(turned.back().dist(orbited.back()) < 1e-12 && turned.basis().0.dist(orbited.basis().0) < 1e-12);
+        // Whatever the view, the axis stays where it was on screen and the rest turns.
+        let start = Camera { yaw: 0.5, pitch: 0.6, roll: 0.3, ..Default::default() };
+        for axis in [Vec3::X, Vec3::Y, Vec3::Z] {
+            let on_screen = |cam: &Camera, v: Vec3| {
+                let (r, u, b) = cam.basis();
+                Vec3::new(v.dot(r), v.dot(u), v.dot(b))
+            };
+            let mut cam = start;
+            for _ in 0..40 {
+                let step = turn(&cam, axis, 12.0, 9.0);
+                assert!(step != 0.0);
+                cam.turn_model(axis, step);
+            }
+            assert!(on_screen(&cam, axis).dist(on_screen(&start, axis)) < 1e-9, "{axis:?} held still");
+            assert!(cam.back().dist(start.back()) > 1e-2, "{axis:?}: the view turned");
+        }
     }
 
     #[test]
