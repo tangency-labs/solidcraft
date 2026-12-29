@@ -916,7 +916,7 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
                 local_replayed_features(doc, components, f, before, after, features)
             }
         }
-        FeatureKind::Mirror { features, plane, bodies, combine: _, placements } => {
+        FeatureKind::Mirror { features, plane, bodies, combine: _, placements, remove_originals: _ } => {
             if !no_attachments(f) || !placements.is_empty() || !local_plane(plane, 0) {
                 return false;
             }

@@ -203,18 +203,19 @@ fn feature_mirror_and_patterns_reopen_as_feature_replays_even_for_body_creators(
 /// otherwise turns a pattern's objects into features). A body pattern reopens with bodies too.
 #[test]
 fn a_body_mirror_reopens_with_its_bodies_and_operation() {
-    for (combine, from_timeline) in [(true, false), (true, true), (false, true)] {
+    // The last removes its originals (#25943), so its body is not in the finished model.
+    for (combine, from_timeline, removes) in [(true, false, false), (true, true, false), (false, true, false), (false, false, true)] {
         let mut app = app_with(json!([
             {"command":"solid.box","params":{"corner":[40,0,0],"length":2,"width":2,"height":2,"name":"Base"}}
         ]));
         let body = crate::open_meshing::session_world(&app.session).bodies[0].name.clone();
-        app.session.execute("solid.mirror", &json!({"bodies":[body],"plane":"YZ","combine":combine})).unwrap();
+        app.session.execute("solid.mirror", &json!({"bodies":[body],"plane":"YZ","combine":combine,"remove_originals":removes})).unwrap();
         let feature = app.session.doc.features.last().unwrap().clone();
         app.session = solidcraft_engine_app::session_new(solidcraft_engine::doc::Document::from_json(&app.session.doc.to_json()).unwrap());
         if from_timeline {
             app.session.selection = vec![Sel::Feature { id: feature.id }];
         }
-        let at = format!("combine {combine}, from the timeline {from_timeline}");
+        let at = format!("combine {combine}, from the timeline {from_timeline}, removes {removes}");
         let d = crate::dialogs::for_feature(&app, feature.id, None).unwrap();
         assert_eq!(d.inputs[0].accept, crate::selection::BODIES, "{at}: the Object Type stays Bodies");
         assert_eq!(d.inputs[0].items, vec![Sel::Body { name: body.clone() }], "{at}");

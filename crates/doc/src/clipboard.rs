@@ -1317,6 +1317,7 @@ mod clone_tests {
                     bodies: vec!["Source".into()],
                     combine: false,
                     placements: vec![vec![4, 9]],
+                    remove_originals: false,
                 },
                 None,
             )
@@ -1352,6 +1353,7 @@ mod clone_tests {
             bodies: Vec::new(),
             combine: false,
             placements: Vec::new(),
+            remove_originals: false,
         };
         let mirror = |id, copy_places| {
             let mut doc = crate::Document::new("Source");

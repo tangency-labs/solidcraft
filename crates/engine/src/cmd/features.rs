@@ -379,7 +379,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&MIRROR_CONTRACT)
         .output(output_schema_for::<MirrorResult>)
         .params(concat!(
-            "features: [names] | bodies: [names] (combine?: join with the original; placements?: [[occurrence ids]] one per body to pick exact placements); ",
+            "features: [names] | bodies: [names] (combine?: join with the original; remove_originals?: bool, default false: only the copies stay, not with combine; placements?: [[occurrence ids]] one per body to pick exact placements); ",
             "plane: XY|XZ|YZ|construction plane name or id|{face, body?, index?, path?, fixed?}|{origin, normal}|{origin, x_dir, y_dir} (follows a picked face, a construction plane or length expressions in an explicit origin) | ",
             "components: [component or occurrence names] places whole components again as their mirror image (as?: instance|opposite_hand; symmetry?: auto|X|Y|Z; follow?: bool; see component.mirror)",
             feature_common_doc!(),
@@ -7962,7 +7962,8 @@ fn mirror(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "solid.mirror";
     let given = |key: &&str| p.get(*key).is_some_and(|v| !v.is_null());
     if !string_list(cmd, p, "components")?.is_empty() {
-        let other = ["features", "bodies", "placements", "combine", "touching", "name", "body_name", "body_names", "participants"];
+        let other =
+            ["features", "bodies", "placements", "combine", "remove_originals", "touching", "name", "body_name", "body_names", "participants"];
         if let Some(key) = other.into_iter().find(given) {
             return Err(bad(cmd, format!("`{key}` does not go with `components`")));
         }
@@ -7981,6 +7982,17 @@ fn mirror(s: &mut Session, p: &Value) -> Result<Value> {
     let picked_face = p.get("plane").filter(|value| value.get("face").is_some());
     let plane = mirror_plane(s, p, cmd)?;
     let combine = bool_(p, "combine").unwrap_or(false);
+    // Read strictly: a misread value would leave bodies in the design that the call asked to remove.
+    let remove_originals = match p.get("remove_originals") {
+        None | Some(Value::Null) => false,
+        Some(given) => given.as_bool().ok_or_else(|| bad(cmd, "`remove_originals` must be true or false"))?,
+    };
+    if remove_originals && bodies.is_empty() {
+        return Err(bad(cmd, "`remove_originals` requires `bodies`"));
+    }
+    if remove_originals && combine {
+        return Err(bad(cmd, "`remove_originals` does not go with `combine`: a joined copy is part of its original"));
+    }
     let ResolvedBodies { bodies, placements, warning } = if explicit_placements.is_empty() {
         // A joined copy changes its own body, which every placement shows already.
         placed_bodies(s, bodies, cmd, if combine { KeepPlacement::Always } else { KeepPlacement::Elsewhere })?
@@ -7991,7 +8003,7 @@ fn mirror(s: &mut Session, p: &Value) -> Result<Value> {
         super::sketch::face::capture_positions(s, &plane)?;
     }
     let sources = features.clone();
-    let kind = FeatureKind::Mirror { features, plane, bodies: bodies.iter().cloned().map(BodyName).collect(), combine, placements };
+    let kind = FeatureKind::Mirror { features, plane, bodies: bodies.iter().cloned().map(BodyName).collect(), combine, placements, remove_originals };
     let mut reply = add_copy_of_features(s, p, kind, &sources, cmd, picked_face.is_some())?;
     if !combine {
         super::print_face::copies_keep_print_faces(s, &reply, &bodies);
@@ -8032,10 +8044,12 @@ pub(super) fn copies_keep_looks(s: &mut Session, reply: &Value, sources: &[Strin
     if copies.len() != sources.len() {
         return Ok(());
     }
+    // A mirror that removes its originals leaves them in the model before it only.
+    let before = s.model.state_before(id);
     let mut pairs = Vec::new();
     let mut faces = Vec::new();
     for (source, copy) in sources.iter().zip(copies) {
-        let Some(source) = state.body(source) else { continue };
+        let Some(source) = state.body(source).or_else(|| before.body(source)) else { continue };
         pairs.push((copy.definition_name().to_string(), source.definition_name().to_string()));
         let looks = s.doc.authored_face_colors(source);
         if looks.is_empty() {

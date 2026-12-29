@@ -18214,3 +18214,118 @@ fn a_mirror_over_a_skipped_instance_saved_by_0_69_0_is_built() {
     assert_eq!(centres(&mut s).len(), 6);
     assert!(rel(volume(&mut s), 6000.0) < 1e-9, "rebuilt: {}", volume(&mut s));
 }
+
+/// A Mirror that removes its originals (#25943) leaves only the copies: two posts of 4 x 4 x 62.5
+/// (1000 mm³) at Y 1 to 5 end up at Y -5 to -1, under the names the copies have without the
+/// option, and a third post that was not mirrored stays. It holds after a change before the mirror,
+/// a rebuild of the saved design, the option switched off and on, and undo. A later feature
+/// builds on a copy.
+#[test]
+fn a_mirror_that_removes_its_originals_leaves_only_the_copies() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 4, "width": 4, "height": 62.5, "corner": [0, 1, 0], "body_name": "Post"}));
+    run(&mut s, "solid.pattern.rectangular", json!({"bodies": ["Post"], "dir1": [1, 0, 0], "count1": 3, "spacing1": 20}));
+    let before = centres(&mut s);
+    let mirror = |remove: bool| json!({"bodies": ["Post", "Post (3)"], "plane": "XZ", "remove_originals": remove});
+    let reply = run(&mut s, "solid.mirror", mirror(false));
+    let both = centres(&mut s);
+    assert_eq!(both.len(), 5, "{both:?}");
+    let only = BTreeMap::from([
+        (named_at(&both, "2 -3 31"), "2 -3 31".to_string()),
+        ("Post (2)".to_string(), "22 3 31".to_string()),
+        (named_at(&both, "42 -3 31"), "42 -3 31".to_string()),
+    ]);
+    run(&mut s, "edit.undo", json!({}));
+
+    let made = run(&mut s, "solid.mirror", mirror(true));
+    assert_eq!(made["created_bodies"], reply["created_bodies"]);
+    assert_eq!(centres(&mut s), only);
+    assert!(rel(volume(&mut s), 3000.0) < 1e-9);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(centres(&mut s), before, "undo brings the originals back");
+    run(&mut s, "edit.redo", json!({}));
+    assert_eq!(centres(&mut s), only);
+
+    for (remove, want) in [(false, &both), (true, &only)] {
+        redefine_mirror(&mut s, &mirror(remove)).unwrap();
+        assert_eq!(centres(&mut s), *want, "remove {remove}");
+    }
+    let copy = named_at(&only, "2 -3 31");
+    // 2 x 4 x 62.5 = 500 mm³ off the first copy, X 0 to 2.
+    let cut = json!({"length": 2, "width": 4, "height": 62.5, "corner": [0, -5, 0], "operation": "cut", "targets": [copy]});
+    run(&mut s, "solid.box", cut);
+    assert!(rel(volume(&mut s), 2500.0) < 1e-9);
+    // The posts twice as wide in Y (1 to 9): 2000 mm³ each, the cut the same.
+    let post = s.doc.features[0].id;
+    run(&mut s, "timeline.edit", json!({"feature": post, "set": {"width": 8}}));
+    assert_eq!(errors(&s), Vec::<String>::new());
+    assert_eq!(centres(&mut s).len(), 3);
+    assert!(rel(volume(&mut s), 5500.0) < 1e-9, "{}", volume(&mut s));
+    let mut rebuilt = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    assert_eq!(errors(&rebuilt), Vec::<String>::new());
+    assert_eq!(centres(&mut rebuilt), centres(&mut s));
+}
+
+/// The copies take over what the removed originals were made of: material, body colour and the
+/// colour of the face at X 10, which is at X -10 on the copy (#25943).
+#[test]
+fn copies_that_replace_their_originals_keep_the_material_and_the_colours() {
+    let look = |remove: bool| {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Block"}));
+        run(&mut s, "material.assign", json!({"bodies": ["Block"], "material": "Steel"}));
+        run(&mut s, "appearance.assign", json!({"bodies": ["Block"], "color": "#d01c1c"}));
+        run(&mut s, "appearance.assign", json!({"body": "Block", "faces": [[10, 5, 5]], "color": "#0a14e6"}));
+        let made = run(&mut s, "solid.mirror", json!({"bodies": ["Block"], "plane": "YZ", "remove_originals": remove}));
+        let copy = made["created_bodies"][0].as_str().unwrap().to_string();
+        let st = s.model.state();
+        assert_eq!(st.body("Block").is_none(), remove);
+        let body = st.body(&copy).unwrap();
+        let faces: Vec<_> = s.doc.authored_face_colors(body).into_iter().map(|(_, look)| look).collect();
+        assert_eq!(faces.len(), 1, "the painted face, remove {remove}");
+        (s.doc.body_material(&copy).to_string(), s.doc.appearances.bodies.get(&copy).cloned(), faces)
+    };
+    let kept = look(false);
+    assert_eq!(kept.0, "Steel");
+    assert!(kept.1.is_some());
+    assert_eq!(look(true), kept);
+}
+
+/// Remove Originals goes with mirrored bodies whose copies stay their own: it is refused with
+/// features, components and a join, and nothing changes then. In a part placed twice the original
+/// would go from both placements and only one would get a copy: refused too (#25943).
+#[test]
+fn a_mirror_refuses_to_remove_originals_it_has_no_copy_for() {
+    let mut s = Session::default();
+    let part = run(&mut s, "component.create", json!({"name": "Part"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [5, 0, 0], "body_name": "Rail", "name": "RailBox"}));
+    let cases = [
+        (json!({"features": ["RailBox"]}), "requires `bodies`"),
+        (json!({"components": ["Part"]}), "does not go with `components`"),
+        (json!({"bodies": ["Rail"], "combine": true}), "does not go with `combine`"),
+        (json!({"bodies": ["Rail"], "remove_originals": "yes"}), "remove_originals"),
+    ];
+    let features = s.doc.features.len();
+    for (mut params, why) in cases {
+        params["plane"] = json!("YZ");
+        if params.get("remove_originals").is_none() {
+            params["remove_originals"] = json!(true);
+        }
+        let refused = s.execute("solid.mirror", &params).unwrap_err().to_string();
+        assert!(refused.contains(why), "{params}: {refused}");
+        assert_eq!(s.doc.features.len(), features, "{params}");
+    }
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let mirror = json!({"bodies": ["Rail"], "plane": "YZ", "remove_originals": true});
+    // Placed once, the copy takes the original's place in its part.
+    run(&mut s, "solid.mirror", mirror.clone());
+    let st = s.model.state();
+    assert_eq!(st.bodies.len(), 1);
+    assert_eq!(Some(s.doc.model_body_component(&st.bodies[0])), part["component"].as_u64());
+    drop(st);
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "occurrence.copy", json!({"component": "Part", "translate": [0, 100, 0]}));
+    let refused = s.execute("solid.mirror", &mirror).unwrap_err().to_string();
+    assert!(refused.contains("`Rail` is placed more than once") && refused.contains("keep the originals"), "{refused}");
+    assert_eq!(s.model.state().bodies.len(), 1);
+}

@@ -2105,6 +2105,11 @@ pub enum FeatureKind {
         /// designs, which mirror the bodies' own geometry.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         placements: Vec<Vec<u64>>,
+        /// Take each mirrored body away once its copy is made, leaving the copy alone (#25943).
+        /// Only for copies that stay bodies of their own: a joined copy (`combine`) is part of
+        /// its original. Off in older designs, which keep the originals.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        remove_originals: bool,
     },
     /// A drilled hole (simple, counterbore or countersink) at a point, into the material.
     Hole {
@@ -12944,6 +12949,9 @@ impl<'a> BodyCreators<'a> {
                 FeatureKind::BoundaryFill { tools, tool_features, remove_tools: true, .. } => {
                     let gone = resolve(&live, &ever_seen, &feature_bodies, tools, tool_features, false).unwrap_or_default();
                     live.retain(|n| !gone.contains(n));
+                }
+                FeatureKind::Mirror { bodies, combine: false, remove_originals: true, .. } => {
+                    live.retain(|n| !bodies.iter().any(|b| b.0.as_str() == *n));
                 }
                 _ => {}
             }

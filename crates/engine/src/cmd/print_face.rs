@@ -134,9 +134,11 @@ pub(super) fn copies_keep_print_faces(s: &mut Session, reply: &Value, sources: &
     if copies.len() != sources.len() {
         return;
     }
+    // A mirror that removes its originals leaves them in the model before it only.
+    let before = s.model.state_before(id);
     let mut inherited = Vec::new();
     for (source, copy) in sources.iter().zip(copies) {
-        let Some(source) = state.body(source) else { continue };
+        let Some(source) = state.body(source).or_else(|| before.body(source)) else { continue };
         if let Some(Ok(target)) = s.doc.copied_print_face(&state, source, copy) {
             inherited.push((copy.definition_name().to_string(), target));
         }
@@ -842,6 +844,19 @@ mod tests {
         for (name, bbox, _) in &laid {
             assert!(near(bbox.min.z, 0.) && near(bbox.max.z, 20.), "{name}: {bbox:?}");
         }
+    }
+
+    /// The print face goes on to the copy that replaces its original (#25943).
+    #[test]
+    fn a_mirrored_copy_that_replaces_its_original_keeps_the_print_face() {
+        let mut s = block();
+        run(&mut s, "body.print_face", json!({"body": "Block", "point": [20, 5, 2.5]}));
+        let made = run(&mut s, "solid.mirror", json!({"bodies": ["Block"], "plane": "YZ", "remove_originals": true}));
+        let world = s.world_state().unwrap();
+        assert_eq!(world.bodies.len(), 1);
+        let copy = world.body(made["created_bodies"][0].as_str().unwrap()).expect("the copy");
+        let face = s.doc.print_face(&world, copy).expect("marked").expect("found");
+        assert!(near(face.point.x, -20.) && near(face.normal.x, -1.), "{face:?}");
     }
 
     /// An opposite-hand part is a mirrored copy of its source's bodies, so it keeps their print faces.

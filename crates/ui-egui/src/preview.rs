@@ -1342,7 +1342,9 @@ pub fn update(app: &mut SolveApp, ctx: &egui::Context) {
         && app.dialog.as_ref().and_then(|d| dialog_mirror(app, d)).is_some_and(|p| mirror_key(&p) == key)
         && let Some(d) = app.dialog.as_mut().filter(|d| matches!(d.kind, crate::dialogs::Kind::Mirror))
     {
-        d.extra.insert("combine".into(), Value::Bool(meets));
+        // Copies that replace their originals have nothing to join.
+        let join = meets && !crate::dialogs::removes_originals(&d.extra);
+        d.extra.insert("combine".into(), Value::Bool(join));
         app.preview.mirror_decided = Some(key);
     }
     // A plugin command's dialog: its run, on a scratch session without the plugin's grants.
@@ -2170,6 +2172,11 @@ pub(crate) fn decide_mirror_operation(app: &mut SolveApp, d: &mut crate::dialogs
     if app.preview.mirror_decided == Some(key) {
         return false;
     }
+    // Copies that replace their originals have nothing to join.
+    if crate::dialogs::removes_originals(&d.extra) {
+        app.preview.mirror_decided = Some(key);
+        return false;
+    }
     let Ok(Some(meets)) = app.session.mirror_meets(&p) else { return false };
     let shown = d.extra.get("combine").and_then(Value::as_bool).unwrap_or(false);
     d.extra.insert("combine".into(), Value::Bool(meets));
@@ -2201,6 +2208,7 @@ fn mirror_key(p: &Value) -> u64 {
     let mut picks = p.clone();
     if let Value::Object(m) = &mut picks {
         m.remove("combine");
+        m.remove(crate::dialogs::REMOVE_ORIGINALS);
     }
     let mut h = std::collections::hash_map::DefaultHasher::new();
     picks.to_string().hash(&mut h);
@@ -2220,12 +2228,21 @@ fn compute_mirror_outcome(s: &Session, p: &Value, colors: Colors) -> WorkerResul
         Ok(preview) => preview,
         Err(e) => return WorkerResult::err(e),
     };
-    let sources: Vec<String> = solidcraft_engine::params::string_list_or_default(p, "bodies");
+    // Originals the Mirror removes are not shown beside their copies, nor hide any part of them.
+    let bodies: Vec<String> = solidcraft_engine::params::string_list_or_default(p, "bodies");
+    let removes = p.get(crate::dialogs::REMOVE_ORIGINALS).and_then(Value::as_bool).unwrap_or(false);
+    let (sources, replaced) = if removes { (Vec::new(), bodies) } else { (bodies, Vec::new()) };
     let mut b = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| build_copies(&preview.before, &preview.after, &sources, colors))) {
         Ok(b) => b,
         Err(_) => return WorkerResult::settled(Err("the preview failed".to_string())),
     };
     b.bounds = state_bounds(&preview.after);
+    if removes {
+        // The ground shadow goes with them, and lies under the copies.
+        let was = by_name(&preview.before);
+        b.casts = Some(preview.after.bodies.iter().filter(|a| !was.contains_key(a.name.as_str())).map(ModelBody::mesh_bounds).collect());
+    }
+    b.replaced = replaced;
     b.mirror_meets = s.mirror_meets(p).ok().flatten().map(|meets| (mirror_key(p), meets));
     WorkerResult::settled(Ok(b))
 }
@@ -4416,6 +4433,70 @@ mod tests {
         assert_eq!(through.mirror_meets.map(|(_, meets)| meets), Some(true), "mirrored through itself");
         assert_eq!(mirror_key(&mirror(30.0, false).1), mirror_key(&mirror(30.0, true).1), "the operation is not a pick");
         assert_ne!(mirror_key(&mirror(30.0, false).1), mirror_key(&mirror(10.0, false).1));
+        // Remove Originals (#25943): the body the copy replaces is not shown beside it, and the
+        // whole copy is drawn, also where it lies on that body.
+        let removes = |x: f64| {
+            let (command, mut p) = mirror(x, false);
+            p["remove_originals"] = json!(true);
+            (command, p)
+        };
+        assert_eq!(mirror_key(&mirror(30.0, false).1), mirror_key(&removes(30.0).1), "Remove Originals is not a pick");
+        for x in [30.0, 5.0] {
+            let b = compute(&s, &[removes(x)], c).unwrap();
+            assert_eq!(b.replaced, ["Block"], "about {x}");
+            let shadow = b.casts.as_deref().expect("where the ground shadow lies");
+            assert!(shadow.len() == 1 && (shadow[0].center().x - (2.0 * x - 5.0)).abs() < 1e-6, "about {x}: under the copy alone, {shadow:?}");
+            assert_eq!(count(&b.scene, &b.scene.ghost, crate::gpu::TRI_SIZE, c.mirrored), 36, "about {x}: the six sides, two triangles each");
+        }
+    }
+
+    /// Remove Originals (#25943) is offered with New Body, not with Join. Ticked, the operation
+    /// stays New Body for a copy that touches its body, and OK leaves the copy alone. Picking Join
+    /// unticks it: a joined copy is part of its original.
+    #[test]
+    fn the_mirror_dialog_removes_the_originals_of_new_bodies_only() {
+        use crate::scenario::Harness;
+        use solidcraft_engine::Sel;
+        let mut h = Harness::new();
+        h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Block"})).unwrap();
+        h.app.run("construct.plane.offset", json!({"base": "YZ", "offset": 10, "name": "Face"})).unwrap();
+        let ticked = |h: &Harness| h.app.dialog.as_ref().is_some_and(|d| crate::dialogs::removes_originals(&d.extra));
+        let combine = |h: &Harness| h.app.dialog.as_ref().and_then(|d| d.extra.get("combine")).and_then(Value::as_bool).unwrap_or(false);
+        let row = "dialog:mirror_remove_originals";
+        let shown = |h: &mut Harness| {
+            h.frames(2);
+            crate::scenario::rect_of(row).is_some()
+        };
+        h.app.start("solid.mirror");
+        assert!(shown(&mut h) && !ticked(&h), "offered, off at the start");
+        h.step(&json!({"click": {"handle": row}})).unwrap();
+        assert!(ticked(&h));
+        let mut d = h.app.dialog.take().unwrap();
+        d.inputs[0].items = vec![Sel::Body { name: "Block".into() }];
+        d.inputs[1].items = vec![Sel::Plane { name: "Face".into(), feature: None }];
+        assert!(!decide_mirror_operation(&mut h.app, &mut d), "OK applies what the row shows");
+        h.app.preview.mirror_decided = None;
+        h.app.dialog = Some(d);
+        let began = std::time::Instant::now();
+        while h.app.preview.busy || h.app.preview.mirror_meets.is_none() || h.app.preview.mirror_decided.is_none() {
+            assert!(began.elapsed() < std::time::Duration::from_secs(60), "the preview did not finish");
+            h.frame();
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        h.frames(2);
+        assert_eq!(h.app.preview.mirror_meets.map(|(_, meets)| meets), Some(true));
+        assert!(!combine(&h) && ticked(&h), "the copy touches the block, and still replaces it");
+        h.step(&json!({"click": {"handle": "dialog:Operation:Join"}})).unwrap();
+        assert!(combine(&h) && !ticked(&h));
+        assert!(!shown(&mut h), "not offered with Join");
+        h.step(&json!({"click": {"handle": "dialog:Operation:New Body"}})).unwrap();
+        assert!(shown(&mut h) && !ticked(&h));
+        h.step(&json!({"click": {"handle": row}})).unwrap();
+        let commands = crate::dialogs::apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+        assert_eq!(commands[0].1["remove_originals"], true, "{commands:?}");
+        h.app.run(&commands[0].0, commands[0].1.clone()).unwrap();
+        let st = h.app.session.model.state();
+        assert!(st.bodies.len() == 1 && st.body("Block").is_none(), "the copy alone");
     }
 
     /// The Mirror dialog sets its operation from where the copy lands: Join when it touches or

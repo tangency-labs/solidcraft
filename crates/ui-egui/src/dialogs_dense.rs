@@ -1848,6 +1848,14 @@ fn pattern_join_option(host: &mut impl ToolBody, d: &mut Dialog) {
     extra_options(host, "pattern_join", &mut d.extra, &[("Join bodies if possible", "join")]);
 }
 
+/// The Mirror option that takes the mirrored bodies away, by its command parameter (#25943).
+pub(crate) const REMOVE_ORIGINALS: &str = "remove_originals";
+
+/// Whether a Mirror dialog's Remove Originals is ticked.
+pub(crate) fn removes_originals(extra: &serde_json::Map<String, Value>) -> bool {
+    extra.get(REMOVE_ORIGINALS).and_then(Value::as_bool).unwrap_or(false)
+}
+
 fn extra_options(host: &mut impl ToolBody, id: &str, extra: &mut serde_json::Map<String, Value>, choices: &[(&str, &str)]) {
     options_section(host, id, extra, choices, false);
 }
@@ -2342,12 +2350,26 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
                 render(host, [Field::segments_picked("mirror_operation", "Operation", &mut selected, &["New Body", "Join"], &mut picked)]);
                 if picked {
                     d.extra.insert("combine".into(), json!(selected == 1));
+                    if selected == 1 {
+                        // A joined copy is part of its original, which stays.
+                        d.extra.remove(REMOVE_ORIGINALS);
+                    }
                     crate::preview::mirror_operation_picked(app, d);
                 }
                 // OK set the operation the row now shows (#34433): say why before the next OK, in
                 // view even when the form scrolls in a short window.
                 if let Some(note) = crate::preview::mirror_ok_note(app, d) {
                     host.note([Field::hint("mirror_operation_set", note).target("dialog:mirror_operation_set")]);
+                }
+                if selected == 0 {
+                    let before = removes_originals(&d.extra);
+                    let mut remove = before;
+                    let label = tr!("ui.mirror_remove_originals");
+                    let row = Field::toggle("mirror_remove_originals", label, &mut remove).target("dialog:mirror_remove_originals");
+                    render(host, [row.with_help(tr!("ui.mirror_remove_originals_tip"))]);
+                    if remove != before {
+                        d.extra.insert(REMOVE_ORIGINALS.into(), json!(remove));
+                    }
                 }
             }
         }

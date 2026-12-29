@@ -1437,6 +1437,10 @@ pub struct MirrorParams {
     /// Join each copy to its original. Default: false.
     #[serde(default)]
     pub combine: Option<bool>,
+    /// With `bodies`: remove each mirrored body once its copy is made, so only the copies stay.
+    /// Not with `combine`. Default: false.
+    #[serde(default)]
+    pub remove_originals: Option<bool>,
     /// What a replayed join makes of pieces that share no face: the copies of a join among
     /// `features` are joined with this setting, not their source's. Mirrored bodies don't use it.
     /// Default: separate.

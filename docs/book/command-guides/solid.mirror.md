@@ -15,6 +15,7 @@ Copy bodies or features to the other side of a plane: model half of a symmetric 
 | Objects or Features | What to mirror. The box is named Objects or Features to match Object Type. With Features, pick the steps in the History; you can pick more than one. | The half body, or two Hole steps at once. |
 | Mirror Plane | The plane the copy is reflected across. | The YZ plane when the part is centred on the origin. |
 | Operation (Bodies only) | New Body keeps the copy as its own body. Join merges it with the original into one body. | Join when you modelled half a part and want one solid. New Body for a left-hand and right-hand pair. |
+| Remove Originals (Bodies with New Body only) | Removes the picked bodies once their copies are made, so only the copies stay. Off at the start. | Turn a right-hand bracket into a left-hand one in a single step. |
 
 #### Try it: model half, mirror the rest
 

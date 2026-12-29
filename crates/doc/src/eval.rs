@@ -11301,7 +11301,7 @@ fn resolve_migrated_placement<'a>(
 /// cable after the first one it moved.
 fn pose_only(f: &Feature) -> bool {
     match &f.kind {
-        FeatureKind::Mirror { features, bodies, placements, combine: false, .. } => {
+        FeatureKind::Mirror { features, bodies, placements, combine: false, remove_originals: false, .. } => {
             features.is_empty() && !bodies.is_empty() && !placements.is_empty()
         }
         FeatureKind::CableBody { .. } => true,
@@ -44161,7 +44161,7 @@ fn eval_feature_kind(
             pattern_bodies(doc, f, st, &slots, &excluded, bodies, placements, warning)?;
             if *join { join_pattern_copies(doc, st, f, features, bodies, before) } else { Ok(()) }
         }
-        FeatureKind::Mirror { features, plane, bodies, combine, placements } => {
+        FeatureKind::Mirror { features, plane, bodies, combine, placements, remove_originals } => {
             let m = mirror_copy(doc, vals, st, f, plane)?;
             if bodies.is_empty() {
                 replay(doc, vals, f, st, features, &[m], None, history, warning, sources)?;
@@ -44275,6 +44275,20 @@ fn eval_feature_kind(
                     append_warning(warning, pattern_skipped_note(&names, why));
                 }
                 st.pattern_left_out.insert(f.id, left_out);
+            }
+            // The originals to take away once every copy is made: those that were mirrored, not the
+            // ones left out. A joined copy is part of its original, so none goes then.
+            let originals: Vec<String> =
+                if *remove_originals && !*combine { prepped.iter().map(|p| p.mb.name.clone()).collect() } else { Vec::new() };
+            // A copy goes into another component than its original where that one is placed more
+            // than once: the original would go from every placement, and only one gets a copy.
+            if !originals.is_empty()
+                && let Some(p) = prepped.iter().find(|p| p.component.is_some_and(|c| c != doc.model_body_component(&p.mb)))
+            {
+                return Err(DocError::Invalid(format!(
+                    "`{}` is placed more than once, and removing it would remove all of its placements: keep the originals",
+                    p.mb.name
+                )));
             }
             let run_one = |p: &MirrorPrep| -> Result<MirrorOut> {
                 let m = if *combine && !shown_only { p.own } else { p.copy };
@@ -44392,6 +44406,10 @@ fn eval_feature_kind(
             }
             if let Some(e) = prep_err {
                 return Err(e);
+            }
+            if !originals.is_empty() {
+                st.bodies.retain(|b| !originals.contains(&b.name));
+                st.surface_sheets.retain(|s| !originals.contains(&s.body));
             }
             Ok(())
         }
@@ -50181,7 +50199,14 @@ mod migrated_placement_digest_tests {
         let plane = PlaneRef::Origin { name: "XY".into() };
         let producer = doc
             .add_feature(
-                FeatureKind::Mirror { features: Vec::new(), plane: plane.clone(), bodies: Vec::new(), combine: false, placements: Vec::new() },
+                FeatureKind::Mirror {
+                    features: Vec::new(),
+                    plane: plane.clone(),
+                    bodies: Vec::new(),
+                    combine: false,
+                    placements: Vec::new(),
+                    remove_originals: false,
+                },
                 Some("CopySource"),
             )
             .unwrap();
@@ -50194,6 +50219,7 @@ mod migrated_placement_digest_tests {
                     bodies: vec![copy_name.clone()],
                     combine: false,
                     placements: vec![Vec::new()],
+                    remove_originals: false,
                 },
                 Some("MirrorConsumer"),
             )
@@ -50751,6 +50777,7 @@ mod cache_retention_tests {
                 bodies: vec!["Block".into()],
                 combine: false,
                 placements: vec![vec![occurrence]],
+                remove_originals: false,
             },
             None,
         )

@@ -1478,7 +1478,8 @@ impl Session {
         let mut removes: Vec<(usize, &str)> = Vec::new();
         for (i, f) in self.doc.features.iter().enumerate() {
             at.insert(f.id, i);
-            if let solidcraft_doc::FeatureKind::Remove { bodies, .. } = &f.kind
+            if let solidcraft_doc::FeatureKind::Remove { bodies, .. }
+            | solidcraft_doc::FeatureKind::Mirror { bodies, combine: false, remove_originals: true, .. } = &f.kind
                 && built(f.id).is_some()
             {
                 removes.extend(bodies.iter().map(|b| (i, b.0.as_str())));

@@ -1942,14 +1942,17 @@ impl Session {
         }
         let shown = self.model.state();
         let mut removed = std::collections::BTreeSet::new();
-        // A feature from `marker` on takes a body away with a Remove, or with a Combine that does
-        // not keep its tools.
+        // A feature from `marker` on takes a body away with a Remove, a Combine that does not
+        // keep its tools, or a Mirror that removes its originals.
         let takes_away = |name: &str, removed: &mut std::collections::BTreeSet<String>| {
             if !kept.contains(name) && shown.body(name).is_some() {
                 removed.insert(name.to_string());
             }
         };
         for feature in self.doc.features.iter().skip(marker).filter(|f| !f.suppressed) {
+            if let FeatureKind::Mirror { bodies, combine: false, remove_originals: true, .. } = &feature.kind {
+                bodies.iter().for_each(|b| takes_away(&b.0, &mut removed));
+            }
             match &feature.kind {
                 FeatureKind::Remove { bodies, body_features } => {
                     bodies.iter().for_each(|b| takes_away(&b.0, &mut removed));
