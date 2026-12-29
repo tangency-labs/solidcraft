@@ -196,6 +196,11 @@ pub fn same_face(a: &str, b: &str) -> bool {
     if a == b {
         return true;
     }
+    // Reading a name takes a while, and a side made from many sketch lines has as many names. Names
+    // with no name inside have only one form.
+    if [a, b].iter().all(|name| !holds_a_name(name) && !name.contains('#')) {
+        return false;
+    }
     match (FaceName::parse(a), FaceName::parse(b)) {
         (Ok(x), Ok(y)) => x == y,
         _ => false,
@@ -250,7 +255,8 @@ pub fn same_face_read(current: &str, wanted: &FaceName) -> bool {
 
 /// Whether `name` holds a name inside a name, in either form.
 pub(crate) fn holds_a_name(name: &str) -> bool {
-    name.contains(":blend:") || name.contains(":inner:") || name.contains(":blend(") || name.contains(":inner(")
+    // Once along it for all four: a side made from many sketch lines has as many names to look at.
+    name.as_bytes().windows(7).any(|at| matches!(at, b":blend:" | b":inner:" | b":blend(" | b":inner("))
 }
 
 impl FaceName {
