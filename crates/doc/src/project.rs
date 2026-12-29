@@ -1205,6 +1205,37 @@ fn resolve_uncached(
                 }
             }
         }
+        LinkSource::FeatureBodies { feature } => {
+            let src_feat = doc.feature(*feature).ok_or_else(|| lost(&format!("feature #{feature}")))?;
+            if src_feat.suppressed {
+                return Err(lost(&format!("suppressed feature {}", src_feat.name)));
+            }
+            let names: Vec<String> = st.feature_body_names(*feature).into_iter().map(str::to_string).collect();
+            if names.is_empty() {
+                return Err(lost(&format!("bodies of {}", src_feat.name)));
+            }
+            let mut all_geom = Vec::new();
+            for name in &names {
+                let Some(b) = st.body(name) else { continue };
+                match kind {
+                    LinkKind::Intersect => {
+                        let (geometry, fallback_faces) = body_section(b, plane, || b.mesh(), scan_fit)?;
+                        section_mesh_faces += fallback_faces;
+                        used_scan_fit |= scan_fit && shaded_flat(b);
+                        all_geom.extend(geometry);
+                    }
+                    _ => {
+                        let mesh = b.mesh();
+                        let g = match exact_silhouette(b, plane) {
+                            Some(g) if !g.is_empty() => g,
+                            _ => silhouette(plane, &mesh, Some(&b.body)),
+                        };
+                        all_geom.extend(g);
+                    }
+                }
+            }
+            all_geom
+        }
         LinkSource::Vertex { body, at } => {
             let (bi, mesh) = body_mesh(st, body, *at)?;
             let size = mesh.bounds().diagonal().max(1e-9);
@@ -2865,16 +2896,10 @@ fn intersect_face_names(body: &crate::ModelBody, plane: &Plane, geom: &[LinkGeom
     if body.body.is_mesh() || geom.is_empty() || geom.len() > 512 {
         return Vec::new();
     }
-    let middle = |g: &LinkGeom| -> Option<Vec2> {
-        match *g {
-            LinkGeom::Line(a, b) => Some(a.lerp(b, 0.5)),
-            LinkGeom::Circle(c, r) => Some(c + Vec2::new(r, 0.0)),
-            LinkGeom::Arc { c, a, b } => solidcraft_sketch::arc_middle(c, a, b),
-            _ => None,
-        }
-    };
-    let names: Vec<String> =
-        geom.iter().map(|g| middle(g).and_then(|p| crate::naming::exact_face_name_at_body(body, plane.to_world(p))).unwrap_or_default()).collect();
+    let names: Vec<String> = geom
+        .iter()
+        .map(|g| g.curve_middle().and_then(|p| crate::naming::exact_face_name_at_body(body, plane.to_world(p))).unwrap_or_default())
+        .collect();
     if names.iter().all(String::is_empty) { Vec::new() } else { names }
 }
 

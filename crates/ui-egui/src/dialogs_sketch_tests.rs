@@ -284,7 +284,7 @@ fn intersect_dialog_filters_geometry_or_whole_bodies_and_controls_projection_lin
 
     let d = h.app.dialog.as_ref().expect("Intersect opens an options dialog");
     assert!(matches!(d.kind, Kind::SketchIntersect { bodies: true, projection_link: true, construction: false }));
-    assert_eq!(d.inputs[0].accept, super::BODIES);
+    assert_eq!(d.inputs[0].accept, crate::selection::BODY_OR_FEATURE);
     assert_eq!(d.inputs[0].items, vec![Sel::Body { name: "Post".into() }]);
     assert!(scenario::rect_of("dialog:row:ui.sketch_intersect_geometry").is_some());
     assert!(scenario::handle_at("dialog:Selection Filter").is_some());
@@ -296,7 +296,7 @@ fn intersect_dialog_filters_geometry_or_whole_bodies_and_controls_projection_lin
     assert!(h.app.dialog.as_ref().unwrap().inputs[0].items.is_empty());
     h.step(&json!({"click":{"handle":"dialog:Selection Filter"}})).unwrap();
     h.step(&json!({"click":{"handle":"dialog:Selection Filter:Bodies"}})).unwrap();
-    assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].accept, super::BODIES);
+    assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].accept, crate::selection::BODY_OR_FEATURE);
     assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].items, vec![Sel::Body { name: "Post".into() }]);
     h.step(&json!({"click":{"handle":"dialog:Projection Link"}})).unwrap();
     assert!(matches!(h.app.dialog.as_ref().unwrap().kind, Kind::SketchIntersect { projection_link: false, .. }));
@@ -401,7 +401,7 @@ fn project_dialog_keeps_geometry_targets_and_can_project_whole_bodies_unlinked()
 
     let d = h.app.dialog.as_ref().expect("Project opens an options dialog");
     assert!(matches!(d.kind, Kind::SketchProject { bodies: true, projection_link: true, construction: false }));
-    assert_eq!(d.inputs[0].accept, super::BODIES);
+    assert_eq!(d.inputs[0].accept, crate::selection::BODY_OR_FEATURE);
     assert_eq!(d.inputs[0].items, vec![Sel::Body { name: "Plate".into() }]);
     assert!(scenario::handle_at("dialog:Selection Filter").is_some());
     assert!(scenario::rect_of("dialog:row:Projection Link").is_some());
