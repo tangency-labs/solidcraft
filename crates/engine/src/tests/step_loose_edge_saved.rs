@@ -55,3 +55,33 @@ fn reopens_the_same() {
     }
     assert!(opened.model.results.iter().all(|r| r.error.is_none()), "{:?}", opened.model.results);
 }
+
+/// #17740: `import-face-of-no-area-0.77.0.sc`, saved by the SolidCraft 0.77.0 release CLI, holds
+/// an imported prism over a circular segment (radius 7.3 mm, 1.9 rad, height 10 mm). Its top rim
+/// is one arc on the top and two on the wall, with a face of no area between them. 0.77.0 turned
+/// that face over by the rounding of its area, and this build reads it as the file has it (the
+/// exchange family's pending result version, `exchange-face-of-no-area-kept-as-written.txt`). A
+/// face of no area adds nothing to the part, so the rebuilt body has the saved one's faces, edges,
+/// vertices, area and volume, the volume of the prism, and nothing is said on open.
+#[test]
+fn an_import_with_a_face_of_no_area_saved_by_0_77_0_reopens_the_same() {
+    solidcraft_kernel::rigor::following_designs(|| {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/import-face-of-no-area-0.77.0.sc");
+        let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut opened, "doc.open", json!({"path": path}));
+        let (counts, size, _) = body_of(&mut opened, "segment");
+        assert_eq!(counts, [5, 8, 5]);
+        let said = opened.settle_recheck(true);
+        assert!(said.is_empty(), "nothing came out differently: {said:?}");
+        // (else the recompute takes the read the rebuild made)
+        solidcraft_kernel::forget_recent_step_imports();
+        run(&mut opened, "timeline.compute_all", json!({}));
+        let (counts_now, size_now, _) = body_of(&mut opened, "segment");
+        assert_eq!(counts, counts_now);
+        assert!(size.iter().zip(size_now).all(|(a, b)| (a - b).abs() <= 1e-9 * a), "{size:?} rebuilt {size_now:?}");
+        // (the segment's area r^2 (a - sin a) / 2 times the height, with sin 1.9 written out)
+        let prism = 0.5 * 7.3 * 7.3 * (1.9 - 0.946_300_087_687_414_5) * 10.0;
+        assert!((size_now[1] - prism).abs() <= 1e-9 * prism, "volume {} against {prism}", size_now[1]);
+        assert!(opened.model.results.iter().all(|r| r.error.is_none()), "{:?}", opened.model.results);
+    });
+}
