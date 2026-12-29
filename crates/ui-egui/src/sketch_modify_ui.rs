@@ -762,7 +762,7 @@ pub fn double_click_entities(app: &mut SolveApp) -> bool {
     }
     // Project takes the curves of the other sketches, never the one being edited: the chain
     // joined to the curve goes into Geometry as one toggle, as for the Entities inputs below.
-    if matches!(dialog.kind, Kind::SketchProject { .. }) {
+    if matches!(dialog.kind, Kind::SketchProject { .. } | Kind::SketchSurface { .. }) {
         if app.session.active_sketch == Some(sketch) || dialog.active != 0 {
             return false;
         }

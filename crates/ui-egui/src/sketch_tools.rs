@@ -686,6 +686,10 @@ fn comb_options_card(app: &mut SolveApp, ctx: &egui::Context, proj: &Proj) {
     set_comb_options(app, options);
 }
 
+/// Project to Surface: a tool with its options in the palette on a planar sketch, a dialog in a 3D
+/// sketch ([`crate::dialogs::Kind::SketchSurface`]).
+pub(crate) const PROJECT_TO_SURFACE: &str = "sketch.project_to_surface";
+
 /// Whether Project to Surface projects along the normal of each curve's own sketch.
 pub(crate) fn surface_along_curves() -> bool {
     SURFACE_ALONG_CURVES.with(Cell::get)
@@ -701,11 +705,17 @@ pub(crate) fn surface_past_edge() -> bool {
     SURFACE_PAST_EDGE.with(Cell::get)
 }
 
+/// Why Past Edge does not work with these targets, in words: it takes one face, and no plane.
+pub(crate) fn surface_targets_refusal(targets: &[Sel]) -> Option<&'static str> {
+    let one_face = targets.len() <= 1 && !targets.iter().any(|x| matches!(x, Sel::Plane { .. }));
+    (!one_face).then(|| tr!("sketch.surface.past_edge_one_face"))
+}
+
 /// Why Past Edge does not work with the picks, in words, where the command refuses it for them:
 /// it takes one target face and whole sketch curves.
 pub(crate) fn surface_past_edge_refusal<'a>(app: &'a SolveApp, tool: &Tool) -> Option<&'a str> {
-    if tool.surface.targets.len() > 1 || tool.surface.targets.iter().any(|x| matches!(x, Sel::Plane { .. })) {
-        return Some(tr!(app, "sketch.surface.past_edge_one_face"));
+    if let Some(reason) = surface_targets_refusal(&tool.surface.targets) {
+        return Some(reason);
     }
     let whole = |source: &Sel| match source {
         Sel::Feature { .. } => true,
@@ -1991,11 +2001,6 @@ pub fn image_placement_finished(tool: &Tool) -> bool {
     matches!(tool.cmd, "canvas.insert" | "canvas.decal") && IMAGE.with(|image| image.borrow().is_none())
 }
 
-/// The first hint of a tool that works differently in a 3D sketch, when one is open.
-pub(crate) fn hint_in_3d(app: &SolveApp, id: &str) -> Option<String> {
-    (id == "sketch.project_to_surface" && crate::sketch3d::active(app)).then(|| tr!(app, "sketch.surface.pick_features_3d").to_string())
-}
-
 pub fn hint(id: &str) -> Option<String> {
     if solidcraft_engine::cmd::construction_line_mode(id).is_some() {
         return Some(crate::sketch_construction::hint(id));
@@ -2647,87 +2652,6 @@ impl SurfacePicks {
     }
 }
 
-/// What a click in the fields of Project to Surface in a 3D sketch asks for.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum SurfaceEdit {
-    /// The next clicks go to Sketch features (false) or to Face or plane (true).
-    Activate(bool),
-    /// Empty that field.
-    Clear(bool),
-    /// Take one pick, by its row, out of that field.
-    Remove(bool, usize),
-    Apply,
-}
-
-/// Is Project to Surface waiting for the face or plane to project to in a 3D sketch? The origin
-/// planes are shown for it, as for a dialog that picks a plane.
-pub(crate) fn picking_surface_plane(app: &SolveApp, tool: &Tool) -> bool {
-    tool.cmd == "sketch.project_to_surface" && tool.surface.picking_targets && crate::sketch3d::active(app)
-}
-
-/// Act on the fields of a 3D sketch's Project to Surface.
-pub(crate) fn surface_edit(app: &mut SolveApp, edit: SurfaceEdit) {
-    let Some(mut tool) = app.tool.take_if(|t| t.cmd == "sketch.project_to_surface") else { return };
-    match edit {
-        SurfaceEdit::Activate(targets) => tool.surface.picking_targets = targets,
-        SurfaceEdit::Clear(targets) => {
-            if targets {
-                tool.surface.targets.clear();
-            } else {
-                tool.picks.clear();
-            }
-            tool.surface.picking_targets = targets;
-        }
-        SurfaceEdit::Remove(true, row) if row < tool.surface.targets.len() => {
-            tool.surface.targets.remove(row);
-        }
-        SurfaceEdit::Remove(false, row) if row < tool.picks.len() => {
-            tool.picks.remove(row);
-        }
-        SurfaceEdit::Remove(..) => {}
-        SurfaceEdit::Apply => project_to_surface_apply(app, &mut tool, None),
-    }
-    if edit != SurfaceEdit::Apply {
-        app.set_tool_hint(project_to_surface_hint(app, &tool));
-    }
-    app.tool = Some(tool);
-}
-
-/// The hit a click takes in a 3D sketch. While Sketch features is active, a curve of another
-/// sketch, else the face under the pointer, which goes to Face or plane. While Face or plane is
-/// active, a face, else a plane: the planes are drawn over the bodies and must not hide a face.
-fn surface_field_hit<'a>(app: &SolveApp, tool: &Tool, hits: &'a [Hit]) -> Option<&'a Hit> {
-    let face = hits.iter().find(|h| matches!(h, Hit::Face { .. }));
-    if tool.surface.picking_targets {
-        return face.or_else(|| hits.iter().find(|h| matches!(h, Hit::Plane { .. })));
-    }
-    hits.iter().find(|h| matches!(h, Hit::SketchCurve { sketch, .. } if Some(*sketch) != active_sketch(app))).or(face)
-}
-
-fn surface_field_click(app: &mut SolveApp, tool: &mut Tool, hits: &[Hit]) {
-    let Some(hit) = surface_field_hit(app, tool, hits) else { return };
-    if matches!(hit, Hit::SketchCurve { .. }) {
-        let Some(curve) = model_ref(app, hit) else { return };
-        let key = curve.to_string();
-        if let Some(i) = tool.picks.iter().position(|x| *x == key) {
-            tool.picks.remove(i);
-        } else {
-            tool.picks.push(key);
-        }
-    } else {
-        let Some(item) = crate::viewport::hit_sel(hit) else { return };
-        let targets = &mut tool.surface.targets;
-        if let Some(i) = targets.iter().position(|x| crate::selection::same_item(x, &item)) {
-            targets.remove(i);
-        } else {
-            targets.push(item);
-        }
-        // With no curve picked yet, the next clicks still pick curves.
-        tool.surface.picking_targets = !tool.picks.is_empty();
-    }
-    app.set_tool_hint(project_to_surface_hint(app, tool));
-}
-
 pub(crate) fn surface_source_count(tool: &Tool) -> usize {
     tool.surface.sources.len() + tool.picks.iter().filter(|id| *id != "|").count()
 }
@@ -2735,9 +2659,6 @@ pub(crate) fn surface_source_count(tool: &Tool) -> usize {
 /// Hover and click take the same hit. In the original curve workflow a click on the face
 /// applies at once. A right-click first gives that face priority over a curve in front of it.
 pub(crate) fn surface_hit<'a>(app: &SolveApp, tool: &Tool, hits: &'a [Hit]) -> Option<&'a Hit> {
-    if crate::sketch3d::active(app) {
-        return surface_field_hit(app, tool, hits);
-    }
     let picks = &tool.surface;
     let face = hits.iter().find(|h| matches!(h, Hit::Face { .. }));
     if picks.picking_targets || (picks.quick() && face.is_some() && tool.picks.last().is_some_and(|x| x == "|")) {
@@ -2753,9 +2674,6 @@ pub(crate) fn surface_hit<'a>(app: &SolveApp, tool: &Tool, hits: &'a [Hit]) -> O
 }
 
 fn project_to_surface_click(app: &mut SolveApp, tool: &mut Tool, hits: &[Hit]) {
-    if crate::sketch3d::active(app) {
-        return surface_field_click(app, tool, hits);
-    }
     let Some(hit) = surface_hit(app, tool, hits) else { return };
     tool.picks.retain(|x| x != "|");
     if tool.surface.quick() && matches!(hit, Hit::Face { .. }) {
@@ -2824,15 +2742,8 @@ fn project_to_surface_apply(app: &mut SolveApp, tool: &mut Tool, single_face: Op
         json!({"curves": curves, "face": r["face"], "body": r["body"]})
     } else {
         curves.extend(tool.surface.sources.iter().map(surface_ref));
-        let (planes, faces): (Vec<&Sel>, Vec<&Sel>) = tool.surface.targets.iter().partition(|x| matches!(x, Sel::Plane { .. }));
-        let mut params = json!({"sources": curves});
-        if !faces.is_empty() {
-            params["faces"] = faces.into_iter().map(surface_ref).collect();
-        }
-        if !planes.is_empty() {
-            params["planes"] = planes.into_iter().filter_map(Sel::construction_key).collect();
-        }
-        params
+        let faces: Vec<_> = tool.surface.targets.iter().map(surface_ref).collect();
+        json!({"sources": curves, "faces": faces})
     };
     // A 3D sketch nobody chose a plane for has no normal of its own to project along.
     if surface_along_curves() || crate::sketch3d::no_plane_chosen(app) {
@@ -2849,43 +2760,70 @@ fn project_to_surface_apply(app: &mut SolveApp, tool: &mut Tool, single_face: Op
             tool.surface.sources.clear();
             tool.surface.targets.clear();
             tool.surface.picking_targets = false;
-            let left_out: Vec<&str> = v
-                .get("skipped")
-                .and_then(Value::as_array)
-                .map(|s| s.iter().filter_map(|c| c.get("curve").and_then(Value::as_str)).collect())
-                .unwrap_or_default();
-            // A curve the face's surface could not be continued far enough for stops short of its
-            // end: say so, unless curves were left out, which is said instead.
-            let cut = v.get("cut_at_edge").and_then(Value::as_array).is_some_and(|cut| !cut.is_empty());
-            if left_out.is_empty() && cut {
-                let text = tr!(app, "ui.project_surface_cut_at_edge").to_string();
-                app.set_status(text, false);
-            } else if left_out.is_empty() {
-                app.set_tool_hint(project_to_surface_hint(app, tool));
-            } else {
-                let landed = v.get("links").and_then(Value::as_array).map_or(0, Vec::len).to_string();
-                let count = left_out.len().to_string();
-                let curves = left_out.join(", ");
-                // A source can make more than one link. Only a miss on every target is skipped.
-                let message = if multiple {
-                    tr!(app, "sketch.surface.skipped", curves = &curves)
-                } else {
-                    tr!(app, "sketch.hint.project_to_surface.left_out", landed = &landed, count = &count, curves = &curves)
-                };
-                app.set_localized_status(message, true);
+            match surface_left_out(&v, multiple) {
+                Some((message, warning)) => app.set_localized_status(message, warning),
+                None => app.set_tool_hint(project_to_surface_hint(app, tool)),
             }
         }
         Err(e) => app.set_status(e, true),
     }
 }
 
-fn project_to_surface_hint(app: &SolveApp, tool: &Tool) -> String {
-    if crate::sketch3d::active(app) {
-        return match tool.surface.picking_targets {
-            true => tr!(app, "sketch.surface.pick_target_3d").to_string(),
-            false => tr!(app, "sketch.surface.pick_features_3d").to_string(),
-        };
+/// What Project to Surface left out, from its reply, and whether that is a warning: the curves that
+/// miss every target, else that a curve stops short of its end because the face's surface could
+/// not be continued far enough. `None` when all of every curve was projected.
+pub(crate) fn surface_left_out(reply: &Value, several_targets: bool) -> Option<(String, bool)> {
+    let list = |key: &str| reply.get(key).and_then(Value::as_array);
+    let left_out: Vec<&str> = list("skipped").into_iter().flatten().filter_map(|c| c.get("curve").and_then(Value::as_str)).collect();
+    if left_out.is_empty() {
+        let cut = list("cut_at_edge").is_some_and(|cut| !cut.is_empty());
+        return cut.then(|| (tr!("ui.project_surface_cut_at_edge").to_string(), false));
     }
+    let landed = list("links").map_or(0, Vec::len).to_string();
+    let count = left_out.len().to_string();
+    let curves = left_out.join(", ");
+    // A source can make more than one link. Only a miss on every target is skipped.
+    let message = if several_targets {
+        tr!("sketch.surface.skipped", curves = &curves)
+    } else {
+        tr!("sketch.hint.project_to_surface.left_out", landed = &landed, count = &count, curves = &curves)
+    };
+    Some((message, true))
+}
+
+/// The parameters that project the picked `curves` to `targets`, faces and planes. Past Edge is
+/// left out for targets it does not work with ([`surface_targets_refusal`]).
+pub(crate) fn surface_params(curves: &[Sel], targets: &[Sel], along_curves: bool, past_edge: bool) -> Value {
+    let sources: Vec<Value> = curves
+        .iter()
+        .filter_map(|x| match x {
+            Sel::ExternalSketchCurve { sketch, id } => Some(json!({"sketch": sketch, "curve": id})),
+            _ => None,
+        })
+        .collect();
+    let (planes, faces): (Vec<&Sel>, Vec<&Sel>) = targets.iter().partition(|x| matches!(x, Sel::Plane { .. }));
+    let mut params = json!({"sources": sources});
+    if !faces.is_empty() {
+        params["faces"] = faces.into_iter().map(surface_ref).collect();
+    }
+    if !planes.is_empty() {
+        params["planes"] = planes.into_iter().filter_map(Sel::construction_key).collect();
+    }
+    if along_curves {
+        params["direction"] = json!("curve");
+    }
+    if past_edge && surface_targets_refusal(targets).is_none() {
+        params["past_edge"] = json!(true);
+    }
+    params
+}
+
+/// Whether a refusal of Project to Surface says that no curve lands on the target.
+pub(crate) fn surface_missed(error: &str) -> bool {
+    ["no curve on the face", "projects to nothing on this sketch plane"].iter().any(|miss| error.contains(miss))
+}
+
+fn project_to_surface_hint(app: &SolveApp, tool: &Tool) -> String {
     if tool.surface.picking_targets {
         tr!(app, "sketch.surface.pick_targets").to_string()
     } else if !tool.surface.quick() {
@@ -3204,7 +3142,7 @@ pub fn finish(app: &mut SolveApp, tool: &mut Tool) -> bool {
             tool.pts.clear();
             !(applied && tool.preselected)
         }
-        Mode::Steps if tool.cmd == "sketch.project_to_surface" && (!tool.surface.quick() || crate::sketch3d::active(app)) => {
+        Mode::Steps if tool.cmd == "sketch.project_to_surface" && !tool.surface.quick() => {
             if tool.surface.picking_targets || surface_source_count(tool) == 0 {
                 return false;
             }
@@ -5372,10 +5310,10 @@ mod project_surface_tests {
         h.frames(2);
         assert!(crate::scenario::rect_of("sketch_palette:plane").is_none(), "no plane was chosen, so none is named");
 
-        h.app.tool.as_mut().unwrap().picks.push(json!({"sketch": src, "curve": "l"}).to_string());
-        h.step(&json!({"click": {"handle": "sketch_palette:project_surface_target"}})).unwrap();
+        let d = h.app.dialog.as_mut().expect("a 3D sketch opens the window");
+        d.inputs[0].items = vec![solidcraft_engine::Sel::ExternalSketchCurve { sketch: src, id: "l".into() }];
         h.step(&json!({"click": {"world": [0, -20, 20]}})).unwrap();
-        h.step(&json!({"click": {"handle": "sketch_palette:project_surface:apply"}})).unwrap();
+        h.step(&json!({"click": {"handle": "dialog:ok"}})).unwrap();
         h.settle();
         {
             let state = crate::open_meshing::session_world(&h.app.session);
@@ -5392,42 +5330,6 @@ mod project_surface_tests {
         h.app.run("sketch.options", json!({"sketch_3d": true})).unwrap();
         h.frames(3);
         assert!(crate::scenario::rect_of("sketch_palette:plane").is_some(), "a chosen plane is still named");
-    }
-
-    /// A 3D sketch's Project to Surface shows two fields, and none of the lists and directions a
-    /// sketch on a plane has. A circle of radius 5 on XY goes to Sketch features, the plane 30 above
-    /// to Face or plane, and nothing is projected before Apply, which lands the circle at z = 30.
-    #[test]
-    fn a_3d_sketch_projects_picked_features_to_a_picked_plane() {
-        let mut h = crate::scenario::Harness::new();
-        h.app.run("construct.plane.offset", json!({"base": "XY", "offset": 30, "name": "Top"})).unwrap();
-        let src = h.app.run("sketch.create", json!({"plane": "XY"})).unwrap()["sketch"].as_u64().unwrap();
-        h.app.run("sketch.circle.center", json!({"center": [0, 0], "radius": 5, "ids": ["c"]})).unwrap();
-        h.app.run("sketch.finish", json!({})).unwrap();
-        h.app.run("sketch.create3d", json!({})).unwrap();
-        h.step(&json!({"start": "sketch.project_to_surface"})).unwrap();
-        h.settle();
-        h.frames(2);
-        for planar in ["sources", "targets", "source", "along_sketch", "along_curves"] {
-            assert!(crate::scenario::handle_at(&format!("sketch_palette:project_surface:{planar}")).is_none(), "{planar}");
-        }
-        let curve = h.app.session.doc.sketch(src).unwrap().curves[0].id.clone();
-        h.app.tool.as_mut().unwrap().picks.push(json!({"sketch": src, "curve": curve}).to_string());
-        h.step(&json!({"click": {"handle": "sketch_palette:project_surface_target"}})).unwrap();
-        assert!(h.app.picking_plane(), "the planes are shown to be picked");
-        let hit = crate::viewport::Hit::Plane { name: "Top".into(), point: cad_values::Vec3::ZERO, feature: None };
-        let mut tool = h.app.tool.take().unwrap();
-        super::project_to_surface_click(&mut h.app, &mut tool, &[hit]);
-        h.app.tool = Some(tool);
-        let id = h.app.session.active_sketch.unwrap();
-        let wires = |h: &crate::scenario::Harness| crate::open_meshing::session_world(&h.app.session).sketch(id).unwrap().sketch.wires.clone();
-        assert!(wires(&h).is_empty(), "nothing before Apply");
-        h.frames(2);
-        h.step(&json!({"click": {"handle": "sketch_palette:project_surface:apply"}})).unwrap();
-        h.settle();
-        let made = wires(&h);
-        assert_eq!(made.len(), 1, "{:?}", h.app.status);
-        assert!(made[0].pts.iter().all(|p| (p.z - 30.0).abs() < 1e-9 && (p.x.det_hypot(p.y) - 5.0).abs() < 1e-9));
     }
 
     /// Project to Surface's Continue past the face's edge (#34823): a line at x = 0, y = 40 from

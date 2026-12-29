@@ -1797,6 +1797,7 @@ fn compute_outcome(s: &Session, cmds: &[(String, Value)], colors: Colors) -> Wor
                 | "sketch.offset"
                 | "sketch.point.divide"
                 | "sketch.fillet"
+                | "sketch.project_to_surface"
                 | "sketch.chamfer.equal_distance"
                 | "sketch.chamfer.two_distance"
                 | "sketch.chamfer.distance_angle"
@@ -3208,6 +3209,7 @@ pub fn paint_sketches(app: &SolveApp, painter: &egui::Painter, proj: &crate::vie
         matches!(
             d.kind,
             crate::dialogs::Kind::SketchModify(_)
+                | crate::dialogs::Kind::SketchSurface { .. }
                 | crate::dialogs::Kind::InsertDrawing(_)
                 | crate::dialogs::Kind::InsertAirfoil(_)
                 | crate::dialogs::Kind::Surface(crate::dialogs_surface::Surf::OffsetCurve(_))

@@ -2,6 +2,7 @@
 use super::*;
 use crate::scenario::{self, Harness};
 use crate::sketch_modify_ui::Mod;
+use cad_geom::det::DetMath;
 
 #[test]
 fn equation_forms_keep_their_own_formulas_when_switching_back() {
@@ -1715,4 +1716,107 @@ fn include_3d_picks_and_includes_other_sketch_points_in_3d() {
         hits_after.iter().any(|hit| matches!(hit, crate::viewport::Hit::SketchPoint3d { sketch, id, .. } if *sketch == dst && *id == want_3d)),
         "included 3D point wire must be pickable under default preferences: {hits_after:?}"
     );
+}
+
+/// A 40 mm cylinder 50 high, a circle of radius 5 on XY and a plane 30 above, then a 3D sketch with
+/// Project to Surface started in it. Returns the circle's sketch and curve.
+fn projecting_in_a_3d_sketch(h: &mut Harness) -> (u64, String) {
+    h.app.run("solid.cylinder", json!({"radius": 20, "height": 50, "body_name": "Post"})).unwrap();
+    h.app.run("construct.plane.offset", json!({"base": "XY", "offset": 80, "name": "Top"})).unwrap();
+    // On XZ the sketch's y runs along world -Z: the circle is about x = 0, z = 25, at y = 40.
+    let src = h.app.run("sketch.create", json!({"plane": "XZ", "offset": 40})).unwrap()["sketch"].as_u64().unwrap();
+    h.app.run("sketch.circle.center", json!({"center": [0, -25], "radius": 5, "ids": ["c"]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("sketch.create3d", json!({})).unwrap();
+    crate::sketch_tools::set_surface_past_edge(false);
+    h.step(&json!({"start": "sketch.project_to_surface"})).unwrap();
+    h.settle();
+    h.frames(2);
+    let curve = h.app.session.doc.sketch(src).unwrap().curves[0].id.clone();
+    (src, curve)
+}
+
+fn wires_of_open_sketch(h: &Harness) -> Vec<solidcraft_engine::sketch::Wire> {
+    let id = h.app.session.active_sketch.unwrap();
+    crate::open_meshing::session_world(&h.app.session).sketch(id).unwrap().sketch.wires.clone()
+}
+
+/// In a 3D sketch Project to Surface is a window with two pick fields, not rows in the palette. A
+/// circle of radius 5 about z = 25 and a click on the wall (radius 20): the click goes to Face or
+/// plane, the preview draws the curve and the sketch has none yet, and OK puts it on the wall.
+#[test]
+fn project_to_surface_in_a_3d_sketch_is_a_window_with_a_preview() {
+    let mut h = Harness::new();
+    let (src, curve) = projecting_in_a_3d_sketch(&mut h);
+    let d = h.app.dialog.as_ref().expect("the window opens");
+    assert!(matches!(d.kind, Kind::SketchSurface { past_edge: false, no_plane: true, .. }));
+    assert_eq!((d.inputs.len(), d.active), (2, 0));
+    assert!(h.app.tool.is_none(), "no palette tool runs beside it");
+    assert!(scenario::handle_at("dialog:ok").is_some());
+
+    h.app.dialog.as_mut().unwrap().inputs[0].items = vec![Sel::ExternalSketchCurve { sketch: src, id: curve }];
+    h.step(&json!({"click": {"world": [0, 20, 10]}})).unwrap();
+    h.settle();
+    let d = h.app.dialog.as_ref().unwrap();
+    assert!(matches!(d.inputs[1].items.as_slice(), [Sel::Face { body, .. }] if body == "Post"), "{:?}", d.inputs[1].items);
+    assert!(h.app.preview.error.is_none(), "{:?}", h.app.preview.error);
+    assert_eq!(h.app.preview.sketches.iter().map(|s| s.wires.len()).sum::<usize>(), 1, "the curve is previewed");
+    assert!(wires_of_open_sketch(&h).is_empty(), "nothing before OK");
+
+    h.step(&json!({"click": {"handle": "dialog:ok"}})).unwrap();
+    h.settle();
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.status);
+    let made = wires_of_open_sketch(&h);
+    assert_eq!(made.len(), 1);
+    for p in &made[0].pts {
+        assert!((p.x.det_hypot(p.y) - 20.0).abs() < 1e-3 && (p.z - 25.0).abs() < 5.0 + 1e-3, "{p:?}");
+    }
+}
+
+/// The same window takes a plane, for which Continue past the face's edge is not offered: the
+/// command is asked without it even when it was left on.
+#[test]
+fn project_to_surface_in_a_3d_sketch_takes_a_plane() {
+    let mut h = Harness::new();
+    let (src, curve) = projecting_in_a_3d_sketch(&mut h);
+    let d = h.app.dialog.as_mut().unwrap();
+    d.inputs[0].items = vec![Sel::ExternalSketchCurve { sketch: src, id: curve.clone() }];
+    d.active = 1;
+    assert!(h.app.picking_plane(), "the planes are shown to be picked");
+    let d = h.app.dialog.as_mut().unwrap();
+    d.inputs[1].items = vec![Sel::Plane { name: "XZ".into(), feature: None }];
+    let Kind::SketchSurface { past_edge, .. } = &mut d.kind else { panic!("the window is Project to Surface") };
+    *past_edge = true;
+    let d = h.app.dialog.as_ref().unwrap();
+    assert_eq!(
+        apply_commands(&h.app, d).unwrap(),
+        vec![("sketch.project_to_surface".into(), json!({"sources": [{"sketch": src, "curve": curve}], "planes": ["XZ"], "direction": "curve"}))]
+    );
+    h.step(&json!({"click": {"handle": "dialog:ok"}})).unwrap();
+    h.settle();
+    let made = wires_of_open_sketch(&h);
+    assert_eq!(made.len(), 1, "{:?}", h.app.status);
+    assert!(made[0].pts.iter().all(|p| p.y.abs() < 1e-9 && (p.x.det_hypot(p.z - 25.0) - 5.0).abs() < 1e-9));
+}
+
+/// A line 40 above the wall projects to nothing on it: the window says what to change, with no issue
+/// to report, and stays open with the picks.
+#[test]
+fn project_to_surface_says_when_the_curves_miss_the_face() {
+    let mut h = Harness::new();
+    h.app.run("solid.cylinder", json!({"radius": 20, "height": 50, "body_name": "Post"})).unwrap();
+    let src = h.app.run("sketch.create", json!({"plane": "XZ", "offset": 40})).unwrap()["sketch"].as_u64().unwrap();
+    h.app.run("sketch.line", json!({"points": [[-5, -90], [5, -90]], "ids": ["l"]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("sketch.create3d", json!({})).unwrap();
+    crate::sketch_tools::set_surface_past_edge(false);
+    h.step(&json!({"start": "sketch.project_to_surface"})).unwrap();
+    h.settle();
+    h.app.dialog.as_mut().unwrap().inputs[0].items = vec![Sel::ExternalSketchCurve { sketch: src, id: "l".into() }];
+    h.step(&json!({"click": {"world": [0, 20, 10]}})).unwrap();
+    h.settle();
+    h.frames(2);
+    assert!(h.app.preview.error.as_deref().is_some_and(crate::sketch_tools::surface_missed), "{:?}", h.app.preview.error);
+    assert!(scenario::rect_of("dialog:surface_missed").is_some(), "the reason is in the window");
+    assert_eq!(h.app.dialog.as_ref().map(|d| d.inputs[0].items.len()), Some(1));
 }

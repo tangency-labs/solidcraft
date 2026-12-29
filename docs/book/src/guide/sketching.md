@@ -417,6 +417,10 @@ follow the face's surface beyond the edge until the curve ends. The option works
 face and whole sketch curves. It is off for several faces, model edges, face boundaries and
 profiles cut by crossing curves. In a command it is `"past_edge": true`.
 
+In a 3D sketch the command opens a window instead. Click curves of other sketches for
+**Sketch features**, then click the face to project them to. To pick a plane, click the
+**Face or plane** field first. The curves are previewed before you click **OK**.
+
 To start a boss on a cylinder, project a closed profile along **Source sketch** onto
 one cylindrical face. Finish the receiving sketch, select it in the Browser, and start
 **Extrude**. The original profile and **From Object** face are filled in for you.

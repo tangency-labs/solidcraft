@@ -8252,7 +8252,8 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
     let active_tool = options.tool.or(app.tool.as_ref());
     // A receiving sketch cannot be its own source. Its curves and profiles must not hide a
     // valid source under the same click before the tool gets the nearest pick of each kind.
-    let other_sketches_only = active_tool.is_some_and(|t| t.cmd == "sketch.project_to_surface");
+    let other_sketches_only = active_tool.is_some_and(|t| t.cmd == "sketch.project_to_surface")
+        || app.dialog.as_ref().is_some_and(|d| matches!(d.kind, crate::dialogs::Kind::SketchSurface { .. }));
     // With Pick only in this sketch (#29459) the sketch's points, curves and axes compete only with
     // each other; `scoped_hits` drops the rest.
     let in_sketch = |hit: &Hit| crate::sketch_pick_scope::inside(app, hit);
@@ -10561,6 +10562,13 @@ fn candidate_with_profile_behind(app: &SolveApp, hits: &[Hit], asked: For) -> (O
                 .map(|s| (h.clone(), crate::dialogs_assembly::woken_pick(app, snaps, crate::dialogs_move::component_pick(app, h, s))))
         };
         let first = hits.iter().filter(|h| snap_allowed(app, snaps, h)).find_map(take);
+        // The planes are drawn over the bodies: for Project to Surface they never hide a face.
+        if matches!(d.kind, crate::dialogs::Kind::SketchSurface { .. })
+            && matches!(first, Some((Hit::Plane { .. }, _)))
+            && let Some(face) = hits.iter().filter(|h| matches!(h, Hit::Face { .. })).find_map(take)
+        {
+            return (Some(face), false);
+        }
         // The origin axes have a wider hit area than their strokes. A first
         // section click can already define a cut on a plane under that area.
         // Select Other keeps all candidates, including the axis.
@@ -16927,7 +16935,9 @@ fn box_select(app: &mut SolveApp, proj: &Proj, bx: BoxSel, add: bool, allow_togg
     // took nothing else: one over model edges, faces or points takes what it always took.
     // The Frame Member dialog's Lines input takes them the same way, and its Corner Overrides
     // input takes the visible points of those sketches as `ExternalSketchPoint` (it keeps corners).
-    let external = app.dialog.as_ref().is_some_and(|d| matches!(d.kind, crate::dialogs::Kind::SketchProject { .. } | crate::dialogs::Kind::Frame(_)));
+    let external = app.dialog.as_ref().is_some_and(|d| {
+        matches!(d.kind, crate::dialogs::Kind::SketchProject { .. } | crate::dialogs::Kind::SketchSurface { .. } | crate::dialogs::Kind::Frame(_))
+    });
     let pick_curves =
         accepts.is_some_and(|a| a & crate::selection::SKETCH_LINES != 0) && !app.ui.pick_off.iter().any(|x| x == "sketch" || x == "sketch_curves");
     let frame = app.dialog.as_ref().is_some_and(|d| matches!(d.kind, crate::dialogs::Kind::Frame(_)));

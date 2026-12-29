@@ -4667,8 +4667,8 @@ impl SolveApp {
             }
             return;
         }
-        if id == "sketch.project"
-            && self.preferences.project_options_dialog
+        // A 3D sketch projects to a surface from a window with its own fields and preview.
+        if (id == "sketch.project" && self.preferences.project_options_dialog || id == sketch_tools::PROJECT_TO_SURFACE && sketch3d::active(self))
             && let Some(mut d) = dialogs::Dialog::for_command(self, id)
         {
             if let Some(sketch) = finished_sketch {
@@ -4796,8 +4796,7 @@ impl SolveApp {
             sketch_tools::clear_snap();
             t.spline_degree = sketch_palette::spline_degree(self);
             self.tool = Some(t);
-            let hint = sketch_tools::hint_in_3d(self, id).unwrap_or_else(|| tools::hint(id));
-            self.set_tool_hint(hint);
+            self.set_tool_hint(tools::hint(id));
             sketch3d::tool_started(self);
             return;
         }
@@ -5606,7 +5605,6 @@ impl SolveApp {
     pub fn picking_plane(&self) -> bool {
         self.picking_sketch_plane()
             || self.tree.redefine.is_some()
-            || self.tool.as_ref().is_some_and(|t| sketch_tools::picking_surface_plane(self, t))
             || self.dialog.as_ref().is_some_and(|d| d.inputs.get(d.active).is_some_and(|i| i.accept & selection::PLANES != 0))
     }
 

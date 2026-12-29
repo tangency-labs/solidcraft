@@ -34,7 +34,7 @@ pub(crate) fn pick_colour(colour: PickColour) -> egui::Color32 {
     }
 }
 
-pub(crate) fn show(ui: &mut egui::Ui, id: &str, pick: &GeometryPick<'_>, out: &mut PickOutcome) {
+pub(super) fn show(ui: &mut egui::Ui, id: &str, pick: &GeometryPick<'_>, out: &mut PickOutcome) {
     let t = solidcraft_theme::Tokens::get();
     out.shown = true;
     // the box's colour: a strip down the left of its chip and of each of its rows

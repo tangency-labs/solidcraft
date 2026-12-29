@@ -846,6 +846,15 @@ crate::dialog_descriptor::dialog_descriptors! {
                 projection_link: bool,
                 construction: bool,
             },
+            /// Project to Surface in a 3D sketch: curves of other sketches onto faces or planes.
+            SketchSurface {
+                /// Continue past the face's edge.
+                past_edge: bool,
+                /// 0 along this sketch's normal, 1 along that of the sketch each curve is drawn in.
+                along: usize,
+                /// Nobody chose a plane for the sketch: it has no normal, so `along` is not offered.
+                no_plane: bool,
+            },
             SketchProject {
                 bodies: bool,
                 projection_link: bool,
@@ -1788,6 +1797,22 @@ impl Dialog {
                 Dialog::new(
                     Kind::SketchIntersect { bodies, projection_link: true, construction },
                     vec![SelInput::new("ui.sketch_intersect_geometry", if bodies { BODIES } else { INTERSECT_GEOMETRY }, true).other_sketches()],
+                )
+            }
+            crate::sketch_tools::PROJECT_TO_SURFACE if crate::sketch3d::active(app) => {
+                let no_plane = crate::sketch3d::no_plane_chosen(app);
+                Dialog::new(
+                    Kind::SketchSurface {
+                        past_edge: crate::sketch_tools::surface_past_edge(),
+                        along: usize::from(no_plane || crate::sketch_tools::surface_along_curves()),
+                        no_plane,
+                    },
+                    vec![
+                        SelInput::new("sketch.surface.features", selection::SKETCH_LINES, true)
+                            .other_sketches()
+                            .tip("sketch.surface.pick_features_3d"),
+                        SelInput::new("sketch.surface.target_3d", FACES | PLANES, true).tip("sketch.surface.pick_target_3d"),
+                    ],
                 )
             }
             "sketch.project" => {
@@ -2831,6 +2856,8 @@ impl Dialog {
             Kind::Sheet(k) => return k.previews(),
             Kind::Surface(_) => return true,
             Kind::SketchModify(k) => return k.previews(),
+            // Nothing to show until there is a curve and somewhere to project it.
+            Kind::SketchSurface { .. } => return self.inputs.iter().all(|i| !i.items.is_empty()),
             Kind::Plastic(k) => return k.previews(),
             // Browser gear previews use the compute worker, including twisted teeth.
             Kind::Gear(_) => return true,
@@ -3441,6 +3468,14 @@ impl Dialog {
         if let Some(target) = self.reference_target(h) {
             return Some(target);
         }
+        // With a curve picked for Project to Surface, a click on a face is where to project it.
+        if matches!(self.kind, Kind::SketchSurface { .. })
+            && self.active == 0
+            && self.inputs.first().is_some_and(|i| !i.items.is_empty())
+            && let Hit::Face { body, index, point } = h
+        {
+            return Some(Sel::Face { body: body.clone(), index: *index, point: *point });
+        }
         // A plane while the profiles are still empty: a new sketch on it.
         if let Hit::Plane { name, feature, .. } = h
             && crate::command_sketch::plane_starts_sketch(self)
@@ -3871,6 +3906,9 @@ impl Dialog {
         }
         if matches!(self.kind, Kind::SketchModify(_)) && crate::sketch_modify_ui::from_other_sketch(s, &sel) {
             return;
+        }
+        if matches!(self.kind, Kind::SketchSurface { .. }) && self.active == 0 && matches!(sel, Sel::Face { .. }) {
+            self.active = 1;
         }
         // Move/Copy moves one kind at a time (`dialogs_move::admit`).
         let Some(sel) = crate::dialogs_move::admit(s, &mut *self, sel) else { return };
@@ -5569,6 +5607,7 @@ fn title(k: &Kind) -> &'static str {
         Kind::Sketch => "CREATE SKETCH",
         Kind::SketchIntersect { .. } => "INTERSECT",
         Kind::SketchProject { .. } => "PROJECT",
+        Kind::SketchSurface { .. } => "cmd.sketch_project_to_surface",
         Kind::Extrude { .. } => "EXTRUDE",
         Kind::Revolve { .. } => "REVOLVE",
         Kind::Fillet { chamfer: false, .. } => "FILLET",
@@ -7562,6 +7601,13 @@ pub(crate) fn error_rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog
                 return;
             }
             rect
+        } else if let Kind::SketchSurface { past_edge, .. } = &d.kind
+            && crate::sketch_tools::surface_missed(&error)
+        {
+            // The curves pass the face by: what to change, not a failure of the design.
+            let offer = !past_edge && crate::sketch_tools::surface_targets_refusal(sels(d, 1)).is_none();
+            let text = if offer { tr!("sketch.surface.misses_past_edge") } else { tr!("sketch.surface.misses") };
+            render_region(ui, [Field::content("surface_missed", Content::Error(text)).target("dialog:surface_missed")])
         } else if error == crate::hole_place::HELD_OFF_ITS_LINE {
             render_region(ui, [Field::hint("held_off_its_line", &shown_error(&error))])
         } else if context_refusal(app, d, &error) {
@@ -11340,6 +11386,11 @@ pub(crate) fn run_dialog(app: &mut SolveApp, d: &Dialog) -> Result<(), String> {
                 {
                     app.set_status(why, false);
                 }
+                if cmd == crate::sketch_tools::PROJECT_TO_SURFACE
+                    && let Some((what, warning)) = crate::sketch_tools::surface_left_out(&reply, sels(d, 1).len() > 1)
+                {
+                    app.set_localized_status(what, warning);
+                }
                 if matches!(cmd.as_str(), "sketch.intersect" | "sketch.project")
                     && let Some(what) = link_status(app, &cmd, &reply)
                 {
@@ -14132,6 +14183,12 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             let refs =
                 crate::tools::projection_preselection(sels(d, 0)).ok_or_else(|| "select geometry or bodies that can be projected".to_string())?;
             ("sketch.project", json!({"refs": refs, "projection_link": projection_link, "construction": construction}))
+        }
+        Kind::SketchSurface { past_edge, along, .. } => {
+            need(0, "sketch curves")?;
+            need(1, "a face or plane")?;
+            let targets = sels(d, 1);
+            (crate::sketch_tools::PROJECT_TO_SURFACE, crate::sketch_tools::surface_params(sels(d, 0), targets, *along == 1, *past_edge))
         }
         Kind::Sketch | Kind::Measure { .. } => return Ok(Vec::new()),
         Kind::Assembly(k) => return crate::dialogs_assembly::commands(app, k, &d.inputs),

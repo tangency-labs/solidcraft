@@ -40,6 +40,7 @@ pub(super) fn command(kind: &Kind) -> Option<&'static str> {
         Kind::EditInk(_) => Some(crate::brush_3d::EDIT),
         Kind::SketchIntersect { .. } => Some("sketch.intersect"),
         Kind::SketchProject { .. } => Some("sketch.project"),
+        Kind::SketchSurface { .. } => Some(crate::sketch_tools::PROJECT_TO_SURFACE),
         Kind::SketchModify(k) => Some(crate::sketch_modify_ui::command(k)),
         Kind::Text(_) => Some("sketch.edit_text"),
         Kind::TextMove(_) => Some("sketch.move"),
@@ -1131,6 +1132,38 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
                 if fixed_plane_offer(host, tr!("ui.sketch_use_fixed_plane_explained")) {
                     d.extra.insert("fixed_plane".into(), json!(true));
                 }
+            }
+        }
+        Kind::SketchSurface { past_edge, along, no_plane } => {
+            let (was_past, was_along) = (*past_edge, *along);
+            let directions = [tr!(app, "ui.project_surface_along_sketch"), tr!(app, "ui.project_surface_along_curves")];
+            // Off, with the reason, for targets the command would refuse with it.
+            let refused = crate::sketch_tools::surface_targets_refusal(crate::selection::items(&d.inputs, 1));
+            let mut off = false;
+            let mut fields = Vec::new();
+            if !*no_plane {
+                fields.push(
+                    Field::segments("surface_direction", "ui.direction", &mut *along, &directions, &[])
+                        .with_help(tr!(app, "ui.project_surface_direction_tip")),
+                );
+            }
+            fields.push(
+                Field::toggle(
+                    "surface_past_edge",
+                    tr!(app, "ui.project_surface_past_edge"),
+                    if refused.is_some() { &mut off } else { &mut *past_edge },
+                )
+                .enabled(refused.is_none())
+                .with_help(refused.unwrap_or_else(|| tr!(app, "ui.project_surface_past_edge_tip")))
+                .target("dialog:surface_past_edge"),
+            );
+            enter |= render(host, fields);
+            // Both are kept for the next time, as the tool on a planar sketch keeps them.
+            if was_past != *past_edge {
+                crate::sketch_tools::set_surface_past_edge(*past_edge);
+            }
+            if was_along != *along {
+                crate::sketch_tools::set_surface_along_curves(*along == 1);
             }
         }
         Kind::SketchIntersect { bodies, projection_link, construction } | Kind::SketchProject { bodies, projection_link, construction } => {
