@@ -91,7 +91,9 @@ fn rounded_corners(d: f64) -> f64 {
 
 /// A flat sheet with rounded outline corners, a side beside one moved in: the rounds are no bends,
 /// so the sheet takes the change. It has a flat pattern, and a flange made later on another edge
-/// builds on the moved sheet.
+/// builds on the moved sheet. That flange stays on the straight stretch under the top round (#28979):
+/// 50 − 6 = 44 long, so it weighs about 830 (it used to run onto the round and weigh over 900). Moving
+/// the far side must not change that weight.
 #[test]
 fn a_side_moved_beside_a_rounded_corner_stays_part_of_the_sheet() {
     // what the flange weighs, from the sheet with no side moved
@@ -113,7 +115,8 @@ fn a_side_moved_beside_a_rounded_corner_stays_part_of_the_sheet() {
         let (_, bent) = bends(&mut s);
         let more = bent - plain;
         let first = *flange.get_or_insert(more);
-        assert!(more > 900.0 && (more - first).abs() < 1e-3, "moved {d}: the flange weighs {more}, not {first}");
+        // ~830 on the 44 mm straight edge (#28979); same for every move of the far side.
+        assert!(more > 800.0 && more < 860.0 && (more - first).abs() < 1e-3, "moved {d}: the flange weighs {more}, not {first}");
     }
 }
 
