@@ -207,7 +207,7 @@ pub enum Asm {
         reason: String,
         /// The design the result is for: a result for a design since changed (undo, a script)
         /// is dropped, so its Mark intended and Unmark never act on pairs it no longer lists.
-        design: std::sync::Weak<solidcraft_engine::doc::Document>,
+        design: Design,
     },
     /// Socket Reach (#21884): a socket's space about a picked circular edge, and the parts in it.
     SocketReach {
@@ -222,7 +222,7 @@ pub enum Asm {
         /// The picks the result is for.
         of: Vec<Sel>,
         /// The design the result is for.
-        design: std::sync::Weak<solidcraft_engine::doc::Document>,
+        design: Design,
         /// The diameter, length and flip the result, or the check under way, is for.
         asked: (String, String, bool),
         check: Option<Check>,
@@ -231,12 +231,25 @@ pub enum Asm {
     Trace(Box<TraceForm>),
 }
 
+/// The design a check's result is for: the document, and the model's revision, since a move not
+/// yet captured, and putting it back, move parts while the document stays as it was.
+pub type Design = (std::sync::Weak<solidcraft_engine::doc::Document>, u64);
+
+fn design_now(app: &SolveApp) -> Design {
+    (std::sync::Arc::downgrade(&app.session.doc), app.session.model_revision())
+}
+
+/// Whether `design` is still the one on show.
+fn still_shown((doc, revision): &Design, app: &SolveApp) -> bool {
+    *revision == app.session.model_revision() && doc.upgrade().is_some_and(|d| std::sync::Arc::ptr_eq(&d, &app.session.doc))
+}
+
 /// Interference's check off the window thread: where it leaves its reply (the check's and the
 /// shared volumes' meshes), the design and the picks it checked, and when it started.
 #[derive(Clone, Debug)]
 pub struct Check {
     reply: std::sync::Arc<std::sync::Mutex<Option<(Value, Vec<Mesh>)>>>,
-    design: std::sync::Weak<solidcraft_engine::doc::Document>,
+    design: Design,
     of: Vec<Sel>,
     started: f64,
 }
@@ -663,7 +676,7 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
                 check: None,
                 pick: 0,
                 reason: String::new(),
-                design: std::sync::Weak::new(),
+                design: Default::default(),
             },
             vec![SelInput::new("Bodies (all if none)", crate::selection::BODY_OR_FEATURE, true)],
         ),
@@ -675,7 +688,7 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
                 result: None,
                 shown: Vec::new(),
                 of: Vec::new(),
-                design: std::sync::Weak::new(),
+                design: Default::default(),
                 asked: Default::default(),
                 check: None,
             },
@@ -2602,7 +2615,7 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Asm, inputs: &
                     // Done: shown unless the design changed meanwhile (a script, the control
                     // channel, undo). A poisoned lock (its thread panicked) leaves nothing.
                     Ok(Some((r, o))) => {
-                        if c.design.upgrade().is_some_and(|d| std::sync::Arc::ptr_eq(&d, &app.session.doc)) {
+                        if still_shown(&c.design, app) {
                             (*result, *overlaps, *of, *design) = (Some(r), o, c.of, c.design);
                         }
                         host.request_frame_after(std::time::Duration::ZERO);
@@ -2612,7 +2625,7 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Asm, inputs: &
             }
             // A result for a design since changed (undo, a script, an agent) is dropped with its
             // shapes, as Socket Reach's: Compute runs it again.
-            if result.is_some() && !design.upgrade().is_some_and(|d| std::sync::Arc::ptr_eq(&d, &app.session.doc)) {
+            if result.is_some() && !still_shown(design, app) {
                 (*result, *overlaps) = (None, Vec::new());
             }
             enter |= host.show([Field::expr("clearance", "Clearance", clearance, "")]);
@@ -2666,7 +2679,7 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Asm, inputs: &
                     }
                     // Shown unless the design changed meanwhile, as Interference's.
                     Ok(Some((r, m))) => {
-                        if c.design.upgrade().is_some_and(|d| std::sync::Arc::ptr_eq(&d, &app.session.doc)) {
+                        if still_shown(&c.design, app) {
                             (*result, *shown, *of, *design) = (Some(r), m, c.of, c.design);
                         }
                         host.request_frame_after(std::time::Duration::ZERO);
@@ -2679,7 +2692,7 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Asm, inputs: &
             // A result for other picks, another diameter, length or side, or a design since changed
             // (undo, a script, an agent) is not this socket's: dropped with its shapes, so the
             // dialog never shows it beside inputs it wasn't for.
-            let changed = !design.upgrade().is_some_and(|d| std::sync::Arc::ptr_eq(&d, &app.session.doc));
+            let changed = !still_shown(design, app);
             let stale = result.is_some() && (changed || *of != picked || *asked != (diameter.clone(), length.clone(), *flip));
             if stale {
                 (*result, *shown) = (None, Vec::new());
@@ -2719,7 +2732,7 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Asm, inputs: &
 /// Socket Reach's check for the picked edge, off the window thread as Interference's.
 fn socket_reach(app: &SolveApp, inputs: &[SelInput], diameter: &str, length: &str, flip: bool) -> Check {
     let picked: Vec<Sel> = inputs.iter().flat_map(|i| i.items.clone()).collect();
-    let check = Check { reply: Default::default(), design: std::sync::Arc::downgrade(&app.session.doc), of: picked, started: crate::now_ms() };
+    let check = Check { reply: Default::default(), design: design_now(app), of: picked, started: crate::now_ms() };
     let edge = inputs.first().and_then(|i| i.items.first()).and_then(|sel| match sel {
         Sel::Edge { point, .. } => Some(*point),
         _ => None,
@@ -2992,8 +3005,7 @@ fn fill_limits(doc: &solidcraft_engine::doc::Document, f: &mut JointForm, reply:
 /// thread, on a kernel thread, when the app runs commands there: a slow pair froze the window
 /// until the app was closed (#11483). Else at once.
 fn interference(app: &SolveApp, picked: &[Sel], clearance: &str) -> Check {
-    let check =
-        Check { reply: Default::default(), design: std::sync::Arc::downgrade(&app.session.doc), of: picked.to_vec(), started: crate::now_ms() };
+    let check = Check { reply: Default::default(), design: design_now(app), of: picked.to_vec(), started: crate::now_ms() };
     let names: Vec<String> = crate::dialogs::resolve_sel_body_names(&app.session.doc, &crate::open_meshing::session_world(&app.session), picked);
     if !picked.is_empty() && names.is_empty() {
         if let Ok(mut slot) = check.reply.lock() {
