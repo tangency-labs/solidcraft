@@ -1973,6 +1973,108 @@ fn scale_pull_changes_the_parameter_a_factor_names() {
     assert_eq!((grow(&h).as_str(), h.app.session.doc.features.len()), ("1.5", 1), "one Undo takes both back");
 }
 
+/// #41269: a parameter pulled and then typed over by a formula with it counts no more: the box
+/// shows what OK makes, from the value the design has. One that another factor still names stays.
+#[test]
+fn scale_box_and_ok_use_the_same_pulled_parameters() {
+    let window = || {
+        let mut h = scale_window(&[[0.0; 3]], Some(Vec3::ZERO), (1280.0, 720.0));
+        h.app.run("parameters.add", json!({"name": "grow", "expression": "1", "unit": ""})).unwrap();
+        h
+    };
+    let grow = |h: &Harness| h.app.session.doc.param("grow").unwrap().expr.clone();
+    let set = |h: &mut Harness, texts: [&str; 4]| {
+        let Some(Kind::Scale { factor, factor_x, factor_y, factor_z, .. }) = h.app.dialog.as_mut().map(|d| &mut d.kind) else {
+            panic!("not the Scale dialog")
+        };
+        for (field, text) in [factor, factor_x, factor_y, factor_z].into_iter().zip(texts) {
+            *field = text.into();
+        }
+        h.frames_after_preview(3);
+    };
+    let shown = |h: &Harness| crate::scale_handles::factors(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+
+    let mut h = window();
+    set(&mut h, ["grow", "1", "1", "1"]);
+    drag_grip(&mut h, "corner", FAR, FAR * 1.5);
+    assert_eq!(shown(&h), [1.5; 3]);
+    set(&mut h, ["grow * 2", "1", "1", "1"]);
+    assert_eq!(shown(&h), [2.0; 3]);
+    press_ok(&mut h);
+    assert_eq!(grow(&h), "1");
+    assert_scaled(&h, 0, 64_000.0, [0.0; 3], [40.0; 3]);
+
+    let mut h = window();
+    set_per_axis(&mut h);
+    set(&mut h, ["1", "grow", "grow * 2", "1"]);
+    let face = Vec3::new(20.0, 20.0, 10.0);
+    drag_grip(&mut h, "x", face, face + Vec3::X * 10.0);
+    assert_eq!(shown(&h), [1.5, 3.0, 1.0]);
+    press_ok(&mut h);
+    assert_eq!(grow(&h), "1.5");
+    assert_scaled(&h, 0, 36_000.0, [0.0; 3], [30.0, 60.0, 20.0]);
+}
+
+/// #41269: a parameter that also sizes the body the Scale starts from has no grip, by itself or
+/// through another one, new and in Edit Feature. One that only a later feature uses keeps it.
+#[test]
+fn scale_has_no_grip_for_a_parameter_that_moves_its_box() {
+    for size in ["20 mm * grow", "twice / 2"] {
+        let mut h = scale_window(&[[0.0; 3]], Some(Vec3::ZERO), (1280.0, 720.0));
+        h.app.run("parameters.add", json!({"name": "grow", "expression": "1", "unit": ""})).unwrap();
+        h.app.run("parameters.add", json!({"name": "twice", "expression": "40 mm * grow"})).unwrap();
+        let Some(Kind::Scale { factor, .. }) = h.app.dialog.as_mut().map(|d| &mut d.kind) else { panic!("not the Scale dialog") };
+        *factor = "grow".into();
+        h.frames_after_preview(3);
+        grip_at(&mut h, "corner");
+        press_ok(&mut h);
+        let [cube, scale] = [0, 1].map(|i| h.app.session.doc.features[i].id);
+        // Used by a later feature alone: the grip stays.
+        h.app.run("solid.box", json!({"length": size, "width": 5, "height": 5, "corner": [100, 0, 0], "operation": "new"})).unwrap();
+        h.app.dialog = Some(crate::dialogs::for_feature(&h.app, scale, None).unwrap());
+        h.frames_after_preview(4);
+        grip_at(&mut h, "corner");
+        h.app.dialog = None;
+        h.app.run("timeline.edit", json!({"feature": cube, "set": {"length": size}})).unwrap();
+        h.app.dialog = Some(crate::dialogs::for_feature(&h.app, scale, None).unwrap());
+        h.frames_after_preview(4);
+        assert!(h.at(&json!({"handle": "scale:corner"})).is_err(), "{size}: Edit Feature");
+        let Some(Kind::Scale { factor, .. }) = h.app.dialog.as_mut().map(|d| &mut d.kind) else { panic!("not the Scale dialog") };
+        *factor = "1.5".into();
+        h.frames_after_preview(3);
+        grip_at(&mut h, "corner");
+    }
+}
+
+/// #41269: the turned directions of an edited Scale count only while its factors differ, as in the
+/// result: the grips stand on the faces of the box it has then, and move when that changes.
+#[test]
+fn scale_box_turns_only_while_the_factors_differ() {
+    let mut h = scale_window(&[[0.0; 3]], Some(Vec3::ZERO), (1280.0, 720.0));
+    set_per_axis(&mut h);
+    let Some(Kind::Scale { factor_x, .. }) = h.app.dialog.as_mut().map(|d| &mut d.kind) else { panic!("not the Scale dialog") };
+    *factor_x = "2".into();
+    press_ok(&mut h);
+    let id = h.app.session.doc.features.last().unwrap().id;
+    let (sin, cos) = (0.6, 0.8);
+    let turn = json!([[cos, sin, 0.0, 0.0], [-sin, cos, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]]);
+    h.app.run("timeline.edit", json!({"feature": id, "set": {"turn": turn}})).unwrap();
+    h.app.dialog = Some(crate::dialogs::for_feature(&h.app, id, None).unwrap());
+    h.frames_after_preview(4);
+    let mut x_grip = |x: &str| {
+        let Some(Kind::Scale { factor_x, .. }) = h.app.dialog.as_mut().map(|d| &mut d.kind) else { panic!("not the Scale dialog") };
+        *factor_x = x.into();
+        h.frames_after_preview(3);
+        let at = grip_at(&mut h, "x");
+        let shown = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
+        // From the corner it is scaled about: the middle of the cube's own X face.
+        at.distance(shown.to_screen(Vec3::new(20.0, 10.0, 10.0)).unwrap())
+    };
+    assert!(x_grip("1") < 0.5, "three factors of 1 are a uniform scale");
+    assert!(x_grip("1.05") > 5.0, "along the turned directions");
+    assert!(x_grip("1") < 0.5, "and back");
+}
+
 /// #41269: seen along its line, the grip still pulls: up and to the left on screen grows, as for a
 /// head-on Move arrow.
 #[test]

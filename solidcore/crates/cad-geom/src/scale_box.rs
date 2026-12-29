@@ -10,8 +10,8 @@ use crate::{Aabb3, vec_geom::Vec3Geom};
 /// A distance under this share of the box's size counts as none: a base point worked out from a
 /// face's boundary lies on that face to rounding.
 const NONE: f64 = 1e-9;
-/// The greatest factor a pull stops at.
-const GREATEST: f64 = 1e5;
+/// A factor stays below this, as a Scale takes it. A pull stops one step short.
+const LIMIT: f64 = 1e6;
 /// What a free pull is rounded to.
 const FREE_STEP: f64 = 1e-3;
 
@@ -142,9 +142,10 @@ impl Grip {
         let step = step
             .filter(|step| step.is_finite() && *step > 0.0)
             .unwrap_or(FREE_STEP);
+        let greatest = LIMIT - step;
         let wanted = distance / self.reach;
         if !wanted.is_finite() {
-            return if distance > 0.0 { GREATEST } else { step };
+            return if distance > 0.0 { greatest } else { step };
         }
         // Counted in steps to the unit, so that 30 steps of 0.05 are 1.5 and not its neighbour.
         let per_unit = (1.0 / step).round();
@@ -153,7 +154,7 @@ impl Grip {
         } else {
             (wanted / step).round() * step
         };
-        stepped.clamp(step, GREATEST)
+        stepped.min(greatest).max(step)
     }
 }
 
@@ -235,6 +236,17 @@ mod tests {
         assert!(point.grip(Pull::Corner, [1.0; 3]).is_none());
     }
 
+    /// A Scale takes every factor below a million: a small pull at a large one is a small change,
+    /// and none reaches the limit.
+    #[test]
+    fn a_small_pull_at_a_large_factor_is_a_small_change() {
+        let b = boxed([0.0; 3], [20.0; 3], [0.0; 3]);
+        let grip = b.grip(Pull::Face(0), [200_000.0, 1.0, 1.0]).unwrap();
+        assert_eq!(grip.factor(20.0 * 200_000.0 + 2.0, STEP), 200_000.1);
+        assert_eq!(grip.factor(20.0 * 1e6, STEP), 999_999.95);
+        assert_eq!(grip.factor(20.0 * 1e6, None), 999_999.999);
+    }
+
     /// No pull reaches zero, a negative factor or a number that is not finite.
     #[test]
     fn a_factor_is_never_zero_or_negative() {
@@ -245,8 +257,8 @@ mod tests {
             let free = grip.factor(distance, None);
             assert!(free > 0.0 && free < 0.05, "{distance}: {free}");
         }
-        assert_eq!(grip.factor(f64::INFINITY, STEP), GREATEST);
-        assert_eq!(grip.factor(1e300, None), GREATEST);
+        assert_eq!(grip.factor(f64::INFINITY, STEP), 999_999.95);
+        assert_eq!(grip.factor(1e300, None), 999_999.999);
     }
 
     #[test]

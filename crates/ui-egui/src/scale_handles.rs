@@ -7,7 +7,8 @@
 //! A pull writes the window's factor, in steps of 0.05 or, with the free-drag key held, freely.
 //! A factor that only names a parameter keeps the name: the pull changes the parameter, which the
 //! window holds until OK sets it with the scale in one undo step ([`add_parameters`]) and Cancel
-//! drops. A formula has no grip, as a pull could only replace it.
+//! drops. A formula has no grip, as a pull could only replace it. Nor has a parameter that also
+//! sizes or places something the Scale starts from ([`moves_the_box`]).
 //!
 //! The box, the grips and the factor a pull gives are worked out by [`cad_geom::scale_box`], in
 //! the frame the engine scales the bodies in.
@@ -21,7 +22,9 @@ use serde_json::{Map, Value, json};
 use solidcraft_engine::Sel;
 use solidcraft_engine::doc::construct::GeoRef;
 use solidcraft_engine::doc::expr::{Kind as ValueKind, is_bare_number};
-use solidcraft_engine::doc::{BodyName, Document, FeatureKind, IDENTITY, Mat, ModelState, apply_point, apply_vector, mat_inverse, mat_mul};
+use solidcraft_engine::doc::{
+    BodyName, Document, FeatureKind, IDENTITY, Mat, ModelState, ParamUser, apply_point, apply_vector, mat_inverse, mat_mul,
+};
 use solidcraft_kernel::api::Vec3;
 use solidcraft_theme::Tokens;
 use std::sync::Weak;
@@ -46,12 +49,18 @@ pub(crate) struct ScaleGrips {
     /// Where a press takes a grip, from the last frame drawn: navigation leaves those alone.
     grips: Vec<egui::Rect>,
     drag: Option<Drag>,
+    /// Whether each parameter asked about moves the box, while the design stays the same.
+    movers: Option<(Weak<Document>, Vec<(String, bool)>)>,
 }
 
 /// A pull in progress.
 #[derive(Clone, Debug)]
 struct Drag {
     pull: Pull,
+    /// The grip and its axes where it was taken: the pull goes along that line to its end, though
+    /// the box may turn while it lasts, or its other sides move.
+    grip: Grip,
+    axes: Mat,
     /// Where it was pressed, and how far past the grip along its line that was: the grip follows
     /// the pointer from there instead of jumping onto it.
     press: Pos2,
@@ -81,7 +90,7 @@ struct Source {
     bodies: Vec<String>,
     base: Option<Sel>,
     kept: [Option<Value>; 2],
-    per_axis: bool,
+    turn: Option<Mat>,
 }
 
 impl Source {
@@ -91,7 +100,7 @@ impl Source {
             && self.bodies == other.bodies
             && self.base == other.base
             && self.kept == other.kept
-            && self.per_axis == other.per_axis
+            && self.turn == other.turn
     }
 }
 
@@ -140,9 +149,12 @@ fn texts(kind: &Kind) -> Option<(bool, [&str; 3])> {
     }
 }
 
-/// The value the grips gave parameter `name`, not in the design yet.
-fn pending<'a>(extra: &'a Map<String, Value>, name: &str) -> Option<&'a str> {
-    extra.get(PARAMETERS)?.get(name)?.as_str()
+/// The values the grips gave parameters, not in the design yet: those the window's factors still
+/// name. The box is drawn with these and OK sends these, so both always show the same. A value
+/// whose name was typed over, as by `p * 2`, counts no more.
+fn pulled_parameters(d: &Dialog) -> Map<String, Value> {
+    let Some((held, (_, names))) = d.extra.get(PARAMETERS).and_then(Value::as_object).zip(texts(&d.kind)) else { return Map::new() };
+    names.iter().filter_map(|name| Some((name.trim().to_string(), held.get(name.trim())?.clone()))).collect()
 }
 
 /// The user parameter whose name is all of `text`, where it holds a plain number: what a pull may
@@ -152,13 +164,72 @@ fn parameter<'a>(doc: &'a Document, text: &str) -> Option<&'a str> {
     (!p.model && p.kind() == ValueKind::Unitless && is_bare_number(&p.expr)).then_some(p.name.as_str())
 }
 
-/// The value of factor `text` with the grips' parameters as they are pulled. `None` where the
-/// Scale would refuse it.
-fn factor(doc: &Document, extra: &Map<String, Value>, text: &str) -> Option<f64> {
+/// Whether the parameter `name` changes what the Scale starts from: a feature before it, or where
+/// a body stands. The box is worked out from the design as it is, and to compute those features
+/// again for each move of a pull would be far too slow, so such a parameter has no grip: a pull
+/// would show a box that OK does not make.
+fn moves_the_box(doc: &Document, edited: Option<u64>, name: &str) -> bool {
+    let place = |id: u64| doc.features.iter().position(|f| f.id == id);
+    // A new one goes where the history stands.
+    let scale = edited.and_then(place).or(doc.marker).unwrap_or(doc.features.len());
+    let before = |id: u64| place(id).is_some_and(|at| at < scale);
+    let mut open = vec![name.to_string()];
+    let mut seen = std::collections::BTreeSet::new();
+    while let Some(name) = open.pop() {
+        for user in doc.param_readers(&name) {
+            let moves = match user {
+                // A feature's own named input, or a parameter that uses this one.
+                ParamUser::Parameter { name } => {
+                    let own = doc.features.iter().find(|f| f.param_names.contains(&name)).is_some_and(|f| before(f.id));
+                    if seen.insert(name.clone()) {
+                        open.push(name);
+                    }
+                    own
+                }
+                ParamUser::Feature { feature, .. } | ParamUser::Dimension { feature, .. } => before(feature),
+                ParamUser::Joint { .. }
+                | ParamUser::Occurrence { .. }
+                | ParamUser::Mirror { .. }
+                | ParamUser::Rule { .. }
+                | ParamUser::Weld { .. } => true,
+                ParamUser::Configuration { .. }
+                | ParamUser::Quantity { .. }
+                | ParamUser::PartNumber { .. }
+                | ParamUser::Canvas { .. }
+                | ParamUser::Section { .. } => false,
+            };
+            if moves {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// [`moves_the_box`], worked out once for each parameter while the design stays the same.
+fn moves(app: &SolveApp, d: &mut Dialog, name: &str) -> bool {
+    let doc = &app.session.doc;
+    let design = std::sync::Arc::downgrade(doc);
+    let edited = d.editing.map(|(id, _)| id);
+    let (known, answers) = d.scale_grips.movers.get_or_insert_with(|| (design.clone(), Vec::new()));
+    if !Weak::ptr_eq(known, &design) {
+        (*known, *answers) = (design, Vec::new());
+    }
+    if let Some((_, answer)) = answers.iter().find(|(known, _)| known == name) {
+        return *answer;
+    }
+    let answer = moves_the_box(doc, edited, name);
+    answers.push((name.to_string(), answer));
+    answer
+}
+
+/// The value of factor `text` with the parameters `pulled` ([`pulled_parameters`]). `None` where
+/// the Scale would refuse it.
+fn factor(doc: &Document, pulled: &Map<String, Value>, text: &str) -> Option<f64> {
     let text = text.trim();
-    let value = match extra.get(PARAMETERS).and_then(Value::as_object).filter(|changed| !changed.is_empty()) {
+    let value = match Some(pulled).filter(|changed| !changed.is_empty()) {
         _ if is_bare_number(text) => doc.eval(text, ValueKind::Unitless),
-        Some(_) if let Some(value) = pending(extra, text) => doc.eval(value, ValueKind::Unitless),
+        Some(changed) if let Some(value) = changed.get(text).and_then(Value::as_str) => doc.eval(value, ValueKind::Unitless),
         // A formula may use a parameter that was pulled, through others too.
         Some(changed) => {
             let mut doc = doc.clone();
@@ -175,19 +246,18 @@ fn factor(doc: &Document, extra: &Map<String, Value>, text: &str) -> Option<f64>
 }
 
 /// All three factors, the same one three times for a uniform scale.
-fn factors(app: &SolveApp, d: &Dialog) -> Option<[f64; 3]> {
+pub(crate) fn factors(app: &SolveApp, d: &Dialog) -> Option<[f64; 3]> {
     let (_, [x, y, z]) = texts(&d.kind)?;
-    let read = |text| factor(&app.session.doc, &d.extra, text);
+    let pulled = pulled_parameters(d);
+    let read = |text| factor(&app.session.doc, &pulled, text);
     Some([read(x)?, read(y)?, read(z)?])
 }
 
 /// The parameters the grips changed that the window's factors still name, set after the Scale's
 /// own command: OK runs both as one undo step, and the preview shows both.
 pub(crate) fn add_parameters(d: &Dialog, commands: &mut Vec<(String, Value)>) {
-    let Some((_, names)) = texts(&d.kind).filter(|_| !commands.is_empty()) else { return };
-    let changes: Map<String, Value> =
-        names.iter().filter_map(|name| Some((name.trim().to_string(), json!(pending(&d.extra, name.trim())?)))).collect();
-    if !changes.is_empty() {
+    let changes = pulled_parameters(d);
+    if !changes.is_empty() && !commands.is_empty() {
         commands.push(("parameters.change".into(), json!({"changes": changes})));
     }
 }
@@ -214,12 +284,18 @@ fn write(doc: &Document, d: &mut Dialog, pull: Pull, value: f64) {
     }
 }
 
-/// The box and where it stands, worked out again when the picks, the base point, the type or the
-/// model changed.
-fn stand(app: &SolveApp, d: &mut Dialog, per_axis: bool) -> Option<Stand> {
+/// The box and where it stands at `factors`, worked out again when the picks, the base point, the
+/// directions or the model changed.
+fn stand(app: &SolveApp, d: &mut Dialog, factors: [f64; 3]) -> Option<Stand> {
     let model = match d.editing {
         Some((id, _)) => app.session.model.state_before(id),
         None => app.session.model.state(),
+    };
+    // An edited Scale by different factors keeps the directions it was made with. As in the engine
+    // they count only while the factors differ: three that are the same are a uniform scale.
+    let turn = match d.editing.and_then(|(id, _)| app.session.doc.feature(id)).map(|f| &f.kind) {
+        Some(FeatureKind::Scale { turn, .. }) if factors != [factors[0]; 3] => *turn,
+        _ => None,
     };
     let from = Source {
         model: std::sync::Arc::downgrade(&model),
@@ -227,7 +303,7 @@ fn stand(app: &SolveApp, d: &mut Dialog, per_axis: bool) -> Option<Stand> {
         bodies: crate::dialogs_move::bodies_of(app, d),
         base: crate::selection::items(&d.inputs, 1).first().cloned(),
         kept: ["origin", "about"].map(|key| d.extra.get(key).cloned()),
-        per_axis,
+        turn,
     };
     if let Some(placed) = d.scale_grips.placed.as_ref().filter(|placed| placed.from.same(&from)) {
         return placed.stand;
@@ -246,12 +322,8 @@ fn find_stand(app: &SolveApp, d: &Dialog, model: &ModelState, from: &Source) -> 
     let (.., frame) = placed(from.bodies.first()?)?;
     let bodies = from.bodies.iter().map(|name| placed(name).filter(|(.., m)| m == frame).map(|(_, source, ..)| BodyName(source.clone())));
     let bodies = bodies.collect::<Option<Vec<_>>>()?;
-    // An edited Scale by different factors keeps the directions it was made with.
     let edited = d.editing.and_then(|(id, _)| session.doc.feature(id));
-    let turn = match edited.map(|f| &f.kind) {
-        Some(FeatureKind::Scale { turn, .. }) if from.per_axis => *turn,
-        _ => None,
-    };
+    let turn = from.turn;
     let bounds = solidcraft_engine::doc::bodies_box(model, &bodies, turn.as_ref()).ok()?;
     let axes = turn.map_or(*frame, |turn| mat_mul(frame, &turn));
     // A point of the bodies' own frame, and one of the world, along the box's axes.
@@ -290,8 +362,11 @@ fn head_on(proj: &Proj, axes: &Mat, grip: &Grip) -> Option<f64> {
 /// Draw the box and its grips, and take their pulls.
 pub(crate) fn show(app: &SolveApp, ui: &egui::Ui, painter: &egui::Painter, proj: &Proj, d: &mut Dialog) {
     d.scale_grips.grips.clear();
-    let shown = texts(&d.kind).map(|(per_axis, _)| per_axis).and_then(|per_axis| Some((per_axis, stand(app, d, per_axis)?, factors(app, d)?)));
-    let Some((per_axis, Stand { axes, shape }, before)) = shown else {
+    let shown = texts(&d.kind).map(|(per_axis, fields)| (per_axis, fields.map(|text| text.trim().to_string()))).and_then(|(per_axis, fields)| {
+        let before = factors(app, d)?;
+        Some((per_axis, fields, stand(app, d, before)?, before))
+    });
+    let Some((per_axis, fields, Stand { axes, shape }, before)) = shown else {
         d.scale_grips.drag = None;
         return;
     };
@@ -300,13 +375,17 @@ pub(crate) fn show(app: &SolveApp, ui: &egui::Ui, painter: &egui::Painter, proj:
     } else {
         &[(Pull::Corner, 0, "scale:corner")]
     };
+    let fields = fields.map(|text| {
+        let named = parameter(&app.session.doc, &text).map(str::to_string);
+        let pulls = named.as_ref().map_or_else(|| is_bare_number(&text), |name| !moves(app, d, name));
+        (named, pulls)
+    });
     // The grips a press can take, at the factors the window has.
     let grips: Vec<_> = pulls
         .iter()
         .filter_map(|&(pull, field, name)| {
-            let text = texts(&d.kind)?.1[field].trim().to_string();
-            let named = parameter(&app.session.doc, &text).map(str::to_string);
-            if named.is_none() && !is_bare_number(&text) {
+            let (named, pulls) = fields.get(field)?.clone();
+            if !pulls {
                 return None;
             }
             let grip = shape.grip(pull, before)?;
@@ -331,7 +410,7 @@ pub(crate) fn show(app: &SolveApp, ui: &egui::Ui, painter: &egui::Painter, proj:
                 let head_on = head_on(proj, &axes, grip).map(|mm| (start, mm));
                 let gap = if head_on.is_some() { 0.0 } else { pointer(proj, &axes, grip, press)? - start };
                 let before = Box::new((d.kind.clone(), d.extra.clone()));
-                Some(Drag { pull: *pull, press, gap, head_on, moved: false, before, cancelled: false })
+                Some(Drag { pull: *pull, grip: *grip, axes, press, gap, head_on, moved: false, before, cancelled: false })
             });
         }
         if !(r.dragged() || r.drag_stopped()) {
@@ -353,12 +432,13 @@ pub(crate) fn show(app: &SolveApp, ui: &egui::Ui, painter: &egui::Painter, proj:
         if !drag.moved {
             continue;
         }
+        let (grip, axes) = (drag.grip, drag.axes);
         let distance = match drag.head_on {
             Some((start, mm)) => {
                 let pixels = solidcraft_kernel::form_maths::pixel_component((at - drag.press).into(), crate::gizmo::HEAD_ON.into());
                 Some(start + f64::from(pixels) * mm)
             }
-            None => pointer(proj, &axes, grip, at).map(|t| t - drag.gap),
+            None => pointer(proj, &axes, &grip, at).map(|t| t - drag.gap),
         };
         if let Some(distance) = distance {
             let step = (!crate::tool_modifiers::manipulator_free()).then_some(STEP);
@@ -375,6 +455,8 @@ pub(crate) fn show(app: &SolveApp, ui: &egui::Ui, painter: &egui::Painter, proj:
 
     // Drawn at the factors the pull just gave.
     let now = factors(app, d).unwrap_or(before);
+    let Stand { axes, shape } = stand(app, d, now).unwrap_or(Stand { axes, shape });
+    let pulled_to = pulled_parameters(d);
     let t = Tokens::get();
     let line = Stroke::new(1.0, t.accent);
     for [a, b] in shape.edges(now).into_iter().flatten() {
@@ -391,7 +473,7 @@ pub(crate) fn show(app: &SolveApp, ui: &egui::Ui, painter: &egui::Painter, proj:
         crate::scenario::publish_handle(name, at);
         // The factor beside the grip while it is pulled. A parameter's stays: the window shows
         // only its name, which says nothing of a value that is not in the design yet.
-        let changed = named.as_deref().filter(|name| pending(&d.extra, name).is_some());
+        let changed = named.as_deref().filter(|name| pulled_to.contains_key(*name));
         if pulled == Some(*pull) || changed.is_some() {
             let factor = now[*field];
             let words = named.as_ref().map_or_else(|| factor.to_string(), |name| format!("{name} = {factor}"));
