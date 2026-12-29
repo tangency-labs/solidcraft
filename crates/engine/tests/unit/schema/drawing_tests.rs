@@ -55,6 +55,7 @@ fn schemas_and_the_key_check_agree() {
         "profile",
         "projection",
         "revision_numbering",
+        "show_units",
         "tangent_edges",
         "text_height",
         "units",

@@ -1755,6 +1755,22 @@ fn changing_the_second_unit_draws_the_dimensions_again() {
     run(&mut s, "drawing.set", json!({"alternate_unit": null}));
     assert_eq!(bytes(&settled(&mut s, sheet).scene), bytes(&one.scene), "and back");
 }
+
+/// Showing the units (#34893) draws the sheet's dimensions again, as a fresh sheet draws them, and
+/// hiding them draws them as they were.
+#[test]
+fn showing_the_units_draws_the_dimensions_again() {
+    let (mut s, sheet, [front, _]) = front_and_top();
+    run(&mut s, "drawing.dimension.add", json!({"view": ids::encode(front), "kind": {"length": {"edge": [50, 0, 20]}}}));
+    let alone = settled(&mut s, sheet);
+    run(&mut s, "drawing.set", json!({"show_units": true}));
+    let shown = settled(&mut s, sheet);
+    assert_ne!(bytes(&shown.scene), bytes(&alone.scene), "the sheet was drawn again");
+    assert_eq!(bytes(&shown.scene), bytes(&built(&s, sheet).scene), "as a fresh sheet draws it");
+    run(&mut s, "drawing.set", json!({"show_units": false}));
+    assert_eq!(bytes(&settled(&mut s, sheet).scene), bytes(&alone.scene), "and back");
+}
+
 /// A view drawn again takes its dimensions with it, through the view's job: that read asks for a
 /// font too, as the window's other reads do, so a step never waits for the search. The character is
 /// this test's alone.

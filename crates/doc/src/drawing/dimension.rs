@@ -112,7 +112,8 @@ use super::{Drawing, Units, add_by_id, in_id_order, require};
 use crate::config::MAX_REFERENCE_NAME_BYTES;
 use crate::construct::{MAX_VERTEX_EDGES, point_tolerance, shared_ends};
 use crate::display_units::{
-    AlternateLengthText, AlternatePlacement, AlternateUnit, NumberFormat, Shown, alternate_length, decimal_text, format_value, unit_scale,
+    AlternateLengthText, AlternatePlacement, AlternateUnit, NumberFormat, Shown, alternate_length, decimal_text, dimension_unit_mark, format_value,
+    unit_scale,
 };
 use crate::expr;
 use crate::format::MAX_REAL;
@@ -241,6 +242,21 @@ fn length_in_format(mm: f64, units: &str, decimals: u8, format: LengthFormat, nu
         return text;
     }
     rounded_as_asked(mm, expr::Kind::Length, unit, decimals, value, number)
+}
+
+/// What a drawing that shows its units ([`Drawing::show_units`]) writes after a length in `units` and
+/// `format`: a space and the unit's sign, as in `80 mm`. Nothing for a drawing that doesn't.
+fn unit_after(drawing: &Drawing, units: &str, format: LengthFormat) -> String {
+    if !drawing.show_units {
+        return String::new();
+    }
+    // Every format is named, so one that writes its own marks (10' 3") says that it takes no more.
+    match format {
+        LengthFormat::Decimal | LengthFormat::FractionalInch { .. } => {
+            let mark = dimension_unit_mark(expr::Kind::Length, units, units, true).ok().flatten();
+            mark.map(|mark| format!(" {mark}")).unwrap_or_default()
+        }
+    }
 }
 
 /// What a reading says: `value`, in model millimetres or radians for an angle, in `units` with
@@ -1319,7 +1335,8 @@ pub struct Resolved {
     /// or SØ for a sphere's). `None` with neither, and for a chain, which shows its members'.
     pub text: Option<String>,
     /// Its measured number as it reads with no text of its own (R, the diameter sign and the
-    /// degree sign included), whenever it was measured; none for a chain.
+    /// degree sign included, and the unit where the drawing shows it), whenever it was measured; none
+    /// for a chain.
     pub number: Option<String>,
     /// What its number is, whenever it was measured, a chain's members aside: a sphere's says
     /// whether it is drawn as a diameter or a radius.
@@ -3281,16 +3298,19 @@ impl<'a> Lookup<'a> {
         let measured = found.as_ref().map(|f| f.measured);
         let label = found.as_ref().and_then(|f| f.label.or_else(|| label_of(&d.kind)));
         let second = |mm: f64| alternate.and_then(|alternate| second_value(mm, units, alternate, &rules));
+        let unit = unit_after(drawing, units, format);
         let length = |m: Measured| {
-            let mut text = profiled_label(LabelKind::Length, m.value, units, d.decimals, format, rules);
+            let mut text = profiled_label(LabelKind::Length, m.value, units, d.decimals, format, rules) + &unit;
             if let Some(second) = second(m.value) {
                 second.push_to(&mut text);
             }
             text
         };
-        let number = measured.zip(label).map(|(m, kind)| profiled_label(kind, m.value, units, d.decimals, format, rules));
+        let bare = measured.zip(label).map(|(m, kind)| profiled_label(kind, m.value, units, d.decimals, format, rules));
+        let unit = if label == Some(LabelKind::Angle) { "" } else { unit.as_str() };
+        let number = bare.as_ref().map(|bare| format!("{bare}{unit}"));
         let (members, points, reach, exact) = found.map_or_else(Default::default, |f| (f.members, f.points, f.reach, f.exact));
-        let (mut text, tolerance, mut warnings) = resolve_display(d, measured, label, number.as_deref(), units, format);
+        let (mut text, tolerance, mut warnings) = resolve_display(d, measured, label, bare.as_deref(), unit, units, format);
         // The second unit goes on a length the text shows: never an angle or a text that hides
         // the number. With a tolerance it shows the limits it allows, after or under the whole text.
         let mut tolerance = tolerance;
@@ -5057,17 +5077,22 @@ pub fn in_role(role: DimensionRole, text: String) -> String {
 }
 
 /// Formats `d`'s displayed text, optional structured ISO 129-1 tolerance layout, and any warnings
-/// from `measured` and `label` in `units`.
+/// from `measured` and `label` in `units`. `after` is what follows its `bare` number, the unit's sign
+/// ([`unit_after`]): it stands once, after a numeric tolerance (`80 ±0.1 mm`) and before a fit
+/// (`80 mm H7`).
 fn resolve_display(
     d: &Dimension,
     measured: Option<Measured>,
     label: Option<LabelKind>,
-    number: Option<&str>,
+    bare: Option<&str>,
+    after: &str,
     units: &str,
     format: LengthFormat,
 ) -> (Option<String>, Option<ResolvedTolerance>, Vec<String>) {
+    let number = bare.map(|bare| format!("{bare}{after}"));
+    let number = number.as_deref();
     let plain_fallback = || d.override_text.as_deref().map_or_else(|| number.map(str::to_string), |t| Some(text_shown(t, number)));
-    let (Some(m), Some(kind), Some(num_str), Some(tol)) = (measured, label, number, d.tolerance.as_ref()) else {
+    let (Some(m), Some(kind), Some(num_str), Some(tol)) = (measured, label, bare, d.tolerance.as_ref()) else {
         return (plain_fallback(), None, Vec::new());
     };
     if d.override_text.as_deref().is_some_and(|t| !text_shows_value(t)) {
@@ -5086,7 +5111,7 @@ fn resolve_display(
     let mut warnings = Vec::new();
     match tol {
         DimensionTolerance::Fit { fit } => {
-            let core = format!("{num_str} {fit}");
+            let core = format!("{num_str}{after} {fit}");
             (Some(wrap_override(&core)), Some(ResolvedTolerance::Inline(fit.clone())), warnings)
         }
         DimensionTolerance::PlusMinus { plus, minus } => {
@@ -5128,26 +5153,26 @@ fn resolve_display(
             }
             match formatted.tolerance {
                 ToleranceText::Symmetric(sym) => {
-                    let sym = format!("{sym}{suffix}");
+                    let sym = format!("{sym}{suffix}{after}");
                     let core = format!("{num_str} {sym}");
                     (Some(wrap_override(&core)), Some(ResolvedTolerance::Inline(sym)), warnings)
                 }
                 ToleranceText::Stacked { upper, lower } => {
                     let upper = if upper == "0" { upper } else { format!("{upper}{suffix}") };
                     let lower = if lower == "0" { lower } else { format!("{lower}{suffix}") };
-                    let core = format!("{num_str} {upper}/{lower}");
+                    let core = format!("{num_str} {upper}/{lower}{after}");
                     match d.override_text.as_deref() {
                         Some(tpl) => match split_single_value_template(tpl) {
                             Some((pre, post)) => (
                                 Some(format!("{pre}{core}{post}")),
-                                Some(ResolvedTolerance::Stacked { before: format!("{pre}{num_str}"), upper, lower, after: post }),
+                                Some(ResolvedTolerance::Stacked { before: format!("{pre}{num_str}"), upper, lower, after: format!("{after}{post}") }),
                                 warnings,
                             ),
                             None => (Some(text_shown(tpl, Some(&core))), None, warnings),
                         },
                         None => (
                             Some(core),
-                            Some(ResolvedTolerance::Stacked { before: num_str.to_string(), upper, lower, after: String::new() }),
+                            Some(ResolvedTolerance::Stacked { before: num_str.to_string(), upper, lower, after: after.to_string() }),
                             warnings,
                         ),
                     }
@@ -5169,19 +5194,24 @@ fn resolve_display(
             };
             let upper_s = format!("{upper_str}{suffix}");
             let lower_s = format!("{lower_str}{suffix}");
-            let core = format!("{prefix}{upper_s}/{prefix}{lower_s}");
+            let core = format!("{prefix}{upper_s}/{prefix}{lower_s}{after}");
             match d.override_text.as_deref() {
                 Some(tpl) => match split_single_value_template(tpl) {
                     Some((pre, post)) => (
                         Some(format!("{pre}{core}{post}")),
-                        Some(ResolvedTolerance::Limits { before: format!("{pre}{prefix}"), upper: upper_s, lower: lower_s, after: post }),
+                        Some(ResolvedTolerance::Limits {
+                            before: format!("{pre}{prefix}"),
+                            upper: upper_s,
+                            lower: lower_s,
+                            after: format!("{after}{post}"),
+                        }),
                         warnings,
                     ),
                     None => (Some(text_shown(tpl, Some(&core))), None, warnings),
                 },
                 None => (
                     Some(core),
-                    Some(ResolvedTolerance::Limits { before: prefix.to_string(), upper: upper_s, lower: lower_s, after: String::new() }),
+                    Some(ResolvedTolerance::Limits { before: prefix.to_string(), upper: upper_s, lower: lower_s, after: after.to_string() }),
                     warnings,
                 ),
             }
