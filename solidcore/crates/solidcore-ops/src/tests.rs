@@ -563,6 +563,46 @@ fn patches_double_a_sheet_only_where_they_close_all_of_it_in_one_plane() {
     assert_eq!(check(&flat, &halves, &[&planar, &fill]), None);
 }
 
+/// A flat net is a plane also where its derivatives give no normal at the middle of its range
+/// (#39294): along u the quadratic x = 20 u (1 - u) turns back there, and the cubic
+/// x = 10 + 10 (2 u - 1)^3 comes to a stop on its way. With one control point off the plane the
+/// surface leaves it, and the sheet is not flat.
+#[test]
+fn a_flat_net_with_no_normal_in_its_middle_is_a_doubled_sheet() {
+    use crate::record_check::sheet_doubled_by;
+    use solidcore_record::brep::{Curve, Surface};
+
+    all_fixes();
+    let side = |y: f64| Curve::Spline {
+        knots: vec![0.0, 0.0, 1.0, 1.0],
+        points: vec![[0.0, y, 10.0], [20.0, y, 10.0]],
+    };
+    let fill = crate::surface::ruled(&side(0.0), &side(20.0), false).unwrap();
+    assert_eq!(fill.faces.len(), 1);
+    let rim: Vec<usize> = (0..fill.edges.len()).collect();
+    for columns in [&[0.0, 10.0, 0.0][..], &[0.0, 20.0, 0.0, 20.0]] {
+        let doubled = |lift: f64| {
+            let mut points: Vec<Vec<_>> = columns
+                .iter()
+                .map(|&x| [0.0, 10.0, 20.0].map(|y| [x, y, 10.0]).to_vec())
+                .collect();
+            points[1][1][2] += lift;
+            let mut sheet = fill.clone();
+            sheet.faces[0].surface = Surface::Spline {
+                u_knots: [vec![0.0; columns.len()], vec![1.0; columns.len()]].concat(),
+                v_knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+                points,
+            };
+            sheet.faces[0].nurbs = None;
+            sheet.faces[0].domain = [[0.0, 1.0]; 2];
+            let (lo, hi) = ([0.0; 3], [20.0, 20.0, 10.0]);
+            sheet_doubled_by(&sheet, std::slice::from_ref(&rim), &[&fill], lo, hi).unwrap()
+        };
+        assert_eq!(doubled(0.0), Some(vec![0]), "{columns:?}");
+        assert_eq!(doubled(0.01), None, "{columns:?}");
+    }
+}
+
 #[test]
 fn a_box_has_no_flat_corners() {
     all_fixes();

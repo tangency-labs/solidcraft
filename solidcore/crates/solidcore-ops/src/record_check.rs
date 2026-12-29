@@ -264,35 +264,50 @@ pub fn sheet_doubled_by(
 }
 
 /// A spline must be a plane over its whole positive-weight control hull, to roundoff.
-/// Neither a flat boundary nor a face tolerance large enough to hide a bow is a proof.
+/// Neither a flat boundary nor a face tolerance large enough to hide a bow is a proof. The plane is
+/// read off the control points: a flat net can have no normal at the middle of its range, where it
+/// folds back on itself or comes to a stop.
 fn sheet_plane(b: &Brep, f: usize) -> crate::Result<Option<crate::face_surface::Analytic>> {
-    use crate::datum::{face_analytic, plane_from_axes, Analytic as Datum};
+    use crate::datum::{face_analytic, Analytic as Datum};
     use crate::face_surface::Analytic;
-    use solidcore::eval::{planar_tensor::PlanarTensor, SurfaceEval};
+    use crate::surface_cvs::{kernel_surface, RecordNet};
+    use solidcore::nurbs::b_spline_surface::BSplineSurface;
+    use solidcore::surface::implicit::{plane_of_net, Implicit};
 
     let face = b.faces.get(f).ok_or(crate::Error::Argument)?;
-    match &face.surface {
-        Surface::Plane { .. } | Surface::PlaneThrough { .. } => Ok(match face_analytic(b, f)? {
-            Datum::Plane { point, normal } => Some(Analytic::Plane { point, normal }),
-            _ => None,
-        }),
-        Surface::Spline { .. } | Surface::RationalSpline { .. } => {
-            let surface =
-                solidcore_convert::surface(&face.surface).map_err(|_| crate::Error::Argument)?;
-            let Ok(eval) = SurfaceEval::new(&surface) else {
-                return Ok(None);
-            };
-            let Some(net) = PlanarTensor::of(&eval, face.domain) else {
-                return Ok(None);
-            };
-            let plane = plane_from_axes(net.origin.to_array(), net.u.to_array(), net.v.to_array())?;
-            Ok(Some(Analytic::Plane {
-                point: plane.origin,
-                normal: plane.normal,
-            }))
+    let (u, v, net) = match &face.surface {
+        Surface::Plane { .. } | Surface::PlaneThrough { .. } => {
+            return Ok(match face_analytic(b, f)? {
+                Datum::Plane { point, normal } => Some(Analytic::Plane { point, normal }),
+                _ => None,
+            })
         }
-        _ => Ok(None),
+        Surface::Spline {
+            u_knots,
+            v_knots,
+            points,
+        } => (u_knots, v_knots, RecordNet::Plain(points)),
+        Surface::RationalSpline {
+            u_knots,
+            v_knots,
+            homogeneous,
+        } => (u_knots, v_knots, RecordNet::Rational(homogeneous)),
+        _ => return Ok(None),
+    };
+    // No box: a weight that is not positive, whose surface can leave its hull.
+    if net.hull_box().is_none() {
+        return Ok(None);
     }
+    let Ok(form) = kernel_surface(u, v, net) else {
+        return Ok(None);
+    };
+    Ok(match plane_of_net(&BSplineSurface::from_gw_nurb(&form)) {
+        Ok(Some(Implicit::Plane { origin, normal })) => Some(Analytic::Plane {
+            point: origin.to_array(),
+            normal: normal.to_array(),
+        }),
+        _ => None,
+    })
 }
 
 fn in_one_plane(
