@@ -8,6 +8,7 @@ use super::{
     pattern_hole_side, pattern_members, pattern_slots, pattern_tool_positions, skipped_members,
 };
 use cad_values::Vec3;
+
 use crate::{DocError, FeatureId, Mat, PatternAddress, PatternKind, PatternMember, PatternMemberIdentity, PatternMemberKey, PatternStep};
 
 /// The most openings looked through for the one a component sits in.
