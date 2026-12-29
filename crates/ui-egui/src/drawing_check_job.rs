@@ -17,6 +17,7 @@ use solidcraft_engine::doc::progress::Progress;
 
 use crate::SolveApp;
 use crate::operations::{Outcome, ended};
+use crate::ui_kit;
 
 const CHECK: &str = "drawing.check";
 
@@ -164,6 +165,7 @@ fn finish(app: &mut SolveApp, asked: Asked, (copy, reply): Checked) {
 }
 
 fn say(app: &mut SolveApp, reply: Result<Value, String>) {
+    app.drawing_workspace.override_review = None;
     match reply {
         Err(why) => app.set_status(why, true),
         Ok(answer) => {
@@ -172,8 +174,93 @@ fn say(app: &mut SolveApp, reply: Result<Value, String>) {
                 n => tr!(app, "ui.drawing_ribbon.check_found", count = &n.to_string()),
             };
             app.set_status(text, false);
+            if let Some(rows) = answer["dimension_overrides"].as_array().filter(|rows| !rows.is_empty()) {
+                let asked = Asked::of(app);
+                let rows = rows.iter().filter_map(|row| Comparison::from_reply(app, row)).collect();
+                app.drawing_workspace.override_review = Some(Review { asked, rows });
+            }
         }
     }
+}
+
+/// Only the ribbon's completed check opens this review. A script gets the same data in its reply.
+pub(crate) struct Review {
+    asked: Asked,
+    rows: Vec<Comparison>,
+}
+
+struct Comparison {
+    id: String,
+    label: String,
+    comparison: String,
+    detail: String,
+    enabled: bool,
+    selected: bool,
+}
+
+impl Comparison {
+    fn from_reply(app: &SolveApp, row: &Value) -> Option<Self> {
+        let id = row["dimension"].as_str()?;
+        let sheet = row["sheet"].as_str()?;
+        let name = solidcraft_engine::doc::ids::decode(sheet)
+            .and_then(|id| app.session.drawing(CHECK).ok()?.sheets.iter().find(|s| s.id == id))
+            .map_or(sheet, |s| s.name.as_str());
+        let label = tr!(app, "ui.drawing_check.dimension", sheet = name, id = id);
+        let typed = row["typed_text"].as_str()?;
+        let measured = row["measured_text"].as_str().unwrap_or("—");
+        let comparison = tr!(app, "ui.drawing_check.compare", typed = typed, measured = measured);
+        let replacement = row["replacement"].as_str();
+        let detail = match replacement {
+            Some(template) => tr!(app, "ui.drawing_check.replace", template = template),
+            None => crate::i18n::tr_diagnostic(row["why"].as_str()?),
+        };
+        Some(Self { id: id.to_string(), label, comparison, detail, enabled: replacement.is_some(), selected: false })
+    }
+}
+
+/// Discard a stale selection on a drawing switch, edit, undo or deferred update. Even when these
+/// still match, the command reads every selected dimension again before making one drawing edit.
+pub(crate) fn show_overrides(app: &mut SolveApp, ctx: &egui::Context) {
+    let Some(mut review) = app.drawing_workspace.override_review.take() else { return };
+    if !crate::drawing_workspace::active(app) || review.asked != Asked::of(app) {
+        return;
+    }
+    let ready = review.rows.iter().any(|row| row.selected);
+    let (closed, action) = ui_kit::Window::new(egui::Id::unique("drawing_dimension_overrides"), "dimension", tr!(app, "ui.drawing_check.overrides"))
+        .fields()
+        .wrap_actions()
+        .actions(tr!(app, "cmd.drawing_dimension_restore"), tr!(app, "ui.cancel"), None)
+        .show(ctx, ready, |ui| {
+            for row in &mut review.rows {
+                ui.push_id(&row.id, |ui| {
+                    let choice = ui.add_enabled_ui(row.enabled, |ui| ui_kit::checkbox(ui, &row.label, &mut row.selected)).inner;
+                    crate::scenario::publish_handle(&format!("drawing:restore:{}", row.id), choice.rect.center());
+                    ui.label(&row.comparison);
+                    ui.label(&row.detail);
+                    ui.separator();
+                });
+            }
+        });
+    if closed || action == ui_kit::Action::Cancel {
+        return;
+    }
+    if ready && action == ui_kit::Action::Ok {
+        let dimensions: Vec<_> = review.rows.iter().filter(|row| row.selected).map(|row| &row.id).collect();
+        match app.run("drawing.dimension.restore", json!({"dimensions": dimensions})) {
+            Ok(reply) => {
+                let count = reply["restored"].as_array().map_or(0, Vec::len);
+                for skipped in reply["skipped"].as_array().into_iter().flatten() {
+                    if let (Some(id), Some(why)) = (skipped["dimension"].as_str(), skipped["why"].as_str()) {
+                        app.messages.push(&format!("{id} · {}", crate::i18n::tr_diagnostic(why)), false, crate::now_ms());
+                    }
+                }
+                app.set_status(tr!(app, "ui.drawing_check.restored", count = &count.to_string()), false);
+                return;
+            }
+            Err(why) => app.set_status(why, true),
+        }
+    }
+    app.drawing_workspace.override_review = Some(review);
 }
 
 /// Each frame: say a finished check's answer, start a queued one, or drop a check whose drawing is
