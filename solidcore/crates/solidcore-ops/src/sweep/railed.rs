@@ -66,7 +66,7 @@ pub struct RailLoft {
     pub fit: RailFit,
     /// The most a guided edge may stray from its rail (finite and positive), a length or a
     /// fraction of the loft's size: the kernel certifies every guided edge within it, plus,
-    /// near a section a rail was admitted a hair off (within the body's zone tolerance), that
+    /// near a section a rail was admitted further off (within the body's zone tolerance), that
     /// rail's nudge onto the section ([`RailLoftOptions::tolerance`]).
     /// The bound actually proved is in the kernel's `RailedLoft::bounds`.
     pub tolerance: Tolerance,

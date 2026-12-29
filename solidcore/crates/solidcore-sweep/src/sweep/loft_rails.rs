@@ -67,8 +67,11 @@
 //! the tolerance gets a station at its middle, and the loft is skinned and bounded again. A rail
 //! admitted a hair off a section's curves (within the body's zone tolerance, which can be coarser
 //! than the loft's) is nudged onto them there, so near that section the skin stands off the rail
-//! by the nudge: a span is held to the tolerance plus the larger nudge at its two wires, the
-//! nudge taken `f` of the way between its sections as the stations take it (#35707). This
+//! by the nudge. Where a rail is nudged by more than the tolerance onto either of the two
+//! sections a span lies between, that span is held to the tolerance plus the larger nudge at its
+//! two wires, the nudge taken `f` of the way between the sections as the stations take it: no
+//! station could bring it within the tolerance alone (#35707). Everywhere else the tolerance
+//! alone holds, so a loft that can keep it is made as if there were no nudge. This
 //! terminates by construction: each round adds a station, and past the caller's
 //! [`RailLoftOptions::max_wires`] the loft is refused, naming the bound reached, the tolerance
 //! asked and the stations used ([`crate::error::sweep::SweepFailure::RailPastStationCap`]). No
@@ -240,10 +243,10 @@ pub struct RailLoftOptions {
     /// Whether the loft is capped at its ends.
     pub cap: bool,
     /// The most a guided edge may stray from its rail: the certificate's tolerance, the
-    /// caller's (finite and positive). Near a section that a rail was admitted a hair off
-    /// (within the body's zone tolerance), the edge may stand off the rail by that nudge as
-    /// well: a span is accepted within the tolerance plus the larger nudge at its two wires
-    /// (#35707). [`RailedLoft::bounds`] gives the bound actually proved.
+    /// caller's (finite and positive). Beside a section that a rail was admitted further off
+    /// than this (within the body's zone tolerance), the edge may stand off the rail by that
+    /// nudge as well: a span there is accepted within the tolerance plus the larger nudge at its
+    /// two wires (#35707). [`RailedLoft::bounds`] gives the bound actually proved.
     pub tolerance: Tolerance,
     /// The most wires, sections and stations together, the loft is skinned through: a
     /// resource bound ([`DEFAULT_MAX_WIRES`]).
@@ -1796,8 +1799,10 @@ impl<'a> Loft<'a> {
     }
 
     /// How far rail `r`'s guided point is nudged off the rail at the wire `f` of the way across
-    /// span `i`: the nudges at the span's sections taken `f` of the way, as [`Self::station`]
-    /// takes them, its length rounded up. Zero for a rail or span it has no anchors for.
+    /// span `i`, where that may be allowed on top of the tolerance: the nudges at the span's
+    /// sections taken `f` of the way, as [`Self::station`] takes them, its length rounded up.
+    /// Zero where neither of them is longer than the tolerance, as stations can then bring the
+    /// skin within it, and for a rail or span it has no anchors for.
     fn nudge_at(&self, r: usize, i: usize, f: f64) -> f64 {
         let Some(anchors) = self.anchors.get(r) else {
             return 0.0;
@@ -1805,6 +1810,9 @@ impl<'a> Loft<'a> {
         let (Some(a0), Some(a1)) = (anchors.get(i), anchors.get(i + 1)) else {
             return 0.0;
         };
+        if a0.nudge.length().max(a1.nudge.length()) <= self.tolerance {
+            return 0.0;
+        }
         (a0.nudge * (1.0 - f) + a1.nudge * f).length() * (1.0 + 4.0 * f64::EPSILON)
     }
 
@@ -2478,7 +2486,8 @@ impl Birail<'_> {
 /// and a span whose bound is above the tolerance given a station at its middle, until every
 /// span is certified; past [`RailLoftOptions::max_wires`] refused, naming the bound reached.
 /// `nudge(rail, span, f)` is how far that rail's guided point is nudged off the rail at the
-/// wire `(span, f)`: a span is held to the tolerance plus the larger nudge at its two wires.
+/// wire `(span, f)`, zero where the tolerance alone is to hold: a span is held to the tolerance
+/// plus the larger nudge at its two wires.
 ///
 /// # Errors
 ///
@@ -2654,9 +2663,13 @@ fn certify(
             ) else {
                 continue;
             };
-            // the span's tolerance, the sum rounded up
-            let allowed =
-                (tol + nudge(r, wa.span, wa.f).max(nudge(r, wb.span, wb.f))) * (1.0 + f64::EPSILON);
+            // the span's tolerance, a sum rounded up
+            let nudged = nudge(r, wa.span, wa.f).max(nudge(r, wb.span, wb.f));
+            let allowed = if nudged > 0.0 {
+                (tol + nudged) * (1.0 + f64::EPSILON)
+            } else {
+                tol
+            };
             // the span's surfaces: every one both ends lie on, each of which must hold the
             // rail (a rail along an edge between two faces lies on both; a flat wall's plane
             // runs past its face, so the bound on it alone says nothing of the edge), or,

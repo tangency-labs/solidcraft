@@ -530,6 +530,66 @@ fn a_rail_admitted_off_a_section_by_more_than_the_tolerance_still_builds() {
     assert!(worst <= 1e-6 + off, "{worst}");
 }
 
+/// Rails that start off the first section by less than the loft's tolerance: enough stations bring
+/// the skin within the tolerance, so it alone holds and no nudge is added to it (#35707). A lower
+/// circle of radius 10 and an upper one of radius 6, 40 above it, with three S-shaped rails that
+/// start 0.3, 0.6 and 0.95 of the tolerance outside the lower one. A loft whose rails lie on both
+/// sections is certified the same way, so its bounds are the measure of what each keeps.
+#[test]
+fn rails_off_a_section_by_less_than_the_tolerance_keep_it() {
+    let tolerance = 4e-3;
+    let circle = |r: f64, z: f64| -> Vec<Point3> {
+        (0..=6_u32)
+            .map(|i| {
+                let a = std::f64::consts::TAU * f64::from(i) / 6.0;
+                Point3::new(r * det::cos(a), r * det::sin(a), z)
+            })
+            .collect()
+    };
+    let (lower_pts, upper_pts) = (circle(10.0, 0.0), circle(6.0, 40.0));
+    let (lower, upper) = (natural_section(&lower_pts), natural_section(&upper_pts));
+    let sections = [
+        RailSection {
+            origin: Point3::ZERO,
+            normal: Vec3::Z,
+            curves: lower.iter().collect(),
+        },
+        RailSection {
+            origin: Point3::new(0.0, 0.0, 40.0),
+            normal: Vec3::Z,
+            curves: upper.iter().collect(),
+        },
+    ];
+    for part in [0.0, 0.3, 0.6, 0.95] {
+        let rails: Vec<Curve> = [0, 2, 4]
+            .iter()
+            .map(|&i| {
+                let (a, b) = (lower_pts[i], upper_pts[i]);
+                let out = (a - Point3::ZERO) * 0.1;
+                spline(
+                    3,
+                    &[
+                        a + out * (part * tolerance),
+                        a + out * 3.0 + Vec3::Z * 13.0,
+                        b - out * 3.0 - Vec3::Z * 13.0,
+                        b,
+                    ],
+                    &[0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+                )
+            })
+            .collect();
+        let rail_refs: Vec<&Curve> = rails.iter().collect();
+        let mut k = Kernel::default();
+        let opts = RailLoftOptions::new(tolerance);
+        let made = loft_rails(&mut k, &sections, &rail_refs, &opts).unwrap();
+        for (rail, bound) in rails.iter().zip(&made.bounds) {
+            assert!(*bound <= tolerance, "{part}: {:?}", made.bounds);
+            let off = sampled_off(&k, &made, rail, 50);
+            assert!(off <= tolerance, "{part}: {off}");
+        }
+    }
+}
+
 /// The rectangle and trapezoid lie on perpendicular planes. Their corresponding
 /// corners interpolate to nonplanar closed wires, which are valid skin sections.
 /// At x in [-2, 2], the YZ area is (20 * (22.5 + 1.25*x) - 10^2) / 2:
