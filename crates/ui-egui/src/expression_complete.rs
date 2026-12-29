@@ -185,7 +185,7 @@ pub(crate) fn showing(ctx: &egui::Context, editor: egui::Id) -> bool {
 
 /// Whether the char at `at` is inside a text in quotes (`'…'` or `"…"`, a doubled quote within
 /// it standing for one), as the text parameters' expressions read them.
-fn in_quotes(text: &str, at: usize) -> bool {
+pub(crate) fn in_quotes(text: &str, at: usize) -> bool {
     let chars: Vec<char> = text.chars().take(at).collect();
     let mut open: Option<char> = None;
     let mut i = 0;
@@ -218,6 +218,7 @@ pub(crate) fn complete_text(ui: &mut egui::Ui, resp: &egui::Response, text: &mut
 
 fn complete_in(ui: &mut egui::Ui, resp: &egui::Response, text: &mut String, quoted_is_text: bool) -> bool {
     let ctx = ui.ctx().clone();
+    crate::parameter_hover::show(ui, resp, text, quoted_is_text);
     // The field's right-click menu is open (#8875): the suggestions wait rather than cover it.
     if ui_kit::text_menu_open(&ctx, resp.id) {
         return false;
