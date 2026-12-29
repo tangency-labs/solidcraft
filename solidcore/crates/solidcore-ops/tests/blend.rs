@@ -50299,6 +50299,241 @@ fn a_chamfer_fill_chooses_its_floor_independently_of_the_bores_seam() {
     }
 }
 
+/// A 40*24*8 floor and 40*8*16 wall have volume 12800 before the hole and posts.
+/// The hole at (-10,5) removes 200*pi. The filling has height H(y)=10-5*y/4
+/// over 0<=y<=8, so its uncut volume is 40*10*8/2=1600.
+/// For the hole put t=y-5, `A_r(t)=(t*sqrt(r²-t²)+r²*asin(t/r))/2` and
+/// `B_r(t)=-(r²-t²)^(3/2)/3`. It removes `D=20*[(3/8)*A_5-B_5/8]_-5^3`
+/// =305.923717919725... from the fill.
+/// A radius-3 post at (10,4), height 4, already occupies integral min(4,H) over
+/// its disk. H=5-5*t/4 there, t=y-4. The space ABOVE the post under the slope is
+/// `E=2*[A_3-(5/4)*B_3]_-3^(4/5)=39.022841601579...`. Thus the overlap is
+/// 45*pi-E=102.348827809962..., and the ADDED fill is 1600-D-(45*pi-E)
+/// =1191.727454270313... mm³, or 1191.73 to two decimals, derived independently.
+/// The old opening classification cuts E away as well. A height-12 neighbour
+/// already exceeds H everywhere on that disk, so its overlap stays 45*pi.
+/// A 4*4 square post at (10,4), height 4, overlaps the fill by
+/// `4*(4*(4.8-2) + [10*y-5*y²/8]_4.8^6)=60.4` (post volume 64).
+/// A second 2*2 post at (0,4), height 2, is wholly below H and overlaps by 8.
+#[test]
+fn a_chamfer_fill_covers_low_posts_beside_a_touching_hole() {
+    all_fixes();
+    let excess = round_post_excess();
+    for height in [4.0, 12.0] {
+        let overlap = 45.0 * PI - if height == 4.0 { excess } else { 0.0 };
+        check_chamfer_fill_with_posts(
+            &[(
+                make_cylinder([10.0, 4.0, 8.0], 3.0, height).unwrap(),
+                9.0 * PI * height,
+                overlap,
+            )],
+            false,
+            false,
+            false,
+        );
+    }
+    check_chamfer_fill_with_posts(
+        &[(
+            make_box([8.0, 2.0, 8.0], [4.0, 4.0, 4.0]).unwrap(),
+            64.0,
+            60.4,
+        )],
+        false,
+        false,
+        false,
+    );
+    check_chamfer_fill_with_posts(
+        &[
+            (
+                make_cylinder([10.0, 4.0, 8.0], 3.0, 4.0).unwrap(),
+                36.0 * PI,
+                45.0 * PI - excess,
+            ),
+            (
+                make_box([-1.0, 3.0, 8.0], [2.0, 2.0, 2.0]).unwrap(),
+                8.0,
+                8.0,
+            ),
+        ],
+        false,
+        false,
+        false,
+    );
+}
+
+/// The preceding integral is invariant under (x,y,z)->(z,x,±y), or reflection
+/// alone. Swapping the chamfer supports keeps 10 along the wall and 8 along the
+/// floor, hence the same 1191.727454... added volume. The post must never become
+/// an opening through an orientation or support-order change.
+#[test]
+fn a_chamfer_fill_distinguishes_posts_with_turned_and_swapped_supports() {
+    all_fixes();
+    for (turn, mirror, wall_first) in [
+        (false, true, false),
+        (true, false, false),
+        (true, true, true),
+        (false, false, true),
+    ] {
+        check_chamfer_fill_with_posts(
+            &[(
+                make_cylinder([10.0, 4.0, 8.0], 3.0, 4.0).unwrap(),
+                36.0 * PI,
+                45.0 * PI - round_post_excess(),
+            )],
+            turn,
+            mirror,
+            wall_first,
+        );
+    }
+}
+
+/// A tall 2*2 square post straddles the hole's rim, x=-6..-4, y=4..6.
+/// Its foot and the hole share ONE cycle, with both upward and downward sides.
+/// Their shared area is C=integral(sqrt(25-t²)-4, t=-1..1)
+/// =sqrt(24)+25*asin(1/5)-8. H is linear and the overlap symmetric about y=5,
+/// so the post excludes 3.75*(4-C) of fill outside the hole; its volume is 48.
+/// Keep this already-working rim neighbour together with the separate low post.
+/// The low post's 39.022841... excess is lost without the classification fix;
+/// rejecting a mixed cycle instead would close the real hole, which the void
+/// check and this independently integrated volume also detect.
+#[test]
+fn a_chamfer_fill_keeps_a_hole_with_a_post_on_its_rim() {
+    all_fixes();
+    let shared = 24.0_f64.sqrt() + 25.0 * 0.2_f64.asin() - 8.0;
+    check_chamfer_fill_with_posts(
+        &[
+            (
+                make_cylinder([10.0, 4.0, 8.0], 3.0, 4.0).unwrap(),
+                36.0 * PI,
+                45.0 * PI - round_post_excess(),
+            ),
+            (
+                make_box([-6.0, 4.0, 8.0], [2.0, 2.0, 12.0]).unwrap(),
+                48.0,
+                3.75 * (4.0 - shared),
+            ),
+        ],
+        false,
+        false,
+        false,
+    );
+}
+
+/// The closed-form E in `a_chamfer_fill_covers_low_posts_beside_a_touching_hole`.
+fn round_post_excess() -> f64 {
+    let primitive = |t: f64| {
+        let root = (9.0 - t * t).sqrt();
+        let a = (t * root + 9.0 * (t / 3.0).asin()) / 2.0;
+        let b = -root * root * root / 3.0;
+        2.0 * (a - 1.25 * b)
+    };
+    primitive(0.8) - primitive(-3.0)
+}
+
+/// Each post supplies its independently derived volume and overlap with the fill.
+fn check_chamfer_fill_with_posts(
+    posts: &[(Body, f64, f64)],
+    turn: bool,
+    mirror: bool,
+    wall_first: bool,
+) {
+    use solidcore_ops::boolean::{boolean, BooleanOp};
+    let part = boolean(
+        make_box([-20.0, -8.0, 0.0], [40.0, 24.0, 8.0]).unwrap(),
+        make_box([-20.0, -8.0, 8.0], [40.0, 8.0, 16.0]).unwrap(),
+        BooleanOp::Union,
+    )
+    .unwrap()
+    .unwrap();
+    let mut body = boolean(
+        part,
+        make_cylinder([-10.0, 5.0, 0.0], 5.0, 8.0).unwrap(),
+        BooleanOp::Subtract,
+    )
+    .unwrap()
+    .unwrap();
+    for (post, _, _) in posts {
+        body = boolean(body, post.copy().unwrap(), BooleanOp::Union)
+            .unwrap()
+            .unwrap();
+    }
+    let sign = if mirror { -1.0 } else { 1.0 };
+    let map = |[x, y, z]: [f64; 3]| {
+        if turn {
+            [z, x, sign * y]
+        } else {
+            [x, sign * y, z]
+        }
+    };
+    let [x, y, z] = [
+        map([1.0, 0.0, 0.0]),
+        map([0.0, 1.0, 0.0]),
+        map([0.0, 0.0, 1.0]),
+    ];
+    body.transform(&[
+        [x[0], x[1], x[2], 0.0],
+        [y[0], y[1], y[2], 0.0],
+        [z[0], z[1], z[2], 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ])
+    .unwrap();
+    let before = 12800.0 - 200.0 * PI + posts.iter().map(|(_, v, _)| v).sum::<f64>();
+    assert!((volume(&body) - before).abs() < 1e-3);
+    assert!(body.check(CheckLevel::All).unwrap().is_valid());
+    // The hole touches the foot at x=-10, so these are the midpoints of its two pieces.
+    let picks = [map([-15.0, 0.0, 8.0]), map([5.0, 0.0, 8.0])];
+    let edges: Vec<_> = picks.iter().map(|&p| edge_at(&body, p)).collect();
+    let plan = solidcore_ops::fill_past_rim_ordered(&body, &body.own_order(), &edges, 10.0)
+        .unwrap()
+        .unwrap();
+    assert_eq!(plan.openings.len(), 1, "only the hole is an opening");
+    let out = solidcore_ops::fill_past_rim(&RimRecipeOps, &body, &plan, |carried| {
+        let result = carried.copy()?;
+        let mut edges: Vec<_> = picks.iter().map(|&p| edge_at(&result, p)).collect();
+        edges.sort_unstable();
+        edges.dedup();
+        let (first, second, normal) = if wall_first {
+            (10.0, 8.0, map([0.0, 1.0, 0.0]))
+        } else {
+            (8.0, 10.0, z)
+        };
+        chamfer_sides_facing(
+            &result,
+            &edges,
+            first,
+            ChamferSecond::Distance(second),
+            normal,
+        )?;
+        Ok(result)
+    })
+    .unwrap()
+    .unwrap();
+    let hole_primitive = |t: f64| {
+        let root = (25.0 - t * t).sqrt();
+        let a = (t * root + 25.0 * (t / 5.0).asin()) / 2.0;
+        let b = -root * root * root / 3.0;
+        20.0 * (0.375 * a - b / 8.0)
+    };
+    let added = 1600.0
+        - (hole_primitive(3.0) - hole_primitive(-5.0))
+        - posts.iter().map(|(_, _, overlap)| overlap).sum::<f64>();
+    let got = volume(&out);
+    assert!(
+        (got - before - added).abs() < 1e-3,
+        "turn={turn}, mirror={mirror}, wall_first={wall_first}: added {} vs {added}",
+        got - before
+    );
+    assert!(out.check(CheckLevel::All).unwrap().is_valid());
+    assert_eq!(
+        out.classify_point(map([10.0, 4.0, 12.5])).unwrap(),
+        solidcore_ops::PointClass::Inside
+    );
+    assert_eq!(
+        out.classify_point(map([-10.0, 5.0, 8.5])).unwrap(),
+        solidcore_ops::PointClass::Outside
+    );
+}
+
 /// Two radius-2 holes at x=±4, y=2 divide the foot into spans of lengths 6, 8, 6.
 /// Pick the first two: the 14 mm run adds 14*10*8/2 = 560 before reopening holes.
 /// One whole circle and half the other are under that fill. Its height averaged

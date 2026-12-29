@@ -207,8 +207,9 @@ pub struct FillPastRim {
     /// counter-clockwise first, then the holes clockwise. When the boundary is pinched,
     /// the holes are held in `openings` instead, and this is its simple outside alone.
     pub profile: Vec<Vec<Piece>>,
-    /// Holes touching the outer boundary, and the other holes of that floor. They are
-    /// closed while the walls are carried on and reopened only after joining the fill.
+    /// Holes touching the outer boundary, and the other holes of that floor, excluding
+    /// post footprints whose sides rise above it. They are closed while the walls are
+    /// carried on and reopened only after joining the fill.
     pub openings: Vec<Vec<Piece>>,
     /// Alternative keep regions for the added material, each the intersection of its
     /// bounds. A picked span stops at a touching hole where its continuation was not picked.
@@ -601,6 +602,8 @@ fn piece(
 struct ProfileEdge {
     piece: Piece,
     vertices: [VertexId; 2],
+    // The adjacent side enters the material below the floor, rather than a post above it.
+    below: bool,
 }
 
 impl ProfileEdge {
@@ -613,14 +616,44 @@ impl ProfileEdge {
         Self {
             piece: self.piece.reversed(),
             vertices: [b, a],
+            below: self.below,
         }
     }
 }
 
 struct FloorProfile {
     loops: Vec<Vec<Piece>>,
-    cycles: Option<Vec<Vec<Piece>>>,
+    cycles: Option<Vec<ProfileCycle>>,
     pinches: BTreeSet<VertexId>,
+}
+
+/// One simple cycle of the floor walk, with its material-side classification intact.
+struct ProfileCycle {
+    pieces: Vec<Piece>,
+    below: bool,
+}
+
+/// Whether the side beside `floor` leaves their common edge below the floor. Use the
+/// inward conormal of the side, not its outward normal or its surface kind: a leaning
+/// or undercut side can have either sign of normal along the construction's direction.
+/// The floor's outward normal makes this independent of the frame, including reflection.
+fn side_below_floor(
+    k: &Kernel,
+    b: &mut Brep,
+    e: EdgeId,
+    floor: FaceId,
+    side: FaceId,
+) -> Result<bool> {
+    let Some(uf) = edge::edgeuse_of_face(b, e, Some(floor))? else {
+        return Ok(false);
+    };
+    let Some(us) = edge::edgeuse_of_face(b, e, Some(side))? else {
+        return Ok(false);
+    };
+    let t = b.edge(e)?.interval.evaluate(0.5);
+    let (_, normal) = outward(k, b, uf, t)?;
+    let into_side = evaluate_binormal(k, b, us, t, false, &BinormalOptions::default())?.binormal;
+    Ok(into_side.dot(normal) < 0.0)
 }
 
 /// The floor's loops seen along the frame's normal, each chained end to end (a piece turned
@@ -663,6 +696,7 @@ fn floor_profile(
             pieces.push(ProfileEdge {
                 piece: p,
                 vertices: [start, end],
+                below: side_below_floor(k, b, e, floor, w)?,
             });
         }
         found.push(pieces);
@@ -822,7 +856,7 @@ pub(crate) fn faces_profile(
 /// Split a directed boundary walk only at a repeated topological vertex. Each of
 /// the n input pieces is pushed once and popped once. The ordered map costs O(n log n)
 /// comparisons and O(n) memory; no geometric search or tolerance change is involved.
-fn profile_cycles(profile: &[ProfileEdge]) -> Option<Vec<Vec<Piece>>> {
+fn profile_cycles(profile: &[ProfileEdge]) -> Option<Vec<ProfileCycle>> {
     let mut cycles = Vec::new();
     let mut path: Vec<ProfileEdge> = Vec::new();
     let mut starts = BTreeMap::new();
@@ -836,15 +870,20 @@ fn profile_cycles(profile: &[ProfileEdge]) -> Option<Vec<Vec<Piece>>> {
         path.push(piece);
         if let Some(&i) = starts.get(&end) {
             let mut cycle = Vec::new();
+            let mut below = false;
             // Each pop removes an input piece, so all these loops together take n pops.
             while path.len() > i {
                 let p = path.pop()?;
                 let [start, _] = p.vertices;
                 starts.remove(&start);
                 cycle.push(p.piece);
+                below |= p.below;
             }
             cycle.reverse();
-            cycles.push(cycle);
+            cycles.push(ProfileCycle {
+                pieces: cycle,
+                below,
+            });
         }
     }
     path.is_empty().then_some(cycles)
@@ -1100,6 +1139,12 @@ fn plan_with_floor(
         let p = evaluate_binormal(k, b, uo, t, false, &opts)?.point;
         let plane = implicit_of(k, b, o)?.and_then(|a| Outside::of(a, p, n));
         if let Some(end @ Outside::Plane { .. }) = plane {
+            // A planar post side is not an end of the floor, even when its half-space
+            // contains the entire picked chain. Use the same material-side test as for
+            // openings; otherwise a square post's far side clips the fill beyond it.
+            if !side_below_floor(k, b, e, floor, o)? {
+                continue;
+            }
             if points.iter().all(|q| end.depth(*q) >= -1e3 * tol)
                 && !ends.iter().any(|x| x.same(&end, tol))
             {
@@ -1145,15 +1190,35 @@ fn plan_with_floor(
     let (openings, keeps) = if data.pinches.is_empty() {
         (Vec::new(), Vec::new())
     } else {
-        // As in floor_profile, the largest cycle is the outside, the others holes.
+        // As in floor_profile, the largest cycle is the outside. Classify the inner
+        // cycles by their sides before treating them as holes.
         // A whole-circle edge has no endpoint direction; orient each recovered loop
         // with the same area rule as ordinary inner loops, rather than its seam's sense.
         let Some(cycles) = data.cycles else {
             return Ok(None);
         };
+        let outer = cycles
+            .iter()
+            .enumerate()
+            .max_by(|(_, a), (_, b)| {
+                let area =
+                    |c: &ProfileCycle| c.pieces.iter().map(Piece::twice_area).sum::<f64>().abs();
+                area(a).total_cmp(&area(b))
+            })
+            .map(|(i, _)| i);
+        // An inner floor loop can be a post's foot. Only cycles with material below
+        // the floor bound a hole to reopen. A hole with a post on its rim still has
+        // downward sides; do not infer the whole cycle's kind from its first edge.
         let areas: Vec<_> = cycles
             .into_iter()
-            .map(|cycle| (cycle.iter().map(Piece::twice_area).sum::<f64>(), cycle))
+            .enumerate()
+            .filter(|(i, cycle)| Some(*i) == outer || cycle.below)
+            .map(|(_, cycle)| {
+                (
+                    cycle.pieces.iter().map(Piece::twice_area).sum::<f64>(),
+                    cycle.pieces,
+                )
+            })
             .collect();
         let Some(loops) = oriented_loops(&areas) else {
             return Ok(None);
@@ -1329,6 +1394,7 @@ mod tests {
                     VertexId::from_index(v[0] as u32),
                     VertexId::from_index(v[1] as u32),
                 ],
+                below: true,
             })
             .collect();
         for offset in 0..pieces.len() {
@@ -1336,10 +1402,13 @@ mod tests {
             given.rotate_left(offset);
             let cycles = profile_cycles(&given).unwrap();
             assert_eq!(cycles.len(), 2);
-            assert_eq!(cycles.iter().map(Vec::len).sum::<usize>(), pieces.len());
+            assert_eq!(
+                cycles.iter().map(|c| c.pieces.len()).sum::<usize>(),
+                pieces.len()
+            );
             let mut areas: Vec<_> = cycles
                 .iter()
-                .map(|c| 0.5 * c.iter().map(Piece::twice_area).sum::<f64>())
+                .map(|c| 0.5 * c.pieces.iter().map(Piece::twice_area).sum::<f64>())
                 .collect();
             areas.sort_by(f64::total_cmp);
             assert_eq!(areas, vec![-2.0, 36.0]);
