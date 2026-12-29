@@ -1382,12 +1382,14 @@ pub(super) fn offset(
     replacements: &[(FaceId, Surface)],
     moved: &[FaceId],
 ) -> Result<bool> {
-    // First with what need not change left as it is, then, where that does not fit, all of it.
-    let stand = ignored(standing_flanks(b, replacements, moved))?.unwrap_or_default();
-    if !stand.is_empty() && offset_but(k, b, replacements, moved, &stand)? {
+    // First all of it: the Thread feature fits its helices, up to 6e-4 off, and beside a flank that
+    // moved exactly the other one gets exact edges too, as in the general move. Then, where that
+    // does not fit, with what need not change left as it is.
+    if offset_but(k, b, replacements, moved, &BTreeSet::new())? {
         return Ok(true);
     }
-    offset_but(k, b, replacements, moved, &BTreeSet::new())
+    let stand = ignored(standing_flanks(b, replacements, moved))?.unwrap_or_default();
+    Ok(!stand.is_empty() && offset_but(k, b, replacements, moved, &stand)?)
 }
 
 /// [`offset`] with the flanks `stand` left as they are.
