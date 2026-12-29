@@ -8061,3 +8061,82 @@ fn snap_of_torus_face_gives_circle_center_at_torus_centre_and_axis() {
     assert!(snap.z.dist(Vec3::Z) < 1e-6, "z={:?}", snap.z);
     assert!(snap.param.get("circle").is_some(), "param={:?}", snap.param);
 }
+
+/// Hole Access (#44143) from the command search, which lists it though it has no ribbon button:
+/// a disc drilled 4 mm, and a clamp's rib 7 mm from the axis, 10 to 15 mm above it. The dialog
+/// sends what the picks and sizes say, compares before and after the rib goes in, and drops the
+/// result with its shapes when a size or the design changes.
+#[test]
+fn hole_access_compares_before_and_after_the_rib_goes_in() {
+    use super::hole_access::{COMMAND, HoleAccessForm, start};
+    let mut s = solidcraft_engine_app::session();
+    s.execute("solid.cylinder", &json!({"radius": 4, "height": 4, "body_name": "Disc"})).unwrap();
+    s.execute("solid.hole", &json!({"position": [0, 0, 4], "diameter": 4, "name": "Bore"})).unwrap();
+    s.execute("solid.box", &json!({"corner": [7, -5, 14], "length": 3, "width": 10, "height": 5, "operation": "new", "body_name": "Rib"})).unwrap();
+    let mut app = SolveApp::new(s, Services::default());
+    app.apply_off_thread = Some(std::time::Duration::ZERO);
+    let spec = solidcraft_engine_app::find_command(COMMAND).expect("the command");
+    assert!(crate::workspace::destination(spec).is_none(), "no ribbon button");
+    assert!(crate::shortcut_box::listed(&app, spec) && !crate::shortcut_box::hidden_now(&app).contains(COMMAND));
+    let design = app.session.doc.clone();
+    let ctx = crate::fonts::test_context();
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 1000.0));
+    let frame = |app: &mut SolveApp| {
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| crate::dialogs::show(app, ui.ctx()));
+        out.textures_delta.clear();
+    };
+    fn form(app: &mut SolveApp) -> &mut HoleAccessForm {
+        match app.dialog.as_mut().map(|d| &mut d.kind) {
+            Some(Kind::Assembly(Asm::HoleAccess(f))) => f,
+            _ => panic!("the dialog stays open"),
+        }
+    }
+    let check = |app: &mut SolveApp| -> (Value, usize) {
+        let mut f = form(app).clone();
+        start(app, &mut f, app.dialog.as_ref().map_or(&[][..], |d| &d.inputs[..]));
+        *form(app) = f;
+        for _ in 0..3000 {
+            frame(app);
+            let f = form(app);
+            match (&f.result, &f.check) {
+                (Some(r), None) => return (r.clone(), f.shown.len()),
+                _ => std::thread::sleep(std::time::Duration::from_millis(10)),
+            }
+        }
+        panic!("the check never came back");
+    };
+    app.start(COMMAND);
+    assert!(check(&mut app).0["error"].as_str().is_some_and(|e| e.contains("Pick the rim")));
+    let inputs = &mut app.dialog.as_mut().expect("the dialog").inputs;
+    inputs[0].items = vec![Sel::Edge { body: "Disc".into(), index: 0, point: Vec3::new(2.0, 0.0, 4.0) }];
+    // Without a tool: the free space, and no word on whether a tool fits.
+    let (free, shown) = check(&mut app);
+    assert_eq!((&free["clear"], &free["free"]["clear_length_mm"], shown), (&Value::Null, &json!(16.0), 1), "{free}");
+    // A tool needs its sizes; the empty ones take the hole's and the cutter's.
+    form(&mut app).sizes.with_tool = true;
+    frame(&mut app);
+    assert!(form(&mut app).result.is_none() && form(&mut app).shown.is_empty(), "the free space is no answer for a tool");
+    assert!(check(&mut app).0["error"].as_str().is_some_and(|e| e.contains("stickout")));
+    let s = &mut form(&mut app).sizes;
+    (s.cutter_length, s.shank_diameter, s.stickout) = ("6".into(), "12 mm".into(), "12".into());
+    s.holder_diameter = "18".into();
+    assert!(check(&mut app).0["error"].as_str().is_some_and(|e| e.contains("neither")), "half a holder");
+    form(&mut app).sizes.holder_length = "40".into();
+    if let Some(input) = app.dialog.as_mut().and_then(|d| d.inputs.get_mut(1)) {
+        input.items = vec![Sel::Body { name: "Rib".into() }];
+    }
+    let (hit, shown) = check(&mut app);
+    let first = &hit["collisions"][0];
+    assert_eq!((&first["body"], &first["section"], &first["phase"]), (&json!("Rib"), &json!("holder"), &json!("approach")), "{hit}");
+    let steps: Vec<_> = hit["sequence"].as_array().into_iter().flatten().map(|s| s["clear"].as_bool()).collect();
+    assert_eq!((steps, shown), (vec![Some(true), Some(false)], 2), "the tool, and the rib's part of its way: {hit}");
+    // From below nothing is in the way.
+    form(&mut app).sizes.flip = true;
+    let (below, shown) = check(&mut app);
+    assert_eq!((&below["clear"], &below["hole"]["towards_spindle"], shown), (&json!(true), &json!([0.0, 0.0, -1.0]), 1), "{below}");
+    assert!(std::sync::Arc::ptr_eq(&design, &app.session.doc), "the design is not touched");
+    // A change of the design drops it.
+    app.run("solid.box", json!({"corner": [-9, -5, -20], "length": 3, "width": 10, "height": 5, "operation": "new", "body_name": "Foot"})).unwrap();
+    frame(&mut app);
+    assert!(form(&mut app).result.is_none() && form(&mut app).shown.is_empty());
+}

@@ -624,6 +624,7 @@ inspect.control_net_check .face Point3
 inspect.curvature_comb .edges[] Point3
 inspect.curvature_comb .faces[] Point3
 inspect.distance_to_body .points[] Point3
+inspect.hole_access .at Point3
 inspect.holes .within<MeasureRegion>.max Point3
 inspect.holes .within<MeasureRegion>.min Point3
 inspect.isocurve .faces[] Point3

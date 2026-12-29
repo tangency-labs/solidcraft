@@ -33,6 +33,7 @@ pub const REGISTRATIONS: &[solidcraft_ui_intent::form::registration::Definition]
             reason: "takes both parts and the decision as parameters",
         })
     },
+    crate::dialogs_assembly::hole_access::definition,
     || {
         Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
             command: "inspect.undercuts",

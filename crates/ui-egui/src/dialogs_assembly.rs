@@ -36,6 +36,8 @@ use crate::viewport::Proj;
 
 pub(crate) const ALIGNMENTS: crate::selection::Accept = FACES | EDGES | AXES | PLANES;
 
+#[path = "dialogs_hole_access.rs"]
+pub(crate) mod hole_access;
 mod markers;
 #[path = "dialogs_trace.rs"]
 mod trace;
@@ -227,6 +229,8 @@ pub enum Asm {
         asked: (String, String, bool),
         check: Option<Check>,
     },
+    /// Hole Access (#44143): whether a hole can be drilled with the parts about it in place.
+    HoleAccess(Box<hole_access::HoleAccessForm>),
     /// Motion Trace: a picked point's path, previewed; OK keeps it as a 3D sketch spline.
     Trace(Box<TraceForm>),
 }
@@ -598,6 +602,7 @@ impl Asm {
             Asm::Constrain(_) => "CONSTRAIN",
             Asm::Interference { .. } => "INTERFERENCE",
             Asm::SocketReach { .. } => "SOCKET REACH",
+            Asm::HoleAccess(_) => "cmd.inspect_hole_access",
             Asm::Trace(_) => "MOTION TRACE",
         }
     }
@@ -681,6 +686,7 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
             },
             vec![SelInput::new("Circular edge", EDGES, false), SelInput::new("Bodies to ignore", BODIES, true)],
         ),
+        hole_access::COMMAND => (Asm::HoleAccess(Box::default()), hole_access::inputs()),
         _ => return None,
     };
     Some((Kind::Assembly(asm), inputs))
@@ -2708,6 +2714,7 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Asm, inputs: &
                 socket_reach_rows(app, host, r);
             }
         }
+        Asm::HoleAccess(f) => enter |= hole_access::rows(app, host, f, inputs),
         Asm::Trace(f) => enter |= trace::rows(app, host, f, inputs),
     }
     enter
@@ -4419,7 +4426,7 @@ pub fn commands(app: &SolveApp, k: &Asm, inputs: &[SelInput]) -> Result<Vec<(Str
         Asm::Cam(f) => return crate::dialogs_coupling::cam::commands(app, f, inputs),
         Asm::Constrain(f) => return crate::dialogs_constrain::commands(app, f, inputs),
         // The check runs from its Compute button; OK only closes.
-        Asm::Interference { .. } | Asm::SocketReach { .. } => Vec::new(),
+        Asm::Interference { .. } | Asm::SocketReach { .. } | Asm::HoleAccess(_) => Vec::new(),
         Asm::Trace(f) => cmd("motion.trace.keep", trace::params(s, f, inputs)?),
     })
 }
@@ -4736,8 +4743,13 @@ pub fn overlay(app: &SolveApp, painter: &egui::Painter, proj: &Proj, d: &mut Dia
         }
         return;
     }
-    // The socket's space, see-through, then the parts of the bodies in its way.
-    if let Asm::SocketReach { shown, .. } = k {
+    // The socket's or the tool's space, see-through, then the parts of the bodies in its way.
+    let in_the_way = match k {
+        Asm::SocketReach { shown, .. } => Some(&*shown),
+        Asm::HoleAccess(f) => Some(&f.shown),
+        _ => None,
+    };
+    if let Some(shown) = in_the_way {
         for (i, m) in shown.iter().enumerate() {
             if i == 0 {
                 shaded_mesh(painter, proj, m, t.accent, 70);
