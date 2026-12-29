@@ -2250,13 +2250,14 @@ fn convert_to_sheet(
         };
         let as_ruled =
             |own: f64| same(own, sheet.thickness) && conversion.modelled_radii.iter().all(|(j, r)| bend_radius(*j).is_some_and(|b| same(*r, b)));
+        let drawn = conversion.drawn_places.as_deref();
         Ok(match conversion.own_thickness {
             None => (sheet, solid),
-            Some(own) if as_ruled(own) => crate::sheet_surface_cuts::engraved(&sheet, &solid, &source.body)?,
+            Some(own) if as_ruled(own) => crate::sheet_surface_cuts::engraved(&sheet, &solid, &source.body, drawn)?,
             Some(own) => {
                 let mut as_modelled = sheet.as_modelled(own, &conversion.modelled_radii);
                 let built = as_modelled.build()?;
-                let (read, _) = crate::sheet_surface_cuts::engraved(&as_modelled, &built, &source.body)?;
+                let (read, _) = crate::sheet_surface_cuts::engraved(&as_modelled, &built, &source.body, drawn)?;
                 let mut sheet = sheet;
                 sheet.recesses = read.recesses;
                 sheet.countersinks = read.countersinks;
