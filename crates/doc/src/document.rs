@@ -7837,6 +7837,10 @@ pub struct Feature {
     /// keeps a face per segment, so the faces its later features picked keep their names.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub section_whole_sides: bool,
+    /// A Trim/Extend made with several rails can follow one continuous cylinder across a
+    /// pipe splice. Earlier trims used a tangent plane, whose face later features can name.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub continuous_pipe_seat: bool,
     /// The two walls that each picked sheet of a Midsurface lies halfway between (#39192): its number
     /// can be another sheet's after an edit. Set when the sheet is picked, and for a design saved
     /// before then, whose picks are found by number, point and the Midsurface's own picks, as it
@@ -11492,6 +11496,7 @@ impl Document {
             section_face_order: false,
             section_whole_sides: false,
             sheet_walls: Vec::new(),
+            continuous_pipe_seat: false,
             plate_face_history: false,
             closed_surface_models,
             pattern_names_in_order: false,
