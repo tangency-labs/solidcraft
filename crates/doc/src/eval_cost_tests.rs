@@ -16080,6 +16080,83 @@ fn a_body_transfer_is_built_again_only_when_a_body_it_moves_changes() {
     edit_and_undo(&mut model, &doc, "a transfer of the edited body", 2, longer("18"));
 }
 
+/// Inserted, converted and reduced meshes read the mesh and the bodies standing in its box.
+/// Deleting an unused construction point before them, or editing a body apart from them, builds
+/// none of them again, whether the mesh is kept beside the solid or not; a body reaching into the
+/// mesh, another tolerance, or another mesh does. All end as a fresh evaluation does (#29661).
+#[test]
+fn a_mesh_is_converted_and_reduced_again_only_when_it_changes() {
+    let mesh_of = |name: &str, x: f64| {
+        let body = solidcraft_kernel::cylinder(Vec3::new(x, 0., 0.), Vec3::Z, 5.0, 10.0).unwrap();
+        let mesh = body.mesh(&solidcraft_kernel::MeshTolerance::chord(0.05)).unwrap();
+        crate::MeshData {
+            name: name.into(),
+            positions: mesh.positions.iter().flat_map(|p| [p.x, p.y, p.z]).collect(),
+            triangles: mesh.triangles.iter().flatten().copied().collect(),
+            color: None,
+            corner_normals: Default::default(),
+            fan_diagonals: Default::default(),
+        }
+    };
+    for (method, keep_mesh) in
+        [(crate::MeshConvertMethod::Standard, false), (crate::MeshConvertMethod::Standard, true), (crate::MeshConvertMethod::Reconstruct, false)]
+    {
+        let what = format!("{method:?}, mesh kept: {keep_mesh}");
+        let mut doc = Document::new("a point before meshes");
+        let point = crate::construct::PointDef::At { point: crate::construct::GeoRef::Point { p: Vec3::ZERO } };
+        let point = add_named(&mut doc, FeatureKind::ConstructionPoint { def: point });
+        block(&mut doc, "Edited", Vec3::new(-40.0, 0.0, 0.0), [10.0, 10.0, 10.0]);
+        let edited = doc.features.last().unwrap().id;
+        let import = |meshes| FeatureKind::MeshImport { file: "scan.stl".into(), meshes };
+        let scan = add_named(&mut doc, import(vec![mesh_of("Scan", 0.0), mesh_of("Copied", 40.0)]));
+        let convert = add_named(
+            &mut doc,
+            FeatureKind::MeshConvert {
+                body: "Scan".into(),
+                tolerance: "0.01 mm".into(),
+                method,
+                repair: false,
+                keep_mesh,
+                named_by_inputs: true,
+                parts_apart: false,
+            },
+        );
+        add_named(
+            &mut doc,
+            FeatureKind::MeshReduce { body: "Copied".into(), triangle_count: None, percentage: Some(90.0), replace_source: keep_mesh },
+        );
+        let mut model = Model::new();
+        model.evaluate(&doc);
+        assert_as_fresh(&model, &doc, &what);
+
+        // The point goes: nothing is built again. Undone, only the point itself is.
+        let mut without = doc.clone();
+        assert_eq!(without.delete_feature(point).unwrap(), [point]);
+        for (doc, rebuilt) in [(&without, 0), (&doc, 1)] {
+            model.cache.lock().unwrap().forget_states();
+            model.evaluate(doc);
+            assert_eq!(model.last_recomputed, rebuilt, "{what}: the point");
+            assert_as_fresh(&model, doc, &what);
+        }
+        edit_and_undo(&mut model, &doc, &format!("{what}: another body edited"), 1, |doc| {
+            let FeatureKind::Box { length, .. } = &mut doc.feature_mut(edited).unwrap().kind else { panic!("box") };
+            *length = "14".into();
+        });
+        // Now the body reaches into the first mesh, whose faces may take names from it.
+        edit_and_undo(&mut model, &doc, &format!("{what}: a body in the mesh"), 4, |doc| {
+            let FeatureKind::Box { length, .. } = &mut doc.feature_mut(edited).unwrap().kind else { panic!("box") };
+            *length = "42".into();
+        });
+        edit_and_undo(&mut model, &doc, &format!("{what}: another tolerance"), 1, |doc| {
+            let FeatureKind::MeshConvert { tolerance, .. } = &mut doc.feature_mut(convert).unwrap().kind else { panic!("conversion") };
+            *tolerance = "0.02 mm".into();
+        });
+        edit_and_undo(&mut model, &doc, &format!("{what}: another mesh"), 3, |doc| {
+            doc.feature_mut(scan).unwrap().kind = import(vec![mesh_of("Scan", 1.0), mesh_of("Copied", 41.0)]);
+        });
+    }
+}
+
 /// A body moved to another component without turning it stays there when a design is opened and
 /// then edited. The saved model's transfer looked like it had changed nothing (the same solid
 /// under the same key), so the first edit after opening put the body back into the component it
@@ -17175,6 +17252,88 @@ fn a_hole_is_not_drilled_again_for_an_edit_of_a_body_off_its_axis() {
         doc.set_param("bx", "100 mm", None, None).unwrap();
         model.evaluate(&doc);
         assert_eq!(full_eval_snapshot(&model), full_eval_snapshot(&cold_model(&doc)), "named: {named}");
+    }
+}
+
+/// A hole placed at a position in a design of several components reads the bodies about its axis,
+/// whichever component they are of, as in a design of one: the holes of one part stand when an
+/// unused construction point of another part goes, or another part's body away from their axes
+/// changes (#29661). A body of another part moved onto the axis, a part placed elsewhere with its
+/// holes, and a cut body placed otherwise than the hole each give what a cold evaluation gives.
+#[test]
+fn a_hole_is_not_drilled_again_for_an_edit_of_another_part() {
+    for named in [false, true] {
+        let mut doc = Document::new("holes in parts");
+        let small = doc.add_component(Some("Small"), 0).unwrap();
+        let heavy = doc.add_component(Some("Heavy"), 0).unwrap();
+        let of = |doc: &mut Document, id: u64, component: u64| doc.feature_mut(id).unwrap().component = component;
+        block(&mut doc, "Block", Vec3::new(200.0, 0.0, 0.0), [20.0; 3]);
+        let own = doc.features[0].id;
+        of(&mut doc, own, small);
+        let point = crate::construct::PointDef::At { point: crate::construct::GeoRef::Vertex { at: Vec3::new(210.0, 10.0, 20.0), edges: None } };
+        let point = add_named(&mut doc, FeatureKind::ConstructionPoint { def: point });
+        of(&mut doc, point, small);
+        block(&mut doc, "Plate", Vec3::ZERO, [100.0, 100.0, 10.0]);
+        let plate = doc.features[2].id;
+        of(&mut doc, plate, heavy);
+        for k in 0..2 {
+            let id = doc.add_feature(hole(Vec3::new(20.0 + 20.0 * f64::from(k), 20.0, 10.0), -Vec3::Z, 5.0), None).unwrap();
+            of(&mut doc, id, heavy);
+            if named {
+                doc.feature_mut(id).unwrap().participants = vec!["Plate".into()];
+            }
+        }
+        let mut model = Model::new();
+        model.evaluate(&doc);
+        assert!(model.results.iter().all(|r| r.error.is_none() && r.warning.is_none()), "{:?}", model.results);
+        let same = |model: &Model, doc: &Document, what: &str| {
+            assert_eq!(full_eval_snapshot(model), full_eval_snapshot(&cold_model(doc)), "named {named}: {what}");
+        };
+
+        // The other part's point goes: nothing is built again.
+        doc.delete_feature(point).unwrap();
+        model.evaluate(&doc);
+        assert_eq!(model.last_recomputed, 0, "named {named}: no hole reads the point");
+        same(&model, &doc, "point deleted");
+
+        // Its block changes away from the holes: the block alone.
+        if let FeatureKind::Box { height, .. } = &mut doc.feature_mut(own).unwrap().kind {
+            *height = "8".into();
+        }
+        model.evaluate(&doc);
+        assert_eq!(model.last_recomputed, 1, "named {named}: the block alone");
+        same(&model, &doc, "block changed");
+
+        // It moves over the first hole, inside its drill's width: that hole is drilled again too.
+        if let FeatureKind::Box { corner, length, width, height, .. } = &mut doc.feature_mut(own).unwrap().kind {
+            *corner = point_expr(Vec3::new(19.0, 19.0, 10.5));
+            (*length, *width, *height) = ("2".into(), "2".into(), "2".into());
+        }
+        model.evaluate(&doc);
+        assert!(model.last_recomputed >= 2, "named {named}: the block and the hole under it");
+        same(&model, &doc, "block over a hole");
+
+        // The holes' part is placed elsewhere: they are drilled in its frame as before.
+        let moved = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 300.0, 0.0, 1.0]];
+        doc.occurrences.iter_mut().find(|o| o.component == heavy).unwrap().transform = moved;
+        model.evaluate(&doc);
+        assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results);
+        same(&model, &doc, "part moved");
+
+        // A hole of the other part, still in the first place, cuts the plate where it is shown now.
+        let id = doc.add_feature(hole(Vec3::new(50.0, 350.0, 10.0), -Vec3::Z, 5.0), None).unwrap();
+        of(&mut doc, id, small);
+        doc.feature_mut(id).unwrap().participants = vec!["Plate".into()];
+        model.evaluate(&doc);
+        assert!(super::hole_reads(&doc, &BTreeMap::new(), doc.feature(id).unwrap(), &model.state_before(id)).is_none(), "a plate placed otherwise");
+        same(&model, &doc, "hole across parts");
+        for y in ["90", "100"] {
+            if let FeatureKind::Box { width, .. } = &mut doc.feature_mut(plate).unwrap().kind {
+                *width = y.into();
+            }
+            model.evaluate(&doc);
+            same(&model, &doc, y);
+        }
     }
 }
 
