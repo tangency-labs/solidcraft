@@ -995,19 +995,22 @@ fn rays_meet_a_boss_foot_round_where_its_section_says() {
 
 /// A little above the foot round of the boss, which ends at z = 5, its torus carried on is still
 /// within a thousandth of the boss's side: `3 + h² / 2` from the axis at the height `h`. A level
-/// ray there meets the side alone, at 3, and goes in and out through it.
+/// ray there meets the side alone, at 3, and goes in and out through it. It runs 0.7 beside the
+/// axis, clear of the seam of the side, where [`solidcore::query::brep::FaceHit::enters`] is not
+/// told.
 #[test]
 fn a_ray_just_past_the_end_of_a_boss_foot_round_meets_the_boss_alone() {
     use solidcore::math::Vec3;
     use solidcore::query::brep::{face_hits, Ray};
     let (k, mut b) = plate_and_boss_body(true);
     let round = tori(&k, &b)[0].0;
+    let half = (9.0_f64 - 0.49).sqrt();
     for height in [0.005, 0.01, 0.02, 0.04] {
-        let from = Point3::new(-30.0, 0.0, 5.0 + height);
+        let from = Point3::new(-30.0, 0.7, 5.0 + height);
         let ray = Ray::new(from, Vec3::new(1.0, 0.0, 0.0)).unwrap();
         let hits = face_hits(&k, &mut b, ray).unwrap();
         assert_eq!(hits.len(), 2, "{height}: {hits:?}");
-        for (hit, (want, enters)) in hits.iter().zip([(27.0, true), (33.0, false)]) {
+        for (hit, (want, enters)) in hits.iter().zip([(30.0 - half, true), (30.0 + half, false)]) {
             assert!(hit.face != round, "{height}: {hits:?}");
             assert!((hit.distance - want).abs() < 1e-9, "{height}: {hits:?}");
             assert_eq!(hit.enters, Some(enters), "{height}: {hits:?}");
