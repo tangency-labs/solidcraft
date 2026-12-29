@@ -1,7 +1,7 @@
 //! The Wrap to Face window: `sketch.wrap_to_face` from the SKETCH tab's REFERENCE panel while a
 //! sketch is being edited. Picks: a curve of the sketch to wrap (another, earlier one), the
-//! cylindrical or conical face, and the corner, edge or sketch point the wrapped sketch's origin is
-//! placed by (left empty: it lies on the side the sketch faces, level with its origin). Values: the whole sketch or only the picked curves, and Flip. A line says
+//! cylindrical, conical or spline face, and the corner, edge or sketch point the wrapped sketch's origin is
+//! placed by (left empty: it lies on the side the sketch faces, level with its origin; a spline face needs it, and the command says so). Values: the whole sketch or only the picked curves, and Flip. A line says
 //! which sketch is wrapped and which gets the 3D curves. They are previewed live; the command's
 //! refusals, and its notes on curves that can lie over each other or run past the edge of the face,
 //! show in the window.

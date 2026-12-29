@@ -1,9 +1,9 @@
 //! Contract and reply of `sketch.wrap_to_face` (`cmd/sketch_wrap.rs`): the flat curves of a sketch
-//! wrapped round a cylindrical or conical face at their true size, as linked 3D curves of the
-//! active sketch.
+//! wrapped at their true size round a cylindrical or conical face, or a spline face that unrolls, as
+//! linked 3D curves of the active sketch.
 //!
-//! Whether the sketch, its curves and the face exist, whether the face is round, and whether the
-//! curves stay clear of a cone's tip are the handler's (and the design's) to check.
+//! Whether the sketch, its curves and the face exist, whether the face unrolls, and whether the curves stay
+//! on it and clear of a cone's tip are the handler's (and the design's) to check.
 
 use std::borrow::Cow;
 
@@ -48,7 +48,7 @@ impl JsonSchema for WrapAnchor {
     fn json_schema(generator: &mut SchemaGenerator) -> Schema {
         let point = generator.subschema_for::<Point3>();
         json_schema!({
-            "description": "Where the sketch lies: {vertex: [x, y, z], body?} (at that corner), {edge: [x, y, z], body?} (an edge that runs round the face gives how far along it, one that runs along the face how far round; the sketch's own position gives the rest), {sketch: id or name, point: id} (at a point of another sketch, earlier in the timeline than the active one), or a bare point [x, y, z] in mm on one of these: a corner is taken first, then a sketch point, then an edge. A point that meets none of them, such as a spot on a face, is refused.",
+            "description": "Where the sketch lies: {vertex: [x, y, z], body?} (at that corner), {edge: [x, y, z], body?} (an edge that runs round the face gives how far along it, one that runs along the face how far round; the sketch's own position gives the rest; on a spline face only an edge along it says a place), {sketch: id or name, point: id} (at a point of another sketch, earlier in the timeline than the active one), or a bare point [x, y, z] in mm on one of these: a corner is taken first, then a sketch point, then an edge. A point that meets none of them, such as a spot on a face, is refused.",
             "anyOf": [
                 {"type": "object", "properties": {"vertex": point, "body": {"type": "string", "description": "The body the corner belongs to. Default: the face's body where it has one there, else the nearest."}}, "required": ["vertex"]},
                 {"type": "object", "properties": {"edge": point, "body": {"type": "string", "description": "The body the edge belongs to. Default: the face's body where it has one there, else the nearest."}}, "required": ["edge"]},
@@ -59,9 +59,10 @@ impl JsonSchema for WrapAnchor {
     }
 }
 
-/// Wrap the flat curves of a sketch round a cylindrical or conical face at their true size, as if
-/// the sketch were printed on paper and the paper laid on the face: lengths and angles along the face
-/// are those drawn. The curves are added to the active sketch as linked 3D curves, one for each chain
+/// Wrap the flat curves of a sketch round a cylindrical or conical face, or a spline face with straight
+/// lines along it such as the side of an extruded curve, at their true size, as if the sketch were printed on
+/// paper and the paper laid on the face: lengths and angles along the face are those drawn. A face that is
+/// curved both ways stretches when it is laid flat, and is refused. The curves are added to the active sketch as linked 3D curves, one for each chain
 /// of curves that meet, and follow the sketch and the face. One undo step.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = required)]
@@ -74,14 +75,15 @@ pub struct WrapParams {
     #[serde(default)]
     pub curves: Option<Vec<String>>,
     /// A point [x, y, z] in mm on the face: it picks the face (the body's face nearest it), which
-    /// must be a cylinder or a cone. The wrap keeps the face by name, not by this point.
+    /// must be a cylinder, a cone or a spline that unrolls. The wrap keeps the face by name, not by this point.
     #[serde(default, deserialize_with = "some", skip_serializing_if = "Option::is_none")]
     pub face: Option<Point3>,
     /// The face's body, by name. Default: the body nearest the `face` point.
     #[serde(default)]
     pub body: Option<String>,
     /// What places the sketch's `from` point on the face, kept by name so it follows the model.
-    /// Default: the sketch lies on the side it faces, level with its origin.
+    /// Default: the sketch lies on the side it faces, level with its origin. A spline face has no such side:
+    /// there it is needed.
     #[serde(default)]
     pub anchor: Option<WrapAnchor>,
     /// The point [x, y] in mm of the wrapped sketch that lies at the anchor. Default: its origin.
@@ -114,11 +116,13 @@ fn required(schema: &mut Schema) {
 pub struct WrapResult {
     #[serde(flatten)]
     pub made: LinkMade,
-    /// How far round the face's axis the curves reach together, in turns.
-    pub turns: f64,
+    /// How far round the face the curves reach together, in turns. Left out for a spline face that doesn't
+    /// close on itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turns: Option<f64>,
     /// At most how far a curve lies from the exact wrap of the drawn one, in mm.
     pub bound: f64,
-    /// Whether the curves run past the face's edges; they go on round the same cylinder or cone.
+    /// Whether the curves run past the face's edges; they go on along the same surface.
     pub past_face: bool,
     /// The curves of the sketch that were not wrapped: construction and 3D curves.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

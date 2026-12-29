@@ -197,6 +197,42 @@ fn a_wrong_face_is_refused_and_cancel_leaves_nothing() {
     assert_eq!(h.app.session.doc.to_json(), before);
 }
 
+/// The side of an extruded spline: the window asks for a place on it, and with an edge along it picked the
+/// sketch is wrapped, level with its own origin.
+#[test]
+fn a_spline_face_asks_for_a_place_and_takes_an_edge() {
+    let mut h = bar(6.0);
+    run(&mut h, "sketch.finish", json!({}));
+    run(&mut h, "sketch.create", json!({"plane": {"origin": [100, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "P"}));
+    run(&mut h, "sketch.spline.fit_point", json!({"points": [[0, 0], [20, 8], [45, 2], [70, 15]]}));
+    run(&mut h, "sketch.line", json!({"points": [[70, 15], [70, -20], [0, -20], [0, 0]]}));
+    run(&mut h, "sketch.finish", json!({}));
+    run(&mut h, "solid.extrude", json!({"sketch": "P", "profiles": [0], "distance": 40, "body_name": "Wall"}));
+    run(&mut h, "sketch.create", json!({"plane": "XY", "name": "On the wall"}));
+    h.app.start(COMMAND);
+    settle(&mut h);
+    let side = crate::dialogs::face_sel_on(&h.app.session, Some("Wall"), Vec3::new(120.0, 8.0, 20.0)).unwrap();
+    let edge = crate::dialogs::edge_sel_on(&h.app.session, Some("Wall"), Vec3::new(170.0, 15.0, 20.0)).unwrap();
+    let curve = drawn(&h, 0);
+    pick(&mut h, CURVES, vec![curve]);
+    pick(&mut h, FACE, vec![side]);
+    settle(&mut h);
+    assert!(
+        h.app.preview.error.as_deref().is_some_and(|e| e.contains("pick a corner, a sketch point or an edge along the face")),
+        "{:?}",
+        h.app.preview.error
+    );
+    // Seen from outside, from +Y, the sketch's X runs toward -X: from the far edge onto the face.
+    pick(&mut h, ANCHOR, vec![edge]);
+    settle(&mut h);
+    assert!(h.app.preview.error.is_none(), "{:?}", h.app.preview.error);
+    press(&mut h, "dialog:ok");
+    assert!(h.app.dialog.is_none());
+    let made = wraps(&h);
+    let [(_, _, place)] = &made[..] else { panic!("one wrap") };
+    assert!(matches!(place.anchor.as_deref(), Some(LinkSource::Edge { .. })), "{:?}", place.anchor);
+}
+
 /// Curves of two sketches, or of the sketch being edited, are no wrap.
 #[test]
 fn the_curves_are_of_one_other_sketch() {

@@ -5,7 +5,7 @@
 //! sheet is made of, and where its neutral surface lies through the thickness, is the
 //! application's.
 
-use cad_geom::flat_place::FlatPlace;
+use cad_geom::flat_place::{FlatPlace, StraightLine};
 use cad_values::{Seg2, Vec2, Vec3};
 use solidcore_record::brep::{Curve, Curve2, Surface};
 
@@ -23,8 +23,11 @@ pub enum FlatEdge {
     Spans(Vec<Seg2>),
 }
 
-/// Flat curves that run on end to end, wrapped round a cylinder or a cone
-/// ([`Developables::wrap_curves`]).
+/// Flat curves that run on end to end: each with its interval (their z is 0), and whether the last
+/// runs on into the first.
+pub type FlatChain = (Vec<(Curve, [f64; 2])>, bool);
+
+/// A chain of flat curves wrapped round a surface ([`Developables::wrap_curves`]).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Wrapped {
     /// Each curve and its interval, in the order given, run the way it was drawn; those with no
@@ -33,17 +36,19 @@ pub struct Wrapped {
     pub curves: Vec<(Curve, [f64; 2])>,
     /// At most how far a curve lies from the exact image of the flat one, mm.
     pub bound: f64,
-    /// The least and greatest angle round the axis, in radians and never taken modulo a turn.
-    pub u: [f64; 2],
+    /// The least and greatest angle round the axis, in radians and never taken modulo a turn; on a
+    /// spline face that closes on itself, the share of the way round its parameter gives, times a turn.
+    /// `None` on one that doesn't close.
+    pub u: Option<[f64; 2]>,
 }
 
 /// Why flat curves are not wrapped ([`Developables::wrap_curves`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WrapRefused {
-    /// The curve refused, by its place among those given; `None` for the surface, or the place on it
+    /// The curve refused, by its chain and its place in it; `None` for the surface, or the place on it
     /// ([`DevelopRefused::Apex`]: at a cone's apex or past it; [`DevelopRefused::NoDirection`]: on
     /// the axis).
-    pub curve: Option<usize>,
+    pub curve: Option<[usize; 2]>,
     /// The refusal.
     pub why: DevelopRefused,
 }
@@ -67,8 +72,17 @@ pub enum DevelopRefused {
     /// A flat curve that runs behind a cone's apex, seen from where the flat is laid: each point there
     /// has two places on the cone.
     BehindApex,
-    /// A point on a surface's axis, about which no direction leads to it.
+    /// A point on a surface's axis, about which no direction leads to it; or as near two places of a
+    /// spline surface.
     NoDirection,
+    /// A spline surface that is curved both ways somewhere, so that it stretches when it is laid flat.
+    Stretches,
+    /// A spline surface with a sharp edge inside it, which doesn't unroll in one piece.
+    Crease,
+    /// A spline surface that isn't given by straight lines along one of its parameters.
+    NoRulings,
+    /// A place past an end of a spline surface, across its straight lines: it goes on nowhere.
+    PastEnd,
     /// The build has no kernel to answer (the stub build, `docs/design/kernel-layer.md` §3).
     NoKernel,
 }
@@ -111,24 +125,27 @@ pub trait Developables: Backend {
     /// within the kernel's budget are proved to follow within `target`.
     fn flatten_curves(&self, surface: &Surface, depth: f64, curves: &[Curve2], target: f64) -> Result<Vec<FlatEdge>, DevelopRefused>;
 
-    /// The flat `curves` (their z is 0), which run on end to end, and where they are `closed` from
-    /// the last to the first, laid on the cylinder or cone
-    /// `surface` as `place` says, at their true size: each within `target` mm of its exact image, a
-    /// line or a circle where that is one.
+    /// The flat `chains` laid on `surface` as `place` says, at their true size: each curve within `target`
+    /// mm of its exact image, a line or a circle where that is one. The surface is a cylinder, a cone, or a
+    /// spline with a straight line through every point that is proved to unroll.
     ///
     /// # Errors
     ///
     /// [`WrapRefused`]: [`DevelopRefused::Apex`] for a curve that comes within `target` of a cone's
-    /// apex (a straight line along the cone's side may end there), [`DevelopRefused::BehindApex`], [`DevelopRefused::NotCertified`], and as
-    /// [`Developables::chart_point`] for a surface or a curve the kernel does not read.
-    fn wrap_curves(
-        &self,
-        surface: &Surface,
-        place: &FlatPlace,
-        curves: &[(Curve, [f64; 2])],
-        closed: bool,
-        target: f64,
-    ) -> Result<Wrapped, WrapRefused>;
+    /// apex (a straight line along the cone's side may end there), or of where a spline's straight lines
+    /// meet; [`DevelopRefused::BehindApex`]; [`DevelopRefused::NotCertified`]; for a spline
+    /// [`DevelopRefused::Stretches`], [`DevelopRefused::Crease`], [`DevelopRefused::NoRulings`] and
+    /// [`DevelopRefused::PastEnd`]; and as [`Developables::chart_point`] for a surface or a curve the
+    /// kernel does not read.
+    fn wrap_curves(&self, surface: &Surface, place: &FlatPlace, chains: &[FlatChain], target: f64) -> Result<Vec<Wrapped>, WrapRefused>;
+
+    /// The straight line through the point of the spline `surface` nearest `near`, that point its
+    /// [`StraightLine::on`]. The surface is proved to unroll, and as long along its lines as need be.
+    ///
+    /// # Errors
+    ///
+    /// As [`Developables::wrap_curves`] for the surface and the place.
+    fn ruling_at(&self, surface: &Surface, near: [f64; 3]) -> Result<StraightLine, DevelopRefused>;
 
     /// The pieces of `curve` from parameter `span[0]` to `span[1]` over which it is smooth, in
     /// order, each with bounds on its first four derivatives. `None` for a curve whose pieces

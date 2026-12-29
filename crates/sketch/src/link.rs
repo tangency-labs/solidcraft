@@ -262,7 +262,8 @@ pub enum LinkSource {
     /// A helix wound on the cylinder or cone face through `at`, about its axis: where it starts
     /// and ends, its turns or pitch and which way it winds are `helix`'s. A 3D curve.
     Helix { body: String, at: Vec3, helix: Box<HelixSpec> },
-    /// The flat curves of a sketch wrapped round a cylinder or cone face at their true size, as
+    /// The flat curves of a sketch wrapped at their true size round a cylinder or cone face, or
+    /// a spline face that unrolls, as
     /// `place` lays them: 3D curves, one for each chain of curves that meet end to end. `curves`
     /// lists them; none listed: every curve that is not construction, those drawn later too. The
     /// face is the one the link's `face_name` names; `at` is where it was picked, and finds

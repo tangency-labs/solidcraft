@@ -10,8 +10,8 @@ use solidcraft_kernel_api::OpKind;
 use solidcraft_kernel_api::record::brep::{Curve, Curve2, Surface};
 use solidcraft_kernel_api::record::{Seg2, Vec2, Vec3};
 
-pub use cad_geom::flat_place::FlatPlace;
-pub use solidcraft_kernel_api::developables::{DevelopRefused, FlatEdge, WrapRefused, Wrapped};
+pub use cad_geom::flat_place::{FlatPlace, StraightLine};
+pub use solidcraft_kernel_api::developables::{DevelopRefused, FlatChain, FlatEdge, WrapRefused, Wrapped};
 
 #[cfg(not(feature = "solidcore"))]
 use crate::stub::{Never, unanswered};
@@ -84,21 +84,34 @@ pub fn flatten_curves(surface: &Surface, depth: f64, curves: &[Curve2], target: 
     }
 }
 
-/// The flat `curves` (their z is 0), which run on end to end, and where they are `closed` from the
-/// last to the first, laid on the cylinder or cone `surface`
-/// as `place` says, at their true size: each within `target` mm of its exact image, a line or a
-/// circle where that is one.
+/// The flat `chains` laid on `surface`, a cylinder, a cone or a spline that unrolls, as `place` says, at
+/// their true size: each curve within `target` mm of its exact image, a line or a circle where that is
+/// one.
 ///
 /// # Errors
 /// [`WrapRefused`]: [`DevelopRefused::Apex`] for a curve that comes within `target` of a cone's apex,
-/// [`DevelopRefused::BehindApex`], [`DevelopRefused::NotCertified`], and as [`chart_point`] for a
-/// surface or a curve the kernel does not read.
-pub fn wrap_curves(surface: &Surface, place: &FlatPlace, curves: &[(Curve, [f64; 2])], closed: bool, target: f64) -> Result<Wrapped, WrapRefused> {
+/// [`DevelopRefused::BehindApex`], [`DevelopRefused::NotCertified`], a spline's own refusals
+/// ([`Developables::wrap_curves`]), and as [`chart_point`] for a surface or a curve the kernel does not read.
+pub fn wrap_curves(surface: &Surface, place: &FlatPlace, chains: &[FlatChain], target: f64) -> Result<Vec<Wrapped>, WrapRefused> {
     match which(OpKind::Developables) {
         #[cfg(feature = "solidcore")]
-        Which::Solidcore => Solidcore.wrap_curves(surface, place, curves, closed, target),
+        Which::Solidcore => Solidcore.wrap_curves(surface, place, chains, target),
         #[cfg(not(feature = "solidcore"))]
         Which::Stub => Err(WrapRefused { curve: None, why: DevelopRefused::NoKernel }),
+    }
+}
+
+/// The straight line through the point of the spline `surface` nearest `near`, that point its
+/// [`StraightLine::on`]; the surface goes on along its lines past its ends.
+///
+/// # Errors
+/// As [`wrap_curves`] for the surface and the place.
+pub fn ruling_at(surface: &Surface, near: [f64; 3]) -> Result<StraightLine, DevelopRefused> {
+    match which(OpKind::Developables) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Solidcore.ruling_at(surface, near),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Err(DevelopRefused::NoKernel),
     }
 }
 

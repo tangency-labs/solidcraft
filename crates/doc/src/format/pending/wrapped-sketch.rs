@@ -1,6 +1,6 @@
 //! A sketch can hold a `wrapped_on_face` link (`LinkSource::WrappedOnFace`, made by
 //! `sketch.wrap_to_face`): the flat curves of `sketch` (`curves`, or all when it lists none)
-//! wrapped at their true size round the cylindrical or conical face of `body` that the link's
+//! wrapped at their true size round the face of `body` (a cylinder, a cone, or a spline that unrolls) that the link's
 //! `face_name` names (`at`: where it was picked), laid as `place` says (`anchor`, a vertex, an edge or a
 //! sketch point, found by the link's `vertex_name` or `edge_name`; `from`; `angle` in degrees; `flip`;
 //! and `sense`, the way `up` and the `side`, chosen once), and which curves each 3D curve came from
