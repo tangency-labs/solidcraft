@@ -167,6 +167,33 @@ fn a_step_loses_the_new_kernels_mark_when_it_is_edited_or_builds_and_keeps_it_by
     assert_eq!(marks(&app), [true, false], "the new kernel builds it after all");
 }
 
+/// Renaming a body or a parameter writes the new name into the steps that use it. That is no edit of
+/// them, and neither is taking it back.
+#[test]
+fn a_rename_of_what_a_step_uses_keeps_the_new_kernels_mark() {
+    let mut app = sample_with_the_old_kernel(&["Extrude1", "Fillet1"]);
+    let ids = ["Extrude1", "Fillet1"].map(|n| app.session.doc.find_feature(n).unwrap().id);
+    let marks = |app: &SolveApp| ids.map(|id| crate::timeline::feature_status(app, id).is_some());
+    let kinds = |app: &SolveApp| ids.map(|id| app.session.doc.feature(id).unwrap().kind.clone());
+    let before = kinds(&app);
+    app.run("parameters.rename", json!({"name": "thickness", "new_name": "plate_height"})).unwrap();
+    assert_ne!(kinds(&app)[0], before[0], "the extrude's distance has the new name");
+    assert_eq!(marks(&app), [true, true]);
+    let between = kinds(&app);
+    app.run("body.rename", json!({"body": "Plate", "name": "Base plate"})).unwrap();
+    assert_ne!(kinds(&app)[1], between[1], "the fillet's body has the new name");
+    assert_eq!(marks(&app), [true, true]);
+    for command in ["edit.undo", "edit.undo", "edit.redo", "edit.redo"] {
+        app.run(command, json!({})).unwrap();
+        assert_eq!(marks(&app), [true, true], "{command}");
+    }
+    app.run("timeline.edit", json!({"feature": ids[1], "set": {"radius": "5 mm"}})).unwrap();
+    assert_eq!(marks(&app), [true, false], "an edit still takes it away");
+    // A rename after the edit doesn't bring it back.
+    app.run("body.rename", json!({"body": "Base plate", "name": "Plate"})).unwrap();
+    assert_eq!(marks(&app), [true, false]);
+}
+
 /// Three sketches, one in each state (#7245): Guide is under constrained, Fixed is fully
 /// constrained, and Reach's constraints conflict once `w` moves Guide's line out of its 12 mm
 /// line's reach.

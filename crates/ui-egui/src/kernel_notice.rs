@@ -9,8 +9,9 @@
 //! connects the new one lands.
 use std::cell::Cell;
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use solidcraft_engine::Session;
 use solidcraft_engine::doc::{FeatureKind, ModelBody};
 
 use crate::SolveApp;
@@ -51,7 +52,7 @@ pub struct State {
     /// Whether the design of this session and revision has a rebuilt body to use, as last looked up.
     rebuilt: Cell<Option<(u64, u64, bool)>>,
     /// What each design's steps and bodies are marked with. It outlasts the message.
-    marked: BTreeMap<u64, Marked>,
+    marked: Mutex<BTreeMap<u64, Marked>>,
     /// Counts what [`Self::marked`] was changed by, for the lists that keep what they drew.
     revision: u64,
     standing: Mutex<Option<(StandingKey, Arc<Standing>)>>,
@@ -66,10 +67,10 @@ impl State {
 
 /// The findings of one design.
 enum Marked {
-    /// Each step with its definition as it was when it was said: once it is edited, what the new
-    /// kernel said of it no longer holds. Nor is it marked while it is suppressed or rolled back, as
-    /// no step is.
-    Steps(Vec<(Finding, FeatureKind)>),
+    /// Each step with its definition as it was when it was said, and as each rename since left it:
+    /// once it is edited, what the new kernel said of it no longer holds. Nor is it marked while it is
+    /// suppressed or rolled back, as no step is.
+    Steps(Vec<(Finding, Vec<FeatureKind>)>),
     Bodies(Vec<Finding>),
 }
 
@@ -80,7 +81,10 @@ type StandingKey = (u64, u64, usize, u64);
 #[derive(Default)]
 struct Standing {
     steps: BTreeMap<u64, String>,
+    /// By the feature that holds the body as it was saved.
     bodies: BTreeMap<u64, String>,
+    /// By their names now: the bodies a join keeps as one, which other features made.
+    joined: BTreeMap<String, String>,
 }
 
 /// Says how the design `uid` opened, while its tab is the one shown. A design that keeps its bodies
@@ -88,39 +92,63 @@ struct Standing {
 /// ([`replaces_status`]).
 pub fn say(app: &mut SolveApp, uid: u64, opened: Opened) {
     // What was said of designs closed since goes with them.
-    let known = |app: &SolveApp| app.kernel_notices.said.keys().chain(app.kernel_notices.marked.keys()).copied().collect::<Vec<_>>();
-    for uid in known(app) {
+    let known: Vec<u64> = marked_mut(app).keys().chain(app.kernel_notices.said.keys()).copied().collect();
+    for uid in known {
         if crate::documents::tab_for_uid(app, uid).is_none() {
             app.kernel_notices.said.remove(&uid);
-            app.kernel_notices.marked.remove(&uid);
+            marked_mut(app).remove(&uid);
         }
     }
     let marked = match &opened {
         Opened::WithOldKernel { steps, .. } => {
             let doc = crate::documents::render_owner(app, uid).map(|s| s.doc.clone());
             let kind = |f: &Finding| doc.as_ref()?.feature(f.feature).map(|step| step.kind.clone());
-            Marked::Steps(steps.iter().filter_map(|f| Some((f.clone(), kind(f)?))).collect())
+            Marked::Steps(steps.iter().filter_map(|f| Some((f.clone(), vec![kind(f)?]))).collect())
         }
         Opened::TookTooLong { .. } => Marked::Steps(Vec::new()),
         Opened::OtherShape { bodies, .. } => Marked::Bodies(bodies.clone()),
     };
-    app.kernel_notices.marked.insert(uid, marked);
+    marked_mut(app).insert(uid, marked);
     app.kernel_notices.said.insert(uid, opened);
     app.kernel_notices.revision += 1;
 }
 
 /// The new kernel builds step `feature` of the design `uid` after all: its mark goes.
 pub fn builds(app: &mut SolveApp, uid: u64, feature: u64) {
-    if let Some(Marked::Steps(steps)) = app.kernel_notices.marked.get_mut(&uid) {
+    if let Some(Marked::Steps(steps)) = marked_mut(app).get_mut(&uid) {
         steps.retain(|(finding, _)| finding.feature != feature);
-        app.kernel_notices.revision += 1;
+    }
+    app.kernel_notices.revision += 1;
+}
+
+fn marked_mut(app: &SolveApp) -> MutexGuard<'_, BTreeMap<u64, Marked>> {
+    app.kernel_notices.marked.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Adds to `known`, a step's definitions, what each rename since made of it: a body's or a
+/// parameter's new name is written into the steps that use it, which is no edit of them.
+fn follow_renames(session: &Session, feature: u64, known: &mut Vec<FeatureKind>) {
+    let renames = ["body.rename", "component.rename", "parameters.rename", "parameters.group.rename"];
+    let labels: Vec<&str> = renames.iter().filter_map(|id| Some(solidcraft_engine_app::find_command(id)?.label)).collect();
+    let after = session.undo.iter().skip(1).map(|step| &step.doc).chain([&session.doc]);
+    for (step, after) in session.undo.iter().zip(after) {
+        if !labels.contains(&step.label.as_str()) {
+            continue;
+        }
+        if let (Some(was), Some(now)) = (step.doc.feature(feature), after.feature(feature))
+            && known.contains(&was.kind)
+            && !known.contains(&now.kind)
+        {
+            known.push(now.kind.clone());
+        }
     }
 }
 
 /// The marks of the design shown now that still hold, worked out once for each change of it.
 fn standing(app: &SolveApp) -> Option<Arc<Standing>> {
     let session = &app.session;
-    let marked = app.kernel_notices.marked.get(&session.uid)?;
+    let mut all = marked_mut(app);
+    let marked = all.get_mut(&session.uid)?;
     let key = (session.uid, session.revision, Arc::as_ptr(&session.doc) as usize, app.kernel_notices.revision);
     let mut kept = app.kernel_notices.standing.lock().unwrap_or_else(PoisonError::into_inner);
     if let Some((was, standing)) = kept.as_ref()
@@ -132,9 +160,13 @@ fn standing(app: &SolveApp) -> Option<Arc<Standing>> {
     match marked {
         Marked::Steps(steps) => {
             let built = session.doc.marker.unwrap_or(session.doc.features.len());
-            for (finding, was) in steps {
-                let step = session.doc.features.iter().take(built).find(|step| step.id == finding.feature);
-                if step.is_some_and(|step| !step.suppressed && step.kind == *was) {
+            for (finding, known) in steps {
+                let Some(at) = session.doc.feature_index(finding.feature) else { continue };
+                let Some(step) = session.doc.features.get(at) else { continue };
+                if !known.contains(&step.kind) {
+                    follow_renames(session, finding.feature, known);
+                }
+                if at < built && !step.suppressed && known.contains(&step.kind) {
                     standing.steps.insert(finding.feature, finding.detail.clone());
                 }
             }
@@ -142,8 +174,11 @@ fn standing(app: &SolveApp) -> Option<Arc<Standing>> {
         Marked::Bodies(bodies) => {
             let saved = session.kept_as_saved();
             for finding in bodies {
-                if saved.iter().any(|k| k.base == finding.feature) || !session.one_body_as_saved(finding.feature).is_empty() {
+                if saved.iter().any(|k| k.base == finding.feature) {
                     standing.bodies.insert(finding.feature, finding.detail.clone());
+                }
+                for body in session.one_body_as_saved(finding.feature) {
+                    standing.joined.insert(body, finding.detail.clone());
                 }
             }
         }
@@ -169,7 +204,8 @@ pub(crate) fn step_warning(app: &SolveApp, id: u64) -> Option<String> {
 
 /// What the warning mark of `body` says of it: how the new kernel's shape differs from the saved one it shows.
 pub(crate) fn body_warning(app: &SolveApp, body: &ModelBody) -> Option<String> {
-    standing(app)?.bodies.get(&body.feature).map(|why| marked_line("kernel_notice.body_mark", why))
+    let marks = standing(app)?;
+    marks.bodies.get(&body.feature).or_else(|| marks.joined.get(&body.name)).map(|why| marked_line("kernel_notice.body_mark", why))
 }
 
 /// Adds [`step_warning`] to the step's tooltip, after a warning it has of its own.
@@ -518,6 +554,33 @@ mod tests {
         assert!(marked.ends_with("different shape than it was saved with: 100 mm³ saved, 90 mm³ now"), "{marked}");
         h.app.run("timeline.use_rebuilt", json!({})).unwrap();
         assert_eq!(warning(&h), before, "the rebuilt body has none");
+    }
+
+    /// #37253's wheel, whose hub and rim 0.69.0 saved as one body: the pattern that joined them keeps
+    /// it one, and the body is an earlier feature's.
+    #[test]
+    fn a_body_a_join_keeps_as_one_is_marked_in_the_browser() {
+        crate::i18n::install();
+        let mut h = Harness::new();
+        let fixture = concat!(env!("CARGO_MANIFEST_DIR"), "/../engine/src/tests/fixtures/spoked-wheel-19-0.69.0.sc");
+        h.app.run("doc.open", json!({"path": fixture})).unwrap();
+        h.app.home.open = false;
+        let join = h.app.session.doc.features.iter().find(|f| f.name == "Pat").unwrap().id;
+        let kept = h.app.session.one_body_as_saved(join);
+        let [name] = kept.as_slice() else { panic!("{kept:?}") };
+        let made_by = h.app.session.model.state().body(name).unwrap().feature;
+        assert_ne!(made_by, join, "another feature's body");
+        let marks = |h: &Harness| {
+            let state = h.app.session.model.state();
+            state.bodies.iter().filter(|b| body_warning(&h.app, b).is_some()).count()
+        };
+        assert_eq!(marks(&h), 0);
+        let uid = h.app.session.uid;
+        let found = Finding { feature: join, name: name.clone(), detail: "one body saved, two now".into() };
+        say(&mut h.app, uid, other_shape(vec![found]));
+        assert_eq!(marks(&h), 1);
+        h.app.run("timeline.use_rebuilt", json!({})).unwrap();
+        assert_eq!(marks(&h), 0, "two bodies now");
     }
 
     #[test]
