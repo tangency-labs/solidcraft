@@ -494,8 +494,13 @@ pub fn cancel(app: &mut SolveApp, key: &str) -> Result<(), String> {
         for key in keys {
             let _ = cancel(app, &key);
         }
-        // One message for the one action, not the last command's.
-        app.set_status(tr!("operations.more_cancelled", count = &count.to_string()), false);
+        // One message for the one action, not the last command's; with what a paste that was under way
+        // left behind, which nothing would say later.
+        let more = tr!("operations.more_cancelled", count = &count.to_string());
+        match crate::paste_job::dropped(app) {
+            Some(left) => app.set_localized_status(format!("{more}. {left}"), false),
+            None => app.set_status(more, false),
+        }
         return Ok(());
     }
     let row = current(app).into_iter().find(|r| r.key == key).ok_or_else(|| format!("no operation `{key}` is under way"))?;

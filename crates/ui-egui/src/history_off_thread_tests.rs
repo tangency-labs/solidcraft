@@ -4272,6 +4272,65 @@ fn a_cancelled_paste_new_changes_nothing() {
     assert_eq!(h.app.session.doc.features.len(), 2 * doc.features.len(), "{:?}", status(&h));
 }
 
+/// The first of two copies is in and left a joint behind, and the second is cancelled: what is in and
+/// what it left are said, which only the end of the whole paste said before (#42177 review).
+#[test]
+fn a_paste_cancelled_midway_says_what_its_copy_left_behind() {
+    let mut h = two_copied_parts();
+    h.app.run("joint.as_built", json!({"type": "rigid", "a": "Left:1", "b": "Right:1", "name": "Seat"})).unwrap();
+    h.app.status = None;
+    let before = component_names(&h).len();
+    h.app.apply_off_thread = Some(Duration::from_secs(60));
+    assert!(crate::edit_clipboard::paste_as(&mut h.app, None, true));
+    assert_eq!((component_names(&h).len(), status(&h)), (before + 1, None), "the second computes");
+    h.app.cancel_computing();
+    h.frames(2);
+    assert_eq!((component_names(&h).len(), h.app.pastes.len()), (before + 1, 0));
+    let said = status(&h).expect("a message");
+    assert!(said.0.starts_with("Pasted a new copy of Left:1. ") && said.0.contains("Seat") && !said.1, "{said:?}");
+}
+
+/// The first of two copies is taken out again while the second computes: the second is selected. With
+/// one that is gone in the list, nothing was (#42177 review).
+#[test]
+fn a_copy_taken_out_during_the_paste_does_not_keep_the_others_unselected() {
+    let mut h = two_copied_parts();
+    let there: Vec<u64> = h.app.session.doc.components.iter().map(|c| c.id).collect();
+    h.app.apply_off_thread = Some(Duration::from_secs(60));
+    assert!(crate::edit_clipboard::paste_as(&mut h.app, None, true));
+    let new = |h: &Harness| -> Vec<u64> { h.app.session.doc.components.iter().map(|c| c.id).filter(|id| !there.contains(id)).collect() };
+    let first = new(&h);
+    assert_eq!(first.len(), 1, "the second computes");
+    h.app.run("component.delete", json!({"component": first[0]})).unwrap();
+    until_settled(&mut h);
+    let second = new(&h);
+    assert_eq!(second.len(), 1, "{:?}", status(&h));
+    let placed = h.app.session.doc.occurrence_of(second[0]).unwrap().id;
+    assert_eq!(h.app.session.selection, [Sel::Occurrence { path: vec![placed] }]);
+}
+
+/// A sheet that took the focus while a paste computed keeps its own picks when the copies are in
+/// (#42177 review).
+#[test]
+fn a_paste_that_ends_leaves_the_picks_of_a_focused_sheet() {
+    let mut h = two_copied_parts();
+    let before = component_names(&h).len();
+    let release = hold_work(&mut h);
+    assert!(crate::edit_clipboard::paste_as(&mut h.app, None, true));
+    crate::drawing_workspace::select_receiver(&mut h.app, true);
+    let of_the_sheet = h.app.session.selection.clone();
+    drop(release);
+    let ctx = egui::Context::default();
+    while h.app.deferred.is_some() || !h.app.deferred_queue.is_empty() {
+        h.app.poll_deferred(&ctx);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(component_names(&h).len(), before + 2, "{:?}", status(&h));
+    assert_eq!(h.app.session.selection, of_the_sheet);
+    crate::drawing_workspace::select_receiver(&mut h.app, false);
+    assert_eq!(h.app.session.selection.len(), 2, "the model's own picks, the two parts copied, come back");
+}
+
 /// The window waits for the first of several copies alone, however quick each one is: waited for
 /// one after another, they hold it for as long as all of them take.
 #[test]
@@ -4460,10 +4519,12 @@ fn bodies_of_another_design_paste_off_the_window_thread_into_a_group() {
     other.execute("solid.box", &json!({"length": 4, "width": 5, "height": 6, "body_name": "Alpha"})).unwrap();
     other.execute("solid.box", &json!({"corner": [20, 0, 0], "length": 1, "width": 1, "height": 1, "body_name": "Beta"})).unwrap();
     let copied = |name: &str| std::sync::Arc::new(solidcraft_engine::ForeignCopy::of(&other, vec![name.to_string()], Vec::new()).unwrap());
+    let group = h.app.run("browser.group", json!({"component": 0, "folder": "bodies", "name": "Copies"})).unwrap()["group"].clone();
     h.app.apply_off_thread = Some(Duration::ZERO);
     let release = hold_work(&mut h);
     let params = json!({"component": 0, "component_path": [], "placement": "world"});
     assert!(crate::paste_job::foreign(&mut h.app, copied("Alpha"), params, Vec::new()));
+    assert!(crate::paste_job::then_group(&mut h.app, None, json!({"component": 0, "folder": "bodies", "group": group})));
     h.app.session.foreign_copy = Some(copied("Beta"));
     drop(release);
     until_settled(&mut h);
@@ -4472,4 +4533,6 @@ fn bodies_of_another_design_paste_off_the_window_thread_into_a_group() {
     assert_eq!(h.app.session.selection, [Sel::Body { name: "Alpha".into() }]);
     let said = status(&h).expect("a message");
     assert!(said.0.starts_with("Pasted Alpha as imported bodies (without their history)") && !said.1, "{said:?}");
+    let groups = &h.app.session.doc.browser_groups;
+    assert!(groups.len() == 1 && groups.iter().all(|group| group.has_item("Alpha")), "{groups:?}");
 }

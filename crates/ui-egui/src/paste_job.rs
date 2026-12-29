@@ -6,7 +6,8 @@
 //! The paste runs whole on a copy of the design, as Break Link does ([`crate::deferred`]), with a
 //! row in the operations panel that counts what is done and has a Cancel. Cancel, or a paste that
 //! fails, leaves the design as it was. Several components pasted at once are a paste each, in
-//! order, and an undo step each, as before.
+//! order, and an undo step each, as before. Each copies the component as it is when that copy is
+//! made: what is edited in a sketch opened between two of them is in the later ones.
 
 use std::sync::Arc;
 
@@ -147,14 +148,27 @@ pub(crate) fn finished(app: &mut SolveApp, serial: u64, result: &Result<Value, S
     }
 }
 
-/// A paste whose computation was dropped (Cancel) says nothing more; what it pasted before stays.
+/// Forget the pastes whose computation was dropped (Cancel), and say what [`dropped`] has to say.
 pub(crate) fn forget_dropped(app: &mut SolveApp) {
+    if let Some(left) = dropped(app) {
+        app.set_localized_status(left, false);
+    }
+}
+
+/// Forget the pastes whose computation was dropped (Cancel). What such a paste put in before stays;
+/// where that left something behind (a joint to a part not copied), what is in and what was left, for
+/// the caller to say. Pinned by `a_paste_cancelled_midway_says_what_its_copy_left_behind`.
+pub(crate) fn dropped(app: &mut SolveApp) -> Option<String> {
+    let mut left = Vec::new();
     for mut paste in std::mem::take(&mut app.pastes) {
         paste.waiting.retain(|serial| app.heavy_waiting(*serial));
         if !paste.waiting.is_empty() {
             app.pastes.push(paste);
+        } else if !paste.notices.is_empty() {
+            left.push(crate::i18n::tr_diagnostic(&paste.said()));
         }
     }
+    (!left.is_empty()).then(|| left.join(". "))
 }
 
 impl Paste {
@@ -181,24 +195,44 @@ impl Paste {
         }
     }
 
-    /// Select what was pasted. What to say of it, and whether that is an error.
-    fn report(self, app: &mut SolveApp) -> (String, bool) {
-        let bodies: Vec<&str> = self.made.iter().filter_map(|made| if let Sel::Body { name } = made { Some(name.as_str()) } else { None }).collect();
-        let done = match &self.what {
+    /// The names of the bodies pasted.
+    fn bodies(&self) -> Vec<&str> {
+        self.made.iter().filter_map(|made| if let Sel::Body { name } = made { Some(name.as_str()) } else { None }).collect()
+    }
+
+    /// What is pasted, in words.
+    fn done(&self) -> String {
+        let bodies = self.bodies();
+        match &self.what {
             What::Here { pasted, .. } => format!("Pasted a new copy of {}", pasted.join(", ")),
             What::Foreign(copy) if bodies.is_empty() => format!("Pasted independent copies of the components copied in {}", copy.design),
             What::Foreign(_) => format!("Pasted {} as imported bodies (without their history)", bodies.join(", ")),
-        };
-        if app.session.selection != self.made {
-            let _ = app.run("select.set", json!({ "items": self.made }));
         }
-        if let Some(mut group) = self.group.filter(|_| !bodies.is_empty()) {
+    }
+
+    /// [`Self::done`], and what the copies left behind.
+    fn said(&self) -> String {
+        let done = self.done();
+        if self.notices.is_empty() { done } else { format!("{done}. {}", self.notices.join("; ")) }
+    }
+
+    /// Select what was pasted. What to say of it, and whether that is an error.
+    fn report(mut self, app: &mut SolveApp) -> (String, bool) {
+        // One taken out again while a later one computed is not there to select, and the picks of a
+        // sheet that has the focus stay (#42177 review).
+        let made = app.session.surviving_picks(&self.made);
+        if !made.is_empty() && app.session.selection != made && !crate::drawing_workspace::selection_is_drawings(app) {
+            let _ = app.run("select.set", json!({ "items": made }));
+        }
+        let group = self.group.take();
+        let bodies = self.bodies();
+        if let Some(mut group) = group.filter(|_| !bodies.is_empty()) {
             group["items"] = json!(bodies);
             if let Err(why) = app.run("browser.move", group) {
                 // The group went while the paste computed: the bodies are in, outside it.
-                return (format!("{done}, but not into the group: {}", crate::friendly_error("browser.move", &why)), true);
+                return (format!("{}, but not into the group: {}", self.done(), crate::friendly_error("browser.move", &why)), true);
             }
         }
-        (if self.notices.is_empty() { done } else { format!("{done}. {}", self.notices.join("; ")) }, false)
+        (self.said(), false)
     }
 }
