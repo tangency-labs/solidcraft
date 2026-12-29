@@ -412,8 +412,11 @@ impl Cut {
     }
 }
 
+/// How far off either surface [`meet`]'s point may lie (mm), as near as a sewing takes two edges for one.
+const MET: f64 = 1e-6;
+
 /// The point of both surfaces in the plane through `r` square to `tan`, nearest `r`. `None` where
-/// the two run alongside each other there.
+/// the two run alongside each other there, or do not meet near it.
 #[must_use]
 pub fn meet(a: &Surf, b: &Surf, r: Vec3, tan: Vec3) -> Option<Vec3> {
     let mut x = r;
@@ -429,7 +432,8 @@ pub fn meet(a: &Surf, b: &Surf, r: Vec3, tan: Vec3) -> Option<Vec3> {
         }
         x -= (nb.cross(tan) * f[0] + tan.cross(na) * f[1] + na.cross(nb) * f[2]) / det;
     }
-    x.is_finite().then_some(x)
+    let left = [a.off(x), b.off(x), (x - r).dot(tan)];
+    left.iter().all(|v| v.abs() <= MET).then_some(x)
 }
 
 /// The normals of the surfaces `a` and `b` at `r`, and the way each runs from there: square to
@@ -494,6 +498,37 @@ pub fn runs_near(points: &[Vec3], p: Vec3) -> Option<Vec3> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A ball of radius 1 and a level plane: at 0.99 they meet where `x^2 + z^2` is 1 in the plane through
+    /// the root, at 1.001 nowhere, and a place off the ball is not given for one.
+    #[test]
+    fn two_surfaces_that_do_not_meet_give_no_point() {
+        let ball = Surf::Round {
+            form: RoundForm::Sphere {
+                center: Vec3::ZERO,
+                radius: 1.0,
+            },
+            out: 1.0,
+        };
+        let at = |z: f64| {
+            let level = Surf::Plane {
+                point: Vec3::Z * z,
+                normal: Vec3::Z,
+            };
+            meet(
+                &ball,
+                &level,
+                Vec3::new(0.03, 0.0, 0.9991_f64.sqrt()),
+                Vec3::Y,
+            )
+        };
+        let met = at(0.99).unwrap();
+        assert!(
+            (met.len() - 1.0).abs() < 1e-9 && (met.z - 0.99).abs() < 1e-9,
+            "{met:?}"
+        );
+        assert!(at(1.001).is_none());
+    }
 
     #[test]
     fn a_plane_cut_is_the_line_square_to_the_section() {

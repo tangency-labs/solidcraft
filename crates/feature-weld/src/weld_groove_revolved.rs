@@ -527,9 +527,13 @@ fn fill_round(
             let Some(level) = walls[1 - k].last().map(|s| ends(s).1.y) else { continue };
             if let [side] = *chain.faces()
                 && area(side) > area(pick.outer)
-                && let [Seg2::Line { b, .. }] = walls[k].as_mut_slice()
+                && let [Seg2::Line { a, b }] = walls[k].as_mut_slice()
                 && b.y < level
             {
+                // (along its own line: the side of a tapered bar leans)
+                if a.y > level {
+                    b.x = a.x + (b.x - a.x) * (level - a.y) / (b.y - a.y);
+                }
                 b.y = level;
             }
         }

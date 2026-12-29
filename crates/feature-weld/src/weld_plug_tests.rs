@@ -1310,3 +1310,24 @@ fn the_width_of_a_hole_is_read_where_the_parts_meet_w583() {
         assert!((read.0 - wide).abs() < 1e-6 && read.1 == slot, "{read:?}, not {wide}");
     }
 }
+
+/// A plate 8 thick that leans every way, a hole with three corners through it: the middle of the box round the hole's
+/// outline is off the plate's face, the place its symbol points at is on it.
+#[test]
+fn the_mouth_of_a_hole_in_a_leaning_plate_lies_on_its_face() {
+    use solidcraft_kernel::api::{Loop2, Plane, Region2, Vec2, Vec3};
+    let corners = |points: &[[f64; 2]]| Loop2::polygon(&points.iter().map(|&[x, y]| Vec2::new(x, y)).collect::<Vec<_>>());
+    let up = Vec3::new(-1.0, -1.0, 1.0) * (1.0 / 3.0_f64.sqrt());
+    let frame = Plane::from_normal(Vec3::ZERO, up).unwrap();
+    let region = Region2 {
+        outer: corners(&[[-30.0, -30.0], [30.0, -30.0], [30.0, 30.0], [-30.0, 30.0]]),
+        holes: vec![corners(&[[0.0, 0.0], [0.0, 20.0], [16.0, 0.0]])],
+    };
+    let plate = solidcraft_kernel::extrude_planar_regions(&frame, &[region], 0.0, T).unwrap();
+    let mouths: Vec<[f64; 3]> = (0..plate.face_count()).filter_map(|wall| shut_mouth(&plate, wall, None).ok()).map(|(at, _)| at).collect();
+    assert_eq!(mouths.len(), 3);
+    for at in mouths {
+        let level = (at[0] * up.x) + (at[1] * up.y) + (at[2] * up.z);
+        assert!(level.abs() < 1e-6 || (level - T).abs() < 1e-6, "{at:?}: {level}");
+    }
+}

@@ -4208,6 +4208,17 @@ fn a_fillet_at_a_hem_s_leg_builds_by_any_click_there_w405() {
     }
 }
 
+/// The same fillet with a start named on the leg's end: the joint's picks are moved onto its inner edge, the start stays a face.
+#[test]
+fn a_start_named_at_a_hem_s_leg_stays_a_face() {
+    let hem = hemmed(0.01);
+    let end = hem_clicks(&hem, 0.01).into_iter().find(|(what, _)| *what == "end").unwrap().1;
+    let s = saved("fillet", &[("z", 2.0)], vec![("line", end.clone()), ("start", end.clone())], |_| {});
+    let moved = super::hem::leg_picks(&s, &[("hem", &hem)]).unwrap();
+    assert!(moved.picks["line"][0].edge.is_some() && moved.picks["line"][0].face.is_none());
+    assert_eq!(moved.picks["start"], end);
+}
+
 /// B5-10: a hem open 0.5, its leg's end face alone clicked: the fillet its inner edge gives. The gap is past the 0.3 +
 /// 0.1 x 1.414 = 0.441 of ISO 5817 row 3.2 (level C, to 3 thick), so both legs of 2 grow by it to 2.5, from the sheet's
 /// underside: from the leg's end at y 10 out to 12.5, and down to z -2.5, the leg's outer edge. It was refused as naming

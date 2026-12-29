@@ -8046,6 +8046,8 @@ fn fillet_side_built(
     let mut quick_bodies: Vec<Body> = Vec::new();
     // (how many picks made no prism, where the prisms are only the fallback)
     let mut quick_left: Option<usize> = None;
+    // (how much smaller than asked each of the prisms kept to fall back on is made)
+    let mut own_shares: Vec<(FilletPick, f64)> = Vec::new();
     // (the picks that made none, the smallest share of the size the prisms made at a sheet's
     // thickness kept, and how many picks named no joint)
     let (mut undone, mut quick_share, mut unread): (Vec<FilletPick>, f64, usize) = (Vec::new(), 1.0, skipped);
@@ -8367,6 +8369,9 @@ fn fillet_side_built(
                 met = prisms.into_iter().cloned().collect();
             }
             let mixed = !shaped_lying && !far && !meet && made.iter().any(Option::is_some) && made.iter().any(Option::is_none);
+            if meet || mixed {
+                own_shares = quick_picks.iter().zip(&made).filter_map(|(pick, made)| Some((*pick, made.as_ref()?.1))).collect();
+            }
             if crossed || mixed {
                 told_prisms = short.iter().chain(&told_direct).filter(|n| !matches!(n, WeldNotice::PathLength { .. })).cloned().collect();
             }
@@ -8770,9 +8775,18 @@ fn fillet_side_built(
     }
     // a deep penetration's roots under prisms that have none yet: the ones kept to fall back on
     let unrooted = quick_left.is_some() || !met.is_empty();
-    let rooted = |picks: &[FilletPick], bodies: Vec<Body>, notices: &mut Vec<WeldNotice>| {
+    let rooted = |picks: &[FilletPick], shares: &[(FilletPick, f64)], bodies: Vec<Body>, notices: &mut Vec<WeldNotice>| {
         let Some(&deep) = s.size.get("s") else { return bodies };
-        let (fused, told) = with_fused_roots(picks, parts, bodies, size, face, deep, false);
+        // (each at the size its bead is made)
+        let made = |pick: &FilletPick| {
+            let k = shares.iter().find(|(p, _)| p == pick).map_or(1.0, |(_, k)| *k);
+            match size {
+                FilletSize::Legs(legs) => FilletSize::Legs(legs.map(|z| z * k)),
+                FilletSize::Throat(a) => FilletSize::Throat(a * k),
+            }
+        };
+        let roots = picks.iter().map(|pick| FusedRoot::of(pick, parts, made(pick), face, deep)).collect();
+        let (fused, told) = with_roots(roots, parts, bodies, false);
         notices.extend(told);
         fused
     };
@@ -8786,10 +8800,11 @@ fn fillet_side_built(
         let cut_back: Option<Vec<(Body, f64)>> = undone.iter().map(stopped).collect();
         if let Some(cut_back) = cut_back {
             let quick_share = cut_back.iter().map(|(_, k)| *k).fold(quick_share, f64::min);
+            own_shares.extend(undone.iter().copied().zip(cut_back.iter().map(|(_, k)| *k)));
             let cut_back = cut_back.into_iter().map(|(bead, _)| bead);
             let mut bodies: Vec<Body> = quick_bodies.into_iter().chain(met).chain(cut_back).collect();
             let mut notices = Vec::new();
-            bodies = rooted(if unrooted { &joints_asked } else { &undone }, bodies, &mut notices);
+            bodies = rooted(if unrooted { &joints_asked } else { &undone }, &own_shares, bodies, &mut notices);
             if quick_share < 1.0 {
                 notices.push(WeldNotice::SizeReduced { share: quick_share });
             }
@@ -8884,7 +8899,7 @@ fn fillet_side_built(
         }
         notices.extend(lying_told);
         lying::sizes_told(&mut notices, &lying_sizes, parts, fillet_leg(s).unwrap_or(0.0));
-        let bodies = if unrooted { rooted(&joints_asked, quick_bodies, &mut notices) } else { quick_bodies };
+        let bodies = if unrooted { rooted(&joints_asked, &own_shares, quick_bodies, &mut notices) } else { quick_bodies };
         return Ok((BuiltWeld { bodies, notices }, None));
     }
     // runs meeting at a corner the general builder refuses: their prisms, square-ended, as before
@@ -8900,7 +8915,7 @@ fn fillet_side_built(
     if built.is_err() && !met.is_empty() {
         // (`unread`: a joint that builder had left out before it gave up has its prism here)
         let mut notices = if unread + met_left > 0 { vec![WeldNotice::PicksSkipped { count: unread + met_left }] } else { Vec::new() };
-        let bodies = rooted(&joints_asked, met, &mut notices);
+        let bodies = rooted(&joints_asked, &own_shares, met, &mut notices);
         notices.push(WeldNotice::Curved(CORNER_OPEN.to_owned()));
         return Ok((BuiltWeld { bodies, notices }, None));
     }

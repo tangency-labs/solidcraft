@@ -1945,7 +1945,7 @@ fn lay(
     let start = picked(s, "start", parts)?.into_iter().next();
     let start = start.as_ref().and_then(|p| Some((parts.get(p.part)?.1, p)));
     let first = from.or_else(|| first_pick(s, parts));
-    let Placement { paths, mut spans, mut ends, sections, told } = placement(s, paths, start, first, shift, second)?;
+    let Placement { paths, mut spans, mut ends, mut sections, told } = placement(s, paths, start, first, shift, second)?;
     let main = paths.first().ok_or(NO_COURSE)?;
     // what a notch leaves of them: none, and there is nothing to weld
     let notched = paths.iter().any(|path| !path.open.is_empty());
@@ -2013,7 +2013,15 @@ fn lay(
             if path.closed && moved.abs() > 0.5 * length {
                 moved -= length * moved.signum();
             }
-            in_corner |= moved.abs() > 1e-6;
+            if moved.abs() > 1e-6 {
+                in_corner = true;
+                // (its mark is drawn to where it ends; its fields keep what was asked)
+                let along = asked + paths.iter().take(*k).map(Path::length).sum::<f64>();
+                let i = usize::from(end);
+                if let Some(mark) = sections.iter_mut().find(|l| !l.skip && (l.along[i] - along).abs() <= 1e-6) {
+                    mark.ends[i] = path.at(asked + moved);
+                }
+            }
             span[usize::from(end)] += moved;
             cuts.extend(cut);
         }
