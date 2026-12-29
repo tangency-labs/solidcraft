@@ -528,7 +528,7 @@ fn a_jogged_radius_keeps_its_arrow_on_a_narrow_arc() {
     let mut d = dimension(DimensionKind::Radial { edge: edge(), diameter: false }, 10.0, TextPlace::Centred);
     for (radius, wide, far) in [(150.0_f64, 9.2_f64, 120.0_f64), (150.0, 13.1, 60.0), (80.0, 11.2, 50.0), (150.0, 40.0, 60.0)] {
         let half = wide / 2.0 / radius;
-        let at = |angle: f64| [radius * angle.cos(), radius * angle.sin()];
+        let at = |angle: f64| [radius * angle.det_cos(), radius * angle.det_sin()];
         let resolved = read(&[[0.0, 0.0], at(-half), at(0.0), at(half)], "R150.00");
         for (angle, on_arc) in [(0.0, true), (half * 0.9, true), (-half * 0.9, true), (half + 0.02, false)] {
             let way = Vec2::from_angle(angle);
@@ -543,7 +543,7 @@ fn a_jogged_radius_keeps_its_arrow_on_a_narrow_arc() {
             // It may turn along the arc where there is enough of it, never off it.
             let kept = same_points(&[tip], &[straight.arrows[0].0]);
             assert!(kept || on_arc && (angle != 0.0 || wide == 40.0), "{at}: {tip:?}");
-            assert_eq!(tip.y.atan2(tip.x).abs() <= half + 1e-9, on_arc, "{at}: {tip:?}");
+            assert_eq!(tip.y.det_atan2(tip.x).abs() <= half + 1e-9, on_arc, "{at}: {tip:?}");
             assert_eq!(on.text_boxes, straight.text_boxes, "{at}");
             assert_eq!(lines_as(&on, LineRole::Extension), lines_as(&straight, LineRole::Extension), "{at}");
             let lines = lines_as(&on, LineRole::Dimension);
