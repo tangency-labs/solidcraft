@@ -7805,6 +7805,11 @@ pub struct Feature {
     /// names mean that order.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub least_face_piece_order: bool,
+    /// A side made from sketch lines that meet a hair off straight is named from geometry, as
+    /// 0.72.0 and before named it, instead of by those lines (#35622). Set on the sketches of
+    /// designs saved before then, whose stored names mean that.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub guessed_side_names: bool,
     /// The faces of a body past [`crate::naming::MAX_DEPTH`] features are told by their numbers
     /// when the pieces this feature splits it into take its body names, as builds before #38347
     /// named them (`lineage::order_lumps`). Set on the features of designs saved before then that
@@ -7860,6 +7865,12 @@ pub struct Feature {
     /// (saved before then) names its changed plates' faces from geometry, as older builds did.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub plate_face_history: bool,
+    /// A Boundary Surface through a curve network names its face from history, by its place
+    /// (`F<feature>:face:0`), so a sketch on a flat one keeps it. Set on such a feature when it is
+    /// made; one without it (saved before then) names its face from geometry, as older builds did:
+    /// after the face of another body it lies on, where it lies on one.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub network_face_history: bool,
     /// Read closed-shell `SHELL_BASED_SURFACE_MODEL` entities in an `Import` feature as closed
     /// surface bodies rather than solids (`format/pending/import-closed-surface-models.rs`,
     /// #35269). Set on new STEP imports; absent (`false`) in designs saved before it, which keep
@@ -11539,6 +11550,7 @@ impl Document {
             shell_piece_order: false,
             kernel_piece_order: false,
             least_face_piece_order: false,
+            guessed_side_names: false,
             numbered_piece_order: false,
             name_kept_by: None,
             section_face_order: false,
@@ -11546,6 +11558,7 @@ impl Document {
             sheet_walls: Vec::new(),
             continuous_pipe_seat: false,
             plate_face_history: false,
+            network_face_history: false,
             closed_surface_models,
             pattern_names_in_order: false,
             pattern_names_by_place: false,

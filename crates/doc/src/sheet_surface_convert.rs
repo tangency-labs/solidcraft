@@ -7798,6 +7798,7 @@ mod tests {
             sketch.add_line(Vec2::new(0.0, y), Vec2::new(2.0, y), None, None, None).unwrap();
         }
         let mut solved = crate::SolvedSketch {
+            guessed_side_names: false,
             feature: 2,
             name: "Large sketch".into(),
             plane: super::Plane::XY,

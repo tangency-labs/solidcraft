@@ -1437,6 +1437,25 @@ fn another_round(a: &str, b: &str) -> bool {
     (a_core != b_core && a_stem == b_stem && a_core != a_stem && b_core != b_stem) || twin_blends(a_core, b_core)
 }
 
+/// Whether `a` and `b` name one side of an extrusion, or a piece of it, by two of its sketch lines (#35622).
+fn another_line(a: &str, b: &str) -> bool {
+    let feature = |n| crate::persistent_name::split_feature(n).filter(|(_, role)| role.starts_with("side:")).map(|(feature, _)| feature);
+    feature(a).is_some() && feature(a) == feature(b) && instance_suffix(a).1 == instance_suffix(b).1
+}
+
+/// `name`, a stored name without its instance, with the stem `current` has where the face of `info`,
+/// called `current`, is a side made from several sketch lines and `name` names it by another of them.
+fn by_own_line<'a>(info: &FaceInfo, current: &str, name: &'a str) -> std::borrow::Cow<'a, str> {
+    let (own, stem) = (crate::naming::strip_piece(current), crate::naming::strip_piece(name));
+    let same_side = own != stem && another_line(own, stem);
+    match name.strip_prefix(stem) {
+        Some(piece) if same_side && info.synonyms.iter().any(|s| crate::naming::strip_piece(instance_suffix(s).0) == stem) => {
+            format!("{own}{piece}").into()
+        }
+        _ => name.into(),
+    }
+}
+
 /// Whether `synonym`, a synonym of the face named `name`, is a name that what is made of that face
 /// answers to as well: another round's ([`another_round`]), or the face's place in the feature that
 /// made it (`F16:face:3`, how a design saved before that feature kept its history may name it).
@@ -1481,15 +1500,16 @@ fn inner_face(outside: &Named, fid: u64) -> Named {
 const MAX_TWINS: usize = 8;
 
 /// The other names of the pieces among faces named `names`, told apart from `named`: a piece of a
-/// face two rounds were joined into, or one told apart by such a face, is also written with each of
-/// that face's names. `bounds` (the faces around each) take those names too, so a stored name that
-/// lists fewer faces still finds its piece. A name that is a face's own, or that two pieces would
-/// share, is left out.
+/// face two rounds were joined into or of a side made from several lines, or one told apart by such
+/// a face, is also written with each of that face's names. `bounds` (the faces around each) take
+/// those names too, so a stored name that lists fewer faces still finds its piece. A name that is a
+/// face's own, or that two pieces would share, is left out.
 fn twin_pieces(named: &[Named], names: &[String], bounds: &mut [BTreeSet<String>]) -> Vec<Vec<String>> {
     let stem = crate::naming::strip_piece;
     let mut twins: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
     for x in named {
-        for twin in x.synonyms.iter().filter(|twin| another_name(&x.name, twin) && stem(twin) != stem(&x.name)) {
+        let another = |twin: &str| another_name(&x.name, twin) || another_line(&x.name, twin);
+        for twin in x.synonyms.iter().filter(|twin| another(twin) && stem(twin) != stem(&x.name)) {
             twins.entry(stem(&x.name)).or_default().insert(stem(twin));
         }
     }
@@ -1932,6 +1952,8 @@ fn matches_as(names: &Names, index: usize, name: &str, wanted: Option<&crate::pe
     if at != here {
         return None;
     }
+    let by_line = info.map(|info| by_own_line(info, current, name));
+    let name = by_line.as_deref().unwrap_or(name);
     // The named face (or piece) was split further: this is one of its pieces.
     if descends(current, name) {
         return Some(Match::Piece);
@@ -2106,6 +2128,7 @@ pub(crate) fn piece_overlap(names: &Names, index: usize, name: &str) -> Option<(
     if at != here || !name_core.ends_with(']') || !current.ends_with(']') {
         return None;
     }
+    let name_core = &*by_own_line(info, current, name_core);
     let (stem, around) = crate::piece_names::piece_parts(name_core)?;
     if around.is_empty() || crate::naming::strip_piece(current) != crate::naming::strip_piece(stem) {
         return None;
@@ -2155,6 +2178,7 @@ pub(crate) fn qualifier_status(names: &Names, index: usize, name: &str, other_fa
     if at != here || !name_core.ends_with(']') {
         return None;
     }
+    let name_core = &*by_own_line(info, current, name_core);
     let (stem, around) = crate::piece_names::piece_parts(name_core)?;
     if around.is_empty() || crate::naming::strip_piece(current) != crate::naming::strip_piece(stem) {
         return None;
