@@ -290,6 +290,7 @@ pub use joints::MAX_REACH_JOINTS;
 pub use joints::automatic_gear_pair_name;
 pub use joints::automatic_joint_name;
 pub use joints::automatic_joint_suffix;
+pub use joints::automatic_rack_and_pinion_name;
 pub use joints::drive_preview;
 pub use joints::joint_name_for_kind;
 pub use joints::kept_by_expressions;

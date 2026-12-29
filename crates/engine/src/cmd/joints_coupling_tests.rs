@@ -840,3 +840,86 @@ fn a_gear_pair_that_cannot_be_made_leaves_nothing() {
     let r = run(&mut s, "joint.gear_pair", json!({"gear1": axle("C", 0.0, true), "gear2": axle("D", 10.0, true), "ra": 5, "rb": 5}));
     assert_eq!((r["name"].clone(), r["link"].clone()), (json!("Gear Pair2"), json!(1)), "{r}");
 }
+
+/// A pinion of radius 20 about (0, 0) and a rack under it (`below`) or over it, both loose beside
+/// a grounded base.
+fn loose_rack(below: bool) -> Session {
+    let mut s = Session::default();
+    base(&mut s);
+    loose_disc(&mut s, "Pinion", 0.0, "20 mm");
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "component.create", json!({"name": "Rack", "grounded": false}));
+    run(&mut s, "solid.box", json!({"length": 200, "width": 10, "height": 5, "corner": [-100, if below { -30 } else { 20 }, 0]}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    s
+}
+
+/// An origin on the rack's end whose axis points along +X, or -X.
+fn slide(below: bool, forward: bool) -> Value {
+    let x = if forward { 1 } else { -1 };
+    json!({"occurrence": "Rack", "point": [100 * x, if below { -25 } else { 25 }, 2.5], "z": [x, 0, 0]})
+}
+
+/// Rack and Pinion Joint makes the pinion's joint, the rack's and the link: a pinion of radius 20
+/// turned 90° moves its rack 20·π/2 = 31.42 mm, the way its teeth push it, whichever side the rack
+/// lies on and whichever ends the axes were picked from (#15855).
+#[test]
+fn a_rack_goes_the_way_its_pinion_pushes_it() {
+    let travel = 20.0 * std::f64::consts::FRAC_PI_2;
+    for below in [true, false] {
+        for (up, forward, reverse) in [(true, true, false), (true, false, false), (false, true, false), (false, false, false), (true, true, true)] {
+            let mut s = loose_rack(below);
+            let r = run(
+                &mut s,
+                "joint.rack_pinion_joint",
+                json!({"pinion": axle("Pinion", 0.0, up), "rack": slide(below, forward), "radius": "20 mm", "reverse": reverse}),
+            );
+            assert_eq!((r["name"].clone(), r["joints"].as_array().map(Vec::len), r["link"].clone()), (json!("Rack and Pinion1"), Some(2), json!(0)));
+            assert!(near(place(&s, "Rack", Vec3::ZERO), Vec3::ZERO), "making it moves nothing");
+            run(&mut s, "joint.drive", json!({"joint": "Rack and Pinion1 pinion", "value": 90}));
+            // Turning about +Z, the pinion's lowest point goes along +X and its highest along -X.
+            let way = [up, below, !reverse].iter().map(|yes| if *yes { 1.0 } else { -1.0 }).product::<f64>();
+            let at = place(&s, "Rack", Vec3::ZERO);
+            assert!(near(at, Vec3::new(way * travel, 0.0, 0.0)), "{below} {up} {forward} {reverse}: {at:?}");
+        }
+    }
+}
+
+/// The starting angle and position move the two before the link ties them, each has its limits,
+/// and the radius may be an expression.
+#[test]
+fn a_rack_and_pinion_starts_where_it_is_told() {
+    let mut s = loose_rack(true);
+    run(&mut s, "parameters.add", json!({"name": "r", "expression": "10 mm"}));
+    run(
+        &mut s,
+        "joint.rack_pinion_joint",
+        json!({"name": "Feed", "pinion": axle("Pinion", 0.0, true), "rack": slide(true, true), "radius": "r * 2",
+            "angle": 90, "position": "5 mm", "limits": [[0, 180]], "rack_limits": [[-50, 50]]}),
+    );
+    let step = 20.0 * std::f64::consts::FRAC_PI_2;
+    assert!(near(place(&s, "Rack", Vec3::ZERO), Vec3::new(5.0, 0.0, 0.0)), "{:?}", place(&s, "Rack", Vec3::ZERO));
+    assert!(near(rim(&s, "Pinion", 0.0, 20.0), turned(0.0, 20.0, 90.0)));
+    run(&mut s, "joint.drive", json!({"joint": "Feed pinion", "value": 180}));
+    assert!(near(place(&s, "Rack", Vec3::ZERO), Vec3::new(5.0 + step, 0.0, 0.0)), "{:?}", place(&s, "Rack", Vec3::ZERO));
+    let limits: Vec<_> = s.doc.assembly.joints.iter().map(|j| j.limits.clone()).collect();
+    assert_eq!(limits, [vec![Some((0.0, std::f64::consts::PI))], vec![Some((-50.0, 50.0))]]);
+}
+
+/// A rack and pinion of one component, or with no radius, is refused and leaves nothing.
+#[test]
+fn a_rack_and_pinion_that_cannot_be_made_leaves_nothing() {
+    let mut s = loose_rack(true);
+    let (pinion, rack) = (axle("Pinion", 0.0, true), slide(true, true));
+    for (p, says) in [
+        (json!({"pinion": pinion, "radius": 20}), "rack"),
+        (json!({"pinion": pinion, "rack": rack}), "radius"),
+        (json!({"pinion": pinion, "rack": rack, "radius": -1}), "positive"),
+        (json!({"pinion": pinion, "rack": pinion, "radius": 20}), "same component"),
+        (json!({"pinion": pinion, "rack": rack, "radius": 20, "frame": "Rack"}), "frame"),
+    ] {
+        let e = s.execute("joint.rack_pinion_joint", &p).map_or_else(|e| e.to_string(), |r| panic!("{p}: {r}"));
+        assert!(e.contains(says), "{p}: {e}");
+        assert!(s.doc.assembly.joints.is_empty() && s.doc.assembly.links.is_empty(), "{p}");
+    }
+}

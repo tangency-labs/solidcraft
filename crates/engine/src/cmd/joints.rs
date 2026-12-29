@@ -57,7 +57,7 @@ mod filter;
 mod inspect;
 #[path = "joints_mechanism.rs"]
 mod mechanism;
-pub use mechanism::automatic_gear_pair_name;
+pub use mechanism::{automatic_gear_pair_name, automatic_rack_and_pinion_name};
 
 #[path = "assembly_constraint.rs"]
 pub(crate) mod constraint;
@@ -175,6 +175,22 @@ pub static COMMANDS: &[CommandSpec] = &[
          radius: the pinion's pitch radius (mm, an expression, or {circle: [x,y,z], occurrence?}): the rack travels radius × the turn in \
          radians; reverse?: bool; link?: index (replace that motion link; the radius left out then keeps the old pinion's, picked round face included) → link, ratio (mm per degree, or degrees per mm); b keeps \
          where it is, also when the link replaces another (at the current pose)",
+    ),
+    CommandSpec::new("joint.rack_pinion_joint", "Rack and Pinion Joint", crate::checked!("joint.rack_pinion_joint", mechanism::rack_and_pinion)).begins_edit()
+        .at("SOLID", "ASSEMBLE")
+        .icon("rack_pinion")
+        .contract(&mechanism::RACK_AND_PINION_CONTRACT)
+        .output(output_schema_for::<MechanismResult>)
+        .params(
+        "a pinion and its rack in one step: a revolute joint for the pinion and a slider for the rack, where they stand, and the link between \
+         them. pinion: a joint origin on the pinion, as joint.create takes one, whose z it turns about: {occurrence?, circle: [x,y,z]} is its round \
+         face or bore; rack: a joint origin on the rack, whose z it slides along: an end face or an edge; radius: the pinion's pitch radius: mm, an \
+         expression, or {circle: [x,y,z], occurrence?}: the round face there; frame?: the occurrence both move in, such as a housing (default: the \
+         design itself); reverse?: bool (by default the rack goes the way the teeth push it on the side it lies); angle?: the pinion starts turned by \
+         (deg or an expression); position?: the rack starts moved by (mm or an expression); limits?: [[min, max]] of the pinion's turn; rack_limits?: \
+         [[min, max]] of the rack's travel; name? (default Rack and Pinion1; its joints are `<name> pinion` and `<name> rack`) → name, joints: \
+         [pinion's, rack's], link, ratio (mm per degree). They are ordinary joints and an ordinary joint.rack_pinion link: joint.edit, joint.limits and \
+         joint.rack_pinion with `link` change them",
     ),
     CommandSpec::new("joint.screw", "Screw", crate::checked!("joint.screw", screw)).begins_edit()
         .at("SOLID", "ASSEMBLE")

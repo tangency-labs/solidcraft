@@ -1,7 +1,8 @@
 //! The dialogs that make a whole mechanism in one step: Gear Pair (`joint.gear_pair`), two parts
-//! that turn where they stand and the link between them. What it makes are ordinary joints and an
-//! ordinary motion link, edited in their own dialogs afterwards. Play turns the first gear so the
-//! pair shows its motion before OK.
+//! that turn where they stand and the link between them, and Rack and Pinion Joint
+//! (`joint.rack_pinion_joint`), one that turns and one that slides. What it makes are ordinary joints and an
+//! ordinary motion link, edited in their own dialogs afterwards. Play turns the first part so
+//! the mechanism shows its motion before OK.
 
 use crate::dialogs::tool_body::ToolBody;
 use crate::dialogs_assembly::{Asm, SNAPS, occurrence_of_body, snap_in};
@@ -22,25 +23,29 @@ const NO_TURN: &str = "0 deg";
 
 #[derive(Clone, Debug)]
 pub struct MechanismForm {
-    /// `joint.gear_pair`.
+    /// `joint.gear_pair` or `joint.rack_pinion_joint`.
     pub command: &'static str,
-    /// The two gears' pitch radii.
+    /// The two gears' pitch radii, or the pinion's alone.
     pub sizes: [String; 2],
     /// The faces the sizes were last taken from, so a pick fills its size once.
     pub picked: [Option<Sel>; 2],
     pub internal: bool,
     pub reverse: bool,
-    /// The angle gear 2 starts turned by.
+    /// The angle gear 2, or the pinion, starts turned by.
     pub phase: String,
-    /// Limits of the first gear's turn: whether it has any, the least and the most.
-    pub limits: (bool, String, String),
+    /// The distance the rack starts moved by.
+    pub position: String,
+    /// Limits of the first part's turn, and of the rack's travel: whether there are any, the least
+    /// and the most.
+    pub limits: [(bool, String, String); 2],
     pub animate: bool,
     /// Animation phase, 0…1.
     pub played: f64,
 }
 
 impl MechanismForm {
-    fn new(command: &'static str, sizes: [String; 2]) -> Self {
+    /// `length` writes a length in mm as the design's units have it.
+    fn new(command: &'static str, sizes: [String; 2], length: impl Fn(&str) -> String) -> Self {
         Self {
             command,
             sizes,
@@ -48,24 +53,48 @@ impl MechanismForm {
             internal: false,
             reverse: false,
             phase: NO_TURN.into(),
-            limits: (false, "-90 deg".into(), "90 deg".into()),
+            position: length("0"),
+            limits: [(false, "-90 deg".into(), "90 deg".into()), (false, length("-10"), length("10"))],
             animate: false,
             played: 0.0,
         }
     }
+
+    pub fn title(&self) -> &'static str {
+        if self.is_rack() { "cmd.joint_rack_pinion_joint" } else { "cmd.joint_gear_pair" }
+    }
+
+    fn is_rack(&self) -> bool {
+        self.command == "joint.rack_pinion_joint"
+    }
+
+    /// The fields that hold a length.
+    pub fn lengths(&mut self) -> Vec<&mut String> {
+        if !self.is_rack() {
+            return self.sizes.iter_mut().collect();
+        }
+        let [radius, _] = &mut self.sizes;
+        let [_, (limited, least, most)] = &mut self.limits;
+        let mut out = vec![radius, &mut self.position];
+        if *limited {
+            out.extend([least, most]);
+        }
+        out
+    }
 }
 
 pub fn start(app: &SolveApp, id: &str) -> Option<(Asm, Vec<SelInput>)> {
-    if id != "joint.gear_pair" {
-        return None;
-    }
     let length = |mm: &str| crate::dialogs::length_default(&app.session, mm);
-    let f = MechanismForm::new("joint.gear_pair", [length("10"), length("20")]);
-    let inputs = vec![
-        SelInput::new("coupling.gear_1", SNAPS, false),
-        SelInput::new("coupling.gear_2", SNAPS, false),
-        SelInput::new("mechanism.frame_pick", BODIES, false),
-    ];
+    let (command, picks, sizes) = match id {
+        "joint.gear_pair" => ("joint.gear_pair", ["coupling.gear_1", "coupling.gear_2", "mechanism.frame_pick"], [length("10"), length("20")]),
+        "joint.rack_pinion_joint" => {
+            ("joint.rack_pinion_joint", ["coupling.pinion", "coupling.rack", "mechanism.frame_moves"], [length("10"), String::new()])
+        }
+        _ => return None,
+    };
+    let f = MechanismForm::new(command, sizes, length);
+    let [one, two, frame] = picks;
+    let inputs = vec![SelInput::new(one, SNAPS, false), SelInput::new(two, SNAPS, false), SelInput::new(frame, BODIES, false)];
     Some((Asm::Mechanism(Box::new(f)), inputs))
 }
 
@@ -88,7 +117,8 @@ fn size(s: &Session, f: &MechanismForm, i: usize) -> Option<f64> {
 /// The dialog's rows; true when Enter was pressed in a value.
 pub fn rows<H: ToolBody>(app: &mut SolveApp, host: &mut H, f: &mut MechanismForm, inputs: &[SelInput]) -> bool {
     // A round face picked on a gear gives its radius as a start, once; what is typed after stays.
-    for i in 0..f.sizes.len() {
+    let rack = f.is_rack();
+    for i in 0..if rack { 1 } else { f.sizes.len() } {
         let pick = first(inputs, i).cloned();
         if f.picked.get(i) == Some(&pick) {
             continue;
@@ -101,9 +131,13 @@ pub fn rows<H: ToolBody>(app: &mut SolveApp, host: &mut H, f: &mut MechanismForm
         }
     }
     let sign = |neg: bool| if neg { -1.0 } else { 1.0 };
-    let ratio = size(&app.session, f, 0)
-        .zip(size(&app.session, f, 1))
-        .map(|(ra, rb)| format!("{} deg / deg", trim(ra / rb * sign(!f.internal) * sign(f.reverse))));
+    let ratio = if rack {
+        size(&app.session, f, 0).map(|r| format!("{} mm / deg", trim(1f64.to_radians() * r)))
+    } else {
+        size(&app.session, f, 0)
+            .zip(size(&app.session, f, 1))
+            .map(|(ra, rb)| format!("{} deg / deg", trim(ra / rb * sign(!f.internal) * sign(f.reverse))))
+    };
     let mut toggled = false;
     let enter = fields(host, f, ratio.as_deref().unwrap_or("-"), &mut toggled);
     if toggled {
@@ -117,26 +151,32 @@ pub fn rows<H: ToolBody>(app: &mut SolveApp, host: &mut H, f: &mut MechanismForm
 
 /// The form's own fields, with the `ratio` they give; `toggled` when Play or Stop was pressed.
 fn fields<H: ToolBody>(host: &mut H, f: &mut MechanismForm, ratio: &str, toggled: &mut bool) -> bool {
+    let rack = f.is_rack();
     let [ra, rb] = &mut f.sizes;
-    let mut enter = host.show([
-        Field::expr("radius_1", tr!("coupling.radius_1"), ra, ""),
-        Field::expr("radius_2", tr!("coupling.radius_2"), rb, ""),
-        Field::expr("phase", tr!("mechanism.phase"), &mut f.phase, ""),
-    ]);
-    enter |= host.show([Field::section(
-        "coupling_options",
-        tr!("ui.options"),
-        true,
-        vec![Field::toggle("internal", tr!("coupling.internal"), &mut f.internal), Field::toggle("reverse", tr!("ui.dome_reverse"), &mut f.reverse)],
-    )]);
-    let (limited, least, most) = &mut f.limits;
-    let shown = *limited;
-    let mut limits = vec![Field::toggle("limits_1", tr!("mechanism.limits"), limited)];
-    if shown {
-        limits.push(Field::expr("limits_min", "  Minimum", least, ""));
-        limits.push(Field::expr("limits_max", "  Maximum", most, ""));
+    let mut enter = if rack {
+        host.show([
+            Field::expr("radius_1", tr!("ui.radius"), ra, ""),
+            Field::expr("phase", tr!("mechanism.angle"), &mut f.phase, ""),
+            Field::expr("position", tr!("mechanism.position"), &mut f.position, ""),
+        ])
+    } else {
+        host.show([
+            Field::expr("radius_1", tr!("coupling.radius_1"), ra, ""),
+            Field::expr("radius_2", tr!("coupling.radius_2"), rb, ""),
+            Field::expr("phase", tr!("mechanism.phase"), &mut f.phase, ""),
+        ])
+    };
+    let mut options = vec![Field::toggle("reverse", tr!("ui.dome_reverse"), &mut f.reverse)];
+    if !rack {
+        options.insert(0, Field::toggle("internal", tr!("coupling.internal"), &mut f.internal));
     }
-    enter |= host.show(limits);
+    enter |= host.show([Field::section("coupling_options", tr!("ui.options"), true, options)]);
+    let [turn, travel] = &mut f.limits;
+    enter |=
+        limit_rows(host, ["limits_1", "limits_min", "limits_max"], if rack { tr!("mechanism.limits_pinion") } else { tr!("mechanism.limits") }, turn);
+    if rack {
+        enter |= limit_rows(host, ["limits_2", "travel_min", "travel_max"], tr!("mechanism.limits_rack"), travel);
+    }
     host.show([Field::value("ratio", "Ratio", ratio)]);
     let label = if f.animate { tr!("ui.joint_stop") } else { tr!("ui.joint_play") };
     host.show([Field::labeled_action("animate", "Animate", label, true, toggled)
@@ -144,6 +184,11 @@ fn fields<H: ToolBody>(host: &mut H, f: &mut MechanismForm, ratio: &str, toggled
         .with_help(solidcraft_ui_text::tr_label("Play the joint's motion in the view"))]);
     enter
 }
+
+/// Why a form's numbers stay in it, instead of handles in the view.
+const STARTS: &str = "a value of the joint it makes, which Drive Joints and a drag of the part change in the view";
+/// The same, for the sizes that only set a ratio.
+const RATIO: &str = "sets how far one part moves the other; nothing in the view has this size";
 
 /// The forms of an axis, as its schema lists them (`PartAxisArg`): all from one pick.
 const AXIS_INPUTS: &[&str] = &[
@@ -178,8 +223,6 @@ const AXIS_INPUTS: &[&str] = &[
 
 /// The definition of Gear Pair for `tools::REGISTRATIONS`, from the fields the form shows.
 pub(crate) fn gear_pair_definition() -> Result<Registration, String> {
-    const STARTS: &str = "a value of the joint it makes, which Drive Joints and a drag of the part change in the view";
-    const RATIO: &str = "sets how far one part moves the other; nothing in the view has this size";
     definition(
         "joint.gear_pair",
         &["gear1", "gear2"],
@@ -191,6 +234,24 @@ pub(crate) fn gear_pair_definition() -> Result<Registration, String> {
             ("limits[][1]", "limits_max", STARTS),
         ],
         &[("internal", "coupling_options/internal"), ("reverse", "coupling_options/reverse"), ("", "limits_1")],
+    )
+}
+
+/// The definition of Rack and Pinion Joint, as [`gear_pair_definition`].
+pub(crate) fn rack_and_pinion_definition() -> Result<Registration, String> {
+    definition(
+        "joint.rack_pinion_joint",
+        &["pinion", "rack"],
+        &[
+            ("radius", "radius_1", RATIO),
+            ("angle", "phase", STARTS),
+            ("position", "position", STARTS),
+            ("limits[][0]", "limits_min", STARTS),
+            ("limits[][1]", "limits_max", STARTS),
+            ("rack_limits[][0]", "travel_min", STARTS),
+            ("rack_limits[][1]", "travel_max", STARTS),
+        ],
+        &[("reverse", "coupling_options/reverse"), ("", "limits_1"), ("", "limits_2")],
     )
 }
 
@@ -213,9 +274,10 @@ fn definition(
     }
     let boundary = NodeId::new(command).map_err(|e| format!("{command}: {e}"))?;
     let id = |path: &str| path.split('/').try_fold(boundary.clone(), |at, name| at.child(name)).map_err(|e| format!("{command}: {path}: {e}"));
-    let mut form = MechanismForm::new(command, ["10 mm".into(), "20 mm".into()]);
+    let mut form = MechanismForm::new(command, ["10 mm".into(), "20 mm".into()], |mm| format!("{mm} mm"));
     // Every field, those a switch shows included.
-    form.limits.0 = true;
+    form.limits[0].0 = true;
+    form.limits[1].0 = true;
     let mut recorder = Recorder(Ok(Visit::new(boundary.clone())));
     fields(&mut recorder, &mut form, "-", &mut false);
     let mut visit = recorder.0?;
@@ -263,37 +325,64 @@ fn definition(
     Ok(Registration::Interactive { command, boundary, modes: vec![mode], inventory: None })
 }
 
+/// A switch for limits and, while it is on, its least and most.
+fn limit_rows<H: ToolBody>(host: &mut H, ids: [&'static str; 3], label: &str, (limited, least, most): &mut (bool, String, String)) -> bool {
+    let [switch, min, max] = ids;
+    let shown = *limited;
+    let mut fields = vec![Field::toggle(switch, label, limited)];
+    if shown {
+        fields.push(Field::expr(min, "  Minimum", least, ""));
+        fields.push(Field::expr(max, "  Maximum", most, ""));
+    }
+    host.show(fields)
+}
+
 /// The command OK runs.
 pub fn commands(app: &SolveApp, f: &MechanismForm, inputs: &[SelInput]) -> Result<Vec<(String, Value)>, String> {
+    let rack = f.is_rack();
+    let ask = || if rack { tr!("mechanism.pick_rack") } else { tr!("mechanism.pick_gears") }.to_string();
     let origin = |i: usize| -> Result<Value, String> {
-        let input = inputs.get(i).ok_or_else(|| tr!("mechanism.pick_gears").to_string())?;
-        input.items.first().and_then(|x| snap_in(app, input, x)).map(|x| x.param).ok_or_else(|| tr!("mechanism.pick_gears").to_string())
+        let input = inputs.get(i).ok_or_else(ask)?;
+        input.items.first().and_then(|x| snap_in(app, input, x)).map(|x| x.param).ok_or_else(ask)
     };
     let [ra, rb] = &f.sizes;
-    let mut p = json!({
-        "gear1": origin(0)?, "gear2": origin(1)?, "ra": ra.trim(), "rb": rb.trim(), "internal": f.internal, "reverse": f.reverse,
-    });
+    let mut p = if rack {
+        json!({"pinion": origin(0)?, "rack": origin(1)?, "radius": ra.trim(), "reverse": f.reverse})
+    } else {
+        json!({"gear1": origin(0)?, "gear2": origin(1)?, "ra": ra.trim(), "rb": rb.trim(), "internal": f.internal, "reverse": f.reverse})
+    };
     if let Some(Sel::Body { name, .. }) = first(inputs, 2)
         && let Some(frame) = occurrence_of_body(&app.session, name).filter(|o| *o != 0)
     {
         p["frame"] = json!(frame);
     }
     if !f.phase.trim().is_empty() && f.phase.trim() != NO_TURN {
-        p["phase"] = json!(f.phase.trim());
+        p[if rack { "angle" } else { "phase" }] = json!(f.phase.trim());
     }
-    if let (true, least, most) = &f.limits {
+    if rack && !f.position.trim().is_empty() && f.position != crate::dialogs::length_default(&app.session, "0") {
+        p["position"] = json!(f.position.trim());
+    }
+    let [turn, travel] = &f.limits;
+    if let (true, least, most) = turn {
         p["limits"] = json!([[least.trim(), most.trim()]]);
+    }
+    if let (true, true, least, most) = (rack, travel.0, &travel.1, &travel.2) {
+        p["rack_limits"] = json!([[least.trim(), most.trim()]]);
     }
     Ok(vec![(f.command.to_string(), p)])
 }
 
-/// While animating, the preview turns the first gear a full turn.
+/// While animating, the preview turns the first part a full turn.
 pub fn animate(s: &Session, f: &MechanismForm, cmds: &mut Vec<(String, Value)>) {
     if !f.animate {
         return;
     }
     let Some((_, p)) = cmds.first_mut() else { return };
-    let name = solidcraft_engine::cmd::automatic_gear_pair_name(&s.doc);
+    let (name, first) = if f.is_rack() {
+        (solidcraft_engine::cmd::automatic_rack_and_pinion_name(&s.doc), "pinion")
+    } else {
+        (solidcraft_engine::cmd::automatic_gear_pair_name(&s.doc), "gear 1")
+    };
     p["name"] = json!(name);
-    cmds.push(("joint.drive".into(), json!({"joint": format!("{name} gear 1"), "value": f.played * 360.0})));
+    cmds.push(("joint.drive".into(), json!({"joint": format!("{name} {first}"), "value": f.played * 360.0})));
 }

@@ -435,6 +435,12 @@ turn opposite ways whichever end each was picked from; **Internal gear** turns b
 What it makes are two ordinary joints (**Gear Pair1 gear 1** and **gear 2**) and an ordinary Gear
 link, which are listed, edited and deleted like any other.
 
+**Rack and Pinion Joint** (`joint.rack_pinion_joint {pinion, rack, radius}`) does the same for a
+pinion and its rack: the pinion gets a revolute joint about the axis picked on it, the rack a
+slider along the direction picked on it, such as its end face or a long edge, and a Rack and
+Pinion link ties them. The rack goes the way the teeth push it on the side of the pinion it lies;
+**Reverse** turns that round. Both can start turned or moved, and each can have limits.
+
 A radius or pitch may be an expression of the design's parameters, and a picked face is found
 again whenever the design changes. Change the parameter or the gear's diameter, and the ratio
 follows. The new link leaves the driven joint where it is, so teeth modelled in mesh stay in mesh.

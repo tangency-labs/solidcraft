@@ -1165,6 +1165,7 @@ fn motion_key(cmds: &[(String, Value)], revision: u64, colors: Colors) -> Option
                     | "joint.dynamics"
                     | "joint.gear"
                     | "joint.gear_pair"
+                    | "joint.rack_pinion_joint"
                     | "joint.rack_pinion"
                     | "joint.screw"
                     | "joint.cam"

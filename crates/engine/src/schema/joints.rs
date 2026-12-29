@@ -3731,6 +3731,83 @@ impl<'de> Deserialize<'de> for RackPinionParams {
     }
 }
 
+/// Put a pinion and its rack on joints of their own and link them, in one step: the pinion turns
+/// and the rack slides, where they stand, about and along the axes picked on them, and the rack
+/// travels the pinion's pitch radius times its turn, the way the teeth push it. One undo step.
+#[derive(Debug, JsonSchema)]
+#[schemars(deny_unknown_fields, transform = rack_and_pinion_required)]
+pub struct RackAndPinionParams {
+    // `pinion`, `rack` and `radius` are optional in the type and required in the schema: left out,
+    // the handler refuses them with its own message.
+    /// A joint origin on the pinion, the driving part, as joint.create takes it: it turns about its
+    /// z. Its round face or bore: {"circle": [x, y, z]}.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "PartAxisArg")]
+    pub pinion: Option<PartAxisArg>,
+    /// A joint origin on the rack, as `pinion`: it slides along its z, such as an end face's normal
+    /// or a straight edge.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "PartAxisArg")]
+    pub rack: Option<PartAxisArg>,
+    /// The pinion's pitch radius: mm, an expression, or the round face.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "CouplingSize")]
+    pub radius: Option<CouplingSize>,
+    /// The occurrence both move in, by id or name, such as a housing. Default: the design itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "OccurrenceKey")]
+    pub frame: Option<OccurrenceKey>,
+    /// Move the rack the other way. Default: false (the way the teeth push it).
+    #[serde(default)]
+    pub reverse: Option<bool>,
+    /// The angle the pinion starts turned by: degrees or an expression. Default: none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "JointValue")]
+    pub angle: Option<JointValue>,
+    /// The distance the rack starts moved by along its axis: mm or an expression. Default: none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "JointValue")]
+    pub position: Option<JointValue>,
+    /// The limits of the pinion's turn: one [min, max] pair in a list. Default: none.
+    #[serde(default)]
+    pub limits: Option<JointLimits>,
+    /// The limits of the rack's travel, as `limits`. Default: none.
+    #[serde(default)]
+    pub rack_limits: Option<JointLimits>,
+    /// The mechanism's name, which its joints' names start with. Default: Rack and Pinion and a
+    /// number.
+    #[serde(default)]
+    pub name: Option<String>,
+    /// Leave out `dof` and `fixed` in the reply. Default: false.
+    #[serde(default)]
+    pub quiet: Option<bool>,
+}
+
+fn rack_and_pinion_required(schema: &mut Schema) {
+    for key in ["pinion", "rack", "radius"] {
+        require(schema, key);
+    }
+}
+
+impl<'de> Deserialize<'de> for RackAndPinionParams {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let m = keys(d)?;
+        Ok(RackAndPinionParams {
+            pinion: given(&m, "pinion", PartAxisArg::read)?,
+            rack: given(&m, "rack", PartAxisArg::read)?,
+            radius: size(&m, "radius")?,
+            frame: given(&m, "frame", OccurrenceKey::read)?,
+            reverse: flag(&m, "reverse")?,
+            angle: given(&m, "angle", JointValue::read)?,
+            position: given(&m, "position", JointValue::read)?,
+            limits: listed(&m, "limits", JointLimits::read)?,
+            rack_limits: listed(&m, "rack_limits", JointLimits::read)?,
+            name: text(&m, "name")?,
+            quiet: flag(&m, "quiet")?,
+        })
+    }
+}
+
 /// Couple a turn to a travel as a screw: one cylindrical joint whose turn drives its travel, or a
 /// joint that turns and one that slides, b driven by a. The travel is the pitch for each turn, and
 /// b keeps where it is.

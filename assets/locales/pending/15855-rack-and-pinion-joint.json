@@ -1,0 +1,92 @@
+{
+  "en": {
+    "cmd.joint_rack_pinion_joint": "Rack and Pinion Joint",
+    "mechanism.frame_moves": "Moves in (optional)",
+    "mechanism.angle": "Turn the pinion by",
+    "mechanism.position": "Move the rack by",
+    "mechanism.limits_pinion": "Limit the pinion's turn",
+    "mechanism.limits_rack": "Limit the rack's travel",
+    "mechanism.pick_rack": "Pick the pinion's axis, such as its round face, and the way the rack slides, such as its end face",
+    "help.joint.rack_pinion_joint": "Puts a pinion and its rack on joints of their own and links them in one step, so turning the pinion moves the rack. Pick the pinion's round face or bore and the rack's end face or a long edge, and give the pitch radius."
+  },
+  "ar": {
+    "cmd.joint_rack_pinion_joint": "مفصل جريدة وترس",
+    "mechanism.frame_moves": "يتحركان داخل (اختياري)",
+    "mechanism.angle": "تدوير الترس بمقدار",
+    "mechanism.position": "تحريك الجريدة بمقدار",
+    "mechanism.limits_pinion": "تحديد دوران الترس",
+    "mechanism.limits_rack": "تحديد حركة الجريدة",
+    "mechanism.pick_rack": "اختر محور الترس، مثل وجهه الدائري، واتجاه انزلاق الجريدة، مثل وجه طرفها",
+    "help.joint.rack_pinion_joint": "يضع الترس وجريدته على مفصلين خاصين بهما ويربطهما في خطوة واحدة، فتدوير الترس يحرك الجريدة. اختر الوجه الدائري أو الثقب للترس ووجه طرف الجريدة أو حافة طويلة منها، وأدخل نصف قطر الخطوة."
+  },
+  "de": {
+    "cmd.joint_rack_pinion_joint": "Zahnstangengelenk",
+    "mechanism.frame_moves": "Bewegen sich in (optional)",
+    "mechanism.angle": "Ritzel drehen um",
+    "mechanism.position": "Zahnstange verschieben um",
+    "mechanism.limits_pinion": "Drehung des Ritzels begrenzen",
+    "mechanism.limits_rack": "Weg der Zahnstange begrenzen",
+    "mechanism.pick_rack": "Wählen Sie die Achse des Ritzels, etwa seine runde Fläche, und die Richtung der Zahnstange, etwa ihre Stirnfläche",
+    "help.joint.rack_pinion_joint": "Setzt ein Ritzel und seine Zahnstange in einem Schritt auf eigene Gelenke und koppelt sie, sodass das Ritzel die Zahnstange bewegt. Wählen Sie die runde Fläche oder Bohrung des Ritzels und die Stirnfläche oder eine lange Kante der Zahnstange und geben Sie den Teilkreisradius an."
+  },
+  "fr": {
+    "cmd.joint_rack_pinion_joint": "Liaison pignon-crémaillère",
+    "mechanism.frame_moves": "Se déplacent dans (facultatif)",
+    "mechanism.angle": "Tourner le pignon de",
+    "mechanism.position": "Déplacer la crémaillère de",
+    "mechanism.limits_pinion": "Limiter la rotation du pignon",
+    "mechanism.limits_rack": "Limiter la course de la crémaillère",
+    "mechanism.pick_rack": "Choisissez l'axe du pignon, par exemple sa face ronde, et la direction de la crémaillère, par exemple sa face d'extrémité",
+    "help.joint.rack_pinion_joint": "Place un pignon et sa crémaillère sur leurs propres liaisons et les relie en une étape : tourner le pignon déplace la crémaillère. Choisissez la face ronde ou l'alésage du pignon, puis la face d'extrémité ou une longue arête de la crémaillère, et donnez le rayon primitif."
+  },
+  "he": {
+    "cmd.joint_rack_pinion_joint": "מפרק פס שיניים וגלגל",
+    "mechanism.frame_moves": "נעים בתוך (אופציונלי)",
+    "mechanism.angle": "סיבוב הגלגל ב־",
+    "mechanism.position": "הזזת פס השיניים ב־",
+    "mechanism.limits_pinion": "הגבלת סיבוב הגלגל",
+    "mechanism.limits_rack": "הגבלת מהלך פס השיניים",
+    "mechanism.pick_rack": "בחרו את ציר הגלגל, למשל הפאה העגולה שלו, ואת כיוון ההחלקה של פס השיניים, למשל פאת הקצה שלו",
+    "help.joint.rack_pinion_joint": "מציב גלגל שיניים ופס שיניים על מפרקים משלהם ומקשר ביניהם בצעד אחד, כך שסיבוב הגלגל מזיז את הפס. בחרו את הפאה העגולה או הקדח של הגלגל ואת פאת הקצה או קצה ארוך של הפס, והזינו את רדיוס החלוקה."
+  },
+  "ja": {
+    "cmd.joint_rack_pinion_joint": "ラックとピニオンのジョイント",
+    "mechanism.frame_moves": "移動の基準（任意）",
+    "mechanism.angle": "ピニオンの初期回転",
+    "mechanism.position": "ラックの初期移動",
+    "mechanism.limits_pinion": "ピニオンの回転を制限",
+    "mechanism.limits_rack": "ラックの移動を制限",
+    "mechanism.pick_rack": "ピニオンの軸（円筒面など）と、ラックの移動方向（端面など）を選択してください",
+    "help.joint.rack_pinion_joint": "ピニオンとラックをそれぞれのジョイントに載せ、1 回の操作でリンクします。ピニオンを回すとラックが動きます。ピニオンの円筒面または穴と、ラックの端面または長いエッジを選び、ピッチ半径を入力します。"
+  },
+  "ko": {
+    "cmd.joint_rack_pinion_joint": "랙과 피니언 관절",
+    "mechanism.frame_moves": "이동 기준 (선택)",
+    "mechanism.angle": "피니언 회전",
+    "mechanism.position": "랙 이동",
+    "mechanism.limits_pinion": "피니언 회전 제한",
+    "mechanism.limits_rack": "랙 이동 제한",
+    "mechanism.pick_rack": "피니언의 축(예: 둥근 면)과 랙이 움직이는 방향(예: 끝 면)을 선택하세요",
+    "help.joint.rack_pinion_joint": "피니언과 랙을 각각의 관절에 놓고 한 번에 연결하여 피니언을 돌리면 랙이 움직입니다. 피니언의 둥근 면이나 구멍, 랙의 끝 면이나 긴 모서리를 선택하고 피치 반지름을 입력하세요."
+  },
+  "vi": {
+    "cmd.joint_rack_pinion_joint": "Khớp bánh răng thanh răng",
+    "mechanism.frame_moves": "Di chuyển trong (tùy chọn)",
+    "mechanism.angle": "Xoay bánh răng một góc",
+    "mechanism.position": "Dịch thanh răng một đoạn",
+    "mechanism.limits_pinion": "Giới hạn góc quay của bánh răng",
+    "mechanism.limits_rack": "Giới hạn hành trình của thanh răng",
+    "mechanism.pick_rack": "Chọn trục của bánh răng, chẳng hạn mặt tròn của nó, và hướng trượt của thanh răng, chẳng hạn mặt đầu của nó",
+    "help.joint.rack_pinion_joint": "Đặt bánh răng và thanh răng lên khớp riêng và liên kết chúng trong một bước, để xoay bánh răng thì thanh răng di chuyển. Chọn mặt tròn hoặc lỗ của bánh răng và mặt đầu hoặc một cạnh dài của thanh răng, rồi nhập bán kính vòng chia."
+  },
+  "zh": {
+    "cmd.joint_rack_pinion_joint": "齿轮齿条接头",
+    "mechanism.frame_moves": "所在部件（可选）",
+    "mechanism.angle": "小齿轮初始转角",
+    "mechanism.position": "齿条初始位移",
+    "mechanism.limits_pinion": "限制小齿轮的转动",
+    "mechanism.limits_rack": "限制齿条的行程",
+    "mechanism.pick_rack": "选择小齿轮的轴线（例如其圆柱面）和齿条的滑动方向（例如其端面）",
+    "help.joint.rack_pinion_joint": "一步完成：为小齿轮和齿条各建一个接头并将其关联，转动小齿轮时齿条随之移动。选择小齿轮的圆柱面或孔，以及齿条的端面或一条长边，并输入节圆半径。"
+  }
+}

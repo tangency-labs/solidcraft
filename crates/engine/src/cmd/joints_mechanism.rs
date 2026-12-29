@@ -1,18 +1,21 @@
 //! Mechanisms made in one step: the joints two parts move on and the motion link between them
-//! (Gear Pair, `joint.gear_pair`). Nothing of its own is saved: a mechanism is ordinary joints and
-//! an ordinary motion link, which the commands for those list, edit and delete.
+//! (Gear Pair, `joint.gear_pair`; Rack and Pinion Joint, `joint.rack_pinion_joint`). Nothing of
+//! its own is saved: a mechanism is ordinary joints and an ordinary motion link, which the commands
+//! for those list, edit and delete.
 
 use super::*;
-use crate::schema::joints::{GearPairParams, MechanismResult};
+use crate::schema::joints::{GearPairParams, MechanismResult, RackAndPinionParams};
 
 pub(super) const GEAR_PAIR_CONTRACT: TypedContract<GearPairParams> = TypedContract::new();
+pub(super) const RACK_AND_PINION_CONTRACT: TypedContract<RackAndPinionParams> = TypedContract::new();
 
 /// A part of a mechanism on the joint made for it.
 struct Moving {
     /// The occurrence that moves.
     part: u64,
     joint: u64,
-    /// The way its axis points, in the world.
+    /// Its origin, and the way its axis points, in the world.
+    at: Vec3,
     axis: Vec3,
     warnings: Vec<String>,
 }
@@ -38,8 +41,8 @@ fn automatic_name(doc: &Document, kind: &str) -> String {
 }
 
 /// Put the part that origin `key` is on, where it stands, on a joint of `kind` to `frame`, about or
-/// along the origin's axis.
-fn moving_part(s: &mut Session, p: &Value, key: &str, frame: u64, kind: &str, name: &str, cmd: &str) -> Result<Moving> {
+/// along the origin's axis, within the limits in `limits`.
+fn moving_part(s: &mut Session, p: &Value, (key, limits): (&str, &str), frame: u64, kind: &str, name: &str, cmd: &str) -> Result<Moving> {
     let given = p.get(key).ok_or_else(|| bad(cmd, format!("`{key}` is required: a round face or another joint origin on the part")))?;
     let at = origin_param(s, Some(given), cmd)?;
     let part = at.occurrence;
@@ -55,13 +58,19 @@ fn moving_part(s: &mut Session, p: &Value, key: &str, frame: u64, kind: &str, na
     }
     let world = s.doc.origin_world(&s.model.state(), &at).map_err(|e| bad(cmd, e.to_string()))?;
     let mut joint = json!({"type": kind, "a": frame, "b": part, "at": given, "name": name, "quiet": true});
-    if let Some(limits) = p.get("limits").filter(|_| key == "gear1") {
+    if let Some(limits) = p.get(limits) {
         joint["limits"] = limits.clone();
     }
     let made = as_built_joint(s, &joint, cmd)?;
     let id = made.get("joint").and_then(Value::as_u64).ok_or_else(|| EngineError::Other("the joint was not made".into()))?;
     let warnings = made.get("warnings").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect();
-    Ok(Moving { part, joint: id, axis: Vec3::new(world[2][0], world[2][1], world[2][2]), warnings })
+    Ok(Moving {
+        part,
+        joint: id,
+        at: solidcraft_doc::apply_point(&world, Vec3::ZERO),
+        axis: Vec3::new(world[2][0], world[2][1], world[2][2]),
+        warnings,
+    })
 }
 
 /// `joint.gear_pair`: two parts, where they stand, each turn about their own axis in `frame`, and
@@ -71,22 +80,23 @@ pub(super) fn gear_pair(s: &mut Session, p: &Value) -> Result<Value> {
     let frame = frame_param(s, p, cmd)?;
     // Read first, so that a radius that can't be read is refused by its own name.
     let (ra, rb) = (size_param(s, p, "ra", cmd)?, size_param(s, p, "rb", cmd)?);
-    let phase = p.get("phase").filter(|v| !v.is_null()).map(|v| value(s, v, true, cmd)).transpose()?;
-    let given = str_(p, "name").map(str::trim).filter(|n| !n.is_empty());
-    let name = given.map_or_else(|| automatic_gear_pair_name(&s.doc), str::to_string);
-    let one = moving_part(s, p, "gear1", frame, "revolute", &format!("{name} gear 1"), cmd)?;
-    let two = moving_part(s, p, "gear2", frame, "revolute", &format!("{name} gear 2"), cmd)?;
+    let name = given_name(s, p, automatic_gear_pair_name);
+    let one = moving_part(s, p, ("gear1", "limits"), frame, "revolute", &format!("{name} gear 1"), cmd)?;
+    let two = moving_part(s, p, ("gear2", ""), frame, "revolute", &format!("{name} gear 2"), cmd)?;
     if one.part == two.part {
         return Err(bad(cmd, "both gears are on the same component: pick two different ones"));
     }
     // Gear 2 starts turned by the phase; the link then keeps it there.
-    if let Some(turn) = phase.filter(|t| *t != 0.0) {
-        solve_drive(s, &json!({"joint": two.joint, "value": turn.to_degrees(), "quiet": true}))?;
-    }
+    start_at(s, p, "phase", &two, true, cmd)?;
     // Two axes picked from opposite ends point against each other, and a turn about one is then
     // the other way round about the other: gears still turn as gears do.
     let against = cad_geom::facing::opposed(one.axis, two.axis);
     let coupling = Coupling::Gear { ra, rb, internal: bool_(p, "internal").unwrap_or(false), reverse: reverse(p) != against };
+    linked(s, p, cmd, name, [one, two], coupling)
+}
+
+/// Ties the second part's motion to the first's, and the reply.
+fn linked(s: &mut Session, p: &Value, cmd: &str, name: String, [one, two]: [Moving; 2], coupling: Coupling) -> Result<Value> {
     let link = MotionLink {
         a: one.joint,
         ia: 0,
@@ -100,7 +110,6 @@ pub(super) fn gear_pair(s: &mut Session, p: &Value) -> Result<Value> {
         offset_expr: None,
     };
     let made = couple(s, p, cmd, link)?;
-    let warnings = [one.warnings, two.warnings].concat();
     reply(
         cmd,
         MechanismResult {
@@ -109,8 +118,50 @@ pub(super) fn gear_pair(s: &mut Session, p: &Value) -> Result<Value> {
             joints: vec![one.joint, two.joint],
             link: made.link,
             ratio: made.ratio,
-            warnings,
+            warnings: [one.warnings, two.warnings].concat(),
             param_warnings: Vec::new(),
         },
     )
+}
+
+/// The name in `name`, or the one `automatic` gives.
+fn given_name(s: &Session, p: &Value, automatic: fn(&Document) -> String) -> String {
+    let given = str_(p, "name").map(str::trim).filter(|n| !n.is_empty());
+    given.map_or_else(|| automatic(&s.doc), str::to_string)
+}
+
+/// Moves a part from where it stands by the starting value in `key`, if there is one.
+fn start_at(s: &mut Session, p: &Value, key: &str, part: &Moving, angle: bool, cmd: &str) -> Result<()> {
+    let start = p.get(key).filter(|v| !v.is_null()).map(|v| value(s, v, angle, cmd)).transpose()?;
+    if let Some(v) = start.filter(|v| *v != 0.0) {
+        solve_drive(s, &json!({"joint": part.joint, "value": if angle { v.to_degrees() } else { v }, "quiet": true}))?;
+    }
+    Ok(())
+}
+
+/// The name a rack and pinion gets when none is given.
+pub fn automatic_rack_and_pinion_name(doc: &Document) -> String {
+    automatic_name(doc, "Rack and Pinion")
+}
+
+/// `joint.rack_pinion_joint`: a pinion that turns and a rack that slides, where they stand, in
+/// `frame`, and the rack travels as the teeth of a pinion of pitch radius `radius` carry it.
+pub(super) fn rack_and_pinion(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "joint.rack_pinion_joint";
+    let frame = frame_param(s, p, cmd)?;
+    let radius = size_param(s, p, "radius", cmd)?;
+    let name = given_name(s, p, automatic_rack_and_pinion_name);
+    let pinion = moving_part(s, p, ("pinion", "limits"), frame, "revolute", &format!("{name} pinion"), cmd)?;
+    let rack = moving_part(s, p, ("rack", "rack_limits"), frame, "slider", &format!("{name} rack"), cmd)?;
+    if pinion.part == rack.part {
+        return Err(bad(cmd, "the pinion and the rack are on the same component: pick two different ones"));
+    }
+    start_at(s, p, "angle", &pinion, true, cmd)?;
+    start_at(s, p, "position", &rack, false, cmd)?;
+    // The rack goes the way the pinion's teeth push it on the side it lies, whichever ends the two
+    // axes were picked from.
+    let (axis, out, along) = (pinion.axis, rack.at - pinion.at, rack.axis);
+    let against = cad_geom::vector::triple_product([axis.x, axis.y, axis.z], [out.x, out.y, out.z], [along.x, along.y, along.z]) < -1e-9;
+    let coupling = Coupling::RackPinion { radius, reverse: reverse(p) != against };
+    linked(s, p, cmd, name, [pinion, rack], coupling)
 }

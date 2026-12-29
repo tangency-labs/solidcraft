@@ -2795,6 +2795,7 @@ form_case!(motion_link, "joint.motion_link", ["Joint 1", "Joint 2", "Ratio", "Of
 form_case!(gear, "joint.gear", ["Gear 1", "Radius 1", "Gear 2", "Radius 2", "Ratio", "Animate"]);
 form_case!(gear_pair, "joint.gear_pair", ["Radius 1", "Radius 2", "Ratio", "Animate"]);
 form_case!(rack, "joint.rack_pinion", ["Pinion", "Radius", "Rack", "Ratio", "Animate"]);
+form_case!(rack_joint, "joint.rack_pinion_joint", ["Ratio", "Animate"]);
 form_case!(screw, "joint.screw", ["Screw", "Nut", "Pitch", "Ratio", "Animate"]);
 form_case!(cam, "joint.cam", ["Cam", "Follower", "Type", "Animate"]);
 form_case!(trace, "motion.trace", ["Joint", "From", "To", "Samples"]);

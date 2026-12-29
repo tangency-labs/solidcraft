@@ -290,3 +290,49 @@ fn a_gear_pair_is_made_from_two_picked_gears() {
     let turned = solidcraft_engine::doc::joints::joint_values(&app.session.doc.assembly).get(&small).cloned().unwrap_or_default();
     assert!((turned.first().copied().unwrap_or(f64::NAN).to_degrees().abs() - 360.0).abs() < 1e-6, "{turned:?}");
 }
+
+/// Rack and Pinion Joint makes both joints and the link from the pinion's round face, which gives
+/// the radius, and the rack's end face (#15855).
+#[test]
+fn a_rack_and_pinion_is_made_from_two_picked_parts() {
+    let mut s = solidcraft_engine_app::session();
+    let mut run = |id: &str, p: Value| s.execute(id, &p).unwrap_or_else(|e| panic!("{id}: {e}"));
+    run("component.create", json!({"name": "Pinion", "grounded": false}));
+    run("solid.cylinder", json!({"base": [0, 0, 0], "axis": [0, 0, 1], "radius": 20, "height": 5}));
+    run("component.activate", json!({"component": "root"}));
+    run("component.create", json!({"name": "Rack", "grounded": false}));
+    run("solid.box", json!({"length": 200, "width": 10, "height": 5, "corner": [-100, -30, 0]}));
+    run("component.activate", json!({"component": "root"}));
+    let mut app = SolveApp::new(s, Services::default());
+    app.start("joint.rack_pinion_joint");
+    let mut d = app.dialog.take().unwrap();
+    assert!(apply_commands(&app, &d).is_err(), "nothing is picked yet");
+    for (i, p) in [Vec3::new(0.0, 20.0, 2.5), Vec3::new(100.0, -25.0, 2.5)].into_iter().enumerate() {
+        d.active = i;
+        let pick = wall(&app, p);
+        d.pick(&app.session, pick);
+    }
+    app.dialog = Some(d);
+    let ctx = crate::fonts::test_context();
+    let input =
+        || egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 1000.0))), ..Default::default() };
+    for _ in 0..2 {
+        crate::test_support::frame(&ctx, input(), |ui| crate::dialogs::show(&mut app, ui.ctx()));
+    }
+    let mut d = app.dialog.clone().unwrap();
+    if let Kind::Assembly(Asm::Mechanism(f)) = &mut d.kind {
+        assert_eq!(f.sizes[0], "20 mm");
+        f.limits[1].0 = true;
+        (f.animate, f.played) = (true, 0.25);
+    }
+    let cmds = preview_commands(&app, &d).unwrap();
+    assert_eq!(cmds.get(1).map(|c| c.1.clone()), Some(json!({"joint": "Rack and Pinion1 pinion", "value": 90.0})), "{cmds:?}");
+    let c = apply_commands(&app, &d).unwrap();
+    assert_eq!((c.len(), c[0].1["radius"].clone(), c[0].1["rack_limits"].clone()), (1, json!("20 mm"), json!([["-10 mm", "10 mm"]])), "{c:?}");
+    assert!(c[0].1.get("position").is_none() && c[0].1.get("angle").is_none(), "{c:?}");
+    app.run(&c[0].0, c[0].1.clone()).unwrap();
+    app.run("joint.drive", json!({"joint": "Rack and Pinion1 pinion", "value": 10})).unwrap();
+    let rack = app.session.doc.assembly.joints[1].id;
+    let moved = solidcraft_engine::doc::joints::joint_values(&app.session.doc.assembly).get(&rack).cloned().unwrap_or_default();
+    assert!((moved.first().copied().unwrap_or(f64::NAN).abs() - 20.0 * 10f64.to_radians()).abs() < 1e-9, "{moved:?}");
+}

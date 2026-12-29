@@ -153,6 +153,7 @@ pub const DOCUMENTED: &[&str] = &[
     "joint.motion_link",
     "joint.origin",
     "joint.rack_pinion",
+    "joint.rack_pinion_joint",
     "joint.reach",
     "joint.rigid_group",
     "joint.screw",

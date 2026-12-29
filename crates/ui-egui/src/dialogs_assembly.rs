@@ -143,6 +143,7 @@ const MOVES: &[&str] = &[
     "joint.gear",
     "joint.gear_pair",
     "joint.rack_pinion",
+    "joint.rack_pinion_joint",
     "joint.screw",
     "joint.cam",
     "assembly.constraint.create",
@@ -596,7 +597,7 @@ impl Asm {
                 "joint.rack_pinion" => "RACK AND PINION",
                 _ => "SCREW",
             },
-            Asm::Mechanism(_) => "cmd.joint_gear_pair",
+            Asm::Mechanism(f) => f.title(),
             Asm::Cam(_) => "CAM",
             Asm::Constrain(_) => "CONSTRAIN",
             Asm::Interference { .. } => "INTERFERENCE",
@@ -658,7 +659,7 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
             (Asm::MotionLink { drafts: Default::default(), a, b, ia: 0, ib: 0, ratio: "1".into(), offset: "0".into(), editing: None }, vec![])
         }
         "joint.gear" | "joint.rack_pinion" | "joint.screw" => crate::dialogs_coupling::start(app, id)?,
-        "joint.gear_pair" => crate::dialogs_mechanism::start(app, id)?,
+        "joint.gear_pair" | "joint.rack_pinion_joint" => crate::dialogs_mechanism::start(app, id)?,
         "joint.cam" => crate::dialogs_coupling::cam::start(app),
         "assembly.constraint.create" => crate::dialogs_constrain::start(app)?,
         "inspect.interference" => (
