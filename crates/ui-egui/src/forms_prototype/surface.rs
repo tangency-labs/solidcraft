@@ -54,7 +54,6 @@ pub(super) fn kept_hit(
     o: Vec3,
     d: Vec3,
 ) -> Option<(f64, Option<u32>)> {
-    let step = 1e-6 * (1.0 + o.dot(o).sqrt());
     let mut from = 0.0;
     for _ in 0..64 {
         let (depth, owner) = index.face_hit(mesh, o + d * from, d)?;
@@ -62,7 +61,7 @@ pub(super) fn kept_hit(
         if crate::view_pick::section_keeps(section, o + d * t) {
             return Some((t, owner));
         }
-        from = t + step;
+        from = t + 1e-6 * (1.0 + t.abs());
     }
     None
 }
