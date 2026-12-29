@@ -23,6 +23,7 @@ mod smlib {
     use crate::ops::BoolOp;
     use crate::validation::Step;
     use crate::{KernelError, Result, record};
+    use solidcore_record::Vec3;
 
     #[cfg(test)]
     thread_local! {
@@ -115,7 +116,7 @@ mod smlib {
             });
             let stands = crate::par::map_on_threads(&unjudged, JUDGED_AT_ONCE, |u| {
                 let [a, b] = &u.operands;
-                passes(Ok(Some(&u.made)), &[a, b])
+                passes(Ok(Some(&u.made)), &[a, b]) && !gained_material(&u.made, a, b, BoolOp::Cut)
             });
             let refused = stands.iter().position(|s| *s != Some(true));
             #[cfg(test)]
@@ -163,7 +164,8 @@ mod smlib {
     /// #29854), and where a body with a spherical face still fails, up to three times more with its
     /// sphere read another way ([`settled`]). A union of a body with a spherical face that holds
     /// less than one of its pieces is tried again too, and refused where no try holds them
-    /// ([`lost_a_piece`]). Where an edge that grazes a face crossed it twice close together, the
+    /// ([`lost_a_piece`]), and so is a cut or an intersection of one that holds more than it can
+    /// ([`gained_material`]). Where an edge that grazes a face crossed it twice close together, the
     /// answer is held against points of the two bodies ([`disproved`]): where all that fails or a
     /// point proves it wrong, it is tried again with one vertex for both
     /// ([`solidcore_ops::session::settling_grazes`], #37299), and that answer is to pass the same
@@ -185,12 +187,11 @@ mod smlib {
         )
     }
 
-    /// Whether `made`, the answer of `a` op `b`, is a union with a spherical face among its pieces
-    /// that [`lost_a_piece`].
+    /// Whether `made`, the answer of `a` op `b` with a spherical face among them, is a union that
+    /// [`lost_a_piece`], or a cut or an intersection that [`gained_material`].
     fn lost_in(made: &Result<Option<Body>>, a: &Body, b: &Body, op: BoolOp) -> bool {
-        op == BoolOp::Union
-            && [a, b].into_iter().any(has_ball_face)
-            && made.as_ref().is_ok_and(|made| made.as_ref().is_some_and(|m| lost_a_piece(m, &[a, b])))
+        let wrong = |made: &Body| if op == BoolOp::Union { lost_a_piece(made, &[a, b]) } else { gained_material(made, a, b, op) };
+        [a, b].into_iter().any(has_ball_face) && made.as_ref().is_ok_and(|made| made.as_ref().is_some_and(wrong))
     }
 
     /// [`boolean`] with the contacts, splits and dips tried each way they can be read
@@ -245,7 +246,10 @@ mod smlib {
             |r| leaving_no_form(r.as_ref().ok().and_then(Option::as_ref), || disproved(a, b, op, r.as_ref().map(Option::as_ref)).map(Err)),
             |r| leaving_no_form(r.as_ref().ok().and_then(Option::as_ref), || agrees(a, b, op, r.as_ref().map(Option::as_ref))),
         );
-        if lost(&made) { Err(lost_material()) } else { made.map_err(|e| naming_a_fold(e, &[a, b])) }
+        if lost(&made) {
+            return Err(if op == BoolOp::Union { lost_material() } else { added_material(op) });
+        }
+        made.map_err(|e| naming_a_fold(e, &[a, b]))
     }
 
     /// Whether `body` is a B-rep with a spherical face.
@@ -293,6 +297,63 @@ mod smlib {
         KernelError::Failed(
             "SMLib boolean: the joined body would hold less than its largest piece, so material was lost. Move or turn one of the pieces a little and join again".into(),
         )
+    }
+
+    /// Whether `body`, `a` cut by `b` or their intersection, holds more than `a`, or than the
+    /// smaller of the two, which neither can: a ball that touched a ring all round its hole within
+    /// the tolerance came back joined to it from an intersection (#31836). Measured as in
+    /// [`lost_a_piece`]; a sheet among them, which has no volume, says nothing.
+    ///
+    /// Asked only where a ball of one only just touches or crosses a wall of the other
+    /// ([`a_ball_nearly_touches`]): integrating the volumes takes longer than the cut itself.
+    fn gained_material(body: &Body, a: &Body, b: &Body, op: BoolOp) -> bool {
+        if !a_ball_nearly_touches(a, b) {
+            return false;
+        }
+        let holds = |b: &Body| b.measured_volume().ok().filter(|v| *v > 0.0);
+        let most = match op {
+            BoolOp::Intersect => holds(a).zip(holds(b)).map(|(a, b)| a.min(b)),
+            _ => holds(a),
+        };
+        holds(body).zip(most).is_some_and(|(volume, most)| volume > most * (1.0 + LOST))
+    }
+
+    /// How far a ball's radius may be from one that touches a wall, mm, for the boolean to be able
+    /// to miss the circle they cross in: well past the tolerances the kernel meets faces to (0.00001
+    /// and 0.00002 mm) and a ball a tenth of a micrometre off a ring's axis, far below any cut.
+    const NEARLY_TOUCHES: f64 = 1e-3;
+
+    /// Whether a spherical face of `a` or `b` lies on a sphere that only just touches or crosses
+    /// a wall of the other body ([`cad_geom::ball_touch`]), or may: a wall that does not tell
+    /// counts where its box comes as near the sphere's centre as the sphere is large.
+    fn a_ball_nearly_touches(a: &Body, b: &Body) -> bool {
+        use solidcore_record::brep::Surface;
+        [(a, b), (b, a)].into_iter().any(|(balls, walls)| {
+            let walls_of = &walls.kernel_record().faces;
+            balls.kernel_record().faces.iter().any(|ball| {
+                let Surface::Sphere { frame, radius } = &ball.surface else { return false };
+                let asked: Vec<_> =
+                    walls_of.iter().map(|w| cad_geom::ball_touch::ball_nearly_touches(frame.origin, *radius, &w.surface, NEARLY_TOUCHES)).collect();
+                asked.contains(&Some(true))
+                    || asked.contains(&None) && {
+                        let [x, y, z] = frame.origin;
+                        let near = walls.faces_near(Vec3::new(x, y, z), radius + NEARLY_TOUCHES);
+                        near.is_none_or(|near| asked.iter().zip(near).any(|(told, near)| told.is_none() && near))
+                    }
+            })
+        })
+    }
+
+    /// The refusal of a cut or an intersection that [`gained_material`].
+    fn added_material(op: BoolOp) -> KernelError {
+        let than = if op == BoolOp::Intersect {
+            "the common part would hold more than the smaller body"
+        } else {
+            "the cut body would hold more than it did before"
+        };
+        KernelError::Failed(format!(
+            "SMLib boolean: {than}, so the two were put together wrongly. Move or turn one of the bodies a little and try again"
+        ))
     }
 
     /// `e`, with what to change where the kernel refused a union for lost material

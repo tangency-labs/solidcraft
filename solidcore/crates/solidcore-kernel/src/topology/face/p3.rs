@@ -1805,6 +1805,9 @@ fn loop_orientation_3d(
     if let Some(found) = key.and_then(|key| check_memo::loop_walk(k, key)) {
         return Ok(orient_of_code(found));
     }
+    if uv_bounds.is_none() && loop_is_a_slit(k, b, f, edgeuses)? {
+        return Ok(OrientType::Unknown);
+    }
     #[cfg(test)]
     tests::LOOP_WALKS.with(|n| n.set(n.get() + 1));
     let found = loop_orientation_walk(k, b, f, edgeuses, uv_bounds)?;
@@ -1812,6 +1815,54 @@ fn loop_orientation_3d(
         check_memo::keep_loop_walk(k, key, orient_code(found));
     }
     Ok(found)
+}
+
+/// Not upstream (#42292): whether the loop runs along each of its curves once each way, on a
+/// surface closed in neither direction: a slit without width. What it encloses cancels, so the walk
+/// ([`loop_orientation_walk`]) can only end at `Unknown`, after all its passes, each finer than the
+/// one before: seconds a face on a surface that is slow to drop onto, a blend's own definition.
+/// The curves are the same where their content is, and their ranges to rounding. On a surface
+/// closed in a direction (a whole torus's face, whose seams run each way) such a loop can enclose
+/// the whole of it, and is walked, as is one with a curve that has no digest.
+fn loop_is_a_slit(k: &Kernel, b: &Brep, f: FaceId, edgeuses: &[EdgeuseId]) -> Result<bool> {
+    use crate::geom::content::Content;
+
+    if edgeuses.is_empty() || edgeuses.len() % 2 != 0 {
+        return Ok(false);
+    }
+    let mut runs = Vec::new();
+    for &eu in edgeuses {
+        let edge = eu1::edge(b, eu)?.ok_or_else(|| null("edge use without edge"))?;
+        let mut d = Digest::new();
+        if edge_curve(b, edge)?.content(&mut d).is_none() {
+            return Ok(false);
+        }
+        let same = eu1::orientation(b, eu)? == OrientType::Same;
+        runs.push((d.finish(), edge::interval(b, edge)?, same, false));
+    }
+    let near = |a: f64, b: f64| (a - b).abs() <= 1e-12 * (1.0 + a.abs());
+    for i in 0..runs.len() {
+        let Some(&(curve, range, same, paired)) = runs.get(i) else {
+            return Ok(false);
+        };
+        if paired {
+            continue;
+        }
+        let Some(back) = runs.iter_mut().skip(i + 1).find(|r| {
+            !r.3 && r.0 == curve
+                && r.2 != same
+                && near(r.1.min(), range.min())
+                && near(r.1.max(), range.max())
+        }) else {
+            return Ok(false);
+        };
+        back.3 = true;
+    }
+    let surface = surface_of(b, f)?;
+    let domain = surface.natural_uv_domain_with_nurb(k)?;
+    let closed_u = surface.is_closed(k, &domain, SurfParamType::U, None, false)?;
+    let closed_v = surface.is_closed(k, &domain, SurfParamType::V, None, false)?;
+    Ok(!closed_u.0 && !closed_v.0)
 }
 
 /// The defining-geometry walk itself (upstream's).
@@ -4441,6 +4492,55 @@ mod tests {
             first
         );
         assert_eq!(walks() - off, 2);
+    }
+
+    /// #42292: a loop that runs out along its edges and back along the same ones encloses nothing.
+    /// It is told apart without a walk, with the answer the walk gives; the face's own loop, and
+    /// one that comes back along another edge, are walked.
+    #[test]
+    fn a_loop_out_and_back_along_the_same_edges_is_not_walked() {
+        let n = 12;
+        let point = |i: usize| {
+            let t = core::f64::consts::TAU * i as f64 / n as f64;
+            crate::math::Vec3::new(30.0 * det::cos(t), 30.0 * det::sin(t), 0.0)
+        };
+        let curves: Vec<Curve> = (0..n)
+            .map(|i| Curve::from(create_line_segment(point(i), point(i + 1)).unwrap()))
+            .collect();
+        let mut k = Kernel::default();
+        let b = create_planar_faces(&mut k, &curves).unwrap();
+        let face = b.faces().ids().next().unwrap();
+        let outer = b.face(face).unwrap().loops[0];
+        let (lu, _) = super::lu1::loop_loopuses(&b, outer).unwrap();
+        let out = super::lu1::edgeuses(&b, lu, None, None).unwrap();
+        // the use of the same edge that runs the other way
+        let back = |eu| {
+            let edge = super::eu1::edge(&b, eu).unwrap().unwrap();
+            let sense = super::eu1::orientation(&b, eu).unwrap();
+            let uses = &b.edge(edge).unwrap().edgeuses;
+            *uses
+                .iter()
+                .find(|&&other| super::eu1::orientation(&b, other).unwrap() != sense)
+                .unwrap()
+        };
+        let walks = || LOOP_WALKS.with(Cell::get);
+
+        let slit = [out[0], out[1], back(out[1]), back(out[0])];
+        let before = walks();
+        let told = super::loop_orientation_3d(&k, &b, face, &slit, None).unwrap();
+        assert_eq!(told, super::OrientType::Unknown);
+        assert_eq!(walks(), before, "no walk");
+        let walked = super::loop_orientation_walk(&k, &b, face, &slit, None).unwrap();
+        assert_eq!(walked, told);
+
+        for other in [&out[..], &[out[0], out[1], back(out[1]), back(out[2])][..]] {
+            assert!(!super::loop_is_a_slit(&k, &b, face, other).unwrap());
+        }
+        assert_ne!(
+            super::loop_orientation_3d(&k, &b, face, &out, None).unwrap(),
+            super::OrientType::Unknown
+        );
+        assert_eq!(walks(), before + 1);
     }
 
     /// The B-rep's tolerance is in the walk's key: it sets the floor of the planar shortcut
