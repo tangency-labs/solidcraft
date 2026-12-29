@@ -4831,10 +4831,14 @@ mod tests {
     #[test]
     fn a_delete_in_a_rolled_back_history_can_leave_the_later_features_unchecked() {
         let mut h = three_boxes(true);
-        h.app.run("solid.box", json!({"length": 30, "width": 30, "height": 5, "corner": [200, 0, 0], "operation": "new", "name": "Plate"})).unwrap();
-        for (name, x) in [("Early", 210), ("Late", 220)] {
-            let cut = json!({"base": [x, 10, -1], "radius": 2, "height": 10, "operation": "cut", "name": name});
-            h.app.run("solid.cylinder", cut).unwrap();
+        h.app
+            .run(
+                "solid.box",
+                json!({"length": 30, "width": 30, "height": 5, "corner": [200, 0, 0], "operation": "new", "name": "Plate", "body_name": "Plate"}),
+            )
+            .unwrap();
+        for (name, x) in [("Early", 200), ("Late", 230)] {
+            h.app.run("solid.fillet", json!({"edges": [[x, 0, 2.5]], "radius": 2, "body": "Plate", "name": name})).unwrap();
         }
         let id = |h: &Harness, name: &str| h.app.session.doc.find_feature(name).unwrap().id;
         let (first, second, plate) = (id(&h, "First"), id(&h, "Second"), id(&h, "Plate"));
