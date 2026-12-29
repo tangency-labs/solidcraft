@@ -1823,9 +1823,9 @@ fn end_missing_its_closed_end_face(
 /// already and a rail of the End runs past the end of its side edge onto the face its end face
 /// runs on into tangentially ([`end_face_runs_on_past_a_side_edge`]), as the refusal of a
 /// contact line leaving the face it runs along (`RailLeavesFace`), noted at the End's vertex
-/// with no size: the End's rib on its end face alone cannot close the blend there, and an end
-/// across both faces is not built yet. A smaller blend whose rails end on the side edges
-/// builds. `error` as it is otherwise, or where the test fails.
+/// with no size: the End's rib on its end face alone cannot close the blend there, and it is not
+/// one of the ends built across both faces (`nx1_end::run_on`). A smaller blend whose rails end
+/// on the side edges builds. `error` as it is otherwise, or where the test fails.
 ///
 /// [`end_face_runs_on_past_a_side_edge`]: crate::blend::blend_corner::end::end_face_runs_on_past_a_side_edge
 ///

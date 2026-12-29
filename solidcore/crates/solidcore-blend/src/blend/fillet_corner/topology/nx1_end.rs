@@ -27,6 +27,7 @@
 mod chord_end;
 mod foot;
 pub(crate) mod reach;
+mod run_on;
 
 use std::collections::BTreeMap;
 
@@ -2514,6 +2515,45 @@ impl FilletCorner {
             extend_edge,
             turned_back,
         )?;
+        // Not upstream (solidcore#3750): a round's End whose end face runs on smoothly into the next
+        // face before the rail across from the tangent seam ends: the rib runs from the tangent
+        // end on the end face to the seam between the two, and on the next face from there
+        let run_on = match end_face {
+            Some(end_face)
+                if seam.is_none()
+                    && mixed
+                    && !self.roll_over
+                    && tangent_side[0] != tangent_side[1]
+                    && turned_back.iter().all(Option::is_none)
+                    && matches!(&*solver, SolverObject::ConstantRadius(_)) =>
+            {
+                let rail = usize::from(tangent_side[0]);
+                // (a failure in this decision leaves the End as it was)
+                crate::error::ignored(run_on::run_on_seam(
+                    k,
+                    target,
+                    solver.base(),
+                    filleted,
+                    vertex,
+                    end_face,
+                    *need(sides.get(rail), "side index")?,
+                    crate::math::rad_to_deg(self.tangency_tol_radians),
+                    self.approx_tol_3d,
+                ))?
+                .flatten()
+                .map(|run_on| (rail, run_on))
+            }
+            _ => None,
+        };
+        let seam = match run_on {
+            Some((_, run_on)) => {
+                let se = run_on.seam;
+                // both faces are run on far enough to hold the split
+                ext_dist = ext_dist.max(2.0 * se.at.distance(se.split));
+                Some(se)
+            }
+            None => seam,
+        };
         // Not upstream (#34108): the End's side edges on two faces meeting at the vertex along
         // a notch edge: the rib is split where it crosses the notch's line, its cap along it.
         // A concave End's one-face cap builds there too, over a notch in the other side's wall
@@ -3057,7 +3097,39 @@ impl FilletCorner {
             } else {
                 [None, None]
             };
-            let edge2 = if let Some(split) = cap_splits[1] {
+            // the cap's edge on the rail's face along the end face's foot and the next face's
+            let run_on_cap = match (run_on, end_face) {
+                (Some((rail, run_on)), Some(end_face)) => {
+                    let side = need(
+                        eu1::edge(target, *need(sides.get(rail), "side index")?)?,
+                        "cap side without edge",
+                    )?;
+                    let (ends, originals, faces) = if rail == 1 {
+                        ([v1, v2], [run_on.foot, side], [run_on.seam.wall, end_face])
+                    } else {
+                        ([v2, v0], [side, run_on.foot], [end_face, run_on.seam.wall])
+                    };
+                    let (middle, pieces) = run_on::cap_edges_past(
+                        k,
+                        pseudo,
+                        corner,
+                        run_on.seam.vertex,
+                        ends,
+                        originals,
+                        faces,
+                    )?;
+                    self.vertices.push(middle);
+                    if total <= 3 {
+                        topo_edges.extend(pieces.map(|e| Some(pseudo_edge(e))));
+                    }
+                    Some((rail, pieces))
+                }
+                _ => None,
+            };
+            let edge2 = if let Some((1, pieces)) = run_on_cap {
+                self.edges.extend(pieces);
+                pieces[1]
+            } else if let Some(split) = cap_splits[1] {
                 let original = need(eu1::edge(target, sides[1])?, "cap side without edge")?;
                 let pieces = split_rolled_cap(k, pseudo, corner, original, [v1, v2], split, true)?;
                 self.edges.extend(pieces);
@@ -3116,7 +3188,10 @@ impl FilletCorner {
                 edge2
             };
 
-            let edge1 = if let Some(split) = cap_splits[0] {
+            let edge1 = if let Some((0, pieces)) = run_on_cap {
+                self.edges.extend(pieces);
+                pieces[0]
+            } else if let Some(split) = cap_splits[0] {
                 let original = need(eu1::edge(target, sides[0])?, "cap side without edge")?;
                 let pieces = split_rolled_cap(k, pseudo, corner, original, [v2, v0], split, false)?;
                 self.edges.extend(pieces);
