@@ -5942,3 +5942,30 @@ fn tangent_on_line_ending_on_two_equal_circles_succeeds_for_vertical_horizontal_
     assert_eq!(dim["sketch"]["solved"], true, "{dim}");
     assert_eq!(dim["sketch"]["dof"], 0, "{dim}");
 }
+
+/// #7705: a construction or origin plane among a constraint's operands stands for the line where
+/// it cuts the sketch. A plane parallel to the sketch has no such line and is refused, with
+/// nothing changed.
+#[test]
+fn a_plane_is_a_constraint_operand_for_the_line_where_it_cuts_the_sketch() {
+    let mut s = Session::default();
+    run(&mut s, "construct.plane.offset", json!({"base": "YZ", "offset": 10, "name": "Side"}));
+    run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": 5, "name": "Above"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.line", json!({"points": [[3, 4], [30, 9]], "infer": false, "ids": ["l"]}));
+    let at = |s: &Session, id: &str| {
+        let sk = sketch(s);
+        sk.point(sk.resolve_point(id).unwrap()).unwrap()
+    };
+    let before = s.doc.to_json();
+    let refused = s.execute("sketch.constraint.coincident", &json!({"a": "l.start", "b": {"plane": "Above"}})).unwrap_err().to_string();
+    assert!(refused.contains("Above") || refused.contains("parallel"), "{refused}");
+    assert_eq!(s.doc.to_json(), before, "a refusal changes nothing");
+    run(&mut s, "sketch.constraint.coincident", json!({"a": "l.start", "b": {"plane": "Side"}}));
+    assert!((at(&s, "l.start").x - 10.0).abs() < 1e-9);
+    run(&mut s, "sketch.constraint.parallel", json!({"a": "l", "b": {"plane": "XZ"}}));
+    assert!((at(&s, "l.start").y - at(&s, "l.end").y).abs() < 1e-9);
+    // Either pick may be the plane, and moving it takes the held point along.
+    run(&mut s, "timeline.edit", json!({"feature": "Side", "set": {"plane.distance": "12"}}));
+    assert!((at(&s, "l.start").x - 12.0).abs() < 1e-9);
+}

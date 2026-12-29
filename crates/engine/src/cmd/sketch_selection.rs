@@ -598,8 +598,9 @@ fn symmetry_pick<'a>(pick: &Value, sketch: Option<&Sketch>, other: &dyn Fn(u64) 
     if pick.get("vertex").is_some() || (pick.get("sketch").is_some() && pick.get("point").is_some()) {
         return SymmetryPick::Point;
     }
-    // An origin axis the command projects first (#24314).
-    if pick.get("axis").is_some() {
+    // An origin axis the command projects first (#24314), or a plane, which comes in as the line
+    // where it cuts the sketch (#7705).
+    if pick.get("axis").is_some() || pick.get("plane").is_some() {
         return SymmetryPick::Axis;
     }
     let of_curve = |curve: &crate::sketch::Curve| match curve.kind {

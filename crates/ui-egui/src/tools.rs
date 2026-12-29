@@ -761,6 +761,8 @@ fn click(app: &mut SolveApp, proj: &Proj, pos: Pos2, shift: bool) {
                 .or_else(model)
                 .or_else(|| foreign_point.filter(|_| projects).and_then(|h| foreign_pick(app, &[h], tool.cmd)))
                 .or_else(|| if projects { foreign_pick(app, &hits, tool.cmd) } else { None })
+                // A plane seen edge-on, a line in the view, as the line where it cuts the sketch (#7705).
+                .or_else(|| plane_line_pick(app, &tool, proj, pos, &hits))
                 .or_else(plane_pick)
                 // An origin axis that is not the sketch's own x or y, for Symmetry (#24314): only
                 // where nothing else is picked. Seen from the top it lies under a body's edge over
@@ -863,6 +865,11 @@ fn click(app: &mut SolveApp, proj: &Proj, pos: Pos2, shift: bool) {
                         }
                         _ => None,
                     })
+                })
+                // A plane seen edge-on waits in the same way (#7705).
+                .or_else(|| {
+                    let line = if tool.picks.len() < 2 { plane_line_pick(app, &tool, proj, pos, &hits) } else { None };
+                    line.map(|id| (id, false, false))
                 });
             let fresh = |tool: &Tool, id: &String| !tool.picks.contains(id) && tool.picks.len() < 2;
             // Where on a circle or arc it was clicked chooses its near or far edge (#26202): only
@@ -1483,6 +1490,40 @@ fn axis_pick(app: &SolveApp, tool: &Tool, name: &str) -> Option<String> {
 /// touching it (#15461).
 pub(crate) fn takes_axis_curve(command: &str) -> bool {
     matches!(command, "sketch.constraint.tangent" | "sketch.constraint.collinear")
+}
+
+/// Whether `tool` takes a plane seen edge-on for the line where it cuts the sketch (#7705): a
+/// dimension, and the constraints that hold something to a line whatever its length.
+pub(crate) fn takes_plane_line(tool: &Tool) -> bool {
+    tool.kind == Kind::Dimension
+        || takes_axis_curve(tool.cmd)
+        || matches!(
+            tool.cmd,
+            "sketch.constraint.coincident" | "sketch.constraint.parallel" | "sketch.constraint.perpendicular" | "sketch.constraint.symmetry"
+        )
+}
+
+/// The plane seen edge-on under the cursor as `tool`'s pick: its reference, which the command
+/// turns into the line where it cuts the sketch. A plane seen at any other angle is an area, not a
+/// line, and stays out of the way of a click on what lies over it. In a 3D sketch these tools take
+/// the plane itself ([`plane_pick_open`]), so none is given there.
+fn plane_line_pick(app: &SolveApp, tool: &Tool, proj: &Proj, pos: Pos2, hits: &[Hit]) -> Option<String> {
+    if !takes_plane_line(tool) {
+        return None;
+    }
+    let st = crate::open_meshing::session_world(&app.session);
+    if st.sketch(app.session.active_sketch?)?.sketch.view.three_d {
+        return None;
+    }
+    let (_, ray) = proj.ray(pos);
+    hits.iter().find_map(|h| match h {
+        Hit::Plane { name, feature, .. }
+            if crate::dialogs::plane_of_pick(&app.session, name, *feature).is_some_and(|plane| crate::viewport::edge_on(plane.normal(), ray)) =>
+        {
+            crate::sketch_tools::model_ref(app, h).map(|r| r.to_string())
+        }
+        _ => None,
+    })
 }
 
 /// Origin axis `name` as a constraint operand: the sketch's own `x` / `y`, unless a curve or point
@@ -2272,7 +2313,8 @@ enum HeldPick {
     /// A place on screen: a point of the sketch, a line's middle, a body's vertex or its edge where
     /// it was picked, or another sketch's point.
     At(Pos2),
-    /// A whole axis: a world axis (`{"axis":"X"}`) or the sketch's own `x` or `y`.
+    /// A whole axis: a world axis (`{"axis":"X"}`) or the sketch's own `x` or `y`; or the line
+    /// where a plane (`{"plane":"XZ"}`) cuts the sketch.
     Axis { origin: cad_values::Vec3, dir: cad_values::Vec3 },
 }
 
@@ -2303,6 +2345,12 @@ fn held_pick(app: &SolveApp, t: &Tool, sk: &solidcraft_engine::sketch::Sketch, p
         // A body's edge, picked at its middle.
         Some(edge) => return external_pick_screen_pos(app, edge, proj).map(HeldPick::At),
         None => {}
+    }
+    if let Some(name) = v.get("plane").and_then(Value::as_str) {
+        // By its id or its name, as `Sel::pick_key` writes it.
+        let cut = crate::dialogs::plane_of_pick(&app.session, name, name.parse().ok())?;
+        let (origin, dir) = solidcraft_kernel::datum::planes_meet(plane, &cut).ok()?;
+        return Some(HeldPick::Axis { origin, dir });
     }
     let world = |dir| Some(HeldPick::Axis { origin: cad_values::Vec3::ZERO, dir });
     match v.get("axis").and_then(Value::as_str) {

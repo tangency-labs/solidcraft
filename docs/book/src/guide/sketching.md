@@ -400,7 +400,10 @@ they bound no profile but stay linked and keep following their source.
 **Constraining to the model.** Projected geometry is fixed where its source puts it, so
 constrain and dimension the sketch's own geometry to it. The constraint tools and Dimension
 take a model edge or vertex directly, and another sketch's curve too: the click projects it
-into the sketch first (the status line says so) and uses the projection. Projected points
+into the sketch first (the status line says so) and uses the projection. An origin or
+construction plane seen edge-on, a line in the view, can be picked by Coincident, Collinear,
+Parallel, Perpendicular, Tangent, Symmetry and Dimension: it stands for the line where it cuts
+the sketch, and what you hold to it follows the plane. Projected points
 carry their projection or lost colours, Break Link sits with the projection's actions, and
 projections are listed under their sketch in the browser; the history lists them too with "Show sketch contents" in its ⋯ menu.
 A consistent constraint only between projections is kept and reported as redundant, as on
