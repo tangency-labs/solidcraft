@@ -56,6 +56,7 @@ pub mod poly;
 pub mod poly_properties;
 pub mod proved_pcurve;
 pub mod pull_side;
+pub mod reach_past;
 pub mod rim_turn;
 pub mod same_surface;
 pub mod seam_bound;

@@ -1573,6 +1573,47 @@ pub fn meets_prepared(
     })
 }
 
+/// Whether every one of `faces`, of `a`, is proved to lie more than `gap` from `b`'s boundary. No,
+/// too, where that takes more than the first pairs [`meets_prepared`] walks.
+///
+/// # Errors
+///
+/// `InvalidInput` for a gap not finite and positive; those of preparing either body.
+pub fn faces_clear_of(
+    k: &Kernel,
+    a: &mut Brep,
+    faces: &[FaceId],
+    b: &mut Brep,
+    gap: f64,
+) -> Result<bool> {
+    if !(gap.is_finite() && gap > 0.0) {
+        return Err(SolidError::invalid_input(
+            OP,
+            "the gap is finite and positive",
+        ));
+    }
+    let origin = common_origin(k, a, b)?;
+    let mut pa = Prepared::new(k, a, origin)?;
+    pa.faces.retain(|f| faces.contains(&f.face));
+    if pa.faces.is_empty() {
+        return Ok(true);
+    }
+    let pb = Prepared::new(k, b, origin)?;
+    let (lower, ..) = bracket(
+        k,
+        a,
+        &pa,
+        b,
+        &pb,
+        gap,
+        FIRST_CONTACT_PAIRS,
+        Projection::AtTrim,
+        None,
+        &|lower, upper| upper <= gap || lower > gap,
+    )?;
+    Ok(lower > gap)
+}
+
 /// [`meets_prepared`] for one pair: `a` prepared about the centre of both bodies' boxes.
 ///
 /// # Errors
