@@ -294,6 +294,7 @@ fn a_style_is_saved_only_when_it_is_not_plain_and_reads_back() {
             vertical_align: TextVerticalAlign::Bottom,
             letter_spacing: -0.5,
             line_spacing: 1.5,
+            width: 42.0,
             path: Some("l3".into()),
             reverse: true,
         },

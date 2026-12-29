@@ -234,7 +234,7 @@ fn text_style_parameters_are_checked() {
         (json!({"link":link,"width":-1}), "`width` must be a length"),
         (json!({"link":link,"width":"0 - 1"}), "`width` must be a length"),
         (json!({"link":link,"width":true}), "`width` must be a length"),
-        (json!({"link":link,"width":1e7}), "`width` must be a length"),
+        (json!({"link":link,"width":1e7}), "the text's width must be between 0 (no box) and 1000000 mm"),
         (json!({"link":link,"path":"no-such-curve"}), "not a curve of this sketch"),
     ] {
         let before = s.doc.to_json();
