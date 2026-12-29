@@ -25,7 +25,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new("selection.delete", "De
     .contract(&DELETE_CONTRACT)
     .output(output_schema_for::<SelectionDeleteResult>)
     .params(
-        "items?: [selection items including {type: joint_origin, name}]; components?, occurrences?, canvases?, point_clouds?, joints?: [ids or names] (an occurrence goes alone while its component has others; a component's last occurrence takes the component with it, with its subcomponents, occurrences and features, as component.delete does);preserve_projection_link?: bool (default false, passed to sketch.delete including dry_run); dry_run?: bool → deleted, emptied_ink_sketches (if any), deleted_occurrences (if any: [{occurrence, name}], those asked for and those their component took), deleted_joints, deleted_joint_origins (if any, by name), would_fail, would_fail_joints (if any: names of joints and mates that solved and now cannot, a lost face or origin), skipped (one undo step). With a drawing open, items are its views, annotations (feature control frames, datum features and weld annotations too), tables, placed symbols and placed images ({type: drawing, drawing, object}); each view takes its annotations and placed symbols with it; a view with views projected or cut from it is refused, naming them, unless they are in items or contents: delete takes them too → views, dimensions, balloons, notes, tables, centre_marks, centre_lines, centre_circles, tags, placed_symbols, sketches, fills, images?, feature_frames?, datum_features?, weld_annotations?: [the ids that went], deleted: the names of the views that went with those asked for",
+        "items?: [selection items including {type: joint_origin, name}]; components?, occurrences?, canvases?, point_clouds?, joints?: [ids or names] (an occurrence goes alone while its component has others; a component's last occurrence takes the component with it, with its subcomponents, occurrences and features, as component.delete does);preserve_projection_link?: bool (default false, passed to sketch.delete including dry_run); dry_run?: bool → deleted, emptied_ink_sketches (if any), deleted_occurrences (if any: [{occurrence, name}], those asked for and those their component took), deleted_joints, deleted_joint_origins (if any, by name), would_fail, would_fail_joints (if any: names of joints and mates that solved and now cannot, a lost face or origin), lost_canvases (if any: names of canvases that take their size and place from a sketch that went), skipped (one undo step). With a drawing open, items are its views, annotations (feature control frames, datum features and weld annotations too), tables, placed symbols and placed images ({type: drawing, drawing, object}); each view takes its annotations and placed symbols with it; a view with views projected or cut from it is refused, naming them, unless they are in items or contents: delete takes them too → views, dimensions, balloons, notes, tables, centre_marks, centre_lines, centre_circles, tags, placed_symbols, sketches, fills, images?, feature_frames?, datum_features?, weld_annotations?: [the ids that went], deleted: the names of the views that went with those asked for",
     )];
 
 /// Run another command's body inside this one (so the whole delete is one undo step).
@@ -153,6 +153,7 @@ fn delete_in_drawing(s: &mut Session, p: &Value, items: &[Sel]) -> Result<Value>
             bodies: Vec::new(),
             would_fail: Vec::new(),
             would_fail_joints: Vec::new(),
+            lost_canvases: Vec::new(),
             skipped: Vec::new(),
             views: None,
             dimensions: None,
@@ -319,6 +320,7 @@ fn delete_in_drawing(s: &mut Session, p: &Value, items: &[Sel]) -> Result<Value>
         bodies: Vec::new(),
         would_fail: Vec::new(),
         would_fail_joints: Vec::new(),
+        lost_canvases: Vec::new(),
         skipped: Vec::new(),
         views: Some(listed(&gone.views)),
         dimensions: Some(listed(&gone.dimensions)),
@@ -595,7 +597,9 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
             }
             Sel::Vertex { .. } => skip("a vertex can't be deleted on its own: select a face beside it, or its body, and delete that instead".into()),
             Sel::PointCloudPoint { .. } => skip("points belong to their point cloud".into()),
-            Sel::CutFace { .. } => skip("a cut face belongs to the Section Analysis, not to its body: hide or delete the section instead".into()),
+            Sel::CutFace { .. } | Sel::CutEdge { .. } | Sel::CutVertex { .. } => {
+                skip("a cut face belongs to the Section Analysis, not to its body: hide or delete the section instead".into());
+            }
             // In the sketch being edited, a profile stands for the curves around it, but not those it
             // shares with another region (#7107, #29415);
             // its holes are shapes of their own and stay. A letter's outline stands for its
@@ -841,6 +845,7 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
         bodies,
         would_fail,
         would_fail_joints,
+        lost_canvases: before_doc.canvases_losing_sketch(&s.doc),
         skipped,
         views: None,
         dimensions: None,
