@@ -77,7 +77,7 @@
 //! [`title_block_paper`]: solidcraft_doc::drawing::projection_symbol::title_block_paper_in_line_group
 
 use cad_geom::circle_points;
-use std::borrow::Borrow;
+use std::borrow::{Borrow, Cow};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -2263,6 +2263,20 @@ fn draw(
     id: u64,
     view: &DrawnView,
 ) -> Drawn {
+    draw_with_width(s, failing, shown, overlays, prepared, section_prepared, id, view, None)
+}
+
+fn draw_with_width(
+    s: &Session,
+    failing: &[String],
+    shown: &std::result::Result<ShownSet, Unmeasured>,
+    overlays: &[Overlay],
+    prepared: &PreparedBodies,
+    section_prepared: Option<&mut SectionPrepared>,
+    id: u64,
+    view: &DrawnView,
+    width: Option<&mut WidthEdit>,
+) -> Drawn {
     if let Some(of) = &view.flat {
         return draw_flat(s, id, view, of);
     }
@@ -2362,17 +2376,27 @@ fn draw(
     };
     // A detail view shows only its region: its boundary is the region's.
     let around = view.detail.map_or(around, |region| region.shape().bounds());
+    // Check the measured state too, not just the world. A rebuilt cut may number
+    // its edges differently. A missing or replaced section always projects again.
+    // An incomplete pass must not outlive a successful tessellation retry.
+    let width = width.filter(|_| tessellation_failure.is_none());
+    let saved = width.as_ref().and_then(|edit| edit.source.clone()).filter(|input| input.state.ptr_eq(&Arc::downgrade(&set.state)));
     let lines = frame.boundary(&around).map_err(|e| bad(CMD, e.to_string())).and_then(|rect| {
         // A section of its cut faces alone draws their outlines and nothing behind them.
         let alone = view.cut.as_ref().filter(|cut| cut.faces_only.is_some());
-        let (mut lines, merged, left_out) = match alone {
-            Some(cut) => {
-                let faces = crate::drawing_view::cut_face_lines(&set, cut, &frame, chord_mm);
-                (faces.lines, faces.merged, faces.refused)
-            }
-            None => (crate::drawing_view::lines(s, &set, &frame, &request, prepared, CMD)?, Vec::new(), Vec::new()),
+        let (lines, merged, left_out) = if let Some(input) = &saved {
+            (Cow::Borrowed(&input.lines), Vec::new(), Vec::new())
+        } else {
+            let (mut lines, merged, left_out) = match alone {
+                Some(cut) => {
+                    let faces = crate::drawing_view::cut_face_lines(&set, cut, &frame, chord_mm);
+                    (faces.lines, faces.merged, faces.refused)
+                }
+                None => (crate::drawing_view::lines(s, &set, &frame, &request, prepared, CMD)?, Vec::new(), Vec::new()),
+            };
+            styles.leave_shaded_to_pictures(&mut lines);
+            (Cow::Owned(lines), merged, left_out)
         };
-        styles.leave_shaded_to_pictures(&mut lines);
         let phantom = drawn_overlays().filter(|(_, set)| !set.bodies.is_empty()).map(overlaid).collect::<Result<Vec<_>>>()?;
         let mut hatched = match &view.cut {
             Some(cut) => crate::drawing_view::hatches(&set, cut, &frame, view.line_group.value),
@@ -2390,7 +2414,7 @@ fn draw(
         Ok((lines, rect, hatched, phantom, outlines, left_out))
     });
     match lines {
-        Ok((lines, rect, hatched, phantom, outlines, left_out)) => {
+        Ok((mut lines, rect, hatched, phantom, outlines, left_out)) => {
             let (mut group, mut drew) = paper_lines(&lines, id, view.line_group.value);
             // These edges bound the hatched material but have no surviving model edge to pick.
             drew.extend(std::iter::repeat_n(None, outlines.len()));
@@ -2492,17 +2516,36 @@ fn draw(
             if group.records() > MAX_RECORDS {
                 return none(Status::Failed(format!("its lines are more than a paper scene's {MAX_RECORDS} records: choose a smaller scale")));
             }
+            let mut stats = lines.stats;
+            if saved.is_some() {
+                // Keep the mesh's dimensions, but report only work actually performed.
+                stats = Stats { prepared: 0, scenes: 0, prepare_ms: 0.0, projection_ms: 0.0, occlusion_ms: 0.0, ..stats };
+            }
+            let bytes = width.as_ref().filter(|_| saved.is_none()).and_then(|edit| {
+                let bytes = WidthLines::bytes(&lines);
+                (edit.min_bytes..=WIDTH_KEPT_BYTES).contains(&bytes).then_some(bytes)
+            });
             // These paths have not been clipped to a detail or shortened at a break.
             let covered_edges = if request.hidden && view.cut.is_none() && view.detail.is_none() && view.breaks.is_none() {
-                lines.made.covered_edges
+                match &mut lines {
+                    Cow::Owned(own) if bytes.is_none() => std::mem::take(&mut own.made.covered_edges),
+                    _ => lines.made.covered_edges.clone(),
+                }
             } else {
                 Vec::new()
             };
+            if let Some(edit) = width {
+                edit.source = match (lines, bytes) {
+                    (Cow::Owned(lines), Some(bytes)) => Some(Arc::new(WidthLines { state: Arc::downgrade(&set.state), lines, bytes })),
+                    (Cow::Borrowed(_), _) => saved.clone(),
+                    _ => None,
+                };
+            }
             let owners = Some(Arc::new(Owners { bodies: set.into_owned().bodies, items, covered_edges, picks: Default::default() }));
             Drawn {
                 group: Some(Arc::new(group)),
                 status: Status::Drawn,
-                stats: Some(lines.stats),
+                stats: Some(stats),
                 boundary,
                 plane_box: Some(around),
                 unbroken,
@@ -4554,6 +4597,11 @@ pub struct Cache {
     sheet: Option<u64>,
     /// Each view's last drawing, by id.
     views: BTreeMap<u64, Entry>,
+    /// The most recent large projections for line-group changes. This store is not
+    /// copied into previews, saved drawings or the cache of a closed drawing.
+    widths: VecDeque<(u64, u64, Arc<WidthLines>)>,
+    #[cfg(test)]
+    width_min_bytes: Option<usize>,
     /// Each dimension's last drawing, by id.
     dimensions: BTreeMap<u64, DimensionEntry>,
     sketches: BTreeMap<u64, SketchEntry>,
@@ -4621,6 +4669,43 @@ struct Request {
     /// The view whose lines it works out, how it resolved and the world state it draws; none for a
     /// picture's setup or an image's decode.
     view: Option<(u64, DrawnView, Arc<ModelState>)>,
+}
+
+/// Only keep substantial projections. Retain no model, raster, hatching or painted group.
+/// The source is the input to paper_lines, with the complete per-source piece sequence.
+struct WidthLines {
+    state: std::sync::Weak<ModelState>,
+    lines: crate::drawing_view::Lines,
+    bytes: usize,
+}
+
+// Judge the retained projection itself. A finely tessellated solid may leave very little ink.
+// Keep tiny projections from evicting large ones in the eight available slots.
+const WIDTH_MIN_BYTES: usize = 128 << 10;
+const WIDTH_KEPT_BYTES: usize = 128 << 20;
+const WIDTH_KEPT_VIEWS: usize = 8;
+
+impl WidthLines {
+    fn bytes(lines: &crate::drawing_view::Lines) -> usize {
+        fn buffer<T>(items: &Vec<T>) -> usize {
+            items.capacity().saturating_mul(std::mem::size_of::<T>())
+        }
+        // Five possible fallback counters in one B-tree node, Arc headers and the store slot.
+        let mut bytes = std::mem::size_of::<Self>().saturating_add(1024);
+        bytes = bytes.saturating_add(buffer(&lines.lines)).saturating_add(buffer(&lines.threads)).saturating_add(buffer(&lines.made.covered_edges));
+        for line in &lines.lines {
+            bytes = bytes.saturating_add(buffer(&line.pieces));
+            for piece in &line.pieces {
+                bytes = bytes.saturating_add(buffer(&piece.path));
+            }
+        }
+        lines.threads.iter().fold(bytes, |n, thread| n.saturating_add(buffer(&thread.pieces)))
+    }
+}
+
+struct WidthEdit {
+    source: Option<Arc<WidthLines>>,
+    min_bytes: usize,
 }
 
 struct SectionPrepared {
@@ -5142,16 +5227,27 @@ impl Assembled {
 
 /// The heap a sheet keeps between drawings at most, all its stores together: the design's and each
 /// section's prepared bodies, meshes, the index over them, the scenes `hlr` drew and original
-/// strokes kept for another break edit ([`Cache::keep_within`]). Each store has its own caps too;
+/// strokes kept for another break edit, and projections for line-group changes ([`Cache::keep_within`]). Each store has its own caps too;
 /// this one bounds their sum.
 const SHEET_KEPT_BYTES: usize = 512 << 20;
 
 impl Cache {
     /// Lets go of what the sheet keeps until its stores together hold at most `most` bytes: each
     /// kind in turn, quickest to make again first ([`KeptKind::ALL`]), from the section drawn longest
-    /// ago to the design's own store last. Optional break-edit sources go first, oldest view first;
+    /// ago to the design's own store last. Reserve a bounded share for recent line-group edits.
+    /// Within the balance, optional break-edit sources go first, oldest view first;
     /// discarding them changes no drawing, and preflight can project them again when needed.
     fn keep_within(&mut self, most: usize) {
+        let budget = most.min(WIDTH_KEPT_BYTES);
+        let mut remaining = budget;
+        self.widths.retain(|(id, serial, source)| {
+            if source.bytes > remaining || !self.views.get(id).is_some_and(|e| e.serial == *serial && !e.retold) {
+                return false;
+            }
+            remaining -= source.bytes;
+            true
+        });
+        let most = most - (budget - remaining);
         let mut stores: Vec<&mut PreparedBodies> = self.section_prepared.stores_oldest_first();
         // While a view's job holds them they can't go: the last view taken in counts them.
         if let Some(prepared) = self.prepared.as_mut().and_then(Arc::get_mut) {
@@ -5338,6 +5434,39 @@ impl Cache {
     /// Whether view `id`, drawing as `view` now, was last drawn so, from `state`.
     fn fresh(&self, id: u64, state: &Arc<ModelState>, view: &DrawnView) -> bool {
         self.views.get(&id).is_some_and(|e| Arc::ptr_eq(&e.state, state) && e.view == *view && !e.drawn.mesh_recovered())
+    }
+
+    /// Only a line-group change may borrow the previous projection. The normal
+    /// job still checks its request and document revision before accepting the result.
+    fn width_edit(&self, id: u64, state: &Arc<ModelState>, view: &DrawnView) -> Option<WidthEdit> {
+        let strokes = |style| matches!(style, VisualStyle::Visible | VisualStyle::VisibleHidden);
+        if view.flat.is_some()
+            || view.cut.as_ref().is_some_and(|cut| cut.faces_only.is_some())
+            || !view.overlays.value.is_empty()
+            || !strokes(view.visual_style.value)
+            || !strokes(view.reference_style.value)
+        {
+            return None;
+        }
+        let source = self.widths.iter().find(|(v, ..)| *v == id).and_then(|(_, serial, source)| {
+            let entry = self.views.get(&id)?;
+            if entry.serial != *serial
+                || entry.retold
+                || entry.drawn.status != Status::Drawn
+                || entry.drawn.tessellation_failure.is_some()
+                || !Arc::ptr_eq(&entry.state, state)
+                || entry.view.line_group == view.line_group
+            {
+                return None;
+            }
+            let mut expected = entry.view.clone();
+            expected.view.line_group = view.line_group;
+            (expected == *view).then(|| source.clone())
+        });
+        let min_bytes = WIDTH_MIN_BYTES;
+        #[cfg(test)]
+        let min_bytes = self.width_min_bytes.unwrap_or(min_bytes);
+        Some(WidthEdit { source, min_bytes })
     }
 
     /// What sheet `record` of `d`, holding the views `on` ([`views_on`]), is assembled from now.
@@ -6131,6 +6260,7 @@ impl Job {
 
 /// One view's lines, worked out beside the window.
 struct ViewJob {
+    width: Option<WidthEdit>,
     /// The session as its view draws the design: as it places its parts, or in another state of it.
     /// For a view of another configuration, the design its copy is made from.
     copy: Session,
@@ -6179,6 +6309,7 @@ struct Ticket {
 /// A view job's work: the view's lines and what they show, its dimensions and notes through its new
 /// frame, and the shown set they were drawn from.
 struct ViewDone {
+    width: Option<Arc<WidthLines>>,
     ticket: Ticket,
     drawn: Drawn,
     shows: Option<Arc<SourceKey>>,
@@ -6197,7 +6328,7 @@ struct ViewDone {
 impl ViewJob {
     /// Works the view's lines, dimensions and notes out: the one long piece of work, on any thread.
     fn run(self) -> ViewDone {
-        let ViewJob { copy, refused, later, placed, base, drawing, ticket, shown, prepared, mut section_prepared, neighbours } = self;
+        let ViewJob { mut width, copy, refused, later, placed, base, drawing, ticket, shown, prepared, mut section_prepared, neighbours } = self;
         // A view of another configuration: its copy, made here ([`copy_for`]). A panic while it is made
         // fails the view, as `Session::execute` fails a command, and the view is then up to date: its
         // job isn't asked for again until the design changes.
@@ -6236,7 +6367,17 @@ impl ViewJob {
         // What the sheet's earlier views prepared is lent to this one, and what it prepares to the next.
         let scratch_prepared = PreparedBodies::default();
         let active_prepared = prepared.as_deref().unwrap_or(&scratch_prepared);
-        let mut drawn = draw(from, &failing, &shown, &overlays, active_prepared, section_prepared.as_deref_mut(), ticket.view, &ticket.resolved);
+        let mut drawn = draw_with_width(
+            from,
+            &failing,
+            &shown,
+            &overlays,
+            active_prepared,
+            section_prepared.as_deref_mut(),
+            ticket.view,
+            &ticket.resolved,
+            width.as_mut(),
+        );
         if panicked {
             drawn.status = Status::Failed(COPY_PANICKED.into());
         }
@@ -6261,7 +6402,8 @@ impl ViewJob {
         let shown = placed.then_some((state, shown));
         let prepared = placed.then_some(prepared).flatten();
         let section_prepared = placed.then_some(section_prepared).flatten();
-        ViewDone { ticket, drawn, shows, dimensions, lines, marks, shown, prepared, section_prepared }
+        let width = width.and_then(|edit| edit.source).filter(|_| drawn.status == Status::Drawn && drawn.tessellation_failure.is_none());
+        ViewDone { width, ticket, drawn, shows, dimensions, lines, marks, shown, prepared, section_prepared }
     }
 }
 
@@ -6356,6 +6498,11 @@ fn job_for(s: &mut Session, d: &Arc<Drawing>, id: u64, view: DrawnView, state: A
     let lettering = Lettering::of(s, d);
     let choice = ViewSessions::new(s).choice(&view);
     let placed = choice.is_placed();
+    let width = if placed && s.pending_moves.is_empty() && s.drawing_scenes.drawing == Some(d.id) {
+        s.drawing_scenes.width_edit(id, &state, &view)
+    } else {
+        None
+    };
     let (copy, refused, later, shown, base) = if placed {
         (designed(s), None, None, s.drawing_scenes.shown.clone(), None)
     } else if choice.evaluates() {
@@ -6383,7 +6530,7 @@ fn job_for(s: &mut Session, d: &Arc<Drawing>, id: u64, view: DrawnView, state: A
     };
     let ticket =
         Ticket { request, drawing: d.id, view: id, resolved: view, state, revision: s.revision, model_revision: s.model_revision(), lettering };
-    ViewJob { copy, refused, later, placed, base, drawing: d.clone(), ticket, shown, prepared, section_prepared, neighbours }
+    ViewJob { width, copy, refused, later, placed, base, drawing: d.clone(), ticket, shown, prepared, section_prepared, neighbours }
 }
 
 /// Takes a job's work into the cache when it is still asked for and nothing it was asked from
@@ -6422,7 +6569,7 @@ pub fn finish(s: &mut Session, done: Done) -> bool {
 /// (by [`Session::model_revision`], so a selection or a hide doesn't throw the lines away) and the
 /// view as it resolves.
 fn finish_view(s: &mut Session, done: ViewDone) -> bool {
-    let ViewDone { ticket, drawn, shows, dimensions, lines, marks, shown, prepared, section_prepared } = done;
+    let ViewDone { width, ticket, drawn, shows, dimensions, lines, marks, shown, prepared, section_prepared } = done;
     if !s.drawing_scenes.answered(ticket.request) {
         s.drawing_scenes.take_back(ticket.view, prepared, section_prepared);
         return false;
@@ -6458,6 +6605,11 @@ fn finish_view(s: &mut Session, done: ViewDone) -> bool {
     let pixels = cache.views.remove(&ticket.view).map(|e| e.pixels).unwrap_or_default();
     let entry = Entry { state: ticket.state.clone(), shows, view: ticket.resolved, drawn, marks, centre_key, serial, pixels, retold: false };
     cache.views.insert(ticket.view, entry);
+    cache.widths.retain(|(id, ..)| *id != ticket.view);
+    if let Some(source) = width {
+        cache.widths.push_front((ticket.view, serial, source));
+        cache.widths.truncate(WIDTH_KEPT_VIEWS);
+    }
     cache.keep_dimensions(dimensions, lines, &ticket.state, serial, &ticket.lettering, ticket.revision, &drawing);
     // Include the new view's optional original strokes, also when it was the last view to draw
     // (a sheet with none waiting asks [`next`] nothing more).
