@@ -724,6 +724,8 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
     let mut frame_image = false;
     let fixed_offered = image_tool && crate::sketch_tools::fixed_plane_offered(app);
     let mut use_fixed = false;
+    let infer = app.preferences.sketch_infer_constraints;
+    let mut infer_clicked = false;
     // The 3-Point Arc's tangent snap (#20719): a mode of that tool, so it is here and not in
     // Preferences; kept for the next time the tool runs.
     let arc_snap = app.preferences.sketch_arc_tangent_snap;
@@ -830,6 +832,15 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
                     .collect();
                 let section = ui.vertical(|ui| crate::ui_kit::tool_choices(ui, app.tr_label(family.label), current, &choices));
                 crate::scenario::publish_rect("sketch_palette:feature_options", section.response.rect);
+                if current == "sketch.line" {
+                    infer_clicked = crate::ui_kit::checkbox_row_with_help(
+                        ui,
+                        "infer_constraints",
+                        tr!(app, "ui.palette_infer_constraints"),
+                        infer,
+                        tr!(app, "ui.palette_infer_constraints_tip"),
+                    );
+                }
                 if current == "sketch.arc.three_point" {
                     arc_snap_clicked = crate::ui_kit::checkbox_row(ui, "arc_tangent_snap", tr!("ui.palette_arc_tangent_snap"), arc_snap);
                 }
@@ -1165,6 +1176,9 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
     }
     if use_fixed {
         crate::sketch_tools::place_on_fixed_plane(app);
+    }
+    if infer_clicked {
+        app.preferences.sketch_infer_constraints = !infer;
     }
     if arc_snap_clicked {
         app.preferences.sketch_arc_tangent_snap = !arc_snap;
