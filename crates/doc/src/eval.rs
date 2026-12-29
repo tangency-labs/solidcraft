@@ -22236,6 +22236,30 @@ fn locate_blend_edge(
     crate::name_lookup::locate_rounded_edge(mb, name, p).or_else(|miss| arcs_of_one_edge(mb, name, p, &trusted_blend_names(f, edges)).ok_or(miss))
 }
 
+/// An edge saved in several arcs, each with a radius of its own (`edge_radii`), that is one edge now
+/// takes one radius: refused where the arcs' radii differ, as one of them would silently win.
+fn arcs_agree_on_radius(mb: &ModelBody, f: &Feature, edges: &[crate::Position], idx: &[usize], radii: &[f64]) -> Result<()> {
+    let of = |i: usize| radii.get(i).copied();
+    if idx.iter().all(|&i| of(i) == idx.first().and_then(|&i| of(i))) {
+        return Ok(());
+    }
+    let saved = trusted_blend_names(f, edges);
+    let mut arcs: BTreeMap<usize, Option<f64>> = BTreeMap::new();
+    for &i in idx {
+        let Some((name, p)) = edges.get(i).and_then(|p| Some((trusted_edge_name(f, i, p.0)?, p.0))) else { continue };
+        if crate::name_lookup::locate_rounded_edge(mb, name, p).is_ok() {
+            continue;
+        }
+        let Some(hit) = arcs_of_one_edge(mb, name, p, &saved) else { continue };
+        if *arcs.entry(hit.edge).or_insert(of(i)) != of(i) {
+            return Err(DocError::Invalid(
+                "edges with different radii (`edge_radii`) are one edge now, which takes one radius: pick it once and give its radius".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// The edge each of blend `f`'s edges `idx` (picked at `edges`) finds on body `mb` by its stored
 /// name, in the order of `idx`; `None` where the edge has no trusted name or its name finds nothing.
 fn named_blend_edges(mb: &ModelBody, f: &Feature, edges: &[crate::Position], idx: &[usize]) -> Vec<Option<usize>> {
@@ -44597,6 +44621,7 @@ fn eval_feature_kind(
                             "an edge given its own radius (`edge_radii`) no longer resolves to one edge: each radius needs its edge".into(),
                         ));
                     }
+                    arcs_agree_on_radius(mb, f, edges, idx, all)?;
                     for &(i, p) in &res.points {
                         radius_of.insert(key(*ti, &p), (i, all.get(i).copied().unwrap_or(r)));
                     }

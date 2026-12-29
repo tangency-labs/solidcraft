@@ -11,6 +11,10 @@ use crate::vec_geom::Vec3Geom;
 /// How far the laid-out pieces may miss an end, in radians (0.06 degrees).
 const SLACK: f64 = 1e-3;
 
+/// The least half length of a piece, in radians: far above the rounding of saved points, far below
+/// any piece a model has.
+const LEAST_HALF: f64 = 1e-6;
+
 /// Whether `middles` are the middles of pieces that fill an arc without a gap or an overlap.
 ///
 /// The arc runs by `angle` (radians, 2π for a whole circle) from `start`, counter-clockwise about
@@ -70,7 +74,7 @@ fn fills_open(turns: &[f64], angle: f64) -> bool {
     let mut end = 0.0;
     for turn in turns {
         let half = turn - end;
-        if half <= SLACK {
+        if half <= LEAST_HALF {
             return false;
         }
         end = turn + half;
@@ -100,10 +104,10 @@ fn fills_circle(turns: &[f64]) -> bool {
     }
     // Round the circle once: `h = known + h` for an even number of pieces, `h = known - h` for odd.
     if adds {
-        known.abs() <= SLACK && most - least > 2.0 * SLACK
+        known.abs() <= SLACK && most - least > 2.0 * LEAST_HALF
     } else {
         let h = known / 2.0;
-        h - least > SLACK && most - h > SLACK
+        h - least > LEAST_HALF && most - h > LEAST_HALF
     }
 }
 
@@ -148,6 +152,9 @@ mod tests {
         assert!(!fill(200.0, &[]));
         // One piece named twice.
         assert!(!fill(200.0, &[100.0, 100.0]));
+        // 0 to 0.1 and 0.1 to 200: a short piece counts, and is missed.
+        assert!(fill(200.0, &[0.05, 100.05]));
+        assert!(!fill(200.0, &[0.05]));
     }
 
     #[test]
@@ -157,6 +164,9 @@ mod tests {
         // Quarters, and four pieces of 60, 120, 60 and 120 degrees.
         assert!(fill(360.0, &[45.0, 135.0, 225.0, 315.0]));
         assert!(fill(360.0, &[30.0, 120.0, 210.0, 300.0]));
+        // Pieces of 0.1, 180 and 179.9 degrees, and of 0.1, 0.1, 180 and 179.8.
+        assert!(fill(360.0, &[0.05, 90.1, 270.05]));
+        assert!(fill(360.0, &[0.05, 0.15, 90.2, 270.1]));
         // A half alone, two of three thirds, three of four quarters.
         assert!(!fill(360.0, &[90.0]));
         assert!(!fill(360.0, &[10.0, 130.0]));

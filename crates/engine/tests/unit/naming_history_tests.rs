@@ -4203,6 +4203,19 @@ fn a_rim_saved_as_two_halves_follows_a_boss_made_taller() {
     let pi = std::f64::consts::PI;
     assert!(has_volume(&cold, "Body1", pi * (25.0 * 11.0 + 16.0 + 2.0 * pi + 2.0 / 3.0)));
     assert!(reselect(&reopened(&halves[..1], json!([[5, 0, 10]])), "Rim").is_some());
+    // A radius of its own for each half: one rim takes one, so they have to agree.
+    let with_radii = |radii: [f64; 2]| {
+        let mut saved: Value = serde_json::from_str(&cold.doc.to_json()).unwrap();
+        let rim = saved["features"].as_array_mut().unwrap().iter_mut().find(|f| f["name"] == "Rim").unwrap();
+        rim["edge_radii"] = json!(radii.map(|r| format!("{r} mm")));
+        rim["tangent_chain"] = json!(false);
+        crate::session_new(solidcraft_doc::Document::from_json(&saved.to_string()).unwrap())
+    };
+    let agree = with_radii([1.0, 1.0]);
+    assert_eq!(error(&agree, "Rim"), None);
+    assert!(has_volume(&agree, "Body1", volume_of(&cold, "Body1")));
+    let differ = error(&with_radii([1.0, 2.0]), "Rim").unwrap_or_default();
+    assert!(differ.contains("are one edge now, which takes one radius"), "{differ}");
     // Both picks lie on the bottom rim, which the names do not mean.
     assert!(reselect(&reopened(&halves, json!([[5, 0, 0], [-5, 0, 0]])), "Rim").is_some());
 }

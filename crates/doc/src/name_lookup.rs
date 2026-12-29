@@ -1155,9 +1155,9 @@ pub(crate) fn recover_edge_of_all_arcs(b: &ModelBody, name: &str, near: Vec3, sa
         return None;
     }
     let faces = naming::names(b);
-    let (pair, true) = arc_faces(b, &faces, name)? else { return None };
+    let (pair, true, verified) = arc_faces(b, &faces, name)? else { return None };
     let arcs: Vec<Vec3> =
-        saved.iter().filter(|(n, _)| arc_faces(b, &faces, n).is_some_and(|(other, piece)| piece && other == pair)).map(|(_, p)| *p).collect();
+        saved.iter().filter(|(n, _)| arc_faces(b, &faces, n).is_some_and(|(other, piece, _)| piece && other == pair)).map(|(_, p)| *p).collect();
     let topology = b.body.topology();
     let between = |i: &usize| topology.edge_face_pair(*i).is_some_and(|[p, q]| pair == sorted_pair(p as usize, q as usize));
     let edges: Vec<usize> = (0..topology.edge_count()).filter(between).collect();
@@ -1170,7 +1170,7 @@ pub(crate) fn recover_edge_of_all_arcs(b: &ModelBody, name: &str, near: Vec3, sa
     let mut through = edges.iter().copied().filter(|&i| on(i, near));
     if let Some(edge) = through.next() {
         let here: Vec<Vec3> = arcs.iter().copied().filter(|p| on(edge, *p)).collect();
-        return (through.next().is_none() && filled(edge, &here)).then_some(EdgeHit { edge, point: near, verified: true, on_point: true });
+        return (through.next().is_none() && filled(edge, &here)).then_some(EdgeHit { edge, point: near, verified, on_point: true });
     }
     let &[edge] = edges.as_slice() else { return None };
     if solidcraft_kernel::edge_circle(&b.body, edge)?.angle < std::f64::consts::TAU - 1e-9 || !filled(edge, &arcs) {
@@ -1181,7 +1181,7 @@ pub(crate) fn recover_edge_of_all_arcs(b: &ModelBody, name: &str, near: Vec3, sa
         return None;
     }
     let point = solidcraft_kernel::edge_middle(&b.body, edge).ok().flatten()?;
-    Some(EdgeHit { edge, point, verified: true, on_point: false })
+    Some(EdgeHit { edge, point, verified, on_point: false })
 }
 
 /// The most saved edges [`recover_edge_of_all_arcs`] looks through for the arcs of one edge.
@@ -1192,9 +1192,10 @@ fn sorted_pair(p: usize, q: usize) -> [usize; 2] {
 }
 
 /// The two faces of today a saved edge name separates, in order of their index, and whether it
-/// named a piece of one that is whole now. A face with the very name is that face. Else the name
-/// has to be a piece's, and the face the only one of its stem, named exactly.
-fn arc_faces(b: &ModelBody, faces: &Names, name: &str) -> Option<([usize; 2], bool)> {
+/// named a piece of one that is whole now, and whether both faces are named for certain. A face with
+/// the very name is that face. Else the name has to be a piece's, and the face the only one of its
+/// stem, named exactly.
+fn arc_faces(b: &ModelBody, faces: &Names, name: &str) -> Option<([usize; 2], bool, bool)> {
     let face = |part: &str| -> Option<(usize, bool)> {
         let written = crate::persistent_name::written_now(part);
         let mut own = (0..faces.faces.len()).filter(|&i| faces.faces.get(i).is_some_and(|n| crate::persistent_name::same_face(n, &written)));
@@ -1216,7 +1217,7 @@ fn arc_faces(b: &ModelBody, faces: &Names, name: &str) -> Option<([usize; 2], bo
     let parts = split_top_level_bars(name);
     let &[x, y] = parts.as_slice() else { return None };
     let ((p, a), (q, c)) = (face(x)?, face(y)?);
-    (p != q).then_some((sorted_pair(p, q), a || c))
+    (p != q).then_some((sorted_pair(p, q), a || c, faces.verified(p) && faces.verified(q)))
 }
 
 /// Pre-format-14 round walls were split into numbered halves, including in the
