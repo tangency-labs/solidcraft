@@ -852,6 +852,115 @@ pub(crate) fn step_key_hold(app: &mut SolveApp, ctx: &egui::Context) {
     }
 }
 
+/// How far a held key moves the camera in Look Around each second, as a share of its distance to
+/// the view's target: zoomed in on a small part it goes slowly, in a view of a whole hall fast.
+const LOOK_MOVE_PER_SECOND: f64 = 0.5;
+/// How far a drag turns the view in Look Around, as a share of an orbit's turn. Seen from inside,
+/// what is in front of the camera sweeps by much faster than a model it goes round.
+const LOOK_TURN: f64 = 0.4;
+/// How many times faster it goes with Shift held.
+const LOOK_MOVE_FAST: f64 = 3.0;
+/// The keys that move the camera in Look Around, each with its direction: right, up, forward.
+const LOOK_KEYS: [(egui::Key, [f64; 3]); 6] = [
+    (egui::Key::W, [0.0, 0.0, 1.0]),
+    (egui::Key::S, [0.0, 0.0, -1.0]),
+    (egui::Key::D, [1.0, 0.0, 0.0]),
+    (egui::Key::A, [-1.0, 0.0, 0.0]),
+    (egui::Key::E, [0.0, 1.0, 0.0]),
+    (egui::Key::Q, [0.0, -1.0, 0.0]),
+];
+
+/// Look Around (#28678) is on. It latches the Orbit tool, so what ends or replaces that tool ends
+/// it too, and an open sketch, a drawing and Render, which have cameras of their own, suspend it.
+pub(crate) fn looking_around(app: &SolveApp) -> bool {
+    app.viewport.look_around && app.viewport.nav == Some(NavMode::Orbit) && can_look_around(app)
+}
+
+fn can_look_around(app: &SolveApp) -> bool {
+    crate::sketch_view::active_sketch(app).is_none()
+        && !crate::dialogs_sheet::flat_active(app)
+        && !crate::drawing_workspace::active(app)
+        && !crate::render_workspace::active(app)
+}
+
+/// `view.look_around`: turn the tool on or off (`None`: the other of the two), and say its keys.
+pub(crate) fn look_around(app: &mut SolveApp, on: Option<bool>) {
+    let active = looking_around(app);
+    if !on.unwrap_or(!active) {
+        if active {
+            app.viewport.nav = None;
+        }
+        app.viewport.look_around = false;
+        return;
+    }
+    if !can_look_around(app) {
+        app.set_localized_status(tr!(app, "ui.look_around_model_view").to_owned(), true);
+        return;
+    }
+    if !active {
+        app.cancel_view_animation();
+        app.viewport.spin = false;
+        app.viewport.nav_toggle = None;
+        app.viewport.nav_toggle_at = None;
+        app.viewport.orbit_free = None;
+        app.viewport.nav = Some(NavMode::Orbit);
+        app.viewport.look_around = true;
+        // The horizon is level from the start: the camera turns only sideways, up and down.
+        app.cam.roll = 0.0;
+    }
+    app.set_localized_status(tr!(app, "ui.look_around_keys").to_owned(), false);
+}
+
+/// Turn the view about the camera's own place: it looks the way the pointer goes.
+fn look_turn(app: &mut SolveApp, dx: f64, dy: f64) {
+    app.cancel_view_animation();
+    app.viewport.orbit_from = None;
+    app.viewport.orbit_free = None;
+    app.viewport.orbit_mark = None;
+    let eye = app.cam.eye();
+    app.cam.orbit_about(dx * LOOK_TURN, dy * LOOK_TURN, eye);
+}
+
+/// While Look Around is on, its movement keys are its own and run no shortcut.
+/// [`step_look_around`] moves the camera while they are held.
+pub(crate) fn look_key(app: &SolveApp, ctx: &egui::Context, key: egui::Key, mods: egui::Modifiers) -> bool {
+    looking_around(app) && !mods.command && !mods.ctrl && !mods.alt && LOOK_KEYS.iter().any(|(k, _)| *k == key) && !view_keys_blocked(app, ctx, None)
+}
+
+/// Each frame a movement key of Look Around is held: move the camera by the frame's time, the way
+/// it looks, sideways, or straight up and down.
+pub(crate) fn step_look_around(app: &mut SolveApp, ctx: &egui::Context) {
+    if !looking_around(app) || view_keys_blocked(app, ctx, None) || crate::browser::has_keyboard(app, ctx) {
+        return;
+    }
+    let (held, fast, dt) = ctx.input(|i| {
+        let mut held = [0.0; 3];
+        if !i.modifiers.command && !i.modifiers.ctrl && !i.modifiers.alt {
+            for (_, way) in LOOK_KEYS.iter().filter(|(key, _)| i.key_down(*key)) {
+                held = [held[0] + way[0], held[1] + way[1], held[2] + way[2]];
+            }
+        }
+        (held, i.modifiers.shift, f64::from(i.unstable_dt))
+    });
+    let ways = held.iter().filter(|way| **way != 0.0).count();
+    if ways == 0 {
+        return;
+    }
+    let (right, _, back) = app.cam.basis();
+    let way = right * held[0] + app.cam.up_dir() * held[1] - back * held[2];
+    ctx.request_repaint();
+    let seconds = if dt.is_finite() { dt.clamp(0.0, 0.1) } else { 0.0 };
+    // Two or three keys at once go no faster than one.
+    let share = 1.0 / (ways as f64).sqrt();
+    let speed = app.cam.distance * LOOK_MOVE_PER_SECOND * share * if fast { LOOK_MOVE_FAST } else { 1.0 };
+    let target = app.cam.target + way * (speed * seconds);
+    if target.is_finite() {
+        app.cancel_view_animation();
+        app.viewport.orbit_free = None;
+        app.cam.target = target;
+    }
+}
+
 /// Continuous camera changes use the same JSON command as programmatic callers.
 pub(crate) fn camera_motion(app: &mut SolveApp, rect: Rect, mut params: serde_json::Value) {
     let rect = crate::render_workspace::camera_rect(app, rect);
@@ -1698,6 +1807,9 @@ fn handle_input(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::
                 camera_motion(app, rect, params);
             }
         }
+    } else if mode == Some(NavMode::Orbit) && looking_around(app) {
+        look_turn(app, f64::from(delta.x), f64::from(delta.y));
+        wrap_cursor(app, ui, rect);
     } else if mode == Some(NavMode::Orbit) {
         let press = ui.input(|i| i.pointer.press_origin());
         app.cancel_view_animation();
@@ -2351,6 +2463,10 @@ pub fn orbit(app: &mut SolveApp, rect: egui::Rect, dx: f64, dy: f64, press: Opti
 /// [`orbit`] in the orbit style `free_style` names (the trackpad and the other callers use the
 /// `free_orbit` preference; a mouse drag takes it from [`mouse_free_orbit`]).
 fn orbit_styled(app: &mut SolveApp, rect: egui::Rect, dx: f64, dy: f64, press: Option<Pos2>, free_style: bool) {
+    if looking_around(app) {
+        // A finger or the trackpad turns the view the same way.
+        return look_turn(app, dx, dy);
+    }
     let (pivot, kept) = orbit_pivot(app, rect, (app.viewport.orbit_pivot, app.viewport.orbit_pivot_at), press.unwrap_or(rect.center()));
     (app.viewport.orbit_pivot, app.viewport.orbit_pivot_at) = kept;
     app.viewport.orbit_mark = orbit_mark(app, pivot);

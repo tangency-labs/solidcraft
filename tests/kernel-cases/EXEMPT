@@ -917,6 +917,7 @@ view.layout                       the view: camera, layout, display
 view.left                         the view: camera, layout, display
 view.level                        the view: camera only: crates/engine/src/cmd/view_navigation.rs and crates/ui-egui/src/navigation.rs
 view.list                         the view: camera, layout, display
+view.look_around                  the view: camera only: crates/engine/src/cmd/view_navigation.rs and crates/ui-egui/src/navigation.rs
 view.navigate                     the view: camera, layout, display
 view.navigation_bar               the view: camera, layout, display
 view.navigator                    the view: navigator type; crates/engine/tests/unit/schema/view_navigation_tests.rs

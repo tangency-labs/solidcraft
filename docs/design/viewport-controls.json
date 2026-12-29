@@ -1075,7 +1075,8 @@
       "view.set_compass",
       "view.orbit_mode",
       "view.pan_mode",
-      "view.zoom_mode"
+      "view.zoom_mode",
+      "view.look_around"
     ],
     "mode": "Orbit, pan, zoom, compass, view preset or orbit-locked 2D navigation",
     "input": "Camera gesture, pivot and view lock",

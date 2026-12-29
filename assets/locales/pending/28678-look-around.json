@@ -1,0 +1,42 @@
+{
+  "en": {
+    "cmd.view_look_around": "Look Around",
+    "ui.look_around_keys": "Look Around: drag to turn the view, W A S D to move, E and Q for up and down, Shift to go faster, Esc to end.",
+    "ui.look_around_model_view": "Look Around works in the model view. Finish the sketch, or leave the drawing or Render, first."
+  },
+  "ar": {
+    "cmd.view_look_around": "النظر حولك",
+    "ui.look_around_keys": "النظر حولك: اسحب لتدوير العرض، وW وA وS وD للتحرك، وE وQ للأعلى والأسفل، وShift للإسراع، وEsc للإنهاء.",
+    "ui.look_around_model_view": "يعمل النظر حولك في عرض النموذج. أنهِ الرسم التخطيطي أو غادر اللوحة أو العرض النهائي أولًا."
+  },
+  "de": {
+    "cmd.view_look_around": "Umsehen",
+    "ui.look_around_keys": "Umsehen: Ziehen dreht die Ansicht, W A S D bewegen, E und Q nach oben und unten, Umschalt schneller, Esc beendet.",
+    "ui.look_around_model_view": "Umsehen gibt es in der Modellansicht. Beenden Sie zuerst die Skizze oder verlassen Sie die Zeichnung oder das Rendern."
+  },
+  "he": {
+    "cmd.view_look_around": "הסתכלות מסביב",
+    "ui.look_around_keys": "הסתכלות מסביב: גררו כדי לסובב את התצוגה, W A S D לתנועה, E ו-Q למעלה ולמטה, Shift למהירות, Esc לסיום.",
+    "ui.look_around_model_view": "הסתכלות מסביב פועלת בתצוגת המודל. סיימו קודם את השרטוט, או צאו מהשרטוט הטכני או מהרינדור."
+  },
+  "ja": {
+    "cmd.view_look_around": "見回す",
+    "ui.look_around_keys": "見回す: ドラッグでビューの向きを変え、W A S D で移動、E と Q で上下、Shift で速く、Esc で終了します。",
+    "ui.look_around_model_view": "「見回す」はモデル ビューで使えます。先にスケッチを終了するか、図面またはレンダリングを閉じてください。"
+  },
+  "ko": {
+    "cmd.view_look_around": "둘러보기",
+    "ui.look_around_keys": "둘러보기: 드래그하여 뷰를 돌리고, W A S D로 이동, E와 Q로 위아래, Shift로 빠르게, Esc로 끝냅니다.",
+    "ui.look_around_model_view": "둘러보기는 모델 뷰에서 사용할 수 있습니다. 먼저 스케치를 마치거나 도면 또는 렌더링에서 나가세요."
+  },
+  "vi": {
+    "cmd.view_look_around": "Nhìn xung quanh",
+    "ui.look_around_keys": "Nhìn xung quanh: kéo để xoay khung nhìn, W A S D để di chuyển, E và Q để lên và xuống, Shift để nhanh hơn, Esc để kết thúc.",
+    "ui.look_around_model_view": "Nhìn xung quanh hoạt động trong khung nhìn mô hình. Trước tiên hãy hoàn tất phác thảo, hoặc rời bản vẽ hay Render."
+  },
+  "zh": {
+    "cmd.view_look_around": "环顾四周",
+    "ui.look_around_keys": "环顾四周：拖动可转动视图，W A S D 移动，E 和 Q 上下移动，按住 Shift 加速，按 Esc 结束。",
+    "ui.look_around_model_view": "“环顾四周”用于模型视图。请先完成草图，或离开工程图或渲染。"
+  }
+}

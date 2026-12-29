@@ -3736,6 +3736,7 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
     let chat_owner = crate::agent_chat::owns_keyboard_input(app, ctx);
     if design_shown(app) && !chat_owner && !crate::drawing_workspace::active(app) {
         crate::navigation::step_key_hold(app, ctx);
+        crate::navigation::step_look_around(app, ctx);
     } else {
         app.viewport.key_hold = None;
     }
@@ -3999,7 +4000,8 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
             continue;
         }
         if shown
-            && (crate::keymap::drag_zoom_key(app, k, mods)
+            && (crate::navigation::look_key(app, ctx, k, mods)
+                || crate::keymap::drag_zoom_key(app, k, mods)
                 || crate::navigation::toggle_mode_key(app, ctx, k, mods, repeat)
                 || crate::navigation::view_key(app, ctx, k, mods, repeat))
         {

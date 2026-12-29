@@ -263,6 +263,12 @@ An orbit drag that reaches the edge of the view carries on: the cursor reappears
 edge, so you can keep turning round the model without letting go (not on Wayland or in the browser).
 **Preferences › Navigation › Wrap the cursor while orbiting** turns this off.
 
+**Look Around** (in command search) turns the view from where the camera stands, for looking at a
+room, a cabinet or an engine bay from the inside. Drag to look around; the horizon stays level.
+**W** and **S** move the camera forward and back, **A** and **D** left and right, **E** and **Q** up
+and down, and Shift makes it faster. The nearer you have zoomed in, the smaller the steps. Esc or
+another navigation tool ends it. The view is shown in perspective meanwhile, whatever its setting.
+
 Enable **Preferences → Navigation → Free orbit** to rotate the mouse and 3D mouse continuously
 through both poles, preserving roll. During an orbit drag, Shift snaps the view direction and
 the picture rotation to the nearest quarter turn; releasing Shift resumes the unsnapped rotation.

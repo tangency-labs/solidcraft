@@ -5,6 +5,7 @@ use crate::scenario::Harness;
 use crate::viewport::NavMode;
 use egui::{Event, Key, Modifiers, Pos2, vec2};
 use serde_json::json;
+use solidcraft_engine::geom::prelude::*;
 
 fn key(key: Key) -> Event {
     Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE }
@@ -189,4 +190,110 @@ fn the_commands_toggle_and_set_the_mode() {
         h.app.run(id, json!({"on": false})).unwrap();
         assert_eq!(h.app.viewport.nav_toggle, None, "{id}");
     }
+}
+
+/// Hold `keys` for `frames` frames of a sixtieth of a second, then let them go.
+fn hold(h: &mut Harness, keys: &[Key], modifiers: Modifiers, frames: usize) {
+    let event = |k: &Key, pressed| Event::Key { key: *k, physical_key: None, pressed, repeat: false, modifiers };
+    h.frame_with([vec![Event::ModifiersChanged(modifiers)], keys.iter().map(|k| event(k, true)).collect()].concat());
+    for _ in 1..frames {
+        h.frame_with(Vec::new());
+    }
+    h.frame_with([keys.iter().map(|k| event(k, false)).collect(), vec![Event::ModifiersChanged(Modifiers::NONE)]].concat());
+}
+
+fn drag(h: &mut Harness, from: Pos2, by: egui::Vec2) {
+    let button = |pos, pressed| Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+    h.frame_with(vec![Event::PointerMoved(from)]);
+    h.frame_with(vec![button(from, true)]);
+    for step in 1..=5 {
+        h.frame_with(vec![Event::PointerMoved(from + by * (step as f32 / 5.0))]);
+    }
+    h.frame_with(vec![button(from + by, false)]);
+}
+
+/// Look Around (#28678): a drag turns the view about the camera's own place, which stays put.
+#[test]
+fn look_around_turns_the_view_from_where_the_camera_stands() {
+    let (mut h, at) = setup();
+    h.app.cam.roll = 0.3;
+    let doc = h.app.session.doc.to_json();
+    let undo = h.app.session.undo.len();
+    h.app.run("view.look_around", json!({"on": true})).unwrap();
+    h.settle();
+    let before = h.app.cam;
+    assert_eq!(before.roll, 0.0, "the horizon is level");
+    drag(&mut h, at, vec2(60.0, 25.0));
+    let after = h.app.cam;
+    assert!((after.yaw - before.yaw).abs() > 0.1 && (after.pitch - before.pitch).abs() > 0.05, "{before:?} -> {after:?}");
+    assert!((after.eye() - before.eye()).len() < 1e-6 * before.distance, "the camera stays where it is: {:?} -> {:?}", before.eye(), after.eye());
+    assert_eq!((after.roll, after.distance), (0.0, before.distance));
+    assert!(h.app.session.selection.is_empty(), "the drag picks nothing");
+    assert_eq!((h.app.session.doc.to_json(), h.app.session.undo.len()), (doc, undo));
+
+    // Orbit takes over, and its drag moves the camera again.
+    h.app.run("view.tool", json!({"tool": "orbit"})).unwrap();
+    assert!(!crate::navigation::looking_around(&h.app));
+    drag(&mut h, at, vec2(60.0, 25.0));
+    assert!((h.app.cam.eye() - after.eye()).len() > 1e-2 * before.distance, "Orbit goes round the model");
+}
+
+/// The movement keys work only while Look Around is on, and then run no shortcut of their own.
+#[test]
+fn look_around_moves_with_the_keys_until_escape() {
+    let (mut h, at) = setup();
+    crate::keymap::bind(&mut h.app, "view.pan_mode", "W", true).unwrap();
+    h.app.run("view.look_around", json!({})).unwrap();
+    h.settle();
+    let moved = |h: &mut Harness, key: Key, modifiers: Modifiers| {
+        let before = h.app.cam;
+        hold(h, &[key], modifiers, 10);
+        let after = h.app.cam;
+        assert_eq!(
+            (after.yaw, after.pitch, after.roll, after.distance),
+            (before.yaw, before.pitch, before.roll, before.distance),
+            "{key:?} turns nothing"
+        );
+        after.eye() - before.eye()
+    };
+    let (right, _, back) = h.app.cam.basis();
+    let up = h.app.cam.up_dir();
+    let forward = moved(&mut h, Key::W, Modifiers::NONE);
+    assert_eq!(h.app.viewport.nav_toggle, None, "W moves the camera and runs no shortcut");
+    for (key, way) in [(Key::S, back), (Key::D, right), (Key::A, right * -1.0), (Key::E, up), (Key::Q, up * -1.0)] {
+        let step = moved(&mut h, key, Modifiers::NONE);
+        assert!(step.len() > 1e-3 && step.dot(way) > 0.999 * step.len(), "{key:?} moves along {way:?}: {step:?}");
+    }
+    assert!(forward.len() > 1e-3 && forward.dot(back) < -0.999 * forward.len(), "W moves the way the camera looks: {forward:?}");
+    let fast = moved(&mut h, Key::W, Modifiers::SHIFT);
+    assert!(fast.len() > 2.0 * forward.len(), "Shift goes faster: {} and {}", forward.len(), fast.len());
+
+    h.frame_with(vec![Event::PointerMoved(at)]);
+    press(&mut h, Key::Escape);
+    assert!(!crate::navigation::looking_around(&h.app), "Esc ends it");
+    assert_eq!(h.app.viewport.nav, None);
+    let still = h.app.cam;
+    hold(&mut h, &[Key::W], Modifiers::NONE, 5);
+    assert_eq!(h.app.viewport.nav_toggle, Some(NavMode::Pan), "W runs its own shortcut again");
+    assert_eq!(h.app.cam.target, still.target, "and moves nothing any more");
+}
+
+/// A parallel view is shown in perspective while looking around, without changing the setting; an
+/// open sketch, which is always parallel, refuses it.
+#[test]
+fn look_around_shows_perspective_and_leaves_sketches_alone() {
+    let (mut h, _) = setup();
+    h.app.ui.perspective = false;
+    h.app.ui.auto_ortho_faces = false;
+    h.app.run("view.look_around", json!({"on": true})).unwrap();
+    assert!(h.app.perspective_view());
+    h.app.run("view.look_around", json!({"on": false})).unwrap();
+    assert!(!h.app.perspective_view() && !h.app.ui.perspective);
+    assert_eq!(h.app.viewport.nav, None);
+
+    h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+    h.settle();
+    h.app.run("view.look_around", json!({"on": true})).unwrap();
+    assert!(!crate::navigation::looking_around(&h.app));
+    assert_eq!(h.app.viewport.nav, None);
 }

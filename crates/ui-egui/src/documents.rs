@@ -1246,6 +1246,7 @@ struct ViewMotion {
     axis_drag: Option<egui::Pos2>,
     axis_warp: Option<egui::Pos2>,
     nav: Option<crate::viewport::NavMode>,
+    look_around: bool,
     primary_nav: Option<crate::viewport::NavMode>,
     zoom_shortcut_drag: bool,
     modifier_nav: Option<(crate::viewport::NavMode, egui::Pos2)>,
@@ -1290,6 +1291,7 @@ impl ViewMotion {
         std::mem::swap(&mut self.axis_drag, &mut app.viewport.axis_drag);
         std::mem::swap(&mut self.axis_warp, &mut app.viewport.axis_warp);
         std::mem::swap(&mut self.nav, &mut app.viewport.nav);
+        std::mem::swap(&mut self.look_around, &mut app.viewport.look_around);
         std::mem::swap(&mut self.primary_nav, &mut app.viewport.primary_nav);
         std::mem::swap(&mut self.zoom_shortcut_drag, &mut app.viewport.zoom_shortcut_drag);
         std::mem::swap(&mut self.modifier_nav, &mut app.viewport.modifier_nav);

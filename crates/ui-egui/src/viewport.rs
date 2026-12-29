@@ -523,6 +523,9 @@ pub struct ViewportState {
     #[cfg(test)]
     appearance_resolves: std::sync::atomic::AtomicU32,
     pub nav: Option<NavMode>,
+    /// Look Around (`view.look_around`) while `nav` is Orbit: a drag turns the view about the
+    /// camera's own place and the W, A, S, D, Q and E keys move it (`navigation::looking_around`).
+    pub(crate) look_around: bool,
     /// The preset's navigation for the left-button drag under way (Alias: Shift+Alt), taken
     /// when the button went down, so the drag neither selects nor moves sketch geometry.
     pub primary_nav: Option<NavMode>,
