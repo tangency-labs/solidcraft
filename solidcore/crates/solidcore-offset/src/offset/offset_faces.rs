@@ -176,7 +176,7 @@ use crate::nurbs::math::gamma;
 use crate::nurbs::srf_tool::p1::extract_patch;
 use crate::offset::offset_executive::consumed;
 use crate::offset::offset_executive::p2::{
-    local_operation_simple, local_operation_simple_swallowing,
+    local_operation_moved, local_operation_simple, local_operation_simple_swallowing,
 };
 use crate::offset::offset_geometry_creation::{FaceOffsetBrep, OffsetGeometryCreation};
 use crate::surface::implicit::{AnalyticSupport, Implicit};
@@ -5199,7 +5199,10 @@ impl OffsetFacesExecutive {
             body,
             &faces,
             surfaces,
-            rounded_seam_joined,
+            local_operation::Moves {
+                rounded_seam_joined,
+                ..local_operation::Moves::default()
+            },
         )?;
         self.join_across_closed_walls(k, body, &targets, tol, swallowed)
     }
@@ -6658,7 +6661,7 @@ impl OffsetFacesExecutive {
         }
     }
 
-    /// Not in the fork: Transform Face's move of the one face `face` by `motion` onto `surface`
+    /// Not in the fork: Transform Face's move of the one face `face` by `motion` onto `onto`
     /// (its surface moved so), the construction chosen from the geometry before any is built
     /// (`solidcore/AGENTS.md` §4b):
     ///
@@ -6688,7 +6691,7 @@ impl OffsetFacesExecutive {
         b: &mut Brep,
         face: FaceId,
         motion: &local_operation::FaceMotion,
-        surface: Surface,
+        onto: local_operation::MovedSupport,
     ) -> Result<()> {
         self.refusal = OffsetFacesRefusal::None;
         self.reason.clear();
@@ -6698,7 +6701,7 @@ impl OffsetFacesExecutive {
         // made, so a saved design keeps its part. Its rounds follow only where it is refused.
         let alone = b.with_rollback(
             |b| {
-                local_operation_simple(k, b, &[face], vec![surface.clone()])?;
+                local_operation_moved(k, b, face, onto.clone())?;
                 crate::topology::brep::p2::is_manifold_solid(b)
             },
             |r| matches!(r, Ok(true)),
@@ -6731,7 +6734,7 @@ impl OffsetFacesExecutive {
         if round {
             return match refused {
                 Some(e) => Err(e),
-                None => local_operation_simple(k, b, &[face], vec![surface]),
+                None => local_operation_moved(k, b, face, onto),
             };
         }
         let plan = match motion.translation() {
@@ -6739,14 +6742,7 @@ impl OffsetFacesExecutive {
             None => None,
         };
         let Some((plan, _)) = plan else {
-            return self.transform_with_rounds_off(
-                k,
-                b,
-                face,
-                surface,
-                motion.translation(),
-                refused,
-            );
+            return self.transform_with_rounds_off(k, b, face, onto, motion.translation(), refused);
         };
         let editing = b.editing_enabled();
         b.set_editing_enabled(true);
@@ -6761,7 +6757,7 @@ impl OffsetFacesExecutive {
         let (refusal, reason) = (self.refusal, self.reason.clone());
         let moved = b.with_rollback(
             |b| {
-                self.transform_with_rounds_off(k, b, face, surface, motion.translation(), refused)?;
+                self.transform_with_rounds_off(k, b, face, onto, motion.translation(), refused)?;
                 crate::topology::brep::p2::is_manifold_solid(b)
             },
             |r| matches!(r, Ok(true)),
@@ -6790,7 +6786,7 @@ impl OffsetFacesExecutive {
         k: &mut Kernel,
         b: &mut Brep,
         face: FaceId,
-        surface: Surface,
+        onto: local_operation::MovedSupport,
         t: Option<crate::math::Vec3>,
         refused: Option<SolidError>,
     ) -> Result<()> {
@@ -6824,7 +6820,7 @@ impl OffsetFacesExecutive {
                 let curved = curved_faces(b)?;
                 let cylinders = cylinders(b)?;
                 self.cut_rounds = CutRounds::Refused;
-                let moved = self.move_onto(k, b, &[face], vec![surface]);
+                let moved = self.move_onto(k, b, &[face], vec![onto.surface]);
                 self.cut_rounds = CutRounds::Made;
                 moved?;
                 // a round the move extended is its cylinder again, as Offset Face leaves it
@@ -6856,7 +6852,7 @@ impl OffsetFacesExecutive {
                 Ok(())
             }
             Some(e) => Err(e),
-            None => local_operation_simple(k, b, &[face], vec![surface]),
+            None => local_operation_moved(k, b, face, onto),
         }
     }
 
@@ -11523,7 +11519,9 @@ mod tests {
                 let s2 = transformed_face_surface(&k2, &b2, top2, &motion)
                     .unwrap()
                     .unwrap();
-                assert!(local_operation_simple(&mut k2, &mut b2, &[top2], vec![s2]).is_err());
+                assert!(
+                    local_operation_simple(&mut k2, &mut b2, &[top2], vec![s2.surface]).is_err()
+                );
             }
             let mut ex = OffsetFacesExecutive::new();
             let r = ex.transform_following(&mut k, &mut b, top, &motion, surface);
