@@ -145,6 +145,32 @@ fn a_stored_design_is_replaced_only_after_the_question() {
     assert_eq!(files.borrow().get("/opfs/Untitled.sc").map(Vec::as_slice), Some(&b"other"[..]));
 }
 
+/// Text and Enter that come in one frame (a slow frame, a paste, an input method) save under that
+/// text, not under the name shown before: Save As then leaves the original as it was.
+#[test]
+fn text_typed_in_the_frame_of_enter_is_the_name() {
+    let press = |key| egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
+    let (mut h, files) = browser();
+    crate::toolbar::save(&mut h.app);
+    h.frames(3);
+    typed(&mut h, "First");
+    enter(&mut h);
+    let original = files.borrow().clone();
+    assert_eq!(names(&files), ["/opfs/First.sc"]);
+    h.app.run("solid.sphere", json!({"diameter": 4})).unwrap();
+    for (text, stored) in [("Second", 2), ("First", 2)] {
+        crate::toolbar::save_as(&mut h.app);
+        h.frames(3);
+        h.frame_with(vec![egui::Event::Text(text.into()), press(egui::Key::Enter)]);
+        h.frames(3);
+        h.settle();
+        assert_eq!(names(&files).len(), stored, "{text}");
+        assert_eq!(files.borrow().get("/opfs/First.sc"), original.get("/opfs/First.sc"), "{text}: the original is as it was");
+    }
+    assert_eq!(names(&files), ["/opfs/First.sc", "/opfs/Second.sc"]);
+    assert!(h.app.save_name.as_ref().is_some_and(|ask| ask.replacing), "the name of the first design asks before it is replaced");
+}
+
 /// The file of a design in another tab is not replaced under it.
 #[test]
 fn a_design_open_in_another_tab_is_not_replaced() {

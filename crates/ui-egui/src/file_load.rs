@@ -903,7 +903,10 @@ impl SolveApp {
     /// A chosen quit ([`SolveApp::quit_under_way`]) holds it either way: the app then closes
     /// without asking about unsaved changes again, so an edit made meanwhile would be lost.
     pub fn file_load_holds(&self) -> bool {
-        self.insert_design_options.is_some() || self.save_name.is_some() || (self.preferences.file_operations_wait && self.file_load.busy()) || self.quit_under_way()
+        self.insert_design_options.is_some()
+            || self.save_name.is_some()
+            || (self.preferences.file_operations_wait && self.file_load.busy())
+            || self.quit_under_way()
     }
 }
 

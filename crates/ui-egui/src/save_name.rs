@@ -106,6 +106,13 @@ fn verdict(app: &SolveApp, file: Option<&str>) -> Verdict {
     if open { Verdict::Open } else { Verdict::Taken(at.path) }
 }
 
+/// The file the text typed so far names, and what that comes to.
+fn named(app: &SolveApp, ask: &Ask) -> (Option<String>, Verdict) {
+    let file = file_name(&ask.text, &ask.extension, &ask.extensions).map(|file| crate::file_picker::offered_file_name(&file, cfg!(windows)));
+    let verdict = verdict(app, file.as_deref());
+    (file, verdict)
+}
+
 /// The window, while a save waits for its name.
 pub(crate) fn show(app: &mut SolveApp, ctx: &egui::Context) {
     let Some(mut ask) = app.save_name.take() else { return };
@@ -114,8 +121,7 @@ pub(crate) fn show(app: &mut SolveApp, ctx: &egui::Context) {
         (ask.complete)(app, None);
         return;
     }
-    let file = file_name(&ask.text, &ask.extension, &ask.extensions).map(|file| crate::file_picker::offered_file_name(&file, cfg!(windows)));
-    let verdict = verdict(app, file.as_deref());
+    let (file, verdict) = named(app, &ask);
     if ask.replacing {
         let (Some(file), Verdict::Taken(path)) = (file, verdict) else {
             ask.replacing = false;
@@ -162,6 +168,9 @@ pub(crate) fn show(app: &mut SolveApp, ctx: &egui::Context) {
         ui_kit::select_all_text(ctx, id, &ask.text);
         ask.selected = true;
     }
+    // The field may have taken text in the frame that answers: the answer is about that text.
+    let (file, verdict) = named(app, &ask);
+    let valid = matches!(verdict, Verdict::Free | Verdict::Taken(_));
     let action = if entered && action == ui_kit::Action::None { ui_kit::Action::Ok } else { action };
     match (action, file) {
         (ui_kit::Action::Ok, Some(file)) if valid => {
@@ -173,6 +182,7 @@ pub(crate) fn show(app: &mut SolveApp, ctx: &egui::Context) {
                 app.pick_save_host(&file, &ask.extensions, ask.complete);
             }
         }
+        (ui_kit::Action::Ok, _) => app.save_name = Some(ask),
         (ui_kit::Action::Cancel, _) => (ask.complete)(app, None),
         _ if closed => (ask.complete)(app, None),
         _ => app.save_name = Some(ask),
