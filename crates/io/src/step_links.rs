@@ -627,7 +627,7 @@ fn build_member(path: &str, source: &MemberSource, budget: &mut Limits, usage: &
         return Err(IoError::Invalid("STEP assembly exceeds the limit for resident geometry".into()));
     }
     let bytes = source.original.as_ref().map_or(source.text.as_bytes(), |raw| raw.as_slice());
-    let feature = match crate::restated_import_feature(source.text.clone(), Vec::new(), bytes, path, Default::default(), None) {
+    let feature = match crate::restated_import_feature(source.text.clone(), Vec::new(), bytes, path, Default::default(), None, Default::default()) {
         Ok(feature) => feature,
         Err(e) => return Ok(Geometry::Unreadable(e.to_string())),
     };

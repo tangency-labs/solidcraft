@@ -44,6 +44,7 @@ use crate::surface::plane::Plane;
 use crate::surface::surface::SurfaceKind;
 use crate::topology::brep::{p1, p2, p9};
 use crate::topology::edgeuse::p1 as eu1;
+use crate::topology::shell::NestingRays;
 use crate::topology::{edge as tedge, vertex as tvertex, vertexuse as tvu};
 use crate::topology::{Brep, EdgeId, EdgeuseId, RegionId, VertexId, VertexuseId};
 
@@ -142,6 +143,8 @@ pub(super) fn brep(
     // for Non-empty Breps
     if num_faces > 0 || num_edges > 0 || num_vertices > 0 {
         // Check Region/Shell containment for every region.
+        // (the rays of all of them walk one set of search trees)
+        let mut rays = None;
         for (ii, &region) in regions.iter().enumerate() {
             let region_shells = b.region(region)?.shells.clone();
             let num_region_shells = region_shells.len();
@@ -178,7 +181,10 @@ pub(super) fn brep(
                 let ok = !cx.rep.need(0)
                     || match outer {
                         None => true,
-                        Some(outer) => seams::is_inner_shell_of(k, b, inner, outer)?,
+                        Some(outer) => {
+                            let rays = rays.get_or_insert_with(|| NestingRays::new(b));
+                            seams::is_inner_shell_of(k, b, inner, outer, rays)?
+                        }
                     };
                 rtn &= cx.rep.this_bool(b, C, this, 12, ok)?;
             }

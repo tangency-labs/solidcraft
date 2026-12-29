@@ -285,6 +285,13 @@ pub trait HeldQueries {
     /// first, and the first face it could not test, if any.
     fn ray_known(&self, origin: [f64; 3], direction: [f64; 3], accept: f64, reach: f64) -> (Vec<(f64, u64, [f64; 3])>, Option<u64>);
 
+    /// As [`HeldQueries::ray_known`], for a short ray through a wall: a kernel that can enclose
+    /// where the ray meets a face it cannot meet exactly may answer more. Every meeting given is
+    /// certain here too. By default [`HeldQueries::ray_known`]'s answer.
+    fn ray_known_in_segment(&self, origin: [f64; 3], direction: [f64; 3], accept: f64, reach: f64) -> (Vec<(f64, u64, [f64; 3])>, Option<u64>) {
+        self.ray_known(origin, direction, accept, reach)
+    }
+
     /// Whether cylinder face `face`'s parameters put the angle round its axis in `v` and its
     /// axial coordinate in `u`. `None` when `face` is not a cylinder or cannot be read.
     fn cylinder_angle_in_v(&self, face: u64) -> Option<bool>;
@@ -538,6 +545,15 @@ pub trait HeldBody: Send + Sync + std::fmt::Debug + 'static {
     /// The body's own form, for the kernel's adapter to find its own type again.
     fn as_any(&self) -> &dyn std::any::Any;
 
+    /// The body in scx's neutral model, for another kernel to take over
+    /// ([`HeldKernel::from_neutral`]): faces and edges by this body's ids
+    /// ([`HeldBody::topology`]), and what the model does not hold of it by name. `None`: the
+    /// kernel does not write the model.
+    #[allow(clippy::wrong_self_convention)]
+    fn to_neutral(&self) -> Option<Result<crate::NeutralBody, BackendError>> {
+        None
+    }
+
     /// The body's tight box, `[min, max]`: the exact box of its faces, edges and vertices, as
     /// an exact measure of the body gives it (a box worked out from control points is not
     /// tight). `None`: the router measures the record's.
@@ -765,6 +781,16 @@ pub trait HeldBody: Send + Sync + std::fmt::Debug + 'static {
     /// The surface face `face` (its id in [`HeldBody::topology`]) lies on, exactly, in the
     /// exchange form. `None`: the router reads the record's.
     fn face_exact(&self, _face: u64) -> Option<Result<FaceExact, BackendError>> {
+        None
+    }
+
+    /// A box `[[u0, u1], [v0, v1]]` on the parameters of face `face` (its id in
+    /// [`HeldBody::topology`]) that holds the whole face, each side in ascending order. The
+    /// parameters are those of the surface [`HeldBody::face_exact`] gives ([`FaceExact::form`]
+    /// where there is one, else [`FaceExact::surface`]). The box may be larger than the face, or
+    /// fit it tightly: a caller that needs the tight size works it out from the face's edges.
+    /// `None`: the router reads the record's.
+    fn face_domain(&self, _face: u64) -> Option<Result<[[f64; 2]; 2], BackendError>> {
         None
     }
 
@@ -1070,6 +1096,18 @@ pub trait HeldKernel: Send + Sync + std::fmt::Debug + 'static {
         &self,
         _body: &dyn HeldBody,
         _edges: &[crate::Vec3],
+        _start: crate::Vec3,
+        _law: &crate::op_values::RadiusSpline,
+    ) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
+        None
+    }
+
+    /// Several tangent chains of `body` rounded together, each of `chains` as
+    /// [`HeldKernel::fillet_variable_chain`] rounds one. `None`: the router runs solidcore's.
+    fn fillet_variable_chains(
+        &self,
+        _body: &dyn HeldBody,
+        _chains: &[Vec<crate::Vec3>],
         _start: crate::Vec3,
         _law: &crate::op_values::RadiusSpline,
     ) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
@@ -1744,10 +1782,11 @@ pub trait HeldKernel: Send + Sync + std::fmt::Debug + 'static {
     }
 
     /// The surface bodies `a` and `b` (bodies this kernel holds) trimmed by each other, `a`
-    /// keeping what `keep_a` says and `b` what `keep_b` says, one that stops short of the other
-    /// extended to meet it first when `extend` is set. Each held by this kernel, with its history
-    /// over its own body (`[a]`, `[b]`: each kept face the face it is a piece of). `None`: the
-    /// router runs solidcore's.
+    /// keeping what `keep_a` says and `b` what `keep_b` says. Each held by this kernel, with its
+    /// history over its own body (`[a]`, `[b]`: each kept face the face it is a piece of). `None`:
+    /// the router runs solidcore's. The router always passes `extend` false: a trim that may extend
+    /// a surface to meet the other is solidcore's, since this can't be told which sides to extend
+    /// ([`crate::ShortSides`]), nor tell what came of them ([`crate::FurtherSide`]).
     fn mutual_trim(
         &self,
         _a: &dyn HeldBody,
@@ -1822,6 +1861,15 @@ pub trait HeldKernel: Send + Sync + std::fmt::Debug + 'static {
     /// renumbers an operation's history over the body's record exactly. `None`: this kernel
     /// imports nothing, and an operation on a body it does not hold runs on solidcore, counted.
     fn import(&self, _exported: &Exported) -> Option<Result<Imported, BackendError>> {
+        None
+    }
+
+    /// A body another kernel wrote in scx's neutral model ([`HeldBody::to_neutral`]), held by
+    /// this kernel, with the original's faces and edges against its own, the ones the reading
+    /// split or made, and each definition it could not make again. `None`: the kernel does not
+    /// read the model.
+    #[allow(clippy::wrong_self_convention)]
+    fn from_neutral(&self, _given: &crate::NeutralBody) -> Option<Result<crate::HandedOver, BackendError>> {
         None
     }
 }
