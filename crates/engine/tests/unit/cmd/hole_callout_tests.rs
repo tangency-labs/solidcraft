@@ -243,6 +243,52 @@ fn holes_at_sketch_points_count_and_a_deleted_point_is_lost() {
     assert!(near(&back["callout"]["start"][0], -47.5), "{back}");
 }
 
+/// A sketch point that cuts nothing is no hole: off the part (the feature warns that 1 of 4 holes
+/// removes no material), or over a hole an earlier feature drilled the same way.
+#[test]
+fn a_callout_counts_only_the_points_that_cut_material() {
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"length": 60, "width": 30, "height": 8, "body_name": "Plate"}));
+    run(&mut s, "solid.hole", json!({"position": [45, 15, 8], "diameter": 6, "name": "First"}));
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 8], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "Pts"}));
+    for (id, x) in [("a", 10.0), ("b", 25.0), ("drilled", 45.0), ("off", 100.0)] {
+        run(&mut s, "sketch.point", json!({"point": [x, 15], "id": id}));
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    let made = run(&mut s, "solid.hole", json!({"sketch": "Pts", "points": ["a", "b", "drilled", "off"], "diameter": 6, "name": "H"}));
+    assert_eq!(made["warning"], "1 of 4 holes remove no material", "{made}");
+    for id in ["a", "b"] {
+        let c = callout_with(&mut s, "H", Some(id), json!({}));
+        assert_eq!(c["callout"]["count"], 2, "{id}: {c}");
+        assert_eq!(lines(&c), ["2× ⌀6.00 THRU"]);
+    }
+    for id in ["drilled", "off"] {
+        let c = callout_with(&mut s, "H", Some(id), json!({}));
+        assert_eq!(c["status"], "failed", "{id}: {c}");
+    }
+}
+
+/// A counterbore or countersink over a hole already drilled cuts only its recess: still a hole.
+#[test]
+fn a_callout_counts_a_recess_cut_over_a_drilled_hole() {
+    for recess in [json!({"type": "counterbore", "cb_diameter": 10, "cb_depth": 3}), json!({"type": "countersink", "cs_diameter": 10})] {
+        let mut s = crate::session();
+        run(&mut s, "solid.box", json!({"length": 60, "width": 30, "height": 8, "body_name": "Plate"}));
+        run(&mut s, "solid.hole", json!({"position": [45, 15, 8], "diameter": 6, "name": "Pilot"}));
+        run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 8], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "Pts"}));
+        run(&mut s, "sketch.point", json!({"point": [15, 15], "id": "new"}));
+        run(&mut s, "sketch.point", json!({"point": [45, 15], "id": "drilled"}));
+        run(&mut s, "sketch.finish", json!({}));
+        let mut hole = json!({"sketch": "Pts", "points": ["new", "drilled"], "diameter": 6, "name": "H"});
+        if let (Some(hole), Some(recess)) = (hole.as_object_mut(), recess.as_object()) {
+            hole.extend(recess.clone());
+        }
+        run(&mut s, "solid.hole", hole);
+        let c = callout_with(&mut s, "H", Some("new"), json!({}));
+        assert_eq!(c["callout"]["count"], 2, "{recess}: {c}");
+    }
+}
+
 /// #24862: a Coincident merges `c1.center` into `l1.end`, and both ids name the one point. A Hole
 /// at `q`, `c1.center` and `l1.end` drills two holes, so each callout counts two, and both ids of
 /// the merged point find its hole at (10, 0).
@@ -449,6 +495,58 @@ fn hostile_callout_input_is_refused_without_a_panic() {
     }
     s.refresh();
     assert!(refused(&mut s, json!({"feature": holes, "point": "p1"})).contains("10000"));
+}
+
+/// A through hole's word with no catalogs installed, as on the command line (#22084): German keeps
+/// DURCH, as before the word was a drawing message, a drawing's language reaches it, and every other
+/// language writes the English. The app's catalogs give the rest their own word. The languages here have
+/// no catalog in the engine's tests either, so a test beside this one that installs those changes nothing.
+#[test]
+fn a_through_holes_word_with_no_catalogs_keeps_durch_and_the_english() {
+    let mut s = crate::session();
+    bearing_block(&mut s);
+    run(&mut s, "solid.hole", json!({"position": [10, 30, 40], "diameter": 6.6, "name": "H"}));
+    for (language, word) in [("de-AT", "DURCH"), ("it", "THRU"), ("ja", "THRU"), ("en-GB", "THRU")] {
+        let shown = lines(&callout_with(&mut s, "H", None, json!({"language": language})));
+        assert_eq!(shown, [format!("⌀6.60 {word}")], "{language}");
+    }
+    run(&mut s, "drawing.create", json!({"language": "de"}));
+    assert_eq!(lines(&callout(&mut s, "H")), ["⌀6.60 DURCH"]);
+}
+
+/// A through hole's callout is in the words of the drawing it is read for: six holes on a German
+/// drawing end in DURCH, a regional tag's too, and on an English one in THRU, and the word changes
+/// with the drawing's language (#22084). The same with catalogs installed or without.
+#[test]
+fn words_follow_the_content_language() {
+    let mut s = crate::session();
+    let ids = flange_with_points(&mut s);
+    run(&mut s, "drawing.create", json!({"language": "de"}));
+    for (language, line) in [("de", "6× ⌀9.00 DURCH"), ("en-GB", "6× ⌀9.00 THRU"), ("de-DE", "6× ⌀9.00 DURCH"), ("en", "6× ⌀9.00 THRU")] {
+        run(&mut s, "drawing.set", json!({"language": language}));
+        assert_eq!(lines(&callout_with(&mut s, "Holes", Some(&ids[0]), json!({}))), [line], "{language}");
+    }
+}
+
+/// A drawing whose profile writes a decimal comma writes its callouts' numbers with one, as its
+/// dimensions (#22084); a call with no drawing open, or a point drawing, keeps the point.
+#[test]
+fn a_comma_drawings_callouts_write_a_comma() {
+    let mut s = crate::session();
+    bearing_block(&mut s);
+    run(&mut s, "solid.hole", json!({"position": [10, 30, 40], "diameter": 6.6, "name": "H"}));
+    run(
+        &mut s,
+        "solid.hole",
+        json!({"position": [90, 30, 40], "diameter": 6.6, "depth": 15, "type": "countersink", "cs_diameter": 12, "cs_angle": "82.5 deg", "name": "CS"}),
+    );
+    assert_eq!(lines(&callout(&mut s, "CS")), ["⌀6.60 ↧ 15.00", "⌵ ⌀12.00 × 82.5°"]);
+    run(&mut s, "drawing.create", json!({"language": "de", "units": "mm"}));
+    assert_eq!(lines(&callout(&mut s, "H")), ["⌀6.60 DURCH"]);
+    run(&mut s, "drawing.set", json!({"profile": "iso_129_1"}));
+    assert_eq!(lines(&callout(&mut s, "H")), ["⌀6,60 DURCH"]);
+    assert_eq!(lines(&callout(&mut s, "CS")), ["⌀6,60 ↧ 15,00", "⌵ ⌀12,00 × 82,5°"]);
+    assert_eq!(lines(&callout_with(&mut s, "CS", None, json!({"units": "in"}))), ["⌀0,2598 ↧ 0,5906", "⌵ ⌀0,4724 × 82,5°"]);
 }
 
 #[test]

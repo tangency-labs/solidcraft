@@ -1,0 +1,50 @@
+{
+  "en": {
+    "ui.surface_loft_keep_between": "Keep part between sections",
+    "ui.surface_loft_keep_between_tip": "The loft still passes through every section, but only the part between the two sections below is kept.",
+    "ui.surface_loft_keep_from": "From section",
+    "ui.surface_loft_keep_to": "To section"
+  },
+  "ar": {
+    "ui.surface_loft_keep_between": "الاحتفاظ بالجزء بين مقطعين",
+    "ui.surface_loft_keep_between_tip": "يظل التشكيل الانتقالي يمر عبر كل المقاطع، لكن لا يُحتفظ إلا بالجزء الواقع بين المقطعين أدناه.",
+    "ui.surface_loft_keep_from": "من المقطع",
+    "ui.surface_loft_keep_to": "إلى المقطع"
+  },
+  "de": {
+    "ui.surface_loft_keep_between": "Teil zwischen Querschnitten behalten",
+    "ui.surface_loft_keep_between_tip": "Die Ausformung verläuft weiterhin durch alle Querschnitte, behalten wird aber nur der Teil zwischen den beiden Querschnitten unten.",
+    "ui.surface_loft_keep_from": "Von Querschnitt",
+    "ui.surface_loft_keep_to": "Bis Querschnitt"
+  },
+  "he": {
+    "ui.surface_loft_keep_between": "שמירת החלק שבין חתכים",
+    "ui.surface_loft_keep_between_tip": "המעבר עדיין עובר דרך כל החתכים, אך נשמר רק החלק שבין שני החתכים שלמטה.",
+    "ui.surface_loft_keep_from": "מחתך",
+    "ui.surface_loft_keep_to": "עד חתך"
+  },
+  "ja": {
+    "ui.surface_loft_keep_between": "断面間の部分を残す",
+    "ui.surface_loft_keep_between_tip": "ロフトはすべての断面を通りますが、下の 2 つの断面の間の部分だけが残ります。",
+    "ui.surface_loft_keep_from": "開始断面",
+    "ui.surface_loft_keep_to": "終了断面"
+  },
+  "ko": {
+    "ui.surface_loft_keep_between": "단면 사이 부분 유지",
+    "ui.surface_loft_keep_between_tip": "로프트는 여전히 모든 단면을 지나지만, 아래 두 단면 사이의 부분만 남습니다.",
+    "ui.surface_loft_keep_from": "시작 단면",
+    "ui.surface_loft_keep_to": "끝 단면"
+  },
+  "vi": {
+    "ui.surface_loft_keep_between": "Giữ phần giữa các mặt cắt",
+    "ui.surface_loft_keep_between_tip": "Mặt loft vẫn đi qua mọi mặt cắt, nhưng chỉ giữ lại phần nằm giữa hai mặt cắt bên dưới.",
+    "ui.surface_loft_keep_from": "Từ mặt cắt",
+    "ui.surface_loft_keep_to": "Đến mặt cắt"
+  },
+  "zh": {
+    "ui.surface_loft_keep_between": "保留截面之间的部分",
+    "ui.surface_loft_keep_between_tip": "放样仍经过所有截面，但只保留下方两个截面之间的部分。",
+    "ui.surface_loft_keep_from": "起始截面",
+    "ui.surface_loft_keep_to": "终止截面"
+  }
+}
