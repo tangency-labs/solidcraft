@@ -1743,6 +1743,9 @@ struct MonotoneNet<'a> {
     weights: &'a [f64],
     rational: bool,
     dir: Vec3,
+    /// How far a control point may lie from its exact place ([`sub_patch_rounding`]);
+    /// `None` where that is not told.
+    rounding: Option<f64>,
 }
 
 impl MonotoneNet<'_> {
@@ -1766,6 +1769,13 @@ impl MonotoneNet<'_> {
 /// along v when `along_v`, else along u. A rational net's coefficients are the Bezier of
 /// the sign of the isocurve's difference, computed exactly from `B_i B_k`. `None` when a
 /// control value is missing.
+///
+/// Not the fork's (#43949): the values rise as well when each row but the last lies no more
+/// than [`level_slack`] below the one before it, and the last lies clearly above. Where the
+/// surface touches a plane across `dir` along the side the values rise from (the highest
+/// circle of a ring, seen downward), its partial there is 0, and at any size of the cell the
+/// first two rows are level. An isocurve's last control value is then still its greatest, and
+/// on the way there it falls by no more than those rows' slack.
 fn rises(net: &MonotoneNet<'_>, along_v: bool, sign: f64) -> Option<bool> {
     let (along, across) = if along_v {
         (net.nv, net.nu)
@@ -1787,33 +1797,54 @@ fn rises(net: &MonotoneNet<'_>, along_v: bool, sign: f64) -> Option<bool> {
             net.weight(t, a)
         }
     };
-    for t in 0..along.saturating_sub(1) {
-        if !net.rational {
-            for a in 0..across {
-                let d = sign * (c(a, t + 1)? - c(a, t)?);
-                if !is_positive(d) {
-                    return Some(false);
+    let steps = along.saturating_sub(1);
+    let slack = level_slack(net.rounding, steps);
+    let (mut strict, mut level) = (true, slack.is_some());
+    for step in 0..steps {
+        // (from the side the values rise from)
+        let t = if sign > 0.0 { step } else { steps - 1 - step };
+        // More than the rows before can have fallen, and than the rounding of them all.
+        let clear = if step + 1 == steps {
+            2.0 * steps as f64
+        } else {
+            -1.0
+        };
+        let mut row = |d: f64, weight: f64| {
+            strict = strict && is_positive(d);
+            level = level && slack.is_some_and(|slack| d >= clear * slack * weight);
+        };
+        if net.rational {
+            let p = across.saturating_sub(1);
+            for m in 0..=2 * p {
+                let (mut coefficient, mut weight) = (0.0, 0.0);
+                for i in m.saturating_sub(p)..=m.min(p) {
+                    let k = m - i;
+                    let ww = binomial(p, i) * binomial(p, k) * w(i, t + 1)? * w(k, t)?;
+                    coefficient += ww * (c(i, t + 1)? - c(k, t)?);
+                    weight += ww;
                 }
+                row(sign * coefficient, weight);
             }
-            continue;
+        } else {
+            for a in 0..across {
+                row(sign * (c(a, t + 1)? - c(a, t)?), 1.0);
+            }
         }
-        let p = across.saturating_sub(1);
-        for m in 0..=2 * p {
-            let mut coefficient = 0.0;
-            for i in m.saturating_sub(p)..=m.min(p) {
-                let k = m - i;
-                coefficient += binomial(p, i)
-                    * binomial(p, k)
-                    * w(i, t + 1)?
-                    * w(k, t)?
-                    * (c(i, t + 1)? - c(k, t)?);
-            }
-            if !is_positive(sign * coefficient) {
-                return Some(false);
-            }
+        if !strict && !level {
+            return Some(false);
         }
     }
     Some(true)
+}
+
+/// How far a row of control values may lie below the one before it and be level with it
+/// ([`rises`]), of a net whose control points lie within `rounding` of their exact places:
+/// that of the two rows, and as much again for the sum of their products. `None` where
+/// `steps` such rows could fall by more than [`EFF_ZERO_SQRT`], as far as the search leaves
+/// a cell above the best value (its 1.).
+fn level_slack(rounding: Option<f64>, steps: usize) -> Option<f64> {
+    let slack = 4.0 * rounding?;
+    (slack * steps as f64 <= EFF_ZERO_SQRT).then_some(slack)
 }
 
 /// The ways (#16356: [`Rise`]) `S . dir` is monotone along u, or along v, over all of `cell`
@@ -1826,9 +1857,17 @@ fn rises(net: &MonotoneNet<'_>, along_v: bool, sign: f64) -> Option<bool> {
 /// spans are not decided here): the isocurve's control values rise, the sign of their
 /// differences being a Bezier in the other parameter. Empty when it cannot be told (a
 /// surface kind with no B-spline base, a subpatch short of the cell, a weight not positive).
-fn cell_rises(k: &Kernel, surface: &Surface, cell: &Extent2d, dir: Vec3) -> Result<Vec<Rise>> {
+///
+/// `rounding` is the base's [`sub_patch_rounding`], `None` where it has none.
+fn cell_rises(
+    k: &Kernel,
+    surface: &Surface,
+    cell: &Extent2d,
+    dir: Vec3,
+    rounding: Option<f64>,
+) -> Result<Vec<Rise>> {
     match cell_patch(k, surface, cell)? {
-        Some(patch) => Ok(patch_rises(&patch, dir)),
+        Some(patch) => Ok(patch_rises(&patch, dir, rounding)),
         None => Ok(Vec::new()),
     }
 }
@@ -1958,7 +1997,7 @@ struct Rise {
 /// [`cell_rises`] of the subpatch over the cell ([`cell_patch`]): every way its control
 /// values rise ([`rises`]), none when they rise no way or it cannot be told (no net, a weight
 /// not positive, a rational patch of several spans).
-fn patch_rises(patch: &BSplineSurface, dir: Vec3) -> Vec<Rise> {
+fn patch_rises(patch: &BSplineSurface, dir: Vec3, rounding: Option<f64>) -> Vec<Rise> {
     let Ok(control) = patch.control_point_net() else {
         return Vec::new();
     };
@@ -1993,6 +2032,7 @@ fn patch_rises(patch: &BSplineSurface, dir: Vec3) -> Vec<Rise> {
         weights: &control.weights,
         rational,
         dir,
+        rounding,
     };
     [(true, true), (true, false), (false, true), (false, false)]
         .into_iter()
@@ -2339,8 +2379,8 @@ const SIDE_MAX_DEPTH: u32 = 64;
 /// any other. That leaves two cases, searched here after the cells, so that `best` is as high
 /// as they make it:
 /// - Head on: the neighbour rises toward the side as well. The side is a ridge, the surface's
-///   partial across it changing sign (a C0 knot: a strictly rising patch has a partial of
-///   that sign at its end), and nothing holds it. Its part shared with the neighbour is
+///   partial across it changing sign (a C0 knot: a rising patch has a partial of that sign at
+///   its end), and nothing holds it. Its part shared with the neighbour is
 ///   searched ([`side_directed_max`]).
 /// - Across: the neighbour rises only along the side, so it passes the side on to its own
 ///   rising side across the first one. Passes that come back round to the first cell close
@@ -2892,12 +2932,8 @@ fn face_directed_max_with<'b>(
     } else {
         None
     };
-    // How far a subpatch's control points may lie from their exact values (3. below).
-    let rounding = if by_patch {
-        patch_base(k, surface)?.and_then(sub_patch_rounding)
-    } else {
-        None
-    };
+    // How far a subpatch's control points may lie from their exact values (3. and 4. below).
+    let rounding = patch_base(k, surface)?.and_then(sub_patch_rounding);
     let blend_margin = match surface.kind() {
         SurfaceKind::ProceduralBlend(pb) if pb.bound().is_finite() && pb.bound() >= 0.0 => {
             sub_patch_rounding(pb.net())
@@ -3021,9 +3057,9 @@ fn face_directed_max_with<'b>(
         // ([`hold_set_aside_sides`], #16356). An offset's enclosure tells only that it is
         // monotone, not which way, and its sides are left to its neighbours.
         let rises = match &patch {
-            Some((patch, _)) => patch_rises(patch, dir),
+            Some((patch, _)) => patch_rises(patch, dir, rounding),
             None if enclosed.is_some_and(|c| c.monotone) => continue,
-            None => cell_rises(k, surface, &cell, dir)?,
+            None => cell_rises(k, surface, &cell, dir, rounding)?,
         };
         if !rises.is_empty() {
             set_aside.cells.push((cell, rises));
@@ -5551,9 +5587,11 @@ mod tests {
         let k = Kernel::default();
         let patch = quarter_cylinder_patch(1.0, 1.0);
         let cell = Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0);
-        assert!(!cell_rises(&k, &patch, &cell, Vec3::new(0.0, 0.0, 1.0))
-            .unwrap()
-            .is_empty());
+        assert!(
+            !cell_rises(&k, &patch, &cell, Vec3::new(0.0, 0.0, 1.0), None)
+                .unwrap()
+                .is_empty()
+        );
     }
 
     /// With the middle control point raised to `(2, 2)`, `S . x` rises then falls along u
@@ -5563,9 +5601,95 @@ mod tests {
         let k = Kernel::default();
         let patch = quarter_cylinder_patch(2.0, 2.0);
         let cell = Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0);
-        assert!(cell_rises(&k, &patch, &cell, Vec3::new(1.0, 0.0, 0.0))
-            .unwrap()
-            .is_empty());
+        assert!(
+            cell_rises(&k, &patch, &cell, Vec3::new(1.0, 0.0, 0.0), None)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    /// #43949: a patch rises from a side where it is level (its first two rows of control
+    /// values the same, to within their rounding), not toward one, where a neighbour's points
+    /// across the side may be as high: the quarter cylinder's `x` (control values 1, 1, 0) and
+    /// `y` (0, 1, 1), each way along `u`.
+    #[test]
+    fn a_patch_rises_from_a_side_it_is_level_at_not_toward_one() {
+        let k = Kernel::default();
+        let cell = Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0);
+        let along_u = |up: bool| vec![Rise { along_v: false, up }];
+        let rounding = {
+            let patch = quarter_cylinder_patch(1.0, 1.0);
+            let SurfaceKind::BSpline(bs) = patch.kind() else {
+                panic!("a B-spline");
+            };
+            sub_patch_rounding(bs)
+        };
+        let noise = rounding.unwrap();
+        let ways = |mid_x: f64, dir: Vec3, rounding: Option<f64>| {
+            let patch = quarter_cylinder_patch(mid_x, 1.0);
+            cell_rises(&k, &patch, &cell, dir, rounding).unwrap()
+        };
+        assert_eq!(ways(1.0, -Vec3::X, rounding), along_u(true));
+        assert_eq!(ways(1.0, -Vec3::Y, rounding), along_u(false));
+        assert_eq!(ways(1.0, Vec3::X, rounding), vec![]);
+        assert_eq!(ways(1.0, Vec3::Y, rounding), vec![]);
+        // level to within the rounding, and not
+        assert_eq!(ways(1.0 + noise, -Vec3::X, rounding), along_u(true));
+        assert_eq!(ways(1.0 + 1e3 * noise, -Vec3::X, rounding), vec![]);
+        // no rise beyond the rounding: round a closed way every cell could show one
+        assert_eq!(ways(1.0, -Vec3::X * noise, rounding), vec![]);
+        assert_eq!(ways(1.0, -Vec3::X * (1e3 * noise), rounding), along_u(true));
+        // a rounding that is not told, or too great for the search's own margin
+        assert_eq!(ways(1.0, -Vec3::X, None), vec![]);
+        assert_eq!(ways(1.0, -Vec3::X, Some(EFF_ZERO_SQRT)), vec![]);
+    }
+
+    /// #43949: a sliver of a ring beside its highest circle is boxed downward to its own
+    /// points in a few cells. The ring falls away from that circle all the way round, and no
+    /// cell on it was seen to rise: the search divided them to its cell limit, 4,096 of them.
+    #[test]
+    fn a_sliver_at_a_rings_highest_circle_is_boxed_in_a_few_cells() {
+        use crate::geom::axis2_placement::Axis2Placement;
+        use crate::surface::torus::{Torus, TorusOptions};
+        let (major, minor) = (88.0, 1.7);
+        // the ring from its highest circle inward, and from its outer circle up to the highest
+        let read = [(90.0, 180.0), (0.0, 90.0)].map(|(from, to)| {
+            let mut k = Kernel::default();
+            let angles = Extent2d::from_bounds(0.0, from, 360.0, to);
+            let ring = Surface::from(
+                Torus::create_canonical(
+                    &k,
+                    &Axis2Placement::IDENTITY,
+                    major,
+                    minor,
+                    TorusOptions::default(),
+                    Some(&angles),
+                )
+                .unwrap(),
+            );
+            let dom = ring.natural_uv_domain_with_nurb(&k).unwrap();
+            let at = |u: f64, v: f64| {
+                let p = dom.evaluate(u, v);
+                (p.x, p.y)
+            };
+            let corners = if from > 0.0 {
+                [at(0.6, 0.0), at(0.602, 0.0), at(0.601, 1e-4)]
+            } else {
+                [at(0.601, 1.0 - 1e-4), at(0.602, 1.0), at(0.6, 1.0)]
+            };
+            let (b, f) = face_from_uv_polygon(&mut k, ring, &dom, &corners);
+            let before = k.work_counters.face_extreme_control_points();
+            let bx = calculate_tight_bounding_box(&k, &b, f).unwrap();
+            let (lo, hi) = (bx.min().z, bx.max().z);
+            assert!(
+                lo > minor - 1e-6 && hi < minor + 1e-6,
+                "{from}: z {lo} to {hi}"
+            );
+            k.work_counters.face_extreme_control_points() - before
+        });
+        // (each solve reads the ring's 27 control points)
+        let most = 27 * 256;
+        assert!(read.iter().all(|&read| read <= most), "{read:?} read");
     }
 
     /// The face of the offset by `0.5` of [`quarter_cylinder_patch`] (an offset surface: a
@@ -5802,7 +5926,7 @@ mod tests {
         let face = brep.face(side).unwrap();
         let surface = face.surface.as_ref().unwrap();
         assert!(
-            !cell_rises(&k, surface, &face.uv_domain, Vec3::new(0.0, 0.0, 1.0))
+            !cell_rises(&k, surface, &face.uv_domain, Vec3::new(0.0, 0.0, 1.0), None)
                 .unwrap()
                 .is_empty()
         );
