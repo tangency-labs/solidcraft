@@ -60,9 +60,8 @@ impl Step {
             .as_ref()
     }
 
-    /// The face names of the body, from the names it had before all the features and their tools',
-    /// each named as its own feature names it. `origin` is the feature's own.
-    pub(crate) fn with_names<R>(&self, origin: &NamingOrigin, read: impl FnOnce(&NamingOrigin, &Lineage) -> Option<R>) -> Option<R> {
+    /// The model before all the features, and where the faces of the body come from in it and in their tools.
+    pub(crate) fn over_the_run(&self) -> Option<(&crate::ModelState, &Lineage)> {
         let lineage = self.whole.get_or_init(|| {
             let steps = &*self.steps;
             let history = steps.ahead.history(self.at + 1)?;
@@ -72,8 +71,15 @@ impl Step {
             }
             Lineage::from_history(History::clone(&history), &inputs.iter().collect::<Vec<_>>())
         });
+        Some((&*self.steps.before, lineage.as_ref()?))
+    }
+
+    /// The face names of the body, from the names it had before all the features and their tools',
+    /// each named as its own feature names it. `origin` is the feature's own.
+    pub(crate) fn with_names<R>(&self, origin: &NamingOrigin, read: impl FnOnce(&NamingOrigin, &Lineage) -> Option<R>) -> Option<R> {
+        let (_, lineage) = self.over_the_run()?;
         let origin = NamingOrigin { feature: origin.feature.clone(), before: self.steps.before.clone(), depth: origin.depth, mats: Vec::new() };
-        read(&origin, lineage.as_ref()?)
+        read(&origin, lineage)
     }
 
     /// The feature.

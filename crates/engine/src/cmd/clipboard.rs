@@ -606,6 +606,29 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
                 }
             }
         }
+        // So are the ends that end caps and end plates close, a gusset's two supports and the face
+        // a mounting plate lies on: the copy goes on the pasted members.
+        let (what, planes): (&str, Vec<&mut PlaneRef>) = match &mut kind {
+            FeatureKind::FrameEndCap { ends, .. } => ("end cap", ends.iter_mut().map(|end| &mut end.plane).collect()),
+            FeatureKind::FrameEndPlate { ends, .. } => ("end plate", ends.iter_mut().map(|end| &mut end.plane).collect()),
+            FeatureKind::FrameGusset { supports, .. } => ("gusset", supports.iter_mut().map(|support| &mut support.plane).collect()),
+            FeatureKind::FramePlate { plane, .. } => ("mounting plate", vec![plane]),
+            _ => ("", Vec::new()),
+        };
+        for plane in planes {
+            if let Some(anchor) = super::sketch::face::anchor_mut(plane) {
+                anchors.apply(anchor, what, &mut notices)?;
+            }
+        }
+        // A mirror's plane and a construction plane on a face follow it when its body and the feature
+        // that made the face are pasted too. On a face the paste leaves behind they stay where they are.
+        if let FeatureKind::Mirror { plane, .. } | FeatureKind::ConstructionPlane { plane } = &mut kind
+            && let Some(anchor) = super::sketch::face::anchor_mut(plane)
+            && bodies.contains_key(&anchor.target.body)
+            && sketches.contains_key(&anchor.target.origin_feature)
+        {
+            anchors.apply(anchor, "plane", &mut notices)?;
+        }
         // So are a joint plate's faces, one per joint: the copy sits on the pasted members.
         if let FeatureKind::FrameJointPlate { joints, .. } = &mut kind {
             for joint in joints {
@@ -794,6 +817,8 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
         if let Some(nf) = doc.feature_mut(id) {
             nf.body_names = copied_names;
             nf.face_names = face_names;
+            // The copied features' names mean the sides of the copied sketch as its original has them.
+            nf.guessed_side_names = f.guessed_side_names;
             nf.plain_face_names = false;
             nf.piece_face_names = false;
             nf.participant_features =
@@ -803,6 +828,8 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
             nf.exact_box_pick = false;
             // A copied Tab and Slot keeps its original's plate face history (#26957).
             nf.plate_face_history = f.plate_face_history;
+            // A copied Boundary Surface through a curve network names its face as its original does.
+            nf.network_face_history = f.network_face_history;
             // A copied Import keeps its original's closed-surface-model reading (#35269).
             nf.closed_surface_models = f.closed_surface_models;
             // A copied Frame Member names its faces as its original does (by line), so a face
@@ -815,13 +842,17 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
             // record names a face the cut itself made. A cut or a join pasted without the feature
             // that made the body works on what the original left of it, and chooses anew.
             sketches.insert(f.id, id);
+            let kept =
+                |record: &Vec<(u64, String)>| matches!(nf.kind, FeatureKind::Split { .. }) || record.iter().all(|(id, _)| sketches.contains_key(id));
+            let anew = f.name_kept_by.as_ref().is_some_and(|record| !kept(record));
             nf.name_kept_by = f.name_kept_by.as_ref().map(|record| {
                 let pasted = |(id, piece): &(u64, String)| {
                     (sketches.get(id).copied().unwrap_or(*id), solidcraft_doc::remap_topology(piece, &sketches, &bodies))
                 };
-                let with_body = record.iter().all(|(id, _)| sketches.contains_key(id));
-                if with_body || matches!(nf.kind, FeatureKind::Split { .. }) { record.iter().map(pasted).collect() } else { Vec::new() }
+                if anew { Vec::new() } else { record.iter().map(pasted).collect() }
             });
+            // One that keeps the order of its original's pieces reads their names as that does (#42797).
+            nf.numbered_piece_order = f.numbered_piece_order && !anew;
             // It keeps its own settings: a cut keeps the material it removes, a join its touching
             // pieces as it did, and a suppressed feature stays suppressed, as a copy from another
             // design and Paste New keep them.
