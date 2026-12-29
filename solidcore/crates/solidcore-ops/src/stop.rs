@@ -1178,7 +1178,8 @@ pub enum ToNext {
         /// Its record face.
         face: usize,
     },
-    /// Part of the profile starts inside a body and part outside.
+    /// Part of the profile starts inside a body and part outside ([`cut_to_next`] never
+    /// returns this).
     Mixed,
 }
 
@@ -1222,6 +1223,34 @@ pub fn extrude_to_next(
     bodies: &[(&Body, &Order)],
     along: [f64; 3],
 ) -> Result<ToNext> {
+    let ends = ends_by_angle(prism, order, bodies, along)?;
+    to_next(prism, order, &ends, bodies, along, false)
+}
+
+/// [`extrude_to_next`] for the tool of a cut: where the profile starts partly inside the bodies'
+/// material and partly outside, the part that starts inside runs until it leaves the material
+/// and the part in the air, which has nothing at the profile to cut, is left out. A profile that
+/// starts wholly outside is told as [`extrude_to_next`] tells it.
+///
+/// # Errors
+/// As [`extrude_to_next`].
+pub fn cut_to_next(
+    prism: &Body,
+    order: &Order,
+    bodies: &[(&Body, &Order)],
+    along: [f64; 3],
+) -> Result<ToNext> {
+    let ends = ends_by_angle(prism, order, bodies, along)?;
+    to_next(prism, order, &ends, bodies, along, true)
+}
+
+/// The caps of a straight prism run along `along` ([`extrude_to_next`]), told by their angle to it.
+fn ends_by_angle(
+    prism: &Body,
+    order: &Order,
+    bodies: &[(&Body, &Order)],
+    along: [f64; 3],
+) -> Result<PrismEnds> {
     runs(bodies, along)?;
     let mut ends = PrismEnds::default();
     for i in 0..order.faces.len() {
@@ -1235,7 +1264,7 @@ pub fn extrude_to_next(
             ends.far.push(i);
         }
     }
-    prism_to_next(prism, order, &ends, bodies, along)
+    Ok(ends)
 }
 
 /// Where a To Next prism starts and ends ([`prism_to_next`]), as whoever built it knows: neither
@@ -1265,6 +1294,18 @@ pub fn prism_to_next(
     ends: &PrismEnds,
     bodies: &[(&Body, &Order)],
     along: [f64; 3],
+) -> Result<ToNext> {
+    to_next(prism, order, ends, bodies, along, false)
+}
+
+/// [`prism_to_next`], or with `cut` the same for the tool of a cut ([`cut_to_next`]).
+fn to_next(
+    prism: &Body,
+    order: &Order,
+    ends: &PrismEnds,
+    bodies: &[(&Body, &Order)],
+    along: [f64; 3],
+    cut: bool,
 ) -> Result<ToNext> {
     runs(bodies, along)?;
     let past = |of: &[usize], count: usize| of.iter().any(|&i| i >= count);
@@ -1316,6 +1357,7 @@ pub fn prism_to_next(
     let inside = inside.map(starting).transpose()?.flatten();
     let (kept, is_inside) =
         match (air, inside) {
+            (Some(_), Some(k)) if cut => (k, true),
             (Some(_), Some(_)) => return Ok(ToNext::Mixed),
             (Some(k), None) => (k, false),
             (None, Some(k)) => (k, true),
@@ -2461,6 +2503,15 @@ mod tests {
         // Inside a block under half of it only (x < 5): refused as mixed.
         let half_in = make_box([-1.0, -1.0, -5.0], [6.0, 12.0, 20.0]).unwrap();
         assert!(matches!(next_of(&column, &[&half_in], up), ToNext::Mixed));
+        // The same for a cut: the half inside is kept up to 15, 5 x 10 x 15; the half in air
+        // is left out.
+        let (order, border) = (
+            column.to_record().unwrap().1,
+            half_in.to_record().unwrap().1,
+        );
+        let (v, _, inside) =
+            kept(cut_to_next(&column, &order, &[(&half_in, &border)], up).unwrap());
+        assert!(close(v, 750.0) && inside, "{v}");
         // A slab over half of it only: the other half runs on to the far cap at z = 50.
         let half = make_box([-1.0, -1.0, 20.0], [6.0, 12.0, 2.0]).unwrap();
         match next_of(&column, &[&half], up) {
