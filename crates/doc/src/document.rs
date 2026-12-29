@@ -778,6 +778,18 @@ impl RuledCorners {
     }
 }
 
+/// The side a Ruled Surface keeps when the list of its edges is edited (#43662): the way the chain
+/// its strips are made along runs along one of its edges. A strip faces that way crossed with its
+/// rulings, and the way itself comes from the order the edges are listed in, so a chain with
+/// another edge listed first would turn the whole strip over.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuledSide {
+    /// The edge, by its place in the feature's `edges`: one that was there before the edit.
+    pub edge: usize,
+    /// Whether the chain runs along the body's edge from its start to its end.
+    pub along: bool,
+}
+
 /// Angular starts in older designs used the raw axis sign. New revolves measure starts
 /// along the same sketch-normal sweep direction as the kernel.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -4761,6 +4773,11 @@ pub enum FeatureKind {
         /// when its part moves (#41126). Features saved before keep them in this feature's component.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         picks_on_bodies: bool,
+        /// Which side the strip faces, written when an edit changes the list of `edges`, so that an
+        /// edge that stays goes on facing the way it did (#43662). Missing in a new strip and in
+        /// one whose edges were never edited: it faces as the order of its `edges` gives.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        side: Option<RuledSide>,
     },
     /// A surface body's boundary edges through `edges` extended outward: by `distance`, or up
     /// to `up_to`; the surface continued (`mode` natural) or a run-off face along each edge

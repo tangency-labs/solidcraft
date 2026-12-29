@@ -93,6 +93,26 @@ pub(crate) fn ruled_surface_close(body: &Body, at: &[Vec3], r: &Ruled, tol: f64)
     held(body, made)
 }
 
+/// The edge of `body` each of `at` picks for a Ruled Surface, by its index, with whether the chain
+/// scx makes the strips along runs forward along it. A strip's normal is that way crossed with its
+/// rulings, so this is what the side it faces hangs on. The way is asked of scx, on the same list
+/// [`setup`] gives it: a closed chain starts with the last edge listed, forward along it, so it can
+/// run the other way round than [`crate::surfaces::picked_rim_chain`]'s.
+pub fn ruled_chain_ways(body: &Body, at: &[Vec3]) -> Result<Vec<(usize, bool)>> {
+    body.require_brep("ruled surface")?;
+    let (chain, _, picked) = crate::surfaces::rim_chain_of_picks(body, at)?;
+    let edges = chain.iter().map(|&(e, _)| body.edge_id(e)).collect::<Result<Vec<_>>>()?;
+    let (ways, _) = scx_surfacing::ruled::chain(body.scx()?, &edges).map_err(refusal)?;
+    picked
+        .into_iter()
+        .map(|e| {
+            let id = body.edge_id(e)?;
+            let way = ways.iter().find(|(of, _)| *of == id);
+            way.map(|&(_, forward)| (e, forward)).ok_or_else(|| KernelError::Invalid("an edge reference".into()))
+        })
+        .collect()
+}
+
 /// The picked edges and scx's settings for `r`.
 fn setup(body: &Body, at: &[Vec3], r: &Ruled, handles: &[Option<Vec<Vec3>>]) -> Result<(Vec<EdgeId>, RuledStrip)> {
     body.require_brep("ruled surface")?;

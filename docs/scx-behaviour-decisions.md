@@ -1957,3 +1957,14 @@ these ends only, where Run on was refused.
 - **Existing designs:** only those with such a face say something; a block with a bore scaled the same way opens without a word.
 - **Decided:** this port, 2026-12-29 (APP-150).
 - **Tests:** kernel `only_a_jump_past_a_whole_turn_is_one`; engine `parts_of_a_ball_scaled_unevenly_by_0_75_0_say_so_when_opened`, `a_spline_face_trimmed_elsewhere_on_its_surface_is_said`, `a_thread_scaled_unevenly_by_0_75_0_opens_without_a_word_of_its_size`. Of the 971 old designs among the test files only the two of #42759 have such a face.
+
+### 231. A ruled strip given another edge keeps the side it faces (APP-148, #43662)
+- **SolidCraft on solidcore:** the order in which the edges are listed says which way the whole strip faces. An edge added to a strip, or taken off it, can turn it over, and with it every Offset Surface and Thicken made on it: on a 20 mm cube, a wall on the x = 20 side goes from x = 20..22 to x = 18..20 when the y = 20 edge is added first.
+- **Before (the port):** the same.
+- **Now:** an edit that changes the list of edges leaves the edges that stay on the side they had. The strip saves which side that is (`side`: one of its edges, and which way the chain runs along it), and each such edit writes it again. Undo and Redo take it with the edit.
+- **As before:** a new strip, a strip whose edges were never edited, and one that is given none of the edges it had, take their side from the order of the edges, as every saved design does. A parameter change writes nothing.
+- **Known limit:** where an edge the strip was made on is gone from the body and no side was saved, the edit that repairs the strip takes the order's side.
+- **File format:** `format/pending/ruled-surface-side.rs`. An older version opens the file with its warning about a newer format and builds the strip on the order's side.
+- **Compared with SolidCraft's main:** not decided there yet (#43697). The field is the one proposed to it; if main takes another way, the port follows at the next merge.
+- **Decided:** this port, 2026-12-29 (APP-148).
+- **Tests:** engine `a_ruled_strip_given_another_edge_keeps_its_side`, `a_ruled_strip_given_the_whole_rim_keeps_its_side`, `a_ruled_strip_that_loses_an_edge_keeps_its_side`, `a_ruled_strips_kept_side_is_saved_and_undone_with_the_edit`, `a_ruled_strip_saved_without_a_side_faces_as_it_did`, `a_ruled_strip_keeps_its_side_rolled_back_and_in_a_moved_part`.

@@ -1621,6 +1621,7 @@ fn ruled(s: &mut Session, p: &Value) -> Result<Value> {
         stays_surface: stays_surface(p, cmd)?,
         shown_pick: false,
         picks_on_bodies: false,
+        side: None,
     };
     add_feature(s, p, pick_frame(s, kind))
 }
@@ -11395,6 +11396,203 @@ mod tests {
         run(&mut s, "edit.redo", json!({}));
         let cold = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
         assert!((area(&cold, "Draft") - area(&s, "Draft")).abs() < 1e-9);
+    }
+
+    /// The middles of the 20 mm Block's top edges: on its x = 20, y = 0 and y = 20 sides.
+    const RULED_RIGHT: [f64; 3] = [20.0, 10.0, 20.0];
+    const RULED_FRONT: [f64; 3] = [10.0, 0.0, 20.0];
+    const RULED_BACK: [f64; 3] = [10.0, 20.0, 20.0];
+
+    /// Block, a 20 mm cube from the origin; Strip, 10 straight up from its top edges through `edges`;
+    /// and Wall, Strip thickened by 2 to the side it faces.
+    fn ruled_block(s: &mut Session, edges: &[[f64; 3]]) {
+        run(s, "solid.box", json!({"corner": [0, 0, 0], "length": 20, "width": 20, "height": 20, "body_name": "Block"}));
+        let mut strip = ruled_up(json!(edges));
+        (strip["name"], strip["body_name"]) = (json!("Strip"), json!("Strip"));
+        run(s, "surface.ruled", strip);
+        run(s, "surface.thicken", json!({"bodies": ["Strip"], "thickness": 2, "body_name": "Wall"}));
+    }
+
+    /// Strip's parameters ([`ruled_block`]) on `edges`.
+    fn ruled_up(edges: Value) -> Value {
+        json!({"body": "Block", "edges": edges, "distance": 10, "mode": "direction", "direction": [0, 0, 1]})
+    }
+
+    fn edit_ruled(s: &mut Session, set: Value) {
+        run(s, "timeline.edit", json!({"feature": "Strip", "set": set}));
+    }
+
+    fn ruled_side(s: &Session) -> Option<solidcraft_doc::RuledSide> {
+        let strip = s.doc.features.iter().find(|f| f.name == "Strip").unwrap();
+        let FeatureKind::SurfaceRuled { side, .. } = &strip.kind else { panic!("{:?}", strip.kind) };
+        *side
+    }
+
+    /// Grown, Strip's x = 20 face offset by 2, lies flat at x = `x`.
+    fn grown_lies_at(s: &Session, x: f64, what: &str) {
+        let (_, at) = own_area_and_box(s, "Grown");
+        assert!((at.min.x - x).abs() < 1e-9 && (at.max.x - x).abs() < 1e-9, "{what}: x {} to {}, not {x}", at.min.x, at.max.x);
+    }
+
+    /// The volume of Wall, Strip thickened by 2, on two edges of Block that meet, `up` high: the
+    /// corner's two walls are what a 22 mm square has over the 20 mm one where Strip faces out, and
+    /// what the 20 mm one has over an 18 mm one where it faces in.
+    fn corner_wall(out: bool, up: f64) -> f64 {
+        up * if out { 22.0 * 22.0 - 20.0 * 20.0 } else { 20.0 * 20.0 - 18.0 * 18.0 }
+    }
+
+    /// #43662: a strip on Block's x = 20 edge faces out, so its Offset by 2 lies at x = 22 and its
+    /// Thicken by 2 fills x = 20 to 22. Another edge added to the strip, before or after the one it
+    /// had and on either end of it, leaves both on that side, by an edit of the field and by the
+    /// window's. Before, the edge listed first gave the way the whole strip faced, and two of the
+    /// four put them inside, at x = 18.
+    #[test]
+    fn a_ruled_strip_given_another_edge_keeps_its_side() {
+        for (what, edges) in [
+            ("the back edge last", [RULED_RIGHT, RULED_BACK]),
+            ("the back edge first", [RULED_BACK, RULED_RIGHT]),
+            ("the front edge last", [RULED_RIGHT, RULED_FRONT]),
+            ("the front edge first", [RULED_FRONT, RULED_RIGHT]),
+        ] {
+            for by_window in [false, true] {
+                let mut s = Session::default();
+                ruled_block(&mut s, &[RULED_RIGHT]);
+                run(&mut s, "surface.offset", json!({"body": "Strip", "faces": [[20, 10, 25]], "distance": 2, "body_name": "Grown"}));
+                grown_lies_at(&s, 22.0, "one edge");
+                assert_eq!(ruled_side(&s), None, "a new strip saves no side");
+                if by_window {
+                    let params = ruled_up(json!(edges));
+                    run(&mut s, "timeline.redefine", json!({"feature": "Strip", "command": "surface.ruled", "params": params}));
+                } else {
+                    edit_ruled(&mut s, json!({"edges": edges}));
+                }
+                let what = format!("{what}, by the window: {by_window}");
+                grown_lies_at(&s, 22.0, &what);
+                let (got, want) = (volume(&s, "Wall"), corner_wall(true, 10.0));
+                assert!((got - want).abs() < 1e-6, "{what}: {got}, not {want}");
+            }
+        }
+    }
+
+    /// #43662: a strip given the rest of the rim its edge lies on keeps its side too, whichever edge
+    /// is listed last and whichever way round they are listed: a closed chain starts with the last.
+    /// The ring thickened by 2 is what a 24 mm square has over the 20 mm one, 10 high.
+    #[test]
+    fn a_ruled_strip_given_the_whole_rim_keeps_its_side() {
+        let left = [0.0, 10.0, 20.0];
+        let rim = [RULED_RIGHT, RULED_BACK, left, RULED_FRONT];
+        let want = 10.0 * (24.0 * 24.0 - 20.0 * 20.0);
+        for back in [false, true] {
+            for first in 0..rim.len() {
+                let mut edges = rim;
+                if back {
+                    edges.reverse();
+                }
+                edges.rotate_left(first);
+                let mut s = Session::default();
+                ruled_block(&mut s, &[RULED_RIGHT]);
+                edit_ruled(&mut s, json!({"edges": edges}));
+                let got = volume(&s, "Wall");
+                assert!((got - want).abs() < 1e-6, "{edges:?}: {got}, not {want}");
+            }
+        }
+    }
+
+    /// #43662: an edge taken off a strip leaves the edges that stay on their side too: the first one
+    /// listed, and the one the side was saved for. A strip given none of the edges it had is as a new one.
+    #[test]
+    fn a_ruled_strip_that_loses_an_edge_keeps_its_side() {
+        // Made on both edges, the back one first, it faces in, and goes on so without that edge or
+        // with the two the other way round. A new strip on either list faces out.
+        let mut s = Session::default();
+        ruled_block(&mut s, &[RULED_BACK, RULED_RIGHT]);
+        assert!((volume(&s, "Wall") - corner_wall(false, 10.0)).abs() < 1e-6, "{}", volume(&s, "Wall"));
+        edit_ruled(&mut s, json!({"edges": [RULED_RIGHT, RULED_BACK]}));
+        assert!((volume(&s, "Wall") - corner_wall(false, 10.0)).abs() < 1e-6, "{}", volume(&s, "Wall"));
+        edit_ruled(&mut s, json!({"edges": [RULED_RIGHT]}));
+        let (_, wall) = own_area_and_box(&s, "Wall");
+        assert!((wall.min.x - 18.0).abs() < 1e-9 && (wall.max.x - 20.0).abs() < 1e-9, "{wall:?}");
+        // Made on the x = 20 edge it faces out. The back edge added there faces out with it, and
+        // still does when the x = 20 edge, which the side was saved for, is taken off.
+        let mut s = Session::default();
+        ruled_block(&mut s, &[RULED_RIGHT]);
+        edit_ruled(&mut s, json!({"edges": [RULED_BACK, RULED_RIGHT]}));
+        assert_eq!(ruled_side(&s).map(|side| side.edge), Some(1));
+        edit_ruled(&mut s, json!({"edges": [RULED_BACK]}));
+        assert_eq!(ruled_side(&s).map(|side| side.edge), Some(0));
+        let (_, wall) = own_area_and_box(&s, "Wall");
+        assert!((wall.min.y - 20.0).abs() < 1e-9 && (wall.max.y - 22.0).abs() < 1e-9, "{wall:?}");
+        edit_ruled(&mut s, json!({"edges": [RULED_FRONT]}));
+        assert_eq!(ruled_side(&s), None);
+    }
+
+    /// #43662: the side a strip keeps is saved with it, stays through an edit of its width, and
+    /// comes and goes with the edit through undo and redo.
+    #[test]
+    fn a_ruled_strips_kept_side_is_saved_and_undone_with_the_edit() {
+        let mut s = Session::default();
+        ruled_block(&mut s, &[RULED_RIGHT]);
+        run(&mut s, "surface.offset", json!({"body": "Strip", "faces": [[20, 10, 25]], "distance": 2, "body_name": "Grown"}));
+        edit_ruled(&mut s, json!({"edges": [RULED_BACK, RULED_RIGHT]}));
+        let side = ruled_side(&s);
+        assert!(side.is_some());
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(ruled_side(&s), None);
+        grown_lies_at(&s, 22.0, "undone");
+        assert!((volume(&s, "Wall") - 20.0 * 10.0 * 2.0).abs() < 1e-6, "{}", volume(&s, "Wall"));
+        run(&mut s, "edit.redo", json!({}));
+        assert_eq!(ruled_side(&s), side);
+        grown_lies_at(&s, 22.0, "redone");
+        let mut cold = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        assert_eq!(ruled_side(&cold), side);
+        grown_lies_at(&cold, 22.0, "opened again");
+        edit_ruled(&mut cold, json!({"distance": "12 mm"}));
+        assert_eq!(ruled_side(&cold), side);
+        grown_lies_at(&cold, 22.0, "12 wide");
+        let (got, want) = (volume(&cold, "Wall"), corner_wall(true, 12.0));
+        assert!((got - want).abs() < 1e-6, "{got}, not {want}");
+    }
+
+    /// #43662: a strip made on two edges, as those saved before it kept a side, goes on facing as
+    /// their order gives: the back edge first, that is in, so its Offset by 2 lies at x = 18. It
+    /// does so when it is opened and when its width is edited, and saves no side.
+    #[test]
+    fn a_ruled_strip_saved_without_a_side_faces_as_it_did() {
+        let mut s = Session::default();
+        ruled_block(&mut s, &[RULED_BACK, RULED_RIGHT]);
+        run(&mut s, "surface.offset", json!({"body": "Strip", "faces": [[20, 10, 25]], "distance": 2, "body_name": "Grown"}));
+        grown_lies_at(&s, 18.0, "made");
+        let saved = s.doc.to_json();
+        assert_eq!(ruled_side(&s), None);
+        let mut cold = Session::new(solidcraft_doc::Document::from_json(&saved).unwrap());
+        grown_lies_at(&cold, 18.0, "opened again");
+        edit_ruled(&mut cold, json!({"distance": "12 mm"}));
+        // The same two edges, picked at other places on them, are the same list.
+        edit_ruled(&mut cold, json!({"edges": [[5, 20, 20], [20, 5, 20]]}));
+        assert_eq!(ruled_side(&cold), None);
+        grown_lies_at(&cold, 18.0, "12 wide");
+        assert!((volume(&cold, "Wall") - corner_wall(false, 12.0)).abs() < 1e-6, "{}", volume(&cold, "Wall"));
+    }
+
+    /// #43662: the side is kept too where the strip is edited with the history rolled back past the
+    /// body it is made on, and in a part that is moved and turned, its edges picked where it is shown.
+    #[test]
+    fn a_ruled_strip_keeps_its_side_rolled_back_and_in_a_moved_part() {
+        let want = corner_wall(true, 10.0);
+        let mut s = Session::default();
+        ruled_block(&mut s, &[RULED_RIGHT]);
+        let all = s.doc.features.len();
+        run(&mut s, "timeline.roll_to", json!({"position": 0}));
+        edit_ruled(&mut s, json!({"edges": [RULED_BACK, RULED_RIGHT]}));
+        run(&mut s, "timeline.roll_to", json!({"position": all}));
+        assert!((volume(&s, "Wall") - want).abs() < 1e-6, "rolled back: {}, not {want}", volume(&s, "Wall"));
+        for active in ["root", "Part"] {
+            let (mut s, frame) = quarter_turned_part(|s| ruled_block(s, &[RULED_RIGHT]), active);
+            let params = ruled_up(json!([shown_at(&frame, RULED_BACK), shown_at(&frame, RULED_RIGHT)]));
+            run(&mut s, "timeline.redefine", json!({"feature": "Strip", "command": "surface.ruled", "params": params}));
+            let got = solidcraft_kernel::measure(&s.model.state().body("Wall").unwrap().body).unwrap().volume;
+            assert!((got - want).abs() < 1e-6, "with {active} active: {got}, not {want}");
+        }
     }
 
     /// A lip off the long edge of a skin lofted through three 3D sketch curves (at x = 0, 300 and

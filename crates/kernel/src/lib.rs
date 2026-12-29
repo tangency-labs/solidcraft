@@ -1221,6 +1221,7 @@ pub use surface_ruled::RuledCorners;
 pub use surface_ruled::RuledMode;
 pub use surface_ruled::ruled_far_handles;
 pub use surface_ruled::ruled_surface;
+pub use surface_ruled::ruled_chain_ways;
 pub use surface_ruled::ruled_surface_with;
 pub use surface_trim::ToNextEnd;
 pub use surface_trim::TrimKeep;

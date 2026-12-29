@@ -572,21 +572,34 @@ pub(crate) fn picked_chain(body: &Body, at: &[Vec3]) -> Result<(Chain, bool)> {
 /// [`picked_chain`] of rims: a pick where a seam meets a rim is the rim's ([`rim_for_seam`]), one
 /// where a sharp edge ends on a rim that closes there is that edge's ([`sharp_edge_at_rims_end`]).
 pub(crate) fn picked_rim_chain(body: &Body, at: &[Vec3]) -> Result<(Chain, bool)> {
+    let (chain, closed, _) = rim_chain_of_picks(body, at)?;
+    Ok((chain, closed))
+}
+
+/// [`picked_rim_chain`], with the edge each of `at` was taken to pick.
+pub(crate) fn rim_chain_of_picks(body: &Body, at: &[Vec3]) -> Result<(Chain, bool, Vec<usize>)> {
     let mut picked: Vec<usize> = Vec::with_capacity(at.len());
     for p in at {
         let e = edge_near(body, *p).ok_or_else(|| invalid(format!("no edge at {p}")))?;
         picked.push(rim_for_seam(body, e, *p));
     }
+    let taken: Vec<usize> = at
+        .iter()
+        .zip(&picked)
+        .map(|(p, &e)| {
+            // A rim another pick takes too is meant, wherever this one lies on it.
+            let alone = picked.iter().filter(|&&other| other == e).count() == 1;
+            if alone { sharp_edge_at_rims_end(body, e, *p).unwrap_or(e) } else { e }
+        })
+        .collect();
     let mut edges: Vec<usize> = Vec::new();
-    for (p, &e) in at.iter().zip(&picked) {
-        // A rim another pick takes too is meant, wherever this one lies on it.
-        let alone = picked.iter().filter(|&&other| other == e).count() == 1;
-        let e = if alone { sharp_edge_at_rims_end(body, e, *p).unwrap_or(e) } else { e };
+    for &e in &taken {
         if !edges.contains(&e) {
             edges.push(e);
         }
     }
-    chained(body, edges)
+    let (chain, closed) = chained(body, edges)?;
+    Ok((chain, closed, taken))
 }
 
 /// The edge a pick at `p` means instead of `rim`, the edge found there: where `rim` closes on itself
