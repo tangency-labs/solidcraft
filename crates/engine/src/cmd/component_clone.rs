@@ -2762,7 +2762,8 @@ fn transfer_into_copy(kind: &mut FeatureKind, components: &BTreeMap<u64, u64>, o
 
 /// A Mirror or Pattern copies each body where the placement it was picked at shows it: the copied
 /// feature names the same placement inside the copy (`copied`), and so do a pattern's left-out
-/// copies, which name their body by it. A body that isn't copied (not in `bodies`) stays at its
+/// copies, which name their body by it, also a body the pattern doesn't pick: one another pattern it
+/// copies picks, or one it picked before. A body that isn't copied (not in `bodies`) stays at its
 /// placement. So does a body picked at a placement outside the copy, which then no longer shows it: the
 /// copied feature says so when it is built.
 fn picked_placements_into_copy(
@@ -2773,12 +2774,16 @@ fn picked_placements_into_copy(
 ) {
     let (FeatureKind::Mirror { bodies: picked, .. } | FeatureKind::Pattern { bodies: picked, .. }) = old else { return };
     let (FeatureKind::Mirror { placements, .. } | FeatureKind::Pattern { placements, .. }) = &mut *kind else { return };
-    let mut carried: Vec<(&String, Vec<u64>, Vec<u64>)> = Vec::new();
+    // A left-out copy with no path may be of a body picked at the design's own root or without a placement.
+    let mut at_root: BTreeSet<&str> = BTreeSet::new();
     for (body, path) in picked.iter().zip(placements.iter_mut()) {
         if let Some(body) = bodies.get(body.as_ref())
             && let Some(new) = copied(path)
         {
-            carried.push((body, std::mem::replace(path, new.clone()), new));
+            if path.is_empty() {
+                at_root.insert(body);
+            }
+            *path = new;
         }
     }
     let FeatureKind::Pattern { pattern, .. } = kind else { return };
@@ -2787,9 +2792,11 @@ fn picked_placements_into_copy(
     | solidcraft_doc::PatternKind::Path { skip_members, .. }) = pattern;
     for member in skip_members {
         if let solidcraft_doc::PatternMemberKey::Stable(solidcraft_doc::PatternMemberIdentity::Body { body, path }) = &mut member.2
-            && let Some((_, _, new)) = carried.iter().find(|(name, old, _)| **name == body.0 && old == path)
+            && bodies.values().any(|new| *new == body.0)
+            && (!path.is_empty() || at_root.contains(body.0.as_str()))
+            && let Some(new) = copied(path)
         {
-            path.clone_from(new);
+            *path = new;
         }
     }
 }

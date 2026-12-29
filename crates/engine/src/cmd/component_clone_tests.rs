@@ -1634,6 +1634,64 @@ fn paste_new_copies_a_mirror_or_pattern_of_a_body_of_a_component_inside() {
     }
 }
 
+/// A pattern that leaves out a copy of the block of a component inside it, and doesn't pick that block
+/// itself (#44259): it copies the row of blocks and pins another pattern makes, or it no longer picks the
+/// block. Paste New names the left-out copy by the copy's own block. The first was refused: the copy
+/// had one block too many. Three blocks of 12,000 and four pins of 1,000, or one block and two pins.
+#[test]
+fn paste_new_takes_left_out_copies_along_where_the_pattern_does_not_pick_their_body() {
+    use solidcraft_doc::{FeatureKind, PatternKind, PatternMemberIdentity, PatternMemberKey};
+    for (of_a_pattern, total) in [(true, 40000.0), (false, 14000.0)] {
+        let mut s = Session::default();
+        let sub = component(&mut s, "Sub");
+        let part = run(&mut s, "component.create", json!({"name":"Part","parent":"Sub"}))["component"].as_u64().unwrap();
+        run(&mut s, "solid.box", json!({"corner":[0,0,0],"length":40,"width":30,"height":10,"body_name":"Block"}));
+        run(&mut s, "solid.box", json!({"corner":[0,0,20],"length":10,"width":10,"height":10,"body_name":"Pin","operation":"new"}));
+        run(&mut s, "component.activate", json!({"component":sub}));
+        let mut row = json!({"bodies":["Block","Pin"],"dir1":[1,0,0],"count1":2,"spacing1":60,"name":"Row"});
+        if of_a_pattern {
+            run(&mut s, "solid.pattern.rectangular", row);
+            let rows = json!({"features":["Row"],"dir1":[0,1,0],"count1":2,"spacing1":50,"skip_members":[[2,"Row",0]]});
+            run(&mut s, "solid.pattern.rectangular", rows);
+        } else {
+            let markers = s.pattern_markers("solid.pattern.rectangular", &row).unwrap();
+            let of_block =
+                |key: &PatternMemberKey| matches!(key, PatternMemberKey::Stable(PatternMemberIdentity::Body { body, .. }) if body.0 == "Block");
+            row["skip_members"] = json!([markers.iter().find(|m| of_block(&m.member.2)).unwrap().member]);
+            let id = run(&mut s, "solid.pattern.rectangular", row)["feature"].as_u64().unwrap();
+            // As an edit that picks the pin alone leaves it.
+            let FeatureKind::Pattern { bodies, placements, .. } = &mut s.doc_mut().feature_mut(id).unwrap().kind else { panic!("a pattern") };
+            bodies.remove(0);
+            placements.remove(0);
+            s.refresh();
+        }
+        let left_out = |s: &Session, component: u64| -> Vec<Vec<u64>> {
+            let kinds = s.doc.features.iter().filter(|f| f.component == component).map(|f| &f.kind);
+            kinds
+                .flat_map(|kind| match kind {
+                    FeatureKind::Pattern { pattern: PatternKind::Rectangular { skip_members, .. }, .. } => skip_members.as_slice(),
+                    _ => &[],
+                })
+                .map(|member| match &member.2 {
+                    PatternMemberKey::Stable(PatternMemberIdentity::Body { path, .. }) => path.clone(),
+                    other => panic!("{other:?}"),
+                })
+                .collect()
+        };
+        let own = vec![s.doc.occurrence_of(sub).unwrap().id, s.doc.occurrence_of(part).unwrap().id];
+        assert_eq!(left_out(&s, sub), [own.clone()]);
+        near(volume(&mut s, sub), total);
+
+        run(&mut s, "component.activate", json!({"component":0}));
+        let new = copy(&mut s, sub)["component"].as_u64().unwrap();
+        assert!(s.model.results.iter().all(|r| r.error.is_none()));
+        let inside = s.doc.occurrences.iter().find(|o| o.parent == new).unwrap().id;
+        assert_eq!(left_out(&s, new), [vec![s.doc.occurrence_of(new).unwrap().id, inside]]);
+        assert_eq!(left_out(&s, sub), [own]);
+        near(volume(&mut s, new), total);
+    }
+}
+
 /// A Mirror across a face of `Jig`, a box outside the component (#44259). Paste New builds the copy and
 /// says it still uses that face, as for a sketch on one. Into another design it is refused by the jig's
 /// name, also where a box of that name was made the same way: the copy would follow that one.
