@@ -944,3 +944,23 @@ fn a_turned_copy_saved_by_0_69_0_keeps_its_turn_point() {
     assert_x(&s, "A", [280.0, 320.0]);
     assert_x(&s, &copy, [120.0, 160.0]);
 }
+
+/// A turn about an edge made without an `origin` turns about where the edge was once the feature
+/// that made it is suppressed, as its warning says, not about the design's origin.
+#[test]
+fn a_turn_given_no_origin_stays_about_where_its_lost_edge_was() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 3, "width": 3, "height": 3, "corner": [4, 4, 40], "body_name": "Nub"}));
+    let post = run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 6, "corner": [25, 5, 10], "body_name": "Post"}));
+    run(&mut s, "solid.move", json!({"bodies": ["Nub"], "about": {"edge": [25, 5, 13]}, "axis": [0, 0, 1], "angle": "90 deg"}));
+    let nub = |s: &Session| {
+        let b = s.model.state().body("Nub").expect("Nub is in the model").mesh().bounds();
+        (b.min, b.max)
+    };
+    let turned = nub(&s);
+    assert!(same_box(turned, (Vec3::new(23.0, -16.0, 40.0), Vec3::new(26.0, -13.0, 43.0))), "{turned:?}");
+    run(&mut s, "timeline.suppress", json!({"feature": post["feature"]}));
+    assert!(same_box(nub(&s), turned), "{:?} vs {turned:?}", nub(&s));
+    let warning = move1_notes(&s).1.expect("the move says its edge was not found");
+    assert!(warning.contains("the edge this turn was picked on was not found"), "{warning}");
+}
