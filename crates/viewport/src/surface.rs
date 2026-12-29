@@ -19,6 +19,7 @@ pub struct OpaqueSurface {
     dielectric_ior: f64,
     clear_coat: Option<crate::clear_coat::ClearCoat>,
     metal_energy_compensation: bool,
+    shadow_only: bool,
     flakes: Flakes,
 }
 
@@ -80,7 +81,27 @@ impl OpaqueSurface {
         if !dielectric_ior.is_finite() || !(1.0..=3.0).contains(&dielectric_ior) {
             return Err(SurfaceError::DielectricIor);
         }
-        Ok(Self { base_color, metallic, roughness, dielectric_ior, clear_coat: None, metal_energy_compensation: false, flakes: Flakes::None })
+        Ok(Self {
+            base_color,
+            metallic,
+            roughness,
+            dielectric_ior,
+            clear_coat: None,
+            metal_energy_compensation: false,
+            shadow_only: false,
+            flakes: Flakes::None,
+        })
+    }
+
+    /// This surface, of which the camera only sees the shadows that fall on it. For render stage
+    /// panels; never serialized into a document appearance.
+    pub fn keeping_only_the_shadow(mut self) -> Self {
+        self.shadow_only = true;
+        self
+    }
+    /// Whether the camera only sees the shadows on this surface.
+    pub fn is_shadow_only(self) -> bool {
+        self.shadow_only
     }
 
     /// Runtime metallic flakes under the clear coat; never serialized into a document appearance.

@@ -13,15 +13,9 @@ use solidcraft_viewport::surface::OpaqueSurface;
 use std::{collections::BTreeSet, fmt, sync::Arc};
 
 pub const MAX_STAGE_PANELS: usize = 32;
-const PANEL: &str = "__render_stage__/";
-const SHADOW_ONLY: &str = "__render_stage__/shadow_only/";
-/// Whether a captured body is a panel that only keeps the shadow.
-pub fn is_shadow_only(body: &str) -> bool {
-    body.starts_with(SHADOW_ONLY)
-}
 /// Refuses a scene with a panel that only keeps the shadow, for the renderers that would draw it.
 pub fn refuse_shadow_only(scene: &ProductScene) -> Result<()> {
-    if scene.meshes.iter().any(|body| is_shadow_only(&body.name)) {
+    if scene.meshes.iter().filter_map(|body| body.surface).any(OpaqueSurface::is_shadow_only) {
         return Err(invalid("a ground that only keeps the shadow needs GPU path tracing"));
     }
     Ok(())
@@ -45,11 +39,6 @@ pub struct StagePanel {
     pub shadow_only: bool,
 }
 impl StagePanel {
-    /// The name of the body that stands for the panel in the captured scene.
-    fn body_name(&self) -> String {
-        // A panel's id has no slash, so no plain panel can have a shadow-only panel's name.
-        format!("{}{}", if self.shadow_only { SHADOW_ONLY } else { PANEL }, self.id)
-    }
     pub fn validate(&self) -> Result<()> {
         let (u, vv) = (v(self.half_u_mm), v(self.half_v_mm));
         let (ul, vl) = (u.len(), vv.len());
@@ -121,6 +110,7 @@ impl StagePanel {
         let vv = v(self.half_v_mm);
         let normal = u.cross(vv).normalized().ok_or_else(|| invalid("degenerate stage panel"))?;
         let surface = OpaqueSurface::new(v(self.reflectance_linear), 0.0, 1.0, 1.0).map_err(|e| invalid(e.to_string()))?;
+        let surface = if self.shadow_only { surface.keeping_only_the_shadow() } else { surface };
         let mut mesh = Mesh::default();
         mesh.positions.try_reserve_exact(4).map_err(|_| invalid("could not reserve stage vertices"))?;
         mesh.normals.try_reserve_exact(4).map_err(|_| invalid("could not reserve stage normals"))?;
@@ -134,7 +124,7 @@ impl StagePanel {
         // used as an additional multiplier by PBR consumers.
         let color = self.reflectance_linear.map(solidcraft_color::srgb::encode8);
         Ok(ProductMesh {
-            name: self.body_name(),
+            name: format!("__render_stage__/{}", self.id),
             mesh: Arc::new(mesh),
             color,
             opacity: 1.0,
@@ -200,7 +190,7 @@ impl Stage {
         addition.try_reserve_exact(self.len()).map_err(|_| invalid("could not reserve passive stage"))?;
         for panel in &self.0 {
             cancel.check()?;
-            let name = panel.body_name();
+            let name = format!("__render_stage__/{}", panel.id);
             for (body, bounds) in scene.meshes.iter().zip(&bounds) {
                 cancel.check()?;
                 if body.name == name {
@@ -298,14 +288,17 @@ mod tests {
         assert!(stage.append_to(&mut scene, &token).is_err());
     }
     #[test]
-    fn a_shadow_only_panel_is_known_by_its_body_and_refused_where_it_would_be_drawn() {
+    fn a_shadow_only_panel_is_known_by_its_surface_and_refused_where_it_would_be_drawn() {
         for shadow_only in [false, true] {
             let stage = Stage::new(vec![StagePanel { id: "shadow_only".into(), shadow_only, ..panel() }]).unwrap();
             let mut scene = ProductScene { meshes: vec![], bounds: Aabb3::EMPTY };
             stage.append_to(&mut scene, &CancelToken::default()).unwrap();
-            assert_eq!((stage.has_shadow_only(), is_shadow_only(&scene.meshes[0].name)), (shadow_only, shadow_only));
+            let kept = scene.meshes[0].surface.unwrap().is_shadow_only();
+            assert_eq!((stage.has_shadow_only(), kept), (shadow_only, shadow_only));
             assert_eq!(refuse_shadow_only(&scene).is_err(), shadow_only);
-            assert!(stage.append_to(&mut scene, &CancelToken::default()).is_err(), "the same panel twice");
+            // A part's name is the user's, so no name makes a shadow-only panel of it (#33454).
+            scene.meshes[0].name = "__render_stage__/shadow_only/part".into();
+            assert_eq!(refuse_shadow_only(&scene).is_err(), shadow_only);
         }
     }
     #[test]

@@ -461,6 +461,14 @@ fn set_settings(s: &mut Session, params: &Value) -> Result<Value> {
 }
 
 fn patched_settings(s: &Session, name: &str, set: &Value, cmd: &str) -> Result<RenderSetup> {
+    let setup = patched_before_checks(s, name, set, cmd)?;
+    setup.validate().map_err(|e| bad(cmd, e.to_string()))?;
+    Ok(setup)
+}
+
+/// The patched setup, not yet validated: for a command that still replaces the part of it the
+/// rest may not go with, as a new stage does. It validates the setup once that part is in.
+fn patched_before_checks(s: &Session, name: &str, set: &Value, cmd: &str) -> Result<RenderSetup> {
     RenderSettings::validate_name(name).map_err(|e| bad(cmd, e.to_string()))?;
     // A RenderSetup has `SETUP_FIELDS`, including surfaces, optics, coats and stage; the published
     // schemas list the same fields. Bound the patch by them; decoding below still rejects any
@@ -475,9 +483,7 @@ fn patched_settings(s: &Session, name: &str, set: &Value, cmd: &str) -> Result<R
     for (key, value) in patch {
         object.insert(key.clone(), value.clone());
     }
-    let setup: RenderSetup = serde_json::from_value(value).map_err(|e| bad(cmd, e.to_string()))?;
-    setup.validate().map_err(|e| bad(cmd, e.to_string()))?;
-    Ok(setup)
+    serde_json::from_value(value).map_err(|e| bad(cmd, e.to_string()))
 }
 
 /// Commands that take something out of a saved setup refuse a name that is not one, instead of

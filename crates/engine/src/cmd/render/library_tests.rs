@@ -624,6 +624,15 @@ fn shadow_only_ground_is_saved_and_needs_gpu_path_tracing() {
     let switched = s.execute("render.settings.set", &json!({"name":"Shadow","set":cpu})).unwrap_err().to_string();
     assert!(switched.contains("needs GPU path tracing"), "{switched}");
     assert_eq!(s.doc.to_json(), before);
+    // A new stage and the CPU raytracer may come in one call, and so may the stage's removal.
+    for (command, more) in [("render.stage.ground", json!({"replace_stage":true})), ("render.stage.clear", json!({}))] {
+        let mut request = json!({"name":"Shadow","set":cpu});
+        request.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        s.execute(command, &request).unwrap();
+        assert!(!s.doc.render.setups["Shadow"].stage.has_shadow_only());
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(s.doc.render.setups["Shadow"], setup);
+    }
     // A ground saved again without it is an ordinary one, which the CPU raytracer takes.
     s.execute("render.stage.ground", &json!({"name":"Shadow","replace_stage":true})).unwrap();
     assert!(!s.doc.render.setups["Shadow"].stage.has_shadow_only());

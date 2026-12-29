@@ -50,17 +50,33 @@ pub(super) fn snapshot(app: &SolveApp) -> Result<RenderSetup, String> {
     snapshot_with_lens_override(app, None)
 }
 
+/// The setup for a command that replaces or removes the stage: a stage that doesn't go with the
+/// chosen method must not stand in the way of its own correction (#33454).
+pub(super) fn snapshot_for_new_stage(app: &SolveApp) -> Result<RenderSetup, String> {
+    let setup = draft(app)?;
+    let mut cleared = setup.clone();
+    cleared.stage = Default::default();
+    snapshot_checks(app)?;
+    validate_snapshot(app, cleared)?;
+    Ok(setup)
+}
+
 /// Validate a prospective lens edit without changing the live draft first. In particular,
 /// removing an authored lens remains possible after navigating to orthographic.
 pub(super) fn snapshot_with_lens(app: &SolveApp, lens: Option<solidcraft_engine::render::job::ThinLens>) -> Result<RenderSetup, String> {
     snapshot_with_lens_override(app, Some(lens))
 }
 
-fn snapshot_with_lens_override(app: &SolveApp, lens: Option<Option<solidcraft_engine::render::job::ThinLens>>) -> Result<RenderSetup, String> {
+fn snapshot_checks(app: &SolveApp) -> Result<(), String> {
     cpu::validate_progressive_image(app)?;
     if has_unportable_bindings(app) {
         return Err(tr!(app, "render.setup_runtime_unsupported").to_string());
     }
+    Ok(())
+}
+
+fn snapshot_with_lens_override(app: &SolveApp, lens: Option<Option<solidcraft_engine::render::job::ThinLens>>) -> Result<RenderSetup, String> {
+    snapshot_checks(app)?;
     let mut setup = draft(app)?;
     if let Some(lens) = lens {
         match &mut setup.job {

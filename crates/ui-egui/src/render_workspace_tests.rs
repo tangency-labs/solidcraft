@@ -547,6 +547,19 @@ fn environment_editor_controls_commit_one_undo_each_and_refuse_hostile_edits() {
         assert_eq!(h.app.session.doc.render.setups[&name].stage.has_shadow_only(), method == "gpu_path");
         environment::commit_ground(&mut h.app, false, ground.clone()).unwrap();
     }
+    // Switched to the CPU, a saved catcher can still be replaced or removed there.
+    for enabled in [true, false] {
+        let name = h.app.render_workspace.view.name.clone();
+        h.app.run("render.settings.set", json!({"name":name,"set":{"stage":[],"job":{"method":"gpu_path","options":{}}}})).unwrap();
+        setups::load(&mut h.app);
+        environment::commit_ground(&mut h.app, true, ground.clone()).unwrap();
+        h.app.render_workspace.view.method = ImageMethod::CpuRaytrace;
+        assert!(setups::snapshot(&h.app).is_err(), "it can't be rendered or saved as it is");
+        environment::commit_ground(&mut h.app, enabled, ground.clone()).unwrap();
+        let setup = &h.app.session.doc.render.setups[&name];
+        assert!(matches!(setup.job, Some(solidcraft_engine::doc::render_settings::RenderJob::CpuRaytrace { .. })));
+        assert_eq!((setup.stage.is_empty(), setup.stage.has_shadow_only()), (!enabled, false));
+    }
     let before = h.app.session.doc.clone();
     let undo = h.app.session.undo.len();
     for request in [json!({"rotation_deg":1e300}), json!({"intensity":-1}), json!({"rotation_deg":"NaN"}), json!(null), json!([])] {

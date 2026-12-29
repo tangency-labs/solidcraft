@@ -143,15 +143,15 @@ fn opaque_aging_changes_transport_but_disabled_layers_and_passive_stage_are_exac
     assert_eq!(render(sphere(white()), aging), render(sphere(white()), Default::default()), "passive stages are not aged implicitly");
 }
 
-/// The picture of a unit ball 0.5 mm above a panel, seen at `target` under a slope of `pitch`.
+/// The picture of a scene (a unit ball) 0.5 mm above a panel, seen at `target` under a slope of `pitch`.
 fn ball_over_panel(
     executor: &Executor,
+    mut scene: ProductScene,
     shadow_only: bool,
     (target, pitch): (Vec3, f64),
     transparent_background: bool,
     lighting: solidcraft_render::job::StudioLighting,
 ) -> Vec<u8> {
-    let mut scene = sphere(white());
     let panel = solidcraft_render::stage::StagePanel {
         id: "ground".into(),
         center_mm: [0.0, 0.0, -1.5],
@@ -187,7 +187,7 @@ fn a_shadow_only_panel_shows_how_much_light_is_taken_away_and_nothing_else() {
     let below_ball = (Vec3::new(0.0, 0.0, -1.5), 0.3);
     let far_away = (Vec3::new(25.0, 0.0, -1.5), 0.3);
     let alpha = |place, lighting| {
-        let picture = ball_over_panel(&executor, true, place, true, lighting);
+        let picture = ball_over_panel(&executor, sphere(white()), true, place, true, lighting);
         assert!(picture.as_chunks::<4>().0.iter().all(|p| p[3] == 0 || p[..3] == [0; 3]), "a shadow has no colour of its own");
         picture.as_chunks::<4>().0.iter().map(|p| f64::from(p[3]) / 255.0).sum::<f64>() / 64.0
     };
@@ -196,13 +196,59 @@ fn a_shadow_only_panel_shows_how_much_light_is_taken_away_and_nothing_else() {
     assert!(alpha(far_away, sky) < 0.01);
     assert_eq!((alpha(below_ball, lamp), alpha(far_away, lamp)), (1.0, 0.0));
     // On a drawn background the light part of the ground is that very colour, and the full shadow black.
-    let drawn = |place| ball_over_panel(&executor, true, place, false, lamp);
+    let drawn = |place| ball_over_panel(&executor, sphere(white()), true, place, false, lamp);
     assert!(drawn(far_away).as_chunks::<4>().0.iter().all(|p| *p == [10, 20, 30, 255]));
     assert!(drawn(below_ball).as_chunks::<4>().0.iter().all(|p| *p == [0, 0, 0, 255]));
     // From below, the ground does not hide the ball; and the ball itself looks as it does over an ordinary ground.
-    let ball = |shadow_only, pitch| ball_over_panel(&executor, shadow_only, (Vec3::ZERO, pitch), true, sky);
+    let ball = |shadow_only, pitch| ball_over_panel(&executor, sphere(white()), shadow_only, (Vec3::ZERO, pitch), true, sky);
     assert!(ball(true, -1.2).as_chunks::<4>().0.iter().all(|p| p[3] == 255 && p[0] > 60));
     assert_eq!(ball(true, 1.2), ball(false, 1.2));
+}
+
+/// #33454: the shadow is the share of the light, also under a light whose samples differ a lot
+/// and through glass that takes one colour only.
+#[test]
+fn a_shadow_only_panel_weighs_uneven_light_and_its_colour() {
+    use solidcraft_render::job::{AreaLight, AreaLights, DirectionalLightOptions, DirectionalLights, StudioLighting};
+    let Some(executor) = executor() else { return };
+    let below_ball = (Vec3::new(0.0, 0.0, -1.5), 0.3);
+    let alpha = |scene, lighting| {
+        let picture = ball_over_panel(&executor, scene, true, below_ball, true, lighting);
+        picture.as_chunks::<4>().0.iter().map(|p| f64::from(p[3]) / 255.0).sum::<f64>() / 64.0
+    };
+    // A long light card, then a small one high up: the first is drawn by direction, the second by
+    // its points. The share is added up here over a fine grid of the card.
+    for (half_long, half_short, height) in [(80.0, 4.0, 4.0), (4.0, 2.0, 9.0)] {
+        let card = AreaLight { center: [0.0, 0.0, height - 1.5], u: [0.0, half_short, 0.0], v: [half_long, 0.0, 0.0], radiance: [2.0; 3] };
+        let (mut all, mut blocked) = (0.0, 0.0);
+        for i in 0..4000 {
+            for j in 0..200 {
+                let x = half_long * ((f64::from(i) + 0.5) / 2000.0 - 1.0);
+                let y = half_short * ((f64::from(j) + 0.5) / 100.0 - 1.0);
+                let squared = x * x + y * y + height * height;
+                let light = 1.0 / (squared * squared);
+                all += light;
+                // The ball's middle is 1.5 above the point, its radius 1.
+                if 2.25 * (x * x + y * y) / squared < 1.0 {
+                    blocked += light;
+                }
+            }
+        }
+        let shadow = alpha(sphere(white()), StudioLighting { area_lights: AreaLights::new(&[card]).unwrap(), ..Default::default() });
+        assert!((shadow - blocked / all).abs() < 0.03, "{shadow} instead of {}", blocked / all);
+    }
+    let lamp = |color| {
+        let light = DirectionalLightOptions { direction: [0.0, 0.0, 1.0], color, intensity: 1.0 };
+        StudioLighting { directional_lights: DirectionalLights::new(&[light]).unwrap(), ..Default::default() }
+    };
+    let glass = || {
+        let mut scene = sphere(OpaqueSurface::new(Vec3::new(1.0, 1.0, 1.0), 0.0, 0.5, 1.0).unwrap());
+        let takes_red = solidcraft_render::transmission::Transmission::new(Vec3::new(9.0, 0.0, 0.0), Some(1.0)).unwrap();
+        scene.meshes[0].transmission = Some(takes_red.with_shadow_transmission(true));
+        scene
+    };
+    let (red, green) = (alpha(glass(), lamp([1.0, 0.0, 0.0])), alpha(glass(), lamp([0.0, 1.0, 0.0])));
+    assert!(red > 0.99 && green < 0.01, "{red} {green}");
 }
 
 #[test]

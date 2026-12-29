@@ -56,7 +56,7 @@ pub(super) fn ground(s: &mut Session, params: &Value) -> Result<Value> {
     if !input.replace_stage && s.doc.render.setups.get(&input.name).is_some_and(|setup| !setup.stage.is_empty()) {
         return Err(bad(command, "existing stage requires replace_stage: true"));
     }
-    let mut setup = super::patched_settings(s, &input.name, &input.set, command)?;
+    let mut setup = super::patched_before_checks(s, &input.name, &input.set, command)?;
     if !matches!(setup.job, Some(RenderJob::CpuRaytrace { .. } | RenderJob::GpuPath { .. })) {
         return Err(bad(command, "ground requires an explicit CPU raytrace or GPU path setup"));
     }
@@ -85,15 +85,17 @@ pub(super) fn ground(s: &mut Session, params: &Value) -> Result<Value> {
         shadow_only: input.shadow_only,
     }])
     .map_err(|e| bad(command, e.to_string()))?;
+    setup.validate().map_err(|e| bad(command, e.to_string()))?;
     apply(&mut scene, &setup, command)?;
     reply(command, save(s, input.name, setup, command)?)
 }
 pub(super) fn clear(s: &mut Session, params: &Value) -> Result<Value> {
     let command = "render.stage.clear";
     let input: ClearParams = serde_json::from_value(params.clone()).map_err(|e| bad(command, e.to_string()))?;
-    let mut setup = super::patched_settings(s, &input.name, &input.set, command)?;
+    let mut setup = super::patched_before_checks(s, &input.name, &input.set, command)?;
     super::require_saved_setup(s, &input.name, command)?;
     setup.stage = Stage::default();
+    setup.validate().map_err(|e| bad(command, e.to_string()))?;
     reply(command, save(s, input.name, setup, command)?)
 }
 
@@ -109,7 +111,7 @@ pub(super) fn backdrop(s: &mut Session, params: &Value) -> Result<Value> {
     if !input.replace_stage && s.doc.render.setups.get(&input.name).is_some_and(|p| !p.stage.is_empty()) {
         return Err(bad(command, "existing stage requires replace_stage: true"));
     }
-    let mut setup = super::patched_settings(s, &input.name, &input.set, command)?;
+    let mut setup = super::patched_before_checks(s, &input.name, &input.set, command)?;
     if !matches!(setup.job, Some(RenderJob::CpuRaytrace { .. } | RenderJob::GpuPath { .. })) {
         return Err(bad(command, "physical backgrounds require an explicit raytrace setup"));
     }
@@ -178,6 +180,7 @@ pub(super) fn backdrop(s: &mut Session, params: &Value) -> Result<Value> {
         shadow_only: false,
     });
     setup.stage = Stage::new(panels).map_err(|e| bad(command, e.to_string()))?;
+    setup.validate().map_err(|e| bad(command, e.to_string()))?;
     apply(&mut scene, &setup, command)?;
     let mut result = save(s, input.name, setup, command)?;
     result.geometry_kind = Some(

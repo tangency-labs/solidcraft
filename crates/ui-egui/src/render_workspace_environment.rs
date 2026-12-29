@@ -783,7 +783,7 @@ fn ground_values(app: &SolveApp, setup: &RenderSetup) -> Ground {
 }
 
 pub(super) fn commit_ground(app: &mut SolveApp, enabled: bool, value: Ground) -> Result<(), String> {
-    let set = setups::snapshot(app)?;
+    let set = setups::snapshot_for_new_stage(app)?;
     // Another method has no checkbox for it, and would draw the ground.
     let shadow_only = value.shadow_only && matches!(set.job, Some(RenderJob::GpuPath { .. }));
     let request = if enabled {
@@ -811,7 +811,7 @@ struct StageRemoval {
 }
 
 pub(super) fn request_stage_removal(app: &SolveApp, ctx: &egui::Context) {
-    if let Ok(set) = setups::snapshot(app) {
+    if let Ok(set) = setups::snapshot_for_new_stage(app) {
         ctx.data_mut(|data| {
             data.insert_temp(
                 egui::Id::unique("render_remove_stage"),
@@ -832,7 +832,7 @@ pub(super) fn stage_confirmation(app: &mut SolveApp, ctx: &egui::Context) {
     if pending.revision != app.session.revision
         || pending.name != app.render_workspace.view.name
         || !Weak::ptr_eq(&pending.document, &Arc::downgrade(&app.session.doc))
-        || setups::snapshot(app).as_ref() != Ok(&pending.set)
+        || setups::snapshot_for_new_stage(app).as_ref() != Ok(&pending.set)
     {
         ctx.data_mut(|data| data.remove::<StageRemoval>(id));
         return;
@@ -860,7 +860,7 @@ pub(super) fn stage_confirmation(app: &mut SolveApp, ctx: &egui::Context) {
 fn ground(app: &mut SolveApp, ui: &mut egui::Ui) {
     let title = tr!(app, "render.environment.ground").to_string();
     ui_kit::section(ui, "render_environment_ground", &title, true, |ui| {
-        let snapshot = setups::snapshot(app);
+        let snapshot = setups::snapshot_for_new_stage(app);
         let id = ui.scope_id().with(("ground-form", Arc::as_ptr(&app.session.doc), app.session.revision, &app.render_workspace.view.name));
         let mut form = ui.data_mut(|data| data.get_temp::<GroundForm>(id)).unwrap_or_else(|| GroundForm {
             value: snapshot.as_ref().map(|set| ground_values(app, set)).unwrap_or(Ground {
@@ -933,7 +933,8 @@ fn ground(app: &mut SolveApp, ui: &mut egui::Ui) {
             }
         });
         ui.data_mut(|data| data.insert_temp(id, form));
-        if let Err(error) = snapshot {
+        // Says too why a stage that can still be replaced here doesn't go with the method.
+        if let Err(error) = setups::snapshot(app) {
             ui_kit::text(ui, &error, ui_kit::Text::Note("render:environment:ground-unavailable"));
         }
     });
