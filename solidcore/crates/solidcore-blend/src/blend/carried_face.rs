@@ -482,7 +482,7 @@ fn end_trace(
 
 /// How far from 1 the cosine between two faces' normals may be for one to run on smoothly into
 /// the other: half the kernel's angle tolerance (0.25 degrees).
-const SMOOTH: f64 = 1e-5;
+pub(crate) const SMOOTH: f64 = 1e-5;
 
 /// How far apart, as a part of the body's size, two points may lie to be equally far from the
 /// edge for [`ends_in_turn`]: a round's contact line is fitted, not exact.
