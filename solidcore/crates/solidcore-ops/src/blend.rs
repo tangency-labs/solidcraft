@@ -135,7 +135,7 @@ use crate::body::{
 use crate::error::{reads_alike, status};
 use crate::session::{answer, measure_body, measure_body_taken, read_body, read_held, with_body};
 use crate::tangent::Chain;
-use crate::{Error, FitKind, RefusedAt, Result, RoomReason, Unblendable};
+use crate::{Error, FitKind, RefusedAt, Result, RoomReason, Unblendable, UncertifiedWhy};
 
 mod apex_cone;
 mod attempt_features;
@@ -760,6 +760,15 @@ pub enum Refusal {
     },
     /// [`Error::NoRoom`]: larger than its faces allow, unsized.
     NoRoom,
+    /// [`Error::SetbackUncertified`]: a corner no setback is certified to build.
+    SetbackUncertified {
+        /// The corner's vertex index; `None` where the vertex is no longer the body's.
+        vertex: Option<usize>,
+        /// The corner's point, where the kernel's session notes it.
+        at: Option<[f64; 3]>,
+        /// Which test ruled the setbacks out.
+        why: UncertifiedWhy,
+    },
     /// [`Error::NoRoomBecause`]: larger than its faces allow, unsized, with the kernel's reason
     /// and its statement of it, and where it was refused.
     NoRoomBecause {
@@ -817,6 +826,9 @@ impl From<Refusal> for Error {
                 rails_cross,
             },
             Refusal::NoRoom => Error::NoRoom,
+            Refusal::SetbackUncertified { vertex, at, why } => {
+                Error::SetbackUncertified { vertex, at, why }
+            }
             Refusal::NoRoomBecause {
                 kind,
                 why,
@@ -913,8 +925,10 @@ impl SessionRefusal {
 ///   distance ([`FilletSession::chamfer_fit`]), or an unsized refusal (below) where it
 ///   cannot be read so.
 /// - Otherwise, a vertex no corner kind handles (noted by the corners step, `call.corner`, or
-///   by the failing step) is [`Error::CornerUnsupported`]; any other blend too large is
-///   [`Error::NoRoomBecause`] where the kernel gives its reason (with a round's note of it in
+///   by the failing step) is [`Error::CornerUnsupported`]; a corner no setback is certified to
+///   build (the kernel's `BlendRefusal::SetbackUncertified` or `SetbackUncertifiedWithinRails`)
+///   is [`Error::SetbackUncertified`] with its vertex, its point and the cause; any other blend
+///   too large is [`Error::NoRoomBecause`] where the kernel gives its reason (with a round's note of it in
 ///   the kernel's words, unless the size the session noted is not a number, and the edge the
 ///   session noted the refusal on, a point on the limiting face, else the point it noted, where
 ///   it notes them), else [`Error::NoRoom`] (solidcraft#32866).
@@ -1007,13 +1021,21 @@ fn session_refusal_in(
             });
         }
     }
+    let uncertified = uncertified_corner(names, &e);
+    let at = info.location.map(|p| [p.x, p.y, p.z]);
     match (
         blend_failure_unsized(info, e, call.corner)?,
+        uncertified,
         reason.and_then(room_reason),
     ) {
+        // the corner and the cause, which the kernel types
+        (Refusal::NoRoom, Some((vertex, why)), _) => Ok(SessionRefusal {
+            refusal: Refusal::SetbackUncertified { vertex, at, why },
+            edge: None,
+        }),
         // the kernel's reason, worded for what the blend's size measures, and where the
         // session noted the refusal (nothing where it noted none, `no_room_without_site`)
-        (Refusal::NoRoom, Some(why)) => {
+        (Refusal::NoRoom, None, Some(why)) => {
             let site = s.error_site();
             let noted_at = site.at.map(|p| [p.x, p.y, p.z]);
             Ok(SessionRefusal {
@@ -1040,11 +1062,39 @@ fn session_refusal_in(
                 edge: site.edge.map(solidcore::error::TargetEdge::id),
             })
         }
-        (refusal, _) => Ok(SessionRefusal {
+        (refusal, ..) => Ok(SessionRefusal {
             refusal,
             edge: None,
         }),
     }
+}
+
+/// The kernel's typed refusal of a corner no setback is certified to build: its vertex by its
+/// place in `names` (`None` for one the lists do not hold) and the cause. `None` for any other
+/// failure, and for a cause ops has no name for yet.
+fn uncertified_corner(names: Names<'_>, e: &SolidError) -> Option<(Option<usize>, UncertifiedWhy)> {
+    use solidcore::blend::blend_refusal::SetbackUncertifiedWhy;
+    let SolidError::BlendRefused { refusal, .. } = e else {
+        return None;
+    };
+    let (vertex, why) = match *refusal {
+        BlendRefusal::SetbackUncertified { vertex, why } => {
+            let why = match why {
+                SetbackUncertifiedWhy::ConcaveFill => UncertifiedWhy::ConcaveFill,
+                SetbackUncertifiedWhy::ConvexFill => UncertifiedWhy::ConvexFill,
+                SetbackUncertifiedWhy::PastRoom => UncertifiedWhy::PastRoom,
+                SetbackUncertifiedWhy::PieceHoldsEdge => UncertifiedWhy::PieceHoldsEdge,
+                SetbackUncertifiedWhy::SpringLeaves => UncertifiedWhy::SpringLeaves,
+                _ => return None,
+            };
+            (vertex, why)
+        }
+        BlendRefusal::SetbackUncertifiedWithinRails { vertex, reach } => {
+            (vertex, UncertifiedWhy::RailsReach { reach })
+        }
+        _ => return None,
+    };
+    Some((names.vertex(vertex), why))
 }
 
 /// A failure of the session as the operation's: the kernel's refusal of an edge, or of a
@@ -1079,7 +1129,8 @@ fn blend_failure(
 /// Not upstream (#16404): a failure that gives no other reason (an unsupported corner or step,
 /// a step of the executive failing, a bare status) where the corners step found a face beside a blended edge closing to a point
 /// is that face: no blend of any size fits there. A refusal that names its own reason (a blend
-/// too large, no room, a setback too short, or the picked chain's Mixed corner) keeps it.
+/// too large, no room, a setback too short, a corner no setback builds, or the picked chain's
+/// Mixed corner) keeps it.
 fn narrowed(s: &FilletSession<'_>, error: Error) -> Error {
     // The picked chain's zero-width cusp (#22151) takes precedence over a face
     // narrowing noted at another endpoint (#16404). Keep its reason and location;
@@ -4471,7 +4522,8 @@ const NO_COMMENT: &str = "<no comment>";
 /// one per edge, a size or setback not finite, positive and at most [`MAX_SIZE`];
 /// [`Error::Unsupported`] for setbacks on a chamfer; [`Error::SetbackTooLong`] for a setback that
 /// does not fit its corner's edges (the kernel's, naming the largest that does);
-/// [`Error::NoRoom`] for a blend larger than its faces allow; [`Error::TooLarge`] with the
+/// [`Error::SetbackUncertified`] for a corner that no setback is certified to build, with the
+/// cause; [`Error::NoRoom`] for a blend larger than its faces allow otherwise; [`Error::TooLarge`] with the
 /// largest size that builds, where the kernel finds it (a chamfer's as its distance);
 /// [`Error::CornerRefused`] for a setback at a vertex the kernel does not set back (its index
 /// among `setbacks`);
@@ -6277,12 +6329,7 @@ fn note_turns_ended(refused: Option<TurnRefused>) {
             note,
             failed,
         })),
-        Some(
-            turn @ TurnRefused {
-                refusal: Error::NoRoom,
-                ..
-            },
-        ) => TurnsEnded::ForWantOfRoom(Box::new(turn)),
+        Some(turn) if turn.refusal.is_no_room() => TurnsEnded::ForWantOfRoom(Box::new(turn)),
         _ => TurnsEnded::Otherwise,
     };
     TURNS_ENDED.with(|c| {
@@ -8461,7 +8508,9 @@ fn blend_routes(
         // corner opposite each other, with no face between them, where the corner of the two
         // could not be solved: they share no wall there, so one after the other, each ending as
         // it does alone. Two chamfers there are not turned: which goes first moves the other's
-        // bevel. Tried after every route above, so whatever one of them builds keeps its result
+        // bevel. Tried after every route above, so whatever one of them builds keeps its result.
+        // (tangency-labs/solidcraft#43494) The same for an inside edge opposite an outside one,
+        // which the corner refuses by name before it is solved: the outside one goes first
         Err(refused)
             if kind == Blend::Round
                 && in_turn == InTurn::No
@@ -8469,7 +8518,8 @@ fn blend_routes(
                 && setbacks.is_empty()
                 && edges.len() > 1
                 && (refused.is_generic_kernel_failure()
-                    || matches!(refused, Error::BlendFailed { .. }))
+                    || matches!(refused, Error::BlendFailed { .. })
+                    || refused_as_mixed_corner(&refused))
                 && !estimated_sizes() =>
         {
             let asked = Asked {
@@ -8483,9 +8533,11 @@ fn blend_routes(
             let note = crate::session::note();
             let failed = crate::session::failed_so_far();
             match crate::attempts::run_opt("ops.blend.touching_in_turns", || {
-                match touching_at_corners(body, order, edges)? {
-                    Some(CornerTouches { pairs, group }) => {
-                        crossing_in_turns(body, asked, kind, options, &pairs, Some(group))
+                let mixed = refused_as_mixed_corner(&refused);
+                match touching_at_corners(body, order, edges, mixed)? {
+                    Some((CornerTouches { pairs, group }, inside)) => {
+                        let touching = Touching { group, inside };
+                        crossing_in_turns(body, asked, kind, options, &pairs, Some(touching))
                     }
                     None => Ok(None),
                 }
@@ -8589,9 +8641,26 @@ struct TurnMade;
 
 impl AttributeHandlers for TurnMade {}
 
+/// Whether `refused` is a corner's refusal of a convex and a concave round that end opposite each
+/// other at a vertex of four edges
+/// ([`solidcore::blend::fillet_corner::p3::MIXED_CORNER_OF_FOUR_EDGES`]).
+fn refused_as_mixed_corner(refused: &Error) -> bool {
+    matches!(refused, Error::Unsupported(why) if *why == solidcore::blend::fillet_corner::p3::MIXED_CORNER_OF_FOUR_EDGES)
+}
+
+/// Rounds that only touch each other at a corner, for [`crossing_in_turns`].
+struct Touching {
+    /// The place that stands for each edge's group, built in one turn ([`CornerTouches::group`]).
+    group: Vec<usize>,
+    /// Whether each edge is an inside (concave) one. The turns with the outside edges come first:
+    /// the inside round then ends on what the outside one left of the faces past the corner. The
+    /// other way round the outside round is refused at more sizes.
+    inside: Vec<bool>,
+}
+
 /// Which of the body's edges at `edges` (through `order`, or its own edge order) only touch each
-/// other at a corner ([`corner_touches`]). `None` where none do, or where an inside edge touches
-/// an outside one: the first round then changes the corner the second one ends at.
+/// other at a corner ([`corner_touches`]), and which of them are inside edges. `None` where none
+/// do, or where an inside edge touches an outside one and `mixed` does not ask for those.
 ///
 /// # Errors
 /// The kernel's, from reading the body.
@@ -8599,7 +8668,8 @@ fn touching_at_corners(
     body: &Body,
     order: Option<&crate::Order>,
     edges: &[usize],
-) -> Result<Option<CornerTouches>> {
+    mixed: bool,
+) -> Result<Option<(CornerTouches, Vec<bool>)>> {
     let Some(places) = native_places(body, order, edges)? else {
         return Ok(None);
     };
@@ -8610,19 +8680,19 @@ fn touching_at_corners(
             return Ok(None);
         };
         let touches = corner_touches(k, b, &picked, BAND_CHAIN_TANGENCY)?;
-        for pair in &touches.pairs {
-            let mut concave = Vec::with_capacity(2);
-            for &i in pair {
-                let Some(&e) = picked.get(i) else {
-                    return Ok(None);
-                };
-                concave.push(is_concave_edge(k, b, e)?);
-            }
-            if concave.first() != concave.last() {
-                return Ok(None);
-            }
+        let mut inside = Vec::with_capacity(picked.len());
+        for &e in &picked {
+            inside.push(is_concave_edge(k, b, e)?);
         }
-        Ok((!touches.pairs.is_empty()).then_some(touches))
+        if !mixed
+            && touches
+                .pairs
+                .iter()
+                .any(|&[i, j]| inside.get(i) != inside.get(j))
+        {
+            return Ok(None);
+        }
+        Ok((!touches.pairs.is_empty()).then_some((touches, inside)))
     })
 }
 
@@ -8633,8 +8703,8 @@ const HIDDEN_ID: u64 = ids::USER_1 - 12;
 /// The rounds of `asked` whose bands the kernel found crossing only past free ends of their edges
 /// (`crossing`, each pair by its places in `asked.edges`; #22798), or the chamfers whose bands meet
 /// near them (#19967: [`Turned::whole`], a tangent chain in one turn), or the rounds whose edges
-/// only touch at a corner ([`touching_at_corners`], each of its groups in one turn: `group`, the
-/// place that stands for each edge's), built in turns on a copy of
+/// only touch at a corner ([`touching_at_corners`]: `touching`, each of its groups in one turn),
+/// built in turns on a copy of
 /// `body`: no two that cross in one turn, each turn a blend of its own on what the earlier ones
 /// left, as [`blend`] builds it, with `options`. Two neighbouring rounds on the top of a block
 /// whose corners a sphere trims share no vertex, so no corner trims them where their rails, run on
@@ -8661,7 +8731,7 @@ fn crossing_in_turns(
     kind: Blend,
     options: BlendOptions,
     crossing: &[[usize; 2]],
-    group: Option<Vec<usize>>,
+    touching: Option<Touching>,
 ) -> Result<Option<Blended>> {
     let Asked {
         order,
@@ -8686,6 +8756,7 @@ fn crossing_in_turns(
     };
     // (#19967) a chamfer's tangent chain is one turn: an edge of it alone cannot end its
     // chamfer where the chain runs on
+    let (group, inside) = touching.map_or((None, Vec::new()), |t| (Some(t.group), t.inside));
     let chain_of = if group.is_some() {
         group
     } else if kind == Blend::Chamfer {
@@ -8707,29 +8778,36 @@ fn crossing_in_turns(
     if crossing.iter().any(|&[a, b]| chain(a) == chain(b)) {
         return Ok(None);
     }
+    let is_inside = |i: usize| inside.get(i).copied().unwrap_or(false);
     let mut by_place: Vec<usize> = (0..edges.len()).collect();
-    by_place.sort_unstable_by_key(|&i| places.get(i).copied().unwrap_or(usize::MAX));
+    by_place
+        .sort_unstable_by_key(|&i| (is_inside(i), places.get(i).copied().unwrap_or(usize::MAX)));
     let mut turn_of: Vec<Option<usize>> = vec![None; edges.len()];
     for &i in &by_place {
         if turn_of.get(i).copied().flatten().is_some() {
             continue;
         }
         let members: Vec<usize> = (0..edges.len()).filter(|&j| chain(j) == chain(i)).collect();
-        let taken: Vec<usize> = crossing
-            .iter()
-            .filter_map(|&[a, b]| {
-                let other = if members.contains(&a) {
-                    b
-                } else if members.contains(&b) {
-                    a
-                } else {
-                    return None;
-                };
-                turn_of.get(other).copied().flatten()
-            })
-            .collect();
+        let mut taken: Vec<usize> = Vec::new();
+        // an inside edge's turn comes after those of all outside edges it touches
+        let mut from = 0;
+        for &[a, b] in crossing {
+            let (own, other) = if members.contains(&a) {
+                (a, b)
+            } else if members.contains(&b) {
+                (b, a)
+            } else {
+                continue;
+            };
+            if let Some(turn) = turn_of.get(other).copied().flatten() {
+                taken.push(turn);
+                if is_inside(own) && !is_inside(other) {
+                    from = from.max(turn + 1);
+                }
+            }
+        }
         // at most as many turns are taken as it has crossings, so one is free
-        let first = (0..=taken.len()).find(|t| !taken.contains(t));
+        let first = (from..=from + taken.len()).find(|t| !taken.contains(t));
         for j in members {
             if let (Some(slot), Some(first)) = (turn_of.get_mut(j), first) {
                 *slot = Some(first);
@@ -9558,9 +9636,8 @@ fn rims_before_feet(
 /// `body` takes the result only if nothing has opened it to change since the turns' copy was
 /// taken ([`Body::take_from_unchanged`]). `None`, `body` untouched, where no vertex is planned.
 /// `Some(Err)`, `body` untouched, where one is and the turns build in neither order: the
-/// refusal of a side that is too large alone ([`Error::TooLarge`], else [`Error::NoRoomBecause`],
-/// else [`Error::NoRoom`]), else [`Error::CornerUnsupported`] naming the first planned vertex
-/// and why.
+/// refusal of a side that is too large alone ([`Error::TooLarge`], else [`Error::is_no_room`]'s),
+/// else [`Error::CornerUnsupported`] naming the first planned vertex and why.
 ///
 /// # Errors
 /// A turn's cancellation, and the session running out of fuel; the kernel's errors from the
@@ -9641,9 +9718,10 @@ fn pinched_wall_in_turns(
     // are too (they are that side's and more): that refusal, of the two sides' the one naming
     // the smaller size (one that names none only where neither names one), so a caller that
     // reduces the size to fit has a size to look under. Else a side's unsized refusal, the
-    // first that gives its reason where one does.
+    // first that names its corner or gives its reason where one does.
     let mut too_large: Option<(f64, Error)> = None;
-    let mut no_room: Option<Error> = None;
+    // (with what the kernel noted of it)
+    let mut no_room: Option<(Error, crate::session::Note)> = None;
     for turn in [0, 1] {
         let mine: Vec<usize> = (0..edges.len())
             .filter(|&i| turn_of.get(i).copied().flatten() == Some(turn))
@@ -9681,13 +9759,9 @@ fn pinched_wall_in_turns(
                     too_large = Some((named, e));
                 }
             }
-            Err(e @ Error::NoRoomBecause { .. }) => {
-                if !matches!(no_room, Some(Error::NoRoomBecause { .. })) {
-                    no_room = Some(e);
-                }
-            }
-            Err(Error::NoRoom) => {
-                no_room.get_or_insert(Error::NoRoom);
+            // (the copy keeps the body's order, so a vertex it names is the body's)
+            Err(e) if e.is_no_room() => {
+                no_room = Some(clearer_no_room(no_room, (e, crate::session::note())));
             }
             Ok(_) | Err(_) => {}
         }
@@ -9695,7 +9769,8 @@ fn pinched_wall_in_turns(
     if let Some((_, refused)) = too_large {
         return Ok(Some(Err(refused)));
     }
-    if let Some(refused) = no_room {
+    if let Some((refused, note)) = no_room {
+        crate::session::note_back(note);
         return Ok(Some(Err(refused)));
     }
     let why = if run_on {
@@ -9711,6 +9786,17 @@ fn pinched_wall_in_turns(
         why: Some(why.into()),
         at: Some([first.at.x, first.at.y, first.at.z]),
     })))
+}
+
+/// The refusal without room ([`Error::is_no_room`]) to answer with, of the one `kept` so far and
+/// the `next`, each with what goes with it: the first, but one that names its corner and the cause,
+/// or gives its reason, goes before a bare [`Error::NoRoom`].
+fn clearer_no_room<T>(kept: Option<(Error, T)>, next: (Error, T)) -> (Error, T) {
+    match kept {
+        None | Some((Error::NoRoom, _)) if next.0 != Error::NoRoom => next,
+        Some(kept) => kept,
+        None => next,
+    }
 }
 
 /// Each of `edges`' place in `body`'s native edge list (a copy keeps it): the edges at those
