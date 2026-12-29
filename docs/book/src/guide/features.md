@@ -449,13 +449,12 @@ With **Hole Type** Countersink and Clearance, **Screw head** offers a countersun
 own. Scripts use `head: "ISO 10642"` with `clearance` on `solid.hole`: the hole type then
 defaults to countersink.
 
-A counterbore's wall can lean out, as a moulded or cast screw seat's does. **Counterbore wall angle**
-is measured from the hole's axis, from 0° to 89°, and empty is a straight wall. **Counterbore ⌀** is
-then the diameter at the flat floor, where the screw's head sits, and **Counterbore ⌀ at the face**
-shows what it opens to: an 8 mm counterbore 4 mm deep at 2° opens to 8.28 mm. The hole below it stays
-a cylinder. Hole tables and drawing callouts give the seat's diameter, the depth, the angle and the
-diameter at the face. Scripts use `cb_angle: "2 deg"` on `solid.hole`, and in `far` for a counterbore
-on the far side.
+A counterbore's wall can lean out, as a moulded or cast screw seat's does. **Wall angle** is measured
+from the hole's axis, from 0° to 89°, and empty is a straight wall. **Counterbore ⌀** is then the
+diameter at the flat floor, where the screw's head sits, and **⌀ at the face** shows what it opens to:
+an 8 mm counterbore 4 mm deep at 2° opens to 8.28 mm. The hole below it stays a cylinder. Hole tables
+and drawing callouts give the seat's diameter, the depth, the angle and the diameter at the face.
+Scripts use `cb_angle: "2 deg"` on `solid.hole`, and in `far` for a counterbore on the far side.
 
 **To Object** also takes an origin or construction plane, or a construction point. A plane
 drills to where the hole's axis meets it, and a point drills level with it, along the axis. The

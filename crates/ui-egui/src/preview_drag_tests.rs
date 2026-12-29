@@ -316,8 +316,8 @@ fn feature_sizes_stream_and_their_setup_does_not() {
         ("solid.revolve", json!({"sketch":"P","axis":"X","angle":1,"angle2":1}), &["angle", "angle2"][..], &["sketch", "axis", "direction"][..]),
         (
             "solid.hole",
-            json!({"position":[0,0,0],"type":"simple","diameter":1,"depth":1,"cb_diameter":1,"cb_depth":1,"cs_diameter":1,"cs_angle":1,"tip_angle":1,"thread_depth":1}),
-            &["diameter", "depth", "cb_diameter", "cb_depth", "cs_diameter", "cs_angle", "tip_angle", "thread_depth"][..],
+            json!({"position":[0,0,0],"type":"simple","diameter":1,"depth":1,"cb_diameter":1,"cb_depth":1,"cb_angle":1,"cs_diameter":1,"cs_angle":1,"tip_angle":1,"thread_depth":1}),
+            &["diameter", "depth", "cb_diameter", "cb_depth", "cb_angle", "cs_diameter", "cs_angle", "tip_angle", "thread_depth"][..],
             &["position", "type", "thread", "clearance", "to"][..],
         ),
         (

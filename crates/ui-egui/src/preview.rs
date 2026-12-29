@@ -1233,7 +1233,7 @@ fn stream_key(cmds: &[(String, Value)], revision: u64, colors: Colors) -> Option
             // The sizes of a feature dragged (#37089): what it is made on, its path, axis, type,
             // side, thread and operation are its setup.
             "solid.revolve" => &["angle", "angle2"],
-            "solid.hole" => &["diameter", "depth", "cb_diameter", "cb_depth", "cs_diameter", "cs_angle", "tip_angle", "thread_depth"],
+            "solid.hole" => &["diameter", "depth", "cb_diameter", "cb_depth", "cb_angle", "cs_diameter", "cs_angle", "tip_angle", "thread_depth"],
             "solid.thread" => &["length", "offset", "clearance", "chamfer_depth", "chamfer_angle"],
             "solid.pipe" => &["diameter", "wall"],
             "solid.sweep" => &["twist", "scale"],

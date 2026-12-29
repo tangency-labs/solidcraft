@@ -19982,15 +19982,19 @@ mod refused_ok_tests {
         };
         let decimals = h.app.preferences.length_decimals;
         let near = crate::prefs::format_length(8.279_366_156, "mm", decimals);
-        assert_eq!(mouths(&mut h), [near.as_str()]);
-        // The far counterbore's own, 7 mm across and 5 deep: 7 + 2 · 5 · tan 10° = 8.763 mm.
-        set(&mut h, &|_, opts| {
+        assert_eq!(mouths(&mut h), [near]);
+        // The far counterbore's own, 7 mm across and 5 deep: 7 + 2 · 5 · tan 10° = 8.763 mm. Under a
+        // simple hole's rows it is in view.
+        set(&mut h, &|kind, opts| {
+            *kind = 0;
             opts.all = true;
             opts.far = 1;
             (opts.far_diameter, opts.far_depth, opts.far_cb_angle) = ("7 mm".into(), "5 mm".into(), "10 deg".into());
         });
+        assert_eq!(rows(), [false, false, true, true]);
+        assert_eq!(mouths(&mut h), [crate::prefs::format_length(8.763_269_807, "mm", decimals)]);
+        set(&mut h, &|kind, _| *kind = 1);
         assert_eq!(rows(), [true; 4]);
-        assert_eq!(mouths(&mut h), [near, crate::prefs::format_length(8.763_269_807, "mm", decimals)]);
         let far = json!({"type": "counterbore", "cb_diameter": "7 mm", "cb_depth": "5 mm", "cb_angle": "10 deg"});
         assert_eq!(sent(&h)["far"], far);
         // Out of range: no diameter, and the reason in the window.

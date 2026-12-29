@@ -1075,6 +1075,8 @@ mod tests {
             far: 0,
             far_ratio: 0.55,
             far_half: std::f32::consts::FRAC_PI_4,
+            cb_lean: 0.0,
+            far_lean: 0.0,
         };
         let draw = |hc: f32| {
             let s = make(hc);
