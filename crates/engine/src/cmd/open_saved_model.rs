@@ -739,6 +739,10 @@ fn hardware_differing(saved: &ModelState, rebuilt: &ModelState, doc: &Document, 
 /// said: far above what two solves of the same sketch differ by, far below what can be seen.
 const SKETCH_MOVED: f64 = 1e-6;
 
+/// The same for a curve the rebuild has in another form, such as an ellipse for the splines of a body's
+/// section: solidcore fitted those to the section, within 3e-5 mm in a design of 0.73.0.
+const FORM_MOVED: f64 = 1e-4;
+
 /// The sketches of a design's saved model (`saved`) that the rebuild (`rebuilt`) has somewhere else on
 /// their plane, or no longer solves. A sketch is shown as rebuilt, also where the body made from it is
 /// kept as saved. One line for each, with the farthest any of its points or radii moved; those the
@@ -786,23 +790,50 @@ fn sketch_as_rebuilt(name: &str, what: &str) -> String {
 }
 
 /// How far any point or radius of the sketch `saved` is from where `now` has it, in words; `None`
-/// within [`SKETCH_MOVED`]. The points of a curve `now` has in another form ([`curve_form`]) are not
-/// compared: a body's section the file has as splines, by their control points, is one ellipse here
-/// (decision 201), whose centre and end can have the ids of two of those.
+/// within [`SKETCH_MOVED`]. A curve `now` has in another form ([`curve_form`]) is compared by where it
+/// runs ([`other_form_moved`]), not by its points: a body's section the file has as splines, by their
+/// control points, is one ellipse here (decision 201), whose centre and end can have the ids of two of
+/// those.
 fn sketch_moved(saved: &solidcraft_sketch::Sketch, now: &solidcraft_sketch::Sketch) -> Option<String> {
     let points: BTreeMap<&str, _> = now.points.iter().map(|p| (p.id.as_str(), p.pos)).collect();
-    let radii: BTreeMap<&str, f64> = now.curves.iter().filter_map(|c| Some((c.id.as_str(), own_radius(c)?))).collect();
-    let forms: BTreeMap<&str, _> = now.curves.iter().map(|c| (c.id.as_str(), curve_form(c))).collect();
-    let (same, other): (Vec<_>, Vec<_>) = saved.curves.iter().partition(|c| forms.get(c.id.as_str()) == Some(&curve_form(c)));
-    let of = |curves: Vec<&solidcraft_sketch::Curve>| curves.into_iter().flat_map(|c| c.kind.point_ids()).collect::<BTreeSet<usize>>();
-    let (same, other) = (of(same), of(other));
-    let compared = saved.points.iter().enumerate().filter(|(i, _)| same.contains(i) || !other.contains(i));
-    let moved = (compared.filter_map(|(_, p)| Some(p.pos.dist(*points.get(p.id.as_str())?))))
-        .chain(saved.curves.iter().filter_map(|c| Some((own_radius(c)? - radii.get(c.id.as_str())?).abs())))
-        .fold(0.0, f64::max);
+    let forms: BTreeMap<&str, _> = now.curves.iter().map(|c| (c.id.as_str(), (curve_form(c), own_radius(c)))).collect();
+    let (same, other): (Vec<_>, Vec<_>) =
+        (0..saved.curves.len()).partition(|i| saved.curves.get(*i).is_some_and(|c| forms.get(c.id.as_str()).is_some_and(|f| f.0 == curve_form(c))));
+    let of = |curves: &[usize]| curves.iter().filter_map(|i| saved.curves.get(*i)).flat_map(|c| c.kind.point_ids()).collect::<BTreeSet<usize>>();
+    let (of_same, of_other) = (of(&same), of(&other));
+    let compared = saved.points.iter().enumerate().filter(|(i, _)| of_same.contains(i) || !of_other.contains(i));
+    let radius = |i: &usize| saved.curves.get(*i).and_then(|c| Some((own_radius(c)? - forms.get(c.id.as_str())?.1?).abs()));
+    let moved =
+        (compared.filter_map(|(_, p)| Some(p.pos.dist(*points.get(p.id.as_str())?)))).chain(same.iter().filter_map(radius)).fold(0.0, f64::max);
+    let reshaped = other_form_moved(saved, now, &other);
+    let moved = moved.max(if reshaped > FORM_MOVED { reshaped } else { 0.0 });
     // A move too small for three decimals as a power of ten.
     let shown = if moved < 0.0005 { format!("{moved:.0e}") } else { format!("{moved:.3}") };
     (moved > SKETCH_MOVED).then(|| format!("moved by up to {shown} mm"))
+}
+
+/// The most a curve of `saved` runs beside what `now` has for it, and that beside what `saved` has,
+/// at the ends and at places along every piece of both. `curves` are those of `saved` that `now` has not in
+/// the same form. What `now` has for one are the curves with its id and those of its link; where there
+/// is none, it is not compared, as a point under another id isn't.
+fn other_form_moved(saved: &solidcraft_sketch::Sketch, now: &solidcraft_sketch::Sketch, curves: &[usize]) -> f64 {
+    use solidcraft_math::profile::Seg2Geom as _;
+    let pieces = |sketch: &solidcraft_sketch::Sketch, id: &str, link: Option<&str>| -> Vec<solidcraft_values::Seg2> {
+        let of = |c: &solidcraft_sketch::Curve| c.id == id || (link.is_some() && c.link.as_deref() == link);
+        sketch.curves.iter().enumerate().filter(|(_, c)| of(c)).flat_map(|(i, _)| sketch.exact_pieces(i)).collect()
+    };
+    let off = |from: &[solidcraft_values::Seg2], to: &[solidcraft_values::Seg2]| {
+        let at = from.iter().flat_map(|s| (0..=8).map(|k| s.point_at(f64::from(k) / 8.0)));
+        at.map(|p| to.iter().map(|s| s.distance_to(p)).fold(f64::INFINITY, f64::min)).fold(0.0, f64::max)
+    };
+    let mut moved = 0.0_f64;
+    for c in curves.iter().filter_map(|i| saved.curves.get(*i)) {
+        let (was, is) = (pieces(saved, &c.id, c.link.as_deref()), pieces(now, &c.id, c.link.as_deref()));
+        if !was.is_empty() && !is.is_empty() {
+            moved = moved.max(off(&was, &is)).max(off(&is, &was));
+        }
+    }
+    moved
 }
 
 /// What kind of curve `curve` is, and by how many points it is given.
@@ -3171,9 +3202,29 @@ impl Session {
 mod tests {
     use serde_json::json;
 
-    use super::{Differs, TAKING, difference};
+    use super::{Differs, TAKING, difference, sketch_moved};
     use crate::Session;
     use std::sync::Arc;
+
+    /// A sketch curve the rebuild has in another form is compared by where it runs: a line 10 long that
+    /// is a flat spline in the rebuild has not moved, one 0.25 beside it has, and so has one that
+    /// ends 3 before it. Its point ids say nothing: here `p2` is the line's end and the spline's third point.
+    #[test]
+    fn a_sketch_curve_in_another_form_is_compared_by_where_it_runs() {
+        let sketch = |at: &[[f64; 2]], curve: serde_json::Value| -> solidcraft_sketch::Sketch {
+            let points: Vec<_> = at.iter().enumerate().map(|(i, p)| json!({"id": format!("p{}", i + 1), "pos": p, "fixed": false})).collect();
+            serde_json::from_value(json!({"points": points, "curves": [curve], "constraints": []})).unwrap()
+        };
+        let line = sketch(&[[0.0, 0.0], [10.0, 0.0]], json!({"id": "l1", "link": "j1", "type": "line", "a": 0, "b": 1, "construction": false}));
+        let spline = |y: f64, end: f64| {
+            let at = [[0.0, y], [end * 0.9, y], [end * 0.95, y], [end, y]];
+            let curve = json!({"id": "s1", "link": "j1", "type": "spline", "pts": [0, 1, 2, 3], "control": true, "degree": 3, "construction": false});
+            sketch(&at, curve)
+        };
+        assert_eq!(sketch_moved(&line, &spline(0.0, 10.0)), None);
+        assert_eq!(sketch_moved(&line, &spline(0.25, 10.0)).as_deref(), Some("moved by up to 0.250 mm"));
+        assert_eq!(sketch_moved(&line, &spline(0.0, 7.0)).as_deref(), Some("moved by up to 3.000 mm"));
+    }
 
     /// The rebuild beside the window of a design with an imported STEP file brings the import's
     /// stored body names in line with this version's reader first (#13382), as an open that

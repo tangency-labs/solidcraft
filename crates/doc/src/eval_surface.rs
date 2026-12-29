@@ -433,7 +433,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                     seams.len()
                 ))),
             };
-            round_seam_where_shown(doc, st, f, [a, b], *picks_on_bodies, *trim, *extend, &round).map(tell_unproved)
+            round_seam_where_shown(doc, st, f, [a, b], *picks_on_bodies, *trim, *extend, &round, warning).map(tell_unproved)
         }
         FeatureKind::SurfaceFillet { a, b, radius, trim, extend, hold: None, section, picks_on_bodies } => {
             let r = val(vals, radius, Kind::Length)?;
@@ -453,7 +453,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                     crate::SurfaceFilletType::Curvature => kernel::fillet_g2(body, &edges, r)?,
                 })
             };
-            round_seam_where_shown(doc, st, f, [a, b], *picks_on_bodies, *trim, *extend, &round).map(tell_unproved)
+            round_seam_where_shown(doc, st, f, [a, b], *picks_on_bodies, *trim, *extend, &round, warning).map(tell_unproved)
         }
         FeatureKind::SurfaceChamfer { a, b, distance, distance2, angle, reference, flip, trim, extend, picks_on_bodies, up } => {
             let d = val(vals, distance, Kind::Length)?;
@@ -482,7 +482,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             };
             // what an earlier chamfer on this thread noted is not this one's
             let _ = kernel::take_narrow_rim_chamfer();
-            round_seam_where_shown(doc, st, f, [a, b], *picks_on_bodies, *trim, *extend, &bevel).map(tell_unproved)?;
+            round_seam_where_shown(doc, st, f, [a, b], *picks_on_bodies, *trim, *extend, &bevel, warning).map(tell_unproved)?;
             if let Some([width, asked]) = kernel::take_narrow_rim_chamfer() {
                 append_warning(warning, narrow_chamfer_note(width, asked));
             }
@@ -2571,6 +2571,7 @@ fn round_seam_where_shown(
     trim: FilletTrim,
     extend: bool,
     round: SeamBlend<'_>,
+    warning: &mut Option<String>,
 ) -> Result<Vec<Unproved>> {
     let body = |x: &FaceAt| st.body(&x.body).cloned().ok_or_else(|| DocError::Unknown(format!("body `{}`", x.body)));
     let (body_a, body_b) = (body(a)?, body(b)?);
@@ -2582,9 +2583,9 @@ fn round_seam_where_shown(
     };
     let made = st.bodies.len();
     let unproved = if b_first {
-        round_seam(doc, st, f, [&taken(a)?, b], trim, extend, round)?
+        round_seam(doc, st, f, [&taken(a)?, b], trim, extend, round, warning)?
     } else {
-        round_seam(doc, st, f, [a, &taken(b)?], trim, extend, round)?
+        round_seam(doc, st, f, [a, &taken(b)?], trim, extend, round, warning)?
     };
     if trim != FilletTrim::None {
         return Ok(unproved);
@@ -2618,6 +2619,7 @@ fn round_seam(
     trim: FilletTrim,
     extend: bool,
     round: SeamBlend<'_>,
+    warning: &mut Option<String>,
 ) -> Result<Vec<Unproved>> {
     let solid = |x: &FaceAt| st.bodies.iter().find(|m| m.name == x.body.0).is_some_and(|m| !m.body.is_surface());
     match (solid(a), solid(b)) {
@@ -2626,14 +2628,13 @@ fn round_seam(
                 "Surface Fillet and Chamfer: both bodies are solids: one of the two must be a surface body (use Fillet for a solid's edges)".into(),
             ));
         }
-        (true, false) => return round_to_solid_face(doc, st, f, b, a, trim, extend, round),
-        (false, true) => return round_to_solid_face(doc, st, f, a, b, trim, extend, round),
+        (true, false) => return round_to_solid_face(doc, st, f, b, a, trim, extend, round, warning),
+        (false, true) => return round_to_solid_face(doc, st, f, a, b, trim, extend, round, warning),
         (false, false) => {}
     }
     let i = st.bodies.iter().position(|x| x.name == a.body.0).ok_or_else(|| DocError::Unknown(format!("body `{}`", a.body)))?;
     let before = (trim != FilletTrim::Both).then(|| st.clone());
-    // A side the extension leaves short shows in the seam the round follows: nothing more is said.
-    let unproved = mutual_trim(doc, st, i, &b.body.0, kernel::TrimKeep::Side(a.point.0), &[b.point.0], true, extend, &mut None)?;
+    let unproved = mutual_trim(doc, st, i, &b.body.0, kernel::TrimKeep::Side(a.point.0), &[b.point.0], true, extend, warning)?;
     // The second body is gone now, so the sewn one may have moved down: find it again by its name.
     let sewn_at = st.bodies.iter().position(|x| x.name == a.body.0).ok_or_else(|| DocError::Invalid("the sewn body is missing".into()))?;
     let Some(sewn) = st.bodies.get(sewn_at).cloned() else { return Err(DocError::Invalid("body".into())) };
@@ -2917,6 +2918,7 @@ fn round_to_solid_face(
     trim: FilletTrim,
     extend: bool,
     round: SeamBlend<'_>,
+    warning: &mut Option<String>,
 ) -> Result<Vec<Unproved>> {
     let i = st.bodies.iter().position(|x| x.name == sheet.body.0).ok_or_else(|| DocError::Unknown(format!("body `{}`", sheet.body)))?;
     let Some(sb) = st.bodies.get(i).cloned() else { return Err(DocError::Invalid("body".into())) };
@@ -2929,7 +2931,7 @@ fn round_to_solid_face(
         None => solid_body.traced(),
     };
     let face = Traced::step(kernel::copy_faces(&solid_shown.body, &[solid.point.0])?, &[&solid_shown]);
-    let one_face = match round_to_faces(st, f, i, &sb, sheet, solid, &face, trim, extend, false, round) {
+    let one_face = match round_to_faces(st, f, i, &sb, sheet, solid, &face, trim, extend, false, round, (&solid_shown.body, &mut *warning)) {
         Ok(Some(unproved)) => return Ok(unproved),
         Ok(None) => None,
         Err(e) if stopped(&e) => return Err(e),
@@ -2963,7 +2965,7 @@ fn round_to_solid_face(
         (None, Some(e)) => return Err(e),
         (None, None) => face,
     };
-    round_to_faces(st, f, i, &sb, sheet, solid, &faces, trim, extend, true, round).map(Option::unwrap_or_default)
+    round_to_faces(st, f, i, &sb, sheet, solid, &faces, trim, extend, true, round, (&solid_shown.body, &mut *warning)).map(Option::unwrap_or_default)
 }
 
 /// [`round_to_solid_face`] with `faces` (copied out of the solid, the face at `solid`'s point
@@ -2983,6 +2985,7 @@ fn round_to_faces(
     extend: bool,
     partway: bool,
     round: SeamBlend<'_>,
+    (whole_solid, warning): (&kernel::Body, &mut Option<String>),
 ) -> Result<Option<Vec<Unproved>>> {
     let refused = |why: &str| {
         DocError::Invalid(format!(
@@ -2994,6 +2997,7 @@ fn round_to_faces(
     let (ts, tf, sides) =
         kernel::mutual_trim_telling(&sb.body, &faces.body, kernel::TrimKeep::Side(sheet.point.0), kernel::TrimKeep::Side(solid.point.0), extend)?;
     let unproved = Unproved::of_two(sides, &sb.name, &solid.body.0);
+    let short = if extend { left_short(&ts.body, &sb.name, whole_solid, &solid.body.0)? } else { Vec::new() };
     let (ts, tf) = (Traced::step(ts, &[&sb.traced()]), Traced::step(tf, &[faces]));
     // Sewn along whole edges, every cut edge is sewn to the other's along all its length. A
     // surface narrower or wider than the faces leaves part of the longer cut edge free (the
@@ -3017,6 +3021,7 @@ fn round_to_faces(
     };
     let (piece, blends) = kernel::rounded_parts(&rounded.body, sheet.point.0, solid.point.0)?;
     let piece = rounded.then(piece);
+    short.into_iter().for_each(|note| append_warning(warning, note));
     if trim == FilletTrim::None {
         push_rounds(st, f, &rounded, blends);
         return Ok(Some(unproved));
@@ -3027,6 +3032,22 @@ fn round_to_faces(
         *slot = ModelBody::traced_new(sb.name.clone(), joined, sb.feature);
     }
     Ok(Some(unproved))
+}
+
+/// What is said of each side by which `x`, what a mutual trim that extends kept of `name`, still stops
+/// short of `other`, what it kept of `other_name` ([`kernel::feet_left_short`]). Main extends such a side
+/// too, or says why it can't (#36215); here it stays, and is always told.
+fn left_short(x: &Body, name: &str, other: &Body, other_name: &str) -> Result<Vec<String>> {
+    let feet = match kernel::feet_left_short(x, other).map_err(DocError::from) {
+        Ok(feet) => feet,
+        Err(e) if stopped(&e) => return Err(e),
+        // Nothing is said where the sides can't be measured.
+        Err(_) => Vec::new(),
+    };
+    Ok(feet
+        .into_iter()
+        .map(|at| format!("the side of `{name}` at {} stops short of `{other_name}`: it is not extended there", seam_point(at)))
+        .collect())
 }
 
 /// Where what a mutual trim keeps of a surface hangs on a side that was read and not proved
@@ -3194,13 +3215,16 @@ fn mutual_trim(
     };
     let (first, shown) = (trimmed_as_a_surface(&a, a.traced())?, trimmed_as_a_surface(&b, shown)?);
     let (ta, tb, short, sides) = kernel::mutual_trim_noted_telling(&first.body, &shown.body, keeps, keeps_with, extend)?;
-    for (name, short) in [a.name.as_str(), other].into_iter().zip(short) {
-        if short {
-            append_warning(
-                warning,
-                format!("Surface Trim: a side of `{name}` heads toward the other surface but can't be extended to it: it is left as it was"),
-            );
+    let feet = if extend {
+        [left_short(&ta.body, &a.name, &tb.body, other)?, left_short(&tb.body, other, &ta.body, &a.name)?]
+    } else {
+        [Vec::new(), Vec::new()]
+    };
+    for ((name, short), feet) in [a.name.as_str(), other].into_iter().zip(short).zip(feet) {
+        if short && feet.is_empty() {
+            append_warning(warning, format!("a side of `{name}` heads toward the other surface but can't be extended to it: it is left as it was"));
         }
+        feet.into_iter().for_each(|note| append_warning(warning, note));
     }
     let unproved = Unproved::of_two(sides, &a.name, other);
     let (ta, tb) = (filled_where_still_closed(&a, Traced::step(ta, &[&first]))?, filled_where_still_closed(&b, Traced::step(tb, &[&shown]))?);
@@ -3307,11 +3331,20 @@ fn several_trim(
         trimmed.push(kept_cells(shown, picks, &tools, extend, &mut sides, &mut short)?);
         unproved.push(Unproved { of: body.name.clone(), shown_on: a.name.clone(), sides });
     }
-    if short {
-        append_warning(
-            warning,
-            "Surface Trim: a side of a surface heads toward another but can't be extended to it: it is left as it was".to_string(),
-        );
+    let mut feet = Vec::new();
+    if extend {
+        for (k, (own, m)) in trimmed.iter().zip(&members).enumerate() {
+            for (l, (other, of)) in trimmed.iter().zip(&members).enumerate() {
+                if k != l {
+                    feet.extend(left_short(&own.body, &m.1.name, &other.body, &of.1.name)?);
+                }
+            }
+        }
+    }
+    let told = !feet.is_empty();
+    feet.into_iter().for_each(|note| append_warning(warning, note));
+    if short && !told {
+        append_warning(warning, "a side of a surface heads toward another but can't be extended to it: it is left as it was".to_string());
     }
     if stitch {
         if !all_joined(&trimmed)? {

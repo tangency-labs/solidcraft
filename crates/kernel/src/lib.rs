@@ -1229,6 +1229,7 @@ pub use surface_trim::extended_to_meet;
 pub use surface_trim::mutual_trim;
 pub use surface_trim::mutual_trim_noted;
 pub use surface_trim::mutual_trim_noted_telling;
+pub use surface_trim::feet_left_short;
 pub use surface_trim::mutual_trim_part_telling;
 pub use surface_trim::mutual_trim_telling;
 pub use surface_trim::note_unproved_sides;

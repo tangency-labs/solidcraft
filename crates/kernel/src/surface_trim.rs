@@ -2081,6 +2081,54 @@ fn reach(x: &Body, m: &Meet, other: &Body, one: bool, sheet: &Body, mut further:
     }
 }
 
+/// The sides of `x`, what a mutual trim that extends kept of a surface, that stop short of `other`, what
+/// it kept of the other, though they head toward it ([`heads_toward`]) and would come down on it, or
+/// can't be continued at all: the middle of each. A surface on one surface is extended at its side
+/// nearest the other alone ([`reach`]), so an arch over a floor can keep a foot in the air.
+///
+/// Only a foot counts: a side with every one next to it farther from `other` than it is itself. The top of
+/// a doorway, a slanted side whose lower end is on the other, and a closed edge are none.
+pub fn feet_left_short(x: &Body, other: &Body) -> Result<Vec<Vec3>> {
+    if x.is_mesh() || other.is_mesh() || !x.is_surface() {
+        return Ok(Vec::new());
+    }
+    let faces: Vec<usize> = (0..other.face_count()).collect();
+    let from = |p: Vec3, of: &[usize]| -> Result<f64> {
+        Ok(crate::distance::point_closest(p, other, crate::distance::Members::Faces(of))?.ok_or_else(unmeasured)?.distance)
+    };
+    let touch = touch_of(x);
+    let all = sides(x, |p| from(p, &faces))?;
+    let mut feet = Vec::new();
+    for (k, s) in all.iter().enumerate() {
+        let Some(mid) = s.mids.first().copied().filter(|_| s.gap > touch) else { continue };
+        let mut beside = all.iter().enumerate().filter(|(l, t)| *l != k && t.corners.iter().any(|v| s.corners.contains(v))).peekable();
+        if beside.peek().is_none() || beside.any(|(_, t)| t.gap <= s.gap + touch) {
+            continue;
+        }
+        let mut nearest = (f64::INFINITY, 0);
+        for face in &faces {
+            let gap = from(mid, &[*face])?;
+            if gap < nearest.0 {
+                nearest = (gap, *face);
+            }
+        }
+        let tool = SplitTool::Face { body: other, face: nearest.1 };
+        let side = ToolSide::of(&tool, x)?;
+        if heads_toward(x, &s.mids, |p| Ok(side.at(p).abs()))? != Some(true) {
+            continue;
+        }
+        let short = match crate::extend_surface(x, &s.mids, &natural(ExtendLimit::UpTo(&tool))) {
+            Ok(extended) => lands_on(&extended, x, &side, other, &faces)?,
+            Err(e) if crate::surface_extend::halts(&e) => return Err(e),
+            Err(_) => true,
+        };
+        if short {
+            feet.push(mid);
+        }
+    }
+    Ok(feet)
+}
+
 /// Whether the side by which `extended` runs on past `before`, up to the surface `side`, ends on
 /// `sheet` itself (its faces `faces`): one of the boundary edges `extended` has on that surface, and
 /// `before` has not, touches them. A flat side can meet the surface far past the end of the sheet,
@@ -3049,6 +3097,29 @@ mod tests {
         // Nothing in the way: no body; a direction of no length: refused.
         assert!(matches!(extrude_to_next(&column, &[&aside], up).unwrap(), ToNextEnd::NoBody));
         assert!(extrude_to_next(&column, &[&slab], Vec3::ZERO).is_err());
+    }
+
+    /// What a mutual trim leaves short is told by where it is, and nothing else is: a half cylinder of
+    /// radius 5 about z = 1 over a floor z = 0 stands 1 above it at both ends, (±5, 0, 1). A wall with a
+    /// doorway stands on the floor on both sides of it, and its lintel is no foot. Over a floor
+    /// that ends before one end of the arch, only the other end is one.
+    #[test]
+    fn only_feet_that_would_come_down_on_the_other_surface_are_left_short() {
+        let near = |p: Vec3, x: f64| (p - Vec3::new(x, 0.0, 1.0)).len() < 1e-6;
+        let floor = |x: f64| rect(&Plane::XY, x, -10.0, 10.0, 10.0);
+        // its x along X and its y along Z, so its depth is along -Y
+        let upright = Plane::new(Vec3::ZERO, Vec3::X, Vec3::Z).unwrap();
+        let half = Seg2::Arc { center: Vec2::new(0.0, 1.0), radius: 5.0, start: 0.0, sweep: std::f64::consts::PI };
+        let arch = extrude_sheet(&upright, &[vec![half]], -3.0, 3.0).unwrap();
+        let mut feet = feet_left_short(&arch, &floor(-10.0)).unwrap();
+        feet.sort_by(|a, b| a.x.total_cmp(&b.x));
+        assert!(matches!(feet[..], [a, b] if near(a, -5.0) && near(b, 5.0)), "{feet:?}");
+        let feet = feet_left_short(&arch, &floor(0.0)).unwrap();
+        assert!(matches!(feet[..], [a] if near(a, 5.0)), "{feet:?}");
+        let door = [[-8.0, 0.0], [-2.0, 0.0], [-2.0, 4.0], [2.0, 4.0], [2.0, 0.0], [8.0, 0.0], [8.0, 7.0], [-8.0, 7.0]];
+        let outer = Loop2::polygon(&door.map(|[x, z]| Vec2::new(x, z)));
+        let door = patch_region(&upright, &Region2 { outer, holes: vec![] }).unwrap();
+        assert!(feet_left_short(&door, &floor(-10.0)).unwrap().is_empty());
     }
 
     /// A wall 2 thick from the line x = 0..20 along (0.6, 0.8, 0), drafted by `degrees` about the
