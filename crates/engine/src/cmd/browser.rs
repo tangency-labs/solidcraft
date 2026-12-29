@@ -11232,7 +11232,9 @@ mod tests {
         let kept = Session::new(solidcraft_doc::Document::from_json(&file.to_string()).unwrap());
         assert_eq!(shown(&kept, rect), [false, true]);
         let mut opened = reopen(&s);
-        assert_eq!(opened.visibility, swapped);
+        // The border's mark is not saved with the design; everything else is.
+        assert!(swapped.swapped && !opened.visibility.swapped);
+        assert_eq!(opened.visibility, solidcraft_doc::Visibility { swapped: false, ..swapped.clone() });
         assert_eq!(shown(&opened, rect), [false, true]);
         run(&mut opened, "browser.swap_visibility", json!({}));
         assert_eq!(shown(&opened, rect), [true, false]);
