@@ -44,7 +44,65 @@ fn topology(body: &ModelBody, geometry: &Geometry) -> Option<Plane> {
     }
 }
 
+/// `e` with `unit` (`scale` mm) written after its bare lengths, so that every reader gives it the
+/// same length whatever unit the design is in: `1/4` is `(1/4) * 1 in` and `p + 1/8` is
+/// `p + 1/8 in`. `None` where a bare number has no place for the unit (`max(p, 1/4)`), also when
+/// that shows only at another value of a parameter.
+fn with_unit(doc: &Document, e: &str, unit: &str, scale: f64) -> Option<String> {
+    use solidcraft_doc::expr::{self, Value};
+    let e = expr::without_formula_marker(expr::definition(e).map_or(e, |(_, rhs)| rhs)).trim();
+    if expr::is_literal(e) {
+        return Some(if expr::is_bare_number(e) { format!("{e} {unit}") } else { e.to_string() });
+    }
+    let unknown = |name: &str| solidcraft_doc::DocError::Expr(format!("unknown parameter `{name}`"));
+    let values = doc.evaluation_values();
+    let look = |name: &str| values.get(name).copied().ok_or_else(|| unknown(name));
+    let text = if expr::eval_with(e, &look).ok()?.unitless() {
+        format!("({e}) * 1 {unit}")
+    } else {
+        expr::with_unit_on_added_numbers(e, unit, scale, &look).unwrap_or_else(|| e.to_string())
+    };
+    if text.len() > 4096 || expr::eval_with_units_given(&text, &look).is_none_or(|v| v.unitless()) {
+        return None;
+    }
+    // `p + (n - 1) / 8` needs no unit while `n` is 1: read it at other values of its parameters too.
+    let lasts = |by: f64, plus: f64| {
+        let moved: std::collections::BTreeMap<String, Value> = expr::references(&text)
+            .into_iter()
+            .zip(1u32..)
+            .filter_map(|(name, i)| {
+                let value = *values.get(&name)?;
+                Some((name, Value { v: value.v * by + plus * f64::from(i), ..value }))
+            })
+            .collect();
+        let look = |name: &str| moved.get(name).copied().ok_or_else(|| unknown(name));
+        // Values it has no result at say nothing.
+        expr::eval_with(&text, &look).is_err() || expr::eval_with_units_given(&text, &look).is_some()
+    };
+    [(1.137, 0.271), (7.3, 5.1), (-2.3, -3.7)].into_iter().all(|(by, plus)| lasts(by, plus)).then_some(text)
+}
+
+/// The offset `e` typed in this design as a followed section keeps it. Every rebuild reads it with
+/// its bare numbers in mm, so a design in another unit keeps it with that unit written in. `None`:
+/// the unit can't be written ([`with_unit`]).
+pub(crate) fn kept_offset(doc: &Document, e: &str) -> Option<String> {
+    use solidcraft_doc::expr;
+    let typed = doc.with_design_unit(e, Kind::Length);
+    let unit = expr::length_unit_or_mm(&doc.units);
+    let scale = expr::unit_info(unit).map_or(1.0, |(_, scale)| scale);
+    if scale == 1.0 { Some(typed) } else { with_unit(doc, &typed, unit, scale) }
+}
+
 impl Session {
+    /// The offset a followed section keeps, to be typed again: one saved without a unit is in mm,
+    /// which a design in another unit has to be told.
+    pub fn section_offset_text(&self, kept: &str) -> String {
+        if solidcraft_doc::expr::length_unit_or_mm(&self.doc.units) == "mm" {
+            return kept.to_string();
+        }
+        with_unit(&self.doc, kept, "mm", 1.0).unwrap_or_else(|| kept.to_string())
+    }
+
     pub fn saved_section_plane(&self, saved: u64, plane: u64) -> Option<&SavedSectionPlane> {
         if saved == 0 {
             return None;

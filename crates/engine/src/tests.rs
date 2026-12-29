@@ -6683,6 +6683,88 @@ fn section_lengths_typed_as_formulas_are_in_the_design_units() {
     assert!((only_cut(&opened).0.z - 0.25).abs() < 1e-9, "{:?}", only_cut(&opened));
 }
 
+/// A section that follows a plane keeps its offset as text and reads it again at every rebuild, with
+/// its bare numbers in mm. In an inch design the text is kept with its unit, so the cut stays a
+/// quarter of an inch from the plane: after another change, a change of `p` and of the design's
+/// units, and when the design is opened again. An offset kept before without a unit stays in mm.
+#[test]
+fn a_followed_sections_offset_keeps_its_length_in_an_inch_design() {
+    let design = || {
+        let mut s = Session::default();
+        run(&mut s, "document.units", json!({"units": "in"}));
+        run(&mut s, "parameters.add", json!({"name": "p", "expression": "1/8"}));
+        run(&mut s, "parameters.add", json!({"name": "n", "expression": "2", "unit": ""}));
+        run(&mut s, "solid.box", json!({"length": "4", "width": "2", "height": "1"}));
+        run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": "0.5", "name": "Mid"}));
+        s
+    };
+    let follow = |offset: &str| json!({"plane": "Mid", "follow": true, "save": "S", "offset": offset});
+    // How far below the plane, 12.7 mm up, the cut is on show and in the saved section.
+    let below = |s: &Session| (12.7 - only_cut(s).0.z, 12.7 - s.doc.saved_sections[0].planes[0].origin.z);
+    let at = |s: &Session, want: f64, when: &str| {
+        let (shown, saved) = below(s);
+        assert!((shown - want).abs() < 1e-9 && (saved - want).abs() < 1e-9, "{when}: {shown}, {saved}, not {want}");
+    };
+    let kept = |s: &Session| s.doc.saved_sections[0].planes[0].attachment.as_ref().unwrap().offset.clone();
+    // The offset, as it is kept, and its length when `p` is 1/8 in, then 1/2 in (`n` stays 2).
+    for (offset, text, first, then) in [
+        ("0.25", "0.25 in", 6.35, 6.35),
+        ("1/4", "(1/4) * 1 in", 6.35, 6.35),
+        ("=1/4", "(1/4) * 1 in", 6.35, 6.35),
+        ("n / 8", "(n / 8) * 1 in", 6.35, 6.35),
+        ("p", "p", 3.175, 12.7),
+        ("p + 1/8", "p + 1/8 in", 6.35, 15.875),
+        ("p + 1", "p + 1 in", 28.575, 38.1),
+        ("2 * p", "2 * p", 6.35, 25.4),
+        ("max(p, 1/4 in)", "max(p, 1/4 in)", 6.35, 12.7),
+    ] {
+        let mut s = design();
+        run(&mut s, "inspect.section", follow(offset));
+        assert_eq!(kept(&s), text, "{offset}");
+        at(&s, first, offset);
+        run(&mut s, "solid.box", json!({"corner": [200, 0, 0], "length": "1", "width": "1", "height": "1"}));
+        at(&s, first, &format!("{offset} after another change"));
+        let mut opened = Session::new(Document::from_json(&s.doc.to_json()).unwrap());
+        run(&mut opened, "inspect.section.show", json!({"section": "S"}));
+        at(&opened, first, &format!("{offset} opened again"));
+        run(&mut opened, "parameters.change", json!({"name": "p", "expression": "1/2"}));
+        at(&opened, then, &format!("{offset} with p at 1/2 in"));
+        run(&mut opened, "document.units", json!({"units": "mm"}));
+        run(&mut opened, "parameters.change", json!({"name": "p", "expression": "12.7 mm"}));
+        at(&opened, then, &format!("{offset} in a millimetre design"));
+    }
+
+    // No place for the unit, now or once `n` is 3: refused, and nothing is saved.
+    let mut s = design();
+    for offset in ["max(p, 1/4)", "p + (n - 2) / 8"] {
+        let e = s.execute("inspect.section", &follow(offset)).expect_err(offset).to_string();
+        assert!(e.contains("write the unit of each length"), "{offset}: {e}");
+        assert!(s.doc.saved_sections.is_empty(), "{offset}");
+    }
+
+    // Kept without a unit, as 0.76.0 wrote it: in mm, now and later.
+    for (offset, first, then, typed) in [("1/4", 0.25, 0.25, "(1/4) * 1 mm"), ("p + 1/8", 3.3, 12.825, "p + 1/8 mm")] {
+        run(&mut s, "inspect.section", follow("0.25 mm"));
+        s.doc_mut().saved_sections[0].planes[0].attachment.as_mut().unwrap().offset = offset.into();
+        let mut old = Session::new(Document::from_json(&s.doc.to_json()).unwrap());
+        run(&mut old, "inspect.section.show", json!({"section": "S"}));
+        at(&old, first, &format!("an old {offset}"));
+        // Typed again as the dialog shows it, it is where it was.
+        assert_eq!(old.section_offset_text(offset), typed);
+        run(&mut old, "inspect.section", follow(typed));
+        at(&old, first, &format!("an old {offset} saved again"));
+        run(&mut old, "parameters.change", json!({"name": "p", "expression": "1/2"}));
+        at(&old, then, &format!("an old {offset} with p at 1/2 in"));
+    }
+
+    // A millimetre design keeps the text as it was typed.
+    let mut s = design();
+    run(&mut s, "document.units", json!({"units": "mm"}));
+    run(&mut s, "inspect.section", follow("p + 1/8"));
+    assert_eq!(kept(&s), "p + 1/8");
+    at(&s, 3.3, "a millimetre design");
+}
+
 /// Each plane of a section has its own flip: flipping one leaves the others as they are, and a
 /// plane added at a face's outward plane cuts nothing more until it moves in, then cuts the
 /// corner both planes hide.

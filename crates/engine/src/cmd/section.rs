@@ -924,6 +924,16 @@ fn attachment(s: &Session, p: &mut Value) -> Result<Box<SectionAttachment>> {
     let inverse = solidcraft_doc::mat_inverse(&frame).ok_or_else(invalid)?;
     let local = solidcraft_doc::map_plane(&inverse, &base).ok_or_else(invalid)?;
     let pivot = p.get("pivot").map(|v| crate::params::vec3(v).map(|p| solidcraft_doc::apply_point(&inverse, p)).ok_or_else(invalid)).transpose()?;
-    let offset = expr(p, "offset").map_or_else(|| "0 mm".into(), |e| s.doc.with_design_unit(&e, solidcraft_doc::expr::Kind::Length));
+    let offset = match expr(p, "offset") {
+        None => "0 mm".into(),
+        Some(e) => {
+            // Refused for what it is, before the unit is looked at.
+            length(s, p, "offset", cmd)?;
+            crate::section_attachment::kept_offset(&s.doc, &e).ok_or_else(|| {
+                let unit = solidcraft_doc::expr::length_unit_or_mm(&s.doc.units);
+                bad(cmd, format!("offset: write the unit of each length in `{e}`, as in `1 {unit}`"))
+            })?
+        }
+    };
     Ok(Box::new(SectionAttachment { support, local, pivot, offset, flip: flag(p, "flip", cmd)?.unwrap_or(false), last_support: frame, stale: false }))
 }
