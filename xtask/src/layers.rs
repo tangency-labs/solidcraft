@@ -68,8 +68,9 @@ pub const TABLE: &[(&str, Class)] = &[
     ("design-preview", Class::Standalone),
     // a picture file's header and EXIF orientation, for doc and render alike (no workspace dependencies)
     ("image-orientation", Class::Standalone),
-    // the reader of bodies saved before scx (solidcore's records), on scx's crates alone (SAVED_BODY_READER)
-    ("solidcore-compat", Class::Standalone),
+    // the reader of bodies saved before scx (solidcore's records), on scx's and external crates alone
+    // (SAVED_BODY_READER; Standalone allows no path dependency, so not scx's crates either)
+    ("solidcore-compat", Class::Shared),
     ("sketch", Class::Layer(1)),
     // one crate a feature area: SolidCraft's own code on plain values and the shared maths, reaching the
     // kernel only through the adapter's router (above it in the same layer, INTRA_LAYER_ORDER)
@@ -1514,10 +1515,28 @@ mod tests {
         for kind in [Normal, Dev, Build] {
             assert_eq!(uses(SAVED_BODY_READER, "scx-local", kind), 1);
         }
-        // It keeps every other rule: no crate of the app under it, and no solidcore.
-        assert_eq!(classify("solidcraft-solidcore-compat"), Some(Class::Standalone));
+        // It keeps every other rule: no layered crate of the app under it, and no solidcore.
+        assert_eq!(classify("solidcraft-solidcore-compat"), Some(Class::Shared));
         assert!(!check(&[c("solidcraft-solidcore-compat", &[("solidcraft-geom", Normal, true)]), c("solidcraft-geom", &[])]).is_empty());
         assert_eq!(no_solidcore_check(&[app_crate(SAVED_BODY_READER, "solidcore-topo", Normal)]).len(), 1);
+    }
+
+    /// Narrower than its class, which would allow it the other shared crates too, UI ones among them.
+    #[test]
+    fn the_reader_of_old_bodies_depends_on_scx_and_external_crates_only() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let read = |file: &str| std::fs::read_to_string(root.join(file)).unwrap().parse::<toml::Table>().unwrap();
+        let workspace = read("Cargo.toml");
+        let workspace = workspace["workspace"]["dependencies"].as_table().unwrap();
+        let deps = manifest_dep_entries(&read(&format!("{SAVED_BODY_READER}/Cargo.toml")));
+        assert!(deps.iter().any(|(_, name, _)| name == "scx-brep"), "its manifest is read: {deps:?}");
+        for (table, name, spec) in &deps {
+            let inherited = spec.get("workspace").and_then(toml::Value::as_bool) == Some(true);
+            let spec = if inherited { &workspace[name] } else { spec };
+            if let Some(path) = spec.get("path").and_then(toml::Value::as_str) {
+                assert!(path.starts_with("../scx/crates/"), "{table} {name}: {path} is a crate of this workspace");
+            }
+        }
     }
 
     #[test]
