@@ -556,6 +556,15 @@ fn the_dragged_footprint_is_the_holes_mouth() {
     assert!((radius(&h) - 2.0).abs() < 1e-9, "a simple hole: the bore");
     set(&mut h, 1);
     assert!((radius(&h) - 4.0).abs() < 1e-9, "a counterbore: its diameter");
+    // One whose wall leans out 45° over its 4 mm is 4 mm wider all round at the face (#37694).
+    let lean = |h: &mut Harness, angle: &str| {
+        if let Some(crate::dialogs::Kind::Hole { cb_depth, opts, .. }) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
+            (*cb_depth, opts.cb_angle) = ("4 mm".into(), angle.into());
+        }
+    };
+    lean(&mut h, "45 deg");
+    assert!((radius(&h) - 8.0).abs() < 1e-9, "a leaning counterbore: its mouth, got {}", radius(&h));
+    lean(&mut h, "");
     set(&mut h, 2);
     assert!((radius(&h) - 6.0).abs() < 1e-9, "a countersink: its diameter");
     // A tapped hole has no Diameter field (the thread sets it): the bore is the tap drill.

@@ -99,6 +99,9 @@ pub fn paint(p: &egui::Painter, pic: Rect, s: &Section, slots: &[(Dim, Rect, boo
     let bore_r = if s.kind == 0 { wide * 0.55 } else { wide * s.ratio };
     // The far seat (#17908): its rim on the bottom face, and where it meets the bore.
     let far_r = (bore_r / s.far_ratio.max(0.3)).min(wide * 1.1);
+    // A counterbore whose wall leans out (#37694) keeps its diameter at its floor and is this much
+    // wider at the face, as far as the drawn material has room.
+    let mouth = |r: f32, height: f32, lean: f32| (r + height * lean.tan()).min(pic.width() * 0.26).max(r);
     let far_step = match s.far {
         1 => y_of(Dim::FarDepth).map_or(bottom - 16.0, |y| y - 9.0).min(bottom - 12.0),
         2 => bottom - ((far_r - bore_r) / s.far_half.tan().max(0.2)).clamp(6.0, 28.0),
@@ -140,7 +143,7 @@ pub fn paint(p: &egui::Painter, pic: Rect, s: &Section, slots: &[(Dim, Rect, boo
     hatch(p, block, Stroke::new(0.8, t.form_dim.gamma_multiply(0.45)));
     // The right half of the hole's outline, top to bottom (half widths), then mirrored.
     let mut half: Vec<(f32, f32)> = match s.kind {
-        1 => vec![(top_r, top), (top_r, step), (bore_r, step), (bore_r, shoulder)],
+        1 => vec![(mouth(top_r, step - top, s.cb_lean), top), (top_r, step), (bore_r, step), (bore_r, shoulder)],
         2 if hc_h > 0.0 => vec![(top_r, top), (top_r, cs_top), (bore_r, step), (bore_r, shoulder)],
         2 => vec![(top_r, top), (bore_r, step), (bore_r, shoulder)],
         _ => vec![(bore_r, top), (bore_r, shoulder)],
@@ -151,7 +154,7 @@ pub fn paint(p: &egui::Painter, pic: Rect, s: &Section, slots: &[(Dim, Rect, boo
         last.1 = if s.far == 0 { bottom + 1.0 } else { far_step };
     }
     match s.far {
-        1 => half.extend([(far_r, far_step), (far_r, bottom + 1.0)]),
+        1 => half.extend([(far_r, far_step), (mouth(far_r, bottom - far_step, s.far_lean), bottom + 1.0)]),
         2 => half.push((far_r, bottom + 1.0)),
         _ => {}
     }
@@ -222,8 +225,10 @@ pub fn paint(p: &egui::Painter, pic: Rect, s: &Section, slots: &[(Dim, Rect, boo
     };
     if let Some(y) = y_of(Dim::TopDiameter) {
         let (a, b) = (pos2(cx - top_r, y), pos2(cx + top_r, y));
-        p.line_segment([pos2(a.x, top - 2.0), pos2(a.x, y - 3.0)], thin(Dim::TopDiameter));
-        p.line_segment([pos2(b.x, top - 2.0), pos2(b.x, y - 3.0)], thin(Dim::TopDiameter));
+        // Across a wall that leans out, from its floor.
+        let from = if s.kind == 1 && s.cb_lean > 0.0 { step } else { top - 2.0 };
+        p.line_segment([pos2(a.x, from), pos2(a.x, y - 3.0)], thin(Dim::TopDiameter));
+        p.line_segment([pos2(b.x, from), pos2(b.x, y - 3.0)], thin(Dim::TopDiameter));
         dimension(p, a, b, ink(Dim::TopDiameter));
         leader(Dim::TopDiameter, b);
     }
@@ -294,8 +299,9 @@ pub fn paint(p: &egui::Painter, pic: Rect, s: &Section, slots: &[(Dim, Rect, boo
     }
     if let Some(y) = y_of(Dim::FarDiameter) {
         let (a, b) = (pos2(cx - far_r, y), pos2(cx + far_r, y));
-        p.line_segment([pos2(a.x, bottom + 2.0), pos2(a.x, y + 3.0)], thin(Dim::FarDiameter));
-        p.line_segment([pos2(b.x, bottom + 2.0), pos2(b.x, y + 3.0)], thin(Dim::FarDiameter));
+        let from = if s.far == 1 && s.far_lean > 0.0 { far_step } else { bottom + 2.0 };
+        p.line_segment([pos2(a.x, from), pos2(a.x, y + 3.0)], thin(Dim::FarDiameter));
+        p.line_segment([pos2(b.x, from), pos2(b.x, y + 3.0)], thin(Dim::FarDiameter));
         dimension(p, a, b, ink(Dim::FarDiameter));
         leader(Dim::FarDiameter, b);
     }

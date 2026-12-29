@@ -2411,6 +2411,11 @@ mod tests {
         assert_eq!(text(&cb, &en).unwrap(), ["2× ⌀6.6 THRU", "⌴ ⌀11.0 ↧ 6.8"]);
         let cs = callout(1, Extent::Blind { depth: 12.0 }, Form::Countersink { diameter: 12.0, angle: 90f64.to_radians() });
         assert_eq!(text(&cs, &en).unwrap(), ["⌀6.6 ↧ 12.0", "⌵ ⌀12.0 × 90°"]);
+        // A counterbore whose wall leans out 2.5° opens to 11 + 2 · 6.8 · tan 2.5° = 11.594 (#37694).
+        let leaning = callout(1, Extent::Through, Form::Counterbore { diameter: 11.0, depth: 6.8, angle: 2.5f64.to_radians() });
+        assert_eq!(text(&leaning, &style("mm", 2, "en")).unwrap(), ["⌀6.60 THRU", "⌴ ⌀11.00 ↧ 6.80 × 2.5° (⌀11.59)"]);
+        let comma = TextStyle { marker: DecimalMarker::Comma, ..style("mm", 2, "de") };
+        assert_eq!(text(&leaning, &comma).unwrap(), ["⌀6,60 DURCH", "⌴ ⌀11,00 ↧ 6,80 × 2,5° (⌀11,59)"]);
         let mut tapped = callout(1, Extent::Blind { depth: 12.0 }, Form::Simple);
         tapped.thread = Some("M8".into());
         assert_eq!(text(&tapped, &style("mm", 0, "en")).unwrap(), ["M8 ↧ 12"]);

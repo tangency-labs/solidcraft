@@ -166,6 +166,33 @@ fn counterbore_and_countersink_callouts_keep_their_hole() {
     assert_eq!(lines(&callout_with(&mut s, "CB", None, json!({"units": "in", "decimals": 2}))), ["⌀0.2598 THRU", "⌴ ⌀0.4331 ↧ 0.2677"]);
 }
 
+/// #37694: a counterbore whose wall leans out reads with its seat's diameter, its depth, its angle
+/// and, in brackets, the diameter it opens to: 11 + 2 · 6.8 · tan 2° = 11.474922. Each copy of a
+/// pattern counts, as a straight one's do, and at 0° the callout is the straight one's.
+#[test]
+fn a_counterbore_whose_wall_leans_out_shows_its_angle_and_its_mouth() {
+    let mut s = crate::session();
+    bearing_block(&mut s);
+    let cb = |x: f64, angle: Value, name: &str| json!({"position": [x, 30, 40], "diameter": 6.6, "type": "counterbore", "cb_diameter": 11, "cb_depth": 6.8, "cb_angle": angle, "name": name});
+    run(&mut s, "solid.hole", cb(10.0, json!("2 deg"), "CB"));
+    run(&mut s, "solid.hole", cb(90.0, json!(0), "Straight"));
+    let c = callout(&mut s, "CB");
+    let form = &c["callout"]["form"];
+    assert_eq!(form["type"], "counterbore", "{c}");
+    assert!(near(&form["diameter"], 11.0) && near(&form["depth"], 6.8) && near(&form["angle"], 2f64.to_radians()), "{c}");
+    assert!(form["mouth_diameter"].as_f64().is_some_and(|d| (d - 11.474_922).abs() < 1e-6), "{c}");
+    assert_eq!(lines(&c), ["⌀6.60 THRU", "⌴ ⌀11.00 ↧ 6.80 × 2° (⌀11.47)"]);
+    let straight = callout(&mut s, "Straight");
+    assert!(straight["callout"]["form"].get("angle").is_none() && straight["callout"]["form"].get("mouth_diameter").is_none(), "{straight}");
+    assert_eq!(lines(&straight), ["⌀6.60 THRU", "⌴ ⌀11.00 ↧ 6.80"]);
+
+    run(&mut s, "solid.pattern.rectangular", json!({"features": ["CB"], "dir1": [0, 1, 0], "count1": 2, "spacing1": 20}));
+    assert_eq!(lines(&callout(&mut s, "CB")), ["2× ⌀6.60 THRU", "⌴ ⌀11.00 ↧ 6.80 × 2° (⌀11.47)"]);
+    // A hole drilled later into its wall is a change of the hole, as it is with a straight one.
+    run(&mut s, "solid.hole", json!({"position": [16, 30, 40], "diameter": 3, "depth": 3, "name": "Nick"}));
+    assert_eq!(callout(&mut s, "CB")["status"], "failed");
+}
+
 /// The flange's 6 points, 60° apart on a Ø95 circle from (47.5, 0): 47.5 · √3/2 = 41.13620667976083.
 const POINTS: [(f64, f64); 6] =
     [(47.5, 0.0), (23.75, 41.13620667976083), (-23.75, 41.13620667976083), (-47.5, 0.0), (-23.75, -41.13620667976083), (23.75, -41.13620667976083)];

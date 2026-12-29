@@ -955,6 +955,9 @@ pub struct HoleOpts {
     pub drill_overrides: std::collections::BTreeMap<String, String>,
     /// Counterbore: the thickness of each 3D-printing bridge layer below its floor; empty for none.
     pub bridge: String,
+    /// Counterbore: how far its wall leans out from the hole's axis (#37694), its diameter being the
+    /// seat's then; empty for a straight wall.
+    pub cb_angle: String,
     /// Countersink: cylindrical access pocket depth above the cone; empty for none.
     pub head_clearance: String,
     /// The seat on the far side, where the hole comes out (#17908): an index into
@@ -964,6 +967,8 @@ pub struct HoleOpts {
     pub far_diameter: String,
     /// The far counterbore's depth.
     pub far_depth: String,
+    /// The far counterbore's wall angle, as `cb_angle`.
+    pub far_cb_angle: String,
     /// The far countersink's angle.
     pub far_angle: String,
     /// A print allowance on the diameter, as typed (the command's `allowance`, #36051; empty:
@@ -1006,10 +1011,12 @@ impl Default for HoleOpts {
             thread_class: None,
             drill_overrides: Default::default(),
             bridge: String::new(),
+            cb_angle: String::new(),
             head_clearance: String::new(),
             far: 0,
             far_diameter: "10 mm".into(),
             far_depth: "3 mm".into(),
+            far_cb_angle: String::new(),
             far_angle: "90 deg".into(),
             allowance: String::new(),
         }
@@ -13858,7 +13865,12 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                 if crate::dialogs_hole::far_side_offered(opts, to_object_on(&d.inputs)) {
                     match opts.far {
                         1 => {
-                            params["far"] = json!({"type": "counterbore", "cb_diameter": opts.far_diameter.trim(), "cb_depth": opts.far_depth.trim()})
+                            params["far"] =
+                                json!({"type": "counterbore", "cb_diameter": opts.far_diameter.trim(), "cb_depth": opts.far_depth.trim()});
+                            let lean = opts.far_cb_angle.trim();
+                            if !lean.is_empty() {
+                                params["far"]["cb_angle"] = json!(lean);
+                            }
                         }
                         2 => {
                             params["far"] = json!({"type": "countersink", "cs_diameter": opts.far_diameter.trim(), "cs_angle": opts.far_angle.trim()})
@@ -13952,6 +13964,10 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                                 return Err("the bridge layer must be a positive length, such as 0.2 mm, or empty for none".into());
                             }
                             params["bridge"] = json!(bridge);
+                        }
+                        let lean = opts.cb_angle.trim();
+                        if !lean.is_empty() {
+                            params["cb_angle"] = json!(lean);
                         }
                     }
                     2 => {
@@ -16743,10 +16759,11 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             if let Kind::Hole { diameter: dia, depth: dep, kind, cb_diameter, cb_depth, cs_diameter, cs_angle, opts } = &mut k {
                 *dia = diameter.to_string();
                 match far {
-                    Some(solidcraft_engine::doc::HoleSeat::Counterbore { cb_diameter: a, cb_depth: b }) => {
+                    Some(solidcraft_engine::doc::HoleSeat::Counterbore { cb_diameter: a, cb_depth: b, cb_angle }) => {
                         opts.far = 1;
                         opts.far_diameter = a.to_string();
                         opts.far_depth = b.to_string();
+                        opts.far_cb_angle = cb_angle.as_ref().map(ToString::to_string).unwrap_or_default();
                     }
                     Some(solidcraft_engine::doc::HoleSeat::Countersink { cs_diameter: a, cs_angle: b }) => {
                         opts.far = 2;
@@ -16834,7 +16851,7 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                     *dep = dd.to_string();
                 }
                 match hole {
-                    HoleKind::Counterbore { cb_diameter: a, cb_depth: b, tip_angle, bridge } => {
+                    HoleKind::Counterbore { cb_diameter: a, cb_depth: b, tip_angle, bridge, cb_angle } => {
                         *kind = 1;
                         // The head it was sized to, filled for its bolt size already: the saved
                         // counterbore shows as saved, and a new size or head fills it again. One
@@ -16842,6 +16859,7 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                         opts.head = head_of(1);
                         opts.head_filled = (opts.head != 0).then(|| (opts.head, opts.clearance_size.trim().to_string()));
                         opts.bridge = bridge.as_ref().map(ToString::to_string).unwrap_or_default();
+                        opts.cb_angle = cb_angle.as_ref().map(ToString::to_string).unwrap_or_default();
                         *cb_diameter = a.to_string();
                         *cb_depth = b.to_string();
                         if let Some(angle) = tip_angle {
@@ -19921,6 +19939,92 @@ mod refused_ok_tests {
         let Some(Kind::Hole { opts, .. }) = h.app.dialog.as_ref().map(|d| &d.kind) else { panic!("not the Hole window") };
         assert_eq!(opts.head_clearance, "2 mm");
         assert_eq!(apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap()[0].1["params"]["head_clearance"], "2 mm");
+    }
+
+    /// #37694: a counterbore's wall angle has a row, below the section as Allowance has, for
+    /// counterbores only. Typed, it is sent as `cb_angle` and the diameter at the face shows under
+    /// it: a ⌀8 counterbore 4 deep at 2° opens to 8 + 2 · 4 · tan 2° = 8.279 mm. Empty, nothing is
+    /// sent and no diameter shows. The far counterbore has its own pair of rows. An angle the hole
+    /// refuses shows the reason, and Edit Feature opens with both and sends them again.
+    #[test]
+    fn counterbore_wall_angle_shows_what_the_mouth_opens_to_and_reopens() {
+        const ROWS: [&str; 4] = ["ui.hole_cb_angle", "ui.hole_cb_mouth", "ui.hole_far_cb_angle", "ui.hole_far_cb_mouth"];
+        let rows = || ROWS.map(|id| crate::scenario::rect_of(&format!("dialog:row:{id}")).is_some());
+        let sent = |h: &Harness| apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap()[0].1.clone();
+        let set = |h: &mut Harness, change: &dyn Fn(&mut usize, &mut HoleOpts)| {
+            if let Kind::Hole { kind, opts, .. } = &mut h.app.dialog.as_mut().unwrap().kind {
+                change(kind, opts);
+            }
+            h.frames(2);
+        };
+        let mut h = hole_dialog();
+        h.frames(2);
+        assert_eq!(rows(), [false; 4], "a simple hole has no counterbore");
+        if let Kind::Hole { cb_diameter, cb_depth, .. } = &mut h.app.dialog.as_mut().unwrap().kind {
+            (*cb_diameter, *cb_depth) = ("8 mm".into(), "4 mm".into());
+        }
+        set(&mut h, &|kind, _| *kind = 1);
+        assert_eq!(rows(), [true, false, false, false], "a straight wall has no other diameter to show");
+        assert!(sent(&h).get("cb_angle").is_none(), "empty by default: a straight wall");
+        steps(&mut h, &[json!({"click": {"handle": "dialog:ui.hole_cb_angle"}}), json!({"key": "A", "cmd": true}), json!({"text": "2 deg"})]);
+        h.frames(2);
+        assert_eq!(sent(&h)["cb_angle"], "2 deg", "typed in the row");
+        assert_eq!(rows(), [true, true, false, false]);
+        let mouths = |h: &mut Harness| -> Vec<String> {
+            let output = h.ctx.run_ui(egui::RawInput { screen_rect: Some(h.ctx.content_rect()), focused: true, ..Default::default() }, |ui| {
+                h.app.logic(ui.ctx());
+                h.app.ui(ui);
+            });
+            crate::test_support::text_shapes(&output)
+                .map(|t| t.galley.text().to_string())
+                .filter(|t| t.starts_with("8.") && t.ends_with(" mm"))
+                .collect()
+        };
+        let decimals = h.app.preferences.length_decimals;
+        let near = crate::prefs::format_length(8.279_366_156, "mm", decimals);
+        assert_eq!(mouths(&mut h), [near.as_str()]);
+        // The far counterbore's own, 7 mm across and 5 deep: 7 + 2 · 5 · tan 10° = 8.763 mm.
+        set(&mut h, &|_, opts| {
+            opts.all = true;
+            opts.far = 1;
+            (opts.far_diameter, opts.far_depth, opts.far_cb_angle) = ("7 mm".into(), "5 mm".into(), "10 deg".into());
+        });
+        assert_eq!(rows(), [true; 4]);
+        assert_eq!(mouths(&mut h), [near, crate::prefs::format_length(8.763_269_807, "mm", decimals)]);
+        let far = json!({"type": "counterbore", "cb_diameter": "7 mm", "cb_depth": "5 mm", "cb_angle": "10 deg"});
+        assert_eq!(sent(&h)["far"], far);
+        // Out of range: no diameter, and the reason in the window.
+        set(&mut h, &|_, opts| opts.cb_angle = "90 deg".into());
+        assert_eq!(rows(), [true, false, true, true]);
+        let why = shown(&mut h).unwrap_or_default();
+        assert!(why.contains("from 0° to 89°") && why.contains("not 90°"), "{why}");
+        // Another type has no counterbore and sends none.
+        set(&mut h, &|kind, opts| {
+            *kind = 2;
+            opts.cb_angle = "2 deg".into();
+        });
+        assert_eq!(rows(), [false, false, true, true]);
+        assert!(sent(&h).get("cb_angle").is_none());
+        set(&mut h, &|kind, _| *kind = 1);
+        for (cmd, p) in apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap() {
+            h.app.run(&cmd, p).unwrap();
+        }
+        h.app.dialog = None;
+        let feature = h.app.session.doc.features.last().unwrap().id;
+        h.app.edit_feature(feature);
+        h.frames(2);
+        let p = sent(&h)["params"].clone();
+        assert_eq!((&p["cb_angle"], &p["far"]), (&json!("2 deg"), &far), "{p}");
+        // Cleared, the edit makes the wall straight again.
+        set(&mut h, &|_, opts| opts.cb_angle = String::new());
+        for (cmd, p) in apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap() {
+            h.app.run(&cmd, p).unwrap();
+        }
+        let hole = &h.app.session.doc.feature(feature).unwrap().kind;
+        assert!(
+            matches!(hole, FeatureKind::Hole { hole: solidcraft_engine::doc::HoleKind::Counterbore { cb_angle: None, .. }, far: Some(_), .. }),
+            "{hole:?}"
+        );
     }
 
     /// What the dialog shows in red once the live preview has finished: its own error, else the

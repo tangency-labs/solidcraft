@@ -54,6 +54,9 @@ pub struct HoleSection {
     pub ratio: f32,
     /// Head-clearance pocket depth divided by the countersink diameter; zero without a pocket.
     pub head_clearance: f32,
+    /// How far the counterbore's wall leans out from the hole's axis, as drawn (radians, #37694): 0
+    /// for a straight one. Its diameter is then the one at its floor.
+    pub cb_lean: f32,
     /// Half the countersink's and the tip's angles (radians).
     pub cs_half: f32,
     pub tip_half: f32,
@@ -62,4 +65,6 @@ pub struct HoleSection {
     pub far: usize,
     pub far_ratio: f32,
     pub far_half: f32,
+    /// The far counterbore's `cb_lean`.
+    pub far_lean: f32,
 }
