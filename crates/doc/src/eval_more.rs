@@ -2327,13 +2327,12 @@ fn unlike(
         match differences(body, made, skip, meant) {
             Ok(found) => found,
             Err(e) if cancelled() => return Err(e),
-            Err(DocError::Kernel(kernel::KernelError::Stopped(_))) => {
+            // The kernel cuts no body whose faces cross, as those of flanges that meet can: only how
+            // much the whole differs is known, not that the flanges are why.
+            Err(_) => {
                 let more = more_or_less(more);
                 return Ok(Ok(Some(format!("the sheet has {more} than the body: check its corners and where its walls touch"))));
             }
-            // Nothing here changes the volume on purpose, and faces that cross, as those of flanges
-            // that meet do, are what the kernel cuts no body with.
-            Err(_) => return refused(more),
         }
     };
     let least = volume * if meant_to { SAME_VOLUME } else { same };

@@ -1366,20 +1366,18 @@ fn flanges_set_back_from_a_corner_keep_their_bends_when_recognized() {
     }
 }
 
-/// #40025: flanges that meet at a corner though one is set back are no sheet, and never come back
-/// as another body without a word. A 120° wall that runs to the plate's end leans over the plate
-/// and stands against the inner face of the 90° wall set back 6 mm beside it: refused, as it was,
-/// and the body stays. Two 90° flanges set back 2 mm, less than the 4 mm a bend starts inside the
-/// edge: each bend runs 2 mm past the other's tangent line, one over the other in the flat. The
-/// sheet ends both on the lines, 2 · 2 (π / 4) (6² − 4²) = 20 π = 62.832 mm³ less: said, where it
-/// was silent.
+/// #40025: flanges that meet at a corner though one is set back never come back as another body
+/// without a word. A 120° wall that runs to the plate's end leans over the plate and stands against
+/// the inner face of the 90° wall set back 6 mm beside it: the sheet folds back to that body, no more
+/// and no less. Two 90° flanges set back 2 mm, less than the 4 mm a bend starts inside the edge: each
+/// bend runs 2 mm past the other's tangent line, one over the other in the flat. The sheet ends both
+/// on the lines, 2 · 2 (π / 4) (6² − 4²) = 20 π = 62.832 mm³ less: said, where it was silent.
 #[test]
-fn flanges_that_meet_though_set_back_are_refused_or_said() {
+fn flanges_that_meet_though_set_back_come_back_or_are_said() {
     let (mut s, body) = set_back_import(&mut set_back_plate(&[(0, 30.0, 120.0, 0.0), (1, 25.0, 90.0, 6.0)]), "touch");
     let before = volume(&mut s);
-    let e = s.execute("sheet.recognize", &json!({"body": body, "rule": "T"})).unwrap_err().to_string();
-    assert!(e.contains("mm³ less than the body") && e.contains("their walls touch"), "{e}");
-    assert!(s.model.state().surface_sheets.is_empty() && volume(&mut s) == before, "the body stays");
+    let out = run(&mut s, "sheet.recognize", json!({"body": body, "rule": "T"}));
+    assert!(out["warning"].is_null() && rel(volume(&mut s), before) < 1e-9, "{} for {before}: {out}", volume(&mut s));
 
     let (mut s, body) = set_back_import(&mut set_back_plate(&[(0, 30.0, 90.0, 2.0), (1, 25.0, 90.0, 2.0)]), "overlap");
     let before = volume(&mut s);
@@ -1412,29 +1410,24 @@ fn widened_hole(s: &mut Session, body: &str, r: f64, cones: &[(f64, f64)]) -> f6
 /// cones (2 to 3 over 1 mm, then to 6 over 0.5) is not kept: cut 6 wide all through it takes
 /// π (18 − 0.5 − 4.75 / 3 − 15.75 / 6) = 41.757 mm³ more. It lies far from the flanges' corner: a
 /// warning gives the volume, and the flanges, blamed for it when the body was refused, are not named.
-/// Beside flanges that do meet none of them changes a thing: the body is refused.
+/// Beside flanges whose walls touch it is the same.
 #[test]
 fn a_widened_hole_is_not_put_down_to_set_back_flanges() {
     let holes: [(f64, &[(f64, f64)], Option<&str>); 3] =
         [(3.0, &[(3.3, 0.3)], None), (1.7, &[(3.0, 1.3)], None), (1.0, &[(1.5, 1.0), (3.0, 0.5)], Some("41.757 mm³ less"))];
     for (n, (r, cones, said)) in holes.into_iter().enumerate() {
-        let (mut s, body) = set_back_import(&mut set_back_plate(&[(0, 30.0, 90.0, 8.0), (1, 25.0, 90.0, 8.0)]), &format!("wide-{n}"));
-        let wider = widened_hole(&mut s, &body, r, cones);
-        let before = volume(&mut s);
-        let out = run(&mut s, "sheet.recognize", json!({"body": body, "rule": "T"}));
-        let (less, lost) = (before - volume(&mut s), if said.is_some() { wider } else { 0.0 });
-        assert!((less - lost).abs() < 1e-3, "{n}: {less}, not {lost}");
-        match said {
-            Some(said) => assert!(out["warning"].as_str().is_some_and(|w| w.contains(said) && !w.contains("flange")), "{n}: {out}"),
-            None => assert!(out["warning"].is_null(), "{n}: {out}"),
+        for flanges in [[(0, 30.0, 90.0, 8.0), (1, 25.0, 90.0, 8.0)], [(0, 30.0, 120.0, 0.0), (1, 25.0, 90.0, 6.0)]] {
+            let (mut s, body) = set_back_import(&mut set_back_plate(&flanges), &format!("wide-{n}"));
+            let wider = widened_hole(&mut s, &body, r, cones);
+            let before = volume(&mut s);
+            let out = run(&mut s, "sheet.recognize", json!({"body": body, "rule": "T"}));
+            let (less, lost) = (before - volume(&mut s), if said.is_some() { wider } else { 0.0 });
+            assert!((less - lost).abs() < 1e-3, "{n}: {less}, not {lost}");
+            match said {
+                Some(said) => assert!(out["warning"].as_str().is_some_and(|w| w.contains(said) && !w.contains("flange")), "{n}: {out}"),
+                None => assert!(out["warning"].is_null(), "{n}: {out}"),
+            }
         }
-
-        let (mut s, body) = set_back_import(&mut set_back_plate(&[(0, 30.0, 120.0, 0.0), (1, 25.0, 90.0, 6.0)]), &format!("wide-touch-{n}"));
-        widened_hole(&mut s, &body, r, cones);
-        let before = volume(&mut s);
-        let e = s.execute("sheet.recognize", &json!({"body": body, "rule": "T"})).unwrap_err().to_string();
-        assert!(e.contains("mm³ less than the body") && e.contains("their walls touch"), "{e}");
-        assert!(s.model.state().surface_sheets.is_empty() && volume(&mut s) == before, "the body stays");
     }
 }
 
@@ -1497,20 +1490,18 @@ fn a_flange_skipped_beside_set_back_ones_is_left_out() {
     assert!(out["warning"].is_null(), "{out}");
 }
 
-/// Review of #40299: a skipped flange hides nothing. The walls of
-/// [`flanges_that_meet_though_set_back_are_refused_or_said`] that touch are said to, with the volume
-/// they are refused for alone, and its bends that overlap to lack 20 π = 62.832 mm³, not the skipped
-/// flange as well.
+/// Review of #40299: a skipped flange hides nothing. Beside the walls of
+/// [`flanges_that_meet_though_set_back_come_back_or_are_said`] that touch, it is all that goes, as in
+/// [`a_flange_skipped_beside_set_back_ones_is_left_out`]; the bends that overlap are said to lack
+/// 20 π = 62.832 mm³, not the skipped flange as well.
 #[test]
 fn flanges_that_meet_are_said_beside_a_skipped_one() {
     let touching = [(1, 30.0, 120.0, 0.0), (0, 25.0, 90.0, 6.0), (3, 30.0, 90.0, 8.0)];
-    let (mut s, body) = set_back_import(&mut set_back_plate(&touching[..2]), "touch-alone");
-    let e = s.execute("sheet.recognize", &json!({"body": body, "rule": "T"})).unwrap_err().to_string();
-    let less = e.split("would have ").nth(1).and_then(|x| x.split(" than the body").next()).unwrap_or_default();
-    assert!(less.ends_with("mm³ less"), "{e}");
     let (mut s, body) = set_back_import(&mut set_back_plate(&touching), "touch-skip");
+    let before = volume(&mut s);
     let out = run(&mut s, "sheet.recognize", json!({"body": body, "rule": "T", "skip": skipped_side_3()}));
-    assert!(out["warning"].as_str().is_some_and(|w| w.contains(&format!("the sheet would have {less} than the body"))), "{less}: {out}");
+    let less = before - volume(&mut s);
+    assert!((less - (420.0 * PI + 4032.0)).abs() < 1e-4 && out["warning"].is_null(), "{less}: {out}");
 
     let (mut s, body) = set_back_import(&mut set_back_plate(&[(0, 30.0, 90.0, 2.0), (1, 25.0, 90.0, 2.0), (3, 30.0, 90.0, 12.0)]), "overlap-skip");
     let out = run(&mut s, "sheet.recognize", json!({"body": body, "rule": "T", "skip": skipped_side_3()}));
