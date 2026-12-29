@@ -310,6 +310,11 @@ pub fn room_of(tool: &Body) -> Result<cad_geom::Aabb3> {
     solidcraft_kernel_solidcore::room_of(tool)
 }
 
+/// Whether another kernel is asked for booleans: none of them are then made together.
+fn elsewhere() -> bool {
+    solidcraft_kernel_api::asked::active_for(OpKind::Boolean.name()).is_some() || cfg!(feature = "backend-occt")
+}
+
 /// The body each of `steps`, a cut or a join of a tool, leaves of `base`, all of them made in one
 /// operation and only the last at once ([`solidcraft_kernel_solidcore::steps_ahead`]). `None`
 /// where they are to be made in turn: also where another kernel is asked for booleans.
@@ -317,12 +322,24 @@ pub fn room_of(tool: &Body) -> Result<cad_geom::Aabb3> {
 /// # Errors
 /// The run was cancelled.
 pub fn steps_ahead(base: &Body, steps: Vec<(Body, BoolOp)>) -> Result<Option<solidcraft_kernel_solidcore::StepsAhead>> {
-    if solidcraft_kernel_api::asked::active_for(OpKind::Boolean.name()).is_some() || cfg!(feature = "backend-occt") {
+    if elsewhere() {
         return Ok(None);
     }
     match which(OpKind::Boolean) {
         Which::Solidcore => solidcraft_kernel_solidcore::steps_ahead(base, steps),
     }
+}
+
+/// Which of `tools` [`steps_ahead`] is not to be asked for together with others on `base`: they
+/// reach one of its edges or miss it ([`solidcraft_kernel_solidcore::steps_alone`]).
+///
+/// # Errors
+/// The run was cancelled, or the body can't be measured.
+pub fn steps_alone(base: &Body, tools: &[&Body]) -> Result<Vec<bool>> {
+    if elsewhere() {
+        return Ok(vec![true; tools.len()]);
+    }
+    solidcraft_kernel_solidcore::steps_alone(base, tools)
 }
 
 /// [`steps_ahead`] of steps a saved model has as made that way, their bodies `sizes` across: none

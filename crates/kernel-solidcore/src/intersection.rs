@@ -183,7 +183,7 @@ fn lies_on(cut: &Body, at: usize, body: &Body, edges: &[usize], tol: f64) -> Res
 
 /// A box holding edge `e`; `None` where none is proved (an intersection curve, solved off its
 /// leader).
-fn edge_box(e: &Edge) -> Option<Aabb3> {
+pub(crate) fn edge_box(e: &Edge) -> Option<Aabb3> {
     let mut b = Aabb3::EMPTY;
     crate::body::edge_curve_bounds(e.parameters(), e.interval, &mut b)?;
     Some(b)

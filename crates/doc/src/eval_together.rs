@@ -20,6 +20,12 @@ use crate::lineage_steps::{Step, Steps};
 const LEAST: usize = 8;
 const MOST: usize = 256;
 
+#[cfg(test)]
+thread_local! {
+    /// How often this thread's tests had the kernel make features together, refused or not.
+    pub(super) static TRIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Features made together, whose results the timeline takes one by one.
 pub(super) struct Together {
     steps: Arc<Steps>,
@@ -48,6 +54,12 @@ pub(super) struct Runs {
     from: usize,
     /// How many tries were refused in a row.
     refused: u32,
+    /// How many times in a row too few features were clear of each other for a try, up to five.
+    short: u32,
+    /// The features before this one were looked at for those that are to be made on their own.
+    looked: usize,
+    /// Those of them that are: their tools reach an edge of the body.
+    alone: std::collections::BTreeSet<usize>,
 }
 
 /// A feature's place among those made together.
@@ -63,7 +75,13 @@ impl Runs {
     /// those made already, else as many as `plan` finds and the kernel makes. `None` where it is
     /// evaluated on its own. `saved`: a saved model holds the feature's result as it is now, but
     /// not its state.
-    pub(super) fn take(&mut self, i: usize, state: &Arc<ModelState>, saved: bool, plan: impl FnOnce() -> Option<Plan>) -> Option<Taken> {
+    pub(super) fn take(
+        &mut self,
+        i: usize,
+        state: &Arc<ModelState>,
+        saved: bool,
+        plan: impl FnOnce() -> std::result::Result<Plan, Option<usize>>,
+    ) -> Option<Taken> {
         if let Some(taken) = self.now.as_ref().filter(|t| saved || t.saved.is_empty()).and_then(|t| t.at(i, state)) {
             return Some(taken);
         }
@@ -71,10 +89,39 @@ impl Runs {
         if i < self.from && !saved {
             return None;
         }
-        let mut plan = plan()?;
+        if i < self.looked && !saved && self.ends_soon(i) {
+            return None;
+        }
+        let mut plan = match plan() {
+            Ok(plan) => plan,
+            // Where tool after tool meets the next, these looks come further and further apart too.
+            Err(next) => {
+                if let Some(next) = next {
+                    self.from = self.from.max(next).max(i.saturating_add(1 << self.short));
+                    self.short = self.short.saturating_add(1).min(5);
+                }
+                return None;
+            }
+        };
+        self.short = 0;
         if !plan.saved.is_empty() {
             self.now = plan.left(i, state);
             return self.now.as_ref().and_then(|t| t.at(i, state));
+        }
+        // A tool over an edge has the whole run refused, and only after its cut is made: the run
+        // ends before it, and the next starts behind it.
+        let looked = self.looked.clamp(i, i + plan.tools.len());
+        for (j, alone) in (looked..).zip(plan.alone(looked - i, state)?) {
+            if alone {
+                self.alone.insert(j);
+            }
+            self.looked = j + 1;
+        }
+        if self.ends_soon(i) {
+            return None;
+        }
+        if let Some(next) = self.alone.range(i..).next() {
+            plan.tools.truncate(next - i);
         }
         while plan.tools.len() >= LEAST {
             if let Some(made) = plan.make(i, state) {
@@ -92,6 +139,16 @@ impl Runs {
         self.refused = self.refused.saturating_add(1).min(8);
         self.from = i.saturating_add(LEAST << self.refused);
         None
+    }
+
+    /// Whether one of the next few features from `i` on is to be made on its own, so that those
+    /// before it are too few to be made together. The next run may then start behind it.
+    fn ends_soon(&mut self, i: usize) -> bool {
+        let next = self.alone.range(i..i.saturating_add(LEAST)).next();
+        if let Some(next) = next {
+            self.from = next + 1;
+        }
+        next.is_some()
     }
 
     /// Starts over from another feature.
@@ -143,6 +200,8 @@ impl Plan {
     /// The features from `i` on that each cut the same one body of `state`, or join to it, a box
     /// or a cylinder clear of the others', up to the first that does anything else, or that
     /// `stops` says is not evaluated now. Where `saved` knows the first of them, those it knows.
+    /// Too few of them give the next feature from which there may be enough; nothing where the
+    /// next ones are plainly none of these.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn from(
         doc: &Document,
@@ -153,14 +212,15 @@ impl Plan {
         validation: kernel::Validation,
         stops: impl Fn(usize, &Feature) -> bool,
         saved: impl Fn(usize) -> Option<SavedStep>,
-    ) -> Option<Plan> {
+    ) -> std::result::Result<Plan, Option<usize>> {
         let features = || doc.features.iter().enumerate().skip(i).take(MOST);
         let of_saved: Vec<SavedStep> = features().map_while(|(j, _)| saved(j)).collect();
         let least = if of_saved.is_empty() { LEAST } else { 1 };
         // (a cheap look first: most features are none of these)
         if of_saved.is_empty() && features().take(LEAST).filter(|(j, f)| operation(f).is_some() && !stops(*j, f)).count() < LEAST {
-            return None;
+            return Err(None);
         }
+        let mut next = i + 1;
         let mut target = None;
         let mut tools = Vec::new();
         let mut boxes: Vec<solidcraft_geom::Aabb3> = Vec::new();
@@ -178,19 +238,35 @@ impl Plan {
                 l.operands.iter().all(|o| matches!(o.as_ref(), Operand::Made(roles) if roles.iter().all(|r| !r.is_empty())))
             };
             let Ok(around) = kernel::room_of(&tool.body) else { break };
-            if !tool.lineage.as_ref().is_some_and(named) || boxes.iter().any(|b| b.meets(&around)) {
+            if !tool.lineage.as_ref().is_some_and(named) {
+                break;
+            }
+            // Every run from up to the tool it meets ends here too.
+            if let Some(met) = boxes.iter().rposition(|b| b.meets(&around)) {
+                next = i + met + 1;
                 break;
             }
             boxes.push(around);
             tools.push((tool, f.id, op));
         }
-        let body = state.bodies.get(target?)?;
+        let Some(body) = target.and_then(|t| state.bodies.get(t)) else { return Err(Some(next)) };
         // Another body split from this one has a say in what a join leaves in it.
         if tools.len() < least || body.is_surface() || state.bodies.iter().any(|b| b.split_from.as_deref() == Some(&body.name)) {
-            return None;
+            return Err(Some(next));
         }
-        let rigor = feature_rigor(doc, doc.features.get(i)?);
-        Some(Plan { body: body.name.clone(), tools, validation, rigor, saved: of_saved })
+        let Some(first) = doc.features.get(i) else { return Err(Some(next)) };
+        let rigor = feature_rigor(doc, first);
+        Ok(Plan { body: body.name.clone(), tools, validation, rigor, saved: of_saved })
+    }
+
+    /// Which of these features from the `skip`th on are to be made on their own
+    /// ([`kernel::steps_alone`]); `None` where that can't be told.
+    fn alone(&self, skip: usize, state: &ModelState) -> Option<Vec<bool>> {
+        let tools: Vec<&Body> = self.tools.iter().skip(skip).map(|(tool, _, _)| &tool.body).collect();
+        kernel::guard("features made together", || {
+            kernel::steps_alone(&state.body(&self.body).ok_or_else(|| kernel::KernelError::Failed("no body".into()))?.body, &tools)
+        })
+        .ok()
     }
 
     /// These features' bodies as a saved model has them: made together before it was saved.
@@ -211,6 +287,8 @@ impl Plan {
     /// These features' bodies, the last of them made and checked; `None` where the kernel or its
     /// check refuses.
     fn make(&self, first: usize, state: &Arc<ModelState>) -> Option<Together> {
+        #[cfg(test)]
+        TRIES.set(TRIES.get() + 1);
         let base = &state.body(&self.body)?.body;
         let t0 = now();
         let _ = kernel::result_versions::take_used();

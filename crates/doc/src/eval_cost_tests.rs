@@ -23766,6 +23766,34 @@ fn features_that_cross_or_fail_are_not_made_with_the_others() {
     assert_same_results(&model, &evaluated_in_turn(&doc), "with a crossing and a miss");
 }
 
+/// Holes over the edge of the part are known before anything is cut: the runs go up to each of them
+/// and on behind it, and none is tried in vain (#17793).
+#[test]
+fn holes_over_an_edge_part_the_runs_without_a_try_in_vain() {
+    let over = [(3, 10.0), (14, 30.0), (15, 50.0), (30, 70.0)];
+    let doc = drilled_plate(45, |i, kind| match (kind, over.iter().find(|(at, _)| *at == i)) {
+        (FeatureKind::Cylinder { axis, radius, references, .. }, Some((_, x))) => FeatureKind::Cylinder {
+            // through the long side of the plate, beside the first row
+            base: point_expr(Vec3::new(*x, 0.5, -1.0)),
+            axis,
+            radius,
+            height: "12".into(),
+            operation: Operation::Cut,
+            references,
+        },
+        (kind, _) => kind,
+    });
+    let mut model = Model::new();
+    let before = super::together::TRIES.get();
+    model.evaluate(&doc);
+    assert!(model.results.iter().all(|r| r.error.is_none()));
+    // ten between the first and the second of them, fourteen behind the third and behind the last:
+    // all but the last of each run is unmade
+    assert_eq!(super::together::TRIES.get() - before, 3, "one try for each run");
+    assert_eq!(unmade(&model), 9 + 13 + 13);
+    assert_same_results(&model, &evaluated_in_turn(&doc), "with holes over the edge");
+}
+
 /// Features made together are evaluated again from the one that changed, and those before it stay.
 #[test]
 fn a_changed_feature_among_those_made_together() {

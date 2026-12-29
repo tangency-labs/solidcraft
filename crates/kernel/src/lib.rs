@@ -195,9 +195,9 @@ pub use modelling::{
     loft_sections_to_point, loft_to_point, loft_to_point_tangent, loft_to_point_with_rails, loft_with_rails, mirror_symmetric, mutual_trim,
     mutual_trim_noted, mutual_trim_part, offset_faces, offset_faces_numbered, revolve, revolve_joining_arcs, revolve_joining_arcs_and_curves,
     revolve_whole, revolve_whole_sides, room_of, rounds_left_on_edges, shell, shell_with_walls, sphere, split_body, split_body_by_faces,
-    split_body_by_sheet_where_it_cuts, split_faces, split_faces_where_crossed, split_faces_with_map, steps_ahead, steps_left, sweep, sweep_helix,
-    sweep_helix_radial, sweep_point_path_with, sweep_whole_sides, sweep_with, swept_parts, swept_volume, swept_volume_along, swept_volume_direct,
-    thicken, torus, transform_face, trim_keep, union_all, wedge,
+    split_body_by_sheet_where_it_cuts, split_faces, split_faces_where_crossed, split_faces_with_map, steps_ahead, steps_alone, steps_left, sweep,
+    sweep_helix, sweep_helix_radial, sweep_point_path_with, sweep_whole_sides, sweep_with, swept_parts, swept_volume, swept_volume_along,
+    swept_volume_direct, thicken, torus, transform_face, trim_keep, union_all, wedge,
 };
 #[cfg(feature = "solidcore")]
 pub use solidcraft_kernel_solidcore::StepsAhead;

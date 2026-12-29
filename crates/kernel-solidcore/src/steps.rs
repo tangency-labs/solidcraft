@@ -4,11 +4,16 @@
 //! A boolean reads and writes its whole body, so a part built by a thousand cuts pays for the
 //! whole part a thousand times (#17793).
 
-use solidcore_record::brep::{Brep, Loop, Region, Shell};
+use cad_geom::axis_geom::span_along_axis;
+use cad_geom::cylinder::{RadiusBand, box_axis_distances};
+use cad_geom::plane_geom::PlaneGeom;
+use solidcore_record::brep::{Brep, Curve, Loop, Region, Shell};
+use solidcore_record::{Plane, Vec3};
 use solidcraft_geom::Aabb3;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
+use crate::api::body_values::Members;
 use crate::body::{FaceSources, RecordCell};
 use crate::history::{EdgeOrigin, FaceOrigin, History, history_failed};
 use crate::{Body, BoolOp, Result};
@@ -263,6 +268,66 @@ pub fn steps_left(base: &Body, steps: Vec<(Body, BoolOp)>, sizes: &[f64]) -> Ste
 /// As [`Body::exact_bounds`].
 pub fn room_of(tool: &Body) -> Result<Aabb3> {
     Ok(tool.exact_bounds()?.inflated(2.0 * tool.tolerance()))
+}
+
+/// Which of `tools`, boxes and rods, are to be cut from or joined to `base` on their own: those
+/// that reach one of its edges, and those clear of its box. One of them among others has
+/// [`steps_together`] refuse them all, and only once it has made their whole cut; this is known
+/// from the tools before anything is cut. It only chooses what to try together: what a try makes
+/// is looked at all the same.
+///
+/// # Errors
+/// A cancellation, or a body whose bounds can't be measured.
+pub fn steps_alone(base: &Body, tools: &[&Body]) -> Result<Vec<bool>> {
+    let (whole, record) = (room_of(base)?, base.record());
+    // Each edge's box, and points it lies within: a line's ends, the box's corners for others.
+    let edges: Vec<(usize, Option<Aabb3>, Vec<Vec3>)> = (record.edges.iter().enumerate())
+        .map(|(e, edge)| {
+            let bounds = crate::intersection::edge_box(edge);
+            let ends = || edge.vertices.iter().filter_map(|&v| record.vertices.get(v as usize)).map(|v| crate::body::v3(v.point)).collect();
+            let corners = |b: Aabb3| (0..8).map(|c| b.point_at_fractions(Vec3::from([c & 1, c >> 1 & 1, c >> 2].map(f64::from)))).collect();
+            let within = if matches!(edge.curve, Curve::Line { .. }) { ends() } else { bounds.map_or_else(Vec::new, corners) };
+            (e, bounds, within)
+        })
+        .collect();
+    let reaches_an_edge = |tool: &Body| -> Result<bool> {
+        let (room, near) = (room_of(tool)?, 2.0 * tool.tolerance() + base.tolerance());
+        if !room.meets(&whole) {
+            return Ok(true);
+        }
+        let faces: Vec<usize> = (0..tool.face_count()).collect();
+        let planes: Vec<Plane> = faces.iter().filter_map(|&f| tool.planar_face(f)).collect();
+        let walls: Vec<RadiusBand> =
+            tool.ops_body().map_or_else(Vec::new, |form| faces.iter().filter_map(|&f| form.0.face_cylinder_band(&form.1, f, near).ok()?).collect());
+        for (edge, bounds, within) in &edges {
+            // Off the tool where a plane of one of its faces, or its round wall, has it outside.
+            let outside = bounds.is_some_and(|b| {
+                !b.inflated(base.tolerance()).meets(&room)
+                    || walls.iter().any(|w| box_axis_distances(w.origin, w.axis, b.min.into(), b.max.into()).is_some_and(|d| d.lo > w.range.hi))
+            }) || planes.iter().any(|p| span_along_axis(within, p.origin, p.normal()).is_some_and(|[low, _]| low > near));
+            if outside {
+                continue;
+            }
+            let gap = match within[..] {
+                [from, to] => crate::distance::segment_closest(from, to, tool, Members::Faces(&faces))?,
+                _ => crate::distance::edges_closest(base, &[*edge], tool, Members::Faces(&faces))?,
+            };
+            // An edge off its faces is outside the tool, or whole inside it.
+            if gap.is_none_or(|gap| gap.distance - gap.unproved <= near || tool.contains(gap.from)) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    };
+    let mut alone = Vec::with_capacity(tools.len());
+    for tool in tools {
+        alone.push(match reaches_an_edge(tool) {
+            Err(e) if crate::watch::cancelled() => return Err(e),
+            // (what can't be measured is not worth a try with the others)
+            answer => answer.unwrap_or(true),
+        });
+    }
+    Ok(alone)
 }
 
 /// The body after the first `count` steps of `run`, not made yet.
@@ -557,8 +622,6 @@ fn places(order: &[usize]) -> Vec<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use solidcore_record::Vec3;
-
     fn v(x: f64, y: f64, z: f64) -> Vec3 {
         Vec3::new(x, y, z)
     }
@@ -709,6 +772,32 @@ mod tests {
         left(&crate::sphere(v(30.0, 20.0, 2.5), 1.0).unwrap(), BoolOp::Cut); // a cavity
         left(&rod(30.0, 20.0, 0.0, 2.0, 5.0), BoolOp::Intersect);
         left(&block(v(20.0, -1.0, -1.0), v(2.0, 42.0, 7.0)), BoolOp::Cut); // parts the plate
+        // where a tool reaches an edge or misses the box is known before anything is cut
+        let (drilled, _) = in_turn(&plate, &[(&hole, BoolOp::Cut)]);
+        let tools = [
+            (rod(30.0, 20.0, 0.0, 2.0, 5.0), false),
+            (rod(57.9, 20.0, 0.0, 2.0, 5.0), false), // 0.1 mm inside the outline
+            (rod(58.1, 20.0, 0.0, 2.0, 5.0), true),
+            (rod(62.0, 20.0, 0.0, 2.0, 5.0), true), // touches the outline
+            (rod(30.0, 20.0, 9.0, 2.0, 5.0), true), // misses the plate
+            (rod(9.1, 5.0, 0.0, 2.0, 5.0), false),  // 0.1 mm beside the hole there is
+            (rod(8.9, 5.0, 0.0, 2.0, 5.0), true),
+            (rod(5.0, 5.0, 3.0, 3.0, 5.0), true),                 // round the hole's rim
+            (block(v(1.0, 1.0, 3.0), v(8.0, 8.0, 5.0)), true),    // the same with a box
+            (block(v(7.5, 1.0, 3.0), v(8.0, 8.0, 5.0)), false),   // beside the hole
+            (block(v(20.0, 30.0, 3.0), v(8.0, 9.9, 5.0)), false), // just inside the outline
+            (block(v(20.0, 30.0, 3.0), v(8.0, 10.1, 5.0)), true), // just over it
+        ];
+        let (s, c) = 0.3_f64.sin_cos();
+        let about_x = [[1.0, 0.0, 0.0, 0.0], [0.0, c, -s, 0.0], [0.0, s, c, 0.0], [0.0, 0.0, 0.0, 1.0]];
+        let about_z = [[c, -s, 0.0, 0.0], [s, c, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+        let turned = |b: &Body| crate::transform_matrix(&crate::transform_matrix(b, about_x).unwrap(), about_z).unwrap();
+        let (body, moved): (Body, Vec<Body>) = (turned(&drilled), tools.iter().map(|(t, _)| turned(t)).collect());
+        let want: Vec<bool> = tools.iter().map(|(_, alone)| *alone).collect();
+        assert_eq!(steps_alone(&drilled, &tools.iter().map(|(t, _)| t).collect::<Vec<_>>()).unwrap(), want);
+        // (turned, the plate's box has the one that misses it inside)
+        let want: Vec<bool> = want.into_iter().enumerate().map(|(k, alone)| alone && k != 4).collect();
+        assert_eq!(steps_alone(&body, &moved.iter().collect::<Vec<_>>()).unwrap(), want, "turned");
         // one step is not made any other way
         assert!(steps_together(&plate, &[(&hole, BoolOp::Cut)]).unwrap().is_none());
     }

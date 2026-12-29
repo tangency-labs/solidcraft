@@ -2379,6 +2379,14 @@ pub fn steps_ahead(_base: &Body, _steps: Vec<(Body, BoolOp)>) -> Result<Option<S
     Ok(None)
 }
 
+/// Which of `tools` are not to be made together with others: the stub build makes none so.
+///
+/// # Errors
+/// Never.
+pub fn steps_alone(_base: &Body, tools: &[&Body]) -> Result<Vec<bool>> {
+    Ok(vec![true; tools.len()])
+}
+
 /// The bodies some cuts and joins of a saved model left.
 #[must_use]
 pub fn steps_left(_base: &Body, _steps: Vec<(Body, BoolOp)>, _sizes: &[f64]) -> Option<StepsAhead> {
