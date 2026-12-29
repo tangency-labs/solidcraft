@@ -1087,7 +1087,7 @@ fn inspecting_a_spline_that_crosses_itself_gives_the_pieces_of_both_regions() {
 ///   can't be rebuilt. After Undo it builds again with the loop picked as its section.
 #[test]
 fn designs_0_74_0_saved_with_one_region_of_a_self_crossing_spline_open_as_saved() {
-    const LOFT_REFUSED: &str = "Loft1 can't be rebuilt in this version (each loft section must be one profile)";
+    const LOFT_REFUSED: &str = "Loft1 can't be rebuilt in this version (the loft's sections have 2, 1 separate profiles";
     let saved = [(3621.931912280391, 341)];
     for (file, was, says, rebuilt) in [
         ("extrude-self-crossing-spline-0.74.0.sc", saved, "B came out differently", vec![UNDER_THE_CROSSING, LOOP_ABOVE_IT]),

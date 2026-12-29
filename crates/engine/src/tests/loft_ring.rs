@@ -159,7 +159,7 @@ fn sections_of_several_profiles_loft_each_on_to_its_like() {
     // As many profiles are needed in every section, and nothing else shapes such a loft yet.
     let fewer = json!([{"sketch": "A", "profiles": all(0.0)}, {"sketch": "B", "profiles": [{"point": [13, 0]}, {"point": [53, 0]}]}]);
     refused(&mut s, fewer, "3, 2 separate profiles");
-    refused(&mut s, json!([{"sketch": "A", "profiles": all(0.0)}, {"sketch": "B", "profiles": [{"point": [13, 0]}]}]), "must be one profile");
+    refused(&mut s, json!([{"sketch": "A", "profiles": all(0.0)}, {"sketch": "B", "profiles": [{"point": [13, 0]}]}]), "3, 1 separate profiles");
     let shaped = json!({"sections": two, "operation": "new", "leave": [{"angle": 10}, null]});
     let why = s.execute("solid.loft", &shaped).unwrap_err().to_string();
     assert!(why.contains("loft them one by one"), "{why}");

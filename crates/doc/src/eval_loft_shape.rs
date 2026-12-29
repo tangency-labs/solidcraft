@@ -770,11 +770,6 @@ pub(super) fn several_profiles(
     keep_starts: bool,
 ) -> Result<Vec<Traced>> {
     let counts: Vec<usize> = regions.iter().map(Vec::len).collect();
-    // The refusal every version gave a section of several profiles beside one of a single profile:
-    // designs saved with such a loft are said to be refused in these words.
-    if counts.contains(&1) {
-        return Err(DocError::Invalid("each loft section must be one profile".into()));
-    }
     if counts.windows(2).any(|w| w.first() != w.last()) {
         let counts = counts.iter().map(usize::to_string).collect::<Vec<_>>().join(", ");
         return Err(DocError::Invalid(format!(
