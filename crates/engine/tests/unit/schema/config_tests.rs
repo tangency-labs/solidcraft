@@ -2,8 +2,8 @@ use serde_json::Value;
 use solidcraft_derive::json;
 
 use super::{
-    ConfigActivation, ConfigColumnParams, ConfigConfigureParams, ConfigRowEditParams, ConfigRowParams, ConfigRuleParams, ConfigTableParams,
-    ConfigTableReply,
+    ConfigActivation, ConfigColumnParams, ConfigConfigureParams, ConfigRowEditParams, ConfigRowParams, ConfigRuleParams, ConfigScopedEditParams,
+    ConfigTableParams, ConfigTableReply,
 };
 use crate::Session;
 use crate::schema::tests::{assert_keys, assert_strict_keeps_todays_errors, conforms};
@@ -37,6 +37,7 @@ fn schemas_and_the_key_check_agree() {
     );
     assert_keys(input_schema_for::<ConfigRowEditParams>(), &["delete", "from", "index", "name", "rename", "reply", "values"]);
     assert_keys(input_schema_for::<ConfigRuleParams>(), &["delete", "id", "index", "rule", "rules"]);
+    assert_keys(input_schema_for::<ConfigScopedEditParams>(), &["expression", "feature", "folder", "joint", "param", "scope", "suppressed"]);
 }
 
 #[test]

@@ -58,6 +58,48 @@ pub struct ConfigRow {
     pub cells: Vec<String>,
 }
 
+/// Which configurations an edit of a parameter or a suppression goes to.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum ConfigEditScope {
+    /// Modify only the active configuration (auto-adding a column if not yet configured).
+    ThisConfiguration,
+    /// Modify all configurations (updates every row if configured, else edits the base design).
+    #[default]
+    AllConfigurations,
+    /// Modify only the listed configuration row IDs (auto-adding a column if not yet configured).
+    Specify { rows: Vec<u64> },
+}
+
+/// An inline edit that can be scoped to one, some, or all configurations.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ScopedConfigEdit {
+    Param { name: String, expr: String },
+    SuppressFeature { id: u64, suppressed: bool },
+    SuppressJoint { id: u64, suppressed: bool },
+    SuppressFolder { id: ObjectId, suppressed: bool },
+}
+
+impl ScopedConfigEdit {
+    pub fn column(&self) -> Column {
+        match self {
+            Self::Param { name, .. } => Column::Param(name.clone()),
+            Self::SuppressFeature { id, .. } => Column::Suppress(*id),
+            Self::SuppressJoint { id, .. } => Column::SuppressJoint(*id),
+            Self::SuppressFolder { id, .. } => Column::SuppressFolder(*id),
+        }
+    }
+
+    fn cell_value(&self) -> String {
+        match self {
+            Self::Param { expr, .. } => expr.clone(),
+            Self::SuppressFeature { suppressed, .. } | Self::SuppressJoint { suppressed, .. } | Self::SuppressFolder { suppressed, .. } => {
+                suppressed.to_string()
+            }
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct ConfigTable {
     pub columns: Vec<Column>,
@@ -923,6 +965,291 @@ impl Document {
             Column::FaceAppearance(target) => appearance_cell(v).is_ok_and(|look| self.config_face_look(target) == look),
         })
     }
+
+    /// Ensure `column` exists in the configuration table, backfilling existing rows with the
+    /// design's current value so non-targeted rows remain unchanged. Returns the column index.
+    fn ensure_config_column(&mut self, column: &Column) -> Result<usize> {
+        if let Some(idx) = self.configs.columns.iter().position(|c| c == column) {
+            return Ok(idx);
+        }
+        if self.configs.columns.len() >= MAX_COLUMNS {
+            return Err(DocError::Invalid("too many columns".into()));
+        }
+        if let Column::SuppressFolder(id) = column {
+            let (features, joints) = self.timeline_group_contents(*id);
+            let overlaps = self.configs.columns.iter().any(|c| match c {
+                Column::Suppress(fid) => features.contains(fid),
+                Column::SuppressJoint(jid) => joints.contains(jid),
+                Column::SuppressFolder(gid) => {
+                    let (gf, gj) = self.timeline_group_contents(*gid);
+                    gf.iter().any(|f| features.contains(f)) || gj.iter().any(|j| joints.contains(j))
+                }
+                _ => false,
+            });
+            if overlaps {
+                return Err(DocError::Invalid(
+                    "cannot add folder suppression column while member features or joints already have suppression columns".into(),
+                ));
+            }
+        }
+        let mut previous =
+            self.config_current(column).ok_or_else(|| DocError::Unknown(format!("configuration target `{}`", self.config_key(column))))?;
+        if let Column::Suppress(fid) = column
+            && self.configs.rules.iter().any(|rule| {
+                rule.enabled
+                    && matches!(
+                        rule.effect,
+                        rules::RuleEffect::DriveSuppression { feature, .. } if feature == *fid
+                    )
+            })
+        {
+            previous = "false".to_string();
+        }
+        let idx = self.configs.columns.len();
+        self.configs.columns.push(column.clone());
+        for row in &mut self.configs.rows {
+            std::sync::Arc::make_mut(row).cells.push(previous.clone());
+        }
+        Ok(idx)
+    }
+
+    /// Refuse a folder with only some of its features and joints suppressed: one value for the
+    /// folder cannot keep that in the rows an edit leaves alone.
+    fn whole_folder_state(&self, id: ObjectId) -> Result<()> {
+        let (features, joints) = self.timeline_group_contents(id);
+        let members: Vec<(&str, bool)> = features
+            .iter()
+            .filter_map(|id| self.feature(*id).map(|f| (f.name.as_str(), f.suppressed)))
+            .chain(joints.iter().filter_map(|id| self.joint(*id).map(|j| (j.name.as_str(), j.suppressed))))
+            .collect();
+        let named = |on: bool| members.iter().filter(|(_, s)| *s == on).map(|(n, _)| format!("`{n}`")).collect::<Vec<_>>().join(", ");
+        let (suppressed, active) = (named(true), named(false));
+        if suppressed.is_empty() || active.is_empty() {
+            return Ok(());
+        }
+        Err(DocError::Invalid(format!(
+            "only some of the folder is suppressed ({suppressed}), not {active}: the other configurations cannot keep that with one value for the folder. \
+             Set these one by one"
+        )))
+    }
+
+    /// The columns whose value in the design is one a rule set: the rule matches, for the active
+    /// row or for the design as it is now, and the design still holds what it drives. A feature a
+    /// rule suppresses counts without a column of its own. None without an active row.
+    fn driven_by_rules(&self) -> Vec<Column> {
+        let Some(active) = self.configs.active_row().filter(|_| !self.configs.rules.is_empty()) else { return Vec::new() };
+        let (mut as_row, mut as_now) = (self.clone(), self.clone());
+        let as_row = as_row.apply_configuration_with_trace(active.id).ok().map(|trace| (as_row, trace));
+        let as_now = as_now.evaluate_configuration_rules().ok().map(|trace| (as_now, trace));
+        let mut driven = Vec::new();
+        for (ruled, trace) in as_row.into_iter().chain(as_now) {
+            for rule in trace.into_iter().filter(|rule| rule.matched) {
+                let column = match rule.effect {
+                    rules::RuleEffect::DriveParameter { parameter, .. } => Column::Param(parameter),
+                    rules::RuleEffect::DriveSuppression { feature, .. } => Column::Suppress(feature),
+                    _ => continue,
+                };
+                if !driven.contains(&column) && self.config_current(&column) == ruled.config_current(&column) {
+                    driven.push(column);
+                }
+            }
+        }
+        driven
+    }
+
+    /// Whether the active row suppresses `feature` before any rule runs: by its own column or its
+    /// folder's, the later one, else not.
+    fn suppressed_by_active_row(&self, feature: u64) -> Result<bool> {
+        let mut on = false;
+        if let Some(row) = self.configs.active_row() {
+            for (column, cell) in self.configs.columns.iter().zip(&row.cells) {
+                let covers = match column {
+                    Column::Suppress(id) => *id == feature,
+                    Column::SuppressFolder(id) => self.timeline_group_contents(*id).0.contains(&feature),
+                    _ => false,
+                };
+                if covers {
+                    on = suppression_cell(cell)?;
+                }
+            }
+        }
+        Ok(on)
+    }
+
+    /// Make `edit` in the design. What a rule had set (`driven`) goes back to the active row's own
+    /// value first, so that a rule the edit turns off leaves nothing behind; the rules run after.
+    fn apply_scoped_edit_to_design(&mut self, edit: &ScopedConfigEdit, driven: &[Column]) -> Result<()> {
+        let mut changes = Vec::new();
+        for column in driven {
+            match column {
+                Column::Param(name) if !matches!(edit, ScopedConfigEdit::Param { name: edited, .. } if edited == name) => {
+                    let at = self.configs.columns.iter().position(|c| c == column);
+                    if let Some(cell) = at.and_then(|at| self.configs.active_row()?.cells.get(at)) {
+                        changes.push((name.clone(), cell.clone()));
+                    }
+                }
+                Column::Suppress(id) => {
+                    let on = self.suppressed_by_active_row(*id)?;
+                    if let Some(feature) = self.feature_mut(*id) {
+                        feature.suppressed = on;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let ScopedConfigEdit::Param { name, expr } = edit {
+            changes.push((name.clone(), expr.clone()));
+        }
+        if !changes.is_empty() {
+            self.change_params_atomic(&changes)?;
+        }
+        match edit {
+            ScopedConfigEdit::Param { .. } => {}
+            ScopedConfigEdit::SuppressFeature { id, suppressed } => {
+                let feature = self.feature_mut(*id).ok_or_else(|| DocError::Unknown(format!("feature {id} is gone")))?;
+                feature.suppressed = *suppressed;
+            }
+            ScopedConfigEdit::SuppressJoint { id, suppressed } => {
+                let joint = self.joint_mut(*id).ok_or_else(|| DocError::Unknown(format!("joint {id} is gone")))?;
+                joint.suppressed = *suppressed;
+            }
+            ScopedConfigEdit::SuppressFolder { id, suppressed } => {
+                if self.timeline_group(*id).is_none() {
+                    return Err(DocError::Unknown(format!("folder {id} is gone")));
+                }
+                let (features, joints) = self.timeline_group_contents(*id);
+                for fid in features {
+                    if let Some(f) = self.feature_mut(fid) {
+                        f.suppressed = *suppressed;
+                    }
+                }
+                if !joints.is_empty() {
+                    let joint_set: BTreeSet<u64> = joints.into_iter().collect();
+                    for joint in &mut self.assembly.joints {
+                        if joint_set.contains(&joint.id) {
+                            joint.suppressed = *suppressed;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Edit a parameter or a suppression in the configurations `scope` names, all or nothing. A
+    /// row that is not one of them keeps its value: when the edit needs a new column, the column
+    /// starts with the design's own value. Returns what the rules did to the design, if it changed.
+    pub fn apply_scoped_config_edit(&mut self, edit: ScopedConfigEdit, scope: ConfigEditScope) -> Result<Vec<RuleTrace>> {
+        let cell_value = edit.cell_value();
+        if cell_value.len() > 4096 {
+            return Err(DocError::Invalid("configuration value too long".into()));
+        }
+        let column = edit.column();
+        let mut next = self.clone();
+
+        let (target_indices, apply_to_design) = match scope {
+            ConfigEditScope::AllConfigurations => {
+                let indices = if next.configs.columns.contains(&column) { (0..next.configs.rows.len()).collect() } else { Vec::new() };
+                (indices, true)
+            }
+            ConfigEditScope::ThisConfiguration => {
+                let active_name = next.configs.active.clone().ok_or_else(|| DocError::Invalid("no configuration is active".into()))?;
+                let active_idx = next
+                    .configs
+                    .rows
+                    .iter()
+                    .position(|r| r.name == active_name)
+                    .ok_or_else(|| DocError::Unknown(format!("configuration `{active_name}`")))?;
+                (vec![active_idx], true)
+            }
+            ConfigEditScope::Specify { rows } => {
+                if rows.is_empty() {
+                    return Err(DocError::Invalid("specify at least one configuration row".into()));
+                }
+                let mut indices = Vec::with_capacity(rows.len());
+                for id in rows {
+                    let idx = next.configs.rows.iter().position(|r| r.id == id).ok_or_else(|| DocError::Unknown(format!("configuration `{id}`")))?;
+                    if !indices.contains(&idx) {
+                        indices.push(idx);
+                    }
+                }
+                let active_idx = next.configs.active.as_deref().and_then(|name| next.configs.rows.iter().position(|r| r.name == name));
+                let touches_active = active_idx.is_some_and(|i| indices.contains(&i));
+                (indices, touches_active)
+            }
+        };
+
+        if !target_indices.is_empty() {
+            if let Column::SuppressFolder(id) = &column
+                && !next.configs.columns.contains(&column)
+                && target_indices.len() < next.configs.rows.len()
+            {
+                next.whole_folder_state(*id)?;
+            }
+            let col_idx = next.ensure_config_column(&column)?;
+            for &row_idx in &target_indices {
+                if let Some(row) = next.configs.rows.get_mut(row_idx) {
+                    let row = std::sync::Arc::make_mut(row);
+                    if let Some(cell) = row.cells.get_mut(col_idx) {
+                        *cell = cell_value.clone();
+                    } else {
+                        return Err(DocError::Invalid("configuration table has incomplete rows".into()));
+                    }
+                }
+            }
+        }
+
+        // Reject feature/joint suppression edits that a later folder column would override on reactivation.
+        if let Some(col_idx) = next.configs.columns.iter().position(|c| c == &column) {
+            let later_folder = match &edit {
+                ScopedConfigEdit::SuppressFeature { id, .. } => next.configs.columns[col_idx + 1..].iter().any(|c| match c {
+                    Column::SuppressFolder(gid) => next.timeline_group_contents(*gid).0.contains(id),
+                    _ => false,
+                }),
+                ScopedConfigEdit::SuppressJoint { id, .. } => next.configs.columns[col_idx + 1..].iter().any(|c| match c {
+                    Column::SuppressFolder(gid) => next.timeline_group_contents(*gid).1.contains(id),
+                    _ => false,
+                }),
+                _ => false,
+            };
+            if later_folder {
+                return Err(DocError::Invalid("a later folder suppression column overrides this target; edit the folder instead".into()));
+            }
+        }
+
+        let mut trace = Vec::new();
+        if apply_to_design {
+            let driven = self.driven_by_rules();
+            next.apply_scoped_edit_to_design(&edit, &driven)?;
+            if !next.configs.rules.is_empty() {
+                trace = next.evaluate_configuration_rules()?;
+            }
+            next.restore_active_configuration_body_names(None);
+        }
+
+        if matches!(edit, ScopedConfigEdit::Param { .. }) {
+            // Every row the edit changed must still go on the design, the active one too: the
+            // design can differ from its row, so an edit that suits the design can leave the row
+            // with a loop.
+            for &row_idx in &target_indices {
+                let Some(row) = next.configs.rows.get(row_idx) else { continue };
+                next.clone().apply_configuration(row.id)?;
+            }
+            // Without a column no row changed, but every row now goes on a changed design. A row
+            // that could not be used before either is not this edit's doing.
+            if target_indices.is_empty() {
+                for row in &next.configs.rows {
+                    if let Err(e) = next.clone().apply_configuration(row.id)
+                        && self.clone().apply_configuration(row.id).is_ok()
+                    {
+                        return Err(e);
+                    }
+                }
+            }
+        }
+        *self = next;
+        Ok(trace)
+    }
 }
 
 #[cfg(test)]
@@ -1358,5 +1685,140 @@ mod tests {
         d.apply_configuration("FeatureWins").unwrap();
         assert!(!d.feature(f_inner).unwrap().suppressed);
         assert!(d.configuration_matches());
+    }
+
+    /// The active row is tried like the others: the design can differ from it, and an edit that
+    /// suits the design can leave the row with `a = b`, `b = a`.
+    #[test]
+    fn a_scoped_edit_that_leaves_a_row_with_a_loop_is_refused() {
+        let mut d = Document::new("Loop");
+        d.set_param("a", "10 mm", None, None).unwrap();
+        d.set_param("b", "a", None, None).unwrap();
+        let one = d.add_configuration_row("One".into(), vec![]).unwrap();
+        d.add_configuration_row("Two".into(), vec![]).unwrap();
+        d.configs.active = Some("One".into());
+        let edit = |name: &str, expr: &str| ScopedConfigEdit::Param { name: name.into(), expr: expr.into() };
+        d.apply_scoped_config_edit(edit("b", "a"), ConfigEditScope::ThisConfiguration).unwrap();
+        // The design no longer has the row's `b = a`.
+        d.set_param("b", "5 mm", None, None).unwrap();
+        for scope in [ConfigEditScope::ThisConfiguration, ConfigEditScope::AllConfigurations, ConfigEditScope::Specify { rows: vec![one] }] {
+            let before = d.clone();
+            let error = d.apply_scoped_config_edit(edit("a", "b"), scope.clone()).unwrap_err().to_string();
+            assert!(error.contains("configuration `One`"), "{scope:?}: {error}");
+            assert_eq!(d.configs, before.configs, "{scope:?}");
+            assert_eq!(d.param("a").unwrap().expr, "10 mm", "{scope:?}");
+        }
+        d.apply_scoped_config_edit(edit("a", "12 mm"), ConfigEditScope::ThisConfiguration).unwrap();
+        d.apply_configuration(one).unwrap();
+        assert_eq!(d.param_values().0["b"].v, 12.0);
+    }
+
+    #[test]
+    fn scoped_config_edit_this_all_and_specify() {
+        let mut d = Document::new("ScopedEdits");
+        d.set_param("width", "10 mm", None, None).unwrap();
+        let boss = test_box(&mut d, "Boss");
+        let default_id = d.add_configuration_row("Default".into(), vec![]).unwrap();
+        let wide_id = d.add_configuration_row("Wide".into(), vec![]).unwrap();
+        d.configs.active = Some("Default".into());
+
+        // "All Configurations" on an unconfigured param edits the base design without adding a column.
+        d.apply_scoped_config_edit(ScopedConfigEdit::Param { name: "width".into(), expr: "15 mm".into() }, ConfigEditScope::AllConfigurations)
+            .unwrap();
+        assert!(d.configs.columns.is_empty());
+        assert_eq!(d.param_values().0["width"].v, 15.0);
+
+        // "This Configuration" auto-adds the column and preserves 15 mm on the inactive "Wide" row.
+        d.apply_scoped_config_edit(ScopedConfigEdit::Param { name: "width".into(), expr: "25 mm".into() }, ConfigEditScope::ThisConfiguration)
+            .unwrap();
+        assert_eq!(d.configs.columns, vec![Column::Param("width".into())]);
+        assert_eq!(d.configs.row(RowKey::Id(default_id)).unwrap().cells, vec!["25 mm"]);
+        assert_eq!(d.configs.row(RowKey::Id(wide_id)).unwrap().cells, vec!["15 mm"]);
+        assert!(d.configuration_matches());
+
+        // "Specify" targeting only the inactive row leaves the live design untouched.
+        d.apply_scoped_config_edit(
+            ScopedConfigEdit::SuppressFeature { id: boss, suppressed: true },
+            ConfigEditScope::Specify { rows: vec![wide_id] },
+        )
+        .unwrap();
+        assert!(!d.feature(boss).unwrap().suppressed);
+        d.apply_configuration(wide_id).unwrap();
+        assert!(d.feature(boss).unwrap().suppressed);
+        assert_eq!(d.param_values().0["width"].v, 15.0);
+    }
+
+    /// Rules that hold from L = 90 mm on: B = 50 mm, and `Boss` suppressed. The row says
+    /// L = 106 mm, B = 54 mm; `C` has a column too, but no rule. With `column`, so has `Boss`.
+    fn ruled(column: bool) -> (Document, u64) {
+        let mut d = Document::new("Ruled");
+        for (name, value) in [("L", "106 mm"), ("B", "54 mm"), ("C", "7 mm")] {
+            d.set_param(name, value, None, None).unwrap();
+        }
+        let boss = test_box(&mut d, "Boss");
+        d.configs.columns = ["L", "B", "C"].map(|name| Column::Param(name.into())).to_vec();
+        let mut cells: Vec<String> = ["106 mm", "54 mm", "7 mm"].map(String::from).to_vec();
+        if column {
+            d.configs.columns.push(Column::Suppress(boss));
+            cells.push("false".into());
+        }
+        let row = d.add_configuration_row("Long".into(), cells).unwrap();
+        let effects = [
+            rules::RuleEffect::DriveParameter { parameter: "B".into(), expression: "50 mm".into() },
+            rules::RuleEffect::DriveSuppression { feature: boss, value: true },
+        ];
+        for (i, effect) in effects.into_iter().enumerate() {
+            d.configs.rules.push(rules::ConfigRule {
+                id: format!("r{i}"),
+                name: format!("Long part {i}"),
+                enabled: true,
+                length_unit: None,
+                enforce_on_edit: false,
+                condition: rules::RuleCondition::Parameter { parameter: "L".into(), operator: rules::RuleOperator::Ge, expression: "90 mm".into() },
+                effect,
+            });
+        }
+        d.apply_configuration(row).unwrap();
+        assert_eq!(d.param_values().0["B"].v, 50.0);
+        assert!(d.feature(boss).unwrap().suppressed);
+        (d, boss)
+    }
+
+    fn set_length(d: &mut Document, value: &str) {
+        let edit = ScopedConfigEdit::Param { name: "L".into(), expr: value.into() };
+        d.apply_scoped_config_edit(edit, ConfigEditScope::ThisConfiguration).unwrap();
+    }
+
+    #[test]
+    fn a_scoped_edit_that_turns_a_rule_off_puts_the_rows_value_back() {
+        for column in [true, false] {
+            let (mut d, boss) = ruled(column);
+            set_length(&mut d, "58 mm");
+            assert_eq!(d.param("B").unwrap().expr, "54 mm", "column {column}");
+            assert!(!d.feature(boss).unwrap().suppressed, "column {column}");
+            assert!(d.configuration_matches(), "column {column}");
+            // On again, and an edit that leaves the rules on keeps what they set.
+            for value in ["95 mm", "120 mm"] {
+                set_length(&mut d, value);
+                assert_eq!(d.param("B").unwrap().expr, "50 mm", "column {column}, {value}");
+                assert!(d.feature(boss).unwrap().suppressed, "column {column}, {value}");
+                assert!(d.configuration_matches(), "column {column}, {value}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_scoped_edit_that_turns_a_rule_off_keeps_other_changes_in_the_design() {
+        // `C` differs from its row, and no rule drives it.
+        let (mut d, _) = ruled(true);
+        d.set_param("C", "9 mm", None, None).unwrap();
+        set_length(&mut d, "58 mm");
+        assert_eq!(d.param("C").unwrap().expr, "9 mm");
+        assert_eq!(d.param("B").unwrap().expr, "54 mm");
+        // `B` was changed by hand after the rule had set it.
+        let (mut d, _) = ruled(true);
+        d.set_param("B", "61 mm", None, None).unwrap();
+        set_length(&mut d, "58 mm");
+        assert_eq!(d.param("B").unwrap().expr, "61 mm");
     }
 }

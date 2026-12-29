@@ -6,7 +6,7 @@ use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Weak};
 
 use serde_json::{Value, json};
-use solidcraft_doc::config::{Column, MAX_COLUMNS, RowKey, RuleEffect, RuleTrace};
+use solidcraft_doc::config::{Column, MAX_COLUMNS, RowKey, RuleEffect, RuleTrace, ScopedConfigEdit};
 use solidcraft_doc::ids::ObjectId;
 use solidcraft_doc::{DEFAULT_MATERIAL, Document};
 
@@ -14,10 +14,11 @@ use super::CommandSpec;
 use crate::params::{bad, bool_, str_, string_list};
 use crate::schema::config::{
     ConfigActivateParams, ConfigActivation, ConfigActivationOutput, ConfigActivationSummary, ConfigColumnParams, ConfigConfigureParams,
-    ConfigRebuildAll, ConfigRebuildAllParams, ConfigRowEditParams, ConfigRowParams, ConfigRowReply, ConfigRowSummary, ConfigRuleParams, ConfigTable,
-    ConfigTableOutput, ConfigTableParams, ConfigTableReadParams, ConfigTableReply, ConfigTableRow, ConfigTableSummary, ConfigTarget, ConfigUpdate,
-    ConfigUpdateParams, RowProblems, RowReplyKind,
+    ConfigRebuildAll, ConfigRebuildAllParams, ConfigRowEditParams, ConfigRowParams, ConfigRowReply, ConfigRowSummary, ConfigRuleParams,
+    ConfigScopeParam, ConfigScopedEditParams, ConfigScopedEditReply, ConfigTable, ConfigTableOutput, ConfigTableParams, ConfigTableReadParams,
+    ConfigTableReply, ConfigTableRow, ConfigTableSummary, ConfigTarget, ConfigUpdate, ConfigUpdateParams, RowProblems, RowReplyKind,
 };
+use crate::schema::parameters::ParamRename;
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{Result, Session};
 
@@ -31,6 +32,7 @@ const ROW_EDIT_CONTRACT: TypedContract<ConfigRowEditParams> = TypedContract::new
 const RULE_CONTRACT: TypedContract<ConfigRuleParams> = TypedContract::new();
 const UPDATE_CONTRACT: TypedContract<ConfigUpdateParams> = TypedContract::new();
 const REBUILD_ALL_CONTRACT: TypedContract<ConfigRebuildAllParams> = TypedContract::new();
+const SCOPED_EDIT_CONTRACT: TypedContract<ConfigScopedEditParams> = TypedContract::new();
 
 pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new("config.configure", "Configure", crate::checked!("config.configure", configure))
@@ -97,6 +99,12 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&TABLE_CONTRACT)
         .output(output_schema_for::<ConfigTableReply>)
         .params("ordered typed rules, rows and active state"),
+    CommandSpec::new("config.scoped_edit", "Edit in Configurations", crate::checked!("config.scoped_edit", scoped_edit))
+        .icon("configuration_table")
+        .contract(&SCOPED_EDIT_CONTRACT)
+        .output(output_schema_for::<ConfigScopedEditReply>)
+        .params("param? + expression? | (feature? | joint? | folder?) + suppressed?; scope?: {mode: this_configuration | all_configurations | specify, rows?: [id]}"
+        ),
 ];
 
 fn folder_id(s: &Session, value: &Value, cmd: &str) -> Result<ObjectId> {
@@ -1320,19 +1328,232 @@ fn update_from_design(s: &mut Session, p: &Value) -> Result<Value> {
     to_reply(cmd, ConfigUpdate { table: table(s, cmd)?, row: name, updated, driven_by_rule, not_captured, param_warnings: Vec::new() })
 }
 
-/// The changes to features and parameters the configuration table has no column for, since a row
-/// was last put on the design or took the design's values in this session (or else since the
-/// design was opened or saved): each as the column key that would hold it.
-fn not_captured(s: &Session) -> Vec<String> {
-    // Before any row was put on the design in this session: the design as it was opened or last saved.
-    // A row put on the design and undone since (another active row) falls back the same way.
-    // The row by its id, which a rename keeps.
-    let baseline = match &s.config_baseline {
+/// Where the sketch dimension `name` is negative after a scoped edit, when it is one that measures
+/// to one side, whose sketch can only solve a positive value: `Some(Some(row))` in that
+/// configuration, `Some(None)` in the design itself. An edit that reaches the design turns such a
+/// dimension to its other side instead ([`super::parameters::normalize_negative_dimension`]); one
+/// of only configurations that are not active cannot, since the sketch is the design's.
+fn negative_dimension_row(s: &Session, name: &str, scope: &solidcraft_doc::config::ConfigEditScope) -> Option<Option<String>> {
+    use solidcraft_doc::config::ConfigEditScope;
+    if !super::parameters::is_sided_dimension(&s.doc, name) {
+        return None;
+    }
+    let negative = |doc: &solidcraft_doc::Document| {
+        let value = doc.param_values().0.get(name).and_then(|v| v.to_kind(solidcraft_doc::expr::Kind::Length).ok());
+        value.is_some_and(|v| v < 0.0)
+    };
+    let configs = &s.doc.configs;
+    let active = configs.active_row().map(|r| r.id);
+    for row in &configs.rows {
+        let edited = match scope {
+            ConfigEditScope::ThisConfiguration => active == Some(row.id),
+            ConfigEditScope::AllConfigurations => true,
+            ConfigEditScope::Specify { rows } => rows.contains(&row.id),
+        };
+        if !edited {
+            continue;
+        }
+        let mut trial = (*s.doc).clone();
+        if trial.apply_configuration(row.id).is_ok() && negative(&trial) {
+            return Some(Some(row.name.clone()));
+        }
+    }
+    (matches!(scope, ConfigEditScope::AllConfigurations) && negative(&s.doc)).then_some(None)
+}
+
+/// `config.scoped_edit`: a parameter's value or a suppression, set in the active configuration, in
+/// all of them, or in the ones listed.
+fn scoped_edit(s: &mut Session, p: &Value) -> Result<Value> {
+    let before = s.doc.clone();
+    let result = scoped_edit_from(s, p, &before);
+    if result.is_err() {
+        s.doc = before;
+        s.refresh();
+    }
+    result
+}
+
+/// [`scoped_edit`] of the design `before`, which a refused edit leaves changed.
+fn scoped_edit_from(s: &mut Session, p: &Value, before: &std::sync::Arc<solidcraft_doc::Document>) -> Result<Value> {
+    let cmd = "config.scoped_edit";
+    let solved = s.solved_sketches();
+    let scope_param: ConfigScopeParam = match p.get("scope") {
+        None | Some(Value::Null) => ConfigScopeParam::AllConfigurations,
+        Some(v) => serde_json::from_value(v.clone()).map_err(|e| bad(cmd, e.to_string()))?,
+    };
+    let scope: solidcraft_doc::config::ConfigEditScope = scope_param.into();
+
+    let targets = ["param", "feature", "joint", "folder"].iter().filter(|k| p.get(**k).is_some()).count();
+    if targets != 1 {
+        return Err(bad(cmd, "give exactly one target: `param`, `feature`, `joint`, or `folder`"));
+    }
+
+    let mut renamed = None;
+    let edit = if let Some(name) = str_(p, "param") {
+        let expr = match p.get("expression") {
+            Some(Value::String(text)) => text.clone(),
+            Some(Value::Number(n)) => n.to_string(),
+            _ => return Err(bad(cmd, "`expression` is required when targeting `param`")),
+        };
+        if !super::parameters::is_text(s, name, None) {
+            super::features::typed(&expr).map_err(|why| bad(cmd, why.to_string()))?;
+        }
+        let (name, expr) = match super::parameters::name_by_definition(s, cmd, name, None, &expr)? {
+            Some(named) => {
+                renamed = named.renamed;
+                (named.name, named.expression)
+            }
+            None => (name.to_string(), expr),
+        };
+        super::sketch_group::refuse_held_parameters(&s.doc, &[&name], cmd)?;
+        ScopedConfigEdit::Param { name, expr }
+    } else {
+        let suppressed = bool_(p, "suppressed").ok_or_else(|| bad(cmd, "`suppressed` (true/false) is required"))?;
+        if let Some(id) = p.get("feature").and_then(Value::as_u64) {
+            s.doc.feature(id).ok_or_else(|| bad(cmd, format!("no feature {id}")))?;
+            ScopedConfigEdit::SuppressFeature { id, suppressed }
+        } else if let Some(name) = str_(p, "feature") {
+            ScopedConfigEdit::SuppressFeature { id: feature_id(s, name, cmd)?, suppressed }
+        } else if let Some(joint_val) = p.get("joint") {
+            let id = super::joints::joint_id(s, Some(joint_val), cmd)?;
+            ScopedConfigEdit::SuppressJoint { id, suppressed }
+        } else if let Some(folder_val) = p.get("folder") {
+            let id = folder_id(s, folder_val, cmd)?;
+            ScopedConfigEdit::SuppressFolder { id, suppressed }
+        } else {
+            return Err(bad(cmd, "give `param`, `feature`, `joint`, or `folder`"));
+        }
+    };
+
+    let touches_live = !matches!(
+        &scope,
+        solidcraft_doc::config::ConfigEditScope::Specify { rows }
+            if s.doc.configs.active_row().is_none_or(|r| !rows.contains(&r.id))
+    );
+    let param_edit = match &edit {
+        ScopedConfigEdit::Param { name, expr } => Some((name.clone(), expr.clone())),
+        _ => None,
+    };
+    let named = s.doc.clone();
+    let mut also_turned = Vec::new();
+    let target = edit.clone();
+    s.doc_mut().apply_scoped_config_edit(edit, scope.clone()).map_err(|e| bad(cmd, e.to_string()))?;
+    if touches_live && let Some((name, expr)) = &param_edit {
+        if let Some(flipped) = super::parameters::normalize_negative_dimension(s, name, expr) {
+            s.doc_mut()
+                .apply_scoped_config_edit(ScopedConfigEdit::Param { name: name.clone(), expr: flipped }, scope.clone())
+                .map_err(|e| bad(cmd, e.to_string()))?;
+            also_turned = left_alone(&s.doc.configs, &scope);
+        }
+        super::parameters::keep_dimension_start(s, name);
+    }
+    if let Some((name, _)) = &param_edit
+        && let Some(row) = negative_dimension_row(s, name, &scope)
+    {
+        let of = row.map(|row| format!(" in configuration `{row}`")).unwrap_or_default();
+        return Err(bad(cmd, format!("the dimension `{name}` would be negative{of}, which its sketch cannot solve: give a positive value")));
+    }
+    s.settle_value_edit(&solved)?;
+    if !s.doc.configs.rules.is_empty() {
+        validate_rows(s, Some(before), cmd)?;
+    }
+    if touches_live || renamed.is_some() {
+        carry_into_baseline(s, &named, &target, renamed.as_ref());
+    }
+    if let Some(id) = s.doc.configs.active_row().map(|r| r.id) {
+        remember(s, id, problems_now(s));
+    }
+    to_reply(cmd, ConfigScopedEditReply { table: table(s, cmd)?, renamed, also_turned, param_warnings: Vec::new() })
+}
+
+/// The names of the configurations an edit of `scope` leaves as they are.
+fn left_alone(configs: &solidcraft_doc::config::ConfigTable, scope: &solidcraft_doc::config::ConfigEditScope) -> Vec<String> {
+    use solidcraft_doc::config::ConfigEditScope;
+    let active = configs.active_row().map(|r| r.id);
+    let others = configs.rows.iter().filter(|row| match scope {
+        ConfigEditScope::ThisConfiguration => active != Some(row.id),
+        ConfigEditScope::AllConfigurations => false,
+        ConfigEditScope::Specify { rows } => !rows.contains(&row.id),
+    });
+    others.map(|row| row.name.clone()).collect()
+}
+
+/// Put what a scoped edit set (`target`, with the name it `renamed` its parameter to, and whatever
+/// else it changed since `before`: a rule's effect, a folder's members) into the design
+/// [`not_captured`] compares with. Changes made before the edit stay listed.
+fn carry_into_baseline(s: &mut Session, before: &solidcraft_doc::Document, target: &ScopedConfigEdit, renamed: Option<&ParamRename>) {
+    let mut baseline = capture_baseline(s).clone();
+    if let Some(name) = renamed {
+        // A parameter added since that design was kept is not in it.
+        let _ = baseline.rename_param(&name.from, &name.to);
+    }
+    // The active row is what tells a baseline that still holds from one undone since.
+    baseline.configs = s.doc.configs.clone();
+    let was: BTreeMap<String, String> = before.all_param_exprs().into_iter().map(|(name, expr, _)| (name, expr)).collect();
+    for (name, expr, _) in s.doc.all_param_exprs() {
+        let edited = matches!(target, ScopedConfigEdit::Param { name: of, .. } if *of == name);
+        if !edited && was.get(&name) == Some(&expr) {
+            continue;
+        }
+        if let Some(p) = baseline.params.iter_mut().find(|p| p.name == name) {
+            p.expr = expr;
+            continue;
+        }
+        let input = baseline.features.iter().find_map(|f| Some((f.id, f.param_names.iter().position(|n| *n == name)?)));
+        if let Some((id, at)) = input
+            && let Some(f) = baseline.feature_mut(id)
+            && let Some((_, input, _)) = f.kind.inputs_mut().into_iter().nth(at)
+        {
+            *input = expr.into();
+        }
+    }
+    if let ScopedConfigEdit::Param { name, .. } = target
+        && let Some(now) = s.doc.text_params.iter().find(|p| p.name == *name)
+        && let Some(p) = baseline.text_params.iter_mut().find(|p| p.name == *name)
+    {
+        p.text = now.text.clone();
+        p.built = now.built;
+    }
+    let (in_folder, joints_in_folder) = match target {
+        ScopedConfigEdit::SuppressFolder { id, .. } => s.doc.timeline_group_contents(*id),
+        _ => Default::default(),
+    };
+    for feature in &s.doc.features {
+        let edited = in_folder.contains(&feature.id) || matches!(target, ScopedConfigEdit::SuppressFeature { id, .. } if *id == feature.id);
+        if (edited || before.feature(feature.id).is_some_and(|f| f.suppressed != feature.suppressed))
+            && let Some(f) = baseline.feature_mut(feature.id)
+        {
+            f.suppressed = feature.suppressed;
+        }
+    }
+    for joint in &s.doc.assembly.joints {
+        let edited = joints_in_folder.contains(&joint.id) || matches!(target, ScopedConfigEdit::SuppressJoint { id, .. } if *id == joint.id);
+        if (edited || before.joint(joint.id).is_some_and(|j| j.suppressed != joint.suppressed))
+            && let Some(j) = baseline.joint_mut(joint.id)
+        {
+            j.suppressed = joint.suppressed;
+        }
+    }
+    s.config_baseline = Some((s.document_id.clone(), std::sync::Arc::new(baseline)));
+}
+
+/// The design [`not_captured`] compares with. Before any row was put on the design in this
+/// session: the design as it was opened or last saved. A row put on the design and undone since
+/// (another active row) falls back the same way. The row by its id, which a rename keeps.
+fn capture_baseline(s: &Session) -> &solidcraft_doc::Document {
+    match &s.config_baseline {
         Some((id, baseline)) if *id == s.document_id && baseline.configs.active_row().map(|r| r.id) == s.doc.configs.active_row().map(|r| r.id) => {
             baseline
         }
         _ => &s.saved,
-    };
+    }
+}
+
+/// The changes to features and parameters the configuration table has no column for, since a row
+/// was last put on the design or took the design's values in this session (or else since the
+/// design was opened or saved): each as the column key that would hold it.
+fn not_captured(s: &Session) -> Vec<String> {
+    let baseline = capture_baseline(s);
     let columns = &s.doc.configs.columns;
     let mut captured_feature_state = BTreeMap::new();
     let mut captured_joint_state = BTreeMap::new();

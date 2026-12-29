@@ -370,6 +370,12 @@ pub(super) fn show(app: &mut SolveApp, ctx: &egui::Context, e: &mut Edit, at: Po
                     answer = Some(false);
                     escaped = true;
                 }
+                // Above the value: the names suggested for it are listed right under it.
+                let choice = if e.sheet.is_none() && e.draft.is_none() && e.driven.is_none() {
+                    crate::browser::config_scope_selector(app, ui, "dim_win_config_scope", &mut e.scope)
+                } else {
+                    Default::default()
+                };
                 // The whole value is selected before the field reads its state, every frame until the
                 // person takes it over, so the first key replaces it (#25905, as in the in-viewport
                 // box, #11204): only on the first frame was not enough, since a frame without the
@@ -451,6 +457,9 @@ pub(super) fn show(app: &mut SolveApp, ctx: &egui::Context, e: &mut Edit, at: Po
                     crate::ui_kit::text(ui, error, crate::ui_kit::Text::Report("dimension_error", true));
                 }
                 let create = super::create_variable_button(ui, e.create_variable.as_ref());
+                if choice.picked {
+                    r.request_focus();
+                }
                 // The user parameters the value names, each in its own field (#16319).
                 let row_state = parameter_fields(app, ui, id, width, e, &rows, row_error.is_some());
                 if !rows.is_empty() {
@@ -480,12 +489,13 @@ pub(super) fn show(app: &mut SolveApp, ctx: &egui::Context, e: &mut Edit, at: Po
                     None
                 } else if e.fresh > 0
                     || on_window
+                    || choice.busy
                     || grabbed
                     || by != 0.0
                     || (lost_or_outside_press && press_on_reference)
                     || (left && pointer_pos.is_some_and(super::over_orientation_control))
                 {
-                    if !r.has_focus() {
+                    if !choice.busy && !r.has_focus() {
                         r.request_focus();
                     }
                     None

@@ -63,6 +63,8 @@ mod component_link_saved_tests;
 pub(crate) mod config {
     #[path = "config_certificate_tests.rs"]
     mod certificate_tests;
+    #[path = "config_scoped_tests.rs"]
+    mod scoped_tests;
     #[path = "config_style_tests.rs"]
     mod style_tests;
 }
