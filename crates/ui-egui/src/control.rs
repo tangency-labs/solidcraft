@@ -2789,6 +2789,7 @@ pub(crate) struct BackgroundSavedEvent {
 /// without borrowing the foreground tab's session, camera, or UI state. All of the configuration
 /// is only read, except the user's libraries and library picks ([`crate::library_picks::keep`]).
 pub(crate) struct BackgroundContext<'a> {
+    pub(crate) worker_wake: Option<&'a crate::WorkerWake>,
     pub(crate) preferences: &'a mut crate::prefs::Prefs,
     /// The user's libraries, which each command reads and a library write updates.
     pub(crate) library_places: &'a mut crate::library_places::Places,

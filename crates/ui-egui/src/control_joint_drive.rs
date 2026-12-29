@@ -169,7 +169,7 @@ fn update(app: &mut SolveApp, ctx: &egui::Context, req: ControlRequest, scope: O
     }
     let progress = control_job::progress_of(&req.ticket);
     let wake = ctx.clone();
-    let Some(result) = control_job::spawn(scope, progress, move || {
+    let Some(result) = control_job::spawn_with_wake(app.services.worker_wake.as_ref(), scope, progress, move || {
         let result = work();
         wake.request_repaint();
         result
