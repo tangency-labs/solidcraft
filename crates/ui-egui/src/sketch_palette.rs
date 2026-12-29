@@ -408,7 +408,11 @@ fn image_tool_body(app: &mut SolveApp, ui: &mut egui::Ui) {
 /// showing a single button that does nothing. The palette's vertical space is already budgeted
 /// down to the footer, so an inert row would cost the Options list real height.
 fn active_feature(app: &SolveApp) -> Option<(&'static crate::sketch_families::Family, &'static str)> {
-    let id = app.tool.as_ref()?.cmd;
+    let tool = app.tool.as_ref()?;
+    // The Line tool drawing an arc by direction is still the Line tool: its options stay, with the
+    // row that goes back to lines.
+    let line_arc = app.preferences.line_arc_by_direction && crate::sketch_line_arc::in_arc_mode(tool);
+    let id = if line_arc { "sketch.line" } else { tool.cmd };
     let family = crate::sketch_families::family(id)?;
     (family.commands.len() > 1).then_some((family, id))
 }
@@ -720,10 +724,19 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
     let mut frame_image = false;
     let fixed_offered = image_tool && crate::sketch_tools::fixed_plane_offered(app);
     let mut use_fixed = false;
+    let infer = app.preferences.sketch_infer_constraints;
+    let mut infer_clicked = false;
     // The 3-Point Arc's tangent snap (#20719): a mode of that tool, so it is here and not in
     // Preferences; kept for the next time the tool runs.
     let arc_snap = app.preferences.sketch_arc_tangent_snap;
     let mut arc_snap_clicked = false;
+    // The Line tool's arcs by pointer direction (#41399), a mode of that tool, so it is here and
+    // not in Preferences; kept for the next time. With it, whether the chain draws lines or arcs.
+    let line_arcs = app.preferences.line_arc_by_direction;
+    let next_is_arc = app.tool.as_ref().is_some_and(crate::sketch_line_arc::in_arc_mode);
+    let next_offered = crate::sketch_line_arc::can_choose_next(app);
+    let mut line_arcs_clicked = false;
+    let mut chosen_next = None;
     // Whether a shape's key starts the tool listed next to it rather than the one used last
     // (#22247): a mode of the shape tools, so it is here and not in Preferences; kept.
     let listed = app.preferences.shortcut_starts_listed_tool;
@@ -819,8 +832,43 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
                     .collect();
                 let section = ui.vertical(|ui| crate::ui_kit::tool_choices(ui, app.tr_label(family.label), current, &choices));
                 crate::scenario::publish_rect("sketch_palette:feature_options", section.response.rect);
+                if current == "sketch.line" {
+                    infer_clicked = crate::ui_kit::checkbox_row_with_help(
+                        ui,
+                        "infer_constraints",
+                        tr!(app, "ui.palette_infer_constraints"),
+                        infer,
+                        tr!(app, "ui.palette_infer_constraints_tip"),
+                    );
+                }
                 if current == "sketch.arc.three_point" {
                     arc_snap_clicked = crate::ui_kit::checkbox_row(ui, "arc_tangent_snap", tr!("ui.palette_arc_tangent_snap"), arc_snap);
+                }
+                if current == "sketch.line" {
+                    line_arcs_clicked = crate::ui_kit::checkbox_row_with_help(
+                        ui,
+                        "line_arc_by_direction",
+                        tr!(app, "ui.palette_line_arc_by_direction"),
+                        line_arcs,
+                        tr!(app, "ui.palette_line_arc_by_direction_tip"),
+                    );
+                    if line_arcs {
+                        let options = [app.tr_command("sketch.line", "Line"), tr!(app, "ui.arc")];
+                        let mut selected = usize::from(next_is_arc);
+                        crate::ui_kit::with_row_label_tooltip(ui, tr!(app, "ui.line_draw_tip"), |ui| {
+                            crate::ui_kit::row(ui, tr!(app, "ui.line_draw"), |ui| {
+                                let segments = crate::ui_kit::Segments {
+                                    targets: &["sketch_palette:line_draw:line", "sketch_palette:line_draw:arc"],
+                                    enabled: &[true, next_offered],
+                                    small: true,
+                                    ..Default::default()
+                                };
+                                if crate::ui_kit::segmented(ui, &mut selected, &options, segments) {
+                                    chosen_next = Some(if selected == 1 { "arc" } else { "line" });
+                                }
+                            });
+                        });
+                    }
                 }
                 // Control Point Spline draws at the degree set here, 3 (a cubic) unless changed;
                 // the canvas takes its clicks as before (#12323).
@@ -1129,8 +1177,21 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
     if use_fixed {
         crate::sketch_tools::place_on_fixed_plane(app);
     }
+    if infer_clicked {
+        app.preferences.sketch_infer_constraints = !infer;
+    }
     if arc_snap_clicked {
         app.preferences.sketch_arc_tangent_snap = !arc_snap;
+    }
+    if line_arcs_clicked {
+        app.preferences.line_arc_by_direction = !line_arcs;
+        crate::sketch_dims::restore_box_focus(app, &ctx);
+    }
+    if let Some(kind) = chosen_next.filter(|kind| (*kind == "arc") != next_is_arc) {
+        if let Err(error) = app.run("sketch.line.segment_kind", json!({"kind": kind})) {
+            app.set_status(error, true);
+        }
+        crate::sketch_dims::restore_box_focus(app, &ctx);
     }
     if picks_inside_clicked {
         app.preferences.sketch_picks_inside_only = !picks_inside;

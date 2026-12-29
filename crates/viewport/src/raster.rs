@@ -216,6 +216,56 @@ fn render_over<const DRAW: bool>(
         let shade = if phase.rem_euclid(1.0) < 2.0 / 9.0 { 0.6 } else { 1.0 };
         tinted.map(|v| v * shade)
     };
+    // One line, clipped by `clip` and hidden by the depths drawn so far.
+    let stroke = |c: &mut Canvas, slope: &[f32], l: &crate::SceneLine, clip: &[(Vec3, f64)]| {
+        let col = l.color.f();
+        // A line that is not opaque is blended with what is under it (the grid fading out).
+        let alpha = f64::from(l.alpha).clamp(0.0, 1.0);
+        let half = (l.width * SS as f64 * 0.5).max(0.5);
+        for seg in l.points.windows(2) {
+            let (Some(&p), Some(&q)) = (seg.first(), seg.get(1)) else { continue };
+            // The section cuts the segment in 3D (screen space is not linear in depth in
+            // perspective views).
+            if let Some((p, q)) = clip_segment(p, q, clip, slack) {
+                let (Some(a), Some(b)) = (project(p), project(q)) else { continue };
+                let len = ((b[0] - a[0]).powi(2) + (b[1] - a[1]).powi(2)).sqrt();
+                let steps = (len.ceil() as usize).clamp(1, 20_000);
+                for k in 0..=steps {
+                    let t = k as f64 / steps as f64;
+                    let (x, y, z) = (a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t);
+                    let r = half.ceil() as i64;
+                    for dy in -r..=r {
+                        for dx in -r..=r {
+                            let (ix, iy) = (x.floor() as i64 + dx, y.floor() as i64 + dy);
+                            if ix < 0 || iy < 0 || ix >= sw as i64 || iy >= sh as i64 {
+                                continue;
+                            }
+                            let d = ((ix as f64 + 0.5 - x).powi(2) + (iy as f64 + 0.5 - y).powi(2)).sqrt();
+                            let cov = (half + 0.5 - d).clamp(0.0, 1.0);
+                            if cov <= 0.0 {
+                                continue;
+                            }
+                            let i = iy as usize * sw + ix as usize;
+                            // A line on a face lies at the face's depth, but the pixel holds the
+                            // face's depth at its centre, `d` away: allow what the face's slope
+                            // spans over that distance, and the rounding. (A fixed allowance in
+                            // screen depth is a share of the scene's depth range, a millimetre or
+                            // more on a large design: close views showed the far side of thin
+                            // sheet, and parts just behind it, through it.)
+                            let visible = l.on_top
+                                || c.depth
+                                    .get(i)
+                                    .zip(slope.get(i))
+                                    .is_some_and(|(dd, s)| z <= f64::from(*dd) + f64::from(*s) * d + z.abs() * DEPTH_EPS);
+                            if visible {
+                                c.put(ix as usize, iy as usize, col, cov * alpha);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    };
     for pass in [Pass::Solid, Pass::GlassFar, Pass::GlassNear] {
         if !DRAW && pass == Pass::GlassNear {
             break;
@@ -422,61 +472,21 @@ fn render_over<const DRAW: bool>(
             if !DRAW && let Some(tile) = coverage.as_deref_mut() {
                 tile.finish_opaque();
             }
+            // The grid lies under everything: over the solids' depths, and before the
+            // see-through faces are blended over it.
+            if DRAW {
+                for l in &scene.grid {
+                    stroke(&mut c, &slope, l, &[]);
+                }
+            }
         }
     }
     if !DRAW {
         return c;
     }
     // The section cuts the model's lines, not the grid (as in the viewport).
-    let grid = scene.grid.iter().map(|l| (l, &[][..]));
-    for (l, clip) in grid.chain(scene.lines.iter().map(|l| (l, &scene.clip[..]))) {
-        let col = l.color.f();
-        // A line that is not opaque is blended with what is under it (the grid fading out).
-        let alpha = f64::from(l.alpha).clamp(0.0, 1.0);
-        let half = (l.width * SS as f64 * 0.5).max(0.5);
-        for seg in l.points.windows(2) {
-            let (Some(&p), Some(&q)) = (seg.first(), seg.get(1)) else { continue };
-            // The section cuts the segment in 3D (screen space is not linear in depth in
-            // perspective views).
-            if let Some((p, q)) = clip_segment(p, q, clip, slack) {
-                let (Some(a), Some(b)) = (project(p), project(q)) else { continue };
-                let len = ((b[0] - a[0]).powi(2) + (b[1] - a[1]).powi(2)).sqrt();
-                let steps = (len.ceil() as usize).clamp(1, 20_000);
-                for k in 0..=steps {
-                    let t = k as f64 / steps as f64;
-                    let (x, y, z) = (a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t);
-                    let r = half.ceil() as i64;
-                    for dy in -r..=r {
-                        for dx in -r..=r {
-                            let (ix, iy) = (x.floor() as i64 + dx, y.floor() as i64 + dy);
-                            if ix < 0 || iy < 0 || ix >= sw as i64 || iy >= sh as i64 {
-                                continue;
-                            }
-                            let d = ((ix as f64 + 0.5 - x).powi(2) + (iy as f64 + 0.5 - y).powi(2)).sqrt();
-                            let cov = (half + 0.5 - d).clamp(0.0, 1.0);
-                            if cov <= 0.0 {
-                                continue;
-                            }
-                            let i = iy as usize * sw + ix as usize;
-                            // A line on a face lies at the face's depth, but the pixel holds the
-                            // face's depth at its centre, `d` away: allow what the face's slope
-                            // spans over that distance, and the rounding. (A fixed allowance in
-                            // screen depth is a share of the scene's depth range, a millimetre or
-                            // more on a large design: close views showed the far side of thin
-                            // sheet, and parts just behind it, through it.)
-                            let visible = l.on_top
-                                || c.depth
-                                    .get(i)
-                                    .zip(slope.get(i))
-                                    .is_some_and(|(dd, s)| z <= f64::from(*dd) + f64::from(*s) * d + z.abs() * DEPTH_EPS);
-                            if visible {
-                                c.put(ix as usize, iy as usize, col, cov * alpha);
-                            }
-                        }
-                    }
-                }
-            }
-        }
+    for l in &scene.lines {
+        stroke(&mut c, &slope, l, &scene.clip);
     }
     // Downsample.
     let mut out = Canvas::new(w, h);
@@ -795,6 +805,7 @@ mod tests {
             color: Rgb(255, 0, 0),
             face_colors: Vec::new(),
             finish: None,
+            turns: Vec::new(),
             opacity: front_opacity,
             shown: 1.0,
             closed: true,
@@ -811,6 +822,7 @@ mod tests {
                 width: 1.4,
                 on_top: false,
                 motion_slot: 0,
+                sides: None,
             }],
             radius: 40.0,
             ..Default::default()
@@ -818,6 +830,22 @@ mod tests {
         let mut cam = Camera { distance: 60.0, ..Default::default() };
         cam.set_view(StandardView::Front);
         (scene, cam)
+    }
+
+    /// The grid lies under the model: a see-through face in front of a grid line is blended over
+    /// it. The line was drawn last, at full strength on top of the glass.
+    #[test]
+    fn the_grid_shows_through_a_see_through_face_not_over_it() {
+        let (mut scene, cam) = two_panels(0.4);
+        scene.meshes.remove(0);
+        scene.grid = std::mem::take(&mut scene.lines);
+        for line in &mut scene.grid {
+            line.width = 6.0;
+        }
+        let with_glass = render(&scene, &cam, 96, 96);
+        let p = Vec3::new(0.0, 2.0, 0.0);
+        let [r, _, b] = pixel_at(&with_glass, &cam, p);
+        assert!(r > 60 && b > 60 && b < 220, "red glass over a blue line: {r}, {b}");
     }
 
     /// The section cuts the model's lines but not the grid, as the viewport draws them.
@@ -830,6 +858,7 @@ mod tests {
             width: 1.4,
             on_top: false,
             motion_slot: 0,
+            sides: None,
         };
         let mut cam = Camera { distance: 50.0, ..Default::default() };
         cam.set_view(StandardView::Front);
@@ -935,6 +964,7 @@ mod tests {
             width: 1.4,
             on_top: false,
             motion_slot: 0,
+            sides: None,
         };
         let cam = Camera { distance: 50.0, fov: 0.0, ..Default::default() };
         // The blue of the line over the white background, at full strength and at half.
@@ -969,6 +999,7 @@ mod tests {
                     width: 1.2,
                     on_top: false,
                     motion_slot: 0,
+                    sides: None,
                 };
                 let (mut scene, cam) = close_view(sheet(tilt, 12.0), vec![edge], 1200.0, fov);
                 assert_eq!(red_pixels(&scene, &cam), 0, "fov {fov}, tilt {tilt}: the edge behind the sheet shows through it");
@@ -986,7 +1017,8 @@ mod tests {
     fn edges_on_a_steep_face_draw_whole() {
         let tilt = 70f64.to_radians();
         let on = |x: f64, z: f64| Vec3::new(x, z * tilt.tan(), z);
-        let line = |points: Vec<Vec3>| SceneLine { points, color: Rgb(255, 0, 0), alpha: 1.0, width: 1.2, on_top: false, motion_slot: 0 };
+        let line =
+            |points: Vec<Vec3>| SceneLine { points, color: Rgb(255, 0, 0), alpha: 1.0, width: 1.2, on_top: false, motion_slot: 0, sides: None };
         for fov in [0.0, 0.6] {
             for radius in [30.0, 1200.0] {
                 let lines = vec![

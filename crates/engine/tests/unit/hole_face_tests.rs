@@ -3109,8 +3109,11 @@ fn an_outward_hole_direction_on_a_revolved_tube_is_mirrored_into_the_face() {
 /// pi 5^2 10 / 3 = 261.80; a block "Under" 10 x 2 x 2 from (-10, -1, 9), volume 40, whose x = 0
 /// face (normal +X) holds the apex; together 301.80. The hole is diameter 1, depth 2 at the apex.
 /// Along +X (out of the block's face, so mirrored in), along -X and with no direction it enters
-/// the block: the block loses the cylinder pi 0.5^2 2 = 1.571 and the cone only a sliver of its
-/// tip (at most the tip above z = 9.5, pi 0.25^2 0.5 / 3 = 0.033): 301.80 - 1.60 = 300.20.
+/// the block: the block loses the cylinder pi 0.5^2 2 = 1.5708 and the cone the half of its tip in
+/// that cylinder, on the block's side of x = 0. With h down from the apex the cone there is
+/// x^2 + y^2 < h^2 / 4 and the cylinder y^2 + h^2 < 1 / 4, whose half integrates to 0.015033:
+/// 301.7994 - 1.5708 - 0.0150 = 300.2136. The tip's other half stands above the face the hole
+/// starts on, in a body the hole does not enter, and stays.
 /// Along +Z the block's face is edge-on (its normal is square to the direction), so the
 /// direction is kept: the cone is not touched and the block loses the half of the cylinder
 /// that lies in x < 0 between z = 10 and its top at z = 11, pi 0.5^2 1 / 2 = 0.393.
@@ -3138,8 +3141,8 @@ fn a_hole_at_a_cone_apex_beside_another_bodys_face_is_accepted() {
             assert!((cut[1] - std::f64::consts::PI * 0.125).abs() < 1e-3, "+Z cut {cut:?}");
         } else {
             assert!((cut[1] - std::f64::consts::PI * 0.25 * 2.0).abs() < 1e-3, "the block loses the cylinder, direction {dir:?}: {cut:?}");
-            assert!(cut[0] > 0.0 && cut[0] < 0.033, "the cone loses a sliver of its tip, direction {dir:?}: {cut:?}");
-            assert!((volume(&mut s) - 300.2).abs() < 0.01, "301.80 - 1.60, direction {dir:?}");
+            assert!((cut[0] - 0.015033).abs() < 1e-5, "the cone loses half its tip, direction {dir:?}: {cut:?}");
+            assert!((volume(&mut s) - 300.2136).abs() < 1e-3, "301.7994 - 1.5708 - 0.0150, direction {dir:?}");
         }
     }
 }

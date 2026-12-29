@@ -1,0 +1,1 @@
+blend: a round past an end face lower than itself goes round the rounded corner before it instead of being refused
