@@ -3608,6 +3608,7 @@ fn check_job(body: &Body, name: &str, times: usize) -> checks::Job {
         closed: true,
         file_faces: n,
         face_origin: (0..n as u64).collect(),
+        face_numbers: None,
         refused: None,
         split_edges: 0,
     });
@@ -3633,6 +3634,7 @@ fn part_jobs(body: &Body, placements: &[M4]) -> (Vec<checks::Job>, checks::Heals
         closed: true,
         file_faces: n,
         face_origin: (0..n as u64).collect(),
+        face_numbers: None,
         refused: None,
         split_edges: 0,
     });
@@ -6703,6 +6705,105 @@ fn an_open_shell_the_sewing_leaves_open_is_read_as_a_sheet_with_all_its_faces() 
     assert!(rel(measure(&open.body).unwrap().area, 5.0) < 1e-9, "{}", measure(&open.body).unwrap().area);
 }
 
+/// A box of 20 × 10 × 10 mm written as its two halves' ten outside faces and, at `place` of
+/// them, the face at x = 10 that divides it: loose faces of one CLOSED_SHELL, each with vertices
+/// and edges of its own. The second value is the dividing face's entity.
+fn box_with_a_dividing_face(place: Option<usize>) -> (String, Option<u64>) {
+    type Face = ([[f64; 3]; 4], [f64; 3]);
+    // A half from x = `a` to `b`: its four sides and its end at `end`, corners counter-clockwise
+    // seen from outside.
+    let half = |a: f64, b: f64, end: f64| -> Vec<Face> {
+        let end_face = if end == a {
+            ([[a, 0.0, 0.0], [a, 0.0, 10.0], [a, 10.0, 10.0], [a, 10.0, 0.0]], [-1.0, 0.0, 0.0])
+        } else {
+            ([[b, 0.0, 0.0], [b, 10.0, 0.0], [b, 10.0, 10.0], [b, 0.0, 10.0]], [1.0, 0.0, 0.0])
+        };
+        vec![
+            end_face,
+            ([[a, 0.0, 0.0], [b, 0.0, 0.0], [b, 0.0, 10.0], [a, 0.0, 10.0]], [0.0, -1.0, 0.0]),
+            ([[a, 10.0, 0.0], [a, 10.0, 10.0], [b, 10.0, 10.0], [b, 10.0, 0.0]], [0.0, 1.0, 0.0]),
+            ([[a, 0.0, 0.0], [a, 10.0, 0.0], [b, 10.0, 0.0], [b, 0.0, 0.0]], [0.0, 0.0, -1.0]),
+            ([[a, 0.0, 10.0], [b, 0.0, 10.0], [b, 10.0, 10.0], [a, 10.0, 10.0]], [0.0, 0.0, 1.0]),
+        ]
+    };
+    let mut faces = half(0.0, 10.0, 0.0);
+    faces.extend(half(10.0, 20.0, 20.0));
+    if let Some(at) = place {
+        faces.insert(at, ([[10.0, 0.0, 0.0], [10.0, 10.0, 0.0], [10.0, 10.0, 10.0], [10.0, 0.0, 10.0]], [1.0, 0.0, 0.0]));
+    }
+    let list = |v: [f64; 3]| format!("({:?},{:?},{:?})", v[0], v[1], v[2]);
+    let mut t = String::from(HEAD);
+    let mut used = Vec::new();
+    for (i, (corners, normal)) in faces.iter().enumerate() {
+        // Face i's entities are #(100 (i + 1)) on.
+        let id = 100 * (i + 1);
+        let along = |k: usize| {
+            let (p, q) = (corners[k], corners[(k + 1) % 4]);
+            let d = [q[0] - p[0], q[1] - p[1], q[2] - p[2]];
+            // (an edge runs along one axis, so its length is its one step)
+            let length = d.iter().map(|c| c.abs()).sum::<f64>();
+            d.map(|c| c / length)
+        };
+        for (k, corner) in corners.iter().enumerate() {
+            let (point, vertex, next) = (id + k, id + 10 + k, id + 10 + (k + 1) % 4);
+            t += &format!("#{point}=CARTESIAN_POINT('',{});\n#{vertex}=VERTEX_POINT('',#{point});\n", list(*corner));
+            t += &format!("#{}=DIRECTION('',{});\n#{}=VECTOR('',#{},1.);\n", id + 20 + k, list(along(k)), id + 30 + k, id + 20 + k);
+            t += &format!(
+                "#{}=LINE('',#{point},#{});\n#{}=EDGE_CURVE('',#{vertex},#{next},#{},.T.);\n",
+                id + 40 + k,
+                id + 30 + k,
+                id + 50 + k,
+                id + 40 + k
+            );
+            t += &format!("#{}=ORIENTED_EDGE('',*,*,#{},.T.);\n", id + 60 + k, id + 50 + k);
+        }
+        t += &format!("#{}=EDGE_LOOP('',(#{},#{},#{},#{}));\n", id + 70, id + 60, id + 61, id + 62, id + 63);
+        t += &format!("#{}=FACE_OUTER_BOUND('',#{},.T.);\n#{}=DIRECTION('',{});\n", id + 71, id + 70, id + 72, list(*normal));
+        t += &format!("#{}=AXIS2_PLACEMENT_3D('',#{id},#{},#{});\n#{}=PLANE('',#{});\n", id + 73, id + 72, id + 20, id + 74, id + 73);
+        t += &format!("#{}=ADVANCED_FACE('',(#{}),#{},.T.);\n", id + 75, id + 71, id + 74);
+        used.push(format!("#{}", id + 75));
+    }
+    t += &format!("#20=CLOSED_SHELL('',({}));\n#21=MANIFOLD_SOLID_BREP('Halves',#20);\n", used.join(","));
+    t += &context(10, "(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.))");
+    t += "#9=ADVANCED_BREP_SHAPE_REPRESENTATION('Halves',(#21),#10);\n";
+    t += TAIL;
+    (t, place.map(|at| 100 * (at as u64 + 1) + 75))
+}
+
+/// #41762: a face that divides a solid in two was dropped by the sewing that closes the solid,
+/// and nothing said so. Wherever it stands in the file it is now in the body or named, by the
+/// import and by the body itself. The box is 20 · 10 · 10 = 2000 mm³ with 2 (200 + 200 + 100) =
+/// 1000 mm² outside, the dividing face 100 mm².
+#[test]
+fn a_dividing_face_of_a_solid_is_kept_or_named_wherever_it_stands() {
+    let mut solids = 0;
+    for place in 0..=10 {
+        let (t, divider) = box_with_a_dividing_face(Some(place));
+        let divider = divider.unwrap();
+        let imp = step_import(&t).unwrap_or_else(|e| panic!("place {place}: {e}"));
+        assert_eq!(imp.bodies.len(), 1, "place {place}: {:?}", imp.warnings);
+        let made = &imp.bodies[0];
+        let m = measure(&made.body).unwrap();
+        let named = format!("left out: face #{divider}: ");
+        let lost = imp.report.issues.iter().filter(|i| i.kind == IssueKind::FaceLeftOut).collect::<Vec<_>>();
+        if made.closed {
+            solids += 1;
+            assert!(rel(m.volume, 2000.0) < 1e-9 && rel(m.area, 1000.0) < 1e-9, "place {place}: {} mm³, {} mm²", m.volume, m.area);
+            assert!(lost.len() == 1 && lost[0].faces == 1 && lost[0].detail.contains(&named), "place {place}: {lost:?}");
+            assert!(m.notes.iter().any(|n| n.contains(&named)), "place {place}: {:?}", m.notes);
+        } else {
+            assert!(rel(m.area, 1100.0) < 1e-9 && lost.is_empty(), "place {place}: {} mm², {lost:?}", m.area);
+        }
+    }
+    assert!(solids > 0, "a place where the other faces are sewn into the solid");
+    // The same faces without the dividing one: a solid, with nothing left out.
+    let imp = step_import(&box_with_a_dividing_face(None).0).unwrap();
+    assert!(imp.bodies[0].closed, "{:?}", imp.warnings);
+    let m = measure(&imp.bodies[0].body).unwrap();
+    assert!(rel(m.volume, 2000.0) < 1e-9 && !m.notes.iter().any(|n| n.contains("left out")), "{} mm³, {:?}", m.volume, m.notes);
+    assert!(!imp.warnings.iter().any(|w| w.contains("left out")), "{:?}", imp.warnings);
+}
+
 /// Booleans and blends build the same body every time, so an export is byte-identical from
 /// run to run (an export once listed a boolean's faces in hash order of their addresses). The
 /// tee of oracle 35 with its rolling-ball fillet round the junction.
@@ -6879,8 +6980,9 @@ fn knot_multiplicities_are_checked_before_they_are_expanded() {
 #[test]
 fn faces_with_too_many_bounds_are_refused() {
     let good = step_export(&[&box_solid(Vec3::ZERO, Vec3::new(5.0, 5.0, 5.0)).unwrap()], "t").unwrap();
-    // One extra face on the cube's shell, listing its outer bound 100,000 times.
-    let bounds = std::iter::repeat_n("#900001", 100_000).collect::<Vec<_>>().join(",");
+    // One extra face on the cube's shell, listing its outer bound 100,001 times: one more than a
+    // face may have.
+    let bounds = std::iter::repeat_n("#900001", 100_001).collect::<Vec<_>>().join(",");
     let mut extra = format!("#900000=ADVANCED_FACE('',({bounds}),#900010,.T.);\n");
     extra += "#900001=FACE_OUTER_BOUND('',#900002,.T.);\n#900002=EDGE_LOOP('',(#900003));\n";
     extra += "#900003=ORIENTED_EDGE('',*,*,#900004,.T.);\n#900004=EDGE_CURVE('',#900005,#900005,#900007,.T.);\n";
@@ -6892,8 +6994,55 @@ fn faces_with_too_many_bounds_are_refused() {
 
     let start = std::time::Instant::now();
     let imp = step_import(&text).unwrap();
-    assert!(imp.warnings.iter().any(|w| w.contains("face #900000 with 100000 bounds")), "{:?}", imp.warnings);
+    assert!(imp.warnings.iter().any(|w| w.contains("face #900000 with 100001 bounds")), "{:?}", imp.warnings);
     assert!(start.elapsed() < std::time::Duration::from_secs(10), "took {:?}", start.elapsed());
+}
+
+/// A solid over the size limit comes in without its faces of more than 10,000 loops (the top and
+/// bottom of a plate with many thousands of holes), each named with why, as before such faces were
+/// read; a face with 10,000 loops is not left out for them (#8873).
+#[test]
+fn a_solid_over_the_size_limit_leaves_out_its_faces_of_very_many_holes() {
+    let cube = step_export(&[&box_solid(Vec3::ZERO, Vec3::new(5.0, 5.0, 5.0)).unwrap()], "t").unwrap();
+    let too_large = "portable B-rep: the file is valid but too large: 4000001 items, cap 4000000";
+    // The cube's shell with one more face: a disc of radius 200 at z = 50 with holes of diameter 1.
+    let with_disc = |loops: usize| {
+        let mut extra = String::from("#900000=DIRECTION('',(0.,0.,1.));\n#900001=DIRECTION('',(1.,0.,0.));\n");
+        let mut bounds = Vec::new();
+        for i in 0..loops {
+            let [at, frame, circle, start, vertex, edge, used, ring, bound] = std::array::from_fn(|k| 900_010 + 10 * i + k);
+            // The outline first, then the holes on a 2 mm grid.
+            let (x, y, r, name, sense) = match i.checked_sub(1) {
+                None => (0.0, 0.0, 200.0, "FACE_OUTER_BOUND", ".T."),
+                Some(k) => (2.0 * (k % 100) as f64 - 99.0, 2.0 * (k / 100) as f64 - 99.0, 0.5, "FACE_BOUND", ".F."),
+            };
+            extra += &format!("#{at}=CARTESIAN_POINT('',({x:?},{y:?},50.));\n#{frame}=AXIS2_PLACEMENT_3D('',#{at},#900000,#900001);\n");
+            extra += &format!("#{circle}=CIRCLE('',#{frame},{r:?});\n#{start}=CARTESIAN_POINT('',({:?},{y:?},50.));\n", x + r);
+            extra += &format!("#{vertex}=VERTEX_POINT('',#{start});\n#{edge}=EDGE_CURVE('',#{vertex},#{vertex},#{circle},.T.);\n");
+            extra += &format!("#{used}=ORIENTED_EDGE('',*,*,#{edge},{sense});\n#{ring}=EDGE_LOOP('',(#{used}));\n#{bound}={name}('',#{ring},.T.);\n");
+            bounds.push(format!("#{bound}"));
+        }
+        extra += &format!("#900003=PLANE('',#900011);\n#900002=ADVANCED_FACE('',({}),#900003,.T.);\nENDSEC;\nEND-ISO", bounds.join(","));
+        cube.replacen("CLOSED_SHELL('',(", "CLOSED_SHELL('',(#900002,", 1).replacen("ENDSEC;\nEND-ISO", &extra, 1)
+    };
+    let left_out = |text: &str| {
+        let ex = solidcore_step::p21::parse(text).unwrap();
+        let item = ex.entities.iter().find(|(_, e)| e.name() == "MANIFOLD_SOLID_BREP").map(|(id, _)| *id).unwrap();
+        parallel::refused_part(&ex, item, too_large)
+    };
+    let (faces, why) = left_out(&with_disc(10_001)).unwrap();
+    assert_eq!(faces, 6);
+    assert!(matches!(why.as_slice(), [w] if w.contains("face #900002 with 10001 loops") && w.contains("more than the 4000000 points")), "{why:?}");
+    // Beside it a face that can't be read is left out too, with its own reason.
+    let bad = with_disc(10_001).replacen("CLOSED_SHELL('',(", "CLOSED_SHELL('',(#900004,", 1);
+    let bad = bad.replacen("ENDSEC;\nEND-ISO", "#900004=ADVANCED_FACE('',(#900018),$,.T.);\nENDSEC;\nEND-ISO", 1);
+    let (faces, why) = left_out(&bad).unwrap();
+    assert_eq!(faces, 6);
+    assert!(why.len() == 2 && why[0].contains("face #900004") && why[1].contains("face #900002 with 10001 loops"), "{why:?}");
+    // Of the cube alone, or with one loop fewer, no face is left out for its loops.
+    assert_eq!(left_out(&cube), Ok((6, Vec::new())));
+    let fewer = left_out(&with_disc(10_000));
+    assert!(!format!("{fewer:?}").contains("10000 loops"), "{fewer:?}");
 }
 
 /// Independent boxes as one STEP file (about 3 KB a box).
@@ -10607,7 +10756,7 @@ fn an_imported_part_whose_check_fails_is_healed_where_it_is_read() {
     let faces = body.face_count();
     assert_eq!(faces, 8);
     let origin: Vec<u64> = (100..100 + faces as u64).collect();
-    let part = Part { body, closed: true, file_faces: faces, face_origin: origin.clone(), refused: None, split_edges: 0 };
+    let part = Part { body, closed: true, file_faces: faces, face_origin: origin.clone(), face_numbers: None, refused: None, split_edges: 0 };
     let read = heal(&part, 7, None, None);
     assert_eq!(part.body.record(), &source, "the part read stays as it was");
     let Healed::Kept(part, note, check, face_source) = read else { panic!("kept") };
@@ -10647,7 +10796,7 @@ fn an_imported_part_whose_check_fails_is_healed_where_it_is_read() {
     // a part whose check passes is left as it is, with no note
     let clean = hair_step_body(3e-3, 1e-3);
     assert_eq!(crate::validation::failing_check(&clean).unwrap(), crate::validation::Checked::Passed);
-    let part = Part { body: clean, closed: true, file_faces: 8, face_origin: origin.clone(), refused: None, split_edges: 0 };
+    let part = Part { body: clean, closed: true, file_faces: 8, face_origin: origin.clone(), face_numbers: None, refused: None, split_edges: 0 };
     assert!(matches!(heal(&part, 7, None, None), Healed::NotKept));
 }
 
@@ -10759,7 +10908,8 @@ fn a_stopped_heal_changes_nothing() {
     let stop = solidcraft_smlib::stop::Stop::new();
     stop.stop();
     assert_eq!(stop.within(|| crate::heal_tolerance_defects(&hair)).err(), Some(KernelError::Heal(crate::HealFailure::Stopped)));
-    let part = Part { closed: true, file_faces: 8, face_origin: (0..8).collect(), refused: None, split_edges: 0, body: hair.clone() };
+    let part =
+        Part { closed: true, file_faces: 8, face_origin: (0..8).collect(), face_numbers: None, refused: None, split_edges: 0, body: hair.clone() };
     assert!(matches!(stop.within(|| heal(&part, 7, None, None)), Healed::Stopped));
     assert_eq!(part.body.record(), &source);
     // In the import's checks: a stopped run heals nothing and says it was stopped.
@@ -11011,6 +11161,7 @@ fn the_checks_heal_a_shared_import_once_they_end() {
         .map(|k| ImportedBody {
             source_item: 7,
             face_origin: (0..8).collect(),
+            face_numbers: None,
             name: "Hair".into(),
             common_face_name: None,
             body: hair.clone(),

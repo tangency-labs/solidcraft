@@ -967,6 +967,11 @@ pub struct ExtractParams {
     #[serde(default, deserialize_with = "path_required", skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "path_schema")]
     pub path: Option<String>,
+    /// Keep the component's own subcomponents as components inside it (a linked subassembly).
+    /// Default: false: every body goes into the one linked component. With true the reply names
+    /// no `copies`, which `component.replace_with_link` can't link to such a link.
+    #[serde(default)]
+    pub structure: Option<bool>,
 }
 
 /// What `component.extract` returns.
