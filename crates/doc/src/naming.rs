@@ -173,6 +173,27 @@ pub struct NameCell {
     chain: usize,
     /// Whether the names came from a saved model, with nothing to work them out from again.
     saved: bool,
+    /// What each edge of a swept sheet is in the sweep, which numbers its edges
+    /// ([`crate::sheet_ends`]); `None` for any other body.
+    ends: Option<Arc<Vec<u8>>>,
+}
+
+/// The [`NameCell::ends`] of a sheet made from one sheet of `before` alone (moved or trimmed),
+/// each edge what the edge it comes from was there; an edge that comes from none is numbered
+/// after those. `None` for a body with other faces than that sheet's (a solid thickened from it).
+fn carried_ends(before: &ModelState, lineage: &Lineage) -> Option<Arc<Vec<u8>>> {
+    use solidcraft_kernel::history::{EdgeOrigin, FaceOrigin};
+    let [operand] = lineage.operands.as_slice() else { return None };
+    let crate::lineage::Operand::Body(name) = operand.as_ref() else { return None };
+    let ends = before.body(name)?.names.ends()?;
+    if !lineage.history.faces.iter().flat_map(|f| &f.origins).all(|o| matches!(o, FaceOrigin::Face { .. })) {
+        return None;
+    }
+    let carried = lineage.history.edges.iter().map(|e| match e.origins.as_slice() {
+        [EdgeOrigin::Edge { edge, .. }] => ends.get(*edge).copied().unwrap_or(crate::sheet_ends::OTHER),
+        _ => crate::sheet_ends::OTHER,
+    });
+    Some(Arc::new(carried.collect()))
 }
 
 impl NameCell {
@@ -188,10 +209,12 @@ impl NameCell {
             (Some(_), None) => MAX_DEPTH,
             (None, _) => 1,
         };
+        let ends = lineage.as_deref().and_then(|l| l.ends.clone().or_else(|| carried_ends(&origin.as_deref()?.before, l)));
         NameCell {
             origin,
             cached_construction: None,
             chain,
+            ends,
             lineage,
             names: Arc::new(OnceLock::new()),
             edge_names: Arc::new(OnceLock::new()),
@@ -212,6 +235,7 @@ impl NameCell {
     pub fn same(body: &ModelBody) -> Self {
         let mut cell = Self::traced(None, None);
         cell.chain = body.names.chain + 1;
+        cell.ends = body.names.ends.clone();
         cell.copy_of = Some(Arc::new(body.clone()));
         cell
     }
@@ -228,6 +252,15 @@ impl NameCell {
     pub(crate) fn with_chain(mut self, chain: usize) -> Self {
         self.chain = chain;
         self
+    }
+    /// Names a saved model kept, with what the body's edges are in the sweep that made it.
+    pub(crate) fn with_ends(mut self, ends: Option<Arc<Vec<u8>>>) -> Self {
+        self.ends = ends;
+        self
+    }
+    /// What each edge of a swept sheet is in the sweep ([`crate::sheet_ends`]).
+    pub(crate) fn ends(&self) -> Option<&Arc<Vec<u8>>> {
+        self.ends.as_ref()
     }
     /// How many bodies in a row the body's names are worked out through, each made from the one
     /// before it. Unlike [`NameCell::depth`], which counts every feature before the body, it
@@ -275,13 +308,13 @@ impl NameCell {
             }
             let mut cell = Self::saved(Arc::new(crate::history_names::Names::new(faces, info)), self.saved_depth).with_chain(self.chain);
             cell.lineage = self.lineage.clone();
-            return cell;
+            return cell.with_ends(self.ends.clone());
         }
         let mut cell = Self::traced(self.origin.clone(), self.lineage.clone());
         cell.copy_of = self.copy_of.clone();
         cell.saved_depth = self.saved_depth;
         cell.chain = self.chain;
-        cell
+        cell.with_ends(self.ends.clone())
     }
     fn shared(names: Arc<Names>) -> Self {
         let cell = OnceLock::new();
@@ -297,6 +330,7 @@ impl NameCell {
             saved_depth: None,
             chain: 1,
             saved: false,
+            ends: None,
         }
     }
 }
@@ -1135,6 +1169,7 @@ pub(crate) fn try_detach_for_cache(b: &ModelBody) -> Option<NameCell> {
         saved_depth: b.names.depth(),
         chain: b.names.chain,
         saved: true,
+        ends: b.names.ends.clone(),
     })
 }
 
@@ -1417,7 +1452,8 @@ pub fn strip_edge_piece(n: &str) -> String {
 }
 
 /// Items sharing a name: number them along the longest axis of their spread.
-fn number_pieces_by(names: &mut [String], centre: impl Fn(usize) -> Vec3, mark: char, skip_empty: bool) {
+/// Those `rank` gives a lower number come first; those with the same are numbered so.
+fn number_pieces_by(names: &mut [String], centre: impl Fn(usize) -> Vec3, rank: impl Fn(usize) -> u8, mark: char, skip_empty: bool) {
     use std::collections::hash_map::Entry;
     use std::fmt::Write as _;
 
@@ -1450,7 +1486,8 @@ fn number_pieces_by(names: &mut [String], centre: impl Fn(usize) -> Vec3, mark: 
         dups
     };
     for same in duplicates {
-        let order = along_spread(same.iter().map(|&j| (j, centre(j))).collect());
+        let mut order = along_spread(same.iter().map(|&j| (j, centre(j))).collect());
+        order.sort_by_key(|&j| rank(j));
         for (k, j) in order.into_iter().enumerate() {
             if let Some(slot) = names.get_mut(j) {
                 let _ = write!(slot, "{mark}{}", k + 1);
@@ -1461,12 +1498,18 @@ fn number_pieces_by(names: &mut [String], centre: impl Fn(usize) -> Vec3, mark: 
 
 /// Edges sharing a name: number them along the longest axis of their spread.
 fn number_pieces(names: &mut [String], pts: &[Vec<Vec3>], mark: char) {
+    number_ranked_pieces(names, pts, |_| 0, mark);
+}
+
+/// [`number_pieces`], those with a lower `rank` first.
+fn number_ranked_pieces(names: &mut [String], pts: &[Vec<Vec3>], rank: impl Fn(usize) -> u8, mark: char) {
     number_pieces_by(
         names,
         |j| {
             let ps = pts.get(j).map(Vec::as_slice).unwrap_or(&[]);
             ps.iter().fold(Vec3::ZERO, |a, p| a + *p) * (1.0 / ps.len().max(1) as f64)
         },
+        rank,
         mark,
         false,
     );
@@ -1544,6 +1587,10 @@ pub(crate) fn edges_numbered_along_any_axis(b: &ModelBody, name: &str) -> Vec<us
         .filter(|(_, (n, _))| n.rsplit_once('~').is_some_and(|(s, _)| s == stem))
         .map(|(i, (_, (_, ps)))| (i, ps.iter().fold(Vec3::ZERO, |a, p| a + *p) * (1.0 / ps.len().max(1) as f64)))
         .collect();
+    // The edges of a swept sheet's wall are numbered by what they are in the sweep, never by an axis.
+    if pieces.iter().any(|(i, _)| b.names.ends().and_then(|ends| ends.get(*i)).is_some_and(|end| *end != crate::sheet_ends::BY_PLACE)) {
+        return out;
+    }
     for axis in [Axis::X, Axis::Y, Axis::Z] {
         if let Some(&i) = along_axis(pieces.clone(), axis).get(k)
             && !out.contains(&i)
@@ -1858,7 +1905,9 @@ pub(crate) fn edge_names_from(b: &ModelBody, faces: &[String]) -> Vec<String> {
     let edges = b.body.edge_faces_and_points();
     let mut names: Vec<String> = edges.iter().map(|(fs, _)| name(fs)).collect();
     let pts: Vec<Vec<Vec3>> = edges.into_iter().map(|(_, p)| p).collect();
-    number_pieces(&mut names, &pts, '~');
+    let ends = b.names.ends().filter(|e| e.len() == names.len());
+    let rank = |j: usize| ends.map_or(0, |e| e.get(j).copied().unwrap_or(crate::sheet_ends::OTHER));
+    number_ranked_pieces(&mut names, &pts, rank, '~');
     names
 }
 
@@ -1928,7 +1977,7 @@ pub(crate) fn vertex_names_of(body: &solidcraft_kernel::Body, incident: &[Vec<u3
         .collect();
     let limit = names.len().min(body.topology().vertex_count());
     if let Some(prefix) = names.get_mut(..limit) {
-        number_pieces_by(prefix, |j| body.vertex_point(j).unwrap_or(Vec3::ZERO), '~', true);
+        number_pieces_by(prefix, |j| body.vertex_point(j).unwrap_or(Vec3::ZERO), |_| 0, '~', true);
     }
     names
 }

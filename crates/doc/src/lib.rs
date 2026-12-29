@@ -176,6 +176,7 @@ pub use saved_sections::{SavedSection, SavedSectionPlane};
 pub mod shaft_spline;
 pub mod sheet;
 mod sheet_bend_hold;
+mod sheet_ends;
 mod sheet_hardware;
 pub mod sheet_library;
 mod sheet_plain_threads;

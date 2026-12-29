@@ -1217,21 +1217,33 @@ pub(super) fn eval(
                     Err(_) => walls(&regions, &corners)?,
                 };
                 let chains: Vec<Vec<Seg2>> = regions.into_iter().flat_map(|r| std::iter::once(r.outer).chain(r.holes)).map(|lp| lp.segs).collect();
-                push_sheet(st, f, crate::lineage::ChainRoles { sketch: &ss, chains: &chains }.tool(body));
+                // The walls lean: only the start is where the profile was drawn.
+                let ends = f.sheet_end_order.then(|| extruded_ends(&ss.plane, &chains, off, None));
+                push_sheet(st, f, crate::lineage::ChainRoles { sketch: &ss, chains: &chains }.tool_with_ends(body, ends));
                 return Ok(());
             }
             let chains = sheet_chains(&ss, profiles.as_ref(), curves, *omit_construction)?;
+            // Where the sheet starts and ends along the sketch's normal, where that is known.
+            let mut levels = (off, None);
             let body = match extent.to {
-                Some(to) => sheet_to_object(doc, vals, f, st, &ss, &chains, extent, to.0, off, *whole_curves)?,
+                Some(to) => {
+                    let (body, between) = sheet_to_object(doc, vals, f, st, &ss, &chains, extent, to.0, off, *whole_curves)?;
+                    levels = between;
+                    body
+                }
                 None if *to_next => sheet_to_next(doc, f, st, &ss, &chains, extent, off, *whole_curves)?,
                 None => {
                     let d = val(vals, &extent.distance, Kind::Length)?;
                     let (a, b) = extent_sides(vals, extent, d, extent.direction, None)?;
                     extrude_within_reach([a + off, b + off])?;
+                    // Reversed, a one-sided sheet still starts at the sketch.
+                    let reversed = extent.distance2.is_none() && extent.direction == crate::Direction::Negative;
+                    levels = if reversed { (b + off, Some(a + off)) } else { (a + off, Some(b + off)) };
                     sheet_walls(&ss, &chains, a + off, b + off, *whole_curves)?
                 }
             };
-            push_sheet(st, f, crate::lineage::ChainRoles { sketch: &ss, chains: &chains }.tool(body));
+            let ends = f.sheet_end_order.then(|| extruded_ends(&ss.plane, &chains, levels.0, levels.1));
+            push_sheet(st, f, crate::lineage::ChainRoles { sketch: &ss, chains: &chains }.tool_with_ends(body, ends));
             Ok(())
         }
         FeatureKind::SurfaceRevolve {
@@ -1282,7 +1294,8 @@ pub(super) fn eval(
             } else {
                 kernel::revolve_sheet_legacy_sides(&ss.plane, &chains, o, d, start, sweep)?
             };
-            push_sheet(st, f, crate::lineage::ChainRoles { sketch: &ss, chains: &chains }.tool(body));
+            let ends = f.sheet_end_order.then(|| revolved_ends(&ss.plane, &chains, (o, d), start, sweep));
+            push_sheet(st, f, crate::lineage::ChainRoles { sketch: &ss, chains: &chains }.tool_with_ends(body, ends));
             stays_a_surface(st, *stays_surface);
             Ok(())
         }
@@ -1375,7 +1388,8 @@ pub(super) fn eval(
                     let ctl = crate::eval::sweep_control(vals, orientation, twist, scale, rails, *rail_fit)?;
                     sheet_swept(ss, &chains, &segs, &ctl, *whole_curves)
                 })?;
-                let traced = crate::lineage::ChainRoles { sketch: ss, chains: &chains }.tool(body);
+                let ends = f.sheet_end_order.then(|| extruded_ends(&ss.plane, &chains, 0.0, None));
+                let traced = crate::lineage::ChainRoles { sketch: ss, chains: &chains }.tool_with_ends(body, ends);
                 push_sheet(st, f, traced);
                 stays_a_surface(st, *stays_surface && *edge_path_stays);
                 return Ok(());
@@ -1421,7 +1435,8 @@ pub(super) fn eval(
                     })?
                 }
             };
-            let traced = crate::lineage::ChainRoles { sketch: ss, chains: &chains }.tool(body);
+            let ends = f.sheet_end_order.then(|| extruded_ends(&ss.plane, &chains, 0.0, None));
+            let traced = crate::lineage::ChainRoles { sketch: ss, chains: &chains }.tool_with_ends(body, ends);
             push_sheet(st, f, traced);
             stays_a_surface(st, *stays_surface);
             Ok(())
@@ -2053,7 +2068,8 @@ impl OneCurve<'_> {
 /// length, moved past it by the To offset. Any other face (curved, or flat at a slant): the walls
 /// run past the body that face belongs to and are trimmed where they meet the face's surface,
 /// extended, keeping the pieces joined to the sketch. A wall that never meets that surface is
-/// refused, not left running past it.
+/// refused, not left running past it. With the levels its walls start and end at; the end is
+/// `None` where a face's surface trims them.
 #[allow(clippy::too_many_arguments)]
 fn sheet_to_object(
     doc: &Document,
@@ -2066,7 +2082,7 @@ fn sheet_to_object(
     to: Vec3,
     start: f64,
     whole_curves: bool,
-) -> Result<kernel::Body> {
+) -> Result<(kernel::Body, (f64, Option<f64>))> {
     let plane = &ss.plane;
     let n = plane.normal();
     // The target is measured where it stood when it was picked, as a solid extrude's is.
@@ -2086,8 +2102,9 @@ fn sheet_to_object(
         if (end - start).abs() < 1e-9 {
             return Err(DocError::Invalid("the To object is where the surface extrude starts".into()));
         }
+        // With a second side the walls start at its end, not at `start`.
         let (a, b) = extent_sides(vals, extent, end - start, crate::Direction::Positive, None)?;
-        return sheet_walls(ss, chains, a + start, b + start, whole_curves);
+        return Ok((sheet_walls(ss, chains, a + start, b + start, whole_curves)?, (a + start, Some(b + start))));
     };
     if to_offset.abs() > 1e-9 {
         return Err(DocError::Invalid("not supported yet: a To offset on a surface extrude to a curved or slanted face".into()));
@@ -2125,7 +2142,7 @@ fn sheet_to_object(
         let [low, high] = kernel::levels_along(&kept, plane)?;
         let furthest = if toward > 0.0 { high } else { -low };
         if furthest <= toward * far - 0.5 {
-            return Ok(kept);
+            return Ok((kept, (start, None)));
         }
         if last {
             break;
@@ -2198,6 +2215,34 @@ fn stays_a_surface(st: &mut ModelState, stays_surface: bool) {
 fn numbered(body: kernel::Body) -> crate::lineage::Traced {
     let roles = (0..body.face_count()).map(|k| vec![format!("face:{k}")]).collect();
     crate::lineage::Traced::made(body, Some(roles))
+}
+
+/// Where the two ends of `chains` extruded from the level `start` to `end` along the normal of
+/// `plane` were drawn. The start of a sweep along a path is at the profile, its end not known.
+fn extruded_ends<'a>(plane: &Plane, chains: &'a [Vec<Seg2>], start: f64, end: Option<f64>) -> Vec<crate::sheet_ends::Swept<'a>> {
+    let normal = plane.normal();
+    let back = |level: f64| -> crate::sheet_ends::Back<'a> { Box::new(move |p| p - normal * level) };
+    chains.iter().map(|chain| crate::sheet_ends::Swept { chain, start: back(start), end: end.map(back) }).collect()
+}
+
+/// Where the two ends of `chains` turned by `sweep` from the angle `start` about `axis` (a point
+/// and a direction on `plane`) were drawn. As the kernel turns them, each chain turns to the side of
+/// the plane's normal first, on whichever side of the axis it lies.
+fn revolved_ends<'a>(plane: &Plane, chains: &'a [Vec<Seg2>], axis: (Vec2, Vec2), start: f64, sweep: f64) -> Vec<crate::sheet_ends::Swept<'a>> {
+    let (origin, along) = (plane.to_world(axis.0), plane.dir_to_world(axis.1));
+    chains
+        .iter()
+        .map(|chain| {
+            let side = |p: Vec2| cad_geom::circle_points::off_line(axis.0, axis.1, p);
+            let far = chain.iter().flat_map(|s| s.polyline(1e-3)).map(side).max_by(|a, b| a.abs().total_cmp(&b.abs())).unwrap_or(0.0);
+            let turned = if far < 0.0 { along * -1.0 } else { along };
+            let back = |angle: f64| -> crate::sheet_ends::Back<'a> {
+                let m = super::rotation(origin, turned, -angle);
+                Box::new(move |p| crate::assembly::apply_point(&m, p))
+            };
+            crate::sheet_ends::Swept { chain, start: back(start), end: Some(back(start + sweep)) }
+        })
+        .collect()
 }
 
 fn push_sheet(st: &mut ModelState, f: &Feature, traced: crate::lineage::Traced) {

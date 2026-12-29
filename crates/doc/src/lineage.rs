@@ -139,6 +139,9 @@ pub(crate) struct Lineage {
     /// a face it did not split. Only the feature's own step has them: a later step's lineage reads
     /// the names they gave.
     pub(crate) pieces: Option<Arc<SplitPieces>>,
+    /// For a sheet its feature swept: what each of its edges is in the sweep ([`crate::sheet_ends`]),
+    /// where the feature numbers them so (`Feature::sheet_end_order`).
+    pub(crate) ends: Option<Arc<Vec<u8>>>,
 }
 
 impl Lineage {
@@ -155,7 +158,7 @@ impl Lineage {
 
     /// `body` as it is: every face and edge its own, named as `operand` names them.
     pub(crate) fn of(body: &Body, operand: Operand) -> Lineage {
-        Lineage { history: History::identity(body), operands: vec![Arc::new(operand)], cap_pieces: Vec::new(), pieces: None }
+        Lineage { history: History::identity(body), operands: vec![Arc::new(operand)], cap_pieces: Vec::new(), pieces: None, ends: None }
     }
 
     /// The lineage of `result`, made by one kernel operation from operands whose lineages are
@@ -179,7 +182,7 @@ impl Lineage {
             return None;
         }
         let operands: Vec<Arc<Operand>> = inputs.iter().flat_map(|l| l.operands.iter().cloned()).collect();
-        (history.operands == operands.len()).then_some(Lineage { history, operands, cap_pieces: Vec::new(), pieces: None })
+        (history.operands == operands.len()).then_some(Lineage { history, operands, cap_pieces: Vec::new(), pieces: None, ends: None })
     }
 
     /// This lineage for a moved copy of what feature `feature` built (instance `instance` of a
@@ -204,7 +207,7 @@ impl Lineage {
                 _ => op.clone(),
             })
             .collect();
-        Lineage { history: self.history.clone(), operands, cap_pieces: self.cap_pieces.clone(), pieces: None }
+        Lineage { history: self.history.clone(), operands, cap_pieces: self.cap_pieces.clone(), pieces: None, ends: None }
     }
 
     /// What the body this is the lineage of is a copy or a change of: its first operand, through
@@ -304,7 +307,7 @@ impl Lineage {
             .iter()
             .map(|piece| {
                 let history = piece.history()?.clone();
-                (history.operands == 1).then(|| Lineage { history, operands: vec![stage.clone()], cap_pieces: Vec::new(), pieces: None })
+                (history.operands == 1).then(|| Lineage { history, operands: vec![stage.clone()], cap_pieces: Vec::new(), pieces: None, ends: None })
             })
             .collect()
     }
@@ -320,7 +323,7 @@ impl Lineage {
                 let history = piece.history()?.clone();
                 let body = crate::ModelBody::new(String::new(), whole.clone(), 0);
                 let stage = Arc::new(Operand::Stage(Box::new(Stage { body, lineage: lineage.clone(), names: OnceLock::new(), edge_names: false })));
-                (history.operands == 1).then(|| Lineage { history, operands: vec![stage], cap_pieces: Vec::new(), pieces: None })
+                (history.operands == 1).then(|| Lineage { history, operands: vec![stage], cap_pieces: Vec::new(), pieces: None, ends: None })
             })
             .collect()
     }
@@ -580,7 +583,7 @@ impl Traced {
             }
             let body = crate::ModelBody::new(String::new(), self.body.clone(), 0);
             let stage = Arc::new(Operand::Stage(Box::new(Stage { body, lineage: l.clone(), names: OnceLock::new(), edge_names: named })));
-            Some(Lineage { history, operands: vec![stage], cap_pieces: Vec::new(), pieces: None })
+            Some(Lineage { history, operands: vec![stage], cap_pieces: Vec::new(), pieces: None, ends: None })
         });
         Traced { body: result, lineage: staged.or(step.lineage), recipe: None }
     }
@@ -712,6 +715,16 @@ impl ChainRoles<'_> {
     pub fn tool(&self, body: Body) -> Traced {
         let roles = body.history().filter(|h| h.operands == 0).map(|h| self.of(h));
         Traced::made(body, roles)
+    }
+
+    /// [`Self::tool`], its edges numbered by what they are in the sweep `swept` (`None`: by where
+    /// they lie, as in a feature saved before).
+    pub fn tool_with_ends(&self, body: Body, swept: Option<Vec<crate::sheet_ends::Swept>>) -> Traced {
+        let mut traced = self.tool(body);
+        if let Some(lineage) = &mut traced.lineage {
+            lineage.ends = swept.and_then(|swept| crate::sheet_ends::of(&traced.body, &self.sketch.plane, &swept));
+        }
+        traced
     }
 
     fn of(&self, history: &History) -> Vec<Vec<String>> {
@@ -1327,6 +1340,7 @@ pub(crate) fn sheet_lineage(before: Option<SheetBefore<'_>>, sheet: &crate::Surf
                         operands: vec![Arc::new(Operand::Body(b.name.to_string()))],
                         cap_pieces: Vec::new(),
                         pieces: None,
+                        ends: None,
                     }
                 }
             };
@@ -1423,6 +1437,7 @@ pub(crate) fn sheet_lineage(before: Option<SheetBefore<'_>>, sheet: &crate::Surf
             operands: vec![Arc::new(Operand::Grown { body: None, faces: grown, unnamed_before })],
             cap_pieces,
             pieces: None,
+            ends: None,
         });
     };
     // A face grown from faces of the body as the feature found it is named after their names;
@@ -1461,7 +1476,7 @@ pub(crate) fn sheet_lineage(before: Option<SheetBefore<'_>>, sheet: &crate::Surf
     history.substitute(0, &first.history).ok()?;
     let mut operands = first.operands.clone();
     operands.push(Arc::new(Operand::Grown { body: body_name, faces: grown, unnamed_before }));
-    (history.operands == operands.len()).then_some(Lineage { history, operands, cap_pieces, pieces: None })
+    (history.operands == operands.len()).then_some(Lineage { history, operands, cap_pieces, pieces: None, ends: None })
 }
 
 /// The role of a face a sheet's build made for `part` (see `SheetPart`), the `place`th of the faces

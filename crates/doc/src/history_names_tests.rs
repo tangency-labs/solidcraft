@@ -934,7 +934,7 @@ mod one_pass_lineage {
     /// A lineage over bodies of the model whose history is `history`.
     fn over_bodies(history: History) -> Lineage {
         let operands = (0..history.operands).map(|i| Arc::new(Operand::Body(format!("B{i}")))).collect();
-        Lineage { history, operands, cap_pieces: Vec::new(), pieces: None }
+        Lineage { history, operands, cap_pieces: Vec::new(), pieces: None, ends: None }
     }
 
     fn of(body: &Body, name: &str) -> Lineage {

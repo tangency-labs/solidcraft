@@ -7832,6 +7832,13 @@ pub struct Feature {
     /// (saved before then) names its changed plates' faces from geometry, as older builds did.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub plate_face_history: bool,
+    /// The free edges of a Surface Extrude's, Revolve's or Sweep's walls that start at the profile
+    /// are numbered by what they are in the sweep (its start, its end, the lines that leave the
+    /// profile), so the faces Thicken makes from them keep their names when the sheet turns or its
+    /// direction is reversed (#43236). Set on such a feature when it is made; one without it (saved
+    /// before then) numbers them by where they lie, as its stored names mean.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sheet_end_order: bool,
     /// Read closed-shell `SHELL_BASED_SURFACE_MODEL` entities in an `Import` feature as closed
     /// surface bodies rather than solids (`format/pending/import-closed-surface-models.rs`,
     /// #35269). Set on new STEP imports; absent (`false`) in designs saved before it, which keep
@@ -11433,6 +11440,7 @@ impl Document {
             section_face_order: false,
             sheet_walls: Vec::new(),
             plate_face_history: false,
+            sheet_end_order: false,
             closed_surface_models,
             pattern_names_in_order: false,
             pattern_names_by_place: false,

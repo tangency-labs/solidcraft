@@ -58,7 +58,13 @@ curve the profile segment lies on exactly; nothing is sampled.
   thin wall pushes no face.
 - **Edges** are named by the faces they separate, `<face A>|<face B>`, `~k` when several edges run
   between the same two faces (numbered by where they lie; a reference by such a number is
-  reported when only geometry confirms it).
+  reported when only geometry confirms it). The free edges of a wall of a Surface Extrude, Revolve
+  or Sweep made since #43236 (`Feature::sheet_end_order`) are numbered by what they are in the
+  sweep instead: its start, its end, the line the curves' first point leaves, their last point's,
+  the seam of a closed curve's wall (`crates/doc/src/sheet_ends.rs`). Not those of a wall that
+  doesn't start at the profile: one along the second piece of a path, or every wall of a sweep
+  whose profile is drawn part way along its path. So the faces Thicken makes from them
+  (`F3:blend(F2:side:c1~2)`) keep their names when the sheet turns or its direction is reversed.
 - **Lumps.** When a cut leaves a body in pieces, the whole is named first, so pieces of one face in
   different bodies are told apart, and the bodies (`Bar`, `Bar (1)`) are assigned in the order of
   their least face name, not the kernel's shell order (which an upstream edit can swap; see

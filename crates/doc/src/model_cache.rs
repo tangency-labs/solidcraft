@@ -632,6 +632,9 @@ impl Writer {
         if b.names.chain() != b.names.depth().unwrap_or(1) {
             r["chain"] = json!(b.names.chain());
         }
+        if let Some(ends) = b.names.ends() {
+            r["edge_ends"] = json!(**ends);
+        }
         if let Some(source) = &b.source_name {
             r["source_name"] = json!(source);
         }
@@ -1374,6 +1377,10 @@ impl SavedModel {
             );
             if let Some(chain) = chain {
                 b.names = b.names.with_chain(chain);
+            }
+            if let Some(ends) = r.get("edge_ends") {
+                let ends: Vec<u8> = decode(ends).map_err(|_| bad("saved model: edge ends"))?;
+                b.names = b.names.with_ends(Some(Arc::new(ends)));
             }
             b.source_name = r.get("source_name").map(|s| text(Some(s))).transpose()?;
             if let Some(m) = r.get("source_transform") {
