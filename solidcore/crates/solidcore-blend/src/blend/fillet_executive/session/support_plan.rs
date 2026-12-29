@@ -990,8 +990,23 @@ fn walk_sides(
     let Some(curve) = edge::curve(b, inputs.edge)? else {
         return Ok(Err(NoPlan::Class));
     };
-    let middle = curve.evaluate_point(k, edge::interval(b, inputs.edge)?.evaluate(0.5))?;
-    let end_point = crate::topology::vertex::point(b, at)?;
+    let interval = edge::interval(b, inputs.edge)?;
+    let middle = curve.evaluate_point(k, interval.evaluate(0.5))?;
+    // the edge's direction toward the end, at the far vertex and at the middle: along a curved
+    // edge the straight line to the end can point back at the far vertex
+    let (far_at, sense) = if edge::start_vertex(b, inputs.edge)? == Some(at) {
+        (1.0, -1.0)
+    } else {
+        (0.0, 1.0)
+    };
+    let mut toward = [Vec3::ZERO; 2];
+    for (direction, at) in toward.iter_mut().zip([far_at, 0.5]) {
+        let values = curve.evaluate(k, interval.evaluate(at), 1, true, true)?;
+        let Some(&tangent) = values.get(1) else {
+            return Ok(Err(NoPlan::Class));
+        };
+        *direction = tangent * sense;
+    }
     let far_point = crate::topology::vertex::point(b, far_vertex)?;
     // the fixed side is a plane; where both are, each is tried as the fixed one and the side
     // that transfers decides
@@ -1001,9 +1016,7 @@ fn walk_sides(
         if fixed.quadric.kind != QuadricKind::Plane {
             continue;
         }
-        match walk_from(
-            reader, fixed, side, side_index, middle, end_point, far_point,
-        )? {
+        match walk_from(reader, fixed, side, side_index, middle, far_point, toward)? {
             Ok(walk) => {
                 // where both orders walk to the end neither rail transfers
                 if found.is_none() {
@@ -1020,7 +1033,8 @@ fn walk_sides(
     Ok(found.ok_or(why))
 }
 
-/// The walk with `fixed` the fixed support and `side` the one that transfers.
+/// The walk with `fixed` the fixed support and `side` the one that transfers. The last argument
+/// is the edge's direction toward the planned end, at the far vertex and at the middle.
 #[allow(clippy::too_many_lines)]
 fn walk_from(
     reader: &mut Reader<'_, '_>,
@@ -1028,8 +1042,8 @@ fn walk_from(
     side: &Support,
     side_index: usize,
     middle: Point3,
-    end_point: Point3,
     far_point: Point3,
+    [far_toward, middle_toward]: [Vec3; 2],
 ) -> Result<std::result::Result<Walk, NoPlan>> {
     let tol = reader.tol;
     let Some(fixed_offset) = fixed.offset_quadric(tol) else {
@@ -1070,8 +1084,8 @@ fn walk_from(
     let Some((start, from_far)) = chosen else {
         return Ok(Err(NoPlan::Uncertified("start feet")));
     };
-    let Some(mut spine) = spine_through(&fixed_offset, &side_offset, start, end_point - middle)
-    else {
+    let toward = if from_far { far_toward } else { middle_toward };
+    let Some(mut spine) = spine_through(&fixed_offset, &side_offset, start, toward) else {
         return Ok(Err(NoPlan::FixedSupport));
     };
     let section_at = |centre: Point3, spine: &Spine, side: &Support, station: f64| {
@@ -1191,15 +1205,25 @@ fn walk_from(
             return Ok(Err(NoPlan::Uncertified("u4@1050")));
         };
         // certified order: nothing else within the tolerance of the first, the first not
-        // within it of the entry, and strictly inside its edge
-        let crowded = list
+        // within it of the entry, and strictly inside its edge. The one pair allowed is both
+        // rails ending on sharp edges at one ball, as where the supports meet the end face at
+        // equal angles: neither end depends on the other
+        let mut crowd = list
             .iter()
             .skip(1)
-            .any(|c| c.centre.distance(next.centre) <= tol);
-        if crowded {
-            return Ok(Err(NoPlan::Uncertified("two events within the tolerance")));
-        }
-        if !next.clean {
+            .filter(|c| c.centre.distance(next.centre) <= tol);
+        let with = match (crowd.next().copied(), crowd.next()) {
+            (None, _) => None,
+            (Some(c), None)
+                if c.walker != next.walker
+                    && !reader.smooth(next.edge, next.edge_param)?.0
+                    && !reader.smooth(c.edge, c.edge_param)?.0 =>
+            {
+                Some(c)
+            }
+            _ => return Ok(Err(NoPlan::Uncertified("two events within the tolerance"))),
+        };
+        if !next.clean || with.is_some_and(|c| !c.clean) {
             return Ok(Err(NoPlan::Uncertified("event at an end of its edge")));
         }
         if next.centre.distance(entry) <= tol {
@@ -1278,6 +1302,22 @@ fn walk_from(
             };
             if let Some(slot) = ends.get_mut(next.walker) {
                 *slot = Some((event, beyond, transfers.len()));
+            }
+            if let Some(c) = with {
+                let faces = edge::faces(b, c.edge, None)?;
+                let (&[f0, f1], true) = (faces.as_slice(), other_face != rolling_face) else {
+                    return Ok(Err(NoPlan::Uncertified("the edge of a rail's end")));
+                };
+                let event = EndEvent {
+                    side: 1_usize.saturating_sub(event.side),
+                    edge: c.edge,
+                    edge_param: c.edge_param,
+                    section,
+                };
+                if let Some(slot) = ends.get_mut(c.walker) {
+                    let across = if f0 == other_face { f1 } else { f0 };
+                    *slot = Some((event, across, transfers.len()));
+                }
             }
             entry = next.centre;
             entry_edge = Some(next.edge);
