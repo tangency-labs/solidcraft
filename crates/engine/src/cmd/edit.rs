@@ -33,6 +33,21 @@ use crate::schema::select::{
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, PickMode, Result, Sel, Session, Snapshot};
 
+/// Opens one of the user's own radial menus (#40381): a command each, so a key or a button can be
+/// given to any of them.
+macro_rules! radial_menu {
+    ($id:literal, $label:literal) => {
+        CommandSpec::new($id, $label, crate::checked!($id, radial_menu))
+            .any_part()
+            .icon("settings")
+            .noundo()
+            .doc_only()
+            .contract(&RADIAL_MENU_CONTRACT)
+            .output(crate::schema::output_schema_for::<crate::schema::edit::RadialMenuResult>)
+            .params("Opens the user's own radial menu of this number in the app, at the pointer; made in Preferences, and bound to a key or a button there. Only the app has a pointer: called here it is refused, and changes nothing")
+    };
+}
+
 pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new("ui.assistant", "Toggle Assistant", crate::checked!("ui.assistant", assistant))
         .any_part()
@@ -67,6 +82,14 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&PALETTE_CONTRACT)
         .output(crate::schema::output_schema_for::<crate::schema::edit::PaletteResult>)
         .params("Open command search in the app. Headless calls are refused without changing the design"),
+    radial_menu!("ui.radial_menu.1", "Radial Menu 1"),
+    radial_menu!("ui.radial_menu.2", "Radial Menu 2"),
+    radial_menu!("ui.radial_menu.3", "Radial Menu 3"),
+    radial_menu!("ui.radial_menu.4", "Radial Menu 4"),
+    radial_menu!("ui.radial_menu.5", "Radial Menu 5"),
+    radial_menu!("ui.radial_menu.6", "Radial Menu 6"),
+    radial_menu!("ui.radial_menu.7", "Radial Menu 7"),
+    radial_menu!("ui.radial_menu.8", "Radial Menu 8"),
     CommandSpec::new("ui.toggle_visibility", "Show/Hide Selection", crate::checked!("ui.toggle_visibility", toggle_visibility))
         .icon("eye")
         .key("V")
@@ -519,6 +542,14 @@ fn dialog_ok(_s: &mut Session, _p: &Value) -> Result<Value> {
     Err(EngineError::Other(
         "ui.dialog_ok runs OK in the dialog open in the app; a headless session has no dialog: run the dialog's command itself".into(),
     ))
+}
+
+const RADIAL_MENU_CONTRACT: crate::schema::TypedContract<crate::schema::edit::RadialMenuParams> = crate::schema::TypedContract::new();
+
+/// The user's own radial menus (#40381) are the app's preferences and open at its pointer: they do
+/// so in `SolveApp::start` and never reach this.
+fn radial_menu(_s: &mut Session, _p: &Value) -> Result<Value> {
+    Err(EngineError::Other("a radial menu opens at the pointer in the app; a headless session has none: run the menu's command itself".into()))
 }
 
 const REPEAT_CONTRACT: crate::schema::TypedContract<crate::schema::edit::RepeatParams> = crate::schema::TypedContract::new();

@@ -731,6 +731,9 @@ pub fn press(app: &mut SolveApp, key: &str, repeat: bool) {
             }
             return;
         }
+        if repeat && crate::radial_context::opened_by(id).is_some() {
+            return;
+        }
         if repeat && matches!(id, "sketch.line.segment_kind" | "tab.view.pop_out" | "tab.view.move_to_window" | "view.wireframe") {
             return;
         }

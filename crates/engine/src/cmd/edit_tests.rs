@@ -3557,6 +3557,15 @@ fn assistant_toggle_is_refused_headlessly_without_changing_the_document() {
     assert_eq!((s.doc.to_json(), s.undo.len()), before);
     let spec = crate::find_command("ui.dialog_ok").unwrap();
     assert_eq!((spec.shortcut, spec.tab, spec.undoable), (None, "", false));
+    // The user's own radial menus (#40381), eight commands of one kind, without a default key.
+    for number in 1..=8 {
+        let id = format!("ui.radial_menu.{number}");
+        let error = s.execute(&id, &json!({})).unwrap_err().to_string();
+        assert!(error.contains("headless session"), "{error}");
+        assert_eq!((s.doc.to_json(), s.undo.len()), before);
+        let spec = crate::find_command(&id).unwrap();
+        assert_eq!((spec.shortcut, spec.tab, spec.undoable, spec.icon), (None, "", false, "settings"));
+    }
 }
 
 #[test]

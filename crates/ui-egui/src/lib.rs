@@ -3777,6 +3777,11 @@ impl SolveApp {
         // A tool can be started outside the frame's scope (a direct `start`, a shortcut in
         // `logic`): build its hint in the user's language, not the thread default.
         let _language = solidcraft_ui_text::scope(&self.preferences.language);
+        // A radial menu of the user's own only opens, and leaves what is under way as it is (#40381).
+        if let Some(menu) = radial_context::opened_by(id) {
+            context_menu::open_ring(self, menu);
+            return;
+        }
         if id == brush_3d::ERASE {
             brush_3d::select_mode(self, brush_3d::Mode::Erase);
             return;

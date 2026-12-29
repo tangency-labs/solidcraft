@@ -352,11 +352,13 @@ tools, and **Customize…** sets how many tools a studio's ring holds and in whi
 alternate between two tints, three when the number of tools is odd. The optional radial context
 menu is a separate setting, and gestures take the right button from it while they are on.
 
-**Your own radial menus** open from a 3D mouse button. **Edit radial menus** under the button list in
-Preferences › 3D mouse opens the editor: **New menu** adds one, with a name and up to eight tools. Then choose
-"Radial menu: …" for a button in the list. The button opens the menu at the pointer, or in the middle
-of the view when the pointer is elsewhere, and works whether the radial context menu is on or off.
-Click a tool to run it; Esc, a click beside the menu or any 3D mouse button closes it.
+**Your own radial menus**, up to eight, open from any key or button that starts a command. **Edit radial
+menus** in Preferences › 3D mouse, or the editor under Navigation, makes them: **New menu** adds one, with a
+name and up to eight tools. Its command is **Radial Menu 1** (then 2, and so on). **Change Keyboard
+Shortcut…** beside the name gives it a key; the button lists for a 3D mouse and a pen offer it as
+"Radial menu: …", and the command search finds it. It opens at the pointer, or in the middle of the view
+when the pointer is elsewhere, and works whether the radial context menu is on or off. Click a tool to run
+it; Esc, a click beside the menu, its key again or any 3D mouse button closes it.
 
 ## Axis view and Home
 

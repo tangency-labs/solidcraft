@@ -216,7 +216,7 @@ pub enum Target {
     },
     /// The quick menu at the cursor: the commands that take the selection (#5501).
     Quick,
-    /// A ring menu of the user's own, opened by a 3D mouse button (#40381).
+    /// A ring menu of the user's own, opened by its command, `ui.radial_menu.1` and on (#40381).
     Ring {
         id: u32,
     },
@@ -5081,12 +5081,13 @@ mod tests {
         assert_eq!(h.app.preferences.radial_tools, crate::radial_context::Config::default());
     }
 
-    /// #40381: a ring menu made in the radial menus' editor opens from the 3D mouse button it is
-    /// chosen for, runs the tool picked in it, and closes on the next press.
+    /// #40381: a ring menu made in the radial menus' editor opens by its command, from the key or
+    /// the 3D mouse button given to that, runs the tool picked in it, and closes on the next press.
     #[test]
-    fn a_ring_menu_of_ones_own_opens_from_a_3d_mouse_button() {
+    fn a_ring_menu_of_ones_own_opens_from_a_key_and_a_3d_mouse_button() {
         use crate::space_mouse::{ButtonJob, ButtonSet, Buttons, buttons_hook, job_runs_now};
         let device = "hid 046d:c62b";
+        let menu = |number: u32| ButtonJob::Command(format!("ui.radial_menu.{number}"));
         fn press(h: &mut crate::scenario::Harness, device: &str) {
             for down in [ButtonSet::EMPTY, ButtonSet::from_mask(0b10)] {
                 let seen = Buttons { device: Some(device.into()), down, ..Default::default() };
@@ -5112,17 +5113,17 @@ mod tests {
         for _ in 0..2 {
             h.step(&json!({"click":{"handle":"radial:add"}})).unwrap();
         }
-        let rings = h.app.preferences.space_mouse_rings.clone();
+        let rings = h.app.preferences.own_radial_menus.clone();
         assert_eq!(rings.iter().map(|ring| (ring.id, ring.name.as_str(), ring.tools.len())).collect::<Vec<_>>(), [(1, "", 0), (2, "Checking", 2)]);
         assert!(h.app.preferences.radial_tools == Default::default(), "the model's and the sketch's own menus stay");
         h.call("ui.prefs", json!({"button":"ok"}));
         h.frames(2);
-        h.app.preferences.space_mouse_rings[1].tools = vec!["view.perspective".into(), "a tool of a newer version".into(), "edit.undo".into()];
-        assert_eq!(crate::prefs::button_job_label(&h.app, false, Some(&ButtonJob::Ring(2))), "Radial menu: Checking");
+        h.app.preferences.own_radial_menus[1].tools = vec!["view.perspective".into(), "a tool of a newer version".into(), "edit.undo".into()];
+        assert_eq!(crate::prefs::button_job_label(&h.app, false, Some(&menu(2))), "Radial menu: Checking");
         assert_eq!(items(&h.app, &Target::Ring { id: 2 }).iter().map(|item| item.id.as_str()).collect::<Vec<_>>(), ["view.perspective", "edit.undo"]);
 
         // The button opens it at the pointer; the wedge at the top runs its tool.
-        h.app.preferences.space_mouse_buttons.insert(device.into(), [(2, ButtonJob::Ring(2))].into());
+        h.app.preferences.space_mouse_buttons.insert(device.into(), [(2, menu(2))].into());
         h.step(&json!({"move":[700, 400]})).unwrap();
         press(&mut h, device);
         assert_eq!(h.app.menu.target, Target::Ring { id: 2 });
@@ -5156,9 +5157,31 @@ mod tests {
         assert!(h.app.viewport.context_menu.is_none());
         assert_eq!(h.app.ui.perspective, !before);
 
+        // The command search and a script's `ui.start` open it too, and a key: again closes it, and
+        // held down it stays open. What is under way stays.
+        h.app.start("ui.radial_menu.2");
+        assert_eq!((h.app.viewport.context_menu.is_some(), &h.app.menu.target), (true, &Target::Ring { id: 2 }));
+        h.frames(2);
+        h.step(&json!({"key":"Escape"})).unwrap();
+        crate::keymap::bind(&mut h.app, "ui.radial_menu.2", "F9", false).unwrap();
+        h.app.start("solid.box");
+        h.frames(2);
+        h.step(&json!({"move":[700, 400]})).unwrap();
+        for open in [true, false, true] {
+            h.step(&json!({"key":"F9"})).unwrap();
+            h.frames(2);
+            assert_eq!(h.app.viewport.context_menu.is_some(), open);
+            assert!(h.app.dialog.is_some(), "the Box dialog stays open");
+        }
+        crate::keymap::press(&mut h.app, "F9", true);
+        assert!(h.app.viewport.context_menu.is_some(), "a held key's repeats do nothing");
+        h.step(&json!({"click":[700, 340]})).unwrap();
+        assert_eq!(h.app.ui.perspective, before, "the top tool ran");
+        h.app.dialog = None;
+
         // Without tools it only says so. Deleted, the button does nothing, and the editor has taken it off it.
-        assert!(job_runs_now(&h.app, &ButtonJob::Ring(2)) && !job_runs_now(&h.app, &ButtonJob::Ring(1)));
-        h.app.preferences.space_mouse_buttons.insert(device.into(), [(2, ButtonJob::Ring(1)), (3, ButtonJob::Ring(2))].into());
+        assert!(job_runs_now(&h.app, &menu(2)) && !job_runs_now(&h.app, &menu(1)));
+        h.app.preferences.space_mouse_buttons.insert(device.into(), [(2, menu(1)), (3, menu(2))].into());
         press(&mut h, device);
         assert!(h.app.viewport.context_menu.is_none());
         assert_eq!(h.app.status.as_ref().map(|status| status.0.as_str()), Some("No tools selected"));
@@ -5168,8 +5191,20 @@ mod tests {
         for handle in ["radial:own:1", "radial:own:delete"] {
             h.step(&json!({"click":{"handle":handle}})).unwrap();
         }
-        assert_eq!(h.app.preferences.space_mouse_rings.iter().map(|ring| ring.id).collect::<Vec<_>>(), [2]);
-        assert_eq!(h.app.preferences.space_mouse_buttons[device], [(3, ButtonJob::Ring(2))].into());
+        assert_eq!(h.app.preferences.own_radial_menus.iter().map(|ring| ring.id).collect::<Vec<_>>(), [2]);
+        assert_eq!(h.app.preferences.space_mouse_buttons[device], [(3, menu(2))].into());
+        // The key goes with its menu, and the editor's button records another.
+        h.step(&json!({"click":{"handle":"radial:own:2"}})).unwrap();
+        h.step(&json!({"click":{"handle":"radial:own:key"}})).unwrap();
+        assert!(crate::keymap::capturing(&h.app) && !h.app.menu.radial_editor);
+        crate::keymap::stop_capture(&mut h.app);
+        h.call("ui.prefs", json!({"open":"Navigation"}));
+        h.app.menu.radial_editor = true;
+        h.app.menu.radial_editor_ring = Some(2);
+        h.settle();
+        h.step(&json!({"click":{"handle":"radial:own:delete"}})).unwrap();
+        assert_eq!(crate::keymap::effective(&h.app, "ui.radial_menu.2"), None);
+        assert!(h.app.preferences.own_radial_menus.is_empty() && h.app.preferences.space_mouse_buttons[device].is_empty());
     }
 
     #[test]

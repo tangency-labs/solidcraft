@@ -182,8 +182,6 @@ pub enum ButtonJob {
     Key(ButtonKey),
     /// Runs a command, as its keyboard shortcut would.
     Command(String),
-    /// Opens a ring menu of the user's own ([`crate::radial_context::Ring`]), by its id (#40381).
-    Ring(u32),
 }
 
 /// What each of `device`'s buttons does, by number from 1: what the user set, else for a device
@@ -491,7 +489,7 @@ pub fn buttons_hook(app: &mut SolveApp, ctx: &egui::Context, seen: Buttons, raw:
 /// (`toolbar::shortcuts`): a command or Settings would act behind it. A key still reaches the card,
 /// and a view only turns the camera.
 pub(crate) fn behind_card(ctx: &egui::Context, job: &ButtonJob) -> bool {
-    matches!(job, ButtonJob::Command(_) | ButtonJob::Settings | ButtonJob::Ring(_)) && crate::ui_kit::Container::modal_input_blocked(ctx)
+    matches!(job, ButtonJob::Command(_) | ButtonJob::Settings) && crate::ui_kit::Container::modal_input_blocked(ctx)
 }
 
 // `modifiers` are the keyboard's own; the Esc event pushed here still gets the modifiers other buttons hold
@@ -515,30 +513,30 @@ pub(crate) fn run_button_job(app: &mut SolveApp, job: &ButtonJob, modifiers: egu
         }
         ButtonJob::Key(_) => {}
         ButtonJob::Command(id) => {
-            if job_runs_now(app, job) {
+            // A menu without tools says so.
+            if job_runs_now(app, job) || crate::radial_context::opened_by(id).is_some() {
                 app.start(id);
             }
         }
-        ButtonJob::Ring(id) => crate::context_menu::open_ring(app, *id),
     }
 }
 
 /// Whether a key with `job` would run it now: a command only when the engine lets it start in the
-/// current state (a sketch tool only in a sketch), a ring only when it has tools; views, keys and
-/// Settings always.
+/// current state (a sketch tool only in a sketch); views, keys and Settings always.
 /// The display greys what this is false for, so it shows what the keys do.
 pub fn job_runs_now(app: &SolveApp, job: &ButtonJob) -> bool {
     match job {
         ButtonJob::Command(id) => solidcraft_engine::find_command(id).is_some_and(|c| command_runs_now(app, c)),
-        ButtonJob::Ring(id) => !crate::radial_context::ring_items(app, *id).is_empty(),
         ButtonJob::Settings | ButtonJob::View(_) | ButtonJob::Key(_) => true,
     }
 }
 
 /// Whether `command` would start now: the engine allows it in the current state, the check that
-/// decides whether the toolbar shows it enabled ([`solidcraft_engine::CommandSpec::allowed`]).
+/// decides whether the toolbar shows it enabled ([`solidcraft_engine::CommandSpec::allowed`]). A
+/// radial menu of the user's own opens only when it has tools.
 fn command_runs_now(app: &SolveApp, command: &solidcraft_engine::CommandSpec) -> bool {
     command.allowed(&app.session).is_ok()
+        && crate::radial_context::opened_by(command.id).is_none_or(|menu| !crate::radial_context::ring_items(app, menu).is_empty())
 }
 
 /// The commands of `watched` that would not start now, in the order given: one SolidCraft does not

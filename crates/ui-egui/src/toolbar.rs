@@ -3669,6 +3669,16 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
             for (index, press) in presses.into_iter().enumerate() {
                 let (key, modifiers) = (press.key, press.modifiers);
                 let chord = crate::keymap::key_name(key, modifiers);
+                // The key of a radial menu of the user's own closes the one that is open, as a 3D
+                // mouse button does.
+                if !press.repeat
+                    && crate::keymap::commands_for(app, &chord).into_iter().any(|id| crate::radial_context::opened_by(id).is_some())
+                    && crate::context_menu::close_ring(app)
+                {
+                    ctx.input_mut(|input| input.consume_key(press.raw, key));
+                    ran.push(index);
+                    break;
+                }
                 // Availability comes from the contextual row, not the unrelated selection.
                 let visibility =
                     crate::keymap::commands_for(app, &chord).iter().any(|id| matches!(*id, "ui.toggle_visibility" | "browser.visibility"))
