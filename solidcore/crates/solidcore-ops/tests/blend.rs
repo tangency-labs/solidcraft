@@ -42157,14 +42157,26 @@ fn hole_or_pin_across_flat_round_seam_is_never_silently_dropped() {
         let b = cut(make_block_part(), cylinder_y([21.0, 11.0, 5.91], 0.86, 9.0));
         let before = b.volume(1e-8).unwrap();
         let edges = vec![edge_at(&b, [30.0, 15.0, 5.0])];
-        if blend(&b, Blend::Round, &edges, &[1.82], &[], Corners::Filled).is_err() {
-            assert_eq!(b.volume(1e-8).unwrap().to_bits(), before.to_bits());
-        } else {
-            let vol = b.volume(1e-8).unwrap();
-            assert!(
-                (vol - plain_vol).abs() > 1.0,
-                "unchained: hole silently wiped out (vol={vol:.4}, plain={plain_vol:.4})"
-            );
+        match blend(&b, Blend::Round, &edges, &[1.82], &[], Corners::Filled) {
+            Err(
+                Error::BandFeatureLost {
+                    kind: blend::BandFeatureKind::Hole,
+                    ..
+                }
+                | Error::BlendFailed {
+                    class: solidcore::error::ErrorKind::TrimLeaks,
+                    ..
+                },
+            ) => assert_eq!(b.volume(1e-8).unwrap().to_bits(), before.to_bits()),
+            Ok(_) => {
+                let probe = b.classify_points(&[[21.0, 17.5, 5.91]]).unwrap();
+                assert_eq!(
+                    probe[0].as_ref().ok().copied(),
+                    Some(solidcore_ops::PointClass::Outside),
+                    "unchained: hole silently wiped out"
+                );
+            }
+            Err(other) => panic!("unchained: unexpected error {other:?}"),
         }
     }
 
@@ -42391,6 +42403,36 @@ fn hole_or_pin_across_flat_round_seam_is_never_silently_dropped() {
         plain_vol - vol_clear > 10.0,
         "clear hole volume missing: plain={plain_vol:.4}, got={vol_clear:.4}"
     );
+
+    // 5. Pick-order independence: picking a distant convex outer plate edge BEFORE a concave
+    //    block-foot edge on the same flat face must still derive `fills = true` from the concave
+    //    band reaching a hollow boss, keeping the boss's bore open (or refusing) in both orders.
+    for convex_first in [true, false] {
+        let plate = make_box([0.0; 3], [60.0, 50.0, 5.0]).unwrap();
+        let wall = make_box([0.0, 30.0, 5.0], [60.0, 20.0, 15.0]).unwrap();
+        let boss = make_cylinder([30.0, 27.5, 5.0], 1.5, 2.5).unwrap();
+        let bore = make_cylinder([30.0, 27.5, 5.5], 0.7, 3.0).unwrap();
+        let b = cut(join(join(plate, wall), boss), bore);
+        let convex = edge_at(&b, [30.0, 0.0, 5.0]);
+        let concave = edge_at(&b, [30.0, 30.0, 5.0]);
+        let edges = if convex_first {
+            vec![convex, concave]
+        } else {
+            vec![concave, convex]
+        };
+        match blend(&b, Blend::Round, &edges, &[4.0], &[], Corners::Filled) {
+            Ok(_) => {
+                let probe = b.classify_points(&[[30.0, 27.5, 6.5]]).unwrap();
+                assert_eq!(
+                    probe[0].as_ref().ok().copied(),
+                    Some(solidcore_ops::PointClass::Outside),
+                    "convex_first={convex_first}: hollow boss bore silently filled"
+                );
+            }
+            Err(Error::BandFeatureLost { .. }) => {}
+            Err(other) => panic!("convex_first={convex_first}: unexpected error {other:?}"),
+        }
+    }
 }
 
 /// tangency-labs/solidcraft#33640, #33887: a 10 x 10 x 3 block's top front edge and front-left upright

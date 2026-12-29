@@ -111,16 +111,24 @@ pub fn islands_in_band(
                         continue;
                     };
                     tried.extend(faces.iter().copied());
-                    if !rim_in_band(k, b, &rim, &band_edges)? {
+                    let reached = rim_in_band(k, b, &rim, &band_edges)?;
+                    if reached.is_empty() {
                         continue;
                     }
                     if let Some(mut island) = probe(k, b, faces, &rim)? {
                         // (an edge that cannot be read is taken as not concave)
-                        island.fills = match is_concave_edge(k, b, e) {
-                            Ok(concave) => concave,
-                            Err(e) if e.is_cancelled() => return Err(e),
-                            Err(_) => false,
-                        };
+                        let mut fills = false;
+                        for re in reached {
+                            match is_concave_edge(k, b, re) {
+                                Ok(true) => {
+                                    fills = true;
+                                    break;
+                                }
+                                Err(err) if err.is_cancelled() => return Err(err),
+                                Ok(false) | Err(_) => {}
+                            }
+                        }
+                        island.fills = fills;
                         found.push(island);
                     }
                 }
@@ -199,14 +207,19 @@ fn smooth_ground(
 /// past a rim the round runs out over.
 const NEAR_BANDS: f64 = 4.0;
 
-/// Whether the edges `rim` reach into the band along `band_edges` (each paired with its own band
-/// width: a point of `rim` nearer some edge than its width) and lie beside it (every point nearer
-/// some edge than [`NEAR_BANDS`] of its width).
-fn rim_in_band(k: &Kernel, b: &Brep, rim: &[EdgeId], band_edges: &[(EdgeId, f64)]) -> Result<bool> {
-    let mut reaches = false;
+/// The edges in `band_edges` (each paired with its own band width) whose band reaches `rim`
+/// (a point of `rim` nearer that edge than its width), when every point of `rim` lies beside some
+/// band edge (nearer than [`NEAR_BANDS`] of its width); empty otherwise.
+fn rim_in_band(
+    k: &Kernel,
+    b: &Brep,
+    rim: &[EdgeId],
+    band_edges: &[(EdgeId, f64)],
+) -> Result<Vec<EdgeId>> {
+    let mut reached = Vec::new();
     for &r in rim {
         let Some(curve) = b.edge(r)?.curve.as_ref() else {
-            return Ok(false);
+            return Ok(Vec::new());
         };
         let span = edge::interval(b, r)?;
         for i in 0..=RIM_SAMPLES {
@@ -219,14 +232,16 @@ fn rim_in_band(k: &Kernel, b: &Brep, rim: &[EdgeId], band_edges: &[(EdgeId, f64)
                 if dist < NEAR_BANDS * bw {
                     near = true;
                 }
-                reaches |= dist < bw;
+                if dist < bw && !reached.contains(&be) {
+                    reached.push(be);
+                }
             }
             if !near {
-                return Ok(false);
+                return Ok(Vec::new());
             }
         }
     }
-    Ok(reaches)
+    Ok(reached)
 }
 
 /// Whether a face with boundary `loops` may hold an island's rim: more than one loop, or a
