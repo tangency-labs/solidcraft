@@ -5094,6 +5094,109 @@ fn a_torus_carried_on_twice_stays_on_its_torus() {
     }
 }
 
+/// A cylinder or cone carried on once is a B-spline with no label (solidcraft#41816). [`ConeForm`]
+/// reads it off that and carries it on again on the cone, where any B-spline runs on straight; a
+/// run past a quarter of the turn left open is held.
+#[test]
+fn a_cone_carried_on_twice_stays_on_its_cone() {
+    use crate::surface::implicit::{AnalyticSupport, Implicit};
+    let kk = k();
+    let pl = Axis2Placement::new(Vec3::new(1.0, 2.0, 3.0), Vec3::X, Vec3::Y);
+    for (bottom, top) in [(5.0, 5.0), (5.0, 4.0)] {
+        let mut cone = Cone::create_canonical(&kk, &pl, bottom, top, 6.0, false, false).unwrap();
+        cone.adjust_step_uv_domain(&kk, &Extent2d::from_bounds(0.0, 0.0, 200.0, 6.0))
+            .unwrap();
+        let s = Surface::from(cone);
+        // a labelled one is not read
+        assert!(ConeForm::read(&kk, &s).unwrap().is_none());
+        let on = AnalyticSupport::check(&kk, &s).unwrap().implicit();
+        let Implicit::Cone {
+            origin,
+            axis,
+            radius,
+            tan_angle,
+        } = on
+        else {
+            panic!("not a cone: {on:?}");
+        };
+        let off = |x: Vec3| {
+            let d = x - origin;
+            let h = axis.dot(d);
+            (d - axis * h).length() - (radius + tan_angle * h)
+        };
+        let once = s
+            .extended_sides_keeping_parameters(&kk, &BoxSide::ALL, Continuity::Ruled, 0.5)
+            .unwrap()
+            .surface;
+        let form = ConeForm::read(&kk, &once).unwrap().expect("a cone");
+        for runs in [
+            &[][..],
+            &[AxisRun {
+                from: pl.origin() + Vec3::X * 5.0,
+                to: pl.origin() - Vec3::Y * 5.0,
+                beyond: 0.1,
+            }],
+        ] {
+            let twice = form.extended(&kk, &once, &BoxSide::ALL, 1.0, runs).unwrap();
+            let SurfaceKind::BSpline(grown) = twice.surface.kind() else {
+                panic!("not a B-spline: {:?}", twice.surface.kind());
+            };
+            on_its_analytic(grown, &on, off, 1e-11);
+            assert!(ConeForm::read(&kk, &twice.surface).unwrap().is_some());
+        }
+    }
+}
+
+/// A wall that is only nearly round is no cone to [`ConeForm`], however near: a cylinder's net with one
+/// end 1e-8 wider in one direction (an ellipse there), or one of its points 1e-8 off. Nor is a loft's
+/// wall between two circles of one radius, the second not straight above the first.
+#[test]
+fn a_nearly_round_wall_is_read_as_no_cone() {
+    use crate::nurbs::math::CPoint;
+    use crate::nurbs::srf_basic::Surface as Net;
+    let kk = k();
+    let pl = Axis2Placement::new(Vec3::new(1.0, 2.0, 3.0), Vec3::X, Vec3::Y);
+    let mut cylinder = Cone::create_canonical(&kk, &pl, 5.0, 5.0, 6.0, false, false).unwrap();
+    cylinder
+        .adjust_step_uv_domain(&kk, &Extent2d::from_bounds(0.0, 0.0, 200.0, 6.0))
+        .unwrap();
+    let once = Surface::from(cylinder)
+        .extended_sides_keeping_parameters(&kk, &BoxSide::ALL, Continuity::Ruled, 0.5)
+        .unwrap()
+        .surface;
+    let SurfaceKind::BSpline(form) = once.kind() else {
+        panic!("not a B-spline: {:?}", once.kind());
+    };
+    let net = form.gw_nurb().unwrap();
+    let changed = |change: &dyn Fn(usize, usize, &mut CPoint)| {
+        let mut points = net.cpts();
+        for (i, row) in points.iter_mut().enumerate() {
+            for (j, c) in row.iter_mut().enumerate() {
+                change(i, j, c);
+            }
+        }
+        let (p, q) = net.degrees();
+        let (u, v) = (net.u_knots().to_vec(), net.v_knots().to_vec());
+        Surface::from(BSplineSurface::from_gw_nurb(
+            &Net::new(points, p, q, u, v).unwrap(),
+        ))
+    };
+    let read = |s: &Surface| ConeForm::read(&kk, s).unwrap().is_some();
+    assert!(read(&changed(&|_, _, _| {})));
+    assert!(!read(&changed(&|_, _, c| c.x += 2e-9 * (c.x - c.w))));
+    assert!(!read(&changed(&|i, _, c| {
+        if i == 2 {
+            c.y += 1e-8 * c.w;
+        }
+    })));
+    let (_, q) = net.degrees();
+    assert!(!read(&changed(&|i, j, c| {
+        if (if q == 1 { j } else { i }) > 0 {
+            c.x += 0.5 * c.w;
+        }
+    })));
+}
+
 /// [`Surface::distance_is_uniform`] on every kind and side (#32916).
 #[test]
 fn distance_is_uniform_on_every_kind_and_side() {

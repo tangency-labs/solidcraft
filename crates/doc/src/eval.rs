@@ -874,8 +874,23 @@ impl ModelBody {
     }
 
     /// [`kernel::measure`] of the body (volume, area, centre of mass, box and topology), worked
-    /// out once: snapshots and passed-through copies of this geometry share it.
+    /// out once: snapshots and passed-through copies of this geometry share it. A closed surface
+    /// body whose record holds material the kernel refuses to weigh, as one turned inside out by
+    /// Reverse Normal, is measured as the surface it is: its area, and no volume (#40402).
     pub fn measure(&self) -> kernel::Result<kernel::BodyMeasure> {
+        self.measure_record().or_else(|refused| {
+            if !self.is_closed_sheet() || self.body.is_surface() {
+                return Err(refused);
+            }
+            let surface = self.exchange_body()?;
+            let m = kernel::measure(&surface)?;
+            let _ = self.measured.set((self.body.clone(), m.clone()));
+            Ok(m)
+        })
+    }
+
+    /// [`ModelBody::measure`] of the body's record as it stands.
+    fn measure_record(&self) -> kernel::Result<kernel::BodyMeasure> {
         if let Some((body, m)) = self.measured.get()
             && body.same(&self.body)
         {
@@ -2980,6 +2995,21 @@ impl ModelState {
         let feature = f.id;
         let depth = crate::naming::depth_after(before);
         let origin = Arc::new(crate::naming::NamingOrigin { feature: f.clone(), before: before.clone(), depth, mats });
+        // A jointed member's stock is a second result of the trim. Resolve its lineage
+        // against this input before another trim or a saved model reuses it by face index.
+        if matches!(f.kind, FeatureKind::FrameTrim { .. }) {
+            for stock in self.frame_members.iter_mut().filter_map(|m| m.joint_stock.as_mut()) {
+                if let Some(lineage) = stock.lineage() {
+                    let stock = Arc::make_mut(stock);
+                    stock.names = crate::naming::NameCell::traced(Some(origin.clone()), Some(lineage));
+                    stock.made = crate::lineage::Made::Before;
+                    stock.bytes = stock.body.retained_bytes();
+                    if let Some(cell) = crate::naming::try_detach_for_cache(stock) {
+                        stock.names = cell;
+                    }
+                }
+            }
+        }
         // An explicitly named split piece already owns the original body slot. Other cuts
         // order their pieces by face names or, in older designs, the saved shell order.
         // One that chose the piece by its size or its record says so already.
@@ -4621,11 +4651,11 @@ fn detach_state_for_cache(state: &Arc<ModelState>) -> Arc<ModelState> {
 #[cfg(test)]
 fn pinned_ancestor_bytes(state: &ModelState) -> usize {
     let mut seen_states = std::collections::HashSet::new();
-    let mut seen_solids: std::collections::HashSet<usize> = state.bodies.iter().map(|b| b.body.solid_id()).collect();
+    let mut seen_solids: std::collections::HashSet<usize> = state.retained_bodies().map(|b| b.body.solid_id()).collect();
     let mut pending_states: Vec<Arc<ModelState>> = Vec::new();
     let mut pending_copies: Vec<Arc<ModelBody>> = Vec::new();
     let mut bytes = 0usize;
-    for b in &state.bodies {
+    for b in state.retained_bodies() {
         if let Some(o) = &b.names.origin {
             pending_states.push(o.before.clone());
         }
@@ -4649,7 +4679,7 @@ fn pinned_ancestor_bytes(state: &ModelState) -> usize {
             if !seen_states.insert(Arc::as_ptr(&ancestor) as usize) {
                 continue;
             }
-            for b in &ancestor.bodies {
+            for b in ancestor.retained_bodies() {
                 if seen_solids.insert(b.body.solid_id()) {
                     bytes = bytes.saturating_add(if b.bytes > 0 { b.bytes } else { b.body.retained_bytes() });
                 }
@@ -4914,11 +4944,16 @@ impl ModelState {
             .saturating_add(self.net_sheets_bytes())
     }
 
+    /// The state's visible bodies and the uncut stock kept to replay fitted ends.
+    fn retained_bodies(&self) -> impl Iterator<Item = &ModelBody> {
+        self.bodies.iter().chain(self.frame_members.iter().filter_map(|m| m.joint_stock.as_deref()))
+    }
+
     /// Rough heap footprint, for the evaluation cache's byte budget. The bodies' B-rep
     /// topology is what makes a kept timeline snapshot expensive, so it dominates; sketches
     /// and the rest are counted from their entity counts.
     pub fn retained_bytes(&self) -> usize {
-        let bodies: usize = self.bodies.iter().map(|b| if b.bytes > 0 { b.bytes } else { b.body.retained_bytes() }).sum();
+        let bodies: usize = self.retained_bodies().map(|b| if b.bytes > 0 { b.bytes } else { b.body.retained_bytes() }).sum();
         let sketches: usize = self.sketches.iter().map(|s| s.retained_bytes()).sum();
         bodies
             + sketches
@@ -4973,9 +5008,9 @@ impl ModelState {
         // `before`'s bodies by shape keys, and its sketches by address: looked up per body and
         // sketch, not searched (every feature's result is charged, so searching was bodies² per
         // feature). Bodies sharing a key are still told apart by `same_shape` (the mesh as well).
-        let solids = ShapeIndex::new(&before.bodies);
+        let solids = ShapeIndex::new(before.retained_bodies());
         let bodies: usize =
-            self.bodies.iter().filter(|b| !solids.contains(&b.body)).map(|b| if b.bytes > 0 { b.bytes } else { b.body.retained_bytes() }).sum();
+            self.retained_bodies().filter(|b| !solids.contains(&b.body)).map(|b| if b.bytes > 0 { b.bytes } else { b.body.retained_bytes() }).sum();
         let kept: std::collections::HashSet<*const SolvedSketch> = before.sketches.iter().map(Arc::as_ptr).collect();
         let sketches: usize = self.sketches.iter().filter(|s| !kept.contains(&Arc::as_ptr(s))).map(|s| s.retained_bytes()).sum();
         // Its sheets made from surfaces are shared as its sketches are: those `before` holds are
@@ -5520,6 +5555,11 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
     rolled_back.hash(&mut h);
     vals.get(DESIGN_LEN).map(|v| v.v.to_bits()).hash(&mut h);
     let cached = hash_feature_json(f, steps, &mut h);
+    // Rebuild older corner trims that could miss a rail, leave disconnected
+    // pieces or save the stock without its own face identities.
+    if matches!(&f.kind, FeatureKind::FrameTrim { to, .. } if to.len() > 1) {
+        "frame-trim-connected-seats-and-named-stock".hash(&mut h);
+    }
     if f.touching == crate::Touching::Separate && feature_operation(f).unwrap_or_else(|| feature_op(f).0) == Operation::Join {
         // The evaluator now finds unrecorded contacts on exact faces, including a spoke's
         // line tangency to a hub. Rebuild saved joins that used the mesh candidate search;
@@ -5775,6 +5815,23 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // Which bodies those are is the model's to say, not the document's, so every hole is
         // rebuilt; a pattern or mirror of one follows it in the chain.
         "hole-run-on-cut-31891".hash(&mut h);
+    }
+    if matches!(f.kind, FeatureKind::Hole { .. })
+        && doc.features.iter().any(|g| {
+            matches!(
+                g.kind,
+                FeatureKind::SheetBase { .. }
+                    | FeatureKind::SheetContour { .. }
+                    | FeatureKind::SheetConvert { .. }
+                    | FeatureKind::SheetRecognize { .. }
+                    | FeatureKind::SheetSurfaceConvert { .. }
+            )
+        })
+    {
+        // Saved holes drilled along a sheet left a wedge of it at a rim not square to them
+        // (#41520): the holes of a design with sheet metal in it rebuild once, with the features
+        // after them, so a design that comes out differently says so.
+        "sheet-hole-along-slanted-rim-41520".hash(&mut h);
     }
     if matches!(f.kind, FeatureKind::Scale { .. }) && doc.features.iter().any(|x| matches!(x.kind, FeatureKind::SheetPerforate { .. })) {
         // Saved scales predating a perforated sheet keeping the scale for its holes rebuild once:
@@ -6168,6 +6225,14 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         && hardware.length.as_ref().is_some_and(|e| !expr::is_literal(e))
     {
         "press-in-hardware-length-in-design-unit-30852".hash(&mut h);
+    }
+    // A line, circle or arc tangent to a free-form curve touched it only as nearly as samples of the
+    // curve tell, before #39671: a saved sketch with such a tangent is solved once more, so an older
+    // design shows its saved model first and says what came out differently.
+    if let FeatureKind::Sketch { sketch, .. } = &f.kind
+        && solidcraft_sketch::tangent_read_from_gap(sketch)
+    {
+        "tangent-to-exact-freeform-curve-39671".hash(&mut h);
     }
     // Reference-edge distances, reference-circle offsets (Hole, Cylinder, Cone) and `Hole.at`
     // coordinates written as non-literal expressions (`3/8`, `1 - w`) read bare numbers in the
@@ -6968,6 +7033,7 @@ fn same_import_but_text(a: &Feature, b: &Feature) -> bool {
         name_kept_by,
         section_face_order,
         section_whole_sides,
+        continuous_pipe_seat,
         pattern_names_in_order,
         pattern_names_by_place,
         inactive_pattern_pieces: _,
@@ -7017,6 +7083,7 @@ fn same_import_but_text(a: &Feature, b: &Feature) -> bool {
         && *name_kept_by == b.name_kept_by
         && *section_face_order == b.section_face_order
         && *section_whole_sides == b.section_whole_sides
+        && *continuous_pipe_seat == b.continuous_pipe_seat
         && *pattern_names_in_order == b.pattern_names_in_order
         && *pattern_names_by_place == b.pattern_names_by_place
         && *made_component == b.made_component
@@ -8157,8 +8224,9 @@ pub(super) struct ShapeIndex<'a> {
 }
 
 impl<'a> ShapeIndex<'a> {
-    pub(super) fn new(bodies: &'a [ModelBody]) -> Self {
-        let mut by_ready: std::collections::HashMap<usize, Vec<&'a Body>> = std::collections::HashMap::with_capacity(bodies.len());
+    pub(super) fn new(bodies: impl IntoIterator<Item = &'a ModelBody>) -> Self {
+        let bodies = bodies.into_iter();
+        let mut by_ready: std::collections::HashMap<usize, Vec<&'a Body>> = std::collections::HashMap::with_capacity(bodies.size_hint().0);
         let mut by_moved: std::collections::HashMap<u64, Vec<&'a Body>> = std::collections::HashMap::new();
         for b in bodies {
             let (ready, moved) = b.body.shape_keys();
@@ -9244,6 +9312,66 @@ fn fixed_plane(plane: &PlaneRef) -> bool {
 }
 
 impl Feature {
+    /// A boolean with no individual targets picked can change any body in its scope.
+    /// Tool bodies (e.g. the sheets of a Thicken) do not select its targets.
+    pub fn has_implicit_boolean_targets(&self) -> bool {
+        if !self.kind.target_features().is_empty() || !self.participant_features.is_empty() {
+            return false;
+        }
+        let (op, targets) = match &self.kind {
+            FeatureKind::Thicken { operation, targets, .. } => (*operation, crate::plain(targets)),
+            FeatureKind::BoundaryFill { operation, .. } => (*operation, Vec::new()),
+            FeatureKind::Emboss { face: None, deboss, targets, .. } => {
+                (if *deboss { Operation::Cut } else { Operation::Join }, crate::plain(targets))
+            }
+            _ => feature_op(self),
+        };
+        let scope = if targets.is_empty() { &self.participants } else { &targets };
+        op != Operation::NewBody && (scope.is_empty() || matches!(scope.as_slice(), [name] if name == "*" || name.starts_with(crate::PART_SCOPE)))
+    }
+
+    /// A geometric modifier whose target body is inferred from picked faces or edges rather than
+    /// named on the feature (such as a multi-body Fillet or Chamfer with `body: None`).
+    pub fn has_unscoped_modifier_targets(&self) -> bool {
+        if !self.kind.target_features().is_empty() || !self.participant_features.is_empty() {
+            return false;
+        }
+        let scoped =
+            !self.participants.is_empty() && !matches!(self.participants.as_slice(), [name] if name == "*" || name.starts_with(crate::PART_SCOPE));
+        if scoped {
+            return false;
+        }
+        matches!(
+            &self.kind,
+            FeatureKind::Fillet { body: None, .. }
+                | FeatureKind::Chamfer { body: None, .. }
+                | FeatureKind::VertexChamfer { body: None, .. }
+                | FeatureKind::Dogbone { body: None, .. }
+                | FeatureKind::Shell { body: None, .. }
+                | FeatureKind::Dome { body: None, .. }
+                | FeatureKind::Draft { body: None, .. }
+                | FeatureKind::PartingDraft { body: None, .. }
+                | FeatureKind::SplitFace { body: None, .. }
+                | FeatureKind::OffsetFace { body: None, .. }
+                | FeatureKind::DeleteFace { body: None, .. }
+                | FeatureKind::ReplaceFace { body: None, .. }
+                | FeatureKind::SheetFlange { body: None, .. }
+                | FeatureKind::SheetCornerJoin { body: None, .. }
+                | FeatureKind::SheetHem { body: None, .. }
+                | FeatureKind::SheetPerforate { body: None, .. }
+                | FeatureKind::SheetFold { body: None, .. }
+                | FeatureKind::SheetPath { body: None, .. }
+                | FeatureKind::SheetJog { body: None, .. }
+                | FeatureKind::SheetTab { body: None, .. }
+                | FeatureKind::SheetBead { body: None, .. }
+                | FeatureKind::SheetUnfold { body: None, .. }
+                | FeatureKind::Boss { body: None, .. }
+                | FeatureKind::Lip { body: None, .. }
+                | FeatureKind::SnapFit { body: None, .. }
+                | FeatureKind::Rest { body: None, .. }
+        )
+    }
+
     /// What this feature reads of `st`, when that is known to be all it reads: a primitive or a
     /// coil (or a rectangular or circular pattern of them) on the bodies it names or its
     /// component's bodies, a move or pattern of named bodies, a sketch on a plane given by
@@ -19461,20 +19589,23 @@ fn unrecorded_touches(pieces: &[Body], touches: &[Vec<usize>]) -> Result<Vec<[us
             continue;
         }
         let (Some(pa), Some(pb)) = (pieces.get(a), pieces.get(b)) else { continue };
-        let tol = pa.tolerance().max(pb.tolerance());
-        let touching = match pa.touches_within(pb, tol)? {
-            Some(touching) => touching,
-            None => {
-                let faces_a: Vec<_> = (0..pa.face_count()).collect();
-                let faces_b: Vec<_> = (0..pb.face_count()).collect();
-                kernel::faces_closest(pa, &faces_a, pb, &faces_b)?.is_some_and(|d| d.exact && d.distance <= tol)
-            }
-        };
-        if touching {
+        if bodies_touch(pa, pb)? {
             out.push([a, b]);
         }
     }
     Ok(out)
+}
+
+/// Exact contact within the bodies' record tolerances. Without face
+/// boxes the full closest-face query is needed.
+fn bodies_touch(a: &Body, b: &Body) -> Result<bool> {
+    let tol = a.tolerance().max(b.tolerance());
+    if let Some(touching) = a.touches_within(b, tol)? {
+        return Ok(touching);
+    }
+    let faces_a: Vec<_> = (0..a.face_count()).collect();
+    let faces_b: Vec<_> = (0..b.face_count()).collect();
+    Ok(kernel::faces_closest(a, &faces_a, b, &faces_b)?.is_some_and(|d| d.exact && d.distance <= tol))
 }
 
 /// Which of `groups` (of positions in `mb`'s material regions) hold material of the body named
@@ -48470,6 +48601,24 @@ mod kept_refused_tests {
 #[cfg(test)]
 mod fingerprint_tests {
     use super::*;
+
+    #[test]
+    fn frame_trim_rebuilds_old_multi_target_cuts_only() {
+        let mut doc = Document::new("trim fingerprints");
+        let target = |line| serde_json::json!({"type":"member","member":{"feature":1,"line":line}});
+        let steps = ImportDigests::default();
+        for to in [vec![target("flat")], vec![target("flat"), target("slope")]] {
+            let kind = serde_json::json!({"type":"frame_trim","members":[{"feature":2,"line":"post"}],"to":to});
+            let id = doc.add_feature(serde_json::from_value(kind).unwrap(), None).unwrap();
+            let f = doc.feature(id).unwrap();
+            let mut old = std::collections::hash_map::DefaultHasher::new();
+            0u64.hash(&mut old);
+            false.hash(&mut old);
+            None::<u64>.hash(&mut old);
+            feature_json(f, &steps).hash(&mut old);
+            assert_eq!(fingerprint(&doc, 0, f, &BTreeMap::new(), false, &steps) != old.finish(), to.len() > 1);
+        }
+    }
 
     #[test]
     fn unrecorded_touches_versions_separate_joins() {
