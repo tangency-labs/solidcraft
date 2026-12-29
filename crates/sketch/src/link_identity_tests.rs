@@ -3387,3 +3387,399 @@ fn nameless_section_curves_between_the_same_walls_are_not_guessed() {
     sk.update_link_named(&link, &read([-9.0, 9.0], 4), &names).unwrap();
     assert!(spline_middles(&sk).keys().all(|id| !was.contains_key(id)), "{:?}", spline_middles(&sk));
 }
+
+/// A fit point spline as a projection of another sketch's spline reads it.
+fn fit(points: &[[f64; 2]]) -> LinkGeom {
+    LinkGeom::Spline { pts: points.iter().map(|p| Vec2::new(p[0], p[1])).collect(), control: false, degree: 3, periodic: false, nurbs: None }
+}
+
+fn sketch_curve(curve: &str) -> LinkSource {
+    LinkSource::SketchCurve { sketch: 1, curve: curve.into() }
+}
+
+/// The arch the tests below refine: from (-30, 0) over (0, 14) to (30, 0).
+const ARCH: [[f64; 2]; 3] = [[-30.0, 0.0], [0.0, 14.0], [30.0, 0.0]];
+
+/// The projection of [`ARCH`], with a line of the sketch's own from its end back to its start, a
+/// point held on it and one held on the line x = 0 too. Returns the sketch, the link, the
+/// spline's id, the line's and the second point's.
+fn projected_arch() -> (Sketch, String, String, String, String) {
+    let mut sk = Sketch::new();
+    let link = sk.add_link(LinkKind::Project, sketch_curve("s1"), &[fit(&ARCH)]).unwrap();
+    let spline = sk.link_curves(&link)[0];
+    let (start, end) = sk.curves[spline].kind.ends().unwrap();
+    let line = sk.add_line_pts(end, start, None).unwrap();
+    let free = sk.add_point(Vec2::new(-30.0, 0.0), None).unwrap();
+    sk.add_constraint(ConstraintKind::PointOnCurve { p: free, c: spline }, None).unwrap();
+    let (low, high) = (sk.add_point(Vec2::new(0.0, -50.0), None).unwrap(), sk.add_point(Vec2::new(0.0, 90.0), None).unwrap());
+    (sk.points[low].fixed, sk.points[high].fixed) = (true, true);
+    let rail = sk.add_line_pts(low, high, None).unwrap();
+    let held = sk.add_point(Vec2::new(0.0, 14.0), None).unwrap();
+    sk.add_constraint(ConstraintKind::PointOnCurve { p: held, c: spline }, None).unwrap();
+    sk.add_constraint(ConstraintKind::PointOnCurve { p: held, c: rail }, None).unwrap();
+    assert!(solve(&mut sk).ok());
+    let ids = [sk.curves[spline].id.clone(), sk.curves[line].id.clone(), sk.points[held].id.clone()];
+    let [spline, line, held] = ids;
+    (sk, link, spline, line, held)
+}
+
+/// The two ends of curve `id`, start first.
+fn ends_of(sk: &Sketch, id: &str) -> [Vec2; 2] {
+    let (a, b) = sk.curves[sk.curve_index(id).unwrap()].kind.ends().unwrap();
+    [sk.points[a].pos, sk.points[b].pos]
+}
+
+/// A projected spline is its source however many points the source has now: the curve keeps its
+/// id, runs as the source runs, and what is held on it stays held. A line on its ends stays joined
+/// to them: by place where an end is found where it was in the link, as in 0.74.0. The other end is
+/// then the one that is left, and where neither is found the start is the start. The point held on
+/// the spline and on x = 0 goes to the fit point there.
+#[test]
+fn a_projected_spline_keeps_its_curve_and_constraints_when_its_source_gains_or_loses_a_point() {
+    // What the source is now, whether the ends of the line go by place to the other ends, and the held Y.
+    let cases: [(&str, &[[f64; 2]], bool, f64); 9] = [
+        ("a point more", &[[-30.0, 0.0], [-15.0, 9.0], [0.0, 14.0], [30.0, 0.0]], false, 14.0),
+        ("a point more, all moved up 20", &[[-30.0, 20.0], [-15.0, 29.0], [0.0, 34.0], [30.0, 20.0]], false, 34.0),
+        // Far from its old place in the link's box, which matching by place gives up on.
+        ("a point more, one end moved", &[[-30.0, 0.0], [-15.0, 9.0], [0.0, 14.0], [80.0, 30.0]], false, 14.0),
+        // Half a turn puts the start 20 mm from where the end was: neither end is found by place.
+        ("a point more, turned half round", &[[30.0, 20.0], [15.0, 11.0], [0.0, 6.0], [-30.0, 20.0]], false, 6.0),
+        // Each end is exactly where the other was: a line on it stays there.
+        ("a point more, turned half round in place", &[[30.0, 0.0], [15.0, -9.0], [0.0, -14.0], [-30.0, 0.0]], true, -14.0),
+        ("a point more, reversed", &[[30.0, 0.0], [0.0, 14.0], [-15.0, 9.0], [-30.0, 0.0]], true, 14.0),
+        ("a point more, reversed, one end moved", &[[30.0, 0.0], [0.0, 14.0], [-15.0, 9.0], [-80.0, 30.0]], true, 14.0),
+        ("two points more", &[[-30.0, 0.0], [-20.0, 7.0], [-10.0, 12.0], [0.0, 14.0], [30.0, 0.0]], false, 14.0),
+        ("a point less", &[[-30.0, 0.0], [30.0, 0.0]], false, 0.0),
+    ];
+    for (what, fresh, crossed, at_rail) in cases {
+        let (mut sk, link, spline, line, held) = projected_arch();
+        let constraints: Vec<String> = sk.constraints.iter().map(|k| k.id.clone()).collect();
+        let update = sk.update_link_detail(&link, &[fit(fresh)]).unwrap();
+        assert_eq!(update.dropped, Vec::<String>::new(), "{what}");
+        assert_eq!(sk.constraints.iter().map(|k| k.id.clone()).collect::<Vec<_>>(), constraints, "{what}");
+        assert_eq!(sk.link_curves(&link).len(), 1, "{what}");
+        let (first, last) = (fresh[0], fresh[fresh.len() - 1]);
+        let (start, end) = (Vec2::new(first[0], first[1]), Vec2::new(last[0], last[1]));
+        assert_eq!(ends_of(&sk, &spline), [start, end], "{what}");
+        let joined = if crossed { [start, end] } else { [end, start] };
+        assert_eq!(ends_of(&sk, &line), joined, "{what}: the line still joins the ends");
+        assert!(solve(&mut sk).ok(), "{what}");
+        let held = sk.points[sk.point_index(&held).unwrap()].pos;
+        assert!(held.dist(Vec2::new(0.0, at_rail)) < 1e-6, "{what}: {held:?}");
+        // The same reading again changes nothing.
+        assert!(!sk.update_link_detail(&link, &[fit(fresh)]).unwrap().rebuilt, "{what}");
+    }
+}
+
+/// With as many points as before, a line on the start of a reversed source goes to the start as it is
+/// now, and with another number of points it stays where it was, both as in 0.74.0. A point at a
+/// quarter of the length is at a quarter of the curve as it runs now, from the other side, each time.
+#[test]
+fn a_line_on_a_reversed_source_stays_when_the_number_of_points_changes() {
+    let as_many: &[[f64; 2]] = &[[30.0, 0.0], [0.0, 14.0], [-30.0, 0.0]];
+    let more: &[[f64; 2]] = &[[30.0, 0.0], [15.0, 9.0], [0.0, 14.0], [-15.0, 9.0], [-30.0, 0.0]];
+    for (fresh, rebuilt) in [(as_many, false), (more, true)] {
+        let (mut sk, link, spline, line, _) = projected_arch();
+        let c = sk.curve_index(&spline).unwrap();
+        let p = sk.add_point(Vec2::new(-15.0, 9.0), None).unwrap();
+        sk.add_constraint(ConstraintKind::PointAlong { p, c, at: 0.25 }, None).unwrap();
+        assert!(solve(&mut sk).ok());
+        assert!(sk.points[p].pos.x < -10.0);
+        let id = sk.points[p].id.clone();
+        let update = sk.update_link_detail(&link, &[fit(fresh)]).unwrap();
+        assert!(update.rebuilt == rebuilt && update.dropped.is_empty(), "{update:?}");
+        let (left, right) = (Vec2::new(-30.0, 0.0), Vec2::new(30.0, 0.0));
+        assert_eq!(ends_of(&sk, &spline), [right, left]);
+        assert_eq!(ends_of(&sk, &line), if rebuilt { [right, left] } else { [left, right] });
+        assert!(solve(&mut sk).ok());
+        assert!(sk.points[sk.point_index(&id).unwrap()].pos.x > 10.0);
+    }
+}
+
+/// The ends that nothing in the sketch holds go the same way, and keep their ids there: a point of
+/// another sketch may name them.
+#[test]
+fn the_ends_of_a_projected_spline_keep_their_ids_where_they_were() {
+    let cases: [(&str, &[[f64; 2]], [[f64; 2]; 2]); 4] = [
+        ("a point more", &[[-30.0, 0.0], [-15.0, 9.0], [0.0, 14.0], [30.0, 0.0]], [[-30.0, 0.0], [30.0, 0.0]]),
+        ("reversed", &[[30.0, 0.0], [0.0, 14.0], [-15.0, 9.0], [-30.0, 0.0]], [[-30.0, 0.0], [30.0, 0.0]]),
+        ("reversed, one end moved", &[[30.0, 0.0], [0.0, 14.0], [-15.0, 9.0], [-80.0, 30.0]], [[-80.0, 30.0], [30.0, 0.0]]),
+        ("both ends far off", &[[30.0, 20.0], [15.0, 11.0], [0.0, 6.0], [-30.0, 20.0]], [[30.0, 20.0], [-30.0, 20.0]]),
+    ];
+    for (what, fresh, places) in cases {
+        // Nothing on either end, and a line on the end alone.
+        for line in [false, true] {
+            let mut sk = Sketch::new();
+            let link = sk.add_link(LinkKind::Project, sketch_curve("s1"), &[fit(&ARCH)]).unwrap();
+            let (start, end) = sk.curves[sk.link_curves(&link)[0]].kind.ends().unwrap();
+            let ids = [start, end].map(|p| sk.points[p].id.clone());
+            if line {
+                let far = sk.add_point(Vec2::new(50.0, -40.0), None).unwrap();
+                sk.add_line_pts(end, far, None).unwrap();
+            }
+            assert!(sk.update_link_detail(&link, &[fit(fresh)]).unwrap().rebuilt, "{what}");
+            let now = ids.map(|id| sk.points[sk.point_index(&id).unwrap()].pos);
+            assert_eq!(now, places.map(|[x, y]| Vec2::new(x, y)), "{what}, {line}");
+        }
+    }
+}
+
+/// An offset of a projected spline follows it through a refinement: its ends are the distance
+/// from the fresh ends, as the offset of a curve's end lies along the normal there. (The offset is
+/// one fitted spline within 0.002 mm.)
+#[test]
+fn an_offset_of_a_projected_spline_follows_a_refined_source() {
+    let (mut sk, link, spline, ..) = projected_arch();
+    let source = sk.curve_index(&spline).unwrap();
+    let made = sk.offset_freeform_chain(&[(source, true)], 2.0).unwrap();
+    sk.record_freeform_chain_offset(&[(source, true)], &made, 2.0).unwrap();
+    let outputs = sk.freeform_chain_offsets[0].outputs.clone();
+    let fresh = [[-30.0, 20.0], [-15.0, 29.0], [0.0, 34.0], [30.0, 20.0]];
+    sk.update_link_detail(&link, &[fit(&fresh)]).unwrap();
+    sk.refresh_offsets().unwrap();
+    assert_eq!(sk.freeform_chain_offsets[0].outputs, outputs);
+    let [start, end] = ends_of(&sk, &outputs[0]);
+    for (end, of) in [(start, Vec2::new(-30.0, 20.0)), (end, Vec2::new(30.0, 20.0))] {
+        assert!((end.dist(of) - 2.0).abs() < 0.0021, "{end:?} from {of:?}");
+    }
+}
+
+/// Only a link that follows one curve of another sketch says by itself which curve it is. A projected
+/// model edge with no name may be another edge now, and a spline picked in place of the old one
+/// (Repair Link) is another one. Of other points it is a new curve there, and the constraints on the
+/// old one are reported, as in 0.74.0.
+#[test]
+fn a_refined_spline_of_an_unnamed_model_edge_or_of_another_pick_is_a_new_curve() {
+    let refined = [fit(&[[-30.0, 0.0], [-15.0, 9.0], [0.0, 14.0], [30.0, 0.0]])];
+    for picked in [false, true] {
+        let (mut sk, link, spline, ..) = projected_arch();
+        let update = if picked {
+            sk.links[0].source = sketch_curve("s2");
+            sk.relink(&link, &refined, &[])
+        } else {
+            sk.links[0].source = LinkSource::Edge { body: "Body1".into(), at: Vec3::ZERO };
+            sk.update_link_detail(&link, &refined)
+        }
+        .unwrap();
+        assert_eq!(update.dropped.len(), 2, "the two points held on the spline: {picked} {update:?}");
+        assert!(sk.curve_index(&spline).is_none(), "{picked}");
+    }
+}
+
+/// A closed spline has its start and its end at one point, before and after. Opened, it is still
+/// the same curve and holds what was on it.
+#[test]
+fn a_closed_projected_spline_keeps_its_curve_when_refined_or_opened() {
+    let ring = [[20.0, 0.0], [0.0, 10.0], [-20.0, 0.0], [0.0, -10.0], [20.0, 0.0]];
+    let refined = [[20.0, 0.0], [0.0, 10.0], [-20.0, 0.0], [-14.0, -7.0], [0.0, -10.0], [20.0, 0.0]];
+    let opened = [[20.0, 0.0], [0.0, 10.0], [-20.0, 0.0], [0.0, -10.0]];
+    for (what, fresh) in [("refined", refined.as_slice()), ("opened", opened.as_slice())] {
+        let mut sk = Sketch::new();
+        let link = sk.add_link(LinkKind::Project, sketch_curve("s1"), &[fit(&ring)]).unwrap();
+        let spline = sk.link_curves(&link)[0];
+        let id = sk.curves[spline].id.clone();
+        let held = sk.add_point(Vec2::new(0.0, 10.0), None).unwrap();
+        sk.add_constraint(ConstraintKind::PointOnCurve { p: held, c: spline }, None).unwrap();
+        let update = sk.update_link_detail(&link, &[fit(fresh)]).unwrap();
+        assert!(update.dropped.is_empty(), "{what}: {update:?}");
+        assert!(matches!(sk.constraints[0].kind, ConstraintKind::PointOnCurve { c, .. } if sk.curves[c].id == id), "{what}");
+        assert_eq!(ends_of(&sk, &id)[0], Vec2::new(20.0, 0.0), "{what}");
+        assert!(solve(&mut sk).ok(), "{what}");
+    }
+}
+
+/// A spline that turns into a line, or a line into a spline, is another curve, with its ends in
+/// place too: a constraint such as Parallel needs a line. It goes and is reported, as in 0.74.0,
+/// and the sketch solves.
+#[test]
+fn a_projected_line_that_becomes_a_spline_or_back_is_a_new_curve() {
+    let line = LinkGeom::Line(Vec2::new(0.0, -30.0), Vec2::new(0.0, 30.0));
+    let bow = fit(&[[0.0, -30.0], [14.0, 0.0], [0.0, 30.0]]);
+    for (what, first, then) in [("line to spline", &line, &bow), ("spline to line", &bow, &line)] {
+        let mut sk = Sketch::new();
+        let link = sk.add_link(LinkKind::Project, sketch_curve("s1"), std::slice::from_ref(first)).unwrap();
+        let held = sk.link_curves(&link)[0];
+        let id = sk.curves[held].id.clone();
+        let own = sk.add_line(Vec2::new(40.0, -20.0), Vec2::new(40.0, 20.0), None, None, None).unwrap();
+        let constraint = if matches!(first, LinkGeom::Line(..)) {
+            ConstraintKind::Parallel { a: held, b: own }
+        } else {
+            let p = sk.add_point(Vec2::new(14.0, 0.0), None).unwrap();
+            ConstraintKind::PointAlong { p, c: held, at: 0.5 }
+        };
+        let name = sk.add_constraint(constraint, None).unwrap();
+        let update = sk.update_link_detail(&link, std::slice::from_ref(then)).unwrap();
+        assert_eq!(update.dropped, [name], "{what}");
+        assert!(sk.curve_index(&id).is_none(), "{what}: a new curve");
+        assert!(solve(&mut sk).ok(), "{what}");
+    }
+}
+
+/// A control point spline that loses a point keeps its curve too. Its one end is held to a line of
+/// the sketch's own.
+#[test]
+fn a_projected_control_point_spline_keeps_its_curve_when_its_source_loses_a_point() {
+    let control = |points: &[[f64; 2]]| LinkGeom::Spline {
+        pts: points.iter().map(|p| Vec2::new(p[0], p[1])).collect(),
+        control: true,
+        degree: 3,
+        periodic: false,
+        nurbs: None,
+    };
+    let mut sk = Sketch::new();
+    let link = sk
+        .add_link(LinkKind::Project, sketch_curve("s1"), &[control(&[[-30.0, 0.0], [-10.0, 20.0], [0.0, 25.0], [10.0, 20.0], [30.0, 0.0]])])
+        .unwrap();
+    let spline = sk.link_curves(&link)[0];
+    let id = sk.curves[spline].id.clone();
+    let (_, end) = sk.curves[spline].kind.ends().unwrap();
+    let far = sk.add_point(Vec2::new(50.0, 0.0), None).unwrap();
+    let line = sk.add_line_pts(end, far, None).unwrap();
+    let line = sk.curves[line].id.clone();
+    let p = sk.add_point(Vec2::new(-30.0, 0.0), None).unwrap();
+    sk.add_constraint(ConstraintKind::PointOnCurve { p, c: spline }, None).unwrap();
+    let update = sk.update_link_detail(&link, &[control(&[[-30.0, 0.0], [-10.0, 20.0], [10.0, 20.0], [30.0, 5.0]])]).unwrap();
+    assert!(update.rebuilt && update.dropped.is_empty(), "{update:?}");
+    assert_eq!(ends_of(&sk, &id), [Vec2::new(-30.0, 0.0), Vec2::new(30.0, 5.0)]);
+    assert_eq!(ends_of(&sk, &line), [Vec2::new(30.0, 5.0), Vec2::new(50.0, 0.0)]);
+}
+
+/// Releases up to 0.74.0 gave a refined projection a new id each time the design was evaluated. A
+/// design that names that id outside the sketch gets it still, with everything else as those
+/// releases had it, and again for the next refinement of the same saved sketch. When the sketch is saved
+/// with the new curve, that is the curve kept from then on. A name of anything else changes nothing.
+#[test]
+fn a_projection_whose_new_id_the_design_names_is_made_anew_as_before() {
+    let fresh = [[-30.0, 0.0], [-15.0, 9.0], [0.0, 14.0], [30.0, 0.0]];
+    let more = [[-30.0, 0.0], [-20.0, 7.0], [-10.0, 12.0], [0.0, 14.0], [30.0, 0.0]];
+    let (saved, link, spline, ..) = projected_arch();
+    let new = "s2";
+    assert_eq!(spline, "s1");
+    let named = |id: &str| {
+        let mut sk = saved.clone();
+        sk.named_outside.0.insert(id.into());
+        sk
+    };
+    for points in [fresh.as_slice(), more.as_slice()] {
+        let mut sk = named(new);
+        let update = sk.update_link_detail(&link, &[fit(points)]).unwrap();
+        assert_eq!(update.dropped.len(), 2, "as in 0.74.0: {update:?}");
+        assert!(sk.curve_index(&spline).is_none() && sk.curve_index(new).is_some());
+        // Saved with the new curve, which is the one held from now on.
+        let (mut kept, next) = (sk.clone(), [[-30.0, 0.0], [0.0, 14.0], [30.0, 0.0]]);
+        let c = kept.curve_index(new).unwrap();
+        let p = kept.add_point(Vec2::new(-30.0, 0.0), None).unwrap();
+        kept.add_constraint(ConstraintKind::PointOnCurve { p, c }, None).unwrap();
+        let update = kept.update_link_detail(&link, &[fit(&next)]).unwrap();
+        assert!(update.rebuilt && update.dropped.is_empty(), "{update:?}");
+        assert!(kept.curve_index(new).is_some());
+    }
+    for other in ["s1", "s7", "l1"] {
+        let mut sk = named(other);
+        assert!(sk.update_link_detail(&link, &[fit(&fresh)]).unwrap().dropped.is_empty(), "{other}");
+        assert!(sk.curve_index(&spline).is_some(), "{other}");
+    }
+}
+
+/// A new fit point has the same id whether the projection keeps its curve or is made anew, so a
+/// design that names it says nothing about the curve: it is kept, with what is constrained on it.
+#[test]
+fn a_projection_whose_new_fit_point_the_design_names_keeps_its_curve() {
+    let fresh = [fit(&[[-30.0, 0.0], [-15.0, 9.0], [0.0, 14.0], [30.0, 0.0]])];
+    let (saved, link, spline, ..) = projected_arch();
+    let mut kept = saved.clone();
+    assert!(kept.update_link_detail(&link, &fresh).unwrap().dropped.is_empty());
+    let new = kept.points.iter().find(|p| p.pos == Vec2::new(-15.0, 9.0)).unwrap().id.clone();
+    assert!(saved.point_index(&new).is_none(), "{new} is new");
+    let mut named = saved.clone();
+    named.named_outside.0.insert(new);
+    assert!(named.update_link_detail(&link, &fresh).unwrap().dropped.is_empty());
+    assert!(named.curve_index(&spline).is_some());
+    assert_eq!(named, kept);
+    assert!(named.named_outside.0.is_empty(), "the ids are for one update");
+}
+
+/// The same for the new point that 0.74.0 gave a projection whose end moved far: a construction
+/// point on it names that point. All of the link is made as before, not only the point.
+#[test]
+fn a_projection_whose_new_end_the_design_names_is_made_anew_as_before() {
+    let fresh = [fit(&[[-30.0, 0.0], [-15.0, 9.0], [0.0, 14.0], [80.0, 30.0]])];
+    let (saved, link, ..) = projected_arch();
+    let made = |name: &str| {
+        let mut sk = saved.clone();
+        sk.named_outside.0.insert(name.into());
+        sk.update_link_detail(&link, &fresh).unwrap();
+        sk
+    };
+    let as_before = made("s2");
+    let (_, end) = as_before.curves[as_before.curve_index("s2").unwrap()].kind.ends().unwrap();
+    let end = as_before.points[end].id.clone();
+    assert!(saved.point_index(&end).is_none(), "{end} is new");
+    assert_eq!(made(&end), as_before);
+}
+
+/// Two projections in one sketch, both refined with an end moved far. 0.74.0 gave a line on the
+/// moved end of the first a free point, `p11`, and so the second's new points were `p13` and `p15`
+/// (measured with that release). The first keeps its curve and its end now, and the ids after it
+/// are the same: a design that names `p15` gets it.
+#[test]
+fn a_projection_after_one_that_keeps_its_end_gets_the_ids_it_had_before() {
+    let arch = |x: f64| [fit(&ARCH.map(|p| [p[0] + x, p[1]]))];
+    let refined = |x: f64| [fit(&[[-30.0, 0.0], [-15.0, 9.0], [0.0, 14.0], [80.0, 30.0]].map(|p| [p[0] + x, p[1]]))];
+    let mut saved = Sketch::new();
+    let first = saved.add_link(LinkKind::Project, sketch_curve("s1"), &arch(0.0)).unwrap();
+    let on = saved.point_index("p3").unwrap();
+    let away = saved.add_point(Vec2::new(40.0, -40.0), Some("away")).unwrap();
+    saved.add_line_pts(on, away, Some("hang")).unwrap();
+    let second = saved.add_link(LinkKind::Project, sketch_curve("s2"), &arch(200.0)).unwrap();
+    // `names` are what the design names when the first is updated, then when the second is.
+    let made = |names: [&str; 2]| {
+        let mut sk = saved.clone();
+        for ((link, x), name) in [(&first, 0.0), (&second, 200.0)].into_iter().zip(names) {
+            sk.named_outside.0.insert(name.into());
+            assert!(sk.update_link_detail(link, &refined(x)).unwrap().rebuilt);
+        }
+        sk
+    };
+    let points = |sk: &Sketch, curve: &str| -> Vec<String> {
+        sk.curves[sk.curve_index(curve).unwrap()].kind.point_ids().iter().map(|p| sk.points[*p].id.clone()).collect()
+    };
+    let as_before = made(["s3", "s4"]);
+    assert_eq!(points(&as_before, "hang"), ["p11", "away"]);
+    let now = made(["p15", "p15"]);
+    assert!(now.curve_index("s1").is_some(), "the first keeps its curve");
+    assert_eq!(points(&now, "hang"), ["p3", "away"], "and its end");
+    for sk in [&as_before, &now] {
+        assert_eq!(points(sk, "s4"), ["p4", "p13", "p5", "p15"]);
+        assert_eq!(sk.points[sk.point_index("p15").unwrap()].pos, Vec2::new(280.0, 30.0));
+    }
+}
+
+/// The ids are used up in the order of the points: a line on a fit point that is gone gets the same
+/// free point whether the moved start before it is kept or not.
+#[test]
+fn a_free_point_after_a_kept_end_has_the_id_it_had_before() {
+    let mut saved = Sketch::new();
+    let link = saved.add_link(LinkKind::Project, sketch_curve("s1"), &[fit(&[[-30.0, 0.0], [-10.0, 30.0], [10.0, -30.0], [30.0, 0.0]])]).unwrap();
+    for (at, id) in [([-30.0, 0.0], "on_start"), ([-10.0, 30.0], "on_second")] {
+        let on = saved.points.iter().position(|p| p.pos == Vec2::new(at[0], at[1])).unwrap();
+        let away = saved.add_point(Vec2::new(at[0], 90.0), Some(&format!("{id}_away"))).unwrap();
+        saved.add_line_pts(on, away, Some(id)).unwrap();
+    }
+    let made = |name: &str| {
+        let mut sk = saved.clone();
+        sk.named_outside.0.insert(name.into());
+        sk.update_link_detail(&link, &[fit(&[[-80.0, 30.0], [10.0, -30.0], [30.0, 0.0]])]).unwrap();
+        sk
+    };
+    let start = |sk: &Sketch, id: &str| {
+        let (a, _) = sk.curves[sk.curve_index(id).unwrap()].kind.ends().unwrap();
+        (sk.points[a].id.clone(), sk.points[a].pos)
+    };
+    let (as_before, now) = (made("s2"), made(""));
+    assert!(as_before.curve_index("s1").is_none() && now.curve_index("s1").is_some());
+    assert_eq!(start(&as_before, "on_start").1, Vec2::new(-30.0, 0.0), "left where it was");
+    assert_eq!(start(&now, "on_start").1, Vec2::new(-80.0, 30.0), "on the start");
+    assert_eq!(start(&now, "on_second").1, Vec2::new(-10.0, 30.0));
+    assert_eq!(start(&now, "on_second"), start(&as_before, "on_second"));
+}

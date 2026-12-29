@@ -10409,3 +10409,487 @@ fn a_saved_0_75_projected_closed_control_spline_keeps_its_open_reading_and_follo
     assert!(fresh_sk.links[0].closed_control_spline);
     assert!(matches!(fresh_sk.curves[0].kind, solidcraft_sketch::CurveKind::Spline { control: true, periodic: true, .. }));
 }
+
+/// A spline from (-30, 0) over (0, 14) to (30, 0) in the sketch `Station` on XY.
+fn station(s: &mut Session) -> u64 {
+    let id = run(s, "sketch.create", json!({"plane": "XY", "name": "Station"}))["sketch"].as_u64().unwrap();
+    run(s, "sketch.spline.fit_point", json!({"points": [[-30, 0], [0, 14], [30, 0]]}));
+    run(s, "sketch.finish", json!({}));
+    id
+}
+
+/// Gives the station's spline one more fit point, near (-15, 9), and moves all of it by `by`.
+fn refine_and_move(s: &mut Session, station: u64, by: [f64; 2]) {
+    run(s, "sketch.edit", json!({"sketch": station}));
+    run(s, "sketch.spline.insert_point", json!({"curve": "s1", "at": [-15, 9]}));
+    run(s, "sketch.move", json!({"entities": ["s1"], "translate": by}));
+    run(s, "sketch.finish", json!({}));
+}
+
+/// A feature that names a projected spline keeps it when the spline it came from gains a point.
+/// The loft failed with "unknown curve `s1`" before: the projection had a new curve id. The loft's
+/// first section starts at the station's start, 5 mm further out than (-30, 0), its second at
+/// (-30, 0, 20), so the sheet reaches from x = -35 to x = 30.
+#[test]
+fn a_loft_on_a_projected_spline_follows_a_refined_source() {
+    let mut s = Session::default();
+    let source = station(&mut s);
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Lower"}));
+    run(&mut s, "sketch.project", json!({"refs": [{"sketch": source, "curve": "s1"}]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 20, "name": "Upper"}));
+    run(&mut s, "sketch.spline.fit_point", json!({"points": [[-30, 0], [0, 14], [30, 0]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let sections = json!([{"sketch": "Lower", "curves": ["s1"]}, {"sketch": "Upper", "curves": ["s1"]}]);
+    run(&mut s, "surface.loft", json!({"sections": sections}));
+    refine_and_move(&mut s, source, [-5.0, 0.0]);
+    let said: Vec<String> = s.model.results.iter().flat_map(|r| [r.error.as_ref().map(|e| e.to_string()), r.warning.clone()]).flatten().collect();
+    assert_eq!(said, Vec::<String>::new());
+    let bounds = s.model.state().bodies[0].body.exact_bounds().unwrap();
+    assert!((bounds.min.x + 35.0).abs() < 1e-6 && (bounds.max.x - 30.0).abs() < 1e-6, "{bounds:?}");
+}
+
+/// `projected-spline-refined-0.72.0.sc`, saved by the 0.72.0 release with its model: the station
+/// spline of the tests above projected into `Post Sketch`, a circle of radius 5 whose centre is on
+/// the projection and on x = 0, and a post 10 high on it. The station then gained a point and
+/// moved up by 20. 0.72.0 dropped the constraint on the projection, so the post stayed at (0, 14).
+/// The spline passes through its fit points, so the post belongs at (0, 34). The open keeps the
+/// saved post and says that it came out differently; Undo shows it at its place.
+#[test]
+fn a_post_on_a_refined_projected_spline_saved_by_0_72_0_says_it_came_out_differently() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/projected-spline-refined-0.72.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let post_at = |s: &Session, y: f64, what: &str| {
+        let b = s.model.state().bodies[0].body.exact_bounds().unwrap();
+        assert!((b.min.y - (y - 5.0)).abs() < 1e-6 && (b.max.y - (y + 5.0)).abs() < 1e-6 && (b.max.z - 10.0).abs() < 1e-6, "{what}: {b:?}");
+    };
+    post_at(&opened, 14.0, "shown as saved at first");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently"), "{said:?}");
+    post_at(&opened, 14.0, "kept as saved");
+    run(&mut opened, "edit.undo", json!({}));
+    post_at(&opened, 34.0, "rebuilt");
+}
+
+/// `refined-projection-used-0.72.0.sc`, saved by the 0.72.0 release: a closed spline in `Ring`
+/// projected into `Lower`, then given a point more, and only then used. 0.72.0 gave the projection
+/// the id `s2` at each evaluation while the saved `Lower` has `s1`, so `s2` is what the design
+/// names: a loft to `Upper`, the projection into `Third` (extruded as a sheet), and the fillet of
+/// the extruded `Lower`, by the edge `F3:side:s2|F3:top`. All of it builds as it did, after another
+/// refinement, undo, redo and a reopen, and after `Lower` is edited, which saves its new curve. The
+/// areas are the release's, for this design and for one with both points there from the start.
+#[test]
+fn features_on_a_refined_projection_saved_by_0_72_0_still_build() {
+    const SAVED: [f64; 3] = [1661.723396, 961.105156, 3835.844154];
+    const REFINED: [f64; 3] = [1680.611421, 967.195022, 3843.896774];
+    let builds = |s: &Session, areas: [f64; 3], what: &str| {
+        let said: Vec<String> = s.model.results.iter().flat_map(|r| [r.error.as_ref().map(|e| e.to_string()), r.warning.clone()]).flatten().collect();
+        assert_eq!(said, Vec::<String>::new(), "{what}");
+        let got: Vec<f64> = s.model.state().bodies.iter().map(|b| solidcraft_kernel::measure_mass(&b.body).unwrap().area).collect();
+        assert!(got.len() == 3 && got.iter().zip(areas).all(|(a, b)| (a - b).abs() < 1e-3), "{what}: {got:?}, not {areas:?}");
+    };
+    let reopened = |s: &Session| Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    let refine = |s: &mut Session| {
+        run(s, "sketch.edit", json!({"sketch": "Ring"}));
+        run(s, "sketch.spline.insert_point", json!({"curve": "s1", "at": [-14, -7]}));
+        run(s, "sketch.finish", json!({}));
+    };
+    let edit_lower = |s: &mut Session| {
+        run(s, "sketch.edit", json!({"sketch": "Lower"}));
+        run(s, "sketch.point", json!({"point": [0, 0]}));
+        run(s, "sketch.finish", json!({}));
+    };
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/refined-projection-used-0.72.0.sc");
+    let mut s = Session::default();
+    run(&mut s, "doc.open", json!({"path": path}));
+    assert_eq!(s.settle_recheck(true), Vec::<String>::new());
+    builds(&s, SAVED, "opened");
+    builds(&reopened(&s), SAVED, "saved and opened");
+
+    refine(&mut s);
+    builds(&s, REFINED, "refined again");
+    builds(&reopened(&s), REFINED, "refined again, saved and opened");
+    run(&mut s, "edit.undo", json!({}));
+    builds(&s, SAVED, "undone");
+    run(&mut s, "edit.redo", json!({}));
+    builds(&s, REFINED, "redone");
+    run(&mut s, "edit.undo", json!({}));
+
+    edit_lower(&mut s);
+    builds(&s, SAVED, "`Lower` edited");
+    let mut other = reopened(&s);
+    refine(&mut s);
+    builds(&s, REFINED, "`Lower` edited, then refined");
+    refine(&mut other);
+    builds(&other, REFINED, "`Lower` edited, saved, opened, then refined");
+}
+
+/// `refined-projection-3d-line-0.74.0.sc`, saved by the 0.74.0 release: an arch projected into
+/// `Lower`, which also has a 3D line up from (0, 0, 30). The arch then got a point more and its end
+/// moved to (80, 30), so that release has the projection as `s2` with the end `p7`, where the saved
+/// `Lower` has `s1` and `p3`. A loft made after that names `s2`. A 3D dimension from the line to a
+/// point of the projection takes those ids, with `Lower` open or not: the distances and the area of
+/// the loft are the release's.
+#[test]
+fn a_3d_dimension_to_a_refined_projection_saved_by_0_74_0_takes_the_ids_it_is_shown_with() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/refined-projection-3d-line-0.74.0.sc");
+    let mut opened = Session::default();
+    run(&mut opened, "doc.open", json!({"path": path}));
+    assert_eq!(opened.settle_recheck(true), Vec::<String>::new());
+    has_areas(&opened, &[2141.473827], "opened");
+    let lower = opened.doc.features.iter().find(|f| f.name == "Lower").unwrap().id;
+    let far = 8200.0_f64.sqrt();
+    let near = 1800.0_f64.sqrt();
+    for (to, distance) in [("s2.end", far), ("p7", far), ("s2.start", near), ("p1", near)] {
+        for open in [false, true] {
+            let what = format!("{to}, open {open}");
+            let mut s = Session::new(solidcraft_doc::Document::from_json(&opened.doc.to_json()).unwrap());
+            assert!(s.doc.sketch(lower).unwrap().curve_index("s2").is_none(), "{what}: `Lower` is stored with `s1`");
+            if open {
+                run(&mut s, "sketch.edit", json!({"sketch": "Lower"}));
+            }
+            let r = run(&mut s, "sketch.dimension", json!({"sketch": "Lower", "entities": ["w1.start", to]}));
+            assert!((r["measured"].as_f64().unwrap() - distance).abs() < 1e-5, "{what}: {r}");
+            if open {
+                run(&mut s, "sketch.finish", json!({}));
+            }
+            has_areas(&s, &[2141.473827], &what);
+            let state = s.model.state();
+            let now = &state.sketch(lower).unwrap().sketch;
+            assert_eq!(now.wire_constraints.len(), 1, "{what}");
+            assert!(now.curve_index("s2").is_some(), "{what}");
+        }
+    }
+}
+
+/// `refined-projections-two-0.74.0.sc`, saved by the 0.74.0 release: two arches projected into
+/// `Lower`, with a line there on the end of the first. Each arch then got a point more and its end
+/// moved, so that release has the second projection as `s4` with the end `p15`, after a new point
+/// `p11` for the line. A post of radius 5 made after that stands on `p15`, at (280, 30). It still
+/// does, with the first projection kept as `s1`, and goes with the end of the arch as in that
+/// release, whether `Lower` is edited before or not.
+#[test]
+fn a_post_on_the_second_of_two_refined_projections_saved_by_0_74_0_still_stands_on_it() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/refined-projections-two-0.74.0.sc");
+    let mut opened = Session::default();
+    run(&mut opened, "doc.open", json!({"path": path}));
+    assert_eq!(opened.settle_recheck(true), Vec::<String>::new());
+    let lower = opened.doc.features.iter().find(|f| f.name == "Lower").unwrap().id;
+    let stands_at = |s: &Session, x: f64, y: f64, what: &str| {
+        has_areas(s, &[150.0 * std::f64::consts::PI], what);
+        let b = s.model.state().bodies[0].body.exact_bounds().unwrap();
+        let ends = [b.min.x - (x - 5.0), b.max.x - (x + 5.0), b.min.y - (y - 5.0), b.max.y - (y + 5.0)];
+        assert!(ends.iter().all(|d| d.abs() < 1e-6), "{what}: {b:?}");
+        let state = s.model.state();
+        let now = &state.sketch(lower).unwrap().sketch;
+        assert!(now.curve_index("s1").is_some() && now.point_index("p15").is_some(), "{what}");
+    };
+    has_areas(&opened, &[150.0 * std::f64::consts::PI], "opened");
+    for edited in [false, true] {
+        let what = format!("`Lower` edited {edited}");
+        let mut s = Session::new(solidcraft_doc::Document::from_json(&opened.doc.to_json()).unwrap());
+        stands_at(&s, 280.0, 30.0, &what);
+        if edited {
+            run(&mut s, "sketch.edit", json!({"sketch": "Lower"}));
+            run(&mut s, "sketch.point", json!({"point": [-90, -90]}));
+            run(&mut s, "sketch.finish", json!({}));
+            stands_at(&s, 280.0, 30.0, &what);
+        }
+        run(&mut s, "sketch.edit", json!({"sketch": "B"}));
+        run(&mut s, "sketch.move", json!({"entities": ["p3"], "translate": [1, 2]}));
+        run(&mut s, "sketch.finish", json!({}));
+        stands_at(&s, 281.0, 32.0, &format!("{what}, then the end moved"));
+    }
+}
+
+/// Every error and warning of the timeline.
+fn said(s: &Session) -> Vec<String> {
+    s.model.results.iter().flat_map(|r| [r.error.as_ref().map(|e| e.to_string()), r.warning.clone()]).flatten().collect()
+}
+
+/// One more fit point for the closed spline of radius 20 by 10 about (`x`, 0) in sketch `name`.
+fn refine_ring(s: &mut Session, name: &str, x: f64) {
+    run(s, "sketch.edit", json!({"sketch": name}));
+    run(s, "sketch.spline.insert_point", json!({"curve": "s1", "at": [x - 14.0, -7]}));
+    run(s, "sketch.finish", json!({}));
+}
+
+/// `projection-ids-named-0.73.0.sc`, saved by the 0.73.0 release: three closed splines, each
+/// projected into another sketch and then given a point more, so that release has the projection
+/// as `s2` while the saved sketch has `s1`. Each `s2` is named in one place only: the connector of
+/// a solid loft whose sections take every profile, the red colour of a side face (`F7:side:s2`) of
+/// an extrude, and a surface loft from a sketch that also has an edge of the body `Block`.
+fn projection_ids_named() -> Session {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/projection-ids-named-0.73.0.sc");
+    let mut s = Session::default();
+    run(&mut s, "doc.open", json!({"path": path}));
+    assert_eq!(s.settle_recheck(true), Vec::<String>::new());
+    s
+}
+
+/// The bodies have `areas`, in order, and nothing failed or warned.
+fn has_areas(s: &Session, areas: &[f64], what: &str) {
+    assert_eq!(said(s), Vec::<String>::new(), "{what}");
+    let got: Vec<f64> = s.model.state().bodies.iter().map(|b| solidcraft_kernel::measure_mass(&b.body).unwrap().area).collect();
+    assert!(got.len() == areas.len() && got.iter().zip(areas).all(|(a, b)| (a - b).abs() < 1e-3), "{what}: {got:?}, not {areas:?}");
+}
+
+/// The areas of `projection-ids-named-0.73.0.sc` in the 0.73.0 release, as saved and after one more
+/// point on each source.
+const NAMED: [f64; 4] = [5057.360385, 1703.419207, 600.0, 3835.844154];
+const NAMED_REFINED: [f64; 4] = [5040.188622, 1722.56861, 600.0, 3843.896774];
+
+/// The id 0.73.0 gave a refined projection is found wherever the design names it: only in a loft's
+/// connector, which says no sketch, or only in the colour of a face. Without it the loft fails, its
+/// connector's curve gone, and the colour is on a face that no longer has its name.
+#[test]
+fn a_projection_named_only_by_a_connector_or_a_face_colour_builds_as_in_0_73_0() {
+    let mut s = projection_ids_named();
+    has_areas(&s, &NAMED, "opened");
+    for (sketch, x) in [("Ring", 0.0), ("Ring 2", 100.0), ("Ring 3", 200.0)] {
+        refine_ring(&mut s, sketch, x);
+    }
+    has_areas(&s, &NAMED_REFINED, "refined again");
+    for sketch in [2, 6, 10] {
+        assert!(s.model.state().sketch(sketch).unwrap().sketch.curve_index("s2").is_some(), "sketch {sketch}");
+    }
+}
+
+/// Renaming a body writes the sketches that project its edges anew. The projected spline of such a
+/// sketch still gets the id the loft names, then and after another refinement.
+#[test]
+fn renaming_a_body_keeps_the_ids_named_in_a_sketch_that_projects_its_edge() {
+    let mut s = projection_ids_named();
+    run(&mut s, "body.rename", json!({"body": "Block", "name": "Brick"}));
+    has_areas(&s, &NAMED, "renamed");
+    refine_ring(&mut s, "Ring 3", 200.0);
+    has_areas(&s, &[NAMED[0], NAMED[1], NAMED[2], NAMED_REFINED[3]], "renamed, then refined");
+}
+
+/// A copy of the sketch and the loft builds as they do, and so does the design made again by adding
+/// its features one by one, each a saved record, where the loft comes after its sketch was evaluated.
+#[test]
+fn a_projection_named_by_its_new_id_can_be_pasted_and_added_again() {
+    let mut s = projection_ids_named();
+    run(&mut s, "timeline.copy", json!({"features": ["Both", "Upper 3", "SurfaceLoft1"]}));
+    run(&mut s, "timeline.paste", json!({}));
+    has_areas(&s, &[NAMED[0], NAMED[1], NAMED[2], NAMED[3], NAMED[3]], "pasted");
+
+    let saved = projection_ids_named();
+    let mut again = Session::default();
+    for f in &saved.doc.features {
+        run(&mut again, "timeline.add", json!({"feature": serde_json::to_value(f).unwrap()}));
+    }
+    has_areas(&again, &NAMED, "added again");
+}
+
+/// What the user calls something is no reference to a curve: an extrude and its body called `s2`, by
+/// a distance from the parameter `p9`, leave the refined projection its curve `s1`, which the loft
+/// names. So does a construction point on the new fit point, whose id the projection has either way.
+/// The design builds the same before it is saved and after. A closed spline on both sides 20 apart.
+#[test]
+fn a_label_or_a_new_fit_point_does_not_change_a_refined_projection_on_reopening() {
+    let mut s = Session::default();
+    let ring = json!({"points": [[20, 0], [0, 10], [-20, 0], [0, -10]], "periodic": true});
+    for (name, offset) in [("Ring", 0), ("Upper", 20)] {
+        run(&mut s, "sketch.create", json!({"plane": "XY", "offset": offset, "name": name}));
+        run(&mut s, "sketch.spline.fit_point", ring.clone());
+        run(&mut s, "sketch.finish", json!({}));
+    }
+    let lower = run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Lower"}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.project", json!({"refs": [{"sketch": "Ring", "curve": "s1"}]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.loft", json!({"sections": [{"sketch": "Lower", "curves": ["s1"]}, {"sketch": "Upper", "curves": ["s1"]}]}));
+    run(&mut s, "parameters.add", json!({"name": "p9", "expression": "5"}));
+    let made = run(&mut s, "solid.extrude", json!({"sketch": "Lower", "distance": "p9", "operation": "new_body", "name": "s2"}));
+    run(&mut s, "body.rename", json!({"body": made["bodies"].as_array().unwrap().last().unwrap(), "name": "s2"}));
+    refine_ring(&mut s, "Ring", 0.0);
+    let ids = |sk: &solidcraft_sketch::Sketch| -> std::collections::BTreeSet<String> { sk.points.iter().map(|p| p.id.clone()).collect() };
+    let shown = ids(&s.model.state().sketch(lower).unwrap().sketch);
+    let stored = ids(s.doc.sketch(lower).unwrap());
+    let new: Vec<&String> = shown.difference(&stored).collect();
+    assert_eq!(new.len(), 1, "{new:?}");
+    run(&mut s, "construct.point.vertex", json!({"point": {"sketch": "Lower", "point": new[0]}}));
+
+    let areas: Vec<f64> = s.model.state().bodies.iter().map(|b| solidcraft_kernel::measure_mass(&b.body).unwrap().area).collect();
+    has_areas(&s, &areas, "refined");
+    let mut opened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    has_areas(&opened, &areas, "opened");
+    run(&mut opened, "timeline.compute_all", json!({}));
+    has_areas(&opened, &areas, "computed again");
+    assert!(opened.model.state().sketch(lower).unwrap().sketch.curve_index("s1").is_some());
+}
+
+/// The sketch `name` as evaluated.
+fn shown(s: &Session, name: &str) -> solidcraft_sketch::Sketch {
+    s.model.state().sketches.iter().find(|k| k.name == name).unwrap_or_else(|| panic!("no {name}")).sketch.clone()
+}
+
+/// Edits spline `s1` of the sketch `name` with one command.
+fn edit_spline(s: &mut Session, name: &str, command: &str, mut params: Value) {
+    run(s, "sketch.edit", json!({"sketch": name}));
+    params["curve"] = json!("s1");
+    run(s, command, params);
+    run(s, "sketch.finish", json!({}));
+}
+
+/// A spline `A` from (10, 0) to (70, 0) that the parameter `T` moves along X; `B` with a projection
+/// of it, `C` with one of that, each with the line `hang` on its start; `D`, a 3D sketch, with the
+/// curve of `B` included and the 3D line `w2` that ends on its start; `E` with an offset, 3 mm aside
+/// on the top of a slab, from the curve of `B`; and a loft from `B` to a spline 40 mm up, with a
+/// connector at a fifth of both.
+fn everything_on_a_projection() -> Session {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "T", "expression": "0 mm"}));
+    let points = [[10, 0], [20, 16], [45, 14], [70, 0]];
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "A"}));
+    for [x, y] in points {
+        run(&mut s, "sketch.point", json!({"point": [format!("{x} + T"), y]}));
+    }
+    run(&mut s, "sketch.spline.fit_point", json!({"points": ["p1", "p2", "p3", "p4"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.box", json!({"length": "300 mm", "width": "200 mm", "height": "10 mm", "corner": [-150, -100, -10]}));
+    for (name, from) in [("B", "A"), ("C", "B")] {
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": name}));
+        run(&mut s, "sketch.project", json!({"refs": [{"sketch": from, "curve": "s1"}]}));
+        run(&mut s, "sketch.line", json!({"points": ["p1", [-40, -30]], "ids": ["hang"], "infer": false}));
+        run(&mut s, "sketch.finish", json!({}));
+    }
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "D"}));
+    run(&mut s, "sketch.options", json!({"sketch_3d": true}));
+    run(&mut s, "sketch.include_3d", json!({"refs": [{"sketch": "B", "curve": "s1"}]}));
+    run(&mut s, "sketch.line3d", json!({"points": [[-20, 0, 60], [-20, 0, 40]]}));
+    run(&mut s, "sketch.constraint.coincident", json!({"a": "w2.end", "b": "w1.start"}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "E"}));
+    run(&mut s, "sketch.options", json!({"sketch_3d": true}));
+    run(&mut s, "surface.offset_curve", json!({"face": [60, -60, 0], "from": {"sketch": "B", "curve": "s1"}, "distance": 3}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "offset": "40 mm", "name": "G"}));
+    run(&mut s, "sketch.spline.fit_point", json!({"points": points}));
+    run(&mut s, "sketch.finish", json!({}));
+    let at = json!({"curve": "s1", "at": 0.2});
+    let sections = json!([{"sketch": "B", "curves": ["s1"]}, {"sketch": "G", "curves": ["s1"]}]);
+    run(&mut s, "surface.loft", json!({"sections": sections, "connectors": [[at, at]]}));
+    s
+}
+
+/// The steps of the test below, the first of them one more fit point for `A`. After each: the X at
+/// which the curve of `B` starts, whether the offset is on the side of the slab with the lower Y, the
+/// area of the loft, and the X of the line in `B` and of the one in `C`.
+///
+/// The first three are what 0.74.0 shows after the same steps where `A` had the point before
+/// anything was made on it. (The offset goes to the other side while `A` is lost right after it was
+/// reversed.) The line in `B` is where 0.74.0 has it after these very steps: it stays where it was
+/// until `B` is edited, which stores the projection with the new point, and then goes from start to
+/// start. `C` isn't edited, so its line stays; in 0.74.0 `C` lost the curve of `B` with the first step.
+type Shown = (&'static str, f64, bool, f64, [f64; 2]);
+const STEPS: [&[Shown]; 2] = [
+    &[
+        ("refine", 10.0, true, 2948.987, [10.0, 10.0]),
+        ("reverse", 70.0, true, 2908.12, [10.0, 10.0]),
+        ("T", 75.0, true, 2919.15, [15.0, 15.0]),
+        ("edit", 75.0, true, 2919.15, [15.0, 15.0]),
+        ("reverse", 15.0, true, 2954.53, [75.0, 15.0]),
+    ],
+    &[
+        ("refine", 10.0, true, 2948.987, [10.0, 10.0]),
+        ("edit", 10.0, true, 2948.987, [10.0, 10.0]),
+        ("reverse", 70.0, true, 2908.12, [70.0, 10.0]),
+        ("suppress", 10.0, false, 2948.987, [10.0, 10.0]),
+        ("delete", 10.0, false, 2948.987, [10.0, 10.0]),
+    ],
+];
+
+/// A spline that gains a point changes nothing in where things on its projection are ([`STEPS`]): a
+/// line on it, a projection of it, an included curve with a line on it, an offset beside it and a
+/// loft with a connector. Up to 0.74.0 the loft failed there and all but the line stayed behind.
+#[test]
+fn what_is_on_a_projection_is_where_0_74_0_had_it_with_another_point_too() {
+    for steps in STEPS {
+        let mut s = everything_on_a_projection();
+        let mut done = Vec::new();
+        for (step, x, lower, area, lines) in steps {
+            match *step {
+                "refine" => edit_spline(&mut s, "A", "sketch.spline.insert_point", json!({"at": [32, 17]})),
+                "reverse" => edit_spline(&mut s, "A", "sketch.spline.reverse", json!({})),
+                "suppress" => drop(run(&mut s, "timeline.suppress", json!({"feature": "A", "suppressed": true}))),
+                "delete" => drop(run(&mut s, "timeline.delete", json!({"feature": "A"}))),
+                "T" => drop(run(&mut s, "parameters.change", json!({"name": "T", "expression": "5 mm"}))),
+                _ => {
+                    run(&mut s, "sketch.edit", json!({"sketch": "B"}));
+                    run(&mut s, "sketch.point", json!({"point": [-90, -90]}));
+                    run(&mut s, "sketch.finish", json!({}));
+                }
+            }
+            done.push(*step);
+            let what = done.join(" ");
+            let failed: Vec<String> = s.model.results.iter().filter_map(|r| r.error.as_ref().map(|e| e.to_string())).collect();
+            assert_eq!(failed, Vec::<String>::new(), "{what}");
+            for (name, at) in ["B", "C"].into_iter().zip(lines) {
+                let sketch = shown(&s, name);
+                let end = |id: &str| sketch.points[sketch.curves[sketch.curve_index(id).unwrap()].kind.ends().unwrap().0].pos;
+                assert!(end("s1").dist(cad_values::Vec2::new(*x, 0.0)) < 1e-6, "{what}: {name} starts at {:?}", end("s1"));
+                assert!(end("hang").dist(cad_values::Vec2::new(*at, 0.0)) < 1e-6, "{what}: the line in {name} is on {:?}", end("hang"));
+            }
+            let wire = |name: &str, id: &str| shown(&s, name).wires.iter().find(|w| w.id == id).unwrap().pts.clone();
+            let (included, line) = (wire("D", "w1"), wire("D", "w2"));
+            assert!((included[0].x - x).abs() < 1e-6, "{what}: the included curve starts at {:?}, not at {x}", included[0]);
+            assert!(line[line.len() - 1].dist(included[0]) < 1e-6, "{what}: the 3D line ends at {:?}", line[line.len() - 1]);
+            let start = wire("E", "w1")[0];
+            assert!((start.x - x).abs() < 3.0 && (start.y < 0.0) == *lower, "{what}: the offset starts at {start:?}");
+            let got = solidcraft_kernel::measure_mass(&s.model.state().bodies[1].body).unwrap().area;
+            assert!((got - area).abs() < 0.01, "{what}: the loft has {got}");
+        }
+    }
+}
+
+/// A profile closed by an arch projected from `A` and three lines round from its start to its end,
+/// extruded, and a pin in another sketch on the start. When the arch has a point more, 0.74.0 finds
+/// its ends by place, so the profile stays closed without crossing itself, whichever way `A` runs:
+/// after a reversal before or after that, and with the plane of `A` flipped. The volume after the
+/// point and the place of the pin are 0.74.0's. With as many points as before 0.74.0 goes from start
+/// to start: the lines cross (3000 mm³), and the pin goes to the other end. That is as it was too.
+#[test]
+fn a_profile_on_a_projected_arch_stays_closed_when_the_arch_gains_a_point() {
+    let walks: [&[(&str, f64, f64)]; 4] = [
+        &[("refine", 17317.737, -30.0), ("reverse", 17317.737, -30.0)],
+        &[("reverse", 3000.0, 30.0), ("refine", 17317.737, -30.0)],
+        &[("refine", 17317.737, -30.0), ("flip", 17317.737, -30.0)],
+        &[("flip", 3000.0, 30.0), ("refine", 17317.737, -30.0)],
+    ];
+    for steps in walks {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "A"}));
+        run(&mut s, "sketch.spline.fit_point", json!({"points": [[-30, 0], [0, 14], [30, 0]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "B"}));
+        run(&mut s, "sketch.project", json!({"refs": [{"sketch": "A", "curve": "s1"}]}));
+        let ends = {
+            let sketch = s.doc.sketch(s.active_sketch.unwrap()).unwrap();
+            let (start, end) = sketch.curves[sketch.curve_index("s1").unwrap()].kind.ends().unwrap();
+            [start, end].map(|p| sketch.points[p].id.clone())
+        };
+        run(&mut s, "sketch.line", json!({"points": [ends[0], [-30, -20], [30, -20], ends[1]], "infer": false}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "B", "distance": "10 mm", "operation": "new_body"}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Pin"}));
+        run(&mut s, "sketch.project", json!({"refs": [{"sketch": "B", "point": ends[0]}]}));
+        run(&mut s, "sketch.finish", json!({}));
+        for (step, volume, pin) in steps {
+            match *step {
+                "refine" => edit_spline(&mut s, "A", "sketch.spline.insert_point", json!({"at": [-15, 9]})),
+                "reverse" => edit_spline(&mut s, "A", "sketch.spline.reverse", json!({})),
+                _ => drop(run(&mut s, "sketch.redefine", json!({"sketch": "A", "plane": "XY", "flip": "y"}))),
+            }
+            let opened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+            for s in [&s, &opened] {
+                let got = solidcraft_kernel::measure_mass(&s.model.state().bodies[0].body).unwrap().volume;
+                assert!((got - volume).abs() < 0.01, "{steps:?}, {step}: {got}");
+                let at = shown(s, "Pin").points.iter().find(|p| p.link.is_some()).unwrap().pos;
+                assert!(at.dist(cad_values::Vec2::new(*pin, 0.0)) < 1e-6, "{steps:?}, {step}: the pin is on {at:?}");
+            }
+        }
+    }
+}
