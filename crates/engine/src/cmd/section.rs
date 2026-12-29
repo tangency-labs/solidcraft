@@ -457,7 +457,7 @@ fn plane(s: &Session, p: &Value, cmd: &str) -> Result<(Vec3, Vec3, Option<usize>
 }
 
 /// The length `key` gives. A bare number is in the design's length unit, as the Section Analysis
-/// dialog shows it.
+/// dialog shows it, in a formula too (`1/4`, #43834).
 fn length(s: &Session, p: &Value, key: &str, cmd: &str) -> Result<Option<f64>> {
     // Left out or null is no distance; a value no distance can take is refused, not read as left
     // out (the plane would be made at the origin).
@@ -467,9 +467,8 @@ fn length(s: &Session, p: &Value, key: &str, cmd: &str) -> Result<Option<f64>> {
             other => Err(bad(cmd, format!("`{key}` {}", expr_problem(other)))),
         };
     };
-    let kind = solidcraft_doc::expr::Kind::Length;
-    let typed: solidcraft_doc::Expr = s.doc.with_design_unit(&e, kind).into();
-    crate::cmd::features::typed_value(&s.doc, &typed, kind).map(Some).map_err(|e| bad(cmd, format!("{key}: {e}")))
+    let typed = s.doc.with_design_unit(&e, solidcraft_doc::expr::Kind::Length);
+    crate::cmd::features::built_length(s, &typed).map(Some).map_err(|e| bad(cmd, format!("{key}: {e}")))
 }
 
 /// The `plane` parameter ([`plane`]) moved by `offset` or to `at`.

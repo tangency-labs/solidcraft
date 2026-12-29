@@ -6650,6 +6650,39 @@ fn section_lengths_are_in_the_design_units() {
     assert!((only_cut(&s).0.z - 5.0).abs() < 1e-9, "{:?}", only_cut(&s));
 }
 
+/// #43834: so are they in a formula: `1/4` cuts and measures where `0.25` does, a quarter of an inch
+/// up. It cut 0.25 mm up. `p + 1/8` with `p` = 1/8 in is the same place.
+#[test]
+fn section_lengths_typed_as_formulas_are_in_the_design_units() {
+    let mut s = Session::default();
+    run(&mut s, "document.units", json!({"units": "in"}));
+    run(&mut s, "parameters.add", json!({"name": "p", "expression": "1/8"}));
+    run(&mut s, "solid.box", json!({"length": "4", "width": "2", "height": "1"}));
+    run(&mut s, "solid.shell", json!({"faces": [[50.8, 25.4, 25.4]], "thickness": "0.2"}));
+    // The four walls: 4 x 2 in less 3.6 x 1.6 in.
+    let walls = (4.0 * 2.0 - 3.6 * 1.6) * 25.4 * 25.4;
+    for at in ["0.25", "1/4", "1/8 + 1/8", "p + 1/8", "1/4 in"] {
+        let r = run(&mut s, "inspect.section.measure", json!({"plane": "XY", "at": at}));
+        assert!(rel(r["area_mm2"].as_f64().unwrap(), walls) < 1e-6, "{at}: {r}");
+        run(&mut s, "inspect.section", json!({"plane": "XY", "at": at, "slice": at}));
+        assert!((only_cut(&s).0.z - 6.35).abs() < 1e-9, "{at}: {:?}", only_cut(&s));
+        let slices: Vec<f64> = s.section_slices.values().copied().collect();
+        assert!(slices.len() == 1 && (slices[0] - 6.35).abs() < 1e-9, "{at}: {slices:?}");
+        run(&mut s, "inspect.section", json!({"plane": "XY", "offset": at}));
+        assert!((only_cut(&s).0.z + 6.35).abs() < 1e-9, "{at}: {:?}", only_cut(&s));
+    }
+    // A saved section keeps its place, not the text.
+    run(&mut s, "inspect.section", json!({"plane": "XY", "at": "1/4"}));
+    run(&mut s, "inspect.section.save", json!({"name": "Walls"}));
+    run(&mut s, "document.units", json!({"units": "mm"}));
+    let mut opened = Session::new(Document::from_json(&s.doc.to_json()).unwrap());
+    run(&mut opened, "inspect.section.show", json!({"section": "Walls"}));
+    assert!((only_cut(&opened).0.z - 6.35).abs() < 1e-9, "{:?}", only_cut(&opened));
+    // A millimetre design reads as before.
+    run(&mut opened, "inspect.section", json!({"plane": "XY", "at": "1/4"}));
+    assert!((only_cut(&opened).0.z - 0.25).abs() < 1e-9, "{:?}", only_cut(&opened));
+}
+
 /// Each plane of a section has its own flip: flipping one leaves the others as they are, and a
 /// plane added at a face's outward plane cuts nothing more until it moves in, then cuts the
 /// corner both planes hide.
