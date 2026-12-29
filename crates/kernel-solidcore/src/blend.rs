@@ -826,7 +826,7 @@ fn carried_on_failure((what, why, cause): FailedStep) -> KernelError {
 /// Whether `rounded` (the blend of `carried`, which extended `c_face` past its outline) built by
 /// rolling off `e`'s other face (`other`) onto a sharp edge of `other`: `other` has no surviving
 /// face in `rounded` and the blend face meets `other`'s far edge (parallel to `along`) at an
-/// angle past 0.25° from `other`'s normal, or past 1e-4 radians on a sharp edge of it (an exact fit is
+/// angle past 0.25° from `other`'s normal, or past 1e-5 radians on a sharp edge of it (an exact fit is
 /// tangent to `other` there, and a round rolls onto a sharp edge from the first hair past it).
 fn rolled_off_other_face(body: &Body, rec: &Faces, e: usize, c_face: usize, carried: &Body, rounded: &Body, along: [f64; 3]) -> Result<bool> {
     use crate::history::FaceOrigin;
@@ -5534,7 +5534,7 @@ mod tests {
             crate::build::extrude(&Plane::XY, &[Region2 { outer: Loop2::polygon(&outline), holes: vec![] }], 0.0, 20.0).unwrap().pop().unwrap()
         };
         let foot = Vec3::new(10.0, 10.0, 10.0);
-        for (high, wide) in [(9.99, 9.99), (9.99, 9.9), (9.9, 9.99), (9.9, 9.9)] {
+        for (high, wide) in [(9.99, 9.99), (9.99, 9.9), (9.9, 9.99), (9.9, 9.9), (9.9991, 9.9), (9.9, 9.9991)] {
             let body = step(high, wide);
             if let Ok((out, _)) = fillet_removing(&body, &[foot], 10.0, FilletTurn::Mitre) {
                 // the triangle of the corner and the two edges, less the ball's segment over it

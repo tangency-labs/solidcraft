@@ -2161,8 +2161,8 @@ pub fn rolled_edge_samples(
 /// edges has rolled off it ([`any_sample_tilted_from_face`]). A round rolls onto a sharp edge from
 /// the first hair past the face (tangency-labs/solidcraft#41435), so this only has to stand clear
 /// of the rounding of an exact fit's normals. At that angle a round is larger than its face by a
-/// ten-thousandth of its radius.
-const ROLLED_OFF_RAD: f64 = 1.0e-4;
+/// hundred-thousandth of its radius.
+const ROLLED_OFF_RAD: f64 = 1.0e-5;
 
 /// How near an edge of the face a round's contact counts as resting on it.
 const ON_EDGE: f64 = 1.0e-5;

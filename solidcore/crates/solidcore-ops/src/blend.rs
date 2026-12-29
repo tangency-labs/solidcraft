@@ -12588,7 +12588,7 @@ pub fn plane_face_survives(
 
 /// Whether any `(face, edge)` candidate in `rounded` (indexed by `rounded_order`) whose edge
 /// tangent at its middle aligns with `along` meets `other_face` on `body` (indexed by
-/// `body_order`) at an angle past `0.25°`, or past `1e-4` radians on an edge of it (the kernel's
+/// `body_order`) at an angle past `0.25°`, or past `1e-5` radians on an edge of it (the kernel's
 /// [`solidcore::blend::carried_face::rolled_edge_samples`] and
 /// [`solidcore::blend::carried_face::any_sample_tilted_from_face`]).
 ///
