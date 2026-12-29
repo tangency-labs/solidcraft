@@ -212,6 +212,8 @@ const READ_ON_A_COPY: &[&str] = &[
     "inspect.clearance",
     "inspect.free_occurrences",
     "inspect.holes",
+    // Every pair of parts that lie near each other, and what each step's ways sweep.
+    "inspect.installation_steps",
     "inspect.interference",
     "inspect.socket_reach",
     "inspect.terminals",
@@ -502,6 +504,7 @@ fn copy_session_for_read(session: &solidcraft_engine::Session, id: &'static str)
             | "inspect.compare"
             | "inspect.classify_points"
             | "inspect.hole_stacks"
+            | "inspect.installation_steps"
             | "inspect.fastener_rationalize"
             | "inspect.minimum_radius"
             | "inspect.silhouette"

@@ -268,6 +268,7 @@ fn long_readings_sent_alone_are_answered_from_a_copy_as_on_the_window() {
         ("inspect.classify_points", json!({"body": "A", "points": [[20, 15, 5], [100, 100, 100]]})),
         ("inspect.hole_stacks", json!({})),
         ("inspect.fastener_rationalize", json!({})),
+        ("inspect.installation_steps", json!({"supports": [{"name": "jack"}], "steps": [{"action": "place_support", "supports": ["jack"]}]})),
         ("inspect.minimum_radius", json!({})),
         ("inspect.silhouette", json!({"rows": 32})),
         ("inspect.section.measure", json!({"plane": "XY", "at": 5})),
