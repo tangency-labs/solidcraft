@@ -2471,10 +2471,29 @@ pub(crate) fn thicken_walls(body: &Body, thickness: f64, symmetric: bool, every_
         Ok(None) | Err(_) => None,
     };
     let whole = |wall: Body| with_every_face(body, &|_| thickness, symmetric, wall);
-    let (refused, came_short) = match imp::thicken(body, thickness, symmetric, every_wall) {
+    let thickened = || imp::thicken(body, thickness, symmetric, every_wall);
+    let (made, rim_met) = solidcore_ops::session::noting_rim_stretches(thickened);
+    // At a corner of a fraction of a degree the triangle at the sheet's rim can lie flat on the
+    // side walls (#43057): a wall refused with it every other way is made once more without.
+    let without_rim = || -> Result<Option<Body>> {
+        if !rim_met || crate::rigor::certified_retry_follows() {
+            return Ok(None);
+        }
+        let stands = |wall: Body| Ok((!loses_a_face(body, &wall) && crate::offset_backend::thickened_stands(body, &wall)?).then_some(wall));
+        match solidcore_ops::session::without_rim_stretches(thickened).and_then(whole).and_then(stands) {
+            Err(e @ KernelError::Stopped(_)) => Err(e),
+            Err(_) => Ok(None),
+            made => made,
+        }
+    };
+    let (refused, came_short) = match made {
         Ok(wall) => {
             let lost = loses_a_face(body, &wall);
             let missing = match whole(wall) {
+                // (the check at the feature's end refuses such a wall, and nothing is tried after it)
+                Ok(wall) if !lost && rim_met && !crate::offset_backend::thickened_stands(body, &wall)? => {
+                    return Ok(without_rim()?.unwrap_or(wall));
+                }
                 Ok(wall) if !lost => return Ok(wall),
                 Ok(_) => failed(
                     "thicken: the wall would come out without some of the sheet's faces, where a fold ends and the sheet runs on flat: \
@@ -2504,7 +2523,10 @@ pub(crate) fn thicken_walls(body: &Body, thickness: f64, symmetric: bool, every_
     }
     // (a wall that came out short was tried so already)
     let runs = if came_short { None } else { in_runs() };
-    runs.unwrap_or_else(|| Err(with_ways_out(body, symmetric, refused)))
+    if let Some(done) = runs {
+        return done;
+    }
+    without_rim()?.ok_or_else(|| with_ways_out(body, symmetric, refused))
 }
 
 /// Whether `wall`, the thickened `sheet`, has no face left of one of the sheet's faces: neither

@@ -2076,7 +2076,7 @@ fn thicken_sheet(
                 }
             }
         }
-        match shell_brep_full(k, b, thickness, &[]) {
+        match wall_of_sheet(k, b, thickness) {
             Ok(made) => match replace_wall(k, b, made, expect)? {
                 Err(refused) if !symmetric => {
                     if thicken_back_from_moved(k, b, thickness, expect)? {
@@ -2107,7 +2107,7 @@ fn thicken_sheet(
                     reason = "the same thickness against the turned sheet's normals: a sign"
                 )]
                 let against = -thickness;
-                match shell_brep_full(k, b, against, &[]) {
+                match wall_of_sheet(k, b, against) {
                     Ok(made) => replace_wall(k, b, made, expect),
                     Err(again) if again.is_cancelled() => Err(again),
                     Err(_) => {
@@ -2285,7 +2285,7 @@ fn thicken_half(
     expect: Expect,
 ) -> solidcore::Result<Option<Brep>> {
     let mut wall = given.clone_standing_for_self_keeping_definitions()?;
-    match shell_brep_full(k, &wall, half, &[]) {
+    match wall_of_sheet(k, &wall, half) {
         Ok(made) => {
             let closed = replace_closed(k, &mut wall, made, expect)?.is_ok()
                 || thicken_back_from_moved(k, &mut wall, half, expect)?;
@@ -2327,7 +2327,7 @@ fn thicken_back_from_moved(
         reason = "the same thickness back from the moved sheet: a sign"
     )]
     let back = -thickness;
-    match shell_brep_full(k, &moved, back, &[]) {
+    match wall_of_sheet(k, &moved, back) {
         Ok(mut made) => {
             // (the moved sheet's edges are new and carry nothing of `b`'s, so without this
             // the walls would not be known by the edges they stand on)
@@ -2337,6 +2337,22 @@ fn thicken_back_from_moved(
         Err(e) if e.is_cancelled() => Err(e),
         Err(_) => Ok(false),
     }
+}
+
+/// The wall of the sheet `b` by `thickness` to one side ([`shell_brep_full`]), with the triangle at a
+/// corner of its rim along which only another wall's rim runs, or without it where this thread asks
+/// so ([`crate::session::without_rim_stretches`]).
+///
+/// # Errors
+/// Those of [`shell_brep_full`].
+fn wall_of_sheet(k: &mut Kernel, b: &Brep, thickness: f64) -> solidcore::Result<Brep> {
+    k.rim_stretches
+        .leave_out(crate::session::leaving_rim_stretches());
+    let made = shell_brep_full(k, b, thickness, &[]);
+    if k.rim_stretches.leave_out(false) {
+        crate::session::note_rim_stretch();
+    }
+    made
 }
 
 /// Whether `e` is the extended offset's refusal of a face whose offset collapses to no surface

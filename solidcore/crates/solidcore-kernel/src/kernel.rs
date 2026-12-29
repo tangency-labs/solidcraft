@@ -1683,6 +1683,35 @@ impl ClosedLedges {
     }
 }
 
+/// Not upstream (tangency-labs/solidcraft#43057): whether a thickened sheet's side walls go without
+/// the triangle at a corner of its rim where only another wall's rim runs along the stretch trimmed
+/// off, and whether any was filled in. Only a thicken asks for it: a wall that does not stand with
+/// such a triangle is made again without it.
+#[derive(Debug, Default)]
+pub struct RimStretches {
+    left_out: Cell<bool>,
+    met: Cell<bool>,
+}
+
+impl RimStretches {
+    /// Whether such triangles are left out.
+    #[must_use]
+    pub fn left_out(&self) -> bool {
+        self.left_out.get()
+    }
+
+    /// Notes that one was filled in.
+    pub fn note(&self) {
+        self.met.set(true);
+    }
+
+    /// Leaves them out from here on, or not. Whether one was filled in since this was last called.
+    pub fn leave_out(&self, leave: bool) -> bool {
+        self.left_out.set(leave);
+        self.met.replace(false)
+    }
+}
+
 /// Not upstream (tangency-labs/solidcraft#43041): whether the merge of a closed shell's inset left
 /// it open: a face at an edge of more than two faces with an edge of its own that no other face
 /// has. A shell made of such an inset can still close, and be refused by the body check only.
@@ -4472,6 +4501,9 @@ pub struct Kernel {
     /// Not upstream (tangency-labs/solidcraft#40879): how a shell takes a flat beside an open face
     /// that is as wide as its wall is thick.
     pub closed_ledges: ClosedLedges,
+    /// Whether a thickened sheet's side walls go without the triangle where only another wall's rim
+    /// runs along a stretch trimmed off at the rim's corner ([`RimStretches`]).
+    pub rim_stretches: RimStretches,
     /// Not upstream (tangency-labs/solidcraft#43041): whether the merge left a closed shell's inset
     /// open.
     pub open_insets: OpenInsets,
@@ -4717,6 +4749,7 @@ impl Kernel {
             parted_edges: PartedEdges::default(),
             zone_crossings: ZoneCrossings::default(),
             closed_ledges: ClosedLedges::default(),
+            rim_stretches: RimStretches::default(),
             open_insets: OpenInsets::default(),
             // (building cache trees makes no blend faces)
             blend_face_log: None,
@@ -4925,6 +4958,7 @@ impl Kernel {
             parted_edges: PartedEdges::default(),
             zone_crossings: ZoneCrossings::default(),
             closed_ledges: ClosedLedges::default(),
+            rim_stretches: RimStretches::default(),
             open_insets: OpenInsets::default(),
             blend_face_log: None,
             rolled_creases: Vec::new(),

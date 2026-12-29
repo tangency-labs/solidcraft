@@ -5391,10 +5391,11 @@ impl OffsetExecutive {
     }
 
     /// [`runs_along_another_face`] for a stretch trimmed off at a corner of the sheet's rim: the edge
-    /// along it is the crease's, not one at the rim. Where two walls that lean alike turn by less
+    /// along it is to be the crease's, not one at the rim. Where two walls that lean alike turn by less
     /// than half a degree, the stretch lies across the crease and the other wall's rim runs along it
     /// within the tolerance. The triangle would lie flat on the two side walls, which leave nothing
-    /// open there (#43057).
+    /// open there (#43057); or it is so thin that the tolerance cannot tell, and needed. So such a rim
+    /// counts too, unless the kernel was asked to leave it out ([`crate::kernel::RimStretches`]).
     ///
     /// # Errors
     ///
@@ -5406,16 +5407,23 @@ impl OffsetExecutive {
         b: &Brep,
         s: &GapSegment,
     ) -> Result<bool> {
-        runs_along_another_face(k, b, s, &|e| {
+        let rim_along = std::cell::Cell::new(false);
+        let along = runs_along_another_face(k, b, s, &|e| {
             for u in edge::edgeuses(b, e, None, None)? {
                 if let Some(input) = self.original_edge(original, b, u)? {
                     if eu::edge_is_lamina(original, input)? {
+                        rim_along.set(true);
                         return Ok(true);
                     }
                 }
             }
             Ok(false)
-        })
+        })?;
+        if along || !rim_along.get() {
+            return Ok(along);
+        }
+        k.rim_stretches.note();
+        Ok(!k.rim_stretches.left_out())
     }
 
     /// The original edge offset edge use `u` (or its mate) was made from, where it maps

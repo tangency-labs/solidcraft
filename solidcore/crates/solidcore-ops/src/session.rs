@@ -946,6 +946,49 @@ pub(crate) fn note_narrow_gaps() {
     GAPS.with(|g| g.set((g.get().0, true)));
 }
 
+thread_local! {
+    /// Whether this thread's thickens leave out the triangle at a rim's corner where only another
+    /// wall's rim runs along it, and whether one met such a triangle ([`noting_rim_stretches`]).
+    static RIMS: Cell<(bool, bool)> = const { Cell::new((false, false)) };
+}
+
+/// `f` with this thread's thickens leaving such triangles out or not, and whether one met one.
+fn with_rim_stretches<T>(leave_out: bool, f: impl FnOnce() -> T) -> (T, bool) {
+    struct Restore((bool, bool));
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            RIMS.with(|r| r.set(self.0));
+        }
+    }
+    let _restore = Restore(RIMS.with(|r| r.replace((leave_out, false))));
+    let answer = f();
+    (answer, RIMS.with(Cell::get).1)
+}
+
+/// `f`, which thickens a sheet, and whether it met a triangle at a corner of the sheet's rim along
+/// which only another wall's rim runs ([`solidcore::kernel::RimStretches`],
+/// tangency-labs/solidcraft#43057). At a corner that turns by a fraction of a degree the side walls
+/// leave a triangle so thin that the tolerance cannot tell, or nothing open, and the triangle lies
+/// flat on them: where such a wall is refused, [`without_rim_stretches`] makes it without.
+pub fn noting_rim_stretches<T>(f: impl FnOnce() -> T) -> (T, bool) {
+    with_rim_stretches(false, f)
+}
+
+/// `f`, which thickens a sheet, with such triangles left out ([`noting_rim_stretches`]).
+pub fn without_rim_stretches<T>(f: impl FnOnce() -> T) -> T {
+    with_rim_stretches(true, f).0
+}
+
+/// Whether this thread's thickens leave such triangles out ([`without_rim_stretches`]).
+pub(crate) fn leaving_rim_stretches() -> bool {
+    RIMS.with(Cell::get).0
+}
+
+/// Notes that a thicken of this thread met one.
+pub(crate) fn note_rim_stretch() {
+    RIMS.with(|r| r.set((r.get().0, true)));
+}
+
 /// `first`, an operation's answer, or where it does not stand (`stands`) the answer of `second`,
 /// the same operation made another way, where that one does. Where neither stands it is `first`,
 /// with its failure's words and code for [`take_failure_detail`] and [`take_failure_code`].

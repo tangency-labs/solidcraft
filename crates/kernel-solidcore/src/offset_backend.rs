@@ -976,6 +976,20 @@ pub(crate) fn thicken_walls(b: &Body, thickness: f64, symmetric: bool, every_wal
     Ok(r.with_checked_history(h, &record::counts(&[b])))
 }
 
+/// Whether `wall`, the thickened sheet `b`, passes the check the evaluation leaves to the feature's end,
+/// made here; `true` where it leaves none.
+pub(crate) fn thickened_stands(b: &Body, wall: &Body) -> Result<bool> {
+    if crate::validation::step() != crate::validation::Step::Defer {
+        return Ok(true);
+    }
+    let (sb, _) = smlib_operand_ordered(b)?;
+    match check_result("thicken", b, &sb, wall, &wall.history().cloned()) {
+        Ok(()) => Ok(true),
+        Err(e) if crate::smlib_boolean::stopped(&e) => Err(e),
+        Err(_) => Ok(false),
+    }
+}
+
 /// The volume of a sheet that lies in one plane, thickened by `wall`: its area times that. `None`
 /// for any other sheet, or one that can't be measured.
 fn flat_volume(sheet: &Body, wall: f64) -> Result<Option<f64>> {

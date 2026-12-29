@@ -10658,3 +10658,38 @@ fn stitched_walls_that_turn_by_less_than_half_a_degree_thicken_to_the_inside() {
         assert!((got - want).abs() < 1e-7 * want, "{what}: {got}, not {want}");
     }
 }
+
+/// #43057: two flat walls with sloping tops, stitched at a corner that turns by 0.35 degrees and
+/// thickened to the inside, need the triangle at the rim's corner that the walls above are built
+/// without. The volume is the walls' trapezoids by the thickness less the mitre, the square of the
+/// thickness by the tangent of half the turn, as high as the corner.
+#[test]
+fn stitched_walls_with_sloping_tops_at_a_gentle_corner_thicken_to_the_inside() {
+    let (long, start, corner) = (46.543, 55.502, 49.293_072_477_916_3);
+    let (dx, dy): (f64, f64) = (50.431_045_505, 0.310_279_42);
+    // the fall of each top per mm along x and y: straight along its wall
+    let (first_x, second_x, second_y) = (0.133_401_962_101_362_3, 0.055_811_838_405_511_155, 0.000_343_385_006_040_481_35);
+    let mut s = crate::session();
+    for (name, points, origin, normal, keep) in [
+        ("A", json!([[0, 0], [long, 0]]), json!([0, 0, start]), json!([first_x, 0, 1]), json!([long / 2.0, 0, 5])),
+        ("B", json!([[long, 0], [long + dx, dy]]), json!([long, 0, corner]), json!([second_x, second_y, 1]), json!([long + dx / 2.0, dy / 2.0, 5])),
+    ] {
+        for (command, params) in [
+            ("sketch.create", json!({"plane": "XY", "name": name})),
+            ("sketch.line", json!({"points": points})),
+            ("sketch.finish", json!({})),
+            ("surface.extrude", json!({"sketch": name, "curves": ["l1"], "distance": 166.506, "body_name": name})),
+            ("surface.trim", json!({"body": name, "plane": {"origin": origin, "normal": normal}, "keep": keep})),
+        ] {
+            s.execute(command, &params).unwrap_or_else(|e| panic!("{command}: {e}"));
+        }
+    }
+    s.execute("surface.stitch", &json!({"bodies": ["A", "B"], "allow_open": true, "body_name": "Z"})).unwrap();
+    s.execute("surface.thicken", &json!({"bodies": ["Z"], "thickness": -1, "symmetric": false, "body_name": "T"})).unwrap_or_else(|e| panic!("{e}"));
+    let length = (dx * dx + dy * dy).sqrt();
+    let end = corner - second_x * dx - second_y * dy;
+    let half_turn = dy / (length + dx);
+    let want = long * (start + corner) / 2.0 + length * (corner + end) / 2.0 - half_turn * corner;
+    let got = volume(&s, "T");
+    assert!((got - want).abs() < 1e-7 * want, "{got}, not {want}");
+}
