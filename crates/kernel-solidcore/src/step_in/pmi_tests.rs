@@ -796,6 +796,74 @@ mod sheet_diagnostics {
     }
 
     #[test]
+    fn a_repeated_id_cannot_hide_a_sheet_behind_an_unrelated_record() {
+        let point = "#10=CARTESIAN_POINT('',(0.,0.));";
+        let mut expected = lines(SHEETS);
+        expected[0] = "drawing sheet #10: repeated record, revision and layout unresolved".into();
+        assert_eq!(lines(&format!("{point}\n{SHEETS}")), expected);
+        assert_eq!(lines(&format!("{SHEETS}\n{point}")), expected);
+        assert_eq!(lines(&format!("{point}\n{point}\n{SHEETS}")), expected);
+        assert_eq!(lines(&format!("{point}#10=DRAWING_SHEET_REVISION('Plan',(),$,'B');")), expected[..1]);
+        assert!(lines(&format!("{point}\n{point}")).is_empty());
+    }
+
+    #[test]
+    fn every_target_of_an_ambiguous_usage_loses_its_drawing_link_in_either_order() {
+        let third = "#90=DRAWING_SHEET_REVISION('Plan',(),#80,'T');#91=DRAWING_SHEET_REVISION_USAGE(#90,#2,'3');";
+        let original = "#3=DRAWING_SHEET_REVISION_USAGE(#10,#2,'1');";
+        let expected = [
+            "drawing sheet #10, sheet revision B, drawing revision unresolved (invalid or multiple usages), layout #50: not brought in",
+            "drawing sheet #20, sheet revision A, drawing revision unresolved (invalid or multiple usages), layout unresolved: not brought in",
+            "drawing sheet #90, sheet revision T, sheet 3 of drawing P-7 revision C (#2), layout unresolved: not brought in",
+        ];
+        for (a, b) in [(10, 20), (20, 10)] {
+            let areas = format!("#3=(AREA_IN_SET(#{a},#2)AREA_IN_SET(#{b},#2)DRAWING_SHEET_REVISION_USAGE('1'));");
+            let simple = format!("#3=DRAWING_SHEET_REVISION_USAGE(#{a},#2,'1');");
+            let complex = format!("#3=(AREA_IN_SET(#{b},#2)DRAWING_SHEET_REVISION_USAGE('1'));");
+            let discarded = format!("#3=CARTESIAN_POINT('',(0.,0.));{areas}");
+            for usage in [areas, format!("{simple}{complex}"), format!("{complex}{simple}"), discarded] {
+                let data = SHEETS.replace(original, &usage);
+                assert_eq!(lines(&format!("{data}\n{third}")), expected, "{usage}");
+            }
+        }
+    }
+
+    #[test]
+    fn discarded_usage_targets_have_a_limit_even_with_one_repeated_id() {
+        use std::fmt::Write as _;
+        let mut data = SHEETS.to_string();
+        for id in 1..=4096 {
+            writeln!(data, "#3=DRAWING_SHEET_REVISION_USAGE(#{id},#2,'1');").unwrap();
+        }
+        assert_eq!(lines(&data).len(), 2);
+        // Same number of repeated IDs, but one more distinct target.
+        let over = data.replace(
+            "#3=DRAWING_SHEET_REVISION_USAGE(#4096,#2,'1');",
+            "#3=(AREA_IN_SET(#4096,#2)AREA_IN_SET(#4097,#2)DRAWING_SHEET_REVISION_USAGE('1'));",
+        );
+        let text = format!("ISO-10303-21;DATA;\n{over}ENDSEC;END-ISO-10303-21;");
+        assert_eq!(step_read_pmi(&text, &[]).unwrap().not_read, ["drawing sheets: too many sheet usages to list them safely"]);
+    }
+
+    #[test]
+    fn cancelling_while_reading_repeated_usages_returns_no_partial_report() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        struct Stop(AtomicBool);
+        impl crate::watch::Watch for Stop {
+            fn cancelled(&self) -> bool {
+                self.0.load(Ordering::Relaxed)
+            }
+            fn progress(&self, _: &'static str, _: usize, _: usize) {
+                self.0.store(true, Ordering::Relaxed);
+            }
+        }
+        let repeated = "#3=DRAWING_SHEET_REVISION_USAGE(#10,#2,'1');\n".repeat(4097);
+        let text = format!("ISO-10303-21;DATA;\n{SHEETS}\n{repeated}ENDSEC;END-ISO-10303-21;");
+        let result = crate::watch::watching(std::sync::Arc::new(Stop(AtomicBool::new(false))), || step_read_pmi(&text, &[]));
+        assert!(matches!(result, Err(crate::KernelError::Failed(message)) if message == "STEP import cancelled"));
+    }
+
+    #[test]
     fn sheet_identifiers_are_never_truncated_into_matches() {
         let long = "A".repeat(super::super::NAME_LEN + 1);
         let got = lines(&SHEETS.replace("'B'", &format!("'{long}'")).replace("'P-7'", &format!("'{long}'")));

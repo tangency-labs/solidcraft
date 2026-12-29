@@ -35,12 +35,18 @@ pub use solidcraft_kernel_api::step_export::ReadPmi;
 
 /// The semantic PMI of `text`, the STEP file `bodies` were imported from
 /// ([`crate::step_import`]'s bodies). A file with none reads as an empty [`ReadPmi`]; refused only
-/// when the text does not parse.
+/// when the text does not parse or the import is cancelled.
 pub fn step_read_pmi(text: &str, bodies: &[ImportedBody]) -> Result<ReadPmi> {
     let _span = solidcraft_profile::span("kernel", "step_read_pmi");
-    let ex = p21::parse(text).map_err(|e| KernelError::Invalid(format!("STEP PMI: the file does not read: {e}")))?;
+    let watch = crate::watch::current().map(super::p21::Watched);
+    let watch = watch.as_ref().map(|w| w as &dyn p21::Progress);
+    let mut discarded = sheets::Discarded::default();
+    let ex = p21::parse_with_duplicates(text, watch, &mut |id, entity| discarded.record(id, entity)).map_err(|e| match e {
+        p21::Error::Cancelled => crate::watch::cancelled_error("STEP import"),
+        _ => KernelError::Invalid(format!("STEP PMI: the file does not read: {e}")),
+    })?;
     let (by_id, ids, mut not_read) = read_ids(&ex);
-    sheets::report(&ex, &mut not_read);
+    sheets::report(&ex, discarded, &mut not_read)?;
     let found = Found::new(&ex, bodies);
     let mut pmi = StepPmi::default();
     let mut datum_ids = PmiDatumIds { established: ids.established, ..PmiDatumIds::default() };

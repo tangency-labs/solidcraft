@@ -7,26 +7,76 @@ use super::{BTreeMap, BTreeSet, Entity, Exchange, Param, too_long};
 // Bound the extra messages and reverse index, even for a file made entirely of sheets.
 const MAX_SHEETS: usize = 4096;
 
-pub(super) fn report(ex: &Exchange, not_read: &mut Vec<String>) {
-    let sheets: Vec<_> = ex.entities.iter().filter(|(_, e)| e.has("DRAWING_SHEET_REVISION")).take(MAX_SHEETS + 1).collect();
+// A simple usage carries its own references. A complex usage carries them in
+// AREA_IN_SET. Keep every candidate even when one of those parts is repeated.
+fn targets(usage: &Entity) -> impl Iterator<Item = u64> + '_ {
+    usage.records.iter().filter_map(|r| match r.name.as_str() {
+        "AREA_IN_SET" | "DRAWING_SHEET_REVISION_USAGE" => r.params.first().and_then(Param::as_ref_id),
+        _ => None,
+    })
+}
+
+// Keep only IDs from definitions the parser discards. One extra ID signals overflow.
+#[derive(Default)]
+pub(super) struct Discarded {
+    sheets: BTreeSet<u64>,
+    targets: BTreeSet<u64>,
+}
+
+impl Discarded {
+    pub(super) fn record(&mut self, id: u64, e: &Entity) {
+        if self.sheets.len() <= MAX_SHEETS && e.has("DRAWING_SHEET_REVISION") {
+            self.sheets.insert(id);
+        }
+        if self.targets.len() <= MAX_SHEETS && e.has("DRAWING_SHEET_REVISION_USAGE") {
+            for sheet in targets(e) {
+                self.targets.insert(sheet);
+                if self.targets.len() > MAX_SHEETS {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+pub(super) fn report(ex: &Exchange, discarded: Discarded, not_read: &mut Vec<String>) -> crate::Result<()> {
+    let mut sheets = discarded.sheets;
+    for (i, (&id, e)) in ex.entities.iter().enumerate() {
+        if i.is_multiple_of(4096) && crate::watch::cancelled() {
+            return Err(crate::watch::cancelled_error("STEP import"));
+        }
+        if e.has("DRAWING_SHEET_REVISION") {
+            sheets.insert(id);
+            if sheets.len() > MAX_SHEETS {
+                break;
+            }
+        }
+    }
     if sheets.is_empty() {
-        return;
+        return Ok(());
     }
     if sheets.len() > MAX_SHEETS || ex.duplicates.len() > MAX_SHEETS {
         not_read.push("drawing sheets: too many sheets or repeated record numbers to list them safely".into());
-        return;
+        return Ok(());
+    }
+    if discarded.targets.len() > MAX_SHEETS {
+        not_read.push("drawing sheets: too many sheet usages to list them safely".into());
+        return Ok(());
     }
     // The parser keeps the first definition of a duplicate ID. Entity::record likewise
     // returns only the first matching part of a complex instance. Neither is a tie-breaker.
     let mut duplicates: BTreeSet<_> = ex.duplicates.iter().copied().collect();
-    let mut uses = BTreeMap::new();
+    let mut uses: BTreeMap<_, _> = discarded.targets.into_iter().map(|id| (id, None)).collect();
     let mut numbers = BTreeMap::new();
-    for (&id, e) in &ex.entities {
-        if e.is_complex() && e.records.iter().enumerate().any(|(i, r)| e.records[..i].iter().any(|p| p.name == r.name)) {
+    for (i, (&id, e)) in ex.entities.iter().enumerate() {
+        if i.is_multiple_of(4096) && crate::watch::cancelled() {
+            return Err(crate::watch::cancelled_error("STEP import"));
+        }
+        if e.is_complex() && e.records.iter().enumerate().any(|(i, r)| e.records.iter().take(i).any(|p| p.name == r.name)) {
             duplicates.insert(id);
             if duplicates.len() > MAX_SHEETS {
                 not_read.push("drawing sheets: too many repeated records to list them safely".into());
-                return;
+                return Ok(());
             }
         }
         let Some(usage) = e.record("DRAWING_SHEET_REVISION_USAGE") else { continue };
@@ -35,13 +85,8 @@ pub(super) fn report(ex: &Exchange, not_read: &mut Vec<String>) {
             Some(area) => (area, usage),
             None => usage.split_at_checked(2).unwrap_or((usage, &[])),
         };
-        let Some(sheet) = area.first().and_then(Param::as_ref_id) else { continue };
-        if uses.len() >= MAX_SHEETS || numbers.len() >= MAX_SHEETS {
-            not_read.push("drawing sheets: too many sheet usages to list them safely".into());
-            return;
-        }
         let link = match (area, number) {
-            ([_, Param::Ref(rev)], [n]) if !duplicates.contains(&id) => identifier(n).map(|n| (*rev, n)),
+            ([Param::Ref(_), Param::Ref(rev)], [n]) if !duplicates.contains(&id) => identifier(n).map(|n| (*rev, n)),
             _ => None,
         };
         // A drawing revision cannot use the same sheet number twice. Nor can we pick
@@ -49,14 +94,20 @@ pub(super) fn report(ex: &Exchange, not_read: &mut Vec<String>) {
         if let Some(key) = link {
             numbers.entry(key).and_modify(|unique| *unique = false).or_insert(true);
         }
-        uses.entry(sheet).and_modify(|one| *one = None).or_insert(link);
+        for sheet in targets(e) {
+            uses.entry(sheet).and_modify(|one| *one = None).or_insert(link);
+            if uses.len() > MAX_SHEETS || numbers.len() > MAX_SHEETS {
+                not_read.push("drawing sheets: too many sheet usages to list them safely".into());
+                return Ok(());
+            }
+        }
     }
     let source = Source { ex, duplicates };
-    for (&id, sheet) in sheets {
-        if source.duplicates.contains(&id) {
+    for id in sheets {
+        let Some(sheet) = source.get(id) else {
             not_read.push(format!("drawing sheet #{id}: repeated record, revision and layout unresolved"));
             continue;
-        }
+        };
         let (items, revision) = match (sheet.record("REPRESENTATION"), sheet.record("DRAWING_SHEET_REVISION")) {
             (Some([_, Param::List(items), _]), Some([rev])) | (None, Some([_, Param::List(items), _, rev])) => (items.as_slice(), identifier(rev)),
             _ => (&[][..], None),
@@ -75,6 +126,7 @@ pub(super) fn report(ex: &Exchange, not_read: &mut Vec<String>) {
         let revision = revision.unwrap_or("unresolved");
         not_read.push(format!("drawing sheet #{id}, sheet revision {revision}, {drawing}, {layout}: not brought in"));
     }
+    Ok(())
 }
 
 // Never turn a truncated identifier into another sheet's number or let a label add a line.

@@ -1011,6 +1011,17 @@ pub fn parse_with(text: &str, watch: Option<&dyn Progress>) -> Result<Exchange, 
     parse_limited(text, watch, LIMITS)
 }
 
+/// Like [`parse_with`], also showing the caller each definition discarded for a repeated
+/// id. The first definition stays in the exchange. Borrow the others only as they are read
+/// so a diagnostic can record affected references without retaining their parameter trees.
+pub fn parse_with_duplicates(
+    text: &str,
+    watch: Option<&dyn Progress>,
+    discarded: &mut dyn FnMut(u64, &Entity),
+) -> Result<Exchange, Error> {
+    read_counted(text, watch, LIMITS, false, None, discarded).map(|(exchange, _)| exchange)
+}
+
 /// [`parse_with`] for compact numeric aggregates, such as IFC coordinate and index lists.
 /// Allows one parameter per two text bytes instead of four, without raising [`MAX_PARAMS`],
 /// the other absolute limits or the nesting limit. The memory estimate is doubled.
@@ -1127,7 +1138,7 @@ fn read_exchange(
     limits: Limits,
     recover: bool,
 ) -> Result<(Exchange, Recovery), Error> {
-    read_counted(text, watch, limits, recover, None)
+    read_counted(text, watch, limits, recover, None, &mut |_, _| {})
 }
 
 /// As [`parse_with_max_bytes`], charging each DATA instance to a budget shared
@@ -1145,6 +1156,7 @@ pub fn parse_counted(
         Limits::for_bytes(max_bytes),
         false,
         Some(remaining),
+        &mut |_, _| {},
     )
     .map(|(exchange, _)| exchange)
 }
@@ -1155,6 +1167,7 @@ fn read_counted(
     limits: Limits,
     recover: bool,
     mut remaining: Option<&mut usize>,
+    discarded: &mut dyn FnMut(u64, &Entity),
 ) -> Result<(Exchange, Recovery), Error> {
     let mut skipped = BTreeSet::new();
     let mut unreadable = Vec::new();
@@ -1378,7 +1391,10 @@ fn read_counted(
                     // A duplicate id is invalid; some writers emit them for geometry nobody
                     // reads. Keep the first definition and report it.
                     match ex.entities.entry(id) {
-                        Entry::Occupied(_) => ex.duplicates.push(id),
+                        Entry::Occupied(_) => {
+                            ex.duplicates.push(id);
+                            discarded(id, &Entity { records });
+                        }
                         Entry::Vacant(v) => {
                             v.insert(Entity { records });
                         }

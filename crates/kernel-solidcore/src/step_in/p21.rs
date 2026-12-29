@@ -4,7 +4,7 @@ pub use solidcore_step::p21::{Entity, Exchange, Param};
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-struct Watched(std::sync::Arc<dyn crate::watch::Watch>);
+pub(super) struct Watched(pub(super) std::sync::Arc<dyn crate::watch::Watch>);
 
 impl solidcore_step::p21::Progress for Watched {
     fn cancelled(&self) -> bool {
