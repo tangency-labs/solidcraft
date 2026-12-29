@@ -589,7 +589,22 @@ fn a_cornered_or_closed_path_is_refused() {
     );
 }
 
-/// SolidCraft's limits are the ops entry's, passed to the kernel's laws: five turns of twist
+/// solidcraft#16145: past four turns, a square twisted ten turns either way keeps its volume, the
+/// square's area times the length (every section is the square turned), and its six faces.
+#[test]
+fn ten_turns_of_twist_keep_the_volume() {
+    for turns in [10.0, -10.0] {
+        let (b, faces) = swept(&ControlledSweep {
+            twist: turns * TAU,
+            ..ControlledSweep::default()
+        });
+        let v = b.volume(1e-10).unwrap();
+        assert!((v - 4.0 * L).abs() <= 1e-7 * 4.0 * L, "{turns} turns: {v}");
+        assert_eq!(faces.walls.len(), 4, "{turns} turns: {faces:?}");
+    }
+}
+
+/// SolidCraft's limits are the ops entry's, passed to the kernel's laws: 51 turns of twist
 /// and an end scale past 0.01 to 100 are refused, though the kernel's own defaults take them.
 #[test]
 fn solidcraft_s_limits_refuse_here() {
@@ -602,7 +617,7 @@ fn solidcraft_s_limits_refuse_here() {
         );
     };
     refused(ControlledSweep {
-        twist: 5.0 * 2.0 * PI,
+        twist: 51.0 * TAU,
         ..ControlledSweep::default()
     });
     for end_scale in [0.5 * MIN_SCALE, 2.0 * MAX_SCALE] {
@@ -611,5 +626,5 @@ fn solidcraft_s_limits_refuse_here() {
             ..ControlledSweep::default()
         });
     }
-    assert_eq!(MAX_TWIST.to_bits(), (8.0 * PI).to_bits(), "four turns");
+    assert_eq!(MAX_TWIST.to_bits(), (100.0 * PI).to_bits(), "50 turns");
 }

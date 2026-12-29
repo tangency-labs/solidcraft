@@ -968,7 +968,7 @@ pub struct SweepShape {
     #[serde(default)]
     pub orientation: Option<super::types::SweepOrientationParam>,
     /// How far the profile turns about the path over its length, from none at the start: within
-    /// four turns (1440 deg) either way. Default: none.
+    /// 50 turns (18000 deg) either way. Default: none.
     #[serde(default)]
     #[schemars(with = "Option<AngleExpr>")]
     pub twist: Option<super::types::SweepTwist>,

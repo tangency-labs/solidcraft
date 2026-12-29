@@ -125,6 +125,28 @@ fn twisted_sweep_faces_follow_the_profile_curves() {
     assert!((v - 4000.0).abs() < 0.01 * 4000.0, "{v}");
 }
 
+/// #16145: a surface sweep turns past four turns, as a thread needs. A line 5 long from the
+/// path outward, swept 40 up through ten turns, is a helicoid: its area is the twist times the
+/// integral of `sqrt(r^2 + c^2)` over the line, `c` the rise per radian. It is one face, and the
+/// same one turned the other way has the same area.
+#[test]
+fn a_surface_sweep_takes_ten_turns() {
+    let mut s = setup();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "R"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [5, 0]], "ids": ["r"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let twist = 20.0 * PI;
+    let (r, c) = (5.0f64, 40.0 / twist);
+    let slant = r.det_hypot(c);
+    let want = twist * 0.5 * (r * slant + c * c * ((r + slant) / c).det_ln());
+    for (body, angle) in [("Right", "3600 deg"), ("Left", "-3600 deg")] {
+        run(&mut s, "surface.sweep", json!({"sketch": "R", "curves": ["r"], "path_sketch": "P", "path": ["up"], "twist": angle, "body_name": body}));
+        let area = measure(&s, body).area;
+        assert!((area - want).abs() < 1e-7 * want, "{body}: {area} vs {want}");
+        assert_eq!(face_names(&mut s, body).len(), 1, "{body}");
+    }
+}
+
 /// Parallel along a straight path leaning out of the profile's plane gives a sheared prism (the
 /// volume of the upright one); so does a direction, along a straight path.
 #[test]
@@ -161,7 +183,7 @@ fn hostile_sweep_options_are_refused() {
         json!({"twist": "NaN"}),
         json!({"twist": 1e300}),
         json!({"twist": "1e9 deg"}),
-        json!({"twist": "1441 deg"}),
+        json!({"twist": "18001 deg"}),
         json!({"twist": "nope"}),
         json!({"twist": [1, 2]}),
         json!({"scale": 0}),

@@ -1841,7 +1841,7 @@ impl JsonSchema for SweepOrientationParam {
 }
 
 /// A sweep's `twist`: an expression as [`AngleExpr`] reads one, with the handler's message for
-/// anything else. Whether it evaluates, and to within four turns, is the handler's to check.
+/// anything else. Whether it evaluates, and to within 50 turns, is the handler's to check.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SweepTwist(pub Expr);
 

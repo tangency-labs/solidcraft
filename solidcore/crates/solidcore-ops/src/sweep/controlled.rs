@@ -28,8 +28,8 @@ use crate::{Error, Result};
 
 /// SolidCraft's limits on a controlled sweep's laws: conventions of the app, not geometry
 /// (the kernel refuses only what has no sweep; `solidcore::sweep::stations` module docs).
-/// The most twist, four turns (radians, `8 pi`).
-pub const MAX_TWIST: f64 = 25.132_741_228_718_345;
+/// The most twist, 50 turns (radians, `100 pi`).
+pub const MAX_TWIST: f64 = 314.159_265_358_979_3;
 /// The smallest end scale (SolidCraft's).
 pub const MIN_SCALE: f64 = 0.01;
 /// The largest end scale (SolidCraft's).

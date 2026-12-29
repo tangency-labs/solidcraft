@@ -139,8 +139,10 @@ fn rail_ok(rail: &[Vec3]) -> bool {
 }
 
 impl SweepOptions {
-    /// The most twist accepted: four turns (radians).
-    pub const MAX_TWIST: f64 = 4.0 * std::f64::consts::TAU;
+    /// The most twist accepted: 50 turns (radians). A twisted sweep is skinned through one section
+    /// per degree it turns, and at most 2048 of them, so past 5.7 turns the sections stand farther
+    /// apart: at 50 turns the volume is 2e-6 of itself off, at 100 it would be 2e-5.
+    pub const MAX_TWIST: f64 = 50.0 * std::f64::consts::TAU;
     /// The smallest end scale accepted.
     pub const MIN_SCALE: f64 = 0.01;
     /// The largest end scale accepted.
@@ -167,7 +169,7 @@ impl SweepOptions {
     /// [`KernelError::Invalid`] naming the option out of range.
     pub fn check(&self) -> Result<(), KernelError> {
         if !(self.twist.is_finite() && self.twist.abs() <= Self::MAX_TWIST) {
-            return Err(KernelError::Invalid("the sweep twist must be within four turns (1440 deg)".into()));
+            return Err(KernelError::Invalid("the sweep twist must be within 50 turns (18000 deg)".into()));
         }
         if !(self.scale.is_finite() && (Self::MIN_SCALE..=Self::MAX_SCALE).contains(&self.scale)) {
             return Err(KernelError::Invalid("the sweep end scale must be between 0.01 and 100".into()));
