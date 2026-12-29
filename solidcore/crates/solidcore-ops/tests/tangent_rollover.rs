@@ -12064,3 +12064,155 @@ fn a_rim_is_not_rounded_into_a_leg_with_a_sharp_foot() {
     let sharp = rim_past_a_leg(143.0, 0.0, 2.0);
     assert!(sharp.is_err(), "{sharp:?}");
 }
+
+/// A convex round can consume the small circular face beside its edge altogether. Its
+/// support is then the larger cylinder beyond the smooth seam, not the small cylinder's
+/// folded offset.
+mod round_consumes_small_arc {
+    use super::*;
+    use solidcore::curve::curve::Curve as KCurve;
+    use solidcore::math::Point3;
+    use solidcore::primitive::api_curves::{create_arc, create_line_segment};
+    use solidcore::sweep::api_brep::create_linear_sweep;
+
+    fn small_height() -> f64 {
+        // Internal tangency: the centres are 20 - 3 apart, their x difference 12 - 2.5.
+        (17.0_f64.powi(2) - 9.5_f64.powi(2)).sqrt()
+    }
+
+    fn wall_end() -> f64 {
+        small_height() + (3.0_f64.powi(2) - 2.5_f64.powi(2)).sqrt()
+    }
+
+    fn part(scale: f64) -> Body {
+        common::built(|k| {
+            let h = small_height();
+            let join = det::atan2(h, -9.5);
+            let end = det::atan2(wall_end() - h, -2.5);
+            let p = |x: f64, y: f64| Point3::new(scale * x, scale * y, 0.0);
+            let curves = [
+                KCurve::from(create_line_segment(p(0.0, 0.0), p(32.0, 0.0))?),
+                KCurve::from(create_arc(
+                    p(12.0, 0.0),
+                    20.0 * scale,
+                    0.0,
+                    join.to_degrees(),
+                )?),
+                KCurve::from(create_arc(
+                    p(2.5, h),
+                    3.0 * scale,
+                    join.to_degrees(),
+                    end.to_degrees(),
+                )?),
+                KCurve::from(create_line_segment(p(0.0, wall_end()), p(0.0, 0.0))?),
+            ];
+            let refs: Vec<Option<&KCurve>> = curves.iter().map(Some).collect();
+            create_linear_sweep(k, &refs, solidcore::Vec3::Z, 6.0 * scale, true)
+        })
+    }
+
+    /// Green's theorem: an arc (cx + r cos t, cy + r sin t) contributes
+    /// [r² (b-a) + cx r (sin b-sin a) - cy r (cos b-cos a)] / 2 to its area.
+    /// All straight edges lie on the coordinate axes and contribute zero.
+    fn arc(cx: f64, cy: f64, r: f64, a: f64, b: f64) -> f64 {
+        0.5 * (r * r * (b - a) + cx * r * (det::sin(b) - det::sin(a))
+            - cy * r * (det::cos(b) - det::cos(a)))
+    }
+
+    fn initial_volume() -> f64 {
+        let h = small_height();
+        let join = det::atan2(h, -9.5);
+        let end = det::atan2(wall_end() - h, -2.5);
+        6.0 * (arc(12.0, 0.0, 20.0, 0.0, join) + arc(2.5, h, 3.0, join, end))
+    }
+
+    fn volume_after(r: f64) -> f64 {
+        // After the small arc is consumed, the new centre is (r, y): it is r from
+        // x=0 and 20-r from (12,0), hence y²=(20-r)²-(12-r)². The new outline
+        // is the R20 arc from 0 to t=atan2(y,r-12), the Rr arc from t to pi,
+        // and the two axis segments. Six times its Green integral is, for r=4,
+        // 3228.647115435720 mm³ (the input is 3232.798031850659 mm³).
+        let y = ((20.0 - r).powi(2) - (12.0 - r).powi(2)).sqrt();
+        let t = det::atan2(y, r - 12.0);
+        6.0 * (arc(12.0, 0.0, 20.0, 0.0, t) + arc(r, y, r, t, PI))
+    }
+
+    fn check(b: &Body, want: f64) {
+        let (_, brep) = common::kernel_copy(b);
+        assert!(solidcore::topology::brep::p2::is_manifold_solid(&brep).unwrap());
+        let report = b.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{report}");
+        let got = b.volume(1e-9).unwrap();
+        assert!((got - want).abs() < 1e-6, "volume {got}, expected {want}");
+    }
+
+    #[test]
+    fn larger_round_builds_at_two_sizes_and_turned() {
+        fixes();
+        for (scale, turned) in [(1.0, false), (2.0, false), (1.0, true)] {
+            let b = part(scale);
+            let mut pick = [0.0, scale * wall_end(), scale * 3.0];
+            if turned {
+                // A quarter turn about y, translated: the extrusion no longer follows z.
+                b.transform(&[
+                    [0.0, 0.0, -1.0, 0.0],
+                    [0.0, 1.0, 0.0, 0.0],
+                    [1.0, 0.0, 0.0, 0.0],
+                    [40.0, -10.0, 25.0, 1.0],
+                ])
+                .unwrap();
+                pick = [pick[2] + 40.0, pick[1] - 10.0, 25.0 - pick[0]];
+            }
+            // Rebuild the input through the same record boundary as a saved design.
+            let (record, _) = b.to_record().unwrap();
+            let (b, _) = Body::from_record(&record, true).unwrap();
+            check(&b, initial_volume() * scale.powi(3));
+            let e = edge_at(&b, pick);
+            blend(&b, Blend::Round, &[e], &[4.0 * scale], &[], Corners::Filled).unwrap();
+            check(&b, volume_after(4.0) * scale.powi(3));
+            // The consumed face is replaced, not retained as a folded or zero-area sliver.
+            let (record, _) = b.to_record().unwrap();
+            assert_eq!(record.faces.len(), 6);
+            let (rebuilt, _) = Body::from_record(&record, true).unwrap();
+            check(&rebuilt, volume_after(4.0) * scale.powi(3));
+        }
+    }
+
+    #[test]
+    fn offset_tangency_and_collapse_do_not_stop_the_roll_onto_the_large_arc() {
+        fixes();
+        // At 2.75 the old offset circle only touches the wall's offset line; at 3
+        // it collapses to its axis. Neither is a singularity of the actual new supports.
+        for r in [2.75, 3.0] {
+            let b = part(1.0);
+            let e = edge_at(&b, [0.0, wall_end(), 3.0]);
+            blend(&b, Blend::Round, &[e], &[r], &[], Corners::Filled).unwrap();
+            check(&b, volume_after(r));
+        }
+    }
+
+    #[test]
+    fn nearest_existing_round_and_round_on_small_arc_keep_their_volume() {
+        fixes();
+        // The old offsets stop meeting at r=2.75: |r-2.5|=3-r. Just below
+        // that, the existing rollover already builds on the R20 support, unchanged.
+        // At r=1 the contact still lies on the small arc, before the smooth seam.
+        for r in [2.74, 1.0] {
+            let b = part(1.0);
+            let e = edge_at(&b, [0.0, wall_end(), 3.0]);
+            blend(&b, Blend::Round, &[e], &[r], &[], Corners::Filled).unwrap();
+            let want = if r > 2.0 {
+                volume_after(r)
+            } else {
+                let h = small_height();
+                let y = h + ((3.0 - r).powi(2) - (r - 2.5).powi(2)).sqrt();
+                let t = det::atan2(y - h, r - 2.5);
+                let join = det::atan2(h, -9.5);
+                6.0 * (arc(12.0, 0.0, 20.0, 0.0, join)
+                    + arc(2.5, h, 3.0, join, t)
+                    + arc(r, y, r, t, PI))
+            };
+            check(&b, want);
+        }
+    }
+}
