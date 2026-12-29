@@ -19,7 +19,12 @@
 //! extreme inside a tolerance is found as well as one at its ends. The division stops at a
 //! documented amount of work, and what is not proved by then is reported as not proved.
 //!
+//! [`Chain::project`] gives the signed linear equation near a working position, in terms of
+//! the physical inputs that drive the chain. It gives no bound on the nonlinear remainder.
+//!
 //! Deviations: none (no upstream counterpart). No recursion.
+
+pub mod projection;
 
 use std::collections::BinaryHeap;
 
@@ -750,6 +755,7 @@ impl Chain {
 
 #[cfg(test)]
 mod tests {
+    use super::projection::{Coordinate, ProjectionError, Unit};
     use super::*;
     use std::f64::consts::{FRAC_PI_2, PI};
 
@@ -817,6 +823,177 @@ mod tests {
         for (effect, exact) in along_x.by_input.iter().zip([1.0, -4.0, 0.0]) {
             assert!((effect.mid() - exact).abs() < 1e-14, "{effect:?}: {exact}");
         }
+    }
+
+    fn coordinate(id: &str, unit: Unit, value: f64) -> Coordinate<&str> {
+        Coordinate {
+            id,
+            unit,
+            value,
+            scale: 1.0,
+        }
+    }
+
+    #[test]
+    fn projection_keeps_the_two_arms_and_the_turn_in_their_own_units() {
+        let arms = two_arms();
+        let at = [
+            coordinate("first", Unit::Millimetre, 3.0),
+            coordinate("knee", Unit::Radian, FRAC_PI_2),
+            coordinate("second", Unit::Millimetre, 4.0),
+        ];
+        let line = arms.project(Measure::Distance, &at).unwrap();
+        let reading = arms
+            .effects(Measure::Distance, &at.map(|c| c.value))
+            .unwrap();
+        assert_eq!(line.value, reading.value);
+        assert_holds(line.value, 5.0, 1e-13);
+        // 5 - (0.6 × 3 + 0.8 × 4 - 2.4 × π/2) = 1.2π mm.
+        assert_holds(line.constant, 1.2 * PI, 1e-12);
+        assert_eq!(line.terms.len(), 3);
+        let mut sum = line.constant;
+        for ((term, input), slope) in line.terms.iter().zip(at).zip([0.6, -2.4, 0.8]) {
+            assert_eq!(
+                (term.id, term.unit, term.at),
+                (input.id, input.unit, input.value)
+            );
+            assert_holds(term.coefficient, slope, 1e-13);
+            sum = sum.add_ulp(term.coefficient.mul_ulp(Ivl::from(term.at)));
+        }
+        assert_holds(sum, 5.0, 1e-12);
+        let evaluate = |angle: f64| {
+            line.evaluate(|&id, unit| match (id, unit) {
+                ("second", Unit::Millimetre) => Some(4.0),
+                ("knee", Unit::Radian) => Some(angle.to_radians()),
+                ("first", Unit::Millimetre) => Some(3.0),
+                _ => None,
+            })
+        };
+        assert_eq!(evaluate(90.0), Some(reading.value));
+        assert_holds(evaluate(91.0).unwrap(), 5.0 - 2.4 * PI / 180.0, 1e-12);
+    }
+
+    #[test]
+    fn projection_counts_a_shared_input_once_and_keeps_the_reference_offset() {
+        let wall = Link::Fixed(Rigid3 {
+            shift: Vec3::X * 7.0,
+            ..Rigid3::IDENTITY
+        });
+        let path = chain(
+            &[wall, shift(X, 0), shift(-X, 0), shift(X, 1), shift(X, 2)],
+            3,
+        );
+        let inside = coordinate("inside", Unit::Millimetre, 12.0);
+        let width = coordinate("width", Unit::Millimetre, 12.0);
+        // The shared interior dimension cancels. The same width drives two
+        // coordinates, one to the far wall and one back to the midplane.
+        let at = [
+            inside,
+            width,
+            Coordinate {
+                scale: -0.5,
+                ..width
+            },
+        ];
+        for (axis, sign) in [(X, 1.0), (-X, -1.0)] {
+            let measure = Measure::Along(axis);
+            let line = path.project(measure, &at).unwrap();
+            assert_eq!(line.terms.len(), 2);
+            assert_eq!(line.terms[0].id, "inside");
+            assert_holds(line.terms[0].coefficient, 0.0, 1e-13);
+            assert_eq!(line.terms[1].id, "width");
+            assert_holds(line.terms[1].coefficient, 0.5 * sign, 1e-13);
+            assert_holds(line.constant, 7.0 * sign, 1e-12);
+            for w in [12.0, 12.2] {
+                let original = path.effects(measure, &[12.0, w, -w / 2.0]).unwrap();
+                let projected = line
+                    .evaluate(|&id, _| match id {
+                        "width" => Some(w),
+                        "inside" => Some(12.0),
+                        _ => None,
+                    })
+                    .unwrap();
+                assert_holds(original.value, sign * (7.0 + w / 2.0), 1e-12);
+                assert_holds(projected, sign * (7.0 + w / 2.0), 1e-12);
+            }
+        }
+    }
+
+    #[test]
+    fn projection_follows_the_working_position_of_a_tilting_arm() {
+        // A right-handed turn about Y carries X towards -Z.
+        let arm = chain(&[turn(Y, 0), shift(X, 1)], 2);
+        for (angle, slope, height) in [(0.0, -100.0, 0.0), (FRAC_PI_2, 0.0, -100.0)] {
+            let at = [
+                coordinate("pitch", Unit::Radian, angle),
+                coordinate("arm", Unit::Millimetre, 100.0),
+            ];
+            let measure = Measure::Along(Z);
+            let values = [angle, 100.0];
+            let line = arm.project(measure, &at).expect("projection");
+            let original = arm.effects(measure, &values).expect("effects");
+            let end = arm.placements(&values).expect("placements")[1].shift;
+            let projected = line
+                .evaluate(|&id, _| match id {
+                    "pitch" => Some(angle),
+                    "arm" => Some(100.0),
+                    _ => None,
+                })
+                .expect("both physical inputs");
+            // At the working position the projection must preserve both original bounds.
+            assert_eq!(projected, original.value);
+            assert!(projected.lo <= end.z && end.z <= projected.hi);
+            assert!((end.z - height).abs() < 1e-12);
+            assert!((line.terms[0].coefficient.mid() - slope).abs() < 1e-12);
+        }
+    }
+
+    #[test]
+    fn projection_refuses_an_undefined_direction_and_inconsistent_inputs() {
+        let size = coordinate("size", Unit::Millimetre, 2.0);
+        let path = chain(&[shift(X, 0), shift(-X, 1)], 2);
+        assert_eq!(
+            path.project(Measure::Distance, &[size, size]),
+            Err(ProjectionError::Chain(ChainError::NoDirection))
+        );
+        let along = Measure::Along(X);
+        let line = path.project(along, &[size, size]).unwrap();
+        assert_eq!(line.terms.len(), 1);
+        assert_holds(line.terms[0].coefficient, 0.0, 1e-13);
+        assert_eq!(line.evaluate(|_, _| None), None);
+        assert_eq!(line.evaluate(|_, _| Some(f64::NAN)), None);
+        assert_eq!(
+            path.project(along, &[size, Coordinate { value: 3.0, ..size }]),
+            Err(ProjectionError::ConflictingInput(1))
+        );
+        let mixed = chain(&[shift(X, 0), turn(Z, 0)], 1);
+        assert_eq!(
+            mixed.project(along, &[size]),
+            Err(ProjectionError::WrongUnit(0))
+        );
+        assert!(matches!(
+            path.project(along, &[size]),
+            Err(ProjectionError::Chain(ChainError::InputCount { .. }))
+        ));
+        let bad = Coordinate {
+            scale: f64::INFINITY,
+            ..size
+        };
+        assert_eq!(
+            path.project(along, &[size, bad]),
+            Err(ProjectionError::Chain(ChainError::BadInput(1)))
+        );
+        // Both coordinates are finite at zero, but their summed slope overflows.
+        let twice = chain(&[shift(X, 0), shift(X, 1)], 2);
+        let scaled = Coordinate {
+            value: 0.0,
+            scale: f64::MAX,
+            ..size
+        };
+        assert_eq!(
+            twice.project(along, &[scaled, scaled]),
+            Err(ProjectionError::Chain(ChainError::NotFinite))
+        );
     }
 
     /// 100 cos a over ±1°: the highest is 100 at a = 0, inside; the lowest is 100 cos 1° at an end.
