@@ -19,7 +19,7 @@ use solidcraft_kernel_services::brep::eval::CurveEval;
 use solidcraft_kernel_services::brep::form;
 
 use super::read::{Carried, Read, Reader, Used, named, refused};
-use super::{P3, along, dot, sub};
+use super::{P3, along, dot, sub, unit};
 use crate::Result;
 
 /// A vertex's tolerance over how far it lies off its edge's end: the kernel holds a vertex's gap
@@ -247,9 +247,11 @@ impl<'r, 'm> Loose<'r, 'm> {
                 let (curve, interval, _) = r.bounded(carried, interval)?;
                 (curve, interval)
             }
-            // The line between its vertices, each at the nearest point of it.
-            (Some(Carried::Line { origin, direction: d }), None) => {
-                let [start, end] = ends.map(|p| along(origin, d, dot(sub(p, origin), d) / dot(d, d)));
+            // The line between its vertices, each at the nearest point of it. Its speed doesn't count
+            // here, and the square of a very long or short direction is not finite or nothing.
+            (Some(Carried::Line { origin, direction }), None) => {
+                let d = unit(direction).ok_or_else(|| refused("an edge on a line without a direction"))?;
+                let [start, end] = ends.map(|p| along(origin, d, dot(sub(p, origin), d)));
                 (Curve::Line { start, end }, [0.0, 1.0])
             }
             (Some(_), None) => return Err(refused("an edge without its parameters, on a curve that is not a line")),

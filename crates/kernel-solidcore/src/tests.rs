@@ -3969,6 +3969,34 @@ fn a_coil_a_hair_through_a_rods_wall_joins_to_it_and_one_outside_is_never_lost()
     }
 }
 
+/// #38456: a ball inside a coil that reaches 1.6e-5 to 2.4e-5 into its wire, along a sliver of less
+/// than 1e-8 mm³. Only an arc of the sliver's rim is found at some of these depths, and the ball or
+/// the coil came back whole as what the two share. Each combine is right or refused.
+#[test]
+fn a_ball_that_touches_a_coil_never_comes_back_whole_as_what_they_share() {
+    let section = Region2 { outer: Loop2::circle(Vec2::new(-8.870478707027642, 7.406703785568259), 1.6521721908887108), holes: vec![] };
+    let level = Plane { origin: Vec3::Z, x: Vec3::X, y: Vec3::Y };
+    let coil = sweep_helix(&level, &section, Vec3::ZERO, Vec3::Z, 1.7445469970198157, 1.074).unwrap();
+    let volume = |b: &Option<Body>| b.as_ref().map_or(0.0, |b| measure(b).unwrap().volume);
+    let wire = measure(&coil).unwrap().volume;
+    for more in [-4e-6, -2e-6, 0.0, 2e-6, 4e-6] {
+        let radius = 9.904 + more;
+        let ball = sphere(Vec3::new(0.0, 0.0, 1.8171456990830435), radius).unwrap();
+        let round = 4.0 / 3.0 * PI * radius * radius * radius;
+        for (what, a, b, op, want) in [
+            ("shared, ball first", &ball, &coil, BoolOp::Intersect, 0.0),
+            ("shared, coil first", &coil, &ball, BoolOp::Intersect, 0.0),
+            ("ball less coil", &ball, &coil, BoolOp::Cut, round),
+            ("coil less ball", &coil, &ball, BoolOp::Cut, wire),
+        ] {
+            if let Ok(made) = boolean(a, b, op) {
+                let got = volume(&made);
+                assert!((got - want).abs() < 1e-4, "{what}, radius {radius}: {got} for {want}");
+            }
+        }
+    }
+}
+
 /// Issue #23809: a coil whose section has an edge on the axis (a 4 x 2 rectangle from the axis
 /// out, pitch 8, 3 turns) was refused with "SMLib failed (status 1001)". It builds, its walls
 /// meeting along the axis, with Pappus' volume `2 pi * 3 * 8 * 2 = 96 pi` (the geometry is

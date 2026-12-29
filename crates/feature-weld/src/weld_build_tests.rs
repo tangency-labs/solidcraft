@@ -8846,7 +8846,7 @@ fn a_fillet_beside_a_hole_that_reaches_a_little_under_the_web_is_built() {
 /// - a hole of radius 8.83 round the joint's own end takes sqrt(8.83^2 - (11.105 - 9.062)^2) = 8.59 of
 ///   its 400.
 ///
-/// A plate that is narrower than the leg all along is refused as it was: nothing opens its joint.
+/// A plate that is narrower than the leg all along, which nothing opens, takes the size that fits, and says so.
 #[test]
 fn a_fillet_past_two_holes_or_up_to_one_at_its_end_is_built() {
     use crate::weld_fillet::FilletNotice::StopsAtGap;
@@ -8886,24 +8886,45 @@ fn a_fillet_past_two_holes_or_up_to_one_at_its_end_is_built() {
         assert!(!got.notices.iter().any(under), "{:?}", got.notices);
     }
 
-    if let Ok(narrow) = build(6.7, 50.0, 5.14, 11.06, 9.0, &[]) {
-        assert!(narrow.notices.iter().any(|n| !matches!(n, WeldNotice::PathLength { .. })), "{:?}", narrow.notices);
-        assert!(volume_of(&narrow.bodies) < 0.5 * 5.14 * 5.14 * 99.0);
-    }
+    // no hole, but a plate that ends 2.3 from the web: the size that fits, all along the web, and said so
+    let narrow = build(6.7, 50.0, 5.14, 11.06, 9.0, &[]).unwrap();
+    assert!((volume_of(&narrow.bodies) - 0.5 * 2.3 * 2.3 * 100.0).abs() < 0.5, "{}", volume_of(&narrow.bodies));
+    let smaller = |n: &WeldNotice| matches!(n, WeldNotice::SizeReduced { share } if (share - 2.3 / 5.14).abs() < 1e-3);
+    assert!(narrow.notices.iter().any(smaller), "{:?}", narrow.notices);
 }
 
 /// The end of a stretch whose legs lie on their faces from 37.3 on is found to `END_FIT`, 0.05 of it kept
 /// free; and the search ends on a stretch so long that no number lies between two 0.01 apart.
 #[test]
 fn the_search_for_where_the_legs_lie_ends_on_any_length() {
+    let pulled_far_in = |at: f64, way: f64, far: f64, holds: &dyn Fn(f64) -> bool| {
+        super::pulled_far_in_each(&[(at, way, far)], |asked| asked.iter().map(|&t| holds(t)).collect()).pop().unwrap()
+    };
     let from = |start: f64| move |t: f64| t >= start;
-    let end = super::pulled_far_in(0.0, 1.0, 100.0, from(37.3)).unwrap();
+    let end = pulled_far_in(0.0, 1.0, 100.0, &from(37.3)).unwrap();
     assert!((37.25..=37.26).contains(&end), "{end}");
-    let end = super::pulled_far_in(100.0, -1.0, 0.0, |t| t <= 62.7).unwrap();
+    let end = pulled_far_in(100.0, -1.0, 0.0, &|t| t <= 62.7).unwrap();
     assert!((62.74..=62.75).contains(&end), "{end}");
-    let end = super::pulled_far_in(0.0, 1.0, 1e18, from(3.3e17)).unwrap();
+    let end = pulled_far_in(0.0, 1.0, 1e18, &from(3.3e17)).unwrap();
     assert!((end - 3.3e17).abs() < 1e3, "{end}");
-    assert_eq!(super::pulled_far_in(0.0, 1.0, 1e18, |_| false), None);
+    assert_eq!(pulled_far_in(0.0, 1.0, 1e18, &|_| false), None);
+}
+
+/// Many ends pulled in together stop where each one alone does: at a step, between two, or nowhere.
+#[test]
+fn ends_pulled_in_together_stop_where_each_alone_does() {
+    let ends = [(0.0, 1.0, 50.0), (100.0, -1.0, 50.0), (0.0, 1.0, 0.7), (200.0, 1.0, 250.0), (300.0, 1.0, 350.0)];
+    // (legs lie from 3.3 on, up to 99.8, from 200 on; nowhere past 300)
+    let holds = |t: f64| (3.3..=99.8).contains(&t) || (200.0..290.0).contains(&t);
+    let together = super::pulled_in_each(&ends, |asked| asked.iter().map(|&t| holds(t)).collect());
+    let alone: Vec<Option<f64>> = ends.iter().map(|&(at, way, middle)| super::pulled_in(at, way, middle, holds)).collect();
+    assert_eq!(together, alone);
+    for (found, want) in together.into_iter().zip([Some(3.25), Some(99.85), None, Some(200.0), None]) {
+        match (found, want) {
+            (Some(found), Some(want)) => assert!((found - want).abs() < 0.011, "{found}, not {want}"),
+            (found, want) => assert_eq!(found, want),
+        }
+    }
 }
 
 /// The block from `lo` to `hi` less the block from `cut_lo` to `cut_hi`.
@@ -13618,6 +13639,39 @@ fn passes_set_on_a_fillet_with_a_rounded_end_are_laid() {
         let got = laid.bodies.iter().map(|b| b.volume_at(1e-9).unwrap()).sum::<f64>();
         assert!((got - want).abs() <= 1e-3 * want, "{first}, {last:?}: passes {got}, by hand {want}");
     }
+}
+
+/// The passes laid on a straight joint are known to be of one bead, so no two of them are intersected; and they
+/// share nothing, with rounded ends as well, where the kernel finds none of any pair in another. Two beads that
+/// cross are not known so, and are joined.
+#[test]
+fn the_passes_of_a_bead_are_known_to_lie_apart() {
+    let web = block([-4.0, -20.0, 8.0], [4.0, 20.0, 40.0]);
+    let base = block([-30.0, -20.0, 0.0], [30.0, 20.0, 8.0]);
+    let (w, b) = ([-4.0, -5.0, 20.0], [-20.0, -5.0, 8.0]);
+    let line = vec![face("web", face_at(&web, [-1.0, 0.0, 0.0], w), w), face("base", face_at(&base, UP, b), b)];
+    let parts = [("web", &web), ("base", &base)];
+    for ends in ["square", "rounded"] {
+        let s = saved("fillet", &[("z", 8.0)], vec![("line", line.clone())], |s| {
+            (s.face, s.size_by_leg, s.ends) = ("flat".into(), true, ends.into());
+            (s.passes_shown, s.passes) = (true, vec![1, 2]);
+        });
+        super::asked_once(&parts, || {
+            let passes = build_weld(&s, &parts).unwrap().bodies;
+            assert_eq!(passes.len(), 3, "{ends}");
+            for (i, j) in [(0, 1), (0, 2), (1, 2)] {
+                let of = [i, j].map(|k| super::bead_of(&passes[k]));
+                assert!(of[0].is_some() && of[0] == of[1], "{ends}: {i}, {j}");
+                let (shared, least) = (super::shared_volume(&passes[i], &passes[j]), passes[i].volume_at(1e-9).unwrap());
+                assert!(shared < 1e-4 * least, "{ends}: {i}, {j} share {shared} of {least}");
+            }
+            assert!(super::bead_of(&web).is_none(), "{ends}");
+        });
+    }
+    // two bars of 10 x 2 x 2 across each other: one body of 40 + 40 - 8
+    let bars = vec![block([-5.0, -1.0, 0.0], [5.0, 1.0, 2.0]), block([-1.0, -5.0, 0.0], [1.0, 5.0, 2.0])];
+    let one = super::crossings_joined(bars);
+    assert!(one.len() == 1 && (one[0].volume_at(1e-9).unwrap() - 72.0).abs() < 1e-6);
 }
 
 /// #24180 W6 (target 0.1 s a weld): one weld built with its passes and without, best of three,

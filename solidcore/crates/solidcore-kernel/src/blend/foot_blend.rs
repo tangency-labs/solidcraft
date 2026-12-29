@@ -1973,7 +1973,7 @@ impl FootBlend {
     /// the fit tolerance the search adds). That the support has no other point there, outside
     /// the box, is proved over the span ([`FootBlend::sheets_clear`]), as the turns are
     /// ([`FootBlend::turn_pieces`]); this reads one station. `None` where it is not proved: a
-    /// support with no form, a foot on the wrong side ([`FootBlend::faces_bead`]), or a turn not
+    /// support with no form or one not near it ([`ProofSupport`]), a foot on the wrong side ([`FootBlend::faces_bead`]), or a turn not
     /// enclosed.
     ///
     /// [`other_face_bound`]: crate::surface::procedural_blend::bead::other_face_bound
@@ -1998,7 +1998,7 @@ impl FootBlend {
             if self.is_plane(i) {
                 continue;
             }
-            let Some(form) = ProofSupport::of(k, &side.surface)? else {
+            let Some(form) = ProofSupport::of(k, &side.surface)?.filter(|form| form.near) else {
                 return Ok(None);
             };
             let Some(toe) = form.place(k, foot, None)? else {
@@ -2022,7 +2022,8 @@ impl FootBlend {
     /// `pieces` of a span ([`BoundPiece::turns`]; the enclosure of
     /// [`FootBlend::station_turns`] with the leader's parameter over the piece), and proves
     /// that no other part of a support comes into the corner between the feet
-    /// ([`FootBlend::sheets_clear`]). A plane is skipped: its section is its tangent. The
+    /// ([`FootBlend::sheets_clear`]). A plane is skipped: its section is its tangent. A support
+    /// whose form is not near it ([`ProofSupport`]) is not proved. The
     /// first support on which either is not proved, or `None`.
     ///
     /// # Errors
@@ -2039,6 +2040,9 @@ impl FootBlend {
         use crate::blend::fillet_section::certificate::curve_derivs_over_about;
         let [leg1, leg2] = legs;
         let reach = leg1.max(leg2);
+        if let Some(i) = forms.iter().position(|form| !form.near) {
+            return Ok(Some(i));
+        }
         pieces.sort_by(|a, b| a.from.total_cmp(&b.from));
         let mut rounds: [Vec<SectionRound>; 2] = [Vec::new(), Vec::new()];
         for piece in pieces.iter_mut() {
@@ -9114,6 +9118,98 @@ mod tests {
         (blend, [lo, hi])
     }
 
+    /// A web standing on a round of radius 2 mm, square to it at the middle of its section: how far
+    /// the round's section turns round the foot is read on its net only where the net lies within
+    /// the bead's fit tolerance of the round (0.01 mm). Stated within 1 micrometre or just at the
+    /// tolerance it is read, stated within 0.02 mm it is not, at one station and over a span.
+    #[test]
+    fn a_round_s_turns_are_read_only_on_a_net_near_it() {
+        use super::WELD_FIT_TOLERANCE;
+        use super::{leader_of, normal_at, BoundPiece, FootBlend, ProofSupport};
+        use crate::blend::fillet_section::certificate::NurbsCurve;
+        use crate::curve::curve::Curve;
+        use crate::geom::extent1d::Extent1d;
+        use crate::geom::vector3d::Vec3;
+        use crate::nurbs::b_spline_surface_n_lib::p2::EvaluateFlags;
+        use crate::primitive::api_curves::create_line_segment;
+        use crate::surface::plane::Plane;
+        use crate::surface::surface::Surface;
+        for (bound, is_read) in [(1e-3, true), (WELD_FIT_TOLERANCE, true), (0.02, false)] {
+            let (k, round) = crate::surface::extend::test_support::round_blend_within(bound);
+            assert!(round.bound() == bound, "{} for {bound}", round.bound());
+            let round = Surface::from(round);
+            let domain = round.natural_uv_domain_with_nurb(&k).unwrap();
+            let (lo, hi) = (domain.min(), domain.max());
+            // (u runs along the round, v across it)
+            let v = 0.5 * (lo.y + hi.y);
+            let at = |u: f64| {
+                let d = round
+                    .evaluate(&k, Point2::new(u, v), 1, 1, EvaluateFlags::default())
+                    .unwrap();
+                (d[0][0], d[0][1])
+            };
+            let ((from, across), (to, _)) = (at(lo.x), at(hi.x));
+            let tangent = (to - from).unitize().unwrap();
+            let up = normal_at(&k, &round, Point2::new(lo.x, v))
+                .unwrap()
+                .unwrap();
+            let web = Surface::from(Plane::from_normal(from, up.cross(tangent)));
+            let origin = Point2::new(0.0, 0.0);
+            let web_normal = normal_at(&k, &web, origin).unwrap().unwrap();
+            // towards the round's axis, the side its section curves to: a corner under a right angle
+            let axis = Vec3::new(0.0, 2.0, 2.0) - Vec3::new(0.0, from.y, from.z);
+            let side = |n: Vec3, into: Vec3| {
+                if n.cross(tangent).dot(into) < 0.0 {
+                    -1.0
+                } else {
+                    1.0
+                }
+            };
+            let sides = [side(up, across), side(web_normal, axis)];
+            let leader = leader_of(&Curve::from(create_line_segment(from, to).unwrap())).unwrap();
+            let (knots, _) = leader.knots(None).unwrap();
+            let (a, b) = (*knots.first().unwrap(), *knots.last().unwrap());
+            let interval = Extent1d::from_min_max(a, b);
+            let blend =
+                FootBlend::from_parts(leader, interval, [Some(round), Some(web)], sides).unwrap();
+            let legs = [0.5, 0.5];
+            let station = blend.station(&k, 0.5 * (a + b), legs, None).unwrap();
+            let turns = blend.station_turns(&k, &station).unwrap();
+            assert_eq!(turns.is_some(), is_read, "net within {bound}: {turns:?}");
+            if let Some([[towards, away], web]) = turns {
+                assert!(towards.max(away) > 0.0, "a round's section turns");
+                assert_eq!(web, [0.0; 2], "a plane's does not");
+            }
+            let forms = blend.proof_forms(&k).unwrap();
+            let [Some(first), Some(second)] = &forms else {
+                panic!("a round and a plane have forms");
+            };
+            let over = NurbsCurve::of(&blend.leader).unwrap();
+            let near = |by: f64| {
+                let t = a + (0.5 + by) * (b - a);
+                blend.station(&k, t, legs, Some(&station)).unwrap()
+            };
+            let (from, to) = (near(-0.01), near(0.01));
+            let path = |i: usize, form: &ProofSupport| {
+                let (leg, feet) = (Ivl::from(legs[i]), [from.feet[i], to.feet[i]]);
+                let proved = FootBlend::prove_piece(
+                    &k, form, &over, from.t, to.t, leg, feet[0], feet[1], &mut None,
+                );
+                let (.., path) = proved.unwrap().expect("the foot is proved over the span");
+                path
+            };
+            let mut pieces = [BoundPiece {
+                from: from.t,
+                to: to.t,
+                paths: [path(0, first), path(1, second)],
+                turns: [[0.0; 2]; 2],
+            }];
+            let unread = blend.turn_pieces(&k, [first, second], &over, legs, &mut pieces);
+            let expected = (!is_read).then_some(0);
+            assert_eq!(unread.unwrap(), expected, "net within {bound}");
+        }
+    }
+
     /// How many of the polls `run` makes of the kernel's cancel token are this operation's
     /// own: `run` is stopped at each of its polls in turn, and those that stop it as
     /// cancelled by `OP` are counted. Uncancelled, `run` has to pass.
@@ -9605,11 +9701,18 @@ fn fixed(v: Vec3) -> crate::blend::fillet_section::series::V3<Ivl> {
 /// A support's NURBS form, for the feet's proof: its data, the surface over it (to place a
 /// foot on the form, whose parameters differ from an analytic support's own), its natural
 /// domain, and its period in u and v where it is periodic.
+///
+/// The form of a procedural blend is its net, which lies within its bound of the face. `near`
+/// says that this is at most the bead's own fit tolerance ([`WELD_FIT_TOLERANCE`]): an arc
+/// proved clear of the net is then clear of the face to within the net's bound, no more than the
+/// bead itself is made to. Every other form is near its surface (a ball patch's net lies on its
+/// ball to rounding).
 struct ProofSupport {
     cn: crate::blend::fillet_section::station::Nurbs,
     form: Surface,
     domain: Extent2d,
     period: [Option<f64>; 2],
+    near: bool,
 }
 
 impl ProofSupport {
@@ -9617,6 +9720,11 @@ impl ProofSupport {
     fn of(k: &Kernel, surface: &Surface) -> Result<Option<Self>> {
         use crate::blend::fillet_section::station::{as_b_spline, Nurbs};
         use crate::nurbs::b_spline_surface::SurfParamType;
+        use crate::surface::surface::SurfaceKind;
+        let near = match surface.kind_with_nurb(k)? {
+            SurfaceKind::ProceduralBlend(blend) => blend.bound() <= WELD_FIT_TOLERANCE,
+            _ => true,
+        };
         let Some(b) = as_b_spline(k, surface)? else {
             return Ok(None);
         };
@@ -9635,6 +9743,7 @@ impl ProofSupport {
             form,
             domain,
             period,
+            near,
         }))
     }
 
