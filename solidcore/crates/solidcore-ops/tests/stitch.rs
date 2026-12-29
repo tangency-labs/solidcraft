@@ -3,9 +3,9 @@
 
 use solidcore_ops::boolean::union_all;
 use solidcore_ops::stitch::{
-    edges_on_shared_edges, gather, open_edges, open_edges_on_each_other, sew, stitch,
-    stitch_sheets, stitch_two_sided,
+    edges_on_shared_edges, gather, open_edges, sew, stitch, stitch_sheets,
 };
+use solidcore_ops::stitch::{open_edges_on_each_other, stitch_two_sided};
 use solidcore_ops::sweep::{extrude, planar_faces, Curve, DraftCorner};
 use solidcore_ops::{make_box, session, Body, Error};
 

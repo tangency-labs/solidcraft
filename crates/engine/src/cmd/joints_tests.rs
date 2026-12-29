@@ -1973,6 +1973,70 @@ pub(super) fn meet(p: Vec3, r: f64, q: Vec3, s: f64) -> [Vec3; 2] {
     [m + n, m - n]
 }
 
+/// Three equal wheels (their pins `r` from the axles, at 90°) with axles along X, on one coupling
+/// rod: driven at an end wheel, they pass the pose with the rod and the axles in one line, where
+/// each could turn a little on its own (#40913). Every wheel ends turned as far as the driven one.
+#[test]
+fn wheels_on_one_rod_turn_together_through_their_dead_points() {
+    for (axles, r) in [([0.0, 50.0, 100.0], 20.0), ([0.0, 60.0, 120.0], 20.0), ([0.0, 30.0, 100.0], 25.0)] {
+        let mut s = Session::default();
+        part(&mut s, "Ground", [0.0, 0.0, -5.0]);
+        part(&mut s, "Rod", [0.0, r, -5.0]);
+        let g = occ(&s, "Ground");
+        run(&mut s, "occurrence.ground", json!({"occurrence": g, "grounded": true}));
+        for (k, x) in axles.into_iter().enumerate() {
+            let wheel = format!("Wheel{k}");
+            part(&mut s, &wheel, [x, 0.0, -5.0]);
+            pin(&mut s, "revolute", &format!("Axle{k}"), "Ground", &wheel, Vec3::new(x, 0.0, 0.0), Vec3::Z);
+            pin(&mut s, "revolute", &format!("Pin{k}"), &wheel, "Rod", Vec3::new(x, r, 0.0), Vec3::Z);
+        }
+        // Past a dead point, on from the pose beside it, back through both, on and into one.
+        for v in [180.0f64, 0.0, 89.99, 180.0, -180.0, 90.0, 90.1, 0.0, 360.0, 270.0, 280.0] {
+            let out = run(&mut s, "joint.drive", json!({"joint": "Axle0", "value": v}));
+            assert!(out["stopped_by_loop"].is_null() && out["conflicts"].as_array().map(Vec::len) == Some(0), "{axles:?} to {v}°: {out}");
+            // In the dead point itself the loops hold a wheel only to about a tenth of a degree.
+            let near_dead = (v.rem_euclid(180.0) - 90.0).abs() < 1.0;
+            let off = if near_dead { 0.2f64.to_radians() * r } else { 1e-4 };
+            let th = (90.0 + v).to_radians();
+            for (k, x) in axles.into_iter().enumerate() {
+                let want = Vec3::new(x + r * th.det_cos(), r * th.det_sin(), 0.0);
+                let got = place(&s, &format!("Wheel{k}"), Vec3::new(x, r, 0.0));
+                assert!(got.dist(want) < off, "{axles:?} to {v}°: wheel {k} at {got:?}, wants {want:?}");
+            }
+        }
+    }
+}
+
+/// A four-bar whose rocker has two swings with a gap of 11° between them, where crank and coupler
+/// together (84.9) are a little short of ground and rocker in line (85). Driving the rocker stops
+/// at the gap's near side, although the loop closes again on its far side.
+#[test]
+fn a_rocker_does_not_jump_a_gap_the_loop_cannot_close_in() {
+    let mut s = Session::default();
+    let (o2, o4) = (Vec3::ZERO, Vec3::new(45.0, 0.0, 0.0));
+    let start = 30.0f64;
+    let q0 = o4 + Vec3::new(40.0 * start.to_radians().det_cos(), 40.0 * start.to_radians().det_sin(), 0.0);
+    let [p0, _] = meet(o2, 20.0, q0, 64.9);
+    for (name, c) in [("Ground", o2), ("Crank", p0), ("Coupler", (p0 + q0) * 0.5), ("Rocker", q0)] {
+        part(&mut s, name, [c.x, c.y, -5.0]);
+    }
+    let g = occ(&s, "Ground");
+    run(&mut s, "occurrence.ground", json!({"occurrence": g, "grounded": true}));
+    pin(&mut s, "revolute", "Crank", "Ground", "Crank", o2, Vec3::Z);
+    pin(&mut s, "revolute", "Crank pin", "Crank", "Coupler", p0, Vec3::Z);
+    pin(&mut s, "revolute", "Rocker pin", "Coupler", "Rocker", q0, Vec3::Z);
+    pin(&mut s, "revolute", "Rocker", "Ground", "Rocker", o4, Vec3::Z);
+    // |Q|² = 45² + 40² + 2·45·40·cos φ = 84.9².
+    let limit = ((84.9f64 * 84.9 - 3625.0) / 3600.0).det_acos().to_degrees();
+    for v in [-start - 1.0, -start - 7.0, -start - 20.0] {
+        let r = run(&mut s, "joint.drive", json!({"joint": "Rocker", "value": v}));
+        assert!(r["stopped_by_loop"].is_object(), "{v}: {r}");
+        let at = start + r["values"][0]["value"].as_f64().unwrap_or(f64::NAN);
+        // The loop closes to about 1e-5 mm, which here is a few ten-thousandths of a degree.
+        assert!(at >= limit - 1e-3 && at < limit + 5.0, "stopped at {at}°, the gap starts at {limit}°");
+    }
+}
+
 /// A crank-rocker four-bar about +Z: ground pivots O2 = (0, 0) and O4 = (45, 0), crank 20,
 /// coupler 50, rocker 40, assembled with the crank at 90°. Returns the crank pin P0 and the
 /// rocker pin Q0 (the upper, open assembly).

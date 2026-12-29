@@ -237,6 +237,7 @@ const ANSWERING: &[&str] = &[
     "shell_faces",
     "shell_faces_with_walls",
     "curved_wall_at_four_face_corner",
+    "rest_of_flat_ends",
     "rounds_left_on_edges",
     "offset_faces_by_index",
     "offset_faces",
@@ -458,6 +459,7 @@ fn every_entry_point_answers() {
     says("shell_faces", a.shell_faces(&[0], 1.0));
     says("shell_faces_with_walls", a.shell_faces_with_walls(&[0], 1.0, crate::ShellRules::Usual).map(|(made, _)| made));
     says("curved_wall_at_four_face_corner", a.curved_wall_at_four_face_corner());
+    says("rest_of_flat_ends", a.rest_of_flat_ends(&[0], 1.0));
     assert!(a.shell_faces(&[usize::MAX], 1.0).is_err());
     says("offset_faces", a.offset_faces(&top, 0.1, 1.0));
     says("offset_faces_by_index", a.offset_faces_by_index(&[0], 1.0).map(|(moved, _)| moved));
