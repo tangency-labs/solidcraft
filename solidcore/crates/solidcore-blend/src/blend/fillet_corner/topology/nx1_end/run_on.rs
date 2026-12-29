@@ -148,11 +148,49 @@ pub(super) fn cap_edges_past(
     Ok((middle, pieces))
 }
 
+/// Whether the segment `ends`, on a plane of unit normal `normal`, lies on one side of the straight
+/// edge `e` of that plane by more than `tol` and the rounding of the distances: both ends do, so all
+/// of it does. An edge at a slant to the segment can pass the segment's own line beyond it, which
+/// [`edge_clear_of_segment`] does not tell from a crossing. `false` for an edge that is not a line.
+///
+/// # Errors
+/// Those of the topology queries, the recogniser and the evaluations.
+fn straight_edge_leaves_aside(
+    k: &Kernel,
+    target: &Brep,
+    e: EdgeId,
+    ends: [Point3; 2],
+    normal: Vec3,
+    tol: f64,
+) -> Result<bool> {
+    let Some(curve) = edge::curve(target, e)? else {
+        return Ok(false);
+    };
+    if curve.is_line(k, 3, CURVE_TOL)?.is_none() {
+        return Ok(false);
+    }
+    let ivl = edge::interval(target, e)?;
+    let from = curve.evaluate_point(k, ivl.min())?;
+    let to = curve.evaluate_point(k, ivl.max())?;
+    let Ok(along) = (to - from).unitize() else {
+        return Ok(false);
+    };
+    let [a, b] = ends;
+    let size = [from, to, a, b]
+        .iter()
+        .flat_map(|p| [p.x.abs(), p.y.abs(), p.z.abs()])
+        .fold(0.0_f64, f64::max);
+    let clear = tol + crate::nurbs::math::gamma(16) * size;
+    let aside = normal.cross(along);
+    let sides = ends.map(|p| (p - from).dot(aside));
+    Ok(sides.iter().all(|&h| h > clear) || sides.iter().all(|&h| h < -clear))
+}
+
 /// Whether the rail of `round` on the plane G (`face`) stays on G up to its end, where it meets the
 /// straight tangent seam `seam` between G and the end face run on past the corner's vertex
 /// `vertex`: no edge of G crosses the seam's line from the vertex to that end, nor the rail from the
-/// vertex's section to it, both proved ([`edge_clear_of_segment`]). `false` where the rail does not
-/// meet the line past the vertex, or a proof fails.
+/// vertex's section to it, both proved ([`straight_edge_leaves_aside`], [`edge_clear_of_segment`]).
+/// `false` where the rail does not meet the line past the vertex, or a proof fails.
 ///
 /// # Errors
 /// Those of the topology queries, the recogniser and the evaluations.
@@ -202,7 +240,9 @@ fn rail_stays_on_face(
             tol,
         };
         for &e in &edges {
-            if !edge_clear_of_segment(k, target, e, vertex, &frame, true)? {
+            if !straight_edge_leaves_aside(k, target, e, [start, end], normal, tol)?
+                && !edge_clear_of_segment(k, target, e, vertex, &frame, true)?
+            {
                 return Ok(false);
             }
         }
