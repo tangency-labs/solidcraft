@@ -1418,7 +1418,7 @@ multiply_defined_solids silent 1-4 quality reports
 multiply_defined_surfaces silent 1-4 quality reports
 multiply_defined_vertices silent 1-4 quality reports
 name_assignment helper 1-4 products and names
-name_attribute silent 1-4 products and names
+name_attribute used 1-4 products and names
 named_unit helper 1-4 units and measures
 narrow_surface_patch silent 1-4 quality reports
 near_point_relationship helper 1-4 sketches and parameters

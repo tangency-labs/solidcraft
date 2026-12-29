@@ -345,12 +345,17 @@ impl Brep {
     /// [`Brep::loft`] with solidcore's `options`.
     pub fn loft_with(sections: &[Vec<Curve>], degree: u32, cap: bool, options: solidcore_ops::sweep::LoftOptions) -> Result<Brep> {
         let r = core::sweep::loft(sections, degree, cap, options).map(Brep::made_core);
-        trace::made(
-            "loft",
-            &[],
-            &r,
-            || json!({"sections": sections.iter().map(|s| trace::curves(s)).collect::<Vec<_>>(), "degree": degree, "cap": cap, "homogeneous_spacing": options.homogeneous_spacing}),
-        );
+        trace::made("loft", &[], &r, || {
+            let sections = sections.iter().map(|s| trace::curves(s)).collect::<Vec<_>>();
+            let mut call = json!({"sections": sections, "degree": degree, "cap": cap, "homogeneous_spacing": options.homogeneous_spacing});
+            if !options.align_circle_seams {
+                call["align_circle_seams"] = json!(false);
+            }
+            if options.turns_matched {
+                call["turns_matched"] = json!(true);
+            }
+            call
+        });
         r
     }
 

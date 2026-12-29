@@ -1248,7 +1248,7 @@ pub struct BodyFailure {
 }
 
 /// An axis-aligned box (mm).
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Clone, Debug, Serialize, JsonSchema)]
 pub struct BoundingBox {
     pub min: [f64; 3],
     pub max: [f64; 3],
@@ -1396,6 +1396,11 @@ pub struct MeasureKeys {
     /// with `items`.
     #[serde(default)]
     pub names_only: Option<bool>,
+    /// Keep only the stage-check fields per body (`name`, `volume_mm3`, `bbox`, `faces`, `closed`,
+    /// or `name` and `error`) and `total` (`volume_mm3`, `bbox`). Default: false. Ignored with
+    /// `items`, `count_only` or `names_only`.
+    #[serde(default)]
+    pub summary: Option<bool>,
     /// Return only `body_count` (matching `bodies` and `within`/`mode`), without listing or
     /// measuring bodies. Default: false. Refused with `items`.
     #[serde(default)]
@@ -1464,6 +1469,7 @@ impl<'de> Deserialize<'de> for MeasureParams {
             return Ok(MeasureParams(MeasureKeys {
                 bodies: None,
                 names_only: None,
+                summary: None,
                 count_only: None,
                 limit: None,
                 offset: None,
@@ -1505,6 +1511,8 @@ pub enum Measured {
     Count(BodyCount),
     /// With `names_only`.
     Names(BodyNames),
+    /// With `summary`.
+    Summary(MeasuredSummary),
     /// Bodies.
     Bodies(MeasuredBodies),
 }
@@ -1605,6 +1613,69 @@ pub struct MeasureTotal {
     pub faces: u64,
     pub edges: u64,
     pub vertices: u64,
+    /// Union of the measured bodies' bounding boxes in the returned page (mm). Omitted when no
+    /// measured body has finite bounds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bbox: Option<BoundingBox>,
+}
+
+/// Summary of measured bodies (`summary: true`). Omits `unmeasured_bodies`; failed bodies carry
+/// `{name, error}` in `bodies`.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct MeasuredSummary {
+    pub body_count: usize,
+    pub bodies: Vec<SummaryBody>,
+    /// Starting index applied to `bodies`; present only when `limit` or `offset` is given.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offset: Option<usize>,
+    /// Whether more bodies follow this page; present only when `limit` or `offset` is given.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub truncated: Option<bool>,
+    pub total: SummaryTotal,
+    /// What the reply says of itself, such as bodies left out of the totals. Omitted when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+}
+
+/// One body in a `summary: true` reply.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct SummaryBody {
+    pub name: String,
+    #[serde(flatten)]
+    pub outcome: SummaryBodyOutcome,
+}
+
+/// The summary fields for a measured body, or the error when it could not be measured.
+#[derive(Debug, Serialize, JsonSchema)]
+#[serde(untagged)]
+pub enum SummaryBodyOutcome {
+    Measured(SummaryBodyFigures),
+    Failed(SummaryBodyFailure),
+}
+
+/// The stage-check figures of one measured body.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct SummaryBodyFigures {
+    pub closed: bool,
+    pub volume_mm3: Option<f64>,
+    pub bbox: BoundingBox,
+    pub faces: i64,
+}
+
+/// Why a body could not be measured in a summary reply.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct SummaryBodyFailure {
+    pub error: String,
+}
+
+/// The summary totals over the returned page.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct SummaryTotal {
+    pub volume_mm3: f64,
+    /// Union of the measured bodies' bounding boxes in the returned page (mm). Omitted when no
+    /// measured body has finite bounds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bbox: Option<BoundingBox>,
 }
 
 /// The picked items measured: each item, then what its shape gives (for one item), what lies
@@ -1668,10 +1739,11 @@ pub struct MeasuredItems {
     /// Two items: the closest distance, as `distance_mm`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub min: Option<f64>,
-    /// Two items: `false` when the closest distance between edges, faces, vertices or whole
-    /// bodies of a solid or surface body is approximate, measured on the display mesh because
-    /// the kernel's exact solve gave no answer for them (`closest_note` says why). Absent where
-    /// it is exact, and for mesh bodies, whose triangles are their geometry.
+    /// Two items: `false` when the closest distance is approximate: between edges, faces,
+    /// vertices or whole bodies of a solid or surface body, measured on the display mesh because
+    /// the kernel's exact solve gave no answer for them, or between two edges, on their exact
+    /// curves but not proved the closest (`closest_note` says why, and how much less it could be).
+    /// Absent where it is exact, and for mesh bodies, whose triangles are their geometry.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub closest_exact: Option<bool>,
     /// Two items: why the closest distance is approximate (`closest_exact` false).
@@ -2170,6 +2242,24 @@ pub struct SketchConstraint {
     pub kind: Map<String, Value>,
 }
 
+/// One trimmed boundary piece of a profile loop, in the loop's direction of travel.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ProfilePiece {
+    /// The sketch curve this piece lies on.
+    pub curve: String,
+    /// Start point `[x, y]` in the sketch's plane (mm).
+    pub start: [f64; 2],
+    /// End point `[x, y]` in the sketch's plane (mm).
+    pub end: [f64; 2],
+    /// Normalized parameter range `[t_start, t_end]` on the curve:
+    /// lines, arcs and conics run in `[0.0, 1.0]` along the curve's stored direction; circles start
+    /// at angle `0` (`center + [radius, 0]`) and run counter-clockwise to `1.0`; ellipses and
+    /// multi-span splines use `(segment + u) / segment_count`; free-form curves without exact spans
+    /// use arc-length fraction in `[0.0, 1.0]`. A piece crossing the seam of a closed curve continues
+    /// past `1.0`; `t_start > t_end` means the loop traverses the curve backwards.
+    pub params: [f64; 2],
+}
+
 /// A region the sketch closes.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct SketchProfile {
@@ -2181,6 +2271,10 @@ pub struct SketchProfile {
     pub curves: Vec<String>,
     /// The curves of each hole's loop.
     pub holes: Vec<Vec<String>>,
+    /// The trimmed boundary pieces of its outer loop, in counter-clockwise loop order.
+    pub outer_pieces: Vec<ProfilePiece>,
+    /// The trimmed boundary pieces of each hole's loop, in clockwise loop order (aligned with `holes`).
+    pub hole_pieces: Vec<Vec<ProfilePiece>>,
 }
 
 /// A 3D curve a sketch carries.
