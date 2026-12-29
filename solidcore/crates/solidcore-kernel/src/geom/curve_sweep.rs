@@ -240,7 +240,7 @@ impl Laid {
             })
         };
         let mut faces = Vec::new();
-        let mut pieces = Vec::with_capacity(points.len());
+        let mut pieces = Vec::new();
         for w in points.windows(2) {
             let [a, b] = w else { continue };
             let both = on(a).zip(on(b)).map(|(a, b)| On {
