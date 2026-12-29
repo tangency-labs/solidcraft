@@ -1659,6 +1659,34 @@ fn a_sheet_ends_inside_where_its_rim_runs_through_the_solid() {
     assert!(matches!(past, Err(Error::Argument)));
 }
 
+/// Only the rim edges and faces whose boxes meet are asked about (#36522): the sheet in the plane
+/// x = 4 has a hundred short edges along z = -5, below the cube [0, 10]^3, and three long ones. The one
+/// at y = 5 runs through the cube, clear of all its faces but the bottom and the top; moved to
+/// y = 15, no edge is near the cube.
+#[test]
+fn a_rim_is_asked_only_about_faces_it_can_reach() {
+    use crate::sweep::{planar_faces, Curve};
+    let (c, _) = cube();
+    for (end, expected) in [(5.0, (true, 2)), (15.0, (false, 0))] {
+        let mut corners: Vec<[f64; 3]> = (0..=100)
+            .map(|i| {
+                let along = f64::from(i) / 100.0;
+                [4.0, -5.0 + along * (end + 5.0), -5.0 - f64::from(i % 2)]
+            })
+            .collect();
+        corners.extend([[4.0, end, 15.0], [4.0, -5.0, 15.0]]);
+        let edges: Vec<Curve> = (0..corners.len())
+            .map(|i| Curve::Line {
+                start: corners[i],
+                end: corners[(i + 1) % corners.len()],
+            })
+            .collect();
+        let sheet = planar_faces(&edges).unwrap();
+        let found = rim_inside(&c, &sheet, &sheet.own_order(), &[0]).unwrap();
+        assert_eq!(found, expected, "ends at y = {end}");
+    }
+}
+
 /// The edge an L of two faces folds at is no rim of the two, and is one of either alone.
 #[test]
 fn an_edge_two_faces_share_is_a_rim_of_one_alone() {

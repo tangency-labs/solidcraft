@@ -646,7 +646,7 @@ fn point_location(l: std::result::Result<Located, LocateFailure>) -> Result<Poin
 
 /// [`Body::classify_point`]'s class of a point [`locate_points`] placed: a region the kernel
 /// is unsure of is refused by name, never read as outside or inside.
-fn point_class(l: std::result::Result<Located, LocateFailure>) -> Result<PointClass> {
+pub(crate) fn point_class(l: std::result::Result<Located, LocateFailure>) -> Result<PointClass> {
     match l {
         Ok(Located::OnBoundary) => Ok(PointClass::OnBoundary),
         Ok(Located::InRegion {
