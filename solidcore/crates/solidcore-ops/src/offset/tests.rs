@@ -8531,6 +8531,23 @@ fn through(b: &Body, o: &Order, p: [f64; 3]) -> usize {
     hits[0]
 }
 
+/// The turn by `degrees` about the line through the origin along `axis`.
+fn turned_by(axis: [f64; 3], degrees: f64) -> [[f64; 4]; 4] {
+    let [x, y, z] = axis;
+    crate::affine::rigid_motion(
+        solidcore_record::Vec3::ZERO,
+        solidcore_record::Vec3::ZERO,
+        solidcore_record::Vec3::new(x, y, z),
+        degrees * PI / 180.0,
+    )
+    .unwrap()
+}
+
+/// Where `turn` takes the point `p`.
+fn turned_point(turn: &[[f64; 4]; 4], p: [f64; 3]) -> [f64; 3] {
+    std::array::from_fn(|c| (0..3).map(|r| p[r] * turn[r][c]).sum())
+}
+
 /// The faces of `b` through `points` (each once) moved `d`: one closed, sound solid of `expected` volume,
 /// with `counts` faces, edges and vertices.
 fn moved_to(b: &Body, points: &[[f64; 3]], d: f64, expected: f64, counts: [usize; 3]) {
@@ -28913,6 +28930,77 @@ fn in_line_slots_whose_bridge_is_thinner_than_two_walls_shell_with_the_bridge_so
     }
 }
 
+/// The profile of #36371 in the xz plane, turned `angle` about z: straight from (10, 20) down to
+/// (10, 0), out to (40, 0) and up to (40, 20), closed by `top` back to (10, 20). Read back from its
+/// record, as SolidCraft passes a body between features: `top`'s face is a spline surface there.
+fn revolved_under(top: crate::sweep::Curve, angle: f64) -> Body {
+    use crate::sweep::{revolve, Curve};
+    let line = |a: [f64; 2], b: [f64; 2]| Curve::Line {
+        start: [a[0], 0.0, a[1]],
+        end: [b[0], 0.0, b[1]],
+    };
+    let profile = [
+        line([10.0, 20.0], [10.0, 0.0]),
+        line([10.0, 0.0], [40.0, 0.0]),
+        line([40.0, 0.0], [40.0, 20.0]),
+        top,
+    ];
+    let made = revolve(&profile, [0.0; 3], [0.0, 0.0, 1.0], angle, true).unwrap();
+    let record = made.to_record().unwrap().0;
+    Body::from_record(&record, true).unwrap().0
+}
+
+/// [`revolved_under`] `top` turned `degrees`, its top moved `d`: a valid solid with the faces it
+/// had, and its volume.
+fn revolved_top_moved(top: crate::sweep::Curve, degrees: f64, d: f64) -> f64 {
+    all_fixes();
+    let b = revolved_under(top, degrees / 180.0 * PI);
+    let o = order(&b);
+    let picked = face(&b, &o, |x| x.min().z > 15.0);
+    if let Err(e) = offset_faces(&b, &o, &[picked], d) {
+        let kind = &b.to_record().unwrap().0.faces[picked].surface;
+        panic!("{degrees} degrees by {d}: {e:?} on {kind:?}");
+    }
+    assert!(b.is_manifold_solid().unwrap(), "{degrees} degrees by {d}");
+    let failures = b.check(crate::CheckLevel::All).unwrap().failures;
+    assert_eq!(failures, 0, "{degrees} degrees by {d}");
+    let faces = if degrees < 360.0 { 6 } else { 4 };
+    assert_eq!(b.counts().unwrap()[0], faces, "{degrees} degrees by {d}");
+    volume(&b)
+}
+
+/// #36371: a part turn's wavy spline top moved by itself was refused at every distance ("how
+/// far its neighbours extend to meet it has no certified bound"), while the full turn built. The end
+/// planes hold the axis, so a part turn is its share of the full turn. The moved face is held to
+/// 1e-5 mm, over an area under `50 angle 33`, so the volume to within `0.02 angle`.
+#[test]
+fn a_part_turns_spline_top_moves_as_its_share_of_the_full_turn() {
+    let spline = || crate::sweep::Curve::Nurbs {
+        degree: 3,
+        points: [
+            [40.0, 20.0],
+            [33.0, 25.0],
+            [25.0, 20.0],
+            [17.0, 26.0],
+            [10.0, 20.0],
+        ]
+        .map(|[x, z]| [x, 0.0, z, 1.0])
+        .to_vec(),
+        knots: vec![0.0, 0.0, 0.0, 0.0, 0.5, 1.0, 1.0, 1.0, 1.0],
+    };
+    for d in [1.0, -1.0, 0.01] {
+        let full = revolved_top_moved(spline(), 360.0, d) / 2.0 / PI;
+        for degrees in [30.0_f64, 90.0, 155.0, 180.0, 270.0] {
+            let angle = degrees / 180.0 * PI;
+            let (got, want) = (revolved_top_moved(spline(), degrees, d), full * angle);
+            assert!(
+                (got - want).abs() < 0.02 * angle,
+                "{degrees} degrees by {d}: {got} against {want}"
+            );
+        }
+    }
+}
+
 /// solidcraft#37981: a flat face moved straight out takes the fillet in its inside corner along, as
 /// [`offset_faces`] does. The fillet stayed where it was, in a pit as deep as the move (the issue's
 /// boss, moved 3: 11736.295 for 11787.566). The volumes are the sharp part's plus the fillet's:
@@ -29771,22 +29859,80 @@ fn a_flat_face_moved_out_takes_the_cut_fillet_in_its_corner_along() {
         assert!(rel(got, before) < 1e-9, "{what}: {got} not {before}");
         let flat = (1_200.0 - 16.0 * PI - (cut.under - cut.off)) / cut.tops;
         let faces = part.counts().unwrap()[0];
+        // as it stands, and turned (solidcraft#42096)
+        for (axis, degrees) in [
+            ([1.0, 0.0, 0.0], 0.0),
+            ([1.0, 0.0, 0.0], 10.0),
+            ([0.0, 1.0, 0.0], 30.0),
+            ([1.0, 1.0, 0.0], 20.0),
+            ([0.0, 0.0, 1.0], 45.0),
+        ] {
+            let turn = turned_by(axis, degrees);
+            let up = turned_point(&turn, [0.0, 0.0, 1.0]);
+            for d in [0.5, 2.0] {
+                let case = format!("{what}, turned {degrees} about {axis:?}, moved {d}");
+                let b = part.copy().unwrap();
+                b.transform(&turn).unwrap();
+                let o = order(&b);
+                let f = through(&b, &o, turned_point(&turn, [-17.0, -12.0, 0.0]));
+                match transform_face(&b, &o, f, up.map(|c| c * d), [0.0; 3], up, 0.0) {
+                    Ok(moved) => assert!(moved, "{case}"),
+                    Err(e) => {
+                        assert!(cut.may_refuse, "{case}: {e:?}");
+                        continue;
+                    }
+                }
+                b.check_solid().unwrap();
+                let (got, want) = (volume(&b), before + d * flat);
+                assert!(rel(got, want) < 1e-9, "{case}: {got} not {want}");
+                assert_eq!(b.counts().unwrap()[0], faces, "{case}");
+            }
+        }
+    }
+}
+
+/// solidcraft#42096: the same on a round plate of radius 20, 20 thick, whose slot, |y| < 1 and 1
+/// deep, is turned `degrees` about the plate's axis. The top is two faces, and one moved up by `d`
+/// adds `d` times what it and its half of the fillet cover: half the plate's circle, less the slot
+/// and the boss's circle beside it. Turned by 30 or 45 degrees, the boxes of the slot's floor and
+/// of the top along x and y overlap though the plate stands upright.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn a_cut_fillet_goes_along_however_the_slot_runs_over_a_round_plate() {
+    all_fixes();
+    let join = |a: Body, b: Body, op| crate::boolean::boolean(a, b, op).unwrap().unwrap();
+    // the area of the circle of radius r over |y| < 1
+    let strip = |r: f64| 2.0 * ((r * r - 1.0).sqrt() + r * r * det::asin(1.0 / r));
+    let flat = 0.5 * (400.0 * PI - strip(20.0) - (16.0 * PI - strip(4.0)));
+    for degrees in [0.0, 30.0, 45.0] {
+        let turn = turned_by([0.0, 0.0, 1.0], degrees);
+        let plate = make_cylinder([0.0, 0.0, -20.0], 20.0, 20.0).unwrap();
+        let boss = make_cylinder([0.0, 0.0, -3.0], 4.0, 11.0).unwrap();
+        let whole = join(plate, boss, crate::BooleanOp::Union);
+        let foot = edge_at(&whole, [0.0, 4.0, 0.0]);
+        blend(&whole, Blend::Round, &[foot], &[1.0], &[], Corners::Filled).unwrap();
+        let slot = make_box([-30.0, -1.0, -1.0], [60.0, 2.0, 40.0]).unwrap();
+        slot.transform(&turn).unwrap();
+        let part = join(whole, slot, crate::BooleanOp::Subtract);
+        let (before, faces) = (volume(&part), part.counts().unwrap()[0]);
         for d in [0.5, 2.0] {
             let b = part.copy().unwrap();
             let o = order(&b);
-            let f = through(&b, &o, [-17.0, -12.0, 0.0]);
+            let f = through(&b, &o, turned_point(&turn, [0.0, 12.0, 0.0]));
             let up = [0.0, 0.0, 1.0];
-            match transform_face(&b, &o, f, [0.0, 0.0, d], [0.0; 3], up, 0.0) {
-                Ok(moved) => assert!(moved, "{what}, moved {d}"),
-                Err(e) => {
-                    assert!(cut.may_refuse, "{what}, moved {d}: {e:?}");
-                    continue;
-                }
-            }
+            let moved = transform_face(&b, &o, f, [0.0, 0.0, d], [0.0; 3], up, 0.0).unwrap();
+            assert!(moved, "slot at {degrees}, moved {d}");
             b.check_solid().unwrap();
             let (got, want) = (volume(&b), before + d * flat);
-            assert!(rel(got, want) < 1e-9, "{what}, moved {d}: {got} not {want}");
-            assert_eq!(b.counts().unwrap()[0], faces, "{what}, moved {d}");
+            assert!(
+                rel(got, want) < 1e-9,
+                "slot at {degrees}, moved {d}: {got} not {want}"
+            );
+            assert_eq!(
+                b.counts().unwrap()[0],
+                faces,
+                "slot at {degrees}, moved {d}"
+            );
         }
     }
 }
@@ -29924,18 +30070,27 @@ fn a_flat_face_and_its_cut_fillet_move_as_one_only_where_nothing_is_in_the_way()
     // the notch's area inside the boss
     let off = 2.0 * 12.0_f64.sqrt() + 16.0 * det::asin(0.5) - 12.0;
     let flat = 1_200.0 - 16.0 * PI - (12.0 - off) - 4.0;
-    let o = order(&part);
-    let f = o.faces[through(&part, &o, [-17.0, -12.0, 0.0])];
-    for (d, moves) in [(2.0, false), (0.5, true)] {
-        let up = Point3::new(0.0, 0.0, d);
-        let made = session::with_body("SlideOutWithFillets", &part, |k, b| {
-            slide_out_with_fillets(k, b, f, up)
-        })
-        .unwrap();
-        assert_eq!(made, moves, "moved {d}");
-        part.check_solid().unwrap();
-        let (got, want) = (volume(&part), before + if moves { d * flat } else { 0.0 });
-        assert!(rel(got, want) < 1e-9, "moved {d}: {got} not {want}");
+    // as it stands, and turned (solidcraft#42096)
+    for degrees in [0.0, 10.0] {
+        let turn = turned_by([1.0, 0.0, 0.0], degrees);
+        let part = part.copy().unwrap();
+        part.transform(&turn).unwrap();
+        let o = order(&part);
+        let f = o.faces[through(&part, &o, turned_point(&turn, [-17.0, -12.0, 0.0]))];
+        for (d, moves) in [(2.0, false), (0.5, true)] {
+            let up = Point3::from_array(turned_point(&turn, [0.0, 0.0, d]));
+            let made = session::with_body("SlideOutWithFillets", &part, |k, b| {
+                slide_out_with_fillets(k, b, f, up)
+            })
+            .unwrap();
+            assert_eq!(made, moves, "turned {degrees}, moved {d}");
+            part.check_solid().unwrap();
+            let (got, want) = (volume(&part), before + if moves { d * flat } else { 0.0 });
+            assert!(
+                rel(got, want) < 1e-9,
+                "turned {degrees}, moved {d}: {got} not {want}"
+            );
+        }
     }
 }
 

@@ -1102,7 +1102,9 @@ A flat face moved straight out with a slot or a notch through the fillet in its 
 removal cannot make the cut's walls shrink to the sharp corner, and nothing has to come off. The
 topology stays, the edges and vertices of those faces move with them, and the walls between them and
 the rest are continued or trimmed. Only planes and cylinders parallel to the move may stand near the
-space swept; anything else there leaves the move to the local operation, as before.
+space swept; anything else there leaves the move to the local operation, as before. Near is read off
+boxes along x, y and z, and where those overlap off boxes along the move and the flat's longest
+straight edge, so a part that is turned takes its cut fillets along as an upright one does.
 
 "Moved no face" is decided face by face against the new surfaces. A new surface is bounded to the
 extent of the face it was offset from, and a face the move grew reaches past it. An analytic one is
