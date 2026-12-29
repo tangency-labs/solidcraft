@@ -509,18 +509,18 @@ fn rename_picks_of_linked_bodies(next: &mut Session, old: &ModelState, old_bodie
             continue;
         }
         let points = f.kind.face_points();
+        // A blend's picks are looked for near where they were kept. The places a surface feature
+        // keeps only judge what its names find (#37158).
+        let blend = matches!(f.kind, FeatureKind::Fillet { .. } | FeatureKind::Chamfer { .. } | FeatureKind::Dogbone { .. });
+        let near = |i: usize| f.edge_refs.get(i).filter(|_| blend).map_or(Vec3::ZERO, |r| r.min);
         let faces: Vec<String> = f
             .face_names
             .iter()
             .enumerate()
             .map(|(i, n)| linked_rename(old, old_bodies, &now, n, points.get(i).copied().unwrap_or(Vec3::ZERO)).unwrap_or_else(|| n.clone()))
             .collect();
-        let edges: Vec<String> = f
-            .edge_names
-            .iter()
-            .enumerate()
-            .map(|(i, n)| linked_rename(old, old_bodies, &now, n, f.edge_refs.get(i).map_or(Vec3::ZERO, |r| r.min)).unwrap_or_else(|| n.clone()))
-            .collect();
+        let edges: Vec<String> =
+            f.edge_names.iter().enumerate().map(|(i, n)| linked_rename(old, old_bodies, &now, n, near(i)).unwrap_or_else(|| n.clone())).collect();
         if faces != f.face_names || edges != f.edge_names {
             features.push((f.id, faces, edges));
         }
