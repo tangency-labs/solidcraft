@@ -686,7 +686,8 @@ pub fn reset_all(app: &mut SolveApp) {
 pub fn command_items(app: &SolveApp, id: &str) -> Vec<Item> {
     let tab = app.ui.tab.clone();
     let on = pinned_on(app, &tab, id).is_some();
-    let fav = app.sbox.pinned.iter().any(|p| p == id);
+    let listed = crate::drawing_workspace::listed_id(id);
+    let fav = app.sbox.pinned.iter().any(|p| p == listed);
     let mut v = Vec::new();
     v.push(if on {
         Item::action("ui.toolbarRemove", "Remove from Toolbar", "close").with(json!({ "command": id }))
@@ -817,7 +818,7 @@ pub fn import(app: &mut SolveApp, v: &Value) -> Result<(), String> {
         app.keymap.load(s);
     }
     if let Some(f) = v.get("favourites").and_then(Value::as_array) {
-        app.sbox.pinned = f.iter().take(64).filter_map(|x| x.as_str().map(str::to_string)).collect();
+        app.sbox.pinned = crate::shortcut_box::entries(f.iter().take(64).filter_map(|x| x.as_str().map(str::to_string)).collect());
     }
     if let Some(t) = v.get("toolbar") {
         app.toolbar_custom.load(t);

@@ -122,6 +122,40 @@ pub fn wall_point(
     ))
 }
 
+/// For a point `p` on the unit `axis` of the cylinder of `radius` through `axis_point`, between
+/// `start` and `end` along it: how far `p` is from the nearer of the two rims' centres, and a point
+/// of the wall beside it, as [`wall_point`] gives one. `None` when `p` lies more than `tolerance`
+/// off the axis or beyond an end, or when the wall has no point to give.
+#[must_use]
+pub fn rim_centred_near(
+    p: [f64; 3],
+    axis_point: [f64; 3],
+    axis: [f64; 3],
+    radius: f64,
+    [start, end]: [f64; 2],
+    tolerance: f64,
+) -> Option<(f64, [f64; 3])> {
+    let v = sub(p, axis_point);
+    let along = dot(v, axis);
+    let off = length(sub(v, scaled(axis, along)));
+    let inside = along >= start - tolerance && along <= end + tolerance;
+    if !(off <= tolerance && inside) {
+        return None;
+    }
+    // Any direction square to the axis will do: the wall is as far away in each.
+    let least = if axis[0].abs() < 0.9 {
+        [1.0, 0.0, 0.0]
+    } else {
+        [0.0, 1.0, 0.0]
+    };
+    let beside = add(
+        add(axis_point, scaled(axis, along)),
+        unit(cross(axis, least))?,
+    );
+    let wall = wall_point(beside, axis_point, axis, radius, start, end)?;
+    Some(((along - start).abs().min((end - along).abs()), wall))
+}
+
 /// The point of the circle of `radius` round `axis` (any length) about `centre` that lies
 /// farthest along `along` (any length): the centre moved by `radius` along `along`'s part square
 /// to the axis. A drawing's dimension to the outermost point of a round edge ends there. `None`
@@ -376,6 +410,41 @@ mod tests {
     use super::*;
 
     const Z: [f64; 3] = [0.0, 0.0, 1.0];
+
+    /// A point on the axis names the rim nearer to it, and a point of the wall next to that rim;
+    /// a point beside the axis, one beyond an end and one that is no number name none.
+    #[test]
+    fn a_point_on_the_axis_finds_the_nearer_rim_and_a_point_of_the_wall() {
+        let near = |p| rim_centred_near(p, [12.0, 12.0, 0.0], Z, 4.2, [0.0, 12.0], 1e-3);
+        for (z, distance, wall_z) in [(0.0, 0.0, 0.1), (12.0, 0.0, 11.9), (5.0, 5.0, 5.0)] {
+            let (d, w) = near([12.0, 12.0, z]).unwrap();
+            assert!((d - distance).abs() < 1e-12, "{d} at {z}");
+            let r = length([w[0] - 12.0, w[1] - 12.0, 0.0]);
+            assert!(
+                (r - 4.2).abs() < 1e-12 && (w[2] - wall_z).abs() < 1e-12,
+                "{w:?} at {z}"
+            );
+        }
+        for p in [
+            [12.01, 12.0, 0.0],
+            [12.0, 12.0, -0.01],
+            [12.0, 12.0, 12.01],
+            [f64::NAN, 12.0, 0.0],
+        ] {
+            assert!(near(p).is_none(), "{p:?}");
+        }
+        // along X the wall's point is taken square to the other axis
+        let (_, w) = rim_centred_near(
+            [3.0, 0.0, 0.0],
+            [0.0; 3],
+            [1.0, 0.0, 0.0],
+            2.0,
+            [0.0, 3.0],
+            1e-3,
+        )
+        .unwrap();
+        assert!((length([0.0, w[1], w[2]]) - 2.0).abs() < 1e-12, "{w:?}");
+    }
 
     fn section(radius: f64, height: f64, step: f64) -> Vec<[f64; 3]> {
         (0..24)
