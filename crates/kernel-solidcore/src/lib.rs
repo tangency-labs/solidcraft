@@ -435,6 +435,7 @@ pub use build::plane_rise;
 pub use build::revolve_about_axis;
 pub use build::slab_sides;
 pub use build::symmetric_offset_probe_points;
+pub use build::trimmed_sweep;
 pub use continuity::ContinuityReport;
 pub use continuity::ContinuityTolerances;
 pub use continuity::DEFAULT_SAMPLES;

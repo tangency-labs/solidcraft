@@ -363,6 +363,11 @@ sweep_options
     Twist = sweep.twist (Angle)
     Scale = sweep.scale (Unitless)
   expressions: sweep.twist, sweep.scale
+sweep_short_of_path_ends
+  inputs:
+    Start offset = sweep.start_offset (Length)
+    End offset = sweep.end_offset (Length)
+  expressions: sweep.start_offset, sweep.end_offset
 shell
   inputs:
     Thickness = shell.thickness (Length)

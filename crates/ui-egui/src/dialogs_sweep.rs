@@ -8,7 +8,7 @@ use crate::tool_form::Field;
 use cad_values::Vec3;
 use serde_json::{Value, json};
 use solidcraft_engine::Sel;
-use solidcraft_engine::doc::{Expr, Mat, PathEntry, RailFit, SweepOrientation, SweepRail};
+use solidcraft_engine::doc::{Document, Expr, Mat, PathEntry, RailFit, SweepOrientation, SweepRail};
 use solidcraft_engine::geom::prelude::*;
 use solidcraft_engine::kernel::MAX_LOFT_RAILS;
 
@@ -37,15 +37,41 @@ pub struct SweepOpts {
     pub direction: Option<Vec3>,
     /// An index into [`RAIL_FITS`].
     pub rail_fit: usize,
+    /// How far Sweep stops short of its path's start and end (#37695); empty is none. Surface Sweep
+    /// has no such fields.
+    pub start_offset: String,
+    pub end_offset: String,
 }
 
 impl Default for SweepOpts {
     fn default() -> Self {
-        SweepOpts { orientation: 0, twist: NO_TWIST.into(), scale: NO_SCALE.into(), direction: None, rail_fit: 0 }
+        SweepOpts {
+            orientation: 0,
+            twist: NO_TWIST.into(),
+            scale: NO_SCALE.into(),
+            direction: None,
+            rail_fit: 0,
+            start_offset: String::new(),
+            end_offset: String::new(),
+        }
     }
 }
 
 impl SweepOpts {
+    /// A new solid sweep's options: along the whole path of `doc`.
+    pub fn solid(doc: &Document) -> SweepOpts {
+        SweepOpts::default().with_offsets(doc, None, None)
+    }
+
+    /// These options with a solid sweep's stored distances from its path's ends, none shown as 0 in
+    /// `doc`'s unit.
+    pub fn with_offsets(self, doc: &Document, start: Option<&Expr>, end: Option<&Expr>) -> SweepOpts {
+        let shown = |e: Option<&Expr>| {
+            e.map_or_else(|| no_offset(doc), |e| crate::dialogs::shown_expr(e.as_str(), solidcraft_engine::doc::expr::Kind::Length))
+        };
+        SweepOpts { start_offset: shown(start), end_offset: shown(end), ..self }
+    }
+
     /// A feature's stored options as dialog values; `frame` maps the feature's component frame to
     /// the world (a stored direction is in the component's frame). A direction along an origin
     /// axis comes back as a pick of that axis.
@@ -76,6 +102,20 @@ impl SweepOpts {
             }
         }
         (o, pick)
+    }
+}
+
+/// An offset field that means the sweep reaches that end of its path.
+fn no_offset(doc: &Document) -> String {
+    crate::length_input::in_design_unit(doc, "0")
+}
+
+/// The distances Sweep stops short of its path's ends, added to `p` where they are not 0.
+pub fn offset_params(doc: &Document, o: &SweepOpts, p: &mut Value) {
+    for (key, value) in [("start_offset", o.start_offset.trim()), ("end_offset", o.end_offset.trim())] {
+        if !value.is_empty() && value != no_offset(doc) {
+            p[key] = json!(value);
+        }
     }
 }
 
@@ -232,7 +272,7 @@ pub fn rail_sels(rails: &[SweepRail], active: Option<u64>) -> Vec<Vec<Sel>> {
 /// The option rows; true when Enter was pressed in a field.
 pub fn rows(host: &mut impl ToolBody, o: &mut SweepOpts, id: &str) -> bool {
     orientation_row(host, o, id);
-    advanced_rows(host, o, id)
+    advanced_rows(host, o, id, false)
 }
 
 /// The Orientation row, first of [`rows`]: a feature's own rows (its operation) go between it
@@ -241,21 +281,21 @@ pub fn orientation_row(host: &mut impl ToolBody, o: &mut SweepOpts, id: &str) {
     render(host, [Field::choice(&format!("{id}_orient"), "Orientation", &mut o.orientation, &ORIENTATIONS)]);
 }
 
-/// The collapsed Advanced section of [`rows`]; true when Enter was pressed in a field.
-pub fn advanced_rows(host: &mut impl ToolBody, o: &mut SweepOpts, id: &str) -> bool {
-    render(
-        host,
-        [Field::section(
-            id,
-            "Advanced",
-            false,
-            vec![
-                Field::expr("twist", "Twist", &mut o.twist, ""),
-                Field::positive("end_scale", "End Scale", &mut o.scale, ""),
-                rail_fit_field(&format!("{id}_rail_fit"), &mut o.rail_fit),
-            ],
-        )],
-    )
+/// The collapsed Advanced section of [`rows`], with Sweep's distances from the path's ends where
+/// `offsets`; true when Enter was pressed in a field.
+pub fn advanced_rows(host: &mut impl ToolBody, o: &mut SweepOpts, id: &str, offsets: bool) -> bool {
+    let rail_fit_id = format!("{id}_rail_fit");
+    let mut fields = Vec::with_capacity(5);
+    if offsets {
+        fields.push(Field::expr("start_offset", tr!("ui.sweep_start_offset"), &mut o.start_offset, "").with_help(tr!("ui.sweep_start_offset_tip")));
+        fields.push(Field::expr("end_offset", tr!("ui.sweep_end_offset"), &mut o.end_offset, "").with_help(tr!("ui.sweep_end_offset_tip")));
+    }
+    fields.extend([
+        Field::expr("twist", "Twist", &mut o.twist, ""),
+        Field::positive("end_scale", "End Scale", &mut o.scale, ""),
+        rail_fit_field(&rail_fit_id, &mut o.rail_fit),
+    ]);
+    render(host, [Field::section(id, "Advanced", false, fields)])
 }
 
 /// The Rail Fit row: `fit` an index into [`RAIL_FITS`].

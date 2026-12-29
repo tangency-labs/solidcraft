@@ -148,6 +148,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "scale?: expr (the profile's scale at the end, linear along the path; 0.01…100); ",
             "rails?: [{sketch?: sketch (default path_sketch), curves: [curve ids in order]}] (guide rails, one or two, each meeting every plane square to the path once along it, from the end nearest the path's start: one rail turns the profile so its point where the rail starts stays on the rail and scales it with the rail's distance from the path; two rails carry it between them, its points where they start staying on both; rails take the default orientation, no twist and no scale, and a path without sharp corners); ",
             "rail_fit?: scale (default: the profile grows and shrinks evenly) | stretch (only across to the rail, between the rails); ",
+            "start_offset?: expr and end_offset?: expr (how far past the path's start the sweep begins and how far before its end it stops, 0 or more, each a length along the path, an arc length on curves: the profile is carried to where the sweep begins, as drawn, and a twist and an end scale run over what is left; together less than the path's length; round a closed path both are measured from the profile, leaving a gap there; no start_offset with rails); ",
             "whole_curves?: bool (default true: each run of spans of one spline or ellipse, and of lines in one straight line, is one wall, as solid.extrude's walls are; false: a wall per segment, as sweeps saved before it keep; a twist, scale, rails or a direction sweep as before either way); ",
             "operation?: new|join|cut|intersect|new_component (new_component: the new body in a new component under the active one, which stays active; the feature belongs to that component), component_name?: string (with new_component: the component's name; default Component1, Component2…), new_component?: bool (true: as operation new_component; false, in timeline.redefine: take the feature out of the component it started), touching?, keep_removed?: bool (as solid.extrude's), targets?",
             feature_common_doc!(all_bodies_touched),
@@ -10686,6 +10687,8 @@ fn sweep_body(s: &mut Session, p: &Value) -> Result<Value> {
     let (path_sketch, path, path_body, path_edges) = sweep_path(s, p, cmd)?;
     let (orientation, twist, scale) = sweep_options(s, p, cmd)?;
     let (rails, rail_fit) = sweep_rails(s, p, cmd, path_body.is_none().then_some(path_sketch))?;
+    let start_offset = sweep_end_offset(s, p, cmd, "start_offset")?;
+    let end_offset = sweep_end_offset(s, p, cmd, "end_offset")?;
     let operation = operation(p, cmd)?;
     let target_features = feature_body_refs(s, p, "target_features", cmd)?;
     let mut targets = face_join_targets(s, p, operation, &[sketch], cmd)?;
@@ -10722,6 +10725,8 @@ fn sweep_body(s: &mut Session, p: &Value) -> Result<Value> {
         targets,
         target_features,
         whole_curves,
+        start_offset,
+        end_offset,
     };
     // The path's points on a body's edges and the direction the profile follows are given in the
     // world: they go into the active component's frame, as `frames` maps the face pick.
@@ -10826,6 +10831,17 @@ pub(super) fn sweep_options(s: &Session, p: &Value, cmd: &str) -> Result<(SweepO
         }
     };
     Ok((orientation, twist, scale))
+}
+
+/// How far a sweep stops short of one end of its path (`key`: `start_offset` or `end_offset`), a
+/// length along the path of 0 or more; whether the two leave any of it is checked where it is built.
+fn sweep_end_offset(s: &Session, p: &Value, cmd: &str, key: &str) -> Result<Option<Expr>> {
+    let Some(e) = optional_expr(p, key, cmd)? else { return Ok(None) };
+    let v = built_length(s, &e).map_err(|err| bad(cmd, format!("{key}: {err}")))?;
+    if !(v.is_finite() && v >= 0.0) {
+        return Err(bad(cmd, format!("`{key}` must be 0 or more: it is how far the sweep stops short of that end of its path")));
+    }
+    Ok(Some(e))
 }
 
 /// A sweep's `orientation` as given (not `null`): perpendicular or parallel (any case), or a

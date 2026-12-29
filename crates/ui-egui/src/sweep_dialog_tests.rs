@@ -121,6 +121,54 @@ fn a_plain_sweep_from_the_dialog_stores_no_options() {
     let f = h.app.session.doc.features.last().unwrap();
     let FeatureKind::Sweep { orientation, twist, scale, .. } = &f.kind else { panic!("{:?}", f.kind) };
     assert!(orientation.is_perpendicular() && twist.is_none() && scale.is_none());
+    assert!(matches!(&f.kind, FeatureKind::Sweep { start_offset: None, end_offset: None, .. }), "{:?}", f.kind);
+}
+
+/// #37695: Sweep's Advanced section has the distances it stops short of its path's ends, 0 in a
+/// new sweep. The 40 long path less 5 and 10 leaves the square's sweep from z 5 to 30; the edit
+/// form shows both as stored, and one set back to 0 is stored as none. Surface Sweep has no such
+/// rows.
+#[test]
+fn a_sweep_stops_short_of_its_paths_ends_from_the_dialog() {
+    let mut h = Harness::new();
+    let sketch = setup(&mut h);
+    h.step(&json!({"call":"ui.start","params":{"command":"surface.sweep"}})).unwrap();
+    h.frames(3);
+    h.step(&json!({"click":{"handle":"dialog:section:Advanced"}})).unwrap();
+    assert!(h.widget("Twist").is_some() && h.widget("Start Offset").is_none() && h.widget("End Offset").is_none());
+    h.app.dialog = None;
+    h.step(&json!({"call":"ui.start","params":{"command":"solid.sweep"}})).unwrap();
+    h.frames(3);
+    if h.widget("Twist").is_none() {
+        h.step(&json!({"click":{"handle":"dialog:section:Advanced"}})).unwrap();
+    }
+    assert!(h.widget("Start Offset").is_some() && h.widget("End Offset").is_some());
+    let d = h.app.dialog.as_mut().unwrap();
+    d.inputs[0].items = vec![Sel::Profile { sketch, index: 0 }];
+    d.inputs[1].items = vec![Sel::SketchCurve { id: "up".into(), sketch: None }];
+    let Kind::Sweep { opts, .. } = &mut d.kind else { panic!("{:?}", d.kind) };
+    assert_eq!((opts.start_offset.as_str(), opts.end_offset.as_str()), ("0 mm", "0 mm"));
+    (opts.start_offset, opts.end_offset) = ("5 mm".into(), "10 mm".into());
+    h.frames(2);
+    h.step(&json!({"widget":"OK"})).unwrap();
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.session.log);
+    let stored = |h: &Harness| {
+        let f = h.app.session.doc.features.last().unwrap();
+        let FeatureKind::Sweep { start_offset, end_offset, .. } = &f.kind else { panic!("{:?}", f.kind) };
+        [start_offset, end_offset].map(|e| e.as_ref().map(|e| e.as_str().to_string()))
+    };
+    assert_eq!(stored(&h), [Some("5 mm".to_string()), Some("10 mm".to_string())]);
+    let bounds = solidcraft_engine::kernel::measure(&h.app.session.model.state().bodies[0].body).unwrap().bbox;
+    assert!((bounds.min.z - 5.0).abs() < 1e-6 && (bounds.max.z - 30.0).abs() < 1e-6, "{bounds:?}");
+    let id = h.app.session.doc.features.last().unwrap().id;
+    h.step(&json!({"call":"ui.editFeature","params":{"feature":id}})).unwrap();
+    h.frames(8);
+    let Kind::Sweep { opts, .. } = &mut h.app.dialog.as_mut().unwrap().kind else { panic!("not the sweep's form") };
+    assert_eq!((opts.start_offset.as_str(), opts.end_offset.as_str()), ("5 mm", "10 mm"));
+    opts.start_offset = "0 mm".into();
+    h.step(&json!({"widget":"OK"})).unwrap();
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.session.log);
+    assert_eq!(stored(&h), [None, Some("10 mm".to_string())]);
 }
 
 #[test]

@@ -4624,7 +4624,13 @@ mod tests {
         let k: FeatureKind = serde_json::from_value(old.clone()).unwrap();
         let FeatureKind::Sweep { orientation, twist, scale, .. } = &k else { panic!("{k:?}") };
         assert!(orientation.is_perpendicular() && twist.is_none() && scale.is_none());
+        assert!(matches!(&k, FeatureKind::Sweep { start_offset: None, end_offset: None, .. }), "{k:?}");
         assert_eq!(serde_json::to_value(&k).unwrap(), old);
+        // #37695: how far the sweep stops short of its path's ends.
+        let mut short = old;
+        (short["start_offset"], short["end_offset"]) = ("5 mm".into(), "2 * gap".into());
+        let k: FeatureKind = serde_json::from_value(short.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&k).unwrap(), short);
         let old = serde_json::json!({"type": "surface_sweep", "sketch": 1, "path_sketch": 2, "path": ["l1"]});
         let k: FeatureKind = serde_json::from_value(old.clone()).unwrap();
         assert_eq!(serde_json::to_value(&k).unwrap(), old);

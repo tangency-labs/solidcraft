@@ -857,6 +857,16 @@ pub struct SweepParams {
     pub path_edges: Option<PathEdgePoints>,
     #[serde(flatten, deserialize_with = "feature_common")]
     pub shape: SweepShape,
+    /// How far past the path's start the sweep begins: 0 or more, a length along the path (an arc
+    /// length on curves). The profile is carried there as drawn; a twist and an end scale run over
+    /// what is left. Not with `rails`. Default: 0.
+    #[serde(default)]
+    pub start_offset: Option<LengthExpr>,
+    /// How far before the path's end the sweep stops, measured as `start_offset`; the two together
+    /// must be less than the path's length. Round a closed path both are measured from the profile.
+    /// Default: 0.
+    #[serde(default)]
+    pub end_offset: Option<LengthExpr>,
     /// How the sweep combines with existing bodies. Default: new.
     #[serde(default)]
     pub operation: Option<OperationParam>,

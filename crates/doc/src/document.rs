@@ -2484,6 +2484,15 @@ pub enum FeatureKind {
         /// their stored face names resolve.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         whole_curves: bool,
+        /// How far past the path's start the sweep begins, a length along the path (#37695;
+        /// `format/pending/sweep-stops-short-of-path-ends.rs`). None: at the start.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[walk(length = "Start offset")]
+        start_offset: Option<Expr>,
+        /// How far before the path's end the sweep stops, a length along the path. None: at the end.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[walk(length = "End offset")]
+        end_offset: Option<Expr>,
     },
     /// Hollow a body leaving walls of `thickness`, removing the faces at the given points.
     Shell {

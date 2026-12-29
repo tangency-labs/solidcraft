@@ -84,7 +84,7 @@ pub(crate) use imp::{
     extrusion_sources, face_section, loft, loft_centerline, loft_curves, loft_joined, loft_joined_end_frames, loft_many_rails,
     loft_sections_to_point, loft_sections_to_point_with_rails, loft_to_point, loft_to_point_tangent, loft_to_point_with_rails, nearest_on_chain,
     path_curve, project_onto_face, project_onto_face_with_turns, project_past_face, rail_curves, railed_skin, revolve, screw, screw_holds_axis,
-    screw_radial, sheet_curves, skin_sections, sphere, sweep, sweep_controlled, torus,
+    screw_radial, sheet_curves, skin_sections, sphere, sweep, sweep_controlled, torus, trimmed,
 };
 
 pub(crate) use imp::extrude_box;
@@ -2586,10 +2586,24 @@ mod imp {
     /// profile's segments on `plane`: the solid sweep's outlines, or the surface sweep's chains.
     pub(crate) fn at_path_start<'a>(plane: &Plane, segs: impl Iterator<Item = &'a Seg2>, path: &[crate::PathSeg], translate: bool) -> Result<Plane> {
         let Some(start) = path.first().map(crate::PathSeg::start) else { return Ok(*plane) };
+        let Some((at, along)) = profile_along(plane, segs, path) else { return Ok(*plane) };
+        let forward = if translate {
+            affine_moved(&IDENTITY, at - start)
+        } else {
+            carried_through(path, along).ok_or_else(|| KernelError::Invalid("a path segment has no direction".into()))?
+        };
+        Ok(placed(plane, &affine_inverse(&forward)))
+    }
+
+    /// Where along `path` the profile on `plane` lies, when that is not at its start: the crossing
+    /// nearest the profile, else the point of the path nearest it ([`at_path_start`]), with the
+    /// length along the path to it.
+    fn profile_along<'a>(plane: &Plane, segs: impl Iterator<Item = &'a Seg2>, path: &[crate::PathSeg]) -> Option<(Vec3, f64)> {
+        let start = path.first().map(crate::PathSeg::start)?;
         let lens: Vec<f64> = path.iter().map(seg_len).collect();
         let total: f64 = lens.iter().sum();
         if !(total > 0.0 && total.is_finite()) || plane.height(start).abs() <= (total * 1e-9).max(1e-9) {
-            return Ok(*plane);
+            return None;
         }
         let mids: Vec<Vec3> = segs.map(|s| plane.to_world(s.point_at(0.5))).collect();
         let centre = mids.iter().fold(Vec3::ZERO, |s, q| s + *q) * (1.0 / mids.len().max(1) as f64);
@@ -2621,15 +2635,93 @@ mod imp {
             before += len;
         }
         let nearest = crossings.into_iter().min_by(|a, b| a.0.dist(centre).total_cmp(&b.0.dist(centre)));
-        let Some((at, along)) = nearest.or_else(|| nearest_on_path(path, &lens, centre)) else {
-            return Ok(*plane);
+        nearest.or_else(|| nearest_on_path(path, &lens, centre))
+    }
+
+    /// The path and the profile's plane of a sweep that stops `short` of its path's ends
+    /// ([`crate::trimmed_sweep`]).
+    pub(crate) fn trimmed(
+        plane: &Plane,
+        segs: &[Seg2],
+        path: &[crate::PathSeg],
+        ctl: &crate::SweepOptions,
+        short: [f64; 2],
+    ) -> Result<(Plane, Vec<crate::PathSeg>)> {
+        let bad = || KernelError::Invalid("a path segment has no direction".into());
+        let [before, after] = short;
+        if !short.iter().all(|s| s.is_finite() && *s >= 0.0) {
+            return Err(KernelError::Invalid("the distances a sweep stops short of its path's ends must be 0 or more".into()));
+        }
+        if before > 0.0 && !ctl.rails.is_empty() {
+            return Err(KernelError::Invalid(
+                "not supported yet: a sweep with guide rails that starts past the path's start: its profile meets the rails where they start".into(),
+            ));
+        }
+        let total = path.iter().map(crate::PathSeg::length).sum::<Option<f64>>().ok_or_else(bad)?;
+        // Less than the shortest span a cut leaves ([`crate::PathSeg::between`]) is nothing.
+        let left = total - before - after;
+        if left.is_nan() || left <= 1e-6 {
+            let [before, after, total] = [before, after, total].map(crate::blend::trimmed_mm);
+            return Err(KernelError::Invalid(format!(
+                "the sweep would stop {before} mm short of the path's start and {after} mm short of its end, which leaves nothing of the {total} mm long path: together the two distances must be less than its length"
+            )));
+        }
+        let ends = path.first().map(crate::PathSeg::start).zip(path.last().map(crate::PathSeg::end));
+        let closed = ends.is_some_and(|(a, b)| a.dist(b) <= 1e-6);
+        // Round a closed path the sweep starts at its profile, wherever the path is listed from.
+        let turned = if closed { profile_along(plane, segs.iter(), path) } else { None }.and_then(|(_, along)| {
+            let mut round = crate::PathSeg::between(path, along, total)?;
+            round.extend(crate::PathSeg::between(path, 0.0, along)?);
+            Some(round)
+        });
+        let path = turned.as_deref().unwrap_or(path);
+        let kept = crate::PathSeg::between(path, before, total - after).ok_or_else(bad)?;
+        let translate = ctl.orientation == crate::SweepOrientation::Parallel;
+        let drawn = at_path_start(plane, segs.iter(), path, translate)?;
+        let at = if before > 0.0 { carried_past(&drawn, path, before, &kept, ctl.orientation)? } else { drawn };
+        // A profile beside the path whose plane meets what is left of it farther on would be taken
+        // for one drawn there.
+        let again = at_path_start(&at, segs.iter(), &kept, translate)?;
+        if again.origin.dist(at.origin) > 1e-6 * (1.0 + total) {
+            return Err(KernelError::Invalid(
+                "the profile lies beside the path, not across its start, so where the shortened sweep starts is not clear: draw the profile across the path's start".into(),
+            ));
+        }
+        Ok((at, kept))
+    }
+
+    /// `drawn`, a profile's plane at the start of `path`, where the sweep of the whole path has it
+    /// `before` along: at the start of `kept`, the path from there.
+    fn carried_past(
+        drawn: &Plane,
+        path: &[crate::PathSeg],
+        before: f64,
+        kept: &[crate::PathSeg],
+        orientation: crate::SweepOrientation,
+    ) -> Result<Plane> {
+        let bad = || KernelError::Invalid("a path segment has no direction".into());
+        // Less than a joint's gap past the start is the start.
+        let Some(passed) = crate::PathSeg::between(path, 0.0, before) else { return Ok(*drawn) };
+        let (Some(from), Some(first)) = (path.first(), kept.first()) else { return Err(bad()) };
+        let (origin, to) = (from.start(), first.start());
+        let ((t0, _), (t1, _)) = (from.tangents().ok_or_else(bad)?, first.tangents().ok_or_else(bad)?);
+        let turn = match orientation {
+            crate::SweepOrientation::Parallel => IDENTITY,
+            crate::SweepOrientation::Perpendicular => {
+                let m = carried_through(&passed, f64::INFINITY).ok_or_else(bad)?;
+                // Where the first point kept is a corner, the profile leaves it turned round it.
+                let (_, came) = passed.last().and_then(crate::PathSeg::tangents).ok_or_else(bad)?;
+                affine_after(&turn_between(to, came, t1), &m)
+            }
+            crate::SweepOrientation::Direction(_) => {
+                let plain = crate::SweepOptions { orientation, ..crate::SweepOptions::default() };
+                let stations = crate::sweep_path::controlled_stations(drawn, &[origin, to], &[t0, t1], &[], &plain)?;
+                let [x, y, z] = stations.last().ok_or_else(bad)?.m;
+                Affine { m: [p(x), p(y), p(z)], t: [0.0; 3] }
+            }
         };
-        let forward = if translate {
-            affine_moved(&IDENTITY, at - start)
-        } else {
-            carried_through(path, along).ok_or_else(|| KernelError::Invalid("a path segment has no direction".into()))?
-        };
-        Ok(placed(plane, &affine_inverse(&forward)))
+        // Onto the first point kept exactly.
+        Ok(placed(drawn, &affine_moved(&turn, to - apply(&turn, origin))))
     }
 
     /// The point of `path` (its segments `lens` long) nearest `q`, and the length along the path

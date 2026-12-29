@@ -1,0 +1,50 @@
+{
+  "en": {
+    "ui.sweep_start_offset": "Start Offset",
+    "ui.sweep_start_offset_tip": "How far past the path's start the sweep begins, measured along the path. The profile moves there; the path's sketch stays as it is. Not with guide rails.",
+    "ui.sweep_end_offset": "End Offset",
+    "ui.sweep_end_offset_tip": "How far before the path's end the sweep stops, measured along the path."
+  },
+  "de": {
+    "ui.sweep_start_offset": "Startversatz",
+    "ui.sweep_start_offset_tip": "Wie weit hinter dem Anfang des Pfads die Pfadaustragung beginnt, entlang des Pfads gemessen. Das Profil wandert dorthin, die Pfadskizze bleibt unverändert. Nicht zusammen mit Leitkurven.",
+    "ui.sweep_end_offset": "Endversatz",
+    "ui.sweep_end_offset_tip": "Wie weit vor dem Ende des Pfads die Pfadaustragung aufhört, entlang des Pfads gemessen."
+  },
+  "ar": {
+    "ui.sweep_start_offset": "إزاحة البداية",
+    "ui.sweep_start_offset_tip": "المسافة بعد بداية المسار التي يبدأ عندها الكنس، مقيسة على طول المسار. ينتقل المقطع إلى هناك ويبقى رسم المسار كما هو. لا تُستخدم مع الأدلة.",
+    "ui.sweep_end_offset": "إزاحة النهاية",
+    "ui.sweep_end_offset_tip": "المسافة قبل نهاية المسار التي يتوقف عندها الكنس، مقيسة على طول المسار."
+  },
+  "he": {
+    "ui.sweep_start_offset": "היסט התחלה",
+    "ui.sweep_start_offset_tip": "כמה אחרי תחילת המסלול מתחילה הסחיפה, במדידה לאורך המסלול. הפרופיל עובר לשם וסקיצת המסלול נשארת כפי שהיא. לא יחד עם מסילות.",
+    "ui.sweep_end_offset": "היסט סיום",
+    "ui.sweep_end_offset_tip": "כמה לפני סוף המסלול נעצרת הסחיפה, במדידה לאורך המסלול."
+  },
+  "ja": {
+    "ui.sweep_start_offset": "開始オフセット",
+    "ui.sweep_start_offset_tip": "スイープがパスの始点からどれだけ先で始まるかを、パスに沿った長さで指定します。プロファイルはそこへ移動し、パスのスケッチは変わりません。ガイドレールとは併用できません。",
+    "ui.sweep_end_offset": "終了オフセット",
+    "ui.sweep_end_offset_tip": "スイープがパスの終点からどれだけ手前で止まるかを、パスに沿った長さで指定します。"
+  },
+  "ko": {
+    "ui.sweep_start_offset": "시작 오프셋",
+    "ui.sweep_start_offset_tip": "스윕이 경로의 시작점에서 얼마나 지난 곳에서 시작하는지를 경로를 따라 잰 길이로 지정합니다. 프로파일은 그곳으로 옮겨지고 경로 스케치는 그대로입니다. 가이드 레일과 함께 쓸 수 없습니다.",
+    "ui.sweep_end_offset": "끝 오프셋",
+    "ui.sweep_end_offset_tip": "스윕이 경로의 끝점에서 얼마나 앞에서 멈추는지를 경로를 따라 잰 길이로 지정합니다."
+  },
+  "vi": {
+    "ui.sweep_start_offset": "Độ lệch đầu",
+    "ui.sweep_start_offset_tip": "Khoảng cách tính từ đầu đường dẫn đến nơi phép quét bắt đầu, đo dọc theo đường dẫn. Biên dạng được đưa đến đó, còn phác thảo của đường dẫn giữ nguyên. Không dùng cùng đường ray dẫn hướng.",
+    "ui.sweep_end_offset": "Độ lệch cuối",
+    "ui.sweep_end_offset_tip": "Khoảng cách trước điểm cuối đường dẫn mà phép quét dừng lại, đo dọc theo đường dẫn."
+  },
+  "zh": {
+    "ui.sweep_start_offset": "起点偏移",
+    "ui.sweep_start_offset_tip": "扫掠从路径起点之后多远处开始，沿路径测量。轮廓会移到该处，路径草图保持不变。不能与导轨同时使用。",
+    "ui.sweep_end_offset": "终点偏移",
+    "ui.sweep_end_offset_tip": "扫掠在路径终点之前多远处停止，沿路径测量。"
+  }
+}

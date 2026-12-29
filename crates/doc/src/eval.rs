@@ -26299,16 +26299,27 @@ fn centered_extrude(
 /// The region `r` of `ss` swept along `segs`. With `whole_curves` each run of spans of one spline
 /// or ellipse (and of lines in one straight line) is one wall, as Extrude's walls are (#11687): a
 /// profile with a fit spline through five points made four walls of it, each joint an edge. A
-/// sweep saved before keeps a wall per segment, so its stored face names resolve.
-fn swept_region(ss: &SolvedSketch, r: &Region2, segs: &[kernel::PathSeg], ctl: &kernel::SweepOptions, whole_curves: bool) -> Result<Body> {
+/// sweep saved before keeps a wall per segment, so its stored face names resolve. `short`: how far
+/// the sweep stops short of the path's start and of its end (#37695).
+fn swept_region(
+    ss: &SolvedSketch,
+    r: &Region2,
+    segs: &[kernel::PathSeg],
+    ctl: &kernel::SweepOptions,
+    whole_curves: bool,
+    short: [f64; 2],
+) -> Result<Body> {
+    // Without a distance, the profile and the path as they always were.
+    let trimmed = if short == [0.0; 2] { None } else { Some(kernel::trimmed_sweep(&ss.plane, r, segs, ctl, short)?) };
+    let (plane, segs) = trimmed.as_ref().map_or((&ss.plane, segs), |(plane, kept)| (plane, kept.as_slice()));
     if !whole_curves {
-        return Ok(kernel::sweep_with(&ss.plane, r, segs, ctl)?);
+        return Ok(kernel::sweep_with(plane, r, segs, ctl)?);
     }
     let curves = crate::config::ExactSketchCurves::new(ss);
     let one_curve = |s: &cad_values::Seg2, t: &cad_values::Seg2| {
         curves.find_free_form(s).is_some_and(|id| curves.find_free_form(t).is_some_and(|other| other == id))
     };
-    Ok(kernel::sweep_whole_sides(&ss.plane, r, segs, ctl, &one_curve)?)
+    Ok(kernel::sweep_whole_sides(plane, r, segs, ctl, &one_curve)?)
 }
 
 /// [`centered_extrude`] with its faces named by `roles`: `region` extruded straight from `start`
@@ -28729,8 +28740,12 @@ fn feature_tools_with_constructor(
             rails,
             rail_fit,
             whole_curves,
+            start_offset,
+            end_offset,
             ..
         } => {
+            let offset = |e: &Option<crate::Expr>| e.as_ref().map_or(Ok(0.0), |e| val(vals, e, Kind::Length));
+            let short = [offset(start_offset)?, offset(end_offset)?];
             let ss = require_sketch(doc, st, sketch.0, "sketch")?;
             // The path is a chain of a body's edges (#2216) or the curves of a sketch.
             if let Some(body) = path_body {
@@ -28745,7 +28760,7 @@ fn feature_tools_with_constructor(
                 let path_start = segs.first().map(kernel::PathSeg::start).unwrap_or(start);
                 return along_rails(doc, st, rails, f.component, path_start, &[rail_plane(&ss.plane)], |rails| {
                     let ctl = sweep_control(vals, orientation, twist, scale, rails, *rail_fit)?;
-                    regions.iter().map(|r| Ok(tool(r, swept_region(ss, r, &segs, &ctl, *whole_curves)?))).collect()
+                    regions.iter().map(|r| Ok(tool(r, swept_region(ss, r, &segs, &ctl, *whole_curves, short)?))).collect()
                 });
             }
             // Each path curve in the sketch it is in, mapped into the feature's frame: the path
@@ -28779,9 +28794,13 @@ fn feature_tools_with_constructor(
                 let ctl = sweep_control(vals, orientation, twist, scale, rails, *rail_fit)?;
                 // A path through 3D sketch curves: its drawn splines exactly, the rest as points.
                 if let Some(path) = &points {
+                    if short != [0.0; 2] {
+                        let segs = kernel::path_segs(path)?;
+                        return regions.iter().map(|r| Ok(tool(r, swept_region(ss, r, &segs, &ctl, false, short)?))).collect();
+                    }
                     return regions.iter().map(|r| Ok(tool(r, kernel::sweep_point_path_with(&ss.plane, r, path, &ctl)?))).collect();
                 }
-                regions.iter().map(|r| Ok(tool(r, swept_region(ss, r, &segs, &ctl, *whole_curves)?))).collect()
+                regions.iter().map(|r| Ok(tool(r, swept_region(ss, r, &segs, &ctl, *whole_curves, short)?))).collect()
             })
         }
         FeatureKind::Pipe { path_sketch, path, path_body, path_edges, diameter, wall, .. } => {

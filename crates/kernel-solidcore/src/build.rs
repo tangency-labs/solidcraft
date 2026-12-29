@@ -2176,6 +2176,20 @@ pub fn sweep_whole_sides(
     smlib_sweep(plane, region, path, ctl, Some(one_curve))
 }
 
+/// The path and the profile's plane of a sweep along `path` that stops `short` of the path's start
+/// and of its end, for [`sweep_with`] and [`sweep_whole_sides`]: the path between the two, each
+/// distance a length along it (an arc length on a curve), and the profile of `region` on `plane`
+/// carried to the first point kept as the sweep of the whole path `ctl` describes carries it (its
+/// twist and end scale left out: they run over what is left, from the profile as drawn). Round a
+/// closed path both distances are measured from the profile, and the sweep is left open there.
+///
+/// Refused: a distance below 0, distances that leave nothing of the path, and a start distance with
+/// guide rails.
+pub fn trimmed_sweep(plane: &Plane, region: &Region2, path: &[PathSeg], ctl: &crate::SweepOptions, short: [f64; 2]) -> Result<(Plane, Vec<PathSeg>)> {
+    let segs: Vec<Seg2> = region.loops().flat_map(|l| l.segs.iter().copied()).collect();
+    crate::smlib_sweeps::trimmed(plane, &segs, path, ctl, short)
+}
+
 /// Where the line along `sketch`'s normal through `point` meets `plane`, as a level along that
 /// normal ([`solidcore_ops::prism::level_on_plane`]).
 pub fn level_on_plane(sketch: &Plane, point: Vec3, plane: &Plane) -> Result<f64> {

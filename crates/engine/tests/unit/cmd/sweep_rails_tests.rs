@@ -97,6 +97,24 @@ fn a_rail_sweeps_a_frustum_and_stretching_is_an_edit() {
     assert!((stretched.bbox.max.y - 10.0).abs() < 1e-3 && (stretched.bbox.min.y + 10.0).abs() < 1e-3, "{:?}", stretched.bbox);
 }
 
+/// #37695: with a rail a sweep may stop short of its path's end, as the whole sweep has it there:
+/// halfway along the rail that closes in from radius 10 to 5 the circle is 7.5, a frustum 20 high.
+/// Starting past the path's start is refused with the reason: the profile meets the rail there.
+#[test]
+fn a_railed_sweep_stops_short_of_its_paths_end_only() {
+    let mut s = setup();
+    let rail = json!([{"curves": ["in"]}]);
+    sweep(&mut s, "Half", json!({"rails": rail.clone(), "end_offset": 20})).unwrap();
+    let m = measure(&s, "Half");
+    let volume = PI * 20.0 / 3.0 * (100.0 + 75.0 + 56.25);
+    assert!((m.volume - volume).abs() < 2e-3 * volume, "volume {} vs {volume}", m.volume);
+    assert!((m.bbox.max.z - 20.0).abs() < 1e-4, "{:?}", m.bbox);
+    let before = s.doc.features.len();
+    let e = sweep(&mut s, "Late", json!({"rails": rail, "start_offset": 5})).unwrap_err();
+    assert!(e.contains("guide rails") && e.contains("past the path's start"), "{e}");
+    assert_eq!(s.doc.features.len(), before);
+}
+
 /// Two arcs bulging apart carry a line between them: the sheet fills the region between the
 /// arcs in the XZ plane, area 2(a√(R² − a²) + R² asin(a/R)) − 400 with R = 25, a = 20.
 #[test]

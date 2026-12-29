@@ -2581,7 +2581,7 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
             enter |= crate::dialogs_new_component::name_row(d, host);
             cut_options(host, &mut d.extra, operation);
             if let Kind::Sweep { opts, .. } = &mut d.kind {
-                enter |= crate::dialogs_sweep::advanced_rows(host, opts, "sw");
+                enter |= crate::dialogs_sweep::advanced_rows(host, opts, "sw", true);
             }
         }
         k @ Kind::Move { .. } => {
