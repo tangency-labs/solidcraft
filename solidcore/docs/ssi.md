@@ -323,7 +323,11 @@ flag saying whether the general intersector is still needed; when it is, `do_int
 first. Any other pair, and every B-spline, procedural blend, offset or curve-bounded surface, goes
 straight to the general intersector. A sphere takes a cylinder as it takes a cone, and a sphere,
 cone, cylinder or surface of revolution first runs the torus's cases against a torus second, with
-the UV curves swapped, so these pairs take the same closed form in either order. A surface of
+the UV curves swapped, so these pairs take the same closed form in either order. Two tori about
+one axis meet in their circles too, except where they share a stretch of their tubes or where one
+of them reaches the axis (its tube then meets the other's across the axis too). Their circles keep
+the order and the direction of the general intersector's curves, which it still traces for that: the
+edges of a cut follow both, and a saved design names an edge by its place among them. A surface of
 revolution or an extrusion first still sends a cylinder to the general intersector, though the
 cylinder first takes the closed form.
 
@@ -356,6 +360,10 @@ In the port (`do_intersection_with_caches`, `intersect/surface_intersector/p5.rs
    the intersection: it is no start point (`BoundaryPointClass::beside_seam`, `p2.rs`). The trace
    passes through a start point on a boundary it runs along, so the point put the curve's UV image
    on the seam where the intersection, a wall 7e-8 beside the seam's plane, never is.
+   A boundary curve of an offset surface is fitted, and at a parameter it can be further along the
+   side than the surface is. A ring traced from such a start point ends beside it, on the
+   intersection; that start point is moved along its side to where the surfaces meet when this closes
+   the ring (`close_ring_at_its_side`, `p3.rs`, #39719). Every other trace keeps its start point.
    For two cylinder surfaces, the marcher first uses start points whose surface positions agree
    to rounding and whose tangent grazes at least two domain sides and crosses another
    (`prioritize_grazing_cylinder_starts`, `p5.rs`). The sides can belong to different domains.
@@ -380,6 +388,23 @@ came out as if the centres were one. Between two exact surfaces the trace is now
 (going out across it, the two sides come to lie clear of the other surface on opposite sides of it) and
 the arc is found over the seam, one root per point, with its ends where the seam itself crosses the
 other surface, so both arcs end at the same points (`adv_surface_intersector/side_arcs.rs`).
+A trace that starts where a boundary crosses the other surface can be such an arc too. At its far tip it
+runs on through the band the surfaces lie within the tolerance in, and two of them ended 0.001 mm apart
+(#39711). A boolean leaves them so at first, and what it gives then is its result where that keeps the
+crossing: a valid body that is neither empty nor an operand given back whole (as many faces of each kind,
+and the same volume). Else, where the user combines two bodies (`session::combining`), it runs again with
+the pieces joined (`Kernel::with_side_pieces`, `with_pieces_joined`), and takes that body only if it is
+valid and has every piece of the operands. Every other caller leaves the pieces as they are: the booleans
+inside a round, an offset or a split, and `union_all`, `union_copies` and `intersect_copies`. In the second
+run the arc takes the trace's place where it is proved and has the same ends. An arc too low to be proved, cut off the tip of a loop that is clear
+elsewhere, keeps its trace, with its ends moved to the tips (`side_arcs::end_at_the_tips`). Where its
+last span would then cross the seam by more than the tolerance, which the crossing never does, the
+crossing is lost. An end that is an exact root on a boundary stays: the next curve ends in it too.
+Where a trace from inside proves a crossing and no curve follows it, as round a tip that turns in under
+twenty tolerances, it is lost too. Two faces that both hold a point of a lost crossing are refused: a
+body cut without that curve is wrong and nothing would say so. One that runs where either face is cut away
+refuses nothing. Two losses are still silent: a sliver under twenty tolerances high proves nothing, and a
+trace from a boundary that runs on past such a tip keeps its end there, which leaves the loop open.
 
 In `ssi` (`ssi/src/intersect.rs`, `piece.rs`) completeness is proved instead of seeded:
 1. each B-spline is cut into rational Bézier pieces by knot insertion [12];
@@ -578,7 +603,9 @@ faces' UV domains with the curve angle tolerance, then for each curve:
   caps across the seam of a closed B-spline and on blends without a certified bound, still use the eight-sample centre-of-curvature check `cap_centre_within_tolerance` until after the SSI
   switchover (Phase A1). When collapsed, the curve becomes a touch point once per cap. An edge there
   would join faces within tolerance of each other across a band tol / θ wide, wider than the cap,
-  which the merge pairs as coincident;
+  which the merge pairs as coincident. Where the sampled check decides, a piece of a longer closed loop
+  stays a curve in a boolean's second try (`keep_pieces_of_longer_loops`, #39711): a seam can cut a cap's
+  worth off the tip of a loop of any length, and a point there leaves the rest of the loop open;
 - a degenerate curve (a touch point) is classified at its point on both faces and kept as a point when
   it is on or inside both;
 - every other curve is classified on each face (`curve_on_classify_mut`), with its UV curve when SSI
@@ -613,10 +640,10 @@ These are the pairs solved in closed form; every other pair is traced.
 | sphere/sphere | not concentric | a circle, or a touch point | `Sphere::intersect_with_sphere` |
 | sphere/cone or cylinder | centre on the axis | circles of the cone or cylinder | `Sphere::intersect_with_cone` |
 | cylinder/cylinder | parallel axes | lines from the circle/circle section | `Cone::intersect_with_cone` |
-| cylinder/cylinder | equal radii, axes meeting | two ellipses | same |
+| cylinder/cylinder | equal radii, axes meeting, each to the tolerance | two ellipses, on the first wall; the second can be off them by both differences, so a trim asks its nearest point | same |
 | plane/surface of revolution | plane through the axis; square to it | the generator rotated in; circles | `surface/surf_of_revolution/p1.rs` |
 | revolution/revolution | same axis, planar generators | circles at the generators' intersections | `surf_of_revolution/p3.rs` |
-| torus/sphere, cone, cylinder or revolution | same axis, planar generators | circles at the generators' intersections, in either order | `surface/surface/p2.rs`, `torus_special_cases_into` |
+| torus/sphere, cone, cylinder, torus or revolution | same axis, planar generators | circles at the generators' intersections, in either order; two tori sharing a stretch of their tubes: the general intersector | `surface/surface/p2.rs`, `torus_special_cases_into` |
 | plane/extrusion, extrusion/extrusion or cylinder | extrusion parallel to the plane or to the other | lines along the extrusion | `surface/surf_of_extrusion/p2.rs` |
 | plane/torus | square to the axis; through it | circles; meridian circles | `surface/torus.rs` (plane side: `surface/plane/p2.rs`, WR-721) |
 
@@ -653,30 +680,9 @@ bound (`c7_tiny_loop_parab_1e-7`). Other conics take the field path.
 segment of the cylinder's circle, s / (1 − s) is a ratio of affine functions of the point, so a
 rational curve of degree p on the cylinder has a rational parameter s(t) of degree p and an axial
 height that is a polynomial over its weight. `surface_drop_lib/cylinder_section.rs` builds it in the
-curve's own parameter with twice its degree (WR-680); a curve it does not apply to is traced.
-On a cone the same ratio holds for the point scaled about the axis to the circle's radius. The scale
-ρ is affine in the height, so the ratio's terms are linear in (x, y, ρ), ρ cancels, and the degrees
-are the cylinder's. The angle comes from the point itself, however near the apex the section passes:
-the traced fit of a section 2e-5 below an apex was up to 3e-4 off, several times the section's
-width, since a whole turn there fits within the drop tolerance. A curve through the apex has no
-angle there and is traced. A piece that ends within 1e-6 of a joint of the circle's segments runs on
-past it on its own segment's extension; there the UV curve is off by up to the square of that way
-over the radius, never by more than the drop tolerance.
-Being on the section does not make the curve a trim the body check takes, which also reads its shape
-in (u, v). On a cone a section is traced where its exact curve would fail there (`check_takes`), in
-two ways. A little below the apex the few control points of a rational piece turn to follow the apex's
-side of the domain. On a cone metres wide v runs over thousands and u does not, so the curve nearly
-stops in (u, v) where its height along the axis turns; that it does not stop on the surface is proved only for
-polynomial trims (`trim_image.rs`), which the traced fit is and a rational curve is not.
-On a plane every curve's UV image is the same curve in the plane's frame.
-Other exact pcurves (sphere, torus sections) are open work.
-
-**Where a closed section starts.** The start of a closed section is a vertex of the result that
-neither body has. An oblique section of a whole cone or cylinder starts at the end of its major
-axis. Within the two faces' tolerances of the seam that start was taken for the seam's crossing, and
-beside a cone's apex the two are a good part of a turn apart. There the section starts on the seam
-instead: the seam is a generator, so its crossing is a line's with the plane (`Cone::seam_start`,
-`surface/cone/p3.rs`).
+curve's own parameter with twice its degree (WR-680); a curve it does not apply to is traced. On a
+plane every curve's UV image is the same curve in the plane's frame.
+Other exact pcurves (sphere, cone, torus sections) are open work.
 
 ## 6. Certification and tolerances
 
@@ -832,7 +838,7 @@ boolean's side.
 | [#2538](https://github.com/tangency-labs/solidcore/issues/2538) | a notch cylinder along a slanted box edge fails (1001, #36) |
 
 **Work that has no issue yet**, to be filed before it is claimed: a certified bound for general
-intersection curves (§6.1); exact pcurves for sphere and torus sections; the merge of the two
+intersection curves (§6.1); exact pcurves for sphere, cone and torus sections; the merge of the two
 implementations ([layers.md](layers.md) §2, step 4 of its order).
 
 ## 10. If you're stuck

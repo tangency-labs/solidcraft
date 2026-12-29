@@ -59,6 +59,9 @@ pub(crate) fn reveal(app: &mut SolveApp, id: u64, body: &str) {
     let scope = if path.is_empty() { format!("c{component}") } else { occurrence_key(&path) };
     app.tree.open_row(&scope);
     app.tree.expanded.insert(format!("{scope}/features"));
+    for folder in folder_chain(&app.session.doc.timeline_groups, id) {
+        crate::timeline_folders::set_open(app, folder, true);
+    }
     app.tree.reveal_feature = Some(Reveal { id, path, history: false });
 }
 
@@ -233,7 +236,29 @@ pub(super) fn rows(app: &mut SolveApp, rows: &mut Rows<'_>, component: u64, path
     let mut window = Window::new(rows.ui());
     let mut key = String::new();
     if !compact {
+        // The timeline folders as the History shows them: a header before the first row in each,
+        // its rows one level in, and nothing of a closed folder but its header.
+        let folders = app.session.doc.timeline_groups.clone();
+        let mut around: Vec<ObjectId> = Vec::new();
         for index in indices.into_iter().take_while(|&index| index < shown) {
+            let id = app.session.doc.features.get(index).map(|f| f.id);
+            let chain = id.filter(|_| !folders.is_empty()).map(|id| folder_chain(&folders, id)).unwrap_or_default();
+            let kept = around.iter().zip(&chain).take_while(|(a, b)| a == b).count();
+            around.truncate(kept);
+            let mut hidden = around.iter().any(|folder| !crate::timeline_folders::is_open(app, *folder, true));
+            for &folder in chain.get(kept..).unwrap_or_default() {
+                if !hidden && let Some(folder) = folders.iter().find(|f| f.id == folder) {
+                    window.catch_up(rows.ui());
+                    folder_row(app, rows, folder, depth + 1 + around.len());
+                    window.catch_up(rows.ui());
+                }
+                hidden = hidden || !crate::timeline_folders::is_open(app, folder, true);
+                around.push(folder);
+            }
+            if hidden {
+                continue;
+            }
+            let depth = depth + around.len();
             if window.builds() {
                 window.catch_up(rows.ui());
                 let _ = feature_row(app, rows, acts, &here, index, depth + 1, None, mark(app, index), None);
@@ -306,7 +331,7 @@ pub(super) fn rows(app: &mut SolveApp, rows: &mut Rows<'_>, component: u64, path
                 // Headers are few: always built, like the marker row.
                 if let Some(folder) = folders.iter().find(|f| f.id == folder) {
                     window.catch_up(rows.ui());
-                    folder_row(app, rows, &folders, folder, depth + 1 + around.len());
+                    folder_row(app, rows, folder, depth + 1 + around.len());
                     window.catch_up(rows.ui());
                 }
                 hidden = !crate::timeline_folders::is_open(app, folder, true);
@@ -595,7 +620,7 @@ fn folder_chain(folders: &[TimelineGroup], feature: u64) -> Vec<ObjectId> {
 
 /// A timeline folder's header (#7221): the vertical History's fold, a click picks it, a double
 /// or slow second click or F2 renames it in the row, and its menu is the vertical History's.
-fn folder_row(app: &mut SolveApp, rows: &mut Rows<'_>, folders: &[TimelineGroup], folder: &TimelineGroup, depth: usize) {
+fn folder_row(app: &mut SolveApp, rows: &mut Rows<'_>, folder: &TimelineGroup, depth: usize) {
     let open = crate::timeline_folders::is_open(app, folder.id, true);
     let selected = app.tree.picked_timeline_groups.contains(&folder.id);
     let icon = crate::timeline::folder_kind_icon(app, folder.id).unwrap_or("feature_group");
@@ -628,9 +653,13 @@ fn folder_row(app: &mut SolveApp, rows: &mut Rows<'_>, folders: &[TimelineGroup]
         crate::scenario::publish_handle(&format!("browser-history-folder:{}", folder.name), rect.center());
     }
     let what = crate::context_menu::RenameWhat::TimelineGroup(folder.id);
-    // F2 and Group Features start the rename before the row is known (the vertical History's own
-    // menu marks it inline without a row); the row takes it over.
-    if let Some(rename) = app.menu.rename.as_mut().filter(|rename| rename.what == what && (!rename.inline || rename.inline_id.is_none())) {
+    // F2 and New Folder start the rename before the row is known (the vertical History's own
+    // menu marks it inline without a row); the row takes it over. Beside a History, which shows
+    // the folder too, the rename stays where it was started.
+    let takes_over = app.preferences.history_in_browser;
+    if let Some(rename) =
+        app.menu.rename.as_mut().filter(|rename| takes_over && rename.what == what && (!rename.inline || rename.inline_id.is_none()))
+    {
         rename.inline = true;
         rename.inline_id = r.row_id;
         rename.focused = false;
@@ -649,7 +678,7 @@ fn folder_row(app: &mut SolveApp, rows: &mut Rows<'_>, folders: &[TimelineGroup]
         let mut menu = vec![crate::ui_kit::Item::action("rename_folder", "Rename Folder", "rename")];
         menu.extend(crate::timeline::edit_holes_item(app, folder.id));
         menu.push(crate::ui_kit::Item::sep());
-        menu.extend(crate::timeline_left::selection_items(app, folders, false));
+        menu.extend(crate::timeline_left::selection_items(app, false));
         if let Some(picked) = crate::ui_kit::Menu::context_items(resp, &menu) {
             if picked.id == "rename_folder" {
                 start_inline_rename(app, what.clone(), r.name_at());
@@ -2889,6 +2918,44 @@ mod tests {
         assert_eq!(inside(&h), [ids[1], ids[2], ids[3]]);
     }
 
+    /// The ordinary Browser, beside a History, has the folder entries in a feature's menu too, and
+    /// its Features folder shows the folders: a header row with its features one level in, closed
+    /// with the fold both Histories share.
+    #[test]
+    fn features_folder_makes_and_shows_timeline_folders() {
+        let mut h = Harness::new();
+        let mut ids = Vec::new();
+        for (i, name) in ["First", "Second", "Third"].into_iter().enumerate() {
+            let size = 5 + i as u64;
+            let r = h.app.run("solid.box", json!({"length":size,"width":size,"height":size,"name":name,"body_name":format!("Body {name}")})).unwrap();
+            ids.push(r["feature"].as_u64().unwrap());
+        }
+        h.app.preferences.browser_hide_features_folder = false;
+        assert!(!h.app.preferences.history_in_browser);
+        h.app.tree.expanded.insert("c0/features".into());
+        h.frames(3);
+        assert_eq!(count("Second"), 1, "the Features folder is open: {:?}", drawn_rows());
+
+        let items = crate::context_menu::items(&h.app, &Target::Feature { id: ids[1] });
+        let item = items.iter().find(|item| item.id == "ui.groupFeatures").expect("New Folder");
+        assert!(item.enabled && item.label == "New Folder", "{item:?}");
+        crate::context_menu::run_item(&mut h.app, item, Pos2::ZERO);
+        let folder = h.app.session.doc.timeline_groups[0].id;
+        assert_eq!(h.app.session.doc.timeline_groups[0].features, [ids[1]]);
+        assert!(h.app.menu.rename.is_some(), "its name is typed next");
+        h.app.menu.rename = None;
+        h.app.run("timeline.rename_group", json!({"group": folder, "name": "Holes"})).unwrap();
+        h.frames(2);
+        assert_eq!((fold_of("Holes"), count("Second")), (Some(false), 0), "folded, as a new folder is in the History");
+
+        h.step(&json!({"click": {"handle": "fold:Holes"}})).unwrap();
+        h.frames(2);
+        assert!(crate::timeline_folders::is_open(&h.app, folder, false), "the fold of the History bar");
+        let rows = drawn_rows();
+        let top = |label: &str| rows.iter().find(|(l, ..)| l == label).map(|row| row.1.top()).unwrap();
+        assert!(top("First") < top("Holes") && top("Holes") < top("Second") && top("Second") < top("Third"), "{rows:?}");
+    }
+
     /// #7221: a feature row's menu in the browser's history puts the feature in a new folder,
     /// whose name is then typed in its header row.
     #[test]
@@ -2896,12 +2963,10 @@ mod tests {
         let mut h = Harness::new();
         let first =
             h.app.run("solid.box", json!({"length":5,"width":5,"height":5,"name":"First","body_name":"A"})).unwrap()["feature"].as_u64().unwrap();
-        let items = crate::context_menu::items(&h.app, &Target::Feature { id: first });
-        assert!(items.iter().all(|item| item.id != "ui.groupFeatures"), "not in the Browser beside a History");
         h.app.run("view.history_layout", json!({"dock":"browser"})).unwrap();
         h.frames(2);
         let items = crate::context_menu::items(&h.app, &Target::Feature { id: first });
-        let item = items.iter().find(|item| item.id == "ui.groupFeatures").expect("Group Features");
+        let item = items.iter().find(|item| item.id == "ui.groupFeatures").expect("New Folder");
         crate::context_menu::run_item(&mut h.app, item, Pos2::ZERO);
         assert_eq!(h.app.session.doc.timeline_groups.len(), 1);
         assert_eq!(h.app.session.doc.timeline_groups[0].features, [first]);

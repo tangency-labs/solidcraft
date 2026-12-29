@@ -813,22 +813,69 @@ fn a_nested_subassembly_lists_joints_one_level_deep() {
     let rows = |label: &str| crate::browser::drawn_rows().into_iter().filter(|r| r.0 == label).count();
     assert_eq!((rows("Hinge"), rows("XY")), (1, 0));
 
-    // Editing A2 in place, or a part inside it, the top Joints row lists A2's joints instead.
+    // Editing A2 in place, or a part inside it, the top Joints row still lists the design's joints
+    // and none of A2's (#42091). A2's own row lists XY: it opens, and so do the rows down to it.
+    let keys = [format!("o:{a1}"), format!("o:{a1}/{a2}")];
     for (component, path) in [("A2", vec![a1, a2]), ("X", vec![a1, a2, x])] {
+        h.app.run("component.activate", json!({"component": "root"})).unwrap();
+        h.frames(3);
+        for key in &keys {
+            h.app.tree.expanded.remove(key);
+            h.app.tree.collapsed.insert(key.clone());
+        }
+        h.frames(3);
+        assert_eq!((rows("A2:1"), rows("XY")), (0, 0), "A1 is closed");
         h.app.run("component.activate", json!({"component": component, "occurrence": path.last(), "path": path})).unwrap();
         h.frames(3);
-        assert_eq!((rows("Hinge"), rows("XY")), (0, 1), "editing {component} in place");
+        assert_eq!((rows("Hinge"), rows("Bolt"), rows("XY")), (1, 1, 1), "editing {component} in place");
+        let order: Vec<String> = crate::browser::drawn_rows().into_iter().map(|r| r.0).collect();
+        let at = |label: &str| order.iter().position(|l| l == label).unwrap_or_else(|| panic!("{label} in {order:?}"));
+        assert!(at("Hinge") < at("A2:1") && at("A2:1") < at("XY") && order[at("XY") - 1] == "Joints", "XY under A2 only: {order:?}");
+        // Closed by hand it stays closed while A2 is edited.
+        let own = format!("{}/own-joints", keys[1]);
+        crate::browser::toggle(&mut h.app, &own, true);
+        h.frames(3);
+        assert_eq!(rows("XY"), 0, "closed by hand");
+        crate::browser::toggle(&mut h.app, &own, true);
+        h.frames(3);
+        assert_eq!(rows("XY"), 1, "and opened again");
+        h.app.tree.expanded.remove(&own);
     }
-    // A link to the design's Bolt (an assistant's answer) still shows its row while X is edited
-    // in place: in A1's "Joints in <design>" folder, as the top row lists A2's joints.
-    assert_eq!(rows("Bolt"), 0);
+    // A link to the design's Bolt (an assistant's answer) shows it in the top row, once.
     let bolt = id(&h, "Bolt");
+    let open = crate::browser::rows_start_open(&h.app);
+    crate::browser::toggle(&mut h.app, "c0/joints", open);
+    h.frames(3);
+    assert_eq!(rows("Bolt"), 0, "the top row is closed");
     crate::browser::reveal_joint(&mut h.app, bolt);
     h.frames(3);
-    assert_eq!((rows("Bolt"), rows("XY")), (1, 1), "the link shows Bolt; the top row still lists A2's XY");
+    assert_eq!((rows("Bolt"), rows("XY")), (1, 1), "the link shows Bolt, and A2's XY stays in A2's row");
     h.app.run("component.activate", json!({"component": "root"})).unwrap();
     h.frames(3);
     assert_eq!((rows("Hinge"), rows("XY")), (1, 0), "back in the design");
+
+    // In a group of components that is closed, the rows down to A2 show only with the group open: by
+    // editing A2 in place, and by a link to its joint.
+    let group = h.app.run("browser.group", json!({"folder": "components", "name": "Units", "items": [a1.to_string()]})).unwrap();
+    let group = format!("c0/g{}", group["group"].as_u64().unwrap());
+    let xy = id(&h, "XY");
+    for by_link in [false, true] {
+        h.app.run("component.activate", json!({"component": "root"})).unwrap();
+        h.frames(3);
+        for key in keys.iter().chain([&group]) {
+            h.app.tree.expanded.remove(key);
+            h.app.tree.collapsed.insert(key.clone());
+        }
+        h.frames(3);
+        assert_eq!((rows("Units"), rows("A1:1"), rows("XY")), (1, 0, 0), "the group is closed");
+        if by_link {
+            crate::browser::reveal_joint(&mut h.app, xy);
+        } else {
+            h.app.run("component.activate", json!({"component": "A2", "occurrence": a2, "path": [a1, a2]})).unwrap();
+        }
+        h.frames(3);
+        assert_eq!((rows("A2:1"), rows("XY")), (1, 1), "in the group, by a link: {by_link}");
+    }
 }
 
 /// A joint lights the faces it was picked on (#27919): each side's face on its own placement's
