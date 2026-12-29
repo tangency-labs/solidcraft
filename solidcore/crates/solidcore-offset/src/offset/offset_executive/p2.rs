@@ -1733,7 +1733,7 @@ fn face_has_lamina_edge(original: &Brep, face: FaceId) -> Result<bool> {
 /// point of it can be in that band (see [`TrimmedFace::far`]).
 ///
 /// [`point_classify_prepared`]: crate::query::face::p2::point_classify_prepared
-struct TrimmedFace<'a> {
+pub(super) struct TrimmedFace<'a> {
     kernel: &'a Kernel,
     brep: &'a Brep,
     face: FaceId,
@@ -1759,7 +1759,7 @@ impl<'a> TrimmedFace<'a> {
     /// # Errors
     ///
     /// [`SolidError::Cancelled`] from the trims' subdivision.
-    fn of(
+    pub(super) fn of(
         kernel: &'a Kernel,
         brep: &'a Brep,
         face: FaceId,

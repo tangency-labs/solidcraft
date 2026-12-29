@@ -1,0 +1,85 @@
+{
+  "area": "surfaces",
+  "bodies": {
+    "b4": {
+      "keeping_splines": false,
+      "trusted": true
+    }
+  },
+  "calls": [
+    {
+      "inputs": [
+        "b4"
+      ],
+      "op": "offset_sheet_along",
+      "outputs": [
+        "b5"
+      ],
+      "params": {
+        "at": [
+          [
+            0,
+            1
+          ],
+          [
+            1,
+            4
+          ]
+        ],
+        "from": [
+          0,
+          0,
+          0
+        ],
+        "smooth": false,
+        "to": [
+          0,
+          0,
+          20
+        ]
+      }
+    }
+  ],
+  "case": "40206-offset-cylinder-side-to-a-cone",
+  "expected": {
+    "area_mm2": 1842.5086041151358,
+    "bbox": {
+      "min": [
+        -16,
+        -16,
+        0
+      ],
+      "max": [
+        16,
+        16,
+        20
+      ]
+    },
+    "body_count": 1,
+    "boundary_edges": 2,
+    "faces": 1,
+    "method": "a cylinder's point at height z moves outward by d(z) = 1 + 3z/20 at the same height, so the radii are 13 and 16 on the same two planes: a cone's side, A = pi (13 + 16) sqrt(20^2 + 3^2) = 1842.51",
+    "source": "analytic",
+    "surface_types": [
+      "cone"
+    ],
+    "tolerance": {
+      "rel": 1e-07
+    }
+  },
+  "expressible": true,
+  "operation_expressible": true,
+  "records": "40206-offset-cylinder-side-to-a-cone.bodies.json.gz",
+  "result": [
+    {
+      "body": "Sheet",
+      "made": "b5"
+    }
+  ],
+  "sources": [
+    "tangency-labs/solidcraft#40206"
+  ],
+  "ungraded": [],
+  "what": "the side of a cylinder r 12, 20 high, offset 1 at the bottom to 4 at the top: the cone of radii 13 and 16",
+  "why_not": []
+}
