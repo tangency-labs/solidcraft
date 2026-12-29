@@ -7559,6 +7559,9 @@ pub(crate) mod tests {
             fn tolerance(&self) -> Option<f64> {
                 Some(self.own.tolerance())
             }
+            fn is_sheet(&self) -> Option<bool> {
+                Some(self.own.is_surface())
+            }
             fn queries(&self) -> Option<Result<Box<dyn HeldQueries + '_>, BackendError>> {
                 self.asked.held_body()?.queries()
             }
