@@ -641,6 +641,36 @@ fn origins_and_matrices_preserve_component_copies_and_split_body_moves() {
     }
 }
 
+/// A move that makes a copy is called Copy/Move in the History and one that doesn't Move, each
+/// numbered on its own. A given name is kept, and so is the name a step has when an edit makes it
+/// a copy or not (#41276).
+#[test]
+fn a_move_that_copies_is_named_copy_move() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10}));
+    let mut step = |params: Value| {
+        let reply = run(&mut s, "solid.move", params);
+        let id = reply["feature"].as_u64().unwrap();
+        (id, s.doc.feature(id).unwrap().name.clone())
+    };
+    let (copied, name) = step(json!({"bodies": ["Body1"], "translate": [20, 0, 0], "copy": true}));
+    assert_eq!(name, "Copy/Move1");
+    let (moved, name) = step(json!({"bodies": ["Body1"], "translate": [0, 5, 0]}));
+    assert_eq!(name, "Move1");
+    assert_eq!(step(json!({"bodies": ["Body1"], "translate": [0, 30, 0], "copy": true})).1, "Copy/Move2");
+    assert_eq!(step(json!({"bodies": ["Body1"], "translate": [0, 5, 0], "copy": false})).1, "Move2");
+    assert_eq!(step(json!({"bodies": ["Body1"], "translate": [0, 0, 30], "copy": true, "name": "Spare"})).1, "Spare");
+    run(&mut s, "timeline.edit", json!({"feature": "Copy/Move1", "set": {"translate": [25, 0, 0]}}));
+    let mut redefine = |name: &str, copy: bool| {
+        let params = json!({"bodies": ["Body1"], "translate": [25, 0, 0], "copy": copy});
+        run(&mut s, "timeline.redefine", json!({"feature": name, "command": "solid.move", "params": params}));
+    };
+    redefine("Copy/Move1", false);
+    redefine("Move1", true);
+    assert_eq!(s.doc.feature(copied).unwrap().name, "Copy/Move1");
+    assert_eq!(s.doc.feature(moved).unwrap().name, "Move1");
+}
+
 /// The 40 × 30 × 10 mm box of #17974, `Body1`, with a 10° turn about its top right edge (along Y,
 /// through x = 40, z = 10) as `Move1`, the edge kept as `about` when `about` is set, then a 20 mm
 /// move along X as `Move2`.
