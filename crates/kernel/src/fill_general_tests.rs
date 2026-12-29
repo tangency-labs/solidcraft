@@ -729,9 +729,9 @@ fn a_box_top_patched_through_a_point_stitches_to_the_open_box() {
 
 /// scx PF11841: a patch through a point over a round opening whose rim is two half ellipses rising `rise`
 /// from the corners they share folds beside those corners. It is said; over a flat rim there is no fold.
-/// The angle in the notice is scx's own (`IsoAchieved::normal_deviation_all`), read at the fill's stations
-/// along the seams between the patch's faces and not proved between them, so the test asks no size of it:
-/// only that there is a fold, and none over the flat rim, where the patch is a disc bulged by 0.02 mm.
+/// The angle in the notice is scx's own (`WarningKind::PatchCreased`), read along the edges between the patch's
+/// faces and not proved between the places read, so the test asks no size of it: only that there is a fold, said
+/// once and with its place, and none over the flat rim, where the patch is a disc bulged by 0.02 mm.
 #[test]
 fn a_patch_through_a_point_that_folds_at_the_rims_corners_says_so() {
     for (rise, folds) in [(0.0, false), (1.0, true)] {
@@ -751,12 +751,15 @@ fn a_patch_through_a_point_that_folds_at_the_rims_corners_says_so() {
             .filter(|&i| matches!(crate::face_surface(&solid, i), Some(crate::FaceSurface::Plane { point, .. }) if point.z > 10.0))
             .collect();
         let open = crate::remove_faces(&solid, &tops).unwrap();
-        let rim = [Vec3::new(0.0, 10.0, 20.0 + rise), Vec3::new(0.0, -10.0, 20.0 + rise)];
+        // Every edge of the opening: the cylinder's seam may part one half of it.
+        let rim = free_edge_points(&open);
         crate::validation::take_feature_notices();
         let spec = PatchSpec { points: vec![Vec3::new(0.0, 0.0, 20.02 + rise / 2.0)], ..PatchSpec::default() };
         let (_, r) = patch_edges_report(&open, &rim, &spec).unwrap();
         let said = crate::validation::take_feature_notices();
-        assert_eq!(said.iter().any(|n| n.contains("the patch has a crease")), folds, "rise {rise}: {} degrees, {said:?}", r.normal_deviation_all_deg);
+        let creases: Vec<_> =
+            said.iter().filter(|n| n.contains("the patch has a crease of at least ") && n.contains(", along the edge at (")).collect();
+        assert_eq!(creases.len(), usize::from(folds), "rise {rise}: {} degrees, {said:?}", r.normal_deviation_all_deg);
     }
 }
 
