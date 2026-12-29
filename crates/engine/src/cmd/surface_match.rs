@@ -674,6 +674,29 @@ mod tests {
     }
 
     #[cfg(feature = "solidcore")]
+    /// A sheet turned over by Reverse Normal stays turned over when it is matched to a curve: the
+    /// sheet lies at z = 0 facing up, so 1 mm of Thicken fills z from 0 to 1, and from -1 to 0
+    /// once it is turned.
+    #[test]
+    fn a_turned_over_sheet_matched_to_a_curve_stays_turned_over() {
+        for target in [json!({"sketch": "T", "curves": ["l1"]}), json!({"sketch": "T", "curves": ["l1"], "direction": [1, 0, 0]})] {
+            for (turned, low, high) in [(false, 0.0, 1.0), (true, -1.0, 0.0)] {
+                let mut s = Session::default();
+                sheet_and_line(&mut s);
+                if turned {
+                    run(&mut s, "surface.reverse_normal", json!({"body": "A"}));
+                }
+                run(&mut s, "surface.match", json!({"body": "A", "target": target}));
+                run(&mut s, "surface.thicken", json!({"bodies": ["A"], "thickness": 1, "body_name": "Slab"}));
+                let measured = run(&mut s, "inspect.measure", json!({}));
+                let slab = measured["bodies"].as_array().unwrap().iter().find(|b| b["name"] == "Slab").unwrap();
+                let z = |end: &str| slab["bbox"][end][2].as_f64().unwrap();
+                assert!((z("min") - low).abs() < 1e-3 && (z("max") - high).abs() < 1e-3, "{target}, turned {turned}: {}", slab["bbox"]);
+            }
+        }
+    }
+
+    #[cfg(feature = "solidcore")]
     /// The matched face follows its curve: the line moved out to x = 30 gives 30 × 20 mm². A
     /// curve of a 3D sketch is a target too: straight from (25, 0, 0) to (25, 20, 0), 25 × 20.
     #[test]

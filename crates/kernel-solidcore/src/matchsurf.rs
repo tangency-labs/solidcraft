@@ -205,8 +205,10 @@ pub fn match_surface_to_curve(body: &Body, faces: &[Vec3], curve: crate::CurveSo
     let original = Patch::of(record, face)?;
     let line = bridge::CurveLine::of(crate::boundary_network::source_curves("the target curve", curve)?)?;
     let sides = Sides::read(body, face, &original, &line.polyline())?;
-    // The rebuilt face keeps the sense it had: a curve has none of its own to give it.
-    let normal = original.normal_near(sides.mid_near).map(|(n, _)| n);
+    // The rebuilt face keeps the sense it had, turned over by Reverse Normal or not: a curve has
+    // none of its own to give it.
+    let sense = if crate::surfaces::face_sides(record).get(face).copied().unwrap_or(true) { 1.0 } else { -1.0 };
+    let normal = original.normal_near(sides.mid_near).map(|(n, _)| n * sense);
     let opposes = |m: Vec3| normal.is_some_and(|n| opposed(m, n));
     let leave = UnitVec3::new(sides.mid_far - sides.mid_near)
         .map(UnitVec3::vec)
