@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use cad_geom::vec_geom::Vec3Geom;
 use solidcraft_kernel_api::history::FaceOrigin;
 use solidcraft_kernel_api::record::Vec3;
+use solidcraft_kernel_api::record::brep::Surface;
 use solidcraft_kernel_api::{
     BackendError, BackendId, DefinitionKind, Exported, FilletTurn, HandedOver, HeldBody, HeldHistory, HeldKernel, HeldMesh, HeldTopology, Imported,
     Item, NeutralBody, NotKept, NotKeptReason, neutral as model,
@@ -237,9 +238,19 @@ fn no_records() -> BackendError {
     BackendError::Unsupported("this kernel gives no records".into())
 }
 
+/// The model as a kernel writes it that cannot say what the block's round is made from: the round
+/// itself is a cylinder, and crosses as one.
+fn round_not_kept(given: &mut NeutralBody) {
+    let m = &given.model;
+    let round = m.surfaces.iter().find(|s| matches!(s.carrier, model::SurfaceCarrier::Cylinder { .. })).expect("the round's cylinder");
+    let face = m.faces.iter().find(|f| f.surface == round.id).expect("a face on it");
+    let (id, _) = given.faces.iter().find(|(_, name)| *name == face.id).expect("a face of the body's");
+    given.not_kept.push(NotKept { item: Item::Face(*id), kind: DefinitionKind::Blend, reason: NotKeptReason::NotCarried });
+}
+
 #[test]
 fn solidcore_goes_on_with_a_body_whose_kernel_gives_no_record() {
-    let (got, solid, written) = without_record(no_records(), |_| ());
+    let (got, solid, written) = without_record(no_records(), round_not_kept);
     is_the_round(&got);
     named_after(&got, &solid);
     // The edge along x on the other side of the block, by solidcore.
@@ -250,9 +261,12 @@ fn solidcore_goes_on_with_a_body_whose_kernel_gives_no_record() {
     assert!((volume - want).abs() < 1e-6, "{volume} != {want}");
     assert_eq!(both.face_count(), 8);
     assert_eq!(written.load(Ordering::Relaxed), 1, "written once, for all of it");
-    // The loopback writes a round as its spline.
-    let lost: Vec<DefinitionKind> = adopt::record_not_kept(&got).iter().filter(|n| matches!(n.item, Item::Face(_))).map(|n| n.kind).collect();
-    assert_eq!(lost, [DefinitionKind::Blend]);
+    // What the kernel could not write is named by the record's own face.
+    let [NotKept { item: Item::Face(f), kind: DefinitionKind::Blend, .. }] = adopt::record_not_kept(&got) else {
+        panic!("{:?}", adopt::record_not_kept(&got))
+    };
+    let surface = &got.record().faces[*f as usize].surface;
+    assert!(matches!(surface, Surface::Cylinder { radius, .. } if (radius - 2.0).abs() < 1e-9), "{surface:?}");
     assert!(adopt::record_not_kept(&solid).is_empty());
 }
 
