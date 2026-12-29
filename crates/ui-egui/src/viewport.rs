@@ -11766,6 +11766,7 @@ fn highlight_key_with_projection_and_scene(app: &SolveApp, model_key: u64, route
     for (a, b) in preview_axis_segments(app) {
         [a.x, a.y, a.z, b.x, b.y, b.z].map(f64::to_bits).hash(&mut h);
     }
+    crate::model_gdt::zone_key(app).hash(&mut h);
     // The routes' centrelines follow the shown placements (a drag moves them) and the routes
     // themselves (a command makes or edits one), so both belong to the key.
     routes.len().hash(&mut h);
@@ -12518,6 +12519,8 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
                 sc.line(span[0].to_f32(), span[1].to_f32(), col, 1.6, true);
             }
         }
+        // The tolerance zone of the frame being edited.
+        crate::model_gdt::light_zone(app, &mut sc);
         // Where the open dialog's construction point will land: the same star, drawn bolder so it
         // stands out on the picked path. It follows the dialog's values, a Position along a path
         // too (#17154).

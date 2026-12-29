@@ -5,10 +5,12 @@ use std::sync::Arc;
 
 use cad_values::Vec3;
 use solidcraft_engine::doc::{apply_point, drawing::dimension::faces_named};
+use solidcraft_engine::geom::Aabb3;
 use solidcraft_engine::schema::annotation_zone::{ZoneDescription, ZoneFreedom, ZoneParams, ZoneShapeWord};
 use solidcraft_theme::Tokens;
 
 use super::{Field, Proj, SolveApp, ToolBody};
+use crate::gpu::GpuScene;
 
 #[derive(Clone, Debug)]
 pub(super) struct Preview {
@@ -36,6 +38,8 @@ pub(super) struct Picture {
     datums: Vec<String>,
     fill: Vec<[Vec3; 3]>,
     pub(super) rims: Vec<Vec<Vec3>>,
+    /// The corners of the box round `rims`: where the zone is on the screen, without going through them.
+    corners: [Vec3; 8],
 }
 
 impl Picture {
@@ -71,7 +75,13 @@ impl Picture {
         if fill.is_empty() || rims.is_empty() {
             return Err(missing());
         }
-        Ok(Self { zone, datums: reply.datums, fill, rims })
+        let mut bounds = Aabb3::EMPTY;
+        rims.iter().flatten().for_each(|p| bounds.add(*p));
+        let Aabb3 { min, max } = bounds;
+        let corners = std::array::from_fn(|i| {
+            Vec3::new(if i & 1 == 0 { min.x } else { max.x }, if i & 2 == 0 { min.y } else { max.y }, if i & 4 == 0 { min.z } else { max.z })
+        });
+        Ok(Self { zone, datums: reply.datums, fill, rims, corners })
     }
 
     // Display-only moves can change without invalidating the saved zone or its cache.
@@ -114,31 +124,31 @@ impl Picture {
         host.show([Field::value("model_zone_free", tr!(app, "ui.model_zone.free"), &list(&self.zone.free))]);
     }
 
+    /// Both boundaries, drawn over the model.
+    fn light(&self, scene: &mut GpuScene, factor: u32) {
+        let t = Tokens::get();
+        for (offset, ink) in self.offsets(f64::from(factor)).into_iter().zip([t.preview_cut, t.accent]) {
+            let fill = scene.color(crate::viewport::c4(ink.gamma_multiply(0.13)));
+            for corner in self.fill.iter().flatten() {
+                scene.xray_tri((*corner + offset).to_f32(), [0.0; 3], fill);
+            }
+            let line = scene.color(crate::viewport::c4(ink));
+            for pair in self.rims.iter().flat_map(|rim| rim.windows(2)) {
+                if let &[a, b] = pair {
+                    scene.line((a + offset).to_f32(), (b + offset).to_f32(), line, 1.6, true);
+                }
+            }
+        }
+    }
+
+    /// The label. The boundaries are in the highlight scene ([`Preview::light`]).
     fn paint(&self, app: &SolveApp, painter: &egui::Painter, proj: &Proj, factor: u32) {
         let t = Tokens::get();
         let mut bounds = egui::Rect::NOTHING;
-        for (offset, ink) in self.offsets(f64::from(factor)).into_iter().zip([t.preview_cut, t.accent]) {
-            let screen = |p: Vec3| proj.to_screen(p + offset);
-            let mut fill = egui::Mesh::default();
-            for triangle in &self.fill {
-                let [Some(a), Some(b), Some(c)] = triangle.map(screen) else { continue };
-                let Ok(start) = u32::try_from(fill.vertices.len()) else { break };
-                let Some(last) = start.checked_add(2) else { break };
-                for point in [a, b, c] {
-                    fill.colored_vertex(point, ink.gamma_multiply(0.13));
-                }
-                fill.add_triangle(start, start + 1, last);
-            }
-            painter.add(fill);
-            for edge in &self.rims {
-                for pair in edge.windows(2) {
-                    if let &[a, b] = pair
-                        && let (Some(a), Some(b)) = (screen(a), screen(b))
-                    {
-                        bounds.extend_with(a);
-                        bounds.extend_with(b);
-                        painter.line_segment([a, b], egui::Stroke::new(1.6, ink));
-                    }
+        for offset in self.offsets(f64::from(factor)) {
+            for corner in self.corners {
+                if let Some(at) = proj.to_screen(corner + offset) {
+                    bounds.extend_with(at);
                 }
             }
         }
@@ -198,15 +208,27 @@ impl Preview {
         }
     }
 
+    /// The picture to draw for the frame being edited, when it is that frame's and up to date.
+    fn picture(&self, app: &SolveApp, frame: Option<u64>) -> Option<(&Cached, &Picture)> {
+        let cache = self.cache.as_ref().filter(|c| self.shown && frame == Some(c.frame) && c.revision == app.session.revision)?;
+        let picture = cache.picture.as_ref().ok()?;
+        (!app.session.model.is_stale() && !picture.displaced(app)).then_some((cache, picture))
+    }
+
+    /// What [`Preview::light`] draws, for the highlight scene's key: the scene is built again when
+    /// this changes, not when the view turns.
+    pub(super) fn key(&self, app: &SolveApp, frame: Option<u64>) -> Option<(u64, u64, u32)> {
+        self.picture(app, frame).map(|(c, _)| (c.frame, c.revision, self.factor()))
+    }
+
+    pub(super) fn light(&self, app: &SolveApp, scene: &mut GpuScene, frame: Option<u64>) {
+        if let Some((_, picture)) = self.picture(app, frame) {
+            picture.light(scene, self.factor());
+        }
+    }
+
     pub(super) fn paint(&self, app: &SolveApp, painter: &egui::Painter, proj: &Proj, frame: Option<u64>) {
-        if self.shown
-            && !app.session.model.is_stale()
-            && let Some(cache) = &self.cache
-            && frame == Some(cache.frame)
-            && cache.revision == app.session.revision
-            && let Ok(picture) = &cache.picture
-            && !picture.displaced(app)
-        {
+        if let Some((_, picture)) = self.picture(app, frame) {
             picture.paint(app, painter, proj, self.factor());
         }
     }

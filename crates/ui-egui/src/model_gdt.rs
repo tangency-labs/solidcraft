@@ -806,6 +806,25 @@ pub(crate) fn click(app: &mut SolveApp, proj: &Proj, p: Pos2) -> bool {
     }
 }
 
+/// The open tool, while it may show the saved zone of the frame it edits.
+fn zone_tool(app: &SolveApp) -> Option<&Tool> {
+    let d = app.dialog.as_ref()?;
+    let DialogKind::ModelGdt(k) = &d.kind else { return None };
+    (k.what == What::Gdt && selection::items(&d.inputs, 0).is_empty()).then_some(k)
+}
+
+/// The saved zone's part of the highlight scene's key ([`light_zone`]).
+pub(crate) fn zone_key(app: &SolveApp) -> Option<(u64, u64, u32)> {
+    zone_tool(app).and_then(|k| k.zone.key(app, k.editing))
+}
+
+/// The saved zone's two boundaries, in the highlight scene.
+pub(crate) fn light_zone(app: &SolveApp, scene: &mut crate::gpu::GpuScene) {
+    if let Some(k) = zone_tool(app) {
+        k.zone.light(app, scene, k.editing);
+    }
+}
+
 /// Each frame: the open tool's frame or datum as it will stand, on its plane at the pointer while it
 /// waits for its place, else at its place, with its leader to what it controls.
 pub(crate) fn show(app: &SolveApp, painter: &egui::Painter, proj: &Proj, pointer: Option<Pos2>) {
@@ -817,7 +836,7 @@ pub(crate) fn show(app: &SolveApp, painter: &egui::Painter, proj: &Proj, pointer
         }
         return;
     }
-    if selection::items(&d.inputs, 0).is_empty() {
+    if let Some(k) = zone_tool(app) {
         k.zone.paint(app, painter, proj, k.editing);
     }
     let Some((_, plane)) = on(app, k, &d.inputs) else { return };
@@ -1165,6 +1184,66 @@ mod tests {
         let lost = command(&mut h);
         assert_eq!(lost["status"], "lost");
         assert_eq!(zone::Picture::read(&h.app, id).unwrap_err(), lost["why"].as_str().unwrap());
+    }
+
+    /// A face with many holes has many triangles and rims. They are built into the highlight scene
+    /// once: later frames and a turned view build and paint none of them again.
+    #[test]
+    fn the_zone_of_a_perforated_plate_is_built_once() {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+        h.app.run("sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[70,60]})).unwrap();
+        for i in 0..30 {
+            h.app.run("sketch.circle.center", json!({"center":[10 + 10 * (i % 6),10 + 10 * (i / 6)],"radius":3})).unwrap();
+        }
+        let sketch = h.app.session.active_sketch.unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.app.run("solid.extrude", json!({"sketch":sketch,"distance":5,"operation":"new_body"})).unwrap();
+        let plane = h.app.run("annotation.plane.add", json!({"on":{"view":"front"}})).unwrap()["plane"].as_u64().unwrap();
+        let id = h
+            .app
+            .run(
+                "annotation.frame.add",
+                json!({"plane":plane,"controls":{"face":[2,2,5]},"at":[75,15],"characteristic":"flatness","tolerance_mm":0.1}),
+            )
+            .unwrap()["id"]
+            .as_u64()
+            .unwrap();
+        // In perspective the origin's planes are sized anew as the view turns.
+        h.app.set_origin_shown(false);
+        let segments = zone::Picture::read(&h.app, id).unwrap().rims.iter().map(|rim| rim.len() - 1).sum::<usize>();
+        assert!(segments > 30 * 8, "{segments}");
+        h.app.fit_view();
+        edit(&mut h.app, id);
+        h.frames(4);
+        let built = |h: &Harness| {
+            let scene = crate::viewport::build_highlight(&h.app);
+            (scene.overlay.len() / crate::gpu::LINE_SIZE, scene.xray.len() / crate::gpu::TRI_SIZE)
+        };
+        let painted = |h: &Harness| {
+            let mut lines = 0;
+            for clipped in &h.shapes {
+                crate::test_support::each_shape(&clipped.shape, &mut |shape| lines += usize::from(matches!(shape, egui::Shape::LineSegment { .. })));
+            }
+            lines
+        };
+        let (without, plain) = (built(&h), painted(&h));
+        h.step(&json!({"widget":"Show saved zone"})).unwrap();
+        h.frames(4);
+        assert!(crate::scenario::rect_of("viewport:model_zone").is_some());
+        let with = built(&h);
+        assert_eq!(with.0 - without.0, 2 * segments, "every rim, once for each boundary");
+        assert!(with.1 > without.1);
+        assert!(painted(&h) < plain + segments, "the rims are not painted a frame at a time");
+        let key = crate::viewport::highlight_key(&h.app);
+        h.frames(2);
+        assert_eq!(crate::viewport::highlight_key(&h.app), key, "nothing new on a later frame");
+        h.app.cam.orbit(25.0, 10.0);
+        assert_eq!(crate::viewport::highlight_key(&h.app), key, "nor when the view turns");
+        let Some(DialogKind::ModelGdt(k)) = h.app.dialog.as_mut().map(|d| &mut d.kind) else { panic!("editor closed") };
+        k.zone.scale = 0;
+        assert_ne!(crate::viewport::highlight_key(&h.app), key, "another width is another picture");
     }
 
     #[test]
