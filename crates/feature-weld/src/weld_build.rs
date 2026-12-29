@@ -6057,6 +6057,12 @@ fn fillet_side_built(
             let stopped = told_direct.iter().any(|n| matches!(n, WeldNotice::Fillet(crate::weld_fillet::FilletNotice::StopsAtGap { .. })));
             // a hole under a toe (#24180 W19 item 2), told as the general builder tells it
             let holes = |made: &[Option<(Body, f64)>]| -> Vec<WeldNotice> {
+                // (the kernel reads the whole joint: it tells a hole that a bead stops short of, and none beside
+                // an opening in the joint's own line; so it is asked only for the joints not read here)
+                let read = |(pick, made): (&FilletPick, &Option<(Body, f64)>)| {
+                    made.as_ref().filter(|_| stopped).and_then(|(_, k)| between_openings::under_toes(pick, parts, scaled(*k), face))
+                };
+                let under: Vec<Option<Vec<usize>>> = quick_picks.iter().zip(made).map(read).collect();
                 // the joints' own parts only (`used`), not every part of the model
                 let mut used: Vec<usize> = Vec::new();
                 let mut local = |part: usize| match used.iter().position(|&u| u == part) {
@@ -6070,6 +6076,7 @@ fn fillet_side_built(
                     .iter()
                     .zip(made)
                     .enumerate()
+                    .filter(|(i, _)| under[*i].is_none())
                     .filter_map(|(i, (pick, made))| {
                         let size = scaled(made.as_ref()?.1);
                         let (_, on) = joint_faces(pick, parts)?;
@@ -6085,13 +6092,8 @@ fn fillet_side_built(
                         n => WeldNotice::Fillet(n),
                     })
                     .collect();
-                // (the kernel reads the whole joint: it tells a hole that a bead stops short of, and none beside
-                // an opening in the joint's own line)
-                for (i, (pick, made)) in quick_picks.iter().zip(made).enumerate().filter(|_| stopped) {
-                    let read = |(_, k): &(Body, f64)| between_openings::under_toes(pick, parts, scaled(*k), face);
-                    let Some(under) = made.as_ref().and_then(read) else { continue };
-                    told.retain(|n| !matches!(n, WeldNotice::HoleUnderToe { joint, .. } if *joint == i + 1));
-                    told.extend(under.into_iter().map(|part| WeldNotice::HoleUnderToe { joint: i + 1, part: parts[part].0.to_owned() }));
+                for (i, under) in under.into_iter().enumerate() {
+                    told.extend(under.into_iter().flatten().map(|part| WeldNotice::HoleUnderToe { joint: i + 1, part: parts[part].0.to_owned() }));
                 }
                 told
             };
