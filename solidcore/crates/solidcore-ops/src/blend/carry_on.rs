@@ -501,6 +501,60 @@ fn lacks_blend_of<O: CarryOnOps>(
         .any(|s| !matches!(ops.boolean(&missing, s, CarryOnBool::Intersect), Ok(None)))
 }
 
+/// Whether `kept` is `whole`, both the body with a blend, but for what `whole` alone has over the feet
+/// of the bosses on the edge's flat faces `found`: there a hole goes on up through `kept`, which
+/// `whole` filled. `whole` is the blend made on the faces as they are, `kept` the one made with one of
+/// them carried on. The two end at the same places where the contact line only crosses an opening
+/// with upright walls. Where a face ends before that line, or an opening's walls lean, they do not:
+/// `kept` then stands or lacks somewhere that has nothing to do with the hole. `false` too where a step
+/// fails: blends that can't be compared aren't known to be the same. `size`: the body's size.
+pub fn same_but_over_feet<O: CarryOnOps>(
+    ops: &O,
+    found: &[CarriedFace],
+    (whole, kept): (&O::Body, &O::Body),
+    size: f64,
+) -> bool {
+    if !matches!(ops.boolean(kept, whole, CarryOnBool::Cut), Ok(None)) {
+        return false;
+    }
+    let mut missing = match ops.boolean(whole, kept, CarryOnBool::Cut) {
+        Ok(Some(missing)) => missing,
+        Ok(None) => return true,
+        Err(_) => return false,
+    };
+    for c in found {
+        let plane = Plane {
+            origin: v(c.origin),
+            x: v(c.along),
+            y: v(c.across),
+        };
+        let feet = match ops.raised(c) {
+            Ok(raised) if raised.feet.is_empty() => continue,
+            Ok(raised) => ops.extrude(&plane, &raised.feet, below(size), size),
+            Err(_) => return false,
+        };
+        let Ok(feet) = feet else {
+            return false;
+        };
+        for foot in &feet {
+            missing = match ops.boolean(&missing, foot, CarryOnBool::Cut) {
+                Ok(Some(rest)) => rest,
+                Ok(None) => return true,
+                Err(_) => return false,
+            };
+        }
+    }
+    false
+}
+
+#[allow(
+    clippy::float_arithmetic,
+    reason = "how far an extrusion runs to the other side, not a geometric quantity (docs/layers.md)"
+)]
+fn below(reach: f64) -> f64 {
+    -reach
+}
+
 /// What became of a blend made with the holes in its faces closed ([`blend_over_holes`]).
 #[derive(Debug)]
 pub enum OverHoles<B> {

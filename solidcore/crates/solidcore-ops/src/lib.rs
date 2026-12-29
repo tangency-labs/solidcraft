@@ -242,6 +242,7 @@ pub use blend::raised_ordered;
 pub use blend::rolled_off_other_face;
 pub use blend::rounds_rolled_past;
 pub use blend::run_on_turns_ordered;
+pub use blend::same_but_over_feet;
 pub use blend::square_wall_refusals;
 pub use blend::tangent_chain;
 pub use blend::tangent_chain_with;
