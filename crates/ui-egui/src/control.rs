@@ -228,7 +228,8 @@ fn open_windows(app: &SolveApp) -> Vec<&'static str> {
     let configuration_options = app.insert_design_options.as_ref();
     [
         (app.params.is_some(), "parameters.change"),
-        (app.design_properties.is_some(), "document.metadata"),
+        (app.design_properties.as_ref().is_some_and(|d| !d.edits_component()), "document.metadata"),
+        (app.design_properties.as_ref().is_some_and(|d| d.edits_component()), "component.metadata"),
         (app.sketch_report.is_some(), "sketch.inspect"),
         (app.design_report.is_some(), "document.inspect"),
         (app.bom.is_some(), "assembly.bom"),
@@ -585,6 +586,9 @@ fn batch_steps(app: &mut SolveApp, q: &params::Batch, defer: bool) -> Outcome {
     // that its steps take pushes it out.
     let own = json!({"internal": true, "held": true});
     let checkpoint = if rollback { app.run("edit.checkpoint", own).ok().and_then(|v| v["checkpoint"].as_u64()) } else { None };
+    if let Some(id) = checkpoint.filter(|_| q.discard) {
+        app.session.dry_checkpoint(id);
+    }
     let mut failing_before = solidcraft_engine::batch_failing::Before::read(&app.session);
     let mut results = Vec::with_capacity(steps.len());
     // Whether the step before left the design for the next edit to evaluate.
@@ -715,15 +719,18 @@ fn batch_steps(app: &mut SolveApp, q: &params::Batch, defer: bool) -> Outcome {
     if let Some(run) = active_run.take() {
         let _ = app.run("edit.restore_checkpoint", json!({"checkpoint": run.checkpoint, "forget": true}));
     }
-    if let Some(id) = checkpoint {
-        let _ = app.run("edit.restore_checkpoint", json!({"checkpoint": id, "forget": true}));
+    let forgotten = checkpoint.and_then(|id| app.run("edit.restore_checkpoint", json!({"checkpoint": id, "forget": true})).ok());
+    let reply = recovery_kept(json!({"completed": results.len(), "results": results, "undone": 0}), forgotten.as_ref());
+    ok(with_timings(failing_before.add_to(&app.session, reply), timed, rows, clock.ms() + ahead_ms))
+}
+
+/// The `reply` of a batch that stands, with the recovery copies its steps discarded that are still
+/// there, as dropping its checkpoint (`forgotten`) says.
+fn recovery_kept(mut reply: Value, forgotten: Option<&Value>) -> Value {
+    if let Some(kept) = forgotten.and_then(|v| v.get("recovery_kept")) {
+        reply["recovery_kept"] = kept.clone();
     }
-    ok(with_timings(
-        failing_before.add_to(&app.session, json!({"completed": results.len(), "results": results, "undone": 0})),
-        timed,
-        rows,
-        clock.ms() + ahead_ms,
-    ))
+    reply
 }
 
 /// A batch whose last step, a save, is written on the `save` worker (`batch_steps`): what
@@ -748,29 +755,27 @@ pub(crate) fn batch_saved(app: &mut SolveApp, tail: BatchTail, saved: Result<Val
     let BatchTail { uid, document_id, index, command, mut results, checkpoint, failing_before } = tail;
     let owns = |session: &solidcraft_engine::Session| session.uid == uid && session.document_id == document_id;
     let shown = owns(&app.session);
-    let restore = |app: &mut SolveApp, params: Value| {
+    let restore = |app: &mut SolveApp, params: Value| -> Option<Value> {
         if shown {
             let (revision, selected) = (app.session.revision, app.session.selection.clone());
             let r = app.session.execute("edit.restore_checkpoint", &params).map_err(|e| e.to_string());
             let _ = app.after_command("edit.restore_checkpoint", &params, revision, selected, r.clone());
-            r.is_ok()
+            r.ok()
         } else {
-            app.docs.background_mut().find(|slot| owns(&slot.session)).is_some_and(|slot| {
-                let Ok(result) = slot.session.execute("edit.restore_checkpoint", &params) else { return false };
+            app.docs.background_mut().find(|slot| owns(&slot.session)).and_then(|slot| {
+                let result = slot.session.execute("edit.restore_checkpoint", &params).ok()?;
                 if result.get("form_restored").and_then(Value::as_bool) == Some(true) {
                     slot.clear_forms();
                 }
-                true
+                Some(result)
             })
         }
     };
     match saved {
         Ok(v) => {
             results.push(v);
-            if let Some(id) = checkpoint {
-                let _ = restore(app, json!({"checkpoint": id, "forget": true}));
-            }
-            let reply = json!({"completed": results.len(), "results": results, "undone": 0});
+            let forgotten = checkpoint.and_then(|id| restore(app, json!({"checkpoint": id, "forget": true})));
+            let reply = recovery_kept(json!({"completed": results.len(), "results": results, "undone": 0}), forgotten.as_ref());
             let owner = if shown { Some(&app.session) } else { app.docs.background().find(|session| owns(session)) };
             match owner {
                 Some(session) => failing_before.add_to(session, reply),
@@ -778,7 +783,7 @@ pub(crate) fn batch_saved(app: &mut SolveApp, tail: BatchTail, saved: Result<Val
             }
         }
         Err(e) => {
-            let restored = checkpoint.is_some_and(|id| restore(app, json!({"checkpoint": id})));
+            let restored = checkpoint.and_then(|id| restore(app, json!({"checkpoint": id}))).is_some();
             let failed = json!({"index": index, "command": command, "error": e});
             json!({"completed": index, "results": results, "failed": failed, "undone": if restored { index } else { 0 }, "rolled_back": restored})
         }
@@ -849,16 +854,28 @@ fn with_timings(mut reply: Value, timed: bool, rows: Vec<Value>, total_ms: f64) 
 pub(crate) const OUTSIDE_ACTIVE_DESIGN_ERR: &str = "the active design is outside the folders this caller may use; use document.list and document.activate to switch to a design in your folders, or doc.open / file.new with new_tab: true";
 
 /// Whether `req` is confined to explicit caller folders (not an in-app assistant turn and without
-/// `allow_open_design: true`), returning its parsed caller scope for deferred TOCTOU checks
-/// (pending screenshots and queued file-load operations, #26031).
-pub(crate) fn confined_request_scope(session: &solidcraft_engine::Session, req: &ControlRequest) -> Option<vfs::PathScope> {
-    if req.chat_turn.is_some()
-        || !req.params.get("allow_paths").is_some_and(Value::is_array)
-        || req.params.get("allow_open_design").and_then(Value::as_bool) == Some(true)
-    {
-        return None;
-    }
-    request_scope_for_control(session, req).ok().flatten()
+/// `allow_open_design: true`), for the checks made again after it was accepted (pending
+/// screenshots and queued file-load operations, #26031).
+pub(crate) fn confined(req: &ControlRequest) -> bool {
+    req.chat_turn.is_none()
+        && req.params.get("allow_paths").is_some_and(Value::is_array)
+        && req.params.get("allow_open_design").and_then(Value::as_bool) != Some(true)
+}
+
+/// The folders a requested picture is held to until it is written: those the active design must
+/// still lie in then, for a [`confined`] caller, and those its file must lie in, when the caller
+/// named one (without a name it goes to the temporary folder, which no caller has to name).
+///
+/// # Errors
+/// The folders can't be told ([`request_scope_for_control`]). That is no "no limit": no picture
+/// is taken (#42449 review).
+pub(crate) fn screenshot_scopes(
+    session: &solidcraft_engine::Session,
+    req: &ControlRequest,
+    named: bool,
+) -> Result<(Option<vfs::PathScope>, Option<vfs::PathScope>), String> {
+    let scope = request_scope_for_control(session, req)?;
+    Ok((scope.clone().filter(|_| confined(req)), scope.filter(|_| named)))
 }
 
 /// Whether a scoped caller whose folders exclude the active design may still send this request:
@@ -921,9 +938,10 @@ pub(crate) fn request_scope_for_request(
         None => false,
         Some(v) => v.as_bool().ok_or_else(|| "`allow_open_design` must be a boolean".to_string())?,
     };
-    // Plus the app's own recovery folder.
-    let roots = roots.into_iter().chain(solidcraft_engine::recovery::default_dir());
-    let scope = designs.iter().fold(vfs::PathScope::new(roots), |s, d| s.with_design_folder(d));
+    // Plus the app's own recovery folder. The Assistant's working folder is the app's own as well.
+    let (work, named) = solidcraft_engine::recovery::own_and_named(roots);
+    let scope = vfs::PathScope::of_agent(solidcraft_engine::recovery::default_dir().into_iter().chain(work), named);
+    let scope = designs.iter().fold(scope, |s, d| s.with_design_folder(d));
     // The in-app Assistant's user adds folders in Preferences, not with `--allow-path` (#34299).
     let scope = if in_chat_turn { scope.for_assistant() } else { scope };
     // An in-app assistant turn is attached to its tab, and a bridged MCP server without explicit
@@ -2768,6 +2786,17 @@ pub fn save_screenshot(image: &egui::ColorImage, path: Option<&str>) -> Value {
     }
 }
 
+/// [`save_screenshot`] for the request `token`, inside the folders it may use, kept in `scopes` until
+/// its frame came.
+pub(crate) fn save_requested_screenshot(
+    scopes: &std::collections::HashMap<u64, vfs::PathScope>,
+    token: u64,
+    image: &egui::ColorImage,
+    path: Option<&str>,
+) -> Value {
+    vfs::scoped(scopes.get(&token).cloned(), || save_screenshot(image, path))
+}
+
 /// Write `image` to `path` in the format its extension names (a PNG for `.png`), through
 /// [`vfs`] like every other save: the disk natively, a download or browser storage in the web
 /// app (#7192).
@@ -2878,7 +2907,7 @@ pub(crate) fn handle_background_slot(
     // A change or a save takes the design with the part where a release still computing puts it;
     // one its scope refuses leaves the release computing.
     if !crate::control_job::is_read_only_request(req)
-        && request_scope_for_control(&slot.session, req).is_ok()
+        && request_scope_for_control(&slot.session, req).is_ok_and(|scope| !crate::control_job::is_refused_export(req, scope.as_ref()))
         && let Err(e) = crate::joint_drag::land_behind(slot)
     {
         log::warn!("a dragged part went back: {e}");
@@ -3320,6 +3349,9 @@ pub(crate) fn batch_on(
     // Held, as the window's (`batch_steps`).
     let own = json!({"internal": true, "held": true});
     let checkpoint = if rollback { session.execute("edit.checkpoint", &own).ok().and_then(|v| v["checkpoint"].as_u64()) } else { None };
+    if let Some(id) = checkpoint.filter(|_| q.discard) {
+        session.dry_checkpoint(id);
+    }
     let failing_before = solidcraft_engine::batch_failing::Before::read(session);
     let mut results = Vec::with_capacity(steps.len());
     let coalesce = q.coalesce_parameters;
@@ -3362,15 +3394,9 @@ pub(crate) fn batch_on(
             }
         }
     }
-    if let Some(id) = checkpoint {
-        let _ = session.execute("edit.restore_checkpoint", &json!({"checkpoint": id, "forget": true}));
-    }
-    with_timings(
-        failing_before.add_to(session, json!({"completed": results.len(), "results": results, "undone": 0})),
-        timed,
-        rows,
-        clock.ms() + ahead_ms,
-    )
+    let forgotten = checkpoint.and_then(|id| session.execute("edit.restore_checkpoint", &json!({"checkpoint": id, "forget": true})).ok());
+    let reply = recovery_kept(json!({"completed": results.len(), "results": results, "undone": 0}), forgotten.as_ref());
+    with_timings(failing_before.add_to(session, reply), timed, rows, clock.ms() + ahead_ms)
 }
 
 fn script_background(
@@ -4205,6 +4231,53 @@ pub(crate) mod tests {
             assert_eq!(read.doc.features.len(), 2, "{step}");
         }
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A batch over an empty or a saved design that recovers a design with `discard` and is then taken
+    /// back keeps the recovery copy: the recovered work is in no tab, so the copy is all there is of it.
+    #[test]
+    fn a_batch_taken_back_over_an_empty_or_saved_design_keeps_the_recovery_copy() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-batch-recovery-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let boxed = json!({"length": 5, "width": 5, "height": 5, "operation": "new"});
+        let step = |command: &str, params: Value| json!({"command": command, "params": params});
+        let mut wrong = Vec::new();
+        for saved in [false, true] {
+            for (how, stands) in [("a failing step", false), ("a dry run", false), ("recovered second", false), ("stands", true)] {
+                let recovery = dir.join(format!("{saved}-{how}"));
+                let mut lost = solidcraft_engine_app::session();
+                lost.execute("solid.box", &boxed).unwrap();
+                let mut saver = solidcraft_engine::recovery::Autosaver::new(&recovery, std::time::Duration::ZERO).unwrap();
+                assert!(saver.save(&lost).unwrap());
+                drop(saver);
+                let entries = || solidcraft_engine::recovery::orphans(&recovery);
+                let entry = entries().pop().unwrap().id;
+                let recover = step("doc.recover", json!({"dir": recovery, "id": entry, "discard": true}));
+                let bad = step("solid.extrude", json!({"sketch": "none", "distance": 1}));
+                let params = match how {
+                    "a failing step" => json!({"commands": [recover, bad]}),
+                    "a dry run" => json!({"commands": [recover], "discard": true}),
+                    "recovered second" => json!({"commands": [step("doc.info", json!({})), recover, bad]}),
+                    _ => json!({"commands": [recover, step("solid.box", boxed.clone())]}),
+                };
+                let mut h = crate::scenario::Harness::new();
+                h.app.home.open = false;
+                if saved {
+                    h.app.run("solid.box", boxed.clone()).unwrap();
+                    h.app.run("file.save_as", json!({"path": dir.join("own.sc")})).unwrap();
+                }
+                let reply = h.call_queued("engine.batch", params).0;
+                let features = h.app.session.doc.features.len();
+                // A dry run's client puts the design back itself: the recovered one is still shown here.
+                let back = if how == "a dry run" { 1 } else { usize::from(saved) };
+                if (entries().len(), features) != if stands { (0, 2) } else { (1, back) } {
+                    wrong.push(format!("saved {saved}, {how}: {} copies, {features} features, {reply}", entries().len()));
+                }
+            }
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
     /// #35440: `document.export` and `document.saved` act on a design in a background tab when
@@ -6482,7 +6555,7 @@ pub(crate) mod tests {
         app.session.colored_components = Some(());
         assert!(same(&mut app, "the components' colours") != plain);
         app.session.colored_components = None;
-        app.session.analysis = Some(solidcraft_engine::SurfaceAnalysis::Zebra { stripes: 12.0 });
+        app.session.analysis = Some(solidcraft_engine::SurfaceAnalysis::Zebra { stripes: 12.0, light: None });
         app.session.isocurves = vec![solidcraft_engine::IsoPick { body: "Body1".into(), at: cad_values::Vec3::new(20.0, 15.0, 20.0), count: 3 }];
         assert!(same(&mut app, "a surface analysis and its curves") != plain);
         app.session.analysis = None;
@@ -7540,11 +7613,64 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    /// The picture of `ui.screenshot` is written frames after the request was judged, so the request's
+    /// folders are kept for it, and the file is judged by them again where it is written. One that has
+    /// come to lie outside them by then is refused, and nothing is written there.
+    #[test]
+    fn a_screenshot_is_judged_again_where_it_is_written() {
+        let root = std::env::temp_dir().join(format!("solidcraft-late-shot-{}", std::process::id()));
+        let (given, outside) = (root.join("given"), root.join("outside"));
+        for folder in [&given, &outside] {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        let at = |folder: &std::path::Path| folder.join("a.png").to_string_lossy().to_string();
+        let (mut app, ctx) = (SolveApp::new(Session::default(), Services::default()), crate::fonts::test_context());
+        let (request, _reply) = ControlRequest::new("ui.screenshot", json!({"path": at(&given), "allow_paths": [given.to_string_lossy()]}));
+        app.run_control(&ctx, request);
+        let token = app.shots.pending.first().expect("the request waits for its frame").0;
+        let image = egui::ColorImage::filled([4, 3], egui::Color32::RED);
+        let save = |app: &SolveApp, path: &str| save_requested_screenshot(&app.shot_scopes, token, &image, Some(path));
+        let refused = save(&app, &at(&outside));
+        assert_eq!(refused["ok"], false, "{refused}");
+        assert!(!outside.join("a.png").exists());
+        assert_eq!(save(&app, &at(&given))["ok"], true);
+        assert!(given.join("a.png").exists());
+        // Once it is answered, nothing of it is kept.
+        app.shots.pending.clear();
+        app.collect_screenshots(&ctx);
+        assert!(app.shot_scopes.is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Folders that can't be told are an error and not "no limit", so a picture asked for with them
+    /// is never taken (#42449 review).
+    #[test]
+    fn a_screenshot_without_folders_to_hold_it_to_is_refused() {
+        let root = std::env::temp_dir().join(format!("solidcraft-shot-folders-{}", std::process::id()));
+        let (given, outside) = (root.join("given"), root.join("outside"));
+        for folder in [&given, &outside] {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        let ask = |params: Value| ControlRequest::new("ui.screenshot", params).0;
+        let path = given.join("a.png").to_string_lossy().to_string();
+        let folders = json!([given.to_string_lossy()]);
+        let mut session = Session::default();
+        let confined = ask(json!({"path": path, "allow_paths": folders}));
+        assert!(matches!(screenshot_scopes(&session, &confined, true), Ok((Some(_), Some(_)))));
+        assert!(matches!(screenshot_scopes(&session, &confined, false), Ok((Some(_), None))));
+        assert!(matches!(screenshot_scopes(&session, &ask(json!({"path": path})), true), Ok((None, None))));
+        assert!(screenshot_scopes(&session, &ask(json!({"path": path, "allow_paths": "/"})), true).is_err());
+        // The design came to lie outside the caller's folders.
+        session.path = Some(outside.join("a.sc").to_string_lossy().to_string());
+        assert_eq!(screenshot_scopes(&session, &confined, true).unwrap_err(), OUTSIDE_ACTIVE_DESIGN_ERR);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// A screenshot is written through `vfs`, as other saves are, so the web app can hand it out
     /// as a download (#7192). On the disk it is the same PNG with the same reply. A folder scope
     /// active while it is written refuses a path outside it, which shows the write goes through
-    /// `vfs`. (`ui.screenshot` checks an agent's folders when the request arrives; the write comes
-    /// in a later frame, outside the request's scope, as before.)
+    /// `vfs`. (`ui.screenshot` checks an agent's folders when the request arrives, and
+    /// [`save_requested_screenshot`] again in the later frame that writes it.)
     #[test]
     fn screenshots_are_written_through_vfs_with_the_same_reply() {
         let base = vfs::temp_dir().join(format!("solidcraft-shot-scope-{}", std::process::id()));
