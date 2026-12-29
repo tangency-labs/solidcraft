@@ -5432,29 +5432,40 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
-    /// The bodies of a cache are packed since format /11 ([`repeats`]): a file of /10, whose bodies
-    /// are not, still opens from its cache, and a packed one whose length is wrong or past the limit
-    /// is a miss.
+    /// The bodies of a cache are packed since format /12 ([`repeats`]), /13 with an inclined wall: a
+    /// file of /10 or /11, whose bodies are not, still opens from its cache. A number that says
+    /// otherwise than the file, and a packed one whose length is wrong or past the limit, is a miss.
     #[test]
     fn a_model_cache_reads_with_its_bodies_packed_or_not() {
         let doc = document();
         let bytes = write_design_container_with_cache(&doc, DesignCompression::Fast, None, Some(&native_geometry())).unwrap();
         let original = parts(&bytes);
         let manifest: Value = serde_json::from_slice(&original["cache/model.json"]).unwrap();
-        assert_eq!(manifest["format"], "solidcraft-model-cache/11");
+        assert_eq!(manifest["format"], "solidcraft-model-cache/12");
         let faces = |bytes: &[u8]| read_design_geometry(bytes).map(|state| state.bodies[0].body.face_count());
         let expected = faces(&bytes);
         assert!(expected.is_some());
         let length = manifest["unpacked"].as_u64().unwrap() as usize;
         let bodies = repeats::unpack(&original["cache/bodies.bin"], length).unwrap();
-        let mut before = manifest.clone();
-        before["format"] = json!("solidcraft-model-cache/10");
-        before["payload"] = json!(digest(&bodies));
-        before.as_object_mut().unwrap().remove("unpacked");
-        let mut entries = original.clone();
-        entries.insert("cache/model.json".into(), serde_json::to_vec(&before).unwrap());
-        entries.insert("cache/bodies.bin".into(), bodies);
-        assert_eq!(faces(&package(&entries)), expected);
+        for (inclined, packed_name, plain_name) in [(false, 12, 10), (true, 13, 11)] {
+            let mut packed = manifest.clone();
+            if inclined {
+                packed["model"]["rib_growth_records"] = json!(1);
+            }
+            let mut plain = packed.clone();
+            plain["payload"] = json!(digest(&bodies));
+            plain.as_object_mut().unwrap().remove("unpacked");
+            for (manifest, payload, name) in [(packed, &original["cache/bodies.bin"], packed_name), (plain, &bodies, plain_name)] {
+                for number in 10..=13 {
+                    let mut manifest = manifest.clone();
+                    manifest["format"] = json!(format!("solidcraft-model-cache/{number}"));
+                    let mut entries = original.clone();
+                    entries.insert("cache/model.json".into(), serde_json::to_vec(&manifest).unwrap());
+                    entries.insert("cache/bodies.bin".into(), payload.clone());
+                    assert_eq!(faces(&package(&entries)), expected.filter(|_| number == name), "/{number} for /{name}");
+                }
+            }
+        }
         for wrong in [json!(length - 1), json!(length + 1), json!(max_design() + 1), json!(u64::MAX), json!(-1), json!("long")] {
             let mut damaged = manifest.clone();
             damaged["unpacked"] = wrong.clone();
@@ -5500,7 +5511,7 @@ mod tests {
     fn native_cache_marks_inclined_walls_even_for_stale_recovery() {
         let doc = document();
         let mut model = native_geometry();
-        for (inclined, expected) in [(false, "solidcraft-model-cache/10"), (true, "solidcraft-model-cache/11")] {
+        for (inclined, expected) in [(false, "solidcraft-model-cache/12"), (true, "solidcraft-model-cache/13")] {
             if inclined {
                 model.records["rib_growth_records"] = json!(1);
             }
@@ -5512,7 +5523,7 @@ mod tests {
             entries.insert("cache/model.json".into(), serde_json::to_vec(&manifest).unwrap());
             assert!(read_design_with_stale_model(&package(&entries)).is_some());
             if inclined {
-                manifest["format"] = json!("solidcraft-model-cache/10");
+                manifest["format"] = json!("solidcraft-model-cache/12");
                 entries.insert("cache/model.json".into(), serde_json::to_vec(&manifest).unwrap());
                 assert!(read_design_with_stale_model(&package(&entries)).is_none());
             }

@@ -7,19 +7,27 @@ use super::*;
 use solidcraft_doc::{ModelState, SavedModel};
 use solidcraft_format::container::sha256;
 
-const FORMAT: &str = "solidcraft-model-cache/11";
-/// The format before [`FORMAT`], still read: its payload is the bodies as they are, not packed
-/// ([`repeats`]). All else is the same.
+/// The format of a cache whose payload is packed ([`repeats`]).
+const FORMAT: &str = "solidcraft-model-cache/12";
+/// The same with an inclined wall in it, which no reader that ignores its direction takes.
+const INCLINED_FORMAT: &str = "solidcraft-model-cache/13";
+/// The two before those (0.77.0 and earlier), still read: their payload is the bodies as they are,
+/// not packed. All else is the same.
 const UNPACKED_FORMAT: &str = "solidcraft-model-cache/10";
+const UNPACKED_INCLINED_FORMAT: &str = "solidcraft-model-cache/11";
 // Only caches with drafted or separate walls need a reader that understands them. A reader
 // that sees the old format could turn the difference into permanent base features. A design
 // with both names both, so a reader that knows only one of them evaluates it again.
 // So does one with distances that an older reader keeps but doesn't build by (`own_distances`
 // lists the kinds of features that have them, which `SavedModel::reads_own_distances` compares).
-fn model_format(records: &Value) -> String {
+fn model_format(records: &Value, packed: bool) -> String {
     let has = |key: &str| records.get(key).and_then(Value::as_u64) == Some(1);
-    // (an inclined wall names the next version, which no reader that ignores its direction takes)
-    let version = if has("rib_growth_records") { "solidcraft-model-cache/11" } else { FORMAT };
+    let version = match (packed, has("rib_growth_records")) {
+        (true, false) => FORMAT,
+        (true, true) => INCLINED_FORMAT,
+        (false, false) => UNPACKED_FORMAT,
+        (false, true) => UNPACKED_INCLINED_FORMAT,
+    };
     let walls = match (has("rib_draft_records"), has("rib_new_body_records")) {
         (true, true) => "+rib-draft+rib-new-body",
         (true, false) => "+rib-draft",
@@ -851,7 +859,7 @@ impl Encoded {
             } else {
                 evaluation()
             },
-            format: &model_format(records),
+            format: &model_format(records, true),
             kernel: &kernel,
             model: records,
             payload: digest(&payload),
@@ -978,9 +986,10 @@ pub enum CacheStanding {
 fn standing(manifest: &Value, document: &[u8]) -> Option<CacheStanding> {
     let kernel = solidcraft_kernel::persistent_cache_kernel()?;
     let is = |key: &str, value: &str| manifest.get(key).and_then(Value::as_str) == Some(value);
-    let format = model_format(manifest.get("model")?);
-    let known = is("format", &format) || is("format", &format.replacen(FORMAT, UNPACKED_FORMAT, 1));
-    if !(known && is("producer", PRODUCER) && is("kernel", &kernel) && is("document", &digest(document))) {
+    // As [`read_bodies`] tells them apart: only a packed payload has a length to unpack to.
+    let packed = manifest.get("unpacked").is_some_and(|n| !n.is_null());
+    let format = model_format(manifest.get("model")?, packed);
+    if !(is("format", &format) && is("producer", PRODUCER) && is("kernel", &kernel) && is("document", &digest(document))) {
         return None;
     }
     let ours = is("evaluation", &evaluation()) && source_trusted(crate::evaluation_source(), cfg!(any(test, feature = "trust-unknown-source")));

@@ -226,8 +226,10 @@ is three numbers: how many of those bytes come before it, how many bytes it copi
 far back they start. Each number is in seven-bit groups, the lowest first, with the high bit
 set on all but the last. `unpacked` in `cache/model.json` is the length of the bodies, and
 `payload` the SHA-256 of the entry as stored. The limits on a saved model count its bodies
-unpacked. This is `solidcraft-model-cache/11`. A cache of `/10`, whose bodies are not packed
-and which has no `unpacked`, is still read.
+unpacked. This is `solidcraft-model-cache/12`, or `/13` for a design with an inclined Rib or
+Web. Releases up to 0.77.0 wrote `/10` and `/11` for the same two, whose bodies are not packed
+and which have no `unpacked`. Both are still read; those releases skip a `/12` or `/13` cache
+and evaluate the design.
 
 Unpacked, `cache/bodies.bin` holds every distinct body once, in
 [SolidCraft's native B-rep encoding](native-brep.md), as contiguous slices. The
@@ -246,7 +248,7 @@ Before #9170 one mesh body left the cache out for the whole model. As for a B-re
 mesh body is kept only when its slice reads back as the same vertices, bit for bit, the
 same triangles, colour and paint; the picture shown while opening draws its triangles.
 
-`cache/model.json` records `solidcraft-model-cache/11`, the producer revision
+`cache/model.json` records `solidcraft-model-cache/12`, the producer revision
 `solidcraft-truck-adapter/4`, the application version, the build (source commit,
 CPU architecture and OS), the evaluation source (below, with the CPU architecture
 and OS), the geometry kernel that computed it (`solidcore`; earlier builds could write `smlib`, a cache this build evaluates again), the SHA-256 of the exact `document.json` (whose blob references pin every
@@ -269,7 +271,7 @@ which keeps the cache:
 solidcraft-cli exec --in part.scprt --save part.scprt document.metadata.set '{"values": {"description": "Bracket"}}'
 ```
 
-A model with a custom Rib or Web growth direction uses `solidcraft-model-cache/11` and
+A model with a custom Rib or Web growth direction uses `solidcraft-model-cache/13` and
 records the direction capability even in a partial cache. Earlier builds skip that
 cache, so opening and saving cannot replace the inclined wall with a fixed import.
 On return, a build that understands the direction rebuilds a model saved without
