@@ -572,6 +572,19 @@ fn a_chain_saves_its_points_in_order_and_keeps_its_rules() {
     let saved = json!({"chain": {"points": [first, centre(3), centre(4), centre(5)], "direction": "horizontal"}});
     assert_eq!(dim(&mut v, &chain_id)["kind"], saved);
     assert_eq!(Drawing::from_json(&v.to_string()).unwrap(), d);
+    assert!(v.get("chain_display").is_none());
+    let mut shown = d.clone();
+    let options = ChainDisplay { show_overall: true, last_reference: true };
+    shown.set_chain_display(id, options);
+    let mut shown_file = file(&shown);
+    assert_eq!(dim(&mut shown_file, &chain_id)["kind"], saved, "older readers still see the ordinary chain");
+    assert_eq!(shown_file["chain_display"][&chain_id], json!({"show_overall": true, "last_reference": true}));
+    assert_eq!(Drawing::from_value(shown_file).unwrap().chain_display(id), options);
+    let bad = refused(&shown, |v| v["chain_display"][ids::encode(view)] = json!({"show_overall": true}));
+    assert!(bad.contains("only a dimension chain"), "{bad}");
+    shown.remove_objects(&crate::drawing::OnSheet { dimensions: vec![id], ..Default::default() });
+    shown.validate().unwrap();
+    assert!(file(&shown).get("chain_display").is_none());
     let rule = |rule: &str| format!("damaged drawing: dimension {chain_id}: {rule}");
     let count = |n: usize| {
         refused(&d, |v| {
@@ -590,7 +603,7 @@ fn a_chain_saves_its_points_in_order_and_keeps_its_rules() {
     let instead = refused(&d, |v| dim(v, &chain_id)["override_text"] = json!("60"));
     assert_eq!(instead, rule("a chain shows its members' numbers, never a text instead"));
     let auxiliary = refused(&d, |v| dim(v, &chain_id)["role"] = json!("auxiliary"));
-    assert_eq!(auxiliary, rule("a chain's members are normal dimensions, never auxiliary or exact"));
+    assert_eq!(auxiliary, rule("a chain has no role of its own: use last_reference for its final member"));
     let reading = refused(&d, |v| dim(v, &chain_id)["kind"]["chain"]["reading"] = json!("projected"));
     assert!(reading.starts_with("damaged drawing: "), "{reading}");
 }

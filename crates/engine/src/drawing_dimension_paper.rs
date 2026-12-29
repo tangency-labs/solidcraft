@@ -888,7 +888,7 @@ fn pieces(
             DimensionKind::Radial { diameter, .. } | DimensionKind::Pitch { diameter, .. } | DimensionKind::FlatRadial { diameter, .. },
             &[centre, start, mid, end],
         ) => Some(vec![radial(centre, [start, mid, end], *diameter, offset, place, text())?]),
-        (DimensionKind::Chain { direction, .. }, points) => chain(points, *direction, offset, resolved, edges, set),
+        (DimensionKind::Chain { direction, .. }, points) => chain(points, *direction, offset, resolved, edges, set, stack_mm_for(cap_mm)),
         (DimensionKind::Baseline { direction, .. }, points) => baseline(points, *direction, offset, resolved, edges, set, stack_mm_for(cap_mm)),
         // As a circle's or an arc's, on the arc of its contour it reads on.
         (DimensionKind::Sphere { .. }, &[centre, start, mid, end]) => {
@@ -1245,6 +1245,7 @@ fn chain(
     resolved: &Resolved,
     edges: Edges<'_>,
     set: &impl Fn(Option<&str>) -> Text,
+    stack_mm: f64,
 ) -> Option<Vec<Piece>> {
     let (first, last) = (*points.first()?, *points.last()?);
     let coords = LineCoords::forward(direction, last - first)?;
@@ -1256,7 +1257,15 @@ fn chain(
         let ends = [reach.get(i).copied().flatten(), reach.get(i + 1).copied().flatten()];
         Piece { reach: ends, ..centred(*a, *b, coords, line - coords.across((*a + *b) * 0.5), set(text)) }
     };
-    Some(points.iter().zip(points.iter().skip(1)).enumerate().map(member).collect())
+    let mut pieces: Vec<_> = points.iter().zip(points.iter().skip(1)).enumerate().map(member).collect();
+    // The overall is one row farther out on the same side. It shares the end extensions
+    // and stays separate from the intervals, even when the points were picked in reverse.
+    if resolved.label == Some(LabelKind::Length) {
+        let ends = [reach.first().copied().flatten(), reach.last().copied().flatten()];
+        let outer = offset + side_of(offset) * stack_mm;
+        pieces.push(Piece { reach: ends, ..centred(first, last, coords, outer, set(resolved.text.as_deref())) });
+    }
+    Some(pieces)
 }
 
 /// A baseline set's members, each a line from the origin (`points`' first) to one target, stacked

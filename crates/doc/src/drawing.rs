@@ -123,7 +123,7 @@ use by_id::ById;
 use centre_circle::CentreCircle;
 use centre_line::CentreLine;
 use centre_mark::{CentreMark, CentreStyle};
-use dimension::{Dimension, DimensionSpacing};
+use dimension::{ChainDisplay, ChainId, Dimension, DimensionSpacing};
 use image::{ImageFile, SheetImage};
 use length_format::LengthFormat;
 use note::{Anchor, Note};
@@ -278,6 +278,10 @@ pub struct Drawing {
     /// By id ([`Drawing::add_dimensions`]), each behind its own `Arc`, as the views are.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dimensions: Vec<Arc<Dimension>>,
+    /// Only chains with an extra display choice. An older reader can still draw and edit
+    /// their dimensions while keeping this field with the drawing's other unknown data.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub chain_display: BTreeMap<ChainId, ChainDisplay>,
     #[serde(default, skip_serializing_if = "ById::is_empty")]
     pub balloons: ById<Balloon>,
     /// The image files, once each however many places they sit.
@@ -372,6 +376,7 @@ const RECORD_FIELDS: &[&str] = &[
     "thin_section_hatches",
     "cut_only_sections",
     "dimensions",
+    "chain_display",
     "balloons",
     "images",
     "sheet_images",
@@ -702,6 +707,7 @@ impl Drawing {
             thin_section_hatches: BTreeSet::new(),
             cut_only_sections: BTreeMap::new(),
             dimensions: Vec::new(),
+            chain_display: BTreeMap::new(),
             balloons: ById::default(),
             images: ById::default(),
             sheet_images: ById::default(),
@@ -1145,6 +1151,7 @@ impl Drawing {
         self.thin_section_hatches.retain(|v| objects.views.binary_search(&v.0).is_err());
         self.cut_only_sections.retain(|v, _| objects.views.binary_search(&v.0).is_err());
         self.dimensions.retain(|d| objects.dimensions.binary_search(&d.id).is_err());
+        self.chain_display.retain(|id, _| objects.dimensions.binary_search(&id.0).is_err());
         self.balloons.retain(|b| objects.balloons.binary_search(&b.id).is_err());
         self.centre_marks.retain(|mark| objects.centre_marks.binary_search(&mark.id).is_err());
         self.centre_lines.retain(|line| objects.centre_lines.binary_search(&line.id).is_err());
@@ -1694,6 +1701,8 @@ struct DrawingWire<'a> {
     #[serde(default)]
     dimensions: Vec<Arc<Dimension>>,
     #[serde(default)]
+    chain_display: BTreeMap<ChainId, ChainDisplay>,
+    #[serde(default)]
     balloons: ById<Balloon>,
     #[serde(borrow, default, deserialize_with = "deserialize_present_raw")]
     images: Option<&'a serde_json::value::RawValue>,
@@ -1769,6 +1778,7 @@ impl DrawingWire<'_> {
             thin_section_hatches: self.thin_section_hatches,
             cut_only_sections: self.cut_only_sections,
             dimensions: self.dimensions,
+            chain_display: self.chain_display,
             balloons: self.balloons,
             images: ById::default(),
             sheet_images: ById::default(),

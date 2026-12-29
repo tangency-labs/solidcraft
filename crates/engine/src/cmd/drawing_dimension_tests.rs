@@ -212,6 +212,7 @@ fn placing_leaves_the_callers_dimensions_as_they_were() {
     let new = NewDimension {
         view,
         kind,
+        chain: ChainDisplay::default(),
         offset_mm: None,
         text: None,
         decimals: None,
@@ -899,6 +900,123 @@ fn a_centre_read_only_in_the_view_is_not_repaired_while_it_is_found() {
     assert!(e.contains("this reference still finds what it names"), "{e}");
     assert_eq!(s.drawing("test").unwrap().to_json().unwrap(), before);
     reads(&run(&mut s, REPAIR, json!({"dimension": id, "slot": "a", "pick": foot})), 15.0, "15.00");
+}
+
+/// Corners at 0 and 80 with holes at 20 and 45 in between. The unequal end intervals
+/// distinguish the last pick from the rightmost point of a reversed chain.
+fn chain_stations() -> (Session, u64, [Value; 4]) {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 80, "width": 40, "height": 30, "body_name": "Box"}));
+    for x in [20, 45] {
+        run(&mut s, "solid.cylinder", json!({"radius": 3, "height": 42, "base": [x, -1, 15], "axis": "Y", "operation": "cut", "targets": ["Box"]}));
+    }
+    let hole = |x| json!({"centre": {"body": "Box", "index": round_index(&s, [x, 0.0, 15.0], 3.0)}});
+    let points = [json!([0, 0, 0]), hole(20.0), hole(45.0), json!([80, 0, 0])];
+    let (s, view) = drawn_from_the_front(s);
+    (s, view, points)
+}
+
+#[test]
+fn chain_display_choices_are_independent_on_the_sheet_in_both_directions() {
+    let (mut s, view, mut points) = chain_stations();
+    for reversed in [false, true] {
+        if reversed {
+            points.reverse();
+        }
+        for (overall, reference) in [(false, false), (true, false), (false, true), (true, true)] {
+            let chain = json!({"points": points, "direction": "horizontal", "show_overall": overall, "last_reference": reference});
+            let offset = if reversed { -12.0 } else { 12.0 };
+            let reply = run(&mut s, ADD, json!({"view": ids::encode(view), "kind": {"chain": chain}, "offset_mm": offset}));
+            assert_eq!(reply["show_overall"], overall);
+            assert_eq!(reply["last_reference"], reference);
+            assert_eq!(reply["value"], 80.0);
+            assert_eq!(reply.get("text").and_then(Value::as_str), overall.then_some("80.00"));
+            let values = if reversed { [35.0, 25.0, 20.0] } else { [20.0, 25.0, 35.0] };
+            let mut labels = Vec::new();
+            assert_eq!(reply["members"].as_array().unwrap().len(), 3);
+            for (i, value) in values.into_iter().enumerate() {
+                let label = if reference && i == 2 { format!("({value:.2})") } else { format!("{value:.2}") };
+                assert_eq!(reply["members"][i]["value"], value);
+                assert_eq!(reply["members"][i]["text"], label);
+                labels.push(label);
+            }
+            if overall {
+                labels.push("80.00".into());
+            }
+            let sheet = sheet_now(&s);
+            let (_, _, runs) = drawn_parts(&sheet, &reply);
+            assert_eq!(runs.iter().map(|run| run.text.as_str()).collect::<String>(), labels.concat());
+            assert_eq!(layout_boxes(&reply).len(), labels.len());
+            let tips = layout_arrows(&reply);
+            assert_eq!(tips.len(), 2 * labels.len());
+            if overall {
+                assert!(((tips[6].0.x - tips[7].0.x).abs() - 80.0).abs() < 1e-9);
+                assert!((tips[6].0.y - tips[0].0.y) * offset > 0.0, "the overall lies beyond the intervals");
+            }
+        }
+    }
+}
+
+#[test]
+fn chain_display_follows_the_last_point_and_undo_without_losing_the_other_choice() {
+    let (mut s, view, [a, b, c, d]) = chain_stations();
+    let initial = add(&mut s, view, json!({"chain": {"points": [a, b, c], "direction": "horizontal"}}));
+    let id = initial["dimension"].clone();
+    let read = |s: &mut Session| run(s, INSPECT, json!({"dimension": id}));
+    assert!(!s.drawing("test").unwrap().to_json().unwrap().contains("\"chain_display\""));
+    let steps = s.undo.len();
+    assert_eq!(edit(&mut s, &id, json!({"show_overall": true}))["changed"], json!(["show_overall"]));
+    assert_eq!(edit(&mut s, &id, json!({"last_reference": true}))["changed"], json!(["last_reference"]));
+    assert_eq!(s.undo.len(), steps + 2);
+    assert_eq!(read(&mut s)["members"][1]["text"], "(25.00)");
+    run(&mut s, "edit.undo", json!({}));
+    let only_overall = read(&mut s);
+    assert_eq!(only_overall["text"], "45.00");
+    assert_eq!(only_overall["members"][1]["text"], "25.00");
+    run(&mut s, "edit.redo", json!({}));
+    assert_eq!(edit(&mut s, &id, json!({"points": {"add": [d]}}))["changed"], json!(["points"]));
+    let longer = read(&mut s);
+    assert_eq!(longer["text"], "80.00");
+    assert_eq!(longer["members"][1]["text"], "25.00");
+    assert_eq!(longer["members"][2]["text"], "(35.00)");
+    let drawing = s.drawing("test").unwrap().id;
+    let mut opened = reopened(&mut s, drawing, "chain-display.sc");
+    assert_eq!(read(&mut opened)["members"], longer["members"]);
+    assert_eq!(read(&mut opened)["text"], "80.00");
+    edit(&mut opened, &id, json!({"points": {"remove": [3]}}));
+    let shorter = read(&mut opened);
+    assert_eq!(shorter["text"], "45.00");
+    assert_eq!(shorter["members"][1]["text"], "(25.00)");
+    run(&mut opened, "edit.undo", json!({}));
+    assert_eq!(read(&mut opened)["members"], longer["members"]);
+    edit(&mut opened, &id, json!({"show_overall": false, "last_reference": false}));
+    assert!(!opened.drawing("test").unwrap().to_json().unwrap().contains("\"chain_display\""));
+}
+
+#[test]
+fn chain_display_refuses_bad_point_edits_and_other_dimension_kinds_atomically() {
+    let (mut s, view, points) = chain_stations();
+    let chain = add(&mut s, view, json!({"chain": {"points": points, "direction": "horizontal"}}));
+    let edge = add(&mut s, view, json!({"length": {"edge": [40, 0, 30]}}));
+    let before = s.drawing("test").unwrap().to_json().unwrap();
+    let steps = s.undo.len();
+    for set in [
+        json!({"points": {"remove": [0, 1]}}),
+        json!({"points": {"remove": [1, 1]}}),
+        json!({"points": {"remove": [4]}}),
+        json!({"points": {"add": [[0, 0, 0]]}, "show_overall": true}),
+        json!({"points": {"add": vec![json!([0, 0, 0]); 61]}}),
+        json!({"points": {}, "targets": {}}),
+        json!({"last_reference": null}),
+        json!({"show_overall": 1}),
+    ] {
+        assert!(s.execute(EDIT, &json!({"dimension": chain["dimension"], "set": set})).is_err(), "{set}");
+    }
+    for set in [json!({"points": {}}), json!({"last_reference": true}), json!({"show_overall": false})] {
+        assert!(s.execute(EDIT, &json!({"dimension": edge["dimension"], "set": set})).is_err(), "{set}");
+    }
+    assert_eq!(s.undo.len(), steps);
+    assert_eq!(s.drawing("test").unwrap().to_json().unwrap(), before);
 }
 
 /// A chain from the box's bottom front corner through the centres of holes at 10, 30 and 60 along

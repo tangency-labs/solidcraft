@@ -377,6 +377,23 @@ pub use solidcraft_sketch::DimensionTolerance;
 /// use. Auxiliary and exact dimensions take no tolerance.
 pub use solidcraft_sketch::DimensionRole;
 
+/// Display choices for one dimension chain. Neither changes which points it measures.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ChainDisplay {
+    /// A second dimension line from the first point to the last.
+    #[serde(skip_serializing_if = "is_false")]
+    pub show_overall: bool,
+    /// The last interval in point order is a reference, in parentheses.
+    #[serde(skip_serializing_if = "is_false")]
+    pub last_reference: bool,
+}
+
+/// A chain dimension's id in [`Drawing::chain_display`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct ChainId(#[serde(with = "crate::ids")] pub u64);
+
 /// One dimension of a drawing.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -907,6 +924,20 @@ impl Drawing {
         self.dimension_index(id).and_then(|i| self.dimensions.get(i)).map(|d| &**d)
     }
 
+    /// A chain's two display choices, both off in older drawings.
+    pub fn chain_display(&self, id: u64) -> ChainDisplay {
+        self.chain_display.get(&ChainId(id)).copied().unwrap_or_default()
+    }
+
+    /// Turning both choices off restores the original drawing record.
+    pub fn set_chain_display(&mut self, id: u64, display: ChainDisplay) {
+        if display == ChainDisplay::default() {
+            self.chain_display.remove(&ChainId(id));
+        } else {
+            self.chain_display.insert(ChainId(id), display);
+        }
+    }
+
     /// The dimension that shows model dimension `model`, if one does: the first, on any view of any
     /// sheet.
     pub fn showing(&self, model: &ModelDimension) -> Option<u64> {
@@ -942,6 +973,11 @@ impl Drawing {
     pub(super) fn check_dimensions(&self) -> Result<()> {
         require(self.dimensions.len() <= MAX_DIMENSIONS, || format!("a drawing has at most {MAX_DIMENSIONS} dimensions"))?;
         require(in_id_order(&self.dimensions, |d| d.id), || "a drawing lists its dimensions by id".into())?;
+        for &ChainId(id) in self.chain_display.keys() {
+            require(matches!(self.dimension(id).map(|d| &d.kind), Some(DimensionKind::Chain { .. })), || {
+                format!("only a dimension chain can set its chain display, and {} is not one", ids::encode(id))
+            })?;
+        }
         for dimension in &self.dimensions {
             self.check_dimension(dimension).map_err(|e| DocError::Invalid(format!("dimension {}: {e}", ids::encode(dimension.id))))?;
         }
@@ -989,7 +1025,7 @@ impl Drawing {
                 let instead = || "a chain shows its members' numbers, never a text instead".into();
                 require(d.override_text.is_none(), instead)?;
                 require(d.tolerance.is_none(), || "a chain shows its members' numbers, never a tolerance".into())?;
-                require(d.role.is_normal(), || "a chain's members are normal dimensions, never auxiliary or exact".into())?;
+                require(d.role.is_normal(), || "a chain has no role of its own: use last_reference for its final member".into())?;
             }
             DimensionKind::Baseline { origin, targets, direction } | DimensionKind::Ordinate { origin, targets, direction } => {
                 d.kind.set().map_or(Ok(()), |set| check_set_targets(set, targets.len()))?;
@@ -1316,10 +1352,10 @@ pub struct Resolved {
     pub measured: Option<Measured>,
     /// What it shows: the text given instead of its number, else the number in the drawing's
     /// units with its decimals (degrees for an angle, after R or Ø for a radius or a diameter, SR
-    /// or SØ for a sphere's). `None` with neither, and for a chain, which shows its members'.
+    /// or SØ for a sphere's). A chain has text here only when it shows its overall length.
     pub text: Option<String>,
     /// Its measured number as it reads with no text of its own (R, the diameter sign and the
-    /// degree sign included), whenever it was measured; none for a chain.
+    /// degree sign included), whenever it was measured and has a number of its own.
     pub number: Option<String>,
     /// What its number is, whenever it was measured, a chain's members aside: a sphere's says
     /// whether it is drawn as a diameter or a radius.
@@ -3279,7 +3315,8 @@ impl<'a> Lookup<'a> {
             Err(status) => (status, None),
         };
         let measured = found.as_ref().map(|f| f.measured);
-        let label = found.as_ref().and_then(|f| f.label.or_else(|| label_of(&d.kind)));
+        let chain = if matches!(d.kind, DimensionKind::Chain { .. }) { drawing.chain_display(d.id) } else { ChainDisplay::default() };
+        let label = found.as_ref().and_then(|f| if chain.show_overall { Some(LabelKind::Length) } else { f.label.or_else(|| label_of(&d.kind)) });
         let second = |mm: f64| alternate.and_then(|alternate| second_value(mm, units, alternate, &rules));
         let length = |m: Measured| {
             let mut text = profiled_label(LabelKind::Length, m.value, units, d.decimals, format, rules);
@@ -3330,6 +3367,12 @@ impl<'a> Lookup<'a> {
                 }
             }
         }
+        let mut members: Vec<_> = members.into_iter().map(|m| Member { measured: m, text: length(m) }).collect();
+        if chain.last_reference
+            && let Some(last) = members.last_mut()
+        {
+            last.text = in_role(DimensionRole::Auxiliary, std::mem::take(&mut last.text));
+        }
         Resolved {
             status,
             text: text.map(|text| in_role(d.role, text)),
@@ -3338,7 +3381,7 @@ impl<'a> Lookup<'a> {
             tolerance,
             second_line,
             warnings,
-            members: members.into_iter().map(|m| Member { measured: m, text: length(m) }).collect(),
+            members,
             exact,
             points,
             reach,

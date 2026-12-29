@@ -1,0 +1,34 @@
+{
+  "en": {
+    "ui.drawing_panel.chain_last_reference": "Last segment as reference",
+    "ui.drawing_panel.chain_show_overall": "Show overall length"
+  },
+  "ar": {
+    "ui.drawing_panel.chain_last_reference": "المقطع الأخير كبعد مرجعي",
+    "ui.drawing_panel.chain_show_overall": "إظهار الطول الكلي"
+  },
+  "de": {
+    "ui.drawing_panel.chain_last_reference": "Letztes Maß als Hilfsmaß",
+    "ui.drawing_panel.chain_show_overall": "Gesamtlänge anzeigen"
+  },
+  "he": {
+    "ui.drawing_panel.chain_last_reference": "מקטע אחרון כמידת ייחוס",
+    "ui.drawing_panel.chain_show_overall": "הצגת האורך הכולל"
+  },
+  "ja": {
+    "ui.drawing_panel.chain_last_reference": "最後の区間を参考寸法にする",
+    "ui.drawing_panel.chain_show_overall": "全長を表示"
+  },
+  "ko": {
+    "ui.drawing_panel.chain_last_reference": "마지막 구간을 참조 치수로 표시",
+    "ui.drawing_panel.chain_show_overall": "전체 길이 표시"
+  },
+  "vi": {
+    "ui.drawing_panel.chain_last_reference": "Đoạn cuối là kích thước tham khảo",
+    "ui.drawing_panel.chain_show_overall": "Hiện chiều dài tổng thể"
+  },
+  "zh": {
+    "ui.drawing_panel.chain_last_reference": "最后一段标为参考尺寸",
+    "ui.drawing_panel.chain_show_overall": "显示总长"
+  }
+}

@@ -4,7 +4,7 @@ use solidcraft_engine::doc::drawing::auto_marks::AutoKinds;
 use solidcraft_engine::doc::drawing::view::{MAX_VIEW_NAME_BYTES, SetBy, ViewKind};
 use solidcraft_engine::doc::drawing::{
     Drawing, MAX_DPI, MAX_NAME_BYTES, MIN_DPI, Sheet,
-    dimension::{DimensionKind, DimensionRole, DimensionTolerance, SecondUnit},
+    dimension::{ChainDisplay, DimensionKind, DimensionRole, DimensionTolerance, SecondUnit},
     length_format::{DEFAULT_DENOMINATOR, DENOMINATORS, LengthFormat},
     measure::{LinearDirection, Reading},
 };
@@ -894,6 +894,9 @@ pub(super) fn view_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: Optio
 
 pub(super) struct DimensionEdit {
     dimension: u64,
+    /// The saved choices when the panel opened, and the choices awaiting Apply.
+    read_chain: Option<ChainDisplay>,
+    chain: Option<ChainDisplay>,
     offset: String,
     decimals: usize,
     /// Which of the reading choices is picked: 0 projected, 1 the true model's.
@@ -1059,6 +1062,7 @@ pub(super) fn dimension_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: 
             _ => 0,
         };
         let single = !matches!(item.kind, DimensionKind::Chain { .. } | DimensionKind::Baseline { .. } | DimensionKind::Ordinate { .. });
+        let chain = matches!(item.kind, DimensionKind::Chain { .. }).then(|| drawing.chain_display(item.id));
         let units = app.session.doc.drawing_units(drawing);
         let suffix = if kind == 2 { "\u{b0}" } else { solidcraft_engine::doc::display_units::unit_scale(units).1 };
         let role = match item.role {
@@ -1069,25 +1073,31 @@ pub(super) fn dimension_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: 
         let ends = [item.first_end, item.second_end].map(ends_choice);
         let own_unit = if let Some(SecondUnit::Unit(unit)) = &item.alternate_unit { Some(unit.unit.clone()) } else { None };
         let second = (second_choice(item.alternate_unit.as_ref()), own_unit, drawing.alternate_unit.as_ref().map(|unit| unit.place));
-        let shown = (kind, item.offset_mm, usize::from(item.decimals), reading_choice(&item.kind), item.override_text.clone().unwrap_or_default());
+        let shown =
+            (kind, item.offset_mm, usize::from(item.decimals), reading_choice(&item.kind), item.override_text.clone().unwrap_or_default(), chain);
         Some((shown, single, suffix, role, tolerance_fields(item.tolerance.as_ref(), kind == 2, units), ends, ends_shown(&item.kind), second))
     });
-    let Some(((kind, offset, decimals, reading, text), single, suffix, role, tolerance, ends, ends_shown, (second, own_unit, drawings_place))) =
+    let Some(((kind, offset, decimals, reading, text, chain), single, suffix, role, tolerance, ends, ends_shown, (second, own_unit, drawings_place))) =
         placed
     else {
         return super::inset(ui, |ui| ui_kit::button(ui, tr!("ui.cancel"), Button::Normal).clicked());
     };
-    let mut edit = app.drawing_workspace.dimension_edit.take().filter(|edit| edit.dimension == selected).unwrap_or_else(|| DimensionEdit {
-        dimension: selected,
-        offset: format!("{offset} mm"),
-        decimals,
-        reading: reading.unwrap_or(0),
-        text: text.clone(),
-        role,
-        tolerance: tolerance.clone(),
-        ends,
-        second,
-    });
+    let mut edit =
+        app.drawing_workspace.dimension_edit.take().filter(|edit| edit.dimension == selected && edit.read_chain == chain).unwrap_or_else(|| {
+            DimensionEdit {
+                dimension: selected,
+                read_chain: chain,
+                chain,
+                offset: format!("{offset} mm"),
+                decimals,
+                reading: reading.unwrap_or(0),
+                text: text.clone(),
+                role,
+                tolerance: tolerance.clone(),
+                ends,
+                second,
+            }
+        });
     let (cancel, apply, ok) = super::inset(ui, |ui| {
         ui.add_enabled_ui(false, |ui| {
             segments(
@@ -1106,7 +1116,12 @@ pub(super) fn dimension_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: 
         let labels = ["0", "1", "2", "3", "4", "5", "6"];
         edit.decimals = edit.decimals.min(labels.len() - 1);
         ui_kit::choice_row(ui, tr!("ui.drawing_panel.decimals"), "drawing:dimension:decimals", &mut edit.decimals, &labels);
-        ui_kit::text_row(ui, tr!("ui.drawing_panel.text"), &mut edit.text, solidcraft_engine::doc::drawing::dimension::VALUE_TOKEN);
+        if let Some(options) = &mut edit.chain {
+            ui_kit::checkbox(ui, tr!("ui.drawing_panel.chain_show_overall"), &mut options.show_overall);
+            ui_kit::checkbox(ui, tr!("ui.drawing_panel.chain_last_reference"), &mut options.last_reference);
+        } else {
+            ui_kit::text_row(ui, tr!("ui.drawing_panel.text"), &mut edit.text, solidcraft_engine::doc::drawing::dimension::VALUE_TOKEN);
+        }
         if kind != 2 {
             let mut seconds = vec![tr!("ui.drawing_panel.as_drawing"), tr!("ui.drawing_panel.none")];
             seconds.extend(second_unit_names(own_unit.as_deref()));
@@ -1181,6 +1196,14 @@ pub(super) fn dimension_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: 
     }
     if reading.is_some_and(|now| now != edit.reading) {
         set.insert("reading".into(), json!(if edit.reading == 0 { Reading::Projected } else { Reading::True }));
+    }
+    if let (Some(now), Some(options)) = (chain, edit.chain) {
+        if options.show_overall != now.show_overall {
+            set.insert("show_overall".into(), json!(options.show_overall));
+        }
+        if options.last_reference != now.last_reference {
+            set.insert("last_reference".into(), json!(options.last_reference));
+        }
     }
     let typed = edit.text.trim();
     if typed != text {
