@@ -99,6 +99,15 @@ fn sort(what: &str, scale: bool, e: &InsertError) -> Refusal {
     sort_on(None, what, scale, e)
 }
 
+/// A size (mm) scx names, as it is told: down to its first four digits, as the sizes SolidCraft's main
+/// names lie (its search tries no others), and never up: a size above the limit is refused when it
+/// is typed. The refusal keeps the size itself beside its words.
+fn readable(limit: f64) -> f64 {
+    let step = scx_blend::fit_search::fit_step(limit).max(1e-6);
+    let down = (limit / step * (1.0 + 1e-12)).floor() * step;
+    if down.is_finite() && down > 0.0 { down } else { limit }
+}
+
 /// Which edge of `brep` is meant, in the words the application reads its place from:
 /// ", at the edge at (x, y, z)", its middle, and that place. Empty where that is not known.
 fn at_edge(brep: Option<&scx_brep::Brep>, edge: scx_brep::EdgeId) -> (String, Placed) {
@@ -152,7 +161,7 @@ fn sorted(brep: Option<&scx_brep::Brep>, what: &str, scale: bool, e: &InsertErro
             let builds = (*fits > 0.0).then_some(*fits);
             let note = match builds {
                 Some(size) if scale => format!("; {} on the larger side", crate::blend::built_fit_note("size", size)),
-                Some(size) => format!("; {}", crate::blend::built_fit_note(word, size)),
+                Some(size) => format!("; {}", crate::blend::built_fit_note(word, readable(size))),
                 None => String::new(),
             };
             let (at, _) = at_edge(brep, *edge);
@@ -166,7 +175,7 @@ fn sorted(brep: Option<&scx_brep::Brep>, what: &str, scale: bool, e: &InsertErro
             // scx names the opening radius less the pin's fit margin (BDF3, `BreaksThrough::fit`):
             // worded as the pin's NoRoom/TooLarge, a size it builds at.
             let largest = b.fit().map(scx_num::units::Length::mm);
-            let note = largest.map(|f| format!("; {}", crate::blend::built_fit_note(word, f))).unwrap_or_default();
+            let note = largest.map(|f| format!("; {}", crate::blend::built_fit_note(word, readable(f)))).unwrap_or_default();
             let at = b.at();
             let at = format!("({:.3}, {:.3}, {:.3})", at.x, at.y, at.z);
             too_large(
@@ -191,7 +200,7 @@ fn sorted(brep: Option<&scx_brep::Brep>, what: &str, scale: bool, e: &InsertErro
             }
             | PlanError::IntoThePart { fits, .. },
         ) if *fits > 0.0 => {
-            let note = if scale { String::new() } else { format!("; {}", crate::blend::built_fit_note(word, *fits)) };
+            let note = if scale { String::new() } else { format!("; {}", crate::blend::built_fit_note(word, readable(*fits))) };
             too_large(format!("the {what} is larger than the faces beside its edges allow ({shown}){note}"), fit(*fits))
         }
         // The same refusals where scx names no size that builds (PF3343: a fit is named only
@@ -209,7 +218,7 @@ fn sorted(brep: Option<&scx_brep::Brep>, what: &str, scale: bool, e: &InsertErro
         InsertError::Geom { cause: GeomError::PassesOverEndFace { fits, .. }, .. } if *fits > 0.0 => too_large(
             format!(
                 "the {what} is larger than the faces beside its edges allow: the round passes over the face it ends on ({shown}); {}",
-                crate::blend::built_fit_note(word, *fits)
+                crate::blend::built_fit_note(word, readable(*fits))
             ),
             Some(*fits),
         ),
@@ -590,6 +599,19 @@ mod tests {
             let at = format!("allow, at the edge at ({:.3}, {:.3}, {:.3}); it builds at a radius of 0.5 mm", p.x, p.y, p.z);
             assert!(why.ends_with(&at), "{why}");
             assert_eq!((largest, crate::named_fit(&why)), (Some(0.5), Some(0.5)), "{why}");
+        }
+    }
+
+    /// The size told is rounded down, never up, to four digits; the refusal keeps scx's own.
+    #[test]
+    fn the_size_a_blend_builds_at_is_told_rounded_down() {
+        for (limit, told) in
+            [(2.960499, "2.96"), (6.388525, "6.388"), (3.0, "3"), (2.9999, "2.999"), (0.3, "0.3"), (11.996, "11.99"), (123.96, "123.9")]
+        {
+            let e = InsertError::TooLarge { edge: an_edge(), fits: limit, site: None };
+            let Refusal::TooLarge { why, largest } = sort("fillet", false, &e) else { panic!() };
+            assert!(why.ends_with(&format!("it builds at a radius of {told} mm")), "{limit}: {why}");
+            assert_eq!(largest, Some(limit));
         }
     }
 

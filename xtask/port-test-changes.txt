@@ -199,7 +199,6 @@ crates/engine/src/cmd/surface.rs::a_large_patch_saved_by_0_64_0_is_made_again_an
 crates/engine/src/cmd/surface.rs::a_square_lofts_to_a_round_edge_the_same_however_it_is_drawn D217 the loft is through the square's own sides, so its corners are exact and nothing...
 crates/engine/src/cmd/surface.rs::a_stitch_of_three_sheets_saved_by_0_69_2_opens_the_same D194 the third sheet's own edge on the z axis is the joined one now: 9 free edges, not 10
 crates/engine/src/cmd/surface.rs::a_surface_chamfer_whose_finished_body_is_refused_keeps_the_nearest_side D232 the body with both legs bevelled is sound in scx, so both are, at the area worked out by hand
-crates/engine/src/cmd/surface.rs::a_surface_fillet_that_fits_at_no_side_is_refused_as_at_the_nearest_alone unknown scx names the limit worked out by hand, 2.960499, where main names 2.96
 crates/engine/src/cmd/surface.rs::a_trim_of_three_crossing_sheets_keeps_and_stitches_every_part PF6623 every sheet that meets on an edge is joined to it, where main joins two and says the others are left
 crates/engine/src/cmd/surface.rs::a_trim_onto_the_middle_of_a_sheet_stitches_as_a_stitch_after_it_does PF6623 every sheet that meets on an edge is joined to it, where main joins two and says the others are left
 crates/engine/src/cmd/surface.rs::a_trim_that_meets_a_circular_seam_stitches_as_a_stitch_after_it_does PF6623 every sheet that meets on an edge is joined to it, where main joins two and says the others are left

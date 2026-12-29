@@ -1856,6 +1856,24 @@ fn a_tool_face_saved_by_its_place_is_looked_for_on_the_tools_body() {
         assert_eq!(picked(cut.clone(), "F4:face:0"), "F4:side:l1", "{cut}");
         let other = picked(cut.clone(), "F2:face:0");
         assert!(other.starts_with(LEGACY_MARK), "the cut sheet's own face, {cut}: {other}");
+        // A build that looked on the sheet that is cut marked it, and saved it so.
+        let again = |name: &str, tool: Value| {
+            let mut doc = design(walls.to_vec());
+            doc.add_feature(kind(cut.clone()), None).unwrap();
+            let mut file = saved(&doc, By::ThisBuild);
+            file["kernel"] = json!({"route": {"*": "scx"}});
+            file["features"][walls.len()]["face_names"] = json!([name]);
+            file["features"][walls.len()]["tool"] = tool;
+            let opened = open(&file);
+            let told = opened.load_warnings.iter().any(|w| w.contains("was found again on Tool"));
+            (opened.features.last().unwrap().face_names[0].clone(), told)
+        };
+        assert_eq!(again("??F4:face:0", tool.clone()), ("F4:side:l1".into(), true), "{cut}");
+        // Not where the point is off the tool, on no face of its own, or the name is another feature's.
+        for (name, at) in [("??F4:face:0", [10.5, 0.0, 10.0]), ("??F2:face:0", [10.0, 0.0, 10.0])] {
+            let kept = again(name, json!({"body": "Tool", "point": at}));
+            assert_eq!(kept, (name.into(), false), "{at:?}, {cut}");
+        }
     }
 }
 
