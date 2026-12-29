@@ -5748,3 +5748,138 @@ fn a_view_moving_a_placement_by_a_hundredth_blocks_a_pattern_and_a_rounding_move
         }
     }
 }
+
+/// Occurrence `path`'s place in the design.
+fn placed_at(s: &Session, path: &[u64]) -> solidcraft_doc::Mat {
+    s.doc.path_placement(path).unwrap().1
+}
+
+fn same_place(a: solidcraft_doc::Mat, b: solidcraft_doc::Mat, what: &str) {
+    assert!(a.iter().flatten().zip(b.iter().flatten()).all(|(a, b)| (a - b).abs() < 1e-9), "{what}: {a:?} != {b:?}");
+}
+
+/// A captured position is a move along the parent's axes. Moved into a turned component and out
+/// again, the part stays where it is in the design, also once the timeline is built again.
+#[test]
+fn a_captured_position_stays_put_when_its_part_moves_into_a_turned_component() {
+    let mut s = Session::default();
+    let (_, part) = created(&mut s, "Part");
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "occurrence.move", json!({"occurrence": part, "translate": [0, 50, 0], "axis": [0, 0, 1], "angle": "30 deg", "capture": false}));
+    run(&mut s, "component.capture_position", json!({}));
+    let (holder, holder_at) = created(&mut s, "Holder");
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "occurrence.move", json!({"occurrence": holder_at, "translate": [200, 0, 0], "axis": [0, 0, 1], "angle": "90 deg"}));
+    let before = placed_at(&s, &[part]);
+    run(&mut s, "occurrence.reparent", json!({"occurrence": part, "parent": holder}));
+    same_place(placed_at(&s, &[holder_at, part]), before, "moved in");
+    run(&mut s, "solid.box", json!({"length": 1, "width": 1, "height": 1, "corner": [300, 300, 0]}));
+    same_place(placed_at(&s, &[holder_at, part]), before, "after a later feature");
+    let reopened = Session::new(serde_json::from_str(&serde_json::to_string(&*s.doc).unwrap()).unwrap());
+    same_place(placed_at(&reopened, &[holder_at, part]), before, "reopened");
+    run(&mut s, "occurrence.reparent", json!({"occurrence": part, "parent": "root"}));
+    same_place(placed_at(&s, &[part]), before, "moved out again");
+}
+
+/// A captured move typed with a parameter keeps it where the move reads the same along the new
+/// parent's axes, and is refused where it would have to turn.
+#[test]
+fn a_captured_position_typed_with_a_parameter_follows_only_an_unturned_parent() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "gap", "expression": "40 mm"}));
+    let (_, part) = created(&mut s, "Part");
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "component.capture_position", json!({"moves": [{"occurrence": part, "translate": ["gap", "0", "0"]}]}));
+    let (turned, turned_at) = created(&mut s, "Turned");
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "occurrence.move", json!({"occurrence": turned_at, "axis": [0, 0, 1], "angle": "90 deg"}));
+    let (shifted, shifted_at) = created(&mut s, "Shifted");
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "occurrence.move", json!({"occurrence": shifted_at, "translate": [0, 70, 0]}));
+    let before = placed_at(&s, &[part]);
+    let features = s.doc.features.clone();
+    let e = s.execute("occurrence.reparent", &json!({"occurrence": part, "parent": turned})).unwrap_err().to_string();
+    assert!(e.contains("typed with parameters"), "{e}");
+    assert_eq!(s.doc.features, features, "a refusal changes nothing");
+    run(&mut s, "occurrence.reparent", json!({"occurrence": part, "parent": shifted}));
+    same_place(placed_at(&s, &[shifted_at, part]), before, "moved in");
+    run(&mut s, "parameters.change", json!({"name": "gap", "expression": "60 mm"}));
+    near(&json!(placed_at(&s, &[shifted_at, part])[3][0]), 60.0);
+}
+
+/// A World capture of a part at the root is replayed against its parent's frame of that moment,
+/// so it is turned with the Local ones where a later capture turns the new parent, and left as
+/// typed where none does.
+#[test]
+fn a_world_capture_before_the_new_parent_turns_stays_put() {
+    for (turn_later, typed) in [(true, false), (true, true), (false, true)] {
+        let mut s = Session::default();
+        run(&mut s, "parameters.add", json!({"name": "gap", "expression": "10 mm"}));
+        let (_, part) = created(&mut s, "Part");
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10}));
+        run(&mut s, "component.activate", json!({"component": 0}));
+        let (holder, holder_at) = created(&mut s, "Holder");
+        run(&mut s, "component.activate", json!({"component": 0}));
+        // The holder's quarter turn, as a capture of its own.
+        let turn = json!({"moves": [{"occurrence": holder_at, "rotate_axis": [0, 0, 1], "angle": "90 deg"}]});
+        if !turn_later {
+            run(&mut s, "component.capture_position", turn.clone());
+        }
+        // Along Z the typed distance keeps its axis in the turned holder.
+        let z = if typed { json!("gap") } else { json!(10) };
+        for (x, space) in [(10, "world"), (-10, "local")] {
+            run(&mut s, "component.capture_position", json!({"moves": [{"occurrence": part, "translate": [x, 0, z], "space": space}]}));
+        }
+        if turn_later {
+            run(&mut s, "component.capture_position", turn);
+        }
+        let before = placed_at(&s, &[part]);
+        let features = s.doc.features.clone();
+        run(&mut s, "occurrence.reparent", json!({"occurrence": part, "parent": holder}));
+        same_place(placed_at(&s, &[holder_at, part]), before, &format!("turn later {turn_later}, typed {typed}"));
+        if !turn_later {
+            let world = |f: &[solidcraft_doc::Feature]| {
+                f.iter().find_map(|f| match &f.kind {
+                    solidcraft_doc::FeatureKind::CapturePosition { moves, .. } => {
+                        moves.iter().find(|m| m.space == solidcraft_doc::MoveSpace::World).cloned()
+                    }
+                    _ => None,
+                })
+            };
+            assert_eq!(world(&s.doc.features), world(&features), "left as typed");
+        }
+        if typed {
+            run(&mut s, "parameters.change", json!({"name": "gap", "expression": "30 mm"}));
+            near(&json!(placed_at(&s, &[holder_at, part])[3][2]), 60.0);
+        }
+    }
+}
+
+/// Whether a move typed with a parameter may stay is decided by the new parent's frame, not by
+/// what the parameter holds today.
+#[test]
+fn a_typed_capture_is_refused_for_a_turned_parent_whatever_the_parameter_holds() {
+    for (value, key, typed) in [
+        ("0 mm", "translate", json!(["gap", "0", "0"])),
+        ("40 mm", "translate", json!(["gap", "0", "0"])),
+        ("0 mm", "origin", json!(["gap", "0", "0"])),
+    ] {
+        let mut s = Session::default();
+        run(&mut s, "parameters.add", json!({"name": "gap", "expression": value}));
+        let (_, part) = created(&mut s, "Part");
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10}));
+        run(&mut s, "component.activate", json!({"component": 0}));
+        let mut step = json!({"occurrence": part, "rotate_axis": [0, 0, 1], "angle": if key == "origin" { "30 deg" } else { "0 deg" }});
+        step[key] = typed.clone();
+        run(&mut s, "component.capture_position", json!({"moves": [step]}));
+        let (turned, turned_at) = created(&mut s, "Turned");
+        run(&mut s, "component.activate", json!({"component": 0}));
+        run(&mut s, "occurrence.move", json!({"occurrence": turned_at, "axis": [0, 0, 1], "angle": "90 deg"}));
+        let features = s.doc.features.clone();
+        let e = s.execute("occurrence.reparent", &json!({"occurrence": part, "parent": turned})).unwrap_err().to_string();
+        assert!(e.contains("typed with parameters"), "{value} {key} {typed}: {e}");
+        assert_eq!(s.doc.features, features, "a refusal changes nothing");
+    }
+}

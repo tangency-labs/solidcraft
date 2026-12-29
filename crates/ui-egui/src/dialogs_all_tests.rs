@@ -3267,6 +3267,34 @@ fn surface_extend_editor_keeps_the_edge_a_parameter_moved() {
     }
 }
 
+/// Made higher than wide, the sheet gives its top edge's number to the right-hand edge, and the
+/// extension warns of it (#37158). The window shows the edge the extension uses, through its middle
+/// (100, 0, 70). OK takes the edge shown as picked, as picking it again would: the sheet, extended
+/// by 10 mm to x = 110, stays, and the warning goes.
+#[test]
+fn surface_extend_editor_takes_the_edge_it_shows_as_picked() {
+    let mut h = Harness::new();
+    h.app.run("parameters.add", json!({"name": "H", "expression": "60 mm"})).unwrap();
+    h.app.run("sketch.create", json!({"plane": "XY", "name": "S"})).unwrap();
+    h.app.run("sketch.line", json!({"points": [[0, 0], [100, 0]]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("surface.extrude", json!({"sketch": "S", "curves": ["l1"], "distance": "H", "body_name": "Sheet"})).unwrap();
+    let id = h.app.run("surface.extend", json!({"body": "Sheet", "edges": [[50, 0, 60]], "distance": 10})).unwrap()["feature"].as_u64().unwrap();
+    h.app.run("parameters.change", json!({"name": "H", "expression": "140 mm"})).unwrap();
+    let warning = |h: &Harness| h.app.session.model.result(id).and_then(|r| r.warning.clone()).unwrap_or_default();
+    assert!(warning(&h).contains("[50, 0, 60] (now the edge through [100, 0, 70])"), "{}", warning(&h));
+    h.app.edit_feature(id);
+    let commands = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    crate::dialogs::roll_marker(&mut h.app, None).unwrap();
+    for (name, sent) in commands {
+        h.app.run(&name, sent.clone()).unwrap_or_else(|e| panic!("{name} {sent}: {e:?}"));
+    }
+    let measured = h.app.run("inspect.measure", json!({})).unwrap();
+    let max = |axis: usize| measured["bodies"][0]["bbox"]["max"][axis].as_f64().unwrap();
+    assert!((max(0) - 110.0).abs() < 1e-6 && (max(2) - 140.0).abs() < 1e-6, "{measured}");
+    assert_eq!(warning(&h), "");
+}
+
 /// Edit Feature of a Draft in a turned component sends its pull direction in the same world
 /// frame as its fixed neutral plane, so OK without a change keeps the faces and areas.
 #[test]
@@ -6434,11 +6462,13 @@ fn every_selection_field_label_is_translated() {
 fn fields_of_one_purpose_take_the_same_picks() {
     use crate::selection::Purpose;
     /// The fields that differ, as `command: label`. This list only gets shorter: build a new field
-    /// with its purpose's constructor (`SelInput::axis`) instead of adding it here.
-    const EXCEPTIONS: [&str; 1] = ["construct.plane.axis_point: Axis"];
+    /// with its purpose's constructor (`SelInput::axis`, `SelInput::point`) instead of adding it
+    /// here. Living Hinge's Anchor takes fewer kinds until its command keeps the point picked.
+    const EXCEPTIONS: [&str; 2] = ["construct.plane.axis_point: Axis", "solid.living_hinge: Anchor"];
     let kinds = |purpose| match purpose {
         Purpose::Other => None,
         Purpose::Axis => Some(selection::AXIS_PICKS),
+        Purpose::Point => Some(selection::POINT_PICKS),
     };
     let h = fixture();
     let mut fields: Vec<(String, SelInput)> = Vec::new();
@@ -6460,10 +6490,25 @@ fn fields_of_one_purpose_take_the_same_picks() {
     let mut pattern = Dialog::for_command(&h.app, "solid.pattern.rectangular").unwrap();
     switch_pattern_type(&mut pattern, &h.app.session, 0, 1);
     fields.extend(pattern.inputs.into_iter().map(|input| (format!("solid.pattern.rectangular, Circular: {}", input.label), input)));
+    let mut angle = Dialog::for_command(&h.app, "construct.plane.at_angle").unwrap();
+    show_angle_pivot(&mut angle, true);
+    fields.extend(angle.inputs.into_iter().map(|input| (format!("construct.plane.at_angle, axis direction only: {}", input.label), input)));
+    let mut points: Vec<&str> = fields.iter().filter(|(_, input)| input.purpose == Purpose::Point).map(|(field, _)| field.as_str()).collect();
+    points.sort_unstable();
+    assert_eq!(
+        points,
+        [
+            "construct.plane.at_angle, axis direction only: Pivot",
+            "construct.plane.offset: Through point",
+            "solid.cell_grid: Anchor",
+            "solid.living_hinge: Anchor"
+        ],
+        "the fields for one point of the model"
+    );
 
     let differs = |input: &SelInput| match kinds(input.purpose) {
         Some(accept) => input.accept != accept,
-        None => input.label == "Axis" || kinds(Purpose::Axis) == Some(input.accept),
+        None => input.label == "Axis" || [Purpose::Axis, Purpose::Point].into_iter().any(|p| kinds(p) == Some(input.accept)),
     };
     let found: std::collections::BTreeSet<&str> = fields.iter().filter(|(_, input)| differs(input)).map(|(field, _)| field.as_str()).collect();
     assert_eq!(found.into_iter().collect::<Vec<_>>(), EXCEPTIONS, "fields that differ from their purpose, or are built without its constructor");
