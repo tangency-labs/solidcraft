@@ -5,6 +5,7 @@ use cad_values::Vec3;
 use std::collections::{HashMap, HashSet};
 
 /// Borrowed display vertices and their triangle indices.
+#[derive(Clone, Copy)]
 pub struct Facets<'a> {
     points: &'a [Vec3],
     triangles: &'a [[u32; 3]],
@@ -133,7 +134,8 @@ mod tests {
     #[test]
     fn a_long_narrow_strip_keeps_both_sides() {
         let points: Vec<_> = (0..=1024)
-            .flat_map(|i| [Vec3::new(i as f64, 0., 0.), Vec3::new(i as f64, 3., 0.)])
+            .map(f64::from)
+            .flat_map(|x| [Vec3::new(x, 0., 0.), Vec3::new(x, 3., 0.)])
             .collect();
         let triangles: Vec<_> = (0..1024u32)
             .flat_map(|i| {
