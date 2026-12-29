@@ -1260,8 +1260,19 @@ fn a_tapered_screw_wall_crosses_and_the_line_a_flank_was_offset_from_is_named() 
 
 #[test]
 fn a_screw_wall_is_read_by_a_line_at_the_speed_its_direction_gives() {
+    // The square's sides along the axis turn into cylinders of radius 4 and 5, and the two across
+    // it into screw walls. The kernel breaks each at the cylinders' seams, every half turn of two.
     let body = coil();
     let mut given = to_neutral(&body).unwrap();
+    let on = |r: f64| {
+        given
+            .model
+            .surfaces
+            .iter()
+            .filter(|s| matches!(&s.carrier, model::SurfaceCarrier::Cylinder { radius, .. } if (radius - r).abs() <= LINEAR))
+            .count()
+    };
+    assert_eq!((held(&body).len(), on(4.0), on(5.0)), (2 * 4, 4, 4), "screw walls and cylinders by the half turn");
     let lost = definitions(&given).count();
     let m = &mut given.model;
     // Each straight profile as a line, over a parameter that goes a quarter as far as it did.
@@ -1281,7 +1292,7 @@ fn a_screw_wall_is_read_by_a_line_at_the_speed_its_direction_gives() {
         map.scale[1] /= 4.0;
         lines += 1;
     }
-    assert_eq!(lines, 4, "the square's sides");
+    assert_eq!(lines, 2 * 4, "each screw wall's straight profile");
     let back = from_neutral(&given).unwrap();
     assert_eq!((lost, back.not_kept.len()), (0, 0), "each wall by its definition: {:?}", back.not_kept);
     let fit = held(&body).iter().map(|&f| stated(&given, f).claim.bound.unwrap()).fold(0.0, f64::max);
@@ -2521,14 +2532,15 @@ fn a_wire_from_a_corner_two_sheets_have_at_one_place_ends_on_its_own_sheet() {
         let (faces, edges) = (vec![None; brep.faces.len()], vec![None; brep.edges.len()]);
         super::read::Read { brep, faces, edges }
     });
-    let both = super::read::side_by_side(sheets.into()).unwrap().brep;
-    let mut corners: Vec<u32> = Vec::new();
-    for (i, a) in both.vertices.iter().enumerate() {
-        if both.vertices.iter().enumerate().any(|(j, b)| i != j && a.point == b.point) {
-            corners.push(i as u32);
-        }
-    }
-    assert_eq!(corners.len(), 2, "a corner of each at one place");
+    let mut both = super::read::side_by_side(sheets.into()).unwrap().brep;
+    let points: Vec<_> = both.vertices.iter().map(|x| x.point).collect();
+    let near = |a: [f64; 3], b: [f64; 3]| a.iter().zip(b).all(|(a, b)| (a - b).abs() <= LINEAR);
+    let pairs: Vec<_> =
+        (0..points.len()).flat_map(|i| (i + 1..points.len()).map(move |j| (i, j))).filter(|&(i, j)| near(points[i], points[j])).collect();
+    let [(i, j)] = pairs[..] else { panic!("one corner of each at one place: {points:?}") };
+    // To the last bit, which the move left them short of.
+    both.vertices[j].point = points[i];
+    let corners = [i as u32, j as u32];
     let on = |b: &solidcore_record::brep::Brep, f: u32, at: u32| {
         b.faces[f as usize].loops.iter().any(|l| match l {
             solidcore_record::brep::Loop::Edges { edges } => edges.iter().any(|u| b.edges[u.edge as usize].vertices.contains(&at)),
@@ -2566,8 +2578,13 @@ fn a_wire_from_a_corner_two_sheets_have_at_one_place_ends_on_its_own_sheet() {
 
 #[test]
 fn a_definition_is_written_again_as_it_was() {
-    // Its net's bound is kept from the first time, and the proof's pieces are needed again.
-    let round = crate::fillet(&block(), &[v(10.0, 5.0, 4.0)], 1.0).unwrap();
+    // The round between two planes is a cylinder, and crosses as that: there is no definition to keep.
+    let flat = to_neutral(&crate::fillet(&block(), &[v(10.0, 5.0, 4.0)], 1.0).unwrap()).unwrap();
+    let round = |s: &&model::Surface| matches!(&s.carrier, model::SurfaceCarrier::Cylinder { radius, .. } if (radius - 1.0).abs() <= LINEAR);
+    assert_eq!((flat.model.surfaces.iter().filter(round).count(), definitions(&flat).count()), (1, 0), "{:?}", flat.not_kept);
+    // Along an arch it is held by its definition. Its net's bound is kept from the first time, and
+    // the proof's pieces are needed again.
+    let round = crate::fillet(&arch(), &[v(3.0, 7.0, 5.0)], 0.5).unwrap();
     let first = to_neutral(&round).unwrap();
     assert!(first.model.surfaces.iter().any(|s| matches!(s.carrier, model::SurfaceCarrier::Defined(_))), "a round by its definition");
     assert_eq!(to_neutral(&round).unwrap(), first);
