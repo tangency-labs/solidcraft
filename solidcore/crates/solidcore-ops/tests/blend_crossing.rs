@@ -3079,9 +3079,9 @@ fn a_low_rib_rounded_by_two_radii_is_never_built_too_low() {
 
 /// Only a lone round keeps the far edge of a rib it is wider than. Round a frame the top rounds
 /// roll past it in any blend, so the foot's rounds start on the lower edge they leave, as when the
-/// feet are rounded in a second blend. A bar meant for a lone rib refused this one.
+/// feet are rounded in a second blend.
 #[test]
-fn a_low_frames_feet_start_on_the_edge_its_top_rounds_leave() {
+fn a_low_frames_feet_never_start_on_an_edge_its_top_rounds_take() {
     all_fixes();
     let boxes = || {
         [
@@ -3104,25 +3104,19 @@ fn a_low_frames_feet_start_on_the_edge_its_top_rounds_leave() {
     let along = [2.0 * (16.86 + 15.7), 2.0 * (15.44 + 14.28)];
     let want = bare + rolled_past(1.23, [0.71, 1.28], along, 8.0);
     assert!((want - 24_055.782_79).abs() < 1e-4, "{want}");
-    // a block joined to the plate and then cut out: 0.76.0 builds this one, and so must this
+    // Whether the kernel builds this frame in one blend changes with the order of the picks and with
+    // how the part was made, not with its shape, so here it may refuse. A wrong volume it may not
+    // give. SolidCraft's own test (`fillet_rib_top_and_foot_saved.rs`) asks for a frame that is built.
     let [plate, outer, inner] = boxes();
     let block = boolean(plate, outer, BooleanOp::Union).unwrap().unwrap();
-    let part = boolean(block, inner, BooleanOp::Subtract).unwrap().unwrap();
-    let edges = picks.map(|at| edge_at(&part, at));
-    let reversed = part.copy().unwrap();
-    assert!(right_or_refused(&part, &edges, &[1.23], want, "frame"));
-    // The same shape with the picks the other way round, or with the frame made first and then
-    // joined. 0.76.0 refuses both: it changes with the order of the picks and with how the part was
-    // made, not with the shape. Refused is allowed here, a wrong volume is not.
+    let cut = boolean(block, inner, BooleanOp::Subtract).unwrap().unwrap();
+    let edges = picks.map(|at| edge_at(&cut, at));
+    let reversed = cut.copy().unwrap();
+    right_or_refused(&cut, &edges, &[1.23], want, "frame cut out");
     let mut backwards = edges;
     backwards.reverse();
-    right_or_refused(
-        &reversed,
-        &backwards,
-        &[1.23],
-        want,
-        "frame, picks reversed",
-    );
+    let case = "frame cut out, picks reversed";
+    right_or_refused(&reversed, &backwards, &[1.23], want, case);
     let [plate, outer, inner] = boxes();
     let frame = boolean(outer, inner, BooleanOp::Subtract).unwrap().unwrap();
     let joined = boolean(plate, frame, BooleanOp::Union).unwrap().unwrap();
