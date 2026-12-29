@@ -1302,6 +1302,80 @@ fn a_foot_round_0_76_0_built_over_a_slot_says_so_when_opened() {
     assert!((volume(&mut s) - expected).abs() < 1e-5, "{} against {expected}", volume(&mut s));
 }
 
+/// A rib 2.537 wide and 4.085 high between two slots: 2.823 and 1.333 beside it, 1.513 and 1.839 wide, ending 0.05 and
+/// 0.005 above its top, which rises away from the plate by `lean` degrees (#43680).
+fn rib_between_slots(lean: f64) -> Session {
+    let mut s = Session::default();
+    let mut drawn = |name: &str, (origin, x_dir): ([f64; 3], [i32; 3]), points: [[f64; 2]; 4], mut extrude: serde_json::Value| {
+        run(&mut s, "sketch.create", json!({"plane": {"origin": origin, "x_dir": x_dir, "y_dir": [0, 0, 1]}, "name": name}));
+        run(&mut s, "sketch.line", json!({"points": points, "closed": true}));
+        run(&mut s, "sketch.finish", json!({}));
+        extrude["sketch"] = json!(name);
+        run(&mut s, "solid.extrude", extrude);
+    };
+    let bar = |[x0, x1]: [f64; 2], [z0, z1]: [f64; 2]| [[x0, z0], [x1, z0], [x1, z1], [x0, z1]];
+    let across = |y: f64| ([0.0, y, 0.0], [1, 0, 0]);
+    drawn("Plate", across(0.0), bar([-25.0, 25.0], [0.0, 13.889]), json!({"distance": 20, "operation": "new", "body_name": "P"}));
+    drawn("Sr", across(3.0), bar([2.823, 4.336], [-1.0, 5.939]), json!({"distance": 9, "operation": "cut", "targets": ["P"]}));
+    drawn("Sl", across(3.0), bar([-5.709, -3.87], [-1.0, 5.894]), json!({"distance": 9, "operation": "cut", "targets": ["P"]}));
+    if lean == 0.0 {
+        drawn("Rib", across(9.0), bar([-2.537, 0.0], [1.804, 5.889]), json!({"distance": 9.5, "operation": "join", "targets": ["P"]}));
+    } else {
+        let slope = lean.to_radians().det_tan();
+        let side = [[-0.5, 1.804], [9.0, 1.804], [9.0, 5.889 + 9.0 * slope], [-0.5, 5.889 - 0.5 * slope]];
+        drawn("Rib", ([-2.537, 0.0, 0.0], [0, 1, 0]), side, json!({"distance": 2.537, "operation": "join", "targets": ["P"]}));
+    }
+    s
+}
+
+/// What rounds of 1.892 add at the feet of [`rib_between_slots`], by hand: 3.13811 on the right, where the plate is
+/// wide enough, and 2.61446 on the left, where the round ends on the slot's near edge.
+const FEET_BETWEEN_SLOTS: [f64; 2] = [3.138_107, 2.614_463];
+
+/// #43680: the second foot of a rib between slots, rounded after the first, was built on the plate as if there were
+/// no slot and cut off at the slot, 0.46 mm³ too large with no message; so was a foot alone where the rib's top rises
+/// by 0.001 degrees, and at 0.01 it was refused.
+#[test]
+fn both_feet_of_a_rib_between_slots_end_on_the_slots_near_edges() {
+    let feet = [json!([0, 0, 3.8465]), json!([-2.537, 0, 3.8465])];
+    let [right, left] = FEET_BETWEEN_SLOTS;
+    for (lean, picks, expected) in [
+        (0.0, vec![0, 1], right + left),
+        (0.0, vec![1, 0], right + left),
+        (0.001, vec![1], left),
+        // the round's height grows by 0.00046 over its section
+        (0.1, vec![1], left + 0.000_463),
+    ] {
+        let mut s = rib_between_slots(lean);
+        let before = volume(&mut s);
+        for &i in &picks {
+            run(&mut s, "solid.fillet", json!({"edges": [feet[i]], "radius": 1.892}));
+        }
+        let added = volume(&mut s) - before;
+        assert!((added - expected).abs() < 2e-5, "leaning {lean}, {picks:?}: {added} against {expected}");
+    }
+}
+
+/// [`rib_between_slots`] with both feet rounded by 1.892, saved by SolidCraft 0.76.0 (`solidcraft-cli run --save`),
+/// 0.460 mm³ too large. Opened, it is shown as saved, and the rebuild says it came out differently and keeps the
+/// saved one. Undo shows the rebuild.
+#[test]
+fn a_second_foot_round_0_76_0_built_over_a_slot_says_so_when_opened() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/fillet-second-foot-beside-a-slot-0.76.0.sc");
+    let plain = volume(&mut rib_between_slots(0.0));
+    let saved = plain + 6.212_51;
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    assert!((volume(&mut s) - saved).abs() < 1e-3, "as saved: {}", volume(&mut s));
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently"), "{said}");
+    assert!((volume(&mut s) - saved).abs() < 1e-3, "kept: {}", volume(&mut s));
+    run(&mut s, "edit.undo", json!({}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    let expected = plain + FEET_BETWEEN_SLOTS.iter().sum::<f64>();
+    assert!((volume(&mut s) - expected).abs() < 2e-5, "{} against {expected}", volume(&mut s));
+}
+
 /// `steps` (commands with their parameters) on a new design, and its volume.
 fn built(steps: &[(&str, serde_json::Value)]) -> Result<f64> {
     let mut s = Session::default();

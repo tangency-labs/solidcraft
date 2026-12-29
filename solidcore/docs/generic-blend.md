@@ -1258,6 +1258,11 @@ its far side. The first in the face's edge order is taken whose contact no other
 the round's own sections (`reaches_over_an_edge`); where one does for every edge, the first. Test: `blend.rs`
 `a_foot_round_beside_a_slot_ends_on_the_slots_near_side`
 (tangency-labs/solidcraft#43680).
+A rail off its face along the whole edge may still lie on it past the edge's end, beside a side edge that
+comes back there. It is looked for as far as the side edges come back, and no further
+(`clear_rails_entering_face_past_ends`): past a slot's end the rail is on the plate again. Tests: `blend.rs`
+`both_feet_beside_slots_are_rounded_one_after_the_other`, `a_foot_round_beside_a_slot_ends_on_a_leaning_top`,
+`a_foot_round_on_a_narrow_leaning_strip_keeps_to_its_face`.
 A pocket past its walls is still refused (`blend.rs`). Convex overflow still moves the sharp edge.
 The ball may touch the rim as little as the angle tolerance (0.5 degrees) past the face, along a
 straight step, on a flat ledge about a coaxial wall, a boss's foot on a disc (#22150), and along

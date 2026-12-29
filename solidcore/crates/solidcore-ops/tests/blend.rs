@@ -51548,103 +51548,215 @@ fn a_foot_round_beside_a_slot_ends_on_the_slots_near_side() {
     }
 }
 
-/// tangency-labs/solidcraft#43680: both feet of a rib between two slots, rounded one after the other. Rounding
-/// alone made a side edge of the plate's face lean back past the second foot's end once the first round had
-/// cut that face, so the second was refused: half a radius on, past the slot's end, its rail lies on the
-/// plate again. Volumes by hand, as in `a_foot_round_beside_a_slot_ends_on_the_slots_near_side`.
-#[test]
-fn both_feet_beside_slots_are_rounded_one_after_the_other() {
-    use solidcore_ops::{boolean::boolean, BooleanOp};
-    all_fixes();
-    let bar = |y: f64, depth: f64, [x0, x1]: [f64; 2], [z0, z1]: [f64; 2]| {
-        let at = [[x0, z0], [x1, z0], [x1, z1], [x0, z1]].map(|[x, z]| [x, y, z]);
-        let profile: Vec<Curve> = at
-            .iter()
-            .zip(at.iter().cycle().skip(1))
-            .map(|(&start, &end)| Curve::Line { start, end })
-            .collect();
-        extrude(
-            &profile,
-            [0.0, -1.0, 0.0],
-            depth,
-            0.0,
-            DraftCorner::default(),
-            true,
-        )
-        .unwrap()
-    };
-    // each side's wall, slot width and slot end above the rib's top; the rib's width, lower end and
-    // height; the radius; whether the slot on the left is cut first
-    let parts = [
-        (
-            [[2.073, 5.883, 1.0], [1.729, 5.862, 0.5]],
-            [3.302, 2.815, 3.693],
-            3.851,
-            false,
-        ),
-        (
-            [[2.901, 3.875, 1.0], [2.841, 5.082, 0.02]],
-            [2.446, 2.004, 3.103],
-            4.015,
-            true,
-        ),
-        (
-            [[2.823, 1.513, 0.05], [1.333, 1.839, 0.005]],
-            [2.537, 1.804, 4.085],
-            1.892,
-            false,
-        ),
-        (
-            [[2.268, 4.33, 0.5], [2.627, 2.925, 0.05]],
-            [4.948, 1.753, 2.513],
-            3.493,
-            true,
-        ),
-        (
-            [[3.34, 3.316, 0.05], [1.59, 1.964, 0.02]],
-            [3.881, 1.906, 3.092],
-            2.516,
-            false,
-        ),
-    ];
-    for (sides, [wide, low, high], r, left_first) in parts {
-        let mut slots = [(sides[0], true), (sides[1], false)];
-        if left_first {
+/// A rib between two slots (tangency-labs/solidcraft#43680), as (wall, slot width, slot end above the rib's top) on the
+/// right and on the left, the rib's width, lower end and height, and whether the slot on the left is cut first.
+struct RibBetweenSlots {
+    sides: [[f64; 3]; 2],
+    rib: [f64; 3],
+    left_first: bool,
+}
+
+impl RibBetweenSlots {
+    /// The part; the rib's top rises away from the plate by `slope`.
+    fn body(&self, slope: f64) -> Body {
+        use solidcore_ops::{boolean::boolean, BooleanOp};
+        let drawn = |at: [[f64; 3]; 4], direction: [f64; 3], depth: f64| {
+            let profile: Vec<Curve> = at
+                .iter()
+                .zip(at.iter().cycle().skip(1))
+                .map(|(&start, &end)| Curve::Line { start, end })
+                .collect();
+            let corner = DraftCorner::default();
+            extrude(&profile, direction, depth, 0.0, corner, true).unwrap()
+        };
+        let bar = |y: f64, depth: f64, [x0, x1]: [f64; 2], [z0, z1]: [f64; 2]| {
+            let at = [[x0, y, z0], [x1, y, z0], [x1, y, z1], [x0, y, z1]];
+            drawn(at, [0.0, -1.0, 0.0], depth)
+        };
+        let [wide, low, high] = self.rib;
+        let top = low + high;
+        let mut slots = [(self.sides[0], true), (self.sides[1], false)];
+        if self.left_first {
             slots.reverse();
         }
-        let mut body = bar(0.0, 20.0, [-25.0, 25.0], [0.0, low + high + 8.0]);
+        let mut body = bar(0.0, 20.0, [-25.0, 25.0], [0.0, top + 8.0]);
         for ([wall, slot, above], right) in slots {
             let x = if right {
                 [wall, wall + slot]
             } else {
                 [-wide - wall - slot, -wide - wall]
             };
-            let cut = bar(3.0, 9.0, x, [-1.0, low + high + above]);
+            let cut = bar(3.0, 9.0, x, [-1.0, top + above]);
             body = boolean(body, cut, BooleanOp::Subtract).unwrap().unwrap();
         }
-        let rib = bar(9.0, 9.5, [-wide, 0.0], [low, low + high]);
-        let body = boolean(body, rib, BooleanOp::Union).unwrap().unwrap();
-        let feet = [(0.0, sides[0][0]), (-wide, sides[1][0])];
+        let rib = if slope == 0.0 {
+            bar(9.0, 9.5, [-wide, 0.0], [low, top])
+        } else {
+            let at = [
+                [-wide, -0.5, low],
+                [-wide, 9.0, low],
+                [-wide, 9.0, top + 9.0 * slope],
+                [-wide, -0.5, top - 0.5 * slope],
+            ];
+            drawn(at, [1.0, 0.0, 0.0], wide)
+        };
+        boolean(body, rib, BooleanOp::Union).unwrap().unwrap()
+    }
+
+    /// Rounds the foot on the right (0) or on the left (1) by `r` and checks what it adds, by hand: the
+    /// section between the rib, the plate as far as the slot, and the circle that touches the rib and the
+    /// plate or the slot's near side, times the height, which grows by `slope` away from the plate.
+    fn round(&self, b: &Body, foot: usize, r: f64, slope: f64, case: &str) {
+        let [wide, low, high] = self.rib;
+        let (x, wall) = ([0.0, -wide][foot], self.sides[foot][0]);
+        let past = (r - wall).max(0.0);
+        let up = (r * r - past * past).sqrt();
+        let on = r - past;
+        let disc = 0.5 * (r * r * (PI / 2.0 - det::asin(past / r)) - past * up);
+        let area = on * up - disc;
+        let squares = r * r * on - (r * r * r - past * past * past) / 3.0;
+        let moment = 0.5 * (up * up * on - 2.0 * up * disc + squares);
+        let want = high * area + slope * moment;
+        let case = format!("{case}, wall {wall}, radius {r}, foot {x}");
+        let before = volume(b);
+        let edge = edge_at(b, [x, 0.0, low + 0.5 * high]);
+        blend(b, Blend::Round, &[edge], &[r], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("{case}: {e}"));
+        let report = b.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{case}: {}", report.text);
+        let added = volume(b) - before;
+        assert!(
+            (added - want).abs() < 1e-6 * want,
+            "{case}: {added}, want {want}"
+        );
+    }
+}
+
+/// The ribs of the two tests below, each with its radius.
+fn ribs_between_slots() -> [(RibBetweenSlots, f64); 5] {
+    let rib = |sides: [[f64; 3]; 2], rib: [f64; 3], left_first: bool| RibBetweenSlots {
+        sides,
+        rib,
+        left_first,
+    };
+    [
+        (
+            rib(
+                [[2.823, 1.513, 0.05], [1.333, 1.839, 0.005]],
+                [2.537, 1.804, 4.085],
+                false,
+            ),
+            1.892,
+        ),
+        (
+            rib(
+                [[2.901, 3.875, 1.0], [2.841, 5.082, 0.02]],
+                [2.446, 2.004, 3.103],
+                true,
+            ),
+            4.015,
+        ),
+        (
+            rib(
+                [[2.268, 4.33, 0.5], [2.627, 2.925, 0.05]],
+                [4.948, 1.753, 2.513],
+                true,
+            ),
+            3.493,
+        ),
+        (
+            rib(
+                [[2.073, 5.883, 1.0], [1.729, 5.862, 0.5]],
+                [3.302, 2.815, 3.693],
+                false,
+            ),
+            3.851,
+        ),
+        (
+            rib(
+                [[3.34, 3.316, 0.05], [1.59, 1.964, 0.02]],
+                [3.881, 1.906, 3.092],
+                false,
+            ),
+            2.516,
+        ),
+    ]
+}
+
+/// tangency-labs/solidcraft#43680: both feet of a rib between two slots, rounded one after the other. Rounding alone
+/// made a side edge of the plate's face lean back past the second foot's end once the first round had cut
+/// that face, so the second was refused: half a radius on, past the slot's end, its rail lies on the plate.
+#[test]
+fn both_feet_beside_slots_are_rounded_one_after_the_other() {
+    all_fixes();
+    for (rib, r) in ribs_between_slots() {
+        let body = rib.body(0.0);
         for order in [[0, 1], [1, 0]] {
             let b = body.copy().unwrap();
             for foot in order {
-                let (x, wall) = feet[foot];
-                let past = (r - wall).max(0.0);
-                let up = (r * r - past * past).sqrt();
-                let disc = 0.5 * (r * r * (PI / 2.0 - det::asin(past / r)) - past * up);
-                let want = high * (wall.min(r) * up - disc);
-                let case = format!("wall {wall}, radius {r}, foot {x}, order {order:?}");
-                let before = volume(&b);
-                let edge = edge_at(&b, [x, 0.0, low + 0.5 * high]);
-                blend(&b, Blend::Round, &[edge], &[r], &[], Corners::Filled)
-                    .unwrap_or_else(|e| panic!("{case}: {e}"));
-                assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{case}");
-                let added = volume(&b) - before;
-                assert!(
-                    (added - want).abs() < 1e-6 * want,
-                    "{case}: {added}, want {want}"
-                );
+                rib.round(&b, foot, r, 0.0, &format!("order {order:?}"));
             }
+        }
+    }
+}
+
+/// tangency-labs/solidcraft#43680: the same where a side edge really leans back, as the rib's top rises away from the
+/// plate by 0.001 to 0.1 degrees: within that lean the rail stays beside the slot, and a foot was refused
+/// even alone. And where the top falls, which leans no side edge back.
+#[test]
+fn a_foot_round_beside_a_slot_ends_on_a_leaning_top() {
+    all_fixes();
+    for (i, (rib, r)) in ribs_between_slots().into_iter().take(4).enumerate() {
+        for lean in [0.001_f64, 0.01, 0.1, -0.1] {
+            let slope = det::tan(lean.to_radians());
+            let body = rib.body(slope);
+            // the last rib's foot on the left is refused on a falling top, for another reason
+            let feet = if i == 3 && lean < 0.0 { 1 } else { 2 };
+            for foot in 0..feet {
+                let b = body.copy().unwrap();
+                rib.round(&b, foot, r, slope, &format!("top leaning {lean}"));
+            }
+        }
+    }
+}
+
+/// A round between two parallel ends that lean, on a strip so narrow that its rail on the floor lies wholly
+/// past the edge's end: there the floor's side edges do come back, by as little as 0.007 mm, and the rail is
+/// on the floor beside them (tangency-labs/solidcraft#43680). By hand the section times the strip's width.
+#[test]
+fn a_foot_round_on_a_narrow_leaning_strip_keeps_to_its_face() {
+    use solidcore_ops::{boolean::boolean, BooleanOp};
+    all_fixes();
+    let strips: [(f64, f64); 4] = [(30.0, 2.0), (5.0, 0.2), (1.0, 0.05), (0.1, 0.005)];
+    let r = 4.0;
+    for (lean, wide) in strips {
+        for lean in [lean, -lean] {
+            let slope = det::tan(lean.to_radians());
+            let slab = |[y0, y1]: [f64; 2], height: f64| {
+                let at = [
+                    [-y0 * slope, y0, -3.0],
+                    [wide - y0 * slope, y0, -3.0],
+                    [wide - y1 * slope, y1, -3.0],
+                    [-y1 * slope, y1, -3.0],
+                ];
+                let profile: Vec<Curve> = at
+                    .iter()
+                    .zip(at.iter().cycle().skip(1))
+                    .map(|(&start, &end)| Curve::Line { start, end })
+                    .collect();
+                let corner = DraftCorner::default();
+                extrude(&profile, [0.0, 0.0, 1.0], height, 0.0, corner, true).unwrap()
+            };
+            let (floor, wall) = (slab([-2.0, 10.0], 3.0), slab([-2.0, 0.0], 13.0));
+            let b = boolean(floor, wall, BooleanOp::Union).unwrap().unwrap();
+            let before = volume(&b);
+            let case = format!("{wide} wide, leaning {lean}");
+            let foot = edge_at(&b, [0.5 * wide, 0.0, 0.0]);
+            blend(&b, Blend::Round, &[foot], &[r], &[], Corners::Filled)
+                .unwrap_or_else(|e| panic!("{case}: {e}"));
+            assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{case}");
+            let (added, want) = (volume(&b) - before, wide * r * r * (1.0 - PI / 4.0));
+            assert!((added - want).abs() < 1e-6, "{case}: {added}, want {want}");
         }
     }
 }

@@ -2273,9 +2273,14 @@ fn sides_wholly_off(
 /// ending on curved or oblique side edges whose rail span lies strictly past an end of `ivl`).
 /// Smooth-edge rollovers (`!onto[rail]`) are never touched.
 ///
-/// Probing stops at half of `trace_reach_along` (`max_along + 0.5 * radius`) so it covers
-/// the side edges' actual backward excursion without overshooting into unrelated parts of a
-/// face far beyond them.
+/// Probing stops where the side edges' own backward excursion does: `trace_reach_along` is twice
+/// that and the radius more (`trace_reach`'s `oblique_end_reach`, `curved_concave_end_reach`). A
+/// rail that runs on past an end lies on its face only beside a side edge that comes back there.
+/// Further on it meets other parts of the face: beside a slot, the plate past the slot's end
+/// (tangency-labs/solidcraft#43680). An excursion within `tolerance`, the body's, by which
+/// [`classify`] tells a point in the face from one on its edge, is none: the edge's own ends are
+/// probed already. Rounding alone makes a square side edge come back by some 1e-15, as on a face
+/// an earlier round has cut.
 ///
 /// # Errors
 /// Those of the trace-reach setup, section solves, and point classifications.
@@ -2307,14 +2312,9 @@ fn clear_rails_entering_face_past_ends(
     if !reach_along.is_finite() || reach_along <= 0.0 {
         return Ok(());
     }
-    // the reach is twice what a side edge comes back past an end, and the radius more
-    // (`trace_reach`'s `oblique_end_reach`). Rounding alone can make a side edge square to the
-    // round's lean back by 1e-16 to 1e-13, as on a face an earlier round has cut. The rail then
-    // runs on past no side edge, and the face it meets further on is another part of it: past the
-    // end of a slot, half a radius on (tangency-labs/solidcraft#43680). A reach below the radius
-    // is not from there and is probed
     let radius = inputs.offsets.iter().fold(0.0, |r: f64, o| r.max(o.abs()));
-    if reach_along >= radius && 0.5 * (reach_along - radius) <= tolerance {
+    let probe_reach = 0.5 * (reach_along - radius);
+    if probe_reach <= tolerance {
         return Ok(());
     }
     let p0 = curve.evaluate_point(k, ivl.min())?;
@@ -2333,7 +2333,6 @@ fn clear_rails_entering_face_past_ends(
     };
     let line = Curve::from(crate::curve::line::Line::infinite(p0, dir, 3, false));
     let past = read_past(solver, inputs, onto)?;
-    let probe_reach = 0.5 * reach_along;
     for (backward, seed) in [(true, first_section), (false, last_section)] {
         if !has_onto_off(wholly_off) {
             break;
