@@ -44,6 +44,10 @@ pub(crate) struct DialogWindow {
     /// runs the dialog commands bound to them in its next frame ([`run_keys`]), as the main
     /// window's shortcuts run them for a docked card.
     pub(crate) keys_out: Vec<String>,
+    /// The keys above were met in this pass and wait for a change that is still worked out
+    /// ([`run_keys`]): [`drop_keys`], at the end of the same pass, leaves them for the next (#34244
+    /// review).
+    keys_held: bool,
     /// A bare Enter pressed while a key above still waits (an Undo of the design), with its Shift:
     /// the main window runs its shortcuts before the docked card reads Enter, so it is given to
     /// the dialog once those keys have run (#34244 review).
@@ -176,9 +180,13 @@ pub(crate) fn end_showing(window: &mut DialogWindow) {
 }
 
 /// What the Edit menu's items would do in the dialog's own window, while that has the keyboard: they go
-/// to it then ([`crate::edit_clipboard::menu_edit`]).
-pub(crate) fn edit_menu(app: &SolveApp) -> Option<crate::edit_clipboard::EditMenu> {
-    app.dialog_window.edit.filter(|_| app.dialog.as_ref().is_some_and(|d| shows(&app.dialog_window, d)))
+/// to it then ([`crate::edit_clipboard::menu_edit`]). `ctx`'s pass says which window has it now: the
+/// menu bar is brought up to date before the dialog is drawn, so what the window last said may be
+/// older than a click back into the main window (#34244 review).
+pub(crate) fn edit_menu(app: &SolveApp, ctx: &egui::Context) -> Option<crate::edit_clipboard::EditMenu> {
+    let menu = app.dialog_window.edit.filter(|_| app.dialog.as_ref().is_some_and(|d| shows(&app.dialog_window, d)))?;
+    let left = ctx.input(|i| i.raw.viewports.get(&viewport()).is_some_and(|window| window.focused == Some(false)));
+    (!left).then_some(menu)
 }
 
 /// Whether a key pressed in the window still waits for the app.
@@ -209,6 +217,7 @@ fn unread_answer(ctx: &egui::Context) -> bool {
 
 fn clear_keys(window: &mut DialogWindow) {
     window.keys_out.clear();
+    window.keys_held = false;
     window.enter_later = None;
     window.escape_later = false;
     window.answer_later = None;
@@ -249,10 +258,13 @@ fn say_keys_dropped(app: &mut SolveApp) {
 }
 
 /// Drops the keys the window queued: an input owner of the main window (a popup, an inline
-/// editor, the chat, a modal) refuses them, as it refuses the main window's own shortcuts.
+/// editor, the chat, a modal) refuses them, as it refuses the main window's own shortcuts. Keys that
+/// this pass met and that wait for a change still being worked out were not refused, and stay
+/// (#34244 review).
 pub(crate) fn drop_keys(app: &mut SolveApp) {
+    let held = std::mem::take(&mut app.dialog_window.keys_held);
     // An Enter whose keys have run waits for the dialog, which is drawn after this.
-    if !app.dialog_window.keys_out.is_empty() {
+    if !held && !app.dialog_window.keys_out.is_empty() {
         clear_keys(&mut app.dialog_window);
     }
 }
@@ -289,6 +301,7 @@ pub(crate) fn run_keys(app: &mut SolveApp, ctx: &egui::Context) {
     if app.dialog.as_ref().is_some_and(|d| shows(&app.dialog_window, d)) {
         app.dialog_window.click_held |= unread_answer(ctx);
     }
+    app.dialog_window.keys_held = false;
     let keys = std::mem::take(&mut app.dialog_window.keys_out);
     if keys.is_empty() {
         return;
@@ -363,6 +376,7 @@ pub(crate) fn run_keys(app: &mut SolveApp, ctx: &egui::Context) {
         if back.is_some() {
             if !ended && (app.deferred.is_some() || !app.deferred_queue.is_empty()) {
                 app.dialog_window.keys_out = std::iter::once(key).chain(keys).collect();
+                app.dialog_window.keys_held = true;
                 ctx.request_repaint_after(std::time::Duration::from_millis(50));
                 return;
             }
@@ -1465,6 +1479,13 @@ mod tests {
         let ctx = h.ctx.clone();
         run_keys_of_held(&mut h.app, &ctx);
         assert_eq!((h.app.session.undo.len(), h.app.dialog_window.keys_out.as_slice()), (undo_depth, queue.as_slice()), "both keys wait");
+        // The main window's own pass runs them and then drops what an input owner refused: a key
+        // that waits for the change was not refused.
+        for pass in 1..3 {
+            crate::toolbar::shortcuts(&mut h.app, &ctx);
+            assert!(h.app.deferred.is_some(), "still worked out");
+            assert_eq!(h.app.dialog_window.keys_out.as_slice(), queue.as_slice(), "both keys wait after pass {pass}");
+        }
         assert!(h.app.dialog.as_ref().is_some_and(|d| !d.confirm), "OK is not asked for yet");
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
         while h.app.dialog.is_some() || h.app.deferred.is_some() || !h.app.deferred_queue.is_empty() {
@@ -1509,6 +1530,16 @@ mod tests {
         assert!(!offered(&h).cut, "nothing is selected in the design");
         h.app.dialog_window.edit = Some(menu);
         assert_eq!(offered(&h), menu);
+        // The main window has the keyboard again, and the dialog's has not been drawn since.
+        let focused_in_main = |focused: bool| {
+            let mut input = egui::RawInput::default();
+            input.viewports.insert(viewport(), egui::ViewportInfo { focused: Some(focused), ..Default::default() });
+            let mut seen = None;
+            egui::Context::default().run_ui(input, |ui| seen = Some(crate::edit_clipboard::edit_menu(&h.app, ui.ctx()))).textures_delta.clear();
+            seen.expect("drawn")
+        };
+        assert_eq!(focused_in_main(true), menu, "the window has the keyboard");
+        assert!(!focused_in_main(false).cut, "the main window's own menu");
         let docked = h.app.dialog.as_ref().map(|d| d.opened).expect("the dialog");
         flip(&mut h.app.dialog_window, docked);
         assert!(!offered(&h).cut, "a docked card's fields are the main window's");

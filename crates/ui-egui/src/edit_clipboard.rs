@@ -884,7 +884,7 @@ pub fn edit_menu(app: &SolveApp, ctx: &egui::Context) -> EditMenu {
     if app.file_picker_busy() || app.file_load_holds() {
         return EditMenu::default();
     }
-    if let Some(menu) = crate::dialog_window::edit_menu(app).or_else(|| keyboard_menu(ctx)) {
+    if let Some(menu) = crate::dialog_window::edit_menu(app, ctx).or_else(|| keyboard_menu(ctx)) {
         return menu;
     }
     let design = crate::toolbar::design_clipboard(app);

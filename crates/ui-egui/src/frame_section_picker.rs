@@ -475,16 +475,18 @@ fn navigate(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, response: &egui::
 }
 
 /// Show the companion Section Picker sheet docked immediately to the left of the Frame Member dialog.
-pub fn show_window(app: &mut SolveApp, ctx: &egui::Context, m: &mut Member, inputs: &mut [SelInput]) {
+/// With the dialog in its own window (`own_window`, #12266) no card stands in the view, and the sheet
+/// takes the view's right edge instead, as the Edit Plate window does.
+pub fn show_window(app: &mut SolveApp, ctx: &egui::Context, m: &mut Member, inputs: &mut [SelInput], own_window: bool) {
     if std::mem::take(&mut m.picker.request_file_pick) {
         start_file_pick(app, Arc::clone(&m.picker.token));
     }
     let active_mode = matches!(m.section_source, SectionSource::Sketch | SectionSource::File);
-    let dialog = app.viewport.dialog_rect.filter(|_| m.picker.open && active_mode);
-    let Some(dialog) = dialog else {
+    let dialog = app.viewport.dialog_rect.filter(|_| !own_window);
+    if !m.picker.open || !active_mode || (dialog.is_none() && !own_window) {
         m.picker.window_rect = None;
         return;
-    };
+    }
 
     let t = Tokens::get();
     let vp = crate::agent_chat::tool_space(app, crate::shell::content_rect(app, app.viewport.rect.unwrap_or_else(|| ctx.content_rect())));
@@ -493,16 +495,17 @@ pub fn show_window(app: &mut SolveApp, ctx: &egui::Context, m: &mut Member, inpu
     const MIN_W: f32 = 220.0;
     const TARGET_W: f32 = 410.0;
     let base_left = bounds.left();
-    if let Some(browser) = app.shell.browser.filter(|b| app.ui.show_browser && b.right() < dialog.left()) {
+    let right = dialog.map_or(bounds.right(), |dialog| dialog.left());
+    if let Some(browser) = app.shell.browser.filter(|b| app.ui.show_browser && b.right() < right) {
         let beside_browser = browser.right() + gap;
         // Prefer clearing the browser, but on narrow windows allow the picker to use full left space.
-        if (dialog.left() - gap) - beside_browser >= MIN_W {
+        if (right - gap) - beside_browser >= MIN_W {
             bounds.min.x = bounds.left().max(beside_browser);
         } else {
             bounds.min.x = base_left;
         }
     }
-    bounds.max.x = (dialog.left() - gap).max(bounds.left());
+    bounds.max.x = (right - gap).max(bounds.left());
     let reserve = crate::viewport::axis_view_size(crate::view_gizmo::style(app)) + 2.0 * t.space_4;
     if crate::navigation_bar_view::canvas_caps(app).orbit && bounds.width() - reserve >= MIN_W {
         bounds.min.x += reserve;

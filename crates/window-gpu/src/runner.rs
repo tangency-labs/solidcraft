@@ -359,6 +359,13 @@ fn keep_pointer(mut output: egui::PlatformOutput, pointer: &Pointer) -> egui::Pl
 }
 
 impl Viewport {
+    /// Input held for the old window's next pass is not the new window's, and nothing says any more
+    /// that it waits ([`waiting`]): the new window may never open, and no pass of it would correct that.
+    fn drop_input(&mut self, ctx: &egui::Context) {
+        self.held.clear();
+        waiting::set_waiting(ctx, self.ids.this, Waiting::default());
+    }
+
     /// A window that closes before its next paint passes the texture changes waiting for it to
     /// `other`: all windows share their textures, and egui sends each change only once. They are
     /// older than what `other` waits to paint, so they go first.
@@ -613,8 +620,7 @@ impl Shared {
                 self.by_window.remove(&window.id());
             }
             viewport.state = None;
-            // Input held for the old window's next pass is not the new window's.
-            viewport.held.clear();
+            viewport.drop_input(&self.ctx);
             viewport.painted = None;
             // Until the window is made again it has no scale, so no caller takes it for open.
             viewport.info.native_pixels_per_point = None;
@@ -794,8 +800,7 @@ impl Shared {
                         self.by_window.remove(&window.id());
                     }
                     viewport.state = None;
-                    // Input held for the old window's next pass is not the new window's.
-                    viewport.held.clear();
+                    viewport.drop_input(&self.ctx);
                     // No window, no scale: a stale one would read as an open window (#34244 review).
                     viewport.info.native_pixels_per_point = None;
                     if let Err(error) = pollster::block_on(self.painter.set_window(ids.this, None)) {
@@ -1760,6 +1765,23 @@ mod tests {
         pop_out.hand_textures_to(&mut root);
         assert!(pop_out.pending_delta.is_empty());
         assert!(made.iter().all(|id| root.pending_delta.set.contains_key(id)), "the main window uploads them at its next paint");
+    }
+
+    /// (#34244 review) A pop-out whose window goes drops what waited for its next pass, and says so:
+    /// the window may never open again, and a dialog that asks whether an answer still waits
+    /// ([`crate::waiting`]) would wait for ever. Fails when only the held input is cleared.
+    #[test]
+    fn a_pop_out_that_loses_its_window_has_nothing_waiting() {
+        use egui::{ViewportBuilder, ViewportClass, ViewportId, ViewportIdPair};
+        let (ctx, id) = (egui::Context::default(), ViewportId::from_hash_of("pop-out view"));
+        let ids = ViewportIdPair { this: id, parent: ViewportId::ROOT };
+        let mut pop_out = super::Viewport::new(ids, ViewportClass::Immediate, ViewportBuilder::default(), None);
+        pop_out.held.push(egui::Event::Text("5".into()));
+        super::waiting::set_waiting(&ctx, id, super::Waiting::of(&pop_out.held));
+        assert!(super::waiting::waiting(&ctx, id).typing);
+        pop_out.drop_input(&ctx);
+        assert!(pop_out.held.is_empty());
+        assert_eq!(super::waiting::waiting(&ctx, id), super::Waiting::default());
     }
 
     /// #25444: exercise the runner callback, not just the input constructor. Before #24651's

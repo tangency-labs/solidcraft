@@ -9583,7 +9583,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         }
     }
     if let Kind::Frame(m) = &mut d.kind {
-        crate::frame_section_picker::show_window(app, ctx, m, &mut d.inputs);
+        crate::frame_section_picker::show_window(app, ctx, m, &mut d.inputs, own_window);
     }
     // The OK and Cancel pair in the view's corner was placed this frame around where the dialog
     // and the window stood last frame: once they move, it takes its place on the next.

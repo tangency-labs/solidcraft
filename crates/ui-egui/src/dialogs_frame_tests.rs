@@ -4339,6 +4339,37 @@ fn a_profile_switch_keeps_a_dimension_typed_that_both_profiles_have() {
     assert_eq!(c[0].1["profile"], json!({"kind": "angle", "width": "60 mm", "height": "50 mm", "thickness": "5 mm"}), "{:?}", c[0].1);
 }
 
+/// (#34244 review) The section picker stays at hand with the Frame Member dialog in its own window
+/// (#12266), against the view's right edge, and comes back beside the card once that docks. Fails
+/// when the sheet takes its place from the card alone: without one it was not drawn.
+#[test]
+fn frame_section_picker_opens_with_the_dialog_in_its_own_window() {
+    use crate::frame_section_picker::{SectionSource, window_rect};
+
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    h.ctx.set_embed_viewports(false);
+    h.os_windows.push(crate::dialog_window::viewport());
+    h.app.start("frame.member");
+    h.frames(2);
+    let Some(Kind::Frame(m)) = h.app.dialog.as_mut().map(|d| &mut d.kind) else { panic!("the Frame Member dialog") };
+    m.section_source = SectionSource::Sketch;
+    m.picker.open = true;
+    h.frames(2);
+    let (beside, card) = (window_rect(&h.app).expect("the sheet"), h.app.viewport.dialog_rect.expect("the card"));
+    assert!(beside.right() <= card.left(), "left of the card: {beside:?} {card:?}");
+    h.app.start("ui.dialog_pop_out");
+    h.frames(4);
+    assert!(h.app.dialog.as_ref().is_some_and(|d| crate::dialog_window::shows(&h.app.dialog_window, d)), "in its own window");
+    assert_eq!(h.app.viewport.dialog_rect, None, "no card in the view");
+    let alone = window_rect(&h.app).expect("the sheet stays open");
+    assert!(h.app.viewport.rect.is_some_and(|view| view.contains_rect(alone)), "inside the view: {alone:?}");
+    assert!(alone.right() > beside.right() + 0.5 * card.width(), "at the view's edge: {alone:?} {beside:?}");
+    h.app.start("ui.dialog_pop_out");
+    h.frames(4);
+    assert_eq!(window_rect(&h.app), Some(beside), "beside the card again");
+}
+
 #[test]
 fn frame_section_picker_handles_design_sketch_and_dxf_file_with_overall_dimensions() {
     use crate::frame_section_picker::SectionSource;
