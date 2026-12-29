@@ -1318,10 +1318,18 @@ fn a_shell_grown_outward_keeps_the_wall_across_a_gap() {
 /// tangents) and a slot with two, at three sizes, open at the rounded end, and at the rounded end
 /// and the flat top at once.
 ///
-/// By hand, in the plan, with the wall `o` outside the surface: the hollow's straight sides run on to
-/// the outer arc of radius `r + o`, so the opening takes the half disc of that radius within `|y| < r`,
-/// less the hollow's own half disc. To both sides the hollow is smaller than the rounded end, so a wall
-/// would close it: refused, with the reason, and the design stays as it was.
+/// Test change: main lets the opened end grow to a radius of `r + o` and cuts the hollow through it. scx
+/// leaves the opened face in place, as it does a flat one, which is what we want (behaviour decision
+/// 224). For 40 mm outside, one end: (38 x 25.6 + pi 10.8^2 / 2) x 16 - (36 x 21.6 + pi 10.8^2 / 2)
+/// x 12 = 6966.4707 for main's 7486.5666. To both sides main refuses this shape, as its hollow would end
+/// a wall short of the opening. scx runs the hollow on to the opened face and builds it right: 6158.7706
+/// for the same body, where a hollow closed off by a wall would leave 6421.2548, in two shells.
+///
+/// By hand, in the plan, with the wall `o` outside the surface: every wall not picked moves out by `o`,
+/// the picked rounded end stays where it was, and the walls beside it stop at its two edges, `o` thick.
+/// So the outside is the straight part, `2 (r + o)` wide, with the half disc of radius `r` at the
+/// opening. The hollow is the body with its walls `i` further in, but for the opened end, where it runs
+/// on between its two sides, `|y| < r - i`, to the old face.
 #[test]
 fn a_shell_grown_outward_opens_a_face_that_runs_smoothly_into_its_neighbours() {
     use std::f64::consts::PI;
@@ -1340,25 +1348,18 @@ fn a_shell_grown_outward_opens_a_face_that_runs_smoothly_into_its_neighbours() {
                     faces.push(json!([l / 2.0, 0, h]));
                 }
                 let shell = json!({"faces": faces, "thickness": t, "direction": direction});
-                if i > 0.0 {
-                    let before = s.doc.to_json();
-                    let error = s.execute("solid.shell", &shell).unwrap_err().to_string();
-                    assert!(error.contains("a wall would close the opening"), "{size} mm {direction}: {error}");
-                    assert_eq!(s.doc.to_json(), before, "a refused shell must preserve the design");
-                    continue;
-                }
                 run(&mut s, "solid.shell", shell);
                 sound(&s);
-                // the plan of the body with its walls `d` outside it (inside where negative)
-                let plan = |d: f64| {
-                    let ends = if two_ends { PI } else { PI / 2.0 } * (r + d) * (r + d);
-                    let straight = if two_ends { l } else { l + d };
-                    straight * 2.0 * (r + d) + ends
-                };
-                let (big, c) = (r + o, r - i);
-                let through = c * (big * big - c * c).sqrt() + big * big * solidcraft_math::det::DetMath::det_asin(c / big) - PI / 2.0 * c * c;
+                let half_disc = |r: f64| PI / 2.0 * r * r;
+                // the end not picked: rounded, or flat
+                let far = |d: f64| if two_ends { half_disc(r + d) } else { d * 2.0 * (r + d) };
+                let c = r - i;
+                // the picked end's half disc between the hollow's sides, `|y| < c`: all of it for `i` = 0
+                let through = c * (r * r - c * c).sqrt() + r * r * solidcraft_math::det::DetMath::det_asin(c / r);
+                let outside = l * 2.0 * (r + o) + far(o) + half_disc(r);
+                let hollow = l * 2.0 * c + far(-i) + through;
                 let (outer_height, hollow_height) = if top { (h + o, h - i) } else { (h + 2.0 * o, h - 2.0 * i) };
-                let want = plan(o) * outer_height - (plan(-i) + through) * hollow_height;
+                let want = outside * outer_height - hollow * hollow_height;
                 let got = volume(&s);
                 assert!((got - want).abs() < 1e-6 * want, "{size} mm {direction}, two ends {two_ends}, top {top}: volume {got}, want {want}");
             }

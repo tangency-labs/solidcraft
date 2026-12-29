@@ -1861,3 +1861,11 @@ these ends only, where Run on was refused.
 - **Why:** scx searches them all the same way and gives the same bound for each.
 - **Decided:** this port, 2026-12-28.
 - **Tests:** kernel `a_losing_search_that_stopped_short_leaves_the_least_distance_unproved`.
+
+### 224. A shell grown outward stops at the old face where a smooth round face is opened (D195, #42475)
+- **SolidCraft on solidcore:** the opened round face grows with the walls beside it, and the hollow is cut through it. A block with a rounded end (36 + 10.8 x 21.6 x 12 mm), 2 mm outward with that end open, is 7486.5666 mm³.
+- **Now:** the opened face stays where it was, as a flat one does, and the walls beside it stop at its edges at their full thickness: 6966.4707 mm³.
+- **Both sides:** solidcore refuses it, as a wall would close the opening. Here the hollow runs on to the opened face, so it is open and built: 6158.7706 mm³ for the same block.
+- **Existing designs:** a body saved the other way opens as saved, with the message that it came out differently, and Undo shows the rebuilt one.
+- **Decided:** Brett, 2026-12-28 (dashboard D195, "old", after seeing pictures of both).
+- **Tests:** engine `a_shell_grown_outward_opens_a_face_that_runs_smoothly_into_its_neighbours`, `a_shell_whose_opened_round_end_grew_says_so_when_opened`.
