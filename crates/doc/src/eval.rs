@@ -5712,6 +5712,13 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // component where it is modelled rather than where it is shown, rebuild once.
         "stitch-shown-frame".hash(&mut h);
     }
+    if let FeatureKind::Pattern { features, .. } | FeatureKind::Mirror { features, .. } = &f.kind
+        && replayed_sources(doc, features).into_iter().any(|g| new_body_frame(doc, f.component, g).is_some())
+    {
+        // Saved copies of a new body of another, moved component, made as if that component stood
+        // at the origin (#42997), rebuild once.
+        "new-body-copies-placed-42997".hash(&mut h);
+    }
     let stitches = |g: &Feature| matches!(g.kind, FeatureKind::Stitch { form_seam: None, .. });
     if stitches(f)
         || matches!(&f.kind, FeatureKind::Pattern { features, .. } | FeatureKind::Mirror { features, .. }
@@ -5739,6 +5746,9 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // Saved converted sheets whose flange on several edges numbered its wings, not named them
         // by the edges they were bent up from (#38345), rebuild once with the features after them.
         "sheet-converted-wings-by-edge-38345".hash(&mut h);
+        // Saved converted sheets whose rims do not know the names builds up to 0.51.2 gave them
+        // (#42684) rebuild once with the features after them, which may hold such a name.
+        "sheet-converted-rims-by-bend-42684".hash(&mut h);
         // Saved converted sheets predating each rip keeping the edge of the body it parts (#34192)
         // rebuild once, with the features after them: their cached sheets keep those edges in a
         // list beside the joints, which this build does not read.
@@ -5878,6 +5888,8 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         "sheet-bend-end-beside-a-cut-37295".hash(&mut h);
         // And where that cut's inner corner is rounded by about the bend's size.
         "sheet-bend-end-beside-a-rounded-cut-38093".hash(&mut h);
+        // And edge flanges that ran through a wall past the panel beside them (#41347).
+        "sheet-flange-clears-walls-41347".hash(&mut h);
     }
     if matches!(f.kind, FeatureKind::SheetFlange { .. } | FeatureKind::SheetPath { .. }) {
         // Rebuild saved edge and path flanges whose side cuts could repeat a tear on a
@@ -7049,6 +7061,7 @@ fn same_import_but_text(a: &Feature, b: &Feature) -> bool {
         shell_piece_order,
         kernel_piece_order,
         least_face_piece_order,
+        numbered_piece_order,
         name_kept_by,
         section_face_order,
         section_whole_sides,
@@ -7098,6 +7111,7 @@ fn same_import_but_text(a: &Feature, b: &Feature) -> bool {
         && *shell_piece_order == b.shell_piece_order
         && *kernel_piece_order == b.kernel_piece_order
         && *least_face_piece_order == b.least_face_piece_order
+        && *numbered_piece_order == b.numbered_piece_order
         && *name_kept_by == b.name_kept_by
         && *section_face_order == b.section_face_order
         && *section_whole_sides == b.section_whole_sides
@@ -10790,7 +10804,11 @@ fn copy_frames_digest(doc: &Document, f: &Feature, features: &[FeatureId], st: &
         Ok(())
     }
     for (src, mats, _) in &plan {
-        if let Some(at) = kept_in(doc, st, own, src) {
+        if let Some(at) = new_body_frame(doc, own, src) {
+            // A new body's copy lies where its component is, even for a motion that acts alike there.
+            (src.id, "new-body").hash(h);
+            hash_placement(&at, h);
+        } else if let Some(at) = kept_in(doc, st, own, src) {
             reads.all |= moved(src.id, mats.iter().map(|p| &p.transform), &at, h).is_err();
         }
     }
@@ -10802,7 +10820,8 @@ fn copy_frames_digest(doc: &Document, f: &Feature, features: &[FeatureId], st: &
             reads.all |= moved(g.id, inner.iter().filter_map(|p| p.transform.as_ref()), &back, h).is_err();
         }
     }
-    if plan.iter().any(|(src, _, _)| tools_component(doc, src).is_none() && kept_in(doc, st, own, src).is_some()) {
+    let picked = |src: &Feature| tools_component(doc, src).is_none() && new_body_frame(doc, own, src).is_none();
+    if plan.iter().any(|(src, _, _)| picked(src) && kept_in(doc, st, own, src).is_some()) {
         reads.components.extend(doc.body_owners(st));
     }
     true
@@ -31080,7 +31099,12 @@ pub fn pattern_marker_info_within(
             budget(markers.len().checked_add(unavailable_members))?;
         } else {
             let body_undo_from = copies.first().and_then(|c| c.body_undo_from);
-            let seed = pattern_tool_positions(doc, &vals, st, component, src, body_undo_from, copier)?;
+            let mut seed = pattern_tool_positions(doc, &vals, st, component, src, body_undo_from, copier)?;
+            if let Some(at) = new_body_frame(doc, component, src) {
+                for (_, anchors) in &mut seed {
+                    *anchors = anchors.map(|point| crate::apply_point(&at, point));
+                }
+            }
             budget(copies.len().checked_mul(seed.len()).and_then(|count| count.checked_add(markers.len() + unavailable_members)))?;
             for copy in &copies {
                 for (index, (key, anchors)) in seed.iter().enumerate() {
@@ -34155,7 +34179,9 @@ fn pattern_total_extent(
             if tools.is_empty() {
                 return Err(DocError::Invalid(format!("total length has no replayed geometry for feature `{}`; use Quantity and Pitch", src.name)));
             }
-            let frame = tools_component(doc, src).map_or(crate::IDENTITY, |c| component_in(doc, component, c).unwrap_or(crate::IDENTITY));
+            let frame = new_body_frame(doc, component, src)
+                .or_else(|| tools_component(doc, src).and_then(|c| component_in(doc, component, c)))
+                .unwrap_or(crate::IDENTITY);
             seeds.extend(tools.into_iter().map(|tool| (tool.body, frame)));
         }
     }
@@ -36291,6 +36317,8 @@ fn replay_planned(
             (FeatureKind::Combine { .. }, None) => kept_in(doc, st, own, src),
             _ => None,
         };
+        // A new body's copies are bodies of the pattern's own component (#42997).
+        let new_body_at = new_body_frame(doc, own, src);
         let transform = |p: &PatternPlacement| match &frame {
             Some(at) => moved_in(&p.transform, at),
             None => Ok(p.transform),
@@ -36704,7 +36732,7 @@ fn replay_planned(
                     };
                     // Each copy's faces are named as the rib's, with the instance.
                     let copy = Traced { lineage: t.lineage.map(|l| l.copied_from(src.id, placement.instance, source)), body: t.body, recipe: None };
-                    copies.push(if separate {
+                    let copy = if separate {
                         let bounds = more::exact_box(&copy.body);
                         let beside = more::rib_copy_beside(copy.clone(), &bounds, &earlier)?;
                         // A copy cut by this one is not a copy of the same instance.
@@ -36712,7 +36740,9 @@ fn replay_planned(
                         beside
                     } else {
                         copy
-                    });
+                    };
+                    // Its walls met the bodies in its sketch's frame.
+                    copies.push(if new_body_at.is_some() { tool_in(&copy, new_body_at)? } else { copy });
                 }
             }
             // With the original buried too there is no wall anywhere: refused.
@@ -36751,7 +36781,10 @@ fn replay_planned(
                 probe_boxes.extend(tools.iter().map(|t| tool_cut_box(&t.body, extra_tol)));
             }
             for placement in placements {
-                let m = transform(placement)?;
+                let m = match &new_body_at {
+                    Some(at) => crate::mat_mul(&placement.transform, at),
+                    None => transform(placement)?,
+                };
                 let start = copies.len();
                 for (index, t) in tools.iter().enumerate() {
                     if !placement.keeps(keys.get(index).and_then(Option::as_ref)) {
@@ -37378,6 +37411,7 @@ fn replay_planned(
             // transform as build_replay_copies. A whole-body copy instead starts in the pattern frame.
             let in_tool = if whole_body { frame } else { maker_feature.and_then(|g| body_in(doc, g.component, owner)) };
             let tool_frame = maker_feature.and_then(|g| tools_component(doc, g)).and_then(|c| component_in(doc, own, c));
+            let new_body_at = maker_feature.and_then(|g| new_body_frame(doc, own, g));
             let tool_motion = in_tool.as_ref().map_or(motion, |at| motion.copied(at));
             let new_body = whole_body || maker_feature.and_then(feature_operation) == Some(Operation::NewBody);
             for placement in mats.iter().filter(|p| p.keeps(Some(&PatternMemberKey::Stable(PatternMemberIdentity::Single)))) {
@@ -37401,9 +37435,10 @@ fn replay_planned(
                         }),
                     ),
                     candidates => {
-                        let moved = tool_motion.copied(&match tool_frame {
-                            Some(at) => moved_in(m, &at)?,
-                            None => *m,
+                        let moved = tool_motion.copied(&match (new_body_at, tool_frame) {
+                            (Some(at), _) => crate::mat_mul(m, &at),
+                            (None, Some(at)) => moved_in(m, &at)?,
+                            (None, None) => *m,
                         });
                         (replayed_face_owner(st, candidates, moved.at)?, moved)
                     }
@@ -38329,8 +38364,42 @@ fn kept_in(doc: &Document, st: &ModelState, own: u64, src: &Feature) -> Option<M
         }
         // A Combine's tools are moved into its target's frame, its component and body offset.
         (FeatureKind::Combine { target, .. }, None) => st.body(target).and_then(|b| body_in(doc, own, b)),
-        _ => body_in(doc, own, st.bodies.get(picked_body(doc, st, src)?)?),
+        _ => match picked_body(doc, st, src) {
+            Some(i) => body_in(doc, own, st.bodies.get(i)?),
+            None => new_body_frame(doc, own, src),
+        },
     }
+}
+
+/// The frame the tools of a source that makes new bodies are drawn in, in the pattern's component
+/// `own`, which its copies belong to: a copy is the tool taken from there into the pattern's frame,
+/// then placed (#42997). `None` when that is the pattern's own frame, and for a source that makes
+/// no new body or whose copies are made of its bodies, not of its tools.
+fn new_body_frame(doc: &Document, own: u64, src: &Feature) -> Option<Mat> {
+    let rebuilt = match &src.kind {
+        FeatureKind::Fillet { .. }
+        | FeatureKind::Chamfer { .. }
+        | FeatureKind::OffsetFace { .. }
+        | FeatureKind::TransformFace { .. }
+        | FeatureKind::Draft { .. }
+        | FeatureKind::DeleteFace { .. }
+        | FeatureKind::Remove { .. }
+        | FeatureKind::Stitch { .. }
+        | FeatureKind::SheetFold { .. }
+        | FeatureKind::SheetFlange { .. }
+        | FeatureKind::Thread { .. }
+        | FeatureKind::Emboss { .. }
+        | FeatureKind::Combine { .. }
+        | FeatureKind::Move { .. }
+        | FeatureKind::FrameMember { .. }
+        | FeatureKind::Pattern { .. }
+        | FeatureKind::Mirror { .. } => false,
+        _ => feature_op(src).0 == Operation::NewBody,
+    };
+    if !rebuilt || doc.occurrences.is_empty() {
+        return None;
+    }
+    component_in(doc, own, tools_component(doc, src).unwrap_or(src.component))
 }
 
 /// The body Stitch `src` left its result in, in `st`, found by what made it rather than by name
