@@ -6,6 +6,7 @@ use cad_values::Vec2;
 use egui::{Color32, Stroke};
 use serde_json::{Value, json};
 use solidcraft_engine::doc::ids::encode;
+use solidcraft_engine::geom::Vec2Geom;
 use solidcraft_theme::Tokens;
 
 use super::OnScreen;
