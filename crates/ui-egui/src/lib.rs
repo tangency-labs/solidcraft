@@ -207,6 +207,7 @@ mod library_places;
 #[cfg(test)]
 mod library_places_tests;
 pub mod link_folders_prompt;
+mod link_manager;
 mod linked_source;
 pub mod links;
 #[cfg(test)]
@@ -1363,6 +1364,7 @@ pub struct SolveApp {
     /// Designs just opened whose out-of-date links are in other folders, asking whether to load
     /// them: one question per design, shown while its tab is.
     pub link_folders_prompt: Vec<link_folders_prompt::LinkFoldersPrompt>,
+    link_manager: Option<Box<link_manager::Manager>>,
     /// Links held back by Not now, by design ([`solidcraft_engine::Session::uid`]) and component:
     /// not read by themselves, nor asked about again, until their folder is allowed.
     pub link_folders_held: Vec<(u64, u64)>,
@@ -1878,6 +1880,7 @@ impl SolveApp {
             disk_prompt: false,
             network_prompt: None,
             link_folders_prompt: Vec::new(),
+            link_manager: None,
             link_folders_held: Vec::new(),
             recoverable: Vec::new(),
             reopen_guard_dir: None,
@@ -4389,6 +4392,10 @@ impl SolveApp {
             self.pick_open_file();
             return;
         }
+        if id == "component.relocate" {
+            link_manager::open(self);
+            return;
+        }
         if id == "component.relink" {
             linked_source::start_selected(self);
             return;
@@ -6859,6 +6866,7 @@ impl SolveApp {
         plugin_updates::tick(self, ctx);
         workshop::tick(self, ctx);
         if fresh_input && self.issue_report.draft.is_none() && self.file_picker.is_none() {
+            link_manager::take_drops(self, ctx);
             // Files dropped on the theme Import tile are themes (#8226).
             prefs::take_theme_drops(self, ctx);
             // Files dropped on the agent chat attach to its next message instead.
@@ -7331,6 +7339,7 @@ impl SolveApp {
         timeline::tick_playback(self, ui.ctx());
         if !self.home.open && view_windows::is_clean(self) {
             view_windows::show_clean(self, ui);
+            link_manager::show(self, ui.ctx());
             if matches!(self.dialog.as_ref().map(|dialog| &dialog.kind), Some(dialogs::Kind::InsertDesign(_))) {
                 dialogs::show(self, ui.ctx());
             } else {
@@ -7365,6 +7374,7 @@ impl SolveApp {
         network_prompt::show(self, ui.ctx());
         forms_prototype::repair_prompt(self, ui.ctx());
         link_folders_prompt::show(self, ui.ctx());
+        link_manager::show(self, ui.ctx());
         update::show(self, ui.ctx());
         update::at_quit::show(self, ui.ctx());
         install::show(self, ui.ctx());
@@ -8356,6 +8366,7 @@ const STARTED_WITH_VALUES: &[&str] = &[
     "browser.visibility",
     "component.move_features",
     "component.relink",
+    "component.relocate",
     "drawing.sketch.create",
     "joint.limits",
     "joint.reach",

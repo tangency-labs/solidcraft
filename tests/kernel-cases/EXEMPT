@@ -111,6 +111,7 @@ component.paste_from_design       pastes the app's clipboard from another window
 component.physical_override       URDF mass and inertia: no geometry built (crates/engine/src/cmd/urdf_tests.rs)
 component.properties              component properties
 component.relink                  component links
+component.relocate                component links
 component.rename                  a component name
 component.replace_with_link       component links
 component.save_part               component links to a part file: save_part_writes_a_part_file_beside_the_design in crates/engine/src/cmd/component_extract.rs

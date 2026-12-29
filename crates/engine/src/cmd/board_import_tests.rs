@@ -606,6 +606,31 @@ fn a_kicad_board_is_inserted_and_linked_to_its_file() {
 }
 
 #[test]
+fn relocate_checks_the_board_folder_and_keeps_the_import_options() {
+    let board = kicad_board("relocate");
+    let project = board.parent().unwrap();
+    let designs = project.join("designs");
+    std::fs::create_dir_all(&designs).unwrap();
+    let assembly = designs.join("host.sc");
+    let mut s = Session::default();
+    let inserted = s.execute("file.insert_gerber", &json!({"set": board})).unwrap();
+    let component = inserted["component"].as_u64().unwrap();
+    s.execute("file.save", &json!({"path": assembly})).unwrap();
+    let before = s.doc.links[&component].clone();
+    let outside = project.join("other.kicad_pcb");
+    std::fs::copy(&board, &outside).unwrap();
+    assert!(s.scratch_for_links().check_link_relocation(component, &before.path, &outside.to_string_lossy()).is_err());
+    let moved = designs.join("amp.kicad_pcb");
+    std::fs::rename(&board, &moved).unwrap();
+    let result = s.execute("component.relocate", &json!({"links": [{"component": component, "previous_path": before.path, "path": moved}]})).unwrap();
+    assert_eq!(result["count"], 1);
+    assert_eq!(s.doc.links[&component].importer, before.importer);
+    assert_eq!(s.execute("component.update_links", &json!({})).unwrap()["unchanged"], json!(["amp"]));
+    near(volume(&mut s), 20. * 10. * 2.);
+    let _ = std::fs::remove_dir_all(project);
+}
+
+#[test]
 fn a_linked_board_outside_the_design_folder_explains_how_to_update_a_copy() {
     let board = kicad_board("update-copy");
     let project = board.parent().unwrap();

@@ -999,6 +999,36 @@ is not linked activates it. **Double-click a component to activate it, or to edi
 place** (Preferences, Design, `double_click_components`) turns this off: a double-click in the
 Browser then activates every component, and one in the view does nothing.
 
+To repair **several moved files** together, choose **Insert → Links → Relocate Linked Files**,
+or right-click a linked component and choose the same command under **Component**.
+On the desktop, the manager opens in a separate window named after the design.
+It lists the files this design links directly, with all extensions shown at first.
+Open a linked subassembly in its own tab to manage the references it owns.
+
+1. Search by name or path, filter by extension, or turn on **Unavailable only**. Select
+   a column heading to sort, and select it again to reverse the order. Tick individual
+   rows, Shift-click a range, or use **Select results**. Hiding results affects only the
+   list. Hidden and filtered-out rows lose their ticks.
+2. Use **Choose folder for selected…** to keep each file name in the chosen folder.
+   To search an entire folder tree in one pass, tick **Search subfolders** first. Only
+   a single match by both name and recorded content is proposed automatically.
+   If several copies match, click **Choose** in **New path**. Each entry shows its
+   folder in bold and the full path below. Click the intended copy and check the
+   highlighted path, then click **Use this file**. You can change your choice by
+   clicking the new path again before applying. **Cancel** leaves it as it was.
+   Folder links and junctions are skipped.
+   You can also drop several files into the window. Their names are matched against the checked
+   rows, or all visible rows when none are checked. The same chooser appears for
+   multiple matching copies. Drop one file on a row or use **Choose file…** for a rename.
+3. Check the proposed paths, then choose **Apply selected**. The files are checked again
+   before the paths change. One failed check stops the whole selection. One Undo reverses
+   all of it. Save the assembly to keep the changes.
+
+This operation changes references in the current design. It never moves the files.
+Each new source must match the original content recorded by the link. For an older link to a
+SolidCraft design without a fingerprint, or to replace a part with a different SolidCraft
+design, use **Relink Source**.
+
 If a source file moves or is renamed, right-click its linked component or occurrence in the
 Browser and choose **Component → Relink Source (All Instances)…**. Choose the saved `.sc` design
 to use. Relinking updates that component's stored path and solid bodies for **all its

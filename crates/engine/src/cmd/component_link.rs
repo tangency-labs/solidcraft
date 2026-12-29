@@ -32,8 +32,8 @@ use crate::params::{bad, move3, str_};
 use crate::schema::component_link::{
     BreakLinkParams, BreakLinkResult, CopiesParams, CopiesResult, DesignInserted, ExtractParams, ExtractResult, InsertDesignParams,
     InsertDesignResult, JointDeviation, JointDiagnostic, LinkFailure, LinkInfo, LinkModeParams, LinkModeResult, LinkSource, LinksParams, LinksResult,
-    MovedOccurrence, RelinkParams, RelinkResult, RemovedMotionLink, ReplaceWithLinkParams, ReplaceWithLinkResult, SetLinkParametersParams,
-    SetLinkParametersResult, UpdateLinksParams, UpdateLinksResult,
+    MovedOccurrence, RelinkParams, RelinkResult, RelocateParams, RelocateResult, RemovedMotionLink, ReplaceWithLinkParams, ReplaceWithLinkResult,
+    SetLinkParametersParams, SetLinkParametersResult, UpdateLinksParams, UpdateLinksResult,
 };
 use crate::schema::{Contract, TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
@@ -79,6 +79,7 @@ mod materials_tests;
 const INSERT_DESIGN_CONTRACT: TypedContract<InsertDesignParams> = TypedContract::new();
 const UPDATE_LINKS_CONTRACT: TypedContract<UpdateLinksParams> = TypedContract::new();
 const RELINK_CONTRACT: TypedContract<RelinkParams> = TypedContract::new();
+const RELOCATE_CONTRACT: TypedContract<RelocateParams> = TypedContract::new();
 const BREAK_LINK_CONTRACT: TypedContract<BreakLinkParams> = TypedContract::new();
 const SET_LINK_PARAMETERS_CONTRACT: TypedContract<SetLinkParametersParams> = TypedContract::new();
 const EXTRACT_CONTRACT: TypedContract<ExtractParams> = TypedContract::new();
@@ -131,6 +132,16 @@ pub static COMMANDS: &[CommandSpec] = &[
          their bodies where they changed, and their part properties (part number, revision…) where the design changed them and this \
          design did not, as one undo step; → updated, unchanged, failed ([{component, name, error}]), warnings (also \
          features that newly fail and joints whose faces are gone or that no longer solve); a file an importer plugin read is read again by that plugin when its bytes changed, not when they did not, and not at all, with no plugin run, while it is outside the design's folder and its folder is not allowed (Preferences, General); a plugin that is gone, turned off or not the one named keeps the bodies and is named in failed; a KiCad board opened from a .kicad_pcb is read again by SolidCraft with the options it was opened with, replacing the component's bodies, under the same folder rule",
+    ),
+    CommandSpec::new("component.relocate", "Relocate Linked Files", crate::checked!("component.relocate", relocate))
+        .icon("update")
+        .contract(&RELOCATE_CONTRACT)
+        .output(output_schema_for::<RelocateResult>)
+        .params(
+        "links: [{component: numeric id, previous_path: the exact current file from component.links, path: the new file}] \
+         — move 1 to 10000 direct references in one undo step. Each file must match the fingerprint saved with its link. \
+         Keeps all placements and configuration selections. Restores omitted bodies, reading nested links in the design folders only. \
+         An importer's file must be in an allowed location. A duplicate component or any failed check leaves all links as they were. → count, warnings",
     ),
     CommandSpec::new("component.relink", "Relink Source", crate::checked!("component.relink", relink))
         .icon("update")
@@ -4883,7 +4894,7 @@ pub(super) fn settle_old_links(s: &mut Session) {
     if comps.is_empty() || comps.len() > 10_000 {
         return;
     }
-    if update_links_inner(s, &json!({"components": comps}), true).is_ok() {
+    if update_links_inner(s, &json!({"components": comps}), LinkUpdate::Settle).is_ok() {
         s.mark_saved();
     }
 }
@@ -6185,11 +6196,22 @@ fn apply_evaluated_link(
 /// bodies, the names of their faces, the properties they inherit and, for a link that keeps its
 /// design's components, where the design has them and what it calls them.
 fn update_links(s: &mut Session, p: &Value) -> Result<Value> {
-    update_links_inner(s, p, false)
+    reply("component.update_links", update_links_inner(s, p, LinkUpdate::Update)?)
 }
 
-fn update_links_inner(s: &mut Session, p: &Value, only_if_unchanged: bool) -> Result<Value> {
-    let cmd = "component.update_links";
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LinkUpdate {
+    Update,
+    /// On open, quietly skip links whose contents changed.
+    Settle,
+    /// Restore bodies after a move. A changed or unreadable source must abort the whole edit.
+    Relocate,
+}
+
+fn update_links_inner(s: &mut Session, p: &Value, mode: LinkUpdate) -> Result<UpdateLinksResult> {
+    let relocating = mode == LinkUpdate::Relocate;
+    let only_if_unchanged = mode != LinkUpdate::Update;
+    let cmd = if relocating { RELOCATE } else { "component.update_links" };
     let only = match (p.get("component"), p.get("components")) {
         (Some(_), Some(_)) => return Err(bad(cmd, "give `component` or `components`, not both")),
         (Some(_), None) => Some(vec![component_key(s, p, "component", cmd)?]),
@@ -6215,7 +6237,7 @@ fn update_links_inner(s: &mut Session, p: &Value, only_if_unchanged: bool) -> Re
     }
     // A batch goes on past a source it cannot read: that link keeps its bodies and is named in
     // `failed`, so the others still come in as one step (#9743).
-    let go_on = p.get("component").is_none();
+    let go_on = !relocating && p.get("component").is_none();
     let allow_failing_features = match p.get("allow_failing_features") {
         None | Some(Value::Null) => false,
         Some(Value::Bool(on)) => *on,
@@ -6377,10 +6399,16 @@ fn update_links_inner(s: &mut Session, p: &Value, only_if_unchanged: bool) -> Re
         let structured = keep.structure();
         let same_bytes = link.file_sha256.as_deref().is_some_and(|kept| sha256.matches_with_bytes(kept, bytes));
         if only_if_unchanged && !same_bytes {
+            if relocating {
+                return Err(bad(cmd, format!("{}: the source changed while restoring its bodies", file.display())));
+            }
             settled_skip[slot] = true;
             continue;
         }
-        let cacheable = link.step_names.is_some() || (!link.inherited.is_empty() && link.inherited.iter().all(LinkedBodyProperties::is_recorded));
+        // After a move, a cached read of an unchanged assembly says nothing about the
+        // files supplying its omitted bodies relative to the new folder.
+        let cacheable = !relocating
+            && (link.step_names.is_some() || (!link.inherited.is_empty() && link.inherited.iter().all(LinkedBodyProperties::is_recorded)));
         // An older link may have the same bodies without a record of the source's suppressions.
         let reuse_tree = link.tree.as_ref().is_none_or(|tree| same_bytes && !tree.missing_suppressions());
         let kept_faces = s
@@ -6709,7 +6737,7 @@ fn update_links_inner(s: &mut Session, p: &Value, only_if_unchanged: bool) -> Re
                 let read_key = (canonical.clone(), file.extension().map(std::ffi::OsStr::to_os_string));
                 let (sha256, bytes_hash) = match file_reads.get(&read_key) {
                     Some(Ok((_, sha256, bytes_hash, _))) => (sha256.current().to_string(), *bytes_hash),
-                    Some(Err(_)) if only_if_unchanged => continue,
+                    Some(Err(_)) if mode == LinkUpdate::Settle => continue,
                     Some(Err((e, cycle))) if go_on => {
                         failed.push(LinkFailure { component: comp, name: cname.clone(), error: e.clone(), cycle: cycle.clone() });
                         link_warnings[slot].push(format!("{cname} keeps its bodies: {e}"));
@@ -6787,7 +6815,10 @@ fn update_links_inner(s: &mut Session, p: &Value, only_if_unchanged: bool) -> Re
                 };
                 let (eval_file, eval) = match found {
                     Some(Ok((eval_file, eval))) => (eval_file, eval),
-                    Some(Err(e)) if only_if_unchanged && e == SETTLE_NESTED_CHANGED => continue,
+                    Some(Err(e)) if mode == LinkUpdate::Settle && e == SETTLE_NESTED_CHANGED => continue,
+                    Some(Err(e)) if relocating && e == SETTLE_NESTED_CHANGED => {
+                        return Err(bad(cmd, format!("{}: a nested source changed or could not be verified", file.display())));
+                    }
                     Some(Err(e)) if go_on => {
                         failed.push(LinkFailure { component: comp, name: cname.clone(), error: e.clone(), cycle: None });
                         link_warnings[slot].push(format!("{cname} keeps its bodies: {e}"));
@@ -7021,7 +7052,14 @@ fn update_links_inner(s: &mut Session, p: &Value, only_if_unchanged: bool) -> Re
         s.revision += 1;
     }
 
-    if let Some(e) = s.doc.links.values().find_map(|l| s.model.result(l.feature).and_then(|r| r.error.clone())) {
+    // A different, unselected missing link must not prevent repairing this selection.
+    if let Some(e) = s
+        .doc
+        .links
+        .iter()
+        .filter(|(id, l)| !relocating || !failing_before.contains_key(&l.feature) || only.as_ref().is_some_and(|ids| ids.contains(id)))
+        .find_map(|(_, l)| s.model.result(l.feature).and_then(|r| r.error.clone()))
+    {
         return Err(EngineError::Other(e));
     }
     for (slot, cname, tie_before) in tie_queue {
@@ -7070,7 +7108,7 @@ fn update_links_inner(s: &mut Session, p: &Value, only_if_unchanged: bool) -> Re
         s.forget_deleted_bodies(bodies_before.difference(&now).cloned().collect());
     }
     crate::plugin::record_link_reads(s, &read_components);
-    reply(cmd, UpdateLinksResult { updated, unchanged, warnings, failed, param_warnings: Vec::new() })
+    Ok(UpdateLinksResult { updated, unchanged, warnings, failed, param_warnings: Vec::new() })
 }
 
 /// What an Import feature's bodies are made from: its STEP text and its records.
@@ -8104,6 +8142,155 @@ fn remove_stale_body_properties(doc: &mut Document, feature: u64, removed: &[Str
     for g in doc.browser_groups.iter_mut().filter(|g| g.folder == "bodies") {
         g.items.retain(|entry| entry.as_item().is_none_or(|name| !stale.contains(name)));
     }
+}
+
+const RELOCATE: &str = "component.relocate";
+
+/// One batch can contain many configurations of one file. Remember only verified digests
+/// and the cycle walk, never all the source files or permission to read them later.
+#[derive(Default)]
+struct RelocationChecks {
+    files: std::collections::HashMap<(PathBuf, bool), (FileDigests, bool)>,
+    cycles: CycleWalkCache,
+}
+
+impl RelocationChecks {
+    /// The new path and whether the source depends on bodies in other files.
+    fn check(&mut self, s: &Session, comp: u64, previous: &str, path: &str) -> Result<(PathBuf, bool)> {
+        check_cancelled(RELOCATE)?;
+        if path.trim().is_empty() || path.len() >= 4096 || path.contains('\0') {
+            return Err(bad(RELOCATE, format!("component {comp}: give a file path under 4096 bytes")));
+        }
+        let refuse = |reason: &str| bad(RELOCATE, format!("{path} (component {comp}): {reason}"));
+        let link = s.doc.links.get(&comp).ok_or_else(|| refuse("this component has no direct link"))?;
+        if link.path.is_empty() || link.path != previous {
+            return Err(refuse("the link no longer names that file; check the current links again"));
+        }
+        let kept = link.file_sha256.as_deref().filter(|d| !d.is_empty()).ok_or_else(|| refuse("the link has no recorded fingerprint"))?;
+        let kicad = link.importer.as_ref().is_some_and(|i| i.is_kicad());
+        let feature = s.doc.feature(link.feature).filter(|f| f.component == comp);
+        if !s.doc.components.iter().any(|c| c.id == comp)
+            || !feature
+                .is_some_and(|f| if kicad { matches!(f.kind, FeatureKind::MeshImport { .. }) } else { matches!(f.kind, FeatureKind::Import { .. }) })
+        {
+            return Err(refuse("the linked component or its import is gone"));
+        }
+        // Judge the text before touching the filesystem. The previous file might be on a
+        // disconnected or untrusted server, so never resolve aliases or probe it.
+        let own = s.path.as_deref();
+        link_refused(own, path).map_err(|e| bad(RELOCATE, e.to_string()))?;
+        let file = absolute(&resolve(own, path));
+        if file == resolve(own, previous) {
+            return Err(refuse("the link already names this file"));
+        }
+        let design = link.is_design();
+        let right_kind = if design {
+            solidcraft_io::is_design_path(path)
+        } else if kicad {
+            file.extension().is_some_and(|e| e.eq_ignore_ascii_case("kicad_pcb"))
+        } else if link.importer.is_some() {
+            let extension = |p: &Path| p.extension().map(|e| e.to_ascii_lowercase());
+            extension(&file) == extension(Path::new(previous))
+        } else {
+            is_step_source(path)
+        };
+        if !right_kind {
+            return Err(refuse("choose the same kind of file as the original source"));
+        }
+        if link.importer.is_some()
+            && let Some(why) = importer_file_refusal(s, &file)
+        {
+            return Err(bad(RELOCATE, why));
+        }
+        let different = || refuse("its contents do not match the source last read by this design");
+        let key = (file.clone(), design);
+        if let Some((digests, nested)) = self.files.get(&key) {
+            return if digests.matches(kept) { Ok((file, *nested)) } else { Err(different()) };
+        }
+        let bytes = read_link(&file, own, link.importer.is_some())?;
+        let (paths, content) = if design {
+            let (paths, content) = solidcraft_io::inspect_design_links_and_content_sha256(&bytes);
+            (paths.map_err(|e| refuse(&e.to_string()))?, content.ok().map(|d| format!("{CONTENT_DIGEST_PREFIX}{d}")))
+        } else {
+            (Vec::new(), None)
+        };
+        // An older link may still keep the digest of the whole file. Verify the source
+        // before following any of its references from their new base directory.
+        let digests = FileDigests::from_content_and_bytes(content, &bytes, true);
+        if !digests.matches(kept) {
+            return Err(different());
+        }
+        // With external links but none kept, the source was saved without linked bodies.
+        // Identical bytes at a new location could then yield entirely different parts.
+        let nested = paths.iter().any(|p| !p.is_empty())
+            && solidcraft_io::read_design_kept_links_bytes(&bytes).map_err(|e| refuse(&e.to_string()))?.is_empty();
+        if !paths.is_empty() && !check_component_cycles_cached(own, &file, paths, &self.cycles)? {
+            return Err(refuse("the check for circular links could not finish"));
+        }
+        self.files.insert(key, (digests, nested));
+        Ok((file, nested))
+    }
+}
+
+impl Session {
+    /// Check a candidate on disk without changing the design or evaluating bodies. Safe to
+    /// call on a `scratch_for_links()` copy. Applying the batch always checks again.
+    pub fn check_link_relocation(&self, component: u64, previous_path: &str, path: &str) -> Result<()> {
+        RelocationChecks::default().check(self, component, previous_path, path).map(|_| ())
+    }
+}
+
+/// Repair moved direct links together. With embedded bodies, only the source names change.
+/// A design opened without them needs a guarded reread as part of the same undo step.
+fn relocate(s: &mut Session, p: &Value) -> Result<Value> {
+    let params: RelocateParams = crate::schema::read(RELOCATE, p)?;
+    if params.links.is_empty() || params.links.len() > crate::schema::component_link::MAX_UPDATE {
+        return Err(bad(RELOCATE, "give between 1 and 10000 links"));
+    }
+    let mut checks = RelocationChecks::default();
+    let mut seen = std::collections::HashSet::new();
+    let mut moves = Vec::with_capacity(params.links.len());
+    for row in &params.links {
+        if !seen.insert(row.component) {
+            return Err(bad(RELOCATE, format!("component {} was given more than once", row.component)));
+        }
+        let (file, nested) = checks.check(s, row.component, &row.previous_path, &row.path)?;
+        moves.push((row.component, file, nested));
+    }
+    check_cancelled(RELOCATE)?;
+    let before = s.doc.clone();
+    let mut restore = Vec::new();
+    let mut embedded = Vec::new();
+    for (comp, file, nested) in &moves {
+        let link = before.links.get(comp).ok_or_else(|| bad(RELOCATE, "the link is gone"))?;
+        if link.importer.is_none() && (*nested || !s.linked_bodies || left_out(&before, *comp, link)) {
+            restore.push(*comp);
+        } else {
+            embedded.push(*comp);
+        }
+        if file_name_str(&link.path) != file.file_name().and_then(|n| n.to_str()) {
+            // A linked mesh is found by the previous name, before either file name changes.
+            name_link_meshes(s, *comp, link, file);
+            if let Some(FeatureKind::Import { file: name, .. } | FeatureKind::MeshImport { file: name, .. }) =
+                s.doc_mut().feature_mut(link.feature).map(|f| &mut f.kind)
+            {
+                *name = mesh_file_name(file);
+            }
+        }
+        let entry = s.doc_mut().links.get_mut(comp).ok_or_else(|| bad(RELOCATE, "the link is gone"))?;
+        entry.path = file.to_string_lossy().into_owned();
+    }
+    let mut warnings = Vec::new();
+    if !restore.is_empty() {
+        let read = update_links_inner(s, &json!({"components": restore, "linked_bodies": "folder"}), LinkUpdate::Relocate)?;
+        check_cancelled(RELOCATE)?;
+        if read.updated.len() + read.unchanged.len() != restore.len() {
+            return Err(bad(RELOCATE, "not all linked bodies could be restored"));
+        }
+        warnings = read.warnings;
+    }
+    crate::plugin::record_link_reads(s, &embedded);
+    reply(RELOCATE, RelocateResult { count: moves.len(), warnings })
 }
 
 /// `component.relink`: a linked component shows the design at `path` instead, in all its

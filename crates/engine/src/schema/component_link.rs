@@ -1,5 +1,5 @@
 //! Contracts and result types for the linked-component commands in `cmd/component_link.rs`:
-//! `component.insert_design`, `component.update_links`, `component.relink`,
+//! `component.insert_design`, `component.update_links`, `component.relink`, `component.relocate`,
 //! `component.break_link`, `component.links` and, from `cmd/component_extract.rs`,
 //! `component.extract`, `component.copies` and `component.replace_with_link` (#12277).
 //!
@@ -26,9 +26,8 @@ use crate::params;
 use crate::schema::component::{ExprMatrixParam, MatrixTolerance, MoveAngle};
 use crate::schema::types::Point3;
 
-/// The most components `component.update_links` and `component.replace_with_link` read from a
-/// list, as the handlers do.
-const MAX_UPDATE: usize = 10_000;
+/// The most links updated or relocated together.
+pub(crate) const MAX_UPDATE: usize = 10_000;
 pub(crate) const MAX_REPLACE: usize = 1_000;
 
 /// A component by its id (a number) or its name, as `component_key` reads it.
@@ -666,6 +665,39 @@ pub struct LinkModeResult {
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
+}
+
+/// Move direct component references to matching files in one undo step. Any stale reference,
+/// unverified file or failed read leaves every link as it was.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RelocateParams {
+    /// One entry per linked component. Several components may use the same file.
+    #[schemars(length(min = 1, max = MAX_UPDATE))]
+    pub links: Vec<Relocation>,
+}
+
+/// One moved source. Its contents must still match the link's saved fingerprint.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Relocation {
+    /// The linked component's numeric id, affecting all its occurrences.
+    pub component: u64,
+    /// The exact current path in memory (`file` from `component.links`), even if it is missing.
+    #[schemars(length(min = 1))]
+    pub previous_path: String,
+    /// The new file, absolute or relative to the open design's folder. Under 4096 bytes.
+    #[schemars(length(min = 1, max = 4095))]
+    pub path: String,
+}
+
+/// What `component.relocate` returns.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct RelocateResult {
+    /// Number of linked components whose source paths changed.
+    pub count: usize,
+    /// Notes from restoring linked bodies.
+    pub warnings: Vec<String>,
 }
 
 /// What `component.relink` returns.

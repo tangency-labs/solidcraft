@@ -36,6 +36,7 @@ pub const DOCUMENTED: &[&str] = &[
     "component.from_bodies",
     "component.insert_design",
     "component.properties",
+    "component.relocate",
     "component.revert_position",
     "component.update_links",
     "config.configure",
