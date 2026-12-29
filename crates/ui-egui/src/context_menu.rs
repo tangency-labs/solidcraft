@@ -1900,9 +1900,9 @@ fn viewport_items(app: &SolveApp) -> Vec<Item> {
         v.push(show_all_item(app));
         // Flips what shows and what is hidden, for working on the hidden parts and back.
         v.push(cmd(app, "browser.swap_visibility", "Swap Shown and Hidden"));
-        // An empty view to work in, and the same bodies back (#36130).
-        v.push(cmd(app, "browser.toggle_bodies", "Show/Hide All Bodies"));
         v.push(exit_isolation_item(app));
+        // An empty view to work in, and the same bodies back (#36130).
+        v.push(Item::submenu("ui.menu.inspect", tr!("ui.inspect"), "measure", vec![cmd(app, "browser.toggle_bodies", "Show/Hide All Bodies")]));
         v.push(Item::sep());
         v.push(cmd(app, "solid.extrude", "Extrude"));
         v.push(cmd(app, "solid.fillet", "Fillet"));
@@ -4952,7 +4952,11 @@ mod tests {
         h.app.session.clear_selection();
         let shown = |h: &crate::scenario::Harness| ["A", "B", "C"].map(|name| h.app.session.body_visible(name));
         for expected in [[false; 3], [true, false, true]] {
-            let item = items(&h.app, &Target::Viewport).into_iter().find(|i| i.id == "browser.toggle_bodies").expect("Show/Hide All Bodies");
+            let item = items(&h.app, &Target::Viewport)
+                .into_iter()
+                .find(|i| i.id == "ui.menu.inspect")
+                .and_then(|menu| menu.children.into_iter().find(|i| i.id == "browser.toggle_bodies"))
+                .expect("Inspect > Show/Hide All Bodies");
             assert_eq!(item.shortcut, "");
             run_item(&mut h.app, &item, Pos2::ZERO);
             assert_eq!(shown(&h), expected);
