@@ -775,6 +775,7 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
         return false;
     };
     select_sheet(app, sheet);
+    crate::drawing_workspace::say_other_projection(app, ui.ctx(), &drawing);
     let t = Tokens::get();
     let canvas = ui.max_rect();
     let (stage, paper, colours) = sheet_colours(app);

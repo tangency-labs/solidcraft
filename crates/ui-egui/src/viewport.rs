@@ -16345,6 +16345,7 @@ pub(crate) fn transient_messages(app: &mut SolveApp, ui: &egui::Ui, viewport: Re
         && !crate::wheel_hint::pending(app)
         && !crate::stand_up::note_pending(app)
         && crate::safe_graphics::line(app).is_none()
+        && crate::drawing_workspace::projection_notices(app).is_empty()
         && !usage_notice_pending(app)
     {
         return Vec::new();
