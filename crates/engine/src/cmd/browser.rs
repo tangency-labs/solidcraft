@@ -1108,14 +1108,14 @@ fn body_selectable(s: &mut Session, p: &Value) -> Result<Value> {
     let asked: BTreeSet<&str> = bodies.iter().map(String::as_str).collect();
     // A body already as asked keeps its place in the list: no reorder, so no undo step.
     let list = &mut s.visibility.unpickable_bodies;
-    let before = list.len();
+    // Counted in bodies: `ui.set` takes a list that can hold a name twice.
+    let had: std::collections::HashSet<String> = list.iter().filter(|name| asked.contains(name.as_str())).cloned().collect();
     let changed = if selectable {
         list.retain(|name| !asked.contains(name.as_str()));
-        before - list.len()
+        had.len()
     } else {
-        let had: std::collections::HashSet<String> = list.iter().cloned().collect();
         list.extend(asked.iter().filter(|name| !had.contains(**name)).map(|name| name.to_string()));
-        list.len() - before
+        asked.len() - had.len()
     };
     reply(cmd, BodySelectableResult { selectable, changed, unpickable_bodies: s.visibility.unpickable_bodies.clone(), param_warnings: Vec::new() })
 }
@@ -6482,6 +6482,50 @@ mod tests {
         assert_eq!(shown(&s, &all), [false, false, false]);
     }
 
+    /// Locked and unselectable bodies are kept like hidden ones (#8146): one set while a computation
+    /// ran follows the computation's rename, and undoing any of its steps leaves it.
+    #[test]
+    fn a_body_made_unselectable_or_locked_meanwhile_stays_so_through_a_rename_and_undo() {
+        let start = |bodies: &[&str]| {
+            let mut s = Session::default();
+            for name in bodies {
+                run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": name, "operation": "new_body"}));
+            }
+            s
+        };
+        let mut s = start(&["Peg", "Lid"]);
+        run(&mut s, "body.selectable", json!({"body": "Lid", "selectable": false}));
+        let mut computed = s.scratch();
+        run(&mut computed, "body.rename", json!({"body": "Peg", "name": "Stud"}));
+        run(&mut s, "body.selectable", json!({"body": "Peg", "selectable": false}));
+        run(&mut s, "body.selectable", json!({"body": "Lid"}));
+        s.visibility.locked_bodies = vec!["Peg".into()];
+        s.accept_computed(computed).unwrap();
+        assert_eq!(
+            (s.visibility.unpickable_bodies.as_slice(), s.visibility.locked_bodies.as_slice()),
+            (&["Stud".to_string()][..], &["Stud".to_string()][..])
+        );
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(
+            (s.visibility.unpickable_bodies.as_slice(), s.visibility.locked_bodies.as_slice()),
+            (&["Peg".to_string()][..], &["Peg".to_string()][..])
+        );
+
+        let mut s = start(&["Peg"]);
+        let mut computed = s.scratch();
+        run(&mut computed, "solid.box", json!({"length": 5, "width": 5, "height": 5, "body_name": "Pin", "operation": "new_body"}));
+        run(&mut computed, "body.selectable", json!({"body": "Pin", "selectable": false}));
+        run(&mut s, "body.selectable", json!({"body": "Peg", "selectable": false}));
+        s.visibility.locked_bodies = vec!["Peg".into()];
+        s.accept_computed(computed).unwrap();
+        let picks = |s: &Session| (s.body_selectable("Peg"), s.body_selectable("Pin"), s.visibility.locked_bodies.len());
+        assert_eq!(picks(&s), (false, false, 1));
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(picks(&s), (false, true, 1), "undoing the second step leaves what was set meanwhile");
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(picks(&s), (false, true, 1), "so does undoing the first");
+    }
+
     #[test]
     fn computed_visibility_merges_large_hidden_sets_by_membership() {
         // Ten thousand hidden bodies, a few changed: the result is the live list with them.
@@ -9067,6 +9111,10 @@ mod tests {
         ] {
             assert!(s.execute("body.selectable", &wrong).is_err(), "{wrong}");
         }
+        assert_eq!(s.visibility.unpickable_bodies, ["High"]);
+        // A list from `ui.set` can name a body twice: one body changed.
+        s.visibility.unpickable_bodies = vec!["Low".into(), "High".into(), "Low".into()];
+        assert_eq!(run(&mut s, "body.selectable", json!({"body": "Low"}))["changed"], 1);
         assert_eq!(s.visibility.unpickable_bodies, ["High"]);
 
         run(&mut s, "body.rename", json!({"body": "High", "name": "Lid"}));

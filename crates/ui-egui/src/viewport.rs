@@ -8986,6 +8986,8 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
         .into_iter()
         .filter(|(dd, h, kind)| {
             *dd < other_vertex
+                // Woken before its body was made unselectable: the next snap update lets it go.
+                && matches!(h, Hit::Vertex { body, .. } if app.session.body_selectable(body))
                 && (*dd < crate::snap_wake::ON || *dd < edge_near)
                 && matches!(h, Hit::Vertex { body, point } if visible(*point, point_slack(body))
                     || (kept(*point) && own_face_in_front && *kind == solidcraft_engine::snap::SnapKind::Centre))

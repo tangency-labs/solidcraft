@@ -9228,7 +9228,7 @@ impl Session {
             .then_some(computed.open_drawing);
         // What the computation itself hid or showed is kept, on top of what this session hid or
         // showed meanwhile (#22153). A session not made by `scratch` changed nothing to keep.
-        let start = computed.scratch_visibility.take().map(|v| *v).unwrap_or_else(|| computed.visibility.clone());
+        let mut start = computed.scratch_visibility.take().map(|v| *v).unwrap_or_else(|| computed.visibility.clone());
         let mut renames = self.doc.body_renames_to(&computed.doc);
         if renames.is_empty()
             && let Some((old, new, _)) = computed.body_rename(&self.doc)
@@ -9244,6 +9244,8 @@ impl Session {
         for (i, before) in computed.undo.iter_mut().enumerate() {
             if same_names || (i == 0 && Arc::ptr_eq(&before.doc, &self.doc)) {
                 rebase_hidden(&mut before.visibility.hidden_bodies, &live.hidden_bodies, &start.hidden_bodies);
+                rebase_hidden(&mut before.visibility.locked_bodies, &live.locked_bodies, &start.locked_bodies);
+                rebase_hidden(&mut before.visibility.unpickable_bodies, &live.unpickable_bodies, &start.unpickable_bodies);
                 // The display opacity in the same names: this session's percentages, with what
                 // the computation's earlier steps set.
                 if before.visibility.opacity != start.opacity || live.opacity != start.opacity {
@@ -9279,6 +9281,16 @@ impl Session {
         computed.selection = selection;
         let started =
             if same_names { start.hidden_bodies.clone() } else { computed.remapped_hidden(start.hidden_bodies.clone(), &self.doc, &state, &renames) };
+        // Locked and unselectable bodies are lists of names too: this session's, and the start's,
+        // follow the computation's renames before `merge_view` compares them with its own.
+        if !same_names {
+            for list in [(|v| &mut v.locked_bodies) as fn(&mut Visibility) -> &mut Vec<String>, |v| &mut v.unpickable_bodies] {
+                for view in [&mut self.visibility, &mut start] {
+                    let names = std::mem::take(list(view));
+                    *list(view) = computed.remapped_hidden(names, &self.doc, &state, &renames);
+                }
+            }
+        }
         merge_hidden(&mut computed.visibility.hidden_bodies, &started, &ran);
         self.visibility.hidden_bodies = std::mem::take(&mut computed.visibility.hidden_bodies);
         if computed.is_copy && changed != base {
