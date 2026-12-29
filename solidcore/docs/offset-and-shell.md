@@ -1516,6 +1516,9 @@ is open and it stands on no open face, so it is still filled by the wall of its 
 face it stands on is kept. A feature on an open face leaves the refusal as it was.
 Under a feature taken off, the wall may not come out thicker than asked (`thicker_under_a_cap`).
 That is measured to the faces that stay closed only: an open face is no outside of the wall.
+It is measured in two places on the way in from the feature: where the wall ends under it, and the first
+place past the wall from the feature itself, since the rim of a round can be near the one and not the
+other.
 
 **An edge through a point where its two offset faces touch** (`ContactReadings::keeping_edges_whole`,
 solidcraft#37302). Two sides of a loft can turn from meeting convexly to meeting concavely along

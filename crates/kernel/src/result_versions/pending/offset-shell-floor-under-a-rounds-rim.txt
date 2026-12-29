@@ -1,0 +1,1 @@
+offset: a shell with an open face is refused, instead of leaving the side of a tank that widens upwards solid under its rounded edge, where the wall reaches past the round too (#43457)
