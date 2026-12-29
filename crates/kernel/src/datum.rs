@@ -137,6 +137,20 @@ pub fn plane_through_lines(a: Line, b: Line) -> Result<Plane> {
     }
 }
 
+/// The plane through the line where the planes of `first` meet and the line where those of
+/// `second` meet (origin on the first line, x along it).
+///
+/// # Errors
+/// The construction's refusal ([`KernelError::Datum`]), or a number not finite.
+pub fn plane_through_plane_pairs(first: [&Plane; 2], second: [&Plane; 2]) -> Result<Plane> {
+    match which(OpKind::Datum) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Ok(Solidcore.plane_through_plane_pairs(first, second)?),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Err(unbuilt("plane_through_plane_pairs")),
+    }
+}
+
 /// The plane through three points: origin `a`, x along `b - a`.
 ///
 /// # Errors

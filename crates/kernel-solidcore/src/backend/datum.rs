@@ -102,6 +102,11 @@ impl Datums for Solidcore {
         plane_of("plane_through_lines", od::plane_through_lines(&line(a), &line(b)))
     }
 
+    fn plane_through_plane_pairs(&self, first: [&Plane; 2], second: [&Plane; 2]) -> Result<Plane, DatumRefused> {
+        let ([a, b], [c, d]) = (first.map(plane), second.map(plane));
+        plane_of("plane_through_plane_pairs", od::plane_through_plane_pairs([&a, &b], [&c, &d]))
+    }
+
     fn plane_through_points(&self, a: Vec3, b: Vec3, c: Vec3) -> Result<Plane, DatumRefused> {
         plane_of("plane_through_points", od::plane_through_points(arr(a), arr(b), arr(c)))
     }

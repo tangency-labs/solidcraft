@@ -178,9 +178,17 @@ fn four_picked_faces_choose_the_plane_through_two_face_pairs() {
         h.app.run(&command, params).unwrap();
     }
     let (_, _, plane) = solidcraft_engine::view::construction_planes(&h.app.session).into_iter().next().expect("the plane");
-    for corner in [Vec3::ZERO, Vec3::new(40.0, 30.0, 20.0)] {
-        assert!((corner - plane.origin).dot(plane.normal()).abs() < 1e-6, "{corner:?} on {plane:?}");
-    }
+    // Through the upright edges at (0, 0) and (40, 30).
+    let (origin, normal) = (Vec3::new(0.0, 0.0, 10.0), Vec3::new(-0.6, 0.8, 0.0));
+    assert!(plane.origin.dist(origin) < 1e-6 && plane.normal().dist(normal) < 1e-6, "{plane:?}");
+
+    // The same where failed features are kept: the pairs that build come first.
+    h.app.session.set_keep_failed_features(true);
+    h.app.session.selection = vec![left.clone(), right.clone(), front.clone(), back.clone()];
+    let d = Dialog::for_command(&h.app, "construct.plane").unwrap();
+    let cmds = apply_commands(&h.app, &d).expect("four faces build it");
+    assert!(h.app.session.preview(&cmds).is_ok_and(|p| !failed(&p)), "{cmds:?}");
+    h.app.session.set_keep_failed_features(false);
 
     h.app.session.selection = vec![left, front, right, back];
     let d = Dialog::for_command(&h.app, "construct.plane").unwrap();
@@ -223,8 +231,9 @@ fn box_faces() -> (crate::scenario::Harness, [Sel; 5]) {
     h.app.run("solid.box", json!({"corner": [0, 0, 0], "length": 40, "width": 30, "height": 20, "body_name": "Box"})).unwrap();
     let body = h.app.session.model.state().bodies[0].body.clone();
     let faces = body.faces(0.01).unwrap();
-    let picks = [-Vec3::X, Vec3::X, -Vec3::Y, Vec3::Y, Vec3::Z].map(|out| {
-        let face = faces.iter().find(|f| f.plane_normal.is_some_and(|n| n.dot(out) > 0.99)).unwrap();
+    let middles = [[0.0, 15.0, 10.0], [40.0, 15.0, 10.0], [20.0, 0.0, 10.0], [20.0, 30.0, 10.0], [20.0, 15.0, 20.0]];
+    let picks = middles.map(|[x, y, z]| {
+        let face = faces.iter().find(|f| f.centroid.dist(Vec3::new(x, y, z)) < 1e-6).unwrap();
         Sel::Face { body: "Box".into(), index: face.index, point: face.centroid }
     });
     (h, picks)

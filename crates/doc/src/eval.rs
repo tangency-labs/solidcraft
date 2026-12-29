@@ -47662,7 +47662,7 @@ fn world_state_placed(
 }
 
 /// `plane` for a feature of component `comp`, with each construction plane of another component
-/// (under any offset or flip of it) given as the plane where that component puts it, in `comp`'s
+/// (under any offset or flip of it, or in a pair of faces) given as the plane where that component puts it, in `comp`'s
 /// frame (#11734). A construction plane is kept in its own component's frame, as the axes are
 /// (`construction_axis_in`), so a plane read as it is would fall in the wrong place for a feature
 /// of a component placed differently. A captured construction plane is resolved directly in its
@@ -47683,6 +47683,9 @@ pub(crate) fn construction_planes_in_frame<'a>(
             PlaneRef::Construction { feature, placement } => placement.is_none() && owner_of(doc, feature.0).is_some_and(|owner| owner != comp),
             PlaneRef::Offset { base, .. } | PlaneRef::Flipped { base, .. } | PlaneRef::AtAngle { base, .. } | PlaneRef::ThroughPoint { base, .. } => {
                 foreign(doc, comp, base)
+            }
+            PlaneRef::FacePairs { a, b, c, d } => {
+                [a, b, c, d].into_iter().any(|g| matches!(&**g, crate::construct::GeoRef::Plane { plane } if foreign(doc, comp, plane)))
             }
             _ => false,
         }
@@ -47706,6 +47709,13 @@ pub(crate) fn construction_planes_in_frame<'a>(
             }
             PlaneRef::Offset { base, .. } | PlaneRef::Flipped { base, .. } | PlaneRef::AtAngle { base, .. } | PlaneRef::ThroughPoint { base, .. } => {
                 map(doc, st, comp, base)?
+            }
+            PlaneRef::FacePairs { a, b, c, d } => {
+                for g in [a, b, c, d] {
+                    if let crate::construct::GeoRef::Plane { plane } = &mut **g {
+                        map(doc, st, comp, plane)?;
+                    }
+                }
             }
             _ => {}
         }

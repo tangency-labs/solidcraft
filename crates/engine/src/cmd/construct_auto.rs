@@ -155,6 +155,9 @@ fn params(refs: &[Value], slots: &[Slot], at: &[usize], with: &Map<String, Value
 /// parameters fitted, else a list of what can be built from.
 pub fn construct_method(s: &Session, tool: &str, refs: &[Value], with: &Map<String, Value>) -> Result<(&'static str, Value)> {
     let mut first_error = None;
+    // A session that keeps failed features (#34504) takes a method that doesn't build, but only
+    // when no other builds.
+    let mut kept = None;
     for spec in construct_methods(tool) {
         let Some(contract) = spec.contract else { continue };
         let slots = slots(spec);
@@ -165,6 +168,9 @@ pub fn construct_method(s: &Session, tool: &str, refs: &[Value], with: &Map<Stri
             }
             let mut trial = s.scratch();
             match spec.run_nested(&mut trial, &p) {
+                Ok(reply) if reply.get("error").is_some_and(|e| !e.is_null()) => {
+                    kept.get_or_insert((spec.id, p));
+                }
                 Ok(_) => return Ok((spec.id, p)),
                 Err(e) => {
                     if first_error.is_none() {
@@ -173,6 +179,9 @@ pub fn construct_method(s: &Session, tool: &str, refs: &[Value], with: &Map<Stri
                 }
             }
         }
+    }
+    if let Some(kept) = kept {
+        return Ok(kept);
     }
     Err(first_error.unwrap_or_else(|| {
         let names: Vec<&str> = construct_methods(tool).iter().map(|c| c.label).collect();

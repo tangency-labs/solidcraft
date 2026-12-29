@@ -2536,9 +2536,16 @@ pub(crate) fn resolve_geo_plane(ctx: &Ctx, p: &PlaneRef) -> Result<Plane> {
         }
         PlaneRef::TwoEdges { a, b } => through_lines(line(ctx, a)?, line(ctx, b)?),
         PlaneRef::FacePairs { a, b, c, d } => {
-            let meet = |asked, p, q| kernel::datum::planes_meet(&plane(ctx, p)?, &plane(ctx, q)?).map_err(|e| worded(asked, e));
-            let (first, second) = (meet(Asked::FirstPair, a, b)?, meet(Asked::SecondPair, c, d)?);
-            kernel::datum::plane_through_lines(first, second).map_err(|e| worded(Asked::FacePairs, e))
+            let (a, b, c, d) = (plane(ctx, a)?, plane(ctx, b)?, plane(ctx, c)?, plane(ctx, d)?);
+            kernel::datum::plane_through_plane_pairs([&a, &b], [&c, &d]).map_err(|e| {
+                // The kernel says that a pair is parallel, not which one.
+                let asked = match &e {
+                    kernel::KernelError::Datum(DatumRefusal::ParallelPlanes) if kernel::datum::planes_meet(&a, &b).is_err() => Asked::FirstPair,
+                    kernel::KernelError::Datum(DatumRefusal::ParallelPlanes) => Asked::SecondPair,
+                    _ => Asked::FacePairs,
+                };
+                worded(asked, e)
+            })
         }
         PlaneRef::AxisPoint { axis, point: at } => {
             let l = line(ctx, axis)?;

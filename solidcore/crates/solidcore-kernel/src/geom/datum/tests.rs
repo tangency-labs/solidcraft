@@ -205,6 +205,32 @@ fn two_edges_through_a_corner_give_their_plane() {
     assert_close(p.origin, ORIGIN, 1e-12);
 }
 
+/// The second line turns through parallel to the first one: the plane stays and so does its face.
+#[test]
+fn a_plane_faced_from_a_side_keeps_its_face_past_parallel_lines() {
+    let tol = tol();
+    let side = Plane::from_normal(ORIGIN, -Y).expect("the side y = 0, facing away");
+    let along = Line::new(ORIGIN, X).expect("along X");
+    let mut turned_over = 0;
+    for t in [-0.01, -1e-6, 0.0, 1e-6, 0.01] {
+        for way in [1.0, -1.0] {
+            let second = Line::new(v(0.0, 30.0, 0.0), v(way, way * t, 0.0)).expect("a line");
+            let p = plane_through_lines(&along, &second, &tol).expect("the XY plane");
+            turned_over += usize::from(p.normal.z < 0.0);
+            let faced = plane_facing_from(&p, &side, &along, &tol).expect("faced");
+            assert_close(faced.normal, Z, 1e-12);
+            assert_eq!((faced.origin, faced.x), (p.origin, p.x));
+        }
+    }
+    assert!(turned_over > 0, "the plane through two lines turns over");
+    // In the side itself it faces as the side does.
+    for normal in [Y, -Y] {
+        let p = Plane { normal, ..side };
+        let faced = plane_facing_from(&p, &side, &along, &tol).expect("faced");
+        assert_close(faced.normal, -Y, 1e-15);
+    }
+}
+
 #[test]
 fn three_box_corners_give_their_plane() {
     let tol = tol();

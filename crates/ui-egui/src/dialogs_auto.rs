@@ -355,6 +355,12 @@ fn for_method(app: &SolveApp, spec: &CommandSpec, picks: &[Sel], was: Option<&Di
     place(&app.session, &mut d, picks, good).then_some(d)
 }
 
+/// Whether a command of `preview` made a feature that fails, which a session that keeps failed
+/// features (#34504) takes: a method that doesn't build all the same.
+fn failed(preview: &solidcraft_engine::Preview) -> bool {
+    preview.replies.iter().any(|r| r.get("error").is_some_and(|e| !e.is_null()))
+}
+
 /// The window of the method asked for in the Type row, where one was; else the first method's
 /// dialog, in the family's order, whose inputs take `picks` and that builds from them; else the
 /// first whose inputs take them (its error says why it doesn't build); else the tool's own
@@ -370,7 +376,7 @@ fn choose(app: &SolveApp, tool: &'static str, mut picks: Vec<Sel>, was: Option<&
     // the ones picked for it; a pick it cannot hold stays with the tool, so a method that takes
     // it has it again.
     if let Some(&spec) = methods.iter().find(|m| Some(m.id) == asked) {
-        let builds = |d: &Dialog| apply_commands(app, d).is_ok_and(|cmds| s.preview(&cmds).is_ok());
+        let builds = |d: &Dialog| apply_commands(app, d).is_ok_and(|cmds| s.preview(&cmds).is_ok_and(|p| !failed(&p)));
         let complete = |d: &Dialog| apply_commands(app, d).is_ok();
         let any = |_: &Dialog| true;
         'asked: for good in [&builds as &dyn Fn(&Dialog) -> bool, &complete, &any] {
@@ -387,7 +393,7 @@ fn choose(app: &SolveApp, tool: &'static str, mut picks: Vec<Sel>, was: Option<&
         // line keeps choosing Plane Along Path, as it did: the engine's `construct.plane` takes Plane
         // at Angle only when an angle is given. A body edge alone is chosen as #20233 left it.
         let complete = |d: &Dialog| !one_line_angle_plane(s, d) && apply_commands(app, d).is_ok();
-        let builds = |d: &Dialog| !one_line_angle_plane(s, d) && apply_commands(app, d).is_ok_and(|cmds| s.preview(&cmds).is_ok());
+        let builds = |d: &Dialog| !one_line_angle_plane(s, d) && apply_commands(app, d).is_ok_and(|cmds| s.preview(&cmds).is_ok_and(|p| !failed(&p)));
         'tries: for good in [&builds as &dyn Fn(&Dialog) -> bool, &complete] {
             for &spec in &methods {
                 if let Some(d) = for_method(app, spec, &picks, was, good) {
