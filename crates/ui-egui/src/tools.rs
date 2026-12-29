@@ -33,6 +33,12 @@ pub const REGISTRATIONS: &[solidcraft_ui_intent::form::registration::Definition]
             reason: "it switches the Line tool that is already out between lines and arcs",
         })
     },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "parameters.name_joint_value",
+            reason: "takes the joint and the name as parameters",
+        })
+    },
 ];
 
 const DRAW_SCOPES: &[Scope] = &[Scope::SketchDraw, Scope::SketchDrag];
