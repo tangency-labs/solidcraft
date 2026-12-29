@@ -130,6 +130,12 @@ impl CustomQuality {
             .map_err(|e| format!("{}: {e}", tr!("ui.save_mesh.tolerance")))?;
         if io::MeshQuality::from_chord(mm).is_none() {
             let (min, max) = (crate::length_input::model(doc, io::MIN_CHORD), crate::length_input::model(doc, io::MAX_CHORD));
+            // A limit shown in another unit is rounded and can read back a hair outside it.
+            for (limit, shown) in [(io::MIN_CHORD, &min), (io::MAX_CHORD, &max)] {
+                if crate::length_input::eval(doc, shown, ValueKind::Length).is_ok_and(|read| read == mm) {
+                    return Ok(limit);
+                }
+            }
             return Err(tr!("ui.save_mesh.tolerance_range", min = &min, max = &max));
         }
         Ok(mm)
@@ -1610,6 +1616,17 @@ pub(crate) mod tests {
         let e = run(&mut h.app, &k, &inputs).unwrap_err();
         assert!(e.contains("0.001 mm") && e.contains("1000 mm"), "{e}");
         assert_eq!(h.app.preferences.save_mesh_tolerance, -3.0, "nothing refused is remembered");
+        // The limits themselves are taken as each unit shows them (1000 mm is 39.3700787402 in,
+        // which reads as a hair more).
+        for unit in ["mm", "cm", "m", "in", "ft"] {
+            h.app.run("document.units", json!({"units": unit})).unwrap();
+            for limit in [solidcraft_engine::io::MIN_CHORD, solidcraft_engine::io::MAX_CHORD] {
+                h.app.preferences.save_mesh_tolerance = limit;
+                let shown = CustomQuality::remembered(&h.app);
+                let read = shown.chord(&h.app.session.doc).unwrap();
+                assert!((read - limit).abs() <= 1e-4 * limit, "{} read as {read} for {limit} mm", shown.tolerance);
+            }
+        }
     }
 
     #[test]
