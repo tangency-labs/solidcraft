@@ -3707,6 +3707,8 @@ fn appearance_parent_click_opens_editor_after_hovering_quick_choices() {
     context_menu::open_for(&mut h.app, pos2(400.0, 180.0), Target::Body { name: name.clone() });
     h.frames(2);
     h.step(&json!({"move":[10, 10]})).unwrap();
+    h.step(&json!({"move":{"handle":"menu:ui.menu.modify"}})).unwrap();
+    h.frames(2);
     h.step(&json!({"move":{"handle":"menu:ui.appearance"}})).unwrap();
     h.frames(2);
     assert!(rect_of("menu:appearance.assign:Aluminum - Satin").is_some(), "hover opens quick choices");
