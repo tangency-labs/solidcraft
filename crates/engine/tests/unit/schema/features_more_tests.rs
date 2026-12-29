@@ -452,6 +452,27 @@ fn rib_path_end_contract_checks_both_modes_and_lengths() {
 }
 
 #[test]
+fn rib_thickness_reference_contract_takes_its_two_keywords() {
+    let schema = input_schema_for::<RibParams>();
+    let schema = schema.as_value();
+    for id in ["solid.rib", "solid.web"] {
+        for value in [json!("sketch"), json!("support"), json!(null)] {
+            let p = with(&rib(), "thickness_at", value);
+            assert!(conforms(schema, schema, &p), "{id} {p}");
+            assert!(crate::schema::issues(id, &p).is_empty(), "{id} {p}");
+            bracket(ParamCheck::Strict).execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"));
+        }
+        for value in [json!("root"), json!(""), json!(false), json!({"support": null})] {
+            let p = with(&rib(), "thickness_at", value);
+            assert!(!conforms(schema, schema, &p), "{id} {p}");
+            assert!(!crate::schema::issues(id, &p).is_empty(), "{id} {p}");
+            let error = bracket(ParamCheck::Strict).execute(id, &p).unwrap_err();
+            assert!(error.to_string().contains("`thickness_at`"), "{id} {p}: {error}");
+        }
+    }
+}
+
+#[test]
 fn rib_root_fillet_accepts_blank_lengths_in_strict_mode() {
     let schema = input_schema_for::<RibParams>();
     let schema = schema.as_value();

@@ -13,7 +13,7 @@ use solidcraft_engine::Session;
 use solidcraft_engine::doc::expr::Kind as ValueKind;
 use solidcraft_engine::doc::{
     AxisRef, Direction, DomeShape, FeatureKind, FilletStyle, HoleKind, Operation, PatternAddress, PatternDistance, PatternKind, PatternMember,
-    PlaneRef, ProfileSel, RibEndMode, RibGrowth, ThinSide,
+    PlaneRef, ProfileSel, RibEndMode, RibGrowth, RibThicknessAt, ThinSide,
 };
 use solidcraft_engine::geom::Aabb3;
 
@@ -562,6 +562,8 @@ crate::dialog_descriptor::dialog_descriptors! {
                 fillet: String,
                 draft: String,
                 pull: String,
+                /// The drafted wall has its thickness on the face it stands on, not at the sketch.
+                at_support: bool,
                 flip: bool,
                 /// In plane, Normal, Axis or edge, Vector.
                 direction: usize,
@@ -1872,6 +1874,7 @@ impl Dialog {
                     depth: String::new(),
                     draft: String::new(),
                     pull: String::new(),
+                    at_support: false,
                     flip: false,
                     direction: 0,
                     vector: ["0".into(), "0".into(), "-1".into()],
@@ -13333,6 +13336,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             new_body,
             draft,
             pull,
+            at_support,
             web,
             thickness,
             depth,
@@ -13403,6 +13407,9 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             }
             if !draft.trim().is_empty() && !pull.trim().is_empty() {
                 p["pull"] = serde_json::from_str::<Value>(pull).ok().filter(|v| v.is_array() || v.is_object()).unwrap_or_else(|| json!(pull.trim()));
+            }
+            if !draft.trim().is_empty() && *at_support {
+                p["thickness_at"] = json!("support");
             }
             p["operation"] = json!(if *new_body { "new" } else { "join" });
             (if *web { "solid.web" } else { "solid.rib" }, p)
@@ -18157,6 +18164,7 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             new_body,
             draft,
             pull,
+            thickness_at,
             sketch,
             curves,
             thickness,
@@ -18203,6 +18211,7 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                 depth: depth.as_deref().map(|e| shown_expr(e, ValueKind::Length)).unwrap_or_default(),
                 draft: draft.as_deref().map(|e| shown_expr(e, ValueKind::Angle)).unwrap_or_default(),
                 pull: pull.map(|d| pt3(solidcraft_engine::doc::apply_vector(&feature_frame(s, f.component), d.0)).to_string()).unwrap_or_default(),
+                at_support: *thickness_at == RibThicknessAt::Support,
                 flip: *flip,
                 direction,
                 vector,

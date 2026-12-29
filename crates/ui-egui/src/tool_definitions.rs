@@ -43,6 +43,7 @@ pub(super) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
             new_body,
             draft,
             pull,
+            at_support,
             thickness,
             depth,
             fillet,
@@ -106,6 +107,7 @@ pub(super) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
                     .enabled(joined),
                 Field::expr("draft", "ui.rib.draft_angle", draft, solidcraft_ui_text::tr_label("none")).with_quantity(Quantity::Angle),
                 Field::text("pull", "ui.pull_direction", pull, tr!("ui.rib.auto_pull")).enabled(has_draft),
+                Field::binary("thickness_at", "ui.rib.thickness_at", at_support, ["Sketch", "ui.rib.supporting_face"]).enabled(has_draft),
                 Field::section("feature_options", "Options", true, options),
             ]);
             fields

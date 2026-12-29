@@ -97,6 +97,23 @@ impl RibEndMode {
     }
 }
 
+/// Where a drafted wall has the thickness it is given.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, solidcraft_derive::Walk)]
+#[serde(rename_all = "snake_case")]
+pub enum RibThicknessAt {
+    /// Where it is drawn.
+    #[default]
+    Sketch,
+    /// On the flat face of the part it stands on.
+    Support,
+}
+
+impl RibThicknessAt {
+    fn is_sketch(&self) -> bool {
+        *self == Self::Sketch
+    }
+}
+
 /// An ordered set of planes and the piece to retain in a body trim.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, solidcraft_derive::Walk)]
 pub struct PlaneTrim {
@@ -3145,6 +3162,10 @@ pub enum FeatureKind {
         /// The draft pull direction. By default the pull points back from the part toward the sketch.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pull: Option<Dir>,
+        /// Where the drafted wall has its `thickness`. Ribs saved before this option have it at the
+        /// sketch (#36517).
+        #[serde(default, skip_serializing_if = "RibThicknessAt::is_sketch")]
+        thickness_at: RibThicknessAt,
         /// Fill toward the other side of the curves.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         flip: bool,

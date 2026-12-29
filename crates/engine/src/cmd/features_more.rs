@@ -3,7 +3,7 @@
 use cad_values::Vec3;
 use serde_json::Value;
 use solidcraft_doc::expr::Kind;
-use solidcraft_doc::{AlignFrame, FeatureKind, RibEndMode, RibGrowth};
+use solidcraft_doc::{AlignFrame, FeatureKind, RibEndMode, RibGrowth, RibThicknessAt};
 use solidcraft_doc::{BodyName, Expr, SketchId};
 use solidcraft_doc::{Dir, DomeShape, FacePick, Position};
 use solidcraft_geom::prelude::*;
@@ -53,13 +53,13 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("rib")
         .contract(&RIB_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params(concat!("operation?: join (default) or new (keep fitted walls separate); sketch, curves: [open curve ids, in order]; thickness (across the sketch plane, or across the curves when normal); depth? (default: to the next face); fillet? (root radius where each wall meets the part, default 0, only with operation join); draft?: angle (default zero, positive narrows both wall faces along the pull); pull?: X|Y|Z|[x,y,z] (default against growth); flip?: bool (fill to the other side); direction?: in_plane|normal|custom; growth?: [x,y,z] (unitless), {axis: name}, {edge: [x,y,z]} or {sketch, curve} (required with custom, one straight run, no extend or symmetric, thickness perpendicular to wall); extend?: bool (run the curves' open ends on to the body; default false); start_mode?, end_mode?: auto (follow extend), sketch, distance, support; start_offset?, end_offset?: trim along the path in distance mode (negative extends), optional gap in support mode; whole_curves?: bool (default true: in the plane, the wall's side along the curves follows them exactly, one face per spline or ellipse, and the far side too with a depth the body does not cut short; along the normal, both sides are the curves' exact offsets, one face per spline or ellipse on each side; false: they follow samples of the curves, as ribs saved before it keep); symmetric?: bool (grow to both sides of the curves, or of the sketch plane with direction normal; default false); copies_keep_side?: bool (default true: with direction normal, a mirrored or patterned copy of a one-sided wall grows to the side of the sketch the wall took; false: each copy decides again, as ribs saved before it keep)", feature_common_doc!())),
+        .params(concat!("operation?: join (default) or new (keep fitted walls separate); sketch, curves: [open curve ids, in order]; thickness (across the sketch plane, or across the curves when normal); depth? (default: to the next face); fillet? (root radius where each wall meets the part, default 0, only with operation join); draft?: angle (default zero, positive narrows both wall faces along the pull); pull?: X|Y|Z|[x,y,z] (default against growth); thickness_at?: sketch (default) or support (where a drafted wall has its thickness: where it is drawn, or on the face it grows onto, which must be flat and square to the pull); flip?: bool (fill to the other side); direction?: in_plane|normal|custom; growth?: [x,y,z] (unitless), {axis: name}, {edge: [x,y,z]} or {sketch, curve} (required with custom, one straight run, no extend or symmetric, thickness perpendicular to wall); extend?: bool (run the curves' open ends on to the body; default false); start_mode?, end_mode?: auto (follow extend), sketch, distance, support; start_offset?, end_offset?: trim along the path in distance mode (negative extends), optional gap in support mode; whole_curves?: bool (default true: in the plane, the wall's side along the curves follows them exactly, one face per spline or ellipse, and the far side too with a depth the body does not cut short; along the normal, both sides are the curves' exact offsets, one face per spline or ellipse on each side; false: they follow samples of the curves, as ribs saved before it keep); symmetric?: bool (grow to both sides of the curves, or of the sketch plane with direction normal; default false); copies_keep_side?: bool (default true: with direction normal, a mirrored or patterned copy of a one-sided wall grows to the side of the sketch the wall took; false: each copy decides again, as ribs saved before it keep)", feature_common_doc!())),
     CommandSpec::new("solid.web", "Web", crate::checked!("solid.web", web)).begins_edit()
         .at("SOLID", "CREATE")
         .icon("web")
         .contract(&RIB_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params(concat!("operation?: join (default) or new (keep fitted walls separate); sketch, curves: [open curve ids] (one wall each); thickness; depth? (default: to the next face); fillet? (root radius where each wall meets the part, default 0, only with operation join); draft?: angle (default zero, positive narrows both wall faces along the pull); pull?: X|Y|Z|[x,y,z] (default against growth); flip?: bool; direction?: in_plane|normal|custom; growth?: vector or reference as solid.rib (required with custom, straight lines only, no extend or symmetric); extend?: bool (default false); start_mode?, end_mode?: auto (follow extend), sketch, distance, support; start_offset?, end_offset?: trim along the path in distance mode (negative extends), optional gap in support mode; whole_curves?: bool (default true, as solid.rib); symmetric?: bool (grow to both sides of the curves, or of the sketch plane with direction normal; default false); copies_keep_side?: bool (default true: with direction normal, a mirrored or patterned copy of a one-sided wall grows to the side of the sketch the wall took; false: each copy decides again, as ribs saved before it keep)", feature_common_doc!())),
+        .params(concat!("operation?: join (default) or new (keep fitted walls separate); sketch, curves: [open curve ids] (one wall each); thickness; depth? (default: to the next face); fillet? (root radius where each wall meets the part, default 0, only with operation join); draft?: angle (default zero, positive narrows both wall faces along the pull); pull?: X|Y|Z|[x,y,z] (default against growth); thickness_at?: sketch (default) or support (as solid.rib, each wall on the face it grows onto itself); flip?: bool; direction?: in_plane|normal|custom; growth?: vector or reference as solid.rib (required with custom, straight lines only, no extend or symmetric); extend?: bool (default false); start_mode?, end_mode?: auto (follow extend), sketch, distance, support; start_offset?, end_offset?: trim along the path in distance mode (negative extends), optional gap in support mode; whole_curves?: bool (default true, as solid.rib); symmetric?: bool (grow to both sides of the curves, or of the sketch plane with direction normal; default false); copies_keep_side?: bool (default true: with direction normal, a mirrored or patterned copy of a one-sided wall grows to the side of the sketch the wall took; false: each copy decides again, as ribs saved before it keep)", feature_common_doc!())),
     CommandSpec::new("solid.emboss", "Emboss", crate::checked!("solid.emboss", emboss)).begins_edit()
         .at("SOLID", "CREATE")
         .icon("emboss")
@@ -364,6 +364,14 @@ fn rib_like(s: &mut Session, p: &Value, cmd: &str, web: bool) -> Result<Value> {
     if pull.is_some() && draft.is_none() {
         return Err(bad(cmd, "a pull direction needs a draft angle"));
     }
+    let thickness_at = match p.get("thickness_at").filter(|v| !v.is_null()) {
+        None => RibThicknessAt::Sketch,
+        Some(v) => match v.as_str() {
+            Some("sketch") => RibThicknessAt::Sketch,
+            Some("support") => RibThicknessAt::Support,
+            _ => return Err(bad(cmd, "`thickness_at` must be sketch or support")),
+        },
+    };
     let flip = bool_(p, "flip").unwrap_or(false);
     let direction = str_(p, "direction").map(str::to_ascii_lowercase);
     let normal = direction.as_deref() == Some("normal");
@@ -439,6 +447,7 @@ fn rib_like(s: &mut Session, p: &Value, cmd: &str, web: bool) -> Result<Value> {
             new_body,
             draft,
             pull,
+            thickness_at,
             sketch: SketchId(sketch),
             curves,
             thickness,

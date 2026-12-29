@@ -1795,6 +1795,37 @@ fn rib_root_fillet_reopens_with_its_radius_and_can_be_cleared() {
     }
 }
 
+/// #36517: a new Rib or Web has its thickness at the sketch. The supporting face is sent only with a
+/// draft, shows again in the edit window, and goes with the draft.
+#[test]
+fn rib_thickness_reference_needs_a_draft_and_reopens() {
+    for command in ["solid.rib", "solid.web"] {
+        let mut h = Harness::new();
+        h.app.run("solid.box", json!({"length": 40, "width": 40, "height": 5, "corner": [0, 0, 0]})).unwrap();
+        h.app.run("sketch.create", json!({"plane": "XY", "offset": 15, "name": "R"})).unwrap();
+        h.app.run("sketch.line", json!({"points": [[10, 20], [30, 20]], "ids": ["l1"]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        assert!(matches!(Dialog::for_command(&h.app, command).unwrap().kind, Kind::Rib { at_support: false, .. }));
+        let given = json!({"sketch": "R", "curves": ["l1"], "thickness": 2, "direction": "normal", "draft": "2 deg", "thickness_at": "support"});
+        let made = h.app.run(command, given).unwrap();
+        h.app.edit_feature(made["feature"].as_u64().unwrap());
+        h.frames(4);
+        let sent = |h: &Harness| {
+            let commands = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+            commands.last().unwrap().1["params"].get("thickness_at").cloned()
+        };
+        assert_eq!(sent(&h), Some(json!("support")));
+        let choice = |h: &mut Harness, support: bool, angle: &str| {
+            let Kind::Rib { at_support, draft, .. } = &mut h.app.dialog.as_mut().unwrap().kind else { panic!("a rib or web") };
+            (*at_support, *draft) = (support, angle.into());
+        };
+        choice(&mut h, false, "2 deg");
+        assert_eq!(sent(&h), None);
+        choice(&mut h, true, "");
+        assert_eq!(sent(&h), None);
+    }
+}
+
 /// A wall kept as a body of its own has no root on the part: the radius typed before is not sent.
 #[test]
 fn rib_root_fillet_is_left_out_for_a_new_body() {

@@ -1200,8 +1200,8 @@ impl Model {
             if doc.features.iter().any(|f| matches!(f.kind, FeatureKind::Rib { new_body: true, .. })) {
                 records["rib_new_body_records"] = json!(1);
             }
-            if doc.features.iter().any(|f| matches!(f.kind, FeatureKind::Rib { draft: Some(_), .. })) {
-                records["rib_draft_records"] = json!(1);
+            if let Some(needed) = rib_draft_records(doc) {
+                records["rib_draft_records"] = json!(needed);
             }
             let own_distances = crate::pick_distances::kinds(&doc.features);
             if !own_distances.is_empty() {
@@ -1287,6 +1287,18 @@ struct SavedFaceInfo(
 /// record's whole JSON first.
 fn decode<'a, T: serde::Deserialize<'a>>(v: &'a Json) -> serde_json::Result<T> {
     T::deserialize(v)
+}
+
+/// What a build must know of drafted walls to have computed `doc`'s: 1 for the draft itself, 2
+/// where a wall has its thickness on its support ([`crate::RibThicknessAt`]). An older build keeps
+/// that choice in the file and builds the wall with its thickness at the sketch.
+fn rib_draft_records(doc: &Document) -> Option<u64> {
+    let needed = |f: &crate::Feature| match f.kind {
+        FeatureKind::Rib { draft: Some(_), thickness_at: crate::RibThicknessAt::Support, .. } => Some(2),
+        FeatureKind::Rib { draft: Some(_), .. } => Some(1),
+        _ => None,
+    };
+    doc.features.iter().filter_map(needed).max()
 }
 
 fn has_inclined_walls(doc: &Document) -> bool {
@@ -1955,8 +1967,7 @@ impl SavedModel {
     }
 
     pub fn supports_rib_draft(&self, doc: &Document) -> bool {
-        self.records.get("rib_draft_records").and_then(Json::as_u64) == Some(1)
-            || !doc.features.iter().any(|f| matches!(f.kind, FeatureKind::Rib { draft: Some(_), .. }))
+        rib_draft_records(doc).is_none_or(|needed| self.records.get("rib_draft_records").and_then(Json::as_u64) == Some(needed))
     }
 
     /// Whether the build that computed this model reads the distances `doc`'s features have beside

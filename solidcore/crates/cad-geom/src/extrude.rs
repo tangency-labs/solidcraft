@@ -2,7 +2,7 @@
 
 use crate::det::DetMath;
 use crate::plane_geom::PlaneGeom;
-use crate::vec_geom::Vec2Geom;
+use crate::vec_geom::{Vec2Geom, Vec3Geom};
 use cad_values::{Plane, Vec2, Vec3};
 use std::f64::consts::FRAC_PI_4;
 
@@ -46,6 +46,115 @@ impl WallSection {
         };
         let pull = pull.unwrap_or(outward);
         Some((Plane::from_normal(origin, pull)?, pull))
+    }
+}
+
+/// Whether the sides of a drafted wall meet somewhere on it. The wall is `thickness` wide at the
+/// plane its sides turn about, reaches `levels` along the pull from there, least and greatest, and
+/// each side leans in by `angle` along the pull.
+#[must_use]
+pub fn drafted_wall_closes(thickness: f64, levels: [f64; 2], angle: f64) -> bool {
+    levels
+        .iter()
+        .any(|level| 2.0 * level * angle.det_tan() >= thickness)
+}
+
+/// The most stations [`wall_rays`] looks at along one run.
+const MAX_STATIONS: usize = 400;
+
+/// How far to each side of its middle [`wall_rays`] looks across a wall, as a share of the
+/// thickness: just inside its sides, so a wall flush with the side of a part meets the part.
+const ACROSS: f64 = 0.49;
+
+/// Where to look from for what a wall grows onto: along the middle of its `run` at most half the
+/// `thickness` apart, and at each station near both of its sides too. No station is at an end of
+/// the run or at a corner of it. Where the run goes along `growth` only its middle is looked from.
+#[must_use]
+pub fn wall_rays(run: &[Vec3], growth: Vec3, thickness: f64) -> Vec<Vec3> {
+    let length: f64 = run.windows(2).map(|w| (w[1] - w[0]).len()).sum();
+    if !(length.is_finite() && length > 0.0 && thickness.is_finite() && thickness > 0.0) {
+        return Vec::new();
+    }
+    let spacing = (thickness / 2.0).max(length / MAX_STATIONS as f64);
+    let mut out = Vec::new();
+    for w in run.windows(2) {
+        let step = w[1] - w[0];
+        let stations = (step.len() / spacing).ceil().max(1.0);
+        let across = step
+            .cross(growth)
+            .normalized()
+            .map(|a| a * (ACROSS * thickness));
+        for k in 0..stations as usize {
+            let at = w[0] + step * ((k as f64 + 0.5) / stations);
+            out.push(at);
+            out.extend(across.into_iter().flat_map(|a| [at + a, at - a]));
+        }
+    }
+    out
+}
+
+/// What a ray from a wall ([`wall_rays`]) meets first.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WallContact {
+    /// The point it meets.
+    pub at: Vec3,
+    /// The unit normal of the face there, where that face is flat.
+    pub flat: Option<Vec3>,
+}
+
+/// What a wall stands on ([`wall_foot`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum WallFoot {
+    /// One flat level square to the pull, with a point on it.
+    Level(Vec3),
+    /// Flat faces square to the pull at more than one level.
+    Steps,
+    /// No flat face square to the pull, or the wall goes on past it onto another face.
+    Uneven,
+    /// Nothing.
+    Missed,
+}
+
+/// How far from square to the pull, in radians, a flat face [`wall_foot`] takes may be.
+const SQUARE: f64 = 1e-7;
+
+/// The level across `pull` a wall growing along `growth` stands on, from what its rays met. Only a
+/// flat face square to the pull has one: the section of a drafted wall there is the same all along
+/// it. Faces beside it that the wall runs into sooner (the sides of a pocket, the rounds at its
+/// floor) don't count. Levels within `tol` of each other are one.
+#[must_use]
+pub fn wall_foot(contacts: &[WallContact], growth: Vec3, pull: Vec3, tol: f64) -> WallFoot {
+    let Some(first) = contacts.first() else {
+        return WallFoot::Missed;
+    };
+    let Some(axis) = pull.normalized() else {
+        return WallFoot::Uneven;
+    };
+    // Along the pull, the way the wall grows.
+    let onward = if axis.dot(growth) < 0.0 { -axis } else { axis };
+    let depth = |c: &WallContact| (c.at - first.at).dot(onward);
+    let square = |c: &&WallContact| {
+        c.flat
+            .is_some_and(|n| n.cross(axis).len() <= SQUARE * n.len())
+    };
+    let Some(foot) = contacts
+        .iter()
+        .filter(square)
+        .max_by(|a, b| depth(a).total_cmp(&depth(b)))
+    else {
+        return WallFoot::Uneven;
+    };
+    let level = depth(foot);
+    if contacts
+        .iter()
+        .filter(square)
+        .any(|c| level - depth(c) > tol)
+    {
+        WallFoot::Steps
+    } else if contacts.iter().any(|c| depth(c) - level > tol) {
+        WallFoot::Uneven
+    } else {
+        WallFoot::Level(foot.at)
     }
 }
 
@@ -179,5 +288,84 @@ mod tests {
             .unwrap();
         assert_eq!(profile.origin, plane.origin);
         assert_eq!(pull, Vec3::Y);
+    }
+
+    /// 2 mm wide with 2° on each side, the sides meet 1 / tan(2°) = 28.636 mm along the pull, or
+    /// against it with -2°.
+    #[test]
+    fn a_drafted_wall_closes_where_its_sides_meet() {
+        let angle = 2.0_f64.to_radians();
+        for (levels, sign, closes) in [
+            ([-1.0, 28.6], 1.0, false),
+            ([-1.0, 28.7], 1.0, true),
+            ([-40.0, 0.0], 1.0, false),
+            ([-28.6, 40.0], -1.0, false),
+            ([-28.7, 0.0], -1.0, true),
+            ([-500.0, 500.0], 0.0, false),
+        ] {
+            assert_eq!(
+                drafted_wall_closes(2.0, levels, sign * angle),
+                closes,
+                "{levels:?} {sign}"
+            );
+        }
+    }
+
+    /// 20 mm along X and 2 mm thick, growing down: 20 stations 1 mm apart, the first and last half
+    /// a millimetre from the ends, each with its middle and 0.98 mm to both sides along Y.
+    #[test]
+    fn wall_rays_look_across_the_thickness_and_leave_out_the_ends() {
+        let run = [Vec3::new(10.0, 5.0, 15.0), Vec3::new(30.0, 5.0, 15.0)];
+        let rays = wall_rays(&run, -Vec3::Z, 2.0);
+        assert_eq!(rays.len(), 60);
+        for (i, station) in rays.chunks(3).enumerate() {
+            let x = 10.5 + i as f64;
+            for (at, y) in station.iter().zip([5.0, 5.98, 4.02]) {
+                assert!((*at - Vec3::new(x, y, 15.0)).len() < 1e-12, "{at:?}");
+            }
+        }
+        // A run along the growth has no side to look from; no run or thickness has no station.
+        assert_eq!(wall_rays(&run, Vec3::X, 2.0).len(), 20);
+        assert!(wall_rays(&run[..1], -Vec3::Z, 2.0).is_empty());
+        assert!(wall_rays(&run, -Vec3::Z, 0.0).is_empty());
+        assert!(wall_rays(&run, -Vec3::Z, f64::NAN).is_empty());
+        // However long the run, the stations are limited.
+        let long = [Vec3::ZERO, Vec3::new(1e6, 0.0, 0.0)];
+        assert_eq!(wall_rays(&long, -Vec3::Z, 2.0).len(), 1200);
+    }
+
+    #[test]
+    fn a_wall_stands_on_the_one_flat_level_square_to_its_pull() {
+        let on = |x: f64, z: f64, flat: Option<Vec3>| WallContact {
+            at: Vec3::new(x, 0.0, z),
+            flat,
+        };
+        let foot = |contacts: &[WallContact]| wall_foot(contacts, -Vec3::Z, Vec3::Z * 3.0, 1e-6);
+        let floor = [on(1.0, 5.0, Some(Vec3::Z)), on(2.0, 5.0, Some(-Vec3::Z))];
+        let with = |more: WallContact| [floor[0], more, floor[1]];
+        let leaning = Vec3::new(0.6, 0.0, 0.8);
+        assert_eq!(foot(&[]), WallFoot::Missed);
+        assert!(matches!(foot(&floor), WallFoot::Level(p) if p.z == 5.0));
+        // The side of a pocket and the round at its floor are met before the floor.
+        assert!(
+            matches!(foot(&with(on(0.5, 9.0, Some(leaning)))), WallFoot::Level(p) if p.z == 5.0)
+        );
+        assert!(matches!(foot(&with(on(0.5, 5.4, None))), WallFoot::Level(p) if p.z == 5.0));
+        // A step up or down, a slope on past the floor, and no flat face at all.
+        assert_eq!(foot(&with(on(0.5, 8.0, Some(Vec3::Z)))), WallFoot::Steps);
+        assert_eq!(foot(&with(on(0.5, 2.0, Some(Vec3::Z)))), WallFoot::Steps);
+        assert_eq!(foot(&with(on(0.5, 4.0, Some(leaning)))), WallFoot::Uneven);
+        assert_eq!(foot(&[on(0.0, 5.0, None)]), WallFoot::Uneven);
+        assert_eq!(foot(&[on(0.0, 5.0, Some(leaning))]), WallFoot::Uneven);
+        // Growing the other way, the farther face is the higher one, whichever way the pull points.
+        for pull in [Vec3::Z, -Vec3::Z] {
+            let up = |more| wall_foot(&with(more), Vec3::Z, pull, 1e-6);
+            assert!(matches!(up(on(0.5, 4.0, None)), WallFoot::Level(p) if p.z == 5.0));
+            assert_eq!(up(on(0.5, 6.0, None)), WallFoot::Uneven);
+        }
+        assert_eq!(
+            wall_foot(&floor, -Vec3::Z, Vec3::ZERO, 1e-6),
+            WallFoot::Uneven
+        );
     }
 }

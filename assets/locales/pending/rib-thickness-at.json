@@ -1,0 +1,34 @@
+{
+  "ar": {
+    "ui.rib.supporting_face": "وجه الاستناد",
+    "ui.rib.thickness_at": "مرجع السماكة"
+  },
+  "de": {
+    "ui.rib.supporting_face": "Tragende Fläche",
+    "ui.rib.thickness_at": "Dicke bezogen auf"
+  },
+  "en": {
+    "ui.rib.supporting_face": "Supporting face",
+    "ui.rib.thickness_at": "Thickness at"
+  },
+  "he": {
+    "ui.rib.supporting_face": "הפאה התומכת",
+    "ui.rib.thickness_at": "ייחוס העובי"
+  },
+  "ja": {
+    "ui.rib.supporting_face": "支持面",
+    "ui.rib.thickness_at": "厚さの基準"
+  },
+  "ko": {
+    "ui.rib.supporting_face": "지지면",
+    "ui.rib.thickness_at": "두께 기준"
+  },
+  "vi": {
+    "ui.rib.supporting_face": "Mặt đỡ",
+    "ui.rib.thickness_at": "Độ dày tính tại"
+  },
+  "zh": {
+    "ui.rib.supporting_face": "支撑面",
+    "ui.rib.thickness_at": "厚度基准"
+  }
+}

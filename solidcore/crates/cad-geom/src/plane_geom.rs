@@ -40,6 +40,12 @@ impl DirectedWall {
         })
     }
 
+    /// The drawn segment, where the wall starts.
+    #[must_use]
+    pub fn run(&self) -> [Vec3; 2] {
+        [self.plane.origin, self.plane.to_world(self.end)]
+    }
+
     /// Draft about the original sketch line, against the specified travel.
     #[must_use]
     pub fn draft_section(&self) -> crate::extrude::WallSection {
