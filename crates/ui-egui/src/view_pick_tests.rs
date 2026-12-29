@@ -939,6 +939,64 @@ fn a_balls_seam_ending_on_a_rim_is_no_vertex_of_it() {
     }
 }
 
+/// Seen along an edge, both its ends are drawn in one place: the corner picked is the one nearer the
+/// eye, whichever the body's edges or the design's bodies list first. The pointer is just off the
+/// outline, where no face hides the farther corner.
+#[test]
+fn of_two_corners_drawn_in_one_place_the_nearer_the_eye_is_picked() {
+    use crate::viewport::{Hit, pick as mouse_pick, projection};
+    use solidcraft_engine::geom::prelude::*;
+    use std::f64::consts::{FRAC_PI_2, PI};
+    let rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(600.0, 600.0));
+    let corner_at = |h: &Harness, corner: Vec3, middle: Vec3| {
+        let proj = projection(&h.app, rect);
+        let (at, middle) = (proj.to_screen(corner).unwrap(), proj.to_screen(middle).unwrap());
+        match mouse_pick(&h.app, &proj, at + (at - middle).normalized() * 0.53).first() {
+            Some(Hit::Vertex { point, .. }) => *point,
+            other => panic!("the corner at {corner:?}: {other:?}"),
+        }
+    };
+
+    // The box 0..10 from its six sides: `eye` points from the box to the eye.
+    let mut h = top_view();
+    let sides = [
+        ([0.0, 0.0, 1.0], 0.0, FRAC_PI_2),
+        ([0.0, 0.0, -1.0], 0.0, -FRAC_PI_2),
+        ([1.0, 0.0, 0.0], -FRAC_PI_2, 0.0),
+        ([-1.0, 0.0, 0.0], FRAC_PI_2, 0.0),
+        ([0.0, 1.0, 0.0], PI, 0.0),
+        ([0.0, -1.0, 0.0], 0.0, 0.0),
+    ];
+    let middle = Vec3::new(5.0, 5.0, 5.0);
+    let corners: Vec<Vec3> = (0..8).map(|i| Vec3::new(f64::from(i & 1), f64::from((i >> 1) & 1), f64::from(i >> 2)) * 10.0).collect();
+    for ([x, y, z], yaw, pitch) in sides {
+        let eye = Vec3::new(x, y, z);
+        (h.app.cam.yaw, h.app.cam.pitch) = (yaw, pitch);
+        assert!(h.app.cam.back().dist(eye) < 1e-9, "the view from {eye:?}");
+        for near in corners.iter().filter(|c| (**c - middle).dot(eye) > 0.0) {
+            let got = corner_at(&h, *near, middle);
+            assert!(got.dist(*near) < 1e-6, "seen from {eye:?}: {got:?}, not {near:?}");
+        }
+    }
+
+    // A second box moved by 10 (1, 2, 2), seen along that direction: each corner of one is drawn
+    // where the same corner of the other is. From either side the box in front has it.
+    let shift = Vec3::new(10.0, 20.0, 20.0);
+    h.call("engine.execute", json!({"command": "solid.box", "params": {"length": 10, "width": 10, "height": 10, "corner": [10, 20, 20]}}));
+    h.settle();
+    let (yaw, pitch) = (cad_geom::det::atan2(-1.0, -2.0), cad_geom::det::asin(2.0 / 3.0));
+    for (yaw, pitch, front) in [(yaw, pitch, shift), (yaw + PI, -pitch, Vec3::ZERO)] {
+        (h.app.cam.yaw, h.app.cam.pitch) = (yaw, pitch);
+        assert!(h.app.cam.back().dot(front - (shift - front)) > 29.9, "the box in front is nearer the eye");
+        // The first and the last corner are drawn inside the outline.
+        for corner in &corners[1..7] {
+            let near = *corner + front;
+            let got = corner_at(&h, near, middle + front);
+            assert!(got.dist(near) < 1e-6, "seen along the shift: {got:?}, not {near:?}");
+        }
+    }
+}
+
 /// #23999: a disabled placement's faces let a click through to an enabled part behind them, and
 /// are picked as any face where nothing enabled is behind; its edges and vertices stay pickable in
 /// front of the enabled part, so a sketch or a reference can snap to them. `view.pick` agrees.
