@@ -2391,7 +2391,8 @@ fn up_to(
 ) -> Result<Body> {
     match up_to_with(body, at, picked, tool, mode, neighbours) {
         Err(e) if !neighbours && !halts(&e) => {
-            let out = up_to_with(body, at, picked, tool, mode, true).map_err(|again| if halts(&again) { again } else { e })?;
+            // refused with the neighbours lengthened too: that refusal, as `neighbours: true` says it
+            let out = up_to_with(body, at, picked, tool, mode, true)?;
             notes.push(not_square_up_to());
             Ok(out)
         }
@@ -2782,7 +2783,8 @@ fn up_to_body(
 ) -> Result<(Body, Vec<usize>)> {
     match up_to_body_with(body, at, picked, target, mode, neighbours) {
         Err(e) if !neighbours && !halts(&e) => {
-            let out = up_to_body_with(body, at, picked, target, mode, true).map_err(|again| if halts(&again) { again } else { e })?;
+            // refused with the neighbours lengthened too: that refusal, as `neighbours: true` says it
+            let out = up_to_body_with(body, at, picked, target, mode, true)?;
             notes.push(not_square_up_to());
             Ok(out)
         }
@@ -7018,61 +7020,65 @@ mod tests {
         assert!(matches!(notes.as_slice(), [ExtendNote::SquareSidesNotBuilt { why }] if why.starts_with("here (")), "{notes:?}");
     }
 
-    /// #32057 up to a plane that cuts the sheet as it was too: the step (0, 0), (−15.6578, 36.8081),
-    /// (−30.381, 30.5449), (−22.5521, 12.1409), (−36.2604, 3.8897), (−29.4464, −12.5262), 940.62779 mm²,
-    /// its edge from (−30.381, 30.5449) to (−22.5521, 12.1409), 19.99997 long, extended with its sides
-    /// square to it up to the plane through (−37.508965, 16.645553) of normal (−0.920201, −0.391446),
-    /// parallel to the edge and 12 out (the corner at (−22.5521, 12.1409) is 262°: its wall leans
-    /// away, and a side is added). The plane also cuts off the sheet's far tip, at 3.844 and 4 past
-    /// it: 70.74745 mm² by the shoelace formula on the sheet cut at the plane. Kept, the piece the
-    /// edge lies in: 940.62779 − 70.74745 + 19.99997 · 12 = 1109.88001 mm², not the tip alone.
+    /// The turned step of #32057's up-to cases: (0, 0), (−15.6578, 36.8081), (−30.381, 30.5449),
+    /// (−22.5521, 12.1409), (−36.2604, 3.8897), (−29.4464, −12.5262), 940.62779 mm², its edge from
+    /// (−30.381, 30.5449) to (−22.5521, 12.1409) 19.99997 long, with a corner of 262° at its end
+    /// whose wall leans away from it.
+    fn turned_step() -> Body {
+        quad(&[(0.0, 0.0), (-15.6578, 36.8081), (-30.381, 30.5449), (-22.5521, 12.1409), (-36.2604, 3.8897), (-29.4464, -12.5262)], 1.0)
+    }
+
+    /// #32057, up to a plane with the sides square to the edge, where the plane cuts only the
+    /// extension: the turned step's edge up to the plane parallel to it 16.5 out, through
+    /// (−30.381, 30.5449) + 16.5 · (−0.920201, −0.391446) = (−45.564321, 24.086049), of normal
+    /// (−0.920201, −0.391446). The sheet reaches at most 16 out (the far tip, beside the band:
+    /// 22.2 and 40 along the edge from its start, past its 20), so the plane misses it. A side is
+    /// added at each end (the corner at the start turns inward, the wall at the end leans away):
+    /// 940.62779 + 19.99997 · 16.5 = 1270.62733 mm², with no note.
     #[test]
-    fn sides_square_to_the_edge_up_to_a_plane_keep_the_piece_of_the_edge() {
-        let sheet = quad(&[(0.0, 0.0), (-15.6578, 36.8081), (-30.381, 30.5449), (-22.5521, 12.1409), (-36.2604, 3.8897), (-29.4464, -12.5262)], 1.0);
+    fn sides_square_to_the_edge_up_to_a_plane_that_cuts_only_the_extension() {
+        let sheet = turned_step();
         assert!(rel(area(&sheet), 940.62778941) < 1e-9, "{}", area(&sheet));
         let at = [Vec3::new(-26.46655, 21.3429, 0.0)];
         let plane = SplitTool::Plane(
-            Plane::from_normal(Vec3::new(-37.50896530466019, 16.64555348953194, 0.0), Vec3::new(-0.9202012753883491, -0.391445542539005, 0.0))
+            Plane::from_normal(Vec3::new(-45.56432104390776, 24.086048548106415, 0.0), Vec3::new(-0.9202012753883491, -0.391445542539005, 0.0))
                 .unwrap(),
         );
         let (out, notes) = extend_surface_noted(&sheet, &at, &with(ExtendMode::Natural, ExtendLimit::UpTo(&plane), false)).unwrap();
-        assert!(rel(area(&out), 1109.88000718) < 1e-7, "{}", area(&out));
+        assert!(rel(area(&out), 1270.62733203) < 1e-7, "{}", area(&out));
         assert!(notes.is_empty(), "{notes:?}");
     }
 
-    /// #32057 up to a target where no length builds the sides square, or only a shorter one than
-    /// the search tries first. The leaning wall of
-    /// [`sides_square_to_the_edge_over_a_leaning_neighbour_lengthen_and_say_so`] up to the plane
-    /// y = 60: the neighbours are lengthened, as with `neighbours: true`, and a note says so; the
-    /// plane cuts the sheet as it was too, so below it are 100 · 40 + (50 + 53) / 2 · 20 = 5030
-    /// mm² of the sheet and (50 + 47) / 2 · 20 = 970 of the extension, 6000 mm². Up to a block
-    /// y 60 to 70 across the sheet itself, refused as with `neighbours: true`. The square step (0, 0),
-    /// (100, 0), (100, 40), (50, 40), (50, 80), (0, 80) up to y = 75: the first strip, 1.25 · 35 =
-    /// 43.75 long, uses up the 40 long wall, so it is too far and a shorter one is built, its wall
-    /// shortened; cut at y = 75: 100 · 40 + 50 · 35 + 50 · 35 = 7500 mm², square, with no note.
+    /// #32057, up to a target that also cuts off another part of the sheet: refused with the
+    /// sides square to the edge as with the neighbours lengthened (#43430), for the same reason.
+    /// The turned step up to the plane parallel to its edge 12 out, through (−37.508965, 16.645553):
+    /// it also cuts off the far tip, 3.844 and 4 past it. The leaning wall (0, 0), (100, 0),
+    /// (100, 40), (50, 40), (56, 80), (0, 80), its edge at y = 40, up to y = 60: the sheet runs on
+    /// above it to y = 80 (and up to a block y 60 to 70 across the sheet: refused too). The
+    /// square step, (50, 80) in place of (56, 80), up to y = 75: its left part runs on to y = 80.
     #[test]
-    fn sides_square_to_the_edge_up_to_a_target_lengthen_or_shorten() {
+    fn sides_square_to_the_edge_up_to_a_target_that_cuts_off_another_part_are_refused() {
+        let plane = |o: Vec3, n: Vec3| SplitTool::Plane(Plane::from_normal(o, n).unwrap());
+        let refused_both_ways = |sheet: &Body, at: Vec3, tool: &SplitTool| {
+            let off = extend_surface(sheet, &[at], &with(ExtendMode::Natural, ExtendLimit::UpTo(tool), false)).unwrap_err().to_string();
+            let on = extend_surface(sheet, &[at], &with(ExtendMode::Natural, ExtendLimit::UpTo(tool), true)).unwrap_err().to_string();
+            assert!(off.contains(CUTS_ANOTHER_PART), "{off}");
+            assert_eq!(off, on);
+        };
+        let tip = plane(Vec3::new(-37.50896530466019, 16.64555348953194, 0.0), Vec3::new(-0.9202012753883491, -0.391445542539005, 0.0));
+        refused_both_ways(&turned_step(), Vec3::new(-26.46655, 21.3429, 0.0), &tip);
+
+        let at = Vec3::new(75.0, 40.0, 0.0);
         let leaning = quad(&[(0.0, 0.0), (100.0, 0.0), (100.0, 40.0), (50.0, 40.0), (56.0, 80.0), (0.0, 80.0)], 1.0);
-        let at = [Vec3::new(75.0, 40.0, 0.0)];
-        let y = |v: f64| SplitTool::Plane(Plane::from_normal(Vec3::new(0.0, v, 0.0), Vec3::Y).unwrap());
-        let not_square = vec![ExtendNote::SquareSidesNotBuilt { why: "up to this target".to_string() }];
-        let y60 = y(60.0);
-        let (out, notes) = extend_surface_noted(&leaning, &at, &with(ExtendMode::Natural, ExtendLimit::UpTo(&y60), false)).unwrap();
-        assert!(rel(area(&out), 6000.0) < 1e-9, "{}", area(&out));
-        assert_eq!(notes, not_square);
-        let on = extend_surface(&leaning, &at, &with(ExtendMode::Natural, ExtendLimit::UpTo(&y60), true)).unwrap();
-        assert!(rel(area(&on), 6000.0) < 1e-9, "{}", area(&on));
-        // a block y 60 to 70 across the sheet itself, which runs into it: refused with the
-        // neighbours lengthened too, so not built with them square either
+        let y60 = plane(Vec3::new(0.0, 60.0, 0.0), Vec3::Y);
+        refused_both_ways(&leaning, at, &y60);
         let block = crate::box_solid(Vec3::new(-10.0, 60.0, -5.0), Vec3::new(110.0, 70.0, 5.0)).unwrap();
-        assert!(extend_surface(&leaning, &at, &with(ExtendMode::Natural, ExtendLimit::UpToBody(&block), true)).is_err());
-        assert!(extend_surface(&leaning, &at, &with(ExtendMode::Natural, ExtendLimit::UpToBody(&block), false)).is_err());
+        assert!(extend_surface(&leaning, &[at], &with(ExtendMode::Natural, ExtendLimit::UpToBody(&block), true)).is_err());
+        assert!(extend_surface(&leaning, &[at], &with(ExtendMode::Natural, ExtendLimit::UpToBody(&block), false)).is_err());
 
         let step = quad(&[(0.0, 0.0), (100.0, 0.0), (100.0, 40.0), (50.0, 40.0), (50.0, 80.0), (0.0, 80.0)], 1.0);
-        let y75 = y(75.0);
-        let (out, notes) = extend_surface_noted(&step, &at, &with(ExtendMode::Natural, ExtendLimit::UpTo(&y75), false)).unwrap();
-        assert!(rel(area(&out), 7500.0) < 1e-9, "{}", area(&out));
-        assert!(notes.is_empty(), "{notes:?}");
+        let y75 = plane(Vec3::new(0.0, 75.0, 0.0), Vec3::Y);
+        refused_both_ways(&step, at, &y75);
     }
 
     /// Up to a target the long strip would fold before or reach only far out: the cylinder strip's
