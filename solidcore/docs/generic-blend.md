@@ -740,6 +740,22 @@ a smooth edge that ends on the round's own edge, at the end's vertex, where the 
 no edge with the end face. Tests: `solidcore-ops/tests/tangent_rollover.rs`, module
 `seam_beside_a_slanted_end`.
 
+**An End whose end face runs on into the next face.** A slot through a plate and the wall on it, the
+wall's upright edge rounded: the plate's top S closes to a point between the slot's rim and the foot
+of the upright's round F, and F runs on smoothly into the wall H. A round of the rim that is wide
+enough passes the far end W of F's foot on S, and its rail ends on H's foot, so no one face holds
+the End. F and H are one smooth surface along their seam. The rib runs on F from the tangent end
+(§3.1) to the point where the round cuts the seam's line run on past W, and on H from there to
+the rail's end; the cap is one face on each, split along that line. The point is in closed form: the
+round of a straight edge between two planes is a cylinder, which a line meets in a quadratic. Which
+End it is is read before the trace: W lies on the strip of S the round takes off, by more than the
+corner's tolerance (`fillet_corner/topology/nx1_end/run_on.rs`). At a cusp the Roll-over's second pass
+then runs on along both ribs. Not built: a round of a curved edge or on curved faces, a varying
+radius, a curved seam, and an End whose other rail passes an edge of its own face before it reaches
+the end face. Tests: `solidcore-ops/tests/blend.rs`
+`a_slot_rim_round_ends_on_the_upright_s_round_and_then_on_the_wall` and
+`a_foot_round_follows_a_slot_rim_round_that_ends_on_the_wall`.
+
 **An End at the sharp closing corner of a wall.** The trace runs on past both ends of its edge. Along
 the rim of one wall that closes on itself in a sharp corner it runs round again, so the round and
 its rail pass that corner twice, a whole turn apart and equally near it. An end there is not
