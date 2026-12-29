@@ -290,6 +290,11 @@ A finished sketch curve uses its sketch plane, even for an open line. In its rig
 frames the whole sketch. A spatial curve without a known plane has no single viewing direction.
 Repeat to flip sides while keeping scale and projection.
 
+To choose which side is at the top of the screen, pick a flat face or a straight edge second:
+click the face to look at, then **Ctrl**-click the one for the top. The second face's outside
+points up, or the edge runs upwards, also after the view flips. A second pick that points
+straight at you or away from you changes nothing, and neither do further picks.
+
 With **SolidWorks (Middle orbit, Shift zoom)**, right-click a planar face, supported
 edge or finished sketch curve and choose **Normal to Selection** to use Look At.
 Picking **SolidWorks (Middle orbit, Shift zoom)** turns **Right drag orbits** off and sets

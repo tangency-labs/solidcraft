@@ -1,5 +1,6 @@
 //! Stateless camera commands shared by the view navigators and programmatic callers.
 use cad_geom::det::DetMath;
+use cad_geom::vector::{directions_aligned, with_sense_of};
 use serde_json::{Value, json};
 use solidcraft_geom::prelude::*;
 use solidcraft_viewport::{Camera, StandardView};
@@ -229,7 +230,7 @@ CommandSpec::new("view.normal_to", "Normal to Selection", crate::checked!("view.
         .enabled(|s| normal_target(s).map(|_| ()).ok_or_else(|| NORMAL_TO_NEEDS.into()))
         .contract(&NORMAL_TO_CONTRACT)
         .output(output_schema_for::<NormalToReply>)
-        .params("camera?: Camera (default: current session camera or home view) → camera; look along a straight edge or normal to a planar edge, flat face, cut face of a section, plane, finished sketch curve or profile; use the first supported pick and aim at the circle center for rims and arcs; section?: a plane's id in the Section Analysis, hidden or not, or a saved section's name (its first plane), faced from its open side instead of the selection and centered on what it cuts (`cuts`: whether it cuts a visible body; if not, the view keeps looking where it did); repeat while aligned to flip the side; preserves scale and projection"),
+        .params("camera?: Camera (default: current session camera or home view) → camera; look along a straight edge or normal to a planar edge, flat face, cut face of a section, plane, finished sketch curve or profile; use the first supported pick and aim at the circle center for rims and arcs; a flat face or straight edge picked right after it sets the top of the view: the face's outward normal or the edge's direction points up on the screen, on both sides (ignored when it runs along the view); section?: a plane's id in the Section Analysis, hidden or not, or a saved section's name (its first plane), faced from its open side instead of the selection and centered on what it cuts (`cuts`: whether it cuts a visible body; if not, the view keeps looking where it did); repeat while aligned to flip the side; preserves scale and projection"),
 CommandSpec::new("view.front", "Front View", crate::checked!("view.front", front)).icon("view_front").noundo().key("Ctrl+1").contract(&STANDARD_VIEW_CONTRACT).output(output_schema_for::<CameraReply>).params(STANDARD_PARAMS),
 CommandSpec::new("view.back", "Back View", crate::checked!("view.back", back)).icon("view_back").noundo().key("Ctrl+2").contract(&STANDARD_VIEW_CONTRACT).output(output_schema_for::<CameraReply>).params(STANDARD_PARAMS),
 CommandSpec::new("view.left", "Left View", crate::checked!("view.left", left)).icon("view_left").noundo().key("Ctrl+3").contract(&STANDARD_VIEW_CONTRACT).output(output_schema_for::<CameraReply>).params(STANDARD_PARAMS),
@@ -322,9 +323,51 @@ fn turn_to(s: &mut Session, p: &Value, cmd: &str) -> Result<Value> {
 const NORMAL_TO_NEEDS: &str =
     "select a planar face, a cut face of a section, a plane, a straight or planar edge, or a finished sketch curve or profile";
 
-fn normal_target(s: &Session) -> Option<(cad_values::Vec3, cad_values::Vec3)> {
+/// The cosine from which a second pick runs along the view: within 1e-5 of a radian.
+const ALONG_VIEW: f64 = 1.0 - 5e-11;
+
+/// The point and normal Look At uses, and how many picks into the selection it found them.
+fn normal_target(s: &Session) -> Option<(usize, cad_values::Vec3, cad_values::Vec3)> {
+    s.selection.iter().enumerate().find_map(|(at, pick)| pick_target(s, pick).map(|(point, normal)| (at, point, normal)))
+}
+
+/// Where the pick after the one Look At faces puts the top of the screen (#38905): the way a flat
+/// face looks, or a straight edge runs. An edge runs both ways (`true`). Any other pick there,
+/// and every later one, says nothing.
+fn top_pick(s: &Session, faced: usize) -> Option<(cad_values::Vec3, bool)> {
     let state = s.world_state().ok()?;
-    s.selection.iter().find_map(|selection| match selection {
+    match s.selection.get(faced.checked_add(1)?)? {
+        Sel::Face { body, index, .. } => Some((state.body(body)?.body.planar_face(*index)?.normal(), false)),
+        Sel::Edge { body, index, .. } if s.active_sketch.is_none() => {
+            let (_, direction) = solidcraft_kernel::datum::edge_line(&state.body(body)?.body, *index).ok()?;
+            Some((direction, true))
+        }
+        _ => None,
+    }
+}
+
+/// `cam` seen from `direction`, with the top the second pick asks for, else as Look At turns
+/// for one pick. Of the two ways an edge runs, the one that the shortest turn from `cam` brings
+/// nearer the top.
+fn facing(cam: &Camera, direction: cad_values::Vec3, top: Option<(cad_values::Vec3, bool)>) -> Camera {
+    top.and_then(|(up, either_way)| {
+        let up = if either_way {
+            // Flipping the side, or facing it already, keeps the top there is. A top view stops a
+            // hair short of vertical, so the shortest turn to its other side would tip it over.
+            let along = directions_aligned(cam.back().into(), direction.into(), 0.999, true);
+            let near = if along { cam.basis().1 } else { cam.turned_to(direction, false).basis().1 };
+            with_sense_of(up.into(), near.into(), 1e-24).map_or(up, cad_values::Vec3::from)
+        } else {
+            up
+        };
+        cam.looking_from_with_top(direction, up)
+    })
+    .unwrap_or_else(|| cam.looking_from(direction))
+}
+
+fn pick_target(s: &Session, selection: &Sel) -> Option<(cad_values::Vec3, cad_values::Vec3)> {
+    let state = s.world_state().ok()?;
+    match selection {
         Sel::Face { body, index, point } if point.is_finite() => {
             let plane = state.body(body)?.body.planar_face(*index)?;
             Some((*point, plane.normal()))
@@ -387,7 +430,7 @@ fn normal_target(s: &Session) -> Option<(cad_values::Vec3, cad_values::Vec3)> {
             Some((solved.plane.to_world(profile.centroid), solved.plane.normal()))
         }
         _ => None,
-    })
+    }
 }
 
 fn status_details(s: &mut Session, p: &Value) -> Result<Value> {
@@ -424,10 +467,15 @@ fn normal_to(s: &mut Session, p: &Value) -> Result<Value> {
         let looked_at = || cad_values::Plane::from_normal(c.origin, c.normal).map_or(cam.target, |on| on.to_world(on.to_local(cam.target)));
         (middle.unwrap_or_else(looked_at), c.normal)
     });
-    let (point, normal) = faced.or(picked).ok_or_else(|| bad(cmd, NORMAL_TO_NEEDS))?;
-    // Promoted from viewport::look_at_selection: asking again from the normal side flips it.
-    let direction = if cam.back().dot(normal) > 0.999 { -normal } else { normal };
-    let mut to = cam.looking_from(direction);
+    let (point, normal) = faced.or(picked.map(|(_, point, normal)| (point, normal))).ok_or_else(|| bad(cmd, NORMAL_TO_NEEDS))?;
+    // A second pick that runs along the view says nothing about its top.
+    let top = picked.and_then(|(at, ..)| top_pick(s, at)).filter(|(up, _)| !directions_aligned(normal.into(), (*up).into(), ALONG_VIEW, true));
+    let mut to = facing(&cam, normal, top);
+    // Promoted from viewport::look_at_selection: asking again from the normal side flips it. Where
+    // only the top changes, because a second pick was added, it turns the picture first.
+    if cam.back().dot(normal) > 0.999 && (top.is_none() || directions_aligned(cam.basis().1.into(), to.basis().1.into(), 0.999, false)) {
+        to = facing(&cam, -normal, top);
+    }
     to.target = point;
     s.camera = Some(to);
     typed_reply(cmd, NormalToReply { camera: to, cuts: section.map(|_| middle.is_some()), param_warnings: Vec::new() })
@@ -1124,6 +1172,146 @@ mod tests {
         }
         assert_eq!(s.doc.to_json(), document);
         assert_eq!(s.undo.len(), undo);
+    }
+
+    /// The world direction from the target to a mark 5 mm along `along`, as the screen shows it:
+    /// how far right and how far up.
+    fn on_screen(cam: &Camera, along: Vec3) -> [f64; 2] {
+        let mark = cam.target + along * 5.0;
+        let (x, y, _) = cam.to_screen(mark, 800.0, 600.0, 100.0).unwrap();
+        let (x0, y0, _) = cam.to_screen(cam.target, 800.0, 600.0, 100.0).unwrap();
+        let length = cad_geom::det::hypot(x - x0, y - y0);
+        [(x - x0) / length, (y0 - y) / length]
+    }
+
+    fn points_up(cam: &Camera, along: Vec3) {
+        let [right, up] = on_screen(cam, along);
+        assert!(right.abs() < 1e-6 && (up - 1.0).abs() < 1e-6, "{along:?} is at {right}, {up}: {cam:?}");
+    }
+
+    /// #38905: the block and the picks of the issue. The second face's outward normal points up
+    /// on the screen, from both sides, in either order, in parallel and in perspective.
+    #[test]
+    fn a_second_face_sets_the_top_of_normal_to_selection() {
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"corner":[15,0,0],"length":10,"width":10,"height":10,"body_name":"Block"})).unwrap();
+        let pick = |p: [f64; 3]| json!({"type":"face","body":"Block","point":p});
+        let (top, right) = ([20., 5., 10.], [25., 5., 5.]);
+        let (document, undo) = (s.doc.to_json(), s.undo.len());
+        for fov in [0.0, 0.6] {
+            for up_axis in [UpAxis::Z, UpAxis::Y] {
+                for (first, second, faces, up) in [(top, right, Vec3::Z, Vec3::X), (right, top, Vec3::X, Vec3::Z)] {
+                    s.execute("select.set", &json!({"items":[pick(first), pick(second)]})).unwrap();
+                    let selected = s.selection.clone();
+                    let cam = Camera { yaw: 0.3, pitch: 0.4, roll: 0.7, fov, distance: 123.0, up: up_axis, ..Default::default() };
+                    s.camera = Some(cam);
+                    for side in [faces, -faces, faces] {
+                        s.execute("view.normal_to", &json!({})).unwrap();
+                        let to = s.camera.unwrap();
+                        assert!(to.back().dist(side) < 2e-6);
+                        assert!(to.target.dist(Vec3::from(first)) < 1e-8, "aims at the first pick");
+                        assert_eq!((to.distance, to.fov, to.up), (cam.distance, cam.fov, cam.up));
+                        points_up(&to, up);
+                    }
+                    assert_eq!(s.selection, selected);
+                }
+            }
+        }
+        assert_eq!((s.doc.to_json(), s.undo.len()), (document, undo));
+    }
+
+    /// #38905: a sloping second face in a component turned 90 degrees about Z. Its normal's part in
+    /// the screen runs along world -X. A second face parallel to the first changes nothing, and a
+    /// third pick never sets the top in its place.
+    #[test]
+    fn a_sloping_second_face_of_a_turned_component_sets_the_top_and_a_parallel_one_does_not() {
+        let mut s = Session::default();
+        s.execute("component.create", &json!({"name":"Part","grounded":false})).unwrap();
+        s.execute("sketch.create", &json!({"plane":"YZ","name":"Side"})).unwrap();
+        s.execute("sketch.line", &json!({"points":[[0,0],[20,0],[20,5],[0,20],[-20,20],[-20,0],[0,0]]})).unwrap();
+        s.execute("sketch.finish", &json!({})).unwrap();
+        s.execute("solid.extrude", &json!({"sketch":"Side","distance":10})).unwrap();
+        s.execute("occurrence.move", &json!({"occurrence":"Part:1","axis":[0,0,1],"angle":"90 deg"})).unwrap();
+        let (body, flats) = {
+            let state = s.world_state().unwrap();
+            let body = state.bodies.first().unwrap();
+            let flats: Vec<(usize, Vec3, Vec3)> =
+                body.body.faces(0.01).unwrap().iter().map(|f| (f.index, f.centroid, f.plane_normal.unwrap())).collect();
+            (body.name.clone(), flats)
+        };
+        let face = |normal: Vec3| {
+            let (index, point, _) = *flats.iter().find(|(.., n)| n.dist(normal) < 1e-9).unwrap_or_else(|| panic!("{normal:?} in {flats:?}"));
+            Sel::Face { body: body.clone(), index, point }
+        };
+        let (top, bottom, slope) = (face(Vec3::Z), face(-Vec3::Z), face(Vec3::new(-0.6, 0.0, 0.8)));
+        let start = Camera { yaw: 2.0, pitch: 0.4, roll: 0.7, distance: 123.0, ..Default::default() };
+        let mut look = |selection: Vec<Sel>| {
+            s.selection = selection;
+            s.camera = Some(start);
+            [(); 2].map(|()| {
+                s.execute("view.normal_to", &json!({})).unwrap();
+                s.camera.unwrap()
+            })
+        };
+        for (view, side) in look(vec![top.clone(), slope.clone()]).iter().zip([Vec3::Z, -Vec3::Z]) {
+            assert!(view.back().dist(side) < 2e-6);
+            points_up(view, -Vec3::X);
+        }
+        let alone = look(vec![top.clone()]);
+        assert_eq!(look(vec![top.clone(), bottom.clone()]), alone);
+        assert_eq!(look(vec![top, bottom, slope]), alone);
+    }
+
+    /// #38905: a straight edge picked second runs up the screen, whichever way it is stored, with
+    /// the end up that is nearer the top already. Adding the second pick to a view that faces the
+    /// first turns the picture; only the next call flips the side.
+    #[test]
+    fn a_second_edge_runs_up_the_screen_and_the_first_call_after_adding_it_keeps_the_side() {
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length":40,"width":30,"height":20})).unwrap();
+        let (body, top) = {
+            let state = s.world_state().unwrap();
+            let body = state.bodies.first().unwrap();
+            let top = body.body.faces(0.01).unwrap().into_iter().find(|f| f.plane_normal.is_some_and(|n| n.dist(Vec3::Z) < 1e-9)).unwrap();
+            (body.name.clone(), top)
+        };
+        let edges: Vec<(usize, Vec3)> = {
+            let state = s.world_state().unwrap();
+            let shape = &state.body(&body).unwrap().body;
+            (0..12).filter_map(|i| solidcraft_kernel::datum::edge_line(shape, i).ok().map(|(_, along)| (i, along))).collect()
+        };
+        let face = Sel::Face { body: body.clone(), index: top.index, point: top.centroid };
+        let (mut across, mut along_the_view) = (0, 0);
+        for (index, along) in edges {
+            // Seen from above with Y up the screen, then with X.
+            for yaw in [0.3, 1.4] {
+                s.selection = vec![face.clone()];
+                s.camera = Some(Camera { yaw, pitch: 0.9, distance: 123.0, ..Default::default() });
+                s.execute("view.normal_to", &json!({})).unwrap();
+                let single = s.camera.unwrap();
+                assert!(single.back().dist(Vec3::Z) < 2e-6);
+                s.selection.push(Sel::Edge { body: body.clone(), index, point: top.centroid });
+                s.execute("view.normal_to", &json!({})).unwrap();
+                let first = s.camera.unwrap();
+                if along.z.abs() > 0.5 {
+                    assert!(first.back().dist(-Vec3::Z) < 2e-6, "an edge along the view sets no top, so the side flips");
+                    along_the_view += 1;
+                    continue;
+                }
+                let up = if first.basis().1.dot(along) < 0.0 { -along } else { along };
+                assert!(first.basis().1.dot(single.basis().1) > -1e-6, "the nearer end is up");
+                points_up(&first, up);
+                // The top already was there: the side flips at once. Else the picture turns first.
+                let kept = single.basis().1.dot(up) > 0.999;
+                assert!(first.back().dist(if kept { -Vec3::Z } else { Vec3::Z }) < 2e-6, "{along:?}");
+                s.execute("view.normal_to", &json!({})).unwrap();
+                let second = s.camera.unwrap();
+                assert!(second.back().dist(-first.back()) < 2e-6);
+                points_up(&second, up);
+                across += 1;
+            }
+        }
+        assert_eq!((across, along_the_view), (16, 8));
     }
 
     #[test]
