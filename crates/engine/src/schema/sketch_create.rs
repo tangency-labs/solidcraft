@@ -1817,7 +1817,7 @@ pub struct TextKeys {
     #[serde(default, deserialize_with = "text_color", skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "text_color_schema")]
     pub color: Option<Option<[u8; 3]>>,
-    /// An installed family's bold face. Default: false. When editing, kept when left out.
+    /// An installed family's bold face (without one, the letters are drawn heavier). Default: false. When editing, kept when left out.
     #[serde(default, deserialize_with = "text_bold", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "bool")]
     pub bold: Option<bool>,

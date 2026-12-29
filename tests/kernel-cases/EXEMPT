@@ -337,6 +337,7 @@ form.prototype.close              Forms editing and history in crates/engine/src
 form.prototype.commit             Forms finishing: matched_open_tools_cap_for_join_and_cut_and_reopen_without_changing_the_source_cage in crates/engine/src/cmd/forms_prototype.rs
 form.prototype.create             Forms primitives and editing in crates/engine/src/cmd/forms_prototype.rs
 form.prototype.detach_surface    Forms independent surface: independent_form_keeps_the_sculpt_and_unlocks_topology_without_replacing_the_support in crates/engine/src/cmd/forms_prototype.rs
+form.prototype.edit_curve        Forms shaping: a_moved_handle_moves_the_chain_by_its_weights_in_one_undo_step in crates/engine/src/cmd/forms_prototype/edit_curve_tests.rs
 form.prototype.extrude_drag       Forms extrusion: surface_extrusion_targets_evaluated_caps_absolutely_and_preserves_one_history_action in crates/engine/src/cmd/forms_prototype.rs
 form.prototype.finish_options    Forms finishing and validation in crates/engine/src/cmd/forms_prototype.rs
 form.prototype.freeze            Forms freezing: frozen_points_hold_through_drags_and_a_drag_of_frozen_points_only_is_refused in crates/engine/src/cmd/forms_prototype/freeze_tests.rs
@@ -427,6 +428,7 @@ inspect.sweep_clearance           read-only query: tested in crates/engine/tests
 inspect.terminals                 read-only terminal faces: tested in crates/engine/src/cmd/terminals_tests.rs and solidcore-ops terminals_tests.rs
 inspect.thickness                 display analysis: shading, and a read-only query tested in crates/engine/src/cmd/surface_analysis.rs
 inspect.tolerance_stack           read-only 1D statistical tolerance stackup: tested in crates/engine/tests/unit/cmd/tolerance_stack_tests.rs
+inspect.undercuts                 read-only query: tested in crates/engine/tests/unit/cmd/undercuts_tests.rs, crates/engine/tests/unit/schema/undercuts_tests.rs and crates/feature-fabrication/tests/undercut.rs
 inspect.where_used                reads the link information of designs on disk, no geometry: crates/engine/src/cmd/where_used_tests.rs
 inspect.zebra                     display analysis: shading
 joint.dynamics                    URDF joint dynamics: no geometry built (crates/engine/src/cmd/urdf_tests.rs)
