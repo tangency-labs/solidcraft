@@ -234,11 +234,14 @@ pub fn between_rounds(a: Round, b: Round) -> [Reach; 2] {
     let along = apart.dot(a.axis);
     let across = apart - a.axis * along;
     // Whether `a` comes first by a rule that doesn't ask which was given first: the smaller does,
-    // else the lower one along the axis, else the one with the other in the `one_way` direction.
+    // else the lower one along the axis, else the one that starts (or then ends) lower, else the
+    // one with the other in the `one_way` direction.
     let first = if ra != rb {
         ra < rb
     } else if along.abs() > EPS {
         along > 0.0
+    } else if (a.lo, a.hi) != (b.lo, b.hi) {
+        (a.lo, a.hi) < (b.lo, b.hi)
     } else {
         one_way(across) == across
     };
@@ -267,7 +270,10 @@ pub fn between_rounds(a: Round, b: Round) -> [Reach; 2] {
     let back = way * -1.0;
     let nearest = if d >= ra + rb {
         pair(way, back, near)
-    } else if d <= ra - rb {
+    } else if d <= ra - rb && (ra != rb || !first) {
+        // Of one radius and about one axis, each lies within the other, and `way` is turned round
+        // when the two are exchanged: the one that comes first takes the branch below, which names
+        // the same side.
         pair(way, way, near)
     } else if d <= rb - ra {
         pair(back, back, near)
@@ -375,6 +381,39 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Two of radius 3 about one axis: the nearest points lie straight above each other, the
+    /// farthest across the axis, `√(6² + h²)` apart over the height `h` between the far ends, and
+    /// exchanging the two exchanges both pairs. Circles 9 apart; cylinders 0..10 and 4..30 high
+    /// (level where they overlap, 30 between the ends), 0..10 and 20..30 (10 and 30), and two about
+    /// one centre, 0..10 and -5..15 (15 either way). A circle and itself: one point, and 6.
+    #[test]
+    fn two_of_one_radius_about_one_axis_are_nearest_on_one_side() {
+        let about = |center: f64, lo: f64, hi: f64| Round {
+            lo: lo - center,
+            hi: hi - center,
+            ..circle([5.0, 7.0, center], 3.0)
+        };
+        for (a, b, near_by, height) in [
+            (about(0.0, 0.0, 0.0), about(9.0, 9.0, 9.0), 9.0, 9.0),
+            (about(5.0, 0.0, 10.0), about(17.0, 4.0, 30.0), 0.0, 30.0),
+            (about(5.0, 0.0, 10.0), about(25.0, 20.0, 30.0), 10.0, 30.0),
+            (about(5.0, 0.0, 10.0), about(5.0, -5.0, 15.0), 0.0, 15.0),
+        ] {
+            for (a, b) in [(a, b), (b, a), (a, b.turned()), (a.turned(), b)] {
+                let [near, far] = checked(a, b);
+                let side = near.to - near.from;
+                assert!(side.x.abs() < 1e-12 && side.y.abs() < 1e-12, "{near:?}");
+                assert!((near.distance() - near_by).abs() < 1e-12, "{near:?}");
+                let want = det::hypot(6.0, height);
+                assert!((far.distance() - want).abs() < 1e-12, "{far:?}");
+            }
+        }
+        let c = about(0.0, 0.0, 0.0);
+        let [near, far] = between_rounds(c, c);
+        assert!(near.from == near.to && on(&c, near.from), "{near:?}");
+        assert!((far.distance() - 6.0).abs() < 1e-12 && on(&c, far.from) && on(&c, far.to));
     }
 
     /// Two cylinders, 0..10 and 4..30 high, the second's axis the other way, 50 apart, radii 3

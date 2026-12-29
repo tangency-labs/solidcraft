@@ -379,6 +379,27 @@ fn circles_nearest_in_many_places_name_one_of_them() {
     }
 }
 
+/// Two circles of radius 3 about one axis, 9 above each other: 9 apart straight up, and at most
+/// √(6² + 9²) across the axis. The places named are the same whichever circle is picked first.
+#[test]
+fn equal_circles_above_each_other_name_the_same_places_in_both_orders() {
+    let mut s = Session::default();
+    let [low, high] = [0, 9].map(|z| {
+        let plane = json!({"origin": [0, 0, z], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]});
+        let sketch = run(&mut s, "sketch.create", json!({ "plane": plane }))["sketch"].clone();
+        let made = run(&mut s, "sketch.circle.center", json!({"center": [5, 7], "radius": 3}));
+        run(&mut s, "sketch.finish", json!({}));
+        json!({"type": "sketch_curve", "id": made["curves"][0], "sketch": sketch})
+    });
+    let (one, other) = (measure(&mut s, vec![low.clone(), high.clone()]), measure(&mut s, vec![high, low]));
+    let (from, to) = (at(&one, "from"), at(&one, "to"));
+    assert!(close(&one["min"], 9.0, 1e-9) && (to - from).dist(Vec3::new(0.0, 0.0, 9.0)) < 1e-9, "{one}");
+    assert!(close(&one["max"], 117f64.sqrt(), 1e-9), "{one}");
+    for (start, end) in [("from", "to"), ("max_from", "max_to")] {
+        assert!(at(&one, start).dist(at(&other, end)) < 1e-7 && at(&one, end).dist(at(&other, start)) < 1e-7, "{one}\n{other}");
+    }
+}
+
 /// An arc that ends before the places where its whole circle would be nearest and farthest is
 /// measured where it is: of radius 5 about (30, 40) from 90° to 150°, against the circle of
 /// radius 3 about the origin. Both places are its ends: (30 - 5 cos 30°, 42.5) and (30, 45).
