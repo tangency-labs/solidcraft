@@ -67,7 +67,10 @@ impl SweepOpts {
     /// `doc`'s unit.
     pub fn with_offsets(self, doc: &Document, start: Option<&Expr>, end: Option<&Expr>) -> SweepOpts {
         let shown = |e: Option<&Expr>| {
-            e.map_or_else(|| no_offset(doc), |e| crate::dialogs::shown_expr(e.as_str(), solidcraft_engine::doc::expr::Kind::Length))
+            e.map_or_else(
+                || crate::length_input::in_design_unit(doc, "0"),
+                |e| crate::dialogs::shown_expr(e.as_str(), solidcraft_engine::doc::expr::Kind::Length),
+            )
         };
         SweepOpts { start_offset: shown(start), end_offset: shown(end), ..self }
     }
@@ -105,15 +108,10 @@ impl SweepOpts {
     }
 }
 
-/// An offset field that means the sweep reaches that end of its path.
-fn no_offset(doc: &Document) -> String {
-    crate::length_input::in_design_unit(doc, "0")
-}
-
-/// The distances Sweep stops short of its path's ends, added to `p` where they are not 0.
-pub fn offset_params(doc: &Document, o: &SweepOpts, p: &mut Value) {
+/// The distances Sweep stops short of its path's ends, added to `p` where they are not a plain 0.
+pub fn offset_params(o: &SweepOpts, p: &mut Value) {
     for (key, value) in [("start_offset", o.start_offset.trim()), ("end_offset", o.end_offset.trim())] {
-        if !value.is_empty() && value != no_offset(doc) {
+        if !value.is_empty() && !crate::dialogs::literal_zero(value) {
             p[key] = json!(value);
         }
     }

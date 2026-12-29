@@ -314,6 +314,8 @@ pub(crate) fn fields<'a>(doc: &Document, kind: &'a mut crate::dialogs::Kind) -> 
         D::PathPattern { spacing, start, fraction: false, .. } => vec![spacing, start],
         D::PathPattern { spacing, .. } => vec![spacing],
         D::Pipe { diameter, wall, .. } => vec![diameter, wall],
+        // An emptied one is no distance and stays so.
+        D::Sweep { opts, .. } => [&mut opts.start_offset, &mut opts.end_offset].into_iter().filter(|v| !v.trim().is_empty()).collect(),
         D::Stock { margin } => vec![margin],
         // An empty Tab and Slot row stands for the command's default and stays so.
         D::TabSlot(t) => [&mut t.spacing, &mut t.tab_width, &mut t.end_distance, &mut t.clearance, &mut t.protrusion]

@@ -1643,9 +1643,11 @@ solid.split_face .plane<Plane>.origin<PointExpr3>.y LengthExpr
 solid.split_face .plane<Plane>.origin<PointExpr3>.z LengthExpr
 solid.split_face .plane<Plane>.origin<PointExpr3>[] LengthExpr
 solid.split_face .tool<ToolFace>.point Point3
+solid.sweep .end_offset LengthExpr
 solid.sweep .face Point3
 solid.sweep .path_edges<PathEdgePoints>[] Point3
 solid.sweep .profiles<Profiles>[].point Point2
+solid.sweep .start_offset LengthExpr
 solid.tab_slot .bit_diameter LengthExpr
 solid.tab_slot .clearance LengthExpr
 solid.tab_slot .end_distance LengthExpr

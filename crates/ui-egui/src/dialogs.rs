@@ -13074,7 +13074,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                 p["path"] = json!(path);
             }
             crate::dialogs_sweep::params(app, opts, sels(d, 2).first(), &[sels(d, 3), sels(d, 4)], &mut p)?;
-            crate::dialogs_sweep::offset_params(&app.session.doc, opts, &mut p);
+            crate::dialogs_sweep::offset_params(opts, &mut p);
             ("solid.sweep", p)
         }
         Kind::OffsetPlane { .. } => {

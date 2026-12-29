@@ -171,6 +171,26 @@ fn a_sweep_stops_short_of_its_paths_ends_from_the_dialog() {
     assert_eq!(stored(&h), [None, Some("10 mm".to_string())]);
 }
 
+/// The distances are lengths in the design's unit, as every other length field: in an inch design a
+/// bare 0.1 is 0.1 in, so the sweep starts 2.54 mm along. An emptied field is no distance.
+#[test]
+fn a_sweeps_distances_from_its_paths_ends_follow_the_design_unit() {
+    let mut h = Harness::new();
+    let sketch = setup(&mut h);
+    h.app.run("document.units", json!({"units":"in"})).unwrap();
+    let mut d = crate::dialogs::Dialog::for_command(&h.app, "solid.sweep").unwrap();
+    d.inputs[0].items = vec![Sel::Profile { sketch, index: 0 }];
+    d.inputs[1].items = vec![Sel::SketchCurve { id: "up".into(), sketch: None }];
+    let Kind::Sweep { opts, .. } = &mut d.kind else { panic!("{:?}", d.kind) };
+    assert_eq!((opts.start_offset.as_str(), opts.end_offset.as_str()), ("0 in", "0 in"));
+    (opts.start_offset, opts.end_offset) = ("0.1".into(), String::new());
+    let (command, params) = crate::dialogs::apply_commands(&h.app, &d).unwrap().remove(0);
+    assert!(params.get("end_offset").is_none(), "{params}");
+    h.app.session.execute(&command, &params).unwrap();
+    let bounds = solidcraft_engine::kernel::measure(&h.app.session.model.state().bodies[0].body).unwrap().bbox;
+    assert!((bounds.min.z - 2.54).abs() < 1e-6 && (bounds.max.z - 40.0).abs() < 1e-6, "{bounds:?}");
+}
+
 #[test]
 fn editing_sweeps_keeps_their_options() {
     let mut h = Harness::new();
