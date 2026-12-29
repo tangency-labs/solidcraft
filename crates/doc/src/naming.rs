@@ -150,6 +150,9 @@ pub(crate) fn retired_thicken_skins(b: &ModelBody) -> Option<Names> {
     crate::history_names::retired_skin_names(b, origin, b.names.lineage.as_deref()?)
 }
 
+/// Faces of a body with the sketch lines they were made from, and the motion from where those are drawn.
+pub(crate) type LinesUnder = (Vec<usize>, crate::Mat, Arc<crate::lineage::DrawnLines>);
+
 /// The lazily computed names of a body, shared by its clones.
 #[derive(Clone, Debug, Default)]
 pub struct NameCell {
@@ -166,6 +169,8 @@ pub struct NameCell {
     vertex_names: Arc<OnceLock<(solidcraft_kernel::Body, Arc<VertexNameIndex>)>>,
     /// The body this one is a moved copy of (its names are that body's).
     copy_of: Option<Arc<ModelBody>>,
+    /// The motion from that body, where it is known.
+    copy_moved: Option<crate::Mat>,
     /// How deep the chain of features that named it is, for names taken from a saved model
     /// (which has no origin): see [`NameCell::depth`].
     saved_depth: Option<usize>,
@@ -173,6 +178,9 @@ pub struct NameCell {
     chain: usize,
     /// Whether the names came from a saved model, with nothing to work them out from again.
     saved: bool,
+    /// Of names kept without their origin: the lines of the sides made from several
+    /// ([`crate::merged_side_names::all_lines_under`]).
+    lines_under: Vec<LinesUnder>,
 }
 
 impl NameCell {
@@ -197,8 +205,10 @@ impl NameCell {
             edge_names: Arc::new(OnceLock::new()),
             vertex_names: Arc::new(OnceLock::new()),
             copy_of: None,
+            copy_moved: None,
             saved_depth: None,
             saved: false,
+            lines_under: Vec::new(),
         }
     }
     /// Names already known, taken as they are.
@@ -215,6 +225,20 @@ impl NameCell {
         cell.copy_of = Some(Arc::new(body.clone()));
         cell
     }
+    /// These names of a copy, which its source moved by `m` is.
+    pub(crate) fn moved_by(mut self, m: &crate::Mat) -> Self {
+        self.copy_moved = Some(*m);
+        self
+    }
+    /// These names of a copy, moved from its source as the copy named by `before` was.
+    pub(crate) fn moved_as(mut self, before: &NameCell) -> Self {
+        self.copy_moved = before.copy_moved;
+        self
+    }
+    /// The body this one is a moved copy of, with the motion from it.
+    pub(crate) fn moved_source(&self) -> Option<(&ModelBody, &crate::Mat)> {
+        Some((self.copy_of.as_deref()?, self.copy_moved.as_ref()?))
+    }
     /// Names a saved model kept (worked out when it was saved), at `depth` in the chain of
     /// features that named them.
     pub(crate) fn saved(names: Arc<Names>, depth: Option<usize>) -> Self {
@@ -223,6 +247,15 @@ impl NameCell {
         cell.chain = depth.unwrap_or(1);
         cell.saved = true;
         cell
+    }
+    /// The sketch lines kept with the names.
+    pub(crate) fn lines_under(&self) -> &[LinesUnder] {
+        &self.lines_under
+    }
+    /// The same names, with the sketch lines a saved model kept with them.
+    pub(crate) fn over_lines(mut self, lines: Vec<LinesUnder>) -> Self {
+        self.lines_under = lines;
+        self
     }
     /// Names a saved model kept, worked out through `chain` bodies ([`NameCell::chain`]).
     pub(crate) fn with_chain(mut self, chain: usize) -> Self {
@@ -275,10 +308,12 @@ impl NameCell {
             }
             let mut cell = Self::saved(Arc::new(crate::history_names::Names::new(faces, info)), self.saved_depth).with_chain(self.chain);
             cell.lineage = self.lineage.clone();
+            cell.lines_under.clone_from(&self.lines_under);
             return cell;
         }
         let mut cell = Self::traced(self.origin.clone(), self.lineage.clone());
         cell.copy_of = self.copy_of.clone();
+        cell.copy_moved = self.copy_moved;
         cell.saved_depth = self.saved_depth;
         cell.chain = self.chain;
         cell
@@ -294,9 +329,11 @@ impl NameCell {
             edge_names: Arc::new(OnceLock::new()),
             vertex_names: Arc::new(OnceLock::new()),
             copy_of: None,
+            copy_moved: None,
             saved_depth: None,
             chain: 1,
             saved: false,
+            lines_under: Vec::new(),
         }
     }
 }
@@ -376,8 +413,8 @@ impl Drop for NameCell {
 
 pub use crate::history_names::names_split_piece;
 pub use crate::name_lookup::{
-    EdgeHit, FaceHit, LEGACY_MARK, VertexHit, face_has_look, face_has_name, faces_with_looks, faces_with_stem, is_split_piece_match, legacy_name,
-    locate_edge, locate_face, locate_face_on_body, locate_one, locate_vertex, merged_surface_face, successor_edge,
+    EdgeHit, FaceHit, LEGACY_MARK, VertexHit, edge_called, face_called, face_has_look, face_has_name, faces_with_looks, faces_with_stem,
+    is_split_piece_match, legacy_name, locate_edge, locate_face, locate_face_on_body, locate_one, locate_vertex, merged_surface_face, successor_edge,
 };
 pub use crate::piece_names::parent_piece;
 
@@ -744,7 +781,7 @@ pub fn blend_face_pick(b: &ModelBody, point: Vec3, edge_names: &[String]) -> Opt
         return None;
     }
     let face = b.body.face_at(point, (b.body.size() * 1e-3).max(1e-3))?;
-    let names = face_names(b);
+    let names = names(b);
     // A face as the pick named it, whatever later split or copied it.
     let plain = |n: &str| strip_piece(&crate::piece_names::strip_qualifiers(split_instance(n).0)).to_string();
     let topology = b.body.topology();
@@ -764,7 +801,7 @@ pub fn blend_face_pick(b: &ModelBody, point: Vec3, edge_names: &[String]) -> Opt
         .map(|(e, _)| e as usize)
         .flat_map(|e| topology.edge_faces(e).into_iter().map(move |f| (e, f)))
         .filter(|(e, f)| *f != face && tangent(*e, *f))
-        .filter_map(|(_, f)| names.get(f))
+        .flat_map(|(_, f)| names.faces.get(f).into_iter().chain(names.info.get(f).into_iter().flat_map(|i| &i.synonyms)))
         .map(|n| plain(n))
         .collect();
     let mut found = edge_names
@@ -1150,9 +1187,11 @@ pub(crate) fn try_detach_for_cache(b: &ModelBody) -> Option<NameCell> {
         edge_names: b.names.edge_names.clone(),
         vertex_names: b.names.vertex_names.clone(),
         copy_of: None,
+        copy_moved: None,
         saved_depth: b.names.depth(),
         chain: b.names.chain,
         saved: true,
+        lines_under: crate::merged_side_names::all_lines_under(b),
     })
 }
 
@@ -1886,8 +1925,14 @@ pub fn find_edge(b: &ModelBody, name: &str, near: Vec3) -> Result<Vec3, String> 
     locate_edge(b, name, near).map(|hit| hit.point)
 }
 
-/// Names of the edges nearest each point on a body (for storing references).
+/// Names of the edges nearest each point on a body (for storing references): of an edge of a side
+/// made from several sketch lines, by the one under the point ([`crate::merged_side_names::named_by_line_at`]).
 pub fn edge_names_at(b: &ModelBody, pts: &[Vec3]) -> Vec<String> {
+    own_edge_names_at(b, pts).iter().zip(pts).map(|(name, p)| crate::merged_side_names::named_by_line_at(b, name, *p)).collect()
+}
+
+/// [`edge_names_at`], with each edge's own name wherever it is picked.
+pub(crate) fn own_edge_names_at(b: &ModelBody, pts: &[Vec3]) -> Vec<String> {
     let edges = edge_name_index(b);
     let lines = b.edge_lines();
     pts.iter().map(|p| lines.nearest(*p).and_then(|i| edges.names.get(i).cloned()).unwrap_or_default()).collect()
@@ -1974,7 +2019,8 @@ pub fn vertex_near(b: &ModelBody, at: Vec3) -> Option<(usize, f64)> {
 
 /// Names of the faces holding each point within modelling tolerance (any body; empty when none
 /// does). Resolve against the exact trimmed faces: a display chord can put a point near a round
-/// rim nearer the adjacent wall and save that wall's name instead.
+/// rim nearer the adjacent wall and save that wall's name instead. A side made from several sketch
+/// lines is named by the one under the point ([`ModelBody::picked_face_name`]).
 pub fn face_names_at(st: &ModelState, pts: &[Vec3]) -> Vec<String> {
     // Exact distances of a point on two faces at once (walls touching along a line) differ
     // only by rounding: within `ON` the first body's face is the one, as it is at 0.
@@ -1989,7 +2035,7 @@ pub fn face_names_at(st: &ModelState, pts: &[Vec3]) -> Vec<String> {
         if open.is_empty() {
             break;
         }
-        let name = |f: usize| face_names(b).get(f).cloned().unwrap_or_default();
+        let name = |f: usize, p: Vec3| b.picked_face_name(f, p).unwrap_or_default();
         // A point on a body's face, found by exact geometry, names that face (#20260).
         let at: Vec<Vec3> = open.iter().map(|(_, p)| *p).collect();
         #[cfg(test)]
@@ -2002,7 +2048,7 @@ pub fn face_names_at(st: &ModelState, pts: &[Vec3]) -> Vec<String> {
         let mut rest = Vec::new();
         for ((i, p), f) in open.into_iter().zip(held) {
             match (f, best.get_mut(i)) {
-                (Some(f), Some(slot)) => *slot = Some((0.0, name(f))),
+                (Some(f), Some(slot)) => *slot = Some((0.0, name(f, p))),
                 _ => rest.push((i, p)),
             }
         }
@@ -2023,7 +2069,7 @@ pub fn face_names_at(st: &ModelState, pts: &[Vec3]) -> Vec<String> {
             if let (Some((d, f)), Some(slot)) = (hit, best.get_mut(i))
                 && slot.as_ref().is_none_or(|(bd, _)| d < *bd - ON)
             {
-                *slot = Some((d, name(f)));
+                *slot = Some((d, name(f, p)));
                 if d <= ON {
                     continue;
                 }
@@ -2064,7 +2110,8 @@ pub fn cylinder_face_names_at(st: &ModelState, pts: &[Vec3]) -> Vec<String> {
         .collect()
 }
 
-/// Capture a face name from the recorded projection body only.
+/// Capture a face name from the recorded projection body only: of a side made from several sketch
+/// lines, by the one under `point` ([`ModelBody::picked_face_name`]).
 pub fn face_name_at_body(body: &ModelBody, point: Vec3) -> Option<String> {
     if body.body.is_mesh() || !point.is_finite() {
         return None;
@@ -2073,8 +2120,7 @@ pub fn face_name_at_body(body: &ModelBody, point: Vec3) -> Option<String> {
         return None;
     }
     let tolerance = (body.body.size() * 1e-3).max(1e-3);
-    let index = body.body.face_at(point, tolerance)?;
-    face_names(body).get(index).filter(|name| !name.is_empty()).cloned()
+    body.picked_face_name(body.body.face_at(point, tolerance)?, point)
 }
 
 /// [`face_name_at_body`], only when that name follows exact history ([`face_name_exact`]): a name
@@ -2290,13 +2336,18 @@ pub fn named_face_picks<'a>(st: &ModelState, body: Option<&str>, requested: &[&'
 pub fn named_face_point(st: &ModelState, body: Option<&str>, name: &str) -> Result<Vec3, String> {
     let hit = locate_one(st, body, name)?;
     let b = st.bodies.get(hit.body).ok_or_else(|| format!("no face is named `{name}`"))?;
-    // A spot with display triangles starts on one. Project it onto the known face before exact
-    // face-name capture; a non-analytic curved face has no analytic projection in `spot`.
-    // When the exact projection finds nothing, the spot itself is returned, as it always was.
-    let spot = face_spot(b, hit.face).ok_or_else(|| format!("face `{name}` has no surface to pick"))?;
-    match solidcraft_kernel::point_closest(spot.point, &b.body, solidcraft_kernel::Members::Faces(&[hit.face])) {
-        Ok(Some(nearest)) => Ok(nearest.to),
-        _ => Ok(spot.point),
+    face_pick(b, hit.face).ok_or_else(|| format!("face `{name}` has no surface to pick"))
+}
+
+/// A point on face `face` of `b` that picks it (`None`: it has no triangles). The spot starts on a
+/// display triangle. Project it onto the known face before exact face-name capture; a non-analytic
+/// curved face has no analytic projection in `spot`. When the exact projection finds nothing, the
+/// spot itself is returned.
+pub(crate) fn face_pick(b: &ModelBody, face: usize) -> Option<Vec3> {
+    let spot = face_spot(b, face)?;
+    match solidcraft_kernel::point_closest(spot.point, &b.body, solidcraft_kernel::Members::Faces(&[face])) {
+        Ok(Some(nearest)) => Some(nearest.to),
+        _ => Some(spot.point),
     }
 }
 
@@ -2814,6 +2865,7 @@ mod tests {
         let report = solve(&mut sketch);
         let profiles = find_profiles(&sketch);
         let ss = crate::SolvedSketch {
+            guessed_side_names: false,
             feature: 1,
             name: "S".into(),
             plane: cad_values::Plane::XY,

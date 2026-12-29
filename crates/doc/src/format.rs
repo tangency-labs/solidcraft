@@ -3611,10 +3611,13 @@ mod tests {
         for f in features.as_array_mut().into_iter().flatten() {
             f["kernel_piece_order"] = Value::Bool(true);
             f["least_face_piece_order"] = Value::Bool(true);
+            f["guessed_side_names"] = Value::Bool(true);
         }
         let params = legacy["params"].clone();
         let upgraded = read(&legacy.to_string()).unwrap();
-        d.features.iter_mut().for_each(|f| (f.shell_piece_order, f.kernel_piece_order, f.least_face_piece_order) = (true, true, true));
+        d.features
+            .iter_mut()
+            .for_each(|f| (f.shell_piece_order, f.kernel_piece_order, f.least_face_piece_order, f.guessed_side_names) = (true, true, true, true));
         assert_eq!(upgraded, d);
         let upgraded_json: Value = serde_json::from_str(&upgraded.to_json()).unwrap();
         assert_eq!(upgraded_json["features"], features);
