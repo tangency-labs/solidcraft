@@ -6985,6 +6985,63 @@ mod tests {
         assert!(super::bend_edge_names(&state, "Gone", &points).is_empty());
     }
 
+    /// The search for modelled threads goes round a plate's wavy side, a freeform face, from its
+    /// edges. A body another kernel holds is asked for them, never for its record (#42580).
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn a_plate_without_a_record_is_searched_for_threads() {
+        use crate::midsurface::tests::no_record;
+        let wave = [(100.0, 0.0), (104.0, 15.0), (97.0, 30.0), (103.0, 45.0), (100.0, 60.0)].map(|(x, y)| Vec2::new(x, y));
+        let line = |a: (f64, f64), b: (f64, f64)| Seg2::Line { a: Vec2::new(a.0, a.1), b: Vec2::new(b.0, b.1) };
+        let mut segs = vec![line((0.0, 0.0), (100.0, 0.0))];
+        segs.extend(super::curve_through(&wave));
+        segs.extend([line((100.0, 60.0), (0.0, 60.0)), line((0.0, 60.0), (0.0, 0.0))]);
+        let outline = Region2 { outer: Loop2 { segs }, holes: Vec::new() };
+        let plate = solidcraft_kernel::extrude(&cad_values::Plane::XY, &[outline], 0.0, 2.0).unwrap().remove(0);
+        assert!((0..plate.face_count()).any(|f| super::face_surface(&plate, f).is_none()), "no freeform side");
+        let held = no_record::hold(&plate);
+        assert!(crate::plain_threaded_holes(&plate).is_none() && crate::plain_threaded_holes(&held).is_none());
+        assert_eq!(held.held_record_reads(), Some((false, 0)), "{:?}", solidcraft_kernel::record_reads().sites);
+
+        // A plate 60 x 25 x 3 with an M4 thread cut in a hole through it. The thread is found from
+        // the edges its faces share, and its faces are the same for a body another kernel holds.
+        use crate::{Document, FeatureKind, Model, Operation, dir_expr, point_expr};
+        let mut doc = Document::new("threaded plate");
+        let plate = FeatureKind::Box {
+            corner: point_expr(Vec3::ZERO),
+            length: "60".into(),
+            width: "25".into(),
+            height: "3".into(),
+            operation: Operation::NewBody,
+            centred: false,
+            turn: None,
+        };
+        let drill = FeatureKind::Cylinder {
+            base: point_expr(Vec3::new(30.0, 12.5, -1.0)),
+            axis: dir_expr(Vec3::Z),
+            radius: "1.65".into(),
+            height: "5".into(),
+            operation: Operation::Cut,
+            references: Vec::new(),
+        };
+        let mut thread = crate::eval::cost_tests::marking(Vec3::new(31.65, 12.5, 1.5));
+        if let FeatureKind::Thread { designation, modeled, .. } = &mut thread {
+            (*designation, *modeled) = (Some("M4".into()), true);
+        }
+        for kind in [plate, drill, thread] {
+            doc.add_feature(kind, None).unwrap();
+        }
+        let mut model = Model::new();
+        model.evaluate(&doc);
+        assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results.iter().find(|r| r.error.is_some()));
+        let threaded = model.state().bodies[0].body.clone();
+        let held = crate::sheet_surface_shadow::tests::sampled_once::hold(&threaded, true);
+        let (own, other) = (crate::plain_threaded_holes(&threaded).unwrap(), crate::plain_threaded_holes(&held).unwrap());
+        // Six sides and one plain hole.
+        assert_eq!((own.0.face_count(), other.0.face_count()), (7, 7));
+        assert_eq!(own.1, other.1);
+    }
+
     #[test]
     fn the_highest_key_is_the_same_in_any_order() {
         // Each is within the slack of its neighbour on the first value, the ends are not.
