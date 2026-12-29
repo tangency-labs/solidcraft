@@ -187,7 +187,6 @@ crates/doc/src/eval_thread.rs:taper_envelope cross=1,normalized=1
 crates/doc/src/eval_thread.rs:thread_grooves components=3,cross=2,normalized=1
 crates/doc/src/eval_thread.rs:thread_on_in dot=4
 crates/doc/src/eval_thread.rs:tip_cones cross=1,normalized=1
-crates/doc/src/face_anchor.rs:Document::capture_face_anchor dot=6
 crates/doc/src/face_anchor.rs:Document::old_cap_plane dot=2
 crates/doc/src/face_anchor.rs:Document::resolve_face_anchor_noted components=2,cross=1,dot=2
 crates/doc/src/face_anchor.rs:Document::resolve_face_anchor_saved components=1
@@ -385,7 +384,6 @@ crates/doc/src/sheet_surface_features.rs:SurfaceSheet::add_copied_fold component
 crates/doc/src/sheet_surface_features.rs:SurfaceSheet::add_path_flange dot=4
 crates/doc/src/sheet_surface_features.rs:SurfaceSheet::clear_of_neighbours dot=5,normalized=1
 crates/doc/src/sheet_surface_features.rs:SurfaceSheet::copied cross=1,dot=5
-crates/doc/src/sheet_surface_features.rs:SurfaceSheet::curved_edge_at components=1
 crates/doc/src/sheet_surface_features.rs:SurfaceSheet::edge_left_by_cuts dot=2
 crates/doc/src/sheet_surface_features.rs:SurfaceSheet::edge_near components=1
 crates/doc/src/sheet_surface_features.rs:SurfaceSheet::edge_slants dot=2,normalized=1
@@ -418,6 +416,7 @@ crates/doc/src/sheet_surface_features.rs:nearest dot=5
 crates/doc/src/sheet_surface_features.rs:notches_across cross=1,dot=1,normalized=1
 crates/doc/src/sheet_surface_features.rs:outline_corners cross=1,dot=1
 crates/doc/src/sheet_surface_features.rs:part_rip dot=3,normalized=1
+crates/doc/src/sheet_surface_features.rs:pick_in_chart components=1
 crates/doc/src/sheet_surface_features.rs:reach_from dot=1
 crates/doc/src/sheet_surface_features.rs:reaches dot=1
 crates/doc/src/sheet_surface_features.rs:runs_along cross=1,dot=1

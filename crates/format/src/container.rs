@@ -287,6 +287,19 @@ impl Writer {
         compressed: bool,
         reuse: Option<&mut Reader<R>>,
     ) -> Result<Value, FormatError> {
+        self.blob_reusing_copied(bytes, extension, compressed, reuse).map(|(value, _)| value)
+    }
+
+    /// [`Writer::blob_reusing`], also returning whether the part was reused rather than encoded
+    /// from `bytes` (`true` when `copy_part` copied it from `reuse` or this container already
+    /// held it; `false` when it was newly written here).
+    pub fn blob_reusing_copied<R: Read + Seek>(
+        &mut self,
+        bytes: &[u8],
+        extension: &str,
+        compressed: bool,
+        reuse: Option<&mut Reader<R>>,
+    ) -> Result<(Value, bool), FormatError> {
         let resolved = self
             .resolved
             .checked_add(bytes.len())
@@ -302,7 +315,7 @@ impl Writer {
             self.part_with_digest(&name, bytes, compressed, Some(digest))?;
         }
         self.resolved = resolved;
-        Ok(Value::String(name))
+        Ok((Value::String(name), copied))
     }
 
     /// Copy `name` from `reader` as it is stored there when its entry holds `bytes` stored as
@@ -542,6 +555,25 @@ impl<R: Read + Seek> Reader<R> {
         self.part_named(name).map(|part| part.size()).map_err(|e| invalid(format!("required part `{name}`: {e}")))
     }
 
+    /// Whether the uncompressed bytes of `name` have already been inflated and cached in this reader.
+    pub fn has_cached_blob(&self, name: &str) -> bool {
+        self.blobs.contains_key(name)
+    }
+
+    /// Verify that `name` exists in the archive, has a readable local file header, is not
+    /// encrypted, and declares an uncompressed size within `limit`, without inflating its payload.
+    pub fn check_part_header(&mut self, name: &str, limit: usize) -> Result<usize, FormatError> {
+        let part = self.zip.by_name(name).map_err(|e| invalid(format!("required part `{name}`: {e}")))?;
+        if part.encrypted() {
+            return Err(invalid(format!("encrypted part `{name}`")));
+        }
+        let expected = part.size();
+        if part.compression() == zip::CompressionMethod::Stored && part.compressed_size() != expected {
+            return Err(invalid("part too large or length mismatch"));
+        }
+        usize::try_from(expected).ok().filter(|&len| len <= limit).ok_or_else(|| invalid("part too large"))
+    }
+
     /// The part of this name, at most `limit` bytes.
     pub fn limited_part(&mut self, name: &str, limit: usize) -> Result<Vec<u8>, FormatError> {
         let part = self.part_named(name).map_err(|e| invalid(format!("required part `{name}`: {e}")))?;
@@ -597,11 +629,7 @@ impl<R: Read + Seek> Reader<R> {
     /// [`Reader::blob_named`] within `limit` bytes. Its hash is checked when it is first read, and
     /// every reference counts against the resolved budget.
     pub fn limited_blob_named(&mut self, name: &str, extension: &str, limit: usize) -> Result<&[u8], FormatError> {
-        let hash = name
-            .strip_prefix("blobs/")
-            .and_then(|n| n.strip_suffix(&format!(".{extension}")))
-            .filter(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
-            .ok_or_else(|| invalid("invalid blob reference"))?;
+        let hash = validate_blob_name(name, extension)?;
         if !self.blobs.contains_key(name) {
             let bytes = self.limited_part(name, limit)?;
             if digest(&bytes) != hash {
@@ -622,6 +650,42 @@ impl<R: Read + Seek> Reader<R> {
             .ok_or_else(|| invalid("resolved payloads too large"))?;
         Ok(bytes)
     }
+
+    /// Verify that the blob named `name` has a valid `blobs/<sha256>.<extension>` reference,
+    /// exists in the archive with a readable header within its part limit, and fits in the
+    /// resolved payload budget — without inflating or re-hashing its compressed payload.
+    ///
+    /// Intended only for validating bytes written in the same call (`reopens`); external opens
+    /// must inflate and SHA-256-verify every byte via [`Self::blob_named`].
+    pub fn check_blob_named(&mut self, name: &str, extension: &str) -> Result<usize, FormatError> {
+        let limit = (self.limits.part_limit)(&format!("blob.{extension}"));
+        self.check_limited_blob_named(name, extension, limit)
+    }
+
+    /// [`Reader::check_blob_named`] within `limit` bytes.
+    pub fn check_limited_blob_named(&mut self, name: &str, extension: &str, limit: usize) -> Result<usize, FormatError> {
+        validate_blob_name(name, extension)?;
+        let len = if let Some(bytes) = self.blobs.get(name) {
+            if bytes.len() > limit {
+                return Err(invalid("blob exceeds its resource budget"));
+            }
+            bytes.len()
+        } else {
+            self.check_part_header(name, limit)?
+        };
+        // Count repeated references too, matching `limited_blob_named`.
+        self.hydrated =
+            self.hydrated.checked_add(len).filter(|&n| n <= (self.limits.max_expanded)()).ok_or_else(|| invalid("resolved payloads too large"))?;
+        Ok(len)
+    }
+}
+
+fn validate_blob_name<'a>(name: &'a str, extension: &str) -> Result<&'a str, FormatError> {
+    name.strip_prefix("blobs/")
+        .and_then(|n| n.strip_suffix(extension))
+        .and_then(|n| n.strip_suffix('.'))
+        .filter(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
+        .ok_or_else(|| invalid("invalid blob reference"))
 }
 
 /// A small PNG picture of the file, kept in the container as a disposable cache keyed to the

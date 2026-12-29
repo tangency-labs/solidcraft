@@ -27,7 +27,7 @@
 //!   of like features, a basic dimension with a tolerance, and a fit between two classes.
 
 use solidcraft_doc::ModelBody;
-use solidcraft_doc::annotations::{AnnotationPlane, Annotations, ModelControls, annotated_face};
+use solidcraft_doc::annotations::{AnnotationPlane, Annotations, ModelControls, annotated_face, annotated_face_match};
 use solidcraft_doc::model_ref::{ModelEdge, ModelFace, Status};
 use solidcraft_doc::sketch_pmi::{End, On, SketchPmi};
 use solidcraft_geom::gdt::{Characteristic, MaterialModifier, ZoneShape};
@@ -92,7 +92,13 @@ fn face_of(bodies: &[&ModelBody], face: &ModelFace) -> Result<PmiFace, String> {
         .enumerate()
         .find(|(_, b)| b.name == face.body && b.feature == face.origin_feature)
         .ok_or_else(|| format!("body `{}` is not in the export", face.body))?;
-    let found = annotated_face(b, &face.name).ok_or_else(|| format!("face `{}` is not found as one face", face.name))?;
+    let (found, exact) = annotated_face_match(b, &face.name).ok_or_else(|| format!("face `{}` is not found as one face", face.name))?;
+    if !exact {
+        if !solidcraft_doc::naming::face_name_exact(b, found) {
+            return Err(format!("exact history is unavailable for face `{}`. Its geometry alone cannot confirm the match", face.name));
+        }
+        return Err(format!("exact history no longer matches the saved name `{}`. Pick the intended face again", face.name));
+    }
     Ok(PmiFace { body: index, face: found })
 }
 
