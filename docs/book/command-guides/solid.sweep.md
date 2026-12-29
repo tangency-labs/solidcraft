@@ -15,7 +15,7 @@ Drag a sketched profile along a path to make a solid of the same section all the
 | Path | The curves or edges the profile follows. | A line, an arc and a line for a bend. |
 | Orientation | Turn with Path: the profile turns to stay square to the path, as bent bar does. Keep as Drawn: the profile keeps the direction it was drawn in. Follow Direction: the profile stays square to the path, and the Direction you pick fixes how it turns about the path. | Turn with Path for almost everything. |
 | Direction | An axis, sketch line or straight edge, used only with Follow Direction. | The Z axis, to keep a profile upright on a path that climbs. |
-| Rail, Second Rail | Guide curves the profile's edge follows. With a rail, the profile turns and changes size to stay on it. Rails replace Orientation, Twist and End Scale; Rail Fit sets how they reshape the profile. | A curve that widens a handle toward one end. |
+| Rail, Second Rail | Guide curves the profile's edge follows: curves of a sketch, or edges of a body. With a rail, the profile turns and changes size to stay on it. Rails replace Orientation, Twist and End Scale; Rail Fit sets how they reshape the profile. | A curve that widens a handle toward one end. |
 | Operation | New Body when the design has no body yet; otherwise it starts at Join. Cut takes the swept shape out of the part. | Cut for a groove. |
 | Twist (Advanced) | Turns the profile by this angle from the start of the path to the end. It starts at 0 deg. | 90 deg for a twisted bar. |
 | End Scale (Advanced) | The profile's size at the end of the path, as a factor of its size at the start. It starts at 1. | 0.5 for a section that tapers to half. |
