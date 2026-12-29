@@ -3155,9 +3155,16 @@ impl SessionObjects<'_> {
                             )
                         } else {
                             // (#10843) an overflow's end, as an open one the end face misses
-                            executive.note_fit_on_its_faces(k, self, *solver)?;
+                            let sized = super::failures_sized();
+                            if sized {
+                                executive.note_fit_on_its_faces(k, self, *solver)?;
+                            }
                             (
-                                NoRoomReason::CliffSectionEndNotCut,
+                                if sized {
+                                    NoRoomReason::CliffSectionEndNotCut
+                                } else {
+                                    NoRoomReason::CliffEndNotCut
+                                },
                                 "Fillet Error: the narrow end's section plane does not cut a single section edge",
                             )
                         };
@@ -4390,18 +4397,21 @@ impl FilletSession<'_> {
                     // stays as it was, and so it does where the rounds beside a cap are of
                     // different sizes: the size of one is not known to build beside the others,
                     // as in [`Self::size_overflow_not_trimmed`]. Pinned by `blend_room`'s
-                    // `a_round_within_the_size_its_rails_allow_is_not_told_that_size`
-                    let rounds = match round_of.get(&s) {
-                        Some(&i) => vec![i],
-                        None => rounds_beside(&sheet, p, &round_of, &piece_round)?,
-                    };
-                    let blends: Option<Vec<FilletObject>> =
-                        rounds.iter().map(|&i| solvers.get(i).copied()).collect();
-                    let sized = match blends {
-                        Some(blends) if !self.sizes_differ(&blends)? => {
-                            self.note_fits_of_blends_past(k, &blends)?
+                    // `a_round_within_the_size_its_rails_allow_is_not_told_that_size`. Only for a
+                    // caller that asks ([`super::with_failures_sized`])
+                    let sized = super::failures_sized() && {
+                        let rounds = match round_of.get(&s) {
+                            Some(&i) => vec![i],
+                            None => rounds_beside(&sheet, p, &round_of, &piece_round)?,
+                        };
+                        let blends: Option<Vec<FilletObject>> =
+                            rounds.iter().map(|&i| solvers.get(i).copied()).collect();
+                        match blends {
+                            Some(blends) if !self.sizes_differ(&blends)? => {
+                                self.note_fits_of_blends_past(k, &blends)?
+                            }
+                            Some(_) | None => false,
                         }
-                        Some(_) | None => false,
                     };
                     if sized {
                         return refuse_no_room(
@@ -4756,11 +4766,12 @@ impl FilletSession<'_> {
                             .note_fit_on_face(k, &mut self.objects, face)?;
                         // (#10843) nothing on `f` bounds the rails (a slab ending in a ball, the
                         // rail past the sphere): the least size past which a blend leaves any
-                        // of its faces, below which no rail runs past a face's boundary at all.
+                        // of its faces, below which no rail runs past a face's boundary at all;
+                        // only for a caller that asks ([`super::with_failures_sized`]).
                         // Pinned by `blend_room`'s
                         // `a_round_past_a_ball_at_its_end_names_where_it_stays_on_its_faces`
                         let mut reason = NoRoomReason::RailRunsPastFaceIntoMaterial;
-                        if self.executive.fit_radius < 0.0 {
+                        if super::failures_sized() && self.executive.fit_radius < 0.0 {
                             let solvers = self.executive.solvers.clone();
                             if let Some((limit, solver)) =
                                 FilletExecutive::least_round_past_its_faces(

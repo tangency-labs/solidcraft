@@ -251,6 +251,9 @@ impl FilletSession<'_> {
     /// others, and each may build alone. Pinned by `tangent_rollover`'s
     /// `a_trim_failure_on_no_edge_names_no_window_chamfer`.
     ///
+    /// Only for a caller that asks ([`super::with_failures_sized`]): to any other the trim's failure
+    /// is the cue to build the blend another way.
+    ///
     /// # Errors
     /// The refusal, or `trimmed`'s; those of the sizing, where it is cancelled or unported.
     pub(super) fn size_overflow_not_trimmed(
@@ -261,6 +264,9 @@ impl FilletSession<'_> {
         let Err(failed) = trimmed else {
             return Ok(());
         };
+        if !super::failures_sized() {
+            return Err(failed);
+        }
         let asked = matches!(
             failed.blend_failure(),
             Some(BlendFailure::CreaseTrimNotBuilt(stop))

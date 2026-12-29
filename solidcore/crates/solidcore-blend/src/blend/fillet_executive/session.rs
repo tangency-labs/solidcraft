@@ -215,6 +215,8 @@ thread_local! {
     static OPEN_CHAINS_STATIONWISE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// [`with_features_kept_in_fills`] is running on this thread.
     static FEATURES_KEPT_IN_FILLS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// [`with_failures_sized`] is running on this thread.
+    static FAILURES_SIZED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// The `[width, asked]` of the narrowest chamfer noted ([`take_narrow_rim_chamfer`]).
     static NARROW_RIM_CHAMFER: std::cell::Cell<Option<[f64; 2]>> = const { std::cell::Cell::new(None) };
 }
@@ -237,6 +239,32 @@ pub fn with_features_kept_in_fills<T>(f: impl FnOnce() -> T) -> T {
 /// Whether [`with_features_kept_in_fills`] is running on this thread.
 pub(super) fn features_kept_in_fills() -> bool {
     FEATURES_KEPT_IN_FILLS.with(std::cell::Cell::get)
+}
+
+/// `f`, with a blend that fails past its faces on this thread refused as larger than they allow,
+/// naming the size at which it stays on them (#10843): an overflow the crease trim does not build,
+/// a corner whose edges or vertices fail, a round's end that takes all of the turn its end face
+/// leaves open. Without it those keep the failure they are, which says what went wrong and which a
+/// caller with another way to build the blend reads as its cue to try it.
+///
+/// For a caller that has been refused already and looks for a size to tell: the size is only where
+/// the blend's rails stay on their faces, neither built nor the largest that builds (past its faces
+/// a blend can build again).
+pub fn with_failures_sized<T>(f: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let before = self.0;
+            FAILURES_SIZED.with(|c| c.set(before));
+        }
+    }
+    let _restore = Restore(FAILURES_SIZED.with(|c| c.replace(true)));
+    f()
+}
+
+/// Whether [`with_failures_sized`] is running on this thread.
+pub(super) fn failures_sized() -> bool {
+    FAILURES_SIZED.with(std::cell::Cell::get)
 }
 
 /// Where this thread has chamfered a closed rim with one offset
@@ -14651,7 +14679,7 @@ mod rails_fit_seam_tests {
                     Some("an earlier note"),
                 );
             }
-            let result = s.do_fillet(&mut k);
+            let result = super::with_failures_sized(|| s.do_fillet(&mut k));
             assert!(result.is_err(), "{result:?}");
             let refusal = &s.error_info().comment;
             assert!(

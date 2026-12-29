@@ -45,7 +45,7 @@ use crate::blend::fillet_corner::p1::keeping_cause;
 use crate::blend::fillet_executive::p1::ExecutiveObjects;
 use crate::blend::fillet_executive::session::ball_regular::{BallCheck, BallStation};
 use crate::blend::fillet_executive::session::{
-    CORNER_EDGES_FIT_SIZED, CORNER_FIT_SIZED, SIDE_FACE_FIT_SIZED,
+    failures_sized, CORNER_EDGES_FIT_SIZED, CORNER_FIT_SIZED, SIDE_FACE_FIT_SIZED,
 };
 use crate::blend::fillet_geom::p1::{FilStatus, FilletCornerType, FilletEdgeType, FilletErrorType};
 use crate::blend::fillet_geom::p5::SIDE_FACE_INTERSECTION_FAILED;
@@ -4698,22 +4698,27 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
     ) -> Result<()> {
         // (#10843) the corner's edges, computed once this pass built its rounds: a vertex
         // there, an edge where a round meets a side face, or an End whose rail runs on past
-        // its side edge onto the face its end face runs into, refused with no size
+        // its side edge onto the face its end face runs into, refused with no size. Sized only
+        // for a caller that asks ([`with_failures_sized`](super::session::with_failures_sized)):
+        // to any other they are the failures they were
+        let asked = failures_sized();
         let vertex_problem = self.error.code == 3; // SM_FILERR_VERTEX_PROBLEM
 
         // refused for want of room there already, with no size: its words are kept
         let takes_the_turn = self.error.comment == END_TAKES_THE_OPEN_TURN;
-        let no_room = self.error.code == FilletErrorType::NoRoom as i32
+        let no_room = asked
+            && self.error.code == FilletErrorType::NoRoom as i32
             && self.fit_radius < 0.0
             && (takes_the_turn
                 || self.error.comment == END_RUNS_ON_PAST_END_FACE
                 || self.error.no_room_reason() == Some(NoRoomReason::EndPassesOverEndFace));
         let side_face = self.error.code == 5 // SM_FILERR_BAD_INT
             && self.error.comment == SIDE_FACE_INTERSECTION_FAILED;
-        let edges = (vertex_problem
-            && self.error.comment == "Fillet Corner Error: Vertex Computation Failure")
-            || side_face
-            || no_room;
+        let edges = asked
+            && ((vertex_problem
+                && self.error.comment == "Fillet Corner Error: Vertex Computation Failure")
+                || side_face
+                || no_room);
         if failed.is_cancelled()
             || !(edges
                 || (vertex_problem

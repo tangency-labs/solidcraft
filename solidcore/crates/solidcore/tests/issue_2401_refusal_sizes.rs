@@ -27,6 +27,7 @@
 )]
 
 use solidcore::blend::fillet_executive::api::fillet_edges;
+use solidcore::blend::fillet_executive::session::with_failures_sized;
 use solidcore::blend::fillet_executive::{FitKind, NoRoomReason};
 use solidcore::boolean::api_brep::{boolean_difference, boolean_union};
 use solidcore::geom::attribute::{AttributeStore, ObjectKey};
@@ -249,7 +250,7 @@ fn an_overflow_into_a_wider_drum_names_where_the_round_stays_on_its_faces() {
         let mut k = kernel();
         let mut b = slab_into_a_drum(&mut k);
         let want = 3.0 - margin(&k, &b, FRONT_TOP);
-        let r = blend(&mut k, &mut b, &[FRONT_TOP], r, 1);
+        let r = with_failures_sized(|| blend(&mut k, &mut b, &[FRONT_TOP], r, 1));
         assert_refused(r, NoRoomReason::RailLeavesFace, want);
     }
 }
@@ -309,7 +310,7 @@ fn an_overflow_into_a_wider_drum_whose_corner_fails_names_where_the_round_stays_
         let mut k = kernel();
         let mut b = slab_into_a_drum_of(&mut k, drum);
         let want = 3.0 - margin(&k, &b, FRONT_TOP);
-        let got = blend(&mut k, &mut b, &[FRONT_TOP], r, 1);
+        let got = with_failures_sized(|| blend(&mut k, &mut b, &[FRONT_TOP], r, 1));
         assert_refused(got, NoRoomReason::RailLeavesFace, want);
     }
 }
@@ -344,7 +345,7 @@ fn every_round_wider_than_a_strip_beside_a_drum_names_the_strip_s_width() {
             let c = create_cylinder(&mut k, Point3::new(x, 1.5, 0.0), drum, 10.0).unwrap();
             let mut b = boolean_union(&mut k, slab, c).unwrap();
             let want = 3.0 - margin(&k, &b, FRONT_TOP);
-            let made = blend(&mut k, &mut b, &[FRONT_TOP], r, 1);
+            let made = with_failures_sized(|| blend(&mut k, &mut b, &[FRONT_TOP], r, 1));
             let what = format!("r {r} beside a drum of {drum} at {x}");
             if r <= 3.0 {
                 made.unwrap_or_else(|e| panic!("{what}: {e:?}"));

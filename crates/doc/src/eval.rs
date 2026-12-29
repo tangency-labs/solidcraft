@@ -1694,6 +1694,15 @@ fn fillet_as_fitted(
         Err(kernel::KernelError::TooLarge(_)) if fit == crate::FilletFit::Taper => {
             kernel::fillet_tapered(body, edges, r).map(|(b, _)| (b, None, Vec::new()))
         }
+        // A round can fail past its faces without being refused as too large; where that is what it
+        // does, a tapered one may build, and where not, it keeps its own failure (#10843).
+        Err(e @ (kernel::KernelError::Failed(_) | kernel::KernelError::Wrapper { .. })) if fit == crate::FilletFit::Taper => {
+            match kernel::fillet_tapered(body, edges, r) {
+                Ok((b, _)) => Ok((b, None, Vec::new())),
+                Err(stopped) if kernel::watch::cancelled() || crate::progress::cancelled() => Err(stopped),
+                Err(_) => Err(e),
+            }
+        }
         Err(e) => Err(e),
     }
 }

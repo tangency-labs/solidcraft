@@ -4663,11 +4663,11 @@ fn slab_ending_in(
     })
 }
 
-/// #10843: the slab's front top edge rounded `r`, refused as too large: the size it names,
-/// which ops built at, and why.
+/// #10843: the slab's front top edge rounded `r` with its failures given a size
+/// ([`with_failures_sized`]), refused as too large: the size it names, which ops built at, and why.
 fn round_front_top_refused(b: &Body, r: f64) -> (f64, Option<RoomReason>) {
     let e = edge_at(b, [10.0, 0.0, 10.0]);
-    match blend(b, Blend::Round, &[e], &[r], &[], Corners::Filled) {
+    match with_failures_sized(|| blend(b, Blend::Round, &[e], &[r], &[], Corners::Filled)) {
         Err(Error::TooLarge {
             size,
             kind: FitKind::Radius,
@@ -4720,7 +4720,7 @@ fn a_round_past_a_ball_at_its_end_names_where_it_stays_on_its_faces() {
 /// a bar whose end is a leaning arc. Each round is wider than the part, so its rail leaves the top
 /// face at the far side, and its size there is the part's width, less the fit margin. On the old
 /// code each is a failure with no size ("a blend past its faces would take off part of the body
-/// beyond its sheet").
+/// beyond its sheet"), as it still is to a caller that does not ask ([`with_failures_sized`]).
 #[test]
 #[allow(clippy::disallowed_methods)] // places a test part, not ops geometry
 fn an_overflow_that_does_not_trim_names_where_it_stays_on_its_faces() {
@@ -4760,7 +4760,13 @@ fn an_overflow_that_does_not_trim_names_where_it_stays_on_its_faces() {
         ("arced", arced, [9.0, 0.0, 25.0], 10.0, 5.0),
     ] {
         let e = edge_at(&b, at);
-        match blend(&b, Blend::Round, &[e], &[r], &[], Corners::Filled) {
+        let round = || blend(&b, Blend::Round, &[e], &[r], &[], Corners::Filled);
+        let plain = round();
+        assert!(
+            matches!(plain, Err(Error::BlendFailed { .. })),
+            "{what}, not asked for a size: {plain:?}"
+        );
+        match with_failures_sized(round) {
             Err(Error::TooLarge {
                 size,
                 kind: FitKind::Radius,
@@ -4904,7 +4910,7 @@ fn a_round_within_the_size_its_rails_allow_is_not_told_that_size() {
     };
     let round = |b: &Body, kind: Blend, r: f64| {
         let e = edge_at(b, [9.69, 0.0, 9.0]);
-        blend(b, kind, &[e], &[r], &[], Corners::Filled)
+        with_failures_sized(|| blend(b, kind, &[e], &[r], &[], Corners::Filled))
     };
     for r in [1.7, 1.792, 2.2] {
         let b = body();
@@ -5260,11 +5266,7 @@ fn a_round_swallowing_a_strip_notched_unevenly_takes_the_longer_pick() {
 
 /// One cut over opposite picks would also take both unpicked spans, and no
 /// cut can take one pick without the other's strip. The round is refused
-/// and the solid kept. The refusal names the bound past which each round's
-/// rail leaves the strip (#10843): a round of an edge that turns 45 degrees
-/// sets back `r tan(22.5°)`, the strip is `0.2 √2` wide, so `r = 0.2 √2 /
-/// tan(22.5°) = 0.4 + 0.2 √2`. The two picks were tried just under it and
-/// refused, so no size is named.
+/// and the solid kept.
 #[test]
 fn a_strip_with_opposite_spans_picked_is_refused_whole() {
     all_fixes();
@@ -5273,20 +5275,15 @@ fn a_strip_with_opposite_spans_picked_is_refused_whole() {
     let mut edges = [edge_at(&b, [0.2, 20., 5.]), edge_at(&b, [0., 19.8, 15.])];
     for _ in 0..2 {
         let refused = blend(&b, Blend::Round, &edges, &[1., 1.], &[], Corners::Filled);
-        let Err(Error::TooLarge {
-            size,
-            kind: FitKind::Radius,
-            builds: false,
-            below: Some(below),
-            ..
-        }) = refused
-        else {
-            panic!("{refused:?}");
-        };
-        assert_eq!(size, 0.0);
         assert!(
-            (below - (0.4 + 0.2 * det::sqrt(2.0))).abs() < 1e-9,
-            "{below}"
+            matches!(
+                refused,
+                Err(Error::NoRoomBecause {
+                    why: RoomReason::RunsIntoMaterial,
+                    ..
+                })
+            ),
+            "{refused:?}"
         );
         assert!(b.check(CheckLevel::All).unwrap().is_valid());
         assert_eq!(b.volume(1e-12).unwrap(), before);

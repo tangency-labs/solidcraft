@@ -488,19 +488,37 @@ pub fn taper(body: &Body, edge_at: Vec3, radius: f64) -> Result<Taper> {
     })
 }
 
+/// The constant fillet a taper stands in for ([`fillet_tapered`]), refused as too large also where it
+/// fails past the faces: the failure is asked once for the size at which the round stays on them
+/// ([`solidcore_ops::with_failures_sized`], #10843). One with none is no want of room and stays.
+fn fillet_or_too_large(body: &Body, edges: &[Vec3], radius: f64) -> Result<Body> {
+    let e = match crate::fillet(body, edges, radius) {
+        Err(e @ (KernelError::Failed(_) | KernelError::Wrapper { .. })) => e,
+        out => return out,
+    };
+    let code = crate::failure::code_for(&e);
+    let sized = || solidcore_ops::with_failures_sized(|| crate::fillet(body, edges, radius));
+    // not traced: a problem report's kernel case is the fillet that failed
+    match solidcraft_smlib::trace::scoped(None, || solidcore_ops::with_estimated_sizes(sized)) {
+        Err(too_large @ KernelError::TooLarge(_)) => Err(too_large),
+        _ if crate::watch::cancelled() => Err(crate::watch::cancelled_error("fillet")),
+        _ => Err(crate::failure::remember(e, code)),
+    }
+}
+
 /// A constant fillet of `edges` at `radius`; where that is too large, each edge it doesn't fit
 /// on alone gets a [`taper`], and the rest the constant radius. The result and the taper of each
 /// edge (in `edges`' order; None where the radius is constant).
 pub fn fillet_tapered(body: &Body, edges: &[Vec3], radius: f64) -> Result<(Body, Vec<Option<Taper>>)> {
     let _span = solidcraft_profile::span("kernel", "fillet_tapered");
-    let why = match crate::fillet(body, edges, radius) {
+    let why = match fillet_or_too_large(body, edges, radius) {
         Err(KernelError::TooLarge(why)) => why,
         other => return other.map(|b| (b, vec![None; edges.len()])),
     };
     let mut tapers = vec![None; edges.len()];
     let mut constant = Vec::new();
     for (p, slot) in edges.iter().zip(tapers.iter_mut()) {
-        match crate::fillet(body, &[*p], radius) {
+        match fillet_or_too_large(body, &[*p], radius) {
             Ok(_) => constant.push(*p),
             Err(KernelError::TooLarge(_)) => *slot = Some(taper(body, *p, radius)?),
             Err(e) => return Err(e),
@@ -538,7 +556,7 @@ pub fn fillet_chord_removing(body: &Body, edges: &[Vec3], chord: f64) -> Result<
     let checked = || crate::checks::fillet_chord(edges, chord);
     body.require_brep("fillet")?;
     checked()?;
-    crate::blend::or_hole_named(body, edges, ("fillet", chord), |body| {
+    let tried = |body: &Body, chord: f64| {
         crate::blend::then_at_end_rims(|| {
             let mut gone = Vec::new();
             let plain = crate::blend_smlib::fillet_chord_removing(body, edges, chord).map(|(b, dropped)| {
@@ -548,7 +566,10 @@ pub fn fillet_chord_removing(body: &Body, edges: &[Vec3], chord: f64) -> Result<
             let b = crate::blend::or_carried_on(plain, body, edges, chord, |carried| crate::blend_smlib::fillet_chord(carried, edges, chord))?;
             Ok((b, gone))
         })
-    })
+    };
+    let sized = |chord: f64| crate::blend_smlib::fillet_chord_removing(body, edges, chord).map(drop);
+    let named = |e| crate::blend::naming_a_size(e, ("chord width", chord), sized, |chord| tried(body, chord).map(drop));
+    crate::blend::or_hole_named(body, edges, ("fillet", chord), |b| tried(b, chord), named)
 }
 
 #[cfg(test)]

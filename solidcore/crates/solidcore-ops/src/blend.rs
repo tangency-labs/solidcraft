@@ -80,10 +80,12 @@ use solidcore::blend::definition_check::{BlendFaceKind, BlendFaceLog, MadeBlendF
 use solidcore::blend::fillet_executive::p3::{
     ErrorInfo, FitKind as KernelFit, FitSize as KernelFitSize, NoRoomReason,
 };
-pub use solidcore::blend::fillet_executive::session::take_narrow_rim_chamfer;
 use solidcore::blend::fillet_executive::session::{
     not_noting_narrow_rims, runs_on_across_seams, FilletObject, FilletSession, SizedFailure,
     BAND_CHAIN_TANGENCY,
+};
+pub use solidcore::blend::fillet_executive::session::{
+    take_narrow_rim_chamfer, with_failures_sized,
 };
 use solidcore::blend::fillet_executive::FilletLaw;
 use solidcore::blend::fillet_geom::p1::{FilletCornerType, FilletErrorType};
@@ -5627,9 +5629,7 @@ fn blend_impl_tried(
     let round_bound = below.filter(|_| kind == Blend::Round && fit == FitKind::Radius);
     let at_the_bound = round_bound
         .filter(|_| {
-            why == Some(RoomReason::FaceConsumed)
-                && corners == Corners::Filled
-                && !SEARCHED_SIZES.with(std::cell::Cell::get)
+            why == Some(RoomReason::FaceConsumed) && corners == Corners::Filled && !searched_sizes()
         })
         .and_then(shown_below)
         .filter(|&size| size > estimate && size < asked);
@@ -6199,6 +6199,12 @@ fn shown_below(size: f64) -> Option<f64> {
 thread_local! {
     /// [`with_searched_sizes`] is running on this thread.
     static SEARCHED_SIZES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether [`with_searched_sizes`] is running on this thread.
+#[must_use]
+pub fn searched_sizes() -> bool {
+    SEARCHED_SIZES.with(std::cell::Cell::get)
 }
 
 /// `f`, with a round it makes on this thread refused as too large naming the size a search for

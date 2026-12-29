@@ -9848,7 +9848,8 @@ fn two_blends_that_end_on_the_two_sides_of_one_arc_share_its_open_turn() {
 /// rails stay on the plate's bottom, 10 wide, up to 10, an open bound, so the size is 10 less
 /// the fit margin. At 10 and 10.2 the end takes all of the turn the arc leaves open; from
 /// 10.5 on, past the top of the arc's circle at 10.42, the rail passes over the whole of it.
-/// Each was refused naming no size. The named size builds, to the closed form's volume.
+/// Each was refused naming no size, as it still is where none is asked for
+/// ([`solidcore_ops::with_failures_sized`]). The named size builds, to the closed form's volume.
 #[test]
 fn a_round_past_the_arc_it_ends_on_names_the_size_that_builds() {
     all_fixes();
@@ -9857,7 +9858,8 @@ fn a_round_past_the_arc_it_ends_on_names_the_size_that_builds() {
     let e = edge_at(&b, [17.5, 0.0, 0.0]);
     let mut named = Vec::new();
     for r in [10.0, 10.2, 10.41, 10.5, 11.0, 14.0] {
-        match blend(&b, Blend::Round, &[e], &[r], &[], Corners::Filled) {
+        let round = || blend(&b, Blend::Round, &[e], &[r], &[], Corners::Filled);
+        match solidcore_ops::with_failures_sized(round) {
             Err(Error::TooLarge {
                 size,
                 kind: FitKind::Radius,

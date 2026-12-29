@@ -194,7 +194,7 @@ pub(crate) fn fillet_g2_removing(body: &Body, edges: &[Vec3], radius: f64) -> Re
     let checked = || crate::checks::fillet_g2(edges, radius);
     body.require_brep("G2 fillet")?;
     checked()?;
-    or_hole_named(body, edges, ("fillet", radius), |body| {
+    let tried = |body: &Body, radius: f64| {
         then_at_end_rims(|| {
             let mut gone = Vec::new();
             let plain = crate::blend_smlib::fillet_g2_removing(body, edges, radius)
@@ -209,7 +209,10 @@ pub(crate) fn fillet_g2_removing(body: &Body, edges: &[Vec3], radius: f64) -> Re
             let b = or_carried_on(plain, body, edges, radius, |carried| straight(carried, one(carried)?))?;
             Ok((b, gone))
         })
-    })
+    };
+    let sized = |radius: f64| crate::blend_smlib::fillet_g2_removing(body, edges, radius).map(drop);
+    let named = |e| naming_a_size(e, ("radius", radius), sized, |radius| tried(body, radius).map(drop));
+    or_hole_named(body, edges, ("fillet", radius), |b| tried(b, radius), named)
 }
 
 /// A sheet's rounds, refused where they leave it with more openings than `input` had: rounding a
@@ -395,10 +398,13 @@ pub fn fillet_removing(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTur
     op.note("picks", &edges.len());
     op.note("radius", &radius);
     op.note("turn", &format_args!("{turn:?}"));
-    let out = or_hole_named(body, edges, ("fillet", radius), |b| {
+    let tried = |b: &Body, radius: f64| {
         let out = then_at_end_rims(|| fillet_or_in_turn(b, edges, radius, turn));
         unless_overlapping(b, edges, radius, out)
-    });
+    };
+    let sized = |radius: f64| crate::blend_smlib::fillet_removing(body, edges, radius, turn).map(drop);
+    let named = |e| naming_a_size(e, ("radius", radius), sized, |radius| tried(body, radius).map(drop));
+    let out = or_hole_named(body, edges, ("fillet", radius), |b| tried(b, radius), named);
     op.end(&out);
     out
 }
@@ -1063,7 +1069,15 @@ thread_local! {
 /// doesn't, a refusal as too large keeps its words but for the size, which may be the one under the hole,
 /// and any other says that the blend doesn't build at this size. Not asked in a search for a size, which
 /// reads a refusal only for where to look next. `reach`: the blend's radius or larger distance.
-pub(crate) fn or_hole_named<T>(body: &Body, edges: &[Vec3], (what, reach): (&str, f64), blend: impl Fn(&Body) -> Result<T>) -> Result<T> {
+///
+/// A refusal that names no hole is given to `sized`, which may say a size after its words ([`naming_a_size`]).
+pub(crate) fn or_hole_named<T>(
+    body: &Body,
+    edges: &[Vec3],
+    (what, reach): (&str, f64),
+    blend: impl Fn(&Body) -> Result<T>,
+    sized: impl FnOnce(KernelError) -> KernelError,
+) -> Result<T> {
     let stopped = || STOPPED_PAST_TURNS.with(std::cell::Cell::get);
     let counted = stopped();
     let e = match blend(body) {
@@ -1071,7 +1085,7 @@ pub(crate) fn or_hole_named<T>(body: &Body, edges: &[Vec3], (what, reach): (&str
         out => return out,
     };
     if stopped() == counted || solidcore_ops::estimated_sizes() || solidcore_ops::session::tries_sizes() || cancelled() {
-        return Err(e);
+        return Err(sized(e));
     }
     // the proofs may build the blend, or the one without the holes, where the fast run does not
     if crate::rigor::rigor() == crate::rigor::Rigor::Fast {
@@ -1084,7 +1098,7 @@ pub(crate) fn or_hole_named<T>(body: &Body, edges: &[Vec3], (what, reach): (&str
     // Deliberate: where the holes can't be read, the refusal is the one it was.
     let holes = holes_near(body, edges, reach).unwrap_or_default();
     let Some([x, y, z]) = holes.first().map(|hole| hole.at) else {
-        return Err(crate::failure::remember(e, code));
+        return Err(sized(crate::failure::remember(e, code)));
     };
     let builds = builds_without(body, &holes, blend).is_ok();
     if cancelled() {
@@ -1105,6 +1119,75 @@ pub(crate) fn or_hole_named<T>(body: &Body, edges: &[Vec3], (what, reach): (&str
         },
     };
     Err(crate::failure::remember(KernelError::Failed(why), code))
+}
+
+/// `e`, the refusal of a round of `asked` mm that names no size, with a smaller one that builds said
+/// after its words (#10843). The refusal is `main`'s, in its words and after every way the round has:
+/// only once it stands is `sized`, the plain round of a size, asked where it stays on its faces, its
+/// failures given that size ([`solidcore_ops::with_failures_sized`]), and the size is said only where
+/// `build`, the round as it is made for a caller, builds there and at none of a few sizes above it. A
+/// size far under one that builds misleads (#36093 review: 0.066 mm was named for a blend that builds
+/// at 0.99). `size`: what the size is, in words.
+///
+/// Not asked in a search for a size, which reads a refusal only for where to look next, nor for a round
+/// reduced to fit, which is searched for its size.
+pub(crate) fn naming_a_size(
+    e: KernelError,
+    (size, asked): (&str, f64),
+    sized: impl Fn(f64) -> Result<()>,
+    build: impl Fn(f64) -> Result<()>,
+) -> KernelError {
+    use crate::rigor::{Rigor, certified_retry_follows, rigor, worded_by_rigor};
+    let words = match &e {
+        KernelError::TooLarge(why) => Some(why.clone()).filter(|why| named_fit(why).is_none() && !why.contains("; the geometry limits the ")),
+        KernelError::Failed(_) | KernelError::Wrapper { .. } => e.failed_words(),
+        _ => None,
+    };
+    let Some(words) = words else { return e };
+    let searching = solidcore_ops::estimated_sizes() || solidcore_ops::searched_sizes() || solidcore_ops::session::tries_sizes();
+    let code = crate::failure::code_for(&e);
+    if searching || cancelled() || code.as_ref().is_some_and(crate::failure::round_loses_a_feature) {
+        return e;
+    }
+    // a failure of the fast run is not the last word: the proofs may build the round
+    if !matches!(e, KernelError::TooLarge(_)) && rigor() == Rigor::Fast {
+        worded_by_rigor();
+        if certified_retry_follows() {
+            return e;
+        }
+    }
+    // Not traced: a problem report's kernel case is the round that was refused, the last call of the
+    // trace that failed.
+    let found = solidcraft_smlib::trace::scoped(None, || size_that_builds(asked, sized, build));
+    if cancelled() {
+        return crate::watch::cancelled_error("fillet");
+    }
+    let Some((at, on_faces)) = found else { return crate::failure::remember(e, code) };
+    let note = built_fit_note(size, at);
+    let note = if on_faces { on_its_faces(note) } else { note };
+    crate::failure::remember(KernelError::TooLarge(format!("{words}; {note}")), code)
+}
+
+/// The size [`naming_a_size`] says, and whether the blend only stays on its faces there: the one
+/// `sized` names for the refusal of `asked`, or the next of a search's sizes over it where that builds
+/// too. `None` where it names none, or one that does not build, or where one of three sizes between it
+/// and `asked` builds: it is then not the largest that does.
+fn size_that_builds(asked: f64, sized: impl Fn(f64) -> Result<()>, build: impl Fn(f64) -> Result<()>) -> Option<(f64, bool)> {
+    let Err(KernelError::TooLarge(why)) = solidcore_ops::with_estimated_sizes(|| solidcore_ops::with_failures_sized(|| sized(asked))) else {
+        return None;
+    };
+    // as the note says it, to six decimals, and never more than was named
+    let six = |at: f64| (at * 1e6).floor() / 1e6;
+    let named = named_fit(&why).map(six).filter(|at| *at > 0.0 && *at < asked)?;
+    let builds = |at: f64| !cancelled() && crate::validation::validating(crate::Validation::EachStep, || build(at)).0.is_ok();
+    if !builds(named) {
+        return None;
+    }
+    let next = six(named + solidcore_ops::fit_step(asked));
+    let at = if next < asked && builds(next) { next } else { named };
+    let half = (at * asked).sqrt();
+    let larger_builds = [(at * half).sqrt(), half, (half * asked).sqrt()].into_iter().any(builds);
+    (!larger_builds).then(|| (at, stays_on_its_faces_at(&why).is_some()))
 }
 
 /// The holes that come out near `edges` ([`solidcore_ops::open_holes_ordered`]).
@@ -2369,6 +2452,8 @@ fn searched(
     let stopped = std::cell::Cell::new(false);
     // Set when a candidate builds: the body and its edges are good input.
     let built = std::cell::Cell::new(false);
+    // The size of the candidate built last, whose refusal is read next.
+    let last = std::cell::Cell::new(0.0);
     let cancelled = || {
         stopped.set(true);
         search_cancelled()
@@ -2379,6 +2464,7 @@ fn searched(
         if crate::watch::cancelled() {
             return Err(cancelled());
         }
+        last.set(at);
         let outcome = fit_candidate(at, &blend);
         // Cancelled while the candidate ran: its failure says nothing of its size.
         if crate::watch::cancelled() {
@@ -2389,13 +2475,32 @@ fn searched(
         }
         outcome
     };
+    // Where the blend stays on its faces, once a candidate refused with no size has told it: the
+    // candidate is blended again with its failures given that size (#10843), at most three times in a
+    // search. The candidates themselves are the blends they are without it, after every way they have.
+    let (stays, asks) = (std::cell::Cell::new(None::<f64>), std::cell::Cell::new(0));
+    let past_its_faces = |e: &KernelError| {
+        if stays.get().is_none() && asks.get() < 3 {
+            asks.set(asks.get() + 1);
+            let code = crate::failure::code_for(e);
+            let sized = || solidcore_ops::with_failures_sized(|| fit_candidate(last.get(), &blend));
+            // not traced: a problem report's kernel case is a blend that was refused without it
+            if let Err(KernelError::TooLarge(why)) = solidcraft_smlib::trace::scoped(None, sized) {
+                stays.set(stays_on_its_faces_at(&why));
+            }
+            crate::failure::remember(e.clone(), code);
+        }
+        let stays_at = stays.get().filter(|at| *at < last.get())?;
+        Some(solidcore_ops::FitRefusal::PastItsFaces { stays_at })
+    };
     let refusal = |e: &KernelError| match e {
         _ if stopped.get() => solidcore_ops::FitRefusal::Stop,
-        KernelError::TooLarge(why) => match stays_on_its_faces_at(why) {
-            Some(stays_at) => solidcore_ops::FitRefusal::PastItsFaces { stays_at },
-            None => solidcore_ops::FitRefusal::TooLarge { named: named_fit(why) },
+        KernelError::TooLarge(why) => match (stays_on_its_faces_at(why), named_fit(why)) {
+            (Some(stays_at), _) => solidcore_ops::FitRefusal::PastItsFaces { stays_at },
+            (None, Some(named)) => solidcore_ops::FitRefusal::TooLarge { named: Some(named) },
+            (None, None) => past_its_faces(e).unwrap_or(solidcore_ops::FitRefusal::TooLarge { named: None }),
         },
-        KernelError::Failed(_) | KernelError::Wrapper { .. } => solidcore_ops::FitRefusal::Failed,
+        KernelError::Failed(_) | KernelError::Wrapper { .. } => past_its_faces(e).unwrap_or(solidcore_ops::FitRefusal::Failed),
         // Refused as bad input after the same edges took another size: it failed at this size
         // alone. A strip's round at 3.605 mm "narrows to a point, so no fillet of any size fits",
         // while 3.604 and 3.606 build (#38284).
@@ -2870,7 +2975,7 @@ pub fn chamfer_carrying_face(body: &Body, edges: &[Vec3], distance: f64) -> Resu
     let mut op = attempts::begin("app.chamfer");
     op.note("picks", &edges.len());
     op.note("distance", &distance);
-    let out = or_hole_named(body, edges, ("chamfer", distance), |b| chamfer_carrying_face_tried(b, edges, distance));
+    let out = or_hole_named(body, edges, ("chamfer", distance), |b| chamfer_carrying_face_tried(b, edges, distance), |e| e);
     op.end(&out);
     out
 }
@@ -2990,7 +3095,7 @@ fn chamfer_sides_in_full(body: &Body, edges: &[Vec3], d1: f64, side: ChamferSide
     op.note("d1", &d1);
     op.note("side", &format_args!("{side:?}"));
     let reach = chamfer_reach(d1, side);
-    let out = or_hole_named(body, edges, ("chamfer", reach), |b| chamfer_sides_carrying_face_tried(b, edges, d1, side, first));
+    let out = or_hole_named(body, edges, ("chamfer", reach), |b| chamfer_sides_carrying_face_tried(b, edges, d1, side, first), |e| e);
     op.end(&out);
     out
 }
