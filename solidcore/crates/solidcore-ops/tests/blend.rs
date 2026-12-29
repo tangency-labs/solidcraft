@@ -44691,6 +44691,155 @@ mod round_into_wall {
         assert!(refused.is_err(), "{refused:?}");
         assert!(rel(volume(&b), before) < 1e-12);
     }
+
+    /// The block 100 x 40 x 30 with a rib 10 out on its front, 20 wide there and ending `down` below
+    /// the block's top, its sides leaning by `lean`: with half the rib's width at its end and the
+    /// height of its top.
+    fn block_with_rib(lean: f64, down: f64) -> (Body, f64, f64) {
+        let (block, end, top) = (
+            make_box([-50.0, 0.0, 0.0], [100.0, 40.0, 30.0]).unwrap(),
+            10.0 - 10.0 * lean,
+            30.0 - down,
+        );
+        // a little into the block, so the two overlap
+        let p = [
+            [-10.0 - lean, 1.0],
+            [-end, -10.0],
+            [end, -10.0],
+            [10.0 + lean, 1.0],
+        ];
+        let profile: Vec<_> = (0..4)
+            .map(|i| {
+                let (a, b) = (p[i], p[(i + 1) % 4]);
+                Curve::Line {
+                    start: [a[0], a[1], 0.0],
+                    end: [b[0], b[1], 0.0],
+                }
+            })
+            .collect();
+        let rib = extrude(
+            &profile,
+            [0.0, 0.0, 1.0],
+            top,
+            0.0,
+            DraftCorner::default(),
+            true,
+        )
+        .unwrap();
+        (
+            boolean(block, rib, BooleanOp::Union).unwrap().unwrap(),
+            end,
+            top,
+        )
+    }
+
+    /// (tangency-labs/solidcraft#43422) A block's front edge rounded `r` above a rib that ends `down`
+    /// below it, one or both sides of the rib's top rounded `s` before. The rib's sides lean by
+    /// `lean` along each mm it stands out: it widens or narrows into the block.
+    ///
+    /// The round takes `(1 - pi/4) r^2` off each mm of the block's edge, but not what lies in the rib
+    /// carried on into the block. At the depth `y = r (1 - cos u)` the ball touches at
+    /// `z = 30 - r + r sin u`. At `h` below its top the rib is `20 + 2 lean y` wide there, less
+    /// `s - sqrt(s^2 - (s - h)^2)` square to its side for each rounded corner with `h < s`: times
+    /// `sqrt(1 + lean^2)` across. What the rib keeps is the integral of that width from the ball up
+    /// to the rib's top. The width's integral over the height is in closed form, so the rest is
+    /// smooth but where the ball passes the corner's end.
+    #[test]
+    #[allow(clippy::disallowed_methods)] // the test's own integral, not ops geometry
+    fn a_rim_above_a_rib_with_a_rounded_side_is_cut_down_to_the_rib() {
+        let kept = |lean: f64, down: f64, s: f64, r: f64, corners: f64| {
+            let quarter = |p: f64| {
+                0.5 * (p * (s * s - p * p).max(0.0).sqrt() + s * s * (p / s).min(1.0).asin())
+            };
+            let missing = |h: f64| {
+                let h = h.min(s);
+                s * h - (quarter(s) - quarter(s - h))
+            };
+            let at = |u: f64| {
+                let (y, h) = (r * (1.0 - u.cos()), r - down - r * u.sin());
+                ((20.0 + 2.0 * lean * y) * h - corners * (1.0 + lean * lean).sqrt() * missing(h))
+                    * r
+                    * u.sin()
+            };
+            let top = ((r - down) / r).asin();
+            let knee = ((r - down - s).max(0.0) / r).asin();
+            simpson(0.0, knee, 400, at) + simpson(knee, top, 400, at)
+        };
+        for (lean, down, s, r, sides) in [
+            (0.2, 1.0, 0.5, 3.2, &[-1.0][..]),
+            (0.2, 1.0, 0.5, 3.2, &[1.0]),
+            (0.2, 1.0, 0.5, 3.2, &[-1.0, 1.0]),
+            (-0.2, 1.0, 0.5, 3.2, &[-1.0]),
+            (0.05, 2.0, 1.5, 6.0, &[-1.0, 1.0]),
+            (0.5, 4.0, 2.0, 4.2, &[-1.0]),
+        ] {
+            let what = format!("lean {lean}, {down} down, sides {sides:?} by {s}, round {r}");
+            let (b, end, top) = block_with_rib(lean, down);
+            let on: Vec<_> = sides
+                .iter()
+                .map(|side| nearest_edge(&b, [side * (10.0 + end) / 2.0, -5.0, top]))
+                .collect();
+            blend(
+                &b,
+                Blend::Round,
+                &on,
+                &vec![s; on.len()],
+                &[],
+                Corners::Filled,
+            )
+            .unwrap_or_else(|e| panic!("{what}, the rib: {e:?}"));
+            let before = volume(&b);
+            let rim = nearest_edge(&b, [-45.0, 0.0, 30.0]);
+            blend(&b, Blend::Round, &[rim], &[r], &[], Corners::Filled)
+                .unwrap_or_else(|e| panic!("{what}: {e:?}"));
+            let report = b.check(CheckLevel::All).unwrap();
+            assert_eq!(report.failures, 0, "{what}: {}", report.text);
+            let got = before - volume(&b);
+            let want =
+                (1.0 - PI / 4.0) * r * r * 100.0 - kept(lean, down, s, r, sides.len() as f64);
+            assert!(
+                (got - want).abs() < 1e-6 * want,
+                "{what}: takes {got}, not {want}"
+            );
+        }
+    }
+
+    /// (tangency-labs/solidcraft#43422) The same rib, a plain round on one side of its top and a
+    /// curvature one on the other, made in either order: the curvature round is not carried on into
+    /// the block, so the rim's round is refused and the body stays as it was. The plain round's side
+    /// planned alone would give back all that lies past the rib's top.
+    #[test]
+    fn a_rim_above_a_rib_rounded_two_ways_is_refused() {
+        for plain in [-1.0, 1.0] {
+            for order in [
+                [Blend::Round, Blend::Curvature],
+                [Blend::Curvature, Blend::Round],
+            ] {
+                let what = format!("plain round at {plain}, {order:?}");
+                let (b, end, top) = block_with_rib(0.2, 1.0);
+                for kind in order {
+                    let side = if kind == Blend::Round { plain } else { -plain };
+                    let e = nearest_edge(&b, [side * (10.0 + end) / 2.0, -5.0, top]);
+                    blend(&b, kind, &[e], &[0.5], &[], Corners::Filled)
+                        .unwrap_or_else(|e| panic!("{what}, the rib: {e:?}"));
+                }
+                let before = volume(&b);
+                let rim = nearest_edge(&b, [-45.0, 0.0, 30.0]);
+                let refused = blend(&b, Blend::Round, &[rim], &[3.2], &[], Corners::Filled);
+                assert!(
+                    matches!(
+                        refused,
+                        Err(Error::TooLarge {
+                            why: Some(solidcore_ops::RoomReason::RunsIntoMaterial),
+                            ..
+                        })
+                    ),
+                    "{what}: {refused:?}"
+                );
+                assert!(rel(volume(&b), before) < 1e-12, "{what}");
+            }
+        }
+    }
 }
 
 /// A round too large for its face is refused naming the size a fillet's reduce-to-fit then

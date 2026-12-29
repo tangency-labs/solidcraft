@@ -1,0 +1,1 @@
+| `crates/engine/src/tests/fixtures/rounded-rib-under-a-rim-0.76.0.sc` | SolidCraft | made for the test, not from any other product: a block with a rib whose top has one side rounded, and the edge above it rounded, saved by the released solidcraft-cli 0.76.0 | MIT OR Apache-2.0 |

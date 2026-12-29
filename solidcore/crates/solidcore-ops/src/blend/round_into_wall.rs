@@ -1018,11 +1018,12 @@ fn build(
                 .collect();
             let slab = swept(&down, column.up, column.above)?;
             // the walls' material: the common part of their half-spaces where they bound a
-            // convex piece, their union where the run wraps round a gap
+            // convex piece, their union where the run wraps round a gap; two walls with an
+            // earlier round between them are one profile, the round in it
             let mut walls: Option<Body> = None;
-            for h in &column.half_spaces {
-                let pieces: Vec<Curve> = h.pieces.iter().map(curve).collect();
-                let half = swept(&pieces, h.slope, h.length)?;
+            for (pieces, slope, length) in column.walls_swept() {
+                let pieces: Vec<Curve> = pieces.iter().map(curve).collect();
+                let half = swept(&pieces, slope, length)?;
                 walls = match walls {
                     None => Some(half),
                     Some(acc) => {
