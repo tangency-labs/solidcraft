@@ -2444,3 +2444,31 @@ fn a_bar_welded_to_the_ground_is_held_with_contact_sets_on_as_with_them_off() {
     }
     assert_eq!(ends[0], ends[1]);
 }
+
+/// Two boxes welded to each other 5 m from the hinge, joined to nothing, grounded or not, ask a turn of
+/// the bar for no more positions than the design without them, and leave it where it was.
+#[test]
+fn a_welded_pair_far_away_does_not_slow_a_drive() {
+    let turn = |pair: Option<bool>| {
+        let mut s = rib_welded_to_a_hinged_bar();
+        if let Some(grounded) = pair {
+            for (name, z) in [("Foot", 5000.0), ("Block", 5010.0)] {
+                let size = if name == "Foot" { 40.0 } else { 10.0 };
+                let corner = [5000.0 - size / 2.0, 5000.0 - size / 2.0, z];
+                part(&mut s, name, &[("solid.box", json!({"corner": corner, "length": size, "width": size, "height": 10, "body_name": name}))]);
+                run(&mut s, "component.activate", json!({"component": 0}));
+                run(&mut s, "occurrence.ground", json!({"occurrence": format!("{name}:1"), "grounded": grounded}));
+            }
+            fillet_weld(&mut s, ("Foot", [0.0, 0.0, 1.0], [5000.0, 4990.0, 5010.0]), ("Block", [0.0, -1.0, 0.0], [5000.0, 4995.0, 5015.0]));
+            assert_eq!(s.doc.weld_joints(&s.model.state(), &[]).len(), 2, "the rib's and the pair's");
+        }
+        run(&mut s, "contact.enable_all", json!({}));
+        let (checked, even, reply) = checks_of(&mut s, "Joint", 60.0);
+        (checked, even, reply["values"].clone(), reply["stopped_by_contact"].clone())
+    };
+    let alone = turn(None);
+    assert!(alone.3.is_null() && alone.0 > 0, "{alone:?}");
+    for grounded in [true, false] {
+        assert_eq!(turn(Some(grounded)), alone, "grounded: {grounded}");
+    }
+}

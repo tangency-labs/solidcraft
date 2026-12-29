@@ -476,6 +476,29 @@ fn placed_otherwise(p: &Mat, q: &Mat) -> bool {
     p.iter().flatten().zip(q.iter().flatten()).any(|(x, y)| (x - y).abs() > 1e-9)
 }
 
+/// The occurrences that `welds` ([`Document::weld_joints`]) tie to those of `jointed` that are not
+/// grounded, directly or through other welds: they go with them, through a full turn too. A grounded
+/// one stays, and what is welded to it alone stays with it.
+fn welded_along(doc: &Document, welds: &[joints::Joint], jointed: &BTreeSet<u64>) -> BTreeSet<u64> {
+    if welds.is_empty() {
+        return BTreeSet::new();
+    }
+    let still: BTreeSet<u64> = doc.occurrences.iter().filter(|o| o.grounded).map(|o| o.id).chain([0]).collect();
+    let mut along: BTreeSet<u64> = jointed.difference(&still).copied().collect();
+    loop {
+        let before = along.len();
+        for weld in welds {
+            let ends = [&weld.a, &weld.b].into_iter().flat_map(|o| std::iter::once(o.occurrence).chain(o.inside.iter().copied()));
+            if ends.clone().any(|id| along.contains(&id)) {
+                along.extend(ends.filter(|id| !still.contains(id)));
+            }
+        }
+        if along.len() == before {
+            return along;
+        }
+    }
+}
+
 /// The components that place one of `members` (occurrence ids) somewhere inside them, the design
 /// (0) included when any is placed: the way down from the design to the parts a check is given.
 fn components_toward(doc: &Document, members: &BTreeSet<u64>) -> BTreeSet<u64> {
@@ -901,15 +924,14 @@ impl ContactGeometry {
         // Only what moves bounds how far a turn carries anything: a part that stands still far away
         // asks for no more samples (#42845).
         let mut jointed: BTreeSet<u64> = start_doc.assembly.rigid_groups.iter().flat_map(|g| g.members.iter().copied()).collect();
-        // A welded part goes with the part it is welded to, through a full turn too.
-        let state = start.model.state();
-        let welded = start_doc.weld_joints(&state, &[]);
-        for joint in start_doc.assembly.joints.iter().filter(|j| !j.suppressed).chain(&welded) {
+        for joint in start_doc.assembly.joints.iter().filter(|j| !j.suppressed) {
             for origin in [&joint.a, &joint.b] {
                 jointed.insert(origin.occurrence);
                 jointed.extend(origin.inside.iter().copied());
             }
         }
+        let state = start.model.state();
+        jointed.extend(welded_along(&start_doc, &start_doc.weld_joints(&state, &[]), &jointed));
         let mut moving = Vec::with_capacity(self.bodies.len());
         for body in &self.bodies {
             let jointed = body.path.iter().any(|id| jointed.contains(id));
