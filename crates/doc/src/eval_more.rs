@@ -1576,7 +1576,12 @@ fn rib_tool(
                     // body's face that makes it, too near for the join to tell the two apart. It
                     // goes a little into the material instead, on the side of the shorter run, where
                     // that is solid across the whole thickness for as far as the longer run goes.
-                    let (short, long, end) = if h_lo < h_hi { (h_lo, h_hi, q0) } else { (h_hi, h_lo, *q) };
+                    // Where it is not (the longer run goes down a hole in that face), the step stays,
+                    // unless the rib was refused with it there: then it goes the other way, off the
+                    // hole's edge, and the shorter run a little deeper, so that it still ends in the
+                    // face and not in a notch before it (#43908).
+                    let (short, long, end, other) = if h_lo < h_hi { (h_lo, h_hi, q0, *q) } else { (h_hi, h_lo, *q, q0) };
+                    let mut deeper = 0.0;
                     let room = at.dist(end);
                     if room > tol {
                         let into = at.lerp(end, (t * 0.05 / room).min(0.5));
@@ -1586,10 +1591,14 @@ fn rib_tool(
                         }
                         if solid {
                             at = into;
+                        } else if rib_step_off_the_edge() && at.dist(other) > tol {
+                            at = at.lerp(other, (t * 0.003 / at.dist(other)).min(0.5));
+                            deeper = (t * 0.01).min(0.5 * (long - short));
                         }
                     }
-                    wall.push((at, h_lo));
-                    wall.push((at, h_hi));
+                    let (d_lo, d_hi) = if h_lo < h_hi { (deeper, 0.0) } else { (0.0, deeper) };
+                    wall.push((at, h_lo + d_lo));
+                    wall.push((at, h_hi + d_hi));
                 }
             }
             wall.push((*q, h));

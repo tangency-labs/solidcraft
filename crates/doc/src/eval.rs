@@ -5955,6 +5955,8 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // Exact body bounds, containment, and face rays replace display-mesh probes in both
         // growth directions (including webs). Rebuild cached tools made with mesh crossings.
         "rib-exact-body-probes".hash(&mut h);
+        // A rib refused with a step beside a hole's edge is built with that step off the edge (#43908).
+        "rib-step-off-a-hole-43908".hash(&mut h);
         if matches!(&f.kind, FeatureKind::Rib { normal: false, depth: None, .. }) {
             // Recompute the wall at its actual tips when it starts on a corner.
             "rib-plate-corner-22902".hash(&mut h);
@@ -8682,7 +8684,8 @@ fn check_kept(before: &ModelState, after: &ModelState) -> kernel::Result<()> {
 }
 
 /// [`check_kept`] of a Surface Fillet or Chamfer extended at further sides, before the feature
-/// ends, so that a refusal can still be answered with the nearest side alone. A body that passes
+/// ends, so that a refusal can still be answered with the nearest side alone, and of a rib with
+/// a step beside a hole's edge, answered with that step off the edge. A body that passes
 /// is not checked again at the end ([`remember_checked_thread_output`]). A stop is passed on as
 /// it is. Nothing where each step made its own check; with the checks off, the build is no longer
 /// the one [`kernel::Validation::EachFeature`] would keep ([`kernel::not_recordable`]).
@@ -26844,6 +26847,54 @@ impl Drop for LeftOutSlivers {
     }
 }
 
+/// Where a rib puts a step of its end that stands beside an edge of the body with no material
+/// behind it, a hole's edge say, and whether it has such a step (#43908).
+struct RibSteps {
+    /// The step goes off the edge by a hair, the rib short by a strip that wide.
+    off_the_edge: std::cell::Cell<bool>,
+    /// A step was found beside such an edge.
+    beside_an_edge: std::cell::Cell<bool>,
+}
+
+thread_local! {
+    static RIB_STEPS: RibSteps = const { RibSteps { off_the_edge: std::cell::Cell::new(false), beside_an_edge: std::cell::Cell::new(false) } };
+}
+
+/// While it lives, this thread's ribs put such a step where it is found, or off the edge.
+struct RibStepsScope;
+
+impl RibStepsScope {
+    fn new(off_the_edge: bool) -> RibStepsScope {
+        RIB_STEPS.with(|s| {
+            s.off_the_edge.set(off_the_edge);
+            s.beside_an_edge.set(false);
+        });
+        RibStepsScope
+    }
+
+    /// Whether a rib had such a step.
+    fn any(&self) -> bool {
+        RIB_STEPS.with(|s| s.beside_an_edge.get())
+    }
+}
+
+impl Drop for RibStepsScope {
+    fn drop(&mut self) {
+        RIB_STEPS.with(|s| {
+            s.off_the_edge.set(false);
+            s.beside_an_edge.set(false);
+        });
+    }
+}
+
+/// Notes a rib's step beside an edge with no material behind it. Whether it goes off that edge.
+fn rib_step_off_the_edge() -> bool {
+    RIB_STEPS.with(|s| {
+        s.beside_an_edge.set(true);
+        s.off_the_edge.get()
+    })
+}
+
 /// An extrude that failed in the kernel, built again with the hairline slivers lying along its
 /// picked profiles taken along ([`solidcraft_sketch::with_slivers_between`], #11924). A circle and
 /// an arc drawn almost on it split the regions beside them into halves with slivers a micron
@@ -42320,6 +42371,11 @@ fn eval_feature(
     let extending = matches!(&f.kind, FeatureKind::SurfaceFillet { extend: true, .. } | FeatureKind::SurfaceChamfer { extend: true, .. });
     let before_every_side = extending.then(|| (st.clone(), warning.clone()));
     let sides = surface::SeamSides::new(kernel::ShortSides::Every);
+    // A rib's step beside a hole's edge stays where it is found wherever the rib builds with it,
+    // and goes off the edge only where it does not (#43908). (The snapshot is shallow, as above.)
+    let ribs = matches!(&f.kind, FeatureKind::Rib { .. } | FeatureKind::Pattern { .. } | FeatureKind::Mirror { .. });
+    let before_rib_steps = ribs.then(|| (st.clone(), warning.clone()));
+    let rib_steps = RibStepsScope::new(false);
     let mut result = if forced {
         Err(DocError::Invalid("keeping the edge failed (forced by a test)".into()))
     } else {
@@ -42476,6 +42532,64 @@ fn eval_feature(
                 && (matches!(&e, DocError::Kernel(kernel::KernelError::Stopped(_))) || kernel::watch::cancelled() || crate::progress::cancelled())
             {
                 result = Err(e);
+            }
+        }
+    }
+    // A rib (or its copies) with a step beside a hole's edge, refused by its join or by the check of
+    // its body: once more with the step off that edge (#43908). A fast run leaves that to the
+    // certified run after it, which may build the rib with the step where it is.
+    let beside_an_edge = rib_steps.any();
+    drop(rib_steps);
+    if let Some((st0, warning0)) = before_rib_steps.filter(|_| beside_an_edge) {
+        if kernel::rigor::certified_retry_follows() {
+            if result.is_err() {
+                kernel::rigor::worded_by_rigor();
+            }
+        } else {
+            // At the design's rigor, as the feature's end checks the bodies it keeps.
+            let checked = |after: &ModelState| kernel::with_rigor(feature_rigor(doc, f), || check_every_side(&st0, after));
+            if result.is_ok() {
+                result = checked(st);
+            }
+            let stopped = |e: &DocError| {
+                matches!(e, DocError::Kernel(kernel::KernelError::Stopped(_))) || kernel::watch::cancelled() || crate::progress::cancelled()
+            };
+            if result.as_ref().is_err_and(|e| !stopped(e)) {
+                let notes = JOINED_TARGETS.with(|n| std::mem::take(&mut *n.borrow_mut()));
+                let (mut again_st, mut again_warning) = (st0.clone(), warning0);
+                let off_the_edge = RibStepsScope::new(true);
+                let made = eval_feature_kind(
+                    doc,
+                    vals,
+                    f,
+                    &mut again_st,
+                    &mut again_warning,
+                    import_report,
+                    repair,
+                    heal,
+                    prepared_meshes,
+                    prepared_import,
+                    previous_import,
+                    history,
+                    sources,
+                    overflow_scope.as_ref(),
+                    &sides,
+                )
+                .and_then(|()| checked(&again_st));
+                drop(off_the_edge);
+                match made {
+                    Ok(()) => {
+                        (*st, *warning) = (again_st, again_warning);
+                        result = Ok(());
+                    }
+                    // Work stopped here is no answer; any other failure leaves the first one.
+                    Err(e) => {
+                        JOINED_TARGETS.with(|n| *n.borrow_mut() = notes);
+                        if stopped(&e) {
+                            result = Err(e);
+                        }
+                    }
+                }
             }
         }
     }
