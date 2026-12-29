@@ -3180,7 +3180,7 @@ struct Asked {
     near: std::collections::HashMap<Vec<(usize, usize, Option<[u64; 3]>)>, Vec<Picked>>,
     /// Beads built, each with a part nothing of it lies in ([`keep_clear`]).
     clear: Vec<(Body, Body)>,
-    /// The passes of each bead laid in passes, which only touch each other ([`keep_apart`]).
+    /// The passes of each straight bead laid in passes, which only touch each other ([`keep_apart`]).
     apart: Vec<Vec<Body>>,
 }
 
@@ -3247,9 +3247,10 @@ fn known_clear(bead: &Body, part: &Body) -> bool {
     ASKED.with(|asked| asked.borrow().last().is_some_and(|a| a.clear.iter().any(|(b, p)| b.same_shape(bead) && p.same_shape(part))))
 }
 
-/// Keeps that `passes`, those of one bead, share nothing with each other: each one's section is cut by
-/// those laid after it, and all run along the one path to the one shape of end. [`crossings_joined`] then
-/// makes no intersection of two of them: between rounded ends that took seconds.
+/// Keeps that `passes`, those of one straight bead, share nothing with each other: each one's section is cut
+/// by those laid after it, and all run along the one line to the one shape of end. [`crossings_joined`] then
+/// makes no intersection of two of them: between rounded ends that took seconds. Not for a run that turns:
+/// a pass at one place may meet another at another.
 fn keep_apart(passes: &[Body]) {
     ASKED.with(|asked| {
         if let Some(open) = asked.borrow_mut().last_mut() {
@@ -3258,7 +3259,7 @@ fn keep_apart(passes: &[Body]) {
     });
 }
 
-/// Whether `a` and `b` are two passes of one bead ([`keep_apart`]).
+/// Whether `a` and `b` are two passes of one straight bead ([`keep_apart`]).
 fn known_apart(a: &Body, b: &Body) -> bool {
     let at = |passes: &[Body], body: &Body| passes.iter().position(|p| p.same_shape(body));
     ASKED.with(|asked| {
@@ -3444,7 +3445,9 @@ fn passes_at(
             }
             tell(WeldNotice::PassLayout { layout });
             let passes: Vec<Body> = passes.into_iter().map(|p| p.body).collect();
-            keep_apart(&passes);
+            if section.runs_straight() {
+                keep_apart(&passes);
+            }
             Ok(Some(passes))
         }
         // a layout the user saved is refused in its own words; passes laid by themselves, or ones

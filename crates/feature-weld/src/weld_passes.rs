@@ -484,6 +484,13 @@ impl Section {
         Ok((y1 - y0, x1 - x0, regions_area(&self.regions)?))
     }
 
+    /// Whether the weld runs along a straight line, so that no place along it reaches another: passes
+    /// apart in the section are then apart all along. Where a run turns, one pass may meet another
+    /// across the inside of the turn.
+    pub fn runs_straight(&self) -> bool {
+        matches!(self.run, Run::Straight { .. } | Run::Shaped { .. })
+    }
+
     /// The passes of this section laid out as `layout` (passes per layer, root first), kept
     /// outside `parts`; with no `parts`, kept to the weld itself ([`weld_passes`]).
     ///
