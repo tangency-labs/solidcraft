@@ -260,3 +260,64 @@ fn a_suppressed_feature_makes_no_command_search_the_bodies_again() {
     }
     assert!(counts[1].0 <= counts[0].0 && counts[1].1 <= counts[0].1, "a new body, an edit: {counts:?}");
 }
+
+/// A bar and `First`, a block joined to it that it touches along an edge only: a body of its own, `Bar (1)`,
+/// which is made Steel and lifted 50 mm.
+fn bar_and_block(s: &mut Session) {
+    run(s, "parameters.add", json!({"name": "o", "expression": "5 mm"}));
+    peg(s, "Bar", "Bar", 20, 0);
+    block(s, "First", 20, json!(10));
+    steel(s, "Bar (1)");
+    run(s, "solid.move", json!({"bodies": ["Bar (1)"], "translate": [0, 0, 50], "name": "Lift"}));
+}
+
+/// A block 8 mm long at `x` and `y`, joined to the bar. At `y` 10 it touches the bar along an edge.
+fn block(s: &mut Session, name: &str, x: i32, y: Value) {
+    let block = json!({"length": 8, "width": 10, "height": 10, "corner": [x, y, 0], "operation": "join", "targets": ["Bar"], "name": name});
+    run(s, "solid.box", block);
+}
+
+/// A join leaves a piece while an earlier join is suppressed or rolled back: as it is made, or later, as a
+/// parameter or an edit moves its block to where it touches the bar along an edge only. The earlier join comes
+/// back with its piece, which alone is Steel and lifted.
+#[test]
+fn a_join_made_while_an_earlier_one_is_out_leaves_it_the_name_of_its_piece() {
+    for (how, y) in [("made", json!(10)), ("by a parameter", json!("o")), ("by an edit", json!(5))] {
+        for rolled in [false, true] {
+            let what = format!("{how}, rolled back: {rolled}");
+            let mut s = Session::default();
+            bar_and_block(&mut s);
+            if how != "made" {
+                block(&mut s, "New", -8, y.clone());
+                // Rolled back, the new join has to stand before the first one.
+                if rolled {
+                    run(&mut s, "timeline.reorder", json!({"feature": "New", "position": 1}));
+                }
+            }
+            if rolled {
+                run(&mut s, "timeline.roll_to", json!({"position": if how == "made" { 1 } else { 2 }}));
+            } else {
+                suppress(&mut s, &["First", "Lift"], true);
+            }
+            match how {
+                "made" => block(&mut s, "New", -8, y.clone()),
+                "by a parameter" => _ = run(&mut s, "parameters.change", json!({"name": "o", "expression": "10 mm"})),
+                _ => _ = run(&mut s, "timeline.edit", json!({"feature": "New", "set": {"corner": [-8, 10, 0]}})),
+            }
+            let new = ("Bar (2)".to_string(), ([-4.0, 15.0, 5.0], "Default".to_string()));
+            assert!(bodies(&s).into_iter().any(|body| body == new), "{what}: {:?}", bodies(&s));
+            made_bodies_read::take();
+            run(&mut s, "parameters.add", json!({"name": "p", "expression": "1 mm"}));
+            assert_eq!(made_bodies_read::take(), 0, "{what}: a command that changes no body");
+            if rolled {
+                run(&mut s, "timeline.roll_to_end", json!({}));
+            } else {
+                suppress(&mut s, &["First", "Lift"], false);
+            }
+            builds(&s, &what);
+            let first = ("Bar (1)".to_string(), ([24.0, 15.0, 55.0], "Steel".to_string()));
+            let bar = ("Bar".to_string(), ([10.0, 5.0, 5.0], "Default".to_string()));
+            assert_eq!(bodies(&s), Bodies::from([bar, first, new]), "{what}");
+        }
+    }
+}
