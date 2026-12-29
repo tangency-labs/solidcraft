@@ -1799,6 +1799,31 @@ fn project_to_surface_in_a_3d_sketch_takes_a_plane() {
     assert!(made[0].pts.iter().all(|p| p.y.abs() < 1e-9 && (p.x.det_hypot(p.z - 25.0) - 5.0).abs() < 1e-9));
 }
 
+/// The window shows the direction in a 3D sketch without a plane too, and asks for the chosen one.
+/// An axis is this window's own: the tool on a planar sketch, which has no axes, keeps its direction.
+#[test]
+fn project_to_surface_in_a_3d_sketch_projects_along_an_axis() {
+    let mut h = Harness::new();
+    crate::sketch_tools::set_surface_along_curves(false);
+    let (src, curve) = projecting_in_a_3d_sketch(&mut h);
+    assert!(scenario::rect_of("dialog:surface_direction").is_some(), "the direction is shown");
+    let sent = |h: &mut Harness, choice: usize| {
+        let d = h.app.dialog.as_mut().unwrap();
+        d.inputs[0].items = vec![Sel::ExternalSketchCurve { sketch: src, id: curve.clone() }];
+        d.inputs[1].items = vec![Sel::Plane { name: "XY".into(), feature: None }];
+        let Kind::SketchSurface { along, .. } = &mut d.kind else { panic!("the window is Project to Surface") };
+        *along = choice;
+        h.frames(2);
+        let d = h.app.dialog.as_ref().unwrap();
+        assert!(matches!(d.kind, Kind::SketchSurface { along, .. } if along == choice), "drawing the window keeps the choice");
+        apply_commands(&h.app, d).unwrap()[0].1["direction"].clone()
+    };
+    for (choice, direction) in [(1, "curve"), (2, "x"), (3, "y"), (4, "z")] {
+        assert_eq!(sent(&mut h, choice), json!(direction));
+    }
+    assert!(!crate::sketch_tools::surface_along_curves(), "the planar tool keeps its direction");
+}
+
 /// A line 40 above the wall projects to nothing on it: the window says what to change, with no issue
 /// to report, and stays open with the picks.
 #[test]

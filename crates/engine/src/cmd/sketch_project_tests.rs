@@ -3972,7 +3972,7 @@ fn project_to_surface_along_the_curves_sketch() {
     let error = s.execute("sketch.project_to_surface", &json!({"curves": curves, "face": [0, 20, 20]})).unwrap_err().to_string();
     assert!(error.contains("no curve on the face"), "{error}");
     let error = s.execute("sketch.project_to_surface", &json!({"curves": curves, "face": [0, 20, 20], "direction": "up"})).unwrap_err().to_string();
-    assert!(error.contains("`direction` must be sketch or curve"), "{error}");
+    assert!(error.contains("`direction` must be sketch, curve, x, y or z"), "{error}");
 
     let r = run(&mut s, "sketch.project_to_surface", json!({"curves": curves, "face": [0, 20, 20], "direction": "curve"}));
     let links = r["links"].as_array().unwrap();
@@ -4027,6 +4027,54 @@ fn project_to_surface_along_the_curves_sketch() {
     on_surface_links(&saved, &mut found);
     assert_eq!(found.len(), 1);
     assert!(found[0].get("direction").is_none(), "{found:?}");
+}
+
+/// Project to Surface along an axis: neither sketch's normal reaches the target, so only the axis
+/// can. Each line stands 30 in front of a 100 mm cube, and lands on its near side with the two
+/// other coordinates it has. The axis is saved and gives the same curves when the design reopens.
+#[test]
+fn project_to_surface_along_an_axis() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 100, "width": 100, "height": 100}));
+    // On XZ the sketch's y runs along world -Z.
+    let upright = run(&mut s, "sketch.create", json!({"plane": "XZ", "offset": 40}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.line", json!({"points": [[-30, -10], [-30, -30]], "ids": ["x"]}));
+    run(&mut s, "sketch.line", json!({"points": [[10, -130], [30, -130]], "ids": ["z"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let flat = run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 40}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.line", json!({"points": [[10, -30], [30, -30]], "ids": ["y"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let made = run(&mut s, "sketch.create", json!({"plane": "XY"}))["sketch"].as_u64().unwrap();
+    let cases = [
+        (upright, "x", "X", json!({"faces": [{"face": [0, 50, 50]}]}), [Vec3::new(0.0, 40.0, 10.0), Vec3::new(0.0, 40.0, 30.0)]),
+        (flat, "y", "y", json!({"faces": [{"face": [50, 0, 50]}]}), [Vec3::new(10.0, 0.0, 40.0), Vec3::new(30.0, 0.0, 40.0)]),
+        (upright, "z", "z", json!({"faces": [{"face": [50, 50, 100]}]}), [Vec3::new(10.0, 40.0, 100.0), Vec3::new(30.0, 40.0, 100.0)]),
+        (upright, "x", "x", json!({"planes": ["YZ"]}), [Vec3::new(0.0, 40.0, 10.0), Vec3::new(0.0, 40.0, 30.0)]),
+    ];
+    for (sketch, curve, direction, target, _) in &cases {
+        let mut p = target.clone();
+        p["sources"] = json!([{"sketch": sketch, "curve": curve}]);
+        p["direction"] = json!(direction);
+        run(&mut s, "sketch.project_to_surface", p);
+    }
+    let check = |s: &Session| {
+        let st = s.model.state();
+        let wires = &st.sketch(made).unwrap().sketch.wires;
+        assert_eq!(wires.len(), cases.len());
+        for (wire, (_, curve, _, _, ends)) in wires.iter().zip(&cases) {
+            let got = [*wire.pts.first().unwrap(), *wire.pts.last().unwrap()];
+            // SMLib makes projected curves to a millionth of the body's size: 1.7e-4 here.
+            let meets = |a: Vec3, b: Vec3| a.dist(b) < 1e-3;
+            assert!(
+                (meets(got[0], ends[0]) && meets(got[1], ends[1])) || (meets(got[0], ends[1]) && meets(got[1], ends[0])),
+                "{curve}: {got:?}, not {ends:?}"
+            );
+        }
+    };
+    check(&s);
+    run(&mut s, "sketch.finish", json!({}));
+    let saved = s.doc.to_json();
+    check(&Session::new(solidcraft_doc::Document::from_json(&saved).unwrap()));
 }
 
 /// Project to Surface past the face's edge (#34823): a line at x = 0, y = 40 from z = 40 up to

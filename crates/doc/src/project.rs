@@ -1323,7 +1323,7 @@ fn resolve_uncached(
                 let ss = st.sketch(*sketch).ok_or_else(|| lost(&format!("sketch {sketch}")))?;
                 let ci = ss.sketch.curve_index(curve).ok_or_else(|| lost(&format!("sketch curve {curve}")))?;
                 let pts: Vec<Vec3> = ss.sketch.polyline(ci).iter().map(|p| ss.plane.to_world(*p)).collect();
-                let along = if *direction == SurfaceDirection::Sketch { plane.normal() } else { ss.plane.normal() };
+                let along = direction.along(plane.normal(), ss.plane.normal());
                 let mesh = target.mesh();
                 let (f, q, _) = nearest_face(&mesh, *at).ok_or_else(|| lost("the face"))?;
                 wires = crate::project3d::onto_face(&mesh, f, &pts, along);
@@ -1412,7 +1412,7 @@ fn resolve_uncached(
             let (pr, label) = link_plane(doc, target).ok_or_else(|| lost("the plane"))?;
             let onto = doc.resolve_plane_in(vals, &pr, 0, 0, Some(st)).map_err(|_| lost(&format!("plane {label}")))?;
             let onto = plane_in_sketch_frame(doc, &pr, onto, st, frame)?;
-            let along = if *direction == SurfaceDirection::Sketch { plane.normal() } else { ss.plane.normal() };
+            let along = direction.along(plane.normal(), ss.plane.normal());
             let (points, curves) = curve_onto_plane(ss, ci, &onto, along).ok_or_else(|| {
                 DocError::Invalid(format!("{curve} or plane {label} is edge-on to the projection: choose a plane that faces the curve"))
             })?;
@@ -1811,12 +1811,12 @@ pub fn projected_profile(st: &ModelState, receiver: u64, picks: &[&str]) -> Opti
     }
     let (sketch, body, at, direction) = origin?;
     let src = st.sketch(sketch)?;
-    if direction == SurfaceDirection::Sketch {
-        let n = src.plane.normal();
-        let same = |v: Vec3| solidcraft_kernel::points::points_meet(v.into(), dst.plane.normal().into(), 1e-10).unwrap_or(false);
-        if !same(n) && !same(-n) {
-            return None;
-        }
+    // The profile is extruded along its own sketch's normal, so it has to be projected that way.
+    let n = src.plane.normal();
+    let along = direction.along(dst.plane.normal(), n);
+    let same = |v: Vec3| solidcraft_kernel::points::points_meet(v.into(), along.into(), 1e-10).unwrap_or(false);
+    if !same(n) && !same(-n) {
+        return None;
     }
     let index = match region {
         Some(i) if curves.is_empty() => i,
@@ -1997,7 +1997,7 @@ fn projected_wires(
     let (from, normal, turns) = match input {
         SurfaceInput::Sketch { plane, segs, direction, turns, .. } => {
             let from = segs.first().map(|s| plane.to_world(s.start())).unwrap_or(at);
-            let along = if *direction == SurfaceDirection::Sketch { normal } else { plane.normal() };
+            let along = direction.along(normal, plane.normal());
             (from, along, *turns)
         }
         SurfaceInput::Edge { edge, .. } => {

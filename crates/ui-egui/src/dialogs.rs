@@ -850,9 +850,9 @@ crate::dialog_descriptor::dialog_descriptors! {
             SketchSurface {
                 /// Continue past the face's edge.
                 past_edge: bool,
-                /// 0 along this sketch's normal, 1 along that of the sketch each curve is drawn in.
+                /// The way the curves are projected, an index into [`crate::sketch_tools::SURFACE_DIRECTIONS`].
                 along: usize,
-                /// Nobody chose a plane for the sketch: it has no normal, so `along` is not offered.
+                /// Nobody chose a plane for the sketch: it has no normal, so that one is not offered.
                 no_plane: bool,
             },
             SketchProject {
@@ -14188,7 +14188,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             need(0, "sketch curves")?;
             need(1, "a face or plane")?;
             let targets = sels(d, 1);
-            (crate::sketch_tools::PROJECT_TO_SURFACE, crate::sketch_tools::surface_params(sels(d, 0), targets, *along == 1, *past_edge))
+            (crate::sketch_tools::PROJECT_TO_SURFACE, crate::sketch_tools::surface_params(sels(d, 0), targets, *along, *past_edge))
         }
         Kind::Sketch | Kind::Measure { .. } => return Ok(Vec::new()),
         Kind::Assembly(k) => return crate::dialogs_assembly::commands(app, k, &d.inputs),

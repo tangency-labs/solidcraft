@@ -1136,19 +1136,26 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
         }
         Kind::SketchSurface { past_edge, along, no_plane } => {
             let (was_past, was_along) = (*past_edge, *along);
-            let directions = [tr!(app, "ui.project_surface_along_sketch"), tr!(app, "ui.project_surface_along_curves")];
+            // In the order of `SURFACE_DIRECTIONS`. A sketch without a plane has no normal to offer.
+            let directions = [
+                tr!(app, "ui.project_surface_along_sketch"),
+                tr!(app, "ui.project_surface_along_curves"),
+                tr!(app, "sketch.surface.along_x"),
+                tr!(app, "sketch.surface.along_y"),
+                tr!(app, "sketch.surface.along_z"),
+            ];
+            let first = usize::from(*no_plane);
+            let mut chosen = along.saturating_sub(first);
             let targets = crate::selection::items(&d.inputs, 1);
             // A plane has no edge to go past. Off, with the reason, for other targets that refuse it.
             let to_plane = targets.iter().any(|x| matches!(x, Sel::Plane { .. }));
             let refused = crate::sketch_tools::surface_targets_refusal(targets);
             let mut off = false;
-            let mut fields = Vec::new();
-            if !*no_plane {
-                fields.push(
-                    Field::segments("surface_direction", "ui.direction", &mut *along, &directions, &[])
-                        .with_help(tr!(app, "ui.project_surface_direction_tip")),
-                );
-            }
+            let mut fields = vec![
+                Field::choice("surface_direction", "ui.direction", &mut chosen, directions.get(first..).unwrap_or_default())
+                    .with_help(tr!(app, "sketch.surface.direction_tip_3d"))
+                    .target("dialog:surface_direction"),
+            ];
             if !to_plane {
                 fields.push(
                     Field::toggle(
@@ -1162,11 +1169,13 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
                 );
             }
             enter |= render(host, fields);
-            // Both are kept for the next time, as the tool on a planar sketch keeps them.
+            *along = chosen + first;
+            // Kept for the next time, as the tool on a planar sketch keeps them. That tool has no
+            // axes to choose, so an axis lasts as long as the window.
             if was_past != *past_edge {
                 crate::sketch_tools::set_surface_past_edge(*past_edge);
             }
-            if was_along != *along {
+            if was_along != *along && !*no_plane && *along <= 1 {
                 crate::sketch_tools::set_surface_along_curves(*along == 1);
             }
         }

@@ -55,7 +55,7 @@ pub struct SidedCurve {
     pub side: CurveSide,
 }
 
-/// Which normal a [`LinkSource::OnSurface`] curve is projected along onto its face.
+/// Which way a [`LinkSource::OnSurface`] curve is projected onto its face.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SurfaceDirection {
@@ -64,12 +64,37 @@ pub enum SurfaceDirection {
     Sketch,
     /// The normal of the sketch the projected curve is drawn in.
     Curve,
+    /// The X axis of the component that holds the sketch.
+    X,
+    /// Its Y axis.
+    Y,
+    /// Its Z axis.
+    Z,
 }
 
 impl SurfaceDirection {
     /// The default, which a design does not save.
     pub fn is_sketch(&self) -> bool {
         *self == Self::Sketch
+    }
+
+    /// The direction a command calls `name`, in any case.
+    pub fn named(name: &str) -> Option<Self> {
+        [("sketch", Self::Sketch), ("curve", Self::Curve), ("x", Self::X), ("y", Self::Y), ("z", Self::Z)]
+            .into_iter()
+            .find_map(|(n, direction)| n.eq_ignore_ascii_case(name).then_some(direction))
+    }
+
+    /// The direction itself, for a link in a sketch with the normal `sketch` to a curve of a sketch
+    /// with the normal `source`.
+    pub fn along(self, sketch: Vec3, source: Vec3) -> Vec3 {
+        match self {
+            Self::Sketch => sketch,
+            Self::Curve => source,
+            Self::X => Vec3::X,
+            Self::Y => Vec3::Y,
+            Self::Z => Vec3::Z,
+        }
     }
 }
 

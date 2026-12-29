@@ -1,0 +1,50 @@
+{
+  "en": {
+    "sketch.surface.along_x": "X axis",
+    "sketch.surface.along_y": "Y axis",
+    "sketch.surface.along_z": "Z axis",
+    "sketch.surface.direction_tip_3d": "Which way the curves are projected: along the normal of the source sketch each curve is drawn in, along the normal of this sketch if it has a plane, or along an axis."
+  },
+  "ar": {
+    "sketch.surface.along_x": "المحور X",
+    "sketch.surface.along_y": "المحور Y",
+    "sketch.surface.along_z": "المحور Z",
+    "sketch.surface.direction_tip_3d": "اتجاه إسقاط المنحنيات: على امتداد العمودي على الرسم الذي رُسم فيه كل منحنى، أو على امتداد العمودي على هذا الرسم إن كان له مستوى، أو على امتداد محور."
+  },
+  "de": {
+    "sketch.surface.along_x": "X-Achse",
+    "sketch.surface.along_y": "Y-Achse",
+    "sketch.surface.along_z": "Z-Achse",
+    "sketch.surface.direction_tip_3d": "In welche Richtung die Kurven projiziert werden: entlang der Normalen der Skizze, in der jede Kurve gezeichnet ist, entlang der Normalen dieser Skizze, falls sie eine Ebene hat, oder entlang einer Achse."
+  },
+  "he": {
+    "sketch.surface.along_x": "ציר X",
+    "sketch.surface.along_y": "ציר Y",
+    "sketch.surface.along_z": "ציר Z",
+    "sketch.surface.direction_tip_3d": "הכיוון שבו העקומות מוטלות: לאורך הנורמל של הסקיצה שבה שורטטה כל עקומה, לאורך הנורמל של סקיצה זו אם יש לה מישור, או לאורך ציר."
+  },
+  "ja": {
+    "sketch.surface.along_x": "X軸",
+    "sketch.surface.along_y": "Y軸",
+    "sketch.surface.along_z": "Z軸",
+    "sketch.surface.direction_tip_3d": "曲線を投影する方向：各曲線が描かれたスケッチの法線方向、このスケッチに平面がある場合はその法線方向、または軸の方向。"
+  },
+  "ko": {
+    "sketch.surface.along_x": "X축",
+    "sketch.surface.along_y": "Y축",
+    "sketch.surface.along_z": "Z축",
+    "sketch.surface.direction_tip_3d": "곡선을 투영하는 방향: 각 곡선이 그려진 스케치의 법선 방향, 이 스케치에 평면이 있으면 그 법선 방향, 또는 축 방향입니다."
+  },
+  "vi": {
+    "sketch.surface.along_x": "Trục X",
+    "sketch.surface.along_y": "Trục Y",
+    "sketch.surface.along_z": "Trục Z",
+    "sketch.surface.direction_tip_3d": "Hướng chiếu các đường cong: theo pháp tuyến của bản phác thảo chứa từng đường cong, theo pháp tuyến của bản phác thảo này nếu nó có mặt phẳng, hoặc theo một trục."
+  },
+  "zh": {
+    "sketch.surface.along_x": "X 轴",
+    "sketch.surface.along_y": "Y 轴",
+    "sketch.surface.along_z": "Z 轴",
+    "sketch.surface.direction_tip_3d": "曲线的投影方向：沿每条曲线所在草图的法向；如果此草图有平面，也可沿此草图的法向；或沿某个坐标轴。"
+  }
+}

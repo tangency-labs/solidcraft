@@ -69,6 +69,7 @@ fn project_to_surface_selections_match_the_schema_and_the_handler() {
 
     for (p, links) in [
         (json!({"sources":[{"sketch":"Src"}],"face":[10,10,10],"body":"Block","direction":"curve"}), 2),
+        (json!({"sources":[{"sketch":"Src"}],"face":[10,10,10],"body":"Block","direction":"Z"}), 2),
         (json!({"curves":[curve],"faces":[target]}), 1),
         (json!({"sources":[curve],"faces":[target,{"body":"Block","face":[15,15,10]}]}), 1),
         (json!({"sources":[curve],"faces":[target],"past_edge":true}), 1),

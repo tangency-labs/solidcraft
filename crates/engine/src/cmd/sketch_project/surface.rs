@@ -256,9 +256,7 @@ pub(super) fn project_to_surface(s: &mut Session, p: &Value) -> Result<Value> {
     let targets: Vec<Target> = faces.into_iter().map(|(body, at)| Target::Face(body, at)).chain(planes).collect();
     let direction = match p.get("direction") {
         None => SurfaceDirection::Sketch,
-        Some(Value::String(d)) if d.eq_ignore_ascii_case("sketch") => SurfaceDirection::Sketch,
-        Some(Value::String(d)) if d.eq_ignore_ascii_case("curve") => SurfaceDirection::Curve,
-        Some(_) => return Err(bad(CMD, "`direction` must be sketch or curve")),
+        Some(d) => d.as_str().and_then(SurfaceDirection::named).ok_or_else(|| bad(CMD, "`direction` must be sketch, curve, x, y or z"))?,
     };
     let past_edge = match p.get("past_edge") {
         None | Some(Value::Null) => false,

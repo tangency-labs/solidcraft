@@ -64,7 +64,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("project_surface")
         .enabled(in_sketch)
         .contract(&PROJECT_TO_SURFACE_CONTRACT).output(output_schema_for::<ProjectToSurfaceResult>).params(concat!("sources: [{sketch, curve?} (default all non-construction curves) | {sketch, profile: zero-based index} (including holes) | {body, edge: [x,y,z]} | {body, face: [x,y,z]} (all rims)] or curves: [{sketch, curve}…]; ",
-        "faces: [{body, face: [x,y,z]}…] or face: [x,y,z] with body?, and/or planes: [XY|XZ|YZ|construction plane…] (whole sketch curves only); direction?: sketch|curve (default active sketch normal; curve uses each source sketch's normal, model edges always use the active sketch); ",
+        "faces: [{body, face: [x,y,z]}…] or face: [x,y,z] with body?, and/or planes: [XY|XZ|YZ|construction plane…] (whole sketch curves only); direction?: sketch|curve|x|y|z (default active sketch normal; curve uses each source sketch's normal, x, y and z the axes of the component being edited; model edges always use the active sketch); ",
         "at most 500 expanded source and face pairs; linked 3D curves, one undo step; skipped lists sources that miss all faces", created_doc!())),
     CommandSpec::new("sketch.intersection_curve", "Intersection Curve", crate::checked!("sketch.intersection_curve", intersection_curve))
         .at("SKETCH", "REFERENCE")

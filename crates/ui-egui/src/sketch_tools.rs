@@ -690,6 +690,10 @@ fn comb_options_card(app: &mut SolveApp, ctx: &egui::Context, proj: &Proj) {
 /// sketch ([`crate::dialogs::Kind::SketchSurface`]).
 pub(crate) const PROJECT_TO_SURFACE: &str = "sketch.project_to_surface";
 
+/// What Project to Surface's window in a 3D sketch can project along, as the command names it: this
+/// sketch's normal, that of the sketch each curve is drawn in, or an axis.
+pub(crate) const SURFACE_DIRECTIONS: [&str; 5] = ["sketch", "curve", "x", "y", "z"];
+
 /// Whether Project to Surface projects along the normal of each curve's own sketch.
 pub(crate) fn surface_along_curves() -> bool {
     SURFACE_ALONG_CURVES.with(Cell::get)
@@ -2791,9 +2795,10 @@ pub(crate) fn surface_left_out(reply: &Value, several_targets: bool) -> Option<(
     Some((message, true))
 }
 
-/// The parameters that project the picked `curves` to `targets`, faces and planes. Past Edge is
+/// The parameters that project the picked `curves` to `targets`, faces and planes, along the
+/// `along`th of [`SURFACE_DIRECTIONS`] (the first is the command's default). Past Edge is
 /// left out for targets it does not work with ([`surface_targets_refusal`]).
-pub(crate) fn surface_params(curves: &[Sel], targets: &[Sel], along_curves: bool, past_edge: bool) -> Value {
+pub(crate) fn surface_params(curves: &[Sel], targets: &[Sel], along: usize, past_edge: bool) -> Value {
     let sources: Vec<Value> = curves
         .iter()
         .filter_map(|x| match x {
@@ -2809,8 +2814,8 @@ pub(crate) fn surface_params(curves: &[Sel], targets: &[Sel], along_curves: bool
     if !planes.is_empty() {
         params["planes"] = planes.into_iter().filter_map(Sel::construction_key).collect();
     }
-    if along_curves {
-        params["direction"] = json!("curve");
+    if let Some(direction) = SURFACE_DIRECTIONS.get(along).filter(|_| along > 0) {
+        params["direction"] = json!(direction);
     }
     if past_edge && surface_targets_refusal(targets).is_none() {
         params["past_edge"] = json!(true);

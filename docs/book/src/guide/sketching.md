@@ -420,6 +420,9 @@ profiles cut by crossing curves. In a command it is `"past_edge": true`.
 In a 3D sketch the command opens a window instead. Click curves of other sketches for
 **Sketch features**, then click the face to project them to. To pick a plane, click the
 **Face or plane** field first. The curves are previewed before you click **OK**.
+**Direction** also offers the **X axis**, **Y axis** and **Z axis**. It starts on **Source
+sketch**, and has **This sketch** only when you chose a plane for the 3D sketch. In a command
+the axes are `"direction": "x"`, `"y"` and `"z"`.
 
 To start a boss on a cylinder, project a closed profile along **Source sketch** onto
 one cylindrical face. Finish the receiving sketch, select it in the Browser, and start
