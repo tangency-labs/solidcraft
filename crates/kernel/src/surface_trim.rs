@@ -41,6 +41,11 @@ fn check_keep(keep: &TrimKeep<'_>) -> Result<()> {
     if at.iter().any(|p| !p.is_finite()) {
         return Err(KernelError::Invalid("a point to keep is not finite".into()));
     }
+    if let TrimKeep::CutOff { off, .. } = keep
+        && off.iter().any(|p| !p.is_finite())
+    {
+        return Err(KernelError::Invalid("a corner to cut off is not finite".into()));
+    }
     Ok(())
 }
 
@@ -228,6 +233,10 @@ pub fn split_sheet_where_it_cuts(body: &Body, sheet: &Body) -> Result<Option<Vec
 /// The body is split where the tool meets it ([`crate::splitface::split_if_crossed`]), each piece's side
 /// read at a point inside it ([`face_sides`]), and the pieces not kept are taken away
 /// ([`crate::surfaces::faces_taken_away`]); both carry their history, so the kept faces are the body's own, cut.
+///
+/// [`TrimKeep::CutOff`] keeps its regions as [`TrimKeep::Regions`] does: scx has no continuation of a
+/// bounded tool face to the walls beside it, so such a wall comes back whole and the caller, who
+/// checks how far the result reaches, refuses it.
 pub fn trim_keep(body: &Body, tool: &SplitTool, keep: TrimKeep) -> Result<Body> {
     trim_keep_if_crossed(body, tool, keep)?.ok_or_else(crate::splitface::misses_the_faces)
 }
@@ -866,7 +875,7 @@ fn kept_faces(x: &Body, cut: &Parted, tool: &SplitTool, keep: TrimKeep) -> Resul
             }
             kept
         }
-        TrimKeep::Regions(at) => {
+        TrimKeep::Regions(at) | TrimKeep::CutOff { at, .. } => {
             // The most that may part. A point as near two of these regions picks neither.
             let (least, parts) = cut.regions(true)?;
             let open = cut.joins.values().any(|j| *j == Join::Unsure);
@@ -956,7 +965,7 @@ impl Reading {
                         |e: EdgeId| self.by.joins.iter().any(|((id, [a, b]), j)| *id == e && (of(*a) != of(*b) || (of(*a) && *j == Join::Joins)));
                     let mut used = match keep {
                         TrimKeep::Side(_) => Vec::new(),
-                        TrimKeep::Regions(_) => self.stretches(name, bounds)?,
+                        TrimKeep::Regions(_) | TrimKeep::CutOff { .. } => self.stretches(name, bounds)?,
                     };
                     if used.is_empty() {
                         used = self.stretches(name, |_| true)?;
