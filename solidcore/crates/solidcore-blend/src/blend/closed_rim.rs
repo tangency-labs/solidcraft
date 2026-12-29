@@ -317,11 +317,13 @@ fn along_the_rim(
         .map(|p| p.x)
         .collect();
     // (a B-spline of `degree` has as many knots as control radii and `degree + 1` more)
-    Ok((knots.len() == radii.len() + degree + 1).then_some(LawOfRadii {
-        degree,
-        knots,
-        radii,
-    }))
+    Ok(
+        (knots.len() == radii.len() + degree + 1).then_some(LawOfRadii {
+            degree,
+            knots,
+            radii,
+        }),
+    )
 }
 
 /// A closed edge's whole circle.
