@@ -29484,19 +29484,10 @@ fn fan_shroud(turn: f64) -> Body {
 /// slot's walls are counted as 700 (not computed).
 const FAN_SHROUD_AREA: f64 = 10_550.0;
 
-/// solidcraft#35655: [`fan_shroud`]'s slot rounded r 2 where it meets both walls, with the
-/// cup's seam through the slot (the slot a copy of a circular pattern that lands on it). The
-/// seam rulings of both cones meet the slot's side of radius 42 3.0 above its tangent join to
-/// the bottom of radius 1, and run down from there beside that 3.0 piece at 28 degrees: a rail
-/// of the piece's round at r from it crosses the seam r cot(28) = 1.9 r from the seam's
-/// vertex, past the piece's other end from r 1.6. It was refused ("Corner Edge Computation
-/// Failure", status 1001; at r 1.8 "the fillet is larger than the faces beside its edges
-/// allow"). The test compares it with the seam turned 45 degrees off the slot: both are valid
-/// solids, their volumes within 4e-5 times [`FAN_SHROUD_AREA`] of each other.
-#[test]
-fn a_slot_round_across_a_revolved_cup_s_seam_builds_like_the_seam_turned_off() {
-    all_fixes();
-    // the slot's edges on the inner and outer cone, as the round picks them
+/// What a blend adds to [`fan_shroud`] on the edges where the slot meets both walls, with the
+/// cup's seam turned `turn` from the slot. The solid is checked.
+fn fan_shroud_slot_blended(turn: f64, kind: Blend, size: f64) -> f64 {
+    // the slot's edges on the inner and outer cone, as the blend picks them
     let picks = [
         [13.799, 4.807, 30.241],
         [12.653, 3.149, 19.046],
@@ -29509,38 +29500,62 @@ fn a_slot_round_across_a_revolved_cup_s_seam_builds_like_the_seam_turned_off() {
         [23.608, -2.56, 8.029],
         [22.46, -4.159, 20.967],
     ];
-    let bound = 4.0 * 1e-5 * FAN_SHROUD_AREA;
-    let mut added = Vec::new();
-    for turn in [PI / 4.0, 0.0] {
-        let case = format!("the seam {} degrees from the slot", turn.to_degrees());
-        let b = fan_shroud(turn);
-        let mut edges: Vec<usize> = picks.iter().map(|&p| nearest_edge(&b, p)).collect();
-        edges.sort_unstable();
-        edges.dedup();
-        // with the seam through the slot, its two cones' seams split the side's two edges
-        let n = if turn == 0.0 { 10 } else { 8 };
-        assert_eq!(edges.len(), n, "{case}: the slot's edges");
-        let before = b.volume(1e-10).unwrap();
-        blend(
-            &b,
-            Blend::Round,
-            &edges,
-            &vec![2.0; n],
-            &[],
-            Corners::Filled,
-        )
-        .unwrap_or_else(|e| panic!("{case}: the slot does not round: {e:?}"));
-        assert!(b.is_manifold_solid().unwrap(), "{case}");
-        let report = b.check(CheckLevel::All).unwrap();
-        assert!(report.is_valid(), "{case}: {report}");
-        added.push(b.volume(1e-10).unwrap() - before);
-    }
-    assert!(
-        (added[0] - added[1]).abs() <= bound,
-        "the round off the seam added {}, across it {}",
-        added[0],
-        added[1]
+    let case = format!(
+        "{kind:?} {size}, the seam {} degrees from the slot",
+        turn.to_degrees()
     );
+    let b = fan_shroud(turn);
+    let mut edges: Vec<usize> = picks.iter().map(|&p| nearest_edge(&b, p)).collect();
+    edges.sort_unstable();
+    edges.dedup();
+    // with the seam through the slot, its two cones' seams split the side's two edges
+    let n = if turn == 0.0 { 10 } else { 8 };
+    assert_eq!(edges.len(), n, "{case}: the slot's edges");
+    let before = b.volume(1e-10).unwrap();
+    blend(&b, kind, &edges, &vec![size; n], &[], Corners::Filled)
+        .unwrap_or_else(|e| panic!("{case}: the slot is refused: {e:?}"));
+    assert!(b.is_manifold_solid().unwrap(), "{case}");
+    let report = b.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{case}: {report}");
+    b.volume(1e-10).unwrap() - before
+}
+
+/// solidcraft#35655: [`fan_shroud`]'s slot rounded r 2 where it meets both walls, with the
+/// cup's seam through the slot (the slot a copy of a circular pattern that lands on it). The
+/// seam rulings of both cones meet the slot's side of radius 42 3.0 above its tangent join to
+/// the bottom of radius 1, and run down from there beside that 3.0 piece at 28 degrees: a rail
+/// of the piece's round at r from it crosses the seam r cot(28) = 1.9 r from the seam's
+/// vertex, past the piece's other end from r 1.6. It was refused ("Corner Edge Computation
+/// Failure", status 1001; at r 1.8 "the fillet is larger than the faces beside its edges
+/// allow"). The test compares it with the seam turned 45 degrees off the slot: both are valid
+/// solids, their volumes within 4e-5 times [`FAN_SHROUD_AREA`] of each other.
+#[test]
+fn a_slot_round_across_a_revolved_cup_s_seam_builds_like_the_seam_turned_off() {
+    all_fixes();
+    let bound = 4.0 * 1e-5 * FAN_SHROUD_AREA;
+    let [off, across] = [PI / 4.0, 0.0].map(|t| fan_shroud_slot_blended(t, Blend::Round, 2.0));
+    assert!(
+        (off - across).abs() <= bound,
+        "the round off the seam added {off}, across it {across}"
+    );
+}
+
+/// solidcraft#35655: the same edges as in the test above, chamfered. With the seam through the
+/// slot each chamfer here was refused ("the largest distance that fits is 1.692 mm"); with the
+/// seam turned 45 degrees off the slot it built. Now both build and add the same volume, within
+/// the bound of the round's test.
+#[test]
+fn a_slot_chamfer_across_a_revolved_cup_s_seam_builds_like_the_seam_turned_off() {
+    all_fixes();
+    let bound = 4.0 * 1e-5 * FAN_SHROUD_AREA;
+    for size in [2.0, 3.5] {
+        let [off, across] =
+            [PI / 4.0, 0.0].map(|t| fan_shroud_slot_blended(t, Blend::Chamfer, size));
+        assert!(
+            (off - across).abs() <= bound,
+            "the {size} chamfer off the seam added {off}, across it {across}"
+        );
+    }
 }
 
 /// solidcraft#35892's review: a turned cup (outer radius 22.389, the inner wall a cone, its top
