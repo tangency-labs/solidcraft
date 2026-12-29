@@ -418,7 +418,7 @@ pub fn is_taper_dimension(doc: &solidcraft_doc::Document, name: &str) -> bool {
 fn change_param(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "parameters.change";
     let solved = s.solved_sketches();
-    let issues_before = s.joint_issues().clone();
+    let issues_before = s.joint_issues_before_a_change();
     if let Some(changes) = p.get("changes") {
         return change_many(s, changes, &solved, &issues_before);
     }
@@ -1305,7 +1305,7 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
         _ => return Err(bad(cmd, "give `text` or `path`")),
     };
     let solved = s.solved_sketches();
-    let issues_before = s.joint_issues().clone();
+    let issues_before = s.joint_issues_before_a_change();
     let names = s.doc_mut().import_params(&text)?;
     s.settle_value_edit(&solved)?;
     let mate_warnings = broken_mates(s, &issues_before);
