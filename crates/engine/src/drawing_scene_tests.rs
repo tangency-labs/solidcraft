@@ -11405,6 +11405,67 @@ fn a_section_view_draws_its_cutting_line_with_arrows_and_letter_on_its_parent() 
     assert!((b.x - a.x).abs() < 1e-9 && (b.y - a.y - 40.0).abs() < 1e-9, "the letters at the two ends: {a:?} {b:?}");
 }
 
+/// Both sides of a detail reference follow the matching view's current sheet and centre (#43539).
+#[test]
+fn detail_locations_follow_moves_reordering_and_the_targets_grid() {
+    let (mut s, sheet, [front, _]) = front_and_top();
+    let made = run(
+        &mut s,
+        "drawing.view.detail",
+        json!({"parent": ids::encode(front), "boundary": {"circle": {"centre": [100.0, 20.0], "radius": 10.0}}, "place": {"at": [300.0, 100.0]}}),
+    );
+    let detail = ids::decode(made["view"].as_str().unwrap()).unwrap();
+    let text = |s: &mut Session, sheet| {
+        let scene = settled(s, sheet).scene;
+        scene
+            .groups
+            .iter()
+            .filter(|g| g.object == detail && g.kind == ObjectKind::ViewLabel)
+            .flat_map(|g| &g.items)
+            .filter_map(|item| match item {
+                Item::Text(run) => Some(run.text.as_str()),
+                _ => None,
+            })
+            .collect::<String>()
+    };
+    assert_eq!(s.drawing("test").unwrap().detail_mark_text(detail).as_deref(), Some("A"));
+    run(&mut s, "drawing.view.edit", json!({"view": made["view"], "set": {"label": {"show_location": true}}}));
+    let inspected = run(&mut s, "drawing.view.inspect", json!({"view": made["view"]}));
+    assert_eq!(inspected["label"]["show_location"], true);
+    assert_eq!(inspected["label"]["letter"], "A");
+    assert_eq!(inspected["label"]["text"], "DETAIL A (1/C3)\nSCALE 1:1");
+    assert!(text(&mut s, sheet).contains("A (1/D6)"));
+    run(&mut s, "drawing.sheet.add", json!({"name": "Other"}));
+    let other = s.drawing("test").unwrap().sheets.iter().find(|x| x.id != sheet).unwrap().id;
+    run(&mut s, "drawing.view.move_to_sheet", json!({"view": made["view"], "sheet": "Other", "break_alignment": true}));
+    run(&mut s, "drawing.view.edit", json!({"view": made["view"], "set": {"place": {"at": [300.0, 100.0]}}}));
+    assert_eq!(text(&mut s, sheet), "A (2/D6)");
+    run(&mut s, "drawing.view.move", json!({"view": made["view"], "to_mm": [330.0, 225.0]}));
+    assert_eq!(text(&mut s, sheet), "A (2/B7)");
+    assert!(text(&mut s, other).starts_with("DETAIL A (1/C3)"));
+    run(&mut s, "drawing.view.move", json!({"view": ids::encode(front), "to_mm": [90.0, 90.0]}));
+    assert!(text(&mut s, other).starts_with("DETAIL A (1/E2)"));
+    run(&mut s, "drawing.sheet.reorder", json!({"sheets": [ids::encode(other), ids::encode(sheet)]}));
+    assert_eq!(text(&mut s, sheet), "A (1/B7)");
+    assert!(text(&mut s, other).starts_with("DETAIL A (2/E2)"));
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(text(&mut s, sheet), "A (2/B7)");
+    run(&mut s, "edit.redo", json!({}));
+    s.edit_drawing("test", |drawing| {
+        Arc::make_mut(&mut drawing.sheets[0]).border.as_mut().unwrap().grid = solidcraft_geom::drawing_sheet::GridRule::None;
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(text(&mut s, sheet), "A (1)");
+    assert!(text(&mut s, other).starts_with("DETAIL A (2/E2)"));
+    run(&mut s, "drawing.sheet.set", json!({"sheet": "Other", "excluded": {"count": true}}));
+    assert_eq!(text(&mut s, sheet), "A");
+    assert!(text(&mut s, other).starts_with("DETAIL A (1/E2)"));
+    run(&mut s, "drawing.view.edit", json!({"view": made["view"], "set": {"label": {"show_letter": false}}}));
+    assert!(text(&mut s, sheet).is_empty());
+    assert!(!text(&mut s, other).contains("1/E2"));
+}
+
 /// A detail or section moved to a sheet of its own keeps its mark on the parent (#26730): the
 /// parent's sheet still draws the detail's outline and the section's cut, and the child's sheet
 /// keeps its label text alone, as ISO 128 puts a mark on the parent wherever the child's label sits.

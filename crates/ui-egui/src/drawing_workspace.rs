@@ -2630,6 +2630,22 @@ mod tests {
         h.app.run("edit.undo", json!({})).unwrap();
         assert!(!detail(&h).1, "and undone in one step");
 
+        let locations = |h: &Harness| h.app.session.drawing("drawing.inspect").unwrap().view(view).unwrap().label.as_ref().unwrap().show_location;
+        open(&mut h);
+        h.step(&json!({"widget": tr!("ui.drawing_detail.locations")})).unwrap();
+        h.frames(2);
+        assert!(!locations(&h), "a click only changes the draft");
+        h.step(&json!({"widget": "Apply"})).unwrap();
+        h.frames(2);
+        assert!(locations(&h));
+        assert_eq!(h.app.session.undo.len(), steps + 3);
+        h.app.run("edit.undo", json!({})).unwrap();
+        h.frames(3);
+        h.step(&json!({"widget": "OK"})).unwrap();
+        h.frames(2);
+        assert!(!locations(&h), "the open card rereads the setting after Undo");
+        assert_eq!(h.app.session.undo.len(), steps + 2);
+
         open(&mut h);
         h.step(&json!({"widget": "View settings…"})).unwrap();
         h.frames(2);
