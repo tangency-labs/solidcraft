@@ -5854,7 +5854,7 @@ fn a_body_stitched_from_its_faces_says_which_chords_were_read_as_arcs() {
     let faces = solidcore_step::topology::read_faces_with(&ex, item, units, &solidcraft_smlib::pcurves::SmlibImportTrims).unwrap();
     let said = |returned: Vec<u64>| -> Vec<String> {
         let notes = repaired_alone(&faces, &returned).into_iter();
-        notes.map(|(Note::Repaired(m) | Note::LeftOut(m))| m).collect()
+        notes.map(|(Note::Repaired(m) | Note::LeftOut(m) | Note::NotSewn(m))| m).collect()
     };
     let arcs = |n: usize| vec![format!("{n} straight edges across a cylinder read as the arcs they are the chords of")];
     assert_eq!(said(faces.iter().map(|f| f.face).collect()), arcs(4));
