@@ -1619,6 +1619,16 @@ fn move_features_keeps_body_edit_vectors_and_pattern_directions_in_their_frames(
                 let mut edit = params.clone();
                 edit["name"] = json!("Change");
                 run(&mut s, command, edit);
+                if label.contains("without a saved body") {
+                    // The pick lies on one of two bodies, so the command saves which. Older designs don't.
+                    let mut old = (*s.doc).clone();
+                    let id = old.find_feature("Change").unwrap().id;
+                    if let FeatureKind::Draft { body, .. } | FeatureKind::OffsetFace { body, .. } = &mut old.feature_mut(id).unwrap().kind {
+                        *body = None;
+                    }
+                    s = Session::new(old);
+                    s.refresh();
+                }
                 let check = |s: &Session| {
                     let state = s.world_state().unwrap();
                     let bodies: Vec<_> = state.bodies.iter().filter(|body| body.name != "Still").collect();
