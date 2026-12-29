@@ -9493,13 +9493,13 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
     // evaluation takes it from the hole's participants.
     // The bodies to drill, as `hole_body` checks them: `participants`, else `targets` (like an
     // extrude's), else `body`, an empty or null `participants` naming none (#36994).
-    let given = string_list(cmd, p, "participants")?;
+    let to_drill = string_list(cmd, p, "participants")?;
     let targets = string_list(cmd, p, "targets")?;
     let target_features = feature_body_refs(s, p, "target_features", cmd)?;
     // The bodies a hole that names none drills, stored as its participants below: worked out here,
     // before its references place it, so the origin, an axis and the edges are measured on those
     // bodies, not on a hidden body that overlaps them at the pick (#34880 review).
-    let implicit = if !given.is_empty() || !targets.is_empty() || !target_features.is_empty() {
+    let implicit = if !to_drill.is_empty() || !targets.is_empty() || !target_features.is_empty() {
         // Upstream features alone: the bodies they make are looked up at each rebuild, and no
         // other body is drilled.
         None
@@ -9560,8 +9560,8 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
     };
     // The hole is placed on the bodies it is stored to drill below (#34880 review), those its
     // target features make among them, as evaluation takes them (`reference_scope`).
-    let named = if !given.is_empty() {
-        given.clone()
+    let named = if !to_drill.is_empty() {
+        to_drill.clone()
     } else if !targets.is_empty() {
         targets.clone()
     } else {
@@ -9831,7 +9831,7 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
     let mut p = p.clone();
     // The bodies to drill, stored as the references were placed on them above. Those of
     // `target_features` are not: they are looked up at each rebuild.
-    if given.is_empty() {
+    if to_drill.is_empty() {
         if !targets.is_empty() {
             p["participants"] = json!(targets);
         } else if let Some(bodies) = &implicit {
