@@ -60,6 +60,8 @@ fn an_origin_axis_askew_to_the_component_is_refused_with_the_reason() {
     let mut s = Session::default();
     let c = run(&mut s, "component.create", json!({"name":"Askew"}));
     let (component, occurrence) = (c["component"].as_u64().unwrap(), c["occurrence"].as_u64().unwrap());
+    // The first part of a design is grounded when it is made.
+    run(&mut s, "occurrence.ground", json!({"occurrence":occurrence,"grounded":false}));
     run(&mut s, "occurrence.move", json!({"occurrence":occurrence,"axis":[0,0,1],"angle":"30 deg","translate":[5,6,7]}));
     run(&mut s, "component.activate", json!({"component":component,"occurrence":occurrence,"path":[occurrence]}));
     run(&mut s, "sketch.create", json!({"plane":"XY","name":"Askew path"}));
