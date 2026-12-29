@@ -4,6 +4,7 @@ use crate::det::DetMath;
 use crate::vector::{add, cross, dot, length, length_and_unit, length_squared, scaled, sub, unit};
 
 mod fit;
+pub mod pivot;
 
 pub use fit::{CylinderFit, fit_along};
 
@@ -410,6 +411,142 @@ mod tests {
     use super::*;
 
     const Z: [f64; 3] = [0.0, 0.0, 1.0];
+
+    const PIN: pivot::PinInBore = pivot::PinInBore {
+        pin_radius: 4.9,
+        pin_half_length: 15.0,
+        bore_radius: 5.0,
+        plate_half_thickness: 5.0,
+    };
+
+    #[test]
+    fn pivot_first_contact_between_clear_samples() {
+        use crate::interval::{Ivl, sin_cos_certified};
+        use pivot::Contact;
+
+        let path = Ivl::new(0.0, 1.0);
+        let pi = std::f64::consts::PI;
+        let pi = Ivl::checked(pi, pi);
+        let swing = |t: Ivl| {
+            let (sine, _) = sin_cos_certified(pi * t);
+            // On [0, pi] this also bounds a span too wide for quadrant reduction.
+            Ivl::new(sine.lo.max(0.0), sine.hi.min(1.0)) * (pi / Ivl::from(150.0))
+        };
+        for t in [0.0, 1.0] {
+            let gap = PIN.rim_margin(swing(Ivl::from(t))).unwrap().margin;
+            assert!(gap.lo > 0.09999999 && gap.hi < 0.10000001);
+        }
+        let middle = PIN.rim_margin(swing(Ivl::from(0.5))).unwrap().margin;
+        assert!(middle.lo > -0.005809 && middle.hi < -0.005808);
+        let samples = |t: Ivl| (t.lo == t.hi).then(|| swing(t));
+        assert!(matches!(
+            PIN.first_contact(path, 1e-7, 256, samples),
+            Ok(Contact::Unverified(t)) if t == path
+        ));
+
+        let Contact::First { travel, bounds } = PIN
+            .first_contact(path, 1e-7, 256, |t| Some(swing(t)))
+            .unwrap()
+        else {
+            panic!("the outward swing must reach the rim");
+        };
+        // Solve sqrt(50) cos(theta + pi/4) = 4.9, then invert the rising sine.
+        let angle = crate::det::acos(4.9 / 50.0_f64.sqrt()) - std::f64::consts::FRAC_PI_4;
+        let first = crate::det::asin(angle / 1.2_f64.to_radians()) / std::f64::consts::PI;
+        assert!(travel.lo <= first && first <= travel.hi && travel.hi - travel.lo <= 1e-7);
+        assert!(bounds.tilt.lo <= angle && angle <= bounds.tilt.hi);
+        assert!(bounds.margin.lo <= 0.0 && bounds.margin.hi >= 0.0);
+        for ((rim, pin), point) in bounds.rim.into_iter().zip(bounds.pin).zip([5.0, 0.0, 5.0]) {
+            assert_eq!(rim, Ivl::from(point));
+            assert!(pin.lo <= point && point <= pin.hi);
+        }
+        assert!(matches!(
+            PIN.first_contact(path, 1e-7, 256, |t| Some(swing(t).mul_f64(0.5))),
+            Ok(Contact::Clear)
+        ));
+    }
+
+    #[test]
+    fn pivot_signed_turns_and_finite_witnesses() {
+        use crate::interval::Ivl;
+        use pivot::Contact;
+
+        // A different aspect ratio, a non-unit range and a turn towards -X.
+        let pin = pivot::PinInBore {
+            pin_radius: 2.0,
+            pin_half_length: 8.0,
+            bore_radius: 2.5,
+            plate_half_thickness: 3.0,
+        };
+        let path = Ivl::new(2.0, 4.0);
+        let turn = |t: Ivl| Some((t - Ivl::from(2.0)).mul_f64(-0.1));
+        let Contact::First { travel, bounds } = pin.first_contact(path, 1e-8, 200, turn).unwrap()
+        else {
+            panic!("the turn must reach the negative rim");
+        };
+        let angle = crate::det::acos(2.0 / 15.25_f64.sqrt()) - crate::det::atan2(3.0, 2.5);
+        let first = 2.0 + angle * 10.0;
+        assert!(travel.lo <= first && first <= travel.hi && travel.hi - travel.lo <= 1e-8);
+        assert_eq!(bounds.rim, [-2.5, 0.0, 3.0].map(Ivl::from));
+        let [x, _, z] = pin.rim_margin(Ivl::from(-0.1)).unwrap().pin.map(Ivl::mid);
+        let (s, c) = crate::det::sin_cos(-0.1);
+        assert!(((x * c - z * s).abs() - 2.0).abs() < 1e-12);
+        assert!((x * s + z * c).abs() < 8.0);
+        assert!(((x + 2.5) * s + (z - 3.0) * c).abs() < 1e-12);
+        assert!(matches!(
+            pin.first_contact(path, 1e-8, 2, turn),
+            Ok(Contact::Unverified(t)) if t == path
+        ));
+        assert!(matches!(
+            pin.first_contact(Ivl::new(3.9, 4.0), 1e-8, 2, turn),
+            Ok(Contact::Initial(at)) if at.margin.hi < 0.0
+        ));
+    }
+
+    #[test]
+    fn pivot_refuses_invalid_or_unproved_geometry() {
+        use crate::interval::Ivl;
+        use pivot::{Contact, PinInBore, Refusal};
+
+        let zero = Ivl::from(0.0);
+        let path = Ivl::new(0.0, 1.0);
+        let flush = PinInBore {
+            pin_radius: 5.0,
+            ..PIN
+        };
+        assert!(matches!(
+            flush.first_contact(path, 0.01, 1, |_| Some(zero)),
+            Ok(Contact::Initial(at)) if at.margin == zero
+        ));
+        for value in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            let bad = PinInBore {
+                pin_radius: value,
+                ..PIN
+            };
+            assert_eq!(bad.rim_margin(zero).unwrap_err(), Refusal::Dimensions);
+            assert_eq!(
+                PIN.first_contact(path, value, 2, |_| Some(zero))
+                    .unwrap_err(),
+                Refusal::Travel
+            );
+        }
+        for tilt in [Ivl::whole(), Ivl::new(1.0, 0.0), Ivl::from(f64::NAN)] {
+            assert_eq!(PIN.rim_margin(tilt).unwrap_err(), Refusal::Tilt);
+        }
+        let short = PinInBore {
+            pin_half_length: 5.05,
+            ..PIN
+        };
+        assert!(short.rim_margin(zero).is_ok());
+        assert_eq!(
+            short.rim_margin(Ivl::from(0.02)).unwrap_err(),
+            Refusal::OutsideRimModel
+        );
+        assert_eq!(
+            PIN.rim_margin(Ivl::from(0.9)).unwrap_err(),
+            Refusal::OutsideRimModel
+        );
+    }
 
     /// A point on the axis names the rim nearer to it, and a point of the wall next to that rim;
     /// a point beside the axis, one beyond an end and one that is no number name none.
