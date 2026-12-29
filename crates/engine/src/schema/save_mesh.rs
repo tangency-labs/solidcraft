@@ -9,11 +9,11 @@
 //! `path` is the one key the handler refuses when it is left out: it is optional in the type, so the
 //! handler keeps its message, and required in the schema.
 //!
-//! Two keys are read only in some cases, and the contract reads them in the same cases: `ascii`
-//! only when `format` is `stl` (in any case), and `single_instance` only when `slicer` is text. A
-//! value of the wrong type that the handler reads as if the key were left out (`ascii: "yes"` next
-//! to `format: "stl"`, a number for `slicer`) is refused by the contract, as schemas.md has it: that
-//! difference is what warn and strict report.
+//! Two keys are type-checked only in some cases: `ascii` only when `format` is `stl` (in any
+//! case; the handler also takes `ascii: true` for an STL named by `path` alone), and
+//! `single_instance` only when `slicer` is text. A value of the wrong type that the handler reads
+//! as if the key were left out (`ascii: "yes"` next to `format: "stl"`, a number for `slicer`) is
+//! refused by the contract, as schemas.md has it: that difference is what warn and strict report.
 
 use std::borrow::Cow;
 
@@ -47,7 +47,8 @@ pub struct SaveMeshKeys {
     /// The bodies to save, by name. Default: every body.
     #[serde(default)]
     pub bodies: Option<MeshBodies>,
-    /// STL only (read only when `format` is `stl`): true writes ASCII STL instead of binary.
+    /// STL only: true writes ASCII STL instead of binary, whether `format` is `stl` or the
+    /// STL format comes from `path`. Its type is checked only when `format` is `stl`.
     /// Default: false.
     #[serde(default)]
     pub ascii: Option<bool>,
