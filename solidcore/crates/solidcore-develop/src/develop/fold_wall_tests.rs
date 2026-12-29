@@ -1,0 +1,485 @@
+//! Curves folded onto B-spline walls: cylinders and cones in their spline form against
+//! [`fold_curve`]'s own, a parabola's wall against its arc length by hand, an ellipse's right round, and
+//! each refusal. Every bound is read against a dense reading of the exact fold.
+#![allow(clippy::unwrap_used, clippy::indexing_slicing)]
+
+use super::*;
+use crate::develop::test_surfaces::{conic, roof, saddle, sphere_octant, tangent_developable, W};
+
+/// The wall of ruled rows, `v` from 0 to 1.
+fn ruled(u_knots: &[f64], row0: Vec<[f64; 4]>, row1: Vec<[f64; 4]>) -> Surface {
+    Surface::RationalSpline {
+        u_knots: u_knots.to_vec(),
+        v_knots: vec![0.0, 0.0, 1.0, 1.0],
+        homogeneous: row0
+            .into_iter()
+            .zip(row1)
+            .map(|(a, b)| vec![a, b])
+            .collect(),
+    }
+}
+
+const ROUND: [f64; 12] = [0.0, 0.0, 0.0, 1.0, 1.0, 2.0, 2.0, 3.0, 3.0, 4.0, 4.0, 4.0];
+
+/// A whole ellipse of semi-axes `a` and `b` at height `z`, from the x axis counter-clockwise.
+fn oval([a, b]: [f64; 2], z: f64) -> Vec<[f64; 4]> {
+    let on = |x: f64, y: f64| [a * x, b * y, z];
+    let turn = [(1.0, 0.0), (0.0, 1.0), (-1.0, 0.0), (0.0, -1.0), (1.0, 0.0)];
+    let mut row = vec![[a, 0.0, z, 1.0]];
+    for w in turn.windows(2) {
+        let ((x0, y0), (x1, y1)) = (w[0], w[1]);
+        let c = conic(on(x0, y0), on(x0 + x1, y0 + y1), on(x1, y1));
+        row.extend([c[1], c[2]]);
+    }
+    row
+}
+
+fn oval_wall(axes: [f64; 2], [z0, z1]: [f64; 2]) -> Surface {
+    ruled(&ROUND, oval(axes, z0), oval(axes, z1))
+}
+
+/// The cone of half angle 30° and radius 20 at z = 0, between two heights.
+fn cone_wall([z0, z1]: [f64; 2]) -> Surface {
+    let r = |z: f64| [20.0 + z / 3.0_f64.sqrt(); 2];
+    ruled(&ROUND, oval(r(z0), z0), oval(r(z1), z1))
+}
+
+/// Points without weights.
+fn plain(rows: Vec<Vec<[f64; 3]>>, u_knots: Vec<f64>, v_knots: Vec<f64>) -> Surface {
+    Surface::Spline {
+        u_knots,
+        v_knots,
+        points: rows,
+    }
+}
+
+/// The parabola `y = x²/40` over the pieces between `xs`, extruded 40 up z: exact in degree 2. The
+/// pieces' parameters run at different speeds, so only the tangent runs on at a knot.
+fn parabola(xs: &[f64]) -> Surface {
+    let mut row = vec![[xs[0], xs[0] * xs[0] / 40.0]];
+    let mut knots = vec![0.0; 3];
+    let mut at = 0.0;
+    for (i, w) in xs.windows(2).enumerate() {
+        row.extend([
+            [0.5 * (w[0] + w[1]), w[0] * w[1] / 40.0],
+            [w[1], w[1] * w[1] / 40.0],
+        ]);
+        at += 1.0 + i as f64;
+        knots.extend([at; 2]);
+    }
+    knots.push(at);
+    raised(&row, knots)
+}
+
+fn raised(row: &[[f64; 2]], knots: Vec<f64>) -> Surface {
+    let up = |&[x, y]: &[f64; 2]| vec![[x, y, 0.0], [x, y, 40.0]];
+    plain(
+        row.iter().map(up).collect(),
+        knots,
+        vec![0.0, 0.0, 1.0, 1.0],
+    )
+}
+
+/// Its arc from the vertex to `x`: `x √(1 + (x/20)²) / 2 + 10 asinh(x / 20)`.
+fn arc(x: f64) -> f64 {
+    let q = x / 20.0;
+    0.5 * x * (1.0 + q * q).sqrt() + 10.0 * det::asinh(q)
+}
+
+/// The exact fold onto the parabola's wall, the flat's origin at the vertex.
+fn on_parabola(p: Vec3) -> Vec3 {
+    let mut x = p.x;
+    for _ in 0..60 {
+        x -= (arc(x) - p.x) / (1.0 + x * x / 400.0).sqrt();
+    }
+    Vec3::new(x, x * x / 40.0, p.y)
+}
+
+fn anchored(surface: &Surface, at: [f64; 3], out: [f64; 3]) -> FlatAnchor {
+    turned(surface, at, out, 0.0, false).unwrap()
+}
+
+fn turned(
+    surface: &Surface,
+    at: [f64; 3],
+    out: [f64; 3],
+    angle: f64,
+    flip: bool,
+) -> Result<FlatAnchor> {
+    let at = Vec3::from_array(at);
+    let side = (at, Vec3::from_array(out));
+    let k = Kernel::default();
+    FlatAnchor::on_wall(&k, surface, at, side, (Vec2::ZERO, angle), flip, None)
+}
+
+/// Seen from the parabola's outer side (below it), x runs right.
+fn at_vertex(surface: &Surface) -> FlatAnchor {
+    anchored(surface, [0.0; 3], [0.0, -1.0, 0.0])
+}
+
+/// Folded within the target, and read against the exact fold.
+fn follows(
+    anchor: &FlatAnchor,
+    curve: &Curve,
+    span: [f64; 2],
+    fold: &impl Fn(Vec3) -> Vec3,
+) -> (FoldedCurve, f64) {
+    let made = folded(anchor, curve, span, TARGET).unwrap();
+    assert!(made.bound <= TARGET);
+    let far = furthest(&made, curve, span, fold, 1e-11);
+    (made, far)
+}
+
+/// The arc of the parabola from 0 to 20 is `10√2 + 10 asinh 1` = 22.955871, so a flat line to (22.955871,
+/// 10) ends at (20, 10, 10) and keeps its length.
+#[test]
+fn a_line_on_a_parabolas_wall_has_its_length_by_hand() {
+    let s = 10.0 * 2.0_f64.sqrt() + 10.0 * det::asinh(1.0);
+    assert!((s - 22.955_871).abs() < 1e-6);
+    for xs in [
+        vec![-40.0, 40.0],
+        vec![-40.0, 0.0, 40.0],
+        vec![-40.0, 7.0, 40.0],
+    ] {
+        let anchor = at_vertex(&parabola(&xs));
+        let l = line([0.0, 0.0], [s, 10.0]);
+        let (made, far) = follows(&anchor, &l, [0.0, 1.0], &on_parabola);
+        close(ends(&made)[0], [0.0; 3], 1e-9);
+        close(ends(&made)[1], [20.0, 10.0, 10.0], 1e-9);
+        assert!((length(&made) - s.hypot(10.0)).abs() < 1e-4);
+        assert!(far > made.bound / 100.0, "{far:e} of {:e}", made.bound);
+    }
+}
+
+/// A plane that runs on into the parabola: the curvature jumps from 0 to 1/20 at the knot line x = 0.
+/// Lines across it, along it and nearly along it, and circles through it and touching it from either
+/// side, are followed within their bounds.
+#[test]
+fn a_jump_of_curvature_at_a_knot_line_is_counted() {
+    let row = [
+        [-30.0, 0.0],
+        [-10.0, 0.0],
+        [0.0, 0.0],
+        [15.0, 0.0],
+        [30.0, 22.5],
+    ];
+    let wall = raised(&row, vec![0.0, 0.0, 0.0, 1.0, 1.0, 2.0, 2.0, 2.0]);
+    let fold = |p: Vec3| {
+        if p.x < 0.0 {
+            Vec3::new(p.x, 0.0, p.y)
+        } else {
+            on_parabola(p)
+        }
+    };
+    let mut anchors = vec![at_vertex(&wall)];
+    let aside = Vec3::new(-10.0, 0.0, 0.0);
+    let from = Vec2::new(-10.0, 0.0);
+    let side = (aside, Vec3::new(0.0, -1.0, 0.0));
+    let k = Kernel::default();
+    let other = FlatAnchor::on_wall(&k, &wall, aside, side, (from, 0.0), false, None);
+    anchors.push(other.unwrap());
+    let lines = [
+        ([-10.0, 5.0], [20.0, 12.0]),
+        ([20.0, 5.0], [-10.0, 5.0]),
+        ([0.0, 2.0], [0.0, 38.0]),
+        ([0.0, 38.0], [0.0, 2.0]),
+        ([-0.01, 2.0], [0.02, 38.0]),
+        ([0.5, 2.0], [-0.1, 38.0]),
+        ([1e-9, 2.0], [-1e-9, 38.0]),
+        ([-5.0, 2.0], [0.0, 20.0]),
+        ([0.0, 20.0], [5.0, 2.0]),
+    ];
+    for anchor in &anchors {
+        for (a, b) in lines {
+            follows(anchor, &line(a, b), [0.0, 1.0], &fold);
+        }
+        for x in [0.0, 3.0, 5.0, -5.0, 5.0 - 1e-5, 5.0 + 1e-8, 4.99] {
+            follows(anchor, &circle([x, 20.0], 5.0), [0.0, TAU], &fold);
+        }
+    }
+    // Along the line, and on the plane, one line.
+    for (a, b) in [([0.0, 2.0], [0.0, 38.0]), ([-9.0, 2.0], [-2.0, 38.0])] {
+        let made = folded(&anchors[0], &line(a, b), [0.0, 1.0], TARGET).unwrap();
+        assert!(matches!(made.curve, Curve::Line { .. }), "{made:?}");
+    }
+}
+
+/// A cylinder's and a cone's spline forms give the very curves their closed forms do, for either side,
+/// at an angle and on: across their knot lines, past their ends along the rulings, and round.
+#[test]
+fn round_walls_as_splines_agree_with_their_closed_forms() {
+    let walls = [
+        (cylinder(20.0), oval_wall([20.0; 2], [-5.0, 30.0])),
+        (cone(20.0, FRAC_PI_6), cone_wall([-20.0, 20.0])),
+    ];
+    let curves = [
+        (line([-10.0, 3.0], [25.0, 14.0]), [0.0, 1.0]),
+        (line([4.0, -10.0], [4.0, 60.0]), [0.0, 1.0]),
+        (circle([2.0, 5.0], 12.0), [0.0, TAU]),
+        (circle([-20.0, 0.0], 5.0), [1.0, 3.0]),
+    ];
+    for (exact, spline) in &walls {
+        for u in [0.0, 0.7, FRAC_PI_2, 4.0] {
+            for (angle, flip) in [(0.0, false), (0.6, false), (0.0, true), (-2.0, true)] {
+                let out = Vec3::new(det::cos(u), det::sin(u), 0.0);
+                let at = out * 20.0;
+                let k = Kernel::default();
+                let one = FlatAnchor::new(exact, at, (at, out), Vec2::ZERO, angle, flip).unwrap();
+                let up = Some(Vec3::new(0.0, 0.0, 1.0));
+                let place = (Vec2::ZERO, angle);
+                let two = FlatAnchor::on_wall(&k, spline, at, (at, out), place, flip, up).unwrap();
+                close(two.at(), at.to_array(), 1e-12);
+                for (curve, span) in &curves {
+                    let a = folded(&one, curve, *span, 1e-9).unwrap();
+                    let b = folded(&two, curve, *span, TARGET).unwrap();
+                    let (ra, rb) = (made_reader(&a), made_reader(&b));
+                    let line = matches!(a.curve, Curve::Line { .. });
+                    for i in 0..=400 {
+                        let s = f64::from(i) / 400.0;
+                        let far = (ra.point(s) - rb.point(s)).length();
+                        let allowed = a.bound + b.bound + 1e-11;
+                        assert!(
+                            far <= allowed,
+                            "{u} {angle} {flip} {line}: {far:e} {allowed:e}"
+                        );
+                    }
+                    let [ea, eb] = [ends(&a), ends(&b)];
+                    assert!((ea[1] - eb[1]).length() < 1e-8, "{:?}", ea[1] - eb[1]);
+                }
+            }
+        }
+    }
+}
+
+/// On the wall of an ellipse 60 by 40: a level line one way round long ends where it began, one of a
+/// turn and a half runs over the seam, wherever it is anchored, and says how far round it is.
+#[test]
+fn a_closed_wall_is_gone_round() {
+    let (a, b) = (30.0, 20.0);
+    let wall = oval_wall([a, b], [0.0, 25.0]);
+    // The trapezoid rule on a smooth period.
+    let speed = |t: f64| (a * det::sin(t)).hypot(b * det::cos(t));
+    let round: f64 = (0..4096)
+        .map(|i| speed(f64::from(i) * TAU / 4096.0))
+        .sum::<f64>()
+        * TAU
+        / 4096.0;
+    for t in [0.0, 1.1, 3.0, 6.2] {
+        let (s, c) = det::sin_cos(t);
+        let (at, out) = ([a * c, b * s, 10.0], [b * c, a * s, 0.0]);
+        let anchor = anchored(&wall, at, out);
+        for turns in [1.0, 1.5, -1.0] {
+            let l = line([0.0, 2.0], [turns * round, 2.0]);
+            let made = folded(&anchor, &l, [0.0, 1.0], TARGET).unwrap();
+            let [p, q] = ends(&made);
+            close(p, [at[0], at[1], 12.0], 1e-8);
+            let far = made.u[1] - made.u[0];
+            if turns.abs() == 1.0 {
+                close(q, p.to_array(), 1e-7);
+                assert!((far - TAU).abs() < 1e-6, "{far}");
+            } else {
+                close(q, [-at[0], -at[1], 12.0], 1e-7);
+                assert!((far - 3.0 * PI).abs() < 1e-6, "{far}");
+            }
+            assert!((length(&made) - turns.abs() * round).abs() < 1e-4);
+        }
+    }
+}
+
+/// The straight lines may run along either parameter.
+#[test]
+fn the_straight_lines_may_run_along_u() {
+    let Surface::Spline {
+        u_knots,
+        v_knots,
+        points,
+    } = parabola(&[-40.0, 0.0, 40.0])
+    else {
+        panic!()
+    };
+    let rows = |j: usize| points.iter().map(|row| row[j]).collect();
+    let wall = plain(vec![rows(0), rows(1)], v_knots, u_knots);
+    let l = line([-3.0, 0.0], [20.0, 15.0]);
+    follows(&at_vertex(&wall), &l, [0.0, 1.0], &on_parabola);
+}
+
+/// Far from the origin the enclosures are wider, and the bound still holds.
+#[test]
+fn a_wall_far_from_the_origin_is_followed() {
+    let off = Vec3::new(3000.0, -2000.0, 1500.0);
+    let Surface::Spline {
+        u_knots,
+        v_knots,
+        points,
+    } = parabola(&[-40.0, 0.0, 40.0])
+    else {
+        panic!()
+    };
+    let moved = |p: &[f64; 3]| (Vec3::from_array(*p) + off).to_array();
+    let points = points.iter().map(|row| row.iter().map(moved).collect());
+    let wall = plain(points.collect(), u_knots, v_knots);
+    let anchor = anchored(&wall, off.to_array(), [0.0, -1.0, 0.0]);
+    let fold = |p: Vec3| on_parabola(p) + off;
+    follows(
+        &anchor,
+        &line([-20.0, 1.0], [25.0, 18.0]),
+        [0.0, 1.0],
+        &fold,
+    );
+    follows(&anchor, &circle([4.0, 10.0], 8.0), [0.0, TAU], &fold);
+}
+
+/// The curves of a chain share their joints, over a knot line and round a corner.
+#[test]
+fn a_chain_on_a_wall_shares_its_joints() {
+    let anchor = at_vertex(&parabola(&[-40.0, 0.0, 40.0]));
+    let p = [[-5.0, 0.0], [12.0, 0.0], [12.0, 9.0], [-5.0, 9.0]];
+    let sides: Vec<_> = (0..4)
+        .map(|i| (line(p[i], p[(i + 1) % 4]), [0.0, 1.0]))
+        .collect();
+    let made = fold_chain(&Kernel::default(), &anchor, &sides, true, TARGET).unwrap();
+    for i in 0..4 {
+        let next = &made[(i + 1) % 4];
+        assert_eq!(ends(&made[i])[1], ends(next)[0]);
+        assert!(made[i].bound <= TARGET);
+        furthest(&made[i], &sides[i].0, [0.0, 1.0], &on_parabola, 1e-11);
+    }
+}
+
+/// Past the wall's end across its rulings there is nothing to lie on; on the end there is.
+#[test]
+fn a_wall_ends_across_its_rulings() {
+    let wall = parabola(&[-40.0, 0.0, 20.0]);
+    let anchor = at_vertex(&wall);
+    let end = arc(20.0);
+    let past = refusal(&anchor, &line([0.0, 0.0], [end + 0.1, 0.0]), [0.0, 1.0]);
+    assert!(
+        matches!(past, DevelopFailure::OffSurface { .. }),
+        "{past:?}"
+    );
+    let past = refusal(
+        &anchor,
+        &line([end + 1.0, 0.0], [end + 1.0, 9.0]),
+        [0.0, 1.0],
+    );
+    assert!(
+        matches!(past, DevelopFailure::OffSurface { .. }),
+        "{past:?}"
+    );
+    follows(
+        &anchor,
+        &line([0.0, 0.0], [end, 5.0]),
+        [0.0, 1.0],
+        &on_parabola,
+    );
+    let along = line([end, 0.0], [end, 60.0]);
+    follows(&anchor, &along, [0.0, 1.0], &on_parabola);
+}
+
+/// Where a cone's rulings meet, and behind that, seen from the anchor, a spline cone refuses what
+/// the cone does.
+#[test]
+fn a_spline_cone_refuses_its_tip_and_what_is_behind() {
+    let wall = cone_wall([-20.0, 20.0]);
+    let anchor = anchored(&wall, [20.0, 0.0, 0.0], [1.0, 0.0, 0.0]);
+    let tip = refusal(&anchor, &line([0.0, 5.0], [0.0, -41.0]), [0.0, 1.0]);
+    assert_eq!(tip, DevelopFailure::AtApex);
+    let past = refusal(&anchor, &circle([0.0, -40.0], 10.0), [0.0, TAU]);
+    assert_eq!(past, DevelopFailure::BehindApexCut);
+}
+
+/// What doesn't unroll, or can't be read, is refused before any curve.
+#[test]
+fn walls_that_dont_unroll_are_refused() {
+    let why = |s: &Surface| {
+        let e = turned(s, [0.3, 0.2, 0.1], [0.3, 0.2, 1.0], 0.0, false).unwrap_err();
+        *e.develop_failure().unwrap()
+    };
+    assert_eq!(why(&sphere_octant()), DevelopFailure::NoRulings);
+    assert!(matches!(
+        why(&saddle()),
+        DevelopFailure::CurvatureNotZero { .. }
+    ));
+    assert!(matches!(
+        why(&roof()),
+        DevelopFailure::Crease { .. } | DevelopFailure::NoRulings
+    ));
+    assert_eq!(why(&cylinder(3.0)), DevelopFailure::NotSpline);
+    // A twisted ruled wall: straight lines, and no flat.
+    let rows = vec![
+        vec![[0.0, 0.0, 0.0], [0.0, 1.0, 10.0]],
+        vec![[10.0, 0.0, 0.0], [10.0, 4.0, 10.0]],
+    ];
+    let knots = vec![0.0, 0.0, 1.0, 1.0];
+    let twisted = plain(rows, knots.clone(), knots);
+    assert!(matches!(
+        why(&twisted),
+        DevelopFailure::CurvatureNotZero { .. }
+    ));
+}
+
+/// The rulings of a tangent developable turn: a small figure on it closes and keeps its lengths.
+#[test]
+fn a_tangent_developable_keeps_lengths() {
+    let wall = tangent_developable();
+    let k = Kernel::default();
+    let (_, foot) = Wall::new(&k, &wall, Vec3::new(1.5, 1.5, 1.0)).unwrap();
+    let at = foot.at + Vec3::new(1.5, 1.5, 1.0);
+    let side = (at, foot.normal);
+    let anchor = FlatAnchor::on_wall(&k, &wall, at, side, (Vec2::ZERO, 0.4), false, None).unwrap();
+    let arc = circle([0.02, 0.01], 0.05);
+    let made = folded(&anchor, &arc, [0.0, TAU], TARGET).unwrap();
+    let [p, q] = ends(&made);
+    assert!((p - q).length() < 1e-8);
+    assert!((length(&made) - TAU * 0.05).abs() < 1e-6);
+}
+
+/// `up` turns the flat over, and one square to the rulings says nothing.
+#[test]
+fn up_is_the_callers() {
+    let wall = parabola(&[-40.0, 40.0]);
+    let k = Kernel::default();
+    let on = |up: [f64; 3]| {
+        let side = (Vec3::ZERO, Vec3::new(0.0, -1.0, 0.0));
+        let up = Some(Vec3::from_array(up));
+        FlatAnchor::on_wall(&k, &wall, Vec3::ZERO, side, (Vec2::ZERO, 0.0), false, up)
+    };
+    let l = line([0.0, 0.0], [arc(20.0), 10.0]);
+    let up = folded(&on([1.0, 0.0, 0.5]).unwrap(), &l, [0.0, 1.0], TARGET).unwrap();
+    close(ends(&up)[1], [20.0, 10.0, 10.0], 1e-8);
+    let down = folded(&on([0.0, 0.0, -1.0]).unwrap(), &l, [0.0, 1.0], TARGET).unwrap();
+    close(ends(&down)[1], [-20.0, 10.0, -10.0], 1e-8);
+    let why = on([1.0, 0.0, 0.0]).unwrap_err();
+    assert_eq!(
+        why.develop_failure(),
+        Some(&DevelopFailure::NoUnitDirection)
+    );
+}
+
+/// The time of 100 curves on a closed wall of four spans, printed.
+#[test]
+#[ignore = "prints a time"]
+fn a_hundred_curves_on_a_wall_timed() {
+    assert!(W < 1.0);
+    let wall = oval_wall([30.0, 20.0], [0.0, 25.0]);
+    let from = std::time::Instant::now();
+    let anchor = anchored(&wall, [30.0, 0.0, 10.0], [1.0, 0.0, 0.0]);
+    let ready = from.elapsed();
+    let mut pieces = 0;
+    for i in 0..100 {
+        let x = -40.0 + 0.8 * f64::from(i);
+        let made = if i % 2 == 0 {
+            folded(
+                &anchor,
+                &line([x, -5.0], [x + 6.0, 3.0]),
+                [0.0, 1.0],
+                TARGET,
+            )
+        } else {
+            folded(&anchor, &circle([x, 0.0], 4.0), [0.0, PI], TARGET)
+        };
+        pieces += knots(&made.unwrap()).len() - 1;
+    }
+    let all = from.elapsed();
+    println!("anchor {ready:?}; 100 curves, {pieces} pieces: {all:?}");
+}

@@ -151,6 +151,9 @@ pub enum DevelopFailure {
     /// or `RationalSpline` with finite points, positive weights and fitting knots; a `Curve2`
     /// likewise).
     NotSpline,
+    /// The surface's straight lines run along neither of its parameters as one straight piece each
+    /// (degree 1 on two rows of controls), so they can't be read off it.
+    NoRulings,
     /// A coefficient of the Gaussian curvature's numerator on one knot cell is not zero within its
     /// enclosure: the surface does not lie flat there.
     CurvatureNotZero {
@@ -256,6 +259,7 @@ impl DevelopFailure {
             | Self::ImagesApart { .. }
             | Self::NotRuling { .. }
             | Self::NotSpline
+            | Self::NoRulings
             | Self::CurvatureNotZero { .. }
             | Self::Crease { .. }
             | Self::OffFlat { .. }
@@ -350,6 +354,9 @@ impl core::fmt::Display for DevelopFailure {
                 "the flat point's place on the surface is proved only within {bound}, not {target}"
             ),
             Self::NotSpline => f.write_str("the surface or curve has no B-spline form to read"),
+            Self::NoRulings => f.write_str(
+                "the surface's straight lines run along neither of its parameters in one piece",
+            ),
             Self::CurvatureNotZero {
                 cell,
                 coefficient,

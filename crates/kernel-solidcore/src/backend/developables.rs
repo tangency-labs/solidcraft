@@ -47,6 +47,7 @@ fn failure(why: DevelopFailure) -> DevelopRefused {
         | DevelopFailure::VertexGap { .. }
         | DevelopFailure::NoCertifiedInverse { .. }
         | DevelopFailure::NotSpline
+        | DevelopFailure::NoRulings
         | DevelopFailure::CurvatureNotZero { .. }
         | DevelopFailure::Crease { .. }
         | DevelopFailure::OffSurface { .. }

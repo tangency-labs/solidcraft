@@ -80,12 +80,8 @@ pub(crate) fn refuse(why: Unproved, t: [f64; 2]) -> SolidError {
 /// A box past it is not a box of the face: nothing is clipped or clamped to fit it.
 fn inside(flat: &Flat, bx: [[f64; 2]; 2]) -> Result<bool> {
     let cn = flat.nurbs();
-    match (
-        cn.u.get(cn.p),
-        cn.u.get(cn.nu),
-        cn.v.get(cn.q),
-        cn.v.get(cn.nv),
-    ) {
+    let [u, v] = flat.range();
+    match (u.get(cn.p), u.get(cn.nu), v.get(cn.q), v.get(cn.nv)) {
         (Some(&u0), Some(&u1), Some(&v0), Some(&v1)) => {
             Ok(u0 <= bx[0][0] && bx[0][1] <= u1 && v0 <= bx[1][0] && bx[1][1] <= v1)
         }

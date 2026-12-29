@@ -110,8 +110,9 @@ fn parts_of(knots: &[f64], p: usize, n: usize, b: Ivl) -> Option<Vec<Vec<Part>>>
 /// choice among [`parts_of`]'s alternatives; `None` when no choice is.
 fn certified_parts(flat: &Flat, bx: [Ivl; 2]) -> Option<(Vec<Part>, Vec<Part>)> {
     let cn = flat.nurbs();
-    let us = parts_of(&cn.u, cn.p, cn.nu, bx[0])?;
-    let vs = parts_of(&cn.v, cn.q, cn.nv, bx[1])?;
+    let [u, v] = flat.range();
+    let us = parts_of(u, cn.p, cn.nu, bx[0])?;
+    let vs = parts_of(v, cn.q, cn.nv, bx[1])?;
     us.iter()
         .flat_map(|u| vs.iter().map(move |v| (u, v)))
         .find(|(u, v)| {

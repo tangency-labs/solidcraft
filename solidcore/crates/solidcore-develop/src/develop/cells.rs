@@ -26,7 +26,7 @@
 //! | Rust          | Upstream |
 //! |---------------|----------|
 //! | [`Part`]      | (none)   |
-//! | [`parts`]     | (none)   |
+//! | [`parts_in`]  | (none)   |
 //!
 //! Deviations: no upstream counterpart. No recursion. The loops are bounded: the monotone cut
 //! stops at `SPAN_MAX_LEVEL` levels, each bisection halves its interval until no double lies
@@ -74,7 +74,8 @@ fn on_span(a: f64, b: f64, s: usize) -> Piece {
 }
 
 /// The parts of `[t0, t1]`, in order, end to end. `piece` is the pcurve's knot span holding `[t0, t1]`.
-/// `certified` are the surface's certified cells: a curve on a shared knot takes a span some
+/// `range` are the knots along u and v the curve is placed by (`Flat::range`), and
+/// `certified` the surface's certified cells: a curve on a shared knot takes a span some
 /// certified cell has, the lower one when both have.
 ///
 /// # Errors
@@ -82,6 +83,28 @@ fn on_span(a: f64, b: f64, s: usize) -> Piece {
 /// `NotFinite` when `t0` or `t1` is not finite; `NotSpline` when `piece` is not a span of the
 /// pcurve; `OffSurface` where the curve leaves the surface's knot range; `KnotLine` where the curve touches a knot line or is not proved on one piece there;
 /// `Cancelled` when the kernel is cancelled.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn parts_in(
+    k: &Kernel,
+    pc: &NurbsCurve,
+    piece: usize,
+    t0: f64,
+    t1: f64,
+    cn: &Nurbs,
+    range: [&[f64]; 2],
+    certified: &[[usize; 2]],
+) -> Result<Vec<Part>> {
+    let [u, v] = range;
+    if !(t0.is_finite() && t1.is_finite()) {
+        return Err(SolidError::develop(OP, DevelopFailure::NotFinite));
+    }
+    let pu = coordinate_parts(k, pc, piece, t0, t1, u, cn.p, cn.nu, 0, certified)?;
+    let pv = coordinate_parts(k, pc, piece, t0, t1, v, cn.q, cn.nv, 1, certified)?;
+    merge(&pu, &pv, t0, t1)
+}
+
+/// [`parts_in`] by the surface's own knots.
+#[cfg(test)]
 pub(crate) fn parts(
     k: &Kernel,
     pc: &NurbsCurve,
@@ -91,12 +114,7 @@ pub(crate) fn parts(
     cn: &Nurbs,
     certified: &[[usize; 2]],
 ) -> Result<Vec<Part>> {
-    if !(t0.is_finite() && t1.is_finite()) {
-        return Err(SolidError::develop(OP, DevelopFailure::NotFinite));
-    }
-    let pu = coordinate_parts(k, pc, piece, t0, t1, &cn.u, cn.p, cn.nu, 0, certified)?;
-    let pv = coordinate_parts(k, pc, piece, t0, t1, &cn.v, cn.q, cn.nv, 1, certified)?;
-    merge(&pu, &pv, t0, t1)
+    parts_in(k, pc, piece, t0, t1, cn, [&cn.u, &cn.v], certified)
 }
 
 /// The distinct knots strictly inside the knot range `[knots[p], knots[n]]`, ascending.

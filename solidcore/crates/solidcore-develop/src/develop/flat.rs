@@ -59,6 +59,9 @@ pub const STORED_ROUNDINGS: usize = 7;
 pub struct Flat {
     nurbs: Nurbs,
     cells: Vec<[usize; 2]>,
+    /// The knots a parameter box or curve is placed by, along u and v: the surface's own, or with
+    /// their two ends moved out where its end pieces are read past them ([`Flat::unbounded_in_v`]).
+    range: [Vec<f64>; 2],
 }
 
 impl Flat {
@@ -72,6 +75,34 @@ impl Flat {
     #[must_use]
     pub(crate) fn nurbs(&self) -> &Nurbs {
         &self.nurbs
+    }
+
+    /// The knots a parameter box or curve is placed by, along u and v: its cell, and whether it
+    /// lies on the surface.
+    #[must_use]
+    pub(crate) fn range(&self) -> [&[f64]; 2] {
+        let [u, v] = &self.range;
+        [u, v]
+    }
+
+    /// The same surface with its first and last pieces along v read past their ends without limit,
+    /// each by its own polynomial. The certificate holds there too: it proves that no coefficient
+    /// of the curvature's numerator differs from 0 within its enclosure, which says nothing of
+    /// where the parameters lie. How narrow an enclosure is out there, and that the surface is
+    /// regular, each reader proves for its own box ([`crate::develop::patch`]).
+    #[must_use]
+    pub(crate) fn unbounded_in_v(mut self) -> Flat {
+        let [_, v] = &mut self.range;
+        if let (Some(&first), Some(&last)) = (self.nurbs.v.first(), self.nurbs.v.last()) {
+            for knot in v {
+                if *knot == first {
+                    *knot = f64::NEG_INFINITY;
+                } else if *knot == last {
+                    *knot = f64::INFINITY;
+                }
+            }
+        }
+        self
     }
 
     /// Whether `cell` is one of the certified knot cells.
@@ -567,6 +598,41 @@ fn crease_at(
 /// domain past the knots, [`DevelopFailure::CurvatureNotZero`] for
 /// a cell whose curvature is not proved zero, and [`DevelopFailure::Crease`] at a knot line.
 pub fn certify_flat(k: &Kernel, surface: &Surface, domain: [[f64; 2]; 2]) -> Result<Flat> {
+    certify(k, surface, domain).map(|(flat, _)| flat)
+}
+
+/// [`certify_flat`] over the whole surface, and whether it runs on into itself along u: its first and
+/// last rows of controls are the same numbers, and the last cells and the first are one plane where
+/// they meet, by the test of an inner knot line. The period and its seam are certified once each,
+/// however often a curve goes round.
+///
+/// # Errors
+/// As [`certify_flat`].
+pub(crate) fn certify_round(k: &Kernel, surface: &Surface) -> Result<(Flat, bool)> {
+    let (u, v, rows) = read(surface)?;
+    let ends = |knots: &[f64]| Some([*knots.first()?, *knots.last()?]);
+    let domain = ends(&u).zip(ends(&v));
+    let (du, dv) = domain.ok_or_else(|| refuse(DevelopFailure::NotSpline))?;
+    let (flat, done) = certify(k, surface, [du, dv])?;
+    let deg = flat.nurbs.p;
+    let meets = |last: &(Cell, Hom<Poly>)| {
+        let (cell, left) = last;
+        let first = done
+            .iter()
+            .find(|(c, _)| c.kv == cell.kv && c.u[0] == du[0]);
+        first.is_some_and(|(_, right)| crease_at(0, deg, deg, left, right, du[1]).is_none())
+    };
+    let round =
+        rows.first() == rows.last() && done.iter().filter(|(c, _)| c.u[1] == du[1]).all(meets);
+    Ok((flat, round))
+}
+
+/// [`certify_flat`], with each certified cell's normal.
+fn certify(
+    k: &Kernel,
+    surface: &Surface,
+    domain: [[f64; 2]; 2],
+) -> Result<(Flat, Vec<(Cell, Hom<Poly>)>)> {
     let (u, v, rows) = read(surface)?;
     let nu = rows.len();
     let nv = rows.first().map_or(0, Vec::len);
@@ -667,7 +733,8 @@ pub fn certify_flat(k: &Kernel, surface: &Surface, domain: [[f64; 2]; 2]) -> Res
         }
     }
 
-    Ok(Flat {
+    let flat = Flat {
+        range: [u.clone(), v.clone()],
         nurbs: Nurbs {
             p,
             q,
@@ -678,7 +745,8 @@ pub fn certify_flat(k: &Kernel, surface: &Surface, domain: [[f64; 2]; 2]) -> Res
             pw,
         },
         cells: done.iter().map(|(c, _)| [c.ku, c.kv]).collect(),
-    })
+    };
+    Ok((flat, done))
 }
 
 /// The centre of the box of the net's points `(x w, y w, z w) / w`.

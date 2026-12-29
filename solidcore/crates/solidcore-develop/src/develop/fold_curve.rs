@@ -80,6 +80,9 @@
 //! flat lies. On a cone so slender that its tip is far off, the enclosures are wide and the sum passes
 //! the target: [`DevelopFailure::NotCertified`], never a smaller number.
 //!
+//! **A B-spline wall** that unrolls ([`FlatAnchor::on_wall`]) is followed by the same steps, pieces, corners
+//! and joints. What stands for ρ there, the bounds `g` and a step's ends are [`fold_wall`]'s.
+//!
 //! Upstream: none (not in SMLib).
 //!
 //! References: M. P. do Carmo, *Differential Geometry of Curves and Surfaces* (1976), §4-2
@@ -111,6 +114,11 @@ use crate::math::{det, Point2, Point3, Vec2, Vec3, PI, TWO_PI};
 use crate::prism::profile::frame_is_orthonormal;
 use crate::{Result, SolidError};
 
+#[path = "fold_wall.rs"]
+mod fold_wall;
+
+use fold_wall::{Ask, Foot, Node, Wall};
+
 const OP: &str = "develop::fold_curve";
 
 /// Most halvings of one smooth piece: past them a step is far under any target a length has.
@@ -129,7 +137,7 @@ fn fail(failure: DevelopFailure) -> SolidError {
     SolidError::develop(OP, failure)
 }
 
-/// Where a flat lies on a cylinder or a cone: one of its points on a point of the surface, its x
+/// Where a flat lies on a cylinder, a cone or a wall that unrolls: one of its points on a point of the surface, its x
 /// axis at an angle from the parallel there, and the side it reads the right way round from.
 #[derive(Clone, Debug, PartialEq)]
 pub struct FlatAnchor {
@@ -174,9 +182,11 @@ enum Round {
         u0: f64,
         rho0: f64,
     },
+    /// A B-spline wall that unrolls, with the anchor's place.
+    Wall(Box<Wall>),
 }
 
-/// A flat curve folded onto a cylinder or a cone.
+/// A flat curve folded onto a cylinder, a cone or a wall that unrolls.
 #[derive(Clone, Debug, PartialEq)]
 pub struct FoldedCurve {
     /// The curve: a line, a circle or a cubic B-spline.
@@ -187,7 +197,8 @@ pub struct FoldedCurve {
     /// fold.
     pub bound: f64,
     /// The least and greatest angle round the axis along the curve (radians, never taken modulo a
-    /// turn), as near as the curve lies to the fold.
+    /// turn), as near as the curve lies to the fold. On a wall, the share of its length round, as an
+    /// angle: a whole turn is the way round a closed one, and an open one has less.
     pub u: [f64; 2],
 }
 
@@ -339,14 +350,8 @@ impl FlatAnchor {
             }
             _ => return Err(fail(DevelopFailure::NotExactClass)),
         };
-        let facing = natural.dot(normal);
-        if !(facing.abs() > NO_LEAN * normal.length()) {
-            return Err(fail(DevelopFailure::NoUnitDirection));
-        }
-        let lean = [z.z, z.y, z.x].into_iter().find(|c| c.abs() > NO_LEAN);
-        let up = if lean.unwrap_or(1.0) > 0.0 { 1.0 } else { -1.0 };
-        // Seen from the natural normal's side with the axis up, the angle u grows to the right.
-        let right = if (facing > 0.0) == flip { -up } else { up };
+        let up = upward(z);
+        let right = rightward(natural, normal, up, flip)?;
         let (sin, cos) = det::sin_cos(angle);
         let mut anchor = FlatAnchor {
             round,
@@ -365,6 +370,61 @@ impl FlatAnchor {
         Ok(anchor)
     }
 
+    /// [`FlatAnchor::new`] on a B-spline `surface` with a straight line through every point, along one
+    /// of its parameters, that unrolls ([`fold_wall`]). The wall's straight lines stand for the
+    /// rulings, and the direction square to them for the parallel. At no angle the flat's y axis runs along
+    /// the ruling toward `up`, or, with none given, as on a cylinder.
+    ///
+    /// The certificate that the wall unrolls is made here, once for all curves folded from the anchor.
+    ///
+    /// # Errors
+    /// `NotFinite`; `NotSpline`, `CurvatureNotZero` and `Crease` where the wall isn't proved to unroll;
+    /// `NoRulings` where its straight lines can't be read; `NoUnitDirection` for an outward
+    /// direction along the surface or an `up` square to the ruling; `AtApex` where the rulings meet.
+    pub fn on_wall(
+        k: &Kernel,
+        surface: &Surface,
+        near: Point3,
+        (on, normal): (Point3, Vec3),
+        (from, angle): (Point2, f64),
+        flip: bool,
+        up: Option<Vec3>,
+    ) -> Result<FlatAnchor> {
+        let points = [near, on, normal, up.unwrap_or(Vec3::ZERO)];
+        let numbers = [from.x, from.y, angle];
+        let finite = points.into_iter().all(VecExt::is_finite);
+        if !(finite && numbers.into_iter().all(f64::is_finite)) {
+            return Err(fail(DevelopFailure::NotFinite));
+        }
+        let (wall, foot) = Wall::new(k, surface, near)?;
+        let at_apex = || fail(DevelopFailure::AtApex);
+        let Foot {
+            normal: natural, ..
+        } = wall.foot(on).ok_or_else(at_apex)?;
+        let up = match up {
+            None => upward(foot.ruling),
+            Some(up) => {
+                let along = foot.ruling.dot(up);
+                if !(along.abs() > NO_LEAN * up.length()) {
+                    return Err(fail(DevelopFailure::NoUnitDirection));
+                }
+                along.signum()
+            }
+        };
+        // Seen from the side of the ruling's normal with the ruling up, the way u grows is right.
+        let right = rightward(natural, normal, up, flip)?;
+        let (sin, cos) = det::sin_cos(angle);
+        Ok(FlatAnchor {
+            at: near + foot.at,
+            round: Round::Wall(Box::new(wall)),
+            from,
+            cos,
+            sin,
+            right,
+            up,
+        })
+    }
+
     /// The anchor: the point of the surface the flat's point `from` lies on.
     #[must_use]
     pub fn at(&self) -> Point3 {
@@ -381,7 +441,7 @@ impl FlatAnchor {
         let (x, y) = turned(iv(p.x) - iv(self.from.x), iv(p.y) - iv(self.from.y));
         let (dx, dy) = turned(iv(d.x), iv(d.y));
         let (q, dq) = match &self.round {
-            Round::Cylinder { .. } => ([x, y], [dx, dy]),
+            Round::Cylinder { .. } | Round::Wall(_) => ([x, y], [dx, dy]),
             // The ruling leaves the tip along `side · z`; the angle φ falls as `side · u` grows.
             Round::Cone { side, rho0, .. } => {
                 let zero = iv(0.0);
@@ -401,10 +461,12 @@ impl FlatAnchor {
     }
 
     /// The fold of a flat point and rate, enclosed. `None` where the enclosure of a point of a
-    /// cone's flat holds its tip.
+    /// cone's flat holds its tip, and on a wall, where a point is reached from another
+    /// ([`fold_wall`]).
     fn fold(&self, f: &Flat) -> Option<Folded> {
         let ([qx, qy], [dx, dy]) = (f.q, f.dq);
         let (p, d, u, du) = match &self.round {
+            Round::Wall(_) => return None,
             Round::Cylinder {
                 o,
                 x,
@@ -472,6 +534,7 @@ impl FlatAnchor {
     /// tip (module docs).
     fn rates(&self, rho: f64) -> [f64; 4] {
         let g = match &self.round {
+            Round::Wall(_) => [f64::INFINITY; 4],
             Round::Cylinder { radius, .. } => {
                 let k = 1.0 / radius;
                 [1.0, k, k * k, k * k * k]
@@ -508,6 +571,27 @@ impl FlatAnchor {
         }
         Ok(tip)
     }
+}
+
+/// 1 where `z` leans toward +Z, else toward +Y, else toward +X; -1 where away from it.
+fn upward(z: Vec3) -> f64 {
+    let lean = [z.z, z.y, z.x].into_iter().find(|c| c.abs() > NO_LEAN);
+    if lean.unwrap_or(1.0) > 0.0 {
+        1.0
+    } else {
+        -1.0
+    }
+}
+
+/// Whether the flat's right runs with the surface's own (1) or against it (-1), read from the side
+/// `normal` points to, or with `flip` from the other. Seen from the `natural` normal's side with the axis
+/// up, the angle u grows to the right.
+fn rightward(natural: Vec3, normal: Vec3, up: f64, flip: bool) -> Result<f64> {
+    let facing = natural.dot(normal);
+    if !(facing.abs() > NO_LEAN * normal.length()) {
+        return Err(fail(DevelopFailure::NoUnitDirection));
+    }
+    Ok(if (facing > 0.0) == flip { -up } else { up })
 }
 
 /// The angle of a point of a cone's flat from the ray through the anchor, in `[-π, π]`, enclosed.
@@ -638,9 +722,29 @@ fn fold_as(
         made: Vec::new(),
         bound: 0.0,
         u: [f64::INFINITY, f64::NEG_INFINITY],
+        here: None,
+        lead: false,
+        chord: 0.0,
     };
+    if let Round::Wall(wall) = &anchor.round {
+        follow.here = Some(wall.anchor().clone());
+        let start = drawn.map_or(Vec3::ZERO, |(p, _)| p);
+        let lead = Curve::Line {
+            start: Vec3::new(from.x, from.y, 0.0).to_array(),
+            end: start.to_array(),
+        };
+        follow.lead = true;
+        let lead = hermite::smooth_pieces(&lead, [0.0, 1.0]);
+        for piece in lead.iter().flatten().filter(|piece| !piece.is_point()) {
+            follow.piece(piece)?;
+        }
+        follow.lead = false;
+    }
     for piece in &pieces {
         follow.piece(piece)?;
+    }
+    if let Some(kept) = follow.straight(curve) {
+        return Ok(kept);
     }
     follow.spline()
 }
@@ -1013,7 +1117,9 @@ impl FlatAnchor {
         off: f64,
         target: f64,
     ) -> Option<FoldedCurve> {
-        let (Round::Cylinder { x, y, .. } | Round::Cone { x, y, .. }) = &self.round;
+        let (Round::Cylinder { x, y, .. } | Round::Cone { x, y, .. }) = &self.round else {
+            return None;
+        };
         let short = radius * (sweep.abs() - TWO_PI);
         let whole = short.abs() <= target;
         if !whole && short > 0.0 {
@@ -1056,12 +1162,19 @@ struct Follow<'a> {
     made: Vec<Step>,
     bound: f64,
     u: [f64; 2],
+    /// Where the flat has been rolled to on a wall, and whether only to get to the curve's start.
+    here: Option<Node>,
+    lead: bool,
+    /// How far the last step's chord may lie from the fold, on a wall.
+    chord: f64,
 }
 
-/// Why a step isn't kept: it is halved, or, no longer than the target, refused with this.
+/// Why a step isn't kept: it is halved, or, no longer than the target, refused with this. Or it is
+/// cut at a parameter where it meets a knot line of a wall.
 enum Halve {
     Unclear(DevelopFailure),
     Over(f64),
+    At(f64),
 }
 
 impl Follow<'_> {
@@ -1079,7 +1192,10 @@ impl Follow<'_> {
                 Ok(()) => continue,
                 Err(why) => why,
             };
-            let m = 0.5 * (t0 + t1);
+            let m = match why {
+                Halve::At(t) if t0 < t && t < t1 => t,
+                _ => 0.5 * (t0 + t1),
+            };
             let whole = (t1 - t0) * rate;
             let stuck = level >= MAX_LEVEL
                 || !(t0 < m && m < t1)
@@ -1092,6 +1208,9 @@ impl Follow<'_> {
                         bound,
                         target: self.target,
                     }));
+                }
+                Halve::At(_) if stuck => {
+                    return Err(fail(DevelopFailure::KnotLine { t: [t0, t1] }));
                 }
                 _ => {}
             }
@@ -1112,7 +1231,33 @@ impl Follow<'_> {
         first: usize,
     ) -> Result<std::result::Result<(), Halve>> {
         let h = t1 - t0;
-        let rates @ [c1, c2, ..] = piece.rates();
+        if let (Round::Wall(wall), Some(here)) = (&self.anchor.round, &self.here) {
+            let flat = |t: f64| read(self.anchor, piece, t).map(|f| f.mid);
+            let ask = Ask {
+                k: self.k,
+                piece,
+                t: [t0, t1],
+                ends: [f0, f1],
+                target: self.target,
+                lead: self.lead,
+                flat: &flat,
+            };
+            let lift = match wall.step(here, &ask)? {
+                Ok(lift) => lift,
+                Err(why) => return Ok(Err(why)),
+            };
+            let ends = [lift.start, lift.end];
+            if !self.lead {
+                let kept = self.keep(piece, [t0, t1], ends, [lift.remainder, lift.bend], first);
+                if let Err(why) = kept {
+                    return Ok(Err(why));
+                }
+                self.chord = lift.chord;
+            }
+            self.here = Some(lift.node);
+            return Ok(Ok(()));
+        }
+        let rates @ [_, c2, ..] = piece.rates();
         let off = (h * h / 8.0 * c2 + piece.slack()) * FRAME;
         let rho = match self.anchor.clear(f0, f1, off, self.target) {
             Ok(rho) => rho,
@@ -1126,19 +1271,39 @@ impl Follow<'_> {
         // Proved further than the target from the tip, both ends have a fold.
         let at_tip = || fail(DevelopFailure::AtApex);
         let fold = |f: &Flat| self.anchor.fold(f).ok_or_else(at_tip);
+        // The start of a step that goes on from the last is that one's end.
+        let start = match self.made.last() {
+            Some(Step { ends: [_, end], .. }) if self.made.len() > first => *end,
+            _ => fold(f0)?,
+        };
+        let ends = [start, fold(f1)?];
+        Ok(self.keep(piece, [t0, t1], ends, [remainder, g2], first))
+    }
+
+    /// The step with the folds `start` and `end` of its ends, kept where its bound is within the
+    /// target: `remainder` is the cubic's own, `g2` a bound on the fold's second derivative.
+    fn keep(
+        &mut self,
+        piece: &Smooth,
+        [t0, t1]: [f64; 2],
+        [start, end]: [Folded; 2],
+        [remainder, g2]: [f64; 2],
+        first: usize,
+    ) -> std::result::Result<(), Halve> {
+        let h = t1 - t0;
+        let [c1, ..] = piece.rates();
         let slack = piece.slack() * FRAME;
         let rate_slack = piece.rate_slack() * FRAME + g2 * slack * c1;
         let (start, corner) = match self.made.last() {
             Some(Step { ends: [_, end], .. }) if self.made.len() > first => (*end, false),
-            Some(Step { ends: [_, end], .. }) => joined(end, &fold(f0)?, rate_slack),
-            None => (fold(f0)?, false),
+            Some(Step { ends: [_, end], .. }) => joined(end, &start, rate_slack),
+            None => (start, false),
         };
-        let end = fold(f1)?;
         let points = start.p_rad.max(end.p_rad) + slack;
         let ends = 0.25 * h * (start.d_rad.max(end.d_rad) + rate_slack);
         let bound = (remainder + points + ends + self.rounding) * (1.0 + ROUNDING);
         if !(bound <= self.target) {
-            return Ok(Err(Halve::Over(bound)));
+            return Err(Halve::Over(bound));
         }
         self.bound = self.bound.max(bound);
         let ([lo, hi], [a, b]) = (self.u, reached(&start, &end, h));
@@ -1148,7 +1313,31 @@ impl Follow<'_> {
             ends: [start, end],
             corner,
         });
-        Ok(Ok(()))
+        Ok(())
+    }
+
+    /// The one step of a flat line whose fold on a wall is straight within the target: along a ruling, or
+    /// where the wall is flat. The chord keeps the line's own speed, as the fold does.
+    fn straight(&self, curve: &Curve) -> Option<FoldedCurve> {
+        let (Curve::Line { .. }, Round::Wall(_)) = (curve, &self.anchor.round) else {
+            return None;
+        };
+        let [Step { ends: [a, b], .. }] = self.made.as_slice() else {
+            return None;
+        };
+        let [t] = [self.made.first()?.t];
+        let slack = self.rounding + a.p_rad.max(b.p_rad);
+        let bound = (self.chord + slack) * (1.0 + ROUNDING);
+        // The line is read over [0, 1] of the curve's own parameter.
+        (bound <= self.target && t[0] < t[1]).then_some(FoldedCurve {
+            curve: Curve::Line {
+                start: a.p.to_array(),
+                end: b.p.to_array(),
+            },
+            span: [0.0, 1.0],
+            bound,
+            u: self.u,
+        })
     }
 
     /// The steps as one cubic B-spline on the curve's parameter: a double knot between two steps

@@ -936,3 +936,6 @@ fn the_angle_reached_includes_where_the_curve_turns_back() {
         assert!(off <= 2.0 * TARGET / 20.0 + 1e-12, "{from}: {off:e}");
     }
 }
+
+#[path = "fold_wall_tests.rs"]
+mod wall;
