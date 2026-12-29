@@ -1,6 +1,10 @@
 //! A fillet's radius law (`SmFilletLaw` and its kinds): constant, linear, B-spline, and the
 //! law of control radii (`radii`). The surface intersector names it.
 
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Arc;
+
+use crate::blend::fillet_section::section::GN_SHORT_PIECES;
 use crate::blend::round_room;
 use crate::blend::round_room::RoundRefusal;
 use crate::error::blend::trace::defect;
@@ -16,9 +20,11 @@ use crate::nurbs::b_spline_curve::BSplineCurve;
 use crate::nurbs::crv_fit::p1::ParamMethod;
 
 mod arc_length;
+mod hold_line;
 mod radii;
 
 pub use arc_length::ArcLengthMap;
+pub use hold_line::{HoldPoint, HoldRefusal, HOLD_END_SLACK, HOLD_SAMPLES};
 
 /// Why an evaluation asked for one derivative has it: it returns the point and the
 /// derivative.
@@ -71,10 +77,58 @@ pub enum RoundSection {
     SquareToEdge,
 }
 
+/// Where the trace of a variable-radius round stops past the ends of a curved edge whose
+/// law falls outward there (not upstream). Both rounds are the same between the edge's ends;
+/// they differ in how far the surface runs on before the end faces trim it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RunOn {
+    /// Both ends run on by one share of the edge, the larger that keeps every falling end
+    /// at a tenth of its radius or more.
+    #[default]
+    Held,
+    /// Each end runs on by itself and stops where its own radius reaches a tenth of the
+    /// end's, or where the trace turns back (#32976): it reaches further at the end where
+    /// the radius grows. Builds rounds the held run-on is too short for, and the reverse.
+    PerEnd,
+}
+
+/// The pieces the short proofs of one fillet have enclosed (not upstream, #32976), counted across
+/// its laws, its edges and its tries: every law of the fillet carries a clone of one counter. Its
+/// rounds are solved one after another, so what is left at each proof is the same on every machine.
+#[derive(Debug, Clone, Default)]
+pub struct ProofWork(Arc<AtomicUsize>);
+
+impl ProofWork {
+    /// The pieces left of [`GN_SHORT_PIECES`].
+    fn left(&self) -> usize {
+        GN_SHORT_PIECES.saturating_sub(self.0.load(Ordering::Relaxed))
+    }
+
+    /// Counts `pieces` more.
+    fn count(&self, pieces: usize) {
+        self.0.fetch_add(pieces, Ordering::Relaxed);
+    }
+}
+
+/// Not upstream: whether a law let a jump of its slope by as rounding ([`slope_rounding`]), where
+/// the fork's limit would have divided the round. The laws of one fillet and their clones share
+/// it, so a refused fillet can tell whether that limit would build another round (#39682).
+#[derive(Debug, Clone, Default)]
+pub struct RoundingLetBy(Arc<AtomicBool>);
+
+impl RoundingLetBy {
+    /// Whether some law sharing this let such a jump by.
+    #[must_use]
+    pub fn any(&self) -> bool {
+        self.0.load(Ordering::Relaxed)
+    }
+}
+
 /// A fillet law (`SmFilletLaw`, CO-PORTED from unit `blend.fillet_executive_p1`,
 /// whose [`FilletLaw::evaluate`](crate::blend::fillet_executive::p1) lives in that
 /// unit): the radius along the filleted edge and the extended edge curve it keeps.
 #[derive(Debug, Clone)]
+#[allow(clippy::struct_excessive_bools)] // independent switches of one round, not exclusive states
 pub struct FilletLaw {
     /// The law's class and its data.
     pub kind: FilletLawKind,
@@ -87,25 +141,71 @@ pub struct FilletLaw {
     pub extended: Option<BSplineCurve>,
     /// Not upstream: the round the law builds ([`RoundSection::RollingBall`] by default).
     pub section: RoundSection,
+    /// Not upstream: the law was read off its edge, each radius at the edge's own parameter
+    /// ([`FilletLaw::measured_along_its_edge`]).
+    pub measured: bool,
+    /// Not upstream: where the round's trace stops past the edge ([`RunOn::Held`] by default).
+    pub run_on: RunOn,
     /// Not upstream: the law stays on its edge's own parameter even where it has no corner
     /// inside that edge ([`FilletLaw::along_arc_length`] declines it): a piece of a chain
     /// whose law has a corner on some piece.
     pub keeps_parameter: bool,
+    /// Not upstream: the round is one only tried since #32976, so its surface's proof takes the
+    /// short way ([`Self::proves_shortly`]).
+    pub short_proof: bool,
+    /// Not upstream: the work of the fillet's short proofs; `None`: each proof counts by itself.
+    pub proof_work: Option<ProofWork>,
+    /// Not upstream: the round is not built as one face, or was refused as one
+    /// ([`Self::dividing_at_rounding`]): the law keeps the fork's limit for a corner, without
+    /// [`slope_rounding`], and rounding in its slope divides the round as it always did (#39682).
+    /// Fitted along its edge ([`Self::along_arc_length`]), a law takes it for these edges:
+    ///
+    /// - A spline edge whose curvature jumps at a knot inside it. The balls' centres change speed
+    ///   there, so the round's surface has a joint, and as one face its sections can stop short
+    ///   of that joint. This does not put a corner at the knot itself.
+    /// - A closed edge, a cylinder's rim: where the law's slopes differ at its vertex one face
+    ///   does not close on itself, and a shell of one that does is refused.
+    pub divides_at_rounding: bool,
+    /// Not upstream: what tells the fillet that a jump was let by as rounding.
+    pub rounding_let_by: RoundingLetBy,
+    /// Not upstream: the law was fitted along its edge's arc length
+    /// ([`FilletLaw::along_arc_length`]) to a law without corners, so its pieces join with one
+    /// slope: a slope read off either side of one of its knots differs by rounding alone. On a
+    /// piece halved down to a few hundred-thousandths of the edge that rounding is above what
+    /// [`FilletLaw::corner_parameters`] takes for a corner (a control radius rounds by about
+    /// 1e-16, and the slope divides that by the piece's length).
+    pub joins_smoothly: bool,
 }
 
 impl FilletLaw {
     /// A law of `kind` with the default edge map `[0, 1]`, no arc length and no
     /// extended edge curve (`SmFilletLaw::SmFilletLaw`).
     #[must_use]
-    pub const fn new(kind: FilletLawKind) -> Self {
+    pub fn new(kind: FilletLawKind) -> Self {
         Self {
             kind,
             edge_map: Extent1d::from_raw(0.0, 1.0),
             edge_arc_length: 0.0,
             extended: None,
             section: RoundSection::RollingBall,
+            measured: false,
+            run_on: RunOn::Held,
             keeps_parameter: false,
+            short_proof: false,
+            proof_work: None,
+            divides_at_rounding: false,
+            rounding_let_by: RoundingLetBy::default(),
+            joins_smoothly: false,
         }
+    }
+
+    /// This law dividing its round at rounding where `divides` ([`Self::divides_at_rounding`]),
+    /// and telling `let_by` where it does not.
+    #[must_use]
+    pub fn dividing_at_rounding(mut self, divides: bool, let_by: &RoundingLetBy) -> Self {
+        self.divides_at_rounding = divides;
+        self.rounding_let_by = let_by.clone();
+        self
     }
 
     /// This law building the round `section` ([`RoundSection`]).
@@ -113,6 +213,44 @@ impl FilletLaw {
     pub fn with_section(mut self, section: RoundSection) -> Self {
         self.section = section;
         self
+    }
+
+    /// This law with the round's trace stopped past the edge as `run_on` says ([`RunOn`]).
+    #[must_use]
+    pub const fn with_run_on(mut self, run_on: RunOn) -> Self {
+        self.run_on = run_on;
+        self
+    }
+
+    /// Whether the round's surface is proved with coarser pieces and a limit on the work
+    /// ([`crate::blend::fillet_section::section::GnSectionFsg::proving_shortly`], #32976): a
+    /// round that runs on per end, or along a chain that was refused before. A round tried
+    /// before is proved as it was.
+    #[must_use]
+    pub fn proves_shortly(&self) -> bool {
+        self.short_proof || self.run_on == RunOn::PerEnd
+    }
+
+    /// This law counting its short proofs in `work`, the whole fillet's.
+    #[must_use]
+    pub fn with_proof_work(mut self, work: &ProofWork) -> Self {
+        self.proof_work = Some(work.clone());
+        self
+    }
+
+    /// The pieces a short proof of this law's round may still enclose.
+    #[must_use]
+    pub fn proof_pieces_left(&self) -> usize {
+        self.proof_work
+            .as_ref()
+            .map_or(GN_SHORT_PIECES, ProofWork::left)
+    }
+
+    /// Counts the pieces a short proof of this law's round enclosed.
+    pub fn count_proof_pieces(&self, pieces: usize) {
+        if let Some(work) = &self.proof_work {
+            work.count(pieces);
+        }
     }
 
     /// This law staying on its edge's parameter ([`Self::keeps_parameter`]).
@@ -160,13 +298,48 @@ impl FilletLaw {
     /// else is.
     ///
     /// Deviation from the fork: an edge interval or edge map that is not finite or has no
-    /// length is refused, where the fork returns no corners.
+    /// length is refused, where the fork returns no corners. And a jump no larger than rounding
+    /// makes between two spans as short as those beside the knot ([`slope_rounding`]) is no
+    /// corner, where the fork takes every jump over `1e-12` as one: a smooth law fitted in short
+    /// pieces ([`Self::along_arc_length`]) got a corner at one joint in ten. A law along a
+    /// closed edge, or one whose curvature jumps, keeps the fork's limit
+    /// ([`Self::divides_at_rounding`]).
     ///
     /// # Errors
     ///
     /// [`SolidError::InvalidInput`] for an edge interval or edge map that is not finite or
     /// has no length; those of the law curve's `GetKnots` and `Evaluate`.
     pub fn corner_parameters(&self, curve_interval: &Extent1d, reverse: bool) -> Result<Vec<f64>> {
+        self.corners_where(curve_interval, reverse, |_| true)
+    }
+
+    /// Not upstream: whether a corner of the law ([`Self::corner_parameters`]) lies within
+    /// `tol` of the edge parameter `t`. Only the knots there have their slopes evaluated: two
+    /// evaluations of the law curve at such a knot and none elsewhere, where
+    /// `corner_parameters` makes two at every knot. A trace asks this at each of its steps.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Self::corner_parameters`].
+    pub fn has_corner_within(
+        &self,
+        curve_interval: &Extent1d,
+        reverse: bool,
+        t: f64,
+        tol: f64,
+    ) -> Result<bool> {
+        let near = self.corners_where(curve_interval, reverse, |at| (t - at).abs() <= tol)?;
+        Ok(!near.is_empty())
+    }
+
+    /// The corners of [`Self::corner_parameters`] whose edge parameter `wanted` takes; the
+    /// slopes at the other knots are not evaluated.
+    fn corners_where(
+        &self,
+        curve_interval: &Extent1d,
+        reverse: bool,
+        wanted: impl Fn(f64) -> bool,
+    ) -> Result<Vec<f64>> {
         for (ivl, what) in [
             (
                 curve_interval,
@@ -188,41 +361,74 @@ impl FilletLaw {
         let (knots, _) = law_curve.knots(None)?;
         let ivl = law_curve.natural_interval();
         let mut corners = Vec::new();
-        let mut previous: Option<f64> = None;
-        for &law_t in &knots {
-            let repeated = previous == Some(law_t);
-            previous = Some(law_t);
-            if repeated
-                || law_t <= ivl.min()
+        let degree = law_curve.degree()?;
+        let mut distinct = knots.clone();
+        distinct.dedup();
+        // each knot with a span on both sides of it
+        for spans in distinct.windows(3) {
+            let &[before, law_t, after] = spans else {
+                continue;
+            };
+            if law_t <= ivl.min()
                 || law_t >= ivl.max()
                 || law_t <= self.edge_map.min()
                 || law_t >= self.edge_map.max()
             {
                 continue;
             }
-            // slopes in the lower and the upper interval at the knot
-            let left = law_curve.evaluate(law_t, 1, false, false)?;
-            let right = law_curve.evaluate(law_t, 1, true, false)?;
-            let (Some(left), Some(right)) = (left.get(1), right.get(1)) else {
-                return Err(defect(OP_CORNERS, ONE_DERIVATIVE));
-            };
-            let (d_left, d_right) = (left.x, right.x);
-            if (d_left - d_right).abs() <= EFF_ZERO * (1.0 + d_left.abs() + d_right.abs()) {
-                continue;
-            }
             // the edge parameter of the knot (the inverse of the map in Evaluate)
             let t = (law_t - self.edge_map.min()) / map_length;
-            corners.push(if reverse {
+            let at = if reverse {
                 curve_interval.max() - t * curve_interval.length()
             } else {
                 curve_interval.min() + t * curve_interval.length()
-            });
+            };
+            if !wanted(at) {
+                continue;
+            }
+            // slopes in the lower and the upper interval at the knot
+            let left = law_curve.evaluate(law_t, 1, false, false)?;
+            let right = law_curve.evaluate(law_t, 1, true, false)?;
+            let (Some(radius), Some(left), Some(right)) = (left.first(), left.get(1), right.get(1))
+            else {
+                return Err(defect(OP_CORNERS, ONE_DERIVATIVE));
+            };
+            let (radius, d_left, d_right) = (radius.x, left.x, right.x);
+            let rounding = if self.divides_at_rounding {
+                0.0
+            } else {
+                slope_rounding(degree, radius, d_left, law_t - before)
+                    + slope_rounding(degree, radius, d_right, after - law_t)
+            };
+            let (jump, limit) = (
+                (d_left - d_right).abs(),
+                EFF_ZERO * (1.0 + d_left.abs() + d_right.abs()),
+            );
+            if jump <= limit + rounding {
+                if jump > limit {
+                    self.rounding_let_by.0.store(true, Ordering::Relaxed);
+                }
+                continue;
+            }
+            corners.push(at);
         }
         if reverse {
             corners.reverse();
         }
         Ok(corners)
     }
+}
+
+/// How far rounding can take the slope of a law of `degree` at the end of a span of length
+/// `span`, where the radius is `radius` and the slope `slope`.
+///
+/// The slope there is `degree (Q - P) / span`, `P` and `Q` the control radii at that end. Both
+/// are at most `R = |radius| + |slope| span` in size, and each carries up to two roundings of
+/// half an epsilon from the sum that made it and as much again from its product in the
+/// evaluation: `2 epsilon R` each, `4 epsilon R` for the two.
+fn slope_rounding(degree: usize, radius: f64, slope: f64, span: f64) -> f64 {
+    let size = radius.abs() + slope.abs() * span;
+    4.0 * degree as f64 * f64::EPSILON * size / span
 }
 
 const OP_CORNERS: &str = "blend::fillet_standard_solver::p1::FilletLaw::corner_parameters";

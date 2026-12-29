@@ -535,6 +535,59 @@ pub(super) fn pole_of_face<O: ClassObject>(
 }
 
 impl<O: ClassObject> CurveClassification<O> {
+    /// Not upstream (#29866): whether the whole of `interval` lies on the pole of this
+    /// classification's face that both its ends are on: every point of the curve over it
+    /// proved within the band of both tolerances of the pole. The curve's own reach put its
+    /// ends there (docs/booleans.md, "Seams and poles"). A plane just under a cone's apex
+    /// cuts such a loop; it is one point of the cone within the tolerance, not a boundary.
+    ///
+    /// # Errors
+    ///
+    /// Those of the pole's lookup; the kernel's cancellation.
+    pub(crate) fn lies_on_pole(
+        &self,
+        k: &Kernel,
+        geometry: &impl ClassGeometry<O>,
+        interval: &CurveInterval<O>,
+    ) -> Result<bool> {
+        let (start, end) = (&interval.start, &interval.end);
+        if start.point_class() != PointClassType::Vertex
+            || end.point_class() != PointClassType::Vertex
+            || start.object() != end.object()
+        {
+            return Ok(false);
+        }
+        let Some(vertex) = start.object() else {
+            return Ok(false);
+        };
+        if !pole_of_face(geometry, vertex, self.face())? {
+            return Ok(false);
+        }
+        let curve = self.curve_geometry(geometry)?;
+        let Some(pole) = geometry.classification_vertex_point(vertex) else {
+            return Ok(false);
+        };
+        if curve.dim() != 3 {
+            return Ok(false);
+        }
+        let band = xsect_tol_3d_from_zones(
+            k,
+            src_zone_tol_3d_of(k, Some(self)),
+            object_zone_tol_3d(k, geometry, Some(vertex))?,
+        );
+        // only the ball about the pole counts: the other curve is this one's start alone
+        let at = interval.interval.min();
+        let start_only = Extent1d::from_min_max(at, at);
+        curve.proved_near(
+            k,
+            &interval.interval,
+            curve,
+            &start_only,
+            0.0,
+            &[(pole, band)],
+        )
+    }
+
     fn p5_closed(&self, k: &Kernel, geometry: &impl ClassGeometry<O>) -> Result<bool> {
         let Some(handle) = self.curve() else {
             return Ok(false);

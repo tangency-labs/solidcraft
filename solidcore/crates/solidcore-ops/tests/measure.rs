@@ -4,6 +4,7 @@
 
 use std::f64::consts::PI;
 
+use solidcore::math::det::sqrt as root;
 use solidcore_ops::face_surface::FaceSurface;
 use solidcore_ops::session;
 use solidcore_ops::surface::ruled;
@@ -282,6 +283,73 @@ fn a_box_bounds_class_and_counts() {
     assert!(b.classify_point([f64::INFINITY, 0.0, 0.0]).is_err());
     assert!(b.is_manifold_solid().unwrap());
     assert_eq!(b.solid_count().unwrap(), 1);
+}
+
+/// #36483: a point above a turned body's flat top is outside, though the ray fired from it
+/// passes a rim within tolerance. The cylinder has radius 2 and height 1 and is turned 1.1 rad
+/// about the axis (2, -1, 3). In the cylinder's own frame the ray along world x has the
+/// direction d, the x axis turned back; d's z is about -0.004, so it falls slowly. Each point is
+/// 3.5 back along d from a point `over` above the rim where d leaves the wall radially, so it
+/// is `over` + 3.5 |d.z|, about 0.014, above the top plane, and so outside. The ray meets the
+/// top plane only after it has passed the rim, beyond the radius.
+#[test]
+#[allow(clippy::disallowed_methods)] // the ray's closed form, not ops geometry
+fn a_point_above_a_turned_top_is_outside_though_its_ray_passes_the_rim() {
+    all_fixes();
+    let axis = [2.0, -1.0, 3.0];
+    let turn = solidcore_ops::affine::rotation([0.0; 3], axis, 1.1).unwrap();
+    let back = solidcore_ops::affine::rotation([0.0; 3], axis, -1.1).unwrap();
+    let [dx, dy, dz] = solidcore_ops::affine::apply_point(&back, [1.0, 0.0, 0.0]);
+    assert!(dz < -0.004 && dz > -0.0041, "{dz}");
+    let radial = solidcore::math::det::sqrt(dx * dx + dy * dy);
+    let (qx, qy) = (2.0 * dx / radial, 2.0 * dy / radial);
+    let body = make_cylinder([0.0; 3], 2.0, 1.0).unwrap();
+    body.transform(&turn).unwrap();
+    for over in [5e-6, 1.2e-5, 1.5e-5, 1.8e-5, 5e-5, 1e-3] {
+        let p = [qx - 3.5 * dx, qy - 3.5 * dy, 1.0 + over - 3.5 * dz];
+        let turned = solidcore_ops::affine::apply_point(&turn, p);
+        assert_eq!(
+            body.classify_point(turned).unwrap(),
+            PointClass::Outside,
+            "{over}"
+        );
+    }
+    // the middle of the body is still inside
+    let middle = solidcore_ops::affine::apply_point(&turn, [0.0, 0.0, 0.5]);
+    assert_eq!(body.classify_point(middle).unwrap(), PointClass::Inside);
+}
+
+/// A point just before a turned block is outside, though the ray fired from it along world x
+/// passes an edge within tolerance. The block is 16 x 14 x 9 and turned 0.35 rad about y, which
+/// makes its edge at x = 8, z = -4.5 the lowest line of the block (checked below). Every point
+/// lies `under` that edge, lower than all of the block, and so outside it. The ray passes the
+/// edge farther off than the edge's tolerance, but near enough for the end face to take the hit.
+#[test]
+fn a_point_below_a_turned_block_is_outside_though_its_ray_passes_an_edge() {
+    all_fixes();
+    let turn = solidcore_ops::affine::rotation([0.0; 3], [0.0, 1.0, 0.0], 0.35).unwrap();
+    let [ex, ey, ez] = solidcore_ops::affine::apply_point(&turn, [8.0, 1.25, -4.5]);
+    for corner in [[-8.0, 1.25, -4.5], [-8.0, 1.25, 4.5], [8.0, 1.25, 4.5]] {
+        assert!(solidcore_ops::affine::apply_point(&turn, corner)[2] > ez + 1.0);
+    }
+    let block = make_box([-8.0, -7.0, -4.5], [16.0, 14.0, 9.0]).unwrap();
+    block.transform(&turn).unwrap();
+    for back in [0.7, 24.0] {
+        for under in [5e-6, 1.1e-5, 1.3e-5, 1.5e-5, 1.7e-5, 5e-5, 1e-3] {
+            assert_eq!(
+                block.classify_point([ex - back, ey, ez - under]).unwrap(),
+                PointClass::Outside,
+                "{under} under the edge, {back} before it"
+            );
+        }
+        // the same ray over the edge starts under the block's slanted bottom, or before it
+        assert_eq!(
+            block.classify_point([ex - back, ey, ez + 1e-3]).unwrap(),
+            PointClass::Outside,
+            "{back}"
+        );
+    }
+    assert_eq!(block.classify_point([0.0; 3]).unwrap(), PointClass::Inside);
 }
 
 /// Many points at once classify as each does alone, in order, a point that is not finite
@@ -1882,6 +1950,72 @@ fn a_face_normal_angle_interval_holds_every_normal_s_angle() {
     );
 }
 
+/// #41983: the wall of a half-round notch in an extruded outline is read in as few steps as the
+/// wall of the same arc bulging outward, and either way the interval holds the closed form. The
+/// arc is of radius 1 about (10, 5), in the side at x = 10 of a 10 mm square: from `+z` every
+/// normal is a quarter turn away, and from `+x` they turn from 0, at the arc's middle, to a
+/// quarter turn at its ends. The notch's wall has its arc along its second parameter: its
+/// pieces were halved along the wall's straight lines too, so there were as many as the square
+/// of the bulge's.
+#[test]
+fn a_notch_s_wall_is_read_in_as_few_steps_as_a_bulge_s() {
+    use solidcore_ops::cancel::{self, CancelToken};
+    use solidcore_ops::sweep::{extrude, DraftCorner};
+    all_fixes();
+    let corners = [
+        [10.0, 6.0, 0.0],
+        [10.0, 10.0, 0.0],
+        [0.0, 10.0, 0.0],
+        [0.0, 0.0, 0.0],
+        [10.0, 0.0, 0.0],
+        [10.0, 4.0, 0.0],
+    ];
+    let mut steps = Vec::new();
+    // from (10, 4) to (10, 6): the bulge anticlockwise by (11, 5), the notch clockwise by (9, 5)
+    for axis in [[0.0, 0.0, 1.0], [0.0, 0.0, -1.0]] {
+        let mut outline = vec![SweepCurve::Arc {
+            center: [10.0, 5.0, 0.0],
+            axis,
+            reference: [0.0, -1.0, 0.0],
+            radius: 1.0,
+            start: 0.0,
+            end: PI,
+        }];
+        outline.extend(corners.windows(2).map(|w| SweepCurve::Line {
+            start: w[0],
+            end: w[1],
+        }));
+        let up = [0.0, 0.0, 1.0];
+        let body = extrude(&outline, up, 10.0, 0.0, DraftCorner::Curvature, true).unwrap();
+        let (_, order) = body.to_record().unwrap();
+        let walls: Vec<usize> = (0..order.faces.len())
+            .filter(|&f| body.face_plane_normal(&order, f).unwrap().is_none())
+            .collect();
+        assert_eq!(walls.len(), 1, "{walls:?}");
+        for (d, want) in [
+            (up, [PI / 2.0, PI / 2.0]),
+            ([1.0, 0.0, 0.0], [0.0, PI / 2.0]),
+        ] {
+            let token = CancelToken::after_polls(u64::MAX);
+            let got = cancel::within(&token, || {
+                body.face_normal_angle_interval(&order, walls[0], d)
+            });
+            let [lo, hi] = got.unwrap().unwrap();
+            assert!(
+                lo <= want[0] && want[0] - lo < 0.021,
+                "{lo} against {want:?}"
+            );
+            assert!(
+                hi >= want[1] && hi - want[1] < 0.021,
+                "{hi} against {want:?}"
+            );
+            steps.push(token.polls().unwrap());
+        }
+    }
+    let (bulge, notch) = (steps[0] + steps[1], steps[2] + steps[3]);
+    assert!(notch <= 2 * bulge, "{notch} against {bulge}: {steps:?}");
+}
+
 /// `Body::curve_face_gap_bound` bounds a spline and a conic on a face near 0, bounds a lifted
 /// spline at its shift, rejects out-of-range face indices, returns `None` for invalid interval
 /// or floor, and honours cancellation.
@@ -2398,6 +2532,164 @@ fn face_internal_points_lie_inside_each_face_and_honour_cancel() {
         assert!(plate_faces.insert(tag), "duplicate plate face {tag}: {p:?}");
     }
     assert_eq!(plate_faces.len(), 7);
+}
+
+/// A tolerant imported-style rim need not lie on either of the surfaces it joins. The exact
+/// cylinder still fits the record: its radius-r, height-h faces and pcurves are unchanged,
+/// while the closed rim is moved radially and axially by g. Its tube covers sqrt(2) g and
+/// its end vertex's ball covers the same gap. Thus `V = integral_0^h pi r^2 dz = pi r^2 h`,
+/// independent of g. Interior face points and picks must use those trimmed surfaces.
+#[test]
+fn tolerant_closed_rims_keep_exact_face_points_and_picks() {
+    all_fixes();
+    for (radius, height) in [(3.0, 8.0), (6.0, 11.0)] {
+        // Millimetres: 0.002 mm is two micrometres.
+        for gap in [0.0, 2e-3] {
+            for turned in [false, true] {
+                let case = format!("r={radius}, h={height}, gap={gap}, turned={turned}");
+                let primitive = make_cylinder([0.0; 3], radius, height).unwrap();
+                let (mut record, _) = primitive.to_record().unwrap();
+                let rim = record
+                    .edges
+                    .iter()
+                    .position(|edge| {
+                        edge.vertices[0] == edge.vertices[1]
+                            && matches!(&edge.curve, Curve::Circle { frame, .. }
+                                if (frame.origin[2] - height).abs() < 1e-9)
+                    })
+                    .unwrap();
+                let incident: std::collections::BTreeSet<usize> = record.edges[rim]
+                    .uses
+                    .iter()
+                    .map(|u| u.face as usize)
+                    .collect();
+                assert_eq!(incident.len(), 2, "{case}");
+
+                // Keep the rim's own spline parameterisation, which the existing pcurves use.
+                // Drop only its circle label: imported closed splines need no analytic label.
+                let mut curve = Curve::clone(&record.edges[rim].nurbs.take().unwrap());
+                let scale = (radius + gap) / radius;
+                match &mut curve {
+                    Curve::Spline { points, .. } => {
+                        for p in points {
+                            p[0] *= scale;
+                            p[1] *= scale;
+                            p[2] += gap;
+                        }
+                    }
+                    Curve::RationalSpline { homogeneous, .. } => {
+                        for h in homogeneous {
+                            h[0] *= scale;
+                            h[1] *= scale;
+                            h[2] += gap * h[3];
+                        }
+                    }
+                    other => panic!("a cylinder rim needs its spline form: {other:?}"),
+                }
+                record.edges[rim].curve = curve;
+                if gap > 0.0 {
+                    // Record tolerances are intersection tolerances; the kernel's zones are
+                    // half of them. The edge's 0.004 mm zone covers sqrt(2) g. The vertex's
+                    // 0.006 mm zone covers twice that endpoint gap, as the vertex check needs.
+                    record.edges[rim].tolerance = 8e-3;
+                    for vertex in record.edges[rim].vertices {
+                        record.vertices[vertex as usize].tolerance = 12e-3;
+                    }
+                    assert!(12e-3 < 1000.0 * record.tolerance);
+                }
+                // The supports' exact cylinder is a witness for these stated zones; preserve
+                // the data rather than healing its displaced curve back onto the supports.
+                let (body, order) = Body::from_record(&record, true).unwrap();
+                let pose = |[x, y, z]: [f64; 3]| if turned { [z, y, -x] } else { [x, y, z] };
+                if turned {
+                    body.transform(&[
+                        [0.0, 0.0, -1.0, 0.0],
+                        [0.0, 1.0, 0.0, 0.0],
+                        [1.0, 0.0, 0.0, 0.0],
+                        [0.0, 0.0, 0.0, 1.0],
+                    ])
+                    .unwrap();
+                }
+                let report = body.check(solidcore_ops::check::CheckLevel::All).unwrap();
+                assert!(report.is_valid(), "{case}: {report}");
+                for &face in &incident {
+                    let distance = body.edge_face_largest_gap(&order, rim, face).unwrap();
+                    assert!(distance + 1e-9 >= gap, "{case}: gap {distance}");
+                    assert!(
+                        distance <= std::f64::consts::SQRT_2 * gap + 1e-9,
+                        "{case}: gap {distance}"
+                    );
+                }
+                let volume = body.mass_properties(1e-8).unwrap().volume;
+                assert!(
+                    near(volume, PI * radius * radius * height, 1e-8),
+                    "{case}: {volume}"
+                );
+
+                let known = [pose([0.0, 0.0, height]), pose([0.0, radius, height / 2.0])];
+                let picked: std::collections::BTreeSet<usize> = known
+                    .into_iter()
+                    .map(|p| body.face_at(&order, p, 1e-8).unwrap().unwrap())
+                    .collect();
+                assert_eq!(picked, incident, "{case}: fixed interior picks");
+                for face in incident {
+                    let point = body.face_internal_point(&order, face).unwrap();
+                    assert!(point.iter().all(|x| x.is_finite()), "{case}: {point:?}");
+                    assert_eq!(
+                        body.face_at(&order, point, 1e-8).unwrap(),
+                        Some(face),
+                        "{case}"
+                    );
+                    let distances = body.face_distances_within(&order, &[point], 1e-8).unwrap();
+                    assert!(
+                        distances[face][0].is_some_and(|d| d <= 1e-8),
+                        "{case}: {distances:?}"
+                    );
+                    assert!(
+                        distances.iter().enumerate().all(|(other, row)| {
+                            other == face || row[0].is_none_or(|d| d > 1e-8)
+                        }),
+                        "{case}: the point must be inside one face: {point:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// A face's support is not its trimmed region: the axis crosses both planes of this annulus
+/// through their holes, where there is no face. The remaining ring has V = pi (R^2-r^2) h.
+#[test]
+fn exact_face_picks_leave_annular_cap_holes_empty() {
+    all_fixes();
+    let outer = make_cylinder([0.0; 3], 5.0, 3.0).unwrap();
+    let bore = make_cylinder([0.0, 0.0, -1.0], 2.0, 5.0).unwrap();
+    let ring = solidcore_ops::boolean::boolean(outer, bore, solidcore_ops::BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let order = ring.own_order();
+    let holes = [[0.0; 3], [0.0, 0.0, 3.0]];
+    let distances = ring.face_distances_within(&order, &holes, 1e-8).unwrap();
+    assert!(
+        distances
+            .iter()
+            .flatten()
+            .all(|d| d.is_none_or(|d| d > 1e-8)),
+        "{distances:?}"
+    );
+    for p in holes {
+        assert_eq!(ring.face_at(&order, p, 1e-8).unwrap(), None);
+    }
+    for face in 0..order.faces.len() {
+        let p = ring.face_internal_point(&order, face).unwrap();
+        assert!(p[0] * p[0] + p[1] * p[1] >= 4.0 - 1e-8, "{p:?}");
+        assert_eq!(ring.face_at(&order, p, 1e-8).unwrap(), Some(face));
+    }
+    assert!(near(
+        ring.mass_properties(1e-8).unwrap().volume,
+        PI * (25.0 - 4.0) * 3.0,
+        1e-8
+    ));
 }
 
 /// Each record face of `b` as the pull-side facts take it: planes and cylinders as their
@@ -2994,4 +3286,278 @@ fn normals_past_an_angle_on_a_holed_block() {
     assert!(b
         .normals_past(&order, &faces, [0.0, 0.0, 1.0], 4.0)
         .is_err());
+}
+
+/// Turns and moves for [`farthest_as`]: as built; turned by an exact rotation; turned and moved
+/// far out; and the turned one at a hundredth and at a thousand times the size.
+fn farthest_poses() -> Vec<(&'static str, f64, [[f64; 4]; 4])> {
+    let posed = |s: f64, t: [f64; 3]| {
+        let c = s / 3.0;
+        [
+            [c, 2.0 * c, -2.0 * c, 0.0],
+            [2.0 * c, c, 2.0 * c, 0.0],
+            [2.0 * c, -2.0 * c, -c, 0.0],
+            [t[0], t[1], t[2], 1.0],
+        ]
+    };
+    let identity = [
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ];
+    vec![
+        ("as built", 1.0, identity),
+        ("turned", 1.0, posed(1.0, [0.0; 3])),
+        (
+            "far out",
+            1.0,
+            posed(1.0, [100_000.0, -200_000.0, 50_000.0]),
+        ),
+        ("small", 0.01, posed(0.01, [3.0, -7.0, 2.0])),
+        ("large", 1000.0, posed(1000.0, [3.0, -7.0, 2.0])),
+    ]
+}
+
+/// The body `make` builds is farthest from each point at the distance beside it, in every pose
+/// ([`farthest_poses`]), and the point named is that far away.
+fn farthest_as(name: &str, make: &dyn Fn() -> Body, cases: &[([f64; 3], f64)]) {
+    for (pose, scale, m) in farthest_poses() {
+        let body = make();
+        body.transform(&m).unwrap();
+        for &(p, want) in cases {
+            let mut at = [0.0; 3];
+            let [x, y, z, t] = m;
+            for ((((out, x), y), z), t) in at.iter_mut().zip(x).zip(y).zip(z).zip(t) {
+                *out = p[0] * x + p[1] * y + p[2] * z + t;
+            }
+            let found = body.farthest_from_point(at).unwrap().unwrap();
+            // relative rounding, and that of coordinates of 200000 (3e-11 each)
+            let tol = 1e-11 * want * scale + if pose == "far out" { 1e-9 } else { 0.0 };
+            let off = (found.distance - want * scale).abs();
+            assert!(
+                off <= tol,
+                "{name}, {pose}, from {p:?}: {} and not {}",
+                found.distance / scale,
+                want
+            );
+            let [x, y, z] = found.to;
+            let (dx, dy, dz) = (x - at[0], y - at[1], z - at[2]);
+            let away = root(dx * dx + dy * dy + dz * dz);
+            assert!((away - found.distance).abs() <= tol, "{name}, {pose}");
+            assert_eq!(found.from, at);
+        }
+    }
+}
+
+/// #34560: the farthest point of a whole primitive, by hand. A ball: the distance to its centre
+/// and its radius. A cylinder or a cone: the far side of one of its rims. A ring: the distance
+/// from the far side of its core circle and the tube's radius, also from its axis, where a whole
+/// circle is equally far. A box: a corner.
+#[test]
+fn farthest_from_point_of_primitives_is_the_closed_form() {
+    all_fixes();
+    farthest_as(
+        "ball",
+        &|| make_sphere([0.0; 3], 10.0).unwrap(),
+        &[
+            ([20.0, 10.0, 20.0], 40.0),
+            ([0.0; 3], 10.0),
+            ([0.0, 0.0, 7.0], 17.0),
+            ([3.0, 4.0, 0.0], 15.0),
+            ([1e-7, 0.0, 0.0], 10.000_000_1),
+            ([0.0, 0.0, -1000.0], 1010.0),
+        ],
+    );
+    farthest_as(
+        "cylinder",
+        &|| make_cylinder([0.0; 3], 5.0, 20.0).unwrap(),
+        &[
+            ([3.0, 4.0, 10.0], root(200.0)),
+            ([0.0, 0.0, 10.0], root(125.0)),
+            ([30.0, 40.0, -5.0], root(55.0 * 55.0 + 625.0)),
+        ],
+    );
+    farthest_as(
+        "cone",
+        &|| solidcore_ops::make_cone([0.0; 3], 10.0, 4.0, 12.0).unwrap(),
+        &[
+            ([0.0, 0.0, 100.0], root(10_100.0)),
+            ([30.0, 0.0, 6.0], root(1636.0)),
+            ([0.0, 0.0, -20.0], root(32.0 * 32.0 + 16.0)),
+        ],
+    );
+    farthest_as(
+        "ring",
+        &|| make_torus([0.0; 3], 20.0, 5.0).unwrap(),
+        &[
+            ([0.0, 0.0, 15.0], 30.0),
+            ([0.0; 3], 25.0),
+            ([40.0, 0.0, 0.0], 65.0),
+            ([30.0, 40.0, 15.0], root(5125.0) + 5.0),
+            ([1e-6, 0.0, 0.0], 25.000_001),
+        ],
+    );
+    farthest_as(
+        "box",
+        &|| make_box([0.0; 3], [10.0, 20.0, 30.0]).unwrap(),
+        &[([1.0, 2.0, 3.0], root(81.0 + 324.0 + 729.0))],
+    );
+}
+
+/// #34560: a spline body, the ball of radius 1 stretched to half-axes 20, 10 and 10 (its faces
+/// are rational splines). From its centre the longest half-axis. From (0, 0, 6) the squared
+/// distance along the ellipse x^2/400 + z^2/100 = 1 is 400 - 4 z^2 + (z - 6)^2, greatest at
+/// z = -2: 384 + 64.
+#[test]
+fn farthest_from_point_of_a_spline_body_is_the_closed_form() {
+    all_fixes();
+    let stretched = || {
+        let b = make_sphere([0.0; 3], 1.0).unwrap();
+        b.transform(&[
+            [20.0, 0.0, 0.0, 0.0],
+            [0.0, 10.0, 0.0, 0.0],
+            [0.0, 0.0, 10.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ])
+        .unwrap();
+        b
+    };
+    farthest_as(
+        "stretched ball",
+        &stretched,
+        &[
+            ([0.0; 3], 20.0),
+            ([0.0, 0.0, 6.0], root(448.0)),
+            ([0.0, -6.0, 0.0], root(448.0)),
+            ([50.0, 0.0, 0.0], 70.0),
+        ],
+    );
+}
+
+/// #34560: the farthest place on a round is that of the rolling ball, not of the net the round is
+/// drawn with, which may be 4e-6 off. A cylinder of radius 8 about z cut by a ball of radius 12
+/// about (3, 0, 0), both rims rounded at 1. The rolling ball's centre c is 7 from the axis and 11
+/// from (3, 0, 0), so |c|^2 = 112 + 6 c.x. From p = (x, y, 0) its squared distance is
+/// 112 + 6 c.x - 2 p.c + |p|^2, greatest where c lies away from (x - 3, y): with h the length of
+/// that, 112 + |p|^2 + 14 h. The round reaches 1 further, straight on, as p, the ball's centre and
+/// the ball's far side are in one line that leaves between the round's two rails.
+#[test]
+fn farthest_from_point_of_a_round_is_the_rolling_balls() {
+    use solidcore_ops::blend::{blend, Blend, Corners};
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::BooleanOp;
+    all_fixes();
+    let rounded = || {
+        let rod = make_cylinder([0.0, 0.0, -20.0], 8.0, 40.0).unwrap();
+        let ball = make_sphere([3.0, 0.0, 0.0], 12.0).unwrap();
+        let b = boolean(rod, ball, BooleanOp::Intersect).unwrap().unwrap();
+        // every edge but the seams, which the blend names as smooth
+        let mut rims: Vec<usize> = (0..b.counts().unwrap()[1]).collect();
+        loop {
+            let sizes = vec![1.0; rims.len()];
+            match blend(&b, Blend::Round, &rims, &sizes, &[], Corners::Filled) {
+                Err(Error::EdgeNotBlendable { edge, .. }) => rims.retain(|&e| e != edge),
+                done => {
+                    done.unwrap();
+                    break;
+                }
+            }
+        }
+        assert!(!rims.is_empty());
+        b
+    };
+    let far = |x: f64, y: f64, h: f64| ([x, y, 0.0], 1.0 + root(112.0 + x * x + y * y + 14.0 * h));
+    farthest_as(
+        "rounded rod",
+        &rounded,
+        &[
+            far(-9.0, 5.0, 13.0),
+            far(6.0, 4.0, 5.0),
+            far(11.0, -15.0, 17.0),
+            far(3.3, 0.4, 0.5),
+        ],
+    );
+}
+
+/// #34560: a place cut away from a face is not on the body, however far it is. A ball of radius
+/// 10 cut flat at z = -6, its new rim of radius 8 there: from (0, 0, 20) the rim, 26 below and 8
+/// out, not the ball's far end at 30. A ball drilled along z with radius 6: the hole's far rim, 8
+/// below the centre. A ring kept inside its core circle's cylinder: the cut's edges, 5 above and
+/// below the core circle, though the ring's outer half is farther all round.
+#[test]
+fn farthest_from_point_leaves_out_what_is_cut_away() {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::BooleanOp;
+    all_fixes();
+    farthest_as(
+        "cut ball",
+        &|| {
+            let ball = make_sphere([0.0; 3], 10.0).unwrap();
+            let block = make_box([-20.0, -20.0, -6.0], [40.0, 40.0, 40.0]).unwrap();
+            boolean(ball, block, BooleanOp::Intersect).unwrap().unwrap()
+        },
+        &[
+            ([0.0, 0.0, 20.0], root(740.0)),
+            ([5.0, 0.0, 20.0], root(845.0)),
+            ([0.0, 0.0, -20.0], 30.0),
+            ([30.0, 0.0, 0.0], 40.0),
+        ],
+    );
+    farthest_as(
+        "drilled ball",
+        &|| {
+            let ball = make_sphere([0.0; 3], 10.0).unwrap();
+            let drill = make_cylinder([0.0, 0.0, -20.0], 6.0, 40.0).unwrap();
+            boolean(ball, drill, BooleanOp::Subtract).unwrap().unwrap()
+        },
+        &[
+            ([0.0, 0.0, 20.0], root(820.0)),
+            ([0.0; 3], 10.0),
+            ([20.0, 0.0, 0.0], 30.0),
+        ],
+    );
+    farthest_as(
+        "inner half of a ring",
+        &|| {
+            let ring = make_torus([0.0; 3], 20.0, 5.0).unwrap();
+            let core = make_cylinder([0.0, 0.0, -10.0], 20.0, 20.0).unwrap();
+            boolean(ring, core, BooleanOp::Intersect).unwrap().unwrap()
+        },
+        &[([0.0; 3], root(425.0)), ([0.0, 0.0, 15.0], root(800.0))],
+    );
+}
+
+/// #34560: one edge may have corners: a square sheet of side 20 bounded by one closed spline of
+/// degree 1 through its corners. Its only vertex is (0, 0, 0), and the corner (20, 20, 0) is the
+/// farthest from there, the corner (0, 20, 0) from (20, 0, 0).
+#[test]
+fn farthest_from_point_finds_a_corner_inside_an_edge() {
+    all_fixes();
+    let sheet = || {
+        let corner = |x: f64, y: f64| [x, y, 0.0, 1.0];
+        let outline = SweepCurve::Nurbs {
+            degree: 1,
+            points: vec![
+                corner(0.0, 0.0),
+                corner(20.0, 0.0),
+                corner(20.0, 20.0),
+                corner(0.0, 20.0),
+                corner(0.0, 0.0),
+            ],
+            knots: vec![0.0, 0.0, 0.25, 0.5, 0.75, 1.0, 1.0],
+        };
+        planar_faces(&[outline]).unwrap()
+    };
+    assert_eq!(sheet().counts().unwrap(), [1, 1, 1]);
+    let diagonal = root(800.0);
+    farthest_as(
+        "square of one edge",
+        &sheet,
+        &[
+            ([0.0; 3], diagonal),
+            ([20.0, 0.0, 0.0], diagonal),
+            ([10.0, 10.0, 0.0], root(200.0)),
+        ],
+    );
 }
