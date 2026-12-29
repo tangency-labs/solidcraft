@@ -743,6 +743,7 @@ pub fn carried_faces(k: &Kernel, b: &mut Brep, e: EdgeId, radius: f64) -> Result
 
 /// What stands up on a carried face ([`raised`]).
 #[derive(Debug, Clone, Default, PartialEq)]
+#[allow(clippy::struct_excessive_bools)] // independent facts read off the carried face
 pub struct Raised {
     /// The face and the faces it runs on into in its own plane ([`run_on_in_plane`]).
     pub faces: Vec<FaceId>,
@@ -788,6 +789,10 @@ pub struct Raised {
     /// Whether it ends so far before it that a round kept over the face alone would end in a ledge
     /// higher than [`LEDGE`] of its radius.
     pub ledge: bool,
+    /// Whether the entire contact line at the [`LEDGE`] level lies outside the face's outer
+    /// boundary (not merely clipped at a rounded end): a low wall whose far edge runs short of the
+    /// round along its whole length.
+    pub wholly_past_ledge: bool,
 }
 
 /// The mouth of a hole in a carried face ([`raised`]).
@@ -928,6 +933,20 @@ fn level_within() -> f64 {
 /// edge's line somewhere between the slab's two ends ([`Raised::short`]), but for the last
 /// [`AT_THE_ENDS`] of the way to each: that line crosses the outline there, or lies outside it.
 fn ends_short(c: &CarriedFace, outline: &Loop2, reach: f64) -> bool {
+    let (crosses, mid_out) = contact_line_outside(c, outline, reach);
+    crosses || mid_out
+}
+
+/// Whether the entire line at distance `reach` from the edge's line (between [`AT_THE_ENDS`] and
+/// `1 - AT_THE_ENDS`) lies outside `outline`: neither crossing `outline` nor containing its
+/// midpoint.
+fn wholly_short(c: &CarriedFace, outline: &Loop2, reach: f64) -> bool {
+    let (crosses, mid_out) = contact_line_outside(c, outline, reach);
+    !crosses && mid_out
+}
+
+/// `(crosses, mid_out)` for the line at distance `reach` from the edge's line across `outline`.
+fn contact_line_outside(c: &CarriedFace, outline: &Loop2, reach: f64) -> (bool, bool) {
     let across = -c.other_side * reach * (1.0 - ENDS_ON_IT);
     let [start, end] = c.ends;
     let (from, to) = (start * across, c.length + end * across);
@@ -938,7 +957,10 @@ fn ends_short(c: &CarriedFace, outline: &Loop2, reach: f64) -> bool {
         let x = a.x + (b.x - a.x) * ((across - a.y) / (b.y - a.y));
         (a.y > across) != (b.y > across) && x > first.min(last) && x < first.max(last)
     });
-    crosses || outline.holds(Point2::new(at(0.5), across)) == Some(false)
+    (
+        crosses,
+        outline.holds(Point2::new(at(0.5), across)) == Some(false),
+    )
 }
 
 /// How near the slab's ends, as a share of its length, [`ends_short`] does not look: the face itself
@@ -1045,13 +1067,13 @@ fn chain_boundary_loops(
     Ok(loops)
 }
 
-/// Evaluates `short` and `ledge` for an outer boundary loop `rim` of `c`.
+/// Evaluates `short`, `ledge`, and `wholly_past_ledge` for an outer boundary loop `rim` of `c`.
 fn outer_short_and_ledge(
     k: &Kernel,
     b: &Brep,
     c: &CarriedFace,
     rim: &[(EdgeId, OrientType)],
-) -> Result<(bool, bool)> {
+) -> Result<(bool, bool, bool)> {
     let mut sides = Vec::new();
     for &side in rim {
         let side = foot_outline(k, b, c, &[side])?;
@@ -1062,6 +1084,7 @@ fn outer_short_and_ledge(
     Ok((
         ends_short(c, &outline, contact),
         level > 0.0 && ends_short(c, &outline, level),
+        level > 0.0 && wholly_short(c, &outline, level),
     ))
 }
 
@@ -1096,9 +1119,10 @@ pub fn raised(k: &Kernel, b: &mut Brep, c: &CarriedFace, picked: EdgeId) -> Resu
             let rim: Vec<(EdgeId, OrientType)> = uses.by_ref().take(count).collect();
             if i == 0 {
                 if faces.len() == 1 {
-                    let (short, ledge) = outer_short_and_ledge(k, b, c, &rim)?;
+                    let (short, ledge, wholly_past_ledge) = outer_short_and_ledge(k, b, c, &rim)?;
                     out.short = short;
                     out.ledge = ledge;
+                    out.wholly_past_ledge = wholly_past_ledge;
                 } else {
                     for &(e, way) in &rim {
                         let beyond = edge::faces(b, e, None)?;
@@ -1156,9 +1180,10 @@ pub fn raised(k: &Kernel, b: &mut Brep, c: &CarriedFace, picked: EdgeId) -> Resu
             // positive signed area (`Some(true)`), whereas straddling interior loops (holes or
             // boss feet) have negative signed area (`Some(false)`).
             if outline.signed_area()?.sign() == Some(true) {
-                let (short, ledge) = outer_short_and_ledge(k, b, c, &rim)?;
+                let (short, ledge, wholly_past_ledge) = outer_short_and_ledge(k, b, c, &rim)?;
                 out.short = short;
                 out.ledge = ledge;
+                out.wholly_past_ledge = wholly_past_ledge;
                 continue;
             }
             if rim.iter().any(|&(e, _)| e == picked) {
@@ -1256,6 +1281,7 @@ pub fn raised(k: &Kernel, b: &mut Brep, c: &CarriedFace, picked: EdgeId) -> Resu
             lid_depth: out.lid_depth,
             short: out.short,
             ledge: out.ledge,
+            wholly_past_ledge: out.wholly_past_ledge,
             ..Raised::default()
         });
     }

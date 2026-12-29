@@ -1025,11 +1025,12 @@ fn carried_on_round(
     let blend = |carried: &Traced| carried.blended(&[pick], &[e], &blend);
     // A face that ends before the round does, with a hole in it or beside it: the round as it is
     // without the hole, less the hole (solidcraft#39498).
+    let mut keep_found = found;
     if rolls {
         let lost = std::cell::Cell::new(None);
         let bosses = (beside != Beside::Unread).then_some(BossesBeside { edge: e, reach, lost: &lost });
         let steps = CarryOn { body, faces: Some((&rec, e)), beside: bosses };
-        match solidcore_ops::blend_over_holes(&steps, &Traced::asked(body), &found, body.size(), &blend) {
+        match solidcore_ops::blend_over_holes(&steps, &Traced::asked(body), &keep_found, body.size(), &blend) {
             Ok(solidcore_ops::OverHoles::Built(c)) => {
                 return Ok(Some(carried_over_body(c, body, e)));
             }
@@ -1037,8 +1038,24 @@ fn carried_on_round(
             Ok(solidcore_ops::OverHoles::No) => {}
             Err(f) => return Err(carried_on_failure(failed_step(f))),
         }
+        // A rolling round never carries on a flat face whose entire contact line lies past a
+        // sharp far edge (`Raised::wholly_past_ledge` with a planar other face and no smooth turn):
+        // carrying that low wall on builds an unrolled quarter-circle and chops it off square into
+        // a flat ledge instead of rolling over the rim (or refusing).
+        let mut no_ledge = Vec::with_capacity(keep_found.len());
+        for c in keep_found {
+            let skip =
+                c.other.is_some() && c.turn.is_none() && c.other_turns.is_none() && solidcore_ops::CarryOnOps::raised(&steps, &c)?.wholly_past_ledge;
+            if !skip {
+                no_ledge.push(c);
+            }
+        }
+        if no_ledge.is_empty() {
+            return Ok(None);
+        }
+        keep_found = no_ledge;
     }
-    carried_on_found(body, (&found, &rec, e), (reach, past_turn, beside), blend)
+    carried_on_found(body, (&keep_found, &rec, e), (reach, past_turn, beside), blend)
 }
 
 thread_local! {

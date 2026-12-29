@@ -12613,6 +12613,7 @@ fn carried_face_indices(
 /// the edges of its feet by index, their outlines, and the bores that run down through it past the
 /// face, in the frame of the face's slab ([`CarriedFace::origin`], `along`, `across`).
 #[derive(Debug, Clone, Default, PartialEq)]
+#[allow(clippy::struct_excessive_bools)] // independent facts read off the carried face
 pub struct Raised {
     /// The face and the faces it runs on into in its own plane, by index, the face first. Empty
     /// only in the default, where they were not read.
@@ -12645,6 +12646,8 @@ pub struct Raised {
     pub short: bool,
     /// Whether a round kept over the face alone would end in a ledge there.
     pub ledge: bool,
+    /// Whether the entire contact line at the ledge level lies outside the face's outer boundary.
+    pub wholly_past_ledge: bool,
 }
 
 /// `c` as the kernel's own, its face `face`: without the other face, which nothing read off the face
@@ -12810,6 +12813,7 @@ pub fn raised_ordered(
                 lid_depth: raised.lid_depth,
                 short: raised.short,
                 ledge: raised.ledge,
+                wholly_past_ledge: raised.wholly_past_ledge,
             })
             .ok_or(Error::Exception))
     })?

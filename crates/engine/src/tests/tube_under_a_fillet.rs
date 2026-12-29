@@ -1232,6 +1232,40 @@ fn a_split_low_wall_s_foot_round_keeps_no_ledge_with_or_without_a_hole() {
         let split = run_case(splits, &[], Some(hz));
         assert!((split - whole).abs() < 1e-4, "splits={splits:?} hole_z={hz}: {split} against {whole}");
     }
+
+    // Floor split directly on (or within the narrow tolerance band of) the line where the rolled
+    // fillet ends: wall 2 + R5 (splits -2, -4 -> 40896.352 mm³) and wall 6 + R9 (splits -sqrt(72)/2,
+    // -sqrt(72) -> 42951.430 mm³) build the exact rolled solid, and no offset near that line ever
+    // silently falls back to a flat ledge.
+    for &(h, r) in &[(2.0_f64, 5.0_f64), (6.0, 9.0)] {
+        let d = (r * r - (r - h) * (r - h)).sqrt();
+        let expected_sized = 40.0 * 50.0 * 20.0 + 40.0 * 10.0 * h + 40.0 * (d * r - 0.5 * r * r * ((r - h) / r).det_acos() - 0.5 * d * (r - h));
+        for dy in [-7e-5_f64, -4e-5, -2e-5, -1e-5, 0.0, 1e-5, 2e-5, 4e-5, 5e-5, 7e-5] {
+            let mut s = Session::default();
+            run(&mut s, "solid.box", json!({"corner": [0, -40, -20], "length": 40, "width": 50, "height": 20, "operation": "new", "body_name": "P"}));
+            run(
+                &mut s,
+                "solid.box",
+                json!({"corner": [0, 0, -20], "length": 40, "width": 10, "height": 20.0 + h, "operation": "join", "targets": ["P"]}),
+            );
+            for y in [-0.5 * d, -d + dy] {
+                run(
+                    &mut s,
+                    "solid.split_face",
+                    json!({"faces": [[3.0, y, 0.0]], "body": "P", "plane": {"origin": [0.0, y, 0.0], "normal": [0.0, 1.0, 0.0]}}),
+                );
+            }
+            let res = s.execute("solid.fillet", &json!({"edges": [[3, 0, 0]], "radius": r}));
+            if dy == 0.0 || dy.abs() <= 4e-5 || dy < 0.0 {
+                res.unwrap_or_else(|e| panic!("h={h} r={r} dy={dy}: {e}"));
+                let got = volume(&mut s);
+                assert!((got - expected_sized).abs() < 1e-3, "h={h} r={r} dy={dy}: {got} against {expected_sized}");
+            } else if res.is_ok() {
+                let got = volume(&mut s);
+                assert!((got - expected_sized).abs() < 1e-3, "h={h} r={r} dy={dy}: {got} against {expected_sized} (must not leave a ledge)");
+            }
+        }
+    }
 }
 
 /// #39498: the opening the round has over a hole that leans by 0.3 degrees runs along the hole's axis,

@@ -351,13 +351,16 @@ impl FilletSession<'_> {
             {
                 if let Some((closed_r, smooth_rail, edge_rail, smooth)) = partial_closed {
                     let tol = self.objects.target.tolerance();
-                    let same_surface_split = matches!(
-                        (
-                            support_of(&*self.objects.target, inputs.faces[smooth_rail])?,
-                            support_of(&*self.objects.target, smooth.face)?,
+                    let same_surface_split = match inputs.faces.get(smooth_rail).copied() {
+                        Some(smooth_face) => matches!(
+                            (
+                                support_of(&*self.objects.target, smooth_face)?,
+                                support_of(&*self.objects.target, smooth.face)?,
+                            ),
+                            (Some(a), Some(b)) if same_analytic_support(a, b, tol)
                         ),
-                        (Some(a), Some(b)) if same_analytic_support(a, b, tol)
-                    );
+                        None => false,
+                    };
                     if same_surface_split
                         && sharp_far_edge_on_rail(
                             k,
@@ -3896,7 +3899,7 @@ fn rail_within_face(
     let face_domain = crate::topology::face::p2::uv_domain(target, face)?;
     let domain = surface.natural_uv_domain_with_nurb(k)?;
     let middle = curve.evaluate_point(k, 0.5 * (lo + hi))?;
-    if !point_on_face(
+    let middle_interior = point_on_face(
         k,
         target,
         face,
@@ -3907,7 +3910,21 @@ fn rail_within_face(
         surface_tol,
         tolerance,
         true,
-    )? {
+    )?;
+    if !middle_interior
+        && !point_on_face(
+            k,
+            target,
+            face,
+            &surface,
+            &face_domain,
+            &domain,
+            middle,
+            surface_tol,
+            tolerance,
+            false,
+        )?
+    {
         return Ok(false);
     }
     let Some(pieces) = rail_pieces_with_kernel(Some(k), &curve, lo, hi)? else {
@@ -3915,6 +3932,11 @@ fn rail_within_face(
     };
     let mut others: Vec<FaceId> = Vec::new();
     let mut zone = tolerance;
+    let mut on_coplanar_split = false;
+    let face_plane = match support_of(target, face)? {
+        Some(plane @ Support::Plane(..)) => Some(plane),
+        _ => None,
+    };
     for e in face_p4::edges(target, face, None, false, None)? {
         let edge_zone = edge::tolerance(target, e)?;
         if !edge_zone.is_finite() {
@@ -3932,6 +3954,18 @@ fn rail_within_face(
                     if !others.contains(&f) {
                         others.push(f);
                     }
+                    if !middle_interior && !on_coplanar_split {
+                        if let Some(a) = face_plane {
+                            if matches!(
+                                support_of(target, f)?,
+                                Some(b @ Support::Plane(..))
+                                    if same_analytic_support(a, b, tolerance)
+                            ) && rail_on_edge(k, target, pseudo, rail, e, fit)?
+                            {
+                                on_coplanar_split = true;
+                            }
+                        }
+                    }
                 }
                 None => {}
             }
@@ -3939,6 +3973,9 @@ fn rail_within_face(
         if !across && uses_here < 2 {
             return Ok(false);
         }
+    }
+    if !middle_interior && !on_coplanar_split {
+        return Ok(false);
     }
     // rounded up: the sum and the product, gamma_2
     let gap = (surface_tol + 2.0 * zone) * (1.0 + crate::nurbs::math::gamma(2));
@@ -3957,13 +3994,26 @@ fn rail_within_face(
         tolerance,
         gap,
         seam_split,
+        on_coplanar_split,
     };
     for other in others {
         let bound_box = trimmed_box(k, target, other)?;
         if rail_clear_of_within(k, target, other, bound_box.as_ref(), &pieces, gap)? {
             continue;
         }
-        if rail_clear_of_shared_edges(k, target, face, other, &curve, &pieces, gap)? {
+        if rail_clear_of_shared_edges(
+            k,
+            target,
+            pseudo,
+            rail,
+            face,
+            other,
+            &curve,
+            &pieces,
+            fit,
+            gap,
+            middle_interior,
+        )? {
             continue;
         }
         if !rail_clear_with_end_touches(k, target, pseudo, &ctx, other)? {
@@ -3991,6 +4041,9 @@ struct RailEndCheck<'a> {
     /// The rail is a piece's of an edge split at a tangent seam (`FilletSolver::seam_split`):
     /// its end may touch a face across that seam ([`seam_section_end`]).
     seam_split: bool,
+    /// The rail runs along a coplanar split edge bounding `face`, so its points classify on
+    /// `face`'s boundary rather than strictly in its interior.
+    on_coplanar_split: bool,
 }
 
 /// Whether `point` drops onto `surface` within `surface_tol` and classifies on `face` (strictly
@@ -4189,7 +4242,7 @@ fn end_inset_clear_of(
             q,
             ctx.surface_tol,
             ctx.tolerance,
-            true,
+            !ctx.on_coplanar_split,
         )? {
             continue;
         }
@@ -4779,14 +4832,19 @@ fn rail_clear_of_within(
 ///
 /// # Errors
 /// Those of the topology lookups.
+#[allow(clippy::too_many_arguments)]
 fn rail_clear_of_shared_edges(
     k: &Kernel,
     target: &Brep,
+    pseudo: &FilletBrep,
+    rail: EdgeId,
     face: FaceId,
     other: FaceId,
     curve: &Curve,
     pieces: &[RailPiece],
+    fit: f64,
     gap: f64,
+    middle_interior: bool,
 ) -> Result<bool> {
     if !gap.is_finite() || gap < 0.0 {
         return Ok(false);
@@ -4812,14 +4870,85 @@ fn rail_clear_of_shared_edges(
         }
         if same_plane {
             if let Some(lower) = pieces_clear_of_straight_edge_lower_bound(k, target, e, pieces)? {
-                if !lower.is_nan() && lower > gap {
+                if !lower.is_nan() && (lower > gap || (middle_interior && lower > 0.0)) {
                     continue;
                 }
+            }
+            if rail_on_edge(k, target, pseudo, rail, e, fit)?
+                && pieces_within_straight_edge(k, target, e, pieces, gap)?
+            {
+                continue;
             }
         }
         return Ok(false);
     }
     Ok(found)
+}
+
+/// Certified upper bound check that every point of the rational Bézier `pieces` lies within
+/// `gap` of the line of straight edge `e`.
+///
+/// # Errors
+/// Those of the edge geometry queries.
+fn pieces_within_straight_edge(
+    k: &Kernel,
+    target: &Brep,
+    e: EdgeId,
+    pieces: &[RailPiece],
+    gap: f64,
+) -> Result<bool> {
+    use crate::nurbs::math::gamma;
+    let Some(edge_curve) = edge::curve(target, e)? else {
+        return Ok(false);
+    };
+    let ivl = edge::interval(target, e)?;
+    let (t0, t1) = (ivl.min(), ivl.max());
+    if !t0.is_finite() || !t1.is_finite() || t0 >= t1 {
+        return Ok(false);
+    }
+    let Some(lin) = probe(edge_curve.is_linear(k, CURVE_TOL, false))? else {
+        return Ok(false);
+    };
+    if !lin.linear {
+        return Ok(false);
+    }
+    let p0 = edge_curve.evaluate_point(k, t0)?;
+    let p1 = edge_curve.evaluate_point(k, t1)?;
+    let span = p1 - p0;
+    let seg_len = span.length();
+    if !seg_len.is_finite() || seg_len <= EFF_ZERO {
+        return Ok(false);
+    }
+    let dir = span * (1.0 / seg_len);
+    for piece in pieces {
+        if !piece.err.is_finite() || !piece.h.iter().flatten().all(|v| v.is_finite()) {
+            return Ok(false);
+        }
+        let w_min = piece.h.iter().map(|c| c[3]).fold(f64::INFINITY, f64::min);
+        if !crate::geom::certified::above(w_min - piece.err, 0.0) {
+            return Ok(false);
+        }
+        let mut size = 0.0_f64;
+        for c in &piece.h {
+            size = size
+                .max((c[0] / c[3]).abs())
+                .max((c[1] / c[3]).abs())
+                .max((c[2] / c[3]).abs());
+        }
+        let widen = piece.err * (1.0 + size) / (w_min - piece.err) + gamma(2) * size;
+        let p_scale = size.max(p0.x.abs()).max(p0.y.abs()).max(p0.z.abs());
+        let err = widen + gamma(8) * (p_scale + 1.0) + CURVE_TOL;
+        for c in &piece.h {
+            let pt = Point3::new(c[0] / c[3], c[1] / c[3], c[2] / c[3]);
+            let rel = pt - p0;
+            let perp = rel - dir * rel.dot(dir);
+            let dist = perp.length() + err;
+            if !dist.is_finite() || dist > gap {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
 }
 
 /// Certified lower bound on the Euclidean distance between every point of the rational Bézier
