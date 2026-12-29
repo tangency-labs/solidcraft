@@ -2214,8 +2214,6 @@ fn read_surfaces(
     // wall of the sheet's thickness, and no part of a recess or a boss. What else the walk
     // leaves (an island in a pocket, walls standing on a plate) is read, or refused, below.
     let mut coverage_notes = Vec::new();
-    // The first face no point was found inside of: whether it is a wall is not known.
-    let unread = std::cell::Cell::new(None::<usize>);
     if let (true, Some(d)) = (recognizing && !surface, sheet) {
         let mut skins = side.clone();
         for &f in &side {
@@ -2267,12 +2265,10 @@ fn read_surfaces(
         // inside `g`, facing the other way. Points inside, as a rounded edge's tangent line
         // lies `d` from the plate's other side without being a wall.
         let across_wall = |g: usize| -> Option<usize> {
-            let (found, read) = at_points_inside(b, &q, g, (tol * 10.0, near), |p, n| {
+            at_points_inside(b, &q, g, (tol * 10.0, near), |p, n| {
                 let back = p - n * d;
                 q.faces_at(back, tol * 10.0).into_iter().map(|(_, h)| h).find(|&h| h != g && normal(h, back).is_some_and(|m| meet(n, -m)))
-            });
-            unread.set(unread.get().or((!read).then_some(g)));
-            found
+            })
         };
         let mut missing = BTreeSet::new();
         for &f in skins.difference(&omitted) {
@@ -2339,15 +2335,14 @@ fn read_surfaces(
     if let (true, Some(d)) = (recognizing && !surface, sheet) {
         // Whether another face lies about the sheet's thickness behind face `g`, facing back.
         let walled = |g: usize| -> bool {
-            let (found, read) = at_points_inside(b, &q, g, (tol * 10.0, near), |p, n| {
+            at_points_inside(b, &q, g, (tol * 10.0, near), |p, n| {
                 let back = p - n * d;
                 q.faces_at(back, d * NEARLY)
                     .into_iter()
                     .any(|(_, h)| h != g && q.face_uv(h, back, d).and_then(|uv| q.face_normal(h, uv)).is_some_and(|m| between(n, -m) <= 2.0 * NEARLY))
                     .then_some(())
-            });
-            unread.set(unread.get().or((!read).then_some(g)));
-            found.is_some()
+            })
+            .is_some()
         };
         let missed = side.difference(&skipped).flat_map(|&f| edges_of(f).iter().map(move |&(e, g)| (f, e, g))).find_map(|(f, e, g)| {
             let (Ok(sf), Ok(sg)) = (shape(f), shape(g)) else { return None };
@@ -2362,14 +2357,6 @@ fn read_surfaces(
             }
             coverage_notes.push(format!("{said}: what lies beyond it is left out. This saved recognition keeps its previous result."));
         }
-    }
-    if let Some(f) = unread.get() {
-        let name = face_names.get(f).cloned().unwrap_or_else(|| f.to_string());
-        let said = format!("face `{name}` at {} could not be read, so it may be a wall of the sheet", at(face_point(&q, f).unwrap_or_default()));
-        if require_all {
-            return err(format!("Cannot recognise sheet metal: {said}. The solid is unchanged. Pick this face in Skip Faces to leave it out."));
-        }
-        coverage_notes.push(format!("The {said}. This saved recognition keeps its previous result."));
     }
 
     // A pick on the other side of a shell or a plate is the face, or the edge, across the
@@ -4585,32 +4572,42 @@ fn refused_joint_words(point: Option<&str>, faces: &[String], why: JointRefusal)
 }
 
 /// What `found` first gives for a point of face `g` of `b` and the face's normal there, of nine points
-/// spread over the face's parameter box; and whether the face was read. `on` is how close to the face
-/// a point has to be to lie on it, and how close a point of its edges is to it.
+/// spread over the face's parameter box. `on` is how close to the face a point has to be to lie on it,
+/// and `near` how close a point of its edges is to it.
 ///
-/// Another kernel's box may be far larger than the face ([`Body::face_domain`]), with none of the nine
-/// on it: a finer grid over the box of the face's own edges is then tried, and the face is not read
-/// where none of that lies on it either. A body solidcore holds is asked at the nine only, and its
-/// faces all count as read, as they always did.
-fn at_points_inside<T>(b: &Body, q: &Query, g: usize, (on, near): (f64, f64), mut found: impl FnMut(Vec3, Vec3) -> Option<T>) -> (Option<T>, bool) {
+/// Another kernel's box may be far larger than the face ([`Body::face_domain`]), with few of the nine on
+/// it or none. Where they gave nothing, nine in the box of the face's own edges are tried too, then,
+/// with no point on the face yet, a finer grid there, and nine in the box of the body's record.
+fn at_points_inside<T>(b: &Body, q: &Query, g: usize, (on, near): (f64, f64), mut found: impl FnMut(Vec3, Vec3) -> Option<T>) -> Option<T> {
     const AT: [f64; 3] = [0.5, 0.25, 0.75];
     const FINER: u32 = 16;
-    let read = std::cell::Cell::new(false);
+    let on_face = std::cell::Cell::new(false);
     let mut look = |[[u0, u1], [v0, v1]]: [[f64; 2]; 2], at: &[f64]| {
         at.iter().flat_map(|a| at.iter().map(move |b| [u0 + a * (u1 - u0), v0 + b * (v1 - v0)])).find_map(|uv| {
             let p = q.face_point(g, uv).filter(|p| q.face_contains(g, *p, on))?;
-            let n = q.face_normal(g, uv)?;
-            read.set(true);
-            found(p, n)
+            on_face.set(true);
+            found(p, q.face_normal(g, uv)?)
         })
     };
     let first = b.face_domain(g).and_then(|domain| look(domain, &AT));
     if first.is_some() || b.held_body().is_none() {
-        return (first, true);
+        return first;
     }
-    let finer: Vec<f64> = (1..FINER).map(|i| f64::from(i) / f64::from(FINER)).collect();
-    let second = if read.get() { None } else { edge_box(q, g, near).and_then(|domain| look(domain, &finer)) };
-    (second, read.get())
+    if let Some(domain) = edge_box(q, g, near) {
+        let second = look(domain, &AT);
+        if second.is_some() || on_face.get() {
+            return second;
+        }
+        let finer: Vec<f64> = (1..FINER).map(|i| f64::from(i) / f64::from(FINER)).collect();
+        let third = look(domain, &finer);
+        if third.is_some() {
+            return third;
+        }
+    }
+    if on_face.get() {
+        return None;
+    }
+    look(b.try_record().ok()?.faces.get(g)?.domain, &AT)
 }
 
 /// The parameter box of points along the edges of face `g`, each within `near` of it.
@@ -7496,16 +7493,16 @@ mod tests {
         assert!(said.contains("the bend's round meets the face beside it at (") && said.contains("not smoothly"), "{said}");
     }
 
-    /// A body another kernel holds, whose kernel gives a parameter box far larger than each face, with
-    /// none of the nine points spread over it on the face; all else is read from its record.
+    /// A body another kernel holds, whose kernel gives this parameter box for each of its faces; all else
+    /// is read from its record.
     #[cfg(feature = "solidcore")]
     #[derive(Debug)]
-    struct FarBoxes(solidcraft_kernel::api::record::brep::Brep);
+    struct Boxes(solidcraft_kernel::api::record::brep::Brep, [[f64; 2]; 2]);
 
     #[cfg(feature = "solidcore")]
-    impl solidcraft_kernel::api::HeldBody for FarBoxes {
+    impl solidcraft_kernel::api::HeldBody for Boxes {
         fn backend(&self) -> solidcraft_kernel::api::BackendId {
-            solidcraft_kernel::api::BackendId("far boxes")
+            solidcraft_kernel::api::BackendId("boxes")
         }
         fn export(&self) -> std::result::Result<solidcraft_kernel::api::Exported, solidcraft_kernel::api::BackendError> {
             Ok(solidcraft_kernel::api::Exported { record: self.0.clone(), history: None })
@@ -7517,13 +7514,19 @@ mod tests {
             Some(Ok(solidcraft_kernel::api::topology::of_record(&self.0)))
         }
         fn face_domain(&self, _: u64) -> Option<std::result::Result<[[f64; 2]; 2], solidcraft_kernel::api::BackendError>> {
-            Some(Ok([[-1.3e4, 3.1e4]; 2]))
+            Some(Ok(self.1))
         }
     }
 
     #[cfg(feature = "solidcore")]
+    fn boxed(body: &solidcraft_kernel::Body, domain: [[f64; 2]; 2]) -> solidcraft_kernel::Body {
+        solidcraft_kernel::Body::held(std::sync::Arc::new(Boxes(body.record().clone(), domain)))
+    }
+
+    /// [`boxed`] in a box far larger than any face here, with none of the nine points spread over it on one.
+    #[cfg(feature = "solidcore")]
     fn far_boxes(body: &solidcraft_kernel::Body) -> solidcraft_kernel::Body {
-        solidcraft_kernel::Body::held(std::sync::Arc::new(FarBoxes(body.record().clone())))
+        boxed(body, [[-1.3e4, 3.1e4]; 2])
     }
 
     /// The L of [`a_wide_round_a_hair_off_its_walls_joins_them`] with its arcs 0.1 mm out: the wall behind
@@ -7550,27 +7553,53 @@ mod tests {
     }
 
     /// The points inside a face: on each of a box's six faces, and on a frame 4 wide round a window 32 by
-    /// 22, one is found for a kernel whose boxes are far larger than the faces, each on its face. Where
-    /// the edges cannot be put on the face either, the face is not read. solidcore's own faces all are.
+    /// 22, one is found for a kernel whose boxes are far larger than the faces, each on its face; from the
+    /// record's box where the edges cannot be put on the face.
     #[cfg(feature = "solidcore")]
     #[test]
     fn a_point_inside_a_face_is_found_in_a_box_far_larger_than_the_face() {
-        use solidcraft_kernel::{BoolOp, boolean, box_solid, query::Query};
-        let block = |a: [f64; 3], b: [f64; 3]| box_solid(cad_values::Vec3::from(a), cad_values::Vec3::from(b)).unwrap();
+        use solidcraft_kernel::{BoolOp, boolean, query::Query};
         let plate = block([0.0; 3], [40.0, 30.0, 2.0]);
         let frame = boolean(&plate, &block([4.0, 4.0, -1.0], [36.0, 26.0, 3.0]), BoolOp::Cut).unwrap().unwrap();
         for (what, body) in [("box", &plate), ("frame", &frame)] {
-            let held = far_boxes(body);
-            let q = Query::of(&held);
-            for g in 0..body.face_count() {
-                let (found, read) = super::at_points_inside(&held, &q, g, (1e-5, 1e-3), |p, _| Some(p));
-                assert!(read && found.is_some_and(|p| q.face_contains(g, p, 1e-5)), "{what} {g}: {found:?}");
-                assert_eq!(super::at_points_inside(&held, &q, g, (1e-5, -1.0), |p, _| Some(p)), (None, false), "{what} {g}");
+            for near in [1e-3, -1.0] {
+                let held = far_boxes(body);
+                let q = Query::of(&held);
+                for g in 0..body.face_count() {
+                    let found = super::at_points_inside(&held, &q, g, (1e-5, near), |p, _| Some(p));
+                    assert!(found.is_some_and(|p| q.face_contains(g, p, 1e-5)), "{what} {g} {near}: {found:?}");
+                }
             }
         }
-        let q = Query::of(&frame);
-        let read = |g: usize| super::at_points_inside(&frame, &q, g, (1e-5, 1e-3), |p, _| Some(p));
-        assert!((0..frame.face_count()).all(|g| read(g).1));
+    }
+
+    #[cfg(feature = "solidcore")]
+    fn block(a: [f64; 3], b: [f64; 3]) -> solidcraft_kernel::Body {
+        solidcraft_kernel::box_solid(cad_values::Vec3::from(a), cad_values::Vec3::from(b)).unwrap()
+    }
+
+    /// A 40 x 30 x 2 plate with a pocket 1 deep from below round (8, 6), and a box for its top with one of
+    /// the nine points on it, the middle one, over the pocket: no face lies 2 behind it. The bottom is
+    /// found 2 behind another point.
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn a_wall_is_found_where_the_one_point_on_the_face_lies_over_a_pocket() {
+        use solidcraft_geom::prelude::*;
+        use solidcraft_kernel::{BoolOp, boolean, query::Query};
+        let plate = boolean(&block([0.0; 3], [40.0, 30.0, 2.0]), &block([5.0, 3.0, -1.0], [11.0, 9.0, 1.0]), BoolOp::Cut).unwrap().unwrap();
+        let (over, top) = (cad_values::Vec3::new(8.0, 6.0, 2.0), cad_values::Vec3::new(30.0, 20.0, 2.0));
+        let q = Query::of(&plate);
+        let g = (0..plate.face_count()).find(|&g| q.face_contains(g, top, 1e-5)).unwrap();
+        let [u, v] = q.face_uv(g, over, 1e-5).unwrap();
+        let held = boxed(&plate, [[u - 1e4, u + 1e4], [v - 1e4, v + 1e4]]);
+        let q = Query::of(&held);
+        let mut asked = Vec::new();
+        let wall = super::at_points_inside(&held, &q, g, (1e-5, 1e-3), |p, n| {
+            asked.push(p);
+            q.faces_at(p - n * 2.0, 1e-5).first().map(|&(_, h)| h)
+        });
+        assert!(asked[0].dist(over) < 1e-6, "{asked:?}");
+        assert!(asked.len() > 1 && wall.is_some_and(|h| h != g), "{asked:?} {wall:?}");
     }
 
     /// #40049 (review of #40300): how far the note says a panel moved holds for all of its outline, not
