@@ -57,6 +57,31 @@ fn corners_0_71_0_left_whole_beside_a_cone_that_touches_the_flats_are_trimmed() 
     assert!((rebuilt - 154.266_456).abs() < 1e-3, "rebuilt: {rebuilt}");
 }
 
+/// #37653: `cone-foot-shelled-0.76.0.sc`, saved by SolidCraft 0.76.0: a box with one side a hair
+/// outside a cone's small circle, all four corners trimmed by the cone, then hollowed with its top
+/// open. 0.76.0 built it right, so it opens as saved and computes again to the same shell.
+///
+/// The box is 13.7 high and turned by 35 degrees, its sides 8.00003, 8.43, 8.16, and 8.95 from the
+/// axis. The cone has radius 8 at z = 0 and widens by 2 per mm. Cut across at z, the part is the
+/// box's rectangle within the circle of the cone's radius there. The hollow, from z = 1.37 up, is
+/// the rectangle with sides 1.37 further in, within the circle 1.37 sqrt(1 + 2^2) smaller.
+/// Integrated over the height and not read from a build, that leaves 1387.400440.
+#[test]
+fn a_coned_box_0_76_0_hollowed_right_opens_and_computes_again_the_same() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/cone-foot-shelled-0.76.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let volume = |s: &mut Session| run(s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
+    let shown = volume(&mut s);
+    assert!(rel(shown, 1_387.400_440_293_454_7) < 1e-9, "shown as saved: {shown}");
+    let said = s.settle_recheck(true).join(" ");
+    assert!(!said.contains("came out differently"), "{said}");
+    run(&mut s, "timeline.compute_all", json!({}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    let rebuilt = volume(&mut s);
+    assert!(rel(rebuilt, 1_387.400_440) < 1e-6, "rebuilt: {rebuilt}");
+}
+
 /// Prisms over corners typed with four decimals, intersected with a coned blank whose small circle
 /// lies a hair inside their flats: by 0.0000002 to 0.0000024 mm in a triangle about the origin, and
 /// by 0.0000006 to 0.0000074 mm in a hexagon about (1000, 250). Every corner is trimmed.
