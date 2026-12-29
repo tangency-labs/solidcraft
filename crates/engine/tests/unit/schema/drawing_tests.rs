@@ -46,6 +46,7 @@ fn schemas_and_the_key_check_agree() {
     let set = [
         "font",
         "fraction_denominator",
+        "label_side",
         "language",
         "length_format",
         "line_group",
