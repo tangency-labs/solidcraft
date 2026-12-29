@@ -4333,7 +4333,7 @@ fn a_stop_while_naming_a_reach_is_the_operations() {
         assert_eq!(tries, [0.5, 0.3]);
     }
     // a fault of the kernel is no refusal of a distance either: a shorter one is not tried after it
-    let why = crate::error::TopologyFailure::Defect {
+    let why = crate::error::topology::TopologyFailure::Defect {
         why: "a loop lost its edge",
     };
     for fault in [
