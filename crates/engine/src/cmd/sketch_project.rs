@@ -584,6 +584,11 @@ fn check_link_source(s: &Session, id: u64, src: &LinkSource, cmd: &str) -> Resul
 /// Named picks go through `body_point`, which expects the owner's frame. A face sketch
 /// can remain attached to a different placement when the active occurrence changes.
 fn check_vertex_snap(s: &Session, id: u64, body: &str, point: Vec3, cmd: &str) -> Result<()> {
+    check_snap(s, id, body, point, cmd, |body, at| LinkSource::Vertex { body, at })
+}
+
+/// [`check_vertex_snap`] for the source `link` makes of the body and the point in its frame.
+fn check_snap(s: &Session, id: u64, body: &str, point: Vec3, cmd: &str, link: impl Fn(String, Vec3) -> LinkSource) -> Result<()> {
     if s.sketch_restore_marker().is_some() || s.doc.features.last().is_some_and(|f| f.id == id) {
         return Ok(());
     }
@@ -593,8 +598,7 @@ fn check_vertex_snap(s: &Session, id: u64, body: &str, point: Vec3, cmd: &str) -
         world_to_sketch(s, &s.doc, id)
     };
     let at = frame.map_or(point, |frame| solidcraft_doc::apply_point(&frame, point));
-    let src = LinkSource::Vertex { body: body.into(), at };
-    projection_body(s, id, &src, body, None, cmd)?;
+    projection_body(s, id, &link(body.into(), at), body, None, cmd)?;
     Ok(())
 }
 
@@ -604,6 +608,12 @@ impl Session {
     pub fn can_link_sketch_vertex(&self, body: &str, point: Vec3) -> bool {
         let Some(id) = self.active_sketch else { return true };
         check_vertex_snap(self, id, body, point, "sketch.project").is_ok()
+    }
+
+    /// [`Self::can_link_sketch_vertex`] for the edge of `body` that `point` lies on.
+    pub fn can_link_sketch_edge(&self, body: &str, point: Vec3) -> bool {
+        let Some(id) = self.active_sketch else { return true };
+        check_snap(self, id, body, point, "sketch.project", |body, at| LinkSource::Edge { body, at }).is_ok()
     }
 }
 

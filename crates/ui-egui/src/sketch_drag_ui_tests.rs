@@ -933,3 +933,102 @@ fn a_point_drag_ends_with_its_design_when_another_tab_comes_in() {
     run(&mut h, "edit.undo", json!({}));
     assert!(point(&h, "edge.end").dist(Vec2::new(10.0, 0.0)) < 1e-6);
 }
+
+/// A 20 x 10 mm block and a cylinder of 5 mm radius beside it, with a sketch on their base plane
+/// that projects nothing and holds one free point at (-8, -6), seen from below, where those edges show.
+fn point_beside_a_block() -> Harness {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    run(&mut h, "solid.box", json!({"length":20,"width":10,"height":5,"body_name":"Block"}));
+    run(&mut h, "solid.cylinder", json!({"base":[35,5,0],"diameter":10,"height":5,"operation":"new","body_name":"Rod"}));
+    run(&mut h, "sketch.create", json!({"plane":"XY"}));
+    run(&mut h, "sketch.point", json!({"point":[-8,-6],"id":"free"}));
+    run(&mut h, "sketch.options", json!({"snap":false}));
+    h.call("ui.view", json!({"view":"bottom"}));
+    h.app.cam.distance = 90.0;
+    h.frames(3);
+    h
+}
+
+/// Drags `free` to `to` and lets go there; what it had snapped to just before.
+fn drag_free_to(h: &mut Harness, to: Vec2) -> Option<crate::drag_snap::Snap> {
+    let from = point(h, "free");
+    let (a, b) = (screen(h, from.x, from.y), screen(h, to.x, to.y));
+    let mut path = vec![a];
+    path.extend(steps(a, b, 6));
+    press_and_move(h, &path);
+    h.frames(2);
+    assert!(h.app.viewport.point_drag.is_some(), "the point is dragged");
+    let snap = crate::drag_snap::current();
+    release(h, b);
+    snap
+}
+
+fn sketch_counts(h: &Harness) -> (usize, usize, usize, usize) {
+    let sk = h.app.session.doc.sketch(h.app.session.active_sketch.expect("sketch mode")).expect("the sketch");
+    (sk.points.len(), sk.curves.len(), sk.links.len(), sk.constraints.len())
+}
+
+/// #37068: a dragged point snaps to a corner, to the middle of a straight edge and to an edge of a
+/// body that the sketch does not hold. Letting go projects it and ties the point to it, in the
+/// drag's one undo step.
+#[test]
+fn a_dragged_point_snaps_to_the_model_and_is_tied_to_it_on_release() {
+    use crate::drag_snap::{Target, model::Part};
+    use solidcraft_engine::sketch::{ConstraintKind, LinkSource};
+    // Where the pointer lets go, and where the point belongs.
+    for (to, want, kind) in [
+        (Vec2::new(20.2, -0.2), Vec2::new(20.0, 0.0), 0),
+        (Vec2::new(10.2, 0.2), Vec2::new(10.0, 0.0), 1),
+        (Vec2::new(5.0, -0.2), Vec2::new(5.0, 0.0), 2),
+        (Vec2::new(35.0 + 5.15 * 0.6, 5.0 - 5.15 * 0.8), Vec2::new(38.0, 1.0), 2),
+    ] {
+        let mut h = point_beside_a_block();
+        let (before, undo) = (h.app.session.doc.to_json(), h.app.session.undo.len());
+        let snap = drag_free_to(&mut h, to).unwrap_or_else(|| panic!("{to:?}: a snap"));
+        let Target::Model(target) = &snap.target else { panic!("{to:?}: {snap:?}") };
+        let part = match target.part {
+            Part::Corner => 0,
+            Part::Middle(_) => 1,
+            Part::Edge(_) => 2,
+        };
+        assert_eq!(part, kind, "{to:?}: {target:?}");
+        let at = point(&h, "free");
+        assert!(at.dist(want) < if kind == 2 { 0.15 } else { 1e-6 }, "{to:?}: the point is at {at:?}");
+        let sk = h.app.session.doc.sketch(h.app.session.active_sketch.expect("sketch mode")).expect("the sketch").clone();
+        assert_eq!(sk.links.len(), 1, "{to:?}: one projection");
+        assert_eq!(matches!(sk.links[0].source, LinkSource::Vertex { .. }), kind == 0, "{:?}", sk.links[0].source);
+        let free = sk.point_index("free").expect("the point");
+        assert!(
+            sk.constraints.iter().any(|c| match c.kind {
+                ConstraintKind::Coincident { p, q } => kind == 0 && (p == free || q == free),
+                ConstraintKind::Midpoint { p, .. } => kind == 1 && p == free,
+                ConstraintKind::PointOnCurve { p, .. } => kind == 2 && p == free,
+                _ => false,
+            }),
+            "{to:?}: {:?}",
+            sk.constraints
+        );
+        assert_eq!(h.app.session.undo.len(), undo + 1, "{to:?}: one undo step");
+        run(&mut h, "edit.undo", json!({}));
+        assert_eq!(h.app.session.doc.to_json(), before, "{to:?}");
+    }
+}
+
+/// A point let go on a corner the sketch already holds is tied to that projection; one let go off
+/// the model only moves.
+#[test]
+fn a_model_snap_reuses_the_projection_and_leaves_other_drags_alone() {
+    let mut h = point_beside_a_block();
+    let counts = sketch_counts(&h);
+    assert_eq!(drag_free_to(&mut h, Vec2::new(-3.0, -8.0)), None);
+    assert_eq!(sketch_counts(&h), counts, "nothing projected");
+
+    run(&mut h, "sketch.project", json!({"refs":[{"vertex":[20,0,0],"body":"Block"}]}));
+    h.frames(2);
+    let (_, _, links, constraints) = sketch_counts(&h);
+    let snap = drag_free_to(&mut h, Vec2::new(20.2, -0.2)).expect("a snap");
+    assert!(matches!(&snap.target, crate::drag_snap::Target::Point(id) if id != "origin"), "{snap:?}");
+    let after = sketch_counts(&h);
+    assert_eq!((after.2, after.3), (links, constraints + 1), "tied to the projection that was there");
+}

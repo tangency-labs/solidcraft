@@ -1,7 +1,8 @@
 //! Snapping while a sketch point or a line is dragged: the dragged point snaps to other points
 //! (ends, centres, the origin, projected points), to the middle of a line and onto curves, and
 //! lines up horizontally or vertically with other points (a dashed guide). Letting go on a point,
-//! a midpoint or a curve adds the matching constraint; lining up adds none. The suppress-snap
+//! a midpoint or a curve adds the matching constraint; lining up adds none. A point dragged on
+//! its own also snaps to the model's corners, edges and their middles ([`model`]). The suppress-snap
 //! chord is configurable (default Ctrl/Cmd or Alt/Option; see `prefs::suppress_sketch_snap`).
 
 use solidcraft_engine::geom::prelude::*;
@@ -16,6 +17,8 @@ use crate::SolveApp;
 use crate::viewport::Proj;
 use solidcraft_theme::Tokens;
 
+pub mod model;
+
 /// What the dragged point or curve snapped to.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Target {
@@ -27,6 +30,8 @@ pub enum Target {
     On(String),
     /// Tangent between a dragged curve and another curve: tangent on release.
     Tangent { dragged: String, target: String },
+    /// A corner, an edge or an edge's middle of a body: projected and tied on release.
+    Model(model::ModelTarget),
     /// Lined up with other points: no constraint.
     Align,
 }
@@ -47,11 +52,16 @@ pub struct Snap {
 
 impl Snap {
     pub fn label(&self) -> &'static str {
-        match self.target {
+        match &self.target {
             Target::Point(_) => "Pt",
             Target::Mid(_) => "Mid",
             Target::On(_) => "On",
             Target::Tangent { .. } => "T",
+            Target::Model(t) => match t.part {
+                model::Part::Corner => "Pt",
+                model::Part::Middle(_) => "Mid",
+                model::Part::Edge(_) => "On",
+            },
             Target::Align => "",
         }
     }
@@ -90,6 +100,7 @@ pub fn clear() {
 /// Clears both the active snap and the set of points observed moving during the current drag.
 pub fn reset_drag() {
     clear();
+    model::reset();
     DRAG_MOVED.with(|m| m.borrow_mut().clear());
 }
 
@@ -445,7 +456,7 @@ fn find_inner(
 pub fn satisfied_after_drag(sk: &Sketch, s: &Snap, mm_px: f64) -> bool {
     let tol = (0.5 * mm_px).max(1e-3);
     match &s.target {
-        Target::Point(_) | Target::Mid(_) | Target::On(_) => {
+        Target::Point(_) | Target::Mid(_) | Target::On(_) | Target::Model(_) => {
             sk.point_index(&s.point).and_then(|pi| sk.point(pi)).is_some_and(|p| p.dist(s.at) <= tol)
         }
         Target::Align => {
@@ -528,9 +539,23 @@ pub fn release() -> Option<Value> {
         Target::Mid(l) => ("sketch.constraint.midpoint", json!({"point": s.point, "line": l})),
         Target::On(c) => ("sketch.constraint.coincident", json!({"a": s.point, "b": c})),
         Target::Tangent { dragged, target } => ("sketch.constraint.tangent", json!({"a": dragged, "b": target})),
+        Target::Model(t) => model::constraint(&s.point, t),
         Target::Align => return None,
     };
     Some(json!({"command": cmd, "params": params}))
+}
+
+/// Ends the drag in the engine with the constraint of its snap ([`release`]). A model snap says in
+/// the status line what it projected, or why it could not.
+pub fn finish(app: &mut SolveApp) {
+    let target = match current() {
+        Some(Snap { target: Target::Model(t), .. }) => Some(t),
+        _ => None,
+    };
+    let reply = app.session.execute("sketch.drag_end", &json!({ "constraint": release() }));
+    if let (Some(t), Ok(reply)) = (target, reply) {
+        model::report(app, &t, &reply);
+    }
 }
 
 /// The snap of the drag in progress: its dashed guides, target highlight, and constraint icon badge.
@@ -560,6 +585,7 @@ pub fn show(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
                 crate::tools::highlight_curve(&ss.sketch, ci, &ss.plane, painter, proj, &mut display_budget);
             }
         }
+        Target::Model(t) => model::highlight(app, t, painter, proj),
         Target::Align => {
             for (from, _) in &s.guides {
                 if let Some(pt_sp) = to(*from) {

@@ -521,6 +521,9 @@ fn in_place_vertex_snap_checks_the_picked_placement_after_switching_occurrences(
     run(&mut s, "component.activate", json!({"component":"Part","occurrence":other,"path":[other]}));
     assert!(!s.can_link_sketch_vertex("Base", cad_values::Vec3::new(3., 3., 12.)));
     assert!(s.can_link_sketch_vertex("Base", cad_values::Vec3::new(30., 20., 10.)));
+    // A dragged point's snap to an edge asks the same (#37068): the boss is later than the sketch.
+    assert!(!s.can_link_sketch_edge("Base", cad_values::Vec3::new(5., 3., 12.)));
+    assert!(s.can_link_sketch_edge("Base", cad_values::Vec3::new(15., 20., 10.)));
 }
 
 #[test]

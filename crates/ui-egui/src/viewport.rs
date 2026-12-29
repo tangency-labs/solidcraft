@@ -15456,7 +15456,11 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
                     let d = q_raw - from;
                     let moving: Vec<(usize, Vec2)> =
                         own.iter().filter_map(|&p| if grab.is_some() { sk.point(p).map(|x| (p, x + d)) } else { Some((p, q_raw)) }).collect();
-                    Some((crate::drag_snap::find_for_drag(sk, &id, q_raw, d, &moving, &exclude, mm_px), mm_px))
+                    let mut found = crate::drag_snap::find_for_drag(sk, &id, q_raw, d, &moving, &exclude, mm_px);
+                    if let ([point], Some(pointer)) = (moving.as_slice(), drag_at.filter(|_| sk.point_index(&id).is_some())) {
+                        found = crate::drag_snap::model::or_model(app, &proj, pointer, sk, &ss.plane, *point, found, mm_px);
+                    }
+                    Some((found, mm_px))
                 });
                 found.unwrap_or((None, 0.0))
             };
@@ -15519,7 +15523,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             if let Some((_, start, _, _, _)) = app.viewport.point_drag.clone() {
                 // Letting go on a point, midpoint or curve adds the matching constraint, then the
                 // whole model follows the drag, all in the drag's undo step.
-                let _ = app.session.execute("sketch.drag_end", &json!({ "constraint": crate::drag_snap::release() }));
+                crate::drag_snap::finish(app);
                 start.fold(&mut app.session.undo);
             }
             crate::drag_snap::reset_drag();
