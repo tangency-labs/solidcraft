@@ -1,6 +1,8 @@
 //! The grid's spacing and reach for a view: one rule for every app that draws a grid on a plane,
 //! so their grids step and reach alike as the view zooms.
 
+use cad_geom::interval::Interval;
+
 /// How zoom steps are chosen relative to [`GridLadder::base_unit`] (level `0`).
 ///
 /// Step 1 uses [`Self::Uniform`] only. Step 2 can add an advanced variant with separate
@@ -63,8 +65,9 @@ impl GridLadder {
     /// The part of `from..to` on this grid, both measured from a point `at` along the axis from the
     /// grid's origin. `None` when it lies past the grid's edge.
     pub fn on_grid(&self, at: f64, from: f64, to: f64) -> Option<(f64, f64)> {
-        let (from, to) = (from.max(-self.half_size - at), to.min(self.half_size - at));
-        (from < to).then_some((from, to))
+        let grid = Interval { lo: -self.half_size - at, hi: self.half_size - at };
+        let part = Interval { lo: from, hi: to }.intersect(grid)?;
+        (part.lo < part.hi).then_some((part.lo, part.hi))
     }
 
     /// Step 1 uniform factor `N` (major/minor subdivision count); hostile mode values are not stored.
