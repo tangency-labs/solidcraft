@@ -389,6 +389,15 @@ fn rounded_rectangles_from_a_centre_and_three_points_use_a_default_radius() {
         let [w, hh] = sides;
         let want = w * hh - (4.0 - std::f64::consts::PI) * 16.0;
         assert!((sketch.profiles[0].area - want).abs() < 0.05 * want, "{command}: area {} want about {want}", sketch.profiles[0].area);
+        // The clicks land on whole pixels, so the shorter side is 20 only to about one of them.
+        let radii: Vec<f64> = (sketch.sketch.curves.iter())
+            .filter_map(|c| match &c.kind {
+                solidcraft_engine::sketch::CurveKind::Arc { c, a, .. } => Some(sketch.sketch.point(*c)?.dist(sketch.sketch.point(*a)?)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(radii.len(), 4, "{command}");
+        assert!(radii.iter().all(|r| (r - 4.0).abs() < 0.2), "{command}: a fifth of the shorter side, not {radii:?}");
     }
 }
 

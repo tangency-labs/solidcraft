@@ -508,6 +508,7 @@ mod sketch_state;
 pub(crate) mod sketch_text;
 mod sketch_text_handles;
 mod sketch_text_move;
+mod sketch_tool_registration;
 pub mod sketch_tools;
 mod sketch_transform_ui;
 mod sketch_view;

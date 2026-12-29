@@ -2883,12 +2883,14 @@ pub(super) fn place_point(sk: &mut Sketch, i: Option<&usize>, exprs: PointExprs)
 }
 
 fn rect_two_point(s: &mut Session, given: &Value) -> Result<Value> {
-    rect_two_point_with_equal(s, given, true)
+    rect_two_point_with_equal(s, given, true, false)
 }
 
 /// Rounded rectangles need the square's initial placement before filleting, but add Equal to
 /// the surviving straight sides afterwards, so the fillet need not rewrite that relation.
-fn rect_two_point_with_equal(s: &mut Session, given: &Value, constrain_equal: bool) -> Result<Value> {
+/// `at_corners` keeps the expressions typed for a corner on that corner, for a rectangle whose
+/// centre is placed too; else the bottom-left and the top-right corner share them.
+fn rect_two_point_with_equal(s: &mut Session, given: &Value, constrain_equal: bool, at_corners: bool) -> Result<Value> {
     let cmd = "sketch.rectangle.two_point";
     let equal = rectangle_equal(given, cmd)?;
     // A corner clicked on a curve, a midpoint, a crossing or a model vertex comes as that snap and
@@ -2926,8 +2928,13 @@ fn rect_two_point_with_equal(s: &mut Session, given: &Value, constrain_equal: bo
         // The reply names the constraints holding a snapped corner too: they are the rectangle's.
         let mut cons: Vec<String> = [&c0, &c1].into_iter().flat_map(|c| snap_holds(sk, c)).collect();
         let (l, mut pts) = polygon_lines_on(sk, &corners)?;
-        place_point(sk, pts.first(), PointExprs { x: lo_x.clone(), y: lo_y.clone() });
-        place_point(sk, pts.get(2), PointExprs { x: hi_x.clone(), y: hi_y.clone() });
+        if at_corners {
+            place_point(sk, pts.get(at0), ea.clone());
+            place_point(sk, pts.get(at1), eb.clone());
+        } else {
+            place_point(sk, pts.first(), PointExprs { x: lo_x.clone(), y: lo_y.clone() });
+            place_point(sk, pts.get(2), PointExprs { x: hi_x.clone(), y: hi_y.clone() });
+        }
         cons.extend(rect_constraints(sk, &l, bool_(p, "rotatable").unwrap_or(false), equal && constrain_equal)?);
         let mut joined = Vec::new();
         join_snapped(sk, &c0, pts.get(at0), &mut cons, &mut joined)?;
@@ -2955,7 +2962,8 @@ fn rect_rounded(s: &mut Session, p: &Value) -> Result<Value> {
         o.remove("radius");
     }
     let mut scratch = s.scratch();
-    let out = if equal { rect_two_point_with_equal(&mut scratch, &rect, false)? } else { scratch.execute("sketch.rectangle.two_point", &rect)? };
+    let out =
+        if equal { rect_two_point_with_equal(&mut scratch, &rect, false, false)? } else { scratch.execute("sketch.rectangle.two_point", &rect)? };
     round_rectangle(s, scratch, p, RoundedFrom { out, radius, equal, centre: None }, cmd)
 }
 
@@ -2983,7 +2991,7 @@ fn rect_rounded_center(s: &mut Session, p: &Value) -> Result<Value> {
         o.insert("p1".into(), given);
     }
     let mut scratch = s.scratch();
-    let out = rect_two_point_with_equal(&mut scratch, &rect, false)?;
+    let out = rect_two_point_with_equal(&mut scratch, &rect, false, true)?;
     round_rectangle(s, scratch, p, RoundedFrom { out, radius, equal, centre: Some((centre, centre_exprs)) }, cmd)
 }
 
@@ -3069,6 +3077,9 @@ fn round_rectangle(s: &mut Session, mut scratch: Session, p: &Value, from: Round
     let (bl, tr) = corner(0).zip(corner(2)).ok_or_else(|| bad(cmd, "the corner arcs are missing"))?;
     let ((diagonal, centre, centre_cons), info) = edit(&mut scratch, p, cmd, equal, |sk, _| {
         let mut cons = Vec::new();
+        // The sides are marked as they are drawn, the fillet's arcs only here.
+        let drawn: Vec<usize> = arcs.as_array().into_iter().flatten().filter_map(|a| sk.curve_index(a.as_str()?)).collect();
+        mark_construction(sk, &drawn, p);
         if equal {
             let a = sk.curve_index(bottom).ok_or_else(|| bad(cmd, "the rectangle lost its bottom side"))?;
             let b = sk.curve_index(right).ok_or_else(|| bad(cmd, "the rectangle lost its right side"))?;

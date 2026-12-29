@@ -1466,6 +1466,8 @@ Center rectangles use twice the larger center-to-corner offset for their side le
 Three-point rectangles keep the first edge and use the third point to choose the side.
 Rounded rectangles square the outline before checking the radius. Referenced points and
 expression coordinates retain their constraints; incompatible constraints fail atomically.
+`sketch.rectangle.rounded_three_point` takes plain numbers for its points, not expressions; its
+`radius` can be an expression.
 Two-point and center rectangles also accept `rotatable: true`, which keeps only the bottom side
 horizontal instead of locking all four sides to the axes. Combine this with `equal: true` to
 keep the sides equal; delete that single Horizontal constraint to let the square turn.

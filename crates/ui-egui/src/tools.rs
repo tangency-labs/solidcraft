@@ -39,6 +39,8 @@ pub const REGISTRATIONS: &[solidcraft_ui_intent::form::registration::Definition]
             reason: "it switches the Line tool that is already out between lines and arcs",
         })
     },
+    crate::sketch_tool_registration::rounded_center,
+    crate::sketch_tool_registration::rounded_three_point,
 ];
 
 const DRAW_SCOPES: &[Scope] = &[Scope::SketchDraw, Scope::SketchDrag];

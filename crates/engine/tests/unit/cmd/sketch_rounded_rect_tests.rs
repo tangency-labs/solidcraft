@@ -326,6 +326,46 @@ fn a_rounded_rectangle_from_its_centre_follows_expressions() {
     assert_eq!(dof, 0);
 }
 
+/// #8255: the expressions typed for a corner stay on it in every quadrant round the centre, so the
+/// shape grows with them and the centre stays where its own put it.
+#[test]
+fn a_rounded_rectangle_from_its_centre_follows_a_corner_in_any_quadrant() {
+    for corner in [["W * 1.5", "W / 4"], ["W / 2", "W / 4"], ["W / 2", "-W / 4"], ["W * 1.5", "-W / 4"]] {
+        let mut s = sketch();
+        run(&mut s, "parameters.add", json!({"name": "W", "expression": "40 mm"}));
+        let r = run(&mut s, "sketch.rectangle.rounded_center", json!({"center": ["W", 0], "corner": corner, "radius": 3}));
+        let centre = r["centre"].as_str().unwrap().to_string();
+        assert!((area_and_freedom(&mut s).0 - (800.0 - rounds(3.0))).abs() < 1e-6, "{corner:?}");
+        run(&mut s, "parameters.change", json!({"name": "W", "expression": "80 mm"}));
+        let (area, dof) = area_and_freedom(&mut s);
+        assert!((area - (3200.0 - rounds(3.0))).abs() < 1e-5, "{corner:?}: {area}");
+        assert!(place(&s, &centre).dist(cad_values::Vec2::new(80.0, 0.0)) < 1e-6, "{corner:?}");
+        assert_eq!(dof, 0, "{corner:?}");
+    }
+}
+
+/// #8255: `construction` draws the four corner arcs as construction too, not only the sides.
+#[test]
+fn a_rounded_rectangle_is_construction_all_the_way_round() {
+    for (id, params) in [
+        ("sketch.rectangle.rounded", json!({"p0": [0, 0], "p1": [40, 20]})),
+        ("sketch.rectangle.rounded_center", json!({"center": [0, 0], "corner": [20, 10]})),
+        ("sketch.rectangle.rounded_three_point", json!({"p0": [0, 0], "p1": [40, 0], "p2": [0, 20]})),
+    ] {
+        for construction in [false, true] {
+            let mut s = sketch();
+            let mut params = params.clone();
+            params["radius"] = json!(3);
+            params["construction"] = json!(construction);
+            let r = run(&mut s, id, params);
+            let drawn = ids(&r["curves"]);
+            let sketch = solved(&s);
+            let marked = sketch.curves.iter().filter(|c| drawn.contains(&c.id) && c.construction).count();
+            assert_eq!((drawn.len(), marked), (8, if construction { 8 } else { 0 }), "{id}: {r}");
+        }
+    }
+}
+
 /// #8255: from its first edge at any angle and a point on the opposite one, on either side of it.
 #[test]
 fn a_rounded_rectangle_from_three_points_keeps_its_angle() {
