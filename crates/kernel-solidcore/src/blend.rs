@@ -3451,6 +3451,39 @@ pub fn tangent_chain_edges(body: &Body, picks: &[Vec3]) -> Result<Vec<usize>> {
     picked_chain(body, picks).map(|(chain, _)| chain)
 }
 
+/// [`tangent_chain`] of each of `groups` on its own, each point with the edge it takes: a pattern's
+/// copies, every one with its picks. The picks are looked up and the body is made ready for the walk
+/// once for all of them, where a [`tangent_chain`] for each does both again.
+pub fn tangent_chains(body: &Body, groups: &[Vec<Vec3>]) -> Result<Vec<Vec<(usize, Vec3)>>> {
+    let picks: Vec<Vec3> = groups.iter().flatten().copied().collect();
+    if groups.iter().any(Vec::is_empty) || picks.is_empty() || picks.len() > MAX_BLEND_EDGES || picks.iter().any(|p| !p.is_finite()) {
+        return Err(KernelError::Invalid(format!("select 1…{MAX_BLEND_EDGES} edges by finite points")));
+    }
+    let (edges, hidden) = crate::blend_smlib::picked_edges(body, &picks)?;
+    let passed_over: Vec<usize> = hidden.iter().enumerate().filter(|(_, h)| **h).map(|(i, _)| i).collect();
+    let mut taken = edges.into_iter().zip(picks);
+    let picked: Vec<Vec<(usize, Vec3)>> = groups.iter().map(|group| taken.by_ref().take(group.len()).collect()).collect();
+    let mut seeds: Vec<Vec<usize>> = Vec::with_capacity(picked.len());
+    for group in &picked {
+        let mut each: Vec<usize> = Vec::with_capacity(group.len());
+        for (e, _) in group {
+            if !each.contains(e) {
+                each.push(*e);
+            }
+        }
+        seeds.push(each);
+    }
+    let mut out = Vec::with_capacity(picked.len());
+    for ((mut points, seeds), chain) in picked.into_iter().zip(&seeds).zip(chains_of(body, &seeds, &passed_over)?) {
+        for e in chain.into_iter().skip(seeds.len()) {
+            let middle = crate::curvature_comb::edge_middle(body, e)?.ok_or_else(|| KernelError::Failed("a point on a chain edge".into()))?;
+            points.push((e, middle));
+        }
+        out.push(points);
+    }
+    Ok(out)
+}
+
 /// Whether the tangent chain of the edge at `pick` ([`tangent_chain`]) closes on itself: each
 /// vertex of its edges is an end of two of them, as on a rim rounded at every corner. One radius
 /// law runs along an open chain only ([`crate::fillet_variable_spline_chain`]).
@@ -3621,6 +3654,21 @@ fn chain_of(body: &Body, seeds: &[usize], hidden: &[bool]) -> Result<Vec<usize>>
         return Ok(given);
     }
     chain_walk(body, seeds, &passed_over, asked)
+}
+
+/// [`chain_of`] for each of `seeds`, `passed_over` the edges a pick passed over: one walk each, on
+/// one copy of the body.
+fn chains_of(body: &Body, seeds: &[Vec<usize>], passed_over: &[usize]) -> Result<Vec<Vec<usize>>> {
+    let asked = solidcraft_kernel_api::ChainAngles { join: solidcraft_geom::TANGENT_CHAIN, smooth: TANGENT, stop_where_creases_close: true };
+    if let Some(given) = seeds.iter().map(|s| body.held_tangent_chain(s, passed_over, asked)).collect::<Option<Vec<_>>>() {
+        return Ok(given);
+    }
+    let angles = solidcore_ops::ChainAngles { join: asked.join, smooth: asked.smooth, stop_where_creases_close: asked.stop_where_creases_close };
+    let form = body.ops_body_result("tangent chain", || KernelError::Invalid("a mesh body has no tangent chain".into()))?;
+    let (ops, order) = &*form;
+    let chains = solidcore_ops::tangent_chains_with(ops, order, seeds, passed_over, angles)
+        .map_err(|e| crate::body::ops_failure("following the tangent chain", e))?;
+    Ok(chains.into_iter().map(|c| c.members).collect())
 }
 
 /// solidcore's walk of the tangent chain of `seeds` on `body` ([`chain_of`]), `passed_over` the
@@ -7332,6 +7380,18 @@ mod tests {
                 assert_eq!(chain.len(), expected, "{name}: {chain:?}");
             }
         }
+        // several groups at once: each gives the points its own chain gives, with their edges
+        let groups =
+            vec![vec![Vec3::new(20.0, 30.0, 20.0)], vec![Vec3::new(20.0, 0.0, 0.0), Vec3::new(20.0, 30.0, 0.0)], vec![corners[0], corners[1]]];
+        let chains = tangent_chains(&one_round, &groups).unwrap();
+        assert_eq!(chains.len(), groups.len());
+        for (group, chain) in groups.iter().zip(&chains) {
+            let points: Vec<Vec3> = chain.iter().map(|(_, p)| *p).collect();
+            assert_eq!(points, tangent_chain(&one_round, group).unwrap(), "{group:?}");
+            let edges: Vec<usize> = chain.iter().map(|(e, _)| *e).collect();
+            assert_eq!(edges, blend_edges(&one_round, &points).unwrap(), "{group:?}");
+        }
+        assert!(tangent_chains(&one_round, &[vec![], groups[0].clone()]).is_err(), "a group with no pick");
         // A very flat pyramid over 8 base corners in near-opposite pairs: at the apex every
         // lateral edge runs on into two others (each within 2°), so the chain's order there
         // depends on the order the walk takes them in. From every lateral edge and every ordered

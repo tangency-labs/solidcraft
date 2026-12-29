@@ -19721,6 +19721,57 @@ fn copies_of_a_round_on_one_shared_face_blended_together_give_the_one_by_one_bod
     }
 }
 
+/// #34783: two copies of a round that land on one tangent chain, as on the two long sides of a
+/// slot, count as one, and the chains are blended in one call though they differ in length. Here
+/// three square pockets have the round on one side (one edge each) and a slot with rounded corners
+/// beside each takes two copies on its rim of 8 edges. The pattern makes 8 copies on 5 chains: the
+/// first on its own, 4 in one call. The body is the one the copies make one by one.
+#[test]
+fn copies_of_a_round_on_shared_tangent_chains_are_blended_together_as_one_by_one_would() {
+    let json = |v: serde_json::Value| -> FeatureKind { serde_json::from_value(v).unwrap() };
+    let made = |together: bool| {
+        let mut doc = Document::new("pockets and slots");
+        block(&mut doc, "Plate", Vec3::new(-20.0, -30.0, 0.0), [120.0, 50.0, 10.0]);
+        let mut corners = Vec::new();
+        for x in [0.0, 40.0, 80.0] {
+            for (y, z, height) in [(-20.0, 5.0, "5"), (0.0, 0.0, "10")] {
+                let cut = serde_json::json!({
+                    "type": "box", "corner": [x - 10.0, y, z], "length": "20", "width": "10", "height": height, "operation": "cut",
+                });
+                doc.add_feature(json(cut), None).unwrap();
+            }
+            corners.extend([(-10.0, 0.0), (10.0, 0.0), (10.0, 10.0), (-10.0, 10.0)].map(|(dx, y)| [x + dx, y, 5.0]));
+        }
+        doc.add_feature(json(serde_json::json!({"type": "fillet", "edges": corners, "radius": "3"})), None).unwrap();
+        let round = json(serde_json::json!({"type": "fillet", "edges": [[0, -10, 10]], "radius": "1", "tangent_chain": true}));
+        let round = doc.add_feature(round, Some("Round")).unwrap();
+        let pattern = serde_json::json!({
+            "type": "pattern", "features": [round],
+            "pattern": {
+                "type": "rectangular", "dir1": [1, 0, 0], "count1": "3", "spacing1": "40", "dir2": [0, 1, 0], "count2": "3", "spacing2": "10",
+            },
+            "blend_copies_together": together,
+        });
+        doc.add_feature(json(pattern), Some("Rounds")).unwrap();
+        super::FILLET_COPIES_BLENDED_TOGETHER.with(|c| c.set(0));
+        super::FILLET_FIRST_COPIES_REDONE.with(|c| c.set(0));
+        let mut m = Model::new();
+        m.evaluate(&doc);
+        assert!(m.results.iter().all(|r| r.error.is_none()), "together {together}: {:?}", m.results);
+        let body = &m.state().bodies[0].body;
+        let tried = (super::FILLET_COPIES_BLENDED_TOGETHER.with(Cell::get), super::FILLET_FIRST_COPIES_REDONE.with(Cell::get));
+        (body.face_count(), body.volume_at(1e-3).unwrap(), tried)
+    };
+    let (faces_one, volume_one, tried_one) = made(false);
+    let (faces, volume, tried) = made(true);
+    assert_eq!(tried_one, (0, 0), "off, each copy is blended on its own");
+    assert_eq!(tried, (4, 0), "on, the 4 chains after the first are blended in one call");
+    // the plate's 6 faces, each pocket's 5, each slot's 8 walls, and one round for each edge of the rims
+    assert_eq!(faces_one, 6 + 3 * 5 + 3 * 8 + 3 + 3 * 8);
+    assert_eq!(faces, faces_one, "the same faces");
+    assert!((volume - volume_one).abs() <= 1e-9 * volume_one, "the same volume: {volume} against {volume_one}");
+}
+
 /// Copies of a chamfer that meet cannot be chamfered together. The pattern then chamfers them one
 /// by one, without first searching for the largest size that would have fitted together: that
 /// search built up to 22 more chamfers of every copy for a refusal nobody reads. A ring of radius
