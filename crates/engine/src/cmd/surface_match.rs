@@ -75,6 +75,7 @@ fn match_surface(s: &mut Session, p: &Value) -> Result<Value> {
             target: BodyName::from(target),
             edges: edges.into_iter().map(Position).collect(),
             order,
+            turned_side: true,
         },
     )
 }
@@ -387,6 +388,38 @@ mod tests {
         let away = |p: [f64; 3]| (p[0] - 25.0 / 18.0).abs() + (p[1] - 10.0).abs() + p[2].abs();
         let points = rows.iter().enumerate().flat_map(|(i, row)| row.iter().enumerate().map(move |(j, p)| ([i, j], *p)));
         points.min_by(|a, b| away(a.1).total_cmp(&away(b.1))).expect("a net").0
+    }
+
+    /// #42459: a match saved before `turned_side` keeps its side when it is edited.
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn a_match_saved_without_the_turned_side_keeps_its_side_when_edited() {
+        let mut s = Session::default();
+        for (name, x, body) in [("S", [0, 20], "A"), ("T", [25, 35], "Tg")] {
+            run(&mut s, "sketch.create", json!({"plane": "XY", "name": name}));
+            run(&mut s, "sketch.rectangle.two_point", json!({"p0": [x[0], 0], "p1": [x[1], 20]}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "surface.patch", json!({"sketch": name, "body_name": body}));
+        }
+        run(&mut s, "surface.reverse_normal", json!({"body": "Tg"}));
+        run(&mut s, "surface.match", json!({"body": "A", "target": "Tg", "edges": [[25, 10, 0]], "order": "g1", "name": "Matched"}));
+        let id = s.doc.features.iter().find(|f| f.name == "Matched").unwrap().id;
+        let side = |s: &Session| match &s.doc.feature(id).unwrap().kind {
+            FeatureKind::SurfaceMatch { turned_side, .. } => *turned_side,
+            other => panic!("{other:?}"),
+        };
+        assert!(side(&s));
+        let mut old = (*s.doc).clone();
+        if let FeatureKind::SurfaceMatch { turned_side, .. } = &mut old.feature_mut(id).unwrap().kind {
+            *turned_side = false;
+        }
+        let mut s = Session::new(old);
+        run(
+            &mut s,
+            "timeline.redefine",
+            json!({"feature": "Matched", "command": "surface.match", "params": {"body": "A", "target": "Tg", "edges": [[25, 10, 0]], "order": "g2"}}),
+        );
+        assert!(!side(&s));
     }
 
     /// The message's way on for a sheet of one trimmed face.

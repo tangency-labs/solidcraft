@@ -2207,6 +2207,27 @@ fn a_piece_an_edit_splits_off_later_keeps_the_bodys_material_and_appearance() {
     check(&s, "reopened");
 }
 
+/// #42976: the same when the change is made in the open sketch of the cut, where the later features are rolled
+/// back until the sketch is finished.
+#[test]
+fn a_piece_split_off_by_an_edit_in_the_open_sketch_keeps_the_bodys_material() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"center": [0, 0, 0], "length": 40, "width": 20, "height": 10, "body_name": "blk"}));
+    run(&mut s, "material.assign", json!({"bodies": ["blk"], "material": "Steel"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Hole"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [100, 0], "radius": 12, "id": "c"}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Hole", "distance": 20, "direction": "symmetric", "operation": "new", "body_name": "gap"}));
+    run(&mut s, "solid.combine", json!({"target": "blk", "tools": ["gap"], "operation": "cut"}));
+    assert_eq!(s.model.state().bodies.len(), 1);
+    // Wider than the block, the hole cuts it in two.
+    run(&mut s, "sketch.edit", json!({"sketch": "Hole"}));
+    run(&mut s, "sketch.move_point", json!({"sketch": "Hole", "point": "c.center", "to": [0, 0]}));
+    run(&mut s, "sketch.finish", json!({}));
+    assert!(s.model.state().body("blk (1)").is_some());
+    assert_eq!(s.doc.materials.get("blk (1)").map(String::as_str), Some("Steel"));
+}
+
 /// In an active configuration whose row gives a piece the default material and no appearance, an
 /// edit that brings the piece back copies neither from the body over them.
 #[test]
@@ -2364,9 +2385,9 @@ fn the_largest_piece_of_a_cut_body_keeps_its_name() {
     assert_eq!(saved.map(|k| k.len()), Some(1), "the cut saves the piece that kept the name");
 }
 
-/// #29302: a component copied with Paste New copies its cut with an empty record, so the copy's
-/// plate keeps its name on its own largest piece (802 mm³, the post's top 16 mm³ is the cut's), as
-/// the original does, and its record names the copy's plate.
+/// #29302: a component copied with Paste New copies its cut with its record (#40688), so the copy's
+/// plate keeps its name on the same piece (802 mm³, the post's top 16 mm³ is the cut's), the
+/// largest, and its record names the copy's plate.
 #[test]
 fn a_copied_component_gives_its_cut_bodys_name_to_the_largest_piece() {
     let mut s = Session::default();
@@ -3315,6 +3336,7 @@ mod bore_rim_box_side;
 mod boss_on_cut_corner_saved;
 mod boundary_crown_saved;
 mod boundary_crown_thicken;
+mod boundary_network_on_a_face_saved;
 mod chamfer_beside_a_seam_saved;
 mod chamfer_beside_round_faces;
 mod chamfer_foot_v_top_saved;
@@ -3344,6 +3366,7 @@ mod curvature_mitre_saved;
 mod curvature_radius;
 mod curved_seam_round;
 mod cut_a_hair_off_two_ways;
+mod cut_join_copies;
 mod cut_round_press_pull_saved;
 mod cylinder_join_lost_saved;
 mod delete_face_cone_saved;
@@ -3438,6 +3461,7 @@ mod offset_flanged_plate;
 mod offset_flat_past_round_saved;
 mod offset_over_a_piece_saved;
 mod offset_over_features;
+mod offset_part_turn_saved;
 mod offset_part_turn_twice;
 mod offset_side_beside_foot_round;
 mod offset_two_bosses_saved;
@@ -3450,6 +3474,7 @@ mod patch_half_discs_saved;
 mod patch_plate_plug_saved;
 mod patch_round_holes;
 mod path_scope;
+mod patterned_chamfer_split_rims_saved;
 mod patterned_cut_saved;
 mod pin_tilted_past_side_join_refused_saved;
 mod pleat_join;
@@ -3473,6 +3498,7 @@ mod round_end_at_square_crease_saved;
 mod round_just_past_a_wall;
 mod round_names_settled;
 mod round_over_two_holes_saved;
+mod round_past_slanted_wall_saved;
 mod round_under_taller_wall_saved;
 mod rounded_boxes_join;
 mod rounded_loft_face;
@@ -3494,6 +3520,7 @@ mod shell_lost_pocket_saved;
 mod shell_lost_top_saved;
 mod shell_off_centre_reducer;
 mod shell_one_face_round;
+mod shell_outward_void_saved;
 mod shell_post_with_a_side_boss;
 mod shell_ring_open_end_saved;
 mod shell_round_past_corner_saved;
@@ -3525,6 +3552,7 @@ mod surface_offset_apart_saved;
 mod surface_offset_far_saved;
 mod surface_pick_near_edge_end_saved;
 mod surface_pick_on_seam_saved;
+mod surface_sweep_corner_saved;
 mod sweep_into_itself;
 mod tab_slot_moved_saved;
 mod tangent_split_refused_saved;
@@ -3539,6 +3567,7 @@ mod torus_round_used_saved;
 mod torus_seam_touched_saved;
 mod touching_holes_saved;
 mod transform_face_through_saved;
+mod trim_three_kept_end_saved;
 mod tspline_sheets_saved;
 mod tube_under_a_fillet;
 mod turned_pocket_wall_lost_saved;
@@ -3613,6 +3642,7 @@ fn fillet_the_edges_between_two_overlapping_cylinders() {
     assert!(rel(v, expect) < 2e-4, "{v} vs {expect}");
 }
 
+mod extend_cut_the_other_leg_off_saved;
 mod letter_raised_off_the_body_saved;
 
 /// #16613: a hook on a post of radius 34: an arc of radius 23 about (45, 0) from the post's
@@ -9087,6 +9117,68 @@ fn a_sweep_follows_the_edge_it_was_picked_on_when_an_earlier_feature_moves_it() 
     {
         assert!((got - want).abs() < 1e-6, "{bb}");
     }
+}
+
+/// A path's saved points sent again by `timeline.edit` after the part changed size mean the edges
+/// the path is on, as `timeline.inspect` gives them back. A 100 x 60 x 20 box, the path on its back
+/// top edge picked at (70, 60, 20). With the box then 70 x 80, that point lies on the right edge:
+/// the path moved to it without a word. With the box 100 x 80, it lies on no edge: the edit was
+/// refused ("no edge near a picked point").
+#[test]
+fn path_edges_sent_again_keep_the_edges_they_were_on() {
+    let base = |cmd: &str| {
+        let mut s = Session::default();
+        run(&mut s, "parameters.add", json!({"name": "W", "expression": "100"}));
+        run(&mut s, "parameters.add", json!({"name": "D", "expression": "60"}));
+        run(&mut s, "solid.box", json!({"length": "W", "width": "D", "height": 20, "body_name": "Block"}));
+        let mut params = json!({"path_body": "Block", "path_edges": [[70, 60, 20]]});
+        if cmd == "solid.pipe" {
+            params["diameter"] = json!(4);
+        } else {
+            run(&mut s, "sketch.create", json!({"plane": "YZ", "name": "Prof"}));
+            run(&mut s, "sketch.circle.center", json!({"center": ["D", 20], "radius": 2}));
+            run(&mut s, "sketch.finish", json!({}));
+            params["sketch"] = json!("Prof");
+        }
+        let id = run(&mut s, cmd, params)["feature"].as_u64().unwrap();
+        (s, id)
+    };
+    let shape = |s: &mut Session| {
+        let m = run(s, "inspect.measure", json!({}));
+        m["bodies"].as_array().unwrap().iter().map(|b| (b["volume_mm3"].clone(), b["bbox"].clone())).collect::<Vec<_>>()
+    };
+    let names = |s: &Session, id| s.doc.feature(id).map(|f| f.edge_names.clone()).unwrap();
+    for cmd in ["solid.pipe", "solid.sweep", "surface.sweep"] {
+        for (width, depth) in [("70", "80"), ("100", "80")] {
+            let (mut s, id) = base(cmd);
+            run(&mut s, "parameters.change", json!({"name": "W", "expression": width}));
+            run(&mut s, "parameters.change", json!({"name": "D", "expression": depth}));
+            let (was, before) = (names(&s, id), shape(&mut s));
+            let sent = run(&mut s, "timeline.inspect", json!({"feature": id}))["definition"]["path_edges"].clone();
+            run(&mut s, "timeline.edit", json!({"feature": id, "set": {"path_edges": sent}}));
+            assert_eq!(names(&s, id), was, "{cmd} {width} x {depth}");
+            assert_eq!(shape(&mut s), before, "{cmd} {width} x {depth}");
+            // Rolled back before the box, the same points keep the same edges.
+            run(&mut s, "timeline.rollback", json!({"position": 0}));
+            run(&mut s, "timeline.edit", json!({"feature": id, "set": {"path_edges": sent}}));
+            run(&mut s, "timeline.rollback", json!({}));
+            assert_eq!(names(&s, id), was, "{cmd} {width} x {depth} rolled back");
+            assert_eq!(shape(&mut s), before, "{cmd} {width} x {depth} rolled back");
+        }
+    }
+    // Rolled back, one point of two changed: the other keeps its edge's name.
+    let (mut s, id) = base("solid.pipe");
+    run(&mut s, "timeline.edit", json!({"feature": id, "set": {"path_edges": [[70, 60, 20], [100, 30, 20]]}}));
+    let was = names(&s, id);
+    assert_eq!(was.len(), 2);
+    run(&mut s, "timeline.rollback", json!({"position": 0}));
+    run(&mut s, "timeline.edit", json!({"feature": id, "set": {"path_edges": [[70, 60, 20], [100, 20, 20]]}}));
+    assert_eq!(names(&s, id), [was[0].clone(), String::new()]);
+    // A point the edit moved is its own pick: the right edge.
+    let (mut s, id) = base("solid.pipe");
+    let was = names(&s, id);
+    run(&mut s, "timeline.edit", json!({"feature": id, "set": {"path_edges": [[100, 30, 20]]}}));
+    assert_ne!(names(&s, id), was);
 }
 
 /// #35212, the report: a Pipe along the rim of an Offset Surface (a 1000 mm box's +X face, offset
@@ -16284,6 +16376,148 @@ fn hole_references_with_fractions_saved_by_0_67_1_says_it_came_out_differently()
     run(&mut opened, "edit.undo", json!({}));
     let rebuilt = hole_axis(&opened);
     assert!((rebuilt[0] - 38.1).abs() < 1e-6 && (rebuilt[1] - 9.525).abs() < 1e-6, "after Undo, hole sits at (38.1, 9.525): {rebuilt:?}");
+}
+
+/// #39671: `tangent-to-spline-0.72.0.sc` was saved by 0.72.0 with three circles of radius 3 mm tangent
+/// to a spline: "Loose" (nothing made from it) and "Pin Sketch" (extruded into Pin) sit 0.5 mm inside
+/// theirs, "Right" touches. Opened now, the saved model shows first; then the open names the two sketches
+/// that moved, once each, and not the third. They are shown as rebuilt; Pin is kept as saved, and Undo
+/// gives the rebuilt one. The same is said where nothing is kept as saved (the command line's `--in`),
+/// where the open waits for the rebuild, and after an edit made before the rebuild ended.
+#[cfg(feature = "solidcore")]
+#[test]
+fn sketches_tangent_to_a_spline_saved_by_0_72_0_are_named_when_they_move() {
+    use solidcraft_geom::Vec2Geom as _;
+    let centre = |s: &Session, sketch: &str| {
+        let state = s.model.state();
+        let sketch = &state.sketches.iter().find(|k| k.name == sketch).unwrap().sketch;
+        sketch.points.iter().find(|p| p.id == "c1.center").unwrap().pos
+    };
+    // How far the circle's rim is from the spline, over 20,000 points of its exact form.
+    let miss = |s: &Session, sketch: &str, y: f64| {
+        let c = centre(s, sketch);
+        let at = |t: f64| {
+            let (u, k) = (1.0 - t, [0.0, 40.0, 40.0, 0.0]);
+            let x = 3.0 * u * u * t * 20.0 + 3.0 * u * t * t * 60.0 + t * t * t * 80.0;
+            (x - c.x).det_hypot(y + 3.0 * u * u * t * k[1] + 3.0 * u * t * t * k[2] - c.y)
+        };
+        ((0..=20_000).map(|i| at(f64::from(i) / 20_000.0)).fold(f64::INFINITY, f64::min) - 3.0).abs()
+    };
+    let pin = |s: &Session| {
+        let body = s.model.state().body("Pin").unwrap().body.clone();
+        let at = solidcraft_kernel::measure(&body).unwrap().centroid;
+        solidcraft_kernel::api::record::Vec2::new(at.x, at.y)
+    };
+    let named = |said: &[String]| {
+        for (sketch, times) in [("Loose came out", 1), ("Pin Sketch came out", 1), ("Right", 0)] {
+            assert_eq!(said.iter().filter(|line| line.starts_with(sketch)).count(), times, "{sketch}: {said:#?}");
+        }
+        assert!(said.iter().filter(|line| line.contains("moved by up to")).all(|line| line.contains("shown as rebuilt")), "{said:#?}");
+    };
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/tangent-to-spline-0.72.0.sc");
+    let window = || Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+
+    let mut opened = window();
+    let reply = run(&mut opened, "doc.open", json!({"path": path}));
+    assert!(!reply["warnings"].to_string().contains("came out"), "nothing is rebuilt yet: {reply}");
+    let (loose, saved) = (centre(&opened, "Loose"), pin(&opened));
+    assert!(miss(&opened, "Loose", 0.0) > 0.4 && miss(&opened, "Pin Sketch", 100.0) > 0.4, "shown as 0.72.0 saved it");
+    named(&opened.settle_recheck(true));
+    assert!(centre(&opened, "Loose").dist(loose) > 0.1);
+    for (sketch, y) in [("Loose", 0.0), ("Pin Sketch", 100.0), ("Right", 200.0)] {
+        assert!(miss(&opened, sketch, y) < 1e-5, "{sketch}: {} mm from touching", miss(&opened, sketch, y));
+    }
+    assert!(pin(&opened).dist(saved) < 1e-6, "Pin is kept as saved");
+    run(&mut opened, "edit.undo", json!({}));
+    let now = centre(&opened, "Pin Sketch");
+    assert!(pin(&opened).dist(saved) > 0.1 && pin(&opened).dist(now) < 1e-6, "Undo gives the rebuilt Pin");
+
+    // An open that waits for the rebuild.
+    let mut waited = Session::default();
+    let reply = run(&mut waited, "doc.open", json!({"path": path}));
+    let warnings: Vec<String> = reply["warnings"].as_array().unwrap().iter().filter_map(|w| Some(w.as_str()?.to_string())).collect();
+    named(&warnings);
+
+    // The design edited before the rebuild ended.
+    let mut edited = window();
+    run(&mut edited, "doc.open", json!({"path": path}));
+    run(&mut edited, "solid.box", json!({"corner": [200, 0, 0], "length": 5, "width": 5, "height": 5, "body_name": "Box"}));
+    named(&edited.settle_recheck(true));
+
+    // The rebuild taken as it is.
+    let bytes = std::fs::read(&path).unwrap();
+    let (rebuilt, warned) = Session::opened_container_at(&bytes, &path.to_string_lossy(), solidcraft_kernel::Validation::default(), true).unwrap();
+    let saved = solidcraft_io::read_stale_model(&bytes).expect("the model 0.72.0 saved");
+    assert!(warned.iter().all(|line| !line.contains("came out")), "left to the comparison with the saved model: {warned:?}");
+    named(&rebuilt.rebuilt_differently(&saved));
+}
+
+/// #39671: `tangent-to-spline-alone-0.72.0.sc` is "Loose" of the design above and nothing else. A design
+/// with no body is saved without its model, so the open compares the sketch with the one the file stores.
+/// Saved again, it says nothing more.
+#[test]
+fn a_design_of_one_sketch_tangent_to_a_spline_saved_by_0_72_0_says_it_moved() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/tangent-to-spline-alone-0.72.0.sc");
+    let named = |said: &[String]| {
+        let lines: Vec<&String> = said.iter().filter(|line| line.contains("came out differently")).collect();
+        assert!(matches!(lines.as_slice(), [line] if line.starts_with("Loose came out") && line.contains("moved by up to 0.")), "{said:?}");
+    };
+    let warnings =
+        |reply: &Value| -> Vec<String> { reply["warnings"].as_array().into_iter().flatten().filter_map(|w| Some(w.as_str()?.to_string())).collect() };
+    for windowed in [true, false] {
+        let mut s = Session::default();
+        if windowed {
+            s.open_stale = Some(Box::new(|_| panic!("nothing view-only is shown")));
+        }
+        let mut said = warnings(&run(&mut s, "doc.open", json!({"path": path})));
+        said.extend(s.settle_recheck(true));
+        named(&said);
+        let dir = tempfile::tempdir().unwrap();
+        let again = dir.path().join("again.sc");
+        run(&mut s, "file.save_as", json!({"path": again}));
+        let mut reopened = Session::default();
+        let said = warnings(&run(&mut reopened, "doc.open", json!({"path": again})));
+        assert!(said.iter().all(|line| !line.contains("came out")), "saved by this version: {said:?}");
+    }
+    let bytes = std::fs::read(&path).unwrap();
+    let (_, said) = Session::opened_container_at(&bytes, &path.to_string_lossy(), solidcraft_kernel::Validation::default(), true).unwrap();
+    named(&said);
+}
+
+/// The same design with the circle's centre fixed where 0.72.0 left it, 0.5 mm too deep: nothing can
+/// move, so the open says that the sketch is not solved (#39671).
+#[test]
+fn a_design_of_one_sketch_whose_saved_tangent_cannot_be_put_right_says_it_is_not_solved() {
+    let design = json!({
+        "format": "solidcraft/101", "name": "solo", "next_id": 2, "units": "mm",
+        "params": [{"expr": "3 mm", "model": true, "name": "d1", "unit": "mm"}],
+        "features": [{"id": 1, "name": "Loose", "plane": {"name": "XY", "type": "origin"}, "suppressed": false, "type": "sketch", "sketch": {
+            "constraints": [{"c": 1, "id": "k1", "param": "d1", "type": "radius", "value": 3.0}, {"a": 1, "b": 0, "id": "k2", "type": "tangent"}],
+            "counters": {"c": 1, "k": 2, "p": 4, "s": 1},
+            "curves": [
+                {"construction": false, "control": true, "degree": 3, "fixed": true, "id": "s1", "pts": [1, 2, 3, 4], "type": "spline"},
+                {"c": 5, "construction": false, "id": "c1", "r": 3.0, "type": "circle"},
+            ],
+            "points": [
+                {"fixed": true, "id": "origin", "pos": [0.0, 0.0]},
+                {"fixed": false, "id": "p1", "pos": [0.0, 0.0]},
+                {"fixed": false, "id": "p2", "pos": [20.0, 40.0]},
+                {"fixed": false, "id": "p3", "pos": [60.0, 40.0]},
+                {"fixed": false, "id": "p4", "pos": [80.0, 0.0]},
+                {"fixed": true, "id": "c1.center", "pos": [-0.6441338726084977, 4.135975242925755]},
+            ],
+        }}],
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fixed.solidcraft");
+    std::fs::write(&path, design.to_string()).unwrap();
+    let mut s = Session::default();
+    let reply = run(&mut s, "doc.open", json!({"path": path}));
+    let mut said: Vec<String> = reply["warnings"].as_array().into_iter().flatten().filter_map(|w| Some(w.as_str()?.to_string())).collect();
+    said.extend(s.settle_recheck(true));
+    let lines: Vec<&String> = said.iter().filter(|line| line.contains("not solved in this version")).collect();
+    assert!(matches!(lines.as_slice(), [line] if line.starts_with("Loose: ")), "{said:?}");
+    assert!(said.iter().all(|line| !line.contains("came out differently")), "{said:?}");
 }
 
 /// A `timeline.edit` that replaces a Hole's To plane with a point on a face makes that point a
