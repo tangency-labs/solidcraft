@@ -3198,7 +3198,17 @@ fn surface_types_looks(body: &solidcraft_kernel::Body) -> std::collections::Hash
         .filter_map(|(f, kind)| {
             let at = solidcraft_kernel::FaceKind::ALL.iter().position(|k| *k == kind)?;
             let color = colors.of(at)?;
-            Some((f, solidcraft_engine::doc::appearance::Look { name: kind.id().to_string(), color, opacity: 1.0, pbr: None, origin: None }))
+            Some((
+                f,
+                solidcraft_engine::doc::appearance::Look {
+                    name: kind.id().to_string(),
+                    color,
+                    opacity: 1.0,
+                    pbr: None,
+                    emissive: None,
+                    origin: None,
+                },
+            ))
         })
         .collect()
 }
@@ -14144,7 +14154,10 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     let hover_glyph = over_view.and_then(|p| crate::dialogs_assembly::joint_glyph_at(&glyphs, p));
     crate::frame_watch::step(app, "joint glyphs");
     app.viewport.hover_glyph = hover_glyph;
-    let cand = if hover_glyph.is_some() { None } else { cand };
+    // So does an annotation plane's dimension the GD&T tool's Feature takes: its value text lies
+    // over the model.
+    let over_dimension = over_view.is_some_and(|p| crate::model_gdt::dimension_at(app, ui.ctx().viewport_id(), p).is_some());
+    let cand = if hover_glyph.is_some() || over_dimension { None } else { cand };
     let cand = if resp.clicked() { cand.map(|(hit, sel)| clicked_pick(app, hit, sel)) } else { cand };
     // The view moved under a still pointer: the highlight under it stays on the face it
     // was on instead of going off (#2130). It is picked again when the gesture ends.
@@ -14418,6 +14431,12 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         }
         crate::frame_rate::paint(app, ui, &painter, overlay_rect);
     }
+
+    // The model above is painted where the parts stand now, and the pointer may move a dragged part
+    // on below. The joints' marks and handles are painted after that, so they keep to where the
+    // parts are in this frame's picture instead of running a frame ahead of them (#32129).
+    let marker_frames = crate::dialogs_assembly::world_frames(&app.session);
+    crate::joint_handles::painted(app);
 
     // ---- interaction ----
     // Form mode: the cage takes the pointer, as it did in the Form's own view. The design's
@@ -14962,8 +14981,9 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             } else if crate::browser_canvas::click(app, &proj, p, add, allow_toggle) {
                 // Calibrate Canvas: the click sets Point A or B on the image (#9108); Trace Region: it picks a
                 // region, Ctrl+click one more (#20798).
-            } else if app.tool.is_none() && crate::model_gdt::click(app, &proj, p) {
-                // The GD&T tool's place on its plane, or a placed frame or datum opened in it.
+            } else if app.tool.is_none() && crate::model_gdt::click(app, ui.ctx().viewport_id(), &proj, p) {
+                // The GD&T tool's place on its plane, a plane dimension picked into its Feature, or a
+                // placed frame or datum opened in it.
             } else if app.tool.is_none() && app.dialog.is_none() && crate::model_notes::click(app, p, resp.double_clicked()) {
                 // A note's callout: selected, or edited in place on a double-click.
             } else if app.tool.is_none() && app.dialog.is_none() && crate::model_weld_symbols::click(app, p, resp.double_clicked()) {
@@ -16053,9 +16073,9 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     crate::ref_images::show(app, ui, &painter, &proj);
     crate::browser_canvas::paint_marks(app, &painter, &proj);
     crate::point_clouds::show(app, &painter, &proj);
-    crate::dialogs_assembly::origins(app, &painter, &proj);
+    crate::dialogs_assembly::origins(app, &painter, &proj, &marker_frames);
     if !crate::joint_handles::visible(app) {
-        crate::dialogs_assembly::joint_glyphs(app, &painter, &proj);
+        crate::dialogs_assembly::joint_glyphs(app, &painter, &proj, &marker_frames);
     }
     crate::joint_handles::show(app, ui, &painter, &proj);
     paint_lost_sources(app, &painter, &proj);
@@ -16816,8 +16836,18 @@ fn box_select(app: &mut SolveApp, proj: &Proj, bx: BoxSel, add: bool, allow_togg
         // all, and its regions are what there is to select (#7058); a body elsewhere in the
         // design does not put regions out of reach.
         let dialog_accept = app.dialog.as_ref().and_then(|d| d.active_input()).map(|i| i.accept);
-        let accept = crate::select_other::area_accept(app)
+        let mut accept = crate::select_other::area_accept(app)
             .map_or_else(|| dialog_accept.unwrap_or(BODIES | PROFILES), |a| a & dialog_accept.unwrap_or(u32::MAX));
+        // With no dialog, a box takes nothing a click can't: no body in the Sketch selection mode,
+        // and no sketch region while the filter has sketch geometry off.
+        if app.dialog.is_none() {
+            if crate::selection_mode::picks(app) == solidcraft_engine::PickMode::Sketch {
+                accept &= !BODIES;
+            }
+            if app.ui.pick_off.iter().any(|x| x == "sketch") {
+                accept &= !PROFILES;
+            }
+        }
         // Bulk body selection follows the active component. A body kept lit so a sketch on it
         // stays clear is still outside that selection. Keep other dialogs and Move's reference
         // inputs free to pick across components.
@@ -18940,6 +18970,35 @@ mod tests {
             h.app.session.selection.iter().filter_map(|s| if let Sel::Profile { index, .. } = s { Some(*index) } else { None }).collect();
         assert_eq!(taken.len(), 2, "only the letter's pieces: {:?}", h.app.session.selection);
         assert!(taken.iter().all(|&i| !crate::sketch_text::is_counter(&h.app.session, sketch, i)));
+    }
+
+    /// A box takes no body in the Sketch selection mode, and no sketch region while the filter has
+    /// sketch geometry off, as a click doesn't.
+    #[test]
+    fn a_marquee_keeps_to_the_selection_mode_and_the_sketch_filter() {
+        use solidcraft_engine::PickMode;
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+        h.app.run("sketch.rectangle.two_point", json!({"p0": [30, 0], "p1": [40, 10]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.call("ui.view", json!({"view": "top"}));
+        h.call("ui.camera", json!({"target": [15, 0, 0], "distance": 200}));
+        let proj = projection(&h.app, h.app.viewport.rect.unwrap());
+        let screen = |x, y| proj.to_screen(Vec3::new(x, y, 0.0)).unwrap();
+        let mut boxed = |mode: PickMode, off: &[&str]| {
+            h.app.run("select.mode", json!({"mode": mode})).unwrap();
+            h.app.ui.pick_off = off.iter().map(|id| id.to_string()).collect();
+            h.app.session.selection.clear();
+            box_select(&mut h.app, &proj, BoxSel::from_drag(screen(-25.0, 30.0), screen(55.0, -30.0)), false, true);
+            let bodies = h.app.session.selection.iter().filter(|s| matches!(s, Sel::Body { .. })).count();
+            let regions = h.app.session.selection.iter().filter(|s| matches!(s, Sel::Profile { .. })).count();
+            (bodies, regions)
+        };
+        assert_eq!(boxed(PickMode::Faces, &[]), (1, 1));
+        assert_eq!(boxed(PickMode::Sketch, &[]), (0, 1), "Sketch mode");
+        assert_eq!(boxed(PickMode::Faces, &["sketch"]), (1, 0), "sketch geometry off");
+        assert_eq!(boxed(PickMode::Bodies, &[]), (1, 1));
     }
 
     #[test]

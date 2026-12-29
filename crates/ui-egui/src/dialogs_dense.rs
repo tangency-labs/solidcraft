@@ -1250,7 +1250,7 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
                 // Swap the complete role, including chain history. Only the visible role feeds the command.
                 let alternate = d.projection_alternate.get_or_insert_with(|| {
                     let accept = if *bodies {
-                        BODIES
+                        crate::selection::BODY_OR_FEATURE
                     } else if project {
                         super::PROJECT_GEOMETRY
                     } else {
@@ -3831,6 +3831,35 @@ mod tests {
         cancel(&mut h.app);
         assert_eq!(serde_json::to_value(h.app.session.doc.feature(id).unwrap()).unwrap(), before);
         assert_eq!(h.app.session.doc.marker, None);
+    }
+
+    #[test]
+    fn feature_body_selection_sketch_project_intersect_dialog() {
+        let mut h = Harness::new();
+        h.app.run("solid.box", json!({"length":10,"width":10,"height":10,"body_name":"A","operation":"new"})).unwrap();
+        let pat = h.app.run("solid.pattern.rectangular", json!({"bodies":["A"],"dir1":[1,0,0],"count1":2,"spacing1":20})).unwrap()["feature"]
+            .as_u64()
+            .unwrap();
+        h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+
+        for cmd_id in ["sketch.project", "sketch.intersect"] {
+            h.app.session.selection = vec![Sel::Feature { id: pat }];
+            h.app.start(cmd_id);
+            let dialog = h.app.dialog.take().unwrap();
+            assert_eq!(dialog.inputs[0].accept, crate::selection::BODY_OR_FEATURE, "{cmd_id}");
+            assert_eq!(dialog.inputs[0].items, vec![Sel::Feature { id: pat }], "{cmd_id}");
+            let cmds = apply_commands(&h.app, &dialog).unwrap();
+            assert_eq!(cmds[0].0, cmd_id);
+            assert_eq!(cmds[0].1["refs"], json!([{"feature": pat}]));
+        }
+
+        // A non-body feature (sketch) selected in the timeline opens Project in normal Geometry mode.
+        let sk_id = h.app.session.active_sketch.unwrap();
+        h.app.session.selection = vec![Sel::Feature { id: sk_id }];
+        h.app.start("sketch.project");
+        let dialog = h.app.dialog.take().unwrap();
+        assert!(matches!(dialog.kind, Kind::SketchProject { bodies: false, .. }));
+        assert!(crate::tools::projection_preselection(&h.app.session.doc, &[Sel::Feature { id: sk_id }]).is_none());
     }
 
     #[test]
