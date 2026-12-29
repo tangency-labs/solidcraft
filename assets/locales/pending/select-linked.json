@@ -1,0 +1,42 @@
+{
+  "en": {
+    "cmd.select.linked": "Select Linked",
+    "select_linked.all": "Everything Connected",
+    "select_linked.up_to": "Up to {angle}°"
+  },
+  "ar": {
+    "cmd.select.linked": "تحديد المتصل",
+    "select_linked.all": "كل ما هو متصل",
+    "select_linked.up_to": "حتى {angle}°"
+  },
+  "de": {
+    "cmd.select.linked": "Verbundenes auswählen",
+    "select_linked.all": "Alles Verbundene",
+    "select_linked.up_to": "Bis {angle}°"
+  },
+  "he": {
+    "cmd.select.linked": "בחירת המחובר",
+    "select_linked.all": "כל מה שמחובר",
+    "select_linked.up_to": "עד {angle}°"
+  },
+  "ja": {
+    "cmd.select.linked": "つながりを選択",
+    "select_linked.all": "つながっているものすべて",
+    "select_linked.up_to": "{angle}° まで"
+  },
+  "ko": {
+    "cmd.select.linked": "연결된 항목 선택",
+    "select_linked.all": "연결된 항목 모두",
+    "select_linked.up_to": "{angle}°까지"
+  },
+  "vi": {
+    "cmd.select.linked": "Chọn phần liên kết",
+    "select_linked.all": "Mọi phần được nối",
+    "select_linked.up_to": "Đến {angle}°"
+  },
+  "zh": {
+    "cmd.select.linked": "选择相连项",
+    "select_linked.all": "所有相连项",
+    "select_linked.up_to": "不超过 {angle}°"
+  }
+}

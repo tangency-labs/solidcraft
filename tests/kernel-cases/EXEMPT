@@ -645,6 +645,7 @@ select.dimensions_on_click        a view setting, no geometry; crates/engine/src
 select.edge_loop                  the selection; crates/engine/src/cmd/edit_tests.rs::select_edge_loop_takes_the_rim_of_a_pocket_from_one_edge
 select.filter                     the selection
 select.invert                     the selection
+select.linked                     the selection; crates/engine/src/cmd/edit_tests.rs::select_linked_takes_a_whole_shell_or_stops_at_the_angle
 select.mode                       the selection: engine cmd/edit_tests.rs, ui-egui selection_mode_tests.rs
 select.parallel_edges             the selection; crates/engine/src/cmd/edit_tests.rs
 select.same_look                  the selection

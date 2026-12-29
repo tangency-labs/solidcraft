@@ -272,6 +272,24 @@ fn collision_menu(app: &SolveApp, target: serde_json::Value) -> Item {
     menu
 }
 
+/// The angles Select Linked ▸ offers as a limit, in degrees. The first takes what runs on
+/// smoothly; a script can give any other.
+const LINKED_ANGLES: [u8; 8] = [2, 10, 20, 30, 45, 60, 75, 90];
+
+/// Select Linked ▸ everything connected, or only up to an angle (#18099).
+fn linked_menu(app: &SolveApp) -> Item {
+    let mut menu = cmd(app, "select.linked", "Select Linked");
+    let row = |label: String, params: serde_json::Value| {
+        let mut item = cmd(app, "select.linked", "Select Linked").with(params);
+        item.label = label.into();
+        item.shortcut.clear();
+        item
+    };
+    menu.children = vec![row(tr!("select_linked.all").to_owned(), json!({})), Item::sep()];
+    menu.children.extend(LINKED_ANGLES.map(|angle| row(tr!("select_linked.up_to", angle = &angle.to_string()), json!({"angle_deg": angle}))));
+    menu
+}
+
 pub(crate) fn cmd(app: &SolveApp, id: &str, label: &str) -> Item {
     let info = solidcraft_engine::find_command(id).map(|c| c.info(&app.session));
     let shortcut = match id {
@@ -1767,6 +1785,7 @@ fn viewport_items(app: &SolveApp) -> Vec<Item> {
             v.push(cmd(app, "solid.press_pull", "Press Pull"));
         }
         v.push(cmd(app, "select.boundary", "Select Boundary"));
+        v.push(linked_menu(app));
         v.push(cmd(app, "inspect.measure", "Measure"));
         // What cannot act on these faces is left out; Repeat stays, greyed (#28162).
         v.retain(|i| i.enabled || i.is_sep() || i.id == "ui.repeat");
@@ -1787,6 +1806,7 @@ fn viewport_items(app: &SolveApp) -> Vec<Item> {
         v.push(act("ui.tangentChain", "Select Tangent Chain", "chain"));
         v.push(cmd(app, "select.edge_loop", "Select Edge Loop"));
         v.push(cmd(app, "select.parallel_edges", "Select Parallel Edges"));
+        v.push(linked_menu(app));
         v.push(cmd(app, "inspect.measure", "Measure"));
     } else if has(|s| matches!(s, Sel::Body { .. })) {
         let mut items = body_items(app, &sel_bodies(app), false);

@@ -1410,6 +1410,7 @@ mod tests {
             "select.edge_loop",
             "select.filter",
             "select.invert",
+            "select.linked",
             "select.mode",
             "select.parallel_edges",
             "select.same_look",

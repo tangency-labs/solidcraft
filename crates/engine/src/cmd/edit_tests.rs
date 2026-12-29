@@ -4900,6 +4900,74 @@ fn feature_and_folder_names_count_characters_not_bytes() {
     assert_eq!(reopened.map(|d| d.timeline_groups[0].name.clone()), Ok(long));
 }
 
+/// #18099: Select Linked takes the whole shell of a face and nothing of another body or of a
+/// closed cavity in its own; with an angle it stops at the edges that turn by more, the limit
+/// itself included; edges go on over the corners in the same way.
+#[test]
+fn select_linked_takes_a_whole_shell_or_stops_at_the_angle() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner":[0,0,0], "length":40, "width":30, "height":20, "body_name":"Block"}));
+    run(&mut s, "solid.box", json!({"corner":[10,10,5], "length":10, "width":10, "height":10, "operation":"cut"}));
+    run(&mut s, "solid.box", json!({"corner":[100,0,0], "length":10, "width":10, "height":10, "body_name":"Other"}));
+    assert!(s.execute("select.linked", &json!({})).is_err(), "nothing selected");
+    let pick = |s: &mut Session, kind: &str, body: &str, point: [f64; 3]| {
+        run(s, "select.set", json!({"items":[{"type":kind, "body":body, "point":point}]}));
+    };
+    let linked = |s: &mut Session, p: Value| {
+        let r = run(s, "select.linked", p);
+        assert!(r.get("undecided").is_none(), "{r}");
+        r["selected"].as_u64().unwrap()
+    };
+    let history = (s.undo.len(), s.redo.len());
+
+    // The outside of the block has 6 faces, its closed cavity 6 more.
+    pick(&mut s, "face", "Block", [1.0, 1.0, 20.0]);
+    assert_eq!(linked(&mut s, json!({})), 6);
+    let outside = |p: &Vec3| [(p.x, 40.0), (p.y, 30.0), (p.z, 20.0)].iter().any(|(c, far)| c.abs() < 1e-6 || (c - far).abs() < 1e-6);
+    assert!(s.selection.iter().all(|x| matches!(x, Sel::Face { body, point, .. } if body == "Block" && outside(point))), "{:?}", s.selection);
+    assert_eq!(linked(&mut s, json!({})), 6, "there is nothing more");
+    // A box turns by 90° at its edges: that limit takes it all, a smaller one nothing.
+    pick(&mut s, "face", "Block", [1.0, 1.0, 20.0]);
+    assert_eq!(linked(&mut s, json!({"angle_deg":89.9})), 1);
+    assert_eq!(linked(&mut s, json!({"angle_deg":90})), 6);
+    // Edges: 12 outside.
+    pick(&mut s, "edge", "Block", [20.0, 0.0, 20.0]);
+    assert_eq!(linked(&mut s, json!({"angle_deg":89.9})), 1);
+    assert_eq!(linked(&mut s, json!({"angle_deg":90})), 12);
+    pick(&mut s, "edge", "Block", [20.0, 0.0, 20.0]);
+    assert_eq!(linked(&mut s, json!({})), 12);
+
+    // A 45° chamfer between top and front: 45° leads over it, and 44.9° doesn't.
+    run(&mut s, "solid.chamfer", json!({"edges":[[105.0, 0.0, 10.0]], "distance":2}));
+    pick(&mut s, "face", "Other", [105.0, 8.0, 10.0]);
+    assert_eq!(linked(&mut s, json!({"angle_deg":44.9})), 1);
+    assert_eq!(linked(&mut s, json!({"angle_deg":45})), 3, "top, chamfer and front");
+
+    // Upright edges rounded: the 4 walls and 4 rounds run on smoothly, and so do the 8 edges of
+    // the upper rim. Faces and edges together each go on by themselves.
+    run(&mut s, "solid.box", json!({"corner":[200,0,0], "length":40, "width":20, "height":10, "body_name":"Round"}));
+    run(&mut s, "solid.fillet", json!({"edges":[[200,0,5], [240,0,5], [200,20,5], [240,20,5]], "radius":3}));
+    pick(&mut s, "face", "Round", [220.0, 0.0, 5.0]);
+    assert_eq!(linked(&mut s, json!({"angle_deg":2})), 8);
+    pick(&mut s, "edge", "Round", [220.0, 0.0, 10.0]);
+    assert_eq!(linked(&mut s, json!({"angle_deg":2})), 8);
+    assert!(s.selection.iter().all(|x| matches!(x, Sel::Edge { point, .. } if (point.z - 10.0).abs() < 1e-6)), "{:?}", s.selection);
+    run(
+        &mut s,
+        "select.set",
+        json!({"add":true, "items":[{"type":"face", "body":"Round", "point":[220, 0, 5]}, {"type":"face", "body":"Other", "point":[105, 8, 10]}]}),
+    );
+    assert_eq!(linked(&mut s, json!({"angle_deg":2})), 8 + 8 + 1);
+
+    for wrong in [json!({"angle_deg":-1}), json!({"angle_deg":180.5}), json!({"angle":3})] {
+        assert!(s.execute("select.linked", &wrong).is_err(), "{wrong}");
+        assert_eq!(s.selection.len(), 17);
+    }
+    run(&mut s, "select.set", json!({"items":[{"type":"body", "name":"Other"}]}));
+    assert!(s.execute("select.linked", &json!({})).is_err(), "a body has no neighbours");
+    assert_eq!((s.undo.len(), s.redo.len()), (history.0 + 3, history.1), "only the three features are undo steps");
+}
+
 /// #18098: the boundary of a face set from the exact topology. The top of a plate with a square
 /// through hole gives its outer square only, the hole's loop with `holes`; the top and a side
 /// give the one loop round both; an open tube's free edges are both its rims; a closed solid has

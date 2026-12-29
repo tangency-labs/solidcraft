@@ -1,6 +1,6 @@
 //! Contracts and result types for the selection commands in `cmd/edit.rs`: `select.set`,
 //! `select.filter`, `select.clear`, `select.same_look`, `select.edge_loop`, `select.sharp_edges` and
-//! `select.parallel_edges`.
+//! `select.parallel_edges`, and for `select.linked` in `cmd/select_linked.rs`.
 //!
 //! `select.set` reads `items` and `add` from the raw JSON. Each item reads as the handler reads
 //! it ([`read_item`] is the handler's own first step, so a call the handler takes is a call the
@@ -221,7 +221,7 @@ pub struct SharpEdgesResult {
     pub param_warnings: Vec<String>,
 }
 
-/// A sharp edge `convexity` could not classify.
+/// An edge whose angle or side could not be read.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct UnclassifiedEdge {
     /// The body it belongs to.
@@ -396,6 +396,37 @@ pub struct BoundaryParams {
     pub holes: Option<bool>,
     /// Add the edges to the current selection instead of replacing it. Default: false.
     pub add: Option<bool>,
+}
+
+/// Select everything connected to the selected faces and edges (`select.linked`): faces over the
+/// edges they share, edges over the corners they meet at, each within its own body. With
+/// `angle_deg` it stops where faces or edges turn by more than that. What was selected stays
+/// selected. Refused with no face or edge of a solid or surface body selected. Not an undo step.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(deny_unknown_fields)]
+pub struct LinkedParams {
+    /// The most two neighbours may turn, in degrees, 0 to 180. For faces the angle between their
+    /// normals anywhere along the shared edge: 0 where they run on smoothly, 90 at a box's edge.
+    /// For edges the turn from one to the other at the corner. Default: no limit.
+    #[serde(default)]
+    #[schemars(range(min = 0.0, max = 180.0))]
+    pub angle_deg: Option<f64>,
+}
+
+/// What `select.linked` returns.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct LinkedResult {
+    /// How many items are selected now.
+    pub selected: usize,
+    /// With `angle_deg`: the edges at the rim of the selection whose angle could not be read (an
+    /// edge of three or more faces, or one the kernel cannot measure). The selection stops there.
+    /// For edges, the two that meet. Left out when there are none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub undecided: Vec<UnclassifiedEdge>,
+    /// In the warn parameter-check mode: what the call's parameters got wrong.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
 }
 
 /// What `select.boundary` returns.
