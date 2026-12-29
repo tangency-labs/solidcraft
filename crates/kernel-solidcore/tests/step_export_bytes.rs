@@ -212,6 +212,12 @@ const NO_READ_BACK: &[&str] = &[];
 /// tolerance that covers them is wider. Every point, curve, surface and face is the same text.
 /// On this branch, `lens-loft-rims-the-kernel-trims-hold.step` moves the same way with that change:
 /// 2 `DIRECTION` lines, by at most 3.9e-31 a number (components of about 1e-15).
+///
+/// `lofted-bend-arc-on-a-loft-row.step` moved when main came in: the pcurve of its circle at
+/// z = 57 has 201 points in place of 65 and is up to 9.66e-6 mm from the circle, not 9.68e-5 mm, and
+/// the edge's tolerance stays the file's 2e-5 mm. Worked out from the exported text alone,
+/// at 20,001 equal parameters, the circle was up to 9.68e-5 mm from its face with 65 points and is
+/// up to 9.66e-6 mm from it with 201 (4.14e-2 mm with the row's plain straight line).
 #[rustfmt::skip]
 const DIGESTS: &[(&str, &str)] = &[
     ("solidcore/crates/solidcore-step/tests/fixtures/closed-spline-cylinder.step", "5d02991369dbe395"),
@@ -220,7 +226,7 @@ const DIGESTS: &[(&str, &str)] = &[
     ("solidcore/crates/solidcore-step/tests/fixtures/cylinder-cross-hole-occ.step", "3d5e36248565489c"),
     ("solidcore/crates/solidcore-step/tests/fixtures/discord-2026-10-30-fillet.step", "f5811bd6d80e9a6b"),
     ("solidcore/crates/solidcore-step/tests/fixtures/lens-loft-rims-the-kernel-trims-hold.step", "cd70e3c221083ef9"),
-    ("solidcore/crates/solidcore-step/tests/fixtures/lofted-bend-arc-on-a-loft-row.step", "7c01eb332dd99150"),
+    ("solidcore/crates/solidcore-step/tests/fixtures/lofted-bend-arc-on-a-loft-row.step", "f57f0918bda6f4d4"),
     ("solidcore/crates/solidcore-step/tests/fixtures/rod_doubled_edge.step", "415c6e6b30885a31"),
     // #431: remeasuring the 24 over-wide edges and their vertices changes only #8, the
     // exported uncertainty, from 0.00010310795324751082 mm to 9.994469179163577E-5 mm.
