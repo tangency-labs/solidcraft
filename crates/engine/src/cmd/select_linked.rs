@@ -8,7 +8,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use cad_geom::vector::{EFF_ZERO_SQ, angle_between, scaled};
-use serde_json::{Value, json};
+use serde_json::Value;
 use solidcraft_doc::ModelBody;
 use solidcraft_kernel::query::Query;
 
@@ -65,7 +65,7 @@ fn select_linked(s: &mut Session, p: &Value) -> Result<Value> {
         };
     }
     let mut any = false;
-    let mut new: Vec<Value> = Vec::new();
+    let mut new: Vec<Sel> = Vec::new();
     let mut undecided: BTreeSet<(String, usize)> = BTreeSet::new();
     for ((name, faces), start) in picked {
         let Some(body) = state.body(name) else { continue };
@@ -79,20 +79,16 @@ fn select_linked(s: &mut Session, p: &Value) -> Result<Value> {
         for (_, edges) in links.unknown.iter().filter(|([a, b], _)| reached.contains(a) != reached.contains(b)) {
             undecided.extend(edges.iter().map(|e| (name.to_string(), *e)));
         }
-        let kind = if faces { "face" } else { "edge" };
-        for index in reached.difference(&start) {
-            if s.selection.len() + new.len() >= super::edit::MAX_SELECTION {
-                return Err(bad(CMD, "too many items"));
-            }
-            new.push(json!({"type": kind, "body": name, "index": index}));
+        let wanted: Vec<usize> = reached.difference(&start).copied().collect();
+        if s.selection.len() + new.len() + wanted.len() > super::edit::MAX_SELECTION {
+            return Err(bad(CMD, "too many items"));
         }
+        new.extend(super::edit::picks_of(body, faces, &wanted));
     }
     if !any {
         return Err(bad(CMD, "select faces or edges of a solid or surface body"));
     }
     drop(state);
-    // An item with no point to stand for it (a degenerate face or edge) is left out.
-    let new: Vec<Sel> = new.into_iter().filter_map(|item| super::edit::selection_item(s, item).ok()).collect();
     s.selection.extend(new);
     s.selection_all_bodies = false;
     s.refresh_display();

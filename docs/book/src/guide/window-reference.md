@@ -210,9 +210,10 @@ in between, cycles through visible candidates at that point.
 ### Select Linked
 
 Right-click a selected face or edge and point at **Select Linked**. **Everything Connected** adds
-every face, or edge, of the same connected piece of the body. **Up to 30°** and the other angles
-stop where faces, or edges, turn by more than that: 2° follows only what runs on smoothly, for
-example a rounded boss up to its foot. Scripts can give any angle: `select.linked {"angle_deg": 25}`.
+every face that can be reached over shared edges, or every edge that can be reached over corners,
+in the same body. **Up to 30°** and the other angles stop where faces, or edges, turn by more than
+that: 2° follows only what runs on smoothly, for example a rounded boss up to its foot. Scripts
+can give any angle: `select.linked {"angle_deg": 25}`.
 
 ### Pen and touch (web app)
 

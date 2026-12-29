@@ -4936,6 +4936,14 @@ fn select_linked_takes_a_whole_shell_or_stops_at_the_angle() {
     assert_eq!(linked(&mut s, json!({"angle_deg":90})), 12);
     pick(&mut s, "edge", "Block", [20.0, 0.0, 20.0]);
     assert_eq!(linked(&mut s, json!({})), 12);
+    // Each stands at the point `select.set` gives that edge.
+    let found = s.selection.clone();
+    let items: Vec<Value> = found
+        .iter()
+        .filter_map(|x| if let Sel::Edge { index, .. } = x { Some(json!({"type":"edge", "body":"Block", "index":index})) } else { None })
+        .collect();
+    run(&mut s, "select.set", json!({"items": items}));
+    assert_eq!(s.selection, found);
 
     // A 45° chamfer between top and front: 45° leads over it, and 44.9° doesn't.
     run(&mut s, "solid.chamfer", json!({"edges":[[105.0, 0.0, 10.0]], "distance":2}));

@@ -4064,6 +4064,27 @@ fn edge_chord(b: &solidcraft_doc::ModelBody) -> f64 {
     (b.body.size() * 2e-3).max(1e-3)
 }
 
+/// Faces or edges `wanted` of `b` as selected items, each at the point [`selection_item`] picks
+/// it at, found in one pass over the body however many there are. One with no point to stand for
+/// it (a degenerate face or edge) is left out.
+pub(super) fn picks_of(b: &solidcraft_doc::ModelBody, face: bool, wanted: &[usize]) -> Vec<Sel> {
+    if wanted.is_empty() {
+        return Vec::new();
+    }
+    let points: BTreeMap<usize, cad_values::Vec3> = if face {
+        solidcraft_doc::naming::face_spots(b).into_iter().enumerate().filter_map(|(i, spot)| Some((i, spot?.point))).collect()
+    } else {
+        b.body.edges(edge_chord(b)).unwrap_or_default().into_iter().map(|e| (e.index, e.mid)).collect()
+    };
+    let point = |i: &usize| Some((*i, *points.get(i).filter(|p| p.is_finite())?));
+    let body = || b.name.clone();
+    wanted
+        .iter()
+        .filter_map(point)
+        .map(|(index, point)| if face { Sel::Face { body: body(), index, point } } else { Sel::Edge { body: body(), index, point } })
+        .collect()
+}
+
 /// The most items a selection lists: `select.set` refuses more, and Select All lists the shown
 /// bodies up to this many. Above it Select All selects them as a scope
 /// ([`Session::selection_all_bodies`]) instead of a list.
