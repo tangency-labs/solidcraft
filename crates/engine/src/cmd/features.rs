@@ -398,7 +398,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "diameter | thread (a tapped hole: any thread the thread service reads that has an internal side, drilled with the service's drill: the standard's table drill (ISO 2306 for ISO metric, UNC, UNF, G and Rp; the federal handbook H28's for classes 1B and 2B nearest 75% of thread for the Unified series; the Pg rule), else the thread's internal minor diameter to 0.001 mm, a taper thread's at its small end; a `diameter` given with it chooses another drill, one the thread takes as its standards give it: the drilled hole is the internal thread's minor diameter, so within the minor diameter limits of `thread_class` where the class gives them (M8 in 6H: 6.647 to 6.912 mm, ISO 965-1), else from the thread's basic minor diameter to the service's drill (M8: 6.647 to 6.8 mm), a taper thread's from its drill to its minor diameter at the gauge plane) | clearance: \"M6\", or a text parameter or words expression that comes to one, which the hole follows while its diameter is the table's, with fit?: close|normal|loose (ISO 273); ",
             "allowance?: length expr (default none; may be negative: added to the diameter the hole has without it, the given one, the clearance's or the thread's drill, so one parameter can make every hole a printer's allowance larger while it stays an M3 clearance or tapped hole; a recess `head` sizes grows by it too, one given keeps its size; not with modeled); ",
             "head?: \"ISO 4762\" (socket head) | \"ISO 7380-1\" (button head) | \"ISO 10642\" (countersunk head) (with clearance: the recess the screw's head sits in. A cap screw's: a counterbore, so type defaults to counterbore; its diameter is the head's dk plus head_gap each side, its depth the head's k plus head_gap; a cb_diameter or cb_depth given keeps its value. A countersunk head's: a countersink, so type defaults to countersink; 90° unless cs_angle is given, its diameter the head's dk plus head_gap each side, so the head sits head_gap below the face; a cs_diameter given keeps its value; not with a clearance given as a text parameter, which the recess would not follow); ",
-            "head_gap?: length (default 0.5 mm; an expression with parameters is kept, so the recess follows them); ",
+            "head_gap?: length (a bare number is in the design's unit; default 0.5 mm; an expression with parameters is kept, so the recess follows them); ",
             "depth? (default through all; measured from the snapped entry face by default, not from `position`: the face it enters, or for a sketch point inside a body the sketch plane; with measure_from: \"position\", from `position` itself along the hole's axis) | to?: [x,y,z] (To Object: drill to that face or point), or a plane or point the hole follows when it moves: {plane: XY|name} or a plane's name (drills to where the hole's axis meets it; a plane the hole runs along is refused), {construct_point: name} or a sketch point {sketch, point} (drills level with it, along the axis); ",
             "measure_from?: \"entry_face\" (default) | \"position\" (where `depth`, `cb_depth` start: the face the hole enters, or the explicit `position` along the axis, which may then lie above the face (the depths reach that much less far into the material) or inside the body (that much further), with `direction` given for a position off every face; a depth that would end at or above the entry face is refused; `thread_depth` still counts from the wall's entry; with `to` the hole ends at the To Object and cb_depth is still measured from position; among several bodies the entry is the nearest face the axis meets from the position; not with `references`); ",
             "references?: [{edge: [x,y,z] on a straight edge of the face, distance: expr}] (at most two; the centre goes that far from each edge's line, in the face's plane, and follows the edges; with a numeric position only), or [{circle: [x,y,z] on a circle or arc edge, offset?: [x,y] lengths}] (the only reference: the centre goes on the circle's centre, put on the hole's face (the circle may lie at another height), moved X and Y square to its axis (X along world X projected, else world Y), and follows the edge); ",
@@ -9462,13 +9462,15 @@ fn head_recess(s: &Session, cmd: &str, p: &Value, bolt: Option<&str>, follows: O
         (None, None | Some(Value::Null)) => Expr::new(format!("{HEAD_GAP_MM} mm")),
         (None, v) => return Err(bad(cmd, format!("`head_gap` {}", expr_problem(v)))),
     };
-    let g = built_length(s, gap.as_str()).map_err(|e| bad(cmd, format!("head_gap: {e}")))?;
+    // A bare number is in the design's unit, as in the hole's other sizes (#43836).
+    let gap = s.doc.with_design_unit(&gap, Kind::Length);
+    let g = built_length(s, &gap).map_err(|e| bad(cmd, format!("head_gap: {e}")))?;
     if !(0.0..=dk).contains(&g) {
         return Err(bad(cmd, format!("`head_gap` must be 0 to {dk} mm (the head's diameter), not {g}")));
     }
     let mm = |x: f64| format!("{} mm", (x * 1e6).round() / 1e6);
-    let plain = solidcraft_doc::expr::references(gap.as_str()).is_empty();
-    let gap = solidcraft_doc::expr::without_formula_marker(gap.as_str());
+    let plain = solidcraft_doc::expr::references(&gap).is_empty();
+    let gap = solidcraft_doc::expr::without_formula_marker(&gap);
     let diameter = if plain { Expr::new(mm(dk + 2.0 * g)) } else { Expr::new(format!("{dk} mm + 2 * ({gap})")) };
     Ok(Some(match countersunk {
         Some(_) => HeadRecess::Countersink(diameter),

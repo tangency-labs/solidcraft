@@ -12810,6 +12810,46 @@ fn inspect_holes_names_no_bolt_on_a_wall_resized_later() {
     assert!(um(t["diameter"].as_f64().unwrap()) == 10.0 && t["thread"]["designation"] != "M6", "{r}");
 }
 
+/// #43836: in an inch design a bare `head_gap` is inches, as text and as a JSON number, like the
+/// hole's other sizes. An M6 socket head is 10 mm wide and 6 mm high: with 1/16 in (1.5875 mm) round
+/// it and below it the counterbore is 13.175 mm wide and 7.5875 mm deep. It was 10.125 mm wide.
+#[test]
+fn a_bare_head_gap_is_in_the_designs_unit() {
+    let drilled = |units: &str, head: &str, gap: Value| {
+        let mut s = Session::default();
+        run(&mut s, "document.units", json!({"units": units}));
+        run(&mut s, "parameters.add", json!({"name": "p", "expression": "3.175 mm"}));
+        run(&mut s, "solid.box", json!({"length": "60 mm", "width": "40 mm", "height": "30 mm"}));
+        run(
+            &mut s,
+            "solid.hole",
+            json!({"position": ["20 mm", "20 mm", "30 mm"], "clearance": "M6", "head": head, "head_gap": gap, "depth": "20 mm"}),
+        );
+        s
+    };
+    let recess = |s: &mut Session| {
+        let r = run(s, "inspect.holes", json!({}));
+        let hole = &r["holes"][0];
+        let size = |v: &Value| v.as_f64().map(|x| (x * 1e6).round() / 1e6);
+        (size(&hole["counterbore"]["diameter"]).or_else(|| size(&hole["countersink"]["diameter"])), size(&hole["counterbore"]["depth"]))
+    };
+    let sixteenth = (Some(13.175), Some(7.5875));
+    for gap in [json!("0.0625"), json!(0.0625), json!("1/16"), json!("0.0625 in"), json!("1.5875 mm"), json!("p / 2"), json!("p - 0.0625")] {
+        assert_eq!(recess(&mut drilled("in", "ISO 4762", gap.clone())), sixteenth, "{gap}");
+    }
+    assert_eq!(recess(&mut drilled("in", "ISO 10642", json!("0.0625"))), (Some(16.615), None));
+    for gap in [json!("0.0625"), json!(0.0625), json!("1/16")] {
+        assert_eq!(recess(&mut drilled("mm", "ISO 4762", gap.clone())), (Some(10.125), Some(6.0625)), "{gap} in a millimetre design");
+    }
+
+    // A saved hole keeps the recess it was made with, here one made with 0.0625 mm: opened again and
+    // rebuilt after another change.
+    let s = drilled("in", "ISO 4762", json!("0.0625 mm"));
+    let mut opened = Session::new(Document::from_json(&s.doc.to_json()).unwrap());
+    run(&mut opened, "parameters.change", json!({"name": "p", "expression": "4 mm"}));
+    assert_eq!(recess(&mut opened), (Some(10.125), Some(6.0625)));
+}
+
 /// #36051: `inspect.holes` reads an allowance as the hole is drilled with it, a bare number in
 /// the design's unit: `gap + 0.01` with gap 0.1 mm in an inch design is 0.1 + 0.254 = 0.354 mm
 /// on a 4 mm hole, drilled 4.354.
