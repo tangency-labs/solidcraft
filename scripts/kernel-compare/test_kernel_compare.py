@@ -120,6 +120,25 @@ class Grading(unittest.TestCase):
         self.assertEqual(compare.finding(answer(9581.4947159), again), "as good", "the case's own tolerance lets it pass")
         self.assertEqual(compare.finding(answer(9581.4947159), answer(9581.6)), "wrong shape")
 
+    def test_a_rule_the_owner_ruled_against_is_listed_apart(self):
+        name = "every-chamfer-pocket-rim-5-5-past-the-floor"
+
+        def answer(volume):
+            check = {"check": "volume_mm3", "got": volume, "want": 19265.666666666668, "ok": abs(volume - 19265.666666666668) < 1e-3}
+            return compare.graded({"status": "fail", "checks": [check], "measured": {"volume_mm3": volume}, "seconds": 0.1}, name)
+
+        groove, floor = answer(19265.666666666668), answer(compare.ALSO_RIGHT[name])
+        self.assertEqual(compare.finding(groove, floor), compare.AGAINST_RULING)
+        self.assertEqual(compare.finding(groove, groove), "as good")
+        self.assertEqual(compare.finding(groove, answer(19000.0)), "wrong shape")
+
+    def test_a_point_where_the_skin_meets_itself_is_no_wrong_shape(self):
+        def seen(got):
+            return compare.verdict({"status": "fail", "checks": [{"check": "scx_check", "got": got, "want": "ok", "ok": False}]})[0]
+
+        self.assertEqual(seen("1 defect(s) [VertexNotManifold { vertex: VertexId(8), pieces: 2 }], 0 undecided []"), compare.OTHER)
+        self.assertEqual(seen("2 defect(s) [VertexNotManifold { vertex: VertexId(8), pieces: 2 }, OpenShell], 0 undecided []"), compare.WRONG)
+
     def test_the_other_rules_and_the_settings_a_case_leaves_out(self):
         over = parts.simpson(lambda t: 2 * math.sqrt(64 - (7 + t) ** 2) * t, 0, 1)
         self.assertAlmostEqual(compare.ALSO_RIGHT["4055-chamfer-bar-edge-over-joined-pin"], 1920 * math.pi + 29550 + over, places=4)

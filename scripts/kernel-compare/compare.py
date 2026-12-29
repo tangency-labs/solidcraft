@@ -26,7 +26,8 @@ over its neighbours. That builds now, so these are graded by the volume worked o
 (OVERFLOW). Two of them, "reduce-fit", used to accept a smaller radius: a build that still reduces is wrong
 here. A round in an inside corner that runs past its faces is still to be refused. Where two rules are as
 good, such as a chamfer's distance measured straight or along a curved face, both volumes are accepted
-(ALSO_RIGHT). Three cases mean a setting that they don't name, and get it by name on both builds (STATED).
+(ALSO_RIGHT). Where the owner has ruled for one of the two, the other is listed apart, as differing from the
+ruling (RULED). Three cases mean a setting that they don't name, and get it by name on both builds (STATED).
 A body that cannot be shown (no display mesh) is a wrong shape.
 
 A CASE may also be a saved design (.sc), or a folder of them. Both builds open it and rebuild it from its
@@ -92,6 +93,8 @@ ALSO_RIGHT = {
     # The pocket is 5 deep, the chamfer 5.5: the groove 0.5 deep round the floor's 100 mm of edge stays.
     "every-chamfer-pocket-rim-5-5-past-the-floor": 21000 - 50 * 5.5**2 - 4 / 3 * 5.5**3 + 50 * 0.5**2 + 4 / 3 * 0.5**3,
 }
+# Of these, the ones the owner has ruled on, for the case's own volume: a chamfer deeper than a pocket cuts on as a groove.
+RULED = {"every-chamfer-pocket-rim-5-5-past-the-floor"}
 # Cases whose volume needs a setting that they leave to the default, which the builds may choose differently: said to both.
 STATED = {
     "3435-fillet-larger-than-top-ring": {"overflow": "roll_past"},
@@ -100,6 +103,7 @@ STATED = {
 }
 RIGHT, WRONG, REFUSED, CRASHED, LATE, NOT_RUN = "right", "wrong", "refused", "crashed", "timed out", "not run"
 OPENS_DIFFERENTLY = "saved design comes out differently"
+AGAINST_RULING = "differs from the owner's ruling"
 OTHER, UNDECIDED, BUILT, DIFFERS = "another check fails", "not decided", "built, not refused", "measures differ"
 REWORDED, FELL_BACK, LOST, CRASHES = "refused for another reason", "fell back", "refused, another check failed before", "crashes, not right before"
 COMMON = {"solid." + c for c in ("box cylinder sphere cone torus extrude revolve hole fillet chamfer shell draft split_body press_pull combine "
@@ -207,7 +211,9 @@ def verdict(r):
 def is_shape(check, hole):
     """Whether a check that fails means a wrong shape. Edges of one face only are a hole where none is wanted, if the mesh
     is open too: a kernel may keep the seam of a whole ball or cylinder as such an edge."""
-    name = str(check.get("check"))
+    name, defects = str(check.get("check")), re.search(r"\b(\d+) defect", str(check.get("got")))
+    if defects and int(defects[1]) == str(check["got"]).count("VertexNotManifold {") > 0:
+        return False  # Two parts of the skin that meet in a point: the shape asked for may have such a point.
     return name in SHAPE or name.endswith("_check") or name == "boundary_edges" and hole and check.get("want") in (0, [0, 0])
 
 
@@ -227,7 +233,7 @@ def graded(r, name):
     m = r.get("measured") or {}
     said = r.get("refused_with") or (r.get("error") or "" if v == REFUSED else "")
     step = re.match(r"step (\d+) ", said)
-    return {"verdict": v, "why": why, "seconds": r.get("seconds"), **{k: m.get(k) for k in ("volume_mm3", "area_mm2", "body_count")}, "centre": centre, "other_rule": along,
+    return {"verdict": v, "why": why, "seconds": r.get("seconds"), **{k: m.get(k) for k in ("volume_mm3", "area_mm2", "body_count")}, "centre": centre, "other_rule": along, "against_ruling": along and name in RULED,
             "refuses": bool(r.get("refused_with")), "step": int(step[1]) if step else None, "unsupported": "not supported yet" in said or "unported" in said,
             "mesh": r.get("mesh"), "kernel": r.get("kernel"), "fallbacks": r.get("fallbacks") or {}, "raw": r}
 
@@ -402,6 +408,8 @@ def finding_by_shape(old, new):
         return "wrong shape"
     if now == WRONG:
         return "wrong shape" if was != WRONG else "wrong on both"
+    if new.get("against_ruling") and not old.get("against_ruling"):
+        return AGAINST_RULING
     if now == REWORDED:
         same = old.get("refuses") and old.get("step") is not None and old.get("step") == new.get("step")
         return "as good" if same and (old.get("unsupported") or not new.get("unsupported")) else REWORDED
@@ -482,6 +490,7 @@ def report(rows, names):
              "refused": f"right on {old}, refused on {new}", "slower": f"right on both, {new} more than twice as slow",
              LOST: f"refused on {new}, built on {old} but for another check", CRASHES: f"crashes on {new}, not right on {old} either",
              FELL_BACK: f"{new} handed work back to the old kernel", REWORDED: f"a refusal was expected, but {new} refuses at another step or doesn't support it",
+             AGAINST_RULING: f"{new} follows a rule that the owner has ruled against",
              OTHER: f"built on {new}, but a check fails that isn't about the shape", UNDECIDED: f"no measure is off, but {new}'s own check can't decide",
              BUILT: f"{new} builds it, a refusal was expected", DIFFERS: "passes the same checks on both, but volume, area, bodies or centre differ", "wrong on both": "not the expected shape on either: check the expected value first", "refused on both": "refused on both",
              "refused, wrong before": f"refused on {new}, wrong on {old}", "not run": "the case itself could not be read"}
@@ -506,7 +515,7 @@ def report(rows, names):
         out += ["", "## By kind of part", "", "| Kind | Parts | Wrong or different | Refused | Slower |", "|---|---|---|---|---|"]
         out += [f"| {g} | {size[g]} | {c['wrong shape'] + c[OPENS_DIFFERENTLY]} | {c['refused'] + c[LOST] + c[CRASHES]} | {c['slower']} |" for g, c in sorted(groups.items(), key=lambda x: (-sum(x[1].values()), x[0]))]
     for k, title in (("wrong shape", "Wrong without a message"), (OPENS_DIFFERENTLY, "Saved designs that come out differently"), ("refused", f"Refused, right on {old}"), (LOST, f"Refused, built on {old} but for another check"), (CRASHES, f"Crashes, not right on {old} either"), (FELL_BACK, "Fell back to the old kernel"),
-                     ("slower", "Slower"), (OTHER, "Built, but another check fails"), (REWORDED, "Refused as expected, but at another step or as not supported"), (UNDECIDED, "The kernel's check can't decide"), (BUILT, "Built where a refusal was expected"), (DIFFERS, "Measures differ, same checks passed on both"), ("wrong on both", "Not as expected on both")):
+                     ("slower", "Slower"), (AGAINST_RULING, "Differs from the owner's ruling"), (OTHER, "Built, but another check fails"), (REWORDED, "Refused as expected, but at another step or as not supported"), (UNDECIDED, "The kernel's check can't decide"), (BUILT, "Built where a refusal was expected"), (DIFFERS, "Measures differ, same checks passed on both"), ("wrong on both", "Not as expected on both")):
         some = [r for r in rows if r["finding"] == k]
         if some:
             out += ["", f"## {title}", ""]
@@ -514,6 +523,8 @@ def report(rows, names):
             a, b = r["old"], r["new"]
             if k == "slower":
                 what = f"{a['seconds']:.2f} s, now {b['seconds']:.2f} s"
+            elif k == AGAINST_RULING:
+                what = f"volume {short(b['volume_mm3'])}, by the ruling {short(r['worked_out_mm3'])}"
             elif k == DIFFERS:
                 what = f"{b['moved']}, expected volume {short(r['worked_out_mm3'])}"
             else:
