@@ -664,7 +664,15 @@ impl Hyperbola {
         {
             return Ok(());
         }
+        self.transform_non_identity(rotate_n_move, scale)
+    }
 
+    /// Carry the analytic hyperbola and its net by the same known nonidentity map.
+    pub(crate) fn transform_non_identity(
+        &mut self,
+        rotate_n_move: &Axis2Placement,
+        scale: Option<Vec3>,
+    ) -> Result<()> {
         if let Some(s) = scale {
             let unit_scale = s.x == 1.0 && s.y == 1.0 && s.z == 1.0;
             if !unit_scale && (!are_same(s.x, s.y) || !are_same(s.x, s.z)) {
@@ -690,7 +698,7 @@ impl Hyperbola {
         self.semi_image_axis *= d_scale;
 
         if self.base.nurb.is_some() {
-            self.base.transform(rotate_n_move, scale)?;
+            self.base.transform_non_identity(rotate_n_move, scale)?;
         }
         Ok(())
     }
