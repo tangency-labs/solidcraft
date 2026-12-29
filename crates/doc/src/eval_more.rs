@@ -2848,19 +2848,19 @@ fn picked_twice([how, what, or]: [&str; 3], (j, p): (usize, Vec3), (k, q): (usiz
 }
 
 /// Builds the sheet of a flange or hem, `twice` what it says of an edge its picks ask two
-/// different bends of (see [`picked_twice`]). The two lie over each other. Where that makes no
+/// different bends of (see [`picked_twice`]), with the second pick's point. The two lie over each other. Where that makes no
 /// solid, this is the reason, not the sewing's. Where it does (two flanges at different angles, as
 /// saved designs may hold), the part is built as before, with a warning.
-fn build_picked(front: SheetFront<'_>, st: &mut ModelState, twice: Option<String>, warning: &mut Option<String>) -> Result<()> {
-    let Some(twice) = twice else { return front.build(st) };
+fn build_picked(front: SheetFront<'_>, st: &mut ModelState, twice: Option<(String, Vec3)>, warning: &mut Option<String>) -> Result<()> {
+    let Some((twice, at)) = twice else { return front.build(st) };
     match front.build(st) {
         Ok(()) => {
-            append_warning(warning, twice);
+            append_warning(warning, crate::kernel::warned_at(twice, crate::kernel::failure::location::Site::point(at)));
             Ok(())
         }
         // A build that was stopped, or broke inside the kernel, says nothing of the part.
         Err(e @ DocError::Kernel(kernel::KernelError::Stopped(_) | kernel::KernelError::Internal(_))) => Err(e),
-        Err(_) => Err(DocError::Invalid(twice)),
+        Err(_) => Err(DocError::Invalid(twice).at(crate::kernel::failure::location::Site::point(at))),
     }
 }
 
@@ -3859,7 +3859,7 @@ pub(super) fn sheet_eval(
             // Each pick's place in `edges`, which a refusal names: an edge picked again with the
             // same values is read once.
             let mut place: Vec<usize> = Vec::with_capacity(edges.len());
-            let mut twice: Option<String> = None;
+            let mut twice: Option<(String, Vec3)> = None;
             for (k, (e, runs)) in edges.iter().zip(runs_of).enumerate() {
                 let edge = match surface_edge_pick(st, &before, f.edge_names.get(k), e.point.0) {
                     Ok(edge) => edge,
@@ -3882,11 +3882,12 @@ pub(super) fn sheet_eval(
                 if let Some((_, &j)) = again().next() {
                     let first = edges.get(j).map_or(e.point.0, |e| e.point.0);
                     twice.get_or_insert_with(|| {
-                        picked_twice(
+                        let said = picked_twice(
                             ["with different values or on its two faces", "flange", ", or give its parts their own `segments`"],
                             (j, first),
                             (k, e.point.0),
-                        )
+                        );
+                        (said, e.point.0)
                     });
                 }
                 picks.push((edge, runs));
@@ -4250,7 +4251,7 @@ pub(super) fn sheet_eval(
             let before = &front.sheet;
             let mut found: Vec<(crate::sheet_surface_features::FreeEdge, [bool; 2], usize, crate::Position)> = Vec::with_capacity(edges.len());
             // An edge picked again on the same face is read once, as for a flange.
-            let mut twice: Option<String> = None;
+            let mut twice: Option<(String, Vec3)> = None;
             for (k, p) in edges.iter().enumerate() {
                 let whole = surface_edge_pick(st, before, f.edge_names.get(k), p.0)?;
                 let edge = before.edge_left_by_cuts(whole, p.0)?;
@@ -4259,7 +4260,7 @@ pub(super) fn sheet_eval(
                     continue;
                 }
                 if let Some((_, _, j, first)) = again().next() {
-                    twice.get_or_insert_with(|| picked_twice(["on its two faces", "hem", ""], (*j, first.0), (k, p.0)));
+                    twice.get_or_insert_with(|| (picked_twice(["on its two faces", "hem", ""], (*j, first.0), (k, p.0)), p.0));
                 }
                 found.push((edge, before.hole_corners(&whole, &edge), k, *p));
             }

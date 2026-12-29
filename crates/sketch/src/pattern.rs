@@ -1287,7 +1287,7 @@ impl Sketch {
                 }
                 CurveKind::Arc { c, .. } => {
                     let Some(centre) = self.point(*c) else { continue };
-                    if let Some([ea, eb, ec]) = solidcraft_math::sketch::corner_round_places(corner, fa, fb, pa.dist(centre)) {
+                    if let Some([ea, eb, ec]) = corner_round_places(corner, fa, fb, pa.dist(centre)) {
                         places.extend([(a, ea), (b, eb), (*c, ec)]);
                     }
                 }
@@ -2118,6 +2118,18 @@ fn copy_through(
     Ok((made, map))
 }
 
+/// Where the arc of radius `radius` rounds the corner at `corner` between the lines running to
+/// `far_a` and `far_b`: its end on the first line, its end on the second and its centre. The kernel
+/// works it out ([`solidcraft_kernel::curves::round_corner`]), also where a line is too short for it
+/// ([`solidcraft_math::sketch::cut_leaves_line`]). `None` where there is no corner to round.
+fn corner_round_places(corner: Vec2, far_a: Vec2, far_b: Vec2, radius: f64) -> Option<[Vec2; 3]> {
+    let up = |p: Vec2| scx_num::vector3d::Point3::new(p.x, p.y, 0.0);
+    let round = solidcraft_kernel::curves::round_corner(up(corner), up(far_a), up(far_b), radius).ok()?;
+    let [a, middle, b] = [round.on_a, round.middle, round.on_b].map(|p| solidcraft_values::Vec3::new(p.x, p.y, 0.0));
+    let centre = crate::arc_from_3_points(a, middle, b)?.center;
+    Some([a, b, centre].map(|p| Vec2::new(p.x, p.y)))
+}
+
 /// The rigid motion (a turn and a shift) taking each pair's first point to its second, as
 /// solidcore fits it. None without a pair.
 fn rigid_motion(pairs: &[(Vec2, Vec2)]) -> Option<impl Fn(Vec2) -> Vec2> {
@@ -2425,5 +2437,39 @@ impl Sketch {
         let slot = if second { [0, 1] } else { [1, 0] };
         let (seed, copy) = pattern.instances.iter().find(|i| i.index == slot)?.points.first()?;
         Some((self.point(self.resolve_point(seed)?)?, self.point(self.resolve_point(copy)?)?))
+    }
+}
+
+#[cfg(test)]
+mod corner_round_tests {
+    use super::*;
+
+    #[test]
+    fn corner_round_places_touch_both_lines() {
+        let v = Vec2::new;
+        // A right angle: ends one radius from the corner, the centre square to both.
+        let [a, b, c] = corner_round_places(v(1.0, 1.0), v(9.0, 1.0), v(1.0, 5.0), 2.0).unwrap();
+        for (at, want) in [(a, v(3.0, 1.0)), (b, v(1.0, 3.0)), (c, v(3.0, 3.0))] {
+            assert!(at.dist(want) < 1e-12, "{at:?} vs {want:?}");
+        }
+        // A sharp and a blunt corner: the centre is one radius from each end, square to its line.
+        for far_b in [v(5.0, 2.0), v(-6.0, 1.0)] {
+            let far_a = v(7.0, 0.0);
+            let [a, b, c] = corner_round_places(Vec2::ZERO, far_a, far_b, 1.5).unwrap();
+            for (end, far) in [(a, far_a), (b, far_b)] {
+                assert!((c.dist(end) - 1.5).abs() < 1e-12);
+                assert!((c - end).dot(far).abs() < 1e-12);
+                assert!(end.dot(far) > 0.0);
+            }
+        }
+    }
+
+    #[test]
+    fn no_corner_round_without_a_corner() {
+        let v = Vec2::new;
+        let round = |a, b| corner_round_places(Vec2::ZERO, a, b, 1.0);
+        assert_eq!(round(Vec2::ZERO, v(1.0, 0.0)), None);
+        assert_eq!(round(v(2.0, 0.0), v(1.0, 0.0)), None);
+        assert_eq!(round(v(2.0, 0.0), v(-1.0, 0.0)), None);
     }
 }

@@ -32,3 +32,5 @@ crates/kernel/src/scx/warned.rs:at a point in a warning's words, kept as a Site 
 crates/doc/src/eval.rs:with_moved_picks_hint a blend refusal's hint naming each moved pick and the edge it went to, to pick again by (main #34526), not the failure's place
 crates/doc/src/eval.rs:left_sharp_note a blend's note with a point on each edge it left sharp, to pick by (main #34526), not a failure
 crates/kernel/src/delete_face.rs:face_in_words the way a flat face looks, a direction; the face's own point goes with the words (`place`)
+crates/doc/src/eval_more.rs:picked_twice a flange's or hem's words for an edge picked twice; `build_picked` places the warning and the error at the second pick
+crates/kernel-api/src/modelling.rs:note FurtherSide's words; its `at` is the trim's data. No feature says them on scx yet: who does places it

@@ -35,6 +35,7 @@ crates/math/src/narrow_bump.rs:FlatSide::off a point's signed distance off a fla
 crates/math/src/plane_geom.rs:FlatOutline::centre name-only: a flat outline's box centre; scx-forms-model Cell::centre is a subdivision cell's limit point (scx coordinator ruling 2026-12-19: different maths, no row needed)
 crates/math/src/symmetry.rs:MirrorPlane::normal the plane's stored unit normal (an accessor; the plane is made by scx_num Affine::reflection and length_and_unit); scx_nurbs_surface collapse PoleNormalRead::normal reads a surface's normal at a pole (PF5430 in r1051)
 crates/math/src/text_corner.rs:TextHullPoint::mid the middles of a point's two enclosing intervals (main, c30); scx-num Extent2d::mid is a box's middle: other types
+crates/math/src/touch.rs:Partner::gap a point's signed gap to a line or circle, private (main #39671, c40), for the touch search scx lacks (PF11642); scx-curve meetings Search::gap is the distance between two curves' points: different
 crates/math/src/vec.rs:Vec3::unit hands a vector to UnitVec3::new, a type's constructor (main, c33); scx-algo datum_system Way::unit is a private way of a datum
 crates/render/src/glass_model.rs:direction checks a ray direction with unit_direction and gives the glass model's own error (main, c33): no maths of its own
 crates/render/src/raytrace/image_caustics.rs:cell the grid cell of a caustic photon for gathering photons by distance (the renderer's own, c36: scx's came with the repin), refused past 4e18 cells; scx-algo point_grid::cell is private and refuses past 2^52: no public scx item to call

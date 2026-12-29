@@ -1,6 +1,7 @@
 //! What Stitch, and a Trim that stitches, say of the faces left apart where an edge already joins
 //! two others, and the same read back from a feature's stored text for the interface's translations.
 
+#[cfg(test)]
 use solidcraft_values::Vec3;
 
 const ONE: &str = " edge lies along an edge that two other faces already share, near ";
@@ -9,12 +10,18 @@ const STITCH_END: &str = ": an edge joins only two faces, so the faces there are
 
 /// The sentence for `count` edges (one at least) that lie along an edge two other faces
 /// share, `at` a point on the first. A Stitch's follows the one that says the result is open.
-pub(crate) fn stitch_shared_edges(count: usize, at: Vec3) -> String {
+///
+/// Only the tests of the reading write it: here a Stitch joins every sheet that meets on an edge
+/// (decision 116, scx PF6623), so nothing is left apart for this reason. A design saved by SolidCraft main
+/// may still hold the sentence, so it is read.
+#[cfg(test)]
+fn stitch_shared_edges(count: usize, at: Vec3) -> String {
     let said = if count == 1 { ONE } else { SEVERAL };
     format!("{count}{said}{}{STITCH_END}", point(at))
 }
 
 /// A point to a micrometre, never `-0.000`.
+#[cfg(test)]
 fn point(p: Vec3) -> String {
     let r = |v: f64| (v * 1000.0).round() / 1000.0 + 0.0;
     format!("({:.3}, {:.3}, {:.3})", r(p.x), r(p.y), r(p.z))
