@@ -688,7 +688,10 @@ fn menu_at(h: &mut Harness, at: [f64; 3]) -> Vec<String> {
     h.call("ui.menu", json!({"x": p[0], "y": p[1]}));
     h.frames(2);
     let menu = h.call("ui.menu", json!({}))["result"].clone();
-    menu["items"].as_array().map(|items| items.iter().filter_map(|i| i["label"].as_str().map(str::to_owned)).collect()).unwrap_or_default()
+    let rows = menu["items"].as_array().cloned().unwrap_or_default();
+    // Its rows and those of its submenus.
+    let children = rows.iter().flat_map(|i| i["children"].as_array().cloned().unwrap_or_default()).collect::<Vec<_>>();
+    rows.iter().chain(&children).filter_map(|i| i["label"].as_str().map(str::to_owned)).collect()
 }
 
 fn pick(h: &mut Harness, label: &str) {
