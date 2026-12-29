@@ -7777,6 +7777,103 @@ fn reverse_normal_and_thicken_show_the_surface_normal_as_an_arrow() {
     assert_eq!(dirs(&h, &Dialog::for_command(&h.app, "surface.reverse_normal").unwrap()), [1]);
 }
 
+/// The value in the model of Thicken or Offset Surface, in mm.
+fn surface_size(h: &Harness) -> f64 {
+    let mut d = h.app.dialog.clone().expect("the window");
+    let (_, kind, value) = d.primary().expect("a value in the model");
+    crate::length_input::eval(&h.app.session.doc, value, kind).unwrap()
+}
+
+/// Drags the arrow in the model from its tip to `mm` from the picked face, along the arrow, freely.
+fn pull_surface_arrow(h: &mut Harness, mm: f64) {
+    let (at, dir) = crate::canvas::anchor(&h.app, h.app.dialog.as_ref().expect("the window")).expect("a place in the model");
+    let to = at + dir.expect("a direction to pull along") * mm;
+    h.step(&json!({"drag": [{"handle": "arrow"}, {"world": [to.x, to.y, to.z]}], "ctrl": true})).unwrap();
+}
+
+/// Puts `value` in the field the arrow drives.
+fn type_surface_size(h: &mut Harness, value: &str) {
+    *h.app.dialog.as_mut().unwrap().primary().unwrap().2 = value.into();
+    h.frames(3);
+}
+
+/// Thicken's Thickness is pulled at an arrow on the first picked surface, through zero to the
+/// other side, for a new feature and in Edit Feature; with Symmetric the arrow is one side of the
+/// wall (#41263).
+#[test]
+fn thickens_thickness_is_pulled_at_its_arrow() {
+    use crate::dialogs_surface::Surf;
+    let mut h = Harness::new();
+    h.app.run("sketch.create", json!({"plane": "XY", "name": "S"})).unwrap();
+    h.app.run("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 30]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("surface.patch", json!({"sketch": "S", "body_name": "Sheet"})).unwrap();
+    h.step(&json!({"call": "ui.view", "params": {"view": "iso"}})).unwrap();
+    h.step(&json!({"call": "ui.view", "params": {"view": "fit"}})).unwrap();
+    h.app.session.selection = vec![Sel::Body { name: "Sheet".into() }];
+    h.app.start("surface.thicken");
+    h.frames(3);
+    let (at, dir) = crate::canvas::anchor(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    assert!(at.dist(Vec3::new(20.0, 15.0, 0.0)) < 1e-6 && dir.unwrap().dist(Vec3::Z) < 1e-9, "{at:?} {dir:?}");
+
+    pull_surface_arrow(&mut h, 5.0);
+    let out = surface_size(&h);
+    assert!((out - 5.0).abs() < 0.3, "pulled out to 5 mm: {out}");
+    pull_surface_arrow(&mut h, -5.0);
+    let back = surface_size(&h);
+    assert!((back + 5.0).abs() < 0.3, "pulled through the surface to the other side: {back}");
+    if let Kind::Surface(Surf::Thicken { symmetric, .. }) = &mut h.app.dialog.as_mut().unwrap().kind {
+        *symmetric = true;
+    }
+    type_surface_size(&mut h, "4 mm");
+    pull_surface_arrow(&mut h, 5.0);
+    let both = surface_size(&h);
+    assert!((both - 10.0).abs() < 0.6, "5 mm on each side is a wall of 10 mm: {both}");
+    if let Kind::Surface(Surf::Thicken { symmetric, .. }) = &mut h.app.dialog.as_mut().unwrap().kind {
+        *symmetric = false;
+    }
+    type_surface_size(&mut h, "5 mm");
+    h.step(&json!({"widget": "OK"})).unwrap();
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog.as_ref().and_then(|d| d.error.as_ref()));
+
+    // Edit Feature shows the surface again, not the wall made of it.
+    let id = h.app.session.doc.features.last().unwrap().id;
+    h.app.edit_feature(id);
+    h.frames(3);
+    pull_surface_arrow(&mut h, -5.0);
+    let edited = surface_size(&h);
+    assert!((edited + 5.0).abs() < 0.3, "pulled to the other side in Edit Feature: {edited}");
+    type_surface_size(&mut h, "-5 mm");
+    h.step(&json!({"widget": "OK"})).unwrap();
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog.as_ref().and_then(|d| d.error.as_ref()));
+    let st = h.app.session.world_state().unwrap();
+    let wall = solidcraft_engine::doc::kernel::measure(&st.bodies.last().unwrap().body).unwrap();
+    assert!((wall.volume - 6000.0).abs() < 1e-6 && (wall.center.z + 2.5).abs() < 1e-6, "{} at {:?}", wall.volume, wall.center);
+}
+
+/// Offset Surface's Distance is pulled at an arrow on the first picked face, along its normal and
+/// through zero to the other side (#41263).
+#[test]
+fn offset_surfaces_distance_is_pulled_at_its_arrow() {
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20, "corner": [0, 0, 0], "body_name": "Block"})).unwrap();
+    h.step(&json!({"call": "ui.view", "params": {"view": "iso"}})).unwrap();
+    h.step(&json!({"call": "ui.view", "params": {"view": "fit"}})).unwrap();
+    let on = Vec3::new(15.0, 10.0, 20.0);
+    let st = h.app.session.world_state().unwrap();
+    let block = &st.body("Block").unwrap().body;
+    let top = (0..block.face_count()).find(|&i| block.face_normal_at(i, on).ok().flatten().is_some()).expect("the top");
+    h.app.session.selection = vec![Sel::Face { body: "Block".into(), index: top, point: on }];
+    h.app.start("surface.offset");
+    h.frames(3);
+    type_surface_size(&mut h, "5 mm");
+    let (at, dir) = crate::canvas::anchor(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    assert!(at.dist(on) < 1e-9 && dir.unwrap().dist(Vec3::Z) < 1e-9, "{at:?} {dir:?}");
+    pull_surface_arrow(&mut h, -3.0);
+    let other = surface_size(&h);
+    assert!((other + 3.0).abs() < 0.3, "pulled through the face to the other side: {other}");
+}
+
 /// #32410: Reverse Normal and Thicken show normal arrows on curved face picks too, even when the
 /// picked point lies on the display mesh slightly off the exact curved surface.
 #[test]

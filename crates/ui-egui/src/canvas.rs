@@ -58,6 +58,36 @@ fn offset_handle_normal(model: &std::sync::Arc<solidcraft_engine::doc::ModelStat
     })
 }
 
+/// A surface pick with its arrow's place: a point exactly on its first face and the normal there.
+type SurfaceArrow = (std::sync::Weak<solidcraft_engine::doc::ModelState>, Sel, Option<(Vec3, Vec3)>);
+
+thread_local! {
+    static SURFACE_ARROW: std::cell::RefCell<Option<SurfaceArrow>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Where the arrow of Thicken's Thickness or Offset Surface's Distance stands, and the way a
+/// growing value points: the first picked face and its exact normal (#41263). Kept until the
+/// model or the pick changes, as it is asked for several times in every frame.
+fn surface_size_arrow(model: &std::sync::Arc<solidcraft_engine::doc::ModelState>, d: &Dialog) -> Option<(Vec3, Vec3)> {
+    use crate::dialogs_surface::Surf;
+    if !matches!(d.kind, Kind::Surface(Surf::Thicken { .. } | Surf::Offset { .. })) {
+        return None;
+    }
+    let picked = d.inputs.first()?.items.first()?;
+    let model_key = std::sync::Arc::downgrade(model);
+    SURFACE_ARROW.with(|slot| {
+        if let Some((known, pick, arrow)) = slot.borrow().as_ref()
+            && std::sync::Weak::ptr_eq(known, &model_key)
+            && pick == picked
+        {
+            return *arrow;
+        }
+        let arrow = picked_normals(model, picked, 1).first().copied();
+        *slot.borrow_mut() = Some((model_key, picked.clone(), arrow));
+        arrow
+    })
+}
+
 /// Where the dialog's geometry is: a base point and, for values that can be dragged, the
 /// direction a growing value points.
 pub fn anchor(app: &SolveApp, d: &Dialog) -> Option<(Vec3, Option<Vec3>)> {
@@ -92,6 +122,9 @@ pub fn anchor(app: &SolveApp, d: &Dialog) -> Option<(Vec3, Option<Vec3>)> {
             bounds.add(p);
         }
         return Some((bounds.center(), None));
+    }
+    if let Some((at, normal)) = surface_size_arrow(&st, d) {
+        return Some((at, Some(normal)));
     }
     // Offset Plane from a sketch or a face: the arrow and the plane it shows sit at the middle
     // of the sketch's geometry or of the face, where the plane's origin will be.
@@ -1406,7 +1439,13 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
     .filter(|(_, behind)| *behind > 0.0);
     let symmetric = pattern_split.is_some()
         || (to_span.is_none()
-            && matches!(d.kind, Kind::Extrude { direction: 2, .. } | Kind::Surface(crate::dialogs_surface::Surf::Extrude { direction: 1, .. })));
+            && matches!(
+                d.kind,
+                Kind::Extrude { direction: 2, .. }
+                    | Kind::Surface(
+                        crate::dialogs_surface::Surf::Extrude { direction: 1, .. } | crate::dialogs_surface::Surf::Thicken { symmetric: true, .. }
+                    )
+            ));
     let symmetric_scale = if let Some((ahead, _)) = pattern_split {
         ahead
     } else if symmetric {
@@ -1419,12 +1458,16 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
     } else {
         1.0
     };
-    // Extrudes, moves, pattern spacings and one-sided sketch offsets go either way (#5497);
+    // Extrudes, moves, surface offsets, pattern spacings and one-sided sketch offsets go either way (#5497);
     // radii, thicknesses, depths and heights stay positive. A symmetric offset takes the
     // distance's size only, so a drag past its curve would just turn the arrow round.
     let signed = match &d.kind {
         Kind::Extrude { .. }
-        | Kind::Surface(crate::dialogs_surface::Surf::Extrude { .. })
+        | Kind::Surface(
+            crate::dialogs_surface::Surf::Extrude { .. }
+            | crate::dialogs_surface::Surf::Offset { .. }
+            | crate::dialogs_surface::Surf::Thicken { symmetric: false, .. },
+        )
         | Kind::Move { .. }
         | Kind::Section { .. }
         | Kind::OffsetPlane { .. }
@@ -5265,33 +5308,38 @@ pub(crate) fn normal_arrows(app: &SolveApp, d: &Dialog) -> Vec<(Vec3, Vec3)> {
     let st = crate::open_meshing::session_world(&app.session);
     let mut out = Vec::new();
     for item in d.inputs.first().map(|i| i.items.as_slice()).unwrap_or_default() {
-        let (name, picks) = match item {
-            Sel::Face { body, index, point } => (body, vec![(*index, *point)]),
-            Sel::Body { name } => (name, st.body(name).map(|b| face_spots(&b.body)).unwrap_or_default()),
-            _ => continue,
-        };
-        let Some(b) = st.body(name) else { continue };
-        if b.body.is_mesh() {
-            continue;
+        for (origin, n) in picked_normals(&st, item, NORMAL_ARROW_FACES) {
+            out.extend(sides.iter().map(|s| (origin, n * *s)));
         }
-        for (face, at) in picks {
+    }
+    out
+}
+
+/// A point on each picked face, on at most `most` faces of a picked body, and the face's exact
+/// normal there. None for a mesh body, which has no exact faces.
+fn picked_normals(st: &solidcraft_engine::doc::ModelState, item: &Sel, most: usize) -> Vec<(Vec3, Vec3)> {
+    let (Sel::Face { body: name, .. } | Sel::Body { name }) = item else { return Vec::new() };
+    let Some(b) = st.body(name).filter(|b| !b.body.is_mesh()) else { return Vec::new() };
+    let picks = match item {
+        Sel::Face { index, point, .. } => vec![(*index, *point)],
+        _ => face_spots(&b.body, most),
+    };
+    picks
+        .into_iter()
+        .filter_map(|(face, at)| {
             // A face pick (`Sel::Face`) carries the ray hit on the display mesh, which on a curved
             // face can sit outside the kernel's modelling tolerance (#32410). Project onto the
             // exact face when `face_normal_at` does not recognise the raw mesh point.
-            let exact = match b.body.face_normal_at(face, at) {
+            match b.body.face_normal_at(face, at) {
                 Ok(Some(n)) => Some((at, n)),
                 Ok(None) => b.body.closest_to_point(&[face], &[], [at.x, at.y, at.z]).ok().flatten().and_then(|hit| {
                     let on = Vec3::from(hit.to);
                     b.body.face_normal_at(face, on).ok().flatten().map(|n| (on, n))
                 }),
                 Err(_) => None,
-            };
-            if let Some((origin, n)) = exact {
-                out.extend(sides.iter().map(|s| (origin, n * *s)));
             }
-        }
-    }
-    out
+        })
+        .collect()
 }
 
 /// A body's faces drawn with a normal arrow at most: past this many, a body is no surface a
@@ -5301,11 +5349,11 @@ const NORMAL_ARROW_FACES: usize = 64;
 /// Where to draw on each face of a body: the point of the face nearest the face's centroid, by the
 /// kernel's exact closest-point solve, so it lies on the face even where the face is curved or
 /// its centroid falls outside it.
-fn face_spots(body: &solidcraft_engine::kernel::Body) -> Vec<(usize, Vec3)> {
+fn face_spots(body: &solidcraft_engine::kernel::Body, most: usize) -> Vec<(usize, Vec3)> {
     let Ok(faces) = body.faces(body.size() * 1e-3) else { return Vec::new() };
     faces
         .iter()
-        .take(NORMAL_ARROW_FACES)
+        .take(most)
         .filter_map(|f| {
             let c = f.centroid;
             let on = body.closest_to_point(&[f.index], &[], [c.x, c.y, c.z]).ok().flatten()?;
@@ -5315,7 +5363,14 @@ fn face_spots(body: &solidcraft_engine::kernel::Body) -> Vec<(usize, Vec3)> {
 }
 
 fn draw_normal_arrows(app: &SolveApp, painter: &egui::Painter, proj: &Proj, d: &Dialog) {
-    let arrows = normal_arrows(app, d);
+    let mut arrows = normal_arrows(app, d);
+    // The first face's arrow is the one that is pulled, drawn with its value (`draw`).
+    if let Kind::Surface(crate::dialogs_surface::Surf::Thicken { thickness, .. }) = &d.kind
+        && crate::length_input::eval(&app.session.doc, thickness, ValueKind::Length).is_ok_and(f64::is_finite)
+        && let Some((at, _)) = surface_size_arrow(&crate::open_meshing::session_world(&app.session), d)
+    {
+        arrows.retain(|(origin, _)| *origin != at);
+    }
     if arrows.is_empty() {
         return;
     }
