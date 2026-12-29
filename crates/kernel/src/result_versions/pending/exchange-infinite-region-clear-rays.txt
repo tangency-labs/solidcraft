@@ -1,0 +1,1 @@
+exchange: STEP import keeps valid tolerance repairs when the first ray of the infinite-region check disagrees with the body's stored outside region (#43478)

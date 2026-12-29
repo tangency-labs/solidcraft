@@ -24,9 +24,9 @@
 //! errors that have no upstream status (unported, stale id, pending preparation, any
 //! port invariant such as B-rep cache owner/handle resolution) instead of treating them
 //! as a missed ray; so does its `SmBrep::RayFire` fallback. Not upstream: where none of its
-//! rays finds a region, or the one that does meets a curved face at a glancing angle, the rays
-//! that meet the body at a clear angle decide it, unless in the second case a short ray straight at
-//! a flat face says the same.
+//! rays finds a region, the one that does disagrees with the infinite region the body already
+//! carries, or it meets a curved face at a glancing angle, the rays that meet the body at a clear
+//! angle decide it, unless in the third case a short ray straight at a flat face says the same.
 //! Part 1's `add_*_record` appends a face, edge or vertex to its owning list at
 //! allocation; native `PostInsert`s later, with no same-kind allocation in between,
 //! so the list order matches, but a record allocated before a dependency error stays
@@ -434,7 +434,20 @@ pub fn find_infinite_region(
                     .map(Some)
                     .ok_or_else(|| failure(TopologyFailure::RayFoundNoRegion));
             };
-            if meets_clearly(k, b, &hit, ray)? == Some(false) {
+            // Not upstream (solidcraft#43478): a single ray aimed near a tiny edge can be read as
+            // hitting one face from the inside. Before reporting a disagreement with the infinite
+            // region the body already carries, let the clear-ray vote decide (no extra rays when
+            // they agree).
+            let disagrees = b
+                .infinite_region()
+                .is_some_and(|inf| state.region != Some(inf));
+            if disagrees {
+                if let Some(region) =
+                    region_by_clear_rays(k, query, b, &edges, &parameters, ray_start)?
+                {
+                    return Ok(Some(region));
+                }
+            } else if meets_clearly(k, b, &hit, ray)? == Some(false) {
                 // (a body whose walls cross can show a flat face the wrong way round: only a second
                 // reading that says the same as the first settles it without a vote)
                 if hit.region.is_some()
@@ -4376,6 +4389,44 @@ mod tests {
             qbrep::calculate_bounding_box(&k, &mut ball, BoundingBoxOptions::default()).unwrap();
         let read = region_before_a_flat_face(&k, &query, &ball, &bounds).unwrap();
         assert_eq!(read, None);
+    }
+
+    /// A body whose stored infinite region is swapped to its inside region still fails the
+    /// infinite-region check: when the first ray disagrees with `b.infinite_region()`, the
+    /// clear-ray vote finds the true outside instead of accepting the stored wrong region
+    /// (tangency-labs/solidcraft#43478).
+    #[test]
+    fn a_swapped_infinite_region_still_fails_the_check() {
+        use crate::topology::brep::validation::{check_brep, CheckLevel};
+        let mut k = Kernel::default();
+        let mut b =
+            crate::primitive::api_primitives::create_box(&mut k, Point3::ZERO, 10.0, 20.0, 30.0)
+                .unwrap();
+        let outside = b.infinite_region().unwrap();
+        let inside = brep_regions(&b)
+            .unwrap()
+            .into_iter()
+            .find(|&r| r != outside)
+            .unwrap();
+        b.set_infinite_region(Some(inside));
+        b.set_region_list_head(Some(inside));
+        let query = BrepQuery::of_brep(&b);
+        assert_eq!(
+            find_infinite_region(&mut k, &mut b, &query, None, None).unwrap(),
+            Some(outside)
+        );
+        let check = check_brep(&mut k, &mut b, CheckLevel::Level0).unwrap();
+        assert!(
+            !check.is_valid(),
+            "swapped infinite region must fail validation"
+        );
+        let lines = check.lines();
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("SmBrep::Test #8 Bad Infinite Region")),
+            "{lines:?}"
+        );
     }
 
     /// A box thinner than the tolerance is refused wherever it lies and whichever way it is thin, as
