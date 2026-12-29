@@ -2677,12 +2677,12 @@ crates/kernel/src/box_pose.rs:canonical_pose_matrix cross=1,dot=2
 crates/kernel/src/bridge.rs:ChainLine::nearest_with_distance dot=1
 crates/kernel/src/bridge.rs:Support::station components=2,cross=1,dot=8,normalized=1
 crates/kernel/src/bridge.rs:SurfaceEval::kept_side cross=2,dot=1,normalized=3
-crates/kernel/src/bridge.rs:blend_between normalized=4
+crates/kernel/src/bridge.rs:blend_between dot=1,normalized=3
 crates/kernel/src/bridge.rs:bridge_round components=1
-crates/kernel/src/bridge.rs:frames_across cross=1,normalized=1
 crates/kernel/src/bridge.rs:frames_on cross=1,dot=2,normalized=3,unit=1
-crates/kernel/src/bridge.rs:pair_with dot=1
+crates/kernel/src/bridge.rs:pair_with dot=2
 crates/kernel/src/bridge.rs:parameter_step dot=5
+crates/kernel/src/bridge.rs:past_boundary cross=1,normalized=1
 crates/kernel/src/bridge.rs:shape components=2,dot=6
 crates/kernel/src/bridge.rs:support_faces cross=1,dot=1,normalized=1
 crates/kernel/src/bridge.rs:third_derivative components=1,dot=6
@@ -2725,6 +2725,8 @@ crates/kernel/src/cage_profile.rs:split_middle components=1
 crates/kernel/src/cage_profile.rs:turn cross=1,dot=1
 crates/kernel/src/cage_profile/cap.rs:convex dot=1
 crates/kernel/src/cage_profile/cap.rs:turn cross=1,dot=2
+crates/kernel/src/closed_loft.rs:blend normalized=1
+crates/kernel/src/closed_loft.rs:folds_back dot=1,normalized=2
 crates/kernel/src/curvature_comb.rs:face_min_radius components=2
 crates/kernel/src/cylinder_clear.rs:Body::face_clear cross=3,dot=3,unit=2
 crates/kernel/src/cylinder_clear.rs:Body::faces_clear_above_plane_in_box unit=1
