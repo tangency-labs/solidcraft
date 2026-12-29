@@ -15,6 +15,8 @@
   "cylinder_tilted": 11.819314387477522,
   "cylinder_with_cross_hole": 7.834094390947067,
   "disc_with_boss_tangent_inside_its_rim": 58.52349955359813,
+  "issue_43471_ball_on_cylinder_x": 38.24871099262244,
+  "issue_43471_ball_on_cylinder_z": 110.51889013794336,
   "pin_cylinder": 7.576613241029519,
   "plate_990_with_small_hole": 1400.1071387576023,
   "plate_with_holes_touching_at_points": 141.50971698084905,

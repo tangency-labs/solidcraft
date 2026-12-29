@@ -263,6 +263,27 @@ fn bodies() -> Vec<(&'static str, Body)> {
     // surface.rs: primitives_evaluate_like_the_record
     out.push(("box_offset", ok(crate::box_solid(Vec3::new(-1.0, -2.0, 0.0), Vec3::new(3.0, 4.0, 5.0)))));
     out.push(("sphere_r4", ok(crate::sphere(Vec3::new(0.0, 0.0, 1.0), 4.0))));
+    // mesh_tests.rs: a_ball_joined_to_a_short_cylinder_is_planned_whole_when_coarse and
+    // a_ball_joined_into_a_cylinders_top_meshes_at_coarse_chords (tangency-labs/solidcraft#43471)
+    let ball_on = |base: Vec3, axis: Vec3, r: f64, h: f64, centre: Vec3, rb: f64| {
+        let (cyl, ball) = (ok(crate::cylinder(base, axis, r, h)), ok(crate::sphere(centre, rb)));
+        match crate::boolean(&cyl, &ball, BoolOp::Union) {
+            Ok(Some(joined)) => joined,
+            other => panic!("join: {other:?}"),
+        }
+    };
+    out.push((
+        "issue_43471_ball_on_cylinder_x",
+        ball_on(
+            Vec3::new(11.769785524327235, 20.717351064313867, 24.664585615455945),
+            Vec3::X,
+            13.715389616410391,
+            3.0,
+            Vec3::new(12.69887686659662, 10.88241197440936, 26.485398227243824),
+            7.779986113883583,
+        ),
+    ));
+    out.push(("issue_43471_ball_on_cylinder_z", ball_on(Vec3::ZERO, Vec3::Z, 43.5, 44.5, Vec3::new(6.4, 0.0, 38.7), 7.0)));
     // surface.rs: transformed_and_mirrored_bodies_evaluate_like_the_record
     let Ok(cyl) = crate::cylinder(Vec3::ZERO, Vec3::Z, 2.0, 5.0) else { panic!("cylinder") };
     // Column-major: x → 3 − x, z → z + 1.

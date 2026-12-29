@@ -972,6 +972,50 @@ fn a_ball_cut_where_its_seam_touches_a_face_is_planned_whole() {
     }
 }
 
+/// tangency-labs/solidcraft#43471: a ball of radius 7.78 joined to a cylinder of radius 13.7
+/// along X, 3 long, as SolidCraft's kernel builds them: 6 faces, all of which mesh at the
+/// Normal, Fine and Ultra display qualities, and one of which got no triangles at the Coarse
+/// display quality (a chord of 3/1000 of its size, facets turning up to 30 degrees) and at the
+/// coarse chord the body's validity is checked at (a hundredth of its size): the body was
+/// called unsound, "1 face(s) don't mesh". Every face is planned at those tolerances.
+#[test]
+fn a_ball_joined_to_a_short_cylinder_is_planned_whole_when_coarse() {
+    let name = "issue_43471_ball_on_cylinder_x";
+    let b = crate::fixtures::fixture(name);
+    let size = crate::fixtures::size_of(name);
+    assert_eq!(b.faces.len(), 6);
+    let coarse_display = crate::MeshTolerance { chord: size * 3e-3, angle: Some(30f64.to_radians()) };
+    for t in [crate::MeshTolerance::chord(size * 0.01), coarse_display, crate::MeshTolerance::display_of(size)] {
+        let (plan, stats) = crate::plan(&b, &t, size).expect("a plan");
+        assert!(stats.unmeshed.is_empty(), "{t:?}: {:?}", stats.unmeshed);
+        let meshed: std::collections::BTreeSet<u32> = plan.faces.iter().filter(|f| !f.triangles.is_empty()).map(|f| f.face).collect();
+        assert_eq!(meshed.len(), 6, "{t:?}: the faces with triangles {meshed:?}");
+    }
+}
+
+/// tangency-labs/solidcraft#43471: a ball of radius 7 joined to a cylinder of radius 43.5 and
+/// height 44.5 about Z, the ball's centre 6.4 off the axis and 5.8 under the top, as
+/// SolidCraft's kernel builds them. Its STL export at the chords 0.5, 1 and 2 mm was refused,
+/// "face 3 (rational spline): triangulation does not follow the boundary"; at 0.2 mm it
+/// exported. It meshes closed at all four.
+#[test]
+fn a_ball_joined_into_a_cylinders_top_meshes_at_coarse_chords() {
+    let name = "issue_43471_ball_on_cylinder_z";
+    let b = crate::fixtures::fixture(name);
+    let size = crate::fixtures::size_of(name);
+    for chord in [0.2, 0.5, 1.0, 2.0] {
+        let what = format!("chord {chord}");
+        let (plan, stats) = match crate::mesh(&b, &MeshSpec::chord(chord), size, None) {
+            Ok(done) => done,
+            Err(e) => panic!("{what}: {e}"),
+        };
+        assert!(stats.unmeshed.is_empty(), "{what}: {:?}", stats.unmeshed);
+        let (w, refused) = plan.welded().expect("welded");
+        assert!(refused.is_empty(), "{what}: {refused:?}");
+        assert_closed(&w, &what);
+    }
+}
+
 /// A rational spline sphere of radius 10, as a kernel writes one: u round the axis in four
 /// quarter arcs, v from the south pole to the north in two, each arc's middle weight 1/2^(1/2).
 /// Its parameters run unevenly round each arc.
