@@ -99,13 +99,14 @@ pub(crate) fn shared_content(app: &mut SolveApp, ui: &mut egui::Ui) {
 }
 
 const STEPS_MAX_HEIGHT: f32 = 140.0;
-pub(crate) const DEFAULT_WIDTH: f32 = 420.0;
+pub(crate) const DEFAULT_WIDTH: f32 = 470.0;
 pub(crate) const DEFAULT_HEIGHT: f32 = 460.0;
 
 enum FooterAction {
     Replay,
     Check,
     Copy,
+    Load,
     ExportTs,
     ExportJson,
 }
@@ -130,7 +131,7 @@ fn body(app: &mut SolveApp, ui: &mut egui::Ui, p: &mut RecorderPanel) {
     p.sync_from_session(app);
     let top = ui.cursor().top();
     let has_code = (p.code_dirty && !p.code_draft.trim().is_empty()) || app.session.recorder.enabled_count() > 0;
-    let footer_rows = if ui.available_width() < 370.0 { 2 } else { 1 };
+    let footer_rows = if ui.available_width() < 430.0 { 2 } else { 1 };
     let footer = ui_kit::Panel::pinned_footer(ui, "recorder-actions", footer_rows, |ui| footer_actions(ui, has_code));
 
     let mut action: Option<TransportAction> = None;
@@ -375,9 +376,9 @@ fn body(app: &mut SolveApp, ui: &mut egui::Ui, p: &mut RecorderPanel) {
 }
 
 fn footer_actions(ui: &mut egui::Ui, has_code: bool) -> Option<FooterAction> {
-    ui.add_enabled_ui(has_code, |ui| {
-        ui.horizontal_wrapped(|ui| {
-            let mut chosen = None;
+    ui.horizontal_wrapped(|ui| {
+        let mut chosen = None;
+        ui.add_enabled_ui(has_code, |ui| {
             let replay = ui_kit::button(ui, tr!("recorder.replay"), ui_kit::Button::Primary);
             solidcraft_ui_registry::publish_target("recorder:replay", replay.rect);
             crate::panel_runtime::register_content_focus(ui.ctx(), &replay);
@@ -396,6 +397,14 @@ fn footer_actions(ui: &mut egui::Ui, has_code: bool) -> Option<FooterAction> {
             if copy.clicked() {
                 chosen = Some(FooterAction::Copy);
             }
+        });
+        let load = ui_kit::button(ui, tr!("recorder.load"), ui_kit::Button::Normal);
+        solidcraft_ui_registry::publish_target("recorder:load", load.rect);
+        crate::panel_runtime::register_content_focus(ui.ctx(), &load);
+        if load.clicked() {
+            chosen = Some(FooterAction::Load);
+        }
+        ui.add_enabled_ui(has_code, |ui| {
             let exp_ts = ui_kit::button(ui, tr!("recorder.export_ts"), ui_kit::Button::Normal);
             solidcraft_ui_registry::publish_target("recorder:export_ts", exp_ts.rect);
             crate::panel_runtime::register_content_focus(ui.ctx(), &exp_ts);
@@ -408,9 +417,8 @@ fn footer_actions(ui: &mut egui::Ui, has_code: bool) -> Option<FooterAction> {
             if exp_json.clicked() {
                 chosen = Some(FooterAction::ExportJson);
             }
-            chosen
-        })
-        .inner
+        });
+        chosen
     })
     .inner
 }
@@ -529,9 +537,65 @@ fn handle_footer(app: &mut SolveApp, ui: &mut egui::Ui, p: &mut RecorderPanel, a
             ui.ctx().copy_text(p.code_draft.clone());
             p.feedback = Some((false, tr!("recorder.copied").to_owned()));
         }
+        FooterAction::Load => load_file(app, p),
         FooterAction::ExportTs => export_file(app, p, "ts_script", "recorded-script.ts", "ts", false),
         FooterAction::ExportJson => export_file(app, p, "script_json", "recorded-script.json", "json", false),
     }
+}
+
+fn load_file(app: &mut SolveApp, p: &RecorderPanel) {
+    let document = p.document.clone();
+    app.pick_open_for(&["ts"], move |app, path| {
+        let Some(path) = path else {
+            return;
+        };
+        if app.session.document_id != document {
+            return;
+        }
+        match solidcraft_engine::io::vfs::read_to_string(&path, MAX_SOURCE_BYTES) {
+            Ok(source) => {
+                let mut issues_out = Vec::new();
+                let mut preflight_err = None;
+                match app.run("recorder.preflight", json!({ "source": source })) {
+                    Ok(reply) => {
+                        if reply["ok"].as_bool() != Some(true)
+                            && let Some(issues) = reply["issues"].as_array()
+                        {
+                            for issue in issues {
+                                let line = issue["line"].as_u64().unwrap_or(1);
+                                let col = issue["column"].as_u64().unwrap_or(1);
+                                let msg = issue["message"].as_str().unwrap_or_default();
+                                issues_out.push(format!("line {line}:{col}: {msg}"));
+                            }
+                        }
+                    }
+                    Err(e) => preflight_err = Some(e),
+                }
+                if let Some(panel) = &mut app.recorder_panel
+                    && panel.document == document
+                {
+                    panel.code_draft = source;
+                    panel.code_dirty = true;
+                    panel.confirm_overwrite = false;
+                    panel.preflight_issues = issues_out;
+                    panel.feedback = if let Some(err) = preflight_err {
+                        Some((true, err))
+                    } else if panel.preflight_issues.is_empty() {
+                        Some((false, tr!("recorder.loaded", path = &path)))
+                    } else {
+                        None
+                    };
+                }
+            }
+            Err(e) => {
+                if let Some(panel) = &mut app.recorder_panel
+                    && panel.document == document
+                {
+                    panel.feedback = Some((true, e.to_string()));
+                }
+            }
+        }
+    });
 }
 
 fn start_fresh_recording(app: &mut SolveApp, p: &mut RecorderPanel) {
