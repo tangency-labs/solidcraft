@@ -16,7 +16,7 @@ use solidcraft_kernel as kernel;
 use solidcraft_kernel::BoolOp;
 use solidcraft_kernel::api::{Plane, Vec3};
 use solidcraft_kernel::history::FaceOrigin;
-use solidcraft_kernel::pull_side::{Lie, NormalsPast, Pull, Shape};
+use solidcraft_kernel::pull_side::{Catch, Lie, NormalsPast, Pull, Shape};
 
 use crate::eval::{body_world, construction_planes_in_frame, half_traced, square_to_axes, unique_body_name, val};
 use crate::expr::{Kind, Value};
@@ -220,6 +220,11 @@ fn held_faces(part: &ModelBody, plane: &Plane, side: bool, away: Vec3) -> Result
                     // On a cylinder or a cone the normal turns only with the way round, so the
                     // face reaches both ends of its range.
                     Some(_) if fact.is_some_and(|f| matches!(f.shape, Shape::Cylinder | Shape::Cone)) => {
+                        found.held.insert(name(k));
+                    }
+                    // A whole turn of a cylinder faces every way round its axis, so no range is
+                    // proved for it: a hole or a boss that runs across the pull.
+                    None if fact.is_some_and(|f| f.shape == Shape::Cylinder && matches!(f.catch, Catch::Hole | Catch::FacesBack)) => {
                         found.held.insert(name(k));
                     }
                     _ => {

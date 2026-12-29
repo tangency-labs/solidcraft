@@ -1079,6 +1079,20 @@ mod tests {
         assert!(warning.contains("cannot release the part from the cavity") && warning.contains(&format!("F{hole}:")), "{r}");
         assert!(!warning.contains("from the core"), "{r}");
 
+        // A round bar out of the +X side is held as the hole is; a groove open at the top is not.
+        for (z, operation, held) in [(10, "join", true), (20, "cut", false)] {
+            let mut s = Session::default();
+            run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20}));
+            run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]}}));
+            run(&mut s, "sketch.circle.center", json!({"center": [15, z], "radius": 3, "id": "c"}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "solid.extrude", json!({"distance": 60, "operation": operation}));
+            let r = run(&mut s, "plastic.core_cavity", json!({"plane": "XY"}));
+            let warning = r["warning"].as_str().unwrap_or_default();
+            assert_eq!(warning.contains("cannot release the part from the cavity") && warning.contains(":side:c"), held, "{r}");
+            assert_eq!(warning.is_empty(), !held, "{r}");
+        }
+
         let mut s = leaning(20.0);
         let r = run(&mut s, "plastic.core_cavity", json!({"plane": {"origin": [0, 0, 10], "normal": [0, 0, 1]}}));
         let warning = r["warning"].as_str().unwrap_or_default();
