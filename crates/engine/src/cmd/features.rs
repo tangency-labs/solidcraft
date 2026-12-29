@@ -1543,6 +1543,58 @@ pub(super) fn add_feature(s: &mut Session, p: &Value, kind: FeatureKind) -> Resu
     add_feature_in(s, p, kind, true)
 }
 
+/// An edge flange's `open_picks` for its `edges`, named `names` in the model `st` before it (see
+/// [`FeatureKind::SheetFlange`]). Each is a new pick, save one that the flange being edited,
+/// `old`, already has, which stays as it was there: the one at its point, else one whose name
+/// finds it there now (where `timeline.redefine` moves the point a window sends back), else one
+/// with its name. Two pieces of an end can share a name, so a name alone comes last.
+pub(super) fn flange_open_picks(
+    st: &solidcraft_doc::ModelState,
+    old: Option<&solidcraft_doc::Feature>,
+    edges: &[solidcraft_doc::FlangeEdge],
+    names: &[String],
+) -> Vec<bool> {
+    let had = old.and_then(|f| match &f.kind {
+        FeatureKind::SheetFlange { edges, open_picks, .. } => Some((edges, open_picks, &f.edge_names)),
+        _ => None,
+    });
+    let open: Vec<bool> = edges
+        .iter()
+        .enumerate()
+        .map(|(k, e)| {
+            let Some((was, open, was_named)) = had else { return true };
+            let point = e.point.0;
+            let named = |j: usize| was_named.get(j).filter(|n| !n.is_empty());
+            let found_here = |(j, o): (usize, &solidcraft_doc::FlangeEdge)| {
+                named(j).is_some_and(|n| {
+                    st.bodies.iter().any(|b| solidcraft_doc::naming::find_edge(b, n, o.point.0).is_ok_and(|at| at.dist(point) < 1e-6))
+                })
+            };
+            let same = was
+                .iter()
+                .position(|o| o.point.0.dist(point) < 1e-9)
+                .or_else(|| was.iter().enumerate().position(found_here))
+                .or_else(|| (0..was.len()).find(|j| named(*j).is_some_and(|n| names.get(k) == Some(n))));
+            same.is_none_or(|j| open.get(j) == Some(&true))
+        })
+        .collect();
+    // All read as before is saved as nothing, so an edit of an older flange adds no key.
+    if open.contains(&true) { open } else { Vec::new() }
+}
+
+/// Whether the edge flange `old`, edited into `new`, stays on its sheet in the model `st` before
+/// it. On another sheet its edges are new picks, wherever they are (#34762). Where either finds no
+/// sheet nothing tells, and it counts as staying.
+pub(super) fn flange_stays_on_sheet(
+    s: &Session,
+    st: &solidcraft_doc::ModelState,
+    old: &solidcraft_doc::Feature,
+    new: &solidcraft_doc::Feature,
+) -> bool {
+    let on = |f| s.doc.flange_sheet_body(st, f);
+    on(old).zip(on(new)).is_none_or(|(was, now)| was == now)
+}
+
 /// Bare lengths typed in an inch (or cm…) design mean that unit: `kind`'s inputs with it written
 /// out, as the feature is made and as a preview of it is read.
 pub(super) fn in_design_units(s: &Session, kind: &mut FeatureKind) {
@@ -1628,6 +1680,14 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
     if keep_removed && !solidcraft_doc::keeps_removed_material(&kind) {
         return Err(EngineError::Other("`keep_removed` needs a cut: a feature with operation cut that makes its own tool".into()));
     }
+    // A body that is gone and still keeps its material or another setting under a name given here
+    // moves aside with them, so the new body starts clean (#41597). One that can't move leaves the
+    // new body a numbered name (below).
+    if s.redefining.is_none() {
+        for name in given.iter().filter(|n| !n.is_empty()) {
+            super::browser::move_recorded_body_aside(s, UNKNOWN_COMMAND, name, &[]);
+        }
+    }
     let mut kind = kind;
     reverse_construction(p, &mut kind)?;
     // The bodies before the feature, to say which ones it changed or removed.
@@ -1707,6 +1767,18 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
         Some(old) => super::edit::sheet_pick_names(old, &kind, names),
         None => names,
     };
+    // An edge flange's new picks are refused on an edge a corner closes (#34762); an edit keeps
+    // how the edges it had are read.
+    if matches!(kind, FeatureKind::SheetFlange { .. }) {
+        let st = s.model.state();
+        let edited = s.redefining.and_then(|id| s.doc.feature(id)).filter(|old| {
+            let new = solidcraft_doc::Feature { kind: kind.clone(), edge_names: names.clone(), component: s.active_component, ..(*old).clone() };
+            flange_stays_on_sheet(s, &st, old, &new)
+        });
+        if let FeatureKind::SheetFlange { edges, open_picks, .. } = &mut kind {
+            *open_picks = flange_open_picks(&st, edited, edges, &names);
+        }
+    }
     let face_names = {
         let pts = kind.face_points();
         if let FeatureKind::Emboss { face: Some(face), .. } = &kind {
@@ -1850,13 +1922,34 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
     checked_body_names(&mut names).map_err(EngineError::Other)?;
     // With the history rolled back, a name a feature after the marker gives its body is numbered
     // as a second body of that name is (`B (2)`): rolled forward, the new body would otherwise take
-    // the name and the later features that name it, and the later body would be renamed.
-    let later = super::clipboard::later_body_names(s);
+    // the name and the later features that name it, and the later body would be renamed. So is the
+    // name of a body that is gone, still keeps its settings and could not move aside (#41597).
+    let later = if names.is_empty() {
+        Default::default()
+    } else if s.redefining.is_some() {
+        super::clipboard::later_body_names(s)
+    } else {
+        super::clipboard::taken_body_names(s)
+    };
+    let gone = if later.is_empty() || s.redefining.is_some() { Default::default() } else { super::clipboard::gone_body_names(s) };
+    let mut renumbered = Vec::new();
     if !later.is_empty() {
         let state = s.model.state();
-        let mut taken: Vec<String> = names.iter().filter(|n| n.is_empty() || !later.contains(*n)).cloned().collect();
-        for n in names.iter_mut().filter(|n| !n.is_empty() && later.contains(*n)) {
-            *n = solidcraft_doc::copy_name(n, |c| later.contains(c) || state.body(c).is_some() || taken.iter().any(|t| t == c));
+        // An Extrude numbers a name another body has (`Rib (2)`) as it builds, where it can't see
+        // that a body of that number is gone and keeps its material: it is numbered here then.
+        let extrude = s.doc.feature(id).is_some_and(|f| matches!(f.kind, FeatureKind::Extrude { .. }));
+        let numbered = |n: &str| {
+            later.contains(n)
+                || (extrude && state.body(n).is_some() && later.iter().any(|l| solidcraft_doc::disambiguated_body_name_base(l) == Some(n)))
+        };
+        let mut taken: Vec<String> = names.iter().filter(|n| n.is_empty() || !numbered(n)).cloned().collect();
+        for n in names.iter_mut().filter(|n| !n.is_empty() && numbered(n)) {
+            let free = solidcraft_doc::copy_name(n, |c| later.contains(c) || state.body(c).is_some() || taken.iter().any(|t| t == c));
+            if gone.contains(n) {
+                renumbered
+                    .push(format!("`{n}` still keeps the material or other settings of a body that is gone, so the new body is called `{free}`"));
+            }
+            *n = free;
             taken.push(n.clone());
         }
     }
@@ -1924,7 +2017,12 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
             s.model.refingerprint_shared(&s.doc, keep);
         }
     }
-    let reply = feature_reply(s, id, &before, false)?;
+    let mut reply = feature_reply(s, id, &before, false)?;
+    // A script that goes on with the name it gave would find no body.
+    if !renumbered.is_empty() {
+        let warnings = reply["warning"].as_str().map(str::to_string).into_iter().chain(renumbered);
+        reply["warning"] = Value::from(warnings.collect::<Vec<_>>().join("; "));
+    }
     show_joined(s, id, &before, &shown);
     Ok(reply)
 }
@@ -11160,12 +11258,21 @@ pub(super) fn loft_kind(s: &mut Session, p: &Value) -> Result<FeatureKind> {
             }
             let &[i] = picked.as_slice() else { return Err(bad(cmd, "a loft section takes one 3D loop: `profiles_3d: [index]`")) };
             let st = s.model.state();
-            let loops = st.sketch(sketch).map_or(&[][..], |ss| ss.profiles_3d.as_slice());
-            let Some(found) = loops.get(i) else {
-                return Err(bad(
-                    cmd,
-                    format!("the section's sketch has no 3D loop {i} (it has {}; sketch.inspect lists them as profiles_3d)", loops.len()),
-                ));
+            let loops = st.sketch(sketch).map(|ss| ss.closed_3d_loops());
+            let found = match loops.as_ref().and_then(|l| l.get(i)) {
+                Some(l @ solidcraft_sketch::ClosedLoop3D::Planar(_)) => l,
+                Some(solidcraft_sketch::ClosedLoop3D::Spatial(_)) => {
+                    return Err(bad(
+                        cmd,
+                        format!(
+                            "3D loop {i} of the section's sketch lies in no plane, and a loft section needs a flat loop (sketch.inspect lists that loop with `planar: false`)"
+                        ),
+                    ));
+                }
+                None => {
+                    let n = loops.as_ref().map_or(0, |l| l.iter().count());
+                    return Err(bad(cmd, format!("the section's sketch has no 3D loop {i} (it has {n}; sketch.inspect lists them as profiles_3d)")));
+                }
             };
             (ProfileSel::Indices { indices: Vec::new() }, found.outline_ids())
         };

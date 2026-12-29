@@ -38,6 +38,7 @@
 //!
 //! [`FilletSolver::process_full_roll_over`]: crate::blend::fillet_solver::p1::FilletSolver::process_full_roll_over
 
+use crate::blend::blend_corner::tight_corner::{edge_convexity_readonly, EdgeConvexity};
 use crate::blend::chamfer_side::outward;
 use crate::blend::fillet_solver::p1::{test_manifold_tangent_rollover, FilletSolver};
 use crate::blend::fillet_solver::p5::is_concave_edge;
@@ -196,7 +197,17 @@ pub fn tangent_rollover_supports(
                 if e == filleted || Some(e) == last_smooth {
                     continue;
                 }
-                let Some(point) = full_span_line(k, target, e, d, ends, m, tol)? else {
+                let Some(point) = full_span_line(
+                    k,
+                    target,
+                    (cur, last_smooth.unwrap_or(filleted)),
+                    e,
+                    d,
+                    ends,
+                    m,
+                    tol,
+                )?
+                else {
                     continue;
                 };
                 let t = to2(point);
@@ -1221,7 +1232,7 @@ fn nearest_far_edge_past(
         if e == filleted {
             continue;
         }
-        let Some(point) = full_span_line(k, target, e, d, ends, m, tol)? else {
+        let Some(point) = full_span_line(k, target, (face, filleted), e, d, ends, m, tol)? else {
             continue;
         };
         let t = section.to2(point);
@@ -1564,6 +1575,7 @@ fn band_within_cylinder_face(
         let Some(point) = full_span_line(
             k,
             target,
+            (face, section.filleted),
             e,
             section.d,
             section.ends,
@@ -1620,16 +1632,81 @@ fn face_binormal(
     Ok(None)
 }
 
-/// The point of edge `e` at the station of `m` along the unit `d` (where it meets the plane
-/// square to `d` through `m`) when it is a line parallel to `d` (within [`DIR_TOL`]) whose
-/// span along `d` covers that of the points `ends` (within `tol`), else `None`.
+/// Whether the edge `far` of `face` runs the whole length of its edge `filleted`, both lines
+/// along one direction, each given with where its start and end lie along it: at each end it
+/// reaches as far (within `tol`), or one straight edge of the face joins the two ends. The face
+/// is then cut off at a slant there, and past that cut there is no face for the ball to roll
+/// off. The far edge has to pass the filleted edge's middle, where the section is taken. This
+/// second way holds for a convex edge only: what a concave edge's round adds past such a cut has
+/// no end to close it, and that round is refused for its size as before.
 ///
 /// # Errors
 ///
-/// Those of the curve's recogniser and the evaluations.
+/// Those of the topology queries and the curve's recogniser.
+fn runs_alongside(
+    k: &Kernel,
+    target: &Brep,
+    face: FaceId,
+    filleted: (EdgeId, [f64; 2]),
+    far: (EdgeId, [f64; 2]),
+    tol: f64,
+) -> Result<bool> {
+    let ([a, b], [r0, r1]) = (filleted.1, far.1);
+    let (low, high) = (r0.min(r1), r0.max(r1));
+    if low <= a.min(b) + tol && high >= a.max(b) - tol {
+        return Ok(true);
+    }
+    let middle = 0.5 * (a + b);
+    if !(low < middle - tol && high > middle + tol) {
+        return Ok(false);
+    }
+    // each edge's vertices, the one that lies lower along the direction first
+    let ordered = |(e, [from, to]): (EdgeId, [f64; 2])| -> Result<_> {
+        let (start, end) = edge::start_end_vertices(target, e)?;
+        Ok(if from <= to {
+            [start, end]
+        } else {
+            [end, start]
+        })
+    };
+    let ([a0, a1], [f0, f1]) = (ordered(filleted)?, ordered(far)?);
+    let edges = face_p4::edges(target, face, None, false, None)?;
+    let joined = |p, q| -> Result<bool> {
+        if p == q {
+            return Ok(false);
+        }
+        for &e in &edges {
+            let (start, end) = edge::start_end_vertices(target, e)?;
+            if ((start, end) == (p, q) || (start, end) == (q, p))
+                && edge::curve(target, e)?.map_or(Ok(false), |c| {
+                    c.is_line(k, 3, CURVE_TOL).map(|line| line.is_some())
+                })?
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    };
+    if !(low <= a.min(b) + tol || joined(a0, f0)?) || !(high >= a.max(b) - tol || joined(a1, f1)?) {
+        return Ok(false);
+    }
+    let convexity = edge_convexity_readonly(k, target, filleted.0)?;
+    Ok(convexity == Some(EdgeConvexity::Convex))
+}
+
+/// The point of `face`'s edge `e` at the station of `m` along the unit `d` (where it meets the
+/// plane square to `d` through `m`) when it is a line parallel to `d` (within [`DIR_TOL`]) that
+/// runs the whole length of the edge `filleted` between the points `ends`
+/// ([`runs_alongside`]), else `None`.
+///
+/// # Errors
+///
+/// Those of the topology queries, the curve's recogniser and the evaluations.
+#[allow(clippy::too_many_arguments)]
 fn full_span_line(
     k: &Kernel,
     target: &Brep,
+    (face, filleted): (FaceId, EdgeId),
     e: EdgeId,
     d: Vec3,
     ends: [Point3; 2],
@@ -1653,8 +1730,14 @@ fn full_span_line(
     let along = |p: Point3| (p - point).dot(d);
     let r0 = along(curve.evaluate_point(k, ivl.min())?);
     let r1 = along(curve.evaluate_point(k, ivl.max())?);
-    let [a, b] = ends.map(along);
-    if !(r0.min(r1) <= a.min(b) + tol && r0.max(r1) >= a.max(b) - tol) {
+    if !runs_alongside(
+        k,
+        target,
+        face,
+        (filleted, ends.map(along)),
+        (e, [r0, r1]),
+        tol,
+    )? {
         return Ok(None);
     }
     // where the line meets the plane square to `d` through `m`, along its own direction (within
@@ -2017,7 +2100,7 @@ mod tests {
                 .iter()
                 .copied()
                 .find(|&e| {
-                    full_span_line(&k, &b, e, Vec3::Z, ends, m, b.tolerance())
+                    full_span_line(&k, &b, (face, e), e, Vec3::Z, ends, m, b.tolerance())
                         .unwrap()
                         .is_some_and(|p| p.distance(far) < b.tolerance())
                 })
