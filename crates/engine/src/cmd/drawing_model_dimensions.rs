@@ -542,7 +542,7 @@ fn walls(s: &Session, edge: &ModelEdge) -> Vec<ModelFace> {
     let Some(body) = state.bodies.iter().find(|b| b.name == edge.body && b.feature == edge.origin_feature && !b.body.is_mesh()) else {
         return Vec::new();
     };
-    let Some(index) = naming::edge_names(body).iter().position(|name| *name == edge.name) else { return Vec::new() };
+    let Some(index) = naming::edge_named(body, &edge.name) else { return Vec::new() };
     let names = naming::face_names(body);
     let faces: Vec<u32> = body.body.topology().edge_uses(index).into_iter().flatten().map(|u| u.face).collect();
     let mut out: Vec<ModelFace> = Vec::new();
@@ -648,7 +648,13 @@ enum Round {
 fn round_size(s: &Session, state: &ModelState, f: &Feature, label: &str, round: Round) -> std::result::Result<Measure, (SkipReason, String)> {
     use solidcraft_kernel::EdgeCurveKind;
     use solidcraft_kernel::api::record::brep::Surface;
-    let expected = s.doc.length_input(f.id, label).ok_or((SkipReason::NotFound, format!("its {label} doesn't evaluate")))?;
+    // A hole's as it is drilled: with its allowance, a bolt given as a text parameter at the size
+    // it comes to (#36051).
+    let expected = match round {
+        Round::Hole => s.doc.hole_drilled(f.id).map(|h| h.diameter),
+        Round::Fillet | Round::Cylinder => s.doc.length_input(f.id, label),
+    }
+    .ok_or((SkipReason::NotFound, format!("its {label} doesn't evaluate")))?;
     let diameter = round == Round::Hole;
     let radius = if diameter { expected / 2.0 } else { expected };
     let near = |r: f64| (r - radius).abs() <= AGREES * radius.abs().max(1.0);

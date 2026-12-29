@@ -27,6 +27,18 @@ fn checked(s: &mut Session, p: Value) -> Value {
     reply
 }
 
+#[test]
+fn a_shaded_view_reports_the_part_it_could_not_tessellate() {
+    for mixed in [true, false] {
+        let (mut s, sheet, view) = crate::drawing_scene::tests::shaded_with_failed_part(mixed);
+        let reply = checked(&mut s, json!({"sheet": ids::encode(sheet)}));
+        assert_eq!(of_kind(&reply, "failed"), [named("view", &json!(ids::encode(view)))], "{reply}");
+        let failure = reply["findings"].as_array().unwrap().iter().find(|f| f["kind"] == "failed").unwrap();
+        let why = failure["why"].as_str().unwrap();
+        assert!(why.contains("Broken") && why.contains("missing boss boundary"), "{why}");
+    }
+}
+
 /// Each finding as (kind, the kind of what it names, its id), sorted.
 fn found(reply: &Value) -> Vec<(String, String, String)> {
     let text = |v: &Value| v.as_str().unwrap_or_default().to_string();
@@ -393,6 +405,31 @@ fn overlapping_views_are_check_only_and_keep_export_and_print_warnings() {
     assert_eq!(serde_json::to_value(&printed.outside_sheet).unwrap(), outside);
 }
 
+/// A revolved section lies over its parent view on purpose (#37702), so the two are not listed as
+/// overlapping, nor is a dimension of either as lying over the other. A removed one put over a view is,
+/// as any view would be.
+#[test]
+fn a_revolved_section_over_its_parent_is_no_overlap() {
+    let (mut s, front, _) = plate_views();
+    let line = json!({"kind": "full", "points": [[50, -10], [50, 20]], "arrows": "right"});
+    let revolved = run(&mut s, "drawing.view.section", json!({"parent": front, "line": line, "cut_only": "revolved"}));
+    // The front view is 200..300 mm across on the sheet, the section 220..280. The plate's end is
+    // dimensioned at 250, through the section, and the section's height at 290, through the front view.
+    let of_end = json!({"view": front, "kind": {"length": {"edge": [0, 0, 5]}}, "offset_mm": -50});
+    let of_height = json!({"view": revolved["view"], "kind": {"overall": {"body": "Plate", "direction": "vertical"}}, "offset_mm": -10});
+    for (dimension, at) in [(of_end, 250.0), (of_height, 290.0)] {
+        let reply = run(&mut s, "drawing.dimension.add", dimension);
+        let across = reply["layout"]["dimension_lines"][0][0][0].as_f64().unwrap();
+        assert!((across - at).abs() < 1e-9, "{reply}");
+    }
+    let reply = checked(&mut s, json!({}));
+    assert!(of_kind(&reply, "overlapping_views").is_empty(), "{reply}");
+    let over = json!({"parent": front, "line": line, "cut_only": "removed", "place": {"at": [250, 180]}});
+    let removed = run(&mut s, "drawing.view.section", over)["view"].clone();
+    let reply = checked(&mut s, json!({}));
+    assert!(of_kind(&reply, "overlapping_views").contains(&named("view", &removed)), "{reply}");
+}
+
 /// Moving the views apart restores a 10 mm gap at 2:1. Growing L by 20 mm then grows the front
 /// view by 40 paper mm, closing that gap and overlapping the left view by 10 mm (#19881).
 #[test]
@@ -539,7 +576,8 @@ fn each_status_gives_its_kind() {
     assert_eq!((finding.kind, finding.why.as_str(), finding.object), (FindingKind::Failed, "too many lines", object_of(CheckedKind::View, 9)));
     assert!(view_finding(7, &ViewState { status: ViewStatus::Drawn, ..failed.clone() }).is_none());
     // A drawn view that leaves its perforations' holes out (#38911) says so.
-    let left_out = ViewState { status: ViewStatus::Drawn, left_out: Some("40 holes".into()), ..failed };
+    let left_out =
+        ViewState { status: ViewStatus::Drawn, left_out: Some(crate::drawing_scene::ViewOmission::Perforations("40 holes".into())), ..failed };
     let finding = view_finding(7, &left_out).unwrap();
     assert_eq!((finding.kind, finding.why.as_str(), finding.object), (FindingKind::Failed, "40 holes", object_of(CheckedKind::View, 9)));
     // A table the sheet leaves out is a finding with its reason; one drawn with a remark is none.
@@ -1564,6 +1602,156 @@ fn a_note_and_a_parts_list_over_a_shaded_views_edges_are_listed() {
     run(&mut s, "drawing.view.edit", json!({"view": view, "set": {"visual_style": "shaded"}}));
     let reply = checked(&mut s, json!({}));
     assert!(of_kind(&reply, "overlapping_views").is_empty(), "{reply}");
+}
+
+/// The Bolt of [`assembly`] on a sheet with no title block: its front view is [245, 255] x [130, 170], and
+/// a parts list [220, 280] x [200, 240] stands above it, with a line between its two rows at y = 220 and
+/// one column of texts, NAME and Bolt, that start 1.35 mm from its left side at the middle of each row.
+/// The rest of each row is blank. The view, the list and the Bolt's occurrence.
+fn list_above_a_view() -> (Session, Value, Value, u64) {
+    let mut s = Session::default();
+    let at = run(&mut s, "component.create", json!({"name": "Bolt"}))["occurrence"].as_u64().unwrap();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 40, "body_name": "Shank"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "drawing.create", json!({"omit_first_sheet_title_block": true}));
+    let view = run(&mut s, "drawing.view.base", json!({"sheet": "Sheet 1", "position_mm": [250, 150], "scale": "1:1"}))["view"].clone();
+    let name = json!([{"field": {"source": "row", "key": "name"}}]);
+    let columns = json!([{"name": "name", "heading": "NAME", "content": name, "width_mm": 60}]);
+    let set = json!({"columns": columns, "row_height_mm": 20, "place": {"at": [220, 240]}});
+    let table = run(&mut s, "drawing.table.add", json!({"sheet": "Sheet 1", "kind": "parts_list", "set": set}))["table"].clone();
+    (s, view, table, at)
+}
+
+/// Symbols of one piece or two: Tag, "A1" in a circle of radius 6 mm; Bar, a level line 20 mm long;
+/// Frame, a rectangle 70 x 50 mm; and Word, "General". Each is centred on its insertion point.
+fn marks(s: &mut Session) -> [Value; 4] {
+    let line = |a: [i32; 2], b: [i32; 2]| json!({"type": "line", "a": a, "b": b});
+    let circle = json!([{"type": "arc", "center": [0, 0], "radius": 6, "start": 0, "sweep": std::f64::consts::TAU}]);
+    let sides = json!([line([-35, -25], [35, -25]), line([35, -25], [35, 25]), line([35, 25], [-35, 25]), line([-35, 25], [-35, -25])]);
+    let text = |text: &str| json!({"text": {"at": [0, 0], "content": [{"text": text}], "align": "centre"}});
+    let stroke = |path: Value, closed: bool| json!({"stroke": {"path": path, "closed": closed, "line": "visible"}});
+    [
+        ("Tag", json!([stroke(circle, true), text("A1")])),
+        ("Bar", json!([stroke(json!([line([-10, 0], [10, 0])]), false)])),
+        ("Frame", json!([stroke(sides, true)])),
+        ("Word", json!([text("General")])),
+    ]
+    .map(|(name, pieces)| run(s, "drawing.symbol.define", json!({"name": name, "pieces": pieces}))["symbol"].clone())
+}
+
+/// Places `symbol` and checks: what the findings of `kind` say of it. It is taken off the sheet again.
+fn marked(s: &mut Session, symbol: &Value, anchor: Value, at: [i32; 2], angle: i32, kind: &str) -> Vec<String> {
+    let place = json!({"symbol": symbol, "anchor": anchor, "at": at, "angle": angle});
+    let placed = run(s, "drawing.symbol.place", place)["placement"].clone();
+    let reply = checked(s, json!({}));
+    run(s, "drawing.symbol.placed.delete", json!({"placement": placed}));
+    let found = whys(&reply, kind).into_iter();
+    found.map(|(what, id, why)| if (what, id) == named("symbol", &placed) { why } else { panic!("{reply}") }).collect()
+}
+
+/// A balloon whose circle lies on a parts list, and one past the list whose leader runs through it, are
+/// listed with the list (#34905). One below the list, one that touches its lower side, and one whose
+/// leader passes the list's corner, only the box round it reaching over the list, aren't.
+#[test]
+fn a_balloon_or_its_leader_over_a_parts_list_is_listed() {
+    let (mut s, view, table, at) = list_above_a_view();
+    let edge = json!({"point": [5, 0, 0], "path": [at]});
+    let balloon = run(&mut s, "drawing.balloon.add", json!({"view": view, "edge": edge, "at": [0, 40]}))["balloon"].clone();
+    let sheet = ids::encode(s.drawing("test").unwrap().sheets[0].id);
+    let why = format!("it is drawn over parts lists: {}", table.as_str().unwrap());
+    let listed = json!([{"kind": "overlapping_tables", "sheet": sheet, "object": {"kind": "balloon", "id": balloon}, "why": why}]);
+    for (at, over) in [([0, 40], false), ([0, 45], false), ([-60, 90], false), ([0, 70], true), ([0, 105], true)] {
+        run(&mut s, "drawing.balloon.edit", json!({"balloon": balloon, "set": {"at": at}}));
+        let reply = checked(&mut s, json!({}));
+        assert_eq!(reply["findings"], if over { listed.clone() } else { json!([]) }, "{at:?}: {reply}");
+    }
+}
+
+/// A note on the line between a parts list's rows, across its left side, or on a word in it is listed
+/// with the list (#34905). A remark on the blank paper of a cell and a note beside the list aren't. Over
+/// two lists a note is listed once, with both in numeric id order.
+#[test]
+fn a_note_over_a_parts_lists_lines_or_texts_is_listed_and_one_in_a_blank_cell_is_not() {
+    let (mut s, _, table, _) = list_above_a_view();
+    let add = json!({"anchor": {"sheet": "Sheet 1"}, "at": [250, 205], "content": "OK"});
+    let note = run(&mut s, "drawing.note.add", add)["note"].clone();
+    let over = |s: &mut Session, at: [i32; 2]| {
+        run(s, "drawing.note.edit", json!({"note": note, "set": {"at": at}}));
+        whys(&checked(s, json!({})), "overlapping_tables")
+    };
+    let listed = |tables: &str| {
+        let (what, id) = named("note", &note);
+        [(what, id, format!("it is drawn over parts lists: {tables}"))]
+    };
+    for at in [[250, 205], [250, 230], [285, 210]] {
+        assert!(over(&mut s, at).is_empty(), "{at:?}");
+    }
+    for at in [[250, 220], [216, 235], [222, 210]] {
+        assert_eq!(over(&mut s, at), listed(table.as_str().unwrap()), "{at:?}");
+    }
+    let set = json!({"place": {"at": [250, 225]}});
+    let second = run(&mut s, "drawing.table.add", json!({"sheet": "Sheet 1", "kind": "parts_list", "set": set}))["table"].clone();
+    let mut tables = [table, second];
+    tables.sort_by_key(id);
+    let both = format!("{}, {}", tables[0].as_str().unwrap(), tables[1].as_str().unwrap());
+    // On the first list's row line and across the second's left side.
+    assert_eq!(over(&mut s, [246, 220]), listed(&both));
+}
+
+/// A placed symbol is listed with the parts list when its text lies on the list's lines or its line runs
+/// through a word of the list (#34905). A symbol's lines over the list's lines alone, a text in the blank
+/// part of a cell, and a frame round the whole list aren't.
+#[test]
+fn a_symbol_over_a_parts_list_is_listed_where_a_text_is_hit() {
+    let (mut s, _, table, _) = list_above_a_view();
+    let [tag, bar, frame, _] = marks(&mut s);
+    let why = format!("it is drawn over parts lists: {}", table.as_str().unwrap());
+    let cases =
+        [(&tag, [250, 220], true), (&bar, [225, 210], true), (&tag, [250, 205], false), (&bar, [280, 210], false), (&frame, [250, 220], false)];
+    for (symbol, at, over) in cases {
+        let found = marked(&mut s, symbol, json!({"sheet": "Sheet 1"}), at, 0, "overlapping_tables");
+        assert_eq!(found, if over { vec![why.clone()] } else { Vec::new() }, "{at:?}");
+    }
+}
+
+/// A placed symbol whose text lies on a view's lines is listed with the view, on the sheet or on that view
+/// (#34905). Its lines may lie on the line they mark, and its text beside the line, so neither is. A text
+/// set at a slant beside a view's corner isn't listed either, though the upright box round it holds the
+/// corner; across the view's top side it is.
+#[test]
+fn a_symbols_text_over_a_views_lines_is_listed_and_its_lines_are_not() {
+    let (mut s, view, ..) = list_above_a_view();
+    let [tag, bar, _, word] = marks(&mut s);
+    let why = format!("it is drawn over the lines of views: {}", view.as_str().unwrap());
+    let (on_sheet, on_view) = (json!({"sheet": "Sheet 1"}), json!({"view": view}));
+    let cases = [
+        (&tag, &on_sheet, [245, 150], 0, true),
+        (&tag, &on_view, [-5, 0], 0, true),
+        (&tag, &on_sheet, [260, 150], 0, false),
+        (&bar, &on_sheet, [255, 150], 0, false),
+        (&word, &on_sheet, [250, 170], 45, true),
+        (&word, &on_sheet, [242, 173], 45, false),
+    ];
+    for (symbol, anchor, at, angle, over) in cases {
+        let found = marked(&mut s, symbol, anchor.clone(), at, angle, "overlapping_views");
+        assert_eq!(found, if over { vec![why.clone()] } else { Vec::new() }, "{at:?}: {anchor}");
+    }
+}
+
+/// A drawing as the program lays it out has no overlap to list (#34905): a sheet with its border and title
+/// block, a view, two parts lists and a revision table where they go by default, with a balloon and a note
+/// beside the view.
+#[test]
+fn a_drawing_laid_out_by_default_has_no_overlap() {
+    let (mut s, view, table, at) = assembly();
+    for kind in ["parts_list", "revision"] {
+        run(&mut s, "drawing.table.add", json!({"sheet": "Sheet 1", "kind": kind}));
+    }
+    let edge = json!({"point": [5, 0, 0], "path": [at]});
+    run(&mut s, "drawing.balloon.add", json!({"view": view, "edge": edge, "at": [80, 20], "parts_list": table}));
+    run(&mut s, "drawing.note.add", json!({"anchor": {"view": view}, "at": [40, -20], "content": "General notes"}));
+    let reply = checked(&mut s, json!({}));
+    assert!(found(&reply).iter().all(|(kind, ..)| !kind.starts_with("overlapping")), "{reply}");
 }
 
 /// A check made on a copy beside the window hands back what it drew: the next one draws nothing,
