@@ -606,6 +606,29 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
                 }
             }
         }
+        // So are the ends that end caps and end plates close, a gusset's two supports and the face
+        // a mounting plate lies on: the copy goes on the pasted members.
+        let (what, planes): (&str, Vec<&mut PlaneRef>) = match &mut kind {
+            FeatureKind::FrameEndCap { ends, .. } => ("end cap", ends.iter_mut().map(|end| &mut end.plane).collect()),
+            FeatureKind::FrameEndPlate { ends, .. } => ("end plate", ends.iter_mut().map(|end| &mut end.plane).collect()),
+            FeatureKind::FrameGusset { supports, .. } => ("gusset", supports.iter_mut().map(|support| &mut support.plane).collect()),
+            FeatureKind::FramePlate { plane, .. } => ("mounting plate", vec![plane]),
+            _ => ("", Vec::new()),
+        };
+        for plane in planes {
+            if let Some(anchor) = super::sketch::face::anchor_mut(plane) {
+                anchors.apply(anchor, what, &mut notices)?;
+            }
+        }
+        // A mirror's plane and a construction plane on a face follow it when its body and the feature
+        // that made the face are pasted too. On a face the paste leaves behind they stay where they are.
+        if let FeatureKind::Mirror { plane, .. } | FeatureKind::ConstructionPlane { plane } = &mut kind
+            && let Some(anchor) = super::sketch::face::anchor_mut(plane)
+            && bodies.contains_key(&anchor.target.body)
+            && sketches.contains_key(&anchor.target.origin_feature)
+        {
+            anchors.apply(anchor, "plane", &mut notices)?;
+        }
         // So are a joint plate's faces, one per joint: the copy sits on the pasted members.
         if let FeatureKind::FrameJointPlate { joints, .. } = &mut kind {
             for joint in joints {
