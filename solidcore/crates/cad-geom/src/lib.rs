@@ -150,6 +150,7 @@ pub mod values;
 pub mod vec_geom;
 pub mod vector;
 pub mod view_orientation;
+pub mod view_part;
 
 #[cfg(test)]
 mod plate_layout_tests;
