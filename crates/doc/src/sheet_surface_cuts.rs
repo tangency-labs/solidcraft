@@ -182,9 +182,9 @@ fn drawn_depth(measured: f64, face: Vec3, floor: Vec3, z: Vec3, drawn: Option<&D
 
 /// The planar faces of `b` parallel to a panel whose frame is `frame` (its material toward
 /// `z`, `t` deep), within its region `own` (or, unfolded, the whole flat's regions), together with
-/// any conical countersinks square to the panel opening from either face. A face within `level`
-/// of one of the panel's faces is that face, no floor. A floor the extrude `drawn` made is as deep
-/// as it ran (see [`drawn_depth`]).
+/// any conical countersinks square to the panel opening from either face. A plane matches a panel
+/// face within `level` if their outward normals agree. A floor the extrude `drawn` made is as
+/// deep as it ran (see [`drawn_depth`]).
 #[allow(clippy::too_many_arguments)]
 fn on_panel(b: &Body, q: &Query, frame: &Rigid3, t: f64, own: &[Region2], tol: f64, level: f64, drawn: Option<&Drawn>) -> Result<OnPanel> {
     struct ConeGroup {
@@ -219,7 +219,12 @@ fn on_panel(b: &Body, q: &Query, frame: &Rigid3, t: f64, own: &[Region2], tol: f
                 }
                 let Some((plane, face_out)) = crate::sheet_surface_convert::planar_face(b, q, f, tol) else { continue };
                 let depth = (plane.origin - frame.shift).dot(frame.z);
-                if !(depth > -level && depth < t + level) {
+                // Allow rounding only on the side the normal points out of. A pocket floor
+                // must stop short of the opposite face, even when the next layer of a hem
+                // lies within `level` across the gap (#41841).
+                let toward = face_out.dot(frame.z) > 0.0;
+                let in_panel = if toward { depth > 0.0 && depth < t + level } else { depth > -level && depth < t };
+                if !in_panel {
                     continue;
                 }
                 // The panel's chart, at the face's depth.
@@ -236,7 +241,6 @@ fn on_panel(b: &Body, q: &Query, frame: &Rigid3, t: f64, own: &[Region2], tol: f
                 if mine.is_empty() {
                     continue;
                 }
-                let toward = face_out.dot(frame.z) > 0.0;
                 if depth.abs() <= level && !toward {
                     out.near.extend(mine);
                 } else if (depth - t).abs() <= level && toward {
