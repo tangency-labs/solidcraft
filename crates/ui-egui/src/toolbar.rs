@@ -3724,6 +3724,7 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
         && !app.ui.palette_open
         && !(app.quit_waits_for_export() && app.file_load.card_shown)
         && app.insert_design_options.is_none()
+        && app.save_name.is_none()
         && !matches!(app.dialog.as_ref().map(|dialog| &dialog.kind), Some(crate::dialogs::Kind::InsertDesign(_)))
         && ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
     {

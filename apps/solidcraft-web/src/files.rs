@@ -491,6 +491,12 @@ pub async fn unused_save_path(files: &Files, name: &str, own: &[String]) -> Resu
     disk::unused_save_path(name, own, |path| files.taken(path), stored).await
 }
 
+/// Where the design `name` is kept in the browser's storage, and whether a file is there already.
+pub fn stored_file(files: &Files, name: &str) -> solidcraft_ui_egui::save_name::Stored {
+    let path = format!("{OPFS}{}", disk::stored_name(name));
+    solidcraft_ui_egui::save_name::Stored { taken: files.taken(&path), path }
+}
+
 /// Give a design brought in from the computer an unused path in the browser's storage, then
 /// queue it again under that path. Storage that can't be asked costs the stored copy, never the
 /// open: the design then opens from memory, and Save As is how to keep it.

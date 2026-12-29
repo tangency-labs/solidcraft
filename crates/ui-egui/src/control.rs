@@ -235,6 +235,7 @@ fn open_windows(app: &SolveApp) -> Vec<&'static str> {
         (app.bom.is_some(), "assembly.bom"),
         (app.material_card_review.is_some(), "material.properties.validate"),
         (configuration_options.is_some(), configuration_options.map_or("", crate::insert_design_options::Ask::window_id)),
+        (app.save_name.is_some(), "file.save_as"),
         (app.help.about, "about"),
         (app.updater.open, "updates"),
         (app.keymap.open, "shortcuts"),

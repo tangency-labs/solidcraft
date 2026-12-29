@@ -5392,7 +5392,8 @@ pub fn prompt(app: &mut SolveApp, ctx: &egui::Context) {
     quit_step(app);
     // Saved, it asks the Capture Position question first (#9736): that question is the one to
     // answer meanwhile, not this one again.
-    if app.tree.capture_prompt.is_some() {
+    // The window asking for a new design's file name is the one to answer too.
+    if app.tree.capture_prompt.is_some() || app.save_name.is_some() {
         return;
     }
     let Some(i) = app.docs.closing else { return };

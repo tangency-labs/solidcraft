@@ -450,6 +450,7 @@ mod rule_editor;
 mod rule_editor_tests;
 pub mod safe_graphics;
 pub mod save_job;
+pub mod save_name;
 mod scale_bar;
 pub mod scenario;
 pub(crate) mod scene_palette;
@@ -889,6 +890,10 @@ pub struct Services {
     /// written just before the call. A host with no dialog to ask before a file is replaced, the
     /// browser's storage, replaces only these.
     pub save_dialog_own: std::rc::Rc<std::cell::RefCell<Vec<String>>>,
+    /// Where a design saved under a name goes, and whether a file is there already. Set by a host
+    /// whose [`Self::pick_save`] shows no dialog (the browser's storage): the window then asks for
+    /// the name itself, and before a stored design is replaced ([`save_name`]).
+    pub stored_file: Option<Box<dyn Fn(&str) -> save_name::Stored>>,
     /// Lazy background observation; `needed` arms polling, the return is cached only.
     pub reduce_transparency: Option<Box<dyn Fn(bool) -> Option<bool>>>,
     /// Bring such a design back and open it when it arrives (asks the user for access, so call it
@@ -1400,6 +1405,8 @@ pub struct SolveApp {
     pub(crate) open_picks: Vec<import_options::Pick>,
     /// A linked design waiting for the configuration chosen in its saved file.
     pub(crate) insert_design_options: Option<insert_design_options::Ask>,
+    /// A save waiting for the name of its file, where the host has no save dialog.
+    pub(crate) save_name: Option<save_name::Ask>,
     /// Keep its components, as last chosen in Insert Design's panel (`dialogs_insert_design`):
     /// a paste of a copied occurrence brings its design the same way. Off at start; not saved.
     pub(crate) insert_design_keeps_components: bool,
@@ -1912,6 +1919,7 @@ impl SolveApp {
             import_options_waiting: Default::default(),
             open_picks: Vec::new(),
             insert_design_options: None,
+            save_name: None,
             insert_design_keeps_components: false,
             plugin_menu: Default::default(),
             plugin_screens: Default::default(),
@@ -7433,6 +7441,7 @@ impl SolveApp {
                 dialogs::poll_apply(self, ui.ctx());
             }
             insert_design_options::show(self, ui.ctx());
+            save_name::show(self, ui.ctx());
             // Quitting waits for an export, then for its answer, clean view or not. The operations
             // panel is in the clean view too; the card is there for when it can't show the export.
             if self.quit_waits_for_export() {
@@ -7453,6 +7462,7 @@ impl SolveApp {
         // A file's import options are asked on Home too, where Open and Import start.
         import_options::show(self, ui.ctx());
         insert_design_options::show(self, ui.ctx());
+        save_name::show(self, ui.ctx());
         revision_dialog::show(self, ui.ctx());
         parts_gallery::show(self, ui.ctx());
         open_meshing::show(self, ui.ctx());
@@ -7666,6 +7676,7 @@ impl SolveApp {
         self.file_load.holds_tab(self.docs.current_tab(), self.session.path.as_deref())
             || self.file_picker.is_some()
             || self.insert_design_options.is_some()
+            || self.save_name.is_some()
             || self.quit_under_way()
             || self.saving.is_some()
             || self.control_job.is_some()

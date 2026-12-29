@@ -99,6 +99,7 @@ impl SolveApp {
             || self.saving.is_some()
             || self.disk_prompt
             || self.insert_design_options.is_some()
+            || self.save_name.is_some()
             || (crate::documents::saving_to_close(self) && crate::save_job::host_pending(self, self.session.uid))
     }
 
@@ -178,7 +179,16 @@ impl SolveApp {
         // Read now, not at the start of the frame: a tab's menu switches designs, then saves.
         *self.services.save_dialog_own.borrow_mut() = self.session.path.iter().chain(self.session.drawing_files.values()).cloned().collect();
         let name = offered_file_name(name, cfg!(windows));
-        self.begin_picker(|services| services.pick_save.as_ref().map(|pick| pick(&name, extensions)), Box::new(complete));
+        // The browser's storage has no dialog that asks for a name: the window asks (#10683).
+        if let Err(complete) = crate::save_name::ask(self, &name, extensions, Box::new(complete)) {
+            self.begin_picker(|services| services.pick_save.as_ref().map(|pick| pick(&name, extensions)), complete);
+        }
+    }
+
+    /// Hand the name typed in the window ([`crate::save_name`]) to the host, which answers its path.
+    pub(crate) fn pick_save_host(&mut self, name: &str, extensions: &[String], complete: Completion) {
+        let extensions: Vec<&str> = extensions.iter().map(String::as_str).collect();
+        self.begin_picker(|services| services.pick_save.as_ref().map(|pick| pick(name, &extensions)), complete);
     }
 
     /// Ask for a program (a slicer). Without a host dialog, the answer is a cancel.
@@ -421,7 +431,7 @@ pub(crate) fn tick(app: &mut SolveApp, ctx: &egui::Context) {
 /// `name` as a save dialog is offered it. A design, body or drawing name may hold a `/`
 /// (`1/4 inch`), which no file name can. `windows`: the characters Windows refuses go too; elsewhere
 /// an open file's own name may hold them (on the web too, in browser storage), and it is offered as it is.
-fn offered_file_name(name: &str, windows: bool) -> String {
+pub(crate) fn offered_file_name(name: &str, windows: bool) -> String {
     let refused = |c: char| c == '/' || c.is_control() || (windows && matches!(c, '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|'));
     name.chars().map(|c| if refused(c) { '_' } else { c }).collect()
 }

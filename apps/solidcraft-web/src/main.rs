@@ -2008,6 +2008,7 @@ mod web {
                         let (panel, opener, saver, shown) = (files.clone(), files.clone(), files.clone(), files.clone());
                         let (many_panel, many_opener) = (files.clone(), files.clone());
                         let (restorable, restorer, writer) = (files.clone(), files.clone(), files.clone());
+                        let namer = files.clone();
                         // The saving design's own files, which the browser's storage may replace.
                         let own = std::rc::Rc::<std::cell::RefCell<Vec<String>>>::default();
                         let mut services = if !launch.persists() { Services::default() } else { Services {
@@ -2064,6 +2065,9 @@ mod web {
                                     SaveTarget::Download => Box::pin(std::future::ready(Some(format!("{}{name}", files::DOWNLOADS)))),
                                 }
                             })),
+                            // Where no save dialog asks for the name, the app's own window does.
+                            stored_file: (!disk::supported())
+                                .then(|| Box::new(move |name: &str| files::stored_file(&namer, name)) as Box<dyn Fn(&str) -> solidcraft_ui_egui::save_name::Stored>),
                             persist_design: Some(Box::new(move |path, bytes| files::persist_design(&writer, path, bytes))),
                             // A recent design on the disk, from an earlier session, opens by asking
                             // the browser for its remembered file.
