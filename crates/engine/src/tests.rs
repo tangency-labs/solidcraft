@@ -3341,6 +3341,7 @@ mod boundary_network_on_a_face_saved;
 mod chamfer_beside_a_seam_saved;
 mod chamfer_beside_round_faces;
 mod chamfer_foot_v_top_saved;
+mod chamfer_groove_chain_saved;
 mod chamfer_hair_past_step_saved;
 mod chamfer_on_a_shelled_rings_open_end;
 mod chamfer_open_rim_saved;
