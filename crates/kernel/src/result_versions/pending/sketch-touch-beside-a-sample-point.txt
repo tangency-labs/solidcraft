@@ -1,0 +1,1 @@
+sketch: a circle or arc that only touches an ellipse, spline or conic next to a point the curve is sampled at keeps the areas on both sides, where they were lost before (#43948)
