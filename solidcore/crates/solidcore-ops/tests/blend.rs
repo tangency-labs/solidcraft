@@ -26331,6 +26331,158 @@ fn assert_tangent_runouts(record: &Record, count: usize) {
     assert_eq!(tips, count, "one triangular runout at each slot mouth");
 }
 
+/// A plate with a wall across its back half, both cut off by one side of a slot (the plane x = 0,
+/// the part on its `hand` side), and the wall's upright edge there rounded by `upright`. The plate's
+/// top z = 0 narrows to a point between the slot's rim and the foot of that round. The wall's front
+/// is the plane y = `lean` z: at `lean` -3/4 it hangs over the plate, at 3/4 it leans back.
+fn rounded_slot_mouth(upright: f64, lean: f64, hand: f64) -> Body {
+    let corners = [
+        [-20.0, -10.0],
+        [20.0, -10.0],
+        [20.0, 10.0],
+        [10.0 * lean, 10.0],
+        [0.0, 0.0],
+        [-20.0, 0.0],
+    ];
+    let profile: Vec<Curve> = (0..corners.len())
+        .map(|i| {
+            let [a, b] = [corners[i], corners[(i + 1) % corners.len()]];
+            Curve::Line {
+                start: [0.0, a[0], a[1]],
+                end: [0.0, b[0], b[1]],
+            }
+        })
+        .collect();
+    let along = [hand, 0.0, 0.0];
+    let b = extrude(&profile, along, 20.0, 0.0, DraftCorner::default(), true).unwrap();
+    let edge = edge_at(&b, [0.0, 5.0 * lean, 5.0]);
+    blend(&b, Blend::Round, &[edge], &[upright], &[], Corners::Filled).unwrap();
+    b
+}
+
+/// What a round of `r` on the rim of [`rounded_slot_mouth`] takes off, `r` past `upright`. At `u`
+/// from the slot's side its section is `r - sqrt(r^2 - (r - u)^2)` deep. It runs from the plate's
+/// front, 20 before the wall's foot, to the wall's front run on below the plate's top, `lean` z
+/// further at the depth z, and to the wall's rounded corner, which stands
+/// `upright - sqrt(upright^2 - (upright - u)^2)` further back square to the front. The section's
+/// area is `(1 - pi / 4) r^2` and its moment about the top `(5 / 6 - pi / 4) r^3`. The corner's part is
+/// Simpson's rule in `s`, `u = s^2`, which takes the roots' infinite slope at `u = 0` out.
+fn slot_rim_round_takes_off(upright: f64, lean: f64, r: f64) -> f64 {
+    let arc = |radius: f64, u: f64| radius - det::sqrt((2.0 * radius - u) * u);
+    let n = 2000;
+    let step = det::sqrt(upright) / f64::from(n);
+    let corner: f64 = (0..=n)
+        .map(|i| {
+            let s = step * f64::from(i);
+            let weight = match i {
+                i if i == 0 || i == n => 1.0,
+                i if i % 2 == 1 => 4.0,
+                _ => 2.0,
+            };
+            weight * arc(r, s * s) * arc(upright, s * s) * 2.0 * s
+        })
+        .sum::<f64>()
+        * step
+        / 3.0;
+    let square = det::sqrt(1.0 + lean * lean);
+    20.0 * (1.0 - PI / 4.0) * r * r - lean * (5.0 / 6.0 - PI / 4.0) * r * r * r + corner * square
+}
+
+/// How many cylinders of radius `r` a body's faces lie on, by face.
+fn faces_on_cylinders_of(record: &Record, r: f64) -> usize {
+    use solidcore_record::brep::Surface;
+
+    let on =
+        |s: &Surface| matches!(s, Surface::Cylinder { radius, .. } if (radius - r).abs() < 1e-9);
+    record.faces.iter().filter(|f| on(&f.surface)).count()
+}
+
+fn faces_edges_vertices(record: &Record) -> (usize, usize, usize) {
+    (
+        record.faces.len(),
+        record.edges.len(),
+        record.vertices.len(),
+    )
+}
+
+/// tangency-labs/solidcore#3750: the rim of a slot rounded alone, wider than the round of the wall's
+/// upright edge its end stands on. The round's line on the plate passes the foot of the upright's
+/// round and ends on the wall's foot, so its end lies on the upright's round and then on the wall.
+/// The rim and the foot of the upright's round are gone, and the only new face is the round's own.
+#[test]
+fn a_slot_rim_round_ends_on_the_upright_s_round_and_then_on_the_wall() {
+    rig_fixes();
+    for (upright, r) in [(2.0, 2.1), (2.0, 3.0), (0.5, 2.0)] {
+        for lean in [-0.75, 0.0, 0.75] {
+            for hand in [-1.0, 1.0] {
+                let what = format!("upright {upright} r {r} lean {lean} hand {hand}");
+                let b = rounded_slot_mouth(upright, lean, hand);
+                let before = volume(&b);
+                assert_eq!(faces_edges_vertices(&b.to_record().unwrap().0), (9, 21, 14));
+                let rim = edge_at(&b, [0.0, -10.0, 0.0]);
+                let out = blend(&b, Blend::Round, &[rim], &[r], &[], Corners::Filled);
+                assert_eq!(out.expect(&what).dropped, [false]);
+                assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{what}");
+                let record = b.to_record().unwrap().0;
+                assert_eq!(record.shells.len(), 1, "{what}");
+                assert_eq!(faces_edges_vertices(&record), (10, 24, 16), "{what}");
+                assert_eq!(faces_on_cylinders_of(&record, r), 1, "{what}");
+                assert_eq!(faces_on_cylinders_of(&record, upright), 1, "{what}");
+                let removed = before - volume(&b);
+                let expected = slot_rim_round_takes_off(upright, lean, r);
+                assert!(
+                    (removed - expected).abs() < 1e-7 * expected,
+                    "{what}: took {removed}, expected {expected}"
+                );
+            }
+        }
+    }
+}
+
+/// tangency-labs/solidcore#3750: the rim's round and the round along the foot of the wall and of the
+/// upright's round, in one step, the rim's wide enough to pass the upright's round. The foot's
+/// round runs over the rim's round along the wall, then along the upright's round, and fades to a
+/// point on the slot's side: three faces. Nothing is left of the foot of the upright's round.
+///
+/// The fill expected is the quadrature of the ball's sections along its centre's path: on the
+/// wall and the plate a straight run of `20 - r`, then `r` from both the wall (or the upright's
+/// round) and the rim's round, each section from the ball out to the nearer of the two, with the
+/// path's curvature.
+#[test]
+fn a_foot_round_follows_a_slot_rim_round_that_ends_on_the_wall() {
+    rig_fixes();
+    let half = det::sqrt(0.5);
+    for (upright, r, fill) in [
+        (2.0, 2.5, 25.6115),
+        (2.0, 3.0, 36.7536),
+        (2.0, 4.0, 65.0279),
+        (0.5, 2.0, 16.9030),
+    ] {
+        for hand in [-1.0, 1.0] {
+            let what = format!("upright {upright} r {r} hand {hand}");
+            let b = rounded_slot_mouth(upright, 0.0, hand);
+            let before = volume(&b);
+            let on_foot = upright * (1.0 - half);
+            let picked = [
+                edge_at(&b, [0.0, -10.0, 0.0]),
+                edge_at(&b, [hand * on_foot, on_foot, 0.0]),
+                edge_at(&b, [hand * 11.0, 0.0, 0.0]),
+            ];
+            let out = blend(&b, Blend::Round, &picked, &[r], &[], Corners::Filled);
+            assert_eq!(out.expect(&what).dropped, [false, true, false], "{what}");
+            assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{what}");
+            let record = b.to_record().unwrap().0;
+            assert_eq!(record.shells.len(), 1, "{what}");
+            assert_eq!(faces_edges_vertices(&record), (13, 30, 19), "{what}");
+            let filled = volume(&b) - before + slot_rim_round_takes_off(upright, 0.0, r);
+            assert!(
+                (filled - fill).abs() < 2e-5 * fill,
+                "{what}: filled {filled}, expected {fill}"
+            );
+        }
+    }
+}
+
 /// At r 0.1 each rim round ends on the rounded foot itself. The wall foot
 /// continues past the slots to the sides of the plate. Rounding those sides
 /// before the foot folds the balls at the far ends of the wall.
