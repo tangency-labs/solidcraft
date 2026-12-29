@@ -536,6 +536,23 @@ fn eval_can_list_timeline_warnings_and_fail_on_them() {
     let (status, _, stderr) = eval("eval", "both.sc", &["--fail-on-warnings", "--quiet"]);
     assert_eq!(status, Some(1), "{stderr}");
     assert!(stderr.contains("1 timeline feature(s) failed") && stderr.contains("have a warning"), "{stderr}");
+
+    // Nor does a missing font: the warnings of the other features are listed beside it.
+    let font = dir.0.join("Label.ttf");
+    std::fs::copy(concat!(env!("CARGO_MANIFEST_DIR"), "/../../crates/look/fonts/ibm-plex-mono/IBMPlexMono-Regular.ttf"), &font).unwrap();
+    let label = [
+        json!({"command": "parameters.add", "params": {"name": "rev", "expression": "R0", "unit": "text"}}),
+        json!({"command": "sketch.create", "params": {"plane": "XY", "name": "Label"}}),
+        json!({"command": "sketch.text", "params": {"text_expression": "rev", "at": [0, 0], "height": 10, "font": "Label.ttf"}}),
+        json!({"command": "sketch.finish", "params": {}}),
+    ];
+    save("fonts.sc", json!([&[plate, apart(40)][..], &label].concat()));
+    std::fs::remove_file(font).unwrap();
+    let (status, _, stderr) = eval("eval", "fonts.sc", &["--fail-on-missing-fonts", "--fail-on-warnings", "--quiet", "--param", "rev=R1"]);
+    assert_eq!(status, Some(1), "{stderr}");
+    assert!(stderr.contains("Box2: the joined piece doesn't touch") && stderr.contains("(--fail-on-missing-fonts)"), "{stderr}");
+    let (_, _, stderr) = eval("eval", "fonts.sc", &["--fail-on-missing-fonts", "--quiet", "--param", "rev=R1"]);
+    assert!(!stderr.contains("Box2") && stderr.contains("(--fail-on-missing-fonts)"), "{stderr}");
 }
 
 #[test]

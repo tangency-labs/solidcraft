@@ -2140,7 +2140,12 @@ fn cmd_eval(args: &[String]) -> Result<(), String> {
     if json_out.is_some() || !args.iter().any(|a| a == "--quiet") {
         print_json(&out, json_out)?;
     }
-    check_sketch_fonts(&s, args)?;
+    // Asked to list the warnings too, a missing font doesn't end it before they are listed.
+    let list_warnings = args.iter().any(|a| a == "--fail-on-warnings");
+    let fonts = match check_sketch_fonts(&s, args) {
+        Err(e) if !list_warnings => return Err(e),
+        fonts => fonts.err(),
+    };
     // The report shows a failing feature in `timeline[].error` and a body the kernel can't measure
     // in `bodies[].error`; the exit status says so too, as `run`'s does, so a script that checks
     // only the status doesn't take a broken rebuild for a good one. `--allow-errors` keeps status 0
@@ -2149,8 +2154,9 @@ fn cmd_eval(args: &[String]) -> Result<(), String> {
     // design with both a failing feature and an unmeasurable body names both: neither one is
     // hidden behind the other (#25833 review).
     let mut problems = if args.iter().any(|a| a == "--allow-errors") { Vec::new() } else { eval_problems(&s, &m) };
-    if args.iter().any(|a| a == "--fail-on-warnings") {
+    if list_warnings {
         problems.extend(warnings_ok(&out["timeline"]).err());
+        problems.extend(fonts);
     }
     if problems.is_empty() { Ok(()) } else { Err(problems.join("\n")) }
 }
