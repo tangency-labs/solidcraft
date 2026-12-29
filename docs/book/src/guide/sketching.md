@@ -288,7 +288,9 @@ click choosing the desired preview. A common tangent takes two circles/arcs and 
 the solution. Contacts outside an arc's drawn sweep are excluded. With the Sketch Palette's Line
 Type at Infinite it is an infinite line; with any other type it is a segment of that type that
 ends at the two touching points and follows them as the curves change (`bounded` in a command
-call). A tangent at a curve point takes a circle/arc and a contact point, or an endpoint of an
+call). With Preferences › Sketch › **Classic construction line tools** on, the Line Type leaves this
+tool alone and the line is always infinite. Like any point held on an arc, an end stays on the arc's
+circle when the arc is shortened past it later. A tangent at a curve point takes a circle/arc and a contact point, or an endpoint of an
 open spline or conic. Interior free-form contacts and ellipse tangents are not supported by these
 tools yet. A bisector takes two intersecting straight lines; click near the desired one of the
 two preview lines. Parallel or coincident references have no unique angle bisector and are

@@ -93,6 +93,12 @@ impl ConstructionLine {
     fn distance(self, p: Vec2) -> f64 {
         (p - self.start).cross(self.direction).abs()
     }
+
+    /// The two ends of a `bounded` common tangent. None where the two curves touch each other: the
+    /// tangent there touches both at one point and has no length.
+    fn touching_points(self) -> Option<(Vec2, Vec2)> {
+        self.contact.filter(|end| !cad_geom::edge_ends::same_place(self.start, *end, CONNECT_TOL)).map(|end| (self.start, end))
+    }
 }
 
 /// The methods that take a `length`: the ones whose line starts at `at` with a known direction.
@@ -352,7 +358,8 @@ pub fn construction_line_solutions(sk: &Sketch, p: &Value, mode: &str) -> Result
     Ok(out)
 }
 
-/// Which preview solution a click selects. Equal distances keep the deterministic first one.
+/// Which preview solution a click selects. Equal distances keep the deterministic first one. A click
+/// for a `bounded` tangent passes over one without length, which can't be made.
 pub fn construction_line_choice(lines: &[ConstructionLine], p: &Value) -> Result<usize> {
     if let Some(v) = p.get("solution") {
         let i = v.as_u64().and_then(|i| usize::try_from(i).ok()).filter(|i| *i < lines.len());
@@ -360,9 +367,13 @@ pub fn construction_line_choice(lines: &[ConstructionLine], p: &Value) -> Result
     }
     if let Some(near) = p.get("near") {
         let near = vec2(near).ok_or_else(|| bad(CMD, "`near` must be a finite point"))?;
+        let bounded = p.get("bounded").and_then(Value::as_bool).unwrap_or(false);
+        let has_length = |line: &ConstructionLine| line.touching_points().is_some();
+        let skip = bounded && lines.iter().any(has_length);
         return lines
             .iter()
             .enumerate()
+            .filter(|(_, line)| !skip || has_length(line))
             .min_by(|(_, a), (_, b)| a.distance(near).total_cmp(&b.distance(near)))
             .map(|(i, _)| i)
             .ok_or_else(|| bad(CMD, "there are no solutions"));
@@ -480,15 +491,12 @@ fn run(s: &mut Session, p: &Value, default_mode: &str) -> Result<Value> {
             at.idx()
         };
         let near = p.get("near").and_then(vec2);
-        let (start, end) = match (&length, chosen.contact) {
-            (Some((_, value)), _) => construction_segment(*chosen, *value, near),
-            (None, Some(contact)) if bounded => {
-                if contact.dist(chosen.start) < CONNECT_TOL {
-                    return Err(bad(CMD, "the two curves touch each other there, so the tangent has no length between them"));
-                }
-                (chosen.start, contact)
-            }
-            _ => (chosen.start, through.as_ref().map_or(chosen.start + chosen.direction * 10.0, |q| q.pos())),
+        let (start, end) = match &length {
+            Some((_, value)) => construction_segment(*chosen, *value, near),
+            None if bounded => chosen
+                .touching_points()
+                .ok_or_else(|| bad(CMD, "the two curves touch each other there, so the tangent has no length between them"))?,
+            None => (chosen.start, through.as_ref().map_or(chosen.start + chosen.direction * 10.0, |q| q.pos())),
         };
         let l = sk.add_line(start, end, start_ref, through.as_ref().and_then(|q| q.idx()), None)?;
         if let Some(c) = sk.curves.get_mut(l) {
