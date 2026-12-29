@@ -76,7 +76,7 @@ pub(crate) fn evaluate(
     let plane = square_to_axes(&doc.resolve_plane_in(vals, &framed, 0, f.component, Some(st))?);
     let normal = plane.normal();
     let pull = match inputs.pull {
-        Some(d) => crate::document::unit_direction(d.0).ok_or_else(|| refused("the pull needs a direction"))?,
+        Some(d) => crate::unit_direction(d.0).ok_or_else(|| refused("the pull needs a direction"))?,
         None => normal,
     };
     let pull = if inputs.flip { -pull } else { pull };
