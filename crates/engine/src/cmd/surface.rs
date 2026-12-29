@@ -17332,45 +17332,70 @@ mod tests {
             }
         }
 
-        /// The ring's edge at g1 and g2 to closed curves whose middles lie right above its own, or
-        /// nearly: a hexagon with corners at 70, whose sides stand 60.6 out, an ellipse of 80 x 50, and
+        /// The ring's edge at `g` to a closed curve `what` whose middle lies right above its own, or
+        /// nearly: a hexagon with corners at 70, whose sides stand 60.6 out, an ellipse of 80 x 50, or
         /// a spline. One direction for the whole edge is then square to the ring, or nearly. A hexagon's
         /// corners are rounded, and that is said.
+        fn leaves_outward_below(g: &str, what: &str) {
+            let (mut s, edge) = ring(HOME);
+            let (section, drawn) = if what == "spline" {
+                let p = [[0.0, 60.0], [65.0, 5.0], [5.0, -70.0], [-60.0, -5.0]];
+                (spline(&mut s, HOME, &p, true), p.map(|[x, y]| [x, y, 20.0]).to_vec())
+            } else {
+                run(&mut s, "sketch.create", json!({"plane": HOME.plane(20.0), "name": "Drawn"}));
+                let drawn = if what == "hexagon" {
+                    let corners: Vec<[f64; 2]> =
+                        (0..6).map(|i| f64::from(i * 60).to_radians()).map(|a| [70.0 * a.det_cos(), 70.0 * a.det_sin()]).collect();
+                    run(&mut s, "sketch.line", json!({"points": corners, "closed": true}));
+                    // the middles of its sides
+                    (0..6)
+                        .map(|i| f64::from(i * 60 + 30).to_radians())
+                        .map(|a| (a, 70.0 * 0.75f64.sqrt()))
+                        .map(|(a, r)| [r * a.det_cos(), r * a.det_sin(), 20.0])
+                        .collect()
+                } else {
+                    run(&mut s, "sketch.ellipse", json!({"center": [0, 0], "major": [80, 0], "minor_radius": 50}));
+                    vec![[80.0, 0.0, 20.0], [0.0, 50.0, 20.0], [-80.0, 0.0, 20.0], [0.0, -50.0, 20.0]]
+                };
+                run(&mut s, "sketch.finish", json!({}));
+                (json!({"sketch": "Drawn"}), drawn)
+            };
+            let what = format!("{g}, {what}");
+            let reply = loft(&mut s, [&edge, &section], [g, "g0"]).unwrap_or_else(|e| panic!("{what}: {e}"));
+            let warned = reply["warning"].as_str().is_some_and(|w| w.contains("corners"));
+            assert_eq!(warned, what.contains("hexagon"), "{what}: {reply}");
+            check(&s, HOME, &drawn, true, &what);
+            sews(s, g);
+        }
+
         #[test]
-        fn a_tangent_end_leaves_a_round_edge_outward_below_a_curve_right_above_it() {
-            for g in ["g1", "g2"] {
-                for what in ["hexagon", "ellipse", "spline"] {
-                    let (mut s, edge) = ring(HOME);
-                    let (section, drawn) = if what == "spline" {
-                        let p = [[0.0, 60.0], [65.0, 5.0], [5.0, -70.0], [-60.0, -5.0]];
-                        (spline(&mut s, HOME, &p, true), p.map(|[x, y]| [x, y, 20.0]).to_vec())
-                    } else {
-                        run(&mut s, "sketch.create", json!({"plane": HOME.plane(20.0), "name": "Drawn"}));
-                        let drawn = if what == "hexagon" {
-                            let corners: Vec<[f64; 2]> =
-                                (0..6).map(|i| f64::from(i * 60).to_radians()).map(|a| [70.0 * a.det_cos(), 70.0 * a.det_sin()]).collect();
-                            run(&mut s, "sketch.line", json!({"points": corners, "closed": true}));
-                            // the middles of its sides
-                            (0..6)
-                                .map(|i| f64::from(i * 60 + 30).to_radians())
-                                .map(|a| (a, 70.0 * 0.75f64.sqrt()))
-                                .map(|(a, r)| [r * a.det_cos(), r * a.det_sin(), 20.0])
-                                .collect()
-                        } else {
-                            run(&mut s, "sketch.ellipse", json!({"center": [0, 0], "major": [80, 0], "minor_radius": 50}));
-                            vec![[80.0, 0.0, 20.0], [0.0, 50.0, 20.0], [-80.0, 0.0, 20.0], [0.0, -50.0, 20.0]]
-                        };
-                        run(&mut s, "sketch.finish", json!({}));
-                        (json!({"sketch": "Drawn"}), drawn)
-                    };
-                    let what = format!("{g}, {what}");
-                    let reply = loft(&mut s, [&edge, &section], [g, "g0"]).unwrap_or_else(|e| panic!("{what}: {e}"));
-                    let warned = reply["warning"].as_str().is_some_and(|w| w.contains("corners"));
-                    assert_eq!(warned, what.contains("hexagon"), "{what}: {reply}");
-                    check(&s, HOME, &drawn, true, &what);
-                    sews(s, g);
-                }
-            }
+        fn a_g1_end_leaves_a_round_edge_outward_below_a_hexagon_right_above_it() {
+            leaves_outward_below("g1", "hexagon");
+        }
+
+        #[test]
+        fn a_g2_end_leaves_a_round_edge_outward_below_a_hexagon_right_above_it() {
+            leaves_outward_below("g2", "hexagon");
+        }
+
+        #[test]
+        fn a_g1_end_leaves_a_round_edge_outward_below_an_ellipse_right_above_it() {
+            leaves_outward_below("g1", "ellipse");
+        }
+
+        #[test]
+        fn a_g2_end_leaves_a_round_edge_outward_below_an_ellipse_right_above_it() {
+            leaves_outward_below("g2", "ellipse");
+        }
+
+        #[test]
+        fn a_g1_end_leaves_a_round_edge_outward_below_a_spline_right_above_it() {
+            leaves_outward_below("g1", "spline");
+        }
+
+        #[test]
+        fn a_g2_end_leaves_a_round_edge_outward_below_a_spline_right_above_it() {
+            leaves_outward_below("g2", "spline");
         }
 
         /// `loft-to-a-round-edge-folded.sc`, saved by a build of the scx port that left the ring's edge
