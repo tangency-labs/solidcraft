@@ -1451,6 +1451,13 @@ impl Reading {
                         self.note(IssueKind::File, None, 0, w.to_string());
                     }
                 }
+                // Open shells beside closed ones: each is a body, and how the closed ones lie wasn't looked at.
+                scx_step::ImportWarning::ClosedShellsApart { shells, .. } => {
+                    let said = format!(
+                        "a surface model of the file has open surfaces beside {shells} closed ones: each was imported as a body of its own, without a check whether one lies inside another. If one was meant as a hollow, cut it out with Combine"
+                    );
+                    self.note(IssueKind::File, None, 0, said);
+                }
                 scx_step::ImportWarning::Protocol(doubt) => self.note(IssueKind::File, None, 0, doubt.to_string()),
                 scx_step::ImportWarning::SeveralUncertainties { representation } => self.note(
                     IssueKind::File,
@@ -1803,6 +1810,17 @@ fn unsettled(notes: &[scx_step::Note]) -> usize {
     faces.len()
 }
 
+/// What is said of the closed shells that may be hollows ([`scx_step::Note::ClosedShellWithin`]), after their number.
+const MAY_BE_HOLLOWS: &str = "closed shells lie in or against another, and the file does not say whether they are hollows: each was read as solid, \
+     so this body may hold the same space twice, check its shape and volume";
+
+/// How many closed shells of `notes` were read as solids though they may be hollows.
+fn may_be_hollows(notes: &[scx_step::Note]) -> usize {
+    let shells: HashSet<u64> =
+        notes.iter().filter_map(|n| if let scx_step::Note::ClosedShellWithin { shell, .. } = n { Some(*shell) } else { None }).collect();
+    shells.len()
+}
+
 /// What the build of `b` changed in the file's data, in words, each kind once with its count.
 /// Left unsaid: what reads the file as written (a surface recognized as the quadric it is, a
 /// spline patch continued to its edges, a pcurve fitted within the edge's accuracy, a shell
@@ -1856,6 +1874,7 @@ fn notes_said(b: &scx_step::Built) -> Vec<String> {
         }
     };
     say(unsettled(&b.notes), POSSIBLY_WRONG);
+    say(may_be_hollows(&b.notes), MAY_BE_HOLLOWS);
     say(faces, "faces turned over: their loops disagree with their same_sense");
     say(edges, "edges turned: their vertices disagree with their same_sense");
     say(loops, "faces whose loops touch at a vertex joined into one loop");

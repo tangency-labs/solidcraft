@@ -3686,6 +3686,54 @@ fn thigh() -> String {
     t
 }
 
+/// The unit cube of [`cube_entities`] as a block from -1 to 3 each way around it, its entities
+/// numbered 10,000 higher, so its closed shell is #10100.
+fn block_around_the_cube() -> String {
+    cube_entities()
+        .lines()
+        .map(|line| {
+            let line = if line.contains("=CARTESIAN_POINT(") {
+                line.replace("(0.", "(-1.").replace(",0.", ",-1.").replace("1.", "3.").replace("-3.", "-1.")
+            } else {
+                line.into()
+            };
+            let mut parts = line.split('#');
+            let mut out = parts.next().unwrap_or_default().to_string();
+            for part in parts {
+                let digits = part.find(|c: char| !c.is_ascii_digit()).unwrap_or(part.len());
+                out += &format!("#{}{}", part[..digits].parse::<u64>().unwrap() + 10_000, &part[digits..]);
+            }
+            out + "\n"
+        })
+        .collect()
+}
+
+/// A surface model of two closed shells, a unit cube in a block of 4 mm, both facing out: the file
+/// does not say that the cube is a hollow. scx reads each as solid (`ClosedShellWithin`), so
+/// the space of the cube counts twice, and the import says that the body may be wrong. With an open
+/// shell beside them nothing was looked at (`ClosedShellsApart`): three bodies come in, and the
+/// import says that too.
+#[test]
+fn closed_shells_that_may_be_hollows_are_said() {
+    let file = |listed: &str, sheet: &str| {
+        let mut t = String::from(HEAD) + &cube_entities() + &block_around_the_cube() + sheet;
+        t += &format!("#110=SHELL_BASED_SURFACE_MODEL('Nested',({listed}));\n");
+        t += &context(20, "(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.))");
+        t + "#60=MANIFOLD_SURFACE_SHAPE_REPRESENTATION('',(#110),#20);\n" + TAIL
+    };
+    let said = |t: &str, words: &str| {
+        let imp = step_import(t).unwrap();
+        assert_eq!(imp.warnings.iter().filter(|w| w.contains(words)).count(), 1, "{:?}", imp.warnings);
+        imp.bodies.iter().filter(|b| b.closed).map(|b| measure(&b.body).unwrap().volume).sum::<f64>()
+    };
+    let within = said(&file("#10100,#100", ""), "may hold the same space twice");
+    assert!(rel(within, 64.0 + 1.0) < 1e-9, "{within}");
+
+    let sheet = thigh().lines().filter(|l| !l.starts_with("#110=")).map(|l| format!("{l}\n")).collect::<String>();
+    let apart = said(&file("#10100,#100,#130", &sheet), "open surfaces beside 2 closed ones");
+    assert!(rel(apart, 64.0 + 1.0) < 1e-9, "{apart}");
+}
+
 /// A part whose shape is a surface model of a closed shell and an open one, placed twice in an
 /// assembly (the second turned 90° about z and moved 100 mm along x): each instance has both
 /// bodies, the solid first, where the assembly puts it, on the model's layer, in its colour and

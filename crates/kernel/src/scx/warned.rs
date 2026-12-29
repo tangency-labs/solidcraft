@@ -141,6 +141,12 @@ fn words(what: &str, on: Option<&Body>, w: &Warning, sites: &mut Vec<Site>) -> S
             let by = by.map_or_else(String::new, |by| format!(" by {} mm", trimmed_mm(by.mm())));
             format!("the {what} runs on past the end of its edge at {}{by}, to the wall that stands there", corner(on, end, sites))
         }
+        // The part of the face behind the wall stays as it was (scx PF11166, D193).
+        WarningKind::BlendStoppedAtEnd { end, face: f, by } => {
+            let place = corner(on, end, sites);
+            let goes_on = by.map_or_else(|| "may go on past it".to_string(), |by| format!("goes on {} mm past it", trimmed_mm(by.mm())));
+            format!("the {what} stops at the end of its edge at {place}: {} {goes_on} behind the wall there, and that part stays as it was", numbered(on, f, sites))
+        }
         WarningKind::RailEndMoved { on: p, .. } => {
             format!("the {what}: a tip thinner than the model's resolution was left out at {}", at(p, sites))
         }
@@ -166,6 +172,12 @@ fn words(what: &str, on: Option<&Body>, w: &Warning, sites: &mut Vec<Site>) -> S
             let corner = solidcraft_values::numbering::shown(corner);
             format!(
                 "the {what} is not mitred at corner {corner} of its path: its two sides run into each other there, because the bend beside the corner leaves no room for a mitre"
+            )
+        }
+        WarningKind::CornerCutFlat { corner } => {
+            let corner = solidcraft_values::numbering::shown(corner);
+            format!(
+                "the {what} is cut flat at corner {corner} of its path, where an arc beside the corner bends out of its plane: some of the {what} near the inside of the corner may be missing"
             )
         }
         WarningKind::DraftStraightened { tilt } => {
@@ -272,6 +284,12 @@ fn words(what: &str, on: Option<&Body>, w: &Warning, sites: &mut Vec<Site>) -> S
         WarningKind::EndRunsOnUnread => format!(
             "could not check whether the {what} takes {} on past the end of a face beside it: look at its ends",
             face(on, w.entity, sites)
+        ),
+        // A turn saved before the choice between the two (scx PF11756, decision 248).
+        WarningKind::CutIntoPlate { plate } => format!(
+            "the {what}: {} now goes below {}, the face its block stands on, and cuts into it",
+            face(on, w.entity, sites),
+            numbered(on, plate, sites)
         ),
         // The quiet ones, and what a later scx adds.
         other => {
