@@ -11,7 +11,9 @@ use solidcraft_kernel_api::op_values::{
 };
 use solidcraft_kernel_api::picks::EdgeSought;
 use solidcraft_kernel_api::record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
-use solidcraft_kernel_api::{BoolOp, ChamferSide, Continuity, DomeShape, DraftCorner, FilletTurn, FirstFace, Mesh, RailFit, TrimKeep};
+use solidcraft_kernel_api::{
+    BoolOp, ChamferSide, Continuity, DomeShape, DraftCorner, FilletTurn, FirstFace, FurtherSide, Mesh, RailFit, ShortSides, TrimKeep,
+};
 
 use super::body::{Body, SplitTool, refused};
 use super::unanswered;
@@ -263,7 +265,14 @@ pub fn loft_to_point(_plane: &Plane, _lp: &Loop2, _apex: Vec3) -> Result<Body> {
 ///
 /// # Errors
 /// Always, in the stub build.
-pub fn loft_sections_to_point(_sections: &[(Plane, Loop2)], _joins: &[bool], _apex: Vec3, _rails: &[Vec<Vec3>], _fit: RailFit) -> Result<Body> {
+pub fn loft_sections_to_point(
+    _sections: &[(Plane, Loop2)],
+    _joins: &[bool],
+    _apex: Vec3,
+    _rails: &[Vec<Vec3>],
+    _fit: RailFit,
+    _point_first: bool,
+) -> Result<Body> {
     refused("loft through sections to a point")
 }
 
@@ -1614,11 +1623,19 @@ pub fn mutual_trim(_a: &Body, _b: &Body, _keep_a: TrimKeep, _keep_b: TrimKeep, _
     refused("mutual trim")
 }
 
-/// [`mutual_trim`], saying which surface had a side left short.
+/// [`mutual_trim`] with a surface that stops short extended at `sides`, and what came of its
+/// further sides.
 ///
 /// # Errors
 /// Always, in the stub build.
-pub fn mutual_trim_noted(_a: &Body, _b: &Body, _keep_a: TrimKeep, _keep_b: TrimKeep, _extend: bool) -> Result<(Body, Body, [bool; 2])> {
+pub fn mutual_trim_noted(
+    _a: &Body,
+    _b: &Body,
+    _keep_a: TrimKeep,
+    _keep_b: TrimKeep,
+    _extend: bool,
+    _sides: ShortSides,
+) -> Result<(Body, Body, Vec<FurtherSide>)> {
     refused("mutual trim")
 }
 
@@ -1633,7 +1650,8 @@ pub fn mutual_trim_part(
     _keep: TrimKeep,
     _keep_tool: TrimKeep,
     _extend: bool,
-) -> Result<(Body, bool, [bool; 2])> {
+    _sides: ShortSides,
+) -> Result<(Body, bool, Vec<FurtherSide>)> {
     refused("mutual trim")
 }
 
@@ -1641,7 +1659,29 @@ pub fn mutual_trim_part(
 ///
 /// # Errors
 /// Always, in the stub build.
-pub fn extended_to_meet(_a: &Body, _b: &Body, _keep_a: TrimKeep, _keep_b: TrimKeep) -> Result<([Option<Body>; 2], [bool; 2])> {
+pub fn extended_to_meet(
+    _a: &Body,
+    _b: &Body,
+    _keep_a: TrimKeep,
+    _keep_b: TrimKeep,
+    _sides: ShortSides,
+) -> Result<([Option<Body>; 2], Vec<FurtherSide>)> {
+    refused("mutual trim")
+}
+
+/// The further ends of a surface that would come down on another.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn further_ends(_sheet: &Body, _drawn: &Body, _other: &Body) -> Result<Vec<Body>> {
+    refused("mutual trim")
+}
+
+/// What the cuts kept of two surfaces, extended at the ends short of each other.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn kept_ends_to_meet(_a: [&Body; 3], _b: [&Body; 3]) -> Result<([Option<(Body, bool)>; 2], Vec<FurtherSide>)> {
     refused("mutual trim")
 }
 
@@ -1964,12 +2004,17 @@ pub fn meeting_edges(
 }
 
 /// A ruled surface along the picked edges, with the interior control points of free strips' far
-/// curves given.
+/// curves given, with what the caller may want to say about the strips.
 ///
 /// # Errors
 /// Always, in the stub build.
-pub fn ruled_surface_with(_body: &Body, _at: &[Vec3], _r: &solidcraft_kernel_api::op_values::Ruled, _handles: &[Option<Vec<Vec3>>]) -> Result<Body> {
-    refused("ruled surface with")
+pub fn ruled_surface_noted(
+    _body: &Body,
+    _at: &[Vec3],
+    _r: &solidcraft_kernel_api::op_values::Ruled,
+    _handles: &[Option<Vec<Vec3>>],
+) -> Result<(Body, Vec<crate::RuledNote>)> {
+    refused("ruled surface")
 }
 
 /// How far an extension goes, over the stub's body.
@@ -2277,6 +2322,14 @@ pub fn closed_loft(_sections: &[ClosedLoftSection<'_, Body>], _orders: [Continui
     refused("closed loft")
 }
 
+/// `loft_blend` in strips side by side along the sections, sewn into one surface.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn loft_blend_strips(_strips: &[Vec<Vec<Frame>>], _orders: [Continuity; 2], _crown: [f64; 2], _samples: usize) -> Result<Body> {
+    refused("loft blend strips")
+}
+
 /// `sweep_with` with each run of lines that carry on one another in a straight line one wall,
 /// and each run of free-form segments that `one_curve` says are pieces of one curve (the spans of
 /// one spline or ellipse) swept as that curve into one wall, as `extrude_whole_sides` makes an
@@ -2531,6 +2584,35 @@ pub mod loft_blend {
     /// Always, in the stub build.
     pub fn section_closes(_body: &Body, _edges: &[Vec3]) -> Result<bool> {
         refused("loft blend section closes")
+    }
+
+    /// The shares of an edge chain's length at which it passes from one face to the next.
+    ///
+    /// # Errors
+    /// Always, in the stub build.
+    pub fn face_breaks(_body: &Body, _edges: &[Vec3]) -> Result<Vec<f64>> {
+        refused("loft blend face breaks")
+    }
+
+    /// Where to cut the sections of a loft into strips: nowhere, in the stub build.
+    pub fn strip_parts(_breaks: [&[f64]; 2], turned: &[bool]) -> Vec<Vec<[f64; 2]>> {
+        turned.iter().map(|_| vec![[0.0, 1.0]]).collect()
+    }
+
+    /// [`section_frames`] on each of the parts of the chain.
+    ///
+    /// # Errors
+    /// Always, in the stub build.
+    pub fn section_frames_in_parts(_body: &Body, _edges: &[Vec3], _leave: Vec3, _stations: usize, _parts: &[[f64; 2]]) -> Result<Vec<Vec<Frame>>> {
+        refused("loft blend section frames")
+    }
+
+    /// [`section_positions`] on each of the parts of the chain.
+    ///
+    /// # Errors
+    /// Always, in the stub build.
+    pub fn section_positions_in_parts(_body: &Body, _edges: &[Vec3], _leave: Vec3, _stations: usize, _parts: &[[f64; 2]]) -> Result<Vec<Vec<Frame>>> {
+        refused("loft blend section positions")
     }
 }
 
@@ -2935,6 +3017,19 @@ pub fn extrude_to_next(_prism: &Body, _bodies: &[&Body], _along: Vec3) -> Result
     refused("the extrude To Next")
 }
 
+/// A straight wall run To Next: the solid between the planes of `wall`, its long sides leaning by
+/// `draft`, cut where each part of it first meets the material of `bodies`.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn wall_to_next(
+    _wall: &cad_geom::plane_geom::WallPlanes,
+    _draft: Option<(&Plane, Vec3, f64)>,
+    _bodies: &[&Body],
+) -> Result<(Body, Vec<cad_geom::plane_geom::WallFace>, ToNextEnd)> {
+    refused("the wall To Next")
+}
+
 /// A chamfer of a turned part's end: the revolved section cut from the body.
 ///
 /// # Errors
@@ -2995,7 +3090,14 @@ pub fn sewn_along_whole_edges(_sewn: &Body) -> Result<bool> {
 ///
 /// # Errors
 /// Always, in the stub build.
-pub fn faces_crossed_from(_solid: &Body, _sheet: &Body, _at: Vec3, _kept: Vec3, _extend: bool) -> Result<Option<Body>> {
+pub fn faces_crossed_from(
+    _solid: &Body,
+    _sheet: &Body,
+    _at: Vec3,
+    _kept: Vec3,
+    _extend: bool,
+    _sides: ShortSides,
+) -> Result<Option<(Body, Option<FurtherSide>)>> {
     refused("the faces a seam crosses")
 }
 

@@ -59,6 +59,7 @@ pub mod align;
 pub mod annotation;
 pub mod annotation_review;
 pub mod annotation_zone;
+pub mod annotation_zone_check;
 pub mod appearance;
 pub mod apps;
 pub mod assemble_mode;

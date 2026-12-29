@@ -1081,9 +1081,10 @@ fn dots_in_verbatim(rest: &str) -> bool {
     rest.split('\\').any(|name| !name.is_empty() && name.trim_end_matches(['.', ' ']).is_empty())
 }
 
-/// Whether a file or folder name is one Windows keeps for a device (`NUL`, `com1.txt`, `Con .x`).
+/// Whether a file or folder name is one Windows keeps for a device (`NUL`, `NUL:`, `com1.txt`,
+/// `Con .x`).
 pub(crate) fn device_name(name: &str) -> bool {
-    let stem = name.split('.').next().unwrap_or("").trim_end_matches([' ', '.']).to_uppercase();
+    let stem = name.split(['.', ':']).next().unwrap_or("").trim_end_matches([' ', '.']).to_uppercase();
     let numbered =
         |p: &str| stem.strip_prefix(p).is_some_and(|n| matches!(n, "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"));
     matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$") || numbered("COM") || numbered("LPT")
@@ -2741,6 +2742,9 @@ mod tests {
             ("COM1", Some(Remote::Device)),
             ("com1.txt.solidcraft", Some(Remote::Device)),
             ("LPT9.ttf", Some(Remote::Device)),
+            ("NUL:", Some(Remote::Device)),
+            ("com1:.solidcraft", Some(Remote::Device)),
+            (r"C:\work\Con :x.step", Some(Remote::Device)),
             (r"C:\work\aux.step", Some(Remote::Device)),
             ("parts/Con .solidcraft", Some(Remote::Device)),
             (r"\\?\C:\work\prn", Some(Remote::Device)),
@@ -2755,6 +2759,7 @@ mod tests {
             ("parts/plate.solidcraft", None),
             ("../parts/plate.solidcraft", None),
             ("console.solidcraft", None),
+            ("console:x.solidcraft", None),
             (r"C:\com10\x.solidcraft", None),
             (r"C:\work\..\part.solidcraft", None),
             ("C:/work/./part.solidcraft", None),

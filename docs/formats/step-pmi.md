@@ -51,7 +51,7 @@ The export is flat: for a design with components, list the bodies in `bodies`, o
 
 ## Reading it back
 
-`file.insert_step` or `doc.open` with `pmi: true` (in the app, **Include GD&T and dimensions** in the options asked when a STEP file is opened or inserted) reads the semantic PMI of a STEP file read by SolidCraft's own reader and adds it as model annotations on the bodies the import made, on a new annotation plane named `STEP PMI`, square to the front view. Each datum and frame box is put beside the point its leader ends at. The reply's `pmi` gives the plane, how many datums and frames came in, and one line in `not_read` for each record that did not, with the reason.
+`file.insert_step` or `doc.open` with `pmi: true` (in the app, **Include GD&T and dimensions** in the options asked when a STEP file is opened or inserted) reads the semantic PMI of a STEP file read by SolidCraft's own reader and adds it as model annotations on the bodies the import made. Each goes on the component of its body, on a new annotation plane of that component named `STEP PMI`, square to the component's front view, so each part of an assembly, and each file inserted, has its own datum A. With `flatten: true` all the bodies are on one component, which has one datum A: the file's first comes in, and another part's datum A, with the tolerances that name it, is listed in `not_read`. Each datum and frame box is put beside the point its leader ends at. The reply's `pmi` gives the plane (`planes` lists them all when several components have annotations), how many datums and frames came in, and one line in `not_read` for each record that did not, with the reason.
 
 The kernel reads every record in the table above (`solidcraft_kernel::step_read_pmi`). It finds a face by the `ADVANCED_FACE` the imported face came from (every piece of a face the import cut), a `VERTEX_POINT` by the one imported vertex at its point (within that vertex's tolerance), and an `EDGE_CURVE` by the imported edge whose faces came from the file faces it bounds, or, when several edges bound the same two faces (a D-cut shaft's flat), by the one that runs between its ends' vertices. What that does not decide is listed, never guessed. Lengths are read in the file's length unit and angles in its plane angle unit, SI or conversion based.
 
@@ -59,7 +59,7 @@ What comes in:
 
 | STEP records | Model annotation |
 |---|---|
-| `DATUM_FEATURE` and its `DATUM` | a datum with the same letters, on the first face or edge of the datum feature (any others are listed in `not_read`) |
+| `DATUM_FEATURE` and its `DATUM` | a datum with the same letters, on the first face or edge of the datum feature (any others are listed in `not_read`); the same letters again on that face or edge are the same datum |
 | `DIMENSIONAL_SIZE_WITH_DATUM_FEATURE` and its `DATUM` | a datum with the same letters, on the size's first face |
 | A geometric tolerance | a frame of the same characteristic (`COAXIALITY_TOLERANCE` as concentricity) on the first toleranced face or edge, with its zone value, a ⌀ zone, Ⓜ or Ⓛ on the zone, and its datum system's datums in order with their Ⓜ or Ⓛ |
 
@@ -72,7 +72,7 @@ A tolerance comes in as the file has it or not at all: without one of its condit
 - the angle a runout is measured at;
 - a frame of several rows (each row is listed) or another link to a second tolerance.
 
-Not brought in yet, each listed in `not_read`: dimensions (on the model they are plane dimensions on projected edges, and the file names no plane) of every kind, datum targets by their letter and number, datum features and tolerances on a group of other features, spherical zones (S⌀), annotations on a vertex or a centre, frames naming a datum that did not come in, and records whose faces or edges did not come in as one item of the imported bodies. Text notes get one line with their number, and so do callouts that are only drawn: a file whose PMI is only graphical gives that one line.
+Not brought in yet, each listed in `not_read`: dimensions (on the model they are plane dimensions on projected edges, and the file names no plane) of every kind, datum targets by their letter and number, datum features and tolerances on a group of other features, spherical zones (S⌀), annotations on a vertex or a centre, frames naming a datum that did not come in or that is on another component, and records whose faces or edges did not come in as one item of the imported bodies. Text notes get one line with their number, and so do callouts that are only drawn: a file whose PMI is only graphical gives that one line.
 
 A name from the file is cut to its first 60 characters in these lines. A datum with more letters than that is listed and not read, and so is a frame that names it.
 

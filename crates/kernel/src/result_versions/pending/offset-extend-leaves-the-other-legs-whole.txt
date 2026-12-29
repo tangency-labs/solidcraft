@@ -1,0 +1,1 @@
+offset: Surface Extend of an edge at an inside corner or between rounds, up to a plane or face that also crosses another part of the sheet, is refused where it cut that part off (#43244)

@@ -1,0 +1,1 @@
+offset: a flat side moved again, after a move that carried the round wall beside it on, meets that wall on its cylinder or cone, not on a straight run past its end (#41816, #41831)
