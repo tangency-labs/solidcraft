@@ -51444,7 +51444,7 @@ fn a_foot_round_beside_a_slot_ends_on_the_slots_near_side() {
         .unwrap()
     };
     // the slots' width, their end above the rib's top, the radius
-    let cases = [
+    let cases: [(f64, f64, f64); 13] = [
         (4.4, 0.001, 3.1),
         (4.4, 0.02, 3.1),
         (4.4, 0.05, 3.1),
