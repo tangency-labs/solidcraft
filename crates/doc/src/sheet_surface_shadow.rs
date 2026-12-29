@@ -1873,24 +1873,37 @@ pub(crate) mod tests {
         }
 
         /// A body another kernel holds, in the record's own indices, answering each query, exact
-        /// surface and exact curve as the record does; with `points` false, it gives no edge points,
-        /// and with `exports` false no record.
+        /// surface and exact curve as the record does, but for what `gives` leaves out.
         #[derive(Debug)]
         struct Held {
             body: Body,
             record: Brep,
-            points: bool,
-            exports: bool,
+            gives: Gives,
+        }
+
+        /// What the kernel holding a [`Held`] gives of it.
+        #[derive(Clone, Copy, Debug)]
+        pub(crate) struct Gives {
+            /// Points along its edges.
+            pub points: bool,
+            /// Where its vertices are.
+            pub vertices: bool,
+            /// Its record.
+            pub record: bool,
+        }
+
+        impl Gives {
+            pub(crate) const ALL: Gives = Gives { points: true, vertices: true, record: true };
         }
 
         /// `b` held by [`Held`]: the router asks its queries, not its record.
         pub(crate) fn hold(b: &Body, points: bool) -> Body {
-            Body::held(std::sync::Arc::new(Held { body: b.clone(), record: b.record().clone(), points, exports: true }))
+            hold_giving(b, Gives { points, ..Gives::ALL })
         }
 
-        /// [`hold`] in a kernel that gives no record of the body.
-        pub(crate) fn hold_without_record(b: &Body) -> Body {
-            Body::held(std::sync::Arc::new(Held { body: b.clone(), record: b.record().clone(), points: true, exports: false }))
+        /// `b` held by a kernel that gives only this of it.
+        pub(crate) fn hold_giving(b: &Body, gives: Gives) -> Body {
+            Body::held(std::sync::Arc::new(Held { body: b.clone(), record: b.record().clone(), gives }))
         }
 
         impl HeldBody for Held {
@@ -1898,7 +1911,7 @@ pub(crate) mod tests {
                 BackendId("held")
             }
             fn export(&self) -> Result<Exported, BackendError> {
-                if !self.exports {
+                if !self.gives.record {
                     return Err(BackendError::Failed("this kernel gives no record".into()));
                 }
                 Ok(Exported { record: self.record.clone(), history: None })
@@ -1913,11 +1926,11 @@ pub(crate) mod tests {
                 Some(self.record.tolerance)
             }
             fn queries(&self) -> Option<Result<Box<dyn HeldQueries + '_>, BackendError>> {
-                Some(Ok(Box::new(Asked(Query::new(&self.record), self.points))))
+                Some(Ok(Box::new(Asked(Query::new(&self.record), self.gives.points))))
             }
             // With the edges' curves, what the body's size is measured from.
             fn vertex_point(&self, vertex: u64) -> Option<Result<[f64; 3], BackendError>> {
-                Some(Ok(self.record.vertices.get(ix(vertex)?)?.point))
+                Some(Ok(self.record.vertices.get(ix(vertex)?).filter(|_| self.gives.vertices)?.point))
             }
             fn face_exact(&self, face: u64) -> Option<Result<FaceExact, BackendError>> {
                 let face = self.record.faces.get(ix(face)?)?;
@@ -1925,7 +1938,8 @@ pub(crate) mod tests {
             }
             fn face_surface(&self, face: u64) -> Option<Result<HeldSurface, BackendError>> {
                 let axis = |a: solidcraft_geom::UnitVec3| arr(Vec3::from(a));
-                Some(Ok(match face_surface(&self.body, ix(face)?) {
+                let f = ix(face).filter(|f| *f < self.record.faces.len())?;
+                Some(Ok(match face_surface(&self.body, f) {
                     Some(FaceSurface::Plane { normal, point }) => HeldSurface::Plane { point: arr(point), normal: axis(normal) },
                     Some(FaceSurface::Cylinder { origin, axis: a, radius }) => HeldSurface::Cylinder { origin: arr(origin), axis: axis(a), radius },
                     Some(FaceSurface::Cone { apex, axis: a, half_angle }) => HeldSurface::Cone { apex: arr(apex), axis: axis(a), half_angle },

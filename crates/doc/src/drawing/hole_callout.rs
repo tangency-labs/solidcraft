@@ -1629,12 +1629,17 @@ fn seen_holes(st: &ModelState, id: u64) -> std::result::Result<Vec<Seen>, String
                     }
                 }
             }
-            let extent = |faces: &[usize]| bore_copies::extent(&b.body, faces, on.into(), dir.into());
+            // No faces have no extent. A wall whose ends the body doesn't give isn't one without ends,
+            // which would run into every hole on its line.
+            let extent = |faces: &[usize]| match faces {
+                [] => Ok(None),
+                _ => bore_copies::extent(&b.body, faces, on.into(), dir.into()).map(Some).ok_or("a face of a bore could not be read"),
+            };
             for (w, faces) in walls.iter_mut().zip(&pieces) {
-                w.span = extent(faces).map(|e| e.span);
+                w.span = extent(faces)?.map(|e| e.span);
             }
             let cones: Vec<usize> = faces.iter().filter(|(_, _, p)| *p == Part::Countersink).map(|(i, _, _)| *i).collect();
-            if let Some(e) = extent(&cones) {
+            if let Some(e) = extent(&cones)? {
                 walls.push(Wall { radius: e.reach, span: Some(e.span) });
             }
             // A floor is a flat face or a cone across the axis. One that faces up the bore, towards the
@@ -1687,7 +1692,7 @@ fn seen_holes(st: &ModelState, id: u64) -> std::result::Result<Vec<Seen>, String
                 Reach::Through => {
                     let recess: Vec<usize> = faces.iter().filter(|(_, _, p)| *p != Part::Bore).map(|(i, _, _)| *i).collect();
                     let bore: Vec<usize> = faces.iter().filter(|(_, _, p)| *p == Part::Bore).map(|(i, _, _)| *i).collect();
-                    match (extent(&recess), extent(&bore)) {
+                    match (extent(&recess)?, extent(&bore)?) {
                         (Some(r), Some(w)) => {
                             let up = if r.span[0] + r.span[1] >= w.span[0] + w.span[1] { 1.0 } else { -1.0 };
                             let deepest = if up > 0.0 { r.span[0] } else { r.span[1] };
@@ -1708,11 +1713,12 @@ fn seen_holes(st: &ModelState, id: u64) -> std::result::Result<Vec<Seen>, String
     Ok(out)
 }
 
-/// The faces that share an edge with face `face` of `body`, each once, in face order.
+/// The faces that share an edge with face `face` of `body`, each once, in face order: what
+/// `solidcraft_kernel::face_neighbours` reads from solidcore's record, asked of the body's topology.
 fn faces_beside(body: &solidcraft_kernel::Body, face: usize) -> BTreeSet<usize> {
     let topology = body.topology();
     let edges = topology.face_edge_loops(face).unwrap_or_default().into_iter().flatten();
-    edges.filter_map(|(edge, _)| topology.edge_uses(edge as usize)).flatten().map(|u| u.face as usize).filter(|f| *f != face).collect()
+    edges.flat_map(|(edge, _)| topology.edge_faces(edge as usize)).filter(|f| *f != face).collect()
 }
 
 /// The level on the axis through `on` along `dir` where the hole of the body `b` whose faces are
@@ -2684,6 +2690,7 @@ mod tests {
     #[test]
     #[cfg(feature = "solidcore")]
     fn the_holes_of_a_body_whose_kernel_gives_no_record_are_read() {
+        use crate::sheet_surface_shadow::tests::sampled_once::{Gives, hold_giving};
         use Part::{Bore, Counterbore, Countersink};
         // A boundary is `[runs against the hole's own faces, runs against others, closed by a seam]`.
         // `mouth` ends a wall on the plate, `step` on the hole's next face.
@@ -2774,15 +2781,22 @@ mod tests {
             let alike = usize::from(want.copy.is_none());
             assert_eq!(copies, Copies { alike, unlike: 1 - alike }, "{what}");
 
-            let mut held = state.clone();
-            for b in &mut held.bodies {
-                b.body = crate::sheet_surface_shadow::tests::sampled_once::hold_without_record(&b.body);
-            }
+            // The names stay the ones worked out for the solidcore body: this is about what is read of
+            // the faces they name.
+            let held_giving = |gives: Gives| {
+                let mut held = state.clone();
+                held.bodies.iter_mut().for_each(|b| b.body = hold_giving(&b.body, gives));
+                held
+            };
+            let held = held_giving(Gives { record: false, ..Gives::ALL });
             let read = seen_holes(&held, hole).unwrap_or_else(|e| panic!("{what}, held: {e}"));
             assert_eq!(written(&read), written(&seen), "{what}");
             for b in &held.bodies {
                 assert_eq!(b.body.held_record_reads(), Some((false, 0)), "{what}: {:?}", solidcraft_kernel::record_reads().sites);
             }
+            // Without the ends of its walls, whether two holes meet isn't known.
+            let refused = seen_holes(&held_giving(Gives { record: false, vertices: false, ..Gives::ALL }), hole).err();
+            assert_eq!(refused.as_deref(), Some("a face of a bore could not be read"), "{what}");
         }
     }
 

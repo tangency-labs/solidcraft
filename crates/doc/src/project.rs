@@ -9090,8 +9090,9 @@ mod projection_cache_tests {
     #[test]
     #[cfg(feature = "solidcore")]
     fn the_outline_of_a_body_whose_kernel_gives_no_record_is_left_to_the_mesh() {
+        use crate::sheet_surface_shadow::tests::sampled_once::{Gives, hold_giving};
         for (what, body, plane, _) in outlined_bodies() {
-            let held = crate::sheet_surface_shadow::tests::sampled_once::hold_without_record(&body);
+            let held = hold_giving(&body, Gives { record: false, ..Gives::ALL });
             assert_eq!(outline_of(&held, &plane), None, "{what}");
         }
     }
