@@ -47,6 +47,22 @@ impl std::fmt::Debug for HeldCell {
     }
 }
 
+/// What `ask` gives of a held body, for a cell every later user of the body reads: run so that no
+/// stop reaches it, neither the work's own nor its watch. A kernel that says it was stopped all the
+/// same is asked once more, since that says nothing of the body. The answer is final then, and not
+/// left open for the next work: what this work reads of the body meanwhile (its bounds, its edges) is
+/// kept with it, and would be of an empty record.
+fn unstopped<T>(what: &str, ask: impl Fn() -> crate::Result<T>) -> crate::Result<T> {
+    let run = || solidcraft_smlib::stop::unstoppable(|| crate::watch::scoped(None, &ask));
+    match run() {
+        Err(crate::KernelError::Stopped(why)) => {
+            log::warn!("{what}: the kernel says it was stopped ({why}), and nothing stops it here; it is asked again");
+            run()
+        }
+        given => given,
+    }
+}
+
 impl HeldCell {
     pub(crate) fn new(body: Arc<dyn HeldBody>) -> HeldCell {
         HeldCell { body, made: OnceLock::new(), reads: AtomicU64::new(0), topology: OnceLock::new() }
@@ -65,17 +81,17 @@ impl HeldCell {
         self.walked().as_ref().ok()?.as_ref().map(|(_, n)| n)
     }
 
-    /// What [`HeldCell::topology`] keeps. The kernel is asked under no stop token and no watch: a
+    /// What [`HeldCell::topology`] keeps. The kernel is asked under no stop ([`unstopped`]): a
     /// body numbered by its record for the work that was stopped, and by its kernel for the next,
     /// could be numbered two ways, since nothing checks that the two list a body alike. The error is
-    /// a kernel that says it was stopped all the same; the body has no topology then, for good.
+    /// a kernel that says it was stopped each time; the body has no topology then, for good.
     fn walked(&self) -> &Walked {
         self.topology.get_or_init(|| {
-            let ask = || crate::watch::scoped(None, || self.body.topology());
-            let given = crate::guard("held body topology", || match solidcraft_smlib::stop::unstoppable(ask) {
+            let ask = || match self.body.topology() {
                 None => Ok(None),
                 Some(t) => crate::topology::canonical(&t.map_err(crate::crossing::failed)?).map(Some).map_err(crate::KernelError::from),
-            });
+            };
+            let given = crate::guard("held body topology", || unstopped("the topology of a held body", ask));
             given.or_else(|e| {
                 log::warn!("the body {} holds gives a topology the router cannot number ({e}); its record answers", self.body.backend());
                 match e {
@@ -106,10 +122,10 @@ impl HeldCell {
                     let (record, not_kept) = match self.body.export() {
                         Ok(out) => (out.record, Vec::new()),
                         // Read once for all who ask, so not under the token of the one asking first.
-                        Err(none @ solidcraft_kernel_api::BackendError::Unsupported(_)) => solidcraft_smlib::stop::unstoppable(|| {
-                            crate::watch::scoped(None, || solidcraft_kernel_api::asked::bypassed(|| crate::crossing::record_of(self)))
-                        })?
-                        .ok_or_else(|| crate::KernelError::from(none))?,
+                        Err(none @ solidcraft_kernel_api::BackendError::Unsupported(_)) => {
+                            unstopped("the record of a held body", || solidcraft_kernel_api::asked::bypassed(|| crate::crossing::record_of(self)))?
+                                .ok_or_else(|| crate::KernelError::from(none))?
+                        }
                         Err(e) => return Err(e.into()),
                     };
                     Ok((crate::body::solid_record(record)?, not_kept))

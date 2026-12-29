@@ -2,7 +2,7 @@
 //! loopback stands in for it, with its reader of records taken away, or what it gives of them.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use cad_geom::vec_geom::Vec3Geom;
 use solidcraft_kernel_api::history::FaceOrigin;
@@ -372,20 +372,27 @@ fn a_body_that_comes_back_put_together_otherwise_or_failed_is_refused() {
     refused(BackendError::Failed("this one went wrong".into()), |_| (), "this one went wrong", 0);
 }
 
-/// A body whose kernel is stopped the next time it is asked for its topology, and not after that.
+/// A body whose kernel says it was stopped the first `topology` times it is asked for its topology,
+/// and the first `model` times it is to write it in the neutral model.
 #[derive(Debug)]
-struct StoppedOnce {
+struct Stopped {
     body: Arc<dyn HeldBody>,
-    stop: AtomicBool,
+    topology: AtomicU32,
+    model: AtomicU32,
 }
 
-impl StoppedOnce {
-    fn new(body: Arc<dyn HeldBody>) -> Arc<StoppedOnce> {
-        Arc::new(StoppedOnce { body, stop: AtomicBool::new(true) })
+impl Stopped {
+    fn new(body: Arc<dyn HeldBody>, topology: u32, model: u32) -> Arc<Stopped> {
+        Arc::new(Stopped { body, topology: AtomicU32::new(topology), model: AtomicU32::new(model) })
+    }
+
+    /// Whether one of `left` is left, taken off.
+    fn one_of(left: &AtomicU32) -> bool {
+        left.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1)).is_ok()
     }
 }
 
-impl HeldBody for StoppedOnce {
+impl HeldBody for Stopped {
     fn backend(&self) -> BackendId {
         self.body.backend()
     }
@@ -399,6 +406,9 @@ impl HeldBody for StoppedOnce {
     }
 
     fn to_neutral(&self) -> Option<Result<NeutralBody, BackendError>> {
+        if Stopped::one_of(&self.model) {
+            return Some(Err(BackendError::Cancelled("writing it".into())));
+        }
         self.body.to_neutral()
     }
 
@@ -407,14 +417,36 @@ impl HeldBody for StoppedOnce {
     }
 
     fn topology(&self) -> Option<Result<HeldTopology, BackendError>> {
-        if self.stop.swap(false, Ordering::Relaxed) {
+        if Stopped::one_of(&self.topology) {
             return Some(Err(BackendError::Cancelled("its topology".into())));
         }
         self.body.topology()
     }
+
+    fn tessellate(&self, chord: f64, angle: Option<f64>) -> Option<Result<HeldMesh, BackendError>> {
+        self.body.tessellate(chord, angle)
+    }
 }
 
-/// A kernel that takes a body from its record, and is stopped giving the first one's topology.
+/// A kernel may say that it was stopped though nothing stops it here. That says nothing of the body:
+/// solidcore goes on with it all the same. A kernel that says so each time gives no record.
+#[test]
+fn a_body_whose_kernel_says_it_was_stopped_is_asked_for_again() {
+    let body = |topology, model| {
+        let (got, _, written) = without_record(no_records(), |_| ());
+        let own = got.held_body().unwrap().as_any().downcast_ref::<NoRecord>().unwrap().body.clone();
+        Body::held(Arc::new(NoRecord { body: Stopped::new(own, topology, model), export: no_records(), change: |_| (), written }))
+    };
+    for (what, topology, model) in [("its topology", 1, 0), ("the model", 0, 1), ("both", 1, 1)] {
+        let got = body(topology, model);
+        got.require_brep(what).unwrap_or_else(|e| panic!("{what}: {e}"));
+        is_the_round(&got);
+    }
+    let refused = body(0, u32::MAX).require_brep("a fillet").expect_err("stopped each time").to_string();
+    assert!(refused.contains("gives no record") && refused.contains("writing it cancelled"), "{refused}");
+}
+
+/// A kernel that takes a body from its record, and is stopped each time it is to give the first one's topology.
 #[derive(Debug, Default)]
 struct RecordReader(AtomicU32);
 
@@ -426,7 +458,7 @@ impl HeldKernel for RecordReader {
     fn import(&self, exported: &Exported) -> Option<Result<Imported, BackendError>> {
         let nth = self.0.fetch_add(1, Ordering::Relaxed);
         let read = LoopbackKernel.import(exported)?;
-        Some(read.map(|read| if nth == 0 { Imported { body: StoppedOnce::new(read.body), ..read } } else { read }))
+        Some(read.map(|read| if nth == 0 { Imported { body: Stopped::new(read.body, u32::MAX, 0), ..read } } else { read }))
     }
 }
 
@@ -434,7 +466,7 @@ impl HeldKernel for RecordReader {
 /// asked for the topology of what it read.
 #[test]
 fn a_hand_over_stopped_at_the_topology_is_tried_again() {
-    let from_model = reader(|nth, read| Ok(if nth == 0 { HandedOver { body: StoppedOnce::new(read.body), ..read } } else { read }));
+    let from_model = reader(|nth, read| Ok(if nth == 0 { HandedOver { body: Stopped::new(read.body, u32::MAX, 0), ..read } } else { read }));
     let from_record = Arc::new(RecordReader::default());
     let cases: [(&str, Body, Arc<dyn HeldKernel>); 2] =
         [("read from the model", block().0, from_model), ("read from the record", block().0, from_record)];
