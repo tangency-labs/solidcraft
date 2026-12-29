@@ -378,7 +378,6 @@ pub(crate) fn update_changed(app: &mut SolveApp) {
     if app.docs.keep_saved_links_on_open || app.session.read_only {
         return;
     }
-    crate::link_folders_prompt::allow_in_session(app);
     let links = query_links(&mut app.session, app.preferences.update_changed_links);
     let now = links.as_ref().map(|l| stamps_from(&app.session, l)).unwrap_or_default();
     // Links met here for the first time: those whose files changed since the design last read
@@ -1697,6 +1696,8 @@ mod tests {
         app.preferences = preferences;
         open(&mut app, &case, false);
         assert!(app.link_folders_prompt.is_empty(), "no question for an allowed folder");
+        // As the window's next frame does.
+        crate::link_folders_prompt::allow_in_session(&mut app);
         assert_eq!(app.session.execute("component.links", &json!({})).unwrap()["links"][0]["changed"], true, "its board is followed");
         let _ = std::fs::remove_dir_all(root);
     }
