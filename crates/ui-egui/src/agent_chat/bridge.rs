@@ -670,12 +670,12 @@ pub(crate) fn send_now(app: &mut SolveApp, ctx: &egui::Context, q: AssistantSend
         }
         if chat.pending.iter().any(|p| !p.from_client) {
             return Err(
-                "assistant.send_now: the person using SolidCraft left messages waiting in this Assistant: they send or clear them first".into(),
+                "assistant.send_now: the person using SolidCraft left messages waiting in this Assistant: they send or clear them first".into()
             );
         }
         if chat.stopped_by_person {
             return Err(
-                "assistant.send_now: the person using SolidCraft stopped this Assistant: they send or clear its waiting messages first".into(),
+                "assistant.send_now: the person using SolidCraft stopped this Assistant: they send or clear its waiting messages first".into()
             );
         }
         if chat.pending_edit.is_some() {

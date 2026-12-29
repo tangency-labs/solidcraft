@@ -2588,10 +2588,8 @@ pub(crate) fn leave_document(app: &mut SolveApp) {
         }
         // The text already carries the selection and quotes, so there is no context to show again;
         // what the user asked stays as typed.
-        chat.pending.insert(
-            0,
-            Pending { text, image, context: Context::default(), files, quotes: Vec::new(), request: Some(request), from_client: false },
-        );
+        chat.pending
+            .insert(0, Pending { text, image, context: Context::default(), files, quotes: Vec::new(), request: Some(request), from_client: false });
     }
     if !chat.pending.is_empty() {
         chat.stopped = true;
