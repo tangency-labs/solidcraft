@@ -132,8 +132,6 @@ const FRAME: f64 = 1.0 + 1e-11;
 /// An axis whose part along a direction is smaller than this has none: it is the rounding of a
 /// turned part, not a lean.
 const NO_LEAN: f64 = 1e-9;
-/// The share of the target that the errors carried along a wall may take up.
-const SPENT: f64 = 0.75;
 
 fn fail(failure: DevelopFailure) -> SolidError {
     SolidError::develop(OP, failure)
@@ -1224,14 +1222,6 @@ impl Follow<'_> {
                 _ => 0.5 * (t0 + t1),
             };
             let whole = (t1 - t0) * rate;
-            // What the start is known to doesn't get smaller with the step.
-            if let Some(known) = self.spent(piece) {
-                return Err(fail(DevelopFailure::NotCertified {
-                    t: [t0, t1],
-                    bound: known,
-                    target: self.target,
-                }));
-            }
             let stuck = level >= MAX_LEVEL
                 || !(t0 < m && m < t1)
                 || self.made.len() + todo.len() >= MAX_PIECES;
@@ -1254,13 +1244,6 @@ impl Follow<'_> {
             todo.push((t0, f0, m, fm, level + 1));
         }
         Ok(())
-    }
-
-    /// What the place the flat has been rolled to on a wall is known to, where that leaves a step next to
-    /// nothing of the target.
-    fn spent(&self, piece: &Smooth) -> Option<f64> {
-        let known = self.here.as_ref()?.off() + piece.slack() + self.rounding;
-        (known > SPENT * self.target).then_some(known)
     }
 
     /// The step from `t0` to `t1` of `piece` between the flat points `f0` and `f1`, kept where its

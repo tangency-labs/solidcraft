@@ -186,7 +186,7 @@ impl Model {
 }
 
 /// `α, β, ω, τ, δ` and their first three derivatives by u, over some cells.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct Ranges(pub [[Ivl; 4]; 5]);
 
 impl Ranges {
