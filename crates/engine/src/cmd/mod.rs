@@ -300,7 +300,7 @@ pub use joints::reach_preview;
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub use motion::drives_solved;
-pub use parameters::{completion_catalog, completion_rank, completion_word, parameter_completions};
+pub use parameters::{completion_catalog, completion_rank, completion_word, is_taper_dimension, parameter_completions};
 pub use parts::{part_diameter_mm, part_length_label};
 pub use shaft_spline::SplineArc;
 pub use shaft_spline::SplineCircle;
@@ -570,6 +570,7 @@ mod tab_layouts;
 mod tab_views;
 pub(crate) mod threads;
 mod tolerance_stack;
+mod undercuts;
 mod varying_size;
 mod vertex_chamfer;
 mod view_dxf;
@@ -1103,6 +1104,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(loft_handles::COMMANDS.iter());
     v.extend(holes::COMMANDS.iter());
     v.extend(machinability::COMMANDS.iter());
+    v.extend(undercuts::COMMANDS.iter());
     v.extend(fastener_rationalize::COMMANDS.iter());
     v.extend(intended_contacts::COMMANDS.iter());
     v.extend(clash_review::COMMANDS.iter());
