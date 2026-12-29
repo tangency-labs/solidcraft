@@ -81,8 +81,8 @@ pub(super) fn show(ui: &mut egui::Ui, id: &str, control: Accessory<'_>, control_
             });
             *control_rect = Some(response.rect);
         }
-        Accessory::Grouped { label, current, options, selected } => {
-            *control_rect = Some(super::grouped::show(ui, id, label, current, options, selected));
+        Accessory::Grouped { label, current, current_key, options, selected } => {
+            *control_rect = Some(super::grouped::show(ui, id, label, current, current_key, options, selected));
         }
         Accessory::Scroll { visible_rows, children } => {
             return egui::ScrollArea::vertical()

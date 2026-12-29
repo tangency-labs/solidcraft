@@ -463,8 +463,10 @@ pub enum Accessory<'a> {
         label: &'a str,
         /// The text shown while it is closed.
         current: &'a str,
+        /// The key of the row chosen now: two rows may show one text.
+        current_key: &'a str,
         options: &'a dyn Fn() -> Vec<GroupedOption>,
-        /// The key of the row chosen now.
+        /// The key of the row the user picks.
         selected: &'a mut Option<String>,
     },
     Scroll {

@@ -66,10 +66,11 @@ impl Setting {
     pub(crate) fn saved(choice: Choice) -> Setting {
         Setting { saved: choice.clone(), choice }
     }
-    /// A new frame's: the material of the last frame, if it has one.
+    /// A new frame's: the material of the last frame, if it has one the design still has.
     pub(crate) fn new_frame(doc: &Document) -> Setting {
         let last = doc.features.iter().rev().find(|f| matches!(f.kind, FeatureKind::FrameMember { .. }));
-        Setting { choice: last.map(Choice::of).unwrap_or_default(), saved: Choice::NotSet }
+        let gone = |choice: &Choice| matches!(choice, Choice::Named(name) if doc.material_name(name).is_none());
+        Setting { choice: last.map(Choice::of).filter(|choice| !gone(choice)).unwrap_or_default(), saved: Choice::NotSet }
     }
     /// Adds the choice to the step's parameters, unless the step has it anyway: a saved material
     /// that is missing from the design never stands in the way of another edit.
@@ -209,8 +210,10 @@ pub(crate) fn shown(s: &Session, choice: &Choice, members: &[String]) -> (String
 pub(crate) fn row(s: &Session, host: &mut impl ToolBody, id: &str, setting: &mut Setting, members: Option<&[String]>) {
     let (current, note) = shown(s, &setting.choice, members.unwrap_or_default());
     let mut selected = None;
+    let key = setting.choice.key();
     let options = || options(s, members.is_some());
-    host.show([Field::accessory(id, Accessory::Grouped { label: "Material", current: &current, options: &options, selected: &mut selected })]);
+    let list = Accessory::Grouped { label: "Material", current: &current, current_key: &key, options: &options, selected: &mut selected };
+    host.show([Field::accessory(id, list)]);
     if !note.is_empty() {
         host.show([Field::hint(&format!("{id}_note"), &note)]);
     }

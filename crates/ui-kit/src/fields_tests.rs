@@ -2786,6 +2786,40 @@ impl SearchRowPainter for Headed {
     }
 }
 
+/// Says which row is the current one, by its value.
+struct CurrentIs(&'static str);
+impl SearchRowPainter for CurrentIs {
+    fn paint_row(&mut self, _: &mut Ui, _: egui::Rect, _: &SearchOption<'_>, _: egui::Color32) -> SearchRowPaint {
+        SearchRowPaint::Fallback
+    }
+    fn current(&self) -> Option<&str> {
+        Some(self.0)
+    }
+}
+
+#[test]
+fn searchable_dropdown_enter_keeps_the_current_one_of_two_rows_of_one_name() {
+    let options = ["first", "second"].map(|value| SearchOption { value, label: "Steel", handle: None });
+    for current in ["first", "second"] {
+        let ctx = crate::test_support::context();
+        let mut filter = String::new();
+        let mut picked = None;
+        let mut draw = |ui: &mut Ui| {
+            row(ui, "Material", |ui| {
+                let value = searchable_dropdown_fitting_with_painter(ui, "same", "Steel", &mut filter, &options, None, true, &mut CurrentIs(current));
+                picked = value.or(picked.take());
+            });
+        };
+        frame(&ctx, vec![], &mut draw);
+        let at = registry::handle_at("dialog:Material").unwrap();
+        frame(&ctx, pointer(at, true), &mut draw);
+        frame(&ctx, pointer(at, false), &mut draw);
+        frame(&ctx, vec![], &mut draw);
+        frame(&ctx, key(egui::Key::Enter), &mut draw);
+        assert_eq!(picked.as_deref(), Some(current));
+    }
+}
+
 /// A heading takes a row of its own above the first option listed under it, and a search that
 /// hides all its options hides it. Rows stay where they are clicked and the arrows step over it.
 #[test]

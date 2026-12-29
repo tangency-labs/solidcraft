@@ -418,3 +418,28 @@ fn a_material_called_member_is_not_same_as_member() {
     let made = h.app.session.doc.features.last().unwrap();
     assert_eq!(made.material, Some(FeatureMaterial::Named("Member".into())));
 }
+
+/// Two rows may show one name: opening the list and pressing Enter keeps the one chosen.
+#[test]
+fn enter_keeps_the_chosen_one_of_two_rows_of_one_name() {
+    let mut h = design(json!("Grade A"));
+    run(&mut h, "material.create", json!({"name": "Same as member", "density_g_cm3": 2.0}));
+    connector(&mut h, &[1]);
+    choose(&mut h, named("Same as member"));
+    h.frames(2);
+    click(&mut h, solidcraft_ui_registry::handle_at("dialog:Material").unwrap());
+    h.frames(4);
+    h.call("ui.key", json!({"key": "Enter"}));
+    h.frames(4);
+    assert!(h.app.dialog.is_some(), "Enter was the list's");
+    assert_eq!(setting(h.app.dialog.as_mut().unwrap()).choice, named("Same as member"));
+}
+
+#[test]
+fn a_new_frame_does_not_start_with_a_material_the_design_no_longer_has() {
+    let mut h = design(json!("Grade A"));
+    let id = feature(&h.app, "F1");
+    h.app.session.doc_mut().feature_mut(id).unwrap().material = Some(FeatureMaterial::Named("Gone".into()));
+    h.call("ui.start", json!({"command": "frame.member"}));
+    assert_eq!(setting(h.app.dialog.as_mut().unwrap()).choice, Choice::NotSet);
+}

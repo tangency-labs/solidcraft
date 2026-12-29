@@ -3,18 +3,26 @@ use super::GroupedOption;
 use crate::ui_kit::{self as kit, SearchOption, SearchRowPaint, SearchRowPainter};
 use egui::{Align2, Color32, FontId, Rect, Ui};
 use solidcraft_theme::Tokens;
+use std::collections::HashMap;
 
-struct Rows<'a>(&'a [GroupedOption]);
+/// The rows by key, and the key of the one chosen now.
+struct Rows<'a> {
+    by_key: HashMap<&'a str, &'a GroupedOption>,
+    current: &'a str,
+}
 
 impl Rows<'_> {
     fn row(&self, option: &SearchOption<'_>) -> Option<&GroupedOption> {
-        self.0.iter().find(|row| row.key == option.value)
+        self.by_key.get(option.value).copied()
     }
 }
 
 impl SearchRowPainter for Rows<'_> {
     fn heading(&self, option: &SearchOption<'_>) -> Option<&str> {
         self.row(option).map(|row| row.heading.as_str()).filter(|heading| !heading.is_empty())
+    }
+    fn current(&self) -> Option<&str> {
+        Some(self.current)
     }
     fn paint_row(&mut self, ui: &mut Ui, rect: Rect, option: &SearchOption<'_>, ink: Color32) -> SearchRowPaint {
         let Some(row) = self.row(option).filter(|row| !row.detail.is_empty()) else { return SearchRowPaint::Fallback };
@@ -32,6 +40,7 @@ pub(super) fn show(
     id: &str,
     label: &str,
     current: &str,
+    current_key: &str,
     options: &dyn Fn() -> Vec<GroupedOption>,
     selected: &mut Option<String>,
 ) -> Rect {
@@ -42,7 +51,8 @@ pub(super) fn show(
         let listed: Vec<_> =
             rows.iter().zip(&targets).map(|(row, target)| SearchOption { value: &row.key, label: &row.label, handle: Some(target) }).collect();
         let mut filter = ui.data(|data| data.get_temp::<String>(widget.with("filter"))).unwrap_or_default();
-        *selected = kit::searchable_dropdown_fitting_with_painter(ui, id, current, &mut filter, &listed, None, true, &mut Rows(&rows));
+        let mut painter = Rows { by_key: rows.iter().map(|row| (row.key.as_str(), row)).collect(), current: current_key };
+        *selected = kit::searchable_dropdown_fitting_with_painter(ui, id, current, &mut filter, &listed, None, true, &mut painter);
         if selected.is_some() {
             filter.clear();
         }

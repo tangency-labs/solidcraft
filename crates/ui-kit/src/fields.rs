@@ -792,6 +792,10 @@ pub trait SearchRowPainter {
     fn heading(&self, _option: &SearchOption<'_>) -> Option<&str> {
         None
     }
+    /// The value of the option chosen now, where a label can't tell: two options may have the same.
+    fn current(&self) -> Option<&str> {
+        None
+    }
     /// Hint that an off-screen row just outside the viewport may scroll into view soon.
     fn prefetch(&mut self, _option: &SearchOption<'_>) {}
     /// Called once per frame after visible and overscan rows have been visited.
@@ -1020,7 +1024,10 @@ fn searchable_dropdown_with(
         let query = filter.to_lowercase();
         let visible: Vec<_> = options.iter().filter(|o| o.label.to_lowercase().contains(&query)).collect();
         let cursor_id = state.with("cursor");
-        let initial = if query.is_empty() { visible.iter().position(|option| option.label == current) } else { None };
+        // By value where the painter gives it: two options can have one label.
+        let current_value = painter.as_ref().and_then(|painter| painter.current()).map(str::to_owned);
+        let is_current = |option: &SearchOption<'_>| current_value.as_deref().map_or(option.label == current, |value| option.value == value);
+        let initial = if query.is_empty() { visible.iter().position(|option| is_current(option)) } else { None };
         // Only deliberate arrow navigation is stored. Until then, discovery can add the
         // current value and update its automatic highlight without leaving a stale cursor.
         let mut cursor = initial;
@@ -1105,7 +1112,7 @@ fn searchable_dropdown_with(
                         None => continue,
                     };
                     let Some(option) = visible.get(index) else { continue };
-                    let selected = cursor.map_or(current == option.label, |cursor| cursor == index);
+                    let selected = cursor.map_or_else(|| is_current(option), |cursor| cursor == index);
                     let row_id = ui.make_persistent_id(("search_row", index, option.value));
                     let response = ui.interact(row_rect, row_id, egui::Sense::click());
                     response.widget_info(|| egui::WidgetInfo::selected(egui::Role::ListItem, true, selected, option.label));
