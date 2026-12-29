@@ -441,6 +441,34 @@ fn design_files(name: &str, args: &Value) -> Vec<String> {
     }
 }
 
+/// What to add to a call the app refused for its folders when this server left out a folder it was
+/// given with `--allow-path` (#28320): a client that restarts the server while the folder is out of
+/// reach sees only that its folder is refused from then on. It names the folder only where the
+/// refusal is about a path in it: the others are the operator's, and the server's log has them.
+/// `None` for any other result.
+fn left_out_note(scope: &PathScope, result: &Value) -> Option<String> {
+    let left_out = scope.rejected();
+    if left_out.is_empty() || result["isError"] != true {
+        return None;
+    }
+    let refused = |t: &&str| ["agent", "caller"].iter().any(|who| t.contains(&format!("outside the folders this {who} may use")));
+    let refusal = result["content"].as_array()?.iter().filter_map(|c| c["text"].as_str()).find(refused)?;
+    // The folder itself or a path in it, not a neighbour whose name only starts the same.
+    let in_folder = |folder: &std::path::Path| {
+        let folder = folder.display().to_string();
+        let ends = |rest: &str| !rest.starts_with(|c: char| c.is_alphanumeric() || matches!(c, '-' | '_' | '.' | ' '));
+        !folder.is_empty() && refusal.match_indices(&folder).any(|(at, _)| refusal.get(at + folder.len()..).is_some_and(ends))
+    };
+    let asked = left_out.iter().find(|r| in_folder(&r.path) || std::path::absolute(&r.path).is_ok_and(|full| in_folder(&full)));
+    let what = match asked {
+        Some(r) => format!("this folder given with `--allow-path`: {} ({})", r.path.display(), r.reason),
+        None => "one or more folders given with `--allow-path` (its log names them)".into(),
+    };
+    Some(format!(
+        "When this server started, it left out {what}. They are looked up only at the start: make sure the folder is there, then restart the MCP server."
+    ))
+}
+
 /// Read-only status/inspection `tools/call` answered apart from any in-flight tool call (#14007,
 /// #25) so `running`, `measure`, `inspect_design`, `body_topology`, and read-only `execute` /
 /// `call_command` queries never stall behind a long or wedged call.
@@ -1018,6 +1046,13 @@ impl Tools for Agent {
             }
         }
         if let Some(note) = self.backend.notice()
+            && let Some(content) = result.get_mut("content").and_then(Value::as_array_mut)
+        {
+            content.push(json!({"type": "text", "text": note}));
+        }
+        // The app that refused the call was sent only the folders in use, so it can't say this.
+        if !self.backend.in_process()
+            && let Some(note) = self.scope.as_ref().and_then(|scope| left_out_note(scope, &result))
             && let Some(content) = result.get_mut("content").and_then(Value::as_array_mut)
         {
             content.push(json!({"type": "text", "text": note}));
