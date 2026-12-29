@@ -8546,6 +8546,7 @@ mod tests {
             ("design_views_as_tabs", json!(false), PAGE_LAYOUT),
             ("show_design_view_switcher", json!(true), PAGE_LAYOUT),
             ("clear_view_tabs", json!(false), PAGE_LAYOUT),
+            ("new_tab_starts_design", json!(true), PAGE_LAYOUT),
             ("design_sub_tab_sheets", json!(false), PAGE_LAYOUT),
             ("design_sub_tab_render", json!(false), PAGE_LAYOUT),
             ("design_reuse_views", json!(false), PAGE_LAYOUT),

@@ -1,0 +1,34 @@
+{
+  "en": {
+    "prefs.new_tab_starts_design": "The + button starts a new design",
+    "prefs.new_tab_starts_design_note": "A click on the + after the design tabs opens a new design in a tab of its own. Off: it opens the start page."
+  },
+  "ar": {
+    "prefs.new_tab_starts_design": "زر + يبدأ تصميمًا جديدًا",
+    "prefs.new_tab_starts_design_note": "النقر على + بعد علامات تبويب التصاميم يفتح تصميمًا جديدًا في علامة تبويب خاصة به. عند الإيقاف: يفتح صفحة البداية."
+  },
+  "de": {
+    "prefs.new_tab_starts_design": "Die Schaltfläche + beginnt ein neues Design",
+    "prefs.new_tab_starts_design_note": "Ein Klick auf das + hinter den Design-Tabs öffnet ein neues Design in einem eigenen Tab. Aus: Er öffnet die Startseite."
+  },
+  "he": {
+    "prefs.new_tab_starts_design": "הלחצן + פותח תכן חדש",
+    "prefs.new_tab_starts_design_note": "לחיצה על + שאחרי לשוניות התכן פותחת תכן חדש בלשונית משלו. כבוי: היא פותחת את דף הפתיחה."
+  },
+  "ja": {
+    "prefs.new_tab_starts_design": "＋ボタンで新規デザインを開始",
+    "prefs.new_tab_starts_design_note": "デザインタブの右の＋をクリックすると、新規デザインが専用のタブで開きます。オフ: スタートページが開きます。"
+  },
+  "ko": {
+    "prefs.new_tab_starts_design": "+ 버튼으로 새 디자인 시작",
+    "prefs.new_tab_starts_design_note": "디자인 탭 뒤의 +를 클릭하면 새 디자인이 별도의 탭에서 열립니다. 끄기: 시작 페이지가 열립니다."
+  },
+  "vi": {
+    "prefs.new_tab_starts_design": "Nút + bắt đầu một thiết kế mới",
+    "prefs.new_tab_starts_design_note": "Nhấp vào dấu + sau các tab thiết kế sẽ mở một thiết kế mới trong tab riêng. Tắt: mở trang bắt đầu."
+  },
+  "zh": {
+    "prefs.new_tab_starts_design": "“+”按钮新建设计",
+    "prefs.new_tab_starts_design_note": "点击设计标签页后的“+”会在单独的标签页中打开新设计。关闭：打开起始页。"
+  }
+}

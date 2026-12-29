@@ -542,6 +542,13 @@ pub(super) fn layout(app: &mut SolveApp, ui: &mut egui::Ui) {
             });
             layout_check(
                 ui,
+                tr!(app, "prefs.new_tab_starts_design"),
+                tr!(app, "prefs.new_tab_starts_design_note"),
+                &mut app.preferences.new_tab_starts_design,
+                "new_tab_starts_design",
+            );
+            layout_check(
+                ui,
                 tr!(app, "prefs.show_design_view_switcher"),
                 tr!(app, "prefs.show_design_view_switcher_note"),
                 &mut app.preferences.show_design_view_switcher,

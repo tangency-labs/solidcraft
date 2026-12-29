@@ -145,6 +145,9 @@ macro_rules! layout_preferences {
             /// Ordered view controls and their appearance.
             #[serde(default)]
             navigation_bar: crate::navigation_bar::NavigationBar = Default::default(), PAGE_LAYOUT;
+            /// The + after the design tabs opens a new design in a tab of its own (#30070). Off by default:
+            /// it opens the start page.
+            new_tab_starts_design: bool = false, PAGE_LAYOUT;
             /// The operations under way, with their progress and Cancel, in a panel in the view's
             /// bottom-right corner. Off: a "Computing" notice and the agent's chip, as before.
             operations_panel: bool = true, PAGE_LAYOUT;

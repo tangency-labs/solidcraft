@@ -4770,7 +4770,7 @@ pub fn tabs(app: &mut SolveApp, ui: &mut egui::Ui, r: Rect, x0: f32, x1: f32) {
     let mut rename = app.menu.rename.take();
     let renaming = renaming_tab_state(rename.as_ref());
     crate::view_windows::remember_strip_order(app);
-    let new_tip = tr!(app, "ui.start_page").to_string();
+    let new_tip = (if app.preferences.new_tab_starts_design { tr!(app, "ui.new_design") } else { tr!(app, "ui.start_page") }).to_string();
     let menu_text = TabMenuText {
         rename: tr!(app, "ui.rename_design_tab").to_string(),
         duplicate: tr!(app, "ui.duplicate_design_tab").to_string(),
@@ -5091,7 +5091,11 @@ pub fn tabs(app: &mut SolveApp, ui: &mut egui::Ui, r: Rect, x0: f32, x1: f32) {
             crate::app_bar::TabAction::Maximize => crate::titlebar::toggle_maximize(ui.ctx()),
             crate::app_bar::TabAction::New => {
                 if idle {
-                    app.home.show(app.session.revision);
+                    if app.preferences.new_tab_starts_design {
+                        new_tab(app);
+                    } else {
+                        app.home.show(app.session.revision);
+                    }
                 }
             }
             crate::app_bar::TabAction::RenameDone
@@ -7587,6 +7591,40 @@ mod tests {
             h.ctx.run_ui(Default::default(), |_| {}).drop_without_applying_deltas();
         }
         assert_eq!(crate::app_bar::file_drop_place(&h.ctx, tab_strip_id(h.ctx.viewport_id()), Some(on_bar)), None);
+    }
+
+    /// The + after the tabs opens the start page, or with "The + button starts a new design" a new
+    /// design in the preferred units, each click another tab (#30070).
+    #[test]
+    fn the_new_tab_button_opens_the_start_page_or_a_new_design() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.custom_titlebar = true;
+        h.app.preferences.default_units = "in".into();
+        h.call("ui.resize", json!({"width": 1400, "height": 720}));
+        h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        h.frames(3);
+        let click = |h: &mut crate::scenario::Harness| {
+            h.step(&json!({"click": {"handle": "tab:new"}})).unwrap();
+            h.frames(3);
+        };
+        click(&mut h);
+        assert!(h.app.home.open, "the start page by default");
+        assert_eq!(h.app.docs.count(), 1);
+        crate::prefs::set(&mut h.app, &json!({"new_tab_starts_design": true})).unwrap();
+        for tabs in [2, 3] {
+            click(&mut h);
+            assert!(!h.app.home.open);
+            assert_eq!(h.app.docs.count(), tabs);
+            assert!(active_is_blank(&h.app));
+            assert_eq!(h.app.session.doc.units, "in");
+        }
+        // On the start page over an empty design, that design is used.
+        h.app.home.open = true;
+        h.frames(2);
+        click(&mut h);
+        assert!(!h.app.home.open);
+        assert_eq!(h.app.docs.count(), 3);
     }
 
     /// `doc.open`'s `tab` over the control channel opens the file in a new tab at that place;

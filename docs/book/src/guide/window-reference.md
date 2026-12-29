@@ -12,6 +12,9 @@ and one tab per open design (each with its own undo history, selection and camer
 unsaved changes). On the right: Report a bug, Help (?), Preferences (which hold the theme) and
 the window's buttons.
 
+The + after the tabs opens the start page. With **The + button starts a new design** on
+(Preferences › Layout › Design tabs) it opens a new design in a tab of its own instead.
+
 Files dragged from a file manager onto the tabs open there, each as a design
 in a new tab: a mark shows the place between the tabs. A CAD, mesh, drawing or point cloud file
 dropped there becomes a design of its own; dropped on the view instead, it is inserted into a
