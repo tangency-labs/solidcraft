@@ -80,6 +80,7 @@ pub mod status_items;
 pub mod step_delta;
 pub mod thumbnail;
 pub mod timing;
+mod title_block_code;
 pub mod title_block_text;
 #[cfg(feature = "usage-stats")]
 pub mod usage;

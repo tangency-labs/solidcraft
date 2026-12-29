@@ -2,8 +2,8 @@
 
 use crate::SolveApp;
 use crate::context_menu::{
-    ALIGN_MARKS, COPY_TO_SHEET, HIDE_AUTO_MARK, MOVE_TO_SHEET, SHOW_HIDDEN_AUTO_MARKS, TITLE_LOGO, TITLE_LOGO_REMOVE, id_of, restore_picked, strs,
-    title_logo, to_sheet,
+    ALIGN_MARKS, COPY_TO_SHEET, HIDE_AUTO_MARK, MOVE_TO_SHEET, SHOW_HIDDEN_AUTO_MARKS, TITLE_LOGO, TITLE_LOGO_REMOVE, TITLE_QR_CODE, id_of,
+    restore_picked, strs, title_logo, title_qr_code, to_sheet,
 };
 use crate::ui_kit::Item;
 use egui::Pos2;
@@ -148,6 +148,7 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, _bodies: &[String]
             }
         }
         TITLE_LOGO | TITLE_LOGO_REMOVE => title_logo(app, item.id == TITLE_LOGO_REMOVE, p.clone()),
+        TITLE_QR_CODE => title_qr_code(app, p.clone()),
         MOVE_TO_SHEET | COPY_TO_SHEET if item.params.is_some() => to_sheet(app, &item.id, p.clone()),
         "drawing.view.projected.planned" if item.params.is_some() => {
             if let Some(parent) = p.get("parent").and_then(Value::as_str).and_then(solidcraft_engine::doc::ids::decode) {

@@ -4271,6 +4271,24 @@ fn a_title_block_cells_menu_sets_and_removes_its_logo() {
     h.frames(3);
     assert_eq!(logo(&h, &name), None, "Remove Logo shows its text again");
     assert_eq!(h.app.session.undo.len(), undo + 2);
+    // QR Code (#25100) is on or off, and says when the cell is too small for a code that prints well.
+    let code = |h: &Harness| {
+        let drawing = h.app.session.drawing("drawing.inspect").unwrap();
+        let block = drawing.sheets[0].title_block.as_ref().unwrap();
+        block.cells.iter().any(|cell| cell.name == name && matches!(&cell.kind, CellKind::Text(text) if text.qr_code))
+    };
+    h.app.run("drawing.sheet.set", json!({"sheet": "Sheet 1", "title_block_overrides": {(name.as_str()): "SC-1042-07"}})).unwrap();
+    for on in [true, false] {
+        settle(&mut h);
+        h.app.status = None;
+        h.step(&json!({"click": on_screen(centre.x, centre.y), "button": "right"})).unwrap();
+        h.frames(3);
+        crate::context_menu::pick(&mut h.app, "QR Code").unwrap();
+        h.frames(3);
+        assert_eq!(code(&h), on);
+        let warned = h.app.status.as_ref().is_some_and(|(text, _, _)| text.contains("too small"));
+        assert_eq!(warned, on, "{:?}", h.app.status.as_ref().map(|(text, _, _)| text));
+    }
 }
 
 /// A balloon's panel: selecting the balloon alone shows it, with the number its parts list gives it.

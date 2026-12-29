@@ -1,0 +1,50 @@
+{
+  "en": {
+    "cmd.drawing_title_block_qr_code": "Title Block QR Code",
+    "ui.drawing_title_cell.qr_code": "QR Code",
+    "ui.drawing_title_cell.small_qr_code": "This cell is too small for a QR code that prints well: its squares are {size} mm, and 0.33 mm or more is best.",
+    "ui.drawing_title_cell.no_qr_code": "This cell's text is too long for a QR code."
+  },
+  "ar": {
+    "cmd.drawing_title_block_qr_code": "رمز QR في جدول العنوان",
+    "ui.drawing_title_cell.qr_code": "رمز QR",
+    "ui.drawing_title_cell.small_qr_code": "هذه الخلية أصغر من أن يُطبع فيها رمز QR بوضوح: طول ضلع مربعاته {size} مم، والأفضل 0.33 مم أو أكثر.",
+    "ui.drawing_title_cell.no_qr_code": "نص هذه الخلية أطول من أن يتسع له رمز QR."
+  },
+  "de": {
+    "cmd.drawing_title_block_qr_code": "QR-Code im Schriftfeld",
+    "ui.drawing_title_cell.qr_code": "QR-Code",
+    "ui.drawing_title_cell.small_qr_code": "Dieses Feld ist zu klein für einen gut druckbaren QR-Code: Seine Quadrate sind {size} mm groß, besser sind mindestens 0,33 mm.",
+    "ui.drawing_title_cell.no_qr_code": "Der Text dieses Feldes ist zu lang für einen QR-Code."
+  },
+  "he": {
+    "cmd.drawing_title_block_qr_code": "קוד QR בטבלת הכותרת",
+    "ui.drawing_title_cell.qr_code": "קוד QR",
+    "ui.drawing_title_cell.small_qr_code": "התא קטן מדי לקוד QR שיודפס היטב: גודל הריבועים שלו {size} מ\"מ, ועדיף 0.33 מ\"מ לפחות.",
+    "ui.drawing_title_cell.no_qr_code": "הטקסט בתא ארוך מדי לקוד QR."
+  },
+  "ja": {
+    "cmd.drawing_title_block_qr_code": "表題欄の QR コード",
+    "ui.drawing_title_cell.qr_code": "QR コード",
+    "ui.drawing_title_cell.small_qr_code": "このセルは、きれいに印刷できる QR コードには小さすぎます。マス目は {size} mm ですが、0.33 mm 以上をお勧めします。",
+    "ui.drawing_title_cell.no_qr_code": "このセルの文字列は QR コードには長すぎます。"
+  },
+  "ko": {
+    "cmd.drawing_title_block_qr_code": "표제란 QR 코드",
+    "ui.drawing_title_cell.qr_code": "QR 코드",
+    "ui.drawing_title_cell.small_qr_code": "이 셀은 QR 코드를 선명하게 인쇄하기에 너무 작습니다. 사각형 크기가 {size} mm이며 0.33 mm 이상이 좋습니다.",
+    "ui.drawing_title_cell.no_qr_code": "이 셀의 텍스트가 QR 코드에 담기에 너무 깁니다."
+  },
+  "vi": {
+    "cmd.drawing_title_block_qr_code": "Mã QR trong khung tên",
+    "ui.drawing_title_cell.qr_code": "Mã QR",
+    "ui.drawing_title_cell.small_qr_code": "Ô này quá nhỏ để in rõ mã QR: các ô vuông của mã rộng {size} mm, nên từ 0,33 mm trở lên.",
+    "ui.drawing_title_cell.no_qr_code": "Văn bản của ô này quá dài cho mã QR."
+  },
+  "zh": {
+    "cmd.drawing_title_block_qr_code": "标题栏二维码",
+    "ui.drawing_title_cell.qr_code": "二维码",
+    "ui.drawing_title_cell.small_qr_code": "此单元格太小，二维码无法清晰打印：其方格为 {size} mm，建议不小于 0.33 mm。",
+    "ui.drawing_title_cell.no_qr_code": "此单元格的文字过长，无法生成二维码。"
+  }
+}

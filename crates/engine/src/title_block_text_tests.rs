@@ -417,6 +417,57 @@ fn a_logo_cell_keeps_its_label_and_draws_no_value() {
     assert!(cells(&mut s).iter().any(|cell| cell["name"] == "legal_owner" && cell["text"] == "Acme Ltd"));
 }
 
+/// A cell's text as a QR code (#25100): the code's squares are in the cell and the whole text stands clear of
+/// them, the code follows the text, a cell with no text has none, and off shows what it showed before. The
+/// reply and `drawing.inspect` say when the squares are too small to print well or the text is too long.
+#[test]
+fn a_cells_qr_code_stands_clear_of_its_text_and_follows_it() {
+    let (mut s, sheet) = iso_7200_drawing();
+    let codes = |s: &Session| {
+        let d = s.drawing("test").unwrap().clone();
+        let block = build(s, &d, sheet).unwrap().scene.groups.into_iter().find(|g| g.kind == ObjectKind::TitleBlock).unwrap();
+        let fills = block.items.into_iter().filter_map(|item| if let Item::Fill { region } = item { Some(region) } else { None });
+        fills.collect::<Vec<_>>()
+    };
+    let code = |s: &mut Session, cell: &str, on: bool| run(s, "drawing.title_block.qr_code", json!({"cell": cell, "on": on}));
+    let ends = |regions: &[Region2]| {
+        let mut points = regions.iter().flat_map(|r| &r.outer.segs).map(|seg| seg.start());
+        let first = points.next().unwrap();
+        points.fold((first, first), |(low, high), p| (Vec2::new(low.x.min(p.x), low.y.min(p.y)), Vec2::new(high.x.max(p.x), high.y.max(p.y))))
+    };
+    typed(&mut s, json!({"identification_number": "SC-1042-07", "general_tolerances": ""}));
+    let other_fills = codes(&s).len();
+    for (cell, text) in [("identification_number", "SC-1042-07"), ("legal_owner", "Acme Ltd")] {
+        typed(&mut s, json!({cell: text}));
+        let (plain, undo) = (runs(&s, sheet), s.undo.len());
+        let reply = code(&mut s, cell, true);
+        assert!(reply["small_qr_code_mm"].is_null(), "the drawing number's cell has room for a code: {reply}");
+        assert!(reply["no_qr_code"].is_null() && s.undo.len() == undo + 1, "{reply}");
+        let shown = codes(&s);
+        let (low, high) = ends(&shown[other_fills..]);
+        let within = placed(&s, cell).rect;
+        assert!(within.min.x < low.x && within.min.y < low.y && high.x < within.max.x && high.y < within.max.y, "{low:?} {high:?} {within:?}");
+        assert!((high.x - low.x - (high.y - low.y)).abs() < 1e-9 && high.y - low.y > 5.0, "a square: {low:?} {high:?}");
+        let (run, cap_mm) = value_caps(&s, sheet, cell).into_iter().find(|(run, _)| run.text == text).unwrap();
+        let (from, to) = (run.origin.x, run.origin.x + width(text, cap_mm));
+        assert!(from > high.x || to < low.x || run.origin.y + cap_mm < low.y, "{text} at {from}..{to}, the code {low:?} {high:?}");
+        typed(&mut s, json!({cell: "SC-1042-08"}));
+        assert_ne!(codes(&s), shown, "the code follows the text");
+        code(&mut s, cell, false);
+        typed(&mut s, json!({cell: text}));
+        assert!(runs(&s, sheet) == plain && codes(&s).len() == other_fills, "the text alone again");
+    }
+    assert_eq!((code(&mut s, "general_tolerances", true)["no_qr_code"].is_null(), codes(&s).len()), (true, other_fills), "no text, no code");
+    // A long text has more and smaller squares, and one past what a code holds shows alone.
+    typed(&mut s, json!({"general_tolerances": "https://example.com/drawings/".repeat(8)}));
+    let small = code(&mut s, "general_tolerances", true)["small_qr_code_mm"].as_f64().unwrap();
+    assert!(small > 0.05 && small < title_block_code::LEAST_MODULE_MM, "{small}");
+    assert!(notes(&mut s, "general_tolerances").as_array().unwrap().iter().any(|note| note["small_qr_code_mm"] == small));
+    typed(&mut s, json!({"general_tolerances": "0123456789 abcdef ".repeat(180)}));
+    let reply = code(&mut s, "general_tolerances", true);
+    assert!(reply["no_qr_code"].is_string() && codes(&s).len() == other_fills, "{reply}");
+}
+
 /// A value that wraps breaks between words to its box's width, its lines running down a pitch apart
 /// from under the label, as far from it as the values of the row below are from theirs: a part's tolerances note on a
 /// new drawing. A line break always breaks. What

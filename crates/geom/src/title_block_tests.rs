@@ -16,7 +16,7 @@ fn field(source: Source, key: &str) -> Part {
 }
 
 fn text(cap_mm: f64, align: CellAlign, fit: Fit, parts: Vec<Part>) -> CellKind {
-    CellKind::Text(TextCell { content: Content(parts), cap_mm, align, fit, image: None, mass_unit: None, date_format: false })
+    CellKind::Text(TextCell { content: Content(parts), cap_mm, align, fit, image: None, mass_unit: None, date_format: false, qr_code: false })
 }
 
 fn sheet_layout(profile: &DrawingBorderProfile, size: PaperSize, orientation: Orientation) -> SheetLayout {

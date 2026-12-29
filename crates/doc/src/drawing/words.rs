@@ -3,8 +3,8 @@
 //!
 //! In the record a title block's label, a table's heading, a view label's words and a built-in
 //! template's text over a cell are [`PaperText`] messages, words can sit at their start side
-//! ([`CellAlign::Start`]), a date's cell can print the date's format and a cell can read the name of the
-//! drawing's file or the title of what its sheet documents. A release from before reads none of these: one of them in a sheet, a table or a view
+//! ([`CellAlign::Start`]), a date's cell can print the date's format, a cell can show its text
+//! as a QR code and a cell can read the name of the drawing's file or the title of what its sheet documents. A release from before reads none of these: one of them in a sheet, a table or a view
 //! makes it set that whole record aside. So a save writes what such a release wrote, the English text and the side English puts it, and what it
 //! left out in a field of its own at the record's top level ([`FIELD`]), which that release keeps as it
 //! came, opening the rest, as it does an image part. Reading puts them back ([`take_back`]).
@@ -118,6 +118,9 @@ pub(super) struct Aside {
     /// Its date's format is printed under its date.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     date_format: bool,
+    /// Its text is shown as a QR code too.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    qr_code: bool,
     /// The parts of its value that read the drawing's file name, by their place: the drawing's number is
     /// written there, the nearest thing such a release can read.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -224,6 +227,7 @@ pub(super) fn set_aside(d: &Drawing) -> (Cow<'_, Drawing>, Asides) {
             }
             if let CellKind::Text(text) = &mut cell.kind {
                 (aside.align, aside.date_format) = (side(&mut text.align), std::mem::take(&mut text.date_format));
+                aside.qr_code = std::mem::take(&mut text.qr_code);
                 aside.file_name = known_for_new(&mut text.content, Source::Drawing, [NUMBER, FILE_NAME]);
                 aside.title = known_for_new(&mut text.content, Source::Component, [NAME, TITLE]);
                 aside.reads = (!aside.file_name.is_empty() || !aside.title.is_empty()).then(|| text.content.clone());
@@ -267,6 +271,7 @@ pub(super) fn take_back(d: &mut Drawing, mut asides: Asides) {
             if let CellKind::Text(text) = &mut cell.kind {
                 unside(&mut text.align, aside.align);
                 text.date_format |= aside.date_format;
+                text.qr_code |= aside.qr_code;
                 if aside.reads.as_ref() == Some(&text.content) {
                     new_for_known(&mut text.content, Source::Drawing, [NUMBER, FILE_NAME], &aside.file_name);
                     new_for_known(&mut text.content, Source::Component, [NAME, TITLE], &aside.title);

@@ -89,6 +89,8 @@ tiny-skia = { workspace = true }
 # The checksum of the chunk a design's picture keeps its footprint in.
 crc32fast = { workspace = true }
 png = { workspace = true }
+# The QR code a title block's cell shows (src/title_block_code.rs): which squares are dark, nothing else.
+qrcodegen = { workspace = true }
 solidcraft-views = { workspace = true }
 solidcraft-color = { workspace = true }
 solidcraft-control = { workspace = true }

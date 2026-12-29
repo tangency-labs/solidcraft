@@ -308,6 +308,33 @@ fn a_logo_is_a_use_of_its_file() {
     d.validate().unwrap();
 }
 
+/// A cell shows a logo or its text as a QR code (#25100): each takes the other's place, a code saves with
+/// the drawing, and taking a logo off leaves a code alone.
+#[test]
+fn a_qr_code_and_a_logo_take_each_others_place() {
+    let (mut d, mut id_source) = with_blocks();
+    let first = d.sheets[0].id;
+    let code_of = |d: &Drawing, at: usize| {
+        let cells = &d.sheets[at].title_block.as_ref().unwrap().cells;
+        cells.iter().any(|c| c.name == "title" && matches!(&c.kind, CellKind::Text(text) if text.qr_code))
+    };
+    let file = ImageFile::from_file(d.allocate_id(&mut id_source).unwrap(), &png(8, 8)).unwrap();
+    d.set_logo(None, "title", Some(file.clone())).unwrap();
+    assert_eq!(d.set_qr_code(None, "title", true).unwrap().len(), 2);
+    assert!(code_of(&d, 0) && code_of(&d, 1) && d.images.is_empty(), "the logo's file goes with its last use");
+    let back = reopen(&d);
+    assert!(code_of(&back, 0) && code_of(&back, 1));
+    d.set_logo(None, "title", None).unwrap();
+    assert!(code_of(&d, 0), "no logo to take off");
+    d.set_logo(Some(&[first]), "title", Some(file)).unwrap();
+    assert!(!code_of(&d, 0) && code_of(&d, 1));
+    d.set_qr_code(None, "title", false).unwrap();
+    assert!(!code_of(&d, 1) && d.images.iter().count() == 1, "a logo stays where a code is taken off");
+    let before = d.clone();
+    assert!(d.set_qr_code(None, "projection", true).is_err() && d.set_qr_code(None, "nowhere", true).is_err());
+    assert_eq!(d, before);
+}
+
 /// A logo goes only in a text cell of a block, on sheets the drawing has. Every sheet is checked
 /// before any changes, so a refusal changes nothing; a sheet named twice is set once.
 #[test]

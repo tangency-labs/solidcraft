@@ -4122,6 +4122,7 @@ fn assemble<D: Borrow<Drawn>>(
             let mut group =
                 solidcraft_doc::drawing::projection_symbol::title_block_paper_in_line_group(&placed, record.id, projection, symbol_line_group);
             group.items.splice(0..0, logos.iter().cloned());
+            group.items.extend(text.codes.iter().cloned().map(|region| Item::Fill { region }));
             group.items.extend(text.runs.iter().cloned().map(Item::Text));
             Some(group)
         }

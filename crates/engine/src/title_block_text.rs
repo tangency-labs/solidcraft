@@ -16,10 +16,11 @@
 //!   with why, so one name in a script no font has never fails the sheet or its export. The window's
 //!   sheet doesn't wait for the search for fonts to fall back to: a text it is still looking for is
 //!   off the sheet until then ([`Laid::pending`]), never noted as refused.
+//!   A cell shown as a QR code gives its text a part of its box and the code the rest ([`title_block_code`]).
 //!   `drawing.inspect` reads the notes; the sheet scene sets what was measured ([`Laid::set`]),
 //!   without measuring again.
 
-use cad_values::Vec2;
+use cad_values::{Region2, Vec2};
 use solidcraft_doc::Document;
 use solidcraft_doc::bom::{Mass, Tree, Unmade};
 use solidcraft_doc::drawing::Drawing;
@@ -33,6 +34,7 @@ use solidcraft_geom::{Aabb2, EPS, Seg2Geom};
 use solidcraft_sketch::{Outcome, PaperFonts, PaperLines, SketchError, TextAlign, TextStyle};
 
 use crate::Session;
+use crate::title_block_code::{self, Room};
 
 /// A text cell as its sheet shows it: its name, its text, and the value typed text hides.
 #[derive(Clone, Debug, PartialEq)]
@@ -48,6 +50,10 @@ pub struct CellText {
 pub enum Note {
     Fit(Warning),
     Refused(String),
+    /// Its QR code's squares are smaller than [`title_block_code::LEAST_MODULE_MM`]: this many millimetres.
+    SmallCode(f64),
+    /// Why it has no QR code, only its text.
+    NoCode(String),
 }
 
 /// A block's text measured in its cells: each label's and value's lines with where the first
@@ -57,6 +63,8 @@ pub struct Laid {
     texts: Vec<(PaperLines, Vec2)>,
     /// The date formats under its dates ([`date_hint`]), kept apart from the text they only explain.
     hints: Vec<(PaperLines, Vec2)>,
+    /// Its QR codes' dark squares.
+    codes: Vec<Region2>,
     pub notes: Vec<(String, Note)>,
     /// Whether a text is off the sheet only until the search for a font to fall back to answers.
     pub pending: bool,
@@ -70,13 +78,15 @@ pub struct Set {
     /// The frame's text, set apart from the block's ([`lay_frame`]): it belongs to the border, which
     /// a sheet has with no title block.
     pub frame: Vec<TextRun>,
+    /// The dark squares of the block's QR codes ([`title_block_code`]).
+    pub codes: Vec<Region2>,
     pub fonts: Vec<Font>,
 }
 
 impl Set {
     /// Whether it draws what `other` does, in the same faces.
     pub fn same(&self, other: &Set) -> bool {
-        self.runs == other.runs && self.frame == other.frame && self.faces() == other.faces()
+        self.runs == other.runs && self.frame == other.frame && self.codes == other.codes && self.faces() == other.faces()
     }
 
     /// The faces it is set in, each once, in order of id: one family name can mean another face once
@@ -369,6 +379,33 @@ pub fn lay(
             value_box.max.y -= (lines.pitch * lines.lines.len().saturating_sub(1) as f64 - up).max(0.0);
             Ok((lines, at))
         });
+        let code = match (&cell.kind, shown_in(&cell.name)) {
+            (CellKind::Text(text), Some(value)) if text.qr_code => {
+                let label = label.as_ref().and_then(|label| label.as_ref().ok()).zip(cell.label.as_ref()).map(|((lines, at), label)| {
+                    let width = lines.lines.iter().map(|line| line.1).fold(0.0, f64::max);
+                    let before = match label.align.on_paper(right_to_left) {
+                        HAlign::Left => 0.0,
+                        HAlign::Centre => width / 2.0,
+                        HAlign::Right => width,
+                    };
+                    [at.x - before, at.x - before + width]
+                });
+                let room = Room { cell: placed.rect, value: value_box, label };
+                title_block_code::place(value, &room, text.cap_mm, text.align.on_paper(right_to_left), right_to_left)
+            }
+            _ => Ok(None),
+        };
+        match code {
+            Ok(Some(code)) => {
+                if code.module_mm < title_block_code::LEAST_MODULE_MM {
+                    notes.push(Note::SmallCode(code.module_mm));
+                }
+                out.codes.extend(code.regions);
+                value_box = code.text_box;
+            }
+            Ok(None) => {}
+            Err(why) => notes.push(Note::NoCode(why)),
+        }
         let mut value = match (&cell.kind, shown_in(&cell.name)) {
             (CellKind::Text(text), Some(value)) => Some(value_lines(text, value_box, fonts, value, right_to_left, as_saved, &mut notes)),
             _ => None,
@@ -857,7 +894,7 @@ impl Laid {
     /// The measured text set on paper, upright. Measuring admitted the font and found every glyph,
     /// so what was measured is set.
     pub fn set(&self) -> Set {
-        let mut out = Set::default();
+        let mut out = Set { codes: self.codes.clone(), ..Set::default() };
         for (lines, at) in self.texts.iter().chain(&self.hints) {
             if let Ok(Some((runs, fonts))) = lines.set(*at, 0.0) {
                 out.runs.extend(runs);

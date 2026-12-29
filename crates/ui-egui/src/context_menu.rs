@@ -400,8 +400,8 @@ pub struct MenuState {
     /// selection's objects, so the menu is the list's, and Renumber numbers that list (#22861).
     pub(crate) parts_list: Option<u64>,
     /// The title block text cell under the cursor when the sheet's menu opened: its sheet, its name
-    /// and whether it shows a logo, for Logo... and Remove Logo (#19031).
-    pub(crate) title_cell: Option<(u64, String, bool)>,
+    /// whether it shows a logo and whether it shows a QR code, for Logo..., Remove Logo (#19031) and QR Code.
+    pub(crate) title_cell: Option<(u64, String, bool, bool)>,
     /// The sketch of the 3D Brush stroke under the right-click.
     ink_sketch: Option<u64>,
     /// The exact point of the model under the right-click: Add Note Here anchors a note there.
@@ -1446,12 +1446,16 @@ fn drawing_items(app: &SolveApp) -> Vec<Item> {
         v.push(Item::sep());
     }
     // A title block text cell under the right-click takes a picture in place of its text (#19031).
-    if let Some((sheet, cell, logo)) = &app.menu.title_cell {
+    if let Some((sheet, cell, logo, qr_code)) = &app.menu.title_cell {
         let at = json!({"sheet": encode(*sheet), "cell": cell});
         v.push(act(TITLE_LOGO, "Logo\u{2026}", "drawing_image").with(at.clone()));
         if *logo {
-            v.push(act(TITLE_LOGO_REMOVE, "Remove Logo", "delete").with(at));
+            v.push(act(TITLE_LOGO_REMOVE, "Remove Logo", "delete").with(at.clone()));
         }
+        // The same cell takes its text as a QR code (#25100).
+        v.push(
+            act(TITLE_QR_CODE, "QR Code", "drawing_image").with(json!({"sheet": at["sheet"], "cell": at["cell"], "on": !qr_code})).checked(*qr_code),
+        );
         v.push(Item::sep());
     }
     v.push(cmd(app, "edit.undo", "Undo").on(!app.session.undo.is_empty()));
@@ -1467,15 +1471,34 @@ pub(crate) const HIDE_AUTO_MARK: &str = "ui.drawingHideAutoMark";
 pub(crate) const SHOW_HIDDEN_AUTO_MARKS: &str = "ui.drawingShowHiddenAutoMarks";
 pub(crate) const TITLE_LOGO: &str = "ui.drawingTitleLogo";
 pub(crate) const TITLE_LOGO_REMOVE: &str = "ui.drawingTitleLogoRemove";
+pub(crate) const TITLE_QR_CODE: &str = "ui.drawingTitleQrCode";
 
-/// The title block text cell under screen point `at` on the sheet shown: its sheet, its name and
-/// whether it shows a logo.
-fn title_cell_under(app: &SolveApp, at: Pos2) -> Option<(u64, String, bool)> {
+/// The title block text cell under screen point `at` on the sheet shown: its sheet, its name,
+/// whether it shows a logo and whether it shows a QR code.
+fn title_cell_under(app: &SolveApp, at: Pos2) -> Option<(u64, String, bool, bool)> {
     use solidcraft_engine::geom::title_block::CellKind;
     let (sheet, point) = crate::drawing_sheet_page::paper_under(app, at)?;
     let drawing = app.session.drawing("drawing.inspect").ok()?;
     let cell = crate::drawing_workspace::title_cell_at(drawing, sheet, point)?;
-    Some((sheet, cell.name.clone(), matches!(&cell.kind, CellKind::Text(text) if text.image.is_some())))
+    let CellKind::Text(text) = &cell.kind else { return None };
+    Some((sheet, cell.name.clone(), text.image.is_some(), text.qr_code))
+}
+
+/// QR Code: cell `p["cell"]` of sheet `p["sheet"]` shows its text as a code too, or its text alone again.
+/// A code that won't scan well on paper, or that the text is too long for, says so.
+pub(crate) fn title_qr_code(app: &mut SolveApp, p: Value) {
+    match app.run("drawing.title_block.qr_code", json!({"cell": p["cell"], "on": p["on"], "sheets": [p["sheet"]]})) {
+        Err(error) => app.set_status(error, true),
+        Ok(reply) => {
+            if let Some(mm) = reply["small_qr_code_mm"].as_f64() {
+                let said = tr!(app, "ui.drawing_title_cell.small_qr_code", size = &format!("{mm:.2}")).to_string();
+                app.set_status(said, false);
+            } else if reply["no_qr_code"].is_string() {
+                let said = tr!(app, "ui.drawing_title_cell.no_qr_code").to_string();
+                app.set_status(said, true);
+            }
+        }
+    }
 }
 
 /// Logo...: the app's file dialog asks for a PNG or JPEG, which cell `p["cell"]` of sheet `p["sheet"]`
