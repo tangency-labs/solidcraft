@@ -1,0 +1,1 @@
+sketch: a hairline strip inside a larger area no longer cuts into it or is added to it twice where areas are joined (#39699)

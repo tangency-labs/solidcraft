@@ -5229,7 +5229,9 @@ pub fn merge_regions(regions: &[Region2]) -> Vec<Region2> {
     // A region drawn again on top of another is one region (#5543): a circle drawn twice at one
     // place is two profiles, and extruded as two coincident tools a cut through a grid of holes
     // with four such circles retried with the tool nudged and took fifty times as long.
-    let distinct = without_repeats(regions);
+    // So is a strip between two copies of a spline that lies inside a region drawn without it:
+    // joined to that region, it would be taken away from it or added to it a second time.
+    let distinct = cad_geom::profile::without_strips_inside(without_repeats(regions), APART, ENDPOINT_JOIN_TOL);
     let regions = distinct.as_slice();
     // Curve ends this close are one corner of a profile, so two regions' copies of a boundary
     // whose corners are that close are one shared boundary: a tangent touch splits into two
@@ -6071,6 +6073,38 @@ mod tests {
             assert!(merged[0].holes.is_empty(), "{case}: {merged:?}");
             assert_eq!(merged[0].outer.segs.len(), 4, "{case}: {merged:?}");
             assert!((merged[0].area() - 1_057_019.952_6).abs() < 1e-6, "{case}: {merged:?}");
+        }
+    }
+
+    /// A rectangle with a fit spline drawn twice across it, both copies ending in the same
+    /// points and up to 0.00001 mm apart between them. The areas found are the whole rectangle
+    /// and a strip between the copies that lies in it; together they are the rectangle, at any
+    /// angle. Area 54.921317970424106 x 74.68165052872297 = 4101.614675244.
+    #[test]
+    fn a_strip_between_two_copies_of_a_spline_leaves_the_rectangle_whole() {
+        let (w, h) = (54.921317970424106, 74.68165052872297);
+        for turn in [0.0_f64, 0.5, 1.7] {
+            let at = |x: f64, y: f64| Vec2::new(x * turn.det_cos() - y * turn.det_sin(), x * turn.det_sin() + y * turn.det_cos());
+            let mut sk = Sketch::new();
+            for (a, b) in [((0.0, 0.0), (w, 0.0)), ((w, 0.0), (w, h)), ((w, h), (0.0, h)), ((0.0, h), (0.0, 0.0))] {
+                sk.add_line(at(a.0, a.1), at(b.0, b.1), None, None, None).unwrap_or_else(|e| panic!("{turn}: {e:?}"));
+            }
+            for mids in [
+                [(18.30710599014137, 30.814665385846464), (36.61421198028274, 26.101579228897457)],
+                [(18.30710599014137, 30.814655970849877), (36.61421198028274, 26.10157617890356)],
+            ] {
+                let pts = [(0.0, 27.185215353063974), mids[0], mids[1], (w, 43.16779848980592)]
+                    .into_iter()
+                    .map(|(x, y)| sk.add_point(at(x, y), None).unwrap_or_else(|e| panic!("{turn}: {e:?}")))
+                    .collect();
+                sk.add_curve(CurveKind::Spline { pts, control: false, degree: 3, periodic: false, nurbs: None, handles: Vec::new() }, None)
+                    .unwrap_or_else(|e| panic!("{turn}: {e:?}"));
+            }
+            let regions: Vec<Region2> = find_profiles_checked(&sk).profiles.into_iter().map(|p| p.region).collect();
+            let merged = merge_regions(&regions);
+            assert_eq!(merged.len(), 1, "{turn}: {merged:?}");
+            assert!(merged[0].holes.is_empty() && merged[0].outer.segs.iter().all(|s| matches!(s, Seg2::Line { .. })), "{turn}: {merged:?}");
+            assert!((merged[0].area() - w * h).abs() < 1e-6, "{turn}: {merged:?}");
         }
     }
 

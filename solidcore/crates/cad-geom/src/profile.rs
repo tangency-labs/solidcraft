@@ -567,6 +567,66 @@ fn coalesce_polygon_boundary(boundary: Loop2) -> Loop2 {
     Loop2 { segs }
 }
 
+/// `regions` without each strip narrower than `hair` that lies inside a larger one: the same
+/// ground drawn twice. Every sampled point of its outline has to be inside the larger region or
+/// within `tol` of its boundary, and one of them further inside than a strip along that boundary
+/// reaches. A strip beside a region, or in a hole of it, stays.
+///
+/// [`absorb_contained_regions`] proves the same on exact corners; this holds for a sketch turned
+/// to any angle, whose corners are rounded.
+#[must_use]
+pub fn without_strips_inside(regions: Vec<Region2>, hair: f64, tol: f64) -> Vec<Region2> {
+    let width = |r: &Region2| 2.0 * r.area() / r.outer.segs.iter().map(Seg2::length).sum::<f64>();
+    if regions.len() < 2 || !regions.iter().any(|r| width(r) <= hair) {
+        return regions;
+    }
+    let boxes: Vec<(f64, Aabb2)> = regions.iter().map(|r| (r.area(), r.bounds())).collect();
+    let inside = |i: usize, strip: &Region2| {
+        let Some(&(area, own)) = boxes.get(i) else {
+            return false;
+        };
+        regions.iter().zip(&boxes).any(|(larger, (its, b))| {
+            if *its <= area
+                || own.min.x < b.min.x - tol
+                || own.min.y < b.min.y - tol
+                || own.max.x > b.max.x + tol
+                || own.max.y > b.max.y + tol
+            {
+                return false;
+            }
+            let ready = larger.prepared();
+            let mut deep = false;
+            let all = strip.outer.segs.iter().all(|seg| {
+                [0.0, 0.25, 0.5, 0.75].into_iter().all(|t| {
+                    let p = seg.point_at(t);
+                    let away = std::iter::once(&larger.outer)
+                        .chain(&larger.holes)
+                        .flat_map(|l| &l.segs)
+                        .map(|s| s.distance_to(p))
+                        .fold(f64::INFINITY, f64::min);
+                    if ready.contains(p) {
+                        deep |= away > 2.0 * hair;
+                        true
+                    } else {
+                        away <= tol
+                    }
+                })
+            });
+            all && deep
+        })
+    };
+    let drop: Vec<bool> = regions
+        .iter()
+        .enumerate()
+        .map(|(i, r)| width(r) <= hair && inside(i, r))
+        .collect();
+    regions
+        .into_iter()
+        .zip(drop)
+        .filter_map(|(r, drop)| (!drop).then_some(r))
+        .collect()
+}
+
 /// Absorb union regions certified to lie inside a larger, hole-free polygon.
 /// Convex containers use each exact curve's control hull in every supporting half-plane.
 /// Otherwise outline supports must separate the full hull from every boundary edge;
@@ -4590,6 +4650,53 @@ mod tests {
         assert!(r.contains(ip), "{ip:?}");
         assert!(sq.contains(Vec2::new(1.0, 1.0)) && !sq.contains(Vec2::new(5.0, 1.0)));
         assert!(sq.centroid().dist(Vec2::new(2.0, 1.5)) < 1e-9);
+    }
+
+    /// A 0.002 wide strip across a 40 x 30 rectangle, from side to side, lies in it. The same
+    /// strip along the outside of the top side, one in a hole, and one 0.05 wide are kept.
+    /// Straight and turned by 0.5 rad, where no corner is exact.
+    #[test]
+    fn a_hairline_strip_inside_a_region_is_the_same_ground_twice() {
+        for turn in [0.0_f64, 0.5] {
+            let at = |x: f64, y: f64| {
+                let (s, c) = (det::sin(turn), det::cos(turn));
+                Vec2::new(x * c - y * s, x * s + y * c)
+            };
+            let quad = |p: [(f64, f64); 4]| Loop2 {
+                segs: (0..4)
+                    .map(|i| Seg2::Line {
+                        a: at(p[i].0, p[i].1),
+                        b: at(p[(i + 1) % 4].0, p[(i + 1) % 4].1),
+                    })
+                    .collect(),
+            };
+            let alone = |outer: Loop2| Region2 {
+                outer,
+                holes: Vec::new(),
+            };
+            let strip =
+                |y: f64, w: f64| alone(quad([(0.0, y), (20.0, y - w), (40.0, y), (20.0, y + w)]));
+            let plate = alone(quad([(0.0, 0.0), (40.0, 0.0), (40.0, 30.0), (0.0, 30.0)]));
+            let drilled = Region2 {
+                outer: plate.outer.clone(),
+                holes: vec![quad([(5.0, 9.0), (5.0, 11.0), (35.0, 11.0), (35.0, 9.0)])],
+            };
+            let left = |larger: &Region2, s: Region2| {
+                without_strips_inside(vec![s, larger.clone()], 0.005, 1e-4).len()
+            };
+            assert_eq!(left(&plate, strip(12.0, 0.002)), 1, "inside, turned {turn}");
+            assert_eq!(left(&plate, strip(12.0, 0.05)), 2, "wider, turned {turn}");
+            assert_eq!(
+                left(&plate, strip(30.001, 0.001)),
+                2,
+                "beside, turned {turn}"
+            );
+            assert_eq!(
+                left(&drilled, strip(10.0, 0.002)),
+                2,
+                "in a hole, turned {turn}"
+            );
+        }
     }
 
     /// A profile far from the origin has the area and centre it has at the origin: they are
