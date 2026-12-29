@@ -5191,7 +5191,10 @@ impl OffsetFacesExecutive {
             body,
             &faces,
             surfaces,
-            rounded_seam_joined,
+            local_operation::Moves {
+                rounded_seam_joined,
+                ..local_operation::Moves::default()
+            },
         )?;
         self.join_across_closed_walls(k, body, &targets, tol, swallowed)
     }
