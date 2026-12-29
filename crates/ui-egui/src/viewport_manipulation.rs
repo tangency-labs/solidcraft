@@ -325,7 +325,16 @@ impl Index {
         }
         for (key, mark) in self.marks() {
             if drag.is_none_or(|d| d.key != *key) {
-                mark.paint(&p, drag.is_none() && focus == Some(key), None);
+                let hot = drag.is_none() && focus == Some(key);
+                let mut peer = p.clone();
+                peer.multiply_opacity(if drag.is_some() {
+                    0.39
+                } else if focus.is_some() && !hot {
+                    0.82
+                } else {
+                    1.0
+                });
+                mark.paint(&peer, hot, None);
             }
         }
         if let Some(d) = drag

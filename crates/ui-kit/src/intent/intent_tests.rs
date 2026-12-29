@@ -1142,7 +1142,7 @@ fn viewport_handle_style_rounds_caps_joins_and_short_guides() {
             0 => {
                 check_cap(pivot);
                 let grip = mark.grip().unwrap();
-                check_cap(grip);
+                assert!(!circles.iter().any(|c| c.center == grip), "the shaft and head share one rounded tip");
                 let guide = output
                     .shapes
                     .iter()
@@ -1153,7 +1153,10 @@ fn viewport_handle_style_rounds_caps_joins_and_short_guides() {
                     .unwrap();
                 guide.into_iter().for_each(check_cap);
             }
-            1 => arc.iter().copied().for_each(check_cap),
+            1 => {
+                check_cap(arc[0]);
+                assert!(!circles.iter().any(|c| c.center == arc[1] || c.center == arc[2]));
+            }
             2 => check_cap(arc[2]),
             _ => check_cap(mark.grip().unwrap() - vec2(tokens.space_6, tokens.space_6)),
         }
@@ -1181,6 +1184,7 @@ fn viewport_handle_style_layers_all_surface_casings_before_ink() {
         let ink_or_casing = |shape: &Shape, color| match shape {
             Shape::Circle(circle) => circle.fill == color || circle.stroke.color == color,
             Shape::LineSegment { stroke, .. } => stroke.color == color,
+            Shape::Path(path) => path.stroke.color == egui::epaint::ColorMode::Solid(color),
             _ => false,
         };
         let first_ink = output.shapes.iter().position(|shape| ink_or_casing(&shape.shape, ink)).unwrap();
@@ -1190,19 +1194,8 @@ fn viewport_handle_style_layers_all_surface_casings_before_ink() {
         let bounds = mark.obstacle_bounds(PointerPrecision::Fine, None);
         for dir in [Vec2::X, Vec2::Y, -Vec2::X, -Vec2::Y] {
             let tip = pivot + dir * (tokens.space_10 * style.scale);
-            let cap = |color| {
-                output
-                    .shapes
-                    .iter()
-                    .find_map(|shape| match &shape.shape {
-                        Shape::Circle(circle) if circle.center == tip && circle.fill == color => Some(circle.radius),
-                        _ => None,
-                    })
-                    .unwrap()
-            };
-            let outer = cap(casing);
-            assert!((outer - cap(ink) - style.border_width * style.scale).abs() < 1e-5);
-            let edge = tip + dir * outer;
+            assert!(!output.shapes.iter().any(|shape| matches!(&shape.shape, Shape::Circle(circle) if circle.center == tip)));
+            let edge = tip + dir * (style.border_width * style.scale);
             assert!(mark.hit(edge, PointerPrecision::Fine));
             assert!(bounds.iter().any(|bounds| bounds.contains(edge)));
         }
@@ -1212,6 +1205,71 @@ fn viewport_handle_style_layers_all_surface_casings_before_ink() {
     }
 }
 
+#[test]
+fn viewport_handle_style_hover_wraps_the_whole_mark_and_bounds_its_guide() {
+    use egui::{Color32, Rect, Shape, pos2, vec2};
+    use manipulations::{HandleInk, HandleStyle, Mark};
+
+    let cx = context();
+    let t = solidcraft_theme::Tokens::get();
+    let viewport = Rect::from_min_size(egui::Pos2::ZERO, vec2(1400.0, 600.0));
+    let pivot = viewport.center();
+    let mark = Mark::Span { pivot, end: pivot + vec2(34.0, 0.0), axis: vec2(1.0, 0.0), ink: HandleInk::Neutral, style: HandleStyle::themed(&t) };
+    let output = cx.run_ui(egui::RawInput { screen_rect: Some(viewport), ..Default::default() }, |ui| {
+        mark.paint(ui.painter(), true, None);
+    });
+    let head_layers: Vec<_> = output
+        .shapes
+        .iter()
+        .filter_map(|s| match &s.shape {
+            Shape::Path(path) if path.points.len() == 7 => Some(path.stroke.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(head_layers.len(), 3);
+    assert_eq!(head_layers[0].color, egui::epaint::ColorMode::Solid(t.handle_neutral[1].gamma_multiply(0.27)));
+    assert_eq!(head_layers[1].color, egui::epaint::ColorMode::Solid(Color32::BLACK));
+    assert_eq!(head_layers[2].color, egui::epaint::ColorMode::Solid(t.handle_neutral[1]));
+    assert!(head_layers[0].width > head_layers[1].width && head_layers[1].width > head_layers[2].width);
+    assert!(output.shapes.iter().filter(|s| !matches!(s.shape, Shape::Noop)).all(|s| {
+        let bounds = s.shape.visual_bounding_rect();
+        bounds.left() > pivot.x - 150.0 && bounds.right() < pivot.x + 185.0
+    }));
+}
+
+#[test]
+fn viewport_handle_style_turn_uses_the_visible_approach_past_a_grazing_cusp() {
+    use egui::{Rect, Shape, pos2, vec2};
+    use manipulations::{HandleInk, HandleStyle, Mark};
+
+    let cx = context();
+    let t = solidcraft_theme::Tokens::get();
+    let viewport = Rect::from_min_size(egui::Pos2::ZERO, vec2(200.0, 140.0));
+    let tip = pos2(100.0, 65.0);
+    let mark = Mark::Turn {
+        pivot: pos2(60.0, 64.0),
+        arc: vec![pos2(63.0, 64.0), pos2(88.0, 64.5), pos2(101.0, 64.9), tip],
+        tangent: Some(vec2(-0.2, 0.01)),
+        ink: HandleInk::Neutral,
+        style: HandleStyle::themed(&t),
+    };
+    let output = cx.run_ui(egui::RawInput { screen_rect: Some(viewport), ..Default::default() }, |ui| {
+        mark.paint(ui.painter(), false, None);
+    });
+    let head = output
+        .shapes
+        .iter()
+        .find_map(|s| match &s.shape {
+            Shape::Path(path) if path.points.len() == 7 && path.stroke.color == egui::epaint::ColorMode::Solid(t.handle_neutral[0]) => Some(path),
+            _ => None,
+        })
+        .expect("one continuous chevron");
+    assert!(head.points.first().unwrap().x < tip.x && head.points.last().unwrap().x < tip.x);
+    assert!(head.points.iter().all(|point| point.x <= tip.x));
+    assert_eq!(mark.grip(), Some(tip));
+    assert!(mark.hit(tip, PointerPrecision::Fine));
+    assert!(mark.obstacle_bounds(PointerPrecision::Fine, None).iter().any(|bounds| bounds.contains(tip)));
+}
 #[test]
 fn viewport_manipulation_labels_clamp_in_their_own_pane() {
     use egui::{Rect, pos2, vec2};

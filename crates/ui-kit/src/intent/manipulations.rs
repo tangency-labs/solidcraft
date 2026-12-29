@@ -92,7 +92,7 @@ impl HandleStyle {
             HandleState::Idle
         };
         let short = Mark::short_span(pivot, grip, self, &t);
-        let arrow = self.arrow(grip, dir, ArrowRecipe::span(short, &t), state, &t);
+        let arrow = self.arrow(grip, dir, ArrowRecipe::span(short, &t), state, HandleInk::Neutral, &t);
         arrow.paint(p, &[pivot, grip], None, self.color(HandleInk::Neutral, state, &t));
     }
 
@@ -129,12 +129,24 @@ impl HandleStyle {
         Stroke::new(width, self.border_color.gamma_multiply(opacity))
     }
 
-    fn arrow(self, tip: Pos2, dir: Vec2, recipe: ArrowRecipe, state: HandleState, t: &Tokens) -> Arrow {
-        let length = recipe.length * self.scale() * Self::bounded(self.head_length_scale, 0.5, 2.0, 1.0) * (1.0 + [0.0, 0.06, 0.12][state as usize]);
+    fn halo(self, color: Color32, state: HandleState, t: &Tokens) -> Stroke {
+        match state {
+            HandleState::Idle => Stroke::NONE,
+            HandleState::Hover => Stroke::new(t.space_10 * 0.45 * self.scale(), color.gamma_multiply(0.27)),
+            HandleState::Drag => Stroke::new(t.space_10 * 0.25 * self.scale(), Color32::WHITE.gamma_multiply(0.75)),
+        }
+    }
+    fn head_length(self, nominal: f32) -> f32 {
+        nominal * self.scale() * Self::bounded(self.head_length_scale, 0.5, 2.0, 1.0)
+    }
+
+    fn arrow(self, tip: Pos2, dir: Vec2, recipe: ArrowRecipe, state: HandleState, ink: HandleInk, t: &Tokens) -> Arrow {
+        let length = self.head_length(recipe.length) * (1.0 + [0.0, 0.06, 0.12][state as usize]);
         let back = tip - dir * length;
         let wing = dir.rot90() * (length * Self::bounded(self.head_half_width_ratio, 0.2, 1.0, 0.56));
         let width = (recipe.width + t.space_10 * [0.0, 0.065, 0.115][state as usize]) * self.scale();
-        Arrow { points: [back + wing, tip, back - wing], width, casing: self.casing(t), head: self.head }
+        let halo = self.halo(self.color(ink, state, t), state, t);
+        Arrow { points: [back + wing, tip, back - wing], width, casing: self.casing(t), head: self.head, halo, start_cap: recipe.start_cap }
     }
 }
 
@@ -142,15 +154,16 @@ impl HandleStyle {
 struct ArrowRecipe {
     length: f32,
     width: f32,
+    start_cap: bool,
 }
 
 impl ArrowRecipe {
     fn span(short: bool, t: &Tokens) -> Self {
-        Self { length: if short { t.space_8 } else { t.space_10 }, width: t.space_10 * 0.23 }
+        Self { length: if short { t.space_8 } else { t.space_10 }, width: t.space_10 * 0.23, start_cap: true }
     }
 
     fn turn(short: bool, t: &Tokens) -> Self {
-        Self { length: if short { t.space_8 } else { t.space_10 }, width: t.space_10 * 0.24 }
+        Self { length: if short { t.space_8 } else { t.space_10 }, width: t.space_10 * 0.24, start_cap: true }
     }
 }
 
@@ -160,6 +173,8 @@ struct Arrow {
     width: f32,
     casing: Stroke,
     head: ArrowHead,
+    halo: Stroke,
+    start_cap: bool,
 }
 
 impl Arrow {
@@ -173,10 +188,16 @@ impl Arrow {
     }
 
     fn paint(self, p: &Painter, path: &[Pos2], measured: Option<[Pos2; 2]>, ink: Color32) {
+        self.paint_halo(p, path, measured);
         self.paint_casing(p, path, measured);
         self.paint_ink(p, path, measured, ink);
     }
 
+    fn paint_halo(self, p: &Painter, path: &[Pos2], measured: Option<[Pos2; 2]>) {
+        if self.halo.width > 0.0 {
+            self.paint_layer(p, path, measured, self.halo.color, visible_width(self.casing) + self.halo.width);
+        }
+    }
     fn paint_casing(self, p: &Painter, path: &[Pos2], measured: Option<[Pos2; 2]>) {
         let border = visible_width(self.casing);
         if border > 0.0 {
@@ -193,10 +214,22 @@ impl Arrow {
         if let Some(points) = measured {
             round_path(p, &points, stroke);
         }
-        round_path(p, path, stroke);
         match self.head {
-            ArrowHead::Chevron => round_path(p, &self.points, stroke),
+            ArrowHead::Chevron => {
+                let [left, tip, right] = self.points;
+                let before = tip.lerp(left, 0.2);
+                let after = tip.lerp(right, 0.2);
+                let apex = before.lerp(tip, 0.5).lerp(tip.lerp(after, 0.5), 0.5);
+                let mut shaft = path.to_vec();
+                if let Some(last) = shaft.last_mut() {
+                    *last = apex;
+                }
+                stroke_path(p, &shaft, stroke, [self.start_cap, false]);
+                let bend = |t| before.lerp(tip, t).lerp(tip.lerp(after, t), t);
+                round_path(p, &[left, before, bend(0.25), apex, bend(0.75), after, right], stroke);
+            }
             ArrowHead::Triangle => {
+                stroke_path(p, path, stroke, [self.start_cap, false]);
                 p.add(Shape::convex_polygon(self.points.to_vec(), color, Stroke::NONE));
                 if border > 0.0 {
                     let [a, b, c] = self.points;
@@ -212,24 +245,33 @@ fn visible_width(stroke: Stroke) -> f32 {
 }
 
 fn round_path(p: &Painter, points: &[Pos2], stroke: Stroke) {
+    stroke_path(p, points, stroke, [true, true]);
+}
+
+fn stroke_path(p: &Painter, points: &[Pos2], stroke: Stroke, caps: [bool; 2]) {
     if stroke.width <= 0.0 || stroke.color.a() == 0 || points.len() < 2 {
         return;
     }
-    // Butt-ended segments plus disks give round joints without a miter spike.
-    for pair in points.windows(2) {
-        if pair[0] != pair[1] {
-            p.line_segment([pair[0], pair[1]], stroke);
-        }
+    let mut points = points.to_vec();
+    points.dedup();
+    let [first, .., last] = points.as_slice() else { return };
+    let ends = [*first, *last];
+    if first == last {
+        points.pop();
+        p.add(Shape::closed_line(points, stroke));
+        return;
     }
-    let closed = points.first() == points.last();
-    let unique_end = if closed && points.len() > 2 { points.len() - 1 } else { points.len() };
-    for (i, &point) in points[..unique_end].iter().enumerate() {
-        if i == 0 || points[i - 1] != point {
+    if let [a, b] = points.as_slice() {
+        p.line_segment([*a, *b], stroke);
+    } else {
+        p.add(Shape::line(points, stroke));
+    }
+    for (point, cap) in ends.into_iter().zip(caps) {
+        if cap {
             p.circle_filled(point, stroke.width * 0.5, stroke.color);
         }
     }
 }
-
 fn round_guide(p: &Painter, points: [Pos2; 2], ink: Stroke, casing: Stroke, dash: f32, gap: f32) {
     let border = visible_width(casing);
     let outer = Stroke::new(ink.width + 2.0 * border, casing.color);
@@ -344,8 +386,8 @@ impl Mark {
             }
             Self::Turn { arc, .. } => {
                 if let Some(arrow) = a {
-                    let offset = grip - start;
-                    bounds.extend(arc.windows(2).map(|pair| Rect::from_two_pos(pair[0] + offset, pair[1] + offset).expand(arrow.stroke_extent())));
+                    let shaft = Self::turn_shaft(arc, grip, arrow, self.style(), &t);
+                    bounds.extend(shaft.windows(2).map(|pair| Rect::from_two_pos(pair[0], pair[1]).expand(arrow.stroke_extent())));
                 }
             }
             Self::Plane { axes, style, .. } => {
@@ -379,25 +421,30 @@ impl Mark {
 
     fn arrows(&self, grip: Pos2, state: HandleState, t: &Tokens) -> [Option<Arrow>; 4] {
         let style = self.style();
-        let arrow = |tip, dir, recipe| Some(style.arrow(tip, direction(dir)?, recipe, state, t));
+        let arrow = |tip, dir, recipe, ink| Some(style.arrow(tip, direction(dir)?, recipe, state, ink, t));
         match self {
             Self::Surface { .. } => {
-                let recipe = ArrowRecipe { length: t.space_4, width: t.space_2 };
-                [Vec2::X, Vec2::Y, -Vec2::X, -Vec2::Y].map(|dir| arrow(grip + dir * (t.space_10 * style.scale()), dir, recipe))
+                let recipe = ArrowRecipe { length: t.space_4, width: t.space_2, start_cap: false };
+                [Vec2::X, Vec2::Y, -Vec2::X, -Vec2::Y].map(|dir| arrow(grip + dir * (t.space_10 * style.scale()), dir, recipe, HandleInk::Neutral))
             }
-            Self::Span { pivot, end, .. } => {
+            Self::Span { pivot, end, ink, .. } => {
                 let recipe = ArrowRecipe::span(Self::short_span(*pivot, *end, style, t), t);
-                [arrow(grip, grip - *pivot, recipe), None, None, None]
+                [arrow(grip, grip - *pivot, recipe, *ink), None, None, None]
             }
-            Self::Turn { arc, tangent, .. } => {
-                let measured = Self::arc_direction(arc);
-                let recipe = ArrowRecipe::turn(measured.is_none(), t);
-                [tangent.and_then(direction).or(measured).and_then(|dir| arrow(grip, dir, recipe)), None, None, None]
+            Self::Turn { arc, tangent, ink, .. } => {
+                let approach = Self::turn_approach(arc, style, t);
+                let recipe = ArrowRecipe::turn(approach.is_none(), t);
+                let dir = approach.map(|(_, dir)| dir).or_else(|| tangent.and_then(direction));
+                [dir.and_then(|dir| arrow(grip, dir, recipe, *ink)), None, None, None]
             }
-            Self::Plane { pivot, axes, .. } => {
+            Self::Plane { pivot, axes, inks, .. } => {
                 let center = *pivot + (grip - self.grip().unwrap_or(grip));
                 let reach = (t.space_24 + t.space_14 + t.space_8) * style.scale();
-                let [a, b] = axes.map(|axis| arrow(center + axis * reach, axis, ArrowRecipe::span(false, t)));
+                let [u, v] = *axes;
+                let [a, b] = [
+                    arrow(center + u * reach, u, ArrowRecipe::span(false, t), inks[0]),
+                    arrow(center + v * reach, v, ArrowRecipe::span(false, t), inks[1]),
+                ];
                 [a, b, None, None]
             }
         }
@@ -432,11 +479,33 @@ impl Mark {
         [grip - u - v, grip + u - v, grip + u + v, grip - u + v]
     }
 
-    fn arc_direction(arc: &[Pos2]) -> Option<Vec2> {
-        let tip = arc.last()?;
-        arc.iter().rev().find(|p| *p != tip).and_then(|p| direction(*tip - *p))
+    /// Look back over a visible distance, beyond a nearly collapsed final sample.
+    fn turn_approach(arc: &[Pos2], style: HandleStyle, t: &Tokens) -> Option<(usize, Vec2)> {
+        let (&tip, before) = arc.split_last()?;
+        let (index, point) = before.iter().enumerate().rev().find(|(_, point)| separation(tip, **point) >= style.head_length(t.space_10))?;
+        Some((index, direction(tip - *point)?))
     }
 
+    fn turn_shaft(arc: &[Pos2], grip: Pos2, arrow: Arrow, style: HandleStyle, t: &Tokens) -> Vec<Pos2> {
+        let Some((join, along)) = Self::turn_approach(arc, style, t) else {
+            let back = arrow.points[0].lerp(arrow.points[2], 0.5);
+            return vec![back.lerp(grip, 0.375), grip];
+        };
+        let Some(tip) = arc.last() else { return Vec::new() };
+        let offset = grip - *tip;
+        let pre = arc[..join].iter().rev().find(|&&point| separation(arc[join], point) >= t.space_3 * style.scale());
+        // Near a reversal the projected return leg can double back over the
+        // incoming stroke. Keep the final approach instead of drawing a cusp.
+        let first = if pre
+            .and_then(|before| direction(arc[join] - *before))
+            .is_some_and(|incoming| cad_geom::vector::dot(components(incoming), components(along)) < 0.0)
+        {
+            join
+        } else {
+            0
+        };
+        arc[first..=join].iter().map(|point| *point + offset).chain(std::iter::once(grip)).collect()
+    }
     /// The captured mark stays in its original frame. Only the grip tracks travel.
     pub fn paint(&self, p: &Painter, hover: bool, moving: Option<Pos2>) {
         let Some(start) = self.grip() else { return };
@@ -468,6 +537,13 @@ impl Mark {
                 let radius = t.space_14 * scale;
                 let border = visible_width(casing);
                 let outline = if border > 0.0 { Stroke::new(width + 2.0 * border, casing.color) } else { Stroke::NONE };
+                let halo = style.halo(color, state, &t);
+                if halo.width > 0.0 {
+                    p.circle_stroke(grip, radius, Stroke::new(width + 2.0 * (border + halo.width), halo.color));
+                    for arrow in arrows.into_iter().flatten() {
+                        arrow.paint_halo(p, &[grip, arrow.points[1]], None);
+                    }
+                }
                 p.circle(grip, radius, t.input_fill(), outline);
                 // All four casings belong behind the cross so no branch can
                 // draw a dark seam through the ink at its shared centre.
@@ -483,8 +559,8 @@ impl Mark {
                 let color = style.color(*ink, state, &t);
                 if hover && moving.is_none() {
                     let Some(dir) = direction(*axis) else { return };
-                    let range = dir * p.clip_rect().size().length();
-                    round_guide(p, [*pivot - range, *pivot + range], Stroke::new(t.space_2, color), Stroke::NONE, t.space_2, t.space_4);
+                    let range = dir * (t.space_24 * 4.5 * scale);
+                    round_guide(p, [*pivot - range, grip + range], Stroke::new(t.space_2, color), Stroke::NONE, t.space_2, t.space_4);
                 }
                 if let Some(arrow) = a {
                     let short = Self::short_span(*pivot, *end, style, &t);
@@ -506,15 +582,7 @@ impl Mark {
             Self::Turn { arc, ink, .. } => {
                 let color = style.color(*ink, state, &t);
                 if let Some(arrow) = a {
-                    if Self::arc_direction(arc).is_none() {
-                        let back = arrow.points[0].lerp(arrow.points[2], 0.5);
-                        arrow.paint(p, &[back.lerp(grip, 0.375), grip], None, color);
-                    } else if grip == start {
-                        arrow.paint(p, arc, None, color);
-                    } else {
-                        let path: Vec<_> = arc.iter().map(|point| *point + (grip - start)).collect();
-                        arrow.paint(p, &path, None, color);
-                    }
+                    arrow.paint(p, &Self::turn_shaft(arc, grip, arrow, style, &t), None, color);
                 } else {
                     let casing = style.casing(&t);
                     let radius = t.space_4 * scale;
