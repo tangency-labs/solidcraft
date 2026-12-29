@@ -27,6 +27,7 @@ use crate::wire::{Wire, arc_from_3_points, arc_polyline};
 
 #[path = "wire_dual.rs"]
 mod dual;
+pub use dual::values::distinct_points;
 use dual::values::{plane_abs_distance, point_to_curve_distance_sq};
 use dual::{Dual, Num, V};
 use solidcraft_kernel::planar::{arc_circle_points, circle_points, plane_normal, plane_point};

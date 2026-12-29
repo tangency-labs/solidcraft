@@ -89,6 +89,50 @@ fn a_blend_between_two_blocks_outlines_keeps_building() {
     assert!((1536.0..6144.0).contains(&got), "the blend holds {got}");
 }
 
+/// The same two blocks: a stitched blend never gives them out unsewn (scx PF11619). Past the
+/// outlines' corners the blend's rims stay 0.12 off the edges, which the stitch must reach across.
+/// Before, it sewed only within the resolution, so the one body it left was open, both solids gone
+/// and nothing said. The blend is either one closed solid, between 1536 and 6144 more than the
+/// blocks as derived above, or refused with both blocks as they were.
+///
+/// Until scx joins edges that far apart (`EdgePending::Fit`, PF11619) it is the refusal.
+#[test]
+fn a_blend_that_does_not_sew_leaves_both_blocks_as_they_were() {
+    for g in ["g0", "g3"] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [-8, -6.4, 0], "length": 16, "width": 12.8, "height": 10, "body_name": "Low"}));
+        run(&mut s, "solid.box", json!({"corner": [-4, -3.2, 40], "length": 8, "width": 6.4, "height": 10, "operation": "new", "body_name": "High"}));
+        let rim = |x: f64, y: f64, z: f64| json!([[0, -y, z], [x, 0, z], [0, y, z], [-x, 0, z]]);
+        let made = s.execute(
+            "surface.blend",
+            &json!({
+                "from": {"body": "Low", "edges": rim(8.0, 6.4, 10.0)},
+                "to": {"body": "High", "edges": rim(4.0, 3.2, 40.0)},
+                "continuity": [g, g],
+                "stitch": true
+            }),
+        );
+        let shown = run(&mut s, "inspect.measure", json!({}));
+        let bodies = shown["bodies"].as_array().unwrap();
+        assert!(bodies.iter().all(|b| b["closed"] == true), "{g}: an open body: {shown}");
+        let volume = |name: &str| bodies.iter().find(|b| b["name"] == name).and_then(|b| b["volume_mm3"].as_f64());
+        match made {
+            Ok(_) => {
+                assert_eq!(bodies.len(), 1, "{g}: one solid: {shown}");
+                let more = shown["total"]["volume_mm3"].as_f64().unwrap() - 2048.0 - 512.0;
+                assert!((1536.0..6144.0).contains(&more), "{g}: the blend holds {more}");
+            }
+            Err(e) => {
+                assert!(e.to_string().contains("can't be stitched to both bodies"), "{g}: {e}");
+                assert_eq!(bodies.len(), 2, "{g}: both blocks: {shown}");
+                for (name, want) in [("Low", 2048.0), ("High", 512.0)] {
+                    assert!(volume(name).is_some_and(|v| (v - want).abs() < 1e-6 * want), "{g}: {name}: {shown}");
+                }
+            }
+        }
+    }
+}
+
 /// #38505: `coaxial-rims-blend-refused-0.69.0.sc`, saved by SolidCraft 0.69.0 (`solidcraft-cli run
 /// --allow-errors --save`), holds two upright cylinders on the z axis, Low of radius 4 from z = 0 and
 /// High of radius 18 and height 10 from z = 15, and a stitched G0 Blend Surface (Joint) from Low's top

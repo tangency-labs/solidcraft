@@ -3925,7 +3925,7 @@ fn assert_one_sound_chain_round(s: &Session, name: &str, faces: usize) {
 /// than the faces beside its edges, so it is then built with that side rolled over (#20018).
 /// It takes off 322.256695 mm3, the integral of [`CHAIN_ROUND_REMOVES`] for this plate's sizes,
 /// computed in solidcore-ops' `a_chain_round_that_has_to_roll_over_at_a_joint_builds`, which also
-/// derives the 20 faces: 9 of the round, on 7 pairs of faces the ball touches, two of the pairs
+/// derives the 19 faces: 8 of the round, on 7 pairs of faces the ball touches, one of the pairs
 /// cut in two at a joint of the chain.
 #[test]
 fn a_round_that_has_to_roll_over_at_a_joint_of_its_chain_is_built() {
@@ -3940,7 +3940,7 @@ fn a_round_that_has_to_roll_over_at_a_joint_of_its_chain_is_built() {
     }
     let sharp = volume(&mut s);
     run(&mut s, "solid.fillet", json!({"body": "P", "edges": [[40, 10, 25]], "radius": 4.25}));
-    assert_one_sound_chain_round(&s, "P", 20);
+    assert_one_sound_chain_round(&s, "P", 19);
     let (removed, expected) = (sharp - volume(&mut s), 322.256_694_821);
     assert!((removed - expected).abs() < 1e-6, "{removed} != {expected}");
 }

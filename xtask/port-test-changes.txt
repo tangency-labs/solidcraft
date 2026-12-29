@@ -127,7 +127,6 @@ crates/engine/src/cmd/fillet_connected_rounds_tests.rs::a_curvature_corner_of_a_
 crates/engine/src/cmd/fillet_connected_rounds_tests.rs::a_face_at_a_curvature_corner_is_refused_and_the_design_kept unknown scx's words for the same four refusals
 crates/engine/src/cmd/fillet_connected_rounds_tests.rs::riser_rounds_on_a_narrow_tread_build_after_the_ordinary_path_refuses D165+PF9073 the top edge's round keeps its place, 272.257234 by the section's integral
 crates/engine/src/cmd/fillet_connected_rounds_tests.rs::riser_rounds_reduced_by_0_69_0_stay_reduced D165+PF9073 made now, the full 1 mm builds, so nothing is reduced
-crates/engine/src/cmd/fillet_connected_rounds_tests.rs::round_with_a_flush_boss_inside_its_band_keeps_its_result unknown the round is the smooth one there too; the boss takes no room from the ball
 crates/engine/src/cmd/fillet_connected_rounds_tests.rs::top_round_follows_two_rounds_beside_a_flush_boss D182 the number is of the round that follows the boss's side, so the test asks for it
 crates/engine/src/cmd/fillet_connected_rounds_tests.rs::wall D39 this was a 30 x 2 x 10 wall whose two top edges' rounds past 1 mm were refused
 crates/engine/src/cmd/forms_prototype.rs::a_finished_open_box_thickens_into_a_closed_wall D43+PF3141 the four rim walls lie in the rim's plane and meet edge to edge, so they fold into one planar ring face...
@@ -279,7 +278,7 @@ crates/engine/src/tests/flush_side_that_dips.rs::combined unknown the overlap li
 crates/engine/src/tests/imported_ball_pocket_saved.rs::an_import_whose_ball_pocket_was_the_rest_of_the_ball_is_said unknown scx cannot read the wrong saved body and says so; the pocket is rebuilt right at once, by the block, ball and cap
 crates/engine/src/tests/join_beside_chamfered_bore.rs::joins_beside_a_chamfered_bore_saved_by_0_70_0_compute_again D97 the missing face is a measured difference: the saved body is kept and said; the join has three faces more
 crates/engine/src/tests/join_copies_saved.rs::a_pattern_0_71_0_split_two_bodies_with_opens_with_nothing_to_check unknown the port says of a design saved on solidcore that it is rebuilt on scx; nothing else may be said
-crates/engine/src/tests/join_touching_cylinders_saved.rs::a_join_that_lost_a_cylinder_in_0_70_0_says_so_when_opened D208 the second whole body is made again by scx, and is left out until Undo
+crates/engine/src/tests/join_touching_cylinders_saved.rs::a_join_that_lost_a_cylinder_in_0_70_0_holds_both_once_rechecked D208 the second whole body is made again by scx, and is left out until Undo
 crates/engine/src/tests/lid_block_cavity_saved.rs::an_inside_out_cavity_saved_by_0_69_0_is_taken_away_when_opened unknown scx takes a shell inside another for a cavity however its faces were written, so the volume is right from the start
 crates/engine/src/tests/loft_between_sizes_saved.rs::a_loft_whose_walls_cross_however_they_are_made_is_refused unknown scx's words for the same refusal
 crates/engine/src/tests/lost_piece_beside_rounded_bore_saved.rs::an_intersection_0_71_0_saved_with_a_lost_piece_is_shown_as_saved_and_reported D97 the step builds both pieces; the saved one is kept and said, Undo shows both
@@ -340,6 +339,7 @@ crates/engine/tests/draft_regressions.rs::a_taper_that_closes_the_profile_says_h
 crates/engine/tests/draft_regressions.rs::a_tapered_surface_extrude_reports_each_profile D152 decision 152's words, which name the profile by the place where its walls meet, not by a count. Main...
 crates/engine/tests/draft_regressions.rs::a_tapered_through_all_is_short_only_when_it_does_not_go_through D152 decision 152's words. The strip's middle is (0.1, 10), and it closes at 1.908 mm.
 crates/engine/tests/shell_regressions.rs::a_closed_shell_of_a_cone_with_a_variable_rim_round_is_hollow PF4819 main expects the hollow too; the volume is held to the worked-out value, a tighter bound
+crates/engine/tests/shell_regressions.rs::a_shell_grown_outward_opens_a_face_that_runs_smoothly_into_its_neighbours D224 the opened round face stays where it was and the walls stop at its edges, 6966.4707 for main's 7486.5666
 crates/engine/tests/shell_regressions.rs::a_shell_of_a_wall_with_very_close_breaks_builds unknown the volume is the wall's own integral, within 1e-6 mm over the shell's area; main asked 1e-5 mm3 around 0.69.0's figure
 crates/engine/tests/step_merge_regressions.rs::flawed_imports_package_without_history_as_they_are D153 neither part is marked "needs repair": the import says the vertex off its edges and the torus as surfaces
 crates/engine/tests/unit/boolean_regression_tests.rs::a_surface_of_open_and_closed_shells_is_trimmed_again D136 a closed surface is written as a surface, not as a solid; it is written as file.export writes it (the model's word says it is a surface) and read back to show it
@@ -356,7 +356,6 @@ crates/engine/tests/unit/cmd/loft_rails_tests.rs::a_loft_along_three_rails_saved
 crates/engine/tests/unit/cmd/loft_rails_tests.rs::an_internal_divider_rail_is_refused_before_covering_within_budget unknown the refusal says how far off the rail is (main #36713), 4/sqrt(2) mm
 crates/engine/tests/unit/cmd/loft_spacing_tests.rs::a_solid_that_misses_its_sections_is_not_taken_instead D131 the loft is refused by name instead of kept with no volume: its wall crosses itself (natural splines through the half axes)
 crates/engine/tests/unit/cmd/loft_spacing_tests.rs::a_solid_that_passes_through_itself_is_not_taken_instead D131 still refused, in decision 131's words
-crates/engine/tests/unit/cmd/shelled_ring_round_tests.rs::a_start_wall_round_refused_by_0_72_0_stays_refused_and_the_ring_as_saved unknown scx builds the round; saved ring kept, Undo shows its mirror image's volume
 crates/engine/tests/unit/cmd/sketch_flip_tests.rs::a_flipped_sketch_extrudes_the_other_way_and_offsets_along_the_planes_own_normal D10 a save here stamps the design with scx's route (owner ruling 2026-12-09
 crates/engine/tests/unit/cmd/sketch_flip_tests.rs::older_designs_open_rebuild_and_save_unchanged D10 a save here stamps the design with scx's route (owner ruling 2026-12-09
 crates/engine/tests/unit/cmd/sketch_helix_tests.rs::helix_points unknown main evaluates the piece through solidcore's record curve (record_curve, CurveEval::point)
@@ -408,6 +407,7 @@ crates/feature-mesh-fit/src/mesh_reconstruction/tests.rs::coplanar_triangles_fac
 crates/feature-mesh-fit/src/mesh_reconstruction/tests.rs::many_holes_keep_the_source_facets_when_analytic_work_is_bounded PF4610 the pin stopped its analytic fit at a fixed count of loops and kept the facets
 crates/feature-mesh-fit/src/ops/mesh.rs::a_folded_sliver_refusal_names_the_failed_check PF4610 the pin refused the sliver (its check failed on the folded base)
 crates/feature-weld/src/weld_build_tests.rs::a_fillet_too_large_names_the_sliverleg_that_fits unknown the refusal carries the leg in its field, as the kernel gives it; the weld no longer reads the words
+crates/io/src/design.rs::a_model_whose_bodies_pass_the_design_limit_fills_it unknown scx stores the first state's own bodies in a few bytes less than the third's, so the limit is a whole body below 32 of them, not a byte
 crates/io/src/glb_tests.rs::a_body_displayed_with_a_face_left_out_is_refused_not_written_with_a_hole D98 the error named the refused face by its index from 0
 crates/io/src/lib.rs::notes_say_short_only_for_a_face_under_the_angle D98 the notes read "face 3", "face 5" for face indices 3 and 5
 crates/kernel-api/src/modelling.rs::a_recognised_kept_apart_note_keeps_its_defect_cause_and_context D98 the notes named faces and edges by their indices from 0 ("faces 0, 1", "edge 4 of face 1")
@@ -523,6 +523,7 @@ crates/kernel/src/surface_offset.rs::joined_on_the_z_axis unknown main joins the
 crates/kernel/src/surface_offset.rs::same unknown main compares the joined and apart offsets' solidcore records; the port compares faces, edges, shells, area and box
 crates/kernel/src/surfaces.rs::a_stitch_across_too_wide_a_gap_says_so_and_what_helps unknown scx draws the upright sheet to the seam, so the strip across the gap belongs to it
 crates/kernel/src/surfaces.rs::a_tube_with_a_lid_too_far_below_it_is_refused_without_a_wrong_size unknown main refuses from 0.3 mm on (four times the gap round a closed seam); here the gap itself is judged, so 0.45 mm is sewn
+crates/kernel/src/surfaces.rs::a_wall_mitred_across_an_open_fold_names_every_edge_it_stands_on unknown main's constant Thicken leaves a wall over two edges without an origin; scx names it after the first, and all are named where asked
 crates/kernel/src/surfaces.rs::faces_crossed_from_takes_the_faces_a_seam_runs_across unknown main reads outline_bounds, exact there for planes; the port's is grown by each entity's accuracy, so the exact box is read
 crates/kernel/src/surfaces.rs::stitch_ranked_numbers_the_faces_by_their_bodies_ranks unknown main keeps the three faces that meet together (their shell); scx numbers every face by its body's rank,...
 crates/kernel/src/sweeps_tests.rs::a_sweep_wider_than_a_bend_says_so_moved_and_in_a_boolean unknown main builds the joined body and refuses it when it is checked; scx refuses the join itself, since only a...
@@ -543,6 +544,7 @@ crates/kernel/src/tests.rs::check_mitred_elbow_halves D178+PF10567 main wants on
 crates/kernel/src/tests.rs::fillet_consuming_a_side_face_makes_a_full_round D39 past 3 the rounds on each 6 mm end used to be refused as too large naming 3, the body unchanged
 crates/kernel/src/tests.rs::fillet_max_each_reduces_only_where_the_radius_does_not_fit D39 the edges that limit each other were the 14 x 6 x 10 post's four uprights at 3.5, which rule B now builds...
 crates/kernel/src/tests.rs::fillet_max_finds_the_largest_radius_that_works D39 the search ran on the 14 x 6 x 10 bar's uprights at 3.5, refused then and found 3
+crates/kernel/src/tests.rs::hostile_inputs_are_errors D218+PF11202 a box side of exactly 1e-5 mm is a box, only a thinner one is refused
 crates/kernel/src/tests.rs::rounds_of_opposite_edges_that_just_meet_are_built PF3326 rule B: past where they meet the two rounds end in a ridge, held to what they leave of the block
 crates/kernel/src/tests.rs::rounds_of_opposite_edges_that_run_into_each_other_meet_in_a_ridge_until_nothing_is_left PF3326 rule B: main refuses these; was ..._are_refused_with_the_largest_that_fits
 crates/kernel/src/thread_tests.rs::a_ring_past_the_sweeps_limits_is_refused_past_a_free_end_too unknown main asserts the refusal by solidcore's largest coordinate, which scx does not have

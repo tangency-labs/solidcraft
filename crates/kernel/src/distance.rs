@@ -57,6 +57,16 @@ pub struct BodyDistance {
     /// largest coordinate of the bodies, 4e-12 x (1 + that) mm. It says nothing of where the points
     /// lie, nor that no other pair is as near. [`body_distance`] may set it on a sampled answer.
     pub exact: bool,
+    /// How far (mm) below `distance` the least distance may still lie, from the queries Measure asks:
+    /// 0 where `exact`, else what the search had left to prove when it stopped (infinite where it
+    /// proved nothing). [`body_distance`] leaves it at 0.
+    pub unproved: f64,
+}
+
+/// What a search left unproved of `distance`, the bracket's lower end being `at_least`.
+fn left_unproved(exact: bool, distance: f64, at_least: f64) -> f64 {
+    let left = if at_least.is_nan() { f64::INFINITY } else { distance - at_least };
+    if exact { 0.0 } else { left.max(0.0) }
 }
 
 /// A body made ready for distance queries: its mesh's triangles under a hierarchy, and its faces
@@ -151,7 +161,7 @@ pub fn body_distance_measured(a: &DistanceShape, b: &DistanceShape, limit: f64) 
 fn body_distance_on(a: &DistanceShape, b: &DistanceShape, limit: f64, certify_work: u64) -> Result<Option<BodyDistance>> {
     let slack = 2.0 * (a.chord + b.chord);
     let Some(m) = a.mesh_closest(b, if limit.is_finite() { limit + slack } else { f64::INFINITY }) else { return Ok(None) };
-    let mesh = BodyDistance { distance: m.distance, from: m.a, to: m.b, exact: false };
+    let mesh = BodyDistance { distance: m.distance, from: m.a, to: m.b, exact: false, unproved: 0.0 };
     if a.body.is_mesh() || b.body.is_mesh() {
         return Ok(Some(mesh));
     }
@@ -222,7 +232,7 @@ fn body_distance_on(a: &DistanceShape, b: &DistanceShape, limit: f64, certify_wo
     if sampled && !(distance <= m.distance + chords && distance >= m.distance - chords) {
         return Ok(Some(mesh));
     }
-    Ok(Some(BodyDistance { distance, from, to, exact }))
+    Ok(Some(BodyDistance { distance, from, to, exact, unproved: 0.0 }))
 }
 
 /// Whether bodies `a` and `b`, as point sets, come within `tol` (mm) of each other, by scx_bodyq's
@@ -568,7 +578,8 @@ fn least_of(found: &[Searched]) -> Option<BodyDistance> {
     let nearer = |x: &BodyDistance, y: &BodyDistance| x.distance.total_cmp(&y.distance).then(y.exact.cmp(&x.exact));
     let best = found.iter().map(|s| s.nearest).min_by(nearer)?;
     let exact = best.exact && found.iter().all(|s| s.nearest.exact || s.at_least >= best.distance);
-    Some(BodyDistance { exact, ..best })
+    let at_least = found.iter().map(|s| if s.nearest.exact { s.nearest.distance } else { s.at_least }).fold(f64::INFINITY, f64::min);
+    Some(BodyDistance { exact, unproved: left_unproved(exact, best.distance, at_least), ..best })
 }
 
 /// The closest points of `curve` over `over` and the faces and edges of `body`: `size` is the
@@ -590,7 +601,8 @@ pub(crate) fn curve_closest(
     let (from, to) = (v3(from), v3(to));
     let (distance, at_least) = (from.dist(to), gap.gap.lower());
     let exact = proved(short, at_least, distance, scale);
-    Ok(Searched { nearest: BodyDistance { distance, from, to, exact }, at_least })
+    let unproved = left_unproved(exact, distance, at_least);
+    Ok(Searched { nearest: BodyDistance { distance, from, to, exact, unproved }, at_least })
 }
 
 /// Most Newton steps of [`polished`].
@@ -750,8 +762,9 @@ pub fn faces_closest(a: &Body, faces: &[usize], b: &Body, to: &[usize]) -> Resul
     let w = gap.witness.ok_or_else(|| KernelError::Failed("measure: the kernel found no closest points".into()))?;
     let (from, to) = (v3(w.a.point), v3(w.b.point));
     let distance = from.dist(to);
-    let exact = proved(short, gap.gap.lower(), distance, &|| largest_coordinate(&[a, b]));
-    Ok(Some(BodyDistance { distance, from, to, exact }))
+    let at_least = gap.gap.lower();
+    let exact = proved(short, at_least, distance, &|| largest_coordinate(&[a, b]));
+    Ok(Some(BodyDistance { distance, from, to, exact, unproved: left_unproved(exact, distance, at_least) }))
 }
 
 /// The width (mm) at which [`faces_meet_within`] leaves a gap at the reach undecided, where a
@@ -800,7 +813,7 @@ pub fn point_closest(p: Vec3, b: &Body, to: Members) -> Result<Option<BodyDistan
     let mut budget = Budget::new(WORK);
     let c = scx_bodyq::closest_to_point(rb, &faces, &edges, p3(p), &mut budget, &stop).map_err(|e| failed(&e))?;
     let c = c.ok_or_else(|| KernelError::Failed("measure: the kernel found no closest point".into()))?;
-    Ok(Some(BodyDistance { distance: c.distance.mm(), from: p, to: v3(c.point), exact: true }))
+    Ok(Some(BodyDistance { distance: c.distance.mm(), from: p, to: v3(c.point), exact: true, unproved: 0.0 }))
 }
 
 /// The point of `b` farthest from `p`, on its exact vertices, edges and trimmed faces; `from` is

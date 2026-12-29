@@ -6,6 +6,7 @@
 
 use crate::det::DetMath as _;
 use crate::{Vec2Geom, Vec3Geom};
+use crate::{affine, vector};
 use solidcraft_values::wire::Arr;
 use solidcraft_values::{Loop2, Region2, Seg2};
 use solidcraft_values::{Vec2, Vec3};
@@ -164,6 +165,23 @@ impl Rigid3 {
         (origin.is_finite() && unit(x) && unit(y) && x.dot(y).abs() <= FRAME_TOL).then(|| Rigid3 { x, y, z: x.cross(y), shift: origin })
     }
 
+    /// The frame of an axis placement as STEP has it (ISO 10303-42, `axis2_placement_3d`), at
+    /// `origin`: its z along `axis`, +Z when none is given, and its x the part of `ref_direction`
+    /// square to z. With no `ref_direction`, x is the part of +X, or of +Y where z is along X
+    /// (`first_proj_axis`). `None` for numbers that are not finite, a direction of no length, or a
+    /// `ref_direction` along the axis.
+    #[must_use]
+    pub fn axis_placement(origin: Vec3, axis: Option<Vec3>, ref_direction: Option<Vec3>) -> Option<Rigid3> {
+        let (_, z) = vector::length_and_unit(axis.unwrap_or(Vec3::Z).into())?;
+        let square = |v: Vec3| affine::frame_axes(z, v.into()).map(|[_, x]| Vec3::from(x));
+        let x = match ref_direction {
+            Some(given) => square(given)?,
+            None => square(Vec3::X).or_else(|| square(Vec3::Y))?,
+        };
+        let z = Vec3::from(z);
+        origin.is_finite().then(|| Rigid3 { x, y: z.cross(x), z, shift: origin })
+    }
+
     /// A vector turned.
     #[must_use]
     pub fn vector(&self, v: Vec3) -> Vec3 {
@@ -197,6 +215,19 @@ impl Rigid3 {
     #[must_use]
     pub fn seen_apart(&self, was: Vec3, now: &Rigid3, is: Vec3) -> f64 {
         self.inverse().point(was).distance(now.inverse().point(is))
+    }
+
+    /// The motion that lays this frame on the frame `to`: what stands somewhere in this frame
+    /// stands in the same place of `to` after it.
+    #[must_use]
+    pub fn onto(&self, to: &Rigid3) -> Rigid3 {
+        self.inverse().then(to)
+    }
+
+    /// This motion as an affine map.
+    #[must_use]
+    pub fn matrix(&self) -> affine::Matrix {
+        affine::from_axes([self.x.into(), self.y.into(), self.z.into()], self.shift.into())
     }
 
     /// The angle of the turn from this motion's to `other`'s, in radians.
@@ -235,5 +266,50 @@ mod tests {
         let spun = frame([30.0, 20.0, 5.0], y, [-1.0, 0.0, 0.0]);
         let apart = plate.seen_apart(was, &spun, was);
         assert!((apart - 1700.0_f64.sqrt()).abs() < 1e-12, "{apart}");
+    }
+
+    fn axes(axis: Option<Vec3>, ref_direction: Option<Vec3>) -> Option<[Vec3; 3]> {
+        Rigid3::axis_placement(Vec3::ZERO, axis, ref_direction).map(|f| [f.x, f.y, f.z])
+    }
+
+    /// By hand from y = z × x. With z along X or against it, X has no part square to z, so x is Y:
+    /// X × Y = Z and -X × Y = -Z. For z = (0, s, s) X is square already, and z × X = (0, s, -s).
+    #[test]
+    fn an_axis_placement_without_directions_takes_the_standards() {
+        let (x, y, z) = (Vec3::X, Vec3::Y, Vec3::Z);
+        assert_eq!(axes(None, None), Some([x, y, z]));
+        assert_eq!(axes(Some(x * 5.0), None), Some([y, z, x]));
+        assert_eq!(axes(Some(-x * 2.0), None), Some([y, -z, -x]));
+        let s = std::f64::consts::FRAC_1_SQRT_2;
+        let leaning = axes(Some(Vec3::new(0.0, 3.0, 3.0)), None).unwrap();
+        let expected = [x, Vec3::new(0.0, s, -s), Vec3::new(0.0, s, s)];
+        assert!(leaning.iter().zip(expected).all(|(a, b)| a.distance(b) < 1e-15), "{leaning:?}");
+    }
+
+    /// A reference direction that leans out of the plane square to z counts by its part in it:
+    /// (0, 3, 7) is Y there, and Z × Y = -X.
+    #[test]
+    fn an_axis_placement_squares_its_reference_direction() {
+        let (x, y, z) = (Vec3::X, Vec3::Y, Vec3::Z);
+        assert_eq!(axes(None, Some(Vec3::new(0.0, 3.0, 7.0))), Some([y, -x, z]));
+        assert_eq!(axes(Some(z), Some(z * -2.0)), None, "along the axis");
+        assert_eq!(axes(Some(z), Some(Vec3::ZERO)), None);
+        assert_eq!(axes(Some(Vec3::ZERO), None), None);
+        assert_eq!(axes(Some(Vec3::new(0.0, f64::NAN, 1.0)), None), None);
+        let nowhere = Vec3::new(f64::INFINITY, 0.0, 0.0);
+        assert_eq!(Rigid3::axis_placement(nowhere, None, None), None);
+    }
+
+    /// The first frame stands at (10, 0, 0) with z along X and x along Y, so its y is Z: the point
+    /// (x, y, z) is at (y, z, x - 10) in it. The second stands at (100, 50, 0) unturned, so the
+    /// point goes to (100 + y, 50 + z, x - 10).
+    #[test]
+    fn a_frame_laid_on_another_carries_its_points_there() {
+        let from = Rigid3::axis_placement(Vec3::X * 10.0, Some(Vec3::X), Some(Vec3::Y)).unwrap();
+        let to = Rigid3::axis_placement(Vec3::new(100.0, 50.0, 0.0), None, None).unwrap();
+        let laid = from.onto(&to);
+        assert_eq!(laid.point(Vec3::new(1.0, 2.0, 3.0)), Vec3::new(102.0, 53.0, -9.0));
+        assert_eq!(laid.matrix(), [[0.0, 0.0, 1.0, 0.0], [1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [100.0, 50.0, -10.0, 1.0],]);
+        assert_eq!(affine::apply_point(&laid.matrix(), [1.0, 2.0, 3.0]), [102.0, 53.0, -9.0]);
     }
 }

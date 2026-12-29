@@ -1854,7 +1854,9 @@ impl Document {
     /// are, and says so when `body` is the name of a feature rather than of a body.
     fn no_exact_body(&self, bodies: &[ModelBody], body: &str) -> DocError {
         if bodies.iter().any(|b| b.name == body) {
-            return DocError::Invalid(format!("body `{body}` is a mesh body, which has no exact faces to measure"));
+            return DocError::Invalid(format!(
+                "body `{body}` is a mesh body, which has no exact faces to measure; use Convert Mesh to make it a solid first"
+            ));
         }
         const SHOWN: usize = 8;
         let mut names: Vec<String> = bodies.iter().filter(|b| !b.body.is_mesh()).map(|b| format!("`{}`", b.name)).collect();
@@ -5349,12 +5351,16 @@ impl<'a> Picker<'a> {
     }
 
     /// The one body called `body` that the path places here, for a pick of its `what` (edge or
-    /// face) by index.
+    /// face) by index. A mesh body placed here is refused as one, with the way out (#41170).
     fn named(&mut self, body: &str, what: &str) -> Result<usize> {
         let named: Vec<usize> = (0..self.state.bodies.len()).filter(|i| self.state.bodies.get(*i).is_some_and(|b| b.name == *body)).collect();
-        let placed: Vec<usize> = named.into_iter().filter(|i| self.placed(*i).is_some()).collect();
+        let placed: Vec<usize> = named.iter().copied().filter(|i| self.placed(*i).is_some()).collect();
+        let mesh_here = |i: &usize| self.state.bodies.get(*i).is_some_and(|b| b.body.is_mesh() && self.doc.body_frame_at(b, self.path).is_ok());
         match placed.as_slice() {
             [b] => Ok(*b),
+            [] if named.iter().any(mesh_here) => Err(DocError::Invalid(format!(
+                "`{body}` is a mesh body, which has no edges or faces to pick; use Convert Mesh to make it a solid first"
+            ))),
             [] => Err(DocError::Invalid(format!("no body `{body}` with edges is placed here"))),
             _ => Err(DocError::Invalid(format!("more than one body is called `{body}`: give a point on the {what}"))),
         }

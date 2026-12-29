@@ -195,6 +195,30 @@ pub fn opening_corner(p: Vec2, tin: Vec2, q: Vec2, tout: Vec2, d: f64, round: bo
     OpenCorner { end, start, pieces }
 }
 
+/// Which way a counter-clockwise loop runs past the rounded corner at each end of its line from
+/// `a` to `b`: whether the next line past the round goes to the loop's inside of that line
+/// (square to it or at a slant), or back out. At `a`, then at `b`; `None` at an end with no
+/// rounded corner, and at both where no line of `segs` runs from `a` to `b` within `tol`.
+#[must_use]
+pub fn past_rounds(segs: &[Seg2], a: Vec2, b: Vec2, tol: f64) -> [Option<bool>; 2] {
+    let n = segs.len();
+    let on = |s: &Seg2| matches!(*s, Seg2::Line { a: p, b: q } if p.dist(a) <= tol && q.dist(b) <= tol);
+    let Some(k) = segs.iter().position(on) else {
+        return [None, None];
+    };
+    let inward = (b - a).perp();
+    let past = |back: bool| {
+        let at = |m: usize| segs.get(if back { (k + n - m) % n } else { (k + m) % n });
+        if matches!(at(1)?, Seg2::Line { .. }) {
+            return None;
+        }
+        let line = (2..n).filter_map(at).find(|s| matches!(s, Seg2::Line { .. }))?;
+        let way = if back { line.start() - line.end() } else { line.end() - line.start() };
+        Some(way.dot(inward) > 0.0)
+    };
+    [past(true), past(false)]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -384,5 +408,29 @@ mod tests {
         assert!(arc_between(&almost_full_moved, b_ext, a_ext).is_none());
         // Over-extending past a full turn across the gap must still be rejected.
         assert!(arc_between(&almost_full_moved, pt(-6.0_f64.to_radians()) * 1.1, pt(-5.0_f64.to_radians()) * 1.1,).is_none());
+    }
+
+    /// A 10 x 4 plate with its right corners rounded by 1; then its top corner's round runs on
+    /// into a step that goes back out.
+    #[test]
+    fn a_line_says_which_way_the_loop_runs_past_its_rounds() {
+        let p = Vec2::new;
+        let line = |a, b| Seg2::Line { a, b };
+        let round = |x, y, start| Seg2::Arc { center: p(x, y), radius: 1.0, start, sweep: std::f64::consts::FRAC_PI_2 };
+        let mut plate = vec![
+            line(p(0.0, 0.0), p(9.0, 0.0)),
+            round(9.0, 1.0, -std::f64::consts::FRAC_PI_2),
+            line(p(10.0, 1.0), p(10.0, 3.0)),
+            round(9.0, 3.0, 0.0),
+            line(p(9.0, 4.0), p(0.0, 4.0)),
+            line(p(0.0, 4.0), p(0.0, 0.0)),
+        ];
+        let right = (p(10.0, 1.0), p(10.0, 3.0));
+        assert_eq!(past_rounds(&plate, right.0, right.1, 1e-9), [Some(true), Some(true)]);
+        assert_eq!(past_rounds(&plate, p(0.0, 4.0), p(0.0, 0.0), 1e-9), [None, None]);
+        assert_eq!(past_rounds(&plate, p(0.0, 1.0), p(5.0, 1.0), 1e-9), [None, None]);
+        plate[4] = line(p(9.0, 4.0), p(12.0, 4.5));
+        plate[5] = line(p(12.0, 4.5), p(0.0, 0.0));
+        assert_eq!(past_rounds(&plate, right.0, right.1, 1e-9), [Some(true), Some(false)]);
     }
 }

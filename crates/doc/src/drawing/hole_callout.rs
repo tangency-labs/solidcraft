@@ -839,7 +839,7 @@ fn bore_prefix(id: u64, point: Option<&str>) -> String {
 
 /// Whether a face name, after its feature's `F<id>:`, is a bore's: `bore:…`, alone or after a point's
 /// role (`point:<id>:` or `point-digest:<hex>:`, which hold no `:` of their own).
-fn is_bore_role(role: &str) -> bool {
+pub(crate) fn is_bore_role(role: &str) -> bool {
     let role = match role.strip_prefix("point:").or_else(|| role.strip_prefix("point-digest:")) {
         Some(after) => after.split_once(':').map_or("", |(_, rest)| rest),
         None => role,

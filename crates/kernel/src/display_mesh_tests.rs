@@ -42,6 +42,31 @@ fn bent_sheet(length: f64) -> Body {
     extrude(&Plane::XY, &[Region2 { outer: outline, holes: vec![] }], 0.0, length).unwrap().pop().unwrap()
 }
 
+/// One edge asked for alone has the points the mesh draws it by, each round of the bend as an arc
+/// from vertex to vertex; a straight edge is its two ends. An edge past the body's gives none.
+#[test]
+fn an_edge_alone_is_drawn_as_the_mesh_draws_it() {
+    let b = bent_sheet(50.0);
+    let t = crate::MeshTolerance { chord: display_tol(&b), angle: Some(DISPLAY_ANGLE) };
+    let mesh = b.mesh(&t).unwrap();
+    assert_eq!(mesh.edges.len(), 24);
+    let mut arcs = 0;
+    for (i, drawn) in mesh.edges.iter().enumerate() {
+        let alone = b.edge_polyline(i, t.chord).unwrap().unwrap();
+        assert_eq!((alone.first(), alone.last()), (drawn.first(), drawn.last()), "edge {i}");
+        if matches!(b.edge_curve_kind(i), crate::EdgeCurveKind::Circle { .. }) {
+            arcs += 1;
+            // A quarter turn at most 20 degrees a chord, halved until it is: eight chords.
+            assert_eq!(alone.len(), 9, "edge {i}");
+            assert_eq!(&alone, drawn, "edge {i}");
+        } else {
+            assert_eq!(alone.len(), 2, "edge {i}");
+        }
+    }
+    assert_eq!(arcs, 4, "both rounds of the bend at both ends");
+    assert!(b.edge_polyline(mesh.edges.len(), t.chord).unwrap().is_none());
+}
+
 /// A 3000 x 1000 x 2 plate with round holes of `radius` at `centres`.
 fn plate_with_holes(centres: &[Vec2], radius: f64) -> Body {
     let holes = centres.iter().map(|c| Loop2::circle(*c, radius).reversed()).collect();

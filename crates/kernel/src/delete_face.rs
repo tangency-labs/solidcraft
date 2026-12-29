@@ -1716,7 +1716,7 @@ mod tests {
     /// A 3 mm chamfer (4.2 wide) of a hole in a 5 mm plate leaves 2 mm of wall; deleting the
     /// chamfer runs the wall up to the top, the plain hole. solidcore refused; scx heals it.
     #[test]
-    fn deleting_a_hole_chamfer_wider_than_the_wall_left_is_refused() {
+    fn deleting_a_hole_chamfer_wider_than_the_wall_left_gives_the_plain_hole() {
         let plate = box_solid(Vec3::ZERO, Vec3::new(40.0, 30.0, 5.0)).unwrap();
         let pin = cylinder(Vec3::new(20.0, 15.0, -1.0), Vec3::Z, 3.0, 7.0).unwrap();
         let holed = boolean(&plate, &pin, BoolOp::Cut).unwrap().unwrap();
@@ -1803,6 +1803,121 @@ mod tests {
         let wall = cylinder_faces(&chamfered);
         assert_eq!(wall.len(), 1, "{wall:?}");
         heals_to(&chamfered, &wall, frustum(3.0, 11.0, 8.0));
+    }
+
+    /// `b` is sound, of `volume` and `faces` faces.
+    fn gives(b: &crate::Body, volume: f64, faces: usize) {
+        let v = b.volume_at(1e-6).unwrap();
+        assert!((v - volume).abs() < 1e-7 * volume, "{v} vs {volume}");
+        assert_eq!(b.face_count(), faces);
+        assert_eq!(b.unmeshed_faces(), 0);
+        sound(b);
+    }
+
+    /// The faces of `b` at `points`.
+    fn faces_at(b: &crate::Body, points: &[Vec3]) -> Vec<usize> {
+        points.iter().map(|&p| b.nearest_face(p).unwrap().1).collect()
+    }
+
+    /// #41754: a shaft (r 7) with a 2 mm shoulder up to r 5, its edge chamfered by up to almost
+    /// the whole shoulder. The chamfer comes off at every size: π·(49·30 + 25·10).
+    #[test]
+    fn deleting_a_chamfer_as_wide_as_the_shoulder_left_gives_the_sharp_shoulder() {
+        let shaft = cylinder(Vec3::ZERO, Vec3::Z, 7.0, 30.0).unwrap();
+        let end = cylinder(Vec3::new(0.0, 0.0, 30.0), Vec3::Z, 5.0, 10.0).unwrap();
+        let stepped = boolean(&shaft, &end, BoolOp::Union).unwrap().unwrap();
+        for c in [0.8, 0.9, 1.0, 1.9] {
+            let chamfered = chamfer(&stepped, &[Vec3::new(7.0, 0.0, 30.0)], c).unwrap();
+            let cone = cone_faces(&chamfered, false);
+            assert_eq!(cone.len(), 1, "{cone:?}");
+            gives(&delete_faces(&chamfered, &cone).unwrap(), 1720.0 * std::f64::consts::PI, stepped.face_count());
+        }
+    }
+
+    /// #41754: a rounded rectangular hole (6.625 × 12, corners r 3) through a 5 mm plate with a
+    /// 0.4 mm chamfer round one end, four cones and four flat faces. All eight picked, they come
+    /// off: 4500 - 5·(6.625·12 - (4 - π)·9). Seven of them are refused.
+    #[test]
+    fn deleting_every_chamfer_face_of_a_rounded_hole_gives_the_plain_hole() {
+        let (x, y) = (3.3125, 6.0);
+        let pin = box_solid(Vec3::new(-x, -y, -1.0), Vec3::new(x, y, 6.0)).unwrap();
+        let corners = [(x, y), (-x, y), (x, -y), (-x, -y)].map(|(x, y)| Vec3::new(x, y, 2.0));
+        let pin = fillet(&pin, &corners, 3.0).unwrap();
+        let plate = box_solid(Vec3::new(-15.0, -15.0, 0.0), Vec3::new(15.0, 15.0, 5.0)).unwrap();
+        let holed = boolean(&plate, &pin, BoolOp::Cut).unwrap().unwrap();
+        // the middles of the eight sides `off` outside the hole's edge, at `z`
+        let sides = |off: f64, z: f64| {
+            let q = (3.0 + off) * std::f64::consts::FRAC_1_SQRT_2;
+            let mut at = vec![Vec3::new(x + off, 0.0, z), Vec3::new(-x - off, 0.0, z), Vec3::new(0.0, y + off, z), Vec3::new(0.0, -y - off, z)];
+            for (sx, sy) in [(1.0, 1.0), (1.0, -1.0), (-1.0, 1.0), (-1.0, -1.0)] {
+                at.push(Vec3::new(sx * (x - 3.0 + q), sy * (y - 3.0 + q), z));
+            }
+            at
+        };
+        let chamfered = chamfer(&holed, &sides(0.0, 0.0), 0.4).unwrap();
+        let picked = faces_at(&chamfered, &sides(0.2, 0.2));
+        let plain = 4500.0 - 5.0 * (6.625 * 12.0 - (4.0 - std::f64::consts::PI) * 9.0);
+        gives(&delete_faces(&chamfered, &picked).unwrap(), plain, holed.face_count());
+        assert!(delete_faces(&chamfered, &picked[..7]).is_err());
+    }
+
+    /// An L of a 40 × 30 × 8 floor and an 8 × 30 × 32 wall, a 4.5 mm round in its inner corner:
+    /// the block and its volume.
+    fn rounded_angle() -> (crate::Body, f64) {
+        let floor = box_solid(Vec3::ZERO, Vec3::new(40.0, 30.0, 8.0)).unwrap();
+        let wall = box_solid(Vec3::new(0.0, 0.0, 8.0), Vec3::new(8.0, 30.0, 40.0)).unwrap();
+        let angle = boolean(&floor, &wall, BoolOp::Union).unwrap().unwrap();
+        let volume = 9600.0 + 7680.0 + (1.0 - std::f64::consts::FRAC_PI_4) * 4.5 * 4.5 * 30.0;
+        (fillet(&angle, &[Vec3::new(8.0, 1.0, 8.0)], 4.5).unwrap(), volume)
+    }
+
+    /// #41749: a hole (r 1.75) through the wall of [`rounded_angle`], its mouth in the round, in
+    /// the round and the wall, or in the wall, and one leaning through both. Each closes, and the
+    /// block is the one the hole was cut from.
+    #[test]
+    fn deleting_a_hole_across_the_line_where_a_round_meets_a_wall_closes_it() {
+        let (angle, volume) = rounded_angle();
+        let level = [2.0, 3.0, 4.5, 6.0, 17.0].map(|up| (Vec3::new(0.0, 15.0, 8.0 + up), Vec3::X));
+        let leaning = (Vec3::new(-4.0, 15.0, 9.0), Vec3::new(1.0, 0.2, 0.25));
+        for (base, axis) in level.into_iter().chain([leaning]) {
+            let drill = cylinder(base, axis, 1.75, 30.0).unwrap();
+            let holed = boolean(&angle, &drill, BoolOp::Cut).unwrap().unwrap();
+            assert_eq!(holed.face_count(), angle.face_count() + 1);
+            let drilled = |f: &usize| matches!(crate::face_surface(&holed, *f), Some(crate::FaceSurface::Cylinder { radius, .. }) if (radius - 1.75).abs() < 1e-9);
+            let wall: Vec<usize> = (0..holed.face_count()).filter(drilled).collect();
+            gives(&delete_faces(&holed, &wall).unwrap(), volume, angle.face_count());
+        }
+    }
+
+    /// A separate box in the hole a selection would close: closed, the plate would hold the box
+    /// inside it, its 1 mm³ counted twice. In the middle of the hole and at its mouth it is refused, in
+    /// the plate and where the hole crosses the line between a round and a wall.
+    #[test]
+    fn a_hole_with_a_separate_box_in_it_is_not_closed_over_the_box() {
+        let boxed = |at: [f64; 3], size: [f64; 3]| {
+            let [x, y, z] = at;
+            let [a, b, c] = size;
+            box_solid(Vec3::new(x, y, z), Vec3::new(x + a, y + b, z + c)).unwrap()
+        };
+        let joined = |a: &crate::Body, b: &crate::Body, op| boolean(a, b, op).unwrap().unwrap();
+        let plate = boxed([0.0; 3], [30.0, 30.0, 10.0]);
+        let drill = cylinder(Vec3::new(15.0, 15.0, -1.0), Vec3::Z, 3.0, 20.0).unwrap();
+        let holed = joined(&plate, &drill, BoolOp::Cut);
+        let on_wall = Vec3::new(18.0, 15.0, 5.0);
+        heals_to(&holed, &faces_at(&holed, &[on_wall]), 9000.0);
+        for z in [4.0, 9.5] {
+            let with_box = joined(&holed, &boxed([14.5, 14.5, z], [1.0; 3]), BoolOp::Union);
+            assert!(delete_faces(&with_box, &faces_at(&with_box, &[on_wall])).is_err(), "box at z {z}");
+        }
+        let foot = joined(&boxed([0.0; 3], [40.0, 30.0, 10.0]), &boxed([0.0, 0.0, 10.0], [8.0, 30.0, 30.0]), BoolOp::Union);
+        let foot = fillet(&foot, &[Vec3::new(8.0, 1.0, 10.0)], 4.0).unwrap();
+        let drill = cylinder(Vec3::new(-1.0, 15.0, 14.0), Vec3::X, 2.0, 60.0).unwrap();
+        let holed = joined(&foot, &drill, BoolOp::Cut);
+        for x in [3.0, 7.5] {
+            let with_box = joined(&holed, &boxed([x, 14.5, 13.5], [1.0; 3]), BoolOp::Union);
+            let wall = faces_at(&with_box, &[Vec3::new(4.0, 15.0, 16.0)]);
+            assert!(delete_faces(&with_box, &wall).is_err(), "box at x {x}");
+        }
     }
 
     /// A wide hole (r 10) in a 5 mm plate with a 1 mm chamfer: the chamfer is removed.

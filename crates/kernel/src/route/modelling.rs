@@ -248,7 +248,7 @@ fn revolved(plane: &Plane, regions: &[Region2], origin: Vec2, dir: Vec2, angle: 
 /// everything or an intersection of disjoint bodies. The result carries its exact history
 /// ([`Body::history`]) over the operands `[a, b]` where the kernel reports it.
 pub fn boolean(a: &Body, b: &Body, op: BoolOp) -> Result<Option<Body>> {
-    held_boolean(a, b, op)?.map(|made| crate::validation::check_step("boolean", made)).transpose()
+    or_cancelled("boolean", held_boolean(a, b, op))?.map(|made| crate::validation::check_step("boolean", made)).transpose()
 }
 
 /// `body` cut by `tools` one after the other: what each left, up to the first that left nothing
@@ -272,13 +272,19 @@ pub fn cut_in_turn(body: &Body, tools: &[&Body]) -> Result<Vec<Option<Body>>> {
 
 /// `made`, checked as the evaluation's validation mode says ([`crate::validation::check_step`]).
 fn checked(what: &str, made: Result<Body>) -> Result<Body> {
-    made.and_then(|b| crate::validation::check_step(what, b))
+    or_cancelled(what, made).and_then(|b| crate::validation::check_step(what, b))
 }
 
 /// [`checked`] for a step that also says something of its inputs.
 fn checked_with<T>(what: &str, made: Result<(Body, T)>) -> Result<(Body, T)> {
-    let (b, extra) = made?;
+    let (b, extra) = or_cancelled(what, made)?;
     Ok((crate::validation::check_step(what, b)?, extra))
+}
+
+/// `made`, its failure said as a cancel where the work over this thread was stopped: whichever limit
+/// of the step scx met then, it is no refusal of the shape.
+fn or_cancelled<T>(what: &str, made: Result<T>) -> Result<T> {
+    made.map_err(|e| if crate::watch::stopped() { crate::KernelError::Stopped(format!("{what} cancelled")) } else { e })
 }
 
 type Held = std::sync::Arc<dyn solidcraft_kernel_api::HeldBody>;
@@ -619,10 +625,11 @@ pub fn shell(b: &Body, open: &[Vec3], thickness: f64) -> Result<Body> {
     checked("shell", held_one(b, OpKind::Shell, |k, o| k.shell(o.h, open, thickness)))
 }
 
-/// A sheet thickened to `thickness`, to both sides when `symmetric`.
+/// A sheet thickened to `thickness`, to both sides when `symmetric`: each sheet of the body on its
+/// own, the walls joined, and none of it left out ([`crate::surfaces::thicken`]).
 pub fn thicken(body: &Body, thickness: f64, symmetric: bool) -> Result<Body> {
     if held_by_scx(body) {
-        return checked("thicken", crate::offset_backend::thicken(body, thickness, symmetric));
+        return checked("thicken", crate::surfaces::thicken(body, thickness, symmetric));
     }
     checked("thicken", held_one(body, OpKind::Thicken, |k, o| k.thicken(o.h, thickness, symmetric)))
 }
@@ -914,14 +921,16 @@ pub fn loft_sheet_end_frames(
 /// given) shows with `shape`'s connectors and `rails`: every connector given and every pair of
 /// vertices its matching finds by itself, each with its point on every section as given. What
 /// the app draws as the loft's connector dots. `joins[s]` says which segments of section `s`
-/// come from the drawn curve of the segment before them.
+/// come from the drawn curve of the segment before them. `ring`: a surface loft with both ends g0,
+/// which takes closed sections in one plane where the loft itself does.
 pub fn loft_shown(
     sections: &[(Plane, Vec<Seg2>)],
     joins: &[Vec<bool>],
     rails: &[Vec<Vec3>],
     shape: &crate::LoftShape,
+    ring: bool,
 ) -> Result<Vec<crate::LoftShown>> {
-    crate::surfaces::loft_shown(sections, joins, rails, shape)
+    crate::surfaces::loft_shown(sections, joins, rails, shape, ring)
 }
 
 /// A solid from a planar loop of straight segments to an apex point off its plane (a pyramid).

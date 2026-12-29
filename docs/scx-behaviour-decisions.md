@@ -1722,7 +1722,8 @@ Each entry says:
 - **The trouble:** scx thickens one sheet at a time, so each got a wall of its own and the outside of the corner was left with a notch (1031.377 mm³ where 1036.004 is right), without a word.
 - **Now (2026-12-28):** the sheets are stitched across the gap first, then thickened as one, and the corner is filled as on solidcore. Nothing is said. The gap is measured between the sheets' own edges at the corners, up to half the thickness, and nothing further apart is joined. The sheets in the design stay as they are.
 - **Still said:** where that doesn't work, each sheet is thickened on its own and the feature says that the sheets don't touch at that edge and the corner has a notch. So it is where the two sheets face opposite ways: solidcore leaves that corner open too, without a word.
-- **Until:** scx thickens a closed sheet, which it can't yet, whatever the gaps. So where the sheets close all round (six walls of a box), the corners keep their notches and the feature says so.
+- **In the app since the merge of main 97225bb2a3:** until then the Thicken feature handed the whole body to scx, past this step; only the kernel's own tests came through it.
+- **Sheets that close all round** (the six walls of a box): since scx f2c71fb370 (PF11421) these are thickened as one too, and the corners are filled. Before, they kept their notches and the feature said so.
 - **Decided:** this port, 2026-12-27; the stitch 2026-12-28.
 - **Tests:** kernel `thicken_across_an_open_corner_says_that_it_left_a_notch`.
 
@@ -1772,7 +1773,7 @@ Each entry says:
 - **Not covered, as in main:** a piece split off a body the saved design has, where another step made that body. A cut's new piece belongs to the cut, and the body it was cut from to the step that first made it (Extrude1), so the rule does not list it. Where that body is as it was saved, the piece is shown, as before, and the message says that it was not in the design when it was saved. Where that body is kept as saved, the piece goes with it until Undo.
 - **Why:** a saved design opens as it was saved (decisions 97 and 180). The one case above is left as main has it.
 - **Decided:** this port, 2026-12-28, taking main's rule.
-- **Tests:** engine `a_join_that_lost_a_cylinder_in_0_70_0_says_so_when_opened` (left out), `a_cut_saved_without_its_piece_opens_as_saved_and_says_so` (shown and said); main's in `cmd/open_kept_tests.rs`.
+- **Tests:** engine `a_join_that_lost_a_cylinder_in_0_70_0_holds_both_once_rechecked` (left out), `a_cut_saved_without_its_piece_opens_as_saved_and_says_so` (shown and said); main's in `cmd/open_kept_tests.rs`.
 
 ### 209. A linked STEP assembly opens without the records that can't be read (main #41648)
 - **SolidCraft on solidcore:** refuses the whole parent file when one of its assembly records can't be read.
@@ -1849,3 +1850,54 @@ these ends only, where Run on was refused.
 - **Saved designs:** keep the body they were saved with, and say so.
 - **Decided:** this port, 2026-12-28 (PF10631, PF11492).
 - **Tests:** kernel `a_blend_from_a_flat_ring_s_edge_leaves_it_outward_all_round`, `the_chords_of_one_drawn_curve_have_no_corners`; engine `closed_edge_lofts`.
+
+### 218. A box with a side of exactly 0.00001 mm is a box (main #42630)
+- **SolidCraft on solidcore:** refuses a side of 0.00001 mm or less ("the box is too thin: each side must be longer than 0.00001 mm"), as solidcore takes two points that far apart for one.
+- **Now:** only a thinner side is refused: "the box is too thin: each side must be at least 0.00001 mm". A side of exactly 0.00001 mm passes the app's check.
+- **Until scx builds it:** scx itself still refuses that one length today (PF11202), with its own words.
+- **Why:** scx tells points 0.00001 mm apart from each other; only nearer ones are one point.
+- **Decided:** Brett (scx's list, D190).
+- **Tests:** kernel `hostile_inputs_are_errors`.
+
+### 219. A surface loft between closed sections in one plane is refused by name for now (main #40389)
+- **SolidCraft on solidcore:** builds the ring between them, a face for each side.
+- **Now:** refused, as not ported yet, and so are its connector handles. scx's loft takes no two neighbouring sections in one plane (PF11209). With guide rails or an end above g0 it is refused on both.
+- **Ends when:** scx builds the ring. The app makes no ring of its own meanwhile: a flat face with a hole has one face where the loft has one for each side, and names would follow it.
+- **Decided:** this port, 2026-12-28.
+- **Tests:** main's in kernel `loft_rails_tests.rs`, red until then.
+
+### 220. A stopped distance search says how much nearer the true distance may be (main #42521)
+- **SolidCraft on solidcore:** says so for two picked edges, in words about edges.
+- **Now:** for faces, edges and whole bodies alike: "approximate: the search stopped before it could prove this distance the least; the true distance is at most … mm less". Where the search proved nothing, the last part is left out.
+- **Why:** scx searches them all the same way and gives the same bound for each.
+- **Decided:** this port, 2026-12-28.
+- **Tests:** kernel `a_losing_search_that_stopped_short_leaves_the_least_distance_unproved`.
+
+### 221. A Thread or a Shaft Spline that would leave a fillet resting on an edge behind is refused (#42589, scx PF11200)
+- **The case:** a modelled Thread sets the shaft's face to its own size first, and so does a Shaft Spline. A fillet at the shaft's foot that is wider than the collar's ledge rests on the collar's rim and did not follow: 13601.222 mm³ for a shaft drawn at 9.7, and another volume for each size it was drawn at, with nothing said.
+- **Now:** scx refuses to move a face beside such a round, on turned parts too, for every feature that moves faces. The feature names the round and says to make this edit first, then the round. Offset Face, Press Pull, Transform Face and Replace Face still say it in their own words where the design's names show that a fillet made the round.
+- **Existing designs:** a body saved with the round left behind opens as it was saved, with a message, and Undo shows the feature refused.
+- **Tests:** engine `thread_beside_foot_round`, kernel `an_offset_that_a_round_cannot_follow_names_its_face`.
+
+### 222. A blend is not cut off where the flat face beside its edge goes on smoothly (#38511, #38792)
+- **Before (the port):** where scx refused a round or a chamfer at an inside edge as too large, the flat face beside it was carried on and the blend kept within that face's outline, also where the face goes on smoothly into an earlier round. The blend ends in a ledge there: with a hole beside the foot of a low rounded step, up to 72.312 mm³ were missing of 8539.188437, with no message.
+- **Now:** carrying the face on applies only where every edge that the blend runs past is proved sharp. Else scx's refusal stands. So it is for the walls of a chamfer clipped at the outside surface.
+- **Not so:** a face whose outline turns away at a corner (solidcore#3252): as before.
+- **Ends when:** scx builds those rounds beside a hole (PF11545, PF11546).
+- **Tests:** kernel `a_low_step_s_rounds_beside_a_hole_are_right_or_refused`, `a_foot_s_round_past_a_hole_in_the_floor_s_front_is_right_or_refused`, `a_foot_s_blend_past_a_wall_that_turns_smoothly_is_right_or_refused`; engine `tube_under_a_fillet`.
+
+### 223. A loft along one rail bends with its sections (D191, scx PF10908 and PF11321)
+- **SolidCraft on solidcore:** between two sections that lean to each other the loft's middle runs along the straight line between them. A quarter pipe from two circles along one rail on its outside came out about seven times too large.
+- **Now:** the middle runs along the arc that turns as the sections do, so that loft is the pipe, within 0.5 %. Two equal parallel sections keep their size between them.
+- **Existing designs:** the same holds for saved lofts. One that comes out differently opens as saved, with the message that it came out differently, and Undo shows the rebuilt one.
+- **Known:** where a section only just leans, the volume steps by up to about 12 % from the parallel case (PF11445).
+- **Decided:** Brett (dashboard D191).
+- **Tests:** engine `a_loft_between_two_circles_bends_with_them_along_one_rail`.
+
+### 224. A shell grown outward stops at the old face where a smooth round face is opened (D195, #42475)
+- **SolidCraft on solidcore:** the opened round face grows with the walls beside it, and the hollow is cut through it. A block with a rounded end (36 + 10.8 x 21.6 x 12 mm), 2 mm outward with that end open, is 7486.5666 mm³.
+- **Now:** the opened face stays where it was, as a flat one does, and the walls beside it stop at its edges at their full thickness: 6966.4707 mm³.
+- **Both sides:** solidcore refuses it, as a wall would close the opening. Here the hollow runs on to the opened face, so it is open and built: 6158.7706 mm³ for the same block.
+- **Existing designs:** a body saved the other way opens as saved, with the message that it came out differently, and Undo shows the rebuilt one.
+- **Decided:** Brett, 2026-12-28 (dashboard D195, "old", after seeing pictures of both).
+- **Tests:** engine `a_shell_grown_outward_opens_a_face_that_runs_smoothly_into_its_neighbours`, `a_shell_whose_opened_round_end_grew_says_so_when_opened`.

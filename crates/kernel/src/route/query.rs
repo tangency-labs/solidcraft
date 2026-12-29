@@ -640,6 +640,20 @@ pub fn face_surface_points(body: &crate::Body, face: usize, points: &[[f64; 3]])
     Ok(points.iter().map(|&p| surface.closest_point(p, mid).ok().map(|c| c.point)).collect())
 }
 
+impl crate::Body {
+    /// The points of face `face`'s exact surface nearest each of `points` ([`face_surface_points`]).
+    ///
+    /// # Errors
+    /// [`crate::KernelError::Invalid`] for a face past the body's; scx's refusal of the face's
+    /// surface; a mesh body.
+    pub fn face_surface_points(&self, face: usize, points: &[[f64; 3]]) -> crate::Result<Vec<Option<[f64; 3]>>> {
+        if face >= self.face_count() {
+            return Err(crate::KernelError::Invalid(format!("face surface points: face {face} is past the body's faces")));
+        }
+        face_surface_points(self, face, points).map_err(|e| crate::KernelError::Failed(e.0))
+    }
+}
+
 /// Whether face `face` (its index in id order) of `body` has a parameter form that turns its
 /// normal against the face's own.
 ///

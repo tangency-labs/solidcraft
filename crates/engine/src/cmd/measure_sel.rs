@@ -1374,11 +1374,12 @@ pub(crate) fn measure_items(s: &Session, items: &Value) -> Result<Value> {
         // surfaces do, not where the display mesh's chords and triangles do (#17823). Where the
         // kernel's solve can't answer for face pairs, measurement fails; existing edge paths
         // retain their marked approximate result.
-        let mut stopped = false;
+        // What the search left unproved of the distance, where it stopped before it was done.
+        let mut stopped = None::<f64>;
         match exact_closest(&world, a, b) {
             Ok(Some(e)) => {
                 out.set_closest(e.distance, e.from, e.to);
-                stopped = !e.exact;
+                stopped = (!e.exact).then_some(e.unproved);
             }
             Ok(None) => {}
             Err(e) => {
@@ -1403,15 +1404,19 @@ pub(crate) fn measure_items(s: &Session, items: &Value) -> Result<Value> {
         {
             out.set_closest(d, p, q);
             // The searched points are not the answer any more.
-            stopped = false;
-            if !exact {
+            stopped = None;
+            if exact {
+                out.closest_exact = None;
+                out.closest_note = None;
+            } else {
                 out.closest_exact = Some(false);
                 out.closest_note = Some("approximate, from the display mesh".into());
             }
         }
-        if stopped {
+        if let Some(unproved) = stopped {
+            let less = if unproved.is_finite() { format!("; the true distance is at most {unproved:.3e} mm less") } else { String::new() };
             out.closest_exact = Some(false);
-            out.closest_note = Some("approximate: the search stopped before it could prove this distance the least".into());
+            out.closest_note = Some(format!("approximate: the search stopped before it could prove this distance the least{less}"));
         }
         // A sketch ellipse comes nearest where the ellipse itself does (#22981), by the kernel's
         // ellipse query. The answer is exact where it is proved closest; where the search stopped

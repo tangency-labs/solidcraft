@@ -27,6 +27,14 @@ pub(crate) fn refused(op: &str, wall: Option<f64>, e: OffsetError) -> KernelErro
 /// is "a face".
 pub(crate) fn refused_on(b: Option<&Body>, op: &str, wall: Option<f64>, e: OffsetError) -> KernelError {
     let mm = crate::blend::trimmed_mm;
+    // Under a limit of its work ([`crate::stop::within_polls`]) a search that ran out of its share has
+    // spent the limit, as one that ran out of all of it has.
+    if e.kind() == ErrorKind::Exhausted
+        && let Some(limited) = crate::stop::current().filter(|stop| stop.work_limit().is_some())
+    {
+        limited.work_spent();
+        return KernelError::Stopped(format!("{op} cancelled"));
+    }
     match e {
         // The walls just meet: thinner they stay apart, thicker they cross and merge.
         OffsetError::WallsTouch { .. } => {
@@ -170,6 +178,10 @@ fn blend_words(b: Option<&Body>, face: FaceId, why: &OffsetUnsupported) -> (Stri
             ),
             face,
         ),
+        // (a round that rests on an edge beside a face that moves, scx PF11200, or one a bar or a slot cuts)
+        OffsetUnsupported::Blend { why: BlendWhy::Unread, .. } => {
+            (format!("{} is a round that can't follow this change: make this edit first, then the round", face_named(b, face)), face)
+        }
         why => (why.to_string(), face),
     }
 }
@@ -245,7 +257,7 @@ pub(crate) fn exact_pick_reach(b: &Body) -> f64 {
 }
 
 /// The face indices of `b` under the points `at`, within the exact picking reach.
-fn picked(b: &Body, at: &[Vec3]) -> Result<Vec<usize>> {
+pub(crate) fn picked(b: &Body, at: &[Vec3]) -> Result<Vec<usize>> {
     let reach = exact_pick_reach(b);
     let mut out = Vec::new();
     for &p in at {

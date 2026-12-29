@@ -2118,6 +2118,9 @@ fn cmd_export_snapshot(args: &[String]) -> Result<(), String> {
     let mut text = solidcraft_exchange::to_json(&snapshot).map_err(|e| e.to_string())?;
     text.push('\n');
     solidcraft_engine::io::write_atomic(std::path::Path::new(out), text.as_bytes(), false).map_err(|e| format!("{out}: {e}"))?;
+    for warning in &snapshot.warnings {
+        solidcraft_engine::note!("{path}: warning: {warning}");
+    }
     let faces: usize = snapshot.bodies.iter().map(|b| b.faces.len()).sum();
     let triangles: usize = snapshot.bodies.iter().flat_map(|b| &b.faces).map(|f| f.triangles.len()).sum();
     solidcraft_engine::note!("{out}: {} bodies, {faces} faces, {triangles} triangles", snapshot.bodies.len());
@@ -3274,7 +3277,7 @@ mod tests {
         let s = super::load(&packed.0.to_string_lossy()).unwrap();
         let volume = solidcraft_engine::kernel::measure(&s.model.state().bodies[0].body).unwrap().volume;
         assert!((volume - 6000.0).abs() < 1e-6, "{volume}");
-        for (ending, reason) in [("stpA", "holds several STEP files"), ("stpx", "holds STEP data as XML")] {
+        for (ending, reason) in [("stpA", "holds several STEP files"), ("stpxZ", "holds STEP data as XML")] {
             let unread = file(ending);
             std::fs::write(&unread.0, &archive).unwrap();
             let said = super::load(&unread.0.to_string_lossy()).err().unwrap();
