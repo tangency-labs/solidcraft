@@ -14,8 +14,10 @@ as_built	false
 assistant	false
 auto_constrain	false
 axis	false
+axis_at_angle	false
 axis_edge	false
 axis_normal_to_face	false
+axis_offset	false
 axis_through_cylinder	false
 axis_two_planes	false
 axis_two_points	false

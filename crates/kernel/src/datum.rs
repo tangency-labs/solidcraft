@@ -12,7 +12,7 @@ use solidcraft_kernel_api::face_surface::FaceSurface;
 use solidcraft_kernel_api::record::brep::Curve;
 use solidcraft_kernel_api::record::{Plane, Vec3};
 
-pub use solidcraft_kernel_api::datum::{DatumRefusal, DatumRefused, Line};
+pub use solidcraft_kernel_api::datum::{AxisFrame, DatumRefusal, DatumRefused, Line};
 #[cfg(feature = "solidcore")]
 pub use solidcraft_kernel_solidcore::point_path::record_curves;
 
@@ -212,6 +212,46 @@ pub fn plane_at_angle(p: &Plane, axis: Line, angle: f64) -> Result<Plane> {
         Which::Solidcore => Ok(Solidcore.plane_at_angle(p, axis, angle)?),
         #[cfg(not(feature = "solidcore"))]
         Which::Stub => Err(unbuilt("plane_at_angle")),
+    }
+}
+
+/// The unit directions of an axis's frame, right-handed: along the axis, across it in the plane,
+/// and out of the plane.
+///
+/// # Errors
+/// The construction's refusal ([`KernelError::Datum`]), or a number not finite.
+pub fn axis_directions(f: &AxisFrame) -> Result<[Vec3; 3]> {
+    match which(OpKind::Datum) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Ok(Solidcore.axis_directions(f)?),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Err(unbuilt("axis_directions")),
+    }
+}
+
+/// The axis moved `across` and `out` along those directions of its frame ([`axis_directions`]).
+///
+/// # Errors
+/// The construction's refusal ([`KernelError::Datum`]), or a number not finite.
+pub fn line_offset(f: &AxisFrame, across: f64, out: f64) -> Result<Line> {
+    match which(OpKind::Datum) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Ok(Solidcore.line_offset(f, across, out)?),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Err(unbuilt("line_offset")),
+    }
+}
+
+/// The line that crosses an axis and is tilted from it ([`Datums::line_at_angle`]).
+///
+/// # Errors
+/// The construction's refusal ([`KernelError::Datum`]), or a number not finite.
+pub fn line_at_angle(f: &AxisFrame, starts: &[Vec3], at: f64, tilt: f64, turn: f64) -> Result<Line> {
+    match which(OpKind::Datum) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Ok(Solidcore.line_at_angle(f, starts, at, tilt, turn)?),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Err(unbuilt("line_at_angle")),
     }
 }
 

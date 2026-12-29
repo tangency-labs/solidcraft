@@ -5,6 +5,7 @@ use solidcraft_ui_intent::form::Quantity;
 
 pub(super) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
     let through_point = offset_through_point(d).is_some();
+    let axis_letter = super::axis_values::origin_letter(d);
     Some(match &mut d.kind {
         Kind::Dome { height, spherical, reverse } => vec![
             Field::positive("height", "Height", height, "").with_quantity(Quantity::Length),
@@ -103,6 +104,7 @@ pub(super) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
             }
             fields
         }
+        Kind::Construct { t: None, values, .. } => super::axis_values::fields(values, axis_letter),
         Kind::MeshConvert { tolerance, method, repair, replace_source } => vec![
             Field::choice("mesh_convert_method", tr!("ui.mesh_convert.method"), method, &super::MESH_CONVERT_METHOD_LABELS)
                 .with_help(tr!("ui.mesh_convert.method_tip")),
@@ -162,13 +164,9 @@ pub(super) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
             fields
         }
         Kind::Midplane { other_bisector } => vec![Field::toggle("other_bisector", "ui.midplane_other_bisector", other_bisector)],
-        Kind::OffsetPlane { .. }
-        | Kind::TangentPlane { .. }
-        | Kind::ReplaceFace
-        | Kind::Remove
-        | Kind::ChatContext
-        | Kind::PluginPick { .. }
-        | Kind::Construct { t: None, .. } => Vec::new(),
+        Kind::OffsetPlane { .. } | Kind::TangentPlane { .. } | Kind::ReplaceFace | Kind::Remove | Kind::ChatContext | Kind::PluginPick { .. } => {
+            Vec::new()
+        }
         // Each controller listed here supplies its fields through its family module.
         // Classify new dialog kinds explicitly so they cannot inherit an empty form.
         Kind::Shell { .. }

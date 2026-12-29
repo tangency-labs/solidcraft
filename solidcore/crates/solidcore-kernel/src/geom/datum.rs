@@ -35,6 +35,10 @@
 //! | [`plane_through_point`] | (none) |
 //! | [`plane_at_angle`] | (none)   |
 //! | [`plane_along_path`] | (none) |
+//! | [`AxisFrame`]      | (none)   |
+//! | [`axis_directions`] | (none)  |
+//! | [`line_offset`]    | (none)   |
+//! | [`line_at_angle`]  | (none)   |
 //! | [`centroid`]       | (none)   |
 //! | [`nearest_point`]  | (none)   |
 //!
@@ -617,6 +621,109 @@ pub fn plane_at_angle(p: &Plane, axis: &Line, angle: f64) -> Result<Plane> {
         origin: frame.origin(),
         normal: frame.z_axis(),
         x: frame.x_axis(),
+    })
+}
+
+/// What a line built from an axis is measured in: the axis, the normal of a plane that tells the
+/// directions square to it apart, and, where the axis's own sense is not dependable (an edge's,
+/// which its curve gives), a direction its sense agrees with.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AxisFrame {
+    /// The axis.
+    pub axis: Line,
+    /// The normal of the plane the directions are read from; any length but 0.
+    pub normal: Vec3,
+    /// The axis is taken along the one of its two senses that goes this way. An axis square to
+    /// it keeps its own sense.
+    pub facing: Option<Vec3>,
+}
+
+/// The directions an [`AxisFrame`] gives, unit and right-handed in this order: `along` the axis;
+/// `across` it, in the plane (`normal × along`); and `out` of the plane (`along × across`, the
+/// part of the normal square to the axis, so the normal itself for an axis in the plane).
+///
+/// # Errors
+/// [`DatumFailure::LineSquareToPlane`] for an axis square to the plane, which singles out no
+/// direction across it; [`DatumFailure::NoDirection`] for a normal with no length;
+/// `invalid_input` for a coordinate not finite.
+pub fn axis_directions(f: &AxisFrame, tol: &Tolerances) -> Result<[Vec3; 3]> {
+    const OP: &str = "geom::datum::axis_directions";
+    let axis = &f.axis;
+    check_finite(&[axis.origin, axis.direction, f.normal], OP)?;
+    let mut along = axis.direction;
+    if let Some(facing) = f.facing {
+        check_finite(&[facing], OP)?;
+        if along.dot(facing) < 0.0 {
+            along = -along;
+        }
+    }
+    let normal = unit_or_no_direction(f.normal, OP)?;
+    if parallel(along, normal, extent(&[axis.origin], tol), tol) {
+        return Err(SolidError::datum(OP, DatumFailure::LineSquareToPlane));
+    }
+    let across = unit_or_no_direction(normal.cross(along), OP)?;
+    Ok([
+        along,
+        across,
+        unit_or_no_direction(along.cross(across), OP)?,
+    ])
+}
+
+/// The axis moved `across` and `out` along those directions of its frame ([`axis_directions`]).
+///
+/// # Errors
+/// As [`axis_directions`]; `invalid_input` for a distance not finite, or one so large that the
+/// moved origin is not.
+pub fn line_offset(f: &AxisFrame, across: f64, out: f64, tol: &Tolerances) -> Result<Line> {
+    const OP: &str = "geom::datum::line_offset";
+    if !(across.is_finite() && out.is_finite()) {
+        return Err(SolidError::invalid_input(OP, "a distance not finite"));
+    }
+    let [along, u, w] = axis_directions(f, tol)?;
+    let origin = f.axis.origin + u * across + w * out;
+    check_finite(&[origin], OP)?;
+    Ok(Line {
+        origin,
+        direction: along,
+    })
+}
+
+/// The line that crosses the axis and is tilted from it: by `tilt` radians from `along` towards
+/// `across`, that tilt then turned by `turn` radians about the axis, towards `out`
+/// ([`axis_directions`], right-hand rule). It crosses the axis `at` along it from the foot of
+/// the one of `starts` that lies furthest back, or from the axis's origin when there is none.
+/// Every angle gives a line: at a `tilt` of 0 it runs along the axis.
+///
+/// # Errors
+/// As [`axis_directions`]; `invalid_input` for an angle, distance or coordinate not finite.
+pub fn line_at_angle(
+    f: &AxisFrame,
+    starts: &[Point3],
+    at: f64,
+    tilt: f64,
+    turn: f64,
+    tol: &Tolerances,
+) -> Result<Line> {
+    const OP: &str = "geom::datum::line_at_angle";
+    if !(at.is_finite() && tilt.is_finite() && turn.is_finite()) {
+        return Err(SolidError::invalid_input(
+            OP,
+            "an angle or distance not finite",
+        ));
+    }
+    check_finite(starts, OP)?;
+    let [along, u, w] = axis_directions(f, tol)?;
+    let start = starts
+        .iter()
+        .map(|p| (*p - f.axis.origin).dot(along))
+        .min_by(f64::total_cmp)
+        .unwrap_or(0.0);
+    let origin = f.axis.origin + along * (start + at);
+    check_finite(&[origin], OP)?;
+    let towards = u * det::cos(turn) + w * det::sin(turn);
+    Ok(Line {
+        origin,
+        direction: unit_or_no_direction(along * det::cos(tilt) + towards * det::sin(tilt), OP)?,
     })
 }
 

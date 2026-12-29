@@ -2,10 +2,10 @@ use serde_json::Value;
 use solidcraft_derive::json;
 
 use super::{
-    AxisEdgeParams, AxisNormalToFaceParams, AxisThroughCylinderParams, AxisTwoPlanesParams, AxisTwoPointsParams, MidplaneParams,
-    PlaneAlongPathParams, PlaneAxisPointParams, PlanePerpendicularParams, PlaneTangentParams, PlaneThreePointsParams, PlaneTwoEdgesParams,
-    PointAlongPathParams, PointAverageParams, PointCenterParams, PointEdgePlaneParams, PointThreePlanesParams, PointTwoEdgesParams,
-    PointVertexParams,
+    AxisAtAngleParams, AxisEdgeParams, AxisNormalToFaceParams, AxisOffsetParams, AxisThroughCylinderParams, AxisTwoPlanesParams, AxisTwoPointsParams,
+    MidplaneParams, PlaneAlongPathParams, PlaneAxisPointParams, PlanePerpendicularParams, PlaneTangentParams, PlaneThreePointsParams,
+    PlaneTwoEdgesParams, PointAlongPathParams, PointAverageParams, PointCenterParams, PointEdgePlaneParams, PointThreePlanesParams,
+    PointTwoEdgesParams, PointVertexParams,
 };
 use crate::schema::features::FeatureResult;
 use crate::schema::tests::{assert_keys, assert_strict_keeps_todays_errors, conforms};
@@ -18,6 +18,8 @@ fn schemas_and_the_key_check_agree() {
     assert_keys(input_schema_for::<AxisTwoPlanesParams>(), &["a", "b", "name", "participants", "reverse"]);
     assert_keys(input_schema_for::<AxisTwoPointsParams>(), &["a", "b", "name", "participants", "reverse"]);
     assert_keys(input_schema_for::<AxisEdgeParams>(), &["edge", "name", "participants", "reverse"]);
+    assert_keys(input_schema_for::<AxisOffsetParams>(), &["across", "axis", "name", "out", "participants", "plane", "reverse"]);
+    assert_keys(input_schema_for::<AxisAtAngleParams>(), &["angle", "axis", "distance", "name", "participants", "plane", "point", "reverse", "turn"]);
     assert_keys(input_schema_for::<PointVertexParams>(), &["name", "participants", "point"]);
     assert_keys(input_schema_for::<PointTwoEdgesParams>(), &["a", "b", "name", "participants"]);
     assert_keys(input_schema_for::<PointThreePlanesParams>(), &["a", "b", "c", "name", "participants"]);
@@ -87,6 +89,13 @@ fn construction_features_reply_with_feature_result() {
         run("construct.point.along_path", json!({"path": {"edge": [5, 0, 0]}})),
         run("construct.point.along_path", json!({"path": {"edge": [5, 0, 0]}, "chain": false})),
         run("construct.axis.through_cylinder", json!({"face": {"face": [35, 0, 5]}, "name": "Bore"})),
+        run("construct.axis.offset", json!({"axis": "X", "across": "1 mm", "out": null})),
+        run("construct.axis.offset", json!({"axis": {"edge": [5, 0, 0]}, "plane": {"plane": "XY"}, "out": 2})),
+        run("construct.axis.at_angle", json!({"axis": {"axis": "Z"}, "angle": "30 deg"})),
+        run(
+            "construct.axis.at_angle",
+            json!({"axis": {"edge": [5, 0, 0]}, "plane": "XY", "point": {"vertex": [10, 0, 0]}, "distance": -1, "angle": 30, "turn": "1 deg"}),
+        ),
         run("construct.axis.normal_to_face", json!({"face": {"face": [5, 5, 10]}, "point": {"construct_point": "Corner"}})),
         run("construct.axis.two_planes", json!({"a": "XY", "b": {"plane": {"x_dir": [0, 1, 0], "y_dir": [0, 0, 1]}}})),
         run("construct.axis.two_points", json!({"a": {"type": "point", "p": [0, 0, 0]}, "b": {"point": {"x": 1, "y": 2, "z": 3}}})),

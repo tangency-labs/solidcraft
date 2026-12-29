@@ -127,12 +127,14 @@ const PICKED_PLANES: [&str; 4] =
 
 /// The construction axes (`cmd::picked_axis`), every one of them made of picks alone: an Edit
 /// Feature of an axis maps its references as a whole, as the picked planes do (#28024).
-const PICKED_AXES: [&str; 5] = [
+const PICKED_AXES: [&str; 7] = [
     "construct.axis.through_cylinder",
     "construct.axis.normal_to_face",
     "construct.axis.two_planes",
     "construct.axis.two_points",
     "construct.axis.edge",
+    "construct.axis.offset",
+    "construct.axis.at_angle",
 ];
 
 /// The construction points (`cmd::picked_point`): an Edit Feature of a point maps its references
@@ -2357,24 +2359,14 @@ fn map_local_with_input(
     {
         return None;
     }
-    // What an edit's construction picks are named in: the design as it is shown. Where the history
-    // marker is further back than the edited feature, that lacks the bodies made in between, and the
-    // pick would lose its name or take another face's: then the model the feature is made on (#29622).
-    let construction = (PICKED_PLANES.contains(&id) || PICKED_AXES.contains(&id) || PICKED_POINTS.contains(&id)) && placed(s);
-    let behind = input.is_some() && s.redefining.and_then(|id| s.doc.feature_index(id)).zip(s.doc.marker).is_some_and(|(at, marker)| marker < at);
-    let shown;
-    let named_in = if construction && !behind {
-        shown = s.world_state().ok()?;
-        &*shown
-    } else {
-        world
-    };
+    // An edit's construction picks are named in `world`, the model the edited feature is made on: it has
+    // the bodies a later feature removes, and those made after the history marker (#29622).
     if PICKED_PLANES.contains(&id) && placed(s) {
         // An Edit Feature (`timeline.redefine`) of such a plane: its references include tagged
         // saved forms as well as pick wrappers, so the parsed definition is mapped once here.
         // Its new world picks are named in the world, where they lie, and keep those names.
         // (Run directly, the plane goes into the active frame as a whole: `to_active_frame`.)
-        let plane = crate::cmd::picked_plane_in(s, id, params, named_in).ok()??;
+        let plane = crate::cmd::picked_plane_in(s, id, params, world).ok()??;
         let mut kind = solidcraft_doc::FeatureKind::ConstructionPlane { plane };
         kind.transform_geometry(&mat_inverse(&s.active_component_frame())?);
         let solidcraft_doc::FeatureKind::ConstructionPlane { plane } = &kind else { return None };
@@ -2389,7 +2381,7 @@ fn map_local_with_input(
         // include tagged saved forms as well as pick wrappers, so the parsed definition is mapped
         // once here. `timeline.redefine` runs with its picks already mapped, so nothing else would
         // put them into the feature's own frame.
-        let def = crate::cmd::picked_axis_in(s, id, params, named_in).ok()??;
+        let def = crate::cmd::picked_axis_in(s, id, params, world).ok()??;
         let mut kind = solidcraft_doc::FeatureKind::ConstructionAxis { def, reverse: false };
         kind.transform_geometry(&mat_inverse(&s.active_component_frame())?);
         let solidcraft_doc::FeatureKind::ConstructionAxis { def, .. } = &kind else { return None };
@@ -2402,7 +2394,7 @@ fn map_local_with_input(
     if PICKED_POINTS.contains(&id) && placed(s) {
         // An Edit Feature (`timeline.redefine`) of a point, as of an axis. Its new world picks are
         // named in the world, where they lie, and keep those names in the component's frame.
-        let def = crate::cmd::picked_point_in(s, id, params, named_in).ok()??;
+        let def = crate::cmd::picked_point_in(s, id, params, world).ok()??;
         let mut kind = solidcraft_doc::FeatureKind::ConstructionPoint { def };
         kind.transform_geometry(&mat_inverse(&s.active_component_frame())?);
         let solidcraft_doc::FeatureKind::ConstructionPoint { def } = &kind else { return None };

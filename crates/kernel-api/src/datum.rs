@@ -46,6 +46,16 @@ impl From<DatumRefused> for KernelError {
     }
 }
 
+/// What a line built from an axis is measured in: the axis, the normal of the plane that tells
+/// the directions square to it apart, and a direction the axis's sense agrees with (`None`: its
+/// own sense, for an axis whose sense is dependable).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AxisFrame {
+    pub axis: Line,
+    pub normal: Vec3,
+    pub facing: Option<Vec3>,
+}
+
 /// The datum constructions of one kernel ([`crate::OpKind::Datum`]).
 pub trait Datums: Backend {
     /// The line of two planes.
@@ -74,6 +84,15 @@ pub trait Datums: Backend {
     fn plane_through_point(&self, base: &Plane, p: Vec3) -> Result<Plane, DatumRefused>;
     /// A plane turned `angle` radians about an axis (right-hand rule).
     fn plane_at_angle(&self, p: &Plane, axis: Line, angle: f64) -> Result<Plane, DatumRefused>;
+    /// The unit directions of an axis's frame, right-handed: along the axis, across it in the
+    /// plane, and out of the plane.
+    fn axis_directions(&self, f: &AxisFrame) -> Result<[Vec3; 3], DatumRefused>;
+    /// The axis moved `across` and `out` along those directions of its frame.
+    fn line_offset(&self, f: &AxisFrame, across: f64, out: f64) -> Result<Line, DatumRefused>;
+    /// The line that crosses the axis `at` along it from the furthest back of `starts` (the
+    /// axis's origin when there is none), tilted `tilt` radians from it towards `across`, that
+    /// tilt turned `turn` radians about the axis.
+    fn line_at_angle(&self, f: &AxisFrame, starts: &[Vec3], at: f64, tilt: f64, turn: f64) -> Result<Line, DatumRefused>;
     /// The plane that lies along a path at `origin`, where the path runs along `tangent`: it holds
     /// the tangent (its x axis), stands square to the plane the path turns in and faces out of the
     /// path's turn, or the side of the one of `walls` (outward face normals at `origin`) nearest
