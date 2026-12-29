@@ -1590,7 +1590,7 @@ mod tests {
         let mut edges = Vec::new();
         let mut loops = Vec::new();
         for (li, &[[u0, u1], [v0, v1]]) in std::iter::once(&outer).chain(holes).enumerate() {
-            let mut corners = vec![[u0, v0], [u1, v0], [u1, v1], [u0, v1]];
+            let mut corners = [[u0, v0], [u1, v0], [u1, v1], [u0, v1]];
             if li > 0 {
                 corners.reverse();
             }
