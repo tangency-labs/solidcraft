@@ -27006,6 +27006,97 @@ fn a_round_over_a_smaller_upright_round_shells_to_the_upright_rounds_radius() {
     }
 }
 
+/// #42251: the corner of a large round over a smaller upright one, between walls of 14 degrees and
+/// up. The ball's own surface there is right at every angle, but between walls closer than about
+/// 25 degrees, or under a round over a hundred times the upright one, its control points turn back
+/// on themselves, which the validity check takes for a fold, and the fillet was refused where
+/// 0.75.0 builds it. Such a corner keeps the patch it had, of the volume
+/// `R / 3 (R^2 t - r^2 (t - theta / 2))`, `t = tan(theta / 2)`. The part is a kite with square
+/// corners at the far ends of the two edges, so that each round stops square. From 28 degrees up
+/// the corner thickens outward too.
+#[test]
+fn a_round_over_a_smaller_upright_round_builds_between_walls_at_a_sharp_angle() {
+    all_fixes();
+    let g = 1.0 - 0.25 * PI;
+    let (length, height) = (40.0, 20.0);
+    for (degrees, r, big_r, ball) in [
+        (14.0_f64, 1.0, 2.0, false),
+        (14.0, 1.0, 1.25, false),
+        (18.0, 0.6, 3.0, false),
+        (23.0, 1.0, 1.25, false),
+        (23.0, 1.0, 2.0, false),
+        (28.5, 1.0, 1.25, true),
+        (28.5, 0.6, 3.0, true),
+        (45.0, 1.0, 2.0, true),
+        (90.0, 0.1, 8.0, true),
+        (90.0, 0.05, 15.0, false),
+        (60.0, 0.1, 15.0, false),
+        (150.0, 1.0, 2.0, true),
+    ] {
+        let half = 0.5 * degrees.to_radians();
+        let far = length / half.cos();
+        let (x, y) = (length * half.cos(), length * half.sin());
+        let points = [[0.0, 0.0, 0.0], [x, -y, 0.0], [far, 0.0, 0.0], [x, y, 0.0]];
+        let lines: Vec<_> = (0..points.len())
+            .map(|i| Curve::Line {
+                start: points[i],
+                end: points[(i + 1) % points.len()],
+            })
+            .collect();
+        let axis = [0.0, 0.0, 1.0];
+        let part = extrude(&lines, axis, height, 0.0, DraftCorner::Curvature, true).unwrap();
+        let upright = edge_at(&part, [0.0, 0.0, 0.5 * height]);
+        let round = |edges: &[usize], size: f64| {
+            blend(&part, Blend::Round, edges, &[size], &[], Corners::Filled)
+                .unwrap_or_else(|e| panic!("{degrees} degrees, {r} under {big_r}: {e}"))
+        };
+        round(&[upright], r);
+        let tops = [
+            [0.6 * x, -0.6 * y, height],
+            [r / half.sin() - r, 0.0, height],
+            [0.6 * x, 0.6 * y, height],
+        ]
+        .map(|p| edge_at(&part, p));
+        round(&tops, big_r);
+        part.check_solid().unwrap();
+        let report = part.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{degrees} degrees: {report}");
+        let theta = PI - 2.0 * half;
+        let t = (0.5 * theta).tan();
+        let cut = r * r * (t - 0.5 * theta);
+        let corner = if ball {
+            ball_corner(theta, r, big_r)
+        } else {
+            big_r / 3.0 * (big_r * big_r * t - cut)
+        };
+        let want = length * length * half.tan() * height
+            - cut * height
+            - 2.0 * g * big_r * big_r * (length - big_r * t)
+            - corner;
+        let volume = part.volume(1e-10).unwrap();
+        assert!(
+            rel(volume, want) < 1e-8,
+            "{degrees} degrees, {r} under {big_r}: {volume}, not {want}"
+        );
+        if (28.0..60.0).contains(&degrees) {
+            for wall in [0.3, 3.0] {
+                let shelled = part.copy().unwrap();
+                let (_, order) = shelled.to_record().unwrap();
+                let floor = [0.6 * far, 0.0, 0.0];
+                let open = shelled.face_at(&order, floor, 1e-6).unwrap().unwrap();
+                solidcore_ops::shell(&shelled, &order, &[open], wall).unwrap_or_else(|e| {
+                    panic!("{degrees} degrees, {r} under {big_r}, {wall}: {e}")
+                });
+                let report = shelled.check(CheckLevel::All).unwrap();
+                assert!(
+                    report.is_valid(),
+                    "{degrees} degrees, wall {wall}: {report}"
+                );
+            }
+        }
+    }
+}
+
 /// A 70 x 50 x 30 box with its four upright edges rounded curvature-continuous (G2, 11) and
 /// shelled inward 1, 2 and 3, open at the top, is the wall each time (solidcore#3589: at 2 the
 /// shell gave the inner offset block, 83057, with no error). The two sides of each round's

@@ -18,6 +18,7 @@ use crate::nurbs::math::NOW;
 use crate::nurbs::srf_basic::{WEIGHT_MAX, WEIGHT_MIN};
 use crate::query::curve_folds::bernstein_product;
 use crate::surface::implicit::{lies_on, AnalyticSupport, Implicit};
+use crate::surface::surface::assert_valid::fails_net_fold_test;
 use crate::surface::surface::p4::NoObject;
 use crate::surface::surface::Surface;
 use core::f64::consts::FRAC_1_SQRT_2;
@@ -41,6 +42,14 @@ const UV_LIFT_REL_TOL: f64 = 1.0e-12;
 /// [`TightCornerSpec::ball_patch_from_points`] makes and still be that surface: the rounding of
 /// scaling a body, storing it and reading it back.
 const SAME_NET_REL_TOL: f64 = 1.0e-10;
+
+/// `cos(76 degrees)`: half the turn between walls 28 degrees apart
+/// ([`TightCornerSpec::keeps_biquadratic_patch`]).
+const SHARP_CORNER_HALF_TURN_COS: f64 = 0.241_921_895_599_667_7;
+
+/// `cos(0.625 degrees)`: half the turn between walls 178.75 degrees apart
+/// ([`TightCornerSpec::keeps_biquadratic_patch`]).
+const FLAT_CORNER_HALF_TURN_COS: f64 = 0.999_940_505_000_149_7;
 
 /// The rounding of a net's coordinates, relative to their distance from the origin, that
 /// [`corner_of_ball_patch`] allows on top of [`SAME_NET_REL_TOL`]: some roundings of moving and
@@ -894,7 +903,8 @@ impl TightCornerSpec {
     ///
     /// Bodies saved before #42251 hold this patch. It has the sides and the tangent planes along
     /// them of [`Self::ball_patch_from_points`], but between them it leaves the ball's surface
-    /// and bends tighter than `r`, so new corners are not built with it.
+    /// and bends tighter than `r`, so new corners are built with it only where the ball's net
+    /// would not do ([`Self::build_fillet_geom_parts`]).
     ///
     /// # Errors
     ///
@@ -1317,6 +1327,22 @@ impl TightCornerSpec {
         Ok(None)
     }
 
+    /// Whether the corner keeps the patch of [`Self::patch_from_points`] for the angle between its
+    /// walls, as before #42251:
+    ///
+    /// * under 28 degrees, where the control points of the ball's surface can turn back on
+    ///   themselves by more than the 170 degrees the validity check allows, though the surface
+    ///   does not fold. From 28 degrees up they stay under it as the round comes down to the
+    ///   upright one's size, so the corner's outward offsets, which tend there, pass too;
+    /// * over 178.75 degrees, where the patch is a sliver some hundredths of `r` wide and the two
+    ///   surfaces are one: the bend is that of `r` within 1 part in 10000 and the volume
+    ///   within 1 in 10^9. With fewer control points to crowd, the patch is refused less often
+    ///   when it is offset and extended.
+    fn keeps_biquadratic_patch(&self) -> bool {
+        let ch = self.half_turn_cos();
+        ch < SHARP_CORNER_HALF_TURN_COS || ch > FLAT_CORNER_HALF_TURN_COS
+    }
+
     /// Builds [`FilletGeomParts`] for the tight-corner patch derived directly from its four
     /// actual support surfaces (`base`, `cylinder`, `walls`), attaching its certified
     /// [`crate::surface::procedural_blend::corner::CornerDefinition`] (`TightCorner`, bound `0`).
@@ -1346,13 +1372,19 @@ impl TightCornerSpec {
             self.wall_normals,
             tol,
         )?;
-        // walls so close to parallel that the ball's surface needs weights no net holds keep the
-        // patch with the same sides
-        let net = match derived.ball_patch_from_points(base_is_rail0, v_sharp, p_apex)? {
-            Some(ball) => ball,
-            None => derived.patch_from_points(base_is_rail0, v_sharp, p_apex)?,
+        let ball = if derived.keeps_biquadratic_patch() {
+            None
+        } else {
+            derived
+                .ball_patch_from_points(base_is_rail0, v_sharp, p_apex)?
+                .map(Surface::from)
         };
-        let mut surface = Surface::from(net);
+        // A round some hundred times the upright one crowds the control points of the ball's
+        // surface too, until they turn back on themselves at any angle
+        let mut surface = match ball {
+            Some(ball) if !fails_net_fold_test(k, &ball)? => ball,
+            _ => Surface::from(derived.patch_from_points(base_is_rail0, v_sharp, p_apex)?),
+        };
         let definition = CornerDefinition::tight_corner(k, base, cylinder, walls, derived, tol)?;
         surface.set_corner_definition(definition);
 

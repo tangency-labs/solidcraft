@@ -26,7 +26,8 @@
 //!   the pole `P` (`v = 1`). It bends no tighter than `r` anywhere, so a wall thinner than `r`
 //!   can be offset from it.
 //! - Before #42251 it was the degree-(2, 2) patch with this `3 x 3` control net, which bodies
-//!   saved then still hold (`TightCornerSpec::patch_from_points`). Its sides and the tangent
+//!   saved then still hold, and which still stands in where the ball surface's own net would fail
+//!   the validity check (`TightCornerSpec::patch_from_points`). Its sides and the tangent
 //!   planes along them are the ball surface's, but between them it bends tighter than `r`
 //!   (1.77 mm where `r = 2.5` and `R = 6`):
 //!   - `v = 0` (arc on `Cr` at offset `R` along `n_F`): `[U_1, V_0 + R n_F, U_2]`, weights `[1, c_h, 1]`
