@@ -55,6 +55,7 @@ construct.axis .refs[]<GeoRef>.plane<Plane>.origin<PointExpr3>.z LengthExpr
 construct.axis .refs[]<GeoRef>.plane<Plane>.origin<PointExpr3>[] LengthExpr
 construct.axis .refs[]<GeoRef>.point Point3
 construct.axis .refs[]<GeoRef>.vertex Point3
+construct.axis.edge .distance LengthExpr
 construct.axis.edge .edge<GeoRef>.edge Point3
 construct.axis.edge .edge<GeoRef>.face Point3
 construct.axis.edge .edge<GeoRef>.plane<Plane>.origin PointExpr3
@@ -136,6 +137,7 @@ construct.plane .refs[]<GeoRef>.plane<Plane>.origin<PointExpr3>.z LengthExpr
 construct.plane .refs[]<GeoRef>.plane<Plane>.origin<PointExpr3>[] LengthExpr
 construct.plane .refs[]<GeoRef>.point Point3
 construct.plane .refs[]<GeoRef>.vertex Point3
+construct.plane.along_path .distance LengthExpr
 construct.plane.along_path .path<GeoRef>.edge Point3
 construct.plane.along_path .path<GeoRef>.face Point3
 construct.plane.along_path .path<GeoRef>.plane<Plane>.origin PointExpr3
@@ -337,6 +339,7 @@ construct.point .refs[]<GeoRef>.plane<Plane>.origin<PointExpr3>.z LengthExpr
 construct.point .refs[]<GeoRef>.plane<Plane>.origin<PointExpr3>[] LengthExpr
 construct.point .refs[]<GeoRef>.point Point3
 construct.point .refs[]<GeoRef>.vertex Point3
+construct.point.along_path .distance LengthExpr
 construct.point.along_path .path<GeoRef>.edge Point3
 construct.point.along_path .path<GeoRef>.face Point3
 construct.point.along_path .path<GeoRef>.plane<Plane>.origin PointExpr3

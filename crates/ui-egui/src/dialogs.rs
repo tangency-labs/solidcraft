@@ -259,7 +259,7 @@ const PATH_PLANE_ORIENTATION_PARAMS: [&str; 3] = ["across", "along", "curvature"
 /// How a plane, point or axis is placed along a path: at a fraction of it (the dialog's `t`) or,
 /// `by_distance`, at a length from its start (#36618).
 #[derive(Clone, Debug, Default)]
-pub(crate) struct PathPlace {
+pub struct PathPlace {
     pub(crate) by_distance: bool,
     pub(crate) distance: String,
     /// An edited Axis Through Edge was saved with a place on its edge: it keeps it while the edge
@@ -279,7 +279,7 @@ impl PathPlace {
     fn reopen(&mut self, s: &Session, t: &solidcraft_engine::doc::Expr, by_distance: bool) -> String {
         self.by_distance = by_distance;
         if by_distance {
-            self.distance = crate::length_input::stored(&s.doc, &t.to_string());
+            self.distance = crate::length_input::stored(&s.doc, t.as_ref());
             return "0.5".into();
         }
         t.to_string()
@@ -2061,14 +2061,14 @@ impl Dialog {
                 let inputs = picks.iter().map(|(label, accept, _, many)| SelInput::new(label, *accept, *many)).collect();
                 let keys = picks.iter().map(|(_, _, key, _)| *key).collect();
                 let along = matches!(command, "construct.point.along_path" | "construct.axis.edge");
-                let place = PathPlace { hidden: command == "construct.axis.edge", ..PathPlace::new(&s) };
+                let place = PathPlace { hidden: command == "construct.axis.edge", ..PathPlace::new(s) };
                 let t = along.then(|| "0.5".to_string());
                 let chain = along.then_some(false);
                 let other_side = (command == "construct.point.edge_plane").then_some(false);
                 Dialog::new(Kind::Construct { command, title, keys, t, place, chain, other_side }, inputs)
             }
             "construct.plane.along_path" => Dialog::new(
-                Kind::PathPlane { t: "0.5".into(), place: PathPlace::new(&s), sketch: None, chain: false, orientation: 0 },
+                Kind::PathPlane { t: "0.5".into(), place: PathPlace::new(s), sketch: None, chain: false, orientation: 0 },
                 vec![SelInput::new("Path", CURVES | EDGES, false)],
             ),
             "solid.split_body" => Dialog::new(

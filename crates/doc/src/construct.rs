@@ -3046,7 +3046,7 @@ mod words_tests {
     /// construct, or one with no words of its own, reads as ops says it).
     #[test]
     fn every_refusal_reads_as_its_construct_words() {
-        let rows: [(Asked, R, &str); 25] = [
+        let rows: [(Asked, R, &str); 22] = [
             (Asked::AxisEdge, R::NotStraight { edge: None }, "the edge is not straight"),
             (Asked::ModelLine, R::NotStraight { edge: None }, "the edge is neither straight nor circular"),
             (Asked::ModelLine, R::NotCircular { edge: None }, "the edge is neither straight nor circular"),
@@ -3065,21 +3065,6 @@ mod words_tests {
                 Asked::AlongPath { t: 1.5 },
                 R::PastEnd { fraction: 0.5 },
                 "t is 1.5: a point along a path is 0 (its start) to 1 (its end) of the way along it",
-            ),
-            (
-                Asked::AlongPath { t: 0.5 },
-                R::NoDirection,
-                "the path has no tangent here (it turns back on itself, or has no length): pick another position or path",
-            ),
-            (
-                Asked::WithCurve { t: 0.5 },
-                R::NoDirection,
-                "the path has no tangent here (it turns back on itself, or has no length): pick another position or path",
-            ),
-            (
-                Asked::WithCurve { t: 0.5 },
-                R::NoCurvature,
-                "the path does not bend here (a straight stretch, or where its bend changes sides), so it has no normal for the plane to turn to: pick another position, or Across",
             ),
             (Asked::PlaneTwoEdges, R::NotCoplanar, "the edges are not in one plane"),
             (Asked::PlaneTwoEdges, R::CollinearPoints, "the edges are on one line"),
@@ -3110,5 +3095,21 @@ mod words_tests {
         );
         assert_eq!(words(Asked::Tangent, &R::PointOnAxis).as_deref(), Some("the point is on the face's axis"));
         assert_eq!(words(Asked::TwoPlanes, &R::BehindApex), None);
+    }
+
+    /// A path that turns back on itself has no tangent, and one that does not bend has no normal
+    /// for a plane to turn to: each says so (#36618).
+    #[test]
+    fn a_path_without_a_tangent_or_a_bend_says_so() {
+        let tangent = "the path has no tangent here (it turns back on itself, or has no length): pick another position or path";
+        for asked in [Asked::AlongPath { t: 0.5 }, Asked::WithCurve { t: 0.5 }] {
+            assert_eq!(words(asked, &R::NoDirection).as_deref(), Some(tangent), "{asked:?}");
+        }
+        assert_eq!(
+            words(Asked::WithCurve { t: 0.5 }, &R::NoCurvature).as_deref(),
+            Some(
+                "the path does not bend here (a straight stretch, or where its bend changes sides), so it has no normal for the plane to turn to: pick another position, or Across"
+            )
+        );
     }
 }

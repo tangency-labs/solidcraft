@@ -511,7 +511,8 @@ fn every_axis_kind_reports_its_command_and_reference_parameters() {
             AxisDef::NormalToFace { face, point } => (&["face", "point"], &[face, point]),
             AxisDef::TwoPlanes { a, b } => (&["a", "b"], &[a, b]),
             AxisDef::TwoPoints { a, b } => (&["a", "b"], &[a, b]),
-            AxisDef::Edge { edge } | AxisDef::AlongPath { path: edge, .. } => (&["edge"], &[edge]),
+            AxisDef::Edge { edge } => (&["edge"], &[edge]),
+            AxisDef::AlongPath { path, .. } => (&["edge"], &[path]),
         };
         assert_eq!(refs.iter().map(|(key, _)| *key).collect::<Vec<_>>(), keys, "{command}");
         assert!(refs.iter().zip(saved).all(|((_, reference), saved)| reference == saved), "{command}: {refs:?}");
