@@ -3480,7 +3480,10 @@ impl Surface {
                         // fix boundary tangents (not upstream: with the traced jets kept, only
                         // a tangent at an end on the boundary, or within the UV tolerance of
                         // it, that would take the span out of the domain, before the span is
-                        // tested, #22816)
+                        // tested, #22816). Keep the pre-fix `start` so that if this span fails
+                        // accuracy and is subdivided, the child span starts with its original
+                        // traced tangent rather than a flattened one from the rejected parent.
+                        let saved_start = start;
                         if preserve_uv {
                             let _fix_bt_change = start.keep_boundary_tangents_inside(
                                 &s_uv_domain,
@@ -4000,7 +4003,10 @@ impl Surface {
                             continue;
                         }
 
-                        // the span fails: find a split point that drops
+                        // the span fails: restore `start` before splitting so a boundary
+                        // tangent flattened for the rejected parent does not leak into the
+                        // subdivided child span, then find a split point that drops
+                        start = saved_start;
                         let mut found_good_one = false;
                         let mut split_crossed_seam: Option<CrossedSeam> = None;
                         for _kk in 0..6 {
@@ -6630,5 +6636,109 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// #43086: an oblique curve leaving a surface's `v_max` boundary within the UV boundary
+    /// tolerance band whose initial span is flattened by `fix_boundary_tangents` (its S-curve
+    /// curvature radius just above `1e-4 * along_dom`) and then fails `test_span_accuracy`
+    /// must restore `start` before subdividing. Without the restore, the flattened zero
+    /// cross-boundary tangent leaks into the subdivided child spans, disabling the monotone
+    /// cusp guard (`would_cusp_monotone_crossing`) and cascading into a staircase of
+    /// flattened spans that fails `SmBSplineCurve::Test #13` (`Bad CurveCusp`).
+    #[test]
+    fn subdivided_boundary_span_restores_start_tangent_before_splitting() {
+        use crate::geom::assert_array::{AssertArray, ObjectKey};
+        use crate::nurbs::b_spline_curve::KnotType;
+        use crate::nurbs::b_spline_surface::p1::{BSplineSurfaceForm, CanonicalSurfaceData};
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+
+        let k = Kernel::default();
+        // Flat B-spline patch S(u, v) = (u, v, 0) over u in [0, 25.0], v in [0, 0.5].
+        // With tol = 1e-4, uv_tol_x = uv_tol_y = 5e-5 and 1e-4 * u_max = 2.5e-3.
+        let (u_max, v_max) = (25.0_f64, 0.5_f64);
+        let pts = [
+            Point3::new(0.0, 0.0, 0.0),
+            Point3::new(0.0, v_max, 0.0),
+            Point3::new(u_max, 0.0, 0.0),
+            Point3::new(u_max, v_max, 0.0),
+        ];
+        let surface = Surface::from(
+            BSplineSurface::create_canonical(&CanonicalSurfaceData {
+                u_degree: 1,
+                v_degree: 1,
+                control_points: &pts,
+                form: BSplineSurfaceForm::Unspecified,
+                u_multiplicities: &[2, 2],
+                v_multiplicities: &[2, 2],
+                u_knots: &[0.0, u_max],
+                v_knots: &[0.0, v_max],
+                knot_type: KnotType::PiecewiseBezierKnots,
+                weights: None,
+                uv_domain: None,
+            })
+            .unwrap(),
+        );
+        let dom = surface.natural_uv_domain_with_nurb(&k).unwrap();
+        // A strictly monotone rational cubic on the patch leaving v = v_max obliquely:
+        // du = -1.0e-3, dv = -4.5e-5 (< uv_tol_y = 5e-5), so on the initial span [0, 1],
+        // R_uv = du^2 / (6 |dv|) = 3.70e-3 > 1e-4 * 25.0 = 2.5e-3 (parent span flattens in
+        // fix_boundary_tangents). The non-uniform weight makes the non-rational cubic Hermite
+        // miss the rational curve by > tol = 1e-4, forcing subdivision. On the subdivided
+        // child span, R_uv < 2.5e-3, so restoring `start` lets would_cusp_monotone_crossing
+        // preserve the oblique v-tangent instead of leaking 0.0 from the rejected parent.
+        let cpts = [
+            Point3::new(1.0, v_max, 0.0),
+            Point3::new(1.0 - 1.0e-3 / 3.0, v_max - 1.50e-5, 0.0),
+            Point3::new(1.0 - 2.0e-3 / 3.0, v_max - 3.00e-5, 0.0),
+            Point3::new(1.0 - 1.00e-3, v_max - 4.50e-5, 0.0),
+        ];
+        let weights = [1.0, 1.0, 2.5, 1.0];
+        let curve = Curve::from(
+            BSplineCurve::create_canonical(&crate::nurbs::b_spline_curve::p1::CanonicalData {
+                dim: 3,
+                degree: 3,
+                control_points: &cpts,
+                form: crate::nurbs::b_spline_curve::p1::BSplineCurveForm::Unspecified,
+                knot_multiplicities: &[4, 4],
+                knots: &[0.0, 1.0],
+                knot_type: KnotType::PiecewiseBezierKnots,
+                weights: Some(&weights),
+                trim: None,
+            })
+            .unwrap(),
+        );
+        let tol = 1e-4;
+        let out = surface
+            .drop_curve_base::<NoObject>(
+                &k,
+                &dom,
+                &curve,
+                &curve.natural_interval(),
+                tol,
+                true,
+                None,
+            )
+            .unwrap();
+        assert_eq!(out.uv_curves.len(), 1);
+        let uv = &out.uv_curves[0];
+        let nurb = uv.nurb.as_ref().unwrap();
+        let pw = nurb.cpts();
+        assert!(
+            pw.len() > 4,
+            "parent span should have subdivided (got {} CPs)",
+            pw.len()
+        );
+        assert!(
+            (pw[0].y - pw[1].y).abs() > 1e-6,
+            "subdivided first span leaked zeroed v-tangent from rejected parent: cp[0]={:?} cp[1]={:?}",
+            pw[0],
+            pw[1]
+        );
+        let mut asserts = AssertArray::new();
+        assert!(
+            uv.assert_valid(&k, Some(&mut asserts), true, ObjectKey(1))
+                .unwrap(),
+            "dropped UV curve failed assert_valid: {asserts:?}"
+        );
     }
 }
