@@ -2955,11 +2955,14 @@ fn component_rows_inner(
             acts.drop_from(source, DropAction::Reparent { paths: d.paths.clone(), parent: id, parent_path: Vec::new() });
         }
     }
+    let render = crate::render_workspace::active(app);
+    if id == 0 && (!open || render || searching) {
+        app.tree.parameters.hide();
+    }
     if !open {
         return;
     }
     let d = depth + 1;
-    let render = crate::render_workspace::active(app);
     if id == 0 && !render {
         // The design's joints head the tree: in a hybrid design part and assembly features share
         // one history, so the folder can't sit between them.

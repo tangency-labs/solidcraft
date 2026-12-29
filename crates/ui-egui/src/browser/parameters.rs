@@ -25,6 +25,9 @@ const FIELD_AT: f32 = 0.4;
 pub(super) struct Folder {
     listed: Option<(Arc<Document>, Arc<ModelState>, Arc<Vec<Shown>>)>,
     edit: Option<Edit>,
+    /// A value sent to a change that still computes or waits its turn, and that change's serial:
+    /// its row shows what was typed, and its field opens again when the change is refused.
+    sent: Option<(u64, Edit)>,
 }
 
 /// One parameter as its row shows it.
@@ -50,6 +53,11 @@ impl Folder {
     pub(super) fn editing(&self) -> bool {
         self.edit.is_some()
     }
+
+    /// The rows are out of sight, their field with them: the value being typed is given up.
+    pub(super) fn hide(&mut self) {
+        self.edit = None;
+    }
 }
 
 /// Whether the folder lists parameter `name`.
@@ -72,11 +80,13 @@ fn shown(row: ParamRow) -> Shown {
         (None, None) => "—".into(),
     };
     let text = row.text.is_some();
+    // A text built from other parameters shows what it comes to, a plain one itself.
+    let built = row.text.as_ref().is_some_and(|text| *text != row.expression);
     let mut tip: Vec<String> = Vec::new();
     if let Some(error) = &row.error {
         tip.push(error.clone());
     }
-    if !row.read_only && !text && !expr::is_literal(&row.expression) {
+    if !row.read_only && if text { built } else { !expr::is_literal(&row.expression) } {
         tip.push(format!("{} = {}", row.name, row.expression));
     }
     if !row.comment.is_empty() {
@@ -125,10 +135,15 @@ pub(super) fn rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, acts: 
         return;
     }
     let listed = list(app);
+    // A change given up while it waited (Cancel in the operations panel) has no outcome to wait for.
+    if app.tree.parameters.sent.as_ref().is_some_and(|(serial, e)| e.session != uid || !app.heavy_waiting(*serial)) {
+        app.tree.parameters.sent = None;
+    }
     let mut edited = false;
     for parameter in listed.iter() {
         let key = format!("parameter:{}", parameter.name);
         let editing = app.tree.parameters.edit.as_ref().is_some_and(|e| e.session == uid && e.name == parameter.name);
+        let sent = app.tree.parameters.sent.as_ref().filter(|(_, e)| e.name == parameter.name).map(|(_, e)| e.expression.clone());
         let r = node_row(
             rows,
             Spec { key: &key, ..Default::default() },
@@ -138,7 +153,7 @@ pub(super) fn rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, acts: 
                 label: &parameter.name,
                 name: true,
                 handle: Some(&key),
-                secondary: if editing { "" } else { &parameter.value },
+                secondary: if editing { "" } else { sent.as_deref().unwrap_or(&parameter.value) },
                 tip: (!parameter.tip.is_empty()).then_some(parameter.tip.as_str()),
                 status: parameter.failed.then_some(Status::Error),
                 ..Default::default()
@@ -206,13 +221,29 @@ fn field(app: &mut SolveApp, ui: &mut egui::Ui, label: Rect, parameter: &Shown) 
         app.tree.parameters.edit = Some(edit);
         return;
     }
-    let expression = edit.expression.trim();
-    if expression.is_empty() || expression == parameter.expression {
+    // A text is kept as it is typed, spaces and all, and may be empty.
+    let expression = if parameter.text { edit.expression.as_str() } else { edit.expression.trim() };
+    if expression == parameter.expression || (expression.is_empty() && !parameter.text) {
         return;
     }
-    if app.run_heavy("parameters.change", json!({ "name": edit.name, "expression": expression })).is_err() {
+    let serial = crate::operations::serial();
+    let result = app.run_heavy_as("parameters.change", json!({ "name": edit.name, "expression": expression }), serial);
+    if result.is_err() {
         edit.focused = false;
         app.tree.parameters.edit = Some(edit);
+    } else if app.heavy_waiting(serial) {
+        app.tree.parameters.sent = Some((serial, edit));
+    }
+}
+
+/// The change `serial` has run: one refused opens its value's field again with what was typed,
+/// unless another value is typed by now.
+pub(crate) fn heavy_finished(app: &mut SolveApp, serial: u64, refused: bool) {
+    let folder = &mut app.tree.parameters;
+    let Some((_, mut edit)) = folder.sent.take_if(|(sent, _)| *sent == serial) else { return };
+    if refused && folder.edit.is_none() {
+        edit.focused = false;
+        folder.edit = Some(edit);
     }
 }
 
@@ -228,4 +259,10 @@ pub(crate) fn items(app: &SolveApp, name: &str) -> Vec<Item> {
 /// The menu of the folder.
 pub(crate) fn folder_items() -> Vec<Item> {
     vec![act("parameters.change", "Change Parameters", "params")]
+}
+
+/// The rows' tooltips as last listed.
+#[cfg(test)]
+pub(crate) fn tips(app: &SolveApp) -> Vec<String> {
+    app.tree.parameters.listed.iter().flat_map(|(_, _, rows)| rows.iter().map(|row| row.tip.clone())).collect()
 }

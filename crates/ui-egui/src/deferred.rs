@@ -647,6 +647,7 @@ impl SolveApp {
         crate::dim_view::heavy_finished(self, serial, result);
         crate::break_links::finished(self, serial, result);
         crate::joint_drag::heavy_finished(self, serial, result);
+        crate::browser::parameters::heavy_finished(self, serial, result.is_err());
         self.finish_plane_change(serial, result);
     }
 
