@@ -2773,7 +2773,7 @@ fn document_units(s: &mut Session, p: &Value) -> Result<Value> {
     let old = s.doc.units.clone();
     let reply = |kept: Vec<String>, left: Vec<String>| {
         let warning = (!left.is_empty())
-            .then(|| format!("read in {u} now, not in {old}, so the size may differ: {}; give the numbers a unit", left.join(", ")));
+            .then(|| format!("read in `{u}` now, not in `{old}`, so the size may differ: {}; give the numbers a unit", left.join(", ")));
         serde_json::to_value(DocumentUnitsResult { units: u.to_string(), kept, warning, param_warnings: Vec::new() })
             .map_err(|e| bad(cmd, e.to_string()))
     };
