@@ -27875,8 +27875,11 @@ fn feature_tools_with_constructor(
                     let (inside, outside) = thin_distances(vals, thin)?;
                     let closed = if starts_high { [close_ends.end(), close_ends.start()] } else { [close_ends.start(), close_ends.end()] };
                     let span = (run_lo + off, run_hi + off);
-                    let certified = (matches!(operation, Operation::NewBody | Operation::Join) && crate::config::untapered(extent))
-                        .then_some((f.id, sketch.0, thin.curves.as_slice()));
+                    let certified = (matches!(operation, Operation::NewBody | Operation::Join) && crate::config::untapered(extent)).then_some((
+                        f.id,
+                        sketch.0,
+                        thin.curves.as_slice(),
+                    ));
                     tools = closed_thin_walls(&ss, &regions, span, inside + outside, closed, thin_roles.as_ref(), cap_roles, one_sided, certified)?;
                 } else {
                     for r in &regions {
