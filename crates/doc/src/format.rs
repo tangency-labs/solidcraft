@@ -4642,7 +4642,10 @@ mod tests {
             if let Some(a) = angle {
                 faces["angle"] = a.into();
             }
-            for mut v in [old.clone(), serde_json::json!({"type": "sweep", "sketch": 1, "path_sketch": 2, "path": ["l1"], "operation": "new_body"})] {
+            for mut v in [
+                old.clone(),
+                serde_json::json!({"type": "sweep", "sketch": 1, "profiles": {"type": "all"}, "path_sketch": 2, "path": ["l1"], "operation": "new_body"}),
+            ] {
                 v["orientation"] = serde_json::json!({"faces": faces});
                 let k: FeatureKind = serde_json::from_value(v.clone()).unwrap();
                 let f = k.sweep_faces().unwrap();
