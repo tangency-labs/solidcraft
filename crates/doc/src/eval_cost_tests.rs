@@ -6252,6 +6252,7 @@ fn a_flange_lays_its_sheet_out_once() {
         end_extension: None,
         k_factor: None,
         bend_allowance: None,
+        open_picks: vec![true],
     };
     for p in [Vec3::new(75.0, 0.0, 2.5), Vec3::new(75.0, 100.0, 2.5), Vec3::new(0.0, 50.0, 2.5), Vec3::new(150.0, 50.0, 2.5)] {
         // The pick is named as the engine names it, on the model as it is.
@@ -6299,6 +6300,7 @@ fn flanged_sheets_and_boxes(sheets: usize, boxes: usize) -> (Document, Model) {
             end_extension: None,
             k_factor: None,
             bend_allowance: None,
+            open_picks: Vec::new(),
         };
         let id = doc.add_feature(flange, None).unwrap();
         doc.feature_mut(id).unwrap().edge_names = names;
@@ -22272,6 +22274,7 @@ fn sheet_flange(p: Vec3) -> FeatureKind {
         end_extension: None,
         k_factor: None,
         bend_allowance: None,
+        open_picks: Vec::new(),
     }
 }
 

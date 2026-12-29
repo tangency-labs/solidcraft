@@ -2129,8 +2129,7 @@ fn surface_edge_pick(st: &ModelState, sk: &crate::SurfaceSheet, name: Option<&St
     }
 }
 
-/// Why nothing bends on the edge of sheet `sk` at `p`, where it closes a corner: the edge is there
-/// to see, but the wall beside it takes the room (#24682).
+/// Why nothing bends on the edge of sheet `sk` at `p`, where it closes a corner (#24682).
 fn in_a_corner(sk: &crate::SurfaceSheet, p: Vec3) -> Option<DocError> {
     sk.closes_corner_at(p).then(|| crate::sheet_surface_features::no_room_in_corner(p))
 }
@@ -2145,6 +2144,53 @@ fn in_a_corner(sk: &crate::SurfaceSheet, p: Vec3) -> Option<DocError> {
 fn named_free_edge(st: &ModelState, sk: &crate::SurfaceSheet, name: &str, near: Vec3) -> Option<crate::sheet_surface_features::FreeEdge> {
     let (mid, at) = named_edge_at(st, sk, name, near)?;
     mid.and_then(|mid| sk.free_edge_at(mid).ok().flatten()).or_else(|| sk.free_edge_at(at).ok().flatten())
+}
+
+/// Refuses an edge flange's pick at `p`, by its saved `name` where it has one, that is on an edge
+/// a corner closes (see [`crate::SurfaceSheet::refuse_closed_corner`]), read where the name finds
+/// the edge now, as [`surface_edge_pick`] reads it: at the edge's middle, and, with no free edge
+/// there, at the picked point too. A name that finds no edge is left to it.
+/// `taken` is the free edge that finds, if any.
+fn refuse_closed_pick(
+    st: &ModelState,
+    sk: &crate::SurfaceSheet,
+    name: Option<&String>,
+    p: Vec3,
+    taken: Option<&crate::sheet_surface_features::FreeEdge>,
+) -> Result<()> {
+    match name.filter(|n| !n.is_empty()) {
+        Some(n) => {
+            let Some((mid, at)) = named_edge_at(st, sk, n, p) else { return Ok(()) };
+            if let Some(mid) = mid {
+                sk.refuse_closed_corner(mid, taken)?;
+                if matches!(sk.free_edge_at(mid), Ok(Some(_))) {
+                    return Ok(());
+                }
+            }
+            sk.refuse_closed_corner(at, taken)
+        }
+        None => sk.refuse_closed_corner(p, taken),
+    }
+}
+
+/// Why the edge flange `f` on `edges` finds no sheet: the closed corner at its first pick, where
+/// that is a new one (`open_picks`) and no body is named, whose own reason is that it is no sheet
+/// (#34762); else that no free edge is there.
+fn no_flange_edge(
+    doc: &Document,
+    st: &ModelState,
+    body: &Option<crate::BodyName>,
+    f: &Feature,
+    edges: &[crate::FlangeEdge],
+    open_picks: &[bool],
+) -> DocError {
+    let closed = edges.first().filter(|_| body.is_none() && open_picks.first() == Some(&true)).and_then(|e| {
+        st.surface_sheets
+            .iter()
+            .filter(|s| whose(doc, st, s, f.component) < 2)
+            .find_map(|s| refuse_closed_pick(st, s, f.edge_names.first(), e.point.0, None).err())
+    });
+    closed.unwrap_or_else(|| no_free_edge(doc, st, body, edges.first().map(|e| e.point.0), f.component))
 }
 
 /// Where the model's edge name `name` finds the edge of sheet `sk`'s body nearest `near` (see
@@ -3445,6 +3491,16 @@ impl Document {
         st.surface_sheets.get(at).map(|sheet| sheet.rule.clone())
     }
 
+    /// The body of the sheet the edge flange `f` stands on in `st`, found as its build finds it.
+    /// `None` where the build finds no sheet.
+    pub fn flange_sheet_body(&self, st: &ModelState, f: &Feature) -> Option<String> {
+        if !matches!(&f.kind, FeatureKind::SheetFlange { .. }) {
+            return None;
+        }
+        let at = feature_sheet(self, st, f).ok().flatten()?;
+        st.surface_sheets.get(at).map(|sheet| sheet.body.clone())
+    }
+
     /// The gap Recognize reads from body `mb` for a rule `rule` made from it (#24293): the widest
     /// gap its flanges stand apart at their closed corners that cuts none of them back, where that
     /// is less than the rule's own (see [`crate::recognized_gap`]).
@@ -3874,8 +3930,9 @@ fn sheet_eval_ending(
             end_extension,
             k_factor,
             bend_allowance,
+            open_picks,
         } => {
-            let i = feature_sheet(doc, st, f)?.ok_or_else(|| no_free_edge(doc, st, body, edges.first().map(|e| e.point.0), f.component))?;
+            let i = feature_sheet(doc, st, f)?.ok_or_else(|| no_flange_edge(doc, st, body, f, edges, open_picks))?;
             if corners.len() > 2000 {
                 return Err(DocError::Invalid("at most 2000 flange corner choices are supported".into()));
             }
@@ -3974,7 +4031,16 @@ fn sheet_eval_ending(
             let mut place: Vec<usize> = Vec::with_capacity(edges.len());
             let mut twice: Option<String> = None;
             for (k, (e, runs)) in edges.iter().zip(runs_of).enumerate() {
-                let edge = match surface_edge_pick(st, &before, f.edge_names.get(k), e.point.0) {
+                let found = surface_edge_pick(st, &before, f.edge_names.get(k), e.point.0);
+                // A new pick's edge a closed corner holds says so, in place of another edge found
+                // beside it or of none found.
+                if open_picks.get(k) == Some(&true) {
+                    refuse_closed_pick(st, &before, f.edge_names.get(k), e.point.0, found.as_ref().ok()).map_err(|why| match why {
+                        DocError::Invalid(m) if edges.len() > 1 => DocError::Invalid(format!("edge {}: {m}", k + 1)),
+                        why => why,
+                    })?;
+                }
+                let edge = match found {
                     Ok(edge) => edge,
                     // A split edge picked on a curved edge: its stretches' fractions would follow
                     // no straight line.
