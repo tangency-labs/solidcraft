@@ -560,7 +560,7 @@ pub(crate) fn icon_of(k: &FeatureKind) -> &'static str {
         FeatureKind::SurfaceTspline { .. } => "surface_tspline",
         FeatureKind::SurfaceMatch { .. } => "continuity",
         FeatureKind::SurfaceFair { .. } => "surface_fair",
-        FeatureKind::SurfaceRebuild { .. } | FeatureKind::SurfaceFromNet { .. } => "surface_fair",
+        FeatureKind::SurfaceRebuild { .. } | FeatureKind::SurfaceConvertToNurbs { .. } | FeatureKind::SurfaceFromNet { .. } => "surface_fair",
         FeatureKind::EditFace { .. } => "surface_fair",
         FeatureKind::SurfaceMorph { .. } => "surface_morph",
         FeatureKind::Revolve { .. } => "revolve",
@@ -732,7 +732,10 @@ pub(crate) fn delete_checked_features(app: &mut SolveApp, ids: Vec<u64>, groups:
     let deleting: Vec<&str> = ids.iter().filter_map(|id| app.session.doc.feature(*id)).map(|f| f.name.as_str()).collect();
     let mut with = std::collections::BTreeSet::new();
     let mut fail = std::collections::BTreeSet::new();
+    let mut canvases = std::collections::BTreeSet::new();
     for deps in reports {
+        // (a canvas is no feature: one with a deleted feature's name is still listed)
+        canvases.extend(crate::delete::names(deps, "lost_canvases"));
         for (key, output) in [("deleted_with_it", &mut with), ("would_fail", &mut fail)] {
             output.extend(
                 deps.get(key)
@@ -745,10 +748,16 @@ pub(crate) fn delete_checked_features(app: &mut SolveApp, ids: Vec<u64>, groups:
             );
         }
     }
-    if with.is_empty() && fail.is_empty() {
+    if with.is_empty() && fail.is_empty() && canvases.is_empty() {
         let _ = app.run_heavy("timeline.delete", delete_params(&ids, &groups));
     } else {
-        app.dialog = Some(crate::dialogs::Dialog::confirm_delete_many(ids, groups, with.into_iter().collect(), fail.into_iter().collect()));
+        app.dialog = Some(crate::dialogs::Dialog::confirm_delete_many(
+            ids,
+            groups,
+            with.into_iter().collect(),
+            fail.into_iter().collect(),
+            canvases.into_iter().collect(),
+        ));
     }
 }
 
@@ -918,15 +927,10 @@ pub(crate) fn feature_items(app: &SolveApp, id: u64) -> Vec<Item> {
     // in every language (#8301).
     let suppress = if feature.suppressed { tr!("timeline.unsuppress_features") } else { tr!("timeline.suppress_features") };
     let targets = menu_targets(app, id);
-    let parent = crate::timeline_folders::group_parent(&doc.timeline_groups, &targets);
     v.push(rule.one(Item::action("ui.rename", "Rename", "rename").with(json!({ "feature": id, "dialog": true }))));
     v.extend(crate::context_menu::feature_color_item(app, feature, &rule));
-    // A new folder of the selected features, or of this one when it isn't selected.
-    v.push(
-        Item::action("ui.groupFeatures", "Group Features", "feature_group")
-            .with(json!({ "features": targets, "parent": parent }))
-            .off_because(app.session.group_refusal(&targets, parent)),
-    );
+    // The folders, for the selected features, or for this one when it isn't selected.
+    v.extend(crate::timeline_folders::menu_items(app, &targets, &[]));
     // On several selected features the entry for them all takes this one's place. With the
     // rule off it is an extra entry, and this one still acts on this feature alone.
     if !rule.many {
@@ -2523,7 +2527,7 @@ mod tests {
         // only B's features; Delete there deletes those.
         crate::timeline::clear_history(&mut h.app);
         let asked = h.app.dialog.take().map(|dialog| dialog.kind);
-        let Some(crate::dialogs::Kind::ConfirmDelete { features, groups, with, fail }) = asked else {
+        let Some(crate::dialogs::Kind::ConfirmDelete { features, groups, with, fail, .. }) = asked else {
             panic!("Clear History asks before deleting a feature A's cut works on");
         };
         assert_eq!((features.as_slice(), with.as_slice(), fail.as_slice()), (&[box_b, box_b2][..], &[][..], &["CutBoth".to_string()][..]));
@@ -2759,6 +2763,7 @@ mod tests {
                 "surface.rebuild",
                 json!({"type":"surface_rebuild", "body":"A", "faces":[[0,0,0]], "degree":{"u":3,"v":3}, "spans":{"u":4,"v":4}, "tolerance":"0.01"}),
             ),
+            ("surface.convert_to_nurbs", json!({"type":"surface_convert_to_nurbs", "body":"A", "faces":[[0,0,0]]})),
             (
                 "surface.from_net",
                 json!({"type":"surface_from_net", "net":{"degree":{"u":1,"v":1}, "control_points":[[[0,0,0],[0,1,0]],[[1,0,0],[1,1,0]]]}}),
@@ -3592,6 +3597,25 @@ mod tests {
             names.contains(&"timeline:RightBox".to_string()) && !names.contains(&"timeline:LeftBox".to_string()),
             "the picked one only: {names:?}"
         );
+    }
+
+    #[test]
+    fn the_all_components_button_reads_in_the_users_language() {
+        let mut h = Harness::new();
+        h.app.preferences.language = "de".into();
+        h.app.run("component.create", json!({"name": "Left"})).unwrap();
+        h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "name": "LeftBox"})).unwrap();
+        h.app.run("component.activate", json!({"component": 0})).unwrap();
+        h.frames(4);
+        let drawn: Vec<&str> = h
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Text(text) => Some(text.galley.job.text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(drawn.contains(&"Alle Komponenten") && !drawn.contains(&"All components"), "{drawn:?}");
     }
 
     /// A design opened or made afresh in the tab shows the edited or picked component's
@@ -4736,7 +4760,7 @@ mod tests {
             assert_eq!(row(&h, label), Some((false, Some(SELECT_ONE.to_string()))), "{label}");
         }
         assert_eq!(row(&h, "Suppress Feature"), None);
-        for label in ["Suppress 2 Selected Features", "Copy", "Add to New Folder", "Delete 2 Selected Features"] {
+        for label in ["Suppress 2 Selected Features", "Copy", "New Folder", "Delete 2 Selected Features"] {
             assert_eq!(row(&h, label).map(|(enabled, _)| enabled), Some(true), "{label}");
         }
         h.step(&json!({"widget": "Roll Back Here"})).unwrap();
@@ -5118,7 +5142,7 @@ mod tests {
             .map(|(_, n)| n.is_disabled())
     }
 
-    /// Group Features in a feature's menu folds the selected features, or the one right-clicked
+    /// New Folder in a feature's menu folds the selected features, or the one right-clicked
     /// when it isn't selected, into one folded chip whose name is typed next, in one undo step.
     /// Features apart in the history can't be grouped: the item is shown off.
     #[test]
@@ -5128,7 +5152,7 @@ mod tests {
         h.step(&json!({"click": {"handle": "timeline:A"}})).unwrap();
         h.step(&json!({"click": {"handle": "timeline:C"}, "ctrl": true})).unwrap();
         h.step(&json!({"click": {"handle": "timeline:C"}, "button": "right"})).unwrap();
-        assert_eq!(disabled(&h, "Group Features"), Some(true), "A and C are apart");
+        assert_eq!(disabled(&h, "New Folder"), Some(true), "A and C are apart");
         // The control channel's report of the menu says why too.
         let group_item = |h: &mut Harness| {
             let menu = h.call("ui.menu", json!({}))["result"].clone();
@@ -5137,16 +5161,16 @@ mod tests {
         let item = group_item(&mut h);
         assert_eq!(item["enabled"], false, "{item}");
         assert!(item["tip"].as_str().is_some_and(|t| !t.is_empty()), "{item}");
-        h.step(&json!({"widget": "Group Features"})).unwrap();
+        h.step(&json!({"widget": "New Folder"})).unwrap();
         assert!(h.app.session.doc.timeline_groups.is_empty());
         h.step(&json!({"key": "Escape"})).unwrap();
 
         // One feature: the one right-clicked, not the selection.
         h.step(&json!({"click": {"handle": "timeline:E"}, "button": "right"})).unwrap();
-        assert_eq!(disabled(&h, "Group Features"), Some(false));
+        assert_eq!(disabled(&h, "New Folder"), Some(false));
         assert!(group_item(&mut h)["tip"].is_null(), "on, it gives no reason");
         let undo = h.app.session.undo.len();
-        h.step(&json!({"widget": "Group Features"})).unwrap();
+        h.step(&json!({"widget": "New Folder"})).unwrap();
         assert_eq!(h.app.session.undo.len(), undo + 1, "one undo step");
         assert!(
             matches!(h.app.menu.rename.as_ref().map(|r| &r.what), Some(crate::context_menu::RenameWhat::TimelineGroup(_))),
@@ -5161,7 +5185,7 @@ mod tests {
         h.step(&json!({"click": {"handle": "timeline:C"}})).unwrap();
         h.step(&json!({"click": {"handle": "timeline:D"}, "ctrl": true})).unwrap();
         h.step(&json!({"click": {"handle": "timeline:D"}, "button": "right"})).unwrap();
-        h.step(&json!({"widget": "Group Features"})).unwrap();
+        h.step(&json!({"widget": "New Folder"})).unwrap();
         h.step(&json!({"text": "Pair"})).unwrap();
         h.step(&json!({"key": "Enter"})).unwrap();
         assert!(folder_names(&h, &[("Solo", &["E"]), ("Pair", &["C", "D"])]), "{:?}", folders(&h));

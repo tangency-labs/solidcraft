@@ -47,6 +47,12 @@ mod bench_agent;
 mod bench_assistant;
 mod check;
 mod crashes;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[allow(dead_code)]
+#[path = "../evaluation_source.rs"]
+mod evaluation_source_script;
+#[cfg(test)]
+mod evaluation_source_tests;
 mod fuzz;
 // The kernel rig's cases and the STEP oracle run and trace the kernel's own calls: a build with no
 // kernel (`kernel-stub`) has none to run, and answers both commands with that.
@@ -379,6 +385,9 @@ pub const COMMIT: &str = env!("SOLIDCRAFT_COMMIT");
 pub const SHORT_COMMIT: &str = env!("SOLIDCRAFT_SHORT_COMMIT");
 /// The UTC build date, `YYYY-MM-DD` (build_stamp.rs).
 pub const BUILD_DATE: &str = env!("SOLIDCRAFT_BUILD_DATE");
+/// The digest of the source that computes models, `"unknown"` when it could not be hashed
+/// (evaluation_source.rs).
+pub const EVALUATION_SOURCE: &str = env!("SOLIDCRAFT_EVALUATION_SOURCE");
 
 /// A program's arguments as text, or why one can't be: an argument that is not valid Unicode (a
 /// file name in an older encoding on Linux, a lone UTF-16 surrogate on Windows) is refused, where
@@ -399,6 +408,7 @@ pub fn run() -> ExitCode {
     // The command families that live in crates of their own, before the first command lookup.
     solidcraft_engine_app::install();
     solidcraft_engine::io::set_source_commit(COMMIT);
+    solidcraft_engine::io::set_evaluation_source(EVALUATION_SOURCE);
     let mut args: Vec<String> = match text_arguments(std::env::args_os().skip(1)) {
         Ok(args) => args,
         Err(e) => {
@@ -433,8 +443,9 @@ pub fn run() -> ExitCode {
         kernel_flags.fallback.as_deref(),
     );
     // Designs that hold STEP files open from the converted imports this build kept (the rig's
-    // cases read every file themselves).
-    if args.first().map(String::as_str) != Some("kernel-cases") {
+    // cases read every file themselves). `thumbnail` opens no design, and a file browser runs it
+    // for every file of a folder, so it doesn't go through the kept imports either.
+    if !matches!(args.first().map(String::as_str), Some("kernel-cases" | "thumbnail")) {
         solidcraft_engine::use_step_import_store();
     }
     // `--profile` / `--profile-out` (run, eval, bench-open) or SOLIDCRAFT_PROFILE (any command):
@@ -512,6 +523,10 @@ pub fn run() -> ExitCode {
     // The device that drew this run's pictures closes before the process exits: with it open, a
     // driver's exit handler can crash after the work is done (#19431).
     solidcraft_viewport_gpu::capture::close_shared_before_exit();
+    exit_code(r)
+}
+
+fn exit_code(r: Result<(), String>) -> ExitCode {
     match r {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
@@ -833,11 +848,13 @@ enum Next {
 /// `load_checked` with the command's input options. `next` is what the caller does first. With the
 /// session, what came out differently in its design ([`note_rebuilt_differently`]).
 fn load_with(path: &str, options: InputOptions, next: Next) -> Result<(Session, Vec<String>), String> {
-    let (mut s, other_build) = read_input(path, options)?;
+    let (mut s, other_build, said) = read_input(path, options)?;
     settle_import_checks_before(&mut s, next);
     // The reader's own warnings stopped the load in `read_input`. SMLib's check of the parts
-    // ends only here, after the read: a part it fails or healed is an import warning too.
-    if options.fail_on_import_warnings && is_import_file(path) && print_import_check_warnings(path, &s) {
+    // ends only here, after the read: a part it fails is said with or without the option, and
+    // with it a part it healed is an import warning too.
+    let warned = is_import_file(path) && print_import_check_warnings(path, &s, &said, options.fail_on_import_warnings);
+    if warned && options.fail_on_import_warnings {
         return Err(import_warnings_stop(path));
     }
     // After the checks: a part one healed is another body, and the one the command goes on with.
@@ -882,7 +899,7 @@ fn read_session(
     check: solidcraft_engine::schema::ParamCheck,
     validation: solidcraft_engine::kernel::Validation,
 ) -> Result<Session, String> {
-    read_input(path, InputOptions { check, validation, fail_on_import_warnings: false }).map(|(s, _)| s)
+    read_input(path, InputOptions { check, validation, fail_on_import_warnings: false }).map(|(s, ..)| s)
 }
 
 /// Say on stderr, one line each, what came out differently in the design `s` as this build
@@ -912,11 +929,11 @@ fn report_rebuilt_differently(out: &mut Value, differs: &[String]) {
 
 /// The session the input file at `path` gives, and the model another build saved in it, which the
 /// session does not use: `None` for a file without one, such as one this build saved, a signed one
-/// or plain JSON.
+/// or plain JSON. Last, the import warnings it printed.
 fn read_input(
     path: &str,
     InputOptions { check, validation, fail_on_import_warnings }: InputOptions,
-) -> Result<(Session, Option<solidcraft_engine::doc::SavedModel>), String> {
+) -> Result<(Session, Option<solidcraft_engine::doc::SavedModel>, Vec<String>), String> {
     // Designs with a newer format or cyclic links still open. Keep stdout for the caller.
     let warn = |warning: &str| solidcraft_engine::note!("{path}: warning: {warning}");
     let mut s = Session::default();
@@ -931,7 +948,8 @@ fn read_input(
         if warned && fail_on_import_warnings {
             return Err(import_warnings_stop(path));
         }
-        return Ok((s, None));
+        let said = opened["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect();
+        return Ok((s, None, said));
     }
     if let Some(why) = solidcraft_engine::io::step_package::unread_kind(path) {
         return Err(format!("{path}: {why}"));
@@ -949,7 +967,7 @@ fn read_input(
         // was read from the file, on the command line as in the window (#30605).
         session.disk = solidcraft_engine::io::design_lock::stamp(path);
         session.param_check = check;
-        return Ok((session, solidcraft_engine::io::read_stale_model(&bytes)));
+        return Ok((session, solidcraft_engine::io::read_stale_model(&bytes), Vec::new()));
     }
     if says_design(&bytes).map_err(|e| format!("{path}: {e}"))? {
         s.set_answers_import_checks(false);
@@ -962,7 +980,7 @@ fn read_input(
         let script = script_of(serde_json::from_slice(&bytes).map_err(|e| format!("{path}: {e}"))?)?;
         run_script_warning(&mut s, path, &script)?;
     }
-    Ok((s, None))
+    Ok((s, None, Vec::new()))
 }
 
 /// The command script `v` is: itself, or the script an oracle recipe (`features`, no `commands`)
@@ -1006,14 +1024,16 @@ fn print_file_warnings(path: &str, reply: &Value) -> bool {
 }
 
 /// What the imports' checks found once they ended, on stderr as the reader's own warnings are
-/// ([`print_file_warnings`]): each part that needs repair or was repaired. `doc.open`'s reply
-/// holds none of this, for a file it read as for an import reused from an earlier run. Returns
-/// whether there was one.
-fn print_import_check_warnings(path: &str, s: &Session) -> bool {
+/// ([`print_file_warnings`]): each part that needs repair and, with `repaired`, each that was
+/// repaired, but none the reader `said` already. [`read_input`] leaves this out of `doc.open`'s
+/// reply, for a file it read as for an import reused from an earlier run. Returns whether there
+/// was one.
+fn print_import_check_warnings(path: &str, s: &Session, said: &[String], repaired: bool) -> bool {
     use solidcraft_engine::kernel::IssueKind;
     let mut warned = false;
     for report in s.model.results.iter().filter_map(|r| r.import_report.as_ref()) {
-        for issue in report.current().issues.iter().filter(|issue| matches!(issue.kind, IssueKind::NeedsRepair | IssueKind::Repaired)) {
+        let told = |kind: IssueKind| kind == IssueKind::NeedsRepair || (repaired && kind == IssueKind::Repaired);
+        for issue in report.current().issues.iter().filter(|issue| told(issue.kind) && !said.contains(&issue.detail)) {
             solidcraft_engine::note!("{path}: warning: {}", issue.detail);
             warned = true;
         }
@@ -2225,6 +2245,9 @@ fn cmd_export_snapshot(args: &[String]) -> Result<(), String> {
     let mut text = solidcraft_exchange::to_json(&snapshot).map_err(|e| e.to_string())?;
     text.push('\n');
     solidcraft_engine::io::write_atomic(std::path::Path::new(out), text.as_bytes(), false).map_err(|e| format!("{out}: {e}"))?;
+    for warning in &snapshot.warnings {
+        solidcraft_engine::note!("{path}: warning: {warning}");
+    }
     let faces: usize = snapshot.bodies.iter().map(|b| b.faces.len()).sum();
     let triangles: usize = snapshot.bodies.iter().flat_map(|b| &b.faces).map(|f| f.triangles.len()).sum();
     solidcraft_engine::note!("{out}: {} bodies, {faces} faces, {triangles} triangles", snapshot.bodies.len());
@@ -3210,10 +3233,70 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn snapshot_and_render_fail_before_writing_when_a_visible_body_cannot_mesh() {
+        use solidcraft_engine::kernel::{api, held_kernel};
+        use std::sync::Arc;
+
+        #[derive(Debug)]
+        struct MissingBoundary;
+        impl api::HeldKernel for MissingBoundary {
+            fn backend(&self) -> api::BackendId {
+                api::BackendId("missing-boundary")
+            }
+            fn primitive(&self, _: &api::Primitive) -> Option<Result<Arc<dyn api::HeldBody>, api::BackendError>> {
+                Some(Ok(Arc::new(Self)))
+            }
+        }
+        impl api::HeldBody for MissingBoundary {
+            fn backend(&self) -> api::BackendId {
+                api::HeldKernel::backend(self)
+            }
+            fn as_any(&self) -> &dyn std::any::Any {
+                self
+            }
+            fn export(&self) -> Result<api::Exported, api::BackendError> {
+                Err(api::BackendError::Unsupported("no record".into()))
+            }
+            fn bounds(&self) -> Option<[[f64; 3]; 2]> {
+                Some([[0.; 3], [10.; 3]])
+            }
+            fn counts(&self) -> Option<(usize, usize)> {
+                Some((0, 0))
+            }
+            fn is_sheet(&self) -> Option<bool> {
+                Some(false)
+            }
+            fn mass(&self) -> Option<Result<api::HeldMass, api::BackendError>> {
+                Some(Ok(api::HeldMass { volume: 1000., area: 600., centroid: [5.; 3] }))
+            }
+            fn tessellate(&self, _: f64, _: Option<f64>) -> Option<Result<api::HeldMesh, api::BackendError>> {
+                Some(Err(api::BackendError::Failed("missing boss boundary".into())))
+            }
+        }
+
+        solidcraft_engine_app::install();
+        let file = |ext| Temp(std::env::temp_dir().join(format!("solidcraft-missing-boundary-{}.{ext}", std::process::id())));
+        let script = file("json");
+        let out = file("png");
+        let part = json!([{"command":"solid.box","params":{"length":10,"width":10,"height":10,"body_name":"Plate"}}]);
+        std::fs::write(&script.0, part.to_string()).unwrap();
+        for command in ["snapshot", "render"] {
+            let args = strs(&[command, script.0.to_str().unwrap(), "--out", out.0.to_str().unwrap()]);
+            let result = held_kernel::with(Arc::new(MissingBoundary), || super::run_command(&args));
+            let error = result.as_ref().unwrap_err();
+            assert!(error.contains("Plate") && error.contains("missing boss boundary"), "{command}: {error}");
+            assert_eq!(super::exit_code(result), std::process::ExitCode::FAILURE);
+            assert!(!out.0.exists(), "{command} wrote an incomplete picture");
+        }
+    }
+
     /// `run`, `eval` and `snapshot` open a design saved with its model from that model, as Open
     /// does, instead of evaluating its timeline again; the design is the one saved.
     #[test]
     fn a_design_saved_with_its_model_is_opened_without_evaluating() {
+        solidcraft_engine::io::set_evaluation_source(super::EVALUATION_SOURCE);
         // The profiler is process-wide and kernel-case tests switch it on: hold it for this test.
         #[cfg(feature = "solidcore")]
         let _profiler = super::kernel_cases::profiler_lock();
@@ -3250,6 +3333,7 @@ mod tests {
     /// `doc.open` can take that evaluation without changing the source file (#29965).
     #[test]
     fn a_design_without_a_model_reuses_the_cli_rebuild() {
+        solidcraft_engine::io::set_evaluation_source(super::EVALUATION_SOURCE);
         #[cfg(feature = "solidcore")]
         let _profiler = super::kernel_cases::profiler_lock();
         solidcraft_engine::use_import_cache_dir(std::env::temp_dir().join(format!("solidcraft-cli-test-imports-{}", std::process::id())));
@@ -3315,7 +3399,7 @@ mod tests {
         let s = super::load(&packed.0.to_string_lossy()).unwrap();
         let volume = solidcraft_engine::kernel::measure(&s.model.state().bodies[0].body).unwrap().volume;
         assert!((volume - 6000.0).abs() < 1e-6, "{volume}");
-        for (ending, reason) in [("stpA", "holds several STEP files"), ("stpx", "holds STEP data as XML")] {
+        for (ending, reason) in [("stpA", "holds several STEP files"), ("stpxZ", "holds STEP data as XML")] {
             let unread = file(ending);
             std::fs::write(&unread.0, &archive).unwrap();
             let said = super::load(&unread.0.to_string_lossy()).err().unwrap();
@@ -3368,6 +3452,7 @@ mod tests {
     /// the design they save does not rebuild in full every time it opens.
     #[test]
     fn a_design_saved_after_a_step_insert_waits_for_its_check_and_keeps_its_model() {
+        solidcraft_engine::io::set_evaluation_source(super::EVALUATION_SOURCE);
         let step = Temp(std::env::temp_dir().join(format!("solidcraft-save-checked-{}.step", std::process::id())));
         let design = Temp(std::env::temp_dir().join(format!("solidcraft-save-checked-{}.{}", std::process::id(), solidcraft_engine::io::DESIGN_EXT)));
         // A cached import would come back checked: this insert must make its own check.
@@ -3422,7 +3507,11 @@ mod tests {
             };
             end(kind.map(found).into_iter().collect());
             super::settle_import_checks(&mut s);
-            assert_eq!(super::print_import_check_warnings(&file, &s), kind.is_some(), "{kind:?}");
+            assert_eq!(super::print_import_check_warnings(&file, &s, &[], true), kind.is_some(), "{kind:?}");
+            // Without the option only a part that needs repair is said, and not twice.
+            let needs_repair = kind == Some(IssueKind::NeedsRepair);
+            assert_eq!(super::print_import_check_warnings(&file, &s, &[], false), needs_repair, "{kind:?}");
+            assert!(!super::print_import_check_warnings(&file, &s, &["solid 'Box': found".to_string()], true), "{kind:?}");
         }
     }
 

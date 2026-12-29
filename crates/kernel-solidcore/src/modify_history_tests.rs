@@ -317,6 +317,18 @@ fn shell_of_a_painted_body() {
     assert!(with(h, &[FaceOrigin::Offset { operand: 0, face: top }]).is_empty());
 }
 
+/// #42979: a cylinder's wall with a rib is stored in two pieces, split at its seam. One point
+/// drafts the whole wall, as both points do.
+#[test]
+fn one_point_drafts_a_round_wall_stored_in_pieces() {
+    let pin = crate::cylinder(Vec3::ZERO, Vec3::Z, 10.0, 20.0).unwrap();
+    let rib = box_solid(Vec3::new(0.0, -4.0, 0.0), Vec3::new(16.0, 4.0, 20.0)).unwrap();
+    let part = crate::boolean(&pin, &rib, crate::BoolOp::Union).unwrap().unwrap();
+    let drafted = crate::draft(&part, &[Vec3::new(-10.0, 0.0, 5.0)], &Plane::XY, Vec3::Z, 1f64.to_radians()).unwrap();
+    let volume = crate::measure_mass(&drafted).unwrap().volume;
+    assert!((volume - 7098.8982).abs() < 0.01, "{volume}");
+}
+
 #[test]
 fn draft_tilts_faces() {
     let b = cube();
@@ -1151,6 +1163,109 @@ fn a_tiny_piece_lost_by_a_large_move_is_missed() {
     whole.history().unwrap().check(&whole, &[&b]).unwrap();
 }
 
+/// #41711: a 40 x 20 x 10 block with a 40 x 10 x 5 rib along its whole side, the rib's underside 0.5
+/// above the block's. Either underside goes past the other one, by Offset Face and by Move Face: the
+/// wall between them turns round, and the volume changes by the face's area times the distance.
+#[test]
+fn a_flat_face_moves_past_the_parallel_one_along_its_whole_edge() {
+    let ribbed = |sides: &[(f64, f64)]| {
+        let mut b = box_solid(Vec3::ZERO, Vec3::new(40.0, 20.0, 10.0)).unwrap();
+        for &(y, z) in sides {
+            let rib = box_solid(Vec3::new(0.0, y, z), Vec3::new(40.0, y + 10.0, z + 5.0)).unwrap();
+            b = boolean(&b, &rib, BoolOp::Union).unwrap().unwrap();
+        }
+        b
+    };
+    let (block, rib) = (Vec3::new(5.0, 5.0, 0.0), Vec3::new(5.0, 25.0, 0.5));
+    let one: &[(f64, f64)] = &[(20.0, 0.5)];
+    let two: &[(f64, f64)] = &[(20.0, 0.5), (-10.0, 2.0)];
+    let mut wrong = Vec::new();
+    for (sides, at, area, moves) in [
+        (one, block, 800.0, &[-0.25, -0.5, -1.0, -4.5, 1.0][..]),
+        (one, rib, 400.0, &[0.25, 0.5, 1.0, 7.0, -1.0][..]),
+        // past the first rib only, level with the second one, and past both
+        (two, block, 800.0, &[-0.25, -1.0, -2.0, -3.0][..]),
+    ] {
+        let b = ribbed(sides);
+        let before = volume(&b);
+        for &d in moves {
+            let offset = crate::offset_faces(&b, &[at], d);
+            let moved = crate::transform_face(&b, at, Vec3::Z * -d, at, Vec3::Z, 0.0);
+            for (how, r) in [("offset", offset), ("move", moved)] {
+                match r {
+                    Err(e) => wrong.push(format!("{how} {at:?} by {d}: {e}")),
+                    Ok(r) => {
+                        let got = volume(&r);
+                        if (got - before - area * d).abs() > 1e-6 {
+                            wrong.push(format!("{how} {at:?} by {d}: {got}, not {}", before + area * d));
+                        }
+                        r.history().unwrap().check(&r, &[&b]).unwrap();
+                        assert_eq!((r.material_region_count(), r.shell_count()), (1, 1), "{how} {at:?} by {d}");
+                        assert_eq!(r.planar_face(r.face_at_point(at - Vec3::Z * d).unwrap().unwrap()).unwrap().normal(), -Vec3::Z);
+                    }
+                }
+            }
+        }
+        // up past the rib's top the rib would hang free
+        if at == block && sides.len() == 1 {
+            assert!(crate::offset_faces(&b, &[at], -6.0).is_err());
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// #41723: a part 40 long and 30 deep under a V-shaped top, its front y = 0 up to x = 20 and coming
+/// 4 forward from there on. The first front wall goes out past the whole of the second: the part is
+/// then 30 + d deep under the V's 1400 mm2, whether its bottom is drawn as one line or as two. In
+/// and out of a chamfer too, whose block is a plain one once its top has gone below it.
+#[test]
+fn a_wall_moves_past_the_whole_of_the_wall_beside_it() {
+    let drawn = |plane: &Plane, points: &[[f64; 2]], to: f64| {
+        let points: Vec<Vec2> = points.iter().map(|p| Vec2::new(p[0], p[1])).collect();
+        extrude(plane, &[Region2 { outer: Loop2::polygon(&points), holes: vec![] }], -to, to).unwrap().remove(0)
+    };
+    let upright = Plane { origin: Vec3::ZERO, x: Vec3::X, y: Vec3::Z };
+    let plan = [[0.0, 0.0], [20.0, 0.0], [40.0, -4.0], [40.0, 30.0], [0.0, 30.0]];
+    let mut wrong = Vec::new();
+    let mut check = |name: &str, b: &Body, at: Vec3, out: Vec3, d: f64, want: f64, faces: usize| {
+        let offset = crate::offset_faces(b, &[at], d);
+        let moved = crate::transform_face(b, at, out * d, at, Vec3::Z, 0.0);
+        for (how, r) in [("offset", offset), ("move", moved)] {
+            match r {
+                Err(e) => wrong.push(format!("{name}, {how} by {d}: {e}")),
+                Ok(r) => {
+                    let got = volume(&r);
+                    if (got - want).abs() > 1e-9 * want || r.face_count() > faces {
+                        wrong.push(format!("{name}, {how} by {d}: {got} with {} faces, not {want} with {faces}", r.face_count()));
+                    }
+                    r.history().unwrap().check(&r, &[b]).unwrap();
+                }
+            }
+        }
+    };
+    for halves in [true, false] {
+        for start in 0..5 {
+            let mut side = vec![[-6.0, 0.0], [20.0, 0.0], [46.0, 0.0], [46.0, 43.0], [20.0, 30.0], [-6.0, 43.0]];
+            if !halves {
+                side.remove(1);
+            }
+            side.rotate_left(start);
+            let b = boolean(&drawn(&Plane::XY, &plan, 200.0), &drawn(&upright, &side, 150.0), BoolOp::Intersect).unwrap().unwrap();
+            for d in [4.0, 4.5, 12.0] {
+                // (the kernel builds some of these itself, with a fold left on the V's crease)
+                check(&format!("halves {halves} from {start}"), &b, Vec3::new(10.0, 0.0, 17.5), -Vec3::Y, d, 1400.0 * (30.0 + d), 10);
+            }
+        }
+    }
+    let block = box_solid(Vec3::ZERO, Vec3::new(40.0, 30.0, 20.0)).unwrap();
+    let b = crate::chamfer(&block, &[Vec3::new(20.0, 0.0, 20.0)], 3.0).unwrap();
+    check("chamfer", &b, Vec3::new(20.0, 15.0, 20.0), Vec3::Z, -5.0, 40.0 * 30.0 * 15.0, 6);
+    let round = [[20.0, 0.0], [20.0, 30.0], [0.0, 15.0], [40.0, 15.0]].map(|[x, y]| Vec3::new(x, y, 20.0));
+    let b = crate::chamfer(&block, &round, 3.0).unwrap();
+    check("chamfers all round", &b, Vec3::new(20.0, 15.0, 20.0), Vec3::Z, -5.0, 40.0 * 30.0 * 15.0, 6);
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// `n` x `n` cells of 45 x 45, each a 2 thick plate over a 40 x 40 x 4 pad whose four lower edges
 /// are chamfered 2, all one body, with a point on each chamfer; `ball`: a hollow of radius 0.3 in
 /// each pad, 2 in and 2 up from the middle of its front lower edge.
@@ -1480,6 +1595,35 @@ fn thicken_a_skewed_corner_keeps_the_sides_of_the_sheet() {
     // The walls on the floor's edge y = 0 and on the wall's top edge, halfway through.
     assert_eq!(origins(Vec3::new(50.0, 0.0, 1.5)), [edge(edge_at(&s, Vec3::new(50.0, 0.0, 0.0)))], "{h:?}");
     assert_eq!(origins(Vec3::new(50.149_256, 43.507_444, 50.0)), [edge(edge_at(&s, Vec3::new(50.0, 45.0, 50.0)))], "{h:?}");
+}
+
+/// tangency-labs/solidcraft#13618: a hull's bottom and topside, meeting along a sharp chine and
+/// narrowing along it, thickened half each way: two half walls joined across the skin. Each face's
+/// two skins are named as one wall's are: the one in front its offset, the one behind the face
+/// itself, moved. Nothing of the skin is left inside, and every other face stands on an edge of
+/// it, the steps at the chine's two ends on the chine.
+#[test]
+fn thicken_a_narrowing_hull_half_each_way_names_both_skins() {
+    use solidcraft_kernel_api::nets::{ControlNets as _, NetInput};
+    let patch = |point: &dyn Fn(f64, f64) -> [f64; 3]| {
+        let thirds = [0.0, 1.0 / 3.0, 2.0 / 3.0, 1.0];
+        let points = thirds.iter().map(|s| thirds.iter().map(|v| point(*s, *v)).collect()).collect();
+        crate::backend::Solidcore.sheet_from_net(&NetInput { degree: [3, 3], knots: None, points, weights: None }).unwrap().0
+    };
+    let beam = |s: f64| 100.0 * (1.0 - 0.3 * s * s);
+    let bottom = patch(&|s, v| [300.0 * s, beam(s) * v, 20.0 * v]);
+    let topside = patch(&|s, v| [300.0 * s, beam(s) + 15.0 * v, 20.0 + 60.0 * v]);
+    let skin = crate::stitch(&[&bottom, &topside], 1e-6).unwrap();
+    let hull = crate::thicken(&skin, 2.0, true).unwrap();
+    let h = hull.history().unwrap();
+    h.check(&hull, &[&skin]).unwrap();
+    for f in 0..2 {
+        assert_eq!(with(h, &[FaceOrigin::Offset { operand: 0, face: f }]).len(), 1, "{h:?}");
+        assert_eq!(with(h, &[face(f)]).len(), 1, "{h:?}");
+    }
+    assert_eq!(blends(h).len(), h.faces.len() - 4, "{h:?}");
+    let on_edges: std::collections::BTreeSet<Vec<FaceOrigin>> = blends(h).into_iter().collect();
+    assert_eq!(on_edges.len(), 7, "walls on the skin's six rim edges, and the steps on its chine: {h:?}");
 }
 
 #[test]
@@ -2066,6 +2210,115 @@ mod smlib {
             drop(retry);
             assert!(e.contains("shell: the kernel refused a wall of 3 mm: an edge of the wall closes to nothing"), "{e}");
             assert!(e.contains("a wall of 1.5 mm builds"), "{e}");
+        }
+    }
+
+    /// Two bars of radius `r` and length `h` from one point, the second leaning by `deg`, and a
+    /// pick on the outer part of each far end.
+    fn merging_bars(deg: f64, r: f64, h: f64) -> (Body, [Vec3; 2]) {
+        let (s, c) = deg.to_radians().det_sin_cos();
+        let axis = Vec3::new(s, 0.0, c);
+        let bar = |axis: Vec3| cylinder(Vec3::ZERO, axis, r, h).unwrap();
+        let body = boolean(&bar(Vec3::Z), &bar(axis), BoolOp::Union).unwrap().unwrap();
+        (body, [Vec3::new(-5.0 / 13.0 * r, 0.0, h), axis * h + Vec3::new(c, 0.0, -s) * (5.0 / 13.0 * r)])
+    }
+
+    /// The points a refusal names, in the form `solid.shell` takes them.
+    fn points_named(said: &str) -> Vec<Vec3> {
+        said.split('[')
+            .skip(1)
+            .map(|rest| {
+                let xyz: Vec<f64> = rest[..rest.find(']').unwrap()].split(", ").map(|v| v.parse().unwrap()).collect();
+                Vec3::new(xyz[0], xyz[1], xyz[2])
+            })
+            .collect()
+    }
+
+    /// #40915: two bars that merge so narrowly that each passes through the other's far end, so
+    /// each end is two flat faces that meet at corners only. A shell opened at the two large faces
+    /// is refused with a point on each small one, and builds with those points added: the body less
+    /// the bars of the inner radius from the wall up.
+    #[test]
+    fn a_shell_open_at_part_of_a_flat_end_names_the_rest_of_it_which_builds() {
+        use crate::rigor::{Rigor, with_rigor};
+        for deg in [12.0, 12.7, 15.0] {
+            let (body, open) = merging_bars(deg, 13.0, 80.0);
+            for wall in [0.5, 1.0, 2.0] {
+                let shell = |open: &[Vec3]| with_rigor(Rigor::Fast, || offset_backend::shell(&body, open, wall));
+                let e = shell(&open).unwrap_err();
+                assert!(matches!(e, crate::KernelError::Invalid(_)), "{e}");
+                let e = e.to_string();
+                assert!(
+                    e.contains(&format!("at corners only, and the kernel cannot close the end there with a wall of {wall} mm; open them")),
+                    "{e}"
+                );
+                let named = points_named(&e);
+                assert_eq!(named.len(), 2, "{e}");
+                let made = shell(&[&open[..], &named].concat()).unwrap();
+                assert!(made.validity().is_empty(), "{deg} {wall}: {:?}", made.validity());
+                let (s, c) = deg.to_radians().det_sin_cos();
+                let bore = |axis: Vec3| cylinder(axis * wall, axis, 13.0 - wall, 80.0 - wall).unwrap();
+                let inside = boolean(&bore(Vec3::Z), &bore(Vec3::new(s, 0.0, c)), BoolOp::Union).unwrap().unwrap();
+                let volume = |b: &Body| crate::measure_mass(b).unwrap().volume;
+                let (is, want) = (volume(&made), volume(&body) - volume(&inside));
+                assert!((is - want).abs() < 1e-7 * volume(&body), "{deg} {wall}: {is} for {want}");
+            }
+        }
+    }
+
+    /// The same bars where the evaluation would run a refused shell again certified (#40915): from
+    /// the wall that can close no small face on, the fast answer is final. A thinner wall is left to
+    /// the certified run, since a proof may close it: 0.05 mm at 18 degrees builds there.
+    #[test]
+    fn a_fast_shell_names_the_rest_of_a_flat_end_at_once_only_where_no_wall_could_close_it() {
+        use crate::rigor::{CertifiedRetry, Rigor, with_rigor};
+        let (body, open) = merging_bars(12.7, 13.0, 80.0);
+        for (wall, last) in [(0.9, false), (0.95, true), (2.0, true)] {
+            let retry = CertifiedRetry::follows(true);
+            let e = with_rigor(Rigor::Fast, || offset_backend::shell(&body, &open, wall)).unwrap_err();
+            assert_eq!(retry.worded_by_rigor(), !last, "{wall}: {e}");
+            assert_eq!(points_named(&e.to_string()).len(), if last { 2 } else { 0 }, "{wall}: {e}");
+        }
+        let (body, open) = merging_bars(18.0, 13.0, 80.0);
+        // the lids stay: both small faces and the strips beside them are walls, with an inside, so
+        // it has more faces and holds more than the shell with those faces open
+        let lidded = offset_backend::shell(&body, &open, 0.05).unwrap();
+        assert!(lidded.validity().is_empty(), "{:?}", lidded.validity());
+        let small = Vec3::new(12.9, 0.0, 80.0);
+        let (s, c) = 18f64.to_radians().det_sin_cos();
+        let other = Vec3::new(80.0 * s - 12.9 * c, 0.0, 80.0 * c + 12.9 * s);
+        let opened = offset_backend::shell(&body, &[open[0], open[1], small, other], 0.05).unwrap();
+        let volume = |b: &Body| crate::measure_mass(b).unwrap().volume;
+        assert_eq!((lidded.face_count(), opened.face_count()), (28, 22));
+        assert!((volume(&lidded) - volume(&opened) - 0.101934).abs() < 1e-5, "{} {}", volume(&lidded), volume(&opened));
+        for p in [small, other] {
+            assert!(lidded.nearest_face(p).unwrap().0 < 1e-6 && opened.nearest_face(p).unwrap().0 > 1e-3, "{p}");
+        }
+    }
+
+    /// A stop during the extra try, or anywhere before it, comes back as the stop, never as a
+    /// refusal: both where the fast answer is final (2 mm) and where no wall was left out (0.5 mm).
+    #[test]
+    fn a_shell_stopped_while_the_rest_of_a_flat_end_is_tried_is_a_stop() {
+        use crate::rigor::{Rigor, with_rigor};
+        use solidcraft_smlib::stop::within_polls;
+        let (body, open) = merging_bars(12.7, 13.0, 80.0);
+        for wall in [2.0, 0.5] {
+            let shell = |polls| within_polls(polls, || with_rigor(Rigor::Fast, || offset_backend::shell(&body, &open, wall)).unwrap_err());
+            // how many times a whole run checks for a stop, to a twenty-fifth
+            let (mut runs, mut whole) = (0u64, 1u64);
+            while shell(whole).1 {
+                (runs, whole) = (whole, whole * 2);
+            }
+            while whole - runs > whole / 25 + 1 {
+                let mid = runs + (whole - runs) / 2;
+                if shell(mid).1 { runs = mid } else { whole = mid }
+            }
+            for hundredths in [5, 10, 15] {
+                let polls = whole - whole * hundredths / 100;
+                let (e, stopped) = shell(polls);
+                assert!(stopped && matches!(e, crate::KernelError::Stopped(_)), "{wall} mm, stopped at check {polls} of {whole}: {e}");
+            }
         }
     }
 
