@@ -5400,14 +5400,10 @@ fn a_right_click_hides_a_part_while_the_joint_window_is_open() {
     assert!(h.app.viewport.context_menu.is_none());
 }
 
-/// #5650: with See Through the First Part on, a joint's first part is see-through once picked and a
-/// click reaches the part behind it, until the second is picked or the first row is picked into
-/// again. Off, as it starts, the click takes the part in front.
-#[test]
-fn a_joints_first_part_can_be_seen_and_clicked_through() {
+/// A lid over a smaller box, each a part of its own, seen from above, where the lid hides the box.
+fn lid_over_a_box() -> crate::scenario::Harness {
     let mut h = crate::scenario::Harness::new();
     h.app.home.open = false;
-    // A lid over a smaller box: from above the lid hides the box.
     for (name, size, corner) in [("Lid", [40, 40, 5], [0, 0, 20]), ("Box", [20, 20, 10], [10, 10, 0])] {
         h.app.run("component.activate", json!({"component": "root"})).unwrap();
         h.app.run("component.create", json!({"name": name})).unwrap();
@@ -5418,6 +5414,15 @@ fn a_joints_first_part_can_be_seen_and_clicked_through() {
     h.app.run("select.clear", json!({})).unwrap();
     h.call("ui.view", json!({"view": "top"}));
     h.settle();
+    h
+}
+
+/// #5650: with See Through the First Part on, a joint's first part is see-through once picked and a
+/// click reaches the part behind it, until the second is picked or the first row is picked into
+/// again. Off, as it starts, the click takes the part in front.
+#[test]
+fn a_joints_first_part_can_be_seen_and_clicked_through() {
+    let mut h = lid_over_a_box();
     let body_at = |h: &crate::scenario::Harness, at: Vec3| {
         crate::open_meshing::session_world(&h.app.session)
             .bodies
@@ -5462,6 +5467,29 @@ fn a_joints_first_part_can_be_seen_and_clicked_through() {
         assert!(h.app.dialog.is_none());
     }
     assert!(h.app.preferences.joint_see_through_first, "remembered for the next joint");
+}
+
+/// The points a joint's first part woke before it was picked sleep once it is see-through, so a
+/// click where one was takes what is behind (#5650).
+#[test]
+fn a_see_through_first_part_offers_no_woken_points() {
+    for on in [false, true] {
+        let mut h = lid_over_a_box();
+        h.app.preferences.joint_see_through_first = on;
+        h.app.start("joint.create");
+        h.frames(3);
+        // The lid's top wakes its middle, which is over the box's top.
+        h.step(&json!({"move": {"world": [24, 26, 25]}})).unwrap();
+        let of_lid = |h: &crate::scenario::Harness| crate::snap_wake::shown(&h.app).iter().any(|(at, _)| at.dist(Vec3::new(20.0, 20.0, 25.0)) < 1e-6);
+        assert!(of_lid(&h), "awake while the first part is picked");
+        h.step(&json!({"click": {"world": [24, 26, 25]}})).unwrap();
+        let first = h.app.dialog.as_ref().unwrap().inputs[0].items.first().and_then(body_of).map(str::to_string);
+        assert_eq!(of_lid(&h), !on, "see through: {on}");
+        h.step(&json!({"click": {"world": [20, 20, 25]}})).unwrap();
+        let second = h.app.dialog.as_ref().unwrap().inputs[1].items.first().and_then(body_of).map(str::to_string);
+        assert!(first.is_some() && second.is_some());
+        assert_eq!(first != second, on, "see through: {on}, {first:?} then {second:?}");
+    }
 }
 
 /// Hovering an edge in a joint input wakes the points of the face beside it (#11227, #11476): the

@@ -1190,9 +1190,15 @@ pub(crate) fn see_through_first(app: &SolveApp) -> Option<std::sync::Arc<[String
     if let Some(names) = cache.lock().ok().and_then(|c| c.as_ref().filter(|c| same(c)).map(|c| c.names.clone())) {
         return Some(names);
     }
-    let path = match body_of(pick) {
-        Some(body) => placement_of_body(s, body).unwrap_or_default(),
-        None => {
+    let path = match (body_of(pick), pick) {
+        (Some(body), _) => placement_of_body(s, body).unwrap_or_default(),
+        // A sketch point is on the copy of its part its sketch is drawn at, or on the picked one.
+        (None, Sel::PlacedSketchPoint { path, .. }) => path.clone(),
+        (None, Sel::SketchPoint { id }) => {
+            let sketch = id.split_once(':').and_then(|(sketch, _)| sketch.parse().ok()).or(s.active_sketch)?;
+            s.feature_path(s.doc.feature(sketch)?.component)
+        }
+        (None, _) => {
             let id = side_occurrence(s, pick)?;
             let parent = s.doc.occurrences.iter().find(|o| o.id == id).map(|o| o.parent)?;
             s.doc.first_path(parent).into_iter().chain([id]).collect()
