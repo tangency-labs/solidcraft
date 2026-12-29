@@ -1896,6 +1896,74 @@ fn a_loop_that_encloses_nothing_is_not_turned() {
     assert_eq!((inner_turned, faces_turned), (vec![], vec![]), "slits turned as inner bounds, and as a face's only bound");
 }
 
+/// A prism of height 10 over a circular segment (radius 7.3, 1.9 rad, its first corner at angle
+/// `turn` about the z axis through `(x, y)`), whose top rim is one arc on the top and two on the
+/// wall, a face of no area between them on the top's plane. Returns the assembly and its shell.
+fn segment_prism_with_an_empty_face(turn: f64, [x, y]: [f64; 2]) -> (Assembly<'static>, Vec<(u32, bool)>) {
+    let (r, h, sweep, split) = (7.3, 10.0, 1.9, 0.7);
+    let mut asm = Assembly::new(1e-6, None);
+    let (sin, cos) = det::sin_cos(turn);
+    let frame = |z: f64| Frame { origin: [x, y, z], x_axis: [cos, sin, 0.0], y_axis: [-sin, cos, 0.0] };
+    let at = |a: f64, z: f64| {
+        let (s, c) = det::sin_cos(turn + a);
+        [x + r * c, y + r * s, z]
+    };
+    let [b0, b1, t0, tm, t1] = [at(0.0, 0.0), at(sweep, 0.0), at(0.0, h), at(split, h), at(sweep, h)];
+    let [vb0, vb1, vt0, vtm, vt1] = [b0, b1, t0, tm, t1].map(|p| asm.add_vertex(p).unwrap());
+    let line = |asm: &mut Assembly<'static>, id: u64, from: ([f64; 3], u32), to: ([f64; 3], u32)| {
+        asm.add_edge(id, BCurve::Line { start: from.0, end: to.0 }, [0.0, 1.0], [from.1, to.1]).unwrap()
+    };
+    let arc = |asm: &mut Assembly<'static>, id: u64, z: f64, on: [f64; 2], ends: [u32; 2]| {
+        asm.add_edge(id, BCurve::Circle { frame: frame(z), radius: r }, on, ends).unwrap()
+    };
+    let bottom_arc = arc(&mut asm, 1, 0.0, [0.0, sweep], [vb0, vb1]);
+    let top_arc = arc(&mut asm, 2, h, [0.0, sweep], [vt0, vt1]);
+    let near = arc(&mut asm, 3, h, [0.0, split], [vt0, vtm]);
+    let far = arc(&mut asm, 4, h, [split, sweep], [vtm, vt1]);
+    let bottom_chord = line(&mut asm, 5, (b1, vb1), (b0, vb0));
+    let top_chord = line(&mut asm, 6, (t1, vt1), (t0, vt0));
+    let up0 = line(&mut asm, 7, (b0, vb0), (t0, vt0));
+    let up1 = line(&mut asm, 8, (b1, vb1), (t1, vt1));
+    let back = |(e, way): (u32, bool)| (e, !way);
+    let chord = Vec3::from(b0) - Vec3::from(b1);
+    let along = chord * (1.0 / chord.len());
+    let top = || BSurface::Plane { origin: [0.0, 0.0, h], u_axis: [1.0, 0.0, 0.0], v_axis: [0.0, 1.0, 0.0] };
+    let faces = [
+        (top(), vec![top_arc, top_chord]),
+        (BSurface::Plane { origin: [0.0; 3], u_axis: [0.0, 1.0, 0.0], v_axis: [1.0, 0.0, 0.0] }, vec![back(bottom_arc), back(bottom_chord)]),
+        (BSurface::Cylinder { frame: frame(0.0), radius: r }, vec![bottom_arc, up1, back(far), back(near), back(up0)]),
+        (
+            BSurface::Plane { origin: b1, u_axis: [along.x, along.y, along.z], v_axis: [0.0, 0.0, 1.0] },
+            vec![bottom_chord, up0, back(top_chord), back(up1)],
+        ),
+        (top(), vec![near, far, back(top_arc)]),
+    ];
+    let shell = faces
+        .into_iter()
+        .enumerate()
+        .map(|(i, (surface, uses))| (asm.add_face(i as u64, surface, vec![Bound::Edges(uses)], Some(0), true).unwrap(), true))
+        .collect();
+    (asm, shell)
+}
+
+/// #17740: a part reads the same wherever it lies. A face of no area, between an arc and the two
+/// halves of it its neighbour has, was turned over by the rounding of its area, in some places of
+/// the part and not in others, with a note that its loop disagrees with its sense. It is kept as
+/// written, and the body has its five faces, eight edges and five vertices in every place.
+#[test]
+fn a_face_of_no_area_reads_the_same_wherever_the_part_lies() {
+    let mut read = Vec::new();
+    for k in 0..12 {
+        let k = f64::from(k);
+        let (asm, shell) = segment_prism_with_an_empty_face(0.1 + 0.77 * k, [3.0 + 0.7 * k, 1.0 - 0.9 * k]);
+        let solid = asm.finish(0, "segment".into(), vec![shell], Kind::Solid).unwrap();
+        let brep = &solid.brep;
+        assert_eq!((brep.shells.len(), brep.faces.len(), brep.edges.len(), brep.vertices.len()), (1, 5, 8, 5), "place {k}");
+        read.push((solid.turned, solid.notes));
+    }
+    assert_eq!(read, vec![(Vec::new(), Vec::new()); 12], "the faces turned over and the notes, by place");
+}
+
 /// A ball of radius 10 about the origin cut flat at x = 6 (#25090), its flat face holed by a
 /// polygon of `sides` chords of the circle of radius 2 about the flat's centre: the sphere face is
 /// all of the sphere but the cap past the cut, its one loop the cut's circle run clockwise about
