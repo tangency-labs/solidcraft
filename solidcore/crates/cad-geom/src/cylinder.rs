@@ -504,6 +504,38 @@ mod tests {
     }
 
     #[test]
+    fn pivot_keeps_the_clear_prefix_when_the_endpoint_bound_is_wider() {
+        use crate::interval::Ivl;
+        use pivot::{Contact, Refusal};
+
+        // At t/16 radians the first quarter is clear, and the pin overlaps at t = 1/2.
+        // Only the point query there gives a coarser enclosure than the span does.
+        let path = Ivl::new(0.0, 1.0);
+        let tilt = |t: Ivl| t.mul_f64(1.0 / 16.0);
+        let end = Ivl::from(0.5);
+        let wide = Ivl::new(0.0, 0.9);
+        assert!(PIN.rim_margin(tilt(Ivl::new(0.0, 0.25))).unwrap().margin.lo > 0.0);
+        assert!(PIN.rim_margin(tilt(end)).unwrap().margin.hi < 0.0);
+        assert_eq!(PIN.rim_margin(wide).unwrap_err(), Refusal::OutsideRimModel);
+
+        let search = |last| {
+            PIN.first_contact(path, 0.3, 32, |t| {
+                Some(if t == end { last } else { tilt(t) })
+            })
+        };
+        assert!(matches!(
+            search(wide).unwrap(),
+            Contact::Unverified(rest) if rest == Ivl::new(0.25, 1.0)
+        ));
+        assert_eq!(search(Ivl::whole()).unwrap_err(), Refusal::Tilt);
+        assert_eq!(
+            PIN.first_contact(path, 0.3, 32, |_| Some(wide))
+                .unwrap_err(),
+            Refusal::OutsideRimModel
+        );
+    }
+
+    #[test]
     fn pivot_refuses_invalid_or_unproved_geometry() {
         use crate::interval::Ivl;
         use pivot::{Contact, PinInBore, Refusal};

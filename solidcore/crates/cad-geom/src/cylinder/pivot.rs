@@ -210,7 +210,13 @@ impl PinInBore {
                     let Some(last) = read(Ivl::from(hi)) else {
                         return Ok(remaining);
                     };
-                    if self.rim_margin(last)?.margin.hi <= 0.0 {
+                    // The point enclosure can be wider than the one for the span.
+                    let endpoint = match self.rim_margin(last) {
+                        Ok(at) => at,
+                        Err(Refusal::OutsideRimModel) => return Ok(remaining),
+                        Err(reason) => return Err(reason),
+                    };
+                    if endpoint.margin.hi <= 0.0 {
                         return Ok(Contact::First {
                             travel: span,
                             bounds,
