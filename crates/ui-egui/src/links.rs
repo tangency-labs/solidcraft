@@ -97,10 +97,11 @@ pub fn title_bar(app: &SolveApp) -> impl Iterator<Item = &'static Link> + '_ {
 }
 
 /// Whether the title bar shows this link's pill: its preference is on, and the pill was not taken
-/// off the bar.
+/// off the bar or is kept there by the organization's policy.
 pub fn on_title_bar(app: &SolveApp, link: &Link) -> bool {
     let id = if link.id == "kofi" { "donate" } else { link.id };
-    (link.shown)(&app.preferences) && app.toolbar_custom.app_bar.items.iter().any(|item| item.id == id && item.shown)
+    (link.shown)(&app.preferences)
+        && (crate::app_bar_custom::locked(app, id) || app.toolbar_custom.app_bar.items.iter().any(|item| item.id == id && item.shown))
 }
 
 /// The title bar's pills, left to right; `wide` gives the named ones their name.

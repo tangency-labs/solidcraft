@@ -3308,7 +3308,7 @@ fn land_now(app: &mut SolveApp, mut running: Running) {
                 Err(failure) => {
                     request.answer_failure(&failure);
                     if request.from_home && failure.refusal.is_some() && running.matches(&app.session) {
-                        app.home.open = true;
+                        app.home.reopen();
                     }
                     // Only an interactive Open asks for acknowledgement. Programs get the error, and
                     // the status line still says it while the dialog waits.

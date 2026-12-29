@@ -312,7 +312,7 @@ fn open_with_bounds(app: &mut SolveApp, command: &str, path: String, destination
 /// Return to Home when a placement asked from there is dismissed.
 pub(crate) fn cancel_open(app: &mut SolveApp, p: &Place) {
     if matches!(p.destination, Destination::Open { from_home: true }) {
-        app.home.open = true;
+        app.home.reopen();
     }
 }
 
