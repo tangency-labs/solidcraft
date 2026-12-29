@@ -1130,7 +1130,11 @@ pub(super) fn split(
     for f in faces_that_stay(k, b, open, wall, tan_tol)? {
         for strip in strips(k, b, f, open, tan_tol)? {
             k.check_cancelled(OP)?;
-            found.extend(closing(k, b, strip, open, wall)?);
+            if let Some((shape, runs)) = closing(k, b, strip, open, wall)? {
+                if is_split_here(k, b, &shape, &runs, wall)? {
+                    found.push((shape, runs));
+                }
+            }
         }
     }
     count_once(k, &mut found)?;
@@ -1258,16 +1262,28 @@ pub(super) fn any(
             let Some((shape, runs)) = closing(k, &mut b, strip, open, wall)? else {
                 continue;
             };
-            if runs.iter().any(|r| r.min() > 0.0 || r.max() < 1.0)
-                || is_free(&b, f)
-                || shape.is_crest(k)?
-                || shape.is_askew(k, &mut b, wall)?
-            {
+            if is_split_here(k, &mut b, &shape, &runs, wall)? {
                 return Ok(true);
             }
         }
     }
     Ok(false)
+}
+
+/// Whether a strip closing over `runs` is left out here: one that closes along a part of its length, on
+/// a free-form face, at a crest or askew. Any other the ordinary offset leaves out itself, also where
+/// another strip of the body is split (#40645 review).
+fn is_split_here(
+    k: &Kernel,
+    b: &mut Brep,
+    shape: &Shape,
+    runs: &[Extent1d],
+    wall: f64,
+) -> Result<bool> {
+    Ok(runs.iter().any(|r| r.min() > 0.0 || r.max() < 1.0)
+        || is_free(b, shape.strip.face)
+        || shape.is_crest(k)?
+        || shape.is_askew(k, b, wall)?)
 }
 
 /// Whether face `f` lies on a B-spline that says nothing of what it was made as.
@@ -1875,6 +1891,46 @@ pub(super) mod tests {
                 assert!(corner.distance(want) < 20.0 * b.tolerance(), "{corner:?}");
             }
         }
+    }
+
+    /// #40645 (review): a strip that the ordinary offset leaves out itself stays with it where another
+    /// strip of the body is split. The block with its widening chamfer gets a second one, of 2 mm all
+    /// along the edge across from it: a 5 mm wall closes the first up to `x = 18.4903`, and the second
+    /// along its whole length. Alone the second asks for no split, and beside the first the closed
+    /// piece is the first one's only.
+    #[test]
+    fn a_strip_left_to_the_offset_stays_so_beside_one_that_is_split() {
+        let mut k = Kernel::default();
+        let outline = [
+            Point3::new(-1.0, 18.0, 40.0),
+            Point3::new(-1.0, 40.0, 18.0),
+            Point3::new(-1.0, 40.0, 40.0),
+        ];
+        let sides: Vec<Curve> = (0..3)
+            .map(|i| Curve::from(create_line_segment(outline[i], outline[(i + 1) % 3]).unwrap()))
+            .collect();
+        let refs: Vec<Option<&Curve>> = sides.iter().map(Some).collect();
+        let along = Vec3::new(1.0, 0.0, 0.0);
+        let cut_off = |k: &mut Kernel, b: Brep| {
+            let cutter = create_linear_sweep(k, &refs, along, 42.0, true).unwrap();
+            boolean_difference(k, b, cutter).unwrap()
+        };
+        let block = create_box(&mut k, Point3::ZERO, 40.0, 30.0, 30.0).unwrap();
+        let alone = cut_off(&mut k, block);
+        let open = [end_face(&alone, 40.0)];
+        assert!(!any(&mut k, &alone, &open, 5.0, SMOOTH).unwrap());
+
+        let widening = widening_chamfer(&mut k);
+        let mut both = cut_off(&mut k, widening);
+        assert_eq!(bp1::faces(&both, None).unwrap().len(), 8);
+        let open = [end_face(&both, 40.0)];
+        assert!(any(&mut k, &both, &open, 5.0, SMOOTH).unwrap());
+        let made = split(&mut k, &mut both, &open, 5.0, SMOOTH)
+            .unwrap()
+            .unwrap();
+        assert_eq!(made.closed.len(), 1);
+        let corners = corners_of(&both, made.closed[0].0);
+        assert!(corners.iter().all(|p| p.y + p.z < 10.0), "{corners:?}");
     }
 
     /// A strip that stays open along its whole length, or closes along all of it, is not split:
