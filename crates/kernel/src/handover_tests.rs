@@ -8,8 +8,8 @@ use cad_geom::vec_geom::Vec3Geom;
 use solidcraft_kernel_api::history::FaceOrigin;
 use solidcraft_kernel_api::record::Vec3;
 use solidcraft_kernel_api::{
-    BackendError, BackendId, DefinitionKind, Exported, FilletTurn, HandedOver, HeldBody, HeldHistory, HeldKernel, HeldTopology, Imported, Item,
-    NeutralBody, NotKept, NotKeptReason, neutral as model,
+    BackendError, BackendId, DefinitionKind, Exported, FilletTurn, HandedOver, HeldBody, HeldHistory, HeldKernel, HeldMesh, HeldTopology, Imported,
+    Item, NeutralBody, NotKept, NotKeptReason, neutral as model,
 };
 use solidcraft_kernel_solidcore::adopt;
 use solidcraft_kernel_solidcore::loopback::{LoopbackKernel, NAME};
@@ -185,6 +185,11 @@ impl HeldBody for NoRecord {
 
     fn topology(&self) -> Option<Result<HeldTopology, BackendError>> {
         self.body.topology()
+    }
+
+    // An edge is picked on the kernel's own mesh of the body.
+    fn tessellate(&self, chord: f64, angle: Option<f64>) -> Option<Result<HeldMesh, BackendError>> {
+        self.body.tessellate(chord, angle)
     }
 
     fn history(&self) -> Option<Result<HeldHistory, BackendError>> {
