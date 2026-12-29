@@ -2775,10 +2775,39 @@ pub fn drag(app: &SolveApp, d: &mut Dialog, g: Drag, grid_ctx: solidcraft_engine
         }
     }
     if g.done {
-        for key in ["drag0", "drag0_fields", "ring_set"] {
+        for key in ["drag0", "drag0_fields", HANDLES_OFF, "ring_set"] {
             d.extra.remove(key);
         }
     }
+}
+
+/// How far from the pivot a drag took hold of the handles (see [`handles`]).
+const HANDLES_OFF: &str = "drag0_handles";
+
+/// Keep the handles as far from the pivot as they are drawn, as long as the drag lasts.
+pub(crate) fn hold_handles(app: &SolveApp, d: &mut Dialog, drawn: &gizmo::Triad) {
+    if let Some(t) = triad(app, d) {
+        let off = drawn.center - t.center;
+        d.extra.insert(HANDLES_OFF.into(), json!([off.x, off.y, off.z]));
+    }
+}
+
+/// The [`triad`] as it is drawn. Close up, the pivot can be far outside the view: the arrows then
+/// show at the view's edge nearest to it, so the bodies can still be moved (#15113). The rings
+/// stay away there: they turn about the pivot, which can't be seen.
+pub(crate) fn handles(app: &SolveApp, d: &Dialog, proj: &crate::viewport::Proj) -> Option<gizmo::Triad> {
+    let mut t = triad(app, d)?;
+    let off = if d.extra.contains_key("drag0") {
+        d.extra.get(HANDLES_OFF).and_then(|v| serde_json::from_value::<[f64; 3]>(v.clone()).ok()).map_or(Vec3::ZERO, Vec3::from)
+    } else {
+        let free = app.viewport.layout.as_ref().map(|l| l.drawable.intersect(proj.rect)).filter(|r| r.is_finite() && r.is_positive());
+        gizmo::way_into_view(proj, t.center, free.unwrap_or(proj.rect))
+    };
+    if t.translate && off != Vec3::ZERO {
+        t.center += off;
+        t.rotate = false;
+    }
+    Some(t)
 }
 
 /// Before a ring's first turn: let its angle add, or start it over on the turns so far.
