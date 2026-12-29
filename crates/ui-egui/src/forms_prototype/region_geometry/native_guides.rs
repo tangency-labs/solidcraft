@@ -95,7 +95,10 @@ fn world_beziers(native: &NativeGuides, guides: &[NativeGuide], remaining: &mut 
                     (DisplayGuidePoint::Edge { edge: a_edge, parameter: a }, DisplayGuidePoint::Edge { edge: b_edge, parameter: b })
                         if a_edge == b_edge =>
                     {
-                        unique_use(&loops, *a_edge)?;
+                        // Either side of a seam will do: only the edge's curve in space is read.
+                        if !loops.iter().any(|wire| matches!(wire, TopoLoop::Edges(edges) if edges.iter().any(|&(id, _)| id == *a_edge))) {
+                            return Err("native Form rim station does not belong to its routed face".into());
+                        }
                         intrinsic_edge_pieces(&native.body, *a_edge as usize, [*a, *b], remaining)?
                     }
                     _ => {
@@ -111,9 +114,6 @@ fn world_beziers(native: &NativeGuides, guides: &[NativeGuide], remaining: &mut 
                         };
                         let a = station_uv(&native.body, face, &loops, a, remaining)?;
                         let b = station_uv(&native.body, face, &loops, b, remaining)?;
-                        if a == b {
-                            return Err("native Form guide stations coincide".into());
-                        }
                         surface_line(surface, a, b, remaining)?
                     }
                 };
@@ -323,6 +323,19 @@ mod tests {
         }
         row[0].project().unwrap()
     }
+    fn bilinear() -> NurbsSurface {
+        NurbsSurface::from_homogeneous(
+            [1, 1],
+            [vec![0.0, 0.0, 1.0, 1.0], vec![0.0, 0.0, 1.0, 1.0]],
+            vec![
+                HPoint::weighted(Vec3::new(0.0, 0.0, 0.0), 1.0),
+                HPoint::weighted(Vec3::new(10.0, 0.0, 0.0), 1.0),
+                HPoint::weighted(Vec3::new(0.0, 8.0, 0.0), 1.0),
+                HPoint::weighted(Vec3::new(10.0, 8.0, 3.0), 1.0),
+            ],
+        )
+        .unwrap()
+    }
     #[test]
     fn analytic_conic_restrictions_use_the_form_parameter_map_and_cross_the_quarter_seam() {
         for source in [Curve::Circle { frame: frame(), radius: 4.0 }, Curve::Ellipse { frame: frame(), radii: [4.0, 2.0] }] {
@@ -371,17 +384,7 @@ mod tests {
     }
     #[test]
     fn native_uv_and_edge_station_routes_use_one_raw_nurbs_chart_exactly() {
-        let surface = NurbsSurface::from_homogeneous(
-            [1, 1],
-            [vec![0.0, 0.0, 1.0, 1.0], vec![0.0, 0.0, 1.0, 1.0]],
-            vec![
-                HPoint::weighted(Vec3::new(0.0, 0.0, 0.0), 1.0),
-                HPoint::weighted(Vec3::new(10.0, 0.0, 0.0), 1.0),
-                HPoint::weighted(Vec3::new(0.0, 8.0, 0.0), 1.0),
-                HPoint::weighted(Vec3::new(10.0, 8.0, 3.0), 1.0),
-            ],
-        )
-        .unwrap();
+        let surface = bilinear();
         let body = kernel::nurbs_sheet(&surface).unwrap();
         let face = body.try_record().unwrap().faces.first().unwrap();
         let Loop::Edges { edges } = face.loops.first().unwrap() else { panic!("native sheet has a boundary") };
@@ -407,6 +410,66 @@ mod tests {
         assert!(b.dist(surface.eval(target[0], target[1]).unwrap()) < 1e-12);
         assert_eq!(output[0].pieces.len(), 1);
         assert!(at(&output[0].pieces[0], 0.5).dist(surface.eval((uv[0] + target[0]) * 0.5, (uv[1] + target[1]) * 0.5).unwrap()) < 1e-12);
+    }
+    /// A guide that starts at a corner of the sheet can meet it on both boundary edges.
+    #[test]
+    fn two_stations_at_one_corner_give_a_point_and_the_guide_goes_on() {
+        let surface = bilinear();
+        let body = kernel::nurbs_sheet(&surface).unwrap();
+        let record = body.try_record().unwrap();
+        let Loop::Edges { edges } = record.faces[0].loops.first().unwrap() else { panic!("native sheet has a boundary") };
+        // Where the loop runs into (`end`) or out of an edge, and its place in (u, v).
+        let station = |i: usize, end: bool| {
+            let use_ = &edges[i];
+            let parameter = record.edges[use_.edge as usize].interval[usize::from(use_.forward == end)];
+            (DisplayGuidePoint::Edge { edge: use_.edge, parameter }, pcurve_eval(&use_.pcurve, parameter).unwrap())
+        };
+        let ((into, corner), (out, same)) = (station(0, true), station(1, false));
+        assert_eq!(corner, same);
+        assert_ne!(edges[0].edge, edges[1].edge);
+        let target = [0.7, 0.6];
+        let points = vec![into, out, DisplayGuidePoint::Surface(target)];
+        let source = NativeGuides { body, edges: vec![NativeGuide { edge: [2, 8], pieces: vec![DisplayGuide { face: 0, points }] }] };
+        let output = world_beziers(&source, &source.edges, &mut 1_000_000).unwrap();
+        let [point, line] = output[0].pieces.as_slice() else { panic!("a point and a line") };
+        let start = surface.eval(corner[0], corner[1]).unwrap();
+        assert!(point.iter().all(|p| p.project().unwrap().dist(start) < 1e-12));
+        let [a, b] = ends(std::slice::from_ref(line));
+        assert!(a.dist(start) < 1e-12);
+        assert!(b.dist(surface.eval(target[0], target[1]).unwrap()) < 1e-12);
+    }
+    /// Both sides of a seam have the same curve in space, so a route along it needs no side.
+    #[test]
+    fn a_route_along_a_seam_edge_follows_it_though_its_face_uses_it_twice() {
+        let body = kernel::cylinder(Vec3::ZERO, Vec3::Z, 4.0, 5.0).unwrap();
+        let topology = body.topology();
+        let (face, seam) = (0..topology.face_count())
+            .find_map(|face| {
+                let loops = topology.face_loops(face).unwrap();
+                let seam = (0..topology.edge_count() as u32).find(|&edge| {
+                    let uses = |wire: &TopoLoop| matches!(wire, TopoLoop::Edges(edges) if edges.iter().filter(|&&(id, _)| id == edge).count() == 2);
+                    loops.iter().any(uses)
+                })?;
+                Some((face as u32, seam))
+            })
+            .unwrap();
+        let edge = &body.try_record().unwrap().edges[seam as usize];
+        let expected = solidcraft_kernel::record_curve(edge.parameters()).unwrap();
+        let [a, b] = edge.interval;
+        let range = [a * 0.8 + b * 0.2, a * 0.3 + b * 0.7];
+        let route = |face: u32, range: [f64; 2]| {
+            let points = range.map(|parameter| DisplayGuidePoint::Edge { edge: seam, parameter }).to_vec();
+            let source = NativeGuides { body: body.clone(), edges: vec![NativeGuide { edge: [7, 19], pieces: vec![DisplayGuide { face, points }] }] };
+            world_beziers(&source, &source.edges, &mut 1_000_000)
+        };
+        for range in [range, [range[1], range[0]]] {
+            let [start, end] = ends(&route(face, range).unwrap()[0].pieces);
+            assert!(start.dist(expected.point(range[0]).unwrap()) < 1e-10);
+            assert!(end.dist(expected.point(range[1]).unwrap()) < 1e-10);
+        }
+        // The caps do not have the seam.
+        let cap = (0..topology.face_count() as u32).find(|&f| f != face).unwrap();
+        assert_eq!(route(cap, range).err().as_deref(), Some("native Form rim station does not belong to its routed face"));
     }
     #[test]
     fn native_stations_refuse_repeated_uses_and_spend_the_budget_before_evaluation() {

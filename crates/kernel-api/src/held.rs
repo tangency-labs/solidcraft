@@ -772,6 +772,11 @@ pub trait HeldBody: Send + Sync + std::fmt::Debug + 'static {
 
     /// The same use as [`HeldBody::use_curve_info`], evaluated at the edge's parameter
     /// regardless of loop direction. `None` if unavailable, without exporting the body.
+    ///
+    /// The answer is in the (u, v) the face is parameterised on: of `form` where
+    /// [`HeldBody::face_exact`] gives one, else of `surface`. The two can differ, as an angle and
+    /// a spline parameter do round a cylinder. It stays on this use's own branch, so the two uses
+    /// of a seam lie a period apart; it is not folded back into one period.
     fn use_curve_uv(&self, _face: u64, _loop_index: usize, _use_index: usize, _parameter: f64) -> Option<[f64; 2]> {
         None
     }

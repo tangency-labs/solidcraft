@@ -257,9 +257,12 @@ pub enum UseCurveKind {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct UseCurveInfo {
     pub kind: UseCurveKind,
-    /// Start and end parameters of the edge, independent of the direction of this use.
+    /// Start and end parameters of the edge, independent of the direction of this use. The
+    /// `parameter` of [`HeldBody::use_curve_uv`](crate::HeldBody::use_curve_uv) always lies in it.
     pub edge_interval: [f64; 2],
-    /// The curve's own active interval, when available. It can differ from the edge's.
+    /// The curve's own active interval, when available. It is in the same parameter as the edge's
+    /// but can differ from it by rounding, and the curve may give no point outside its own. So
+    /// clamp an edge parameter to this interval before evaluating; never rescale it.
     pub interval: Option<[f64; 2]>,
 }
 
