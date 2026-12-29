@@ -7464,6 +7464,48 @@ fn an_older_extrusion_keeps_its_picked_spline_span_through_an_edit() {
     assert_eq!(faces(&mut old), 7, "only the one saved span is removed");
 }
 
+/// A spline that closes on itself, in a sketch of more than 2,000 curves, keeps a wall for each of its
+/// spans, so a round on its rim builds as it did before splines there got one wall: 32,381.437 mm³ with
+/// 0.76.0 (#43061 review). As one closed wall the round was refused.
+#[test]
+fn a_closed_spline_in_a_large_sketch_takes_a_round_on_its_rim() {
+    use solidcraft_doc::{Document, FeatureKind};
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    let ring = json!([
+        [56.1469, 5.0],
+        [52.3329, 16.9914],
+        [42.7113, 21.9654],
+        [32.783, 20.1424],
+        [22.9288, 10.1858],
+        [26.1497, -1.354],
+        [33.0876, -6.5394],
+        [43.0502, -12.8166],
+        [53.5449, -6.9226],
+        [56.1469, 5.0]
+    ]);
+    run(&mut s, "sketch.spline.fit_point", json!({ "points": ring }));
+    run(&mut s, "sketch.line", json!({"points": [[0, -40], [80, -40], [80, 50], [0, 50], [0, -40]]}));
+    let points: Vec<_> = (0..2006).map(|i| [i, -900]).collect();
+    run(&mut s, "sketch.line", json!({"construction": true, "points": points, "infer": false, "connect": false}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "S", "operation": "new", "body_name": "P", "distance": 5.122}));
+    // The same extrusion as saved before splines above 2,000 curves got one wall.
+    let mut old = Session::new(Document::from_json(&s.doc.to_json()).unwrap());
+    let FeatureKind::Extrude { extent, .. } = &mut old.doc_mut().features.last_mut().unwrap().kind else { panic!("extrusion") };
+    assert!(extent.whole_fit_splines, "a new extrusion asks for whole walls");
+    extent.whole_fit_splines = false;
+    let mut old = Session::new(Document::from_json(&old.doc.to_json()).unwrap());
+    let built = |s: &mut Session| {
+        let faces = run(s, "inspect.measure", json!({}))["total"]["faces"].as_u64().unwrap();
+        run(s, "solid.fillet", json!({"edges": [[22.9288, 10.1858, 5.122]], "radius": 0.7424}));
+        (faces, run(s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap())
+    };
+    let (new, before) = (built(&mut s), built(&mut old));
+    assert_eq!(new.0, before.0, "a wall for each span");
+    assert!((new.1 - before.1).abs() < 1e-6 && (new.1 - 32_381.437).abs() < 1e-3, "{new:?} against {before:?}");
+}
+
 #[test]
 fn redefining_an_extrude_keeps_what_its_window_has_no_control_for() {
     let mut s = Session::default();

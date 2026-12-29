@@ -411,6 +411,9 @@ struct SplineSpans<'a> {
     sketch: &'a solidcraft_sketch::Sketch,
     spans: Vec<(usize, Seg2)>,
     tree: solidcraft_geom::Bvh,
+    /// The curves that end where they begin. They keep a wall per span: a round on the rim of one
+    /// wall that closes on itself is refused where the separate walls' rim takes it (#43061 review).
+    closed: std::collections::BTreeSet<usize>,
 }
 
 impl<'a> SplineSpans<'a> {
@@ -421,6 +424,7 @@ impl<'a> SplineSpans<'a> {
         }
         let mut spans = Vec::new();
         let mut boxes = Vec::new();
+        let mut closed = std::collections::BTreeSet::new();
         let mut remaining = solidcraft_sketch::CEILING_POINTS;
         for (i, curve) in sketch.curves.iter().enumerate() {
             let Spline { pts, .. } = &curve.kind else { continue };
@@ -431,6 +435,11 @@ impl<'a> SplineSpans<'a> {
             // partial set: an omitted curve could make a match ambiguous.
             remaining = remaining.checked_sub(pts.len())?;
             let Some(originals) = sketch.exact_segs(i) else { continue };
+            if let (Some(Seg2::Cubic { p0, .. }), Some(Seg2::Cubic { p3, .. })) = (originals.first(), originals.last())
+                && p0.dist(*p3) <= 1e-6
+            {
+                closed.insert(i);
+            }
             for span in originals {
                 let Seg2::Cubic { p0, p1, p2, p3 } = span else { continue };
                 let mut bounds = solidcraft_geom::Aabb3::EMPTY;
@@ -445,7 +454,7 @@ impl<'a> SplineSpans<'a> {
                 spans.push((i, span));
             }
         }
-        Some(Self { sketch, spans, tree: solidcraft_geom::Bvh::try_new(&boxes).ok()? })
+        Some(Self { sketch, spans, tree: solidcraft_geom::Bvh::try_new(&boxes).ok()?, closed })
     }
 
     fn owner(&self, generated: &Seg2, matches: impl Fn(&Seg2) -> bool) -> Option<&str> {
@@ -469,8 +478,10 @@ impl<'a> SplineSpans<'a> {
                 }
             },
         )?;
-        let curve = self.sketch.curves.get(found?)?;
-        (!shared && matches!(curve.kind, solidcraft_sketch::CurveKind::Spline { control: false, .. })).then_some(curve.id.as_str())
+        let found = found?;
+        let curve = self.sketch.curves.get(found)?;
+        (!shared && !self.closed.contains(&found) && matches!(curve.kind, solidcraft_sketch::CurveKind::Spline { control: false, .. }))
+            .then_some(curve.id.as_str())
     }
 }
 
@@ -1326,6 +1337,17 @@ mod tests {
         assert_eq!(sources.find_free_form(&spans[1]).as_deref(), Some("arch"));
         ss.sketch.curves[k].construction = true;
         assert_eq!(ExactSketchCurves::for_extrude(&ss, true, true).find_free_form(&spans[0]).as_deref(), Some("arch"));
+        // One that closes on itself keeps a wall for each span.
+        let ring: Vec<usize> =
+            [(0., 25.), (4., 28.), (8., 25.), (4., 22.)].into_iter().map(|(x, y)| ss.sketch.add_point(Vec2::new(x, y), None).unwrap()).collect();
+        let pts = ring.iter().chain(ring.first()).copied().collect();
+        let ring = solidcraft_sketch::CurveKind::Spline { pts, control: false, degree: 3, periodic: false, nurbs: None, handles: Vec::new() };
+        let ring = ss.sketch.add_curve(ring, Some("ring")).unwrap();
+        let around = ss.sketch.exact_segs(ring).unwrap();
+        assert_eq!(around.len(), 4);
+        let sources = ExactSketchCurves::for_extrude(&ss, true, true);
+        assert!(around.iter().all(|span| sources.find_free_form(span).is_none()));
+        assert_eq!(sources.find_free_form(&spans[1]).as_deref(), Some("arch"));
         ss.sketch.add_curve(spline, Some("copy")).unwrap();
         assert_eq!(ExactSketchCurves::for_extrude(&ss, true, true).find_free_form(&spans[0]), None);
     }
