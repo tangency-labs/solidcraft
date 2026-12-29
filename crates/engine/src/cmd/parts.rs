@@ -46,7 +46,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .noundo()
         .contract(&LIBRARY_CONTRACT)
         .output(output_schema_for::<PartsLibrary>)
-        .params("family? → families (name, standard, system: metric|inch, sizes, lengths) and, with family, each size's dimensions (mm)"),
+        .params("family? → families (name, standard, system: metric|inch, sizes, lengths) and, with family, each size's dimensions (mm); fine_pitches: the pitches a size also comes in, written into size (M10x1)"),
     CommandSpec::new("parts.fastener", "Insert Fastener", crate::checked!("parts.fastener", insert_atomic)).begins_edit()
         .at("SOLID", "INSERT")
         .icon("fastener")
@@ -63,7 +63,7 @@ pub static COMMANDS: &[CommandSpec] = &[
          parallel_pin_unhardened | bearing | \
          shoulder_screw | hex_bolt_gost | socket_head_cap_screw_gost | set_screw_gost | set_screw_cone | set_screw_dog | hex_nut_gost | hex_nut_thin_gost | washer_gost | washer_large_gost | \
          dowel_pin_gost | hex_cap_screw_inch | hex_nut_inch | washer_sae | washer_uss | washer_narrow, also iso_7092, din_433, narrow_washer, iso_4035, iso_4161, iso_2338 | \
-         wood_screw | tee_nut); size? (\"M6\", \"608\" or \"683ZZ\" for bearings, \"1/2-13 UNC\" for inch screws and nuts, \
+         wood_screw | tee_nut); size? (\"M6\", \"M10x1\" with a fine pitch parts.library lists under fine_pitches (hex_bolt, hex_nut, socket_head_cap_screw), \"608\" or \"683ZZ\" for bearings, \"1/2-13 UNC\" for inch screws and nuts, \
          \"1/2\" for inch washers, \"4\" for a 4 mm wood screw; left out with at or picks: the size the first picked hole was made for — the screw the hole is tapped for, or the bolt a clearance hole's feature was made for while the hole is ISO 273's for it, whatever allowance widened it, else the largest that fits it, \"parts.hole_size\" asks the same); \
          length? (mm, inch parts too; screws, bolts, set screws, pins, wood screws; a tee nut's overall height, one of its size's; default a standard length near 2.5 d, a tee nut's lowest height); \
          at?: [x,y,z] on a hole's rim or wall (the part seats on the hole's face with a rigid joint, head on the picked face and \
@@ -1228,6 +1228,57 @@ fn metric_listed(size: &str) -> Option<String> {
     thread_forms::series_sizes(ThreadItem::IsoMetricCoarse).into_iter().find(|s| s.eq_ignore_ascii_case(size))
 }
 
+/// The fine pitches (mm) of the hexagon bolts and screws of ISO 8765 and ISO 8676 and the nuts of ISO 8673, by
+/// nominal size, the coarsest first. Of ISO 261's fine pitches the standards take only these, preferred and not.
+/// The coarse tables' other sizes have none; their heads, nut heights and across-flats are the same.
+const FINE_PITCHES: &[(&str, &[f64])] = &[
+    ("M8", &[1.0]),
+    ("M10", &[1.25, 1.0]),
+    ("M12", &[1.5, 1.25]),
+    ("M14", &[1.5]),
+    ("M16", &[1.5]),
+    ("M20", &[2.0, 1.5]),
+    ("M24", &[2.0]),
+    ("M30", &[2.0]),
+];
+
+/// The fine pitches (mm) a family's standard has at a nominal size (`M10`), the coarsest first: none for a family
+/// or a size without one. ISO 12474's cap screws have [`FINE_PITCHES`] but for M20x2.
+fn fine_pitches(family: &str, nominal: &str) -> &'static [f64] {
+    match family {
+        "socket_head_cap_screw" if nominal == "M20" => &[1.5],
+        "hex_bolt" | "hex_nut" | "socket_head_cap_screw" => FINE_PITCHES.iter().find(|r| r.0 == nominal).map_or(&[], |r| r.1),
+        _ => &[],
+    }
+}
+
+/// The metric thread of a part whose size may name a fine pitch.
+struct PartThread {
+    /// The size as the thread service writes it: `M10`, or `M10x1` for a fine pitch.
+    size: String,
+    /// The row of the family's table: `M10` for both.
+    nominal: String,
+    d: f64,
+    pitch: f64,
+    fine: bool,
+}
+
+/// The thread a size of `family` names: an ISO metric coarse size ([`metric`]), or, where the family's standard has
+/// it, one with a fine pitch (`M10x1`). None for any other text, a class or a hand included.
+fn part_thread(family: &str, size: &str) -> Option<PartThread> {
+    if let Some(listed) = metric_listed(size) {
+        let (d, pitch) = thread_numbers(&listed)?;
+        return Some(PartThread { size: listed.clone(), nominal: listed, d, pitch, fine: false });
+    }
+    let t = kernel_threads::find(size.trim()).ok()?;
+    if t.item != ThreadItem::IsoMetricFine || t.class.is_some() || t.left_hand {
+        return None;
+    }
+    let (d, pitch) = thread_numbers(&t.designation)?;
+    let listed = fine_pitches(family, &t.nominal).iter().any(|p| (p - pitch).abs() <= 1e-9);
+    listed.then_some(PartThread { size: t.designation, nominal: t.nominal, d, pitch, fine: true })
+}
+
 /// These families have historically saved the spelling of a pin or shoulder diameter.
 fn keeps_diameter_spelling(family: &str) -> bool {
     matches!(family, "dowel_pin" | "dowel_pin_gost" | "shoulder_screw")
@@ -1245,7 +1296,7 @@ fn canonical_size(family: &str, size: &str) -> String {
         // Save a copied ⌀6 as the catalogue's 6 so earlier versions can edit it.
         _ if keeps_diameter_spelling(family) && size.contains('⌀') => part_diameter_mm(size).map(|d| d.to_string()),
         "bearing" => BEARINGS.iter().find(|r| r.0.eq_ignore_ascii_case(size.trim())).map(|r| r.0.to_string()),
-        _ => metric_listed(size),
+        _ => part_thread(family, size).map(|t| t.size),
     };
     listed.unwrap_or_else(|| size.trim().to_string())
 }
@@ -1452,8 +1503,8 @@ fn shape(family: &str, size: &str, length: Option<f64>) -> std::result::Result<S
     let len = |d: f64| length.unwrap_or_else(|| default_length(d));
     Ok(match family {
         "socket_head_cap_screw" => {
-            let (d, pitch) = metric(size).ok_or_else(|| need("metric"))?;
-            let (_, dk, k, s, t) = SHCS.iter().find(|r| r.0.eq_ignore_ascii_case(size)).copied().ok_or_else(|| need("ISO 4762"))?;
+            let PartThread { nominal, d, pitch, .. } = part_thread(family, size).ok_or_else(|| need("metric"))?;
+            let (_, dk, k, s, t) = SHCS.iter().find(|r| r.0 == nominal).copied().ok_or_else(|| need("ISO 4762"))?;
             Shape::Screw {
                 d,
                 pitch: Some(pitch),
@@ -1517,13 +1568,13 @@ fn shape(family: &str, size: &str, length: Option<f64>) -> std::result::Result<S
             }
         }
         "hex_bolt" => {
-            let (d, pitch) = metric(size).ok_or_else(|| need("metric"))?;
-            let (_, s, k) = HEX_BOLT.iter().find(|r| r.0.eq_ignore_ascii_case(size)).copied().ok_or_else(|| need("ISO 4014"))?;
+            let PartThread { nominal, d, pitch, .. } = part_thread(family, size).ok_or_else(|| need("metric"))?;
+            let (_, s, k) = HEX_BOLT.iter().find(|r| r.0 == nominal).copied().ok_or_else(|| need("ISO 4014"))?;
             Shape::Screw { d, pitch: Some(pitch), len: len(d), head: Head::Hex { s, k }, socket: None, tip: thread_chamfer(pitch) }
         }
         "hex_nut" => {
-            let (d, pitch) = metric(size).ok_or_else(|| need("metric"))?;
-            let (_, s, m) = HEX_NUT.iter().find(|r| r.0.eq_ignore_ascii_case(size)).copied().ok_or_else(|| need("ISO 4032"))?;
+            let PartThread { nominal, d, pitch, .. } = part_thread(family, size).ok_or_else(|| need("metric"))?;
+            let (_, s, m) = HEX_NUT.iter().find(|r| r.0 == nominal).copied().ok_or_else(|| need("ISO 4032"))?;
             Shape::Nut { d, pitch: Some(pitch), s, m, chamfer: nut_face_chamfer(s) }
         }
         "hex_nut_flange" => {
@@ -2035,13 +2086,14 @@ fn check_turns(family: &str, sh: &Shape, mode: ThreadMode) -> std::result::Resul
 }
 
 /// The thread of a part: on the cylindrical face at `at`, of diameter `d` and pitch `pitch`, the
-/// ISO metric coarse size every metric part's thread is ([`metric`]), as the thread service writes
-/// it (`M6`). `start` is a point near the end the thread starts from and `length` how far it runs
+/// ISO metric coarse size a metric part's thread is ([`metric`]) or the fine one its size names
+/// ([`part_thread`]), as the thread service writes it (`M6`, `M10x1`). `start` is a point near the end the thread starts from and `length` how far it runs
 /// from there (none: the whole face); `external` threads get their start chamfered when modelled,
 /// as a real screw's end is.
 fn thread(s: &mut Session, mode: ThreadMode, (d, pitch): (f64, f64), at: Vec3, start: Vec3, length: Option<f64>, external: bool) -> Result<()> {
     let designation = kernel_threads::write_size(ThreadItem::IsoMetricCoarse, d, pitch)
-        .map_err(|_| bad("solid.thread", format!("no ISO metric coarse thread is {d} mm with a pitch of {pitch} mm")));
+        .or_else(|_| kernel_threads::write_size(ThreadItem::IsoMetricFine, d, pitch))
+        .map_err(|_| bad("solid.thread", format!("no ISO metric thread is {d} mm with a pitch of {pitch} mm")));
     match mode {
         // A cosmetic thread a part can't take is left off, as it always was.
         ThreadMode::Cosmetic => {
@@ -2518,6 +2570,14 @@ fn library(_s: &mut Session, p: &Value) -> Result<Value> {
                 }
             }
         }
+        for row in &mut sizes {
+            let fine = row.get("size").and_then(Value::as_str).map_or(&[][..], |size| fine_pitches(id, size));
+            if !fine.is_empty()
+                && let Value::Object(m) = row
+            {
+                m.insert("fine_pitches".into(), json!(fine));
+            }
+        }
         if let Some(opens) = default_size(id) {
             for row in &mut sizes {
                 if row.get("size").and_then(Value::as_str) == Some(opens)
@@ -2562,8 +2622,10 @@ fn part_name(family: &str, size: &str, sh: &Shape) -> String {
 /// `GOST 7798-70 M12x60`, `ASME B18.2.1 1/2-13 UNC x 2`, an inch washer with its series: `ANSI B18.22.1 1/2 N`), or a
 /// bearing's designation, and the family's name with the size. A hex bolt is ISO 4017 (threaded to
 /// the head) unless its modelled thread leaves a plain shank under the head: that one is ISO 4014.
+/// With a fine pitch they are ISO 8676 and ISO 8765, a cap screw ISO 12474 and a nut ISO 8673.
 fn identity(family: &str, size: &str, sh: &Shape, mode: ThreadMode) -> (String, String) {
     let off_standard = off_standard(family, size);
+    let fine = part_thread(family, size).is_some_and(|t| t.fine);
     let size = match sh {
         Shape::Screw { len, .. } | Shape::Rod { len, .. } | Shape::Shoulder { len, .. } => size_with_length(family, size, *len),
         Shape::TeeNut { h, .. } => size_with_length(family, size, *h),
@@ -2572,6 +2634,10 @@ fn identity(family: &str, size: &str, sh: &Shape, mode: ThreadMode) -> (String, 
     let plain_shank =
         mode == ThreadMode::Modeled && matches!(*sh, Shape::Screw { d, pitch: Some(p), len, .. } if thread_length(family, d, p, len).is_some());
     let standard = match family {
+        "hex_bolt" if fine && plain_shank => "ISO 8765",
+        "hex_bolt" if fine => "ISO 8676",
+        "socket_head_cap_screw" if fine => "ISO 12474",
+        "hex_nut" if fine => "ISO 8673",
         "hex_bolt" if plain_shank => "ISO 4014",
         "socket_head_cap_screw" => "ISO 4762",
         "button_head_cap_screw" => "ISO 7380-1",
@@ -2884,6 +2950,10 @@ fn first_hole_size(s: &Session, family: &str, p: &Value, cmd: &str) -> Result<St
 
 /// The refusal for a hole tapped with a thread no size of `family` has (#36051).
 fn untabled(cmd: &str, family: &str, thread: &thread_forms::ScrewThread) -> crate::EngineError {
+    // A fine pitch the family has is asked for by name: a hole on its own picks a coarse size.
+    if let Some(size) = part_thread(family, &thread.designation).filter(|t| t.fine).map(|t| t.size) {
+        return bad(cmd, format!("the hole is tapped {size}: give `size` \"{size}\" for a {family} with that fine pitch"));
+    }
     bad(cmd, format!("the hole is tapped {}, which no {family} size has: give `size`", thread.designation))
 }
 
@@ -6440,6 +6510,117 @@ mod tests {
         assert_eq!(number(&s, comp).as_deref(), Some("ISO 4014 M6x60"));
         run(&mut s, "parts.resize", json!({"component": comp, "length": 16}));
         assert_eq!(number(&s, comp).as_deref(), Some("ISO 4017 M6x16"), "a short modelled bolt is threaded to the head");
+    }
+
+    /// #42212: a hex bolt, nut or cap screw takes one of its size's fine pitches, in any spelling the thread
+    /// service reads. The pitch is in its name, its part number (with the fine series' own standard) and its
+    /// thread, and the head is the coarse size's. A pitch its standard lacks is refused.
+    #[test]
+    fn a_fine_pitch_is_in_the_name_the_part_number_and_the_thread() {
+        for (family, size, name, number, thread) in [
+            ("hex_bolt", "M10x1", "Hex Bolt M10x1x40", "ISO 8676 M10x1x40", "M10x1"),
+            ("hex_bolt", " m10X1.25 ", "Hex Bolt M10x1.25x40", "ISO 8676 M10x1.25x40", "M10x1.25"),
+            ("socket_head_cap_screw", "M12x1.5", "SHCS M12x1.5x40", "ISO 12474 M12x1.5x40", "M12x1.5"),
+            ("hex_nut", "M20x2", "Hex Nut M20x2", "ISO 8673 M20x2", "M20x2"),
+        ] {
+            let mut p = json!({"family": family, "size": size});
+            if family != "hex_nut" {
+                p["length"] = json!(40);
+            }
+            let mut s = Session::default();
+            let r = run(&mut s, "parts.insert", p.clone());
+            assert_eq!((r["name"].as_str(), r["size"].as_str()), (Some(name), Some(thread)), "{r}");
+            assert_eq!(part_number(&s, name).as_deref(), Some(number));
+            let threads: Vec<String> = s.model.state().threads.iter().map(|t| t.designation.clone()).collect();
+            assert!(matches!(threads.as_slice(), [t] if t.starts_with(thread)), "{family}: {threads:?}");
+            let mut coarse = Session::default();
+            p["size"] = json!(thread.split('x').next());
+            let r = run(&mut coarse, "parts.insert", p);
+            let ((lo, hi), (l, h)) = (bbox(&s, name), bbox(&coarse, r["name"].as_str().unwrap()));
+            assert!((lo - l).length() < 1e-9 && (hi - h).length() < 1e-9, "{family} {size}: {lo:?} {hi:?}");
+        }
+        let mut s = Session::default();
+        for (family, size) in [
+            ("hex_bolt", "M10x0.75"),
+            ("hex_bolt", "M6x0.75"),
+            ("hex_bolt", "M10x1-6g"),
+            ("hex_bolt", "M10x1-LH"),
+            ("socket_head_cap_screw", "M20x2"),
+            ("washer", "M10x1"),
+            ("hex_nut_thin", "M10x1"),
+            ("hex_bolt_gost", "M10x1"),
+        ] {
+            let e = s.execute("parts.insert", &json!({"family": family, "size": size})).expect_err(size).to_string();
+            assert!(e.contains(size), "{family} {size}: {e}");
+        }
+        assert!(s.doc.parts.is_empty());
+    }
+
+    /// #42212: the library lists the fine pitches beside the coarse sizes, every one makes a part, and the
+    /// coarse sizes are what they were. Fine and coarse parts are separate rows of the parts list.
+    #[test]
+    fn the_library_lists_the_fine_pitches_and_the_bill_of_materials_keeps_them_apart() {
+        let mut s = Session::default();
+        let all = run(&mut s, "parts.library", json!({}));
+        let mut made = 0;
+        for f in all["families"].as_array().unwrap() {
+            for row in f["sizes"].as_array().unwrap() {
+                let (family, size) = (f["family"].as_str().unwrap(), row["size"].as_str().unwrap());
+                let Some(fine) = row.get("fine_pitches") else { continue };
+                for pitch in fine.as_array().unwrap().iter().filter_map(Value::as_f64) {
+                    assert!(pitch < row["pitch"].as_f64().unwrap(), "{family} {size}x{pitch}");
+                    let (now, was) = (super::shape(family, &format!("{size}x{pitch}"), None), super::shape(family, size, None));
+                    let pitch_of = |sh: std::result::Result<super::Shape, String>| match sh {
+                        Ok(super::Shape::Screw { pitch, .. } | super::Shape::Nut { pitch, .. }) => pitch,
+                        other => panic!("{family} {size}x{pitch}: {other:?}"),
+                    };
+                    assert_eq!((pitch_of(now), pitch_of(was)), (Some(pitch), row["pitch"].as_f64()), "{family} {size}");
+                    made += 1;
+                }
+            }
+        }
+        assert_eq!(made, 11 + 11 + 10, "the bolts, the nuts, and the cap screws without M20x2");
+        for size in ["M10", "M10x1", "M10x1", "M10x1.25"] {
+            run(&mut s, "parts.insert", json!({"family": "hex_nut", "size": size}));
+        }
+        let rows = run(&mut s, "assembly.bom", json!({}))["rows"].clone();
+        let mut parts: Vec<_> = rows.as_array().unwrap().iter().map(|r| (r["part_number"].as_str().unwrap(), r["count"].as_u64().unwrap())).collect();
+        parts.sort_unstable();
+        assert_eq!(parts, [("ISO 4032 M10", 1), ("ISO 8673 M10x1", 2), ("ISO 8673 M10x1.25", 1)]);
+    }
+
+    /// #42212: Change Part Size takes a coarse part to a fine pitch and back, keeping its length and its
+    /// modelled thread, and a modelled fine bolt with a plain shank is an ISO 8765 one.
+    #[test]
+    fn change_part_size_changes_the_pitch() {
+        let mut s = Session::default();
+        let r = run(&mut s, "parts.insert", json!({"family": "hex_bolt", "size": "M8", "length": 40, "thread": "modeled"}));
+        let comp = r["component"].clone();
+        assert_eq!(part_number(&s, "Hex Bolt").as_deref(), Some("ISO 4014 M8x40"));
+        let r = run(&mut s, "parts.resize", json!({"component": comp, "size": "M8x1", "length": 40}));
+        assert_eq!((r["name"].as_str(), r["thread"].as_str()), (Some("Hex Bolt M8x1x40"), Some("modeled")), "{r}");
+        assert_eq!(part_number(&s, "Hex Bolt").as_deref(), Some("ISO 8765 M8x1x40"));
+        let r = run(&mut s, "parts.resize", json!({"component": comp, "thread": "cosmetic"}));
+        assert_eq!((r["size"].as_str(), r["length"].as_f64()), (Some("M8x1"), Some(40.0)), "{r}");
+        assert_eq!(part_number(&s, "Hex Bolt").as_deref(), Some("ISO 8676 M8x1x40"));
+        let r = run(&mut s, "parts.resize", json!({"component": comp, "size": "M8", "length": 40}));
+        assert_eq!(r["name"], "Hex Bolt M8x40", "{r}");
+        assert_eq!(part_number(&s, "Hex Bolt").as_deref(), Some("ISO 4017 M8x40"));
+    }
+
+    /// #42212: a hole tapped with a fine pitch still picks no size by itself; the refusal names the size to
+    /// give, and with it the screw is seated in the hole.
+    #[test]
+    fn a_hole_with_a_fine_thread_takes_the_fine_size_it_is_given() {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 12, "body_name": "Plate"}));
+        run(&mut s, "solid.hole", json!({"position": [20, 20, 12], "thread": "M8x1"}));
+        let r = run(&mut s, "inspect.holes", json!({}))["holes"][0]["diameter"].as_f64().unwrap() / 2.0;
+        let at = json!([20.0 + r, 20.0, 12.0]);
+        let e = s.execute("parts.insert", &json!({"family": "hex_bolt", "at": at})).expect_err("no size").to_string();
+        assert!(e.contains("`size` \"M8x1\""), "{e}");
+        let r = run(&mut s, "parts.insert", json!({"family": "hex_bolt", "size": "M8x1", "length": 16, "at": at}));
+        assert!(r["joint"].as_u64().is_some() && r["size"] == "M8x1", "{r}");
     }
 
     /// The thread type is saved with the part: Change Part Size keeps it when it is left out,
