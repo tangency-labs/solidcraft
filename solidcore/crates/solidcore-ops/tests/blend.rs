@@ -50725,21 +50725,21 @@ fn a_round_across_a_slight_turn_between_two_plates_builds() {
         let moment = (5.0 / 6.0 - PI / 4.0) * r * r * r;
         100.0 * area - 2.0 * det::tan(0.5 * th) * (0.5 * area - moment)
     };
-    let make_joined = |deg: f64, swap_order: bool| -> (Body, Box<dyn Fn(f64, f64) -> [f64; 3]>) {
-        let b1 = make_box([-50.0, 0.0, -0.5], [50.0, 60.0, 1.0]).unwrap();
+    let rot = |deg: f64, x: f64, z: f64| {
         let th = deg.to_radians();
-        let rot = move |x: f64, z: f64| {
-            [
-                x * det::cos(th) + z * det::sin(th),
-                0.0,
-                -x * det::sin(th) + z * det::cos(th),
-            ]
-        };
+        [
+            x * det::cos(th) + z * det::sin(th),
+            0.0,
+            -x * det::sin(th) + z * det::cos(th),
+        ]
+    };
+    let make_joined = |deg: f64, swap_order: bool| -> Body {
+        let b1 = make_box([-50.0, 0.0, -0.5], [50.0, 60.0, 1.0]).unwrap();
         let pts = [
-            rot(0.0, -0.5),
-            rot(50.0, -0.5),
-            rot(50.0, 0.5),
-            rot(0.0, 0.5),
+            rot(deg, 0.0, -0.5),
+            rot(deg, 50.0, -0.5),
+            rot(deg, 50.0, 0.5),
+            rot(deg, 0.0, 0.5),
         ];
         let profile: Vec<Curve> = (0..4)
             .map(|i| Curve::Line {
@@ -50756,20 +50756,19 @@ fn a_round_across_a_slight_turn_between_two_plates_builds() {
             true,
         )
         .unwrap();
-        let body = if swap_order {
+        if swap_order {
             boolean(b2, b1, BooleanOp::Union).unwrap().unwrap()
         } else {
             boolean(b1, b2, BooleanOp::Union).unwrap().unwrap()
-        };
-        (body, Box::new(rot))
+        }
     };
 
     for deg in [0.005_f64, 0.01, 0.03, 0.05, 0.1, 0.15, 0.2, 2.0] {
         for swap_order in [false, true] {
-            let (body, rot) = make_joined(deg, swap_order);
+            let body = make_joined(deg, swap_order);
             let before = volume(&body);
             let e_left = nearest_edge(&body, [-5.0, 0.0, -0.5]);
-            let p_right = rot(5.0, -0.5);
+            let p_right = rot(deg, 5.0, -0.5);
             let e_right = nearest_edge(&body, [p_right[0], 0.0, p_right[2]]);
             if deg <= 0.2 {
                 let chain = tangent_chain(&body, None, &[e_left], &[], PI / 360.0).unwrap();
@@ -50808,10 +50807,10 @@ fn a_round_across_a_slight_turn_between_two_plates_builds() {
         (0.05, -0.5, 0.1),
         (0.1, -0.5, 0.3),
     ] {
-        let (body, rot) = make_joined(deg, false);
+        let body = make_joined(deg, false);
         let before = volume(&body);
         let e_left = nearest_edge(&body, [-5.0, 0.0, z_edge]);
-        let p_right = rot(5.0, z_edge);
+        let p_right = rot(deg, 5.0, z_edge);
         let e_right = nearest_edge(&body, [p_right[0], 0.0, p_right[2]]);
         let made = blend(
             &body,
@@ -50840,9 +50839,9 @@ fn a_round_across_a_slight_turn_between_two_plates_builds() {
     // Direct FilletSession at default tolerance (without ops' looser retry) succeeds on the
     // first pass across 0.03–0.2 degrees.
     for deg in [0.03_f64, 0.05, 0.1, 0.2] {
-        let (body, rot) = make_joined(deg, false);
+        let body = make_joined(deg, false);
         let e_left = nearest_edge(&body, [-5.0, 0.0, -0.5]);
-        let p_right = rot(5.0, -0.5);
+        let p_right = rot(deg, 5.0, -0.5);
         let e_right = nearest_edge(&body, [p_right[0], 0.0, p_right[2]]);
         let (mut k, mut brep) = kernel_copy(&body);
         let chain = [brep.edge_list()[e_left], brep.edge_list()[e_right]];
