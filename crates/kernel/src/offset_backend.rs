@@ -978,11 +978,8 @@ pub(crate) fn thicken(b: &Body, thickness: f64, symmetric: bool, side: crate::Th
     }
     // scx takes Out of a closed sheet that records its inside as its outside (D196). A step from before
     // that grew such a sheet the way its faces look.
-    // A closed sheet that records none it grows the way the faces look, so there a new step is turned.
-    let turned = match side {
-        crate::ThickenSide::AsFacesLook => b.scx()?.regions().len() == 2 && closed_sides(b)?.iter().all(|f| matches!(f, Some((_, true)))),
-        crate::ThickenSide::Outside => crate::surfaces::look_into_an_unrecorded_inside(b)?.iter().all(|into| *into),
-    };
+    let turned =
+        side == crate::ThickenSide::AsFacesLook && b.scx()?.regions().len() == 2 && closed_sides(b)?.iter().all(|f| matches!(f, Some((_, true))));
     let thickness = if turned { -thickness } else { thickness };
     let how = if symmetric {
         let half = Length::from_mm(thickness.abs() / 2.0);

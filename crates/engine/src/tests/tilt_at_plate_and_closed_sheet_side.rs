@@ -116,12 +116,11 @@ fn wall(s: &Session) -> f64 {
 }
 
 /// Decision 249 (scx PF11450, D196): a closed sheet thickens to its outside, also after Reverse Normal. A
-/// step saved before keeps the side its faces look to, through an edit too. A swept tube's look in (as swept
-/// round 52's build grew it to 12633.09 mm^3, turned over to 18949.64), and its sheet records no inside.
+/// step saved before keeps the side its faces look to, through an edit too: outside, and inside turned over.
 #[test]
 fn a_closed_sheet_thickens_outward_and_a_saved_one_keeps_its_side() {
     let [outside, inside] = walls();
-    for (turned, before) in [(false, inside), (true, outside)] {
+    for (turned, before) in [(false, outside), (true, inside)] {
         let s = thickened_tube(turned);
         assert!(rel(wall(&s), outside) < 1e-6, "new, turned {turned}: {} not {outside}", wall(&s));
         assert_eq!(step(&s, "Wall")["closed_outside"], json!(true));

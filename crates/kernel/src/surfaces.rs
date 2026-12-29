@@ -1977,49 +1977,7 @@ fn growth(body: &Body, side: ThickenSide) -> Result<Vec<f64>> {
     // (faces that look different ways never had one side: such a sheet grows outward, saved or not)
     let looks_out: BTreeSet<_> = sides.iter().flatten().filter(|(_, looks_in)| !looks_in).map(|(inside, _)| *inside).collect();
     let against = |(inside, looks_in)| looks_in && (side == ThickenSide::Outside || looks_out.contains(&inside));
-    let into = if side == ThickenSide::Outside { look_into_an_unrecorded_inside(body)? } else { vec![false; sides.len()] };
-    Ok(sides.into_iter().zip(into).map(|(f, into)| if into || f.is_some_and(against) { -1.0 } else { 1.0 }).collect())
-}
-
-/// For each face of `body`, whether it looks into the space that its sheet shuts off without recording it (a
-/// tube swept once round is one region, and scx grows it the way its faces look): read off the solid the sheet
-/// sews to, whose faces look out of it. False for a face of any other sheet. Where the sheet sews to no
-/// solid its faces keep their say, and that is said.
-pub(crate) fn look_into_an_unrecorded_inside(body: &Body) -> Result<Vec<bool>> {
-    let mut into = vec![false; body.face_count()];
-    if !body.is_surface() {
-        return Ok(into);
-    }
-    let recorded = crate::offset_backend::closed_sides(body)?;
-    for faces in sheet_groups(&Pieces::of(body, &[]))? {
-        if faces.iter().any(|(f, _)| recorded.get(*f).is_some_and(Option::is_some)) {
-            continue;
-        }
-        let part = if faces.len() == body.face_count() { body.clone() } else { taken(body, &faces)? };
-        if !part.view()?.open_edges().is_empty() {
-            continue;
-        }
-        let solid = match stitch(&[&part]) {
-            Err(e) if crate::watch::stopped() => return Err(e),
-            Ok(solid) if !solid.is_surface() => solid,
-            Ok(_) | Err(_) => {
-                crate::validation::notice_once(
-                    "thicken: the inside of the closed surface could not be told, so it was thickened the way its faces look".into(),
-                    Vec::new(),
-                );
-                continue;
-            }
-        };
-        for &(face, _) in &faces {
-            let at = crate::surface_untrim::face_point(body, face)?;
-            let Some(own) = body.face_normal_at(face, at)? else { continue };
-            let Some(out) = solid.face_normal_at(nearest_face(&solid, at)?, at)? else { continue };
-            if let Some(slot) = into.get_mut(face) {
-                *slot = own.dot(out) < 0.0;
-            }
-        }
-    }
-    Ok(into)
+    Ok(sides.into_iter().map(|f| if f.is_some_and(against) { -1.0 } else { 1.0 }).collect())
 }
 
 /// `refused`, the kernel's failure to thicken the sheet `body`, with what else to try where it has
