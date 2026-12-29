@@ -232,8 +232,13 @@ impl FilletSession<'_> {
             return Ok(());
         };
         // Conics share the size preparation. A curved-section conversion stores equivalent
-        // planar sizes, not the asked setbacks, so those cannot be compared here either.
-        if base.chamfer_on_curves || base.fsg != Some(FilletSurfaceGenerator::Linear) {
+        // planar sizes, not the asked setbacks, so those cannot be compared here either. A
+        // chamfer kept as its own flat past a crease is the flat asked for, and its definition
+        // counts its setbacks from where the faces it was rolled onto cross, not from the edge.
+        if base.chamfer_on_curves
+            || base.chamfer_kept_flat
+            || base.fsg != Some(FilletSurfaceGenerator::Linear)
+        {
             return Ok(());
         }
         let Some(edgeuse) = base.edgeuse(0)? else {
@@ -823,7 +828,9 @@ impl FilletSession<'_> {
 
     /// Solver `id`'s chamfer kept as its own flat ([`carried_flat_offsets`]): each rail's offset
     /// surface, in the solver and in its fillet geometries, replaced by one of `flat`'s offset on
-    /// the same surface, and the solver's radii and chamfer definition set to match.
+    /// the same surface, and the solver's radii and chamfer definition set to match. It is marked
+    /// kept as its own flat (`FilletSolver::chamfer_kept_flat`): the definition counts its
+    /// setbacks from where the faces it runs on would cross, so no width is noted against them.
     ///
     /// # Errors
     /// A solver with no constant radii or no offset surface on a side (a defect: the rollover
@@ -878,6 +885,7 @@ impl FilletSession<'_> {
         let ([d0, d1], [o0, o1]) = (offsets, solver.solver.orientations);
         solver.fillet_radii = [d0 * o0, d1 * o1];
         solver.solver.chamfer = Some(ChamferDefinition::of_offsets(into_wedge, wedge)?);
+        solver.solver.chamfer_kept_flat = true;
         Ok(())
     }
 }

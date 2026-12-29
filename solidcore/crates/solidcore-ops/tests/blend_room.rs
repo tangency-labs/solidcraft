@@ -1432,9 +1432,17 @@ fn flat_run_on(pts: &[(f64, f64)], i: usize, a: f64, b: f64) -> f64 {
 ///   side's leg is shorter than the wall's times the corner's cosine (3.795), so the faces'
 ///   normals at the flat's feet meet outside the corner and one offset is negative: the wedge
 ///   is still the corner's 45 degrees, not its supplement.
+/// - A corner of 160 degrees, a side of 15 and the next side turning 9 degrees, chamfered 24 over
+///   the height 50: 161.53982 (8076.99090 in all).
+///
+/// None of them notes a width short of the setbacks asked (`take_narrow_rim_chamfer`): each is
+/// the flat asked for. The note had compared the rails with the setbacks of the definition on the
+/// faces rolled onto, which count from where those faces cross: the issue's block at 2 noted
+/// 2.151 where 2.324 was "asked".
 #[test]
 #[allow(clippy::disallowed_methods)] // the closed form the test checks against
 fn an_added_chamfer_wider_than_a_short_side_keeps_its_flat_past_a_slight_crease() {
+    use solidcore_ops::blend::take_narrow_rim_chamfer;
     all_fixes();
     let chamfered = |pts: &[(f64, f64)],
                      i: usize,
@@ -1445,12 +1453,19 @@ fn an_added_chamfer_wider_than_a_short_side_keeps_its_flat_past_a_slight_crease(
         let v0 = b.volume(1e-12).unwrap();
         let (e, (d, second)) = (pts[i], sizes);
         let edge = edge_at(&b, [e.0, e.1, h / 2.0]);
+        let _ = take_narrow_rim_chamfer();
         match second {
             None => blend(&b, Blend::Chamfer, &[edge], &[d], &[], Corners::Filled).map(|_| ()),
             Some(second) => chamfer_sides_facing(&b, &[edge], d, second, first),
         }
         .unwrap_or_else(|err| panic!("{sizes:?}: {err:?}"));
         assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{sizes:?}");
+        // the flat asked for, it notes no width short of the setbacks asked
+        let note = take_narrow_rim_chamfer();
+        assert_eq!(
+            note, None,
+            "{sizes:?}: a chamfer as asked says it is narrower"
+        );
         b.volume(1e-12).unwrap() - v0
     };
     // the issue's block, its edge at corner 5; along the wall's outward normal it is the first face
@@ -1555,6 +1570,20 @@ fn an_added_chamfer_wider_than_a_short_side_keeps_its_flat_past_a_slight_crease(
     let sizes = (2.768, Some(ChamferSecond::Distance(5.367)));
     let got = chamfered(&sharp, 1, 6.0, sizes, [side, -side, 0.0]);
     assert!((got - exact).abs() < 1e-6, "sharp: {got}, expected {exact}");
+    // a corner of 160 degrees, a side of 15 then a crease of 9 degrees, chamfered 24 (corner 6)
+    let wide = [
+        (-93.969262, 34.202014),
+        (-200.0, 34.202014),
+        (-200.0, -150.0),
+        (113.768834, -150.0),
+        (113.768834, -15.643447),
+        (15.0, 0.0),
+        (0.0, 0.0),
+    ];
+    let exact = 50.0 * flat_run_on(&wide, 6, 24.0, 24.0);
+    assert!((exact - 8_076.990_897).abs() < 1e-5, "{exact}");
+    let got = chamfered(&wide, 6, 50.0, (24.0, None), [0.0, 1.0, 0.0]);
+    assert!((got - exact).abs() < 1e-5, "wide: {got}, expected {exact}");
 }
 
 /// A chamfer or round at the foot of a tab flush with the plate's side builds while a boss
