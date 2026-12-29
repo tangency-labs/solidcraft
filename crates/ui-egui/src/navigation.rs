@@ -9465,7 +9465,7 @@ mod view_key_tests {
         let mut app = crate::SolveApp::new(Default::default(), crate::Services::default());
         app.run("view.roll_right", json!({})).unwrap();
         let shown = app.cam;
-        let zoomed = Camera { distance: shown.distance / 2.0, ..shown };
+        let zoomed = solidcraft_viewport::Camera { distance: shown.distance / 2.0, ..shown };
         let glide = app.cam_anim.as_mut().expect("the roll glides");
         assert!(glide.carry(&shown, &zoomed));
         let going = glide.end();
