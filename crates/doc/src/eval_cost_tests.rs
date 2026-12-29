@@ -24011,9 +24011,8 @@ fn the_lines_of_a_merged_side_are_found_without_making_the_bodies_between() {
     assert!(model.results.iter().all(|r| r.error.is_none()));
     assert_eq!(unmade(&model), 29);
     model.saved(&doc).unwrap();
-    let lines = |model: &Model| -> Vec<_> {
-        model.results.iter().flat_map(|r| &r.state.bodies).map(crate::merged_side_names::all_lines_under).collect()
-    };
+    let lines =
+        |model: &Model| -> Vec<_> { model.results.iter().flat_map(|r| &r.state.bodies).map(crate::merged_side_names::all_lines_under).collect() };
     // those of the last body, which is made
     assert_eq!(crate::merged_side_names::all_lines_under(model.state().bodies.last().unwrap()).len(), 1);
     assert_eq!(unmade(&model), 29, "finding the lines made them");
