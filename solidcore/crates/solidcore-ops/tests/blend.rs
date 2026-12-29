@@ -48639,3 +48639,71 @@ fn separated_window_lips_round_together_across_a_tangent_seam() {
         }
     }
 }
+
+/// Two windows, and a strip of 3.0314 mm beside the far one, narrower than the R3.6637 round on
+/// its edge: that round's contact lies past the block's sharp corner, so it ends in the corner.
+/// With F_R(u) = (u sqrt(R^2 - u^2) + R^2 asin(u/R))/2 the integral of a semicircle:
+/// * Far edge, x = s = 3.0314: the ball's centre is s - r along x, and sqrt(r^2 - (s - r)^2) deep
+///   for the arc to pass through the corner. The area is s times that depth less
+///   F_r(r) - F_r(r - s). Carried on past the corner with its centre r deep it would be larger.
+/// * Near edge, x = a = 18.0443, beside the older round of R = 10.7517 about (30 - R, R): the
+///   centre is (a + r, c), c = R - sqrt((R - r)^2 - (a + r - 30 + R)^2), and the two circles
+///   touch at x = t. The area is c (t - a) - F_r(t - a - r) + F_r(-r), less the older round's
+///   R (t - 30 + R) - F_R(t - 30 + R).
+///
+/// Over 25.053 - 6.2632 mm these are 50.7763 and 81.3448, 132.1211 mm3 together (135.2525 with the
+/// far round carried on). In one pick the pair is refused; it never removes another amount.
+#[test]
+fn a_window_lip_in_a_strip_narrower_than_its_round_is_never_carried_past_the_corner() {
+    rig_fixes();
+    fn integral(r: f64, u: f64) -> f64 {
+        0.5 * (u * (r * r - u * u).sqrt() + r * r * det::asin(u / r))
+    }
+    let (older, r) = (10.7517_f64, 3.6637_f64);
+    let (s, a) = (3.0314, 18.0443);
+    let (z0, z1) = (6.2632, 25.053);
+    let deep = (r * r - (s - r) * (s - r)).sqrt();
+    let far = s * deep - integral(r, r) + integral(r, r - s);
+    let (seam, centre) = (30.0 - older, a + r);
+    let c = older - ((older - r).powi(2) - (centre - seam).powi(2)).sqrt();
+    let t = seam + (centre - seam) * older / (older - r);
+    let near = c * (t - a) - integral(r, t - centre) + integral(r, -r) - older * (t - seam)
+        + integral(older, t - seam);
+    let removed = (z1 - z0) * (far + near);
+    assert!((removed - 132.1211).abs() < 1e-4, "{removed}");
+
+    let part = || {
+        let mut body = make_box([0.0; 3], [30.0, 27.3047, 31.3162]).unwrap();
+        let edge = edge_at(&body, [30.0, 0.0, 15.0]);
+        blend(&body, Blend::Round, &[edge], &[older], &[], Corners::Filled).unwrap();
+        for [from, to] in [[12.1254, a], [s, 6.6691]] {
+            let window = make_box([from, -10.0, z0], [to - from, 16.6054, z1 - z0]).unwrap();
+            body =
+                solidcore_ops::boolean::boolean(body, window, solidcore_ops::BooleanOp::Subtract)
+                    .unwrap()
+                    .unwrap();
+        }
+        body
+    };
+    for order in [[s, a], [a, s]] {
+        let body = part();
+        let before = volume(&body);
+        for x in order {
+            let edge = edge_at(&body, [x, 0.0, 15.0]);
+            blend(&body, Blend::Round, &[edge], &[r], &[], Corners::Filled)
+                .unwrap_or_else(|e| panic!("{order:?} at {x}: {e}"));
+        }
+        let got = before - volume(&body);
+        assert!(
+            (got - removed).abs() < 1e-3,
+            "{order:?}: {got} vs {removed}"
+        );
+
+        let body = part();
+        let edges = order.map(|x| edge_at(&body, [x, 0.0, 15.0]));
+        if blend(&body, Blend::Round, &edges, &[r], &[], Corners::Filled).is_ok() {
+            let got = before - volume(&body);
+            assert!((got - removed).abs() < 1e-3, "one pick: {got} vs {removed}");
+        }
+    }
+}

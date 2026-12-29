@@ -53,7 +53,9 @@ use crate::blend::fillet_solver::p1::{
     FilletSurfaceGeneratorType, OffsetSurfaceSlot, RolledEdge, RolloverProof, SeamDomain,
 };
 use crate::blend::fillet_solver::p5::{edge_bounds_material, is_concave_edge};
-use crate::blend::fillet_tangent_rollover::{planar_section, tangent_rollover_supports, Rollover};
+use crate::blend::fillet_tangent_rollover::{
+    band_within_own_face, planar_section, tangent_rollover_supports, Rollover,
+};
 use crate::curve::curve::{Curve, CurveKind};
 use crate::error::blend::BlendFailure;
 use crate::error::{EntityRef, Failure, Result, SolidError, SM_ERR, SM_ERR_NULL_POINTER};
@@ -243,7 +245,8 @@ impl Strip {
 /// The [`Strip`] of a round between the plane `shared` and another plane, its held one, where
 /// its rail on the held plane stays there and its rail on `shared` stays too or rolls onto a
 /// prismatic support. This needs neither a radius bound nor a sampled rail. `None` for any other
-/// round, which keeps the joint section construction.
+/// round, one whose contact lies past the end of `shared` among them
+/// ([`band_within_own_face`]), which keeps the joint section construction.
 ///
 /// # Errors
 /// Those of the topology queries, the tangency test and the round's section.
@@ -302,12 +305,19 @@ fn strip_of(
     let to = if shared_roll.is_some() {
         None
     } else {
-        let contact = planar_section(k, target, inputs.edge, inputs.faces, inputs.offsets)?
-            .and_then(|section| section.contact(rail, shared_offset));
-        if contact.is_none() {
+        let Some(section) = planar_section(k, target, inputs.edge, inputs.faces, inputs.offsets)?
+        else {
+            return Ok(None);
+        };
+        let Some(contact) = section.contact(rail, shared_offset) else {
+            return Ok(None);
+        };
+        // Past the plane's own end the round holds the sharp corner there, which only the
+        // construction of a round on its own does.
+        if !band_within_own_face(target, &section, inputs.edge, shared, contact)? {
             return Ok(None);
         }
-        contact
+        Some(contact)
     };
     // A partial-length seam on the held plane is outside the closed decision.
     // It must not let this rail roll off the separating plane during the trace.

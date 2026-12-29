@@ -1340,13 +1340,84 @@ fn band_within_plane_face(
             curve.evaluate_point(k, ivl.min())?,
             curve.evaluate_point(k, ivl.max())?,
         ];
-        let along = ends.map(|p| (p - m).dot(d));
-        let across = ends.map(into);
-        let clear = along.iter().all(|&v| v <= lo + tol)
-            || along.iter().all(|&v| v >= hi - tol)
-            || across.iter().all(|&v| v >= band.reach + band.margin)
-            || across.iter().all(|&v| v <= -tol);
-        if !clear {
+        let points = ends.map(|p| ((p - m).dot(d), into(p), 0.0));
+        if !clear_of_band(&points, [lo, hi], [-tol, band.reach + band.margin], tol) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Whether everything inside the hull of `points`, each its place along the filleted edge, its
+/// place across the band and its error, is clear of a band: at or past an end of `span` along
+/// the edge within `tol`, or across it no farther than `behind` or no nearer than `past`.
+fn clear_of_band(
+    points: &[(f64, f64, f64)],
+    [lo, hi]: [f64; 2],
+    [behind, past]: [f64; 2],
+    tol: f64,
+) -> bool {
+    points.iter().all(|&(along, _, e)| along + e <= lo + tol)
+        || points.iter().all(|&(along, _, e)| along - e >= hi - tol)
+        || points.iter().all(|&(_, across, e)| across - e >= past)
+        || points.iter().all(|&(_, across, e)| across + e <= behind)
+}
+
+/// Whether the band a round of the straight edge `filleted` covers on its own plane face `face`,
+/// from the edge to `contact` (the ball's in `section`, [`PlanarSection::contact`]) and as long
+/// as the edge, lies in the face as trimmed. Where it does not, the face ends before the contact
+/// on at least a part of the edge, and the round does not touch it there.
+///
+/// The band touches the face along `filleted` and is connected, so it lies in the face where no
+/// other boundary edge enters it by more than the body's tolerance ([`clear_of_band`], on the
+/// hull of the edge's curve; a curve without a hull is taken to enter). An edge that starts at
+/// an end of `filleted` may enter as long as it stays on that end's side of the middle: a
+/// sloping end face cuts the round off there.
+///
+/// # Errors
+///
+/// Those of the topology queries.
+pub(crate) fn band_within_own_face(
+    target: &Brep,
+    section: &PlanarSection,
+    filleted: EdgeId,
+    face: FaceId,
+    contact: Point3,
+) -> Result<bool> {
+    let tol = target.tolerance();
+    let PlanarSection { d, ends, m, .. } = *section;
+    let [a, b] = ends.map(|p| (p - m).dot(d));
+    let span = [a.min(b), a.max(b)];
+    let Some((reach, into)) = (contact - m).length_and_unit() else {
+        return Ok(false);
+    };
+    let corners = [
+        edge::start_vertex(target, filleted)?,
+        edge::end_vertex(target, filleted)?,
+    ];
+    for e in face_p4::edges(target, face, None, false, None)? {
+        if e == filleted {
+            continue;
+        }
+        let Some(curve) = edge::curve(target, e)? else {
+            return Ok(false);
+        };
+        let Some(hull) = curve.piece_hull_points(&edge::interval(target, e)?) else {
+            return Ok(false);
+        };
+        let points: Vec<_> = hull
+            .into_iter()
+            .map(|(p, error)| ((p - m).dot(d), (p - m).dot(into), error))
+            .collect();
+        if clear_of_band(&points, span, [tol, reach - tol], tol) {
+            continue;
+        }
+        let at_an_end = [edge::start_vertex(target, e)?, edge::end_vertex(target, e)?]
+            .iter()
+            .any(|v| v.is_some() && corners.contains(v));
+        let one_side = points.iter().all(|&(along, _, e)| along - e > 0.0)
+            || points.iter().all(|&(along, _, e)| along + e < 0.0);
+        if !(at_an_end && one_side) {
             return Ok(false);
         }
     }
