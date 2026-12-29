@@ -1085,17 +1085,13 @@ pub fn click(app: &mut SolveApp, proj: &Proj, pos: Pos2) -> bool {
     let hit = if active(app) { drawn_at(app, proj, pos) } else { None };
     pick(app, hit.as_ref().map(|(w, i, _)| (w.clone(), *i)));
     let Some((w, _, p)) = hit else { return false };
-    let how = if app.preferences.sketch_move_classic {
-        "drag an arrow (X, Y, Z) or the square (in the sketch plane)"
+    let [x, y, z] = [p.x, p.y, p.z].map(|v| crate::prefs::show_mm(app, v, 1));
+    let hint = if app.preferences.sketch_move_classic {
+        tr!(app, "sketch.point_3d_hint_arrows", name = &w, x = &x, y = &y, z = &z)
     } else {
-        "drag it to move it in the plane of the view, or use Move/Copy to move it along X, Y or Z"
+        tr!(app, "sketch.point_3d_hint", name = &w, x = &x, y = &y, z = &z)
     };
-    app.set_tool_hint(format!(
-        "{w} at {}, {}, {}: {how}; Delete removes it",
-        crate::prefs::show_mm(app, p.x, 1),
-        crate::prefs::show_mm(app, p.y, 1),
-        crate::prefs::show_mm(app, p.z, 1)
-    ));
+    app.set_tool_hint(hint);
     true
 }
 
