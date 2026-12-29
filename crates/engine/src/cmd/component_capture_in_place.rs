@@ -1,6 +1,6 @@
 //! Capture Position without a timeline entry (#42112, #23730): every pending move becomes its component's
 //! placement, and every driven joint keeps the value it was driven to.
-use super::{repin_after_move, reply};
+use super::{put_back_by_joints, repin_after_move, reply};
 use crate::schema::component::CapturePositionResult;
 use crate::{Result, Session};
 use serde_json::Value;
@@ -39,7 +39,8 @@ pub(super) fn capture(s: &mut Session, uncaptured: &BTreeMap<u64, Mat>) -> Resul
         s.revision += 1;
     }
     let pending = uncaptured.len() - placed.len();
-    reply(CapturePositionResult { captured: placed.len(), joints, feature: None, pending, param_warnings: Vec::new() })
+    let (reverted, warning) = put_back_by_joints(s, &placed.keys().copied().collect());
+    reply(CapturePositionResult { captured: placed.len(), joints, feature: None, pending, reverted, warning, param_warnings: Vec::new() })
 }
 
 /// Keep the joints' values. A joint that Capture Position entries set has its value from the last active one, and from
