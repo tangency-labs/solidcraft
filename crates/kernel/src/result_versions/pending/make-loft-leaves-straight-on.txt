@@ -1,0 +1,1 @@
+make: A Surface Loft held past G0 on a body's edge leaves along the way between the middles of its sections, wherever along the edge it was picked, and follows a sketched curve itself, not chords within 0.01 mm of it: below a quarter cylinder of radius 40 mm it had up to 13 mm² too much in 2,513 mm² (#41939)

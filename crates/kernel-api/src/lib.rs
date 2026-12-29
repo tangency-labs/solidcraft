@@ -160,7 +160,7 @@ pub use refusals::{
 };
 pub use regions::{ParallelFace, ParallelFaces, PlanarFaceOn, PlaneDirection, RegionPlace, Regions, SectionRegion};
 pub use runtime::{ErrorClass, ErrorCode, FailureCode, Runtime};
-pub use sections::{BlendFrame, FramesRefused, Sections, TurnRefusal};
+pub use sections::{Sections, TurnRefusal};
 pub use sweep::{Helix, PATH_JOIN, PathSpan, PointPath, PointPiece, RailFit, SpaceBezier, SweepOptions, SweepOrientation};
 pub use tessellate::{PlanarFill, TessRefused, Tessellate};
 pub use threads::Threads;

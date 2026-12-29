@@ -369,6 +369,56 @@ impl PathSpan {
         }
     }
 
+    /// `count` points on the path of `spans` at even arc length on the part of it `between` two
+    /// shares of its length (0 its start, 1 its end), the ends of the part included. Each point is
+    /// on its span's own curve ([`PathSpan::along`]), and the ends of the path are its own. A span
+    /// of no length adds no point. `None` for fewer than two points, a part that does not run from
+    /// one share on to a later one, a path of no length and a span that does not evaluate.
+    #[must_use]
+    pub fn stations(spans: &[PathSpan], count: usize, between: [f64; 2]) -> Option<Vec<Vec3>> {
+        let [from, to] = between;
+        if count < 2 || !(0.0 <= from && from < to && to <= 1.0) {
+            return None;
+        }
+        let lengths: Vec<f64> = spans.iter().map(PathSpan::length).collect::<Option<_>>()?;
+        let total: f64 = lengths.iter().sum();
+        if !(total > 0.0 && total.is_finite()) {
+            return None;
+        }
+        let long: Vec<(&PathSpan, f64)> = spans
+            .iter()
+            .zip(lengths)
+            .filter(|(_, l)| *l > 0.0)
+            .collect();
+        let (mut at, mut walked) = (0, 0.0);
+        let last = count - 1;
+        (0..count)
+            .map(|i| {
+                let share = if i == last {
+                    to
+                } else {
+                    from + (to - from) * (i as f64 / last as f64)
+                };
+                if share <= 0.0 {
+                    return spans.first().map(PathSpan::start);
+                }
+                if share >= 1.0 {
+                    return spans.last().map(PathSpan::end);
+                }
+                // Past every span that ends short of the station, the last one never.
+                let want = total * share;
+                loop {
+                    let (span, length) = *long.get(at)?;
+                    if walked + length >= want || at + 1 == long.len() {
+                        return span.along((want - walked) / length).map(|(p, _)| p);
+                    }
+                    walked += length;
+                    at += 1;
+                }
+            })
+            .collect()
+    }
+
     /// How far along `spans`, a path leading away from `corner` (each span starting where the
     /// one before it ends), it first lies more than `clear` beyond the plane through `corner`
     /// square to the unit `normal`, on the side the normal points to: arc length from the
@@ -1394,6 +1444,76 @@ mod tests {
     /// Split 4 and 11.5 along (on the first span, and half way up the second, which is 10 to 13
     /// along), it is three parts, 0–4, 4–11.5 and 11.5–23; a split at the joint 10 along cuts no
     /// span, and one at the end is left out.
+    /// #41939: the stations of a line and a quarter circle lie on both at even arc length, on the
+    /// whole path and on a part of it, over a span of no length; one free curve's divide its
+    /// length evenly.
+    #[test]
+    fn stations_lie_on_the_curves_at_even_arc_length() {
+        use crate::det::DetMath;
+        use crate::vec_geom::Vec3Geom;
+        use std::f64::consts::FRAC_PI_2;
+        let plane = Plane::XY;
+        let r = 40.0;
+        let spans = [
+            PathSpan::Line {
+                a: Vec3::new(r, -10.0, 0.0),
+                b: Vec3::new(r, 0.0, 0.0),
+            },
+            PathSpan::Line {
+                a: Vec3::new(r, 0.0, 0.0),
+                b: Vec3::new(r, 0.0, 0.0),
+            },
+            PathSpan::Curve {
+                plane,
+                seg: Seg2::Arc {
+                    center: Vec2::new(0.0, 0.0),
+                    radius: r,
+                    start: 0.0,
+                    sweep: FRAC_PI_2,
+                },
+            },
+        ];
+        let total = 10.0 + r * FRAC_PI_2;
+        for (from, to) in [(0.0, 1.0), (0.1, 0.7), (0.5, 1.0)] {
+            let points = PathSpan::stations(&spans, 33, [from, to]).unwrap();
+            assert_eq!(points.len(), 33);
+            for (i, p) in points.iter().enumerate() {
+                let s = total * (from + (to - from) * i as f64 / 32.0);
+                let want = if s <= 10.0 {
+                    Vec3::new(r, s - 10.0, 0.0)
+                } else {
+                    let (sin, cos) = ((s - 10.0) / r).det_sin_cos();
+                    Vec3::new(r * cos, r * sin, 0.0)
+                };
+                assert!((*p - want).length() < 1e-12, "{from}..{to} at {i}: {p:?}");
+            }
+        }
+        let cubic = PathSpan::Curve {
+            plane,
+            seg: Seg2::Cubic {
+                p0: Vec2::new(0.0, 0.0),
+                p1: Vec2::new(1.0, 9.0),
+                p2: Vec2::new(20.0, 9.0),
+                p3: Vec2::new(30.0, 0.0),
+            },
+        };
+        let points = PathSpan::stations(&[cubic], 1025, [0.0, 1.0]).unwrap();
+        let steps: Vec<f64> = points.windows(2).map(|w| (w[1] - w[0]).length()).collect();
+        let even = cubic.length().unwrap() / 1024.0;
+        assert!(steps.iter().all(|s| (s - even).abs() < 1e-5 * even));
+
+        for (spans, count, part) in [
+            (&spans[..], 1, [0.0, 1.0]),
+            (&spans, 5, [0.5, 0.5]),
+            (&spans, 5, [0.5, 1.5]),
+            (&spans, 5, [f64::NAN, 1.0]),
+            (&spans[1..2], 5, [0.0, 1.0]),
+            (&[], 5, [0.0, 1.0]),
+        ] {
+            assert!(PathSpan::stations(spans, count, part).is_none());
+        }
+    }
+
     #[test]
     fn a_path_that_comes_back_is_found_and_split_by_length() {
         let p = |x: f64, y: f64| Vec3::new(x, y, 0.0);

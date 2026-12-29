@@ -4530,21 +4530,18 @@ fn loft_blend(
     doc: &Document,
     omit_construction: bool,
 ) -> Result<()> {
-    /// One section: a chain of sketch curves (in its plane, or of a 3D sketch) as its points in
-    /// space, or a body's edge chain.
+    /// One section: a chain of sketch curves (in its plane, or of a 3D sketch) in space, or a
+    /// body's edge chain.
     enum Piece {
-        Points(Vec<cad_values::Vec3>),
+        Curves(Vec<kernel::PathSeg>),
         Body(Box<kernel::Body>, Vec<cad_values::Vec3>),
     }
     let mut pieces = Vec::with_capacity(sections.len());
-    let mut centres = Vec::with_capacity(sections.len());
     for (i, sec) in sections.iter().enumerate() {
         if let Some(name) = sec.body.as_deref() {
             if sec.edges.is_empty() {
                 return Err(DocError::Invalid("a loft section picked from a body needs a chain of its edges".into()));
             }
-            let n = sec.edges.len() as f64;
-            centres.push(sec.edges.iter().fold(cad_values::Vec3::ZERO, |a, p| a + **p) * (1.0 / n));
             // The edges are taken where their body is shown, as a sweep's path edges are: the
             // model as seen from this feature's component (a body is kept in its own frame).
             let shown = crate::eval::state_in_frame(doc, st, f.component)?;
@@ -4553,9 +4550,8 @@ fn loft_blend(
             continue;
         }
         let raw = loft_section_sketch(doc, st, sec)?;
-        let pts: Vec<Vec3> = if section_in_space(st, sec) {
-            // 3D sketch curves are followed through their points, as a boundary surface's u and v
-            // curves are.
+        // The loft follows the curves themselves, not lines between points on them (#41939).
+        let curves: Vec<kernel::PathSeg> = if section_in_space(st, sec) {
             if sec.profiles.is_some() {
                 return Err(in_loft_section(loft_section_chain_error(), i, raw));
             }
@@ -4564,15 +4560,13 @@ fn loft_blend(
             let path = path_points(&curves_in(mapped.as_ref(), &ids), Vec3::new(f64::NAN, f64::NAN, f64::NAN))
                 .and_then(|path| path.ok_or_else(loft_section_chain_error))
                 .map_err(|e| in_loft_section(e, i, raw))?;
-            kernel::point_path_points(&path)
+            kernel::path_segs(&path)?
         } else {
             let (ss, chain) = planar_loft_section(doc, raw, f, sec, omit_construction).map_err(|e| in_loft_section(e, i, raw))?;
-            chain.iter().flat_map(|s| s.polyline(1e-2)).map(|p| ss.plane.to_world(p)).collect()
+            chain.iter().map(|s| kernel::PathSeg::Curve { plane: ss.plane, seg: *s }).collect()
         };
-        centres.push(pts.iter().fold(cad_values::Vec3::ZERO, |a, p| a + *p) * (1.0 / pts.len().max(1) as f64));
-        pieces.push(Piece::Points(pts));
+        pieces.push(Piece::Curves(curves));
     }
-    // Each section leaves towards the one after it; the last one leaves back into the blend.
     let stations = BLEND_STATIONS;
     let last = pieces.len().saturating_sub(1);
     // Only an end held past G0 leaves through a body's face; the others are held by position alone.
@@ -4580,18 +4574,13 @@ fn loft_blend(
         let end = if i == 0 { continuity.first() } else { continuity.last().filter(|_| i == last) };
         end.is_some_and(|g| *g != kernel::Continuity::G0)
     };
-    // The frames of section `i` on each of the parts of it, a part running between two shares of
-    // its length.
-    let section = |i: usize, centres: &[Vec3], through_face: bool, parts: &[[f64; 2]]| -> Result<Vec<Vec<kernel::Frame>>> {
-        let (from, to) = if i < last { (i, i + 1) } else { (last, last.saturating_sub(1)) };
-        let leave = match (centres.get(from), centres.get(to)) {
-            (Some(a), Some(b)) => *b - *a,
-            _ => cad_values::Vec3::ZERO,
-        };
+    // The frames of section `i`, left along `leave`, on each of the parts of it, a part running
+    // between two shares of its length.
+    let section = |i: usize, leave: Vec3, through_face: bool, parts: &[[f64; 2]]| -> Result<Vec<Vec<kernel::Frame>>> {
         Ok(match pieces.get(i) {
             Some(Piece::Body(b, edges)) if through_face => kernel::loft_blend::section_frames_in_parts(b, edges, leave, stations, parts)?,
             Some(Piece::Body(b, edges)) => kernel::loft_blend::section_positions_in_parts(b, edges, leave, stations, parts)?,
-            Some(Piece::Points(pts)) => parts.iter().map(|part| point_frames(pts, leave, stations, *part)).collect::<Result<_>>()?,
+            Some(Piece::Curves(curves)) => parts.iter().map(|part| curve_frames(curves, leave, stations, *part)).collect::<Result<_>>()?,
             None => Vec::new(),
         })
     };
@@ -4605,8 +4594,21 @@ fn loft_blend(
     };
     let (first_breaks, last_breaks) = (breaks(0)?, breaks(last)?);
     let in_strips = !(first_breaks.is_empty() && last_breaks.is_empty());
+    // Where the sections lie: which way they are left is known only from all of them.
     let mut frames: Vec<Vec<kernel::Frame>> =
-        (0..pieces.len()).map(|i| Ok(section(i, &centres, held(i) && !in_strips, &[WHOLE])?.pop().unwrap_or_default())).collect::<Result<_>>()?;
+        (0..pieces.len()).map(|i| Ok(section(i, Vec3::Z, false, &[WHOLE])?.pop().unwrap_or_default())).collect::<Result<_>>()?;
+    // The way from one section to the next, between the middles of their evenly spaced stations:
+    // the middle of a section's picks or of a curve's points lies towards where there are more of
+    // them, and a loft straight on from a face would leave at a slant (#41939). Each section leaves
+    // towards the one after it; the last one leaves back into the blend.
+    let centres: Vec<Vec3> = frames.iter().map(|s| cad_geom::vector::mean_point(s.iter().map(|f| f.p.into())).into()).collect();
+    let leave = |i: usize| {
+        let (from, to) = if i < last { (i, i + 1) } else { (last, last.saturating_sub(1)) };
+        match (centres.get(from), centres.get(to)) {
+            (Some(a), Some(b)) => *b - *a,
+            _ => Vec3::ZERO,
+        }
+    };
     // A body's edge chain and a 3D sketch chain run the way their edges or curves are listed
     // and joined, not the way a planar section is drawn, so each open section is turned to run
     // the way the section before it does, as the plain loft turns its open sections. A closed
@@ -4624,14 +4626,10 @@ fn loft_blend(
         Err(e) => return Err(DocError::Invalid(e.to_string())),
     };
     let body = if in_strips {
-        // The way from one section to the next, between the middles of their evenly spaced
-        // stations: the middle of a section's picks or of a curve's points lies towards where there
-        // are more of them, and a loft straight on from the faces would leave at a slant.
-        let centres: Vec<Vec3> = frames.iter().map(|s| cad_geom::vector::mean_point(s.iter().map(|f| f.p.into())).into()).collect();
         let turned: Vec<bool> = (0..pieces.len()).map(|i| turns.get(i).copied().unwrap_or(false)).collect();
         let mut strips: Vec<Vec<Vec<kernel::Frame>>> = Vec::new();
         for (i, (parts, turn)) in kernel::loft_blend::strip_parts([&first_breaks, &last_breaks], &turned).iter().zip(&turned).enumerate() {
-            for (j, mut part) in section(i, &centres, held(i), parts)?.into_iter().enumerate() {
+            for (j, mut part) in section(i, leave(i), held(i), parts)?.into_iter().enumerate() {
                 if *turn {
                     part.reverse();
                 }
@@ -4643,8 +4641,13 @@ fn loft_blend(
         }
         kernel::loft_blend_strips(&strips, continuity, crown, stations)?
     } else {
-        for (these, turn) in frames.iter_mut().zip(turns) {
-            if turn {
+        for (i, these) in frames.iter_mut().enumerate() {
+            if held(i) {
+                *these = section(i, leave(i), true, &[WHOLE])?.pop().unwrap_or_default();
+            } else {
+                these.iter_mut().for_each(|f| f.leave = leave(i));
+            }
+            if turns.get(i).copied().unwrap_or(false) {
                 these.reverse();
             }
         }
@@ -4874,16 +4877,14 @@ fn space_connector_points(
     Ok(out)
 }
 
-/// The frames of a chain given by its points in space, at `stations` stations of even arc
-/// length on the part of it `between` two shares of its length (solidcore's `point_frames`): a sketch has no face behind it, so the surface leaves
-/// along the run with no curvature to repeat there.
-fn point_frames(pts: &[Vec3], leave: Vec3, stations: usize, between: [f64; 2]) -> Result<Vec<kernel::Frame>> {
-    let pts: Vec<[f64; 3]> = pts.iter().map(|&p| p.into()).collect();
-    let frames = solidcraft_kernel::sections::point_frames(&pts, leave.into(), stations, between).map_err(|e| DocError::Invalid(e.to_string()))?;
-    Ok(frames
-        .into_iter()
-        .map(|f| kernel::Frame { p: f.p.into(), leave: f.leave.into(), bend: f.bend.into(), bend_change: f.bend_change.into() })
-        .collect())
+/// The frames of a chain of curves in space, at `stations` stations of even arc length on the
+/// part of it `between` two shares of its length, each on its curve ([`kernel::PathSeg::stations`]):
+/// a sketch has no face behind it, so the surface leaves along the run with no curvature to repeat
+/// there.
+fn curve_frames(curves: &[kernel::PathSeg], leave: Vec3, stations: usize, between: [f64; 2]) -> Result<Vec<kernel::Frame>> {
+    let points = kernel::PathSeg::stations(curves, stations, between)
+        .ok_or_else(|| DocError::Invalid("a section's curves have no length, or cannot be followed".into()))?;
+    Ok(points.into_iter().map(|p| kernel::Frame { p, leave, bend: Vec3::ZERO, bend_change: Vec3::ZERO }).collect())
 }
 
 /// What Surface Offset says of two faces of `body` it moved through each other (#40106), numbered
