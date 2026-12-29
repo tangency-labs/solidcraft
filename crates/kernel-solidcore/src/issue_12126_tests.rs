@@ -342,29 +342,25 @@ fn a_wide_profile_round_a_closed_path_with_round_and_sharp_corners_keeps_its_vol
 /// either end: both mitres cut the bend (#40044). Cut from the straight lead before the bend
 /// alone, the first mitre left nothing of it, and the sweep was refused.
 ///
-/// The path runs 20 mm along +X to (0, 0), over a half circle of radius 3 round (3, 0) to (6, 0),
-/// and 20 mm on along +X; the profile reaches 5 mm to each side and is 1 mm high. By hand, seen
-/// from above:
-/// - each straight, mitred along the diagonal at its corner, is 20 x 10 = 200 mm², and the two
-///   overlap below the bend in a triangle 4 wide and 2 high;
-/// - below the X axis the bend fills the triangle between the diagonals, 6 wide and 3 high;
-/// - above it, the half disc of radius 8 between the diagonals: |x - 3| <= 3 + y. They leave the
-///   disc at the height y0 where (3 + y0)² + y0² = 8².
+/// The path runs 2 mm along +X to (0, 0), turns right into a quarter circle of radius 3 round
+/// (-3, 0) to (-3, -3), turns right again and runs 20 mm along +Y; the profile reaches 5 mm to
+/// its right and is 1 mm high. By hand, seen from above, with every piece cut on the diagonal
+/// y = x that halves both corners:
+/// - the long straight is 20 x 5 less the triangle below the diagonal, 100 - 12.5 = 87.5 mm²;
+/// - the short one is the triangle (-2, 0), (0, 0), (-2, -2), all of it inside the long one;
+/// - the bend adds the quarter disc below the diagonal, 9 pi / 4 - 4.5.
 #[test]
 fn a_tight_bend_between_two_sharp_corners_is_cut_at_both() {
     let path = [
-        PathSeg::Line { a: Vec3::new(-20.0, 0.0, 0.0), b: Vec3::ZERO },
-        PathSeg::Arc { a: Vec3::ZERO, center: Vec3::new(3.0, 0.0, 0.0), axis: -Vec3::Z, angle: std::f64::consts::PI },
-        PathSeg::Line { a: Vec3::new(6.0, 0.0, 0.0), b: Vec3::new(26.0, 0.0, 0.0) },
+        PathSeg::Line { a: Vec3::new(-2.0, 0.0, 0.0), b: Vec3::ZERO },
+        PathSeg::Arc { a: Vec3::ZERO, center: Vec3::new(-3.0, 0.0, 0.0), axis: -Vec3::Z, angle: FRAC_PI_2 },
+        PathSeg::Line { a: Vec3::new(-3.0, -3.0, 0.0), b: Vec3::new(-3.0, 17.0, 0.0) },
     ];
-    let plane = Plane { origin: Vec3::new(-20.0, 0.0, 0.0), x: Vec3::Y, y: Vec3::Z };
+    let plane = Plane { origin: Vec3::new(-2.0, 0.0, 0.0), x: Vec3::Y, y: Vec3::Z };
     let profile =
-        Region2 { outer: Loop2::polygon(&[Vec2::new(-5.0, 0.0), Vec2::new(5.0, 0.0), Vec2::new(5.0, 1.0), Vec2::new(-5.0, 1.0)]), holes: vec![] };
+        Region2 { outer: Loop2::polygon(&[Vec2::new(-5.0, 0.0), Vec2::new(0.0, 0.0), Vec2::new(0.0, 1.0), Vec2::new(-5.0, 1.0)]), holes: vec![] };
 
-    let y0 = (119.0_f64.sqrt() - 3.0) / 2.0;
-    let half_disc = (6.0 * y0 + y0 * y0) + (32.0 * std::f64::consts::PI - y0 * (3.0 + y0) - 64.0 * y0.atan2(3.0 + y0));
-    let want = (2.0 * 200.0 - 4.0) + 9.0 + half_disc;
-
+    let want = 87.5 + 9.0 * std::f64::consts::FRAC_PI_4 - 4.5;
     let b = sweep(&plane, &profile, &path).unwrap();
     assert_eq!((b.shell_count(), b.validity()), (1, Vec::<String>::new()));
     assert!((volume(&b) - want).abs() <= 1e-3, "got {} vs {want}", volume(&b));

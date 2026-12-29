@@ -1238,6 +1238,31 @@ fn sweep_round_closed_path_with_round_and_sharp_corners_keeps_full_volume() {
     assert!((m.volume - exact).abs() <= 1e-3, "got {} vs exact {exact}", m.volume);
 }
 
+/// #40044: a crooked path of a line and two tight arcs, the first of them between two sharp
+/// corners, with a profile far wider than either arc. Every piece is cut on the planes that halve
+/// its corners; the area those pieces cover together, added up in thin strips apart from the
+/// kernel, times the height is 1019.19985 mm³.
+#[test]
+fn sweep_crooked_path_with_a_tight_arc_between_sharp_corners_builds() {
+    let mut s = crate::session();
+    let (p1, p2) = ([7.256082481621928, 0.0], [-0.9379431983842759, -4.170497724632993]);
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "Path"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], p1], "ids": ["p0"], "infer": false}));
+    run(&mut s, "sketch.arc.three_point", json!({"start": p1, "through": [4.437546590108225, -4.597148793430828], "end": p2, "id": "p1"}));
+    let (through, end) = ([-0.5607620291709718, 0.5817076998857371], [-4.62487456459602, 3.0734362827444954]);
+    run(&mut s, "sketch.arc.three_point", json!({"start": p2, "through": through, "end": end, "id": "p2"}));
+    run(&mut s, "sketch.finish", json!({}));
+
+    let (v, h) = (-12.238156672114851, 4.335074135219329);
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]}, "name": "Prof"}));
+    run(&mut s, "sketch.line", json!({"points": [[v, 0], [0, 0], [0, h], [v, h]], "closed": true, "infer": false}));
+    run(&mut s, "sketch.finish", json!({}));
+
+    run(&mut s, "solid.sweep", json!({"sketch": "Prof", "path_sketch": "Path", "path": ["p0", "p1", "p2"], "operation": "new", "body_name": "S"}));
+    let m = measure(&s, "S");
+    assert!((m.volume - 1019.19985).abs() <= 1e-3, "got {}", m.volume);
+}
+
 /// The issue's command path: a one-sided square reaches the radius-2 fillet's axis.
 #[test]
 fn sweep_profile_touching_round_centre_cuts() {
