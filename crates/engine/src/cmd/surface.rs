@@ -11153,9 +11153,12 @@ mod tests {
     /// the tool grown 0.5 mm leaves a cavity whose wall is the loft's side moved out by that. An Offset
     /// Surface of that wall by 1 mm ran for minutes, took gigabytes and was refused: the fit of the
     /// wall's offset read every patch's end on the far side of a knot where the wall's net is only
-    /// `C0`. It builds: one face, every point of it 1 mm from the wall, also along the wall's joints
+    /// `C0`. It builds: one face, 1 mm from every point of the wall, also along the wall's joints
     /// at a quarter, a half and three quarters round it (fitted within 5e-6 mm, thinned within 5e-6
-    /// more).
+    /// more). The face it leaves thickens by 0.6 mm. The volume is the wall's area summed over the
+    /// thickness, and the area of its offset by s is a quadratic in s: 23903.2071 mm² at 1, 23535.4744
+    /// at 1.3 and 23167.3406 at 1.6 (Offset Surfaces of the wall, measured). So the volume is
+    /// 0.6 / 6 × (23903.2071 + 4 × 23535.4744 + 23167.3406) = 14121.2445 mm³.
     #[cfg(feature = "solidcore")]
     #[test]
     fn offset_surface_of_the_wall_an_offset_cut_leaves_in_a_loft_builds() {
@@ -11174,22 +11177,56 @@ mod tests {
 
         let state = s.world_state().unwrap();
         let (x, o) = (&state.body("X").unwrap().body, &state.body("O").unwrap().body);
-        let query = Query::of(o);
-        assert_eq!(query.face_count(), 1);
+        assert_eq!(Query::of(o).face_count(), 1);
         // the wall: the face of the solid nearest the pick, 0.25 mm from it (the cavity's flat end is
         // 4 mm away, the box's planes 130 mm and more)
-        let at = Query::of(x).faces_at(solidcraft_kernel::api::Vec3::new(pick[0], pick[1], pick[2]), 1.0);
-        let wall = FaceSurface::of(x.try_record().unwrap(), at.first().unwrap().1).unwrap();
-        let [[u0, u1], [v0, v1]] = FaceSurface::of(o.try_record().unwrap(), 0).unwrap().domain();
-        let [[wu0, wu1], [wv0, wv1]] = wall.domain();
+        let solid = Query::of(x);
+        let wall = solid.faces_at(solidcraft_kernel::api::Vec3::new(pick[0], pick[1], pick[2]), 1.0).first().unwrap().1;
+        let [[wu0, wu1], [wv0, wv1]] = FaceSurface::of(x.try_record().unwrap(), wall).unwrap().domain();
+        let offset = FaceSurface::of(o.try_record().unwrap(), 0).unwrap();
+        let [[u0, u1], [v0, v1]] = offset.domain();
+        // from the wall to its offset: the other way the search does not settle at the wall's joint
+        // at a half
         for i in 1..=9 {
             let fu = f64::from(i) / 10.0;
             for fv in [0.03, 0.11, 0.19, 0.25, 0.31, 0.44, 0.5, 0.57, 0.69, 0.75, 0.82, 0.94] {
-                let p = query.face_point(0, [u0 + fu * (u1 - u0), v0 + fv * (v1 - v0)]).unwrap();
-                let on = wall.closest_point([p.x, p.y, p.z], [wu0 + fu * (wu1 - wu0), wv0 + fv * (wv1 - wv0)]).unwrap();
+                let p = solid.face_point(wall, [wu0 + fu * (wu1 - wu0), wv0 + fv * (wv1 - wv0)]).unwrap();
+                let on = offset.closest_point([p.x, p.y, p.z], [u0 + fu * (u1 - u0), v0 + fv * (v1 - v0)]).unwrap();
                 assert!((on.distance - 1.0).abs() <= 1e-5, "{fu} {fv}: {} mm from the wall", on.distance);
             }
         }
+
+        run(&mut s, "surface.thicken", json!({"bodies": ["O"], "thickness": 0.6, "body_name": "W"}));
+        let v = volume(&s, "W");
+        assert!((v - 14121.2445).abs() <= 3e-7 * 14121.2445, "{v} mm³");
+    }
+
+    /// The wall an offset cut leaves round a thickened spline sheet (the sheet's wall moved out by
+    /// 0.57 mm) steps at the two knots where the sheet's wall turns, by that turn times 0.57. These
+    /// steps do not keep the fit above its tolerance, so it stays upstream's, on the far side of each
+    /// step, and the copy thickens by 0.78 mm to 3122.38575 mm³ (3122.3859 worked out from the wall's
+    /// area). Read on its own sides everywhere the fit had a kink of the turn there (1.7e-5 and
+    /// 4.5e-6, measured), and this was refused: "a crease inside the face".
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn thickening_the_wall_an_offset_cut_leaves_round_a_spline_sheet_builds() {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"name": "P", "plane": {"origin": [0, 0, -20], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}}));
+        run(&mut s, "sketch.spline.fit_point", json!({"points": [[-40.0, -9.29], [-13.33, 12.78], [13.33, -4.97], [40.0, 10.12]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.extrude", json!({"sketch": "P", "curves": ["s1"], "distance": 40, "body_name": "S"}));
+        run(&mut s, "surface.thicken", json!({"bodies": ["S"], "thickness": 4, "symmetric": true, "body_name": "T"}));
+        run(&mut s, "solid.box", json!({"length": 1000.0, "width": 300.0, "height": 300.0, "center": [100, 0, 0], "body_name": "X"}));
+        run(
+            &mut s,
+            "solid.combine",
+            json!({"target": "X", "tools": ["T"], "operation": "cut", "keep_tools": true, "offset": 0.57, "offset_edges": "round"}),
+        );
+        let pick = [-34.19810617454574, -5.92756725525178, -13.868649131730004];
+        run(&mut s, "surface.offset", json!({"faces": [pick], "body": "X", "distance": 0, "body_name": "O"}));
+        run(&mut s, "surface.thicken", json!({"bodies": ["O"], "thickness": 0.78, "body_name": "W"}));
+        let v = volume(&s, "W");
+        assert!((v - 3122.3859).abs() <= 3e-7 * 3122.3859, "{v} mm³");
     }
 
     /// A sheet through a spline, thickened 3 mm to each side, cut out of a box with the tool grown by

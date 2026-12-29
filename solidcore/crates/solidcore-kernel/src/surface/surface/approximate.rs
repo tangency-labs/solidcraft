@@ -44,44 +44,45 @@
 //!   with any row outside the tolerance is subdivided further, and the search fails
 //!   (`SM_ERR`) when the last subdivision is still outside it (WR-726, #2507).
 //! - **Corner sides.** Upstream evaluates all four corners of a patch on `NL_LEFT`, the span
-//!   that starts at the parameter, so a patch's upper corners take the derivatives of the
-//!   patch past its knot. Where the surface is only `C0` across that knot (an offset of a
-//!   base with a knot of full multiplicity, or of one extended past its end) the patch then
-//!   ends on its neighbour's tangent, and its distance from the surface falls with the
-//!   width of the patch only, not with its fourth power: the passes halve it and the net
-//!   doubles until the last pass refuses it. Here each corner is evaluated on the patch's
-//!   own side (`NL_LEFT` at its lower end, `NL_RIGHT` at its upper), an offset surface with
-//!   its base on those sides ([`Surface::evaluate_on_sides_into`]).
+//!   that starts at the parameter, so a patch that ends on a knot line takes the point and
+//!   the derivatives past it. Where those jump across the line, by `step` and by `turn` per
+//!   width of the patch, the patch is `(t³ + 3 t² (1 - t)) step - t² (1 - t) turn` off at
+//!   `t`: the second part halves with the patch, the first never does. A smooth patch's
+//!   distance falls to a sixteenth. As the passes divide the two directions in turn, every
+//!   halving across the line comes with one of each span along it that is still off, and a
+//!   wall can take a million patches and minutes, or divide to the last pass and be refused.
+//!   So both jumps are read at the quarters of each span along a knot line before the first
+//!   pass (`needs_own_sides`). Where the step alone is above the tolerance and no halving the
+//!   passes can make lets the turn make up for it, or the halvings the jumps take come to more
+//!   than `MAX_PATCHES`, each corner is
+//!   evaluated on the patch's own side (`NL_LEFT` at its lower end, `NL_RIGHT` at its
+//!   upper), an offset surface with its base on those sides
+//!   ([`Surface::evaluate_on_sides_into`]), and the patches are joined as follows. Elsewhere
+//!   the fit is upstream's, also where the turn alone keeps it above the tolerance to the last
+//!   pass: read on its own sides the net keeps part of that turn as a kink, and of 188 walls made
+//!   from such nets 50 had a gap there, 0.0001 to 0.013 mm (#42947). The patch's own distance
+//!   from a smooth surface is not in this estimate: it can make up for a jump, or add to it.
 //! - **Joints.** Two patches that meet on a knot line share the control points on it, and
-//!   upstream keeps the ones written last, so its net lies on the side past the knot. Here
-//!   each shared corner is the centre of the smallest ball that holds what the patches
-//!   round it give ([`cad_geom::simple_shape::enclosing_ball`]) and the two points between
-//!   on a line are midway. Where the surface is continuous these agree; where it steps
-//!   across the line the net passes half the step from each side, and no continuous
-//!   surface is nearer to both. The promise is the one upstream's passes and its knot
-//!   removal add up to, the tolerance each: at every point read, a returned fit is at most
-//!   twice the tolerance from every side of the surface, or the fit is refused with the
-//!   place and the distance ([`SurfaceFailure::StepAtJoint`]). Read are the ends of every
-//!   patch edge (the corners, against the patches round them) and, on an edge along a
-//!   knot the root has at full multiplicity (where it may be only `C0`), every eighth
-//!   between, against both sides. Half a step above twice the tolerance there is refused
-//!   at once: no subdivision changes it. Half a step within it moves a sample of a patch
-//!   beside it by 27/64 of itself at most (a cubic's end point weighs that at 3/4), and
-//!   with a line at both ends of the patch by 7/16 (the other end weighs 1/64): at most
-//!   7/8 of the tolerance, 27/32 from one line. So the samples keep the tolerance, as
-//!   upstream, and a patch there divides until the rest of its distance is within what
-//!   that leaves. The accepted net is read on the root's lines only, at those eighths and
-//!   at the lines' corners, before the removal, which gets what that leaves of twice the
-//!   tolerance (the tolerance at most), and after it: farther than twice the tolerance is
-//!   refused, not divided further. These readings are samples, no bound between them.
-//!   `dAchievedTol`
-//!   of a returned fit is upstream's (the last pass's largest sample) or, where more, the
-//!   largest of these readings: it can be above the tolerance (upstream's net is the
-//!   whole step from one side there, unread).
-//!   A root above cubic brings no knots to the starter: its full knot is read once a pass
-//!   divides exactly there, and never where none does (at 1/3, say), so a step there goes
-//!   unread and the net may be farther from a side than twice the tolerance, as
-//!   upstream's is.
+//!   upstream keeps the ones written last, so its net lies on the side past the knot. Read
+//!   on their own sides the patches are joined midway: a corner at the centre of the
+//!   smallest ball that holds what the patches round it give
+//!   ([`cad_geom::simple_shape::enclosing_ball`]), the two points between at the mean. Where
+//!   the surface steps across the line no continuous surface is nearer to both sides. Every
+//!   point read (the corners, and on a line where the root has a knot of full multiplicity
+//!   the eighths between) is at most twice the tolerance from each side, what upstream's
+//!   passes and its knot removal add up to, or the fit is refused with the place and the
+//!   distance ([`SurfaceFailure::StepAtJoint`]), at once: no subdivision changes a step. The
+//!   accepted net is read there before the removal, which gets what that leaves of twice the
+//!   tolerance (the tolerance at most), and after it. These are samples, no bound between
+//!   them. `dAchievedTol` of a returned fit is upstream's (the last pass's largest sample)
+//!   or, where more, the largest of these readings, so it can be above the tolerance.
+//!   At a step the two sides' tangent planes differ by the turn that makes it, a kink that a
+//!   later offset of the net can refuse as a crease. At a patch corner on such a line a kink
+//!   within `SM_ANG_TOL_RAD` (more is a crease and stays) is turned out, half on each side,
+//!   about the line's direction there (`half_kink`). That moves the patch by 4/27 of its
+//!   length times half the kink at most, which the samples read with the rest. Between the
+//!   corners a rest of the kink is left where the turn changes along the patch edge, and at a
+//!   pole, where a corner has no direction across the line, all of it.
 //! - **Points that are no numbers.** A patch with a control point that is not finite, or a
 //!   side of a joint that is not, is refused
 //!   ([`SurfaceFailure::ApproximationPointNotFinite`]); upstream writes the point into the net
@@ -113,13 +114,17 @@
 
 use std::borrow::Cow;
 
+use cad_geom::vector::max_dimension;
+
 use crate::error::surface::SurfaceFailure;
 use crate::error::{Result, SolidError};
 use crate::geom::extent1d::Extent1d;
 use crate::geom::extent2d::Extent2d;
+use crate::geom::tol::ANG_TOL_RAD;
 use crate::geom::vector2d::Point2;
 use crate::geom::vector3d::{Point3, Vec3};
 use crate::kernel::Kernel;
+use crate::math::det::exp2;
 use crate::nurbs::b_spline_curve::{ControlPointForm, KnotType};
 use crate::nurbs::b_spline_surface::{
     BSplineSurface, BSplineSurfaceForm, CanonicalSurfaceData, SurfParamType,
@@ -206,9 +211,72 @@ fn all_finite<'a>(points: impl IntoIterator<Item = &'a Point3>) -> Result<()> {
     ))
 }
 
+/// The flags to read a point of a knot line (one of constant u when `along_v`) on the side
+/// `across` it and the side `along` it.
+fn on_sides(along_v: bool, across: Side, along: Side) -> EvaluateFlags {
+    let (u_side, v_side) = if along_v {
+        (across, along)
+    } else {
+        (along, across)
+    };
+    EvaluateFlags {
+        u_side,
+        v_side,
+        only_upper_half: false,
+        non_zero_tangents: false,
+    }
+}
+
 /// The point midway between `a` and `b`: `a` itself where they are equal.
 fn midway(a: Point3, b: Point3) -> Point3 {
     (a + b) * 0.5
+}
+
+/// The move of a control point, in units of `ε` of the largest coordinate of the three
+/// points at the joint, up to which a kink across it is taken for rounding (the coordinates'
+/// own, and that of the derivatives the control points are made from) and left as written.
+const KINK_ULPS: f64 = 64.0;
+
+/// How many patches the halvings that the jumps at the knots alone take may come to with both
+/// sides of a knot read past it, as upstream reads them; a surface that would need more is read
+/// on its own sides (the module's notes, "Corner sides"). The count is an estimate: each halving
+/// across a line is taken to come with one of the span along it, the patches it adds across the
+/// line are left out. A budget of work, not a tolerance, and no bound on the patches: a surface
+/// that needs dividing for its shape as well can take more.
+/// The control points of this many patches are 150 MB, and the pass that tests them, the knot
+/// removal and every offset of the result walk all of them.
+const MAX_PATCHES: usize = 1 << 19;
+
+/// How far a cubic patch that ends on a knot line is from the surface at its quarters, at
+/// most, when its end there is read past the line (the module's notes, "Corner sides"):
+/// `step` is how far the surface jumps across the line, `turn` how far its derivative does,
+/// times the patch's width. The last control point is `step` off and the one before it `step`
+/// less a third of `turn`: at `t` that is `(t³ + 3 t² (1 - t)) step - t² (1 - t) turn`.
+fn off_before_a_line(step: Vec3, turn: Vec3) -> f64 {
+    [(10.0, 3.0), (32.0, 8.0), (54.0, 9.0)]
+        .into_iter()
+        .map(|(s, t)| ((step * s - turn * t) / 64.0).length())
+        .fold(0.0, f64::max)
+}
+
+/// Half the angle by which the net turns across a knot line of the root at its control
+/// point `on`, about the line's direction `along` there (a unit vector) and signed about
+/// it: the angle between the planes through `along` that hold the control points `before`
+/// and `after`, either side of `on` across the line, which at a patch corner are the two
+/// sides' tangent planes (the module's notes, "Joints"). `None` where there is nothing to
+/// turn out: a side runs along the line there, the angle is above [`ANG_TOL_RAD`] (a
+/// crease), or turning it out would move no control point by more than [`KINK_ULPS`].
+fn half_kink(before: Point3, on: Point3, after: Point3, along: Vec3) -> Option<f64> {
+    let (la, ua) = (on - before).project_to_plane(along).length_and_unit()?;
+    let (lb, ub) = (after - on).project_to_plane(along).length_and_unit()?;
+    let kink = along.signed_unit_angle(ua, ub).ok()?;
+    let size = [before, on, after]
+        .map(|p| max_dimension(p.to_array()))
+        .into_iter()
+        .fold(0.0, f64::max);
+    let rounding = KINK_ULPS * f64::EPSILON * size;
+    let kinked = la.min(lb) > rounding && 0.5 * kink.abs() * la.max(lb) > rounding;
+    (kinked && kink.abs() <= ANG_TOL_RAD).then_some(0.5 * kink)
 }
 
 /// The result of [`Surface::approximate_surface`].
@@ -266,6 +334,7 @@ impl Surface {
             &mut achieved_tol,
             subdivision_level,
             just_copy_b_splines,
+            MAX_PATCHES,
         )?;
         Ok(ApproximatedSurface {
             surface,
@@ -296,6 +365,7 @@ impl Surface {
             &mut achieved_tol,
             subdivision_level,
             just_copy_b_splines,
+            MAX_PATCHES,
         ) {
             Ok(surface) => (surface, None),
             Err(e)
@@ -321,6 +391,7 @@ impl Surface {
         achieved_tol: &mut f64,
         subdivision_level: usize,
         just_copy_b_splines: bool,
+        budget: usize,
     ) -> Result<Option<Surface>> {
         const OP: &str = OP_APPROX;
 
@@ -398,6 +469,18 @@ impl Surface {
             })?
         };
 
+        // Process u- and v-direction for each subD level, so iterate to 2x SubD level.
+        let last_sub_d = subdivision_level
+            .checked_mul(2)
+            .and_then(|n| n.checked_add(1))
+            .ok_or_else(|| SolidError::invalid_input(OP, "subdivision level too large"))?;
+
+        // which side of the knots the patches are read on (the module's notes, "Corner sides")
+        let own_sides = self.needs_own_sides(k, &approx_surf, approx_tol_3d, last_sub_d, budget)?;
+        if !own_sides {
+            c0_lines = [Vec::new(), Vec::new()];
+        }
+
         // specify the control point form
         let form = if approx_surf.is_rational() {
             ControlPointForm::EuclideanRational
@@ -407,11 +490,6 @@ impl Surface {
         let mut more_knots: Vec<f64> = Vec::new();
         let mut testing_u_dir = false; // We'll toggle this each big iteration.
 
-        // Process u- and v-direction for each subD level, so iterate to 2x SubD level.
-        let last_sub_d = subdivision_level
-            .checked_mul(2)
-            .and_then(|n| n.checked_add(1))
-            .ok_or_else(|| SolidError::invalid_input(OP, "subdivision level too large"))?;
         for sub_d in 0..=last_sub_d {
             testing_u_dir = !testing_u_dir; // Toggle
 
@@ -479,10 +557,7 @@ impl Surface {
             // Joints: `beside` is the upper u column of each patch of the last column of
             // patches, `column` the same of this one, `below` the upper v row of the patch
             // before in this column.
-            // `joints` holds the largest step at the corners, `on_lines` the largest read
-            // between them.
             let mut joints = Joints::default();
-            let mut on_lines = Joints::default();
             let [u_lines, v_lines] = &c0_lines;
             let mut beside: Vec<[Point3; 4]> = Vec::new();
             let mut column: Vec<[Point3; 4]> = Vec::new();
@@ -497,21 +572,21 @@ impl Surface {
                     let dom = Extent2d::from_points(Point2::new(u0, v0), Point2::new(u1, v1));
 
                     // build cubic bezier approximation to this curve
-                    let mut cb = self.compute_cubic_bezier_approx(k, &dom)?;
+                    let mut cb = self.bezier_patch(k, &dom, own_sides)?;
 
                     // join it to the patches before it, across u and across v
                     let own = cb.points;
                     let [own0, own1, own2, own3] = own;
-                    let across_u = if iu > 0 {
+                    let across_u = if own_sides && iu > 0 {
                         beside.get(iv).copied()
                     } else {
                         None
                     };
                     let diagonal = match iv.checked_sub(1) {
-                        Some(before) if iu > 0 => beside.get(before).map(|c| c[3]),
+                        Some(before) if own_sides && iu > 0 => beside.get(before).map(|c| c[3]),
                         _ => None,
                     };
-                    {
+                    if own_sides {
                         let p = &mut cb.points;
                         // the corner at the patch's lower ends: every patch round it is built
                         let round = [across_u.map(|c| c[0]), below.map(|r| r[0]), diagonal];
@@ -533,38 +608,19 @@ impl Surface {
                             p[0][3] = joints.join(&[own0[3], r[3]], Point2::new(u1, v0));
                         }
                     }
-                    // the joint lines at the patch's lower ends: the step at their ends from
-                    // the patches' corners, and at the eighths between on a line of the root
-                    let lower_u = across_u.map(|c| [[own0[0], c[0]], [own3[0], c[3]]]);
-                    let lower_v = below.map(|r| [[own0[0], r[0]], [own0[3], r[3]]]);
                     column.push([own0[3], own1[3], own2[3], own3[3]]);
-                    below = Some(own3);
-                    for (along_v, ends) in [(true, lower_u), (false, lower_v)] {
-                        let Some([first, last]) = ends else {
-                            continue;
-                        };
-                        let at = |t: f64| {
-                            if along_v {
+                    below = own_sides.then_some(own3);
+                    // the step between the corners, on a line of the root at the patch's
+                    // lower ends
+                    for (along_v, on_line) in [(true, on_u_line), (false, v_lines.contains(&v0))] {
+                        for i in (1..PARTS).filter(|_| on_line) {
+                            let t = f64::from(i) / f64::from(PARTS);
+                            let uv = if along_v {
                                 Point2::new(u0, v0 + t * (v1 - v0))
                             } else {
                                 Point2::new(u0 + t * (u1 - u0), v0)
-                            }
-                        };
-                        let mut here = Joints::default();
-                        here.join(&first, at(0.0));
-                        here.join(&last, at(1.0));
-                        if if along_v {
-                            on_u_line
-                        } else {
-                            v_lines.contains(&v0)
-                        } {
-                            for i in 1..PARTS {
-                                let uv = at(f64::from(i) / f64::from(PARTS));
-                                here.join(&self.sides_at(k, uv, along_v, &[Side::Left])?, uv);
-                            }
-                        }
-                        if here.off > on_lines.off {
-                            on_lines = here;
+                            };
+                            joints.join(&self.sides_at(k, uv, along_v, &[Side::Left])?, uv);
                         }
                     }
 
@@ -609,6 +665,56 @@ impl Surface {
                 std::mem::swap(&mut beside, &mut column);
             } // end iter every U patch
 
+            // Joints: a kink across a line of the root within the angle tolerance is
+            // turned out of the net (the module's notes), the lines of u, then of v. At
+            // each patch corner on the line the two sides' control points, and those of
+            // the rows next to it, are turned about the line's direction there by half the
+            // kink each.
+            for (along_v, lines, knots, rows) in [
+                (true, u_lines, &u_knots, num_ctrl_v),
+                (false, v_lines, &v_knots, num_ctrl_u),
+            ] {
+                for (i, at) in knots.iter().enumerate().skip(1) {
+                    if i + 1 == knots.len() || !lines.contains(at) {
+                        continue;
+                    }
+                    let c = 3 * i;
+                    let ix = |c: usize, r: usize| if along_v { (c, r) } else { (r, c) };
+                    for r in (0..rows).step_by(3) {
+                        let (below, above) =
+                            (r.saturating_sub(1), (r + 1).min(rows.saturating_sub(1)));
+                        let read = |c: usize, r: usize| -> Result<Point3> {
+                            let (iu, iv) = ix(c, r);
+                            Ok(edit.control_point(form, iu, iv)?.0)
+                        };
+                        let Some((_, along)) =
+                            (read(c, above)? - read(c, below)?).length_and_unit()
+                        else {
+                            continue;
+                        };
+                        let Some(half) =
+                            half_kink(read(c - 1, r)?, read(c, r)?, read(c + 1, r)?, along)
+                        else {
+                            continue;
+                        };
+                        let mut turned = Vec::with_capacity(3);
+                        for row in below..=above {
+                            let on = read(c, row)?;
+                            let before =
+                                on - (on - read(c - 1, row)?).rotate_vec_about_axis(along, half);
+                            let after =
+                                on + (read(c + 1, row)? - on).rotate_vec_about_axis(along, -half);
+                            turned.push((row, before, after));
+                        }
+                        for (row, before, after) in turned {
+                            let ((bu, bv), (au, av)) = (ix(c - 1, row), ix(c + 1, row));
+                            edit.set_control_point(form, bu, bv, before, 1.0)?;
+                            edit.set_control_point(form, au, av, after, 1.0)?;
+                        }
+                    }
+                }
+            }
+
             // Test the accuracy of this control polygon approx surface.
             // If good enough then we can stop here.
 
@@ -617,20 +723,15 @@ impl Surface {
             let fraction = (num_between + 1) as f64;
             // Joints: a step that would put the net farther than twice the tolerance from
             // its sides is refused (the module's notes)
-            let step = if joints.off > on_lines.off {
-                joints
-            } else {
-                on_lines
-            };
-            *achieved_tol = step.off;
-            if step.off > 2.0 * approx_tol_3d {
+            *achieved_tol = joints.off;
+            if joints.off > 2.0 * approx_tol_3d {
                 return Err(SolidError::surface(
                     OP,
                     SurfaceFailure::StepAtJoint {
-                        off: step.off,
+                        off: joints.off,
                         limit: 2.0 * approx_tol_3d,
-                        u: step.u,
-                        v: step.v,
+                        u: joints.u,
+                        v: joints.v,
                     },
                 ));
             }
@@ -790,6 +891,86 @@ impl Surface {
         ))
     }
 
+    /// Whether the passes over `starter`'s patches, with both sides of a knot read past it
+    /// (the module's notes, "Corner sides"), would never come within the tolerance for a step
+    /// at a knot, or need more than `budget` patches, by estimate, for the jumps at the knots alone: read
+    /// from how the surface and its derivative jump across each knot line at the quarters of
+    /// its spans, before anything is fitted. The passes are 0 to `last_sub_d`: the even ones
+    /// halve across the lines of u, the odd ones across those of v, the last none.
+    fn needs_own_sides(
+        &self,
+        k: &Kernel,
+        starter: &BSplineSurface,
+        approx_tol_3d: f64,
+        last_sub_d: usize,
+        budget: usize,
+    ) -> Result<bool> {
+        let (u_knots, _) = starter.knots(SurfParamType::U, None)?;
+        let (v_knots, _) = starter.knots(SurfParamType::V, None)?;
+        let most_v = last_sub_d / 2;
+        let most_u = last_sub_d - most_v;
+        let mut divided = 1.0;
+        for (along_v, across, along, most) in [
+            (true, &u_knots, &v_knots, most_u),
+            (false, &v_knots, &u_knots, most_v),
+        ] {
+            let mut spans = 0.0;
+            for span in along.windows(2) {
+                let &[a, b] = span else { continue };
+                // the halvings of the patches before the lines along this span, at most: each
+                // comes with one of the span
+                let mut halvings = 0;
+                for w in across.windows(3) {
+                    let &[before, at, _] = w else { continue };
+                    let mut jumps = [[Vec3::ZERO; 2]; 3];
+                    for (t, jump) in [0.25, 0.5, 0.75].into_iter().zip(&mut jumps) {
+                        let along = a + t * (b - a);
+                        let uv = if along_v {
+                            Point2::new(at, along)
+                        } else {
+                            Point2::new(along, at)
+                        };
+                        let [step, turn] = self.jumps_across(k, uv, along_v)?;
+                        *jump = [step, turn * (at - before)];
+                    }
+                    let off = |&[step, turn]: &[Vec3; 2], n: usize| {
+                        off_before_a_line(step, turn * exp2(-(n as f64)))
+                    };
+                    // the step alone is above the tolerance, and the derivative's part never
+                    // makes up for it
+                    let never = |jump: &[Vec3; 2]| {
+                        off_before_a_line(jump[0], Vec3::ZERO) > approx_tol_3d
+                            && (0..=most).all(|n| off(jump, n) > approx_tol_3d)
+                    };
+                    if jumps.iter().any(never) {
+                        return Ok(true);
+                    }
+                    let needed = (0..most_v)
+                        .find(|&n| jumps.iter().all(|jump| off(jump, n) <= approx_tol_3d));
+                    halvings = halvings.max(needed.unwrap_or(most_v));
+                }
+                spans += exp2(halvings as f64);
+            }
+            divided *= spans;
+        }
+        Ok(divided > budget as f64)
+    }
+
+    /// The surface's point and its first derivative across a knot line at `uv`, a point of
+    /// the line (along v, or along u): past the line less before it.
+    fn jumps_across(&self, k: &Kernel, uv: Point2, along_v: bool) -> Result<[Vec3; 2]> {
+        let mut sides = [[Vec3::ZERO; 2]; 2];
+        for (side, read) in [Side::Left, Side::Right].into_iter().zip(&mut sides) {
+            let flags = on_sides(along_v, side, Side::Left);
+            let mut ds = [Vec3::UNDEF; 4];
+            self.evaluate_on_sides_into(k, uv, 1, 1, flags, &mut ds)?;
+            let [point, dv, du, _] = ds;
+            *read = [point, if along_v { du } else { dv }];
+        }
+        let [[p_past, d_past], [p_before, d_before]] = sides;
+        Ok([p_past - p_before, d_past - d_before])
+    }
+
     /// Where `net` is farthest from a side of this surface on `lines` (the module's notes,
     /// "Joints"): read at every eighth of each span between `knots` (`[u's, v's]`) along
     /// each of `lines` that is among the knots, from both sides of the line (from all four
@@ -852,17 +1033,7 @@ impl Surface {
         let mut sides = Vec::new();
         for across in [Side::Left, Side::Right] {
             for &along in alongs {
-                let (u_side, v_side) = if along_v {
-                    (across, along)
-                } else {
-                    (along, across)
-                };
-                let flags = EvaluateFlags {
-                    u_side,
-                    v_side,
-                    only_upper_half: false,
-                    non_zero_tangents: false,
-                };
+                let flags = on_sides(along_v, across, along);
                 let mut side = Point3::ZERO;
                 self.evaluate_on_sides_into(k, uv, 0, 0, flags, core::slice::from_mut(&mut side))?;
                 sides.push(side);
@@ -874,9 +1045,7 @@ impl Surface {
 
     /// The bicubic Bezier patch over `uv_domain` from this surface's positions, first
     /// derivatives and twists at the domain's corners, scaled to the domain
-    /// (`ComputeCubicBezierApprox`). Each corner is read on the domain's own side of it
-    /// (the module's notes, "Corner sides"): at a knot across which the surface is only
-    /// `C0`, the patch ends on the tangent of its own span.
+    /// (`ComputeCubicBezierApprox`), every corner on the span that starts there.
     ///
     /// # Errors
     ///
@@ -886,10 +1055,22 @@ impl Surface {
         k: &Kernel,
         uv_domain: &Extent2d,
     ) -> Result<CubicBezierSurface> {
-        // exact tangent values, each corner on the domain's side of it: the span that
-        // starts at a lower end, the span that ends at an upper end
+        self.bezier_patch(k, uv_domain, false)
+    }
+
+    /// [`Self::compute_cubic_bezier_approx`], or with `own_sides` each corner on the domain's
+    /// own side of it (the module's notes, "Corner sides"): at a knot across which the surface
+    /// is only `C0`, the patch ends on the tangent of its own span.
+    fn bezier_patch(
+        &self,
+        k: &Kernel,
+        uv_domain: &Extent2d,
+        own_sides: bool,
+    ) -> Result<CubicBezierSurface> {
+        // exact tangent values: the span that starts at a lower end, and at an upper end
+        // that one too or the span that ends there
         let lower = Side::Left;
-        let upper = Side::Right;
+        let upper = if own_sides { Side::Right } else { Side::Left };
         let size = uv_domain.size();
         // `SmVector3d sMat[2][2]`: SM_UNDEF_DOUBLE at first (its members' default
         // initializers), then what each corner's evaluation writes; an entry an
@@ -903,7 +1084,11 @@ impl Surface {
                 only_upper_half: false,
                 non_zero_tangents: false,
             };
-            self.evaluate_on_sides_into(k, uv, 1, 1, flags, &mut s_mat)?;
+            if own_sides {
+                self.evaluate_on_sides_into(k, uv, 1, 1, flags, &mut s_mat)?;
+            } else {
+                self.evaluate_into(k, uv, 1, 1, flags, &mut s_mat)?;
+            }
             let [d00, d01, d10, d11] = s_mat;
             Ok([[d00, d01], [d10, d11]])
         };
@@ -1179,6 +1364,20 @@ mod tests {
     use crate::surface::cone::Cone;
     use crate::surface::offset_surface::OffsetSurface;
 
+    impl Surface {
+        /// The fit read on its own sides whatever its size (a budget no net keeps): the
+        /// joints' tests are on nets far below the budget.
+        fn fit_on_own_sides(&self, k: &Kernel, tol: f64, level: usize) -> ApproximatedSurface {
+            let mut achieved_tol = -1.0;
+            let fit = self.approximate_surface_impl(k, tol, &mut achieved_tol, level, false, 0);
+            ApproximatedSurface {
+                achieved_tol,
+                failure: fit.as_ref().err().cloned(),
+                surface: fit.ok().flatten(),
+            }
+        }
+    }
+
     fn kernel() -> Kernel {
         Kernel::default()
     }
@@ -1411,23 +1610,29 @@ mod tests {
         assert!(r.achieved_tol > tol, "{}", r.achieved_tol);
     }
 
-    /// A sheet of two flat pieces through the points `(x, z)`, over `y` in `[0, 1]`, that
-    /// meet along `u = 0.5`: degree 1 each way, so the joint is a knot of full
-    /// multiplicity (`C0`).
-    fn hinge(xz: [(f64, f64); 3]) -> BSplineSurface {
-        let pts: Vec<Point3> = xz
-            .iter()
-            .flat_map(|&(x, z)| [Point3::new(x, 0.0, z), Point3::new(x, 1.0, z)])
-            .collect();
+    /// A sheet over [0, 1]^2 of the control points `pts`, along v first: of degree `v_degree`
+    /// along v and 1 along u, with the knot 0.5 where `joints` (`[u, v]`) says so, of full
+    /// multiplicity (`C0`) as the degree is 1 there.
+    fn sheet(v_degree: usize, joints: [bool; 2], pts: &[Point3]) -> BSplineSurface {
+        let knots = |joint: bool, degree: usize| {
+            let (mut at, mut m) = (vec![0.0, 1.0], vec![degree + 1; 2]);
+            if joint {
+                at.insert(1, 0.5);
+                m.insert(1, 1);
+            }
+            (at, m)
+        };
+        let [(u_knots, u_mult), (v_knots, v_mult)] =
+            [knots(joints[0], 1), knots(joints[1], v_degree)];
         BSplineSurface::create_canonical(&CanonicalSurfaceData {
             u_degree: 1,
-            v_degree: 1,
-            control_points: &pts,
+            v_degree,
+            control_points: pts,
             form: BSplineSurfaceForm::Unspecified,
-            u_multiplicities: &[2, 1, 2],
-            v_multiplicities: &[2, 2],
-            u_knots: &[0.0, 0.5, 1.0],
-            v_knots: &[0.0, 1.0],
+            u_multiplicities: &u_mult,
+            v_multiplicities: &v_mult,
+            u_knots: &u_knots,
+            v_knots: &v_knots,
             knot_type: KnotType::Unspecified,
             weights: None,
             uv_domain: None,
@@ -1435,50 +1640,257 @@ mod tests {
         .unwrap()
     }
 
+    fn offset(base: BSplineSurface, d: f64) -> Surface {
+        let k = kernel();
+        Surface::from(OffsetSurface::new(&k, d, Surface::from(base), true, 0).unwrap())
+    }
+
+    /// The net of a fit.
+    fn net(fit: &Surface) -> &BSplineSurface {
+        let SurfaceKind::BSpline(net) = fit.kind() else {
+            panic!("not a B-spline");
+        };
+        net
+    }
+
+    /// How many control points the net of `fit` has along u and v.
+    fn points(fit: &Surface) -> [usize; 2] {
+        [SurfParamType::U, SurfParamType::V].map(|param| net(fit).number_control_points(param))
+    }
+
+    /// A sheet of two flat pieces from the points `at` to those 1 on along y, that meet along
+    /// `u = 0.5`.
+    fn hinge(at: [Point3; 3]) -> BSplineSurface {
+        let pts = at.map(|p| [p, p + Vec3::new(0.0, 1.0, 0.0)]);
+        sheet(1, [true, false], pts.as_flattened())
+    }
+
     /// The [`hinge`] with its second piece turned up by `turn` about the joint. The first
     /// piece runs from `x = 0` to `1` and the second 3 on from there: the parameter runs at
     /// 2 before the joint and at 6 after it. Offset by `d`.
     fn offset_hinge(turn: f64, d: f64) -> Surface {
         let (c, s) = (det::cos(turn), det::sin(turn));
-        let sheet = hinge([(0.0, 0.0), (1.0, 0.0), (1.0 + 3.0 * c, 3.0 * s)]);
-        let k = kernel();
-        Surface::from(OffsetSurface::new(&k, d, Surface::from(sheet), true, 0).unwrap())
+        let far = Point3::new(1.0 + 3.0 * c, 0.0, 3.0 * s);
+        offset(hinge([Point3::ZERO, Point3::new(1.0, 0.0, 0.0), far]), d)
     }
 
     #[test]
-    fn a_smooth_joint_where_the_parameter_changes_pace_fits_in_the_first_pass() {
-        // The flat hinge (no turn): its offset by 0.5 is the plane half a unit off, with
-        // x(u) = 2 u before the joint and 1 + 6 (u - 0.5) after it. A cubic patch holds
-        // each piece exactly once it ends on its own tangent. Read on the span past the
-        // knot, as upstream does, the patch before the joint ends on the tangent 6 where
-        // its own is 2: over its width 0.5 that puts it (6 - 2) * 0.5 * (3/4)^2 * (1/4) =
-        // 0.28125 off at three quarters, and half of that with every halving of its width:
-        // not within 1e-3 by the last pass of level 3 (a patch 1/32 wide is 4 / 32 *
-        // (1/4)^2 * (3/4) = 0.005859375 off at its first quarter already).
+    fn flat_pieces_that_meet_at_a_joint_fit_in_the_first_pass() {
+        // Two flat sheets, so their offsets by 0.5 are the plane half a unit off, and a cubic
+        // patch holds each piece exactly once it ends on its own tangent.
+        // The first runs at 2 before the joint and at 6 after it. Read on the span past the
+        // knot, as upstream does, the patch before the joint ends on the tangent 6 where its
+        // own is 2: over its width 0.5 that puts it (6 - 2) * 0.5 * (3/4)^2 * (1/4) = 0.28125
+        // off at three quarters, and half of that with every halving of its width: not within
+        // 1e-3 by the last pass of level 3 (a patch 1/32 wide is 4 / 32 * (1/4)^2 * (3/4) =
+        // 0.005859375 off at its first quarter already).
+        // The lines of constant y of the second turn at the joint, in the sheet: after it they
+        // run on along (1, 0.005, 0), less than the angle tolerance off those before it. The
+        // tangent planes are one, so there is no kink to turn out. (Turned onto one direction
+        // the control points next to the joint would move by 0.0025 of their distance 1/3.)
+        let k = kernel();
+        for (far, shift, tol) in [(4.0, 0.0, 1e-3), (2.0, 0.005, 1e-5)] {
+            let at = [(0.0, 0.0), (1.0, 0.0), (far, shift)].map(|(x, y)| Point3::new(x, y, 0.0));
+            let r = offset(hinge(at), 0.5).fit_on_own_sides(&k, tol, 3);
+            assert_eq!(r.failure, None);
+            assert!(
+                r.achieved_tol >= 0.0 && r.achieved_tol < 1e-12,
+                "{}",
+                r.achieved_tol
+            );
+            let s = r.surface.unwrap();
+            // the two cubic pieces and the joint between them, which the removal keeps:
+            // 3 + 3 + 1 points along u, one piece along v
+            assert_eq!(points(&s), [7, 4]);
+            for (u, x, y) in [
+                (0.25, 0.5, 0.3),
+                (0.5, 1.0, 0.3),
+                (0.75, 0.5 * (1.0 + far), 0.3 + 0.5 * shift),
+            ] {
+                let p = s.evaluate_point(&k, Point2::new(u, 0.3)).unwrap();
+                assert!((p.x - x).abs() < 1e-12, "x({u}) = {}", p.x);
+                assert!((p.y - y).abs() < 1e-12, "y({u}) = {}", p.y);
+                assert!((p.z.abs() - 0.5).abs() < 1e-12, "z({u}) = {}", p.z);
+            }
+        }
+    }
+
+    /// The fit's first derivatives along u and v at `uv` on a joint (one of constant u when
+    /// `along_v`), before it and after it.
+    fn at_the_joint(fit: &Surface, uv: Point2, along_v: bool) -> [[Vec3; 2]; 2] {
+        [Side::Right, Side::Left].map(|side| {
+            let flags = on_sides(along_v, side, Side::Left);
+            let mut d = [Vec3::UNDEF; 4];
+            fit.evaluate_on_sides_into(&kernel(), uv, 1, 1, flags, &mut d)
+                .unwrap();
+            [d[2], d[1]]
+        })
+    }
+
+    #[test]
+    fn a_surface_is_read_on_its_own_sides_where_upstreams_reading_needs_more_than_the_budget() {
+        // The flat hinge above: its two patches are 0.5 wide and the derivative goes from 2 to
+        // 6 at the joint, which puts the patch before it 9/64 * 0.5 * 4 = 0.28125 off. Within
+        // 1e-3 that is after 9 halvings (0.28125 / 512 = 5.5e-4), and each comes with one of
+        // the span along the joint: 2 * 2^9 = 1024 patches. With 3 levels of subdivision
+        // there are 3 halvings: 2 * 2^3 = 16.
         let k = kernel();
         let off = offset_hinge(0.0, 0.5);
+        let root = off.root_surface(&k).unwrap().unwrap();
+        for (level, patches) in [(12, 1024), (3, 16)] {
+            let own = |budget| {
+                off.needs_own_sides(&k, &root, 1e-3, 2 * level + 1, budget)
+                    .unwrap()
+            };
+            assert!(own(patches - 1), "level {level}");
+            assert!(!own(patches), "level {level}");
+        }
+        // Turned by 1e-3 and offset by 0.5 one way or the other the sides are also 5e-4 apart,
+        // of which 27/32 = 4.2e-4 stay above 2e-4: upstream's reading never gets there. The
+        // other way that is against the derivative's part, 0.28125 / 2^10 = 2.7e-4 after 10
+        // halvings, and the patch is within 2e-4 there: 2 * 2^10 = 2048.
+        let mut read = [0.5, -0.5].map(|d| {
+            let off = offset_hinge(1e-3, d);
+            let root = off.root_surface(&k).unwrap().unwrap();
+            [2047, 2048, usize::MAX]
+                .map(|budget| off.needs_own_sides(&k, &root, 2e-4, 25, budget).unwrap())
+        });
+        read.sort_unstable();
+        assert_eq!(read, [[true, false, false], [true, true, true]]);
+        // The far column's first point lifted by 1.25e-3 and the offset 2: the sides are
+        // 2 * 1.25e-3 (1 - v)^3 apart, of which 27/32 stay: 8.9e-4 at a quarter of the span,
+        // 2.6e-4 at the half. One quarter above the tolerance is enough.
+        let lifted = offset_hinge_lifted(0, 1.25e-3, 2.0);
+        let root = lifted.root_surface(&k).unwrap().unwrap();
+        let read = [5e-4, 1e-3].map(|tol| lifted.needs_own_sides(&k, &root, tol, 25, usize::MAX));
+        assert_eq!(read.map(Result::unwrap), [true, false]);
+        // within the budget it is read as upstream, and ends outside the tolerance
         let r = off
             .approximate_surface_ignoring_status(&k, 1e-3, 3, false)
             .unwrap();
-        assert_eq!(r.failure, None);
+        let refused = r.failure.unwrap();
         assert!(
-            r.achieved_tol >= 0.0 && r.achieved_tol < 1e-12,
-            "{}",
-            r.achieved_tol
+            matches!(
+                refused.surface_failure(),
+                Some(SurfaceFailure::ApproximationNotConverged { .. })
+            ),
+            "{refused}"
         );
-        let s = r.surface.unwrap();
-        let SurfaceKind::BSpline(b) = s.kind() else {
-            panic!("not a B-spline");
+    }
+
+    #[test]
+    fn a_line_of_v_is_halved_once_less_than_a_line_of_u() {
+        // The hinge turned by 1e-3 and offset by 0.5 to one side is within 2e-4 after 10
+        // halvings and not before (the half: 32/64 of the step 5e-4 less 8/64 of the
+        // derivative's 2 / 2^n, 2.4e-4 after 9). Subdivided 9 times the passes halve across a
+        // line of u 10 times and across one of v 9 times. With u and v swapped the normal turns
+        // over, so the offset is by the other sign.
+        let k = kernel();
+        let far = Point3::new(1.0 + 3.0 * det::cos(1e-3), 0.0, 3.0 * det::sin(1e-3));
+        let at = [Point3::ZERO, Point3::new(1.0, 0.0, 0.0), far];
+        let along_u = [0.0, 1.0].map(|y| at.map(|p| p + Vec3::new(0.0, y, 0.0)));
+        let along_u = sheet(1, [false, true], along_u.as_flattened());
+        let never = |off: Surface, level: usize| {
+            let root = off.root_surface(&k).unwrap().unwrap();
+            off.needs_own_sides(&k, &root, 2e-4, 2 * level + 1, usize::MAX)
+                .unwrap()
         };
-        // the two cubic pieces and the joint between them, which no tolerance of 1e-3
-        // removes (the pace changes there): 3 + 3 + 1 points along u, one piece along v
-        assert_eq!(b.number_control_points(SurfParamType::U), 7);
-        assert_eq!(b.number_control_points(SurfParamType::V), 4);
-        for (u, x) in [(0.25, 0.5), (0.5, 1.0), (0.75, 2.5)] {
-            let p = s.evaluate_point(&k, Point2::new(u, 0.3)).unwrap();
-            assert!((p.x - x).abs() < 1e-12, "x({u}) = {}", p.x);
-            assert!((p.y - 0.3).abs() < 1e-12, "y({u}) = {}", p.y);
-            assert!((p.z.abs() - 0.5).abs() < 1e-12, "z({u}) = {}", p.z);
+        let d = if never(offset(hinge(at), 0.5), 12) {
+            -0.5
+        } else {
+            0.5
+        };
+        let read = [8, 9, 10].map(|level| {
+            [
+                never(offset(hinge(at), d), level),
+                never(offset(along_u.clone(), -d), level),
+            ]
+        });
+        assert_eq!(read, [[true, true], [false, true], [false, false]]);
+    }
+
+    #[test]
+    fn a_joint_turned_within_the_angle_tolerance_is_fitted_without_a_kink() {
+        // The hinge turned by 1e-3 and offset by 0.5: the offset's sides are 2 * 0.5 *
+        // sin(5e-4) apart at the joint, half of that, 2.5e-4, within the tolerance 1e-3.
+        // Each patch ends on its own side's tangent, which would leave the net a crease
+        // of the turn; with half of it turned out of each both run the same way there, each at
+        // its own pace: 2 before the joint and 6 after it, but for what the joint's point
+        // is from each side's end, half the step, over a third of the patch's width 0.5.
+        let k = kernel();
+        let (turn, d, tol) = (1e-3_f64, 0.5_f64, 1e-3_f64);
+        let half = d * det::sin(0.5 * turn);
+        let r = offset_hinge(turn, d).fit_on_own_sides(&k, tol, 3);
+        assert_eq!(r.failure, None);
+        let fit = r.surface.unwrap();
+        for y in [0.0, 0.4, 1.0] {
+            let [[before, _], [after, _]] = at_the_joint(&fit, Point2::new(0.5, y), true);
+            let (pace_before, pace_after) = (before.length(), after.length());
+            let sin = before.cross(after).length() / (pace_before * pace_after);
+            assert!(sin <= 1e-12, "y = {y}: the sides turn by {sin}");
+            assert!(before.dot(after) > 0.0);
+            assert!((pace_before - 2.0).abs() <= 6.0 * half, "{pace_before}");
+            assert!((pace_after - 6.0).abs() <= 6.0 * half, "{pace_after}");
+        }
+    }
+
+    #[test]
+    fn the_kink_at_a_joint_is_the_turn_about_its_line_within_the_angle_tolerance() {
+        // a control point 1 before the joint's and one 3 after it, the line along y
+        let half = |after: Point3| {
+            let before = Point3::new(-1.0, 0.0, 0.0);
+            half_kink(before, Point3::ZERO, after, Vec3::new(0.0, 1.0, 0.0))
+        };
+        let up = |turn: f64| Point3::new(3.0 * det::cos(turn), 0.0, 3.0 * det::sin(turn));
+        // up out of the plane is about -y; half a degree is 0.0087266
+        for turn in [0.0087, -0.0087, 1e-6] {
+            let got = half(up(turn)).unwrap();
+            assert!((got + 0.5 * turn).abs() <= 1e-15, "{turn}: {got}");
+        }
+        assert_eq!(half(up(0.0088)), None);
+        // turned in the plane only
+        assert_eq!(half(Point3::new(3.0, 0.02, 0.0)), None);
+        // moved by 0.5 * 3 * turn, against 64 ε of 3: rounding below a turn of 2.8e-14
+        assert_eq!(half(up(1e-14)), None);
+        assert!(half(up(1e-13)).is_some());
+        // a side that runs along the line, as at a pole
+        assert_eq!(half(Point3::new(0.0, 1.0, 0.0)), None);
+        assert_eq!(half(Point3::ZERO), None);
+    }
+
+    /// Four flat pieces, z = -(a |x - 1| + b |y - 1|) over [0, `far`]^2 with the knot 0.5 at 1
+    /// both ways, offset by `d`.
+    fn offset_roof(a: f64, b: f64, far: f64, d: f64) -> Surface {
+        let pts = [0.0, 1.0, far].map(|x: f64| {
+            [0.0, 1.0, far]
+                .map(|y: f64| Point3::new(x, y, -(a * (x - 1.0).abs() + b * (y - 1.0).abs())))
+        });
+        offset(sheet(1, [true, true], pts.as_flattened()), d)
+    }
+
+    #[test]
+    fn joints_that_cross_are_both_fitted_without_a_kink() {
+        // A roof with turns of 2 a and 2 b, within the angle tolerance, and the pace goes
+        // from 2 to 6 at each joint, so no knot is removed. Offset by 0.5 the four points at
+        // the middle are at most sqrt(a^2 + b^2) from their centre, within the tolerance.
+        let r = offset_roof(2e-3, 1e-3, 4.0, 0.5).fit_on_own_sides(&kernel(), 1e-2, 3);
+        assert_eq!(r.failure, None);
+        let fit = r.surface.unwrap();
+        assert_eq!(points(&fit), [7, 7]);
+        // the turn between the normals on the two sides of a joint
+        let kink = |uv: Point2, along_v: bool| {
+            let [n, m] = at_the_joint(&fit, uv, along_v).map(|[du, dv]| du.cross(dv));
+            n.cross(m).length() / (n.length() * m.length())
+        };
+        // nothing at the corners, and between them 1.7e-9 at most (measured) of the turns of
+        // 4e-3 and 2e-3
+        for t in [0.0, 0.2, 0.5, 0.8, 1.0] {
+            let across_u = kink(Point2::new(0.5, t), true);
+            let across_v = kink(Point2::new(t, 0.5), false);
+            assert!(
+                across_u <= 5e-9 && across_v <= 5e-9,
+                "{across_u:e} {across_v:e} at {t}"
+            );
         }
     }
 
@@ -1516,9 +1928,7 @@ mod tests {
         // on the joint, the same at every subdivision level
         let tol = half / 2.002;
         for level in [0, 5] {
-            let r = off
-                .approximate_surface_ignoring_status(&k, tol, level, false)
-                .unwrap();
+            let r = off.fit_on_own_sides(&k, tol, level);
             assert!(r.surface.is_none());
             let failure = r.failure.unwrap();
             let Some(&SurfaceFailure::StepAtJoint {
@@ -1540,8 +1950,8 @@ mod tests {
                 r.achieved_tol
             );
         }
-        // and as an error for a caller that reads the status
-        let e = off.approximate_surface(&k, tol, 5, false).unwrap_err();
+        // and in words
+        let e = off.fit_on_own_sides(&k, tol, 5).failure.unwrap();
         assert!(
             e.to_string()
                 .contains("the surface steps at (u, v) = (5e-1, "),
@@ -1563,9 +1973,7 @@ mod tests {
         // a step.
         for tol in [half * 1.001 / 2.0, half / 1.001] {
             let left = tol.min(2.0 * tol - half);
-            let r = off
-                .approximate_surface_ignoring_status(&k, tol, 3, false)
-                .unwrap();
+            let r = off.fit_on_own_sides(&k, tol, 3);
             assert_eq!(r.failure, None, "{tol}");
             assert!(
                 r.achieved_tol >= half * (1.0 - 1e-9) && r.achieved_tol <= half + left,
@@ -1573,11 +1981,7 @@ mod tests {
                 r.achieved_tol
             );
             let s = r.surface.unwrap();
-            let SurfaceKind::BSpline(b) = s.kind() else {
-                panic!("not a B-spline");
-            };
-            assert_eq!(b.number_control_points(SurfParamType::U), 7);
-            assert_eq!(b.number_control_points(SurfParamType::V), 4);
+            assert_eq!(points(&s), [7, 4]);
             for y in [0.0, 0.3, 1.0] {
                 let p = s.evaluate_point(&k, Point2::new(0.5, y)).unwrap();
                 for side in hinge_sides(&off, turn, d, y) {
@@ -1611,7 +2015,7 @@ mod tests {
         let step = 2.0 * d * det::sin(0.5 * turn);
         let off = offset_hinge(turn, d);
         for side in hinge_sides(&off, turn, d, 0.0) {
-            let net = hinge([(0.0, side.z), (side.x, side.z), (4.0, side.z)]);
+            let net = hinge([0.0, side.x, 4.0].map(|x| Point3::new(x, 0.0, side.z)));
             let far = off
                 .farthest_on_lines(
                     &kernel(),
@@ -1637,35 +2041,12 @@ mod tests {
         // tolerance is below 5e-3 / w.
         let (a, b, d) = (0.3_f64, 0.4_f64, 0.01_f64);
         let w = 1.25_f64.sqrt();
-        let pts: Vec<Point3> = [0.0_f64, 1.0, 2.0]
-            .iter()
-            .flat_map(|&x| {
-                [0.0_f64, 1.0, 2.0]
-                    .map(|y| Point3::new(x, y, -(a * (x - 1.0).abs() + b * (y - 1.0).abs())))
-            })
-            .collect();
-        let roof = BSplineSurface::create_canonical(&CanonicalSurfaceData {
-            u_degree: 1,
-            v_degree: 1,
-            control_points: &pts,
-            form: BSplineSurfaceForm::Unspecified,
-            u_multiplicities: &[2, 1, 2],
-            v_multiplicities: &[2, 1, 2],
-            u_knots: &[0.0, 0.5, 1.0],
-            v_knots: &[0.0, 0.5, 1.0],
-            knot_type: KnotType::Unspecified,
-            weights: None,
-            uv_domain: None,
-        })
-        .unwrap();
         let k = kernel();
-        let off = Surface::from(OffsetSurface::new(&k, d, Surface::from(roof), true, 0).unwrap());
+        let off = offset_roof(a, b, 2.0, d);
 
         // just below, with twice the tolerance still above the steps along the joints:
         // refused at the middle
-        let r = off
-            .approximate_surface_ignoring_status(&k, 2.2e-3, 3, false)
-            .unwrap();
+        let r = off.fit_on_own_sides(&k, 2.2e-3, 3);
         let failure = r.failure.unwrap();
         let Some(&SurfaceFailure::StepAtJoint { off: got, u, v, .. }) = failure.surface_failure()
         else {
@@ -1686,20 +2067,14 @@ mod tests {
         // nothing is divided: each piece is one patch, 7 points each way.
         let tol = 2.25e-3;
         let left = 2.0 * tol - 5e-3 / w;
-        let r = off
-            .approximate_surface_ignoring_status(&k, tol, 3, false)
-            .unwrap();
+        let r = off.fit_on_own_sides(&k, tol, 3);
         assert_eq!(r.failure, None);
         assert!(
             (r.achieved_tol - 5e-3 / w).abs() <= left,
             "{}",
             r.achieved_tol
         );
-        let SurfaceKind::BSpline(net) = r.surface.as_ref().unwrap().kind() else {
-            panic!("not a B-spline");
-        };
-        assert_eq!(net.number_control_points(SurfParamType::U), 7);
-        assert_eq!(net.number_control_points(SurfParamType::V), 7);
+        assert_eq!(points(r.surface.as_ref().unwrap()), [7, 7]);
         let p = r
             .surface
             .unwrap()
@@ -1721,35 +2096,13 @@ mod tests {
     /// v = 1; for the second it is 3 v (1 - v)^2, nothing at either corner and most at
     /// v = 1/3. Offset by `d`, the sides at the joint are 2 d sin(turn / 2) apart.
     fn offset_hinge_lifted(at: usize, lift: f64, d: f64) -> Surface {
-        let pts: Vec<Point3> = [0.0, 1.0, 2.0]
-            .iter()
-            .flat_map(|&x| {
-                [0.0, 1.0, 2.0, 3.0].map(|j: f64| {
-                    let z = if x == 2.0 && j == at as f64 {
-                        lift
-                    } else {
-                        0.0
-                    };
-                    Point3::new(x, j / 3.0, z)
-                })
+        let pts = [0.0, 1.0, 2.0].map(|x: f64| {
+            [0, 1, 2, 3].map(|j| {
+                let z = if x == 2.0 && j == at { lift } else { 0.0 };
+                Point3::new(x, j as f64 / 3.0, z)
             })
-            .collect();
-        let hinge = BSplineSurface::create_canonical(&CanonicalSurfaceData {
-            u_degree: 1,
-            v_degree: 3,
-            control_points: &pts,
-            form: BSplineSurfaceForm::Unspecified,
-            u_multiplicities: &[2, 1, 2],
-            v_multiplicities: &[4, 4],
-            u_knots: &[0.0, 0.5, 1.0],
-            v_knots: &[0.0, 1.0],
-            knot_type: KnotType::Unspecified,
-            weights: None,
-            uv_domain: None,
-        })
-        .unwrap();
-        let k = kernel();
-        Surface::from(OffsetSurface::new(&k, d, Surface::from(hinge), true, 0).unwrap())
+        });
+        offset(sheet(3, [true, false], pts.as_flattened()), d)
     }
 
     #[test]
@@ -1763,9 +2116,7 @@ mod tests {
         let k = kernel();
         let (d, tol) = (2.0, 1e-3);
         let off = offset_hinge_lifted(0, 1.25e-3, d);
-        let r = off
-            .approximate_surface_ignoring_status(&k, tol, 3, false)
-            .unwrap();
+        let r = off.fit_on_own_sides(&k, tol, 3);
         assert_eq!(r.failure, None);
         assert!(
             (r.achieved_tol - 1.25e-3).abs() <= 2e-9,
@@ -1791,9 +2142,7 @@ mod tests {
         // 0.669921875 * 3e-3 = 2.01e-3 at the first eighth, less: refused at the corner, in
         // the first pass.
         let off = offset_hinge_lifted(0, 3e-3, d);
-        let r = off
-            .approximate_surface_ignoring_status(&k, tol, 3, false)
-            .unwrap();
+        let r = off.fit_on_own_sides(&k, tol, 3);
         let failure = r.failure.unwrap();
         let Some(&SurfaceFailure::StepAtJoint { off: got, u, v, .. }) = failure.surface_failure()
         else {
@@ -1817,9 +2166,7 @@ mod tests {
         let k = kernel();
         let (d, tol) = (2.0, 1e-3);
         let off = offset_hinge_lifted(1, 3e-3, d);
-        let r = off
-            .approximate_surface_ignoring_status(&k, tol, 3, false)
-            .unwrap();
+        let r = off.fit_on_own_sides(&k, tol, 3);
         assert_eq!(r.failure, None);
         assert!(
             (r.achieved_tol - 1.318359375e-3).abs() <= 1e-8,
@@ -1827,11 +2174,7 @@ mod tests {
             r.achieved_tol
         );
         let s = r.surface.unwrap();
-        let SurfaceKind::BSpline(net) = s.kind() else {
-            panic!("not a B-spline");
-        };
-        assert_eq!(net.number_control_points(SurfParamType::U), 7);
-        assert_eq!(net.number_control_points(SurfParamType::V), 4);
+        assert_eq!(points(&s), [7, 4]);
         let p = s.evaluate_point(&k, Point2::new(0.5, 0.375)).unwrap();
         // the near piece's normal is (0, 0, 1), the far piece's (-m, 0, 1) / w
         let m = 3e-3 * 0.439453125_f64;
@@ -1846,9 +2189,7 @@ mod tests {
         // Lifted by 4.6e-3 half the step is 1.940625e-3 at a quarter, within twice the
         // tolerance, and 4.6e-3 * 0.439453125 = 2.021484375e-3 at three eighths, above
         // it: refused there.
-        let r = offset_hinge_lifted(1, 4.6e-3, d)
-            .approximate_surface_ignoring_status(&k, tol, 3, false)
-            .unwrap();
+        let r = offset_hinge_lifted(1, 4.6e-3, d).fit_on_own_sides(&k, tol, 3);
         let failure = r.failure.unwrap();
         let Some(&SurfaceFailure::StepAtJoint { off: got, u, v, .. }) = failure.surface_failure()
         else {
@@ -1859,91 +2200,17 @@ mod tests {
     }
 
     #[test]
-    fn a_joint_of_a_root_above_cubic_is_read_once_a_pass_divides_there() {
-        // A hinge turned by 0.3, degree 1 across with the knot 0.5 and one span of degree
-        // 5 along: above cubic, so the starter is a single patch without the root's knot.
-        // No cubic patch follows the turn within 1e-3, the first pass halves it at 0.5,
-        // and the joint is then read as on a root that brings its knots. Offset by `d`
-        // the sides are 2 d sin(0.15) apart all along.
-        let k = kernel();
-        let (turn, tol) = (0.3_f64, 1e-3);
-        let hinge = |d: f64| -> Surface {
-            let (c, s) = (det::cos(turn), det::sin(turn));
-            let pts: Vec<Point3> = [(0.0, 0.0), (1.0, 0.0), (1.0 + c, s)]
-                .iter()
-                .flat_map(|&(x, z)| [0.0, 0.2, 0.4, 0.6, 0.8, 1.0].map(|y| Point3::new(x, y, z)))
-                .collect();
-            let base = BSplineSurface::create_canonical(&CanonicalSurfaceData {
-                u_degree: 1,
-                v_degree: 5,
-                control_points: &pts,
-                form: BSplineSurfaceForm::Unspecified,
-                u_multiplicities: &[2, 1, 2],
-                v_multiplicities: &[6, 6],
-                u_knots: &[0.0, 0.5, 1.0],
-                v_knots: &[0.0, 1.0],
-                knot_type: KnotType::Unspecified,
-                weights: None,
-                uv_domain: None,
-            })
-            .unwrap();
-            Surface::from(OffsetSurface::new(&k, d, Surface::from(base), true, 0).unwrap())
-        };
-        // a radius a thousandth above twice the tolerance: refused where it is read first
-        let radius = 2.0 * tol * 1.001;
-        let r = hinge(radius / det::sin(turn / 2.0))
-            .approximate_surface_ignoring_status(&k, tol, 3, false)
-            .unwrap();
-        let failure = r.failure.unwrap();
-        let Some(&SurfaceFailure::StepAtJoint { off: got, u, v, .. }) = failure.surface_failure()
-        else {
-            panic!("{failure}");
-        };
-        assert!((got - radius).abs() <= 1e-9, "{got}");
-        assert_eq!(u, 0.5);
-        assert!((0.0..=1.0).contains(&v), "{v}");
-        // a thousandth below: fitted, the radius from the sides but for what the removal
-        // may move the net by, twice the tolerance less the radius
-        let radius = 2.0 * tol / 1.001;
-        let r = hinge(radius / det::sin(turn / 2.0))
-            .approximate_surface_ignoring_status(&k, tol, 3, false)
-            .unwrap();
-        assert_eq!(r.failure, None);
-        assert!(
-            r.achieved_tol >= radius - 1e-9 && r.achieved_tol <= 2.0 * tol + 1e-9,
-            "{}",
-            r.achieved_tol
-        );
-    }
-
-    #[test]
     fn a_surface_with_a_point_that_is_no_number_is_refused() {
         // a patch of degree 1 by 5 (above cubic, so it is fitted and not copied) with one
         // control point that is no number
         let k = kernel();
-        let pts: Vec<Point3> = [0.0, 1.0]
-            .iter()
-            .flat_map(|&x| {
-                [0.0, 0.2, 0.4, 0.6, 0.8, 1.0].map(|y: f64| {
-                    let z = if x == 1.0 && y == 0.4 { f64::NAN } else { 0.0 };
-                    Point3::new(x, y, z)
-                })
+        let pts = [0.0, 1.0].map(|x: f64| {
+            [0.0, 0.2, 0.4, 0.6, 0.8, 1.0].map(|y: f64| {
+                let z = if x == 1.0 && y == 0.4 { f64::NAN } else { 0.0 };
+                Point3::new(x, y, z)
             })
-            .collect();
-        let base = BSplineSurface::create_canonical(&CanonicalSurfaceData {
-            u_degree: 1,
-            v_degree: 5,
-            control_points: &pts,
-            form: BSplineSurfaceForm::Unspecified,
-            u_multiplicities: &[2, 2],
-            v_multiplicities: &[6, 6],
-            u_knots: &[0.0, 1.0],
-            v_knots: &[0.0, 1.0],
-            knot_type: KnotType::Unspecified,
-            weights: None,
-            uv_domain: None,
-        })
-        .unwrap();
+        });
+        let base = sheet(5, [false, false], pts.as_flattened());
         let e = Surface::from(base)
             .approximate_surface(&k, 1e-3, 3, false)
             .unwrap_err();

@@ -1621,12 +1621,15 @@ local operation.
 - A symmetric thicken of an open sheet leaves the skin behind on implicit offsets, as a sheet
   offset does. The app's export writes the certified net of such a face (`certified_offset_net`),
   except one with a `C0` knot not proved smooth, which a later offset can refuse as a crease:
-  that face is fitted, each patch from the surface on its own side of such a knot. Only where the
-  fit ends above the tolerance, or refuses the offset because at a point read on such a knot (the
-  ends and the eighths of each patch edge) the fitted face, which passes midway between the two
-  sides, is farther than twice the tolerance from one of them (what fit and knot removal may be
-  from the surface together), is that net written, and a later offset of
-  the face can then be refused.
+  that face is fitted. Beside such a knot its distance only halves with every division, and not at
+  all where the surface steps there: where the step keeps every division the fit makes above
+  the tolerance, or the divisions the jumps take would come to more patches than its budget
+  (`MAX_PATCHES`, `surface/surface/approximate.rs`), each patch is read from the surface on its
+  own side of the knot, a kink within the angle tolerance (the turn of a step) is turned out of the
+  fit, and the fit is refused where the fitted face, which passes midway between the two sides, is
+  read farther than twice the tolerance from one of them. Only where the fit is refused or ends
+  above the tolerance is the certified net written, and a later offset of the face can then be
+  refused.
 - A face extended by a rounding width (its neighbour smooth across the edge, so the reach between
   their offsets is rounding) leaves its net an end span whose control points coincide. A net that
   the check's internal pole test refuses is made again without such ends

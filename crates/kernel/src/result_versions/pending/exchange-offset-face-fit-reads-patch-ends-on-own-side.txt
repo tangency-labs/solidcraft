@@ -1,1 +1,1 @@
-exchange: an imported face on an offset surface is fitted reading the end of each patch on its own side of a knot, so it can be written with another net
+exchange: an imported face on an offset surface whose fit a step at a knot would keep above its tolerance, or that would by estimate need more than half a million patches for the jumps at its knots alone, is fitted reading the end of each patch on its own side of a knot, so it can be written with another net

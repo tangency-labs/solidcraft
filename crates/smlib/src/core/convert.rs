@@ -790,13 +790,12 @@ fn max_zone_tol(b: &Brep) -> Result<f64> {
 /// every parameter ([`solidcore_ops::offset::certified_offset_net`], the net a shell or a thicken
 /// puts in an offset face's place). Where no certificate is made (an offset of an offset, a base
 /// with no B-spline form, a pole) and for every other kind, `SmSurface::ApproximateSurface`
-/// fits it to `tol`, splitting its spans up to 5 times and checking it at sampled points only.
-/// Along a knot where the surface steps, the fit passes midway between the two sides and may be
-/// up to twice `tol` from each, the face's whole tolerance in the record
-/// ([`approximation_tolerance`] gives half of it). A fit farther off fails the export, as does no surface, which
-/// would leave the arrays without this face's NURBS: the face's tolerance in the record cannot be
-/// raised to cover a coarser fit (the record caps it at the body's), so a fit outside it would be
-/// a record whose face is not where it says.
+/// fits it to `tol`, splitting its spans up to 5 times and checking it at sampled points only;
+/// its failure to reach `tol` (twice `tol` along a knot where the surface steps, the face's own
+/// tolerance) fails the export, as does no surface, which would leave the arrays
+/// without this face's NURBS: the face's tolerance in the record cannot be raised to cover a
+/// coarser fit (the record caps it at the body's), so a fit outside it would be a record whose
+/// face is not where it says.
 ///
 /// A certified net with a full-multiplicity interior knot ([`has_interior_c0_knot`]) not proved
 /// smooth is written only where that fit fails. There the base is only `C0` in its parameter (a
@@ -1156,8 +1155,7 @@ fn flat_from_brep(k: &mut Kernel, b: &mut Brep) -> Result<Arrays> {
             // Every analytic class is an SmBSplineSurface: its own NURBS, in face order with the
             // NURBS faces' surfaces. Another surface (an offset) is approximated within half the
             // tolerance the record states for the face ([`solidcore_record::brep::approximation_tolerance`]), never the body's
-            // largest (#21926), and within all of it where the surface steps; see
-            // [`approximate_face_surface`].
+            // largest (#21926); see [`approximate_face_surface`].
             let approximated;
             let part = match bspline_surface_part(k, surface)? {
                 Some(part) => part,
