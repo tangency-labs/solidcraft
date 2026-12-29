@@ -1291,7 +1291,7 @@ fn every_hard_loft_shell_this_pr_builds_keeps_building_with_its_volume() {
         }
         Ok(())
     };
-    let failures: Vec<String> = on_workers(&cases, shell).into_iter().filter_map(Result::err).collect();
+    let failures: Vec<String> = on_workers(cases, shell).into_iter().filter_map(Result::err).collect();
     assert!(failures.is_empty(), "{} of {} shells: {failures:#?}", failures.len(), cases.len());
 }
 
