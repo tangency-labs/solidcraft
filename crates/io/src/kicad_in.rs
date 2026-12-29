@@ -4189,8 +4189,8 @@ fn glyph_loops(geometry: &[solidcraft_sketch::LinkGeom]) -> Vec<Vec<Vec2>> {
 
 /// The filled glyph outlines of a text item, in world coordinates.
 fn text_regions(text: &KicadText, origin: Vec2, angle: f64) -> Vec<Region2> {
-    // The built-in font has no bold face, and asking for one is refused: bold text is set in the regular face rather
-    // than dropped (KiCad's own bold only thickens its strokes).
+    // The built-in font has no bold face, and the board's own stroke width says how heavy its text is: bold text is
+    // set in the regular face.
     let mut style = solidcraft_sketch::TextStyle { italic: text.italic, ..Default::default() };
     // `size` gives the height and the (possibly different) glyph width.
     let wider = (text.width / text.height).max(1e-9);

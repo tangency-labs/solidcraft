@@ -1187,6 +1187,62 @@ fn the_opening_over_a_hole_that_leans_a_little_runs_along_its_axis() {
     }
 }
 
+/// The part of #41435: a floor and a wall 7.2969 high that leans 1.7119 over it, 40 long. A round at its
+/// foot fits on the wall up to a radius of 5.94014.
+fn leaning_low_wall() -> Session {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "S"}));
+    let outline = [[-12.0, -5.0], [16.77, -5.0], [16.77, 0.0], [0.0, 0.0], [1.7119, 7.2969], [-12.0, 7.2969]];
+    run(&mut s, "sketch.line", json!({"points": outline, "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": 40, "operation": "new", "body_name": "P"}));
+    s
+}
+
+/// What a round of radius `r`, too large for the wall of [`leaning_low_wall`], adds, by hand: its circle
+/// lies on the floor and touches the wall's top edge, so its centre is `r` up and `r` from that edge.
+/// The quadrilateral of the foot, the floor's contact, the centre and the edge, less the sector.
+fn rolled_onto_the_leaning_wall(r: f64) -> f64 {
+    let (x, h) = (1.7119, 7.2969);
+    let ahead = (r * r - (h - r) * (h - r)).sqrt();
+    let centre = x + ahead;
+    let turned = PI / 2.0 + ((h - r) / r).det_asin();
+    40.0 * (0.5 * (centre * r + centre * h - x * r) - 0.5 * r * r * turned)
+}
+
+/// #41435: a round only just too large for a leaning wall ended beside the wall's top edge, 0.004 to 0.099
+/// mm³ too large, from 5.96 on with a ledge less than 0.001 wide between the two. It ends on the edge
+/// from the first radius that does not fit on the wall, and leaves no face of the wall or a ledge.
+#[test]
+fn a_round_just_too_large_for_a_leaning_wall_ends_on_its_top_edge() {
+    for r in [5.941, 5.945, 5.95, 5.96, 5.98, 5.99, 6.05] {
+        let mut s = leaning_low_wall();
+        let before = volume(&mut s);
+        run(&mut s, "solid.fillet", json!({"edges": [[0, -20, 0]], "radius": r}));
+        let (added, expected) = (volume(&mut s) - before, rolled_onto_the_leaning_wall(r));
+        assert!((added - expected).abs() < 1e-6, "{r}: {added} against {expected}");
+    }
+}
+
+/// [`leaning_low_wall`] with a round of 5.98 saved by SolidCraft 0.73.0 (`solidcraft-cli run --save`), its
+/// ledge beside the wall's top edge. Opened, it is shown as saved, and the rebuild says it came out differently and
+/// keeps the saved one. Undo shows the rebuild.
+#[test]
+fn a_round_0_73_0_ended_beside_a_wall_s_top_edge_says_so_when_opened() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/fillet-just-too-large-for-its-wall-0.73.0.sc");
+    let wall = volume(&mut leaning_low_wall());
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    assert!((volume(&mut s) - 10_022.924).abs() < 1e-3, "as saved: {}", volume(&mut s));
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently"), "{said}");
+    assert!((volume(&mut s) - 10_022.924).abs() < 1e-3, "kept: {}", volume(&mut s));
+    run(&mut s, "edit.undo", json!({}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    let expected = wall + rolled_onto_the_leaning_wall(5.98);
+    assert!((volume(&mut s) - expected).abs() < 1e-6, "{} against {expected}", volume(&mut s));
+}
+
 /// `steps` (commands with their parameters) on a new design, and its volume.
 fn built(steps: &[(&str, serde_json::Value)]) -> Result<f64> {
     let mut s = Session::default();
@@ -1603,5 +1659,81 @@ fn a_blend_past_a_low_wall_names_no_hole_that_is_not_in_its_way() {
         let refused = refusal(&steps);
         assert!(refused.contains("larger than the faces beside its edges allow") && refused.contains("limited by the face"), "{refused}");
         assert!(!refused.contains("the hole at") && !refused.contains("that fits") && !refused.contains("geometry limits"), "{refused}");
+    }
+}
+
+/// #43090: [`step_with_a_round_top`] longer than its plate, with a boss 1 high beside the step's foot, on
+/// the floor or on the wall, and a blind hole in its top. A round past the flat wall covers the boss: the
+/// hole goes on up through it, or the round is refused for it. It was filled, with no message, by a round
+/// built between the plate's ends. Without the hole the round covers the boss as before.
+///
+/// By hand: the plate, the step 36 long and the round's section times the plate's 30, less the hole from
+/// 0.5 over the face the boss stands on up to the ball. The curvature round is held to the part with the
+/// round made first.
+#[test]
+fn a_round_past_a_low_step_s_flat_fills_no_hole_in_a_boss_beside_it() {
+    let (bore, off) = (0.25_f64, 1.5_f64);
+    let before = 30.0 * 26.0 * 10.0 + 36.0 * (12.0 * 8.0 - 9.0 * (1.0 - PI / 4.0));
+    for (on, base, mouth, axis) in
+        [("the floor", [15.0, 14.0 - off, -1.0], [15.0, 14.0 - off, 0.5], [0, 0, 1]), ("the wall", [15.0, 15.0, off], [15.0, 13.5, off], [0, -1, 0])]
+    {
+        for r in [5.75, 6.75] {
+            let (c, _) = rolled_ball(r);
+            // the hole's column in strips across it, each `at` from the foot
+            let strips = 20_000_u32;
+            let column: f64 = (0..strips)
+                .map(|i| {
+                    let across = bore * (2.0 * (f64::from(i) + 0.5) / f64::from(strips) - 1.0);
+                    let at = off + across;
+                    let height = if on == "the floor" { r - (r * r - (at - c) * (at - c)).sqrt() } else { c - (r * r - (at - r) * (at - r)).sqrt() };
+                    (height - 0.5) * 2.0 * (bore * bore - across * across).sqrt() * 2.0 * bore / f64::from(strips)
+                })
+                .sum();
+            let whole = before + 30.0 * rolled_round_section(r);
+            for kind in ["constant", "curvature"] {
+                let what = format!("{kind} {r}, the boss on {on}");
+                let boss =
+                    |s: &mut Session| run(s, "solid.cylinder", json!({"base": base, "axis": axis, "radius": 0.5, "height": 2, "operation": "join"}));
+                let hole = |s: &mut Session| {
+                    run(s, "solid.cylinder", json!({"base": mouth, "axis": axis, "radius": bore, "height": 30, "operation": "cut"}))
+                };
+                let round = json!({"edges": [[15, 14, 0]], "radius": r, "type": kind});
+
+                let mut s = step_with_a_round_top([-3.0, 33.0]);
+                boss(&mut s);
+                run(&mut s, "solid.fillet", round.clone());
+                let covered = volume(&mut s);
+                let mut s = step_with_a_round_top([-3.0, 33.0]);
+                run(&mut s, "solid.fillet", round.clone());
+                let plain = volume(&mut s);
+                assert!((covered - plain).abs() < 1e-5, "{what}: {covered} over a boss with no hole, against {plain}");
+                boss(&mut s);
+                hole(&mut s);
+                let right = volume(&mut s);
+                if kind == "constant" {
+                    assert!((plain - whole).abs() < 1e-5, "{what}: {plain} against {whole}");
+                    assert!((right - (whole - column)).abs() < 1e-4, "{what}: {right} against {}", whole - column);
+                }
+
+                let mut s = step_with_a_round_top([-3.0, 33.0]);
+                boss(&mut s);
+                hole(&mut s);
+                let asked = volume(&mut s);
+                match s.execute("solid.fillet", &round) {
+                    Ok(_) => {
+                        let made = volume(&mut s);
+                        assert!((made - right).abs() < 1e-4, "{what}: {made} against {right}");
+                    }
+                    Err(e) => {
+                        let e = e.to_string();
+                        // the one says which hole is lost, the other (#42428) also what to do about it
+                        let named = e.contains("would remove the hole inside its band")
+                            || e.contains("is in the way of the fillet") && e.contains("make the hole after the fillet");
+                        assert!(named, "{what}: {e}");
+                        assert!((volume(&mut s) - asked).abs() < 1e-9, "{what}: the part is as it was");
+                    }
+                }
+            }
+        }
     }
 }
