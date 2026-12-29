@@ -94,6 +94,24 @@ fn an_equal_chamfer_wider_than_its_wall_is_refused_naming_the_largest_that_fits(
     run(&mut s, "solid.chamfer", json!({"edges": edge, "distance": fits}));
 }
 
+/// #2695: a 32 by 22 pocket 16 deep, one long edge of its floor chamfered. A chamfer higher than
+/// the pocket is cut off at the part's top, up to 22 mm, where it meets the wall across. A larger one
+/// is refused naming those 22 mm, not the 16 mm of the largest one that ends on the wall.
+#[test]
+fn a_chamfer_too_large_for_a_pocket_names_the_one_that_reaches_across() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20}));
+    run(&mut s, "solid.box", json!({"corner": [4, 4, 4], "length": 32, "width": 22, "height": 17, "operation": "cut"}));
+    let chamfer = |d: f64| json!({"edges": [[20, 4, 4]], "distance": d});
+    let e = s.execute("solid.chamfer", &chamfer(35.0)).unwrap_err().to_string();
+    assert!(e.contains("the largest distance that fits is 22 mm"), "{e}");
+    let before = volume(&mut s);
+    run(&mut s, "solid.chamfer", chamfer(22.0));
+    // a triangle of 22 by 22 without its tip, 6 high, above the pocket
+    let added = volume(&mut s) - before;
+    assert!((added - 32.0 * (22.0 * 22.0 - 6.0 * 6.0) / 2.0).abs() < 1e-6, "{added}");
+}
+
 /// #25210: a periodic spline plate 1 mm thick shelled to a 0.24 mm wall, the upper rim of its
 /// sealed cavity chamfered 0.2 mm, with Certify geometry off. The fast run fails inside the blend
 /// (status 1001), and refusing that as too large (#12906) named 0.167 mm and ended the feature
