@@ -146,6 +146,9 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                         }
                     }
                 });
+                if target == "step_values" && app.preferences.step_values {
+                    fine_step_key(app, ui);
+                }
             }
         });
         // When SMLib's full check runs while features are computed (`diagnostics.validation`).
@@ -631,4 +634,24 @@ fn origin_plane_names(app: &mut SolveApp, ui: &mut egui::Ui, label_width: f32) {
 /// The Length decimals example: 12.5 in `units` (not 12.5 mm), with `decimals`.
 pub(super) fn length_decimals_sample(units: &str, decimals: u8) -> String {
     format_length(12.5 / unit_scale(units).0, units, decimals)
+}
+
+/// The key held for fine steps, under the stepping it belongs to (#37117).
+fn fine_step_key(app: &mut SolveApp, ui: &mut egui::Ui) {
+    let help = if app.preferences.fine_step_key == FineStepKey::Shift {
+        tr!(app, "prefs.fine_step_key_tip_alt", alt = &FineStepKey::Alt.label()).to_string()
+    } else {
+        tr!(app, "prefs.fine_step_key_tip", shift = &FineStepKey::Shift.label()).to_string()
+    };
+    ui_kit::settings_row_help(ui, tr!(app, "prefs.fine_step_key"), &help, |ui| {
+        let labels = FineStepKey::ALL.map(FineStepKey::label);
+        let options = labels.each_ref().map(String::as_str);
+        let mut choice = FineStepKey::ALL.iter().position(|k| *k == app.preferences.fine_step_key).unwrap_or(0);
+        let targets = &["prefs:fine_step_key:alt", "prefs:fine_step_key:shift", "prefs:fine_step_key:ctrl"];
+        if ui_kit::segmented(ui, &mut choice, &options, ui_kit::Segments { intrinsic: true, targets, ..Default::default() })
+            && let Some(key) = FineStepKey::ALL.get(choice)
+        {
+            app.preferences.fine_step_key = *key;
+        }
+    });
 }

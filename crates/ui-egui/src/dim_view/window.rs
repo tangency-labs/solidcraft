@@ -431,7 +431,7 @@ pub(super) fn show(app: &mut SolveApp, ctx: &egui::Context, e: &mut Edit, at: Po
                 }
                 // Up/Down in the field and the wheel over it or its arrows step too.
                 if r.has_focus() {
-                    by += ui.input(crate::value_step::key_tenths) as f64 / 10.0;
+                    by += ui.input(|i| crate::value_step::key_tenths(i, crate::value_step::fine_key(ctx))) as f64 / 10.0;
                 }
                 let wheel = id.with("dimwin_wheel");
                 // The dimension window also steps independently of the general stepping switch.
