@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <title>Spline radius</title>
+  <path d="M9 55L9 40M32 55L32 14M55 55L55 28" fill="none" stroke="#6f879c" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M5 55L59 55" fill="none" stroke="currentColor" stroke-width="4.25" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M9 40C19 40 20 14 32 14C44 14 45 28 55 28" fill="none" stroke="#236ead" stroke-width="4.25" stroke-linejoin="round" stroke-linecap="round"/>
+  <circle cx="9" cy="40" r="5.4" fill="#ffffff"/>
+  <circle cx="9" cy="40" r="3.4" fill="#236ead"/>
+  <circle cx="32" cy="14" r="5.4" fill="#ffffff"/>
+  <circle cx="32" cy="14" r="3.4" fill="#236ead"/>
+  <circle cx="55" cy="28" r="5.4" fill="#ffffff"/>
+  <circle cx="55" cy="28" r="3.4" fill="#236ead"/>
+</svg>
