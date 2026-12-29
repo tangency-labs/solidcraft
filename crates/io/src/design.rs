@@ -4734,7 +4734,8 @@ mod tests {
         // What the bodies take of the states room for so many picks.
         let bodies = |count: usize| {
             let (thin, _, _) = model.thinned(&pieces, count * BODY + BODY / 2).unwrap();
-            native_cache::encode_model(&thin, document, usize::MAX).unwrap().1.len()
+            let (manifest, payload) = native_cache::encode_model(&thin, document, usize::MAX).unwrap();
+            bodies_len(&manifest, &payload)
         };
         let (all, three, two) = (bodies(40), bodies(32), bodies(24));
         // The last: a file with about as much room as the limit, as one without other large parts has.
@@ -4752,7 +4753,8 @@ mod tests {
             let tries = native_cache::tries::take();
             crate::limits::test_cap::set(None);
             let (manifest, payload) = cache.unwrap();
-            assert!(payload.len() <= limit && manifest.len() + payload.len() <= file_space, "{} bytes, limit {limit}", payload.len());
+            let bodies = bodies_len(&manifest, &payload);
+            assert!(bodies <= limit && manifest.len() + payload.len() <= file_space, "{bodies} bytes, limit {limit}");
             assert_eq!(kept_states(&serde_json::from_slice::<Value>(&manifest).unwrap()["model"]), states, "limit {limit} of {all}");
             assert_eq!(tries, (1, 0), "made once, nothing packed to measure it: limit {limit} of {all}");
         }
