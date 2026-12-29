@@ -11132,7 +11132,9 @@ mod tests {
             run(&mut s, "sketch.finish", json!({}));
             let extrude =
                 run(&mut s, "solid.extrude", json!({"sketch": "OnTop", "distance": 3, "operation": "new_body"}))["feature"].as_u64().unwrap();
-            let outline = |s: &Session| s.doc.sketch(sketch).unwrap().links.iter().find(|l| l.auto_face).and_then(|l| l.face_name.clone());
+            let outline = |s: &Session| {
+                crate::cmd::sketch_store::read(&s.doc, sketch).unwrap().links.iter().find(|l| l.auto_face).and_then(|l| l.face_name.clone())
+            };
             let post = |s: &Session| {
                 let state = s.model.state();
                 let body = state.bodies.iter().find(|b| b.feature == extrude).unwrap_or_else(|| panic!("{case}: the extruded body is gone"));
