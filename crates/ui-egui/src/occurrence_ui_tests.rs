@@ -688,7 +688,7 @@ fn placement_name_order_compares_unicode_and_numbers_without_breaking_ties() {
             .rows(&rows, None)
             .map(|row| match row {
                 ComponentRow::Placement(path) => path[0],
-                ComponentRow::Group(_) => unreachable!(),
+                ComponentRow::Group(_) => panic!("a group row"),
             })
             .collect();
         assert_eq!(ids, expected);
@@ -747,7 +747,7 @@ fn placement_name_order_folder_drops_use_the_visible_slot() {
     let group = BrowserEntry::Group(ObjectId::numbered(8));
     let mut view = View::default();
     view.prepare(&rows, Order::Ascending, |id| Some(if id == 11 { "Washer" } else { "Bolt" }.to_owned()));
-    let (ComponentRow::Placement(visible), slot) = view.rows(&rows, None).zip(&rows).next().unwrap() else { unreachable!() };
+    let (ComponentRow::Placement(visible), slot) = view.rows(&rows, None).zip(&rows).next().unwrap() else { panic!("the first row is a group") };
     assert_eq!(visible, &[1, 12]);
     let anchor = item(drop_target(slot, visible[1]));
     let manual = [item(11), item(12), group.clone()];
