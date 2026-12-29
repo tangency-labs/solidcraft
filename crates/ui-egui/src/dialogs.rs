@@ -3170,7 +3170,8 @@ impl Dialog {
     /// centre as a vertex (`circle_centre_pick`).
     pub(crate) fn edge_is_centre(&self, inp: &SelInput) -> bool {
         !inp.is_axis()
-            && (matches!(self.kind, Kind::Move { .. }) || (matches!(self.kind, Kind::Construct { .. }) && inp.accept & selection::VERTICES != 0))
+            && (matches!(self.kind, Kind::Move { .. })
+                || (matches!(self.kind, Kind::Construct { .. } | Kind::OffsetPlane { .. }) && inp.accept & selection::VERTICES != 0))
     }
 
     /// Does the active input take sketch points, but not the origin of a finished sketch, which
@@ -3517,7 +3518,7 @@ impl Dialog {
         if places {
             return snap?.place_at(centre);
         }
-        Some(if matches!(self.kind, Kind::Construct { .. }) {
+        Some(if matches!(self.kind, Kind::Construct { .. } | Kind::OffsetPlane { .. }) {
             Sel::Edge { body: body.clone(), index: *index, point: *mid }
         } else {
             Sel::Vertex { body: body.clone(), point: centre }
@@ -11118,12 +11119,8 @@ fn fillet_face_params(s: &Session, p: &mut Value, picks: &[Sel], owner: Option<&
     let faces: Result<Vec<Value>, String> = picks
         .iter()
         .filter_map(|x| match x {
-            Sel::Face { body, index, .. } if selected(body) => Some(
-                state
-                    .body(body)
-                    .and_then(|b| solidcraft_engine::doc::naming::face_names(b).get(*index).filter(|n| !n.is_empty()).cloned())
-                    .map(Value::String)
-                    .ok_or_else(|| "select faces first".to_string()),
+            Sel::Face { body, index, point } if selected(body) => Some(
+                state.body(body).and_then(|b| b.picked_face_name(*index, *point)).map(Value::String).ok_or_else(|| "select faces first".to_string()),
             ),
             _ => None,
         })
@@ -13559,9 +13556,8 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             let faces: Option<Vec<String>> = sels(d, 0)
                 .iter()
                 .map(|sel| {
-                    let Sel::Face { body, index, .. } = sel else { return None };
-                    let body = state.body(body)?;
-                    solidcraft_engine::doc::naming::face_names(body).get(*index).filter(|name| !name.is_empty()).cloned()
+                    let Sel::Face { body, index, point } = sel else { return None };
+                    state.body(body)?.picked_face_name(*index, *point)
                 })
                 .collect();
             let faces = faces.ok_or("select faces first")?;
@@ -14726,11 +14722,7 @@ fn round_axis_ref(app: &SolveApp, sel: &Sel) -> Option<Value> {
 /// there, and the axis is then the other face's (#20586). A face without a name keeps its point.
 fn clicked_face_ref(app: &SolveApp, body: &str, index: usize, point: Vec3) -> Value {
     let state = crate::open_meshing::session_world(&app.session);
-    let name = state
-        .body(body)
-        .filter(|b| !b.body.is_mesh())
-        .and_then(|b| solidcraft_engine::doc::naming::face_names(b).get(index).cloned())
-        .filter(|name| !name.is_empty());
+    let name = state.body(body).filter(|b| !b.body.is_mesh()).and_then(|b| b.picked_face_name(index, point));
     match name {
         Some(name) => json!({"type": "face", "at": pt(point), "name": name}),
         None => json!({"face": pt(point)}),
@@ -15271,7 +15263,7 @@ pub(crate) fn saved_face_sel(s: &Session, body: Option<&str>, p: Vec3) -> Option
 fn emboss_face_sel(s: &Session, component: u64, face: &solidcraft_engine::doc::EmbossFace, persistent: &str) -> Option<Sel> {
     let source = s.model.state();
     let body = source.body(&face.body)?;
-    let index = solidcraft_engine::doc::naming::face_names(body).iter().position(|name| name == persistent)?;
+    let index = solidcraft_engine::doc::naming::face_called(body, persistent)?;
     let owner = s.doc.model_body_component(body);
     let world_name = s.doc.world_body_name(&source, &face.body, owner, &face.path);
     let author = solidcraft_engine::doc::EmbossFace::component_frame(&s.doc, component, &face.author_path).ok()?;

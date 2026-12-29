@@ -437,6 +437,14 @@ impl Body {
         unanswered("Body::mesh_face_centre_balls", None)
     }
 
+    /// Each face's centre on the export mesh at chord `tol`, where older builds had joint origins.
+    ///
+    /// # Errors
+    /// The stub's refusal: no kernel meshes its faces.
+    pub fn saved_joint_face_centres(&self, _tol: f64) -> Result<Vec<Option<Vec3>>> {
+        refused("the centres of the faces' meshes")
+    }
+
     /// The face nearest `p` and how far it is; none (counted) in the stub build.
     #[must_use]
     pub fn nearest_face(&self, _p: Vec3) -> Option<(f64, usize)> {
@@ -1009,6 +1017,14 @@ impl Body {
     /// Always, in the stub build.
     pub fn face_normal_at(&self, _face_index: usize, _point: Vec3) -> Result<Option<Vec3>> {
         refused("face normal")
+    }
+
+    /// Outward normals of faces at points, in `queries`'s order.
+    ///
+    /// # Errors
+    /// Always, in the stub build.
+    pub fn face_normals_at(&self, _queries: &[(usize, Vec3)]) -> Result<Vec<Option<Vec3>>> {
+        refused("face normals")
     }
 
     /// The angles face `face_index`'s normals make with `direction`.
@@ -2286,6 +2302,14 @@ pub fn tangent_chain(_body: &Body, _picks: &[Vec3]) -> Result<Vec<Vec3>> {
 /// # Errors
 /// Always, in the stub build: it reads no edge.
 pub fn tangent_chain_edges(_body: &Body, _picks: &[Vec3]) -> Result<Vec<usize>> {
+    refused("a tangent chain")
+}
+
+/// [`tangent_chain`] of each of `groups`, each point with its edge's index.
+///
+/// # Errors
+/// Always, in the stub build: it reads no edge.
+pub fn tangent_chains(_body: &Body, _groups: &[Vec<Vec3>]) -> Result<Vec<Vec<(usize, Vec3)>>> {
     refused("a tangent chain")
 }
 
