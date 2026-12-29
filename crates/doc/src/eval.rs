@@ -41455,12 +41455,11 @@ fn chamfer_with(
     };
     Ok(match side {
         Some(s) => match kernel::chamfer_sides_carrying_face(b, edges, d, s, first) {
-            // SMLib can fail a two-sided chamfer too large for the faces beside its edges as an
-            // operation instead of refusing it as too large: inside the blend (#18545), or by a
-            // result that does not close (#36093). Where a smaller scale of its sizes builds, it is
-            // refused naming that scale; where none does, the failure stands. Which failure it is, is
-            // read from the wrapper's error and the error's kind, never from the words (#25053).
-            Err(e) if (e.wrapper_operation_failed() || matches!(e, kernel::KernelError::Failed(_))) && refusal_names_fit() => {
+            // SMLib can fail a two-sided chamfer too large for the faces beside its edges inside
+            // the blend as an operation instead of refusing it as too large (#18545): where a
+            // smaller scale of its sizes builds, it is refused naming that scale. The cause is
+            // read from the wrapper's error, never from the words (#25053).
+            Err(e) if e.wrapper_operation_failed() && refusal_names_fit() => {
                 if fit_left_to_certified_run() {
                     return Err(e.into());
                 }
@@ -41538,11 +41537,11 @@ fn chamfer_with(
                 return Err(with_largest_fit(why, "distance", search, |d| kernel::chamfer_carrying_face(b, edges, d)).into());
             }
             // As the two-sided chamfer above: an equal chamfer wider than a face beside its edge
-            // (a window's rim in a wall thinner than the chamfer) can fail inside the blend, naming
-            // no size (#12906), or give a result that does not close (#36093). Where a smaller
-            // distance builds, it is refused as too large naming that distance; where none does,
-            // the failure stands.
-            Err(e) if (e.wrapper_operation_failed() || matches!(e, kernel::KernelError::Failed(_))) && refusal_names_fit() => {
+            // (a window's rim in a wall thinner than the chamfer) can fail inside the blend,
+            // naming no size (#12906). Where a smaller distance builds, it is refused as
+            // too large naming that distance; where none does, the failure stands. Any other
+            // failure says what is in the way, as a hole beside the edge, and keeps its words.
+            Err(e) if e.wrapper_operation_failed() && refusal_names_fit() => {
                 if fit_left_to_certified_run() {
                     return Err(e.into());
                 }
