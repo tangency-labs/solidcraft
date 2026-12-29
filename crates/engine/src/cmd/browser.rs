@@ -3505,7 +3505,11 @@ fn rename_body(s: &mut Session, p: &Value) -> Result<Value> {
     // taken, and the first body takes `name (2)`.
     let moved = !olds.iter().any(|old| old == name)
         && s.model.state().body(name).is_none()
-        && matches!(move_removed_body_aside(s, cmd, name, &olds, true)?, Aside::Moved);
+        && match move_removed_body_aside(s, cmd, name, &olds, true)? {
+            // So is one the design keeps settings under for a body a Combine used up (#41597).
+            Aside::Free => matches!(move_recorded_body_aside(s, cmd, name, &olds), Aside::Moved),
+            aside => matches!(aside, Aside::Moved),
+        };
     let targets = numbered_names(s, &olds, name);
     if let Some(target) = targets.iter().find(|t| t.chars().count() > MAX_BODY_NAME) {
         return Err(bad(cmd, format!("`{target}` is longer than {MAX_BODY_NAME} characters; choose a shorter name")));
@@ -3521,9 +3525,11 @@ fn rename_body(s: &mut Session, p: &Value) -> Result<Value> {
     let mut renamed = Vec::new();
     let mut owed = None;
     for (old, target) in olds.iter().zip(&targets) {
-        // A removed or used-up body of that name moves aside in the design as evaluated.
+        // A removed or used-up body of that name, or one that keeps settings, moves aside in the design as
+        // evaluated.
         if made_past_marker(s, target)
             || s.doc.features.iter().any(|f| matches!(&f.kind, FeatureKind::Remove { bodies, .. } if bodies.iter().any(|b| b == target)))
+            || s.doc.recorded_body_names().contains(target.as_str())
         {
             s.finish_renames(&mut owed);
         }
@@ -3550,18 +3556,21 @@ fn rename_body(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// The names `body.rename` gives `bodies` (#12341): each in turn takes the first of `name`,
 /// `name (2)`, `name (3)`… that is its own name now, or that no body has (the listed ones
-/// included, as they are renamed one after another), no Remove feature keeps, no used-up body had
-/// beside them ([`used_up_names`]), and no earlier body of the list took.
+/// included, as they are renamed one after another), no Remove feature and no settings of a body
+/// that is gone keep, no used-up body had beside them ([`used_up_names`]), and no earlier body of
+/// the list took.
 fn numbered_names(s: &Session, olds: &[String], name: &str) -> Vec<String> {
     let st = s.model.state();
     // Sets, not lists: with up to MAX_RENAMED_BODIES bodies, each trying many candidates, a
     // linear search per candidate would make the command cubic in the list.
+    let kept = super::clipboard::gone_body_names(s);
     let mut taken: HashSet<&str> = st.bodies.iter().map(|b| b.name.as_str()).chain(olds.iter().map(String::as_str)).collect();
     for f in &s.doc.features {
         if let FeatureKind::Remove { bodies, .. } = &f.kind {
             taken.extend(bodies.iter().map(|b| b.0.as_str()));
         }
     }
+    taken.extend(kept.iter().map(String::as_str));
     taken.extend(used_up_names(s, olds, |n| n.starts_with(name)).into_keys());
     let mut given: HashSet<String> = HashSet::with_capacity(olds.len());
     let mut out: Vec<String> = Vec::with_capacity(olds.len());
@@ -3578,8 +3587,9 @@ fn numbered_names(s: &Session, olds: &[String], name: &str) -> Vec<String> {
     out
 }
 
-/// What [`move_removed_body_aside`] did with a name a body that is gone may keep.
-enum Aside {
+/// What [`move_removed_body_aside`] and [`move_recorded_body_aside`] did with a name a body that is
+/// gone may keep.
+pub(super) enum Aside {
     /// No body that is gone keeps the name.
     Free,
     /// The body that is gone took another name; the name is free now.
@@ -3587,7 +3597,7 @@ enum Aside {
     /// Nothing changed: the feature named here used up the body that has the name, and that body
     /// can't be moved without changing what the design builds.
     UsedUp(String),
-    /// Nothing changed: the Remove feature (named here) keeps the name, and no single body can be
+    /// Nothing changed: the feature named here took the body that keeps the name, and no single body can be
     /// moved without changing what the design builds.
     Kept(String),
 }
@@ -3647,7 +3657,8 @@ pub(super) fn set_marker(s: &mut Session, marker: Option<usize>) {
 }
 
 /// The name the body that feature `at` removes or uses up under `name` can take instead, with every
-/// feature built: the first of `name (2)`, `name (3)`… that no body has anywhere in the history,
+/// feature built: the first of `name (2)`, `name (3)`… (`name (old)`, `name (old 2)`… for a body the
+/// design keeps settings for) that no body has anywhere in the history,
 /// no feature stores and no Remove keeps. `None` when it can't move without changing what the
 /// design builds: a feature is suppressed or fails (it could make or use a body by either name
 /// that no result shows), a body names template names the body, or another body has had the name
@@ -3678,8 +3689,16 @@ fn removed_body_new_name(s: &Session, name: &str, at: usize, sources: &[String])
             taken.extend(bodies.iter().map(|b| b.0.as_str()));
         }
     }
+    // A body with settings of its own takes a name no numbering gives: by `name (2)` they would go
+    // to the next copy of the body that gets `name` (#41597).
+    let settings = s.doc.recorded_body_names().contains(name);
+    let numbered = |k: usize| match k {
+        _ if !settings => format!("{name} ({k})"),
+        2 => format!("{name} (old)"),
+        _ => format!("{name} (old {})", k - 1),
+    };
     // Every name taken can rule out one candidate at most.
-    (2..=taken.len() + 2).map(|k| format!("{name} ({k})")).find(|c| !taken.contains(c.as_str())).filter(|c| c.chars().count() <= MAX_BODY_NAME)
+    (2..=taken.len() + 2).map(numbered).find(|c| !taken.contains(c.as_str())).filter(|c| c.chars().count() <= MAX_BODY_NAME)
 }
 
 /// Free `name` for a body that stays when a Remove feature keeps it for the body it removed
@@ -3703,23 +3722,17 @@ fn move_removed_body_aside(s: &mut Session, cmd: &str, name: &str, sources: &[St
         .filter(|(_, f)| matches!(&f.kind, FeatureKind::Remove { bodies, .. } if bodies.iter().any(|b| b == name)))
         .map(|(at, _)| at)
         .collect();
-    let (marker, selection, visibility) = (s.doc.marker, s.selection.clone(), s.visibility.clone());
     let at = match holders.first() {
         Some(&at) => at,
         None if !may_move => return Ok(Aside::Free),
         None => {
-            if made_past_marker(s, name) {
-                set_marker(s, None);
+            // Past the marker nothing shows what uses the body up until every feature is built.
+            let mut built = made_past_marker(s, name).then(|| s.scratch());
+            if let Some(copy) = &mut built {
+                set_marker(copy, None);
             }
-            let used_up = used_up_names(s, sources, |n| n == name).get(name).copied();
-            let Some(at) = used_up else {
-                if s.doc.marker != marker {
-                    set_marker(s, marker);
-                    s.selection = selection;
-                    s.visibility = visibility;
-                }
-                return Ok(Aside::Free);
-            };
+            let used_up = used_up_names(built.as_ref().unwrap_or(s), sources, |n| n == name).get(name).copied();
+            let Some(at) = used_up else { return Ok(Aside::Free) };
             at
         }
     };
@@ -3727,32 +3740,63 @@ fn move_removed_body_aside(s: &mut Session, cmd: &str, name: &str, sources: &[St
     if holders.len() > 1 || !may_move {
         return Ok(Aside::Kept(holder));
     }
+    Ok(match move_body_aside(s, cmd, name, at, sources) {
+        true => Aside::Moved,
+        false if holders.is_empty() => Aside::UsedUp(holder),
+        false => Aside::Kept(holder),
+    })
+}
+
+/// What stands in the way of giving `name` to a body, where the design still keeps settings under
+/// it (a material, the mass setting and the rest, [`solidcraft_doc::Document::recorded_body_names`])
+/// for a body that is gone (#41597): one a Combine or another feature used up, or a Remove took.
+/// That body is still made in the history and comes back with its settings, so they stay its own:
+/// it moves aside with them, as a removed body does for a rename ([`move_removed_body_aside`]), and
+/// the body then given `name` starts clean. Kept, with the feature that took the body, when it
+/// can't move. A suppressed feature's body is not looked for: the alternatives of a configuration
+/// table share its name on purpose. `sources` as there.
+pub(super) fn move_recorded_body_aside(s: &mut Session, cmd: &str, name: &str, sources: &[String]) -> Aside {
+    if !s.doc.recorded_body_names().contains(name) || s.model.state().body(name).is_some() {
+        return Aside::Free;
+    }
+    let end = s.doc.marker.unwrap_or(usize::MAX).min(s.doc.features.len());
+    let had = |f: &solidcraft_doc::Feature| s.model.result(f.id).is_some_and(|r| !r.skipped && r.state.body(name).is_some());
+    let Some(last) = s.doc.features.iter().take(end).rposition(had) else { return Aside::Free };
+    let Some(taker) = s.doc.features.get(last + 1).map(|f| f.name.clone()) else { return Aside::Free };
+    if move_body_aside(s, cmd, name, last + 1, sources) { Aside::Moved } else { Aside::Kept(taker) }
+}
+
+/// Give the body called `name` just before feature `at`, which takes it, a free name
+/// ([`removed_body_new_name`]), as [`move_removed_body_aside`] says. False, and nothing changed,
+/// when it can't move.
+///
+/// The history is rolled on a copy, and what is renamed there is the design as it was: rolling it
+/// solves the joints and places the saved sections again, and in the design itself parts driven
+/// past a captured position went back to it.
+fn move_body_aside(s: &mut Session, cmd: &str, name: &str, at: usize, sources: &[String]) -> bool {
+    let mut copy = s.scratch();
     // Every feature built, those past the marker too, to see every body that ever has the name;
     // and checked: a background check still running may yet fail a feature.
-    set_marker(s, None);
-    s.settle_feature_checks(true);
-    let moved = match removed_body_new_name(s, name, at, sources) {
-        Some(free) => {
-            set_marker(s, Some(at));
-            let before = s.doc.clone();
-            rename_one(s, cmd, name, &free, false).map(|_| {
-                s.refresh_from(&before, false);
-                Some(free)
-            })
-        }
-        None => Ok(None),
-    };
-    set_marker(s, marker);
+    set_marker(&mut copy, None);
+    copy.settle_feature_checks(true);
+    let Some(free) = removed_body_new_name(&copy, name, at, sources) else { return false };
+    set_marker(&mut copy, Some(at));
+    let before = s.doc.clone();
+    let rolled = copy.doc_mut();
+    *rolled = (*before).clone();
+    rolled.marker = Some(at);
+    if rename_one(&mut copy, cmd, name, &free, false).is_err() {
+        return false;
+    }
+    let mut renamed = (*copy.doc).clone();
+    renamed.marker = before.marker;
+    let (selection, visibility) = (s.selection.clone(), s.visibility.clone());
+    *s.doc_mut() = renamed;
+    s.refresh_from(&before, false);
     s.selection = selection;
     s.visibility = visibility;
-    Ok(match moved? {
-        Some(free) => {
-            follow_moved_body(s, name, &free);
-            Aside::Moved
-        }
-        None if holders.is_empty() => Aside::UsedUp(holder),
-        None => Aside::Kept(holder),
-    })
+    follow_moved_body(s, name, &free);
+    true
 }
 
 /// The display state a removed body has under `old` (hidden, locked, opacity, what an Isolate
@@ -4324,6 +4368,20 @@ pub(super) fn rename_one(s: &mut Session, cmd: &str, given: &str, name: &str, mo
         validate_body_rename(s, cmd, &old, name, |n| st.body(n).is_some(), None)?;
     }
     let moved = match move_removed_body_aside(s, cmd, name, std::slice::from_ref(&old), move_removed)? {
+        // A body used up by a Combine moves aside too when the design keeps settings for it, or
+        // the renamed body would take them over (#41597).
+        Aside::Free if move_removed => match move_recorded_body_aside(s, cmd, name, std::slice::from_ref(&old)) {
+            Aside::Free => false,
+            Aside::Moved => true,
+            Aside::UsedUp(taker) | Aside::Kept(taker) => {
+                return Err(bad(
+                    cmd,
+                    format!(
+                        "`{name}` still keeps the material or other settings of a body that `{taker}` took, and that body can't take another name (a feature is suppressed or fails, or two bodies had the name); choose a different body name"
+                    ),
+                ));
+            }
+        },
         Aside::Free => false,
         Aside::Moved => true,
         Aside::UsedUp(user) => {
