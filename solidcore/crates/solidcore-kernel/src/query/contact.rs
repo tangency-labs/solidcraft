@@ -4482,6 +4482,67 @@ mod tests {
         }
     }
 
+    /// The gap of `a` and `b` to a thousandth of `size`, within `fuel` polls.
+    fn rough_gap(k: &mut Kernel, a: &mut Brep, b: &mut Brep, size: f64, fuel: u64) -> Contact {
+        let identity = cad_geom::affine::IDENTITY;
+        let placement =
+            GapPlacement::new(&identity, &identity, size * 1e-3, f64::INFINITY).unwrap();
+        k.set_cancel_token(crate::kernel::CancelToken::with_fuel(fuel));
+        let gap = solid_gap(k, a, b, &placement).unwrap();
+        k.set_cancel_token(crate::kernel::CancelToken::after_polls(u64::MAX));
+        gap
+    }
+
+    #[test]
+    fn a_ball_in_its_socket_is_measured_from_the_rim() {
+        use crate::boolean::api_brep::boolean_difference;
+        use crate::primitive::api_primitives::create_sphere;
+        // A ball of radius 10 in a socket of radius 10.4 cut into a block's top at z = 0, and slid
+        // out by t: nearest the rim, sqrt(10.4^2 + t^2) - 10. The top's plane runs on into the
+        // ball, and 150000 polls did not tell the two apart.
+        for t in [0.0, 1.0, 4.0] {
+            let mut k = Kernel::default();
+            let block =
+                create_box(&mut k, Point3::new(-16.0, -16.0, -18.0), 32.0, 32.0, 18.0).unwrap();
+            let hollow = create_sphere(&mut k, Point3::ZERO, 10.4).unwrap();
+            let mut socket = boolean_difference(&mut k, block, hollow).unwrap();
+            let mut ball = create_sphere(&mut k, Point3::new(0.0, 0.0, t), 10.0).unwrap();
+            let gap = rough_gap(&mut k, &mut socket, &mut ball, 35.0, 20_000);
+            let expected = det::hypot(10.4, t) - 10.0;
+            assert_eq!(gap.verdict, Verdict::Yes, "{t}: {gap:?}");
+            assert!(
+                gap.lower <= expected && (gap.upper - expected).abs() < 1e-8,
+                "{t}: {gap:?}, expected {expected}"
+            );
+            assert!(gap.upper - gap.lower <= 0.035, "{t}: {gap:?}");
+        }
+    }
+
+    #[test]
+    fn a_pin_across_a_shaft_is_measured_from_the_hole_in_it() {
+        use crate::boolean::api_brep::boolean_difference;
+        use crate::primitive::api_primitives::{create_cylinder, create_cylinder_on};
+        // A pin of radius 3.6 in a hole of radius 4 across a shaft of radius 10, 0.4 apart all
+        // round. The hole's rim lies on the shaft's curved face, which runs on over the pin.
+        let mut k = Kernel::default();
+        let across = Axis2Placement::new(
+            Point3::new(-15.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+        );
+        let shaft = create_cylinder(&mut k, Point3::new(0.0, 0.0, -20.0), 10.0, 40.0).unwrap();
+        let hole = create_cylinder_on(&mut k, &across, 4.0, 30.0).unwrap();
+        let mut shaft = boolean_difference(&mut k, shaft, hole).unwrap();
+        let mut pin = create_cylinder_on(&mut k, &across, 3.6, 30.0).unwrap();
+        let gap = rough_gap(&mut k, &mut shaft, &mut pin, 49.0, 60_000);
+        assert_eq!(gap.verdict, Verdict::Yes, "{gap:?}");
+        assert!(
+            gap.lower <= 0.4 + 1e-9 && (gap.upper - 0.4).abs() < 1e-6,
+            "{gap:?}"
+        );
+        assert!(gap.upper - gap.lower <= 0.049, "{gap:?}");
+    }
+
     #[test]
     fn a_trim_part_on_a_diagonal_arc_clears_a_rectangle_its_box_meets() {
         // a sixteenth of a quarter circle of radius 2 about 45 degrees, as the rational
