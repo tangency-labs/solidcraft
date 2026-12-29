@@ -153,6 +153,7 @@ mod font_literals_tests;
 pub(crate) mod font_preview;
 pub mod fonts;
 pub mod forms_prototype;
+mod paste_job;
 pub use solidcraft_ui_kit::frame;
 pub mod frame_rate;
 pub mod frame_section_picker;
@@ -1260,11 +1261,16 @@ pub struct SolveApp {
     pub deferred: Option<deferred::Deferred>,
     /// Commands waiting their turn, each with its operation's serial ([`operations::serial`]).
     pub deferred_queue: Vec<(String, Value, u64)>,
+    /// The copies of a paste that landed with the one before them, and their replies, until each is
+    /// finished in turn.
+    pub(crate) landed_with: Vec<((String, Value, u64), Value)>,
     /// Dimension values whose change computes off the window thread, their boxes waiting for the
     /// outcome ([`dim_view::Waiting`], #29138).
     pub(crate) dim_waiting: Vec<dim_view::Waiting>,
     /// Links being broken off the window thread, or waiting their turn ([`break_links`], #37964).
     pub(crate) breaking_links: Vec<break_links::BreakLinks>,
+    /// Pastes whose copies compute off the window thread, or wait their turn ([`paste_job`], #35940).
+    pub(crate) pastes: Vec<paste_job::Paste>,
     /// A part drag's release computing off the window thread ([`joint_drag::Released`]).
     pub(crate) released: Option<joint_drag::Released>,
     /// Commands asked for while a tab showed its saved model during a rebuild, each with that
@@ -1844,8 +1850,10 @@ impl SolveApp {
             op_check: op_auto::OpCheck::default(),
             deferred: None,
             deferred_queue: Vec::new(),
+            landed_with: Vec::new(),
             dim_waiting: Vec::new(),
             breaking_links: Vec::new(),
+            pastes: Vec::new(),
             released: None,
             rebuild_queue: Vec::new(),
             start_after_roll: None,
@@ -3577,7 +3585,9 @@ impl SolveApp {
                     self.editing_state = None;
                     self.pending_feature_edit = None;
                     self.pre_edit_component = None;
-                    // So does what it had computing: none of it may land in the new design.
+                    // So does what it had computing: none of it may land in the new design, nor is
+                    // that one told what was pasted into the old.
+                    self.pastes.clear();
                     self.cancel_computing();
                     self.tool = None;
                     self.preview.reset();
