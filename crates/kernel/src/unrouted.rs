@@ -266,6 +266,12 @@ pub fn extrude_to_next(prism: &Body, bodies: &[&Body], along: Vec3) -> Result<To
     solidcraft_kernel_solidcore::extrude_to_next(prism, bodies, along)
 }
 
+/// [`solidcraft_kernel_solidcore::cut_to_next`], marking the Split operation's family used.
+pub fn cut_to_next(prism: &Body, bodies: &[&Body], along: Vec3) -> Result<ToNextEnd> {
+    let _ = which(OpKind::Split);
+    solidcraft_kernel_solidcore::cut_to_next(prism, bodies, along)
+}
+
 /// [`solidcraft_kernel_solidcore::wall_to_next`], marking the Split operation's family used, and the
 /// Draft operation's where the wall's sides lean.
 pub fn wall_to_next(
@@ -475,13 +481,24 @@ pub fn fair_faces(body: &Body, faces: &[usize], opts: &FairOptions) -> Result<(B
 /// [`solidcraft_kernel_solidcore::match_surface_with_warning`], marking the OffsetFaces operation's family used,
 /// and the split family's too: a match cuts the face's holes again with Surface Trim's
 /// dropped-curve cut (#34058), and reads a kept side cut short whole through Untrim (#34302), so
-/// a change to either must rebuild a saved match as well. The warning names a trim at the kept
-/// side the match could not keep.
+/// a change to either must rebuild a saved match as well. A sheet's other faces are sewn back to
+/// the rebuilt one (#36287), as Surface Extend sews its own under the OffsetFaces family. The
+/// warning names a trim at the kept side the match could not keep, and a face of the sheet no
+/// longer joined to the rebuilt one or crossed by it. `keep_others` off gives the rebuilt face
+/// alone, for a match saved before the others were kept.
 #[allow(clippy::too_many_arguments)]
-pub fn match_surface(body: &Body, faces: &[Vec3], target: &Body, target_pick: &[Vec3], order: Continuity) -> Result<(Body, Option<String>)> {
+pub fn match_surface(
+    body: &Body,
+    faces: &[Vec3],
+    target: &Body,
+    target_pick: &[Vec3],
+    order: Continuity,
+    turned_side: bool,
+    keep_others: bool,
+) -> Result<(Body, Option<String>)> {
     let _ = which(OpKind::OffsetFaces);
     crate::result_versions::mark_family(crate::result_versions::Family::Split);
-    solidcraft_kernel_solidcore::match_surface_with_warning(body, faces, target, target_pick, order)
+    solidcraft_kernel_solidcore::match_surface_with_warning(body, faces, target, target_pick, order, turned_side, keep_others)
 }
 
 /// [`solidcraft_kernel_solidcore::thicken_opposite_sides`], marking the Thicken operation's family used.
