@@ -144,6 +144,11 @@ const OP_CS_INTERSECT: &str = "surface::surface::p6::cs_intersect_local_solve";
 /// reaches its desired accuracy in a few; the rest is room for its step cuts and boundary hits.
 /// Named for the callers that report it when the solve finds nothing.
 pub const LOCAL_CURVE_INTERSECT_STEPS: u32 = 20;
+/// The most steps `crossing_by_height` takes: near a crossing each one doubles the right digits.
+const HEIGHT_STEPS: u32 = 10;
+/// How many tolerances a curve must rise off the surface on both sides of a crossing
+/// `crossing_by_height` gives.
+const CLEAR_HEIGHT: f64 = 10.0;
 const OP_SC: &str = "surface::surface::p6::sc_local_solve";
 
 /// `SM_CONTINUITY_ANGLE` (`SM_ANG_TOL_DEG`, degrees): the default angle tolerance of
@@ -1106,6 +1111,33 @@ impl Surface {
             }
         }
 
+        // The point-match only takes steps that bring the two points together, and next to a
+        // shallow crossing a good one along the curve moves them apart by its bend first (the
+        // Maratos effect). The height over the surface has no such term.
+        if dist >= distance_tolerance {
+            let crossing = match self.crossing_by_height(
+                k,
+                uv_domain,
+                curve,
+                interval,
+                uv,
+                t,
+                distance_tolerance,
+            ) {
+                Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                // a place without a normal or a foot leaves the answer as it was
+                Err(_) => None,
+                Ok(crossing) => crossing,
+            };
+            if let Some([crossing, u, v]) = crossing {
+                t = crossing;
+                uv = Point2::new(u, v);
+                dist = curve
+                    .evaluate_point(k, t)?
+                    .distance(self.evaluate_point(k, uv)?);
+            }
+        }
+
         // If we're at a singularity, any value of the degenerate parameter will be a
         // solution: return a parameter value on one end of the degenerate domain,
         // whichever end is closer to the guess point.
@@ -1130,6 +1162,58 @@ impl Surface {
                 t,
                 deviation: dist,
             }));
+        }
+        Ok(None)
+    }
+
+    /// Not upstream (#10966): where `curve` goes through the surface, by Newton's method on its
+    /// height over the surface, `h(t) = (C(t) - S(foot of C(t))) . n`, from `t` with the foot
+    /// sought from `uv`. As the foot is the closest point, `h' = C' . n`. `[t, u, v]` of a
+    /// crossing inside `interval` and `uv_domain` that [`stands_clear`], `None` when the steps
+    /// lead out of `interval`, off the surface or to no zero.
+    #[allow(clippy::too_many_arguments)]
+    fn crossing_by_height(
+        &self,
+        k: &Kernel,
+        uv_domain: &Extent2d,
+        curve: &Curve,
+        interval: &Extent1d,
+        uv: Point2,
+        t: f64,
+        distance_tolerance: f64,
+    ) -> Result<Option<[f64; 3]>> {
+        // the feet may lie beside `uv_domain` on the way
+        let natural = self.natural_uv_domain_with_nurb(k)?;
+        let (mut t, mut uv) = (t, uv);
+        for _ in 0..HEIGHT_STEPS {
+            let at = curve.evaluate(k, t, 1, true, false)?;
+            let (point, along) = (vec_at(&at, 0)?, vec_at(&at, 1)?);
+            let drop =
+                self.local_point_solve::<()>(k, &natural, SolverOperation::Minimize, point, uv)?;
+            if !drop.found {
+                return Ok(None);
+            }
+            uv = Point2::new(drop.solution.start.param(0)?, drop.solution.start.param(1)?);
+            let foot = self.evaluate_point(k, uv)?;
+            let normal = self.evaluate_normal(k, uv, Side::Left, Side::Left)?;
+            let gap = point - foot;
+            let height = gap.dot(normal);
+            if (gap - normal * height).length() > distance_tolerance {
+                // past the surface's border
+                return Ok(None);
+            }
+            if height.abs() <= EFF_ZERO * (1.0 + foot.max_dimension()) {
+                let inside = interval.contains_value(t, 0.0) && uv_domain.contains_point(uv, 0.0);
+                let clear = CLEAR_HEIGHT * distance_tolerance / along.dot(normal).abs();
+                let stands = inside && stands_clear(k, curve, interval, t, clear)?;
+                return Ok(stands.then_some([t, uv.x, uv.y]));
+            }
+            let step = height / along.dot(normal);
+            let next = (t - step).max(interval.min()).min(interval.max());
+            if !step.is_finite() || next == t {
+                return Ok(None);
+            }
+            t = next;
         }
         Ok(None)
     }
@@ -3005,6 +3089,23 @@ fn sp_local_solve<O: SolutionObject>(
     )
 }
 
+/// Whether a crossing of `curve` at `t` that needs `clear` of parameter to leave the surface has
+/// that much on both sides: no more than `interval` is long, and before the curve ends. Where it
+/// has not, the curve lies on the surface as far as the bodies' tolerances tell, or its end is that
+/// contact already, and the pieces cut there are too thin to be told apart.
+fn stands_clear(
+    k: &Kernel,
+    curve: &Curve,
+    interval: &Extent1d,
+    t: f64,
+    clear: f64,
+) -> Result<bool> {
+    let whole = curve.natural_interval();
+    Ok(clear <= interval.length()
+        && ((whole.contains_value(t - clear, 0.0) && whole.contains_value(t + clear, 0.0))
+            || curve.is_closed(k, &whole, 0.0)?))
+}
+
 /// The Newton solve of `LocalCurveIntersect`: `SmLocalSolveNd` over
 /// `SmCSIntersectENFO(curve, surface, squared_tol)` with the clamped (non-periodic)
 /// `intervals`, from `guess`, to `SolveIt`'s tolerance `solve_tol` (desired accuracy
@@ -3469,6 +3570,78 @@ mod tests {
         assert!(!Arc::ptr_eq(&first, &after));
         assert_eq!(*after, want);
         assert!(Arc::ptr_eq(&first, &s.continuities(&k).unwrap()));
+    }
+
+    /// solidcraft#10966: the end circle of a rod with a ring's own tube radius, a little inside
+    /// the ring's cut end, goes through the ring at two points at about 0.003 rad. They are found
+    /// however the circle is turned, so wherever its leaves begin. By hand: with the ring of radii
+    /// `R`, `r` about z and the circle about `(-R, d, 0)` in the plane `y = d`, a common point has
+    /// `x = -R + d^2 / 4R` and `z^2 = r^2 - (x + R)^2`.
+    #[test]
+    fn a_shallow_crossing_is_found_however_the_curve_is_turned() {
+        use crate::curve::ellipse::{Ellipse, EllipseOptions};
+        use crate::surface::torus::{Torus, TorusOptions};
+
+        let k = Kernel::default();
+        let turn = Extent2d::from_bounds(0.0, 0.0, 360.0, 360.0);
+        for (major, tube, deep) in [(35.5, 5.0, 1.0), (35.5, 5.0, 0.5), (100.0, 10.0, 1.0)] {
+            let ring = Torus::new(
+                &k,
+                Point3::new(0.0, 0.0, 0.0),
+                Vec3::X,
+                Vec3::Y,
+                turn,
+                major,
+                tube,
+                TorusOptions::default(),
+            );
+            let ring = Surface::from(ring.unwrap());
+            let all = ring.natural_uv_domain_with_nurb(&k).unwrap();
+            let half = Extent2d::from_points(
+                all.min(),
+                Point2::new(all.evaluate(0.5, 0.0).x, all.max().y),
+            );
+            let u = deep * deep / (4.0 * major);
+            let z = (tube * tube - u * u).sqrt();
+            for step in 0..24 {
+                let (sin, cos) =
+                    crate::math::det::sin_cos((f64::from(step) * 15.0 + 5.3).to_radians());
+                let circle = Ellipse::new_circle(
+                    &k,
+                    Point3::new(-major, deep, 0.0),
+                    Vec3::new(cos, 0.0, sin),
+                    Vec3::new(-sin, 0.0, cos),
+                    Extent1d::from_min_max(0.0, 360.0),
+                    tube,
+                    &EllipseOptions::default(),
+                );
+                let circle = Curve::from(circle.unwrap());
+                let found = ring
+                    .global_curve_intersect(
+                        &k,
+                        [Obj(0), Obj(1)],
+                        &half,
+                        &circle,
+                        &circle.natural_interval(),
+                        1e-5,
+                    )
+                    .unwrap();
+                let mut heights = Vec::new();
+                for hit in found.as_slice() {
+                    let at = circle
+                        .evaluate_point(&k, hit.start.param(0).unwrap())
+                        .unwrap();
+                    assert!(
+                        (at.x - (u - major)).abs() < 1e-7,
+                        "{major} {deep} {step}: {at:?}"
+                    );
+                    heights.push(at.z);
+                }
+                heights.sort_by(f64::total_cmp);
+                assert_eq!(heights.len(), 2, "{major} {deep} {step}: {heights:?}");
+                assert!((heights[0] + z).abs() < 1e-7 && (heights[1] - z).abs() < 1e-7);
+            }
+        }
     }
 
     /// solidcraft#27976: a circle in plane `x = -8.0` dipping 0.002 mm past the crest

@@ -8286,6 +8286,71 @@ fn a_boss_overhanging_a_half_torus_flat_face_by_a_tolerance_at_its_seam_joins() 
     }
 }
 
+/// solidcraft#10966: a rod of a ring's own tube radius that starts a little inside the cut end of
+/// half the ring, along its tangent there. The two walls touch along the circle of the cut and go
+/// through each other along two arcs that leave it at two points and end on the rod's end circle,
+/// at about 0.003 rad. Where the rod's seam sat decided whether both ends were found: the join was
+/// refused with "the intersection loop is left open across the cut" on half of the turns, among
+/// them 35.128 degrees, where SolidCraft starts a cylinder.
+///
+/// In the ring's section at a height y past the cut, `w = sqrt(r^2 - z^2)` either side of the axis,
+/// the ring is `y^2 / 2(R + w)` or so narrower than the rod on its outer side and wider on its inner
+/// one, so they share `w - R + sqrt((R + w)^2 - y^2)` of that line.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's own measure, not ops geometry
+fn a_rod_joins_a_half_ring_it_starts_a_little_inside_however_it_is_turned() {
+    all_fixes();
+    let (major, tube, long) = (35.5, 5.0, 60.0);
+    let ring = solidcore_ops::make_torus([0.0; 3], major, tube).unwrap();
+    let away = make_box([-50.0, -50.0, -10.0], [100.0, 50.0, 20.0]).unwrap();
+    let half = boolean(ring, away, BooleanOp::Subtract).unwrap().unwrap();
+    for (deep, turns) in [(0.5, [0.0, 35.128, 124.0]), (1.0, [20.0, 35.128, 50.0])] {
+        // Simpson over y and the angle with z = r sin a, w = r cos a
+        let n = 200_u32;
+        let weight = |i: u32| match i {
+            0 => 1.0,
+            i if i == n => 1.0,
+            i if i % 2 == 1 => 4.0,
+            _ => 2.0,
+        };
+        let (dy, da) = (deep / f64::from(n), PI / f64::from(n));
+        let mut shared = 0.0;
+        for i in 0..=n {
+            let y = dy * f64::from(i);
+            for j in 0..=n {
+                let w = tube * det::sin(da * f64::from(j));
+                let line = w - major + ((major + w) * (major + w) - y * y).sqrt();
+                shared += weight(i) * weight(j) * line * w;
+            }
+        }
+        shared *= dy * da / 9.0;
+        let want = PI * PI * major * tube * tube + PI * tube * tube * long - shared;
+        for turn in turns {
+            let (sin, cos) = det::sin_cos(f64::to_radians(turn));
+            let rod = solidcore_ops::make_cylinder([0.0; 3], tube, long).unwrap();
+            // turned about its axis, then z laid along -y from (-R, deep, 0)
+            rod.transform(&[
+                [cos, 0.0, sin, 0.0],
+                [-sin, 0.0, cos, 0.0],
+                [0.0, -1.0, 0.0, 0.0],
+                [-major, deep, 0.0, 1.0],
+            ])
+            .unwrap();
+            let joined = boolean(round_tripped(&half), round_tripped(&rod), BooleanOp::Union)
+                .unwrap_or_else(|e| panic!("{deep} turned {turn}: {e:?}"))
+                .unwrap();
+            let report = joined.check(CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "{deep} turned {turn}: {}", report.text);
+            assert_eq!(joined.solid_count().unwrap(), 1, "{deep} turned {turn}");
+            let v = volume(&joined);
+            assert!(
+                (v - want).abs() <= 1e-7 * want,
+                "{deep} turned {turn}: {v} vs {want}"
+            );
+        }
+    }
+}
+
 /// tangency-labs/solidcraft#18235: a half torus of radii 30 and 8 (cut flat at z = 0), and
 /// two pins of radius 0.95 and height 1.9 joined in turn under its flat face at x = 36.4,
 /// their axes 1.9 − ε apart so that they overlap by ε, all through their records as SolidCraft
