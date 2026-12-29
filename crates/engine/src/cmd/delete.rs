@@ -469,7 +469,7 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
     let sketch_only = s.active_sketch.is_some()
         && !items.is_empty()
         && items.iter().all(|item| {
-            matches!(item, Sel::SketchCurve { .. } | Sel::SketchPoint { .. } | Sel::SketchMidpoint { .. } | Sel::SketchConstraint { .. })
+            matches!(item, Sel::SketchCurve { .. } | Sel::SketchPoint { .. } | Sel::SketchMidpoint { .. } | Sel::SketchConstraint { .. } | Sel::SketchPattern { .. })
                 || matches!(item, Sel::Profile { sketch, .. } if s.active_sketch == Some(*sketch))
         })
         && ["joints", "occurrences", "components", "canvases", "point_clouds"].iter().all(|key| keys(p, key).is_empty());

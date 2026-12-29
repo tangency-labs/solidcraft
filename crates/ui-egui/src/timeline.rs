@@ -443,7 +443,7 @@ fn of_open_sketch(item: &solidcraft_engine::Sel) -> bool {
     use solidcraft_engine::Sel;
     match item {
         Sel::SketchPoint { id } => Sel::point_sketch(id).is_none(),
-        Sel::SketchCurve { sketch: None, .. } | Sel::SketchMidpoint { .. } | Sel::SketchConstraint { .. } => true,
+        Sel::SketchCurve { sketch: None, .. } | Sel::SketchMidpoint { .. } | Sel::SketchConstraint { .. } | Sel::SketchPattern { .. } => true,
         _ => false,
     }
 }

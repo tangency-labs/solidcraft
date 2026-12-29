@@ -89,6 +89,7 @@ impl Category {
             | Sel::SketchCurve { .. }
             | Sel::ExternalSketchCurve { .. }
             | Sel::SketchConstraint { .. }
+            | Sel::SketchPattern { .. }
             | Sel::Profile { .. } => Category::Sketch,
             Sel::Face { .. } | Sel::CutFace { .. } | Sel::Feature { .. } => Category::Faces,
             Sel::Edge { .. } | Sel::CutEdge { .. } => Category::Edges,
@@ -933,7 +934,7 @@ fn hierarchy_for(app: &SolveApp, sel: &Sel) -> Vec<GroupSeg> {
         Sel::Vertex { body, .. } | Sel::Edge { body, .. } | Sel::Face { body, .. } | Sel::Body { name: body } => body_hierarchy(app, body),
         Sel::CutFace { body, .. } | Sel::CutEdge { body, .. } | Sel::CutVertex { body, .. } => body_hierarchy(app, body),
         Sel::Occurrence { path } => occurrence_chain(app, path),
-        Sel::SketchPoint { .. } | Sel::SketchMidpoint { .. } | Sel::SketchCurve { .. } | Sel::SketchConstraint { .. } => {
+        Sel::SketchPoint { .. } | Sel::SketchMidpoint { .. } | Sel::SketchCurve { .. } | Sel::SketchConstraint { .. } | Sel::SketchPattern { .. } => {
             let Some(sid) = app.session.active_sketch else { return Vec::new() };
             let comp = app.session.doc.feature(sid).map(|f| f.component).unwrap_or(0);
             let mut segs = component_chain(app, comp);

@@ -7273,6 +7273,9 @@ pub(super) fn sketch_delete(s: &mut Session, p: &Value) -> Result<Value> {
                     points.extend(instance.points.iter().filter_map(|(_, q)| sk.point_index(q)));
                     cons.extend(instance.constraints.iter().cloned());
                 }
+                // Its spacing dimension names the pattern, not a copy.
+                let spacing = sk.constraints.iter().filter(|c| matches!(&c.kind, ConstraintKind::PatternSpacing { pattern, .. } if pattern == id));
+                cons.extend(spacing.map(|c| c.id.clone()));
             } else {
                 return Err(bad(cmd, format!("unknown sketch entity `{id}`")));
             }

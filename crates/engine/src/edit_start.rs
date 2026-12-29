@@ -173,6 +173,7 @@ impl Session {
                             | crate::Sel::SketchPoint { .. }
                             | crate::Sel::SketchMidpoint { .. }
                             | crate::Sel::SketchConstraint { .. }
+                            | crate::Sel::SketchPattern { .. }
                     ) || matches!(item, crate::Sel::Profile { sketch, .. } if Some(*sketch) == self.active_sketch)
                 })
             {

@@ -4191,9 +4191,11 @@ fn sel_hash(x: &Sel) -> u64 {
         Sel::Occurrence { path } => path.hash(&mut h),
         Sel::JointOrigin { name } => name.hash(&mut h),
         Sel::Plane { name, feature } | Sel::ConstructionPoint { name, feature } | Sel::Axis { name, feature } => (name, feature).hash(&mut h),
-        Sel::Body { name } | Sel::SketchPoint { id: name } | Sel::SketchMidpoint { id: name } | Sel::SketchConstraint { id: name } => {
-            name.hash(&mut h)
-        }
+        Sel::Body { name }
+        | Sel::SketchPoint { id: name }
+        | Sel::SketchMidpoint { id: name }
+        | Sel::SketchConstraint { id: name }
+        | Sel::SketchPattern { id: name } => name.hash(&mut h),
         Sel::Edge { body, index, point: p } | Sel::Face { body, index, point: p } => {
             (body, index).hash(&mut h);
             point(p, &mut h);

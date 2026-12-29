@@ -1580,7 +1580,12 @@ pub(crate) fn fits(a: Accept, s: &Sel) -> bool {
         Sel::ExternalSketchPoint { .. } => a & selection::EXTERNAL_POINTS != 0,
         // A point on another copy of a part: a joint's origin there.
         Sel::PlacedSketchPoint { .. } => a & selection::SNAP_POINTS != 0,
-        Sel::Drawing { .. } | Sel::SketchMidpoint { .. } | Sel::SketchConstraint { .. } | Sel::SketchPattern { .. } | Sel::Occurrence { .. } | Sel::JointOrigin { .. } => false,
+        Sel::Drawing { .. }
+        | Sel::SketchMidpoint { .. }
+        | Sel::SketchConstraint { .. }
+        | Sel::SketchPattern { .. }
+        | Sel::Occurrence { .. }
+        | Sel::JointOrigin { .. } => false,
     }
 }
 
