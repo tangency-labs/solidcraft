@@ -59,10 +59,11 @@ pub(crate) fn sketch_off_lines(sketch: Vec<Path>, lines: &[Line], reach: f64) ->
 /// The least share of a run that another run draws before it is left out ([`drawn_once`]).
 const LEAST_SHARE: f64 = 0.1;
 
-/// `runs` with each stretch drawn once: what a run before it in the list draws within `reach` is
-/// taken out of a run. Seen from above, a tube's two rims lie on each other, sampled apart. A
+/// `runs` with each stretch drawn once: what is left of a run before it in the list and lies within
+/// `reach` is taken out of a run. Seen from above, a tube's two rims lie on each other, sampled apart. A
 /// stretch shorter than a tenth of the run stays: there one curve leaves another along it, as an
-/// outline leaves a rim. `check` is asked before each run, and its error ends the work.
+/// outline leaves a rim. A short rest goes only where a run before it lies within twice the reach: it
+/// is the seam between two lines a reach apart, no line of its own. `check` is asked before each run, and its error ends the work.
 pub(crate) fn drawn_once<E>(runs: &[Path], reach: f64, mut check: impl FnMut() -> Result<(), E>) -> Result<Vec<Vec<Path>>, E> {
     let line = |a: Vec2, b: Vec2| Line { a, b, hidden: false, owner: None, covered: false, depth: 0. };
     let mut lines = Vec::new();
@@ -75,7 +76,9 @@ pub(crate) fn drawn_once<E>(runs: &[Path], reach: f64, mut check: impl FnMut() -
     if lines.is_empty() || !(reach > 0.) {
         return Ok(runs.iter().map(|run| vec![run.clone()]).collect());
     }
-    let grid = Grid::new(&lines, reach);
+    let (grid, wide) = (Grid::new(&lines, reach), Grid::new(&lines, 2. * reach));
+    // What the result still draws of each line: a stretch that is left out covers no other.
+    let mut drawn_still = vec![true; lines.len()];
     let mut seen = vec![usize::MAX; lines.len()];
     let mut stamp = 0usize;
     let mut result = Vec::with_capacity(runs.len());
@@ -88,7 +91,7 @@ pub(crate) fn drawn_once<E>(runs: &[Path], reach: f64, mut check: impl FnMut() -
         for w in run.points.windows(2) {
             let long = w[0].dist(w[1]);
             starts.push((length, long));
-            let drawn = grid.drawn(w[0], w[1], &lines, &mut seen, stamp, |i, _| i < before);
+            let drawn = grid.drawn(w[0], w[1], &lines, &mut seen, stamp, |i, _| i < before && drawn_still.get(i) == Some(&true));
             stamp += 1;
             spans.extend(drawn.into_iter().map(|(lo, hi)| (length + lo * long, length + hi * long)));
             length += long;
@@ -103,20 +106,52 @@ pub(crate) fn drawn_once<E>(runs: &[Path], reach: f64, mut check: impl FnMut() -
         }
         let mut parts = Vec::new();
         let mut left = Vec::new();
+        // The longest stretch left of each chord, with the part it went to.
+        let mut longest: Vec<Option<(usize, f64, f64)>> = Vec::with_capacity(starts.len());
         for (w, (start, long)) in run.points.windows(2).zip(starts) {
+            let mut most: Option<(usize, f64, f64)> = None;
+            let mut stays = |part: usize, lo: f64, hi: f64| {
+                if hi > lo && most.is_none_or(|(_, a, b)| hi - lo > b - a) {
+                    most = Some((part, lo, hi));
+                }
+            };
             let at = |s: f64| ((s - start) / long).clamp(0., 1.);
             let mut cursor = 0.;
             for (lo, hi) in gone.iter().filter(|(lo, hi)| *hi > start && *lo < start + long) {
                 keep(&mut left, &mut parts, run.hidden, w[0], w[1], cursor, at(*lo));
+                stays(parts.len(), cursor, at(*lo));
                 end(&mut left, &mut parts, run.hidden);
                 cursor = at(*hi);
             }
             keep(&mut left, &mut parts, run.hidden, w[0], w[1], cursor, 1.);
+            stays(parts.len(), cursor, 1.);
+            longest.push(most);
         }
         end(&mut left, &mut parts, run.hidden);
-        // What is left between two lines a reach apart is no line of its own.
-        parts.retain(|part| run_length(part) > 4. * reach);
-        result.push(parts);
+        let own: Vec<bool> = parts
+            .iter()
+            .map(|part| {
+                let (long, mut near) = (run_length(part), 0.);
+                if long <= 4. * reach {
+                    for w in part.points.windows(2) {
+                        let drawn = wide.drawn(w[0], w[1], &lines, &mut seen, stamp, |i, _| i < before && drawn_still.get(i) == Some(&true));
+                        stamp += 1;
+                        near += drawn.iter().map(|(lo, hi)| (hi - lo) * w[0].dist(w[1])).sum::<f64>();
+                    }
+                }
+                near < long * (1. - 1e-9)
+            })
+            .collect();
+        for (i, most) in (before..).zip(longest) {
+            let left = most.filter(|(part, ..)| own.get(*part) == Some(&true));
+            if let (Some(line), Some(still)) = (lines.get_mut(i), drawn_still.get_mut(i)) {
+                *still = left.is_some();
+                if let Some((_, lo, hi)) = left {
+                    (line.a, line.b) = (line.a + (line.b - line.a) * lo, line.a + (line.b - line.a) * hi);
+                }
+            }
+        }
+        result.push(parts.into_iter().zip(own).filter_map(|(part, own)| own.then_some(part)).collect());
     }
     Ok(result)
 }
@@ -426,6 +461,28 @@ mod tests {
         assert_eq!(once.iter().map(Vec::len).collect::<Vec<_>>(), [1, 0, 0, 1, 1, 1], "{lengths:?}");
         assert!((lengths[3] - 40.).abs() < 1e-9 && (lengths[5] - 10.).abs() < 0.1, "{lengths:?}");
         assert_eq!(drawn_once(&runs, 0.05, || Err("stopped")).unwrap_err(), "stopped");
+    }
+
+    /// Three lines 0.012 apart with a reach of 0.015: the first draws the second, and the second, left
+    /// out, draws nothing, so the third stays.
+    #[test]
+    fn a_curve_that_is_left_out_covers_no_other() {
+        let runs = [path(&[(0., 0.), (10., 0.)], false), path(&[(0., 0.012), (9., 0.012)], false), path(&[(0., 0.024), (8., 0.024)], false)];
+        let once = drawn_once(&runs, 0.015, || Ok::<(), ()>(())).unwrap();
+        let lengths: Vec<f64> = once.iter().map(|parts| length(parts)).collect();
+        assert_eq!(lengths, [10., 0., 8.]);
+    }
+
+    /// A line that runs 0.05 past the end of the one over it keeps that end, which nothing else draws:
+    /// the first reaches to 10 + sqrt(0.015^2 - 0.005^2) = 10.0141 along it. The seam it leaves where
+    /// two lines end 0.04 apart is covered by both and goes.
+    #[test]
+    fn a_short_end_no_other_curve_draws_stays() {
+        let once = |runs: &[Path]| drawn_once(runs, 0.015, || Ok::<(), ()>(())).unwrap();
+        let tail = once(&[path(&[(0., 0.), (10., 0.)], false), path(&[(9., 0.005), (10.05, 0.005)], false)]);
+        assert!((length(&tail[1]) - (0.05 - 2e-4_f64.sqrt())).abs() < 1e-6, "{tail:?}");
+        let seam = once(&[path(&[(0., 0.), (10., 0.)], false), path(&[(10.04, 0.), (20., 0.)], false), path(&[(0., 0.), (20., 0.)], false)]);
+        assert!(seam[2].is_empty(), "{seam:?}");
     }
 
     #[test]

@@ -371,7 +371,12 @@ pub struct ViewSvgGroup {
 /// Refused with nothing to draw, or for a number that is not finite.
 pub fn write_view_svg(groups: &[ViewSvgGroup], stroke: f64, margin: f64) -> Result<(String, [f64; 2])> {
     let mut b = Bounds::new();
-    groups.iter().flat_map(|g| &g.paths).for_each(|path| b.add_segs(path));
+    // The curves themselves, not points along them: a cubic's top lies between those.
+    for seg in groups.iter().flat_map(|g| &g.paths).flatten() {
+        let round = seg.bounds();
+        b.add(round.min);
+        b.add(round.max);
+    }
     if !b.any {
         return Err(IoError::Invalid("nothing to export: the view has no lines".into()));
     }
@@ -423,6 +428,15 @@ mod tests {
         assert!(svg.contains("width=\"30mm\" height=\"20mm\" viewBox=\"0 0 30 20\""), "{svg}");
         // Y is flipped: the sketch's lower left (0, 0) is the page's (0, 20).
         assert!(svg.contains("<path d=\"M0 20L30 20L30 0L0 0L0 20Z\"/>"), "{svg}");
+    }
+
+    /// The page holds the whole curve: this cubic's y is 51 t - 49.5 t^2, at most 51^2 / 198.
+    #[test]
+    fn a_views_page_reaches_to_the_top_of_a_cubic() {
+        let curve = Seg2::Cubic { p0: Vec2::new(0.0, 0.0), p1: Vec2::new(1.0 / 3.0, 17.0), p2: Vec2::new(2.0 / 3.0, 17.5), p3: Vec2::new(1.0, 1.5) };
+        let group = ViewSvgGroup { id: "edges", dashed: false, paths: vec![vec![curve]] };
+        let (_, [width, height]) = write_view_svg(&[group], 0.01, 0.0).unwrap();
+        assert!((width - 1.01).abs() < 1e-9 && (height - (2601.0 / 198.0 + 0.01)).abs() < 1e-9, "{width} {height}");
     }
 
     #[test]

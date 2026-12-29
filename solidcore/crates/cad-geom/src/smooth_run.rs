@@ -9,7 +9,10 @@
 //! their share of the length and are moved to each point's nearest one a few times. Where one
 //! cubic is not enough the stretch is cut into the longest pieces that fit, two neighbours
 //! keeping one direction where they meet, so the curve stays smooth. The fit is measured at the
-//! points, not proved.
+//! points and halfway between them, not proved.
+//!
+//! A straight side that runs smoothly into a bend is one long chord beside short ones. Such a chord
+//! is a line of its own ([`straight_chords`]), and the curve beside it leaves along it.
 
 use cad_values::{Seg2, Vec2};
 
@@ -23,6 +26,10 @@ const KINK: f64 = 0.2;
 const KINK_RATIO: f64 = 3.0;
 /// How often the points' parameters are moved to their nearest ones before a fit is given up.
 const PASSES: usize = 5;
+/// How many times longer than one beside it a chord is to be a straight side, not part of the bend.
+const LONG: f64 = 4.0;
+/// The share of the bend beside it a chord may have and still be a straight side.
+const FLAT: f64 = 0.25;
 
 /// The run through `points` in order as lines and cubics, end to end: each point lies within
 /// about `tolerance` of them, a point nearer than that to the one before it left out. `closed`
@@ -41,39 +48,197 @@ pub fn smooth_run(points: &[Vec2], closed: bool, tolerance: f64) -> Vec<Seg2> {
     }
     // Two points there and back are no loop.
     let closed = closed && run.len() > 2;
-    let mut seam = None;
+    run = without_middles(&run, closed, 1e-3 * tolerance);
+    let closed = closed && run.len() > 2;
+    let turns = turns(&run, closed);
+    let sags = sags(&run, &turns, closed);
+    let straight = straight_chords(&run, &turns, &sags, tolerance, closed);
+    let n = run.len();
+    let before = |i: usize| {
+        if closed {
+            (i + n - 1) % n
+        } else {
+            i.wrapping_sub(1)
+        }
+    };
+    let is_straight = |i: usize| straight.get(i).copied().unwrap_or(false);
+    let mut nodes: Vec<Node> = (0..n)
+        .map(|i| {
+            let (from, to) = (is_straight(before(i)), is_straight(i));
+            // The bend beside a straight side leaves along it unless it meets it at an angle:
+            // then the turn between them is more than the bend's next one.
+            let meets = |next: usize| {
+                let next = turns.get(next).copied().unwrap_or(0.0);
+                turns.get(i).is_some_and(|turn| *turn <= next)
+            };
+            let after = if closed { (i + 1) % n } else { i + 1 };
+            Node {
+                cut: from || to || corner(&turns, i, closed),
+                leave: (from && meets(after))
+                    .then(|| chord(&run, before(i)))
+                    .flatten(),
+                reach: (to && meets(before(i))).then(|| chord(&run, i)).flatten(),
+            }
+        })
+        .collect();
+    let mut sags = sags;
+    let mut straight = straight.clone();
     if closed {
-        let turns = turns(&run, true);
-        match (0..run.len()).find(|&i| corner(&turns, i, true)) {
-            Some(first) => run.rotate_left(first),
+        match nodes.iter().position(|node| node.cut) {
+            Some(first) => {
+                run.rotate_left(first);
+                nodes.rotate_left(first);
+                sags.rotate_left(first);
+                straight.rotate_left(first);
+            }
             // Smooth all round: it starts and ends in one direction.
             None => {
                 if let (Some(last), Some(a), Some(b)) = (run.last(), run.first(), run.get(1)) {
-                    seam = through(*last, *a, *b);
+                    let seam = through(*last, *a, *b);
+                    if let Some(node) = nodes.first_mut() {
+                        (node.leave, node.reach) = (seam, seam);
+                    }
                 }
             }
         }
         run.extend(run.first().copied());
+        nodes.extend(nodes.first().copied());
     }
-    let turns = turns(&run, false);
     let mut out = Vec::new();
     let mut from = 0;
     for to in 1..run.len() {
-        let end = to + 1 == run.len();
-        if (end || corner(&turns, to, false))
-            && let Some(stretch) = run.get(from..=to)
+        if (to + 1 == run.len() || nodes.get(to).is_some_and(|node| node.cut))
+            && let Some(points) = run.get(from..=to)
         {
-            smooth_stretch(
-                stretch,
-                seam.filter(|_| from == 0),
-                seam.filter(|_| end),
-                tolerance,
-                &mut out,
-            );
+            let stretch = Stretch {
+                points,
+                sags: sags.get(from..to).unwrap_or(&[]),
+                start: nodes.get(from).and_then(|node| node.leave),
+                end: nodes.get(to).and_then(|node| node.reach),
+            };
+            if straight.get(from) == Some(&true) {
+                out.extend(
+                    points
+                        .first()
+                        .zip(points.last())
+                        .map(|(a, b)| Seg2::Line { a: *a, b: *b }),
+                );
+            } else {
+                smooth_stretch(&stretch, tolerance, &mut out);
+            }
             from = to;
         }
     }
     out
+}
+
+/// What the run does at one of its points.
+#[derive(Clone, Copy)]
+struct Node {
+    /// A stretch ends here: at a corner and at both ends of a straight side.
+    cut: bool,
+    /// The direction the stretch after this point starts in, where it is known.
+    leave: Option<Vec2>,
+    /// The direction the stretch before this point ends in, where it is known.
+    reach: Option<Vec2>,
+}
+
+/// The direction of the chord from point `i` to the next.
+fn chord(run: &[Vec2], i: usize) -> Option<Vec2> {
+    (*run.get((i + 1) % run.len().max(1))? - *run.get(i)?).normalized()
+}
+
+/// The points without those that lie on the line between their neighbours to `flat`: the middles of
+/// a straight side in several chords. On a bend the point stays, as it lies off that line.
+fn without_middles(run: &[Vec2], closed: bool, flat: f64) -> Vec<Vec2> {
+    let on_line = |a: Vec2, p: Vec2, b: Vec2| {
+        let along = b - a;
+        let t = (p - a).dot(along) / along.len2();
+        t > 0.0 && t < 1.0 && p.dist(a.lerp(b, t)) <= flat
+    };
+    let mut out: Vec<Vec2> = Vec::with_capacity(run.len());
+    for (i, p) in run.iter().enumerate() {
+        let middle = out
+            .last()
+            .zip(run.get(i + 1))
+            .is_some_and(|(a, b)| on_line(*a, *p, *b));
+        if !middle {
+            out.push(*p);
+        }
+    }
+    if closed
+        && let ([first, second, ..], [.., last]) = (out.as_slice(), out.as_slice())
+        && out.len() > 3
+    {
+        // The run started in the middle of a side.
+        if on_line(*last, *first, *second) {
+            out.remove(0);
+        }
+        if let ([first, ..], [.., one, last]) = (out.as_slice(), out.as_slice())
+            && on_line(*one, *last, *first)
+            && out.len() > 3
+        {
+            out.pop();
+        }
+    }
+    out
+}
+
+/// How far a curve bends out from each chord when it turns by the mean of the turns at the chord's
+/// ends: an eighth of the length times the turn, as on a circle.
+fn sags(run: &[Vec2], turns: &[f64], closed: bool) -> Vec<f64> {
+    let n = run.len();
+    (0..if closed { n } else { n - 1 })
+        .map(|i| {
+            let j = (i + 1) % n;
+            match (run.get(i), run.get(j), turns.get(i), turns.get(j)) {
+                (Some(a), Some(b), Some(t), Some(u)) => a.dist(*b) * (t + u) / 16.0,
+                _ => 0.0,
+            }
+        })
+        .collect()
+}
+
+/// Which chords are straight sides of their own. The chords of a curve all bend out by about the
+/// tolerance, so one that would bend out by more is a side where it is also far longer than one
+/// beside it, or where the turns at its ends are those of the bends beside it alone: where a side
+/// meets a circle the run turns by half as much as at the circle's next point.
+fn straight_chords(
+    run: &[Vec2],
+    turns: &[f64],
+    sags: &[f64],
+    tolerance: f64,
+    closed: bool,
+) -> Vec<bool> {
+    let (n, m) = (run.len(), sags.len());
+    let turn = |i: usize| turns.get(i).copied().unwrap_or(0.0);
+    let long = |i: usize| match (run.get(i), run.get((i + 1) % n)) {
+        (Some(a), Some(b)) => a.dist(*b),
+        _ => 0.0,
+    };
+    sags.iter()
+        .enumerate()
+        .map(|(i, sag)| {
+            if *sag <= tolerance {
+                return false;
+            }
+            let (from, to) = (i, (i + 1) % n);
+            // The chord beside each end that isn't an end of the run or a corner, with the turn at
+            // the end and the one at that chord's other end.
+            let first = (closed || i > 0).then(|| (from, (i + m - 1) % m, (from + n - 1) % n));
+            let last = (closed || i + 1 < m).then(|| (to, (i + 1) % m, (to + 1) % n));
+            let beside = || {
+                first
+                    .into_iter()
+                    .chain(last)
+                    .filter(|(at, ..)| turn(*at) > 0.0 && !corner(turns, *at, closed))
+            };
+            let longer = beside().any(|(_, chord, _)| long(i) >= LONG * long(chord));
+            let bend_ends = beside().next().is_some()
+                && beside().all(|(at, _, next)| 2.0 * turn(at) - turn(next) <= FLAT * turn(at));
+            longer || bend_ends
+        })
+        .collect()
 }
 
 /// The points without those nearer than `reach` to the one kept before them, the last point kept.
@@ -143,15 +308,24 @@ fn leaving(a: Vec2, b: Vec2, c: Vec2) -> Option<Vec2> {
     (first + (first - second) * (h / (h + k))).normalized()
 }
 
-/// A stretch with no corner inside, leaving along `start` and reaching its end along `end` where
-/// given, added to `out`.
-fn smooth_stretch(
-    points: &[Vec2],
+/// A part of the run with no corner inside.
+struct Stretch<'a> {
+    points: &'a [Vec2],
+    /// How far the curve may bend out from each chord ([`sags`]).
+    sags: &'a [f64],
+    /// The directions it leaves along and reaches its end along, where given.
     start: Option<Vec2>,
     end: Option<Vec2>,
-    tolerance: f64,
-    out: &mut Vec<Seg2>,
-) {
+}
+
+/// The lines and cubics of a stretch, added to `out`.
+fn smooth_stretch(stretch: &Stretch<'_>, tolerance: f64, out: &mut Vec<Seg2>) {
+    let Stretch {
+        points,
+        sags,
+        start,
+        end,
+    } = *stretch;
     let (Some(&a), Some(&b)) = (points.first(), points.last()) else {
         return;
     };
@@ -188,26 +362,29 @@ fn smooth_stretch(
         i => through(*points.get(i - 1)?, *points.get(i)?, *points.get(i + 1)?),
     };
     let piece = |i: usize, j: usize| {
-        let (cubic, off) = fitted(points.get(i..=j)?, along(i)?, along(j)?);
-        // One chord is always a piece: nothing lies between its ends.
-        (j == i + 1 || off <= tolerance).then_some(cubic)
+        let chords = points.get(i..=j)?;
+        let (cubic, off) = fitted(chords, sags.get(i..j)?, along(i)?, along(j)?);
+        // One chord is always a piece, a line where its curve would leave it too far.
+        match (off <= tolerance, chords) {
+            (true, _) => Some(cubic),
+            (false, [a, b]) => Some(Seg2::Line { a: *a, b: *b }),
+            _ => None,
+        }
     };
     let mut from = 0;
     while from < last {
-        // The longest piece from here: the rest of the stretch, else found by doubling its
-        // length, then halving the gap between one that fits and one that doesn't.
+        // The longest piece from here, found by doubling its length, then halving the gap between
+        // one that fits and one that doesn't: a long stretch is not fitted whole for each piece.
         let (mut good, mut bad) = (from, last + 1);
         let mut found = None;
-        let mut next = last;
+        let mut next = from + 1;
         while next > good && next < bad {
             match piece(from, next) {
                 Some(longer) => (found, good) = (Some(longer), next),
                 None => bad = next,
             }
             let doubled = from + 2 * (good - from).max(1);
-            next = if good == from {
-                from + 1
-            } else if doubled < bad {
+            next = if doubled < bad {
                 doubled
             } else {
                 good + (bad - good) / 2
@@ -222,8 +399,9 @@ fn smooth_stretch(
 }
 
 /// The cubic from the first to the last of `points` leaving along `leave` and reaching its end
-/// along `reach`, with how far the farthest point lies from it.
-fn fitted(points: &[Vec2], leave: Vec2, reach: Vec2) -> (Seg2, f64) {
+/// along `reach`, with how far the farthest point lies from it. The middle of each chord counts
+/// too, less the chord's `sags`: that far the curve itself is from there.
+fn fitted(points: &[Vec2], sags: &[f64], leave: Vec2, reach: Vec2) -> (Seg2, f64) {
     let a = points.first().copied().unwrap_or(Vec2::ZERO);
     let b = points.last().copied().unwrap_or(a);
     let cubic = |arms: (f64, f64)| [a, a + leave * arms.0, b - reach * arms.1, b];
@@ -234,6 +412,15 @@ fn fitted(points: &[Vec2], leave: Vec2, reach: Vec2) -> (Seg2, f64) {
         let control = cubic(arms(points, &at, leave, reach).unwrap_or((third, third)));
         let off = points.iter().zip(&at).fold(0.0_f64, |off, (p, t)| {
             off.max(p.dist(position(&control, *t)))
+        });
+        let ends = points.windows(2).zip(at.windows(2)).zip(sags);
+        let off = ends.fold(off, |off, ((p, t), sag)| match (p, t) {
+            ([a, b], [t, u]) => {
+                let middle = a.lerp(*b, 0.5);
+                let near = nearer(&control, middle, 0.5 * (t + u));
+                off.max(middle.dist(position(&control, near)) - sag)
+            }
+            _ => off,
         });
         if best.as_ref().is_none_or(|(_, least)| off < *least) {
             best = Some((control, off));
@@ -425,6 +612,112 @@ mod tests {
         assert!(joined(&segs) && segs[1..].iter().all(|s| matches!(s, Seg2::Cubic { .. })));
         assert!(segs.len() <= 4, "{} pieces", segs.len());
         assert_eq!(ends(&segs[segs.len() - 1]).1, run[run.len() - 1]);
+    }
+
+    /// How far the points of `segs` lie from `off`'s curve, at 40 places on each.
+    fn farthest(segs: &[Seg2], off: impl Fn(Vec2) -> f64) -> f64 {
+        let mut far = 0.0_f64;
+        for s in segs {
+            for i in 0..=40 {
+                let t = f64::from(i) / 40.0;
+                let p = match *s {
+                    Seg2::Line { a, b } => a.lerp(b, t),
+                    Seg2::Cubic { p0, p1, p2, p3 } => position(&[p0, p1, p2, p3], t),
+                    _ => panic!("{s:?}"),
+                };
+                far = far.max(off(p).abs());
+            }
+        }
+        far
+    }
+
+    /// A side of 40 that runs smoothly into a quarter circle of radius 10 (chords sag 0.0077), in
+    /// one chord, in four, and in chords as long as the bend's: the side stays a line to its end and
+    /// the bend leaves along it. The outline's distance is |y| left of x = 0, |r - 10| right of it.
+    #[test]
+    fn a_straight_side_stays_straight_up_to_its_bend() {
+        let v = |x: f64, y: f64| Vec2::new(x, y);
+        let off = |p: Vec2| {
+            if p.x <= 0.0 {
+                p.y
+            } else {
+                p.dist(v(0.0, 10.0)) - 10.0
+            }
+        };
+        for (length, chords) in [(40.0, 1), (40.0, 4), (40.0, 50), (3.0, 1)] {
+            let mut run: Vec<Vec2> = (0..chords)
+                .map(|i| v(length * (f64::from(i) / f64::from(chords) - 1.0), 0.0))
+                .collect();
+            run.extend((0..=20).map(|i| {
+                let d = Vec2::from_angle(TAU / 4.0 * f64::from(i) / 20.0);
+                v(10.0 * d.y, 10.0 - 10.0 * d.x)
+            }));
+            let there = smooth_run(&run, false, 0.01);
+            run.reverse();
+            let back = smooth_run(&run, false, 0.01);
+            for segs in [&there, &back] {
+                assert!(
+                    joined(segs) && segs.len() <= 4,
+                    "{length} {chords}: {segs:?}"
+                );
+                let far = farthest(segs, off);
+                assert!(far < 0.02, "{length} {chords}: {far}");
+            }
+            if length > 10.0 {
+                let side = Seg2::Line {
+                    a: v(-length, 0.0),
+                    b: v(0.0, 0.0),
+                };
+                assert_eq!(there.first(), Some(&side), "{chords}");
+                let Some(Seg2::Cubic { p0, p1, .. }) = there.get(1) else {
+                    panic!("{there:?}")
+                };
+                assert!((*p1 - *p0).y.abs() < 1e-9, "leaves along the side");
+            }
+        }
+    }
+
+    /// A slot 60 long and 20 wide, round at both ends, wherever its run starts: two lines and the
+    /// two half circles, every point within 0.02 of it.
+    #[test]
+    fn a_slot_keeps_its_two_straight_sides() {
+        let mut slot = Vec::new();
+        for (x, from) in [(20.0, -TAU / 4.0), (-20.0, TAU / 4.0)] {
+            slot.extend((0..=40).map(|i| {
+                Vec2::new(x, 0.0) + Vec2::from_angle(from + TAU / 2.0 * f64::from(i) / 40.0) * 10.0
+            }));
+        }
+        let off = |p: Vec2| p.dist(Vec2::new(p.x.clamp(-20.0, 20.0), 0.0)) - 10.0;
+        for start in [0, 1, 17, 41, 60] {
+            let mut run = slot.clone();
+            run.rotate_left(start);
+            let segs = smooth_run(&run, true, 0.01);
+            assert!(joined(&segs) && segs.len() <= 10, "{start}: {segs:?}");
+            let sides = segs
+                .iter()
+                .filter(|s| matches!(s, Seg2::Line { .. }))
+                .count();
+            assert_eq!(sides, 2, "{start}: {segs:?}");
+            let far = farthest(&segs, off);
+            assert!(far < 0.02, "{start}: {far}");
+        }
+    }
+
+    /// A curve through points far apart is measured between them too: a wave whose points all lie on
+    /// a line at first keeps that line, and does not swing past it.
+    #[test]
+    fn the_fit_is_measured_between_the_points() {
+        let v = |x: f64, y: f64| Vec2::new(x, y);
+        let run = [
+            v(0.0, 0.0),
+            v(30.0, 0.0),
+            v(31.0, 0.1),
+            v(32.0, 0.3),
+            v(33.0, 0.6),
+        ];
+        let segs = smooth_run(&run, false, 0.01);
+        let swing = farthest(&segs, |p| if p.x < 30.0 { p.y } else { 0.0 });
+        assert!(swing < 0.02, "{swing}: {segs:?}");
     }
 
     #[test]
