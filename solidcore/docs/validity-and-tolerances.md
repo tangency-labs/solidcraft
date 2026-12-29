@@ -496,8 +496,9 @@ before the final gate.
 
 The offset's loop close (`close_loop_gap` in `solidcore-offset`) is a measured
 growth of the same kind, listed here so it is not taken for a certified one. Where an offset
-face's loop is left open at a vertex by a gap of at most 64 tolerances, the vertex grows to twice
-an enclosed cover of the gap and of its distance from each face at it (`certified_gap_cover`), and
+face's loop is left open at a vertex, the vertex grows to twice
+an enclosed cover of the gap and of its distance from each face at it (`certified_gap_cover`), where
+that is at most 64 tolerances (so it closes gaps of up to about 32), and
 only where the grown ball reaches no other vertex or edge of the body (`ball_is_clear`); the copies
 of that vertex which the neighbouring offset faces hold until they are merged are told by the
 corner of the input body they come from, not by how near they lie. The gap
@@ -526,8 +527,8 @@ that a grown ball or tube holds nothing else, only that it holds nothing it did 
 
 The healing before the final gate (`sound_or_healed`) is an exception to invariant 9, listed here
 as one. Where the gate finds an edge or a vertex off its face or its edge, `heal_bad_gaps` grows
-its tolerance from a certified bound of that distance, which may be no larger than the gap a loop is
-closed over: a vertex takes twice that bound, as the loop close does, so that the check's own reading
+its tolerance from a certified bound of that distance, which may be no larger than 64 tolerances:
+a vertex takes twice that bound, up to 128, as the loop close does, so that the check's own reading
 of the distance passes. The clearance of the grown tube or ball is proved, and the gate then judges
 the whole body again. The
 bound is certified, but it is taken from the finished body, not carried by the construction. On the

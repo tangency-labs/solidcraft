@@ -2883,6 +2883,14 @@ pub(super) fn nets_tangent_along_edge(
     nets_tangent_along_shared_row(kernel, a, b, sine, &mut along)
 }
 
+/// The parameters of `[0, 1]` that a row read the other way has over the piece `along`: all of
+/// `1 - t`, with the rounding of the difference (#35649 review: rounded inward, it left the last of a
+/// piece out of the proof).
+fn run_the_other_way(along: Ivl) -> Ivl {
+    let t = Ivl::from(1.0) - along;
+    Ivl::new(t.lo.max(0.0), t.hi.min(1.0))
+}
+
 /// Whether the nets `a` and `b` are tangent all along a boundary row their bases share
 /// ([`Net::shared_row_pairs`]) that `along` takes (offered as `a`'s row curve over its range):
 /// along the row, the normals of both at the same parameter, enclosed over pieces of it
@@ -2925,13 +2933,12 @@ fn nets_tangent_along_shared_row(
         let proved = proved_along_row(kernel, knots, &mut |k0, k1| {
             // the piece on `b`'s row: the same parameters, or `1 - t` where the rows run
             // against each other (on [0, 1], as `same_row` requires)
-            let (j0, j1) = if reversed {
-                (1.0 - k1, 1.0 - k0)
-            } else {
-                (k0, k1)
-            };
             let along_a = Ivl::from(k0).hull(Ivl::from(k1));
-            let along_b = Ivl::from(j0).hull(Ivl::from(j1));
+            let along_b = if reversed {
+                run_the_other_way(along_a)
+            } else {
+                along_a
+            };
             let (Some(ja), Some(jb)) = (
                 a.jet_on_side(sa, fixed_a, along_a)?,
                 b.jet_on_side(sb, fixed_b, along_b)?,
@@ -4752,6 +4759,21 @@ mod tests {
             &mut |_, _| Ok(true)
         )
         .unwrap());
+    }
+
+    /// (#35649 review) A piece of a row between a knot and the middle of two, read the other way, holds
+    /// every parameter `1 - t`: 1 less 0.2, the middle of `1 - 0.9` and `1 - 0.7`, rounds up, and as the
+    /// piece's end it left the last of it out. `1 - x` is exact for the ends read here (over a half).
+    #[test]
+    fn a_piece_of_a_row_read_the_other_way_holds_all_of_it() {
+        let (from, to) = (1.0 - 0.9, 1.0 - 0.7);
+        let middle = 0.5 * (from + to);
+        assert!(1.0 - (1.0 - middle) < middle, "the middle does not round");
+        for [k0, k1] in [[from, middle], [middle, to], [0.0, from], [0.0, 1.0]] {
+            let t = run_the_other_way(Ivl::from(k0).hull(Ivl::from(k1)));
+            assert!(0.0 <= t.lo && t.hi <= 1.0, "{k0} {k1}: {t:?}");
+            assert!(k1 <= 1.0 - t.lo && 1.0 - t.hi <= k0, "{k0} {k1}: {t:?}");
+        }
     }
 
     /// (#35649 review) Two halves of the plane z = 0 that meet along x = 0, the second's normal up as
