@@ -543,7 +543,44 @@ impl PathSpan {
         }
     }
 
-    /// A line or an arc cut in two the share `f` of the way along it; `None` for any other span.
+    /// The part of the path of `spans` from the length `from` to the length `to` along it (from
+    /// the first span's start): the spans between as they are, and the ones the two lengths fall
+    /// in cut there, each the same curve as before. A cut within 10⁻⁶ of a joint falls between the
+    /// two spans. `None` where nothing is left, or a span does not evaluate.
+    #[must_use]
+    pub fn between(spans: &[PathSpan], from: f64, to: f64) -> Option<Vec<PathSpan>> {
+        const JOINT: f64 = 1e-6;
+        if from.is_nan() || to.is_nan() {
+            return None;
+        }
+        let mut part = Vec::with_capacity(spans.len());
+        let mut walked = 0.0;
+        for span in spans {
+            let length = span.length()?;
+            let (a, b) = (from - walked, to - walked);
+            walked += length;
+            if a <= 0.0 && b >= length {
+                part.push(*span);
+                continue;
+            }
+            let (a, b) = (a.max(0.0), b.min(length));
+            if b - a <= JOINT {
+                continue;
+            }
+            let (mut rest, mut left) = (span.plain(), length);
+            if length - b > JOINT {
+                (rest, left) = (rest.split(b / length)?.0, b);
+            }
+            if a > JOINT {
+                rest = rest.split(a / left)?.1;
+            }
+            part.push(rest);
+        }
+        (!part.is_empty()).then_some(part)
+    }
+
+    /// A span cut in two the share `f` of the way along it by length, both halves the same curve
+    /// as before; `None` for a span that does not evaluate.
     fn split(&self, f: f64) -> Option<(PathSpan, PathSpan)> {
         let (mid, _) = self.along(f)?;
         match *self {
@@ -569,7 +606,24 @@ impl PathSpan {
                     angle: angle * (1.0 - f),
                 },
             )),
-            PathSpan::Curve { .. } | PathSpan::Bezier(_) => None,
+            PathSpan::Curve {
+                seg: Seg2::Line { .. } | Seg2::Arc { .. },
+                ..
+            } => self.plain().split(f),
+            PathSpan::Curve { plane, seg } => {
+                let (head, tail) = seg.split_at(self.space_bezier()?.parameter_along(f)?);
+                Some((
+                    PathSpan::Curve { plane, seg: head },
+                    PathSpan::Curve { plane, seg: tail },
+                ))
+            }
+            PathSpan::Bezier(b) => {
+                let (head, tail) = crate::bezier::split(b.ctrl(), b.parameter_along(f)?);
+                Some((
+                    PathSpan::Bezier(SpaceBezier::new(&head)?),
+                    PathSpan::Bezier(SpaceBezier::new(&tail)?),
+                ))
+            }
         }
     }
 
@@ -1427,6 +1481,114 @@ mod tests {
             .collect();
         assert_eq!(ends.len(), 2);
         assert!(len3(ends[0] - p(2.0, 2.0)) < 1e-12 && len3(ends[1] - p(0.0, 4.0)) < 1e-12);
+    }
+
+    /// A line 10 along x, then a turn left of radius 6 through a right angle (3π long). From 4 to
+    /// 10 + π: the line from (4, 0), and the arc up to 30 degrees, (6 sin 30° + 10, 6 - 6 cos 30°).
+    /// From 10 on, a joint, the arc alone is left, as it was. The whole path is the spans
+    /// themselves, and nothing is left between a length and itself, or past the end.
+    #[test]
+    fn the_part_of_a_path_between_two_lengths_ends_there() {
+        use std::f64::consts::{FRAC_PI_2, PI};
+        let at = |x: f64, y: f64| Vec3::new(x, y, 0.0);
+        let path = [
+            PathSpan::Line {
+                a: at(0.0, 0.0),
+                b: at(10.0, 0.0),
+            },
+            PathSpan::Arc {
+                a: at(10.0, 0.0),
+                center: at(10.0, 6.0),
+                axis: Vec3::new(0.0, 0.0, 1.0),
+                angle: FRAC_PI_2,
+            },
+        ];
+        let part = PathSpan::between(&path, 4.0, 10.0 + PI).unwrap();
+        assert_eq!(part.len(), 2);
+        assert!(len3(part[0].start() - at(4.0, 0.0)) < 1e-12);
+        assert!(len3(part[0].end() - at(10.0, 0.0)) < 1e-12);
+        assert!(len3(part[1].end() - at(13.0, 6.0 - 27f64.sqrt())) < 1e-12);
+        let arc = PathSpan::between(&path, 10.0, 100.0).unwrap();
+        assert_eq!(arc.len(), 1);
+        assert!(len3(arc[0].start() - at(10.0, 0.0)) < 1e-12);
+        assert!(len3(arc[0].end() - at(16.0, 6.0)) < 1e-12);
+        assert_eq!(PathSpan::between(&path, 0.0, 100.0).unwrap().len(), 2);
+        for (from, to) in [(5.0, 5.0), (7.0, 3.0), (30.0, 40.0), (f64::NAN, 3.0)] {
+            assert!(PathSpan::between(&path, from, to).is_none(), "{from} {to}");
+        }
+    }
+
+    /// Free-form spans are cut where their length is reached, not at that share of the parameter,
+    /// and stay the same curve. In a sketch, (t², t³) from t = 1 to 2, whose length from 1 to t is
+    /// ((4 + 9t²)^1.5 - 13^1.5) / 27: cut at the lengths of t = 1.25 and 1.5. In space,
+    /// (t, t²/√2, t³/3) from 0 to 3, whose speed is 1 + t², so t + t³/3 long: cut at t = 1 and 2.
+    /// A quarter circle of radius 5 as a conic: cut a third and two thirds along, at 30 and 60
+    /// degrees, the middle of what is left at 45.
+    #[test]
+    fn a_free_form_span_is_cut_by_arc_length() {
+        use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_6};
+        let flat = Plane {
+            origin: Vec3::ZERO,
+            x: Vec3::new(1.0, 0.0, 0.0),
+            y: Vec3::new(0.0, 1.0, 0.0),
+        };
+        let at = |x: f64, y: f64| Vec3::new(x, y, 0.0);
+        let cut = |span: PathSpan, from: f64, to: f64| {
+            let part = PathSpan::between(&[span], from, to).unwrap();
+            assert_eq!(part.len(), 1);
+            assert!((part[0].length().unwrap() - (to - from)).abs() < 1e-9);
+            part[0]
+        };
+        let near = |p: Vec3, q: Vec3| assert!(len3(p - q) < 1e-9, "{p:?} {q:?}");
+
+        let cusp = PathSpan::Curve {
+            plane: flat,
+            seg: Seg2::Cubic {
+                p0: Vec2::new(1.0, 1.0),
+                p1: Vec2::new(5.0 / 3.0, 2.0),
+                p2: Vec2::new(8.0 / 3.0, 4.0),
+                p3: Vec2::new(4.0, 8.0),
+            },
+        };
+        let run = |t: f64| {
+            let h = |t: f64| {
+                let q = 4.0 + 9.0 * t * t;
+                q * q.sqrt()
+            };
+            (h(t) - h(1.0)) / 27.0
+        };
+        let part = cut(cusp, run(1.25), run(1.5));
+        near(part.start(), at(1.5625, 1.953_125));
+        near(part.end(), at(2.25, 3.375));
+
+        let point = |t: f64| Vec3::new(t, t * t * FRAC_1_SQRT_2, t * t * t / 3.0);
+        let twisted = SpaceBezier::new(&[
+            HPoint::weighted(point(0.0), 1.0),
+            HPoint::weighted(Vec3::new(1.0, 0.0, 0.0), 1.0),
+            HPoint::weighted(Vec3::new(2.0, 3.0 * FRAC_1_SQRT_2, 0.0), 1.0),
+            HPoint::weighted(point(3.0), 1.0),
+        ])
+        .unwrap();
+        let part = cut(PathSpan::Bezier(twisted), 4.0 / 3.0, 14.0 / 3.0);
+        near(part.start(), point(1.0));
+        near(part.end(), point(2.0));
+
+        let quarter = PathSpan::Curve {
+            plane: flat,
+            seg: Seg2::Conic {
+                a: Vec2::new(5.0, 0.0),
+                apex: Vec2::new(5.0, 5.0),
+                b: Vec2::new(0.0, 5.0),
+                w: FRAC_1_SQRT_2,
+            },
+        };
+        let part = cut(quarter, 5.0 * FRAC_PI_6, 10.0 * FRAC_PI_6);
+        near(part.start(), at(5.0 * 0.75f64.sqrt(), 2.5));
+        near(part.end(), at(2.5, 5.0 * 0.75f64.sqrt()));
+        near(
+            part.along(0.5).unwrap().0,
+            at(5.0 * FRAC_1_SQRT_2, 5.0 * FRAC_1_SQRT_2),
+        );
     }
 
     /// A mitre at the origin whose normal is x, reaching 2: a point on its plane or beyond it is
