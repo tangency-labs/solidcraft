@@ -819,10 +819,24 @@ pub fn shell_with(
     thickness: f64,
     contract: Contract,
 ) -> Result<()> {
-    let by = |rules| shell_with_walls(body, order, open, thickness, contract, rules).map(|_| ());
+    by_every_rule(|rules| {
+        shell_with_walls(body, order, open, thickness, contract, rules).map(|_| ())
+    })
+}
+
+/// The shell `by` makes by the rules it is given: the usual ones, then those for a closing hair and
+/// for touching walls where they apply ([`shell_with`]), and only after all of them the same once
+/// more as traced, where an edge or a corner came from the rules of solidcraft#34749 (#40645 review).
+/// Pinned by `a_shell_is_made_as_traced_after_every_other_rule`.
+pub(crate) fn by_every_rule(by: impl Fn(ShellRules) -> Result<()>) -> Result<()> {
+    crate::session::settling_offset_edges(|| by_each_rule(&by), is_the_answer)
+}
+
+/// [`by_every_rule`], with the edges and corners read one way.
+fn by_each_rule(by: &impl Fn(ShellRules) -> Result<()>) -> Result<()> {
     let stands = is_the_answer;
     let left = shells_leaving_a_closing_hair();
-    let mut first = crate::session::settling_offset_edges(|| by(ShellRules::Usual), stands);
+    let mut first = by(ShellRules::Usual);
     let invalid = matches!(
         first,
         Err(Error::NotSolidBecause(crate::SolidTest::Invalid))
