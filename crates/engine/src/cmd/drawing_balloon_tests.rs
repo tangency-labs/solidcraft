@@ -1457,6 +1457,42 @@ fn a_body_moved_to_another_part_keeps_its_dimension_and_balloon() {
     reads(&mut s, &[bracket], "out of the design again");
 }
 
+/// A step undone in the drawing can be redone after a part was moved in the model (#42270's review), whether the
+/// move ran in the session or was worked out on a copy and taken over, as the window does. The step itself
+/// follows the part too. A step taken in the drawing on the copy ends the Redo, as it does in the session.
+#[test]
+fn a_part_moved_on_a_copy_keeps_the_drawings_redo() {
+    for on_a_copy in [false, true] {
+        let (mut s, view, [_, bracket]) = placed();
+        let asm = in_the_model(&mut s, "component.create", json!({"name": "Asm", "activate": false}))["occurrence"].as_u64().unwrap();
+        let on = OnBox::new(&mut s, view, &[bracket]);
+        let edge = |path: &[u64]| json!({"view": ids::encode(view), "edge": {"point": [40, 0, 0], "path": path}, "at": [0, 0]});
+        run(&mut s, ADD, edge(&[bracket]));
+        run(&mut s, "edit.undo", json!({}));
+        let drawing = s.open_drawing.unwrap();
+        let count = |s: &Session| s.doc.drawing(drawing).unwrap().balloons.iter().count();
+        assert_eq!(count(&s), 1);
+        run(&mut s, "drawing.close", json!({}));
+        let apply = |s: &mut Session, command: &str, params: Value| {
+            if on_a_copy {
+                let prepared = s.scratch().compute_commands(&[(command.to_string(), params)], None).unwrap();
+                s.accept_commands(prepared).unwrap();
+            } else {
+                run(s, command, params);
+            }
+        };
+        apply(&mut s, "occurrence.reparent", json!({"occurrence": bracket, "parent": "Asm"}));
+        run(&mut s, "drawing.open", json!({"drawing": ids::encode(drawing)}));
+        on.read_through(&mut s, &[asm, bracket], "moved");
+        run(&mut s, "edit.redo", json!({}));
+        assert_eq!(count(&s), 2, "on a copy: {on_a_copy}");
+        assert!(s.doc.drawing(drawing).unwrap().balloons.iter().all(|b| b.edge.path == [asm, bracket]), "on a copy: {on_a_copy}");
+        run(&mut s, "edit.undo", json!({}));
+        apply(&mut s, ADD, edge(&[asm, bracket]));
+        assert!(count(&s) == 2 && s.redo.iter().all(|step| step.part != Some(drawing)), "on a copy: {on_a_copy}");
+    }
+}
+
 /// A body move edited to take the body to another part (#42270's review): no placement and no feature is new,
 /// and the dimension and the balloon follow all the same, back with Undo and there again with Redo.
 #[test]

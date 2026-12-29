@@ -7410,6 +7410,7 @@ impl Session {
                         false
                     };
                     let drawing_step = saves && before.part.is_some();
+                    let model_step = (saves || spec.undoable) && before.part.is_none();
                     if saves {
                         // An operation for usage statistics: the action that made this undo step
                         // (`usage`). A drag's frames make none until it ends; replays make none.
@@ -7524,7 +7525,7 @@ impl Session {
                     // Checkpoint restoration restores matching provenance with history;
                     // its rollback delta must not re-mark the reverted owners.
                     if spec.id != "edit.restore_checkpoint" {
-                        self.note_redo_changes(&previous_doc, hidden);
+                        self.note_redo_changes(&previous_doc, hidden, model_step);
                     }
                 } else if sectioned && spec.undoable {
                     let part = before.part;
@@ -9195,7 +9196,11 @@ impl Session {
     /// Drawing undo/redo and lifecycle commands cannot be classified by their
     /// generic CommandSpec part, so inspect the actual drawing/model delta.
     /// Visibility belongs to the model history even when the document is unchanged.
-    fn note_redo_changes(&mut self, previous: &Document, hidden: bool) {
+    ///
+    /// A step of the model's (`model_step`) can rewrite a drawing that is still there: its references follow
+    /// what the step moved or renamed. That is no edit of the drawing, whose own history goes on over it, as it
+    /// does when the command runs in the session itself.
+    fn note_redo_changes(&mut self, previous: &Document, hidden: bool, model_step: bool) {
         let Some(watch) = &mut self.redo_watch else { return };
         let model_changed = watch.get(&None) == Some(&false)
             && (hidden
@@ -9207,7 +9212,7 @@ impl Session {
                 *touched = match part {
                     None => model_changed,
                     Some(id) => match (self.doc.drawing(*id), previous.drawing(*id)) {
-                        (Some(after), Some(before)) => !Arc::ptr_eq(after, before),
+                        (Some(after), Some(before)) => !model_step && !Arc::ptr_eq(after, before),
                         (None, None) => false,
                         _ => true,
                     },
