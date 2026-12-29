@@ -18,6 +18,27 @@ fn text(words: &str) -> Content {
     Content(vec![Part::Text(words.into())])
 }
 
+#[test]
+fn uppercase_keeps_unit_symbols_and_exact_words_in_shop_notes() {
+    let original = text("fit AcMe-12 in bracket: 10mm, 2.5 mA; 5mA/mm²\nμm µm kPa MHz 2 in. AcMe-123 acme-12 straße");
+    let changed = uppercase(&original, &["AcMe-12".into()]).unwrap();
+    assert_eq!(changed, text("FIT AcMe-12 IN BRACKET: 10mm, 2.5 mA; 5mA/mm²\nμm µm kPa MHz 2 in. ACME-123 ACME-12 STRASSE"));
+    assert_eq!(uppercase(&changed, &["AcMe-12".into()]).unwrap(), changed);
+    assert_eq!(uppercase(&text("shim A_b-2 (A_b)"), &["A_b".into(), "A_b-2".into()]).unwrap(), text("SHIM A_b-2 (A_b)"));
+}
+
+#[test]
+fn uppercase_checks_the_expanded_text_and_exception_limits() {
+    // U+0390 uppercases to three code points (six UTF-8 bytes).
+    let input = text(&"ΐ".repeat(1000));
+    assert!(input.validate().is_ok());
+    assert!(uppercase(&input, &[]).is_err());
+    let input = text("x");
+    for invalid in [vec![" ".into()], vec!["x".into(); MAX_PARTS + 1], vec!["x".repeat(4097)]] {
+        assert!(uppercase(&input, &invalid).is_err());
+    }
+}
+
 /// A drawing on one A3 sheet with a front view, and three notes: on the sheet, on the view, and on
 /// an edge in the view. Their ids, in that order.
 fn noted() -> (Drawing, [u64; 3]) {

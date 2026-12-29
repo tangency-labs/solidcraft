@@ -1,0 +1,42 @@
+{
+  "en": {
+    "ui.drawing_note.commas": "Separate with commas",
+    "ui.drawing_note.except": "Keep these words",
+    "ui.drawing_note.uppercase": "Uppercase text except units and fields"
+  },
+  "ar": {
+    "ui.drawing_note.commas": "افصل بفواصل",
+    "ui.drawing_note.except": "أبقِ هذه الكلمات",
+    "ui.drawing_note.uppercase": "حوّل النص إلى أحرف كبيرة باستثناء الوحدات والحقول"
+  },
+  "de": {
+    "ui.drawing_note.commas": "Mit Kommas trennen",
+    "ui.drawing_note.except": "Wörter beibehalten",
+    "ui.drawing_note.uppercase": "Großbuchstaben außer Einheiten und Feldern"
+  },
+  "he": {
+    "ui.drawing_note.commas": "יש להפריד בפסיקים",
+    "ui.drawing_note.except": "שמירת המילים האלה",
+    "ui.drawing_note.uppercase": "המרה לאותיות גדולות למעט יחידות ושדות"
+  },
+  "ja": {
+    "ui.drawing_note.commas": "カンマ区切り",
+    "ui.drawing_note.except": "変換しない単語",
+    "ui.drawing_note.uppercase": "単位とフィールドを除いて大文字に変換"
+  },
+  "ko": {
+    "ui.drawing_note.commas": "쉼표로 구분",
+    "ui.drawing_note.except": "유지할 단어",
+    "ui.drawing_note.uppercase": "단위와 필드를 제외하고 대문자로 변환"
+  },
+  "vi": {
+    "ui.drawing_note.commas": "Phân cách bằng dấu phẩy",
+    "ui.drawing_note.except": "Giữ nguyên các từ",
+    "ui.drawing_note.uppercase": "Viết hoa trừ đơn vị và trường"
+  },
+  "zh": {
+    "ui.drawing_note.commas": "用逗号分隔",
+    "ui.drawing_note.except": "保留这些词",
+    "ui.drawing_note.uppercase": "转为大写，保留单位和字段"
+  }
+}

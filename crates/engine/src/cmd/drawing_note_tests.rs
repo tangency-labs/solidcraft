@@ -288,6 +288,46 @@ fn an_edit_is_one_step_and_a_view_takes_its_notes_along() {
     assert_eq!(s.drawing("test").unwrap().notes.len(), 1);
 }
 
+#[test]
+fn uppercase_edits_only_the_selected_notes_words_and_leaves_the_property_live() {
+    let (mut s, _, _, _) = placed();
+    run(&mut s, "drawing.properties.set", json!({"key": "project", "value": "McKay"}));
+    let content = json!([{"text": "pin Mx-4, 7 mm at 2mA for "}, {"field": {"source": "drawing", "key": "properties.project"}}]);
+    let add = |s: &mut Session, y| run(s, ADD, json!({"anchor": {"sheet": "Sheet 1"}, "at": [20, y], "content": content}));
+    let target = add(&mut s, 40);
+    let other = add(&mut s, 20);
+    let before = saved(&s);
+    let edit = json!({"note": target["note"], "set": {"uppercase_except": ["Mx-4"]}});
+    assert_eq!(run(&mut s, EDIT, edit.clone())["changed"], json!(["content"]));
+    let inspect = json!({"note": target["note"]});
+    let changed = run(&mut s, INSPECT, inspect.clone());
+    assert_eq!(changed["text"], "PIN Mx-4, 7 mm AT 2mA FOR McKay");
+    assert_eq!(changed["record"]["content"][1], target["record"]["content"][1]);
+    assert_eq!(run(&mut s, INSPECT, json!({"note": other["note"]}))["text"], other["text"]);
+    assert_eq!(run(&mut s, EDIT, edit)["changed"], json!([]));
+    let after = saved(&s);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(saved(&s), before);
+    run(&mut s, "edit.redo", json!({}));
+    assert_eq!(saved(&s), after);
+    run(&mut s, "drawing.properties.set", json!({"key": "project", "value": "Beta"}));
+    assert_eq!(run(&mut s, INSPECT, inspect)["text"], "PIN Mx-4, 7 mm AT 2mA FOR Beta");
+}
+
+#[test]
+fn uppercase_applies_after_typing_and_a_bad_exception_rolls_back_the_whole_edit() {
+    let (mut s, _, _, _) = placed();
+    let note = run(&mut s, ADD, json!({"anchor": {"sheet": "Sheet 1"}, "at": [20, 20], "content": "draft"}))["note"].clone();
+    let p = json!({"note": note, "set": {"content": "use 2 mm", "uppercase_except": [], "wrap_mm": 90}});
+    assert_eq!(run(&mut s, EDIT, p)["changed"], json!(["content", "wrap_mm"]));
+    assert_eq!(run(&mut s, INSPECT, json!({"note": note}))["text"], "USE 2 mm");
+    let before = saved(&s);
+    for invalid in [json!([""]), json!(null), json!([1]), json!("word")] {
+        refused(&mut s, EDIT, json!({"note": note, "set": {"at": [70, 30], "uppercase_except": invalid}}));
+        assert_eq!(saved(&s), before);
+    }
+}
+
 /// `reply`'s branches: each one's status and, when found, where it ends.
 fn branch_ends(reply: &Value) -> Vec<(String, Option<[f64; 3]>)> {
     let ends = reply["branches"].as_array().map(Vec::as_slice).unwrap_or_default();

@@ -1,12 +1,14 @@
-//! Placement and editing of plain-text sheet notes.
+//! Placement and editing of sheet notes. Linked fields remain read-only.
 use cad_values::Vec2;
 use serde_json::json;
 use solidcraft_engine::{
+    Session,
     doc::{
-        drawing::note::{Note, WRAP_MM},
+        bom::Tree,
+        drawing::note::{Note, WRAP_MM, uppercase},
         ids,
     },
-    geom::cell::{HAlign, MAX_TEXT_BYTES, Part},
+    geom::cell::{Content, HAlign, MAX_PARTS, MAX_TEXT_BYTES, Part},
 };
 use solidcraft_theme::Tokens;
 use std::sync::Arc;
@@ -41,8 +43,13 @@ pub(super) struct Draft {
     /// The note being edited was saved before alignments: the control has a fourth entry for its layout
     /// (the block centred, its lines starting at the block's left edge), selected while `align` is None.
     legacy: bool,
-    /// The note being edited has linked fields: its text isn't edited here, its alignment is.
+    /// The note being edited has linked fields: never replace them with the text they display.
     fields: bool,
+    capitals: bool,
+    except: String,
+    /// Reading linked properties can require a component's mass. Only read them again
+    /// when the note, the design or the input has changed.
+    preview: Option<CasePreview>,
     /// The width its lines wrap to, in millimetres, as typed: empty for lines as long as the text (#25829).
     wrap: String,
     /// Last record displayed, so only locally edited fields are written when the card closes.
@@ -50,6 +57,13 @@ pub(super) struct Draft {
     /// The preview last drawn: for this text, with the pointer here, on this sheet, aligned so, wrapped
     /// to this width. Drawn again only when one of them changes.
     shown: Option<(String, Vec2, u64, Option<HAlign>, Option<f64>, Option<crate::drawing_sheet_page::Marks>)>,
+}
+
+struct CasePreview {
+    revision: u64,
+    text: String,
+    except: String,
+    shown: Result<String, String>,
 }
 
 /// The wrap width typed in the Wrap width field: None when it is empty (lines as long as the text),
@@ -71,8 +85,8 @@ fn ready(text: &str) -> bool {
     !text.trim().is_empty() && text.len() <= MAX_TEXT_BYTES
 }
 
-fn plain_text(note: &Note) -> Option<String> {
-    note.content
+fn plain_text(content: &Content) -> Option<String> {
+    content
         .0
         .iter()
         .map(|part| match part {
@@ -83,6 +97,63 @@ fn plain_text(note: &Note) -> Option<String> {
 }
 
 impl Draft {
+    fn exceptions(&self) -> Vec<String> {
+        self.except.split([',', '，', '、', '،']).map(str::trim).filter(|s| !s.is_empty()).take(MAX_PARTS + 1).map(String::from).collect()
+    }
+
+    /// Resolve links for display only, after converting the literal text. The edit itself
+    /// sends just the exceptions and any explicit changes to the original plain text.
+    fn preview_text(&self, session: &Session, note: &Note) -> Result<String, String> {
+        let edited = self.text_changed(note).then(|| Content(vec![Part::Text(self.text.clone())]));
+        let content = uppercase(edited.as_ref().unwrap_or(&note.content), &self.exceptions()).map_err(|e| e.to_string())?;
+        if let Some(text) = plain_text(&content) {
+            return Ok(text);
+        }
+        let drawing = session.drawing("drawing.inspect").map_err(|e| e.to_string())?;
+        let Some(sheet) = drawing.sheet_of(&note.anchor) else { return Err(tr!("workspace_focus.sheet_unavailable").to_owned()) };
+        let state = session.model.state();
+        let mut tree = Tree::new(&session.doc, &state);
+        Ok(solidcraft_engine::title_block_text::with_values(session, &mut tree, drawing, sheet, std::iter::once(&content), |v| v.text(&content)))
+    }
+
+    fn text_changed(&self, note: &Note) -> bool {
+        !self.fields && plain_text(&note.content).as_deref() != Some(self.text.as_str())
+    }
+
+    fn uppercase_controls(&mut self, session: &Session, ui: &mut egui::Ui) -> bool {
+        let Some(note) = self.saved.as_deref() else { return false };
+        if note.format || note.hardware.is_some() || (self.fields && !note.content.0.iter().any(|p| matches!(p, Part::Text(_)))) {
+            self.capitals = false;
+            return true;
+        }
+        let check = ui_kit::checkbox(ui, tr!("ui.drawing_note.uppercase"), &mut self.capitals);
+        crate::scenario::publish_rect("drawing:note:uppercase", check.rect);
+        if !self.capitals {
+            return true;
+        }
+        ui_kit::text_row(ui, tr!("ui.drawing_note.except"), &mut self.except, tr!("ui.drawing_note.commas"));
+        if self.preview.as_ref().is_none_or(|p| p.revision != session.revision || p.text != self.text || p.except != self.except) {
+            self.preview = Some(CasePreview {
+                revision: session.revision,
+                text: self.text.clone(),
+                except: self.except.clone(),
+                shown: self.preview_text(session, note),
+            });
+        }
+        match self.preview.as_ref().map(|p| &p.shown) {
+            Some(Ok(text)) => {
+                ui_kit::text(ui, tr!("Preview"), ui_kit::Text::Heading("drawing_note_preview"));
+                ui_kit::text(ui, text, ui_kit::Text::Note("drawing_note_capitals"));
+                true
+            }
+            Some(Err(why)) => {
+                ui_kit::text(ui, why, ui_kit::Text::Error("drawing_note_capitals_error"));
+                false
+            }
+            None => false,
+        }
+    }
+
     /// An untouched control follows each new record. A local edit stays until OK or Cancel.
     fn read(&mut self, note: &Arc<Note>) {
         if self.saved.as_ref().is_some_and(|last| Arc::ptr_eq(last, note)) {
@@ -97,10 +168,11 @@ impl Draft {
         }
         self.legacy = note.align.is_none();
         if last.is_none_or(|last| last.content != note.content) {
-            let text = plain_text(note);
+            self.preview = None;
+            let text = plain_text(&note.content);
             self.fields = text.is_none();
             // The editor can change plain text. A linked field always belongs to the saved record.
-            if self.fields || last.and_then(plain_text).is_none_or(|previous| previous == self.text) {
+            if self.fields || last.and_then(|n| plain_text(&n.content)).is_none_or(|previous| previous == self.text) {
                 self.text = text.unwrap_or_default();
             }
         }
@@ -127,6 +199,9 @@ pub(super) fn editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: Option<u64
                 let field = ui_kit::multiline_text_field(ui, tr!("ui.drawing_panel.text"), ui.scope_id().with("note_text"), &mut draft.text);
                 crate::scenario::publish_rect("drawing:note:text", field.rect);
                 valid = ready(&draft.text);
+            }
+            if selected.is_some() {
+                valid &= draft.uppercase_controls(&app.session, ui);
             }
             let mut labels = ALIGNS.map(|(_, _, key, _)| solidcraft_ui_text::tr_by_id(key)).to_vec();
             let mut targets = ALIGNS.map(|(.., target)| target).to_vec();
@@ -173,8 +248,11 @@ pub(super) fn editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: Option<u64
     {
         let Some(saved) = draft.saved.as_deref() else { return };
         let mut set = json!({});
-        if !draft.fields && plain_text(saved).as_deref() != Some(draft.text.as_str()) {
+        if draft.text_changed(saved) {
             set["content"] = json!(draft.text);
+        }
+        if draft.capitals {
+            set["uppercase_except"] = json!(draft.exceptions());
         }
         if let Some(align) = draft.align.filter(|align| Some(*align) != saved.align) {
             set["align"] = json!(word(align));
