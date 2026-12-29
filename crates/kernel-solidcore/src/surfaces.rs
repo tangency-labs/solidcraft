@@ -3099,58 +3099,104 @@ fn thicken_stepped_wall(body: &Body, thickness: f64, symmetric: bool, every_wall
         .map(Some)
 }
 
+/// Whether `part` is a two-face sheet joined along a curved seam with at least one curved face.
+fn is_curved_two_face_part(part: &Body) -> bool {
+    part.face_count() == 2
+        && (part.planar_face(0).is_none() || part.planar_face(1).is_none())
+        && part
+            .record()
+            .edges
+            .iter()
+            .enumerate()
+            .any(|(i, edge)| matches!(edge.uses.as_slice(), [a, b] if a.face != b.face) && part.edge_line(i).is_none())
+}
+
 /// Thicken each part and unite its wall with the rest, keeping the history over the original sheet.
-fn thicken_parts(
+///
+/// Tries each part whole first (`thicken_walls`, matching standalone stepped walls so curved faces
+/// stay unsplit for downstream Offset Face edits and saved designs). Only when a symmetric fan
+/// containing a stepped curved pair fails to unite or loses history does it retry with the stepped
+/// pair split at its step.
+fn thicken_parts(body: &Body, parts: Vec<Body>, thickness: f64, symmetric: bool, every_wall: bool, disjoint: fn() -> KernelError) -> Result<Body> {
+    let whole = thicken_parts_pass(body, &parts, thickness, symmetric, every_wall, false, disjoint);
+    let fatal = matches!(&whole, Err(KernelError::Stopped(_) | KernelError::Internal(_))) || crate::watch::stopped();
+    let needs_split = symmetric
+        && !fatal
+        && match &whole {
+            Err(_) => true,
+            Ok(wall) => wall.history().is_none(),
+        };
+    if needs_split {
+        let mut has_stepped_curved = false;
+        for part in &parts {
+            if is_curved_two_face_part(part) && crate::seam_ends::stepped_wall_parts(part)?.is_some() {
+                has_stepped_curved = true;
+                break;
+            }
+        }
+        if has_stepped_curved {
+            match thicken_parts_pass(body, &parts, thickness, true, every_wall, true, disjoint) {
+                Ok(split) if whole.is_err() || split.history().is_some() => return Ok(split),
+                Err(e @ (KernelError::Stopped(_) | KernelError::Internal(_))) => return Err(e),
+                Ok(_) | Err(_) => {}
+            }
+        }
+    }
+    whole
+}
+
+fn thicken_parts_pass(
     body: &Body,
-    parts: Vec<Body>,
+    parts: &[Body],
     thickness: f64,
     symmetric: bool,
     every_wall: bool,
-    disjoint: impl Fn() -> KernelError,
+    split_stepped: bool,
+    disjoint: fn() -> KernelError,
 ) -> Result<Body> {
     let mut made: Option<Body> = None;
     for part in parts {
+        let thicken_whole_pair = || {
+            thicken_walls(part, thickness, true, every_wall).or_else(|err| {
+                if matches!(err, KernelError::Stopped(_) | KernelError::Internal(_)) || crate::watch::stopped() {
+                    return Err(err);
+                }
+                match thicken_opposite_sides(part, thickness) {
+                    Ok((wall, _)) => Ok(wall),
+                    Err(e @ (KernelError::Stopped(_) | KernelError::Internal(_))) => Err(e),
+                    Err(_) => Err(err),
+                }
+            })
+        };
         let wall = if symmetric && part.face_count() == 2 {
-            // A genuine curved crease needs both offsets built from the
-            // source. A seam between coplanar faces has no mitre to move.
-            // Joining half walls there can merge the two source skins
-            // before their offset history has been composed.
-            let curved = part
-                .record()
-                .edges
-                .iter()
-                .enumerate()
-                .any(|(i, edge)| matches!(edge.uses.as_slice(), [a, b] if a.face != b.face) && part.edge_line(i).is_none());
-            if curved && (part.planar_face(0).is_none() || part.planar_face(1).is_none()) {
-                // Split a stepped curved pair inside a multi-sheet fan at its step first so the
-                // matched-span pair builds symmetrically through `thicken_opposite_sides` with
-                // whole offset skins.
-                if let Some(wall) = thicken_stepped_wall(&part, thickness, true, every_wall)? {
-                    wall
+            if is_curved_two_face_part(part) {
+                if let Some(stepped) = crate::seam_ends::stepped_wall_parts(part)? {
+                    if split_stepped {
+                        thicken_parts_pass(part, &stepped, thickness, true, every_wall, true, || {
+                            failed("thicken: the walls at the step do not join")
+                        })?
+                    } else {
+                        thicken_whole_pair()?
+                    }
                 } else {
-                    thicken_opposite_sides(&part, thickness).map(|(wall, _)| wall).or_else(|err| {
+                    // A genuine curved crease needs both offsets built from the
+                    // source. A seam between coplanar faces has no mitre to move.
+                    // Joining half walls there can merge the two source skins
+                    // before their offset history has been composed.
+                    thicken_opposite_sides(part, thickness).map(|(wall, _)| wall).or_else(|err| {
                         if matches!(err, KernelError::Stopped(_) | KernelError::Internal(_)) || crate::watch::stopped() {
                             return Err(err);
                         }
-                        imp::thicken(&part, thickness, true, every_wall)
-                            .and_then(|wall| with_every_face(&part, &|_| thickness, true, wall))
+                        imp::thicken(part, thickness, true, every_wall)
+                            .and_then(|wall| with_every_face(part, &|_| thickness, true, wall))
                             .map_err(|_| err)
                     })?
                 }
             } else {
-                thicken_walls(&part, thickness, true, every_wall).or_else(|err| {
-                    if matches!(err, KernelError::Stopped(_) | KernelError::Internal(_)) || crate::watch::stopped() {
-                        return Err(err);
-                    }
-                    match thicken_opposite_sides(&part, thickness) {
-                        Ok((wall, _)) => Ok(wall),
-                        Err(e @ (KernelError::Stopped(_) | KernelError::Internal(_))) => Err(e),
-                        Err(_) => Err(err),
-                    }
-                })?
+                thicken_whole_pair()?
             }
         } else {
-            thicken_walls(&part, thickness, symmetric, every_wall)?
+            thicken_walls(part, thickness, symmetric, every_wall)?
         };
         // The wall's history over `body`, through the sheet taken from it.
         let history = wall.history().cloned().zip(part.history()).and_then(|(mut h, inner)| h.substitute(0, inner).ok().map(|()| h));
@@ -10013,6 +10059,32 @@ mod tests {
         assert!(!moved.is_surface() && moved.validity().is_empty());
         let v = measure(&moved).unwrap().volume;
         assert!((v - 2165.664).abs() < 1e-2, "got {v}");
+    }
+
+    /// Three revolved sheets on one edge where one runs further (120°, 120°, 155°) thickened
+    /// symmetrically keep unsplit faces when the whole pair builds, so Offset Face on the largest
+    /// face moves it cleanly to 2191.0265 mm³.
+    #[test]
+    fn thicken_symmetric_three_sheet_curved_stepped_fan_allows_offset_face() {
+        let turn = |r: f64, z: f64, degrees: f64| {
+            let line = Seg2::Line { a: Vec2::new(41.202, 0.), b: Vec2::new(r, -z) };
+            revolve_sheet(&Plane::XZ, &[vec![line]], Vec2::ZERO, Vec2::new(0., -1.), 0., degrees.to_radians()).unwrap()
+        };
+        let w0 = turn(37.544365, -12.040103, 120.);
+        let w1 = turn(50.332003, 4.325095, 120.);
+        let w2 = turn(27.615597, 14.393605, 155.);
+        let sewn = stitch_sheets_at_requested_tolerance(&[&w0, &w1, &w2], 0.).unwrap();
+        let wall = thicken(&sewn, 0.5, true).unwrap();
+        assert!(!wall.is_surface() && wall.validity().is_empty());
+        assert!(wall.history().is_some());
+        let mut by_area: Vec<(f64, usize)> = (0..wall.face_count()).map(|f| (wall.face_centroid(f).unwrap().unwrap().0, f)).collect();
+        by_area.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let largest = by_area[0].1;
+        let pick = wall.point_inside_face(largest).unwrap();
+        let moved = crate::offset_faces(&wall, &[pick], 0.15).unwrap();
+        assert!(!moved.is_surface() && moved.validity().is_empty());
+        let v = measure(&moved).unwrap().volume;
+        assert!((v - 2191.0265).abs() < 1e-3, "got {v}");
     }
 
     /// Curved revolved sheets with a step thickened to one side keep unsplit faces when the
