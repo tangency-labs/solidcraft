@@ -2143,6 +2143,30 @@ fn a_wall_over_a_slot_that_stops_on_the_plate_leaves_the_slot_a_hole() {
     }
 }
 
+/// With holes filled the slot under such a wall is filled too, as a hole beside it would be: the
+/// plate whole, 200 more a slot, and the wall as before, over one, two and three slots, and ending
+/// inside one. As it is and in every turn, those a sewing refused before among them. A slot open at
+/// the plate's side is no hole.
+#[test]
+fn a_slot_under_a_wall_is_filled_with_the_other_holes() {
+    let open = ([40.0, -1.0, -1.0], [10.0, 41.0, 6.0]);
+    let cases: [(&str, &[Block], Block, f64); 5] = [
+        ("one slot", &[slot_at(40.0)], wall_on(-10.0, 70.0), 8_100.0 + 80.0 * 20.0 + 60.0 * 2.0),
+        ("two slots", &[slot_at(20.0), slot_at(40.0)], wall_on(-10.0, 70.0), 8_100.0 + 80.0 * 20.0 + 50.0 * 2.0),
+        ("three slots", &[slot_at(20.0), slot_at(40.0), slot_at(62.0)], wall_on(15.0, 100.0), 8_100.0 + 85.0 * 20.0 + 45.0 * 2.0),
+        ("ending inside the slot", &[slot_at(40.0)], wall_on(-10.0, 45.0), 8_100.0 + 55.0 * 20.0 + 40.0 * 2.0),
+        ("a slot open at the plate's side", &[open], wall_on(-10.0, 70.0), 7_700.0 + 80.0 * 20.0 + 60.0 * 2.0),
+    ];
+    for (what, slots, wall, want) in cases {
+        let part = || plate_with_walls([90.0, 90.0], slots, &[wall]);
+        assert_joined_whole(&mut part(), what, json!({"carry_holes": false}), want);
+        for (axis, angle) in TURNS.into_iter().chain(TURNS_REFUSED) {
+            let what = format!("{what}, turned {angle} about {axis:?}");
+            assert_joined_whole(&mut turned(part(), axis, angle), &what, json!({"carry_holes": false}), want);
+        }
+    }
+}
+
 /// The plate's sheet over a slot under a wall is one face with the slot a hole: two loops.
 #[test]
 fn a_slot_under_a_wall_that_stops_on_the_plate_is_a_loop_of_its_own() {

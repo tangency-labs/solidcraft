@@ -3572,6 +3572,9 @@ pub struct Sheet {
     /// made it (none where nothing was left of it): they number the sewn sheets ([`sewn_bodies`]).
     /// `None` where no sheet was moved so.
     pub earlier: Option<Vec<[f64; 3]>>,
+    /// What the build asked of its holes: the ones its joints close ([`slot_holes`]) are kept or
+    /// filled as the ones it came with were.
+    asked: Asked,
     /// The sheet's unit normal: toward the first face of its pair.
     pub normal: [f64; 3],
     /// The sheet's plane frame: the halfway plane, in the coordinates `holes` are read in.
@@ -3659,6 +3662,57 @@ pub struct Build {
 impl Default for Build {
     fn default() -> Build {
         Build { carry_holes: true, suppress_holes_below: 0.0 }
+    }
+}
+
+impl Build {
+    /// Whether every hole is kept, whatever its size.
+    fn keeps_all(&self) -> bool {
+        self.carry_holes && self.suppress_holes_below <= 0.0
+    }
+
+    /// Whether the hole `h` of a flat sheet is kept, not filled over. With no size asked for, every
+    /// hole is kept without measuring it.
+    fn keeps(&self, h: &Loop2, tol: f64) -> bool {
+        self.keeps_all() || (self.carry_holes && hole_size(h, tol) > self.suppress_holes_below)
+    }
+}
+
+/// What was asked of a sheet's holes, and how many were filled over for it.
+#[derive(Clone, Copy, Debug, Default)]
+struct Asked {
+    build: Build,
+    /// The tolerance holes are measured to ([`hole_size`]).
+    tol: f64,
+    filled: usize,
+}
+
+impl Asked {
+    /// Those of `holes` that are kept, and how many are not.
+    fn kept(&self, mut holes: Vec<Loop2>) -> (Vec<Loop2>, usize) {
+        let all = holes.len();
+        holes.retain(|h| self.build.keeps(h, self.tol));
+        let filled = all - holes.len();
+        (holes, filled)
+    }
+}
+
+/// The note on a sheet with `n` holes filled over.
+fn filled_note(n: usize) -> String {
+    format!("{n} holes were filled over, as asked")
+}
+
+/// Says that `n` more holes of `sheet` were filled over, in the one note that counts them.
+fn say_filled(sheet: &mut Sheet, n: usize) {
+    if n == 0 {
+        return;
+    }
+    let said = filled_note(sheet.asked.filled);
+    sheet.asked.filled += n;
+    let now = filled_note(sheet.asked.filled);
+    match sheet.notes.iter_mut().find(|note| **note == said) {
+        Some(note) => *note = now,
+        None => sheet.notes.push(now),
     }
 }
 
@@ -4082,6 +4136,7 @@ fn make_sheets(body: &Body, pairs: &[Pair], build: &Build, run: Run, cut: bool) 
                     collapsed: false,
                     stood: false,
                     earlier: None,
+                    asked: Asked::default(),
                     normal: [0.0, 0.0, 0.0],
                     frame: Plane::XY,
                     holes: Vec::new(),
@@ -4133,15 +4188,14 @@ fn make_sheets(body: &Body, pairs: &[Pair], build: &Build, run: Run, cut: bool) 
                     holes.push(h.clone());
                     continue;
                 }
-                // With no size asked for, every hole is kept without measuring it.
-                if build.carry_holes && (build.suppress_holes_below <= 0.0 || hole_size(h, tol) > build.suppress_holes_below) {
+                if build.keeps(h, tol) {
                     holes.push(h.clone());
                 } else {
                     dropped += 1;
                 }
             }
             if dropped > 0 {
-                notes.push(format!("{dropped} holes were filled over, as asked"));
+                notes.push(filled_note(dropped));
             }
             if p.draft > 0.0 {
                 notes.push(format!(
@@ -4175,6 +4229,7 @@ fn make_sheets(body: &Body, pairs: &[Pair], build: &Build, run: Run, cut: bool) 
                     collapsed: false,
                     stood: false,
                     earlier: None,
+                    asked: Asked { build: *build, tol, filled: dropped },
                     holes,
                     notes,
                 },
@@ -4233,6 +4288,16 @@ fn make_sheets(body: &Body, pairs: &[Pair], build: &Build, run: Run, cut: bool) 
             }
             // Refused, or in other pieces: no release numbered these sheets.
             _ => {}
+        }
+    }
+    // A slot a joint closed in a sheet is a hole as any other: filled over where that was asked, as
+    // the sheet is built ([`sewn_bodies`]), and said here.
+    if !build.keeps_all() {
+        for (_, sheet) in built.iter_mut().filter(|(_, s)| !s.curved && !s.collapsed) {
+            if let Some(whole) = ms::whole_outline(&sheet.corners).map_err(ops_err("a slit in a sheet's outline"))? {
+                let (_, filled) = slot_holes(sheet, &whole.holes)?;
+                say_filled(sheet, filled);
+            }
         }
     }
     // Never silent: a flat wall meeting a round one at an angle that is not joined keeps its own
@@ -4782,6 +4847,12 @@ fn rings(frame: &Frame, holes: &[Vec<[f64; 3]>]) -> Result<Vec<Loop2>> {
     holes.iter().map(|ring| Ok(Loop2::polygon(&distinct_corners(frame, ring)?))).collect()
 }
 
+/// The `holes` (each its corners) the slits in `sheet`'s outline led in to that are kept, in its
+/// frame, and how many are filled over, as was asked of all its holes ([`Asked`]).
+fn slot_holes(sheet: &Sheet, holes: &[Vec<[f64; 3]>]) -> Result<(Vec<Loop2>, usize)> {
+    Ok(sheet.asked.kept(rings(&frame_of(&sheet.frame), holes)?))
+}
+
 /// What [`split_at_steps`] did.
 struct Split {
     /// The pieces of each sheet cut, as ranges of the sheets built, in order.
@@ -4930,6 +5001,7 @@ fn split_at_steps(q: &Query, pairs: &[Pair], built: &mut Vec<(usize, Sheet)>, wh
             if k > 0 {
                 part.holes.clear();
                 part.notes.clear();
+                part.asked.filled = 0;
             }
             for step in beside {
                 let piece = span_on_line(&part.corners, step.point, step.along);
@@ -4982,7 +5054,8 @@ fn merge_pieces(built: &mut Vec<(usize, Sheet)>, groups: Vec<Range<usize>>) -> R
 /// stops inside the floor leaves a slit in its piece's outline, both sides of its foot on one
 /// line. A slit has no area, so its loop has no way round for the union to read: the sheet is
 /// made without it, as [`surface_bodies`] builds every sheet, and says so ([`RUNS_UNDER`]). A slot
-/// the slit leads in to is a hole.
+/// the slit leads in to is a hole, and so is a gap the pieces close between them: each kept or
+/// filled over as was asked of every hole ([`Asked`]).
 fn one_sheet(pieces: &[(usize, Sheet)]) -> Result<Option<Vec<(usize, Sheet)>>> {
     let Some((i, mut whole)) = pieces.iter().find(|(_, s)| !s.collapsed).cloned() else { return Ok(None) };
     let frame = frame_of(&whole.frame);
@@ -4994,18 +5067,24 @@ fn one_sheet(pieces: &[(usize, Sheet)]) -> Result<Option<Vec<(usize, Sheet)>>> {
     if whole.stood {
         whole.sides = None;
     }
+    whole.asked.filled = 0;
+    let mut filled = 0;
     for (_, s) in pieces {
         whole.holes.extend(s.holes.iter().cloned());
         if s.collapsed {
             continue;
         }
+        // (its note comes with the piece's others)
+        whole.asked.filled += s.asked.filled;
         for note in &s.notes {
             say(&mut whole, note.clone());
         }
         let open = ms::whole_outline(&s.corners).map_err(ops_err("a slit in a sheet's outline"))?;
         if let Some(open) = &open {
             say(&mut whole, RUNS_UNDER.to_string());
-            whole.holes.extend(rings(&frame, &open.holes)?);
+            let (kept, not) = slot_holes(s, &open.holes)?;
+            whole.holes.extend(kept);
+            filled += not;
         }
         // A joint that closed a side left its two corners in one place: no edge for the union.
         let corners = distinct_corners(&frame, open.as_ref().map_or(&s.corners, |open| &open.outline))?;
@@ -5014,6 +5093,7 @@ fn one_sheet(pieces: &[(usize, Sheet)]) -> Result<Option<Vec<(usize, Sheet)>>> {
         }
         regions.push(Region2 { outer: Loop2::polygon(&corners).ccw(), holes: Vec::new() });
     }
+    say_filled(&mut whole, filled);
     let what = |why: String| DocError::Invalid(format!("midsurface: joining the pieces of the sheet of faces {:?}: {why}", whole.faces));
     let Some((head, rest)) = regions.split_first() else { return Err(what("no piece has an outline".into())) };
     let union = planar_regions_boolean(std::slice::from_ref(head), rest, BoolOp::Union, 1e-7).map_err(|e| stop_or(e, |e| what(e.to_string())))?;
@@ -5027,7 +5107,9 @@ fn one_sheet(pieces: &[(usize, Sheet)]) -> Result<Option<Vec<(usize, Sheet)>>> {
             .map(|s| ms::from_frame(&frame, [s.start().x, s.start().y]).map_err(ops_err("a sheet's corner")))
             .collect::<Result<_>>()?;
         sheet.outline = region.outer;
-        sheet.holes.extend(region.holes);
+        let (kept, filled) = sheet.asked.kept(region.holes);
+        sheet.holes.extend(kept);
+        say_filled(&mut sheet, filled);
         merged.push((i, sheet));
     }
     Ok(Some(merged))
@@ -6370,8 +6452,8 @@ fn holes_within(region: Region2, faces: [usize; 2]) -> Result<Vec<Region2>> {
 }
 
 /// The planar patches of the flat or curved `sheet`, its straight outline through `corners` and the
-/// holes `more` (each its corners) beside its own: one, or several where its holes cut the outline.
-fn sheet_patches(sheet: &Sheet, corners: &[[f64; 3]], more: &[Vec<[f64; 3]>]) -> Result<Vec<Body>> {
+/// holes `more` beside its own: one, or several where its holes cut the outline.
+fn sheet_patches(sheet: &Sheet, corners: &[[f64; 3]], more: Vec<Loop2>) -> Result<Vec<Body>> {
     let bad = |m: String| DocError::Invalid(format!("midsurface: {m}"));
     // The sheet's own frame: its corners and holes are read in it.
     let plane = sheet.frame;
@@ -6383,7 +6465,7 @@ fn sheet_patches(sheet: &Sheet, corners: &[[f64; 3]], more: &[Vec<[f64; 3]>]) ->
     }
     let outer = if sheet.curved { sheet.outline.clone() } else { Loop2::polygon(&pts) };
     let mut region = Region2 { outer, holes: sheet.holes.clone() };
-    region.holes.extend(rings(&frame, more)?);
+    region.holes.extend(more);
     // A curved outline is never moved by a joint, unless it is a drafted wall's, whose curves
     // were put in after them: its holes stay where the pair put them.
     let regions = if (sheet.curved && !sheet.rounded) || region.holes.is_empty() { vec![region] } else { holes_within(region, sheet.faces)? };
@@ -6551,10 +6633,11 @@ fn sewn_bodies(sheets: &[Sheet], sew: Option<Sew>) -> Result<(Vec<Body>, Vec<(us
         }
         // A wall that starts at the sheet's edge and stops inside it leaves a slit in the outline
         // (both sides of its foot are on its halfway plane): the sheet runs on under it, whole. A
-        // slot its foot runs over is a hole in it.
+        // slot its foot runs over is a hole in it, unless holes are filled ([`slot_holes`]).
         let whole = if sheet.curved { None } else { ms::whole_outline(&sheet.corners).map_err(ops_err("a slit in a sheet's outline"))? };
         let corners = whole.as_ref().map_or(&sheet.corners, |whole| &whole.outline);
-        let made = sheet_patches(sheet, corners, whole.as_ref().map_or(&[][..], |whole| whole.holes.as_slice()))?;
+        let (slots, _) = slot_holes(sheet, whole.as_ref().map_or(&[][..], |whole| whole.holes.as_slice()))?;
+        let made = sheet_patches(sheet, corners, slots)?;
         if (!sheet.curved || (sheet.rounded && corners.len() >= 3)) && made.len() == 1 {
             outlines.push((patches.len(), corners.clone(), sheet.stood));
         }
@@ -6565,7 +6648,7 @@ fn sewn_bodies(sheets: &[Sheet], sew: Option<Sew>) -> Result<(Vec<Body>, Vec<(us
                 _ if same => made.clone(),
                 corners if corners.is_empty() => Vec::new(),
                 // (a drafted wall's round edges were short straight sides then)
-                corners => sheet_patches(&Sheet { curved: false, rounded: false, ..sheet.clone() }, corners, &[]).ok()?,
+                corners => sheet_patches(&Sheet { curved: false, rounded: false, ..sheet.clone() }, corners, Vec::new()).ok()?,
             };
             earlier.extend(then.into_iter().map(|b| (k, b)));
             Some(earlier)
@@ -11118,6 +11201,7 @@ mod tests {
             collapsed: false,
             stood: false,
             earlier: None,
+            asked: Asked::default(),
             normal: [0.0, 0.0, 1.0],
             frame: Plane::XY,
             holes: vec![],
@@ -11162,6 +11246,7 @@ mod tests {
             collapsed: false,
             stood: false,
             earlier: None,
+            asked: Asked::default(),
             normal: [0.0, 0.0, 1.0],
             frame: Plane::XY,
             holes: vec![],
@@ -11199,6 +11284,7 @@ mod tests {
             collapsed: false,
             stood: false,
             earlier: None,
+            asked: Asked::default(),
             normal: [0.0, 0.0, 1.0],
             frame: Plane::XY,
             holes: vec![],
@@ -11233,6 +11319,7 @@ mod tests {
             collapsed: false,
             stood: false,
             earlier: None,
+            asked: Asked::default(),
             normal: [0.0, 0.0, 1.0],
             frame: Plane::XY,
             holes: vec![],
@@ -11288,6 +11375,7 @@ mod tests {
                 collapsed: false,
                 stood: false,
                 earlier: None,
+                asked: Asked::default(),
                 normal: [0.0, 0.0, 1.0],
                 frame: Plane::XY,
                 holes: vec![],
@@ -11353,6 +11441,125 @@ mod tests {
         assert!(lo.abs() < 1e-9 && (hi - 12.5).abs() < 2e-4, "{lo} {hi}");
     }
 
+    /// The number of holes the notes of `sheet` say were filled over, as asked.
+    fn filled_over(sheet: &Sheet) -> Vec<&str> {
+        sheet.notes.iter().filter_map(|n| n.strip_suffix(" holes were filled over, as asked")).collect()
+    }
+
+    /// A wall 4 thick and 20 high on y = 30 from x = -10 to 70, over two slots in a plate 90 x 90 x 4: 10 x
+    /// 10 (14.1 across) at x = 20 and 10 x 20 (22.4 across) at x = 40. Its foot leads in from the plate's
+    /// end to both, and they are holes of the plate's sheet, kept or filled as any hole is. The plate
+    /// is 8100 less the slots kept; the wall is 80 x 20, and 2 more over the 50 of the plate under it,
+    /// which filling a slot does not change. Sewn into one body, and a body per sheet.
+    #[test]
+    fn a_slot_under_a_wall_is_kept_or_filled_as_every_hole_is() {
+        let plate = cuboid([0.0; 3], [90.0, 90.0, 4.0]);
+        let plate = cut(&cut(&plate, &cuboid([20.0, 25.0, -1.0], [30.0, 35.0, 5.0])), &cuboid([40.0, 20.0, -1.0], [50.0, 40.0, 5.0]));
+        let part = union(&plate, &cuboid([-10.0, 28.0, 4.0], [70.0, 32.0, 24.0]));
+        let a = analyze(&part, &opts(5.0)).unwrap();
+        let pairs = confident(&a);
+        let wall = 80.0 * 20.0 + 50.0 * 2.0;
+        for (carry_holes, suppress_holes_below, slots, filled) in
+            [(true, 0.0, 300.0, 0), (true, 14.0, 300.0, 0), (true, 15.0, 200.0, 1), (true, 23.0, 0.0, 2), (false, 0.0, 0.0, 2)]
+        {
+            let build = Build { carry_holes, suppress_holes_below };
+            for sew in [true, false] {
+                let (sheets, bodies) = sheets_and_bodies(&part, &pairs, &build, sew, false).unwrap();
+                let bodies = bodies.unwrap();
+                assert_eq!(bodies.len(), if sew { 1 } else { 2 }, "{build:?}");
+                let area: f64 = bodies.iter().map(|b| solidcraft_kernel::measure(b).unwrap().area).sum();
+                assert!((area - (8100.0 - slots + wall)).abs() < 1e-6, "{build:?}, sewn {sew}: {area}");
+                let said: Vec<&str> = sheets.iter().flat_map(filled_over).collect();
+                let want: Vec<String> = (filled > 0).then(|| filled.to_string()).into_iter().collect();
+                assert_eq!(said, want, "{build:?}, sewn {sew}");
+                assert!(not_made(&sheets).is_empty(), "{build:?}, sewn {sew}: {sheets:?}");
+            }
+        }
+    }
+
+    /// A sheet 60 x 20 in two pieces, cut at x = 40: a slit leads in from x = 0 to a slot 10 x 4 (10.8
+    /// across) in the first, and a notch 2 x 2 in each at the cut makes a hole 4 x 2 (4.5 across) of
+    /// the two. Made one sheet, both are kept or filled as every hole is, with one note for them all.
+    #[test]
+    fn the_holes_of_pieces_made_one_sheet_are_kept_or_filled_as_every_hole_is() {
+        for (carry_holes, suppress_holes_below, want, filled) in
+            [(true, 0.0, 1152.0, 0), (true, 4.0, 1152.0, 0), (true, 5.0, 1160.0, 1), (true, 11.0, 1200.0, 2), (false, 0.0, 1200.0, 2)]
+        {
+            let build = Build { carry_holes, suppress_holes_below };
+            let sheet = |corners: &[[f64; 2]]| Sheet {
+                asked: Asked { build, tol: 1e-6, filled: 0 },
+                ..sheet_through(corners.iter().map(|[x, y]| [*x, *y, 0.0]).collect(), Plane::XY)
+            };
+            let slot = [[0.0, 10.0], [10.0, 10.0], [10.0, 12.0], [20.0, 12.0], [20.0, 8.0], [10.0, 8.0], [10.0, 10.0], [0.0, 10.0]];
+            let mut left = vec![[0.0, 0.0], [40.0, 0.0], [40.0, 5.0], [38.0, 5.0], [38.0, 7.0], [40.0, 7.0], [40.0, 20.0], [0.0, 20.0]];
+            left.extend(slot);
+            let right = [[40.0, 0.0], [60.0, 0.0], [60.0, 20.0], [40.0, 20.0], [40.0, 7.0], [42.0, 7.0], [42.0, 5.0], [40.0, 5.0]];
+            let mut built = vec![(0, sheet(&left)), (0, sheet(&right))];
+            assert!(merge_pieces(&mut built, std::iter::once(0..2).collect()).unwrap().is_empty(), "{build:?}");
+            let [(_, one)] = built.as_slice() else { panic!("{build:?}: {built:?}") };
+            assert_eq!(one.holes.len(), 2 - filled, "{build:?}: {one:?}");
+            let area = sheet_area(std::slice::from_ref(one));
+            assert!((area - want).abs() < 1e-6, "{build:?}: {area}");
+            let said: Vec<String> = (filled > 0).then(|| filled.to_string()).into_iter().collect();
+            assert_eq!(filled_over(one), said, "{build:?}");
+        }
+    }
+
+    /// A flat sheet through `corners`, in the plane of `frame`.
+    fn sheet_through(corners: Vec<[f64; 3]>, frame: Plane) -> Sheet {
+        Sheet {
+            body: None,
+            faces: [0, 1],
+            thickness: 1.0,
+            corners,
+            outline: Loop2::default(),
+            curved: false,
+            rounded: false,
+            sides: None,
+            collapsed: false,
+            stood: false,
+            earlier: None,
+            asked: Asked::default(),
+            normal: array(frame.x.cross(frame.y)),
+            frame,
+            holes: Vec::new(),
+            notes: Vec::new(),
+        }
+    }
+
+    /// A plate's halves either side of y = 30 and a wall on that line, the near half with a corner at x =
+    /// 45 in its straight side: the sewing parts the edges of all three there, and chooses at each of
+    /// the two which sheets it joins. The halves are sewn to each other at both, in every order the
+    /// three come in, and nothing is said to be left open.
+    #[test]
+    fn a_corner_in_a_straight_side_does_not_part_the_joint_of_two_halves() {
+        let level = Plane { origin: Vec3::new(0.0, 0.0, 2.0), ..Plane::XY };
+        let upright = Plane { origin: Vec3::new(0.0, 30.0, 0.0), x: Vec3::X, y: Vec3::new(0.0, 0.0, 1.0) };
+        let near = sheet_through(vec![[0.0, 0.0, 2.0], [90.0, 0.0, 2.0], [90.0, 30.0, 2.0], [45.0, 30.0, 2.0], [0.0, 30.0, 2.0]], level);
+        let far = sheet_through(vec![[0.0, 30.0, 2.0], [90.0, 30.0, 2.0], [90.0, 90.0, 2.0], [0.0, 90.0, 2.0]], level);
+        let wall = sheet_through(vec![[0.0, 30.0, 2.0], [90.0, 30.0, 2.0], [90.0, 30.0, 24.0], [0.0, 30.0, 24.0]], upright);
+        let wall = Sheet { stood: true, ..wall };
+        for order in [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]] {
+            let three = order.map(|i| [&near, &far, &wall][i].clone());
+            let (bodies, open) = sewn_bodies(&three, Some(Sew::InOrder)).unwrap();
+            assert!(open.is_empty(), "{order:?}: {open:?}");
+            let [body] = bodies.as_slice() else { panic!("{order:?}: {} bodies", bodies.len()) };
+            let q = &Query::of(body);
+            let ends = |e: usize| {
+                let [t0, t1] = q.edge_interval(e).unwrap();
+                [q.edge_at(e, t0).unwrap().0, q.edge_at(e, t1).unwrap().0]
+            };
+            let of = |f: usize| (0..body.edge_count()).filter(move |e| q.edge_faces(*e).contains(&f));
+            let shared: Vec<usize> = (0..body.edge_count()).filter(|e| q.edge_faces(*e).len() == 2).collect();
+            assert_eq!(shared.len(), 2, "{order:?}");
+            for e in shared {
+                for f in q.edge_faces(e) {
+                    assert!(of(f).all(|e| ends(e).iter().all(|p| (p.z - 2.0).abs() < 1e-9)), "{order:?}: edge {e}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn pieces_with_a_side_a_joint_closed_are_merged() {
         // Two 2 x 2 squares side by side, one with a corner stored twice and the other with its
@@ -11369,6 +11576,7 @@ mod tests {
             collapsed: false,
             stood: false,
             earlier: None,
+            asked: Asked::default(),
             normal: [0.0, 0.0, 1.0],
             frame: Plane::XY,
             holes: Vec::new(),
