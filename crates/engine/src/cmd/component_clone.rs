@@ -1489,6 +1489,7 @@ fn build_to(
         }
     }
     let source_roots = source.occurrences.iter().filter(|o| o.component == component).map(|o| o.id).collect();
+    let left_out = scratch.doc_mut().ids_for_left_out_sources(&feats, !origin.other_design)?;
     // From a design with other units, lengths typed without a unit keep that design's unit.
     let other_units = (origin.other_design && source.units != scratch.doc.units).then(|| (source.units.clone(), source.param_values().0));
     let empty_frozen_faces = BTreeMap::new();
@@ -1572,6 +1573,8 @@ fn build_to(
         };
         f.remap_clone_with_frozen(&features, &names, &bodies, &parameters, Some(&placements), &frozen_body_imports, picked)
             .map_err(|e| bad(CMD, format!("{}: {e}", old.name)))?;
+        // The copies a copied Pattern or Mirror makes are numbered as its original's are (#39109).
+        f.copy_places = old.copy_places_with(&features, &left_out);
         if f.suppressed && solidcraft_doc::names_follow_copies(&f) {
             if let Some(pieces) = &mut f.inactive_pattern_pieces {
                 std::sync::Arc::make_mut(pieces).remap_bodies(&bodies);
@@ -2416,7 +2419,7 @@ fn build_to(
             return Err(bad(CMD, format!("copied feature failed: {error}")));
         }
     }
-    notices.extend(annotations::drop_lost(&mut scratch, annotation_planes_before));
+    notices.extend(annotations::drop_lost(&mut scratch, annotation_planes_before, source, &components));
     let copied = scratch.model.state();
     let copied_bodies: BTreeMap<_, _> = copied.bodies.iter().map(|body| (body.name.as_str(), body)).collect();
     // Adding placements can invalidate cached source evaluation. Compare clone effects

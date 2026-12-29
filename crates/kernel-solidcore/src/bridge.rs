@@ -562,7 +562,8 @@ impl CurveLine {
     }
 
     /// The frames along this curve and along `far` (a body, its face and a chain of that face's
-    /// edges), paired station by station so that the two do not cross ([`pair_with`]). At each
+    /// edges), paired station by station so that the two do not cross ([`pair_with`]): `count` of
+    /// each, or as many as it takes to stay on this curve, if that is more. At each
     /// station of the curve `leaves` says the unit direction the surface leaves in, all of them
     /// in one call; the way across is `leave`, or, round two closed lines, towards its partner. `far`'s frames leave the other way. A closed line does not pair with
     /// an open one.
@@ -570,6 +571,7 @@ impl CurveLine {
         &self,
         far: (&Body, usize, &Chain),
         leave: Vec3,
+        count: usize,
         leaves: impl Fn(&[CurveStation]) -> Result<Vec<Vec3>>,
     ) -> Result<[Vec<Frame>; 2]> {
         let (body, face, chain) = far;
@@ -584,7 +586,7 @@ impl CurveLine {
                 .into(),
             ));
         }
-        let kept = line.stations(self.count, 0.0, false)?;
+        let kept = line.stations(count.max(self.count), 0.0, false)?;
         let moved = pair_with(&kept, &self.line, None)?;
         let towards: Vec<Vec3> = kept.iter().zip(&moved).map(|(k, m)| m.p - k.p).collect();
         let r = body.record();
@@ -1216,12 +1218,25 @@ pub fn sample_grid(body: &Body, along: usize, across: usize) -> Result<Vec<Vec<V
 /// The largest sampled distance from the bridge boundary to the chain it was built on.
 /// The first boundary runs at `v0`, the second at `v1`. Excursions between stations can be missed.
 fn boundary_gap(made: &Body, line: &ChainLine, at_end: bool) -> Result<f64> {
+    boundary_gap_at(made, line, at_end, 256)
+}
+
+/// How far the second boundary of `made` (a [`bridge`] through `stations` frames) runs from the
+/// chain of `body` its frames were read on: the largest distance at eight samples to each span
+/// between stations, since at the stations themselves there is none.
+pub(crate) fn far_gap(made: &Body, body: &Body, chain: &Chain, stations: usize) -> Result<f64> {
+    boundary_gap_at(made, &ChainLine::of(body, chain)?, true, stations.saturating_sub(1).max(1).saturating_mul(8))
+}
+
+/// [`boundary_gap`] at `spans` + 1 even samples.
+fn boundary_gap_at(made: &Body, line: &ChainLine, at_end: bool, spans: usize) -> Result<f64> {
     let (surf, [[u0, u1], [v0, v1]]) = the_face(made)?;
     let v = if at_end { v1 } else { v0 };
     let mut worst: f64 = 0.0;
-    for i in 0..=256 {
-        let q =
-            surf.point([u0 + (u1 - u0) * i as f64 / 256.0, v]).ok_or_else(|| KernelError::Failed("bridge: the surface has no point there".into()))?;
+    for i in 0..=spans {
+        let q = surf
+            .point([u0 + (u1 - u0) * i as f64 / spans as f64, v])
+            .ok_or_else(|| KernelError::Failed("bridge: the surface has no point there".into()))?;
         let distance =
             line.nearest_with_distance(q).1.ok_or_else(|| KernelError::Failed("bridge: no curve point for a boundary gap sample".into()))?;
         worst = worst.max(distance);

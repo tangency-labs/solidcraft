@@ -3254,3 +3254,136 @@ fn a_saved_slotted_edge_keeps_its_arc_ids_beside_a_hole_saved_in_halves() {
     assert_eq!(areas.len(), 2, "{areas:?}");
     assert!((areas[0] - std::f64::consts::PI).abs() < 1e-9 && (areas[1] - (whole - std::f64::consts::PI)).abs() < 1e-9, "{areas:?}");
 }
+
+/// A plate's section, `wide` by 60: four walls, and rounds of `radii` in three of its corners, each
+/// a spline of `inner` points between its ends, which lie a hair off the walls' as in a section of
+/// real faces, so they are points of their own. It is read from piece `first` on, and `turned`
+/// runs every round the other way. The walls have their faces' names, the rounds have none.
+fn rounded_section(wide: f64, radii: [f64; 3], inner: usize, first: usize, turned: bool) -> (Vec<LinkGeom>, Vec<String>) {
+    let v = Vec2::new;
+    let round = |from: Vec2, corner: Vec2, to: Vec2| {
+        let steps = inner + 1;
+        let mut pts: Vec<Vec2> = (0..=steps)
+            .map(|i| i as f64 / steps as f64)
+            .map(|t| from * ((1.0 - t) * (1.0 - t)) + corner * (2.0 * t * (1.0 - t)) + to * (t * t))
+            .collect();
+        pts[0].x += 2.5e-13;
+        pts[steps].y -= 2.5e-13;
+        if turned {
+            pts.reverse();
+        }
+        LinkGeom::Spline { pts, control: true, degree: 3, periodic: false, nurbs: None }
+    };
+    let [a, b, c] = radii;
+    let pieces = [
+        ("south", LinkGeom::Line(v(a, 0.0), v(wide, 0.0))),
+        ("east", LinkGeom::Line(v(wide, 0.0), v(wide, 60.0 - b))),
+        ("", round(v(wide, 60.0 - b), v(wide, 60.0), v(wide - b, 60.0))),
+        ("north", LinkGeom::Line(v(wide - b, 60.0), v(c, 60.0))),
+        ("", round(v(c, 60.0), v(0.0, 60.0), v(0.0, 60.0 - c))),
+        ("west", LinkGeom::Line(v(0.0, 60.0 - c), v(0.0, a))),
+        ("", round(v(0.0, a), v(0.0, 0.0), v(a, 0.0))),
+    ];
+    let names = pieces.iter().map(|(name, _)| (*name).to_string());
+    let mut geom: Vec<LinkGeom> = pieces.iter().map(|(_, g)| g.clone()).collect();
+    let mut names: Vec<String> = names.collect();
+    geom.rotate_left(first);
+    names.rotate_left(first);
+    (geom, names)
+}
+
+/// The middle of each spline of `sk`, by the curve's id.
+fn spline_middles(sk: &Sketch) -> std::collections::BTreeMap<String, Vec2> {
+    let middle = |pts: &[usize]| pts.iter().fold(Vec2::ZERO, |sum, p| sum + sk.points[*p].pos * (1.0 / pts.len() as f64));
+    let splines = sk.curves.iter().filter_map(|c| match &c.kind {
+        CurveKind::Spline { pts, .. } => Some((c.id.clone(), middle(pts))),
+        _ => None,
+    });
+    splines.collect()
+}
+
+/// #30888: the rounds of a body's section keep their ids when an edit gives them another size and
+/// another number of points, however the section is read, and an offset of the outline goes on
+/// round it the way it did. They had new ids, and the offset failed: "source vanished".
+#[test]
+fn nameless_rounds_of_a_section_keep_their_ids_with_another_number_of_points() {
+    let corners = [Vec2::new(0.0, 0.0), Vec2::new(100.0, 60.0), Vec2::new(0.0, 60.0)];
+    let edits = [
+        (100.0, [9.0, 14.0, 7.0], 5, 0, false),
+        (100.0, [9.0, 14.0, 7.0], 8, 3, true),
+        (100.0, [28.0, 4.0, 22.0], 4, 2, false),
+        (170.0, [3.0, 40.0, 30.0], 9, 5, true),
+    ];
+    for named in [true, false] {
+        for (wide, radii, inner, first, turned) in edits {
+            // Without any names only the ends tell, so a round that moved far is not looked for.
+            if !named && radii[0] != 9.0 {
+                continue;
+            }
+            let at = format!("named {named}, {wide} wide, {radii:?}, {inner} points, from {first}, turned {turned}");
+            let mut sk = Sketch::new();
+            let (geom, names) = rounded_section(100.0, [10.0, 12.0, 8.0], 6, 0, false);
+            let link = sk.add_link(LinkKind::Intersect, LinkSource::Body { body: "Plate".into() }, &geom).unwrap();
+            if named {
+                sk.set_link_curve_edges(&link, &geom, &names);
+                assert_eq!(sk.link(&link).unwrap().curve_edges, names);
+            }
+            let ids: std::collections::BTreeSet<String> = sk.curves.iter().map(|c| c.id.clone()).collect();
+            let was = spline_middles(&sk);
+            // The outline taken once round, as an offset of it is recorded.
+            let round: Vec<(usize, bool)> = sk.link_curves(&link).into_iter().map(|c| (c, true)).collect();
+            let output = sk.add_line(Vec2::new(500.0, 0.0), Vec2::new(510.0, 0.0), None, None, None).unwrap();
+            sk.record_freeform_chain_offset(&round, &[output], 1.0).unwrap();
+
+            let (geom, names) = rounded_section(wide, radii, inner, first, turned);
+            sk.update_link_named(&link, &geom, if named { &names } else { &[] }).unwrap();
+
+            let now: std::collections::BTreeSet<String> = sk.link_curves(&link).iter().map(|c| sk.curves[*c].id.clone()).collect();
+            assert_eq!(now, ids, "{at}");
+            for (id, middle) in spline_middles(&sk) {
+                let nearest = |p: Vec2, wide: f64| {
+                    let place = |c: &Vec2| Vec2::new(c.x * wide / 100.0, c.y).dist(p);
+                    (0..3).min_by(|a, b| place(&corners[*a]).total_cmp(&place(&corners[*b])))
+                };
+                assert_eq!(nearest(middle, wide), nearest(was[&id], 100.0), "{id} is another round: {at}");
+            }
+            // Each source still ends where the next one starts.
+            let sources = &sk.freeform_chain_offsets[0].sources;
+            let ends = |(id, forward): &(String, bool)| {
+                let (a, b) = match &sk.curves[sk.curve_index(id).unwrap()].kind {
+                    CurveKind::Line { a, b } => (*a, *b),
+                    CurveKind::Spline { pts, .. } => (pts[0], *pts.last().unwrap()),
+                    other => panic!("{other:?}"),
+                };
+                let (a, b) = (sk.points[a].pos, sk.points[b].pos);
+                if *forward { (a, b) } else { (b, a) }
+            };
+            for (k, source) in sources.iter().enumerate() {
+                let gap = ends(source).1.dist(ends(&sources[(k + 1) % sources.len()]).0);
+                assert!(gap < 1e-9, "{} runs the wrong way: {at}", source.0);
+            }
+        }
+    }
+}
+
+/// Two nameless splines between the same two walls (a slot's lens) that change past what their
+/// places tell: neither is taken for the other.
+#[test]
+fn nameless_section_curves_between_the_same_walls_are_not_guessed() {
+    let v = Vec2::new;
+    let read = |bulges: [f64; 2], inner: usize| {
+        let bow = |y: f64| {
+            let pts = (0..inner + 2).map(|i| i as f64 / (inner + 1) as f64).map(|t| v(10.0 + 20.0 * t, 4.0 * y * t * (1.0 - t))).collect();
+            LinkGeom::Spline { pts, control: true, degree: 3, periodic: false, nurbs: None }
+        };
+        vec![LinkGeom::Line(v(0.0, 0.0), v(10.0, 0.0)), bow(bulges[0]), bow(bulges[1]), LinkGeom::Line(v(30.0, 0.0), v(40.0, 0.0))]
+    };
+    let names: Vec<String> = ["left", "", "", "right"].map(String::from).to_vec();
+    let mut sk = Sketch::new();
+    let geom = read([5.0, -5.0], 6);
+    let link = sk.add_link(LinkKind::Intersect, LinkSource::Body { body: "Slot".into() }, &geom).unwrap();
+    sk.set_link_curve_edges(&link, &geom, &names);
+    let was = spline_middles(&sk);
+    sk.update_link_named(&link, &read([-9.0, 9.0], 4), &names).unwrap();
+    assert!(spline_middles(&sk).keys().all(|id| !was.contains_key(id)), "{:?}", spline_middles(&sk));
+}

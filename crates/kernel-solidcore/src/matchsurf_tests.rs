@@ -34,7 +34,7 @@ fn circ(a: f64) -> Vec3 {
 /// carries is kept, or the match is refused. The cases that warn call
 /// [`match_surface_with_warning`] itself.
 fn match_surface(body: &Body, faces: &[Vec3], target: &Body, target_pick: &[Vec3], order: Continuity) -> Result<Body> {
-    match_surface_with_warning(body, faces, target, target_pick, order, true).map(|(made, warning)| {
+    match_surface_with_warning(body, faces, target, target_pick, order, true, true).map(|(made, warning)| {
         assert!(warning.is_none(), "no trim is lost: {warning:?}");
         made
     })
@@ -158,7 +158,7 @@ fn a_match_takes_the_sense_of_a_turned_target() {
         assert!(dot > 0.99, "the rebuilt face turns with its target: {dot}");
     }
     // A match saved before keeps the side of the target's surface, turned over or not.
-    let (made, _) = match_surface_with_warning(&sheet, &pick, &turned, &picks, Continuity::G1, false).unwrap();
+    let (made, _) = match_surface_with_warning(&sheet, &pick, &turned, &picks, Continuity::G1, false, true).unwrap();
     let dot = facing(&made).dot(facing(&wall));
     assert!(dot > 0.99, "a saved match rebuilds as it was: {dot}");
 }
@@ -1220,7 +1220,7 @@ fn a_match_warns_of_a_corner_cut_whose_side_moves() {
     let target = plate(rect(25.0, -5.0, 35.0, 25.0), vec![]);
     let picks = [Vec3::new(25.0, 10.0, 0.0)];
     let pick = [Vec3::new(15.0, 15.0, 0.0)];
-    let (made, warning) = match_surface_with_warning(&polygon_plate(&BITE, vec![]), &pick, &target, &picks, Continuity::G1, true).unwrap();
+    let (made, warning) = match_surface_with_warning(&polygon_plate(&BITE, vec![]), &pick, &target, &picks, Continuity::G1, true, true).unwrap();
     let warning = warning.expect("the lost bite is named");
     println!("corner cut on a moving side: {warning}");
     assert!(warning.starts_with("the corner cut at the kept side could not be kept: "), "{warning}");
@@ -1234,7 +1234,7 @@ fn a_match_warns_of_a_corner_cut_whose_side_moves() {
     let slope = crate::patch_region(&turned, &Region2 { outer: rect(0.0, 0.0, 200f64.sqrt(), 20.0), holes: vec![] }).unwrap();
     let at = [Vec3::new(15.0 + 10.0 * sn, 10.0 * cs, 0.0)];
     let pick = [Vec3::new(2.0, 15.0, 0.0)];
-    let (made, warning) = match_surface_with_warning(&polygon_plate(&BITE, vec![]), &pick, &slope, &at, Continuity::G1, true).unwrap();
+    let (made, warning) = match_surface_with_warning(&polygon_plate(&BITE, vec![]), &pick, &slope, &at, Continuity::G1, true, true).unwrap();
     let warning = warning.expect("the lost bite is named");
     println!("corner cut on a turned slope: {warning}");
     assert!(
@@ -1314,7 +1314,7 @@ fn a_match_warns_of_a_corner_cut_beside_a_taper_from_the_kept_side() {
     let runs = side_trims(r, 0, &original, near, &far, mixed.size() * 1e-6 + 1e-9);
     assert_eq!(runs.carried.len(), 1, "the bite");
     assert!(runs.carried[0].leaves_kept && runs.kept_side_rebuilt, "the taper leaves the kept side into the moved corner");
-    let (made, warning) = match_surface_with_warning(&mixed, &pick, &target, &picks, Continuity::G1, true).unwrap();
+    let (made, warning) = match_surface_with_warning(&mixed, &pick, &target, &picks, Continuity::G1, true, true).unwrap();
     let warning = warning.expect("the lost bite is named");
     println!("bite and taper: {warning}");
     assert!(warning.starts_with("the corner cut at the kept side could not be kept: "), "{warning}");
@@ -1330,6 +1330,68 @@ fn a_match_warns_of_a_corner_cut_beside_a_taper_from_the_kept_side() {
     println!("taper alone: area {area} (want 450, as on main)");
     assert!((area - 450.0).abs() <= 1e-9 * 450.0, "area {area}");
     assert_eq!(made.edge_count(), 4);
+}
+
+/// A failure inside the kernel while the kept side is built closer (its stations and the target's)
+/// costs that only: the face built through 33 stations stays, as 0.74.0 gives it. A stop ends the
+/// match. The distance asked for here is below any, so closer stations are always tried.
+#[test]
+fn a_kernel_failure_in_a_closer_build_leaves_the_face_as_built() {
+    let sheet = cylinder_sheet(R_SHEET, 0.0, SPAN, 9);
+    let patch = Patch::of(sheet.record(), 0).unwrap();
+    let far = bridge::chain(&sheet, &[at(SPAN, R_SHEET, 0.5 * HEIGHT)]).unwrap();
+    let (near_mid, far_mid) = (at(0.0, R_SHEET, 0.5 * HEIGHT), at(SPAN, R_SHEET, 0.5 * HEIGHT));
+    let refined = |fails: fn() -> KernelError| {
+        let asked = std::cell::Cell::new(0);
+        let closer = |stations: usize| -> Result<[Vec<Frame>; 2]> {
+            asked.set(stations);
+            Err(fails())
+        };
+        let seam = Seam {
+            near: Near::Chain(&sheet, 0, &far),
+            hold: Some(-1.0),
+            leave: (far_mid - near_mid).normalized().unwrap(),
+            order: Continuity::G1,
+            original: &patch,
+            mid: near_mid,
+            opposes: &|_| false,
+        };
+        let out = seam.refined(sheet.clone(), [0.0, 0.0], (&sheet, &far), -1.0, &closer);
+        assert_eq!(asked.get(), 2 * STATIONS - 1, "closer stations are asked for once");
+        out
+    };
+    let out = refined(|| KernelError::Internal("stations".into())).unwrap();
+    assert_eq!(out.record().faces[0].parameters(), sheet.record().faces[0].parameters());
+    assert!(matches!(refined(|| KernelError::Stopped("stations".into())), Err(KernelError::Stopped(_))));
+}
+
+/// Of two coplanar faces, over x ∈ [−10, 0] and [0, 10], the pick at (5, 5) is on the second. Where
+/// the distances to the faces as trimmed fail, that can't be told, and it is said; on a floor with a
+/// wall 5 mm away the floor is the nearest by its surface alone, and there is nothing to say. A stop
+/// is passed on.
+#[test]
+fn a_pick_that_cannot_be_told_from_another_face_is_said() {
+    let plate = |plane: Plane, x: f64| {
+        let outer = Loop2::polygon(&[Vec2::new(x, 0.0), Vec2::new(x + 10.0, 0.0), Vec2::new(x + 10.0, 10.0), Vec2::new(x, 10.0)]);
+        crate::patch_region(&plane, &Region2 { outer, holes: vec![] }).unwrap()
+    };
+    let pick = Vec3::new(5.0, 5.0, 0.0);
+    let flat = stitch(&[&plate(Plane::XY, -10.0), &plate(Plane::XY, 0.0)], 1e-6).unwrap();
+    let distances: Trimmed = &|p| flat.faces_within(p, 1.0);
+    let told = face_near(&flat, &[pick], 1.0, Some(distances)).unwrap();
+    assert_eq!(told, (flat.face_at(pick, 1e-6).unwrap(), None));
+    let fails: Trimmed = &|_| Err(KernelError::Internal("distances".into()));
+    let (_, note) = face_near(&flat, &[pick], 1.0, Some(fails)).unwrap();
+    let note = note.expect("a note");
+    assert!(note.contains("could not be told") && note.contains("distances"), "{note}");
+
+    let upright = Plane { origin: Vec3::ZERO, x: Vec3::new(0.0, 0.0, 1.0), y: Vec3::new(0.0, 1.0, 0.0) };
+    let bent = stitch(&[&plate(upright, 0.0), &plate(Plane::XY, 0.0)], 1e-6).unwrap();
+    let floor = bent.face_at(pick, 1e-6).unwrap();
+    assert_eq!(face_near(&bent, &[pick], 1.0, Some(fails)).unwrap(), (floor, None));
+
+    let stopped: Trimmed = &|_| Err(KernelError::Stopped("distances".into()));
+    assert!(matches!(face_near(&flat, &[pick], 1.0, Some(stopped)), Err(KernelError::Stopped(_))));
 }
 
 /// The four quarters of an ellipse of half axes `a` and `b` about the origin, from the point at
@@ -1354,12 +1416,48 @@ fn elliptical_wall(start: f64, back: bool, z0: f64, z1: f64) -> Body {
     crate::extrude_sheet_whole_curves(&Plane::XY, &[ellipse(10.0, 6.0, start, back)], z0, z1, &|_, _| true).unwrap()
 }
 
-/// How far a rebuilt wall's sections lean from the z axis, at most: the distance in x and y
-/// between the two ends of a section (one parameter line across the wall), in mm. Stations are
-/// placed by a chain's length along 64 chords an edge, so two rims' partners lie a few microns
-/// apart round these walls; a twisted wall's lie millimetres apart.
-fn worst_lean(made: &Body) -> f64 {
-    let patch = Patch::of(made.record(), 0).unwrap();
+/// The circumference of [`ellipse`] of half axes 10 and 6, by its exact arc length at 4096 even
+/// angles (periodic, so exact to rounding): 51.054 mm.
+fn around_the_ellipse() -> f64 {
+    let steps = 4096;
+    (0..steps)
+        .map(|k| std::f64::consts::TAU * f64::from(k) / f64::from(steps))
+        .map(|t| (10.0 * t.det_sin()).det_hypot(6.0 * t.det_cos()))
+        .sum::<f64>()
+        * std::f64::consts::TAU
+        / f64::from(steps)
+}
+
+/// The wall [`elliptical_wall`] from z = 0 to 20 stitched to its floor, the floor or the wall first.
+/// Floor first, its kept rim is the floor's four arcs, which start a quarter turn from the wall's own
+/// seam.
+fn elliptical_cup(floor_first: bool) -> Body {
+    let floor = crate::patch_region(&Plane::XY, &Region2 { outer: Loop2 { segs: ellipse(10.0, 6.0, 0.0, false) }, holes: Vec::new() }).unwrap();
+    let wall = elliptical_wall(0.0, false, 0.0, 20.0);
+    let cup = stitch(&if floor_first { [&floor, &wall] } else { [&wall, &floor] }, 1e-3).unwrap();
+    assert_eq!((cup.face_count(), cup.is_surface()), (2, true));
+    cup
+}
+
+/// The face of `made`, a match of `body`, that is the rebuilt one, the face of `body` under `pick`.
+fn rebuilt_face(made: &Body, body: &Body, pick: Vec3) -> usize {
+    let was = body.face_at(pick, 1e-6).unwrap();
+    crate::match_sheet::origins(made).unwrap().iter().position(|f| *f == was).unwrap()
+}
+
+/// Whether a match's `warning` says no more than that the faces joined to the rebuilt one were turned
+/// over with it, as they are where the target faces against the sheet
+/// ([`crate::match_sheet::TURNED`]): nothing lost, come apart or crossed.
+fn only_turned(warning: Option<&str>) -> bool {
+    warning.is_none_or(|w| w == crate::match_sheet::TURNED)
+}
+
+/// How far the sections of a rebuilt wall, face `face` of `made`, lean from the z axis, at most: the
+/// distance in x and y between the two ends of a section (one parameter line across the wall), in
+/// mm. Stations are placed by a chain's length along 64 chords an edge, so two rims' partners lie a
+/// few microns apart round these walls; a twisted wall's lie millimetres apart.
+fn worst_lean(made: &Body, face: usize) -> f64 {
+    let patch = Patch::of(made.record(), face).unwrap();
     (0..=64)
         .map(|k| f64::from(k) / 64.0)
         .map(|t| patch.at(Side::V1, t).unwrap() - patch.at(Side::V0, t).unwrap())
@@ -1373,34 +1471,66 @@ fn worst_lean(made: &Body) -> f64 {
 /// from the wall's own seam: the first case came out 1136.2 mm², twisted, without a word.
 #[test]
 fn a_closed_wall_is_matched_straight_wherever_the_two_rims_start() {
-    // The ellipse's circumference, by its exact arc length at 4096 even angles (periodic, so
-    // exact to rounding), times 25.
-    let steps = 4096;
-    let around: f64 = (0..steps)
-        .map(|k| std::f64::consts::TAU * f64::from(k) / f64::from(steps))
-        .map(|t| (10.0 * t.det_sin()).det_hypot(6.0 * t.det_cos()))
-        .sum::<f64>()
-        * std::f64::consts::TAU
-        / f64::from(steps);
-    let expected = around * 25.0;
-    let wall = elliptical_wall(0.0, false, 0.0, 20.0);
-    let floor = crate::patch_region(&Plane::XY, &Region2 { outer: Loop2 { segs: ellipse(10.0, 6.0, 0.0, false) }, holes: Vec::new() }).unwrap();
-    let cup = stitch(&[&floor, &wall], 1e-3).unwrap();
-    assert_eq!((cup.face_count(), cup.is_surface()), (2, true));
+    // The rebuilt wall is 51.054·25 = 1276.35 mm²; with the floor it stands on, which stays
+    // (#36287), π·10·6 = 188.50 mm² more: 1464.85.
+    let walls = around_the_ellipse() * 25.0;
+    let floor = std::f64::consts::PI * 60.0;
+    let (wall, cup) = (elliptical_wall(0.0, false, 0.0, 20.0), elliptical_cup(true));
     let (on, rim) = (Vec3::new(0.0, 6.0, 10.0), Vec3::new(0.0, 6.0, 25.0));
-    for (name, body) in [("the wall", &wall), ("the wall on its floor", &cup)] {
+    for (name, body, expected) in [("the wall", &wall, walls), ("the wall on its floor", &cup, walls + floor)] {
         for degrees in [0.0f64, 37.0, 180.0, 250.0] {
             for back in [false, true] {
                 let target = elliptical_wall(degrees.to_radians(), back, 25.0, 40.0);
                 for order in [Continuity::G1, Continuity::G2] {
                     let case = format!("{name}, target from {degrees} back {back}, {order:?}");
-                    let made = match_surface(body, &[on], &target, &[rim], order).unwrap_or_else(|e| panic!("{case}: {e}"));
-                    let (area, lean) = (the_area(&made), worst_lean(&made));
+                    let (made, warning) =
+                        match_surface_with_warning(body, &[on], &target, &[rim], order, true, true).unwrap_or_else(|e| panic!("{case}: {e}"));
+                    assert!(only_turned(warning.as_deref()), "{case}: {warning:?}");
+                    let (area, lean) = (the_area(&made), worst_lean(&made, rebuilt_face(&made, body, on)));
                     assert!((area - expected).abs() < 0.1, "{case}: {area} mm², not {expected}");
                     assert!(lean < 0.01, "{case}: a section leans {lean} mm");
                 }
             }
         }
+    }
+}
+
+/// A closed wall on a floor it shares its kept rim with, the two stitched in either order, matched to
+/// rims that start where the wall's does or elsewhere and run either way round (#36287 with #41929).
+/// Through 33 stations the kept side misses the ellipse by more than the floor is sewn within, so it
+/// is built again through more, and each of those builds pairs the two rims as the first does: the
+/// wall is straight, sewn to the floor along all four of its arcs, and the two are 51.054·25 + π·10·6
+/// = 1464.85 mm². A match saved before the other faces were kept gives the wall alone, 1276.35 mm²,
+/// as straight, through its 33 stations.
+#[test]
+fn a_closed_wall_built_closer_to_its_floor_is_straight_and_still_sewn() {
+    let cups = [("floor, wall", elliptical_cup(true)), ("wall, floor", elliptical_cup(false))];
+    let (on, rim) = (Vec3::new(0.0, 6.0, 10.0), Vec3::new(0.0, 6.0, 25.0));
+    let walls = around_the_ellipse() * 25.0;
+    let targets = [(0.0f64, false), (0.0, true), (37.0, false), (37.0, true), (250.0, false), (250.0, true)];
+    for (i, (degrees, back)) in (0..2).flat_map(|i| targets.map(|t| (i, t))) {
+        let (stitched, cup) = &cups[i];
+        let case = format!("{stitched}, target from {degrees} back {back}");
+        let target = elliptical_wall(degrees.to_radians(), back, 25.0, 40.0);
+        let matched = |keep_others: bool| match_surface_with_warning(cup, &[on], &target, &[rim], Continuity::G1, true, keep_others).unwrap();
+        let (made, warning) = matched(true);
+        assert!(only_turned(warning.as_deref()), "{case}: {warning:?}");
+        assert_eq!(made.face_count(), 2, "{case}");
+        let wall = rebuilt_face(&made, cup, on);
+        let r = made.record();
+        assert_eq!(crate::surface_extend::shared_edges(r, wall, 1 - wall).len(), 4, "{case}: sewn along the floor's four arcs");
+        let open = r.edges.iter().filter(|e| e.uses.iter().any(|u| u.face as usize != wall) && e.uses.len() != 2).count();
+        assert_eq!(open, 0, "{case}: the floor has no free edge");
+        let (area, lean) = (the_area(&made), worst_lean(&made, wall));
+        assert!((area - walls - std::f64::consts::PI * 60.0).abs() < 0.1, "{case}: {area} mm²");
+        assert!(lean < 0.01, "{case}: a section leans {lean} mm");
+
+        let (alone, warning) = matched(false);
+        assert_eq!((alone.face_count(), warning), (1, None), "{case}");
+        let (area, lean) = (the_area(&alone), worst_lean(&alone, 0));
+        assert!((area - walls).abs() < 0.1, "{case}, alone: {area} mm², not {walls}");
+        assert!(lean < 0.01, "{case}, alone: a section leans {lean} mm");
+        assert_ne!(alone.record().faces[0].parameters(), r.faces[wall].parameters(), "{case}: built closer where the floor is kept");
     }
 }
 
@@ -1421,7 +1551,7 @@ fn a_round_wall_is_matched_to_a_solids_rim_wherever_it_starts() {
         for order in [Continuity::G1, Continuity::G2] {
             let made = match_surface(&wall, &[at(1.0, R_TARGET, 3.0)], &solid, &[at(1.0, R_TARGET, 8.0)], order)
                 .unwrap_or_else(|e| panic!("the solid turned {degrees}, {order:?}: {e}"));
-            let (area, lean) = (the_area(&made), worst_lean(&made));
+            let (area, lean) = (the_area(&made), worst_lean(&made, 0));
             assert!((area - expected).abs() < 0.01, "the solid turned {degrees}, {order:?}: {area} mm², not {expected}");
             assert!(lean < 0.01, "the solid turned {degrees}, {order:?}: a section leans {lean} mm");
         }
@@ -1442,7 +1572,7 @@ fn shallow_arc() -> Seg2 {
 /// [`match_surface_to_curve`] of the 20 × 20 plate to `segs` on `plane`, with no warning.
 fn to_segs(sheet: &Body, plane: Plane, segs: &[Seg2], meets: CurveMeets<'_>) -> Result<Body> {
     let curve = crate::CurveSource::Sketch { plane, segs: segs.to_vec() };
-    match_surface_to_curve(sheet, &[Vec3::new(2.0, 2.0, 0.0)], curve, meets).map(|(made, warning)| {
+    match_surface_to_curve(sheet, &[Vec3::new(2.0, 2.0, 0.0)], curve, meets, true).map(|(made, warning)| {
         assert!(warning.is_none(), "{warning:?}");
         made
     })
@@ -1523,7 +1653,7 @@ fn a_match_in_position_leaves_as_the_side_did() {
     let to_line = |r: f64| {
         let line = [at(0.0, r, 0.0), at(0.0, r, HEIGHT)];
         let path = crate::PointPath { pieces: vec![crate::PointPiece::Polyline(line.to_vec())] };
-        let (made, warning) = match_surface_to_curve(&sheet, &[pick], crate::CurveSource::Path(&path), CurveMeets::Position).unwrap();
+        let (made, warning) = match_surface_to_curve(&sheet, &[pick], crate::CurveSource::Path(&path), CurveMeets::Position, true).unwrap();
         assert!(warning.is_none(), "{warning:?}");
         assert!(off_boundary(&made, &line) < 1e-6, "off the line at {r}");
         assert!(off_boundary(&made, &[at(SPAN, R_SHEET, HEIGHT * 0.5)]) < 1e-6, "the other side moved, line at {r}");
@@ -1546,7 +1676,7 @@ fn a_match_runs_along_a_curve_in_space() {
     for reversed in [false, true] {
         let path = crate::PointPath { pieces: vec![crate::PointPiece::Spline { fit: fit.clone(), reversed }] };
         for meets in [CurveMeets::Position, CurveMeets::Direction(Vec3::X)] {
-            let (made, warning) = match_surface_to_curve(&sheet, &[Vec3::new(2.0, 2.0, 0.0)], crate::CurveSource::Path(&path), meets).unwrap();
+            let (made, warning) = match_surface_to_curve(&sheet, &[Vec3::new(2.0, 2.0, 0.0)], crate::CurveSource::Path(&path), meets, true).unwrap();
             assert!(warning.is_none(), "{warning:?}");
             let off = off_boundary(&made, &crate::point_path_points(&path));
             // Twice what the stations may stray from the curve (2e-5 of its ~25 mm).
@@ -1564,7 +1694,7 @@ fn a_tubes_rim_is_matched_to_a_circle() {
     let wall = crate::extrude_sheet(&Plane::XY, &[vec![around(R_TARGET, 0.0)]], 0.0, 20.0).unwrap();
     for start in [0.0, 1.0, 3.0] {
         let curve = crate::CurveSource::Sketch { plane: Plane::XY.offset(25.0), segs: vec![around(12.0, start)] };
-        let (made, _) = match_surface_to_curve(&wall, &[at(1.0, R_TARGET, 10.0)], curve, CurveMeets::Position)
+        let (made, _) = match_surface_to_curve(&wall, &[at(1.0, R_TARGET, 10.0)], curve, CurveMeets::Position, true)
             .unwrap_or_else(|e| panic!("a circle from {start}: {e}"));
         let ring: Vec<Vec3> = (0..24).map(|k| at(std::f64::consts::TAU * f64::from(k) / 24.0, 12.0, 25.0)).collect();
         assert!(off_boundary(&made, &ring) < 1e-3, "from {start}");
@@ -1672,7 +1802,7 @@ fn a_match_on_a_blocks_edge_is_tangent_to_one_face_of_it() {
             let plane = Plane::new(turn(Vec3::new(25.0, 0.0, 0.0)), turn(Vec3::Y), Vec3::Z).unwrap();
             let curve = crate::CurveSource::Sketch { plane, segs: vec![Seg2::Line { a: Vec2::ZERO, b: Vec2::new(20.0, 0.0) }] };
             let meets = CurveMeets::Surface(&block, face.map(turn));
-            let (made, warning) = match_surface_to_curve(sheet, &[turn(on)], curve, meets).unwrap_or_else(|e| panic!("turned {degrees}: {e}"));
+            let (made, warning) = match_surface_to_curve(sheet, &[turn(on)], curve, meets, true).unwrap_or_else(|e| panic!("turned {degrees}: {e}"));
             assert!(warning.is_none(), "{warning:?}");
             made
         };
@@ -1706,7 +1836,7 @@ fn a_match_runs_on_from_face_to_face_of_its_surface() {
     assert_eq!(split.face_count(), 2);
     let sheet = crate::extrude_sheet(&Plane::XY, &[vec![leg(0.0, 20.0)]], 5.0, 25.0).unwrap();
     let curve = crate::CurveSource::Sketch { plane: Plane::XY, segs: vec![leg(0.0, 20.0)] };
-    let (made, _) = match_surface_to_curve(&sheet, &[Vec3::new(25.0, 10.0, 15.0)], curve, CurveMeets::Surface(&split, None)).unwrap();
+    let (made, _) = match_surface_to_curve(&sheet, &[Vec3::new(25.0, 10.0, 15.0)], curve, CurveMeets::Surface(&split, None), true).unwrap();
     let area = the_area(&made);
     assert!((area - 500.0).abs() < 1e-6, "{area} mm²");
 }

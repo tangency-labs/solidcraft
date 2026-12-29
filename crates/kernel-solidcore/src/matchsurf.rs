@@ -27,13 +27,17 @@
 //! trim cannot be kept, the match is built as it was before those trims were carried, without
 //! it, and its warning names the trim and why: never refused where it built before, never lost
 //! without a word (#34302).
+//!
+//! The sheet's other faces are kept too, joined to the rebuilt one where its boundary still meets
+//! them ([`crate::match_sheet`], #36287). A match saved before that asks for the rebuilt face alone,
+//! as it was made (`keep_others` of [`match_surface_with_warning`]).
 
 use cad_geom::axis_geom::{direction_square_to, normal_holding, sine_between};
 use cad_geom::det::DetMath;
 use cad_geom::facing::opposed;
 use cad_geom::values::UnitVec3;
 use solidcore_ops::eval_curve::ExactCurve;
-use solidcore_ops::eval_surface::ExactSurface;
+use solidcore_ops::eval_surface::{ExactSurface, faces_oppose};
 use solidcore_record::Vec3;
 use solidcore_record::brep::{self as b};
 use solidcraft_geom::prelude::*;
@@ -50,6 +54,11 @@ pub type CurveMeets<'a> = solidcraft_kernel_api::op_values::CurveMeets<'a, Body>
 
 /// Stations a match reads along the seam and along the boundary it keeps.
 const STATIONS: usize = 33;
+
+/// The most stations a match reads where 33 leave its kept side off the edges other faces of the
+/// sheet share there ([`Seam::refined`]): four doublings, each some sixteen times nearer along a
+/// smooth edge.
+const MOST_STATIONS: usize = 513;
 
 /// Samples each way of the grid the rebuilt surface is compared with the original on.
 const GRID: usize = 7;
@@ -85,9 +94,19 @@ const SUPPLY_BEND_REL: f64 = 1e-1;
 /// opposite keeps its place and the original surface's own frame, and the middle is shaped to
 /// stay as close to the original surface as the conditions allow, and the face's holes and the
 /// trims of its outer boundary clear of the moved side are cut in it where they were
-/// ([`keep_holes`], [`keep_side_trims`]). Its history is over `[body, target]`: the face is the
-/// body's face, modified; its edges are new. With it comes a warning where a trim at the kept
-/// side could not be kept and the face was rebuilt without it ([`lost`]), naming it and why.
+/// ([`keep_holes`], [`keep_side_trims`]). The body's other faces stay as they are, joined to the
+/// rebuilt face wherever its boundary still runs along the edges they shared
+/// ([`crate::match_sheet::put_back`]). Its history is over `[body, target]`: the face is the
+/// body's face, modified, the others kept; a one-face sheet's edges are new. With it comes a
+/// warning where a trim at the kept side could not be kept and the face was rebuilt without it
+/// ([`lost`]), naming it and why, where a face next to the rebuilt one is no longer joined to it
+/// all along their edge, where the rebuilt face crosses another, and where it or the faces joined to
+/// it face another way than one would expect ([`crate::match_sheet::AGAINST`],
+/// [`crate::match_sheet::TURNED`]).
+///
+/// Without `keep_others` the result is what 0.74.0 made of a sheet, for the matches saved by it and
+/// before: the rebuilt face alone, its kept side through [`STATIONS`] stations whatever shared it, and of
+/// several faces on one surface the first, not the picked one.
 pub fn match_surface_with_warning(
     body: &Body,
     faces: &[Vec3],
@@ -95,6 +114,7 @@ pub fn match_surface_with_warning(
     target_pick: &[Vec3],
     order: Continuity,
     turned_side: bool,
+    keep_others: bool,
 ) -> Result<(Body, Option<String>)> {
     body.require_brep("match")?;
     target.require_brep("match")?;
@@ -102,7 +122,9 @@ pub fn match_surface_with_warning(
         return Err(KernelError::Invalid("match rebuilds a surface body: this one is closed".into()));
     }
     let (record, target_record) = (body.record(), target.record());
-    let face = face_near(record, faces, body.size() * 0.05 + 1e-6)?;
+    let reach = body.size() * 0.05 + 1e-6;
+    let trimmed: Trimmed = &|p| body.faces_within(p, reach);
+    let (face, unsure) = face_near(body, faces, reach, keep_others.then_some(trimmed))?;
     let original = Patch::of(record, face)?;
     let chain = bridge::chain(target, target_pick)?;
     let line = chain_polyline(target_record, &chain)?;
@@ -164,10 +186,70 @@ pub fn match_surface_with_warning(
     let opposes = |m: Vec3| target_normal.is_some_and(|t| m.dot(t) < 0.0);
     // The seam, whose stations read what the target does there along the direction the match
     // leaves in.
-    let seam = Seam { near: Near::Chain(target, target_face, &chain), leave, order, original: &original, mid: mid_near, opposes: &opposes };
+    let seam = Seam {
+        near: Near::Chain(target, target_face, &chain),
+        hold: if keep_others { crate::match_sheet::kept_side_shared(record, face, &sides.far_pool) } else { None },
+        leave,
+        order,
+        original: &original,
+        mid: mid_near,
+        opposes: &opposes,
+    };
     let (sheet, warning) = sides.carry(body, face, &original, &seam)?;
+    if keep_others && record.faces.len() > 1 {
+        let (out, notes) = among_others(body, Some((target, target_face)), face, &sheet, &sides)?;
+        return Ok((out, said(unsure, warning, notes)));
+    }
     let history = rebuilt_history(&[body, target], face, &sheet);
     Ok((sheet.with_history(history, &[body, target])?, warning))
+}
+
+/// All a match says of its result, in one warning.
+fn said(unsure: Option<String>, warning: Option<String>, notes: Vec<String>) -> Option<String> {
+    let said: Vec<String> = unsure.into_iter().chain(warning).chain(notes).collect();
+    (!said.is_empty()).then(|| said.join("; "))
+}
+
+/// `sheet`, face `face` of `body` rebuilt between `sides`, put back among the body's other faces
+/// ([`crate::match_sheet::put_back`]), and what the user should know of it. `target` is the body
+/// matched to and the face of it the match continues from; a match to a curve has none.
+fn among_others(body: &Body, target: Option<(&Body, usize)>, face: usize, sheet: &Body, sides: &Sides) -> Result<(Body, Vec<String>)> {
+    let record = body.record();
+    // Whether the rebuilt face, which has the target's sense, faces against the one it takes
+    // the place of among the sheet's other faces, which are then turned to it: read at the
+    // middle of the kept side, where the two share their tangent plane.
+    let used = |r: &b::Brep, f: usize| Some((Patch::of(r, f).ok()?.surface, crate::surfaces::face_sides(r).get(f) != Some(&false)));
+    let oppose = |at: Vec3, a: (&b::Brep, usize), b: (&b::Brep, usize)| {
+        let (a, b) = (used(a.0, a.1)?, used(b.0, b.1)?);
+        faces_oppose(at, (&a.0, a.1), (&b.0, b.1))
+    };
+    let turn = oppose(sides.mid_far, (sheet.record(), 0), (record, face)) == Some(true);
+    let (out, mut notes) = crate::match_sheet::put_back(body, target.map(|(t, _)| t), face, sheet, turn)?;
+    // The faces joined to the rebuilt one turn together, so one of them tells it, read at the
+    // middle of an edge it shares with it.
+    let o = out.record();
+    let origins = crate::match_sheet::origins(&out).unwrap_or_default();
+    let now = origins.iter().position(|f| *f == face);
+    let turned = now.and_then(|now| {
+        crate::surface_extend::neighbours(o, now).into_iter().find_map(|g| {
+            let e = o.edges.get(*crate::surface_extend::shared_edges(o, now, g).first()?)?;
+            let (at, _) = ExactCurve::read(e.parameters()).ok()?.at(e.interval, 0.5)?;
+            oppose(at, (o, g), (record, *origins.get(g)?))
+        })
+    });
+    if turned == Some(true) {
+        notes.push(crate::match_sheet::TURNED.into());
+    }
+    // The rebuilt face against the target as the target is used, at the middle of the seam: the
+    // sheet may have closed, and a closed shell's faces all face outwards, or the target may be
+    // used against its surface, whose own normal the rebuilt face takes without `turned_side`,
+    // as in 0.74.0.
+    if let (Some(now), Some((target, target_face))) = (now, target)
+        && oppose(sides.mid_near, (o, now), (target.record(), target_face)) == Some(true)
+    {
+        notes.push(crate::match_sheet::AGAINST.into());
+    }
+    Ok((out, notes))
 }
 
 /// The history of a rebuilt face `sheet` over `operands`, the first of them the body whose face
@@ -186,9 +268,15 @@ fn rebuilt_history(operands: &[&Body], face: usize, sheet: &Body) -> History {
 /// had at the boundary it moves (the seam is met in position), or the tangent plane of a
 /// direction or of a surface the curve lies on. The rebuilt boundary passes through stations on
 /// the curve itself, as many as keep it on the curve between them ([`bridge::CurveLine`]); a
-/// curve with a corner, which no smooth boundary runs along, is refused. Its history is over
-/// `[body]`.
-pub fn match_surface_to_curve(body: &Body, faces: &[Vec3], curve: crate::CurveSource<'_>, meets: CurveMeets<'_>) -> Result<(Body, Option<String>)> {
+/// curve with a corner, which no smooth boundary runs along, is refused. The body's other faces
+/// stay with `keep_others`, as there. Its history is over `[body]`.
+pub fn match_surface_to_curve(
+    body: &Body,
+    faces: &[Vec3],
+    curve: crate::CurveSource<'_>,
+    meets: CurveMeets<'_>,
+    keep_others: bool,
+) -> Result<(Body, Option<String>)> {
     body.require_brep("match")?;
     if !body.is_surface() {
         return Err(KernelError::Invalid("match rebuilds a surface body: this one is closed".into()));
@@ -201,7 +289,9 @@ pub fn match_surface_to_curve(body: &Body, faces: &[Vec3], curve: crate::CurveSo
         return Err(KernelError::Invalid("the direction the match meets the curve in has no length".into()));
     }
     let record = body.record();
-    let face = face_near(record, faces, body.size() * 0.05 + 1e-6)?;
+    let reach = body.size() * 0.05 + 1e-6;
+    let trimmed: Trimmed = &|p| body.faces_within(p, reach);
+    let (face, unsure) = face_near(body, faces, reach, keep_others.then_some(trimmed))?;
     let original = Patch::of(record, face)?;
     let line = bridge::CurveLine::of(crate::boundary_network::source_curves("the target curve", curve)?)?;
     let sides = Sides::read(body, face, &original, &line.polyline())?;
@@ -215,8 +305,20 @@ pub fn match_surface_to_curve(body: &Body, faces: &[Vec3], curve: crate::CurveSo
         .filter(|l| l.is_finite())
         .ok_or_else(|| KernelError::Invalid("the far boundary sits on the target curve: there is nothing to match".into()))?;
     let near = CurveEnd { line: &line, side: sides.near, meets, supports };
-    let seam = Seam { near: Near::Curve(&near), leave, order: Continuity::G1, original: &original, mid: sides.mid_near, opposes: &opposes };
+    let seam = Seam {
+        near: Near::Curve(&near),
+        hold: if keep_others { crate::match_sheet::kept_side_shared(record, face, &sides.far_pool) } else { None },
+        leave,
+        order: Continuity::G1,
+        original: &original,
+        mid: sides.mid_near,
+        opposes: &opposes,
+    };
     let (sheet, warning) = sides.carry(body, face, &original, &seam)?;
+    if keep_others && record.faces.len() > 1 {
+        let (out, notes) = among_others(body, None, face, &sheet, &sides)?;
+        return Ok((out, said(unsure, warning, notes)));
+    }
     let history = rebuilt_history(&[body], face, &sheet);
     Ok((sheet.with_history(history, &[body])?, warning))
 }
@@ -241,10 +343,10 @@ struct CurveEnd<'a> {
 }
 
 impl CurveEnd<'_> {
-    /// The stations along the curve and along the kept side `far`, paired one to one
-    /// ([`bridge::CurveLine::frames`]).
-    fn frames(&self, seam: &Seam<'_>, far: (&Body, usize, &Chain)) -> Result<[Vec<Frame>; 2]> {
-        self.line.frames(far, seam.leave, |stations| self.leaves(seam.original, stations))
+    /// The stations along the curve and along the kept side `far`, at least `count`, paired one to
+    /// one ([`bridge::CurveLine::frames`]).
+    fn frames(&self, seam: &Seam<'_>, far: (&Body, usize, &Chain), count: usize) -> Result<[Vec<Frame>; 2]> {
+        self.line.frames(far, seam.leave, count, |stations| self.leaves(seam.original, stations))
     }
 
     /// The unit direction the rebuilt face leaves the curve in at each of `stations`: into the
@@ -467,7 +569,7 @@ fn stops(e: &KernelError) -> bool {
 }
 
 /// The words of refusal `e`, without the "invalid input" its display puts first.
-fn reason(e: &KernelError) -> String {
+pub(crate) fn reason(e: &KernelError) -> String {
     match e {
         KernelError::Invalid(why) => why.clone(),
         e => e.to_string(),
@@ -563,6 +665,9 @@ impl Kept<'_> {
 /// take the target's sense).
 struct Seam<'a> {
     near: Near<'a>,
+    /// How near the kept side's edges the rebuilt one must run to be sewn to the faces that share
+    /// them ([`crate::match_sheet::kept_side_shared`]); `None` where no other face does.
+    hold: Option<f64>,
     leave: Vec3,
     order: Continuity,
     original: &'a Patch,
@@ -570,22 +675,26 @@ struct Seam<'a> {
     opposes: &'a dyn Fn(Vec3) -> bool,
 }
 
+/// The stations of a match's two sides, that many of each, paired one to one ([`Seam::stations`]).
+type Closer<'a> = &'a dyn Fn(usize) -> Result<[Vec<Frame>; 2]>;
+
 impl Seam<'_> {
-    /// The stations a match is built between, paired one to one: what the target does along the
-    /// picked chain, and what the kept side `far` (a body, its face and a chain of its edges) does
-    /// coming back the other way. Two closed rims pair and leave towards each other wherever they
-    /// start ([`bridge::frames_round`]); otherwise each is read from its own start.
-    fn stations(&self, far: (&Body, usize, &Chain)) -> Result<[Vec<Frame>; 2]> {
+    /// The `count` stations a match is built between, paired one to one: what the target does along
+    /// the picked chain, and what the kept side `far` (a body, its face and a chain of its edges)
+    /// does coming back the other way. Two closed rims pair and leave towards each other wherever
+    /// they start ([`bridge::frames_round`]), which the flag says; otherwise each is read from its
+    /// own start. A curve as the target is read at more where it needs more to stay on it.
+    fn stations(&self, far: (&Body, usize, &Chain), count: usize) -> Result<(bool, [Vec<Frame>; 2])> {
         let (target, target_face, chain) = match self.near {
             Near::Chain(target, face, chain) => (target, face, chain),
-            Near::Curve(curve) => return curve.frames(self, far),
+            Near::Curve(curve) => return Ok((false, curve.frames(self, far, count)?)),
         };
-        if let Some(round) = bridge::frames_round((target, target_face, chain), far, STATIONS)? {
-            return Ok(round);
+        if let Some(round) = bridge::frames_round((target, target_face, chain), far, count)? {
+            return Ok((true, round));
         }
         let (far_body, far_face, far_edges) = far;
-        let mut near_frames = bridge::frames(target, target_face, chain, self.leave, STATIONS)?;
-        let far_frames = bridge::frames(far_body, far_face, far_edges, self.leave * -1.0, STATIONS)?;
+        let mut near_frames = bridge::frames(target, target_face, chain, self.leave, count)?;
+        let far_frames = bridge::frames(far_body, far_face, far_edges, self.leave * -1.0, count)?;
         // The two chains are sampled from their own starts: turn one round when that pairs the
         // stations better (a match is built station to station).
         let direct: f64 = near_frames.iter().zip(&far_frames).map(|(a, b)| a.p.dist(b.p)).sum();
@@ -593,7 +702,7 @@ impl Seam<'_> {
         if reversed < direct {
             near_frames.reverse();
         }
-        Ok([near_frames, far_frames])
+        Ok((false, [near_frames, far_frames]))
     }
 
     /// The rebuilt face, a sheet of its own, with the kept side read along `far_edges` (a chain
@@ -601,20 +710,31 @@ impl Seam<'_> {
     /// target's chain to that side, its free crowns chosen to stray least from the original
     /// surface, turned to the target's sense at the seam.
     fn rebuild(&self, far_body: &Body, far_face: usize, far_edges: &Chain) -> Result<Body> {
-        let [near_frames, far_frames] = self.stations((far_body, far_face, far_edges))?;
+        let far = (far_body, far_face, far_edges);
+        let (round, [near_frames, far_frames]) = self.stations(far, STATIONS)?;
         // The crown is the free knob: keep the one whose surface stays closest to the original.
-        let mut best: Option<(f64, Body)> = None;
+        let mut best: Option<(f64, Body, [f64; 2])> = None;
         for crown_near in CROWNS {
             for crown_far in CROWNS {
                 let made = bridge::bridge(&near_frames, &far_frames, [self.order, Continuity::G1], [crown_near, crown_far])?;
                 let stray = deviation(&Patch::of(made.record(), 0)?, self.original)?;
-                if best.as_ref().is_none_or(|(b, _)| stray < *b) {
-                    best = Some((stray, made));
+                if best.as_ref().is_none_or(|(b, ..)| stray < *b) {
+                    best = Some((stray, made, [crown_near, crown_far]));
                 }
             }
         }
-        let Some((_, made)) = best else {
+        let Some((_, made, crowns)) = best else {
             return Err(KernelError::Failed("match: no crown built a surface".into()));
+        };
+        // More stations of the same pairing: two rims that pair round through these and not
+        // through more would be joined from their own starts, twisted.
+        let closer = |count: usize| match self.stations(far, count)? {
+            (same, frames) if same == round => Ok(frames),
+            _ => Err(KernelError::Failed("match: the two rims pair another way through more stations".into())),
+        };
+        let made = match self.hold {
+            Some(hold) => self.refined(made, crowns, (far_body, far_edges), hold, &closer)?,
+            None => made,
         };
         // The rebuilt face takes the target's own sense at the seam.
         let made_record = made.record();
@@ -622,6 +742,38 @@ impl Seam<'_> {
         let turn = Patch::of(made_record, 0)?.normal_near(self.mid).is_some_and(|(m, _)| (self.opposes)(m * sense));
         let kept = crate::surfaces::Parts::of(made_record, &[(0, turn)])?.canonical()?;
         crate::surfaces::surface_body(&kept.brep)
+    }
+
+    /// `made`, the rebuilt surface of `crowns`, its kept side within `hold` of the edges it was
+    /// read on (`far`: the body and the chain), so that the faces sharing them can be sewn to it:
+    /// a side through 33 stations is a cubic between them, as near a curved edge as its spans are
+    /// short, so it is built again through twice as many until it runs that near. `closer` gives the
+    /// stations, that many, paired as `made`'s are. Where it never does ([`MOST_STATIONS`]: an edge
+    /// with a corner in it) or more stations cannot be read or built, the kernel failing inside too,
+    /// `made` as it is: the sheet's sewing then finds what stays joined. Only a stop is an error.
+    fn refined(&self, made: Body, crowns: [f64; 2], far: (&Body, &Chain), hold: f64, closer: Closer<'_>) -> Result<Body> {
+        let (far_body, far_edges) = far;
+        match bridge::far_gap(&made, far_body, far_edges, STATIONS) {
+            Ok(gap) if gap > hold => {}
+            Err(e) if crate::match_sheet::ends(&e) => return Err(e),
+            _ => return Ok(made),
+        }
+        let mut stations = STATIONS;
+        while stations < MOST_STATIONS {
+            stations = 2 * stations - 1;
+            let finer = closer(stations).and_then(|[near_frames, far_frames]| {
+                let made = bridge::bridge(&near_frames, &far_frames, [self.order, Continuity::G1], crowns)?;
+                let gap = bridge::far_gap(&made, far_body, far_edges, stations)?;
+                Ok((made, gap))
+            });
+            match finer {
+                Ok((finer, gap)) if gap <= hold => return Ok(finer),
+                Ok(_) => {}
+                Err(e) if crate::match_sheet::ends(&e) => return Err(e),
+                Err(_) => return Ok(made),
+            }
+        }
+        Ok(made)
     }
 }
 
@@ -1212,26 +1364,61 @@ impl Patch {
     }
 }
 
-/// The face of the record the picks lie on: they must all pick the same one, each within `reach`
-/// of its surface (a pick is a point the caller clicked).
-fn face_near(r: &b::Brep, picks: &[Vec3], reach: f64) -> Result<usize> {
+/// The distances of a body's faces, as trimmed, from a point, by face: those within the reach.
+type Trimmed<'a> = &'a dyn Fn(Vec3) -> Result<Vec<(usize, f64)>>;
+
+/// The face of `body` the picks lie on: they must all pick the same one, each within `reach`
+/// of its surface (a pick is a point the caller clicked). A pick takes the face whose surface is
+/// nearest it, or, of a sheet's several faces, one that as `trimmed` is nearer it than that face is:
+/// surfaces alone can't tell two faces on one plane or one cylinder apart. Picks that then lie on
+/// different faces, but have one nearest surface, take that surface's face. Without `trimmed` the
+/// surfaces alone say it, the first face of those that tie, as up to 0.74.0. With the face comes a
+/// note where those distances failed and another face's surface is as near a pick.
+fn face_near(body: &Body, picks: &[Vec3], reach: f64, trimmed: Option<Trimmed<'_>>) -> Result<(usize, Option<String>)> {
+    let r = body.record();
     if picks.is_empty() || picks.len() > MAX_PICKS || picks.iter().any(|p| !p.is_finite()) {
         return Err(KernelError::Invalid(format!("pick 1 to {MAX_PICKS} points on the face to match")));
     }
-    let mut found: Option<usize> = None;
+    let one = |hits: &[usize]| hits.first().copied().filter(|f| hits.iter().all(|h| h == f));
+    let (mut surfaces, mut faces) = (Vec::with_capacity(picks.len()), Vec::with_capacity(picks.len()));
+    let mut unsure = None;
     for p in picks {
-        let hit = (0..r.faces.len())
-            .filter_map(|f| Patch::of(r, f).ok().and_then(|x| x.normal_near(*p)).map(|(_, d)| (d, f)))
+        let near: Vec<(f64, usize)> =
+            (0..r.faces.len()).filter_map(|f| Patch::of(r, f).ok().and_then(|x| x.normal_near(*p)).map(|(_, d)| (d, f))).collect();
+        let (d, hit) = near
+            .iter()
+            .copied()
             .min_by(|a, b| a.0.total_cmp(&b.0))
             .filter(|(d, _)| *d <= reach)
-            .map(|(_, f)| f)
             .ok_or_else(|| KernelError::Invalid(format!("no face of the body passes through {p}")))?;
-        if found.is_some_and(|f| f != hit) {
-            return Err(KernelError::Invalid("the picks are on different faces: match one face".into()));
-        }
-        found = Some(hit);
+        surfaces.push(hit);
+        let distances = trimmed.filter(|_| r.faces.len() > 1).map(|t| t(*p));
+        faces.push(match distances {
+            None => hit,
+            Some(Ok(distances)) => trimmed_nearer(&distances, hit, body.tolerance()),
+            Some(Err(e)) if crate::match_sheet::ends(&e) => return Err(e),
+            Some(Err(e)) => {
+                if near.iter().any(|(other, f)| *f != hit && *other <= d + body.tolerance()) {
+                    unsure = Some(format!(
+                        "which of the body's faces on one surface was picked could not be told ({}): the one rebuilt may be another",
+                        reason(&e)
+                    ));
+                }
+                hit
+            }
+        });
     }
-    found.ok_or_else(|| KernelError::Invalid("pick a point on the face to match".into()))
+    let face =
+        one(&faces).or_else(|| one(&surfaces)).ok_or_else(|| KernelError::Invalid("the picks are on different faces: match one face".into()))?;
+    Ok((face, unsure))
+}
+
+/// The face nearest by `distances` (of faces as trimmed), where it is nearer than the face `hit` by
+/// more than `tol`; else `hit`.
+fn trimmed_nearer(distances: &[(usize, f64)], hit: usize, tol: f64) -> usize {
+    let own = distances.iter().find(|(f, _)| *f == hit).map_or(f64::INFINITY, |(_, d)| *d);
+    let best = distances.iter().min_by(|a, b| a.1.total_cmp(&b.1));
+    best.filter(|(_, d)| d + tol < own).map_or(hit, |(f, _)| *f)
 }
 
 /// A chain of the record's edges as a polyline (each edge sampled the chain's way), for lengths

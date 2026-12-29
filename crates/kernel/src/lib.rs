@@ -133,8 +133,8 @@ pub use stub::validation::{
 };
 #[cfg(feature = "solidcore")]
 pub use unrouted::{
-    behind_planes, boundary_join, boundary_patch, boundary_surface, boundary_surface_noted, closed_loft, crown_loop_sheet, draft_corners,
-    extrude_sheet_tapered, extrude_to_next, face_split_extended, face_split_if_on_face, faceted_boolean, fair_faces, half_space,
+    behind_planes, boundary_join, boundary_patch, boundary_surface, boundary_surface_noted, closed_loft, crown_loop_sheet, cut_to_next,
+    draft_corners, extrude_sheet_tapered, extrude_to_next, face_split_extended, face_split_if_on_face, faceted_boolean, fair_faces, half_space,
     half_space_body_sized, half_space_part, inset_face, intersect_prism, loft_along_centerline, loft_blend, loft_blend_strips, loft_regions_shaped,
     loft_sheet_along_centerline, loft_sheet_planar_g1, loft_sheet_relimited, loft_sheet_shaped, loft_sheet_space_connected,
     loft_sheet_space_with_rails_joined, loft_sheet_space_with_rails_legacy_sides, loft_sheet_square_ends, loft_with_rails_shaped, match_surface,
@@ -154,7 +154,7 @@ mod blends;
 pub use blends::{
     chamfer_vertices, fillet_chord, fillet_chord_removing, fillet_g2, fillet_g2_corners, fillet_g2_corners_removing,
     fillet_g2_with_g2_corners_removing, fillet_hold_line, fillet_radii, fillet_tapered, fillet_two_distances, fillet_variable,
-    fillet_variable_points, fillet_variable_spline, fillet_variable_spline_chain,
+    fillet_variable_points, fillet_variable_spline, fillet_variable_spline_chain, fillet_variable_spline_chains,
 };
 #[cfg(feature = "solidcore")]
 mod closest;
@@ -354,6 +354,28 @@ pub fn chamfers_as_before_scope(as_before: bool) -> ChamfersAsBeforeScope {
     {
         let _ = as_before;
         ChamfersAsBeforeScope
+    }
+}
+
+/// What [`no_other_run_ons`] holds, until it is dropped.
+#[cfg(feature = "solidcore")]
+pub type NoOtherRunOnsScope = solidcraft_kernel_solidcore::NoOtherRunOnsScope;
+/// What [`no_other_run_ons`] holds (the stub build makes no round).
+#[cfg(not(feature = "solidcore"))]
+#[derive(Debug)]
+pub struct NoOtherRunOnsScope;
+
+/// Every variable round this thread makes until the returned scope is dropped is refused where
+/// only one of the shorter ways past the ends of a nearly closed rim would build it (#29650).
+#[must_use = "the setting holds only while the scope is kept"]
+pub fn no_other_run_ons() -> NoOtherRunOnsScope {
+    #[cfg(feature = "solidcore")]
+    {
+        solidcraft_kernel_solidcore::no_other_run_ons()
+    }
+    #[cfg(not(feature = "solidcore"))]
+    {
+        NoOtherRunOnsScope
     }
 }
 
