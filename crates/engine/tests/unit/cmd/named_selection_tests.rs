@@ -2,6 +2,7 @@
 use crate::{Sel, Session};
 use serde_json::{Value, json};
 
+#[track_caller]
 fn run(s: &mut Session, command: &str, params: Value) -> Value {
     s.execute(command, &params).unwrap_or_else(|e| panic!("{command}: {e}"))
 }
@@ -378,4 +379,304 @@ fn a_drawing_item_is_saved_only_when_its_object_is_in_the_open_drawing() {
     let updated = s.execute("named_selection.update", &json!({"selection": "Sheet", "items": [item(front + 100_000)]}));
     assert!(updated.is_err(), "updated to an object the drawing has not got: {updated:?}");
     assert_eq!(s.doc.named_selections.len(), 1);
+}
+
+/// A block 40 x 30 x 20 and the middles of its four top edges: front and back 40 mm long, left
+/// and right 30 mm.
+const FRONT: [f64; 3] = [20.0, 0.0, 20.0];
+const BACK: [f64; 3] = [20.0, 30.0, 20.0];
+const LEFT: [f64; 3] = [0.0, 15.0, 20.0];
+
+fn block() -> Session {
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20, "body_name": "Block"}));
+    s
+}
+
+fn edges(points: &[[f64; 3]]) -> Value {
+    points.iter().map(|p| json!({"type": "edge", "body": "Block", "point": p})).collect()
+}
+
+/// The volume of `body` is `expected`, to the last digits of a double. A chamfer of 2 mm on a
+/// square edge of length `l` takes a prism off, ½ · 2 · 2 · l.
+fn has_volume(s: &Session, body: &str, expected: f64) {
+    let volume = s.model.state().body(body).unwrap().volume().unwrap();
+    assert!((volume - expected).abs() < 1e-6, "{volume}, not {expected}");
+}
+
+/// A chamfer of 2 mm that takes its edges from "Rim"; its reply.
+fn chamfer_rim(s: &mut Session) -> Value {
+    run(s, "solid.chamfer", json!({"edges": {"selection": "Rim"}, "distance": 2, "name": "Bevel"}))
+}
+
+fn link(s: &Session) -> Option<&str> {
+    s.doc.find_feature("Bevel").unwrap().edge_selection.as_deref()
+}
+
+/// The table of #40203: a chamfer follows its named selection. 40 · 30 · 20 = 24,000; one 40 mm
+/// edge takes 80 off, the opposite one 80 more. The change of the selection and the rebuild are
+/// one undo step, and the link is saved.
+#[test]
+fn a_chamfer_follows_its_named_selection_in_one_undo_step() {
+    let mut s = block();
+    has_volume(&s, "Block", 24_000.0);
+    run(&mut s, "named_selection.save", json!({"name": "Rim", "items": edges(&[FRONT])}));
+    chamfer_rim(&mut s);
+    has_volume(&s, "Block", 23_920.0);
+    let updated = run(&mut s, "named_selection.update", json!({"selection": "Rim", "items": edges(&[BACK]), "add": true}));
+    assert_eq!(updated["count"], 2, "the edge the chamfer cut away stays: {updated}");
+    assert_eq!(updated["rebuilt"][0]["name"], "Bevel", "{updated}");
+    assert!(updated.get("warnings").is_none(), "{updated}");
+    has_volume(&s, "Block", 23_840.0);
+    run(&mut s, "edit.undo", json!({}));
+    has_volume(&s, "Block", 23_920.0);
+    assert_eq!(s.doc.named_selections[0].items.len(), 1);
+    run(&mut s, "edit.redo", json!({}));
+    has_volume(&s, "Block", 23_840.0);
+    // Saved, opened and built again: the same body, and the link still works.
+    let mut again = crate::session();
+    *again.doc_mut() = solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap();
+    again.refresh();
+    has_volume(&again, "Block", 23_840.0);
+    assert_eq!(link(&again), Some("Rim"));
+    let front = s.doc.named_selections[0].items[0].clone();
+    run(&mut again, "named_selection.update", json!({"selection": "Rim", "items": [front.clone()]}));
+    has_volume(&again, "Block", 23_920.0);
+    // The same edge added again changes nothing.
+    let same = run(&mut again, "named_selection.update", json!({"selection": "Rim", "items": [front], "add": true}));
+    assert!(same.get("rebuilt").is_none(), "{same}");
+    assert_eq!(same["count"], 1);
+    has_volume(&again, "Block", 23_920.0);
+}
+
+/// Every feature that uses the selection is rebuilt, a later one on the model the earlier one
+/// left. Two blocks' worth of rounds: a fillet of radius 2 takes (4 − π) off each millimetre.
+#[test]
+fn a_fillet_follows_its_named_selection_and_every_user_is_rebuilt() {
+    let mut s = block();
+    run(&mut s, "named_selection.save", json!({"name": "Rim", "items": edges(&[FRONT])}));
+    run(&mut s, "solid.fillet", json!({"edges": {"selection": "Rim"}, "radius": 2, "name": "Round"}));
+    let per_mm = 4.0 - std::f64::consts::PI;
+    has_volume(&s, "Block", 24_000.0 - 40.0 * per_mm);
+    run(&mut s, "timeline.suppress", json!({"feature": "Round", "suppressed": true}));
+    chamfer_rim(&mut s);
+    let updated = run(&mut s, "named_selection.update", json!({"selection": "Rim", "items": edges(&[BACK]), "add": true}));
+    let rebuilt: Vec<&str> = updated["rebuilt"].as_array().unwrap().iter().filter_map(|f| f["name"].as_str()).collect();
+    assert_eq!(rebuilt, ["Round", "Bevel"], "{updated}");
+    has_volume(&s, "Block", 23_840.0);
+    run(&mut s, "timeline.suppress", json!({"feature": "Bevel", "suppressed": true}));
+    run(&mut s, "timeline.suppress", json!({"feature": "Round", "suppressed": false}));
+    has_volume(&s, "Block", 24_000.0 - 80.0 * per_mm);
+}
+
+/// Renaming a selection keeps the link and rebuilds nothing. Deleting it turns the edges into
+/// normal picks and says which feature had them.
+#[test]
+fn a_renamed_selection_stays_linked_and_a_deleted_one_leaves_normal_picks() {
+    let mut s = block();
+    run(&mut s, "named_selection.save", json!({"name": "Rim", "items": edges(&[FRONT, BACK])}));
+    chamfer_rim(&mut s);
+    let listed = run(&mut s, "named_selection.list", json!({}));
+    assert_eq!(listed["selections"][0]["used_by"][0]["name"], "Bevel", "{listed}");
+    s.refresh();
+    run(&mut s, "named_selection.rename", json!({"selection": "Rim", "name": "Top rim"}));
+    assert_eq!(link(&s), Some("Top rim"));
+    assert_eq!(s.model.last_recomputed, 0, "a new name builds nothing anew");
+    s.refresh();
+    assert_eq!(s.model.last_recomputed, 0, "nor does the next evaluation");
+    let deleted = run(&mut s, "named_selection.delete", json!({"selection": "Top rim"}));
+    assert_eq!(deleted["unlinked"][0]["name"], "Bevel", "{deleted}");
+    assert_eq!(link(&s), None);
+    has_volume(&s, "Block", 23_840.0);
+    run(&mut s, "timeline.edit", json!({"feature": "Bevel", "set": {"distance": "1 mm"}}));
+    // ½ · 1 · 1 · 40 off each edge.
+    has_volume(&s, "Block", 23_960.0);
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(link(&s), Some("Top rim"), "undo links it again");
+}
+
+/// An edge of a feature that comes after the one using the selection is refused with the item
+/// and that feature named, and nothing changes; so is the chamfer moved before the feature that
+/// makes one of its edges.
+#[test]
+fn an_edge_made_later_in_the_timeline_is_refused_with_why() {
+    let mut s = block();
+    run(&mut s, "named_selection.save", json!({"name": "Rim", "items": edges(&[FRONT])}));
+    chamfer_rim(&mut s);
+    // Rounds the upright edge at the back left corner: the round's top edge is new.
+    run(&mut s, "solid.fillet", json!({"edges": [[0, 30, 10]], "radius": 5, "name": "Corner"}));
+    let before = s.doc.clone();
+    let r = 5.0 * (1.0 - std::f64::consts::FRAC_1_SQRT_2);
+    let refused = s.execute("named_selection.update", &json!({"selection": "Rim", "items": edges(&[[r, 30.0 - r, 20.0]]), "add": true}));
+    let why = refused.unwrap_err().to_string();
+    assert!(why.contains("`Bevel`") && why.contains("item 2") && why.contains("`Corner`"), "{why}");
+    assert_eq!(s.doc.named_selections, before.named_selections);
+    assert_eq!(s.doc.features, before.features);
+    // A new chamfer, after the round, may use it.
+    run(&mut s, "named_selection.save", json!({"name": "Arc", "items": edges(&[[r, 30.0 - r, 20.0]])}));
+    run(&mut s, "solid.chamfer", json!({"edges": {"selection": "Arc"}, "distance": 1, "tangent_chain": false, "name": "Late"}));
+    let error = |s: &Session, name: &str| s.model.result(s.doc.find_feature(name).unwrap().id).unwrap().error.clone();
+    assert_eq!(error(&s, "Late"), None);
+    let corner = s.doc.feature_index(s.doc.find_feature("Corner").unwrap().id).unwrap();
+    let moved = s.execute("timeline.reorder", &json!({"feature": "Late", "position": corner}));
+    let why = moved.map_or_else(|e| e.to_string(), |_| error(&s, "Late").unwrap_or_default());
+    assert!(why.contains("`Corner`"), "{why}");
+}
+
+/// Edges of the selection that are gone are skipped, with a warning that counts them. A step cut
+/// along the back, 10 x 10 x 40 = 4,000, takes the back top edge away: 20,000 with the front
+/// edge's 80 off. Without the step both edges are there again.
+#[test]
+fn lost_edges_of_a_selection_are_skipped_and_counted() {
+    let mut s = block();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 10, "height": 10, "corner": [0, 20, 10], "operation": "cut", "name": "Step"}));
+    run(&mut s, "timeline.suppress", json!({"feature": "Step", "suppressed": true}));
+    run(&mut s, "named_selection.save", json!({"name": "Rim", "items": edges(&[FRONT, BACK])}));
+    run(&mut s, "named_selection.save", json!({"name": "Rear", "items": edges(&[BACK])}));
+    chamfer_rim(&mut s);
+    has_volume(&s, "Block", 23_840.0);
+    let result = |s: &Session, name: &str| {
+        let r = s.model.result(s.doc.find_feature(name).unwrap().id).unwrap();
+        (r.error.clone(), r.warning.clone().unwrap_or_default())
+    };
+    run(&mut s, "timeline.suppress", json!({"feature": "Step", "suppressed": false}));
+    has_volume(&s, "Block", 19_920.0);
+    let (error, warning) = result(&s, "Bevel");
+    assert_eq!(error, None);
+    assert!(warning.contains("1 of the 2 edges"), "{warning}");
+    // A new feature takes what is left, and says so; one with nothing left is refused.
+    let rear = s.execute("solid.chamfer", &json!({"edges": {"selection": "Rear"}, "distance": 1})).unwrap_err().to_string();
+    assert!(rear.contains("none of the 1 edge"), "{rear}");
+    run(&mut s, "timeline.suppress", json!({"feature": "Step", "suppressed": true}));
+    has_volume(&s, "Block", 23_840.0);
+    assert_eq!(result(&s, "Bevel"), (None, String::new()));
+    // All of them gone: the body is as it was before the feature.
+    let back = s.doc.named_selections[1].items.clone();
+    run(&mut s, "named_selection.update", json!({"selection": "Rim", "items": back}));
+    has_volume(&s, "Block", 23_920.0);
+    run(&mut s, "timeline.suppress", json!({"feature": "Step", "suppressed": false}));
+    has_volume(&s, "Block", 20_000.0);
+    let (error, warning) = result(&s, "Bevel");
+    assert_eq!(error, None);
+    assert!(warning.contains("none of the 1 edge"), "{warning}");
+}
+
+/// Unlinked while one of its edges is gone, a chamfer keeps its body: the picks it is left with
+/// are the edges that are there.
+#[test]
+fn deleting_a_selection_with_a_lost_edge_keeps_the_body() {
+    let mut s = block();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 10, "height": 10, "corner": [0, 20, 10], "operation": "cut", "name": "Step"}));
+    run(&mut s, "timeline.suppress", json!({"feature": "Step", "suppressed": true}));
+    run(&mut s, "named_selection.save", json!({"name": "Rim", "items": edges(&[FRONT, BACK])}));
+    chamfer_rim(&mut s);
+    run(&mut s, "timeline.suppress", json!({"feature": "Step", "suppressed": false}));
+    // Also with the history rolled back before the chamfer.
+    for marker in [json!({}), json!({"position": 2})] {
+        run(&mut s, "timeline.rollback", marker);
+        run(&mut s, "named_selection.delete", json!({"selection": "Rim"}));
+        run(&mut s, "timeline.rollback", json!({}));
+        has_volume(&s, "Block", 19_920.0);
+        let r = s.model.result(s.doc.find_feature("Bevel").unwrap().id).unwrap();
+        assert_eq!((r.error.clone(), r.warning.clone()), (None, None));
+        while s.doc.named_selections.is_empty() {
+            run(&mut s, "edit.undo", json!({}));
+        }
+        run(&mut s, "timeline.rollback", json!({}));
+    }
+}
+
+/// What a fillet or chamfer can't take from a selection is refused with why.
+#[test]
+fn a_selection_a_blend_cannot_use_is_refused_with_why() {
+    let mut s = block();
+    run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [60, 0, 0], "body_name": "Other"}));
+    let face = json!({"type": "face", "body": "Block", "point": [20, 15, 20]});
+    let other = json!({"type": "edge", "body": "Other", "point": [62.5, 0, 5]});
+    let front = edges(&[FRONT])[0].clone();
+    run(&mut s, "named_selection.save", json!({"name": "Mixed", "items": [front, face]}));
+    run(&mut s, "named_selection.save", json!({"name": "Two", "items": [front, other]}));
+    run(&mut s, "named_selection.save", json!({"name": "Rim", "items": [front]}));
+    for (params, why) in [
+        (json!({"edges": {"selection": "Mixed"}, "radius": 1}), "item 2 of named selection `Mixed` is a face"),
+        (json!({"edges": {"selection": "Two"}, "radius": 1}), "on 2 bodies, `Block`, `Other`"),
+        (json!({"edges": {"selection": "Nope"}, "radius": 1}), "no named selection `Nope`"),
+        (json!({"edges": {"selection": 5}, "radius": 1}), "must be the name"),
+        (json!({"edges": {"selection": "Rim"}, "radius": 1, "body": "Other"}), "`body` is `Other`"),
+        (json!({"edges": {"selection": "Rim"}, "radius": 1, "edge_radii": [1], "tangent_chain": false}), "`edge_radii`"),
+    ] {
+        let e = s.execute("solid.fillet", &params).unwrap_err().to_string();
+        assert!(e.contains(why), "{params}: {e}");
+    }
+    assert_eq!(s.doc.features.len(), 2);
+}
+
+/// Editing the feature keeps the link while its edges are the selection's; picks in their place,
+/// or `edge_selection: null`, end it. The stored fields don't make a link.
+#[test]
+fn an_edit_keeps_the_link_until_other_edges_are_given() {
+    let mut s = block();
+    run(&mut s, "named_selection.save", json!({"name": "Rim", "items": edges(&[FRONT])}));
+    chamfer_rim(&mut s);
+    let redefine =
+        |s: &mut Session, params: Value| run(s, "timeline.redefine", json!({"feature": "Bevel", "command": "solid.chamfer", "params": params}));
+    redefine(&mut s, json!({"edges": {"selection": "Rim"}, "distance": 1}));
+    has_volume(&s, "Block", 23_980.0);
+    run(&mut s, "timeline.edit", json!({"feature": "Bevel", "set": {"distance": "2 mm"}}));
+    has_volume(&s, "Block", 23_920.0);
+    assert_eq!(link(&s), Some("Rim"));
+    for (set, why) in [(json!({"edges": {"selection": "Rim"}}), "timeline.redefine"), (json!({"edge_selection": "Other"}), "timeline.redefine")] {
+        let e = s.execute("timeline.edit", &json!({"feature": "Bevel", "set": set})).unwrap_err().to_string();
+        assert!(e.contains(why), "{e}");
+    }
+    run(&mut s, "timeline.edit", json!({"feature": "Bevel", "set": {"edge_selection": null}}));
+    assert_eq!(link(&s), None);
+    has_volume(&s, "Block", 23_920.0);
+    // Linked again, by a redefine with the selection, then given picks.
+    redefine(&mut s, json!({"edges": {"selection": "Rim"}, "distance": 2}));
+    assert_eq!(link(&s), Some("Rim"));
+    redefine(&mut s, json!({"edges": [LEFT], "distance": 2}));
+    assert_eq!(link(&s), None);
+    // ½ · 2 · 2 · 30 off the left edge.
+    has_volume(&s, "Block", 23_940.0);
+}
+
+/// A selection made in the world works for a feature in a component that is moved and turned,
+/// and a copy of the component has the edges as normal picks.
+#[test]
+fn a_linked_chamfer_works_in_a_placed_component() {
+    let mut s = crate::session();
+    let made = run(&mut s, "component.create", json!({"name": "Part"}));
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20, "body_name": "Block"}));
+    // A quarter turn about Z, then 100 along X: (x, y, z) shows at (100 − y, x, z).
+    let matrix = [0.0, -1.0, 0.0, 100.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+    run(&mut s, "occurrence.ground", json!({"occurrence": made["occurrence"], "grounded": false}));
+    run(&mut s, "occurrence.move", json!({"occurrence": made["occurrence"], "space": "local", "to_matrix": matrix}));
+    let shown = |[x, y, z]: [f64; 3]| [100.0 - y, x, z];
+    let body = s.world_state().unwrap().bodies[0].name.clone();
+    let item = |p| json!({"type": "edge", "body": body, "point": shown(p)});
+    run(&mut s, "named_selection.save", json!({"name": "Rim", "items": [item(FRONT)]}));
+    chamfer_rim(&mut s);
+    has_volume(&s, "Block", 23_920.0);
+    run(&mut s, "named_selection.update", json!({"selection": "Rim", "items": [item(BACK)], "add": true}));
+    has_volume(&s, "Block", 23_840.0);
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "component.paste_new", json!({"component": made["component"]}));
+    let links: Vec<_> = s.doc.features.iter().filter(|f| f.kind.kind_key() == "chamfer").map(|f| f.edge_selection.as_deref()).collect();
+    assert_eq!(links, [Some("Rim"), None]);
+}
+
+/// A selection changed while the history is rolled back before the feature that uses it still
+/// reaches it: rolled forward, the feature has the new edges.
+#[test]
+fn a_change_behind_the_history_marker_reaches_the_feature() {
+    let mut s = block();
+    run(&mut s, "named_selection.save", json!({"name": "Rim", "items": edges(&[FRONT])}));
+    chamfer_rim(&mut s);
+    run(&mut s, "timeline.rollback", json!({"position": 1}));
+    run(&mut s, "named_selection.update", json!({"selection": "Rim", "items": edges(&[FRONT, BACK])}));
+    has_volume(&s, "Block", 24_000.0);
+    run(&mut s, "timeline.rollback", json!({}));
+    has_volume(&s, "Block", 23_840.0);
 }
