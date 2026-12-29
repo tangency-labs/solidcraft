@@ -11574,7 +11574,7 @@ pub(crate) fn load_section_plane(app: &SolveApp, d: &mut Dialog, plane: Option<u
         && let Some(p) = app.session.saved_section_plane(saved, id)
         && let Some(p) = app.session.shown_section_planes(vec![p.clone()]).first()
     {
-        section::follow::restore(d, saved, p);
+        section::follow::restore(&app.session, d, saved, p);
     } else {
         section::follow::detach(d);
     }
@@ -11855,7 +11855,7 @@ pub fn edit_saved_section(app: &mut SolveApp, name: &str) {
     let Some(mut d) = app.dialog.take() else { return };
     if matches!(d.kind, Kind::Section { .. }) {
         section_from_geometry(&mut d, solidcraft_engine::SectionPlane { id: 0, origin: p.origin, normal: p.normal }, saved.hatch, None);
-        section::follow::restore(&mut d, saved.id, p);
+        section::follow::restore(&app.session, &mut d, saved.id, p);
         if let Some(t) = p.slice {
             set_section_slice(&mut d, t);
         }
