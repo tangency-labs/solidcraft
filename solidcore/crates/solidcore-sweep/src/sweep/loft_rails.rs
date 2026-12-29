@@ -67,11 +67,11 @@
 //! the tolerance gets a station at its middle, and the loft is skinned and bounded again. A rail
 //! admitted a hair off a section's curves (within the body's zone tolerance, which can be coarser
 //! than the loft's) is nudged onto them there, so near that section the skin stands off the rail
-//! by the nudge. Where a rail is nudged by more than the tolerance onto either of the two
-//! sections a span lies between, that span is held to the tolerance plus the larger nudge at its
-//! two wires, the nudge taken `f` of the way between the sections as the stations take it: no
-//! station could bring it within the tolerance alone (#35707). Everywhere else the tolerance
-//! alone holds, so a loft that can keep it is made as if there were no nudge. This
+//! by the nudge. The tolerance alone is tried first, so a loft that can keep it is made as if
+//! there were no nudge. Where that is refused and a rail is nudged by more than the tolerance,
+//! the loft is made once more, and a span between two sections either of which has such a rail
+//! is held to the tolerance plus the larger nudge at its two wires, the nudge taken `f` of the
+//! way between the sections as the stations take it (#35707). This
 //! terminates by construction: each round adds a station, and past the caller's
 //! [`RailLoftOptions::max_wires`] the loft is refused, naming the bound reached, the tolerance
 //! asked and the stations used ([`crate::error::sweep::SweepFailure::RailPastStationCap`]). No
@@ -243,10 +243,10 @@ pub struct RailLoftOptions {
     /// Whether the loft is capped at its ends.
     pub cap: bool,
     /// The most a guided edge may stray from its rail: the certificate's tolerance, the
-    /// caller's (finite and positive). Beside a section that a rail was admitted further off
-    /// than this (within the body's zone tolerance), the edge may stand off the rail by that
-    /// nudge as well: a span there is accepted within the tolerance plus the larger nudge at its
-    /// two wires (#35707). [`RailedLoft::bounds`] gives the bound actually proved.
+    /// caller's (finite and positive). A loft it refuses because a rail was admitted further
+    /// off a section than this (within the body's zone tolerance) is made with that nudge
+    /// allowed as well: a span there is accepted within the tolerance plus the larger nudge at
+    /// its two wires (#35707). [`RailedLoft::bounds`] gives the bound actually proved.
     pub tolerance: Tolerance,
     /// The most wires, sections and stations together, the loft is skinned through: a
     /// resource bound ([`DEFAULT_MAX_WIRES`]).
@@ -1798,6 +1798,12 @@ impl<'a> Loft<'a> {
         Ok((centroid(&self.plain(v)?)?, d))
     }
 
+    /// Whether a rail is nudged onto a section by more than the tolerance.
+    fn nudged_past_tolerance(&self) -> bool {
+        let mut anchors = self.anchors.iter().flatten();
+        anchors.any(|a| a.nudge.length() > self.tolerance)
+    }
+
     /// How far rail `r`'s guided point is nudged off the rail at the wire `f` of the way across
     /// span `i`, where that may be allowed on top of the tolerance: the nudges at the span's
     /// sections taken `f` of the way, as [`Self::station`] takes them, its length rounded up.
@@ -1902,6 +1908,7 @@ impl<'a> Loft<'a> {
 
 /// A wire of the loft: a section's curves or a station's, at loft parameter `(span, f)`, and
 /// per rail the rail's parameter and point there.
+#[derive(Clone)]
 pub(crate) struct Wire {
     pub(crate) span: usize,
     pub(crate) f: f64,
@@ -2211,16 +2218,36 @@ pub fn loft_rails_space(
             hits,
         });
     }
-    skin_and_certify(
-        k,
-        wires,
-        spans,
-        rails,
-        opts,
-        loft.tolerance,
-        &|r: usize, i: usize, f: f64| loft.nudge_at(r, i, f),
-        &mut |k: &Kernel, i: usize, f: f64| loft.station(k, i, f),
-    )
+    let station = &mut |k: &Kernel, i: usize, f: f64| loft.station(k, i, f);
+    let alone = &|_: usize, _: usize, _: f64| 0.0;
+    if !loft.nudged_past_tolerance() {
+        return skin_and_certify(k, wires, spans, rails, opts, loft.tolerance, alone, station);
+    }
+    // the tolerance alone first: where the skin leans, a rail nudged by more than the tolerance
+    // along the section can still lie within it of the skin, and that loft stays as it is
+    let kept = wires.clone();
+    match skin_and_certify(k, wires, spans, rails, opts, loft.tolerance, alone, station) {
+        Err(SolidError::Failed(e))
+            if matches!(
+                e.reason,
+                crate::error::Reason::Sweep(
+                    crate::error::sweep::SweepFailure::RailPastStationCap { .. }
+                )
+            ) =>
+        {
+            skin_and_certify(
+                k,
+                kept,
+                spans,
+                rails,
+                opts,
+                loft.tolerance,
+                &|r: usize, i: usize, f: f64| loft.nudge_at(r, i, f),
+                station,
+            )
+        }
+        made => made,
+    }
 }
 
 /// One open profile swept along two rails (module docs, "One profile along two rails"): the

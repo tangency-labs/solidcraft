@@ -530,14 +530,15 @@ fn a_rail_admitted_off_a_section_by_more_than_the_tolerance_still_builds() {
     assert!(worst <= 1e-6 + off, "{worst}");
 }
 
-/// Rails that start off the first section by less than the loft's tolerance: enough stations bring
-/// the skin within the tolerance, so it alone holds and no nudge is added to it (#35707). A lower
-/// circle of radius 10 and an upper one of radius 6, 40 above it, with three S-shaped rails that
-/// start 0.3, 0.6 and 0.95 of the tolerance outside the lower one. A loft whose rails lie on both
-/// sections is certified the same way, so its bounds are the measure of what each keeps.
-#[test]
-fn rails_off_a_section_by_less_than_the_tolerance_keep_it() {
-    let tolerance = 4e-3;
+/// A loft from a circle of radius `radii[0]` to one of radius `radii[1]`, `height` above it, along
+/// three S-shaped rails that start `off` outside the lower one, certified to `tolerance`: per rail
+/// the bound proved and the most the rail was found off the skin.
+fn circles_along_rails_off_the_first(
+    radii: [f64; 2],
+    height: f64,
+    off: f64,
+    tolerance: f64,
+) -> Vec<(f64, f64)> {
     let circle = |r: f64, z: f64| -> Vec<Point3> {
         (0..=6_u32)
             .map(|i| {
@@ -546,7 +547,7 @@ fn rails_off_a_section_by_less_than_the_tolerance_keep_it() {
             })
             .collect()
     };
-    let (lower_pts, upper_pts) = (circle(10.0, 0.0), circle(6.0, 40.0));
+    let (lower_pts, upper_pts) = (circle(radii[0], 0.0), circle(radii[1], height));
     let (lower, upper) = (natural_section(&lower_pts), natural_section(&upper_pts));
     let sections = [
         RailSection {
@@ -555,37 +556,75 @@ fn rails_off_a_section_by_less_than_the_tolerance_keep_it() {
             curves: lower.iter().collect(),
         },
         RailSection {
-            origin: Point3::new(0.0, 0.0, 40.0),
+            origin: Point3::new(0.0, 0.0, height),
             normal: Vec3::Z,
             curves: upper.iter().collect(),
         },
     ];
+    let up = Vec3::Z * (0.325 * height);
+    let rails: Vec<Curve> = [0, 2, 4]
+        .iter()
+        .map(|&i| {
+            let (a, b) = (lower_pts[i], upper_pts[i]);
+            let out = (a - Point3::ZERO) * (1.0 / radii[0]);
+            spline(
+                3,
+                &[a + out * off, a + out * 3.0 + up, b - out * 3.0 - up, b],
+                &[0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+            )
+        })
+        .collect();
+    let rail_refs: Vec<&Curve> = rails.iter().collect();
+    let mut k = Kernel::default();
+    let made = loft_rails(
+        &mut k,
+        &sections,
+        &rail_refs,
+        &RailLoftOptions::new(tolerance),
+    )
+    .unwrap();
+    rails
+        .iter()
+        .zip(&made.bounds)
+        .map(|(rail, bound)| (*bound, sampled_off(&k, &made, rail, 50)))
+        .collect()
+}
+
+/// Rails that start off the first section by less than the loft's tolerance: enough stations bring
+/// the skin within the tolerance, so it alone holds and no nudge is added to it (#35707). A lower
+/// circle of radius 10 and an upper one of radius 6, 40 above it, with three S-shaped rails that
+/// start 0.3, 0.6 and 0.95 of the tolerance outside the lower one. A loft whose rails lie on both
+/// sections is certified the same way, so its bounds are the measure of what each keeps.
+#[test]
+fn rails_off_a_section_by_less_than_the_tolerance_keep_it() {
+    let tolerance = 4e-3;
     for part in [0.0, 0.3, 0.6, 0.95] {
-        let rails: Vec<Curve> = [0, 2, 4]
-            .iter()
-            .map(|&i| {
-                let (a, b) = (lower_pts[i], upper_pts[i]);
-                let out = (a - Point3::ZERO) * 0.1;
-                spline(
-                    3,
-                    &[
-                        a + out * (part * tolerance),
-                        a + out * 3.0 + Vec3::Z * 13.0,
-                        b - out * 3.0 - Vec3::Z * 13.0,
-                        b,
-                    ],
-                    &[0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
-                )
-            })
-            .collect();
-        let rail_refs: Vec<&Curve> = rails.iter().collect();
-        let mut k = Kernel::default();
-        let opts = RailLoftOptions::new(tolerance);
-        let made = loft_rails(&mut k, &sections, &rail_refs, &opts).unwrap();
-        for (rail, bound) in rails.iter().zip(&made.bounds) {
-            assert!(*bound <= tolerance, "{part}: {:?}", made.bounds);
-            let off = sampled_off(&k, &made, rail, 50);
-            assert!(off <= tolerance, "{part}: {off}");
+        let held =
+            circles_along_rails_off_the_first([10.0, 6.0], 40.0, part * tolerance, tolerance);
+        for (bound, off) in held {
+            assert!(
+                bound <= tolerance && off <= tolerance,
+                "{part}: {bound}, {off}"
+            );
+        }
+    }
+}
+
+/// A flared loft, radius 10 to 40 over a height of 10: its wall leans by atan(30/10) from the
+/// upright, so a rail that starts `d` outside the lower circle is only d / sqrt(10) from the wall. Up
+/// to about three times the tolerance the tolerance alone can hold, and then it does: the nudge is
+/// added only to a loft that is refused without it (#35707).
+#[test]
+fn rails_off_a_flared_section_by_more_than_the_tolerance_keep_it_where_they_can() {
+    let tolerance = 1e-3;
+    for part in [1.05, 1.2, 1.5, 2.0] {
+        let held =
+            circles_along_rails_off_the_first([10.0, 40.0], 10.0, part * tolerance, tolerance);
+        for (bound, off) in held {
+            assert!(
+                bound <= tolerance && off <= tolerance,
+                "{part}: {bound}, {off}"
+            );
         }
     }
 }
