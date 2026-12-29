@@ -705,3 +705,138 @@ fn a_motion_link_offset_follows_a_renamed_parameter() {
     let err = s.execute("parameters.delete", &json!({"name": "Lead"})).unwrap_err().to_string();
     assert!(err.contains("joint FollowerSlide (link offset)"), "{err}");
 }
+
+/// Discs of radius 40 about (0, 0) and 20 about (60, 0), loose beside a grounded base.
+fn loose_pair() -> Session {
+    let mut s = Session::default();
+    base(&mut s);
+    loose_disc(&mut s, "Big", 0.0, "40 mm");
+    loose_disc(&mut s, "Small", 60.0, "20 mm");
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    s
+}
+
+/// The rim of a disc's foot: an origin at its centre whose axis points up, or down.
+fn axle(name: &str, x: f64, up: bool) -> Value {
+    json!({"occurrence": name, "point": [x, 0, 0], "z": [0, 0, if up { 1 } else { -1 }]})
+}
+
+/// Gear Pair puts both gears on joints of their own and links them, in one step that one undo
+/// takes back: radii 40 and 20 turn the second gear 180° when the first turns 90°, the other way,
+/// or the same way for an internal gear (#15861).
+#[test]
+fn a_gear_pair_is_two_joints_and_a_link_in_one_step() {
+    for (internal, reverse, want) in [(false, false, -180.0), (true, false, 180.0), (false, true, 180.0)] {
+        let mut s = loose_pair();
+        let r = run(
+            &mut s,
+            "joint.gear_pair",
+            json!({"gear1": axle("Big", 0.0, true), "gear2": axle("Small", 60.0, true), "ra": 40, "rb": "20 mm", "internal": internal, "reverse": reverse}),
+        );
+        assert_eq!((r["name"].clone(), r["link"].clone(), r["joints"].as_array().map(Vec::len)), (json!("Gear Pair1"), json!(0), Some(2)), "{r}");
+        assert!(close_to(r["ratio"].as_f64().unwrap_or(f64::NAN), want / 90.0), "{r}");
+        assert_eq!(s.doc.assembly.joints.iter().map(|j| j.name.as_str()).collect::<Vec<_>>(), ["Gear Pair1 gear 1", "Gear Pair1 gear 2"]);
+        // Making it moves nothing.
+        assert!(near(rim(&s, "Big", 0.0, 40.0), turned(0.0, 40.0, 0.0)) && near(rim(&s, "Small", 60.0, 20.0), turned(60.0, 20.0, 0.0)));
+        run(&mut s, "joint.drive", json!({"joint": "Gear Pair1 gear 1", "value": 90}));
+        assert!(near(rim(&s, "Big", 0.0, 40.0), turned(0.0, 40.0, 90.0)), "{:?}", rim(&s, "Big", 0.0, 40.0));
+        assert!(near(rim(&s, "Small", 60.0, 20.0), turned(60.0, 20.0, want)), "{internal} {reverse}: {:?}", rim(&s, "Small", 60.0, 20.0));
+        run(&mut s, "edit.undo", json!({}));
+        run(&mut s, "edit.undo", json!({}));
+        assert!(s.doc.assembly.joints.is_empty() && s.doc.assembly.links.is_empty());
+    }
+}
+
+/// A gear picked from its other end has its axis the other way round, and the pair still turns
+/// as gears do.
+#[test]
+fn a_gear_pair_turns_the_same_whichever_ends_are_picked() {
+    for (up1, up2) in [(true, false), (false, true), (false, false)] {
+        for internal in [false, true] {
+            let mut s = loose_pair();
+            run(
+                &mut s,
+                "joint.gear_pair",
+                json!({"gear1": axle("Big", 0.0, up1), "gear2": axle("Small", 60.0, up2), "ra": 40, "rb": 20, "internal": internal}),
+            );
+            run(&mut s, "joint.drive", json!({"joint": "Gear Pair1 gear 1", "value": 30}));
+            // About +Z, whatever way gear 1's own axis points.
+            let one = if up1 { 30.0 } else { -30.0 };
+            let two = if internal { 2.0 * one } else { -2.0 * one };
+            assert!(near(rim(&s, "Big", 0.0, 40.0), turned(0.0, 40.0, one)), "{up1} {up2} {internal}");
+            assert!(near(rim(&s, "Small", 60.0, 20.0), turned(60.0, 20.0, two)), "{up1} {up2} {internal}: {:?}", rim(&s, "Small", 60.0, 20.0));
+        }
+    }
+}
+
+/// The starting angle turns gear 2 alone, and the link keeps the teeth there; gear 1's limits
+/// hold both gears; radii may be expressions, which the pair follows, and all of it is saved.
+#[test]
+fn a_gear_pair_keeps_its_phase_limits_and_expressions() {
+    let mut s = loose_pair();
+    run(&mut s, "parameters.add", json!({"name": "size", "expression": "20 mm"}));
+    let r = run(
+        &mut s,
+        "joint.gear_pair",
+        json!({"name": "Drive", "gear1": axle("Big", 0.0, true), "gear2": axle("Small", 60.0, true),
+            "ra": "size * 2", "rb": "20 mm", "phase": "9 deg", "limits": [[-45, 45]]}),
+    );
+    assert_eq!(r["name"], "Drive", "{r}");
+    assert!(near(rim(&s, "Big", 0.0, 40.0), turned(0.0, 40.0, 0.0)), "gear 1 stays");
+    assert!(near(rim(&s, "Small", 60.0, 20.0), turned(60.0, 20.0, 9.0)), "{:?}", rim(&s, "Small", 60.0, 20.0));
+    run(&mut s, "joint.drive", json!({"joint": "Drive gear 1", "value": 30}));
+    assert!(near(rim(&s, "Small", 60.0, 20.0), turned(60.0, 20.0, 9.0 - 60.0)), "{:?}", rim(&s, "Small", 60.0, 20.0));
+    let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap_or_else(|e| panic!("{e}")));
+    run(&mut reopened, "joint.drive", json!({"joint": "Drive gear 1", "value": 10}));
+    assert!(close_to(shown(&mut reopened, "Drive gear 2"), 9.0 - 20.0), "{}", shown(&mut reopened, "Drive gear 2"));
+    // The limit stops gear 1 at 45°, so gear 2 stops with it.
+    let _ = s.execute("joint.drive", &json!({"joint": "Drive gear 1", "value": 90}));
+    assert!(shown(&mut s, "Drive gear 1") <= 45.0 + 1e-6, "{}", shown(&mut s, "Drive gear 1"));
+    // Half the size, half the ratio.
+    run(&mut s, "parameters.change", json!({"name": "size", "expression": "10 mm"}));
+    let l = run(&mut s, "joint.list", json!({}));
+    assert!(close_to(l["links"][0]["ratio"].as_f64().unwrap_or(f64::NAN), -1.0), "{l}");
+}
+
+/// Gears in a frame that itself turns are carried by it: their angles are the ones in the frame.
+#[test]
+fn a_gear_pair_turns_in_the_frame_it_is_given() {
+    let mut s = loose_pair();
+    part(&mut s, "Arm", [-5.0, -5.0, -10.0]);
+    pin(&mut s, "revolute", "ArmPin", "Base", "Arm", Vec3::ZERO, Vec3::Z);
+    run(&mut s, "joint.gear_pair", json!({"gear1": axle("Big", 0.0, true), "gear2": axle("Small", 60.0, true), "ra": 40, "rb": 20, "frame": "Arm"}));
+    run(&mut s, "joint.drive", json!({"joint": "Gear Pair1 gear 1", "value": 30}));
+    run(&mut s, "joint.drive", json!({"joint": "ArmPin", "value": 90}));
+    // The arm's 90° carries the small gear's centre round to (0, 60) and adds to its own -60°.
+    let a = 30f64.to_radians();
+    let want = Vec3::new(20.0 * a.det_cos(), 60.0 + 20.0 * a.det_sin(), 2.5);
+    assert!(near(rim(&s, "Small", 60.0, 20.0), want), "{:?}", rim(&s, "Small", 60.0, 20.0));
+}
+
+/// What can't be a pair is refused with nothing left behind, and a second pair gets the next name.
+#[test]
+fn a_gear_pair_that_cannot_be_made_leaves_nothing() {
+    let mut s = loose_pair();
+    let (big, small) = (axle("Big", 0.0, true), axle("Small", 60.0, true));
+    let g = occ(&s, "Base");
+    run(&mut s, "occurrence.ground", json!({"occurrence": g, "grounded": true}));
+    for (p, says) in [
+        (json!({"gear1": big, "ra": 40, "rb": 20}), "gear2"),
+        (json!({"gear1": big, "gear2": small, "ra": 0, "rb": 20}), "ra"),
+        (json!({"gear1": big, "gear2": small, "ra": 40, "rb": "nonsense"}), "nonsense"),
+        (json!({"gear1": axle("Base", 0.0, true), "gear2": small, "ra": 40, "rb": 20}), "grounded"),
+        (json!({"gear1": big, "gear2": small, "ra": 40, "rb": 20, "frame": "Small"}), "frame"),
+        (json!({"gear1": big, "gear2": {"occurrence": 0, "point": [60, 0, 0], "z": [0, 0, 1]}, "ra": 40, "rb": 20}), "component"),
+        (json!({"gear1": big, "gear2": big, "ra": 40, "rb": 20}), "same component"),
+    ] {
+        let e = s.execute("joint.gear_pair", &p).map_or_else(|e| e.to_string(), |r| panic!("{p}: {r}"));
+        assert!(e.contains(says), "{p}: {e}");
+        assert!(s.doc.assembly.joints.is_empty() && s.doc.assembly.links.is_empty(), "{p}");
+    }
+    run(&mut s, "joint.gear_pair", json!({"gear1": big, "gear2": small, "ra": 40, "rb": 20}));
+    loose_disc(&mut s, "C", 0.0, "5 mm");
+    loose_disc(&mut s, "D", 10.0, "5 mm");
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let r = run(&mut s, "joint.gear_pair", json!({"gear1": axle("C", 0.0, true), "gear2": axle("D", 10.0, true), "ra": 5, "rb": 5}));
+    assert_eq!((r["name"].clone(), r["link"].clone()), (json!("Gear Pair2"), json!(1)), "{r}");
+}

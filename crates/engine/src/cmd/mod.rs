@@ -287,6 +287,7 @@ pub use join_pieces::Addition;
 pub use join_pieces::addition;
 pub use joints::FRAME_BUDGET;
 pub use joints::MAX_REACH_JOINTS;
+pub use joints::automatic_gear_pair_name;
 pub use joints::automatic_joint_name;
 pub use joints::automatic_joint_suffix;
 pub use joints::drive_preview;

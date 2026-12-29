@@ -141,6 +141,7 @@ const MOVES: &[&str] = &[
     "joint.dynamics",
     "joint.rigid_group",
     "joint.gear",
+    "joint.gear_pair",
     "joint.rack_pinion",
     "joint.screw",
     "joint.cam",
@@ -192,6 +193,7 @@ pub enum Asm {
         editing: Option<usize>,
     },
     Coupling(Box<crate::dialogs_coupling::CouplingForm>),
+    Mechanism(Box<crate::dialogs_mechanism::MechanismForm>),
     Cam(Box<crate::dialogs_coupling::cam::CamForm>),
     Constrain(Box<crate::dialogs_constrain::ConstrainForm>),
     Interference {
@@ -594,6 +596,7 @@ impl Asm {
                 "joint.rack_pinion" => "RACK AND PINION",
                 _ => "SCREW",
             },
+            Asm::Mechanism(_) => "cmd.joint_gear_pair",
             Asm::Cam(_) => "CAM",
             Asm::Constrain(_) => "CONSTRAIN",
             Asm::Interference { .. } => "INTERFERENCE",
@@ -603,7 +606,10 @@ impl Asm {
     }
 
     pub fn previews(&self) -> bool {
-        matches!(self, Asm::Joint(_) | Asm::Drive { .. } | Asm::RigidGroup { .. } | Asm::Coupling(_) | Asm::Cam(_) | Asm::Constrain(_))
+        matches!(
+            self,
+            Asm::Joint(_) | Asm::Drive { .. } | Asm::RigidGroup { .. } | Asm::Coupling(_) | Asm::Mechanism(_) | Asm::Cam(_) | Asm::Constrain(_)
+        )
     }
 }
 
@@ -652,6 +658,7 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
             (Asm::MotionLink { drafts: Default::default(), a, b, ia: 0, ib: 0, ratio: "1".into(), offset: "0".into(), editing: None }, vec![])
         }
         "joint.gear" | "joint.rack_pinion" | "joint.screw" => crate::dialogs_coupling::start(app, id)?,
+        "joint.gear_pair" => crate::dialogs_mechanism::start(app, id)?,
         "joint.cam" => crate::dialogs_coupling::cam::start(app),
         "assembly.constraint.create" => crate::dialogs_constrain::start(app)?,
         "inspect.interference" => (
@@ -2586,6 +2593,7 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Asm, inputs: &
                 .show([Field::expr(&format!("ratio_{scope}"), "Ratio", ratio, ""), Field::expr(&format!("offset_{scope}"), "Offset", offset, "")]);
         }
         Asm::Coupling(f) => enter |= crate::dialogs_coupling::rows(app, host, f, inputs),
+        Asm::Mechanism(f) => enter |= crate::dialogs_mechanism::rows(app, host, f, inputs),
         Asm::Cam(f) => enter |= crate::dialogs_coupling::cam::rows(app, host, f, inputs),
         Asm::Constrain(f) => enter |= crate::dialogs_constrain::rows(app, host, f, inputs, active),
         Asm::Interference { result, overlaps, of, clearance, check, pick, reason, design } => {
@@ -4416,6 +4424,7 @@ pub fn commands(app: &SolveApp, k: &Asm, inputs: &[SelInput]) -> Result<Vec<(Str
             cmd("joint.motion_link", p)
         }
         Asm::Coupling(f) => return crate::dialogs_coupling::commands(app, f, inputs),
+        Asm::Mechanism(f) => return crate::dialogs_mechanism::commands(app, f, inputs),
         Asm::Cam(f) => return crate::dialogs_coupling::cam::commands(app, f, inputs),
         Asm::Constrain(f) => return crate::dialogs_constrain::commands(app, f, inputs),
         // The check runs from its Compute button; OK only closes.
@@ -4440,6 +4449,9 @@ pub(crate) fn play_on(app: &SolveApp, host: &impl ToolBody, phase: &mut f64, sec
 pub fn animate(app: &SolveApp, k: &Asm, cmds: &mut Vec<(String, Value)>) {
     if let Asm::Coupling(f) = k {
         crate::dialogs_coupling::animate(&app.session, f, cmds);
+    }
+    if let Asm::Mechanism(f) = k {
+        crate::dialogs_mechanism::animate(&app.session, f, cmds);
     }
     if let Asm::Cam(f) = k {
         crate::dialogs_coupling::cam::animate(&app.session, f, cmds);

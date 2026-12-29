@@ -24,9 +24,9 @@ use crate::schema::joints::{
     CreateJointParams, DeleteJointParams, DeleteJointResult, DriveJointParams, DriveJointResult, EditJointResult, ExpressionStop, FloatingChain,
     FollowedValue, GearParams, HeldValue, InspectJointParams, InspectJointResult, JointAddedResult, JointDeleted, JointFrame, JointLimitsParams,
     JointProblem, LimitSide, LimitStop, LinkInfo, ListJointsParams, ListJointsResult, ListedJoint, ListedOrigin, ListedRigidGroup, LoopStop,
-    MakeJointOriginParams, MakeJointOriginResult, MotionLinkParams, MotionLinkResult, NamedValue, OccurrenceDof, Omitted, RackPinionParams,
-    ReachLoopStop, ReachParams, ReachResult, ReachedJoint, RigidGroupParams, RigidGroupResult, ScrewParams, SolveJointsParams, SolveReport,
-    SolveResult, ValueUnit,
+    MakeJointOriginParams, MakeJointOriginResult, MechanismResult, MotionLinkParams, MotionLinkResult, NamedValue, OccurrenceDof, Omitted,
+    RackPinionParams, ReachLoopStop, ReachParams, ReachResult, ReachedJoint, RigidGroupParams, RigidGroupResult, ScrewParams, SolveJointsParams,
+    SolveReport, SolveResult, ValueUnit,
 };
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
@@ -55,6 +55,9 @@ mod drive_kept;
 mod filter;
 #[path = "joints_inspect.rs"]
 mod inspect;
+#[path = "joints_mechanism.rs"]
+mod mechanism;
+pub use mechanism::automatic_gear_pair_name;
 
 #[path = "assembly_constraint.rs"]
 pub(crate) mod constraint;
@@ -146,6 +149,21 @@ pub static COMMANDS: &[CommandSpec] = &[
          edits); internal?: bool (one is a ring gear: both turn the same way; by default b turns the other way); reverse?: bool; \
          link?: index (replace that motion link; a radius left out then keeps the old gear's, picked round face included) → link, ratio (b's degrees per a's); b keeps where it is, also when the link replaces \
          another (at the current pose)",
+    ),
+    CommandSpec::new("joint.gear_pair", "Gear Pair", crate::checked!("joint.gear_pair", mechanism::gear_pair)).begins_edit()
+        .at("SOLID", "ASSEMBLE")
+        .icon("gear")
+        .contract(&mechanism::GEAR_PAIR_CONTRACT)
+        .output(output_schema_for::<MechanismResult>)
+        .params(
+        "two gears in one step: a revolute joint for each, where it stands, and the gear link between them. gear1, gear2: a joint origin on \
+         each gear, as joint.create takes one, whose z it turns about: {occurrence?, circle: [x,y,z]} is its round face or bore; ra, rb: their pitch \
+         radii (or tooth counts): mm, an expression, or {circle: [x,y,z], occurrence?}: the round face there, its radius (read again whenever the design \
+         changes); frame?: the occurrence both turn in, such as a housing (default: the design itself); internal?: bool (one is a ring gear: \
+         both turn the same way; by default they turn opposite ways, whichever end each axis was picked from); reverse?: bool; phase?: angle \
+         gear 2 starts turned by (deg or an expression); limits?: [[min, max]] of gear 1's turn, gear 2 follows; name? (default Gear Pair1; its joints are \
+         `<name> gear 1` and `<name> gear 2`) → name, joints: [gear 1's, gear 2's], link, ratio (gear 2's degrees per gear 1's). They are \
+         ordinary joints and an ordinary link: joint.drive turns them, joint.gear with link changes the radii, joint.delete removes them",
     ),
     CommandSpec::new("joint.rack_pinion", "Rack and Pinion", crate::checked!("joint.rack_pinion", rack_pinion)).begins_edit()
         .at("SOLID", "ASSEMBLE")
@@ -3483,7 +3501,11 @@ fn new_joint(s: &mut Session, p: &Value, kind: JointKind, a: JointOrigin, b: Joi
 }
 
 fn as_built(s: &mut Session, p: &Value) -> Result<Value> {
-    let cmd = "joint.as_built";
+    as_built_joint(s, p, "joint.as_built")
+}
+
+/// The as-built joint `p` asks for, made for command `cmd`.
+fn as_built_joint(s: &mut Session, p: &Value, cmd: &str) -> Result<Value> {
     let kind = kind_param(p, cmd)?;
     let (oa, ob) = (occurrence_id(s, p.get("a"), cmd)?, occurrence_id(s, p.get("b"), cmd)?);
     // The joint's frame in the world: the given origin, or B's component origin.

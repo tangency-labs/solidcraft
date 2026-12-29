@@ -241,6 +241,7 @@ pub(super) fn command(kind: &Kind) -> Option<&'static str> {
             crate::dialogs_assembly::Asm::RigidGroup { .. } => Some("joint.rigid_group"),
             crate::dialogs_assembly::Asm::MotionLink { .. } => Some("joint.motion_link"),
             crate::dialogs_assembly::Asm::Coupling(f) => Some(f.command),
+            crate::dialogs_assembly::Asm::Mechanism(f) => Some(f.command),
             crate::dialogs_assembly::Asm::Cam(_) => Some("joint.cam"),
             crate::dialogs_assembly::Asm::Constrain(_) => Some("assembly.constraint.create"),
             crate::dialogs_assembly::Asm::Trace(_) => Some("motion.trace"),

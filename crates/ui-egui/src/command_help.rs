@@ -148,6 +148,7 @@ pub const DOCUMENTED: &[&str] = &[
     "joint.create",
     "joint.drive",
     "joint.gear",
+    "joint.gear_pair",
     "joint.limits",
     "joint.motion_link",
     "joint.origin",

@@ -102,6 +102,7 @@ pub mod dialogs_insert_design;
 pub mod dialogs_insert_drawing;
 pub mod dialogs_library;
 pub mod dialogs_living_hinge;
+pub mod dialogs_mechanism;
 pub mod dialogs_midsurface;
 pub mod dialogs_motion;
 pub mod dialogs_move;
@@ -3049,7 +3050,7 @@ impl SolveApp {
                 // A joint that can't move its parts (both in one import that is still locked), or that
                 // moved one to a limit, says so (#40329). One that doesn't hold says why below, as an
                 // error (`joint_conflict_status`), so its reason isn't given twice.
-                "joint.create" | "joint.as_built" if joint_conflict(v).is_none() => {
+                "joint.create" | "joint.as_built" | "joint.gear_pair" if joint_conflict(v).is_none() => {
                     for w in v.get("warnings").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str) {
                         self.set_status(w.to_string(), false);
                     }
