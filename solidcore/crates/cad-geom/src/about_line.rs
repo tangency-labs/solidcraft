@@ -178,11 +178,11 @@ pub fn arc_under(
     // its centre lies below the line, twice over)
     let bulge = |foot: f64, deep: f64| deep - foot * (long - foot) / deep;
     let own = (corner - a).dot(along);
-    let (foot, deep) = [(own, depth)]
-        .into_iter()
-        .filter(|(own, _)| depth > 0.0 && *own > 0.0 && *own < long)
-        .find(|&(own, depth)| bulge(own, depth) > bulge(foot, reach.max(depth)))
-        .unwrap_or((foot, reach.max(depth)));
+    let mut arc = (foot, reach.max(depth));
+    if depth > 0.0 && own > 0.0 && own < long && bulge(own, depth) > bulge(arc.0, arc.1) {
+        arc = (own, depth);
+    }
+    let (foot, deep) = arc;
     let arc = arc_round(
         Vec2::ZERO,
         Vec2::new(long, 0.0),
