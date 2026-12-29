@@ -105,6 +105,33 @@ pub fn suggested_thread_in(st: &ModelState, p: Vec3, series: ThreadItem) -> Resu
     thread_on(st, 0, p, &ThreadAsk { series: Some(series), ..Default::default() }).map(|t| t.info.designation)
 }
 
+/// Which thread [`thread_start_in`] is asked about: a Thread feature's fields, evaluated.
+#[derive(Clone, Copy, Debug)]
+pub struct ThreadStartAsk<'a> {
+    pub series: ThreadItem,
+    pub designation: Option<&'a str>,
+    /// A point near the end of the face it starts at, when one is given.
+    pub from: Option<Vec3>,
+    /// How far in from that end it starts (mm).
+    pub offset: f64,
+    pub modeled: bool,
+}
+
+/// Where a thread of a given length on the cylindrical face at `p` starts, beside `p` on the
+/// face, and the way it runs from there along the axis: the end and the offset the feature's
+/// evaluation uses. This query does not change the model.
+pub fn thread_start_in(st: &ModelState, p: Vec3, ask: &ThreadStartAsk) -> Result<(Vec3, Vec3)> {
+    let whole = ThreadAsk { series: Some(ask.series), designation: ask.designation, from: ask.from, ..Default::default() };
+    let face = thread_on(st, 0, p, &whole)?.cyl;
+    // A thread shorter than its face starts at one of its ends, whatever its length: half the
+    // face's stands for all of them.
+    let short = ThreadAsk { extent: Extent::Length((face.end - face.start) / 2.0), offset: ask.offset, ..whole };
+    // A modelled thread that can't be cut (its groove goes through the wall) still has its start.
+    let on = thread_on(st, 0, p, &ThreadAsk { modeled: ask.modeled, ..short }).or_else(|_| thread_on(st, 0, p, &short))?;
+    let (at, into) = if on.from == 0 { (on.info.start, *on.cyl.axis) } else { (on.info.end, -*on.cyl.axis) };
+    Ok((p + *on.cyl.axis * (at - (p - on.cyl.axis_point).dot(*on.cyl.axis)), into))
+}
+
 /// Why a Thread's `offset` below zero is refused, by the command (a typed value) and by evaluation
 /// (an expression whose parameters made it negative) alike.
 pub const THREAD_OFFSET_NEGATIVE: &str = "a thread's offset must be 0 or more: it is how far from the end it starts at (`from`) the thread starts";

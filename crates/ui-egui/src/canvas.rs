@@ -241,6 +241,11 @@ pub fn anchor(app: &SolveApp, d: &Dialog) -> Option<(Vec3, Option<Vec3>)> {
             (at, along_face.or_else(|| st.body(body).and_then(|b| blend_grow_dir(&b.mesh(), *index, at))))
         }
         Kind::Fillet { .. } | Kind::Shell { .. } => (at, normal.map(|n| -n)),
+        // A thread's length runs along its axis from where it starts, beside the pick (#41268).
+        Kind::Thread { .. } => match crate::dialogs_thread::start(app, d) {
+            Some((start, into)) => (start, Some(into)),
+            None => (at, None),
+        },
         // A hem's handle starts on the centre line of its layer and runs to its tip (#5828).
         Kind::Sheet(crate::dialogs_sheet::Sm::Hem { .. }) => match crate::dialogs_sheet::hem_handle(app, d) {
             Some((start, dir)) => (start, Some(dir)),
