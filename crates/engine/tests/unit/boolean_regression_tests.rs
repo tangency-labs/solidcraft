@@ -6731,6 +6731,51 @@ fn extruding_two_regions_split_across_a_fit_spline_between_fit_points() {
     assert!((vol_join - (base_vol + sum_vol)).abs() < 1e-4, "join volume {vol_join} vs {}", base_vol + sum_vol);
 }
 
+/// #39699 B: the four inner natural cubic controls for either spline are enclosed by
+/// (267..271, 535..542), (535..541, 789..803), (927..929, 835..837), (980..983, 835..837).
+/// Their convex hull lies inside the rectangle, so all profiles together tile that rectangle.
+/// At height 1 mm the volume is 1034.9 × 1021.374 × 1 = 1,057,019.9526 mm³. Reflection,
+/// a quarter turn and exchanging the splines preserve it. A single spline is the neighbouring
+/// working case. Six faces also rule out leftover internal spline walls.
+#[test]
+fn extruding_all_regions_between_nearly_equal_fit_splines_keeps_the_whole_rectangle() {
+    for (case, mirror, turn, swapped, copies) in [
+        ("B", false, false, false, 2),
+        ("mirrored B", true, false, false, 2),
+        ("turned B", false, true, false, 2),
+        ("swapped B", false, false, true, 2),
+        ("single spline", false, false, false, 1),
+    ] {
+        let mut s = crate::session();
+        let at = |x: f64, y: f64| {
+            let x = if mirror { -x } else { x };
+            if turn { [-y, x] } else { [x, y] }
+        };
+        s.execute("sketch.create", &json!({"plane": "XY", "name": "S"})).unwrap_or_else(|e| panic!("{case}: sketch: {e:?}"));
+        for (a, b) in
+            [((1034.9, 1021.374), (0.0, 1021.374)), ((1034.9, 0.0), (1034.9, 1021.374)), ((0.0, 0.0), (1034.9, 0.0)), ((0.0, 1021.374), (0.0, 0.0))]
+        {
+            s.execute("sketch.line", &json!({"points": [at(a.0, a.1), at(b.0, b.1)], "infer": false}))
+                .unwrap_or_else(|e| panic!("{case}: line: {e:?}"));
+        }
+        let mids = [(875.501059082538, 830.8064811235901), (875.5009735653724, 830.8065754492712)];
+        let mids = if swapped { [mids[1], mids[0]] } else { mids };
+        for mid in mids.into_iter().take(copies) {
+            s.execute("sketch.spline.fit_point", &json!({"points": [at(0.0, 280.46536869327673), at(mid.0, mid.1), at(1034.9, 835.423596264116)]}))
+                .unwrap_or_else(|e| panic!("{case}: spline: {e:?}"));
+        }
+        s.execute("sketch.finish", &json!({})).unwrap_or_else(|e| panic!("{case}: finish: {e:?}"));
+        s.execute("solid.extrude", &json!({"sketch": "S", "profiles": "all", "distance": 1})).unwrap_or_else(|e| panic!("{case}: extrude: {e:?}"));
+        let state = s.model.state();
+        assert_eq!(state.bodies.len(), 1, "{case}: {} bodies", state.bodies.len());
+        let body = &state.bodies[0].body;
+        assert!(body.validity().is_empty(), "{case}: {:?}", body.validity());
+        assert_eq!(body.face_count(), 6, "{case}: internal walls remain");
+        let measured = solidcraft_kernel::measure(body).unwrap_or_else(|e| panic!("{case}: measure: {e:?}"));
+        assert!((measured.volume - 1_057_019.952_6).abs() < 1e-5, "{case}: volume {}", measured.volume);
+    }
+}
+
 /// #22139: the lower plate meets the upper one at z = 0, with its first sketch corner
 /// shifted by 2e-5 mm in both directions. The original public sketch/extrude path must
 /// join them, including the first extrusion's rebuilt operand, as one closed body.

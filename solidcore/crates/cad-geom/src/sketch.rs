@@ -227,6 +227,35 @@ pub fn seg_start_tangent(s: &Seg2) -> Vec2 {
     }
 }
 
+/// The exact sign of the cross product of two regular free-form departure directions at one
+/// shared endpoint. Positive means `b` leaves counter-clockwise of `a`. The directions are the
+/// first control differences, without normalization, and their products are compared exactly.
+///
+/// `None` leaves angular joining to the caller: analytic curves, different endpoints, singular
+/// departures or invalid departure coordinates supply no such proof. A first handle too short
+/// for [`seg_start_tangent`] to use leaves that function's existing fallback in charge.
+#[must_use]
+pub fn seg_departure_cross(a: &Seg2, b: &Seg2) -> Option<i32> {
+    fn departure(s: &Seg2) -> Option<(Vec2, Vec2)> {
+        let (at, handle) = match *s {
+            Seg2::Cubic { p0, p1, .. } => (p0, p1),
+            Seg2::Conic { a, apex, w, .. } if w.is_finite() && w > 0.0 => (a, apex),
+            Seg2::Bezier { n, ref p } if (4..=MAX_BEZIER_DEGREE as u8).contains(&n) => {
+                (*p.first()?, *p.get(1)?)
+            }
+            _ => return None,
+        };
+        let direction = handle - at;
+        (at.is_finite() && unit2(direction).is_some()).then_some((at, direction))
+    }
+    let (at, u) = departure(a)?;
+    let (bt, v) = departure(b)?;
+    if at != bt {
+        return None;
+    }
+    crate::exact::diff_products_sign(u.x, v.y, u.y, v.x)
+}
+
 /// The unit direction the segment arrives at its end in (x for a segment with none).
 pub fn seg_end_tangent(s: &Seg2) -> Vec2 {
     match *s {
@@ -1509,6 +1538,52 @@ pub fn cut_leaves_line(corner: Vec2, far: Vec2, end: Vec2, other: Vec2) -> bool 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn freeform_departures_keep_distinct_directions_at_a_shared_endpoint() {
+        let cubic = |x: f64, y: f64| Seg2::Cubic {
+            p0: Vec2::ZERO,
+            p1: Vec2::new(x, y),
+            p2: Vec2::new(2.0 * x, 2.0 * y),
+            p3: Vec2::new(3.0 * x, 3.0 * y),
+        };
+        let along = cubic(1.0, 0.0);
+        let beside = cubic(1.0, 1e-7);
+        assert_eq!(seg_departure_cross(&along, &beside), Some(1));
+        assert_eq!(seg_departure_cross(&beside, &along), Some(-1));
+        assert_eq!(seg_departure_cross(&along, &cubic(2.0, 0.0)), Some(0));
+        // The cross-product terms overflow as doubles; their exact product signs do not.
+        assert_eq!(
+            seg_departure_cross(&cubic(1e200, 1e200), &cubic(1e200, 2e200)),
+            Some(1)
+        );
+        assert_eq!(seg_departure_cross(&cubic(1e-200, 0.0), &beside), None);
+        let conic = Seg2::Conic {
+            a: Vec2::ZERO,
+            apex: Vec2::new(1.0, 1e-7),
+            b: Vec2::new(2.0, 0.0),
+            w: 0.5,
+        };
+        let mut controls = [Vec2::ZERO; MAX_BEZIER_CTRL];
+        controls[1] = Vec2::new(1.0, -1e-7);
+        let bezier = Seg2::Bezier { n: 4, p: controls };
+        assert_eq!(seg_departure_cross(&along, &conic), Some(1));
+        assert_eq!(seg_departure_cross(&along, &bezier), Some(-1));
+        assert_eq!(seg_departure_cross(&along, &cubic(0.0, 0.0)), None);
+        assert_eq!(seg_departure_cross(&along, &cubic(f64::NAN, 0.0)), None);
+        let shifted = Seg2::Cubic {
+            p0: Vec2::new(0.0, 1e-8),
+            p1: Vec2::new(1.0, 1e-7),
+            p2: Vec2::new(2.0, 0.0),
+            p3: Vec2::new(3.0, 0.0),
+        };
+        assert_eq!(seg_departure_cross(&along, &shifted), None);
+        let line = Seg2::Line {
+            a: Vec2::ZERO,
+            b: Vec2::new(1.0, 1e-7),
+        };
+        assert_eq!(seg_departure_cross(&along, &line), None);
+    }
 
     /// A line 5 from a circle's centre touches a circle of radius 5 at the centre's foot, also
     /// with the radius a rounding error off, and misses or cuts one of radius 4.9 or 5.1.

@@ -1,0 +1,1 @@
+sketch: distinct free-form departures keep their clockwise order when their relative bend cannot cross them back, while held tangencies with different bends keep their curvature order (#39699)

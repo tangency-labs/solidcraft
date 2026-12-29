@@ -1,0 +1,1 @@
+sketch: split shared spline spans before cancelling boundaries at the endpoint allowance so a narrow internal region merges with its neighbours instead of remaining inside their union (#39699)

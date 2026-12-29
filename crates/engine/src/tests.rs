@@ -3540,6 +3540,7 @@ mod sphere_lens;
 mod spindle_torus_flag_saved;
 mod spiral_join;
 mod spline_corner_side_saved;
+mod spline_drawn_twice_saved;
 mod split_copies;
 mod split_openings_shelled_saved;
 mod square_bar_ball_corners_saved;
