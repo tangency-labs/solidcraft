@@ -1,0 +1,1 @@
+blend: every edge of a flat face with a curved edge (a slab ending in an arc) blended at half its width builds with the face gone where it was refused, or reduced to a smaller size (#32838)
