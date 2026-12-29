@@ -11,7 +11,7 @@
       <string id="SUPPORTED_SolidCraft_0_51">SolidCraft 0.51 or later</string>
       <string id="SUPPORTED_SolidCraft_0_54">SolidCraft 0.54 or later</string>
       <string id="SUPPORTED_SolidCraft_0_70">SolidCraft 0.70 or later</string>
-      <string id="SUPPORTED_SolidCraft_0_77">SolidCraft 0.77 or later</string>
+      <string id="SUPPORTED_SolidCraft_0_78">SolidCraft 0.78 or later</string>
       <string id="CheckForUpdates">Check for updates</string>
       <string id="CheckForUpdates_Explain">Controls whether SolidCraft asks GitHub for the latest release at start and once a day.
 
