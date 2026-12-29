@@ -1073,6 +1073,21 @@ fn an_edit_face_keeps_the_face_s_directions_so_an_earlier_one_can_be_suppressed(
     skin_is(&mut s, &[low, high], false);
 }
 
+/// Deform in Form mode with every point past the end of the twist: a quarter turn of the whole net
+/// about Z, (x, y, z) to (-y, x, z), which Finish keeps as an Edit Face.
+#[test]
+fn form_mode_twists_the_whole_net() {
+    let mut s = Session::default();
+    skin(&mut s);
+    run(&mut s, "form.edit_face", json!({"face": [0, 0, 0], "body": "Skin", "freeform": true}));
+    run(&mut s, "form.prototype.deform", json!({"type": "twist", "axis": 2, "from": -20, "to": -10, "angle": 90}));
+    run(&mut s, "form.prototype.commit", json!({}));
+    assert!(s.doc.features.iter().any(|f| matches!(f.kind, solidcraft_doc::FeatureKind::EditFace { .. })));
+    let low = vec![[0.0, 0.0, 0.0], [-10.0, 10.0, 0.0], [10.0, 20.0, 0.0], [0.0, 30.0, 0.0]];
+    let high = vec![[-5.0, 0.0, 30.0], [3.0, 10.0, 30.0], [-7.0, 20.0, 30.0], [0.0, 30.0, 30.0]];
+    skin_is(&mut s, &[low, high], false);
+}
+
 /// #36719: a move given as an expression keeps its lofted face's u, v, and sense too, as it is made
 /// and as its parameter changes: point (1, 1), (10, -3, 30), goes 2 x `lift` along y.
 #[test]

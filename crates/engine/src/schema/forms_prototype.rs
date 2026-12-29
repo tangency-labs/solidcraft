@@ -574,6 +574,56 @@ pub struct InterpolateReply {
     /// The largest distance left between the surface and one of the points (mm), at most 1e-6.
     pub deviation: f64,
 }
+/// How Deform changes the Form along its axis.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum DeformType {
+    /// Turns the points about the axis, by more the farther along it they lie.
+    Twist,
+}
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Deform {
+    /// `twist`.
+    #[serde(rename = "type")]
+    pub kind: DeformType,
+    /// The points to move; every point when empty.
+    #[serde(default)]
+    pub vertices: Vec<usize>,
+    /// One of the Form's own axes through its origin: 0 (X), 1 (Y), 2 (Z). Give this or `line`.
+    pub axis: Option<usize>,
+    /// Any other axis: X, Y or Z of the active component, a construction axis by name,
+    /// {origin?, dir} in design coordinates, or a straight or circular edge or round face picked
+    /// on a body.
+    pub line: Option<super::types::AxisLine>,
+    /// Where the change begins: mm along the axis from its origin. Nothing before it moves.
+    /// Omitted: the lower end of the points along the axis, or the mirror plane where one stands
+    /// across the axis between them; for points below that plane their upper end. Points at one
+    /// place on the axis take the range of the whole Form, which runs towards them.
+    pub from: Option<f64>,
+    /// Where the change is complete; everything past it goes on rigidly. Below `from`, the change
+    /// grows the other way along the axis. Omitted: the other end of the points.
+    pub to: Option<f64>,
+    /// Twist: degrees reached at `to`, right-handed about the axis's direction. It grows evenly
+    /// from 0 at `from`.
+    #[serde(default)]
+    pub angle: f64,
+    /// Control points unless `surface` is given.
+    #[serde(default = "control_points")]
+    pub points: ProjectionPoints,
+}
+/// What Deform did: `deform` in the reply of `form.prototype.deform` and of its preview.
+#[derive(Clone, Debug, PartialEq, Serialize, JsonSchema)]
+pub struct DeformReply {
+    /// Where the change begins (mm along the axis from its origin), as given or found.
+    pub from: f64,
+    /// Where it is complete (mm).
+    pub to: f64,
+    /// How many points moved, symmetry partners among them.
+    pub moved: usize,
+    /// How many of the points are frozen: they stay where they were.
+    pub held: usize,
+}
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct EditCurve {
@@ -830,6 +880,7 @@ pub struct ToolPreview {
     pub pull: Option<Pull>,
     pub smooth: Option<Smooth>,
     pub interpolate: Option<Interpolate>,
+    pub deform: Option<Deform>,
     pub edit_curve: Option<EditCurve>,
     pub make_symmetric: Option<MakeSymmetric>,
     pub make_circular: Option<MakeCircular>,
@@ -1031,6 +1082,10 @@ pub struct Reply {
     /// now passes through, how far they moved and what is left.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub interpolate: Option<InterpolateReply>,
+    /// What Deform did, in its own reply and in its preview's: its stretch of the axis and how many
+    /// points moved and stayed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub deform: Option<DeformReply>,
     /// The curve of Edit by Curve, in its own reply and in its preview's: its handles, the
     /// chain's points in order and the curve to draw.
     #[serde(skip_serializing_if = "Option::is_none")]

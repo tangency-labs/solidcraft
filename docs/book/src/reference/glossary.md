@@ -404,6 +404,21 @@ A letter designation that names a reference used in a geometrical tolerance spec
 - **Don't use:** construction plane (for the designation).
 - **For translators:** the letters identify the reference; they are not the reference geometry.
 
+### Deform
+
+A Form edit that changes the whole Form, or the selected points, along an axis: nothing before
+From, evenly more up to To, and rigidly on past it. Its one kind so far is *Twist*, which turns the
+points about the axis.
+
+- **In SolidCraft:** `form.prototype.deform` with `type` (`twist`), `axis` or `line`, `from`, `to`,
+  `angle`, `vertices` and `points`; the `deform` of its reply and of a
+  `form.prototype.tool.preview` reply (`from`, `to`, `moved`, `held`); **Deform** in the Forms
+  panel's alignment section.
+- **Don't use:** morph, warp; washout (what a twist gives a wing).
+- **Elsewhere:** twist deformer, simple deform.
+- **For translators:** a wanted change of shape by the user, not the bending of a part under load.
+  From and To are places along the axis.
+
 ### design
 
 The model that is open in SolidCraft: its timeline, components, bodies, sketches, parameters and

@@ -587,6 +587,51 @@ box with one face a side, a single corner moved by d already has an eighth of
 d in that pattern, so Interpolate without a selection is refused there: select
 the points to move, or add an edge loop.
 
+**Deform** in the same section twists the whole Form, or the selected points,
+about an axis in one step: a wing's washout, or a propeller blade. **Axis** is
+X, Y or Z of the Form or a construction axis. **From** and **To** are places
+along it in mm, measured from the axis's origin. Nothing before From turns,
+between From and To the turn grows evenly, and everything past To turns by all
+of it. **Angle** is that whole turn, reached at To, not a turn per length;
+positive is counter-clockwise seen against the axis's direction (right-handed).
+A To below From lets the turn grow the other way along the axis. The panel
+fills in From and To with the ends of the points it works on, and again when
+the axis or **Move control points** changes. Points at one place on the axis,
+like the row at a wing's tip, take the range of the whole Form, which runs
+towards them. The preview follows each field and Apply is one Undo step.
+
+An example: a wing of 80 mm span along X and 20 mm chord, twisted by 30 degrees
+from 0 to 40 mm. Half way out its section stands at 15 degrees, at the tip at
+30, where the trailing corner 10 mm behind the axis goes to 8.660 mm behind and
+5 mm above it. At From and To, where the exact twist has a kink, the Form
+rounds it off.
+
+With symmetry on, the points that move lead and their partners follow. A wing
+mirrored about its middle and twisted from the middle to one tip turns both
+tips the same way, so there the panel starts From at the mirror plane and lets
+To lie on the selected side. Start the range at the mirror plane: a From on the
+far side of it is refused where a point and its partner would get different
+turns. A twist that the symmetry cannot keep is refused and nothing changes:
+where a point and its partner would move to places that do not match, as on a
+fuselage mirrored left and right and twisted along its length, and where a
+point would leave the mirror plane or the axis. A Form with circular symmetry
+twists about its own axis only.
+
+**Move control points** is on when Deform opens. With it off the surface points
+land on the twist, those before From included, and SolidCraft solves for the
+control points that put them there, as it does for all points of a refined
+Form: 256 at once at most, fewer at a high display level. A refusal says how
+many points would move and how many would be held. A closed Form's surface ends
+inside its cage, so with control points its tip turns by a little less than
+Angle. With Move control points off it turns by all of it. Frozen points and
+the rim of a Form Surface stay, and the rim of a trim wall follows its edge.
+Soft selection is not used. Deform is refused when nothing moves, and with
+Match on: Match would put the rim back on its support at Finish, so detach it
+first. Scripts use `form.prototype.deform` with `type` (`twist`), `axis` or
+`line`, `from`, `to`, `angle` in degrees, `vertices` and `points`; the `deform`
+of its reply holds `from`, `to` and how many points `moved` and were `held`
+(frozen).
+
 **Edit by Curve** in the same section shapes a chain of cage edges with a
 curve: a sheer line, the outline of a canopy, a ring around a fuselage. Select
 edges that join end to end without branching, an open run or a closed ring (a
@@ -1200,6 +1245,7 @@ file pickers; their host UI supplies file paths. Useful entry points are:
 | `form.prototype.make_circular` | Repeat a cage around an axis and keep circular symmetry |
 | `form.prototype.pull` | Move Form points onto a CAD body, optionally an offset off it |
 | `form.prototype.interpolate` | Move Form points until the surface passes through where they are |
+| `form.prototype.deform` | Twist the whole Form or some of its points about an axis |
 | `form.prototype.edit_curve` | Move a chain of points with a curve through a few handles |
 | `form.prototype.freeze` | Freeze or unfreeze points so that edits leave them where they are |
 | `form.edit_face.move` | Move points of an open Edit Face by expressions that the feature keeps |

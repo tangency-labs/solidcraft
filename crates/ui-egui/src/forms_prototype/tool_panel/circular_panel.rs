@@ -18,9 +18,29 @@ pub(super) struct Inputs {
     /// The one Form point that was selected when the tool opened; its sector can be kept.
     pub(super) point: Option<usize>,
 }
+/// The construction axes to choose by name, each with its feature id.
+pub(super) fn named_axes(app: &SolveApp) -> Vec<(String, u64)> {
+    solidcraft_engine::view::construction_axes(&app.session).into_iter().map(|(feature, name, ..)| (name, feature)).collect()
+}
+/// The construction axis chosen in `names`, as a command's `line`.
+pub(super) fn named_line(app: &SolveApp, names: &[(String, u64)], name: usize) -> Result<serde_json::Value, String> {
+    let (name, feature) = names.get(name).ok_or_else(|| tr!(app, "forms.circular.axis_required").to_owned())?;
+    // A construction axis goes by its feature id: its name may be read as another feature's id.
+    Ok(json!(solidcraft_engine::Sel::pick_key(name, Some(*feature))))
+}
+/// The row for a construction axis by name, or that there is none to choose.
+pub(super) fn show_names(app: &SolveApp, ui: &mut egui::Ui, handle: &'static str, names: &[(String, u64)], name: &mut usize) {
+    if names.is_empty() {
+        ui.add(egui::Label::new(tr!(app, "forms.circular.axis_required")).wrap());
+        return;
+    }
+    let names: Vec<_> = names.iter().map(|(name, _)| name.as_str()).collect();
+    let r = crate::ui_kit::choice_row(ui, tr!(app, "ui.feature_kind.construction_axis"), handle, name, &names);
+    crate::scenario::publish_handle(handle, r.rect.center());
+}
 impl Inputs {
     pub(super) fn new(app: &SolveApp) -> Self {
-        let names = solidcraft_engine::view::construction_axes(&app.session).into_iter().map(|(feature, name, ..)| (name, feature)).collect();
+        let names = named_axes(app);
         let form = app.session.forms_prototype.as_ref();
         let (mut axis, mut sectors, mut current) = (2, 4, None);
         if let Some((origin, direction, count)) = form.and_then(|f| f.symmetry_axis()) {
@@ -52,11 +72,7 @@ pub(super) fn params(app: &SolveApp, state: &State) -> Result<serde_json::Value,
     match inputs.axis {
         0..=2 => given["axis"] = json!(inputs.axis),
         CURRENT => given["line"] = json!(inputs.current),
-        _ => {
-            let (name, feature) = inputs.names.get(inputs.name).ok_or_else(|| tr!(app, "forms.circular.axis_required").to_owned())?;
-            // A construction axis goes by its feature id: its name may be read as another feature's id.
-            given["line"] = json!(solidcraft_engine::Sel::pick_key(name, Some(*feature)));
-        }
+        _ => given["line"] = named_line(app, &inputs.names, inputs.name)?,
     }
     Ok(json!({"make_circular":given}))
 }
@@ -76,14 +92,7 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui, state: &mut State) {
     let r = crate::ui_kit::choice_row(ui, tr!(app, "ui.axis"), "forms_circular_axis", &mut inputs.axis, &axes);
     crate::scenario::publish_handle("forms_circular_axis", r.rect.center());
     if inputs.axis == NAMED {
-        if inputs.names.is_empty() {
-            ui.add(egui::Label::new(tr!(app, "forms.circular.axis_required")).wrap());
-        } else {
-            let names: Vec<_> = inputs.names.iter().map(|(name, _)| name.as_str()).collect();
-            let r =
-                crate::ui_kit::choice_row(ui, tr!(app, "ui.feature_kind.construction_axis"), "forms_circular_axis_name", &mut inputs.name, &names);
-            crate::scenario::publish_handle("forms_circular_axis_name", r.rect.center());
-        }
+        show_names(app, ui, "forms_circular_axis_name", &inputs.names, &mut inputs.name);
     }
     crate::ui_kit::expr_row(ui, tr!(app, "forms.circular.sectors"), &mut inputs.sectors);
     let keeps = [tr!(app, "forms.circular.keep_average"), tr!(app, "forms.circular.keep_sector")];

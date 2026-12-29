@@ -7,7 +7,8 @@ use serde::{Deserialize, Serialize};
 use solidcraft_geom::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
 
-pub(super) const PARTNER_TOLERANCE: f64 = 2e-6;
+/// How far (mm) a control may lie from the image of its partner.
+pub const PARTNER_TOLERANCE: f64 = 2e-6;
 /// A direction this close to a coordinate axis is saved as that axis, so that the rounding of a
 /// placement or a scale does not creep into the file.
 const AXIS_NORMAL: f64 = 1e-12;

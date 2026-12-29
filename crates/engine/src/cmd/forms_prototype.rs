@@ -11,6 +11,9 @@ use solidcraft_geom::prelude::*;
 mod blend;
 #[cfg(test)]
 mod cage_check_tests;
+mod deform;
+#[cfg(test)]
+mod deform_tests;
 mod edit_curve;
 #[cfg(test)]
 mod edit_curve_tests;
@@ -25,12 +28,15 @@ mod refined_weld;
 mod revolve;
 mod weld_references;
 
+pub use deform::deform_stretch;
+
 const CREATE: TypedContract<params::Create> = TypedContract::new();
 const PARAMETERS: TypedContract<params::Parameters> = TypedContract::new();
 const PROJECT: TypedContract<params::Project> = TypedContract::new();
 const PULL: TypedContract<params::Pull> = TypedContract::new();
 const SMOOTH: TypedContract<params::Smooth> = TypedContract::new();
 const INTERPOLATE: TypedContract<params::Interpolate> = TypedContract::new();
+const DEFORM: TypedContract<params::Deform> = TypedContract::new();
 const EDIT_CURVE: TypedContract<params::EditCurve> = TypedContract::new();
 const SET: TypedContract<params::SetVertices> = TypedContract::new();
 const QUALITY: TypedContract<params::Quality> = TypedContract::new();
@@ -158,6 +164,9 @@ pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new("form.prototype.interpolate", "Interpolate Form", crate::checked!("form.prototype.interpolate", interpolate)).icon("edit")
         .noundo().doc_only().contract(&INTERPOLATE).output(output_schema_for::<params::Reply>)
         .params("vertices?: distinct indices, all points when empty. Moves these control points, and their symmetry partners, until the surface passes through where they are now, within 1e-6 mm; the other control points stay. Frozen points stay and are not solved for; a trim wall's rim is left out. The reply's interpolate gives points (solved for), held (frozen), moved, largest_move, before and deviation (mm). Any number of points on an unrefined Form, at most 256 on a refined one. Refused with Match, on a Form Surface (its guide points are on the surface), in Edit Face (its points are the control net of a CAD face), when the surface passes through the points already and when no points bring it through. One undoable edit."),
+    CommandSpec::new("form.prototype.deform", "Deform Form", crate::checked!("form.prototype.deform", deform::deform)).icon("edit")
+        .noundo().doc_only().contract(&DEFORM).output(output_schema_for::<params::Reply>)
+        .params("type: twist; axis: 0 (X), 1 (Y), 2 (Z) of the Form, or line: X/Y/Z, construction axis, {origin?, dir} or picked edge/round face; from?, to?: mm along the axis from its origin (the ends of the points, of the whole Form where these lie at one place, away from a mirror plane across the axis); angle?: degrees reached at to, right-handed about the axis (0); vertices?: distinct indices, all points when empty; points?: control|surface. Nothing turns before from, the angle grows evenly up to to, and everything past to turns by all of it; to below from grows the other way along the axis. Symmetry partners follow the points that move; refused where the symmetry cannot hold, when nothing moves and with Match on. Frozen points, the rim of a Form Surface and a trim wall's rim stay. The reply's deform gives from, to, moved and held (frozen). One undoable edit."),
     CommandSpec::new("form.prototype.edit_curve", "Edit Form by Curve", crate::checked!("form.prototype.edit_curve", edit_curve::edit_curve)).icon("edit")
         .noundo().doc_only().contract(&EDIT_CURVE).output(output_schema_for::<params::Reply>)
         .params("edges: [[a,b]] Form edges that join end to end into one chain, open or closed; handles?: 2..16 on an open chain, 3..16 on a closed one, at most the chain's points (5 open, 6 closed, fewer on a shorter chain); positions?: [[x,y,z]] mm, one per handle in the chain's order (the handles that bring the curve nearest the chain as it is); points?: surface|control; on_curve?: bool (false). The curve is the smooth spline through the handles; handle j has the place along the curve that chain point stations[j] has along the chain. Every chain point keeps its offset from the curve: it moves by as much as the curve has moved at its own place along the chain since it was fitted, so the fitted curve moves nothing; with on_curve the points go onto the curve there, which evens the chain out. The reply's edit_curve gives vertices (the chain in order), closed, handles, stations, curve (a polyline to draw) and held (frozen points and the rim of a Form Surface, which the curve does not move; a frozen point keeps its control point, and the surface there still follows the points moved beside it). Symmetry partners follow. A chain that is its own image under the Form's symmetry has handles that are images of each other: positions that are not meet at their mean, one at a point on the plane or axis goes onto it, and the handles are told as used; a chain that holds partners of its points without being its own image is refused. The handles of a chain that is its own image under the Form's symmetry: an even count where no point stays in place, a multiple of the sectors on a ring around the axis; omitted, the nearest count that has such places. One undoable edit; a chain that would not move is left as it is."),
@@ -315,6 +324,7 @@ fn tool_preview(s: &mut Session, p: &Value) -> Result<Value> {
         ("pull", args.pull.is_some(), pull::pull),
         ("smooth", args.smooth.is_some(), smooth),
         ("interpolate", args.interpolate.is_some(), interpolate),
+        ("deform", args.deform.is_some(), deform::deform),
         ("edit_curve", args.edit_curve.is_some(), edit_curve::edit_curve),
         ("make_symmetric", args.make_symmetric.is_some(), make_symmetric),
         ("make_circular", args.make_circular.is_some(), make_circular),
@@ -340,9 +350,9 @@ fn tool_preview(s: &mut Session, p: &Value) -> Result<Value> {
     next.symmetry_off = told["symmetry_off"] == true;
     let mut reply = next.inspect();
     // What Pull found (points that stay, the offset kept or not) is part of its preview too, and so
-    // are what Interpolate did, what a Weld within a distance joins and that Weld or Unweld turned
-    // symmetry off.
-    for key in ["pull", "interpolate", "weld", "symmetry_off"] {
+    // are what Interpolate and Deform did, what a Weld within a distance joins and that Weld or
+    // Unweld turned symmetry off.
+    for key in ["pull", "interpolate", "deform", "weld", "symmetry_off"] {
         if let Some(value) = told.get(key) {
             reply[key] = value.clone();
         }
@@ -1504,6 +1514,31 @@ fn symmetry_report(report: solidcraft_feature_forms::make_symmetric::Report) -> 
         "deviation": report.deviation,
     })
 }
+/// The axis of a Form tool as shown: one of the Form's own (`axis`), or `line`.
+fn shown_axis(
+    s: &Session,
+    axis: Option<usize>,
+    line: Option<&crate::schema::types::AxisLine>,
+    cmd: &str,
+) -> Result<(solidcraft_kernel::api::Vec3, solidcraft_kernel::api::Vec3)> {
+    match (axis, line) {
+        (Some(axis), None) => s.forms_prototype.as_ref().ok_or_else(|| EngineError::Other("create a Form first".into()))?.own_axis(axis),
+        (None, Some(line)) => {
+            // The origin of {origin, dir} may be length expressions, read with the design's parameters.
+            let (origin, direction, _, _) = super::features::axis_line_exprs(s, &json!({ "axis": line.0 }), cmd)?;
+            let origin = s.doc.eval_point(&origin).map_err(|e| EngineError::Other(e.to_string()))?;
+            // X, Y and Z are the active component's axes where it is shown, as its origin planes
+            // are for Make Symmetric. Any other axis comes back where it is shown already.
+            if line.0.as_str().is_some_and(|name| ["x", "y", "z"].iter().any(|own| name.eq_ignore_ascii_case(own))) {
+                let frame = super::features::shown_frame(s, s.active_component);
+                Ok((crate::doc::apply_point(&frame, origin), crate::doc::apply_vector(&frame, direction)))
+            } else {
+                Ok((origin, direction))
+            }
+        }
+        _ => Err(EngineError::Other("give exactly one of axis or line".into())),
+    }
+}
 fn make_circular(s: &mut Session, p: &Value) -> Result<Value> {
     keeps_net(s)?;
     use solidcraft_feature_forms::make_symmetric::CircularKeep;
@@ -1515,23 +1550,7 @@ fn make_circular(s: &mut Session, p: &Value) -> Result<Value> {
             format!("`sectors` must be a whole number from 2 to {max}, not {}", args.sectors),
         ));
     }
-    let (origin, direction) = match (args.axis, &args.line) {
-        (Some(axis), None) => form(s)?.own_axis(axis)?,
-        (None, Some(line)) => {
-            // The origin of {origin, dir} may be length expressions, read with the design's parameters.
-            let (origin, direction, _, _) = super::features::axis_line_exprs(s, &json!({ "axis": line.0 }), "form.prototype.make_circular")?;
-            let origin = s.doc.eval_point(&origin).map_err(|e| EngineError::Other(e.to_string()))?;
-            // X, Y and Z are the active component's axes where it is shown, as its origin planes
-            // are for Make Symmetric. Any other axis comes back where it is shown already.
-            if line.0.as_str().is_some_and(|name| ["x", "y", "z"].iter().any(|own| name.eq_ignore_ascii_case(own))) {
-                let frame = super::features::shown_frame(s, s.active_component);
-                (crate::doc::apply_point(&frame, origin), crate::doc::apply_vector(&frame, direction))
-            } else {
-                (origin, direction)
-            }
-        }
-        _ => return Err(EngineError::Other("give exactly one of axis or line".into())),
-    };
+    let (origin, direction) = shown_axis(s, args.axis, args.line.as_ref(), "form.prototype.make_circular")?;
     let keep = match (args.keep, args.sector_point) {
         (params::CircularKeep::Average, None) => CircularKeep::Average,
         (params::CircularKeep::Sector, Some(point)) => CircularKeep::Sector(point),

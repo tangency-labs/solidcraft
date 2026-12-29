@@ -481,6 +481,13 @@ form.edit_face.move .by<PointExpr3>.x LengthExpr
 form.edit_face.move .by<PointExpr3>.y LengthExpr
 form.edit_face.move .by<PointExpr3>.z LengthExpr
 form.edit_face.move .by<PointExpr3>[] LengthExpr
+form.prototype.deform .line<AxisLine>.edge Point3
+form.prototype.deform .line<AxisLine>.face Point3
+form.prototype.deform .line<AxisLine>.origin PointExpr3
+form.prototype.deform .line<AxisLine>.origin<PointExpr3>.x LengthExpr
+form.prototype.deform .line<AxisLine>.origin<PointExpr3>.y LengthExpr
+form.prototype.deform .line<AxisLine>.origin<PointExpr3>.z LengthExpr
+form.prototype.deform .line<AxisLine>.origin<PointExpr3>[] LengthExpr
 form.prototype.make_circular .line<AxisLine>.edge Point3
 form.prototype.make_circular .line<AxisLine>.face Point3
 form.prototype.make_circular .line<AxisLine>.origin PointExpr3
@@ -494,6 +501,13 @@ form.prototype.make_symmetric .plane<PlaneOrFace><Plane>.origin<PointExpr3>.x Le
 form.prototype.make_symmetric .plane<PlaneOrFace><Plane>.origin<PointExpr3>.y LengthExpr
 form.prototype.make_symmetric .plane<PlaneOrFace><Plane>.origin<PointExpr3>.z LengthExpr
 form.prototype.make_symmetric .plane<PlaneOrFace><Plane>.origin<PointExpr3>[] LengthExpr
+form.prototype.tool.preview .deform<Deform>.line<AxisLine>.edge Point3
+form.prototype.tool.preview .deform<Deform>.line<AxisLine>.face Point3
+form.prototype.tool.preview .deform<Deform>.line<AxisLine>.origin PointExpr3
+form.prototype.tool.preview .deform<Deform>.line<AxisLine>.origin<PointExpr3>.x LengthExpr
+form.prototype.tool.preview .deform<Deform>.line<AxisLine>.origin<PointExpr3>.y LengthExpr
+form.prototype.tool.preview .deform<Deform>.line<AxisLine>.origin<PointExpr3>.z LengthExpr
+form.prototype.tool.preview .deform<Deform>.line<AxisLine>.origin<PointExpr3>[] LengthExpr
 form.prototype.tool.preview .make_circular<MakeCircular>.line<AxisLine>.edge Point3
 form.prototype.tool.preview .make_circular<MakeCircular>.line<AxisLine>.face Point3
 form.prototype.tool.preview .make_circular<MakeCircular>.line<AxisLine>.origin PointExpr3

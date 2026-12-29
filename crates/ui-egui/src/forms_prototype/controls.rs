@@ -645,10 +645,11 @@ pub(super) fn project(app: &mut SolveApp, ui: &mut egui::Ui) {
             }
         }
     });
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         for (label, handle, mode) in [
             (tr!(app, "forms.pull.pull_button"), "forms_pull", tool_panel::Mode::Pull),
             (tr!(app, "forms.interpolate.interpolate"), "forms_interpolate", tool_panel::Mode::Interpolate),
+            (tr!(app, "forms.deform.deform"), "forms_deform", tool_panel::Mode::Deform),
         ] {
             let r = crate::ui_kit::button(ui, label, crate::ui_kit::Button::Normal);
             crate::scenario::publish_handle(handle, r.rect.center());
