@@ -106,8 +106,8 @@ class Grading(unittest.TestCase):
         self.assertEqual(compare.graded({"status": "fail", "checks": [centre]}, "c")["verdict"], compare.WRONG)
 
     def test_a_chamfer_may_be_measured_along_the_curved_face(self):
-        self.assertAlmostEqual(compare.ALONG["cov-fillet-section-chamfer-pipe-on-plate-2"], 40264.3299, places=3)
-        self.assertAlmostEqual(compare.ALONG["851-chamfer-knife-edge-tip-5"], 9581.5296, places=3)
+        self.assertAlmostEqual(compare.ALSO_RIGHT["cov-fillet-section-chamfer-pipe-on-plate-2"], 40264.3299, places=3)
+        self.assertAlmostEqual(compare.ALSO_RIGHT["851-chamfer-knife-edge-tip-5"], 9581.5296, places=3)
 
         def answer(volume):
             check = {"check": "volume_mm3", "got": volume, "want": 9581.494715888108, "ok": abs(volume - 9581.494715888108) < 1e-3}
@@ -119,6 +119,22 @@ class Grading(unittest.TestCase):
         again = compare.graded(within["raw"], "851-chamfer-knife-edge-tip-5")
         self.assertEqual(compare.finding(answer(9581.4947159), again), "as good", "the case's own tolerance lets it pass")
         self.assertEqual(compare.finding(answer(9581.4947159), answer(9581.6)), "wrong shape")
+
+    def test_the_other_rules_and_the_settings_a_case_leaves_out(self):
+        over = parts.simpson(lambda t: 2 * math.sqrt(64 - (7 + t) ** 2) * t, 0, 1)
+        self.assertAlmostEqual(compare.ALSO_RIGHT["4055-chamfer-bar-edge-over-joined-pin"], 1920 * math.pi + 29550 + over, places=4)
+        # Cut off at the floor, a chamfer is 5.5 - u wide at the depth u, down to 5, with a mitre at each corner.
+        cut = parts.simpson(lambda u: 100 * (5.5 - u) + 4 * (5.5 - u) ** 2, 0, 5)
+        self.assertAlmostEqual(compare.ALSO_RIGHT["every-chamfer-pocket-rim-5-5-past-the-floor"], 21000 - cut, places=6)
+        with tempfile.TemporaryDirectory() as d:
+            case = Path(d) / "g" / "c"
+            case.mkdir(parents=True)
+            (case / "recipe.json").write_text(json.dumps({"commands": [{"command": "solid.box", "params": {"length": 1}}, {"command": "solid.fillet", "params": {"radius": 2}}]}))
+            (case / "expected.json").write_text(json.dumps({"volume_mm3": 5}))
+            copy = compare.stated(case, {"overflow": "roll_past"}, Path(d) / "out")
+            steps = json.loads((copy / "recipe.json").read_text())["commands"]
+            self.assertEqual([s["params"] for s in steps], [{"length": 1}, {"radius": 2, "overflow": "roll_past"}])
+            self.assertEqual(json.loads((copy / "expected.json").read_text()), {"volume_mm3": 5})
 
     def test_a_refusal_expected_but_built(self):
         self.assertEqual(compare.verdict({"status": "fail", "error": "succeeded where the case expects a refusal"})[0], compare.BUILT)

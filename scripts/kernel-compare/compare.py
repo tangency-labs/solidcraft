@@ -24,8 +24,9 @@ a millionth. That last list is also where a feature in the wrong place shows, if
 Some older cases expect a refusal, or a smaller radius, where a round or chamfer on outside edges runs
 over its neighbours. That builds now, so these are graded by the volume worked out for the whole round
 (OVERFLOW). Two of them, "reduce-fit", used to accept a smaller radius: a build that still reduces is wrong
-here. A round in an inside corner that runs past its faces is still to be refused. A chamfer's distance on a
-curved face may be measured straight or along the face (ALONG): both volumes are accepted.
+here. A round in an inside corner that runs past its faces is still to be refused. Where two rules are as
+good, such as a chamfer's distance measured straight or along a curved face, both volumes are accepted
+(ALSO_RIGHT). Three cases mean a setting that they don't name, and get it by name on both builds (STATED).
 A body that cannot be shown (no display mesh) is a wrong shape.
 
 A CASE may also be a saved design (.sc), or a folder of them. Both builds open it and rebuild it from its
@@ -78,13 +79,24 @@ def _tip(d):
     return 10 * (21 * (41.166666666666664 + 21) - math.pi * 21**2 / 4 - (d * 21 * (1 - math.cos(d / 21)) / 2 - 21**2 / 2 * (d / 21 - math.sin(d / 21))))
 
 
-# The volume with the chamfer's distance measured along the curved face, a turn of d/R, where the case has it straight.
-ALONG = {
+# The volume by another rule that is as good, next to the case's own: a chamfer's distance measured along the curved face, a
+# turn of d/R, where the case has it straight; what lies on a pin left standing on it; nothing cut below a pocket's floor.
+ALSO_RIGHT = {
     # The pipe R10 dips 4 into the plate: the edge is at (8, -6) from its axis. 60 long.
     "cov-fillet-section-chamfer-pipe-on-plate-2": 24000 + 60 * (100 * math.pi - (100 * math.acos(0.6) - 48) + _along(2, 10, math.atan2(-6, 8))),
     "851-chamfer-knife-edge-tip-5": _tip(5),
     "851-chamfer-knife-edge-tip-2-box-less-cylinder": _tip(2),
     "851-chamfer-knife-edge-tip-2-sketched": _tip(2),
+    # The chamfer reaches 1 in over the pin R8: 2 sqrt(64 - y^2) (y - 7) dy from 7 to 8 stays.
+    "4055-chamfer-bar-edge-over-joined-pin": 1920 * math.pi + 29550 + 2 / 3 * 15**1.5 - 7 * (64 * math.acos(7 / 8) - 7 * math.sqrt(15)),
+    # The pocket is 5 deep, the chamfer 5.5: the groove 0.5 deep round the floor's 100 mm of edge stays.
+    "every-chamfer-pocket-rim-5-5-past-the-floor": 21000 - 50 * 5.5**2 - 4 / 3 * 5.5**3 + 50 * 0.5**2 + 4 / 3 * 0.5**3,
+}
+# Cases whose volume needs a setting that they leave to the default, which the builds may choose differently: said to both.
+STATED = {
+    "3435-fillet-larger-than-top-ring": {"overflow": "roll_past"},
+    "1080-fillet-sloped-basin-1-mm-rim-r4": {"overflow": "roll_past"},
+    "012-variable-into-rounded-corner": {"tangent_chain": False},
 }
 RIGHT, WRONG, REFUSED, CRASHED, LATE, NOT_RUN = "right", "wrong", "refused", "crashed", "timed out", "not run"
 OPENS_DIFFERENTLY = "saved design comes out differently"
@@ -155,6 +167,17 @@ def by_volume(case, volume, folder):
     return copy
 
 
+def stated(case, params, folder):
+    """A copy of the case in `folder` whose last command names these settings."""
+    copy = Path(folder) / case.parent.name / case.name
+    copy.mkdir(parents=True)
+    steps = commands(case)
+    steps[-1] = {**steps[-1], "params": {**steps[-1]["params"], **params}}
+    (copy / "recipe.json").write_text(json.dumps({"commands": steps}), encoding="utf-8")
+    (copy / "expected.json").write_text((case / "expected.json").read_text(encoding="utf-8"), encoding="utf-8")
+    return copy
+
+
 def verdict(r):
     """One graded case as (verdict, why)."""
     status, error = r.get("status"), r.get("error") or ""
@@ -194,17 +217,17 @@ def graded(r, name):
     own, along = r, False
     if r.get("checks") is not None:
         checks = [c for c in r["checks"] if not (c.get("check") == "center_of_mass" and r.get("centre_added"))]
-        if name in ALONG:
+        if name in ALSO_RIGHT:
             for i, c in enumerate(checks):
-                off = abs(c["got"] - ALONG[name]) if c.get("check") == "volume_mm3" else math.inf
-                if off <= SAME_VOLUME * ALONG[name] and isinstance(c.get("want"), float) and off < abs(c["got"] - c["want"]):
+                off = abs(c["got"] - ALSO_RIGHT[name]) if c.get("check") == "volume_mm3" else math.inf
+                if off <= SAME_VOLUME * ALSO_RIGHT[name] and isinstance(c.get("want"), float) and off < abs(c["got"] - c["want"]):
                     checks[i], along = {**c, "ok": True}, True
         own = {**r, "checks": checks}
     v, why = verdict(own)
     m = r.get("measured") or {}
     said = r.get("refused_with") or (r.get("error") or "" if v == REFUSED else "")
     step = re.match(r"step (\d+) ", said)
-    return {"verdict": v, "why": why, "seconds": r.get("seconds"), **{k: m.get(k) for k in ("volume_mm3", "area_mm2", "body_count")}, "centre": centre, "along": along,
+    return {"verdict": v, "why": why, "seconds": r.get("seconds"), **{k: m.get(k) for k in ("volume_mm3", "area_mm2", "body_count")}, "centre": centre, "other_rule": along,
             "refuses": bool(r.get("refused_with")), "step": int(step[1]) if step else None, "unsupported": "not supported yet" in said or "unported" in said,
             "mesh": r.get("mesh"), "kernel": r.get("kernel"), "fallbacks": r.get("fallbacks") or {}, "raw": r}
 
@@ -348,8 +371,8 @@ def mesh_opened(old, new):
 
 def moved(old, new):
     """How the measures of a part differ between the builds, or an empty text. Zero is a measure like any other."""
-    if old.get("along") != new.get("along"):
-        return ""  # Two accepted ways to measure the chamfer.
+    if old.get("other_rule") != new.get("other_rule"):
+        return ""  # Two rules, both accepted.
     size = math.sqrt(max(old.get("area_mm2") or 0, new.get("area_mm2") or 0))
     for k, what, noise in (("body_count", "bodies", 0), ("volume_mm3", "volume", 1e-12 * size**3), ("area_mm2", "area", 1e-12 * size**2)):
         a, b = old.get(k), new.get(k)
@@ -413,6 +436,9 @@ def one(case, clis, timeout):
         with tempfile.TemporaryDirectory(prefix="kernel-compare-case-") as folder:
             r = one_as_given(by_volume(case, OVERFLOW[case.name], folder), clis, timeout)
         return {**r, "path": str(case), "outdated": True}
+    if case.name in STATED:
+        with tempfile.TemporaryDirectory(prefix="kernel-compare-case-") as folder:
+            return {**one_as_given(stated(case, STATED[case.name], folder), clis, timeout), "path": str(case)}
     return one_as_given(case, clis, timeout)
 
 
