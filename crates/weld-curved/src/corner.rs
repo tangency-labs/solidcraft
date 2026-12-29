@@ -341,7 +341,7 @@ mod tests {
                         assert!(!inside(&post, p) && !inside(&seat, p));
                     }
                     for part in [&post, &seat] {
-                        let shared = solidcraft_kernel::boolean(body, part, BoolOp::Intersect).ok().flatten();
+                        let shared = solidcraft_kernel::boolean(body, part, BoolOp::Intersect).unwrap_or_else(|e| panic!("{what}: {e}"));
                         let v = shared.map_or(0.0, |b| b.volume_at(1e-6).unwrap());
                         assert!(v < 1e-2, "{what}: {v} mm3 in a part");
                     }

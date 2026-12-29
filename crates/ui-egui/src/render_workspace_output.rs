@@ -196,13 +196,18 @@ pub(super) fn confirmation(app: &mut SolveApp, ctx: &egui::Context) {
     let primary = (if removing { tr!(app, "render.stage_panels.remove_shot") } else { tr!(app, "render.save_continue") }).to_string();
     let discard = tr!(app, "render.discard_continue").to_string();
     let message = (if removing { tr!(app, "render.shot_remove_help") } else { tr!(app, "render.draft_confirm_help") }).to_string();
-    let (closed, answer) = ui_kit::Confirm::new(egui::Id::unique("render_pending_shot"), if removing { "delete" } else { "save" }, &title)
+    let mut confirm = ui_kit::Confirm::new(egui::Id::unique("render_pending_shot"), if removing { "delete" } else { "save" }, &title)
         .tone(if removing { ui_kit::Tone::Danger } else { ui_kit::Tone::Warning })
         .actions(&primary, &keep, (!removing).then_some(discard.as_str()))
-        .selected(ui_kit::Action::Cancel)
-        .show(ctx, removing || setups::snapshot(app).is_ok(), |ui| {
-            ui_kit::text(ui, &message, ui_kit::Text::Inline);
-        });
+        .selected(ui_kit::Action::Cancel);
+    // Reserve room for all three translated choices. Window::surface
+    // caps the card at the available viewport width.
+    if !removing {
+        confirm.window = confirm.window.cards(2.5);
+    }
+    let (closed, answer) = confirm.show(ctx, removing || setups::snapshot(app).is_ok(), |ui| {
+        ui_kit::text(ui, &message, ui_kit::Text::Report("render-pending-shot", false));
+    });
     if closed || answer == ui_kit::Action::Cancel {
         app.render_workspace.view.inspector.pending = None;
         return;

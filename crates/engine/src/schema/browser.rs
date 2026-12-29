@@ -2087,7 +2087,7 @@ impl<'de> Deserialize<'de> for ViewApplyParams {
         } else if let Some(keys) = value.as_object_mut() {
             keys.remove("view");
         }
-        serde_path_to_error::deserialize(&value).map(ViewApplyParams).map_err(|e| D::Error::custom(located(&e)))
+        super::path_de::deserialize_value(&value).map(ViewApplyParams).map_err(|e| D::Error::custom(located(&e)))
     }
 }
 

@@ -53,6 +53,7 @@ mod arrow_side;
 mod behind;
 mod bends;
 mod beside;
+mod between_openings;
 mod blended_run;
 mod box_corner;
 mod broken_ring;
@@ -8732,6 +8733,8 @@ fn fillet_side_built(
     let mut quick_bodies: Vec<Body> = Vec::new();
     // (how many picks made no prism, where the prisms are only the fallback)
     let mut quick_left: Option<usize> = None;
+    // (how much smaller than asked each of the prisms kept to fall back on is made)
+    let mut own_shares: Vec<(FilletPick, f64)> = Vec::new();
     // (the picks that made none, the smallest share of the size the prisms made at a sheet's
     // thickness kept, and how many picks named no joint)
     let (mut undone, mut quick_share, mut unread): (Vec<FilletPick>, f64, usize) = (Vec::new(), 1.0, skipped);
@@ -8817,6 +8820,12 @@ fn fillet_side_built(
                     return Some((bead, k));
                 }
                 if let Some(body) = quick_fillet(pick, parts, size, face, run_out) {
+                    return Some((body, 1.0));
+                }
+                // (an opening at the joint's end, or beside another one under a toe: up to where the legs lie)
+                if run_out.is_none()
+                    && let Some(body) = between_openings::laid(pick, parts, size, face)
+                {
                     return Some((body, 1.0));
                 }
                 // (round the inside of a bend tighter than the leg: its section up to the bend's axis, W351)
@@ -8932,8 +8941,15 @@ fn fillet_side_built(
                         .map(WeldNotice::Fillet)
                 })
                 .collect();
+            let stopped = told_direct.iter().any(|n| matches!(n, WeldNotice::Fillet(crate::weld_fillet::FilletNotice::StopsAtGap { .. })));
             // a hole under a toe (#24180 W19 item 2), told as the general builder tells it
             let holes = |made: &[Option<(Body, f64)>]| -> Vec<WeldNotice> {
+                // (the kernel reads the whole joint: it tells a hole that a bead stops short of, and none beside
+                // an opening in the joint's own line; so it is asked only for the joints not read here)
+                let read = |(pick, made): (&FilletPick, &Option<(Body, f64)>)| {
+                    made.as_ref().filter(|_| stopped).and_then(|(_, k)| between_openings::under_toes(pick, parts, scaled(*k), face))
+                };
+                let under: Vec<Option<Vec<usize>>> = quick_picks.iter().zip(made).map(read).collect();
                 // the joints' own parts only (`used`), not every part of the model
                 let mut used: Vec<usize> = Vec::new();
                 let mut local = |part: usize| match used.iter().position(|&u| u == part) {
@@ -8947,6 +8963,7 @@ fn fillet_side_built(
                     .iter()
                     .zip(made)
                     .enumerate()
+                    .filter(|(i, _)| under[*i].is_none())
                     .filter_map(|(i, (pick, made))| {
                         let size = scaled(made.as_ref()?.1);
                         let (_, on) = joint_faces(pick, parts)?;
@@ -8955,13 +8972,17 @@ fn fillet_side_built(
                     .collect();
                 let bodies: Vec<&Body> = used.iter().map(|&i| parts[i].1).collect();
                 let named = |at: usize| used.get(at).map(|&i| parts[i].0.to_owned()).unwrap_or_default();
-                crate::weld_fillet::holes_told(&bodies, &joints, face)
+                let mut told: Vec<WeldNotice> = crate::weld_fillet::holes_told(&bodies, &joints, face)
                     .into_iter()
                     .map(|n| match n {
                         crate::weld_fillet::FilletNotice::HoleUnderToe { joint, part } => WeldNotice::HoleUnderToe { joint, part: named(part) },
                         n => WeldNotice::Fillet(n),
                     })
-                    .collect()
+                    .collect();
+                for (i, under) in under.into_iter().enumerate() {
+                    told.extend(under.into_iter().flatten().map(|part| WeldNotice::HoleUnderToe { joint: i + 1, part: parts[part].0.to_owned() }));
+                }
+                told
             };
             drop(concavity_span);
             if let Some(boxed) = boxed {
@@ -9038,6 +9059,9 @@ fn fillet_side_built(
                 met = prisms.into_iter().cloned().collect();
             }
             let mixed = !shaped_lying && !far && !meet && made.iter().any(Option::is_some) && made.iter().any(Option::is_none);
+            if meet || mixed {
+                own_shares = quick_picks.iter().zip(&made).filter_map(|(pick, made)| Some((*pick, made.as_ref()?.1))).collect();
+            }
             if crossed || mixed {
                 told_prisms = short.iter().chain(&told_direct).filter(|n| !matches!(n, WeldNotice::PathLength { .. })).cloned().collect();
             }
@@ -9069,12 +9093,14 @@ fn fillet_side_built(
                 crate::weld_fillet::note_direct(parts, joints);
                 quick_bodies = done.into_iter().filter_map(|(_, made)| made.map(|(body, _)| body)).collect();
                 let mut notices = short;
-                notices.extend(holed);
+                // (a hole a bead runs on over beside a gap it stops at: after the gap, as the general builder)
+                let (first, then) = if stopped { (Vec::new(), holed) } else { (holed, Vec::new()) };
+                notices.extend(first);
                 // (FJ04; beside a pick that names no joint they are in `told_direct`, and joints left to another builder have its own)
                 if gone == 0 && !shaped_lying {
                     notices.extend(stops);
                 }
-                notices.extend(told_direct);
+                notices.extend(told_direct.into_iter().chain(then));
                 if share < 1.0 {
                     notices.push(WeldNotice::SizeReduced { share });
                 }
@@ -9444,9 +9470,18 @@ fn fillet_side_built(
     }
     // a deep penetration's roots under prisms that have none yet: the ones kept to fall back on
     let unrooted = quick_left.is_some() || !met.is_empty();
-    let rooted = |picks: &[FilletPick], bodies: Vec<Body>, notices: &mut Vec<WeldNotice>| {
+    let rooted = |picks: &[FilletPick], shares: &[(FilletPick, f64)], bodies: Vec<Body>, notices: &mut Vec<WeldNotice>| {
         let Some(&deep) = s.size.get("s") else { return bodies };
-        let (fused, told) = with_fused_roots(picks, parts, bodies, size, face, deep, false);
+        // (each at the size its bead is made)
+        let made = |pick: &FilletPick| {
+            let k = shares.iter().find(|(p, _)| p == pick).map_or(1.0, |(_, k)| *k);
+            match size {
+                FilletSize::Legs(legs) => FilletSize::Legs(legs.map(|z| z * k)),
+                FilletSize::Throat(a) => FilletSize::Throat(a * k),
+            }
+        };
+        let roots = picks.iter().map(|pick| FusedRoot::of(pick, parts, made(pick), face, deep)).collect();
+        let (fused, told) = with_roots(roots, parts, bodies, false);
         notices.extend(told);
         fused
     };
@@ -9460,10 +9495,11 @@ fn fillet_side_built(
         let cut_back: Option<Vec<(Body, f64)>> = undone.iter().map(stopped).collect();
         if let Some(cut_back) = cut_back {
             let quick_share = cut_back.iter().map(|(_, k)| *k).fold(quick_share, f64::min);
+            own_shares.extend(undone.iter().copied().zip(cut_back.iter().map(|(_, k)| *k)));
             let cut_back = cut_back.into_iter().map(|(bead, _)| bead);
             let mut bodies: Vec<Body> = quick_bodies.into_iter().chain(met).chain(cut_back).collect();
             let mut notices = Vec::new();
-            bodies = rooted(if unrooted { &joints_asked } else { &undone }, bodies, &mut notices);
+            bodies = rooted(if unrooted { &joints_asked } else { &undone }, &own_shares, bodies, &mut notices);
             if quick_share < 1.0 {
                 notices.push(WeldNotice::SizeReduced { share: quick_share });
             }
@@ -9558,7 +9594,7 @@ fn fillet_side_built(
         }
         notices.extend(lying_told);
         lying::sizes_told(&mut notices, &lying_sizes, parts, fillet_leg(s).unwrap_or(0.0));
-        let bodies = if unrooted { rooted(&joints_asked, quick_bodies, &mut notices) } else { quick_bodies };
+        let bodies = if unrooted { rooted(&joints_asked, &own_shares, quick_bodies, &mut notices) } else { quick_bodies };
         return Ok((BuiltWeld { bodies, notices }, None));
     }
     // runs meeting at a corner the general builder refuses: their prisms, square-ended, as before
@@ -9574,7 +9610,7 @@ fn fillet_side_built(
     if built.is_err() && !met.is_empty() {
         // (`unread`: a joint that builder had left out before it gave up has its prism here)
         let mut notices = if unread + met_left > 0 { vec![WeldNotice::PicksSkipped { count: unread + met_left }] } else { Vec::new() };
-        let bodies = rooted(&joints_asked, met, &mut notices);
+        let bodies = rooted(&joints_asked, &own_shares, met, &mut notices);
         notices.push(WeldNotice::Curved(CORNER_OPEN.to_owned()));
         return Ok((BuiltWeld { bodies, notices }, None));
     }
@@ -11580,22 +11616,20 @@ fn straight_corner(
         .filter(|c| c.runs.len() == 1 && (cut_back || (c.from <= c.ends[0] && c.to >= c.ends[1])))
 }
 
-/// [`straight_corner`], openings in its joint and all: in as many stretches as they leave (its `runs`).
-fn corner_with_openings(
-    pair: [[f64; 3]; 2],
-    on: [(usize, usize, [f64; 3]); 2],
-    parts: &[(&str, &Body)],
-    size: FilletSize,
-    face: FilletFace,
-    run_out: Option<f64>,
-    cut_back: bool,
-) -> Option<StraightCorner> {
+/// The line a straight corner of two flat faces runs on: a point of it, its direction, the way out from it
+/// on each face, how far along it both faces reach, and the sides that lean in over it there.
+struct CornerLine {
+    root: [f64; 3],
+    along: [f64; 3],
+    ways: [[f64; 3]; 2],
+    ends: [f64; 2],
+    sides: Vec<direct::PlateSide>,
+}
+
+/// The [`CornerLine`] of the faces `on`, named by `pair`. `None` where they meet in no line.
+fn corner_line(pair: [[f64; 3]; 2], on: [(usize, usize, [f64; 3]); 2], parts: &[(&str, &Body)]) -> Option<CornerLine> {
     let body = |i: usize| parts[on[i].0].1;
     let touches = |i: usize, p: [f64; 3]| body(i).face_within(p.into(), TOUCH).ok().flatten().is_some();
-    let dip = match face {
-        FilletFace::Concave { depth } => depth,
-        _ => 0.0,
-    };
     let (na, nb) = (on[0].2, on[1].2);
     let along = vunit(cross(na, nb))?;
     let ta = vunit(vsub(nb, vscale(na, dot(na, nb))))?;
@@ -11605,12 +11639,6 @@ fn corner_with_openings(
         return None;
     }
     let root = vadd(pair[0], vscale(ta, dot(vsub(pair[1], pair[0]), nb) / slope));
-    let half = ((1.0 + dot(ta, tb)) / 2.0).max(0.0).sqrt();
-    let [z1, z2] = match size {
-        FilletSize::Legs(legs) => legs,
-        FilletSize::Throat(_) if half < 1e-6 => return None,
-        FilletSize::Throat(a) => [(a + dip) / half; 2],
-    };
     // how far along the corner each face has an edge lying in it
     let span = |i: usize| -> Option<(f64, f64)> {
         let face = on[i].1 as u32;
@@ -11676,6 +11704,31 @@ fn corner_with_openings(
     if to - from <= 0.1 {
         return None;
     }
+    Some(CornerLine { root, along, ways: [ta, tb], ends: [from, to], sides })
+}
+
+/// [`straight_corner`], openings in its joint and all: in as many stretches as they leave (its `runs`).
+fn corner_with_openings(
+    pair: [[f64; 3]; 2],
+    on: [(usize, usize, [f64; 3]); 2],
+    parts: &[(&str, &Body)],
+    size: FilletSize,
+    face: FilletFace,
+    run_out: Option<f64>,
+    cut_back: bool,
+) -> Option<StraightCorner> {
+    let body = |i: usize| parts[on[i].0].1;
+    let dip = match face {
+        FilletFace::Concave { depth } => depth,
+        _ => 0.0,
+    };
+    let CornerLine { root, along, ways: [ta, tb], ends: [from, to], sides } = corner_line(pair, on, parts)?;
+    let half = ((1.0 + dot(ta, tb)) / 2.0).max(0.0).sqrt();
+    let [z1, z2] = match size {
+        FilletSize::Legs(legs) => legs,
+        FilletSize::Throat(_) if half < 1e-6 => return None,
+        FilletSize::Throat(a) => [(a + dip) / half; 2],
+    };
     // the stretches between the openings in either part, wherever they lie (B14-1)
     // (an opening at the corner's end shortens it, B1-15; told by [`direct::told`])
     let whole = |runs: &Vec<[f64; 2]>| runs.first().is_some_and(|r| r[0] == from) && runs.last().is_some_and(|r| r[1] == to);
@@ -11689,17 +11742,10 @@ fn corner_with_openings(
     for side in &sides {
         side.runs_up(&mut runs, ends);
     }
-    // a toe on its part, or in its material where the face rises past the flat (an I-beam web's
-    // root radius under the toe, item 23: the bead runs onto it); a toe in the air, past a
-    // sheet's edge, is not
-    let toe_held = |i: usize, p: [f64; 3]| touches(i, p) || matches!(body(i).classify_point(p.into()), Ok(solidcraft_kernel::PointClass::Inside));
     let touch_span = solidcraft_profile::span("weld", "quick_fillet_touches");
     // the faces meet, and each leg lies on its part, at both ends and in the middle
-    let holds = |t: f64| {
-        let at = vadd(root, vscale(along, t));
-        let on_both = touches(0, vadd(at, vscale(ta, 0.02))) && touches(1, vadd(at, vscale(tb, 0.02)));
-        on_both && toe_held(0, vadd(at, vscale(ta, z1 * 0.98))) && toe_held(1, vadd(at, vscale(tb, z2 * 0.98)))
-    };
+    let legs = between_openings::Legs { bodies: [body(0), body(1)], root, along, ways: [ta, tb], legs: [z1, z2] };
+    let holds = |t: f64| legs.hold(&[t]).first() == Some(&true);
     // (both parts beside the joint at `places`, each asked once for all its points)
     let feet = |places: &[f64]| {
         let beside = |way: [f64; 3]| places.iter().map(|&t| vadd(root, vadd(vscale(along, t), vscale(way, 0.02)))).collect::<Vec<[f64; 3]>>();
@@ -11718,17 +11764,9 @@ fn corner_with_openings(
     // (an opening right through the joint, wider under a toe than there: the stretch stops where the leg does,
     // and one with no room for the leg is left out)
     let count = runs.len();
-    let mut k = 0;
-    runs.retain_mut(|run| {
-        k += 1;
-        let ([a, b], mid) = (*run, middle(*run));
-        let end = |at: f64, way: f64, far: f64| pulled_in(at, way, mid, holds).or_else(|| pulled_far_in(at, way, far, holds));
-        let from = if k > 1 { end(a, 1.0, b) } else { Some(a) };
-        let to = if k < count { end(b, -1.0, a) } else { Some(b) };
-        let (Some(from), Some(to)) = (from, to) else { return false };
-        *run = [from, to];
-        to - from > 2.0 * PULL_IN[0]
-    });
+    if count > 1 {
+        runs = legs.pulled_runs(&runs, [false, false]).into_iter().filter(|[a, b]| b - a > 2.0 * PULL_IN[0]).collect();
+    }
     let (first, last) = (runs.first().copied()?, runs.last().copied()?);
     let (from, to) = (first[0], last[1]);
     // where the leg on a plate passes the plate's own edge it follows it; a wall's own shape is [`direct::nose`]'s
@@ -12199,37 +12237,71 @@ const END_FIT: f64 = 0.01;
 /// is cut back under the legs: where both legs lie on their faces (`holds`), found stepping in
 /// towards the `middle` and then halving to [`END_FIT`].
 fn pulled_in(at: f64, way: f64, middle: f64, holds: impl Fn(f64) -> bool) -> Option<f64> {
-    let i = PULL_IN.iter().take_while(|d| (at + way * **d - middle) * way < 0.0).position(|d| holds(at + way * d))?;
-    let mut good = PULL_IN[i];
-    let mut bad = if i == 0 { good } else { PULL_IN[i - 1] };
-    while good - bad > END_FIT {
-        let mid = (bad + good) / 2.0;
-        if holds(at + way * mid) {
-            good = mid;
-        } else {
-            bad = mid;
-        }
-    }
-    // (checked PULL_IN[0] in from the bead's end)
-    Some(at + way * (good - PULL_IN[0]))
+    pulled_in_each(&[(at, way, middle)], |asked| asked.iter().map(|&t| holds(t)).collect()).pop()?
 }
 
-/// [`pulled_in`] where the legs first lie on their faces farther in than it looks, up to the stretch's
-/// other end `far`: beside a hole much wider under a toe than at the joint.
-/// shortcut: a place for the legs shorter than 1/64 of the stretch may be missed.
-fn pulled_far_in(at: f64, way: f64, far: f64, holds: impl Fn(f64) -> bool) -> Option<f64> {
-    let step = (far - at) * way / 64.0;
-    let k = (1..64).map(f64::from).find(|k| holds(at + way * k * step))?;
-    let (mut bad, mut good) = ((k - 1.0) * step, k * step);
-    // (a fixed count: far enough out no number lies between two that are farther apart than that)
-    for _ in 0..64 {
-        if good - bad <= END_FIT {
+/// [`pulled_in`] for many ends `(at, way, middle)`, `holds` asked once a step for all of them.
+fn pulled_in_each(ends: &[(f64, f64, f64)], holds: impl Fn(&[f64]) -> Vec<bool>) -> Vec<Option<f64>> {
+    // (each end's bracket: the last step that did not hold and the first that did)
+    let mut found: Vec<Option<[f64; 2]>> = vec![None; ends.len()];
+    let mut before = PULL_IN[0];
+    for step in PULL_IN {
+        let (which, asked): (Vec<usize>, Vec<f64>) = ends
+            .iter()
+            .enumerate()
+            .filter(|&(i, &(at, way, middle))| found[i].is_none() && (at + way * step - middle) * way < 0.0)
+            .map(|(i, &(at, way, _))| (i, at + way * step))
+            .unzip();
+        if asked.is_empty() {
             break;
         }
-        let mid = (bad + good) / 2.0;
-        if holds(at + way * mid) { good = mid } else { bad = mid }
+        for (i, held) in which.into_iter().zip(holds(&asked)) {
+            if held {
+                found[i] = Some([before, step]);
+            }
+        }
+        before = step;
     }
-    Some(at + way * (good - PULL_IN[0]).max(0.0))
+    halved(ends.iter().map(|&(at, way, _)| (at, way)).zip(&mut found), &holds);
+    // (checked PULL_IN[0] in from the bead's end)
+    ends.iter().zip(found).map(|(&(at, way, _), found)| Some(at + way * (found?[1] - PULL_IN[0]))).collect()
+}
+
+/// Halves each bracket `[bad, good]` (distances in from `at` along `way`) to [`END_FIT`], all together.
+fn halved<'a>(ends: impl Iterator<Item = ((f64, f64), &'a mut Option<[f64; 2]>)>, holds: &impl Fn(&[f64]) -> Vec<bool>) {
+    let mut open: Vec<(f64, f64, &mut [f64; 2])> = ends.filter_map(|((at, way), found)| Some((at, way, found.as_mut()?))).collect();
+    // (a fixed count: far enough out no number lies between two that are farther apart than that)
+    for _ in 0..64 {
+        open.retain(|(_, _, [bad, good])| *good - *bad > END_FIT);
+        if open.is_empty() {
+            break;
+        }
+        let asked: Vec<f64> = open.iter().map(|(at, way, [bad, good])| at + way * ((bad + good) / 2.0)).collect();
+        for ((_, _, [bad, good]), held) in open.iter_mut().zip(holds(&asked)) {
+            let mid = (*bad + *good) / 2.0;
+            if held { *good = mid } else { *bad = mid }
+        }
+    }
+}
+
+/// [`pulled_in_each`] where the legs first lie on their faces farther in than it looks, up to the
+/// stretch's other end `far` (each `(at, way, far)`): beside a hole much wider under a toe than at the
+/// joint.
+/// shortcut: a place for the legs shorter than 1/64 of the stretch may be missed.
+fn pulled_far_in_each(ends: &[(f64, f64, f64)], holds: impl Fn(&[f64]) -> Vec<bool>) -> Vec<Option<f64>> {
+    let step = |&(at, way, far): &(f64, f64, f64)| (far - at) * way / 64.0;
+    let asked: Vec<f64> = ends.iter().flat_map(|end| (1..64).map(move |k| end.0 + end.1 * f64::from(k) * step(end))).collect();
+    let held = holds(&asked);
+    let mut found: Vec<Option<[f64; 2]>> = ends
+        .iter()
+        .zip(held.chunks(63))
+        .map(|(end, held)| {
+            let k = held.iter().position(|held| *held)? as f64;
+            Some([k * step(end), (k + 1.0) * step(end)])
+        })
+        .collect();
+    halved(ends.iter().map(|&(at, way, _)| (at, way)).zip(&mut found), &holds);
+    ends.iter().zip(found).map(|(&(at, way, _), found)| Some(at + way * (found?[1] - PULL_IN[0]).max(0.0))).collect()
 }
 
 /// How far a fillet's leg may reach on the lower of a straight joint's two flat faces ([`leg_room`]).

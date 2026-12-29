@@ -65,7 +65,8 @@ fn middle([a, b]: [P3; 2]) -> P3 {
 /// the bead round the closed box does not build. Laid whole, its course told: its lengths are cut from it
 /// with the fillings ([`super::lengths`]), or it says that they are not shown.
 pub(super) fn around(s: &WeldSettings, parts: &[(&str, &Body)], curved: bool) -> Option<Result<(BuiltWeld, Option<WeldPick>)>> {
-    let closed = closed(s, parts)?;
+    // (`wall`: which of the joint's two faces is the wall's, the leg on it as high as the gaps are filled)
+    let (closed, wall) = closed(s, parts)?;
     let now: Vec<(&str, &Body)> = std::iter::once((closed.name, &closed.body))
         .chain(parts.iter().enumerate().filter(|(i, _)| !closed.of.contains(i)).map(|(_, &part)| part))
         .collect();
@@ -77,15 +78,15 @@ pub(super) fn around(s: &WeldSettings, parts: &[(&str, &Body)], curved: bool) ->
     }
     let share = built.notices.iter().filter_map(|n| if let WeldNotice::SizeReduced { share } = n { Some(*share) } else { None }).fold(1.0, f64::min);
     let leg = match fillet_size(s).ok()? {
-        FilletSize::Legs([z1, z2]) => z1.min(z2),
+        FilletSize::Legs(legs) => legs[wall],
         FilletSize::Throat(a) => a * std::f64::consts::SQRT_2,
     };
-    let fills: Vec<Body> = closed.gaps.iter().filter_map(|gap| gap.filled(closed.m, gap.high.min(share * leg))).collect();
+    // (a gap left open without a word is no weld round a closed box: then it is laid as any other)
+    let fills: Vec<Body> = closed.gaps.iter().map(|gap| gap.filled(closed.m, gap.high.min(share * leg))).collect::<Option<_>>()?;
     if let Some(bead) = built.bodies.first_mut()
         && !fills.is_empty()
-        && let Ok(one) = union_all(&std::iter::once(&*bead).chain(&fills).collect::<Vec<_>>())
     {
-        *bead = one;
+        *bead = union_all(&std::iter::once(&*bead).chain(&fills).collect::<Vec<_>>()).ok()?;
     }
     // (both sides have a course each: their lengths are cut one side at a time)
     let told = |n: &WeldNotice| matches!(n, WeldNotice::PathCourse { .. } | WeldNotice::AroundNotBuilt { .. });
@@ -113,8 +114,8 @@ pub(super) fn turns_corners(s: &WeldSettings, parts: &[(&str, &Body)]) -> bool {
 }
 
 /// The walls weld `s` goes round, closed: the picked part's, with the parts that stand beside it where
-/// they make a box only together. `None` where they make none.
-fn closed<'p>(s: &WeldSettings, parts: &[(&'p str, &Body)]) -> Option<Closed<'p>> {
+/// they make a box only together, and which of the joint's two faces is the wall's. `None` where they make none.
+fn closed<'p>(s: &WeldSettings, parts: &[(&'p str, &Body)]) -> Option<(Closed<'p>, usize)> {
     if s.weld_type != "fillet" || s.stretch.is_some() {
         return None;
     }
@@ -138,10 +139,11 @@ fn closed<'p>(s: &WeldSettings, parts: &[(&'p str, &Body)]) -> Option<Closed<'p>
     };
     let _span = solidcraft_profile::span("weld", "fillet_walls_closed");
     let alone = close(s, parts, &joints, vec![part], (floor, m), reach);
-    alone.or_else(|| {
+    let closed = alone.or_else(|| {
         let beside = if s.all_around { beside(parts, part, on[under].0, (floor, m), reach) } else { Vec::new() };
         (beside.len() > 1).then(|| close(s, parts, &joints, beside, (floor, m), reach)).flatten()
-    })
+    })?;
+    Some((closed, wall))
 }
 
 /// Part `part` and the parts whose feet stand on the same floor within `reach` of it, or of one of those.

@@ -864,7 +864,10 @@ fn mouth(top: &Body, hole: &Hole) -> Result<([f64; 3], [f64; 3])> {
     };
     let bounds = profiles::planar_faces(&outline)?.exact_bounds()?;
     let (lo, hi): ([f64; 3], [f64; 3]) = (bounds.min.into(), bounds.max.into());
-    Ok((std::array::from_fn(|i| f64::midpoint(lo[i], hi[i])), hole.up))
+    let middle = std::array::from_fn(|i| f64::midpoint(lo[i], hi[i]));
+    // (the middle of a box round an outline that leans lies off the outline's plane: put back onto it)
+    let level = affine::distance_along(hole.at, hole.up, middle);
+    Ok((affine::parallelogram_point(middle, hole.up, [0.0; 3], hole.thickness - level, 0.0), hole.up))
 }
 
 /// A hole of the top part: its record faces and edges.

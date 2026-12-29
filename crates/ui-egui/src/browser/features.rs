@@ -2248,6 +2248,45 @@ mod tests {
         assert!(timeline.iter().all(|item| item.id != "ui.editSketch"));
     }
 
+    /// #43037: a Hole at sketch points has the sketch button and the menu entries of an Extrude, a
+    /// Single hole on one point too; a Hole at a position has none.
+    #[test]
+    fn a_hole_at_sketch_points_links_to_its_sketch() {
+        let mut h = Harness::new();
+        h.app.run("solid.box", json!({"corner": [0, 0, 0], "length": 60, "width": 20, "height": 10})).unwrap();
+        let plane = json!({"origin": [0, 0, 10], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]});
+        let sketch = h.app.run("sketch.create", json!({"plane": plane, "name": "Spots"})).unwrap()["sketch"].as_u64().unwrap();
+        for (id, x) in [("a", 10), ("b", 25), ("c", 40)] {
+            h.app.run("sketch.point", json!({"point": [x, 10], "id": id})).unwrap();
+        }
+        h.app.run("sketch.finish", json!({})).unwrap();
+        let mut hole = |params| h.app.run("solid.hole", params).unwrap()["feature"].as_u64().unwrap();
+        let several = hole(json!({"sketch": "Spots", "points": ["a", "b"], "diameter": 4, "name": "Several"}));
+        let single = hole(json!({"sketch": "Spots", "points": ["c"], "single": true, "diameter": 4, "depth": 3, "name": "Single"}));
+        let loose = hole(json!({"position": [52, 10, 10], "diameter": 4, "name": "Loose"}));
+        h.app.tree.expanded.insert("c0/features".into());
+        h.frames(3);
+
+        for (name, feature) in [("Several", several), ("Single", single)] {
+            assert!(crate::scenario::handle_at(&format!("action:{name}")).is_some(), "{name} has the sketch button");
+            for target in [Target::Feature { id: feature }, Target::Timeline { feature }] {
+                let items = crate::context_menu::items(&h.app, &target);
+                let edit = items.iter().find(|item| item.id == "ui.editSketch").unwrap_or_else(|| panic!("{name}: no sketch entry"));
+                assert!(edit.enabled, "{name}");
+                assert_eq!(edit.tip.as_deref(), Some("Edit Profile Sketch: Spots"), "{name}");
+                assert_eq!(edit.params, Some(json!({"sketch": sketch})), "{name}");
+            }
+        }
+        assert!(crate::scenario::handle_at("action:Loose").is_none());
+        let menu = crate::context_menu::items(&h.app, &Target::Feature { id: loose });
+        assert!(!menu.iter().find(|item| item.id == "ui.editSketch").unwrap().enabled);
+        assert!(crate::timeline::feature_items(&h.app, loose).iter().all(|item| item.id != "ui.editSketch"));
+
+        h.step(&json!({"click": {"handle": "action:Several"}})).unwrap();
+        h.frames(2);
+        assert_eq!(h.app.session.active_sketch, Some(sketch), "the button opens the points' sketch");
+    }
+
     #[test]
     fn browser_feature_row_edits_its_sketch_suppresses_and_rolls_back() {
         let mut h = Harness::new();

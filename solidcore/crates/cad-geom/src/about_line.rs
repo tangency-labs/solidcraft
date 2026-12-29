@@ -173,11 +173,21 @@ pub fn arc_under(
     let (long, out) = ((b - a).len(), less_along(out, along, 1.0)?);
     // (a corner that stands beside the line, past an end of it, is taken at that end's tenth)
     let foot = (corner - a).dot(along).clamp(0.1 * long, 0.9 * long);
+    let depth = (a - corner).dot(out);
+    // (over a corner nearer an end than that, the arc through it where that one bulges further: how far
+    // its centre lies below the line, twice over)
+    let bulge = |foot: f64, deep: f64| deep - foot * (long - foot) / deep;
+    let own = (corner - a).dot(along);
+    let mut arc = (foot, reach.max(depth));
+    if depth > 0.0 && own > 0.0 && own < long && bulge(own, depth) > bulge(arc.0, arc.1) {
+        arc = (own, depth);
+    }
+    let (foot, deep) = arc;
     let arc = arc_round(
         Vec2::ZERO,
         Vec2::new(long, 0.0),
         Vec2::new(foot, -1.0),
-        reach.max((a - corner).dot(out)),
+        deep,
     )?;
     let at = |k: usize| {
         let p = arc.point_at(k as f64 / steps as f64);
@@ -259,6 +269,14 @@ mod tests {
             assert!(near(arc[1], Vec3::new(middle, middle, 7.0)), "{arc:?}");
         }
         assert!(arc_under(p, p, Vec3::ZERO, out, 4.0, 2).is_none());
+        // legs 3 and 10 square to each other: the corner is 9 / 109 of the way along, nearer an end than a
+        // tenth. An arc no deeper than the throat still passes no higher than it: at least the half circle
+        let (a, b) = (Vec3::new(0.0, 3.0, 0.0), Vec3::new(10.0, 0.0, 0.0));
+        let half = 109.0_f64.sqrt() / 2.0;
+        let arc = arc_under(a, b, Vec3::ZERO, Vec3::new(3.0, 10.0, 0.0), 2.0, 64).unwrap();
+        for p in arc {
+            assert!(p.dist((a + b) * 0.5) > half - 1e-9, "{p:?}");
+        }
     }
 
     #[test]

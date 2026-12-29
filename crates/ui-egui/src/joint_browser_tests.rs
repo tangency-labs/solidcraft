@@ -21,7 +21,7 @@ fn joint_shapes(h: &Harness) -> Vec<egui::Shape> {
     let proj = crate::viewport::Proj { cam, vp: cam.view_proj(4.0 / 3.0, 100.0), rect, bounds: None };
     let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(rect), ..Default::default() }, |ui| {
         let painter = ui.painter().clone();
-        crate::dialogs_assembly::joint_glyphs(&h.app, &painter, &proj);
+        crate::dialogs_assembly::joint_glyphs(&h.app, &painter, &proj, &crate::dialogs_assembly::world_frames(&h.app.session));
     });
     out.textures_delta.clear();
     out.shapes.into_iter().map(|clipped| clipped.shape).collect()
