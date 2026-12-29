@@ -694,9 +694,12 @@ const BEARING_RECESS: f64 = 0.2;
 /// chamfer on each face, and how wide the land around the bore and the outside is).
 ///
 /// The 600, 6000 and 6200 series come first, as they always have (Insert Part opens on the first
-/// row). The thin-section 68 series follows: bore, outside diameter and width are ISO 15's
+/// row). From a 25 mm bore up (6005 and 6205) their chamfer and land are taken as for the 68 series;
+/// the smaller ones have lands of their own, 0.19 to 0.26 of the ring section and 0.22 on average.
+///
+/// The thin-section 68 series follows: bore, outside diameter and width are ISO 15's
 /// dimension series 18 (its table 2, diameter series 8), the chamfer its smallest permissible
-/// r_s min, and the land 0.22 of the ring section, the share the older rows have. A shielded (`ZZ`) 68
+/// r_s min, and the land 0.22 of the ring section, the average of those smaller rows. A shielded (`ZZ`) 68
 /// bearing below a 10 mm bore is wider than the open one, so it has its own row: its width is
 /// ISO 15's wider dimension series of the same bore and outside diameter (table 2 again), 38 up
 /// to 685ZZ and 28 from 686ZZ, as the shielded ones are sold. Elsewhere a shielded bearing has the open one's
@@ -715,11 +718,23 @@ const BEARINGS: &[(&str, f64, f64, f64, f64, f64, f64)] = &[
     ("6002", 15.0, 32.0, 9.0, 0.3, 0.3, 1.9),
     ("6003", 17.0, 35.0, 10.0, 0.3, 0.3, 1.9),
     ("6004", 20.0, 42.0, 12.0, 0.6, 0.6, 2.41),
+    ("6005", 25.0, 47.0, 12.0, 0.6, 0.6, 2.42),
+    ("6006", 30.0, 55.0, 13.0, 1.0, 1.0, 2.75),
+    ("6007", 35.0, 62.0, 14.0, 1.0, 1.0, 2.97),
+    ("6008", 40.0, 68.0, 15.0, 1.0, 1.0, 3.08),
+    ("6009", 45.0, 75.0, 16.0, 1.0, 1.0, 3.3),
+    ("6010", 50.0, 80.0, 16.0, 1.0, 1.0, 3.3),
     ("6200", 10.0, 30.0, 9.0, 0.6, 0.6, 2.64),
     ("6201", 12.0, 32.0, 10.0, 0.6, 0.6, 2.33),
     ("6202", 15.0, 35.0, 11.0, 0.6, 0.6, 2.25),
     ("6203", 17.0, 40.0, 12.0, 0.6, 0.6, 2.51),
     ("6204", 20.0, 47.0, 14.0, 1.0, 1.0, 3.21),
+    ("6205", 25.0, 52.0, 15.0, 1.0, 1.0, 2.97),
+    ("6206", 30.0, 62.0, 16.0, 1.0, 1.0, 3.52),
+    ("6207", 35.0, 72.0, 17.0, 1.1, 1.1, 4.07),
+    ("6208", 40.0, 80.0, 18.0, 1.1, 1.1, 4.4),
+    ("6209", 45.0, 85.0, 19.0, 1.1, 1.1, 4.4),
+    ("6210", 50.0, 90.0, 20.0, 1.1, 1.1, 4.4),
     ("681", 1.0, 3.0, 1.0, 0.05, 0.05, 0.22),
     ("682", 2.0, 5.0, 1.5, 0.08, 0.08, 0.33),
     ("683", 3.0, 7.0, 2.0, 0.1, 0.1, 0.44),
@@ -6750,6 +6765,14 @@ mod tests {
         // The envelope the standard tables, unchanged by the chamfers.
         let (lo, hi) = bbox(&s, "Bearing");
         assert!((hi.x - 11.0).abs() < 1e-6 && (lo.z).abs() < 1e-6 && (hi.z - 7.0).abs() < 1e-6, "{lo:?} {hi:?}");
+        // The machine-building sizes, worked out the same way: 6010 is 50 x 80 x 16 with a 1 chamfer
+        // and a 3.3 land, 6205 is 25 x 52 x 15 with 1 and 2.97, 6210 is 50 x 90 x 20 with 1.1 and 4.4.
+        for (size, expected) in [("6010", 47914.3145), ("6205", 23884.9823), ("6210", 86447.2050)] {
+            let mut s = Session::default();
+            run(&mut s, "parts.insert", json!({"family": "bearing", "size": size}));
+            let got = volume(&mut s);
+            assert!((got - expected).abs() < 1e-2, "bearing {size}: {got} against {expected}");
+        }
     }
 
     /// ISO 7045 pan head screws and the thin-section 68 series bearings. The volumes are
