@@ -1068,8 +1068,13 @@ pub fn noting_grazes<T>(attempt: impl FnOnce() -> T) -> (T, bool) {
 /// ([`ContactReadings::along_all_over`], tangency-labs/solidcraft#41541): a box's side can stop a
 /// hair inside a bore. Not in a later try either.
 ///
+/// Where all that gives no answer that stands, and two flat faces touched along a strip thinner than
+/// the tolerance, it is done once more with the two as one patch ([`ContactReadings::one_patch`],
+/// tangency-labs/solidcraft#40612). That comes last of these, as it leaves out a thin wedge that
+/// another of them may keep; tries that callers make around this one come after it. It is not tried in a later try either.
+///
 /// `stands` and `whole` are asked only where a contact was in doubt, an edge was split so, a
-/// vertex was moved so, such a crossing was kept or two faces were taken so.
+/// vertex was moved so, such a crossing was kept, two faces were taken so or two faces touched so.
 /// Both are to be `true` for stopped work, which is then passed on and not tried again.
 pub fn settling_splits<T>(
     attempt: impl FnMut() -> T,
@@ -1093,6 +1098,7 @@ pub fn settling_splits_held<T>(
     let left_edge = Cell::new(false);
     let line_beside = Cell::new(false);
     let in_part = Cell::new(false);
+    let strip = Cell::new(false);
     let first = settling_contacts_held(
         || {
             let answer = attempt();
@@ -1102,6 +1108,7 @@ pub fn settling_splits_held<T>(
                 left_edge.set(left_edge.get() || readings.left_a_loose_edge());
                 line_beside.set(line_beside.get() || readings.had_line_beside());
                 in_part.set(in_part.get() || readings.along_in_part());
+                strip.set(strip.get() || readings.touched_along_a_strip());
             });
             answer
         },
@@ -1109,7 +1116,7 @@ pub fn settling_splits_held<T>(
         &refuted,
         &shown,
     );
-    if !split.get() && !left_edge.get() && !line_beside.get() && !in_part.get() {
+    if !split.get() && !left_edge.get() && !line_beside.get() && !in_part.get() && !strip.get() {
         return first;
     }
     // (asked of the answer given, which is not always the last one made)
@@ -1157,6 +1164,12 @@ pub fn settling_splits_held<T>(
         let (apart, stands) = again(ContactReadings::along_all_over);
         if stands {
             return apart;
+        }
+    }
+    if strip.get() && !stood && !TRYING_AGAIN.with(Cell::get) && !grazes().are_shared() {
+        let (patched, stands) = again(ContactReadings::one_patch);
+        if stands {
+            return patched;
         }
     }
     DETAIL.with(|d| d.replace(words));
