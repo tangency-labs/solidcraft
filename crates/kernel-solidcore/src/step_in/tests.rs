@@ -7775,6 +7775,50 @@ fn a_round_with_no_area_at_the_stated_tolerance_is_read_finer() {
     assert!(rel(m.volume, volume) < 1e-9, "volume {} vs {volume}", m.volume);
 }
 
+/// `boss_ring_loose_corners` (tests/step-regressions): a block with a hole through it and a boss
+/// whose rim has a 0.2 mm chamfer, one corner of the chamfer and one of the hole's rim 0.07 and
+/// 0.06 mm off, in a file stating 0.33 mm. At that number SMLib refused the chamfer's face and the
+/// solid came in as open surfaces without it. Read finer, it is one solid with all 10 faces and
+/// the block's volume and the boss's, less the hole's and the ring's (#43413).
+#[test]
+fn a_solid_refused_at_a_coarse_stated_tolerance_is_read_finer() {
+    use std::f64::consts::PI;
+    let imp = step_import(include_str!("../../../../tests/step-regressions/boss_ring_loose_corners.step")).unwrap();
+    assert_eq!(imp.bodies.len(), 1, "{:?}", imp.warnings);
+    let body = &imp.bodies[0];
+    assert!(body.closed, "{:?}", imp.warnings);
+    assert_eq!(body.body.face_count(), 10);
+    assert!(!imp.warnings.iter().any(|w| w.contains("left out") || w.contains("not imported")), "{:?}", imp.warnings);
+    // The first finer read, at a quarter of what the file states, is enough.
+    let note = "): read at 8.304e-2 mm";
+    let notes = imp.warnings.iter().filter(|w| w.contains(" the solid cannot be made (") && w.ends_with(note)).count();
+    assert_eq!(notes, 1, "{:?}", imp.warnings);
+    assert_eq!(crate::validation::failing_check(&body.body).unwrap(), crate::validation::Checked::Passed, "{:?}", imp.warnings);
+    // The chamfer cuts a triangle of 0.2 by 0.2 mm, its centroid a third of that inside the rim.
+    let c = 0.2;
+    let ring = 2.0 * PI * (5.0 - c / 3.0) * c * c / 2.0;
+    let volume = 40.0 * 30.0 * 10.0 + PI * 25.0 * 8.0 - PI * 4.0 * 30.0 - ring;
+    let m = measure(&body.body).unwrap();
+    assert!(rel(m.volume, volume) < 1e-6, "volume {} vs {volume}", m.volume);
+}
+
+/// The cone frustum of [`a_cone_band_with_two_rims_winding_alike_imports_closed`], 2 mm high, in a
+/// file stating 1 mm: each rim widened by that, the reader cannot tell which lies above the other
+/// and refuses the cone as "not supported yet". At a quarter of it the frustum is whole (#43413).
+#[test]
+fn a_cone_band_lower_than_its_files_tolerance_is_read_finer() {
+    let text = include_str!("../../../../tests/step-regressions/cone_band_rims_same_winding.step");
+    let coarse = text.replace("LENGTH_MEASURE(1.E-6)", "LENGTH_MEASURE(1.)");
+    assert_ne!(coarse, text);
+    let imp = step_import(&coarse).unwrap();
+    assert_eq!(imp.bodies.len(), 1, "{:?}", imp.warnings);
+    assert!(imp.bodies[0].closed, "{:?}", imp.warnings);
+    assert!(imp.warnings.iter().any(|w| w.contains("not supported yet") && w.ends_with("): read at 2.500e-1 mm")), "{:?}", imp.warnings);
+    let m = measure(&imp.bodies[0].body).unwrap();
+    assert_eq!((m.faces, m.shells), (3, 1));
+    assert!(rel(m.volume, 98.0 * std::f64::consts::PI / 3.0) < 1e-6, "volume {}", m.volume);
+}
+
 /// Knot insertion leaves a rational quarter-cylinder unchanged. A ball as wide as
 /// the quarter-cylinder rounds its top edge into an octant of the sphere (#431).
 #[test]
