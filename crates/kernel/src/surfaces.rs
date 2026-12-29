@@ -3343,13 +3343,25 @@ fn lofted_sheet(
 }
 
 /// The sheet through closed flat sections, in order, through their own curves
-/// (`scx_make::loft::loft_uncapped`); `joins` as in [`loft_sheet_with_rails_joined`].
-pub(crate) fn loft_closed_sheet(sections: &[(Plane, Vec<Seg2>)], joins: &[Vec<bool>]) -> Result<Body> {
+/// (`scx_make::loft::loft_uncapped`); `joins` as in [`loft_sheet_with_rails_joined`]. Where all are
+/// `smooth` the loft has one wall, paired from where each curve starts, which is only how it was drawn:
+/// it starts at the shortest of the pairs scx finds between the sections' joints instead.
+pub(crate) fn loft_closed_sheet(sections: &[(Plane, Vec<Seg2>)], joins: &[Vec<bool>], smooth: bool) -> Result<Body> {
     if !sheet_sections_closed(sections)? {
         return Err(invalid("the loft sections must all be closed"));
     }
     let given = scx_sections(sections, Some(joins), true)?;
-    let how = loft_how(&LoftShape::default())?;
+    let mut shape = LoftShape::default();
+    if smooth {
+        let long = |pair: &LoftShown| {
+            let at: Option<Vec<Vec3>> =
+                pair.points.iter().zip(sections).map(|(p, (plane, segs))| Some(plane.to_world(segs.get(p.piece)?.point_at(p.fraction)))).collect();
+            at.map_or(f64::INFINITY, |at| at.windows(2).map(|w| w[0].dist(w[1])).sum())
+        };
+        let pairs = loft_shown(sections, &[], &[], &shape)?;
+        shape.connectors.extend(pairs.into_iter().min_by(|a, b| long(a).total_cmp(&long(b))).map(|pair| pair.points));
+    }
+    let how = loft_how(&shape)?;
     let made = with_cx(|cx| scx_make::loft::loft_uncapped(&given, &how, cx)).map_err(|e| sheet_loft_error(e, sections.len()))?;
     let counts: Vec<usize> = sections.iter().map(|(_, c)| c.len()).collect();
     let sides = sections.first().map(|(plane, segs)| first_section_sides(plane, segs, true));

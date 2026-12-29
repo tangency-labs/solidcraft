@@ -1,10 +1,8 @@
 //! Surface lofts all the way round: every section closes, one of them at least a body's edges
 //! (main's #37918), each end held to its face with the order asked for.
 //!
-//! Flat sections held by position are lofted through their own curves (`scx_make::loft::loft_uncapped`)
-//! where one has corners, which that loft pairs, or where all are circles. Between other sections
-//! without a corner it pairs from where each curve starts, which is only how it was drawn. Every other
-//! loft is blended through stations at even lengths along the sections
+//! Flat sections held by position are lofted through their own curves (`scx_make::loft::loft_uncapped`),
+//! corners and all. Every other loft is blended through stations at even lengths along the sections
 //! (`scx_make::section_blend_closed`): they pair by position along their length, the way round and the
 //! start being the ones [`pair_with`] finds, so how a section is drawn makes no difference. An end above
 //! `g0` goes on past the body's edges on one side all the way round ([`Leave::Past`]).
@@ -181,12 +179,13 @@ pub fn closed_loft(sections: &[ClosedLoftSection<'_, Body>], orders: [Continuity
     };
     let mut blended = None;
     if ends == [EndOrder::G0; 2]
-        && (read.iter().any(|r| r.corners) || read.iter().all(Read::is_circle))
         && let Some(flat) = read.iter().map(Read::flat).collect::<Option<Vec<_>>>()
         && !in_one_plane(&read)
     {
         let joins: Vec<Vec<bool>> = read.iter().map(|r| r.joins.clone()).collect();
-        match crate::surfaces::loft_closed_sheet(&flat, &joins) {
+        // Round circles any start is as good.
+        let smooth = !read.iter().any(|r| r.corners) && !read.iter().all(Read::is_circle);
+        match crate::surfaces::loft_closed_sheet(&flat, &joins, smooth) {
             Ok(body) => return Ok(ClosedLoft { body, corners: false, blended: None }),
             Err(e @ KernelError::Stopped(_)) => return Err(e),
             Err(e) => blended = Some(format!("the loft through the sections' own curves failed ({e})")),
