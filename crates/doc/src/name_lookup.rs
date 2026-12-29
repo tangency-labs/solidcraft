@@ -4106,7 +4106,7 @@ pub(crate) fn names_one_piece(st: &ModelState, names: &[String]) -> bool {
 /// The name of the face a piece name `n` is a piece of, with the pattern instances after it kept
 /// (`F1:side@F9.1` for `F1:side#[F2:side@F3.4]@F9.1`, a piece on a copied body): `n` itself for
 /// a face that is no piece.
-fn split_face_own_name(n: &str) -> String {
+pub(crate) fn split_face_own_name(n: &str) -> String {
     let (core, instances) = crate::history_names::instance_suffix(n);
     format!("{}{instances}", naming::strip_piece(core))
 }
@@ -4490,6 +4490,63 @@ fn face_answers_to(b: &ModelBody, index: usize, name: &str, compare: Compare) ->
 pub(crate) fn body_has_exact_face_named(b: &ModelBody, name: &str) -> bool {
     let names = naming::names(b);
     (0..names.faces.len()).any(|i| crate::history_names::matches(&names, i, name).is_some_and(exactly))
+}
+
+/// Of the `found` items a stored name answers to, with how well and whether by exact history: those it
+/// names exactly, else those what it named was merged into. What only has the same stem is not one.
+fn called(found: impl Iterator<Item = (usize, Match, bool)>) -> Vec<usize> {
+    let (mut own, mut merged) = (Vec::new(), Vec::new());
+    for (item, level, verified) in found {
+        if exactly(level) {
+            own.push(item);
+        } else if level == Match::Alias && verified {
+            merged.push(item);
+        }
+    }
+    if own.is_empty() { merged } else { own }
+}
+
+/// The faces of `b` that the stored name `name` names now: all the pieces of a face that was cut since,
+/// or the one it was merged into. By the names alone: no point, distance or number decides (#43476).
+pub(crate) fn faces_called(b: &ModelBody, name: &str) -> Vec<usize> {
+    if b.body.is_mesh() || legacy_name(name).is_some() {
+        return Vec::new();
+    }
+    let names = naming::names(b);
+    let read = FaceName::parse(name).ok();
+    let found = |face| Some((face, crate::history_names::matches_read(&names, face, name, read.as_ref())?, names.verified(face)));
+    called((0..names.faces.len()).filter_map(found))
+}
+
+/// The edges of `b` between two faces that the stored name `name` names now, as [`faces_called`] finds
+/// faces: every edge between those faces, so an edge's own number (`~2`) says nothing here.
+pub(crate) fn edges_called(b: &ModelBody, name: &str) -> Vec<usize> {
+    if b.body.is_mesh() || legacy_name(name).is_some() {
+        return Vec::new();
+    }
+    let names = naming::names(b);
+    let read = WantedEdge::read(strip_edge_number(name));
+    let topology = b.body.topology();
+    called((0..topology.edge_count()).filter_map(|edge| {
+        let [one, other] = topology.edge_faces(edge)[..] else { return None };
+        Some((edge, read.matches(&names, one, other)?, names.verified(one) && names.verified(other)))
+    }))
+}
+
+/// The vertices of `b` where the faces of the stored name `name` meet now, as [`faces_called`] finds
+/// faces; a vertex's own number says nothing here.
+pub(crate) fn vertices_called(b: &ModelBody, name: &str) -> Vec<usize> {
+    if b.body.is_mesh() || legacy_name(name).is_some() {
+        return Vec::new();
+    }
+    let names = naming::names(b);
+    let wanted: Vec<_> = parse_vertex_wanted(name).0.into_iter().map(|face| (FaceName::parse(&face).ok(), face)).collect();
+    let level = |face, (read, name): &(Option<FaceName>, String)| crate::history_names::matches_read(&names, face, name, read.as_ref());
+    let index = naming::vertex_name_index(b);
+    called(index.incident.iter().enumerate().filter_map(|(vertex, faces)| {
+        let verified = faces.iter().all(|face| names.verified(*face as usize));
+        Some((vertex, vertex_match(faces, &wanted, level)?, verified))
+    }))
 }
 
 /// Whether several solid bodies have a face the stored name matches directly, as the halves of a

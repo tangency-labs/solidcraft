@@ -360,6 +360,7 @@ fn a_lost_projection_is_labelled_by_its_kind_and_its_curves_or_points() {
         points: points.iter().map(|p| p.to_string()).collect(),
         name: "shared:top".into(),
         from: Vec::new(),
+        asks: None,
     };
     assert_eq!(lost(&["l1", "l2", "l3", "l4", "a1", "a2"], &["p1"]).label(), "projected face of Source (curves l1, l2, l3, l4, …)");
     assert_eq!(lost(&["l1", "l2", "l3", "l4"], &[]).label(), "projected face of Source (curves l1, l2, l3, l4)");
@@ -390,6 +391,28 @@ fn a_lost_projection_is_labelled_by_its_kind_and_its_curves_or_points() {
     }
 }
 
+/// A wrapped sketch that lost a pick says which in words of its own, beside a lost projection too,
+/// whose words end the message.
+#[test]
+fn a_lost_wrap_says_its_own_words() {
+    let lost = |what: &str, asks: Option<&str>| crate::LostProjection {
+        link: "j1".into(),
+        what: what.into(),
+        curves: Vec::new(),
+        points: Vec::new(),
+        name: String::new(),
+        from: Vec::new(),
+        asks: asks.map(str::to_string),
+    };
+    let wrap = lost("wrapped sketch of Bar", Some("the edge it is placed by is gone: pick another"));
+    let say = |links: Vec<crate::LostProjection>| crate::DocError::LostProjections { feature: "Marks".into(), links }.to_string();
+    assert_eq!(say(vec![wrap.clone()]), "Marks: the edge it is placed by is gone: pick another");
+    assert_eq!(
+        say(vec![lost("projected face of Bar", None), wrap]),
+        "Marks: the edge it is placed by is gone: pick another; projected face of Bar is lost; delete the projection or project it again"
+    );
+}
+
 /// A lost projection names the features that made its face, edge or vertex, in timeline order and
 /// each once, so the user knows which edit to look at (#5048); a feature no longer in the design
 /// is left out, and the message still reads back.
@@ -402,6 +425,7 @@ fn a_lost_projection_names_the_features_that_made_it() {
         points: points.iter().map(|p| p.to_string()).collect(),
         name: String::new(),
         from: from.iter().map(|f| f.to_string()).collect(),
+        asks: None,
     };
     let made = ["Extrude5", "Mirror2", "Revolve2"];
     assert_eq!(lost(&[], &["p1"], &made).label(), "projected vertex of Body1 (point p1; made by Extrude5, Mirror2, Revolve2)");

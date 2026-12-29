@@ -906,6 +906,7 @@ fn wrapped_on_20(
     let place = cad_geom::flat_place::FlatPlace {
         at: [20.0, 0.0, 5.0],
         outward: ([20.0, 0.0, 5.0], [normal, 0.0, 0.0]),
+        up: [0.0, 0.0, 1.0],
         from: [3.0, -2.0],
         angle: 0.0,
         flip: false,

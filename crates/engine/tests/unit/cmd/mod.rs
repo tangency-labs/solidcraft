@@ -280,6 +280,8 @@ pub(crate) mod sketch_ends {
 }
 #[path = "."]
 pub(crate) mod sketch_wrap {
+    #[path = "sketch_wrap_names_tests.rs"]
+    mod names;
     #[path = "sketch_wrap_tests.rs"]
     mod tests;
 }

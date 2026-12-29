@@ -1,6 +1,7 @@
 //! `sketch.wrap_to_face`: flat sketches wrapped round cylinders and cones, checked against
 //! closed-form values. On a cylinder of radius `r` about Z, a sketch laid at `(r, 0, h)` puts its
-//! point `(x, y)` at `(r cos(x/r), r sin(x/r), h + y)`, read from outside.
+//! point `(x, y)` at `(r cos(x/r), r sin(x/r), h + y)`, read from outside. How a wrap finds its face and
+//! its place again is in `sketch_wrap_names_tests.rs`.
 
 use cad_geom::det::DetMath;
 use cad_values::Vec3;
@@ -12,9 +13,9 @@ use solidcraft_sketch::{LinkSource, Sketch};
 use crate::Session;
 
 /// The kernel's target on the bodies here, 40 mm and more across: a millionth of their size.
-const NEAR: f64 = 2e-4;
+pub(super) const NEAR: f64 = 2e-4;
 
-fn run(s: &mut Session, id: &str, p: Value) -> Value {
+pub(super) fn run(s: &mut Session, id: &str, p: Value) -> Value {
     match s.execute(id, &p) {
         Ok(v) => v,
         Err(e) => panic!("{id} {p}: {e}"),
@@ -22,26 +23,32 @@ fn run(s: &mut Session, id: &str, p: Value) -> Value {
 }
 
 /// A cylinder of radius 10 from z = 0 to 40.
-fn bar(s: &mut Session) {
+pub(super) fn bar(s: &mut Session) {
     run(s, "solid.cylinder", json!({"radius": 10, "height": 40, "name": "Bar", "body_name": "B"}));
 }
 
-/// A flat sketch `Flat`, drawn by `draw`, then the sketch `Marks` left open for the wrap.
-fn flat(s: &mut Session, draw: impl FnOnce(&mut Session)) {
-    run(s, "sketch.create", json!({"plane": "XY", "name": "Flat"}));
+/// A flat sketch `Flat`, drawn by `draw`, then the sketch `Marks` left open for the wrap. It stands 60
+/// from the Z axis, its origin 20 up, and faces +X with its Y up: round a body on the axis its origin
+/// lies on the +X side at z = 20.
+pub(super) fn flat(s: &mut Session, draw: impl FnOnce(&mut Session)) {
+    flat_on(s, json!({"origin": [60, 0, 20], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]}), draw);
+}
+
+pub(super) fn flat_on(s: &mut Session, plane: Value, draw: impl FnOnce(&mut Session)) {
+    run(s, "sketch.create", json!({"plane": plane, "name": "Flat"}));
     draw(s);
     run(s, "sketch.finish", json!({}));
     run(s, "sketch.create", json!({"plane": "XY", "name": "Marks"}));
 }
 
 /// The sketch `name` as the model now has it.
-fn sketch(s: &Session, name: &str) -> Sketch {
+pub(super) fn sketch(s: &Session, name: &str) -> Sketch {
     let id = s.doc.features.iter().find(|f| f.name == name).unwrap().id;
     s.model.state().sketch(id).unwrap().sketch.clone()
 }
 
 /// The ends of each exact piece of the 3D curve `wire` of `Marks`.
-fn pieces(s: &Session, wire: &str) -> Vec<[Vec3; 2]> {
+pub(super) fn pieces(s: &Session, wire: &str) -> Vec<[Vec3; 2]> {
     use solidcraft_kernel::api::eval::CurveEval as _;
     let sk = sketch(s, "Marks");
     let w = &sk.wires[sk.wire_index(wire).unwrap()];
@@ -50,7 +57,7 @@ fn pieces(s: &Session, wire: &str) -> Vec<[Vec3; 2]> {
 }
 
 /// Points along the exact 3D curve `wire` of `Marks`, `n` steps to a piece.
-fn along(s: &Session, wire: &str, n: usize) -> Vec<Vec3> {
+pub(super) fn along(s: &Session, wire: &str, n: usize) -> Vec<Vec3> {
     use solidcraft_kernel::api::eval::CurveEval as _;
     let sk = sketch(s, "Marks");
     let w = &sk.wires[sk.wire_index(wire).unwrap()];
@@ -67,17 +74,17 @@ fn length(points: &[Vec3]) -> f64 {
     points.windows(2).map(|w| w[0].dist(w[1])).sum()
 }
 
-fn wires(r: &Value) -> Vec<String> {
+pub(super) fn wires(r: &Value) -> Vec<String> {
     r["wires"].as_array().unwrap().iter().map(|w| w.as_str().unwrap().to_string()).collect()
 }
 
 /// The point of the bar of radius `r` that `(x, y)` of a sketch laid at `(r, 0, 20)` lies at.
-fn on_bar(r: f64, x: f64, y: f64) -> Vec3 {
+pub(super) fn on_bar(r: f64, x: f64, y: f64) -> Vec3 {
     let (sin, cos) = (x / r).det_sin_cos();
     Vec3::new(r * cos, r * sin, 20.0 + y)
 }
 
-fn near(a: Vec3, b: Vec3) -> bool {
+pub(super) fn near(a: Vec3, b: Vec3) -> bool {
     a.dist(b) < NEAR
 }
 
@@ -115,6 +122,9 @@ fn the_place_turns_moves_and_flips_the_sketch() {
     ] {
         let mut s = crate::session();
         bar(&mut s);
+        run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 15], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "Spot"}));
+        run(&mut s, "sketch.point", json!({"point": [0, 10]}));
+        run(&mut s, "sketch.finish", json!({}));
         flat(&mut s, |s| {
             run(s, "sketch.line", json!({"points": [[0, 0], [12, 0], [12, 10], [0, 10]], "closed": true}));
         });
@@ -132,8 +142,8 @@ fn the_place_turns_moves_and_flips_the_sketch() {
     }
 }
 
-/// In a hole the outside of the material is within: the sketch reads right from the axis, so its X
-/// runs the other way round.
+/// In a hole the outside of the material is within: the sketch reads right from the axis. Facing +X it
+/// lies where the wall does too, across the axis, its X still running toward +Y.
 #[test]
 fn in_a_hole_the_sketch_reads_right_from_within() {
     let mut s = crate::session();
@@ -145,7 +155,8 @@ fn in_a_hole_the_sketch_reads_right_from_within() {
     let r = run(&mut s, "sketch.wrap_to_face", json!({"source": "Flat", "face": [10, 0, 20]}));
     let ends = pieces(&s, &wires(&r)[0]);
     let last = ends[ends.len() - 1][1];
-    assert!(near(last, on_bar(10.0, -5.0, 3.0)), "{last:?}");
+    let across = std::f64::consts::PI * 10.0;
+    assert!(near(ends[0][0], on_bar(10.0, across, 0.0)) && near(last, on_bar(10.0, across - 5.0, 3.0)), "{ends:?}");
 }
 
 /// A 10 mm square on a cone keeps its sides' lengths, measured along the curves.
@@ -172,22 +183,42 @@ fn a_square_on_a_cone_keeps_its_size() {
 fn what_cannot_be_wrapped_is_refused_and_changes_nothing() {
     let mut s = crate::session();
     bar(&mut s);
-    run(&mut s, "solid.cone", json!({"radius": 10, "height": 20, "base": [100, 0, 0], "body_name": "Tip"}));
+    run(&mut s, "solid.cone", json!({"radius": 10, "height": 40, "base": [100, 0, 0], "body_name": "Tip"}));
     run(&mut s, "solid.sphere", json!({"radius": 10, "center": [200, 0, 0], "body_name": "Ball"}));
+    // Two points on the axes, at z = 20 and z = 60.
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "Spots"}));
+    run(&mut s, "sketch.point", json!({"point": [0, 20]}));
+    run(&mut s, "sketch.point", json!({"point": [100, 60]}));
+    run(&mut s, "sketch.finish", json!({}));
     flat(&mut s, |s| {
         run(s, "sketch.line", json!({"points": [[0, 0], [0, 100]]}));
     });
     for (p, says) in [
         (json!({"source": "Flat", "face": [5, 0, 40]}), "the face is flat"),
         (json!({"source": "Flat", "face": [210, 0, 0]}), "cylindrical or conical face"),
-        (json!({"source": "Flat", "face": [105, 0, 10]}), "reaches the cone's tip"),
+        (json!({"source": "Flat", "face": [107, 0, 10]}), "reaches the cone's tip"),
         (json!({"source": "Marks", "face": [10, 0, 20]}), "can't hold its own curves"),
         (json!({"source": "None", "face": [10, 0, 20]}), "no sketch `None`"),
         (json!({"source": "Flat", "face": [10, 0, 20], "curves": ["nope"]}), "sketch curve nope"),
         (json!({"source": "Flat", "face": [10, 0, 20], "curves": []}), "curves"),
         (json!({"source": "Flat", "face": [10, 0, 20], "angle": 1e300}), "angle"),
-        (json!({"source": "Flat", "face": [10, 0, 20], "anchor": [0, 0, 20]}), "the anchor is on the face's axis"),
-        (json!({"source": "Flat", "face": [105, 0, 10], "anchor": [100.1, 0, 60]}), "the anchor is at the cone's tip or past it"),
+        (json!({"source": "Flat", "face": [10, 0, 20], "anchor": [0, 10, 20]}), "no corner, edge or sketch point at (0, 10, 20)"),
+        (json!({"source": "Flat", "face": [10, 0, 20], "anchor": {"face": [0, 10, 20]}}), "`anchor` must be"),
+        (json!({"source": "Flat", "face": [10, 0, 20], "anchor": {"edge": [0, 10, 20]}}), "no edge at (0, 10, 20)"),
+        (json!({"source": "Flat", "face": [10, 0, 20], "anchor": {"vertex": [0, 10, 40]}}), "no corner at (0, 10, 40)"),
+        // The ends of the cylinder's seam are the kernel's corners, not the design's.
+        (json!({"source": "Flat", "face": [10, 0, 20], "anchor": {"vertex": [10, 0, 40]}}), "corner"),
+        (json!({"source": "Flat", "face": [10, 0, 20], "anchor": {"sketch": "Spots", "point": "nope"}}), "sketch point nope"),
+        (
+            json!({"source": "Flat", "face": [10, 0, 20], "anchor": [0, 0, 20]}),
+            "the sketch point to place the sketch by is on the face's axis: pick another",
+        ),
+        (
+            json!({"source": "Flat", "face": [107, 0, 10], "anchor": [100, 0, 60]}),
+            "the sketch point to place the sketch by is on the face's axis: pick another",
+        ),
+        (json!({"source": "Flat", "face": [10, 0, 20], "anchor": {"edge": [107.5, 0, 10]}}), "no edge at"),
+        (json!({"source": "Flat", "face": [10, 0, 20], "anchor": {"edge": [110, 0, 0]}}), "neither round the face's axis nor along the face"),
         (json!({"source": "Flat", "face": [10, 0, 20], "link": "nope"}), "no link `nope`"),
         (json!({"source": "Flat"}), "face"),
     ] {
@@ -316,7 +347,7 @@ fn a_wrap_is_saved_with_its_place() {
 }
 
 /// What the last rebuild says of the sketch `Marks`.
-fn said(s: &Session) -> String {
+pub(super) fn said(s: &Session) -> String {
     let id = s.doc.features.iter().find(|f| f.name == "Marks").unwrap().id;
     s.model.results.iter().find(|r| r.id == id).and_then(|r| r.warning.clone()).unwrap_or_default()
 }
@@ -398,7 +429,7 @@ fn a_rebuild_says_when_the_curves_come_to_reach_a_turn() {
 fn a_curve_is_taken_once_and_named_when_it_fails() {
     let mut s = crate::session();
     bar(&mut s);
-    run(&mut s, "solid.cone", json!({"radius": 10, "height": 20, "base": [100, 0, 0], "body_name": "Tip"}));
+    run(&mut s, "solid.cone", json!({"radius": 10, "height": 40, "base": [100, 0, 0], "body_name": "Tip"}));
     flat(&mut s, |s| {
         run(s, "sketch.line", json!({"points": [[0, 0], [4, 0], [4, 5], [0, 100]]}));
     });
@@ -406,13 +437,14 @@ fn a_curve_is_taken_once_and_named_when_it_fails() {
     let r = run(&mut s, "sketch.wrap_to_face", json!({"source": "Flat", "face": [10, 0, 20], "curves": [ids[0], ids[0]]}));
     assert_eq!(wires(&r).len(), 1, "{r}");
     assert_eq!(pieces(&s, &wires(&r)[0]).len(), 1, "{r}");
-    let e = s.execute("sketch.wrap_to_face", &json!({"source": "Flat", "face": [105, 0, 10]})).unwrap_err().to_string();
+    let e = s.execute("sketch.wrap_to_face", &json!({"source": "Flat", "face": [107, 0, 10]})).unwrap_err().to_string();
     assert!(e.contains(&format!("curve `{}`", ids[2])), "{e}");
 }
 
-/// Where a text's words change, every curve of it is a new one: the 3D curves keep their ids in order.
+/// Where a text's words change, every curve of it is a new one: each outline's 3D curve keeps its id
+/// by the outline's place in the text.
 #[test]
-fn a_changed_text_keeps_ids_in_order() {
+fn a_changed_text_keeps_the_ids_of_its_outlines() {
     let mut s = crate::session();
     bar(&mut s);
     let mut text = Value::Null;
@@ -447,15 +479,15 @@ fn text_wraps_as_closed_outlines() {
     }
 }
 
-/// The areas of the bar's faces when a 12 x 10 mm rectangle wrapped with its corner at `anchor` has
-/// split its side at `pick`.
-fn split_areas(anchor: Value, pick: Value) -> Vec<f64> {
+/// The areas of the bar's faces when a 12 x 10 mm rectangle wrapped with its corner on the side `side` (1
+/// or -1) of X, at z = 20, has split the bar's side at `pick`.
+fn split_areas(side: i32, pick: Value) -> Vec<f64> {
     let mut s = crate::session();
     bar(&mut s);
-    flat(&mut s, |s| {
+    flat_on(&mut s, json!({"origin": [0, 0, 20], "x_dir": [0, side, 0], "y_dir": [0, 0, 1]}), |s| {
         run(s, "sketch.line", json!({"points": [[0, 0], [12, 0], [12, 10], [0, 10]], "closed": true}));
     });
-    run(&mut s, "sketch.wrap_to_face", json!({"source": "Flat", "face": anchor}));
+    run(&mut s, "sketch.wrap_to_face", json!({"source": "Flat", "face": [10, 0, 20]}));
     run(&mut s, "sketch.finish", json!({}));
     run(&mut s, "solid.split_face", json!({"faces": [pick], "body": "B", "sketch": "Marks"}));
     let faces = run(&mut s, "model.faces", json!({"body": "B"}));
@@ -466,7 +498,7 @@ fn split_areas(anchor: Value, pick: Value) -> Vec<f64> {
 /// cuts out 120 mm².
 #[test]
 fn a_wrapped_rectangle_splits_its_face() {
-    let areas = split_areas(json!([-10, 0, 20]), json!([0, 10, 20]));
+    let areas = split_areas(-1, json!([0, 10, 20]));
     let side = std::f64::consts::TAU * 10.0 * 40.0;
     assert_eq!(areas.len(), 4, "the side, its patch and the two ends: {areas:?}");
     for want in [120.0, side - 120.0] {
@@ -477,7 +509,7 @@ fn a_wrapped_rectangle_splits_its_face() {
 /// Over the seam, at 0.613 rad round the bar, the patch comes out as two faces: 120 mm² together.
 #[test]
 fn a_rectangle_over_the_seam_is_split_there_too() {
-    let areas = split_areas(json!([10, 0, 20]), json!([-10, 0, 20]));
+    let areas = split_areas(1, json!([-10, 0, 20]));
     assert_eq!(areas.len(), 5, "the side, the patch in two and the two ends: {areas:?}");
     let patch: f64 = areas.iter().filter(|a| **a < 100.0).sum();
     assert!((patch - 120.0).abs() < 2e-3 * 120.0, "{areas:?}");

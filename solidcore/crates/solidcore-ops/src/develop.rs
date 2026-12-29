@@ -1133,6 +1133,7 @@ pub fn wrap_curves(
                 solidcore::Vec3::from_array(on),
                 solidcore::Vec3::from_array(normal),
             ),
+            solidcore::Vec3::from_array(place.up),
             Vec2::from_array(place.from),
             place.angle,
             place.flip,

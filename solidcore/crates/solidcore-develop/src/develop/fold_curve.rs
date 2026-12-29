@@ -117,7 +117,7 @@ use crate::{Result, SolidError};
 #[path = "fold_wall.rs"]
 mod fold_wall;
 
-use fold_wall::{Ask, Foot, Node, Wall};
+use fold_wall::{Ask, Node, Wall};
 
 const OP: &str = "develop::fold_curve";
 
@@ -261,23 +261,25 @@ impl FlatAnchor {
     /// `near`, its x axis turned by `angle` (radians) from the parallel there.
     ///
     /// `outward` is a point of the face and the face's outward direction there: the flat reads the
-    /// right way round from that side, or with `flip` from the other. At no angle its y axis runs along the ruling, toward +Z
-    /// where the axis has a part along Z, else toward +Y, else toward +X.
+    /// right way round from that side, or with `flip` from the other. At no angle its y axis runs along
+    /// the ruling, in the sense that agrees with `up`.
     ///
     /// # Errors
     /// `NotExactClass` for any other surface and the refusals of [`Chart::of`]; `NotFinite`;
-    /// `NoUnitDirection` for a point on the axis, or an outward direction along the surface; `AtApex` for a
+    /// `NoUnitDirection` for a point on the axis, an outward direction along the surface, or an `up` square
+    /// to the axis; `AtApex` for a
     /// cone's tip or a point that is nearest to it.
     pub fn new(
         surface: &Surface,
         near: Point3,
         (on, normal): (Point3, Vec3),
+        up: Vec3,
         from: Point2,
         angle: f64,
         flip: bool,
     ) -> Result<FlatAnchor> {
         let numbers = [from.x, from.y, angle];
-        let points = [near, on, normal];
+        let points = [near, on, normal, up];
         let finite = points.into_iter().all(VecExt::is_finite);
         if !(finite && numbers.into_iter().all(f64::is_finite)) {
             return Err(fail(DevelopFailure::NotFinite));
@@ -350,8 +352,7 @@ impl FlatAnchor {
             }
             _ => return Err(fail(DevelopFailure::NotExactClass)),
         };
-        let up = upward(z);
-        let right = rightward(natural, normal, up, flip)?;
+        let (right, up) = sided(z, natural, (normal, up), flip)?;
         let (sin, cos) = det::sin_cos(angle);
         let mut anchor = FlatAnchor {
             round,
@@ -372,8 +373,7 @@ impl FlatAnchor {
 
     /// [`FlatAnchor::new`] on a B-spline `surface` with a straight line through every point, along one
     /// of its parameters, that unrolls ([`fold_wall`]). The wall's straight lines stand for the
-    /// rulings, and the direction square to them for the parallel. At no angle the flat's y axis runs along
-    /// the ruling toward `up`, or, with none given, as on a cylinder.
+    /// rulings, and the direction square to them for the parallel.
     ///
     /// The certificate that the wall unrolls is made here, once for all curves folded from the anchor.
     ///
@@ -386,33 +386,21 @@ impl FlatAnchor {
         surface: &Surface,
         near: Point3,
         (on, normal): (Point3, Vec3),
-        (from, angle): (Point2, f64),
+        up: Vec3,
+        from: Point2,
+        angle: f64,
         flip: bool,
-        up: Option<Vec3>,
     ) -> Result<FlatAnchor> {
-        let points = [near, on, normal, up.unwrap_or(Vec3::ZERO)];
         let numbers = [from.x, from.y, angle];
-        let finite = points.into_iter().all(VecExt::is_finite);
+        let finite = [near, on, normal, up].into_iter().all(VecExt::is_finite);
         if !(finite && numbers.into_iter().all(f64::is_finite)) {
             return Err(fail(DevelopFailure::NotFinite));
         }
         let (wall, foot) = Wall::new(k, surface, near)?;
         let at_apex = || fail(DevelopFailure::AtApex);
-        let Foot {
-            normal: natural, ..
-        } = wall.foot(on).ok_or_else(at_apex)?;
-        let up = match up {
-            None => upward(foot.ruling),
-            Some(up) => {
-                let along = foot.ruling.dot(up);
-                if !(along.abs() > NO_LEAN * up.length()) {
-                    return Err(fail(DevelopFailure::NoUnitDirection));
-                }
-                along.signum()
-            }
-        };
-        // Seen from the side of the ruling's normal with the ruling up, the way u grows is right.
-        let right = rightward(natural, normal, up, flip)?;
+        let side = wall.foot(on).ok_or_else(at_apex)?;
+        // The normal with the ruling up and the way u grows to the right looks at the reader.
+        let (right, up) = sided(foot.ruling, side.normal, (normal, up), flip)?;
         let (sin, cos) = det::sin_cos(angle);
         Ok(FlatAnchor {
             at: near + foot.at,
@@ -573,25 +561,27 @@ impl FlatAnchor {
     }
 }
 
-/// 1 where `z` leans toward +Z, else toward +Y, else toward +X; -1 where away from it.
-fn upward(z: Vec3) -> f64 {
-    let lean = [z.z, z.y, z.x].into_iter().find(|c| c.abs() > NO_LEAN);
-    if lean.unwrap_or(1.0) > 0.0 {
-        1.0
-    } else {
-        -1.0
-    }
-}
-
-/// Whether the flat's right runs with the surface's own (1) or against it (-1), read from the side
-/// `normal` points to, or with `flip` from the other. Seen from the `natural` normal's side with the axis
-/// up, the angle u grows to the right.
-fn rightward(natural: Vec3, normal: Vec3, up: f64, flip: bool) -> Result<f64> {
+/// Whether the flat's right runs with the surface's angle u, and its up with the `ruling`: 1 or -1
+/// each. It is read from the side the face's `normal` points to, or with `flip` from the other, and its
+/// up agrees with `up`; `natural` is the surface's own normal where the face's is given.
+fn sided(
+    ruling: Vec3,
+    natural: Vec3,
+    (normal, up): (Vec3, Vec3),
+    flip: bool,
+) -> Result<(f64, f64)> {
     let facing = natural.dot(normal);
     if !(facing.abs() > NO_LEAN * normal.length()) {
         return Err(fail(DevelopFailure::NoUnitDirection));
     }
-    Ok(if (facing > 0.0) == flip { -up } else { up })
+    let lean = ruling.dot(up);
+    if !(lean.abs() > NO_LEAN * up.length()) {
+        return Err(fail(DevelopFailure::NoUnitDirection));
+    }
+    let up = lean.signum();
+    // Seen from the natural normal's side with the axis up, the angle u grows to the right.
+    let right = if (facing > 0.0) == flip { -up } else { up };
+    Ok((right, up))
 }
 
 /// The angle of a point of a cone's flat from the ray through the anchor, in `[-π, π]`, enclosed.

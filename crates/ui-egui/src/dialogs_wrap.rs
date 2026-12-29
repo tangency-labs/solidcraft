@@ -1,14 +1,15 @@
 //! The Wrap to Face window: `sketch.wrap_to_face` from the SKETCH tab's REFERENCE panel while a
 //! sketch is being edited. Picks: a curve of the sketch to wrap (another, earlier one), the
-//! cylindrical or conical face, and where on it the wrapped sketch's origin lies (left empty: where
-//! the face was clicked). Values: the whole sketch or only the picked curves, and Flip. A line says
+//! cylindrical or conical face, and the corner, edge or sketch point the wrapped sketch's origin is
+//! placed by (left empty: it lies on the side the sketch faces, level with its origin). Values: the whole sketch or only the picked curves, and Flip. A line says
 //! which sketch is wrapped and which gets the 3D curves. They are previewed live; the command's
 //! refusals, and its notes on curves that can lie over each other or run past the edge of the face,
 //! show in the window.
 //!
 //! A wrap is a link of its sketch, not a feature of its own: Edit Wrap to Face (the context menu of
 //! its 3D curves) reopens the window with the link's stored values, and OK changes that link in
-//! place (`sketch.wrap_to_face`'s `link`). What the window has no row for, the wrapped sketch's own
+//! place (`sketch.wrap_to_face`'s `link`). The picks show where the link finds them now, by name; one
+//! left alone goes back as it is stored, and one that is gone is shown empty and said to be. What the window has no row for, the wrapped sketch's own
 //! point (`from`) and its turn (`angle`), goes back as it was stored.
 
 use cad_values::Vec3;
@@ -23,7 +24,7 @@ use crate::SolveApp;
 use crate::dialogs::tool_body::{ToolBody, render};
 use crate::dialogs::{Dialog, Kind};
 use crate::dialogs_surface::Surf;
-use crate::selection::{FACES, SKETCH_LINES, SelInput};
+use crate::selection::{EDGES, EXTERNAL_POINTS, FACES, SKETCH_LINES, SelInput, VERTICES};
 use crate::tool_form::Field;
 
 /// The command the window runs.
@@ -36,8 +37,27 @@ const WHAT: [&str; 2] = ["ui.wrap_whole_sketch", "ui.wrap_picked_curves"];
 const CURVES: &str = "ui.wrap_curves";
 /// The face pick.
 const FACE: &str = "ui.wrap_face";
-/// The pick of the place on the face.
+/// The pick the place on the face follows.
 const ANCHOR: &str = "ui.wrap_anchor";
+
+/// What the command takes of it, each in the form of the pick.
+const ANCHOR_PARAMETERS: &[&str] = &[
+    "anchor.vertex[]",
+    "anchor.vertex.x",
+    "anchor.vertex.y",
+    "anchor.vertex.z",
+    "anchor.edge[]",
+    "anchor.edge.x",
+    "anchor.edge.y",
+    "anchor.edge.z",
+    "anchor.body",
+    "anchor.sketch",
+    "anchor.point",
+    "anchor[]",
+    "anchor.x",
+    "anchor.y",
+    "anchor.z",
+];
 
 /// The window's values.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -59,9 +79,13 @@ pub struct Edited {
     pub from: [f64; 2],
     /// The turn of the wrapped sketch, degrees.
     pub angle: f64,
-    /// The stored anchor where the model is shown, and the pick it is shown as: sent as it is while
-    /// that pick stands.
-    pub anchor: ([f64; 3], Option<Sel>),
+    /// The stored face point where the model is shown, and the pick the face is shown as: sent as it
+    /// is while that pick stands.
+    pub face: ([f64; 3], Option<Sel>),
+    /// The stored anchor as the command takes it, and the pick it is shown as, likewise.
+    pub anchor: (Value, Option<Sel>),
+    /// What it was placed by is gone from the model.
+    pub anchor_lost: bool,
 }
 
 /// The picks: the curves, the face and the place on it.
@@ -69,12 +93,12 @@ pub fn inputs() -> Vec<SelInput> {
     vec![
         SelInput::new(CURVES, SKETCH_LINES, false).other_sketches().tip("ui.wrap_curves_tip"),
         SelInput::new(FACE, FACES, false).tip("ui.wrap_face_tip"),
-        SelInput::new(ANCHOR, FACES, false).places().tip("ui.wrap_anchor_tip"),
+        SelInput::new(ANCHOR, VERTICES | EDGES | EXTERNAL_POINTS, false).other_sketches().tip("ui.wrap_anchor_tip"),
     ]
 }
 
-/// Whether the pick `input` can stay empty: the place on the face, which is then where the face was
-/// clicked.
+/// Whether the pick `input` can stay empty: what the place on the face follows, which is then the
+/// wrapped sketch itself.
 pub(crate) fn optional(input: &SelInput) -> bool {
     input.label == ANCHOR
 }
@@ -119,11 +143,14 @@ pub(crate) fn rows(app: &SolveApp, host: &mut impl ToolBody, o: &mut WrapOpts, i
     let turned = o.edited.as_ref().filter(|e| e.angle != 0.0).map(|e| tr!("ui.wrap_turned", angle = &format!("{}", e.angle)));
     // Nothing is wrapped while the command refuses.
     let which = app.preview.error.is_none().then_some(which);
+    let unplaced = o.edited.as_ref().is_some_and(|e| e.anchor_lost) && picked(inputs, ANCHOR).is_empty();
+    let unplaced = unplaced.then(|| tr!("ui.wrap_anchor_lost"));
     let past = app.preview.wrap_past_face.then(|| tr!("ui.wrap_past_face"));
     let said = app.preview.warning.as_deref().map(crate::i18n::tr_diagnostic);
     render(host, fields(o));
     render(host, which.iter().map(|text| Field::hint("wrap_which", text)));
     render(host, turned.iter().map(|text| Field::hint("wrap_turned", text)));
+    render(host, unplaced.iter().map(|text| Field::warning("wrap_anchor_lost", text)));
     render(host, said.iter().map(|text| Field::warning("wrap_said", text)));
     render(host, past.iter().map(|text| Field::warning("wrap_past_face", text)));
     // One curve names the whole sketch; picked curves can be any number.
@@ -140,18 +167,23 @@ fn fields(o: &mut WrapOpts) -> [Field<'_>; 2] {
 /// `sketch.wrap_to_face`'s parameters from the window.
 pub fn command(app: &SolveApp, o: &WrapOpts, inputs: &[SelInput]) -> Result<(&'static str, Value), String> {
     let (sketch, ids) = curves(app, inputs)?;
-    let Some(Sel::Face { body, point, .. }) = picked(inputs, FACE).first() else {
+    let face = picked(inputs, FACE).first();
+    let Some(Sel::Face { body, point, .. }) = face else {
         return Err(tr!("ui.wrap_pick_face").to_string());
     };
-    let mut p = json!({"source": sketch, "face": [point.x, point.y, point.z], "body": body});
+    let at = o.edited.as_ref().filter(|e| e.face.1.as_ref() == face).map_or([point.x, point.y, point.z], |e| e.face.0);
+    let mut p = json!({"source": sketch, "face": at, "body": body});
     if o.picked_only == 1 {
         p["curves"] = json!(ids);
     }
     let shown = picked(inputs, ANCHOR).first();
     match (&o.edited, shown) {
-        (Some(e), _) if e.anchor.1.as_ref() == shown => p["anchor"] = json!(e.anchor.0),
-        (_, Some(Sel::Face { point, .. })) => p["anchor"] = json!([point.x, point.y, point.z]),
-        _ => {}
+        (_, None) => {}
+        (Some(e), _) if e.anchor.1.as_ref() == shown => p["anchor"] = e.anchor.0.clone(),
+        (_, Some(Sel::Vertex { body, point })) => p["anchor"] = json!({"vertex": [point.x, point.y, point.z], "body": body}),
+        (_, Some(Sel::Edge { body, point, .. })) => p["anchor"] = json!({"edge": [point.x, point.y, point.z], "body": body}),
+        (_, Some(Sel::ExternalSketchPoint { sketch, id })) => p["anchor"] = json!({"sketch": sketch, "point": id}),
+        _ => return Err(tr!("ui.wrap_anchor_tip").to_string()),
     }
     if o.flip {
         p["flip"] = json!(true);
@@ -167,21 +199,36 @@ pub fn command(app: &SolveApp, o: &WrapOpts, inputs: &[SelInput]) -> Result<(&'s
 /// The window's values and picks for the wrap `link` whose stored source is `source`. `None` when
 /// `source` is not a wrap.
 pub fn for_link(app: &SolveApp, link: &str, source: &LinkSource) -> Option<(WrapOpts, Vec<SelInput>)> {
-    let LinkSource::WrappedOnFace { sketch, curves, body, at, place, made } = source else { return None };
-    let only = (!body.is_empty()).then_some(body.as_str());
+    let LinkSource::WrappedOnFace { sketch, curves, at, place, .. } = source else { return None };
+    let shown = app.session.wrap_shown(link)?;
     // Stored in the frame of the sketch being edited; picks and what the command is sent are where
     // the model is shown.
     let owner = app.session.active_sketch.and_then(|id| app.session.doc.feature(id)).map(|f| f.component);
     let frame = owner.map(|c| crate::dialogs::feature_frame(&app.session, c));
     let shown_at = |p: Vec3| frame.as_ref().map_or(p, |m| solidcraft_engine::doc::apply_point(m, p));
-    let on = |p: Vec3| crate::dialogs::face_sel_on(&app.session, only, shown_at(p));
-    let anchor = on(place.anchor);
-    let at_anchor = shown_at(place.anchor);
-    // The whole sketch is shown by the first of its curves that was wrapped.
-    let shown = if curves.is_empty() { made.iter().flatten().take(1).cloned().collect() } else { curves.clone() };
+    let point = |p: Vec3| {
+        let p = shown_at(p);
+        [p.x, p.y, p.z]
+    };
+    let face = shown.face.and_then(|(body, p)| crate::dialogs::face_sel_on(&app.session, Some(&body), shown_at(p)));
+    let anchor = shown.anchor.and_then(|now| match now {
+        LinkSource::Vertex { body, at } => Some(Sel::Vertex { body, point: shown_at(at) }),
+        LinkSource::Edge { body, at } => crate::dialogs::edge_sel_on(&app.session, Some(&body), shown_at(at)),
+        LinkSource::SketchPoint { sketch, point } => Some(Sel::ExternalSketchPoint { sketch, id: point }),
+        _ => None,
+    });
+    let stored = match place.anchor.as_deref() {
+        Some(LinkSource::Vertex { body, at }) => json!({"vertex": point(*at), "body": body}),
+        Some(LinkSource::Edge { body, at }) => json!({"edge": point(*at), "body": body}),
+        Some(LinkSource::SketchPoint { sketch, point }) => json!({"sketch": sketch, "point": point}),
+        _ => Value::Null,
+    };
+    // The whole sketch is shown by the first of its curves that is wrapped.
+    let first = || app.session.doc.sketch(*sketch).ok()?.curves.iter().find(|c| !c.construction).map(|c| c.id.clone());
+    let wrapped = if curves.is_empty() { first().into_iter().collect() } else { curves.clone() };
     let picks = [
-        shown.into_iter().map(|id| Sel::ExternalSketchCurve { sketch: *sketch, id }).collect(),
-        on(*at).into_iter().collect(),
+        wrapped.into_iter().map(|id| Sel::ExternalSketchCurve { sketch: *sketch, id }).collect(),
+        face.clone().into_iter().collect(),
         anchor.clone().into_iter().collect::<Vec<_>>(),
     ];
     let o = WrapOpts {
@@ -191,7 +238,9 @@ pub fn for_link(app: &SolveApp, link: &str, source: &LinkSource) -> Option<(Wrap
             link: link.to_string(),
             from: [place.from.x, place.from.y],
             angle: place.angle,
-            anchor: ([at_anchor.x, at_anchor.y, at_anchor.z], anchor),
+            face: (point(*at), face),
+            anchor: (stored, anchor),
+            anchor_lost: shown.anchor_lost,
         }),
     };
     let mut ins = inputs();
@@ -207,8 +256,7 @@ pub fn for_link(app: &SolveApp, link: &str, source: &LinkSource) -> Option<(Wrap
 pub(crate) fn selected(app: &SolveApp) -> Option<String> {
     let [Sel::SketchCurve { id, sketch: None }] = app.session.selection.as_slice() else { return None };
     let sid = app.session.active_sketch?;
-    let state = crate::open_meshing::session_world(&app.session);
-    let sk = &state.sketch(sid)?.sketch;
+    let sk = app.session.doc.sketch(sid).ok()?;
     let link = sk.wires.get(sk.wire_index(id)?)?.link.clone()?;
     matches!(sk.link(&link)?.source, LinkSource::WrappedOnFace { .. }).then_some(link)
 }
@@ -217,8 +265,8 @@ pub(crate) fn selected(app: &SolveApp) -> Option<String> {
 /// changes that link. False when there is no such wrap.
 pub fn edit(app: &mut SolveApp, link: &str) -> bool {
     let Some(sid) = app.session.active_sketch else { return false };
-    let state = crate::open_meshing::session_world(&app.session);
-    let Some(source) = state.sketch(sid).and_then(|s| s.sketch.link(link)).map(|l| l.source.clone()) else { return false };
+    // The sketch as stored: one that fails because a pick is gone is still edited here.
+    let Some(source) = app.session.doc.sketch(sid).ok().and_then(|sk| sk.link(link)).map(|l| l.source.clone()) else { return false };
     let Some((o, ins)) = for_link(app, link, &source) else { return false };
     app.tool = None;
     app.dialog = Some(Dialog::new(Kind::Surface(Surf::Wrap(o)), ins));
@@ -282,7 +330,7 @@ pub(crate) fn registration() -> Result<Registration, String> {
         let mut given = vec![
             group("pick_0", "wrapped", if picked_only == 1 { &["source", "curves[]"][..] } else { &["source"][..] })?,
             group("pick_1", "face", &["face[]", "face.x", "face.y", "face.z", "body"])?,
-            group("pick_2", "anchor", &["anchor[]", "anchor.x", "anchor.y", "anchor.z"])?,
+            group("pick_2", "anchor", ANCHOR_PARAMETERS)?,
             Input { parameter: None, route: Route::Panel(row("wrap_what")?) },
             Input { parameter: Some("flip"), route: Route::Panel(row("flip")?) },
             system("from[]", from),

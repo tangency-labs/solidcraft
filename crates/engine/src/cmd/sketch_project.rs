@@ -5,7 +5,7 @@
 
 use cad_values::{Plane, Vec2, Vec3};
 use serde_json::{Value, json};
-use solidcraft_doc::project::resolve_at;
+use solidcraft_doc::project::{WrapNames, resolve_at};
 use solidcraft_doc::{Document, FeatureKind};
 use solidcraft_geom::prelude::*;
 use solidcraft_sketch::{ConstraintKind, LinkKind, LinkPlacement, LinkSource, Sketch, SurfaceDirection};
@@ -578,6 +578,13 @@ fn check_link_source(s: &Session, id: u64, src: &LinkSource, cmd: &str) -> Resul
         check_link_source(s, id, a, cmd)?;
         return check_link_source(s, id, b, cmd);
     }
+    // Its face's body by the face's point; what it is placed by is a reference of its own.
+    if let LinkSource::WrappedOnFace { body, place, .. } = src {
+        if !body.is_empty() {
+            projection_body(s, id, src, body, None, cmd)?;
+        }
+        return place.anchor.iter().try_for_each(|anchor| check_link_source(s, id, anchor, cmd));
+    }
     for name in src.bodies().into_iter().filter(|name| !name.is_empty()) {
         projection_body(s, id, src, name, None, cmd)?;
     }
@@ -972,7 +979,6 @@ fn rename_link_body(source: &mut LinkSource, renames: &std::collections::HashMap
         | LinkSource::OnSurface { body, .. }
         | LinkSource::Iso { body, .. }
         | LinkSource::Helix { body, .. }
-        | LinkSource::WrappedOnFace { body, .. }
         | LinkSource::Spun { body, .. } => {
             if let Some(new) = renames.get(body.as_str()) {
                 body.clone_from(new);
@@ -982,6 +988,14 @@ fn rename_link_body(source: &mut LinkSource, renames: &std::collections::HashMap
             }
         }
         LinkSource::Intersection { a, b } => rename_link_body(a, renames) | rename_link_body(b, renames),
+        LinkSource::WrappedOnFace { body, place, .. } => {
+            let mut changed = false;
+            if let Some(new) = renames.get(body.as_str()) {
+                body.clone_from(new);
+                changed = true;
+            }
+            changed | place.anchor.as_mut().is_some_and(|anchor| rename_link_body(anchor, renames))
+        }
         LinkSource::FaceOffset { body, from, .. } => {
             let mut changed = false;
             if let Some(new) = renames.get(body.as_str()) {
@@ -1447,6 +1461,9 @@ fn add_link_unless_present(
         l.face_name = name;
         l.edge_name = edge_name;
         l.vertex_name = vertex_name;
+        if let Some(names) = r.wrap_names {
+            names.keep_in(l);
+        }
         l.sketch_placements = sketch_placements;
         l.scan_fit = r.scan_fit;
         l.closed_control_spline = r.closed_control_spline;
@@ -1827,9 +1844,9 @@ pub(super) fn one_link_noting_cut(s: &mut Session, cmd: &str, kind: LinkKind, sr
 /// Change link `link` of the active sketch, a link that makes only 3D curves and whose source
 /// `is_kind` accepts, to read `src` instead, and report it: one undo step, the link and its 3D
 /// curves keep their ids (constraints and features naming them stay), as Edit Text keeps a text's.
-/// `check` reads `src` in the model it is resolved against first, beside the source the link has
-/// (from which it may carry over what `src` leaves out); its refusal refuses the change, and its
-/// answer comes back with the link.
+/// `check` reads `src` in the model it is resolved against first, beside the link as it is (from
+/// which it may carry over what `src` leaves out); its refusal refuses the change, and its answer
+/// comes back with the link. A wrapped sketch's also gives the names its picks are found by.
 ///
 /// A source sketch the link already read is read where it was captured, as the link's refresh
 /// reads it: an edit of the distance alone must not re-pin it to where its component stands now,
@@ -1841,7 +1858,11 @@ pub(super) fn relink<T>(
     link: &str,
     mut src: LinkSource,
     is_kind: impl Fn(&LinkSource) -> bool,
-    check: impl FnOnce(&solidcraft_doc::ModelState, &LinkSource, &mut LinkSource) -> std::result::Result<T, solidcraft_doc::DocError>,
+    check: impl FnOnce(
+        &solidcraft_doc::ModelState,
+        &solidcraft_sketch::Link,
+        &mut LinkSource,
+    ) -> std::result::Result<(T, Option<WrapNames>), solidcraft_doc::DocError>,
 ) -> Result<(LinkMade, T)> {
     let id = sketch_store::active(s).ok_or_else(|| EngineError::Other("no sketch is being edited".into()))?;
     sketch_store::update(s, id, |s, doc, sk| {
@@ -1874,8 +1895,12 @@ pub(super) fn relink<T>(
         };
         let reading = solidcraft_sketch::Link { source: src.clone(), sketch_placements: sketch_placements.clone(), ..old.clone() };
         let st = solidcraft_doc::project::state_for_link(captured, &st, &reading, frame.as_ref()).map_err(|e| bad(cmd, format!("{what}: {e}")))?;
-        let checked = check(&st, &old.source, &mut src).map_err(|e| bad(cmd, e.to_string()))?;
-        let r = resolve_at(&doc, &vals, &st, &plane, old.kind, &src, frame.as_ref()).map_err(|e| bad(cmd, format!("{what}: {e}")))?;
+        let (checked, names) = check(&st, &old, &mut src).map_err(|e| bad(cmd, e.to_string()))?;
+        let r = match names {
+            Some(names) => solidcraft_doc::project::resolve_wrap(&st, &src, names),
+            None => resolve_at(&doc, &vals, &st, &plane, old.kind, &src, frame.as_ref()),
+        }
+        .map_err(|e| bad(cmd, format!("{what}: {e}")))?;
         if !r.geom.is_empty() {
             return Err(bad(cmd, format!("{what} makes sketch curves, which this change does not keep")));
         }
@@ -1884,6 +1909,9 @@ pub(super) fn relink<T>(
         sk.set_link_source(link, r.source);
         if let Some(l) = sk.links.iter_mut().find(|l| l.id == link) {
             l.sketch_placements = sketch_placements;
+            if let Some(names) = r.wrap_names {
+                names.keep_in(l);
+            }
         }
         sk.set_link_lost(link, false);
         sk.set_link_wires_as(link, &r.wires, kept)?;

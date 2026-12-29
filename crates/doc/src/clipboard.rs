@@ -132,6 +132,13 @@ impl<'a> FrozenFaces<'a> {
         }
     }
 
+    /// The faces for the face name and for the edge and vertex names of a sketch link to `source`. A
+    /// wrapped sketch's face and what it is placed by can be on two bodies.
+    fn linked_names(self, source: &solidcraft_sketch::LinkSource) -> (Self, Self) {
+        let solidcraft_sketch::LinkSource::WrappedOnFace { body, place, .. } = source else { return (self.linked(source), self.linked(source)) };
+        (self.on(body), place.anchor.as_deref().map_or(self, |anchor| self.linked(anchor)))
+    }
+
     fn get(&self, name: &str) -> Option<&'a Option<String>> {
         self.on.and_then(|faces| faces.get(name)).or_else(|| self.shared.get(name))
     }
@@ -596,11 +603,20 @@ pub(crate) fn remap_link(source: &mut solidcraft_sketch::LinkSource, ids: &BTree
                 *sketch = *new;
             }
         }
-        LinkSource::OnSurface { sketch, body, .. } | LinkSource::WrappedOnFace { sketch, body, .. } => {
+        LinkSource::OnSurface { sketch, body, .. } => {
             if let Some(new) = ids.get(sketch) {
                 *sketch = *new;
             }
             mapped_name(body, bodies);
+        }
+        LinkSource::WrappedOnFace { sketch, body, place, .. } => {
+            if let Some(new) = ids.get(sketch) {
+                *sketch = *new;
+            }
+            mapped_name(body, bodies);
+            if let Some(anchor) = &mut place.anchor {
+                remap_link(anchor, ids, bodies, depth + 1);
+            }
         }
         LinkSource::Intersection { a, b } => {
             remap_link(a, ids, bodies, depth + 1);
@@ -878,7 +894,7 @@ impl crate::Feature {
                     }
                 }
                 for link in &mut sketch.links {
-                    let faces = frozen_faces.linked(&link.source);
+                    let (faces, edges) = frozen_faces.linked_names(&link.source);
                     remap_link(&mut link.source, ids, bodies, 0);
                     for pin in &mut link.sketch_placements {
                         if let Some(id) = ids.get(&pin.sketch) {
@@ -893,11 +909,11 @@ impl crate::Feature {
                         *n = remap_frozen_faces(n, ids, bodies, faces)?;
                     }
                     for n in link.edge_name.iter_mut().chain(&mut link.vertex_name).chain(&mut link.omit_edges) {
-                        *n = remap_frozen_faces(n, ids, bodies, faces)?;
+                        *n = remap_frozen_faces(n, ids, bodies, edges)?;
                     }
                     for n in &mut link.curve_edges {
                         if !n.is_empty() {
-                            *n = remap_frozen_faces(n, ids, bodies, faces).unwrap_or_default();
+                            *n = remap_frozen_faces(n, ids, bodies, edges).unwrap_or_default();
                         }
                     }
                 }
@@ -1227,6 +1243,9 @@ fn checked_link(source: &solidcraft_sketch::LinkSource, depth: usize) -> crate::
             checked_link(b, depth + 1)?;
         }
         solidcraft_sketch::LinkSource::FaceOffset { from, .. } => checked_link(from, depth + 1)?,
+        solidcraft_sketch::LinkSource::WrappedOnFace { place, .. } => {
+            place.anchor.iter().try_for_each(|anchor| checked_link(anchor, depth + 1))?;
+        }
         _ => {}
     }
     Ok(())
@@ -1235,6 +1254,35 @@ fn checked_link(source: &solidcraft_sketch::LinkSource, depth: usize) -> crate::
 #[cfg(test)]
 mod clone_tests {
     use super::*;
+
+    /// A copied wrap reads the copies: of the sketch, of its face's body, and of what it is placed by.
+    #[test]
+    fn a_wrap_and_what_it_is_placed_by_are_remapped() {
+        use solidcraft_sketch::{LinkSource, WrapPlace, WrapSense, WrapSide};
+        let wrap = |sketch: u64, body: &str, anchor: LinkSource| LinkSource::WrappedOnFace {
+            sketch,
+            curves: Vec::new(),
+            body: body.into(),
+            at: Default::default(),
+            place: Box::new(WrapPlace {
+                anchor: Some(Box::new(anchor)),
+                from: Default::default(),
+                angle: 0.0,
+                flip: false,
+                sense: WrapSense { up: cad_values::Vec3::Z, side: WrapSide::Front },
+            }),
+            made: Vec::new(),
+        };
+        let ids = BTreeMap::from([(7, 17), (8, 18)]);
+        let bodies = BTreeMap::from([("Bar".into(), "Bar 2".into()), ("Lid".into(), "Lid 2".into())]);
+        let corner = |body: &str| LinkSource::Vertex { body: body.into(), at: Default::default() };
+        let point = |sketch| LinkSource::SketchPoint { sketch, point: "p1".into() };
+        for (was, now) in [(corner("Lid"), corner("Lid 2")), (point(8), point(18))] {
+            let mut link = wrap(7, "Bar", was);
+            remap_link(&mut link, &ids, &bodies, 0);
+            assert_eq!(link, wrap(17, "Bar 2", now));
+        }
+    }
 
     #[test]
     fn remapping_in_place_keeps_mirror_datum_and_distinguishes_body_and_feature_sources() {
