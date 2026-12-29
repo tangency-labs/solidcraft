@@ -27653,7 +27653,7 @@ mod tests {
         let mesh = body.mesh();
         let proj = projection(&app, Rect::from_min_size(Pos2::ZERO, vec2(800., 600.)));
         for e in mesh.edges.iter().enumerate().filter(|(i, _)| !mesh.edge_visible(*i)).map(|(_, e)| e) {
-            let hits = pick_all(&app, &proj, proj.to_screen((e[0] + e[e.len() - 1]) * 0.5).unwrap());
+            let hits = pick_all(&app, &proj, proj.to_screen(e[e.len() / 2]).unwrap());
             assert!(!hits.iter().any(|h| matches!(h, Hit::Edge { .. })), "{hits:?}");
         }
         // A body whose edge lines are hidden (`body.edge_lines`) shows no seam either.
