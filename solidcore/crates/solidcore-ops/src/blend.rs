@@ -16266,7 +16266,11 @@ fn chamfer_sides_impl_in(
 /// the same chamfer asked again after a refusal, to be cut off by an open run of walls
 /// ([`BlendOptions::square_wall_runs`]), at which they were refused before. Then once
 /// with the corners solved from their own stations ([`with_corner_stations`], solidcraft#39098): the
-/// foot of a leaning loft closes that way whichever edge comes first. Where they are refused,
+/// foot of a leaning loft closes that way whichever edge comes first. A chamfer that built only
+/// with one offset can so keep its setback; what the runs before build is built as it was. It is
+/// left out for a size only tried and where this is not `first_asked`, as those before it, but not
+/// where no trace was led astray: a corner is no trace. It is refused where it ends on another edge
+/// that the same two faces meet along. Where they are refused,
 /// the rest goes as if none of these had run. [`with_rim_chamfers`] leaves out `round_the_rim` or
 /// all the others.
 ///
@@ -16413,12 +16417,23 @@ fn held_or_one_offset<T>(
             return Ok(built);
         }
     }
-    match crate::body::expecting_unchanged(body, edits, || with_corner_stations(&attempt)) {
-        Ok(built) => return Ok(built),
-        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
-            return Err(e);
+    // (solidcraft#39098) the setback held, with the corners solved from their own stations. One that
+    // ends on another edge the same two faces meet along is refused: `again` is asked as before
+    if first_asked && !estimated_sizes() {
+        let (made, elsewhere) = crate::body::refusing_ends_elsewhere(body, edits, || {
+            crate::attempts::run("ops.blend.chamfer_corner_stations", || {
+                crate::body::expecting_unchanged(body, edits, || with_corner_stations(attempt))
+            })
+        });
+        match made {
+            Ok(built) => return Ok(built),
+            Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
+            Err(e @ Error::ChangedMeanwhile) if !elsewhere => return Err(e),
+            Err(_) => {
+                crate::session::note_back(note);
+                crate::session::code_back(code);
+            }
         }
-        Err(_) => {}
     }
     match refused {
         // a refusal as too large for its faces (the room checks of a chamfer held at every
