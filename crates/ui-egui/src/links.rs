@@ -96,6 +96,13 @@ pub fn title_bar(app: &SolveApp) -> impl Iterator<Item = &'static Link> + '_ {
     LINKS.iter().filter(|l| (l.shown)(&app.preferences))
 }
 
+/// Whether the title bar shows this link's pill: its preference is on, and the pill was not taken
+/// off the bar.
+pub fn on_title_bar(app: &SolveApp, link: &Link) -> bool {
+    let id = if link.id == "kofi" { "donate" } else { link.id };
+    (link.shown)(&app.preferences) && app.toolbar_custom.app_bar.items.iter().any(|item| item.id == id && item.shown)
+}
+
 /// The title bar's pills, left to right; `wide` gives the named ones their name.
 pub fn pills(app: &SolveApp, wide: bool) -> Vec<solidcraft_ui_kit::app_bar::Pill<'static>> {
     title_bar(app)

@@ -86,6 +86,8 @@ pub struct Start<'a, A> {
     pub recent: Vec<Recent<'a, A>>,
     pub samples_title: Label<'a>,
     pub samples: Vec<Sample<'a, A>>,
+    /// A button in place of the samples, for a host that keeps them out of sight until asked.
+    pub samples_button: Option<(Label<'a>, A)>,
 }
 
 /// A grid of action tiles; `grid` keeps its widgets' state apart from other grids.
@@ -292,7 +294,7 @@ fn tile_grid<A>(ui: &mut egui::Ui, tiles: Tiles<'_, A>, chosen: &mut Option<A>) 
 
 fn start_content<A>(ui: &mut egui::Ui, id: &str, start: Start<'_, A>, chosen: &mut Option<A>) {
     let t = Tokens::get();
-    let Start { banner, actions_title, actions, recent_title, recent_empty, recent, samples_title, samples } = start;
+    let Start { banner, actions_title, actions, recent_title, recent_empty, recent, samples_title, samples, samples_button } = start;
     if let Some(banner) = banner {
         let banner_id = format!("{id}:recovery");
         let message = RecoveryMessage {
@@ -369,6 +371,15 @@ fn start_content<A>(ui: &mut egui::Ui, id: &str, start: Start<'_, A>, chosen: &m
             }
         });
     });
+    if let Some((label, action)) = samples_button {
+        ui.add_space(t.space_10);
+        let response = crate::text_button(ui, &label, true);
+        publish(&format!("{id}:show_samples"), &response);
+        if response.clicked() {
+            *chosen = Some(action);
+        }
+        return;
+    }
     ui.add_space(t.file_section_gap);
     FileView::section(ui, &samples_title, t.space_10, |ui| {
         let (shown, picks): (Vec<_>, Vec<_>) =
@@ -502,6 +513,7 @@ mod tests {
                         chosen: Picked::Sample(i),
                     })
                     .collect(),
+                samples_button: None,
             })),
         }
     }

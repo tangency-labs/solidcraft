@@ -1,0 +1,50 @@
+{
+  "en": {
+    "home.show_samples": "Show samples",
+    "home.start_hint_compact": "Create a design or open a recent file.",
+    "prefs.compact_start_page": "Compact start page",
+    "prefs.compact_start_page_tip": "Leaves out the document commands, New, Open and Crash reports at the side of the start page: they are in its tiles and in the File and Help menus. The samples stay behind a button."
+  },
+  "ar": {
+    "home.show_samples": "إظهار الأمثلة",
+    "home.start_hint_compact": "أنشئ تصميمًا أو افتح ملفًا حديثًا.",
+    "prefs.compact_start_page": "صفحة بداية مختصرة",
+    "prefs.compact_start_page_tip": "تُخفي أوامر المستند و«جديد» و«فتح» وتقارير الأعطال من جانب صفحة البداية، فهي موجودة في مربعاتها وفي قائمتي «ملف» و«المساعدة». وتبقى الأمثلة خلف زر."
+  },
+  "de": {
+    "home.show_samples": "Beispiele anzeigen",
+    "home.start_hint_compact": "Erstellen Sie einen Entwurf oder öffnen Sie eine zuletzt verwendete Datei.",
+    "prefs.compact_start_page": "Kompakte Startseite",
+    "prefs.compact_start_page_tip": "Lässt am Rand der Startseite die Dokumentbefehle, Neu, Öffnen und Absturzberichte weg: Sie stehen in den Kacheln und in den Menüs Datei und Hilfe. Die Beispiele liegen hinter einer Schaltfläche."
+  },
+  "he": {
+    "home.show_samples": "הצגת הדוגמאות",
+    "home.start_hint_compact": "יצירת תכן או פתיחת קובץ אחרון.",
+    "prefs.compact_start_page": "דף פתיחה מצומצם",
+    "prefs.compact_start_page_tip": "משמיט מצד דף הפתיחה את פקודות המסמך, חדש, פתיחה ודוחות קריסה: הם נמצאים באריחים ובתפריטים קובץ ועזרה. הדוגמאות נשארות מאחורי כפתור."
+  },
+  "ja": {
+    "home.show_samples": "サンプルを表示",
+    "home.start_hint_compact": "デザインを作成するか、最近使用したファイルを開きます。",
+    "prefs.compact_start_page": "コンパクトなスタートページ",
+    "prefs.compact_start_page_tip": "スタートページの横の一覧から、ドキュメントのコマンド、新規、開く、クラッシュレポートを省きます。これらはタイルと、ファイルメニューとヘルプメニューにあります。サンプルはボタンで表示します。"
+  },
+  "ko": {
+    "home.show_samples": "샘플 표시",
+    "home.start_hint_compact": "디자인을 만들거나 최근 파일을 엽니다.",
+    "prefs.compact_start_page": "간결한 시작 페이지",
+    "prefs.compact_start_page_tip": "시작 페이지 옆 목록에서 문서 명령, 새로 만들기, 열기, 충돌 보고서를 뺍니다. 이 항목들은 타일과 파일 및 도움말 메뉴에 있습니다. 샘플은 버튼을 눌러 표시합니다."
+  },
+  "vi": {
+    "home.show_samples": "Hiện các mẫu",
+    "home.start_hint_compact": "Tạo thiết kế hoặc mở một tệp gần đây.",
+    "prefs.compact_start_page": "Trang bắt đầu thu gọn",
+    "prefs.compact_start_page_tip": "Bỏ các lệnh tài liệu, Mới, Mở và Báo cáo sự cố ở cạnh trang bắt đầu: chúng có trong các ô và trong menu Tệp và Trợ giúp. Các mẫu nằm sau một nút."
+  },
+  "zh": {
+    "home.show_samples": "显示示例",
+    "home.start_hint_compact": "创建设计或打开最近的文件。",
+    "prefs.compact_start_page": "精简起始页",
+    "prefs.compact_start_page_tip": "起始页侧栏不再列出文档命令、新建、打开和崩溃报告：它们在磁贴以及“文件”和“帮助”菜单中。示例收在一个按钮后面。"
+  }
+}
