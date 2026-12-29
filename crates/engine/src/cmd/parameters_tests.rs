@@ -1486,6 +1486,47 @@ fn a_dimension_between_two_free_points_driven_to_zero_and_back_keeps_its_sides()
     }
 }
 
+/// #39568: a sketch's driven angle between a base and a slanted edge, `right` tall at one end and
+/// 60 mm at the other, reads the angle between them whichever way the edge leans: in the solved
+/// sketch, in the stored one and by its parameter, after each edit and after undoing them.
+#[test]
+fn a_driven_angle_keeps_its_angle_when_a_parameter_leans_its_edge_the_other_way() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "right", "expression": "100 mm"}));
+    let feature = run(&mut s, "sketch.create", json!({"plane": "XZ"}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [60, 0], [60, 100], [0, 60]], "closed": true}));
+    run(&mut s, "sketch.constraint.horizontal", json!({"line": "l1"}));
+    for (line, length) in [("l2", json!("right")), ("l4", json!(60))] {
+        run(&mut s, "sketch.constraint.vertical", json!({"line": line}));
+        run(&mut s, "sketch.dimension", json!({"entities": [line], "value": length}));
+    }
+    run(&mut s, "sketch.dimension", json!({"entities": ["l1"], "value": 60}));
+    let made = run(&mut s, "sketch.dimension", json!({"entities": ["l1", "l3"], "type": "angle", "driven": true, "name": "tilt"}));
+    run(&mut s, "sketch.finish", json!({}));
+    let slope = |right: f64| ((right - 60.0).abs() / 60.0).det_atan().to_degrees();
+    assert!((made["measured"].as_f64().unwrap() - slope(100.0)).abs() < 1e-6, "{made}");
+    let reads = |s: &Session, right: f64| {
+        let solved = s.model.state().sketch(feature).unwrap().sketch.clone();
+        for sk in [&solved, s.doc.sketch(feature).unwrap()] {
+            let c = sk.constraints.iter().find(|c| c.driven).unwrap();
+            for angle in [c.kind.value(), solidcraft_sketch::measure_dimension(sk, &c.kind)] {
+                assert!((angle.unwrap().to_degrees() - slope(right)).abs() < 1e-6, "right {right}: {c:?}");
+            }
+        }
+        let tilt = s.model.state().driven_params()["tilt"].to_kind(solidcraft_doc::expr::Kind::Angle).unwrap();
+        assert!((tilt.to_degrees() - slope(right)).abs() < 1e-6, "right {right}: tilt {tilt}");
+    };
+    let edits = [20.0, 100.0, 60.0, 20.0, 140.0, 30.0];
+    for right in edits {
+        run(&mut s, "parameters.change", json!({"name": "right", "expression": format!("{right} mm")}));
+        reads(&s, right);
+    }
+    for right in edits.into_iter().rev().skip(1).chain([100.0]) {
+        run(&mut s, "edit.undo", json!({}));
+        reads(&s, right);
+    }
+}
+
 #[test]
 fn an_unsolvable_value_edit_is_refused_and_changes_nothing() {
     let (mut s, feature, params) = linkage_session();

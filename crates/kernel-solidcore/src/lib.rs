@@ -85,6 +85,7 @@ mod continuity_order;
 #[cfg(test)]
 mod coplanar_tests;
 mod corner_g2;
+mod crossing;
 mod curvature_comb;
 mod cylinder_clear;
 #[cfg(test)]
