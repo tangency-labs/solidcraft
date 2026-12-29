@@ -922,6 +922,9 @@ impl<O: Copy + PartialEq> FilletExecutive<O> {
             self.error.no_room = refusal.reason;
         }
         if let Some((face, at)) = narrow {
+            // every field of the site: an earlier failure's edge or vertex may still be there
+            self.error.edge = edge;
+            self.error.vertex = None;
             self.error.side_face = None;
             self.error.end_face = Some(face);
             self.error.location = Some(at);
