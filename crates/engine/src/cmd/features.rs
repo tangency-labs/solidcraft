@@ -9049,26 +9049,30 @@ fn split_body(s: &mut Session, p: &Value) -> Result<Value> {
             return Err(bad(cmd, format!("`{key}` is about one body's split, so it takes no `more_bodies`")));
         }
     }
-    let mut bodies: Vec<&str> = std::iter::once(body).chain(more.iter().map(String::as_str)).collect();
-    for (k, name) in bodies.iter().enumerate() {
-        if s.model.state().body(name).is_none() {
-            return Err(bad(cmd, format!("no body `{name}`")));
-        }
-        if bodies.get(..k).is_some_and(|before| before.contains(name)) {
-            return Err(bad(cmd, format!("`{name}` is named twice")));
-        }
-    }
-    // A face of one of the bodies as the tool: that body last, as its split may cut the face.
-    let tool = p.get("tool").and_then(|t| t.get("body")).and_then(Value::as_str);
-    bodies.sort_by_key(|name| tool == Some(*name));
-    let mut whole: Option<Value> = None;
-    for name in &bodies {
+    // Each body's own call, with the tool in the frame of its part, all read from the design as it
+    // is before the first split. The body's name in the part is what the split keeps.
+    let mut calls: Vec<(&str, String, Value)> = Vec::with_capacity(more.len() + 1);
+    for name in std::iter::once(body).chain(more.iter().map(String::as_str)) {
         let mut one = p.clone();
         if let Some(map) = one.as_object_mut() {
             map.remove("more_bodies");
             map.insert("body".into(), json!(name));
         }
-        let reply = split_one_body(s, &one).map_err(|e| match e {
+        let one = crate::frames::to_local(s, cmd, &one)?.unwrap_or(one);
+        let own = str_(&one, "body").unwrap_or(name).to_string();
+        if s.model.state().body(&own).is_none() {
+            return Err(bad(cmd, format!("no body `{name}`")));
+        }
+        if calls.iter().any(|(_, before, _)| *before == own) {
+            return Err(bad(cmd, format!("`{name}` is named twice")));
+        }
+        calls.push((name, own, one));
+    }
+    // A face of one of the bodies as the tool: that body last, as its split may cut the face.
+    calls.sort_by_key(|(_, own, one)| one.get("tool").and_then(|t| t.get("body")).and_then(Value::as_str) == Some(own.as_str()));
+    let mut whole: Option<Value> = None;
+    for (name, _, one) in &calls {
+        let reply = split_one_body(s, one).map_err(|e| match e {
             refused @ EngineError::BadParams { .. } => refused,
             failed => EngineError::Other(format!("`{name}`: {failed}")),
         })?;

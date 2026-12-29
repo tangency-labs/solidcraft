@@ -43,9 +43,10 @@ pub(super) fn body_input() -> SelInput {
     SelInput::new("Body to split", BODIES, false).tip("ui.split_body.bodies_tip")
 }
 
-/// Whether the add key may add `sel` to the bodies to split. A saved split is one body's.
+/// Whether the add key may add `sel` to the bodies to split. A saved split is one body's, and so
+/// is Keep One Piece.
 pub(super) fn adds_body(d: &Dialog, sel: &Sel) -> bool {
-    d.active == 0 && d.editing.is_none() && matches!(d.kind, Kind::Split { .. }) && matches!(sel, Sel::Body { .. })
+    d.active == 0 && d.editing.is_none() && matches!(d.kind, Kind::Split { trim: false, .. }) && matches!(sel, Sel::Body { .. })
 }
 
 /// A box over several bodies picks them all, as the add key does one by one.
@@ -132,20 +133,30 @@ pub(super) fn params(s: &Session, d: &Dialog, preview: bool) -> Result<Value, St
 
 /// Render this before the picks because the mode changes the second pick's role.
 pub(super) fn mode(host: &mut impl ToolBody, d: &mut Dialog) {
-    let Kind::Split { trim, .. } = &mut d.kind else { return };
-    let mut selected = usize::from(*trim);
+    let Kind::Split { trim, .. } = d.kind else { return };
+    let mut selected = usize::from(trim);
     let options = [tr!("ui.split_body.trim.keep_all"), tr!("ui.split_body.trim.keep_one")];
     render(host, [Field::choice("split_body_result", tr!("ui.split_body.trim.result"), &mut selected, &options)]);
-    if selected == usize::from(*trim) {
-        return;
+    if selected != usize::from(trim) {
+        set_trim(d, selected == 1);
     }
-    *trim = selected == 1;
+}
+
+/// Switch between Keep All Pieces and Keep One Piece, each with its own tools. Keep One Piece is
+/// about one body: the first of several stays.
+pub(crate) fn set_trim(d: &mut Dialog, on: bool) {
+    let Kind::Split { trim, .. } = &mut d.kind else { return };
+    *trim = on;
+    if on && let Some(input) = d.inputs.first_mut() {
+        input.items.truncate(1);
+        input.multi = false;
+    }
     if let Some(input) = d.inputs.get_mut(1) {
-        let next = plane_input(*trim);
+        let next = plane_input(on);
         d.mode_drafts.replace_pick(input, next.label, next.accept);
-        input.multi = *trim || input.items.len() > 1;
+        input.multi = on || input.items.len() > 1;
     }
-    if !*trim {
+    if !on {
         d.split_trim.source = None;
         d.split_trim.choices.clear();
         d.split_trim.choice = None;

@@ -6463,9 +6463,22 @@ fn split_body_takes_several_bodies_with_the_add_key_or_a_box() {
     d.pick(&app.session, Sel::Plane { name: "Cut".into(), feature: None });
     let (_, p) = crate::dialogs::apply_commands(&app, &d).unwrap().remove(0);
     assert_eq!((&p["body"], &p["more_bodies"]), (&json!("Left"), &json!(["Right"])), "{p}");
-    d.kind = crate::dialogs::Kind::Split { sheet: 0, trim: true };
-    assert!(crate::dialogs::apply_commands(&app, &d).is_err(), "Keep One Piece is about one body");
-    d.kind = crate::dialogs::Kind::Split { sheet: 0, trim: false };
+    // Keep One Piece is about one body: the switch keeps the first, a box or the add key takes no
+    // more, and a list that got there some other way is refused.
+    let mut one = d.clone();
+    crate::dialogs::split_trim::set_trim(&mut one, true);
+    assert_eq!(one.inputs[0].items, std::slice::from_ref(&left));
+    one.active = 0;
+    one.prepare_add_pick(&app.session, &right);
+    one.pick(&app.session, right.clone());
+    assert_eq!(one.inputs[0].items, std::slice::from_ref(&right), "the add key replaces it");
+    one.active = 0;
+    one.take_box(&app.session, vec![left.clone(), right.clone()], false);
+    assert_eq!(one.inputs[0].items.len(), 1, "{:?}", one.inputs[0].items);
+    one.inputs[0].items = vec![left.clone(), right.clone()];
+    one.inputs[1].items = vec![Sel::Plane { name: "Cut".into(), feature: None }];
+    let refused = crate::dialogs::apply_commands(&app, &one).unwrap_err();
+    assert_eq!(refused, crate::tr!("ui.split_body.trim.one_body"));
     crate::dialogs::run_dialog(&mut app, &d).unwrap();
     assert_eq!(app.session.model.state().bodies.len(), 4);
     app.session.execute("edit.undo", &json!({})).unwrap();

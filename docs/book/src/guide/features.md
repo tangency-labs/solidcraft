@@ -683,7 +683,7 @@ or with a solid.
 
 1. Start **Split Body**.
 2. For **Body to split**, pick the body you want to cut. To cut several bodies with the same tool,
-   hold Ctrl and click them, or drag a box over them.
+   hold Ctrl and click them, or drag a box over them, and then click the **Splitting tool** field.
 3. For **Splitting tool**, pick the other body in the Browser. Or click a face of it in the view:
    a **Cut with** choice appears, and **Whole body** makes all of it cut.
 4. Press OK.

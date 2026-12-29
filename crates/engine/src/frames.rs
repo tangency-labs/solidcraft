@@ -163,6 +163,7 @@ pub(crate) const BODY_NAME_KEYS: &[&str] = &[
     "face_body",
     "ignore",
     "keep_body",
+    "more_bodies",
     "part",
     "participants",
     "path_body",
@@ -285,6 +286,7 @@ fn table(id: &str) -> &'static [(&'static str, K)] {
             ("tool_faces", ToolPicks),
             ("bodies", Body),
             ("body", Body),
+            ("more_bodies", Body),
             ("keep_name_at", BodyPoint),
         ],
         "plastic.boss" | "plastic.snap_fit" | "plastic.rest" => {
@@ -1950,6 +1952,11 @@ fn to_local_unchecked(s: &Session, id: &str, params: &Value) -> crate::Result<Op
     // where nothing is placed (`map_local`).
     let axis_edit = id == "timeline.redefine"
         && matches!(params.get("command").and_then(Value::as_str), Some("solid.revolve" | "surface.revolve" | "solid.coil"));
+    // A split of several bodies maps each body's own call (`split_body`): their parts may be
+    // placed apart, and the tool goes into the frame of the body it splits.
+    if id == "solid.split_body" && params.get("more_bodies").and_then(Value::as_array).is_some_and(|more| !more.is_empty()) {
+        return Ok(None);
+    }
     let grouped_thread = grouped_thread_faces(id, params);
     let copying = id == "solid.move" && params.get("copy").and_then(Value::as_bool) == Some(true);
     let copy_edit = id == "timeline.redefine" && edited_copy_frames(s, params).is_some();
