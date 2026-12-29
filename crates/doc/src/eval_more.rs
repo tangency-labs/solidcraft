@@ -6272,7 +6272,8 @@ mod tests {
         let mut st = ModelState::default();
         st.bodies.push(ModelBody::new("Cylinder".into(), body, 2));
         let undrafted = RibDraft { angle: 0.0, pull: None, both_sides: None };
-        let rib = rib_tool_normal(&st, &ss, &["line".into()], 2.0, None, false, false, false, undrafted, None).unwrap();
+        let path = rib_path(&st, &ss, &["line".into()], [(RibEndMode::Auto, 0.0); 2], false, false).unwrap();
+        let rib = rib_tool_normal(&st, &ss, &["line".into()], 2.0, None, false, path, false, false, undrafted, None).unwrap();
         let bounds = rib.0.body.exact_bounds().unwrap();
         assert!((bounds.min.z - (-7.0)).abs() < 1e-9, "{bounds:?}");
         assert_eq!(bounds.max.z, 0.0);
@@ -6283,7 +6284,8 @@ mod tests {
         st.bodies.clear();
         let body = kernel::cylinder(Vec3::new(-2.0, -10.0, 0.0), Vec3::new(1.0, 0.0, 0.0), 5.0, 4.0).unwrap();
         st.bodies.push(ModelBody::new("Cylinder".into(), body, 2));
-        let rib = rib_tool(&st, &ss, &["line".into()], 8.0, None, false, false, false, false, undrafted).unwrap();
+        let path = rib_path(&st, &ss, &["line".into()], [(RibEndMode::Auto, 0.0); 2], false, false).unwrap();
+        let rib = rib_tool(&st, &ss, &["line".into()], 8.0, None, false, path, false, false, undrafted).unwrap();
         let bounds = rib.0.body.exact_bounds().unwrap();
         assert!((bounds.min.y - (-7.5)).abs() < 1e-9, "{bounds:?}");
         assert_eq!(bounds.max.y, 3.0);
