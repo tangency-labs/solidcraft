@@ -721,3 +721,91 @@ fn the_reply_names_the_gears_component_as_the_design_holds_it() {
     let found = run(&mut s, "component.activate", json!({"component": padded["name"]}));
     assert_eq!(found["active"], padded["component"], "{found}");
 }
+
+/// #42639: a gear's material, colour and name are its body's, and Edit Gear builds a new body. In
+/// every kind of gear, and from one kind to another, it is the same body to the user.
+#[test]
+fn edit_gear_keeps_the_bodys_name_material_and_colour() {
+    let kinds = [
+        ("spur", json!({}), json!({"backlash": 0.1})),
+        ("axle hole", json!({"bore_diameter": 6}), json!({"teeth": 24})),
+        ("helical", json!({"helix_angle": 20}), json!({"face_width": 12})),
+        ("double helical", json!({"helix_angle": 20, "double_helical": true}), json!({"backlash": 0.1})),
+        ("internal", json!({"internal": true}), json!({"rim_thickness": 6})),
+        ("spur to double helical", json!({}), json!({"helix_angle": 20, "double_helical": true})),
+        ("spur to internal", json!({}), json!({"internal": true})),
+    ];
+    for (kind, extra, change) in kinds {
+        let mut s = crate::session();
+        let mut p = json!({"module": 2, "teeth": 20, "face_width": 10});
+        p.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        let gear = run(&mut s, "gear.insert", p);
+        run(&mut s, "body.rename", json!({"body": "Body1", "name": "Pinion"}));
+        run(&mut s, "material.assign", json!({"bodies": ["Pinion"], "material": "Brass"}));
+        run(&mut s, "appearance.assign", json!({"bodies": ["Pinion"], "color": "#112233"}));
+        let look = s.doc.appearances.bodies.get("Pinion").cloned();
+        assert!(look.is_some(), "{kind}");
+        // The mass of a cubic millimetre: brass before and after.
+        let density = |s: &mut Session| {
+            let b = bodies(s);
+            assert_eq!((b.len(), b[0]["name"].as_str()), (1, Some("Pinion")), "{kind}: {b:?}");
+            b[0]["mass_g"].as_f64().unwrap() / b[0]["volume_mm3"].as_f64().unwrap()
+        };
+        let (brass, before) = (density(&mut s), volume(&mut s));
+        let mut edit = change;
+        edit["component"] = gear["component"].clone();
+        let undo = s.undo.len();
+        run(&mut s, "gear.edit", edit);
+        assert_eq!(s.undo.len(), undo + 1, "{kind}: one undo step");
+        assert!((density(&mut s) - brass).abs() < 1e-9 && brass > 0.008, "{kind}: {brass}");
+        assert_eq!(s.doc.body_material("Pinion"), "Brass", "{kind}");
+        assert_eq!(s.doc.appearances.bodies.get("Pinion").cloned(), look, "{kind}");
+        run(&mut s, "edit.undo", json!({}));
+        assert!((volume(&mut s) - before).abs() < 1e-6 && density(&mut s) > 0.008, "{kind}: undone");
+    }
+}
+
+/// What else is saved under the body's name stays with a gear that was never renamed, placed
+/// twice, between other bodies: left out of the mass, its collision shape, hidden. The other
+/// bodies keep their names.
+#[test]
+fn edit_gear_keeps_what_is_saved_under_a_default_body_name() {
+    let mut s = crate::session();
+    let block = |x: f64| json!({"corner": [x, 0, 0], "length": 5, "width": 5, "height": 5});
+    run(&mut s, "solid.box", block(60.0));
+    let gear = run(&mut s, "gear.insert", json!({"module": 2, "teeth": 20, "face_width": 10}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "solid.box", block(80.0));
+    run(&mut s, "occurrence.copy", json!({"component": gear["component"], "translate": [0, 60, 0]}));
+    run(&mut s, "body.mass", json!({"body": "Body2", "include": false}));
+    run(&mut s, "body.collision", json!({"body": "Body2", "shape": "cylinder"}));
+    run(&mut s, "browser.visibility", json!({"items": ["Body2"], "visible": false}));
+    let names = |s: &Session| {
+        let mut names: Vec<_> = s.model.state().bodies.iter().map(|b| (b.name.clone(), s.doc.model_body_component(b))).collect();
+        names.sort();
+        names
+    };
+    let held = |s: &Session| (s.doc.massless_bodies.clone(), s.doc.collision_shapes.clone(), s.visibility.hidden_bodies.clone());
+    let (names_before, before) = (names(&s), held(&s));
+    assert!(before.0.contains("Body2") && before.1.contains_key("Body2") && before.2.iter().any(|n| n == "Body2"));
+    run(&mut s, "gear.edit", json!({"component": gear["component"], "teeth": 24}));
+    assert_eq!(names(&s), names_before);
+    assert_eq!(held(&s), before);
+    assert_eq!(s.doc.occurrences.iter().filter(|o| Some(o.component) == gear["component"].as_u64()).count(), 2);
+}
+
+/// The teeth are built again at the end of the timeline. A later cut that names the gear's body
+/// has none to cut then: the edit is refused as before, with the design as it was.
+#[test]
+fn edit_gear_under_a_later_cut_of_its_body_is_still_refused() {
+    let mut s = crate::session();
+    let gear = run(&mut s, "gear.insert", json!({"module": 2, "teeth": 20, "face_width": 10}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let cut = json!({"radius": 1, "height": 30, "base": [5, 0, -5], "axis": [0, 0, 1], "operation": "cut", "targets": ["Body1"], "name": "Later"});
+    run(&mut s, "solid.cylinder", cut);
+    let (doc, undo) = (s.doc.clone(), s.undo.len());
+    let why = s.execute("gear.edit", &json!({"component": gear["component"], "teeth": 24})).unwrap_err().to_string();
+    assert!(why.contains("Later"), "{why}");
+    assert_eq!(s.doc, doc);
+    assert_eq!(s.undo.len(), undo);
+}

@@ -1,0 +1,58 @@
+{
+  "en": {
+    "move.from_pivot": "Move from pivot",
+    "move.from_pivot_invalid": "The move or its points are no longer valid. Check the selection and values, then pick again.",
+    "move.from_pivot_missing": "Select a start point and a destination.",
+    "move.from_pivot_parameters": "Use fixed distances and angles to move from the pivot without losing parameter links.",
+    "move.from_pivot_tip": "Pick a destination for the current pivot. The part keeps its preview rotation."
+  },
+  "ar": {
+    "move.from_pivot": "تحريك من نقطة الارتكاز",
+    "move.from_pivot_invalid": "لم تعد الحركة أو نقاطها صالحة. تحقق من التحديد والقيم ثم اختر من جديد.",
+    "move.from_pivot_missing": "حدد نقطة بداية ووجهة.",
+    "move.from_pivot_parameters": "استخدم مسافات وزوايا ثابتة للتحريك من نقطة الارتكاز دون فقد روابط المعلمات.",
+    "move.from_pivot_tip": "اختر وجهة لنقطة الارتكاز الحالية. يحتفظ الجزء بدورانه في المعاينة."
+  },
+  "de": {
+    "move.from_pivot": "Vom Drehpunkt verschieben",
+    "move.from_pivot_invalid": "Die Bewegung oder ihre Punkte sind ungültig. Auswahl und Werte prüfen und erneut auswählen.",
+    "move.from_pivot_missing": "Startpunkt und Ziel auswählen.",
+    "move.from_pivot_parameters": "Feste Abstände und Winkel verwenden, damit die Parameterbezüge beim Verschieben erhalten bleiben.",
+    "move.from_pivot_tip": "Ziel für den aktuellen Drehpunkt wählen. Die Drehung aus der Vorschau bleibt erhalten."
+  },
+  "he": {
+    "move.from_pivot": "הזזה מנקודת הציר",
+    "move.from_pivot_invalid": "ההזזה או הנקודות שלה אינן תקפות עוד. יש לבדוק את הבחירה והערכים ולבחור שוב.",
+    "move.from_pivot_missing": "יש לבחור נקודת התחלה ויעד.",
+    "move.from_pivot_parameters": "יש להשתמש במרחקים ובזוויות קבועים כדי לשמור על הקישורים לפרמטרים.",
+    "move.from_pivot_tip": "יש לבחור יעד לנקודת הציר הנוכחית. הסיבוב שבתצוגה המקדימה נשמר."
+  },
+  "ja": {
+    "move.from_pivot": "回転中心から移動",
+    "move.from_pivot_invalid": "移動または指定した点が無効です。選択と値を確認し、もう一度選択してください。",
+    "move.from_pivot_missing": "始点と移動先を選択してください。",
+    "move.from_pivot_parameters": "パラメーターとの関連を維持するために、距離と角度には固定値を使用してください。",
+    "move.from_pivot_tip": "現在の回転中心の移動先を選択します。プレビューの回転は維持されます。"
+  },
+  "ko": {
+    "move.from_pivot": "회전 중심에서 이동",
+    "move.from_pivot_invalid": "이동 또는 선택한 점이 유효하지 않습니다. 선택 항목과 값을 확인한 후 다시 선택하세요.",
+    "move.from_pivot_missing": "시작점과 목적지를 선택하세요.",
+    "move.from_pivot_parameters": "매개변수 연결을 유지하려면 거리와 각도에 고정값을 사용하세요.",
+    "move.from_pivot_tip": "현재 회전 중심의 목적지를 선택합니다. 미리보기의 회전 상태는 유지됩니다."
+  },
+  "vi": {
+    "move.from_pivot": "Di chuyển từ tâm xoay",
+    "move.from_pivot_invalid": "Chuyển động hoặc các điểm không còn hợp lệ. Kiểm tra vùng chọn và giá trị rồi chọn lại.",
+    "move.from_pivot_missing": "Chọn điểm đầu và đích.",
+    "move.from_pivot_parameters": "Dùng khoảng cách và góc cố định để giữ liên kết tham số khi di chuyển từ tâm xoay.",
+    "move.from_pivot_tip": "Chọn đích cho tâm xoay hiện tại. Chi tiết giữ nguyên góc xoay như trong bản xem trước."
+  },
+  "zh": {
+    "move.from_pivot": "从旋转中心移动",
+    "move.from_pivot_invalid": "移动或所选点已失效。请检查选择和值，然后重新选择。",
+    "move.from_pivot_missing": "请选择起点和目标位置。",
+    "move.from_pivot_parameters": "请使用固定距离和角度，以免从旋转中心移动时丢失参数关联。",
+    "move.from_pivot_tip": "选择当前旋转中心的目标位置。零件保留预览中的旋转角度。"
+  }
+}

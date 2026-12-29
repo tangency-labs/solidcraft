@@ -430,7 +430,7 @@ pub fn paper_group(
     text_height_mm: f64,
 ) -> Option<OnPaper> {
     let set = |text: Option<&str>| Text::set(text, text_height_mm, lettering, &TextStyle::default());
-    let text = || set_dimension_text(resolved, dimension.role, lettering, text_height_mm);
+    let text = || set_dimension_text(resolved, lettering, text_height_mm);
     laid_out(dimension, resolved, frame, rotation, breaks, group, ends, text_direction, shape, text_height_mm, &set, &text)
 }
 
@@ -475,7 +475,7 @@ pub(crate) fn laid_out(
     let mut drawn = Drawn {
         turn: if in_paper { Turn::default() } else { turn },
         text_mm: text_height_mm,
-        framed: dimension.role == DimensionRole::Exact,
+        framed: resolved.shows.role == DimensionRole::Exact,
         ..Drawn::default()
     };
     if let DimensionKind::Ordinate { direction, .. } = &dimension.kind {
@@ -623,11 +623,11 @@ pub(crate) fn placed(runs: Vec<TextRun>, half: Vec2, cap_mm: f64, centre: Vec2, 
 /// Sets a dimension's text at `cap_mm` (the drawing's or the dimension's text height), laying out
 /// stacked ISO 129-1 deviations or limits when present; an exact one's with room each way for the
 /// box round it, so its arrows, its text box and a drag fit round the box as they fit round a text.
-pub(crate) fn set_dimension_text(resolved: &Resolved, role: DimensionRole, lettering: &PaperFonts, cap_mm: f64) -> Text {
+pub(crate) fn set_dimension_text(resolved: &Resolved, lettering: &PaperFonts, cap_mm: f64) -> Text {
     #[cfg(test)]
     dimension_texts::count();
     let mut text = set_toleranced_text(resolved, lettering, cap_mm);
-    if role == DimensionRole::Exact && !text.runs.is_empty() {
+    if resolved.shows.role == DimensionRole::Exact && !text.runs.is_empty() {
         let pad = BOX_PAD_MM * cap_mm / TEXT_MM;
         for run in &mut text.runs {
             run.origin.x += pad;
@@ -965,7 +965,7 @@ pub(crate) fn dragged(
     text_height_mm: f64,
 ) -> Result<(f64, TextPlace), NotDragged> {
     // The text's half size, which a linear one's lift above its line depends on: set only when asked.
-    let half = || half_of(&set_dimension_text(resolved, dimension.role, lettering, text_height_mm));
+    let half = || half_of(&set_dimension_text(resolved, lettering, text_height_mm));
     dragged_with(dimension, resolved, frame, rotation, breaks, text_direction, shape, drag, &half)
 }
 
@@ -1551,7 +1551,10 @@ fn angular(a: [Vec2; 2], b: [Vec2; 2], other_side: bool, offset: f64, place: &Te
     // A place with no direction from the vertex (on it) gives none: the text goes as an unplaced one.
     let towards = at_of(place).and_then(|at| (at - vertex).normalized());
     let at = towards.map_or(DimText::Across(offset.abs()), |u| DimText::At(u * offset.abs()));
-    Some(Piece { frame: DimFrame::Angular { vertex, d0, sweep }, at, reach: [None, None], swapped: cross < 0.0, text })
+    // Pair each ray with its own measured edge segment so extension-line gaps sit at the closest
+    // geometry ends rather than at the intersection vertex.
+    let reach = if cross >= 0.0 { [Some((a0, a1)), Some((b0, b1))] } else { [Some((b0, b1)), Some((a0, a1))] };
+    Some(Piece { frame: DimFrame::Angular { vertex, d0, sweep }, at, reach, swapped: cross < 0.0, text })
 }
 
 /// The angle at a pitch circle's centre between two of its radii (each from one end to the other):
