@@ -689,8 +689,6 @@ mod tests {
     fn rounding_remainders_and_comparisons_work_as_in_the_design() {
         for (e, says) in [
             ("floor(n * 0.9999999996)", "floor(snapped(n * 0.9999999996))"),
-            ("asin(n / 5)", "asin(to_one(n / 5))"),
-            ("acos(n / 5)", "acos(to_one(n / 5))"),
             ("mod(n, -7)", "remainder(n, -7)"),
             ("mod(-n, 7)", "remainder(-n, 7)"),
             ("if(eq(n, 5.0000000001), 10, 20)", "abs(n - 5.0000000001) <= slack(n, 5.0000000001) ? 10 : 20"),
@@ -702,6 +700,9 @@ mod tests {
             ("if(eq(lean, 30 deg), 1, 2)", "abs(lean - 30) <= slack(lean, 30, 57.2957795130823) ? 1 : 2"),
         ] {
             assert_eq!(written(e, Kind::Unitless, 1.0), says, "{e}");
+        }
+        for (e, says) in [("asin(n / 5)", "asin(to_one(n / 5))"), ("acos(n / 5)", "acos(to_one(n / 5))")] {
+            assert_eq!(written(e, Kind::Angle, 1.0), says, "{e}");
         }
         // Three steps of 7 but for an ulp leave nothing, and a quotient past 1e12 its exact rest.
         let ulp_below = 21.0_f64.next_down();
