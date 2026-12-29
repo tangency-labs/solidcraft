@@ -2033,7 +2033,7 @@ impl UnreadStale {
 /// Another handle on the open file `source`, to read a stale cache later from ([`UnreadStale`]).
 #[cfg(not(target_arch = "wasm32"))]
 fn spare_handle(source: &FileSource) -> Option<FileSource> {
-    source.try_clone().ok()
+    source.0.try_clone().ok().map(crate::vfs::NotedFile)
 }
 
 /// None in a browser, which reads a stale cache at once.
@@ -2080,7 +2080,7 @@ fn read_design_file_for(
     let _span = solidcraft_profile::span("io", "read_design_file");
     let mut source = open_regular_file(path)?;
     #[cfg(not(target_arch = "wasm32"))]
-    let disk = crate::design_lock::FileStamp::from_file(&source);
+    let disk = crate::design_lock::FileStamp::from_file(&source.0);
     #[cfg(target_arch = "wasm32")]
     let disk: Option<crate::design_lock::FileStamp> = None;
     if !is_container_source(&mut source)? {
@@ -2136,12 +2136,12 @@ fn read_design_file_for(
     // Read the same open file, after notifying the caller of its preview. The container
     // reader seeks between entries, so the bytes it visits need not cover the whole file.
     #[cfg(not(target_arch = "wasm32"))]
-    let disk = disk.map(|stamp| stamp.with_file_digest(&mut source));
+    let disk = disk.map(|stamp| stamp.with_file_digest(&mut source.0));
     Ok(DesignFile { doc, disk, model, signed, chain, report, stale, shown, content })
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-type FileSource = std::fs::File;
+type FileSource = crate::vfs::NotedFile;
 #[cfg(target_arch = "wasm32")]
 type FileSource = Cursor<Vec<u8>>;
 
@@ -2151,16 +2151,16 @@ fn open_regular_file(path: &str) -> Result<FileSource> {
     #[cfg(not(target_arch = "wasm32"))]
     let mut source = {
         crate::vfs::check(path).map_err(invalid)?;
-        let metadata = std::fs::metadata(path).map_err(invalid)?;
+        let metadata = std::fs::metadata(path).inspect_err(crate::vfs::unread).map_err(invalid)?;
         if !metadata.is_file() {
             return Err(invalid("not a regular file"));
         }
         crate::limits::check(crate::limits::Kind::Design, metadata.len()).map_err(invalid)?;
-        let file = std::fs::File::open(path).map_err(invalid)?;
+        let file = std::fs::File::open(path).inspect_err(crate::vfs::unread).map_err(invalid)?;
         if !file.metadata().map_err(invalid)?.is_file() {
             return Err(invalid("not a regular file"));
         }
-        file
+        crate::vfs::NotedFile(file)
     };
     #[cfg(target_arch = "wasm32")]
     let mut source = Cursor::new(crate::vfs::read(path, max_design()).map_err(invalid)?);

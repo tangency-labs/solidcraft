@@ -1130,6 +1130,9 @@ pub struct Dialog {
     /// A pattern's (or Align's) objects of each Object Type not shown now, by its index in the
     /// Object Type row, restored when it is chosen again.
     pub(crate) other_objects: [Vec<Sel>; 4],
+    /// The cut and body explicitly chosen with Mirror cut. Ordinary feature picks keep
+    /// their own scope, including when switching back to Bodies and changing the picks.
+    mirror_cut: Option<dense::MirrorCut>,
     /// The placements a pattern's or Mirror's body objects make up whole, for its offer to take
     /// those components instead ([`crate::pattern_components`]).
     pub(crate) whole_components: Option<crate::pattern_components::WholeCache>,
@@ -1668,6 +1671,7 @@ impl Dialog {
             chain_applied,
             align_matches: None,
             other_objects: Default::default(),
+            mirror_cut: None,
             whole_components: None,
             skipped_pattern_slots: Vec::new(),
             skipped_pattern_members: Vec::new(),
@@ -3490,8 +3494,9 @@ impl Dialog {
         if let Some(sel) = self.circle_centre_pick(s, inp, h, snap) {
             return Some(sel);
         }
-        // A mesh body has no vertices or edges to pick, and its own surface is its triangles: a
-        // point input of a construction or Align Scan takes the exact point the pointer's ray meets on one (#16400, #14353).
+        // A mesh body's own surface is its triangles: away from its corners, which the view offers as
+        // vertices, a point input of a construction or Align Scan takes the exact point the pointer's
+        // ray meets on one (#16400, #14353).
         if matches!(self.kind, Kind::Construct { .. } | Kind::ScanAlign(_))
             && inp.accept & selection::VERTICES != 0
             && let Hit::Face { body, point, .. } = h
@@ -9944,7 +9949,7 @@ fn remembered_extra_keys(kind: &Kind) -> &'static [&'static str] {
         Some("solid.revolve") => &["angle2", "direction"],
         Some("solid.shell") => &["direction", "tangent_chain"],
         Some("solid.fillet") => &["type", "fit", "corner", "radius2", "mid", "radii", "swap_ends", "smooth"],
-        Some("solid.mirror") => &["combine"],
+        Some("solid.mirror") => &["combine", "as", "follow"],
         Some("solid.pattern.rectangular") => {
             &["alignment", "reversed", "alignment2", "reversed2", "distance1", "distance2", "copy_at_end1", "copy_at_end2", "join"]
         }
@@ -12948,6 +12953,9 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                 p["components"] = json!(ids);
             } else {
                 pattern_objects(s, sels(d, 0), None, &mut p);
+                if let Some(cut) = dense::selected_mirror_cut(d) {
+                    p["participants"] = json!([cut.body]);
+                }
             }
             ("solid.mirror", p)
         }
@@ -14354,10 +14362,16 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                 continue;
             }
             // Join goes with bodies, the copy's kind and whether it follows with components.
-            if matches!(d.kind, Kind::Mirror)
-                && (if d.pattern_uses_components() { k == "combine" || k == "name" || k == "feature_edit_name" } else { k == "as" || k == "follow" })
-            {
-                continue;
+            if matches!(d.kind, Kind::Mirror) {
+                let applies = match k.as_str() {
+                    "combine" => m.contains_key("bodies"),
+                    "as" | "follow" => d.pattern_uses_components(),
+                    "name" | "feature_edit_name" => !d.pattern_uses_components(),
+                    _ => true,
+                };
+                if !applies {
+                    continue;
+                }
             }
             // A body pattern redefined into one of components leaves its body copies' options behind.
             // Nor do picked faces make body copies.

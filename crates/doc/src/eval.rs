@@ -3377,11 +3377,16 @@ impl ModelState {
                         b.mirrored_mesh = None;
                         b.mesh_placement = None;
                     }
-                    // An imported look outlives the operations on the body.
+                    // An imported look outlives the operations on the body. An operation that hands
+                    // on the body's colour alone (Split Face) gives it no look of its own: the
+                    // imported one has that colour, and the opacity and the faces' colours too.
                     if b.body.paint().is_none()
-                        && b.body.color().is_none()
                         && let Some(old) = olds().next()
+                        && (b.body.color().is_none() || (old.body.paint().is_some() && old.body.color() == b.body.color()))
                     {
+                        if b.body.color().is_some() {
+                            b.body = b.body.clone().with_color(None);
+                        }
                         b.imported = crate::appearance::ImportedLook::of(old);
                     }
                     b.bytes = b.body.retained_bytes();
@@ -5950,6 +5955,8 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // Exact body bounds, containment, and face rays replace display-mesh probes in both
         // growth directions (including webs). Rebuild cached tools made with mesh crossings.
         "rib-exact-body-probes".hash(&mut h);
+        // A rib refused with a step beside a hole's edge is built with that step off the edge (#43908).
+        "rib-step-off-a-hole-43908".hash(&mut h);
         if matches!(&f.kind, FeatureKind::Rib { normal: false, depth: None, .. }) {
             // Recompute the wall at its actual tips when it starts on a corner.
             "rib-plate-corner-22902".hash(&mut h);
@@ -8677,7 +8684,8 @@ fn check_kept(before: &ModelState, after: &ModelState) -> kernel::Result<()> {
 }
 
 /// [`check_kept`] of a Surface Fillet or Chamfer extended at further sides, before the feature
-/// ends, so that a refusal can still be answered with the nearest side alone. A body that passes
+/// ends, so that a refusal can still be answered with the nearest side alone, and of a rib with
+/// a step beside a hole's edge, answered with that step off the edge. A body that passes
 /// is not checked again at the end ([`remember_checked_thread_output`]). A stop is passed on as
 /// it is. Nothing where each step made its own check; with the checks off, the build is no longer
 /// the one [`kernel::Validation::EachFeature`] would keep ([`kernel::not_recordable`]).
@@ -9806,11 +9814,12 @@ impl Feature {
     /// component's bodies, a move or pattern of named bodies, a mesh inserted, converted or
     /// reduced, a sketch on a plane given by numbers or a construction plane (its projections
     /// reading the bodies and sketches they name), an extrude or revolve from a sketch of its component on the bodies it names or its
-    /// component's bodies (no To / From Object, To Next or taper; Through All with no target bodies
-    /// reads every body), a pipe along curves of a sketch of its component on the same bodies, a
-    /// fillet or chamfer of
-    /// the body its edges lie on (#6183), an import (the file it names, and nothing of the
-    /// model), a boundary surface through curves of a sketch of its component, a hole at points of
+    /// component's bodies (no To / From Object or To Next; Through All with no target bodies
+    /// reads every body), a loft through sketches of its component on the same bodies (both ends
+    /// g0), a pipe along curves of a sketch of its component on the same bodies, a split by a plane
+    /// given by numbers or a construction plane, a vertex chamfer or moved face of the body it
+    /// names, a bounding solid about the bodies it names, a fillet or chamfer of the body its edges
+    /// lie on (#6183), an import (the file it names, and nothing of the model), a boundary surface through curves of a sketch of its component, a hole at points of
     /// a sketch of its component on the bodies it names and those about its axes
     /// ([`hole_axis_reads`]), or on every body when it is tapped or names none. Construction
     /// geometry it names is in its key already ([`construct_digest`]). Never with a face picked by
@@ -9830,6 +9839,7 @@ impl Feature {
                 | FeatureKind::OffsetFace { body: Some(_), .. }
                 | FeatureKind::DeleteFace { body: Some(_), .. }
                 | FeatureKind::Dome { body: Some(_), .. }
+                | FeatureKind::TransformFace { .. }
         );
         // A fillet or chamfer finds its edges by name on its own body alone; a thread or a
         // body-scoped face feature may name faces on its target bodies alone.
@@ -10147,12 +10157,11 @@ impl Feature {
                 Some(read)
             }
             FeatureKind::Extrude { sketch: s, extent, targets, .. }
-                // To Next reads every body in its way, which the bodies it operates on don't say.
+                // To Next reads every body in its way, which the bodies it operates on don't say. A
+                // taper reads the profiles alone, as a straight extrude does.
                 if extent.to.is_none()
                     && extent.from.is_none()
                     && extent.to2.is_none()
-                    && extent.taper.is_none()
-                    && extent.taper2.is_none()
                     && !extent.to_next =>
             {
                 let mut read_bodies = operated(self, feature_op(self))?;
@@ -10167,6 +10176,38 @@ impl Feature {
                     }
                 }
                 Some(Reads { bodies: read_bodies, ..sketch(s)? })
+            }
+            // A loft reads the sketches of its sections, guide rails and centerline, and the bodies
+            // it cuts or joins (a new body: none), as an extrude of such sketches does. With an end
+            // above g0 it also reads the walls beside the face that end's sketch is on
+            // ([`loft_end_draft`]).
+            FeatureKind::Loft { sections, rails, centerline, continuity, .. } if *continuity == [kernel::Continuity::G0; 2] => {
+                let mut read = Reads { bodies: operated(self, feature_op(self))?, ..Reads::default() };
+                let guides = rails.iter().chain(centerline).flat_map(crate::SweepRail::sketches);
+                for s in sections.iter().map(|section| section.sketch).chain(guides) {
+                    read.sketches.extend(sketch(&s)?.sketches);
+                }
+                read.sketches.sort_unstable();
+                read.sketches.dedup();
+                Some(read)
+            }
+            // A split by a plane given by numbers or a construction plane reads the body it splits.
+            // By a face, a sheet or sketch curves it reads those too.
+            FeatureKind::Split { body, plane, plane_trim: None, tool: None, tool_bodies, sketch: None, line: None, curves, .. }
+                if tool_bodies.is_empty() && curves.is_empty() && fixed_plane(plane) =>
+            {
+                bodies(named(std::slice::from_ref(&body.0))?)
+            }
+            FeatureKind::VertexChamfer { body: Some(n), .. } => bodies(named(std::slice::from_ref(&n.0))?),
+            FeatureKind::TransformFace { body: n, .. } => bodies(body_with_scoped_faces(n)?),
+            // The box about the bodies it names, each body of such a name: about its component's
+            // contents, or about every body when it names none, it reads more.
+            FeatureKind::BoundingSolid { bodies: bounded, contents: false, .. } if !bounded.is_empty() => {
+                let mut read = named(&crate::plain::<String, _>(bounded))?;
+                read.extend(st.bodies.iter().enumerate().filter(|(_, b)| bounded.iter().any(|n| *n == b.name)).map(|(i, _)| i));
+                read.sort_unstable();
+                read.dedup();
+                bodies(read)
             }
             // A pipe along curves of a sketch of its component reads that sketch and the bodies it
             // cuts or joins (a new body: none), as an extrude of such a sketch does: its path is
@@ -26839,6 +26880,54 @@ impl Drop for LeftOutSlivers {
     }
 }
 
+/// Where a rib puts a step of its end that stands beside an edge of the body with no material
+/// behind it, a hole's edge say, and whether it has such a step (#43908).
+struct RibSteps {
+    /// The step goes off the edge by a hair, the rib short by a strip that wide.
+    off_the_edge: std::cell::Cell<bool>,
+    /// A step was found beside such an edge.
+    beside_an_edge: std::cell::Cell<bool>,
+}
+
+thread_local! {
+    static RIB_STEPS: RibSteps = const { RibSteps { off_the_edge: std::cell::Cell::new(false), beside_an_edge: std::cell::Cell::new(false) } };
+}
+
+/// While it lives, this thread's ribs put such a step where it is found, or off the edge.
+struct RibStepsScope;
+
+impl RibStepsScope {
+    fn new(off_the_edge: bool) -> RibStepsScope {
+        RIB_STEPS.with(|s| {
+            s.off_the_edge.set(off_the_edge);
+            s.beside_an_edge.set(false);
+        });
+        RibStepsScope
+    }
+
+    /// Whether a rib had such a step.
+    fn any(&self) -> bool {
+        RIB_STEPS.with(|s| s.beside_an_edge.get())
+    }
+}
+
+impl Drop for RibStepsScope {
+    fn drop(&mut self) {
+        RIB_STEPS.with(|s| {
+            s.off_the_edge.set(false);
+            s.beside_an_edge.set(false);
+        });
+    }
+}
+
+/// Notes a rib's step beside an edge with no material behind it. Whether it goes off that edge.
+fn rib_step_off_the_edge() -> bool {
+    RIB_STEPS.with(|s| {
+        s.beside_an_edge.set(true);
+        s.off_the_edge.get()
+    })
+}
+
 /// An extrude that failed in the kernel, built again with the hairline slivers lying along its
 /// picked profiles taken along ([`solidcraft_sketch::with_slivers_between`], #11924). A circle and
 /// an arc drawn almost on it split the regions beside them into halves with slivers a micron
@@ -42329,6 +42418,11 @@ fn eval_feature(
     let extending = matches!(&f.kind, FeatureKind::SurfaceFillet { extend: true, .. } | FeatureKind::SurfaceChamfer { extend: true, .. });
     let before_every_side = extending.then(|| (st.clone(), warning.clone()));
     let sides = surface::SeamSides::new(kernel::ShortSides::Every);
+    // A rib's step beside a hole's edge stays where it is found wherever the rib builds with it,
+    // and goes off the edge only where it does not (#43908). (The snapshot is shallow, as above.)
+    let ribs = matches!(&f.kind, FeatureKind::Rib { .. } | FeatureKind::Pattern { .. } | FeatureKind::Mirror { .. });
+    let before_rib_steps = ribs.then(|| (st.clone(), warning.clone()));
+    let rib_steps = RibStepsScope::new(false);
     let mut result = if forced {
         Err(DocError::Invalid("keeping the edge failed (forced by a test)".into()))
     } else {
@@ -42485,6 +42579,64 @@ fn eval_feature(
                 && (matches!(&e, DocError::Kernel(kernel::KernelError::Stopped(_))) || kernel::watch::cancelled() || crate::progress::cancelled())
             {
                 result = Err(e);
+            }
+        }
+    }
+    // A rib (or its copies) with a step beside a hole's edge, refused by its join or by the check of
+    // its body: once more with the step off that edge (#43908). A fast run leaves that to the
+    // certified run after it, which may build the rib with the step where it is.
+    let beside_an_edge = rib_steps.any();
+    drop(rib_steps);
+    if let Some((st0, warning0)) = before_rib_steps.filter(|_| beside_an_edge) {
+        if kernel::rigor::certified_retry_follows() {
+            if result.is_err() {
+                kernel::rigor::worded_by_rigor();
+            }
+        } else {
+            // At the design's rigor, as the feature's end checks the bodies it keeps.
+            let checked = |after: &ModelState| kernel::with_rigor(feature_rigor(doc, f), || check_every_side(&st0, after));
+            if result.is_ok() {
+                result = checked(st);
+            }
+            let stopped = |e: &DocError| {
+                matches!(e, DocError::Kernel(kernel::KernelError::Stopped(_))) || kernel::watch::cancelled() || crate::progress::cancelled()
+            };
+            if result.as_ref().is_err_and(|e| !stopped(e)) {
+                let notes = JOINED_TARGETS.with(|n| std::mem::take(&mut *n.borrow_mut()));
+                let (mut again_st, mut again_warning) = (st0.clone(), warning0);
+                let off_the_edge = RibStepsScope::new(true);
+                let made = eval_feature_kind(
+                    doc,
+                    vals,
+                    f,
+                    &mut again_st,
+                    &mut again_warning,
+                    import_report,
+                    repair,
+                    heal,
+                    prepared_meshes,
+                    prepared_import,
+                    previous_import,
+                    history,
+                    sources,
+                    overflow_scope.as_ref(),
+                    &sides,
+                )
+                .and_then(|()| checked(&again_st));
+                drop(off_the_edge);
+                match made {
+                    Ok(()) => {
+                        (*st, *warning) = (again_st, again_warning);
+                        result = Ok(());
+                    }
+                    // Work stopped here is no answer; any other failure leaves the first one.
+                    Err(e) => {
+                        JOINED_TARGETS.with(|n| *n.borrow_mut() = notes);
+                        if stopped(&e) {
+                            result = Err(e);
+                        }
+                    }
+                }
             }
         }
     }
@@ -46282,8 +46434,16 @@ fn deleted_faces(mb: &ModelBody, at: &[Vec3], heal: bool, grow: bool, before: Ve
 
 /// `copy`, a moved copy of `source` (instance `instance` of a pattern or mirror): its faces are
 /// named after the source's.
+///
+/// A look the source carries from an import is the copy's too. It goes by the names of the source's
+/// faces, which are not the copy's, so the copy is painted with it: its faces are in the same order.
+///
 /// `m` is the motion from the source, where it is known.
 fn moved_copy(source: &ModelBody, copy: Body, m: Option<&Mat>, instance: usize) -> Traced {
+    let copy = match &source.imported {
+        Some(look) if copy.paint().is_none() && copy.color().is_none() => look.painted_on(source, copy),
+        _ => copy,
+    };
     let copy = Traced::step(copy, &[&source.before_as(crate::lineage::Operand::Copy { body: source.name.clone(), instance })]);
     if let Some(m) = m { copy.placed_by(m) } else { copy }
 }
