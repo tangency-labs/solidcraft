@@ -422,6 +422,7 @@ pub const DOCUMENTED: &[&str] = &[
     "timeline.play",
     "view.apply",
     "view.browser",
+    "view.camera.lock",
     "view.delete",
     "view.fit",
     "view.grid",

@@ -48,6 +48,8 @@ c_tangent	false
 c_vertical	false
 cam	false
 camera	false
+camera_lock	false
+camera_unlock	false
 canvas	false
 capture	false
 center_of_mass	false

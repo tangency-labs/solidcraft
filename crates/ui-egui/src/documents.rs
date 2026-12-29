@@ -1182,6 +1182,8 @@ struct ViewOptions {
     view_angles_lock_yaw: bool,
     view_angles_lock_pitch: bool,
     view_angles_lock_roll: bool,
+    camera_locked: bool,
+    applied_fov: Option<f64>,
 }
 
 struct ViewLook {
@@ -1205,6 +1207,8 @@ impl ViewOptions {
             view_angles_lock_yaw: ui.view_angles_lock_yaw,
             view_angles_lock_pitch: ui.view_angles_lock_pitch,
             view_angles_lock_roll: ui.view_angles_lock_roll,
+            camera_locked: ui.camera_locked,
+            applied_fov: ui.applied_fov,
         }
     }
 
@@ -1221,6 +1225,8 @@ impl ViewOptions {
         std::mem::swap(&mut self.view_angles_lock_yaw, &mut ui.view_angles_lock_yaw);
         std::mem::swap(&mut self.view_angles_lock_pitch, &mut ui.view_angles_lock_pitch);
         std::mem::swap(&mut self.view_angles_lock_roll, &mut ui.view_angles_lock_roll);
+        std::mem::swap(&mut self.camera_locked, &mut ui.camera_locked);
+        std::mem::swap(&mut self.applied_fov, &mut ui.applied_fov);
     }
 }
 
@@ -1231,6 +1237,7 @@ impl ViewLook {
 
     fn swap(&mut self, app: &mut SolveApp) {
         self.options.swap(&mut app.ui);
+        app.session.camera_locked = app.ui.camera_locked;
         self.motion.swap(app);
         self.scenes.swap(&mut app.viewport);
     }

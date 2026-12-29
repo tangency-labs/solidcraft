@@ -7,13 +7,13 @@ use solidcraft_viewport::{Camera, StandardView};
 use super::CommandSpec;
 use crate::params::{bad, direction3, num, req_vec2, req_vec3};
 use crate::schema::view_navigation::{
-    AmbientOcclusionParams, AmbientOcclusionResult, BrowserTreeParams, BrowserTreeResult, CameraReply, DisplayToggleParams, DisplayToggleResult,
-    FitHomeParams, FitHomeResult, GraphicsPreset, GraphicsPresetParams, GraphicsPresetResult, HistoryDock, HistoryLayoutParams, HistoryLayoutResult,
-    LayoutMode, LayoutParams, LayoutResult, NavigateParams, NavigateResult, NavigationBarParams, NavigationBarResult, NavigationTool,
-    NavigatorParams, NormalToParams, NormalToReply, PerspectiveParams, PerspectiveResult, PresetQuality, RenderBrowser, RenderFocus, RenderLive,
-    RenderPanelVisibilityParams, RenderPanelVisibilityResult, RenderSelect, RenderStageParams, RenderStageResult, RibbonTabsOnly,
-    RibbonTabsOnlyParams, StandardViewParams, TabStep, TabStepParams, TimelinePanelParams, TimelinePanelResult, ToolParams, ToolResult,
-    ToolbarResetAll, ToolbarResetAllParams, VisualStyle, VisualStyleParams, VisualStyleResult, ZoomTool,
+    AmbientOcclusionParams, AmbientOcclusionResult, BrowserTreeParams, BrowserTreeResult, CameraLockParams, CameraLockResult, CameraReply,
+    DisplayToggleParams, DisplayToggleResult, FitHomeParams, FitHomeResult, GraphicsPreset, GraphicsPresetParams, GraphicsPresetResult, HistoryDock,
+    HistoryLayoutParams, HistoryLayoutResult, LayoutMode, LayoutParams, LayoutResult, NavigateParams, NavigateResult, NavigationBarParams,
+    NavigationBarResult, NavigationTool, NavigatorParams, NormalToParams, NormalToReply, PerspectiveParams, PerspectiveResult, PresetQuality,
+    RenderBrowser, RenderFocus, RenderLive, RenderPanelVisibilityParams, RenderPanelVisibilityResult, RenderSelect, RenderStageParams,
+    RenderStageResult, RibbonTabsOnly, RibbonTabsOnlyParams, StandardViewParams, TabStep, TabStepParams, TimelinePanelParams, TimelinePanelResult,
+    ToolParams, ToolResult, ToolbarResetAll, ToolbarResetAllParams, VisualStyle, VisualStyleParams, VisualStyleResult, ZoomTool,
 };
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{Result, Sel, Session};
@@ -40,6 +40,7 @@ const GRAPHICS_PRESET_CONTRACT: TypedContract<GraphicsPresetParams> = TypedContr
 const AMBIENT_OCCLUSION_CONTRACT: TypedContract<AmbientOcclusionParams> = TypedContract::new();
 const ISOLATE_OTHERS_CONTRACT: TypedContract<crate::schema::view_navigation::IsolateOthersParams> = TypedContract::new();
 const PERSPECTIVE_CONTRACT: TypedContract<PerspectiveParams> = TypedContract::new();
+const CAMERA_LOCK_CONTRACT: TypedContract<CameraLockParams> = TypedContract::new();
 const NAVIGATE_CONTRACT: TypedContract<NavigateParams> = TypedContract::new();
 const TOOL_CONTRACT: TypedContract<ToolParams> = TypedContract::new();
 const VISUAL_STYLE_CONTRACT: TypedContract<VisualStyleParams> = TypedContract::new();
@@ -212,6 +213,8 @@ CommandSpec::new("view.origin_axes_across_view", "Origin Axes Across the Whole V
     .icon("origin").noundo().doc_only().contract(&ORIGIN_AXES_ACROSS_VIEW_CONTRACT).output(output_schema_for::<crate::schema::view_navigation::OriginAxesAcrossViewResult>).params("enabled: bool → enabled; extend the origin axes across the view, or keep the short axes when false; display only, never opens a dialog"),
 CommandSpec::new("view.perspective", "Perspective view", crate::checked!("view.perspective", perspective))
     .icon("perspective").noundo().doc_only().contract(&PERSPECTIVE_CONTRACT).output(output_schema_for::<PerspectiveResult>).params("enabled: bool → enabled; draw the view in perspective, or orthographic when false; a sketch being edited is always shown orthographic"),
+CommandSpec::new("view.camera.lock", "Lock Camera", crate::checked!("view.camera.lock", camera_lock))
+    .icon("camera_lock").noundo().doc_only().contract(&CAMERA_LOCK_CONTRACT).output(output_schema_for::<CameraLockResult>).params("locked?: bool (omitted: toggle) → locked; lock or unlock interactive viewport camera navigation (orbit, pan, zoom, wheel, pinch, touch, view keys and 3D mouse) while preserving picking, selection and programmatic view.apply; transient viewport state, never edits the design or history"),
 CommandSpec::new("view.scale_bar", "Scale Bar", crate::checked!("view.scale_bar", scale_bar))
     .icon("measure").noundo().doc_only().contract(&SCALE_BAR_CONTRACT).output(output_schema_for::<crate::schema::view_navigation::ScaleBarResult>).params("enabled: bool → enabled; show a bar in the view's bottom left corner and the round length it stands for in the design's units (at the view's centre in perspective), or hide it when false; display only, never opens a dialog"),
 CommandSpec::new("view.angle_readout", "View Angles", crate::checked!("view.angle_readout", angle_readout))
@@ -1835,6 +1838,17 @@ fn perspective(_s: &mut Session, p: &Value) -> Result<Value> {
     typed_reply("view.perspective", PerspectiveResult { enabled, param_warnings: Vec::new() })
 }
 
+fn camera_lock(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "view.camera.lock";
+    view_params(p, cmd, &["locked"])?;
+    let locked = match p.get("locked") {
+        None => !s.camera_locked,
+        Some(value) => value.as_bool().ok_or_else(|| bad(cmd, "`locked` must be true or false"))?,
+    };
+    s.camera_locked = locked;
+    typed_reply(cmd, CameraLockResult { locked, param_warnings: Vec::new() })
+}
+
 const ANGLE_READOUT_CONTRACT: crate::schema::TypedContract<crate::schema::view_navigation::AngleReadoutParams> = crate::schema::TypedContract::new();
 
 /// The View angles readout under the orientation gizmo (#6032): a display setting the UI keeps.
@@ -1984,6 +1998,40 @@ mod ambient_occlusion_tests {
             assert!(s.execute("view.perspective", &p).is_err());
         }
         assert_eq!(s.doc.to_json(), before);
+        assert!(s.undo.is_empty());
+    }
+
+    #[test]
+    fn camera_lock_toggles_and_leaves_design_clean_while_allowing_view_apply() {
+        let mut s = Session::default();
+        let before = s.doc.to_json();
+        assert!(!s.camera_locked);
+        assert!(!s.is_dirty());
+        // Omitting `locked` toggles state cleanly.
+        assert_eq!(s.execute("view.camera.lock", &json!({})).unwrap(), json!({"locked": true}));
+        assert!(s.camera_locked);
+        assert_eq!(s.execute("view.camera.lock", &Value::Null).unwrap(), json!({"locked": false}));
+        assert!(!s.camera_locked);
+        // Explicit boolean sets state idempotently.
+        assert_eq!(s.execute("view.camera.lock", &json!({"locked": true})).unwrap(), json!({"locked": true}));
+        assert_eq!(s.execute("view.camera.lock", &json!({"locked": true})).unwrap(), json!({"locked": true}));
+        assert!(s.camera_locked);
+        // Programmatic `view.apply` still updates the session camera while locked.
+        let applied =
+            s.execute("view.apply", &json!({"camera": {"target": [10, 20, 30], "yaw": 0.5, "pitch": 0.25, "distance": 250, "fov": 0.9806}})).unwrap();
+        assert_eq!(applied["camera"]["fov"], json!(0.9806));
+        assert!(s.camera.is_some_and(|c| (c.fov - 0.9806).abs() < 1e-12));
+        // Invalid parameters are refused without changing state.
+        for bad_params in
+            [json!({"locked": null}), json!({"locked": 1}), json!({"locked": "true"}), json!({"unexpected": true}), json!(true), json!([])]
+        {
+            assert!(s.execute("view.camera.lock", &bad_params).is_err(), "{bad_params}");
+            assert!(s.camera_locked, "{bad_params} must not alter lock state");
+        }
+        assert_eq!(s.execute("view.camera.lock", &json!({"locked": false})).unwrap(), json!({"locked": false}));
+        assert!(!s.camera_locked);
+        assert_eq!(s.doc.to_json(), before);
+        assert!(!s.is_dirty());
         assert!(s.undo.is_empty());
     }
 }

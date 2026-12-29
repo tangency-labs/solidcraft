@@ -76,6 +76,9 @@ pub(crate) const DRAG_SCOPE: &str = "drag_scope";
 /// The zoom slot's command: the drag-zoom tool, which a key held down also starts.
 pub(crate) const ZOOM_TOOL: &str = "view.tool.zoom";
 
+/// The viewport camera navigation lock slot (`view.camera.lock`).
+pub(crate) const CAMERA_LOCK: &str = "camera_lock";
+
 /// The slots, in the order the customiser lists them. Orbiting slots leave flat canvases;
 /// looking at a face, the selection mode and the visual style also need something to pick.
 pub(crate) const CATALOGUE: &[Slot] = &[
@@ -104,6 +107,7 @@ pub(crate) const CATALOGUE: &[Slot] = &[
     slot!("drag_scope", Menu, "drag_assembly", Some("assembly.drag_scope"), orbit: false, pick: true, icons: &DRAG_SCOPE_ICONS),
     slot!("visual_style", Menu, "style_shaded_edges", Some("view.visual_style"), orbit: true, pick: true, icons: &VISUAL_STYLE_ICONS),
     slot!("projection", Toggle, "perspective", None, orbit: true, pick: false),
+    slot!("camera_lock", Toggle, "camera_lock", Some("view.camera.lock"), orbit: true, pick: false),
     slot!("display", Menu, "display", None),
     slot!("grid", Toggle, "grid", Some("view.grid")),
     slot!("ground_shadow", Toggle, "ground_shadow", Some("view.ground_shadow")),
@@ -124,7 +128,7 @@ static HOST: Catalogue = Catalogue {
     default_bar: &["orbit", "pan", "zoom", "separator", "fit", "look_at", "home", "separator", "selection_mode", "visual_style", "display"],
     value_menus: &["render_mode", "sheet_zoom"],
     icon_menus: &["display"],
-    strong: &["isolate"],
+    strong: &["isolate", "camera_lock"],
 };
 
 /// Add the selection menu only to the stock layout shipped before it existed.

@@ -47,6 +47,25 @@ impl NavCaps {
     pub fn shows(self, slot: &crate::navigation_bar::Slot) -> bool {
         slot.available(self.orbit, self.pick)
     }
+
+    /// Effective navigation capabilities after applying the transient viewport camera lock:
+    /// camera-mutating motion is suppressed while picking and hover stay intact.
+    pub const fn with_camera_lock(self, locked: bool) -> Self {
+        if locked { Self { orbit: false, pick: self.pick } } else { self }
+    }
+}
+
+/// Throttle interval (seconds) for the non-blocking status hint shown when the user tries to
+/// orbit, pan or zoom while the viewport camera is locked.
+const CAMERA_LOCK_HINT_COOLDOWN: f64 = 2.0;
+
+fn notify_camera_locked(app: &mut SolveApp) {
+    let now = app.now;
+    let recent = app.viewport.camera_lock_hint_at.is_some_and(|at| now >= at && now - at < CAMERA_LOCK_HINT_COOLDOWN);
+    if !recent {
+        app.viewport.camera_lock_hint_at = Some(now);
+        app.set_localized_status(crate::tr!("ui.camera_locked_hint").to_string(), false);
+    }
 }
 
 /// A flat dialog can be open over a drawing. Only the sheet itself remaps a middle orbit drag.
@@ -764,6 +783,17 @@ pub(crate) fn view_key(app: &mut SolveApp, ctx: &egui::Context, key: egui::Key, 
         return roll_key(app, key, mods, ctrl, repeat);
     }
     let result = crate::render_workspace::result_active(app);
+    if !result && app.camera_locked() {
+        let camera_key = (key == Key::Num8 && ctrl && !mods.shift)
+            || (!ctrl && zoom_key(key).is_some())
+            || matches!(key, Key::ArrowLeft | Key::ArrowRight | Key::ArrowUp | Key::ArrowDown);
+        if camera_key {
+            if !repeat {
+                notify_camera_locked(app);
+            }
+            return true;
+        }
+    }
     if key == Key::Num8 && ctrl && !mods.shift && !result {
         crate::viewport::look_at_selection(app);
         return true;
@@ -829,6 +859,12 @@ fn roll_key(app: &mut SolveApp, key: egui::Key, mods: egui::Modifiers, ctrl: boo
     if ctrl || crate::render_workspace::result_active(app) {
         return false;
     }
+    if app.camera_locked() {
+        if !repeat {
+            notify_camera_locked(app);
+        }
+        return true;
+    }
     if !repeat {
         let degrees = if mods.shift { 90.0 } else { 15.0 };
         // From where a step in flight is going, so taps add up.
@@ -850,7 +886,7 @@ pub(crate) fn level(app: &mut SolveApp) {
 /// time, with no animation of its own. Ends when the key is released or the keyboard goes
 /// elsewhere.
 pub(crate) fn step_key_hold(app: &mut SolveApp, ctx: &egui::Context) {
-    if crate::render_workspace::result_active(app) {
+    if crate::render_workspace::result_active(app) || app.camera_locked() {
         app.viewport.key_hold = None;
         return;
     }
@@ -924,8 +960,12 @@ pub(crate) struct CameraInput {
 pub(crate) fn handle(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::Response, canvas: impl Into<NavCanvas>) -> CameraInput {
     remember_selection_pivot(app);
     consume_middle_paste(app, ui, rect, resp);
-    let input = handle_input(app, ui, rect, resp, canvas.into());
-    hold_perspective_distance(app);
+    let canvas = canvas.into();
+    let locked = !matches!(canvas, NavCanvas::DrawingSheet) && app.camera_locked();
+    let input = handle_input(app, ui, rect, resp, canvas);
+    if !locked {
+        hold_perspective_distance(app);
+    }
     input
 }
 
@@ -942,6 +982,7 @@ pub(crate) fn with_camera(app: &mut SolveApp, cam: &mut solidcraft_viewport::Cam
     let request = app.session.camera.take();
     let free = app.viewport.orbit_free.take();
     let spin = std::mem::replace(&mut app.viewport.spin, false);
+    let camera_locked = std::mem::replace(&mut app.ui.camera_locked, false);
     navigate(app);
     *cam = std::mem::replace(&mut app.cam, design);
     app.ui.perspective = perspective;
@@ -951,6 +992,7 @@ pub(crate) fn with_camera(app: &mut SolveApp, cam: &mut solidcraft_viewport::Cam
     app.session.camera = request;
     app.viewport.orbit_free = free;
     app.viewport.spin = spin;
+    app.ui.camera_locked = camera_locked;
 }
 
 /// The drag under way in a camera view drawn in the same frame as the model view (the Endplate
@@ -1184,6 +1226,59 @@ fn handle_input(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::
         dragging.then(|| i.pointer.latest_pos()).flatten()
     });
     app.viewport.nav_pointer = drag_pointer;
+    if !sheet && app.camera_locked() {
+        let _effective_caps = caps.with_camera_lock(true);
+        app.viewport.spin = false;
+        app.viewport.button_nav = None;
+        app.viewport.primary_nav = None;
+        app.viewport.nav = None;
+        app.viewport.nav_toggle = None;
+        app.viewport.nav_toggle_at = None;
+        app.viewport.zoom_shortcut_drag = false;
+        app.viewport.chord_origin = None;
+        app.viewport.chord_latched = false;
+        app.viewport.orbit_pivot = None;
+        app.viewport.orbit_pivot_at = None;
+        app.viewport.orbit_mark = None;
+        app.viewport.orbit_from = None;
+        app.viewport.orbit_flip = None;
+        app.viewport.orbit_roll = None;
+        app.viewport.orbit_level = false;
+        app.viewport.cursor_wrap = None;
+        app.viewport.right_drag = false;
+        app.viewport.touch = TouchNavigation::default();
+        let had_device = !app.viewport.card && app.viewport.device_motion.take().is_some();
+        let raw_gesture = ui.input(|i| {
+            i.events.iter().any(|event| match event {
+                egui::Event::MouseWheel { delta, .. } => delta.is_finite() && *delta != egui::Vec2::ZERO,
+                egui::Event::Zoom(z) => z.is_finite() && (*z - 1.0).abs() > 1e-4,
+                egui::Event::Rotate(r) => r.is_finite() && r.abs() > 1e-4,
+                _ => false,
+            })
+        });
+        let wheel_attempt = wheel_inside && ((scroll.is_finite() && scroll != 0.0) || raw_gesture);
+        let right_drag = secondary_down && ui.input(|i| !i.pointer.could_any_button_be_click());
+        let middle_drag = middle && (resp.dragged() || delta != egui::Vec2::ZERO);
+        let drag_attempt = inside && (middle_drag || right_drag);
+        if wheel_attempt || drag_attempt || had_device {
+            notify_camera_locked(app);
+        }
+        return CameraInput {
+            hover,
+            scroll: 0.0,
+            mods,
+            middle,
+            secondary_down,
+            primary_down,
+            primary_pressed,
+            inside,
+            axes,
+            pinch: 1.0,
+            pan: egui::Vec2::ZERO,
+            primary_nav: None,
+            mode: None,
+        };
+    }
     // Sketch snap suppression is set once in `viewport::show` from preferences.
     let middle_double = middle_double_click(app, ui, rect, inside, hover);
     // CATIA's middle click: the point under the pointer comes to the middle of the view, which is
@@ -1942,6 +2037,12 @@ fn unwrapped_delta(app: &mut SolveApp, delta: egui::Vec2) -> egui::Vec2 {
 /// for its page; the 3D mouse only reads the device and queues the motion
 /// ([`crate::space_mouse::navigate_frame`]).
 pub(crate) fn device(app: &mut SolveApp, rect: Rect, caps: NavCaps) {
+    if app.camera_locked() {
+        if app.viewport.device_motion.take().is_some() {
+            notify_camera_locked(app);
+        }
+        return;
+    }
     let rect = crate::render_workspace::camera_rect(app, rect);
     if app.viewport.device_motion.is_none() {
         return;
@@ -9853,5 +9954,115 @@ mod view_key_tests {
             let end = h.app.cam;
             assert!((end.yaw - mid.yaw).abs() > 1e-3, "focused orbit keeps orbiting after Ctrl is pressed");
         }
+    }
+
+    #[test]
+    fn camera_lock_blocks_orbit_pan_zoom_and_device_while_preserving_pick_and_view_apply() {
+        use egui::{Event, Key, Modifiers, MouseWheelSource, MouseWheelUnit, PointerButton, TouchPhase, vec2};
+        let cam_bits = |c: solidcraft_viewport::Camera| {
+            (
+                c.target.x.to_bits(),
+                c.target.y.to_bits(),
+                c.target.z.to_bits(),
+                c.yaw.to_bits(),
+                c.pitch.to_bits(),
+                c.roll.to_bits(),
+                c.distance.to_bits(),
+                c.fov.to_bits(),
+                c.up,
+            )
+        };
+
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.set_origin_shown(false);
+        h.app.run("solid.box", json!({"length": 40, "width": 40, "height": 40, "corner": [-20, -20, -20]})).unwrap();
+        h.settle();
+        let reply = h.call(
+            "engine.execute",
+            json!({"command": "view.apply", "params": {"camera": {"target": [0, 0, 0], "yaw": 0.6, "pitch": 0.4, "distance": 140, "fov": 0.9806}}}),
+        );
+        assert_eq!(reply["ok"], true, "{reply}");
+        h.frames(2);
+        let undo_before = h.app.session.undo.len();
+        let locked_reply = h.call("engine.execute", json!({"command": "view.camera.lock", "params": {"locked": true}}));
+        assert_eq!(locked_reply["ok"], true, "{locked_reply}");
+        assert_eq!(locked_reply["result"]["locked"], json!(true));
+        assert!(h.app.camera_locked());
+        assert_eq!(h.app.session.undo.len(), undo_before);
+        h.frames(2);
+
+        let before = h.app.cam;
+        let before_bits = cam_bits(before);
+        let rect = h.app.viewport.rect.unwrap();
+        let at = rect.center();
+
+        // Orbit drag (Shift + middle button in Fusion default preset).
+        let shift = Modifiers { shift: true, ..Default::default() };
+        h.frame_with(vec![Event::ModifiersChanged(shift), Event::PointerMoved(at)]);
+        h.frame_with(vec![Event::PointerButton { pos: at, button: PointerButton::Middle, pressed: true, modifiers: shift }]);
+        for i in 1..=5 {
+            h.frame_with(vec![Event::PointerMoved(at + vec2(12.0 * i as f32, 8.0 * i as f32))]);
+        }
+        h.frame_with(vec![Event::PointerButton { pos: at + vec2(60.0, 40.0), button: PointerButton::Middle, pressed: false, modifiers: shift }]);
+        assert_eq!(cam_bits(h.app.cam), before_bits, "locked camera must ignore orbit drag");
+
+        // Pan drag (plain middle button).
+        h.frame_with(vec![Event::ModifiersChanged(Modifiers::NONE), Event::PointerMoved(at)]);
+        h.frame_with(vec![Event::PointerButton { pos: at, button: PointerButton::Middle, pressed: true, modifiers: Modifiers::NONE }]);
+        for i in 1..=5 {
+            h.frame_with(vec![Event::PointerMoved(at + vec2(-15.0 * i as f32, 10.0 * i as f32))]);
+        }
+        h.frame_with(vec![Event::PointerButton {
+            pos: at + vec2(-75.0, 50.0),
+            button: PointerButton::Middle,
+            pressed: false,
+            modifiers: Modifiers::NONE,
+        }]);
+        assert_eq!(cam_bits(h.app.cam), before_bits, "locked camera must ignore pan drag");
+
+        // Wheel scroll zoom + trackpad pinch zoom.
+        h.frame_with(vec![
+            Event::PointerMoved(at),
+            Event::MouseWheel {
+                unit: MouseWheelUnit::Line,
+                delta: vec2(0.0, 6.0),
+                modifiers: Modifiers::NONE,
+                phase: TouchPhase::Move,
+                source: MouseWheelSource::Unknown,
+            },
+            Event::Zoom(1.5),
+        ]);
+        assert_eq!(cam_bits(h.app.cam), before_bits, "locked camera must ignore wheel and pinch zoom");
+
+        // 3D mouse motion and arrow view keys.
+        h.app.viewport.device_motion = Some(crate::space_mouse::DeviceMotion {
+            motion: crate::space_mouse::Motion { translation: [1.0, 0.5, 0.5], rotation: [0.5, 0.5, 0.5] },
+            seconds: 0.1,
+        });
+        super::device(&mut h.app, rect, super::NavCaps::MODEL);
+        assert!(super::view_key(&mut h.app, &h.ctx, Key::ArrowRight, Modifiers::NONE, false));
+        assert_eq!(cam_bits(h.app.cam), before_bits, "locked camera must ignore 3D mouse and view keys");
+
+        // Hover and click-pick still work while locked.
+        let live_rect = h.app.viewport.rect.unwrap();
+        let proj = crate::viewport::projection(&h.app, live_rect);
+        let on_box = proj.to_screen(cad_values::Vec3::new(5.0, 5.0, 20.0)).expect("box top face on screen");
+        h.frame_with(vec![Event::PointerMoved(on_box)]);
+        assert!(h.app.viewport.mouse.is_some(), "hover must stay active while camera is locked");
+        h.step(&json!({"click": {"world": [5, 5, 20]}})).unwrap();
+        h.frames(2);
+        assert!(!h.app.session.selection.is_empty(), "clicking a face must still select it while locked");
+        assert_eq!(cam_bits(h.app.cam), before_bits, "picking while locked must leave camera bit-identical");
+
+        // Programmatic `view.apply` remains permitted while locked.
+        let moved = h.call(
+            "engine.execute",
+            json!({"command": "view.apply", "params": {"camera": {"target": [1, 2, 3], "yaw": 1.2, "pitch": 0.2, "distance": 200, "fov": 0.92}}}),
+        );
+        assert_eq!(moved["ok"], true, "{moved}");
+        assert!((h.app.cam.yaw - 1.2).abs() < 1e-9 && (h.app.cam.distance - 200.0).abs() < 1e-9);
+        assert!((h.app.view_fov() - 0.92).abs() < 1e-9);
+        assert!(h.app.camera_locked(), "view.apply must keep the camera locked");
     }
 }

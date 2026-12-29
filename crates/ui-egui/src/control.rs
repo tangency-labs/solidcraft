@@ -326,6 +326,7 @@ pub(crate) fn execute(app: &mut SolveApp, id: &str, params: Value) -> Result<Val
             | "view.quick_measure"
             | "view.ground_shadow"
             | "view.navigation_bar"
+            | "view.camera.lock"
             | "view.browser"
             | "view.timeline"
             | "view.parts_library"
@@ -2099,6 +2100,9 @@ fn ui_set(app: &mut SolveApp, p: &Value) -> Outcome {
                 return err(error);
             }
             u.keep_session_only(&app.ui);
+            if p.get("perspective").is_some() {
+                u.applied_fov = None;
+            }
             app.ui = u;
             if !same_visibility(&v, &app.session.visibility) {
                 crate::control_joint_drive::discard(app);
@@ -8082,6 +8086,59 @@ pub(crate) mod tests {
         assert!(refused["ok"] == false && refused["error"].as_str().unwrap().contains("ui.prefs {perspective_fov}"), "{refused}");
         h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
         assert_eq!(h.call("ui.camera", Value::Null)["result"]["fov"], json!(0.0), "a sketch draws parallel");
+    }
+
+    #[test]
+    fn view_apply_honors_camera_fov_in_live_viewport_without_rescaling_distance() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20})).unwrap();
+        h.frames(2);
+        assert!(!h.app.perspective_view(), "starts orthographic by default");
+
+        let target_fov = 0.9806;
+        let target_distance = 1164.3;
+        let r = h.call(
+            "engine.execute",
+            json!({
+                "command": "view.apply",
+                "params": {"camera": {"target": [0, 0, 0], "yaw": 1.0, "pitch": 0.4, "distance": target_distance, "fov": target_fov}}
+            }),
+        );
+        assert_eq!(r["ok"], true, "{r}");
+        h.frames(3);
+
+        assert!(h.app.perspective_view(), "positive camera.fov activates perspective projection");
+        assert!((h.app.view_fov() - target_fov).abs() < 1e-12, "view_fov must honor camera.fov, got {}", h.app.view_fov());
+        assert!((drawn(&h.app).fov - target_fov).abs() < 1e-12);
+        let rect = h.app.viewport.rect.unwrap();
+        let proj = crate::viewport::projection(&h.app, rect);
+        assert!((proj.cam.fov - target_fov).abs() < 1e-12, "live projection must use applied camera.fov");
+        assert!(
+            (h.app.cam.distance - target_distance).abs() < 1e-9,
+            "follow_view_fov must not rescale calibrated distance: got {}",
+            h.app.cam.distance
+        );
+        let reported = h.call("ui.camera", Value::Null);
+        assert!((reported["result"]["fov"].as_f64().unwrap() - target_fov).abs() < 1e-12, "{reported}");
+        assert_eq!(h.call("ui.camera", reported["result"].clone())["ok"], true, "reported camera replays cleanly");
+
+        // Extreme valid radians near 0 and π clamp cleanly without panic or NaN.
+        for extreme in [1e-9_f64, std::f64::consts::PI - 1e-9] {
+            let reply = h.call(
+                "engine.execute",
+                json!({"command": "view.apply", "params": {"camera": {"target": [0, 0, 0], "yaw": 0.5, "pitch": 0.2, "distance": 100, "fov": extreme}}}),
+            );
+            assert_eq!(reply["ok"], true, "{extreme}: {reply}");
+            h.frames(2);
+            let applied = h.app.view_fov();
+            assert!(applied.is_finite() && (1e-3..=std::f64::consts::PI - 1e-3).contains(&applied), "{extreme} -> {applied}");
+            assert!(h.app.cam.is_valid());
+        }
+
+        // Changing `perspective_fov` preference clears the applied override.
+        assert_eq!(h.call("ui.prefs", json!({"perspective_fov": 1.0}))["ok"], true);
+        assert!((h.app.view_fov() - 1.0).abs() < 1e-12);
     }
 
     /// `ui.start` params set what a dialog opens on: Drive Joints on a joint (by name or id) at

@@ -1448,6 +1448,7 @@ mod tests {
             "view.back",
             "view.bottom",
             "view.browser",
+            "view.camera.lock",
             "view.fit",
             "view.front",
             "view.grid",

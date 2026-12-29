@@ -26,6 +26,7 @@ pub(crate) const SHEET_ZOOM: &str = "sheet_zoom";
 pub(crate) const LINE_WIDTH: &str = "line_width";
 pub(crate) const SELECTION_MODE: &str = "selection_mode";
 pub(crate) const ISOLATE: &str = "isolate";
+pub(crate) const CAMERA_LOCK: &str = crate::navigation_slots::CAMERA_LOCK;
 
 /// An Isolate is in effect, so the Isolate slot is on and a click brings the rest back (#8120).
 pub(crate) fn isolating(app: &SolveApp) -> bool {
@@ -60,21 +61,28 @@ pub(crate) fn shows(slot: &Slot, caps: NavCaps, own_pick: bool) -> bool {
 
 pub(crate) fn live_preferences(app: &SolveApp) -> std::borrow::Cow<'_, NavigationBar> {
     let prefs = &app.preferences.navigation_bar;
-    if !crate::drawing_workspace::active(app) || crate::drawing_sheet_page::active_sheet(app).is_none() {
-        return std::borrow::Cow::Borrowed(prefs);
-    }
-    let has = |id| prefs.slots.iter().any(|slot| slot == id);
-    if has(SHEET_ZOOM) && has(LINE_WIDTH) {
+    let has = |slots: &[String], id: &str| slots.iter().any(|slot| slot == id);
+    let needs_sheet = crate::drawing_workspace::active(app)
+        && crate::drawing_sheet_page::active_sheet(app).is_some()
+        && (!has(&prefs.slots, SHEET_ZOOM) || !has(&prefs.slots, LINE_WIDTH));
+    let needs_lock = app.camera_locked() && !has(&prefs.slots, CAMERA_LOCK);
+    if !needs_sheet && !needs_lock {
         return std::borrow::Cow::Borrowed(prefs);
     }
     let mut prefs = prefs.clone();
-    if !has(SHEET_ZOOM) {
-        let position = prefs.slots.iter().position(|id| id == "fit").unwrap_or(prefs.slots.len());
-        prefs.slots.insert(position.min(navigation_bar::MAX_SLOTS - 1), SHEET_ZOOM.into());
+    if needs_sheet {
+        if !has(&prefs.slots, SHEET_ZOOM) {
+            let position = prefs.slots.iter().position(|id| id == "fit").unwrap_or(prefs.slots.len());
+            prefs.slots.insert(position.min(navigation_bar::MAX_SLOTS - 1), SHEET_ZOOM.into());
+        }
+        if !has(&prefs.slots, LINE_WIDTH) {
+            let position = prefs.slots.iter().position(|id| id == "home").map(|index| index + 1).unwrap_or(prefs.slots.len());
+            prefs.slots.insert(position.min(navigation_bar::MAX_SLOTS - 1), LINE_WIDTH.into());
+        }
     }
-    if !has(LINE_WIDTH) {
-        let position = prefs.slots.iter().position(|id| id == "home").map(|index| index + 1).unwrap_or(prefs.slots.len());
-        prefs.slots.insert(position.min(navigation_bar::MAX_SLOTS - 1), LINE_WIDTH.into());
+    if needs_lock {
+        let position = prefs.slots.iter().position(|id| id == "display").unwrap_or(prefs.slots.len());
+        prefs.slots.insert(position.min(navigation_bar::MAX_SLOTS - 1), CAMERA_LOCK.into());
     }
     std::borrow::Cow::Owned(prefs)
 }
@@ -117,6 +125,8 @@ fn action(label: &str, icon: &str, target: ActionRef) -> Action {
 pub(crate) fn slot_icon(app: &SolveApp, slot: &Slot) -> &'static str {
     if slot.id == ISOLATE && isolating(app) {
         "unisolate"
+    } else if slot.id == CAMERA_LOCK {
+        if app.camera_locked() { "camera_lock" } else { "camera_unlock" }
     } else if slot.id == LINE_WIDTH {
         if drawing_sheet_page::line_width_is_ideal(app) { "line_width_ideal" } else { "line_width_paper" }
     } else {
@@ -145,6 +155,7 @@ fn slot_action(app: &SolveApp, state: &ViewState, slot: &Slot) -> Option<Action>
     a.shortcut = slot.command.and_then(|id| crate::keymap::display_for(app, id));
     a.help = Some(message(match slot.id {
         ISOLATE if pressed => "navbar.unisolate",
+        CAMERA_LOCK if pressed => "navbar.camera_unlock",
         "projection" if state.projection_locked => "nav.perspective.sketch",
         LINE_WIDTH if pressed => "navbar.line_width.to_paper",
         LINE_WIDTH => "navbar.line_width.to_ideal",
@@ -181,6 +192,7 @@ struct ViewState {
     projection_locked: bool,
     perspective: bool,
     perspective_setting: bool,
+    camera_locked: bool,
     auto_ortho: bool,
     grid: bool,
     shadow: &'static str,
@@ -210,6 +222,7 @@ impl ViewState {
             "zoom" => self.nav == Some(NavMode::Zoom),
             "spin" => self.spin,
             "projection" => self.perspective,
+            CAMERA_LOCK => self.camera_locked,
             "grid" => self.grid,
             "ground_shadow" => self.shadow != "off",
             "ambient_occlusion" => self.ambient_occlusion,
@@ -235,6 +248,7 @@ impl ViewState {
             projection_locked: projection_locked(app),
             perspective: app.perspective_view(),
             perspective_setting: app.ui.perspective,
+            camera_locked: app.camera_locked(),
             auto_ortho: app.ui.auto_ortho_faces,
             grid: app.grid_shown(),
             shadow: crate::prefs::ground_shadow_mode(app),
@@ -383,6 +397,7 @@ pub(crate) fn set_projection(app: &mut SolveApp, perspective: bool) {
     if !projection_locked(app) {
         app.ui.auto_ortho_faces = false;
         app.ui.perspective = perspective;
+        app.ui.applied_fov = None;
         crate::render_workspace::apply_camera_projection(app);
     }
 }
