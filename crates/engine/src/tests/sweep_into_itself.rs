@@ -119,3 +119,33 @@ fn a_self_crossing_profile_sweep_saved_by_0_69_0_is_kept_and_its_refusal_said_wh
     assert!(refused(&s), "{:?}", error_of(&s, "Swept"));
     assert_eq!(run(&mut s, "inspect.measure", json!({}))["body_count"], json!(0), "the rebuild makes no body");
 }
+
+/// `sweep-legs-touching-rounds-0.70.0.sc` was saved by SolidCraft 0.70.0: a bar 18 wide and 10
+/// high swept along a leg of 20, a half turn of radius 10 and a second leg of 20, so that the two
+/// legs touch along y < 0, and two rounds of radius `r` = 1 on the outside rims, the first picked at
+/// the bottom of the first leg, the second at the top of the second. 0.70.0 made the bottom and
+/// the top in pieces, one to a leg, and named the picked edges after them; each is one face now,
+/// and the rounds must find their edges again, at the saved size and at another (#6065).
+///
+/// By hand (Pappus): the bar is 180 · (40 + 9π), its middle 9 from the turn's centre. A round of
+/// radius r takes the corner (1 - π/4) r² along both legs, and round the turn at 18 - c from the
+/// centre, c = r (10 - 3π) / (12 - 3π) being how far the corner's centroid lies from the edge.
+#[test]
+fn rounds_on_a_sweep_with_touching_legs_saved_by_0_70_0_find_their_edges_again() {
+    use std::f64::consts::PI;
+    let want = |r: f64| {
+        let corner = (1.0 - PI / 4.0) * r * r;
+        let c = r * (10.0 - 3.0 * PI) / (12.0 - 3.0 * PI);
+        180.0 * (40.0 + 9.0 * PI) - 2.0 * corner * (40.0 + PI * (18.0 - c))
+    };
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/sweep-legs-touching-rounds-0.70.0.sc");
+    let mut s = Session::default();
+    run(&mut s, "doc.open", json!({"path": path}));
+    let said = s.settle_recheck(true).join(" ");
+    let errors = |s: &Session| s.model.results.iter().filter_map(|r| r.error.clone()).collect::<Vec<_>>();
+    assert_eq!(errors(&s), Vec::<String>::new(), "{said}");
+    assert!(rel(volume(&mut s), want(1.0)) < 1e-6, "opened ({said}): {} vs {}", volume(&mut s), want(1.0));
+    run(&mut s, "parameters.change", json!({"name": "r", "expression": "2 mm"}));
+    assert_eq!(errors(&s), Vec::<String>::new(), "at radius 2");
+    assert!(rel(volume(&mut s), want(2.0)) < 1e-6, "at radius 2: {} vs {}", volume(&mut s), want(2.0));
+}

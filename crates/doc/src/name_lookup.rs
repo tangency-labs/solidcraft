@@ -2123,7 +2123,11 @@ fn beside_listed_walls(faces: &Names, edge_faces: &[Vec<u32>], x: &str) -> std::
 ///   earlier unrelated split of this face before the other face existed), or
 /// - the face became a unique verified whole cylinder or cone with the same stem and pattern
 ///   instance. Missing blend neighbours then need not survive, but the saved point must still
-///   lie on the exact edge; this case alone never supports a moved pick (#9267).
+///   lie on the exact edge; this case alone never supports a moved pick (#9267), or
+/// - the face is whole and verified, and its qualifier listed only walls and caps its own feature
+///   made: the feature made the wall in pieces then and in one now (the bottom of a sweep whose
+///   two legs touch, #6065), and nothing else cut it. This case alone never supports a moved pick
+///   either.
 ///
 /// At least one side must answer by a qualifier that is not that face's own (a piece of the named
 /// face split since is not a renamed face: the edge split with it and the name asks again). Of
@@ -2212,6 +2216,15 @@ fn resuffixed_edge(
         )
         .then_some((true, false))
     };
+    // A wall its own feature left in pieces, told apart by its other walls and caps, that it makes
+    // whole today. No later cut parted it, so the pick on its one edge below says which it was.
+    let whole_again = |f: usize, x: &str| -> Option<(bool, bool)> {
+        let maker = crate::persistent_name::made_by(x)?;
+        let (core, _) = crate::history_names::instance_suffix(x);
+        let (_, around) = crate::piece_names::piece_parts(core)?;
+        let own = around.iter().all(|a| crate::persistent_name::made_by(a) == Some(maker) && !crate::history_names::is_piece_role(a));
+        (own && faces.verified(f) && faces.faces.get(f).is_some_and(|n| !qualified(n))).then_some((true, false))
+    };
     // How face `f` answers to face name `x` on an edge shared with `other_face`:
     // `Some((resuffixed, context_supported))`, where `resuffixed` is true when `f` answered by a
     // qualifier that is not its own, and `context_supported` is true when surviving qualifier
@@ -2251,7 +2264,12 @@ fn resuffixed_edge(
         if unqualified_piece() {
             return Some((true, false));
         }
-        status.as_ref().and_then(|s| whole_edge_context(s, x, other_face)).map(|supported| (true, supported)).or_else(|| whole_round(f, x))
+        status
+            .as_ref()
+            .and_then(|s| whole_edge_context(s, x, other_face))
+            .map(|supported| (true, supported))
+            .or_else(|| whole_round(f, x))
+            .or_else(|| whole_again(f, x))
     };
     let mut cands: Vec<(usize, bool)> = Vec::new();
     for (i, fs) in edge_faces.iter().enumerate() {
