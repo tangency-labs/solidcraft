@@ -173,7 +173,7 @@ impl NetMadeOn {
         let counts = |c: [usize; 2]| NetCounts { u: u32::try_from(c[0]).unwrap_or(u32::MAX), v: u32::try_from(c[1]).unwrap_or(u32::MAX) };
         let [u, v] = net.knots.clone();
         let runs = || {
-            let surface = kernel::probe::surface_eval(&mb.body.record().faces.get(face)?.surface)?;
+            let surface = kernel::probe::surface_eval(&mb.body.try_record().ok()?.faces.get(face)?.surface)?;
             let reach = crate::appearance::pick_tolerance(mb);
             let [u, v] = kernel::probe::surface_project(&surface, [at.x, at.y, at.z], reach)?;
             let (_, u, v) = kernel::probe::surface_derivs(&surface, u, v)?;
