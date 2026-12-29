@@ -6428,6 +6428,59 @@ fn split_body_a_face_pick_replaces_all_plane_tools_and_a_plane_replaces_the_face
     assert_eq!(d.inputs[1].items, [plane("XY"), plane("XZ")]);
 }
 
+/// #6422: a plain pick of the body to split is one body, as before. The add key and a box pick
+/// several, which one OK splits with the same plane.
+#[test]
+fn split_body_takes_several_bodies_with_the_add_key_or_a_box() {
+    let mut app = app_with(json!([
+        {"command":"solid.box","params":{"length":20,"width":10,"height":10,"body_name":"Left"}},
+        {"command":"solid.box","params":{"corner":[30,0,0],"length":20,"width":10,"height":10,"body_name":"Right"}},
+        {"command":"construct.plane.offset","params":{"base":"XY","offset":4,"name":"Cut"}}
+    ]));
+    let body = |name: &str| Sel::Body { name: name.into() };
+    let (left, right) = (body("Left"), body("Right"));
+    let mut d = start(&mut app, vec![], "solid.split_body");
+    d.active = 0;
+    d.pick(&app.session, left.clone());
+    assert_eq!((d.inputs[0].items.as_slice(), d.active), (std::slice::from_ref(&left), 1), "one body, then the tool");
+    d.active = 0;
+    d.pick(&app.session, right.clone());
+    assert_eq!(d.inputs[0].items, std::slice::from_ref(&right), "a plain pick replaces it");
+    d.active = 0;
+    d.take_box(&app.session, vec![left.clone(), right.clone()], false);
+    assert_eq!(d.inputs[0].items, [left.clone(), right.clone()]);
+
+    let mut d = start(&mut app, vec![], "solid.split_body");
+    d.active = 0;
+    for pick in [&left, &right] {
+        d.prepare_add_pick(&app.session, pick);
+        d.pick(&app.session, pick.clone());
+    }
+    assert_eq!((d.inputs[0].items.as_slice(), d.active), ([left.clone(), right.clone()].as_slice(), 0));
+    d.active = 1;
+    d.pick(&app.session, right.clone());
+    assert!(d.inputs[1].items.is_empty(), "a body it splits is no tool");
+    d.pick(&app.session, Sel::Plane { name: "Cut".into(), feature: None });
+    let (_, p) = crate::dialogs::apply_commands(&app, &d).unwrap().remove(0);
+    assert_eq!((&p["body"], &p["more_bodies"]), (&json!("Left"), &json!(["Right"])), "{p}");
+    d.kind = crate::dialogs::Kind::Split { sheet: 0, trim: true };
+    assert!(crate::dialogs::apply_commands(&app, &d).is_err(), "Keep One Piece is about one body");
+    d.kind = crate::dialogs::Kind::Split { sheet: 0, trim: false };
+    crate::dialogs::run_dialog(&mut app, &d).unwrap();
+    assert_eq!(app.session.model.state().bodies.len(), 4);
+    app.session.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(app.session.model.state().bodies.len(), 2);
+
+    // A saved split is one body's: the add key picks another body in its place.
+    let split = app.session.execute("solid.split_body", &json!({"body":"Left","plane":"Cut"})).unwrap();
+    app.edit_feature(split["feature"].as_u64().unwrap());
+    let mut d = app.dialog.take().unwrap();
+    d.active = 0;
+    d.prepare_add_pick(&app.session, &right);
+    d.pick(&app.session, right.clone());
+    assert_eq!(d.inputs[0].items, [right]);
+}
+
 #[test]
 fn split_body_by_a_curved_face_sends_it_as_a_tool() {
     let mut app = app_with(json!([

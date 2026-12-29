@@ -568,7 +568,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&SPLIT_BODY_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
         .params(concat!(
-            "body: name; keep_name_at?: [x,y,z] world point on or inside the piece that should keep the original body's name (default: the largest piece, or the part inside a solid that cuts whole); ",
+            "body: name; more_bodies?: [names] (further bodies split with the same tool, each by a split of its own in the timeline, all in one undo step; all are split or none); keep_name_at?: [x,y,z] world point on or inside the piece that should keep the original body's name (default: the largest piece, or the part inside a solid that cuts whole); ",
             "trim_planes?: [planes] (one or more, timeline.redefine also accepts {saved_plane: zero-based index} to reuse a plane of the edited split), ",
             "trim_piece?: {sides: [bool], at?: [x,y,z]} (keep the piece on the chosen side of each plane, true for positive; at distinguishes disconnected pieces in the body's frame; omit trim_piece to split into all pieces) — or ",
             "plane: XY|XZ|YZ|plane name|{origin, normal} — or tool: {body, point} (a face of a body, its surface extended), tool_plane?: bool (default false; true uses only that face's infinite plane and follows the face), tool_sheet?: extended|faces|body (body: the whole tool body as it is, a surface body or a solid; a solid leaves the part inside it and the rest), tool_bodies?: [names], tool_body_features?: [id|name] (upstream features whose live bodies cut whole) — or sketch: id, line?: curve id, curves?: [curve ids] (sketch curves joined end to end into one chain, swept along the sketch's normal through the body, open ends continued along their tangents past it; one straight line splits as its plane), extend?: bool (default true; false cuts with the curves as drawn, refused where they do not cut through), whole_curves?: bool (default true: each run of spans of one spline or ellipse cuts as one face; false: a face per span, as splits saved before it keep)",
@@ -9025,9 +9025,89 @@ fn split_face(s: &mut Session, p: &Value) -> Result<Value> {
     }
 }
 
+/// The most further bodies one Split Body call splits (`more_bodies`).
+const MAX_SPLIT_MORE_BODIES: usize = 255;
+
+/// Split Body, on one body or, with `more_bodies`, on several with the same tool: a feature for
+/// each, so every body's split is edited, suppressed and deleted on its own, in one undo step.
+/// Where one of them is refused none is split (#6422).
+fn split_body(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "solid.split_body";
+    let more = string_list(cmd, p, "more_bodies")?;
+    if more.is_empty() {
+        return split_one_body(s, p);
+    }
+    let body = str_(p, "body").ok_or_else(|| bad(cmd, "`body` is required"))?;
+    if s.redefining.is_some() {
+        return Err(bad(cmd, "an edited split keeps to one body: split the others with a split of their own"));
+    }
+    if more.len() > MAX_SPLIT_MORE_BODIES {
+        return Err(bad(cmd, format!("`more_bodies` takes at most {MAX_SPLIT_MORE_BODIES} bodies")));
+    }
+    for key in ["keep_name_at", "trim_piece", "name", "body_name", "body_names"] {
+        if p.get(key).is_some_and(|v| !v.is_null()) {
+            return Err(bad(cmd, format!("`{key}` is about one body's split, so it takes no `more_bodies`")));
+        }
+    }
+    let mut bodies: Vec<&str> = std::iter::once(body).chain(more.iter().map(String::as_str)).collect();
+    for (k, name) in bodies.iter().enumerate() {
+        if s.model.state().body(name).is_none() {
+            return Err(bad(cmd, format!("no body `{name}`")));
+        }
+        if bodies.get(..k).is_some_and(|before| before.contains(name)) {
+            return Err(bad(cmd, format!("`{name}` is named twice")));
+        }
+    }
+    // A face of one of the bodies as the tool: that body last, as its split may cut the face.
+    let tool = p.get("tool").and_then(|t| t.get("body")).and_then(Value::as_str);
+    bodies.sort_by_key(|name| tool == Some(*name));
+    let mut whole: Option<Value> = None;
+    for name in &bodies {
+        let mut one = p.clone();
+        if let Some(map) = one.as_object_mut() {
+            map.remove("more_bodies");
+            map.insert("body".into(), json!(name));
+        }
+        let reply = split_one_body(s, &one).map_err(|e| match e {
+            refused @ EngineError::BadParams { .. } => refused,
+            failed => EngineError::Other(format!("`{name}`: {failed}")),
+        })?;
+        whole = Some(match whole {
+            None => reply,
+            Some(before) => joined_split_reply(&before, reply),
+        });
+    }
+    whole.ok_or_else(|| bad(cmd, "`body` is required"))
+}
+
+/// The reply of several splits made by one call: the last one's, with the bodies, warnings, notes
+/// and times of those before it.
+fn joined_split_reply(before: &Value, mut last: Value) -> Value {
+    for key in ["created_bodies", "changed_bodies", "removed_bodies"] {
+        let names = |v: &Value| v.get(key).and_then(Value::as_array).cloned().unwrap_or_default();
+        let mut all = names(before);
+        for name in names(&last) {
+            if !all.contains(&name) {
+                all.push(name);
+            }
+        }
+        last[key] = Value::Array(all);
+    }
+    for key in ["warning", "note", "error"] {
+        let texts: Vec<&str> = [before.get(key), last.get(key)].into_iter().flatten().filter_map(Value::as_str).collect();
+        if !texts.is_empty() {
+            last[key] = json!(texts.join("; "));
+        }
+    }
+    if let (Some(a), Some(b)) = (before.get("ms").and_then(Value::as_f64), last.get("ms").and_then(Value::as_f64)) {
+        last["ms"] = json!(a + b);
+    }
+    last
+}
+
 /// Split Body: the pieces past the first, new bodies of their own, take the body's physical
 /// material and appearance, as the pieces a cut leaves do (#30359).
-fn split_body(s: &mut Session, p: &Value) -> Result<Value> {
+fn split_one_body(s: &mut Session, p: &Value) -> Result<Value> {
     let before = s.model.state();
     let reply = split_body_feature(s, p)?;
     if let Some(body) = str_(p, "body") {

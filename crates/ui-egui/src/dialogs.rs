@@ -1976,10 +1976,7 @@ impl Dialog {
                 Kind::PathPlane { t: "0.5".into(), sketch: None, chain: false, lie_along: false },
                 vec![SelInput::new("Path", CURVES | EDGES, false)],
             ),
-            "solid.split_body" => Dialog::new(
-                Kind::Split { sheet: 0, trim: false },
-                vec![SelInput::new("Body to split", BODIES, false), split_trim::plane_input(false)],
-            ),
+            "solid.split_body" => Dialog::new(Kind::Split { sheet: 0, trim: false }, vec![split_trim::body_input(), split_trim::plane_input(false)]),
             "solid.thread" => Dialog::new(
                 Kind::Thread {
                     designation: String::new(),
@@ -4070,8 +4067,9 @@ impl Dialog {
 
     /// The add key can open a list on inputs where a plain click replaces a single pick.
     pub(crate) fn prepare_add_pick(&mut self, s: &Session, sel: &Sel) {
+        let adds_body = split_trim::adds_body(self, sel);
         if let Some(input) = self.inputs.get_mut(self.active)
-            && split_trim::adds_plane(&self.kind, input, sel)
+            && (adds_body || split_trim::adds_plane(&self.kind, input, sel))
         {
             input.multi = true;
         }
@@ -4145,6 +4143,7 @@ impl Dialog {
         if sels.is_empty() {
             return;
         }
+        split_trim::prepare_body_box(self, &sels, add);
         if self.active == 1 && matches!(self.kind, Kind::Split { trim: false, .. }) {
             sels.retain(|sel| {
                 self.active_input().is_some_and(|input| fits(input.accept, sel) && !input.rejects(sel))
@@ -13491,7 +13490,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             need(1, "the splitting plane")?;
             let body = sels(d, 0).body_names().into_iter().next().unwrap_or_default();
             // A plane, a planar face's plane, or any other face (its surface extended).
-            let p = match sels(d, 1).first() {
+            let mut p = match sels(d, 1).first() {
                 Some(Sel::Plane { name, feature }) => json!({"body": body, "plane": Sel::pick_key(name, *feature)}),
                 // A face tool with the picked faces or the whole surface body, as they are (#9305).
                 Some(Sel::Face { body: b, point, .. }) if matches!(*sheet, 1 | 2) => {
@@ -13572,6 +13571,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                 }
                 _ => return Err("pick a plane, a face or a sketch curve".into()),
             };
+            split_trim::name_more_bodies(d, &mut p)?;
             ("solid.split_body", p)
         }
         Kind::EditInk(edit) => (crate::brush_3d::EDIT, edit.params().ok_or_else(|| tr!("sketch.brush_3d.style_required"))?),
@@ -20180,10 +20180,10 @@ fn put_split_tool_bodies(d: &Dialog, tool: &str, first_feature: Option<u64>, p: 
     Ok(())
 }
 
-/// Why Split Body's tool refuses body `name` picked whole: it is the body it splits. `None` for
+/// Why Split Body's tool refuses body `name` picked whole: it is a body it splits. `None` for
 /// any other body.
 fn split_tool_body_refusal(inputs: &[SelInput], name: &str) -> Option<String> {
-    let splits = inputs.first().and_then(|inp| inp.items.first()).is_some_and(|sel| matches!(sel, Sel::Body { name: b } if b == name));
+    let splits = inputs.first().is_some_and(|inp| inp.items.iter().any(|sel| matches!(sel, Sel::Body { name: b } if b == name)));
     splits.then(|| tr!("ui.split_body.tool_body_itself").to_string())
 }
 

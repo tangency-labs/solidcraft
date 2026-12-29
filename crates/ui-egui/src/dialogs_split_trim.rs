@@ -2,7 +2,7 @@
 use super::tool_body::{ToolBody, render};
 use super::{Dialog, Kind, plane_sel, plane_value, sels};
 use crate::SolveApp;
-use crate::selection::{AXES, BODIES, CURVES, FACES, FEATURES, PLANES, SelInput};
+use crate::selection::{AXES, BODIES, CURVES, FACES, FEATURES, PLANES, SelInput, SelectionExt};
 use crate::tool_form::Field;
 use serde_json::{Value, json};
 use solidcraft_engine::doc::{PlaneRef, PlaneTrim, PlaneTrimPiece};
@@ -35,6 +35,40 @@ pub(super) fn adds_plane(kind: &Kind, input: &SelInput, sel: &Sel) -> bool {
         && input.label == SPLITTING_TOOL
         && matches!(sel, Sel::Plane { .. })
         && matches!(input.items.first(), Some(Sel::Plane { .. }))
+}
+
+/// The body to split. One pick, and the window goes on to the tool; the add key or a box makes it
+/// a list, whose bodies the same tool splits (#6422).
+pub(super) fn body_input() -> SelInput {
+    SelInput::new("Body to split", BODIES, false).tip("ui.split_body.bodies_tip")
+}
+
+/// Whether the add key may add `sel` to the bodies to split. A saved split is one body's.
+pub(super) fn adds_body(d: &Dialog, sel: &Sel) -> bool {
+    d.active == 0 && d.editing.is_none() && matches!(d.kind, Kind::Split { .. }) && matches!(sel, Sel::Body { .. })
+}
+
+/// A box over several bodies picks them all, as the add key does one by one.
+pub(super) fn prepare_body_box(d: &mut Dialog, sels: &[Sel], add: bool) {
+    let bodies = sels.iter().filter(|sel| adds_body(d, sel)).count();
+    if let Some(input) = d.inputs.first_mut()
+        && (bodies > 1 || (add && bodies > 0))
+    {
+        input.multi = true;
+    }
+}
+
+/// The bodies picked past the first go with the command as `more_bodies`.
+pub(super) fn name_more_bodies(d: &Dialog, params: &mut Value) -> Result<(), String> {
+    let more: Vec<String> = sels(d, 0).body_names().into_iter().skip(1).collect();
+    if more.is_empty() {
+        return Ok(());
+    }
+    if matches!(d.kind, Kind::Split { trim: true, .. }) {
+        return Err(tr!("ui.split_body.trim.one_body").to_string());
+    }
+    params["more_bodies"] = json!(more);
+    Ok(())
 }
 
 /// A plain pick replaces a single tool. Once a list is open, only plane picks join it.
@@ -75,7 +109,9 @@ pub(super) fn setup(s: &Session, d: &Dialog) -> Result<Value, String> {
     if planes.is_empty() || matches!(d.kind, Kind::Split { trim: true, .. }) && d.inputs.get(1).is_none_or(|input| input.label != PLANES_LABEL) {
         return Err(tr!("ui.split_body.trim.planes_required").to_string());
     }
-    Ok(json!({ "body": body, "trim_planes": planes }))
+    let mut params = json!({ "body": body, "trim_planes": planes });
+    name_more_bodies(d, &mut params)?;
+    Ok(params)
 }
 
 pub(super) fn params(s: &Session, d: &Dialog, preview: bool) -> Result<Value, String> {

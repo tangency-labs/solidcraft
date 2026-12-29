@@ -682,10 +682,15 @@ reference-object placement and multi-curve chains are not yet available in this 
 or with a solid.
 
 1. Start **Split Body**.
-2. For **Body to split**, pick the body you want to cut.
+2. For **Body to split**, pick the body you want to cut. To cut several bodies with the same tool,
+   hold Ctrl and click them, or drag a box over them.
 3. For **Splitting tool**, pick the other body in the Browser. Or click a face of it in the view:
    a **Cut with** choice appears, and **Whole body** makes all of it cut.
 4. Press OK.
+
+Several bodies are split in one step for Undo, and each gets a **Split** of its own in the timeline,
+so you can change or delete one without the others. If the tool misses one of the bodies, none is
+split.
 
 The largest piece keeps the body's name, and the others are named after it: `Body1 (1)` and so on. The
 name stays on that piece when a later change of size makes another piece larger, and in a copy of the
