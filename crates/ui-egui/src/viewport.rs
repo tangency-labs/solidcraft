@@ -5324,11 +5324,9 @@ fn body_scene(
                     let pbr = look.map_or(body_pbr, |l| l.pbr.filter(|_| finishes && opacity * display >= 0.999));
                     let mut material = finish(color, pbr);
                     if brushed(&material) {
-                        material.turn = turn_axis(&b.body, f, origin);
-                        material.sphere = matches!(
-                            solidcraft_engine::kernel::face_surface(&b.body, f),
-                            Some(solidcraft_engine::kernel::FaceSurface::Sphere { .. })
-                        );
+                        let turn = solidcraft_engine::view::face_turn(&b.body, f);
+                        material.turn = turn.map(|t| [solidcraft_viewport_gpu::view::at_origin(origin, t.at), t.along.to_f32()]);
+                        material.sphere = turn.is_some_and(|t| t.sphere);
                     }
                     arena.set_material(slot, material);
                     face_colors.push(slot);
@@ -5629,42 +5627,9 @@ fn finish(color: Color32, pbr: Option<solidcraft_engine::doc::pbr_appearance::Pb
     })
 }
 
-/// Whether the viewport brushes a finish: a metal between polished and blasted (the shader's
-/// `brushing` strength is above zero).
+/// Whether the viewport brushes a finish.
 fn brushed(m: &crate::gpu::Material) -> bool {
-    m.pbr && m.metallic > 0.5 && m.roughness > 0.18 && m.roughness < 0.75
-}
-
-/// The axis face `face` of `body` was turned about, as `Material::turn` takes it: its cylinder's,
-/// cone's or torus's, or for a flat face bounded only by circles about one centre (a lug's end, a
-/// boss's top) the normal through that centre, or for a sphere its centre and world Z (rings of
-/// latitude, one groove direction all over). `None` for other faces.
-fn turn_axis(body: &solidcraft_engine::kernel::Body, face: usize, origin: Vec3) -> Option<[[f32; 3]; 2]> {
-    use solidcraft_engine::geom::Vec3Geom;
-    use solidcraft_engine::kernel::{FaceSurface, edge_circle, face_edge_indices, face_surface};
-    let (at, along) = match face_surface(body, face)? {
-        FaceSurface::Cylinder { origin, axis, .. } => (origin, axis),
-        FaceSurface::Cone { apex, axis, .. } => (apex, axis),
-        FaceSurface::Torus { center, axis, .. } => (center, axis),
-        FaceSurface::Plane { normal, .. } => {
-            let tol = (body.size() * 1e-6).max(1e-6);
-            let mut centre = None;
-            for edge in face_edge_indices(body, face) {
-                let circle = edge_circle(body, edge)?;
-                if circle.axis.dot(normal).abs() < 1.0 - 1e-6 {
-                    return None;
-                }
-                match centre {
-                    None => centre = Some(circle.center),
-                    Some(c) if circle.center.dist(c) <= tol => {}
-                    Some(_) => return None,
-                }
-            }
-            (centre?, normal)
-        }
-        FaceSurface::Sphere { center, .. } => return Some([solidcraft_viewport_gpu::view::at_origin(origin, center), [0.0, 0.0, 1.0]]),
-    };
-    Some([solidcraft_viewport_gpu::view::at_origin(origin, at), along.to_f32()])
+    m.pbr && solidcraft_viewport::surface::is_brushed(f64::from(m.metallic), f64::from(m.roughness))
 }
 
 /// The colour of a measured seam whose highest order met is `order`, from the theme's
@@ -8961,8 +8926,12 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
     }
     // Vertices (edge end points) and edges, within 7 and 6 points of the cursor.
     let reach = crate::pick_index::reach(proj, pos, 8.0);
-    // A joint origin takes an edge only right under the pointer: inside a face the face is meant (#18255).
-    let edge_reach = if app.dialog.as_ref().is_some_and(crate::dialogs_assembly::takes_snaps) { JOINT_EDGE_REACH } else { 6.0 };
+    // A joint origin takes an edge only right under the pointer: inside a face the face is meant
+    // (#18255). Where none can be, against empty space or with Faces unchecked, it takes one from
+    // as far as any other input (#39869).
+    let face_meant = bestf.is_some() && !app.ui.pick_off.iter().any(|x| x == "faces");
+    let joint = app.dialog.as_ref().is_some_and(crate::dialogs_assembly::takes_snaps);
+    let edge_reach = if joint && face_meant { JOINT_EDGE_REACH } else { 6.0 };
     #[cfg(test)]
     EDGE_SEARCHES.with(|n| n.set(n.get() + 1));
     let mut bestv = Near::new(all);
@@ -10561,7 +10530,8 @@ pub(crate) fn mark_picked_row(app: &mut SolveApp, sel: &Sel, toggle: bool) -> bo
     true
 }
 
-/// How far from the pointer (screen points) an edge is still taken by a joint origin input.
+/// How far from the pointer (screen points) an edge is still taken by a joint origin input, where a
+/// face under the pointer can be the pick.
 pub(crate) const JOINT_EDGE_REACH: f32 = 3.0;
 
 /// What lights up under the pointer while a tool runs: the nearest hit its click takes.
