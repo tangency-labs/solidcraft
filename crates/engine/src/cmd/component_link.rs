@@ -200,7 +200,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&COPIES_CONTRACT)
         .output(output_schema_for::<CopiesResult>)
         .params(
-        "component: id or name of a linked component → copies: [{component, name}], the components not linked whose own history builds the same bodies",
+        "component: id or name of a linked component → copies: [{component, name}], the components not linked whose own history builds the same bodies, and warnings: those left out because they could not be compared exactly",
     ),
     CommandSpec::new("component.replace_with_link", "Replace with Link", crate::checked!("component.replace_with_link", extract::replace_with_link))
         .icon("chain")

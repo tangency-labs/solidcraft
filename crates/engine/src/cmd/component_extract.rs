@@ -68,7 +68,7 @@ impl Shape {
     /// Whether two solids measure the same, within what a STEP round trip changes in the measure
     /// of a curved face (a cylinder's volume by about 1e-5). Different solids can: a beam with its
     /// two holes nearer the middle, a plate and its mirror image (#42417). So it only spares
-    /// [`Solid::same`] most of the comparisons of faces.
+    /// [`Solid::compare`] most of the comparisons of faces.
     fn matches(&self, other: &Shape) -> bool {
         let same_box = |a: &solidcraft_geom::Aabb3, b: &solidcraft_geom::Aabb3| {
             let tolerance = 1e-4 * (1.0 + (a.max - a.min).len());
@@ -88,6 +88,18 @@ impl Shape {
     }
 }
 
+/// What a comparison of two solids found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Likeness {
+    Same,
+    Different,
+    /// They measure the same, and the comparison of their faces could not decide.
+    Unsure,
+}
+
+/// The name the solids are compared under.
+const COMPARED: &str = "compared copy";
+
 /// A solid and its measure.
 struct Solid {
     shape: Shape,
@@ -104,24 +116,33 @@ impl Solid {
     /// ([`difference`](crate::cmd::open_saved_model::difference)). Where a round face's seam lies follows from how the
     /// face was made: from the plane of the sketch, the side it was drilled from, a turn of the
     /// component. That comparison takes no notice of a seam or of how a surface is divided into
-    /// faces, so main's second one for it (`divided_otherwise`) is not needed here. Solids it
-    /// cannot decide about are not the same. A mesh, and a solid the kernel cannot measure, is
-    /// compared by [`Shape::matches`] alone.
-    fn same(&self, other: &Solid) -> bool {
-        use crate::cmd::open_saved_model::difference;
+    /// faces, so main's second one for it (`divided_otherwise`) is not needed here. Where it cannot
+    /// decide the answer is [`Likeness::Unsure`], which is never taken for the same and is said. A
+    /// mesh, and a solid the kernel cannot measure, is compared by [`Shape::matches`] alone.
+    fn compare(&self, other: &Solid) -> Likeness {
+        use crate::cmd::open_saved_model::{Differs, difference};
         let by_measure = |s: &Solid| s.body.is_mesh() || matches!(s.shape, Shape::Unmeasured { .. });
-        let model = |s: &Solid| ModelBody::new(String::new(), s.body.clone(), 0);
-        self.shape.matches(&other.shape)
-            && (by_measure(self)
-                || by_measure(other)
-                || same_record(&self.body, &other.body)
-                || difference(&model(self), Some(&model(other))).is_none())
+        let model = |s: &Solid| ModelBody::new(COMPARED.to_string(), s.body.clone(), 0);
+        if !self.shape.matches(&other.shape) {
+            return Likeness::Different;
+        }
+        if by_measure(self) || by_measure(other) || same_record(&self.body, &other.body) {
+            return Likeness::Same;
+        }
+        match difference(&model(self), Some(&model(other))) {
+            None => Likeness::Same,
+            Some(Differs::Changed(_)) => Likeness::Different,
+            Some(Differs::Unverified(_)) => Likeness::Unsure,
+        }
     }
 }
 
-/// Whether two solids are the same (see [`Solid::same`]).
-fn same_solid(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body) -> Result<bool> {
-    Ok(Solid::of(a)?.same(&Solid::of(b)?))
+/// Whether two solids are the same (see [`Solid::compare`]).
+fn likeness(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body) -> Result<Likeness> {
+    if same_record(a, b) {
+        return Ok(Likeness::Same);
+    }
+    Ok(Solid::of(a)?.compare(&Solid::of(b)?))
 }
 
 /// Whether two B-rep bodies save the same: a body built again from the same inputs, which
@@ -133,11 +154,11 @@ fn same_record(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body) -> bool
 }
 
 /// Whether two bodies are the same solid, each moved by its offset.
-pub(in crate::cmd) fn same_shape(a: &ModelBody, a_offset: &solidcraft_doc::Mat, b: &ModelBody, b_offset: &solidcraft_doc::Mat) -> Result<bool> {
+fn moved_likeness(a: &ModelBody, a_offset: &solidcraft_doc::Mat, b: &ModelBody, b_offset: &solidcraft_doc::Mat) -> Result<Likeness> {
     if a_offset == b_offset && (a.body.same(&b.body) || same_record(&a.body, &b.body)) {
-        return Ok(true);
+        return Ok(Likeness::Same);
     }
-    same_solid(&solidcraft_kernel::transform_matrix(&a.body, *a_offset)?, &solidcraft_kernel::transform_matrix(&b.body, *b_offset)?)
+    likeness(&solidcraft_kernel::transform_matrix(&a.body, *a_offset)?, &solidcraft_kernel::transform_matrix(&b.body, *b_offset)?)
 }
 
 /// `f` of each of `items` on all cores, results in item order: the comparisons below measure
@@ -158,18 +179,20 @@ fn pieces_of(bodies: &[&ModelBody]) -> Vec<Result<Vec<Solid>>> {
     on_all_cores(bodies, |b| b.body.lumps().map_err(|e| e.to_string())?.iter().map(|lump| Solid::of(lump).map_err(|e| e.to_string())).collect())
 }
 
-/// Whether `a` and `b` are the same solids, whatever they are called.
-fn same_solids(a: &[&ModelBody], b: &[&ModelBody]) -> Result<bool> {
-    Ok(unmatched(a, b)?.is_none())
+/// What [`first_unmatched`] found.
+struct Unmatched {
+    what: String,
+    /// `b` has a solid that measures the same, and whether it is the same could not be decided.
+    unsure: bool,
 }
 
 /// The first body of `a` that `b` has no same solids for, or what `b` has more of, whatever they
 /// are called. A body rebuilt under the same name is compared with that body first, by its record
-/// and then as a solid ([`Solid::same`]): a change early in the timeline rebuilds every later body,
+/// and then as a solid ([`Solid::compare`]): a change early in the timeline rebuilds every later body,
 /// and measuring them all against each other cost a large assembly minutes. The others are compared
 /// piece by piece: a link brings a body made of separate pieces back as one body per piece. Each
 /// piece is measured once, and its faces are compared only with a piece that measures the same.
-fn unmatched(a: &[&ModelBody], b: &[&ModelBody]) -> Result<Option<String>> {
+fn first_unmatched(a: &[&ModelBody], b: &[&ModelBody]) -> Result<Option<Unmatched>> {
     let mut left: Vec<&ModelBody> = b.to_vec();
     let mut rest = Vec::new();
     for x in a {
@@ -185,18 +208,18 @@ fn unmatched(a: &[&ModelBody], b: &[&ModelBody]) -> Result<Option<String>> {
         named.entry(y.name.as_str()).or_insert(y);
     }
     let pairs: Vec<(&ModelBody, &ModelBody)> = rest.iter().filter_map(|x| named.get(x.name.as_str()).map(|y| (*x, *y))).collect();
-    let alike: std::collections::HashMap<(*const ModelBody, *const ModelBody), Result<bool>> = pairs
+    let alike: std::collections::HashMap<(*const ModelBody, *const ModelBody), Result<Likeness>> = pairs
         .iter()
         .map(|(x, y)| (std::ptr::from_ref(*x), std::ptr::from_ref(*y)))
-        .zip(on_all_cores(&pairs, |(x, y)| Ok(same_record(&x.body, &y.body) || same_solid(&x.body, &y.body).map_err(|e| e.to_string())?)))
+        .zip(on_all_cores(&pairs, |(x, y)| likeness(&x.body, &y.body).map_err(|e| e.to_string())))
         .collect();
     let mut changed = Vec::new();
     for x in rest {
         let same = |y: &ModelBody| -> Result<bool> {
             match alike.get(&(std::ptr::from_ref(x), std::ptr::from_ref(y))) {
-                Some(Ok(same)) => Ok(*same),
+                Some(Ok(found)) => Ok(*found == Likeness::Same),
                 Some(Err(e)) => Err(EngineError::Other(e.to_string())),
-                None => Ok(same_record(&x.body, &y.body) || same_solid(&x.body, &y.body)?),
+                None => Ok(likeness(&x.body, &y.body)? == Likeness::Same),
             }
         };
         if let Some(i) = left.iter().position(|y| y.name == x.name)
@@ -215,14 +238,20 @@ fn unmatched(a: &[&ModelBody], b: &[&ModelBody]) -> Result<Option<String>> {
     for chunk in changed.chunks(64) {
         for (x, solids) in chunk.iter().zip(pieces_of(chunk)) {
             for solid in solids? {
-                match pieces.iter().position(|y| solid.same(y)) {
+                let mut unsure = false;
+                let same = pieces.iter().position(|y| {
+                    let found = solid.compare(y);
+                    unsure |= found == Likeness::Unsure;
+                    found == Likeness::Same
+                });
+                match same {
                     Some(i) => drop(pieces.swap_remove(i)),
-                    None => return Ok(Some(format!("body {}", x.name))),
+                    None => return Ok(Some(Unmatched { what: format!("body {}", x.name), unsure })),
                 }
             }
         }
     }
-    Ok((!pieces.is_empty()).then(|| format!("{} more pieces of bodies", pieces.len())))
+    Ok((!pieces.is_empty()).then(|| Unmatched { what: format!("{} more pieces of bodies", pieces.len()), unsure: false }))
 }
 
 /// The new design is the component `comp` of `source`, so what a design says about its own part
@@ -1441,9 +1470,16 @@ fn part_design(s: &Session, sc: &Scope, stem: &str, cmd: &str) -> Result<(Sessio
         compared.push((b, was, now, offsets));
     }
     // Compared on all cores, the first that differs said
-    let same = on_all_cores(&compared, |(_, was, now, (at, now_at))| same_shape(was, at, now, now_at).map_err(|e| e.to_string()));
+    let same = on_all_cores(&compared, |(_, was, now, (at, now_at))| moved_likeness(was, at, now, now_at).map_err(|e| e.to_string()));
     for ((b, was, _, _), same) in compared.iter().zip(same) {
-        if !same? {
+        let same = same?;
+        if same == Likeness::Unsure {
+            return Err(bad(
+                cmd,
+                format!("body {b} as it comes out on its own measures the same as here, but the two could not be compared exactly"),
+            ));
+        }
+        if same != Likeness::Same {
             if let Some(f) = source.feature(was.feature).filter(|f| sc.pulled.contains(&f.id)) {
                 return Err(bad(cmd, format!("body {b} comes out differently on its own: {} builds it from outside {name}", f.name)));
             }
@@ -1608,7 +1644,10 @@ impl Before {
         }
         let world = if moved.is_empty() { s.world_state()? } else { std::sync::Arc::new(solidcraft_doc::world_state(&placed, &s.model.state())?) };
         let (was, now): (Vec<&ModelBody>, Vec<&ModelBody>) = (self.world.bodies.iter().collect(), world.bodies.iter().collect());
-        if let Some(what) = unmatched(&was, &now)? {
+        if let Some(Unmatched { what, unsure }) = first_unmatched(&was, &now)? {
+            if unsure {
+                return Err(bad(cmd, format!("{what} without the history of {name} measures the same, but the two could not be compared exactly")));
+            }
             return Err(bad(cmd, format!("{what} would look different without the history of {name}")));
         }
         let mut warnings = Vec::new();
@@ -1652,15 +1691,40 @@ fn kept_refusal(s: &Session, linked: u64) -> Option<String> {
     ))
 }
 
+/// What [`copies_of`] found, by component id.
+#[derive(Default)]
+struct Copies {
+    same: Vec<u64>,
+    /// Those that measure the same, and could not be compared exactly.
+    unsure: Vec<u64>,
+}
+
+impl Copies {
+    /// The components left out because the comparison could not decide, as a line to say.
+    fn left_out(&self, s: &Session) -> Option<String> {
+        const NAMED: usize = 10;
+        let n = self.unsure.len();
+        let names: Vec<String> =
+            named(s, &self.unsure).into_iter().take(NAMED).map(|c| c.name.unwrap_or_else(|| format!("component {}", c.component))).collect();
+        let more = if n > NAMED { format!(" and {} more", n - NAMED) } else { String::new() };
+        let what = match n {
+            0 => return None,
+            1 => "1 component could not be compared exactly and was left out".to_string(),
+            _ => format!("{n} components could not be compared exactly and were left out"),
+        };
+        Some(format!("{what}: {}{more}", names.join(", ")))
+    }
+}
+
 /// The components other than `linked`, a linked component, whose design on its own builds the
 /// same bodies as its link.
-fn copies_of(s: &Session, linked: u64) -> Result<Vec<u64>> {
-    let Some(link) = s.doc.links.get(&linked) else { return Ok(Vec::new()) };
+fn copies_of(s: &Session, linked: u64) -> Result<Copies> {
+    let Some(link) = s.doc.links.get(&linked) else { return Ok(Copies::default()) };
     let state = s.model.state();
     let reference = linked_bodies(s, &state, linked, link);
     let volume = |bodies: &[&ModelBody]| bodies.iter().filter_map(|b| solidcraft_kernel::measure(&b.body).ok()).map(|m| m.volume).sum::<f64>();
     let expected = volume(&reference);
-    let mut out = Vec::new();
+    let mut out = Copies::default();
     for c in &s.doc.components {
         if c.id == linked
             || s.doc.links.contains_key(&c.id)
@@ -1680,8 +1744,10 @@ fn copies_of(s: &Session, linked: u64) -> Result<Vec<u64>> {
         let Ok((part, _, _)) = part_design(s, &sc, &c.name, CMD) else { continue };
         let world = part.world_state()?;
         let built: Vec<&ModelBody> = world.bodies.iter().collect();
-        if same_solids(&reference, &built)? {
-            out.push(c.id);
+        match first_unmatched(&reference, &built)? {
+            None => out.same.push(c.id),
+            Some(Unmatched { unsure: true, .. }) => out.unsure.push(c.id),
+            Some(_) => {}
         }
     }
     Ok(out)
@@ -1775,8 +1841,9 @@ fn extract_finding_copies(s: &mut Session, p: &Value, find_copies: bool) -> Resu
     if let Some(why) = file_in_use(s, &file) {
         return Err(bad(CMD, why));
     }
-    let Swapped { mut part, notices, bodies, feature: id, path, warnings } = swap_for_link(s, &sc, &file)?;
-    let copies = if find_copies { copies_of(s, comp)? } else { Vec::new() };
+    let Swapped { mut part, notices, bodies, feature: id, path, mut warnings } = swap_for_link(s, &sc, &file)?;
+    let copies = if find_copies { copies_of(s, comp)? } else { Copies::default() };
+    warnings.extend(copies.left_out(s));
     let shown = file.display().to_string();
 
     part.path = s.path.clone();
@@ -1787,7 +1854,7 @@ fn extract_finding_copies(s: &mut Session, p: &Value, find_copies: bool) -> Resu
     {
         link.file_sha256 = Some(read);
     }
-    let copies = named(s, &copies);
+    let copies = named(s, &copies.same);
     reply(CMD, ExtractResult { component: comp, feature: id, path, file: shown, bodies, notices, warnings, copies, param_warnings: Vec::new() })
 }
 
@@ -1911,7 +1978,7 @@ pub(super) fn copies(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, why));
     }
     let found = copies_of(s, linked)?;
-    reply(cmd, CopiesResult { copies: named(s, &found), param_warnings: Vec::new() })
+    reply(cmd, CopiesResult { copies: named(s, &found.same), warnings: found.left_out(s).into_iter().collect(), param_warnings: Vec::new() })
 }
 
 /// `component.replace_with_link`: each component given loses its history, and its placements
@@ -1980,7 +2047,10 @@ pub(super) fn replace_with_link(s: &mut Session, p: &Value) -> Result<Value> {
         let reference = linked_bodies(s, &state, linked, &link);
         let world = part.world_state()?;
         let built: Vec<&ModelBody> = world.bodies.iter().collect();
-        if !same_solids(&reference, &built)? {
+        if let Some(Unmatched { unsure, .. }) = first_unmatched(&reference, &built)? {
+            if unsure {
+                return Err(bad(cmd, format!("{} measures the same as {lname}, but the two could not be compared exactly", sc.name)));
+            }
             return Err(bad(cmd, format!("{} is not the same as {lname}", sc.name)));
         }
         let before = Before::take(s)?;
@@ -2388,15 +2458,23 @@ fn history_brought_in(
     for old in old_bodies.iter().filter(|o| !built.iter().any(|b| b.name == o.name)) {
         let offset = s.doc.model_body_offset(old).copied().unwrap_or(solidcraft_doc::IDENTITY);
         let mut found = None;
+        let mut unsure = false;
         for (i, b) in free.iter().enumerate() {
             let theirs = next.doc.model_body_offset(b).copied().unwrap_or(solidcraft_doc::IDENTITY);
-            if same_shape(old, &offset, b, &theirs).map_err(text)? {
-                found = Some(i);
-                break;
+            match moved_likeness(old, &offset, b, &theirs).map_err(text)? {
+                Likeness::Same => {
+                    found = Some(i);
+                    break;
+                }
+                Likeness::Unsure => unsure = true,
+                Likeness::Different => {}
             }
         }
         match found {
             Some(i) => renames.push((free.swap_remove(i).name.clone(), old.name.clone())),
+            None if unsure => {
+                return Err(format!("a body its history builds measures the same as {} here, but the two could not be compared exactly", old.name));
+            }
             None => return Err(format!("the history doesn't build body {} as this design has it", old.name)),
         }
     }
@@ -5476,6 +5554,14 @@ mod tests {
         s
     }
 
+    fn unmatched(a: &[&ModelBody], b: &[&ModelBody]) -> Result<Option<String>> {
+        Ok(first_unmatched(a, b)?.map(|found| found.what))
+    }
+
+    fn same_solid(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body) -> Result<bool> {
+        Ok(likeness(a, b)? == Likeness::Same)
+    }
+
     #[test]
     fn rebuilt_bodies_are_matched_by_name_then_by_shape() {
         let names = ["A", "B", "C"];
@@ -5598,6 +5684,34 @@ mod tests {
         refuses_to_replace(&mut s, "D", a);
         let replaced = run(&mut s, "component.replace_with_link", json!({"component": "C", "with": a}));
         assert_eq!(replaced["replaced"], json!(["C"]), "{replaced}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A copy whose comparison runs out of work is neither taken nor passed over in silence: Find
+    /// Identical Copies names it, and Replace with Link says that it could not be compared, not
+    /// that it is another part. With the work it needs it is found. Its holes are drilled in the
+    /// other order, so its record is not the first one's.
+    #[test]
+    fn a_copy_that_could_not_be_compared_is_said() {
+        use crate::cmd::open_saved_model::SHORT_OF_WORK;
+        let short = || SHORT_OF_WORK.with(|n| n.borrow_mut().push(COMPARED.to_string()));
+        let ran_short = || SHORT_OF_WORK.with(|n| n.borrow().is_empty());
+        let dir = folder("unsure-copy");
+        let mut s = Session::default();
+        let a = drilled(&mut s, "A", [100.0, 60.0, 5.0], &[[20.0, 15.0], [80.0, 45.0]], 3.0);
+        drilled(&mut s, "C", [100.0, 60.0, 5.0], &[[80.0, 45.0], [20.0, 15.0]], 3.0);
+        run(&mut s, "component.extract", json!({"component": "A", "path": dir.join("a.sc")}));
+        short();
+        let found = run(&mut s, "component.copies", json!({"component": a}));
+        assert!(ran_short(), "the comparison ran short");
+        assert_eq!(found["copies"], json!([]), "{found}");
+        assert_eq!(found["warnings"], json!(["1 component could not be compared exactly and was left out: C"]));
+        short();
+        let err = s.execute("component.replace_with_link", &json!({"component": "C", "with": a})).unwrap_err().to_string();
+        assert!(ran_short(), "the comparison ran short");
+        assert!(err.contains("C measures the same as A, but the two could not be compared exactly"), "{err}");
+        let found = run(&mut s, "component.copies", json!({"component": a}));
+        assert_eq!((found["copies"][0]["name"].as_str(), &found["warnings"]), (Some("C"), &json!([])), "{found}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

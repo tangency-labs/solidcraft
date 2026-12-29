@@ -979,7 +979,7 @@ pub struct ExtractResult {
     pub bodies: Vec<String>,
     /// What stays behind in this design.
     pub notices: Vec<String>,
-    /// Joints to check.
+    /// Joints to check, and the components left out of `copies` because they could not be compared exactly.
     pub warnings: Vec<String>,
     /// Components that build the same bodies (see `component.replace_with_link`).
     pub copies: Vec<CopyInfo>,
@@ -1013,6 +1013,8 @@ pub struct CopiesParams {
 pub struct CopiesResult {
     /// The components that build the same bodies, not linked.
     pub copies: Vec<CopyInfo>,
+    /// The components left out because they could not be compared exactly.
+    pub warnings: Vec<String>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
