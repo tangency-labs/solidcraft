@@ -1427,6 +1427,15 @@ fn exclusion_probe<T>(result: Result<T>) -> Result<Option<T>> {
     }
 }
 
+/// [`exclusion_probe`] for a clearance asked for by an operation, not by the check: a defect of the
+/// kernel goes out as one, where the check reports the clearance as not established (#35649 review).
+fn clearance_probe<T>(result: Result<T>) -> Result<Option<T>> {
+    match result {
+        Err(error) if error.is_defect() => Err(error),
+        result => exclusion_probe(result),
+    }
+}
+
 /// A geometric refusal remains a normal numbered pointer report. In particular,
 /// callers doing local operations must retain their Unsound refusal and rollback,
 /// rather than receiving an unrelated `InvalidInput` error that loses the reports.
@@ -2413,7 +2422,7 @@ pub fn ball_clears_face(
     let Some(surface) = face.surface.as_ref() else {
         return Ok(true);
     };
-    let Some(surface) = exclusion_probe(surface.clone_for_evaluation())? else {
+    let Some(surface) = clearance_probe(surface.clone_for_evaluation())? else {
         return Ok(false);
     };
     if surface_clears(k, &surface, &face.uv_domain, face.tolerance, point, radius)? {
@@ -2422,7 +2431,8 @@ pub fn ball_clears_face(
     let own = own_copy(b, scratch)?;
     let limit = radius + tol::zone_tol3d(k, face.tolerance);
     let mut caches = FaceCaches::new();
-    let contact = face_contact(k, own, f, &surface, point, limit, true, &mut caches)?;
+    let contact =
+        face_contact(k, own, f, &surface, point, limit, true, &mut caches)?.or_defect()?;
     Ok(matches!(contact, FaceContact::Clear))
 }
 
@@ -2445,13 +2455,14 @@ pub fn ball_meets_face(
     let Some(surface) = face.surface.as_ref() else {
         return Ok(false);
     };
-    let Some(surface) = exclusion_probe(surface.clone_for_evaluation())? else {
+    let Some(surface) = clearance_probe(surface.clone_for_evaluation())? else {
         return Ok(false);
     };
     let own = own_copy(b, scratch)?;
     let limit = radius + tol::zone_tol3d(k, face.tolerance);
     let mut caches = FaceCaches::new();
-    let contact = face_contact(k, own, f, &surface, point, limit, true, &mut caches)?;
+    let contact =
+        face_contact(k, own, f, &surface, point, limit, true, &mut caches)?.or_defect()?;
     Ok(matches!(contact, FaceContact::Contact(_)))
 }
 
@@ -2473,7 +2484,7 @@ pub fn tube_clears_face(
     let Some(surface) = face.surface.as_ref() else {
         return Ok(true);
     };
-    let Some(surface) = exclusion_probe(surface.clone_for_evaluation())? else {
+    let Some(surface) = clearance_probe(surface.clone_for_evaluation())? else {
         return Ok(false);
     };
     let obstacle = Obstacle::Face {
@@ -2502,7 +2513,24 @@ fn own_copy<'s>(b: &Brep, scratch: &'s mut Option<Brep>) -> Result<&'s mut Brep>
 enum FaceContact {
     Clear,
     Contact(f64),
-    Inconclusive,
+    /// Not established, with the kernel's defect where that is why.
+    Inconclusive(Option<Box<crate::SolidError>>),
+}
+
+impl FaceContact {
+    /// The answer an operation takes, as [`clearance_probe`]: a defect is no answer.
+    fn or_defect(self) -> Result<Self> {
+        match self {
+            Self::Inconclusive(Some(defect)) => Err(*defect),
+            contact => Ok(contact),
+        }
+    }
+
+    /// The one of a query that gave `result` and no contact.
+    fn inconclusive<T>(result: &Result<T>) -> Self {
+        let defect = result.as_ref().err().filter(|error| error.is_defect());
+        Self::Inconclusive(defect.map(|error| Box::new(error.clone())))
+    }
 }
 
 /// Probe the trimmed face, retaining failed solves as uncertainty. The same query
@@ -2528,13 +2556,14 @@ fn face_contact(
         &mut services,
     );
     *caches = services.into_caches();
+    let unanswered = FaceContact::inconclusive(&drop);
     let Some(drop) = exclusion_probe(drop)?.filter(|drop| {
         drop.success
             && drop.gap.is_finite()
             && drop.result_uv.x.is_finite()
             && drop.result_uv.y.is_finite()
     }) else {
-        return Ok(FaceContact::Inconclusive);
+        return Ok(unanswered);
     };
     // A drop found no contact only where it is also proven: a closest-point solve reports one
     // minimum, so with `certify` a miss must be backed by box bounds over the whole face.
@@ -2550,7 +2579,7 @@ fn face_contact(
         return proven(k, b);
     }
     let mut classification = PointClassification::<EntityRef>::new(b.face(f)?.tolerance);
-    let classified = exclusion_probe(crate::query::face::p2::point_classify(
+    let classified = crate::query::face::p2::point_classify(
         k,
         b,
         f,
@@ -2560,9 +2589,10 @@ fn face_contact(
             use_uv_classification: true,
             ..Default::default()
         },
-    ))?;
-    if classified.is_none() {
-        return Ok(FaceContact::Inconclusive);
+    );
+    let unanswered = FaceContact::inconclusive(&classified);
+    if exclusion_probe(classified)?.is_none() {
+        return Ok(unanswered);
     }
     Ok(match classification.point_class() {
         PointClassType::Face | PointClassType::Edge | PointClassType::Vertex => {
@@ -3638,6 +3668,28 @@ mod issue_891_tests {
         assert!(exclusion_probe(unported)
             .unwrap_err()
             .is_unported_or_cancelled());
+    }
+
+    /// (#35649 review) A clearance an operation asks for passes a defect of the kernel on; it was the
+    /// same as a face not proved clear. The vertex check still reports it as a clearance it could not
+    /// establish.
+    #[test]
+    fn a_defect_in_a_clearance_query_is_no_answer() {
+        let why = "a face lost its loop";
+        let defect = crate::error::offset::OffsetFailure::Defect { why };
+        let defect = crate::error::Failure::new("offset", defect).into_error();
+        let refused = crate::SolidError::invalid_input("vertex exclusion test", "no curve");
+        assert!(defect.is_defect() && !refused.is_defect());
+        assert_eq!(
+            clearance_probe::<()>(Err(defect.clone())),
+            Err(defect.clone())
+        );
+        assert_eq!(exclusion_probe::<()>(Err(defect.clone())), Ok(None));
+        assert_eq!(clearance_probe::<()>(Err(refused.clone())), Ok(None));
+        let asked = FaceContact::inconclusive::<()>(&Err(defect.clone())).or_defect();
+        assert_eq!(asked.err(), Some(defect));
+        let asked = FaceContact::inconclusive::<()>(&Err(refused)).or_defect();
+        assert!(matches!(asked, Ok(FaceContact::Inconclusive(None))));
     }
 
     #[test]
