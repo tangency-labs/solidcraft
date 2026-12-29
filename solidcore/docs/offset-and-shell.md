@@ -490,6 +490,14 @@ the band. A band whose sides do not come out in matching arcs, or beside another
 closes at the same wall, is offset as any other face, and refused as before where its inset
 turns inside out.
 
+A band that runs on smoothly into a ball or a ring round (the straight side of a tank under a
+dome or a rounded edge, solidcraft#43217) has no ridge there: the two faces have one normal n at
+that rail q, so the band's inset always ends in q − d n. Its other rail, on the floor, moves along
+the band, and the band is used up once it reaches that point. The floor's inset then cuts the
+ball's, and the two are mated across the band in the same way (`smooth_section`,
+`a_shell_past_the_straight_side_under_a_dome_or_a_round_keeps_its_hollow`). Where the floor's
+inset passes the round's as well, nothing is decided here and the shell is refused.
+
 The corner of a boss's foot round goes past its own axis in an inset thicker than the round of the
 boss's upright edge (`offset_executive/foot_corner.rs`). The corner is a piece of the torus of
 radii R = r + f and f about the upright's axis, r the upright's radius and f the foot's. Its inset
@@ -1097,7 +1105,9 @@ A flat face moved straight out with a slot or a notch through the fillet in its 
 removal cannot make the cut's walls shrink to the sharp corner, and nothing has to come off. The
 topology stays, the edges and vertices of those faces move with them, and the walls between them and
 the rest are continued or trimmed. Only planes and cylinders parallel to the move may stand near the
-space swept; anything else there leaves the move to the local operation, as before.
+space swept; anything else there leaves the move to the local operation, as before. Near is read off
+boxes along x, y and z, and where those overlap off boxes along the move and the flat's longest
+straight edge, so a part that is turned takes its cut fillets along as an upright one does.
 
 "Moved no face" is decided face by face against the new surfaces. A new surface is bounded to the
 extent of the face it was offset from, and a face the move grew reaches past it. An analytic one is
@@ -1542,6 +1552,9 @@ footprint touching the face's outer edge pinched the face, and the offset refuse
 With faces left open, only a feature clear of the opening comes off (`clear_of`): none of its faces
 is open and it stands on no open face, so it is still filled by the wall of its own sides and the
 face it stands on is kept. A feature on an open face leaves the refusal as it was.
+Under a feature taken off, the wall may not come out thicker than asked (`thicker_under_a_cap`).
+That is measured to the faces that stay closed only: an open face is no outside of the wall
+(solidcraft#43217).
 
 **An edge through a point where its two offset faces touch** (`ContactReadings::keeping_edges_whole`,
 solidcraft#37302). Two sides of a loft can turn from meeting convexly to meeting concavely along
