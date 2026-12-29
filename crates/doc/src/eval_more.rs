@@ -2933,7 +2933,8 @@ fn copied_ends(
             (setback, had.extension)
         });
         out.push(crate::sheet_surface_features::FlangeEnds { setback: (s0, s1), extension: (e0, e1) });
-        let copied = a.at.dist(b.at);
+        // As long as the copied edge is along this one, which may lean against it.
+        let copied = length - before - after;
         if before.abs() <= SAME_END && after.abs() <= SAME_END {
             continue;
         }

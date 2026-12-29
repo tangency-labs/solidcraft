@@ -18946,6 +18946,27 @@ fn edge_flange_feature_copies_keep_their_segments_on_a_longer_edge() {
     assert!(why.contains("too short for the segments"), "{why}");
 }
 
+/// #43327: the same on an edge that leans. The segments of a flange along y = 40, 100 long, meet at x = 40.
+/// Mirrored, that is (40, -40), and the edge there runs from (0, -77.5) to (100, -2.5), 125 long the way
+/// (0.8, 0.6). Square to the edge, the point is 0.8 40 + 0.6 37.5 = 54.5 along it, so the segments meet
+/// there. With the copied edge's 100 taken for the 80 it spans on this one, they met at 62.5.
+#[test]
+fn edge_flange_feature_copies_keep_their_segments_on_a_leaning_edge() {
+    let leaning = [[0.0, -77.5], [100.0, -2.5], [100.0, 40.0], [0.0, 40.0]];
+    // The edge y = 40 runs from x = 100 to 0.
+    for (high, classes) in [([15, 30], ["inside", "outside"]), ([30, 15], ["outside", "inside"])] {
+        let segments = json!([{"from": 0, "to": 0.6, "height": high[0]}, {"from": 0.6, "to": 1, "height": high[1]}]);
+        let mut s = plate_to_copy_a_flange_on(&leaning, json!({"edges": [{"point": [50, 40, 1], "segments": segments}]}), &[]);
+        run(&mut s, "solid.mirror", json!({"features": ["F"], "plane": {"origin": [0, 0, 0], "normal": [0, 1, 0]}}));
+        // In the middle of the wall, 0.5 in from the edge, where only the higher segment is.
+        let wall = |along: f64| [0.8 * along - 0.3, 0.6 * along - 77.5 + 0.4, 25.0];
+        let points = [[39.9, 39.5, 25.0], [40.1, 39.5, 25.0], wall(54.4), wall(54.6)];
+        let got = run(&mut s, "inspect.classify_points", json!({"body": "Body1", "points": points}));
+        let found: Vec<&str> = got["results"].as_array().into_iter().flatten().filter_map(|r| r["class"].as_str()).collect();
+        assert_eq!(found, [classes, classes].concat(), "{high:?}: {got}");
+    }
+}
+
 /// `flange-copied-to-a-rounded-edge-0.76.0.sc`, saved by the released SolidCraft 0.76.0, is the part of
 /// #43327: a flange 40 long, mirrored onto an edge whose corner was rounded by 10 before, where it came
 /// out 30 long. It opens as saved, says that it came out differently, and Undo shows both 40 long. The
