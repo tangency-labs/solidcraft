@@ -1667,7 +1667,9 @@ fn a_closed_loft_stopped_at_any_step_is_a_stop() {
             assert!(if spent { matches!(answer, Ok(()) | Err(KernelError::Stopped(_))) } else { answer.is_ok() }, "{what} at {polls}: {answer:?}");
             spent
         };
-        assert!(stopped(1), "{what}: the loft never asks for a stop");
+        // (only a stop after the last work that heeds one may still end in the loft)
+        let (first, _) = solidcraft_smlib::stop::within_polls(1, make);
+        assert!(matches!(first, Err(KernelError::Stopped(_))), "{what} stopped at the first check: {first:?}");
         let mut most = 2;
         while stopped(most) {
             most *= 2;

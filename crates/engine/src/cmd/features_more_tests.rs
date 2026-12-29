@@ -15250,6 +15250,42 @@ fn a_closed_lofts_editing_handles_stay_closed() {
     }
 }
 
+/// #34056: the handles of a loft being edited are those of the active component's loft of that name, as
+/// the edit is: an open `Round` in one component, made first, and a closed one in another. An id given
+/// as text names its loft from either.
+#[test]
+fn a_lofts_editing_handles_are_the_active_components() {
+    for cmd in ["solid.loft", "surface.loft"] {
+        let mut s = Session::default();
+        let sections = json!([{"sketch": "C0"}, {"sketch": "C1"}, {"sketch": "C2"}, {"sketch": "C3"}]);
+        let mut made = Vec::new();
+        for (part, closed) in [("Open", false), ("Closed", true)] {
+            run(&mut s, "component.activate", json!({"component": 0}));
+            let component = run(&mut s, "component.create", json!({"name": part}))["component"].clone();
+            closed_loft_ring(&mut s);
+            let mut params = json!({"sections": sections, "closed": closed, "name": "Round"});
+            if cmd == "solid.loft" {
+                params["operation"] = json!("new");
+            }
+            run(&mut s, cmd, params);
+            let id = s.doc.features.iter().rev().find(|f| f.name == "Round").unwrap().id;
+            made.push((component, id, closed));
+        }
+        assert_ne!(made[0].1, made[1].1, "{cmd}");
+        let no_ends = |s: &Session, edited: &str| {
+            let handles = s.loft_handles_editing(Some(edited), cmd, &json!({"sections": sections}), None).unwrap();
+            handles.ends.iter().map(|e| e.strength_refused.clone().unwrap_or_default().contains("no ends")).collect::<Vec<_>>()
+        };
+        for (component, _, closed) in &made {
+            run(&mut s, "component.activate", json!({"component": component}));
+            assert_eq!(no_ends(&s, "Round"), [*closed; 2], "{cmd}, in the component of the closed one: {closed}");
+            for (_, id, closed) in &made {
+                assert_eq!(no_ends(&s, &id.to_string()), [*closed; 2], "{cmd}, by the id {id}");
+            }
+        }
+    }
+}
+
 /// #34056: a closed surface loft through 3D sketch sections is refused, so its handles are too, in the
 /// same words, with a connector asked for or not. The open loft through them shows its connectors.
 #[cfg(feature = "solidcore")]

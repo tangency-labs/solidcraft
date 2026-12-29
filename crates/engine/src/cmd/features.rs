@@ -10740,7 +10740,8 @@ pub(crate) fn loft_handles(
     edited: Option<&str>,
     at: Option<&solidcraft_doc::LoftHandleAt>,
 ) -> Result<solidcraft_doc::LoftHandles> {
-    let old = edited.and_then(|name| s.doc.find_feature(name));
+    // (the feature the edit itself finds, of the active component first: `timeline.redefine`)
+    let old = edited.and_then(|name| s.doc.resolve_feature_name_in(name, s.active_component).ok());
     let mut given = params.clone();
     if old.is_some_and(|old| super::edit::stays_closed(&old.kind, command, params))
         && let Some(given) = given.as_object_mut()
