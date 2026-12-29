@@ -6,6 +6,8 @@
 //! runs of positions where it overlaps (or is closer than `clearance`) and where it first
 //! touches, refined by bisection when asked.
 
+pub(super) mod insertion;
+
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use cad_geom::det::DetMath;
@@ -1195,6 +1197,23 @@ pub(super) fn seat(
             }
         }
     }
+    slide(&moving, &others, &reaches, direction, clearance, tolerance, cmd, seat)
+}
+
+/// Shared continuous test. The insertion planner supplies the bodies at their staged
+/// positions and only the obstacles that have already been installed.
+#[allow(clippy::too_many_arguments)]
+fn slide(
+    moving: &[&solidcraft_doc::ModelBody],
+    others: &[&solidcraft_doc::ModelBody],
+    reaches: &[Aabb3],
+    direction: Vec3,
+    clearance: f64,
+    tolerance: f64,
+    cmd: &str,
+    mut seat: Seat,
+) -> Result<Seat> {
+    let travel = seat.travel;
     let mut followed: Vec<Followed> = Vec::new();
     for (i, r) in reaches.iter().enumerate() {
         for (j, b) in others.iter().enumerate() {

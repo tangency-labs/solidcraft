@@ -137,6 +137,7 @@ pub mod hole_stacks;
 pub mod holes;
 pub mod insert_mesh;
 pub mod insert_step;
+pub mod insertion;
 pub mod inspect;
 pub mod intended_contacts;
 pub mod interference;

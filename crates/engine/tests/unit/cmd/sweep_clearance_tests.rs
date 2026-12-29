@@ -343,3 +343,100 @@ fn the_reply_says_only_the_positions_tried_were_measured() {
     let r = run(&mut s, SWEEP, json!({"occurrence": b, "direction": [1, 0, 0], "from": 0, "to": 10, "step": 5}));
     assert!(r["sampling"].as_str().unwrap_or_default().contains("5 mm"), "{r}");
 }
+
+const INSERTION: &str = "inspect.insertion";
+
+#[test]
+fn insertion_tries_the_open_front_or_puts_the_lid_on_last() {
+    let mut s = crate::session();
+    for (name, body, corner, size) in [
+        ("Tray", "Bed", [-30, -20, -4], [60, 40, 4]),
+        ("Cartridge", "Insert", [-21, -15, 0], [42, 30, 12]),
+        ("Cover", "Lid", [-30, -20, 18], [60, 40, 3]),
+    ] {
+        run(&mut s, "component.activate", json!({"component": 0}));
+        run(&mut s, "component.create", json!({"name": name}));
+        run(
+            &mut s,
+            "solid.box",
+            json!({"body_name": body, "corner": corner, "length": size[0], "width": size[1], "height": size[2], "operation": "new"}),
+        );
+    }
+    let before = s.doc.occurrences.iter().map(|o| o.transform).collect::<Vec<_>>();
+    let insert = occurrence(&s, "Cartridge");
+    let lid = occurrence(&s, "Cover");
+    s.param_check = ParamCheck::Strict;
+    let r = run(&mut s, INSERTION, json!({"parts":[{"path":[insert],"moves":[[0,0,-36],[0,42,0]]}]}));
+    assert_eq!(r["status"], "found", "{r}");
+    assert_eq!(r["steps"], json!([1]));
+    let top = &r["attempts"][0];
+    assert_eq!(top["stopped_by"], json!(["Insert", "Lid"]));
+    assert!((f(&top["travel_mm"]) - 15.0).abs() <= 0.01, "{r}");
+    assert_eq!(r["attempts"][1]["travel_mm"], 42.0);
+    let mut p = json!({"parts":[{"path":[lid],"moves":[[0,0,-36]]},{"path":[insert],"moves":[[0,0,-36]]}]});
+    let r = run(&mut s, INSERTION, p.clone());
+    assert_eq!(r["steps"], json!([2, 3]), "{r}");
+    assert_eq!(r["attempts"][2]["path"], json!([insert]));
+    assert_eq!(r["attempts"][3]["path"], json!([lid]));
+    assert_eq!(r["attempts"][3]["installed"], json!([1]));
+    p["max_checks"] = json!(2);
+    let r = run(&mut s, INSERTION, p.clone());
+    assert_eq!(r["status"], "budget_exhausted");
+    assert_eq!(r["steps"], json!([]));
+    p["parts"][0]["locked"] = json!(true);
+    let r = run(&mut s, INSERTION, p);
+    assert_eq!(r["status"], "no_order_found");
+    assert_eq!(r["steps"], json!([]));
+    assert_eq!(before, s.doc.occurrences.iter().map(|o| o.transform).collect::<Vec<_>>());
+}
+
+#[test]
+fn insertion_catches_a_thin_obstacle_between_clear_ends_and_a_bad_start() {
+    let mut s = crate::session();
+    run(&mut s, "component.create", json!({"name":"Frame"}));
+    run(&mut s, "solid.box", json!({"body_name":"Foil","corner":[0,0,0],"length":0.1,"width":10,"height":10}));
+    block(&mut s, "Slide", "Pin", 20.0);
+    let id = occurrence(&s, "Slide");
+    let r = run(&mut s, INSERTION, json!({"parts":[{"path":[id],"moves":[[40,0,0],[25,0,0]]}]}));
+    assert_eq!(r["status"], "no_order_found", "{r}");
+    assert_eq!(r["attempts"][0]["stopped_by"], json!(["Pin", "Foil"]));
+    assert!((f(&r["attempts"][0]["travel_mm"]) - 10.0).abs() <= 0.01, "{r}");
+    assert_eq!(r["attempts"][1]["overlapping_at_start"], json!([["Pin", "Foil"]]));
+    assert_eq!(r["attempts"][1]["travel_mm"], 0.0);
+    assert_eq!(r["steps"], json!([]));
+}
+
+#[test]
+fn insertion_refuses_invalid_or_repeated_paths_and_unbounded_requests() {
+    let mut s = two_blocks();
+    let a = occurrence(&s, "A");
+    let b = occurrence(&s, "B");
+    let part = json!({"path":[b],"moves":[[0,0,-20]]});
+    for p in [
+        json!({"parts":[]}),
+        json!({"parts":[part,part]}),
+        json!({"parts":[part],"max_checks":129}),
+        json!({"parts":[part],"tolerance":0}),
+        json!({"parts":[{"path":[b],"moves":[[0,0,0]]}]}),
+        json!({"parts":[{"path":[a],"moves":[[0,0,1]]}]}),
+        json!({"parts":[{"path":[a,b],"moves":[[0,0,1]]}]}),
+    ] {
+        assert!(s.execute(INSERTION, &p).is_err(), "{p}");
+    }
+}
+
+#[test]
+fn insertion_checks_only_the_selected_copy_of_a_nested_part() {
+    let mut s = crate::session();
+    block(&mut s, "Base", "Stop", 0.0);
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let parent = run(&mut s, "component.create", json!({"name":"Housing"}))["occurrence"].clone();
+    let child = run(&mut s, "component.create", json!({"name":"Pin","grounded":false}))["occurrence"].clone();
+    run(&mut s, "solid.box", json!({"length":10,"width":10,"height":10,"corner":[20,0,0],"body_name":"Rod"}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let second = run(&mut s, "occurrence.copy", json!({"occurrence":parent,"translate":[0,50,0]}))["occurrence"].clone();
+    for (outer, status) in [(parent, "no_order_found"), (second, "found")] {
+        let r = run(&mut s, INSERTION, json!({"parts":[{"path":[outer,child],"moves":[[40,0,0]]}]}));
+        assert_eq!(r["status"], status, "{r}");
+    }
+}

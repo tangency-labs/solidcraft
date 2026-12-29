@@ -212,6 +212,7 @@ const READ_ON_A_COPY: &[&str] = &[
     "inspect.clearance",
     "inspect.free_occurrences",
     "inspect.holes",
+    "inspect.insertion",
     "inspect.interference",
     "inspect.socket_reach",
     "inspect.terminals",

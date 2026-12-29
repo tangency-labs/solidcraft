@@ -1387,3 +1387,38 @@ The joint resolves that axis again and projects its direction square to primary 
 primary origin and Z retain their references. Construction-only edits invalidate the
 resolved frame even when no body changes. An axis parallel to Z is refused. Point origins
 continue to accept only numeric X directions.
+
+## Check an insertion path
+
+The parts fit in their final positions, but can you get them there? The read-only
+`inspect.insertion` command tries straight moves on a copy. Give each part's full
+path of occurrence IDs, outermost first. The part and its children travel together.
+Leave the fixture and all other installed parts out of the list. They stay in the
+way even if hidden.
+
+For example, if the cartridge has occurrence ID 4, try lowering it 36 mm, then
+sliding it in through the front if the lid blocks the first move:
+
+```json
+{"command":"inspect.insertion","params":{"parts":[{"path":[4],"moves":[[0,0,-36],[0,42,0]]}]}}
+```
+
+Each vector is a separate choice in world mm **toward** the current pose.
+To see whether fitting the lid last helps, include its occurrence too:
+
+```json
+{"command":"inspect.insertion","params":{"parts":[{"path":[6],"moves":[[0,0,-36]]},{"path":[4],"moves":[[0,0,-36]]}]}}
+```
+
+The command tries the listed order first. Set `locked: true` on a step to keep
+other steps from passing it. With `status: found`, read `steps` as zero-based
+indices into `attempts`. A blocked attempt names the bodies and reports how
+far the part got. Starting inside an obstacle rules out that approach. Touching
+without overlap is allowed, including at the seat.
+
+`no_order_found` refers only to the choices given. `budget_exhausted` means the
+search ran out of moves to test (32 by default, up to 128 with `max_checks`).
+`incomplete` means geometry could not be checked. Try up to eight parts, eight
+moves per part and 256 bodies. This checks rigid geometry only. It does not
+solve joints or check tools, support, screw motion, deformation or variation.
+Run it again after changing the assembly.
