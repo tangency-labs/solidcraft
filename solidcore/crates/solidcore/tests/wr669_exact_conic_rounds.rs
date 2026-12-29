@@ -350,11 +350,16 @@ fn upstream_traces_the_oblique_plane_and_cylinder_round() {
 /// 3 / sin 45 from the origin, from 1 below the apex to 20 below it; the concave conic
 /// where the cone leaves the pole rounded r1.
 fn pole_and_cone(exact: bool) -> (Kernel, Brep, f64, Vec<(Surface, bool)>) {
+    pole_and_cone_off(exact, 0.0)
+}
+
+/// [`pole_and_cone`] with the pole `off` wider than the ball the cone touches.
+fn pole_and_cone_off(exact: bool, off: f64) -> (Kernel, Brep, f64, Vec<(Surface, bool)>) {
     let mut k = Kernel::default();
     k.fixes.fillet_exact_round_classes = exact;
     let alpha = 45f64.to_radians();
     let d = R / det::sin(alpha);
-    let pole = create_cylinder(&mut k, Point3::new(0.0, 0.0, -12.0), R, 20.0).unwrap();
+    let pole = create_cylinder(&mut k, Point3::new(0.0, 0.0, -12.0), R + off, 20.0).unwrap();
     let mut skirt = create_cone(
         &mut k,
         Point3::new(0.0, 0.0, d - 20.0),
@@ -436,6 +441,32 @@ fn two_quadrics_touching_one_ball_round_exactly_on_their_conic() {
         "{before} + {added} != {after} (off {:e})",
         after - before - added
     );
+}
+
+/// tangency-labs/solidcraft#44203: two supports that touch a common ball only within the
+/// body's tolerance, as cones read back from a revolved surface do, are a conic pair whose
+/// spine is one offset's own conic: that far from the other offset, not on it to rounding.
+/// The round was refused for that ("the spine is off the faces' offsets"). It builds, within
+/// the mismatch of the pair's round, and is its definition. The pole is 1e-13 to 1e-9 wider
+/// than the ball; all are far below the tolerance the class is read within.
+#[test]
+fn quadrics_touching_one_ball_within_the_tolerance_round_on_their_conic() {
+    let (spine, _, _) = pole_and_cone_round();
+    for hair in [1e-13, -1e-12, 1e-11, 1e-9, -1e-9] {
+        let (k, b, _, rounds) = pole_and_cone_off(true, hair);
+        assert_eq!(rounds.len(), 2, "{hair:e}");
+        let off = off_spine(&k, &rounds, &spine);
+        assert!(
+            off < 10.0 * hair.abs() + 1e-12,
+            "{hair:e}: the round is off the ball by {off:e}"
+        );
+        let checked = exact_round_checks(&k, &b);
+        assert_eq!(checked.len(), 2, "{hair:e}");
+        assert!(
+            checked.iter().all(|(c, _)| *c == ExactClass::ConicPair),
+            "{hair:e}: {checked:?}"
+        );
+    }
 }
 
 /// Without the fix the round is traced, its net off the ball between its stations (as for
