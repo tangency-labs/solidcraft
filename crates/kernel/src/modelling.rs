@@ -1008,6 +1008,36 @@ pub fn extended_to_meet(a: &Body, b: &Body, keep_a: TrimKeep, keep_b: TrimKeep, 
     }
 }
 
+/// `sheet` (`drawn` before it was first extended) extended to `other` at each further end by which it
+/// would come down on it, one at a time, for a sheet of several faces, which cuts only where it
+/// reaches (`solidcraft_kernel_solidcore::further_ends`): one step of a trim of several surfaces.
+/// Solidcore's always, as [`extended_to_meet`]'s.
+///
+/// # Errors
+/// The kernel's, where it can't tell how the surfaces meet.
+pub fn further_ends(sheet: &Body, drawn: &Body, other: &Body) -> Result<Vec<Body>> {
+    crate::result_versions::mark(OpKind::Split);
+    match which(OpKind::Split) {
+        Which::Solidcore => crate::held_kernel::reran(OpKind::Split.name(), || solidcraft_kernel_solidcore::further_ends(sheet, drawn, other)),
+    }
+}
+
+/// Two surfaces of a trim of several, each given as what the cuts kept of it, the surface that was
+/// cut and the surface as drawn; each part extended at an end of its own by which it stops short of
+/// the other (`solidcraft_kernel_solidcore::kept_ends_to_meet`): `None` for one that needs no
+/// extending, or can't be extended, which is told with why. Where the `bool` is set, the surface as
+/// drawn is extended there instead, for all the cuts to be made in it. The histories are over the
+/// part, or the surface as drawn. Solidcore's always, as [`extended_to_meet`]'s.
+///
+/// # Errors
+/// The kernel's, where it can't tell how the surfaces meet.
+pub fn kept_ends_to_meet(a: [&Body; 3], b: [&Body; 3]) -> Result<([Option<(Body, bool)>; 2], Vec<FurtherSide>)> {
+    crate::result_versions::mark(OpKind::Split);
+    match which(OpKind::Split) {
+        Which::Solidcore => crate::held_kernel::reran(OpKind::Split.name(), || solidcraft_kernel_solidcore::kept_ends_to_meet(a, b)),
+    }
+}
+
 /// [`mutual_trim`] made by the kernel the route asks for splits, when it holds both surfaces or
 /// imports the other, each result adopted over its own surface; `None` when no kernel is asked,
 /// or it does not take it (solidcore trims them then). One that may extend a surface is solidcore's,

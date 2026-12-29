@@ -652,6 +652,85 @@ fn concave_first_sides_in_turns_refuses_when_convex_turn_touches_concave_round()
     assert!((tall_cc.volume(1e-9).unwrap() - tall_cx.volume(1e-9).unwrap()).abs() < 1e-6);
 }
 
+/// An elliptic cylinder (10 x 6 x 8) with its top rim chamfered by 2: the chamfer's faces are
+/// proved where they are made, so reading the body's record back proves none of them again. The
+/// record weighs every point 1, and the nets are made without weights
+/// (tangency-labs/solidcraft#36674).
+#[test]
+fn an_elliptic_rims_chamfer_is_read_back_without_a_second_proof() {
+    use crate::sweep::{extrude, Curve, DraftCorner};
+    use solidcore::kernel::{UpstreamFixes, WorkCounters};
+    use solidcore_record::brep::Surface;
+    crate::session::set_thread_fixes(UpstreamFixes::NAMES.iter().copied()).unwrap();
+    let (a, c, w) = (10.0, 6.0, std::f64::consts::FRAC_1_SQRT_2);
+    let axes = [[a, 0.0], [0.0, c], [-a, 0.0], [0.0, -c]];
+    let profile: Vec<Curve> = (0..4)
+        .map(|i| {
+            let (p, q) = (axes[i], axes[(i + 1) % 4]);
+            Curve::Nurbs {
+                degree: 2,
+                points: vec![
+                    [p[0], p[1], 0.0, 1.0],
+                    [p[0] + q[0], p[1] + q[1], 0.0, w],
+                    [q[0], q[1], 0.0, 1.0],
+                ],
+                knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            }
+        })
+        .collect();
+    let up = [0.0, 0.0, 1.0];
+    let body = extrude(&profile, up, 8.0, 0.0, DraftCorner::default(), true).unwrap();
+    let rim = [[1.0, 1.0], [-1.0, 1.0], [-1.0, -1.0], [1.0, -1.0]].map(|s| {
+        let q = Vec3::new(s[0] * a * w, s[1] * c * w, 8.0);
+        measure_body("rim", &body, |k, b| {
+            for (i, e) in b.edge_list().to_vec().into_iter().enumerate() {
+                if runs_through(k, b, e, (q, 1e-6))? {
+                    return Ok(Ok::<_, Error>(Some(i)));
+                }
+            }
+            Ok(Ok(None))
+        })
+        .unwrap()
+        .unwrap()
+        .unwrap()
+    });
+    crate::session::certifying(true, || {
+        blend(&body, Blend::Chamfer, &rim, &[2.0], &[], Corners::Filled).unwrap();
+        let (mut record, _) = body.to_record().unwrap();
+        let mut blends = 0;
+        for f in &mut record.faces {
+            if !matches!(f.surface, Surface::Blend { .. }) {
+                continue;
+            }
+            blends += 1;
+            if let Some(Surface::Spline {
+                u_knots,
+                v_knots,
+                points,
+            }) = f.nurbs.as_deref().cloned()
+            {
+                let weigh = |p: &[f64; 3]| [p[0], p[1], p[2], 1.0];
+                f.nurbs = Some(
+                    Surface::RationalSpline {
+                        u_knots,
+                        v_knots,
+                        homogeneous: points
+                            .iter()
+                            .map(|row| row.iter().map(weigh).collect())
+                            .collect(),
+                    }
+                    .into(),
+                );
+            }
+        }
+        assert_eq!(blends, 4, "the chamfer kept its definitions");
+        let (_, proofs) = crate::session::counted(WorkCounters::blends_recertified, || {
+            Body::from_record(&record, true).unwrap()
+        });
+        assert_eq!(proofs, 0);
+    });
+}
+
 /// A 1 high boss with only its top rounded, at the wall's height too: the foot is still a
 /// crease, the top edge is gone.
 #[test]
@@ -682,6 +761,92 @@ fn an_edge_left_on_a_crease_is_seen_and_a_rounded_one_is_not() {
         assert!(left_sharp(&part, &[top, foot], &out).unwrap(), "{r}");
         assert!(!left_sharp(&part, &[top], &out).unwrap(), "{r}");
     }
+}
+
+/// #41948: a chamfer that runs onto a round notes its width, and where that attempt is refused
+/// afterwards, the retry that builds in full must not be reported with the refused one's width.
+/// The part is an L 10 long whose 3 mm strip ends in a round of 2, so 1 mm of flat is left and a
+/// chamfer of 1.5 runs onto the round. The first attempt chamfers a copy so, and also half the rim
+/// of a leaning hole, whose wedge runs from 60 to 120 degrees and so asks for the retry, and is
+/// refused; the second builds without a chamfer. An attempt that builds keeps its width.
+#[test]
+fn a_refused_attempt_leaves_no_narrow_width_for_the_retry_that_builds() {
+    crate::session::set_thread_fixes(solidcore::kernel::UpstreamFixes::NAMES.iter().copied())
+        .unwrap();
+    let find_edge = |body: &Body, q: Vec3| -> usize {
+        measure_body("find_strip_edge", body, |k, b| {
+            for (i, e) in b.edge_list().to_vec().into_iter().enumerate() {
+                if runs_through(k, b, e, (q, 1e-6))? {
+                    return Ok(Ok::<_, Error>(Some(i)));
+                }
+            }
+            Ok(Ok(None))
+        })
+        .unwrap()
+        .unwrap()
+        .unwrap()
+    };
+    let strip = crate::make_box([-10.0, -5.0, 0.0], [13.0, 5.0, 10.0]).unwrap();
+    let wall = crate::make_box([-10.0, 0.0, 0.0], [10.0, 10.0, 10.0]).unwrap();
+    let part = crate::boolean::boolean(strip, wall, crate::BooleanOp::Union)
+        .unwrap()
+        .unwrap();
+    let rim = find_edge(&part, Vec3::new(3.0, 0.0, 5.0));
+    blend(&part, Blend::Round, &[rim], &[2.0], &[], Corners::Filled).unwrap();
+    let foot = find_edge(&part, Vec3::new(0.0, 0.0, 5.0));
+    let rolled = || {
+        let copy = part.copy()?;
+        blend(&copy, Blend::Chamfer, &[foot], &[1.5], &[], Corners::Filled)
+    };
+    let block = crate::make_box([-20.0, -20.0, -10.0], [40.0, 40.0, 10.0]).unwrap();
+    let hole = crate::make_cylinder([0.0, 20.0, -30.0], 8.0, 60.0).unwrap();
+    #[allow(clippy::disallowed_methods)] // the test part's own angle, not ops geometry
+    let (s, c) = (0.5, 0.75f64.sqrt());
+    let leaning = [
+        [c, 0.0, -s, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [s, 0.0, c, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ];
+    hole.transform(&leaning).unwrap();
+    let holed = crate::boolean::boolean(block, hole, crate::BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let leaning_rim = find_edge(&holed, Vec3::new(0.0, 12.0, 0.0));
+    let _ = take_narrow_rim_chamfer();
+
+    let runs = std::cell::Cell::new(0);
+    let made = held_or_one_offset(
+        &part,
+        true,
+        || {
+            runs.set(runs.get() + 1);
+            if runs.get() == 1 {
+                blend(
+                    &holed,
+                    Blend::Chamfer,
+                    &[leaning_rim],
+                    &[1.0],
+                    &[],
+                    Corners::Filled,
+                )
+                .unwrap();
+                rolled().unwrap();
+                return Err(Error::Argument);
+            }
+            Ok(())
+        },
+        || Ok(None),
+    );
+    assert_eq!((made, runs.get()), (Ok(()), 2));
+    assert_eq!(take_narrow_rim_chamfer(), None);
+
+    held_or_one_offset(&part, true, || rolled().map(|_| ()), || Ok(None)).unwrap();
+    let [width, asked] = take_narrow_rim_chamfer().expect("the built chamfer's width");
+    assert!(
+        width < asked && (asked - 1.5).abs() < 1e-9,
+        "{width} of {asked}"
+    );
 }
 
 /// Another call's edit of the body right after the picks' places were read, before the rims are
