@@ -594,6 +594,10 @@ pub fn which(op: OpKind) -> Which {
     return Which::Stub;
 }
 
+#[cfg(test)]
+#[cfg(feature = "backend-loopback")]
+mod handover_tests;
+
 #[cfg(all(test, feature = "solidcore"))]
 mod tests {
     use super::*;
