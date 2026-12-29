@@ -9294,8 +9294,7 @@ pub fn active_view(app: &SolveApp) -> solidcraft_engine::sketch::SketchView {
 /// session's (or a sketch's Slice).
 pub fn section_planes(app: &SolveApp) -> Vec<SectionPlane> {
     if let Some(d) = app.dialog.as_ref().filter(|d| matches!(d.kind, crate::dialogs::Kind::Section { .. })) {
-        let state = section_preview_state(app, d);
-        return solidcraft_engine::section_cuts(&state.planes, &state.slices);
+        return section_preview_cuts(app, d);
     }
     match slice_plane(app) {
         Some((origin, normal)) => vec![SectionPlane { id: 0, origin, normal }],
@@ -9306,6 +9305,13 @@ pub fn section_planes(app: &SolveApp) -> Vec<SectionPlane> {
 /// The planes a Section Analysis dialog `d` would cut with if OK were pressed now.
 pub fn section_preview(app: &SolveApp, d: &crate::dialogs::Dialog) -> Vec<SectionPlane> {
     section_preview_state(app, d).planes
+}
+
+/// The half-spaces that preview hides, as [`section_planes`] gives them for the open dialog: for the
+/// canvas, which holds the dialog itself while it draws.
+pub(crate) fn section_preview_cuts(app: &SolveApp, d: &crate::dialogs::Dialog) -> Vec<SectionPlane> {
+    let state = section_preview_state(app, d);
+    solidcraft_engine::section_cuts(&state.planes, &state.slices)
 }
 
 /// The section a Section Analysis dialog `d` would leave if OK were pressed now.

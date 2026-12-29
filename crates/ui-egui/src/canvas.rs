@@ -1294,16 +1294,22 @@ fn offset_plane_shown(app: &SolveApp, d: &Dialog, base: Vec3, dir: Option<Vec3>)
     Some((base + n * off, if d.reverse { -n } else { n }))
 }
 
+/// The part of a reference's axis Section Analysis draws: none of it in the half cut away.
+pub(crate) fn section_axis(app: &SolveApp, d: &Dialog, (o, axis): (Vec3, Vec3)) -> Option<(Vec3, Vec3)> {
+    let (a, b) = crate::viewport::axis_span(app, &crate::viewport::view_bounds(app), o, axis);
+    crate::view_pick::section_kept_part(&crate::viewport::section_preview_cuts(app, d), a, b)
+}
+
 /// Draw the inferred axes even before a plane exists. The arrow into the retained
 /// half-space follows Keep. Only the confirmed frame owns the drag handles.
 fn section_references(app: &SolveApp, d: &Dialog, painter: &egui::Painter, proj: &Proj) {
     use crate::dialogs::section::{self, Reference};
     let t = Tokens::get();
-    let bounds = std::cell::LazyCell::new(|| crate::viewport::view_bounds(app));
     let mark = |item: &Sel, col: Color32| match section::reference(&app.session, item) {
-        Some(Reference::Axis((o, axis))) => {
-            let (a, b) = crate::viewport::axis_span(app, &bounds, o, axis);
-            if let (Some(a), Some(b)) = (proj.to_screen(a), proj.to_screen(b)) {
+        Some(Reference::Axis(line)) => {
+            if let Some((a, b)) = section_axis(app, d, line)
+                && let (Some(a), Some(b)) = (proj.to_screen(a), proj.to_screen(b))
+            {
                 painter.extend(crate::ui_kit::dashed_line(&[a, b], painter.clip_rect(), Stroke::new(1.7, col), 9.0, 5.0));
             }
         }

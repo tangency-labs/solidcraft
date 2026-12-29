@@ -501,9 +501,15 @@ fn rows_capped(app: &SolveApp, proj: &Proj, pos: Pos2, through: bool) -> (Vec<Ro
         _ => true,
     });
     let mut found = crate::viewport::candidates(app, &hits);
-    let section = app.dialog.as_ref().is_some_and(|d| matches!(d.kind, crate::dialogs::Kind::Section { .. }));
+    let section = app
+        .dialog
+        .as_ref()
+        .is_some_and(|d| matches!(d.kind, crate::dialogs::Kind::Section { .. }) && crate::dialogs::section::takes_picks(&app.session, d));
     if section {
-        found.extend(hits.iter().flat_map(|hit| crate::dialogs::section::alternatives(&app.session, hit)));
+        // A partly cut rim's centre can lie in the half the section removes.
+        let cut = crate::viewport::section_planes(app);
+        let kept = |sel: &Sel| !matches!(sel, Sel::Vertex { point, .. } if !crate::view_pick::section_keeps(&cut, *point));
+        found.extend(hits.iter().flat_map(|hit| crate::dialogs::section::alternatives(&app.session, hit)).filter(|(_, sel)| kept(sel)));
     }
     let dialog = app.dialog.as_ref().is_some_and(|d| d.wants_picks());
     // A body behind each face (a whole-object selection mode already turns faces into objects).
