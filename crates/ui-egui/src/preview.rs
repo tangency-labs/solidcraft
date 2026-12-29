@@ -176,6 +176,9 @@ pub struct Built {
     /// What the feature says about itself when it builds without failing (a warning of its
     /// reply): the sheet metal hardware dialog shows it.
     pub warning: Option<String>,
+    /// The bodies a Combine that cuts, or a Pattern or Mirror of cuts, leaves a closed cavity in
+    /// ([`PreviewState::sealed`]).
+    pub sealed: Vec<String>,
     /// What a previewed blind hole says when it goes right through ([`solidcraft_engine::doc::FeatureResult::hole_past_body_note`]):
     /// the Hole window shows it.
     pub hole_past_body: Option<String>,
@@ -456,6 +459,11 @@ pub struct PreviewState {
     pub refused: Option<Arc<solidcraft_engine::doc::RefusedFaces>>,
     /// What the previewed feature warns of while it builds (see [`Built::warning`]).
     pub warning: Option<String>,
+    /// The bodies the previewed feature leaves a closed cavity in, where the preview runs its cut
+    /// (#35111): a tool feature's preview shows its tool alone, and [`crate::op_auto`] runs its Cut.
+    /// They stay while the preview of newer inputs is worked out, as that check's do, and go with their
+    /// window and design as its do too.
+    pub sealed: Vec<String>,
     /// What the previewed hole says of its depth (see [`Built::hole_past_body`]).
     pub hole_past_body: Option<String>,
     /// A preview is being computed.
@@ -752,6 +760,7 @@ impl PreviewState {
         self.refused = None;
         self.plugin_view = None;
         self.warning = None;
+        self.sealed.clear();
         self.hole_past_body = None;
         self.applied = None;
         self.stopped = None;
@@ -895,6 +904,7 @@ impl PreviewState {
                 self.error = b.error;
                 self.refused = b.refused;
                 self.warning = b.warning;
+                self.sealed = b.sealed;
                 self.hole_past_body = b.hole_past_body;
                 self.applied = b.applied;
                 self.stopped = b.stopped;
@@ -951,6 +961,7 @@ impl PreviewState {
                 self.error = Some(e);
                 self.refused = None;
                 self.warning = None;
+                self.sealed.clear();
                 self.hole_past_body = None;
                 self.applied = None;
                 self.stopped = None;
@@ -1308,6 +1319,9 @@ pub fn update(app: &mut SolveApp, ctx: &egui::Context) {
         return;
     }
     crate::control_joint_drive::expire(app);
+    if let Some(opened) = app.dialog.as_ref().map(|d| d.opened) {
+        crate::op_auto::forget_sealed_of_others(app, opened);
+    }
     if app.dialog.as_ref().and_then(crate::dialogs::transform_face::pivot_input).is_some() {
         // Pick on the unchanged model, even while a previous drag's scratch job is in flight.
         app.preview.clear();
@@ -1883,8 +1897,9 @@ pub(crate) fn compute_whole(s: &Session, cmds: &[(String, Value)], colors: Color
 fn compute_whole_outcome(s: &Session, cmds: &[(String, Value)], colors: Colors, lit: &[String]) -> WorkerResult {
     // The model evaluated for exactly `cmds` (OK's commands) is kept for OK (#27101).
     let guard = |f: &dyn Fn() -> Built| std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).map_err(|_| "the preview failed".to_string());
-    let (p, mut evaluated) = match match crate::dialogs::pattern_edit_all_copies(cmds) {
-        Some(all) => s.preview_world(&all).or_else(|_| s.preview_world(cmds)).map(|p| (p, None)),
+    let all_copies = crate::dialogs::pattern_edit_all_copies(cmds);
+    let (p, mut evaluated) = match match &all_copies {
+        Some(all) => s.preview_world(all).or_else(|_| s.preview_world(cmds)).map(|p| (p, None)),
         None => s
             .preview_world_evaluated(cmds)
             .map(|(p, model)| (p, Some(Evaluation { cmds: cmds.to_vec(), revision: 0, model, trim_pieces: Vec::new() }))),
@@ -1948,6 +1963,15 @@ fn compute_whole_outcome(s: &Session, cmds: &[(String, Value)], colors: Colors, 
     // What the features warn of while they build: the sheet metal hardware dialog says so.
     let warnings: Vec<&str> = p.replies.iter().filter_map(|r| r.get("warning").and_then(Value::as_str)).filter(|w| !w.is_empty()).collect();
     b.warning = (!warnings.is_empty()).then(|| warnings.join(" "));
+    let sealed =
+        |p: &solidcraft_engine::Preview| p.model.sealed_by_cut(&p.doc, p.replies.iter().filter_map(|r| r.get("feature").and_then(Value::as_u64)));
+    b.sealed = if all_copies.is_some() && features().any(|id| solidcraft_engine::doc::Model::may_seal(&p.doc, id)) {
+        // Drawn with the copies an edited Pattern leaves out, for them to be picked again; what OK
+        // makes has none of them, and only that says what is sealed in.
+        s.preview_world(cmds).map(|made| sealed(&made)).unwrap_or_default()
+    } else {
+        sealed(&p)
+    };
     // Read from the result, as a timeline edit's reply carries no warning.
     let past: Vec<&str> = features().filter_map(|id| p.model.result(id)?.hole_past_body_note()).collect();
     b.hole_past_body = (!past.is_empty()).then(|| past.join(" "));
@@ -2262,6 +2286,7 @@ fn preview_scene(sc: GpuScene) -> Built {
         error: None,
         refused: None,
         warning: None,
+        sealed: Vec::new(),
         hole_past_body: None,
         bounds: Aabb3::EMPTY,
         applied: None,
@@ -2382,6 +2407,11 @@ fn build_tool(before: &ModelState, after: &ModelState, c: Colors, op: &str) -> B
         }
     }
     preview_scene(sc)
+}
+
+/// Whether `cmds` cut with a tool of their own, which their preview draws without the cut.
+pub(crate) fn cuts_with_a_tool(cmds: &[(String, Value)]) -> bool {
+    as_new_body(cmds).is_some_and(|(_, op)| op == "cut")
 }
 
 /// The same commands making a new body instead of joining, cutting or intersecting, and the
@@ -2889,6 +2919,7 @@ fn build_scene(
         error: None,
         refused: None,
         warning: None,
+        sealed: Vec::new(),
         hole_past_body: None,
         bounds: Aabb3::EMPTY,
         applied: None,
@@ -3637,6 +3668,7 @@ mod tests {
             error: None,
             refused: None,
             warning: None,
+            sealed: Vec::new(),
             hole_past_body: None,
             bounds: Aabb3::EMPTY,
             applied: None,

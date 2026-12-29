@@ -4262,6 +4262,13 @@ pub enum FeatureKind {
         /// designs saved before, which go by the index until the patch is edited.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         loops_3d: Vec<Loop3d>,
+        /// Closed loops of 3D sketch curves that lay in no plane when they were picked (#34059),
+        /// each the ids of its curves, sorted, which find it however the sketch's loops come to be
+        /// numbered (picked by index, `sketch.inspect`'s `profiles_3d` past the planar ones). Each
+        /// is filled with one fitted face on its curves, after the patches of `profiles_3d`.
+        /// Designs saved before it have none.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        spatial_loops: Vec<Vec<String>>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         body: Option<BodyName>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -7792,7 +7799,9 @@ pub struct Feature {
     #[serde(default, skip_serializing_if = "is_root")]
     pub started_component: u64,
     /// For each picked edge (fillets, chamfers): where it sat in its body when picked, so it
-    /// is found again when earlier edits move or resize the body.
+    /// is found again when earlier edits move or resize the body. A patch, a boundary surface and
+    /// an extension keep it to tell whether the edge `edge_names` finds is the one picked (#37158):
+    /// one a name, [`crate::EdgeRef::NONE`] for a pick with none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub edge_refs: Vec<crate::EdgeRef>,
     /// Persistent names of the picked edges (resolved first; see `naming`).
@@ -7882,7 +7891,9 @@ pub struct Feature {
     /// (open, or the measure fails) stays `Some([])`. If it first splits several bodies, or one of
     /// several bodies one feature made, the record becomes `None`. `None` on older cuts and other
     /// features too. Those, and a body split only after the record was stored, have their pieces
-    /// ordered by their faces alone.
+    /// ordered by their faces alone. A cut made since #43524 adds a second entry for the body where
+    /// it can, `[id, face]` with the least name of a face the body had that only that piece holds: it
+    /// finds the piece where no piece has the face the cut made any more (its outline drawn anew).
     /// A Split Body made since #39553 records its piece too, its largest the first time: the place of
     /// the piece among those the tool gives (`piece:1`), or a face name the body had that only that
     /// piece holds (`lineage::kept_split_piece`). A `keep_name_at` point goes before it, and so does a whole
@@ -7932,6 +7943,13 @@ pub struct Feature {
     /// `0.69.0`'s solid reading so downstream cuts and fillets rebuild unchanged.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub closed_surface_models: bool,
+    /// Read a length or angle unit of an `Import` feature's STEP text whose conversion factor is a
+    /// complex instance at its real size (`format/pending/import-complex-unit-factors.rs`, #33773).
+    /// Set on new STEP imports, and by Update Links; absent (`false`) in designs saved before it,
+    /// whose parts keep the size they had (an inch written so read as 1 mm), so a part scaled by
+    /// hand since is not scaled twice.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub complex_unit_factors: bool,
     /// This body Pattern reads its stored `body_names` in the order it makes its copies, as builds
     /// before #12114 read them, instead of by source and copy number. Set on the Patterns of
     /// several bodies in designs saved before then, whose stored names mean that order. The
@@ -8127,6 +8145,11 @@ impl Feature {
             requests.pop();
         }
         requests
+    }
+
+    /// How an `Import` feature reads its STEP text: as it did when it was made.
+    pub fn step_read_mode(&self) -> solidcraft_kernel::StepReadMode {
+        solidcraft_kernel::StepReadMode { closed_surface_models: self.closed_surface_models, complex_unit_factors: self.complex_unit_factors }
     }
 
     /// Where in `body_names` the names of the first `count` bodies the feature builds are kept,
@@ -11590,7 +11613,7 @@ impl Document {
             return Err(DocError::Invalid(format!("another feature is called `{name}`")));
         }
         let id = self.allocate_model_id()?;
-        let closed_surface_models = matches!(&kind, FeatureKind::Import { records: None, .. });
+        let reads_step = matches!(&kind, FeatureKind::Import { records: None, .. });
         let f = Feature {
             id,
             name,
@@ -11623,7 +11646,8 @@ impl Document {
             continuous_pipe_seat: false,
             plate_face_history: false,
             network_face_history: false,
-            closed_surface_models,
+            closed_surface_models: reads_step,
+            complex_unit_factors: reads_step,
             pattern_names_in_order: false,
             pattern_names_by_place: false,
             copy_places: Vec::new(),
@@ -12648,8 +12672,9 @@ impl Document {
         moved_from: Option<&Sketch>,
         analysis: solidcraft_sketch::Analysis,
     ) -> Result<solidcraft_sketch::SolveReport> {
+        let readings = solidcraft_sketch::DrivenReadings::of(sk);
         let report = self.solve_sketch_once(vals, sk, stored, moved_from, analysis)?;
-        self.settle_own_driven(vals, sk, report, analysis)
+        self.settle_own_driven(vals, sk, &readings, report, analysis)
     }
 
     /// One solve of [`Self::solve_sketch_with_analysis`], with the values in `vals`.
@@ -12679,6 +12704,7 @@ impl Document {
             sk.points.iter().zip(&from.points).any(|(p, q)| (p.fixed || p.link.is_some()) && p.id == q.id && p.pos != q.pos)
                 || sk.curves.iter().zip(&from.curves).any(|(c, s)| c.link.is_some() && c.id == s.id && linked_radius(c) != linked_radius(s))
         });
+        let mut readings = solidcraft_sketch::DrivenReadings::of(sk);
         let before = offsets.then(|| sk.clone());
         let mut report = solidcraft_sketch::solve_after_edit_with_analysis(sk, stored, was(sk).as_deref(), first_analysis);
         // Links that moved far (a large change of a size upstream): when the jump fails, or
@@ -12706,8 +12732,12 @@ impl Document {
             }
         }
         if offsets {
+            // The solve so far is not published: what the driven angles read there says nothing
+            // about how the next one reads them. The refresh may renumber the curves they name.
+            readings.restore_angles(sk);
             // Source dimensions may have moved curves during the solve.
             sk.refresh_offsets()?;
+            readings.take(sk);
             report = if report.ok() {
                 // This solve starts from the first one's result and compares nothing with the
                 // stored state: a smooth joint the first one doubled back is still a refusal
@@ -12733,11 +12763,13 @@ impl Document {
             };
             // An attachment to the old offset can prevent the source from moving at all.
             // Retry from a source-only seed, adopting it only if every constraint still holds.
-            if !report.ok()
-                && report.oversized.is_none()
-                && let Some(retried) = sk.solve_after_offset_edit(stored, was(sk).as_deref(), analysis)
-            {
-                report = retried;
+            if !report.ok() && report.oversized.is_none() {
+                let mut retry = sk.clone();
+                readings.restore_angles(&mut retry);
+                if let Some(retried) = retry.solve_after_offset_edit(stored, was(sk).as_deref(), analysis) {
+                    *sk = retry;
+                    report = retried;
+                }
             }
         }
         // The 3D constraints (#10608), reported apart: the planar report is the planar sketch's,

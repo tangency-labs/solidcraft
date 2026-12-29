@@ -2481,7 +2481,8 @@ fn a_cut_saved_before_the_largest_piece_kept_the_name_opens_with_its_names() {
 }
 
 /// #29302: the record holds the least name of the faces the cut made on the piece, with the faces
-/// that tell apart the pieces of that face (`#[...]`). Through two posts, the plate's piece holds
+/// that tell apart the pieces of that face (`#[...]`), then (#43524) the least face of the plate
+/// only that piece holds (`F1:+x`). Through two posts, the plate's piece holds
 /// two pieces of the slab's underside, told apart by their posts. With the first post lowered
 /// into the plate, one is left and its name loses them: the plate's piece keeps the name by the
 /// face it is a piece of. By the faces alone the post's top would take it (`+z` sorts before `-z`).
@@ -2493,11 +2494,11 @@ fn the_piece_a_cut_gave_the_name_keeps_it_when_its_cut_face_is_named_anew() {
     assert!(has_volume(&s, "Plate", 804.0), "{}", volume_of(&s, "Plate"));
     let slab = s.doc.features.iter().find(|f| f.name == "Slab").unwrap();
     let (slab, record) = (slab.id, slab.name_kept_by.clone().unwrap_or_default());
-    let [(_, key)] = record.as_slice() else { panic!("{record:?}") };
-    assert!(key.contains("#["), "{key}");
+    let [(_, key), (_, end)] = record.as_slice() else { panic!("{record:?}") };
+    assert!(key.contains("#[") && end == "F1:+x", "{key} {end}");
     run(&mut s, "timeline.edit", json!({"feature": "Post1", "set": {"height": "1"}}));
     let now = s.model.state().name_kept_by(slab).unwrap_or_default().to_vec();
-    assert!(now.len() == 1 && !now[0].1.contains("#[") && solidcraft_doc::naming::strip_piece(key) == now[0].1, "{key} {now:?}");
+    assert!(now.len() == 2 && !now[0].1.contains("#[") && solidcraft_doc::naming::strip_piece(key) == now[0].1, "{key} {now:?}");
     assert!(has_volume(&s, "Plate", 802.0), "{}", volume_of(&s, "Plate"));
     assert!(has_volume(&s, "Plate (1)", 16.0), "{}", volume_of(&s, "Plate (1)"));
 }
@@ -2540,7 +2541,7 @@ fn a_cut_names_the_pieces_of_a_body_it_split_later_by_their_faces_not_by_another
     );
     let slab = s.doc.features.iter().find(|f| f.name == "Slab").unwrap();
     let (slab, record) = (slab.id, slab.name_kept_by.clone().unwrap_or_default());
-    let [(_, key)] = record.as_slice() else { panic!("{record:?}") };
+    let [(_, key), _] = record.as_slice() else { panic!("{record:?}") };
     assert!(key.contains("#["), "{key}");
     assert!(has_volume(&s, "Plate", 804.0), "{}", volume_of(&s, "Plate"));
     assert!(has_volume(&s, "Other", 800.0 + 4.0 * 0.2), "{}", volume_of(&s, "Other"));
@@ -2701,7 +2702,7 @@ fn a_design_opened_rolled_back_stores_the_piece_a_cut_past_the_marker_gave_the_n
         json!({"corner": [40, 0, 0], "length": 5, "width": 5, "height": 5, "operation": "new", "body_name": "Extra", "name": "Extra"}),
     );
     let record = s.doc.features.iter().find(|f| f.name == "Slab").and_then(|f| f.name_kept_by.clone());
-    assert_eq!(record.as_ref().map(Vec::len), Some(1), "{record:?}");
+    assert_eq!(record.as_ref().map(Vec::len), Some(2), "{record:?}");
     let mut file: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
     let features = file["features"].as_array_mut().unwrap();
     let at = features.iter().position(|f| f["name"] == "Slab").unwrap();
@@ -2717,6 +2718,175 @@ fn a_design_opened_rolled_back_stores_the_piece_a_cut_past_the_marker_gave_the_n
     let reopened = crate::session_opened_at(solidcraft_doc::Document::from_json(&file.to_string()).unwrap(), None, None);
     let slab = reopened.doc.features.iter().find(|f| f.name == "Slab").unwrap();
     assert_eq!(slab.name_kept_by, record);
+}
+
+/// #43524: a 100 x 20 x 20 bar cut through by the outline of sketch `S` (`draw`, a command and its
+/// parameters, on plane XY) as `Cut`, and `Body1`, the piece that kept the bar's name, lifted 50 by
+/// `Mv`.
+fn cut_bar_lifted(s: &mut Session, draw: &[(&str, Value)]) {
+    run(s, "solid.box", json!({"length": 100, "width": 20, "height": 20, "corner": [0, 0, 0], "name": "Bar"}));
+    run(s, "sketch.create", json!({"name": "S", "plane": "XY"}));
+    for (command, params) in draw {
+        run(s, command, params.clone());
+    }
+    run(s, "sketch.finish", json!({}));
+    run(s, "solid.extrude", json!({"sketch": "S", "distance": 20, "operation": "cut", "name": "Cut"}));
+    run(s, "solid.move", json!({"bodies": ["Body1"], "translate": [0, 0, 50], "name": "Mv"}));
+}
+
+/// The cut's outline of [`cut_bar_lifted`] drawn anew: `curves` deleted from sketch `S`, then `draw`.
+fn draw_cut_anew(s: &mut Session, curves: &[&str], draw: (&str, Value)) {
+    run(s, "sketch.edit", json!({"sketch": "S"}));
+    run(s, "sketch.delete", json!({"entities": curves}));
+    run(s, draw.0, draw.1);
+    run(s, "sketch.finish", json!({}));
+}
+
+/// The rectangle across the bar of [`cut_bar_lifted`] from x `at` to `at` + 5.
+fn across(at: f64) -> (&'static str, Value) {
+    ("sketch.rectangle.two_point", json!({"p0": [at, -5], "p1": [at + 5.0, 25]}))
+}
+
+/// Body `name`'s x min, x max and z min (its mesh's bounds), if there is such a body.
+fn x_span(s: &Session, name: &str) -> Option<[f64; 3]> {
+    s.model.state().body(name).map(|b| {
+        let bounds = b.mesh().bounds();
+        [bounds.min.x, bounds.max.x, bounds.min.z]
+    })
+}
+
+/// Whether `Body1` spans `kept` and `Body1 (1)` spans `rest` (x min, x max, z min).
+fn pieces_at(s: &Session, kept: [f64; 3], rest: [f64; 3]) -> bool {
+    let near = |got: Option<[f64; 3]>, want: [f64; 3]| got.is_some_and(|got| got.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-6));
+    near(x_span(s, "Body1"), kept) && near(x_span(s, "Body1 (1)"), rest)
+}
+
+/// What cut `Cut` saves of the piece that kept the bar's name: the face names.
+fn kept_by_cut(s: &Session) -> Vec<String> {
+    s.doc.find_feature("Cut").and_then(|f| f.name_kept_by.clone()).unwrap_or_default().into_iter().map(|(_, face)| face).collect()
+}
+
+/// #43524, the issue's bar: the piece a cut gave the bar's name keeps it when the cut's outline is
+/// deleted and drawn anew, and the Move on it stays with it. Cut at x 60 to 65, the left piece
+/// (60 x 20 x 20 = 24,000 mm³, the right 35 x 400 = 14,000) is `Body1`, lifted to z 50; drawn anew at
+/// x 30 to 35, it is x 0 to 30, still lifted, and `Body1 (1)` is x 35 to 100 on the floor. The other
+/// way, cut at 30 to 35, the right piece (65 x 400 = 26,000 mm³, the left 12,000) is lifted; drawn
+/// anew at 60 to 65, it is x 65 to 100. The new lines name the cut's walls after them (`l5` to `l8`),
+/// so no piece has the wall the cut saved (`F3:side:l4`, `F3:side:l2`), and the face order gave the
+/// name to the right piece both times; the end of the bar that only that piece holds tells it. Undo
+/// and Redo, evaluating again from the features alone, and reopening keep it.
+#[test]
+fn the_piece_a_cut_gave_the_name_keeps_it_when_the_cuts_outline_is_drawn_anew() {
+    for (from, to) in [(60.0, 30.0), (30.0, 60.0)] {
+        let mut s = crate::session();
+        cut_bar_lifted(&mut s, &[across(from)]);
+        let left = from > 50.0;
+        let kept = |at: f64| if left { [0.0, at, 50.0] } else { [at + 5.0, 100.0, 50.0] };
+        let rest = |at: f64| if left { [at + 5.0, 100.0, 0.0] } else { [0.0, at, 0.0] };
+        assert!(pieces_at(&s, kept(from), rest(from)), "cut at {from}: {:?} {:?}", x_span(&s, "Body1"), x_span(&s, "Body1 (1)"));
+        draw_cut_anew(&mut s, &["l1", "l2", "l3", "l4"], across(to));
+        assert_eq!(error(&s, "Cut"), None);
+        assert!(pieces_at(&s, kept(to), rest(to)), "cut at {from}, then {to}: {:?} {:?}", x_span(&s, "Body1"), x_span(&s, "Body1 (1)"));
+        // The wall the cut made on the piece (the rectangle's left or right line), then the bar's end.
+        let saved = if left { ["F3:side:l4", "F1:-x"] } else { ["F3:side:l2", "F1:+x"] };
+        assert_eq!(kept_by_cut(&s), saved);
+        run(&mut s, "edit.undo", json!({}));
+        assert!(pieces_at(&s, kept(from), rest(from)), "undone, {from}: {:?}", x_span(&s, "Body1"));
+        run(&mut s, "edit.redo", json!({}));
+        assert!(pieces_at(&s, kept(to), rest(to)), "redone, {to}: {:?}", x_span(&s, "Body1"));
+        let mut again = solidcraft_doc::Model::new();
+        again.no_cache = true;
+        again.evaluate(&s.doc);
+        let lifted = again.state().body("Body1").map(|b| [b.mesh().bounds().min.x, b.mesh().bounds().min.z]);
+        assert!(lifted.is_some_and(|[x, z]| (x - kept(to)[0]).abs() < 1e-6 && (z - 50.0).abs() < 1e-6), "evaluated again: {lifted:?}");
+        let reopened = crate::session_new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        assert!(pieces_at(&reopened, kept(to), rest(to)), "reopened: {:?}", x_span(&reopened, "Body1"));
+    }
+}
+
+/// #43524: a cut's outline drawn anew where the bar's name is on one of three pieces, or a circle,
+/// keeps the name on its piece. Rectangles at x 50 to 55 and 80 to 85 leave x 0 to 50 (20,000 mm³),
+/// 55 to 80 (10,000) and 85 to 100 (6,000): the first is `Body1`. Its rectangle drawn anew at 30 to 35
+/// (`l9` to `l12`), it is x 0 to 30; the face order gave the name to the middle piece (`F3:side:l10`
+/// sorts first). A circle of radius 12 about (30, 10), wider than the bar, leaves the right piece the
+/// larger (x 30 to 100 less half the circle in the bar, the left x 0 to 30 less the other half);
+/// drawn anew about (60, 10), the right piece is x 60 + √(12² - 10²) to 100 and stays `Body1`, where
+/// the face order gave the name to the left piece. Rectangles at 10 to 15 and 80 to 85 leave the middle
+/// piece the largest (65 x 400 = 26,000 mm³): it holds no face of the bar the others do not, so the
+/// cut saves only its wall (`F3:side:l2`, the first rectangle's right line), and keeps the name on
+/// it when the other rectangle is drawn anew.
+#[test]
+fn the_piece_a_cut_gave_the_name_keeps_it_when_one_of_its_outlines_or_a_circle_is_drawn_anew() {
+    let mut s = crate::session();
+    cut_bar_lifted(&mut s, &[across(50.0), across(80.0)]);
+    let lifted = |s: &Session, x: f64| body_at(s, [x, 10.0, 60.0]);
+    assert_eq!(lifted(&s, 25.0).as_deref(), Some("Body1"));
+    draw_cut_anew(&mut s, &["l1", "l2", "l3", "l4"], across(30.0));
+    assert_eq!(error(&s, "Cut"), None);
+    assert_eq!(lifted(&s, 15.0).as_deref(), Some("Body1"), "three pieces");
+    assert!(body_at(&s, [50.0, 10.0, 10.0]).is_some_and(|b| b != "Body1") && x_span(&s, "Body1").is_some_and(|x| (x[1] - 30.0).abs() < 1e-6));
+
+    let mut s = crate::session();
+    cut_bar_lifted(&mut s, &[("sketch.circle.center", json!({"center": [30, 10], "radius": 12}))]);
+    assert_eq!(lifted(&s, 75.0).as_deref(), Some("Body1"));
+    draw_cut_anew(&mut s, &["c1"], ("sketch.circle.center", json!({"center": [60, 10], "radius": 12})));
+    assert_eq!(error(&s, "Cut"), None);
+    assert_eq!(lifted(&s, 90.0).as_deref(), Some("Body1"), "a circle");
+    assert_eq!(body_at(&s, [10.0, 10.0, 10.0]).as_deref(), Some("Body1 (1)"));
+
+    let mut s = crate::session();
+    cut_bar_lifted(&mut s, &[across(10.0), across(80.0)]);
+    assert_eq!(lifted(&s, 50.0).as_deref(), Some("Body1"));
+    assert_eq!(kept_by_cut(&s), ["F3:side:l2"], "the middle piece holds no face of the bar of its own");
+    draw_cut_anew(&mut s, &["l5", "l6", "l7", "l8"], across(70.0));
+    assert_eq!(lifted(&s, 50.0).as_deref(), Some("Body1"), "the middle piece");
+    assert!(x_span(&s, "Body1").is_some_and(|x| (x[0] - 15.0).abs() < 1e-6 && (x[1] - 70.0).abs() < 1e-6), "{:?}", x_span(&s, "Body1"));
+}
+
+/// #43524: a design saved with the cut and opened again, its bodies taken from the saved model, which
+/// keeps no history of their faces, keeps the name on its piece when the cut's outline is then drawn
+/// anew, as the session that made it does: the issue's bar, cut at x 60 to 65, drawn anew at 30 to 35,
+/// `Body1` x 0 to 30 and lifted. Saved and opened again after that, it is still.
+#[test]
+fn a_reopened_cut_keeps_the_name_on_its_piece_when_its_outline_is_drawn_anew() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-cut-drawn-anew-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut s = crate::session();
+    cut_bar_lifted(&mut s, &[across(60.0)]);
+    run(&mut s, "file.save", json!({"path": dir.join("cut.sc")}));
+    let mut opened = crate::session();
+    run(&mut opened, "doc.open", json!({"path": dir.join("cut.sc")}));
+    assert!(pieces_at(&opened, [0.0, 60.0, 50.0], [65.0, 100.0, 0.0]), "opened: {:?}", x_span(&opened, "Body1"));
+    draw_cut_anew(&mut opened, &["l1", "l2", "l3", "l4"], across(30.0));
+    assert!(pieces_at(&opened, [0.0, 30.0, 50.0], [35.0, 100.0, 0.0]), "drawn anew: {:?}", x_span(&opened, "Body1"));
+    run(&mut opened, "file.save", json!({"path": dir.join("drawn anew.sc")}));
+    let mut again = crate::session();
+    run(&mut again, "doc.open", json!({"path": dir.join("drawn anew.sc")}));
+    assert!(pieces_at(&again, [0.0, 30.0, 50.0], [35.0, 100.0, 0.0]), "opened again: {:?}", x_span(&again, "Body1"));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// #43524: `cut-outline-drawn-anew-0.76.0.sc`, saved by the SolidCraft 0.76.0 release, is the issue's
+/// bar after its outline was drawn anew at x 30 to 35. 0.76.0 had given `Body1` to the right piece
+/// then (x 35 to 100, lifted), and its cut saved only the wall (`F3:side:l4`), which no piece has. It
+/// opens as it was saved, its record as it is, also evaluated again from its features alone.
+#[test]
+fn a_cut_drawn_anew_in_0_76_0_opens_with_the_names_it_was_saved_with() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/cut-outline-drawn-anew-0.76.0.sc");
+    let mut opened = crate::session();
+    opened.open_stale = Some(Box::new(|_| panic!("nothing view-only is shown")));
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let saved = ([35.0, 100.0, 50.0], [0.0, 30.0, 0.0]);
+    assert!(pieces_at(&opened, saved.0, saved.1), "as saved: {:?} {:?}", x_span(&opened, "Body1"), x_span(&opened, "Body1 (1)"));
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(!said.contains("came out differently"), "{said}");
+    assert!(pieces_at(&opened, saved.0, saved.1), "rebuilt: {:?}", x_span(&opened, "Body1"));
+    assert_eq!(kept_by_cut(&opened), ["F3:side:l4"]);
+    let mut again = solidcraft_doc::Model::new();
+    again.no_cache = true;
+    again.evaluate(&opened.doc);
+    let lifted = again.state().body("Body1").map(|b| [b.mesh().bounds().min.x, b.mesh().bounds().min.z]);
+    assert!(lifted.is_some_and(|[x, z]| (x - 35.0).abs() < 1e-6 && (z - 50.0).abs() < 1e-6), "evaluated again: {lifted:?}");
 }
 
 /// #21552: a feature mirror that saws a body into pieces also orders its pieces by the faces
