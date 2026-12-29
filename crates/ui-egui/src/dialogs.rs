@@ -4901,7 +4901,7 @@ pub(crate) fn sketch_path_curves(s: &Session, id: u64) -> Vec<Sel> {
 }
 
 /// The Profiles picks a whole sketch `id` stands for (`drawn_profiles`); none when it is no sketch.
-fn sketch_profiles(s: &Session, id: u64) -> Vec<Sel> {
+pub(crate) fn sketch_profiles(s: &Session, id: u64) -> Vec<Sel> {
     if !s.doc.feature(id).is_some_and(|f| matches!(f.kind, FeatureKind::Sketch { .. })) {
         return Vec::new();
     }
@@ -11957,6 +11957,7 @@ fn commands_for_apply(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(
         crate::sketch_tools::projection_policy(app, command, params);
         crate::sketch_palette::construction_policy(app, command, params);
     }
+    crate::follow_sketch::apply(d, &mut cmds);
     exact_regions(d, &mut cmds);
     crate::op_auto::scope_targets(app, d, &mut cmds)?;
     if crate::hole_folder::active(d) {
@@ -12027,6 +12028,7 @@ fn commands_for_apply(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(
             if let Some((sketch, original)) = original_default
                 && !along_curves
                 && !d.profile_selection_changed
+                && !crate::follow_sketch::unticked(d)
                 && let Some(ss) = crate::open_meshing::session_world(&app.session).sketch(sketch.0)
             {
                 let mut ss = ss.clone();
