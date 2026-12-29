@@ -491,8 +491,25 @@ fn a_bosss_rim_and_a_blind_holes_rim_are_their_axes() {
 /// keeps the point. The record keeps the number it was given.
 #[test]
 fn a_frames_tolerance_has_the_drawings_decimal_mark() {
+    // The mark changes the general tolerances in a title block too, which draw the sheet again by themselves.
+    // Without a block the frame is all that changes.
+    for title_block in [true, false] {
+        a_frame_follows_the_decimal_mark(title_block);
+    }
+}
+
+fn a_frame_follows_the_decimal_mark(title_block: bool) {
     use solidcraft_geom::paper::{Item, ObjectKind, Scene};
     let (mut s, view, top, _) = fixture();
+    if !title_block {
+        s.edit_drawing("test", |d| {
+            let sheet = std::sync::Arc::make_mut(&mut d.sheets[0]);
+            sheet.title_block = None;
+            sheet.title_block_overrides.clear();
+            Ok(())
+        })
+        .unwrap();
+    }
     run(&mut s, "drawing.set", json!({"units": "mm"}));
     run(&mut s, DATUM_ADD, json!({"view": view, "controls": edge(top), "at": [0, 30]}));
     let frame = json!({"view": view, "controls": edge(top), "at": [10, 40], "characteristic": "parallelism", "tolerance_mm": 0.05, "datums": [{"letters": "A"}]});
@@ -508,7 +525,11 @@ fn a_frames_tolerance_has_the_drawings_decimal_mark() {
             open = crate::drawing_scene::extract(s, sheet).unwrap();
         }
         let open = frame_of(&crate::drawing_scene::extract(s, sheet).unwrap().scene);
-        assert_eq!(open, frame_of(&crate::drawing_scene::build(s, &d, sheet).unwrap().scene), "the open sheet is the built one");
+        assert_eq!(
+            open,
+            frame_of(&crate::drawing_scene::build(s, &d, sheet).unwrap().scene),
+            "title block {title_block}: the open sheet is the built one"
+        );
         open
     };
     let point = drawn(&mut s);
