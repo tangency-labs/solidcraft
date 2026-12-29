@@ -303,21 +303,18 @@ impl Topology {
 }
 
 /// The faces of `b` called each of `names`; `None` when a name is on no face of `b`.
-fn named_faces(names: &[String], face_names: &[String]) -> Option<Vec<usize>> {
-    names.iter().map(|n| face_names.iter().position(|f| f == n)).collect()
+fn named_faces(names: &[String], b: &ModelBody) -> Option<Vec<usize>> {
+    names.iter().map(|n| solidcraft_doc::naming::face_called(b, n)).collect()
 }
 
 fn faces_of(b: &ModelBody, q: &Query, out: &mut Vec<Candidate>, adjacency_found: &mut bool) -> Result<()> {
     let rows = face_rows(b)?;
     let topology = (!q.adjacent_to.is_empty() || q.furthest.is_some()).then(|| Topology::of(b));
     let around = match (&topology, q.adjacent_to.is_empty()) {
-        (Some(_), false) => {
-            let names = solidcraft_doc::naming::face_names(b);
-            match named_faces(&q.adjacent_to, &names) {
-                Some(faces) => Some(faces),
-                None => return Ok(()),
-            }
-        }
+        (Some(_), false) => match named_faces(&q.adjacent_to, b) {
+            Some(faces) => Some(faces),
+            None => return Ok(()),
+        },
         _ => None,
     };
     *adjacency_found |= around.is_some();
@@ -396,7 +393,7 @@ fn edges_of(b: &ModelBody, q: &Query, out: &mut Vec<Candidate>, adjacency_found:
     let around = if q.adjacent_to.is_empty() {
         None
     } else {
-        match named_faces(&q.adjacent_to, &face_names) {
+        match named_faces(&q.adjacent_to, b) {
             Some(faces) => Some(faces),
             None => return Ok(()),
         }

@@ -86,6 +86,34 @@ impl Document {
         self.browser_order.retain(|key, list| !key.ends_with("/bodies") || !list.is_empty());
     }
 
+    /// The names of the bodies the design records something for that a later body of that name would
+    /// take over: what [`Self::forget_bodies`] drops, but for the body's place in the browser, and
+    /// also the component a body was moved to and the configuration columns of its painted faces.
+    pub fn recorded_body_names(&self) -> BTreeSet<&str> {
+        use crate::config::Column;
+        let columns = self.configs.columns.iter().filter_map(|column| match column {
+            Column::Material(body) | Column::Appearance(body) => Some(body.as_str()),
+            Column::FaceAppearance(target) => Some(target.body.as_str()),
+            _ => None,
+        });
+        columns
+            .chain(self.body_offsets.keys().map(String::as_str))
+            .chain(self.body_components.keys().map(String::as_str))
+            .chain(self.materials.keys().map(String::as_str))
+            .chain(self.file_materials.keys().map(String::as_str))
+            .chain(self.appearances.bodies.keys().map(String::as_str))
+            .chain(self.appearances.faces.iter().map(|face| face.body.as_str()))
+            .chain(self.identification.bodies.keys().map(String::as_str))
+            .chain(self.collision_shapes.keys().map(String::as_str))
+            .chain(self.edgeless_bodies.iter().map(String::as_str))
+            .chain(self.triangle_edge_bodies.iter().map(String::as_str))
+            .chain(self.massless_bodies.iter().map(String::as_str))
+            .chain(self.body_masses.keys().map(String::as_str))
+            .chain(self.print_faces.keys().map(String::as_str))
+            .chain(self.plastic.assigned.keys().map(String::as_str))
+            .collect()
+    }
+
     fn drop_body_records(&mut self, gone: &BTreeSet<String>) {
         self.materials.retain(|name, _| !gone.contains(name));
         self.file_materials.retain(|name, _| !gone.contains(name));
@@ -183,7 +211,7 @@ impl Document {
         }
         let features: Vec<u64> = self.features.iter().filter(|f| inside.contains(&f.component)).map(|f| f.id).collect();
         let feature_bodies: Vec<(u64, Vec<String>)> =
-            self.features.iter().filter(|f| !f.body_names.is_empty()).map(|f| (f.id, f.body_names.clone())).collect();
+            self.features.iter().map(|f| (f.id, f.stored_body_names().cloned().collect::<Vec<_>>())).filter(|(_, names)| !names.is_empty()).collect();
         // A Pattern of components outside the tree that places only removed components has nothing
         // left to place: it goes with them rather than stay in the timeline placing nothing.
         let emptied_patterns = self.features.iter().filter(|f| !inside.contains(&f.component)).filter(|f| {
@@ -227,7 +255,7 @@ impl Document {
         self.annotations.standards.retain(|c, _| !removed_components.contains(c));
         self.notes.retain(|n| !removed_components.contains(&n.component) && !n.plane.is_some_and(|p| gone_planes.contains(&p)));
         let surviving: BTreeSet<String> =
-            self.features.iter().flat_map(|f| f.body_names.iter().cloned()).chain(self.body_components.keys().cloned()).collect();
+            self.features.iter().flat_map(|f| f.stored_body_names().cloned()).chain(self.body_components.keys().cloned()).collect();
         {
             let deleted_ids: BTreeSet<u64> = deleted.iter().copied().collect();
             for (id, names) in feature_bodies {

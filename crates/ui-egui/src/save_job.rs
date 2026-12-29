@@ -811,6 +811,9 @@ fn collect_save_all_targets(app: &mut SolveApp) -> (Vec<SaveAllTarget>, Vec<Save
     let mut skipped = Vec::new();
 
     crate::documents::for_each_session_mut(app, |_, _, session| {
+        if session.is_dirty() {
+            session.recheck_read_only();
+        }
         let refreshing =
             refreshing_assembly.as_deref().is_some_and(|asm| session.path.as_deref().is_some_and(|p| crate::documents::same_path(p, asm)));
         let host_busy = pending_uids.contains(&session.uid)
@@ -1133,15 +1136,15 @@ pub(crate) fn run_save_all(app: &mut SolveApp, p: &Value) -> Result<Value, Strin
                         }
                     }
                     Err(e) => {
-                        let err_str = e.to_string();
-                        errors.push((session.doc.name.clone(), err_str.clone()));
+                        errors.push((session.doc.name.clone(), e.to_string()));
+                        let (reason, error) = solidcraft_engine::save_all_failure(&e);
                         let path = session.path.clone().filter(|p| solidcraft_engine::io::vfs::check(p).is_ok());
                         skipped.push(SaveAllSkipped {
                             document_id: session.document_id.clone(),
                             name: session.doc.name.clone(),
                             path,
-                            reason: "error".to_owned(),
-                            error: Some(err_str),
+                            reason,
+                            error,
                         });
                     }
                 }
@@ -2302,6 +2305,35 @@ mod tests {
         super::tick(&mut bh.app, false);
         assert!(!crate::documents::open_sessions(&bh.app)[0].is_dirty());
         assert!(bh.app.session.is_dirty(), "untitled active tab remains dirty");
+    }
+
+    /// An agent's Save All gives a design whose file another program writes during its save the reason
+    /// it gives one changed before: `changed_on_disk`, with no `error`.
+    #[test]
+    fn a_programmatic_save_all_says_a_file_changed_during_its_save_as_one_changed_before() {
+        /// The other program: writes the file when the save says it is writing its own.
+        struct Meanwhile(std::path::PathBuf);
+        impl solidcraft_engine::kernel::watch::Watch for Meanwhile {
+            fn cancelled(&self) -> bool {
+                false
+            }
+            fn progress(&self, stage: &'static str, _: usize, _: usize) {
+                if stage == "writing" {
+                    std::fs::write(&self.0, b"theirs").unwrap();
+                }
+            }
+        }
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        let path = h.dir.join("changed.sc");
+        h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        h.app.run("file.save_as", json!({"path": path.to_string_lossy()})).unwrap();
+        h.app.run("solid.sphere", json!({"diameter": 4})).unwrap();
+        let watch = std::sync::Arc::new(Meanwhile(path.clone()));
+        let reply = solidcraft_engine::kernel::watch::watching(watch, || h.app.run("file.save_all", json!({}))).unwrap();
+        assert_eq!((&reply["skipped"][0]["reason"], &reply["skipped"][0]["error"]), (&json!("changed_on_disk"), &Value::Null), "{reply}");
+        assert_eq!(std::fs::read(&path).unwrap(), b"theirs");
+        assert!(h.app.session.is_dirty());
     }
 
     /// Save All says what each design's save warned of, naming the design, as Save does.
