@@ -2229,7 +2229,7 @@ pub fn chamfer_sides_max_why(body: &Body, edges: &[Vec3], d1: f64, side: Chamfer
             Err(e) => Err(e),
         },
         // The rim knows no largest size by an angle.
-        ChamferSide::Angle(_) => largest_tried_then_proved(build),
+        ChamferSide::Angle(_) => largest_tried_then_proved(build, |made| measures(body, made)),
     };
     a.end(&out);
     out
@@ -2257,27 +2257,37 @@ pub fn chamfer_angle_builds(body: &Body, edges: &[Vec3], distance: f64, angle: f
 const PROVED_BELOW: [f64; 4] = [0.95, 0.9, 0.8, 0.5];
 
 /// [`chamfer_sides_max_why`]'s search by an angle: the sizes tried, then the first of
-/// [`PROVED_BELOW`] that is proved. Where none is, or the size found is so small that its first
-/// step down is less than one of the search's, it names no size: the refusal stands as it was.
-fn largest_tried_then_proved(build: impl Fn(f64) -> Result<Body>) -> Result<FitSearch> {
+/// [`PROVED_BELOW`] that is proved and whose body `serves` ([`measures`]): one that is proved may
+/// not be measured where it runs beside a ball's pole (tangency-labs/solidcraft#38667), and the
+/// next size below is then asked. Where no proved one serves, the largest that is proved is the
+/// answer. Where none is proved, or the size found is so small that its first step down is less
+/// than one of the search's, it names no size: the refusal stands as it was.
+fn largest_tried_then_proved(build: impl Fn(f64) -> Result<Body>, serves: impl Fn(&Body) -> Result<bool>) -> Result<FitSearch> {
     let mut tried = solidcore_ops::session::trying_sizes(|| largest_that_fits(1.0, None, &build))?;
     // sampling accepts what the proof does and more: where no size passes it, none is proved
     let Some((largest, _)) = tried.found.take() else {
         return Ok(tried);
     };
     let step = solidcore_ops::fit_step(1.0);
+    // the largest size proved whose body does not serve
+    let mut aside = None;
     if largest * (1.0 - PROVED_BELOW[0]) >= step {
         for back in PROVED_BELOW {
             let scale = (largest * back / step * (1.0 + 1e-12)).floor() * step;
             match solidcore_ops::with_estimated_sizes(|| fit_candidate(scale, &build)) {
-                Ok(proved) => return Ok(FitSearch { found: Some((scale, proved)), smallest_refused: None, tried: tried.tried }),
+                Ok(proved) => {
+                    if serves(&proved)? {
+                        return Ok(FitSearch { found: Some((scale, proved)), smallest_refused: None, tried: tried.tried });
+                    }
+                    aside = aside.or(Some((scale, proved)));
+                }
                 Err(_) if crate::watch::cancelled() => return Err(search_cancelled()),
                 Err(KernelError::TooLarge(_) | KernelError::Failed(_) | KernelError::Wrapper { .. }) => {}
                 Err(e) => return Err(e),
             }
         }
     }
-    Ok(FitSearch { found: None, smallest_refused: None, tried: tried.tried })
+    Ok(FitSearch { found: aside, smallest_refused: None, tried: tried.tried })
 }
 
 /// One candidate of a search, checked as it is built whatever the evaluation's validation mode
@@ -6773,13 +6783,20 @@ mod tests {
         let body = crate::build::box_solid(Vec3::ZERO, Vec3::new(1.0, 1.0, 1.0)).unwrap();
         let run = |sampled: f64, proved: f64| {
             let proofs = std::cell::RefCell::new(Vec::new());
-            let search = largest_tried_then_proved(|scale| {
-                let trying = solidcore_ops::session::tries_sizes();
-                if !trying {
-                    proofs.borrow_mut().push((scale * 1000.0).round());
-                }
-                if scale <= (if trying { sampled } else { proved }) + 1e-9 { Ok(body.clone()) } else { Err(KernelError::Failed("not proved".into())) }
-            })
+            let search = largest_tried_then_proved(
+                |scale| {
+                    let trying = solidcore_ops::session::tries_sizes();
+                    if !trying {
+                        proofs.borrow_mut().push((scale * 1000.0).round());
+                    }
+                    if scale <= (if trying { sampled } else { proved }) + 1e-9 {
+                        Ok(body.clone())
+                    } else {
+                        Err(KernelError::Failed("not proved".into()))
+                    }
+                },
+                |_| Ok(true),
+            )
             .unwrap();
             (search.found.map(|(scale, _)| (scale * 1000.0).round()), search.smallest_refused.is_some(), proofs.into_inner())
         };
@@ -6788,6 +6805,47 @@ mod tests {
         assert_eq!(run(0.3, 0.0), (None, false, vec![285.0, 270.0, 240.0, 150.0]));
         assert_eq!(run(0.003, 0.0), (None, false, vec![]));
         assert_eq!(run(0.0, 0.0), (None, true, vec![]), "none builds even sampled: the smallest tried is given");
+    }
+
+    /// What the search by an angle finds where every size up to 0.3 builds and is proved, and the
+    /// answers of the check whether a proved body serves are `says`, one for each size proved: the
+    /// size it names, in thousandths, and the sizes proved.
+    fn found_by_an_angle(says: &[Result<bool>]) -> (Result<Option<f64>>, Vec<f64>) {
+        let body = crate::build::box_solid(Vec3::ZERO, Vec3::new(1.0, 1.0, 1.0)).unwrap();
+        let proofs = std::cell::RefCell::new(Vec::new());
+        let asked = std::cell::Cell::new(0);
+        let search = largest_tried_then_proved(
+            |scale| {
+                if !solidcore_ops::session::tries_sizes() {
+                    proofs.borrow_mut().push((scale * 1000.0).round());
+                }
+                if scale <= 0.3 + 1e-9 { Ok(body.clone()) } else { Err(KernelError::Failed("too large".into())) }
+            },
+            |_| {
+                let n = asked.replace(asked.get() + 1);
+                says.get(n).cloned().expect("asked once for each size proved")
+            },
+        );
+        (search.map(|s| s.found.map(|(scale, _)| (scale * 1000.0).round())), proofs.into_inner())
+    }
+
+    /// A size by an angle that is proved but whose body can't be measured is passed over for the
+    /// next one below that can (#38667). A cancel while that is asked is an error, no answer.
+    #[test]
+    fn a_search_by_an_angle_goes_on_below_a_proved_size_that_cannot_be_measured() {
+        let (found, proofs) = found_by_an_angle(&[Ok(false), Ok(false), Ok(true)]);
+        assert_eq!((found.unwrap(), proofs), (Some(240.0), vec![285.0, 270.0, 240.0]));
+        let (stopped, proofs) = found_by_an_angle(&[Ok(false), Err(search_cancelled())]);
+        assert!(stopped.unwrap_err().to_string().contains("cancelled"));
+        assert_eq!(proofs, vec![285.0, 270.0]);
+    }
+
+    /// Where no proved size can be measured, the largest proved is the answer, as before the
+    /// question was asked: never a refusal where a size is proved.
+    #[test]
+    fn a_search_by_an_angle_keeps_the_largest_proved_size_where_none_can_be_measured() {
+        let (found, proofs) = found_by_an_angle(&[Ok(false), Ok(false), Ok(false), Ok(false)]);
+        assert_eq!((found.unwrap(), proofs), (Some(285.0), vec![285.0, 270.0, 240.0, 150.0]));
     }
 
     /// A rounded rectangle's prism (19.01 x 12.47, corners 0.5) leaning 2 degrees, cut square at
