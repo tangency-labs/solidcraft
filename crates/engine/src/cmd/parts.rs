@@ -1820,9 +1820,6 @@ fn threaded(family: &str) -> bool {
 
 /// `thread` as a call gives it, or `base` when it is left out.
 fn thread_mode(p: &Value, cmd: &str, family: &str, base: ThreadMode) -> Result<ThreadMode> {
-    if weld_on::kind(family).is_some() && matches!(p.get("thread").and_then(Value::as_str), Some("modeled" | "modelled")) {
-        return Err(bad(cmd, "a weld-on part's thread is cosmetic"));
-    }
     let mode = match p.get("thread") {
         None | Some(Value::Null) => return Ok(base),
         Some(Value::String(t)) => match t.as_str() {
@@ -1865,6 +1862,7 @@ fn modeled_turns(family: &str, sh: &Shape) -> Option<(f64, f64)> {
         }
         Shape::Rod { pitch: Some(p), len, .. } => Some((len, p)),
         Shape::Nut { pitch: Some(p), m, .. } => Some((m, p)),
+        Shape::WeldOn(ref m) => m.thread.map(|(_, p)| (m.thread_from_to[1] - m.thread_from_to[0], p)),
         // ISO 7379's thread is the size the shoulder is named by, and it is cut at the tip.
         Shape::Shoulder { thread, thread_length, .. } => metric(&format!("M{thread}")).map(|(_, p)| (thread_length, p)),
         _ => None,
@@ -1952,7 +1950,7 @@ pub(super) fn leaving_evaluation<T>(s: &mut Session, commands: &'static [&'stati
 fn build_shape(s: &mut Session, family: &str, sh: &Shape, mode: ThreadMode, body_name: Option<&str>) -> Result<()> {
     let _frame = crate::frames::local_geometry();
     match *sh {
-        Shape::WeldOn(ref made) => weld_on::build::build(s, made, body_name)?,
+        Shape::WeldOn(ref made) => weld_on::build::build(s, made, mode == ThreadMode::Modeled, body_name)?,
         Shape::Screw { d, pitch, len, head, socket, tip } => {
             let k = match head {
                 // One revolved outline: the chamfered tip, the shank, and a head whose top edge is
@@ -3675,9 +3673,8 @@ fn weld_on_component(s: &Session, p: &Value) -> Option<u64> {
 fn resize_weld_on(s: &mut Session, comp: u64, p: &Value) -> Result<Value> {
     let cmd = "parts.resize";
     let part = s.doc.parts.get(&comp).cloned().ok_or_else(|| bad(cmd, "that component is not a standard part"))?;
-    thread_mode(p, cmd, &part.family, ThreadMode::Cosmetic)?;
     let mut edit = json!({"component": comp});
-    for key in ["size", "typed", "length"] {
+    for key in ["size", "typed", "length", "thread"] {
         if let Some(v) = p.get(key).filter(|v| !v.is_null()) {
             edit[key] = v.clone();
         }
@@ -3685,7 +3682,7 @@ fn resize_weld_on(s: &mut Session, comp: u64, p: &Value) -> Result<Value> {
     run(s, "weld.part.edit", edit)?;
     let name = s.doc.components.iter().find(|c| c.id == comp).map_or_else(String::new, |c| c.name.clone());
     let now = s.doc.parts.get(&comp).cloned().unwrap_or(part);
-    let thread = threaded(&now.family).then(|| ThreadMode::Cosmetic.id().to_string());
+    let thread = threaded(&now.family).then(|| ThreadMode::of(&now).id().to_string());
     reply(cmd, ResizedPart { component: comp, name, size: now.size, length: now.length, thread, param_warnings: Vec::new() })
 }
 
@@ -3978,7 +3975,7 @@ mod tests {
             text("Weld Stud PT M8x20", "ISO 13918 PT M8x20", "Weld stud, threaded with flange, tip ignition M8x20", Some(20.0))
         );
         // Its length is in the size's name already, and a tab has no standard.
-        assert_eq!(named("earth_flange", "M6x17 disc 21", None, &[]).0, "Large Flange Stud M6x17 disc 21");
+        assert_eq!(named("earth_flange", "M6x19 disc 13", None, &[]).0, "Large Flange Stud M6x19 disc 13");
         assert_eq!(named("earth_tab", "6.3", None, &[]).1, "Earth Tab 6.3");
         // Two typed heights are two parts.
         assert_eq!(named("nut_square", "M8", None, &[("height", 7.0)]).1, "Square Weld Nut M8 typed height7");
@@ -3987,19 +3984,19 @@ mod tests {
         assert_eq!(named("hex_nut", "M8", None, &[]).1, "ISO 4032 M8");
     }
 
-    /// Square nut DIN 928: M8 14 x 14 x 6.5 less its thread 4² x 6.5 pi: 1274 - 326.7256 = 947.2744 mm3. M10 17 x 17 x 8
-    /// less 5² x 8 pi: 2312 - 628.3185 = 1683.6815. M8 typed 8 high: 1568 - 4² x 8 pi = 1568 - 402.1239 = 1165.8761.
+    /// Square nut DIN 928, its corners within a circle and a round neck on it, less its thread and countersink: M8 within 18, neck 12.8 x 1.55;
+    /// M10 within 22, neck 15.6 x 1.725; M8 typed 8 high.
     #[test]
     fn weld_on_nuts_are_built_and_resized_as_standard_parts_w902() {
         let volume = |s: &mut Session| run(s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
         let mut s = Session::default();
         let nut = super::insert(&mut s, &json!({"family": "nut_square", "size": "m8"})).unwrap();
-        assert!((volume(&mut s) - 947.2744).abs() < 0.9);
+        assert!((volume(&mut s) - 825.8175).abs() < 0.9);
         super::resize(&mut s, &json!({"component": nut["component"], "size": "M10"})).unwrap();
-        assert!((volume(&mut s) - 1683.6815).abs() < 1.6);
+        assert!((volume(&mut s) - 1486.8369).abs() < 1.6);
         let mut s = Session::default();
         super::insert(&mut s, &json!({"family": "nut_square", "size": "M8", "typed": {"height": 8}})).unwrap();
-        assert!((volume(&mut s) - 1165.8761).abs() < 1.1);
+        assert!((volume(&mut s) - 1039.3892).abs() < 1.1);
     }
 
     /// Placed as a fastener, a weld-on part would come without its weld: refused, and nothing is made.

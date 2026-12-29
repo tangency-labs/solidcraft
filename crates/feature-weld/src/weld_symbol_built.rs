@@ -786,6 +786,14 @@ impl WeldSettings {
         // A2.4:2012 9.5, 9.6, 14.3, 14.4). A resistance seam laid as spots apart is spots in series, d and n (e) (ISO
         // 2553:2019 5.8, AWS A2.4:2012 11.3)
         let row = notices.iter().find_map(|n| if let WeldNotice::EvenRow { count, pitch } = n { Some((*count, *pitch)) } else { None });
+        if row.is_none()
+            && let Some((words, counted)) = self.part_counted()
+            && let Some(tail) = symbol.tail.as_mut()
+            && !tail.contains(&counted)
+            && tail.len() + counted.len() - words.len() <= crate::symbol_drawing::MAX_TAIL_BYTES
+        {
+            *tail = tail.replacen(&words, &counted, 1);
+        }
         if let Some((count, pitch)) = row.filter(|_| self.spots_grouped || self.weld_type == "seam") {
             use crate::symbol_drawing::{Intermittent, Kind, measured};
             let row = Intermittent { count: Some(count), pitch_mm: measured(pitch, mm_per_unit), staggered: false };

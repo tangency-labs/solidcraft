@@ -467,6 +467,10 @@ pub(crate) fn part_site_from_side(
             arcs.push((ends, arc.center.into()));
         }
     }
+    // (a tab stands on the round disc under its foot)
+    if sides.is_empty() {
+        return stud_site_from_edge(part, edge, base, face, process, None, settings, level);
+    }
     let axis = scale(down, -1.0);
     let tol = profiles::zone_tolerance()?;
     // (a rounding picked: the side it starts from)

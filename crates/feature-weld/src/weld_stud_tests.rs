@@ -540,3 +540,17 @@ fn a_face_that_is_not_round_is_refused() {
         ));
     }
 }
+
+/// An earth tab stands on a round disc: 4.8 wide on the plate, it has the ring a round foot of 4.8 has, by the same pick.
+#[test]
+fn a_tab_on_a_round_disc_is_welded_round_it() {
+    let up = Vec3::new(0.0, 0.0, 1.0);
+    let plate = box_solid(Vec3::new(-20.0, -20.0, -2.0), Vec3::new(20.0, 20.0, 0.0)).unwrap();
+    let disc = cylinder(Vec3::ZERO, up, 2.4, 0.3).unwrap();
+    let edge = disc.edges(0.01).unwrap().iter().find(|e| e.mid.z.abs() < 1e-6).unwrap().index;
+    let s = on_part(OnPartWhat::Tab, Outside::Ring([0.12, 0.24]), Some(Under::Layer(0.15)));
+    let got = part_site_from_side(&disc, edge, &plate, top(&plate), StudProcess::TipIgnition, &s, Level::C).unwrap();
+    let round = stud_site_from_edge(&disc, edge, &plate, top(&plate), StudProcess::TipIgnition, None, &s, Level::C).unwrap();
+    assert!((got.diameter - 4.8).abs() < 1e-9, "{}", got.diameter);
+    close(volume(&got.body), volume(&round.body), 1e-9, "a tab's ring round its disc");
+}

@@ -1072,6 +1072,15 @@ impl WeldSettings {
         Some(if part.what == OnPartWhat::Stud { part.name.clone() } else { format!("{} {}", part.what.words(), part.name) })
     }
 
+    /// The words of [`Self::part_words`] in the symbol's tail, and what stands there for several of them that make no even row: "3\u{d7} M8 ISO
+    /// 13918 PT". An even row has its count at the sign, n (e) (ISO 2553:2019 5.11), which has none for studs without one spacing.
+    pub(crate) fn part_counted(&self) -> Option<(String, String)> {
+        let count = self.picks.get("ring").map_or(0, Vec::len);
+        let words = self.part_words().filter(|_| count > 1 && self.spots_grouped)?;
+        let counted = format!("{count}\u{d7} {words}");
+        Some((words, counted))
+    }
+
     /// `text`, told of a stud weld, in the words for the weld-on part it holds: of a nut, a screw, a tab or a pin in place
     /// of a stud, and of its weld where that is no collar.
     pub fn told_of_part(&self, text: &str) -> String {
@@ -1138,7 +1147,8 @@ impl WeldSettings {
         let insert = self.root_insert_words();
         // (a thread's name has a `/` of its own: 1/4-20 UNC)
         let part = self.part_words();
-        let typed = [&self.process, &part, &self.quality, &self.position, &self.filler, &insert, &wps, &self.tail_text];
+        let counted = self.part_counted().map(|(_, counted)| counted);
+        let typed = [&self.process, &counted, &part, &self.quality, &self.position, &self.filler, &insert, &wps, &self.tail_text];
         let typed: Vec<&str> = typed.into_iter().flatten().map(|t| t.trim()).filter(|t| !t.is_empty()).collect();
         let (mut items, mut rest) = (Vec::new(), tail.trim_start());
         while !rest.is_empty() {

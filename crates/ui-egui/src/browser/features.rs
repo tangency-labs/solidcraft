@@ -637,6 +637,8 @@ fn folder_row(app: &mut SolveApp, rows: &mut Rows<'_>, folders: &[TimelineGroup]
     }
     if r.fold {
         crate::timeline_folders::set_open(app, folder.id, !open);
+    } else if r.double && crate::timeline::edit_weld_part(app, folder.id) {
+        // (a weld-on part opens as a feature does)
     } else if r.slow_rename || r.double {
         start_inline_rename(app, what.clone(), r.name_at());
     } else if r.clicked || (r.secondary.is_some() && !selected) {

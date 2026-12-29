@@ -34,7 +34,7 @@ const L_CUP: &[f64] =
 const L_CUP_30: &[f64] = &[19.0, 22.2, 25.4, 28.5, 31.7, 38.0, 41.0, 47.6, 54.0, 76.0, 89.0, 101.6, 114.3, 139.7, 152.4];
 const L_SCREW: &[f64] = &[16.0, 20.0, 25.0, 30.0, 35.0, 40.0, 50.0];
 
-const TAB_KEYS: &[&str] = &["t", "foot_w", "foot_l", "height", "tab_w", "tab_l", "hole", "hole_at", "r", "tip", "weld_at"];
+const TAB_KEYS: &[&str] = &["t", "foot_w", "foot_l", "height", "tab_w", "tab_l", "hole", "hole_at", "r", "tip", "flange_d", "flange_h", "weld_at"];
 const TAB_METALS: &[&str] = &[COPPER_PLATED, "Stainless Steel", "Aluminum", "Brass", "Steel"];
 
 /// The kinds, in the order the panel lists them.
@@ -336,8 +336,8 @@ pub(crate) static KINDS: &[WeldKind] = &[
             row("M10", &[("d", 10.0), ("pitch", 1.5), ("od", 11.5), ("height", 12.7), ("flange_d", 25.4), ("flange_h", 1.6)], &[]),
         ],
     },
-    // Its thread is squeezed so that the screw does not come loose: how much is in no source, so its solid is the plain one's and
-    // only the picture shows it. Two heights a thread, told by their width across flats.
+    // Its thread is squeezed so that the screw does not come loose: how much is in no source and two makers' photos show a
+    // plain round thread, so it is drawn as one. Two heights a thread, told by their width across flats.
     WeldKind {
         id: "nut_hexagon_lock",
         name: "Locking Hexagon Weld Nut",
@@ -611,7 +611,7 @@ pub(crate) static KINDS: &[WeldKind] = &[
         standard: "DIN 34817",
         source: "a dealer's table; not read from the standard",
         one_maker: false,
-        group: Group::Screw,
+        group: Group::Stud,
         what: What::Screw,
         processes: &["23"],
         materials: STEELS,
@@ -627,7 +627,8 @@ pub(crate) static KINDS: &[WeldKind] = &[
             row("M14", &[("d", 14.0), ("pitch", 1.5), ("head_d", 28.0), ("head_h", 5.6)], L_SCREW),
         ],
     },
-    // No maker gives `r` or `tip` a figure: read off their drawings. The bump under the foot melts, and the end, thinned to about
+    // No maker gives `r` or `tip` a figure: read off their drawings. So is the disc under the foot,
+    // as one draws it after welding: only the pin in its middle melts. The end, thinned to about
     // 0.5 over the last 1 mm, is left as thick as the sheet.
     WeldKind {
         id: "earth_tab",
@@ -641,7 +642,7 @@ pub(crate) static KINDS: &[WeldKind] = &[
         processes: &["786"],
         materials: TAB_METALS,
         keys: TAB_KEYS,
-        proposed: &["r", "tip"],
+        proposed: &["r", "tip", "flange_d", "flange_h"],
         rows: &[row(
             "6.3",
             &[
@@ -655,6 +656,8 @@ pub(crate) static KINDS: &[WeldKind] = &[
                 ("hole_at", 4.0),
                 ("r", 0.5),
                 ("tip", 1.0),
+                ("flange_d", 5.4),
+                ("flange_h", 0.3),
                 ("weld_at", 4.25),
             ],
             &[],
@@ -672,24 +675,47 @@ pub(crate) static KINDS: &[WeldKind] = &[
         processes: &["786"],
         materials: TAB_METALS,
         // (always welded in the middle of its foot)
-        keys: &["t", "foot_w", "foot_l", "height", "tab_w", "tab_l", "hole", "hole_at", "r", "tip"],
-        proposed: &["r", "tip"],
-        rows: &[row(
-            "6.3",
-            &[
-                ("t", 0.8),
-                ("foot_w", 8.0),
-                ("foot_l", 10.1),
-                ("height", 11.3),
-                ("tab_w", 6.3),
-                ("tab_l", 8.0),
-                ("hole", 1.65),
-                ("hole_at", 4.0),
-                ("r", 0.5),
-                ("tip", 1.0),
-            ],
-            &[],
-        )],
+        keys: &["t", "foot_w", "foot_l", "height", "tab_w", "tab_l", "hole", "hole_at", "r", "tip", "flange_d", "flange_h"],
+        proposed: &["r", "tip", "flange_d", "flange_h"],
+        rows: &[
+            row(
+                "6.3",
+                &[
+                    ("t", 0.8),
+                    ("foot_w", 8.0),
+                    ("foot_l", 10.1),
+                    ("height", 11.3),
+                    ("tab_w", 6.3),
+                    ("tab_l", 8.0),
+                    ("hole", 1.65),
+                    ("hole_at", 4.0),
+                    ("r", 0.5),
+                    ("tip", 1.0),
+                    ("flange_d", 5.4),
+                    ("flange_h", 0.3),
+                ],
+                &[],
+            ),
+            // (another maker's)
+            row(
+                "6.3 high 12",
+                &[
+                    ("t", 0.8),
+                    ("foot_w", 8.0),
+                    ("foot_l", 10.0),
+                    ("height", 12.0),
+                    ("tab_w", 6.3),
+                    ("tab_l", 8.0),
+                    ("hole", 1.65),
+                    ("hole_at", 4.0),
+                    ("r", 0.5),
+                    ("tip", 1.0),
+                    ("flange_d", 5.4),
+                    ("flange_h", 0.3),
+                ],
+                &[],
+            ),
+        ],
     },
     // What the maker does not dimension is scaled off its drawing: a flat foot of 8.4 and a blade of 10.5, which comes 8.4 high.
     WeldKind {
@@ -704,7 +730,7 @@ pub(crate) static KINDS: &[WeldKind] = &[
         processes: &["786"],
         materials: &[COPPER_PLATED],
         keys: TAB_KEYS,
-        proposed: &["foot_l", "height", "tab_l", "hole", "hole_at", "r", "tip"],
+        proposed: &["foot_l", "height", "tab_l", "hole", "hole_at", "r", "tip", "flange_d", "flange_h"],
         rows: &[row(
             "6.3",
             &[
@@ -718,6 +744,8 @@ pub(crate) static KINDS: &[WeldKind] = &[
                 ("hole_at", 4.0),
                 ("r", 0.5),
                 ("tip", 1.0),
+                ("flange_d", 5.4),
+                ("flange_h", 0.3),
                 ("weld_at", 4.25),
             ],
             &[],
@@ -736,8 +764,8 @@ pub(crate) static KINDS: &[WeldKind] = &[
         what: What::Tab,
         processes: &["786"],
         materials: &[COPPER_PLATED, "Stainless Steel", "Aluminum"],
-        keys: &["t", "foot_w", "foot_l", "height", "tab_w", "tab_l", "hole", "hole_at", "r", "tip"],
-        proposed: &["t", "foot_l", "height", "hole_at", "r", "tip"],
+        keys: &["t", "foot_w", "foot_l", "height", "tab_w", "tab_l", "hole", "hole_at", "r", "tip", "flange_d", "flange_h"],
+        proposed: &["t", "foot_l", "height", "hole_at", "r", "tip", "flange_d", "flange_h"],
         rows: &[row(
             "6.3",
             &[
@@ -751,11 +779,15 @@ pub(crate) static KINDS: &[WeldKind] = &[
                 ("hole_at", 4.0),
                 ("r", 0.5),
                 ("tip", 1.0),
+                ("flange_d", 5.4),
+                ("flange_h", 0.3),
             ],
             &[],
         )],
     },
-    // The foot of M6 is two sellers', that of M8 between their 9 and 9.9. How high it is, 1, and its disc, 2: in no source.
+    // The foot of M6 is two sellers', that of M8 between their 9 and 9.9. How high it is, 1, and its disc, 2: in no
+    // source. Those 12 and 15 wide come with a nut, whose sizes no maker prints, so it is left out: their collar has eight flats, and 18 and
+    // 19.8 have 5 and 5.8 under the thread (another maker), split between foot and collar as drawn; 24 and M8 follow them.
     WeldKind {
         id: "earth_collar",
         name: "Earth Collar Stud",
@@ -763,7 +795,7 @@ pub(crate) static KINDS: &[WeldKind] = &[
         standard: "",
         source: "stud catalogue, 2021",
         one_maker: true,
-        group: Group::Earthing,
+        group: Group::Stud,
         what: What::Stud,
         processes: &["784"],
         materials: STEELS_OR_PLATED,
@@ -771,15 +803,15 @@ pub(crate) static KINDS: &[WeldKind] = &[
         proposed: &["foot", "foot_h", "flange_h"],
         rows: &[
             row("M6x17.5", &[("d", 6.0), ("pitch", 1.0), ("foot", 8.0), ("foot_h", 1.0), ("flange_d", 14.0), ("flange_h", 2.0)], &[17.5]),
-            row("M6x18", &[("d", 6.0), ("pitch", 1.0), ("foot", 8.0), ("foot_h", 1.0), ("flange_d", 12.0), ("flange_h", 2.0)], &[18.0]),
-            row("M6x19.8", &[("d", 6.0), ("pitch", 1.0), ("foot", 8.0), ("foot_h", 1.0), ("flange_d", 12.0), ("flange_h", 2.0)], &[19.8]),
-            row("M6x24", &[("d", 6.0), ("pitch", 1.0), ("foot", 8.0), ("foot_h", 1.0), ("flange_d", 12.0), ("flange_h", 2.0)], &[24.0]),
+            row("M6x18", &[("d", 6.0), ("pitch", 1.0), ("foot", 8.0), ("foot_h", 2.6), ("flange_d", 12.0), ("flange_h", 2.4)], &[18.0]),
+            row("M6x19.8", &[("d", 6.0), ("pitch", 1.0), ("foot", 8.0), ("foot_h", 3.4), ("flange_d", 12.0), ("flange_h", 2.4)], &[19.8]),
+            row("M6x24", &[("d", 6.0), ("pitch", 1.0), ("foot", 8.0), ("foot_h", 2.6), ("flange_d", 12.0), ("flange_h", 2.4)], &[24.0]),
             row("M8x20.5", &[("d", 8.0), ("pitch", 1.25), ("foot", 9.0), ("foot_h", 1.0), ("flange_d", 14.0), ("flange_h", 2.0)], &[20.5]),
-            row("M8x21", &[("d", 8.0), ("pitch", 1.25), ("foot", 9.0), ("foot_h", 1.0), ("flange_d", 15.0), ("flange_h", 2.0)], &[21.0]),
+            row("M8x21", &[("d", 8.0), ("pitch", 1.25), ("foot", 9.0), ("foot_h", 2.6), ("flange_d", 15.0), ("flange_h", 2.4)], &[21.0]),
             row("M8x25", &[("d", 8.0), ("pitch", 1.25), ("foot", 9.0), ("foot_h", 1.0), ("flange_d", 14.0), ("flange_h", 2.0)], &[25.0]),
         ],
     },
-    // Foot 1.2 d, 1 high, and a disc 2 high: in no source.
+    // Foot and disc are measured in the maker's drawings, which print neither.
     WeldKind {
         id: "earth_flange",
         name: "Large Flange Stud",
@@ -787,21 +819,40 @@ pub(crate) static KINDS: &[WeldKind] = &[
         standard: "",
         source: "stud catalogue, 2021",
         one_maker: true,
-        group: Group::Earthing,
+        group: Group::Stud,
         what: What::Stud,
         processes: &["784"],
         materials: &["Steel", COPPER_PLATED, "Stainless Steel", "Aluminum"],
         keys: &["d", "pitch", "foot", "foot_h", "flange_d", "flange_h"],
         proposed: &["foot", "foot_h", "flange_h"],
         rows: &[
-            row("M6x14 disc 13", &[("d", 6.0), ("pitch", 1.0), ("foot", 7.2), ("foot_h", 1.0), ("flange_d", 13.0), ("flange_h", 2.0)], &[14.0]),
-            row("M6x17 disc 13", &[("d", 6.0), ("pitch", 1.0), ("foot", 7.2), ("foot_h", 1.0), ("flange_d", 13.0), ("flange_h", 2.0)], &[17.0]),
-            row("M6x17 disc 21", &[("d", 6.0), ("pitch", 1.0), ("foot", 7.2), ("foot_h", 1.0), ("flange_d", 21.0), ("flange_h", 2.0)], &[17.0]),
-            row("M6x18.5 disc 13", &[("d", 6.0), ("pitch", 1.0), ("foot", 7.2), ("foot_h", 1.0), ("flange_d", 13.0), ("flange_h", 2.0)], &[18.5]),
-            row("M6x19 disc 13", &[("d", 6.0), ("pitch", 1.0), ("foot", 7.2), ("foot_h", 1.0), ("flange_d", 13.0), ("flange_h", 2.0)], &[19.0]),
-            row("M6x21 disc 13", &[("d", 6.0), ("pitch", 1.0), ("foot", 7.2), ("foot_h", 1.0), ("flange_d", 13.0), ("flange_h", 2.0)], &[21.0]),
-            row("M6x21 disc 21", &[("d", 6.0), ("pitch", 1.0), ("foot", 7.2), ("foot_h", 1.0), ("flange_d", 21.0), ("flange_h", 2.0)], &[21.0]),
-            row("M8x22 disc 14", &[("d", 8.0), ("pitch", 1.25), ("foot", 9.6), ("foot_h", 1.0), ("flange_d", 14.0), ("flange_h", 2.0)], &[22.0]),
+            row("M6x14 disc 13", &[("d", 6.0), ("pitch", 1.0), ("foot", 9.0), ("foot_h", 1.0), ("flange_d", 13.0), ("flange_h", 1.0)], &[14.0]),
+            row("M6x18.5 disc 13", &[("d", 6.0), ("pitch", 1.0), ("foot", 8.0), ("foot_h", 3.0), ("flange_d", 13.0), ("flange_h", 1.3)], &[18.5]),
+            row("M6x19 disc 13", &[("d", 6.0), ("pitch", 1.0), ("foot", 8.0), ("foot_h", 3.0), ("flange_d", 13.0), ("flange_h", 1.3)], &[19.0]),
+            row("M8x22 disc 14", &[("d", 8.0), ("pitch", 1.25), ("foot", 9.0), ("foot_h", 0.9), ("flange_d", 14.0), ("flange_h", 1.5)], &[22.0]),
+        ],
+    },
+    // Grooves across its thread take the paint off a nut's way. No maker prints them: like the thread they are not in the solid, only in the
+    // pictures. Under the thread 17 has 5 and 23 and 25 have 6 (printed), the 21 have 3.3 as drawn; the disc's share of it, 1.3, is measured.
+    WeldKind {
+        id: "earth_paint",
+        name: "Paint Groove Stud, large flange",
+        label: "Paint groove stud with a large flange",
+        standard: "",
+        source: "two makers' catalogues",
+        one_maker: false,
+        group: Group::Stud,
+        what: What::Stud,
+        processes: &["784"],
+        materials: &["Steel", COPPER_PLATED, "Stainless Steel", "Aluminum"],
+        keys: &["d", "pitch", "foot", "foot_h", "flange_d", "flange_h"],
+        proposed: &["foot", "foot_h", "flange_h"],
+        rows: &[
+            row("M6x17 disc 13", &[("d", 6.0), ("pitch", 1.0), ("foot", 8.0), ("foot_h", 3.7), ("flange_d", 13.0), ("flange_h", 1.3)], &[17.0]),
+            row("M6x21 disc 13", &[("d", 6.0), ("pitch", 1.0), ("foot", 8.0), ("foot_h", 2.0), ("flange_d", 13.0), ("flange_h", 1.3)], &[21.0]),
+            row("M6x21 disc 21", &[("d", 6.0), ("pitch", 1.0), ("foot", 8.0), ("foot_h", 2.0), ("flange_d", 21.0), ("flange_h", 1.3)], &[21.0]),
+            row("M6x23 disc 13", &[("d", 6.0), ("pitch", 1.0), ("foot", 8.0), ("foot_h", 4.7), ("flange_d", 13.0), ("flange_h", 1.3)], &[23.0]),
+            row("M6x25 disc 13", &[("d", 6.0), ("pitch", 1.0), ("foot", 8.0), ("foot_h", 4.7), ("flange_d", 13.0), ("flange_h", 1.3)], &[25.0]),
         ],
     },
     // Welded with the whole underside of its base, on which the cable's lug lies. How high the base is only one of them says.
@@ -812,26 +863,26 @@ pub(crate) static KINDS: &[WeldKind] = &[
         standard: "",
         source: "two makers' data sheets",
         one_maker: false,
-        group: Group::Earthing,
+        group: Group::Stud,
         what: What::Stud,
         processes: &["786"],
         materials: &[COPPER_PLATED, "Stainless Steel"],
         keys: &["d", "pitch", "flange_d", "flange_h"],
-        proposed: &["flange_h"],
+        proposed: &[],
         rows: &[
-            row("M6x16", &[("d", 6.0), ("pitch", 1.0), ("flange_d", 12.7), ("flange_h", 3.0)], &[16.0]),
-            row("M8x16", &[("d", 8.0), ("pitch", 1.25), ("flange_d", 12.7), ("flange_h", 3.0)], &[16.0]),
+            row("M6x16", &[("d", 6.0), ("pitch", 1.0), ("flange_d", 12.7), ("flange_h", 3.175)], &[16.0]),
+            row("M8x16", &[("d", 8.0), ("pitch", 1.25), ("flange_d", 12.7), ("flange_h", 3.175)], &[16.0]),
         ],
     },
     // The head's height is the whole height less the shank's: 4 - 3, 4.15 - 3, 5.4 - 4.35, 10 - 8.2.
     WeldKind {
         id: "pin_t",
-        name: "T-Pin",
+        name: "T-Stud",
         label: "T-pin",
         standard: "",
         source: "makers' catalogues",
         one_maker: false,
-        group: Group::Pin,
+        group: Group::Stud,
         what: What::Pin,
         processes: &["784"],
         materials: &["Stainless Steel", "Steel", COPPER_PLATED],
@@ -853,7 +904,8 @@ pub(crate) static KINDS: &[WeldKind] = &[
         one_maker: false,
         group: Group::Pin,
         what: What::Pin,
-        processes: &["783"],
+        // (ISO 14555:2017 Table A.1: short cycle from 3 to 12 mm; the ferrule, for which the standard draws it, is the other choice)
+        processes: &["784", "783"],
         materials: STEELS,
         keys: &["d"],
         proposed: &[],
@@ -894,7 +946,7 @@ pub(crate) static KINDS: &[WeldKind] = &[
             row("2.7 head 38", &[("d", 2.7), ("head_d", 38.0), ("head_h", 0.4)], L_CUP_38),
         ],
     },
-    // Its small head and its point have no figures anywhere: drawn as a plain pin.
+    // Its small head and its point have no figures anywhere: only a point is drawn.
     WeldKind {
         id: "pin_nail",
         name: "Insulation Nail",
@@ -915,7 +967,7 @@ pub(crate) static KINDS: &[WeldKind] = &[
             row("3", &[("d", 3.0)], L_NAIL_3),
         ],
     },
-    // Named by its thread, its width and its height. The small chamfer at the free end of the first fourteen is left off.
+    // Named by its thread, its width and its height. The first fourteen have a countersink at the free end, `detail.rs`.
     WeldKind {
         id: "boss_thread",
         name: "Threaded Boss",
@@ -923,7 +975,7 @@ pub(crate) static KINDS: &[WeldKind] = &[
         standard: "",
         source: "GOST 21130-75, Annex 2; maker's data sheet",
         one_maker: false,
-        group: Group::Boss,
+        group: Group::Nut,
         what: What::Stud,
         processes: &["135"],
         materials: STEELS,
@@ -973,7 +1025,7 @@ pub(crate) static KINDS: &[WeldKind] = &[
             row("M12 22x20", &[("d", 12.0), ("pitch", 1.75), ("od", 22.0), ("height", 20.0)], &[]),
         ],
     },
-    // The thread depth of 30 is a maker's; the others, 1.5 d, are proposed. The rounded edge at the top is left off.
+    // The thread depth of 30 is a maker's; the others, 1.5 d, are proposed.
     WeldKind {
         id: "boss_blind",
         name: "Earthing Boss",
@@ -981,7 +1033,7 @@ pub(crate) static KINDS: &[WeldKind] = &[
         standard: "",
         source: "makers' data sheets",
         one_maker: false,
-        group: Group::Boss,
+        group: Group::Nut,
         what: What::Stud,
         processes: &["135"],
         materials: &["Stainless Steel", "Steel"],
@@ -999,189 +1051,6 @@ pub(crate) static KINDS: &[WeldKind] = &[
             row("M16 50x50", &[("d", 16.0), ("pitch", 2.0), ("od", 50.0), ("height", 50.0), ("bore_l", 30.0)], &[]),
         ],
     },
-    // How deep the thread goes is in no source: drawn right through the boss and the plate.
-    WeldKind {
-        id: "plate_clamp",
-        name: "Pipe Clamp Plate",
-        label: "Weld plate for a pipe clamp",
-        standard: "DIN 3015",
-        source: "maker's data sheet; not read from the standard",
-        one_maker: true,
-        group: Group::Plate,
-        what: What::Stud,
-        processes: &["135"],
-        materials: STEELS,
-        keys: &["d", "pitch", "plate_l", "width", "t", "apart", "boss_d", "boss_h"],
-        proposed: &[],
-        rows: &[
-            row(
-                "M6 light 1",
-                &[("d", 6.0), ("pitch", 1.0), ("plate_l", 36.0), ("width", 30.0), ("t", 3.0), ("apart", 20.0), ("boss_d", 12.0), ("boss_h", 6.5)],
-                &[],
-            ),
-            row(
-                "M6 light 2",
-                &[("d", 6.0), ("pitch", 1.0), ("plate_l", 42.0), ("width", 30.0), ("t", 3.0), ("apart", 26.0), ("boss_d", 12.0), ("boss_h", 6.5)],
-                &[],
-            ),
-            row(
-                "M6 light 3",
-                &[("d", 6.0), ("pitch", 1.0), ("plate_l", 50.0), ("width", 30.0), ("t", 3.0), ("apart", 33.0), ("boss_d", 12.0), ("boss_h", 6.5)],
-                &[],
-            ),
-            row(
-                "M6 light 4",
-                &[("d", 6.0), ("pitch", 1.0), ("plate_l", 60.0), ("width", 30.0), ("t", 3.0), ("apart", 40.0), ("boss_d", 12.0), ("boss_h", 6.5)],
-                &[],
-            ),
-            row(
-                "M6 light 5",
-                &[("d", 6.0), ("pitch", 1.0), ("plate_l", 71.0), ("width", 30.0), ("t", 3.0), ("apart", 52.0), ("boss_d", 12.0), ("boss_h", 6.5)],
-                &[],
-            ),
-            row(
-                "M6 light 6",
-                &[("d", 6.0), ("pitch", 1.0), ("plate_l", 88.0), ("width", 30.0), ("t", 3.0), ("apart", 66.0), ("boss_d", 12.0), ("boss_h", 6.5)],
-                &[],
-            ),
-            row(
-                "M6 light 7",
-                &[("d", 6.0), ("pitch", 1.0), ("plate_l", 122.0), ("width", 30.0), ("t", 5.0), ("apart", 94.0), ("boss_d", 12.0), ("boss_h", 6.5)],
-                &[],
-            ),
-            row(
-                "M6 light 8",
-                &[("d", 6.0), ("pitch", 1.0), ("plate_l", 148.0), ("width", 30.0), ("t", 5.0), ("apart", 120.0), ("boss_d", 12.0), ("boss_h", 6.5)],
-                &[],
-            ),
-            row(
-                "M10 heavy 1",
-                &[("d", 10.0), ("pitch", 1.5), ("plate_l", 74.0), ("width", 30.0), ("t", 8.0), ("apart", 33.0), ("boss_d", 18.0), ("boss_h", 8.0)],
-                &[],
-            ),
-            row(
-                "M10 heavy 2",
-                &[("d", 10.0), ("pitch", 1.5), ("plate_l", 86.0), ("width", 30.0), ("t", 8.0), ("apart", 45.0), ("boss_d", 18.0), ("boss_h", 8.0)],
-                &[],
-            ),
-            row(
-                "M10 heavy 3",
-                &[("d", 10.0), ("pitch", 1.5), ("plate_l", 100.0), ("width", 30.0), ("t", 8.0), ("apart", 60.0), ("boss_d", 18.0), ("boss_h", 8.0)],
-                &[],
-            ),
-            row(
-                "M12 heavy 4",
-                &[("d", 12.0), ("pitch", 1.75), ("plate_l", 140.0), ("width", 45.0), ("t", 10.0), ("apart", 90.0), ("boss_d", 20.0), ("boss_h", 8.0)],
-                &[],
-            ),
-            row(
-                "M16 heavy 5",
-                &[
-                    ("d", 16.0),
-                    ("pitch", 2.0),
-                    ("plate_l", 180.0),
-                    ("width", 60.0),
-                    ("t", 10.0),
-                    ("apart", 122.0),
-                    ("boss_d", 24.0),
-                    ("boss_h", 12.0),
-                ],
-                &[],
-            ),
-            row(
-                "M20 heavy 6",
-                &[
-                    ("d", 20.0),
-                    ("pitch", 2.5),
-                    ("plate_l", 226.0),
-                    ("width", 80.0),
-                    ("t", 15.0),
-                    ("apart", 168.0),
-                    ("boss_d", 30.0),
-                    ("boss_h", 18.0),
-                ],
-                &[],
-            ),
-            row(
-                "M24 heavy 7",
-                &[
-                    ("d", 24.0),
-                    ("pitch", 3.0),
-                    ("plate_l", 270.0),
-                    ("width", 90.0),
-                    ("t", 15.0),
-                    ("apart", 205.0),
-                    ("boss_d", 35.0),
-                    ("boss_h", 21.0),
-                ],
-                &[],
-            ),
-            row(
-                "M30 heavy 8",
-                &[
-                    ("d", 30.0),
-                    ("pitch", 3.5),
-                    ("plate_l", 340.0),
-                    ("width", 120.0),
-                    ("t", 25.0),
-                    ("apart", 265.0),
-                    ("boss_d", 45.0),
-                    ("boss_h", 21.0),
-                ],
-                &[],
-            ),
-            row(
-                "M30 heavy 9",
-                &[
-                    ("d", 30.0),
-                    ("pitch", 3.5),
-                    ("plate_l", 520.0),
-                    ("width", 160.0),
-                    ("t", 30.0),
-                    ("apart", 395.0),
-                    ("boss_d", 50.0),
-                    ("boss_h", 38.0),
-                ],
-                &[],
-            ),
-            row(
-                "M30 heavy 10",
-                &[
-                    ("d", 30.0),
-                    ("pitch", 3.5),
-                    ("plate_l", 680.0),
-                    ("width", 180.0),
-                    ("t", 30.0),
-                    ("apart", 534.0),
-                    ("boss_d", 50.0),
-                    ("boss_h", 38.0),
-                ],
-                &[],
-            ),
-        ],
-    },
-    // Square: its weights say so. That its four threads go right through and its corners' radius are proposed.
-    WeldKind {
-        id: "plate_threaded",
-        name: "Threaded Weld Plate",
-        label: "Weld plate with four threads",
-        standard: "",
-        source: "maker's catalogue",
-        one_maker: true,
-        group: Group::Plate,
-        what: What::Stud,
-        processes: &["135"],
-        materials: &["Stainless Steel"],
-        keys: &["d", "pitch", "width", "t", "holes_apart", "corner_r"],
-        proposed: &["corner_r"],
-        rows: &[
-            row("150 M10", &[("d", 10.0), ("pitch", 1.5), ("width", 150.0), ("t", 20.0), ("holes_apart", 100.0), ("corner_r", 10.0)], &[]),
-            row("200 M10", &[("d", 10.0), ("pitch", 1.5), ("width", 200.0), ("t", 20.0), ("holes_apart", 125.0), ("corner_r", 10.0)], &[]),
-            row("200 M10 wide", &[("d", 10.0), ("pitch", 1.5), ("width", 200.0), ("t", 20.0), ("holes_apart", 150.0), ("corner_r", 10.0)], &[]),
-            row("250 M10", &[("d", 10.0), ("pitch", 1.5), ("width", 250.0), ("t", 20.0), ("holes_apart", 200.0), ("corner_r", 10.0)], &[]),
-            row("300 M12", &[("d", 12.0), ("pitch", 1.75), ("width", 300.0), ("t", 20.0), ("holes_apart", 250.0), ("corner_r", 10.0)], &[]),
-        ],
-    },
 ];
 
 #[cfg(test)]
@@ -1194,11 +1063,11 @@ mod tests {
         r.dims.iter().find(|(name, _)| *name == key).unwrap().1
     }
 
-    /// Thirty kinds; each size once, with all its kind's keys (but a screw's `under`, which says how it stands, and the pilot a corner nut M5
+    /// Twenty-nine kinds; each size once, with all its kind's keys (but a screw's `under`, which says how it stands, and the pilot a corner nut M5
     /// does not have), every figure above zero, its lengths rising.
     #[test]
     fn weld_on_small_tables_are_whole_w904() {
-        assert_eq!(KINDS.len(), 30);
+        assert_eq!(KINDS.len(), 29);
         for k in KINDS {
             assert!(k.proposed.iter().all(|p| k.keys.contains(p) || *p == "len"), "{}", k.id);
             for (j, r) in k.rows.iter().enumerate() {
@@ -1219,14 +1088,13 @@ mod tests {
         assert_eq!(dim("nut_flanged", "M8", "flange_d"), 22.5);
         assert_eq!((dim("nut_flanged", "M8x1", "flange_d"), dim("nut_flanged", "M8x1", "pitch")), (22.5, 1.0));
         assert_eq!((dim("nut_closed", "M8", "height"), dim("boss_blind", "M12 50x50", "bore_l")), (25.0, 30.0));
-        assert_eq!((dim("plate_clamp", "M10 heavy 1", "apart"), dim("plate_clamp", "M10 heavy 1", "plate_l")), (33.0, 74.0));
         assert!((dim("pin_t", "5x10", "under") + dim("pin_t", "5x10", "head_h") - 10.0).abs() < 1e-9);
-        assert_eq!(dim("earth_flange", "M8x22 disc 14", "foot"), 9.6);
+        assert_eq!(dim("earth_flange", "M8x22 disc 14", "foot"), 9.0);
         assert_eq!(dim("nut_hexagon", "M14", "pilot_h"), 1.8);
         // the thread of a corner nut M8 is 15.9 from its corner, 25.4 - 15.9 = 9.5 from its end
         assert!((dim("nut_angle", "M8", "hole_at") - 9.5).abs() < 1e-9);
         assert_eq!((dim("nut_tab_double", "M12", "width"), dim("nut_rect", "M12", "plate_l")), (19.4, 28.5));
-        assert_eq!((dim("plate_threaded", "200 M10 wide", "holes_apart"), dim("nut_barrel_round", "M10", "height")), (150.0, 12.7));
+        assert_eq!(dim("nut_barrel_round", "M10", "height"), 12.7);
     }
 
     /// DIN 34817: M5 to M14 with heads twice as wide as their threads, M8 3 high; seven lengths each, which no source gives.

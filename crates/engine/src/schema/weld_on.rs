@@ -80,6 +80,9 @@ pub struct WeldPartPlaceParams {
     /// The part's length, mm (default: the listed one nearest 2.5 diameters).
     #[serde(default)]
     pub length: Option<f64>,
+    /// How its metric thread is made: cosmetic (noted on its face, the default) or modeled (cut into it, which takes seconds).
+    #[serde(default)]
+    pub thread: Option<String>,
     /// Points on flat faces, on sketch points or on the rims or walls of holes. Exactly one with `layout`.
     #[schemars(length(min = 1, max = 1000))]
     pub at: Vec<Point3>,
@@ -134,6 +137,9 @@ pub struct WeldPartEditParams {
     /// The new length, mm.
     #[serde(default)]
     pub length: Option<f64>,
+    /// The thread cosmetic or modeled (default: as it is).
+    #[serde(default)]
+    pub thread: Option<String>,
     /// The new welding process, ISO 4063.
     #[serde(default)]
     pub process: Option<String>,

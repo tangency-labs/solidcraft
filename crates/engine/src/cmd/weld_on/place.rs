@@ -190,7 +190,7 @@ fn place_in(s: &mut Session, p: &Value) -> Result<Value> {
         record.at = at.iter().copied().map(Into::into).collect();
     }
     let mut insert = json!({"family": k.id, "material": material});
-    for key in ["size", "typed", "length", "name"] {
+    for key in ["size", "typed", "length", "thread", "name"] {
         if let Some(v) = given(p, key) {
             insert[key] = v.clone();
         }
@@ -214,6 +214,7 @@ fn place_in(s: &mut Session, p: &Value) -> Result<Value> {
     let placed = keep::relay(s, comp, &seats)?;
     let reply = weld(s, comp, &seats, None, placed, left_out, notes)?;
     show_symbol(s, comp, symbol);
+    keep::into_folder(s, comp, None)?;
     Ok(reply)
 }
 
@@ -303,7 +304,7 @@ fn split(s: &mut Session, comp: u64, out: &BTreeSet<u64>) -> Result<u64> {
     let weld = keep::weld_of(s, comp).ok_or_else(unwelded)?;
     let mut set = s.doc.welds.iter().find(|w| w.id == weld).cloned().ok_or_else(unwelded)?;
     let (own, rest): (Vec<_>, Vec<_>) = keep::seats_of(s, comp, weld).into_iter().partition(|(occurrence, _)| out.contains(occurrence));
-    let left = rest.len();
+    let (left, folder) = (rest.len(), keep::folder_of(s, comp));
     let own: Vec<Seat> = own.into_iter().map(|(_, seat)| seat.ok_or_else(unwelded)).collect::<Result<_>>()?;
     let rest: Vec<Seat> = rest.into_iter().filter_map(|(_, seat)| seat).collect();
 
@@ -352,6 +353,10 @@ fn split(s: &mut Session, comp: u64, out: &BTreeSet<u64>) -> Result<u64> {
         record.weld = Some(id);
     }
     super::weld::lay(s, new, &own, k, &m, Some(id))?;
+    if folder.is_some() {
+        keep::into_folder(s, comp, folder)?;
+        keep::into_folder(s, new, None)?;
+    }
     s.refresh();
     Ok(new)
 }
@@ -382,6 +387,7 @@ fn edit_in(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(EDIT, "that component is not a weld-on part (weld.part.place)"));
     };
     // What the design has now, read before anything is built again.
+    let folder = keep::folder_of(s, comp);
     let replace = keep::weld_of(s, comp);
     let origins = keep::origins(s, comp);
     let laid = keep::laid(s, comp);
@@ -414,7 +420,8 @@ fn edit_in(s: &mut Session, p: &Value) -> Result<Value> {
         (Some(new), Some(was)) => new.size == was.size,
         _ => size == was_size,
     });
-    let resized = size.is_some() || retyped.is_some() || length.is_some();
+    let cut = given(p, "thread");
+    let resized = size.is_some() || retyped.is_some() || length.is_some() || cut.is_some();
     // What was typed for another size is gone with it; a new length stands in for a typed one.
     let typed = retyped.unwrap_or_else(|| {
         let mut typed = if same_size { old.typed.clone() } else { Dims::new() };
@@ -431,6 +438,9 @@ fn edit_in(s: &mut Session, p: &Value) -> Result<Value> {
         }
         if let Some(length) = length {
             resize["length"] = json!(length);
+        }
+        if let Some(cut) = cut {
+            resize["thread"] = cut.clone();
         }
         parts::resize(s, &resize)?;
     }
@@ -478,6 +488,10 @@ fn edit_in(s: &mut Session, p: &Value) -> Result<Value> {
     notes.extend(told);
     let reply = weld(s, comp, &seats, replace, placed, left_out, notes)?;
     show_symbol(s, comp, symbol);
+    // (one the user has ungrouped stays so)
+    if folder.is_some() {
+        keep::into_folder(s, comp, folder)?;
+    }
     Ok(reply)
 }
 

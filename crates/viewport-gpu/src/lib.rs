@@ -722,6 +722,33 @@ fn push_curve(data: &mut Vec<f32>, c: &PlanCurve<'_>) -> Result<(u32, u32)> {
     Ok((knots, ctrl))
 }
 
+/// How many times its own size a surface may lie from the origin before it is packed about a point of its own.
+const FAR: f64 = 16.0;
+
+/// The point to give the control points `ctrl` about, exact in f32, where they lie [`FAR`] from the origin for their size. In f32 a tangent
+/// is the difference of numbers as large as the coordinates: 13 m out it is wrong by a micrometre, which near the tip of a small cone is
+/// more than the tangent itself. The point lies outside the surface, so that a pole is never at zero, where the shader's test of one is
+/// relative to its coordinates.
+fn near_point(ctrl: &[[f64; 4]]) -> Option<[f64; 3]> {
+    let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+    for [x, y, z, w] in ctrl {
+        if !(*w > 0.0) {
+            return None;
+        }
+        for ((lo, hi), c) in lo.iter_mut().zip(&mut hi).zip([x, y, z]) {
+            (*lo, *hi) = (lo.min(c / w), hi.max(c / w));
+        }
+    }
+    let size = lo.iter().zip(&hi).map(|(lo, hi)| hi - lo).fold(0.0, f64::max);
+    let far = lo.iter().chain(&hi).map(|c| c.abs()).fold(0.0, f64::max);
+    (size > 0.0 && far.is_finite() && far > FAR * size).then(|| lo.map(|c| f64::from((c - size) as f32)))
+}
+
+/// The homogeneous control points `ctrl` about the point `o`.
+fn about(ctrl: &[[f64; 4]], [ox, oy, oz]: [f64; 3]) -> Vec<[f64; 4]> {
+    ctrl.iter().map(|[x, y, z, w]| [x - ox * w, y - oy * w, z - oz * w, *w]).collect()
+}
+
 /// Several plans as one: their surfaces one after another, each face's surface index offset by
 /// the surfaces of the plans before it.
 fn pack(plans: &[&dyn DisplayPlan]) -> Result<PackedPlans> {
@@ -749,12 +776,26 @@ fn pack(plans: &[&dyn DisplayPlan]) -> Result<PackedPlans> {
                 head[6] = word(data.len())?;
                 data.extend(knots[1].iter().map(|k| *k as f32));
                 head[7] = word(data.len())?;
-                data.extend(ctrl.iter().flat_map(|h| h.map(|x| x as f32)));
+                match near_point(ctrl) {
+                    Some(o) => {
+                        data.extend(about(ctrl, o).iter().flat_map(|h| h.map(|x| x as f32)));
+                        head[8] = word(data.len())?;
+                        data.extend(o.map(|x| x as f32));
+                    }
+                    None => data.extend(ctrl.iter().flat_map(|h| h.map(|x| x as f32))),
+                }
             }
             PlanSurface::Revolved { profile, origin, axis, transform, swap } => {
                 head[0] = 2;
                 head[1] = word(profile.degree)?;
                 head[3] = word(profile.ctrl.len())?;
+                // (one drawn far from the origin turns about its own axis point, put back by the transform)
+                let own = near_point(profile.ctrl).map(|_| about(profile.ctrl, [origin.x, origin.y, origin.z]));
+                let (origin, transform) = match own {
+                    Some(_) => (Vec3::ZERO, transform.map(|[a, b, c, t]| [a, b, c, a * origin.x + b * origin.y + c * origin.z + t])),
+                    None => (origin, transform),
+                };
+                let profile = PlanCurve { degree: profile.degree, knots: profile.knots, ctrl: own.as_deref().unwrap_or(profile.ctrl) };
                 let (k, c) = push_curve(&mut data, &profile)?;
                 head[5] = k;
                 head[7] = c;

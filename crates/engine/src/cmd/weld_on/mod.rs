@@ -1,4 +1,4 @@
-//! Weld-on parts: studs, weld nuts and screws, earthing parts, pins, bosses and plates, each placed together with its weld.
+//! Weld-on parts: studs, weld nuts and screws, earth tabs and pins, each placed together with its weld.
 //!
 //! The part is a standard part, its weld one ordinary weld record round the feet of all its placements.
 //! Part frame: z = 0 on the plate, +z away from it.
@@ -12,6 +12,7 @@ use crate::schema::weld_on::{WeldPartEditParams, WeldPartLibrary, WeldPartLibrar
 use crate::schema::{TypedContract, output_schema_for};
 
 pub(crate) mod build;
+pub(crate) mod detail;
 pub(crate) mod keep;
 pub(crate) mod library;
 pub(crate) mod outline;
@@ -36,13 +37,13 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("weld_part")
         .contract(&PLACE)
         .output(output_schema_for::<WeldPartPlaced>)
-        .params("kind: as weld.part.library lists it; size? or typed?: {key: mm} (both: the size with these dimensions changed); length?: mm; at: [[x,y,z], ...] on a flat face, for a stud or pin on a round one too (tube, bar), a sketch point on a face, a hole's rim or wall; layout?: \"single\" | {row: {count, pitch, along?}} | {grid: {count: [a,b], pitch: [p,q], along?}} | {circle: {count, diameter, start_deg?}} (along: [x,y,z], default: the face's longest straight edge; on a round face along it, or across for a row round it, its pitch measured on the face), with exactly one at: the first part of a row or grid, the middle of a circle; thread_name?: an inch or other thread's name, with typed and no size; process?: ISO 4063 number; material?: one of the kind's materials (default the first), a metal of the design, or a new name, made like material_like? (one of the kind's); symbol?: bool (default true; false: built without its weld symbol); sketch?: true (each bare place on a flat face gets a point, with dimensions to the plate's edges, in one sketch on that face that all weld-on parts share, and the part follows it; a hole's rim, a round face and a sketch point need none) | the id or name of the sketch to put the points in (default false: no sketch); name? → component, occurrences, joints, weld, number, left_out: [{place, why}], notes; one component and one weld, one undo step"),
+        .params("kind: as weld.part.library lists it; size? or typed?: {key: mm} (both: the size with these dimensions changed); length?: mm; thread?: cosmetic (default) | modeled (cut into the part, which takes seconds); at: [[x,y,z], ...] on a flat face, for a stud or pin on a round one too (tube, bar), a sketch point on a face, a hole's rim or wall; layout?: \"single\" | {row: {count, pitch, along?}} | {grid: {count: [a,b], pitch: [p,q], along?}} | {circle: {count, diameter, start_deg?}} (along: [x,y,z], default: the face's longest straight edge; on a round face along it, or across for a row round it, its pitch measured on the face), with exactly one at: the first part of a row or grid, the middle of a circle; thread_name?: an inch or other thread's name, with typed and no size; process?: ISO 4063 number; material?: one of the kind's materials (default the first), a metal of the design, or a new name, made like material_like? (one of the kind's); symbol?: bool (default true; false: built without its weld symbol); sketch?: true (each bare place on a flat face gets a point, with dimensions to the plate's edges, in one sketch on that face that all weld-on parts share, and the part follows it; a hole's rim, a round face and a sketch point need none) | the id or name of the sketch to put the points in (default false: no sketch); name? → component, occurrences, joints, weld, number, left_out: [{place, why}], notes; one component and one weld, one undo step"),
     CommandSpec::new("weld.part.edit", "Edit Weld-on Part", crate::checked!("weld.part.edit", place::edit))
         .begins_edit()
         .icon("weld_part")
         .contract(&EDIT)
         .output(output_schema_for::<WeldPartPlaced>)
-        .params("component: id|name of a weld-on part; occurrences?: [id, ...], some of its placements: they become a part of their own with its own weld, and the change is made to it (component in the reply); any of size, typed, thread_name, length, process, material, material_like, symbol, layout, as weld.part.place takes them (layout \"single\": back to one part) → the same reply; its weld keeps its id and number, and a deleted weld is made again"),
+        .params("component: id|name of a weld-on part; occurrences?: [id, ...], some of its placements: they become a part of their own with its own weld, and the change is made to it (component in the reply); any of size, typed, thread_name, length, thread, process, material, material_like, symbol, layout, as weld.part.place takes them (layout \"single\": back to one part) → the same reply; its weld keeps its id and number, and a deleted weld is made again"),
     CommandSpec::new("weld.part.library", "Weld-on Parts Library", crate::checked!("weld.part.library", library::library))
         .icon("library")
         .noundo()
@@ -60,11 +61,8 @@ pub(crate) type Dims = BTreeMap<String, f64>;
 pub(crate) enum Group {
     Stud,
     Nut,
-    Screw,
     Earthing,
     Pin,
-    Boss,
-    Plate,
 }
 
 /// What the part is to its weld and symbol.
@@ -142,8 +140,6 @@ pub(crate) enum Solid {
     Oval { flange: [f64; 3], od: f64, h: f64, bore: f64 },
     /// A bent earth tab.
     Tab(build::Tab),
-    /// A flat bar on its end, or a plate with bosses.
-    Block(build::Block),
     /// A flat plate threaded right through.
     Slab(build::Slab),
 }
@@ -165,6 +161,8 @@ pub(crate) struct Made {
     pub foot: f64,
     /// Its length, where it has one.
     pub len: Option<f64>,
+    /// Its chamfers, rounded rims and countersinks.
+    pub detail: detail::Detail,
 }
 
 /// One place a part is put.
@@ -198,10 +196,10 @@ pub(crate) fn kind(id: &str) -> Option<&'static WeldKind> {
     kinds().find(|k| k.id.eq_ignore_ascii_case(id.trim()))
 }
 
-/// The length a size opens with: its own, else the listed one nearest 2.5 d, as for the standard screws, or 2.5 times a flat bar's width.
+/// The length a size opens with: its own, else the listed one nearest 2.5 d, as for the standard screws.
 pub(crate) fn default_length(row: &Row) -> Option<f64> {
     let dim = |key: &str| row.dims.iter().find(|(k, _)| *k == key).map(|(_, v)| *v);
-    let near = dim("d").or_else(|| dim("width")).unwrap_or(0.0) * 2.5;
+    let near = dim("d").unwrap_or(0.0) * 2.5;
     dim("len").or_else(|| row.lengths.iter().copied().min_by(|a: &f64, b: &f64| (a - near).abs().total_cmp(&(b - near).abs())))
 }
 

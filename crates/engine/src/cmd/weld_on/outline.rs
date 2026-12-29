@@ -13,7 +13,7 @@ use solidcraft_doc::weld_stud::{StudProcess, proposed_collar};
 use solidcraft_doc::{IDENTITY, Mat, ModelState, apply_point, apply_vector, mat_inverse};
 use solidcraft_kernel::threads as kernel_threads;
 
-use super::build::{Block, Ends, Slab, Tab};
+use super::build::{Ends, Slab, Tab};
 use super::{Dims, Made, Solid, WeldKind, What, build, seat, weld};
 
 /// Two sizes closer than this are one, mm.
@@ -196,7 +196,6 @@ fn side_view(k: &WeldKind, d: &Dims, m: &Made, thread_name: Option<&str>) -> Wel
             side_of_nut(&mut v, m, [("od", true), ("flange_l", false)], [*od, *h, *bore], 0, Some([*long, *high]), None);
         }
         Solid::Tab(tab) => side_of_tab(&mut v, m, tab),
-        Solid::Block(block) => side_of_block(&mut v, m, block),
         Solid::Slab(slab) => side_of_slab(&mut v, k, m, slab),
     }
     // (a coarse thread for plastic has no core or pitch in any source: slanted strokes stand for it)
@@ -204,6 +203,14 @@ fn side_view(k: &WeldKind, d: &Dims, m: &Made, thread_name: Option<&str>) -> Wel
         let step = dia / 3.0;
         let strokes = (1..60).map(|i| foot + step * f64::from(i)).take_while(|z| z + step < high);
         v.out.lines.extend(strokes.map(|z| [[-dia / 2.0, z], [dia / 2.0, z + step]]));
+    }
+    // (paint grooves lean 9 degrees; how wide and deep they are no maker prints: two strokes stand for them)
+    if let ("stud_paint" | "earth_paint", Some(dia), Some(high)) = (k.id, d.get("d"), m.len) {
+        let low = d.get("foot_h").unwrap_or(&0.0) + d.get("flange_h").unwrap_or(&0.0);
+        v.out.lines.extend([-0.35, 0.05].map(|at| {
+            let run = (0.158 * (high - low)).min((0.5 - at) * dia);
+            [[at * dia, low], [at * dia + run, low + run / 0.158]]
+        }));
     }
     if let Some((dia, pitch)) = m.thread {
         let name = thread_name.map(str::to_owned).or_else(|| kernel_threads::write_size(ThreadItem::IsoMetricCoarse, dia, pitch).ok());
@@ -215,8 +222,7 @@ fn side_view(k: &WeldKind, d: &Dims, m: &Made, thread_name: Option<&str>) -> Wel
     let ([left, right], [low, high]) = (v.span(0), v.span(1));
     // (where a tab bends up it has no weld outside)
     let (foot, bends) = match &m.solid {
-        Solid::Tab(tab) => (tab.foot, [tab.both, true]),
-        Solid::Block(block) => ([-block.size[0] / 2.0, block.size[0] / 2.0], [false; 2]),
+        Solid::Tab(tab) if tab.disc.is_none() => (tab.foot, [tab.both, true]),
         Solid::Slab(slab) => (ends_of(slab), [false; 2]),
         _ => ([-m.foot / 2.0, m.foot / 2.0], [false; 2]),
     };
@@ -234,7 +240,7 @@ fn side_view(k: &WeldKind, d: &Dims, m: &Made, thread_name: Option<&str>) -> Wel
         Solid::Prism { bore, pilot, .. } => pilot.map_or(*bore, |p| p[0]) / 2.0,
         Solid::Oval { bore, .. } => bore / 2.0,
         Solid::Slab(slab) if k.what == What::Nut => slab.pilot.map_or(slab.bore, |p| p[0]) / 2.0,
-        Solid::Tab(_) | Solid::Block(_) | Solid::Slab(_) => 0.0,
+        Solid::Tab(_) | Solid::Slab(_) => 0.0,
     };
     let sink = if k.what == What::Nut { -low } else { 0.0 };
     let (half, thick) = ((1.6 * right.max(-left)).max(0.35 * size), (0.15 * size).max(1.5 * sink));
@@ -242,28 +248,10 @@ fn side_view(k: &WeldKind, d: &Dims, m: &Made, thread_name: Option<&str>) -> Wel
     let plates = plates.into_iter().map(|x| (WeldPartInk::Plate, rect(x, [-thick, 0.0])));
     v.out.pieces.splice(0..0, plates);
     v.out.top = top_view(m, ring, half);
-    match (k.id, d.get("d"), m.len.zip(d.get("head_h"))) {
-        ("nut_hexagon_lock", ..) => squeezed(&mut v.out.top),
-        ("pin_cup_insulated", Some(dia), Some((len, head))) => insulated(&mut v.out, *dia, len - head),
-        _ => {}
+    if let ("pin_cup_insulated", Some(dia), Some((len, head))) = (k.id, d.get("d"), m.len.zip(d.get("head_h"))) {
+        insulated(&mut v.out, *dia, len - head);
     }
     v.finish()
-}
-
-/// The thread of a locking nut from above: pressed in at three places. How much is in no source, so it is a sign of it, larger than life;
-/// the solid has the round bore.
-fn squeezed(top: &mut WeldPartTop) {
-    const IN: f64 = 0.72;
-    // (the plate seen through the bore is drawn last)
-    let Some((WeldPartInk::Plate, bore)) = top.pieces.last_mut() else { return };
-    let ways = corners([0.0; 2], 1.0, 3, 90.0);
-    for p in bore {
-        let far = cad_geom::det::hypot(p[0], p[1]);
-        let out = ways.iter().map(|way| p[0] * way[0] + p[1] * way[1]).fold(0.0, f64::max);
-        if out > IN * far {
-            *p = p.map(|x| x * IN * far / out);
-        }
-    }
 }
 
 /// The insulation of a cup head pin: a sleeve on the upper half of its shank and paper under the head, which begins at `under`. Makers name
@@ -401,14 +389,14 @@ fn tab_pieces(tab: &Tab) -> Vec<Vec<([f64; 2], f64)>> {
     const BEND: u32 = 6;
     let (t, long, from) = (tab.t, tab.long, tab.long - tab.tab_l);
     let bar = |side: Vec<[f64; 2]>, wide: f64| -> Vec<([f64; 2], f64)> { side.into_iter().map(|p| (p, wide)).collect() };
-    let mut out = vec![bar(rect(tab.foot, [0.0, t]), tab.wide)];
+    let (low, mut out) = (tab.lift(), vec![bar(rect(tab.foot, [tab.lift(), tab.lift() + t]), tab.wide)]);
     let whole = if tab.leaning { std::f64::consts::FRAC_PI_4 } else { std::f64::consts::FRAC_PI_2 };
     for &way in tab.ways() {
         let end = tab.foot[usize::from(way > 0.0)];
         // (a point of the bend, `turn` of its parts from the foot, on its outside or its inside)
         let on = |turn: u32, radius: f64| {
             let (sin, cos) = (whole * f64::from(turn) / f64::from(BEND)).det_sin_cos();
-            [end + way * radius * sin, tab.bend() - radius * cos]
+            [end + way * radius * sin, low + tab.bend() - radius * cos]
         };
         out.extend((0..BEND).map(|i| bar(vec![on(i, tab.bend()), on(i + 1, tab.bend()), on(i + 1, tab.r), on(i, tab.r)], tab.wide)));
         let across = |along: f64| [tab.blade(way, along, 0.0), tab.blade(way, along, t)];
@@ -437,7 +425,13 @@ fn tab_pilot(tab: &Tab) -> Option<([f64; 2], [f64; 2], f64)> {
 fn side_of_tab(v: &mut Drawing, m: &Made, tab: &Tab) {
     let pieces = tab_pieces(tab).into_iter().map(|piece| piece.into_iter().map(|(p, _)| p).collect());
     v.out.pieces.extend(pieces.map(|piece| (WeldPartInk::Part, piece)));
-    let (t, long) = (tab.t, tab.long);
+    let (t, long, low) = (tab.t, tab.long, tab.lift());
+    if let (Some([wide, high]), Some(on_plate)) = (tab.disc, tab.on_plate()) {
+        let [r, foot] = [wide / 2.0, on_plate / 2.0];
+        v.out.pieces.push((WeldPartInk::Part, vec![[-foot, 0.0], [foot, 0.0], [r, high], [-r, high]]));
+        v.wide(Place::Below, "flange_d", [-r, r], 0.0, true);
+        v.high("flange_h", tab.foot[1], [0.0, high]);
+    }
     for &way in tab.ways() {
         let across = |along: f64| [tab.blade(way, along, 0.0), tab.blade(way, along, t)];
         if tab.tab_w < tab.wide - SAME {
@@ -454,14 +448,14 @@ fn side_of_tab(v: &mut Drawing, m: &Made, tab: &Tab) {
     if tab.leaning {
         // (its blade is told by its height: no dimension here runs aslant)
         v.wide(Place::Below, "foot_l", [left, right], 0.0, false);
-        v.high("t", right, [0.0, t]);
-        v.high("height", tab.blade(1.0, long, 0.0)[0], [0.0, high]);
+        v.high("t", right, [low, low + t]);
+        v.high("height", tab.blade(1.0, long, 0.0)[0], [low, high]);
         return;
     }
     let end = right + bend;
     v.wide(Place::Below, "foot_l", [if tab.both { left - bend } else { left }, end], 0.0, false);
     v.wide(Place::Above, "t", [end - t, end], high, false);
-    v.high("height", end, [0.0, high]);
+    v.high("height", end, [low, high]);
     if let Some([_, at]) = tab.hole {
         v.high("hole_at", end, [high - at, high]);
     }
@@ -500,91 +494,14 @@ fn side_of_slab(v: &mut Drawing, k: &WeldKind, m: &Made, slab: &Slab) {
         v.high("pilot_h", wide / 2.0, [-deep, 0.0]);
     }
     let r = slab.bore / 2.0;
-    let mut at: Vec<f64> = slab.at.iter().map(|p| p[0]).collect();
-    at.sort_by(f64::total_cmp);
-    // (threads behind one another are seen as one)
-    at.dedup_by(|a, b| (*a - *b).abs() < SAME);
     let core = m.thread.map(|(dia, pitch)| dia / 2.0 - DEEP[1] * pitch);
-    for middle in &at {
-        let sides = [Some(r), core].into_iter().flatten().flat_map(|r| both_sides(r, [low, high]));
-        v.out.hidden.extend(sides.map(|line| line.map(|[x, z]| [middle + x, z])));
-    }
-    let (Some(first), Some(last)) = (at.first(), at.last()) else { return };
-    v.wide(Place::Above, "d", [last - r, last + r], high, true);
-    if last > first {
-        v.wide(Place::Above, "holes_apart", [*first, *last], high, false);
-    }
+    v.out.hidden.extend([Some(r), core].into_iter().flatten().flat_map(|r| both_sides(r, [low, high])));
+    v.wide(Place::Above, "d", [-r, r], high, true);
     if slab.ends == Ends::Arcs {
         v.wide(Place::Above, "hole_at", [x[0], 0.0], high, false);
     }
     v.wide(Place::Below, if k.what == What::Nut { "plate_l" } else { "width" }, x, 0.0, false);
     v.high("t", x[1], [0.0, high]);
-}
-
-/// The convex pieces of a block from the side: one, or that below its slit and one on each side of it, or those round its slot.
-fn block_pieces(block: &Block) -> Vec<Vec<[f64; 2]>> {
-    let [long, _, high] = block.size;
-    let x = long / 2.0;
-    match block.slit {
-        Some([open, deep]) => {
-            let (half, from) = (open / 2.0, high - deep);
-            vec![rect([-x, x], [0.0, from]), rect([-x, -half], [from, high]), rect([half, x], [from, high])]
-        }
-        None => match &block.slot {
-            Some(slot) => {
-                let (half, [from, low, up, to]) = (slot.wide / 2.0, slot.levels(high));
-                vec![
-                    rect([-x, x], [0.0, from]),
-                    rect([-x, -half], [from, to]),
-                    rect([half, x], [from, low]),
-                    rect([half, x], [up, to]),
-                    rect([-x, x], [to, high]),
-                ]
-            }
-            None => vec![rect([-x, x], [0.0, high])],
-        },
-    }
-}
-
-fn side_of_block(v: &mut Drawing, m: &Made, block: &Block) {
-    let ([long, _, high], x) = (block.size, block.size[0] / 2.0);
-    v.out.pieces.extend(block_pieces(block).into_iter().map(|piece| (WeldPartInk::Part, piece)));
-    if let Some([open, deep]) = block.slit {
-        v.wide(Place::Above, "slit", [-open / 2.0, open / 2.0], high, false);
-        v.high("slit_l", x, [high - deep, high]);
-    }
-    if let Some([hole, at]) = block.hole {
-        v.out.lines.extend(closed(&round([0.0, high - at], hole / 2.0)));
-        v.wide(Place::Above, "hole", [-hole / 2.0, hole / 2.0], high, true);
-        v.high("hole_at", x, [high - at, high]);
-    }
-    if let Some(slot) = &block.slot {
-        let [from, low, up, to] = slot.levels(high);
-        v.wide(Place::Above, "slot_w", [-slot.wide / 2.0, slot.wide / 2.0], high, false);
-        v.high("slot_h", x, [from, to]);
-        v.high("slot_at", x, [from, high]);
-        v.high("mouth", x, [low, up]);
-    }
-    let Some(bosses) = &block.bosses else {
-        v.wide(Place::Below, "width", [-x, x], 0.0, false);
-        v.high("len", x, [0.0, m.len.unwrap_or(high)]);
-        return;
-    };
-    let (r, top) = (bosses.wide / 2.0, high + bosses.high);
-    let thread = m.thread.map(|(dia, pitch)| dia / 2.0 - DEEP[1] * pitch);
-    for at in bosses.at {
-        v.out.pieces.push((WeldPartInk::Part, rect([at - r, at + r], [high, top])));
-        v.out.lines.push([[at - r, high], [at + r, high]]);
-        let sides = [Some(bosses.bore / 2.0), thread].into_iter().flatten().flat_map(|r| both_sides(r, [0.0, top]));
-        v.out.hidden.extend(sides.map(|line| line.map(|[x, z]| [at + x, z])));
-    }
-    let [first, last] = bosses.at;
-    v.wide(Place::Above, "d", [last - bosses.bore / 2.0, last + bosses.bore / 2.0], top, true);
-    v.wide(Place::Above, "boss_d", [last - r, last + r], top, true);
-    v.wide(Place::Above, "apart", [first, last], top, false);
-    v.wide(Place::Below, "plate_l", [-long / 2.0, long / 2.0], 0.0, false);
-    v.high("t", x, [0.0, high]);
-    v.high("boss_h", last + r, [high, top]);
 }
 
 /// A circle about `middle`.
@@ -637,13 +554,12 @@ fn top_view(m: &Made, ring: Option<f64>, half: f64) -> WeldPartTop {
         let grown = |x: [f64; 2], wide: f64| rect(x, [-wide / 2.0 - ring, wide / 2.0 + ring]);
         let weld = match &m.solid {
             // (none where it bends up)
-            Solid::Tab(tab) => grown([if tab.both { tab.foot[0] } else { tab.foot[0] - ring }, tab.foot[1]], tab.wide),
-            Solid::Block(Block { size: [long, wide, _], .. }) => grown([-long / 2.0 - ring, long / 2.0 + ring], *wide),
+            Solid::Tab(tab) if tab.disc.is_none() => grown([if tab.both { tab.foot[0] } else { tab.foot[0] - ring }, tab.foot[1]], tab.wide),
             Solid::Slab(slab) => {
                 let [from, to] = ends_of(slab);
                 grown([from - ring, to + ring], slab.size[1])
             }
-            Solid::Turned { .. } | Solid::Prism { .. } | Solid::Oval { .. } => round([0.0; 2], m.foot / 2.0 + ring),
+            Solid::Turned { .. } | Solid::Prism { .. } | Solid::Oval { .. } | Solid::Tab(_) => round([0.0; 2], m.foot / 2.0 + ring),
         };
         top.pieces.push((WeldPartInk::Weld, weld));
     }
@@ -672,11 +588,10 @@ fn top_view(m: &Made, ring: Option<f64>, half: f64) -> WeldPartTop {
             top.bore(m, [0.0; 2], *bore, true);
         }
         Solid::Tab(tab) => top_of_tab(&mut top, tab),
-        Solid::Block(block) => top_of_block(&mut top, m, block),
         Solid::Slab(slab) => {
             top.part(slab_outline(slab));
             top.hidden.extend(slab.pilot.into_iter().flat_map(|[wide, _]| closed(&round([0.0; 2], wide / 2.0))));
-            slab.at.iter().for_each(|at| top.bore(m, *at, slab.bore, true));
+            top.bore(m, [0.0; 2], slab.bore, true);
         }
     }
     top
@@ -731,6 +646,9 @@ fn top_of_tab(top: &mut WeldPartTop, tab: &Tab) {
         let sides: Vec<[f64; 2]> = piece.into_iter().flat_map(|([x, _], wide)| [[x, -wide / 2.0], [x, wide / 2.0]]).collect();
         top.part(cad_geom::point_layout::convex_round(&sides));
     }
+    if let Some([wide, _]) = tab.disc {
+        top.hidden.extend(closed(&round([0.0; 2], wide / 2.0)));
+    }
     let over = |x: f64, wide: f64| [[x, -wide / 2.0], [x, wide / 2.0]];
     let (t, long, end) = (tab.t, tab.long, tab.tab_w - 2.0 * tab.tip);
     if let Some((x, _, wide)) = tab_pilot(tab) {
@@ -756,21 +674,6 @@ fn top_of_tab(top: &mut WeldPartTop, tab: &Tab) {
             let steps = [tab.tab_w, end].into_iter().filter(|wide| *wide < tab.wide - SAME);
             top.lines.extend(steps.flat_map(down));
             top.hidden.extend(tab.hole.into_iter().flat_map(|[hole, _]| down(hole)));
-        }
-    }
-}
-
-fn top_of_block(top: &mut WeldPartTop, m: &Made, block: &Block) {
-    let [long, wide, _] = block.size;
-    top.part(rect([-long / 2.0, long / 2.0], [-wide / 2.0, wide / 2.0]));
-    let ends = [-wide / 2.0, wide / 2.0];
-    top.lines.extend(block.slit.into_iter().flat_map(|[open, _]| both_sides(open / 2.0, ends)));
-    top.hidden.extend(block.slot.into_iter().flat_map(|slot| both_sides(slot.wide / 2.0, ends)));
-    top.hidden.extend(block.hole.into_iter().flat_map(|[hole, _]| both_sides(hole / 2.0, ends)));
-    if let Some(bosses) = &block.bosses {
-        for at in bosses.at {
-            top.lines.extend(closed(&round([at, 0.0], bosses.wide / 2.0)));
-            top.bore(m, [at, 0.0], bosses.bore, true);
         }
     }
 }
@@ -817,7 +720,7 @@ fn welded(v: &mut Drawing, k: &WeldKind, m: &Made, ([left, right], bends): ([f64
     }
     // the collar its table gives
     if let Some([wide, high]) = m.collar {
-        v.wide(Place::Below, "collar_d", [-wide / 2.0, wide / 2.0], 0.0, !matches!(m.solid, Solid::Block(_)));
+        v.wide(Place::Below, "collar_d", [-wide / 2.0, wide / 2.0], 0.0, true);
         v.high("collar_h", wide / 2.0, [0.0, high]);
     }
     ring.map(|[wide, _]| wide)
@@ -907,22 +810,15 @@ fn blocks(m: &Made) -> Vec<Vec<[f64; 3]>> {
             flange.iter_mut().for_each(|p| p[0] = p[0].clamp(-wide / 2.0, wide / 2.0));
             vec![flange, prism(*od, ROUND, 0.0, [*high, *h])]
         }
-        Solid::Tab(tab) => tab_pieces(tab).into_iter().map(bar).collect(),
+        Solid::Tab(tab) => {
+            let disc = tab.disc.map(|[wide, high]| prism(wide, ROUND, 0.0, [0.0, high]));
+            tab_pieces(tab).into_iter().map(bar).chain(disc).collect()
+        }
         Solid::Slab(slab) => {
             let outline = slab_outline(slab);
             let plate = [0.0, slab.size[2]].into_iter().flat_map(|z| outline.iter().map(move |[x, y]| [*x, *y, z])).collect();
             let pilot = slab.pilot.map(|[wide, deep]| prism(wide, ROUND, 0.0, [-deep, 0.0]));
             [Some(plate), pilot].into_iter().flatten().collect()
-        }
-        Solid::Block(block) => {
-            let [_, wide, high] = block.size;
-            let mut out: Vec<_> = block_pieces(block).into_iter().map(|side| bar(side.into_iter().map(|p| (p, wide)).collect())).collect();
-            for (at, bosses) in block.bosses.iter().flat_map(|bosses| bosses.at.map(|at| (at, bosses))) {
-                let mut boss = prism(bosses.wide, ROUND, 0.0, [high, high + bosses.high]);
-                boss.iter_mut().for_each(|p| p[0] += at);
-                out.push(boss);
-            }
-            out
         }
     }
 }
@@ -1022,7 +918,7 @@ mod tests {
         ] {
             let v = view(kind, "6.3", None);
             let got = extent(&v);
-            assert!(got.iter().zip([long, 0.0, high]).all(|(a, b)| (a - b).abs() < 1e-5), "{kind}: {got:?}");
+            assert!(got.iter().zip([long, 0.0, 0.3 + high]).all(|(a, b)| (a - b).abs() < 1e-5), "{kind}: {got:?}");
             told(&v, &[("t", 0.8), ("foot_l", foot), ("height", high)]);
             assert_eq!((v.lines.len(), v.hidden.len()), (2 * blades, 2 * blades), "{kind}");
             let weld = v.pieces.iter().filter(|(ink, _)| *ink == WeldPartInk::Weld).flat_map(|(_, piece)| piece);
@@ -1058,7 +954,7 @@ mod tests {
         for (k, asked) in tiles() {
             let (_, _, m) = asked.made().unwrap();
             let mut s = crate::Session::default();
-            build::build(&mut s, &m, None).unwrap();
+            build::build(&mut s, &m, false, None).unwrap();
             let st = s.model.state();
             assert_eq!(st.bodies.len(), 1, "{}", k.id);
             let b = st.bodies[0].body.exact_bounds().unwrap();
@@ -1115,20 +1011,9 @@ mod tests {
         assert_eq!(same, [("stud_ps", "stud_pt"), ("stud_us", "stud_ut"), ("stud_is", "stud_it")]);
     }
 
-    /// A locking nut's bore from above is pressed in to 0.72 of its radius at three places, the plain nut's is round; an insulated pin has its
-    /// sleeve and its paper, within its shank's length and its head's width, and no dimension for them.
+    /// An insulated pin has its sleeve and its paper, within its shank's length and its head's width, and no dimension for them.
     #[test]
-    fn weld_on_a_locking_nut_and_an_insulated_pin_show_what_they_are() {
-        let bore = |kind: &str| -> Vec<f64> {
-            let v = view(kind, "M8", None);
-            v.top.pieces.last().unwrap().1.iter().map(|p| cad_geom::det::hypot(p[0], p[1])).collect()
-        };
-        let (plain, lock) = (bore("nut_hexagon"), bore("nut_hexagon_lock"));
-        let least = |r: &[f64]| r.iter().copied().fold(f64::INFINITY, f64::min);
-        let most = |r: &[f64]| r.iter().copied().fold(0.0, f64::max);
-        assert!(most(&plain) - least(&plain) < 1e-9 && (most(&lock) - most(&plain)).abs() < 1e-9);
-        assert!((least(&lock) / most(&lock) - 0.72).abs() < 1e-9, "{lock:?}");
-        assert_eq!(lock.iter().filter(|r| (**r - least(&lock)).abs() < 1e-9).count(), 3);
+    fn weld_on_an_insulated_pin_shows_its_sleeve() {
         let [plain, insulated] = [("pin_cup", "2.7"), ("pin_cup_insulated", "2.7 head 30")].map(|(kind, size)| view(kind, size, Some(50.8)));
         assert_eq!((insulated.lines.len(), insulated.dims.len()), (plain.lines.len() + 6, plain.dims.len()));
         let inside = |p: &[f64; 2]| p[0].abs() <= 15.0 && (0.0..=50.8).contains(&p[1]);
@@ -1141,17 +1026,17 @@ mod tests {
     fn weld_on_the_single_and_the_double_earth_tab_differ() {
         let [one, two] = ["earth_tab", "earth_tab_double"].map(|kind| view(kind, "6.3", None));
         let near = |got: [f64; 4], want: [f64; 4]| got.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-9);
-        assert!(near(room(&one.pieces), [-4.25, 5.05, 0.0, 11.3]) && near(room(&two.pieces), [-5.05, 5.05, 0.0, 11.3]));
+        assert!(near(room(&one.pieces), [-4.25, 5.05, 0.0, 11.6]) && near(room(&two.pieces), [-5.05, 5.05, 0.0, 11.6]));
         assert!(near(room(&one.top.pieces), [-4.25, 5.05, -4.0, 4.0]) && near(room(&two.top.pieces), [-5.05, 5.05, -4.0, 4.0]));
         assert_eq!((one.top.lines.len(), two.top.lines.len()), (6, 12));
-        assert_eq!((one.top.hidden.len(), two.top.hidden.len()), (2, 4));
+        assert_eq!((one.top.hidden.len(), two.top.hidden.len()), (2 + CIRCLE, 4 + CIRCLE), "their holes and their disc");
         // the one that leans: its hole is seen, 1.65 wide and 1.65 x 0.7071 along it
         let leaning = view("earth_tab_135", "6.3", None);
-        assert!(!alike(&one, &leaning) && leaning.top.hidden.is_empty() && leaning.top.lines.len() == 3 + CIRCLE);
+        assert!(!alike(&one, &leaning) && leaning.top.hidden.len() == CIRCLE && leaning.top.lines.len() == 3 + CIRCLE);
     }
 
     /// A hexagon nut M8 from above: 14 from flat to flat, 16.166 from corner to corner; the plate shows through its bore, 8 less twice
-    /// 0.54127 x 1.25 = 6.647 wide, and its pilot is hidden. A flat bar with a hole has 2 hidden lines, a slit one 2 seen ones.
+    /// 0.54127 x 1.25 = 6.647 wide, and its pilot is hidden.
     #[test]
     fn weld_on_the_view_from_above_of_a_nut_and_a_bar() {
         let top = view("nut_hexagon", "M8", None).top;
@@ -1161,31 +1046,22 @@ mod tests {
         let wide = core.iter().map(|p| p[0]).fold(0.0, f64::max);
         assert!(*ink == WeldPartInk::Plate && (2.0 * wide - 6.646_825).abs() < 1e-6, "{wide}");
         assert_eq!((top.lines.len(), top.hidden.len()), (CIRCLE / 4 * 3, CIRCLE));
-        let [hole, slit] = ["stud_flat_hole", "stud_flat_split"].map(|kind| view(kind, "15x3", Some(50.0)).top);
-        assert_eq!((hole.lines.len(), hole.hidden.len(), slit.lines.len(), slit.hidden.len()), (0, 2, 2, 0));
     }
 
-    /// A closed nut M8: 23 wide, 25 high, its thread 14.3 deep in a hole of 14.3 + 2.5 = 16.8 from the plate. Flat stud 15x3x50 with a slit:
-    /// 94 high, told as 50. Clamp plate: 74 long, 8 thick, its bosses 8 higher.
+    /// A closed nut M8: 23 wide, 25 high, its thread 14.3 deep in a hole of 14.3 + 2.5 = 16.8 from the plate.
     #[test]
-    fn weld_on_the_side_views_of_the_new_solids() {
+    fn weld_on_the_side_view_of_a_closed_nut() {
         let v = view("nut_closed", "M8", None);
         is(&v, [23.0, 0.0, 25.0]);
         told(&v, &[("d", 8.0), ("od", 11.3), ("flange_d", 23.0), ("bore_l", 14.3), ("height", 25.0)]);
         assert!(v.hidden.iter().any(|[a, b]| (a[1] - 16.8).abs() < 1e-9 && a[1] == b[1]), "{:?}", v.hidden);
-        let v = view("stud_flat_split", "15x3", Some(50.0));
-        is(&v, [15.0, 0.0, 94.0]);
-        told(&v, &[("width", 15.0), ("len", 50.0), ("slit", 3.5), ("slit_l", 44.0), ("collar_d", 18.0)]);
-        let v = view("plate_clamp", "M10 heavy 1", None);
-        is(&v, [74.0, 0.0, 16.0]);
-        told(&v, &[("plate_l", 74.0), ("t", 8.0), ("boss_h", 8.0), ("boss_d", 18.0), ("apart", 33.0), ("d", 10.0)]);
     }
 
     /// Nuts of plate: one tab M8, 25 long, its thread 7.14 from one end, so from -7.14 to 17.86, its one projection 11.23 out; two tabs, 38
-    /// long. Both 3.6 thick with a pilot 2 deep. Plate 150: seen once for each two of its threads, 100 apart. Corner nut M8: a leg of 25.4 on
-    /// the plate, 25.4 high, its thread 15.9 up, told as M8. Flat stud with a slot: from 35 to 45 of 50, its mouth from 38 to 42.
+    /// long. Both 3.6 thick with a pilot 2 deep. Corner nut M8: a leg of 25.4 on
+    /// the plate, 25.4 high, its thread 15.9 up, told as M8.
     #[test]
-    fn weld_on_the_side_views_of_plate_nuts_and_a_slot() {
+    fn weld_on_the_side_views_of_plate_nuts() {
         let v = view("nut_tab_single", "M8", None);
         is(&v, [25.0, -2.0, 3.6]);
         told(&v, &[("plate_l", 25.0), ("t", 3.6), ("hole_at", 7.14), ("pilot_d", 9.2), ("pilot_h", 2.0), ("d", 8.0)]);
@@ -1195,88 +1071,10 @@ mod tests {
         let v = view("nut_tab_double", "M8", None);
         is(&v, [38.0, -2.0, 3.6]);
         told(&v, &[("plate_l", 38.0), ("pilot_d", 9.2), ("d", 8.0)]);
-        let v = view("plate_threaded", "150 M10", None);
-        is(&v, [150.0, 0.0, 20.0]);
-        told(&v, &[("width", 150.0), ("t", 20.0), ("holes_apart", 100.0), ("d", 10.0)]);
-        assert_eq!(v.hidden.len(), 8, "two sides and two cores for each of two");
         let v = view("nut_angle", "M8", None);
         is(&v, [25.4, 0.0, 25.4]);
         told(&v, &[("foot_l", 25.4), ("height", 25.4), ("t", 3.6), ("hole_at", 9.5), ("pilot_d", 9.2), ("pilot_h", 2.0), ("d", 8.0)]);
         assert!(v.dims.iter().any(|dim| dim.key == "d" && dim.thread.is_some() && dim.round && (dim.from[1] - 11.9).abs() < 1e-9));
-        let v = view("stud_flat_slot", "15x3", Some(50.0));
-        is(&v, [15.0, 0.0, 50.0]);
-        told(&v, &[("width", 15.0), ("len", 50.0), ("slot_w", 5.0), ("slot_h", 10.0), ("slot_at", 15.0), ("mouth", 4.0)]);
-        let mouth = v.dims.iter().find(|dim| dim.key == "mouth").unwrap();
-        assert!((mouth.from[1] - 38.0).abs() < 1e-9 && (mouth.to[1] - 42.0).abs() < 1e-9, "{mouth:?}");
-    }
-
-    /// Writes one sheet of all kinds, from the side and from above, into the file `WELD_ON_DRAWINGS` names.
-    #[test]
-    #[ignore = "writes a sheet to look through"]
-    fn weld_on_all_drawings() {
-        use std::fmt::Write;
-        const CELL: [f64; 2] = [340.0, 230.0];
-        const ACROSS: usize = 4;
-        let path = std::env::var("WELD_ON_DRAWINGS").expect("WELD_ON_DRAWINGS names the file");
-        let all: Vec<_> = tiles().collect();
-        let (wide, high) = (CELL[0] * ACROSS as f64, CELL[1] * all.len().div_ceil(ACROSS) as f64);
-        let mut svg = format!(
-            "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{wide}\" height=\"{high}\" font-family=\"sans-serif\" font-size=\"10\"><rect width=\"100%\" height=\"100%\" fill=\"white\"/>"
-        );
-        let colour = |ink: WeldPartInk| match ink {
-            WeldPartInk::Part => "#c9ced6",
-            WeldPartInk::Plate => "#eceef1",
-            WeldPartInk::Weld => "#4a86d8",
-        };
-        for (i, (k, asked)) in all.iter().enumerate() {
-            let v = weld_part_outline(asked).unwrap();
-            let [x, y] = [CELL[0] * (i % ACROSS) as f64, CELL[1] * (i / ACROSS) as f64];
-            for (j, (pieces, lines, hidden)) in
-                [(&v.pieces, &v.lines, &v.hidden), (&v.top.pieces, &v.top.lines, &v.top.hidden)].into_iter().enumerate()
-            {
-                // (each view fits its half of the cell, and the plate is cut off round it)
-                let [a, b, c, d] = room(pieces);
-                let scale = 120.0 / (b - a).max(d - c);
-                let middle = [x + CELL[0] * (0.25 + 0.5 * j as f64), y + 95.0];
-                let at = |p: &[f64; 2]| [middle[0] + scale * (p[0] - (a + b) / 2.0), middle[1] - scale * (p[1] - (c + d) / 2.0)];
-                let _ = write!(
-                    svg,
-                    "<svg x=\"{}\" y=\"{}\" width=\"160\" height=\"160\" viewBox=\"{} {} 160 160\">",
-                    middle[0] - 80.0,
-                    middle[1] - 80.0,
-                    middle[0] - 80.0,
-                    middle[1] - 80.0
-                );
-                let outline = |piece: &[[f64; 2]]| piece.iter().map(|p| at(p).map(|v| format!("{v:.2}")).join(",")).collect::<Vec<_>>().join(" ");
-                for run in pieces.chunk_by(|a, b| a.0 == b.0) {
-                    for (_, piece) in run {
-                        let _ = write!(svg, "<polygon points=\"{}\" fill=\"none\" stroke=\"black\" stroke-width=\"2\"/>", outline(piece));
-                    }
-                    for (ink, piece) in run {
-                        let _ = write!(svg, "<polygon points=\"{}\" fill=\"{}\"/>", outline(piece), colour(*ink));
-                    }
-                }
-                for (lines, dash) in [(lines, ""), (hidden, " stroke-dasharray=\"3 2\"")] {
-                    for line in lines {
-                        let _ = write!(svg, "<polyline points=\"{}\" stroke=\"black\" stroke-width=\"0.7\"{dash}/>", outline(line));
-                    }
-                }
-                svg.push_str("</svg>");
-            }
-            let length = asked.length.map_or(String::new(), |length| format!(" x {length}"));
-            let _ = write!(
-                svg,
-                "<text x=\"{0}\" y=\"{1}\">{2}</text><text x=\"{0}\" y=\"{3}\">{4}: {5}{length}</text>",
-                x + 10.0,
-                y + 195.0,
-                k.label,
-                y + 210.0,
-                k.id,
-                asked.size.as_deref().unwrap_or_default()
-            );
-        }
-        svg.push_str("</svg>");
-        std::fs::write(path, svg).unwrap();
     }
 
     /// Every listed size draws, and no two dimensions on one line lie beside the same stretch.

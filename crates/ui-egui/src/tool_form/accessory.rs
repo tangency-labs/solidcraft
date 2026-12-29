@@ -278,7 +278,7 @@ pub(super) fn show(ui: &mut egui::Ui, id: &str, control: Accessory<'_>, control_
         Accessory::Checked { label, value, hint, flagged } => return kit::checked_expr_row(ui, label, value, hint, flagged),
         Accessory::WeldSize(section) => super::weld::size(ui, section),
         Accessory::Drawing(drawing) => super::drawing::show(ui, drawing),
-        Accessory::Tiles { tiles, views, chosen } => super::tiles::show(ui, id, &tiles, views, chosen),
+        Accessory::Tiles { tiles, chosen } => super::tiles::show(ui, id, &tiles, chosen),
         Accessory::Buttons { buttons, selected, chosen } => {
             ui.horizontal_wrapped(|ui| {
                 let t = solidcraft_theme::Tokens::get();

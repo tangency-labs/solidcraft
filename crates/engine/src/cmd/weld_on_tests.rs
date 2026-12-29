@@ -321,24 +321,18 @@ fn weld_on_a_nut_with_an_oval_flange_is_welded_and_kept_off_the_edge() {
     assert!(why.contains("edge of the face") && s.undo.len() == undo && s.doc.welds.len() == 1, "{why}");
 }
 
-/// Each new solid in the middle of the plate, welded there: the arc welded ones with a fillet's sign all round and its leg, 0.15 x 25 =
-/// 3.75, 3 on the clamp plate and on the bar of 8; a flat stud with a stud's and no diameter.
+/// Each in the middle of the plate, welded there: the arc welded ones with a fillet's sign all round and its leg, 0.15 x 25 = 3.75, 3 on the
+/// bar of 8.
 #[test]
-fn weld_on_bosses_plates_and_flat_studs_are_welded() {
+fn weld_on_bosses_and_nuts_are_welded() {
     for (kind, size, leg) in [
         ("boss_blind", "M8 25x25", Some("3.75")),
         ("boss_thread", "M8 17x12", Some("3.0")),
         ("stud_weld_end", "M8", Some("3.0")),
-        ("plate_clamp", "M6 light 1", Some("3.0")),
-        ("stud_flat", "15x3", None),
-        ("stud_flat_hole", "15x3", None),
-        ("stud_flat_split", "15x3", None),
-        ("stud_flat_slot", "15x3", None),
         ("nut_barrel_round", "M8", None),
         ("nut_angle", "M8", None),
         ("nut_closed", "M8", None),
         ("nut_round_collar", "M8", None),
-        ("stud_wear", "16", None),
         ("stud_collar_plain", "8x30", None),
         ("earth_base", "M8x16", None),
     ] {
@@ -353,8 +347,37 @@ fn weld_on_bosses_plates_and_flat_studs_are_welded() {
             }
             None => assert!(!symbol.contains("Fillet"), "{kind}: {symbol}"),
         }
-        assert_eq!(symbol.contains("Nominal"), matches!(kind, "stud_wear" | "stud_collar_plain" | "earth_base"), "{kind}: {symbol}");
+        assert_eq!(symbol.contains("Nominal"), matches!(kind, "stud_collar_plain" | "earth_base"), "{kind}: {symbol}");
     }
+}
+
+/// The thread is cut only when asked for: a stud, a screw, a flanged, a closed and a hexagon nut lose or gain material by it, keep their weld,
+/// and have it cosmetic again when edited so. A size changed later keeps it cut.
+#[test]
+fn weld_on_a_thread_is_cut_only_when_asked_for() {
+    // (with the plate, which stays as it is)
+    let volume = |s: &mut Session| run(s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
+    for (kind, size) in
+        [("stud_fd", "M8"), ("stud_pt", "M8"), ("earth_base", "M8x16"), ("nut_flanged", "M8"), ("nut_closed", "M8"), ("nut_square", "M8")]
+    {
+        let mut s = plate();
+        let plain = run(&mut s, "weld.part.place", json!({"kind": kind, "size": size, "at": [[0, 0, 0]]}));
+        let comp = plain["component"].as_u64().unwrap();
+        assert_eq!(s.doc.parts[&comp].thread, None, "{kind}");
+        let was = volume(&mut s);
+        run(&mut s, "weld.part.edit", json!({"component": comp, "thread": "modeled"}));
+        assert_eq!(s.doc.parts[&comp].thread.as_deref(), Some("modeled"), "{kind}");
+        let cut = volume(&mut s);
+        assert!((cut - was).abs() > 5.0, "{kind}: {was} mm3, cut {cut}");
+        assert!(s.doc.welds.len() == 1 && !s.weld_beads().is_empty(), "{kind} lost its weld");
+        run(&mut s, "weld.part.edit", json!({"component": comp, "thread": "cosmetic"}));
+        assert!((volume(&mut s) - was).abs() < 1.0, "{kind}");
+    }
+    let mut s = plate();
+    let made = run(&mut s, "weld.part.place", json!({"kind": "stud_pt", "size": "M8", "length": 20, "thread": "modeled", "at": [[0, 0, 0]]}));
+    let comp = made["component"].as_u64().unwrap();
+    run(&mut s, "weld.part.edit", json!({"component": comp, "length": 25}));
+    assert_eq!(s.doc.parts[&comp].thread.as_deref(), Some("modeled"));
 }
 
 /// Nuts of plate and a locking one, each on its hole: one weld of resistance spots, held by a straight side of the foot. The one projection
@@ -384,30 +407,12 @@ fn weld_on_nuts_of_plate_are_welded_on_their_holes() {
     }
 }
 
-/// The plate with four threads, 150 wide, on one of 300: a fillet with a leg of 8 all round, along its sides and round its corners. Too near
-/// the edge it is refused.
-#[test]
-fn weld_on_a_threaded_plate_is_welded_all_round() {
-    let mut s = Session::default();
-    let under = json!({"length": 300, "width": 300, "height": 10, "corner": [-150, -150, -10], "operation": "new", "body_name": "Plate"});
-    run(&mut s, "solid.box", under);
-    let place = |x: f64| json!({"kind": "plate_threaded", "size": "150 M10", "at": [[x, 0, 0]]});
-    let made = run(&mut s, "weld.part.place", place(0.0));
-    assert_eq!((s.doc.welds.len(), &made["left_out"]), (1, &json!([])), "{made}");
-    let symbol = format!("{:?}", s.doc.welds[0].symbol);
-    assert!(symbol.contains("Fillet, size: Some(Leg(8.0))") && symbol.contains("all_round: true"), "{symbol}");
-    let b = s.weld_beads()[0].body.exact_bounds().unwrap();
-    assert!((b.max.x - b.min.x - 166.0).abs() < 1e-3 && (b.max.y - b.min.y - 166.0).abs() < 1e-3, "{b:?}");
-    run(&mut s, "edit.undo", json!({}));
-    assert!(s.execute("weld.part.place", &place(90.0)).is_err() && s.doc.welds.is_empty());
-}
-
 /// The groups in the order of the panel, each with a kind in it.
 #[test]
 fn weld_on_every_group_has_a_kind() {
     let mut s = Session::default();
     let library = run(&mut s, "weld.part.library", json!({}));
-    assert_eq!(library["groups"], json!(["stud", "nut", "screw", "earthing", "pin", "boss", "plate"]));
+    assert_eq!(library["groups"], json!(["stud", "nut", "earthing", "pin"]));
     let kinds = library["kinds"].as_array().unwrap();
     for group in library["groups"].as_array().unwrap() {
         assert!(kinds.iter().any(|kind| kind["group"] == *group), "{group}");
@@ -726,7 +731,7 @@ fn room(s: &Session, made: &Value) -> [f64; 6] {
     [b.min.x, b.max.x, b.min.y, b.max.y, b.min.z, b.max.z]
 }
 
-/// Each earth tab is placed with its weld: 8 wide, as high as its size says, and as long: 9.3; 10.1; 8.4 + 1.3 x 0.707107 + 10.540916 x
+/// Each earth tab is placed with its weld: 8 wide, as high as its size says over its disc of 0.3, and as long: 9.3; 10.1; 8.4 + 1.3 x 0.707107 + 10.540916 x
 /// 0.707107 = 16.772793 for the leaning one, 27.845584 for the double leaning one. The symbol says no diameter.
 #[test]
 fn weld_on_each_earth_tab_is_welded_and_has_no_diameter() {
@@ -737,7 +742,7 @@ fn weld_on_each_earth_tab_is_welded_and_has_no_diameter() {
         let made = run(&mut s, "weld.part.place", json!({"kind": kind, "size": "6.3", "at": [[0, 0, 0]]}));
         assert_eq!((s.doc.welds.len(), &made["left_out"]), (1, &json!([])), "{kind}: {made}");
         let r = room(&s, &made);
-        let off = [r[1] - r[0] - long, r[3] - r[2] - 8.0, r[4], r[5] - high];
+        let off = [r[1] - r[0] - long, r[3] - r[2] - 8.0, r[4], r[5] - high - 0.3];
         assert!(off.iter().all(|d| d.abs() < 1e-5), "{kind}: {r:?}");
         let symbol = format!("{:?}", s.doc.welds[0].symbol);
         assert!(symbol.starts_with("Some") && !symbol.contains("Nominal"), "{kind}: {symbol}");
@@ -755,7 +760,7 @@ fn weld_on_a_tab_of_eight_typed_sizes_still_edits() {
     higher["height"] = json!(14);
     let now = run(&mut s, "weld.part.edit", json!({"component": made["component"], "typed": higher}));
     assert_eq!((&now["weld"], &now["left_out"]), (&made["weld"], &json!([])));
-    assert!((room(&s, &made)[5] - 14.0).abs() < 1e-6);
+    assert!((room(&s, &made)[5] - 14.3).abs() < 1e-6);
 }
 
 /// The see-through part lies where the part then stands, the same way round: a tab, which is not even, on the top of a plate, on one
@@ -848,4 +853,125 @@ fn weld_on_all_placements_named_are_the_part_itself() {
     assert_eq!((&both["component"], &both["weld"], s.doc.welds.len()), (&made["component"], &made["weld"], 2));
     let last = run(&mut s, "weld.part.edit", json!({"component": other["component"], "occurrences": other["occurrences"], "length": 30}));
     assert_eq!((&last["component"], s.doc.welds.len()), (&other["component"], 2));
+}
+
+/// Three studs clicked in one go: in the history one sketch, hidden, then one folder named after the part with its features and its three
+/// joints. The size changed, the folder keeps its id and holds the new features; one stud made another size gets a folder of its own; one
+/// the user has ungrouped stays so.
+#[test]
+fn weld_on_parts_are_one_step_of_the_history() {
+    let mut s = plate();
+    let place = json!({"kind": "stud_pt", "size": "M8", "length": 20, "at": [[-40, 0, 0], [0, 5, 0], [50, 0, 0]], "sketch": true});
+    let made = run(&mut s, "weld.part.place", place);
+    let comp = made["component"].as_u64().unwrap();
+    let own = |s: &Session, comp: u64| s.doc.features.iter().filter(|f| f.component == comp).map(|f| f.id).collect::<Vec<_>>();
+    let at = |s: &Session, id: u64| s.doc.features.iter().position(|f| f.id == id).unwrap();
+    let sketch = s.doc.features.iter().find(|f| f.name.starts_with("Weld-on Parts")).unwrap().id;
+    assert!(s.visibility.hidden_sketches.contains(&sketch) && at(&s, sketch) + 1 == at(&s, own(&s, comp)[0]));
+    let joints: Vec<u64> = s.doc.assembly.joints.iter().map(|j| j.id).collect();
+    assert!(joints.len() == 3 && joints.iter().all(|id| s.visibility.hidden_joints.contains(id)), "{:?}", s.visibility.hidden_joints);
+    let folder = s.doc.timeline_groups[0].clone();
+    let name = |s: &Session, comp: u64| s.doc.components.iter().find(|c| c.id == comp).unwrap().name.clone();
+    assert_eq!((s.doc.timeline_groups.len(), &folder.features, folder.joints.len(), &folder.name), (1, &own(&s, comp), 3, &name(&s, comp)));
+
+    run(&mut s, "weld.part.edit", json!({"component": comp, "size": "M6"}));
+    let now = &s.doc.timeline_groups;
+    assert_eq!((now.len(), now[0].id, &now[0].features, now[0].joints.len()), (1, folder.id, &own(&s, comp), 3));
+    assert_eq!(now[0].name, name(&s, comp));
+
+    let one = run(&mut s, "weld.part.edit", json!({"component": comp, "occurrences": [made["occurrences"][1]], "size": "M8"}));
+    let new = one["component"].as_u64().unwrap();
+    let joints = |s: &Session, comp: u64| s.doc.timeline_groups.iter().find(|g| g.features == own(s, comp)).map(|g| g.joints.len());
+    assert_eq!((joints(&s, comp), joints(&s, new), s.doc.timeline_groups.len()), (Some(2), Some(1), 2));
+
+    let id = s.doc.timeline_groups.iter().find(|g| g.features == own(&s, new)).unwrap().id;
+    run(&mut s, "timeline.ungroup", json!({"group": id}));
+    run(&mut s, "weld.part.edit", json!({"component": new, "size": "M5"}));
+    assert_eq!((joints(&s, new), s.doc.timeline_groups.len()), (None, 1));
+}
+
+/// Three studs 40 and 50 apart make no even row: their one symbol counts them in its tail. In an even row it has n (e) and no count there.
+/// One alone has neither.
+#[test]
+fn weld_on_several_parts_are_counted_in_their_symbol() {
+    let tail = |at: Value| {
+        let mut s = plate();
+        let made = run(&mut s, "weld.part.place", json!({"kind": "stud_pt", "size": "M8", "length": 20, "at": at}));
+        let weld = s.doc.welds.iter().find(|w| Some(w.id) == made["weld"].as_u64()).unwrap();
+        let notices = s.weld_notices(weld.id);
+        let told: &[_] = notices.as_deref().map_or(&[], |told| told);
+        let symbol = weld.settings.symbol_as_built(weld.symbol.as_ref(), told, 1.0).unwrap();
+        (symbol.tail.unwrap(), symbol.arrow_side.unwrap().intermittent.is_some())
+    };
+    let (text, row) = tail(json!([[-40, 0, 0], [0, 0, 0], [50, 0, 0]]));
+    assert!(text.contains("3\u{d7} M8 ISO 13918 PT") && !row, "{text}");
+    let (text, row) = tail(json!([[-40, 0, 0], [0, 0, 0], [40, 0, 0]]));
+    assert!(!text.contains('\u{d7}') && row, "{text}");
+    assert!(!tail(json!([[0, 0, 0]])).0.contains('\u{d7}'));
+}
+
+/// The arrow of a weld-on nut's symbol lands on the nut's own foot, within its reach of 14.25 from its middle, not on the plate beside it.
+#[test]
+fn weld_on_the_symbol_points_at_the_part() {
+    let mut s = plate();
+    run(&mut s, "weld.part.place", json!({"kind": "nut_tab_double", "size": "M6", "at": [[0, 0, 0]]}));
+    let world = s.world_state().unwrap();
+    let parts: Vec<_> = world.bodies.iter().map(|b| (b.name.as_str(), &b.body)).collect();
+    let settings = &s.doc.welds[0].settings;
+    let tie = solidcraft_doc::weld_symbol_place::weld_tie(settings, &parts).unwrap().unwrap();
+    assert_eq!(Some(tie.run[0]), settings.picks["ring"][0].edge);
+    assert!(cad_geom::det::hypot(tie.run[0][0], tie.run[0][1]) < 14.25 + 1e-6, "{:?}", tie.run);
+}
+
+/// An insulation pin and a collar stud are welded without a ceramic ring or with one, as asked; a changed one follows.
+#[test]
+fn weld_on_a_pin_is_welded_with_or_without_the_ring() {
+    let mut s = plate();
+    let made = run(&mut s, "weld.part.place", json!({"kind": "pin_insulation", "size": "3", "length": 25, "at": [[0, 0, 0]]}));
+    assert_eq!(s.doc.welds[0].settings.process.as_deref(), Some("784"));
+    run(&mut s, "weld.part.edit", json!({"component": made["component"], "process": "783"}));
+    assert_eq!(s.doc.welds[0].settings.process.as_deref(), Some("783"));
+}
+
+/// The point of an insulation pin is drawn clean, near the origin and 13 m from it: a cone 1.5 wide and 2.1 high, so its normal leans out with
+/// 2.1 across to 1.5 up. Each triangle of it faces that way, and so do the normals it is shaded by, but at the tip itself.
+#[test]
+fn weld_on_a_pins_point_is_meshed_clean() {
+    for [x, y] in [[0.0, 0.0], [1882.55, -13447.6]] {
+        let mut s = Session::default();
+        let plate = json!({"length": 60, "width": 60, "height": 3, "corner": [x - 30.0, y - 30.0, 37], "operation": "new", "body_name": "Plate"});
+        run(&mut s, "solid.box", plate);
+        let made = run(&mut s, "weld.part.place", json!({"kind": "pin_insulation", "size": "3", "length": 25, "at": [[x, y, 40]]}));
+        let comp = made["component"].as_u64().unwrap();
+        let world = s.world_state().unwrap();
+        let mesh = world.bodies.iter().find(|b| s.doc.model_body_component(b) == comp).unwrap().mesh();
+        let long = cad_geom::det::hypot(2.1, 1.5);
+        let (mut seen, mut wrong) = (0, Vec::new());
+        for t in &mesh.triangles {
+            let p = t.map(|k| mesh.positions[k as usize]);
+            if p.iter().any(|p| p.z < 62.9 - 1e-6) {
+                continue;
+            }
+            seen += 1;
+            let leans = |n: [f64; 3], at: [f64; 2]| {
+                let r = cad_geom::det::hypot(at[0], at[1]);
+                (2.1 * (n[0] * at[0] + n[1] * at[1]) / r + 1.5 * n[2]) / long
+            };
+            let [u, v] = [1, 2].map(|k| [p[k].x - p[0].x, p[k].y - p[0].y, p[k].z - p[0].z]);
+            let n = [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]];
+            let size = cad_geom::vector::length(n);
+            let middle = [(p[0].x + p[1].x + p[2].x) / 3.0 - x, (p[0].y + p[1].y + p[2].y) / 3.0 - y];
+            let faces = leans(n.map(|c| c / size), middle);
+            let shaded = t.iter().zip(&p).filter(|(_, p)| p.z < 65.0 - 1e-3).map(|(k, p)| {
+                let n = mesh.normals[*k as usize];
+                leans([n.x, n.y, n.z], [p.x - x, p.y - y])
+            });
+            let shaded = shaded.fold(1.0, f64::min);
+            // (not finite: a triangle without an area)
+            if !(faces > 0.95 && shaded > 0.99) {
+                wrong.push((p, faces, shaded));
+            }
+        }
+        assert!(seen > 8 && wrong.is_empty(), "at {x}, {y}: {} of {seen} wrong: {:?}", wrong.len(), &wrong[..wrong.len().min(6)]);
+    }
 }

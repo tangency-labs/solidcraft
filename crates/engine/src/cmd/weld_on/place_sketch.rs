@@ -28,6 +28,9 @@ const POINT: &str = "weldon";
 const TOUCH: f64 = 1e-3;
 /// A place is a sketch's point within this, mm, as [`solidcraft_doc::weld_follow::sketch_point_went`] has it.
 const SAME: f64 = 1e-6;
+/// The dimensions of a clicked place are whole steps of this, mm, or in a design in inches of [`STEP_IN`] (AlexanderMech, 28 Dec 2026).
+const STEP: f64 = 0.05;
+const STEP_IN: f64 = 0.005;
 /// Two edges run alike within this angle, 10 degrees: dimensions to both would hold no point.
 const ALIKE: f64 = 0.175;
 /// Two planes are parallel within this angle.
@@ -88,6 +91,7 @@ pub(super) fn points(
     let world = s.world_state()?;
     let state = s.model.state();
     let (mut put_in, mut refused, mut free) = (false, false, false);
+    let mut made = Vec::new();
     for ((body, face), mut wants) in wants(&world, at, seats, left_out, layout)? {
         wants.retain(|want| !drawn(&s.doc, &state).any(|ss| has_point(ss, want.at)));
         let (Some(part), Some(first)) = (world.body(&body), wants.first().map(|want| want.at)) else { continue };
@@ -95,7 +99,10 @@ pub(super) fn points(
         let id = match found {
             Some(id) => id,
             None => match new_sketch(s, &body, face, first) {
-                Ok(id) => id,
+                Ok(id) => {
+                    made.push(id);
+                    id
+                }
                 Err(_) => {
                     refused = true;
                     continue;
@@ -132,6 +139,9 @@ pub(super) fn points(
     if put_in {
         s.refresh();
     }
+    // (the parts stand on its points: it is shown again by its eye)
+    made.retain(|id| s.doc.feature(*id).is_some());
+    s.visibility.hidden_sketches.extend(made);
     let notes = [(refused, NO_SKETCH), (free, NO_DIMENSIONS)];
     Ok(notes.into_iter().filter(|(so, _)| *so).map(|(_, note)| note.to_owned()).collect())
 }
@@ -388,8 +398,26 @@ fn from_centre(sk: &mut Sketch, doc: &mut Document, c: usize, i: usize, way: Opt
     Ok(())
 }
 
-/// Adds the dimension `kind` with a parameter of its own at `value`, as the Dimension tool does without a typed value.
-fn measured(sk: &mut Sketch, doc: &mut Document, kind: ConstraintKind, value: f64) -> Result<()> {
+/// The distance `value`, mm, of a clicked weld-on part in whole steps of a design in `units`; one under half a step stays.
+pub fn weld_part_step(units: &str, value: f64) -> f64 {
+    let inches = matches!(units, "in" | "ft");
+    let (unit, step) = if inches { (25.4, STEP_IN) } else { (1.0, STEP) };
+    // (by the steps in one unit, a whole number: 23 x 0.05 would be 1.1500000000000001)
+    let per = (1.0 / step).round();
+    let round = (value / unit * per).round() / per * unit;
+    if round > 0.0 { round } else { value }
+}
+
+/// Adds the dimension `kind` with a parameter of its own at `value` in whole steps, as the Dimension tool does without a typed value.
+fn measured(sk: &mut Sketch, doc: &mut Document, mut kind: ConstraintKind, value: f64) -> Result<()> {
+    let value = weld_part_step(&doc.units, value);
+    if let ConstraintKind::PointLineDistance { value: v, .. }
+    | ConstraintKind::DistanceX { value: v, .. }
+    | ConstraintKind::DistanceY { value: v, .. }
+    | ConstraintKind::Distance { value: v, .. } = &mut kind
+    {
+        *v = value;
+    }
     let (unit, expression) = doc.design_length(value);
     let name = doc.new_model_param(&expression, &unit)?;
     sk.add_constraint(kind, Some(name))?;

@@ -8007,6 +8007,16 @@ impl Session {
         Ok((preview, Evaluated(after.model)))
     }
 
+    /// [`Session::preview_world_evaluated`] by the computation OK makes ([`Session::compute_commands`]), checked as OK checks it and handed over
+    /// with it: OK adopts that and computes nothing itself.
+    pub fn preview_world_ready(&self, commands: &[(String, Value)]) -> Result<(Preview, Evaluated, ComputedCommands)> {
+        let ready = self.scratch().compute_commands(commands, None)?;
+        let replies = ready.steps.iter().map(|step| step.reply.clone()).collect();
+        let preview = Preview::new(self.world_state()?, ready.computed.world_state()?, self, &ready.computed, replies);
+        let model = Evaluated(ready.computed.model.clone());
+        Ok((preview, model, ready))
+    }
+
     /// World preview with each session's visibility applied, including new body placements.
     pub fn preview_visible_world(&self, commands: &[(String, Value)]) -> Result<Preview> {
         let (after, replies) = self.preview_scratch().preview_in_place(commands, None)?;

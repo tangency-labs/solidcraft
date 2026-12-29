@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use cad_geom::point_layout::convex_round;
 use cad_values::Vec3;
 use egui::{Color32, FontId, Painter, Pos2, Shape, Stroke, pos2, vec2};
-use solidcraft_engine::cmd::{WeldPartAsked, WeldPartGhosts, weld_part_ghosts};
+use solidcraft_engine::cmd::{WeldPartAsked, WeldPartGhosts, weld_part_ghosts, weld_part_step};
 use solidcraft_engine::doc::ModelState;
 use solidcraft_theme::Tokens;
 
@@ -105,11 +105,11 @@ impl Hover {
     }
 }
 
-/// What the pointer asks for while a new part is placed; `None` off a face, while a direction is picked, and where the one
+/// What the pointer asks for while a new part is placed; `None` before one is chosen, off a face, while a direction is picked, and where the one
 /// place a layout starts from is picked already.
 fn question<'a>(app: &'a SolveApp, d: &'a Dialog) -> Option<(&'a Hover, Question)> {
     let Kind::WeldPart(k) = &d.kind else { return None };
-    let input = d.active_input().filter(|input| k.editing.is_none() && input.label == dialogs_weld_part::PLACES)?;
+    let input = d.active_input().filter(|input| k.editing.is_none() && !k.unchosen() && input.label == dialogs_weld_part::PLACES)?;
     let Some(Hit::Face { body, index, point }) = &app.viewport.hover else { return None };
     let layout = k.layout_json(app, &d.inputs).filter(|layout| layout.is_object());
     if layout.is_some() && !input.items.is_empty() {
@@ -154,7 +154,11 @@ fn paint(app: &SolveApp, painter: &Painter, proj: &Proj, ghosts: &WeldPartGhosts
         painter.line_segment([from, to], Stroke::new(1.0, t.text));
         painter.circle_filled(to, 2.0, t.text);
         // on a ground of its own, for it lies over the model
-        let text = painter.layout_no_wrap(length_input::shown(&app.session.doc, *mm), FontId::proportional(t.font_label), t.text);
+        let text = painter.layout_no_wrap(
+            length_input::shown(&app.session.doc, weld_part_step(&app.session.doc.units, *mm)),
+            FontId::proportional(t.font_label),
+            t.text,
+        );
         let place = egui::Rect::from_center_size(from.lerp(to, 0.5), text.size());
         painter.rect_filled(place.expand2(vec2(t.space_4, t.space_2)), t.radius_sm, t.panel);
         painter.galley(place.min, text, Color32::PLACEHOLDER);
@@ -188,6 +192,9 @@ mod tests {
         s.execute("solid.box", &plate).unwrap();
         let mut app = SolveApp::new(s, Services::default());
         app.dialog = Dialog::for_command(&app, "weld.part.place");
+        assert!(over(&mut app, 10.0, 5.0).is_none(), "no part is chosen yet");
+        let Some(Kind::WeldPart(k)) = app.dialog.as_mut().map(|d| &mut d.kind) else { panic!() };
+        k.take_first();
         assert!(over(&mut app, 60.0, 0.0).is_none());
         let there = over(&mut app, 10.0, 5.0).unwrap().answer().unwrap();
         assert!(there.parts.len() == 1 && there.parts[0].fits);

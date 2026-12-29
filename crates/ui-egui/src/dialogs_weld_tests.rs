@@ -1923,7 +1923,7 @@ fn a_weld_command_s_refusals_are_told_in_the_user_s_language_h117() {
             texts.push((id.to_owned(), text.to_owned()));
         }
     });
-    assert_eq!(texts.len(), 103);
+    assert_eq!(texts.len(), 104);
     for (id, text) in &texts {
         let names = text.split('{').skip(1).filter_map(|part| part.split_once('}').map(|(name, _)| name));
         let values: Vec<(&str, &str)> = names.map(|name| (name, "1.5 mm")).collect();
@@ -4120,8 +4120,9 @@ fn a_stud_on_a_sketch_point_is_for_weld_on_parts_w915b() {
         state.panel.pick_type(WeldType::Stud);
         let next = weld_on_instead(&app, &d);
         assert_eq!(next.is_some(), opens, "{pick:?}");
-        let Some(next) = next else { continue };
-        let Kind::WeldPart(k) = &next.kind else { panic!() };
+        let Some(mut next) = next else { continue };
+        let Kind::WeldPart(k) = &mut next.kind else { panic!() };
+        k.take_first();
         let (id, p) = crate::dialogs_weld_part::commands(&app, k, &next.inputs).unwrap().remove(0);
         assert_eq!((id.as_str(), &p["at"]), ("weld.part.place", &json!([[20.0, 10.0, 0.0]])));
     }

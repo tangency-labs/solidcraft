@@ -575,6 +575,7 @@ mod weld_import;
 #[doc(hidden)]
 pub mod weld_panel;
 mod weld_part_hover;
+mod weld_part_pictures;
 mod weld_part_sketch;
 pub mod weld_symbol_paint;
 mod weld_wait;

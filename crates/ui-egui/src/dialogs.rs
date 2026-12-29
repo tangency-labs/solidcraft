@@ -1145,6 +1145,8 @@ struct DialogComputation {
     cmds: Vec<(String, Value)>,
     marker: Option<Option<usize>>,
     editing: Option<EditingState>,
+    /// What the preview has computed already for these very commands, checked: OK only takes it over.
+    ready: Option<solidcraft_engine::ComputedCommands>,
 }
 
 impl DialogComputation {
@@ -1166,9 +1168,11 @@ impl DialogComputation {
         if let Some(previewed) = app.preview.evaluated_for(&cmds, app.session.revision) {
             session.prime_also(previewed);
         }
+        let ready = app.preview.ready_for(&cmds, &app.session).filter(|_| d.editing.is_none());
         Ok(Self {
             session,
             cmds,
+            ready,
             marker: d.editing.map(|(_, marker)| marker),
             // The editor's pinned original is for a dialog that previews (as `open_feature_edit`
             // keeps it); one that no longer does (Modeled unticked) edits the design as it is.
@@ -1181,6 +1185,9 @@ impl DialogComputation {
     }
 
     fn compute(self) -> Result<solidcraft_engine::ComputedCommands, String> {
+        if let Some(ready) = self.ready {
+            return Ok(ready);
+        }
         match self.editing {
             Some(state) => self.session.compute_editor_commands(&self.cmds, &state.source, state.original),
             None => self.session.compute_commands(&self.cmds, self.marker),
@@ -7726,7 +7733,8 @@ pub(crate) fn card_width(d: &Dialog) -> f32 {
         t.form_card_width + t.form_label_width + 2.0 * t.space_24
     } else if matches!(&d.kind, Kind::Motion(k) if k.shows_table()) {
         t.form_card_width * 3.0
-    } else if matches!(d.kind, Kind::Weld(_)) {
+    } else if matches!(d.kind, Kind::Weld(_) | Kind::WeldPart(_)) {
+        // (four pictures of weld-on parts side by side)
         t.form_card_width + 2.0 * (t.space_24 + t.space_16)
     } else if matches!(d.kind, Kind::Measure { dual_units: true, .. }) {
         // Room for the second unit column beside Name, Value and Copy.
@@ -10881,11 +10889,11 @@ pub fn preview_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value
     if let Kind::PartSize(k) = &d.kind {
         crate::dialogs_part_size::preview(k, &mut cmds);
     }
+    if let Kind::WeldPart(k) = &d.kind {
+        crate::dialogs_weld_part::preview(k, &mut cmds);
+    }
     if let Kind::EndPlate(k) = &d.kind {
         crate::dialogs_end_plate::preview(app, k, &mut cmds);
-    }
-    if matches!(d.kind, Kind::WeldPart(_)) {
-        crate::dialogs_weld_part::preview(&mut cmds);
     }
     if matches!(d.kind, Kind::Part(_)) {
         for (_, p) in &mut cmds {

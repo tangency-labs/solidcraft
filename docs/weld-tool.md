@@ -509,7 +509,7 @@ lists what became of every row.
 
 ## Weld-on Parts
 
-**WELDMENTS → CREATE → Weld-on Parts** places a stud, weld nut, weld screw, earthing part, pin, boss or pipe clamp plate together with
+**WELDMENTS → CREATE → Weld-on Parts** places a stud, weld nut, weld screw, earth tab, insulation pin or boss together with
 its weld, in one undo step. The part is a standard part: it has its row in the bill of materials and counts in the
 mass. Its weld is an ordinary weld in the Welds folder.
 
@@ -523,27 +523,38 @@ mass. Its weld is an ordinary weld in the Welds folder.
 
 Clicks on a bare flat face become points in one sketch on that face, with dimensions to the plate's edges or, on a round
 plate, to its centre. All weld-on parts on the face share that sketch, also one of your own that a part stands in already.
-Change a dimension there to move a part. Scripts ask for the points with `sketch: true`, or with a sketch's name.
+The dimensions are whole steps of 0.05 mm, or 0.005 in. The sketch hides itself; its eye shows it again. Change a dimension there to move a
+part. Scripts ask for the points with `sketch: true`, or with a sketch's name.
 
-The lines at the bottom say which process welds the part, where its sizes come from and which of them are in no
-source. A place where the part does not fit is left out, with the reason. No hole is drilled: a nut on a plate
-without a hole is placed and that is told, except a hexagon nut, whose pilot needs one.
+The line at the bottom says which process welds the part. A place where the part does not fit is left out, with the reason. No hole
+is drilled: a nut on a plate without a hole, or on one too narrow for the collar under it, is placed with its collar in the plate, and that is
+told. Only a hole wider than the nut is refused.
 
-Double click the part, in the tree or in the view, to change its size, length, material or arrangement: its weld
-follows and keeps its number. Deleting the part deletes its weld. With the weld alone deleted the part stays, and
+In the history the parts of one **OK** are one step after their sketch: a folder with all that makes the part and seats it. Double-click it
+to change all of them; its arrow shows what is in it.
+
+Double click the part in the tree or its step in the history to change its size, length, material or arrangement: its weld
+follows and keeps its number. Double click one of several in the view to change that one alone: it becomes a part of its own. Several of one
+part have one symbol, with their number and spacing, or with their number in the tail where they are not evenly in a row. Deleting the part deletes its weld. With the weld alone deleted the part stays, and
 **OK** in its panel welds it again. A copied part comes without a weld.
 
 | Part | What is drawn at its foot |
 |---|---|
 | Stud or pin, drawn arc (783) | the weld collar, with the sizes of ISO 13918 where it gives them |
 | Stud or pin, short cycle (784) or tip ignition (786) | a thin ring, and a melted layer under the foot |
-| Earth tab | a low ring along its outline, and a melted layer under the foot |
-| Flanged nut, weld screw | a thin ring, and three melted spots |
-| Square nut, hexagon nut | nothing outside; four or three melted spots, under the corners |
+| Threaded weld-on end, threaded boss, earthing boss (135) | a fillet all round |
+| Earth tab | a thin ring round the disc under its foot, and a melted layer under that |
+| Flanged nut, weld screw | nothing outside; three melted spots at the rim |
+| Square nut, hexagon nut | nothing outside; four or three melted spots at the corners, which show a little |
 
-The sizes of rings, layers and spots are drawing sizes, not taken from a standard. A locking nut's squeezed thread, and the
-sleeve and the paper of an insulated cup head pin, are shown in the pictures only: no source gives their sizes. The nut tables (ISO 21670,
-DIN 928, DIN 929) were gathered from suppliers and not read in the standards.
+The sizes of rings, layers and spots are drawing sizes, not taken from a standard. The
+sleeve and the paper of an insulated cup head pin are shown in the drawings only: no source gives their sizes. A locking nut's thread is
+squeezed a little, which is not drawn. The nut tables (ISO 21670,
+DIN 928, DIN 929) were gathered from suppliers and not read in the standards. `weld.part.library` says of every kind where its sizes were
+read, whether they are one maker's and which are in no source.
+
+A part with a metric thread has it noted on its face. **Modeled thread** in the panel cuts it into the part instead, which takes seconds; the
+preview stays plain. Where the thread would end at the plate it stops a little short of it.
 
 In the **Weld** panel, type Stud welds a stud that is there already. A click on a bare plate opens Weld-on Parts.
 Scripts use `weld.part.place`, `weld.part.edit` and `weld.part.library`.

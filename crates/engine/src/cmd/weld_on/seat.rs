@@ -37,6 +37,8 @@ struct Foot {
     reach: f64,
     /// Width and depth of what lies under the face, in the hole.
     sink: Option<[f64; 2]>,
+    /// What lies in the hole is a nut's collar: it is built in any plate, also where there is no hole for it or a narrower one.
+    collar: bool,
     /// The width of what may come up through a nut: its thread or bore.
     through: f64,
     /// It goes over a hole.
@@ -57,15 +59,12 @@ impl Foot {
                 flange.map_or((*af, corners, *pilot), |f| (f[0], corners.max(f[0]), *pilot))
             }
             Solid::Oval { flange: [long, wide, _], .. } => (*wide, *long, None),
+            Solid::Tab(tab) if tab.disc.is_some() => (m.foot, m.foot, None),
             // (its flat foot, which does not lie even about the place it is welded at)
             Solid::Tab(tab) => {
                 let [short, far] = [-tab.foot[0], tab.foot[1]].map(|reach| 2.0 * reach);
                 let (short, far) = (short.min(far), short.max(far));
                 (tab.wide.min(short), point_layout::diagonal(tab.wide, far), None)
-            }
-            Solid::Block(block) => {
-                let [long, wide, _] = block.size;
-                (long.min(wide), point_layout::diagonal(long, wide), None)
             }
             // (about its thread, which may lie near one end)
             Solid::Slab(slab) => {
@@ -94,6 +93,7 @@ impl Foot {
             cover,
             round,
             reach: m.collar.map_or(round, |c| round.max(c[0])) / 2.0,
+            collar: sink.is_some() && k.what == What::Nut,
             sink,
             through: bore,
             // (a corner nut's thread is in its other leg)
@@ -349,7 +349,7 @@ fn stand(foot: &Foot, flat: &Flat, p: Vec3, taken: &[(usize, Vec3)]) -> Told<(Ve
             return Err(format!("the hole is {:.2} mm wide, and the part covers only {:.2} mm", 2.0 * h.radius, foot.cover));
         }
         (Some(h), _) if !h.straight => return Err("the hole is countersunk on this side: place it on the other side".into()),
-        (Some(h), Some([wide, deep])) => {
+        (Some(h), Some([wide, deep])) if !foot.collar => {
             if 2.0 * h.radius < wide - TOUCH {
                 return Err(format!("the hole is {:.2} mm wide, and the part needs one of {wide:.2} mm", 2.0 * h.radius));
             }
@@ -358,9 +358,9 @@ fn stand(foot: &Foot, flat: &Flat, p: Vec3, taken: &[(usize, Vec3)]) -> Told<(Ve
                 return Err(format!("the hole is {:.2} mm deep, and the part needs {deep:.2} mm", hit.distance));
             }
         }
-        (Some(_), None) => {}
-        (None, Some([wide, _])) => return Err(format!("the part needs a hole of {wide:.2} mm there")),
-        (None, None) => {
+        (Some(_), _) => {}
+        (None, Some([wide, _])) if !foot.collar => return Err(format!("the part needs a hole of {wide:.2} mm there")),
+        (None, _) => {
             if let Some(h) = flat.holes.iter().find(|h| p.dist(h.middle) < h.radius) {
                 return Err(format!("there is a hole of {:.2} mm", 2.0 * h.radius));
             }
@@ -570,19 +570,30 @@ fn nearest_edges(flat: &Flat, at: Vec3) -> Vec<(Vec3, f64)> {
     [Some(first), second].into_iter().flatten().collect()
 }
 
-/// What the user should know of `seats`: a nut on a face without a hole has nothing to screw through.
-pub(crate) fn notes(s: &Session, k: &WeldKind, _m: &Made, seats: &[Seat]) -> Vec<String> {
+/// What the user should know of `seats`: a nut on a face without a hole has nothing to screw through, and one whose collar is wider than
+/// its hole stands with it in the plate.
+pub(crate) fn notes(s: &Session, k: &WeldKind, m: &Made, seats: &[Seat]) -> Vec<String> {
     let Some(world) = s.world_state().ok().filter(|_| k.what == What::Nut) else { return Vec::new() };
-    let closed = |seat: &&Seat| {
-        let Some(part) = world.body(&seat.body) else { return false };
-        let rim = part.body.rim_edges(&[seat.face]).unwrap_or_default();
-        !matches!(part.body.closest_to_point(&[], &rim, seat.at.into()), Ok(Some(edge)) if edge.distance <= TOUCH)
+    // the diameter of the hole under it; 0: none
+    let hole = |seat: &Seat| -> Option<f64> {
+        let body = &world.body(&seat.body)?.body;
+        let rim = body.rim_edges(&[seat.face]).unwrap_or_default();
+        let edge = body.closest_to_point(&[], &rim, seat.at.into()).ok().flatten().filter(|edge| edge.distance <= TOUCH);
+        let on = |e: &usize| solidcraft_kernel::edge_circle(body, *e).filter(|c| (c.center.dist(seat.at) - c.radius).abs() < TOUCH);
+        Some(edge.map_or(0.0, |_| rim.iter().find_map(on).map_or(f64::INFINITY, |c| 2.0 * c.radius)))
     };
-    match (seats.iter().filter(closed).count(), seats.len()) {
+    let holes: Vec<f64> = seats.iter().filter_map(hole).collect();
+    let mut notes = match (holes.iter().filter(|wide| **wide == 0.0).count(), seats.len()) {
         (0, _) => Vec::new(),
-        (_, 1) => vec!["There is no hole under the nut: drill one for its screw.".into()],
+        (_, 1) => vec!["There is no hole under the nut: drill one for its screw.".to_owned()],
         (n, all) => vec![format!("There is no hole under {n} of the {all} nuts: drill one for each screw.")],
+    };
+    if let Some([wide, _]) = Foot::of(k, m).sink
+        && holes.iter().any(|hole| *hole > 0.0 && *hole < wide - TOUCH)
+    {
+        notes.push(format!("The nut's collar is {wide:.2} mm wide and does not fit its hole: it stands in the plate."));
     }
+    notes
 }
 
 #[cfg(test)]
@@ -609,7 +620,7 @@ mod tests {
     }
 
     fn made(solid: Solid, thread: Option<(f64, f64)>, foot: f64) -> Made {
-        Made { solid, thread, thread_from_to: [0.0; 2], inside: thread.is_some(), collar: None, foot, len: None }
+        Made { solid, thread, thread_from_to: [0.0; 2], inside: thread.is_some(), collar: None, foot, len: None, detail: Default::default() }
     }
 
     /// The hexagon nut M8 of DIN 929: 14 across flats, 14 / cos 30 = 16.166 across corners, its pilot 10.5 x 0.5.
@@ -664,19 +675,24 @@ mod tests {
         }
     }
 
-    /// With its pilot it needs a hole of 10.5; without, it is placed on the bare plate, and told. A hole of 15 is wider
-    /// than the 14 the nut covers. A hole of 11 only 0.3 deep is too shallow for a pilot of 0.5.
+    /// With its pilot of 10.5 or without, it is placed on the bare plate, and told; on a hole of 9 with its pilot in the plate, which is told
+    /// too. A hole of 15 is wider than the 14 the nut covers. A hole only 0.3 deep takes it as well.
     #[test]
     fn weld_on_a_nut_without_its_hole_w906() {
         let mut s = plate();
-        refused(&s, &nut(true), at(0.0, 18.0), "10.50 mm");
-        let (seats, _) = seat(&s, &nut(false), &[at(0.0, 18.0)], None).unwrap();
-        assert!(seats[0].at.dist(at(0.0, 18.0)) < 1e-9);
-        assert_eq!(notes(&s, of(&nut(false)), &nut(false), &seats).len(), 1);
+        for nut in [nut(true), nut(false)] {
+            let (seats, _) = seat(&s, &nut, &[at(0.0, 18.0)], None).unwrap();
+            assert!(seats[0].at.dist(at(0.0, 18.0)) < 1e-9);
+            assert_eq!(notes(&s, of(&nut), &nut, &seats).len(), 1);
+        }
+        run(&mut s, "solid.hole", json!({"position": [40, 18, 0], "diameter": 9}));
+        let (seats, _) = seat(&s, &nut(true), &[at(40.0, 18.0)], None).unwrap();
+        let told = notes(&s, of(&nut(true)), &nut(true), &seats);
+        assert!(matches!(told.as_slice(), [one] if one.contains("10.50 mm")), "{told:?}");
         run(&mut s, "solid.hole", json!({"position": [0, 0, 0], "diameter": 15}));
         refused(&s, &nut(false), at(7.5, 0.0), "15.00 mm");
         run(&mut s, "solid.cylinder", json!({"base": [0, -18, -0.3], "radius": 5.5, "height": 1, "operation": "cut"}));
-        refused(&s, &nut(true), at(5.5, -18.0), "0.30 mm deep");
+        assert!(seat(&s, &nut(true), &[at(5.5, -18.0)], None).is_ok());
     }
 
     /// Along the plate's long side, 20 apart from x = -40: the sixth would stand at 60, past the edge at 50. From x = -10

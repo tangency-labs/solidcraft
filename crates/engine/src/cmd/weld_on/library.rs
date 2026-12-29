@@ -15,11 +15,8 @@ fn listed(k: &'static WeldKind) -> WeldPartKind {
         group: match k.group {
             Group::Stud => "stud",
             Group::Nut => "nut",
-            Group::Screw => "screw",
             Group::Earthing => "earthing",
             Group::Pin => "pin",
-            Group::Boss => "boss",
-            Group::Plate => "plate",
         },
         what: match k.what {
             What::Stud => "stud",
@@ -56,6 +53,6 @@ pub(super) fn library(_s: &mut Session, p: &Value) -> Result<Value> {
         Some(Value::String(id)) => vec![listed(kind(id).ok_or_else(|| bad(CMD, format!("unknown kind `{id}`")))?)],
         Some(_) => return Err(bad(CMD, "`kind` must be text")),
     };
-    let reply = WeldPartLibrary { groups: vec!["stud", "nut", "screw", "earthing", "pin", "boss", "plate"], kinds, param_warnings: Vec::new() };
+    let reply = WeldPartLibrary { groups: vec!["stud", "nut", "earthing", "pin"], kinds, param_warnings: Vec::new() };
     serde_json::to_value(reply).map_err(|e| bad(CMD, e.to_string()))
 }

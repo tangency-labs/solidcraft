@@ -209,8 +209,15 @@ pub fn open(app: &mut SolveApp, component: u64) {
 /// Whether it did.
 pub(crate) fn double_click_weld_part(app: &mut SolveApp, body: &str) -> bool {
     let Some(component) = component_for_bodies_where(app, &[body.to_owned()], |doc, c| doc.weld_parts.contains_key(&c)) else { return false };
-    open(app, component);
-    true
+    // (the one double-clicked: all its places are changed from the history)
+    let frames = app.session.doc.body_frames(&app.session.model.state());
+    match frames.into_iter().find(|(name, ..)| name == body).and_then(|(_, _, path, _)| path.last().copied()) {
+        Some(occurrence) => crate::dialogs_weld_part::open_one(app, component, occurrence),
+        None => {
+            open(app, component);
+            true
+        }
+    }
 }
 
 pub fn rows(app: &SolveApp, host: &mut impl ToolBody, k: &mut Resize) -> bool {

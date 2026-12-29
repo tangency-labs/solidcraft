@@ -1,6 +1,6 @@
 //! Weld-on Parts (`weld.part.place`, `weld.part.edit`): studs, weld nuts, earthing parts and pins, each placed together
 //! with its weld. The kinds and sizes come from `weld.part.library`; the commands check the values. A row that means
-//! nothing for the kind picked is not there. A new part is found first, in a grid of small drawings ([`Finding`]); a click there
+//! nothing for the kind picked is not there. A new part is found first, in a grid of small pictures ([`Finding`]); a click there
 //! folds the grid away and shows the part with its rows.
 
 use std::collections::BTreeMap;
@@ -12,8 +12,8 @@ use solidcraft_engine::Sel;
 use solidcraft_engine::doc::expr::Kind as ValueKind;
 use solidcraft_engine::doc::physical_material::Family;
 use solidcraft_engine::doc::{DEFAULT_MATERIAL, Document, UserMaterial};
-use solidcraft_ui_intent::form::{Drawing, Readout, Tile};
-use solidcraft_ui_text::{format, tr_by_id, tr_label};
+use solidcraft_ui_intent::form::Tile;
+use solidcraft_ui_text::{format, tr_by_id};
 
 use crate::SolveApp;
 use crate::dialogs::Kind;
@@ -28,14 +28,23 @@ const EDIT: &str = "weld.part.edit";
 pub(crate) const PLACES: &str = "ui.weld_part.places";
 const DIRECTION: &str = "ui.weld_part.direction";
 /// The groups in the order of their buttons: a group's id in the library and its label.
-const GROUPS: [(&str, &str); 7] = [
+const GROUPS: [(&str, &str); 4] = [
     ("stud", "ui.weld_part.group.stud"),
     ("nut", "ui.weld_part.group.nut"),
-    ("screw", "ui.weld_part.group.screw"),
     ("earthing", "ui.weld_part.group.earthing"),
     ("pin", "ui.weld_part.group.pin"),
-    ("boss", "ui.weld_part.group.boss"),
-    ("plate", "ui.weld_part.group.plate"),
+];
+/// Plainer words some parts are searched by, in English: by a kind's id.
+const ALSO: [(&str, &str); 9] = [
+    ("stud_ud", "plain"),
+    ("stud_sd", "shear stud headed"),
+    ("screw_weld", "stud bolt through hole"),
+    ("pin_t", "t-pin"),
+    ("nut_barrel_round", "round"),
+    ("boss_thread", "round nut arc welded"),
+    ("boss_blind", "nut arc welded"),
+    ("earth_tab", "push-on"),
+    ("pin_cup", "disc washer"),
 ];
 /// What Arrange offers, by its index.
 const ARRANGE: [&str; 4] = ["ui.weld_part.single", "ui.weld_part.row", "ui.weld_part.grid", "ui.weld_part.circle"];
@@ -52,6 +61,8 @@ const SHAPES: [&str; 6] = [
     "ui.weld_part.shape.coarse",
 ];
 const COARSE: usize = 5;
+/// By which a new stud is welded: with the pistol, without a ceramic ring (AlexanderMech, 29 Dec 2026).
+const TIP: usize = 2;
 const WELDINGS: [&str; 3] = ["ui.weld_part.welding.arc", "ui.weld_part.welding.short", "ui.weld_part.welding.tip"];
 const THREADS: [&str; 3] = ["ui.weld_part.thread.full", "ui.weld_part.thread.partial", "ui.weld_part.thread.reduced"];
 /// Nearly the same stud as FD: not offered, a saved one keeps its name.
@@ -79,24 +90,23 @@ struct PartKind {
     what: String,
     label: String,
     standard: String,
-    source: String,
-    one_maker: bool,
     processes: Vec<String>,
     keys: Vec<String>,
-    proposed: Vec<String>,
     /// The metals it comes in, the usual one first.
     #[serde(default)]
     materials: Vec<String>,
     sizes: Vec<Size>,
-    /// From the side and from above, drawn when its tile is first in sight: the library is shared, so once for all panels.
-    #[serde(skip)]
-    views: OnceLock<Vec<Drawing>>,
 }
 
 impl PartKind {
     /// The dimensions that have a box of their own. The length has its row, and `under` of a screw is its Welded buttons.
     fn boxes(&self) -> impl Iterator<Item = &str> {
         self.keys.iter().map(String::as_str).filter(move |key| *key != "len" && !(*key == "under" && self.what == "screw"))
+    }
+
+    /// Whether it has a metric thread, which can be cut into it.
+    fn threaded(&self) -> bool {
+        self.keys.iter().any(|key| key == "pitch")
     }
 
     /// Whether the part has a length to choose.
@@ -113,11 +123,6 @@ impl PartKind {
         }
     }
 
-    /// Its name with its standard or maker.
-    fn shown(&self) -> String {
-        if self.standard.is_empty() { self.name() } else { format!("{} ({})", self.name(), self.standard) }
-    }
-
     /// Its place among [`GROUPS`]; past them for a group no button stands for.
     fn group(&self) -> usize {
         GROUPS.iter().position(|(id, _)| *id == self.group).unwrap_or(GROUPS.len())
@@ -126,16 +131,6 @@ impl PartKind {
     /// The size it opens with, an index into its sizes.
     fn usual_size(&self) -> usize {
         self.sizes.iter().position(|row| row.size == "M8").unwrap_or(0)
-    }
-
-    /// What its tile shows of its usual size: a stud from the side, any other part from above too, for many differ only there.
-    fn views(&self) -> &[Drawing] {
-        let views = self.views.get_or_init(|| {
-            let size = self.sizes.get(self.usual_size()).map(|row| row.size.as_str());
-            crate::weld_part_sketch::views(&self.id, size)
-        });
-        let shown = if self.group == "stud" { 1 } else { 2 };
-        views.get(..shown).unwrap_or_default()
     }
 
     fn usual_metal(&self) -> &str {
@@ -219,6 +214,7 @@ fn found(lib: &[PartKind]) -> Vec<Found> {
         let mut words = vec![name.as_str(), &kind.label, &kind.standard, &kind.group];
         words.extend(GROUPS.get(group).map(|(_, label)| tr_by_id(label)));
         words.extend(kind.sizes.iter().map(|row| row.size.as_str()));
+        words.extend(ALSO.iter().filter(|(id, _)| *id == kind.id).map(|(_, also)| *also));
         // (DIN929 as well as DIN 929)
         let words = format!("{} {} ", words.join(" "), kind.standard.replace(' ', "")).to_lowercase();
         if let Some(same) = all.iter_mut().find(|one| shape.is_some() && one.shape == shape) {
@@ -302,129 +298,22 @@ fn metal_row(app: &SolveApp, host: &mut impl ToolBody, lib: &[PartKind], names: 
 /// One component placed in the design, at one place or more.
 #[derive(Clone, Debug)]
 struct Placed {
-    component: u64,
-    name: String,
-    /// Index into the library.
-    kind: usize,
-    size: String,
-    length: Option<f64>,
-    /// Its placements: id and name.
-    at: Vec<(u64, String)>,
+    /// Its placements, by id.
+    at: Vec<u64>,
     material: String,
     no_symbol: bool,
 }
 
-impl Placed {
-    /// Those of `picked` that are placements of this part.
-    fn among(&self, picked: &[u64]) -> Vec<u64> {
-        self.at.iter().map(|(id, _)| *id).filter(|id| picked.contains(id)).collect()
-    }
-}
-
-/// The weld-on parts of the design.
-fn placed(app: &SolveApp, lib: &[PartKind]) -> Vec<Placed> {
+/// The weld-on part `component` as it stands in the design.
+fn placed(app: &SolveApp, component: u64) -> Placed {
     let doc = &app.session.doc;
     let state = app.session.model.state();
-    let owners = doc.model_body_components(&state);
-    let found = doc.weld_parts.iter().filter_map(|(component, record)| {
-        let part = doc.parts.get(component)?;
-        let own = state.bodies.iter().zip(&owners).find(|(_, owner)| *owner == component);
-        let weld = record.weld.and_then(|id| doc.welds.iter().find(|w| w.id == id));
-        Some(Placed {
-            component: *component,
-            name: doc.components.iter().find(|c| c.id == *component)?.name.clone(),
-            kind: lib.iter().position(|kind| kind.id == part.family)?,
-            size: part.size.clone(),
-            length: part.length.or_else(|| record.typed.get("len").copied()),
-            at: doc.occurrences.iter().filter(|o| o.component == *component).map(|o| (o.id, o.name.clone())).collect(),
-            material: own.and_then(|(body, _)| doc.materials.get(&body.name)).map_or_else(|| DEFAULT_MATERIAL.to_owned(), String::clone),
-            no_symbol: weld.is_some_and(|w| w.symbol_deleted),
-        })
-    });
-    found.collect()
-}
-
-/// A value of several parts: `shared` by them all, else none, and what stands in its row now.
-#[derive(Clone, Debug)]
-struct Common<T> {
-    shared: Option<T>,
-    now: Option<T>,
-}
-
-impl<T: Clone + PartialEq> Common<T> {
-    fn of(mut values: impl Iterator<Item = T>) -> Self {
-        let shared = values.next().filter(|first| values.all(|v| v == *first));
-        Self { now: shared.clone(), shared }
-    }
-
-    /// What the parts are to have instead; none where the row was left as it was.
-    fn changed(&self) -> Option<&T> {
-        self.now.as_ref().filter(|_| self.now != self.shared)
-    }
-}
-
-/// Several parts of the list changed together.
-#[derive(Clone, Debug)]
-struct Several {
-    /// Indices into the library, each kind once.
-    kinds: Vec<usize>,
-    size: Common<String>,
-    /// Typed dimensions in place of a listed size, brought along from one part.
-    custom: Option<SizeRows>,
-    /// As text, empty where a part has none.
-    length: Common<String>,
-    material: Common<String>,
-    /// For a typed metal, the one it is like.
-    like: String,
-    no_symbol: Common<bool>,
-}
-
-/// A size as its rows have it.
-#[derive(Clone, Debug)]
-struct SizeRows {
-    /// The kind it is a size of, an index into the library.
-    kind: usize,
-    /// None: the typed dimensions.
-    listed: Option<String>,
-    typed: Vec<(String, String)>,
-    thread_name: String,
-    head: usize,
-}
-
-/// The rows from Arrange on.
-#[derive(Clone, Debug, PartialEq)]
-struct LayoutRows {
-    arrange: usize,
-    count: [String; 2],
-    pitch: [String; 2],
-    diameter: String,
-    start: String,
-    along: Option<[f64; 3]>,
-    longest: bool,
-    direction: Vec<Sel>,
-}
-
-/// What was changed in the panel and not confirmed yet: it goes along when other parts are taken from the list.
-#[derive(Clone, Debug, Default)]
-struct Changes {
-    size: Option<SizeRows>,
-    /// The side a listed screw is welded on, as `WeldPart::head`.
-    head: Option<usize>,
-    length: Option<String>,
-    /// The metal, and for a typed one the metal it is like.
-    metal: Option<(String, String)>,
-    no_symbol: Option<bool>,
-    layout: Option<LayoutRows>,
-}
-
-impl Changes {
-    fn none(&self) -> bool {
-        self.size.is_none()
-            && self.head.is_none()
-            && self.length.is_none()
-            && self.metal.is_none()
-            && self.no_symbol.is_none()
-            && self.layout.is_none()
+    let own = state.bodies.iter().find(|body| doc.model_body_component(body) == component);
+    let weld = doc.weld_parts.get(&component).and_then(|record| record.weld).and_then(|id| doc.welds.iter().find(|w| w.id == id));
+    Placed {
+        at: doc.occurrences.iter().filter(|o| o.component == component).map(|o| o.id).collect(),
+        material: own.and_then(|body| doc.materials.get(&body.name)).map_or_else(|| DEFAULT_MATERIAL.to_owned(), String::clone),
+        no_symbol: weld.is_some_and(|w| w.symbol_deleted),
     }
 }
 
@@ -465,22 +354,18 @@ pub struct WeldPart {
     metal_picked: bool,
     /// A stud's rows, also those its kind does not read.
     stud: [usize; 3],
+    /// Which of the kind's processes it is welded by.
+    process: usize,
     /// Built without its weld symbol.
     no_symbol: bool,
-    /// Several parts of the list are changed together; [`Self::editing`] is the first of them.
-    several: Option<Several>,
+    /// Its thread is cut into it: never unless asked for, since that takes seconds.
+    modeled: bool,
     /// The placements the change is for, by id; none while a new part is placed.
     picked: Vec<u64>,
     /// They are all of their part's: else they become a part of their own.
     whole: bool,
     /// They are lit in the view as long as the panel is open.
     lit: Vec<Sel>,
-    /// Changes that mean nothing for the parts picked now, such as a size of another kind: they wait for a part they fit.
-    kept: Changes,
-    /// The new part that was being set up when parts were taken from the list: it is there again once none is.
-    draft: Option<Box<(WeldPart, Vec<SelInput>)>>,
-    /// The parts of the design, read again when it changes.
-    placed: Option<(Arc<Document>, Arc<Vec<Placed>>)>,
     /// The part under the pointer, before the click.
     pub(crate) hover: crate::weld_part_hover::Hover,
     /// The component changed; none while a new part is placed.
@@ -529,22 +414,21 @@ fn fresh(app: &SolveApp, lib: Arc<Vec<PartKind>>) -> WeldPart {
         material: String::new(),
         wanted: (app.preferences.weld_part_material.clone(), app.preferences.weld_part_material_like.clone()),
         metal_picked: false,
-        stud: [0; 3],
+        stud: [0, TIP, 0],
+        process: 0,
         no_symbol: app.preferences.weld_part_no_symbol,
-        several: None,
+        modeled: false,
         picked: Vec::new(),
         whole: true,
         lit: Vec::new(),
-        kept: Changes::default(),
-        draft: None,
-        placed: None,
         hover: Default::default(),
         editing: None,
         put_at: 0,
         weld: None,
         opened: Map::new(),
     };
-    choose(doc, &mut k, 0);
+    let first = k.lib.iter().position(|kind| kind.id == stud_id(k.stud)).unwrap_or(0);
+    choose(doc, &mut k, first);
     k
 }
 
@@ -560,6 +444,16 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
         find(&mut k, false);
         (Kind::WeldPart(Box::new(k)), vec![places, direction_input()])
     })
+}
+
+/// Opens the panel of the part `component` in the place of the dialog there is, for its placement `occurrence` alone.
+pub(crate) fn open_one(app: &mut SolveApp, component: u64, occurrence: u64) -> bool {
+    let Some((k, inputs)) = open(app, library(app), component, Some(&[occurrence])) else { return false };
+    crate::dialogs::cancel(app);
+    app.session.clear_selection();
+    app.tree.picked_components = vec![component];
+    app.dialog = Some(crate::dialogs::Dialog::new(Kind::WeldPart(Box::new(k)), inputs));
+    true
 }
 
 /// Edit: the panel of a weld-on part of the design, all rows as it is now. `None` for any other component.
@@ -596,13 +490,15 @@ fn open(app: &SolveApp, lib: Arc<Vec<PartKind>>, component: u64, picked: Option<
     if let Some(mm) = part.length.or_else(|| typed.get("len").copied()) {
         length_to(doc, &mut k, mm);
     }
-    let now = placed(app, &lib).into_iter().find(|p| p.component == component)?;
+    k.process = record.and_then(|r| kind.processes.iter().position(|process| *process == r.process)).unwrap_or(0);
+    let now = placed(app, component);
     k.material.clone_from(&now.material);
     k.no_symbol = now.no_symbol;
+    k.modeled = part.thread.as_deref() == Some("modeled");
 
     k.editing = Some(component);
     k.put_at = record.map_or(now.at.len(), |r| r.at.len());
-    k.picked = picked.map_or_else(|| now.at.iter().map(|(id, _)| *id).collect(), |picked| now.among(picked));
+    k.picked = now.at.iter().copied().filter(|id| picked.is_none_or(|picked| picked.contains(id))).collect();
     k.whole = k.picked.len() == now.at.len();
     k.lit = lit(doc, &k.picked);
     // Read as the JSON the command takes, so that what is shown is what is sent back.
@@ -633,177 +529,6 @@ fn open(app: &SolveApp, lib: Arc<Vec<PartKind>>, component: u64, picked: Option<
 fn lit(doc: &Document, picked: &[u64]) -> Vec<Sel> {
     let own = doc.occurrences.iter().filter(|o| picked.contains(&o.id));
     own.map(|o| Sel::Occurrence { path: [doc.first_path(o.parent), vec![o.id]].concat() }).collect()
-}
-
-/// The panel of the placements `picked` of the list: of one part, or what several share, and only what is changed reaches
-/// them.
-fn open_picked(app: &SolveApp, lib: &Arc<Vec<PartKind>>, picked: &[u64]) -> Option<(WeldPart, Vec<SelInput>)> {
-    let doc = &app.session.doc;
-    let parts: Vec<Placed> = placed(app, lib).into_iter().filter(|p| !p.among(picked).is_empty()).collect();
-    let (mut k, inputs) = open(app, Arc::clone(lib), parts.first()?.component, Some(picked))?;
-    if parts.len() == 1 {
-        return Some((k, inputs));
-    }
-    let mut kinds: Vec<usize> = parts.iter().map(|p| p.kind).collect();
-    kinds.sort_unstable();
-    kinds.dedup();
-    k.several = Some(Several {
-        kinds,
-        size: Common::of(parts.iter().map(|p| p.size.clone())),
-        custom: None,
-        length: Common::of(parts.iter().map(|p| p.length.map(|mm| length_input::model(doc, mm)).unwrap_or_default())),
-        material: Common::of(parts.iter().map(|p| p.material.clone())),
-        like: String::new(),
-        no_symbol: Common::of(parts.iter().map(|p| p.no_symbol)),
-    });
-    (k.picked, k.lit) = (picked.to_vec(), lit(doc, picked));
-    Some((k, Vec::new()))
-}
-
-/// The rows from Arrange on, as they are.
-fn layout_rows(k: &WeldPart, inputs: &[SelInput]) -> LayoutRows {
-    LayoutRows {
-        arrange: k.arrange,
-        count: k.count.clone(),
-        pitch: k.pitch.clone(),
-        diameter: k.diameter.clone(),
-        start: k.start.clone(),
-        along: k.along,
-        longest: k.longest,
-        direction: picks(inputs, DIRECTION).to_vec(),
-    }
-}
-
-/// What the user changed in the panel of parts that stand already, with what still waits for a part it fits.
-fn changes(app: &SolveApp, k: &WeldPart, inputs: &[SelInput]) -> Changes {
-    let mut c = k.kept.clone();
-    if let Some(s) = &k.several {
-        let listed = s.size.changed().zip(s.kinds.first()).map(|(size, kind)| SizeRows {
-            kind: *kind,
-            listed: Some(size.clone()),
-            typed: Vec::new(),
-            thread_name: String::new(),
-            head: 0,
-        });
-        c.size = s.custom.clone().or(listed).or(c.size);
-        c.length = s.length.changed().cloned().or(c.length);
-        c.metal = s.material.changed().map(|name| (name.clone(), s.like.clone())).or(c.metal);
-        c.no_symbol = s.no_symbol.changed().copied().or(c.no_symbol);
-        return c;
-    }
-    let Some((was, _)) = k.editing.and_then(|component| open(app, Arc::clone(&k.lib), component, Some(&k.picked))) else { return c };
-    let typed = |k: &WeldPart| k.row().is_none().then(|| (k.typed.clone(), k.thread_name.clone(), k.head));
-    let resized = k.size != was.size || typed(k) != typed(&was);
-    if resized {
-        c.size = Some(SizeRows {
-            kind: k.kind,
-            listed: k.size_name().map(str::to_owned),
-            typed: k.typed.clone(),
-            thread_name: k.thread_name.clone(),
-            head: k.head,
-        });
-    }
-    if k.row().is_some() && k.on_its_head() != was.on_its_head() {
-        c.head = Some(k.head);
-    }
-    // (the length a new size came with is no change of its own)
-    let usual = k.row().and_then(|row| row.default_length.or_else(|| row.lengths.first().copied())).filter(|_| resized);
-    if k.length != was.length && usual.is_none_or(|mm| k.length != length_input::model(&app.session.doc, mm)) {
-        c.length = Some(k.length.clone());
-    }
-    if k.material != was.material {
-        c.metal = Some((k.material.clone(), k.wanted.1.clone()));
-    }
-    if k.no_symbol != was.no_symbol {
-        c.no_symbol = Some(k.no_symbol);
-    }
-    let rows = layout_rows(k, inputs);
-    if k.can_arrange() && rows != layout_rows(&was, &[]) {
-        c.layout = Some(rows);
-    }
-    c
-}
-
-/// Puts the changes `c` into the rows of the parts picked now; what means nothing for them stays in `k.kept`.
-fn carry(app: &SolveApp, k: &mut WeldPart, inputs: &mut [SelInput], c: Changes) {
-    let doc = &app.session.doc;
-    let lib = Arc::clone(&k.lib);
-    let takes = |kind: &PartKind, (name, like): &(String, String)| metal_for(doc, &lib, kind, &(name.clone(), like.clone())) == *name;
-    let Changes { size, head, length, metal, no_symbol, layout } = c;
-    if k.editing.is_none() {
-        k.kept = Changes { size, head, length, metal, no_symbol, layout };
-        return;
-    }
-    if let Some(s) = k.several.as_mut() {
-        let kinds: Vec<&PartKind> = s.kinds.iter().filter_map(|i| lib.get(*i)).collect();
-        match size {
-            Some(rows) if s.kinds == [rows.kind] => match rows.listed {
-                Some(size) => s.size.now = Some(size),
-                None => s.custom = Some(rows),
-            },
-            other => k.kept.size = other,
-        }
-        match length {
-            Some(length) if kinds.iter().all(|kind| kind.long()) => s.length.now = Some(length),
-            other => k.kept.length = other,
-        }
-        match metal {
-            Some(metal) if kinds.iter().all(|kind| takes(kind, &metal)) => (s.material.now, s.like) = (Some(metal.0), metal.1),
-            other => k.kept.metal = other,
-        }
-        s.no_symbol.now = no_symbol.or(s.no_symbol.now);
-        (k.kept.head, k.kept.layout) = (head, layout);
-        return;
-    }
-    let Some(kind) = lib.get(k.kind) else { return };
-    match size {
-        Some(rows) if rows.kind == k.kind => {
-            let had = k.length_mm(app);
-            let listed = rows.listed.as_ref().and_then(|size| kind.sizes.iter().position(|row| row.size == *size));
-            size_to(doc, k, listed.unwrap_or(kind.sizes.len()));
-            if listed.is_none() {
-                (k.typed, k.thread_name, k.head) = (rows.typed, rows.thread_name, rows.head);
-            }
-            // The length it had, where the new size comes in it.
-            if let Some(had) = had.filter(|had| k.lengths().iter().any(|l| (l - had).abs() < 1e-9)) {
-                length_to(doc, k, had);
-            }
-        }
-        other => k.kept.size = other,
-    }
-    if kind.what == "screw" {
-        k.head = head.unwrap_or(k.head);
-    } else {
-        k.kept.head = head;
-    }
-    match length {
-        Some(length) if kind.long() => {
-            k.listed_length = k.lengths().len();
-            match mm(app, "", &length) {
-                Ok(mm) => length_to(doc, k, mm),
-                Err(_) => k.length = length,
-            }
-        }
-        other => k.kept.length = other,
-    }
-    match metal {
-        Some(metal) if takes(kind, &metal) => {
-            k.material.clone_from(&metal.0);
-            k.wanted = metal;
-        }
-        other => k.kept.metal = other,
-    }
-    k.no_symbol = no_symbol.unwrap_or(k.no_symbol);
-    match layout {
-        Some(rows) if k.can_arrange() => {
-            (k.arrange, k.count, k.pitch) = (rows.arrange, rows.count, rows.pitch);
-            (k.diameter, k.start, k.along, k.longest) = (rows.diameter, rows.start, rows.along, rows.longest);
-            if let Some(direction) = inputs.iter_mut().find(|input| input.label == DIRECTION) {
-                direction.items = rows.direction;
-            }
-        }
-        other => k.kept.layout = other,
-    }
 }
 
 /// OK went through: the metal the user picked for a new part and its weld symbol are those of the next new one, after a
@@ -845,6 +570,17 @@ impl WeldPart {
     /// Whether the part can be set out in a row, a grid or a circle: that starts from one place.
     fn can_arrange(&self) -> bool {
         self.editing.is_none() || (self.put_at <= 1 && self.whole)
+    }
+
+    /// Whether no part was clicked yet: nothing is drawn and nothing can be placed.
+    pub(crate) fn unchosen(&self) -> bool {
+        self.finding.as_ref().is_some_and(|f| !f.chosen)
+    }
+
+    /// The part the grid opens with, taken without a click.
+    #[cfg(test)]
+    pub(crate) fn take_first(&mut self) {
+        self.finding = None;
     }
 
     /// What the view lights while the panel is open.
@@ -890,9 +626,9 @@ impl WeldPart {
     }
 }
 
-/// Opens the grid of parts at the group of the one there is now.
+/// Opens the grid of parts: at the group of the one that was `chosen`, else with all of them and none marked.
 fn find(k: &mut WeldPart, chosen: bool) {
-    let group = k.kind().map(PartKind::group);
+    let group = k.kind().filter(|_| chosen).map(PartKind::group);
     k.finding = Some(Finding { parts: Arc::new(found(&k.lib)), search: String::new(), group, chosen });
 }
 
@@ -900,6 +636,7 @@ fn find(k: &mut WeldPart, chosen: bool) {
 fn choose(doc: &Document, k: &mut WeldPart, index: usize) {
     let was = k.row().map(|row| row.size.clone()).unwrap_or_default();
     k.kind = index;
+    k.process = 0;
     k.typed.clear();
     k.thread_name.clear();
     let lib = Arc::clone(&k.lib);
@@ -952,20 +689,16 @@ fn dimension_name(key: &str) -> String {
     }
 }
 
-pub fn rows(app: &SolveApp, host: &mut impl ToolBody, k: &mut WeldPart, inputs: &mut Vec<SelInput>) -> bool {
+pub fn rows(app: &SolveApp, host: &mut impl ToolBody, k: &mut WeldPart, inputs: &[SelInput]) -> bool {
     let lib = Arc::clone(&k.lib);
     if lib.is_empty() {
         host.hide_picks(&[DIRECTION]);
         return render(host, [Field::hint("weld_part_unavailable", tr_by_id("ui.weld_part.unavailable"))]);
     }
-    let enter = if k.several.is_some() { several_rows(app, host, k, &lib) } else { part_rows(app, host, k, inputs, &lib) };
-    if !k.whole && k.several.is_none() {
+    let enter = part_rows(app, host, k, inputs, &lib);
+    if !k.whole {
         render(host, [Field::hint("weld_part_own", tr_by_id("ui.weld_part.own"))]);
     }
-    if !k.kept.none() {
-        render(host, [Field::hint("weld_part_kept", tr_by_id("ui.weld_part.kept"))]);
-    }
-    list_rows(app, host, k, inputs);
     enter
 }
 
@@ -1001,6 +734,9 @@ fn part_rows(app: &SolveApp, host: &mut impl ToolBody, k: &mut WeldPart, inputs:
     if k.can_arrange() {
         enter |= arrange_rows(host, k, inputs);
     }
+    if kind.threaded() {
+        render(host, [Field::toggle("weld_part_modeled", "parts.thread.modeled", &mut k.modeled)]);
+    }
     welding_row(app, host, k, lib);
     let Some(kind) = lib.get(k.kind) else { return enter };
     render(host, [Field::toggle("weld_part_no_symbol", "ui.weld_part.no_symbol", &mut k.no_symbol)]);
@@ -1013,185 +749,6 @@ fn part_rows(app: &SolveApp, host: &mut impl ToolBody, k: &mut WeldPart, inputs:
     enter
 }
 
-/// The rows of several parts: each shows what they share, or that they differ.
-fn several_rows(app: &SolveApp, host: &mut impl ToolBody, k: &mut WeldPart, lib: &[PartKind]) -> bool {
-    let doc = &app.session.doc;
-    let Some(s) = k.several.as_mut() else { return false };
-    let differs = tr_by_id("ui.weld.several.differs");
-    let kinds: Vec<&PartKind> = s.kinds.iter().filter_map(|i| lib.get(*i)).collect();
-    let one = if let [kind] = kinds.as_slice() { Some(*kind) } else { None };
-    let named = one.map_or_else(|| differs.to_owned(), PartKind::shown);
-    render(host, [Field::value("weld_part_kind", "ui.weld_part.kind", &named)]);
-    let mut enter = false;
-
-    if let Some(kind) = one.filter(|kind| !kind.sizes.is_empty()) {
-        let mut names: Vec<&str> = kind.sizes.iter().map(|row| row.size.as_str()).collect();
-        // (the parts differ, or share a size that was typed)
-        let other = s.size.shared.as_deref().filter(|size| !names.contains(size));
-        let typed = s.custom.is_some() || other.is_some();
-        let head = if typed { Some("ui.weld_part.typed") } else { s.size.shared.is_none().then_some(differs) };
-        let listed = names.len();
-        names.extend(head);
-        let now = s.size.now.as_deref().filter(|_| s.custom.is_none());
-        let was = now.and_then(|size| kind.sizes.iter().position(|row| row.size == size)).unwrap_or(listed);
-        let mut at = was;
-        enter |= render(host, [Field::choice("weld_part_size", "Size", &mut at, &names)]);
-        if at != was {
-            s.size.now = kind.sizes.get(at).map_or_else(|| s.size.shared.clone(), |row| Some(row.size.clone()));
-            s.custom = None;
-        }
-    }
-
-    if !kinds.is_empty() && kinds.iter().all(|kind| kind.long()) {
-        let row = one.filter(|_| s.custom.is_none()).and_then(|kind| kind.sizes.iter().find(|row| Some(&row.size) == s.size.now.as_ref()));
-        let lengths: Vec<String> = row.map(|row| row.lengths.iter().map(|mm| length_input::model(doc, *mm)).collect()).unwrap_or_default();
-        let before = s.length.now.clone().unwrap_or_default();
-        let mut text = before.clone();
-        if lengths.is_empty() {
-            let hint = if s.length.now.is_none() { differs } else { "" };
-            enter |= render(host, [Field::expr("weld_part_length", "Length", &mut text, hint)]);
-        } else {
-            let names: Vec<&str> = lengths.iter().map(String::as_str).collect();
-            let mut at = lengths.iter().position(|length| *length == before).unwrap_or(lengths.len());
-            if s.length.now.is_none() {
-                text = differs.to_owned();
-            }
-            let help = tr_by_id("ui.weld_part.typed_tip");
-            enter |= render(host, [Field::typed_choice("weld_part_length", "Length", &mut at, &names, &mut text, true).with_help(help)]);
-            if let Some(length) = lengths.get(at) {
-                text.clone_from(length);
-            } else if text == differs {
-                text.clear();
-            }
-        }
-        if text != before {
-            // (emptied again: as the parts have it)
-            s.length.now = if text.trim().is_empty() { s.length.shared.clone() } else { Some(text) };
-        }
-    }
-
-    let mut names = kinds.first().map(|kind| metals(doc, lib, kind)).unwrap_or_default();
-    names.retain(|name| kinds.iter().all(|kind| metals(doc, lib, kind).contains(name)));
-    let now = s.material.now.clone().unwrap_or_else(|| differs.to_owned());
-    let (entered, picked) = metal_row(app, host, lib, &names, &now);
-    enter |= entered;
-    if let Some((name, over)) = picked {
-        s.like = over.unwrap_or_default();
-        s.material.now = Some(name);
-    }
-
-    let was = s.no_symbol.now.unwrap_or(false);
-    let mut off = was;
-    render(host, [Field::toggle("weld_part_no_symbol", "ui.weld_part.no_symbol", &mut off)]);
-    if off != was {
-        s.no_symbol.now = Some(off);
-    }
-    if s.size.shared.is_none() || s.length.shared.is_none() || s.material.shared.is_none() || s.no_symbol.shared.is_none() {
-        render(host, [Field::hint("weld_part_differs", tr_by_id("ui.weld_part.several_hint"))]);
-    }
-    enter
-}
-
-/// The parts placed in the design: a click on a row takes them into the panel, or out of it again ([`taken`], [`pick`]).
-fn list_rows(app: &SolveApp, host: &mut impl ToolBody, k: &mut WeldPart, inputs: &mut Vec<SelInput>) {
-    let doc = Arc::clone(&app.session.doc);
-    let parts = match &k.placed {
-        Some((read, parts)) if Arc::ptr_eq(read, &doc) => Arc::clone(parts),
-        _ => {
-            let parts = Arc::new(placed(app, &k.lib));
-            k.placed = Some((Arc::clone(&doc), Arc::clone(&parts)));
-            parts
-        }
-    };
-    let every: Vec<u64> = parts.iter().flat_map(|p| p.at.iter().map(|(id, _)| *id)).collect();
-    if every.is_empty() || !host.expanded("weld_part_placed", &format("ui.weld_part.placed_count", &[("count", &every.len().to_string())]), true) {
-        return;
-    }
-    // A part with several places that is in the panel shows them, to take one or some of them.
-    let mut shown: Vec<(&Placed, Option<u64>)> = Vec::new();
-    let mut rows = Vec::new();
-    let row = |key: String, name: &str, value: String, secondary: String, selected: bool| Readout {
-        key,
-        name: name.to_owned(),
-        copy_text: value.clone(),
-        value,
-        secondary: Some(secondary),
-        selected: Some(selected),
-        copy: false,
-    };
-    for p in parts.iter().filter(|p| !p.at.is_empty()) {
-        let size = if p.size == "typed" { tr_by_id("ui.weld_part.typed") } else { p.size.as_str() };
-        let value = [Some(size.to_owned()), p.length.map(|mm| length_input::shown(&doc, mm))].into_iter().flatten().collect::<Vec<_>>().join(", ");
-        let taken = !p.among(&k.picked).is_empty();
-        let secondary = format!("{} x, {}", p.at.len(), tr_label(&p.material));
-        shown.push((p, None));
-        rows.push(row(format!("weld_part_{}", p.component), &p.name, value, secondary, taken));
-        for (id, name) in p.at.iter().filter(|_| taken && p.at.len() > 1) {
-            shown.push((p, Some(*id)));
-            rows.push(row(format!("weld_part_place_{id}"), &format!("    {name}"), String::new(), String::new(), k.picked.contains(id)));
-        }
-    }
-    let (mut chosen, mut hovered, mut all) = (None, None, false);
-    let list = Accessory::Readouts {
-        namespace: "weld_part",
-        secondary_label: Some(tr_by_id("ui.weld_part.placed_at")),
-        rows,
-        chosen: &mut chosen,
-        hovered: &mut hovered,
-    };
-    render(
-        host,
-        [
-            Field::accessory("weld_part_list", list),
-            Field::action("weld_part_all", tr_by_id("ui.weld_part.placed_all"), k.picked.len() < every.len(), &mut all),
-        ],
-    );
-    let picked = match chosen.and_then(|i| shown.get(i)) {
-        _ if all => every,
-        Some((part, place)) => taken(&k.picked, part, *place),
-        None => return,
-    };
-    pick(app, k, inputs, &picked);
-    host.request_repaint();
-}
-
-/// The placements picked after a click on the row of `part`, or on that of its placement `place`. The part's row takes all of
-/// them, or none if all were; a placement's row takes that one alone out of all, else it goes in or out.
-fn taken(picked: &[u64], part: &Placed, place: Option<u64>) -> Vec<u64> {
-    let own = part.among(picked);
-    let whole = own.len() == part.at.len();
-    let mut now: Vec<u64> = picked.iter().copied().filter(|id| !own.contains(id)).collect();
-    match place {
-        Some(place) if whole => now.push(place),
-        Some(place) if own.contains(&place) => now.extend(own.into_iter().filter(|id| *id != place)),
-        Some(place) => now.extend(own.into_iter().chain([place])),
-        None if whole => {}
-        None => now.extend(part.at.iter().map(|(id, _)| *id)),
-    }
-    now
-}
-
-/// Takes the placements `picked` into the panel, with what was changed and not confirmed yet; none: the new part again that
-/// was being set up before.
-fn pick(app: &SolveApp, k: &mut WeldPart, inputs: &mut Vec<SelInput>, picked: &[u64]) {
-    let changed = changes(app, k, inputs);
-    let draft = k.draft.take().or_else(|| k.editing.is_none().then(|| Box::new((k.clone(), inputs.clone()))));
-    let opened = if picked.is_empty() {
-        draft.map(|draft| *draft).or_else(|| match start(app, PLACE)? {
-            (Kind::WeldPart(new), inputs) => Some((*new, inputs)),
-            _ => None,
-        })
-    } else {
-        open_picked(app, &k.lib, picked).map(|(mut next, inputs)| {
-            next.draft = draft;
-            (next, inputs)
-        })
-    };
-    let Some((next, picks)) = opened else { return };
-    (*k, *inputs) = (next, picks);
-    carry(app, k, inputs, changed);
-}
-
 /// Finding the part: a search over all groups, the groups with their numbers, and a tile for each part.
 fn find_rows(app: &SolveApp, host: &mut impl ToolBody, k: &mut WeldPart, lib: &[PartKind]) {
     let Some(mut f) = k.finding.take() else { return };
@@ -1201,7 +758,7 @@ fn find_rows(app: &SolveApp, host: &mut impl ToolBody, k: &mut WeldPart, lib: &[
     let words = f.search.to_lowercase();
     if f.search != was {
         // (a search goes over all groups; one of them can be picked after it)
-        f.group = if words.trim().is_empty() { k.kind().map(PartKind::group) } else { None };
+        f.group = k.kind().filter(|_| f.chosen && words.trim().is_empty()).map(PartKind::group);
     }
 
     let hits: Vec<&Found> = f.parts.iter().filter(|part| part.has(&words)).collect();
@@ -1225,9 +782,8 @@ fn find_rows(app: &SolveApp, host: &mut impl ToolBody, k: &mut WeldPart, lib: &[
     if shown.is_empty() {
         render(host, [Field::hint("weld_part_none", tr_by_id("ui.weld_part.none_found"))]);
     } else {
-        let tiles = shown.iter().map(|(part, kind)| Tile { key: &kind.id, name: &part.name, note: &part.standard, selected: part.is(k) });
-        let views = |i: usize, show: &mut dyn FnMut(&[Drawing])| show(shown.get(i).map_or(&[][..], |(_, kind)| kind.views()));
-        render(host, [Field::accessory("weld_part_tiles", Accessory::Tiles { tiles: tiles.collect(), views: &views, chosen: &mut chosen })]);
+        let tiles = shown.iter().map(|(part, kind)| Tile { key: &kind.id, name: &part.name, note: &part.standard, selected: f.chosen && part.is(k) });
+        render(host, [Field::accessory("weld_part_tiles", Accessory::Tiles { tiles: tiles.collect(), chosen: &mut chosen })]);
     }
     let mut keep = false;
     if f.chosen {
@@ -1250,8 +806,16 @@ fn take(app: &SolveApp, k: &mut WeldPart, lib: &[PartKind], part: &Found, search
         let of_shape = part.shape.map(|shape| stud_id([shape, k.stud[1], k.stud[2]]));
         choose(doc, k, of_shape.and_then(|id| lib.iter().position(|kind| kind.id == id)).unwrap_or(part.kind));
     }
+    let searched = |kind: &PartKind| kind.sizes.iter().position(|row| search.split_whitespace().any(|word| row.size.eq_ignore_ascii_case(word)));
+    // (a size this welding does not come in, M16 by tip ignition: the first of the shape that has it)
+    if part.shape.is_some()
+        && lib.get(k.kind).is_some_and(|kind| searched(kind).is_none())
+        && let Some(index) = lib.iter().position(|kind| kind.id != NOT_OFFERED && shape_of(kind) == part.shape && searched(kind).is_some())
+    {
+        choose(doc, k, index);
+    }
     let Some(kind) = lib.get(k.kind) else { return };
-    let asked = kind.sizes.iter().position(|row| search.split_whitespace().any(|word| row.size.eq_ignore_ascii_case(word)));
+    let asked = searched(kind);
     if let Some(size) = asked.filter(|size| *size != k.size) {
         size_to(doc, k, size);
     }
@@ -1290,21 +854,31 @@ fn thread_row(app: &SolveApp, host: &mut impl ToolBody, k: &mut WeldPart, lib: &
     }
 }
 
-/// How a stud is welded, where its shape leaves a choice.
+/// How a part is welded, where there is a choice: another stud for another process, or the same part by either.
 fn welding_row(app: &SolveApp, host: &mut impl ToolBody, k: &mut WeldPart, lib: &[PartKind]) {
-    let Some([shape, welding, thread]) = rows_of(k) else { return };
-    // (no coarse stud is welded by drawn arc)
-    let from = match shape {
-        0..3 => 0,
-        COARSE => 1,
-        _ => return,
+    let of_shape = rows_of(k).filter(|[shape, ..]| matches!(*shape, 0..3 | COARSE));
+    let Some([shape, welding, thread]) = of_shape else {
+        let processes = lib.get(k.kind).map_or(&[][..], |kind| &kind.processes);
+        if processes.len() > 1 {
+            let names: Vec<&str> = processes.iter().map(|process| welding_name(process)).collect();
+            render(host, [Field::choice("weld_part_welding", "ui.weld_part.welding", &mut k.process, &names)]);
+        }
+        return;
     };
+    // (no coarse stud is welded by drawn arc)
+    let from = usize::from(shape == COARSE);
     let was = welding.max(from) - from;
     let mut at = was;
     render(host, [Field::choice("weld_part_welding", "ui.weld_part.welding", &mut at, &WELDINGS[from..])]);
     if at != was {
         stud_to(app, k, lib, [shape, at + from, thread]);
     }
+}
+
+/// The name of a process a part can be welded by; a process without one shows its number.
+fn welding_name(process: &str) -> &str {
+    let at = ["783", "784", "786"].iter().position(|known| *known == process);
+    at.and_then(|at| WELDINGS.get(at)).copied().unwrap_or(process)
 }
 
 /// The stud of other rows, in the size and the length there were where it comes in them; a typed length stays.
@@ -1408,19 +982,13 @@ fn arrange_rows(host: &mut impl ToolBody, k: &mut WeldPart, inputs: &[SelInput])
 fn told(app: &SolveApp, k: &WeldPart, kind: &PartKind) -> Vec<String> {
     let doc = &app.session.doc;
     let mut lines = Vec::new();
-    if let Some(process) = kind.processes.first() {
+    if let Some(process) = kind.processes.get(k.process) {
         let size = |key: &str| k.row().and_then(|row| row.dims.get(key)).map(|mm| length_input::shown(doc, *mm));
         // (a flanged stud's or a pin's own collar is no weld collar: only drawn arc has one)
         lines.push(match (size("collar_d"), size("collar_h")) {
             (Some(d), Some(h)) if process == "783" => format("ui.weld_part.welded_collar", &[("process", process), ("diameter", &d), ("height", &h)]),
             _ => format("ui.weld_part.welded_by", &[("process", process)]),
         });
-    }
-    let source = if kind.one_maker { "ui.weld_part.source_one_maker" } else { "ui.weld_part.source" };
-    lines.push(format(source, &[("source", &kind.source)]));
-    let proposed: Vec<String> = kind.boxes().chain(["len"]).filter(|key| kind.proposed.iter().any(|p| p == key)).map(dimension_name).collect();
-    if !proposed.is_empty() {
-        lines.push(format("ui.weld_part.proposed", &[("list", &proposed.join(", "))]));
     }
     if let Some(component) = k.editing {
         let weld = doc.weld_parts.get(&component).and_then(|record| record.weld);
@@ -1552,7 +1120,13 @@ fn args(app: &SolveApp, k: &WeldPart, inputs: &[SelInput]) -> Result<Map<String,
     if k.can_arrange() {
         p.insert("layout".into(), layout(app, k, inputs)?);
     }
+    if let Some(process) = kind.processes.get(k.process).filter(|_| kind.processes.len() > 1) {
+        p.insert("process".into(), json!(process));
+    }
     put_metal(&mut p, &app.session.doc, kind, &k.material, &k.wanted.1);
+    if kind.threaded() && (k.modeled || k.editing.is_some()) {
+        p.insert("thread".into(), json!(if k.modeled { "modeled" } else { "cosmetic" }));
+    }
     // (a new part has its symbol unless asked otherwise)
     if k.no_symbol || k.editing.is_some() {
         p.insert("symbol".into(), json!(!k.no_symbol));
@@ -1560,66 +1134,21 @@ fn args(app: &SolveApp, k: &WeldPart, inputs: &[SelInput]) -> Result<Map<String,
     Ok(p)
 }
 
-/// One `weld.part.edit` for each of several parts, with what was changed and nothing else.
-fn several_commands(app: &SolveApp, k: &WeldPart, s: &Several) -> Result<Vec<(String, Value)>, String> {
-    let typed = s.length.changed().map(|text| mm(app, tr_by_id("Length"), text)).transpose()?;
-    let mut all = Vec::new();
-    let parts: Vec<Placed> = placed(app, &k.lib).into_iter().filter(|p| !p.among(&k.picked).is_empty()).collect();
-    for part in &parts {
-        let Some(kind) = k.lib.get(part.kind) else { continue };
-        let mut p = Map::new();
-        if let Some(rows) = &s.custom {
-            p.insert("typed".into(), typed_dims(app, &rows.typed, kind.what == "screw" && rows.head == 1)?);
-            // (without a name the part would keep that of the size it had)
-            let thread = Some(rows.thread_name.trim()).filter(|name| !name.is_empty());
-            p.insert("thread_name".into(), json!(thread.unwrap_or("typed")));
-            if let Some(length) = part.length {
-                p.insert("length".into(), json!(length));
-            }
-        } else if let Some(size) = s.size.changed().filter(|size| **size != part.size) {
-            p.insert("size".into(), json!(size));
-            let typed = app.session.doc.weld_parts.get(&part.component).map(|record| &record.typed);
-            let on_its_head = kind.what == "screw" && typed.is_some_and(|typed| typed.get("under") == Some(&0.0));
-            p.insert("typed".into(), typed_dims(app, &[], on_its_head)?);
-            // The length it had, where the new size comes in it.
-            let row = kind.sizes.iter().find(|row| row.size == *size);
-            let kept = part.length.filter(|mm| row.is_none_or(|row| row.lengths.is_empty() || row.lengths.iter().any(|l| (l - mm).abs() < 1e-9)));
-            let length = kept.or_else(|| row.and_then(|row| row.default_length.or_else(|| row.lengths.first().copied())));
-            if let Some(length) = length.filter(|_| kind.long()) {
-                p.insert("length".into(), json!(length));
-            }
-        }
-        if let Some(length) = typed.filter(|v| part.length.is_none_or(|had| (had - v).abs() > 1e-9)) {
-            p.insert("length".into(), json!(length));
-        }
-        if let Some(name) = s.material.changed().filter(|name| **name != part.material) {
-            put_metal(&mut p, &app.session.doc, kind, name, &s.like);
-        }
-        if let Some(off) = s.no_symbol.changed().filter(|off| **off != part.no_symbol) {
-            p.insert("symbol".into(), json!(!off));
-        }
-        if !p.is_empty() {
-            p.insert("component".into(), json!(part.component));
-            let own = part.among(&k.picked);
-            if own.len() < part.at.len() {
-                p.insert("occurrences".into(), json!(own));
-            }
-            all.push((EDIT.to_owned(), Value::Object(p)));
+/// The live preview's commands: a thread takes seconds to cut, so it shows the plain part; OK cuts it.
+pub(crate) fn preview(k: &WeldPart, commands: &mut [(String, Value)]) {
+    for (_, p) in commands.iter_mut().filter(|_| k.modeled) {
+        if let Value::Object(p) = p
+            && p.keys().any(|key| key != "component")
+        {
+            p.insert("thread".into(), json!("cosmetic"));
         }
     }
-    // (nothing changed: the first part as it is, for a dialog needs a command to run)
-    if all.is_empty()
-        && let Some(first) = parts.first()
-    {
-        all.push((EDIT.to_owned(), json!({"component": first.component})));
-    }
-    Ok(all)
 }
 
 /// The command OK runs: the part placed, or of a part that stands already only what was changed.
 pub fn commands(app: &SolveApp, k: &WeldPart, inputs: &[SelInput]) -> Result<Vec<(String, Value)>, String> {
-    if let Some(several) = &k.several {
-        return several_commands(app, k, several);
+    if k.unchosen() {
+        return Err(tr_by_id("error.weld_part_choose").into());
     }
     let mut p = args(app, k, inputs)?;
     let Some(component) = k.editing else {
@@ -1657,13 +1186,6 @@ pub fn commands(app: &SolveApp, k: &WeldPart, inputs: &[SelInput]) -> Result<Vec
     Ok(vec![(EDIT.into(), Value::Object(p))])
 }
 
-/// The preview shows the parts alone: OK draws their points.
-pub(crate) fn preview(commands: &mut [(String, Value)]) {
-    for p in commands.iter_mut().filter_map(|(_, p)| p.as_object_mut()) {
-        p.remove("sketch");
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use solidcraft_engine::Session;
@@ -1674,6 +1196,7 @@ mod tests {
     fn panel(app: &SolveApp, id: &str, size: &str) -> (WeldPart, Vec<SelInput>) {
         let Some((Kind::WeldPart(mut k), inputs)) = start(app, PLACE) else { panic!("not the panel") };
         let index = k.lib.iter().position(|kind| kind.id == id).unwrap();
+        k.take_first();
         choose(&app.session.doc, &mut k, index);
         let kind = k.lib[index].clone();
         size_to(&app.session.doc, &mut k, kind.sizes.iter().position(|row| row.size == size).unwrap_or(kind.sizes.len()));
@@ -1781,8 +1304,6 @@ mod tests {
         assert_eq!((k.size_name(), k.head), (Some("M8"), 1));
         assert_eq!(said(&app, &k, &inputs), json!({"component": component}));
         k.head = 0;
-        let c = changes(&app, &k, &inputs);
-        assert!(c.head == Some(0) && c.size.is_none(), "{c:?}");
         let p = said(&app, &k, &inputs);
         assert_eq!((&p["size"], &p["typed"]), (&json!("M8"), &json!({})), "{p}");
     }
@@ -1860,7 +1381,8 @@ mod tests {
         crate::i18n::install();
         for kind in lib.iter() {
             assert!(GROUPS.iter().any(|(id, _)| *id == kind.group), "{}", kind.id);
-            assert_eq!(kind.processes.len(), 1, "{}: two processes need a row to choose by", kind.id);
+            let named = |process: &String| WELDINGS.contains(&welding_name(process));
+            assert!(kind.processes.len() == 1 || kind.processes.iter().all(named), "{}: a choice without a name", kind.id);
             for key in kind.boxes() {
                 let id = format!("ui.weld_part.dim.{key}");
                 assert_ne!(tr_by_id(&id), id, "{}", kind.id);
@@ -1868,8 +1390,8 @@ mod tests {
         }
     }
 
-    /// A window that turns one row: a choice to the option of a name, a box to a text, a toggle over, a list to its row, a grid
-    /// to the tile of a key.
+    /// A window that turns one row: a choice to the option of a name, a box to a text, a toggle over, a grid to
+    /// the tile of a key.
     struct Hand<'t> {
         turn: Option<(&'t str, &'t str)>,
         seen: Vec<String>,
@@ -1900,7 +1422,6 @@ mod tests {
                     Element::Accessory(Accessory::Buttons { buttons, chosen, .. }) => {
                         *chosen = Some(buttons.iter().position(|(key, _)| *key == to).unwrap_or_else(|| panic!("no {to}: {buttons:?}")));
                     }
-                    Element::Accessory(Accessory::Readouts { rows, chosen, .. }) => *chosen = rows.iter().position(|row| row.key == to),
                     _ => panic!("{}", field.id),
                 }
             }
@@ -1927,10 +1448,11 @@ mod tests {
         (*k, inputs)
     }
 
-    /// The panel with the threaded stud taken, which it opens at.
+    /// The panel with the threaded stud taken, by drawn arc.
     fn new_panel(app: &SolveApp) -> (WeldPart, Vec<SelInput>) {
         let (mut k, mut inputs) = grid(app);
         turned(app, &mut k, &mut inputs, "weld_part_tiles", "stud_fd");
+        turned(app, &mut k, &mut inputs, "weld_part_welding", WELDINGS[0]);
         assert!(k.finding.is_none());
         (k, inputs)
     }
@@ -1947,11 +1469,11 @@ mod tests {
         let (mut k, mut inputs) = grid(app);
         turned(app, &mut k, &mut inputs, "weld_part_search", search);
         let f = k.finding.as_ref().unwrap();
-        assert_eq!(f.group.is_none(), !search.is_empty(), "a search goes over all groups");
+        assert!(f.group.is_none(), "a search goes over all groups, and so does the grid it opens with");
         f.parts.iter().filter(|part| part.has(&f.search.to_lowercase())).map(|part| k.lib[part.kind].id.clone()).collect()
     }
 
-    /// Every kind but MD stands behind exactly one tile: its own, or that of its stud's shape. No two tiles look the same.
+    /// Every kind but MD stands behind exactly one tile: its own, or that of its stud's shape. Each has a picture and a name of its own.
     #[test]
     fn weld_part_panel_has_one_tile_for_every_kind() {
         let app = plate("mm");
@@ -1965,10 +1487,8 @@ mod tests {
         assert_eq!(shapes, SHAPES.map(tr_by_id));
         assert_eq!(parts[0].standard, "ISO 13918", "what FD, PD, RD, PS and PT share");
         for (i, part) in parts.iter().enumerate() {
-            let views = lib[part.kind].views();
-            assert!(!views.is_empty(), "{} has no drawing", part.name);
-            let same = parts.iter().skip(i + 1).find(|other| lib[other.kind].views() == views);
-            assert!(same.is_none(), "{} looks like {}", part.name, same.unwrap().name);
+            assert!(crate::weld_part_pictures::has(&lib[part.kind].id), "{} has no picture", part.name);
+            assert!(parts.iter().skip(i + 1).all(|other| other.name != part.name), "{} twice", part.name);
         }
     }
 
@@ -1987,6 +1507,39 @@ mod tests {
         let m8 = searched(&app, "m8");
         assert!(m8.iter().any(|id| id == "stud_fd") && m8.iter().any(|id| id == "nut_hexagon") && m8.len() < found(&lib).len(), "{m8:?}");
         assert_eq!(searched(&app, "stud M8 nonsense"), [""; 0]);
+        assert!(["plain stud", "push-on"].iter().all(|words| !searched(&app, words).is_empty()), "plainer words");
+    }
+
+    /// Nothing is chosen until a tile is clicked: no part is placed, though a place is. The stud clicked is then welded with the pistol; M16,
+    /// in which that one does not come, by drawn arc.
+    #[test]
+    fn weld_part_panel_opens_with_nothing_chosen() {
+        let mut app = plate("mm");
+        let (mut k, mut inputs) = grid(&app);
+        inputs[0].items = vec![click(-20.0)];
+        assert!(k.unchosen() && k.finding.as_ref().is_some_and(|f| f.group.is_none()));
+        assert_eq!(commands(&app, &k, &inputs).unwrap_err(), tr_by_id("error.weld_part_choose"));
+        turn(&mut app, &mut k, &mut inputs, "weld_part_tiles", "stud_fd");
+        assert_eq!((k.kind_id(), k.size_name(), k.unchosen()), ("stud_pt", Some("M8"), false));
+        assert_eq!(said(&app, &k, &inputs)["kind"], "stud_pt");
+        let (mut k, mut inputs) = grid(&app);
+        turn(&mut app, &mut k, &mut inputs, "weld_part_search", "m16");
+        turn(&mut app, &mut k, &mut inputs, "weld_part_tiles", "stud_fd");
+        assert_eq!((k.kind_id(), k.size_name()), ("stud_fd", Some("M16")));
+    }
+
+    /// A part two processes weld has the row Welding, also when it stands already: only the process changed is sent.
+    #[test]
+    fn weld_part_panel_changes_the_process_of_a_placed_pin() {
+        let mut app = plate("mm");
+        let (k, mut inputs) = panel(&app, "pin_insulation", "3");
+        inputs[0].items = vec![click(-20.0)];
+        let p = said(&app, &k, &inputs);
+        assert_eq!(p["process"], "784");
+        let id = app.session.execute(PLACE, &p).unwrap()["component"].as_u64().unwrap();
+        let Some((Kind::WeldPart(mut k), mut inputs)) = for_component(&app, id) else { panic!("not the panel") };
+        turn(&mut app, &mut k, &mut inputs, "weld_part_welding", WELDINGS[0]);
+        assert_eq!(said(&app, &k, &inputs), json!({"component": id, "process": "783"}));
     }
 
     /// The size searched for is the one the part opens with; a search that finds nothing leaves the grid open.
@@ -2025,22 +1578,15 @@ mod tests {
         assert_eq!((k.kind_id(), k.arrange), ("nut_hexagon", ROW));
     }
 
-    /// A placed part opens with its rows, no grid and no way to another part, by Edit and from the list. With none picked the
-    /// grid is there again.
+    /// A placed part opens with its rows, no grid and no way to another part.
     #[test]
     fn weld_part_panel_edits_without_the_grid() {
         let mut app = plate("mm");
         let id = put(&mut app, "M8", -25.0, json!("single"));
-        let (mut k, mut inputs) = grid(&app);
-        let row = format!("weld_part_{id}");
-        let seen = turn(&mut app, &mut k, &mut inputs, "weld_part_list", &row);
+        let Some((Kind::WeldPart(mut k), mut inputs)) = for_component(&app, id) else { panic!("not the panel") };
         assert!(k.finding.is_none() && k.editing == Some(id));
-        assert!(seen.iter().any(|id| id == "weld_part_size"), "{seen:?}");
+        let seen = turn(&mut app, &mut k, &mut inputs, "weld_part_size", "M6");
         assert!(!seen.iter().any(|id| id == "weld_part_tiles" || id == "weld_part_change" || id == "weld_part_welding"), "{seen:?}");
-        turn(&mut app, &mut k, &mut inputs, "weld_part_list", &row);
-        assert!(k.finding.is_some() && k.editing.is_none());
-        let Some((Kind::WeldPart(k), _)) = for_component(&app, id) else { panic!("not the panel") };
-        assert!(k.finding.is_none());
     }
 
     /// A group without a kind has no button, and a library without studs or with a group nobody knows still opens.
@@ -2272,15 +1818,15 @@ mod tests {
         sketches.first().map(|ss| ss.sketch.points.iter().filter(|p| p.link.is_none() && p.id != "origin").count())
     }
 
-    /// Two clicks on the bare plate, OK: one sketch with two points, in the same step to undo as the parts, while the preview runs
-    /// without it. The panel opened again, with another kind and another size, goes on in that sketch.
+    /// Two clicks on the bare plate, OK: one sketch with two points, in the same step to undo as the parts. The preview runs the
+    /// very commands of OK, which takes its result. The panel opened again, with another kind and another size, goes on in that sketch.
     #[test]
     fn weld_part_panel_puts_all_bare_clicks_in_one_sketch() {
         let mut app = plate("mm");
         let (k, mut inputs) = panel(&app, "stud_pt", "M6");
         inputs[0].items = vec![click(-20.0), click(0.0)];
         let d = crate::dialogs::Dialog::new(Kind::WeldPart(Box::new(k.clone())), inputs.clone());
-        assert!(crate::dialogs::preview_commands(&app, &d).unwrap().iter().all(|(_, p)| p.get("sketch").is_none()));
+        assert_eq!(crate::dialogs::preview_commands(&app, &d).unwrap(), crate::dialogs::apply_commands(&app, &d).unwrap());
         assert_eq!(drawn(&app), None);
         ok_in_one_step(&mut app, k.clone(), inputs.clone(), |app| assert_eq!(drawn(app), Some(2)));
         assert_eq!(drawn(&app), None);
@@ -2293,84 +1839,27 @@ mod tests {
         }
     }
 
-    /// Two parts taken into the panel by their rows of the list are lit, show what they share, and get only what was changed,
-    /// in one step. What was selected before is not touched.
-    #[test]
-    fn weld_part_panel_changes_several_at_once() {
-        let mut app = plate("mm");
-        let (a, b) = (put(&mut app, "M6", -25.0, json!("single")), put(&mut app, "M8", 0.0, json!("single")));
-        app.session.selection = vec![Sel::Body { name: "Plate".into() }];
-        let (mut k, mut inputs) = new_panel(&app);
-        for id in [a, b] {
-            turn(&mut app, &mut k, &mut inputs, "weld_part_list", &format!("weld_part_{id}"));
-        }
-        assert_eq!((k.picked.clone(), k.lit().len()), ([places_of(&app, a), places_of(&app, b)].concat(), 2));
-        assert_eq!(app.session.selection.len(), 1);
-        let several = k.several.as_ref().unwrap();
-        assert_eq!((several.size.shared.as_deref(), several.length.shared.as_deref()), (None, Some("25 mm")));
-        turn(&mut app, &mut k, &mut inputs, "weld_part_length", "33");
-        let want = [a, b].map(|id| (EDIT.to_owned(), json!({"component": id, "length": 33.0})));
-        assert_eq!(commands(&app, &k, &inputs).unwrap(), want);
-        ok_in_one_step(&mut app, k.clone(), inputs.clone(), |app| {
-            assert!([a, b].iter().all(|id| app.session.doc.parts[id].length == Some(33.0)));
-        });
-        turn(&mut app, &mut k, &mut inputs, "weld_part_all", "");
-        assert_eq!(k.picked.len(), 2);
-    }
-
-    /// One stud of a row of three: its own row in the list takes it alone, and only it is changed, in one step. All three
-    /// again: the plain edit.
+    /// One stud of a row of three double-clicked in the view: only it is lit and changed, in one step, and it becomes a part of its own. From
+    /// the history all three: the plain edit.
     #[test]
     fn weld_part_panel_changes_one_of_a_row() {
         let mut app = plate("mm");
         let row = put(&mut app, "M8", -25.0, json!({"row": {"count": 3, "pitch": 15.0}}));
         let at = places_of(&app, row);
-        let (mut k, mut inputs) = new_panel(&app);
-        turn(&mut app, &mut k, &mut inputs, "weld_part_list", &format!("weld_part_{row}"));
-        assert_eq!((&k.picked, k.whole), (&at, true));
-        turn(&mut app, &mut k, &mut inputs, "weld_part_list", &format!("weld_part_place_{}", at[1]));
-        assert_eq!((k.picked.as_slice(), k.lit().len()), (&at[1..2], 1));
+        assert!(open_one(&mut app, row, at[1]));
+        let Some(crate::dialogs::Dialog { kind: Kind::WeldPart(k), inputs, .. }) = app.dialog.take() else { panic!("not the panel") };
+        let (mut k, mut inputs) = (*k, inputs);
+        assert_eq!((k.picked.as_slice(), k.lit().len(), k.whole), (&at[1..2], 1, false));
         assert_eq!(said(&app, &k, &inputs), json!({"component": row}), "nothing changed, nothing split");
         turn(&mut app, &mut k, &mut inputs, "weld_part_length", "33");
         let p = said(&app, &k, &inputs);
         assert_eq!((&p["component"], &p["occurrences"], &p["length"]), (&json!(row), &json!([at[1]]), &json!(33.0)), "{p}");
-        ok_in_one_step(&mut app, k.clone(), inputs.clone(), |app| {
+        ok_in_one_step(&mut app, k, inputs, |app| {
             assert_eq!((app.session.doc.weld_parts.len(), places_of(app, row).len()), (2, 2));
             let lengths: Vec<_> = app.session.doc.weld_parts.keys().map(|id| app.session.doc.parts[id].length).collect();
             assert_eq!(lengths, [Some(25.0), Some(33.0)]);
         });
-        turn(&mut app, &mut k, &mut inputs, "weld_part_list", &format!("weld_part_{row}"));
-        assert!(k.whole && said(&app, &k, &inputs).get("occurrences").is_none());
-    }
-
-    /// Changes made and not confirmed go along to the parts picked next; a size waits while kinds are mixed, and the new part
-    /// that was being set up comes back when nothing is picked.
-    #[test]
-    fn weld_part_panel_carries_changes_along() {
-        let mut app = plate("mm");
-        let (a, b) = (put(&mut app, "M8", -25.0, json!("single")), put(&mut app, "M8", 0.0, json!("single")));
-        let plain = json!({"kind": "stud_ud", "at": [[-10, 10, 0]], "size": "10", "length": 50, "material": "Steel"});
-        let c = app.session.execute(PLACE, &plain).unwrap()["component"].as_u64().unwrap();
-        let (mut k, mut inputs) = new_panel(&app);
-        inputs[0].items = vec![click(-20.0)];
-        let list = |app: &mut SolveApp, k: &mut WeldPart, inputs: &mut Vec<SelInput>, id: u64| {
-            turn(app, k, inputs, "weld_part_list", &format!("weld_part_{id}"));
-        };
-        list(&mut app, &mut k, &mut inputs, a);
-        turn(&mut app, &mut k, &mut inputs, "weld_part_size", "M6");
-        turn(&mut app, &mut k, &mut inputs, "weld_part_no_symbol", "");
-        list(&mut app, &mut k, &mut inputs, b);
-        let all = commands(&app, &k, &inputs).unwrap();
-        assert!(all.len() == 2 && all.iter().all(|(_, p)| p["size"] == "M6" && p["symbol"] == false && p["length"] == 25.0), "{all:?}");
-        list(&mut app, &mut k, &mut inputs, c);
-        assert!(!k.kept.none(), "no size for two kinds");
-        assert!(commands(&app, &k, &inputs).unwrap().iter().all(|(_, p)| p.get("size").is_none() && p["symbol"] == false));
-        list(&mut app, &mut k, &mut inputs, c);
-        list(&mut app, &mut k, &mut inputs, a);
-        assert!(k.kept.none() && k.editing == Some(b));
-        let p = said(&app, &k, &inputs);
-        assert_eq!((&p["size"], &p["length"], &p["symbol"]), (&json!("M6"), &json!(25.0), &json!(false)), "{p}");
-        list(&mut app, &mut k, &mut inputs, b);
-        assert!(k.editing.is_none() && inputs[0].items == [click(-20.0)] && k.lit().is_empty());
+        let Some((Kind::WeldPart(k), inputs)) = for_component(&app, row) else { panic!("not the panel") };
+        assert!(k.whole && k.picked == at && said(&app, &k, &inputs).get("occurrences").is_none());
     }
 }

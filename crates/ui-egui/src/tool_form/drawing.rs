@@ -130,31 +130,6 @@ fn fill(painter: &Painter, shapes: &[Vec<Pos2>], colour: Color32, outline: Strok
     painter.extend(shapes.iter().map(|shape| Shape::convex_polygon(shape.clone(), colour, Stroke::NONE)));
 }
 
-/// `drawing` without its dimensions, each point where `at` puts it: its pieces in the order given, those of one ink that follow
-/// each other as one shape over the ones before, and then its lines.
-pub(super) fn paint(painter: &Painter, drawing: &Drawing, at: impl Fn([f64; 2]) -> Pos2) {
-    let t = &Tokens::get();
-    let placed = |outline: &DrawingOutline| outline.points.iter().map(|p| at(*p)).collect::<Vec<Pos2>>();
-    let closed: Vec<&DrawingOutline> = drawing.outlines.iter().filter(|outline| outline.closed && outline.points.len() > 2).collect();
-    for run in closed.chunk_by(|a, b| a.ink == b.ink) {
-        let colour = match run.first().map(|outline| outline.ink) {
-            Some(DrawingInk::Weld) => t.accent,
-            // (the plate, seen through a hole)
-            Some(DrawingInk::Base) => t.figure_card,
-            _ => t.figure_face_left,
-        };
-        let shapes: Vec<Vec<Pos2>> = run.iter().map(|outline| placed(outline)).collect();
-        fill(painter, &shapes, colour, Stroke::new(DIMENSION, t.icon));
-    }
-    for outline in drawing.outlines.iter().filter(|outline| !outline.closed) {
-        if outline.ink == DrawingInk::Hidden {
-            painter.extend(Shape::dashed_line(&placed(outline), Stroke::new(THIN, t.icon), 2.0, 2.0));
-        } else {
-            painter.add(Shape::line(placed(outline), Stroke::new(THIN, t.icon)));
-        }
-    }
-}
-
 pub(super) fn show(ui: &mut egui::Ui, drawing: &Drawing) {
     let t = &Tokens::get();
     let width = ui.available_width().min(t.form_card_width - t.space_24).max(0.0);

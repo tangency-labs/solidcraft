@@ -328,7 +328,9 @@ fn joint_tie(settings: &WeldSettings, parts: &[(&str, &Body)]) -> Result<Option<
         return joint_tie(&by_edges, parts);
     }
     let saved = || {
-        let point = settings.picks.get(POINT_GROUP).into_iter().flatten().find_map(saved_point);
+        // (a weld-on part's: at its foot, not the place on the plate beside it, which `area` saves)
+        let group = if settings.on_part.is_some() { "ring" } else { POINT_GROUP };
+        let point = settings.picks.get(group).into_iter().flatten().find_map(saved_point);
         let other = || settings.picks.iter().filter(|(group, _)| group.as_str() != POINT_GROUP).flat_map(|(_, p)| p).find_map(saved_point);
         point.or_else(other).and_then(|p| Tie::new([p, p], UP))
     };

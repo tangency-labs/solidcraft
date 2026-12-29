@@ -609,6 +609,36 @@ fn a_cones_apex_has_each_triangles_normal_on_the_gpu() {
     assert!(corners > 8 && across.len() > 8, "{corners} corners at the apex with {} normals", across.len());
 }
 
+/// The point of a pin of 3 mm that stands 13 m from the origin is shaded as one at the origin: in f32 its tangents near the tip were the
+/// difference of coordinates of 13447 mm, and the tip was drawn with streaks and light patches. Moved there as a plan, as a placed part
+/// is, and as a body; the exact normals are the CPU's.
+#[test]
+fn a_small_cone_far_from_the_origin_keeps_its_normals_on_the_gpu() {
+    let Some(gpu) = gpu() else { return };
+    let mut session = solidcraft_engine_app::session();
+    ok(session.execute("solid.cone", &serde_json::json!({"radius": 1.5, "height": 2.1})));
+    let state = session.model.state();
+    let body = &ok(state.bodies.first().ok_or("no cone")).body;
+    let tolerance = solidcraft_kernel::MeshTolerance::chord(0.001);
+    let away = Vec3::new(1882.55, -13447.6, 40.0);
+    let matrix = solidcraft_engine::doc::rigid(away, Vec3::ZERO, Vec3::Z, 0.0);
+    let moved = ok(solidcraft_kernel::transform_matrix(body, matrix));
+    let plans = [solidcraft_kernel::transformed_plan(&ok(body.mesh_plan(&tolerance)), &matrix), ok(moved.mesh_plan(&tolerance))];
+    for (which, plan) in plans.iter().enumerate() {
+        let cpu = ok(solidcraft_kernel::evaluate::plan_mesh(plan));
+        let got = ok(gpu.evaluate(&gpu_form(plan)));
+        assert_eq!(got.normals.len(), cpu.normals.len());
+        let mut tips = 0;
+        for (k, ((p, n), (q, m))) in got.positions.iter().zip(&got.normals).zip(cpu.positions.iter().zip(&cpu.normals)).enumerate() {
+            let tip = q.dist(away + Vec3::Z * 2.1) < 1e-6;
+            tips += usize::from(tip);
+            assert!(p.dist(*q) < 3e-3, "plan {which}: vertex {k} at {p:?}, CPU {q:?}");
+            assert!(n.dist(*m) < if tip { 6e-2 } else { 5e-3 }, "plan {which}: normal {k} {n:?}, CPU {m:?}, at the tip: {tip}");
+        }
+        assert!(tips > 8, "plan {which}: {tips} corners at the tip");
+    }
+}
+
 /// A plan drawn straight from the GPU: `prepare` and `record` into an encoder, as the viewport
 /// does, give the vertices and triangles the CPU evaluator gives (read back here only to check).
 #[test]

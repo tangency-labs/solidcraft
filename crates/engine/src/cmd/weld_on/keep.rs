@@ -8,7 +8,9 @@ use cad_geom::prelude::*;
 use cad_values::Vec3;
 use serde_json::{Value, json};
 use solidcraft_doc::joints::{JointKind, Snap, occurrence_world, resolve_origin};
-use solidcraft_doc::{Document, Mat, ModelBody, ModelState, apply_point, apply_vector, mat_inverse, mat_mul};
+use solidcraft_doc::{
+    Document, MAX_FEATURES, Mat, ModelBody, ModelState, TimelineGroup, apply_point, apply_vector, mat_inverse, mat_mul, non_contiguous_timeline_group,
+};
 
 use solidcraft_doc::weld_follow::sketch_point_went;
 
@@ -97,6 +99,46 @@ pub(super) fn placements(s: &Session, comp: u64) -> (Vec<u64>, Vec<u64>) {
     let occurrences: Vec<u64> = standing(s, comp).into_iter().map(|p| p.occurrence).collect();
     let joints = occurrences.iter().filter_map(|o| seat_joint(s, *o)).collect();
     (occurrences, joints)
+}
+
+/// The history folder that holds the features of `comp`; its name is empty where it goes by the part's.
+pub(super) fn folder_of(s: &Session, comp: u64) -> Option<TimelineGroup> {
+    let own = |id: &u64| s.doc.feature(*id).is_some_and(|f| f.component == comp);
+    let mut folder = s.doc.timeline_groups.iter().find(|g| !g.features.is_empty() && g.features.iter().all(own))?.clone();
+    if s.doc.components.iter().any(|c| c.id == comp && c.name == folder.name) {
+        folder.name.clear();
+    }
+    Some(folder)
+}
+
+/// Puts all that makes the part `comp`, its features and the joints that seat it, into one history folder: one step to the user (AlexanderMech,
+/// 28 Dec 2026). `was` is the folder it had ([`folder_of`]), kept with its id, name and place. Where the features no longer lie next
+/// to each other, a feature of the user's own among them, they stay as they are.
+///
+/// # Errors
+/// The design has no id left.
+pub(super) fn into_folder(s: &mut Session, comp: u64, was: Option<TimelineGroup>) -> Result<()> {
+    let features: Vec<u64> = s.doc.features.iter().filter(|f| f.component == comp).map(|f| f.id).collect();
+    let joints = placements(s, comp).1;
+    let Some(first) = features.first() else { return Ok(()) };
+    let mut groups = s.doc.timeline_groups.clone();
+    let (id, parent, name) = match was {
+        Some(was) => (was.id, was.parent, was.name),
+        None => (s.doc_mut().new_object_id()?, None, String::new()),
+    };
+    groups.retain(|g| g.id != id);
+    let parent = groups.iter().find(|g| g.features.contains(first)).map(|g| g.id).or(parent).filter(|id| groups.iter().any(|g| g.id == *id));
+    for group in &mut groups {
+        group.features.retain(|f| !features.contains(f));
+        group.joints.retain(|j| !joints.contains(j));
+    }
+    let own = || s.doc.components.iter().find(|c| c.id == comp).map_or_else(String::new, |c| c.name.chars().take(128).collect());
+    let name = if name.is_empty() { own() } else { name };
+    groups.push(TimelineGroup { id, name, parent, features, joints });
+    if groups.len() <= MAX_FEATURES && non_contiguous_timeline_group(&s.doc.features, &groups).is_none() {
+        s.doc_mut().timeline_groups = groups;
+    }
+    Ok(())
 }
 
 /// Where the feet of `comp` stand, in the order of its placements.
@@ -305,6 +347,8 @@ fn put(s: &mut Session, comp: u64, spots: &[Spot]) -> Result<(Vec<u64>, Vec<u64>
             let label = if n == 0 { format!("{name} seat") } else { format!("{name} seat {}", n + 1) };
             let joint = json!({"type": "rigid", "a": host(spot), "b": foot(s, occurrence), "name": label});
             let joint = s.execute("joint.create", &joint)?["joint"].as_u64().ok_or_else(|| bad(CMD, "the joint has no id"))?;
+            // (as the sketch of its places: shown again by its eye)
+            s.visibility.hidden_joints.push(joint);
             seated[n] = Some((occurrence, joint));
         }
         Ok(())

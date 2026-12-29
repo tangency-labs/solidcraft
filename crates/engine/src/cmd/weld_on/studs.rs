@@ -27,6 +27,14 @@ const L_8_40: &[f64] = &[8.0, 10.0, 12.0, 16.0, 20.0, 25.0, 30.0, 35.0, 40.0];
 const L_15_40: &[f64] = &[15.0, 16.0, 20.0, 25.0, 30.0, 35.0, 40.0];
 const L_10_40: &[f64] = &[10.0, 12.0, 16.0, 20.0, 25.0, 30.0, 35.0, 40.0];
 // Tip ignition, from the least length of ISO 13918 on: what two or more makers list for the size, in any metal.
+// The sizes past the standard's M3 to M8 are makers': M2.5 two of them, M10 four (its flange 10.5 to 11.5, 10.7 at most), M12 two.
+const L_PT_M25: &[f64] = &[8.0, 12.0, 15.0, 20.0, 25.0];
+const L_PT_M10: &[f64] = &[12.0, 16.0, 20.0, 25.0, 30.0, 35.0, 40.0, 45.0, 50.0];
+const L_PT_M12: &[f64] = &[15.0, 20.0, 25.0, 30.0, 35.0, 40.0];
+const L_PS_M12: &[f64] = &[15.0, 16.0, 20.0, 25.0, 30.0, 35.0, 40.0];
+const L_UT_8: &[f64] = &[12.0, 15.0, 16.0, 20.0, 25.0, 30.0, 35.0, 40.0];
+const L_IT_3: &[f64] = &[8.0, 10.0, 12.0, 15.0, 16.0, 20.0, 25.0, 30.0];
+const L_IT_8: &[f64] = &[15.0, 20.0, 25.0, 30.0, 35.0, 40.0];
 const L_PT_M3: &[f64] = &[6.0, 8.0, 10.0, 12.0, 15.0, 16.0, 20.0, 25.0, 30.0, 40.0];
 const L_PT_M4: &[f64] = &[8.0, 10.0, 12.0, 15.0, 16.0, 20.0, 25.0, 30.0, 35.0, 40.0, 50.0];
 const L_PT_M5: &[f64] = &[10.0, 12.0, 15.0, 16.0, 20.0, 25.0, 30.0, 35.0, 40.0, 45.0, 50.0];
@@ -45,6 +53,9 @@ const L_SD_19: &[f64] =
 const L_SD_22: &[f64] = &[75.0, 90.0, 100.0, 120.0, 125.0, 150.0, 175.0, 200.0, 225.0, 250.0, 275.0, 300.0, 325.0, 350.0];
 const L_SD_25: &[f64] = &[75.0, 100.0, 125.0, 150.0, 175.0, 180.0, 200.0, 225.0, 250.0, 275.0, 300.0, 325.0, 350.0];
 const L_FIR_TIP: &[f64] = &[9.0, 14.2, 16.5, 18.0, 25.0];
+const L_PAINT: &[f64] = &[10.0, 12.0, 15.0, 16.0, 20.0, 25.0, 30.0];
+// Plain pins of 8: 12, 22 and 46 are a maker's.
+const L_US_8: &[f64] = &[12.0, 15.0, 16.0, 20.0, 22.0, 25.0, 30.0, 35.0, 40.0, 46.0];
 const L_UT_7: &[f64] = &[15.0, 16.0, 20.0, 25.0, 30.0, 35.0, 40.0, 45.0, 50.0];
 const L_IT: &[f64] = &[10.0, 12.0, 15.0, 16.0, 20.0, 25.0, 30.0, 35.0, 40.0];
 // Partially threaded: Table 5, and what a maker adds.
@@ -53,9 +64,6 @@ const L_PD_M12: &[f64] = &[
     200.0, 300.0,
 ];
 const L_PD_M16: &[f64] = &[30.0, 35.0, 40.0, 45.0, 50.0, 55.0, 60.0, 65.0, 70.0, 80.0, 90.0, 100.0, 110.0, 120.0, 130.0, 140.0, 150.0, 160.0, 300.0];
-const L_FLAT_20: &[f64] = &[20.0, 25.0, 30.0, 40.0, 50.0, 60.0, 80.0, 100.0];
-const L_FLAT_25: &[f64] = &[25.0, 30.0, 40.0, 50.0, 60.0, 80.0, 100.0];
-const L_SPLIT: &[f64] = &[50.0, 60.0, 70.0, 75.0, 80.0, 85.0, 90.0, 100.0, 150.0, 200.0];
 const L_10: &[f64] = &[10.0];
 const L_15: &[f64] = &[15.5];
 const L_16_8: &[f64] = &[16.8];
@@ -244,7 +252,7 @@ pub(crate) static KINDS: &[WeldKind] = &[
         name: "Weld Stud PS",
         label: "Weld stud, threaded with flange, short-cycle",
         standard: "ISO 13918 PS",
-        source: "ISO 13918:2017 Table 11",
+        source: "ISO 13918:2017 Table 11; M12: makers' catalogues",
         one_maker: false,
         group: Group::Stud,
         what: What::Stud,
@@ -259,6 +267,7 @@ pub(crate) static KINDS: &[WeldKind] = &[
             row("M6", &[("d", 6.0), ("pitch", 1.0), ("flange_d", 7.0), ("flange_h", 1.05)], L_10_30),
             row("M8", &[("d", 8.0), ("pitch", 1.25), ("flange_d", 9.0), ("flange_h", 1.1)], L_12_40),
             row("M10", &[("d", 10.0), ("pitch", 1.5), ("flange_d", 11.0), ("flange_h", 1.1)], L_16_40),
+            row("M12", &[("d", 12.0), ("pitch", 1.75), ("flange_d", 12.6), ("flange_h", 1.5)], L_PS_M12),
         ],
     },
     // Table 12, PDF page 26.
@@ -281,7 +290,7 @@ pub(crate) static KINDS: &[WeldKind] = &[
             row("5", &[("d", 5.0), ("flange_d", 6.0), ("flange_h", 1.05)], L_12_40),
             row("6", &[("d", 6.0), ("flange_d", 7.0), ("flange_h", 1.05)], L_12_40),
             row("7.1", &[("d", 7.1), ("flange_d", 9.0), ("flange_h", 1.1)], L_15_40),
-            row("8", &[("d", 8.0), ("flange_d", 9.0), ("flange_h", 1.1)], L_15_40),
+            row("8", &[("d", 8.0), ("flange_d", 9.0), ("flange_h", 1.1)], L_US_8),
         ],
     },
     // Table 13, PDF page 27.
@@ -312,7 +321,7 @@ pub(crate) static KINDS: &[WeldKind] = &[
         name: "Weld Stud PT",
         label: "Weld stud, threaded with flange, tip ignition",
         standard: "ISO 13918 PT",
-        source: "ISO 13918:2017 Table 14; lengths: makers' catalogues",
+        source: "ISO 13918:2017 Table 14; lengths, M2.5, M10 and M12: makers' catalogues",
         one_maker: false,
         group: Group::Stud,
         what: What::Stud,
@@ -321,11 +330,14 @@ pub(crate) static KINDS: &[WeldKind] = &[
         keys: &["d", "pitch", "flange_d", "flange_h"],
         proposed: &["flange_h"],
         rows: &[
+            row("M2.5", &[("d", 2.5), ("pitch", 0.45), ("flange_d", 3.6), ("flange_h", 1.05)], L_PT_M25),
             row("M3", &[("d", 3.0), ("pitch", 0.5), ("flange_d", 4.5), ("flange_h", 1.05)], L_PT_M3),
             row("M4", &[("d", 4.0), ("pitch", 0.7), ("flange_d", 5.5), ("flange_h", 1.05)], L_PT_M4),
             row("M5", &[("d", 5.0), ("pitch", 0.8), ("flange_d", 6.5), ("flange_h", 1.05)], L_PT_M5),
             row("M6", &[("d", 6.0), ("pitch", 1.0), ("flange_d", 7.5), ("flange_h", 1.05)], L_PT_M6),
             row("M8", &[("d", 8.0), ("pitch", 1.25), ("flange_d", 9.0), ("flange_h", 1.1)], L_PT_M8),
+            row("M10", &[("d", 10.0), ("pitch", 1.5), ("flange_d", 10.7), ("flange_h", 1.4)], L_PT_M10),
+            row("M12", &[("d", 12.0), ("pitch", 1.75), ("flange_d", 12.6), ("flange_h", 1.5)], L_PT_M12),
         ],
     },
     // Table 15, PDF page 30.
@@ -334,7 +346,7 @@ pub(crate) static KINDS: &[WeldKind] = &[
         name: "Weld Stud UT",
         label: "Weld stud, unthreaded with flange, tip ignition",
         standard: "ISO 13918 UT",
-        source: "ISO 13918:2017 Table 15; lengths: makers' catalogues",
+        source: "ISO 13918:2017 Table 15; lengths and 8: makers' catalogues",
         one_maker: false,
         group: Group::Stud,
         what: What::Stud,
@@ -348,6 +360,7 @@ pub(crate) static KINDS: &[WeldKind] = &[
             row("5", &[("d", 5.0), ("flange_d", 6.5), ("flange_h", 1.05)], L_UT_5),
             row("6", &[("d", 6.0), ("flange_d", 7.5), ("flange_h", 1.05)], L_UT_6),
             row("7.1", &[("d", 7.1), ("flange_d", 9.0), ("flange_h", 1.1)], L_UT_7),
+            row("8", &[("d", 8.0), ("flange_d", 9.0), ("flange_h", 1.1)], L_UT_8),
         ],
     },
     // Table 16, PDF page 31.
@@ -356,7 +369,7 @@ pub(crate) static KINDS: &[WeldKind] = &[
         name: "Weld Stud IT",
         label: "Weld stud, internal thread with flange, tip ignition",
         standard: "ISO 13918 IT",
-        source: "ISO 13918:2017 Table 16",
+        source: "ISO 13918:2017 Table 16; M3 on 6 and M8 on 10.8: makers' catalogues",
         one_maker: false,
         group: Group::Stud,
         what: What::Stud,
@@ -366,10 +379,12 @@ pub(crate) static KINDS: &[WeldKind] = &[
         proposed: &["flange_h"],
         rows: &[
             row("M3 on 5", &[("d", 5.0), ("bore", 3.0), ("pitch", 0.5), ("bore_l", 5.0), ("flange_d", 6.5), ("flange_h", 1.05)], L_IT),
+            row("M3 on 6", &[("d", 6.0), ("bore", 3.0), ("pitch", 0.5), ("bore_l", 5.0), ("flange_d", 7.5), ("flange_h", 1.05)], L_IT_3),
             row("M4 on 6", &[("d", 6.0), ("bore", 4.0), ("pitch", 0.7), ("bore_l", 6.0), ("flange_d", 7.5), ("flange_h", 1.05)], L_IT),
             row("M5 on 7.1", &[("d", 7.1), ("bore", 5.0), ("pitch", 0.8), ("bore_l", 6.0), ("flange_d", 9.0), ("flange_h", 1.1)], L_IT),
             row("M5 on 8", &[("d", 8.0), ("bore", 5.0), ("pitch", 0.8), ("bore_l", 7.5), ("flange_d", 9.0), ("flange_h", 1.1)], L_15_40),
             row("M6 on 8", &[("d", 8.0), ("bore", 6.0), ("pitch", 1.0), ("bore_l", 9.0), ("flange_d", 9.0), ("flange_h", 1.1)], L_15_40),
+            row("M8 on 10.8", &[("d", 10.8), ("bore", 8.0), ("pitch", 1.25), ("bore_l", 10.0), ("flange_d", 12.6), ("flange_h", 1.2)], L_IT_8),
         ],
     },
     // The length is the thread above the collar, its steps in no source; `under` is the least the maker gives below it.
@@ -382,7 +397,8 @@ pub(crate) static KINDS: &[WeldKind] = &[
         one_maker: true,
         group: Group::Stud,
         what: What::Stud,
-        processes: &["783"],
+        // (up to 12 mm short cycle too: ISO 14555:2017 Table A.1)
+        processes: &["783", "784"],
         materials: STEELS,
         keys: &["d", "pitch", "foot", "under", "flange_d", "flange_h"],
         proposed: &["len"],
@@ -443,7 +459,8 @@ pub(crate) static KINDS: &[WeldKind] = &[
         one_maker: true,
         group: Group::Stud,
         what: What::Stud,
-        processes: &["783"],
+        // (up to 12 mm short cycle too: ISO 14555:2017 Table A.1)
+        processes: &["783", "784"],
         materials: STEELS,
         keys: &["d", "under", "flange_d", "flange_h", "collar_d", "collar_h"],
         proposed: &[],
@@ -456,13 +473,35 @@ pub(crate) static KINDS: &[WeldKind] = &[
             row("8x80", &[("d", 8.0), ("under", 67.0), ("flange_d", 14.5), ("flange_h", 3.0), ("collar_d", 11.0), ("collar_h", 4.0)], L_10),
         ],
     },
-    // A round bar, not a stud for stud welding: arc welded round its plain end, which is drawn cut square.
+    // Grooves across its thread take the paint off a nut's way: no maker prints them, so they are only in the pictures, as `earth_paint`'s. The
+    // flanges are those of tip ignition, two makers'; their height is the middle of 0.7 to 1.4 (M8 0.8 to 1.4).
+    WeldKind {
+        id: "stud_paint",
+        name: "Paint Groove Stud",
+        label: "Paint groove stud",
+        standard: "",
+        source: "makers' catalogues",
+        one_maker: false,
+        group: Group::Stud,
+        what: What::Stud,
+        processes: &["784", "786"],
+        materials: &[COPPER_PLATED, "Steel"],
+        keys: &["d", "pitch", "flange_d", "flange_h"],
+        proposed: &["flange_h"],
+        rows: &[
+            row("M5", &[("d", 5.0), ("pitch", 0.8), ("flange_d", 6.5), ("flange_h", 1.05)], L_PAINT),
+            row("M6", &[("d", 6.0), ("pitch", 1.0), ("flange_d", 7.5), ("flange_h", 1.05)], L_PAINT),
+            row("M8", &[("d", 8.0), ("pitch", 1.25), ("flange_d", 9.0), ("flange_h", 1.1)], L_PAINT),
+        ],
+    },
+    // A round bar, not a stud for stud welding: arc welded round its plain end, which is drawn cut square. M14 and M22 and the second lengths are
+    // dealers': the edition of 1986 has none.
     WeldKind {
         id: "stud_weld_end",
         name: "Weld-on Threaded End",
         label: "Weld-on threaded end",
         standard: "DIN 525",
-        source: "dealers' tables; not read from the standard",
+        source: "DIN 525:1986; M14 and M22: dealers' tables",
         one_maker: false,
         group: Group::Stud,
         what: What::Stud,
@@ -471,6 +510,7 @@ pub(crate) static KINDS: &[WeldKind] = &[
         keys: &["d", "pitch", "thread_l"],
         proposed: &[],
         rows: &[
+            row("M6", &[("d", 6.0), ("pitch", 1.0), ("thread_l", 35.0)], &[130.0]),
             row("M8", &[("d", 8.0), ("pitch", 1.25), ("thread_l", 40.0)], &[140.0]),
             row("M10", &[("d", 10.0), ("pitch", 1.5), ("thread_l", 45.0)], &[150.0]),
             row("M12", &[("d", 12.0), ("pitch", 1.75), ("thread_l", 55.0)], &[170.0]),
@@ -481,201 +521,9 @@ pub(crate) static KINDS: &[WeldKind] = &[
             row("M24", &[("d", 24.0), ("pitch", 3.0), ("thread_l", 85.0)], &[230.0]),
             row("M30", &[("d", 30.0), ("pitch", 3.5), ("thread_l", 105.0)], &[270.0]),
             row("M36", &[("d", 36.0), ("pitch", 4.0), ("thread_l", 125.0)], &[310.0]),
+            row("M42", &[("d", 42.0), ("pitch", 4.5), ("thread_l", 145.0)], &[350.0]),
+            row("M48", &[("d", 48.0), ("pitch", 5.0), ("thread_l", 165.0)], &[390.0]),
         ],
-    },
-    // A flat bar on its end. The makers give how long its lengths begin and end, 20 or 25 to 100, not their steps. Its collar, `collar_d`
-    // along the bar's width, is drawn as wide on all four sides.
-    WeldKind {
-        id: "stud_flat",
-        name: "Flat Stud",
-        label: "Flat stud",
-        standard: "",
-        source: "two makers' data sheets",
-        one_maker: false,
-        group: Group::Stud,
-        what: What::Stud,
-        processes: &["783"],
-        materials: STEELS,
-        keys: &["width", "t", "collar_d", "collar_h"],
-        proposed: &["len"],
-        rows: &[
-            row("10x3", &[("width", 10.0), ("t", 3.0), ("collar_d", 13.0), ("collar_h", 4.0)], L_FLAT_20),
-            row("15x3", &[("width", 15.0), ("t", 3.0), ("collar_d", 18.0), ("collar_h", 4.0)], L_FLAT_20),
-            row("15x5", &[("width", 15.0), ("t", 5.0), ("collar_d", 20.0), ("collar_h", 4.0)], L_FLAT_20),
-            row("25x3", &[("width", 25.0), ("t", 3.0), ("collar_d", 28.0), ("collar_h", 4.0)], L_FLAT_25),
-            row("25x5", &[("width", 25.0), ("t", 5.0), ("collar_d", 28.0), ("collar_h", 4.0)], L_FLAT_25),
-        ],
-    },
-    // (the widths of 15 also 20 long, with the hole 10 below the top: typed)
-    WeldKind {
-        id: "stud_flat_hole",
-        name: "Flat Stud with hole",
-        label: "Flat stud with a hole",
-        standard: "",
-        source: "maker's data sheet",
-        one_maker: true,
-        group: Group::Stud,
-        what: What::Stud,
-        processes: &["783"],
-        materials: STEELS,
-        keys: &["width", "t", "hole", "hole_at", "collar_d", "collar_h"],
-        proposed: &["len"],
-        rows: &[
-            row("15x3", &[("width", 15.0), ("t", 3.0), ("hole", 6.0), ("hole_at", 15.0), ("collar_d", 18.0), ("collar_h", 4.0)], L_FLAT_25),
-            row("15x5", &[("width", 15.0), ("t", 5.0), ("hole", 8.0), ("hole_at", 15.0), ("collar_d", 20.0), ("collar_h", 4.0)], L_FLAT_25),
-            row("25x3", &[("width", 25.0), ("t", 3.0), ("hole", 8.0), ("hole_at", 15.0), ("collar_d", 28.0), ("collar_h", 4.0)], L_FLAT_25),
-            row("25x5", &[("width", 25.0), ("t", 5.0), ("hole", 8.0), ("hole_at", 15.0), ("collar_d", 28.0), ("collar_h", 4.0)], L_FLAT_25),
-        ],
-    },
-    // Steps of its lengths are in no source, nor are the weld collars of 16 and 30 wide. The slot is as three makers have it.
-    WeldKind {
-        id: "stud_flat_slot",
-        name: "Flat Stud with slot",
-        label: "Flat stud with a side slot",
-        standard: "",
-        source: "stud stock list",
-        one_maker: true,
-        group: Group::Stud,
-        what: What::Stud,
-        processes: &["783"],
-        materials: STEELS,
-        keys: &["width", "t", "slot_w", "slot_h", "slot_at", "mouth", "collar_d", "collar_h"],
-        proposed: &["len", "collar_d", "collar_h"],
-        rows: &[
-            row(
-                "10x3",
-                &[
-                    ("width", 10.0),
-                    ("t", 3.0),
-                    ("slot_w", 5.0),
-                    ("slot_h", 10.0),
-                    ("slot_at", 15.0),
-                    ("mouth", 4.0),
-                    ("collar_d", 13.0),
-                    ("collar_h", 4.0),
-                ],
-                L_FLAT_25,
-            ),
-            row(
-                "15x3",
-                &[
-                    ("width", 15.0),
-                    ("t", 3.0),
-                    ("slot_w", 5.0),
-                    ("slot_h", 10.0),
-                    ("slot_at", 15.0),
-                    ("mouth", 4.0),
-                    ("collar_d", 18.0),
-                    ("collar_h", 4.0),
-                ],
-                L_FLAT_25,
-            ),
-            row(
-                "16x3",
-                &[
-                    ("width", 16.0),
-                    ("t", 3.0),
-                    ("slot_w", 5.0),
-                    ("slot_h", 10.0),
-                    ("slot_at", 15.0),
-                    ("mouth", 4.0),
-                    ("collar_d", 19.0),
-                    ("collar_h", 4.0),
-                ],
-                L_FLAT_25,
-            ),
-            row(
-                "16x5",
-                &[
-                    ("width", 16.0),
-                    ("t", 5.0),
-                    ("slot_w", 5.0),
-                    ("slot_h", 10.0),
-                    ("slot_at", 15.0),
-                    ("mouth", 4.0),
-                    ("collar_d", 19.0),
-                    ("collar_h", 4.0),
-                ],
-                L_FLAT_25,
-            ),
-            row(
-                "25x3",
-                &[
-                    ("width", 25.0),
-                    ("t", 3.0),
-                    ("slot_w", 5.0),
-                    ("slot_h", 10.0),
-                    ("slot_at", 15.0),
-                    ("mouth", 4.0),
-                    ("collar_d", 28.0),
-                    ("collar_h", 4.0),
-                ],
-                L_FLAT_25,
-            ),
-            row(
-                "25x5",
-                &[
-                    ("width", 25.0),
-                    ("t", 5.0),
-                    ("slot_w", 5.0),
-                    ("slot_h", 10.0),
-                    ("slot_at", 15.0),
-                    ("mouth", 4.0),
-                    ("collar_d", 28.0),
-                    ("collar_h", 4.0),
-                ],
-                L_FLAT_25,
-            ),
-            row(
-                "30x6",
-                &[
-                    ("width", 30.0),
-                    ("t", 6.0),
-                    ("slot_w", 5.0),
-                    ("slot_h", 10.0),
-                    ("slot_at", 15.0),
-                    ("mouth", 4.0),
-                    ("collar_d", 33.0),
-                    ("collar_h", 4.0),
-                ],
-                L_FLAT_25,
-            ),
-        ],
-    },
-    // Its two halves are bent apart on site: drawn straight. Its length runs from the plate to the slit.
-    WeldKind {
-        id: "stud_flat_split",
-        name: "Flat Stud, split",
-        label: "Flat stud, split",
-        standard: "",
-        source: "maker's data sheet",
-        one_maker: true,
-        group: Group::Stud,
-        what: What::Stud,
-        processes: &["783"],
-        materials: STEELS,
-        keys: &["width", "t", "slit", "slit_l", "collar_d", "collar_h"],
-        proposed: &[],
-        rows: &[
-            row("10x3", &[("width", 10.0), ("t", 3.0), ("slit", 3.5), ("slit_l", 44.0), ("collar_d", 13.0), ("collar_h", 4.0)], L_SPLIT),
-            row("15x3", &[("width", 15.0), ("t", 3.0), ("slit", 3.5), ("slit_l", 44.0), ("collar_d", 18.0), ("collar_h", 4.0)], L_SPLIT),
-        ],
-    },
-    // Of hardened steel: a disc with a round top.
-    WeldKind {
-        id: "stud_wear",
-        name: "Wear Stud",
-        label: "Wear stud",
-        standard: "",
-        source: "two makers' data sheets",
-        one_maker: false,
-        group: Group::Stud,
-        what: What::Stud,
-        processes: &["783"],
-        materials: &["Steel"],
-        keys: &["d", "foot", "foot_h", "collar_d", "collar_h"],
-        proposed: &[],
-        rows: &[row("16", &[("d", 10.0), ("foot", 16.0), ("foot_h", 8.0), ("collar_d", 21.0), ("collar_h", 7.0)], &[12.5])],
     },
 ];
 
@@ -691,10 +539,10 @@ mod tests {
         found(id, size).dims.iter().find(|(k, _)| *k == key).unwrap().1
     }
 
-    /// Twenty-three kinds; each size once, with all the kind's keys, every figure above zero, its lengths rising.
+    /// Nineteen kinds; each size once, with all the kind's keys, every figure above zero, its lengths rising.
     #[test]
     fn weld_on_stud_tables_are_whole_w903() {
-        assert_eq!(KINDS.len(), 23);
+        assert_eq!(KINDS.len(), 19);
         for (i, k) in KINDS.iter().enumerate() {
             assert!(KINDS[..i].iter().all(|other| other.id != k.id), "{} twice", k.id);
             assert!(k.proposed.iter().all(|p| *p == "len" || k.keys.contains(p)), "{}", k.id);
@@ -731,5 +579,17 @@ mod tests {
         assert_eq!(["3", "4", "5", "6"].map(last), [Some(25.0), Some(35.0), Some(50.0), Some(50.0)]);
         assert_eq!(["19", "22"].map(|size| found("stud_sd", size).lengths.last().copied()), [Some(350.0); 2]);
         assert_eq!(KINDS.iter().find(|k| k.id == "stud_collar").unwrap().proposed, ["len"]);
+    }
+
+    /// The smallest and the largest a maker prints for tip ignition, and the ends of DIN 525's table.
+    #[test]
+    fn weld_on_studs_go_past_the_standards_sizes() {
+        let [small, large] = ["M2.5", "M12"].map(|size| [dim("stud_pt", size, "pitch"), dim("stud_pt", size, "flange_d")]);
+        assert_eq!([small, large], [[0.45, 3.6], [1.75, 12.6]]);
+        assert_eq!(dim("stud_pt", "M10", "flange_d"), 10.7);
+        assert_eq!(
+            ["M6", "M48"].map(|size| (dim("stud_weld_end", size, "thread_l"), found("stud_weld_end", size).lengths[0])),
+            [(35.0, 130.0), (165.0, 390.0)]
+        );
     }
 }

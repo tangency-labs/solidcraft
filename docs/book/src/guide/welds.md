@@ -145,7 +145,7 @@ number and a remark as well. Weld Check shows a rejected weld red and a repaired
 
 ## Weld-on Parts
 
-**WELDMENTS → CREATE → Weld-on Parts** places a stud, weld nut, weld screw, earthing part, pin, boss or pipe clamp plate together with its weld. The part is a
+**WELDMENTS → CREATE → Weld-on Parts** places a stud, weld nut, weld screw, earth tab, insulation pin or boss together with its weld. The part is a
 standard part with a row in the bill of materials.
 
 1. Find the part: type a name, a standard or a size, or pick a group, and click its picture. Then set a listed size or **Custom**, and the
@@ -155,9 +155,10 @@ standard part with a row in the bill of materials.
 3. **OK** places the parts. A place where the part does not fit is left out, with the reason.
 
 Clicks on a bare flat face become points in one sketch on that face, with dimensions to the plate's edges. All weld-on parts on the face
-share it. Change a dimension there to move a part.
+share it. The sketch and the joints that seat the parts hide themselves; their eyes show them again. Change a dimension there to move a part.
 
-Double-click the part to change it: its weld follows. Deleting the part deletes its weld.
+In the history the parts of one **OK** are one step. Double-click it to change all of them, or one part in the view to change that one alone:
+the weld follows. Deleting the part deletes its weld.
 
 ## Lists and imports
 

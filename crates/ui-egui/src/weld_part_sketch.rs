@@ -1,6 +1,5 @@
 //! The side view of the weld-on part in its panel, on a piece of plate with its weld and its dimensions. What it looks like and
-//! which dimensions it has comes from the engine ([`weld_part_outline`]); here it gets its texts, in the design's unit. The
-//! small drawings that the part is found by come from there too ([`views`]).
+//! which dimensions it has comes from the engine ([`weld_part_outline`]); here it gets its texts, in the design's unit.
 
 use solidcraft_engine::cmd::{WeldPartAsked, WeldPartInk, WeldPartOutline, weld_part_outline};
 use solidcraft_engine::doc::Document;
@@ -30,19 +29,6 @@ pub(crate) fn show(app: &SolveApp, host: &mut impl ToolBody, asked: &WeldPartAsk
         let drawing = drawing(&app.session.doc, &outline);
         render(host, [Field::accessory("weld_part_sketch", Accessory::Drawing(&drawing))]);
     }
-}
-
-/// A part of `kind` in the listed `size` from the side and from above, without its dimensions and the plate round it; none where
-/// they make no part.
-pub(crate) fn views(kind: &str, size: Option<&str>) -> Vec<Drawing> {
-    let asked = WeldPartAsked { kind: kind.to_owned(), size: size.map(str::to_owned), ..Default::default() };
-    let Some(outline) = weld_part_outline(&asked) else { return Vec::new() };
-    let top = &outline.top;
-    // (a plate further on in the list is seen through a hole)
-    let own = |pieces: &[Piece]| pieces.iter().skip_while(|(ink, _)| *ink == WeldPartInk::Plate).cloned().collect::<Vec<Piece>>();
-    let side = outlines(&own(&outline.pieces), &outline.lines, &outline.hidden);
-    let above = outlines(&own(&top.pieces), &top.lines, &top.hidden);
-    [side, above].map(|outlines| Drawing { outlines, dimensions: Vec::new() }).into()
 }
 
 /// A convex piece as the engine gives it.

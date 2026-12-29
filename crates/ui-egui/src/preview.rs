@@ -25,8 +25,8 @@ use cad_geom::det::DetMath;
 use solidcraft_engine::geom::prelude::*;
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
-use std::sync::Arc;
 use std::sync::mpsc::{Receiver, TryRecvError};
+use std::sync::{Arc, Mutex};
 
 use cad_values::Vec3;
 use serde_json::Value;
@@ -238,6 +238,24 @@ pub struct Evaluation {
     pub revision: u64,
     pub model: solidcraft_engine::Evaluated,
     trim_pieces: Vec<TrimPiece>,
+    /// The whole computation of `cmds`, checked, for OK to take over ([`PreviewState::ready_for`]).
+    ready: Ready,
+}
+
+/// A computation OK takes over, once.
+#[derive(Clone, Default)]
+struct Ready(Arc<Mutex<Option<solidcraft_engine::ComputedCommands>>>);
+
+impl std::fmt::Debug for Ready {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Ready")
+    }
+}
+
+/// Whether the preview of `cmds` runs what OK runs, checks and all, so that OK has nothing left to compute: a weld-on part with its joints and
+/// its weld costs far more than the check of its small solid.
+fn ready_for_ok(cmds: &[(String, Value)]) -> bool {
+    !cmds.is_empty() && cmds.iter().all(|(id, _)| matches!(id.as_str(), "weld.part.place" | "weld.part.edit"))
 }
 
 /// An exact trim choice, with display meshes for each placed copy of the piece.
@@ -532,6 +550,13 @@ impl PreviewState {
     /// The model the shown preview evaluated for exactly `cmds` on the design of `revision`.
     pub(crate) fn evaluated_for(&self, cmds: &[(String, Value)], revision: u64) -> Option<&solidcraft_engine::Evaluated> {
         self.evaluated.as_ref().filter(|e| e.cmds == cmds && e.revision == revision).map(|e| &e.model)
+    }
+
+    /// The computation the shown preview made for exactly `cmds`, where the design is still as it was then. It is taken out: a second OK
+    /// computes anew.
+    pub(crate) fn ready_for(&self, cmds: &[(String, Value)], session: &Session) -> Option<solidcraft_engine::ComputedCommands> {
+        let evaluation = self.evaluated.as_ref().filter(|e| e.cmds == cmds && e.revision == session.revision)?;
+        evaluation.ready.0.lock().ok()?.take().filter(|ready| ready.is_current(session))
     }
 
     pub(crate) fn trim_pieces_for(&self, cmds: &[(String, Value)], revision: u64) -> Option<&[TrimPiece]> {
@@ -1742,9 +1767,13 @@ fn compute_whole_outcome(s: &Session, cmds: &[(String, Value)], colors: Colors, 
     // The model evaluated for exactly `cmds` (OK's commands) is kept for OK (#27101).
     let (p, mut evaluated) = match match crate::dialogs::pattern_edit_all_copies(cmds) {
         Some(all) => s.preview_world(&all).or_else(|_| s.preview_world(cmds)).map(|p| (p, None)),
+        None if ready_for_ok(cmds) => s.preview_world_ready(cmds).map(|(p, model, ready)| {
+            let ready = Ready(Arc::new(Mutex::new(Some(ready))));
+            (p, Some(Evaluation { cmds: cmds.to_vec(), revision: 0, model, trim_pieces: Vec::new(), ready }))
+        }),
         None => s
             .preview_world_evaluated(cmds)
-            .map(|(p, model)| (p, Some(Evaluation { cmds: cmds.to_vec(), revision: 0, model, trim_pieces: Vec::new() }))),
+            .map(|(p, model)| (p, Some(Evaluation { cmds: cmds.to_vec(), revision: 0, model, trim_pieces: Vec::new(), ready: Ready::default() }))),
     } {
         Ok(pair) => pair,
         Err(e) => return WorkerResult::err(e),
@@ -1766,7 +1795,7 @@ fn compute_whole_outcome(s: &Session, cmds: &[(String, Value)], colors: Colors, 
     // A Join's result keeps its target's own colour: only the material it adds is tinted
     // (`tint_new`), never the whole body in the selected colour, which hid the sketch (owner, 0.67).
     let _ = lit;
-    let looks = HashMap::new();
+    let looks = if ready_for_ok(cmds) { weld_part_looks(&p, cmds) } else { HashMap::new() };
     let kept = kept_template(cmds);
     let mut b = match guard(&|| {
         let mut b = build_as(&p.before, &p.after, colors, combine.as_ref(), &looks);
@@ -2386,6 +2415,20 @@ fn new_body_looks(p: &solidcraft_engine::Preview) -> HashMap<String, [u8; 4]> {
         .collect()
 }
 
+/// The colours a weld-on part's preview is drawn in, those of its metal: of a new part, and of one that is changed, also where only its
+/// metal is.
+fn weld_part_looks(p: &solidcraft_engine::Preview, cmds: &[(String, Value)]) -> HashMap<String, [u8; 4]> {
+    let mut looks = new_body_looks(p);
+    let edited: Vec<u64> = cmds.iter().filter_map(|(_, p)| p.get("component")?.as_u64()).collect();
+    for b in p.after.bodies.iter().filter(|b| edited.contains(&p.doc.model_body_component(b))) {
+        if let Some(look) = p.doc.model_display_look(b) {
+            let [r, g, blue] = look.color;
+            looks.insert(b.name.clone(), [r, g, blue, crate::viewport::glass_alpha(look.opacity, 1.0)]);
+        }
+    }
+    looks
+}
+
 /// What of a body [`build_scene`] draws: its faces, its edges, and its edges behind the model.
 struct PosedStyle {
     faces: bool,
@@ -2479,13 +2522,15 @@ fn build_scene(
         // The same solid where it stood has the same mesh, which is not made to see that: this
         // asks about every body of the design, and a placed copy's is its part's every triangle
         // moved.
-        if place == Some(IDENTITY) {
+        // (one with a look of its own here is drawn in it, though its shape is the same)
+        let looked = looks.contains_key(&a.name);
+        if place == Some(IDENTITY) && !looked {
             continue;
         }
         let moved = place.is_some();
         let am = a.mesh();
         let old = old_body.map(|b| b.mesh());
-        if old.as_ref().is_some_and(|bm| same(bm, &am)) {
+        if !looked && old.as_ref().is_some_and(|bm| same(bm, &am)) {
             continue;
         }
         // Material removed from a body (a hole, a pocket, a round on an outside edge): its new
@@ -3171,6 +3216,23 @@ mod tests {
         let built = compute(&s, &[("weld.part.place".to_string(), params)], colors()).unwrap();
         let left: Vec<u64> = built.report.iter().filter_map(|r| r["left_out"].as_array()).flatten().filter_map(|l| l["place"].as_u64()).collect();
         assert_eq!(left, [3], "{:?}", built.report);
+    }
+
+    /// A weld-on part is shown in the colour of the metal picked, before OK: a new one, and one that stands already and has only its metal
+    /// changed.
+    #[test]
+    fn a_weld_on_part_preview_has_the_colour_of_its_metal() {
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length": 80, "width": 40, "height": 8, "corner": [-40, -20, -8], "body_name": "Plate"})).unwrap();
+        let shows = |s: &Session, id: &str, p: Value, metal: &str| {
+            let [r, g, b] = s.doc.material_look(metal).unwrap().color;
+            let built = compute(s, &[(id.to_string(), p)], colors()).unwrap();
+            count(&built.scene, &built.scene.tris, crate::gpu::TRI_SIZE, [r, g, b, 255]) > 0
+        };
+        let stud = json!({"kind": "stud_pt", "size": "M8", "length": 20, "at": [[0, 0, 0]], "material": "Brass"});
+        assert!(shows(&s, "weld.part.place", stud.clone(), "Brass"));
+        let id = s.execute("weld.part.place", &stud).unwrap()["component"].clone();
+        assert!(shows(&s, "weld.part.edit", json!({"component": id, "material": "Aluminum"}), "Aluminum"));
     }
 
     #[test]

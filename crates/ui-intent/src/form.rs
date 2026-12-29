@@ -579,8 +579,6 @@ pub enum Accessory<'a> {
     /// Choices told by small drawings, in a grid that scrolls.
     Tiles {
         tiles: Vec<Tile<'a>>,
-        /// Hands over the views of a tile, side by side at one scale. The host asks for them when the tile comes into sight.
-        views: &'a dyn Fn(usize, &mut dyn FnMut(&[Drawing])),
         chosen: &'a mut Option<usize>,
     },
     /// Buttons in a row that wraps, by key and caption, one of them or none selected.
@@ -639,7 +637,7 @@ pub enum Accessory<'a> {
 pub struct Tile<'a> {
     pub key: &'a str,
     pub name: &'a str,
-    /// In small type under the name; empty: nothing.
+    /// Told with the name when the pointer rests on it; empty: nothing.
     pub note: &'a str,
     pub selected: bool,
 }
