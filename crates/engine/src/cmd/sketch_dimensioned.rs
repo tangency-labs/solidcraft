@@ -336,7 +336,7 @@ fn solved_now(scratch: &Session, params: &Value) -> Option<crate::sketch::Sketch
     let cmd = "sketch.draw.dimensioned";
     if scratch.sheet_sketching() {
         let entry = super::sketch_store::sheet_target(scratch, params, cmd).ok()?;
-        return Some(scratch.drawing(cmd).ok()?.solve_sheet_sketch(&scratch.doc, entry.sketch).ok()?.sketch);
+        return Some(scratch.drawing(cmd).ok()?.open_sheet_sketch(&scratch.doc, entry.sketch).ok()?.sketch);
     }
     let id = super::sketch_store::target(scratch, params, cmd).ok()?;
     let mut sketch = super::sketch_store::read(&scratch.doc, id).ok()?.clone();

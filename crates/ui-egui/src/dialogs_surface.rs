@@ -2378,6 +2378,19 @@ fn body_frame(s: &solidcraft_engine::Session, name: &str, frame: &Mat) -> Mat {
     s.placed_document().body_frames(&st).into_iter().find(|(world, ..)| world == name).map_or(*frame, |(.., m)| m)
 }
 
+/// `kind` with an extension's picks where their edges are in the model the window shows, before the
+/// feature: the stored points are where the edges were picked, which a change before it may have
+/// left on no edge or on another one (#38231).
+pub fn with_picks_now(s: &solidcraft_engine::Session, kind: &FeatureKind, edge_names: &[String]) -> FeatureKind {
+    let mut kind = kind.clone();
+    if let FeatureKind::SurfaceExtend { body, edges, picks_on_bodies: true, .. } = &mut kind
+        && let Some(sheet) = s.model.state().body(body)
+    {
+        *edges = solidcraft_engine::doc::extend_picks_now(sheet, edge_names, edges);
+    }
+    kind
+}
+
 /// The dialog for editing a surface feature.
 /// `frame` maps the feature's component frame to the world, for an axis stored as a line.
 pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: &[String]) -> Option<(Kind, Vec<SelInput>, Map<String, Value>)> {
@@ -2603,7 +2616,9 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
                 let mut active = 0;
                 crate::dialogs::set_to_object(&mut ins, &mut active, true);
                 if let Some(input) = ins.iter_mut().find(|i| i.label == "To Object") {
-                    input.items = vec![crate::dialogs::face_sel(s, to.0).unwrap_or(Sel::Vertex { body: String::new(), point: to.0 })];
+                    // The face where the part is shown; with none there, the point itself.
+                    let point = solidcraft_engine::doc::apply_point(frame, to.0);
+                    input.items = vec![crate::dialogs::face_sel_shown(s, point).unwrap_or(Sel::Vertex { body: String::new(), point })];
                 }
             }
             // A symmetric extrude keeps the reading it was made with; a one-sided one made

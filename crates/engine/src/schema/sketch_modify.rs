@@ -1442,8 +1442,8 @@ fn pattern_forms(circular: bool) -> &'static [&'static [&'static str]] {
 #[derive(Debug, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = circular_required)]
 pub struct CircularPatternParams {
-    /// The curves and points to copy, by id (one id is taken as a list of one). Left out only
-    /// with `pattern`.
+    /// The curves, points or closed sketch groups to copy, by id (one id is taken as a list of
+    /// one). Left out only with `pattern`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "StringList")]
     pub entities: Option<Vec<String>>,
@@ -1526,8 +1526,8 @@ impl CircularPatternParams {
 #[derive(Debug, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = rectangular_required)]
 pub struct RectangularPatternParams {
-    /// The curves and points to copy, by id (one id is taken as a list of one). Left out only
-    /// with `pattern`.
+    /// The curves, points or closed sketch groups to copy, by id (one id is taken as a list of
+    /// one). Left out only with `pattern`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "StringList")]
     pub entities: Option<Vec<String>>,
@@ -1813,6 +1813,10 @@ pub struct TrimResult {
     pub result: TrimOutcome,
     /// The sketch's solve: `{solved, dof}`.
     pub sketch: Value,
+    /// The ids of the sketch patterns the cut released: their copies are ordinary geometry now, and
+    /// no longer follow the pattern's quantity or spacing. Left out when there is none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub released_patterns: Vec<String>,
     /// Everything the call added to the sketch: `{points, curves, constraints, dimensions}`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created: Option<Created>,
@@ -1832,6 +1836,10 @@ pub struct TrimPathResult {
     pub skipped: Vec<String>,
     /// The sketch's solve: `{solved, dof}`.
     pub sketch: Value,
+    /// The ids of the sketch patterns the trims released (in a `dry_run`, would release): their copies are ordinary geometry now, and
+    /// no longer follow the pattern's quantity or spacing. Left out when there is none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub released_patterns: Vec<String>,
     /// `true` for a `dry_run`, which changed nothing; left out otherwise.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dry_run: Option<bool>,
@@ -1850,6 +1858,10 @@ pub struct BreakResult {
     pub curves: Vec<String>,
     /// The sketch's solve: `{solved, dof}`.
     pub sketch: Value,
+    /// The ids of the sketch patterns the cut released: their copies are ordinary geometry now, and
+    /// no longer follow the pattern's quantity or spacing. Left out when there is none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub released_patterns: Vec<String>,
     /// Everything the call added to the sketch: `{points, curves, constraints, dimensions}`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created: Option<Created>,
@@ -2166,6 +2178,9 @@ pub struct PatternResult {
     /// A rectangular pattern's spacing dimensions, one for each direction set by count and
     /// spacing with a copy along it: `sketch.toggle_driven` lets other constraints set it.
     pub dimensions: Vec<String>,
+    /// The copy sketch groups created when patterning closed sketch groups. Left out when none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub groups: Vec<String>,
     /// The sketch's solve: `{solved, dof}`.
     pub sketch: Value,
     /// Everything the call added to the sketch: `{points, curves, constraints, dimensions}`.

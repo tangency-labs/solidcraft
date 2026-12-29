@@ -41,6 +41,7 @@ impl Walk for u64 {}
 impl Walk for i8 {}
 impl Walk for f64 {}
 impl Walk for usize {}
+impl Walk for cad_values::Region2 {}
 impl Walk for crate::PatternAddress {
     fn walk_refs<'a>(&'a self, visit: &mut dyn FnMut(RefItem<'a>)) {
         if let Self::Steps(steps) = self {

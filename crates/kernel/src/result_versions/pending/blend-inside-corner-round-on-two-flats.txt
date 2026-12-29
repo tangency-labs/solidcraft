@@ -1,1 +1,0 @@
-blend: a round of an inside corner that ends on two chamfers of different sizes or steep ones runs both on under it until they meet, where it ended on one of them alone (#41764)

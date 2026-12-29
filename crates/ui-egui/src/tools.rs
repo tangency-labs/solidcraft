@@ -16,8 +16,33 @@ use crate::viewport::{Hit, Proj, pick_for_tool as pick, sketch_point_at};
 pub const REGISTRATIONS: &[solidcraft_ui_intent::form::registration::Definition] = &[
     || {
         Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "annotation.zone.check",
+            reason: "reads measured points a program gives it, and changes nothing",
+        })
+    },
+    || Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive { command: "assembly.clash_review.list", reason: "lists records" }),
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "assembly.clash_review.save_check",
+            reason: "checks every body with the values given and saves what it found",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "assembly.clash_review.set",
+            reason: "takes both parts and the decision as parameters",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
             command: "sketch.fillet.edit",
             reason: "takes rounds already in the sketch: Edit Fillet in their context menu opens its window",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "sketch.line.segment_kind",
+            reason: "it switches the Line tool that is already out between lines and arcs",
         })
     },
     || {
@@ -475,6 +500,7 @@ pub fn on_hover(app: &mut SolveApp, proj: &Proj, pos: Pos2, shift: bool) {
         crate::sketch_line_arc::rejoin(app, &mut tool);
         app.tool = Some(tool);
     }
+    crate::sketch_line_arc::follow_direction(app, proj, pos);
     // The alignment tool takes a line's middle as a point: with Shift held, from anywhere on the
     // line; with a point already picked, where the cursor is on the middle (#20442). With no
     // point picked the cursor takes the line, so a line picked on its own is still made

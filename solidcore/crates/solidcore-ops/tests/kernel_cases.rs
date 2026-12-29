@@ -724,6 +724,7 @@ fn call_with_copy(
             let measure = match p["measure"].as_str() {
                 None => Measure::AllAlong,
                 Some("middle") => Measure::AtMiddle,
+                Some("target") => Measure::ToTarget,
                 Some(m) => {
                     return Err(Stop::Unsupported(format!(
                         "extend_sheet: measure {m} not ported"
@@ -1035,9 +1036,12 @@ fn call_with_copy(
                 .and_then(|d| u32::try_from(d).ok())
                 .ok_or_else(|| bad("degree"))?;
             let cap = p["cap"].as_bool().ok_or_else(|| bad("cap"))?;
-            // As recorded: a loft of an older design is spaced as it was then.
+            // As recorded: a loft of an older design is spaced as it was then, and a call names
+            // the seams only where the circles keep their starts.
             let options = LoftOptions {
                 homogeneous_spacing: p["homogeneous_spacing"].as_bool().unwrap_or(false),
+                align_circle_seams: p["align_circle_seams"].as_bool().unwrap_or(true),
+                turns_matched: p["turns_matched"].as_bool().unwrap_or(false),
                 ..LoftOptions::default()
             };
             made(loft_with(&sections, degree, cap, options))
@@ -2191,14 +2195,11 @@ fn chamfer_dispatch_preserves_order_direction_sizes_and_operand() {
                 .any(|(a, b)| a != b),
             "the measurement-copy check must exercise renumbered entities"
         );
-        for edge in 0..made.edges.len() {
+        for (edge, made_edge) in made.edges.iter().enumerate() {
             let pair =
                 edge_faces_along_ordered(&out.body, &made_order, edge, [0.0, 0.0, 1.0]).unwrap();
             for (face, lean) in pair {
-                assert!(made.edges[edge]
-                    .uses
-                    .iter()
-                    .any(|u| u.face as usize == face));
+                assert!(made_edge.uses.iter().any(|u| u.face as usize == face));
                 let normal = out
                     .body
                     .face_normal_at_edge(&made_order, edge, face)
@@ -3786,6 +3787,24 @@ fn loft_step(name: &str) -> (PathBuf, Value, Value) {
         .unwrap()
         .clone();
     (entry, e, step)
+}
+
+/// The frustum's circles of radius 20 and 10, 30 apart, the upper drawn a quarter turn round. A call
+/// that keeps the circles' starts rules the point at angle θ to the one at θ + 90°, √((1-t)² 20² +
+/// t² 10²) from the axis at height fraction t: 30π (400 + 100) / 3 = 5000π. One that does not name
+/// the starts lines them up, the frustum's 7000π.
+#[test]
+#[allow(clippy::disallowed_methods)] // Independent closed-form test oracle, not ops geometry.
+fn a_loft_replays_circles_that_keep_their_starts() {
+    let (_, _, mut step) = loft_step("006-loft-circle-frustum");
+    step["params"]["sections"][1][0]["arc"]["reference"] = serde_json::json!([0.0, 1.0, 0.0]);
+    let volume = |step: &Value| {
+        let output = call(step, &mut []).unwrap().unwrap();
+        output.body.volume(1e-9).unwrap() / std::f64::consts::PI
+    };
+    assert!((volume(&step) - 7000.0).abs() < 1e-3);
+    step["params"]["align_circle_seams"] = serde_json::json!(false);
+    assert!((volume(&step) - 5000.0).abs() < 1e-3);
 }
 
 #[test]
