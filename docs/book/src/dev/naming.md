@@ -30,7 +30,7 @@ tool built from a sketch, cut from each target, the cut body split into lumps) i
 | a body of the model before the feature | as they were |
 | a moved copy of one (pattern, mirror) | `<name>@F<feature>.<instance>` |
 | the cavity side of a shell grown outward | `F<feature>:inner(<name>)` |
-| a body the feature built | by role: `F<feature>:side:<sketch curve>`, `start`/`top`/`bottom`/`end` caps, `+x`… box sides, `side` for a sphere’s surface, `face:<k>` imported faces, `link:<digest>` faces of a linked design (see below) |
+| a body the feature built | by role: `F<feature>:side:<sketch curve>`, `start`/`top`/`bottom`/`end` caps, `+x`… box sides, `side` for a sphere’s surface, `face:<k>` imported faces and the faces of a Patch or a Boundary Surface by their place, `link:<digest>` faces of a linked design (see below) |
 | a copied tool of a patterned feature | `F<feature>:<role>@F<pattern>.<instance>` |
 
 `crates/doc/src/history_names.rs` names each face of the result from its origins: a kept or
@@ -64,7 +64,11 @@ curve the profile segment lies on exactly; nothing is sampled.
   their least face name, not the kernel's shell order (which an upstream edit can swap; see
   [Older designs](#older-designs)). A cut made since #29302 that first splits a single body gives
   the body's name to its largest piece, and keeps it on that piece afterwards (`name_kept_by`); a
-  cut that first splits several bodies keeps the order of their faces.
+  cut that first splits several bodies keeps the order of their faces. A Split Body made since #39553
+  gives the name to its largest piece in the same way, unless `keep_name_at` picks another or a whole
+  solid cuts, whose inside keeps the name. A copy of a cut, a join or a split carries the record, with
+  the ids and face names of the copied features. A cut or a join pasted without the feature that made
+  the body chooses the largest piece anew.
 
 Names are worked out lazily, on first request, and shared by a body's clones.
 
@@ -86,11 +90,14 @@ their face by place; Update Links warns about joints that do.
 
 A body made by an operation that does not report history yet (some kernel paths return none; see
 the kernel's handoff lists, and the doc features that do not compose it yet: sheet metal, plastic
-and surface features, emboss, rib, replace face, the faceted thread cut), or a face whose role
+and most surface features, emboss, rib, replace face, the faceted thread cut), or a face whose role
 is not known exactly (a loft's sides, a coil's or pipe's generated profile, a hole's tool), is
 named the old way, from geometry, and its names are marked **unverified** (`model.faces` reports
 `exact: false`). A reference that resolves through an unverified name while its stored point no
 longer lies on the face says so: `face ... was found by geometry, not exact history; check it`.
+A Boundary Surface through a curve network saved before it named its face from history
+(`Feature::network_face_history`) still names it from geometry: after the face of another body it
+lies on, where it lies on one, as later features' stored names mean.
 
 ## How a reference finds its face again
 
@@ -126,6 +133,14 @@ of each edge in the feature's `edge_names`, as a blend does, and finds the edge 
 (`name_lookup::locate_projected_edge`) before it reads the point: an edge an earlier feature moved by
 more than a pick reaches is still the edge the path follows (#35212). A name that finds no edge
 leaves the point to find it, and a path saved without names reads its points as it always did.
+
+Features pasted together (`timeline.paste`) keep the names of their face and edge picks where the
+copy has those faces: on a body the pasted features made on their own, every face of it named
+after them alone (`named_on_copied_bodies`, read as they are copied). Each name is pointed at the
+copies (`copied_topology`), so the copy follows its own face through a later change, as its
+original follows its. A pick on a body something left behind made or changed keeps no name: the
+copy finds it by its point, where the paste put it. A cylinder Emboss, which finds its face by name
+alone, keeps its name in any case.
 
 A command that takes a face as a point can be given a name `model.faces` lists instead
 (`face.delete`, `solid.shell`, `solid.draft`, `solid.offset_face`, `solid.transform_face`, `solid.split_face`, the `faces`

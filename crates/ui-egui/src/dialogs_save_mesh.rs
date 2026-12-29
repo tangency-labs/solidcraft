@@ -1420,7 +1420,7 @@ pub fn tick_app_exit(app: &mut SolveApp, ctx: &egui::Context) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use solidcraft_engine::Sel;
 
@@ -1621,6 +1621,27 @@ mod tests {
         assert!(available(&app));
     }
 
+    /// This test's turn with the programs a command may start. They are one list for the whole test
+    /// process, and running Save Mesh or Send to Slicer in an app sets it from that app's own
+    /// preferences: without a turn, another test's run could empty it between this one's setting
+    /// and its use. Empties the list at the end.
+    pub(crate) struct SlicerTurn {
+        _held: std::sync::MutexGuard<'static, ()>,
+    }
+
+    impl SlicerTurn {
+        pub(crate) fn take() -> Self {
+            static CHOSEN_PROGRAMS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+            Self { _held: CHOSEN_PROGRAMS.lock().unwrap_or_else(std::sync::PoisonError::into_inner) }
+        }
+    }
+
+    impl Drop for SlicerTurn {
+        fn drop(&mut self) {
+            solidcraft_engine::slicers::set_chosen_programs(&[]);
+        }
+    }
+
     /// An app with a box in it, `fake-slicer` (a script that writes its arguments to `seen`) among the
     /// user's programs, and the parameters Send to Slicer would send.
     #[cfg(unix)]
@@ -1653,6 +1674,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn the_menu_entries_always_ask_and_a_script_with_a_slicer_does_not() {
+        let _turn = SlicerTurn::take();
         let (mut app, seen, mut params) = app_with_fake_slicer("ask");
         app.services.pick_program = Some(Box::new(|_| Box::pin(async { None })));
         app.run("select.set", json!({"items": [{"type": "body", "name": "Part"}]})).unwrap();
@@ -1671,12 +1693,12 @@ mod tests {
         assert!(app.dialog.is_none());
         assert_eq!(sent(&seen), 1);
         let _ = std::fs::remove_dir_all(seen.parent().unwrap());
-        solidcraft_engine::slicers::set_chosen_programs(&[]);
     }
 
     #[cfg(unix)]
     #[test]
     fn a_folder_for_the_file_is_asked_kept_per_design_and_forgotten_when_turned_off() {
+        let _turn = SlicerTurn::take();
         let (mut app, seen, _) = app_with_fake_slicer("folder");
         let keep = seen.parent().unwrap().join("kept");
         // Only a saved design remembers its folder.
@@ -1719,12 +1741,12 @@ mod tests {
         let (Kind::SaveMesh(off), _) = start(&app, "file.send_to_slicer").unwrap() else { panic!("not the mesh dialog") };
         assert!(!off.copy && off.copy_folder.is_empty());
         let _ = std::fs::remove_dir_all(seen.parent().unwrap());
-        solidcraft_engine::slicers::set_chosen_programs(&[]);
     }
 
     #[cfg(unix)]
     #[test]
     fn a_started_slicer_is_waited_for_and_then_sent_the_file_once() {
+        let _turn = SlicerTurn::take();
         let ctx = egui::Context::default();
         let (mut app, seen, params) = app_with_fake_slicer("ready");
         // Ready on the third look; a second click while it waits starts and sends nothing.
@@ -1756,7 +1778,6 @@ mod tests {
         assert_eq!(sent(&seen), 1, "one send");
         assert!(app.status.as_ref().is_some_and(|(_, _, error)| !*error), "{:?}", app.status);
         let _ = std::fs::remove_dir_all(seen.parent().unwrap());
-        solidcraft_engine::slicers::set_chosen_programs(&[]);
     }
 
     #[test]
@@ -1772,6 +1793,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn the_file_that_was_written_is_sent_whatever_happens_to_the_design_meanwhile() {
+        let _turn = SlicerTurn::take();
         let ctx = egui::Context::default();
         let (mut app, seen, params) = app_with_fake_slicer("same-file");
         let dir = seen.parent().unwrap().to_path_buf();
@@ -1801,12 +1823,12 @@ mod tests {
         assert_eq!(names, ["fake-slicer", "part.3mf", "seen"], "no second file");
         assert!(app.status.as_ref().is_some_and(|(m, _, error)| !*error && m.contains("Sent")), "{:?}", app.status);
         let _ = std::fs::remove_dir_all(dir);
-        solidcraft_engine::slicers::set_chosen_programs(&[]);
     }
 
     #[cfg(unix)]
     #[test]
     fn the_launcher_gets_the_flag_on_a_send_and_after_a_start_even_when_the_preference_is_off() {
+        let _turn = SlicerTurn::take();
         use std::os::unix::fs::PermissionsExt;
         let ctx = egui::Context::default();
         let dir = std::env::temp_dir().join(format!("solidcraft-slicer-flag-{}", std::process::id()));
@@ -1848,12 +1870,12 @@ mod tests {
         let second = std::fs::read_to_string(&seen).unwrap().lines().nth(1).unwrap().to_string();
         assert_eq!(second, "--single-instance /tmp/part.3mf");
         let _ = std::fs::remove_dir_all(dir);
-        solidcraft_engine::slicers::set_chosen_programs(&[]);
     }
 
     #[cfg(unix)]
     #[test]
     fn a_ready_slicer_with_no_file_to_send_is_reported_and_nothing_is_started() {
+        let _turn = SlicerTurn::take();
         let ctx = egui::Context::default();
         let (mut app, seen, params) = app_with_fake_slicer("nofile");
         let slicer = slicers::custom(params["slicer"].as_str().unwrap()).unwrap();
@@ -1872,7 +1894,6 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(100));
         assert!(!seen.exists(), "the slicer was not started with an empty path");
         let _ = std::fs::remove_dir_all(seen.parent().unwrap());
-        solidcraft_engine::slicers::set_chosen_programs(&[]);
     }
 
     #[cfg(unix)]
@@ -2111,6 +2132,7 @@ mod tests {
     /// Confirms the Send window `k` for a body the design does not have: [`run`] stores the
     /// choices, as for every send, and the command then refuses, so no program is started.
     fn confirm_send(app: &mut SolveApp, k: &SaveMesh) {
+        let _turn = SlicerTurn::take();
         let mut input = SelInput::new("Bodies", BODIES, true);
         input.items = vec![Sel::Body { name: "No such body".into() }];
         run(app, k, std::slice::from_ref(&input)).unwrap();
@@ -2631,6 +2653,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn send_writes_the_file_under_the_name_the_preference_makes() {
+        let _turn = SlicerTurn::take();
         let (mut app, seen, params) = app_with_fake_slicer("name");
         app.session.doc_mut().name = "Bracket".into();
         app.preferences.slicer_file_name = "{design}-{body}".into();
@@ -2641,7 +2664,6 @@ mod tests {
         assert!(std::fs::read(&file).unwrap().starts_with(b"PK"), "the file is written");
         let _ = std::fs::remove_file(&file);
         let _ = std::fs::remove_dir_all(seen.parent().unwrap());
-        solidcraft_engine::slicers::set_chosen_programs(&[]);
     }
 
     /// A picked body of a multi-body design keeps its own name; selecting every body uses

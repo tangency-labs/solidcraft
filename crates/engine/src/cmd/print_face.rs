@@ -83,7 +83,7 @@ fn print_face(s: &mut Session, p: &Value) -> Result<Value> {
         }
         Some(point) => {
             let index = solidcraft_doc::appearance::face_index_at(body, point).ok_or_else(|| bad(cmd, "no face of the body at `point`"))?;
-            let target = s.doc.print_face_target(body, index).map_err(|e| bad(cmd, e.to_string()))?;
+            let target = s.doc.print_face_target(&world, body, index).map_err(|e| bad(cmd, e.to_string()))?;
             let face = target.name.clone();
             s.doc_mut().print_faces.insert(key, target);
             Some(face)

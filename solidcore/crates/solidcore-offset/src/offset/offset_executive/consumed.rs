@@ -18,15 +18,18 @@ use crate::geom::extent2d::Extent2d;
 use crate::intersect::point_class::PointClassType;
 use crate::kernel::Kernel;
 use crate::math::{Point3, Vec3};
+use crate::nurbs::b_spline_surface::SurfParamType;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::nurbs::math::{gamma, CPoint, NOW};
 use crate::nurbs::nurbs_crv::crv_split;
+use crate::surface::implicit::rounding_index;
 use crate::surface::surface::SurfaceKind;
 use crate::topology::brep::p1 as bp1;
 use crate::topology::brep::p3::with_nurb;
 use crate::topology::edge;
 use crate::topology::edgeuse::{p1 as eu, p2 as eu2};
 use crate::topology::face::{p2 as face, p4 as face4};
+use crate::topology::vertex;
 use crate::topology::{Brep, FaceId};
 
 const OP: &str = "offset::offset_executive::consumed";
@@ -69,7 +72,7 @@ fn same_plane(a: Plane, b: Plane) -> bool {
         && a.normal.dot(b.origin - a.origin).abs() <= gamma(32) * magnitude
 }
 
-fn match_plane(b: &Brep, p: Plane) -> Result<Option<FaceId>> {
+pub(in crate::offset) fn match_plane(b: &Brep, p: Plane) -> Result<Option<FaceId>> {
     let mut found = None;
     for f in bp1::faces(b, None)? {
         if plane(b, f)?.is_some_and(|q| same_plane(p, q)) {
@@ -106,6 +109,60 @@ const MAX_PIECES: u32 = 8;
 /// each enclosed by its own net: the nets close in on the face as the parts shrink. `None`
 /// where no hull proves it: a face of another kind, or a boundary or net that cannot be made.
 fn hull(k: &Kernel, b: &Brep, f: FaceId, pieces: u32) -> Result<Option<Vec<CPoint>>> {
+    hull_over(k, b, f, pieces, false)
+}
+
+/// How near a knot a bound of the rectangle given to `copy_sub_patch` is moved onto that knot
+/// (`1e-8`, `nurbs::srf_tool::p1::extract_patch`), doubled: the doubling covers the rounding
+/// of the sums on both sides.
+const SNAP_REACH: f64 = 2.0e-8;
+
+/// The bounds to ask `copy_sub_patch` for so that the patch it cuts holds all of `[lo, hi]`
+/// of a net with the distinct `knots` between `least` and `most`. The cut moves a bound onto
+/// a knot within [`SNAP_REACH`] of it, so a knot that near on the inner side of a bound
+/// would leave the strip between them out of the patch. Such a bound is asked for two
+/// reaches further out, no further than the net's own end: a knot the cut can move it onto
+/// then lies on its outer side. `None` where a knot still lies within reach on the inner
+/// side of a bound, as it can at the net's end, and for bounds that are not numbers or out
+/// of order.
+fn cut_holding(lo: f64, hi: f64, least: f64, most: f64, knots: &[f64]) -> Option<(f64, f64)> {
+    if !(lo.is_finite() && hi.is_finite() && lo <= hi) {
+        return None;
+    }
+    let inside_low = |from: f64| {
+        knots
+            .iter()
+            .any(|&knot| knot > lo && knot < from + SNAP_REACH)
+    };
+    let inside_high = |from: f64| {
+        knots
+            .iter()
+            .any(|&knot| knot < hi && knot > from - SNAP_REACH)
+    };
+    let low = if inside_low(lo) {
+        (lo - 2.0 * SNAP_REACH).max(least)
+    } else {
+        lo
+    };
+    let high = if inside_high(hi) {
+        (hi + 2.0 * SNAP_REACH).min(most)
+    } else {
+        hi
+    };
+    (!inside_low(low) && !inside_high(high)).then_some((low, high))
+}
+
+/// [`hull`], and with `whole` one whose nets hold the face's whole rectangle: the rectangle
+/// cut out of the net is the one [`cut_holding`] gives, and its last part ends on the
+/// rectangle's own bound. Without `whole` a knot within `1e-8` inside a bound of the face's
+/// rectangle leaves the strip between them out of the nets.
+fn hull_over(
+    k: &Kernel,
+    b: &Brep,
+    f: FaceId,
+    pieces: u32,
+    whole: bool,
+) -> Result<Option<Vec<CPoint>>> {
     let Some(surface) = b.face(f)?.surface.as_ref() else {
         return Ok(None);
     };
@@ -132,8 +189,28 @@ fn hull(k: &Kernel, b: &Brep, f: FaceId, pieces: u32) -> Result<Option<Vec<CPoin
     {
         return Ok(None);
     }
+    let domain = if whole {
+        let u = nurb.knots(SurfParamType::U, None)?.0;
+        let v = nurb.knots(SurfParamType::V, None)?.0;
+        let (lo, hi, least, most) = (domain.min(), domain.max(), natural.min(), natural.max());
+        let (Some(u), Some(v)) = (
+            cut_holding(lo.x, hi.x, least.x, most.x, &u),
+            cut_holding(lo.y, hi.y, least.y, most.y, &v),
+        ) else {
+            return Ok(None);
+        };
+        Extent2d::from_bounds(u.0, v.0, u.1, v.1)
+    } else {
+        domain
+    };
     let mut points = Vec::new();
-    let part = |lo: f64, hi: f64, i: u32| lo + (hi - lo) * f64::from(i) / f64::from(pieces);
+    let part = |lo: f64, hi: f64, i: u32| {
+        if whole && i == pieces {
+            hi
+        } else {
+            lo + (hi - lo) * f64::from(i) / f64::from(pieces)
+        }
+    };
     for i in 0..pieces {
         for j in 0..pieces {
             let rectangle = if pieces == 1 {
@@ -324,6 +401,107 @@ pub(in crate::offset) fn within_width(
             {
                 return Ok(true);
             }
+        }
+        pieces *= 2;
+    }
+    Ok(false)
+}
+
+/// The `n` of the `γ_n` within which a point of face `f`'s hulls ([`hull`]) lies off its exact
+/// place, relative to its net's largest coordinate: for a surface the one sub-patch's count
+/// (`implicit::rounding_index` of its degrees), and for a plane eight times that of the
+/// highest degree of its boundary curves, each trimmed and then split up to seven times in a
+/// row. `None` for a face without a hull.
+fn hull_rounding(k: &Kernel, b: &Brep, f: FaceId) -> Result<Option<usize>> {
+    let Some(surface) = b.face(f)?.surface.as_ref() else {
+        return Ok(None);
+    };
+    if matches!(surface.kind(), SurfaceKind::Plane(_)) {
+        let mut index = 0;
+        for e in face4::edges(b, f, None, false, None)? {
+            let Some(curve) = edge::create_trimmed_nurbs_curve(k, b, e)? else {
+                return Ok(None);
+            };
+            let CurveKind::BSpline(curve) = curve.kind() else {
+                return Ok(None);
+            };
+            let Some(net) = curve.gw_nurb() else {
+                return Ok(None);
+            };
+            index = index.max(rounding_index(net.degree(), 0).saturating_mul(8));
+        }
+        return Ok(Some(index));
+    }
+    let Some(nurb) = with_nurb(k, surface)? else {
+        return Ok(None);
+    };
+    let Some(net) = nurb.gw_nurb() else {
+        return Ok(None);
+    };
+    let (p, q) = net.degrees();
+    Ok(Some(rounding_index(p, q)))
+}
+
+/// Whether face `f` lies, by its hulls ([`hull`]), within `radius` of the line through
+/// `origin` along the unit `axis`, clear of that radius by the face's tolerances: a cylinder
+/// is convex, so it holds what the hull points hold. The face is cut into 1, 2, 4, then 8
+/// pieces each way until they do. The hulls are those of the face's whole rectangle
+/// ([`hull_over`]).
+///
+/// Each point's distance is taken with what it can be off by. First the largest tolerance of
+/// the body, the face's edges and their vertices: the face's boundary lies that near its
+/// curves. Then four `γ_n` of the largest coordinate of the points and the origin, `n` the
+/// hull's cutting ([`hull_rounding`]) and 32 more for the test's own operations: a
+/// coordinate off by `γ` moves the distance by at most `√3 γ`. A distance that overflows or
+/// is not a number is not within the radius. `false` for a face without such a hull.
+pub(in crate::offset) fn within_cylinder(
+    k: &Kernel,
+    b: &Brep,
+    f: FaceId,
+    origin: Point3,
+    axis: Vec3,
+    radius: f64,
+) -> Result<bool> {
+    if !radius.is_finite() {
+        return Ok(false);
+    }
+    let mut slack = b.tolerance();
+    for e in face4::edges(b, f, None, false, None)? {
+        slack = slack.max(edge::tolerance(b, e)?);
+        for v in edge::vertices(b, e, None)?.into_iter().flatten() {
+            slack = slack.max(vertex::tolerance(b, v)?);
+        }
+    }
+    let Some(index) = hull_rounding(k, b, f)? else {
+        return Ok(false);
+    };
+    let rounding = 4.0 * gamma(index.saturating_add(32));
+    let size = |q: Point3| q.x.abs().max(q.y.abs()).max(q.z.abs());
+    let mut pieces = 1;
+    while pieces <= MAX_PIECES {
+        k.check_cancelled(OP)?;
+        let Some(points) = hull_over(k, b, f, pieces, true)? else {
+            return Ok(false);
+        };
+        if points.is_empty()
+            || points
+                .iter()
+                .any(|point| point.w != NOW && !(point.w > 0.0 && point.w.is_finite()))
+        {
+            return Ok(false);
+        }
+        let largest = points
+            .iter()
+            .map(|point| size(point.to_euclid()))
+            .fold(size(origin), f64::max);
+        let allowance = slack + rounding * largest;
+        let inside = |point: &CPoint| {
+            let from = point.to_euclid() - origin;
+            let across = from - axis * axis.dot(from);
+            across.length() + allowance <= radius
+        };
+        if points.iter().all(inside) {
+            return Ok(true);
         }
         pieces *= 2;
     }
@@ -805,7 +983,7 @@ fn cut_neck(
 }
 
 /// The area of the faces `faces` of `b` together.
-fn openings_area(k: &Kernel, b: &mut Brep, faces: &[FaceId]) -> Result<f64> {
+pub(in crate::offset) fn openings_area(k: &Kernel, b: &mut Brep, faces: &[FaceId]) -> Result<f64> {
     let mut sum = 0.0;
     for &f in faces {
         sum += crate::mass::integrator::properties::face_area(k, b, f, 1e-10)?;
@@ -821,7 +999,10 @@ fn tolerance_area(b: &Brep) -> f64 {
 
 /// The faces of `b` on each of `planes` (several where a cut split one), or `None` where a
 /// plane holds none.
-fn faces_on_planes(b: &Brep, planes: &[Plane]) -> Result<Option<Vec<FaceId>>> {
+pub(in crate::offset) fn faces_on_planes(
+    b: &Brep,
+    planes: &[Plane],
+) -> Result<Option<Vec<FaceId>>> {
     let mut out = Vec::new();
     for &p in planes {
         let mut any = false;
@@ -1001,7 +1182,119 @@ pub(super) fn regularize_with(
 mod tests {
     use super::*;
     use crate::boolean::api_brep::boolean_union;
-    use crate::primitive::api_primitives::create_box;
+    use crate::primitive::api_primitives::{create_box, create_cylinder};
+
+    /// solidcraft#21873: a face is proved inside a cylinder on its control hulls. A 2 x 2 x 6
+    /// block about the z axis has its upright edges `sqrt 2` from the axis, so each of its
+    /// faces is within 1.42 of the axis and none within 1.41. The side of a cylinder of radius
+    /// 1 about the axis has control points `sqrt 2` out until its turns are cut shorter than a
+    /// quarter, so it is within 1.09 only by the cuts (`sec 22.5` is 1.0824). It reaches the
+    /// radius 1, so it is not within it. No face is within a radius that is not a number.
+    #[test]
+    fn a_face_is_within_a_cylinder_by_its_hulls() {
+        let mut k = Kernel::default();
+        let origin = Point3::new(0.0, 0.0, 0.0);
+        let axis = Vec3::new(0.0, 0.0, 1.0);
+        let block = create_box(&mut k, Point3::new(-1.0, -1.0, 0.0), 2.0, 2.0, 6.0).unwrap();
+        for f in bp1::faces(&block, None).unwrap() {
+            assert!(within_cylinder(&k, &block, f, origin, axis, 1.42).unwrap());
+            assert!(!within_cylinder(&k, &block, f, origin, axis, 1.41).unwrap());
+            assert!(!within_cylinder(&k, &block, f, origin, axis, f64::NAN).unwrap());
+        }
+        let rod = create_cylinder(&mut k, origin, 1.0, 6.0).unwrap();
+        let sides: Vec<FaceId> = bp1::faces(&rod, None)
+            .unwrap()
+            .into_iter()
+            .filter(|&f| plane(&rod, f).unwrap().is_none())
+            .collect();
+        assert!(!sides.is_empty());
+        for f in sides {
+            assert!(within_cylinder(&k, &rod, f, origin, axis, 1.09).unwrap());
+            assert!(!within_cylinder(&k, &rod, f, origin, axis, 1.0).unwrap());
+            // off the axis by 0.5, the side reaches 1.5 from it
+            let off = Point3::new(0.5, 0.0, 0.0);
+            assert!(!within_cylinder(&k, &rod, f, off, axis, 1.45).unwrap());
+            assert!(within_cylinder(&k, &rod, f, off, axis, 1.65).unwrap());
+        }
+    }
+
+    /// solidcraft#21873 (review): a face whose rectangle starts a hair before a knot of its net
+    /// is not taken as inside a cylinder its start lies outside of. The net is of degree 1 both
+    /// ways, its u knots 0, 0.5, 1, its rows at x = 100 000 002, 2 and 1 in the plane y = 0,
+    /// from z = 0 to z = 1: from u = 0.5 on it lies between x = 1 and x = 2, and before 0.5 it
+    /// runs off at 200 000 000 a unit of u. A block's face is given this net over u from
+    /// `0.5 - 5e-9`, where x is 3. Cutting that rectangle out of the net moves a bound onto a
+    /// knot within `1e-8` of it (`copy_sub_patch`), here onto 0.5, which leaves the strip from
+    /// x = 2 to x = 3 out of the patch. The face is not within 2.5 of the z axis. It is within
+    /// 12: a rectangle asked for `4e-8` further out, where x is 11, holds it. Starting on the
+    /// knot the face is within 2.5.
+    #[test]
+    fn a_face_that_starts_a_hair_before_a_knot_is_held_whole() {
+        use crate::nurbs::b_spline_curve::KnotType;
+        use crate::nurbs::b_spline_surface::{
+            BSplineSurface, BSplineSurfaceForm, CanonicalSurfaceData,
+        };
+        use crate::surface::surface::Surface;
+        let mut k = Kernel::default();
+        let origin = Point3::new(0.0, 0.0, 0.0);
+        let axis = Vec3::new(0.0, 0.0, 1.0);
+        let points: Vec<Point3> = [100_000_002.0, 2.0, 1.0]
+            .into_iter()
+            .flat_map(|x| [Point3::new(x, 0.0, 0.0), Point3::new(x, 0.0, 1.0)])
+            .collect();
+        let net = BSplineSurface::create_canonical(&CanonicalSurfaceData {
+            u_degree: 1,
+            v_degree: 1,
+            control_points: &points,
+            form: BSplineSurfaceForm::Unspecified,
+            u_multiplicities: &[2, 1, 2],
+            v_multiplicities: &[2, 2],
+            u_knots: &[0.0, 0.5, 1.0],
+            v_knots: &[0.0, 1.0],
+            knot_type: KnotType::Unspecified,
+            weights: None,
+            uv_domain: None,
+        })
+        .unwrap();
+        let mut block = create_box(&mut k, Point3::new(1.0, 0.0, 0.0), 1.0, 1.0, 1.0).unwrap();
+        let f = bp1::faces(&block, None).unwrap()[0];
+        block.face_mut(f).unwrap().surface = Some(Surface::from(net));
+        let from = |block: &mut Brep, u: f64| {
+            face::set_uv_domain(block, f, &Extent2d::from_bounds(u, 0.0, 1.0, 1.0)).unwrap();
+        };
+        from(&mut block, 0.5 - 5e-9);
+        assert!(!within_cylinder(&k, &block, f, origin, axis, 2.5).unwrap());
+        assert!(within_cylinder(&k, &block, f, origin, axis, 12.0).unwrap());
+        from(&mut block, 0.5);
+        assert!(within_cylinder(&k, &block, f, origin, axis, 2.5).unwrap());
+    }
+
+    /// solidcraft#21873 (review): the bounds a cut is asked for. They are the rectangle's own
+    /// where no knot lies within reach on their inner side: far from every knot, on a knot,
+    /// or with a knot a hair outside, onto which the cut only moves the bound outward. With a
+    /// knot a hair inside, the bound is asked for two reaches further out. At the net's end
+    /// it cannot be, so a knot a hair inside that end leaves no bounds. Nor do bounds that
+    /// are not numbers or out of order.
+    #[test]
+    fn the_bounds_asked_of_a_cut_hold_the_whole_rectangle() {
+        let knots = [0.0, 0.5, 1.0];
+        let hair = 5e-9;
+        let out = 2.0 * SNAP_REACH;
+        let cut = |lo: f64, hi: f64| cut_holding(lo, hi, 0.0, 1.0, &knots);
+        assert_eq!(cut(0.25, 0.75), Some((0.25, 0.75)));
+        assert_eq!(cut(0.5, 1.0), Some((0.5, 1.0)));
+        assert_eq!(cut(0.5 + hair, 1.0), Some((0.5 + hair, 1.0)));
+        assert_eq!(cut(0.0, 0.5 - hair), Some((0.0, 0.5 - hair)));
+        assert_eq!(cut(0.5 - hair, 1.0), Some((0.5 - hair - out, 1.0)));
+        assert_eq!(cut(0.0, 0.5 + hair), Some((0.0, 0.5 + hair + out)));
+        assert_eq!(cut_holding(0.0, 1.0, 0.0, 1.0, &[0.0, hair, 1.0]), None);
+        assert_eq!(
+            cut_holding(0.0, 1.0, 0.0, 1.0, &[0.0, 1.0 - hair, 1.0]),
+            None
+        );
+        assert_eq!(cut(f64::NAN, 1.0), None);
+        assert_eq!(cut(0.75, 0.25), None);
+    }
 
     /// Two 10 x 10 x 6 blocks, 4 apart along x, joined by a bar 4 long and 2 x 2 across
     /// (y 4 to 6, z 2 to 4): a neck narrower than two walls of 1.5 both ways.

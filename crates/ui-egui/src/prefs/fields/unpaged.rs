@@ -105,6 +105,12 @@ macro_rules! unpaged_preferences {
             /// with `entry`), newest first, by qualified id. No page reset discards them.
             #[serde(deserialize_with = "strings_that_read")]
             library_recent: std::collections::VecDeque<String> = Default::default();
+            /// In the Line tool, the way the pointer leaves the chain's last point says how an arc
+            /// starts there: tangent to the last line, or square to it (#41399). It also offers a
+            /// switch between lines and arcs. A mode of the Line tool, set in the Sketch Palette
+            /// while it runs and kept for the next time; no Preferences page shows or resets it. Off
+            /// (the default): every arc of the chain is tangent, as before.
+            line_arc_by_direction: bool = false;
             /// My Library: the folder new libraries are saved to, listed right after the built-in library.
             /// Empty where there is no data folder (the browser): then there is no My Library.
             my_library_folder: String = solidcraft_engine::recovery::data_dir().map(|d| d.join("libraries").to_string_lossy().into_owned()).unwrap_or_default();
