@@ -993,6 +993,25 @@ fn a_moved_scale_about_the_centre_keeps_its_centre_and_directions() {
     assert!(!scale_has_turn(&s), "made uniform, it has no directions");
 }
 
+/// A Scale to a size measures along the directions it stretches (#41676). The 10 x 20 x 30 box,
+/// asked to be 25 long in X, moves with its Scale into a part turned 30 degrees and is then asked
+/// to be 40. Its middle stays at x = 5, so it runs from -7.5 to 17.5 and then from -15 to 25 along
+/// the world's X, as before the move, not along the part's own.
+/// Bodies of two parts turned apart have no X in common, so a size for both is refused.
+#[test]
+fn a_scale_to_a_size_keeps_its_directions_in_a_turned_component() {
+    let (mut s, part) = scaled_box_beside_a_turned_part([0, 0, 1], 30, json!({"size": [25, null, null], "about": "centre"}));
+    assert_fills(&s, "B", [-7.5, 0.0, 0.0], [17.5, 20.0, 30.0], 0.0, "made");
+    run(&mut s, "component.move_features", json!({"features": ["Block", "Stretch"], "component": part}));
+    assert_fills(&s, "B", [-7.5, 0.0, 0.0], [17.5, 20.0, 30.0], 0.0, "moved");
+    let sized = json!({"feature": "Stretch", "command": "solid.scale", "params": {"bodies": ["B"], "size": [40, null, null], "about": "centre"}});
+    run(&mut s, "timeline.redefine", sized);
+    assert_fills(&s, "B", [-15.0, 0.0, 0.0], [25.0, 20.0, 30.0], 0.0, "redefined");
+    run(&mut s, "solid.box", json!({"length": 1, "width": 1, "height": 1, "corner": [0, 200, 0], "body_name": "Other"}));
+    let e = s.execute("solid.scale", &json!({"bodies": ["B", "Other"], "size": [40, null, null]})).unwrap_err().to_string();
+    assert!(e.contains("placed apart"), "{e}");
+}
+
 /// `scale-moved-into-a-turned-part-0.69.0.sc`: 0.69.0 moved a 10 mm cube, scaled 2 along X, into a
 /// component turned a quarter turn about Z, where the factor acts along the component's X, which
 /// is the world's Y: it saved the body 10 x 20 x 10. The design has no saved directions, so it

@@ -1609,9 +1609,9 @@ fn scale_takes_a_factor_per_axis() {
     let body = h.app.session.model.state().bodies[0].name.clone();
     let mut d = Dialog::for_command(&h.app, "solid.scale").unwrap();
     d.inputs[0].items = vec![Sel::Body { name: body.clone() }];
-    let Kind::Scale { factor_x, per_axis, factor_y, factor_z, .. } = &mut d.kind else { panic!("not the Scale dialog") };
-    assert!(!*per_axis, "Scale opens uniform");
-    *per_axis = true;
+    let Kind::Scale { factor_x, by, factor_y, factor_z, .. } = &mut d.kind else { panic!("not the Scale dialog") };
+    assert_eq!(*by, 0, "Scale opens uniform");
+    *by = SCALE_PER_AXIS;
     (*factor_x, *factor_y, *factor_z) = ("2".into(), "1".into(), "0.5".into());
     for (command, params) in apply_commands(&h.app, &d).unwrap() {
         assert!(params.get("factor").is_none(), "{params}");
@@ -1624,7 +1624,7 @@ fn scale_takes_a_factor_per_axis() {
     assert!((size(&h) - Vec3::new(20.0, 10.0, 5.0)).len() < 1e-6, "{:?}", size(&h));
     let mut d = crate::dialogs::for_feature(&h.app, scale, None).unwrap();
     assert!(
-        matches!(&d.kind, Kind::Scale { factor_x, per_axis: true, factor_y, factor_z, .. } if [factor_x, factor_y, factor_z] == ["2", "1", "0.5"]),
+        matches!(&d.kind, Kind::Scale { factor_x, by: SCALE_PER_AXIS, factor_y, factor_z, .. } if [factor_x, factor_y, factor_z] == ["2", "1", "0.5"]),
         "{:?}",
         d.kind
     );
@@ -1632,14 +1632,63 @@ fn scale_takes_a_factor_per_axis() {
         h.app.run(&command, params).unwrap();
     }
     assert_eq!(kind(&h)["factors"], json!(["2", "1", "0.5"]), "OK keeps the three factors");
-    if let Kind::Scale { per_axis, factor, .. } = &mut d.kind {
-        (*per_axis, *factor) = (false, "3".into());
+    if let Kind::Scale { by, factor, .. } = &mut d.kind {
+        (*by, *factor) = (0, "3".into());
     }
     for (command, params) in apply_commands(&h.app, &d).unwrap() {
         h.app.run(&command, params).unwrap();
     }
     assert!(kind(&h).get("factors").is_none(), "{}", kind(&h));
     assert!((size(&h) - Vec3::new(30.0, 30.0, 30.0)).len() < 1e-6, "{:?}", size(&h));
+}
+
+/// Scale To size (#41676): the X, Y and Z rows open at the size of the picked box, 40 x 20 x 10,
+/// and picking another adds it to every size nobody typed. The size typed is reached, the others
+/// stay exactly; reopened, the Scale shows what was typed beside the size from before it, so OK
+/// again changes nothing.
+#[test]
+fn scale_to_size_starts_at_the_picked_bodies_size_and_reopens_as_typed() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.run("solid.box", json!({"length": 40, "width": 20, "height": 10, "corner": [0, 0, 0], "body_name": "B"})).unwrap();
+    h.app.run("solid.box", json!({"length": 20, "width": 30, "height": 5, "corner": [60, 0, 0], "body_name": "C"})).unwrap();
+    let sizes = |h: &Harness| match h.app.dialog.as_ref().map(|d| &d.kind) {
+        Some(Kind::Scale { by: SCALE_TO_SIZE, size, .. }) => size.clone(),
+        other => panic!("not Scale to a size: {other:?}"),
+    };
+    let mut d = Dialog::for_command(&h.app, "solid.scale").unwrap();
+    d.inputs[0].items = vec![Sel::Body { name: "B".into() }];
+    let Kind::Scale { by, .. } = &mut d.kind else { panic!("not the Scale dialog") };
+    *by = SCALE_TO_SIZE;
+    h.app.dialog = Some(d);
+    h.frames(3);
+    assert_eq!(sizes(&h), ["40 mm", "20 mm", "10 mm"]);
+    if let Some(Kind::Scale { size, .. }) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
+        size[0] = "100".into();
+    }
+    h.app.dialog.as_mut().unwrap().inputs[0].items.push(Sel::Body { name: "C".into() });
+    h.frames(3);
+    assert_eq!(sizes(&h), ["100", "30 mm", "10 mm"], "the typed size stays, the others are those of both");
+    h.app.dialog.as_mut().unwrap().inputs[0].items.pop();
+    h.frames(3);
+    let sent = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    assert_eq!(sent[0].1["size"], json!(["100", null, null]), "{sent:?}");
+    h.app.dialog = None;
+    for (command, params) in sent {
+        h.app.run(&command, params).unwrap();
+    }
+    let size = |h: &Harness| h.app.session.model.state().body("B").unwrap().body.exact_bounds().unwrap().size();
+    assert!((size(&h) - Vec3::new(100.0, 20.0, 10.0)).len() < 1e-6, "{:?}", size(&h));
+    let scale = h.app.session.doc.features.last().unwrap().id;
+    h.app.dialog = crate::dialogs::for_feature(&h.app, scale, None);
+    h.frames(3);
+    assert_eq!(sizes(&h), ["100 mm", "20 mm", "10 mm"], "reopened");
+    let again = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    h.app.dialog = None;
+    for (command, params) in again {
+        h.app.run(&command, params).unwrap();
+    }
+    assert!((size(&h) - Vec3::new(100.0, 20.0, 10.0)).len() < 1e-6, "OK again: {:?}", size(&h));
 }
 
 /// Scale's base point: with none picked, a new Scale grows the bodies about their centre, not the
