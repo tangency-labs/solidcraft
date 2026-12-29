@@ -3817,14 +3817,14 @@ fn origin_rows_at(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, acts: &
             acts.hover_plane = Some(name.clone());
         }
         if r.hovered && app.preferences.browser_hover_shows_origin {
-            acts.hover_origin = Some(name);
+            acts.hover_origin = Some(name.clone());
         }
         if r.clicked {
             if app.dialog.is_some() {
                 if let Some(x) = sel {
                     pick_from_browser(app, x, r.how.as_ref());
                 }
-            } else {
+            } else if !(r.double && icon == "plane" && crate::dialogs::sketch_on_double_click(app, &name)) {
                 let _ = click_select(app, r.how.as_ref(), sel);
             }
         }
