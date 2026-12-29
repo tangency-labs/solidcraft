@@ -184,6 +184,26 @@ pointer says Tangent Arc, and the next click ends an arc tangent to the last seg
 gesture goes back to lines. Arcs and lines join into one chain, each click is one undo step, and a
 right-click or Esc ends the chain as usual.
 
+To start an arc square to the last line as well, turn on **Arc start follows the pointer** under
+Feature Options in the Sketch Palette while the Line tool runs. A **Draw** row appears there: with
+a segment drawn, choose **Arc**, then move the pointer off the chain's last point.
+Moving on straight ahead, or up to 45 degrees to either side of that, makes the arc tangent to the
+line. Moving off further to one side, or backwards, makes it leave the line square, on that side,
+with a Perpendicular constraint. The choice holds however far you go on. To choose again, move back onto the point and leave it another way. If the pointer has not
+been on the point since you chose Arc, the preview changes with the side the pointer is on, and a
+click draws the arc it shows. Click where the arc ends.
+
+The tool then goes on with arcs until you choose **Line** in the Draw row. An arc that follows an
+arc is always tangent to it. Turning the option off also goes back to lines. Undo takes back one arc
+and stays on arcs. Esc, a right-click or a click on the chain's first point ends the chain, and the
+next chain starts with lines. While you drag an arc, Esc only drops that arc, and the chain goes on. To switch without the palette, give **Switch Line and Arc** a key in
+File › Keyboard Shortcuts: a function key, or a combination with Ctrl/Cmd or Alt/Option. A single
+character is typed into the value box beside the pointer instead.
+
+For a single arc, press on the chain's last point and drag: the arc ends where you let go, and a
+tool that was drawing lines is back on lines. With the option on, the way you drag off the point
+chooses its start too.
+
 Tools with several variants (line and midpoint line; two-point, three-point, centre and rounded
 rectangle; the circle, arc, slot, polygon and spline variants) share one toolbar button with a
 drop-down. The button and the family's shortcut start the variant you picked last, so a
@@ -209,11 +229,15 @@ The Model tab's Move/Copy moves bodies. In scripts, `sketch.insert_svg` and
 A DXF from a 3D scanner or a survey has points at different heights. The Insert DXF window
 flattens it onto the sketch plane unless you tick **Keep Z (3D sketch)**. Then lines, points and
 polylines keep their Z and come in as 3D lines in a 3D sketch, one sketch per layer. Arcs, circles
-and polyline bulges come in as 3D arcs. The file's units apply. **Place by: Middle** puts the middle of the drawing at the origin in X and Y, and **File
-origin** keeps the file's own X and Y; both keep the file's heights. The **Z** box (`at_z` in
-scripts, in millimetres) moves the placed heights up or down, as X and Y move them across, so a
-floor surveyed at -1978 comes in at 0 with Z set to 1978.
-Splines, text and block inserts are left out, and the reply counts them. Insert as group and Simplify do not
+and polyline bulges come in as 3D arcs. The file's units apply. **Place by: Middle** puts the middle
+of the drawing at the origin in X and Y, and **File origin** keeps the file's own X and Y; both keep
+the file's heights. The **Z** box (`at_z` in scripts, in millimetres) moves the placed heights up or
+down, as X and Y move them across, so a floor surveyed at -1978 comes in at 0 with Z set to 1978.
+Splines and block inserts are left out, and the reply counts them. Text is left out too, unless
+you tick **Text in its own sketch** (`text_sketch: true` in scripts): the text then comes in flat, at
+each label's X and Y, in a sketch named `Text` that lies at the height of the file's points (the
+middle height when it has none) and moves with the Z box. Text inside blocks is left out with them.
+That box also works without Keep Z, where it takes the text out of the drawing's sketch. Insert as group and Simplify do not
 apply. In scripts, pass `three_d: true` to `sketch.insert_dxf`. Three more keys apply then:
 `layers` reads only the named layers, `by_layer: false` puts everything in one sketch, and
 `flatten: 2` snaps each closed loop that lies within 2 mm of a plane (measured after the drawing is
@@ -286,7 +310,9 @@ becomes a dimension of that side, and the other sides stay equal to it.
 **Text** is set in the built-in font (Liberation Sans) unless it is given another: `sketch.text` and
 `sketch.edit_text` take a `font`, the family or full name of an installed font ("DejaVu Sans") or the path
 of a `.ttf` / `.otf` file, and the **Edit Text** dialog has a **Font** field for it. An unknown font is an
-error, and the font is kept with the text in the design, so the text stays editable in it. `SOLIDCRAFT_FONT_DIRS`
+error, and the font is kept with the text in the design, so the text stays editable in it. **Bold** and
+**Italic** (`bold`, `italic`) take the font's own bold or italic. In a font that has none, the letters are drawn
+heavier, as high as before, or slanted. `SOLIDCRAFT_FONT_DIRS`
 adds folders to the ones searched for installed fonts. On Linux, SolidCraft also finds fonts
 registered with Fontconfig when its `fc-list` tool is available. On Windows, SolidCraft reads installed
 font files from the current user's and machine's `Software\Microsoft\Windows NT\CurrentVersion\Fonts`
@@ -322,6 +348,11 @@ Change the text, font, baseline X/Y, height or angle, then confirm with **OK**; 
 keeps the original text. Position and height use the document's units. The four fields take
 expressions: one that names a parameter (`plate_width / 2`) stays an expression, is shown as typed
 when the dialog is opened again, and keeps the text following the parameter.
+
+The **Text** tool starts each new text with the font and height of the one placed before it, until
+SolidCraft closes. To place several, choose **Apply** instead of **Done**: the text is kept, the dialog
+stays open with its settings, and the next click in the sketch places another text with the words
+selected, ready to be typed over. **Esc** ends the run and keeps the texts already applied.
 
 To work on the letters' shapes themselves, right-click the text and choose **Explode Text**
 (`sketch.break_link` with the text's `link`). Its outlines stay where they are as ordinary
@@ -489,9 +520,14 @@ without changing their saved geometry or IDs.
 This transition requires a closed convex boundary with tangent junctions and a certified
 nonempty region. An extinguished arc referenced individually by a constraint or another
 offset cannot retire. Creating another offset from an already sharp retired boundary also
-requires breaking its association first. Open, nonconvex and mixed free-form chains keep
-their existing behavior. Break Offset Association freezes the current boundary, including
+requires breaking its association first. Mixed free-form chains keep their existing
+behavior. Break Offset Association freezes the current boundary, including
 private arc centres and construction flags, for independent editing.
+
+Other chains of lines and arcs, such as an L with a small fillet in its inside corner or an
+open chain, get a sharp corner too where the offset uses up a fillet. There the arc is left
+out for good: the corner follows a new distance, but a distance that would leave the arc
+room again is refused, and the offset has to be deleted and made again.
 
 An offset's distance dimension can be made driven, as any other dimension
 (`sketch.toggle_driven`). The offset curves then stay one offset of their sources, at one
@@ -569,6 +605,11 @@ to prefer a line midpoint instead; hold Ctrl/Cmd or Alt/Option (the default supp
 to stop snapping for that gesture. Scripts pass `"x:<curve>+<curve>:x,y"` as a point
 argument, the same way `"mid:<line>"` and `"on:<curve>:x,y"` work.
 
+To trace between existing points, start **Line** and clear **Infer constraints** in the Sketch
+Palette under **Feature Options**. The endpoints still snap to the points you pick. Guides still
+show where the line will land, but the line stays free to change direction when the points move.
+Dimensions you type still apply. Inference is on by default. Line remembers your choice.
+
 With Preferences › Sketch › **Line up with other sketch points while drawing** turned on (it's
 off by default), the pointer also **lines up** while drawing with the sketch's points on screen:
 line ends, centres, standalone points and the origin, and the shape's own earlier points. It also
@@ -576,10 +617,11 @@ lines up with the midpoint of a line you just hovered, whose dotted guide is sho
 lines up on both axes at once, level with one point and plumb with another, so a rectangle drawn
 beside another can take its height from one and its width from a point below. A line kept
 horizontal or vertical from its start can still end under or beside another point. A dotted guide
-runs from each point it lines up with, and the snap hint shows **H**, **V** or **H+V**. The click
-keeps the alignment: the new point gets a Horizontal or Vertical constraint with each sketch
-point it lined up with, in the shape's undo step, unless the sketch already sets it. With the
-preference off, drawing lines up only with the previous point, one axis at a time.
+runs from each point it lines up with, and the snap hint shows **H**, **V** or **H+V**.
+With **Infer constraints** off in Line, the guides only position the point. Otherwise, the click
+adds a Horizontal or Vertical constraint for each alignment the sketch does not already specify.
+Undo removes these constraints with the shape. With **Line up with other sketch points while
+drawing** off, drawing lines up only with the previous point, one axis at a time.
 
 ### Move and copy about world axes
 
@@ -757,6 +799,13 @@ in one step. While you type, the dimension text follows the cursor, and Enter pl
 it there (or in its default place if you haven't moved the cursor) as one undo step. Esc
 cancels the dimension.
 
+For a turned part, press **D**, click the profile line and the sketch axis, then type
+`1:10` and press **Enter**. The ratio gives the change in **diameter** over the distance
+along the axis. Over 100 mm the radius changes by 5 mm. Change the run to 120 mm and
+the radius changes by 6 mm. Double-click the ratio and type `-1:10` to reverse the taper.
+A positive ratio turns counterclockwise from the axis. With two ordinary lines,
+pick the reference line first.
+
 The first length dimension of a sketch with nothing sized yet scales the drawing it measures
 to its value, so the shape stays as drawn; separate shapes that nothing joins keep their
 size. To have the first dimension size only what it measures, turn off **The first dimension
@@ -771,6 +820,9 @@ To change a dimension you already have, double-click it, or, with Sketch Dimensi
 nothing picked yet, click it once: its value box opens with the value selected, Enter applies,
 and the tool stays on for the next dimension. The dimension's text always takes the click; its
 lines take it only away from sketch points and curves, which still start a new dimension.
+
+To move a dimension's text, drag it. To move several together, select them and drag one of them:
+they all move by the same amount, in one undo step. Geometry selected with them stays where it is.
 
 To type values in a small window instead, set **Preferences › Sketch › Dimension values** to
 **In a window**. The Dimension tool then places the text first: click what you want to

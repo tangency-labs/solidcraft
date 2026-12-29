@@ -1,0 +1,42 @@
+{
+  "en": {
+    "diagnostic.tspline_lost_face": "{message}. Tip: delete this feature and replace the face again",
+    "diagnostic.tspline_lost_fill": "{message}. Tip: delete this fill and fill the opening again",
+    "diagnostic.tspline_lost_side": "{message}. Tip: edit the T-spline, right-click the side, choose Detach Side, then Attach Side and pick again"
+  },
+  "ja": {
+    "diagnostic.tspline_lost_face": "{message}。ヒント: このフィーチャを削除し、面をもう一度置き換えてください",
+    "diagnostic.tspline_lost_fill": "{message}。ヒント: この埋めを削除し、開口をもう一度埋めてください",
+    "diagnostic.tspline_lost_side": "{message}。ヒント: Tスプラインを編集し、辺を右クリックして「辺の接続を解除」を選び、続けて「辺を接続」で選択し直してください"
+  },
+  "zh": {
+    "diagnostic.tspline_lost_face": "{message}。提示：删除此特征，然后重新替换该面",
+    "diagnostic.tspline_lost_fill": "{message}。提示：删除此填充，然后重新填充开口",
+    "diagnostic.tspline_lost_side": "{message}。提示：编辑 T 样条，右键单击该边界，选择“断开边界”，再选择“连接边界”并重新选取"
+  },
+  "de": {
+    "diagnostic.tspline_lost_face": "{message}. Tipp: Löschen Sie dieses Feature und ersetzen Sie die Fläche erneut",
+    "diagnostic.tspline_lost_fill": "{message}. Tipp: Löschen Sie diese Füllung und füllen Sie die Öffnung erneut",
+    "diagnostic.tspline_lost_side": "{message}. Tipp: Bearbeiten Sie den T-Spline, klicken Sie mit der rechten Maustaste auf die Seite, wählen Sie „Seite lösen“ und dann „Seite anbinden“ und wählen Sie erneut aus"
+  },
+  "ko": {
+    "diagnostic.tspline_lost_face": "{message}. 팁: 이 피처를 삭제하고 면을 다시 교체하세요",
+    "diagnostic.tspline_lost_fill": "{message}. 팁: 이 채우기를 삭제하고 개구부를 다시 채우세요",
+    "diagnostic.tspline_lost_side": "{message}. 팁: T-스플라인을 편집하고 변을 마우스 오른쪽 버튼으로 클릭하여 \"변 연결 해제\"를 선택한 다음 \"변 연결\"로 다시 선택하세요"
+  },
+  "ar": {
+    "diagnostic.tspline_lost_face": "{message}. نصيحة: احذف هذه الميزة واستبدل الوجه مرة أخرى",
+    "diagnostic.tspline_lost_fill": "{message}. نصيحة: احذف هذا الملء واملأ الفتحة مرة أخرى",
+    "diagnostic.tspline_lost_side": "{message}. نصيحة: حرّر T-spline، وانقر بزر الفأرة الأيمن على الجانب، واختر «فصل الجانب» ثم «ربط الجانب» وأعد الاختيار"
+  },
+  "he": {
+    "diagnostic.tspline_lost_face": "{message}. עצה: יש למחוק תכונה זו ולהחליף את הפאה מחדש",
+    "diagnostic.tspline_lost_fill": "{message}. עצה: יש למחוק מילוי זה ולמלא את הפתח מחדש",
+    "diagnostic.tspline_lost_side": "{message}. עצה: יש לערוך את ה-T-spline, ללחוץ לחיצה ימנית על הצד, לבחור \"ניתוק צד\" ואז \"חיבור צד\" ולבחור מחדש"
+  },
+  "vi": {
+    "diagnostic.tspline_lost_face": "{message}. Mẹo: xóa đối tượng này và thay thế lại mặt",
+    "diagnostic.tspline_lost_fill": "{message}. Mẹo: xóa phần lấp này và lấp lại lỗ mở",
+    "diagnostic.tspline_lost_side": "{message}. Mẹo: chỉnh sửa T-spline, nhấp chuột phải vào biên, chọn \"Tháo biên\", rồi \"Gắn biên\" và chọn lại"
+  }
+}
