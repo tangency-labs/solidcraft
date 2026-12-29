@@ -2320,6 +2320,40 @@ fn extend_region_in_frame(region: &Region2, frame: &Frame, strips: &[[[f64; 3]; 
         .ok_or_else(|| DocError::Invalid(format!("midsurface: {what}: empty extended region")))
 }
 
+/// Runs the sides `rims` of a face's polygon (in `frame`) on along the sides of the quads `strips`
+/// that extend the face ([`extend_region_in_frame`]) where they go straight on from them: the side
+/// of the extended outline is still told by the wall it comes from ([`ms::sides_of`]), and a round
+/// that ends on it keeps its exact curve.
+fn run_rims_on(rims: &mut [RimOn], frame: &Frame, strips: &[[[f64; 3]; 4]], slack: f64, what: &str) -> Result<()> {
+    for quad in strips {
+        let mut at = Vec::with_capacity(4);
+        for p in quad {
+            at.push(ms::in_frame(frame, *p).map_err(ops_err(what))?);
+        }
+        for (a, b) in at.iter().zip(at.iter().cycle().skip(1)) {
+            for (near, far) in [(*a, *b), (*b, *a)] {
+                for (_, rim_from, rim_to) in rims.iter_mut() {
+                    let (from, to) = (*rim_from, *rim_to);
+                    for (start, end) in [(from, to), (to, from)] {
+                        // The strip's side leaves from the rim's end, and the whole way from the
+                        // rim's start to the far corner is one straight side holding both.
+                        if Vec2::new(end[0], end[1]).dist(Vec2::new(near[0], near[1])) > slack {
+                            continue;
+                        }
+                        let whole = [ms::RimPiece { from: start, to: far, wall: 0 }];
+                        let on = or_stopped(ms::sides_of(&[start, end, far], &whole, slack), what)?;
+                        if on.is_some_and(|on| on.iter().all(Option::is_some)) {
+                            (*rim_from, *rim_to) = if end == to { (from, far) } else { (far, to) };
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Whether two coaxial cylindrical faces `f` and `g` overlap on their shared cylinder chart.
 /// When either chart cannot be read, returns `Ok(true)` conservatively so an out-of-range bend is
 /// not misclassified as a root fillet.
@@ -3597,8 +3631,10 @@ fn drafted_pair_with_strips(
         polygon_region(q, f, &frame, sag)
             .ok_or_else(|| DocError::Invalid(format!("midsurface: {what}: face {f}'s edges could not be read as polygons")))
     };
-    let ((raw_a, rims_a), (raw_b, rims_b)) = (read(faces[0])?, read(faces[1])?);
+    let ((raw_a, mut rims_a), (raw_b, mut rims_b)) = (read(faces[0])?, read(faces[1])?);
     let slack = tol.clamp(1e-9, 1e-4);
+    run_rims_on(&mut rims_a, &frame, strips_a, slack, &what)?;
+    run_rims_on(&mut rims_b, &frame, strips_b, slack, &what)?;
     let ra = extend_region_in_frame(&raw_a, &frame, strips_a, slack, &format!("root fillet extension on face {}", faces[0]))?;
     let rb = extend_region_in_frame(&raw_b, &frame, strips_b, slack, &format!("root fillet extension on face {}", faces[1]))?;
     let boolean = |x: &[Region2], y: &[Region2], op: BoolOp| {
@@ -10175,6 +10211,29 @@ mod tests {
         assert!((sheet_area(&built) - want).abs() < want * 1e-7, "{} against {want}", sheet_area(&built));
         let rib = built.iter().find(|s| s.rounded).unwrap();
         assert!(rib.corners.iter().any(|c| (c[2] - 2.0).abs() < 1e-9), "{rib:?}");
+    }
+
+    #[test]
+    fn a_drafted_rib_with_root_fillets_keeps_its_round_corners_exact() {
+        // The rib above with a bore of radius 4 along x at z = 40 as well, and its feet at z = 4
+        // rounded 2 on one side or on both: the sheet has the same exact area, less the bore's
+        // circle, as with sharp feet, and its two round corners are arcs.
+        let shape = across(rounded(0.0, 80.0, 12.0, false));
+        let rib = solidcraft_kernel::boolean(&leaning_wall([1.5; 2]), &shape, BoolOp::Intersect).unwrap().unwrap();
+        let rib = cut(&rib, &across(Loop2::circle(Vec2::new(0.0, 40.0), 4.0)));
+        let sharp = union(&cuboid([-40.0, -50.0, 0.0], [40.0, 50.0, 4.0]), &rib);
+        let foot = 3.0 - 4.0 * 1.5_f64.to_radians().det_tan();
+        let feet = [Vec3::new(-foot, 0.0, 4.0), Vec3::new(foot, 0.0, 4.0)];
+        for edges in [&feet[..1], &feet[1..], &feet[..]] {
+            let part = solidcraft_kernel::fillet(&sharp, edges, 2.0).unwrap();
+            let a = analyze(&part, &opts(6.5)).unwrap();
+            let built = sheets(&part, &a.pairs).unwrap();
+            assert!(not_made(&built).is_empty(), "{edges:?}: {built:?}");
+            let want = 8000.0 + 7800.0 - (2.0 - PI / 2.0) * 144.0 - 16.0 * PI;
+            assert!((sheet_area(&built) - want).abs() < want * 1e-7, "{edges:?}: {} against {want}", sheet_area(&built));
+            let rib = built.iter().find(|s| s.rounded).unwrap_or_else(|| panic!("{edges:?}: {built:?}"));
+            assert!(!rib.notes.iter().any(|n| n == CHORDS), "{edges:?}: {rib:?}");
+        }
     }
 
     #[test]
