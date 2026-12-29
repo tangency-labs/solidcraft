@@ -1130,6 +1130,9 @@ pub struct Dialog {
     /// A pattern's (or Align's) objects of each Object Type not shown now, by its index in the
     /// Object Type row, restored when it is chosen again.
     pub(crate) other_objects: [Vec<Sel>; 4],
+    /// The cut and body explicitly chosen with Mirror cut. Ordinary feature picks keep
+    /// their own scope, including when switching back to Bodies and changing the picks.
+    mirror_cut: Option<dense::MirrorCut>,
     /// The placements a pattern's or Mirror's body objects make up whole, for its offer to take
     /// those components instead ([`crate::pattern_components`]).
     pub(crate) whole_components: Option<crate::pattern_components::WholeCache>,
@@ -1586,7 +1589,9 @@ pub(crate) fn fits(a: Accept, s: &Sel) -> bool {
         Sel::ExternalSketchPoint { .. } => a & selection::EXTERNAL_POINTS != 0,
         // A point on another copy of a part: a joint's origin there.
         Sel::PlacedSketchPoint { .. } => a & selection::SNAP_POINTS != 0,
-        Sel::Drawing { .. } | Sel::SketchMidpoint { .. } | Sel::SketchConstraint { .. } | Sel::Occurrence { .. } | Sel::JointOrigin { .. } => false,
+        // An annotation plane's dimension, never a constraint of the open sketch.
+        Sel::SketchConstraint { .. } => a & selection::DIMENSIONS != 0 && crate::model_gdt::plane_dimension(s).is_some(),
+        Sel::Drawing { .. } | Sel::SketchMidpoint { .. } | Sel::Occurrence { .. } | Sel::JointOrigin { .. } => false,
     }
 }
 
@@ -1668,6 +1673,7 @@ impl Dialog {
             chain_applied,
             align_matches: None,
             other_objects: Default::default(),
+            mirror_cut: None,
             whole_components: None,
             skipped_pattern_slots: Vec::new(),
             skipped_pattern_members: Vec::new(),
@@ -1789,20 +1795,31 @@ impl Dialog {
                 d
             }
             "sketch.intersect" => {
-                let bodies = s.selection.iter().any(|sel| matches!(sel, Sel::Body { .. }));
+                let bodies = s.selection.iter().any(|sel| match sel {
+                    Sel::Body { .. } => true,
+                    Sel::Feature { id } => s.doc.feature(*id).is_some_and(|f| f.kind.can_supply_bodies()),
+                    _ => false,
+                });
                 let construction = s.project_construction || crate::sketch_palette::mode(app) == 1;
                 Dialog::new(
                     Kind::SketchIntersect { bodies, projection_link: true, construction },
-                    vec![SelInput::new("ui.sketch_intersect_geometry", if bodies { BODIES } else { INTERSECT_GEOMETRY }, true).other_sketches()],
+                    vec![
+                        SelInput::new("ui.sketch_intersect_geometry", if bodies { selection::BODY_OR_FEATURE } else { INTERSECT_GEOMETRY }, true)
+                            .other_sketches(),
+                    ],
                 )
             }
             "sketch.project" => {
-                let bodies = s.selection.iter().any(|sel| matches!(sel, Sel::Body { .. }));
+                let bodies = s.selection.iter().any(|sel| match sel {
+                    Sel::Body { .. } => true,
+                    Sel::Feature { id } => s.doc.feature(*id).is_some_and(|f| f.kind.can_supply_bodies()),
+                    _ => false,
+                });
                 let construction = s.project_construction || crate::sketch_palette::mode(app) == 1;
                 Dialog::new(
                     Kind::SketchProject { bodies, projection_link: true, construction },
                     vec![if bodies {
-                        SelInput::new("ui.sketch_project_geometry", BODIES, true).other_sketches()
+                        SelInput::new("ui.sketch_project_geometry", selection::BODY_OR_FEATURE, true).other_sketches()
                     } else {
                         SelInput::new("ui.sketch_project_geometry", PROJECT_GEOMETRY, true).chains().other_sketches()
                     }],
@@ -2477,7 +2494,7 @@ impl Dialog {
                     && (!i.is_axis() || id != "solid.coil")
                     && (i.multi || i.items.is_empty() || split_trim::adds_plane(&d.kind, i, sel))
                     && (planar_ok || i.accept & FACES != 0 || !matches!(sel, Sel::Face { .. }))
-                    && (!i.is_axis() || takes_as_axis(s, sel))
+                    && (!i.is_axis() || axis_input_takes(s, i, sel))
                     && (feature_body_ok || i.accept & BODIES == 0 || i.accept & selection::FEATURES == 0)
                     && !i.rejects(sel)
             };
@@ -2890,6 +2907,7 @@ impl Dialog {
             return None;
         }
         let move_field = crate::dialogs_move::value_field(self);
+        let move_along = crate::dialogs_move::along_picked(&self.kind, &self.inputs);
         let through_point = offset_through_point(self).is_some();
         let pattern_reference = self.pattern_reference_input(0).is_some();
         // Quantity and Extent works out the spacing, so the canvas value is the extent (#8523).
@@ -2937,6 +2955,7 @@ impl Dialog {
             Kind::Move { mode, x, y, z, rx, ry, rz, angle } => match *mode {
                 crate::dialogs_move::ROTATE => ("Angle", ValueKind::Angle, angle),
                 crate::dialogs_move::POINT_TO_POINT => return None,
+                _ if move_along => ("Distance", ValueKind::Length, x),
                 _ => match move_field {
                     1 => ("Y", ValueKind::Length, y),
                     2 => ("Z", ValueKind::Length, z),
@@ -3489,8 +3508,9 @@ impl Dialog {
         if let Some(sel) = self.circle_centre_pick(s, inp, h, snap) {
             return Some(sel);
         }
-        // A mesh body has no vertices or edges to pick, and its own surface is its triangles: a
-        // point input of a construction or Align Scan takes the exact point the pointer's ray meets on one (#16400, #14353).
+        // A mesh body's own surface is its triangles: away from its corners, which the view offers as
+        // vertices, a point input of a construction or Align Scan takes the exact point the pointer's
+        // ray meets on one (#16400, #14353).
         if matches!(self.kind, Kind::Construct { .. } | Kind::ScanAlign(_))
             && inp.accept & selection::VERTICES != 0
             && let Hit::Face { body, point, .. } = h
@@ -3508,7 +3528,7 @@ impl Dialog {
             return None;
         }
         let coil = matches!(self.kind, Kind::Primitive { cmd: "solid.coil", .. });
-        (!inp.is_axis() || if coil { coil_takes_as_axis(s, &sel) } else { takes_as_axis(s, &sel) })
+        (!inp.is_axis() || if coil { coil_takes_as_axis(s, &sel) } else { axis_input_takes(s, inp, &sel) })
             .then_some(sel)
             .filter(|sel| crate::dialogs_assembly::alignment_accepts(s, self, sel))
     }
@@ -4026,8 +4046,11 @@ impl Dialog {
         // Move by points or about an axis: once a body is in, go on to the empty From, Point or
         // Axis (#6170), so the next click picks it instead of another body. Free Move's Pivot is
         // optional and stays unvisited.
-        if let Kind::Move { mode: crate::dialogs_move::ROTATE | crate::dialogs_move::POINT_TO_POINT | crate::dialogs_move::POINT_TO_POSITION, .. } =
-            self.kind
+        let picks_more = matches!(
+            self.kind,
+            Kind::Move { mode: crate::dialogs_move::ROTATE | crate::dialogs_move::POINT_TO_POINT | crate::dialogs_move::POINT_TO_POSITION, .. }
+        ) || crate::dialogs_move::along_picked(&self.kind, &self.inputs);
+        if picks_more
             && self.active == 0
             && self.inputs.first().is_some_and(|i| !i.items.is_empty())
             && self.inputs.get(1).is_some_and(|i| i.items.is_empty())
@@ -6379,7 +6402,11 @@ pub(crate) fn selection_label(s: &Session, names: crate::prefs::OriginPlaneNames
             }
         }
         Sel::ExternalSketchPoint { sketch, id } | Sel::PlacedSketchPoint { sketch, id, .. } => external_point(*sketch, id),
-        Sel::SketchConstraint { id } => tr!("dialog.selection_constraint", id = id),
+        Sel::SketchConstraint { id } => match crate::model_gdt::plane_dimension(item).and_then(|(plane, _)| s.doc.annotations.plane(plane)) {
+            // An annotation plane's dimension: its plane's name, not the internal `plane:id`.
+            Some(plane) => format!("{} · {}", tr!("ui.model_gdt.dimension_title"), plane.name),
+            None => tr!("dialog.selection_constraint", id = id),
+        },
         Sel::Profile { sketch, index } => {
             tr!("dialog.selection_profile", sketch = &sketch_name(*sketch), number = &index.saturating_add(1).to_string())
         }
@@ -9936,7 +9963,7 @@ fn remembered_extra_keys(kind: &Kind) -> &'static [&'static str] {
         Some("solid.revolve") => &["angle2", "direction"],
         Some("solid.shell") => &["direction", "tangent_chain"],
         Some("solid.fillet") => &["type", "fit", "corner", "radius2", "mid", "radii", "swap_ends", "smooth"],
-        Some("solid.mirror") => &["combine"],
+        Some("solid.mirror") => &["combine", "as", "follow"],
         Some("solid.pattern.rectangular") => {
             &["alignment", "reversed", "alignment2", "reversed2", "distance1", "distance2", "copy_at_end1", "copy_at_end2", "join"]
         }
@@ -12940,6 +12967,9 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                 p["components"] = json!(ids);
             } else {
                 pattern_objects(s, sels(d, 0), None, &mut p);
+                if let Some(cut) = dense::selected_mirror_cut(d) {
+                    p["participants"] = json!([cut.body]);
+                }
             }
             ("solid.mirror", p)
         }
@@ -14234,6 +14264,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                 .iter()
                 .map(|sel| match sel {
                     Sel::Body { name } => Ok(json!({"body": name})),
+                    Sel::Feature { id } => Ok(json!({"feature": id})),
                     Sel::Face { body, point, .. } => Ok(json!({"face": [point.x, point.y, point.z], "body": body})),
                     Sel::Edge { body, point, .. } => Ok(json!({"edge": [point.x, point.y, point.z], "body": body})),
                     Sel::ExternalSketchCurve { sketch, id } => Ok(json!({"sketch": sketch, "curve": id})),
@@ -14244,8 +14275,8 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
         }
         Kind::SketchProject { projection_link, construction, .. } => {
             need(0, "geometry or bodies")?;
-            let refs =
-                crate::tools::projection_preselection(sels(d, 0)).ok_or_else(|| "select geometry or bodies that can be projected".to_string())?;
+            let refs = crate::tools::projection_preselection(&s.doc, sels(d, 0))
+                .ok_or_else(|| "select geometry or bodies that can be projected".to_string())?;
             ("sketch.project", json!({"refs": refs, "projection_link": projection_link, "construction": construction}))
         }
         Kind::Sketch | Kind::Measure { .. } => return Ok(Vec::new()),
@@ -14346,10 +14377,16 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                 continue;
             }
             // Join goes with bodies, the copy's kind and whether it follows with components.
-            if matches!(d.kind, Kind::Mirror)
-                && (if d.pattern_uses_components() { k == "combine" || k == "name" || k == "feature_edit_name" } else { k == "as" || k == "follow" })
-            {
-                continue;
+            if matches!(d.kind, Kind::Mirror) {
+                let applies = match k.as_str() {
+                    "combine" => m.contains_key("bodies"),
+                    "as" | "follow" => d.pattern_uses_components(),
+                    "name" | "feature_edit_name" => !d.pattern_uses_components(),
+                    _ => true,
+                };
+                if !applies {
+                    continue;
+                }
             }
             // A body pattern redefined into one of components leaves its body copies' options behind.
             // Nor do picked faces make body copies.
@@ -14849,6 +14886,13 @@ pub(crate) fn takes_as_axis(s: &Session, sel: &Sel) -> bool {
         Sel::Face { .. } => round_axis(s, sel).is_some(),
         _ => true,
     }
+}
+
+/// Whether the axis or direction input `inp` takes this pick: an axis ([`takes_as_axis`]), and for
+/// a direction ([`SelInput::direction`]) also a flat face.
+pub(crate) fn axis_input_takes(s: &Session, inp: &SelInput, sel: &Sel) -> bool {
+    takes_as_axis(s, sel)
+        || (inp.purpose == selection::Purpose::Direction && matches!(sel, Sel::Face { body, index, .. } if planar_face(s, body, *index).is_some()))
 }
 
 /// What the Coil's Axis takes: any axis, and a flat end face, which starts the coil at the face's

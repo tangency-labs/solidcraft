@@ -770,7 +770,7 @@ pub struct ActivateParams(pub ActivateKeys);
 impl<'de> Deserialize<'de> for ActivateParams {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         let value = Value::deserialize(d)?;
-        let keys: ActivateKeys = serde_path_to_error::deserialize(&value).map_err(|e| D::Error::custom(located(&e)))?;
+        let keys: ActivateKeys = super::path_de::deserialize_value(&value).map_err(|e| D::Error::custom(located(&e)))?;
         if keys.path.is_some() && keys.occurrence.is_none() {
             return Err(D::Error::custom(whole("`occurrence` must be an id or name")));
         }
@@ -833,7 +833,7 @@ impl<'de> Deserialize<'de> for ListParams {
         {
             keys.remove("bodies");
         }
-        serde_path_to_error::deserialize(&value).map(ListParams).map_err(|e| D::Error::custom(located(&e)))
+        super::path_de::deserialize_value(&value).map(ListParams).map_err(|e| D::Error::custom(located(&e)))
     }
 }
 
@@ -1453,13 +1453,13 @@ fn only(value: &Value, keys: &[&str]) -> Value {
 /// handler reads them in, so the first refusal is the handler's), then from all of it.
 fn staged<K: serde::de::DeserializeOwned, E: serde::de::Error>(value: &Value, stages: &[&[&str]]) -> Result<K, E> {
     read_stages::<K, E>(value, stages)?;
-    serde_path_to_error::deserialize(value).map_err(|e| E::custom(located(&e)))
+    super::path_de::deserialize_value(value).map_err(|e| E::custom(located(&e)))
 }
 
 /// What [`staged`] reads first: just the keys of each of `stages` in turn, for the first refusal.
 fn read_stages<K: serde::de::DeserializeOwned, E: serde::de::Error>(value: &Value, stages: &[&[&str]]) -> Result<(), E> {
     for stage in stages {
-        serde_path_to_error::deserialize::<_, K>(&only(value, stage)).map_err(|e| E::custom(located(&e)))?;
+        super::path_de::deserialize_value::<K>(&only(value, stage)).map_err(|e| E::custom(located(&e)))?;
     }
     Ok(())
 }
