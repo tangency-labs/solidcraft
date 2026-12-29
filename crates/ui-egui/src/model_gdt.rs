@@ -1244,6 +1244,8 @@ mod tests {
         let Some(DialogKind::ModelGdt(k)) = h.app.dialog.as_mut().map(|d| &mut d.kind) else { panic!("editor closed") };
         k.zone.scale = 0;
         assert_ne!(crate::viewport::highlight_key(&h.app), key, "another width is another picture");
+        let filled = |triangles: usize| zone::kept_fill(vec![[Vec3::ZERO; 3]; triangles]).len();
+        assert_eq!([filled(zone::MAX_FILL), filled(zone::MAX_FILL + 1)], [zone::MAX_FILL, 0], "a larger face shows its outline only");
     }
 
     #[test]

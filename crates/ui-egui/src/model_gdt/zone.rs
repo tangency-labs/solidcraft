@@ -12,6 +12,10 @@ use solidcraft_theme::Tokens;
 use super::{Field, Proj, SolveApp, ToolBody};
 use crate::gpu::GpuScene;
 
+/// The most triangles of a face the zone is filled with. The highlight scene is built again when the
+/// pointer lights something else and when the view zooms, so a larger face shows its outline only.
+pub(super) const MAX_FILL: usize = 100_000;
+
 #[derive(Clone, Debug)]
 pub(super) struct Preview {
     shown: bool,
@@ -81,7 +85,7 @@ impl Picture {
         let corners = std::array::from_fn(|i| {
             Vec3::new(if i & 1 == 0 { min.x } else { max.x }, if i & 2 == 0 { min.y } else { max.y }, if i & 4 == 0 { min.z } else { max.z })
         });
-        Ok(Self { zone, datums: reply.datums, fill, rims, corners })
+        Ok(Self { zone, datums: reply.datums, fill: kept_fill(fill), rims, corners })
     }
 
     // Display-only moves can change without invalidating the saved zone or its cache.
@@ -166,6 +170,10 @@ impl Picture {
             painter.galley(pos, text, t.text);
         }
     }
+}
+
+pub(super) fn kept_fill(fill: Vec<[Vec3; 3]>) -> Vec<[Vec3; 3]> {
+    if fill.len() > MAX_FILL { Vec::new() } else { fill }
 }
 
 fn enlarged(app: &SolveApp, factor: u32) -> String {
