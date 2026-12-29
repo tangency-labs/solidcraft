@@ -190,3 +190,124 @@ fn a_chamfer_at_a_post_seam_saved_by_0_67_1_says_it_came_out_differently() {
     let (rebuilt_vol, rebuilt_faces) = measure(&mut opened);
     assert!((rebuilt_vol - 16230.653924441).abs() < 1e-3 && rebuilt_faces == 11, "rebuilt: {rebuilt_vol} ({rebuilt_faces} faces)");
 }
+
+/// The wedge of #39433 (`examples/regressions/chamfer_along_a_patched_rim.json`) with `command` on
+/// `edges` of its rim: the volume and the number of faces it comes out with.
+fn on_the_patched_rim(s: &mut Session, command: &str, edges: &[[f64; 3]], sizes: &Value) -> (f64, usize) {
+    let mut params = json!({"body": "B10", "edges": edges});
+    for (key, value) in sizes.as_object().unwrap() {
+        params[key] = value.clone();
+    }
+    run(s, command, params);
+    let body = s.model.state().body("B10").unwrap().body.clone();
+    let made = (solidcraft_kernel::measure(&body).unwrap().volume, body.face_count());
+    run(s, "edit.undo", json!({}));
+    made
+}
+
+/// #39433: a chamfer along a tangent chain, flat wall, patched wall, flat wall, over a flat and a
+/// patched floor. Its second foot leaves the patched floor for that floor's extension 1.2e-4 mm
+/// before the end of the patched wall, where the chamfer turns by 2 degrees at 0.45 mm and more
+/// above: too near the end for an edge of its own, so the face was cut short of its end there and
+/// the chamfer refused from 0.4509 mm to under 2 mm.
+///
+/// The volumes: what a chamfer of distance d takes off, over d squared, falls smoothly with d.
+/// SolidCraft 0.72.0 builds 0.2, 0.3, 0.45, 2 and 2.5 mm, which take 22.48165, 22.38788, 22.25713,
+/// 21.37723 and 21.21342 times d squared off the wedge's 32060.93591 mm^3; the volumes between
+/// are the polynomial's through those five.
+#[test]
+fn a_chamfer_along_a_patched_rim_builds_between_the_sizes_that_did() {
+    let mut s = crate::session();
+    s.run_script(&serde_json::from_str(include_str!("../../../../../examples/regressions/chamfer_along_a_patched_rim.json")).unwrap()).unwrap();
+    // The report's pick: one edge, the tangent chain taken with it.
+    let pick = [[199.64, 1.4, -19.0]];
+    for (distance, want, within) in [
+        (0.45, 32056.42884, 1e-4),
+        (0.4509, 32056.41095, 1e-3),
+        (0.47, 32056.02298, 1e-3),
+        (0.6, 32052.96652, 1e-3),
+        (1.0, 32039.0737, 5e-3),
+        (1.5, 32012.358, 2e-2),
+        (2.0, 31975.42701, 1e-4),
+    ] {
+        let (volume, faces) = on_the_patched_rim(&mut s, "solid.chamfer", &pick, &json!({"distance": distance}));
+        assert!((volume - want).abs() < within, "{distance} mm: {volume} for {want}");
+        assert_eq!(faces, 19, "{distance} mm");
+    }
+    // Two distances, and a distance and an angle, refused too: the volumes follow the same way from
+    // 0.2 to 0.7 and 2.4 to 3 times 0.8 x 0.6 mm, and from 0.09 to 0.252 mm at 60 degrees.
+    for (sizes, want) in [(json!({"distance": 0.8, "distance2": 0.6}), 32050.31378), (json!({"distance": 0.36, "angle": 60}), 32055.9318)] {
+        let (volume, faces) = on_the_patched_rim(&mut s, "solid.chamfer", &pick, &sizes);
+        assert!((volume - want).abs() < 1e-3, "{sizes}: {volume} for {want}");
+        assert_eq!(faces, 19, "{sizes}");
+    }
+    // Part of the chain, three edges picked one by one: refused at 0.6 mm too, and built up to
+    // 0.45 mm. Its volume follows from the ones at 0.1 to 0.4 mm the same way.
+    let middle = [[199.63968, 5.49858, -19.0], [202.47505, 20.18541, -16.25163], [203.81821, 34.93566, -13.43503]];
+    let (volume, _) = on_the_patched_rim(&mut s, "solid.chamfer", &middle, &json!({"distance": 0.6, "tangent_chain": false}));
+    assert!((volume - 32054.6603).abs() < 2e-3, "{volume}");
+    // The chain's first three edges, built before, and the fillets on the report's pick, as 0.72.0
+    // makes them.
+    let first = [[199.63968, 1.83286, -19.0], [199.63968, 5.49858, -19.0], [202.47505, 20.18541, -16.25163]];
+    let (volume, _) = on_the_patched_rim(&mut s, "solid.chamfer", &first, &json!({"distance": 0.6, "tangent_chain": false}));
+    assert!((volume - 32054.307917).abs() < 1e-4, "{volume}");
+    for (radius, want) in [(0.5, 32058.492204), (1.0, 32051.341684)] {
+        let (volume, faces) = on_the_patched_rim(&mut s, "solid.fillet", &pick, &json!({"radius": radius}));
+        assert!((volume - want).abs() < 1e-4, "a round of {radius} mm: {volume} for {want}");
+        assert_eq!(faces, 19, "a round of {radius} mm");
+    }
+}
+
+/// #40416: the chamfer of #39433 at 3 mm. Where the flat wall's chamfer runs on into the patched
+/// wall's, the two are one surface, and the edge between them is a line slanting across it. At one
+/// station the surface runs on 5 percent faster, and the line turned by 1.4 degrees there: refused
+/// at 2.97, 3 and 3.1 mm, and at 3.1 mm on three edges of the chain. 2.9 mm built before.
+///
+/// The volumes follow as in #39433's test from sizes SolidCraft 0.72.0 builds: the whole chain
+/// from 2.75, 2.85, 2.95, 3.3, 3.4 and 3.5 mm, its three edges from 2.5 to 3 and 3.2 to 3.6 mm.
+#[test]
+fn a_chamfer_whose_neighbours_meet_across_a_change_of_speed_builds() {
+    let mut s = crate::session();
+    s.run_script(&serde_json::from_str(include_str!("../../../../../examples/regressions/chamfer_along_a_patched_rim.json")).unwrap()).unwrap();
+    let pick = [[199.64, 1.4, -19.0]];
+    for (distance, want, within) in [(2.9, 31883.396573, 1e-4), (2.97, 31874.86103, 1e-3), (3.0, 31871.1418, 1e-3), (3.1, 31858.4792, 2e-3)] {
+        let (volume, faces) = on_the_patched_rim(&mut s, "solid.chamfer", &pick, &json!({"distance": distance}));
+        assert!((volume - want).abs() < within, "{distance} mm: {volume} for {want}");
+        assert_eq!(faces, 19, "{distance} mm");
+    }
+    let middle = [[199.63968, 5.49858, -19.0], [202.47505, 20.18541, -16.25163], [203.81821, 34.93566, -13.43503]];
+    let (volume, _) = on_the_patched_rim(&mut s, "solid.chamfer", &middle, &json!({"distance": 3.1, "tangent_chain": false}));
+    assert!((volume - 31903.05505).abs() < 1e-3, "{volume}");
+}
+
+/// #40417: the chamfer of #39433 from 2.55 to 2.69 mm and at 2.72 mm. Two faults met there. The chamfer
+/// was cut one knot past its turn, which stayed just inside the face. And where the two chamfers of
+/// #40416 are one surface, their crossing was traced back and forth, up to 676 points: the edge is the
+/// line drawn on one and proved on the other, as at 2.5 and 2.75 mm.
+///
+/// The volumes follow as in #39433's test from 2.51, 2.54, 2.71, 2.73, 2.75 and 2.9 mm, which
+/// SolidCraft 0.72.0 builds; they give 2.52 and 2.53 mm, which it builds too, to 1e-6 mm^3.
+#[test]
+fn a_chamfer_whose_neighbours_are_one_surface_at_their_edge_builds() {
+    let mut s = crate::session();
+    s.run_script(&serde_json::from_str(include_str!("../../../../../examples/regressions/chamfer_along_a_patched_rim.json")).unwrap()).unwrap();
+    let pick = [[199.64, 1.4, -19.0]];
+    for (distance, want) in [
+        (2.54, 31924.148562),
+        (2.55, 31923.087565),
+        (2.56, 31922.022515),
+        (2.57, 31920.953411),
+        (2.58, 31919.880253),
+        (2.6, 31917.721773),
+        (2.62, 31915.547073),
+        (2.64, 31913.356149),
+        (2.66, 31911.149),
+        (2.69, 31907.807849),
+        (2.71, 31905.560126),
+        (2.72, 31904.430176),
+    ] {
+        let (volume, faces) = on_the_patched_rim(&mut s, "solid.chamfer", &pick, &json!({"distance": distance}));
+        assert!((volume - want).abs() < 1e-4, "{distance} mm: {volume} for {want}");
+        assert_eq!(faces, 19, "{distance} mm");
+    }
+}
