@@ -4604,7 +4604,9 @@ mod tests {
         }
         let state = s.model.state();
         let good = state.body("P").unwrap();
-        let rounds: Vec<usize> = (0..good.body.face_count()).filter(|i| !super::analytic(&good.body, *i)).collect();
+        let area = |b: &solidcraft_doc::ModelBody, i: usize| b.body.face_area(i).unwrap().unwrap();
+        // (the flat sides are splines too, of other areas: a stretched half ball has 1461.070 mm²)
+        let rounds: Vec<usize> = (0..good.body.face_count()).filter(|i| (area(good, *i) - 1461.070).abs() < 0.01).collect();
         assert_eq!(rounds.len(), 2);
         let widened = |face: usize| {
             let mut record = good.body.record().clone();
@@ -4624,7 +4626,6 @@ mod tests {
             out
         };
         let (first, second) = (widened(rounds[0]), widened(rounds[1]));
-        let area = |b: &solidcraft_doc::ModelBody, i: usize| b.body.face_area(i).unwrap().unwrap();
         let [one, two] = [&first, &second].map(|b| [area(b, rounds[0]), area(b, rounds[1])]);
         assert!((one[0] - two[0]).abs() > 1.0 && (one[0] + one[1] - two[0] - two[1]).abs() < 1e-6, "{one:?} {two:?}");
         let said = difference(&first, Some(&second)).unwrap_or_default();
