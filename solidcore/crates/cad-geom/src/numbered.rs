@@ -105,6 +105,46 @@ impl NumberedLoop {
         }
     }
 
+    /// The closed loop with its ends put together: at each joint whose two ends are more than
+    /// `open` apart, one of the two segments is moved so that they meet, the other end of it
+    /// staying where it is ([`ending_at`]). A line or a free curve is moved before an arc is, and
+    /// the segment after the joint before the one before it. A joint stays as it is where that
+    /// would move a point of the segment further than `most`. The sketch takes ends a little apart
+    /// as one corner, and a kernel wants them closer (#23836).
+    #[must_use]
+    pub fn end_to_end(&self, open: f64, most: f64) -> NumberedLoop {
+        let mut segs = self.lp.segs.clone();
+        let n = segs.len();
+        for i in 0..n {
+            let before = (i + n - 1) % n;
+            let (Some(prev), Some(next)) = (segs.get(before).copied(), segs.get(i).copied()) else {
+                continue;
+            };
+            let (end, start) = (prev.end(), next.start());
+            let gap = end.dist(start);
+            if before == i || gap.is_nan() || gap <= open {
+                continue;
+            }
+            let after = || ending_at(&next, end, true, most).map(|s| (i, s));
+            let ahead = || ending_at(&prev, start, false, most).map(|s| (before, s));
+            let arc = |s: &Seg2| matches!(s, Seg2::Arc { .. });
+            let moved = if arc(&next) && !arc(&prev) {
+                ahead().or_else(after)
+            } else {
+                after().or_else(ahead)
+            };
+            if let Some((k, s)) = moved
+                && let Some(slot) = segs.get_mut(k)
+            {
+                *slot = s;
+            }
+        }
+        NumberedLoop {
+            lp: Loop2 { segs },
+            from: self.from.clone(),
+        }
+    }
+
     /// Start at segment `k`.
     pub fn rotate_left(&mut self, k: usize) {
         if k < self.lp.segs.len() && self.from.len() == self.lp.segs.len() {
@@ -319,6 +359,53 @@ impl NumberedRegion {
     }
 }
 
+/// `s` with its start (`first`) or its end moved to `p`, its other end where it is: a line's or a
+/// free curve's end point, and an arc turned and scaled about its other end, so that it stays an
+/// arc of the same angle. `None` where that moves a point of it further than `most` (the far side
+/// of an arc of nearly a full turn), or turns it round.
+fn ending_at(s: &Seg2, p: Vec2, first: bool, most: f64) -> Option<Seg2> {
+    let (from, held) = if first {
+        (s.start(), s.end())
+    } else {
+        (s.end(), s.start())
+    };
+    let gap = from.dist(p);
+    if gap.is_nan() || gap > most {
+        return None;
+    }
+    let Seg2::Arc {
+        center,
+        radius,
+        start,
+        sweep,
+    } = *s
+    else {
+        return Some(crate::sketch::seg_with_end_at(s, p, first));
+    };
+    let (old, new) = (from - held, p - held);
+    let chord = old.len();
+    // A point moves its distance from the held end times the gap over the chord. The farthest is
+    // the moved end up to half a turn, then the point across the circle.
+    let far = if sweep.abs() <= std::f64::consts::PI {
+        chord
+    } else {
+        2.0 * radius
+    };
+    let along = old.dot(new);
+    if !(chord > 0.0 && along > 0.0 && far * gap <= most * chord) {
+        return None;
+    }
+    // The turn and scale that take `old` to `new`, as a complex number.
+    let (re, im) = (along / (chord * chord), old.cross(new) / (chord * chord));
+    let arm = center - held;
+    Some(Seg2::Arc {
+        center: held + Vec2::new(arm.x * re - arm.y * im, arm.x * im + arm.y * re),
+        radius: radius * crate::det::hypot(re, im),
+        start: start + crate::det::atan2(im, re),
+        sweep,
+    })
+}
+
 /// The smallest arc a circle is split into (radians).
 const MIN_SWEEP: f64 = 1e-9;
 
@@ -491,6 +578,62 @@ pub fn continues_smoothly(s: &Seg2, t: &Seg2) -> bool {
 mod tests {
     use super::*;
     use cad_values::Vec2;
+
+    /// #23836: arcs, a line and a cubic that miss each other by a hair are put end to end: the
+    /// line or the cubic moves its end, and of two arcs the later is turned and scaled about its
+    /// other end, keeping its angle. A gap within `open` and the numbers stay as they are, and so
+    /// does the joint of an arc of nearly a full turn, whose far side would move too far.
+    #[test]
+    fn segments_that_miss_by_a_hair_are_put_end_to_end() {
+        use std::f64::consts::PI;
+        let v = Vec2::new;
+        let arc = |center: Vec2, start: f64, sweep: f64| Seg2::Arc {
+            center,
+            radius: 5.0,
+            start,
+            sweep,
+        };
+        let e = 1e-4;
+        let off = v(20.0 + 0.6 * e, 0.8 * e);
+        let segs = vec![
+            Seg2::Line {
+                a: v(0.0, -5.0),
+                b: v(20.0, -5.0 + e),
+            },
+            arc(v(20.0, 0.0), -PI / 2.0, PI / 2.0),
+            arc(off, 0.0, PI / 2.0),
+            Seg2::Cubic {
+                p0: v(20.0, 5.0),
+                p1: v(13.0, 6.0),
+                p2: v(7.0, 6.0),
+                p3: v(0.0, 5.0),
+            },
+            arc(v(0.0, 1e-9), PI / 2.0, PI),
+        ];
+        let drawn = number_loops([&Loop2 { segs: segs.clone() }]).remove(0);
+        let joined = drawn.end_to_end(1e-6, 1e-3);
+        assert_eq!(joined.from, drawn.from);
+        let s = &joined.lp.segs;
+        let gap = |i: usize| s[(i + 4) % 5].end().dist(s[i].start());
+        for i in 1..4 {
+            assert!(gap(i) < 1e-13, "joint {i}: {}", gap(i));
+        }
+        assert_eq!((s[1], s[4]), (segs[1], segs[4]), "neither arc need move");
+        assert!(s[2].end().dist(segs[2].end()) < 1e-13);
+        let Seg2::Arc { radius, sweep, .. } = s[2] else {
+            panic!("{:?}", s[2]);
+        };
+        assert!(sweep == PI / 2.0 && (radius - 5.0).abs() < e);
+        assert!(gap(4) > 0.0 && gap(0) > 0.0, "within `open`");
+
+        // Two arcs of nearly a full turn, each with its ends 0.01 apart.
+        let wide = |c: f64, start: f64| arc(v(c, 0.0), start + 1e-3, 2.0 * PI - 2e-3);
+        let pair = number_loops([&Loop2 {
+            segs: vec![wide(-5.0, 0.0), wide(5.0 + e, PI)],
+        }])
+        .remove(0);
+        assert_eq!(pair.end_to_end(1e-6, 1e-3).lp, pair.lp);
+    }
 
     /// A cubic arriving at (3, 0) along (1, 1), and three that start there: along (2, 2), the same
     /// way; along (1, 0.9), a corner; and along (-1, -1), back the way it came. One starting 0.1

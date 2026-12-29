@@ -491,3 +491,31 @@ fn imported_face_sources_follow_booleans_without_leaking_from_cut_tools_or_merge
         assert!(hc_sources.iter().any(|s| s.as_ref() == Some(orig)), "curved imported face lost after cross-hole");
     }
 }
+
+/// #23836: a side whose line was moved to meet the arc before it is named by the line as drawn, the
+/// first of two in a row, so that the sketch still finds its curve. So are the arcs.
+#[test]
+fn a_side_moved_to_meet_the_one_before_is_named_as_drawn() {
+    use std::f64::consts::PI;
+    let (v, e) = (Vec2::new, 5e-5);
+    let segs = vec![
+        Seg2::Line { a: v(0.0, -5.0), b: v(20.0, -5.0) },
+        Seg2::Arc { center: v(20.0, 0.0), radius: 5.0, start: -PI / 2.0, sweep: PI / 2.0 },
+        Seg2::Arc { center: v(20.0, e), radius: 5.0, start: 0.0, sweep: PI / 2.0 },
+        Seg2::Line { a: v(20.0 - e, 5.0 + e), b: v(10.0, 5.0 + e) },
+        Seg2::Line { a: v(10.0, 5.0 + e), b: v(0.0, 5.0 + e) },
+        Seg2::Line { a: v(0.0, 5.0 + e), b: v(0.0, -5.0) },
+    ];
+    let region = Region2 { outer: Loop2 { segs: segs.clone() }, holes: vec![] };
+    let body = crate::extrude_whole_sides(&Plane::XY, &[region], 0.0, 3.0, &|_, _| false).unwrap().remove(0);
+    let named: Vec<Seg2> = (body.face_sources().unwrap().iter())
+        .filter_map(|s| match s {
+            Some(FaceSource::ExtrudeSide { segment, .. }) => Some(*segment),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(named.len(), 5, "{named:?}");
+    for (i, s) in segs.iter().enumerate() {
+        assert_eq!(named.contains(s), i != 4, "segment {i}: {named:?}");
+    }
+}

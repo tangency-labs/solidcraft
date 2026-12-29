@@ -1055,6 +1055,49 @@ fn tapered_extrude_of_lines_and_arcs() {
     assert_eq!(m.merged.faces, 5, "quarter disc: bottom, top, two flat walls and the cone");
 }
 
+/// #23836: a slot whose round end is two quarter circles that miss each other by a hair, as the
+/// sketch takes them for one corner, extruded straight and tapered, as the outline and as a hole
+/// in a plate: the solid of the slot without the gap. The taper was refused from a gap of 1e-6 mm
+/// ("invalid argument for SMLib"), the straight extrusion from 1e-5 mm ("not a closed solid").
+#[test]
+fn extrudes_of_arcs_that_miss_each_other_by_a_hair() {
+    let (r, l, h) = (5.0, 20.0, 3.0);
+    // The second quarter starts `gap` from the first one's end; the line after it meets its end.
+    let slot = |gap: f64| {
+        let c = Vec2::new(l, 0.0) + Vec2::new(0.6, 0.8) * gap;
+        Loop2 {
+            segs: vec![
+                Seg2::Line { a: Vec2::new(0.0, -r), b: Vec2::new(l, -r) },
+                Seg2::Arc { center: Vec2::new(l, 0.0), radius: r, start: -PI / 2.0, sweep: PI / 2.0 },
+                Seg2::Arc { center: c, radius: r, start: 0.0, sweep: PI / 2.0 },
+                Seg2::Line { a: c + Vec2::new(0.0, r), b: Vec2::new(0.0, r) },
+                Seg2::Line { a: Vec2::new(0.0, r), b: Vec2::new(0.0, -r) },
+            ],
+        }
+    };
+    let plate = Loop2::polygon(&[Vec2::new(-10.0, -15.0), Vec2::new(35.0, -15.0), Vec2::new(35.0, 15.0), Vec2::new(-10.0, 15.0)]);
+    let volume = |region: &Region2, taper: f64| {
+        let made = if taper == 0.0 {
+            extrude(&Plane::XY, std::slice::from_ref(region), 0.0, h).map(|v| v.into_iter().next().unwrap())
+        } else {
+            extrude_tapered(&Plane::XY, region, h, 1.0, taper, crate::DraftCorner::default())
+        };
+        made.map(|b| measure(&b).unwrap().volume).unwrap_or_else(|e| panic!("taper {taper}: {e}"))
+    };
+    for taper in [0.0, -0.1, 0.1] {
+        for hole in [false, true] {
+            let region = |gap: f64| {
+                if hole { Region2 { outer: plate.clone(), holes: vec![slot(gap).reversed()] } } else { Region2 { outer: slot(gap), holes: vec![] } }
+            };
+            let exact = volume(&region(0.0), taper);
+            for gap in [5e-7, 2.5e-6, 1.1e-5, 9e-5, 2.4e-4] {
+                let v = volume(&region(gap), taper);
+                assert!((v - exact).abs() < 40.0 * h * gap, "taper {taper}, hole {hole}, gap {gap}: {v} vs {exact}");
+            }
+        }
+    }
+}
+
 /// A circle with a lobe on each side (four arcs of three circles, meeting at corners: the outline of
 /// a scale pocket with finger notches) tapered inward: every circle shrinks by d = z · tan 45°,
 /// and the corners go to where the shrunk circles cross, so each section is the union of the
