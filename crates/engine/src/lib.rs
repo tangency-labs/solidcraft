@@ -1867,7 +1867,7 @@ pub struct Session {
     pub(crate) numbered_views: Vec<(u64, solidcraft_doc::bom::View)>,
     /// What to say of the joints on copies a component pattern took away, in the reply of the command
     /// that made it do so ([`Session::note_joints_of_removed_copies`]). Cleared as each outermost command starts.
-    joints_of_removed_copies: Vec<String>,
+    pub(crate) joints_of_removed_copies: Vec<String>,
     sketch_finish_sequence: u64,
     sketch_finish_pending: bool,
     /// The commands that leave the evaluation of their change to the next command that reads
@@ -5344,8 +5344,7 @@ impl Session {
         let gone = |id: &u64| (!still.contains(id)).then(|| doc.occurrences.iter().find(|o| o.id == *id)).flatten();
         for joint in doc.assembly.joints.iter().filter(|j| !left.contains(&j.id)) {
             let part = joint.a.occurrences().chain(joint.b.occurrences()).find_map(|id| gone(&id)).map_or("a copy", |o| o.name.as_str());
-            self.joints_of_removed_copies
-                .push(format!("joint {} was removed: {part}, which it was on, {JOINT_OF_REMOVED_COPY}", joint.name));
+            self.joints_of_removed_copies.push(format!("joint {} was removed: {part}, which it was on, {JOINT_OF_REMOVED_COPY}", joint.name));
         }
     }
 

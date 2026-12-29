@@ -5879,6 +5879,11 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
     if let Some(places) = copy_places::kept_apart(doc, vals, f) {
         ("copy places", places).hash(&mut h);
     }
+    // Why the pattern components follow gives them no places: suppressed or deleted, it is gone from the chain
+    // either way, and the message differs.
+    if let Some(why) = doc.followed_pattern_problem(f) {
+        ("followed pattern", why).hash(&mut h);
+    }
     // An import read, and a Repair evaluated, with the tolerance heal off are other results.
     if steps.heal_off && matches!(f.kind, FeatureKind::Import { .. } | FeatureKind::Repair { .. }) {
         ("tolerance heal", "off").hash(&mut h);
