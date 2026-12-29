@@ -11507,6 +11507,11 @@ mod tests {
             let sides = json!({"type": "rigid", "name": "Hold", "a": {"occurrence": "Base:1", "face": [25, 20, 20]}, "b": {"occurrence": "Peg:1", "face": [100, 0, 0]}});
             run(&mut s, "joint.create", sides);
             run(&mut s, "joint.origin", json!({"name": "Seat", "occurrence": "Base:1", "face": [25, 20, 20]}));
+            // A joint placed on that origin says so itself: it doesn't leave it to the origin.
+            run(&mut s, "component.create", json!({"name": "Pin", "parent": "root", "grounded": false}));
+            run(&mut s, "solid.cylinder", json!({"radius": 2, "height": 5, "base": [200, 0, 0], "operation": "new", "body_name": "Pin"}));
+            let seated = json!({"type": "rigid", "name": "Seated", "a": "Seat", "b": {"occurrence": "Pin:1", "face": [200, 0, 0]}});
+            run(&mut s, "joint.create", seated);
 
             for (name, there, at) in [("Boss", true, again[0]), ("Second", second.is_some(), again[1])] {
                 let Some(at) = at else { continue };
@@ -11528,19 +11533,23 @@ mod tests {
                 let lines = update["warnings"].as_array().unwrap().iter().filter_map(|w| w.as_str());
                 lines.filter(|w| w.starts_with(what)).map(str::to_string).collect()
             };
-            let (joint, origin) = (said("joint Hold"), said("joint origin Seat"));
+            let (joint, seated, origin) = (said("joint Hold"), said("joint Seated"), said("joint origin Seat"));
             let errors = run(&mut s, "joint.list", json!({}))["errors"].as_array().unwrap().len();
-            assert_eq!(errors, usize::from(then == Lost), "{case}: {update}");
+            assert_eq!(errors, if then == Lost { 2 } else { 0 }, "{case}: {update}");
             let another = "is now on a face that is not in the same place and of the same size as the one it was on. If it is the wrong face,";
             match then {
-                Stays => assert_eq!((joint, origin), (vec![], vec![]), "{case}"),
+                Stays => assert_eq!([joint, seated, origin].concat(), Vec::<String>::new(), "{case}"),
                 Said => {
-                    assert_eq!(joint, [format!("joint Hold {another} pick Component 1 again in Edit Joint")], "{case}");
+                    for (name, lines) in [("Hold", joint), ("Seated", seated)] {
+                        assert_eq!(lines, [format!("joint {name} {another} pick Component 1 again in Edit Joint")], "{case}");
+                    }
                     let place = "delete this joint origin and place it again with Joint Origin";
                     assert_eq!(origin, [format!("joint origin Seat {another} {place}")], "{case}");
                 }
                 Lost => {
-                    assert!(matches!(joint.as_slice(), [one] if one.contains("edit the joint to pick again")), "{case}: {joint:?}");
+                    for lines in [joint, seated] {
+                        assert!(matches!(lines.as_slice(), [one] if one.contains("edit the joint to pick again")), "{case}: {lines:?}");
+                    }
                     assert!(matches!(origin.as_slice(), [one] if one.contains("the face it was on is lost")), "{case}: {origin:?}");
                 }
             }
