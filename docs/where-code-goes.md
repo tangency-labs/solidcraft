@@ -6,8 +6,8 @@
 
 | Step | When | What applies |
 |---|---|---|
-| **Today** | until SolidCraft has a build where scx can be turned on (phase 3 of #42580) | The rules we have. This page changes none of them |
-| **With scx** | from then on | Rules 1 to 4, for new code. Code that is already here stays where it is until somebody moves it |
+| **Today** | until the first SolidCraft release that contains scx. scx is the default from that release on | The rules we have. This page changes none of them |
+| **With scx** | from that release on | Rules 1 to 4, for new code. Code that is already here stays where it is until somebody moves it |
 | **Later** | one feature at a time, with no date | Features and parts of the timeline move into scx |
 
 ## These rules can be questioned
@@ -75,6 +75,8 @@ A body that crosses from one kernel to another goes through the neutral model, `
 
 If the kernel can't do an operation, the feature says so by name. It doesn't fall back to another kernel.
 
+**In the browser.** Everything below SolidCraft's apps has to build for `wasm32`. That holds for every scx crate SolidCraft uses directly too. scx guards it in its own checks, as SolidCraft does.
+
 ## Rule 3 (with scx): what a feature crate looks like
 1. `scx-<feature>` holds the calculation, the values and the typed errors. It states what it needs from a kernel in one small interface of its own.
 2. It may use scx's base crates, inside and in that interface. It uses no kernel crate and no other feature.
@@ -82,14 +84,19 @@ If the kernel can't do an operation, the feature says so by name. It doesn't fal
 4. The feature's tests can run with any binding: scx runs them with its own, SolidCraft with the one to `kernel-api`. This isn't so yet: gears' tests call scx's bodies directly, and need a small interface of their own to make a test part and measure it.
 5. Neither crate has SolidCraft types, texts or settings.
 6. A feature that is only calculation, such as a thread's sizes, needs no interface.
+7. The interface hands back what each step did to every face and edge. SolidCraft needs that to find the faces and edges people picked in saved designs.
+
+**While SolidCraft has both kernels,** a feature crate first does exactly what SolidCraft's feature does today. SolidCraft fulfils the crate's interface through its own `kernel-api`, so the feature works with either kernel and nobody using it notices a difference. A feature uses either solidcore's maths crates or scx's base crates, never both. It changes over when it moves to its scx crate.
 
 ## Rule 4 (with scx): a change that needs both
 - The scx part goes first, with its own test there. SolidCraft's part follows on the scx version that has it.
+- **How long that takes:** scx is to be published at least once a day, probably more often. SolidCraft takes it from crates.io, each crate at one exact version.
+- **Where we want to get:** you push a change to scx, and then the change to SolidCraft that depends on it. The agents of both projects bundle as many of these as they can, publish the scx part, and test everything together in SolidCraft. This isn't set up yet.
 - **Fix a bug where the code is.** Nobody has to move a crate to fix something in it.
 - New features start in scx. If waiting for an scx version would hold up something urgent, it can start in SolidCraft as an agreed exception, with an issue for moving it.
 
 ## Later: moving what is here
-- **Features move one at a time,** small ones first, each in its own pull requests and with the same results before and after. SolidCraft has 14 `feature-*` crates with about 187,000 lines including tests, so this will take a long time, and some may turn out to be fine where they are.
+- **Features move one at a time,** small ones first, each in its own pull requests and with the same results before and after: the same shapes, the same faces and edges found again for saved picks, and saved designs that open the same. SolidCraft has 14 `feature-*` crates with about 187,000 lines including tests, so this will take a long time, and some may turn out to be fine where they are.
 - **Gears go first.** That shows what `kernel-api` still lacks, and these rules are corrected by what we learn.
 - **General parts of the timeline,** those that would work for any CAD application, can move to scx too. SolidCraft keeps what its features mean, the design file and how the timeline looks.
 
