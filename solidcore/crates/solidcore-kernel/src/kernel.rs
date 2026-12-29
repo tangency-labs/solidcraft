@@ -283,11 +283,13 @@ enum Note {
     /// The section of a wall turned off level was taken as the wall's own curve
     /// ([`ContactReadings::tracing_turned_walls`]).
     WallsOwnCurve = 1 << 25,
+    /// A piece of a thin band was read by its proof ([`ContactReadings::by_sectors`]).
+    BandPiece = 1 << 26,
 }
 
 impl Note {
     /// Every note, for the check below: a new one is listed here too.
-    const ALL: [Self; 26] = [
+    const ALL: [Self; 27] = [
         Self::Coincident,
         Self::Touching,
         Self::Exact,
@@ -314,6 +316,7 @@ impl Note {
         Self::ThinStrip,
         Self::LineBeside,
         Self::WallsOwnCurve,
+        Self::BandPiece,
     ];
 }
 
@@ -482,6 +485,8 @@ pub struct ContactReadings {
     drops_lines_beside: bool,
     /// ([`Self::tracing_turned_walls`])
     traces_turned_walls: bool,
+    /// Whether the pieces of a thin band are left to the radial sectors ([`Self::by_sectors`]).
+    by_sectors: bool,
 }
 
 /// Whether an edge's two crossings of a face it grazes share a vertex wherever one vertex can hold
@@ -916,6 +921,36 @@ impl ContactReadings {
     /// Notes that an end was drawn straight that [`NodeEnds::Paired`] leaves as traced.
     pub(crate) fn note_pair_turned(&self) {
         self.keep(Note::PairTurned);
+    }
+
+    /// These readings, with the pieces of a thin band between two walls left to the radial sectors
+    /// at their edges (not upstream, tangency-labs/solidcraft#31836), and none given yet. Without
+    /// this they are read by their proof (`boolean::band_pieces`), which can meet other faces that
+    /// the sectors read another way.
+    #[must_use]
+    pub fn by_sectors(self) -> Self {
+        Self {
+            by_sectors: true,
+            given: Arc::default(),
+            ..self
+        }
+    }
+
+    /// Whether the pieces of a thin band are left to the radial sectors ([`Self::by_sectors`]).
+    pub(crate) const fn reads_by_sectors(&self) -> bool {
+        self.by_sectors
+    }
+
+    /// Notes that a piece of a thin band was read by its proof.
+    pub(crate) fn note_band_piece(&self) {
+        self.keep(Note::BandPiece);
+    }
+
+    /// Whether some piece of a thin band was read by its proof, so an operation that failed with
+    /// these may succeed with [`Self::by_sectors`].
+    #[must_use]
+    pub fn proved_a_band_piece(&self) -> bool {
+        self.has(Note::BandPiece)
     }
 
     /// Keeps `note`.

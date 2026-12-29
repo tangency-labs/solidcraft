@@ -3135,9 +3135,10 @@ impl KeepOpened {
     /// end: the open does not wait for it. The caller asks only when no body came out otherwise
     /// than the file has it ([`opened_design`]), or the next open would not say so. And only when
     /// the open left the design as it was read: one that changed it (a rebuild that differs from the file's stale model keeps the saved
-    /// bodies in new features, an unsaved change) is opened as before the next time.
+    /// bodies in new features, an unsaved change) is opened as before the next time. So is one
+    /// that left a step to undo (the saved bodies, where a step that failed then builds now).
     pub(super) fn write(self, s: &Session) {
-        if s.is_dirty() {
+        if s.is_dirty() || !s.undo.is_empty() {
             return;
         }
         let pending = self.pending;
