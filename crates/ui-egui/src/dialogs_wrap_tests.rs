@@ -230,7 +230,7 @@ fn the_window_says_that_the_curves_run_past_the_face() {
     // The bar is 40 high; the sketch reaches 8 above its origin, which the rim puts at the top.
     let mut h = filled(12.0);
     let past = tr!("ui.wrap_past_face");
-    assert!(!h.app.preview.wrap_past_face && h.widget(&past).is_none());
+    assert!(!h.app.preview.wrap_past_face && h.widget(past).is_none());
     let on_top = |h: &mut Harness, on: bool| {
         let place = on.then(|| rim(h)).into_iter().collect();
         pick(h, ANCHOR, place);
@@ -238,9 +238,9 @@ fn the_window_says_that_the_curves_run_past_the_face() {
     };
     on_top(&mut h, true);
     assert!(h.app.preview.wrap_past_face, "{:?}", h.app.preview.error);
-    assert!(h.widget(&past).is_some());
+    assert!(h.widget(past).is_some());
     on_top(&mut h, false);
-    assert!(!h.app.preview.wrap_past_face && h.widget(&past).is_none());
+    assert!(!h.app.preview.wrap_past_face && h.widget(past).is_none());
     on_top(&mut h, true);
     press(&mut h, "dialog:ok");
     assert_eq!(h.app.status.as_ref().map(|(s, ..)| s.clone()), Some(past.to_string()));
@@ -249,7 +249,7 @@ fn the_window_says_that_the_curves_run_past_the_face() {
     on_top(&mut h, true);
     let note = h.app.preview.warning.clone().unwrap_or_default();
     assert!(note.contains("can lie over each other"), "{note}");
-    assert!(h.widget(&crate::i18n::tr_diagnostic(&note)).is_some() && h.widget(&past).is_some());
+    assert!(h.widget(&crate::i18n::tr_diagnostic(&note)).is_some() && h.widget(past).is_some());
     press(&mut h, "dialog:ok");
     assert_eq!(h.app.status.as_ref().map(|(s, ..)| s.clone()), Some(format!("{note} {past}")));
 }
