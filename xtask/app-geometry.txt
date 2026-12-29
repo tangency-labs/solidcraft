@@ -187,7 +187,6 @@ crates/doc/src/eval_thread.rs:taper_envelope cross=1,normalized=1
 crates/doc/src/eval_thread.rs:thread_grooves components=3,cross=2,normalized=1
 crates/doc/src/eval_thread.rs:thread_on_in dot=4
 crates/doc/src/eval_thread.rs:tip_cones cross=1,normalized=1
-crates/doc/src/face_anchor.rs:Document::capture_face_anchor dot=6
 crates/doc/src/face_anchor.rs:Document::old_cap_plane dot=2
 crates/doc/src/face_anchor.rs:Document::resolve_face_anchor_noted components=2,cross=1,dot=2
 crates/doc/src/face_anchor.rs:Document::resolve_face_anchor_saved components=1
@@ -385,7 +384,6 @@ crates/doc/src/sheet_surface_features.rs:SurfaceSheet::add_copied_fold component
 crates/doc/src/sheet_surface_features.rs:SurfaceSheet::add_path_flange dot=4
 crates/doc/src/sheet_surface_features.rs:SurfaceSheet::clear_of_neighbours dot=5,normalized=1
 crates/doc/src/sheet_surface_features.rs:SurfaceSheet::copied cross=1,dot=5
-crates/doc/src/sheet_surface_features.rs:SurfaceSheet::curved_edge_at components=1
 crates/doc/src/sheet_surface_features.rs:SurfaceSheet::edge_left_by_cuts dot=2
 crates/doc/src/sheet_surface_features.rs:SurfaceSheet::edge_near components=1
 crates/doc/src/sheet_surface_features.rs:SurfaceSheet::edge_slants dot=2,normalized=1
@@ -418,6 +416,7 @@ crates/doc/src/sheet_surface_features.rs:nearest dot=5
 crates/doc/src/sheet_surface_features.rs:notches_across cross=1,dot=1,normalized=1
 crates/doc/src/sheet_surface_features.rs:outline_corners cross=1,dot=1
 crates/doc/src/sheet_surface_features.rs:part_rip dot=3,normalized=1
+crates/doc/src/sheet_surface_features.rs:pick_in_chart components=1
 crates/doc/src/sheet_surface_features.rs:reach_from dot=1
 crates/doc/src/sheet_surface_features.rs:reaches dot=1
 crates/doc/src/sheet_surface_features.rs:runs_along cross=1,dot=1
@@ -1579,11 +1578,6 @@ crates/kernel-solidcore/src/prism_measure.rs:revolved_line normalized=1
 crates/kernel-solidcore/src/prism_measure.rs:separated_material cross=3,dot=1
 crates/kernel-solidcore/src/prism_measure.rs:wall_error components=11,cross=5,dot=5,normalized=3
 crates/kernel-solidcore/src/prism_measure.rs:wall_supports_cap components=5,cross=2,dot=7
-crates/kernel-solidcore/src/provenance.rs:closest_on_tri dot=6
-crates/kernel-solidcore/src/provenance.rs:extrude_origins dot=4
-crates/kernel-solidcore/src/provenance.rs:face_tris cross=1,normalized=1,triangles=1
-crates/kernel-solidcore/src/provenance.rs:on_face dot=1
-crates/kernel-solidcore/src/provenance.rs:revolve_origins cross=1,dot=5,normalized=2
 crates/kernel-solidcore/src/repair.rs:choose_sweep_axis components=6
 crates/kernel-solidcore/src/repair.rs:hole dot=1
 crates/kernel-solidcore/src/repair.rs:pair_up_linear components=6
@@ -2518,7 +2512,6 @@ crates/ui-egui/src/viewport.rs:seg_dist distance=1,dot=1
 crates/ui-egui/src/viewport.rs:shadow_radii components=2
 crates/ui-egui/src/viewport.rs:show_view components=1,distance=3,tangent_chain=1
 crates/ui-egui/src/viewport.rs:signed_axis_view dot=1
-crates/ui-egui/src/viewport.rs:turn_axis dot=1
 crates/ui-egui/src/viewport.rs:warm_shared_tris triangles=1
 crates/ui-egui/src/viewport_layout.rs:centre_host_camera components=1
 crates/ui-egui/src/viewport_layout.rs:fit_bounds_sized components=1,dot=3
