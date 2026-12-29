@@ -188,7 +188,7 @@ fn on_body<'a, T>(st: &'a ModelState, body: &str, read: impl Fn(&'a ModelBody) -
     if let Some(found) = st.body(body).and_then(&read) {
         return Some(found);
     }
-    let mut others = st.bodies.iter().filter(|b| b.name != body).filter_map(|b| read(b));
+    let mut others = st.bodies.iter().filter(|b| b.name != body).filter_map(read);
     let found = others.next()?;
     others.next().is_none().then_some(found)
 }
