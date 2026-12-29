@@ -17900,33 +17900,35 @@ fn a_flange_beside_a_rounded_inside_corner_is_as_long_as_its_edge() {
 }
 
 /// A flange on the edge of a tab with rounded corners, the tab standing out by less than the bend
-/// takes, is as wide as the tab: past the round the outline turns along the plate's shoulder, and
-/// following that took the bend to the plate's far ends (#43317). The plate is 160 x 29 with a tab
-/// 80 x 1, its corners rounded by 0.5: the bend takes 2 of the tab and what lies under it, rounds and
-/// all, but for slivers of the rounds under 0.1.
+/// takes, stays on the tab's straight edge (#28979 / #43317): past the round the outline turns along
+/// the plate's shoulder, and following that used to take the bend to the plate's far ends. The plate
+/// is 160 x 29 with a tab 80 x 1, its corners rounded by 0.5: the straight tip is 79, and the bend
+/// takes 2 of that with the rounds kept for bend relief.
 #[test]
 fn a_flange_on_a_short_rounded_tab_is_as_wide_as_the_tab() {
     let tab = [[0.0, 0.0], [160.0, 0.0], [160.0, 29.0], [120.0, 29.0], [120.0, 30.0], [40.0, 30.0], [40.0, 29.0], [0.0, 29.0]];
-    let want = 160.0 * 29.0 + 80.0 * (1.0 - 2.0 + 13.0 + 0.75 * PI);
+    let tip = 79.0;
+    let rounds = 2.0 * 0.25 * (1.0 - PI / 4.0);
+    let want = 160.0 * 29.0 + 80.0 - rounds + tip * (11.0 + 0.75 * PI);
     for z in [0.0, 1.0] {
         let [volume, _, length] = flange_between_rounds(&tab, &[("l4.end", 0.5), ("l5.end", 0.5)], [80.0, 30.0, z], "inside");
-        assert!((volume - want).abs() < 0.1 && (length - 80.0).abs() < 1e-6, "face z {z}: {volume} vs {want}, {length} long");
+        assert!((volume - want).abs() < 0.1 && (length - tip).abs() < 1e-6, "face z {z}: {volume} vs {want}, {length} long");
     }
 }
 
-/// Between rounded outside corners a flange is as wide as the plate is where the bend starts, as
-/// before #43317. The corner at (160, 30) is rounded by 5: 2 inside the edge the plate reaches
-/// x = 155 + √(5² - 3²) = 159, so the bend is 139 long, and below that line the round leaves out
-/// 15 - 6 - 12.5 asin 0.6 of the plate. So it is where the outline runs on from a round at a slant of
-/// 3 in 100 to the edge, far under the slant a sharp corner's flange follows: the plate 400 x 60 is cut
-/// off along the line from (240, 60) to (0, 52.8), which is 2 below the edge at x = 240 - 200 / 3.
+/// Beside a rounded outside corner a flange stays on the straight edge (#28979): the corner at
+/// (160, 30) rounded by 5 leaves the edge from x 20 to 155, so the bend is 135 long, and the round
+/// stays whole with bend relief at that end. A shallow slant past the end is still followed: the
+/// plate 400 x 60 is cut off along the line from (240, 60) to (0, 52.8), which is 2 below the edge
+/// at x = 240 − 200 / 3.
 #[test]
-fn a_flange_beside_a_rounded_outside_corner_is_as_wide_as_the_plate_at_the_bend() {
+fn a_flange_beside_a_rounded_outside_corner_stays_on_the_straight_edge() {
     let leg = [[0.0, 0.0], [160.0, 0.0], [160.0, 30.0], [20.0, 30.0], [20.0, 60.0], [0.0, 60.0]];
-    let want = 5120.0 - (9.0 - 12.5 * 0.6_f64.det_asin()) + 139.0 * (13.0 + 0.75 * PI);
+    let plate = 5400.0 - 25.0 * (1.0 - PI / 4.0);
+    let want = plate + 135.0 * (11.0 + 0.75 * PI);
     for z in [0.0, 1.0] {
         let [volume, _, length] = flange_between_rounds(&leg, &[("l2.end", 5.0)], [90.0, 30.0, z], "inside");
-        assert!((volume - want).abs() < 1e-3 && (length - 139.0).abs() < 1e-6, "face z {z}: {volume} vs {want}, {length} long");
+        assert!((volume - want).abs() < 1e-3 && (length - 135.0).abs() < 1e-6, "face z {z}: {volume} vs {want}, {length} long");
     }
     let shallow = [[0.0, 0.0], [400.0, 0.0], [400.0, 60.0], [240.0, 60.0], [0.0, 52.8]];
     for (position, start) in [("inside", 2.0), ("middle", 1.0)] {

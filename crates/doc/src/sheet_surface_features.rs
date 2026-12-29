@@ -1314,14 +1314,16 @@ impl SurfaceSheet {
 
     /// At each end of the edge `a`–`b` (way `d`) of panel `i` where the outline beside it is
     /// round, how far along the edge from that end the outline, followed from the end round the
-    /// corner, first crosses the line `start` mm inside the edge, where the edge's bend starts:
-    /// a bend set in from an edge between rounded corners starts as wide as the plate is there,
-    /// the rounds the blank's outline down to it, and its sides carry on square from there. On a
-    /// hole's edge, the hole's loop is followed (see [`edge_loop`]). The outline is followed only
-    /// while it runs into the panel: where it turns along the edge or back out before the line, the
-    /// end is as far along as it got, which at an inside corner is the edge's own end (#43317).
-    /// `None` at an end beside a straight edge, where the bend starts on the edge, or where the
-    /// outline doesn't cross the line on lines and arcs.
+    /// corner, first crosses the line `start` mm inside the edge, where the edge's bend starts.
+    /// An outside round that meets the bend-start line past the edge end keeps the flange on the
+    /// straight edge (#28979): extending onto the round would cut the corner down, and bend relief
+    /// is cut where the plate runs on through the round instead. A slanted straight side past the
+    /// end is still followed (see the shallow-side case). On a hole's edge, the hole's loop is
+    /// followed (see [`edge_loop`]). The outline is followed only while it runs into the panel:
+    /// where it turns along the edge or back out before the line, the end is as far along as it
+    /// got, which at an inside corner is the edge's own end (#43317). `None` at an end beside a
+    /// straight edge, where the bend starts on the edge, or where the outline doesn't cross the
+    /// line on lines and arcs.
     fn round_ends(&self, i: usize, (a, b, d): (Vec2, Vec2, Vec2), start: f64) -> (Option<f64>, Option<f64>) {
         let Some(panel) = self.sheet.panels.get(i) else { return (None, None) };
         let segs = &edge_loop(&panel.region, a, b).segs;
@@ -1383,13 +1385,20 @@ impl SurfaceSheet {
                 }
                 let hit = meets(s).into_iter().min_by(|x, y| if back { y.0.total_cmp(&x.0) } else { x.0.total_cmp(&y.0) });
                 if let Some((_, p)) = hit {
-                    return along(p);
+                    let s = (p - end).dot(d);
+                    // An outside round past the edge end: keep the flange on the straight edge
+                    // (#28979). Extending onto the round cuts the corner down; bend relief is cut
+                    // where the plate runs on through the round instead.
+                    let past_end = if back { s < -1e-9 } else { s > 1e-9 };
+                    return Some(if past_end { 0.0 } else { s });
                 }
                 // However shallow its slant, a line that runs into the panel is followed to the
                 // bend's start; one that runs along the edge (to 1e-7 mm) or back out is not.
                 let to = s.point_at(if back { 0.0 } else { 1.0 });
                 if depth(to) <= depth(deepest) + 1e-7 {
-                    return along(deepest);
+                    let s = (deepest - end).dot(d);
+                    let past_end = if back { s < -1e-9 } else { s > 1e-9 };
+                    return Some(if past_end { 0.0 } else { s });
                 }
                 deepest = to;
             }
@@ -8149,6 +8158,88 @@ mod tests {
             assert_eq!(s2.bend_infos().len(), 1, "shift={shift:e}: bend lost");
             assert_eq!(refolded2.shell_count(), 1, "shift={shift:e}: shell count");
             assert!(refolded2.validity().is_empty(), "shift={shift:e}: validity {:?}", refolded2.validity());
+        }
+    }
+
+    /// A 300 × 200 plate with R5 outside corners, 2 mm sheet, bend radius 2, K 0.33: an edge flange
+    /// 10 mm high on the bottom straight edge (x 5 … 295) stays on that edge, keeps the corner
+    /// rounds intact, and cuts the rule's rectangular bend relief at both ends, inside and outside
+    /// (#28979). With 10 mm setbacks the wall is 15 … 285 and the reliefs sit at 13 … 15 and
+    /// 285 … 287; without setbacks the same reliefs sit at the edge ends.
+    #[test]
+    fn an_edge_flange_between_rounded_outside_corners_stays_on_the_edge_and_cuts_relief() {
+        use std::f64::consts::{FRAC_PI_2, PI};
+        let (w, h, r, t, bend_r) = (300.0, 200.0, 5.0, 2.0, 2.0);
+        let v = Vec2::new;
+        let line = |a: Vec2, b: Vec2| Seg2::Line { a, b };
+        let arc = |c: Vec2, from: f64, sweep: f64| Seg2::Arc { center: c, radius: r, start: from, sweep };
+        // Counter-clockwise from the bottom edge's left end.
+        let outline = Loop2 {
+            segs: vec![
+                line(v(r, 0.0), v(w - r, 0.0)),
+                arc(v(w - r, r), -FRAC_PI_2, FRAC_PI_2),
+                line(v(w, r), v(w, h - r)),
+                arc(v(w - r, h - r), 0.0, FRAC_PI_2),
+                line(v(w - r, h), v(r, h)),
+                arc(v(r, h - r), FRAC_PI_2, FRAC_PI_2),
+                line(v(0.0, h - r), v(0.0, r)),
+                arc(v(r, r), PI, FRAC_PI_2),
+            ],
+        };
+        let rule = crate::ConvertRule {
+            thickness: t,
+            k_factor: 0.33,
+            bend_radius: bend_r,
+            gap: 0.5,
+            corner_relief: crate::sheet::ReliefShape::Notch,
+            corner_relief_size: 0.0,
+            relief_width: t,
+            relief_depth: t / 2.0,
+            bend_relief: crate::sheet::BendReliefShape::Rectangular,
+        };
+        let round_face = PI * r * t / 2.0;
+        let pick = Vec3::new(w / 2.0, 0.0, t);
+        for (position, setback) in [("inside", 0.0), ("outside", 0.0), ("inside", 10.0)] {
+            let (mut sheet, _) =
+                crate::SurfaceSheet::base("Body1", "R", &rule, cad_values::Plane::XY, Region2 { outer: outline.clone(), holes: vec![] }, &[], 1)
+                    .unwrap_or_else(|e| panic!("{position} setback {setback}: {e}"));
+            let edge = sheet.free_edge_at(pick).unwrap().expect("bottom edge");
+            let ends = FlangeEnds { setback: (setback, setback), extension: (0.0, 0.0) };
+            let run = [(WHOLE_EDGE.0, WHOLE_EDGE.1, 10.0, FRAC_PI_2, false)];
+            let (joints, square) = sheet
+                .flanges_on(edge, &run, bend_r, position, 0.0, ends, HeightFrom::Outer)
+                .unwrap_or_else(|e| panic!("{position} setback {setback}: {e}"));
+            sheet.close_flange_corners(&joints).unwrap();
+            sheet.slant_open_sides(&square).unwrap();
+            let body = sheet.build().unwrap_or_else(|e| panic!("{position} setback {setback}: {e}"));
+            assert!(body.validity().is_empty(), "{position} setback {setback}: {:?}", body.validity());
+            let Joint { a, kind: JointKind::Bend(bend), .. } = &sheet.sheet.joints[joints[0]] else {
+                panic!("{position}: no bend");
+            };
+            let (x0, x1) = (a.origin.x, a.origin.x + a.dir.x * bend.length);
+            let (lo, hi) = (x0.min(x1), x0.max(x1));
+            let want_lo = r + setback;
+            let want_hi = w - r - setback;
+            assert!(
+                (lo - want_lo).abs() < 1e-3 && (hi - want_hi).abs() < 1e-3,
+                "{position} setback {setback}: bend x {lo} .. {hi}, want {want_lo} .. {want_hi}"
+            );
+            for (end, relief) in [(false, bend.relief.0), (true, bend.relief.1)] {
+                let ok = matches!(relief, Relief::Slot { width, .. } if (width - t).abs() < 1e-9);
+                assert!(ok, "{position} setback {setback} end {end}: {relief:?}, want Slot width {t}");
+            }
+            // Each bottom corner round keeps its full cylindrical face (π R t / 2).
+            let cyl: Vec<f64> = (0..body.face_count())
+                .filter(|&i| {
+                    matches!(
+                        solidcraft_kernel::face_surface(&body, i),
+                        Some(solidcraft_kernel::FaceSurface::Cylinder { radius, .. }) if (radius - r).abs() < 1e-6
+                    )
+                })
+                .filter_map(|i| body.face_area(i).ok().flatten())
+                .collect();
+            let whole = cyl.iter().filter(|a| (**a - round_face).abs() < 0.05).count();
+            assert!(whole >= 2, "{position} setback {setback}: want ≥2 full R5 corner faces of {round_face:.3}, got {cyl:?}");
         }
     }
 
