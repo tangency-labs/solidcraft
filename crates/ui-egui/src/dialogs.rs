@@ -281,6 +281,8 @@ const RIB_AXIS_PICKS: Accept = AXES | EDGES | selection::SKETCH_LINES;
 /// What Align's From and To pick: model geometry, planes and the origin, and sketch points and
 /// circles (a frame the bodies follow, #6257).
 const ALIGN_PICKS: Accept = FACES | EDGES | selection::VERTICES | PLANES | selection::ORIGIN | selection::POINTS | CURVES;
+/// What Align's From and To take when components move: no sketch geometry to follow.
+const ALIGN_COMPONENT_PICKS: Accept = FACES | EDGES | selection::VERTICES | PLANES | selection::ORIGIN;
 const HOLE_TYPES: [&str; 3] = ["simple", "counterbore", "countersink"];
 const HOLE_LABELS: [&str; 3] = ["Simple", "Counterbore", "Countersink"];
 
@@ -1130,6 +1132,10 @@ pub struct Dialog {
     /// A pattern's (or Align's) objects of each Object Type not shown now, by its index in the
     /// Object Type row, restored when it is chosen again.
     pub(crate) other_objects: [Vec<Sel>; 4],
+    /// Align's rows: what [`align_facts`] last answered, and for which picks and values.
+    align_facts: Option<(String, Option<&'static str>, bool)>,
+    /// Match, axes and angle of Align as its Object Type last followed them.
+    align_followed: Option<([bool; 3], [bool; 3], String)>,
     /// The placements a pattern's or Mirror's body objects make up whole, for its offer to take
     /// those components instead ([`crate::pattern_components`]).
     pub(crate) whole_components: Option<crate::pattern_components::WholeCache>,
@@ -1596,15 +1602,26 @@ fn tracks_profile_selection(kind: &Kind) -> bool {
 }
 
 impl Dialog {
-    /// The command this dialog runs, whose icon and label its header shows.
     /// An Edit Feature form with a method chosen in its Type row (#30164): its rows take the
     /// picks, and keep what they saved, rather than the picks choosing the method again.
     fn rows_take_picks(&self) -> bool {
         self.editing.is_some() && self.auto.as_ref().is_some_and(auto::Auto::method_asked)
     }
 
+    /// The command this dialog runs. Its header shows [`Self::started_as`]'s icon and label.
     pub(crate) fn command(&self) -> Option<&'static str> {
         dense::command(&self.kind)
+    }
+
+    /// The command this dialog was started as, which its title, its place beside the navigation
+    /// bar and its toolbar button follow. Align runs `occurrence.align` once its picks or Object
+    /// Type say Components ([`Self::command`]), and stays the Align the user opened.
+    pub(crate) fn started_as(&self) -> Option<&'static str> {
+        match self.kind {
+            Kind::Align { .. } if self.extra.contains_key(ALIGN_FROM_ASSEMBLE) => Some("occurrence.align"),
+            Kind::Align { .. } => Some("solid.align"),
+            _ => self.command(),
+        }
     }
 
     /// The value box that has, or last had, the keyboard.
@@ -1668,6 +1685,8 @@ impl Dialog {
             chain_applied,
             align_matches: None,
             other_objects: Default::default(),
+            align_facts: None,
+            align_followed: None,
             whole_components: None,
             skipped_pattern_slots: Vec::new(),
             skipped_pattern_members: Vec::new(),
@@ -1900,9 +1919,10 @@ impl Dialog {
                 let components = id == "occurrence.align" || s.selection.iter().any(|x| matches!(x, Sel::Occurrence { .. }));
                 // Anything selected first becomes the Components pick, as for Align from the model.
                 let picked = !s.selection.is_empty();
-                let objects_tip = crate::dialogs_align::objects_tip(components);
+                let follows = !components && app.preferences.align_from_moves_component && !s.assembling();
+                let objects_tip = crate::dialogs_align::objects_tip(components, follows);
                 // Bodies also take sketch points and circles: a frame the bodies follow (#6257).
-                let picks = if components { FACES | EDGES | selection::VERTICES | PLANES | selection::ORIGIN } else { ALIGN_PICKS };
+                let picks = if components { ALIGN_COMPONENT_PICKS } else { ALIGN_PICKS };
                 // From the Assemble Mode tab the picks are the model's own faces, edges and corners,
                 // so a click on a face takes the face (flush and facing), not a snap point near it.
                 let picks = if id == "occurrence.align" { picks } else { picks | selection::SNAP_POINTS };
@@ -1919,6 +1939,16 @@ impl Dialog {
                         SelInput::new("To", picks, false),
                     ],
                 );
+                if id == "occurrence.align" {
+                    d.extra.insert(ALIGN_FROM_ASSEMBLE.into(), json!(true));
+                }
+                if app.preferences.align_from_moves_component {
+                    d.extra.insert(ALIGN_INNERMOST.into(), json!(true));
+                }
+                // Opened for components: the From pick does not change the type.
+                if components {
+                    d.extra.insert(ALIGN_TYPE_SET.into(), json!(true));
+                }
                 if components && !picked {
                     d.active = 1;
                 }
@@ -2346,9 +2376,9 @@ impl Dialog {
             if matches!(d.kind, Kind::Align { components: true, .. }) || matches!(&d.kind, Kind::ScanAlign(f) if f.target_cloud.is_none()) {
                 let occ = match sel {
                     Sel::Occurrence { path } if !path.is_empty() => Some(Sel::Occurrence { path: path.clone() }),
-                    Sel::Body { name } => occurrence_path_of_body(s, name).map(|path| Sel::Occurrence { path }),
+                    Sel::Body { name } => d.component_path_of_body(s, name).map(|path| Sel::Occurrence { path }),
                     Sel::Face { body, .. } | Sel::Edge { body, .. } | Sel::Vertex { body, .. } => {
-                        occurrence_path_of_body(s, body).map(|path| Sel::Occurrence { path })
+                        d.component_path_of_body(s, body).map(|path| Sel::Occurrence { path })
                     }
                     _ => None,
                 };
@@ -2535,6 +2565,8 @@ impl Dialog {
             }
         }
         Self::take_component_bodies(app, &mut d);
+        // A face selected before Align opened is its From pick.
+        d.follow_align_from(s);
         crate::sketch_modify_ui::take_drawn_points(app, &mut d, &preselection);
         crate::cut_face::refuse_selected(&mut d, &preselection);
         // A primitive goes where a face or vertex is picked, standing on a planar face. The Box,
@@ -3191,6 +3223,18 @@ impl Dialog {
         self.active == 0 && matches!(self.kind, Kind::Loft { .. })
     }
 
+    /// The component a body pick stands for in this dialog. Align takes the innermost component
+    /// that owns the body (the Extruder inside the Toolhead, not the Toolhead): a click on a part
+    /// is the part to move. Others, Align in Assemble Mode or with `align_from_moves_component` off, take the
+    /// placement under the active component ([`occurrence_path_of_body`]).
+    pub(crate) fn component_path_of_body(&self, s: &Session, body: &str) -> Option<Vec<u64>> {
+        component_path_in(self.aligns_innermost(s), s, body)
+    }
+
+    fn aligns_innermost(&self, s: &Session) -> bool {
+        matches!(self.kind, Kind::Align { .. }) && !s.assembling() && self.extra.contains_key(ALIGN_INNERMOST)
+    }
+
     /// Does the active input pick component occurrences rather than bodies?
     pub(crate) fn takes_components(&self) -> bool {
         self.active == 0
@@ -3440,7 +3484,7 @@ impl Dialog {
         let inp = self.active_input()?;
         if self.takes_components() {
             return match h {
-                Hit::Face { body, .. } => occurrence_path_of_body(s, body).map(|path| Sel::Occurrence { path }),
+                Hit::Face { body, .. } => self.component_path_of_body(s, body).map(|path| Sel::Occurrence { path }),
                 _ => None,
             };
         }
@@ -4044,6 +4088,39 @@ impl Dialog {
             crate::primitive_placement::picked(s, cmd, at, &mut self.extra, picked);
         }
         crate::dialogs_assembly::resolve_alignment_order(s, self, None);
+        self.follow_align_from(s);
+    }
+
+    /// [`Self::follow_align_from`] when Align's Match, Cumulative snap, axes or angle changed, or what was
+    /// picked to move was cleared: they decide with the picks, and the rows change them without one. The first
+    /// call only notes them: the type is as the dialog opened with it.
+    pub(crate) fn follow_align_values(&mut self, s: &Session) {
+        let Kind::Align { axes, angle, .. } = &self.kind else { return };
+        let picked = self.inputs.first().is_some_and(|i| !i.items.is_empty());
+        let now = ([crate::dialogs_align::frames::enabled(self), self.align_matches.is_some(), picked], *axes, angle.clone());
+        if self.align_followed.as_ref() == Some(&now) {
+            return;
+        }
+        if self.align_followed.replace(now).is_some() {
+            self.follow_align_from(s);
+        }
+    }
+
+    /// Align with nothing picked to move: Object Type follows the From and To picks, so the
+    /// window says what will move, and From and To then take only what that type can align by.
+    fn follow_align_from(&mut self, s: &Session) {
+        let Some(auto) = align_auto(s, self) else { return };
+        let component = auto.is_some();
+        let Kind::Align { components, .. } = &mut self.kind else { return };
+        if *components == component {
+            return;
+        }
+        *components = component;
+        if let Some(inp) = self.inputs.first_mut() {
+            inp.label = if component { "Components" } else { "Bodies" };
+            inp.tip = Some(crate::dialogs_align::objects_tip(component, !component));
+        }
+        narrow_align_picks(self, component);
     }
 
     /// Thread's faces turn grouped, so faces add up: a box with the add key (Ctrl/Shift), or an
@@ -4201,6 +4278,7 @@ impl Dialog {
         if add {
             self.group_thread_faces(s);
         }
+        let innermost = self.aligns_innermost(s);
         let Some(inp) = self.inputs.get_mut(self.active) else { return };
         if !add {
             inp.items.clear();
@@ -4217,7 +4295,7 @@ impl Dialog {
             if takes_components {
                 let occ = match x {
                     Sel::Occurrence { path } if !path.is_empty() => Some(Sel::Occurrence { path }),
-                    Sel::Body { name } => occurrence_path_of_body(s, &name).map(|path| Sel::Occurrence { path }),
+                    Sel::Body { name } => component_path_in(innermost, s, &name).map(|path| Sel::Occurrence { path }),
                     _ => None,
                 };
                 if let Some(occ) = occ {
@@ -5928,16 +6006,26 @@ fn object_type_row(d: &mut Dialog, host: &mut impl tool_body::ToolBody, s: &Sess
 }
 
 fn align_object_type_row(d: &mut Dialog, host: &mut impl tool_body::ToolBody) {
-    let Kind::Align { components, .. } = &mut d.kind else { return };
-    let Some(inp) = d.inputs.first_mut() else { return };
+    let Kind::Align { components, .. } = &d.kind else { return };
     let cur = usize::from(*components);
     let mut ty = cur;
     tool_body::render(host, [crate::tool_form::Field::choice("align_obj", "Object Type", &mut ty, &["Bodies", "Components"])]);
     if ty != cur {
-        *components = ty == 1;
+        set_align_object(d, ty == 1);
+    }
+}
+
+/// Object Type set by hand: it stays, whatever is picked from then on.
+pub(crate) fn set_align_object(d: &mut Dialog, component: bool) {
+    let Kind::Align { components, .. } = &mut d.kind else { return };
+    let Some(inp) = d.inputs.first_mut() else { return };
+    let (cur, ty) = (usize::from(*components), usize::from(component));
+    d.extra.insert(ALIGN_TYPE_SET.into(), json!(true));
+    if ty != cur {
+        *components = component;
         inp.label = if *components { "Components" } else { "Bodies" };
         inp.accept = if *components { BODIES } else { selection::BODY_OR_FEATURE };
-        inp.tip = Some(crate::dialogs_align::objects_tip(*components));
+        inp.tip = Some(crate::dialogs_align::objects_tip(*components, false));
         let back = d.other_objects.get_mut(ty).map(std::mem::take).unwrap_or_default();
         let items = std::mem::replace(&mut inp.items, back);
         if let Some(slot) = d.other_objects.get_mut(cur) {
@@ -5945,7 +6033,103 @@ fn align_object_type_row(d: &mut Dialog, host: &mut impl tool_body::ToolBody) {
         }
         d.active = 1;
         d.error = None;
+        if !component && d.extra.contains_key(ALIGN_NARROWED) {
+            narrow_align_picks(d, false);
+        }
     }
+}
+
+/// From and To take what components align by (`narrow`), or again all that bodies do. Matching
+/// frames adds its own picks to both, as Cumulative snap does; Match's two U picks are left alone.
+fn narrow_align_picks(d: &mut Dialog, narrow: bool) {
+    let datum = if d.align_matches.is_some() { selection::AXES | selection::CONSTRUCTION_POINTS } else { 0 };
+    let picks = if narrow { ALIGN_COMPONENT_PICKS } else { ALIGN_PICKS } | selection::SNAP_POINTS | datum;
+    for inp in d.inputs.iter_mut().skip(1).take(2) {
+        inp.accept = picks;
+    }
+    if crate::dialogs_align::frames::enabled(d) {
+        crate::dialogs_align::frames::configure(d, true);
+    }
+    if narrow {
+        d.extra.insert(ALIGN_NARROWED.into(), json!(true));
+    } else {
+        d.extra.remove(ALIGN_NARROWED);
+    }
+}
+
+/// `extra` keys of Align: the innermost-component preference as it opened, an Object Type the
+/// user or the command set, From and To narrowed to what components take, and a window opened by
+/// Assemble Mode's Align.
+const ALIGN_INNERMOST: &str = "align_innermost";
+const ALIGN_TYPE_SET: &str = "align_type_set";
+const ALIGN_NARROWED: &str = "align_narrowed";
+const ALIGN_FROM_ASSEMBLE: &str = "align_from_assemble";
+
+/// The component a body is in, to its innermost, when that sits deeper than the active one:
+/// `None` for the active component's own bodies and for bodies outside it.
+pub(crate) fn deeper_placement(s: &Session, body: &str) -> Option<Vec<u64>> {
+    let path = body_placement_path(s, body)?;
+    let active = if s.active_component == 0 {
+        Vec::new()
+    } else {
+        s.active_occurrence_path
+            .clone()
+            .filter(|p| s.occurrence_placement(p).is_ok_and(|x| x.component == s.active_component))
+            .unwrap_or_else(|| s.doc.first_path(s.active_component))
+    };
+    (path.len() > active.len() && path.starts_with(&active)).then_some(path)
+}
+
+/// What Align decides from its picks while nothing is picked to move and Object Type was not set
+/// by hand: `None` when it decides nothing (the type stands), `Some(None)` to move the body the
+/// From pick is on, `Some(Some(path))` to move that component. It is a component only when it is
+/// deeper than the active one, does not hold the To pick, can move on its own (not grounded,
+/// mirrored, kept by a link or held in a rigid group), and the picks and values are ones a
+/// component takes. Matching frames, a component takes every target, axis choice and angle, and a
+/// From pick that is on no body (a component's own frame) decides nothing. Cumulative snap moves the body:
+/// it holds the parts to move from its first match on, and takes fewer components than bodies.
+pub(crate) fn align_auto(s: &Session, d: &Dialog) -> Option<Option<Vec<u64>>> {
+    let Kind::Align { axes, angle, .. } = &d.kind else { return None };
+    if !d.extra.contains_key(ALIGN_INNERMOST)
+        || d.extra.contains_key(ALIGN_TYPE_SET)
+        || s.assembling()
+        || d.inputs.first().is_some_and(|i| !i.items.is_empty())
+    {
+        return None;
+    }
+    let pick = |i: usize| d.inputs.get(i).and_then(|input| input.items.first());
+    let on_body = |sel: &Sel| match sel {
+        Sel::Face { body, .. } | Sel::Edge { body, .. } | Sel::Vertex { body, .. } if !body.is_empty() => Some(body.clone()),
+        _ => None,
+    };
+    let matching = crate::dialogs_align::frames::enabled(d);
+    if matching && pick(1).is_some_and(|from| on_body(from).is_none()) {
+        return None;
+    }
+    if d.align_matches.is_some() {
+        return Some(None);
+    }
+    let component = || {
+        let path = deeper_placement(s, &on_body(pick(1)?)?)?;
+        let id = *path.last()?;
+        let free = s.doc.occurrences.iter().any(|o| o.id == id && !o.grounded)
+            && s.doc.link_keeping_occurrence(id).is_none()
+            && s.held_by_rigid_group(id).is_none()
+            && !s.doc.assembly.mirrors.iter().any(|m| m.occurrence == id);
+        let target = pick(2);
+        let takes = match target {
+            _ if matching => true,
+            None | Some(Sel::Face { .. } | Sel::Edge { .. } | Sel::Vertex { .. } | Sel::Plane { .. }) => true,
+            Some(Sel::ConstructionPoint { name, .. }) => s.origin_point(name).is_some(),
+            _ => false,
+        };
+        let target_path = target.and_then(on_body).and_then(|b| body_placement_path(s, &b));
+        let target_path = target_path.or_else(|| target.filter(|_| matching).and_then(|t| crate::dialogs_align::frames::owner(s, t)));
+        let holds_target = target_path.is_some_and(|t| t.starts_with(&path));
+        let plain = *axes == [true; 3] && angle.trim().is_empty();
+        (free && takes && !holds_target && (matching || plain)).then_some(path)
+    };
+    Some(component())
 }
 
 /// Rows above the selection inputs: the pattern type and object type, the Hole placement (one
@@ -6176,6 +6360,37 @@ pub(crate) fn occurrence_path_of_body(s: &Session, body: &str) -> Option<Vec<u64
     (!path.is_empty()).then_some(path)
 }
 
+/// [`Dialog::component_path_of_body`]: the innermost component (`innermost`), else the placement
+/// under the active one.
+fn component_path_in(innermost: bool, s: &Session, body: &str) -> Option<Vec<u64>> {
+    if innermost { body_placement_path(s, body) } else { occurrence_path_of_body(s, body) }
+}
+
+/// Why Align's Flip has no effect (a message id), and whether its components move a shared placement. The
+/// rows ask every frame and both answers resolve the picked bodies' placements, so they are kept
+/// until the design, the active component, the picks or a value changes.
+pub(crate) fn align_facts(app: &SolveApp, d: &mut Dialog) -> (Option<&'static str>, bool) {
+    let Kind::Align { flip, components, axes, angle } = &d.kind else { return (None, false) };
+    let s = &app.session;
+    let picks: Vec<&Vec<Sel>> = d.inputs.iter().map(|i| &i.items).collect();
+    let key = format!("{:?}", (measured_design(s), s.active_component, &s.active_occurrence_path, picks, (flip, components, axes, angle), &d.extra));
+    if let Some((cached, blocked, shared)) = &d.align_facts
+        && *cached == key
+    {
+        return (*blocked, *shared);
+    }
+    let blocked = crate::dialogs_align::flip_blocked(app, d);
+    let shared = *components && align_moves_shared_picks(app, d);
+    d.align_facts = Some((key, blocked, shared));
+    (blocked, shared)
+}
+
+/// Whether Align's Components picks move a placement that other copies of a subassembly share,
+/// the component the From pick decides on included.
+pub(crate) fn align_moves_shared_picks(app: &SolveApp, d: &Dialog) -> bool {
+    align_components(app, d).is_ok_and(|paths| paths.iter().any(|path| app.session.occurrence_shared(path)))
+}
+
 /// The full placement path of the component a body is in, to its innermost component: `None`
 /// for a body at the design's root. A component pick keeps only part of it
 /// ([`occurrence_path_of_body`]).
@@ -6273,11 +6488,20 @@ pub(crate) fn align_components(app: &SolveApp, d: &Dialog) -> Result<Vec<Vec<u64
         Some(Sel::Face { body, .. } | Sel::Edge { body, .. } | Sel::Vertex { body, .. }) if !body.is_empty() => Some(body.clone()),
         _ => None,
     };
-    let mut paths = occurrence_paths(s, sels(d, 0));
+    let innermost = d.aligns_innermost(s);
+    // A body handed over to Components is its innermost component.
+    let picked: Vec<Sel> = sels(d, 0)
+        .iter()
+        .map(|item| match item {
+            Sel::Body { name } if innermost => body_placement_path(s, name).map_or_else(|| item.clone(), |path| Sel::Occurrence { path }),
+            other => other.clone(),
+        })
+        .collect();
+    let mut paths = occurrence_paths(s, &picked);
     let matching = crate::dialogs_align::frames::enabled(d);
     if matching
         && paths.is_empty()
-        && let Some(path) = sels(d, 1).first().and_then(|pick| crate::dialogs_align::frames::owner(app, pick))
+        && let Some(path) = sels(d, 1).first().and_then(|pick| crate::dialogs_align::frames::owner(s, pick))
         && !path.is_empty()
     {
         paths.push(path);
@@ -6288,13 +6512,16 @@ pub(crate) fn align_components(app: &SolveApp, d: &Dialog) -> Result<Vec<Vec<u64
         // Subassembly or Local joint a part inside a free subassembly, not the subassembly.
         let path = if s.assembling() {
             crate::occurrence_drag::scoped_placement_of(app, &body).ok().map(|(path, _)| path)
+        } else if innermost {
+            // The innermost component that owns the From pick: the Extruder, not the Toolhead around it.
+            deeper_placement(s, &body)
         } else {
             crate::occurrence_drag::placement_of(app, &body)
         };
         paths.push(path.ok_or_else(|| tr!("ui.align_faces_not_a_part").to_string())?);
     }
     if matching
-        && let Some(path) = sels(d, 2).first().and_then(|pick| crate::dialogs_align::frames::owner(app, pick))
+        && let Some(path) = sels(d, 2).first().and_then(|pick| crate::dialogs_align::frames::owner(s, pick))
         && paths.iter().any(|m| path.starts_with(m))
     {
         return Err(tr!("ui.align_faces_same_part").into());
@@ -8886,7 +9113,7 @@ pub(crate) fn action_labels(kind: &Kind) -> (&'static str, &'static str) {
 /// The key a tool dialog's place beside the navigation bar is kept under in `dialog_dock`: its
 /// command (`solid.extrude`), else its title.
 fn bar_dock_key(d: &Dialog) -> &'static str {
-    if press_pull_extrude(d) { "solid.press_pull" } else { d.command().unwrap_or(title_of(d)) }
+    if press_pull_extrude(d) { "solid.press_pull" } else { d.started_as().unwrap_or(title_of(d)) }
 }
 
 /// A tool dialog docked beside the navigation bar ([`bar_docked`]).
@@ -9267,7 +9494,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     let spec = if press_pull_extrude(&d) {
         solidcraft_engine_app::find_command("solid.press_pull")
     } else {
-        dense::command(&d.kind).and_then(solidcraft_engine::find_command)
+        d.started_as().and_then(solidcraft_engine::find_command)
     };
     let icon = spec.as_ref().map_or("", |s| s.icon);
     let label = spec.as_ref().map_or(heading.as_str(), |s| tr(s.label));

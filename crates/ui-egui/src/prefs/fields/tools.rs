@@ -8,6 +8,11 @@
 macro_rules! tools_preferences {
     ($next:ident $(, $rest:ident)* ; $($fields:tt)*) => {
         $next! { $($rest),* ; $($fields)*
+            /// Align takes the innermost component that owns the body picked, and with nothing picked
+            /// to move, a From pick on a body inside a component moves that component. Off: the From
+            /// pick moves the body, and a Components pick takes the component under the active one,
+            /// as before.
+            align_from_moves_component: bool = true, PAGE_TOOLS => check_id("prefs.align_from_moves_component");
             /// Feature windows choose Join, New Body or Cut from what their material touches (`op_auto`,
             /// #6901). Off: they keep the operation they open with (Extrude its own Join or Cut), as before.
             auto_operation: bool = true, PAGE_TOOLS => check_id("prefs.auto_operation");

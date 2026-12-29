@@ -3545,7 +3545,7 @@ pub(crate) fn end_running_command(app: &mut SolveApp, id: &str) -> bool {
         app.tool = None;
         return true;
     }
-    if app.dialog.as_ref().and_then(|d| d.command()) == Some(id) {
+    if app.dialog.as_ref().and_then(|d| d.started_as()) == Some(id) {
         crate::dialogs::cancel(app);
         return true;
     }

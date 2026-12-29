@@ -415,7 +415,8 @@ fn set_flip(h: &mut Harness, on: bool) {
 /// Applies the dialog's command and gives `body`'s bounds after it.
 fn apply_and_bound(h: &mut Harness, body: &str) -> (serde_json::Value, [Vec3; 2]) {
     let (cmd, p) = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap().remove(0);
-    assert_eq!(cmd, "solid.align");
+    // A From pick alone on a body in a component moves the component.
+    assert_eq!(cmd, if p.get("paths").is_some() { "occurrence.align" } else { "solid.align" });
     h.app.run(&cmd, p.clone()).unwrap();
     let st = crate::open_meshing::session_world(&h.app.session);
     let b = st.body(body).unwrap().mesh().bounds();
@@ -756,7 +757,7 @@ fn a_hole_edge_onto_a_bore_edge_on_another_component_lands_concentric_and_coaxia
         pick_edge(&mut h, 1, rim(hole, 10.0));
         pick_edge(&mut h, 2, rim(bore, 10.0));
         let (p, _) = apply_and_bound(&mut h, "Cover");
-        assert_eq!(p["bodies"], json!(["Cover"]), "{p}");
+        assert!(p["paths"].is_array(), "the Cover's component moves: {p}");
         assert_eq!(p["to"]["snap"], json!("circle_center"), "{p}");
         let why = format!("tilt {tilt} flip {flip}: {p}");
         let (centre, axis) = bore;
@@ -954,6 +955,53 @@ fn the_eased_move_ends_exactly_at_the_computed_placement() {
     assert!(casts.len() == 1 && casts[0].center().dist(Vec3::new(45.0, 20.0, 13.0)) < 1e-6, "{casts:?}");
     let moved = solidcraft_engine::doc::apply_point(&want, Vec3::new(100.0, 20.0, 0.0));
     assert!(moved.dist(Vec3::new(45.0, 20.0, 10.0)) < 1e-9, "the peg's base onto the hole's rim: {moved:?}");
+}
+
+/// A component glides to its place too: the From pick turns Align to Components by itself, and the
+/// part used to jump there from then on. It is shown on the way, then exactly where the command puts it.
+#[test]
+fn a_component_glides_to_its_place_too() {
+    let mut h = Harness::new();
+    let comp = h.app.run("component.create", json!({"name": "Extrusion"})).unwrap()["component"].as_u64().unwrap();
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 60, "body_name": "Beam"})).unwrap();
+    h.app.run("component.activate", json!({"component": "root"})).unwrap();
+    h.app.run("occurrence.copy", json!({"component": comp, "translate": [40, 0, 0]})).unwrap();
+    h.settle();
+    h.app.start("solid.align");
+    h.frames(2);
+    for (input, at) in [(1, Vec3::new(45.0, 5.0, 0.0)), (2, Vec3::new(10.0, 5.0, 30.0))] {
+        let face = crate::dialogs::face_sel(&h.app.session, at).unwrap();
+        let d = h.app.dialog.as_mut().unwrap();
+        d.active = input;
+        d.pick(&h.app.session, face);
+    }
+    let (mut on_the_way, mut settled) = (None, None);
+    for _ in 0..500 {
+        h.frames(1);
+        let (easing, pose) = h.app.preview.align_ease();
+        if easing && on_the_way.is_none() {
+            // The move has just begun: draw one frame with the clock held at its start, so a machine
+            // slower than the move itself draws it on the way too.
+            crate::test_support::skip_wall_clock(-60_000.0);
+            h.frames(1);
+            crate::test_support::skip_wall_clock(60_000.0);
+            on_the_way = h.app.preview.align_ease().1;
+        } else if !easing && pose.is_some() && !h.app.preview.busy {
+            settled = pose;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let commands = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    assert_eq!(commands[0].0, "occurrence.align", "the From pick moves its component: {}", commands[0].1);
+    let mut p = h.app.session.preview(&commands).unwrap();
+    let want = crate::dialogs_align::world_motion(&h.app.session, &p, &commands).expect("a component align's motion");
+    let on_the_way = on_the_way.expect("the component glides");
+    assert!(!crate::dialogs_align::near_pose(&on_the_way, &want), "shown on the way, not only at its place: {on_the_way:?}");
+    assert_eq!(settled, Some(want), "shown exactly where the command puts it");
+    // Something that ends up elsewhere than the reply says (a joint put it back) has no one move to ease.
+    p.replies[0]["world_transform"] = json!(solidcraft_engine::doc::rigid(Vec3::new(0.0, 0.0, 7.0), Vec3::ZERO, Vec3::Z, 0.0));
+    assert_eq!(crate::dialogs_align::world_motion(&h.app.session, &p, &commands), None);
 }
 
 /// A click on a face's centre, where its snap point wakes, picks the face for Align's From and

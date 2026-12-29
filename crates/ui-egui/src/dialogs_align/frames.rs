@@ -18,8 +18,7 @@ pub(crate) fn picking(d: &Dialog) -> bool {
 
 /// Keep the ownership of a Browser pick until after the moving paths
 /// have been determined. Converting a frame to world coordinates loses it.
-pub(crate) fn owner(app: &SolveApp, pick: &Sel) -> Option<Vec<u64>> {
-    let s = &app.session;
+pub(crate) fn owner(s: &solidcraft_engine::Session, pick: &Sel) -> Option<Vec<u64>> {
     match pick {
         Sel::Occurrence { path } => Some(path.clone()),
         Sel::JointOrigin { name } => {

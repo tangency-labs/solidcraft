@@ -24,9 +24,17 @@ pub(crate) fn command(app: &SolveApp, d: &Dialog) -> Result<(&'static str, Value
         _ => None,
     };
     let picked = sels(d, 0);
+    // Nothing picked to move: the From pick decides, between the body it is on and its innermost
+    // component (`dialogs::align_auto`). Picking in Bodies or Components, or setting Object Type,
+    // overrides it.
+    let auto = crate::dialogs::align_auto(s, d);
+    let components = &auto.as_ref().map_or(*components, Option::is_some);
     let mut moved = Vec::new();
     let mut p = if *components {
-        let paths = crate::dialogs::align_components(app, d)?;
+        let paths = match auto.flatten() {
+            Some(path) => vec![path],
+            None => crate::dialogs::align_components(app, d)?,
+        };
         json!({"paths": paths, "flip": flip})
     } else {
         let mut p = json!({"flip": flip});
@@ -214,9 +222,14 @@ fn faces_a_way(p: &Value, key: &str) -> bool {
         || matches!(p.get(key).and_then(|v| v.get("snap")).and_then(Value::as_str), Some("face_center" | "circle_center"))
 }
 
-/// The Bodies or Components input's tooltip: what moves when it is left empty.
-pub(crate) fn objects_tip(components: bool) -> &'static str {
-    if components { "dialog.align_components_tip" } else { "dialog.align_objects_tip" }
+/// The Bodies or Components input's tooltip: what moves when it is left empty. While Bodies `follows` the
+/// From pick, that is the component the pick is in or the body it is on (`dialogs::align_auto`).
+pub(crate) fn objects_tip(components: bool, follows: bool) -> &'static str {
+    match (components, follows) {
+        (true, _) => "dialog.align_components_tip",
+        (false, true) => "dialog.align_moves_tip",
+        (false, false) => "dialog.align_objects_tip",
+    }
 }
 
 /// Why Flip has no effect, as a message id: it needs one side that faces a way. `None` while
@@ -393,12 +406,16 @@ pub(crate) fn picked_both(app: &SolveApp) -> bool {
         && app.dialog.as_ref().filter(|d| matches!(d.kind, Kind::Align { .. })).is_some_and(|d| !sels(d, 1).is_empty() && !sels(d, 2).is_empty())
 }
 
-/// The move a previewed `solid.align` (`cmds`, run on `s` into `p`) makes of its bodies in the
+/// The move a previewed Align (`cmds`, run on `s` into `p`) makes of its parts in the world. For
+/// `occurrence.align`, the reply's own ([`occurrence_motion`]). For `solid.align`, of its bodies in the
 /// world: the feature's own ([`solidcraft_engine::doc::align_motion`]) taken out of the bodies'
 /// frame. `None` for other commands.
 pub(crate) fn world_motion(s: &Session, p: &solidcraft_engine::Preview, cmds: &[(String, Value)]) -> Option<Mat> {
     use solidcraft_engine::doc::{align_motion, mat_inverse, mat_mul};
     let [(command, params)] = cmds else { return None };
+    if command == "occurrence.align" {
+        return occurrence_motion(s, p);
+    }
     if command != "solid.align" {
         return None;
     }
@@ -439,6 +456,29 @@ pub(crate) fn world_motion(s: &Session, p: &solidcraft_engine::Preview, cmds: &[
         return None;
     }
     Some(mat_mul(&mat_mul(&frame, &local), &mat_inverse(&frame)?))
+}
+
+/// The move a previewed `occurrence.align` makes of its components in the world, when every body the
+/// preview shows moved makes that same move. `None` when a joint put a component back, or when
+/// something else moves another way (a shared component's other copies, a jointed part): there is no
+/// one move to ease.
+fn occurrence_motion(s: &Session, p: &solidcraft_engine::Preview) -> Option<Mat> {
+    use solidcraft_engine::doc::mat_mul;
+    let motion: Mat = serde_json::from_value(p.replies.first()?.get("world_transform")?.clone()).ok()?;
+    let before = s.placed_document().body_frames_with_source(&s.model.state());
+    let after = p.shown_doc.body_frames_with_source(&p.model.state());
+    let after: std::collections::HashMap<&str, &Mat> = after.iter().map(|(world, .., frame)| (world.as_str(), frame)).collect();
+    let mut moves = false;
+    for (world, .., frame) in &before {
+        let now = after.get(world.as_str()).copied()?;
+        if !near_pose(now, frame) {
+            if !near_pose(now, &mat_mul(&motion, frame)) {
+                return None;
+            }
+            moves = true;
+        }
+    }
+    moves.then_some(motion)
 }
 
 /// The part of the way from move `from` to move `to` (both in the world) that Align's eased move
