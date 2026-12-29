@@ -1255,7 +1255,7 @@ impl<'a> Tr<'a> {
         let (a, b) = (self.ruled_curve(seq, c1, x)?, self.ruled_curve(seq, c2, x)?);
         let made = solidcore_ops::surface::ruled(&a, &b, dirflg == 1).map_err(|e| format!("entity {seq}: ruled surface not made: {e}"))?;
         let face = made.faces.first().ok_or_else(|| format!("entity {seq}: ruled surface not made"))?;
-        Net::of_record(face.nurbs.as_ref().unwrap_or(&face.surface)).ok_or_else(|| format!("entity {seq}: ruled surface not made"))
+        Net::of_record(face.nurbs.as_deref().unwrap_or(&face.surface)).ok_or_else(|| format!("entity {seq}: ruled surface not made"))
     }
 
     /// A curve of a ruled surface as solidcore's record curve: a line (110) or a B-spline (126).

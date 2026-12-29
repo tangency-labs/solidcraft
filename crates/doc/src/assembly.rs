@@ -824,6 +824,41 @@ pub fn is_direction(v: [f64; 3]) -> bool {
     v.iter().all(|x| x.is_finite()) && v.iter().any(|x| *x != 0.0)
 }
 
+/// One piece of a feature's world geometry moved by `m`.
+fn map_geometry(m: &Mat, g: crate::walk::GeoItemMut<'_>) {
+    use crate::feature_geometry::Geo;
+    match g {
+        Geo::Pick(p) | Geo::Pos(p) => *p = apply_point(m, *p),
+        Geo::Dir(v) => *v = apply_vector(m, *v),
+        Geo::Plane(p) => map_plane_ref(m, p),
+        Geo::Construct(r) => map_geo_ref(m, r),
+        Geo::Placement(e) => map_point_expr(m, e),
+        Geo::DirExpr(d) => map_dir_expr(m, d),
+        // An Emboss cylinder is picked in its component's frame (`EmbossFace`).
+        Geo::Pinned(_) | Geo::Profiles(..) => {}
+    }
+}
+
+impl crate::AxisRef {
+    /// Map the axis's world geometry by `m`, as [`FeatureKind::transform_geometry`] maps that of
+    /// a Revolve which has it: the pick of an edge or face, the origin and direction of a stated
+    /// line. A sketch's line or axis, a construction axis and X, Y or Z are the component's own.
+    pub fn transform_geometry(&mut self, m: &Mat) {
+        use crate::walk::Walk;
+        self.walk_geometry_mut(&mut |g| map_geometry(m, g));
+    }
+}
+
+impl crate::forms::Pipe {
+    /// Map the record's world geometry by `m`, as [`FeatureKind::transform_geometry`] maps that
+    /// of the Form which has it: the picks of its source's edges and its revolve axis's
+    /// geometry.
+    pub fn transform_geometry(&mut self, m: &Mat) {
+        use crate::walk::Walk;
+        self.walk_geometry_mut(&mut |g| map_geometry(m, g));
+    }
+}
+
 impl FeatureKind {
     /// Whether this is a Surface Chamfer by two sizes that chooses their surfaces by its "up".
     pub fn chamfers_by_up(&self) -> bool {
@@ -854,6 +889,7 @@ impl FeatureKind {
                 | FeatureKind::SurfaceOffset { picks_on_bodies: true, .. }
                 | FeatureKind::SurfaceRuled { picks_on_bodies: true, .. }
                 | FeatureKind::SurfaceUntrim { picks_on_bodies: true, .. }
+                | FeatureKind::Thicken { varying: Some(_), .. }
         ) || self.edits_in_body_frame()
     }
 
@@ -890,7 +926,7 @@ impl FeatureKind {
             FeatureKind::Split { body, tool, .. } => std::iter::once(body.as_ref()).chain(tool.iter().map(|t| t.body.as_ref())).collect(),
             FeatureKind::SurfaceFillet { a, b, .. } | FeatureKind::SurfaceChamfer { a, b, .. } => vec![a.body.as_ref(), b.body.as_ref()],
             FeatureKind::SurfaceUntrim { face, .. } => vec![face.body.as_ref()],
-            _ => Vec::new(),
+            kind => crate::sheet_of_places(kind).into_iter().map(|sheet| &**sheet).collect(),
         }
     }
 
@@ -928,11 +964,16 @@ impl FeatureKind {
     /// A plane given by its place is kept in the sheet's frame, so it moves with the sheet; one
     /// found in the feature's component ([`PlaneRef::found_in_component`]) moves by `m`. The two
     /// points of a Surface Fillet or Chamfer saved since #37978 are kept so too, and the picks of an
-    /// Offset Surface, Ruled or Untrim since #41126 (a Ruled's direction moves by `m`).
+    /// Offset Surface, Ruled or Untrim since #41126 (a Ruled's direction moves by `m`). So are the
+    /// places of a Thicken's varying thickness (#34045), all on one sheet; a Thicken has no other
+    /// point.
     /// Edit Face and Transform Face keep all their geometry in their body's frame. Draft's
     /// pull and literal neutral plane, and Split's literal plane, are in the target body's frame;
     /// Split's tool picks are on the tool, while its trim planes remain in the feature's frame.
     pub fn transform_geometry_with_bodies(&mut self, m: &Mat, moved: &dyn Fn(&str) -> Option<Mat>) {
+        if crate::pick_distances::move_places(self, moved) {
+            return;
+        }
         if let FeatureKind::EditFace { body, .. } | FeatureKind::TransformFace { body, .. } = self {
             if let Some(delta) = moved(body) {
                 self.transform_geometry(&delta);
@@ -1061,18 +1102,8 @@ impl FeatureKind {
         if matches!(self, FeatureKind::CapturePosition { .. }) {
             return;
         }
-        use crate::feature_geometry::Geo;
         use crate::walk::Walk;
-        self.walk_geometry_mut(&mut |g| match g {
-            Geo::Pick(p) | Geo::Pos(p) => *p = apply_point(m, *p),
-            Geo::Dir(v) => *v = apply_vector(m, *v),
-            Geo::Plane(p) => map_plane_ref(m, p),
-            Geo::Construct(r) => map_geo_ref(m, r),
-            Geo::Placement(e) => map_point_expr(m, e),
-            Geo::DirExpr(d) => map_dir_expr(m, d),
-            // An Emboss cylinder is picked in its component's frame (`EmbossFace`).
-            Geo::Pinned(_) | Geo::Profiles(..) => {}
-        });
+        self.walk_geometry_mut(&mut |g| map_geometry(m, g));
         // A given net's control points move with the frame, its weights stay: a B-spline surface
         // is invariant under an affine map of its points, so the face is the net's surface moved.
         if let FeatureKind::SurfaceFromNet { net } = self
