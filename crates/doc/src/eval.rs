@@ -41019,22 +41019,29 @@ fn trim_to_plane(tools: Vec<Traced>, face_plane: &Plane, plane: &Plane, start: f
     Ok(out)
 }
 
-/// A point inside each face of `b` but those in `open`, in face order
-/// ([`kernel::Body::point_inside_face`]): the walls an outward shell moves. None for a mesh body,
-/// which has no walls to move.
+/// `b` with every face but those in `open` moved by `distance`, the walls of an outward shell: by
+/// number, so no point has to name a face. With `by_point`, and for a body another kernel holds or
+/// whose face order the kernel doesn't know, by an exact point inside each.
 ///
 /// # Errors
-/// The kernel's, for a wall it can place no point in: none is left where it is unsaid.
-fn wall_points(b: &ModelBody, open: &std::collections::HashSet<Option<usize>>) -> Result<Vec<Vec3>> {
-    let mut walls = Vec::new();
-    for f in (0..if b.body.is_mesh() { 0 } else { b.body.face_count() }).filter(|f| !open.contains(&Some(*f))) {
+/// The kernel's refusal; with points, a wall it can place none in: no wall is left behind unsaid.
+fn walls_moved(b: &ModelBody, open: &std::collections::HashSet<Option<usize>>, by_point: bool, distance: f64) -> kernel::Result<Body> {
+    let walls: Vec<usize> = (0..b.body.face_count()).filter(|f| !open.contains(&Some(*f))).collect();
+    if !by_point
+        && b.body.held_body().is_none()
+        && let Some(moved) = kernel::offset_faces_numbered(&b.body, &walls, distance)?
+    {
+        return Ok(moved);
+    }
+    let mut at = Vec::new();
+    for f in walls {
         let p = b.body.point_inside_face(f)?;
         // Where solids touch, a point on one's face may name the other's, which may be open.
         if !open.contains(&crate::appearance::face_index_at(b, p)) {
-            walls.push(p);
+            at.push(p);
         }
     }
-    Ok(walls)
+    kernel::offset_faces(&b.body, &at, distance)
 }
 
 /// The faces `picks` are on, in face order, each with the first pick on it.
@@ -43215,8 +43222,8 @@ fn eval_feature_kind(
                             ));
                         }
                         let (out, inn) = if direction == "outside" { (t, 0.0) } else { (t / 2.0, t / 2.0) };
-                        // Each pick's face found once, not again for every sample (#28161: up to
-                        // 4096 picks); a pick on no face still matches a sample on none.
+                        // Each pick's face found once, not again for every wall (#28161: up to 4096
+                        // picks); a pick on no face still matches a wall's point on none.
                         let open_faces: std::collections::HashSet<Option<usize>> =
                             open.iter().map(|q| crate::appearance::face_index_at(&mb, *q)).collect();
                         // Solids that touch have faces on each other, where a point names either (#41893).
@@ -43226,21 +43233,17 @@ fn eval_feature_kind(
                         let open_whole = kernel::with_same_surface(&mb.body, &open_named);
                         // The cavity's faces are the shell's inner walls, named after the faces they offset.
                         let inner = mb.before_as(crate::lineage::Operand::Inner(mb.name.clone()));
-                        // The walls moved by number, or by points on them where `numbered` is none.
+                        // The walls of solids that touch moved by number, or all of them ([`walls_moved`]) where `numbered` is none.
                         let hollowed = |numbered: Option<&crate::shell_outward::Walls>| -> Result<_> {
-                            let walls: Vec<Vec3> = match numbered {
-                                Some(_) => Vec::new(),
-                                None => wall_points(&mb, &open_faces)?,
-                            };
                             let grown = match numbered {
                                 Some(w) => w.moved(&mb.body, &w.free, out)?,
-                                None => kernel::offset_faces(&mb.body, &walls, out)?,
+                                None => walls_moved(&mb, &open_faces, apart.is_some(), out)?,
                             };
                             let outer = Traced::step(grown, &[&input]);
                             let mut cavity = if inn > 0.0 {
                                 let moved = match numbered {
                                     Some(w) => w.moved(&mb.body, &w.all, -inn),
-                                    None => kernel::offset_faces(&mb.body, &walls, -inn),
+                                    None => walls_moved(&mb, &open_faces, apart.is_some(), -inn),
                                 };
                                 let moved = moved.map_err(|e| both_shell_refusal(&mb, &open, inn, e))?;
                                 Traced::step(moved, &[&inner])
@@ -48397,12 +48400,13 @@ mod chain_tests {
         let bare = body.clone().with_reference_mesh_for_test(Mesh::default());
         assert!(!body.mesh().triangles.is_empty() && bare.mesh().triangles.is_empty());
         for (what, body) in [("with triangles", &body), ("without triangles", &bare)] {
-            let samples = wall_points(body, &Default::default()).unwrap();
-            assert_eq!(samples.len(), 7, "{what}: a point on every face");
-            let open = [Some(joined[0]), Some(joined[1])].into();
-            assert_eq!(wall_points(body, &open).unwrap().len(), 5, "{what}: none on the opened ones");
-            for (face, p) in samples.iter().enumerate() {
-                assert!(round.point_lies_on_face(face, *p, 1e-9).unwrap().is_some(), "{what}: {p:?} is off face {face}");
+            // Every wall 1 mm out: a 42 x 32 x 22 box, its edge rounded by 5 mm.
+            for by_point in [false, true] {
+                let grown = walls_moved(body, &Default::default(), by_point, 1.0).unwrap();
+                assert_eq!([grown.face_count(), grown.edge_count(), grown.vertex_count()], [7, 15, 10], "{what}, by point {by_point}");
+                let volume = kernel::measure(&grown).unwrap().volume;
+                let want = 42.0 * 32.0 * 22.0 - 42.0 * 25.0 * (1.0 - std::f64::consts::FRAC_PI_4);
+                assert!((volume - want).abs() < 1e-6 * want, "{what}, by point {by_point}: {volume}, not {want}");
             }
             let pick = Vec3::new(20.0, 15.0, 20.01);
             let chain = tangent_face_chain(body, &[pick]);
@@ -48415,12 +48419,12 @@ mod chain_tests {
             assert_eq!(faces, joined, "{what}");
         }
         assert_eq!(tangent_face_chain(&bare, &[Vec3::new(500.0, 0.0, 0.0)]), [], "a pick on no face joins none");
-        // A mesh body's faces join no others, and it has no walls to move.
+        // A mesh body's faces join no others, and its walls can't be moved.
         let corners = [Vec3::ZERO, Vec3::X, Vec3::Y, Vec3::Z];
         let mesh = kernel::mesh_body(&corners, &[[0, 2, 1], [0, 1, 3], [1, 2, 3], [2, 0, 3]]).unwrap();
         let mesh = ModelBody::new("Scan".into(), mesh, 1);
         assert_eq!(tangent_faces(&mesh, &[0]).unwrap(), [0]);
-        assert_eq!(wall_points(&mesh, &Default::default()).unwrap(), []);
+        assert!(walls_moved(&mesh, &Default::default(), false, 1.0).is_err());
     }
 
     /// A boss on a stepped plate: the boss's concave side edge at x 20 (z 20…40) runs on in a
