@@ -4900,6 +4900,25 @@ fn inch_joint_offsets_limits_and_drive_values_keep_their_units() {
     assert_eq!((f.limits[0].1.as_str(), f.limits[0].2.as_str()), ("0 in", "0.5 in"));
 }
 
+/// Move history along starts off; ticked, OK asks for it, and the box's own feature goes into the
+/// new component with no body transfer (#37135).
+#[test]
+fn components_from_bodies_dialog_moves_the_history_along() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("solid.box", json!({"length":10,"width":10,"height":10,"body_name":"Block"})).unwrap();
+    h.step(&json!({"start":"component.from_bodies"})).unwrap();
+    h.step(&json!({"widget":solidcraft_ui_text::tr_by_id("ui.select_all")})).unwrap();
+    h.step(&json!({"widget":solidcraft_ui_text::tr_by_id("ui.components_from_bodies_history")})).unwrap();
+    let commands = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    assert_eq!(commands, vec![("component.from_bodies".into(), json!({"bodies":["Block"],"history":true}))]);
+    h.step(&json!({"key":"Enter"})).unwrap();
+    h.frames(4);
+    assert!(h.app.dialog.is_none());
+    let doc = &h.app.session.doc;
+    assert_eq!(doc.features.len(), 1, "no body transfer");
+    assert_eq!(doc.features[0].component, doc.components.last().unwrap().id);
+}
+
 /// The Assemble ribbon must open a body picker, without executing the JSON command yet.
 #[test]
 fn components_from_bodies_dialog_select_all_cancel_and_ok() {
@@ -4911,7 +4930,7 @@ fn components_from_bodies_dialog_select_all_cancel_and_ok() {
     let names: Vec<_> = h.app.session.model.state().bodies.iter().map(|body| body.name.to_string()).collect();
     h.step(&json!({"start":"component.from_bodies"})).unwrap();
     let d = h.app.dialog.as_ref().expect("From Bodies opens a dialog");
-    assert!(matches!(d.kind, Kind::Assembly(Asm::FromBodies)));
+    assert!(matches!(d.kind, Kind::Assembly(Asm::FromBodies { history: false })));
     assert!(apply_commands(&h.app, d).is_err(), "OK requires at least one body");
     assert_eq!(h.app.session.doc, before);
     h.step(&json!({"widget":solidcraft_ui_text::tr_by_id("ui.select_all")})).unwrap();

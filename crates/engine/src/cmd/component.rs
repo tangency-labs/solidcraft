@@ -62,6 +62,8 @@ const REVERT_POSITION_CONTRACT: TypedContract<RevertPositionParams> = TypedContr
 
 #[path = "component_align.rs"]
 pub(crate) mod align;
+#[path = "component_body_history.rs"]
+mod body_history;
 #[path = "component_drag.rs"]
 mod drag;
 #[path = "component_foreign.rs"]
@@ -125,9 +127,12 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&FROM_BODIES_CONTRACT)
         .output(output_schema_for::<FromBodiesResult>)
         .params(
-            "bodies: [names] → one new component per body in the active component, named after it; a Body Transfer feature \
-             moves each body into its component and keeps it where it is in the world. All or none, in one undo step; refused \
-             while the timeline is rolled back → components: [{component, body, feature}] in the order of bodies",
+            "bodies: [names], history?: bool (default false) → one new component per body in the active component, named after it; a \
+             Body Transfer feature moves each body into its component and keeps it where it is in the world. With `history`, the \
+             features that built the body, and the sketches and construction geometry only they use, move into its component \
+             instead; a body whose history something else depends on moves as without it, and `notices` says why. All or none, in \
+             one undo step; refused while the timeline is rolled back → components: [{component, body, feature?, history?: [names]}] \
+             in the order of bodies, notices?",
         ),
     CommandSpec::new("component.activate", "Activate Component", crate::checked!("component.activate", activate))
         .icon("activate")
