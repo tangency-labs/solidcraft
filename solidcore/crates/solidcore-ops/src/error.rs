@@ -906,6 +906,20 @@ impl Error {
         matches!(self, Error::Status(INVALID_INPUT))
     }
 
+    /// True where the kernel broke a statement of its own: no fact of the input, so no other try of the
+    /// same operation may stand for it, and it is to be reported.
+    #[must_use]
+    pub const fn is_own_defect(&self) -> bool {
+        matches!(
+            self,
+            Error::Invariant { defect: true, .. }
+                | Error::OffsetRefused {
+                    why: OffsetRefusal::Phrase { defect: true, .. },
+                    ..
+                }
+        )
+    }
+
     /// True where the error stands for status 1001 (`SM_ERR`): the operation failed, as a bare
     /// status, as a kernel failure that names where the kernel stopped
     /// ([`Error::NoSectorForNewEdgeuse`]) or as a blend failure that keeps the kernel's statement

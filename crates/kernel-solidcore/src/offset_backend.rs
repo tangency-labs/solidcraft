@@ -792,10 +792,15 @@ pub(crate) fn answers(refusal: Option<&KernelError>, redrawn: bool) -> bool {
     refusal.is_none_or(|e| crate::smlib_boolean::stopped(e) || (redrawn && matches!(e, KernelError::Internal(_))))
 }
 
-/// Whether `e` is no refusal of the wall: the run was stopped, or failed inside. No other wall is
-/// tried after it, and it is the answer.
-fn ends_the_search(e: &KernelError) -> bool {
-    matches!(e, KernelError::Stopped(_) | KernelError::Internal(_))
+/// Whether `e` is no refusal of the wall: the run was stopped, or failed inside, by a panic or by a
+/// statement of its own that the kernel broke. No other wall is tried after it, and it is the answer.
+/// Pinned by `a_kernel_s_own_defect_ends_the_search`.
+pub(crate) fn ends_the_search(e: &KernelError) -> bool {
+    match e {
+        KernelError::Stopped(_) | KernelError::Internal(_) => true,
+        KernelError::Wrapper { error, .. } => error.offset == Some(solidcraft_kernel_api::OffsetCause::Defect),
+        _ => false,
+    }
 }
 
 /// The first of `walls` that `builds`, each a whole shell, tried beside each other

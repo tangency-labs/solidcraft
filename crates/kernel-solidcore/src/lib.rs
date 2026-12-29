@@ -1045,10 +1045,14 @@ pub(crate) fn call_error(error: &solidcraft_smlib::Error) -> solidcraft_kernel_a
     solidcraft_kernel_api::CallError { words: error.to_string(), operation_failed: error.is_failed_operation(), offset, face: None }
 }
 
-/// The interface's cause of solidcore's refusal to move faces, for those it names.
+/// The interface's cause of solidcore's refusal to move faces, for those it names, and of a failure
+/// that is the kernel's own, whatever the operation.
 fn offset_cause(refusal: &solidcore_ops::Error) -> Option<solidcraft_kernel_api::OffsetCause> {
     use solidcore_ops::error::{OffsetRefusal as Why, Unsoundness};
     use solidcraft_kernel_api::OffsetCause as Cause;
+    if refusal.is_own_defect() {
+        return Some(Cause::Defect);
+    }
     let solidcore_ops::Error::OffsetRefused { why, .. } = refusal else { return None };
     Some(match why {
         Why::FaceCloses { .. } => Cause::FaceCloses,

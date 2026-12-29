@@ -50,6 +50,23 @@ fn an_internal_failure_of_a_walls_second_drawing_is_its_answer() {
     }
 }
 
+/// #39522 review: a try of a wall that fails because the kernel broke a statement of its own is the
+/// answer, as a caught panic is: it came out as the library's refusal, and another try that built
+/// hid it. A refusal the kernel names is none.
+#[test]
+fn a_kernel_s_own_defect_ends_the_search() {
+    use crate::offset_backend::ends_the_search;
+    use solidcore_ops::{Error, OffsetRefusal};
+    let made = |refusal| crate::smlib_error("shell", solidcraft_smlib::Error::Refused(refusal));
+    let phrase = |defect| Error::OffsetRefused {
+        face: None,
+        why: OffsetRefusal::Phrase { class: solidcore::error::ErrorKind::StageFailed, defect, phrase: "a gap's ends".into() },
+    };
+    assert!(ends_the_search(&made(phrase(true))));
+    assert!(!ends_the_search(&made(phrase(false))));
+    assert!(!ends_the_search(&made(Error::OffsetRefused { face: None, why: OffsetRefusal::LoopGapUncertified })));
+}
+
 const TOL: f64 = 0.05;
 
 const fn face(face: usize) -> FaceOrigin {
