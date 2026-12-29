@@ -920,7 +920,8 @@ impl<'a> Enclosure<'a> {
     /// Whether the enclosure is as narrow, beside its slack, as [`RESOLVED`] asks.
     fn resolved(&self) -> bool {
         let LoopArea { lo, hi, .. } = self.area;
-        hi - lo - 2.0 * self.slack <= RESOLVED * self.area.size()[1]
+        // strictly, so that an unbounded enclosure is not
+        hi - lo - 2.0 * self.slack < RESOLVED * self.area.size()[1]
     }
 
     /// Narrowed until the area's sign is decided, or no further: with a slack, no further than
@@ -1010,7 +1011,8 @@ impl<'a> Enclosure<'a> {
         Ok(())
     }
 
-    /// The enclosure taken from the living cells.
+    /// The enclosure taken from the living cells, and no wider than it was: the starting cells
+    /// of an unevenly parameterised arc may be unbounded where its control triangles are not.
     fn total(&mut self) {
         let mut sum = self.fixed;
         for (c, &on) in self.cells.iter().zip(&self.alive) {
@@ -1019,8 +1021,8 @@ impl<'a> Enclosure<'a> {
             }
         }
         self.area = LoopArea {
-            lo: sum.lo,
-            hi: sum.hi,
+            lo: sum.lo.max(self.area.lo),
+            hi: sum.hi.min(self.area.hi),
             cells: self.cells.len(),
         };
     }
@@ -1391,13 +1393,22 @@ mod tests {
     /// The loops of one face: a ring of radii 3 and 3 - 1e-6 (its circles' areas 19 mm^2 apart by
     /// 2e-5 mm^2) with a hole of radius 1 and a slit. Each area's enclosure holds the circle's (its
     /// control points are the circle's to rounding), its sign is the one [`loop_area_sign`]
-    /// certifies, the slit has none, and the outer circle is the largest wherever it stands. Two
+    /// certifies, the slit has none, and the outer circle is the largest wherever it stands, the
+    /// inner one's parameter crowded fifty times towards its arcs' ends. Two
     /// circles of one size are not told apart, and stop at [`RESOLVED`], not at the budget.
     #[test]
     fn the_loops_of_a_face_are_told_apart() {
         let k = Kernel::default();
         let pi = std::f64::consts::PI;
-        let (big, near, hole) = (circle(3.0, 4), circle(3.0 - 1e-6, 4), circle(1.0, 4));
+        let (big, mut near, hole) = (circle(3.0, 4), circle(3.0 - 1e-6, 4), circle(1.0, 4));
+        // the same circle: each arc's weights scaled by 1, 50 and 2500, on from the last arc's
+        let mut scale = 1.0;
+        for point in near.pw.chunks_exact_mut(4) {
+            for x in point {
+                *x *= scale;
+            }
+            scale *= 50.0;
+        }
         let (outer, inner, small) = ([(&big, true)], [(&near, false)], [(&hole, false)]);
         let slit = [(&big, true), (&big, false)];
         let at = |curves| AreaLoop { curves, slack: 0.0 };
