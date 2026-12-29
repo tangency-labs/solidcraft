@@ -101,6 +101,30 @@ pub(crate) fn turned_operands(k: &mut Kernel, a: &Brep, b: &Brep) -> Result<Opti
     Ok(Some((first, second)))
 }
 
+/// Records a seam beside another operand's wall without turning it or making trial bodies.
+/// The first boolean keeps the operands as they came; only a refusal can use the turn.
+///
+/// # Errors
+///
+/// Those of the topology and surface queries and evaluations, including cancellation.
+pub(crate) fn note_near_touches(k: &Kernel, a: &Brep, b: &Brep) -> Result<()> {
+    for (body, other) in [(a, b), (b, a)] {
+        let markers = markers(k, body)?;
+        if markers.is_empty() {
+            continue;
+        }
+        let walls = Walls::of(other)?;
+        for marker in markers {
+            k.check_cancelled(OP)?;
+            if walls.nearly_touched_at(k, body, &marker)? {
+                let _ = k.near_touches.resolve();
+                return Ok(());
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The faces of `body` whose seams are turned away from the walls of `other`, each with its
 /// surface turned.
 fn turns(k: &Kernel, body: &Brep, other: &Brep) -> Result<Vec<(FaceId, Surface)>> {

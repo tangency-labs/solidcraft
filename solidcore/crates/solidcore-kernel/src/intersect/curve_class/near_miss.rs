@@ -81,7 +81,7 @@ struct Approach {
 ///
 /// # Errors
 ///
-/// The kernel's cancellation. Any other failure of an evaluation or a drop leaves the
+/// The kernel's cancellation or exhausted work limit. Any other failure of an evaluation or a drop leaves the
 /// solution as it is.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn settle_grazes<O: ClassObject>(
@@ -128,7 +128,7 @@ pub(crate) fn settle_grazes<O: ClassObject>(
                     kept.push(*point);
                 }
             }
-            Err(err) if err.is_cancelled() => return Err(err),
+            Err(err) if crate::boolean::api_brep::stopped(&err) => return Err(err),
             Ok(Settled::AsGiven) | Err(_) => kept.push(solution),
         }
     }
@@ -209,6 +209,11 @@ fn settle_one<O: ClassObject>(
         return Ok(Settled::AsGiven);
     };
     if (corners.curve.distance(corners.edge) - found.gap).abs() > tolerance * TOUCH_END_SHARE {
+        return Ok(Settled::AsGiven);
+    }
+    // Classify first, then choose the construction: the first operation keeps the
+    // solver's solutions and records that the refused operation may need this rule.
+    if !k.near_touches.resolve() {
         return Ok(Settled::AsGiven);
     }
     let reach = coincidence_reach_3d(

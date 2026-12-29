@@ -31,6 +31,8 @@ enum Geometry<'a> {
     Point(Point3),
     Ellipse(&'a Ellipse, RadialSupport),
     Hull(Vec<(Point3, f64)>),
+    /// A support introduced for resolving near touches; main did not use this proof.
+    NearHull(Vec<(Point3, f64)>),
 }
 
 impl<'a> NativeSupport<'a> {
@@ -64,7 +66,11 @@ impl<'a> NativeSupport<'a> {
                 {
                     return None;
                 }
-                Geometry::Hull(hull)
+                if matches!(curve.kind(), CurveKind::Hyperbola(_)) {
+                    Geometry::NearHull(hull)
+                } else {
+                    Geometry::Hull(hull)
+                }
             }
             _ => return None,
         };
@@ -91,7 +97,7 @@ impl<'a> NativeSupport<'a> {
             return None;
         }
         Some(Self {
-            geometry: Geometry::Hull(hull),
+            geometry: Geometry::NearHull(hull),
             owner_zone: curve.owner_zone_tol_3d(),
         })
     }
@@ -99,7 +105,7 @@ impl<'a> NativeSupport<'a> {
     /// The direction from this straight line square across to `point`; `None` for any other
     /// geometry, or a point on the line.
     fn across_to(&self, point: Point3) -> Option<Vec3> {
-        let Geometry::Hull(hull) = &self.geometry else {
+        let (Geometry::Hull(hull) | Geometry::NearHull(hull)) = &self.geometry else {
             return None;
         };
         let [(a, _), (b, _)] = hull.as_slice() else {
@@ -108,6 +114,12 @@ impl<'a> NativeSupport<'a> {
         let along = (*b - *a).unitize().ok()?;
         let to = point - *a;
         (to - along * to.dot(along)).unitize().ok()
+    }
+
+    /// Whether this support may settle a material contact in the current operation.
+    /// The first run keeps main's unsupported line and hyperbola cases unchanged.
+    pub(crate) fn material_contact(&self, k: &Kernel) -> bool {
+        !matches!(self.geometry, Geometry::NearHull(_)) || k.near_touches.resolve()
     }
 
     /// A radial or projection lower bound proves the native supports farther apart
@@ -126,15 +138,17 @@ impl<'a> NativeSupport<'a> {
             .origin()
             .and_then(|o| self.across_to(o))
             .or_else(|| self.origin().and_then(|o| other.across_to(o)));
-        if across.is_some_and(|n| self.separated_along(k, zone, other, other_zone, n)) {
+        if across.is_some_and(|n| self.separated_along(k, zone, other, other_zone, n))
+            && k.near_touches.resolve()
+        {
             return true;
         }
         let normal = match (&self.geometry, &other.geometry) {
             (Geometry::Ellipse(ellipse, _), _) | (_, Geometry::Ellipse(ellipse, _)) => {
                 Some(ellipse.position().z_axis())
             }
-            (Geometry::Hull(hull), Geometry::Point(_))
-            | (Geometry::Point(_), Geometry::Hull(hull)) => {
+            (Geometry::Hull(hull) | Geometry::NearHull(hull), Geometry::Point(_))
+            | (Geometry::Point(_), Geometry::Hull(hull) | Geometry::NearHull(hull)) => {
                 let mut best = Vec3::ZERO;
                 let mut largest = 0.0;
                 for triple in hull.windows(3) {
@@ -153,6 +167,8 @@ impl<'a> NativeSupport<'a> {
             _ => None,
         };
         normal.is_some_and(|n| self.separated_along(k, zone, other, other_zone, n))
+            && self.material_contact(k)
+            && other.material_contact(k)
     }
 
     /// Whether the projections onto the direction `normal` are farther apart than the
@@ -180,14 +196,18 @@ impl<'a> NativeSupport<'a> {
         // and stops at the first prefix of its points that already leaves the gap within
         // `reach`: the whole hull only widens the gap (see `project_while_clear`).
         let projections = match (&self.geometry, &other.geometry) {
-            (_, Geometry::Hull(hull)) => self.project(origin, axis).and_then(|a| {
-                let b = project_while_clear(hull, origin, axis, reach, |b| (a, b))?;
-                Some((a, b))
-            }),
-            (Geometry::Hull(hull), _) => other.project(origin, axis).and_then(|b| {
-                let a = project_while_clear(hull, origin, axis, reach, |a| (a, b))?;
-                Some((a, b))
-            }),
+            (_, Geometry::Hull(hull) | Geometry::NearHull(hull)) => {
+                self.project(origin, axis).and_then(|a| {
+                    let b = project_while_clear(hull, origin, axis, reach, |b| (a, b))?;
+                    Some((a, b))
+                })
+            }
+            (Geometry::Hull(hull) | Geometry::NearHull(hull), _) => {
+                other.project(origin, axis).and_then(|b| {
+                    let a = project_while_clear(hull, origin, axis, reach, |a| (a, b))?;
+                    Some((a, b))
+                })
+            }
             _ => self.project(origin, axis).zip(other.project(origin, axis)),
         };
         let Some((a, b)) = projections else {
@@ -274,7 +294,7 @@ impl<'a> NativeSupport<'a> {
                     let variation = first + second;
                     (mean + Ivl::new(-variation.hi, variation.hi)).sqrt()
                 }
-                Geometry::Hull(_) => return false,
+                Geometry::Hull(_) | Geometry::NearHull(_) => return false,
             };
             radial_distance - Ivl::from(radius)
         };
@@ -282,6 +302,7 @@ impl<'a> NativeSupport<'a> {
         distance.is_finite()
             && size.is_finite()
             && distance.mig() > coincidence_reach_3d(k, zone, surface_zone, size)
+            && self.material_contact(k)
     }
 
     /// Includes the actual owning curve's zone, abstaining on unknown numeric bounds.
@@ -299,7 +320,7 @@ impl<'a> NativeSupport<'a> {
         match &self.geometry {
             Geometry::Point(point) => Some(RadialSupport::point(*point)),
             Geometry::Ellipse(_, radial) => Some(*radial),
-            Geometry::Hull(_) => None,
+            Geometry::Hull(_) | Geometry::NearHull(_) => None,
         }
     }
 
@@ -307,7 +328,9 @@ impl<'a> NativeSupport<'a> {
         match &self.geometry {
             Geometry::Point(point) => Some(*point),
             Geometry::Ellipse(ellipse, _) => Some(ellipse.position().origin()),
-            Geometry::Hull(hull) => hull.first().map(|(point, _)| *point),
+            Geometry::Hull(hull) | Geometry::NearHull(hull) => {
+                hull.first().map(|(point, _)| *point)
+            }
         }
     }
 
@@ -318,7 +341,7 @@ impl<'a> NativeSupport<'a> {
                 ellipse.position().origin().max_dimension()
                     + ellipse.x_radius().abs().max(ellipse.y_radius().abs())
             }
-            Geometry::Hull(hull) => hull
+            Geometry::Hull(hull) | Geometry::NearHull(hull) => hull
                 .iter()
                 .fold(0.0_f64, |m, (p, e)| m.max(p.max_dimension() + e)),
         }
@@ -338,7 +361,7 @@ impl<'a> NativeSupport<'a> {
                 ]);
                 projection(position.origin(), 0.0) + Ivl::new(-width.hi, width.hi)
             }
-            Geometry::Hull(hull) => {
+            Geometry::Hull(hull) | Geometry::NearHull(hull) => {
                 let mut points = hull.iter();
                 let &(point, error) = points.next()?;
                 points.fold(projection(point, error), |p, &(point, error)| {

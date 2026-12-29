@@ -6307,6 +6307,44 @@ pub fn shell_brep_simple_reporting(
     options: ShellOptions,
     faces: &[FaceId],
 ) -> Result<SimpleShell> {
+    if kernel.near_touches.active() {
+        return shell_in_near_touch_mode(kernel, original, options, faces);
+    }
+    let (first, met) = kernel.with_near_touches(false, |k| {
+        // Cut-rim clearance is a second-run construction too. Record its applicability
+        // without turning a seam or letting a failed classification refuse the main run.
+        if let Err(e) =
+            crate::offset::shell_seams::note_cut_rims(k, original, faces, options.offset.distance)
+        {
+            if crate::boolean::api_brep::stopped(&e) {
+                return Err(e);
+            }
+        }
+        shell_in_near_touch_mode(k, original, options, faces)
+    });
+    let refused = match first {
+        Err(e) if met && !crate::boolean::api_brep::stopped(&e) && !e.is_port_failure() => e,
+        r => return r,
+    };
+    kernel.check_cancelled(OP_SHELL)?;
+    let (again, _) = kernel.with_near_touches(true, |k| {
+        shell_in_near_touch_mode(k, original, options, faces)
+    });
+    match again {
+        Ok(made) => Ok(made),
+        Err(e) if crate::boolean::api_brep::stopped(&e) => Err(e),
+        Err(_) => Err(refused),
+    }
+}
+
+/// The complete Shell construction, including its existing checks and seam-clearance
+/// retries, under the near-touch choice owned by the outer operation.
+fn shell_in_near_touch_mode(
+    kernel: &mut Kernel,
+    original: &Brep,
+    options: ShellOptions,
+    faces: &[FaceId],
+) -> Result<SimpleShell> {
     if options.offset.distance >= 0.0 {
         return shell_trying_splits(kernel, original, options, faces);
     }
@@ -6612,6 +6650,9 @@ fn shell_with_rim_clearance(
         Clearance::SlantedRims,
         Clearance::CutRims(options.offset.distance),
     ] {
+        if matches!(clearance, Clearance::CutRims(_)) && !kernel.near_touches.enabled() {
+            continue;
+        }
         let last = matches!(clearance, Clearance::SlantedRims | Clearance::CutRims(_));
         let fresh = last || clearance == Clearance::SpherePoles;
         // a shell already made, its pole on a rim, stands

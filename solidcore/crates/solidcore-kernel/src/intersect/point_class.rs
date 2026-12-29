@@ -601,11 +601,12 @@ impl PeriodicTrimWitness<'_> {
         let Some(trim) = NativeSupport::curve(self.curve, &self.interval) else {
             return false;
         };
-        (point_apart && source.disjoint(k, source_zone, &trim, self.curve_zone))
+        ((point_apart && source.disjoint(k, source_zone, &trim, self.curve_zone))
             || (surface_apart
                 && foreign.is_some_and(|(support, zone)| {
                     trim.outside_surface(k, self.curve_zone, support, zone.max(source_zone))
-                }))
+                })))
+            && source.material_contact(k)
     }
 
     /// A native marker cannot veto a merge when its complete rim crosses the support.

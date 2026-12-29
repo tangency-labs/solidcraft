@@ -434,18 +434,23 @@ fn section_touching_a_rim(
     // (#24264: a wall of slope 1e-3 a hair inside its rim put the vertex 1e-3 below it,
     // and 1e-5 inside a wall of slope 1 put it 1.4e-5 off). Only a vertex within the
     // contact tolerance of the touch is the touch.
-    let contact = contact_tol_3d(k);
     let off = lens * det::hypot(1.0, slope) / slope.abs();
-    let touches = lens >= 0.0 && far > d && within_contact_tol(off, contact, size);
-    // A plane outside the rim (#37653): the branch's vertex is `gap` from the rim across the
-    // axis and `gap / |slope|` along it. (A wall that ends within the contact tolerance of the
-    // plane has no branch to speak of, and stays the general intersector's.)
+    // The frame evaluations and the distance read-back each take at most 16 rounded
+    // steps, on coordinates bounded by `size` and radius `far` (the same gamma(32)
+    // bound used for the section's deviation below). A gap inside that bound is not
+    // evidence of a near miss: keep the original touch branch, statement for statement.
     let gap = -lens;
-    let clears = gap > 0.0
+    let near = gap > crate::nurbs::math::gamma(32) * (size + far)
         && far > d
-        && !within_contact_tol(far - d, contact, size)
-        && within_contact_tol(min2(gap, gap / slope.abs()), 2.0 * contact, size);
-    if !off.is_finite() || !(touches || clears) {
+        && !within_contact_tol(far - d, contact_tol_3d(k), size)
+        && within_contact_tol(min2(gap, gap / slope.abs()), 2.0 * contact_tol_3d(k), size);
+    let clears = near && k.near_touches.resolve();
+    if !clears
+        && !(lens >= 0.0
+            && far > d
+            && off.is_finite()
+            && within_contact_tol(off, contact_tol_3d(k), size))
+    {
         return Ok(None);
     }
     // the touch, from the axis
@@ -460,17 +465,18 @@ fn section_touching_a_rim(
         // The point at `u` lies `atan(t sinh u)` round the axis from the touch
         // (counterclockwise), with `t` the side `axis x dir` takes of `axis x normal`;
         // the sweep holds the touch, so its part within a quarter turn either side is one
-        // interval round it, and at most one more beyond the sweep's gap.
+        // interval round it.
         let touch_deg = axis.ccw_angle_between(position.x_axis(), dir)? * 180.0 / PI;
         let mut rel = (touch_deg - start) % 360.0;
         if rel < 0.0 {
             rel += 360.0;
         }
-        // Past the gap of a sweep of more than three quarters of a turn the wall comes back
-        // within the branch's reach of the touch: two pieces, the general intersector's.
-        let reach = det::acos(d / far) * 180.0 / PI;
-        if 360.0 - rel < reach || 360.0 - (end - start - rel) < reach {
-            return Ok(None);
+        if clears {
+            // Only the near-miss construction excludes a second piece past the sweep's gap.
+            let reach = det::acos(d / far) * 180.0 / PI;
+            if 360.0 - rel < reach || 360.0 - (end - start - rel) < reach {
+                return Ok(None);
+            }
         }
         let before = (-rel).max(-90.0);
         let after = (end - start - rel).min(90.0);
@@ -498,9 +504,7 @@ fn section_touching_a_rim(
     let (a, b) = (d / slope.abs(), d);
     // the touch: the foot of the axis on the plane at the rim
     let touch = rim - distance * normal;
-    // (only of a rim the plane comes inside of: outside it the exact section's vertex is on the
-    // wall, and that section needs no narrowing)
-    let on_a_side = touches && touch_on_a_side(plane, other_domain, touch, contact, size);
+    let on_a_side = !clears && touch_on_a_side(plane, other_domain, touch, contact_tol_3d(k), size);
     // (the narrowed cone's `a`: its radius grows from `d` at the near rim to the far rim's)
     let a = if on_a_side {
         d * (step.v_max() - step.v_min()).abs() / (far - d)
@@ -518,23 +522,22 @@ fn section_touching_a_rim(
     } else {
         0.0
     };
-    let across = axis.cross(normal).unitize_or_z();
-    let branch_about = |center: Point3, range: Extent1d| {
-        Curve::from(crate::curve::hyperbola::Hyperbola::new(
-            center,
-            sigma * axis,
-            across,
-            range,
-            a,
-            b,
-            3,
-        ))
-    };
     let pieces = if on_a_side {
         // A line edge of the plane's face runs through the touch (#36333): the section
         // of the cone narrowed there, whose vertex is the touch, the centre `a` from it.
         let center = touch - sigma * a * axis;
-        let branch = |range: Extent1d| branch_about(center, range);
+        let y_axis = axis.cross(normal).unitize_or_z();
+        let branch = |range: Extent1d| {
+            Curve::from(crate::curve::hyperbola::Hyperbola::new(
+                center,
+                sigma * axis,
+                y_axis,
+                range,
+                a,
+                b,
+                3,
+            ))
+        };
         // The whole branch is trimmed first: where it grazes the side from outside (the
         // plane's patch beyond the rim), the touch is the trim's one point piece (#33610),
         // which each half trimmed on its own would give again. A point where the branch
@@ -551,7 +554,7 @@ fn section_touching_a_rim(
         // (`far_from_touch`: the branch's point at `u` against its vertex)
         let far_from_touch = |u: f64| {
             let reach = det::hypot(a * (det::cosh(u) - 1.0), b * det::sinh(u));
-            !within_contact_tol(reach, contact, size)
+            !within_contact_tol(reach, contact_tol_3d(k), size)
         };
         let splits = far_from_touch(u_range.min()) && far_from_touch(u_range.max());
         let mut pieces = Vec::new();
@@ -564,7 +567,7 @@ fn section_touching_a_rim(
             // (`u` at the piece's ends, read off the points: a trimmed branch's interval is
             // its NURBS form's, which is `u` at the ends of the branch only)
             let u_at = |t: f64| -> Result<f64> {
-                let across = (piece.evaluate_point(k, t)? - center).dot(across);
+                let across = (piece.evaluate_point(k, t)? - center).dot(y_axis);
                 let u = det::asinh(across / b);
                 Ok(if far_from_touch(u) { u } else { 0.0 })
             };
@@ -579,23 +582,40 @@ fn section_touching_a_rim(
             }
         }
         pieces
-    } else {
+    } else if clears {
         let center = origin + apex_h * axis - distance * normal;
-        let curve = branch_about(center, u_range);
-        if clears {
-            // The vertex stands inside the patch, within `tol` of the side along the rim: the
-            // trim's solve may give a point or a stretch beside it, where the branch does not
-            // leave the patch. It is one curve through there.
-            let trimmed = plane.trim_curve_to_plane_domain_joined(k, other_domain, &curve, tol)?;
-            rejoined(
-                k,
-                trimmed,
-                |p| det::asinh((p - center).dot(across) / b),
-                |range| branch_about(center, range),
-            )?
-        } else {
-            plane.trim_curve_to_plane_domain(k, other_domain, &curve, tol)?
-        }
+        let across = axis.cross(normal).unitize_or_z();
+        let branch = |range: Extent1d| {
+            Curve::from(crate::curve::hyperbola::Hyperbola::new(
+                center,
+                sigma * axis,
+                across,
+                range,
+                a,
+                b,
+                3,
+            ))
+        };
+        let trimmed =
+            plane.trim_curve_to_plane_domain_joined(k, other_domain, &branch(u_range), tol)?;
+        rejoined(
+            k,
+            trimmed,
+            |p| det::asinh((p - center).dot(across) / b),
+            branch,
+        )?
+    } else {
+        let apex = origin + apex_h * axis;
+        let curve = Curve::from(crate::curve::hyperbola::Hyperbola::new(
+            apex - distance * normal,
+            sigma * axis,
+            axis.cross(normal).unitize_or_z(),
+            u_range,
+            a,
+            b,
+            3,
+        ));
+        plane.trim_curve_to_plane_domain(k, other_domain, &curve, tol)?
     };
     // Not upstream (#33610): a point piece (the trim's touch, where the hyperbola grazes a
     // side of the plane's domain from outside) is a touch, typed as the sphere's, the
@@ -3732,6 +3752,30 @@ mod tests {
             [zone, zone],
         )
         .unwrap()
+    }
+
+    /// At unit radius the round-off bound is gamma(32) times the frame size plus
+    /// the far radius. A 6e-15 gap is inside it; a 3e-8 gap is far outside it. The
+    /// first must use the general intersector exactly as the original touch branch
+    /// does, even when the second construction is selected.
+    #[test]
+    fn a_rim_gap_within_rounding_keeps_the_original_section_branch() {
+        let mut k = Kernel::default();
+        for enabled in [false, true] {
+            let ((more, _), _) = k.with_near_touches(enabled, |k| {
+                section_beside_the_rim(k, 6e-15, [0.0, 360.0], None)
+            });
+            assert!(more, "rounding gap, enabled {enabled}");
+        }
+        let ((main, _), met) = k.with_near_touches(false, |k| {
+            section_beside_the_rim(k, 3e-8, [0.0, 360.0], None)
+        });
+        assert!(main);
+        assert!(met);
+        let ((near, _), _) = k.with_near_touches(true, |k| {
+            section_beside_the_rim(k, 3e-8, [0.0, 360.0], None)
+        });
+        assert!(!near);
     }
 
     /// #37653: a plane a hair outside the rim meets the wall in one whole branch of

@@ -3775,11 +3775,17 @@ fn split_edges_at_vertices<O: ClassObject + SolutionObject + Ord>(
                 // material: it stands on the edge only where the rim itself does, by the
                 // coincidence rule (`curve_class::near_miss`, #37653).
                 let size = point.max_dimension();
-                if near
-                    && !within_coincidence_tol(k, dropped.distance, v_zone, *zone, size)
-                    && periodic_trim_witness(k, &*brep, v)?.is_some()
-                {
-                    continue;
+                if near && !within_coincidence_tol(k, dropped.distance, v_zone, *zone, size) {
+                    let periodic = match periodic_trim_witness(k, &*brep, v) {
+                        Ok(witness) => witness.is_some(),
+                        Err(error) if crate::boolean::api_brep::stopped(&error) => {
+                            return Err(error);
+                        }
+                        Err(_) => false,
+                    };
+                    if periodic && k.near_touches.resolve() {
+                        continue;
+                    }
                 }
                 if near && ivl.min() < dropped.parameter && dropped.parameter < ivl.max() {
                     // The split takes a drop within an end vertex's own tolerance of that

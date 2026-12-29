@@ -571,7 +571,8 @@ fn placement_with(
         return seam_on_the_long_side(k, b, f).map(|placed| (placed, Rim::Broken));
     }
     if let Clearance::CutRims(distance) = clearance {
-        return seam_off_cut_faces(k, b, f, open, distance).map(|placed| (placed, Rim::Broken));
+        return seam_off_cut_faces(k, b, f, open, distance, false)
+            .map(|placed| (placed, Rim::Broken));
     }
     let leave = |why| Ok((Placement::Leave(why), Rim::Whole));
     let Some(surface) = b.face(f)?.surface.as_ref() else {
@@ -1073,6 +1074,35 @@ fn seam_on_the_long_side(k: &Kernel, b: &mut Brep, f: FaceId) -> Result<Placemen
     Ok(Placement::Turn(Box::new(placed)))
 }
 
+/// Records a cone whose offset rim cuts a neighbouring flat, without turning any seam.
+/// Queries run on a trial copy so the first Shell keeps its input and its caches.
+///
+/// # Errors
+///
+/// Those of copying the body and of the rim and surface queries, including cancellation.
+pub(crate) fn note_cut_rims(k: &Kernel, b: &Brep, open: &[FaceId], distance: f64) -> Result<()> {
+    let mut cones = Vec::new();
+    for &f in b.face_list() {
+        if !open.contains(&f)
+            && matches!(
+                b.face(f)?.surface.as_ref().map(Surface::kind),
+                Some(SurfaceKind::Cone(_))
+            )
+        {
+            cones.push(f);
+        }
+    }
+    if cones.is_empty() {
+        return Ok(());
+    }
+    let mut trial = b.clone_for_trial_keeping_definitions()?;
+    for f in cones {
+        k.check_cancelled("shell_seams::note_cut_rims")?;
+        seam_off_cut_faces(k, &mut trial, f, open, distance, true)?;
+    }
+    Ok(())
+}
+
 /// Face `f`'s surface turned about its axis so that its seam ends in the middle of the widest
 /// edge it shares with a plane face that does not cut the offset of the face's whole rim, or why
 /// the face is left.
@@ -1088,6 +1118,7 @@ fn seam_on_the_long_side(k: &Kernel, b: &mut Brep, f: FaceId) -> Result<Placemen
 /// axis.
 ///
 /// The band is left where no face cuts the circle: its seam is then no reason for a refusal.
+/// With `note_only`, an eligible turn records the near touch without constructing a surface.
 ///
 /// # Errors
 ///
@@ -1099,6 +1130,7 @@ fn seam_off_cut_faces(
     f: FaceId,
     open: &[FaceId],
     distance: f64,
+    note_only: bool,
 ) -> Result<Placement> {
     let leave = |why| Ok(Placement::Leave(why));
     let Some(surface) = b.face(f)?.surface.clone() else {
@@ -1211,6 +1243,11 @@ fn seam_off_cut_faces(
     };
     let by = (arc.0 + 0.5 * arc.1 - now).rem_euclid(TURN);
     if by.min(TURN - by) <= 1.0e-3 * TURN {
+        return leave(Leave::AlreadyClear);
+    }
+    if note_only {
+        let _ = k.near_touches.resolve();
+        // The classification caller ignores this placement; no surface is constructed.
         return leave(Leave::AlreadyClear);
     }
     let placed = turned_by(k, &surface, &position, by)?;

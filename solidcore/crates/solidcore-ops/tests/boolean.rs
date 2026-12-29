@@ -13744,6 +13744,94 @@ fn a_cone_just_touching_a_hexagons_flats_cuts_every_corner() {
     check_prism_and_cone(&flats, 7.707, 5.0, slope, "a hexagon, 60 degrees");
 }
 
+/// The volume of a regular hexagon of apothem `d`, above `floor` and below `height`,
+/// clipped by the cone rho = `rim + slope * z`. Write R = d / cos(π/6), A = 2 sqrt(3) d²,
+/// and a = rim + slope * floor. Beyond R the cone contains the whole hexagon. Up to R its
+/// section is the disc less six circular segments, each r² acos(d/r) - d sqrt(r²-d²),
+/// present only for r > d. The primitive of a segment is
+/// F(r) = r³ acos(d/r)/3 - 2 d r sqrt(r²-d²)/3 + d³ ln(r + sqrt(r²-d²))/3.
+/// Thus V = A (height-floor) - (A(R-a) - π(R³-a³)/3 + 6(F(R)-F(max(a,d))))/slope.
+#[allow(clippy::disallowed_methods)] // the test's analytic integral
+fn hexagon_clipped_by_a_cone_volume(d: f64, rim: f64, slope: f64, floor: f64, height: f64) -> f64 {
+    let root_three = det::sqrt(3.0);
+    let radius = 2.0 * d / root_three;
+    let area = 2.0 * root_three * d * d;
+    let lower = rim + slope * floor;
+    let segment_integral = |r: f64| {
+        let across = det::sqrt((r * r - d * d).max(0.0));
+        (r.powi(3) * det::acos(d / r) - 2.0 * d * r * across + d.powi(3) * det::ln(r + across))
+            / 3.0
+    };
+    let clipped = PI * (radius.powi(3) - lower.powi(3)) / 3.0
+        - 6.0 * (segment_integral(radius) - segment_integral(lower.max(d)));
+    area * (height - floor) - (area * (radius - lower) - clipped) / slope
+}
+
+/// A hexagon 13.4 mm across its flats, turned 23 degrees, clipped at its foot by a
+/// 60-degree cone with rim radius 6.7 mm, then shelled 0.31 mm inward with its top open.
+/// The cut volume is the integral above. For the cavity each flat moves inward by w, the
+/// floor rises by w, and the cone's radial intercept falls by w sqrt(1+slope²): that is
+/// the normal distance w from rho - slope*z = rim. Subtract that cavity from the cut.
+/// A positive gap changes only the six flats' distances from the cone's axis.
+#[allow(clippy::disallowed_methods)] // the test's analytic geometry
+fn check_turned_hexagon_cone_cut_and_shell(gap: f64) {
+    let (rim, height, wall) = (6.7, 9.8, 0.31);
+    let slope = det::tan(PI / 3.0);
+    let turn = 23.0 * PI / 180.0;
+    let distance = rim + gap;
+    let flats = [0.0, 1.0, 2.0, 3.0, 4.0, 5.0].map(|i| (turn + i * PI / 3.0, distance));
+    let cut = boolean(
+        prism_of_flats(&flats, height),
+        blank_with_a_cone_foot(rim, slope),
+        BooleanOp::Intersect,
+    )
+    .unwrap()
+    .unwrap();
+    let report = cut.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "gap {gap:e}: {}", report.text);
+    assert_eq!(cut.solid_count().unwrap(), 1);
+    let want = hexagon_clipped_by_a_cone_volume(distance, rim, slope, 0.0, height);
+    let got = cut.volume(1e-9).unwrap();
+    assert!(
+        (got - want).abs() < 1e-6 * want,
+        "gap {gap:e}: cut volume {got}, by hand {want}"
+    );
+    let order = cut.to_record().unwrap().1;
+    let top = cut
+        .face_at(&order, [0.0, 0.0, height], 1e-6)
+        .unwrap()
+        .unwrap();
+    solidcore_ops::offset::shell(&cut, &order, &[top], -wall).unwrap();
+    let report = cut.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "gap {gap:e}: shell {}", report.text);
+    assert_eq!(cut.solid_count().unwrap(), 1);
+    let inset_rim = rim - wall * det::sqrt(1.0 + slope * slope);
+    let cavity = hexagon_clipped_by_a_cone_volume(distance - wall, inset_rim, slope, wall, height);
+    let shell_want = want - cavity;
+    let shell_got = cut.volume(1e-9).unwrap();
+    assert!(
+        (shell_got - shell_want).abs() < 1e-6 * shell_want,
+        "gap {gap:e}: shell volume {shell_got}, by hand {shell_want}"
+    );
+}
+
+/// Exact contact at all six flats must retain the construction that already builds, including
+/// when frame rotation makes a distance land a rounding either side of zero.
+#[test]
+fn a_turned_hexagon_whose_flats_exactly_touch_a_cone_is_cut_and_shelled() {
+    all_fixes();
+    check_turned_hexagon_cone_cut_and_shell(0.0);
+}
+
+/// A gap beyond coincidence reach leaves the rim and each flat apart, while the cone's
+/// hyperbola lies gap/tan(60 degrees) above the flat's bottom edge. The near-touch run must
+/// make the same contact decision for those curves and leave a complete shell.
+#[test]
+fn a_turned_hexagon_whose_flats_nearly_touch_a_cone_is_cut_and_shelled() {
+    all_fixes();
+    check_turned_hexagon_cone_cut_and_shell(1.375e-5);
+}
+
 /// A cone's rim of radius 5 inside a prism of `sides` equal flats, every flat the same gap outside
 /// it, from 0.00000125 to 0.00002025 mm in steps of 0.000001: every corner comes off, at cones of
 /// 45, 60 and 75 degrees. Where a gap between two of the three curves at a flat is over a quarter
