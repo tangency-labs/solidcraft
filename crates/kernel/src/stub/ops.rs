@@ -19,6 +19,14 @@ use super::body::{Body, SplitTool, refused};
 use super::unanswered;
 use crate::{PathSeg, PointPath, PointPiece, RegionWithHistory, Result, SweepOptions};
 
+/// Distance to the first solid along a ray.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn first_support_distance<'a>(_solids: impl IntoIterator<Item = &'a Body>, _origin: Vec3, _direction: Vec3) -> Result<Option<f64>> {
+    refused("distance to a support")
+}
+
 /// Whether a run supported just inside a curve leaves the part at its tip.
 ///
 /// # Errors
@@ -265,7 +273,14 @@ pub fn loft_to_point(_plane: &Plane, _lp: &Loop2, _apex: Vec3) -> Result<Body> {
 ///
 /// # Errors
 /// Always, in the stub build.
-pub fn loft_sections_to_point(_sections: &[(Plane, Loop2)], _joins: &[bool], _apex: Vec3, _rails: &[Vec<Vec3>], _fit: RailFit) -> Result<Body> {
+pub fn loft_sections_to_point(
+    _sections: &[(Plane, Loop2)],
+    _joins: &[bool],
+    _apex: Vec3,
+    _rails: &[Vec<Vec3>],
+    _fit: RailFit,
+    _point_first: bool,
+) -> Result<Body> {
     refused("loft through sections to a point")
 }
 
@@ -804,6 +819,21 @@ pub fn fillet_max_each(_body: &Body, _edges: &[Vec3], _radius: f64, _turn: Fille
     refused("fillet max each")
 }
 
+/// `fillet_max_each`, with the picks whose edges a larger, overflowing round removed whole at the
+/// radii used: they are gone, so they are not rounded.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn fillet_max_each_removing(
+    _body: &Body,
+    _edges: &[Vec3],
+    _radius: f64,
+    _turn: FilletTurn,
+    _hint: Option<f64>,
+) -> Result<Option<(Vec<f64>, Body, Vec<Vec3>)>> {
+    refused("fillet max each removing")
+}
+
 /// Two equal rounds on the edges of a step that use up its riser, built as a pair where
 /// [`fillet_removing`] refuses them.
 ///
@@ -1088,11 +1118,20 @@ pub fn profile_curve_point(_pieces: &[Seg2], _fraction: f64) -> Result<Vec2> {
 /// opposite keeps its place and the original surface's own frame, and the middle is shaped to
 /// stay as close to the original surface as the conditions allow. Its history is over
 /// `[body, target]`: the face is the body's face, modified; its edges are new. With it comes a
-/// warning naming a trim at the kept side it could not keep.
+/// warning naming a trim at the kept side it could not keep. The body's other faces stay with
+/// `keep_others`; without, the rebuilt face is alone.
 ///
 /// # Errors
 /// Always, in the stub build.
-pub fn match_surface(_body: &Body, _faces: &[Vec3], _target: &Body, _target_pick: &[Vec3], _order: Continuity) -> Result<(Body, Option<String>)> {
+pub fn match_surface(
+    _body: &Body,
+    _faces: &[Vec3],
+    _target: &Body,
+    _target_pick: &[Vec3],
+    _order: Continuity,
+    _turned_side: bool,
+    _keep_others: bool,
+) -> Result<(Body, Option<String>)> {
     refused("match surface")
 }
 
@@ -1662,6 +1701,22 @@ pub fn extended_to_meet(
     refused("mutual trim")
 }
 
+/// The further ends of a surface that would come down on another.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn further_ends(_sheet: &Body, _drawn: &Body, _other: &Body) -> Result<Vec<Body>> {
+    refused("mutual trim")
+}
+
+/// What the cuts kept of two surfaces, extended at the ends short of each other.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn kept_ends_to_meet(_a: [&Body; 3], _b: [&Body; 3]) -> Result<([Option<(Body, bool)>; 2], Vec<FurtherSide>)> {
+    refused("mutual trim")
+}
+
 /// Why Split Body by a face leaves the body whole where the face's surface can't be continued:
 /// never asked in the stub build.
 ///
@@ -1981,12 +2036,17 @@ pub fn meeting_edges(
 }
 
 /// A ruled surface along the picked edges, with the interior control points of free strips' far
-/// curves given.
+/// curves given, with what the caller may want to say about the strips.
 ///
 /// # Errors
 /// Always, in the stub build.
-pub fn ruled_surface_with(_body: &Body, _at: &[Vec3], _r: &solidcraft_kernel_api::op_values::Ruled, _handles: &[Option<Vec<Vec3>>]) -> Result<Body> {
-    refused("ruled surface with")
+pub fn ruled_surface_noted(
+    _body: &Body,
+    _at: &[Vec3],
+    _r: &solidcraft_kernel_api::op_values::Ruled,
+    _handles: &[Option<Vec<Vec3>>],
+) -> Result<(Body, Vec<crate::RuledNote>)> {
+    refused("ruled surface")
 }
 
 /// How far an extension goes, over the stub's body.
@@ -2254,6 +2314,15 @@ pub fn fillet_hold_line(_body: &Body, _edges: &[Vec3], _hold: &[Vec3], _first: u
 /// Always, in the stub build.
 pub fn fillet_variable_spline_chain(_body: &Body, _edges: &[Vec3], _start: Vec3, _spline: &RadiusSpline) -> Result<Body> {
     refused("fillet variable spline chain")
+}
+
+/// Fillet several chains of edges in one blend, each of `chains` with the radius `spline` along the
+/// whole of it from its end nearest `start`.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn fillet_variable_spline_chains(_body: &Body, _chains: &[Vec<Vec3>], _start: Vec3, _spline: &RadiusSpline) -> Result<Body> {
+    refused("fillet variable spline chains")
 }
 
 /// A two-sided patch: one face that meets boundary `i` at the continuity its `order` asks for (G0 up
@@ -2675,11 +2744,16 @@ pub fn fair_faces(
     refused("fair faces")
 }
 
-/// A patch on the loop of edges at `at` whose picks may lie on several bodies, as `spec` asks.
+/// A patch on the loop of edges at `at` whose picks may lie on several bodies, as `spec` asks, with
+/// what the fill achieved.
 ///
 /// # Errors
 /// Always, in the stub build.
-pub fn patch_edges_across(_bodies: &[&Body], _at: &[Vec3], _spec: &solidcraft_kernel_api::op_values::PatchSpec) -> Result<Body> {
+pub fn patch_edges_across(
+    _bodies: &[&Body],
+    _at: &[Vec3],
+    _spec: &solidcraft_kernel_api::op_values::PatchSpec,
+) -> Result<(Body, solidcraft_kernel_api::op_values::PatchReport)> {
     refused("patch edges across")
 }
 
@@ -2986,6 +3060,14 @@ pub type ToNextEnd = solidcraft_kernel_api::op_values::ToNextEnd<Body>;
 /// # Errors
 /// Always, in the stub build.
 pub fn extrude_to_next(_prism: &Body, _bodies: &[&Body], _along: Vec3) -> Result<ToNextEnd> {
+    refused("the extrude To Next")
+}
+
+/// [`extrude_to_next`] for the tool of a cut.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn cut_to_next(_prism: &Body, _bodies: &[&Body], _along: Vec3) -> Result<ToNextEnd> {
     refused("the extrude To Next")
 }
 
