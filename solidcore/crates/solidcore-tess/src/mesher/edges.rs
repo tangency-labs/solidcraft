@@ -332,6 +332,10 @@ pub(crate) fn bisect_at(
         let len = pa.dist(pb);
         let rules = rules.along(pa, pb);
         let tol = rules.tol;
+        // In the box of a finer plan the facet angle outside holds too, as for the triangles
+        // ([`super::size::Turns`]): nothing divides an edge's chords later. Pinned by
+        // `a_chord_in_the_box_keeps_to_the_angle_outside_too`.
+        let turns = rules.turns();
         // The two half chords of an arc turning θ differ by θ/2.
         let bend = 2.0 * turn(pm - pa, pb - pm);
         // The curve's own direction at the middle against the chord, and the sag such a turn
@@ -339,18 +343,22 @@ pub(crate) fn bisect_at(
         let across = direction(m).map_or(0.0, |d| turn(d, pb - pa));
         let across_sag = 0.5 * len * det::tan(0.5 * across.min(QUARTER_TURN));
         let short = !(len > h_seg * (1.0 + 1e-9));
-        let straight = rules.turn.is_none_or(|t| !t.exceeds(bend, sag));
+        let straight = turns.is_none_or(|t| !t.exceeds(bend, sag));
         // Whatever the tolerance, no segment spans more than a quarter turn of its curve: a
         // small circle split into two half arcs would otherwise be two chords on one line,
         // a hole of no area (the 1 mm hole of a 990 mm plate at its 2 mm chord).
         let quarter = bend <= QUARTER_TURN;
         // The chord follows the curve's direction; the sag decides, as for the bend, whether
         // the facet angle applies.
-        let follows = across <= 0.5 * QUARTER_TURN && rules.turn.is_none_or(|t| !t.exceeds(across, across_sag));
+        let follows = across <= 0.5 * QUARTER_TURN && turns.is_none_or(|t| !t.exceeds(across, across_sag));
         let seen = short && straight && quarter && follows && sag <= tol;
         let strayed = seen && strays([a, b], [pa, pb]);
         let ok = seen && !strayed;
-        let over = excess(rules.turn, tol, h_seg, Chord { length: len, sag, bend, across, across_sag });
+        let broken = |turn| excess(turn, tol, h_seg, Chord { length: len, sag, bend, across, across_sag });
+        let over = match turns.and_then(|t| t.outside) {
+            Some(outside) => broken(rules.turn).max(broken(Some(outside))),
+            None => broken(rules.turn),
+        };
         // What it runs from the chord between the points is not measured, only that it is this far.
         let over = if strayed { over.max(BETWEEN) } else { over };
         Ok((Pending { a, b, pa, pb, m, pm, q1, q3, sag, tol, over, depth }, ok))
@@ -866,6 +874,32 @@ mod tests {
         let (_, sag, _) = nodes.capped.expect("the hairpin never settles");
         assert!((sag - 0.3).abs() < 1e-9, "the farthest chord: {sag}");
         assert!((nodes.tol - 0.01).abs() < 1e-15 && nodes.held, "each within its own tolerance: {}", nodes.tol);
+    }
+
+    /// (#42225 review) A circle in the box of a plan with a chord ten times finer than outside and a facet
+    /// angle of 30 degrees, where 10 hold outside: every chord keeps to both. By the box's own angle alone it
+    /// was 32 chords of 11.25 degrees, coarser than the plan without the box makes it.
+    #[test]
+    fn a_chord_in_the_box_keeps_to_the_angle_outside_too() {
+        use crate::mesher::size::{Focus, Turn};
+        let tau = std::f64::consts::TAU;
+        let point = |t: f64| Vec3::new(det::cos(tau * t), det::sin(tau * t), 0.0);
+        let at = |t: f64| -> Result<Vec3> { Ok(point(t)) };
+        let direction = |t: f64| Some(Vec3::new(-det::sin(tau * t), det::cos(tau * t), 0.0));
+        let turn = |degrees: f64| Some(Turn { angle: degrees.to_radians(), floor: 0.0 });
+        let corner = |x: f64| solidcore_record::Vec3::new(x, x, x);
+        let focus = Some(Focus { within: cad_geom::Aabb3 { min: corner(-2.0), max: corner(2.0) }, tol: 0.1, turn: turn(10.0) });
+        let chords = |rules: Rules, between: &Between<'_>| {
+            let nodes = bisect(&at, between, [0.0, 1.0], [point(0.0), point(1.0)], 4, &rules, f64::INFINITY).unwrap();
+            assert!(nodes.capped.is_none());
+            nodes.points.len() - 1
+        };
+        let directed = Between { direction: &direction, strays: &|_, _| false };
+        for between in [&directed, &Between::POINTS] {
+            assert_eq!(chords(Rules { tol: 0.01, max_len: f64::INFINITY, turn: turn(30.0), focus }, between), 64);
+            assert_eq!(chords(Rules { tol: 0.1, max_len: f64::INFINITY, turn: turn(10.0), focus: None }, between), 64);
+            assert_eq!(chords(Rules { tol: 0.01, max_len: f64::INFINITY, turn: turn(30.0), focus: None }, between), 32);
+        }
     }
 
     /// #33085: four whole turns of a coil (radius 8, lead 5, the crest helix of the reported ball

@@ -870,6 +870,27 @@ impl<P: PoleFlags, C: ChordAt> Flips<'_, P, C> {
         }) {
             return None;
         }
+        // Nor a side the pair keeps that turns more, where only the new triangle on it reaches into the
+        // box: [`refine`] asked the old one nothing, and does not come back. Pinned by
+        // `a_flip_into_the_box_keeps_the_turn_of_the_sides_it_leaves`.
+        let turns_more = |new: [Vec3; 3], old: [Vec3; 3], q: [(u32, [f64; 2]); 2], x: [Vec3; 2]| {
+            self.chord.turn_over(new).filter(|_| self.chord.turn_over(old).is_none()).is_some_and(|t| {
+                side_turn(self.s, q[0].1, q[1].1).is_some_and(|angle| {
+                    let middle = || self.off(mean(self.poles, q), (x[0] + x[1]) * 0.5);
+                    t.exceeds(angle, f64::INFINITY) && (t.exceeds(angle, middle()) || t.exceeds(angle, sag(q, x)))
+                })
+            })
+        };
+        let [old1, old2, new1, new2] = four;
+        if worse.is_finite()
+            && turn.is_some()
+            && (turns_more(new1, old1, [c, a], [pc, pa])
+                || turns_more(new1, old2, [a, d], [pa, pd])
+                || turns_more(new2, old2, [d, b], [pd, pb])
+                || turns_more(new2, old1, [b, c], [pb, pc]))
+        {
+            return None;
+        }
         Some(Flipped { tris: [n1, n2], metrics: [m1, m2] })
     }
 }
@@ -1143,6 +1164,45 @@ mod tests {
         assert_ne!(everywhere, old, "one tolerance for all: flipped");
         assert!(flipped(0.02), "a box the quarters keep to");
         assert!(!flipped(0.005), "a box they do not");
+    }
+
+    /// (#42225 review) Two triangles on a cylinder of radius 10 about a side that turns 60 degrees, whose
+    /// ends are 30 degrees from the other two corners: flipped to the side along the axis, which does not
+    /// turn at all. Neither reaches the box, and the flipped one on the left does: it brings its sides of
+    /// 30 degrees in, so it is made where the box takes 35 and not where it takes 20.
+    #[test]
+    fn a_flip_into_the_box_keeps_the_turn_of_the_sides_it_leaves() {
+        use solidcore::eval::plan::EvalCurve;
+        let s = EvalSurface::Revolved {
+            profile: EvalCurve { degree: 1, knots: vec![0.0, 0.0, 1.0, 1.0], ctrl: vec![[10.0, 0.0, -5.0, 1.0], [10.0, 0.0, 5.0, 1.0]] },
+            origin: (Vec3::ZERO).into(),
+            axis: (Vec3::Z).into(),
+            transform: [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]],
+            swap: false,
+        };
+        let face = super::super::poles::Face::new(s, 0.0);
+        let poles = Poles::new(&face, 1e-9);
+        let sixth = std::f64::consts::FRAC_PI_6;
+        // The line x = 0, y = 10 of the cylinder stands at a quarter turn.
+        let middle = std::f64::consts::FRAC_PI_2;
+        let uv = [[0.5, middle + sixth], [0.5, middle - sixth], [0.0, middle], [1.0, middle]];
+        let pos = uv.map(|q| point_at(&face, q).unwrap());
+        assert!((pos[0] - Vec3::new(-5.0, 75f64.sqrt(), 0.0)).len() < 1e-9 && (pos[3] - Vec3::new(0.0, 10.0, 5.0)).len() < 1e-9, "{pos:?}");
+        let old = [[0, 1, 2], [1, 0, 3]];
+        let p = solidcore_record::Vec3::new;
+        let within = cad_geom::Aabb3 { min: p(-8.0, 8.0, -1.0), max: p(-6.0, 11.0, 1.0) };
+        let flipped = |degrees: f64| {
+            let turn = Some(super::super::size::Turn { angle: degrees.to_radians(), floor: 0.001 });
+            let focus = Some(super::super::size::Focus { within, tol: 0.01, turn: None });
+            let rules = super::super::size::Rules { tol: 0.01, max_len: f64::INFINITY, turn, focus };
+            let reaches = |t: [u32; 3]| (&rules).turn_over(t.map(|i| pos[i as usize])).is_some();
+            assert_eq!([old[0], old[1], [0, 3, 2], [3, 1, 2]].map(reaches), [false, false, true, false]);
+            let mut tris = old;
+            flip_with_pos(&face, &rules, &poles, &pos, &uv, &mut tris, None);
+            tris != old
+        };
+        assert!(flipped(35.0), "a box that takes the sides of 30 degrees");
+        assert!(!flipped(20.0), "a box that does not");
     }
 
     /// Refining and flipping a coarse patch of a cylinder (every sag over the tolerance, so the

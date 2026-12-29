@@ -63,13 +63,13 @@ impl Turn {
     }
 }
 
-/// The turns a facet in the box of a finer plan is held to: the finer rules' own, and the one that
+/// The turns a chord or a facet in the box of a finer plan is held to: the finer rules' own, and the one that
 /// holds outside, which may ask for more where one of the two has the smaller angle and the other lets
 /// a facet sag less.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Turns {
-    own: Turn,
-    outside: Option<Turn>,
+    pub own: Turn,
+    pub outside: Option<Turn>,
 }
 
 impl Turns {
@@ -137,6 +137,12 @@ impl Rules {
         let [a, b, c] = t;
         let m = (a + b + c) * (1.0 / 3.0);
         self.at(m, m.dist(a).max(m.dist(b)).max(m.dist(c)))
+    }
+
+    /// The facet angles these rules hold a chord to: their own, and the one outside the box as well
+    /// where they are the finer ones.
+    pub(crate) fn turns(&self) -> Option<Turns> {
+        self.turn.map(|own| Turns { own, outside: self.focus.and_then(|f| f.turn) })
     }
 
     /// The rules outside the box: those of the body's own plan.
@@ -228,13 +234,14 @@ impl ChordAt for &Rules {
     }
     fn turn_over(self, t: [Vec3; 3]) -> Option<Turns> {
         let own = Rules::over(self, t);
-        let (focus, turn) = (own.focus?, own.turn?);
+        let (focus, turns) = (own.focus?, own.turns()?);
+        let turn = turns.own;
         // The same angle divides more facets where it lets them sag less. (Asked for the same angle
         // and sag everywhere, the plan is the one without a box, to the bit.)
         focus
             .turn
             .is_none_or(|outside| turn.angle < outside.angle || turn.floor < outside.floor)
-            .then_some(Turns { own: turn, outside: focus.turn })
+            .then_some(turns)
     }
 }
 
