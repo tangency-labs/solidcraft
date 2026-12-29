@@ -7,6 +7,7 @@
 //! are published in the widget registry under the names the app gives ([`Handles`]).
 
 use crate::BackingTooltipExt as _;
+use crate::app_bar_layout::application;
 use egui::{Align2, CornerRadius, FontId, Painter, Pos2, Rect, Sense, Stroke, pos2, vec2};
 use solidcraft_theme::Tokens;
 
@@ -1045,6 +1046,7 @@ fn action_button(ui: &mut egui::Ui, bar: Rect, slot: application::Span, b: &BarB
         item_opacity(ui.ctx(), b.id),
         if b.id == "overflow" { "more" } else { b.id },
     );
+    let main_hovered = resp.hovered();
     let mut press = if b.enabled && resp.backing_on_hover_text(b.tip).clicked() { ActionPress::Main } else { ActionPress::None };
     if let Some(menu_rect) = menu_rect {
         let menu_id = main_id.with("menu");
@@ -1055,7 +1057,7 @@ fn action_button(ui: &mut egui::Ui, bar: Rect, slot: application::Span, b: &BarB
             "redo" => "ui.redo_history_menu",
             _ => "ui.more",
         });
-        menu_resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, b.enabled, menu_tip.as_str()));
+        menu_resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, b.enabled, menu_tip));
         for prefix in handles.button {
             solidcraft_ui_registry::publish_target(&handle(prefix, &format!("{}:menu", b.id)), menu_rect);
         }
@@ -1064,7 +1066,7 @@ fn action_button(ui: &mut egui::Ui, bar: Rect, slot: application::Span, b: &BarB
         if menu_hot {
             ui.painter().rect_filled(menu_rect, ar_radius, t.hover);
         }
-        if menu_hot || resp.hovered() {
+        if menu_hot || main_hovered {
             ui.painter().line_segment(
                 [pos2(icon_rect.right(), whole.top() + 1.0), pos2(icon_rect.right(), whole.bottom() - 1.0)],
                 Stroke::new(1.0, t.border),
@@ -1151,7 +1153,7 @@ pub fn show_with_offers(ui: &mut egui::Ui, data: &AppBar, bar: Rect, content: Re
     let geometry = placed.application.clone().unwrap_or_default();
     begin_motion(ui.ctx(), content.width());
     let visible = |id: &str| geometry.visible.iter().any(|s| s == id);
-    let compact = geometry.compact;
+    let _compact = geometry.compact;
     let rect = |span: application::Span, height| {
         Rect::from_min_max(pos2(r.left() + span.left, r.center().y - height / 2.0), pos2(r.left() + span.right, r.center().y + height / 2.0))
     };

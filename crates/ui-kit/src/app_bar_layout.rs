@@ -377,7 +377,7 @@ pub mod application {
     }
 
     impl Span {
-        fn new(left: f32, width: f32) -> Self {
+        pub(crate) fn new(left: f32, width: f32) -> Self {
             Self { left, right: left + width }
         }
 
@@ -644,9 +644,9 @@ pub mod default_bar {
             file: 40.0,
             leading: None,
             actions: vec![
-                ActionMeasure { wide_only: false, menu: false },
-                ActionMeasure { wide_only: true, menu: true },
-                ActionMeasure { wide_only: true, menu: true },
+                application::ActionMeasure { wide_only: false, menu: false },
+                application::ActionMeasure { wide_only: true, menu: true },
+                application::ActionMeasure { wide_only: true, menu: true },
             ],
             quick: 0,
             report: 80.0,

@@ -2940,7 +2940,10 @@ fn app_bar_measured_groups_project_their_controls() {
     assert_eq!(g.leading, Some(Span { left: 84.0, right: 110.0 }));
     assert_eq!(g.home, Span { left: 114.0, right: 140.0 });
     assert_eq!(g.file, Span { left: 149.0, right: 189.0 });
-    assert_eq!(g.actions, [Some(206.0), Some(236.0), Some(266.0)]);
+    assert_eq!(
+        g.actions,
+        [Some(Span { left: 206.0, right: 232.0 }), Some(Span { left: 236.0, right: 262.0 }), Some(Span { left: 266.0, right: 292.0 }),]
+    );
     assert_eq!(g.quick, Some((296.0, 30.0)));
     assert_eq!(g.tabs_start, 438.0);
     // The same gap as between items now also precedes the caption buttons.
@@ -3000,7 +3003,7 @@ fn app_bar_hostile_measurements_are_finite_and_bounded() {
             m.name = v;
             m.file = v;
             m.leading = Some(v);
-            m.actions = vec![false; 10_000];
+            m.actions = vec![crate::app_bar_layout::application::ActionMeasure::default(); 10_000];
             m.quick = usize::MAX;
             m.report = v;
             m.pills = vec![v; 10_000];

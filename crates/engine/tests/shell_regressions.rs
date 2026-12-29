@@ -1212,6 +1212,7 @@ fn undo_lists_the_history_and_takes_back_several_steps_at_once() {
     assert_eq!(list, json!({"steps": [], "position": 0}));
     assert!(s.execute("edit.undo", &json!({})).is_err(), "nothing left to undo");
 
+    run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 20, "body_name": "Part"}));
     run(&mut s, "solid.box", json!({"corner": [5, 5, 0], "length": 10, "width": 10, "height": 10, "operation": "cut", "targets": ["Part"]}));
     let undone = s.execute("edit.undo", &json!({})).unwrap();
     assert_eq!(undone, json!({"undone": "Box"}));
