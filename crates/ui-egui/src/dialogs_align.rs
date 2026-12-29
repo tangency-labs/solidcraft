@@ -222,9 +222,14 @@ fn faces_a_way(p: &Value, key: &str) -> bool {
         || matches!(p.get(key).and_then(|v| v.get("snap")).and_then(Value::as_str), Some("face_center" | "circle_center"))
 }
 
-/// The Bodies or Components input's tooltip: what moves when it is left empty.
-pub(crate) fn objects_tip(components: bool) -> &'static str {
-    if components { "dialog.align_components_tip" } else { "dialog.align_objects_tip" }
+/// The Bodies or Components input's tooltip: what moves when it is left empty. While Bodies `follows` the
+/// From pick, that is the component the pick is in, when it is in one that can move.
+pub(crate) fn objects_tip(components: bool, follows: bool) -> &'static str {
+    match (components, follows) {
+        (true, _) => "dialog.align_components_tip",
+        (false, true) => "dialog.align_moves_tip",
+        (false, false) => "dialog.align_objects_tip",
+    }
 }
 
 /// Why Flip has no effect, as a message id: it needs one side that faces a way. `None` while

@@ -8686,6 +8686,82 @@ fn align_object_type_follows_match_axes_and_angle() {
     says(&mut h, true, "the axis on again");
 }
 
+/// What was picked to move, cleared after From and To: the window says what moves now, as OK does. The
+/// Bodies tooltip says it before the first pick, and only where the From pick decides.
+#[test]
+fn align_object_type_follows_when_the_bodies_are_cleared() {
+    let (mut h, head, ext, mount, nozzle) = toolhead_fixture();
+    h.app.start("solid.align");
+    assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].tip, Some("dialog.align_moves_tip"));
+    h.frames(2);
+    let d = h.app.dialog.as_mut().unwrap();
+    d.active = 0;
+    d.pick(&h.app.session, Sel::Body { name: nozzle.clone() });
+    for (input, body) in [(1, &nozzle), (2, &mount)] {
+        let d = h.app.dialog.as_mut().unwrap();
+        d.active = input;
+        d.pick(&h.app.session, Sel::Face { body: body.clone(), index: 0, point: cad_values::Vec3::ZERO });
+    }
+    h.frames(2);
+    let d = h.app.dialog.as_mut().unwrap();
+    assert!(matches!(d.kind, Kind::Align { components: false, .. }), "a body picked moves");
+    clear_input(d, 0);
+    h.frames(2);
+    let d = h.app.dialog.as_ref().unwrap();
+    assert!(matches!(d.kind, Kind::Align { components: true, .. }), "nothing picked: the From pick decides");
+    let (cmd, p) = crate::dialogs_align::command(&h.app, d).unwrap();
+    assert_eq!((cmd, &p["paths"]), ("occurrence.align", &json!([[head, ext]])), "{p}");
+    h.app.dialog = None;
+    h.app.preferences.align_from_moves_component = false;
+    h.app.start("solid.align");
+    assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].tip, Some("dialog.align_objects_tip"), "the preference off");
+}
+
+/// Cumulative snap moves the body the From pick is on, ticked before the picks or after, and From and To
+/// take the axes and points it adds however Object Type changed. Unticked, the From pick decides again.
+#[test]
+fn align_cumulative_snap_moves_the_body_and_keeps_its_picks() {
+    let datum = crate::selection::AXES | crate::selection::CONSTRUCTION_POINTS;
+    let says = |h: &mut Harness, component: bool, what: &str| {
+        h.frames(2);
+        let d = h.app.dialog.as_ref().unwrap();
+        assert!(matches!(d.kind, Kind::Align { components, .. } if components == component), "{what}");
+        let takes = if component { 0 } else { datum };
+        assert!(d.inputs[1..3].iter().all(|i| i.accept & datum == takes), "{what}: what From and To take");
+    };
+    for ticked_first in [true, false] {
+        let (mut h, _head, _ext, _mount, nozzle) = toolhead_fixture();
+        h.app.start("solid.align");
+        h.frames(2);
+        let toggle = |h: &mut Harness| h.step(&json!({"click": {"handle": "dialog:cumulative_snap"}})).unwrap();
+        if ticked_first {
+            toggle(&mut h);
+            h.frames(2);
+        }
+        let d = h.app.dialog.as_mut().unwrap();
+        d.active = 1;
+        d.pick(&h.app.session, Sel::Face { body: nozzle, index: 0, point: cad_values::Vec3::ZERO });
+        if !ticked_first {
+            says(&mut h, true, "picked without it");
+            toggle(&mut h);
+        }
+        says(&mut h, false, "with it");
+    }
+}
+
+/// In Assemble Mode a Components pick takes the placement under the active component, as before.
+#[test]
+fn align_components_pick_in_assemble_mode_is_unchanged() {
+    let (mut h, head, ext, _mount, nozzle) = toolhead_fixture();
+    h.app.start("solid.align");
+    assert_eq!(h.app.dialog.as_ref().unwrap().component_path_of_body(&h.app.session, &nozzle), Some(vec![head, ext]));
+    h.app.dialog = None;
+    h.app.run("assemble.begin", json!({})).unwrap();
+    h.app.start("occurrence.align");
+    let d = h.app.dialog.as_ref().unwrap();
+    assert_eq!(d.component_path_of_body(&h.app.session, &nozzle), Some(vec![head]));
+}
+
 /// The shared-subassembly warning looks at the component the From pick moves, with nothing in
 /// Components.
 #[test]

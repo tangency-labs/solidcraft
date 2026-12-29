@@ -1129,7 +1129,7 @@ pub struct Dialog {
     /// Align's rows: what [`align_facts`] last answered, and for which picks and values.
     align_facts: Option<(String, Option<&'static str>, bool)>,
     /// Match, axes and angle of Align as its Object Type last followed them.
-    align_followed: Option<(bool, [bool; 3], String)>,
+    align_followed: Option<([bool; 3], [bool; 3], String)>,
     /// The placements a pattern's or Mirror's body objects make up whole, for its offer to take
     /// those components instead ([`crate::pattern_components`]).
     pub(crate) whole_components: Option<crate::pattern_components::WholeCache>,
@@ -1909,7 +1909,8 @@ impl Dialog {
                 let components = id == "occurrence.align" || s.selection.iter().any(|x| matches!(x, Sel::Occurrence { .. }));
                 // Anything selected first becomes the Components pick, as for Align from the model.
                 let picked = !s.selection.is_empty();
-                let objects_tip = crate::dialogs_align::objects_tip(components);
+                let follows = !components && app.preferences.align_from_moves_component && !s.assembling();
+                let objects_tip = crate::dialogs_align::objects_tip(components, follows);
                 // Bodies also take sketch points and circles: a frame the bodies follow (#6257).
                 let picks = if components { ALIGN_COMPONENT_PICKS } else { ALIGN_PICKS };
                 // From the Assemble Mode tab the picks are the model's own faces, edges and corners,
@@ -3206,14 +3207,14 @@ impl Dialog {
 
     /// The component a body pick stands for in this dialog. Align takes the innermost component
     /// that owns the body (the Extruder inside the Toolhead, not the Toolhead): a click on a part
-    /// is the part to move. Others, and Align with `align_from_moves_component` off, take the
+    /// is the part to move. Others, Align in Assemble Mode or with `align_from_moves_component` off, take the
     /// placement under the active component ([`occurrence_path_of_body`]).
     pub(crate) fn component_path_of_body(&self, s: &Session, body: &str) -> Option<Vec<u64>> {
-        component_path_in(self.aligns_innermost(), s, body)
+        component_path_in(self.aligns_innermost(s), s, body)
     }
 
-    fn aligns_innermost(&self) -> bool {
-        matches!(self.kind, Kind::Align { .. }) && self.extra.contains_key(ALIGN_INNERMOST)
+    fn aligns_innermost(&self, s: &Session) -> bool {
+        matches!(self.kind, Kind::Align { .. }) && !s.assembling() && self.extra.contains_key(ALIGN_INNERMOST)
     }
 
     /// Does the active input pick component occurrences rather than bodies?
@@ -4071,12 +4072,13 @@ impl Dialog {
         self.follow_align_from(s);
     }
 
-    /// [`Self::follow_align_from`] when Align's Match, axes or angle changed: they decide with the
-    /// picks, and the rows change them without one. The first call only notes them: the type is as
+    /// [`Self::follow_align_from`] when Align's Match, Cumulative snap, axes or angle changed, or what was
+    /// picked to move was cleared: they decide with the picks, and the rows change them without one. The first call only notes them: the type is as
     /// the dialog opened with it.
     pub(crate) fn follow_align_values(&mut self, s: &Session) {
         let Kind::Align { axes, angle, .. } = &self.kind else { return };
-        let now = (crate::dialogs_align::frames::enabled(self), *axes, angle.clone());
+        let picked = self.inputs.first().is_some_and(|i| !i.items.is_empty());
+        let now = ([crate::dialogs_align::frames::enabled(self), self.align_matches.is_some(), picked], *axes, angle.clone());
         if self.align_followed.as_ref() == Some(&now) {
             return;
         }
@@ -4097,7 +4099,7 @@ impl Dialog {
         *components = component;
         if let Some(inp) = self.inputs.first_mut() {
             inp.label = if component { "Components" } else { "Bodies" };
-            inp.tip = Some(crate::dialogs_align::objects_tip(component));
+            inp.tip = Some(crate::dialogs_align::objects_tip(component, !component));
         }
         narrow_align_picks(self, component);
     }
@@ -4257,7 +4259,7 @@ impl Dialog {
         if add {
             self.group_thread_faces(s);
         }
-        let innermost = self.aligns_innermost();
+        let innermost = self.aligns_innermost(s);
         let Some(inp) = self.inputs.get_mut(self.active) else { return };
         if !add {
             inp.items.clear();
@@ -5958,7 +5960,7 @@ pub(crate) fn set_align_object(d: &mut Dialog, component: bool) {
         *components = component;
         inp.label = if *components { "Components" } else { "Bodies" };
         inp.accept = if *components { BODIES } else { selection::BODY_OR_FEATURE };
-        inp.tip = Some(crate::dialogs_align::objects_tip(*components));
+        inp.tip = Some(crate::dialogs_align::objects_tip(*components, false));
         let back = d.other_objects.get_mut(ty).map(std::mem::take).unwrap_or_default();
         let items = std::mem::replace(&mut inp.items, back);
         if let Some(slot) = d.other_objects.get_mut(cur) {
@@ -5973,9 +5975,10 @@ pub(crate) fn set_align_object(d: &mut Dialog, component: bool) {
 }
 
 /// From and To take what components align by (`narrow`), or again all that bodies do. Matching
-/// frames adds its own picks to both; its two U picks are left alone.
+/// frames adds its own picks to both, as Cumulative snap does; Match's two U picks are left alone.
 fn narrow_align_picks(d: &mut Dialog, narrow: bool) {
-    let picks = if narrow { ALIGN_COMPONENT_PICKS } else { ALIGN_PICKS } | selection::SNAP_POINTS;
+    let datum = if d.align_matches.is_some() { selection::AXES | selection::CONSTRUCTION_POINTS } else { 0 };
+    let picks = if narrow { ALIGN_COMPONENT_PICKS } else { ALIGN_PICKS } | selection::SNAP_POINTS | datum;
     for inp in d.inputs.iter_mut().skip(1).take(2) {
         inp.accept = picks;
     }
@@ -6018,7 +6021,8 @@ pub(crate) fn deeper_placement(s: &Session, body: &str) -> Option<Vec<u64>> {
 /// deeper than the active one, does not hold the To pick, can move on its own (not grounded,
 /// mirrored, kept by a link or held in a rigid group), and the picks and values are ones a
 /// component takes. Matching frames, a component takes every target, axis choice and angle, and a
-/// From pick that is on no body (a component's own frame) decides nothing.
+/// From pick that is on no body (a component's own frame) decides nothing. Cumulative snap moves the body:
+/// it holds the parts to move from its first match on, and takes fewer components than bodies.
 pub(crate) fn align_auto(s: &Session, d: &Dialog) -> Option<Option<Vec<u64>>> {
     let Kind::Align { axes, angle, .. } = &d.kind else { return None };
     if !d.extra.contains_key(ALIGN_INNERMOST)
@@ -6036,6 +6040,9 @@ pub(crate) fn align_auto(s: &Session, d: &Dialog) -> Option<Option<Vec<u64>>> {
     let matching = crate::dialogs_align::frames::enabled(d);
     if matching && pick(1).is_some_and(|from| on_body(from).is_none()) {
         return None;
+    }
+    if d.align_matches.is_some() {
+        return Some(None);
     }
     let component = || {
         let path = deeper_placement(s, &on_body(pick(1)?)?)?;
@@ -6301,18 +6308,7 @@ pub(crate) fn align_facts(app: &SolveApp, d: &mut Dialog) -> (Option<&'static st
     let Kind::Align { flip, components, axes, angle } = &d.kind else { return (None, false) };
     let s = &app.session;
     let picks: Vec<&Vec<Sel>> = d.inputs.iter().map(|i| &i.items).collect();
-    let key = format!(
-        "{:?}",
-        (
-            measured_design(s),
-            s.active_component,
-            &s.active_occurrence_path,
-            app.preferences.align_from_moves_component,
-            picks,
-            (flip, components, axes, angle),
-            &d.extra
-        )
-    );
+    let key = format!("{:?}", (measured_design(s), s.active_component, &s.active_occurrence_path, picks, (flip, components, axes, angle), &d.extra));
     if let Some((cached, blocked, shared)) = &d.align_facts
         && *cached == key
     {
@@ -6427,7 +6423,7 @@ pub(crate) fn align_components(app: &SolveApp, d: &Dialog) -> Result<Vec<Vec<u64
         Some(Sel::Face { body, .. } | Sel::Edge { body, .. } | Sel::Vertex { body, .. }) if !body.is_empty() => Some(body.clone()),
         _ => None,
     };
-    let innermost = app.preferences.align_from_moves_component;
+    let innermost = d.aligns_innermost(s);
     // A body handed over to Components is its innermost component.
     let picked: Vec<Sel> = sels(d, 0)
         .iter()
