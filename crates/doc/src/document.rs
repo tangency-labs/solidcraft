@@ -7802,7 +7802,9 @@ pub struct Feature {
     #[serde(default, skip_serializing_if = "is_root")]
     pub started_component: u64,
     /// For each picked edge (fillets, chamfers): where it sat in its body when picked, so it
-    /// is found again when earlier edits move or resize the body.
+    /// is found again when earlier edits move or resize the body. A patch, a boundary surface and
+    /// an extension keep it to tell whether the edge `edge_names` finds is the one picked (#37158):
+    /// one a name, [`crate::EdgeRef::NONE`] for a pick with none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub edge_refs: Vec<crate::EdgeRef>,
     /// Persistent names of the picked edges (resolved first; see `naming`).
@@ -7892,7 +7894,9 @@ pub struct Feature {
     /// (open, or the measure fails) stays `Some([])`. If it first splits several bodies, or one of
     /// several bodies one feature made, the record becomes `None`. `None` on older cuts and other
     /// features too. Those, and a body split only after the record was stored, have their pieces
-    /// ordered by their faces alone.
+    /// ordered by their faces alone. A cut made since #43524 adds a second entry for the body where
+    /// it can, `[id, face]` with the least name of a face the body had that only that piece holds: it
+    /// finds the piece where no piece has the face the cut made any more (its outline drawn anew).
     /// A Split Body made since #39553 records its piece too, its largest the first time: the place of
     /// the piece among those the tool gives (`piece:1`), or a face name the body had that only that
     /// piece holds (`lineage::kept_split_piece`). A `keep_name_at` point goes before it, and so does a whole
@@ -12671,8 +12675,9 @@ impl Document {
         moved_from: Option<&Sketch>,
         analysis: solidcraft_sketch::Analysis,
     ) -> Result<solidcraft_sketch::SolveReport> {
+        let readings = solidcraft_sketch::DrivenReadings::of(sk);
         let report = self.solve_sketch_once(vals, sk, stored, moved_from, analysis)?;
-        self.settle_own_driven(vals, sk, report, analysis)
+        self.settle_own_driven(vals, sk, &readings, report, analysis)
     }
 
     /// One solve of [`Self::solve_sketch_with_analysis`], with the values in `vals`.
@@ -12702,6 +12707,7 @@ impl Document {
             sk.points.iter().zip(&from.points).any(|(p, q)| (p.fixed || p.link.is_some()) && p.id == q.id && p.pos != q.pos)
                 || sk.curves.iter().zip(&from.curves).any(|(c, s)| c.link.is_some() && c.id == s.id && linked_radius(c) != linked_radius(s))
         });
+        let mut readings = solidcraft_sketch::DrivenReadings::of(sk);
         let before = offsets.then(|| sk.clone());
         let mut report = solidcraft_sketch::solve_after_edit_with_analysis(sk, stored, was(sk).as_deref(), first_analysis);
         // Links that moved far (a large change of a size upstream): when the jump fails, or
@@ -12729,8 +12735,12 @@ impl Document {
             }
         }
         if offsets {
+            // The solve so far is not published: what the driven angles read there says nothing
+            // about how the next one reads them. The refresh may renumber the curves they name.
+            readings.restore_angles(sk);
             // Source dimensions may have moved curves during the solve.
             sk.refresh_offsets()?;
+            readings.take(sk);
             report = if report.ok() {
                 // This solve starts from the first one's result and compares nothing with the
                 // stored state: a smooth joint the first one doubled back is still a refusal
@@ -12756,11 +12766,13 @@ impl Document {
             };
             // An attachment to the old offset can prevent the source from moving at all.
             // Retry from a source-only seed, adopting it only if every constraint still holds.
-            if !report.ok()
-                && report.oversized.is_none()
-                && let Some(retried) = sk.solve_after_offset_edit(stored, was(sk).as_deref(), analysis)
-            {
-                report = retried;
+            if !report.ok() && report.oversized.is_none() {
+                let mut retry = sk.clone();
+                readings.restore_angles(&mut retry);
+                if let Some(retried) = retry.solve_after_offset_edit(stored, was(sk).as_deref(), analysis) {
+                    *sk = retry;
+                    report = retried;
+                }
             }
         }
         // The 3D constraints (#10608), reported apart: the planar report is the planar sketch's,

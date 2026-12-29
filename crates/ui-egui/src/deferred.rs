@@ -633,7 +633,7 @@ impl SolveApp {
         match replies {
             None => {
                 ended(self, "delete_check", Outcome::Failed("the delete could not be checked".into()));
-                self.set_status("the delete could not be checked", true);
+                self.set_status(tr!(self, "delete.check_failed"), true);
             }
             Some(_) if check.revision != self.session.revision => check.then.restart(self),
             Some(replies) => {
