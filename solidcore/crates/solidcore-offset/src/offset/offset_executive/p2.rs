@@ -7375,16 +7375,16 @@ pub(crate) fn stitch_merged_offset(
 }
 
 /// Whether `walls` has lamina edges, and every one runs along a lamina edge of `sheet`, the sheet its
-/// side walls stand on: five points of it, its ends among them, lie on that edge's curve as
+/// side walls stand on: all of it is proved to lie on that edge's curve ([`curve_within_edge`]) as
 /// near as the stitch asks of two edges it glues (the tolerance of `walls`, or the two edges'
-/// tolerances added). `false` where a point cannot be dropped onto a curve, or where `walls` has no
-/// lamina edge: what keeps it from being closed is then not its rim.
+/// tolerances added). `false` where that can't be proved, or where `walls` has no lamina edge: what
+/// keeps it from being closed is then not its rim.
 ///
 /// # Errors
 ///
 /// [`SolidError::NotFound`] for a dangling id, and what [`crate::error::ignored`] passes on.
 fn open_at_rim_only(kernel: &Kernel, walls: &Brep, sheet: &Brep) -> Result<bool> {
-    use crate::geom::global_solver::SolverOperation;
+    use crate::intersect::curve_class::p3::curve_within_edge;
     use crate::nurbs::b_spline_curve::p2::BoundingBoxRequest;
     use crate::topology::edge;
 
@@ -7404,9 +7404,10 @@ fn open_at_rim_only(kernel: &Kernel, walls: &Brep, sheet: &Brep) -> Result<bool>
         let Some(reach) = crate::error::ignored(boxes)?.and_then(|b| b.normal) else {
             return Ok(false);
         };
+        let start = edge::start_vertex(sheet, e)?;
         rim.push((
-            curve,
-            edge::interval(sheet, e)?,
+            (curve, edge::interval(sheet, e)?),
+            start.is_some() && start == edge::end_vertex(sheet, e)?,
             edge::tolerance(sheet, e)?,
             reach,
         ));
@@ -7422,37 +7423,20 @@ fn open_at_rim_only(kernel: &Kernel, walls: &Brep, sheet: &Brep) -> Result<bool>
         };
         let run = edge::interval(walls, e)?;
         some = true;
-        let mut points = Vec::new();
-        for part in [0.0, 1.0, 0.5, 0.25, 0.75] {
-            let Some(at) = crate::error::ignored(curve.evaluate_point(kernel, run.evaluate(part)))?
-            else {
-                return Ok(false);
-            };
-            points.push(at);
-        }
+        let middle = crate::error::ignored(curve.evaluate_point(kernel, run.evaluate(0.5)))?;
+        let Some(middle) = middle else {
+            return Ok(false);
+        };
         let own = edge::tolerance(walls, e)?;
         let mut stands = false;
-        for (under, along, tolerance, reach) in &rim {
+        for ((under, along), closed, tolerance, reach) in &rim {
             let near = walls.tolerance().max(own + tolerance);
-            let mut on = true;
-            for &at in &points {
-                on = reach.may_reach_point(at, near) && {
-                    let dropped = under.drop_point(
-                        kernel,
-                        along,
-                        at,
-                        None,
-                        f64::MAX,
-                        None,
-                        SolverOperation::Minimize,
-                    );
-                    crate::error::ignored(dropped)?.is_some_and(|d| d.success && d.distance <= near)
-                };
-                if !on {
-                    break;
-                }
+            // (the box only spares the proof along an edge elsewhere on the rim)
+            if !reach.may_reach_point(middle, near) {
+                continue;
             }
-            if on {
+            let within = curve_within_edge(kernel, (curve, &run), (*under, along), *closed, near);
+            if crate::error::ignored(within)? == Some(true) {
                 stands = true;
                 break;
             }
@@ -11812,6 +11796,58 @@ mod tests {
         stitch_merged_offset(&mut k, &mut b, false, None).unwrap();
         assert!(!brep_is_closed_manifold(&b).unwrap());
         assert_eq!(bp1::faces(&b, None).unwrap().len(), 12);
+    }
+
+    /// solidcraft#41439: the walls of a thickened sheet are open at its rim only where each open edge
+    /// lies on the rim all along. One that does so at its ends, its middle and its quarters, and
+    /// is 0.004 off it halfway between two of them, does not.
+    #[test]
+    fn an_open_edge_off_the_rim_between_its_quarters_is_not_on_the_rim() {
+        use crate::nurbs::b_spline_curve::BSplineCurve;
+        use crate::nurbs::crv_basic::Curve as NurbCurve;
+        use crate::nurbs::math::{CPoint, NOW};
+        use crate::primitive::api_primitives::create_plane;
+        let mut k = Kernel::default();
+        let sheet = create_plane(&mut k, Vec3::ZERO, 10.0, 10.0).unwrap();
+        for (off, on_the_rim) in [(0.0, true), (0.004, false)] {
+            let mut walls = create_plane(&mut k, Vec3::ZERO, 10.0, 10.0).unwrap();
+            assert!(open_at_rim_only(&k, &walls, &sheet).unwrap());
+            let e = bp1::edges(&walls, None).unwrap()[0];
+            assert!(eu::edge_is_lamina(&walls, e).unwrap());
+            let run = crate::topology::edge::interval(&walls, e).unwrap();
+            let parts = [
+                (0.0, 0.0),
+                (0.125, off),
+                (0.25, 0.0),
+                (0.5, 0.0),
+                (0.75, 0.0),
+                (1.0, 0.0),
+            ];
+            let old = crate::topology::edge::curve(&walls, e).unwrap().unwrap();
+            let at = |part: f64| old.evaluate_point(&k, run.evaluate(part)).unwrap();
+            let points: Vec<CPoint> = parts
+                .iter()
+                .map(|&(part, up)| {
+                    let p = at(part);
+                    CPoint::new(p.x, p.y, p.z + up, NOW)
+                })
+                .collect();
+            let mut knots = vec![run.min()];
+            knots.extend(parts.map(|(part, _)| run.evaluate(part)));
+            knots.push(run.max());
+            let net = NurbCurve::new(points, 1, knots).unwrap();
+            let bent = Curve::from(BSplineCurve::from_nurb(net, 3, false));
+            for part in [0.0, 0.25, 0.5, 0.75, 1.0] {
+                let p = bent.evaluate_point(&k, run.evaluate(part)).unwrap();
+                assert!(p.distance(at(part)) < 1e-12);
+            }
+            walls.edge_mut(e).unwrap().curve = Some(bent);
+            assert_eq!(
+                open_at_rim_only(&k, &walls, &sheet).unwrap(),
+                on_the_rim,
+                "{off} off"
+            );
+        }
     }
 
     /// WR-346: an r 1, h 4 cylinder's extended inset by 1 or 1.5 collapses its side wall
