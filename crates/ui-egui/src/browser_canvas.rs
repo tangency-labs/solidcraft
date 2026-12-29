@@ -2481,6 +2481,7 @@ mod tests {
     /// The card has no scroll bar, so many images, or long names, are cut short in it.
     #[test]
     fn the_delete_question_stays_short_with_many_canvases() {
+        crate::i18n::install();
         let names: Vec<String> = (1..=300).map(|n| format!("Scan {n} {}", "long name ".repeat(30))).collect();
         let said = crate::delete::lost_canvases(&names);
         assert!(said.contains("Scan 6 ") && !said.contains("Scan 7 ") && said.contains("294"), "{said}");
