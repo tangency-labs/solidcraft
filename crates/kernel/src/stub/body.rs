@@ -1508,7 +1508,7 @@ impl Body {
     /// Whether blends made in one call on `before` kept to their copies: never in the stub
     /// build, so the copies are blended one by one.
     #[must_use]
-    pub fn blends_kept_apart_from(&self, _before: &Body, _copies: &[Vec<Vec3>]) -> bool {
+    pub fn blends_kept_apart_from(&self, _before: &Body, _copies: &[Vec<Vec3>], _reach: Option<f64>) -> bool {
         unanswered("Body::blends_kept_apart_from", false)
     }
 
@@ -2599,6 +2599,30 @@ pub fn point_farthest(_p: Vec3, _b: &Body) -> Result<Option<BodyDistance>> {
 /// # Errors
 /// Always, in the stub build.
 pub fn segment_closest(_start: Vec3, _end: Vec3, _body: &Body, _to: Members) -> Result<Option<BodyDistance>> {
+    refused("closest point")
+}
+
+/// The points of `path` and of `body`'s members `to` closest to each other.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn path_closest(_path: &[crate::PathSeg], _body: &Body, _to: Members) -> Result<Option<BodyDistance>> {
+    refused("closest point")
+}
+
+/// The points of two paths closest to each other.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn paths_closest(_a: &[crate::PathSeg], _b: &[crate::PathSeg]) -> Result<BodyDistance> {
+    refused("closest point")
+}
+
+/// The point of `path` closest to `p`.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn path_point_closest(_path: &[crate::PathSeg], _p: Vec3) -> Result<BodyDistance> {
     refused("closest point")
 }
 
