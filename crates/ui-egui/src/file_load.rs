@@ -4708,6 +4708,8 @@ M30
     /// not (#42728).
     #[test]
     fn an_open_tab_follows_its_file_when_opened_again_asked_about_or_focused() {
+        // Read before the first window is made, which installs the messages otherwise.
+        crate::i18n::install();
         let said = tr!("document.writable_again").to_string();
         for how in ["doc.open", "ui.documents", "focus"] {
             let mut h = crate::scenario::Harness::new();
