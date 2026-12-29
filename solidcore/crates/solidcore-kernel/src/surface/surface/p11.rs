@@ -2103,6 +2103,19 @@ impl Surface {
             });
         }
 
+        // Exact affine lift of a 2D B-spline curve onto a Plane when its control hull stays
+        // inside the plane's evaluation domain (or out-of-bounds evaluation is enabled): avoids
+        // cubic Hermite subdivision and preserves exact rational arcs and parameterization at
+        // every scale (#34865). Only in an operation run again because the fitted lift failed it
+        // ([`Kernel::with_exact_plane_lift`]).
+        if let (true, SurfaceKind::Plane(plane)) = (k.caches.exact_plane_lift.get(), self.kind()) {
+            if let Some(lifted) =
+                lift_bspline_on_plane(k, plane, uv_curve, interval, approx_tol_3d)?
+            {
+                return Ok(lifted);
+            }
+        }
+
         // sSegments: parameter values where the projected 3D curve is only C0
         let mut segments = vec![interval.min(), interval.max()];
         let mut break_params: Vec<f64> = Vec::new();
@@ -2331,6 +2344,179 @@ impl Surface {
             max_approx_dev,
         })
     }
+}
+
+/// Exact affine lift of a 2D [`BSplineCurve`](crate::nurbs::b_spline_curve::BSplineCurve) onto a
+/// [`Plane`] over `interval`.
+///
+/// A plane maps `(u, v)` affinely to `origin + (u * uv_scale.x) * x_axis + (v * uv_scale.y) *
+/// y_axis`, clamped to `plane.evaluation_domain()` when out-of-bounds evaluation is disabled. For
+/// any B-spline curve with finite control points and positive weights (so the curve lies within
+/// the convex hull of its control polygon) whose control polygon stays inside the plane's
+/// evaluation domain (within `dom.scaled_zero()`), mapping each control point directly through
+/// `plane.evaluate_point_fast` gives the exact 3D NURBS curve with zero approximation error,
+/// preserving exact rational arcs and parameterization at every scale (#34865).
+///
+/// Returns `Ok(None)` when the curve cannot take the exact affine path (not a B-spline, missing
+/// NURB, interval outside its natural domain, non-positive weights, or control polygon outside a
+/// clamping plane's domain), leaving the caller to run the general `CrvOnSurf` approximation.
+fn lift_bspline_on_plane(
+    k: &Kernel,
+    plane: &Plane,
+    uv_curve: &Curve,
+    interval: &Extent1d,
+    approx_tol_3d: f64,
+) -> Result<Option<LiftedCurve>> {
+    use crate::geom::tol::ScaledZero;
+    use crate::nurbs::b_spline_curve::{BSplineCurve, CanonicalData};
+
+    let CurveKind::BSpline(bs) = uv_curve.kind() else {
+        return Ok(None);
+    };
+    if bs.gw_nurb().is_none() {
+        return Ok(None);
+    }
+    let nat = bs.natural_interval();
+    if !interval.is_bounded()
+        || !interval.min().is_finite()
+        || !interval.max().is_finite()
+        || interval.min() >= interval.max()
+        || !interval.is_contained_by(&nat, EFF_ZERO)
+    {
+        return Ok(None);
+    }
+
+    let mut copy = bs.clone_exact();
+    if !interval.are_equal(&nat, EFF_ZERO) {
+        let mut ivl = *interval;
+        copy.trim(k, &mut ivl, TrimMode::Notify)?;
+    }
+    let c = copy.canonical()?;
+    let rational = copy.is_rational()?;
+    if rational && !c.weights.iter().all(|w| w.is_finite() && *w > 0.0) {
+        return Ok(None);
+    }
+    if !c
+        .control_points
+        .iter()
+        .all(|p| p.x.is_finite() && p.y.is_finite())
+    {
+        return Ok(None);
+    }
+    if let Some(dom) = plane.evaluation_domain() {
+        let scale = plane.uv_scale();
+        let max_scale = max2(max2(scale.x.abs(), scale.y.abs()), 1.0);
+        let clamp_budget = if approx_tol_3d.is_finite() && approx_tol_3d > 0.0 {
+            approx_tol_3d / (4.0 * max_scale)
+        } else {
+            0.0
+        };
+        let uv_tol = max2(dom.scaled_zero(), clamp_budget.min(EFF_ZERO_SQRT / 10.0));
+        if !curve_stays_in_domain(k, copy.nurb_ref()?, &dom, uv_tol)? {
+            return Ok(None);
+        }
+    }
+
+    let mut pts_3d = Vec::new();
+    for cp in &c.control_points {
+        pts_3d.push(plane.evaluate_point_fast(Point2::new(cp.x, cp.y)));
+    }
+    let lifted = BSplineCurve::create_canonical(&CanonicalData {
+        dim: 3,
+        degree: c.degree,
+        control_points: &pts_3d,
+        form: c.form,
+        knot_multiplicities: &c.knot_multiplicities,
+        knots: &c.knots,
+        knot_type: c.knot_type,
+        weights: if rational { Some(&c.weights) } else { None },
+        trim: None,
+    })?;
+
+    // Match the general lift's degeneracy check so degenerate UV trims still return NothingLifted.
+    let lifted_ivl = lifted.natural_interval();
+    let pnt1 = lifted.evaluate_point(lifted_ivl.min())?;
+    let mut degenerate = true;
+    for ii in 1..=10_u32 {
+        let pnt2 = lifted.evaluate_point(lifted_ivl.evaluate(f64::from(ii) / 10.0))?;
+        if pnt2.distance(pnt1) > approx_tol_3d / 100.0 {
+            degenerate = false;
+            break;
+        }
+    }
+    if degenerate {
+        return Err(SolidError::surface(OP_LIFT, SurfaceFailure::NothingLifted));
+    }
+
+    Ok(Some(LiftedCurve {
+        curve: Curve::from(lifted),
+        max_approx_dev: 0.0,
+    }))
+}
+
+/// Certifies by Bezier decomposition and de Casteljau convex-hull subdivision that every point
+/// of `nurb` lies inside `domain` enlarged by `tol` (matching `uv_piece_in_domain`'s convex-hull
+/// proof for rational curves whose tangent-intersection control points extend past `domain` even
+/// though the curve stays inside it, such as an extended circular arc tangent to a plane's sides,
+/// #34865). Returns `Ok(false)` whenever any point leaves the enlarged domain or the bounded work
+/// budget cannot certify containment.
+fn curve_stays_in_domain(
+    k: &Kernel,
+    nurb: &crate::nurbs::crv_basic::Curve,
+    domain: &Extent2d,
+    tol: f64,
+) -> Result<bool> {
+    use crate::nurbs::math::NOW;
+
+    const MAX_DEPTH: u32 = 24;
+    const MAX_VISITED: usize = 8192;
+
+    let p = nurb.degree();
+    let mut stack = Vec::new();
+    for seg in nurb.decompose_bez()?.into_iter().rev() {
+        stack.push((seg.cpts().to_vec(), 0_u32));
+    }
+    let lo_d = domain.min();
+    let hi_d = domain.max();
+    let mut visited = 0_usize;
+    while let Some((pw, depth)) = stack.pop() {
+        k.check_cancelled(OP_LIFT)?;
+        visited += 1;
+        for q in [pw.first(), pw.last()].into_iter().flatten() {
+            let e = q.to_euclid();
+            if !domain.contains_point(Point2::new(e.x, e.y), tol) {
+                return Ok(false);
+            }
+        }
+        if pw.iter().any(|c| c.w != NOW && c.w <= 0.0) {
+            return Ok(false);
+        }
+        let mut lo_x = f64::INFINITY;
+        let mut lo_y = f64::INFINITY;
+        let mut hi_x = f64::NEG_INFINITY;
+        let mut hi_y = f64::NEG_INFINITY;
+        for c in &pw {
+            let e = c.to_euclid();
+            lo_x = lo_x.min(e.x);
+            lo_y = lo_y.min(e.y);
+            hi_x = hi_x.max(e.x);
+            hi_y = hi_y.max(e.y);
+        }
+        if lo_x >= lo_d.x - tol
+            && hi_x <= hi_d.x + tol
+            && lo_y >= lo_d.y - tol
+            && hi_y <= hi_d.y + tol
+        {
+            continue;
+        }
+        if depth >= MAX_DEPTH || visited >= MAX_VISITED {
+            return Ok(false);
+        }
+        let (left, right) = crate::nurbs::bezier::split(&pw, p, 0.5)?;
+        stack.push((right, depth + 1));
+        stack.push((left, depth + 1));
+    }
+    Ok(true)
 }
 
 #[cfg(test)]
@@ -3222,5 +3408,138 @@ mod tests {
             worst <= tol,
             "parametric mismatch {worst:e} exceeded tol {tol:e}"
         );
+    }
+
+    /// Lifting a 2D rational quadratic quarter-circle B-spline onto a `Plane` maps its control
+    /// points affinely with zero approximation error, preserving degree 2, rational weights, and
+    /// exact parameterization at large scales (`s = 200000`), while a B-spline whose control
+    /// polygon leaves a clamping plane's domain still falls back to the clamping path (#34865).
+    #[test]
+    fn lift_curve_on_plane_preserves_exact_rational_arc_and_clamps_outside_domain() {
+        use crate::nurbs::b_spline_curve::{
+            BSplineCurve, BSplineCurveForm, CanonicalData, KnotType,
+        };
+
+        let k = Kernel::default();
+        k.caches.exact_plane_lift.set(true);
+        let s = 200_000.0_f64;
+        let r = s * 0.5;
+        let dom = Extent2d::from_bounds(0.0, 0.0, s, s);
+        let z = 20_000.0_f64;
+        let surf = Surface::from(Plane::new(
+            Point3::new(0.0, 0.0, z),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec2::new(1.0, 1.0),
+            &dom,
+        ));
+        let w = 0.5_f64.sqrt();
+        let uv_arc = BSplineCurve::create_canonical(&CanonicalData {
+            dim: 2,
+            degree: 2,
+            control_points: &[
+                Point3::new(s, r, 0.0),
+                Point3::new(s, s, 0.0),
+                Point3::new(r, s, 0.0),
+            ],
+            form: BSplineCurveForm::CircularArc,
+            knot_multiplicities: &[3, 3],
+            knots: &[0.0, 0.25],
+            knot_type: KnotType::Unspecified,
+            weights: Some(&[1.0, w, 1.0]),
+            trim: None,
+        })
+        .unwrap();
+        let uv_curve = Curve::from(uv_arc);
+        let ivl = uv_curve.natural_interval();
+
+        let lifted = surf
+            .lift_curve_matching_parameterization(&k, &dom, &uv_curve, &ivl, 1e-5, false)
+            .unwrap();
+        assert_eq!(lifted.max_approx_dev, 0.0);
+        let CurveKind::BSpline(bs) = lifted.curve.kind() else {
+            panic!("expected exact BSplineCurve from plane lift");
+        };
+        assert_eq!(bs.degree().unwrap(), 2);
+        assert_eq!(bs.number_control_points().unwrap(), 3);
+        assert!(bs.is_rational().unwrap());
+        for i in 0..=20 {
+            let t = ivl.evaluate(f64::from(i) / 20.0);
+            let uv = uv_curve.evaluate_point(&k, t).unwrap();
+            let got = lifted.curve.evaluate_point(&k, t).unwrap();
+            let want = Point3::new(uv.x, uv.y, z);
+            assert!(
+                got.distance(want) <= 1e-9,
+                "t={t}: got {got:?}, want {want:?}"
+            );
+        }
+
+        // Rotated 90° rational arc from -45° to +45° tangent to u = s: its middle control point
+        // sits at u = r + r * sqrt(2) > s, outside the domain, while every point of the arc lies
+        // inside [0, s]^2. Bezier convex-hull subdivision certifies it for the exact affine lift.
+        let half = r * w;
+        let uv_rotated = BSplineCurve::create_canonical(&CanonicalData {
+            dim: 2,
+            degree: 2,
+            control_points: &[
+                Point3::new(r + half, r - half, 0.0),
+                Point3::new(r + r * 2.0_f64.sqrt(), r, 0.0),
+                Point3::new(r + half, r + half, 0.0),
+            ],
+            form: BSplineCurveForm::CircularArc,
+            knot_multiplicities: &[3, 3],
+            knots: &[0.0, 1.0],
+            knot_type: KnotType::Unspecified,
+            weights: Some(&[1.0, w, 1.0]),
+            trim: None,
+        })
+        .unwrap();
+        let rot_curve = Curve::from(uv_rotated);
+        let rot_ivl = rot_curve.natural_interval();
+        let lifted_rot = surf
+            .lift_curve_matching_parameterization(&k, &dom, &rot_curve, &rot_ivl, 1e-5, false)
+            .unwrap();
+        assert_eq!(lifted_rot.max_approx_dev, 0.0);
+        let CurveKind::BSpline(rot_bs) = lifted_rot.curve.kind() else {
+            panic!("expected exact BSplineCurve from rotated arc plane lift");
+        };
+        assert_eq!(rot_bs.degree().unwrap(), 2);
+        assert_eq!(rot_bs.number_control_points().unwrap(), 3);
+        assert!(rot_bs.is_rational().unwrap());
+
+        // Control polygon outside a clamping plane's domain must still clamp to the boundary.
+        let small_dom = Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0);
+        let clamping = Surface::from(Plane::new(
+            Point3::new(0.0, 0.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec2::new(1.0, 1.0),
+            &small_dom,
+        ));
+        let outside = BSplineCurve::create_canonical(&CanonicalData {
+            dim: 2,
+            degree: 2,
+            control_points: &[
+                Point3::new(2.0, 0.0, 0.0),
+                Point3::new(3.0, 0.5, 0.0),
+                Point3::new(2.0, 1.0, 0.0),
+            ],
+            form: BSplineCurveForm::Unspecified,
+            knot_multiplicities: &[3, 3],
+            knots: &[0.0, 1.0],
+            knot_type: KnotType::Unspecified,
+            weights: None,
+            trim: None,
+        })
+        .unwrap();
+        let outside_curve = Curve::from(outside);
+        let outside_ivl = outside_curve.natural_interval();
+        let clamped = clamping
+            .lift_curve(&k, &small_dom, &outside_curve, &outside_ivl, 1e-6, false)
+            .unwrap();
+        for t in [0.0, 0.5, 1.0] {
+            let p = clamped.curve.evaluate_point(&k, t).unwrap();
+            assert!((p.x - 1.0).abs() <= 1e-6, "expected clamped x=1, got {p:?}");
+        }
     }
 }

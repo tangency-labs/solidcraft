@@ -1389,6 +1389,204 @@ fn a_round_saved_with_the_other_caps_number_finds_its_edge_at_its_pick() {
     assert_eq!(reselect(&elsewhere, "Round").as_deref(), Some(saved.as_str()));
 }
 
+/// The design of `s` saved with changes `edit` makes to its chamfer "Ch" and its pattern "Copies",
+/// opened again.
+fn copies_chamfer_reopened(s: &Session, edit: impl Fn(&mut Value, &mut Value)) -> Session {
+    let mut doc: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    let features = doc["features"].as_array_mut().unwrap();
+    let mut take = |name: &str| {
+        let at = features.iter().position(|f| f["name"] == name).unwrap_or_else(|| panic!("{name}"));
+        (at, features[at].take())
+    };
+    let ((ch, mut chamfer), (row, mut copies)) = (take("Ch"), take("Copies"));
+    edit(&mut chamfer, &mut copies);
+    (features[ch], features[row]) = (chamfer, copies);
+    crate::session_new(solidcraft_doc::Document::from_json(&doc.to_string()).unwrap())
+}
+
+/// Whether the chamfer "Ch" warns that its edge, stored as `name`, was found where it lies and not by
+/// its name.
+fn ch_found_by_geometry(s: &Session, name: &str) -> bool {
+    warning(s, "Ch").is_some_and(|w| w.contains(&format!("edge `{name}` was found by geometry, not exact history; check it")))
+}
+
+/// #38673: up to 0.63.0 the round of a patterned copy could be stored by its number among the
+/// faces of the pattern's result (`F11:face:40|F2:top`), and history names it now. A chamfer saved
+/// so on the round's top edge is on that edge again, and says to check it: its pick lies on that
+/// edge alone, between a face of the pattern and the face the name still gives. The part is the
+/// issue's with one rib to a slot and two slots.
+#[test]
+fn a_chamfer_saved_on_a_copied_rounds_numbered_face_finds_its_edge_at_its_pick() {
+    let mut s = crate::session();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "PlateSketch"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-60, -45], "p1": [60, 45]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "PlateSketch", "distance": 8, "operation": "new_body", "name": "Plate"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "SlotSketch"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-54, -36], "p1": [-34, 36]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "SlotSketch", "distance": 8, "operation": "cut", "name": "Slot"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "RibSketch"}));
+    for points in [[[-52.5, -2.0], [-54.0, -2.0]], [[-54.0, -2.0], [-54.0, 2.0]], [[-54.0, 2.0], [-52.5, 2.0]]] {
+        run(&mut s, "sketch.line", json!({"points": points, "closed": false}));
+    }
+    run(&mut s, "sketch.arc.three_point", json!({"start": [-52.5, 2], "end": [-52.5, -2], "through": [-50.5, 0]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "RibSketch", "distance": 8, "operation": "join", "name": "Rib"}));
+    run(&mut s, "solid.fillet", json!({"body": "Body1", "edges": [[-54, -2, 4], [-54, 2, 4]], "radius": 3, "tangent_chain": false, "name": "Roots"}));
+    run(
+        &mut s,
+        "solid.pattern.rectangular",
+        json!({"features": ["Slot", "Rib", "Roots"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 29, "name": "Copies"}),
+    );
+    // The copied round (radius 3) touches the slot's wall at x -25 and the rib's end (radius 2 about
+    // x -23.5, y 0), so its axis is at x -22, 2 + 3 from the rib's: y sqrt(25 - 1.5^2) = sqrt(22.75).
+    // The issue's pick is on the top edge, 3 from the axis but for its three decimals. The corner
+    // 0.1 outside the round and 0.1 below the top is what a 0.6 chamfer there takes off
+    // (0.1 + 0.1 < 0.6); it stays on the round across the rib (-y) and on the first slot's (x - 29).
+    let pick = [-24.419, 2.995, 8.0];
+    let axis = [-22.0, 22.75f64.sqrt()];
+    let out = 3.1 / 3.0;
+    let corner = [axis[0] + out * (pick[0] - axis[0]), axis[1] + out * (pick[1] - axis[1]), 7.9];
+    let corners = [corner, [corner[0], -corner[1], corner[2]], [corner[0] - 29.0, corner[1], corner[2]]];
+    let solid = |s: &Session| corners.map(|p| solid_at(s, p));
+    assert_eq!(solid(&s), [true; 3]);
+    run(&mut s, "solid.chamfer", json!({"body": "Body1", "edges": [pick], "distance": 0.6, "tangent_chain": false, "name": "Ch"}));
+    assert_eq!(error(&s, "Ch"), None);
+    assert_eq!(solid(&s), [false, true, true]);
+    let (top, copies) = (format!("F{}:top", id(&s, "Plate")), id(&s, "Copies"));
+    let now = s.doc.find_feature("Ch").unwrap().edge_names.first().cloned().unwrap_or_default();
+    assert!(now.contains(&format!("F{copies}:blend(")) && now.contains(&top), "{now}");
+    // Opened by the name it has today, the chamfer has no such note.
+    let today = copies_chamfer_reopened(&s, |_, _| ());
+    assert_eq!(error(&today, "Ch"), None);
+    assert!(!warning(&today, "Ch").unwrap_or_default().contains("found by geometry"), "{:?}", warning(&today, "Ch"));
+
+    let saved = format!("F{copies}:face:40|{top}");
+    let reopened = copies_chamfer_reopened(&s, |chamfer, _| chamfer["edge_names"] = json!([saved]));
+    assert_eq!(error(&reopened, "Ch"), None);
+    assert!(ch_found_by_geometry(&reopened, &saved), "{:?}", warning(&reopened, "Ch"));
+    assert_eq!(solid(&reopened), [false, true, true]);
+    assert!(has_volume(&reopened, "Body1", volume_of(&s, "Body1")), "{} {}", volume_of(&reopened, "Body1"), volume_of(&s, "Body1"));
+
+    // Saved as an edge that ran straight along x, it was not this arc: the chamfer asks for its edge.
+    let along = copies_chamfer_reopened(&s, |chamfer, _| {
+        chamfer["edge_names"] = json!([saved]);
+        chamfer["edge_refs"][0]["dir"] = json!([1, 0, 0]);
+    });
+    assert_eq!(reselect(&along, "Ch").as_deref(), Some(saved.as_str()));
+}
+
+/// A 100 x 40 x 10 plate with a 10 x 10 boss, `height` high, at x 10, y 15 and two copies of it at
+/// x 40 and 70 ("Copies"), and a chamfer of `size` on the edge at `pick`.
+fn boss_copies_chamfered(height: f64, size: f64, pick: [f64; 3]) -> Session {
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"length": 100, "width": 40, "height": 10, "body_name": "Body1", "name": "Plate"}));
+    run(
+        &mut s,
+        "solid.box",
+        json!({"corner": [10, 15, 10], "length": 10, "width": 10, "height": height, "operation": "join", "targets": ["Body1"], "name": "Boss"}),
+    );
+    run(&mut s, "solid.pattern.rectangular", json!({"features": ["Boss"], "dir1": [1, 0, 0], "count1": 3, "spacing1": 30, "name": "Copies"}));
+    run(&mut s, "solid.chamfer", json!({"body": "Body1", "edges": [pick], "distance": size, "tangent_chain": false, "name": "Ch"}));
+    assert_eq!(error(&s, "Ch"), None);
+    s
+}
+
+/// #38673: a pick decides for a numbered face of a pattern only with the rest of the reference
+/// behind it. Otherwise, and where the edge is gone, the chamfer still asks for its edge.
+#[test]
+fn a_chamfer_saved_on_a_copys_numbered_face_never_takes_an_edge_its_reference_does_not_fit() {
+    let s = boss_copies_chamfered(5.0, 1.0, [46.0, 15.0, 15.0]);
+    let (boss, copies) = (id(&s, "Boss"), id(&s, "Copies"));
+    let top = |copy: u32| format!("F{boss}:+z@F{copies}.{copy}");
+    let numbered = |k: u32| format!("F{copies}:face:{k}");
+    // Plate 100 x 40 x 10, three bosses 10 x 10 x 5, less the 1 x 1 / 2 corner along 10.
+    let want = 40000.0 + 3.0 * 500.0 - 5.0;
+    // The corner of the first boss, of its first and of its second copy.
+    let cut = |s: &Session| [16.0, 46.0, 76.0].map(|x| !solid_at(s, [x, 15.2, 14.8]));
+    assert!(has_volume(&s, "Body1", want) && cut(&s) == [false, true, false], "{}", volume_of(&s, "Body1"));
+
+    // One face by its number, or both.
+    for name in [format!("{}|{}", numbered(12), top(1)), format!("{}|{}", numbered(12), numbered(13))] {
+        let t = copies_chamfer_reopened(&s, |chamfer, _| chamfer["edge_names"] = json!([name]));
+        assert_eq!(error(&t, "Ch"), None, "{name}");
+        assert!(ch_found_by_geometry(&t, &name), "{name}: {:?}", warning(&t, "Ch"));
+        assert!(has_volume(&t, "Body1", want) && cut(&t) == [false, true, false], "{name}: {}", volume_of(&t, "Body1"));
+    }
+
+    let on = [46.0, 15.0, 15.0];
+    let (along, still) = ([1.0, 0.0, 0.0], [100.0, 40.0, 15.0]);
+    let saved = format!("{}|{}", numbered(12), top(1));
+    for (why, name, pick, dir, max) in [
+        ("the other face is another copy's", format!("{}|{}", numbered(12), top(2)), on, along, still),
+        ("the numbered face is the boss's own, not a copy's", format!("F{boss}:face:12|{}", top(1)), on, along, still),
+        ("one face twice", format!("{}|{}", numbered(12), numbered(12)), on, along, still),
+        ("1 mm off the edge", saved.clone(), [46.0, 15.0, 14.0], along, still),
+        ("at the edge's end", saved.clone(), [50.0, 15.0, 15.0], along, still),
+        ("the edge runs another way", saved.clone(), on, [0.0, 1.0, 0.0], still),
+        ("the edge picked was curved", saved.clone(), on, [0.0; 3], still),
+        ("the body was taller", saved, on, along, [100.0, 40.0, 20.0]),
+    ] {
+        let t = copies_chamfer_reopened(&s, |chamfer, _| {
+            chamfer["edge_names"] = json!([name]);
+            chamfer["edges"] = json!([pick]);
+            chamfer["edge_refs"][0]["dir"] = json!(dir);
+            chamfer["edge_refs"][0]["max"] = json!(max);
+        });
+        assert_eq!(reselect(&t, "Ch").as_deref(), Some(name.as_str()), "{why}: {:?}", error(&t, "Ch"));
+        assert_eq!(cut(&t), [false; 3], "{why}");
+    }
+
+    // The second copy is gone with its edge, and the body's box is as it was.
+    let s = boss_copies_chamfered(5.0, 1.0, [76.0, 15.0, 15.0]);
+    let gone = format!("{}|{}", numbered(17), top(2));
+    let t = copies_chamfer_reopened(&s, |chamfer, copies| {
+        chamfer["edge_names"] = json!([gone]);
+        copies["pattern"]["count1"] = json!("2");
+    });
+    assert_eq!(reselect(&t, "Ch").as_deref(), Some(gone.as_str()), "{:?}", error(&t, "Ch"));
+
+    // Bosses 0.1 high: the edge at a boss's foot is within a pick's reach too (0.2 % of the
+    // body's size, over 100 long), so the point does not tell which edge was picked.
+    let s = boss_copies_chamfered(0.1, 0.05, [46.0, 15.0, 10.1]);
+    let either = format!("{}|{}", numbered(12), numbered(13));
+    let t = copies_chamfer_reopened(&s, |chamfer, _| chamfer["edge_names"] = json!([either]));
+    assert_eq!(reselect(&t, "Ch").as_deref(), Some(either.as_str()), "{:?}", error(&t, "Ch"));
+}
+
+/// #38673: a chamfer on the edge where the first copy of a boss stands on the plate, saved with the
+/// copy's face by its number, and the pattern respaced from 3 at 30 to 5 at 15. The first copy moves
+/// from x 40 to x 25 and the second one comes to stand at x 40, in the same box, with its edge at the
+/// pick. The plate's top is every copy's, so nothing saved tells the two edges apart: the chamfer
+/// takes the edge at the pick and says to check it. By today's name it goes with the first copy,
+/// without a note.
+#[test]
+fn a_chamfer_saved_on_a_copys_numbered_face_says_to_check_its_edge_when_the_pattern_is_respaced() {
+    let s = boss_copies_chamfered(5.0, 1.0, [46.0, 15.0, 10.0]);
+    let saved = format!("F{}:face:40|F{}:+z", id(&s, "Copies"), id(&s, "Plate"));
+    // The chamfer fills the corner in front of a boss: its first copy's (x 25 to 35), its second's
+    // (x 40 to 50).
+    let filled = |s: &Session| [31.0, 46.0].map(|x| solid_at(s, [x, 14.8, 10.2]));
+    assert_eq!(filled(&s), [false, true]);
+    // The plate, five bosses 10 x 10 x 5, and the 1 x 1 / 2 corner along 10.
+    let want = 40000.0 + 5.0 * 500.0 + 5.0;
+    for (name, at) in [(None, [true, false]), (Some(saved.as_str()), [false, true])] {
+        let t = copies_chamfer_reopened(&s, |chamfer, copies| {
+            if let Some(name) = name {
+                chamfer["edge_names"] = json!([name]);
+            }
+            copies["pattern"]["count1"] = json!("5");
+            copies["pattern"]["spacing1"] = json!("15 mm");
+        });
+        assert_eq!(error(&t, "Ch"), None, "{name:?}");
+        assert!(has_volume(&t, "Body1", want), "{name:?}: {}", volume_of(&t, "Body1"));
+        assert_eq!(filled(&t), at, "{name:?}");
+        let note = warning(&t, "Ch").unwrap_or_default();
+        assert_eq!(note.contains("found by geometry"), name.is_some(), "{name:?}: {note}");
+    }
+}
+
 /// The volumes of the design's bodies, by name.
 fn volumes(s: &Session) -> Vec<(String, f64)> {
     let st = s.model.state();
@@ -2236,7 +2434,8 @@ fn a_cut_saved_before_the_largest_piece_kept_the_name_opens_with_its_names() {
     slabbed_plate(&mut s, &[[9.0, 9.0, 1.0]]);
     let mut file: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
     for f in file["features"].as_array_mut().unwrap() {
-        assert_eq!(f.get("name_kept_by").is_some(), f["name"] == "Slab", "{f}");
+        // The post's join saves the field too (#37253): it can keep touching pieces apart.
+        assert_eq!(f.get("name_kept_by").is_some(), matches!(f["name"].as_str(), Some("Slab" | "Post1")), "{f}");
         f.as_object_mut().unwrap().remove("name_kept_by");
     }
     let mut reopened = crate::session_new(solidcraft_doc::Document::from_json(&file.to_string()).unwrap());
@@ -3217,6 +3416,52 @@ fn saved_numbered_shell_wall_axis_reopens() {
     assert_eq!(reselect(&moved, "Axis").as_deref(), Some("F2:inner:F1:side#1"));
 }
 
+/// #38864: a tube 60 mm across and 150 mm tall with four side ports `d` across at z = 60, shelled
+/// 2.5 mm with its ends and ports open, and a 1 mm chamfer on the open top's inner rim. From
+/// `d` = 2 · 30 / √2 ≈ 42.43 mm the ports meet on the tube's wall and split it in two before the
+/// shell, so the shell names its inner walls after the pieces they offset
+/// (`F4:inner(F1:side#[F1:top])`); from 2 · (27.5 / √2 + 2.5) ≈ 43.89 mm the bores meet inside and
+/// split the inner wall too. The chamfer picked at 40 mm keeps its edge at 44 mm, and the one picked
+/// at 44 mm keeps it at 40 mm: the rim is the same circle, 55 mm across at z = 150. The chamfer takes
+/// the ring that a 1 x 1 triangle sweeps about the axis: by Pappus, its area 1/2 times the path of its
+/// centroid, 2π · (27.5 + 1/3).
+#[test]
+fn a_chamfer_on_a_shelled_tube_keeps_its_rim_when_the_ports_split_the_wall() {
+    let tube = |d: &str| {
+        let mut s = crate::session();
+        run(&mut s, "parameters.add", json!({"name": "d", "expression": d, "unit": "mm"}));
+        run(
+            &mut s,
+            "solid.cylinder",
+            json!({"base": [0, 0, 0], "axis": [0, 0, 1], "diameter": 60, "height": 150, "operation": "new", "name": "Tube"}),
+        );
+        run(
+            &mut s,
+            "solid.cylinder",
+            json!({"base": [0, 0, 60], "axis": [1, 0, 0], "diameter": "d", "height": 70, "operation": "join", "name": "Port"}),
+        );
+        run(&mut s, "solid.pattern.circular", json!({"features": ["Port"], "axis": "z", "count": 4, "name": "Ports"}));
+        let open = json!([[0, 0, 150], [0, 0, 0], [70, 0, 60], [-70, 0, 60], [0, 70, 60], [0, -70, 60]]);
+        run(&mut s, "solid.shell", json!({"faces": open, "thickness": 2.5, "name": "Shell"}));
+        let shelled = volume_of(&s, "Body1");
+        run(&mut s, "solid.chamfer", json!({"edges": [[27.5, 0, 150]], "distance": 1, "name": "Rim"}));
+        (s, shelled)
+    };
+    let ring = std::f64::consts::PI * (27.5 + 1.0 / 3.0);
+    let rim = |s: &Session| s.doc.feature(id(s, "Rim")).unwrap().edge_names.clone();
+    let (mut at40, shelled40) = tube("40 mm");
+    let (mut at44, shelled44) = tube("44 mm");
+    assert_eq!(rim(&at40), ["F1:top|F4:inner(F1:side)"]);
+    assert_eq!(rim(&at44), ["F1:top|F4:inner(F1:side#[F1:top])"]);
+    change(&mut at40, "d", "44 mm");
+    change(&mut at44, "d", "40 mm");
+    for (s, shelled, what) in [(&at40, shelled44, "picked at 40 mm, built at 44 mm"), (&at44, shelled40, "picked at 44 mm, built at 40 mm")] {
+        assert_eq!(error(s, "Rim"), None, "{what}");
+        let v = volume_of(s, "Body1");
+        assert!((v - (shelled - ring)).abs() < 1e-6, "{what}: {v} mm³, expected {} mm³", shelled - ring);
+    }
+}
+
 /// #4361: a tangent plane saved on the extension's separate cylindrical wall still
 /// touches that surface after the kernel merges it into the base's wall.
 #[test]
@@ -3620,4 +3865,164 @@ fn numbered_round_wall_rim_keeps_its_qualified_cap_on_reopen() {
     let rim = saved["features"].as_array_mut().unwrap().iter_mut().find(|f| f["name"] == "Rim").unwrap();
     rim["edges"] = json!([[27, 15, 6], [33, 15, 6]]);
     assert!(reselect(&reopen(&saved), "Rim").is_some());
+}
+
+/// A chamfer or round saved on the edge right of a slot stays on that side. The slot moves past
+/// the pick and a second slot splits the right side: the pick now lies only on the left side,
+/// which the saved name's faces do not border, so the edge is asked for again.
+#[test]
+fn a_blend_on_one_side_of_a_slot_does_not_cross_to_the_other_when_its_side_is_split() {
+    // With size 2, what each takes off per mm of edge.
+    let round = 4.0 * (1.0 - std::f64::consts::PI / 4.0);
+    for (command, size, per_mm) in [("solid.chamfer", "distance", 2.0), ("solid.fillet", "radius", round)] {
+        let mut s = crate::session();
+        let volume = |s: &mut Session| run(s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
+        run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10, "name": "Plate"}));
+        let slot = |s: &mut Session, name: &str, x: f64, width: f64| {
+            let p = json!({"length": width, "width": 30, "height": 3, "corner": [x, 0, 7], "operation": "cut", "name": name});
+            run(s, "solid.box", p);
+        };
+        slot(&mut s, "Slot", 18.0, 4.0);
+        run(&mut s, command, json!({"edges": [[25, 30, 10]], size: 2, "name": "Blend"}));
+        assert_eq!(error(&s, "Blend"), None, "{command}");
+        run(&mut s, "timeline.roll_to", json!({"position": 2}));
+        slot(&mut s, "Second", 36.0, 2.0);
+        run(&mut s, "timeline.roll_to", json!({}));
+        // The pick lies on the piece between the slots, 14 mm long.
+        let between = volume(&mut s);
+        assert!((between - (12_000.0 - 360.0 - 180.0 - 14.0 * per_mm)).abs() < 1e-3, "{command}: {between}");
+        run(&mut s, "timeline.edit", json!({"feature": "Slot", "set": {"corner": [30, 0, 7]}}));
+        assert!(reselect(&s, "Blend").is_some(), "{command}: {:?}", error(&s, "Blend"));
+        // The plate less the two slots: nothing is blended.
+        let sharp = volume(&mut s);
+        assert!((sharp - (12_000.0 - 360.0 - 180.0)).abs() < 1e-6, "{command}: {sharp}");
+    }
+}
+
+/// Later cuts can leave the picked piece in the middle, beside neither the slot nor the plate's
+/// end. It is still on the picked side, so it is still blended.
+#[test]
+fn a_blend_stays_on_a_middle_piece_that_later_cuts_leave_on_its_side() {
+    let round = 4.0 * (1.0 - std::f64::consts::PI / 4.0);
+    // Plate length, the slot's start, the picked x, the later cuts' starts, the picked piece's length.
+    let plates: [(f64, f64, f64, &[f64], f64); 2] = [(40.0, 18.0, 30.0, &[25.0, 35.0], 8.0), (60.0, 28.0, 8.53, &[2.0, 13.0, 34.0], 9.0)];
+    for (command, size, per_mm) in [("solid.chamfer", "distance", 2.0), ("solid.fillet", "radius", round)] {
+        for (length, slot_x, pick, later, piece) in plates {
+            let mut s = crate::session();
+            run(&mut s, "solid.box", json!({"length": length, "width": 30, "height": 10, "name": "Plate"}));
+            let cut = |s: &mut Session, x: f64, width: f64| {
+                run(s, "solid.box", json!({"length": width, "width": 30, "height": 3, "corner": [x, 0, 7], "operation": "cut"}));
+            };
+            cut(&mut s, slot_x, 4.0);
+            run(&mut s, command, json!({"edges": [[pick, 30, 10]], size: 2, "name": "Blend"}));
+            assert_eq!(error(&s, "Blend"), None, "{command}");
+            run(&mut s, "timeline.roll_to", json!({"position": 2}));
+            for &x in later {
+                cut(&mut s, x, 2.0);
+            }
+            run(&mut s, "timeline.roll_to", json!({}));
+            assert_eq!(error(&s, "Blend"), None, "{command} {length}");
+            let v = run(&mut s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
+            let sharp = 300.0 * length - 360.0 - 180.0 * later.len() as f64;
+            assert!((v - (sharp - piece * per_mm)).abs() < 1e-3, "{command} {length}: {v}");
+        }
+    }
+}
+
+/// The same when one cut feature makes every slot: the other slots' walls are not the picked
+/// slot's, so a middle piece between them is still on its side.
+#[test]
+fn a_blend_stays_on_a_middle_piece_between_slots_of_the_same_cut() {
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10, "name": "Plate"}));
+    let rectangle = |s: &mut Session, x: f64, width: f64| {
+        run(s, "sketch.rectangle.two_point", json!({"p0": [x, -5], "p1": [x + width, 35]}));
+    };
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Slots"}));
+    rectangle(&mut s, 18.0, 4.0);
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Slots", "distance": 5, "start_offset": 7, "operation": "cut", "name": "Cut"}));
+    run(&mut s, "solid.chamfer", json!({"edges": [[30, 30, 10]], "distance": 2, "name": "Blend"}));
+    assert_eq!(error(&s, "Blend"), None);
+    run(&mut s, "sketch.edit", json!({"sketch": "Slots"}));
+    rectangle(&mut s, 25.0, 2.0);
+    rectangle(&mut s, 35.0, 2.0);
+    run(&mut s, "sketch.finish", json!({}));
+    assert_eq!(error(&s, "Blend"), None);
+    let v = run(&mut s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
+    assert!((v - (12_000.0 - 360.0 - 360.0 - 16.0)).abs() < 1e-3, "{v}");
+}
+
+/// A hole measured from the back edge, a plane through it, an axis along it and a coil about it
+/// use only the edge's line, which every piece lies on: they keep finding it where a chamfer is asked again.
+#[test]
+fn a_hole_and_a_plane_keep_a_split_edge_that_moved_past_their_pick() {
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"length": 60, "width": 30, "height": 10, "name": "Plate"}));
+    let slot = |s: &mut Session, name: &str, x: f64, width: f64| {
+        let p = json!({"length": width, "width": 30, "height": 3, "corner": [x, 0, 7], "operation": "cut", "name": name});
+        run(s, "solid.box", p);
+    };
+    slot(&mut s, "Slot", 18.0, 4.0);
+    let edge = json!({"edge": [25, 30, 10]});
+    let references = json!([{"edge": [25, 30, 10], "distance": 6}]);
+    run(&mut s, "solid.hole", json!({"position": [25, 24, 10], "diameter": 4, "depth": 4, "references": references, "name": "H"}));
+    run(&mut s, "construct.plane.axis_point", json!({"axis": edge, "point": {"point": [0, 0, 0]}, "name": "Through"}));
+    run(&mut s, "construct.axis.edge", json!({"edge": edge, "name": "Along"}));
+    let coil = json!({"axis": edge, "diameter": 6, "section_size": 0.5, "revolutions": 1, "pitch": 4, "operation": "new", "body_name": "Coil", "name": "Spring"});
+    run(&mut s, "solid.coil", coil);
+    run(&mut s, "timeline.roll_to", json!({"position": 2}));
+    slot(&mut s, "Second", 36.0, 2.0);
+    run(&mut s, "timeline.roll_to", json!({}));
+    run(&mut s, "timeline.edit", json!({"feature": "Slot", "set": {"corner": [30, 0, 7]}}));
+    for name in ["H", "Through", "Along", "Spring"] {
+        assert_eq!(error(&s, name), None, "{name}");
+    }
+    // The hole stays 6 mm from the back edge: the slots and a 4 mm bore 4 mm deep.
+    let measured = run(&mut s, "inspect.measure", json!({}));
+    let body = |name: &str| measured["bodies"].as_array().unwrap().iter().find(|b| b["name"] == name).unwrap().clone();
+    let spring = body("Coil");
+    assert!((spring["volume_mm3"].as_f64().unwrap() - 3.7011).abs() < 1e-3, "{spring}");
+    let v = measured["total"]["volume_mm3"].as_f64().unwrap() - spring["volume_mm3"].as_f64().unwrap();
+    let bore = std::f64::consts::PI * 4.0 * 4.0;
+    assert!((v - (18_000.0 - 360.0 - 180.0 - bore)).abs() < 1e-3, "{v}");
+    assert!(!solid_at(&s, [25.0, 24.0, 8.0]), "the hole is where it was");
+}
+
+/// The same for a coil about the edge of a moved component, saved as that placement's edge.
+#[test]
+fn a_coil_keeps_a_moved_components_split_edge_that_moved_past_its_pick() {
+    let mut s = crate::session();
+    let component = run(&mut s, "component.create", json!({"name": "Holder", "grounded": false}))["component"].as_u64().unwrap();
+    run(&mut s, "solid.box", json!({"length": 60, "width": 30, "height": 10, "name": "Plate"}));
+    let slot = |s: &mut Session, name: &str, x: f64, width: f64| {
+        let p = json!({"length": width, "width": 30, "height": 3, "corner": [x, 0, 7], "operation": "cut", "name": name});
+        run(s, "solid.box", p);
+    };
+    slot(&mut s, "Slot", 18.0, 4.0);
+    let split_at = s.doc.features.len();
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let occurrence = s.doc.occurrence_of(component).unwrap().id;
+    run(&mut s, "occurrence.move", json!({"occurrence": occurrence, "translate": [0, 0, 100]}));
+    let coil = json!({"axis": {"edge": [25, 30, 110]}, "diameter": 6, "section_size": 0.5, "revolutions": 1, "pitch": 4, "name": "Spring"});
+    run(&mut s, "solid.coil", coil);
+    let saved = serde_json::to_value(&s.doc.find_feature("Spring").unwrap().kind).unwrap();
+    assert_eq!(saved["axis_ref"]["geo"]["type"], "placed_edge", "{saved}");
+    run(&mut s, "timeline.roll_to", json!({"position": split_at}));
+    run(&mut s, "component.activate", json!({"component": component}));
+    // The component has moved up by 100, and the cut is placed where it is now.
+    let second = json!({"length": 2, "width": 30, "height": 3, "corner": [36, 0, 107], "operation": "cut", "name": "Second"});
+    run(&mut s, "solid.box", second);
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "timeline.roll_to", json!({}));
+    run(&mut s, "timeline.edit", json!({"feature": "Slot", "set": {"corner": [30, 0, 7]}}));
+    assert_eq!(error(&s, "Spring"), None);
+    let plate = run(&mut s, "inspect.measure", json!({}))["bodies"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|b| b["name"] == "Body1")
+        .and_then(|b| b["volume_mm3"].as_f64())
+        .unwrap();
+    assert!((plate - (18_000.0 - 360.0 - 180.0)).abs() < 1e-3, "{plate}");
 }

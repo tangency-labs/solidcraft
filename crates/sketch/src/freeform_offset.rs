@@ -14,7 +14,13 @@ mod trim;
 pub use trim::FreeformOffsetOutput;
 
 pub const OFFSET_TOLERANCE: f64 = 0.002;
+/// The most exact pieces of the one source of a linked offset. A trimmed offset of more
+/// ([`trim`]) is fitted as several splines.
 const MAX_PIECES: usize = 256;
+/// The most exact pieces of all the sources of a trimmed offset together. It bounds the samples,
+/// the crossing search and the proof; the certificates have [`MAX_OFFSET_WORK`] whatever the
+/// count.
+const MAX_CHAIN_PIECES: usize = 2048;
 const MAX_ASSOCIATIONS: usize = 128;
 /// The most curves one trimmed chain offset is made of, and the most sources it has.
 const MAX_CHAIN_SOURCES: usize = 512;
@@ -34,15 +40,15 @@ fn bad(message: &str) -> SketchError {
 }
 
 /// The refusal of an offset of `curves` curves with `pieces` exact pieces in all, more than
-/// [`MAX_PIECES`]: how many there are, the limit, and how to get under it.
-fn too_many_pieces(pieces: usize, curves: usize) -> SketchError {
+/// `limit`: how many there are, the limit, and how to get under it.
+fn too_many_pieces(pieces: usize, curves: usize, limit: usize) -> SketchError {
     const REFIT: &str = "Fit Spline Within Tolerance, `sketch.spline.fit_tolerance`";
     if curves > 1 {
         bad(&format!(
-            "offset: the chain has {pieces} pieces in all, and at most {MAX_PIECES} can be offset together. If Chain is on, turn it off to offset only the selected curves. If it is already off, pick fewer curves. You can also refit the splines with fewer points ({REFIT})"
+            "offset: the chain has {pieces} pieces in all, and at most {limit} can be offset together. If Chain is on, turn it off to offset only the selected curves. If it is already off, pick fewer curves. You can also refit the splines with fewer points ({REFIT})"
         ))
     } else {
-        bad(&format!("offset: the curve has {pieces} pieces, at most {MAX_PIECES} can be offset; refit it with fewer points first ({REFIT})"))
+        bad(&format!("offset: the curve has {pieces} pieces, at most {limit} can be offset; refit it with fewer points first ({REFIT})"))
     }
 }
 
@@ -633,6 +639,11 @@ impl Sketch {
         if self.freeform_chain_offsets.len() >= MAX_ASSOCIATIONS {
             return Err(bad("too many associative trimmed chain offsets"));
         }
+        // The same bound a saved sketch is checked against, so no offset is made that cannot open.
+        let curves = sources.len().max(outputs.len());
+        if curves > MAX_CHAIN_SOURCES {
+            return Err(bad(&format!("offset: {curves} curves in one chain, at most {MAX_CHAIN_SOURCES} can be offset together; pick fewer curves")));
+        }
         let sources = sources
             .iter()
             .map(|(index, forward)| {
@@ -655,7 +666,7 @@ impl Sketch {
         let source_id = self.curves.get(source).ok_or_else(|| bad("missing offset source"))?.id.clone();
         let source_pieces = self.exact_segs(source).ok_or_else(|| bad("offset source changed shape"))?.len();
         if source_pieces > MAX_PIECES {
-            return Err(too_many_pieces(source_pieces, 1));
+            return Err(too_many_pieces(source_pieces, 1, MAX_PIECES));
         }
         let mut result = None;
         let mut failure = None;
@@ -1174,6 +1185,44 @@ mod tests {
         let mut reopened: Sketch = serde_json::from_str(&saved).unwrap();
         reopened.refresh_offsets().unwrap();
         assert_eq!(reopened, sk);
+    }
+
+    /// #39654: an offset that gains points hides no fold elsewhere in the sketch. A line runs smoothly
+    /// into an arc, and its start is put past the joint, so that it doubles back over the arc,
+    /// while the source of the offset grows until the offset needs more points.
+    #[test]
+    fn an_offset_that_gains_points_does_not_hide_a_joint_doubled_back() {
+        let mut sk = Sketch::new();
+        let mut at = |x: f64, y: f64| sk.add_point(Vec2::new(x, y), None).unwrap();
+        let [start, joint, centre, far] = [at(100.0, 0.0), at(130.0, 0.0), at(130.0, 10.0), at(140.0, 10.0)];
+        let [a, apex, b] = [at(10.0, 0.0), at(10.0, 5.0), at(0.0, 5.0)];
+        let line = sk.add_curve(CurveKind::Line { a: start, b: joint }, None).unwrap();
+        let arc = sk.add_curve(CurveKind::Arc { c: centre, a: joint, b: far }, None).unwrap();
+        let tangent = sk.add_constraint(crate::ConstraintKind::Tangent { a: line, b: arc }, None).unwrap();
+        let w = std::f64::consts::FRAC_1_SQRT_2;
+        let source = sk.add_curve(CurveKind::Conic { a, b, apex, rho: w / (1.0 + w) }, None).unwrap();
+        sk.add_freeform_offset(source, true, -1.0).unwrap();
+        let before = sk.clone();
+        for major in [12.0, 16.0, 20.0, 24.0] {
+            sk.points[a].pos.x = major;
+            sk.points[apex].pos.x = major;
+            sk.refresh_offsets().unwrap();
+            if sk.points.len() > before.points.len() {
+                break;
+            }
+        }
+        assert!(sk.points.len() > before.points.len(), "the offset gained points");
+        assert!(crate::joints_doubled_back(&before, &sk).is_empty(), "the joint is smooth still");
+        sk.points[start].pos.x = 160.0;
+        assert_eq!(crate::joints_doubled_back(&before, &sk), std::slice::from_ref(&tangent));
+        // A joint is told by its ids, not by its places in the tables.
+        let mut moved = sk.clone();
+        moved.constraints.insert(0, moved.constraints[0].clone());
+        moved.constraints[0].id = "other".into();
+        assert_eq!(crate::joints_doubled_back(&before, &moved), [tangent]);
+        // One of another curve is not the joint there was.
+        sk.curves[line].id = "another".into();
+        assert!(crate::joints_doubled_back(&before, &sk).is_empty());
     }
 
     #[test]

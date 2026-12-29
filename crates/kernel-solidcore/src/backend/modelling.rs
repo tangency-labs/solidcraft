@@ -4,7 +4,9 @@
 use solidcore_record::brep::history::FaceProv;
 use solidcore_record::{Loop2, Plane, Region2, Vec3};
 use solidcraft_kernel_api::assembly::Assembly;
-use solidcraft_kernel_api::{Axis2, BoolOp, ChamferSide, ExtrudeSides, FilletTurn, Modelling, Primitive, RevolveSides, Taper, ThickWall, TrimKeep};
+use solidcraft_kernel_api::{
+    Axis2, BoolOp, ChamferSide, ExtrudeSides, FilletTurn, FirstFace, Modelling, Primitive, RevolveSides, Taper, ThickWall, TrimKeep,
+};
 use solidcraft_kernel_api::{Helix, PathSpan, PointPath, RailFit, SweepOptions};
 
 use crate::SplitTool;
@@ -55,7 +57,8 @@ impl Modelling for Solidcore {
     }
 
     fn boolean(&self, a: &Body, b: &Body, op: BoolOp) -> Result<Option<Body>> {
-        crate::ops::boolean(a, b, op)
+        // (the user's own; those of the rounds and the other operations are their own steps)
+        solidcore_ops::session::combining(|| crate::ops::boolean(a, b, op))
     }
 
     fn fillet(&self, body: &Body, edges: &[Vec3], radius: f64, turn: FilletTurn) -> Result<Body> {
@@ -82,8 +85,8 @@ impl Modelling for Solidcore {
         crate::blend::chamfer_carrying_face(body, edges, distance)
     }
 
-    fn chamfer_sides_carrying_face(&self, body: &Body, edges: &[Vec3], d1: f64, side: ChamferSide, flip: bool) -> Result<Body> {
-        crate::blend::chamfer_sides_carrying_face(body, edges, d1, side, flip)
+    fn chamfer_sides_carrying_face(&self, body: &Body, edges: &[Vec3], d1: f64, side: ChamferSide, first: impl Into<FirstFace>) -> Result<Body> {
+        crate::blend::chamfer_sides_carrying_face(body, edges, d1, side, first)
     }
 
     fn chamfer_sides(&self, body: &Body, edges: &[Vec3], d1: f64, side: ChamferSide, flip: bool) -> Result<Body> {

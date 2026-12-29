@@ -265,7 +265,9 @@ pub struct Machinability {
     /// judged, so a cone, sphere, torus or spline face is listed here and never reported as an
     /// undercut, whatever `summary.machinable_in_setups` says.
     pub unjudged_faces: Vec<UnjudgedFace>,
-    /// Cautions about what the check could not see: one line when `unjudged_faces` is not empty.
+    /// Cautions about what the check could not see. With no body named, one line names the shown
+    /// mesh and surface bodies it left out (the first ten, then a count). One line when
+    /// `unjudged_faces` is not empty.
     pub warnings: Vec<String>,
     /// The findings counted.
     pub summary: Summary,
