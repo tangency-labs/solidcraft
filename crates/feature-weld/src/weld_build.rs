@@ -1311,8 +1311,8 @@ fn crossings_joined(beads: Vec<Body>) -> Vec<Body> {
     for mut bead in beads {
         let mut k = 0;
         while k < joined.len() {
-            // (beads whose boxes do not cross share nothing: no volume measured)
-            if !boxes_cross(&bead, &joined[k]) {
+            // (beads whose boxes do not cross share nothing, nor do two passes of one bead: no volume measured)
+            if !boxes_cross(&bead, &joined[k]) || known_apart(&bead, &joined[k]) {
                 k += 1;
                 continue;
             }
@@ -3180,6 +3180,8 @@ struct Asked {
     near: std::collections::HashMap<Vec<(usize, usize, Option<[u64; 3]>)>, Vec<Picked>>,
     /// Beads built, each with a part nothing of it lies in ([`keep_clear`]).
     clear: Vec<(Body, Body)>,
+    /// The passes of each bead laid in passes, which only touch each other ([`keep_apart`]).
+    apart: Vec<Vec<Body>>,
 }
 
 thread_local! {
@@ -3243,6 +3245,26 @@ fn keep_clear(bodies: &[Body], parts: &[(&str, &Body)], clear: &[bool]) {
 /// Whether nothing of `bead` lies in `part`, as its builder kept it ([`keep_clear`]).
 fn known_clear(bead: &Body, part: &Body) -> bool {
     ASKED.with(|asked| asked.borrow().last().is_some_and(|a| a.clear.iter().any(|(b, p)| b.same_shape(bead) && p.same_shape(part))))
+}
+
+/// Keeps that `passes`, those of one bead, share nothing with each other: each one's section is cut by
+/// those laid after it, and all run along the one path to the one shape of end. [`crossings_joined`] then
+/// makes no intersection of two of them: between rounded ends that took seconds.
+fn keep_apart(passes: &[Body]) {
+    ASKED.with(|asked| {
+        if let Some(open) = asked.borrow_mut().last_mut() {
+            open.apart.push(passes.to_vec());
+        }
+    });
+}
+
+/// Whether `a` and `b` are two passes of one bead ([`keep_apart`]).
+fn known_apart(a: &Body, b: &Body) -> bool {
+    let at = |passes: &[Body], body: &Body| passes.iter().position(|p| p.same_shape(body));
+    ASKED.with(|asked| {
+        let asked = asked.borrow();
+        asked.last().is_some_and(|open| open.apart.iter().any(|passes| matches!((at(passes, a), at(passes, b)), (Some(i), Some(j)) if i != j)))
+    })
 }
 
 /// The answer `make` works out, kept in the open [`Asked`] for `parts` (`get` reads it, `put`
@@ -3421,7 +3443,9 @@ fn passes_at(
                 tell(notice);
             }
             tell(WeldNotice::PassLayout { layout });
-            Ok(Some(passes.into_iter().map(|p| p.body).collect()))
+            let passes: Vec<Body> = passes.into_iter().map(|p| p.body).collect();
+            keep_apart(&passes);
+            Ok(Some(passes))
         }
         // a layout the user saved is refused in its own words; passes laid by themselves, or ones
         // the kernel does not make, never stop the weld: it is drawn whole, with the notice

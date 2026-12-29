@@ -4270,6 +4270,38 @@ fn passes_set_on_a_fillet_with_a_rounded_end_are_laid() {
     }
 }
 
+/// The passes of one bead are known to share nothing, so no two of them are intersected to find it out: true
+/// of rounded ends as well, where the kernel finds none of any pair in another. Two beads that cross are
+/// not known so, and are joined.
+#[test]
+fn the_passes_of_a_bead_are_known_to_lie_apart() {
+    let web = block([-4.0, -20.0, 8.0], [4.0, 20.0, 40.0]);
+    let base = block([-30.0, -20.0, 0.0], [30.0, 20.0, 8.0]);
+    let (w, b) = ([-4.0, -5.0, 20.0], [-20.0, -5.0, 8.0]);
+    let line = vec![face("web", face_at(&web, [-1.0, 0.0, 0.0], w), w), face("base", face_at(&base, UP, b), b)];
+    let parts = [("web", &web), ("base", &base)];
+    for ends in ["square", "rounded"] {
+        let s = saved("fillet", &[("z", 8.0)], vec![("line", line.clone())], |s| {
+            (s.face, s.size_by_leg, s.ends) = ("flat".into(), true, ends.into());
+            (s.passes_shown, s.passes) = (true, vec![1, 2]);
+        });
+        super::asked_once(&parts, || {
+            let passes = build_weld(&s, &parts).unwrap().bodies;
+            assert_eq!(passes.len(), 3, "{ends}");
+            for (i, j) in [(0, 1), (0, 2), (1, 2)] {
+                assert!(super::known_apart(&passes[i], &passes[j]) && super::known_apart(&passes[j], &passes[i]), "{ends}: {i}, {j}");
+                let (shared, least) = (super::shared_volume(&passes[i], &passes[j]), passes[i].volume_at(1e-9).unwrap());
+                assert!(shared < 1e-4 * least, "{ends}: {i}, {j} share {shared} of {least}");
+            }
+            assert!(!super::known_apart(&passes[0], &passes[0]) && !super::known_apart(&passes[0], &web), "{ends}");
+        });
+    }
+    // two bars of 10 x 2 x 2 across each other: one body of 40 + 40 - 8
+    let bars = vec![block([-5.0, -1.0, 0.0], [5.0, 1.0, 2.0]), block([-1.0, -5.0, 0.0], [1.0, 5.0, 2.0])];
+    let one = super::crossings_joined(bars);
+    assert!(one.len() == 1 && (one[0].volume_at(1e-9).unwrap() - 72.0).abs() < 1e-6);
+}
+
 /// #24180 W6 (target 0.1 s a weld): one weld built with its passes and without, best of three,
 /// printed as `PT | case | ms`. A straight fillet of legs 25 laid 1, 2, 3 (six passes; GMAW in
 /// PB, AWS D1.1:2025 Table 5.3) and the block all around laid 1, 2. Run by hand, in a release
