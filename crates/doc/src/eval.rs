@@ -25053,6 +25053,17 @@ pub fn turned_axis_line(doc: &Document, st: &ModelState, f: &Feature) -> Option<
     form_revolve_axis(&crate::forms::SourceModel::new(doc, f.component, &source, st), None, axis).ok()
 }
 
+/// The middle of the first edge that Form Revolve `f` turns, as `f` sees it when it is evaluated in
+/// `st`. `None` for a feature that turns no edges of a body, or while the edge is not found.
+pub fn turned_edge_middle(doc: &Document, st: &ModelState, f: &Feature) -> Option<Vec3> {
+    let FeatureKind::Form { definition, .. } = &f.kind else { return None };
+    let crate::forms::PipeSource::Edges { body, edges } = &definition.pipe.as_deref()?.source else { return None };
+    let (named, source) = (edges.first()?, state_in_frame(doc, st, f.component).ok()?);
+    let body = source.body(body)?;
+    let edge = crate::naming::locate_edge(body, &named.name, named.pick).ok()?.edge;
+    kernel::edge_middle(&body.body, edge).ok()?
+}
+
 /// How far a thin extrude's wall reaches either side of its curves: (inside, outside).
 fn thin_distances(vals: &BTreeMap<String, Value>, thin: &crate::ThinWall) -> Result<(f64, f64)> {
     let t = val(vals, &thin.thickness, Kind::Length)?;
