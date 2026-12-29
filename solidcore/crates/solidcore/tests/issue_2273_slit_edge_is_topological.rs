@@ -402,6 +402,31 @@ fn issue_40674_a_taken_in_seam_on_the_kept_seam_stays() {
     );
 }
 
+/// tangency-labs/solidcraft#40674: a vertex can stand beside the seam its edge's curve runs on, by
+/// up to its tolerance: the edge is the seam and stays. Read at the vertex, a piece of a torus's
+/// seam was removed and the rest of the seam left open.
+#[test]
+fn issue_40674_a_seam_whose_vertex_stands_beside_it_stays() {
+    let mut k = Kernel::default();
+    for end in 0..2 {
+        let (mut b, lower_seam, upper_seam) = stacked(&mut k, 0.0, 0.0);
+        let (c, s) = seam_direction(&b, lower_seam);
+        let (first, last) = edge::start_end_vertices(&b, upper_seam).unwrap();
+        let v = [first, last][end].unwrap();
+        let beside = vertex::tolerance(&b, v).unwrap() / 2.0;
+        assert!(beside > 1e-7, "more than the near miss: {beside:e}");
+        b.set_editing_enabled(true);
+        let record = b.vertex_mut(v).unwrap();
+        record.point += Vec3::new(-s, c, 0.0) * beside;
+        assert!(
+            !edge::is_topological_unless_on_seam(&k, &mut b, upper_seam)
+                .unwrap()
+                .is_topological,
+            "end {end}: the curve is on the seam"
+        );
+    }
+}
+
 /// The union of the two cylinders before its clean-up, the upper one's axis at `(x, y)`, with
 /// the lower wall's seam edge and the upper wall's.
 fn stacked_before_clean_up(k: &mut Kernel, x: f64, y: f64) -> (Brep, EdgeId, EdgeId) {

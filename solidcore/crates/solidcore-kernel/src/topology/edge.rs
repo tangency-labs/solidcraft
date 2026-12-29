@@ -2203,8 +2203,8 @@ pub fn is_topological_without_growth(k: &Kernel, b: &mut Brep, e: EdgeId) -> Res
 /// inside the face (a slit) like any other, to be removed, and the seam completed in its
 /// place. `IsTopological` cannot tell the two apart: it finds an edge "along a seam" from its
 /// UV trims alone, and the trims of an edge within the tolerance of a seam are made on the
-/// seam. So here the edge's curve says: it is kept where its end vertices and points along
-/// it are on a seam ([`curve_lies_on_seam`]), whatever its trims, by the floor that test
+/// seam. So here the edge's curve says: it is kept where its two ends and points along it
+/// are on a seam ([`curve_lies_on_seam`]), whatever its trims, by the floor that test
 /// holds a vertex to (`seam_near_miss_floor`, which grows with the distance from the origin).
 /// Both read that distance where the body lies in the model while a boolean has it moved
 /// about the origin (`Kernel::size_in_model`); the offset construction moves its bodies
@@ -2232,14 +2232,17 @@ enum AlongSeam {
 }
 
 /// Not upstream (tangency-labs/solidcraft#40674): whether the edge of `eu` lies on a seam of
-/// `surface`: each of its end vertices (`ends`, a vertex's point and its tolerance) and each
-/// point of its curve at the normalised parameters `samples` drops onto a seam of the surface
+/// `surface`: each end of its curve and each point of it at the normalised parameters
+/// `samples` drops onto a seam of the surface
 /// and lies beside it by less than the near miss the face's seam test holds a vertex there to
 /// (`has_near_misses`): `seam_near_miss_floor` at the point's size in the model, bounded by
 /// the vertex's own tolerance at an end and by `vertex_tol`, the larger of the two, between
-/// them. The ends are where the seam test measures an edge that runs along the seam, each at
-/// its own size: an edge leaning away from the seam is farthest off it at one end, and on a
-/// long edge the floor at the end nearer the origin is the smaller one. Beside the seam is
+/// them. An end is read on the curve, not at its vertex, which can stand beside the seam by up
+/// to its tolerance where the curve runs on it: that edge is the seam, and removed it left the
+/// rest of the seam open (a 0.0015 mm piece of a torus's seam, its vertex 3e-5 off its end).
+/// The ends are read besides the samples, each at its own size: an edge leaning away from the
+/// seam is farthest off it at one end, and on a long edge the floor at the end nearer the
+/// origin is the smaller one. Beside the seam is
 /// across it within the surface: the part of the point's distance from its drop that is not
 /// along the surface's normal there. A point off the surface along that normal is on the seam
 /// still (the edge then has a gap to the face, which its tolerance covers, and no sliver
@@ -2254,21 +2257,23 @@ fn curve_lies_on_seam(
     eu: EdgeuseId,
     surface: &Surface,
     samples: &[f64],
-    ends: &[(Vec3, f64)],
-    vertex_tol: f64,
 ) -> Result<bool> {
     use crate::surface::surface::p4::NoObject;
     use crate::surface::surface::p5::DropPointOptions;
     let domain = surface.natural_uv_domain_with_nurb(k)?;
-    let mut places: Vec<(Result<Vec3>, f64)> = ends
-        .iter()
-        .map(|&(point, tolerance)| (Ok(point), tolerance))
-        .collect();
-    for &t in samples {
-        let point = eu3::normalized_evaluate(k, b, eu, t, false, false, true).map(|at| at.point);
-        places.push((point, vertex_tol));
+    // (the parameter runs along `eu`, from its own vertex to its mate's)
+    let mut places = Vec::new();
+    let mut vertex_tol: f64 = 0.0;
+    for (t, end) in [(0.0, eu), (1.0, mate_deref(b, eu)?)] {
+        if let Some(v) = eu_vertex(b, end)? {
+            let tolerance = crate::topology::vertex::tolerance(b, v)?;
+            vertex_tol = vertex_tol.max(tolerance);
+            places.push((t, tolerance));
+        }
     }
-    for (point, tolerance) in places {
+    places.extend(samples.iter().map(|&t| (t, vertex_tol)));
+    for (t, tolerance) in places {
+        let point = eu3::normalized_evaluate(k, b, eu, t, false, false, true).map(|at| at.point);
         let beside = point.and_then(|point| -> Result<Option<(bool, Vec3, f64)>> {
             let near_miss = seam_near_miss_floor(k.size_in_model(point), || Ok(tolerance))?;
             let dropped =
@@ -2509,14 +2514,6 @@ fn is_topological_with(
 
     if along_seam == AlongSeam::Curve {
         // (#40674: the edge's curve says whether it runs along a seam, not its trims)
-        let mut vertex_tol: f64 = 0.0;
-        let mut ends = Vec::new();
-        let (start, end) = start_end_vertices(b, e)?;
-        for v in [start, end].into_iter().flatten() {
-            let tolerance = crate::topology::vertex::tolerance(b, v)?;
-            vertex_tol = vertex_tol.max(tolerance);
-            ends.push((crate::topology::vertex::point(b, v)?, tolerance));
-        }
         for ii in 0..2usize {
             if ii == 1 && same_surf {
                 continue;
@@ -2525,7 +2522,7 @@ fn is_topological_with(
                 || closed_v.get(ii).copied().unwrap_or(false);
             if let (true, Some(&eu), Some(surface)) = (closed, [eu_a, eu_c].get(ii), surfs.get(ii))
             {
-                if curve_lies_on_seam(k, b, eu, surface, &samples, &ends, vertex_tol)? {
+                if curve_lies_on_seam(k, b, eu, surface, &samples)? {
                     return Ok(out);
                 }
             }

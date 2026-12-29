@@ -189,8 +189,9 @@ merged wall's seam, and the seam test refused the union
 near miss on the merged face, and then every edge the face that gave up its surface brought in,
 also one tested before (two halves of a split cylinder, one slid along the cut, as SolidCraft
 hands them over). The near miss is the check's own floor (`seam_near_miss_floor`, `geom/tol.rs`),
-which grows with a vertex's distance from the origin, and the edge is measured at its end
-vertices, where the seam test measures it, and at points along it. Both read that distance where
+which grows with a vertex's distance from the origin, and the edge's curve is measured at its two
+ends and at points along it. Its vertices are not: one can stand beside the seam by up to its
+tolerance where the curve runs on it, and that edge is the seam. Both read that distance where
 the body lies in the model while the boolean has it moved about the origin
 (`Kernel::size_in_model`). The offset construction moves its bodies itself
 (`arrangement_frame`, `solidcore-offset`) and reads it at the moved place: there a seam edge more
