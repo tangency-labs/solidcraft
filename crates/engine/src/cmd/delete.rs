@@ -1042,7 +1042,7 @@ mod tests {
         }
         // At the end of the history there is nothing to leave out.
         run(&mut s, "timeline.roll_to", json!({}));
-        let end = run(&mut s, "timeline.dependents", json!({"feature": plate, "to_marker": true}));
+        let end = run(&mut s, "timeline.dependents", json!({"features": [plate, spare], "to_marker": true}));
         assert_eq!(end["would_fail"], json!(["First", "Second", "Third"]), "{end}");
         assert!(end.get("unchecked").is_none(), "{end}");
     }
