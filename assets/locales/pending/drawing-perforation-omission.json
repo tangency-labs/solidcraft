@@ -1,0 +1,34 @@
+{
+  "en": {
+    "ui.sheet_page.perforation_limit": "Perforation holes omitted ({count}). They would exceed the sheet’s record limit. The flat pattern DXF includes all holes.",
+    "ui.sheet_page.perforations_invalid": "Perforation holes were omitted because their outlines are invalid."
+  },
+  "ar": {
+    "ui.sheet_page.perforation_limit": "حُذفت ثقوب التثقيب ({count}) لأن إضافتها ستتجاوز حد السجلات في الورقة. يشمل ملف DXF للنمط المسطح جميع الثقوب.",
+    "ui.sheet_page.perforations_invalid": "حُذفت ثقوب التثقيب لأن حدودها غير صالحة."
+  },
+  "de": {
+    "ui.sheet_page.perforation_limit": "Ausgelassene Perforationslöcher ({count}). Sie würden die zulässige Anzahl an Datensätzen auf dem Blatt überschreiten. Die DXF-Datei der Abwicklung enthält alle Löcher.",
+    "ui.sheet_page.perforations_invalid": "Die Perforationslöcher wurden ausgelassen, weil ihre Konturen ungültig sind."
+  },
+  "he": {
+    "ui.sheet_page.perforation_limit": "חורי הניקוב הושמטו ({count}) כי הוספתם הייתה חורגת ממגבלת הרשומות בגיליון. קובץ ה-DXF של הפריסה כולל את כל החורים.",
+    "ui.sheet_page.perforations_invalid": "חורי הניקוב הושמטו כי קווי המתאר שלהם אינם תקינים."
+  },
+  "ja": {
+    "ui.sheet_page.perforation_limit": "シートのレコード数の上限を超えるため、パンチ穴（{count} 個）を省略しました。展開図の DXF にはすべての穴が含まれます。",
+    "ui.sheet_page.perforations_invalid": "輪郭が無効なため、パンチ穴を省略しました。"
+  },
+  "ko": {
+    "ui.sheet_page.perforation_limit": "시트의 레코드 한도를 초과하므로 타공 구멍 {count}개를 생략했습니다. 전개도 DXF에는 모든 구멍이 포함됩니다.",
+    "ui.sheet_page.perforations_invalid": "윤곽선이 유효하지 않아 타공 구멍을 생략했습니다."
+  },
+  "vi": {
+    "ui.sheet_page.perforation_limit": "Đã bỏ qua {count} lỗ đột vì nếu thêm các lỗ này thì số bản ghi sẽ vượt quá giới hạn của tờ bản vẽ. Tệp DXF của hình trải phẳng có đủ các lỗ.",
+    "ui.sheet_page.perforations_invalid": "Đã bỏ qua các lỗ đột vì đường bao của chúng không hợp lệ."
+  },
+  "zh": {
+    "ui.sheet_page.perforation_limit": "添加冲孔会超出图纸的记录数上限，已省略 {count} 个冲孔。展开图的 DXF 文件包含所有孔。",
+    "ui.sheet_page.perforations_invalid": "冲孔轮廓无效，已省略这些孔。"
+  }
+}
