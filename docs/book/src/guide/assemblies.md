@@ -196,13 +196,20 @@ cross-boundary motion records and annotations that stay are reported. Unsupporte
 into a design of its own: its sketches, features, bodies, subcomponents and the joints among them
 go to the new `.sc` file at its origin, with the parameters they use, and the component
 becomes linked to that file, as **Insert Design** makes it. Its placements and the joints to the
-rest of the assembly stay. Components whose own history builds the same bodies are offered to
+rest of the assembly stay, and so do the named selections, datums and tolerance frames on the faces
+of its own bodies. Components whose own history builds the same bodies are offered to
 become placements of the new link too (`component.copies`, `component.replace_with_link`).
 A component can leave when nothing outside uses its sketches or changes its bodies, none of its
 sketches attaches to a face of, or projects, a body outside the component and its subcomponents,
 no bodies were moved into or out of it, and none of its subcomponents is joined to the rest of the
 design.
 When it can't, the menu shows Extract greyed out, and hovering it says why.
+
+**Extract to File** puts all the component's bodies into the one linked component. To keep its
+subcomponents in this design as well, choose **Extract to File, Keep Its Components…**, which the
+menu shows for a component with components inside it. That makes a linked subassembly, as **Keep
+its components** does in **Insert Design**, and offers no identical copies. In scripts, use
+`structure: true` on `component.extract` (default `false`).
 
 ### Unified and Linked designs
 
@@ -790,8 +797,8 @@ To edit the source, right-click a linked component or occurrence in the Browser 
 **Break Link** (`component.break_link`) brings the linked design's history in: its features,
 sketches, subcomponents, joints, looks and the user parameters they use become the component's
 own (a parameter whose name the assembly already has comes in as `w_2`), and the file is
-forgotten. The component keeps its name, every placement, the joints on it and the looks given in
-the assembly; links inside the linked design are broken the same way, so nothing stays linked.
+forgotten. The component keeps its name, every placement, the joints on it, the looks given in
+the assembly, and the named selections, datums and tolerance frames on its faces; links inside the linked design are broken the same way, so nothing stays linked.
 The dimensions, balloons and other annotations of the assembly's drawings stay on the part's
 edges and faces, with Undo and Redo too; one whose edge or face the history doesn't build reads
 lost, and a warning names its drawing. When the file can't be read, the component keeps its bodies without history and a warning names
@@ -981,7 +988,8 @@ design with more than 5,000 components or 20,000 occurrences is too large for a 
 With `structure: true` it is refused. With `flexible` alone it goes into one component, and
 the reply says so.
 
-**Extract to File** and **Replace with Link** still make links of the earlier kind.
+**Extract to File**, unless it keeps the components, and **Replace with Link** make links of the
+earlier kind.
 **Replace with Link** and `component.copies` compare a component body for body with such a
 link. They refuse a link that keeps its design's components, and the message says how to go
 on: `component.link_mode` with `structure: false`, replace, then `structure: true` again.

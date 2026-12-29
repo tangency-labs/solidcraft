@@ -139,6 +139,15 @@ and a feature you edit keeps its own. Pipe, Thicken and Boundary Fill start as a
 **Choose the operation automatically** (Preferences › Design, on by default) turns this choice
 off: each window then keeps the operation it opens with, Extrude its own Join or Cut, as before.
 
+A Cut that stays inside a body leaves a closed cavity, which opens on no face. The window says so
+while you make or edit the cut, and names the bodies. That is right for something sealed in, such as
+a magnet; otherwise extend the cut until it goes through a face. A Combine that cuts, and a Pattern
+or Mirror of cuts, say it too. The feature keeps a warning in the timeline. The window finds it out
+from its preview and in the background, and OK does not wait for it: with the preview off, or right
+after a value changed, no note does not mean that the cut is open. SolidCraft in a web
+browser checks no Extrude, Revolve or other cut with a tool of its own before OK, so there only the
+warning in the timeline says it.
+
 Extrude, Revolve, Sweep, Loft, Pipe, Thicken, Boundary Fill, Coil and the solid primitives (Box, Cylinder, Sphere, Torus and Cone) also offer **New Component**, which they never choose by themselves. It makes a New Body in a
 new component under the active one, and the active component stays as it was. Every body the
 feature makes goes into that one component. The **Component** box under Operation names it; left empty, it gets the
@@ -243,8 +252,10 @@ floor or several faces at different heights, and follows them when they move. A 
 starts inside a body runs on until it leaves it instead, which is how a Cut To Next is made. It
 is refused, with the reason, where part of the profile meets no body, where part runs on past
 the side of a body that covers only part of it (split the profile, or use To Object), where the
-profile starts partly inside a body and partly outside, and for a Cut that starts outside every
-body. To Next doesn't yet go with Two Sides, Symmetric, a taper or a thin wall.
+profile of anything but a Cut starts partly inside a body and partly outside, and for a Cut that
+starts wholly outside every body. A Cut whose profile runs past the edge of a body is not refused:
+it cuts from the part of the profile that starts inside, and nothing from the rest. To Next
+doesn't yet go with Two Sides, Symmetric, a taper or a thin wall.
 
 Dragging Extrude's distance arrow stops at flat faces parallel to the profile that lie over it,
 such as the far side of the block a cut goes into: once the arrow's tip comes within a few
@@ -270,7 +281,8 @@ narrower than it) is refused. The refusal says as much as is known of how wide t
 far from the start it closes, a distance that builds and a taper that builds; with two sides,
 several profiles or a profile with holes it also says which part those are for. When an inward
 taper closes the whole profile before the far end, the body ends there and the feature's warning
-says how far it reached. A taper
+says how far it reached. It says the same of a hole that an outward taper closes part way, and
+of a body or a hole that closes before it reaches a slanted or curved To face. A taper
 composes with a start offset (a drafted pocket that starts part way up a part): the offset moves
 the profile along the normal and the sides are drafted from there, so the profile is the section
 at the start whatever the offset. On a symmetric extrude the taper drafts both halves from the
@@ -815,7 +827,7 @@ turned a quarter round where needed, so bodies whose cuts touch never look alike
   Preferences › Interface › **Show viewport section status** is off).
 - While a plane is on show, the view's status shows the section: the first plane on show and
   whether it is hatched. Click it to edit that plane; its × removes every plane.
-- Right-click a planar face and choose **Section View**: the dialog starts on the face's plane,
+- Right-click a planar face and choose **Inspect › Section View**: the dialog starts on the face's plane,
   so dragging the arrow inward cuts into the part. With a section on, the face's plane joins it
   as another plane, cutting the same way: at distance 0 it hides nothing more, so the cut on show
   stays as it is, and dragged in it cuts its own side away as well.
@@ -901,31 +913,40 @@ worst.
 
 Without `a` and `b` it compares the two selected bodies, or the design's only two. Both bodies
 are measured (volume, area, centre of mass and box, and `difference`: b − a of each). Each
-surface is sampled at the corners of its triangles and at points at most `spacing` (0.5 mm)
-apart on larger faces, and every sample measures its distance to the other surface: `deviation`
-gives the largest and the mean distance each way. Samples further than `tolerance` (0.01 mm) form
+surface is sampled at points of its exact faces about `spacing` (0.5 mm) apart, each standing
+for the area around it, and every sample measures its exact distance to the other body's faces:
+`deviation` gives the largest and the mean distance each way. (A mesh body's own triangles are its
+surface: they are sampled at their corners and at points at most `spacing` apart.) Samples further than `tolerance` (0.01 mm) form
 the **regions**: `only_in_a` where `a` has material and `b` has none, `only_in_b` the other way
-round. Each region gives its volume, the deviating surface area, the largest deviation and where
+round. (An open surface body encloses nothing, so what deviates from it is material only the other
+body has.) Each region gives its volume, the deviating surface area (estimated from its samples, so
+less certain on a narrow face), the largest deviation and where
 it is, its centre and box, and the faces of each body it lies on (`faces_a`, `faces_b`, numbered
 as `model.faces` lists them), largest volume first. The volume, centre and box are exact
 (`measured_by: "boolean"`): the pieces of the cut a − b (or b − a) that lie in the region,
-measured as `inspect.measure` measures a body. When the cut cannot be made, the region's volume
-and centre are not measured (`measured_by: "not measured"`, null values, `not_measured` gives the
-cut's error), and never estimated; its deviation, area, faces and box are still given, and the
-side's total is null. `identical` is true when no region is found, and `verdict` says it in one
-line. `warnings` lists what makes the result less certain: a body with faces that do not mesh
-(the comparison reads its surface without them), and a cut that could not be made. With
+measured as `inspect.measure` measures a body. When the cut cannot be made, runs out of time or
+of its work budget, the region's volume and centre are estimated along lines through it, from
+where they cross the two bodies' faces (`measured_by: "sampled"`, with `resolution` naming the
+lines), for at most 30 s for each of `only_in_a` and `only_in_b`. A mesh body cannot be cut, so
+volumes against one are always estimated. Where no estimate can be made either (a cancelled cut, a
+body that encloses no volume), they are not measured (`measured_by: "not measured"`, null values,
+`not_measured` says why), and the side's total is null. `identical` is true when nothing further
+apart than the tolerance is found, every face could be read and every point measured, and
+`verdict` says it in one line. `warnings` lists what makes
+the result less certain: a body with faces that could not be read (the comparison reads its surface
+without them), points that could not be measured or whose side the kernel could not tell, and a cut
+that could not be made. With
 `color`, the faces that hold a region turn
 red where only `a` has material and green where only `b` has, on both bodies: the faces mostly
 beyond the tolerance (a small change on a large face leaves the face alone), or, for a region
 with none, the face with the largest share.
 That is one undo step; without `color` the command changes nothing.
 
-The bodies are meshed within a quarter of the tolerance. The kernel meshes no finer than a
-millionth of a body's size, so keep the tolerance at least twice that (0.02 mm for a part 10 m
-across). Large bodies are sampled more coarsely, at about `max_points` (eight million) points
-each; `sampling.spacing_mm` says what was used, and a larger `max_points` (up to 50 million)
-samples them finer, at the cost of time.
+Large bodies are sampled more coarsely, at about `max_points` (two million, or eight million for a
+mesh body) points each, not counting the points on the edges of the faces, which come on top;
+`sampling.spacing_mm` says what was used and `sampling.points_a` and `points_b` how many points
+each surface was read at, and a larger `max_points` (up to 50 million) samples them finer, at the
+cost of time.
 
 When editing an Extrude in the UI, the Browser's bodies, sketches, construction objects and
 feature rows follow the history marker before that feature. Later objects return when editing
