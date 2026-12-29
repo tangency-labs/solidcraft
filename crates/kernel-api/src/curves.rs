@@ -8,7 +8,7 @@ use cad_values::{Plane, Seg2, Vec2, Vec3};
 pub use solidcore_record::brep::Curve;
 use solidcore_record::brep::Curve2;
 use solidcore_record::curve_query::{
-    Crossing, CubicPiece, CurvePoint, CurveRayPoint, EllipseClosest, EllipseTarget, FitSplineBounds, PlanarBsplineClosest, PlaneSection,
+    Crossing, CubicPiece, CurvePoint, CurveRayPoint, EllipseClosest, EllipseTarget, FitSplineBounds, Meets, PlanarBsplineClosest, PlaneSection,
 };
 use solidcore_record::projection::PlanarSpline;
 
@@ -172,6 +172,11 @@ pub trait Curves: Backend {
     fn plane_crossings(&self, curve: &Curve, interval: [f64; 2], plane: &Plane) -> Result<Vec<Vec2>, CurveRefused>;
     /// Where `a` and `b` cross within `tolerance`, in space or as seen `along` a direction.
     fn crossings(&self, a: &Curve, b: &Curve, along: Option<[f64; 3]>, tolerance: f64) -> Result<Vec<Crossing>, CurveRefused>;
+    /// Where the curve of the pieces `a`, end to end, crosses or touches that of `b`, with their
+    /// directions there and the stretches they share. One line over `[-inf, inf]` is the whole line.
+    fn curves_meet(&self, a: &[(&Curve, [f64; 2])], b: &[(&Curve, [f64; 2])]) -> Result<Meets, CurveRefused>;
+    /// [`Curves::curves_meet`] for a plane.
+    fn curve_meets_plane(&self, pieces: &[(&Curve, [f64; 2])], plane: &Plane) -> Result<Meets, CurveRefused>;
     /// `a` followed by `b` as one curve, their meeting ends within `tolerance`.
     fn join_curves(&self, a: &Curve, b: &Curve, tolerance: f64) -> Result<Curve, CurveRefused>;
     /// The cubic Bézier through `points` as pieces a model keeps, each with its standing.

@@ -2719,10 +2719,10 @@ mod tests {
         }
         for (id, def) in [
             ("vertex", PointDef::At { point: point() }),
-            ("two_edges", PointDef::TwoEdges { a: point(), b: point() }),
+            ("two_edges", PointDef::TwoEdges { a: point(), b: point(), crossing: None }),
             ("three_planes", PointDef::ThreePlanes { a: point(), b: point(), c: point() }),
             ("center", PointDef::Center { of: point() }),
-            ("edge_plane", PointDef::EdgeAndPlane { edge: point(), plane: point(), other_side: false }),
+            ("edge_plane", PointDef::EdgeAndPlane { edge: point(), plane: point(), other_side: false, crossing: None }),
             ("along_path", PointDef::AlongPath { path: point(), t: "0.5".into(), chain: false }),
             ("average", PointDef::Average { points: vec![point(), point()] }),
         ] {

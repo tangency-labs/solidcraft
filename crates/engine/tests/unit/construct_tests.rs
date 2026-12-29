@@ -537,7 +537,7 @@ fn every_point_kind_reports_its_command_and_reference_parameters() {
         assert_eq!(found, command);
         let (keys, saved): (Vec<&str>, Vec<&GeoRef>) = match def {
             PointDef::At { point } => (vec!["point"], vec![point]),
-            PointDef::TwoEdges { a, b } => (vec!["a", "b"], vec![a, b]),
+            PointDef::TwoEdges { a, b, .. } => (vec!["a", "b"], vec![a, b]),
             PointDef::ThreePlanes { a, b, c } => (vec!["a", "b", "c"], vec![a, b, c]),
             PointDef::Center { of } => (vec!["of"], vec![of]),
             PointDef::EdgeAndPlane { edge, plane, .. } => (vec!["edge", "plane"], vec![edge, plane]),
@@ -3694,5 +3694,210 @@ fn reverse_must_be_true_or_false() {
     ] {
         assert!(s.execute(command, &params).is_err(), "{command} {params}");
         assert_eq!(*s.doc, before);
+    }
+}
+
+/// #36620: the side of the cylinder of radius 10 about z from 0 to 8, and the segment from
+/// (-15, y, 4) to (15, y, 4), with `y` a parameter.
+fn segment_through_a_cylinder(y: f64) -> (Session, Value, Value) {
+    let mut s = crate::session();
+    run(&mut s, "parameters.add", json!({"name": "y", "expression": format!("{y} mm")}));
+    run(&mut s, "solid.cylinder", json!({"base": [0, 0, 0], "radius": 10, "height": 8, "body_name": "Cyl"}));
+    // XZ looks along +y, with x to the right and z down.
+    run(&mut s, "construct.plane.offset", json!({"base": "XZ", "offset": "y", "name": "Level"}));
+    run(&mut s, "sketch.create", json!({"plane": "Level", "name": "Cut"}));
+    run(&mut s, "sketch.line", json!({"points": [[-15, -4], [15, -4]], "ids": ["l"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    (s, json!({"sketch": "Cut", "curve": "l"}), json!({"face": [0, -10, 4]}))
+}
+
+/// The error feature `name` has now.
+fn error_of(s: &Session, name: &str) -> String {
+    let id = s.doc.find_feature(name).unwrap().id;
+    s.model.result(id).and_then(|r| r.error.clone()).unwrap_or_default()
+}
+
+/// #36620: a line through a cylinder has a way in and a way out, at `x = ±sqrt(100 - y²)`. The one
+/// chosen is kept as the line moves, through a touch, a miss and Undo, and in the saved design.
+#[test]
+fn point_where_a_segment_crosses_a_cylinder_keeps_the_side_chosen() {
+    let (mut s, line, side) = segment_through_a_cylinder(6.0);
+    let picks = json!({"edge": line, "plane": side});
+    let choices = |s: &Session| crate::cmd::point_crossings(s, "construct.point.edge_plane", &picks, 0).map(|c| (c.count, c.chosen));
+    assert_eq!(choices(&s), Some((2, Some(0))));
+    run(&mut s, "construct.point.edge_plane", json!({"edge": line, "plane": side, "name": "In"}));
+    run(&mut s, "construct.point.edge_plane", json!({"edge": line, "plane": side, "crossing": 2, "name": "Out"}));
+    let third = s.execute("construct.point.edge_plane", &json!({"edge": line, "plane": side, "crossing": 3})).unwrap_err().to_string();
+    assert!(third.contains("2 place"), "{third}");
+    let at = |s: &Session, x: f64, y: f64| {
+        assert!(near(point(s, "In"), Vec3::new(-x, y, 4.0)), "y = {y}: {:?}", point(s, "In"));
+        assert!(near(point(s, "Out"), Vec3::new(x, y, 4.0)), "y = {y}: {:?}", point(s, "Out"));
+    };
+    let level = |s: &mut Session, y: f64| run(s, "parameters.change", json!({"name": "y", "expression": format!("{y} mm")}));
+    at(&s, 8.0, 6.0);
+    level(&mut s, 8.0);
+    at(&s, 6.0, 8.0);
+    assert_eq!(choices(&s).map(|c| c.0), Some(2));
+    level(&mut s, 10.0);
+    at(&s, 0.0, 10.0);
+    assert_eq!(choices(&s).map(|c| c.0), Some(1), "one touch");
+    level(&mut s, 11.0);
+    assert_eq!(choices(&s), None);
+    for name in ["In", "Out"] {
+        let why = error_of(&s, name);
+        assert!(why.contains("does not cross or touch"), "{name}: {why}");
+    }
+    for (x, y) in [(0.0, 10.0), (6.0, 8.0), (8.0, 6.0)] {
+        run(&mut s, "edit.undo", json!({}));
+        at(&s, x, y);
+    }
+
+    // Saved and opened again, the choice is still followed.
+    let bytes = crate::io::write_design_container(&s.doc).unwrap();
+    let mut opened = crate::session_new(crate::io::read_design(&bytes).unwrap());
+    at(&opened, 8.0, 6.0);
+    level(&mut opened, -8.0);
+    at(&opened, 6.0, -8.0);
+    let json = s.doc.to_json();
+    assert_eq!(solidcraft_doc::Document::from_json(&json).unwrap().to_json(), json);
+}
+
+/// #36620: a face ends at its edges and a segment at its ends, a stretch the two share is no point,
+/// and what only comes near is not crossed.
+#[test]
+fn point_on_a_curved_face_refuses_an_overlap_a_miss_and_what_lies_past_the_ends() {
+    let (mut s, ..) = segment_through_a_cylinder(6.0);
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "More"}));
+    for (id, points) in [
+        ("generator", json!([[10, -1], [10, -7]])),
+        ("above", json!([[-15, -9], [15, -9]])),
+        ("short", json!([[-15, -5], [-10.01, -5]])),
+        ("inside", json!([[-9.99, -5], [9.99, -5]])),
+    ] {
+        run(&mut s, "sketch.line", json!({"points": points, "ids": [id]}));
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    let features = s.doc.features.len();
+    for (id, why) in
+        [("generator", "overlaps"), ("above", "does not cross or touch"), ("short", "does not cross or touch"), ("inside", "does not cross or touch")]
+    {
+        let params = json!({"edge": {"sketch": "More", "curve": id}, "plane": {"face": [0, -10, 4]}});
+        let e = s.execute("construct.point.edge_plane", &params).unwrap_err().to_string();
+        assert!(e.contains(why), "{id}: {e}");
+    }
+    assert_eq!(s.doc.features.len(), features);
+    // The z axis runs along the middle and never meets the side.
+    let z = s.execute("construct.point.edge_plane", &json!({"edge": {"axis": "Z"}, "plane": {"face": [0, -10, 4]}})).unwrap_err().to_string();
+    assert!(z.contains("does not cross or touch"), "{z}");
+}
+
+/// #36620: Point Through Two Edges takes curves, with every place they cross, and keeps the one
+/// chosen. Two lines are taken as they were, and where they themselves cross when that is asked for.
+#[test]
+fn point_where_two_curves_cross() {
+    let mut s = crate::session();
+    run(&mut s, "parameters.add", json!({"name": "r", "expression": "10 mm"}));
+    run(&mut s, "solid.cylinder", json!({"base": [0, 0, 0], "radius": "r", "height": 5, "body_name": "Cyl"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    run(&mut s, "sketch.line", json!({"points": [[-20, 6], [20, 6]], "ids": ["l"]}));
+    run(&mut s, "sketch.line", json!({"points": [[-20, 11], [20, 11]], "ids": ["clear"]}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [5, 0]], "ids": ["short"]}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 10, "id": "c"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [12, 0], "radius": 10, "id": "d"}));
+    run(&mut s, "sketch.finish", json!({}));
+    let curve = |id: &str| json!({"sketch": "S", "curve": id});
+    // x² + y² = 100 at y = 6, and at x = 6, half way between the two centres
+    for (a, b, first, second) in [("l", "c", [-8.0, 6.0], [8.0, 6.0]), ("c", "d", [6.0, 8.0], [6.0, -8.0])] {
+        let mut found = Vec::new();
+        for n in [1, 2] {
+            let name = format!("{a}{b}{n}");
+            run(&mut s, "construct.point.two_edges", json!({"a": curve(a), "b": curve(b), "crossing": n, "name": name}));
+            found.push(point(&s, &name));
+        }
+        assert_two_sides([found[0], found[1]], Vec3::new(first[0], first[1], 0.0), Vec3::new(second[0], second[1], 0.0));
+    }
+    let refused = |s: &mut Session, params: Value| s.execute("construct.point.two_edges", &params).unwrap_err().to_string();
+    let clear = refused(&mut s, json!({"a": curve("clear"), "b": curve("c")}));
+    assert!(clear.contains("do not cross or touch"), "{clear}");
+
+    // The model's own round edge on the sketch circle: the whole circle is shared.
+    let rim = json!({"edge": [10, 0, 0]});
+    let same = refused(&mut s, json!({"a": curve("c"), "b": rim}));
+    assert!(same.contains("overlap"), "{same}");
+    // A line and the round edge: as before the edge's axis, or with `crossing` the edge itself.
+    run(&mut s, "construct.point.two_edges", json!({"a": curve("l"), "b": rim, "name": "Axis"}));
+    assert!(near(point(&s, "Axis"), Vec3::new(0.0, 3.0, 0.0)), "{:?}", point(&s, "Axis"));
+    run(&mut s, "construct.point.two_edges", json!({"a": curve("l"), "b": rim, "crossing": 2, "name": "Rim"}));
+    assert!(near(point(&s, "Rim"), Vec3::new(8.0, 6.0, 0.0)), "{:?}", point(&s, "Rim"));
+    run(&mut s, "parameters.change", json!({"name": "r", "expression": "7.5 mm"}));
+    assert!(near(point(&s, "Rim"), Vec3::new(4.5, 6.0, 0.0)), "{:?}", point(&s, "Rim"));
+
+    // Two lines whose ends stop short of each other: their lines meet, they do not.
+    run(&mut s, "construct.point.two_edges", json!({"a": curve("short"), "b": {"axis": "Y"}, "name": "Corner"}));
+    assert!(near(point(&s, "Corner"), Vec3::ZERO), "{:?}", point(&s, "Corner"));
+    let apart = json!({"a": curve("short"), "b": {"edge": [20, 25, 0]}, "crossing": 1});
+    run(&mut s, "solid.box", json!({"corner": [20, 20, 0], "length": 10, "width": 10, "height": 10}));
+    let apart = refused(&mut s, apart);
+    assert!(apart.contains("do not cross or touch"), "{apart}");
+}
+
+/// A crossing is chosen where the point is made: in a moved component it is counted and kept in its
+/// frame, and an edit from the root that gives it back, or names another, finds the same places.
+#[test]
+fn point_on_a_curved_face_of_a_moved_component_keeps_its_crossing() {
+    let mut s = crate::session();
+    run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+    run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "translate": [100, 0, 0]}));
+    run(&mut s, "solid.cylinder", json!({"base": [100, 0, -4], "radius": 10, "height": 8}));
+    let part = s.active_component;
+    let side = json!({"face": [100, -10, 0]});
+    let x = json!({"axis": "X"});
+    run(&mut s, "construct.point.edge_plane", json!({"edge": x, "plane": side, "crossing": 2, "name": "P"}));
+    let first = point(&s, "P");
+    assert!(near(first, Vec3::new(110.0, 0.0, 0.0)), "{first:?}");
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let picks = json!({"edge": x, "plane": side});
+    let found = crate::cmd::point_crossings(&s, "construct.point.edge_plane", &picks, part);
+    assert_eq!(found.map(|c| c.count), Some(2));
+    run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "translate": [0, 50, 0]}));
+    assert!(near(point(&s, "P"), first + Vec3::new(0.0, 50.0, 0.0)), "it moves with its part: {:?}", point(&s, "P"));
+    // Given back as saved, in the world as the window gives it, and by its number.
+    let id = s.doc.find_feature("P").unwrap().id;
+    let mut kind = s.doc.feature(id).unwrap().kind.clone();
+    kind.transform_geometry(&s.placed_document().component_transform(part));
+    let solidcraft_doc::FeatureKind::ConstructionPoint { def } = &kind else { panic!("{kind:?}") };
+    let saved = serde_json::to_value(def).unwrap();
+    let before = point(&s, "P");
+    for (crossing, want) in [(saved["crossing"].clone(), 10.0), (json!(1), -10.0), (json!(2), 10.0)] {
+        let params = json!({"edge": saved["edge"], "plane": saved["plane"], "crossing": crossing});
+        run(&mut s, "timeline.redefine", json!({"feature": "P", "command": "construct.point.edge_plane", "params": params}));
+        assert!(near(point(&s, "P"), before + Vec3::new(want - 10.0, 0.0, 0.0)), "{crossing}: {:?}", point(&s, "P"));
+    }
+}
+
+/// Three crossings of a plane are chosen from; without a choice they are refused as they were, and
+/// a design without `crossing` reads and writes as it did.
+#[test]
+fn point_where_a_curve_crosses_a_plane_three_times() {
+    let mut s = crate::session();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    // The cubic with these poles is (t - 0.2)(t - 0.5)(t - 0.8) times 100 at x = 30 t:
+    // 100 t³ - 150 t² + 66 t - 8, so its poles are -8, 14, -14, 8.
+    run(&mut s, "sketch.spline.control_point", json!({"points": [[0, -8], [10, 14], [20, -14], [30, 8]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let curve = json!({"sketch": "S", "curve": "s1"});
+    let refused = s.execute("construct.point.edge_plane", &json!({"edge": curve, "plane": "XZ"})).unwrap_err().to_string();
+    assert!(refused.contains("more than twice"), "{refused}");
+    for (n, x) in [(1, 6.0), (2, 15.0), (3, 24.0)] {
+        let name = format!("P{n}");
+        run(&mut s, "construct.point.edge_plane", json!({"edge": curve, "plane": "XZ", "crossing": n, "name": name}));
+        assert!(near(point(&s, &name), Vec3::new(x, 0.0, 0.0)), "{n}: {:?}", point(&s, &name));
+    }
+    for bad in [json!(0), json!(-1), json!(1.5), json!("1"), json!({"at": [0, 0, 0]})] {
+        assert!(s.execute("construct.point.edge_plane", &json!({"edge": curve, "plane": "XZ", "crossing": bad})).is_err(), "{bad}");
+    }
+    let old = r#"{"type":"edge_and_plane","edge":{"type":"world","axis":"X"},"plane":{"type":"plane","plane":{"type":"yz"}}}"#;
+    if let Ok(def) = serde_json::from_str::<solidcraft_doc::construct::PointDef>(old) {
+        assert!(!serde_json::to_string(&def).unwrap().contains("crossing"));
     }
 }

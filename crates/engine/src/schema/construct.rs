@@ -8,7 +8,7 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use super::types::{AngleExpr, AxisCommon, ConstructionCommon, GeoRefParam, NumberExpr, PlaneCommon, Point3, feature_common, present};
+use super::types::{AngleExpr, AxisCommon, ConstructionCommon, CrossingParam, GeoRefParam, NumberExpr, PlaneCommon, Point3, feature_common, present};
 
 /// Add a construction axis along the axis of a cylinder, cone or torus face, or of a circular
 /// edge.
@@ -84,15 +84,25 @@ pub struct PointVertexParams {
     pub common: ConstructionCommon,
 }
 
-/// Add a construction point where two lines meet, or midway between their closest points.
+/// Add a construction point where two lines meet, or midway between their closest points, or where
+/// two curves cross or touch.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct PointTwoEdgesParams {
     /// The first line: a straight edge, a sketch line, X, Y, Z or a construction axis (a circular
-    /// edge or a cylinder, cone or torus face gives its axis).
+    /// edge or a cylinder, cone or torus face gives its axis). Or a curve: a sketch arc, circle or
+    /// spline, or a curved model edge. With a curve or a `crossing`, the point is where the two
+    /// themselves cross or touch, within their ends.
     pub a: GeoRefParam,
-    /// The second line, not parallel to the first.
+    /// The second line, not parallel to the first, or a curve.
     pub b: GeoRefParam,
+    /// Where the two themselves cross or touch, in place of where their lines come closest: which
+    /// of the places, counted from 1 along `a`. The point stays at the crossing chosen as the model
+    /// changes, and is refused while that one is gone. Default: the first for a curve, none for two
+    /// lines.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "CrossingParam")]
+    pub crossing: Option<CrossingParam>,
     #[serde(flatten, deserialize_with = "feature_common")]
     pub common: ConstructionCommon,
 }
@@ -122,21 +132,29 @@ pub struct PointCenterParams {
     pub common: ConstructionCommon,
 }
 
-/// Add a construction point where a line meets a plane.
+/// Add a construction point where a line meets a plane, or where a curve crosses or touches a face.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct PointEdgePlaneParams {
     /// The line: a straight edge, a sketch line, X, Y, Z or a construction axis (a circular edge
     /// or a cylinder, cone or torus face gives its axis), not parallel to the plane. Or a curve (a
     /// circular edge whose axis is parallel to the plane, a sketch arc, circle or spline, or another
-    /// curved model edge) that meets the plane at one or two points.
+    /// curved model edge) that meets the plane at one or two points, or at more with a `crossing`.
     pub edge: GeoRefParam,
-    /// The plane or planar face.
+    /// The plane or planar face, taken without bounds. Or a curved face, which the edge or curve
+    /// itself has to cross or touch, both within their bounds.
     pub plane: GeoRefParam,
     /// Where the curve meets the plane at two points: take the other one. Default: false.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "bool")]
     pub other_side: Option<bool>,
+    /// Which of the places where the edge or curve itself crosses or touches the face or plane,
+    /// counted from 1 along it. The point stays at the crossing chosen as the model changes, and is
+    /// refused while that one is gone. Default: the first for a curved face, `other_side` for a
+    /// plane.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "CrossingParam")]
+    pub crossing: Option<CrossingParam>,
     #[serde(flatten, deserialize_with = "feature_common")]
     pub common: ConstructionCommon,
 }

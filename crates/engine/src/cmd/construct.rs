@@ -7,6 +7,7 @@
 //! persistent names.
 
 use cad_values::Vec3;
+use cad_values::curve_query::KeptMeet;
 use serde_json::Value;
 use solidcraft_doc::construct::{AxisDef, DatumItem, GeoRef, PointDef};
 use solidcraft_doc::{FeatureKind, PlaneRef};
@@ -90,7 +91,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("point_two_edges")
         .contract(&POINT_TWO_EDGES_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params("a, b: edge or line refs (where they meet, or come closest); name?"),
+        .params("a, b: edge, curve or line refs (where two lines meet, or come closest; where two curves cross); crossing?: which place the curves themselves cross at, counted from 1 along a; name?"),
     CommandSpec::new("construct.point.three_planes", "Point Through Three Planes", crate::checked!("construct.point.three_planes", point_planes)).begins_edit()
         .at("SOLID", "CONSTRUCT")
         .icon("point_three_planes")
@@ -108,7 +109,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("point_edge_plane")
         .contract(&POINT_EDGE_PLANE_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params("edge: edge or line ref; plane: plane or planar face ref; other_side?: bool (the other of two crossings, as of a round edge); name?"),
+        .params("edge: edge, curve or line ref; plane: plane or face ref (a curved face is crossed within its bounds); other_side?: bool (the other of two crossings of a plane, as of a round edge); crossing?: which crossing, counted from 1 along the edge; name?"),
     CommandSpec::new("construct.point.along_path", "Point Along Path", crate::checked!("construct.point.along_path", point_along)).begins_edit()
         .at("SOLID", "CONSTRUCT")
         .icon("point_along_path")
@@ -532,8 +533,82 @@ fn axis_edge(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 fn point_of_picks(s: &mut Session, p: &Value, cmd: &str) -> Result<Value> {
-    let def = picked_point(s, cmd, p)?.ok_or_else(|| bad(cmd, "not a point made of picks"))?;
+    let mut def = picked_point(s, cmd, p)?.ok_or_else(|| bad(cmd, "not a point made of picks"))?;
+    choose_crossing(s, cmd, p, &mut def)?;
     point(s, p, def)
+}
+
+/// A `crossing` as a point keeps it, given back by an edit that leaves it alone; `None` for none and
+/// for a number, which [`choose_crossing`] reads.
+fn kept_crossing(p: &Value, cmd: &str) -> Result<Option<KeptMeet>> {
+    match p.get("crossing") {
+        Some(kept @ Value::Object(_)) => {
+            serde_json::from_value(kept.clone()).map(Some).map_err(|e| bad(cmd, format!("`crossing` is not a crossing as saved: {e}")))
+        }
+        _ => Ok(None),
+    }
+}
+
+/// Has the point `def` read from `p` keep the crossing `p` asks for by its number, or the first of
+/// the curves' own (#36620, [`solidcraft_doc::construct::keep_crossing`]). It is found where the
+/// point is made, in the active component's frame, and kept in the frame `def` is in.
+fn choose_crossing(s: &Session, cmd: &str, p: &Value, def: &mut PointDef) -> Result<()> {
+    let choice = match p.get("crossing") {
+        Some(Value::Object(_)) => return Ok(()),
+        None | Some(Value::Null) => None,
+        Some(n) => {
+            let place = n.as_u64().and_then(|n| usize::try_from(n).ok()).and_then(|n| n.checked_sub(1));
+            Some(place.ok_or_else(|| bad(cmd, "`crossing` must be a whole number from 1"))?)
+        }
+    };
+    if !matches!(def, PointDef::TwoEdges { .. } | PointDef::EdgeAndPlane { .. }) {
+        return Ok(());
+    }
+    let component = s.active_component;
+    let frame = super::component::moves_into_active_frame(s).then(|| s.active_component_frame());
+    let (doc, seen) = (s.placed_document(), state_of(s, component)?);
+    let Some(frame) = frame else {
+        return Ok(solidcraft_doc::construct::keep_crossing(&doc, &seen, component, def, choice)?);
+    };
+    let back = solidcraft_doc::mat_inverse(&frame).ok_or_else(|| bad(cmd, "the component's placement cannot be undone"))?;
+    let mut own = in_frame(def.clone(), &back);
+    solidcraft_doc::construct::keep_crossing(&doc, &seen, component, &mut own, choice)?;
+    if let (
+        PointDef::TwoEdges { crossing, .. } | PointDef::EdgeAndPlane { crossing, .. },
+        PointDef::TwoEdges { crossing: kept, .. } | PointDef::EdgeAndPlane { crossing: kept, .. },
+    ) = (def, in_frame(own, &frame))
+    {
+        *crossing = kept;
+    }
+    Ok(())
+}
+
+/// The point `def` with its geometry moved by `m`.
+fn in_frame(def: PointDef, m: &solidcraft_doc::Mat) -> PointDef {
+    let mut kind = FeatureKind::ConstructionPoint { def: def.clone() };
+    kind.transform_geometry(m);
+    match kind {
+        FeatureKind::ConstructionPoint { def } => def,
+        _ => def,
+    }
+}
+
+/// Where `component` is shown.
+fn shown_frame(s: &Session, component: u64) -> solidcraft_doc::Mat {
+    if component == s.active_component { s.active_component_frame() } else { s.placed_document().component_transform(component) }
+}
+
+/// The model as a feature of `component` sees it, in its own frame.
+fn state_of(s: &Session, component: u64) -> Result<std::sync::Arc<solidcraft_doc::ModelState>> {
+    if component == 0 {
+        return s.world_state();
+    }
+    let model = s.model.state();
+    let own = match solidcraft_doc::state_in_frame_at(&s.placed_document(), &model, component, shown_frame(s, component))? {
+        std::borrow::Cow::Owned(own) => Some(own),
+        std::borrow::Cow::Borrowed(_) => None,
+    };
+    Ok(own.map_or(model, std::sync::Arc::new))
 }
 
 fn point_at(s: &mut Session, p: &Value) -> Result<Value> {
@@ -597,11 +672,12 @@ pub(crate) fn picked_point_in(s: &Session, cmd: &str, p: &Value, st: &solidcraft
     let pick = |key: &str| geo_in(s, p.get(key), cmd, key, st);
     Ok(Some(match cmd {
         "construct.point.vertex" => PointDef::At { point: pick("point")? },
-        "construct.point.two_edges" => PointDef::TwoEdges { a: pick("a")?, b: pick("b")? },
+        "construct.point.two_edges" => PointDef::TwoEdges { a: pick("a")?, b: pick("b")?, crossing: kept_crossing(p, cmd)? },
         "construct.point.three_planes" => PointDef::ThreePlanes { a: pick("a")?, b: pick("b")?, c: pick("c")? },
         "construct.point.center" => PointDef::Center { of: pick("of")? },
         "construct.point.edge_plane" => {
-            PointDef::EdgeAndPlane { edge: pick("edge")?, plane: pick("plane")?, other_side: flag_param(p, "other_side", cmd)? }
+            let other_side = flag_param(p, "other_side", cmd)?;
+            PointDef::EdgeAndPlane { edge: pick("edge")?, plane: pick("plane")?, other_side, crossing: kept_crossing(p, cmd)? }
         }
         "construct.point.along_path" => PointDef::AlongPath { path: pick("path")?, t: t_param(s, p, cmd)?, chain: chain_param(p, cmd)? },
         "construct.point.average" => PointDef::Average { points: average_points(s, cmd, p, st)? },
@@ -617,20 +693,32 @@ pub fn point_has_other_side(s: &Session, p: &Value, component: u64) -> bool {
 }
 
 fn crossing_twice(s: &Session, p: &Value, component: u64) -> Option<bool> {
-    use solidcraft_doc::construct::has_other_side;
-    let world = s.world_state().ok()?;
-    let def = picked_point_in(s, "construct.point.edge_plane", p, &world).ok()??;
-    let doc = s.placed_document();
-    if component == 0 {
-        return Some(has_other_side(&doc, &world, 0, &def));
+    let (def, seen) = own_point(s, "construct.point.edge_plane", p, component)?;
+    Some(solidcraft_doc::construct::has_other_side(&s.placed_document(), &seen, component, &def))
+}
+
+/// The crossings the point `cmd` makes of `p`'s picks, given in the world, can be chosen at, and
+/// which one it is at (#36620); `None` where there is nothing to choose. `component` as for
+/// [`point_has_other_side`].
+pub fn point_crossings(s: &Session, cmd: &str, p: &Value, component: u64) -> Option<solidcraft_doc::construct::Crossings> {
+    let (def, seen) = own_point(s, cmd, p, component)?;
+    let mut found = solidcraft_doc::construct::crossings(&s.placed_document(), &seen, component, &def)?;
+    if let Some(n) = p.get("crossing").and_then(Value::as_u64) {
+        found.chosen = usize::try_from(n).ok().and_then(|n| n.checked_sub(1)).filter(|n| *n < found.count);
     }
-    let frame = if component == s.active_component { s.active_component_frame() } else { doc.component_transform(component) };
-    let mut kind = FeatureKind::ConstructionPoint { def };
-    kind.transform_geometry(&solidcraft_doc::mat_inverse(&frame)?);
-    let FeatureKind::ConstructionPoint { def } = &kind else { return None };
-    let model = s.model.state();
-    let seen = solidcraft_doc::state_in_frame_at(&doc, &model, component, frame).ok()?;
-    Some(has_other_side(&doc, &seen, component, def))
+    Some(found)
+}
+
+/// The point `cmd` makes of `p`'s picks, given in the world, in the frame of its own `component`,
+/// and the model as that sees it.
+fn own_point(s: &Session, cmd: &str, p: &Value, component: u64) -> Option<(PointDef, std::sync::Arc<solidcraft_doc::ModelState>)> {
+    let world = s.world_state().ok()?;
+    let def = picked_point_in(s, cmd, p, &world).ok()??;
+    if component == 0 {
+        return Some((def, world));
+    }
+    let back = solidcraft_doc::mat_inverse(&shown_frame(s, component))?;
+    Some((in_frame(def, &back), state_of(s, component).ok()?))
 }
 
 /// A point made of picks as its command and saved references, each under the parameter of the
@@ -640,7 +728,7 @@ fn crossing_twice(s: &Session, p: &Value, component: u64) -> Option<bool> {
 pub fn picked_point_refs(def: &PointDef) -> Option<(&'static str, Vec<(&'static str, &GeoRef)>)> {
     Some(match def {
         PointDef::At { point } => ("construct.point.vertex", vec![("point", point)]),
-        PointDef::TwoEdges { a, b } => ("construct.point.two_edges", vec![("a", a), ("b", b)]),
+        PointDef::TwoEdges { a, b, .. } => ("construct.point.two_edges", vec![("a", a), ("b", b)]),
         PointDef::ThreePlanes { a, b, c } => ("construct.point.three_planes", vec![("a", a), ("b", b), ("c", c)]),
         PointDef::Center { of } => ("construct.point.center", vec![("of", of)]),
         PointDef::EdgeAndPlane { edge, plane, .. } => ("construct.point.edge_plane", vec![("edge", edge), ("plane", plane)]),

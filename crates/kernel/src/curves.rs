@@ -14,8 +14,8 @@ use solidcraft_kernel_api::record::{Plane, Seg2, Vec2};
 
 pub use solidcraft_kernel_api::curves::{BezierChain, CurveAt, CurveOrder, CurveRefused, CurveSample, EllipseArc, RimError};
 pub use solidcraft_kernel_api::record::curve_query::{
-    Crossing, CubicPiece, CubicStanding, CurvePoint, CurveRayPoint, EllipseClosest, EllipseTarget, FitSplineBounds, PlanarBsplineClosest, PlanePart,
-    PlaneSection,
+    Crossing, CubicPiece, CubicStanding, CurvePoint, CurveRayPoint, EllipseClosest, EllipseTarget, FitSplineBounds, KeptMeet, Meet, Meets,
+    PlanarBsplineClosest, PlanePart, PlaneSection,
 };
 
 #[cfg(not(feature = "solidcore"))]
@@ -74,6 +74,27 @@ pub fn plane_section(curve: &Curve, interval: [f64; 2], plane: &Plane) -> Result
     match which(OpKind::Curves) {
         #[cfg(feature = "solidcore")]
         Which::Solidcore => Solidcore.plane_section(curve, interval, plane),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Err(CurveRefused(NO_KERNEL.into())),
+    }
+}
+
+/// Where the curve of the pieces `a`, end to end, crosses or touches that of `b`, with their
+/// directions there and the stretches they share. One line over `[-inf, inf]` is the whole line.
+pub fn curves_meet(a: &[(&Curve, [f64; 2])], b: &[(&Curve, [f64; 2])]) -> Result<Meets, CurveRefused> {
+    match which(OpKind::Curves) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Solidcore.curves_meet(a, b),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Err(CurveRefused(NO_KERNEL.into())),
+    }
+}
+
+/// [`curves_meet`] for a plane.
+pub fn curve_meets_plane(pieces: &[(&Curve, [f64; 2])], plane: &Plane) -> Result<Meets, CurveRefused> {
+    match which(OpKind::Curves) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Solidcore.curve_meets_plane(pieces, plane),
         #[cfg(not(feature = "solidcore"))]
         Which::Stub => Err(CurveRefused(NO_KERNEL.into())),
     }

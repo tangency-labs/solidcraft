@@ -57,6 +57,7 @@ pub mod curve;
 pub mod curve_fit;
 pub mod curve_gap;
 pub mod curve_knots;
+pub mod curve_meet;
 pub mod curve_plane;
 pub mod curve_sweep;
 pub mod cylinder_circle;

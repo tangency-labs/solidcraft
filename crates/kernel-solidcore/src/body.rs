@@ -5620,6 +5620,25 @@ impl Body {
         }
     }
 
+    /// Where the curve of `pieces`, end to end, crosses or touches face `face_index` (canonical
+    /// index), inside its boundary or on it, exactly ([`solidcore_ops::Body::curve_meets_face`]),
+    /// with the face's normal there, out of the body. One line over `[-inf, inf]` is the whole line.
+    ///
+    /// # Errors
+    ///
+    /// [`KernelError::Invalid`] for a mesh body, a face past the body's faces or a curve the kernel
+    /// refuses; [`KernelError::Failed`] for the kernel's failure.
+    pub fn curve_meets_face(&self, face_index: usize, pieces: &[(&Curve, [f64; 2])]) -> Result<solidcore_record::curve_query::Meets> {
+        let Some(form) = self.ops_body() else { return Err(KernelError::Invalid("the body has no exact faces".into())) };
+        let (body, order) = &*form;
+        crate::guard("curve through a face", || {
+            body.curve_meets_face(order, face_index, pieces).map_err(|e| match e {
+                solidcore_ops::Error::Argument => KernelError::Invalid("the curve or the face cannot be read".into()),
+                e => KernelError::Failed(format!("curve through a face: {e}")),
+            })
+        })
+    }
+
     /// Outward unit normals of faces at points, in `queries`'s order, under one lock and one
     /// rollback snapshot of the body ([`solidcore_ops::Body::face_normals_at_points`]).
     ///
