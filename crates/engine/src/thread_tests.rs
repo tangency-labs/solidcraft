@@ -7753,12 +7753,12 @@ fn offset_face_beside_a_moved_flank_leaves_exact_helices() {
                 continue;
             }
             let points = ["start", "mid", "end"].map(|at| [0, 1, 2].map(|i| e[at][i].as_f64().unwrap()));
-            let radii = points.map(|[x, y, _]| x.hypot(y));
+            let radii = points.map(|[x, y, _]| x.det_hypot(y));
             if radii.iter().any(|r| (r - radii[0]).abs() > 1e-6) {
                 continue; // along a flat end
             }
             for ([x, y, z], r) in points.into_iter().zip(radii) {
-                leads.push((r, (z - 1.25 * y.atan2(x) / std::f64::consts::TAU).rem_euclid(1.25)));
+                leads.push((r, (z - 1.25 * y.det_atan2(x) / std::f64::consts::TAU).rem_euclid(1.25)));
             }
         }
         let lands: std::collections::BTreeSet<i64> = leads.iter().map(|(r, _)| (r * 1e4).round() as i64).collect();
