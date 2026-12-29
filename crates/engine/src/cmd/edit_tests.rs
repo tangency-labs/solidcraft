@@ -7929,6 +7929,74 @@ fn a_new_body_takes_nothing_recorded_for_a_deleted_body() {
     }
 }
 
+/// The same for the piece a join leaves apart (`Body1 (1)`, whose name no feature stores until it
+/// is renamed): joined again, the block starts shown and without the old one's records (#40991).
+#[test]
+fn a_new_piece_of_a_join_takes_nothing_recorded_for_a_deleted_one() {
+    let bar = json!({"length": 20, "width": 10, "height": 10, "operation": "new", "name": "Bar", "body_name": "Body1"});
+    let block = json!({"length": 8, "width": 10, "height": 10, "corner": [20, 10, 0], "operation": "join", "name": "Second", "targets": ["Body1"]});
+    for (command, renamed) in [("timeline.delete", false), ("timeline.delete", true), ("component.delete", false), ("component.delete", true)] {
+        let mut s = Session::default();
+        let component = run(&mut s, "component.create", json!({"name": "K"}))["component"].clone();
+        if command == "timeline.delete" {
+            run(&mut s, "component.activate", json!({"component": 0}));
+        }
+        run(&mut s, "solid.box", bar.clone());
+        run(&mut s, "solid.box", block.clone());
+        let piece = if renamed { "Stopper" } else { "Body1 (1)" };
+        if renamed {
+            run(&mut s, "body.rename", json!({"body": "Body1 (1)", "name": piece}));
+        }
+        run(&mut s, "material.assign", json!({"bodies": [piece], "material": "Steel"}));
+        run(&mut s, "body.collision", json!({"body": piece, "shape": "box"}));
+        run(&mut s, "body.mass", json!({"body": piece, "include": false}));
+        run(&mut s, "config.row", json!({"name": "a"}));
+        run(&mut s, "config.column", json!({"material": piece}));
+        run(&mut s, "browser.visibility", json!({"items": [piece], "visible": false}));
+        let records = |s: &Session| {
+            let d = &s.doc;
+            (d.materials.len(), d.collision_shapes.len(), d.massless_bodies.len(), d.configs.columns.len(), s.visibility.hidden_bodies.len())
+        };
+        assert_eq!(records(&s), (1, 1, 1, 1, 1), "{command} {piece}");
+        match command {
+            "timeline.delete" => run(&mut s, command, json!({"features": ["Second"]})),
+            _ => run(&mut s, command, json!({"component": component})),
+        };
+        assert_eq!(records(&s), (0, 0, 0, 0, 0), "{command} {piece}");
+        if command == "component.delete" {
+            run(&mut s, "component.activate", json!({"component": 0}));
+            run(&mut s, "solid.box", bar.clone());
+        }
+        run(&mut s, "solid.box", block.clone());
+        assert_eq!(s.model.state().bodies.iter().map(|b| b.name.as_str()).collect::<Vec<_>>(), ["Body1", "Body1 (1)"], "{command} {piece}");
+        assert!(s.body_visible("Body1 (1)"), "{command} {piece}");
+    }
+}
+
+/// A piece of a join renamed to the old name of a used-up body keeps its material when that body
+/// is deleted (#40991).
+#[test]
+fn a_renamed_piece_of_a_join_keeps_its_material_when_an_older_body_of_its_name_is_deleted() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 10, "operation": "new", "name": "Bar", "body_name": "Body1"}));
+    run(
+        &mut s,
+        "solid.box",
+        json!({"length": 2, "width": 2, "height": 2, "corner": [10, 4, 8], "operation": "new", "name": "T", "body_name": "Stopper"}),
+    );
+    run(&mut s, "solid.combine", json!({"target": "Body1", "tools": ["Stopper"], "operation": "cut", "name": "Comb"}));
+    run(
+        &mut s,
+        "solid.box",
+        json!({"length": 8, "width": 10, "height": 10, "corner": [20, 10, 0], "operation": "join", "name": "Second", "targets": ["Body1"]}),
+    );
+    run(&mut s, "body.rename", json!({"body": "Body1 (1)", "name": "Stopper"}));
+    run(&mut s, "material.assign", json!({"bodies": ["Stopper"], "material": "Steel"}));
+    run(&mut s, "timeline.delete", json!({"features": ["Comb", "T"]}));
+    assert_eq!(s.model.state().bodies.iter().map(|b| b.name.as_str()).collect::<Vec<_>>(), ["Body1", "Stopper"]);
+    assert_eq!(s.doc.materials.get("Stopper").map(String::as_str), Some("Steel"));
+}
+
 /// A comment and a favourite belong to the parameter, not to its name: they go when the feature
 /// or sketch that had it is deleted, so the next `d1` starts plain. Undo brings them back.
 #[test]
@@ -8466,21 +8534,35 @@ fn a_remove_follows_the_only_body_of_a_renamed_feature() {
     assert_eq!(made_of(&s), rows(&[("Other", 200, "Default")]));
 }
 
-/// #43075: a name that a body made later has too is that body's for the steps after it. The edited
-/// feature's bodies are not renamed ahead then, and the reply names them.
+/// #43075: once a Remove took a body away, a later one can have its name. What is set on that one and the
+/// steps after it stay with it when an edit renames the first, also with the history rolled back to there.
 #[test]
 fn a_later_body_of_the_same_name_keeps_the_steps_that_name_it() {
-    let mut s = feet(&[0, 40], json!({"body_name": "Foot"}));
-    run(&mut s, "solid.remove", json!({"bodies": ["Foot (2)"]}));
-    run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [200, 0, 0], "operation": "new", "body_name": "Foot (2)"}));
-    run(&mut s, "material.assign", json!({"bodies": ["Foot (2)"], "material": "Brass"}));
-    let moved = run(&mut s, "solid.move", json!({"bodies": ["Foot (2)"], "translate": [0, 0, 50]}))["feature"].as_u64().unwrap();
-    let reply = edit_feet(&mut s, &[0, 40], json!({"body_names": ["A", "B"]}));
-    let note = reply["note"].as_str().unwrap();
-    assert!(note.starts_with("what was set on `Foot (2)` "), "{note}");
-    assert_eq!(s.model.result(moved).unwrap().error, None);
-    assert!(made_of(&s).contains(&("Foot (2)".to_string(), 200, "Brass".to_string())), "{:?}", made_of(&s));
-    assert!(placed(&s).iter().any(|(low, ..)| *low == [200, 0, 50]), "{:?}", placed(&s));
+    for (picks, names, taken, made) in [
+        (vec![0, 40], json!({"body_names": ["A", "B"]}), "Foot (2)", vec![("A", 0, "Default"), ("B", 40, "Default")]),
+        (vec![0], json!({"body_name": "A"}), "Foot", vec![("A", 0, "Default")]),
+    ] {
+        for rolled_back in [false, true] {
+            let mut s = feet(&picks, json!({"body_name": "Foot"}));
+            run(&mut s, "solid.remove", json!({"bodies": [taken]}));
+            run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [200, 0, 0], "operation": "new", "body_name": taken}));
+            run(&mut s, "material.assign", json!({"bodies": [taken], "material": "Brass"}));
+            let moved = run(&mut s, "solid.move", json!({"bodies": [taken], "translate": [0, 0, 50]}))["feature"].as_u64().unwrap();
+            if rolled_back {
+                run(&mut s, "timeline.roll_to", json!({"position": 2}));
+            }
+            let reply = edit_feet(&mut s, &picks, names.clone());
+            let note = reply["note"].as_str().unwrap();
+            assert!(note.starts_with(&format!("what was set on `{taken}` ")), "{note}");
+            run(&mut s, "timeline.roll_to", json!({"position": "end"}));
+            assert_eq!(s.model.result(moved).unwrap().error, None, "{taken}, rolled back: {rolled_back}");
+            let mut want = rows(&made);
+            want.extend(rows(&[(taken, 200, "Brass")]));
+            assert_eq!(made_of(&s), want, "{taken}, rolled back: {rolled_back}");
+            let low = s.model.state().body(taken).unwrap().body.exact_bounds().unwrap().min;
+            assert_eq!(low.z.round() as i64, 50, "{taken}, rolled back: {rolled_back}");
+        }
+    }
 }
 
 /// #42755: a pattern's renamed copies keep the material set on them.

@@ -364,6 +364,16 @@ pub(super) fn boss_cylinder(
     b: &Brep,
     f: FaceId,
 ) -> Result<Option<(Point3, Vec3, f64)>> {
+    Ok(oriented_cylinder(k, b, f)?
+        .and_then(|(o, axis, r, outward)| outward.then_some((o, axis, r))))
+}
+
+/// Cylinder origin, unit axis, radius and whether the material is inside the cylinder.
+pub(super) fn oriented_cylinder(
+    k: &Kernel,
+    b: &Brep,
+    f: FaceId,
+) -> Result<Option<(Point3, Vec3, f64, bool)>> {
     use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
     use crate::nurbs::knots::Side;
     let Some(surface) = b.face(f)?.surface.as_ref() else {
@@ -396,10 +406,7 @@ pub(super) fn boss_cylinder(
     };
     let from_axis = at - origin;
     let radial = from_axis - axis * axis.dot(from_axis);
-    if normal.dot(radial) <= 0.0 {
-        return Ok(None);
-    }
-    Ok(Some((origin, axis, radius)))
+    Ok(Some((origin, axis, radius, normal.dot(radial) > 0.0)))
 }
 
 /// A set of faces reached across a feature's own edges ([`feature_from`]).
@@ -700,6 +707,7 @@ fn take_off(
     faces: &[FaceId],
     wall: f64,
     void: bool,
+    open: &[FaceId],
 ) -> Result<Option<(Brep, Brep, Option<ThickWall>)>> {
     // Extend the supporting planes over a hole in a plane or a cylinder across
     // an edge. A fitted cap can miss the plane or cut across the edge.
@@ -742,7 +750,7 @@ fn take_off(
             let thick = if void {
                 None
             } else {
-                thicker_under_a_cap(k, b, faces, &capped, &caps(b, &capped, faces), wall)?
+                thicker_under_a_cap(k, b, faces, &capped, &caps(b, &capped, faces), open, wall)?
             };
             Some((base, feature, thick))
         }
@@ -883,7 +891,7 @@ fn taking_off(
                 _ => None,
             };
             let Some((base, feature, wall_there)) =
-                take_off(k, &current, &faces, wall, void.is_some())?
+                take_off(k, &current, &faces, wall, void.is_some(), open)?
             else {
                 continue;
             };
