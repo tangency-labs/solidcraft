@@ -3481,6 +3481,7 @@ mod pleat_join;
 mod pocket_corners_saved;
 mod pocket_mitre_seam_copy_saved;
 mod pointed_pin_saved;
+mod post_foot_round_saved;
 mod primitive_points;
 mod reduced_rim_round_saved;
 mod renamed_join_pieces;
