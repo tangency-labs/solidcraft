@@ -494,10 +494,13 @@ fn split_body_by_faces_refuses_what_does_not_cut_through() {
     s.execute("solid.box", &json!({"corner": [30, 0, 0], "length": 5, "width": 5, "height": 5, "body_name": "Block"})).unwrap();
     let tool = json!({"body": "Sheet", "point": [1, 5, 10]});
     for (p, says) in [
-        (json!({"body": "Cube", "tool": tool, "tool_sheet": "faces"}), "do not cut the body through"),
+        (json!({"body": "Cube", "tool": tool, "tool_sheet": "faces"}), "do not cut the body through: the tool ends inside the body"),
         (json!({"body": "Cube", "tool": tool, "tool_faces": [[9, 7, 10]]}), "needs `tool_sheet`"),
         (json!({"body": "Cube", "tool": tool, "tool_sheet": "faces", "tool_faces": [[500, 500, 500]]}), "not on a face"),
-        (json!({"body": "Cube", "tool": {"body": "Block", "point": [30, 2, 2]}, "tool_sheet": "body"}), "`Block` does not cut `Cube` through"),
+        (
+            json!({"body": "Cube", "tool": {"body": "Block", "point": [30, 2, 2]}, "tool_sheet": "body"}),
+            "`Block` does not cut `Cube` through: the tool misses the body by 20.000 mm",
+        ),
         (json!({"body": "Cube", "tool": tool, "tool_sheet": "body", "tool_plane": true}), "takes no `tool_sheet`"),
         (json!({"body": "Cube", "tool": tool, "tool_sheet": "nope"}), "tool_sheet"),
     ] {
@@ -547,6 +550,38 @@ fn split_body_cuts_with_several_whole_surface_bodies() {
     }
 }
 
+/// #36522: a surface that leaves the body whole is refused with the reason: how far it misses the
+/// body, or that it reaches it without going through, or that it lies inside it. A 10 mm cube
+/// with x and y from 0 to 10 and z from 5 to 15, and planes at right angles to x, 20 mm high from z = 0:
+/// at x = 50 (40 mm clear), at x = 5 over y from -5 to 5 (half way), and at x = 5 over y from 4
+/// to 6 and z from 9 to 11 (inside).
+#[test]
+fn split_body_says_how_a_tool_that_does_not_cut_lies() {
+    let mut s = flat_sheets();
+    let mut run = |id: &str, p: Value| s.execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"));
+    run("sketch.create", json!({"plane": "XY", "name": "Half"}));
+    let curves = run("sketch.line", json!({"points": [[5, -5], [5, 5]]}))["created"]["curves"].clone();
+    run("sketch.finish", json!({}));
+    run("surface.extrude", json!({"sketch": "Half", "curves": curves, "distance": 20, "body_name": "Half"}));
+    run("sketch.create", json!({"plane": {"origin": [0, 0, 9], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "Within"}));
+    let curves = run("sketch.line", json!({"points": [[5, 4], [5, 6]]}))["created"]["curves"].clone();
+    run("sketch.finish", json!({}));
+    run("surface.extrude", json!({"sketch": "Within", "curves": curves, "distance": 2, "body_name": "Within"}));
+    for (tool, point, sheet, says) in [
+        ("Away", [50, 2, 10], "extended", "the tool face does not cut `Cube` through, even extended: the tool misses the body by 40.000 mm"),
+        ("Away", [50, 2, 10], "body", "the tool faces do not cut the body through: the tool misses the body by 40.000 mm"),
+        ("Away", [50, 2, 10], "faces", "the tool faces do not cut the body through: the tool misses the body by 40.000 mm"),
+        ("Half", [5, -2, 10], "body", "the tool faces do not cut the body through: the tool ends inside the body"),
+        ("Within", [5, 5, 10], "body", "the tool faces do not cut the body through: the tool lies inside the body and reaches none of its faces"),
+    ] {
+        let before = s.doc.to_json();
+        let p = json!({"body": "Cube", "tool": {"body": tool, "point": point}, "tool_sheet": sheet});
+        let e = s.execute("solid.split_body", &p).err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(e.contains(says), "{p}: {e}");
+        assert_eq!(s.doc.to_json(), before, "{p}");
+    }
+}
+
 /// #13303: what Split Body with several surface bodies refuses, each leaving the design as it
 /// was: other bodies without `tool_sheet` "body" or with a plane, a body the design lacks, a solid that misses the body, the tool's
 /// body again, one body twice, and a body that cuts no piece.
@@ -559,10 +594,16 @@ fn split_body_by_several_surface_bodies_refuses_what_cannot_cut() {
         (json!({"body": "Cube", "tool": tool, "tool_bodies": ["AtX8"]}), "`tool_bodies` and `tool_body_features` need `tool_sheet` \"body\""),
         (json!({"body": "Cube", "plane": "XY", "tool_bodies": ["AtX8"]}), "needs a face `tool`"),
         (json!({"body": "Cube", "tool": tool, "tool_sheet": "body", "tool_bodies": ["Nope"]}), "no body `Nope`"),
-        (json!({"body": "Cube", "tool": tool, "tool_sheet": "body", "tool_bodies": ["Block"]}), "`Block` does not cut `Cube` through"),
+        (
+            json!({"body": "Cube", "tool": tool, "tool_sheet": "body", "tool_bodies": ["Block"]}),
+            "`Block` does not cut `Cube` through: the tool misses the body by 20.000 mm",
+        ),
         (json!({"body": "Cube", "tool": tool, "tool_sheet": "body", "tool_bodies": ["AtX3"]}), "a splitting tool twice"),
         (json!({"body": "Cube", "tool": tool, "tool_sheet": "body", "tool_bodies": ["AtX8", "AtX8"]}), "a splitting tool twice"),
-        (json!({"body": "Cube", "tool": tool, "tool_sheet": "body", "tool_bodies": ["Away"]}), "`Away` does not cut `Cube` through"),
+        (
+            json!({"body": "Cube", "tool": tool, "tool_sheet": "body", "tool_bodies": ["Away"]}),
+            "`Away` does not cut `Cube` through: the tool misses the body by 40.000 mm",
+        ),
     ] {
         let before = s.doc.to_json();
         let e = s.execute("solid.split_body", &p).err().map(|e| e.to_string()).unwrap_or_default();
@@ -636,16 +677,16 @@ fn split_body_cuts_with_a_whole_solid() {
 /// it misses the body, only touches it, or holds all of it.
 #[test]
 fn split_body_refuses_a_whole_solid_that_does_not_cut() {
-    for (tool, point) in [
-        (block("Tool", [50.0, 0.0, 0.0], [6.0, 6.0, 6.0]), [50, 3, 3]),
-        (block("Tool", [20.0, 0.0, 0.0], [6.0, 20.0, 20.0]), [26, 3, 3]),
-        (block("Tool", [-5.0, -5.0, -5.0], [40.0, 40.0, 40.0]), [-5, 3, 3]),
+    for (tool, point, why) in [
+        (block("Tool", [50.0, 0.0, 0.0], [6.0, 6.0, 6.0]), [50, 3, 3], "the tool misses the body by 30.000 mm"),
+        (block("Tool", [20.0, 0.0, 0.0], [6.0, 20.0, 20.0]), [26, 3, 3], "the tool touches the body, but the whole body is on one side of its faces"),
+        (block("Tool", [-5.0, -5.0, -5.0], [40.0, 40.0, 40.0]), [-5, 3, 3], "the whole body lies inside the tool"),
     ] {
         let mut s = cube_and(std::slice::from_ref(&tool));
         let before = s.doc.to_json();
         let p = json!({"body": "Cube", "tool": {"body": "Tool", "point": point}, "tool_sheet": "body"});
         let e = s.execute("solid.split_body", &p).err().map(|e| e.to_string()).unwrap_or_default();
-        assert!(e.contains("`Tool` does not cut `Cube` through"), "{tool:?}: {e}");
+        assert!(e.contains(&format!("`Tool` does not cut `Cube` through: {why}")), "{tool:?}: {e}");
         assert_eq!(s.doc.to_json(), before, "{tool:?}");
     }
 }
@@ -799,8 +840,14 @@ fn split_body_splits_a_surface_body_into_its_regions() {
     let before = s.doc.to_json();
     let tool = json!({"body": "Pad", "point": [40, 10, 50]});
     for (p, says) in [
-        (json!({"body": "Shell", "tool": tool, "tool_sheet": "body", "tool_bodies": ["Miss"]}), "`Miss` does not cut `Shell` through"),
-        (json!({"body": "Shell", "tool": {"body": "Miss", "point": [40, 10, 210]}, "tool_sheet": "body"}), "`Miss` does not cut `Shell` through"),
+        (
+            json!({"body": "Shell", "tool": tool, "tool_sheet": "body", "tool_bodies": ["Miss"]}),
+            "`Miss` does not cut `Shell` through: the tool misses the body by 100.000 mm",
+        ),
+        (
+            json!({"body": "Shell", "tool": {"body": "Miss", "point": [40, 10, 210]}, "tool_sheet": "body"}),
+            "`Miss` does not cut `Shell` through: the tool misses the body by 100.000 mm",
+        ),
     ] {
         let e = s.execute("solid.split_body", &p).err().map(|e| e.to_string()).unwrap_or_default();
         assert!(e.contains(says), "{p}: {e}");
