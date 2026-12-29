@@ -46185,7 +46185,9 @@ fn a_round_ending_at_a_mitre_of_two_cylinders_runs_to_both() {
             let half = m * g + q * r0;
             half - (half * half + g * g + q * c).max(0.0).sqrt()
         };
-        let reach = r0.max(r1) * 1.1;
+        // (past the seam's vertex a growing round touches the faces further in than `r1`: 0 to 3
+        // out to 3.7)
+        let reach = r0.max(r1) * 1.35;
         let (across, along) = (1500, 1500);
         let mut sum = 0.0;
         for i in 0..across {
@@ -46227,7 +46229,7 @@ fn a_round_ending_at_a_mitre_of_two_cylinders_runs_to_both() {
         );
         // closed on one cylinder it is 0.3 % to 7 % short
         let (got, want) = (before - volume(&b), taken(r0, r1));
-        assert!(rel(got, want) < 3e-4, "r {r0} to {r1}: {got} vs {want}");
+        assert!(rel(got, want) < 5e-5, "r {r0} to {r1}: {got} vs {want}");
     }
     // a chamfer `d` wide takes `u + v < d` over the same lengths: `2 min(u, d - u)` wide at `u`
     for d in [1.0, 2.0, 3.0] {
