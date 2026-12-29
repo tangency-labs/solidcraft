@@ -322,6 +322,7 @@ fn an_unknown_equation_field_stays_with_its_curve_when_the_list_moves() {
         variable_unit: Default::default(),
         radians_trig: false,
         units: None,
+        coordinates: Default::default(),
     };
     let at = [Vec3::new(0.0, 0.0, 0.0), Vec3::new(1.0, 1.0, 1.0)];
     // A short list is looked through and a long one is indexed: both find the curve.

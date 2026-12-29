@@ -157,7 +157,7 @@ form_case!(fillet, "sketch.fillet", ["Radius"]);
 form_case!(chamfer_equal, "sketch.chamfer.equal_distance", ["Chamfer Type", "Distance"]);
 form_case!(chamfer_two, "sketch.chamfer.two_distance", ["Chamfer Type", "Distance 1", "Distance 2"]);
 form_case!(chamfer_angle, "sketch.chamfer.distance_angle", ["Chamfer Type", "Distance 1", "Angle"]);
-form_case!(equation_curve, "sketch.equation_curve", ["Form", "x(t)", "y(t)", "Start", "End", "Tolerance"]);
+form_case!(equation_curve, "sketch.equation_curve", ["Form", "Coordinates", "x(t)", "y(t)", "Start", "End", "Tolerance"]);
 
 /// #32977: the Equation Curve window is two cards wide, so a formula with a few parameter names
 /// in it can be read; the other sketch windows keep a card's width.
@@ -1389,6 +1389,66 @@ fn equation_curve_window_lifts_the_curve_with_z_in_a_3d_sketch() {
     assert!(sk.equations.iter().all(|e| e.z.is_none()), "z(t) is gone");
     assert!(sk.wire_index(&eq.curve).is_none(), "the 3D curve is gone");
     assert_eq!(sk.equations.len(), 1, "one curve, one equation");
+}
+
+/// Choose `name` in the window's Coordinates list.
+fn pick_coordinates(h: &mut Harness, name: &str) {
+    for handle in ["dialog:Coordinates".to_string(), format!("dialog:Coordinates:{name}")] {
+        h.step(&json!({"click": {"handle": handle}})).unwrap();
+        h.settle();
+    }
+}
+
+/// The window's Coordinates (#35574): spherical ones name the rows after their formulas and start
+/// with a curve of their own, OK draws it, and the window reopens on them.
+#[test]
+fn equation_curve_window_takes_spherical_coordinates_in_a_3d_sketch() {
+    let mut h = fixture();
+    h.app.run("sketch.options", json!({"sketch_3d": true})).unwrap();
+    h.app.start("sketch.equation_curve");
+    h.settle();
+    pick_coordinates(&mut h, "Spherical");
+    for row in ["r(t)", "theta(t)", "phi(t)"] {
+        assert!(scenario::rect_of(&format!("dialog:row:{row}")).is_some(), "{row}");
+    }
+    assert!(scenario::rect_of("dialog:row:x(t)").is_none(), "the rows are named after the coordinates");
+    h.step(&json!({"click":{"handle":"dialog:ok"}})).unwrap();
+    h.settle();
+    assert!(h.app.dialog.is_none(), "the curve is made");
+    let sid = h.app.session.active_sketch.unwrap();
+    let eq = h.app.session.doc.sketch(sid).unwrap().equations.first().cloned().expect("an equation curve");
+    assert_eq!(eq.coordinates, solidcraft_engine::sketch::Coordinates::Spherical);
+    assert_eq!((eq.x.as_deref(), eq.y.as_str(), eq.z.as_deref()), (Some("20"), "t / 2", Some("t")));
+    assert!(crate::sketch_modify_ui::edit_equation(&mut h.app, &eq.curve));
+    h.settle();
+    assert!(scenario::rect_of("dialog:row:theta(t)").is_some(), "reopens in its coordinates");
+    // A formula somebody wrote stays when the coordinates change.
+    let Some(Kind::SketchModify(Mod::Equation { x, .. })) = h.app.dialog.as_mut().map(|d| &mut d.kind) else { panic!("no equation window") };
+    *x = "30".into();
+    h.settle();
+    pick_coordinates(&mut h, "Cylindrical");
+    let Some(Kind::SketchModify(Mod::Equation { x, y, z, .. })) = h.app.dialog.as_ref().map(|d| &d.kind) else { panic!("no equation window") };
+    assert_eq!((x.as_str(), y.as_str(), z.as_str()), ("30", "t / 2", "t"));
+}
+
+/// On the plane the choice is between x, y and polar coordinates (#35574).
+#[test]
+fn a_plane_sketchs_equation_window_takes_polar_coordinates() {
+    let mut h = fixture();
+    h.app.start("sketch.equation_curve");
+    h.settle();
+    h.step(&json!({"click": {"handle": "dialog:Coordinates"}})).unwrap();
+    h.settle();
+    assert!(scenario::rect_of("dialog:Coordinates:Polar").is_some() && scenario::rect_of("dialog:Coordinates:Spherical").is_none());
+    h.step(&json!({"click": {"handle": "dialog:Coordinates:Polar"}})).unwrap();
+    h.settle();
+    h.step(&json!({"click":{"handle":"dialog:ok"}})).unwrap();
+    h.settle();
+    assert!(h.app.dialog.is_none(), "the curve is made");
+    let sid = h.app.session.active_sketch.unwrap();
+    let eq = h.app.session.doc.sketch(sid).unwrap().equations.first().cloned().expect("an equation curve");
+    assert_eq!(eq.coordinates, solidcraft_engine::sketch::Coordinates::Cylindrical);
+    assert_eq!((eq.x.as_deref(), eq.y.as_str(), eq.z), (Some("t / 9"), "t", None));
 }
 
 /// A plane sketch's window offers no z(t): its curves stay on the plane.

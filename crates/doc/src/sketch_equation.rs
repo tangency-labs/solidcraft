@@ -11,8 +11,12 @@
 //! A `z` formula (#12662) gives a 3D curve: the sketch keeps it as a drawn 3D curve (a wire),
 //! whose smooth spline is the centripetal Catmull–Rom curve through the points, so the same
 //! point count and tolerance rule applies to it ([`sample3`], [`fit3`]).
+//!
+//! In cylindrical or spherical coordinates (#35574) the formulas give distances and angles, and
+//! each point is worked out from them ([`position`]).
 
 use cad_geom::det::DetMath;
+use cad_geom::label_place::polar;
 use solidcraft_geom::prelude::*;
 use std::collections::BTreeMap;
 
@@ -20,7 +24,8 @@ use cad_values::Vec2;
 use cad_values::Vec3;
 use solidcraft_geom::catmull_rom;
 use solidcraft_sketch::{
-    EquationCurve, MAX_COORD, MAX_EQUATION_TEXT, MAX_SPLINE_POINTS, Sketch, VariableUnit, bezier_distance, bezier_distance3, fit_beziers_mode,
+    Coordinates, EquationCurve, MAX_COORD, MAX_EQUATION_TEXT, MAX_SPLINE_POINTS, Sketch, VariableUnit, bezier_distance, bezier_distance3,
+    fit_beziers_mode,
 };
 
 use crate::expr::{self, Defaults, Kind, Value};
@@ -108,12 +113,20 @@ fn variable_value(eq: &EquationCurve, at: f64, d: Defaults) -> Value {
     }
 }
 
-/// A formula's value (mm) where the variable is `at`. The variable hides a parameter of its name.
-fn formula(vals: &BTreeMap<String, Value>, e: &str, variable: &str, at: Value, d: Defaults) -> Result<f64> {
+/// The value of `eq`'s formula `e`, the one for coordinate `index`, where the variable is `at`: a
+/// length in mm, or an angle in radians. The variable hides a parameter of its name.
+fn coordinate(vals: &BTreeMap<String, Value>, eq: &EquationCurve, index: usize, e: &str, at: Value, d: Defaults) -> Result<f64> {
+    let kind = if eq.coordinates.angles().get(index) == Some(&true) { Kind::Angle } else { Kind::Length };
+    let name = eq.coordinates.names().get(index).copied().unwrap_or_default();
+    formula(vals, e, eq.variable(), at, kind, d).map_err(|e| DocError::Expr(format!("{name}: {e}")))
+}
+
+/// A formula's value (mm, or radians) where the variable is `at`, as `kind`.
+fn formula(vals: &BTreeMap<String, Value>, e: &str, variable: &str, at: Value, kind: Kind, d: Defaults) -> Result<f64> {
     let lookup = |n: &str| {
         if n == variable { Ok(at) } else { vals.get(n).copied().ok_or_else(|| DocError::Expr(format!("unknown parameter `{n}`"))) }
     };
-    let v = expr::eval_with_defaults(e, &lookup, d)?.to_kind_in(Kind::Length, d)?;
+    let v = expr::eval_with_defaults(e, &lookup, d)?.to_kind_in(kind, d)?;
     if v.is_finite() && v.abs() < MAX_COORD { Ok(v) } else { Err(DocError::Expr("the curve goes out of range".into())) }
 }
 
@@ -153,10 +166,9 @@ fn range(vals: &BTreeMap<String, Value>, eq: &EquationCurve, d: Defaults) -> Res
 
 /// The curve's point where the variable is `at`.
 fn point_at(vals: &BTreeMap<String, Value>, eq: &EquationCurve, at: f64, d: Defaults) -> Result<Vec2> {
-    let variable = eq.variable();
     let value = variable_value(eq, at, d);
     let x = match &eq.x {
-        Some(e) => formula(vals, e, variable, value, d).map_err(|e| DocError::Expr(format!("x: {e}")))?,
+        Some(e) => coordinate(vals, eq, 0, e, value, d)?,
         // The explicit form: x is the variable, in the design's unit.
         None => {
             let x = at * d.len;
@@ -166,8 +178,26 @@ fn point_at(vals: &BTreeMap<String, Value>, eq: &EquationCurve, at: f64, d: Defa
             x
         }
     };
-    let y = formula(vals, &eq.y, variable, value, d).map_err(|e| DocError::Expr(format!("y: {e}")))?;
-    Ok(Vec2::new(x, y))
+    let y = coordinate(vals, eq, 1, &eq.y, value, d)?;
+    let p = position(eq.coordinates, [x, y, 0.0]);
+    Ok(Vec2::new(p.x, p.y))
+}
+
+/// Where a point with these three coordinates is (mm, angles in radians).
+fn position(coordinates: Coordinates, [a, b, c]: [f64; 3]) -> Vec3 {
+    match coordinates {
+        Coordinates::Cartesian => Vec3::new(a, b, c),
+        Coordinates::Cylindrical => {
+            let across = polar(b, a);
+            Vec3::new(across.x, across.y, c)
+        }
+        // How high, and how far from the z axis; then where about it.
+        Coordinates::Spherical => {
+            let up = polar(b, a);
+            let across = polar(c, up.y);
+            Vec3::new(across.x, across.y, up.x)
+        }
+    }
 }
 
 /// The formulas' points at `count` evenly spaced values of the variable, from start to end.
@@ -244,18 +274,16 @@ fn deviation(vals: &BTreeMap<String, Value>, eq: &EquationCurve, (a, b): (f64, f
     Ok(worst)
 }
 
-/// The curve's 3D point where the variable is `at` (#12662): x(t), y(t) and z(t) in the sketch's
-/// own 3D coordinates.
+/// The curve's 3D point where the variable is `at` (#12662), in the sketch's own 3D coordinates.
 fn point_at3(vals: &BTreeMap<String, Value>, eq: &EquationCurve, at: f64, d: Defaults) -> Result<Vec3> {
     let (Some(x_expr), Some(z_expr)) = (&eq.x, &eq.z) else {
         return Err(DocError::Invalid("a 3D curve takes x(t), y(t) and z(t)".into()));
     };
-    let variable = eq.variable();
     let value = variable_value(eq, at, d);
-    let x = formula(vals, x_expr, variable, value, d).map_err(|e| DocError::Expr(format!("x: {e}")))?;
-    let y = formula(vals, &eq.y, variable, value, d).map_err(|e| DocError::Expr(format!("y: {e}")))?;
-    let z = formula(vals, z_expr, variable, value, d).map_err(|e| DocError::Expr(format!("z: {e}")))?;
-    Ok(Vec3::new(x, y, z))
+    let x = coordinate(vals, eq, 0, x_expr, value, d)?;
+    let y = coordinate(vals, eq, 1, &eq.y, value, d)?;
+    let z = coordinate(vals, eq, 2, z_expr, value, d)?;
+    Ok(position(eq.coordinates, [x, y, z]))
 }
 
 /// The formulas' 3D points at `count` evenly spaced values of the variable, from start to end.
@@ -331,15 +359,22 @@ fn deviation3(vals: &BTreeMap<String, Value>, eq: &EquationCurve, (a, b): (f64, 
 
 /// Check an equation's text and tolerance before any evaluation.
 pub fn check(eq: &EquationCurve) -> Result<()> {
-    if let Some(x) = &eq.x {
-        checked_text("x(t)", x)?;
+    let [first, second, third] = eq.coordinates.names().map(|name| format!("{name}(t)"));
+    if eq.x.is_none() && !eq.coordinates.is_cartesian() {
+        return Err(DocError::Invalid("an explicit curve y = f(x) is in cartesian coordinates".into()));
     }
-    checked_text(if eq.x.is_some() { "y(t)" } else { "y(x)" }, &eq.y)?;
+    if eq.z.is_none() && eq.coordinates == Coordinates::Spherical {
+        return Err(DocError::Invalid("spherical coordinates take three formulas: r(t), theta(t) and phi(t)".into()));
+    }
+    if let Some(x) = &eq.x {
+        checked_text(&first, x)?;
+    }
+    checked_text(if eq.x.is_some() { &second } else { "y(x)" }, &eq.y)?;
     if let Some(z) = &eq.z {
         if eq.x.is_none() {
             return Err(DocError::Invalid("an explicit curve y = f(x) is a plane curve: leave out `z`".into()));
         }
-        checked_text("z(t)", z)?;
+        checked_text(&third, z)?;
     }
     checked_text("the start", &eq.start)?;
     checked_text("the end", &eq.end)?;
@@ -533,6 +568,7 @@ mod tests {
             variable_unit: VariableUnit::Number,
             radians_trig: false,
             units: None,
+            coordinates: Coordinates::Cartesian,
         }
     }
 
@@ -867,6 +903,58 @@ mod tests {
     }
 
     /// The explicit form is a plane curve: it takes no `z`, which `check` refuses.
+    /// Cylindrical and spherical formulas (#35574) draw what the same curve written out in x, y and
+    /// z draws, a plain angle in degrees as in `sin()`.
+    #[test]
+    fn cylindrical_and_spherical_curves_are_the_cartesian_ones_written_out() {
+        let within = |coordinates, eq: EquationCurve| EquationCurve { coordinates, ..eq };
+        let vals = with_a(20.0, Some(25.4));
+        for (polar, written_out) in [
+            (within(Coordinates::Cylindrical, eq3("a", "t", "t / 360", "0", "720")), eq3("a * cos(t)", "a * sin(t)", "t / 360", "0", "720")),
+            (
+                within(Coordinates::Cylindrical, eq3("a - t * 1 mm", "t rad", "a", "0", "6")),
+                eq3("(a - t * 1 mm) * cos(t rad)", "(a - t * 1 mm) * sin(t rad)", "a", "0", "6"),
+            ),
+            (
+                within(Coordinates::Spherical, eq3("a", "t / 4", "2 * t", "0", "720")),
+                eq3("a * sin(t / 4) * cos(2 * t)", "a * sin(t / 4) * sin(2 * t)", "a * cos(t / 4)", "0", "720"),
+            ),
+            (
+                with_radians(within(Coordinates::Spherical, eq3("a", "t / 4", "t", "0", "6"))),
+                eq3("a * sin(t / 4 * 1 rad) * cos(t rad)", "a * sin(t / 4 * 1 rad) * sin(t rad)", "a * cos(t / 4 * 1 rad)", "0", "6"),
+            ),
+        ] {
+            let (got, want) = (sample3(&vals, &polar, 60, None).unwrap(), sample3(&vals, &written_out, 60, None).unwrap());
+            assert_eq!(got.closed, want.closed, "{polar:?}");
+            assert!(got.points.iter().zip(&want.points).all(|(p, q)| p.dist(*q) < 1e-9), "{polar:?}");
+            assert!(fit3(&vals, &polar).unwrap().deviation <= polar.tolerance, "{polar:?}");
+        }
+        // Without z(t) it is a curve on the sketch plane.
+        let spiral = within(Coordinates::Cylindrical, eq(Some("a * t / 360"), "t", "0", "720"));
+        let written_out = eq(Some("a * t / 360 * cos(t)"), "a * t / 360 * sin(t)", "0", "720");
+        let (got, want) = (sample(&vals, &spiral, 40, None).unwrap(), sample(&vals, &written_out, 40, None).unwrap());
+        assert!(got.points.iter().zip(&want.points).all(|(p, q)| p.dist(*q) < 1e-9), "{got:?}");
+        assert!(fit(&vals, &within(Coordinates::Cylindrical, eq(Some("a"), "t", "0", "360"))).unwrap().closed, "a circle");
+    }
+
+    #[test]
+    fn cylindrical_and_spherical_formulas_say_which_one_is_wrong() {
+        let within = |coordinates, eq: EquationCurve| EquationCurve { coordinates, ..eq };
+        let vals = with_a(20.0, None);
+        for (eq, why) in [
+            (within(Coordinates::Spherical, eq3("a", "a", "t", "0", "90")), "theta"),
+            (within(Coordinates::Spherical, eq3("a", "t", "a", "0", "90")), "phi"),
+            (within(Coordinates::Spherical, eq3("10 deg", "t", "t", "0", "90")), "r:"),
+            (within(Coordinates::Cylindrical, eq3("a", "a", "t", "0", "90")), "phi"),
+            (within(Coordinates::Cylindrical, eq3("a", " ", "t", "0", "90")), "phi(t)"),
+            (within(Coordinates::Spherical, eq(Some("a"), "t", "0", "90")), "three formulas"),
+            (within(Coordinates::Cylindrical, eq(None, "x", "0", "90")), "cartesian"),
+        ] {
+            let e = if eq.is_3d() { fit3(&vals, &eq).err() } else { fit(&vals, &eq).err() }.map(|e| e.to_string()).unwrap_or_default();
+            assert!(e.contains(why), "{eq:?}: {e}");
+        }
+    }
+
     #[test]
     fn the_explicit_form_takes_no_z() {
         let vals = BTreeMap::new();
