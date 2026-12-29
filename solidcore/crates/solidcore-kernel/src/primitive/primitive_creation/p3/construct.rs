@@ -46,7 +46,9 @@
 //! behind its end plane there and crosses its own cap.
 //! Not upstream (#15263): turning planar sections carry their winding along the
 //! centroid travel and align their cyclic seams by exact curve evaluations before
-//! joining. Parallel sections with coherent winding retain their correspondence.
+//! joining. Seam comparisons carry one section onto the next by the same least rotation
+//! as closed-section matching, about their centroids. Parallel sections retain their
+//! comparison in space; matched sections retain their correspondence.
 //! Not upstream: [`PrimitiveCreation::create_skin_from_faces_traced`] takes how the skin
 //! leaves its end sections ([`SkinEnd`]); a free end is the skin as it always was, a square
 //! one is skinned by [`crate::sweep::skin_ends`], and a leave (an angle and a strength against
@@ -94,7 +96,12 @@ use crate::surface::surface::{
 };
 use crate::sweep::skin_ends::{
     end_tangents_of, leave_regular, leaves_of, open_end_tangents, skinned_surface_leaving,
-    skinned_surface_with_chord_ends, skinned_surface_with_end_tangents, SkinEnd, SkinStarts,
+    skinned_surface_with_chord_ends, skinned_surface_with_end_tangents, SectionMatch, SkinEnd,
+    SkinStarts,
+};
+use crate::sweep::skin_through_stack::{
+    skinned_surfaces_through_stack, stack_skin_is_wrong, stack_skins_cross, LoftWalls, MappedSkin,
+    Stack, WALLS_CROSS,
 };
 use crate::sweep::topology_sweep::access::{FaceRef, RegionRef};
 use crate::topology::{Brep, BrepId, EdgeuseId, FaceId};
@@ -321,7 +328,16 @@ fn align_section_loop(
     edges: &mut Vec<crate::topology::EdgeId>,
     previous: &BSplineCurve,
     reverse: bool,
+    planes: Option<[(Point3, Vec3); 2]>,
 ) -> Result<()> {
+    // Only the comparison moves: the section curves and their provenance stay in space.
+    let comparison = if let Some([(before, from), (after, to)]) = planes {
+        let [_, x, y] = from.make_unit_ortho_vectors(None)?;
+        let u = crate::geom::plane_height::carry_section_axis(x, from, to);
+        Some((before, after, x, y, u, to.cross(u)))
+    } else {
+        None
+    };
     // A closed B-spline can hold an entire loop in one edge. Its knot parameters
     // are seam candidates too; every piece retains that edge's source.
     if composite.num_segments() == 1 {
@@ -409,6 +425,12 @@ fn align_section_loop(
             for t in [start, (start + end) * 0.5] {
                 let fraction = (t - domain.min()) / range;
                 let p = previous.evaluate_point(previous_domain.evaluate(fraction))?;
+                let p = if let Some((before, after, x, y, u, v)) = comparison {
+                    let d = p - before;
+                    after + u * d.dot(x) + v * d.dot(y)
+                } else {
+                    p
+                };
                 score += (joined.evaluate_point(t)? - p).length();
             }
         }
@@ -811,6 +833,61 @@ impl SectionPlanes {
     }
 }
 
+/// What [`through_stack`] finds of the skins it is given.
+enum ThroughStack {
+    /// None is shown wrong, or the sections are no stack of planes in order.
+    AsTheyAre,
+    /// One is, and these are the skins to take for them.
+    Again(Vec<MappedSkin>),
+    /// One is, and so is every other try, or none is asked for ([`LoftWalls::Refused`]).
+    AllWrong,
+}
+
+/// The skins through sections on parallel planes in order, made so that they neither fold back
+/// nor turn inside out ([`skinned_surfaces_through_stack`]), where one of `surfaces`, the skins
+/// as they are, is shown to ([`stack_skin_is_wrong`]) and none of the new ones is. The walls lean at
+/// the sections as their neighbours have them, or, where that is wrong too, stand square there.
+fn through_stack(
+    a: &impl PrimitiveAccess,
+    k: &crate::kernel::Kernel,
+    faces: &[FaceRef],
+    surfaces: &[MappedSkin],
+    layer_curves: &[Vec<BSplineCurve>],
+    want_maps: bool,
+    walls: LoftWalls,
+) -> Result<ThroughStack> {
+    let Some(planes) = SectionPlanes::of(a, faces)? else {
+        return Ok(ThroughStack::AsTheyAre);
+    };
+    let stack = Stack {
+        origin: planes.origin,
+        unit: planes.unit,
+        last: planes.last,
+        heights: planes.params(),
+    };
+    let wrong = |skins: &[MappedSkin]| -> Result<bool> {
+        for (s, _) in skins {
+            if stack_skin_is_wrong(k, s, &stack)? {
+                return Ok(true);
+            }
+        }
+        stack_skins_cross(k, &skins.iter().map(|(s, _)| s).collect::<Vec<_>>(), &stack)
+    };
+    if !wrong(surfaces)? {
+        return Ok(ThroughStack::AsTheyAre);
+    }
+    if walls == LoftWalls::Refused {
+        return Ok(ThroughStack::AllWrong);
+    }
+    for ease in [1.0, 0.0] {
+        let again = skinned_surfaces_through_stack(layer_curves, &stack, ease, want_maps)?;
+        if !wrong(&again)? {
+            return Ok(ThroughStack::Again(again));
+        }
+    }
+    Ok(ThroughStack::AllWrong)
+}
+
 /// Distance of a coordinate interval from the range `[lo, hi]`, including subtraction rounding.
 fn outside_interval(p: Ivl, lo: f64, hi: f64) -> Ivl {
     let below = Ivl::from(lo).sub_ulp(p);
@@ -1020,6 +1097,7 @@ impl PrimitiveCreation {
             degree,
             [SkinEnd::Free; 2],
             SkinStarts::default(),
+            false,
             new_faces,
             None,
         )
@@ -1035,12 +1113,17 @@ impl PrimitiveCreation {
     /// [`SkinEnd::Square`] end leaves square to its section's plane
     /// ([`crate::sweep::skin_ends::end_tangents_of`]), every loop of the section alike.
     ///
-    /// `starts.matched` says the sections come matched, wound and started alike (not upstream:
+    /// `starts.matched` says which sections come matched, wound and started alike (not upstream:
     /// [`crate::sweep::loft_sections::match_loft_section_runs`]): a section whose plane turns
     /// from the one before is then skinned as given, where otherwise it is turned round when it
     /// faces back from the step between the sections' centroids and its start moves to the
-    /// cyclic shift nearest the section before it (`align_section_loop`). Either would undo the
-    /// match's pairing: the match winds by the planes' normals, not by that step.
+    /// cyclic shift nearest with the planes laid over one another (`align_section_loop`). Either
+    /// would undo the caller's chosen correspondence. [`SectionMatch::Turns`] keeps such a
+    /// section alone, and starts the others as if they came unmatched.
+    ///
+    /// With `leave_out_lines` a wall between curves on one straight line, which has no area, is
+    /// left out, and the walls beside it are made (tangency-labs/solidcraft#32998): for a skin
+    /// without caps, whose walls need not close. Where all of them lie on lines, none is left out.
     ///
     /// # Errors
     ///
@@ -1059,6 +1142,7 @@ impl PrimitiveCreation {
         degree: usize,
         ends: [SkinEnd; 2],
         starts: SkinStarts,
+        leave_out_lines: bool,
         new_faces: &mut Vec<FaceId>,
         mut trace: Option<&mut SkinTrace>,
     ) -> Result<()> {
@@ -1115,6 +1199,7 @@ impl PrimitiveCreation {
             section_radii.push(radius);
             let mut reverse = false;
             let mut align = false;
+            let mut alignment_planes = None;
             if let (Some((mut point, previous_normal)), Some((mut centroid, normal))) =
                 (previous_section, section)
             {
@@ -1151,12 +1236,15 @@ impl PrimitiveCreation {
                     after = normal.dot(direction);
                 }
                 reverse = (before < 0.0 && after > 0.0) || (before > 0.0 && after < 0.0);
-                // Preserve the caller's correspondence byte for byte on ordinary
-                // parallel sections. Turns need a new seam as well as winding.
-                align =
-                    reverse || !previous_normal.is_parallel_to(normal, crate::math::EFF_ZERO_DEG);
+                // Parallel sections keep their existing comparison, including a winding
+                // reversal. Turning planes compare with their centroids superposed.
+                let parallel = previous_normal.is_parallel_to(normal, crate::math::EFF_ZERO_DEG);
+                align = reverse || !parallel;
                 if reverse {
                     section = Some((centroid, -normal));
+                }
+                if !parallel {
+                    alignment_planes = section.map(|next| [(point, previous_normal), next]);
                 }
             }
             if i == 0 {
@@ -1174,8 +1262,15 @@ impl PrimitiveCreation {
             let mut current_circles = Vec::new();
             for (j, (mut composite, mut edges)) in composites.into_iter().enumerate() {
                 let circle = loop_circle_centre(&composite);
+                let round =
+                    circle.is_some() || previous_circles.get(j).is_some_and(Option::is_some);
                 // Matched sections are wound and started as the match pairs them: kept.
-                if align && !starts.matched {
+                let kept = match starts.matched {
+                    SectionMatch::Unmatched => false,
+                    SectionMatch::Turns => alignment_planes.is_some() && !reverse && !round,
+                    SectionMatch::All => true,
+                };
+                if align && !kept {
                     if let Some(previous) = previous_loops.get(j) {
                         align_section_loop(
                             a.kernel(brep)?,
@@ -1183,10 +1278,11 @@ impl PrimitiveCreation {
                             &mut edges,
                             previous,
                             reverse,
+                            alignment_planes,
                         )?;
                     }
                 } else if let (false, true, Some(centre), Some(Some(previous_centre))) = (
-                    starts.matched,
+                    starts.matched == SectionMatch::All,
                     starts.align_circle_seams,
                     circle,
                     previous_circles.get(j),
@@ -1435,6 +1531,33 @@ impl PrimitiveCreation {
             Err(e) if e.is_unported_or_cancelled() => return Err(e),
             Ok(SkinPlan::ChordLength) | Err(_) => {}
         }
+        // Not upstream: a skin shown to fold back through a section's plane or itself, or to turn
+        // inside out between two sections, is made again as one that cannot, every layer alike
+        // (tangency-labs/solidcraft#38194). Where that is wrong too the loft is refused; an error on
+        // the way there keeps the skins as they are.
+        // The caller may ask for the skins as they are, or for the refusal at once.
+        let walls = a.kernel(brep)?.caches.loft_walls.get();
+        if free_ends && degree >= 3 && walls != LoftWalls::AsTheyAre {
+            match through_stack(
+                &*a,
+                a.kernel(brep)?,
+                faces,
+                &surfaces,
+                &layer_curves,
+                want_maps,
+                walls,
+            ) {
+                Ok(ThroughStack::Again(again)) => {
+                    surfaces = again;
+                    a.kernel(brep)?.note_loft_walls_remade();
+                }
+                Ok(ThroughStack::AllWrong) => {
+                    return Err(SolidError::invalid_input(OP, WALLS_CROSS));
+                }
+                Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                Ok(ThroughStack::AsTheyAre) | Err(_) => {}
+            }
+        }
         // Not upstream: both ends conditioned against each layer's free skin as built, at the
         // same parameters, when an end asks for an angle or a strength.
         if let Some(leaves) = leaves {
@@ -1496,7 +1619,12 @@ impl PrimitiveCreation {
                         .filter_map(move |&b| map.as_ref()?.get(b))
                 })
                 .collect();
-            a.skin_faces(brep, surface, domain, &vertices, &mut made)?;
+            let lines = if leave_out_lines {
+                Some(a.brep(brep)?.tolerance())
+            } else {
+                None
+            };
+            a.skin_faces(brep, surface, domain, &vertices, lines, &mut made)?;
             new_faces.extend_from_slice(&made);
             if trace.is_some() && untraced.is_none() {
                 let sections: Vec<&LoopSpans> = loop_spans
