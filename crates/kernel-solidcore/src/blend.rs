@@ -2257,7 +2257,7 @@ fn largest_on_a_rim(size: f64, blend: impl Fn(f64) -> Result<Body>) -> Result<Op
 /// `size` alone tried, as the search's candidates are.
 fn only_size(size: f64, blend: impl Fn(f64) -> Result<Body>) -> Result<FitSearch> {
     solidcore_ops::with_estimated_sizes(|| {
-        searched(blend, |candidate, refusal| {
+        searched(blend, 1, |candidate, refusal| {
             let (found, smallest_refused) = match candidate(size) {
                 Ok(made) => (Some((size, made)), None),
                 Err(e) if refusal(&e) == solidcore_ops::FitRefusal::Stop => return Err(e),
@@ -2415,7 +2415,9 @@ fn largest_that_fits_beside(
     blend: impl Fn(f64) -> Result<Body>,
 ) -> Result<FitSearch> {
     solidcore_ops::with_estimated_sizes(|| {
-        searched(blend, |candidate, refusal| solidcore_ops::largest_that_fits_beside(size, hint, FIT_CANDIDATES, widths, candidate, refusal))
+        searched(blend, FIT_CANDIDATES, |candidate, refusal| {
+            solidcore_ops::largest_that_fits_beside(size, hint, FIT_CANDIDATES, widths, candidate, refusal)
+        })
     })
 }
 
@@ -2423,7 +2425,9 @@ fn largest_that_fits_beside(
 /// ([`solidcore_ops::largest_that_fits_near`]).
 fn largest_that_fits_near(size: f64, near: f64, blend: impl Fn(f64) -> Result<Body>) -> Result<FitSearch> {
     solidcore_ops::with_estimated_sizes(|| {
-        searched(blend, |candidate, refusal| solidcore_ops::largest_that_fits_near(size, Some(near), FIT_CANDIDATES, candidate, refusal))
+        searched(blend, FIT_CANDIDATES, |candidate, refusal| {
+            solidcore_ops::largest_that_fits_near(size, Some(near), FIT_CANDIDATES, candidate, refusal)
+        })
     })
 }
 
@@ -2433,7 +2437,7 @@ const FIT_CANDIDATES: usize = solidcore_ops::FIT_CANDIDATES;
 /// [`largest_that_fits`] with a budget of `budget` candidates (blends built or refused).
 #[cfg(test)]
 fn largest_that_fits_within(size: f64, hint: Option<f64>, blend: impl Fn(f64) -> Result<Body>, budget: usize) -> Result<FitSearch> {
-    searched(blend, |candidate, refusal| solidcore_ops::largest_that_fits(size, hint, budget, candidate, refusal))
+    searched(blend, budget, |candidate, refusal| solidcore_ops::largest_that_fits(size, hint, budget, candidate, refusal))
 }
 
 /// One size built and checked, as [`searched`] gives it to the kernel's search.
@@ -2442,18 +2446,19 @@ type Candidate<'a> = &'a dyn Fn(f64) -> Result<Body>;
 /// What a candidate's failure says of its size, as [`searched`] gives it to the kernel's search.
 type Refusal<'a> = &'a dyn Fn(&KernelError) -> solidcore_ops::FitRefusal;
 
-/// What `search` finds with `blend` as its candidates, each checked as it is built, and with what
-/// their failures say of the size.
+/// What `search` finds with `blend` as its candidates, at most `budget` of them, each checked as it
+/// is built, and with what their failures say of the size.
 fn searched(
     blend: impl Fn(f64) -> Result<Body>,
+    budget: usize,
     search: impl FnOnce(Candidate<'_>, Refusal<'_>) -> Result<solidcore_ops::FitSearch<Body, KernelError>>,
 ) -> Result<FitSearch> {
     // Set when a candidate returns the cancel: that stops the search, whatever its words.
     let stopped = std::cell::Cell::new(false);
     // Set when a candidate builds: the body and its edges are good input.
     let built = std::cell::Cell::new(false);
-    // The size of the candidate built last, whose refusal is read next.
-    let last = std::cell::Cell::new(0.0);
+    // The size of the candidate built last, whose refusal is read next, and how many there were.
+    let (last, candidates) = (std::cell::Cell::new(0.0), std::cell::Cell::new(0));
     let cancelled = || {
         stopped.set(true);
         search_cancelled()
@@ -2465,6 +2470,7 @@ fn searched(
             return Err(cancelled());
         }
         last.set(at);
+        candidates.set(candidates.get() + 1);
         let outcome = fit_candidate(at, &blend);
         // Cancelled while the candidate ran: its failure says nothing of its size.
         if crate::watch::cancelled() {
@@ -2477,10 +2483,11 @@ fn searched(
     };
     // Where the blend stays on its faces, once a candidate refused with no size has told it: the
     // candidate is blended again with its failures given that size (#10843), at most three times in a
-    // search. The candidates themselves are the blends they are without it, after every way they have.
+    // search, and not after its last candidate, which that size could lead nowhere. The candidates
+    // themselves are the blends they are without it, after every way they have.
     let (stays, asks) = (std::cell::Cell::new(None::<f64>), std::cell::Cell::new(0));
     let past_its_faces = |e: &KernelError| {
-        if stays.get().is_none() && asks.get() < 3 {
+        if stays.get().is_none() && asks.get() < 3 && candidates.get() < budget {
             asks.set(asks.get() + 1);
             let code = crate::failure::code_for(e);
             let sized = || solidcore_ops::with_failures_sized(|| fit_candidate(last.get(), &blend));
@@ -7345,9 +7352,11 @@ mod tests {
 
     /// The third part of the #36093 review: a strip 6.81 wide and 5.34 high with a ball cut out of
     /// its end, its top edge asked at 61.56 mm. 5.34 builds and 5.35 fails where the round meets the
-    /// ball, and the search went on past it to 20.67 mm, which leaves 0.0004 mm^3 of the strip. It
-    /// ends at the strip's width. The volume left is worked out by hand: over the width, the strip
-    /// under the round less the ball's slice there, both by the midpoint rule.
+    /// ball, and the search goes on past it to 20.67 mm, which leaves 0.0004 mm^3 of the strip. So
+    /// the round is the largest that stays on the faces on both sides of its edge (#38866): 5.33,
+    /// one step under the strip's height, at which it would run out on the bottom edge and off the
+    /// side. The volume left is worked out by hand: over the width, the strip under the round less
+    /// the ball's slice there, both by the midpoint rule.
     #[test]
     fn a_reduced_round_of_a_strip_with_a_ball_cut_out_of_its_end_stays_on_the_strip() {
         let (length, width, height) = (32.1, 6.81, 5.34);
@@ -7356,13 +7365,12 @@ mod tests {
         let tool = crate::build::sphere(centre, ball).unwrap();
         let strip = crate::boolean(&strip, &tool, crate::BoolOp::Cut).unwrap().unwrap();
         let (r, left) = reduced_round(&strip, &[Vec3::new(7.98, 0.0, height)], 61.56);
-        assert!(r >= 5.34 && r <= width + 1e-9, "{r}");
+        assert!((r - 5.33).abs() < 1e-9, "{r}");
         let (slices, rows) = (1500, 400);
         let by_hand: f64 = (0..slices)
             .map(|i| {
                 let y = (f64::from(i) + 0.5) / f64::from(slices) * width;
-                // the round is wider than the strip is high: beside the edge nothing is left
-                let top = (height - r + (r * r - (r - y).max(0.0).det_powi(2)).sqrt()).max(0.0);
+                let top = height - r + (r * r - (r - y).max(0.0).det_powi(2)).sqrt();
                 let slice = ball * ball - (y - centre.y).det_powi(2);
                 let cut: f64 = (0..rows)
                     .map(|j| (f64::from(j) + 0.5) / f64::from(rows) * top - centre.z)
