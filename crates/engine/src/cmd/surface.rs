@@ -11318,7 +11318,7 @@ mod tests {
         run(&mut s, "parameters.add", json!({"name": "long", "expression": "40 mm"}));
         run(&mut s, "solid.box", json!({"length": "long", "width": 20, "height": 10, "corner": [0, 0, 0], "body_name": "Block"}));
         run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Guide"}));
-        run(&mut s, "sketch.line", json!({"start": [0, -30], "end": [10, -30]}));
+        run(&mut s, "sketch.line", json!({"points": [[0, -30], [10, -30]]}));
         run(&mut s, "sketch.finish", json!({}));
         run(&mut s, "solid.cylinder", json!({"radius": 10, "height": 30, "base": [200, 0, 0], "body_name": "Can"}));
         let offset = |along: Value, name: &str| json!({"body": "Block", "faces": [[20, 10, 10]], "distance": {"along": along, "at": [[0, 2], [1, 4]]}, "body_name": name});
@@ -11333,7 +11333,7 @@ mod tests {
         }
         let before = s.doc.features.len();
         let said = s.execute("surface.offset", &offset(json!({"edge": [210, 0, 30]}), "Round")).unwrap_err().to_string();
-        assert!(said.contains("the offset distance's direction") || said.contains("straight"), "{said}");
+        assert!(said.contains("the offset distance direction"), "{said}");
         assert_eq!(s.doc.features.len(), before);
     }
 

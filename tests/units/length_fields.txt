@@ -1781,6 +1781,14 @@ surface.morph .faces[] Point3
 surface.morph .tolerance LengthExpr
 surface.offset .distance LengthExpr
 surface.offset .distance.along<RibGrowthParam><GeoRef>.edge Point3
+surface.offset .distance.along<RibGrowthParam><GeoRef>.face Point3
+surface.offset .distance.along<RibGrowthParam><GeoRef>.plane<Plane>.origin PointExpr3
+surface.offset .distance.along<RibGrowthParam><GeoRef>.plane<Plane>.origin<PointExpr3>.x LengthExpr
+surface.offset .distance.along<RibGrowthParam><GeoRef>.plane<Plane>.origin<PointExpr3>.y LengthExpr
+surface.offset .distance.along<RibGrowthParam><GeoRef>.plane<Plane>.origin<PointExpr3>.z LengthExpr
+surface.offset .distance.along<RibGrowthParam><GeoRef>.plane<Plane>.origin<PointExpr3>[] LengthExpr
+surface.offset .distance.along<RibGrowthParam><GeoRef>.point Point3
+surface.offset .distance.along<RibGrowthParam><GeoRef>.vertex Point3
 surface.offset .distance.at[] LengthExpr
 surface.offset .faces[] Point3
 surface.offset .tolerance LengthExpr

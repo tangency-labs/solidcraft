@@ -4938,7 +4938,7 @@ fn offset_direction(doc: &Document, vals: &BTreeMap<String, Value>, st: &ModelSt
         crate::RibGrowth::Vector { dir } => {
             crate::unit_direction(dir.0).ok_or_else(|| DocError::Invalid("the direction the offset distance changes in must be nonzero".into()))
         }
-        crate::RibGrowth::Reference { line } => super::more::line_direction(doc, vals, st, component, line, "offset distance's"),
+        crate::RibGrowth::Reference { line } => super::more::line_direction(doc, vals, st, component, line, "offset distance"),
     }
 }
 

@@ -5950,10 +5950,9 @@ fn offset_surface_dialog_takes_faces_a_distance_and_the_chain() {
 /// preview, and goes back to one distance. A flat 40 × 20 from 2 to 5 at 10 along and on to 4.
 #[test]
 fn offset_surface_dialog_takes_a_distance_that_changes() {
-    let mut app =
-        app_with(json!([{"command": "solid.box", "params": {"length": 40, "width": 20, "height": 10, "corner": [0, 0, 0], "body_name": "Box"}}]));
+    let mut app = app_with(json!([{"command": "solid.box", "params": {"length": 40, "width": 20, "height": 10, "corner": [0, 0, 0]}}]));
     let mut d = start(&mut app, vec![], "surface.offset");
-    d.inputs[0].items = vec![face(&app, Vec3::new(5.0, 5.0, 10.0))];
+    d.inputs[0].items = vec![face(&app, Vec3::new(20.0, 10.0, 10.0))];
     if let Kind::Surface(crate::dialogs_surface::Surf::Offset { distance, .. }) = &mut d.kind {
         *distance = "2 mm".into();
     }
