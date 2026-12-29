@@ -363,6 +363,31 @@ pub fn paint_navigation_axes(p: &Painter, rect: Rect, axes: &[NavigatorAxis]) {
     }
 }
 
+/// The View Cube card shows three named faces, using the navigator's theme colours.
+pub fn paint_navigation_cube(p: &Painter, rect: Rect) {
+    let Some((p, scale)) = navigation_canvas(p, rect) else { return };
+    let t = Tokens::get();
+    let ctx = Ctx { t: &t, sample: None, palette: Palette::Navigator, origin: rect.center(), scale };
+    let line = Stroke::new(1.2 * scale, t.navigator_border);
+    let at = |x, y| ctx.at([x, y]);
+    let left = at(-42.0, -24.0);
+    let right = at(42.0, -24.0);
+    let centre = at(0.0, -4.0);
+    let down = vec2(0.0, 48.0 * scale);
+    for (points, ink, id) in [
+        ([left, at(0.0, -44.0), right, centre], Ink::Top, "view_cube.top"),
+        ([left, centre, centre + down, left + down], Ink::Left, "view_cube.front"),
+        ([centre, right, right + down, centre + down], Ink::Right, "view_cube.right"),
+    ] {
+        p.add(Shape::convex_polygon(points.to_vec(), ctx.ink(ink, 1.0), line));
+        let label = solidcraft_ui_text::tr_by_id(id);
+        let mut font = FontId::proportional((11.0 * scale).clamp(1.0, 64.0));
+        let width = p.layout_no_wrap(label.to_owned(), font.clone(), t.navigator_text).size().x;
+        font.size *= (36.0 * scale / width.max(1.0)).min(1.0);
+        p.text(points[0].lerp(points[2], 0.5), Align2::CENTER_CENTER, label, font, t.navigator_text);
+    }
+}
+
 /// An original flanged body in the navigator palette: the user's chosen body stands in its place.
 pub fn paint_navigation_custom(p: &Painter, rect: Rect) {
     let Some((p, scale)) = navigation_canvas(p, rect) else { return };
@@ -399,7 +424,7 @@ pub(super) fn paint_mouse(p: &Painter, rect: Rect) {
     paint_with_tokens(p, rect, &super::preferences_figure_data::MOUSE_MAPPING, None, None, &Tokens::get(), Palette::Mouse);
 }
 
-/// Match both cards' drawing scale and safely bound their painter.
+/// Match the navigator cards' drawing scale and safely bound their painter.
 fn navigation_canvas(p: &Painter, rect: Rect) -> Option<(Painter, f32)> {
     let size = rect.size();
     if !rect.min.is_finite() || !size.is_finite() || size.min_elem() < 1.0 || size.max_elem() > MAX_SIDE {

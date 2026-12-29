@@ -372,6 +372,7 @@ fn navigator_checks_and_echoes_its_settings_and_refuses_a_missing_body() {
     for (params, echo) in [
         (json!({}), json!({})),
         (Value::Null, json!({})),
+        (json!({"style": "cube"}), json!({"style": "cube"})),
         (
             json!({"style": "custom", "body": body, "texture": "modeled", "arrows": true, "home": false}),
             json!({"style": "custom", "body": body, "texture": "modeled", "arrows": true, "home": false}),

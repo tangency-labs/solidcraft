@@ -13218,14 +13218,11 @@ mod tests {
 
     #[test]
     fn an_unknown_navigator_style_loads_as_axes_and_is_refused_by_commands() {
-        // The second value is what an older version saved for the style that is gone.
-        for old in ["zigzag", "cube"] {
-            let saved = json!({"navigator_style": old, "length_decimals": 4});
-            let p = super::lenient(&saved);
-            assert_eq!(p.navigation.navigator_style, NavigatorStyle::Axes, "{old} reads as the axes navigator");
-            assert_eq!(p.length_decimals, 4, "the rest of the saved preferences are kept");
-            assert!(serde_json::from_value::<NavigatorStyle>(json!(old)).is_err());
-        }
+        let saved = json!({"navigator_style": "zigzag", "length_decimals": 4});
+        let p = super::lenient(&saved);
+        assert_eq!(p.navigation.navigator_style, NavigatorStyle::Axes);
+        assert_eq!(p.length_decimals, 4, "the rest of the saved preferences are kept");
+        assert!(serde_json::from_value::<NavigatorStyle>(json!("zigzag")).is_err());
         let mut h = crate::scenario::Harness::new();
         let before = h.app.preferences.clone();
         assert!(control(&mut h.app, &json!({"navigator_style":"zigzag"})).is_err());
@@ -13234,25 +13231,16 @@ mod tests {
         assert_eq!(h.app.preferences.navigation.navigator_style, NavigatorStyle::Axes);
     }
 
-    /// Preferences saved with the cube navigator, gone since 0.43, say once why the signed axes
-    /// show instead (#19749); the axes are what they save, so a later start says nothing.
     #[test]
-    fn a_saved_cube_navigator_says_once_that_the_signed_axes_replace_it() {
-        let note = |app: &SolveApp| app.messages.iter().filter(|m| m.text == tr!(app, "ui.navigator.cube_removed")).count();
+    fn the_cube_navigator_persists_without_the_old_removal_notice() {
         let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
         app.load_prefs(&json!({"preferences": {"navigator_style": "cube", "length_decimals": 4}}).to_string());
-        assert_eq!(app.preferences.navigation.navigator_style, NavigatorStyle::Axes);
-        assert_eq!(note(&app), 1);
-        assert_eq!(app.status.as_ref().map(|s| s.0.as_str()), Some(tr!(app, "ui.navigator.cube_removed")));
-        let saved = app.prefs();
+        assert_eq!(app.preferences.navigation.navigator_style, NavigatorStyle::Cube);
+        assert_eq!(app.preferences.length_decimals, 4);
+        assert!(!app.messages.iter().any(|m| m.text == tr!(app, "ui.navigator.cube_removed")));
         let mut again = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
-        again.load_prefs(&saved);
-        assert_eq!(note(&again), 0, "{saved}");
-        for style in ["axes", "custom", "zigzag"] {
-            let mut other = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
-            other.load_prefs(&json!({"preferences": {"navigator_style": style}}).to_string());
-            assert_eq!(note(&other), 0, "{style}");
-        }
+        again.load_prefs(&app.prefs());
+        assert_eq!(crate::view_gizmo::style(&again), NavigatorStyle::Cube);
     }
 
     #[test]
@@ -13266,6 +13254,10 @@ mod tests {
         let nav = h.app.preferences.navigation.nav.clone();
         h.call("ui.prefs", json!({"open":"Navigation"}));
         super::reveal_preference(&mut h, "prefs:navigator");
+        let cube = crate::scenario::rect_of("prefs:navigator:View Cube").unwrap().center();
+        h.call("ui.click", json!({"x":cube.x,"y":cube.y}));
+        assert_eq!(h.app.preferences.navigation.navigator_style, NavigatorStyle::Cube);
+        assert_eq!(crate::view_gizmo::style(&h.app), NavigatorStyle::Cube, "a cube needs no custom body");
         let custom = crate::scenario::rect_of("prefs:navigator:Custom").unwrap().center();
         assert!(crate::scenario::rect_of("prefs:navigator:Signed axes").is_some());
         h.call("ui.click", json!({"x":custom.x,"y":custom.y}));
@@ -17625,6 +17617,7 @@ mod settings_search_tests {
                 ("Orbit around the selection", crate::prefs::PAGE_NAVIGATION, "prefs:orbit_around_selection"),
                 ("View navigator", crate::prefs::PAGE_NAVIGATION, "prefs:navigator:Signed axes"),
                 ("Axes", crate::prefs::PAGE_NAVIGATION, "prefs:navigator:Signed axes"),
+                ("View Cube", crate::prefs::PAGE_NAVIGATION, "prefs:navigator:View Cube"),
                 ("Turn Around button", crate::prefs::PAGE_NAVIGATION, "prefs:navigator_turn_around"),
                 ("Turntable", crate::prefs::PAGE_NAVIGATION, "prefs:turntable"),
                 ("Wheel zoom speed", crate::prefs::PAGE_NAVIGATION, "prefs:wheel_zoom_speed"),

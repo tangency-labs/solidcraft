@@ -472,7 +472,7 @@ pub struct RenderFrame {
 #[derive(Debug, Default, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct NavigatorParams {
-    /// The navigator: signed axes, or a custom body (the signed axes until a body is
+    /// The navigator: signed axes, a labelled cube, or a custom body (the signed axes until a body is
     /// chosen). Default: unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub style: Option<NavigatorStyle>,
@@ -490,10 +490,10 @@ pub struct NavigatorParams {
     /// edge colour (`modeled`). Default: unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub texture: Option<NavigatorTexture>,
-    /// The orbit and roll arrows around the custom navigator. Default: unchanged.
+    /// The orbit and roll arrows around the cube or custom navigator. Default: unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub arrows: Option<bool>,
-    /// The Home button beside the custom navigator. Default: unchanged.
+    /// The Home button beside the cube or custom navigator. Default: unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub home: Option<bool>,
 }
@@ -503,6 +503,7 @@ pub struct NavigatorParams {
 #[serde(rename_all = "snake_case")]
 pub enum NavigatorStyle {
     Axes,
+    Cube,
     Custom,
 }
 

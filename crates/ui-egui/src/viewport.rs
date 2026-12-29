@@ -74,6 +74,9 @@ mod body_gizmo;
 #[path = "navigator_controls.rs"]
 mod navigator_controls;
 
+#[path = "view_cube.rs"]
+mod view_cube;
+
 #[path = "viewport_drag_layer.rs"]
 mod drag_layer;
 
@@ -10203,6 +10206,7 @@ pub(crate) fn section_clip(
 pub(crate) fn axis_view_size(style: crate::prefs::NavigatorStyle) -> f32 {
     match style {
         crate::prefs::NavigatorStyle::Axes => 116.0,
+        crate::prefs::NavigatorStyle::Cube => navigator_controls::DESIGN_SIZE,
         crate::prefs::NavigatorStyle::Custom => navigator_controls::SIZE,
     }
 }
@@ -18527,6 +18531,7 @@ fn axis_view_orbit(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, custom_cub
     let orbit = crate::view_compass::orbit(ui, &mut drag, may_start, |p| {
         let shown = crate::view_gizmo::shown(app);
         match shown.style {
+            crate::prefs::NavigatorStyle::Cube => body_gizmo::drag_origin(app, rect, p),
             crate::prefs::NavigatorStyle::Custom if shown.shape.is_some() => body_gizmo::drag_origin(app, rect, p),
             crate::prefs::NavigatorStyle::Axes | crate::prefs::NavigatorStyle::Custom => axis_rect(app, rect).contains(p),
         }
@@ -18593,6 +18598,7 @@ pub(crate) fn axis_view(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, focus
     gizmo_menu(app, ui, rect);
     let shown = crate::view_gizmo::shown(app);
     match shown.style {
+        crate::prefs::NavigatorStyle::Cube => view_cube::show(app, ui, rect, focused_view),
         crate::prefs::NavigatorStyle::Custom if shown.shape.is_some() => body_gizmo::show(app, ui, rect, shown, focused_view),
         crate::prefs::NavigatorStyle::Axes | crate::prefs::NavigatorStyle::Custom => signed_axis_view(app, ui, rect, focused_view),
     }

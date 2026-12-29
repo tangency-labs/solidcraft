@@ -86,6 +86,9 @@ files.
 ## A few more things worth knowing
 
 - **Undo** is in the title bar, next to the File menu.
+- **To navigate by name**, right-click the XYZ axes in the corner of the view and choose
+  **View Cube**. Click a face to look straight at that side of the model. Drag the cube to
+  reveal other faces. To switch back, right-click the cube and choose **Axes**.
 - **Command search**: press **S** anywhere and type part of a command's name, such as "fillet",
   then press Enter. It is often quicker than finding the button.
 - **To pick something hidden behind something else**, hold the left button still for half a

@@ -1,5 +1,5 @@
 //! The custom view navigator: a body of the user's choice drawn in place of the signed axes
-//! (`viewport::body_gizmo` draws it). A right-click on any view navigator offers Axes and
+//! (`viewport::body_gizmo` draws it). A right-click on any view navigator offers Axes, View Cube and
 //! Custom ([`menu_items`]); Custom opens the Custom View Navigator panel, a feature panel with OK
 //! and Cancel ([`start`], [`rows`], [`run_dialog`]): the body is picked in the view, then its
 //! texture (the colours, or the body's own) and whether the rotation arrows and
@@ -407,7 +407,7 @@ fn snapshot(name: &str, mesh: &Mesh, colour: Option<[u8; 3]>, faces: &BTreeMap<u
     }))
 }
 
-/// The menu a right-click on the view navigator opens: Axes and Custom, the current one
+/// The menu a right-click on the view navigator opens: Axes, View Cube and Custom, the current one
 /// marked, the corner Position submenu, then Home. Custom opens the Custom View Navigator panel,
 /// which sets it on OK.
 pub(crate) fn menu_items(app: &SolveApp) -> Vec<Item> {
@@ -416,6 +416,7 @@ pub(crate) fn menu_items(app: &SolveApp) -> Vec<Item> {
         .map(|style| {
             let (label, icon) = match style {
                 NavigatorStyle::Axes => (tr!(app, "prefs.axes"), "origin"),
+                NavigatorStyle::Cube => (tr!(app, "prefs.navigation.view_cube"), "view_iso"),
                 NavigatorStyle::Custom => (solidcraft_ui_text::tr_label("Custom"), "body"),
             };
             act("ui.navigatorStyle", label, icon).with(json!({ "style": style })).key(if app.preferences.navigation.navigator_style == style {
@@ -454,7 +455,7 @@ pub(crate) fn set_home(app: &mut SolveApp) {
     }
 }
 
-/// A menu pick: Axes at once; Custom opens its panel, as the toolbar would.
+/// Built-in navigators apply at once. Custom opens its panel, as the toolbar would.
 pub(crate) fn pick_style(app: &mut SolveApp, style: NavigatorStyle) {
     if style == NavigatorStyle::Custom {
         app.start("view.navigator");
@@ -1018,13 +1019,13 @@ mod tests {
     }
 
     #[test]
-    fn a_right_click_anywhere_on_the_navigator_offers_axes_and_custom() {
+    fn a_right_click_anywhere_on_the_navigator_offers_every_style() {
         use crate::context_menu::{Target, items};
         let mut h = crate::scenario::Harness::new();
         h.app.run("solid.box", json!({"length": 40, "width": 20, "height": 10})).unwrap();
         h.frames(2);
         let design = h.app.session.doc.to_json();
-        for (from, pick, to) in [("axes", "Axes", NavigatorStyle::Axes)] {
+        for (from, pick, to) in [("axes", "View Cube", NavigatorStyle::Cube), ("cube", "Axes", NavigatorStyle::Axes)] {
             h.call("ui.prefs", json!({"navigator_style": from}));
             h.frames(2);
             let outer = crate::scenario::rect_of("axis_view:outer").expect("the navigator is shown");
@@ -1042,18 +1043,31 @@ mod tests {
             // Test change: Set as (#6455) opens the navigator's menu and Position (#28233) sits between the types and Home.
             assert_eq!(
                 labels,
-                ["Set as", "", "Axes", "Custom", "", "Position", "", "Set Current View as Home", "Reset Home View"],
-                "Set as, the two types, Position, then Home"
+                ["Set as", "", "Axes", "View Cube", "Custom", "", "Position", "", "Set Current View as Home", "Reset Home View"],
+                "Set as, the three types, Position, then Home"
             );
             let current: Vec<_> = rows.iter().filter(|i| i.shortcut == "current").collect();
             assert_eq!(current.len(), 1);
             assert_eq!(current[0].params.as_ref().map(|p| p["style"].clone()), Some(json!(from)));
             assert_eq!(h.call("ui.menuPick", json!({"item": pick}))["ok"], true, "{pick}");
-            assert_eq!(h.app.preferences.navigation.navigator_style, to, "Axes applies at once");
+            assert_eq!(h.app.preferences.navigation.navigator_style, to, "{pick} applies at once");
             assert!(h.app.dialog.is_none());
         }
         assert_eq!(h.app.session.doc.to_json(), design);
         assert!(!h.app.session.has_selection(), "a right-click on the navigator selects nothing");
+    }
+
+    #[test]
+    fn the_cube_respects_the_arrows_and_home_settings() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("view.navigator", json!({"style":"cube"})).unwrap();
+        for (arrows, home) in [(false, true), (true, false)] {
+            h.app.run("view.navigator", json!({"arrows": arrows, "home": home})).unwrap();
+            h.frames(2);
+            assert_eq!(crate::scenario::handle_at("navigator:control:left").is_some(), arrows);
+            assert_eq!(crate::scenario::handle_at("navigator:control:home").is_some(), home);
+            assert!(crate::scenario::handle_at("view_cube:top").is_some());
+        }
     }
 
     /// #28233: right-clicking the navigator offers Position (Top left, Top right, Bottom left,
@@ -1223,6 +1237,9 @@ mod tests {
         let reply = h.app.run("view.navigator", json!({"body": name})).unwrap();
         assert_eq!(reply["body"], json!(name), "{reply}");
         assert!(h.app.dialog.is_none(), "a programmatic call never opens the panel");
+        let cube = h.app.run("view.navigator", json!({"style": "cube"})).unwrap();
+        assert_eq!(cube["style"], "cube");
+        assert_eq!(cube["body"], name, "switching to a cube keeps the custom snapshot");
         let mut other = crate::scenario::Harness::new();
         other.app.load_prefs(&h.app.prefs());
         let kept = other.app.view_gizmo.shape.as_ref().expect("the body survives a restart");

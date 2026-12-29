@@ -1,0 +1,119 @@
+{
+  "en": {
+    "prefs.navigation.view_cube": "View Cube",
+    "view_cube.back": "Back",
+    "view_cube.bottom": "Bottom",
+    "view_cube.front": "Front",
+    "view_cube.left": "Left",
+    "view_cube.right": "Right",
+    "view_cube.top": "Top"
+  },
+  "ar": {
+    "prefs.navigation.view_cube": "مكعب العرض",
+    "view_cube.back": "خلف",
+    "view_cube.bottom": "أسفل",
+    "view_cube.front": "أمام",
+    "view_cube.left": "يسار",
+    "view_cube.right": "يمين",
+    "view_cube.top": "أعلى"
+  },
+  "de": {
+    "prefs.navigation.view_cube": "Ansichtswürfel",
+    "view_cube.back": "Hinten",
+    "view_cube.bottom": "Unten",
+    "view_cube.front": "Vorne",
+    "view_cube.left": "Links",
+    "view_cube.right": "Rechts",
+    "view_cube.top": "Oben"
+  },
+  "es": {
+    "prefs.navigation.view_cube": "Cubo de vistas",
+    "view_cube.back": "Atrás",
+    "view_cube.bottom": "Abajo",
+    "view_cube.front": "Frente",
+    "view_cube.left": "Izq.",
+    "view_cube.right": "Der.",
+    "view_cube.top": "Arriba"
+  },
+  "fr": {
+    "prefs.navigation.view_cube": "Cube de vue",
+    "view_cube.back": "Arrière",
+    "view_cube.bottom": "Bas",
+    "view_cube.front": "Avant",
+    "view_cube.left": "Gauche",
+    "view_cube.right": "Droite",
+    "view_cube.top": "Haut"
+  },
+  "he": {
+    "prefs.navigation.view_cube": "קוביית תצוגה",
+    "view_cube.back": "אחור",
+    "view_cube.bottom": "תחתית",
+    "view_cube.front": "חזית",
+    "view_cube.left": "שמאל",
+    "view_cube.right": "ימין",
+    "view_cube.top": "עליון"
+  },
+  "it": {
+    "prefs.navigation.view_cube": "Cubo di vista",
+    "view_cube.back": "Retro",
+    "view_cube.bottom": "Basso",
+    "view_cube.front": "Fronte",
+    "view_cube.left": "Sin.",
+    "view_cube.right": "Des.",
+    "view_cube.top": "Alto"
+  },
+  "ja": {
+    "prefs.navigation.view_cube": "ビューキューブ",
+    "view_cube.back": "背面",
+    "view_cube.bottom": "底面",
+    "view_cube.front": "正面",
+    "view_cube.left": "左側面",
+    "view_cube.right": "右側面",
+    "view_cube.top": "上面"
+  },
+  "ko": {
+    "prefs.navigation.view_cube": "뷰 큐브",
+    "view_cube.back": "후면",
+    "view_cube.bottom": "저면",
+    "view_cube.front": "정면",
+    "view_cube.left": "좌측면",
+    "view_cube.right": "우측면",
+    "view_cube.top": "상면"
+  },
+  "pt-BR": {
+    "prefs.navigation.view_cube": "Cubo de visualização",
+    "view_cube.back": "Trás",
+    "view_cube.bottom": "Baixo",
+    "view_cube.front": "Frente",
+    "view_cube.left": "Esq.",
+    "view_cube.right": "Dir.",
+    "view_cube.top": "Cima"
+  },
+  "vi": {
+    "prefs.navigation.view_cube": "Khối lập phương góc nhìn",
+    "view_cube.back": "Sau",
+    "view_cube.bottom": "Dưới",
+    "view_cube.front": "Trước",
+    "view_cube.left": "Trái",
+    "view_cube.right": "Phải",
+    "view_cube.top": "Trên"
+  },
+  "zh": {
+    "prefs.navigation.view_cube": "视图立方体",
+    "view_cube.back": "后视",
+    "view_cube.bottom": "下视",
+    "view_cube.front": "前视",
+    "view_cube.left": "左视",
+    "view_cube.right": "右视",
+    "view_cube.top": "上视"
+  },
+  "zh-TW": {
+    "prefs.navigation.view_cube": "視圖立方體",
+    "view_cube.back": "後視",
+    "view_cube.bottom": "下視",
+    "view_cube.front": "前視",
+    "view_cube.left": "左視",
+    "view_cube.right": "右視",
+    "view_cube.top": "上視"
+  }
+}
