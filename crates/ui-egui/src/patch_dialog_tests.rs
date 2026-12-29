@@ -257,7 +257,7 @@ fn a_patch_edge_in_a_mirror_plane_is_chosen_in_its_row_and_comes_back() {
         h.frames(2);
     };
     let Sel::Edge { index, .. } = &edges[0] else { panic!("{:?}", edges[0]) };
-    click(&mut h, "dialog:ui.patch_edge_continuity");
+    click(&mut h, "dialog:section:ui.patch_edge_continuity");
     click(&mut h, &format!("dialog:Tube · edge {index}"));
     click(&mut h, &format!("dialog:Tube · edge {index}:Mirror Plane"));
     let input = h.app.dialog.as_mut().unwrap().inputs.iter_mut().find(|i| i.label == "Mirror Plane").expect("the Mirror Plane input");

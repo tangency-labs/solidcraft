@@ -668,9 +668,7 @@ impl Neighbour {
     fn across(&self, record: &b::Brep, t: f64) -> Result<Option<Across>> {
         match self {
             Neighbour::Face(face) => face.across(record, t),
-            Neighbour::Mirror(edge) => {
-                Ok(edge_direction(record, edge.edge, edge.forward, t)?.and_then(|(_, tangent)| square_to(edge.toward, tangent)))
-            }
+            Neighbour::Mirror(edge) => Ok(edge_run(record, edge.edge, edge.forward, t)?.and_then(|(_, along)| square_to(edge.toward, along))),
         }
     }
 }
@@ -682,15 +680,14 @@ struct MirrorEdge {
     toward: Vec3,
 }
 
-/// The point and the unit direction of edge `e` at parameter `t` of the loop's edge, run the loop's
-/// way (its `IsoEdge`, whose parameter is the edge's reversed where the loop runs against it).
-/// `None` where the edge has no tangent there.
-fn edge_direction(record: &b::Brep, e: usize, forward: bool, t: f64) -> Result<Option<(Vec3, Vec3)>> {
+/// The point of edge `e` at parameter `t` of the loop's edge (its `IsoEdge`, whose parameter is the
+/// edge's reversed where the loop runs against it), and the edge's derivative there, run the loop's
+/// way. `None` where the edge has none there.
+fn edge_run(record: &b::Brep, e: usize, forward: bool, t: f64) -> Result<Option<(Vec3, Vec3)>> {
     let edge = record.edges.get(e).ok_or_else(|| KernelError::Failed("patch: edge reference".into()))?;
     let [a, z] = edge.interval;
     let curve = ExactCurve::read(edge.parameters()).map_err(|e| KernelError::Invalid(e.to_string()))?;
-    let Some((p, d)) = curve.derivs(if forward { t } else { a + z - t }) else { return Ok(None) };
-    Ok((d * if forward { 1.0 } else { -1.0 }).normalized().map(|tangent| (p, tangent)))
+    Ok(curve.derivs(if forward { t } else { a + z - t }).map(|(p, d)| (p, d * if forward { 1.0 } else { -1.0 })))
 }
 
 /// The face beside a G1 … G4 edge, read at points of the edge: its record surface, which side of
@@ -753,7 +750,8 @@ impl Beside {
     /// (`solidcraft_geom::linkage::surface_jet`, on the frame of the boundary and the leave
     /// direction). `None` where the edge has no tangent there.
     fn across(&self, record: &b::Brep, t: f64) -> Result<Option<Across>> {
-        let Some((p, tangent)) = edge_direction(record, self.edge, self.forward, t)? else { return Ok(None) };
+        let Some((p, run)) = edge_run(record, self.edge, self.forward, t)? else { return Ok(None) };
+        let Some(tangent) = run.normalized() else { return Ok(None) };
         let uv = self
             .surface
             .project_with(&self.starts, p, None, self.reach)

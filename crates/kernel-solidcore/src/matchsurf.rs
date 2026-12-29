@@ -90,7 +90,8 @@ const SUPPLY_BEND_REL: f64 = 1e-1;
 /// target's own shape along it up to `order` — position, tangent, curvature vector, and the
 /// change of that curvature vector along the direction the match leaves in. With a
 /// [`MatchSeam::Mirror`] in place of an order, the chain lies in a mirror plane and the face leaves
-/// that plane square instead, keeping its own side. The boundary opposite keeps its place and the original surface's own frame, and the middle is shaped to
+/// that plane square instead, keeping its own side.
+/// The boundary opposite keeps its place and the original surface's own frame, and the middle is shaped to
 /// stay as close to the original surface as the conditions allow, and the face's holes and the
 /// trims of its outer boundary clear of the moved side are cut in it where they were
 /// ([`keep_holes`], [`keep_side_trims`]). The body's other faces stay as they are, joined to the
@@ -151,11 +152,10 @@ pub fn match_surface_with_warning(
     // Which face of the target the match continues from, and how much of the requested order the
     // target itself holds along that chain, for a match that leaves the chain's middle towards a
     // point.
+    let leaving = |towards: Vec3| (towards - mid_near).normalized().filter(|l| l.is_finite());
+    let nothing = || KernelError::Invalid("the far boundary sits on the picked chain: there is nothing to match".into());
     let continued = |towards: Vec3| -> Result<(Vec3, Vec<(usize, f64)>, Continuity)> {
-        let leave = (towards - mid_near)
-            .normalized()
-            .filter(|l| l.is_finite())
-            .ok_or_else(|| KernelError::Invalid("the far boundary sits on the picked chain: there is nothing to match".into()))?;
+        let leave = leaving(towards).ok_or_else(nothing)?;
         let candidates = support_faces(target, &chain, &line, leave)?;
         let supply = supply_order(target, &candidates, &chain, leave)?;
         Ok((leave, candidates, supply))
@@ -168,9 +168,7 @@ pub fn match_surface_with_warning(
     let square = mirror.map(|plane| mirror_side(&line, &original, far, plane)).transpose()?;
     let found = if square.is_some() {
         // The plane is all a mirrored seam goes on from: no face of the target need hold it.
-        let leave = (mid_far - mid_near).normalized().or(square).filter(|l| l.is_finite());
-        let leave = leave.ok_or_else(|| KernelError::Invalid("the far boundary sits on the picked chain: there is nothing to match".into()))?;
-        (leave, Vec::new(), order)
+        (leaving(mid_far).or(square).ok_or_else(nothing)?, Vec::new(), order)
     } else if bridge::chain_closes(target, &chain) {
         let nearest_kept = match body.closest_to_point(&[], &far_pool, mid_near.into()) {
             Err(e) if stops(&e) => return Err(e),
@@ -392,7 +390,8 @@ impl Kept<'_> {
 }
 
 /// What a match builds its surface from, but the kept side: the picked chain (the target, its face
-/// the match continues from or the mirror plane it leaves, and the chain), the direction the match leaves in, the order asked
+/// the match continues from or the mirror plane it leaves, and the chain), the direction the match
+/// leaves in, the order asked
 /// for, the face as it was (the rebuilt surface stays as close to it as it can), the middle of the
 /// picked chain, and whether a normal there opposes the target's (the rebuilt face then turns, to
 /// take the target's sense).

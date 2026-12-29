@@ -4301,7 +4301,7 @@ fn match_surface_dialog_defaults_picks_and_edit_values() {
 /// choice and the plane back.
 #[test]
 fn match_surface_takes_a_mirror_plane_in_place_of_a_target() {
-    use solidcraft_engine::doc::{IDENTITY, MirrorSide, PlaneRef};
+    use solidcraft_engine::doc::{FeatureKind, IDENTITY, MirrorSide, PlaneRef};
     let mut app = app_with(json!([{"command":"solid.box", "params":{"length":10,"width":10,"height":10,"body_name":"Target"}}]));
     let mut d = start(&mut app, vec![Sel::Body { name: "Target".into() }], "surface.match");
     d.inputs[2].items = vec![crate::dialogs::edge_sel(&app.session, Vec3::new(5.0, 0.0, 0.0)).unwrap()];

@@ -69,6 +69,10 @@ fn target_unless_mirror(schema: &mut Schema) {
     let mirror = json!({"properties": {"order": {"pattern": "^\\s*[mM][iI][rR][rR][oO][rR]\\s*$"}}, "required": ["order"]});
     let with_target = json!({"properties": {"plane": {"type": "null"}}, "required": ["target"]});
     schema.insert("anyOf".into(), json!([with_target, mirror]));
+    // Left out is not the same as `null`, which the handler refuses.
+    if let Some(target) = schema.pointer_mut("/properties/target").and_then(Value::as_object_mut) {
+        target.remove("default");
+    }
 }
 
 /// A body name, with the handler's message for anything that isn't text.

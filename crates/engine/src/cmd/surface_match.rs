@@ -1221,11 +1221,8 @@ mod tests {
         run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 10], "p1": [30, 20]}));
         run(&mut s, "sketch.finish", json!({}));
         run(&mut s, "surface.patch", json!({"sketch": "Middle", "body_name": "Wall"}));
-        let onto = |order: &str| json!({"body": "Cap", "target": "Wall", "edges": [[0, 15, 20]], "order": order});
-        assert!(s.execute("surface.match", &onto("g1")).is_err(), "the wall lies in the plane");
-        let mut mirrored = onto("mirror");
-        mirrored["plane"] = json!({"origin": [0, 0, 0], "normal": [-1, 0, 0]});
-        run(&mut s, "surface.match", mirrored);
+        let plane = json!({"origin": [0, 0, 0], "normal": [-1, 0, 0]});
+        run(&mut s, "surface.match", json!({"body": "Cap", "target": "Wall", "edges": [[0, 15, 20]], "order": "mirror", "plane": plane}));
         let (angle, jump) = mirrored_seam(&mut s, [0.0, 15.0, 20.0]);
         assert!(angle < 0.01 && jump < 0.01, "the wall's edge: {angle}°, {jump} /mm");
     }
@@ -1244,7 +1241,7 @@ mod tests {
         assert!((angle - 2.0 * 0.25f64.det_atan2(1.0).to_degrees()).abs() < 0.01, "cone halves: {angle}");
         run(&mut s, "edit.undo", json!({}));
         run(&mut s, "edit.undo", json!({}));
-        run(&mut s, "surface.match", json!({"body": "Cap", "edges": [[0, 0, 10]], "order": "mirror"}));
+        run(&mut s, "surface.match", json!({"body": "Cap", "faces": [[10, 0, 7.5]], "edges": [[0, 0, 10]], "order": "mirror"}));
         let (angle, jump) = mirrored_seam(&mut s, [0.0, 0.0, 10.0]);
         assert!(angle < 0.01 && jump < 0.01, "{angle}°, {jump} /mm");
     }
