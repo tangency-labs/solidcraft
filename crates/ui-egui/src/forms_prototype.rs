@@ -775,8 +775,8 @@ fn note_dialog(app: &mut SolveApp, ctx: &egui::Context) {
         app.forms_prototype.dialog_frame = Some(ctx.cumulative_frame_nr());
     }
 }
-/// Whether a dialog had this frame's keys, though it may be closed by now: the Escape that closed it
-/// is read again after it, and once more where egui lays the frame out twice.
+/// Whether a dialog had this frame's keys, though it may be closed by now: the shortcuts run first,
+/// and the Escape that closes the dialog there is still in the frame's input when the view reads it.
 fn dialog_had_keys(app: &SolveApp, ctx: &egui::Context) -> bool {
     app.forms_prototype.dialog_frame == Some(ctx.cumulative_frame_nr())
 }
