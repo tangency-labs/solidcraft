@@ -1688,7 +1688,7 @@ pub struct MeasuredItems {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Option<f64>")]
     pub diameter: Option<Value>,
-    /// Its radius (mm).
+    /// Radius (mm). A spline round with constant circular sections has a radius alone.
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Option<f64>")]
     pub radius: Option<Value>,

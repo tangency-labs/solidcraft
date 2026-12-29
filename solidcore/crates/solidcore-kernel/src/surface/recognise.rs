@@ -40,6 +40,8 @@
 //!
 //! Deviations: none (no upstream counterpart). No recursion.
 
+mod round;
+
 use std::borrow::Cow;
 
 use crate::error::{Result, SolidError};
@@ -55,6 +57,39 @@ use crate::nurbs::math::CPoint;
 use crate::nurbs::srf_tool::p1::decompose_to_bez;
 use crate::surface::implicit::{lies_on, plane_of_net, AnalyticSupport, Implicit, SupportKind};
 use crate::surface::surface::Surface;
+
+/// The common radius of circular sections of a rational spline, for measurement
+/// only. Checks every span of the support, hence also any face trimmed from it.
+/// A partial arc and a curved spine need neither a ring centre nor a common axis.
+/// Returns no measurement if either the sections or their constancy are uncertain.
+///
+/// # Errors
+///
+/// Propagates conversion, decomposition and cancellation errors.
+pub fn round_radius(k: &Kernel, s: &Surface, tol: f64) -> Result<Option<f64>> {
+    // At most 16 homogeneous control points per patch, about 2 MiB of
+    // coordinates at the limit, plus knot arrays and decomposition scratch.
+    const MAX_PATCHES: usize = 4096;
+    let Some(form) = crate::blend::fillet_section::station::as_b_spline(k, s)? else {
+        return Ok(None);
+    };
+    let Some(net) = form.gw_nurb().filter(|_| form.is_rational()) else {
+        return Ok(None);
+    };
+    // Only quadratic or cubic sections. Bound the scratch space of this
+    // optional measurement before expanding the tensor into Bezier patches.
+    if !(tol.is_finite() && tol > 0.0)
+        || !matches!(net.p().max(net.q()), 2 | 3)
+        || net.p().min(net.q()) == 0
+        || net.n().saturating_mul(net.m()) > MAX_PATCHES
+    {
+        return Ok(None);
+    }
+    let patches = crate::nurbs::srf_tool::p1::decompose_to_bez_with_poll(net, || {
+        k.check_cancelled("surface::recognise::round_radius")
+    })?;
+    Ok(round::radius(&patches, tol))
+}
 
 /// A recognised analytic surface.
 #[derive(Debug, Clone, Copy, PartialEq)]

@@ -592,6 +592,15 @@ fn describe_as(s: &Session, st: &solidcraft_doc::ModelState, sel: &Sel, measure:
             };
             add_round(&mut json, &shape);
             super::measure_shape::add_curved(&mut json, surface);
+            // A spline can have circular sections without being a torus (#39938).
+            // Leave its shape, picks and exact distance queries alone.
+            if measure
+                && surface.is_none()
+                && patch.len() == 1
+                && let Some(radius) = solidcraft_kernel::spline_round_radius(&b.body, *index, tol)
+            {
+                json["radius"] = json!(radius);
+            }
             let slot = if measure && matches!(shape, Shape::Round { .. }) && !shape.full() { face_slot(b, &m, &shape, &verts) } else { None };
             if let Some(sl) = &slot {
                 json["slot"] = sl.json();

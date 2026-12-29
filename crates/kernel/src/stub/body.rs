@@ -1881,6 +1881,12 @@ impl Body {
     }
 }
 
+/// No cross-section query is available without a geometric kernel.
+#[must_use]
+pub fn spline_round_radius(_b: &Body, _face: usize, _tol: f64) -> Option<f64> {
+    None
+}
+
 /// The surface of face `face` (in face order), if it is one of the analytic kinds, as the
 /// kernel that holds the body gives it; `None` past the faces or where its kernel gives none.
 #[must_use]

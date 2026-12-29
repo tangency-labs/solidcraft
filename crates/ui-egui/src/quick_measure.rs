@@ -277,6 +277,8 @@ pub(crate) fn item_lines_with_units(app: &SolveApp, it: &Value, dual: bool) -> V
             lines.push(format!("{}  {}", tr!("Arc length"), mm(&it["arc_length"])));
             lines.push(format!("{}  {a:.2}°", solidcraft_ui_text::tr_label("Angle")));
         }
+    } else if let Some(radius) = it.get("radius") {
+        lines.push(format!("R  {}", mm(radius)));
     }
     if let Some(sl) = it.get("slot") {
         lines.push(format!("{}  {}", tr!("Slot width"), mm(&sl["width"])));

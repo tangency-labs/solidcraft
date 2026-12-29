@@ -886,6 +886,31 @@ fn a_fillet_round_a_boss_reports_its_radius() {
     assert!(r["items"][0]["area_mm2"].as_f64().is_some_and(|a| a > 1.0), "{r}");
 }
 
+/// The imported tube has circular sections about a curved spine. Its wall
+/// stays a spline and Measure gives just the section radius beside the area.
+#[test]
+fn an_imported_spline_round_has_a_radius_without_an_axis() {
+    use solidcraft_kernel::FaceSurfaceKind;
+    let mut s = Session::default();
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/step-regressions/swept_tube_last_wall.step");
+    run(&mut s, "doc.open", json!({"path": path}));
+    let pick = {
+        let st = s.model.state();
+        let b = st.bodies.first().unwrap();
+        let f = (0..b.body.face_count()).find(|&f| solidcraft_kernel::face_surface_kind(&b.body, f) == FaceSurfaceKind::Spline).expect("spline wall");
+        let m = b.mesh();
+        let p = m.triangles.iter().zip(&m.tri_face).find(|(_, tf)| **tf as usize == f).and_then(|(t, _)| m.tri(t)).unwrap()[0];
+        json!({"type": "face", "body": b.name, "index": f, "point": p})
+    };
+    let r = measure(&mut s, vec![pick]);
+    let wall = &r["items"][0];
+    assert!(close(&r["radius"], 5.0, 1e-6) && close(&wall["radius"], 5.0, 1e-6), "{r}");
+    assert!(wall["area_mm2"].as_f64().is_some_and(|a| a > 1.0), "{r}");
+    for key in ["surface", "axis", "center", "diameter", "major_radius"] {
+        assert!(wall.get(key).is_none() && r.get(key).is_none(), "{key}: {r}");
+    }
+}
+
 /// A ball's face reports its radius.
 #[test]
 fn a_sphere_face_reports_its_radius() {

@@ -688,6 +688,9 @@ fn dual_measure_converts_original_lengths_and_area_without_changing_document_uni
     h.app.run("document.units", json!({"units":"mm"})).unwrap();
     assert_eq!(crate::prefs::show_measure(&h.app, 645.16, 2, true), "645.16 mm² [1.000 in²]");
     assert_eq!(crate::prefs::show_measure(&h.app, 16387.064, 3, true), "16387.06 mm³ [1.000 in³]");
+    let round = crate::quick_measure::item_lines_with_units(&h.app, &json!({"type":"face", "area_mm2":645.16, "radius":6.35}), true);
+    assert_eq!(round[0], format!("R  {}", crate::prefs::show_measure(&h.app, 6.35, 1, true)));
+    assert!(round[1].contains("645.16 mm²"), "{round:?}");
     let lines = crate::quick_measure::item_lines_with_units(&h.app, &json!({"type":"face", "area_mm2":645.16, "perimeter_mm":101.6}), true);
     assert!(lines.iter().any(|s| s.contains("645.16 mm² [1.000 in²]")), "{lines:?}");
     assert!(lines.iter().any(|s| s.contains("101.60 mm [4.000 in]")), "{lines:?}");

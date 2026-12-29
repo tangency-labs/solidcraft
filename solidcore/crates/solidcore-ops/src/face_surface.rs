@@ -356,6 +356,28 @@ pub struct SplineTorus {
     pub past_axis: bool,
 }
 
+/// Measure the radius across a spline round without labelling its surface.
+///
+/// # Errors
+///
+/// Returns [`Error::Argument`] for an unknown face or an unreadable surface.
+/// Propagates kernel errors when extracting the sections.
+pub fn spline_round_radius(record: &Brep, face: usize, tol: f64) -> Result<Option<f64>> {
+    let f = record.faces.get(face).ok_or(Error::Argument)?;
+    if !matches!(f.surface, Surface::RationalSpline { .. }) {
+        return Ok(None);
+    }
+    let label = solidcore_convert::surface(&f.surface).map_err(|_| Error::Argument)?;
+    let domain = f.domain;
+    run(
+        "face_surface::spline_round_radius",
+        move |k: &mut Kernel| {
+            let made = face_surface(k, &label, None, domain, &[])?;
+            solidcore::surface::recognise::round_radius(k, &made.surface, tol)
+        },
+    )
+}
+
 /// The torus face `face` of `record` lies on, where the record holds its surface as a
 /// B-spline or NURBS surface: the kernel's
 /// [`torus_of`](solidcore::surface::recognise::torus_of) over the face's parameter box, read
