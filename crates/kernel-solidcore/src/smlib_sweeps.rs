@@ -2086,6 +2086,12 @@ mod imp {
         }
         let entry_on_bend = mitres.entry.is_some_and(|m| reached.get(m.corner_seg).copied().unwrap_or(false));
         let exit_on_bend = mitres.exit.is_some_and(|m| reached.get(m.corner_seg).copied().unwrap_or(false));
+        // A run of one such bend between two corners has no parts to tell apart: both mitres cut it
+        // whole. (Cut on its own, the lead before the bend would be gone, and the bend uncut there.)
+        let one_bend = match (mitres.entry, mitres.exit) {
+            (Some(entry), Some(exit)) => entry_on_bend && exit_on_bend && entry.corner_seg == exit.corner_seg,
+            _ => false,
+        };
         let mut pose = *plane;
         let mut total = IDENTITY;
         // The motion half way along the first stretch, else half way round the first bend.
@@ -2111,7 +2117,7 @@ mod imp {
                         sides.push((rank, turned));
                     }
                 }
-                if exit_on_bend && mitres.exit.is_some_and(|m| m.corner_seg == i && i + 1 < route.len()) {
+                if exit_on_bend && !one_bend && mitres.exit.is_some_and(|m| m.corner_seg == i && i + 1 < route.len()) {
                     exit_bend_sides.extend(sides);
                 } else {
                     match groups.last_mut() {
@@ -2193,6 +2199,7 @@ mod imp {
             joined.push(acc);
         }
         if entry_on_bend
+            && !one_bend
             && let Some(m) = mitres.entry
             && let Some(first) = joined.first_mut()
         {
@@ -2200,13 +2207,20 @@ mod imp {
             *first = apply_run_mitre(first, &entry_pose, pieces, m, near)?;
         }
         if exit_on_bend
+            && !one_bend
             && let Some(m) = mitres.exit
             && let Some(last) = joined.last_mut()
         {
             let exit_pose = moved_plane(&pose, m.dir * -m.lead);
             *last = apply_run_mitre(last, &exit_pose, pieces, m, near)?;
         }
-        let brep = joined_runs(joined)?;
+        let mut brep = joined_runs(joined)?;
+        if one_bend && let (Some(entry), Some(exit)) = (mitres.entry, mitres.exit) {
+            let entry_pose = moved_plane(plane, entry.dir * -entry.lead);
+            brep = apply_run_mitre(&brep, &entry_pose, pieces, entry, near)?;
+            let exit_pose = moved_plane(&pose, exit.dir * -exit.lead);
+            brep = apply_run_mitre(&brep, &exit_pose, pieces, exit, near)?;
+        }
         let middle = middle.or(bend_middle).unwrap_or(IDENTITY);
         Ok((brep, [IDENTITY, middle, total]))
     }
