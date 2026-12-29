@@ -2667,9 +2667,10 @@ fn a_move_at_the_marker_never_shifts_what_a_later_capture_position_moves() {
         (s, [part, turned, plain], finished)
     };
     // What a later step moves, the command, where to, and where it would shift (nowhere: it moves).
+    // A part's own Capture Position turns with it into the new parent (#42584), so it shifts nowhere.
     for (later, command, to, shifts) in [
-        ("Part", "occurrence.reparent", 1, Some("finished design")),
-        ("Part", "browser.reparent", 1, Some("finished design")),
+        ("Part", "occurrence.reparent", 1, None),
+        ("Part", "browser.reparent", 1, None),
         ("Part", "occurrence.reparent", 2, None),
         ("Turned", "occurrence.reparent", 1, Some("history marker")),
         ("Turned", "occurrence.reparent", 2, None),
