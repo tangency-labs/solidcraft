@@ -269,6 +269,11 @@ pub fn anchor(app: &SolveApp, d: &Dialog) -> Option<(Vec3, Option<Vec3>)> {
         Kind::SketchModify(crate::sketch_modify_ui::Mod::Move { .. }) => {
             (at, app.session.active_sketch.and_then(|id| st.sketch(id)).and_then(|ss| ss.plane.x.normalized()))
         }
+        // A sketch corner's radius or distance grows into the corner, from its point (#38923).
+        Kind::SketchModify(crate::sketch_modify_ui::Mod::Corner { .. }) => match crate::sketch_modify_ui::corner_handle(app, d) {
+            Some((corner, into)) => (corner, Some(into)),
+            None => (at, normal),
+        },
         // The rectangular pattern's spacing grows along the direction it was given, which the
         // module works out per variant. Offset's arrow is already computed above, per picked
         // curve, and `arrow` returns None for it so that one stands.
@@ -792,7 +797,9 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj
         let (mut dragged, mut released) = (false, false);
         let triad_id = egui::Id::unique("sc_move_triad");
         if let Some(t) = crate::dialogs_move::triad(app, &d) {
-            if let Some(g) = crate::gizmo::show(ui, painter, proj, triad_id, &t, snap_step(app.cam.half_height(), grid_ctx)) {
+            let steps = crate::dialogs_move::increments(app, &d);
+            let step = steps.travel(snap_step(app.cam.half_height(), grid_ctx));
+            if let Some(g) = crate::gizmo::show_move(ui, painter, proj, triad_id, &t, step, steps.rotation()) {
                 dragged = crate::dialogs_move::handle_value_field(&d, g.handle).is_some();
                 released = dragged && g.done;
                 crate::dialogs_move::drag(app, &mut d, g, grid_ctx);
@@ -1055,6 +1062,7 @@ fn move_rotation(app: &SolveApp, d: &Dialog, proj: &Proj) -> Option<MoveRotation
 /// Member's line.
 fn draw_move_rotation(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj, d: &mut Dialog) -> Option<(Pos2, bool)> {
     let r = move_rotation(app, d, proj)?;
+    let steps = crate::dialogs_move::increments(app, d);
     let points: Vec<_> = (0..=64).filter_map(|i| proj.to_screen(r.point(i as f64 / 64.0 * std::f64::consts::TAU))).collect();
     painter.add(egui::Shape::line(points, Stroke::new(1.8, Tokens::get().manipulator)));
     let (angle, name) = match &mut d.kind {
@@ -1082,6 +1090,7 @@ fn draw_move_rotation(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter
         offset,
         (offset - span, offset + span),
         name,
+        steps,
         angle,
     )?;
     Some((end, *angle != before))
@@ -1850,7 +1859,11 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
         }
     }
     // A placement marker at the base: the arrow stands above it and the base dot is the marker's.
-    let clear = crate::place_gizmo::arrow_clearance(app, d);
+    // A sketch corner's arrow starts past the corner point, which a click still picks or lets go (#38923).
+    let clear = match &d.kind {
+        Kind::SketchModify(crate::sketch_modify_ui::Mod::Corner { .. }) => ARROW_TIP,
+        _ => crate::place_gizmo::arrow_clearance(app, d),
+    };
     // While an extrude's arrow is dragged, the flat faces it can stop at (#2398).
     let arrow_id = egui::Id::unique("sc_manipulator");
     let stops = match dir {
@@ -1887,6 +1900,7 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
         Kind::Extrude { direction: 0 | 1, taper, .. } if ui.ctx().data(|m| m.get_temp::<bool>(taper_box)) == Some(true) => Some(taper.clone()),
         _ => None,
     };
+    let keep_clear = matches!(d.kind, Kind::SketchModify(crate::sketch_modify_ui::Mod::Corner { .. }));
     let Some((label, kind, value)) = d.primary() else {
         draw_secondary_boxes(ui, d, secondary_boxes, BoxPlace { handle_obstacles: &handles, ..box_place(app, proj) });
         return;
@@ -1934,6 +1948,7 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
                 l: half + baseline,
                 signed,
                 clear_px: clear,
+                keep_clear,
                 look: look1,
                 max: blend_cap,
                 head_on_value,
@@ -3087,6 +3102,7 @@ fn extent_arrow(
         l: l * scale,
         signed: false,
         clear_px: 0.0,
+        keep_clear: false,
         look: ArrowLook::Plain,
         max: None,
         head_on_value: false,
@@ -3129,7 +3145,7 @@ fn drag_arrow_looked(
     look: ArrowLook,
     value: &mut String,
 ) -> Option<Pos2> {
-    let line = ArrowLine { base, bs, n, l, signed, clear_px, look, max: None, head_on_value, give_way: None, base_dot: false };
+    let line = ArrowLine { base, bs, n, l, signed, clear_px, keep_clear: false, look, max: None, head_on_value, give_way: None, base_dot: false };
     let t = Tokens::get();
     drag_arrow_to(doc, ui, painter, proj, line, id, half_height, grid_ctx, &[], decimals, value, [t.manipulator, t.accent]).map(|(ts, _, _)| ts)
 }
@@ -3187,6 +3203,7 @@ fn weld_extent_arrows(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter
             l: length,
             signed: false,
             clear_px: 0.0,
+            keep_clear: false,
             look: ArrowLook::Plain,
             max: None,
             head_on_value: false,
@@ -3528,6 +3545,7 @@ fn weld_sections_view(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter
         l: span.length,
         signed: false,
         clear_px: 0.0,
+        keep_clear: false,
         look: ArrowLook::Plain,
         max: Some(high - begin),
         head_on_value: false,
@@ -3565,6 +3583,8 @@ struct ArrowLine {
     l: f64,
     signed: bool,
     clear_px: f32,
+    /// The head stays past `clear_px` on screen in a slanted view too: the arrow is drawn longer.
+    keep_clear: bool,
     look: ArrowLook,
     /// The most a drag may reach: a blend's largest size that fits ([`blend_drag_cap`]).
     max: Option<f64>,
@@ -3655,9 +3675,18 @@ fn drag_arrow_to(
     value: &mut String,
     ink: [Color32; 2],
 ) -> Option<(Pos2, Option<crate::extrude_face_snap::Stop>, bool)> {
-    let ArrowLine { base, bs, n, l, signed, clear_px, look, max, head_on_value, give_way, base_dot } = line;
+    let ArrowLine { base, bs, n, l, signed, clear_px, keep_clear, look, max, head_on_value, give_way, base_dot } = line;
     let mut stopped = None;
-    let min = f64::from(40.0 + clear_px) * 2.0 * half_height / f64::from(proj.rect.height().max(1.0));
+    let mut min = f64::from(40.0 + clear_px) * 2.0 * half_height / f64::from(proj.rect.height().max(1.0));
+    // Seen at a slant the shortest arrow is shorter on screen, and its head would cover what it is
+    // to keep clear: it is drawn as long as it would be seen square on, or not at all end on.
+    if keep_clear {
+        let seen = f64::from((proj.to_screen(base + n * min)? - bs).length()) / f64::from(40.0 + clear_px);
+        if seen < 0.05 {
+            return None;
+        }
+        min /= seen.min(1.0);
+    }
     // The arrow's tail and head on screen for a value.
     let ends = |length: f64| {
         let (tail, head) = arrow_ends(base, n, length, min, head_on_value);
@@ -4486,19 +4515,6 @@ pub(crate) fn revolve_axis(app: &SolveApp, d: &Dialog) -> Option<(Vec3, Vec3)> {
     }
     if let Some(selected) = d.inputs.get(1)?.items.first() {
         if let Sel::Axis { name, .. } = selected
-            && matches!(name.as_str(), "X" | "Y" | "Z")
-            && let Sel::Profile { sketch, .. } = d.inputs.first()?.items.first()?
-        {
-            let component = app.session.doc.feature(*sketch)?.component;
-            let frame = crate::dialogs::feature_frame(&app.session, component);
-            let dir = match name.as_str() {
-                "X" => Vec3::X,
-                "Y" => Vec3::Y,
-                _ => Vec3::Z,
-            };
-            return Some((solidcraft_engine::doc::apply_point(&frame, Vec3::ZERO), solidcraft_engine::doc::apply_vector(&frame, dir)));
-        }
-        if let Sel::Axis { name, .. } = selected
             && matches!(name.as_str(), "x" | "y")
             && let Sel::Profile { sketch, .. } = d.inputs.first()?.items.first()?
         {
@@ -4589,6 +4605,7 @@ fn draw_revolve(
                         if symmetric { 0.0 } else { -other_angle * (1.0 - handed) },
                         (range.0 - other_angle, range.1 - other_angle),
                         "revolve",
+                        crate::dialogs_move::Increments::Automatic,
                         angle,
                     ) {
                         box_at = end + vec2(14.0, -12.0);
@@ -4609,6 +4626,7 @@ fn draw_revolve(
                             0.0,
                             range,
                             "revolve2",
+                            crate::dialogs_move::Increments::Automatic,
                             angle,
                         )
                     {
@@ -4633,6 +4651,7 @@ fn draw_revolve(
                         0.0,
                         (range.0 - first_angle, range.1 - first_angle),
                         "revolve2",
+                        crate::dialogs_move::Increments::Automatic,
                         &mut value,
                     ) {
                         handles.push(egui::Rect::from_center_size(end, vec2(20.0, 20.0)));
@@ -4829,6 +4848,7 @@ fn draw_angle_plane(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, 
             0.0,
             (-std::f64::consts::TAU, std::f64::consts::TAU),
             "angle_plane",
+            crate::dialogs_move::Increments::Automatic,
             angle,
         );
     }
@@ -5088,6 +5108,7 @@ fn rotation_handle(
     offset: f64,
     range: (f64, f64),
     name: &str,
+    steps: crate::dialogs_move::Increments,
     value: &mut String,
 ) -> Option<Pos2> {
     let end = proj.to_screen(centre + (e1 * boundary.det_cos() + e2 * boundary.det_sin()) * radius)?;
@@ -5121,14 +5142,19 @@ fn rotation_handle(
                 .min_by(|a, b| (a - boundary).abs().total_cmp(&(b - boundary).abs()))
                 .unwrap_or_else(|| raw.clamp(bounds.0, bounds.1));
             let mut angle = (boundary_angle.clamp(bounds.0, bounds.1) * scale + offset).to_degrees();
-            if !crate::tool_modifiers::manipulator_free() {
-                angle = (angle / 5.0).round() * 5.0;
+            let increment = steps.rotation().to_degrees();
+            if increment > 0.0 && !crate::tool_modifiers::manipulator_free() {
+                angle = (angle / increment).round() * increment;
             }
-            if angle.abs() < 0.05 {
-                angle = 0.0;
+            if steps == crate::dialogs_move::Increments::Automatic {
+                if angle.abs() < 0.05 {
+                    angle = 0.0;
+                }
+                let text = format!("{angle:.1}");
+                *value = format!("{} deg", text.trim_end_matches('0').trim_end_matches('.'));
+            } else {
+                *value = crate::dialogs_move::step_degrees(angle.to_radians());
             }
-            let text = format!("{angle:.1}");
-            *value = format!("{} deg", text.trim_end_matches('0').trim_end_matches('.'));
         }
     }
     Some(end)

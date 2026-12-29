@@ -19,5 +19,8 @@
   },
   "zh": {
     "cmd.solid_solid_sweep": "实体扫掠"
+  },
+  "de": {
+    "cmd.solid_solid_sweep": "Volumenkörper-Pfadaustragung"
   }
 }

@@ -21,10 +21,21 @@ struct Placement {
     stops: [Option<Stop>; 4],
 }
 
+/// Whether the wall grows along the sketch normal (Direction on Normal) or in its plane. An axis or a
+/// vector leans the wall, which these arrows don't follow: no handles then.
+fn along_normal(direction: usize) -> Option<bool> {
+    match direction {
+        0 => Some(false),
+        1 => Some(true),
+        _ => None,
+    }
+}
+
 // Check the selection before resolving even the first curve. Width controls
 // the spacing of the support probes. Depth and flip reuse the same hits.
 fn placement(app: &SolveApp, ctx: &egui::Context, d: &Dialog, width: f64) -> Option<Arc<Placement>> {
-    let Kind::Rib { web, normal, .. } = d.kind else { return None };
+    let Kind::Rib { web, direction, .. } = d.kind else { return None };
+    let normal = along_normal(direction)?;
     let picks = crate::dialogs::sels(d, 0);
     let st = crate::open_meshing::session_world(&app.session);
     let model = Arc::downgrade(&st);
@@ -60,7 +71,10 @@ fn placement(app: &SolveApp, ctx: &egui::Context, d: &Dialog, width: f64) -> Opt
             .filter_map(|row| row.iter().filter_map(|a| a.hit.as_ref().ok().map(|h| h.depth)).min_by(f64::total_cmp))
             .fold((0, f64::INFINITY), |(count, near), depth| (count + 1, near.min(depth)))
     };
-    let toward_back = cad_geom::extrude::wall_faces_back(normal, support(0), support(1));
+    let (ahead, behind) = (support(0), support(1));
+    // Equally near counts as a tie, as it does for the wall itself.
+    let tol = 1e-7 * (1.0 + ahead.1.min(behind.1));
+    let toward_back = cad_geom::extrude::wall_faces_back(normal, tol, ahead, behind);
     let stops = std::array::from_fn(|i| {
         hits.get(i)?
             .iter()
@@ -104,7 +118,8 @@ fn end_mode<'a>(d: &'a mut Dialog, key: &str) -> Option<&'a mut usize> {
 }
 
 pub(super) fn show(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj, d: &mut Dialog) -> Option<()> {
-    let Kind::Rib { normal, flip, symmetric, extend, ref thickness, ref depth, .. } = d.kind else { return None };
+    let Kind::Rib { direction, flip, symmetric, extend, ref thickness, ref depth, .. } = d.kind else { return None };
+    let normal = along_normal(direction)?;
     let doc = &app.session.doc;
     let length = |v: &str| crate::length_input::eval(doc, v, ValueKind::Length).ok().filter(|x| x.is_finite());
     let width = length(thickness).unwrap_or_default();
@@ -132,6 +147,7 @@ pub(super) fn show(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, p
             l: distance,
             signed,
             clear_px: 0.,
+            keep_clear: false,
             look: ArrowLook::Plain,
             max: None,
             head_on_value: true,

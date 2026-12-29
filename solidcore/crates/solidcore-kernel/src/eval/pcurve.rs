@@ -363,7 +363,9 @@ pub fn pcurves(
 /// gives it): where two uses meet at a pole, the periodic parameter's jump there is free, and
 /// the loop takes the jumps whose extent in that parameter is nearest the box's. Two meridians
 /// a three-quarter turn apart bound a quarter of a sphere or three quarters of it; the loop alone
-/// can't tell which, the box can.
+/// can't tell which, the box can. A box as wide as the whole period can't either, as a face has
+/// after its surface is made a spline: there the loop takes the jumps that turn it
+/// counter-clockwise and keep it within one period.
 pub fn pcurves_within(
     surface_record: &Surface,
     loops: &[Vec<EdgeUse<'_>>],
@@ -1648,6 +1650,22 @@ struct On {
     face: Option<[[f64; 2]; 2]>,
 }
 
+/// One way to place a loop's trims by whole periods ([`On::close`]): how badly it fits the face's
+/// box, whether it turns the right way, its moves beside the pole and at it, and the offsets.
+type Placed = (u64, bool, [usize; 2], Vec<f64>);
+
+/// Why the offset of a loop's junction is free ([`On::close`]).
+#[derive(Clone, Copy, PartialEq)]
+enum Free {
+    /// The use after the junction starts at a pole.
+    AtPole,
+    /// Only the use before it ends at the pole; the next starts beside it.
+    Beside,
+    /// Neither end is at a pole, and they lie half a period apart, to rounding: either offset
+    /// is as near.
+    Halfway,
+}
+
 impl On {
     fn new(s: &Surface) -> Result<Self> {
         let flat = flat_patch(s);
@@ -2060,7 +2078,12 @@ impl On {
     /// Where uses meet at a pole (within `tol`) the periodic parameter is free: there the offsets
     /// that turn the loop counter-clockwise in (u, v) (a face boundary seen from the natural
     /// normal) by more than rounding are taken, else the nearest. A seam used twice from pole to
-    /// pole thus encloses its face, never nothing.
+    /// pole thus encloses its face, never nothing. Where only the use before a junction ends at
+    /// the pole and the next starts beside it, the parameter of the next is known, so a move
+    /// there is taken only where the loop turns clockwise without one, to turn it round. So it is
+    /// where the two ends lie half a period apart, just past `tol` from the pole: either offset is
+    /// as near. That one is moved only where the loop then spans the face's box, as the face's
+    /// outer loop does: a hole is to turn clockwise.
     fn close(&self, uses: &mut [(Curve2, bool)], tol: f64) -> Result<()> {
         let n = uses.len();
         let mut ends = Vec::new();
@@ -2084,29 +2107,57 @@ impl On {
             else {
                 continue;
             };
-            // Start after a pole junction if there is one: from there continuity fixes the
-            // offsets up to the next pole.
-            let at_pole: Vec<bool> = ends
-                .iter()
-                .map(|(s, _)| Ok(self.pole(*s, tol)?.get(d).copied().unwrap_or(false)))
-                .collect::<Result<_>>()?;
-            let first = at_pole.iter().position(|&p| p).unwrap_or(0);
+            // Start after a pole junction if there is one, a use that starts at the pole first:
+            // from there continuity fixes the offsets up to the next pole.
+            // A junction is at a pole where either of the two ends that meet there is: the
+            // parameter of that end is free, whatever the other's is (#29854: an edge ending on
+            // a sphere's pole, the next one starting 2e-5 beside it, half a turn round).
+            let pole = |uv: [f64; 2]| -> Result<bool> {
+                Ok(self.pole(uv, tol)?.get(d).copied().unwrap_or(false))
+            };
+            let starts: Vec<bool> = ends.iter().map(|&(s, _)| pole(s)).collect::<Result<_>>()?;
+            let stops: Vec<bool> = ends.iter().map(|&(_, e)| pole(e)).collect::<Result<_>>()?;
+            let at_pole: Vec<bool> = (stops.last().into_iter().chain(&stops))
+                .zip(&starts)
+                .map(|(&before, &start)| before || start)
+                .collect();
+            let first = (starts.iter().position(|&p| p))
+                .or_else(|| at_pole.iter().position(|&p| p))
+                .unwrap_or(0);
             let order: Vec<usize> = (first..n).chain(0..first).collect();
             let mut shift = vec![0.0; n];
-            let mut free: Vec<usize> = Vec::new();
+            // The junctions whose offset is free, each with why.
+            let mut free: Vec<(usize, Free)> = Vec::new();
             let mut prev: Option<f64> = None;
             for (k, &i) in order.iter().enumerate() {
                 let (Some(&(s, e)), Some(slot)) = (ends.get(i), shift.get_mut(i)) else {
                     continue;
                 };
-                if k > 0 && at_pole.get(i).copied().unwrap_or(false) {
-                    free.push(k);
+                let turns = prev.map_or(0.0, |p| (p - at(s, d)) / period);
+                // (to a millionth of a period, as the box's fit below)
+                let halfway = ((turns - turns.round()).abs() - 0.5).abs() < 1e-6;
+                let why = if starts.get(i).copied().unwrap_or(false) {
+                    Some(Free::AtPole)
+                } else if at_pole.get(i).copied().unwrap_or(false) {
+                    Some(Free::Beside)
+                } else {
+                    halfway.then_some(Free::Halfway)
+                };
+                if let Some(why) = why.filter(|_| k > 0) {
+                    free.push((k, why));
                 }
-                *slot = prev.map_or(0.0, |p| ((p - at(s, d)) / period).round() * period);
+                *slot = turns.round() * period;
                 prev = Some(at(e, d) + *slot);
             }
+            if free.len() > 6 {
+                free.retain(|&(_, why)| why == Free::AtPole);
+            }
             // After each later pole one period less, none or more: the right turn, then the
-            // fewest moves.
+            // fewest moves. A use that starts beside the pole has its own parameter: its offset
+            // stays where continuity puts it, unless the loop then has the wrong turn and a move
+            // there gives the right one with no worse fit. The fit alone doesn't decide it: it
+            // measures a trim by its control points, and a rational trim's can lie far outside
+            // the face's box though the trim is in it.
             if !free.is_empty() && free.len() <= 6 {
                 // Less than this is rounding: a loop that encloses nothing (a seam's two uses
                 // on one line) has no turn, whatever the sign of its area.
@@ -2127,7 +2178,8 @@ impl On {
                     .face
                     .and_then(|f| f.get(d).copied())
                     .map(|[a, b]| (b - a).abs());
-                let misfit = |extra: &[f64]| -> u64 {
+                let steps = |x: f64| (x / period * 1e6).round() as u64;
+                let from_box = |extra: &[f64]| -> u64 {
                     let Some(width) = width else { return 0 };
                     let (mut a, mut b) = (f64::INFINITY, f64::NEG_INFINITY);
                     for ((c, _), s) in uses.iter().zip(extra) {
@@ -2141,18 +2193,46 @@ impl On {
                     if b < a {
                         0
                     } else {
-                        ((b - a - width).abs() / period * 1e6).round() as u64
+                        steps((b - a - width).abs())
                     }
                 };
-                let mut best: Option<(u64, bool, usize, Vec<f64>)> = None;
+                // A box as wide as the whole period holds every loop on the surface: it is the
+                // surface's own (a scale that makes a ball's face a spline leaves it that box),
+                // and says nothing of how wide the face is. There a loop misfits only by what
+                // it runs past one period. Measured against the box's width, a face of less
+                // than half a turn between two poles came out one period too wide (#42759).
+                // By the curves, not their control points, which can lie past the period though
+                // the curve does not.
+                let whole = width.is_some_and(|w| steps(period - w) == 0);
+                let extents: Vec<[f64; 2]> = if whole {
+                    (uses.iter())
+                        .map(|(c, _)| curve_extent(c, d, 1e-7 * period))
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                let misfit = |extra: &[f64]| -> u64 {
+                    if !whole {
+                        return from_box(extra);
+                    }
+                    let [a, b] = (extents.iter().zip(extra))
+                        .fold(EMPTY, |[a, b], ([x, y], s)| [a.min(x + s), b.max(y + s)]);
+                    steps((b - a - period).max(0.0))
+                };
+                // the best with no move beside the pole, and the best with one
+                let mut best: [Option<Placed>; 2] = [None, None];
                 for combo in 0..3usize.pow(free.len() as u32) {
-                    let (mut code, mut moved, mut add) = (combo, 0, 0.0);
+                    let (mut code, mut moved, mut add) = (combo, [0, 0], 0.0);
+                    let mut halfway = false;
                     let mut extra = shift.clone();
                     for (k, &i) in order.iter().enumerate() {
-                        if free.contains(&k) {
+                        if let Some(&(_, why)) = free.iter().find(|f| f.0 == k) {
                             let step = (code % 3) as f64 - 1.0;
                             code /= 3;
-                            moved += usize::from(step != 0.0);
+                            let [beside, at] = &mut moved;
+                            let count = if why == Free::AtPole { at } else { beside };
+                            *count += usize::from(step != 0.0);
+                            halfway |= why == Free::Halfway && step != 0.0;
                             add += step * period;
                         }
                         if let Some(slot) = extra.get_mut(i) {
@@ -2161,13 +2241,29 @@ impl On {
                     }
                     let right = area(uses, &extra, d) > flat;
                     let fit = misfit(&extra);
-                    if best.as_ref().is_none_or(|(f, r, m, _)| {
+                    if halfway && (width.is_none() || from_box(&extra) > 0) {
+                        continue;
+                    }
+                    let [kept, turned] = &mut best;
+                    let slot = if moved[0] == 0 {
+                        kept
+                    } else if right {
+                        turned
+                    } else {
+                        continue;
+                    };
+                    if slot.as_ref().is_none_or(|(f, r, m, _)| {
                         fit < *f || (fit == *f && ((right && !r) || (right == *r && moved < *m)))
                     }) {
-                        best = Some((fit, right, moved, extra));
+                        *slot = Some((fit, right, moved, extra));
                     }
                 }
-                if let Some((_, _, _, extra)) = best {
+                let [kept, turned] = best;
+                let turned = turned.filter(|(fit, ..)| {
+                    kept.as_ref()
+                        .is_none_or(|(kept_fit, right, ..)| !right && fit <= kept_fit)
+                });
+                if let Some((_, _, _, extra)) = turned.or(kept) {
                     shift = extra;
                 }
             }
@@ -2234,19 +2330,33 @@ impl On {
                 // that starts on the range's start, its lowest point a writer's rounding below
                 // it, stays on the range rather than moving a whole period on; one farther below
                 // stays where its lowest point puts it.
+                // The overrun is that of the curves (`curve_extent`), not of their control
+                // points: those of a fitted trim that starts on the range's start can lie a
+                // hundred times farther below it than the trim does.
                 let spill = |by: f64| (lo - (low - by)).max(0.0) + ((high - by) - hi).max(0.0);
                 let lower = base + period;
                 if spill(lower) < spill(base) {
+                    let extent = |e: usize, moves: &[f64], fine: f64| -> [f64; 2] {
+                        uses.iter()
+                            .zip(moves)
+                            .map(|((c, _), by)| curve_extent(c, e, fine).map(|x| x + by))
+                            .fold(EMPTY, |[a, b], [x, y]| [a.min(x), b.max(y)])
+                    };
+                    let [low, high] = extent(d, &shift, 1e-9 * period);
                     let (below, above) = (
                         (lo - (low - lower)).max(0.0),
                         ((high - lower) - hi).max(0.0),
                     );
-                    let across = uses
-                        .iter()
-                        .flat_map(|(c, _)| points(c).into_iter().map(|q| at(q, 1 - d)))
-                        .fold([f64::INFINITY, f64::NEG_INFINITY], |[a, b], x| {
-                            [a.min(x), b.max(x)]
-                        });
+                    // Across, the bound takes only the surface's range. A direction the surface
+                    // closes in repeats, so what a loop past the range there meets is within the
+                    // whole of it.
+                    let range = self.dom.range.get(1 - d).copied().flatten();
+                    let [from, to] = range.map_or(EMPTY, |(a, b)| [a.min(b), a.max(b)]);
+                    let mut across = extent(1 - d, &vec![0.0; n], 1e-9 * (to - from).abs());
+                    let closes = self.dom.period.get(1 - d).copied().flatten().is_some();
+                    if closes && from < to && (across[0] < from || across[1] > to) {
+                        across = [from, to];
+                    }
                     let shift = |along: [f64; 2], o: f64| -> Option<f64> {
                         if o > 0.0 {
                             self.surface.strip_shift_bound(d, along, across, o).ok()
@@ -2348,12 +2458,9 @@ pub fn trim_overhang_within(
     overhang_bound(trim, surface, first, at).is_some_and(|b| b.is_finite() && b <= reach)
 }
 
-fn overhang_bound(trim: &Curve2, surface: &Surface, first: bool, at: f64) -> Option<f64> {
-    use crate::blend::fillet_section::interval::Ivl;
-    use crate::blend::fillet_section::station::Nurbs as Net;
-    use crate::geom::nurbs_enclosure::nurbs_partials_over_box;
-    use crate::nurbs::curve_enclosure::{curve_control_box, curve_derivs_over_centred, NurbsCurve};
-
+/// `trim` as a space curve in the plane z = 0, for the enclosures; `None` for one whose knots
+/// do not fit its control points or with a weight that is not positive.
+fn trim_curve(trim: &Curve2) -> Option<crate::nurbs::curve_enclosure::NurbsCurve> {
     let (u, pw): (_, Vec<f64>) = match trim {
         Curve2::Spline { knots, points } => (
             knots,
@@ -2377,17 +2484,72 @@ fn overhang_bound(trim: &Curve2, surface: &Surface, first: bool, at: f64) -> Opt
     };
     let n = pw.len() / 4;
     let p = u.len().checked_sub(n.checked_add(1)?)?;
-    let (&lo, &hi) = (u.get(p)?, u.get(n)?);
-    if !at.is_finite() || at < lo || at > hi {
-        return None;
-    }
-    let end = if first { lo } else { hi };
-    let curve = NurbsCurve {
+    (p < n).then(|| crate::nurbs::curve_enclosure::NurbsCurve {
         p,
         n,
         u: u.clone(),
         pw,
-    };
+    })
+}
+
+/// The interval that holds no point yet.
+const EMPTY: [f64; 2] = [f64::INFINITY, f64::NEG_INFINITY];
+
+/// An interval that holds coordinate `d` of every point of `trim`, never wider than its control
+/// points', which can lie much farther out than the curve does.
+fn curve_extent(trim: &Curve2, d: usize, fine: f64) -> [f64; 2] {
+    let [lo, hi] = points(trim)
+        .into_iter()
+        .map(|q| at(q, d))
+        .fold(EMPTY, |[a, b], x| [a.min(x), b.max(x)]);
+    // (the enclosures round outwards, so they can pass the control points by a rounding)
+    enclosed_extent(trim, d, fine).map_or([lo, hi], |[a, b]| [a.max(lo), b.min(hi)])
+}
+
+/// [`curve_extent`] by enclosures of the curve's pieces: at each end within `fine` of a point the
+/// curve reaches, unless the halvings run out first (then it is wider, but still holds the
+/// curve). `None` where no enclosure is decided.
+fn enclosed_extent(trim: &Curve2, d: usize, fine: f64) -> Option<[f64; 2]> {
+    use crate::blend::fillet_section::interval::Ivl;
+
+    let curve = trim_curve(trim)?;
+    let (&a, &b) = (curve.u.get(curve.p)?, curve.u.get(curve.n)?);
+    let widen = |[lo, hi]: [f64; 2], x: [f64; 2]| [lo.min(x[0]), hi.max(x[1])];
+    let mut reached = widen([at(eval(trim, a)?, d); 2], [at(eval(trim, b)?, d); 2]);
+    let mut extent = reached;
+    // The curve's pieces still to enclose. One that may leave what the curve is known to reach
+    // is halved, up to this many times in all: the enclosures close in on the curve with the
+    // square of a piece's length, so few are needed.
+    let mut halvings = 256_u32;
+    let mut pieces = vec![[a, b]];
+    while let Some([a, b]) = pieces.pop() {
+        let within = crate::nurbs::curve_enclosure::curve_control_box(&curve, Ivl::new(a, b))?;
+        let x = if d == 0 { within.x } else { within.y };
+        let middle = 0.5 * a + 0.5 * b;
+        let settled = x.lo >= reached[0] - fine && x.hi <= reached[1] + fine;
+        if settled || halvings == 0 || middle <= a || middle >= b {
+            extent = widen(extent, [x.lo, x.hi]);
+            continue;
+        }
+        halvings -= 1;
+        reached = widen(reached, [at(eval(trim, middle)?, d); 2]);
+        pieces.extend([[a, middle], [middle, b]]);
+    }
+    (extent[0].is_finite() && extent[1].is_finite()).then_some(extent)
+}
+
+fn overhang_bound(trim: &Curve2, surface: &Surface, first: bool, at: f64) -> Option<f64> {
+    use crate::blend::fillet_section::interval::Ivl;
+    use crate::blend::fillet_section::station::Nurbs as Net;
+    use crate::geom::nurbs_enclosure::nurbs_partials_over_box;
+    use crate::nurbs::curve_enclosure::{curve_control_box, curve_derivs_over_centred};
+
+    let curve = trim_curve(trim)?;
+    let (&lo, &hi) = (curve.u.get(curve.p)?, curve.u.get(curve.n)?);
+    if !at.is_finite() || at < lo || at > hi {
+        return None;
+    }
+    let end = if first { lo } else { hi };
     // Restricted positive-weight controls enclose excursions between coincident ends.
     let span = curve_control_box(&curve, Ivl::new(end.min(at), end.max(at)))?;
     let anchor = curve_derivs_over_centred(&curve, Ivl::from(at), 0, None).ok()?;

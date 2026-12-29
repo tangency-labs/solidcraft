@@ -12,6 +12,8 @@ use crate::blend::fillet_section::interval::Ivl;
 use crate::error::surface::SurfaceFailure;
 use crate::error::{Failure, Result, SolidError, SM_ERR};
 use crate::geom::axis2_placement::{axes_are_orthonormal, Axis2Placement};
+use crate::geom::certificates::{self, Proof, Rigor};
+use crate::geom::content::{Content, Digest};
 use crate::geom::extent2d::Extent2d;
 use crate::kernel::{CancelToken, Kernel};
 use crate::math::det;
@@ -215,6 +217,46 @@ impl BPoly {
 /// `SM_ERR` without NURB data; those of the Bézier decomposition.
 pub fn lies_on(form: &BSplineSurface, a: &Implicit) -> Result<bool> {
     every_patch_on(form, a, OP)
+}
+
+/// [`lies_on`], its verdict kept in the kernel's certificates ([`Proof::OnImplicit`]): a pure
+/// function of the form's numbers and the equation's, so a form met again is not checked again.
+///
+/// # Errors
+///
+/// Those of [`lies_on`].
+pub fn lies_on_once(k: &Kernel, form: &BSplineSurface, a: &Implicit) -> Result<bool> {
+    let key = certificates::key_of_content(k, Proof::OnImplicit, &[form, a], &[]);
+    let verdict = certificates::proved_once(k, key, Rigor::Proved, || {
+        lies_on(form, a).map(|on| f64::from(u8::from(on)))
+    })?;
+    Ok(verdict == 1.0)
+}
+
+impl Content for Implicit {
+    fn content(&self, d: &mut Digest) -> Option<()> {
+        let (tag, point, direction, numbers) = match *self {
+            Self::Plane { origin, normal } => (0, origin, normal, [0.0; 2]),
+            Self::Cone {
+                origin,
+                axis,
+                radius,
+                tan_angle,
+            } => (1, origin, axis, [radius, tan_angle]),
+            Self::Sphere { centre, radius } => (2, centre, centre, [radius, 0.0]),
+            Self::Torus {
+                centre,
+                axis,
+                major,
+                minor,
+            } => (3, centre, axis, [major, minor]),
+        };
+        d.tag(tag);
+        point.content(d)?;
+        direction.content(d)?;
+        d.f64s(&numbers);
+        Some(())
+    }
 }
 
 /// Not upstream (#30689): whether `form` lies on the conic section `c`, as [`lies_on`] proves it
@@ -3583,7 +3625,7 @@ impl AnalyticSupport {
         })?;
         let form = crate::blend::fillet_section::station::as_b_spline(k, s)?
             .ok_or_else(|| SolidError::invalid_input(OP_CHECK, "the surface has no NURBS form"))?;
-        if !lies_on(&form, &a.implicit())? {
+        if !lies_on_once(k, &form, &a.implicit())? {
             return Err(SolidError::invalid_input(
                 OP_CHECK,
                 "the surface's NURBS form is off its analytic kind",
@@ -3603,7 +3645,7 @@ impl AnalyticSupport {
             return Ok(true);
         };
         match crate::blend::fillet_section::station::as_b_spline(k, s)? {
-            Some(form) => lies_on(&form, &a.implicit()),
+            Some(form) => lies_on_once(k, &form, &a.implicit()),
             None => Ok(true),
         }
     }
@@ -3620,7 +3662,7 @@ impl AnalyticSupport {
         let Some(a) = Self::of(s) else {
             return Ok(false);
         };
-        Ok(lies_on(form, &a.implicit())? && evaluates_as(k, s, form)?)
+        Ok(lies_on_once(k, form, &a.implicit())? && evaluates_as(k, s, form)?)
     }
 
     /// The analytic surface on the NURB `form`: refused unless `form` lies on it
@@ -3652,7 +3694,7 @@ impl AnalyticSupport {
                 "a support's placement is not orthonormal",
             ));
         }
-        let implicit_ok = lies_on(&form, &self.implicit())?;
+        let implicit_ok = lies_on_once(k, &form, &self.implicit())?;
         if let Self::Plane {
             placement,
             uv_scale,
@@ -3726,7 +3768,7 @@ impl AnalyticSupport {
                 "a support's placement is not orthonormal",
             ));
         }
-        if !lies_on(form, &self.implicit())? {
+        if !lies_on_once(k, form, &self.implicit())? {
             return Err(SolidError::invalid_input(
                 OP_BUILD,
                 "a support's analytic kind disagrees with its NURBS form",
@@ -3877,7 +3919,7 @@ impl AnalyticSupport {
         let Some(found) = found else {
             return Ok(None);
         };
-        if !lies_on(form, &turned.implicit())? {
+        if !lies_on_once(k, form, &turned.implicit())? {
             return Ok(None);
         }
         let own = match turned.on_form(k, form, Reading::AboutAxis) {
@@ -5069,6 +5111,71 @@ fn euclidean_net(form: &BSplineSurface) -> Result<(Vec<Vec<Vec3>>, usize, usize)
     ))
 }
 
+/// `form` with its straight direction at degree 1, where it is written at a higher one: a single
+/// span whose homogeneous control points stand evenly between their row's ends, to the rounding of
+/// raising the degree (The NURBS Book, section 5.5), beside a direction of degree 2. The points and
+/// their parameters are the same. `None` where no direction is so written.
+fn with_straight_rulings(form: &BSplineSurface) -> Option<BSplineSurface> {
+    use crate::nurbs::b_spline_surface::SurfParamType::{U, V};
+    use crate::nurbs::math::CPoint;
+    let (nu, nv, cps) = form.control_points().ok()?;
+    let at = |i: usize, j: usize| cps.get(i.checked_mul(nv)?.checked_add(j)?).copied();
+    let plain = |c: CPoint| {
+        let z = if c.z == NOZ { 0.0 } else { c.z };
+        [c.x, c.y, z, if c.w == NOW { 1.0 } else { c.w }]
+    };
+    // the points `first` to `last` over a span of degree `degree`: is `point(i)` at i / degree?
+    let even = |degree: usize, point: &dyn Fn(usize) -> Option<CPoint>| -> Option<bool> {
+        let (first, last) = (plain(point(0)?), plain(point(degree)?));
+        for i in 1..degree {
+            let t = i as f64 / degree as f64;
+            for ((p, a), b) in plain(point(i)?).into_iter().zip(first).zip(last) {
+                let off = (p - (a * (1.0 - t) + b * t)).abs();
+                if off.is_nan() || off > gamma(8) * (a.abs() + b.abs()) {
+                    return Some(false);
+                }
+            }
+        }
+        Some(true)
+    };
+    let every = |rows: usize, degree: usize, point: &dyn Fn(usize, usize) -> Option<CPoint>| {
+        (0..rows).all(|r| even(degree, &|i| point(r, i)) == Some(true))
+    };
+    let (p, q) = (form.degree(U), form.degree(V));
+    let full = |param| -> Option<Vec<f64>> {
+        let (knots, times) = form.knots(param, None).ok()?;
+        let repeated = knots.iter().zip(times);
+        Some(
+            repeated
+                .flat_map(|(t, n)| std::iter::repeat_n(*t, n))
+                .collect(),
+        )
+    };
+    let ends = |knots: &[f64]| {
+        Some([
+            *knots.first()?,
+            *knots.first()?,
+            *knots.last()?,
+            *knots.last()?,
+        ])
+    };
+    let (u, v) = (full(U)?, full(V)?);
+    if q > 1 && nv == q + 1 && p == 2 && every(nu, q, &at) {
+        let net: Vec<Vec<CPoint>> = (0..nu)
+            .map(|i| Some(vec![at(i, 0)?, at(i, q)?]))
+            .collect::<Option<_>>()?;
+        let (n, r) = (nu.checked_sub(1)?, u.len().checked_sub(1)?);
+        return BSplineSurface::from_data(n, 1, p, 1, r, 3, &net, &u, &ends(&v)?).ok();
+    }
+    if p > 1 && nu == p + 1 && q == 2 && every(nv, p, &|j, i| at(i, j)) {
+        let row = |i: usize| (0..nv).map(|j| at(i, j)).collect::<Option<Vec<_>>>();
+        let net = [row(0)?, row(p)?];
+        let (m, s) = (nv.checked_sub(1)?, v.len().checked_sub(1)?);
+        return BSplineSurface::from_data(1, m, 1, q, 3, s, &net, &ends(&u)?, &v).ok();
+    }
+    None
+}
+
 /// The circle of a rational quadratic arc from its control triangle `p0`, `p1`, `p2` (its
 /// ends and its tangents' intersection): its centre and radius together from the endpoint
 /// tangent and the chord, its plane's normal, and the triangle's doubled area, which says how
@@ -5351,6 +5458,57 @@ impl AnalyticSupport {
             major_radius,
             minor_radius: tube.1,
         })
+    }
+
+    /// The cylinder a NURBS form is, read off its control rows alone
+    /// ([`Self::revolved_from_rows`]), its x axis at the form's first corner. The recognisers
+    /// [`Self::derive`] asks first fit circles, which an arc of a few degrees does not fix: a
+    /// wall swept along 3 degrees of a circle of radius 40 is a cylinder to the last bit, and
+    /// they find none there (tangency-labs/solidcraft#38595). `None` where the form has no such
+    /// rows, or does not prove to be that cylinder ([`Self::build`], on the form
+    /// [`with_straight_rulings`] writes: a sweep's walls come at a raised degree).
+    ///
+    /// # Errors
+    ///
+    /// Only an unported path or a stop asked for, from [`Self::build`].
+    pub fn short_arc_cylinder(k: &Kernel, form: &BSplineSurface) -> Result<Option<Surface>> {
+        let straight = with_straight_rulings(form);
+        let form = straight.as_ref().unwrap_or(form);
+        match Self::cylinder_from_rows(form).map(|a| a.build(k, form.copy())) {
+            Some(Ok(cylinder)) => Ok(Some(cylinder)),
+            Some(Err(e)) if e.is_unported_or_cancelled() => Err(e),
+            _ => Ok(None),
+        }
+    }
+
+    /// [`Self::short_arc_cylinder`]'s numbers, not proved.
+    fn cylinder_from_rows(form: &BSplineSurface) -> Option<Self> {
+        let (net, _, _) = euclidean_net(form).ok()?;
+        let first = *net.first()?.first()?;
+        let along_u = *net.last()?.first()? - first;
+        let along_v = *net.first()?.last()? - first;
+        // the generators run one way or the other; read across them no row is an arc
+        [(along_u, along_v), (along_v, along_u)]
+            .into_iter()
+            .find_map(|(generator, across)| {
+                let axis = generator.unitize().ok()?;
+                let x = (across - axis * across.dot(axis)).unitize().ok()?;
+                let nominal = Self::Cylinder {
+                    placement: Axis2Placement::from_stored(first, x, axis.cross(x)),
+                    radius: 1.0,
+                };
+                let read = Self::revolved_from_rows(nominal, true, &net, form)?;
+                let Self::Cylinder { placement, radius } = read else {
+                    return None;
+                };
+                let (origin, axis) = (placement.origin(), placement.z_axis());
+                let radial = first - origin;
+                let x = (radial - axis * radial.dot(axis)).unitize().ok()?;
+                Some(Self::Cylinder {
+                    placement: Axis2Placement::from_stored(origin, x, axis.cross(x)),
+                    radius,
+                })
+            })
     }
 
     /// A cylinder's or cone's numbers read straight off its NURBS form's control structure
@@ -5923,6 +6081,54 @@ mod tests {
             form.into_owned(),
             AnalyticSupport::of(s).unwrap().implicit(),
         )
+    }
+
+    /// The verdict on a form is worked out once and then kept, the same as [`lies_on`]'s:
+    /// another radius, axis or form is another question, and a kernel that keeps no memo asks
+    /// every time (#27356).
+    #[test]
+    fn a_form_met_again_is_not_checked_again() {
+        use crate::geom::certificates::lock;
+        let mut k = Kernel::default();
+        let s = Surface::from(ap::create_cylinder_surface(&k, Point3::ZERO, 50.0, 100.0).unwrap());
+        let (form, own) = form_and_equation(&k, &s);
+        let Implicit::Cone {
+            origin,
+            axis,
+            radius,
+            tan_angle,
+        } = own
+        else {
+            unreachable!("a cylinder's equation is a cone's")
+        };
+        let about = |origin: Vec3, radius: f64| Implicit::Cone {
+            origin,
+            axis,
+            radius,
+            tan_angle,
+        };
+        let wider = about(origin, radius + 1e-6);
+        let beside = about(origin + Vec3::new(1e-6, 0.0, 0.0), radius);
+        let (hits, proofs) = lock(&k).counts();
+        for (n, (equation, on)) in [(own, true), (wider, false), (beside, false)]
+            .into_iter()
+            .enumerate()
+        {
+            let n = n as u64;
+            assert_eq!(lies_on(&form, &equation).unwrap(), on);
+            assert_eq!(lies_on_once(&k, &form, &equation).unwrap(), on);
+            assert_eq!(lock(&k).counts(), (hits + n, proofs + n + 1));
+            assert_eq!(lies_on_once(&k, &form.copy(), &equation).unwrap(), on);
+            assert_eq!(lock(&k).counts(), (hits + n + 1, proofs + n + 1));
+        }
+        let longer =
+            Surface::from(ap::create_cylinder_surface(&k, Point3::ZERO, 50.0, 101.0).unwrap());
+        let (longer, _) = form_and_equation(&k, &longer);
+        assert!(lies_on_once(&k, &longer, &own).unwrap());
+        assert_eq!(lock(&k).counts(), (hits + 3, proofs + 4));
+        k.memoize_curve_caches = false;
+        assert!(lies_on_once(&k, &form, &own).unwrap());
+        assert_eq!(lock(&k).counts(), (hits + 3, proofs + 4));
     }
 
     /// The side bounds' reading and decomposition are bounded before they start. A net of

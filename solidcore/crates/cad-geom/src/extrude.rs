@@ -169,9 +169,10 @@ pub fn wall_probe_stride(count: usize, normal: bool) -> usize {
 }
 
 /// Prefer the side reached by more stations. Only in-plane walls break a tie
-/// by distance to the nearest support.
-pub fn wall_faces_back(normal: bool, front: (usize, f64), back: (usize, f64)) -> bool {
-    back.0 > front.0 || (!normal && back.0 == front.0 && back.1 < front.1)
+/// by distance to the nearest support, and only where that differs by more than
+/// `tol`: a curve midway between two walls must not go by the last digit.
+pub fn wall_faces_back(normal: bool, tol: f64, front: (usize, f64), back: (usize, f64)) -> bool {
+    back.0 > front.0 || (!normal && back.0 == front.0 && back.1 < front.1 - tol)
 }
 
 impl WallFrame {
@@ -340,9 +341,10 @@ mod tests {
         let f = WallFrame::from_path(Plane::XY, &path, true).unwrap();
         assert_eq!((f.middle, f.across), (Vec3::new(1., 2., 0.), -Vec3::X));
         assert!(WallFrame::from_path(Plane::XY, &[Vec2::ZERO; 2], true).is_none());
-        assert!(wall_faces_back(true, (2, 1.), (10, 5.)));
-        assert!(!wall_faces_back(true, (2, 5.), (2, 1.)));
-        assert!(wall_faces_back(false, (2, 5.), (2, 1.)));
+        assert!(wall_faces_back(true, 1e-7, (2, 1.), (10, 5.)));
+        assert!(!wall_faces_back(true, 1e-7, (2, 5.), (2, 1.)));
+        assert!(wall_faces_back(false, 1e-7, (2, 5.), (2, 1.)));
+        assert!(!wall_faces_back(false, 1e-7, (2, 5.), (2, 5. - 1e-9)));
     }
 
     #[test]

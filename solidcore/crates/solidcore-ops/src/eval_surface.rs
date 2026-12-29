@@ -197,6 +197,15 @@ impl ExactSurface {
             .map(|d| d.map(record_vec3))
     }
 
+    /// The partial derivatives of a spline on the side of a knot a face keeps, where the face's
+    /// boundary runs along it in the direction `run`, for a shape read along the tangent `along`
+    /// ([`SurfaceEval::partials_kept`]); `None` elsewhere.
+    pub fn partials_kept(&self, uv: [f64; 2], run: Vec3, along: Vec3) -> Option<Partials> {
+        self.0
+            .partials_kept(uv, vec3(run), vec3(along))
+            .map(|d| record_table(&d))
+    }
+
     /// The parameters of `p`, a point within `accept` of the surface, from `near` when given.
     pub fn project(&self, p: Vec3, near: Option<[f64; 2]>, accept: f64) -> Option<[f64; 2]> {
         self.0.project(vec3(p), near, accept)
@@ -252,11 +261,36 @@ impl ExactSurface {
     }
 }
 
+/// Whether two faces face opposite ways at `p`: whether their normals at the points of their
+/// surfaces nearest `p` lean against each other ([`SurfaceEval::normals_oppose`]). Each
+/// face is its surface and whether it is used along that surface's natural normal. `None` where a
+/// surface has no point for `p` or no normal there (a pole, an apex).
+#[must_use]
+pub fn faces_oppose(p: Vec3, a: (&ExactSurface, bool), b: (&ExactSurface, bool)) -> Option<bool> {
+    let against = a.0 .0.normals_oppose(&b.0 .0, vec3(p))?;
+    Some(against == (a.1 == b.1))
+}
+
+/// The first three derivatives of the parameter line along `direction` at the point of `d`
+/// ([`solidcore::eval::line_derivatives`]).
+#[must_use]
+pub fn line_derivatives(d: &Partials, direction: [f64; 2]) -> Option<[Vec3; 3]> {
+    solidcore::eval::line_derivatives(&solidcore_convert::table(d), direction)
+        .map(|d| d.map(record_vec3))
+}
+
 /// The two principal curvatures `[k1, k2]` (1/mm, `k1 >= k2`) at the point of `d`
 /// ([`solidcore::eval::normal_section::principal_curvatures`]).
 #[must_use]
 pub fn principal_curvatures(d: &Partials) -> Option<[f64; 2]> {
     solidcore::eval::normal_section::principal_curvatures(&solidcore_convert::table(d))
+}
+
+/// The natural unit normal at the point of `d`
+/// ([`solidcore::eval::normal_section::natural_normal`]).
+#[must_use]
+pub fn natural_normal(d: &Partials) -> Option<Vec3> {
+    solidcore::eval::normal_section::natural_normal(&solidcore_convert::table(d)).map(record_vec3)
 }
 
 /// The normal section at the point of `d` with unit normal `normal`, along the unit tangent
@@ -324,6 +358,54 @@ fn extent_of(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The plane z = 0 (normal +z) and the cylinder of radius 10 about the y axis through (0, 0, -10),
+    /// which touches it along the y axis, its normal +z there; used along or
+    /// against their surfaces, and the plane turned over by its axes. A point off both is read at the
+    /// nearest point of each.
+    #[test]
+    fn faces_oppose_by_their_normals_and_the_side_they_are_used_on() {
+        let plane = |v: f64| {
+            ExactSurface::new(&Surface::Plane {
+                origin: [0.0; 3],
+                u_axis: [1.0, 0.0, 0.0],
+                v_axis: [0.0, v, 0.0],
+            })
+            .unwrap()
+        };
+        let (up, down) = (plane(1.0), plane(-1.0));
+        let round = ExactSurface::new(&Surface::Cylinder {
+            frame: solidcore_record::brep::Frame {
+                origin: [0.0, 0.0, -10.0],
+                x_axis: [0.0, 0.0, 1.0],
+                y_axis: [1.0, 0.0, 0.0],
+            },
+            radius: 10.0,
+        })
+        .unwrap();
+        for at in [Vec3::new(0.0, 3.0, 0.0), Vec3::new(0.5, -4.0, 2.0)] {
+            for (a, b, against) in [
+                (&up, &up, false),
+                (&up, &down, true),
+                (&up, &round, false),
+                (&round, &down, true),
+            ] {
+                for (fa, fb) in [(true, true), (true, false), (false, true), (false, false)] {
+                    let want = against != (fa != fb);
+                    assert_eq!(
+                        faces_oppose(at, (a, fa), (b, fb)),
+                        Some(want),
+                        "{at:?} {fa} {fb}"
+                    );
+                    assert_eq!(
+                        faces_oppose(at, (b, fb), (a, fa)),
+                        Some(want),
+                        "{at:?} {fb} {fa}"
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn match_side_prefers_aligned_side_and_refuses_ambiguous_or_perpendicular() {

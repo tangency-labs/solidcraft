@@ -17,11 +17,12 @@ use serde_json::{Value, json};
 
 use super::check::whole;
 use super::config::NameList;
+use super::hole::{blank_or_length, blank_or_length_schema};
 use super::motion::require;
 use super::types::{
-    AngleExpr, AxisDir, CoilAxis, CoilEndCutParam, CoilHeightMeasureParam, CoilSectionParam, CoilSectionPositionParam, DomeShapeParam,
-    EmbossFacePoint, EmbossModeParam, FaceRef, FeatureCommon, IdOrName, LengthExpr, NumberExpr, OperationParam, PlaneParam, Point3, PointExpr3,
-    ProfilesParam, RibDirectionParam, RibOperationParam, SketchRef, StringList, TouchingParam, feature_common, present,
+    AngleExpr, AxisDir, CoilAxis, CoilEndCutParam, CoilHeightMeasureParam, CoilSectionParam, CoilSectionPositionParam, Direction3, DomeShapeParam,
+    EmbossFacePoint, EmbossModeParam, FaceRef, FeatureCommon, GeoRefParam, IdOrName, LengthExpr, NumberExpr, OperationParam, PlaneParam, Point3,
+    PointExpr3, ProfilesParam, RibDirectionParam, RibOperationParam, SketchRef, StringList, TouchingParam, feature_common, present,
 };
 use crate::params::{self, MAX_STRING_LIST};
 
@@ -64,6 +65,32 @@ fn curves_required(schema: &mut Schema) {
     require(schema, "curves");
 }
 
+/// A wall end can follow Extend ends (auto), stay at its sketch endpoint (sketch),
+/// trim along the path (distance) or stop at the nearest support (support).
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum RibEndParam {
+    Auto,
+    Sketch,
+    Distance,
+    Support,
+}
+
+// Limit the wire format to a keyword. Serde also accepts objects for enum variants.
+fn rib_end_mode<'de, D: Deserializer<'de>>(d: D) -> Result<Option<RibEndParam>, D::Error> {
+    let keyword = String::deserialize(d)?;
+    RibEndParam::deserialize(serde::de::value::StringDeserializer::<D::Error>::new(keyword)).map(Some)
+}
+
+/// A unitless vector, or a construction reference whose straightness is checked
+/// against the current model when the feature evaluates.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum RibGrowthParam {
+    Vector(Direction3),
+    Reference(GeoRefParam),
+}
+
 pub(crate) const RIB_PULL_MESSAGE: &str = "`pull` must be X, Y, Z or a non-zero [x, y, z]";
 
 /// Read an axis with the same error message for `pull` as the command.
@@ -94,11 +121,15 @@ pub struct RibParams {
     #[schemars(schema_with = "rib_curves_schema")]
     pub curves: Option<NameList>,
     /// The wall's thickness: across the sketch plane, or across the curves with `direction:
-    /// normal`.
+    /// normal`, or perpendicular to the wall with `direction: custom`.
     pub thickness: LengthExpr,
     /// How far the wall grows. Default: until it meets the part.
     #[serde(default)]
     pub depth: Option<LengthExpr>,
+    /// Root fillet radius where the sides meet the part. Leave blank or set to zero for sharp roots.
+    #[serde(default, deserialize_with = "blank_or_length")]
+    #[schemars(schema_with = "blank_or_length_schema")]
+    pub fillet: Option<LengthExpr>,
     /// Angle on each wall face. Positive narrows the wall along the pull. Default: zero.
     #[serde(default)]
     pub draft: Option<AngleExpr>,
@@ -111,10 +142,32 @@ pub struct RibParams {
     pub flip: Option<bool>,
     #[serde(default)]
     pub direction: Option<RibDirectionParam>,
+    /// Required for custom growth. A nonzero [x,y,z] vector, {axis: name},
+    /// {edge: [x,y,z]} on a straight edge, or {sketch, curve} naming a line.
+    /// A rib takes one straight line and a web takes one or more.
+    #[serde(default)]
+    #[schemars(with = "RibGrowthParam")]
+    pub growth: Option<RibGrowthParam>,
     /// True: the curves' open ends run on in their own direction until they meet the part, so
     /// the wall reaches the face beyond them. Default: false.
     #[serde(default)]
     pub extend: Option<bool>,
+    /// Start of the chain (each Web curve). Default: auto.
+    #[serde(default, deserialize_with = "rib_end_mode")]
+    #[schemars(with = "RibEndParam")]
+    pub start_mode: Option<RibEndParam>,
+    /// Distance mode trims inward (negative extends). Support mode takes a nonnegative gap, default zero.
+    #[serde(default, deserialize_with = "blank_or_length")]
+    #[schemars(schema_with = "blank_or_length_schema")]
+    pub start_offset: Option<LengthExpr>,
+    /// End of the chain (each Web curve). Default: auto.
+    #[serde(default, deserialize_with = "rib_end_mode")]
+    #[schemars(with = "RibEndParam")]
+    pub end_mode: Option<RibEndParam>,
+    /// Distance mode trims inward (negative extends). Support mode takes a nonnegative gap, default zero.
+    #[serde(default, deserialize_with = "blank_or_length")]
+    #[schemars(schema_with = "blank_or_length_schema")]
+    pub end_offset: Option<LengthExpr>,
     /// Default true: across the plane, the wall's side along its curves follows them exactly,
     /// one face per spline or ellipse (and the far side too with a depth the part does not cut
     /// short). False: both sides follow samples of the curves, as ribs saved before it keep.

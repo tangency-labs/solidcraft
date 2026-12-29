@@ -254,6 +254,70 @@ fn an_old_file_of_the_users_is_kept() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A portable zip with these files in it, as releases have them.
+fn portable_zip(path: &Path, files: &[(&str, &[u8])]) {
+    let mut z = zip::ZipWriter::new(std::fs::File::create(path).unwrap());
+    for (name, bytes) in files {
+        z.start_file(format!("solidcraft-9.9.9-windows-x64-portable/{name}"), zip::write::SimpleFileOptions::default()).unwrap();
+        z.write_all(bytes).unwrap();
+    }
+    z.finish().unwrap();
+}
+
+/// When the second program of a portable update can't be replaced, the first is put back: never a
+/// new app beside an old CLI, and no part of the update is left.
+#[test]
+fn a_portable_update_that_stops_halfway_is_undone() {
+    let dir = scratch("halfway");
+    let exe = dir.join("solidcraft.exe");
+    std::fs::write(&exe, b"old app").unwrap();
+    std::fs::write(dir.join("solidcraft-cli.exe"), b"old cli").unwrap();
+    // A file that is no record stops the CLI's replacement.
+    let block = dir.join("solidcraft-cli.exe.update-old");
+    std::fs::write(&block, b"mine").unwrap();
+    let zip = dir.join("package.zip");
+    let update = || {
+        portable_zip(&zip, &[("solidcraft.exe", b"new app"), ("solidcraft-cli.exe", b"new cli")]);
+        apply(&Method::PortableZip(exe.clone()), &zip)
+    };
+    let error = update().unwrap_err();
+    assert!(error.contains("solidcraft-cli.exe"), "{error}");
+    assert_eq!(names(&dir), ["solidcraft-cli.exe", "solidcraft-cli.exe.update-old", "solidcraft.exe"]);
+    assert_eq!(std::fs::read(&exe).unwrap(), b"old app");
+    assert_eq!(std::fs::read(dir.join("solidcraft-cli.exe")).unwrap(), b"old cli");
+    // Without what stopped it, the same update goes through.
+    std::fs::remove_file(&block).unwrap();
+    assert_eq!(update().unwrap(), Outcome::Restart(exe.clone()));
+    assert_eq!(names(&dir), ["solidcraft-cli.exe", "solidcraft.exe"]);
+    assert_eq!(std::fs::read(&exe).unwrap(), b"new app");
+    assert_eq!(std::fs::read(dir.join("solidcraft-cli.exe")).unwrap(), b"new cli");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The same while the app runs, as it does when it updates itself: Windows lets the running file
+/// take its name back.
+#[cfg(windows)]
+#[test]
+fn a_halfway_portable_update_is_undone_while_the_app_runs() {
+    let dir = scratch("halfway-running");
+    let exe = dir.join("solidcraft.exe");
+    let cmd = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32").join("cmd.exe");
+    std::fs::copy(&cmd, &exe).unwrap();
+    std::fs::write(dir.join("solidcraft-cli.exe"), b"old cli").unwrap();
+    std::fs::write(dir.join("solidcraft-cli.exe.update-old"), b"mine").unwrap();
+    let mut running = std::process::Command::new(&exe).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::null()).spawn().unwrap();
+    let zip = dir.join("package.zip");
+    portable_zip(&zip, &[("solidcraft.exe", b"new app"), ("solidcraft-cli.exe", b"new cli")]);
+    let result = apply(&Method::PortableZip(exe.clone()), &zip);
+    let (left, app) = (names(&dir), std::fs::read(&exe).unwrap());
+    running.kill().unwrap();
+    running.wait().unwrap();
+    assert!(result.is_err());
+    assert_eq!(left, ["solidcraft-cli.exe", "solidcraft-cli.exe.update-old", "solidcraft.exe"]);
+    assert_eq!(app, std::fs::read(&cmd).unwrap());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A program moved aside with nothing in its place is the last copy: it stays until an update has
 /// put a program there.
 #[test]
@@ -559,11 +623,12 @@ fn windows_installer_is_followed_by_the_new_version() {
     let args =
         vec!["/i".to_string(), r"C:\Users\a b\Temp\solidcraft-update\x.msi".to_string(), "/passive".to_string(), "REBOOT=ReallySuppress".to_string()];
     let result = Path::new(r"C:\Users\a b\Temp\solidcraft-update-result.txt");
-    let (program, out) = relaunch_after(Path::new("msiexec"), &args, Path::new(r"C:\Program Files\SolidCraft\it's.exe"), result);
+    let (program, out) = relaunch_after(Path::new("msiexec"), &args, Path::new(r"C:\Program Files\SolidCraft\it's.exe"), result, 4321);
     assert_eq!(program, PathBuf::from("powershell"));
     assert_eq!(
         out.last().unwrap(),
         &concat!(
+            "Wait-Process -Id 4321 -ErrorAction SilentlyContinue; ",
             r#"$p = Start-Process -FilePath 'msiexec' -ArgumentList '/i','"C:\Users\a b\Temp\solidcraft-update\x.msi"','/passive','REBOOT=ReallySuppress' -Wait -PassThru; "#,
             r"Set-Content -LiteralPath 'C:\Users\a b\Temp\solidcraft-update-result.txt' -Value ('{0} {1}' -f $p.ExitCode, (Get-Item -LiteralPath 'C:\Program Files\SolidCraft\it''s.exe').LastWriteTimeUtc.Ticks); ",
             r"Start-Process -FilePath 'C:\Program Files\SolidCraft\it''s.exe'"
@@ -582,7 +647,7 @@ fn windows_passive_update_always_suppresses_system_reboot() {
     assert_eq!(&args[0..3], ["/i", pkg.to_str().unwrap(), "/passive"]);
     assert!(args.iter().any(|arg| arg == "REBOOT=ReallySuppress"));
     assert_eq!(args.iter().filter(|arg| arg.starts_with("REBOOT=")).count(), 1);
-    let (_, command) = relaunch_after(&program, &args, Path::new(r"C:\Program Files\SolidCraft\solidcraft.exe"), Path::new("r.txt"));
+    let (_, command) = relaunch_after(&program, &args, Path::new(r"C:\Program Files\SolidCraft\solidcraft.exe"), Path::new("r.txt"), 1);
     assert!(command.last().unwrap().contains("'REBOOT=ReallySuppress'"), "suppression survives the PowerShell relaunch");
 }
 
@@ -592,7 +657,7 @@ fn windows_passive_update_always_suppresses_system_reboot() {
 #[test]
 fn the_windows_relaunch_keeps_the_installers_exit_code_for_the_next_start() {
     let args = vec!["/i".to_string(), "x.msi".to_string()];
-    let (_, out) = relaunch_after(Path::new("msiexec"), &args, Path::new(r"C:\S\solidcraft.exe"), Path::new(r"C:\T\result.txt"));
+    let (_, out) = relaunch_after(Path::new("msiexec"), &args, Path::new(r"C:\S\solidcraft.exe"), Path::new(r"C:\T\result.txt"), 1);
     let script = out.last().unwrap();
     let wait = script.find("-Wait -PassThru").expect("the installer's process is kept to read its exit code");
     let keep = script
