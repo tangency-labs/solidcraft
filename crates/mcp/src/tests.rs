@@ -6115,7 +6115,9 @@ fn batch_reports_timings_and_profile() {
 /// A fake app on a loopback port that answers every request line with `answer(request)`. The
 /// shared state counts connections and records each request's method and command.
 #[allow(clippy::type_complexity)]
-fn scripted_app(answer: impl Fn(&Value) -> Value + Send + Sync + 'static) -> (String, std::sync::Arc<std::sync::Mutex<(usize, Vec<String>)>>) {
+pub(crate) fn scripted_app(
+    answer: impl Fn(&Value) -> Value + Send + Sync + 'static,
+) -> (String, std::sync::Arc<std::sync::Mutex<(usize, Vec<String>)>>) {
     use std::io::{BufRead, Write};
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap().to_string();
@@ -6150,12 +6152,12 @@ fn scripted_app(answer: impl Fn(&Value) -> Value + Send + Sync + 'static) -> (St
     (addr, seen)
 }
 
-fn quick_waits(pending_ms: u64, settle_ms: u64) -> crate::backend::Waits {
+pub(crate) fn quick_waits(pending_ms: u64, settle_ms: u64) -> crate::backend::Waits {
     use std::time::Duration;
     crate::backend::Waits { pending: Duration::from_millis(pending_ms), settle: Duration::from_millis(settle_ms), poll: Duration::from_millis(5) }
 }
 
-fn running() -> Value {
+pub(crate) fn running() -> Value {
     json!({"ok": false, "running": true, "error": "timeout: still running in the app"})
 }
 

@@ -512,7 +512,19 @@ impl<T: Tools> Server<T> {
                 }
                 let value = self.handle_value(job.value);
                 let reply = match job.session_id {
-                    None => initialized(shared, value),
+                    None => {
+                        let reply = initialized(shared, value);
+                        // Known to the tools before its client reads the id: what another client
+                        // does before this one's first call is news to it.
+                        if let DispatchReply::Message(_, Some(id)) = &reply {
+                            {
+                                let store = shared.sessions();
+                                self.tools().keep_sessions(&|id| store.sessions.contains_key(id));
+                            }
+                            self.tools().set_session(id);
+                        }
+                        reply
+                    }
                     id => DispatchReply::Message(value, id),
                 };
                 let _ = job.reply_tx.send(reply);
@@ -1773,6 +1785,57 @@ mod tests {
         assert_eq!(status(&second), 404, "the session unused the longest gave its seat");
         assert_eq!((status(&first), status(&third)), (200, 200), "the other sessions go on");
 
+        stop.stop();
+        handle.join().unwrap().unwrap();
+    }
+
+    /// Tools that clients share are told of a session when it opens, before its client has the id,
+    /// and which sessions are still there: one that has ended is dropped, one that is only quiet
+    /// is not (#31720).
+    #[test]
+    fn shared_tools_know_the_open_sessions() {
+        #[derive(Clone, Default)]
+        struct Known(Arc<Mutex<Vec<String>>>);
+        impl Tools for Known {
+            fn instructions(&self) -> String {
+                String::new()
+            }
+            fn list(&mut self) -> Vec<Value> {
+                Vec::new()
+            }
+            fn call(&mut self, _: &str, _: &Value) -> Value {
+                text_result("", false)
+            }
+            fn set_session(&mut self, session: &str) {
+                let mut known = self.0.lock().unwrap();
+                if !known.iter().any(|id| id == session) {
+                    known.push(session.into());
+                }
+            }
+            fn keep_sessions(&mut self, open: &dyn Fn(&str) -> bool) {
+                self.0.lock().unwrap().retain(|id| open(id));
+            }
+        }
+        let token = "shared-tools-token-0123456789abcdef";
+        let config = HttpConfig::new(token);
+        let listener = bind_loopback(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = HttpStop::new(addr, Arc::clone(&config.shutdown));
+        let known = Known::default();
+        let tools = known.clone();
+        let handle = std::thread::spawn(move || {
+            let info = Info { name: "known", title: "Known", version: "1.0.0", max_line: 1 << 16 };
+            Server::new(info, tools).serve_http_listener(listener, config)
+        });
+        let init = json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}});
+        let open = || post_json(addr, Some(token), None, &init).header("mcp-session-id").unwrap().to_string();
+        let (quiet, ended) = (open(), open());
+        assert_eq!(*known.0.lock().unwrap(), [quiet.clone(), ended.clone()]);
+        let del =
+            format!("DELETE /mcp HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\nMcp-Session-Id: {ended}\r\nConnection: close\r\n\r\n");
+        assert_eq!(send_raw(addr, del.as_bytes()).status, 204);
+        let new = open();
+        assert_eq!(*known.0.lock().unwrap(), [quiet, new]);
         stop.stop();
         handle.join().unwrap().unwrap();
     }

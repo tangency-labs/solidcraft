@@ -703,6 +703,16 @@ struct Agent {
 }
 
 impl Agent {
+    /// Whether the reply to a read is about the design the clients share, not one of another tab
+    /// that `document` names.
+    fn shows_current(&mut self, args: &Value, result: &Value) -> bool {
+        args.get("document").is_none_or(Value::is_null)
+            || self.backend.in_process()
+            || self.backend.design_state().is_some_and(|now| {
+                args["document"] == now.document_id.as_str() || document_id_from_tool_result(result).is_some_and(|id| id == now.document_id)
+            })
+    }
+
     fn result_says(result: &Value, what: &str) -> bool {
         result["content"].as_array().is_some_and(|c| c.iter().any(|t| t["text"].as_str().is_some_and(|t| t.contains(what))))
     }
@@ -920,6 +930,10 @@ impl Tools for Agent {
         self.shared.set_client(session);
     }
 
+    fn keep_sessions(&mut self, open: &dyn Fn(&str) -> bool) {
+        self.shared.keep_clients(open);
+    }
+
     fn call(&mut self, name: &str, args: &Value) -> Value {
         self.call_with_progress(name, args, None)
     }
@@ -1031,13 +1045,20 @@ impl Tools for Agent {
             content.push(json!({"type": "text", "text": note}));
         }
         if may_change {
-            if self.shared.after(self.backend.as_mut(), before)
+            // The bridge doesn't say which file the app saves to: a save that names one counts.
+            let saved = !self.backend.in_process()
+                && result["isError"] != true
+                && !dry_run_batch
+                && args.get("document").is_none_or(Value::is_null)
+                && !design_files(name, args).is_empty();
+            let running = Self::result_says(&result, crate::backend::STILL_RUNNING);
+            if self.shared.after(self.backend.as_mut(), before, running, saved)
                 && let Some(content) = result.get_mut("content").and_then(Value::as_array_mut)
             {
                 content.push(json!({"type": "text", "text": crate::shared_design::NOTE}));
             }
-        } else if result["isError"] != true && crate::shared_design::reads_design(name, args) {
-            self.shared.read();
+        } else if result["isError"] != true && crate::shared_design::reads_design(name, args) && self.shows_current(args, &result) {
+            self.shared.read(self.backend.as_mut());
         }
         // This client's design under the id it has now.
         let own_now = self.own_document.as_ref().filter(|_| on_own).map(|own| json!(own));
@@ -1101,7 +1122,7 @@ impl Tools for Agent {
             "solidcraft://design" => {
                 let read = self.backend.call("document.inspect", json!({"measure": true}));
                 if read.is_ok() {
-                    self.shared.read();
+                    self.shared.read(self.backend.as_mut());
                 }
                 Some(read.map(|v| Contents::json(&v)))
             }
