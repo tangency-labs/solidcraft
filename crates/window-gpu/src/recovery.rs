@@ -308,6 +308,53 @@ mod tests {
         assert!(crate::painter::upload_buffers(&mut renderer, &device, &queue, &mut encoder, &primitives, &screen).is_none());
     }
 
+    /// #42766: a buffer of the UI that couldn't be made larger (here past the device's limit, for a
+    /// user when graphics memory runs out) stays unusable, and the renderer doesn't make it again:
+    /// the smallest frame fails too, on a device that isn't lost. It is given up then, so its lost
+    /// callback tells the app, which asks for a new one. Needs a graphics adapter; skipped without.
+    #[test]
+    fn a_device_whose_ui_buffers_cannot_grow_is_given_up() {
+        use crate::wgpu;
+        use egui::epaint::{ClippedPrimitive, Mesh, Primitive, Rect, pos2};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let instance = wgpu::Instance::default();
+        let Ok(adapter) = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())) else {
+            eprintln!("no graphics adapter: skipped");
+            return;
+        };
+        // Room for the renderer's first vertex buffer (20 KiB) and for what the frame below needs,
+        // not for the doubled buffer it asks for.
+        let limits = wgpu::Limits { max_buffer_size: 30_000, ..wgpu::Limits::downlevel_defaults() };
+        let descriptor = wgpu::DeviceDescriptor { required_limits: limits, ..Default::default() };
+        let (device, queue) = match pollster::block_on(adapter.request_device(&descriptor)) {
+            Ok(made) => made,
+            Err(e) => {
+                eprintln!("no graphics device: skipped ({e})");
+                return;
+            }
+        };
+        device.on_uncaptured_error(Arc::new(|e: wgpu::Error| eprintln!("GPU: {e}")));
+        let lost = Arc::new(AtomicBool::new(false));
+        let seen = Arc::clone(&lost);
+        device.set_device_lost_callback(move |_, _| seen.store(true, Ordering::Release));
+        let mut renderer = egui_wgpu::Renderer::new(&device, wgpu::TextureFormat::Rgba8Unorm, egui_wgpu::RendererOptions::default());
+        let mut mesh = Mesh::default();
+        mesh.add_colored_rect(Rect::from_min_max(pos2(0.0, 0.0), pos2(10.0, 10.0)), Color32::RED);
+        let frame = |rects: usize| vec![ClippedPrimitive { clip_rect: Rect::EVERYTHING, primitive: Primitive::Mesh(mesh.clone()) }; rects];
+        let screen = egui_wgpu::ScreenDescriptor { size_in_pixels: [64, 64], pixels_per_point: 1.0 };
+        let mut upload = |rects: usize| {
+            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+            crate::painter::upload_buffers(&mut renderer, &device, &queue, &mut encoder, &frame(rects), &screen).is_some()
+        };
+        assert!(upload(4), "a small frame uploads");
+        assert!(!lost.load(Ordering::Acquire));
+        // 300 rectangles: 24,000 bytes of vertices, for which 40,960 are asked.
+        assert!(!upload(300), "the larger buffer is refused");
+        assert!(!upload(4), "and the small frame fails from then on");
+        assert!(lost.load(Ordering::Acquire), "the app is told, so it makes a new device");
+        eprintln!("ran on {:?}", adapter.get_info().name);
+    }
+
     /// #27752: the thread that releases a lost device polls it first. wgpu panics where that poll
     /// fails with the device lost (Vulkan on Mesa), which ended the thread before it released the
     /// rest, so no new device was made and the app closed. The panic is survived and the release

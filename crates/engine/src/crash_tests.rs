@@ -1273,6 +1273,16 @@ fn a_lost_graphics_device_met_inside_wgpu_is_not_a_crash() {
     assert!(!graphics_device_lost("called `Result::unwrap()` on an `Err` value: OutOfMemory", linux, None));
     assert!(!graphics_device_lost("Error in Queue::submit: Validation Error", linux, None));
     assert!(!graphics_device_lost(lost, "/home/runner/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/wgpu-30.0.1/src/api/queue.rs:1", None));
+    // egui-wgpu's panic when a frame of the UI gets no staging buffer, which the window's painter
+    // catches (`window-gpu`'s `upload_buffers`) on the thread that draws the windows (#42766).
+    let refused = "Failed to create staging buffer for index data. Index count: 140949. Required index buffer size: 563796. Actual size 1126536 and capacity: 1126536 (bytes)";
+    let vendored = r"vendor\egui\crates\egui-wgpu\src\renderer.rs:1095";
+    let main = Some("main");
+    assert!(graphics_device_lost(refused, vendored, main));
+    assert!(graphics_device_lost(&refused.replace("index", "vertex"), "vendor/egui/crates/egui-wgpu/src/renderer.rs:1142", main));
+    assert!(!graphics_device_lost(refused, vendored, Some("picture")), "a thread that doesn't survive it");
+    assert!(!graphics_device_lost(refused, "crates/viewport-gpu/src/view.rs:10", main), "not inside egui-wgpu");
+    assert!(!graphics_device_lost("index out of bounds", vendored, main), "another panic there");
     // wgpu's panic for a lost device's poll, on the thread that releases it and survives it
     // (#27752). The same panic on another thread (a frame, a plugin screen's poll) ends the app
     // and is still a crash, as are wgpu's other fatal errors.
