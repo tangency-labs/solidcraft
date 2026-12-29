@@ -2473,7 +2473,7 @@ enum Turns {
 /// [`island_loops`], found again with [`Turns::ByPieces`] where that brings an area back (#38165),
 /// and without the curves drawn a second time a hair off the first ([`Drawings`], #38512) where
 /// that does, or leaves the same area without the crumbs between the two drawings. Regions found
-/// whole at first stay as they are.
+/// whole at first stay as they are, and none found at first are run together ([`keeps_areas`]).
 fn island_drawn_once(sk: &Sketch, curves: &[usize], max_edges: usize) -> Island {
     let all = island_loops(sk, curves, max_edges, Turns::ByCurves);
     let free_form = |ci: &&usize| {
@@ -2495,15 +2495,30 @@ fn island_drawn_once(sk: &Sketch, curves: &[usize], max_edges: usize) -> Island 
     let better = by_pieces.filter(|b| !b.incomplete && area(b) > area(&all) + strip(b));
     let all = better.unwrap_or(all);
     let Some(mut drawings) = Drawings::new(sk, curves, only_crumbs) else { return all };
-    let found = [LeaveOut::Crossing, LeaveOut::Any].into_iter().find_map(|leave_out| {
-        let one = island_loops(sk, &drawings.once(leave_out)?, max_edges, Turns::ByPieces);
-        let strip = strip(&one);
-        let found_again = area(&one) > area(&all) + strip;
-        let without_crumbs = leave_out == LeaveOut::Crossing && one.loops.len() < all.loops.len() && area(&one) >= area(&all) - strip;
+    let search = |curves: &[usize]| island_loops(sk, curves, max_edges, Turns::ByPieces);
+    let better = |one: &Island, leave_out: LeaveOut| {
+        let strip = strip(one);
+        let found_again = area(one) > area(&all) + strip;
+        let without_crumbs = leave_out == LeaveOut::Crossing && one.loops.len() < all.loops.len() && area(one) >= area(&all) - strip;
         // A loop that goes from one drawing over to the other crosses itself: its body is a crumb.
         let whole_again =
-            leave_out == LeaveOut::Crossing && one.whole && !all.whole && one.loops.len() <= all.loops.len() && area(&one) >= area(&all) - strip;
-        (!one.incomplete && (found_again || without_crumbs || whole_again)).then_some(one)
+            leave_out == LeaveOut::Crossing && one.whole && !all.whole && one.loops.len() <= all.loops.len() && area(one) >= area(&all) - strip;
+        !one.incomplete && (found_again || without_crumbs || whole_again) && keeps_areas(&all, one, crumb)
+    };
+    let found = [LeaveOut::Crossing, LeaveOut::Any].into_iter().find_map(|leave_out| {
+        let once = drawings.once(leave_out)?;
+        // With every corner closed: what it finds apart is not run together through a corner, also
+        // where the search with all curves found neither area.
+        let closed = drawings.once_closed(leave_out).filter(|curves| *curves != once).map(|curves| search(&curves));
+        let one = search(&once);
+        if better(&one, leave_out) && closed.as_ref().is_none_or(|closed| closed.incomplete || keeps_areas(closed, &one, crumb)) {
+            // The drawings hold which curves the last call left out.
+            drawings.once(leave_out)?;
+            return Some(one);
+        }
+        let closed = closed.filter(|closed| better(closed, leave_out))?;
+        drawings.once_closed(leave_out)?;
+        Some(closed)
     });
     let Some(mut one) = found else { return all };
     // A pick saved with the names of the second drawing's curves still finds its area.
@@ -2521,6 +2536,54 @@ fn island_drawn_once(sk: &Sketch, curves: &[usize], max_edges: usize) -> Island 
         }
     }
     one
+}
+
+/// Whether each area of `all`, but for a `crumb`, is in `one`, a search without curves drawn twice,
+/// as an area of its own and no larger than the strip between two drawings makes it. A curve that
+/// stays can end short of the first drawing, at the middle of the second one or beside a gap in it:
+/// the areas on its two sides run together there, or one outside the outline is open (#42633). An
+/// area may be smaller in `one`: `all` can have run two together itself. Areas are measured without
+/// the loops in them: one that touches a corner of the outline can be a part of it in one search
+/// and a loop inside it in the other. A loop drawn twice in one place is around no area of its own
+/// the second time.
+fn keeps_areas(all: &Island, one: &Island, crumb: impl Fn(&IslandLoop) -> bool) -> bool {
+    let strip = |l: &IslandLoop| l.lp.segs.iter().map(Seg2::length).sum::<f64>() * APART;
+    let before = areas_of(all, &crumb);
+    let after = areas_of(one, &crumb);
+    let mut taken = HashSet::new();
+    before.iter().filter(|a| a.size > strip(a.around)).all(|a| {
+        let now = after.iter().enumerate().find(|(_, b)| holds(b.around, a.at));
+        now.is_some_and(|(k, b)| taken.insert(k) && b.size <= a.size + strip(b.around))
+    })
+}
+
+/// A loop as the area between it and the loops in it, for [`keeps_areas`].
+struct LoopArea<'a> {
+    around: &'a IslandLoop,
+    /// A point of the area.
+    at: Vec2,
+    size: f64,
+}
+
+fn holds(l: &IslandLoop, p: Vec2) -> bool {
+    l.bounds.contains(p) && l.poly.contains(p)
+}
+
+/// The areas of `island`, but for each `crumb`, the smallest loop first: the first one that holds a
+/// point is the one the point is in.
+fn areas_of<'a>(island: &'a Island, crumb: impl Fn(&IslandLoop) -> bool) -> Vec<LoopArea<'a>> {
+    let mut loops: Vec<&IslandLoop> = island.loops.iter().filter(|l| !crumb(l)).collect();
+    loops.sort_by(|a, b| a.area.total_cmp(&b.area));
+    let mut areas: Vec<LoopArea<'a>> = Vec::with_capacity(loops.len());
+    for around in loops {
+        let inside: Vec<&LoopArea> = areas.iter().filter(|a| holds(around, a.at)).collect();
+        // The sizes of all the areas in a loop add up to the loops right inside it.
+        let size = around.area - inside.iter().map(|a| a.size).sum::<f64>();
+        let holes = inside.iter().map(|a| a.around.lp.clone()).collect();
+        let at = Region2 { outer: around.lp.clone(), holes }.interior_point();
+        areas.push(LoopArea { around, at, size });
+    }
+    areas
 }
 
 /// One island's closed loops, and whether its search was cut short.
