@@ -567,6 +567,13 @@ impl KeptIndex {
         self.kept.iter().map(|(_, shared)| shared.heap_bytes()).fold(0, usize::saturating_add)
     }
 
+    /// Asked later: the bytes of what is kept here now that anything still holds.
+    #[cfg(test)]
+    pub(crate) fn watch(&self) -> impl Fn() -> usize + use<> {
+        let kept: Vec<_> = self.kept.iter().map(|(_, shared)| (Arc::downgrade(shared), shared.heap_bytes())).collect();
+        move || kept.iter().filter(|(shared, _)| shared.strong_count() > 0).map(|(_, bytes)| *bytes).sum()
+    }
+
     /// Lets go of what was made of the first meshes until what is kept holds at most `most` bytes.
     pub(crate) fn trim(&mut self, most: usize) {
         let mut bytes = self.bytes();

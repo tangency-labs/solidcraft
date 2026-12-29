@@ -1230,6 +1230,30 @@ mod tests {
         assert!(prepared.holds_meshes());
     }
 
+    /// What a sheet lets go of is really gone. A view drawn from the mesh keeps its index and its meshes; the sheet
+    /// may then keep only what its other stores hold, so just these two go, and nothing else may hold them on.
+    #[test]
+    fn what_a_sheet_no_longer_counts_is_held_by_nothing() {
+        use exact::KeptKind;
+        let mut s = Session::default();
+        run(&mut s, "solid.box", serde_json::json!({"length": 100, "width": 50, "height": 20, "body_name": "Block"}));
+        let (set, frame, request) = asked(&s, solidcraft_geom::drawing_view::NamedView::IsoFrontRight, false);
+        let budget = hlr::Options { max_tracks: 1, ..exact::options() };
+        let mut prepared = PreparedBodies::default();
+        let drawn = lines_with(&s, &set, &frame, &request, &budget, &mut prepared, "test").unwrap();
+        assert_eq!(drawn.made.provenance(), "mesh_projection");
+        drop(drawn);
+        let counted = |prepared: &PreparedBodies| KeptKind::ALL.map(|kind| prepared.kept_bytes(kind));
+        let [index, meshes, bodies, found] = counted(&prepared);
+        assert!(index > 0 && meshes > 0, "the test needs an index and meshes: {index}, {meshes}");
+        let still_held = prepared.watch_meshes();
+        let (bytes, count) = still_held();
+        assert!(bytes > 0 && count > 0, "the test needs them held before: {bytes} bytes, {count} meshes");
+        let prepared = crate::drawing_scene::kept_within(prepared, bodies + found);
+        assert_eq!(counted(&prepared), [0, 0, bodies, found], "the sheet lets go of the index and the meshes alone");
+        assert_eq!(still_held(), (0, 0), "the bytes of the index and the meshes still held");
+    }
+
     #[test]
     fn mesh_intervals_require_the_same_model_view_and_sampling() {
         use solidcraft_geom::drawing_view::NamedView::{Front, IsoFrontRight};

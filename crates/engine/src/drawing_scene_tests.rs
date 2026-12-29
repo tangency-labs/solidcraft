@@ -5358,6 +5358,174 @@ fn a_sheet_keeps_within_its_bytes_the_oldest_section_going_first() {
     assert_eq!(read(&mut s), first, "a sheet read after it let go of everything is the same");
 }
 
+/// The bytes `prepared` keeps, all kinds together.
+fn store_bytes(prepared: &PreparedBodies) -> usize {
+    KeptKind::ALL.iter().map(|kind| prepared.kept_bytes(*kind)).sum()
+}
+
+/// The bytes the stores of `cache` keep, the design's and the sections'.
+fn stores_bytes(cache: &Cache) -> usize {
+    let sections = cache.section_prepared.recent.iter().map(|(_, section)| store_bytes(&section.prepared));
+    sections.chain(cache.prepared.as_deref().map(store_bytes)).sum()
+}
+
+/// The bytes of the design's prepared bodies that a view's job hands back.
+fn handed_back(done: &Done) -> usize {
+    let Worked::View(done) = &done.0 else { panic!("a view's job") };
+    done.prepared.as_deref().map_or(0, store_bytes)
+}
+
+/// The sheet of [`front_and_top`] with a right view too, which may keep nothing once it is drawn, read once.
+fn three_views_that_keep_nothing() -> (Session, u64, [u64; 3]) {
+    let (mut s, sheet, [front, top]) = front_and_top();
+    let made = run(&mut s, "drawing.view.projected", json!({"parent": ids::encode(front), "side": "right"}));
+    let right = ids::decode(made["view"].as_str().unwrap()).unwrap();
+    extract(&mut s, sheet).unwrap();
+    s.drawing_scenes.most = Some(0);
+    (s, sheet, [front, top, right])
+}
+
+/// The bodies each view of `views` prepared, as the sheet last read shows it.
+fn prepared_by(s: &mut Session, sheet: u64, views: &[u64]) -> Vec<usize> {
+    let shown = extract(s, sheet).unwrap();
+    let of = |id: u64| shown.views.iter().find(|view| view.view == id).and_then(|view| view.stats).expect("drawn").prepared;
+    views.iter().map(|id| of(*id)).collect()
+}
+
+/// A sheet over its limit prepares each body once all the same: the bodies stay while a view waits for
+/// them. The last view's job lets go of what is over the limit before it hands them back, so nothing
+/// is left to let go of on the window's thread.
+#[test]
+fn a_sheet_over_its_limit_keeps_its_bodies_until_its_last_view() {
+    let (mut s, sheet, _) = three_views_that_keep_nothing();
+    let (mut order, mut handed) = (Vec::new(), Vec::new());
+    while let Some(job) = begin(&mut s) {
+        order.push(job.view().expect("a view's job"));
+        let done = job.run();
+        handed.push(handed_back(&done));
+        assert!(finish(&mut s, done));
+    }
+    assert_eq!(prepared_by(&mut s, sheet, &order), [1, 0, 0], "the first view drawn prepares the block for all");
+    assert!(handed.len() == 3 && handed[0] > 0 && handed[1] > 0, "the bodies are lent on: {handed:?}");
+    assert_eq!(handed[2], 0, "the last job lets go of them itself");
+    assert_eq!(stores_bytes(&s.drawing_scenes), 0);
+    assert_eq!(bytes(&extract(&mut s, sheet).unwrap().scene), bytes(&built(&s, sheet).scene));
+}
+
+/// A command that puts a section in the sheet's stores while views wait lets go of no body they wait for.
+#[test]
+fn a_section_added_while_views_wait_leaves_them_the_bodies() {
+    let (mut s, sheet, views) = three_views_that_keep_nothing();
+    let first = begin(&mut s).unwrap();
+    let left: Vec<u64> = views.into_iter().filter(|view| first.view() != Some(*view)).collect();
+    assert!(finish(&mut s, first.run()));
+    add_full_section(&mut s, views[0], 30.0);
+    assert!(s.drawing_scenes.prepared.as_deref().map_or(0, store_bytes) > 0, "the two views left wait for them");
+    extract(&mut s, sheet).unwrap();
+    while let Some(job) = begin(&mut s) {
+        assert!(finish(&mut s, job.run()));
+    }
+    assert_eq!(prepared_by(&mut s, sheet, &left), [0, 0], "neither prepared the block again");
+    assert_eq!(stores_bytes(&s.drawing_scenes), 0);
+}
+
+/// The views that share the design's prepared bodies are drawn before a section placed earlier, so the
+/// bodies aren't held whole beside the section's own.
+#[test]
+fn a_section_waits_until_the_views_that_share_bodies_are_drawn() {
+    let (mut s, sheet, [front, top]) = front_and_top();
+    let section = add_full_section(&mut s, front, 30.0);
+    // A drawing lists its views by id: this one stands behind the section, whatever id that got.
+    let behind = section + 1;
+    let mut d = (**s.drawing("test").unwrap()).clone();
+    d.add_views([Arc::new(View { id: behind, place: ViewPlace::At([60.0, 150.0]), ..d.view(front).unwrap().clone() })]);
+    d.validate().unwrap();
+    s.doc_mut().put_drawing(Arc::new(d));
+    extract(&mut s, sheet).unwrap();
+    s.drawing_scenes.most = Some(0);
+    let mut order = Vec::new();
+    while let Some(job) = begin(&mut s) {
+        let view = job.view().expect("a view's job");
+        order.push(view);
+        if view == section {
+            assert_eq!(s.drawing_scenes.prepared.as_deref().map_or(0, store_bytes), 0, "nothing whole beside it");
+        }
+        assert!(finish(&mut s, job.run()));
+    }
+    assert_eq!(order.pop(), Some(section), "the section comes last");
+    assert_eq!(BTreeSet::from_iter(order), BTreeSet::from([front, top, behind]));
+    assert_eq!(bytes(&extract(&mut s, sheet).unwrap().scene), bytes(&built(&s, sheet).scene));
+}
+
+/// A page left while its views wait keeps no more than its limit: its job in hand lets go itself, and
+/// one that had ended already does as it is taken. Read again, the sheet is drawn to its end.
+#[test]
+fn a_page_left_while_views_wait_holds_its_limit() {
+    for ended_first in [false, true] {
+        let (mut s, [(first, first_sheet), (second, second_sheet)]) = two_live_drawing_pages();
+        s.open_drawing = Some(first);
+        extract(&mut s, first_sheet).unwrap();
+        s.drawing_scenes.most = Some(0);
+        let job = begin(&mut s).unwrap();
+        let leave = |s: &mut Session| {
+            s.open_drawing = Some(second);
+            extract(s, second_sheet).unwrap();
+        };
+        let done = if ended_first {
+            let done = job.run();
+            assert!(handed_back(&done) > 0, "the other view waited for them");
+            leave(&mut s);
+            done
+        } else {
+            leave(&mut s);
+            let done = job.run();
+            assert_eq!(handed_back(&done), 0, "no view is about to borrow them");
+            done
+        };
+        assert!(finish(&mut s, done));
+        assert_eq!(stores_bytes(&s.drawing_scenes.parked[&first]), 0, "ended first: {ended_first}");
+        s.open_drawing = Some(first);
+        extract(&mut s, first_sheet).unwrap();
+        while let Some(job) = begin(&mut s) {
+            assert!(finish(&mut s, job.run()));
+        }
+        assert_eq!(bytes(&extract(&mut s, first_sheet).unwrap().scene), bytes(&built(&s, first_sheet).scene));
+    }
+}
+
+/// The job of a drawing closed meanwhile lets go of what it prepared itself, though its lines are dropped.
+#[test]
+fn a_drawing_closed_while_views_wait_is_let_go_of_by_its_job() {
+    let (mut s, sheet, _) = front_and_top();
+    extract(&mut s, sheet).unwrap();
+    s.drawing_scenes.most = Some(0);
+    let job = begin(&mut s).unwrap();
+    run(&mut s, "drawing.close", json!({}));
+    let done = job.run();
+    assert_eq!(handed_back(&done), 0);
+    assert!(!finish(&mut s, done));
+}
+
+/// What a job that comes too late hands back stays whole while a view waits for it, and is held to the
+/// sheet's limit when none does.
+#[test]
+fn a_late_job_leaves_no_more_than_the_views_waiting_need() {
+    let (mut s, sheet, [front, ..]) = three_views_that_keep_nothing();
+    let earlier = begin(&mut s).unwrap().run();
+    let latest = begin(&mut s).unwrap();
+    assert!(!finish(&mut s, earlier));
+    assert!(stores_bytes(&s.drawing_scenes) > 0, "three views wait for them");
+    assert!(finish(&mut s, latest.run()));
+    settled(&mut s, sheet);
+    assert_eq!(stores_bytes(&s.drawing_scenes), 0);
+    run(&mut s, "drawing.view.edit", json!({"view": ids::encode(front), "set": {"scale": "1:1"}}));
+    extract(&mut s, sheet).unwrap();
+    let late = begin(&mut s).unwrap().run();
+    settled(&mut s, sheet);
+    assert!(!finish(&mut s, late));
+    assert_eq!(stores_bytes(&s.drawing_scenes), 0, "no view waits");
+}
+
 /// Reading a sheet directly (`drawing.scene` / `drawing.check`, without the window provider)
 /// reuses prepared bodies and scale-independent HLR drawings across scale changes for both regular
 /// views and section views, and stays byte-identical to a fresh build.
@@ -7166,7 +7334,7 @@ fn centre_annotations_follow_accepted_jobs_and_ignore_cancelled_or_reordered_res
         let draw_front = |s: &mut Session| {
             let (d, views, state) = drawable(s).unwrap();
             let (_, view, _) = views.into_iter().find(|(id, ..)| *id == front).unwrap();
-            Job(Work::View(Box::new(job_for(s, &d, front, view, state, Vec::new())))).run()
+            Job(Work::View(Box::new(job_for(s, &d, front, view, state, &[])))).run()
         };
         let earlier = draw_front(&mut s);
         run(&mut s, "drawing.view.edit", json!({"view": ids::encode(front), "set": {"scale": "1:4"}}));
