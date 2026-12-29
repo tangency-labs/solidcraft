@@ -247,13 +247,17 @@ fn profile_spec(cmd: &str, p: &Value) -> Result<ProfileSpec> {
     serde_json::from_value(v.clone()).map_err(|e| bad(cmd, format!("`profile`: {e}")))
 }
 
-/// The profile a spec makes in this design: a bare length in the design's units, a bare angle in
-/// degrees, an expression over its parameters.
+/// The profile a spec makes in this design: a bare length in the design's units, in a formula too
+/// (`1/4`, #43834), a bare angle in degrees, an expression over its parameters.
 fn resolve(s: &Session, cmd: &str, spec: &ProfileSpec) -> Result<Profile> {
     let doc = &s.doc;
     spec.resolve(|name, e, kind| {
-        super::features::typed_value(doc, &doc.with_design_unit(e, kind), kind)
-            .map_err(|err| solidcraft_doc::DocError::Invalid(format!("profile `{name}`: {err}")))
+        let e = doc.with_design_unit(e, kind);
+        let read = match kind {
+            solidcraft_doc::expr::Kind::Length => super::features::built_length(s, &e),
+            _ => super::features::typed_value(doc, &e, kind),
+        };
+        read.map_err(|err| solidcraft_doc::DocError::Invalid(format!("profile `{name}`: {err}")))
     })
     .map_err(|e| bad(cmd, e.to_string()))
 }
