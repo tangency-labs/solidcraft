@@ -3328,7 +3328,7 @@ fn land_now(app: &mut SolveApp, mut running: Running) {
                     } else if let Kind::Recover { id, dir } = &request.kind {
                         reoffer(app, id, dir.as_deref());
                         let shown = crate::i18n::tr_diagnostic(&e);
-                        app.set_localized_status(format!("could not recover {}: {shown}. Discard it or choose Later", request.path), true);
+                        app.set_localized_status(tr!(app, "recovery.failed", path = &request.path, error = &shown), true);
                     } else if interactive_import_prompt(request) {
                         // Opening a launch file can fail behind the splash. Keep the refusal
                         // visible until dismissed, as well as in the run's messages.

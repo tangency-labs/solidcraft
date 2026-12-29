@@ -87,6 +87,7 @@ use crate::trim::{cut_edges, KernelCutAt};
 use crate::{EdgeCloses, Error, OffsetRefusal, RecordEntity, Result, Unsoundness};
 
 use solidcore::offset::draft::drafted_through;
+use solidcore::offset::flat_ends::rest_of_flat_ends;
 
 /// The largest offset distance or wall the operations take.
 const MAX_DISTANCE: f64 = 1e6;
@@ -160,6 +161,30 @@ impl Body {
         read_body("curved_wall_at_four_face_corner", self, |_, b| {
             curved_wall_at_four_face_corner(b)
         })
+    }
+
+    /// The parts of the flat ends a shell opens at record faces `open` (through `order`) that are
+    /// not open themselves, as record faces, and whether an inward wall of `wall` can hold no lid
+    /// over them ([`rest_of_flat_ends`], solidcraft#40915).
+    ///
+    /// # Errors
+    /// [`Error::Argument`] for an index past the faces, repeated or naming a face the body does not
+    /// have; the kernel's error; [`Error::Internal`] for a body a panic left unfinished.
+    pub fn rest_of_flat_ends(
+        &self,
+        order: &Order,
+        open: &[usize],
+        wall: f64,
+    ) -> Result<(Vec<usize>, bool)> {
+        let rest = read_body("rest_of_flat_ends", self, |k, b| {
+            let open = match faces_of(b, order, open) {
+                Ok(open) => open,
+                Err(e) => return Ok(Err(e)),
+            };
+            rest_of_flat_ends(k, b, &open, wall).map(Ok)
+        })??;
+        let index = |f: &FaceId| order.faces.iter().position(|o| o == f);
+        Ok((rest.faces.iter().filter_map(index).collect(), rest.no_lid))
     }
 }
 
@@ -307,12 +332,25 @@ pub fn diagnostic(e: &SolidError) -> Diagnostic {
 
 /// The offset refusal a kernel error is, the one routing [`status`] and [`refusal`] share: a
 /// refusal the kernel gives a reason for by that reason ([`offset_refused`]), its entity through
-/// `index`; one without by its kind ([`by_kind`]); `None` for any other error.
+/// `index`; one without by its kind ([`by_kind`]); else the first offset reason in the chain of
+/// its causes, where a stage wrapped it in a failure of its own (the executive's "the offset
+/// could not be built" over a vertex moved past an edge's end, #27107: it read as a bare
+/// status); `None` for any other error.
 fn typed(e: &SolidError, index: &dyn Fn(EntityRef) -> Option<RecordEntity>) -> Option<Error> {
     if let Some(Reason::Offset(o)) = e.failure().map(|f| &f.reason) {
         return Some(offset_refused(*o, e.entity(), index));
     }
-    by_kind(e.kind())
+    if let Some(r) = by_kind(e.kind()) {
+        return Some(r);
+    }
+    let mut cause = e.cause();
+    while let Some(c) = cause {
+        if let Some(Reason::Offset(o)) = c.failure().map(|f| &f.reason) {
+            return Some(offset_refused(*o, c.entity(), index));
+        }
+        cause = c.cause();
+    }
+    None
 }
 
 /// The operation's error for an offset refusal of `kind` that has one of its own: walls that

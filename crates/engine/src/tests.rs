@@ -1482,6 +1482,24 @@ pub(crate) mod doc_copies {
     }
 }
 
+/// Counts the model states searched for the bodies a feature made ([`crate::made_in`]).
+pub(crate) mod made_bodies_read {
+    use std::cell::Cell;
+
+    thread_local! {
+        static COUNT: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub fn record() {
+        COUNT.with(|c| c.set(c.get() + 1));
+    }
+
+    /// The count since the last call.
+    pub fn take() -> usize {
+        COUNT.with(|c| c.replace(0))
+    }
+}
+
 /// How many exact edge lengths this thread worked out for Measure (`cmd::measure_sel::body_edge_len`).
 pub(crate) mod exact_edge_lengths {
     use std::cell::Cell;
@@ -2359,7 +2377,8 @@ fn a_cup_shelled_loose_round_an_edited_pocket_floor_measures_and_takes_a_cut() {
 /// #29302, the issue's plate: a 20 × 20 × 2 plate with a 2 × 2 × 6 post joined at z 1, cut through
 /// the post by a slab at z 2.5 to 3. The plate's piece (800 + 2 × 2 × 0.5 = 802 mm³) keeps the
 /// name, not the post's top (2 × 2 × 4 = 16 mm³), and the reply and the timeline say so in that
-/// order. The cut saves which piece it gave the name to.
+/// order. The cut saves which piece it gave the name to: by the face it cut on it, and by a face of
+/// the plate only that piece holds (#43524).
 #[test]
 fn the_largest_piece_of_a_cut_body_keeps_its_name() {
     let mut s = Session::default();
@@ -2382,12 +2401,12 @@ fn the_largest_piece_of_a_cut_body_keeps_its_name() {
     let at = |what: &str| said.find(what).unwrap_or(usize::MAX);
     assert!(at("`Plate` (802 mm³)") < at("`Plate (1)`") && at("`Plate (1)`") < usize::MAX, "{said:?}");
     let saved = s.doc.features.iter().find(|f| f.name == "Slab").and_then(|f| f.name_kept_by.clone());
-    assert_eq!(saved.map(|k| k.len()), Some(1), "the cut saves the piece that kept the name");
+    assert_eq!(saved.map(|k| k.len()), Some(2), "the cut saves the piece that kept the name");
 }
 
 /// #29302: a component copied with Paste New copies its cut with its record (#40688), so the copy's
 /// plate keeps its name on the same piece (802 mm³, the post's top 16 mm³ is the cut's), the
-/// largest, and its record names the copy's plate.
+/// largest, and its record names the copy's plate (twice: by the cut's face and the plate's, #43524).
 #[test]
 fn a_copied_component_gives_its_cut_bodys_name_to_the_largest_piece() {
     let mut s = Session::default();
@@ -2418,7 +2437,7 @@ fn a_copied_component_gives_its_cut_bodys_name_to_the_largest_piece() {
         assert!(kept.len() == 1 && (kept[0] - 802.0).abs() < 1e-6, "component {component}: {kept:?}");
         assert!(cut.len() == 1 && (cut[0] - 16.0).abs() < 1e-6, "component {component}: {cut:?}");
         let record: Vec<u64> = slab.name_kept_by.iter().flatten().map(|(id, _)| *id).collect();
-        assert_eq!(record, [plate.id], "component {component}");
+        assert_eq!(record, [plate.id, plate.id], "component {component}");
     }
 }
 
@@ -3340,6 +3359,7 @@ mod boundary_network_on_a_face_saved;
 mod chamfer_beside_a_seam_saved;
 mod chamfer_beside_round_faces;
 mod chamfer_foot_v_top_saved;
+mod chamfer_groove_chain_saved;
 mod chamfer_hair_past_step_saved;
 mod chamfer_on_a_shelled_rings_open_end;
 mod chamfer_open_rim_saved;
@@ -3402,6 +3422,7 @@ mod graze_corner_intersect_saved;
 mod graze_side_saved;
 mod groove_a_hair_beside_a_disc;
 mod grown_dome_flat_cap_saved;
+mod held_body_names;
 mod hole_across_two_breaks_saved;
 mod hole_touches_bore_saved;
 mod hollow_ball_trimmed_block_saved;
@@ -3535,6 +3556,7 @@ mod shelled_rim_sweep_saved;
 mod short_pin_under_a_blend;
 mod short_trim_saved;
 mod sketch_line_beside_a_projected_edge;
+mod slope_foot_round_saved;
 mod small_chamfer_on_a_steep_flat_saved;
 mod solid_sweep_saved;
 mod sphere_lens;
@@ -3542,6 +3564,7 @@ mod spindle_torus_flag_saved;
 mod spiral_join;
 mod spline_corner_side_saved;
 mod split_copies;
+mod split_face_past_a_sharp_corner_saved;
 mod split_openings_shelled_saved;
 mod square_bar_ball_corners_saved;
 mod step_ball_blind_hole_saved;
@@ -3572,6 +3595,7 @@ mod torus_round_used_saved;
 mod torus_seam_touched_saved;
 mod touching_holes_saved;
 mod transform_face_through_saved;
+mod trim_past_a_sharp_corner_saved;
 mod trim_three_kept_end_saved;
 mod tspline_sheets_saved;
 mod tube_under_a_fillet;
@@ -4010,9 +4034,9 @@ fn half_revolve_arc_near_axis_joins_closed_body() {
 
 /// SolidCraft 0.69.0 saved `half-turn-dome-join-0.69.0.sc`: the box and the near-axis dome of
 /// [`half_revolve_arc_near_axis_joins_closed_body`], the revolve's angle set to 180 degrees by its
-/// parameter `turn`. 0.69.0 refused that Join, so it left the box alone, 32 mm³. This build makes
-/// the exact pole (`make-circular-meridian-poles.txt`): opened, the design is shown as saved, the
-/// rebuild says the body came out differently and keeps it, and Undo shows the dome joined.
+/// parameter `turn`. 0.69.0 refused that Join, so it left the box alone, 32 mm³. This build makes the
+/// exact pole (`make-circular-meridian-poles.txt`): opened, the design is shown as saved, then with the
+/// dome joined, the note naming the revolve, and Undo shows it as saved.
 #[test]
 fn half_revolve_arc_join_refused_by_0_69_0_is_built_on_reopen() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/half-turn-dome-join-0.69.0.sc");
@@ -4021,9 +4045,9 @@ fn half_revolve_arc_join_refused_by_0_69_0_is_built_on_reopen() {
     run(&mut opened, "doc.open", json!({"path": path}));
     assert!(rel(total(&mut opened), 32.0) < 1e-9, "shown as 0.69.0 saved it");
     let said = opened.settle_recheck(true).join(" ");
-    assert!(said.contains("came out differently"), "{said}");
+    crate::tests::rebuilt_then_undone(&mut opened, &said, "Body1");
     assert!(rel(total(&mut opened), 32.0) < 1e-9, "kept as saved");
-    run(&mut opened, "edit.undo", json!({}));
+    run(&mut opened, "edit.redo", json!({}));
     let want = 32.0 + PI / 2.0 * (3.0 * 3.0_f64.sqrt() - 4.0 * PI / 3.0);
     let got = total(&mut opened);
     assert!(rel(got, want) < 1e-6, "{got} vs {want}");
@@ -11100,9 +11124,8 @@ fn a_variable_fillet_turning_where_a_rim_closes_that_0_70_0_built_stays_as_it_wa
 /// `variable-round-turning-at-the-rims-start-refused-0.69.0.sc` was saved by the 0.69.0 release
 /// CLI (`file.save`) from the cone above with the fillet's radius halfway round a parameter,
 /// `peak`: made at 1 mm, a constant law, then `peak` changed to 2 mm, where 0.69.0 refused it ("a
-/// law corner piece has no face") and saved the cone sharp. Opened, it is shown as saved, the
-/// rebuild says the cone came out differently and keeps it, and Undo shows it filleted, the
-/// volume worked out as above.
+/// law corner piece has no face") and saved the cone sharp. Opened, it is shown as saved, then
+/// filleted, the volume worked out as above, the note naming the fillet, and Undo shows it as saved.
 #[test]
 fn a_variable_fillet_turning_where_a_rim_closes_refused_by_0_69_0_builds_on_open() {
     let (sharp, rounded) = cone_with_its_top_rim_turning();
@@ -11114,10 +11137,10 @@ fn a_variable_fillet_turning_where_a_rim_closes_refused_by_0_69_0_builds_on_open
     let v = volume(&mut opened);
     assert!(rel(v, sharp) < 1e-9, "shown as 0.69.0 saved it: {v}, want {sharp}");
     let said = opened.settle_recheck(true).join(" ");
-    assert!(said.contains("C came out differently") && said.contains("Undo"), "{said}");
+    crate::tests::rebuilt_then_undone(&mut opened, &said, "C");
     let v = volume(&mut opened);
-    assert!(rel(v, sharp) < 1e-9, "kept as saved: {v}, want {sharp}");
-    run(&mut opened, "edit.undo", json!({}));
+    assert!(rel(v, sharp) < 1e-9, "Undo: as saved: {v}, want {sharp}");
+    run(&mut opened, "edit.redo", json!({}));
     assert!(opened.model.results.iter().all(|r| r.error.is_none()), "{:?}", opened.model.results);
     let v = volume(&mut opened);
     assert!((v - rounded).abs() < 0.1, "{v}, want {rounded}");

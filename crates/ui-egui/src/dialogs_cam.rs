@@ -142,10 +142,7 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, f: &mut CamForm, input
         f.animate = !f.animate;
     }
     if f.animate {
-        let now = host.time_seconds();
-        // 72 steps over 6 s: each one a preview.
-        f.phase = ((now / 6.0).fract() * 72.0).floor() / 72.0;
-        host.request_frame_after(std::time::Duration::from_millis(30));
+        crate::dialogs_assembly::play_on(app, host, &mut f.phase, 6.0, 72.0);
     }
     enter
 }
