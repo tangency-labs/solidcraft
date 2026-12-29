@@ -1256,8 +1256,7 @@ not hold, or does not build, is refused as the run was before. Tests: `tangent_r
 A face may have several sharp edges the ball can lie on: beside a slot, the slot's near side, its end and
 its far side. The first in the face's edge order is taken whose contact no other of them lies before, in
 the round's own sections (`reaches_over_an_edge`); where one does for every edge, the first. Test: `blend.rs`
-`a_foot_round_beside_a_slot_ends_on_the_slots_near_side`
-(tangency-labs/solidcraft#43680).
+`a_foot_round_beside_a_slot_ends_on_the_slots_near_side`.
 A pocket past its walls is still refused (`blend.rs`). Convex overflow still moves the sharp edge.
 The ball may touch the rim as little as the angle tolerance (0.5 degrees) past the face, along a
 straight step, on a flat ledge about a coaxial wall, a boss's foot on a disc (#22150), and along
