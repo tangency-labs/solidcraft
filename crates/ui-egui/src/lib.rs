@@ -2392,6 +2392,7 @@ impl SolveApp {
             })
             .unwrap_or_default();
         self.home.arrange_recent();
+        self.home.part_opening_times();
         self.home.forgotten = keys("recent_forgotten");
         // The Mac App Store build starts access to the recent files through their bookmarks
         // before anything reads them (thumbnails, Open Recent, reopening). A no-op elsewhere.

@@ -194,6 +194,23 @@ impl HomeState {
         self.recent.extend(others);
     }
 
+    /// Lists saved before pins can hold the same time for designs opened within one second: give
+    /// each a time after the one opened before it, which an unpinned design goes back by. Times
+    /// more than an hour out of order are from a clock that was wrong and stay.
+    pub fn part_opening_times(&mut self) {
+        let mut before: Option<u64> = None;
+        for path in self.recent.iter().skip(self.pinned_count()).rev() {
+            let Some(time) = self.opened_at.get_mut(path) else { continue };
+            if let Some(before) = before
+                && *time <= before
+                && before - *time < 60 * 60
+            {
+                *time = before.saturating_add(1);
+            }
+            before = Some(*time);
+        }
+    }
+
     /// Pin a design of the list, under the ones pinned before it, or let it go back to its place
     /// among the others by when it was opened. Nothing happens past [`MAX_PINNED`].
     pub fn set_pinned(&mut self, path: &str, pin: bool) {
@@ -3562,6 +3579,17 @@ mod tests {
         assert_eq!((other.home.recent.clone(), other.home.pinned.len()), (vec!["/d/b.sc".to_string(), "/d/a.sc".to_string()], 1));
         other.load_prefs(&serde_json::json!({ "recent": ["/d/a.sc", "/d/b.sc"] }).to_string());
         assert_eq!((other.home.recent.len(), other.home.pinned_count()), (2, 0));
+
+        // Saved before pins, with designs opened within one second.
+        let names = ["/d/a.sc", "/d/b.sc", "/d/c.sc", "/d/d.sc", "/d/e.sc"];
+        let times = serde_json::json!({ "/d/a.sc": 50000, "/d/b.sc": 50000, "/d/c.sc": 50000, "/d/d.sc": 100, "/d/e.sc": 90000 });
+        other.load_prefs(&serde_json::json!({ "recent": names, "recent_opened_at": times }).to_string());
+        assert_eq!(names.map(|name| other.home.opened_at[name]), [50002, 50001, 50000, 100, 90000]);
+        for name in ["/d/a.sc", "/d/b.sc", "/d/c.sc"] {
+            other.home.set_pinned(name, true);
+            other.home.set_pinned(name, false);
+            assert_eq!(other.home.recent[..3], names[..3], "{name} is back in its place");
+        }
     }
 
     /// Preferences that list a design twice (an older version, or two pages writing them) show it
