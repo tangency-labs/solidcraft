@@ -17,7 +17,7 @@ use solidcraft_kernel::Ap242Edition;
 
 use super::check::whole;
 use super::sketch_import::{AngleDegrees, DrawingAlign};
-use super::types::{Point2, StringList, not_blank_pattern};
+use super::types::{Point2, StringList, not_blank_pattern, whitespace_class};
 
 /// How closely an exported mesh follows curved faces.
 #[derive(Clone, Copy, Debug, Deserialize, JsonSchema)]
@@ -335,7 +335,8 @@ pub struct PmiWritten {
 }
 
 /// Export bodies as an OBJ mesh file (`file.export_obj`), the colours of the bodies in a material
-/// library, `.mtl`, written next to it. The file is OBJ whatever the path's extension.
+/// library, `.mtl`, written next to it (omitted when `solids` is `face` or `named`). The file is
+/// OBJ whatever the path's extension.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct ExportMeshParams {
@@ -366,9 +367,36 @@ pub struct ExportMeshParams {
     /// or long faces, within the chord asked). Default: shaped.
     #[serde(default)]
     pub curved_faces: Option<CurvedFacesParam>,
+    /// Output coordinate length unit: `mm` (the default), `cm`, `m`, `in` or `ft`. `chord` remains in mm.
+    #[serde(default)]
+    pub units: Option<MeshUnitsParam>,
+    /// `body` (the default) writes one object per body with its `.mtl`; `face` writes one `g <name>`
+    /// group per B-rep face; `named` merges faces sharing a name from `named_selections` / `face_names`
+    /// into one `g <name>` group, omitting `.mtl`.
+    #[serde(default)]
+    pub solids: Option<SolidsParam>,
+    /// With `solids: "named"` or `"face"`: true for all saved face-only selections on the exported
+    /// bodies, or an ordered list of selection names. Default: false.
+    #[serde(default)]
+    pub named_selections: Option<NamedSelectionsParam>,
+    /// With `solids: "named"` or `"face"`: explicit per-body persistent-face-reference → group-name map.
+    #[serde(default)]
+    pub face_names: solidcraft_io::FaceNames,
+    /// With `solids: "named"`: catch-all group name for faces not named by `named_selections` or
+    /// `face_names`. Default: none (each body's unnamed faces group under that body's name).
+    #[serde(default)]
+    pub unnamed_solid: Option<String>,
+    /// With `solids: "named"`: true refuses the export when any exported face has no assigned name.
+    /// Default: false.
+    #[serde(default)]
+    pub require_named_faces: Option<bool>,
+    /// Add the design's provenance stamp as leading `# solidcraft:<key>=<value>` comments, for
+    /// `file.verify_export`. Default: false.
+    #[serde(default)]
+    pub stamp: Option<bool>,
 }
 
-/// Export bodies as a binary STL file (`file.export_stl`), whatever the path's extension.
+/// Export bodies as a binary or ASCII STL file (`file.export_stl`), whatever the path's extension.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct ExportStlParams {
@@ -399,6 +427,9 @@ pub struct ExportStlParams {
     /// or long faces, within the chord asked). Default: shaped.
     #[serde(default)]
     pub curved_faces: Option<CurvedFacesParam>,
+    /// Output coordinate length unit: `mm` (the default), `cm`, `m`, `in` or `ft`. `chord` remains in mm.
+    #[serde(default)]
+    pub units: Option<MeshUnitsParam>,
     /// True writes each body with a print face (`body.print_face`) laid on it, as a slicer export
     /// lays it: turned so the face points down at Z = 0, its centre of mass over the origin. Each
     /// body is laid on its own, so several land on the origin together. Default: false, every body
@@ -409,20 +440,211 @@ pub struct ExportStlParams {
     #[serde(default)]
     pub ascii: Option<bool>,
     /// `body` (the default) writes one solid for the file; `face` writes one `solid <name>` block
-    /// for each B-rep face, named by the face's persistent name, for CFD meshers
-    /// (docs/formats/stl-face-solids.md). `face` needs `ascii: true`.
+    /// for each B-rep face; `named` merges faces sharing a name from `named_selections` / `face_names`
+    /// into one `solid <name>` block (docs/formats/stl-face-solids.md). `face` and `named` need
+    /// `ascii: true`.
     #[serde(default)]
     pub solids: Option<SolidsParam>,
+    /// With `ascii: true` and `solids: "named"` or `"face"`: true for all saved face-only selections
+    /// on the exported bodies, or an ordered list of selection names. Default: false.
+    #[serde(default)]
+    pub named_selections: Option<NamedSelectionsParam>,
+    /// With `ascii: true` and `solids: "named"` or `"face"`: explicit per-body persistent-face-reference → group-name map.
+    #[serde(default)]
+    pub face_names: solidcraft_io::FaceNames,
+    /// With `ascii: true` and `solids: "named"`: catch-all solid name for faces not named by
+    /// `named_selections` or `face_names`. Default: none (each body's unnamed faces group under that body's name).
+    #[serde(default)]
+    pub unnamed_solid: Option<String>,
+    /// With `ascii: true` and `solids: "named"`: true refuses the export when any exported face has no assigned name.
+    /// Default: false.
+    #[serde(default)]
+    pub require_named_faces: Option<bool>,
 }
 
-/// What `solids` splits an STL export into.
-#[derive(Debug, Clone, Copy, Deserialize, JsonSchema)]
+/// What `solids` splits an ASCII STL or OBJ export into.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum SolidsParam {
-    /// One solid for the file, as always.
+    /// One solid or object per body, as always.
     Body,
-    /// One named solid for each B-rep face (ASCII STL only).
+    /// One named solid or group for each B-rep face (ASCII STL and OBJ).
     Face,
+    /// One named solid or group per logical face group from `named_selections` / `face_names` (ASCII STL and OBJ).
+    Named,
+}
+
+impl<'de> Deserialize<'de> for SolidsParam {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let v = Value::deserialize(d)?;
+        export_solids(Some(&v), Format::OBJ).map_err(refuse::<D::Error>)?.ok_or_else(|| refuse::<D::Error>("`solids` must be body, face or named"))
+    }
+}
+
+/// Length unit of a unitless mesh export (`stl`, `stla`, `obj`): `mm`, `cm`, `m`, `in` or `ft` (any case).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MeshUnitsParam {
+    pub name: &'static str,
+    pub mm_per_unit: f64,
+}
+
+fn mesh_units_pattern() -> String {
+    let ws = whitespace_class();
+    format!("^[{ws}]*([Mm][Mm]|[Cc][Mm]|[Mm]|[Ii][Nn]|[Ff][Tt])[{ws}]*$")
+}
+
+impl<'de> Deserialize<'de> for MeshUnitsParam {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let v = Value::deserialize(d)?;
+        export_mesh_units(Some(&v), None).map_err(refuse::<D::Error>)?.ok_or_else(|| refuse::<D::Error>("`units` must be one of mm, cm, m, in, ft"))
+    }
+}
+
+impl JsonSchema for MeshUnitsParam {
+    fn schema_name() -> Cow<'static, str> {
+        "MeshUnitsParam".into()
+    }
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        json_schema!({
+            "description": "mm (the default), cm, m, in or ft, in any case.",
+            "type": "string",
+            "pattern": mesh_units_pattern()
+        })
+    }
+}
+
+/// `units` as the mesh export commands read it: `None` when left out or null (millimetres, without
+/// adding `units` to the reply); refused for self-describing formats that fix or declare their own unit.
+pub(crate) fn export_mesh_units(value: Option<&Value>, format: Option<Format>) -> Result<Option<MeshUnitsParam>, String> {
+    let names = || UNITS.iter().map(|(n, _)| *n).collect::<Vec<_>>().join(", ");
+    let unit = match value {
+        None | Some(Value::Null) => return Ok(None),
+        Some(Value::String(u)) => UNITS
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case(u.trim()))
+            .map(|(name, mm)| MeshUnitsParam { name, mm_per_unit: *mm })
+            .ok_or_else(|| format!("`units` must be one of {} (not `{u}`)", names()))?,
+        Some(_) => return Err(format!("`units` must be one of {}", names())),
+    };
+    if let Some(fmt) = format
+        && !fmt.takes("units")
+    {
+        return Err(format!("`units` is for STL and OBJ exports: {fmt:?} declares its own units"));
+    }
+    Ok(Some(unit))
+}
+
+/// Saved face-only selections to export as named mesh groups: `true`/`false`, or an ordered list
+/// of selection names.
+#[derive(Clone, Debug, PartialEq)]
+pub enum NamedSelectionsParam {
+    Flag(bool),
+    Names(StringList),
+}
+
+impl<'de> Deserialize<'de> for NamedSelectionsParam {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let v = Value::deserialize(d)?;
+        export_named_selections(Some(&v), None)
+            .map_err(refuse::<D::Error>)?
+            .ok_or_else(|| refuse::<D::Error>("`named_selections` must be true, false or a non-empty list of selection names"))
+    }
+}
+
+impl JsonSchema for NamedSelectionsParam {
+    fn schema_name() -> Cow<'static, str> {
+        "NamedSelectionsParam".into()
+    }
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        json_schema!({
+            "description": "True for every saved face-only selection on the exported bodies, false for none, or a non-empty list of selection names in group order.",
+            "anyOf": [
+                {"type": "boolean"},
+                {"type": "array", "minItems": 1, "maxItems": crate::params::MAX_STRING_LIST, "items": {"type": "string", "minLength": 1, "pattern": not_blank_pattern()}}
+            ]
+        })
+    }
+}
+
+/// `named_selections` as the grouped mesh exports read it.
+pub(crate) fn export_named_selections(value: Option<&Value>, format: Option<Format>) -> Result<Option<NamedSelectionsParam>, String> {
+    let parsed = match value {
+        None | Some(Value::Null) => return Ok(None),
+        Some(Value::Bool(b)) => NamedSelectionsParam::Flag(*b),
+        Some(v @ Value::Array(_)) => {
+            let p = Value::Object(Map::from_iter([("named_selections".to_string(), v.clone())]));
+            let list = match crate::params::string_list("file.export", &p, "named_selections") {
+                Ok(list) => list,
+                Err(crate::EngineError::BadParams { msg, .. }) => return Err(msg),
+                Err(e) => return Err(e.to_string()),
+            };
+            if list.is_empty() || list.iter().any(|s| s.trim().is_empty()) {
+                return Err("`named_selections` must be true, false or a non-empty list of selection names".into());
+            }
+            NamedSelectionsParam::Names(StringList(list))
+        }
+        Some(_) => return Err("`named_selections` must be true, false or a non-empty list of selection names".into()),
+    };
+    let active = !matches!(parsed, NamedSelectionsParam::Flag(false));
+    if active
+        && let Some(fmt) = format
+        && !fmt.takes("named_selections")
+    {
+        return Err("`named_selections` is for ASCII STL (format stla, or ascii: true), OBJ and STEP exports".into());
+    }
+    Ok(Some(parsed))
+}
+
+/// `solids` as the mesh export commands read it.
+pub(crate) fn export_solids(value: Option<&Value>, format: Format) -> Result<Option<SolidsParam>, String> {
+    match value {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(v)) if v == "body" => Ok(Some(SolidsParam::Body)),
+        Some(Value::String(v)) if v == "face" && format.takes("solids") => Ok(Some(SolidsParam::Face)),
+        Some(Value::String(v)) if v == "named" && format.takes("solids") => Ok(Some(SolidsParam::Named)),
+        Some(Value::String(v)) if v == "face" || v == "named" => {
+            Err(format!("`solids: {v}` needs ASCII STL (format stla, or ascii: true) or OBJ: binary STL and other formats have no named solids"))
+        }
+        Some(v) => Err(format!("`solids` must be body, face or named, not {v}")),
+    }
+}
+
+/// `face_names` as `file.export` reads it for grouped mesh formats.
+pub(crate) fn export_face_names(value: Option<&Value>, format: Format) -> Result<solidcraft_io::FaceNames, String> {
+    let Some(v) = value.filter(|v| !v.is_null()) else { return Ok(solidcraft_io::FaceNames::new()) };
+    let map: solidcraft_io::FaceNames = serde_json::from_value(v.clone()).map_err(|e| format!("face_names: {e}"))?;
+    if !map.is_empty() && !format.takes("face_names") {
+        return Err("`face_names` is for ASCII STL (format stla, or ascii: true), OBJ and STEP exports".into());
+    }
+    Ok(map)
+}
+
+/// `unnamed_solid` as `file.export` reads it.
+pub(crate) fn export_unnamed_solid(value: Option<&Value>, format: Format) -> Result<Option<String>, String> {
+    match value {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => {
+            if !s.trim().is_empty() && !format.takes("unnamed_solid") {
+                return Err("`unnamed_solid` is for ASCII STL (format stla, or ascii: true) and OBJ exports".into());
+            }
+            Ok(Some(s.clone()))
+        }
+        Some(_) => Err("`unnamed_solid` must be text".into()),
+    }
+}
+
+/// `require_named_faces` as `file.export` reads it.
+pub(crate) fn export_require_named_faces(value: Option<&Value>, format: Format) -> Result<Option<bool>, String> {
+    match value {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Bool(b)) => {
+            if *b && !format.takes("require_named_faces") {
+                return Err("`require_named_faces` is for ASCII STL (format stla, or ascii: true) and OBJ exports".into());
+            }
+            Ok(Some(*b))
+        }
+        Some(_) => Err("`require_named_faces` must be true or false".into()),
+    }
 }
 
 /// Export bodies as a 3MF file, whatever the path's extension.
@@ -823,10 +1045,31 @@ pub struct ExportParams {
     /// names (#31153). Not read for the other formats.
     #[serde(default)]
     pub instance_suffix: Option<bool>,
-    /// ASCII STL (`stla`) only: `face` writes one named solid for each B-rep face, as
-    /// `file.export_stl` has it; refused for the other formats. Default: body.
+    /// ASCII STL (`stla`) and OBJ only: `face` writes one named solid or `g` group for each B-rep
+    /// face; `named` merges faces sharing a name from `named_selections` / `face_names` into one
+    /// solid or `g` group (OBJ omits `.mtl` when grouped). Refused for the other formats. Default: body.
     #[serde(default)]
     pub solids: Option<SolidsParam>,
+    /// STL (`stl`, `stla`) and OBJ only: output coordinate length unit, `mm` (the default), `cm`,
+    /// `m`, `in` or `ft`. `chord` stays in mm. Refused for self-describing formats.
+    #[serde(default)]
+    pub units: Option<MeshUnitsParam>,
+    /// ASCII STL (`stla`) and OBJ with `solids: "named"` or `"face"`: true for every saved
+    /// face-only selection on the exported bodies, or an ordered list of selection names. Default: false.
+    #[serde(default)]
+    pub named_selections: Option<NamedSelectionsParam>,
+    /// ASCII STL (`stla`) and OBJ with `solids: "named"` or `"face"`: explicit per-body
+    /// persistent-face-reference → group-name map.
+    #[serde(default)]
+    pub face_names: solidcraft_io::FaceNames,
+    /// ASCII STL (`stla`) and OBJ with `solids: "named"`: catch-all group name for unnamed faces.
+    /// Default: none (each body's unnamed faces group under that body's name).
+    #[serde(default)]
+    pub unnamed_solid: Option<String>,
+    /// ASCII STL (`stla`) and OBJ with `solids: "named"`: true refuses the export when any exported
+    /// face lacks an assigned name. Default: false.
+    #[serde(default)]
+    pub require_named_faces: Option<bool>,
     /// OpenUSD only: also write the joints, the grounded placements and each component's mass as
     /// OpenUSD physics, for a simulator. Default: false.
     #[serde(default)]
@@ -921,9 +1164,9 @@ pub struct ExportParams {
     #[serde(default)]
     #[schemars(schema_with = "tendons_schema")]
     pub tendons: Option<Value>,
-    /// STEP (SolidCraft's own writer) only: add the design's provenance stamp to the header's
-    /// FILE_DESCRIPTION, for `file.verify_export`. Default: false, the header as before; refused
-    /// for the other formats.
+    /// STEP (SolidCraft's own writer) and OBJ only: add the design's provenance stamp to the STEP
+    /// header's FILE_DESCRIPTION or leading OBJ `# solidcraft:` comments, for `file.verify_export`.
+    /// Default: false; refused for the other formats.
     #[serde(default)]
     pub stamp: Option<bool>,
     /// STEP and IGES (SolidCraft's own writers) only: the curves of sketches to write beside the
@@ -1015,14 +1258,14 @@ fn export_required(schema: &mut Schema) {
     super::motion::require(schema, "path");
 }
 
-/// `stamp` as `file.export` reads it: STEP with SolidCraft's own writer only.
+/// `stamp` as `file.export` reads it: STEP (with SolidCraft's own writer) and OBJ only.
 pub(crate) fn step_stamp(value: Option<&Value>, format: Format, writer: Option<ExportWriter>) -> Result<Option<bool>, String> {
     match value {
         None | Some(Value::Null) => Ok(None),
         Some(Value::Bool(false)) => Ok(Some(false)),
         Some(Value::Bool(true)) if format.takes("stamp") && writer != Some(ExportWriter::Cadmpeg) => Ok(Some(true)),
         Some(Value::Bool(true)) if format.takes("stamp") => Err("`stamp` is for SolidCraft's own STEP writer, not cadmpeg's".into()),
-        Some(Value::Bool(true)) => Err("`stamp` is for STEP here; a drawing's PDF, SVG and PNG take it in drawing.export".into()),
+        Some(Value::Bool(true)) => Err("`stamp` is for STEP and OBJ exports here; a drawing's PDF, SVG and PNG take it in drawing.export".into()),
         Some(_) => Err("`stamp` must be true or false".into()),
     }
 }
@@ -1137,6 +1380,11 @@ impl<'de> Deserialize<'de> for ExportParams {
             hierarchy: None,
             instance_suffix: None,
             solids: None,
+            units: None,
+            named_selections: None,
+            face_names: solidcraft_io::FaceNames::new(),
+            unnamed_solid: None,
+            require_named_faces: None,
             physics: None,
             render_setup: None,
             purpose: None,
@@ -1197,18 +1445,14 @@ impl<'de> Deserialize<'de> for ExportParams {
         // first; only it can tell that from a design JSON, so the restriction is left to it
         let dotted = out.format.as_deref().is_some_and(|f| f.contains('.'));
         out.model_threads = model_threads(m.get("model_threads"), (!dotted).then_some(format)).map_err(refuse::<D::Error>)?;
-        // `solids` is checked for every format, so URDF and SDF refuse `face` as binary STL does.
-        out.solids = match m.get("solids") {
-            None | Some(Value::Null) => None,
-            Some(Value::String(v)) if v == "body" => Some(SolidsParam::Body),
-            Some(Value::String(v)) if v == "face" && format.takes("solids") => Some(SolidsParam::Face),
-            Some(Value::String(v)) if v == "face" => {
-                return Err(refuse(
-                    "`solids: face` needs ASCII STL (format stla, or ascii: true): binary STL and other formats have no named solids",
-                ));
-            }
-            Some(v) => return Err(refuse(format!("`solids` must be body or face, not {v}"))),
-        };
+        // `solids`, `units` and face-grouping options are checked for every format, so URDF, SDF
+        // and binary STL refuse unsupported options rather than dropping them.
+        out.solids = export_solids(m.get("solids"), format).map_err(refuse::<D::Error>)?;
+        out.units = export_mesh_units(m.get("units"), Some(format)).map_err(refuse::<D::Error>)?;
+        out.named_selections = export_named_selections(m.get("named_selections"), Some(format)).map_err(refuse::<D::Error>)?;
+        out.face_names = export_face_names(m.get("face_names"), format).map_err(refuse::<D::Error>)?;
+        out.unnamed_solid = export_unnamed_solid(m.get("unnamed_solid"), format).map_err(refuse::<D::Error>)?;
+        out.require_named_faces = export_require_named_faces(m.get("require_named_faces"), format).map_err(refuse::<D::Error>)?;
         // Read before URDF and SDF read their own keys, as the handler reads it.
         out.physics = match m.get("physics") {
             None | Some(Value::Null) => None,
@@ -1388,6 +1632,27 @@ impl<'de> Deserialize<'de> for ExportParams {
     }
 }
 
+/// One solid (`solid <name>`) or OBJ group (`g <name>`) written by a face-grouped mesh export.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, JsonSchema)]
+pub struct SolidGroupReport {
+    /// Sanitized token written in `g <name>` (OBJ) or `solid <name>` (ASCII STL).
+    pub name: String,
+    /// Original logical label before token sanitization.
+    pub label: String,
+    /// True when this group holds faces left unnamed by `named_selections` and `face_names`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unnamed: bool,
+    /// Count of B-rep faces (or mesh-body face slots) assigned to this group.
+    pub faces: usize,
+    /// Count of welded triangles written in this group.
+    pub triangles: usize,
+    /// Sum of exported facet areas in squared output length units (`units²`, e.g. `m²` when `units: "m"`).
+    pub mesh_area: f64,
+    /// Exact integrated B-rep surface area in squared output length units (`None` if any body is a mesh body).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exact_area: Option<f64>,
+}
+
 /// What `file.export_step`, `file.export_stl`, `file.export_3mf` and `file.export_obj` return.
 #[derive(Debug, Default, Serialize, JsonSchema)]
 pub struct ExportResult {
@@ -1402,6 +1667,12 @@ pub struct ExportResult {
     /// OBJ only: every file written, the material library first and the mesh file last.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub files: Vec<String>,
+    /// STL and OBJ with `units`: the length unit the coordinates were written in (`mm`, `cm`, `m`, `in` or `ft`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub units: Option<String>,
+    /// ASCII STL and OBJ with `solids: "face"` or `solids: "named"`: each solid or group written, with its facet count and area.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub solid_groups: Vec<SolidGroupReport>,
     /// With `lay_on_print_faces` only: the bodies that were written laid on their print face.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub print_faces: Vec<String>,
@@ -1414,7 +1685,7 @@ pub struct ExportResult {
     /// as it lies.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
-    /// STEP with `stamp: true`: the provenance stamp its header carries.
+    /// STEP or OBJ with `stamp: true`: the provenance stamp the file carries.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stamp: Option<super::export_stamp::StampReport>,
     /// STEP with `ap242_edition`: the edition the file declares.
@@ -2449,7 +2720,7 @@ pub struct RecoveryDiscardResult {
 #[serde(untagged)]
 pub enum FileExportResult {
     /// STL, OBJ, STEP, 3MF, GLB or design JSON.
-    File(ExportResult),
+    File(Box<ExportResult>),
     /// URDF.
     Urdf(UrdfExportResult),
     /// A format an exporter plugin writes.

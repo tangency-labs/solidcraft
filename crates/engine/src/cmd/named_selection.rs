@@ -282,34 +282,128 @@ impl Session {
 /// Resolve the same references as Apply, without changing the live selection. Read the
 /// current persistent name after resolution: a rebuild may have renumbered the faces.
 pub(super) fn step_face_names(s: &Session, bodies: &[String], names: &mut solidcraft_io::StepFaceNames) -> Result<()> {
-    let cmd = "file.export_step";
+    resolve_face_names(s, "file.export_step", bodies, &crate::schema::file::NamedSelectionsParam::Flag(true), names).map(|_| ())
+}
+
+fn apply_face_selection_group(
+    state: &solidcraft_doc::ModelState,
+    cmd: &str,
+    bodies: &[String],
+    group: &solidcraft_doc::NamedSelection,
+    names: &mut solidcraft_io::FaceNames,
+) -> Result<bool> {
+    let mut touched = false;
+    for item in &group.items {
+        let missing = || bad(cmd, format!("a face in named selection `{}` is missing or is not a solid face. Update the selection", group.name));
+        let body = item.get("body").and_then(Value::as_str).ok_or_else(missing)?;
+        if !bodies.is_empty() && !bodies.iter().any(|b| b == body) {
+            continue;
+        }
+        let placed = state.body(body).filter(|b| !b.body.is_mesh()).ok_or_else(missing)?;
+        let face = found(state, item.clone()).ok_or_else(missing)?;
+        let index = face.get("index").and_then(Value::as_u64).and_then(|i| usize::try_from(i).ok()).ok_or_else(missing)?;
+        let refs = solidcraft_doc::naming::face_names(placed);
+        let reference = refs.get(index).ok_or_else(missing)?;
+        let by_face = names.entry(body.to_owned()).or_default();
+        if let Some(other) = by_face.insert(reference.clone(), group.name.clone())
+            && other != group.name
+        {
+            let kind = if cmd == "file.export_step" { "STEP" } else { "export" };
+            return Err(bad(cmd, format!("face {reference} on {body} has two {kind} names, `{other}` and `{}`. Choose one name", group.name)));
+        }
+        touched = true;
+    }
+    Ok(touched)
+}
+
+/// Resolve saved face-only selections onto `bodies` (all bodies when empty), inserting
+/// `(body -> persistent_face_ref -> selection_name)` into `names` and returning the ordered
+/// selection names that contributed at least one face.
+pub(super) fn resolve_face_names(
+    s: &Session,
+    cmd: &str,
+    bodies: &[String],
+    asked: &crate::schema::file::NamedSelectionsParam,
+    names: &mut solidcraft_io::FaceNames,
+) -> Result<Vec<String>> {
     let state = s.world_state()?;
-    let mut any = false;
-    for group in s.named_face_selections() {
-        for item in &group.items {
-            let missing = || bad(cmd, format!("a face in named selection `{}` is missing or is not a solid face. Update the selection", group.name));
-            let body = item.get("body").and_then(Value::as_str).ok_or_else(missing)?;
-            if !bodies.is_empty() && !bodies.iter().any(|b| b == body) {
-                continue;
+    match asked {
+        crate::schema::file::NamedSelectionsParam::Flag(false) => Ok(Vec::new()),
+        crate::schema::file::NamedSelectionsParam::Flag(true) => {
+            let mut ordered = Vec::new();
+            for group in s.named_face_selections() {
+                if apply_face_selection_group(&state, cmd, bodies, group, names)? {
+                    ordered.push(group.name.clone());
+                }
             }
-            let placed = state.body(body).filter(|b| !b.body.is_mesh()).ok_or_else(missing)?;
-            let face = found(&state, item.clone()).ok_or_else(missing)?;
-            let index = face.get("index").and_then(Value::as_u64).and_then(|i| usize::try_from(i).ok()).ok_or_else(missing)?;
-            let refs = solidcraft_doc::naming::face_names(placed);
-            let reference = refs.get(index).ok_or_else(missing)?;
-            let by_face = names.entry(body.to_owned()).or_default();
-            if let Some(other) = by_face.insert(reference.clone(), group.name.clone())
-                && other != group.name
-            {
-                return Err(bad(cmd, format!("face {reference} on {body} has two STEP names, `{other}` and `{}`. Choose one name", group.name)));
+            if ordered.is_empty() {
+                return Err(bad(cmd, "no named selection of faces on the bodies to export"));
             }
-            any = true;
+            Ok(ordered)
+        }
+        crate::schema::file::NamedSelectionsParam::Names(list) => {
+            if list.0.is_empty() {
+                return Err(bad(cmd, "`named_selections` must be true, false or a non-empty list of selection names"));
+            }
+            let mut ordered = Vec::new();
+            let mut seen = std::collections::HashSet::new();
+            for raw_name in &list.0 {
+                let sel_name = raw_name.trim();
+                if !seen.insert(sel_name) {
+                    continue;
+                }
+                let group =
+                    s.doc.named_selections.iter().find(|g| g.name == sel_name).ok_or_else(|| bad(cmd, format!("no named selection `{sel_name}`")))?;
+                if group.items.is_empty() || !group.items.iter().all(|it| it.get("type").and_then(Value::as_str) == Some("face")) {
+                    return Err(bad(
+                        cmd,
+                        format!("named selection `{}` holds items that are not faces; face group export takes face-only selections", group.name),
+                    ));
+                }
+                if !apply_face_selection_group(&state, cmd, bodies, group, names)? {
+                    return Err(bad(cmd, format!("named selection `{}` has no faces on the bodies to export", group.name)));
+                }
+                ordered.push(group.name.clone());
+            }
+            Ok(ordered)
         }
     }
-    if !any {
-        return Err(bad(cmd, "no named selection of faces on the bodies to export"));
-    }
-    Ok(())
+}
+
+/// Enrich [`solidcraft_io::WrittenSolidGroup`] entries with exact integrated B-rep surface areas
+/// (scaled into squared output length units, or `None` when any contributing body is a mesh body).
+pub(super) fn solid_group_reports(
+    state: &solidcraft_doc::ModelState,
+    groups: Vec<solidcraft_io::WrittenSolidGroup>,
+    mm_per_unit: f64,
+) -> Vec<crate::schema::file::SolidGroupReport> {
+    let area_scale = mm_per_unit * mm_per_unit;
+    groups
+        .into_iter()
+        .map(|g| {
+            let mut exact_mm2 = (!g.source_faces.is_empty()).then_some(0.0_f64);
+            for (body_name, face_idx) in &g.source_faces {
+                let face_area = state.body(body_name).filter(|b| !b.body.is_mesh()).and_then(|b| b.body.face_area(*face_idx).ok().flatten());
+                match (exact_mm2, face_area) {
+                    (Some(acc), Some(a)) => exact_mm2 = Some(acc + a),
+                    _ => {
+                        exact_mm2 = None;
+                        break;
+                    }
+                }
+            }
+            let exact_area = exact_mm2.map(|a| if mm_per_unit == 1.0 { a } else { a / area_scale });
+            crate::schema::file::SolidGroupReport {
+                name: g.name,
+                label: g.label,
+                unnamed: g.unnamed,
+                faces: g.faces,
+                triangles: g.triangle_count,
+                mesh_area: g.mesh_area,
+                exact_area,
+            }
+        })
+        .collect()
 }
 
 /// What the items are, in words: "3 components, 2 bodies, 1 face".

@@ -1,8 +1,8 @@
 //! STL, text or binary.
 
 use super::{
-    ExportScope, ExportSpec, FormatReader, FormatSpec, FormatWriter, ImportSpec, ImportTarget, Imported, ReadOptions, Role, STL_ENCODING, SourceFile,
-    WriteKind, WriteRequest,
+    ExportScope, ExportSpec, FormatReader, FormatSpec, FormatWriter, ImportSpec, ImportTarget, Imported, MESH_SOLIDS, MESH_UNITS, ReadOptions, Role,
+    STL_ENCODING, SourceFile, WriteKind, WriteRequest,
 };
 use cad_values::Vec3;
 
@@ -22,7 +22,13 @@ pub static FORMAT: FormatSpec = FormatSpec {
         also_takes: &["units"],
         reader: Some(&Reader),
     }),
-    export: Some(ExportSpec { command: "file.export", format: None, options: &[STL_ENCODING], scope: ExportScope::Bodies, lossless: false }),
+    export: Some(ExportSpec {
+        command: "file.export",
+        format: None,
+        options: &[STL_ENCODING, MESH_UNITS, MESH_SOLIDS],
+        scope: ExportScope::Bodies,
+        lossless: false,
+    }),
 };
 
 pub(super) static BINARY: WriteKind = WriteKind {
@@ -30,7 +36,7 @@ pub(super) static BINARY: WriteKind = WriteKind {
     reply: "StlBinary",
     label: "STL",
     extension: "stl",
-    takes: &["flat_faces", "lay_on_print_faces", "visible_only"],
+    takes: &["flat_faces", "lay_on_print_faces", "units", "visible_only"],
     thumbnail: false,
     writer: &Stl { binary: true },
     cadmpeg: None,
@@ -40,7 +46,17 @@ pub(super) static ASCII: WriteKind = WriteKind {
     reply: "StlAscii",
     label: "STL",
     extension: "stl",
-    takes: &["flat_faces", "lay_on_print_faces", "visible_only", "solids"],
+    takes: &[
+        "face_names",
+        "flat_faces",
+        "lay_on_print_faces",
+        "named_selections",
+        "require_named_faces",
+        "solids",
+        "units",
+        "unnamed_solid",
+        "visible_only",
+    ],
     thumbnail: false,
     writer: &Stl { binary: false },
     cadmpeg: None,
@@ -76,7 +92,13 @@ impl FormatWriter for Stl {
         let sel = what.selected()?;
         let (items, notes) = crate::per_placed_body(&sel, MeshFailures::KeepSuccessfulBodies, |b, body| {
             let (m, mut n) = crate::body_mesh(b, body, what.quality)?;
-            let (positions, triangles, note) = crate::weld_body_mesh(&b.body, &m.positions, &m.triangles, self.binary);
+            let raw_tris = &m.triangles;
+            let (positions, triangles, note) = if self.binary && what.mm_per_unit != 1.0 {
+                let scaled = cad_geom::export_mesh::scaled_positions(&m.positions, what.mm_per_unit);
+                crate::weld_body_mesh_at(&b.body, &scaled, raw_tris, crate::weld_eps(&b.body) / what.mm_per_unit, true)
+            } else {
+                crate::weld_body_mesh(&b.body, &m.positions, raw_tris, self.binary)
+            };
             if let Some(note) = note {
                 n.push(format!("{}: {note}", b.name));
             } else if self.binary && !crate::has_surviving_facets(&positions, &triangles, true) {
@@ -86,7 +108,7 @@ impl FormatWriter for Stl {
         })?;
         let meshes: Vec<Mesh> = items.into_iter().map(|(_, m)| m).collect();
         if !self.binary {
-            return Ok((crate::stl_ascii(&meshes, what.name).into_bytes(), notes));
+            return Ok((crate::stl_ascii_in(&meshes, what.name, what.mm_per_unit).into_bytes(), notes));
         }
         let bytes = crate::stl_binary(&meshes, what.name);
         if crate::stl_binary_facet_count(&bytes) == 0 {

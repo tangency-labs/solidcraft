@@ -26,7 +26,22 @@ fn with_box(level: ParamCheck) -> Session {
 fn schemas_and_the_key_check_agree() {
     assert_keys(
         input_schema_for::<SaveMeshParams>(),
-        &["ascii", "bodies", "curved_faces", "flat_faces", "format", "lay_on_print_faces", "objects", "path", "quality", "single_instance", "slicer"],
+        &[
+            "ascii",
+            "bodies",
+            "curved_faces",
+            "flat_faces",
+            "format",
+            "lay_on_print_faces",
+            "named_selections",
+            "objects",
+            "path",
+            "quality",
+            "single_instance",
+            "slicer",
+            "solids",
+            "units",
+        ],
     );
     // `path` is the key the handler refuses when it is left out: required in the schema, optional in the type.
     let schema = input_schema_for::<SaveMeshParams>();
@@ -34,7 +49,7 @@ fn schemas_and_the_key_check_agree() {
     assert!(serde_json::from_value::<SaveMeshParams>(json!({})).is_ok());
     // The patterns are pinned (`conforms` doesn't read them).
     let defs = &schema.as_value()["$defs"];
-    assert_eq!(defs["MeshFormat"]["pattern"], "^([Ss][Tt][Ll]|3[Mm][Ff]|3[Mm][Ff]-[Tt][Aa][Gg][Gg][Ee][Dd])$");
+    assert_eq!(defs["MeshFormat"]["pattern"], "^([Ss][Tt][Ll]|3[Mm][Ff]|3[Mm][Ff]-[Tt][Aa][Gg][Gg][Ee][Dd]|[Oo][Bb][Jj])$");
     assert_eq!(defs["MeshPath"]["pattern"], json!(crate::schema::types::not_blank_pattern()));
     assert_eq!(defs["MeshPath"]["maxLength"], 4095);
     let quality = defs["MeshQualityParam"]["pattern"].as_str().unwrap();
@@ -61,10 +76,11 @@ fn strict_keeps_todays_errors() {
         ("file.save_mesh", json!({"path": "x".repeat(4096)})),
     ];
     for extra in [
-        json!({"format": "obj"}),
         json!({"format": "step"}),
         json!({"format": ""}),
         json!({"format": "3MF-Tagged "}),
+        json!({"units": "yd"}),
+        json!({"solids": "patch"}),
         json!({"quality": "ultra"}),
         json!({"quality": 5}),
         json!({"quality": true}),
@@ -128,7 +144,7 @@ fn the_types_read_like_the_handler() {
     assert!(!reads(json!({"path": "a.stl", "format": 5})) && !reads(json!({"path": "a.stl", "slicer": 5})));
     assert!(!reads(json!({"path": "a.stl", "slicer": true})));
     // The words the handler takes: any case for the format and the quality (trimmed), lower case for `objects`.
-    for format in ["stl", "3MF", "3mf-tagged", "3Mf-TaGGed"] {
+    for format in ["stl", "3MF", "3mf-tagged", "3Mf-TaGGed", "obj", "OBJ"] {
         assert!(reads(json!({"path": "a", "format": format})), "{format}");
     }
     for quality in ["standard", "FINE", " Finest\n"] {
@@ -141,7 +157,7 @@ fn the_types_read_like_the_handler() {
     assert_eq!(issues(json!({"path": ""})), ["`path` is required"]);
     assert_eq!(issues(json!({"path": 5})), ["`path` is required"]);
     assert_eq!(issues(json!({"path": null})), ["`path` is required"]);
-    assert_eq!(issues(json!({"path": "a", "format": "OBJ"})), ["unknown mesh format `obj` (stl, 3mf, 3mf-tagged)"]);
+    assert_eq!(issues(json!({"path": "a", "format": "STEP"})), ["unknown mesh format `step` (stl, 3mf, 3mf-tagged, obj)"]);
     assert_eq!(issues(json!({"path": "a", "quality": "ultra"})), ["`quality` must be standard, fine or finest, not \"ultra\""]);
     assert_eq!(issues(json!({"path": "a", "quality": 5})), ["`quality` must be standard, fine or finest, not 5"]);
     assert_eq!(issues(json!({"path": "a", "objects": "Body"})), ["`objects` must be body or component, not \"Body\""]);
@@ -297,6 +313,9 @@ fn the_reply_type_serializes_as_before() {
         path: "a.stl".into(),
         bytes: 5,
         format: "StlBinary".into(),
+        files: Vec::new(),
+        units: None,
+        solid_groups: Vec::new(),
         print_faces: Vec::new(),
         warnings: Vec::new(),
         delivery,
@@ -329,6 +348,9 @@ fn the_one_window_setting_goes_beside_the_slicer() {
         path: "a.stl".into(),
         bytes: 5,
         format: "StlBinary".into(),
+        files: Vec::new(),
+        units: None,
+        solid_groups: Vec::new(),
         print_faces: Vec::new(),
         warnings: Vec::new(),
         delivery: SlicerDelivery {

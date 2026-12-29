@@ -1,15 +1,15 @@
 //! Contracts and result types for an export's provenance stamp (`cmd/export_stamp.rs`): what
-//! `drawing.export` and a STEP `file.export` report they stamped, and `file.verify_export`.
+//! `drawing.export` and a STEP or OBJ `file.export` report they stamped, and `file.verify_export`.
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-/// Check an exported drawing PDF or SVG, or a STEP file, against the design it was made from.
+/// Check an exported drawing PDF or SVG, or a STEP or OBJ file, against the design it was made from.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct VerifyExportParams {
-    /// The exported file: a .pdf, .svg or .step written with a provenance stamp.
+    /// The exported file: a .pdf, .svg, .step or .obj written with a provenance stamp.
     pub path: String,
     /// The design file to check it against. Default: the design's current file.
     #[serde(default)]
@@ -74,7 +74,7 @@ pub struct ExportSignature {
 pub struct VerifyExportResult {
     /// The export checked.
     pub path: String,
-    /// Its kind: pdf, svg or step.
+    /// Its kind: pdf, svg, step or obj.
     pub kind: String,
     /// The design file it was checked against.
     pub design: String,

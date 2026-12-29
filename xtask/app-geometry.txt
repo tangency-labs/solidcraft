@@ -1413,7 +1413,6 @@ crates/io/src/kicad_in.rs:read_kicad triangles=5
 crates/io/src/kicad_in.rs:slot_loop components=2
 crates/io/src/kicad_in.rs:step_model_meshes triangles=1
 crates/io/src/kicad_in.rs:weld_micro_edges components=4
-crates/io/src/lib.rs:export_stl_face_solids triangles=3
 crates/io/src/lib.rs:mass_properties triangles=1
 crates/io/src/lib.rs:mesh_objects_read triangles=1
 crates/io/src/lib.rs:mesh_text triangles=1

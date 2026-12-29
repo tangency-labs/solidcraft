@@ -41,7 +41,8 @@ use solidcraft_engine::Sel;
 
 /// The formats, as shown and as `file.save_mesh` names them.
 /// (label, `format` parameter, file extension).
-const FORMATS: [(&str, &str, &str); 3] = [("STL", "stl", "stl"), ("3MF", "3mf", "3mf"), ("3MF with face tags", "3mf-tagged", "3mf")];
+const FORMATS: [(&str, &str, &str); 4] =
+    [("STL", "stl", "stl"), ("3MF", "3mf", "3mf"), ("3MF with face tags", "3mf-tagged", "3mf"), ("OBJ", "obj", "obj")];
 /// The formats Send to Slicer offers, as shown and as `file.send_to_slicer` names them: those of
 /// Save As Mesh and STEP. Each slicer is offered the ones it takes ([`offered_formats`]) (#16089).
 const SEND_FORMATS: [(&str, &str); 4] = [("STL", "stl"), ("3MF", "3mf"), ("3MF with face tags", "3mf-tagged"), ("STEP", "step")];
@@ -53,6 +54,19 @@ const QUALITIES: [(&str, &str); 3] = [("Standard", "standard"), ("Fine", "fine")
 /// Shaped is the command's default; compact meshes a flat face from its boundary alone, so a
 /// solid converted from a mesh saves with the triangles it came from, not ten times as many.
 const FLAT_FACES: [(&str, &str); 2] = [("ui.save_mesh.flat_faces_shaped", "shaped"), ("ui.save_mesh.flat_faces_compact", "compact")];
+/// Output coordinate length units for unitless mesh exports (`STL` and `OBJ`).
+/// Index 0 (`mm`) is the command's default and is omitted when unchanged.
+const MESH_UNITS: [(&str, &str); 5] = [
+    ("ui.save_mesh.units_mm", "mm"),
+    ("ui.save_mesh.units_cm", "cm"),
+    ("ui.save_mesh.units_m", "m"),
+    ("ui.save_mesh.units_in", "in"),
+    ("ui.save_mesh.units_ft", "ft"),
+];
+/// Face grouping choices for `STL` and `OBJ`. Index 0 (`body`) is the command's default; index 2
+/// (`named`) is offered only when the design has at least one face-only named selection.
+const MESH_GROUPINGS: [(&str, &str); 3] =
+    [("ui.save_mesh.grouping_body", "body"), ("ui.save_mesh.grouping_face", "face"), ("ui.save_mesh.grouping_named", "named")];
 /// Edge of a slicer's icon in the list.
 /// Most programs the user can keep in the list.
 const MAX_CUSTOM: usize = 24;
@@ -67,6 +81,10 @@ pub struct SaveMesh {
     pub(crate) quality: usize,
     /// Index into [`FLAT_FACES`] (Save As Mesh; Send to Slicer has no such row).
     pub(crate) flat_faces: usize,
+    /// Index into [`MESH_UNITS`] (Save As Mesh on `STL` / `OBJ`; starts at 0 = `mm`).
+    pub(crate) units: usize,
+    /// Index into [`MESH_GROUPINGS`] (Save As Mesh on `STL` / `OBJ`; starts at 0 = `body`).
+    pub(crate) solids: usize,
     /// The chosen slicer: an installed one's id, or the path of one the user added.
     pub(crate) slicer: String,
     /// Send to Slicer: the format to send, as `file.send_to_slicer` names it. Empty until a slicer
@@ -303,6 +321,8 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
         format,
         quality,
         flat_faces,
+        units: 0,
+        solids: 0,
         open,
         slicer,
         send_format: String::new(),
@@ -724,6 +744,19 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut SaveMesh, inpu
         if !quality_locked {
             k.quality = quality;
         }
+        if matches!(FORMATS.get(k.format).map(|f| f.1), Some("stl" | "obj")) {
+            let unit_labels = MESH_UNITS.map(|u| u.0);
+            let all_groupings = MESH_GROUPINGS.map(|g| g.0);
+            let has_named = app.session.named_face_selections().next().is_some();
+            if !has_named && k.solids >= 2 {
+                k.solids = 0;
+            }
+            let grouping_labels = if has_named { &all_groupings[..] } else { &all_groupings[..2] };
+            host.show([
+                Field::choice("sm_units", "ui.save_mesh.units", &mut k.units, &unit_labels),
+                Field::choice("sm_grouping", "ui.save_mesh.grouping", &mut k.solids, grouping_labels).with_help(tr!("ui.save_mesh.grouping_tip")),
+            ]);
+        }
         return false;
     }
     if k.app.on {
@@ -890,6 +923,17 @@ fn commands_for_names(k: &SaveMesh, names: Vec<String>) -> Result<Vec<(String, V
     // Shaped is the command's own default too.
     if let Some((_, flat)) = FLAT_FACES.get(k.flat_faces).filter(|_| k.flat_faces > 0 && !k.open) {
         p["flat_faces"] = json!(flat);
+    }
+    if !k.open && matches!(format, "stl" | "obj") {
+        if let Some((_, unit)) = MESH_UNITS.get(k.units).filter(|_| k.units > 0) {
+            p["units"] = json!(unit);
+        }
+        if let Some((_, solids)) = MESH_GROUPINGS.get(k.solids).filter(|_| k.solids > 0) {
+            p["solids"] = json!(solids);
+            if *solids == "named" {
+                p["named_selections"] = json!(true);
+            }
+        }
     }
     // A copy of the design file takes the whole design, so it needs no bodies.
     let design_copy = k.app.on && k.app.format == "sc";
@@ -1457,6 +1501,35 @@ pub(crate) mod tests {
         assert_eq!(h.app.preferences.save_mesh_flat_faces, "compact");
         let Some((Kind::SaveMesh(again), _)) = start(&h.app, "file.save_mesh") else { panic!("Save As Mesh did not open") };
         assert_eq!(again.flat_faces, 1);
+    }
+
+    #[test]
+    fn obj_units_and_grouping_keep_defaults_untouched_and_follow_named_selections() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("solid.box", json!({"length": 100, "width": 200, "height": 300, "body_name": "Base"})).unwrap();
+        let Some((Kind::SaveMesh(mut k), inputs)) = start(&h.app, "file.save_mesh") else { panic!("Save As Mesh did not open") };
+        assert_eq!((k.format_name(), k.units, k.solids), ("stl", 0, 0), "STL, mm and Whole body stay the defaults");
+        let (_, default_params) = commands(&k, &inputs).unwrap().remove(0);
+        assert_eq!(default_params.get("units"), None);
+        assert_eq!(default_params.get("solids"), None);
+
+        // Select OBJ (index 3), metres (index 2) and By named selection (index 2).
+        k.format = 3;
+        assert_eq!(k.format_name(), "obj");
+        k.units = 2;
+        k.solids = 2;
+        let (_, obj_params) = commands(&k, &inputs).unwrap().remove(0);
+        assert_eq!(obj_params["format"], "obj");
+        assert_eq!(obj_params["units"], "m");
+        assert_eq!(obj_params["solids"], "named");
+        assert_eq!(obj_params["named_selections"], true);
+
+        // Switching to 3MF omits `units` and `solids`.
+        k.format = 1;
+        assert_eq!(k.format_name(), "3mf");
+        let (_, tmf_params) = commands(&k, &inputs).unwrap().remove(0);
+        assert_eq!(tmf_params.get("units"), None);
+        assert_eq!(tmf_params.get("solids"), None);
     }
 
     #[test]
@@ -2252,6 +2325,8 @@ pub(crate) mod tests {
             separate: true,
             app: AppMode::default(),
             flat_faces: 0,
+            units: 0,
+            solids: 0,
         };
         let mut input = SelInput::new("Bodies", BODIES, true);
         input.items = vec![Sel::Body { name: "Housing".into() }, Sel::Body { name: "Lid".into() }];
@@ -2268,6 +2343,8 @@ pub(crate) mod tests {
             format: 1,
             quality: 0,
             flat_faces: 0,
+            units: 0,
+            solids: 0,
             open: true,
             slicer: "prusa".into(),
             send_format: "3mf".into(),
@@ -2319,6 +2396,8 @@ pub(crate) mod tests {
             format: 1,
             quality: 0,
             flat_faces: 0,
+            units: 0,
+            solids: 0,
             open: true,
             slicer: slicer.into(),
             send_format: String::new(),
@@ -2423,6 +2502,8 @@ pub(crate) mod tests {
             format: 0,
             quality: 2,
             flat_faces: 0,
+            units: 0,
+            solids: 0,
             open: true,
             slicer: "prusa".into(),
             send_format: String::new(),
@@ -2460,6 +2541,8 @@ pub(crate) mod tests {
             format: 0,
             quality: 0,
             flat_faces: 0,
+            units: 0,
+            solids: 0,
             open: false,
             slicer: String::new(),
             send_format: String::new(),
@@ -2646,6 +2729,8 @@ pub(crate) mod tests {
                 format: 0,
                 quality: 0,
                 flat_faces: 0,
+                units: 0,
+                solids: 0,
                 open: false,
                 slicer: String::new(),
                 send_format: String::new(),
@@ -2739,6 +2824,8 @@ pub(crate) mod tests {
             format: 0,
             quality: 0,
             flat_faces: 0,
+            units: 0,
+            solids: 0,
             open: true,
             slicer: slicer.into(),
             send_format: String::new(),
