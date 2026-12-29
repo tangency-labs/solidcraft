@@ -2222,3 +2222,86 @@ fn a_falloff_stops_at_a_locked_side_and_a_wrong_one_is_refused() {
         assert!(refused(&mut s, lift(wrong.clone())).contains("`moves` must list"), "{wrong}");
     }
 }
+
+/// #42539: the quadratic net's corners are its corner control points. Adding (5,0,0)
+/// and (-5,0,0) gives (5,0,0) and (15,20,0). For the large patch the middle control
+/// point is (500,500,0.4); its Bernstein weight at the centre is 1/2 × 1/2,
+/// hence a 0.1 mm bump. Organising features must preserve every world control point.
+#[test]
+fn move_features_keeps_edit_face_world_control_points() {
+    let cases = [
+        ([0, 0, 1], 90, false, true),
+        ([0, 0, 1], -90, false, true),
+        // The single-corner neighbour used to be refused instead of silently changing shape.
+        ([0, 0, 1], 90, false, false),
+        ([1, 0, 0], 90, true, false),
+        ([1, 0, 0], -90, true, false),
+    ];
+    for (axis, angle, bump, opposite) in cases {
+        for moving in [vec!["Net"], vec!["Edit"], vec!["Net", "Edit"]] {
+            for expressions in [false, true] {
+                let what = format!("{axis:?} {angle}, {moving:?}, bump {bump}, expressions {expressions}");
+                let mut s = Session::default();
+                let span = if bump { 1000.0 } else { 20.0 };
+                let amount = if bump { 0.4 } else { 5.0 };
+                let points: Vec<Vec<[f64; 3]>> =
+                    (0..3).map(|i| (0..3).map(|j| [f64::from(i) * span / 2.0, f64::from(j) * span / 2.0, 0.0]).collect()).collect();
+                run(
+                    &mut s,
+                    "surface.from_net",
+                    json!({"net": {"degree": {"u": 2, "v": 2}, "control_points": points}, "body_name": "P", "name": "Net"}),
+                );
+                if expressions {
+                    run(&mut s, "parameters.add", json!({"name": "lift", "expression": format!("{amount} mm")}));
+                }
+                let distance = if expressions { json!("lift") } else { json!(amount) };
+                let mut moves =
+                    if bump { vec![json!({"at": [1, 1], "by": [0, 0, distance]})] } else { vec![json!({"at": [0, 0], "by": [distance, 0, 0]})] };
+                if opposite {
+                    let negative = if expressions { json!("-lift") } else { json!(-amount) };
+                    moves.push(json!({"at": [2, 2], "by": [negative, 0, 0]}));
+                }
+                run(&mut s, "surface.edit_face", json!({"face": [span / 4.0, span / 4.0, 0], "body": "P", "moves": moves, "name": "Edit"}));
+                let check = |s: &mut Session, amount: f64| {
+                    let reply = run(s, "model.control_net", json!({"body": "P", "face": {"index": 0}}));
+                    let got: Vec<Vec<[f64; 3]>> = serde_json::from_value(reply["control_points"].clone()).unwrap();
+                    let mut want = points.clone();
+                    if bump {
+                        want[1][1][2] = amount;
+                    } else {
+                        want[0][0][0] = amount;
+                        if opposite {
+                            want[2][2][0] -= amount;
+                        }
+                    }
+                    assert_eq!(got.len(), want.len(), "{what}: {reply}");
+                    for (row, expected) in got.iter().zip(&want) {
+                        assert_eq!(row.len(), expected.len(), "{what}: {reply}");
+                        assert!(row.iter().zip(expected).all(|(&p, &w)| near(p, w)), "{what}: {got:?}, want {want:?}");
+                    }
+                };
+                check(&mut s, amount);
+                let part = run(&mut s, "component.create", json!({"name": "Part", "activate": false, "grounded": false}));
+                run(
+                    &mut s,
+                    "occurrence.move",
+                    json!({"occurrence": part["occurrence"], "space": "world", "axis": axis, "angle": format!("{angle} deg"), "origin": [0, 0, 0]}),
+                );
+                let result = s.execute("component.move_features", &json!({"features": moving, "component": part["component"]}));
+                assert!(result.is_ok(), "{what}: {result:?}");
+                check(&mut s, amount);
+                run(&mut s, "edit.undo", json!({}));
+                check(&mut s, amount);
+                run(&mut s, "edit.redo", json!({}));
+                check(&mut s, amount);
+                let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+                reopened.refresh();
+                check(&mut reopened, amount);
+                if expressions {
+                    set_lift(&mut reopened, if bump { "0.8 mm" } else { "6 mm" });
+                    check(&mut reopened, if bump { 0.8 } else { 6.0 });
+                }
+            }
+        }
+    }
+}
