@@ -1,0 +1,1 @@
+offset: Tangent Chain of a Shell or a Surface Offset takes only the faces joined smoothly all along an edge, not one across an edge that is smooth only at its middle (#44078)
