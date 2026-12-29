@@ -2268,6 +2268,126 @@ fn post_foot_blends_keep_the_mitre_without_a_through_cut() {
     }
 }
 
+/// A post of radius 10 on a plate 5 thick, both cut by a hole of radius 7 about (0, 15), and by a
+/// notch from y = 9.5 on, on the sides asked for: the hole's rim turns a corner there, 10.44 from
+/// the post's axis, 0.3 past the end of the foot.
+fn post_beside_notched_hole(right: bool, left: bool) -> Body {
+    use solidcore_ops::{boolean::boolean, BooleanOp};
+    let cut = |b, t| boolean(b, t, BooleanOp::Subtract).unwrap().unwrap();
+    let plate = make_box([-25.0, -25.0, 0.0], [50.0, 55.0, 5.0]).unwrap();
+    let post = built(|k| create_cylinder(k, Vec3::new(0.0, 0.0, 5.0), 10.0, 4.0));
+    let b = boolean(plate, post, BooleanOp::Union).unwrap().unwrap();
+    let hole = built(|k| create_cylinder(k, Vec3::new(0.0, 15.0, -1.0), 7.0, 14.0));
+    let mut b = cut(b, hole);
+    for (asked, x) in [(right, 0.0), (left, -14.0)] {
+        if asked {
+            b = cut(b, make_box([x, 9.5, -1.0], [14.0, 5.0, 14.0]).unwrap());
+        }
+    }
+    b
+}
+
+/// The whole foot of the post at its bottom, z = 5.
+fn post_foot_ring(b: &Body) -> Vec<usize> {
+    let e = edge_at(b, [0.0, -10.0, 5.0]);
+    tangent_chain(b, None, &[e], &[], 0.03).unwrap().members
+}
+
+/// tangency-labs/solidcraft#43894: the blend of the foot of [`post_beside_notched_hole`] was
+/// refused where it reaches past the corner. It is the blend made before the hole and the notch
+/// are cut: at each radius r its height over the plate times the arc of radius r left standing,
+/// which ends where the circle meets the hole, or before that the notch's side y = 9.5, at each
+/// end by itself.
+#[test]
+fn a_post_s_foot_blend_reaches_past_a_corner_of_the_hole_it_ends_at() {
+    all_fixes();
+    for (right, left) in [(true, false), (true, true)] {
+        for kind in [Blend::Chamfer, Blend::Round] {
+            for size in [0.5_f64, 1.0, 2.0] {
+                let height = |r: f64| {
+                    let in_from_end = size - (r - 10.0);
+                    match kind {
+                        Blend::Chamfer => in_from_end,
+                        _ => size - (size * size - in_from_end * in_from_end).max(0.0).sqrt(),
+                    }
+                };
+                // the end's angle past the x axis: the hole's circle there, x^2 + (y - 15)^2 = 49
+                let end = |r: f64, notched: bool| {
+                    let hole = (r * r + 225.0 - 49.0) / 30.0;
+                    let y = if notched { hole.min(9.5) } else { hole };
+                    det::asin(y / r)
+                };
+                let area = |r: f64| r * height(r) * (PI + end(r, right) + end(r, left));
+                // Simpson's rule on each side of the corner's radius. The round's height has an
+                // endless slope at the post, so r runs as 10 + size s^4 there
+                let corner = ((49.0_f64 - 5.5 * 5.5) + 9.5 * 9.5).sqrt();
+                let over = |from: f64, to: f64| {
+                    let n = 4000;
+                    let [a, z] = [from, to].map(|r| ((r - 10.0) / size).sqrt().sqrt());
+                    let step = (z - a) / f64::from(n);
+                    let mut sum = 0.0;
+                    for i in 0..=n {
+                        let s = a + step * f64::from(i);
+                        let weight = match i {
+                            0 => 1.0,
+                            i if i == n => 1.0,
+                            i if i % 2 == 1 => 4.0,
+                            _ => 2.0,
+                        };
+                        sum += weight * area(10.0 + size * s * s * s * s) * 4.0 * size * s * s * s;
+                    }
+                    sum * step / 3.0
+                };
+                let added = over(10.0, corner) + over(corner, 10.0 + size);
+
+                let b = post_beside_notched_hole(right, left);
+                let before = volume(&b);
+                let foot = post_foot_ring(&b);
+                blend(&b, kind, &foot, &[size], &[], Corners::Filled)
+                    .unwrap_or_else(|e| panic!("{kind:?} {size}, left {left}: {e:?}"));
+                assert!(b.check(CheckLevel::All).unwrap().is_valid());
+                assert_eq!(b.solid_count().unwrap(), 1);
+                let got = volume(&b) - before;
+                assert!(
+                    (got - added).abs() < 1e-5,
+                    "{kind:?} {size}, left {left}: added {got}, not {added}"
+                );
+            }
+        }
+    }
+}
+
+/// #43894: what the foot's blend must not cover or join. A slot in the post alone, down to the
+/// plate, still stands open beside the blend, or the blend is refused.
+#[test]
+fn a_post_s_foot_blend_past_a_corner_leaves_a_slot_in_the_post_open() {
+    use solidcore_ops::{boolean::boolean, BooleanOp, PointClass};
+    all_fixes();
+    for kind in [Blend::Chamfer, Blend::Round] {
+        let slot = make_box([-12.0, -1.0, 5.0], [6.0, 2.0, 6.0]).unwrap();
+        let b = boolean(
+            post_beside_notched_hole(true, false),
+            slot,
+            BooleanOp::Subtract,
+        )
+        .unwrap()
+        .unwrap();
+        let before = volume(&b);
+        let foot = post_foot_ring(&b);
+        match blend(&b, kind, &foot, &[1.0], &[], Corners::Filled) {
+            Ok(_) => assert!(b.check(CheckLevel::All).unwrap().is_valid()),
+            Err(_) => assert!(rel(volume(&b), before) < 1e-12),
+        }
+        for x in [-9.9, -9.0, -7.0] {
+            assert_eq!(
+                b.classify_point([x, 0.0, 5.05]).unwrap(),
+                PointClass::Outside,
+                "{kind:?} at {x}"
+            );
+        }
+    }
+}
+
 #[test]
 fn post_foot_blends_stop_at_two_independent_cutout_corners_in_one_call() {
     use solidcore_ops::PointClass;
