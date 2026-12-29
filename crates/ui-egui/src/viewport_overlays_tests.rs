@@ -55,7 +55,8 @@ fn details_descriptions_are_pure_and_live_edits_preserve_custom_companions() {
     }
     h.app.run("inspect.zebra", json!({"stripes":14.5})).unwrap();
     let effect = h.app.session.status_items().remove(0);
-    assert!(matches!(crate::viewport_details::description(&h.app,&effect).settings[0].value,V::Slider{value,..} if value==14.5));
+    let settings = crate::viewport_details::description(&h.app, &effect).settings;
+    assert!(settings.iter().any(|field| field.id == "stripes" && matches!(field.value,V::Slider{value,..} if value==14.5)));
     assert_eq!(
         crate::viewport_details::edit_params(&h.app, &effect, "stripes", &V::Slider { value: 18.75, min: 1.0, max: 200.0 }).unwrap()["stripes"],
         18.75
@@ -259,6 +260,65 @@ fn details_record_scope_preserves_mixed_limits_and_stale_targets_never_move_came
     assert!(crate::viewport_details::description(&h.app, &effect).findings.iter().all(|row| !row.target));
 }
 
+/// Zebra's card (#39291): the pattern is a choice in it, the light shows for the isophotes only,
+/// and each edit keeps the other settings.
+#[test]
+fn zebra_details_switch_the_pattern_and_place_the_light() {
+    use crate::ui_kit::{DetailEvent, DetailValue as V};
+    use cad_values::Vec3;
+    use solidcraft_engine::SurfaceAnalysis;
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.run("solid.box", json!({"length":10,"width":10,"height":10})).unwrap();
+    let undo = h.app.session.undo.len();
+    h.app.run("inspect.zebra", json!({"stripes":14.5})).unwrap();
+    h.frames(3);
+    let owner = crate::viewport_status::identity(&h.app.session.status_items()[0]);
+    h.step(&json!({"click":{"handle":format!("viewport_status:{owner}:setting")}})).unwrap();
+    h.frames(3);
+    let settings = |h: &Harness| -> Vec<(String, V)> {
+        let effect = h.app.session.status_items().remove(0);
+        crate::viewport_details::description(&h.app, &effect).settings.into_iter().map(|field| (field.id, field.value)).collect()
+    };
+    let ids = |h: &Harness| settings(h).into_iter().map(|(id, _)| id).collect::<Vec<_>>();
+    // An axis row gives no rectangle of its own, so the light's row shows in how far the stripes
+    // lie below the pattern.
+    let stripes_below_pattern = || {
+        let top = |field: &str| crate::scenario::rect_of(&format!("details:field:{field}")).map(|rect| rect.top());
+        top("stripes").zip(top("pattern")).map(|(stripes, pattern)| stripes - pattern).expect("both rows are drawn")
+    };
+    let zebra = |light| Some(SurfaceAnalysis::Zebra { stripes: 14.5, light });
+    assert_eq!(ids(&h), ["pattern", "stripes"]);
+    let without_light = stripes_below_pattern();
+    assert!(without_light > 0.0);
+
+    // Choosing an entry of the dropdown sends the choice with its index.
+    let pick = |h: &mut Harness, selected: usize| {
+        let Some((_, V::Choice { options, .. })) = settings(h).into_iter().find(|(id, _)| id == "pattern") else { panic!("a choice") };
+        assert_eq!(options, ["Reflection", "Isophotes"]);
+        crate::viewport_details::dispatch(&mut h.app, &h.ctx, &owner, DetailEvent::Change("pattern".into(), V::Choice { selected, options }));
+        h.frames(3);
+    };
+    pick(&mut h, 1);
+    assert_eq!(h.app.session.analysis, zebra(Some(Vec3::Z)), "the light starts along Z and the stripes stay");
+    assert_eq!(ids(&h), ["pattern", "light", "stripes"]);
+    assert!(stripes_below_pattern() > 1.5 * without_light, "the light's row lies between them");
+
+    let along_x = V::Axis { value: [1.0, 0.0, 0.0], current: "X".into() };
+    crate::viewport_details::dispatch(&mut h.app, &h.ctx, &owner, DetailEvent::Change("light".into(), along_x));
+    assert_eq!(h.app.session.analysis, zebra(Some(Vec3::X)));
+    let more = V::Slider { value: 20.0, min: 1.0, max: 200.0 };
+    crate::viewport_details::dispatch(&mut h.app, &h.ctx, &owner, DetailEvent::Change("stripes".into(), more));
+    assert_eq!(h.app.session.analysis, Some(SurfaceAnalysis::Zebra { stripes: 20.0, light: Some(Vec3::X) }), "the light stays");
+    let fewer = V::Slider { value: 14.5, min: 1.0, max: 200.0 };
+    crate::viewport_details::dispatch(&mut h.app, &h.ctx, &owner, DetailEvent::Change("stripes".into(), fewer));
+
+    pick(&mut h, 0);
+    assert_eq!(h.app.session.analysis, zebra(None));
+    assert_eq!(stripes_below_pattern(), without_light, "the light's row is gone");
+    assert_eq!(h.app.session.undo.len(), undo, "a view setting makes no undo step");
+}
+
 #[test]
 fn modern_details_cards_open_focus_suspend_and_close_before_effects() {
     for (command, params, field) in [
@@ -329,7 +389,7 @@ fn details_native_value_edits_run_real_commands_without_design_history() {
         h.frames(3);
         let value = match h.app.session.status_items()[0].setting {
             solidcraft_engine::status_items::StatusSetting::Draft { angle_deg, .. } => angle_deg,
-            solidcraft_engine::status_items::StatusSetting::Zebra { stripes } => stripes,
+            solidcraft_engine::status_items::StatusSetting::Zebra { stripes, .. } => stripes,
             solidcraft_engine::status_items::StatusSetting::Section { origin_mm, .. } => origin_mm[2],
             _ => panic!("real edited setting expected"),
         };
@@ -554,7 +614,7 @@ fn details_outside_close_returns_live_owner_focus_and_replacement_reconciles() {
     h.app.run("inspect.zebra", json!({"stripes":14.5})).unwrap();
     h.frames(3);
     assert!(h.app.viewport_status.open_key.is_none());
-    assert!(matches!(h.app.session.analysis,Some(solidcraft_engine::SurfaceAnalysis::Zebra{stripes}) if stripes==14.5));
+    assert!(matches!(h.app.session.analysis,Some(solidcraft_engine::SurfaceAnalysis::Zebra{stripes, ..}) if stripes==14.5));
     assert!(crate::scenario::rect_of("viewport_status:card").is_none());
 }
 
@@ -2235,6 +2295,7 @@ fn live_analysis_status_uses_session_settings_and_declared_clear_without_history
     let before = (h.app.session.doc.to_json(), h.app.session.undo.len());
     for (command, params, expected, key) in [
         ("inspect.zebra", json!({"stripes":14.5}), "14.5 stripes", false),
+        ("inspect.zebra", json!({"stripes":14.5,"pattern":"isophote"}), "Isophotes · 14.5 stripes", false),
         ("inspect.draft", json!({"pull":[0,0,1],"angle":7.5}), "Z · 7.5°", true),
         ("inspect.environment_map", json!({}), "", false),
         ("inspect.accessibility", json!({"direction":[0,0,1]}), "from Z", true),
@@ -4168,6 +4229,12 @@ fn an_analysis_takes_its_direction_from_the_selection_and_reverses_it() {
         }
     }
     let near = |got: [f64; 3], want: [f64; 3]| assert!(got.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-9), "{got:?} is not {want:?}");
+    let refused = |h: &mut Harness, press: &dyn Fn(&mut Harness, &str)| {
+        h.app.status = None;
+        press(h, "direction_selection");
+        let status = h.app.status.as_ref().expect("a message");
+        assert!(status.0 == tr!("ui.details_use_selection_none") && status.2, "{status:?}");
+    };
     for (command, params) in [
         ("inspect.draft", json!({"angle":3.5})),
         ("inspect.accessibility", json!({})),
@@ -4190,7 +4257,7 @@ fn an_analysis_takes_its_direction_from_the_selection_and_reverses_it() {
 
         // Nothing selected: the direction stays, and a message says what to select.
         h.app.session.selection.clear();
-        press(&mut h, "direction_selection");
+        refused(&mut h, &press);
         assert_eq!(direction(&h), start, "{command}");
 
         // The round face gives the pin's axis, and Reverse the opposite.
@@ -4222,7 +4289,49 @@ fn an_analysis_takes_its_direction_from_the_selection_and_reverses_it() {
         press(&mut h, "direction_selection");
         near(direction(&h), [1.0, 0.0, 0.0]);
         h.app.session.selection = vec![axis, plane];
-        press(&mut h, "direction_selection");
+        refused(&mut h, &press);
         near(direction(&h), [1.0, 0.0, 0.0]);
+    }
+}
+
+/// #38920: a straight edge and a sketch line give an analysis their direction, and so does a part's
+/// origin plane picked by its Browser row while the part's Origin folder is off, as it is by default.
+#[test]
+fn an_analysis_takes_its_direction_from_an_edge_a_sketch_line_and_a_hidden_origin_plane() {
+    use solidcraft_engine::status_items::StatusSetting;
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    let part = h.app.run("component.create", json!({"name":"Part","grounded":false})).unwrap()["occurrence"].as_u64().unwrap();
+    h.app.run("component.activate", json!({"component":"root"})).unwrap();
+    h.app.run("occurrence.move", json!({"occurrence":part,"translate":[60,40,0],"axis":[0,0,1],"angle":"90 deg"})).unwrap();
+    h.app.run("solid.box", json!({"length":10,"width":20,"height":30,"body_name":"Box"})).unwrap();
+    let sketch = h.app.run("sketch.create", json!({"plane":"XY"})).unwrap()["sketch"].as_u64().unwrap();
+    h.app.run("sketch.line", json!({"points":[[0,0],[30,40]],"ids":["slope"]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("inspect.accessibility", json!({})).unwrap();
+    assert!(h.app.session.visibility.shown_component_origins.is_empty(), "the part's Origin is off");
+    let near = |got: [f64; 3], want: [f64; 3]| assert!(got.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-9), "{got:?} is not {want:?}");
+    let along = |h: &mut Harness, sel: Sel, want: [f64; 3]| {
+        let effect = h.app.session.status_items().remove(0);
+        let key = crate::viewport_status::identity(&effect);
+        let ctx = h.ctx.clone();
+        h.app.session.selection = vec![sel.clone()];
+        crate::viewport_details::dispatch(&mut h.app, &ctx, &key, crate::ui_kit::DetailEvent::Action("direction_selection".into()));
+        let StatusSetting::Accessibility { direction: [x, y, z] } = h.app.session.status_items().remove(0).setting else { panic!("{sel:?}") };
+        // Either way along it: `want` has no negative number.
+        near([x, y, z].map(f64::abs), want);
+    };
+    along(&mut h, Sel::SketchCurve { id: "slope".into(), sketch: Some(sketch) }, [0.6, 0.8, 0.0]);
+    // Turned a quarter about Z, the part's YZ plane faces along the world's Y.
+    along(&mut h, Sel::Plane { name: solidcraft_engine::origins::key(&[part], "YZ"), feature: None }, [0.0, 1.0, 0.0]);
+    let edges = {
+        let mesh = crate::open_meshing::session_world(&h.app.session).body("Box").unwrap().mesh();
+        mesh.edges.iter().map(|edge| (*edge.first().unwrap(), *edge.last().unwrap())).collect::<Vec<_>>()
+    };
+    assert_eq!(edges.len(), 12);
+    for (index, (a, b)) in edges.into_iter().enumerate() {
+        // A box's edge runs along the one axis its ends differ on.
+        let way = [(a.x, b.x), (a.y, b.y), (a.z, b.z)].map(|(from, to)| if (from - to).abs() < 1e-6 { 0.0 } else { 1.0 });
+        along(&mut h, Sel::Edge { body: "Box".into(), index, point: a }, way);
     }
 }

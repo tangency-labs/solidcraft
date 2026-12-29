@@ -629,21 +629,22 @@ impl<'a> Table<'a> {
         self.reveal = Some(rect);
     }
 
-    pub fn headers(&self, ui: &mut Ui, header: impl FnMut(&mut Ui, usize) -> bool) {
-        self.headers_impl(ui, None, header);
+    pub fn headers(&self, ui: &mut Ui, mut header: impl FnMut(&mut Ui, usize) -> bool) {
+        self.headers_impl(ui, None, &mut header);
     }
 
     /// Headers with a draggable divider after each column. A drag stores that column's width
     /// under `key` (egui persisted memory, shared by every table using the key so sections stay
     /// lined up); a double-click returns the column to its automatic width.
-    pub fn headers_resizable(&self, ui: &mut Ui, key: egui::Id, header: impl FnMut(&mut Ui, usize) -> bool) {
-        self.headers_impl(ui, Some(key), header);
+    pub fn headers_resizable(&self, ui: &mut Ui, key: egui::Id, mut header: impl FnMut(&mut Ui, usize) -> bool) {
+        self.headers_impl(ui, Some(key), &mut header);
     }
 
     /// The heading row shared by `headers` and `headers_resizable`: one clipped cell per column,
     /// `header` drawing a custom heading or the label, and a divider between columns when `resize`
     /// names the key their dragged widths are stored under.
-    fn headers_impl(&self, ui: &mut Ui, resize: Option<egui::Id>, mut header: impl FnMut(&mut Ui, usize) -> bool) {
+    #[inline(never)]
+    fn headers_impl(&self, ui: &mut Ui, resize: Option<egui::Id>, header: &mut dyn FnMut(&mut Ui, usize) -> bool) {
         let t = Tokens::get();
         let width = self.width();
         let (rect, _) = ui.allocate_exact_size(vec2(width, row_height() + t.space_6), egui::Sense::hover());
@@ -890,6 +891,16 @@ impl<'a> Table<'a> {
     }
 
     fn row_content(&mut self, ui: &mut Ui, key: &str, selected: bool, force: bool, add: impl FnOnce(&mut TableRow<'_>)) -> Response {
+        let mut add = Some(add);
+        self.row_content_impl(ui, key, selected, force, &mut |row| {
+            if let Some(f) = add.take() {
+                f(row);
+            }
+        })
+    }
+
+    #[inline(never)]
+    fn row_content_impl(&mut self, ui: &mut Ui, key: &str, selected: bool, force: bool, add: &mut dyn FnMut(&mut TableRow<'_>)) -> Response {
         let t = Tokens::get();
         let (allocation, _) = ui.allocate_exact_size(vec2(self.width(), self.row_height()), egui::Sense::hover());
         let rect = allocation.shrink2(vec2(t.space_4, 0.0));
@@ -1025,11 +1036,24 @@ pub struct TableRow<'a> {
 
 impl TableRow<'_> {
     /// Place an inline field, text, choice or row actions in the next clipped cell.
+    #[inline]
     pub fn cell<R>(&mut self, add: impl FnOnce(&mut Ui) -> R) -> R {
         self.cell_with_info(egui::UiStackInfo::default(), add)
     }
 
+    #[inline]
     pub(super) fn cell_with_info<R>(&mut self, info: egui::UiStackInfo, add: impl FnOnce(&mut Ui) -> R) -> R {
+        let (builder, placed, width, compact) = self.prepare_cell(info);
+        self.ui
+            .scope_builder(builder, |child| {
+                style_cell_ui(child, placed, width, compact);
+                add(child)
+            })
+            .inner
+    }
+
+    #[inline(never)]
+    fn prepare_cell(&mut self, info: egui::UiStackInfo) -> (egui::UiBuilder, PlacedCell, f32, bool) {
         let width = self.widths.get(self.column).copied().unwrap_or(0.0);
         let label = self.columns.get(self.column).map_or("", |c| c.label);
         let at = egui::Rect::from_min_size(egui::pos2(self.left, self.rect.top()), vec2(width, self.rect.height()));
@@ -1044,38 +1068,34 @@ impl TableRow<'_> {
         if self.compact {
             stack = stack.with_tag(COMPACT_TABLE);
         }
-        let compact = self.compact;
-        self.ui
-            .scope_builder(
-                egui::UiBuilder::new()
-                    .id_salt(self.column)
-                    .max_rect(placed.rect)
-                    .layout(egui::Layout::left_to_right(egui::Align::Center))
-                    .ui_stack_info(stack),
-                |ui| {
-                    ui.set_clip_rect(placed.clip(ui.clip_rect()));
-                    // Native dropdowns use the same inside focus border as cell editors.
-                    // Keep this local to table cells; regular forms retain their styling.
-                    let focus = solidcraft_theme::TabAccent::number_focus_color(ui);
-                    let t = Tokens::get();
-                    let visuals = ui.visuals_mut();
-                    visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.0, t.control_border.lerp_to_gamma(t.form_dim, 0.35));
-                    visuals.widgets.active.bg_stroke = egui::Stroke::new(1.5, focus);
-                    visuals.widgets.open.bg_stroke = egui::Stroke::new(1.5, focus);
-                    for state in [&mut visuals.widgets.inactive, &mut visuals.widgets.hovered, &mut visuals.widgets.active, &mut visuals.widgets.open]
-                    {
-                        state.corner_radius = t.control_radius.into();
-                        state.expansion = 0.0;
-                    }
-                    ui.spacing_mut().text_edit_width = width;
-                    if compact {
-                        ui.spacing_mut().interact_size.y = compact_cell_control_height();
-                        ui.spacing_mut().button_padding = vec2(t.space_6, t.space_2);
-                    }
-                    add(ui)
-                },
-            )
-            .inner
+        let builder = egui::UiBuilder::new()
+            .id_salt(self.column)
+            .max_rect(placed.rect)
+            .layout(egui::Layout::left_to_right(egui::Align::Center))
+            .ui_stack_info(stack);
+        (builder, placed, width, self.compact)
+    }
+}
+
+#[inline(never)]
+fn style_cell_ui(ui: &mut Ui, placed: PlacedCell, width: f32, compact: bool) {
+    ui.set_clip_rect(placed.clip(ui.clip_rect()));
+    // Native dropdowns use the same inside focus border as cell editors.
+    // Keep this local to table cells; regular forms retain their styling.
+    let focus = solidcraft_theme::TabAccent::number_focus_color(ui);
+    let t = Tokens::get();
+    let visuals = ui.visuals_mut();
+    visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.0, t.control_border.lerp_to_gamma(t.form_dim, 0.35));
+    visuals.widgets.active.bg_stroke = egui::Stroke::new(1.5, focus);
+    visuals.widgets.open.bg_stroke = egui::Stroke::new(1.5, focus);
+    for state in [&mut visuals.widgets.inactive, &mut visuals.widgets.hovered, &mut visuals.widgets.active, &mut visuals.widgets.open] {
+        state.corner_radius = t.control_radius.into();
+        state.expansion = 0.0;
+    }
+    ui.spacing_mut().text_edit_width = width;
+    if compact {
+        ui.spacing_mut().interact_size.y = compact_cell_control_height();
+        ui.spacing_mut().button_padding = vec2(t.space_6, t.space_2);
     }
 }
 

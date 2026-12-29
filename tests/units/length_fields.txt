@@ -507,6 +507,20 @@ form.prototype.tool.preview .make_symmetric<MakeSymmetric>.plane<PlaneOrFace><Pl
 form.prototype.tool.preview .make_symmetric<MakeSymmetric>.plane<PlaneOrFace><Plane>.origin<PointExpr3>.y LengthExpr
 form.prototype.tool.preview .make_symmetric<MakeSymmetric>.plane<PlaneOrFace><Plane>.origin<PointExpr3>.z LengthExpr
 form.prototype.tool.preview .make_symmetric<MakeSymmetric>.plane<PlaneOrFace><Plane>.origin<PointExpr3>[] LengthExpr
+form.prototype.tool.preview .revolve<Revolve>.axis<RevolveAxis>.edge Point3
+form.prototype.tool.preview .revolve<Revolve>.axis<RevolveAxis>.face Point3
+form.prototype.tool.preview .revolve<Revolve>.axis<RevolveAxis>.origin PointExpr3
+form.prototype.tool.preview .revolve<Revolve>.axis<RevolveAxis>.origin<PointExpr3>.x LengthExpr
+form.prototype.tool.preview .revolve<Revolve>.axis<RevolveAxis>.origin<PointExpr3>.y LengthExpr
+form.prototype.tool.preview .revolve<Revolve>.axis<RevolveAxis>.origin<PointExpr3>.z LengthExpr
+form.prototype.tool.preview .revolve<Revolve>.axis<RevolveAxis>.origin<PointExpr3>[] LengthExpr
+form.revolve .axis<RevolveAxis>.edge Point3
+form.revolve .axis<RevolveAxis>.face Point3
+form.revolve .axis<RevolveAxis>.origin PointExpr3
+form.revolve .axis<RevolveAxis>.origin<PointExpr3>.x LengthExpr
+form.revolve .axis<RevolveAxis>.origin<PointExpr3>.y LengthExpr
+form.revolve .axis<RevolveAxis>.origin<PointExpr3>.z LengthExpr
+form.revolve .axis<RevolveAxis>.origin<PointExpr3>[] LengthExpr
 frame.end_cap .chamfer LengthExpr
 frame.end_cap .faces[]<FacePick>.face Point3
 frame.end_cap .offset LengthExpr
@@ -1173,6 +1187,7 @@ sketch.project .refs<ProjectRefs>[]<ProjectRef>.edge Point3
 sketch.project .refs<ProjectRefs>[]<ProjectRef>.face Point3
 sketch.project .refs<ProjectRefs>[]<ProjectRef>.vertex Point3
 sketch.project_to_surface .face Point3
+sketch.project_to_surface .faces<TargetFaces>[].face Point3
 sketch.rectangle.center .center<CornerOrSnap> Point2
 sketch.rectangle.center .center<CornerOrSnap>.on_edge Point3
 sketch.rectangle.center .center<CornerOrSnap>.vertex Point3
@@ -1568,6 +1583,7 @@ solid.revolve .to.plane<Plane>.origin<PointExpr3>.y LengthExpr
 solid.revolve .to.plane<Plane>.origin<PointExpr3>.z LengthExpr
 solid.revolve .to.plane<Plane>.origin<PointExpr3>[] LengthExpr
 solid.rib .depth LengthExpr
+solid.rib .end_offset LengthExpr
 solid.rib .fillet LengthExpr
 solid.rib .growth<RibGrowthParam><GeoRef>.edge Point3
 solid.rib .growth<RibGrowthParam><GeoRef>.face Point3
@@ -1578,6 +1594,7 @@ solid.rib .growth<RibGrowthParam><GeoRef>.plane<Plane>.origin<PointExpr3>.z Leng
 solid.rib .growth<RibGrowthParam><GeoRef>.plane<Plane>.origin<PointExpr3>[] LengthExpr
 solid.rib .growth<RibGrowthParam><GeoRef>.point Point3
 solid.rib .growth<RibGrowthParam><GeoRef>.vertex Point3
+solid.rib .start_offset LengthExpr
 solid.rib .thickness LengthExpr
 solid.scale .about<ScaleAboutParam><GeoRef>.edge Point3
 solid.scale .about<ScaleAboutParam><GeoRef>.face Point3
@@ -1681,6 +1698,7 @@ solid.vertex_chamfer .distance2 LengthExpr
 solid.vertex_chamfer .distance3 LengthExpr
 solid.vertex_chamfer .vertices<VertexPoints>[] Point3
 solid.web .depth LengthExpr
+solid.web .end_offset LengthExpr
 solid.web .fillet LengthExpr
 solid.web .growth<RibGrowthParam><GeoRef>.edge Point3
 solid.web .growth<RibGrowthParam><GeoRef>.face Point3
@@ -1691,6 +1709,7 @@ solid.web .growth<RibGrowthParam><GeoRef>.plane<Plane>.origin<PointExpr3>.z Leng
 solid.web .growth<RibGrowthParam><GeoRef>.plane<Plane>.origin<PointExpr3>[] LengthExpr
 solid.web .growth<RibGrowthParam><GeoRef>.point Point3
 solid.web .growth<RibGrowthParam><GeoRef>.vertex Point3
+solid.web .start_offset LengthExpr
 solid.web .thickness LengthExpr
 solid.wedge .corner PointExpr3
 solid.wedge .corner<PointExpr3>.x LengthExpr

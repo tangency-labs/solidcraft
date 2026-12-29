@@ -1253,6 +1253,32 @@ fn a_joint_made_as_an_assembly_constraint_is_refused() {
     assert!(e.contains("assembly constraint"), "{e}");
 }
 
+#[test]
+fn a_flat_fastener_seat_replays_with_the_wall_and_chamfer_walk() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Base", "grounded": true, "activate": true}));
+    run(&mut s, "solid.box", json!({"length": 60, "width": 30, "height": 20, "body_name": "Plate", "name": "Blank"}));
+    run(&mut s, "solid.hole", json!({"position": [20, 15, 20], "diameter": 6.6}));
+    run(&mut s, "solid.chamfer", json!({"edges": [[23.3, 15, 20]], "distance": 1, "name": "Mouth"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "parts.fastener", json!({"family": "socket_head_cap_screw", "size": "M6", "at": [23.3, 15, 18]}));
+    let exported = script(&mut s);
+    let seat = exported["commands"].as_array().unwrap().iter().find(|c| c["command"] == "joint.create").unwrap();
+    assert_eq!(seat["params"]["a"]["past_chamfer"], true, "{seat}");
+    assert!(seat["params"]["a"]["circle"].is_string(), "the wall's name survives replay: {seat}");
+    let mut t = replay(&exported);
+    let host = t.doc.assembly.joints[0].a.clone();
+    assert!(matches!(host.snap, solidcraft_doc::joints::Snap::CircleCenter { past_chamfer: true, .. }));
+    let frame = t.doc.origin_world(&t.model.state(), &host).unwrap();
+    // The flat support is the plate's z=20 top; the 1 mm chamfer's foot is z=19.
+    assert!((frame[3][2] - 20.0).abs() < 1e-6);
+    run(&mut t, "timeline.suppress", json!({"feature": "Mouth", "suppressed": true}));
+    run(&mut t, "timeline.edit", json!({"feature": "Blank", "set": {"height": "28 mm"}}));
+    let frame = t.doc.origin_world(&t.model.state(), &host).unwrap();
+    // With no chamfer, the same bore opens directly on the new z=28 top face.
+    assert!((frame[3][2] - 28.0).abs() < 1e-6);
+}
+
 /// A standard part replays through parts.insert at its own ids: the library
 /// rebuilds its features, its seat joint travels through the joint pass (not
 /// as picks), and the part properties the design edited come back.
