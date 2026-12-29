@@ -4676,6 +4676,7 @@ mod glyph_zoom_tests {
             ("//", Some("c_parallel")),
             ("\u{22a5}", Some("c_perpendicular")),
             ("T", Some("c_tangent")),
+            ("Col", Some("c_collinear")),
             ("Mid", Some("c_midpoint")),
             ("H", Some("c_horizontal")),
             ("V", Some("c_vertical")),

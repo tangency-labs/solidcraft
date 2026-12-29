@@ -605,6 +605,10 @@ to prefer a line midpoint instead; hold Ctrl/Cmd or Alt/Option (the default supp
 to stop snapping for that gesture. Scripts pass `"x:<curve>+<curve>:x,y"` as a point
 argument, the same way `"mid:<line>"` and `"on:<curve>:x,y"` work.
 
+**Line** also snaps parallel or perpendicular to other lines. A line started at the end of a
+slanted line snaps straight on from it. A dashed guide and the constraint's icon show the snap, and
+the click adds the constraint: Parallel, Perpendicular or, straight on, Collinear.
+
 To trace between existing points, start **Line** and clear **Infer constraints** in the Sketch
 Palette under **Feature Options**. The endpoints still snap to the points you pick. Guides still
 show where the line will land, but the line stays free to change direction when the points move.

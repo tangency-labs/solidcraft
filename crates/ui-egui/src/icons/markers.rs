@@ -115,6 +115,7 @@ pub(crate) fn snap_icon(label: &str) -> Option<&'static str> {
         "//" => "c_parallel",
         "\u{22a5}" => "c_perpendicular",
         "T" => "c_tangent",
+        "Col" => "c_collinear",
         "Mid" => "c_midpoint",
         "H" => "c_horizontal",
         "V" => "c_vertical",
