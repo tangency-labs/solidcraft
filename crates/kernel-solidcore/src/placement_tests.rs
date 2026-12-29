@@ -184,6 +184,35 @@ fn a_box_scaled_or_sheared_keeps_its_planes() {
     assert!((volume(&stretched) - 4000. * std::f64::consts::PI).abs() < 5., "{}", volume(&stretched));
 }
 
+/// A turned L-block with a square hole, scaled by different factors, has faces whose planes' axes
+/// are no longer square to each other. Each face still measures its own area and centroid: the
+/// map takes the centroid with it, and the area grows by the length of the unit normal's image
+/// under the map's cofactors. Equal factors, which keep the axes square, measure so too.
+#[test]
+fn a_turned_body_scaled_unevenly_measures_each_face() {
+    use solidcore_record::{Loop2, Region2, Vec2};
+    let square = |a: f64, b: f64| vec![Vec2::new(a, a), Vec2::new(a, b), Vec2::new(b, b), Vec2::new(b, a)];
+    let ell = [(0., 0.), (20., 0.), (20., 10.), (10., 10.), (10., 20.), (0., 20.)].map(|(x, y)| Vec2::new(x, y));
+    let region = Region2 { outer: Loop2::polygon(&ell), holes: vec![Loop2::polygon(&square(2., 6.))] };
+    let mut plane = solidcore_record::Plane::XY;
+    (plane.origin, plane.x, plane.y) = (Vec3::new(3., -2., 5.), Vec3::new(0.8, 0.6, 0.), Vec3::new(-0.36, 0.48, 0.8));
+    let source = crate::extrude(&plane, &[region], 0.0, 4.0).unwrap().pop().unwrap();
+    let before = source.faces(0.01).unwrap();
+    assert_eq!(before.len(), 12);
+    for by in [[2., 1., 1.], [0.5, 1., 1.], [1., 3., 0.25], [2., 2., 2.]] {
+        let [a, b, c] = by;
+        let matrix = [[a, 0., 0., 0.], [0., b, 0., 0.], [0., 0., c, 0.], [1., 2., 3., 1.]];
+        let scaled = transform_matrix(&source, matrix).unwrap();
+        for (was, is) in before.iter().zip(scaled.faces(0.01).unwrap()) {
+            let n = was.plane_normal.unwrap();
+            let area = was.area * Vec3::new(b * c * n.x, a * c * n.y, a * b * n.z).len();
+            assert!((is.area - area).abs() < 1e-6 * area, "{by:?}, face {}: {} mm2, not {area}", is.index, is.area);
+            let centre = moved(matrix, was.centroid.into());
+            assert!(is.centroid.dist(centre) < 1e-6, "{by:?}, face {}: at {:?}, not {centre:?}", is.index, is.centroid);
+        }
+    }
+}
+
 /// The kind of each blend face's definition: "procedural" or "exact".
 fn blend_kinds(body: &Body) -> Vec<&'static str> {
     use solidcore_record::brep::{Surface, blend::BlendDefinition};
@@ -441,7 +470,7 @@ fn offsets(body: &Body) -> Vec<(solidcore_record::brep::blend::OffsetDefinitionR
         .iter()
         .filter_map(|f| match (&f.surface, &f.nurbs) {
             (Surface::Blend { definition }, Some(net)) => match definition.as_ref() {
-                BlendDefinition::Offset(o) => Some(((**o).clone(), net.clone())),
+                BlendDefinition::Offset(o) => Some(((**o).clone(), (**net).clone())),
                 _ => None,
             },
             _ => None,
@@ -845,4 +874,40 @@ fn a_tiny_turn_of_a_far_part_is_measured_where_it_moves_it() {
     let got = crate::measure_mass(&placed).unwrap();
     assert!((got.bbox.min.y - 9e-5).abs() < 1e-9 && (got.bbox.max.y - 20.00009).abs() < 1e-9, "{got:?}");
     assert!((got.centroid.y - 10.00009).abs() < 1e-9 && (got.volume - 6000.0).abs() < 1e-9 * 6000.0, "{got:?}");
+}
+
+/// #42759: a scale with uneven factors makes a ball's face a spline whose parameter box is the
+/// whole turn, not the face's own. A face of less than half a turn between the ball's two poles
+/// was then read back one whole turn too wide: half a ball joined to the +X face of a box, whose
+/// round is two faces of a quarter turn there, came out 10 % too large, and so did a slice cut
+/// from a ball. By hand: the box and half a ball, or a quarter and three quarters of a ball,
+/// times the three factors.
+#[test]
+fn an_uneven_scale_keeps_the_volume_of_part_of_a_ball() {
+    let ball = 4.0 / 3.0 * std::f64::consts::PI * 15.0_f64.det_powi(3);
+    let slab = crate::box_solid(Vec3::ZERO, Vec3::new(100.0, 70.0, 40.0)).unwrap();
+    let mut parts = Vec::new();
+    for at in [[100.0, 35.0, 20.0], [0.0, 35.0, 20.0], [50.0, 70.0, 20.0], [50.0, 0.0, 20.0], [50.0, 35.0, 40.0], [50.0, 35.0, 0.0]] {
+        let round = crate::sphere(Vec3::from(at), 15.0).unwrap();
+        let part = crate::boolean(&slab, &round, crate::BoolOp::Union).unwrap().unwrap();
+        parts.push((format!("half a ball at {at:?}"), part, 280_000.0 + 0.5 * ball));
+    }
+    let round = crate::sphere(Vec3::ZERO, 15.0).unwrap();
+    for (x, y) in [(0.0, 0.0), (-20.0, 0.0), (0.0, -20.0), (-20.0, -20.0)] {
+        let quarter = crate::box_solid(Vec3::new(x, y, -20.0), Vec3::new(x + 20.0, y + 20.0, 20.0)).unwrap();
+        for (op, share) in [(crate::BoolOp::Intersect, 0.25), (crate::BoolOp::Cut, 0.75)] {
+            let part = crate::boolean(&round, &quarter, op).unwrap().unwrap();
+            parts.push((format!("{share} of a ball, corner {x} {y}"), part, share * ball));
+        }
+    }
+    for [x, y, z] in [[1.0, 1.0, 3.0], [1.0, 1.05, 1.0], [2.0, 0.5, 1.3]] {
+        let matrix = [[x, 0.0, 0.0, 0.0], [0.0, y, 0.0, 0.0], [0.0, 0.0, z, 0.0], [0.0, 0.0, 0.0, 1.0]];
+        for (what, part, volume) in &parts {
+            let scaled = transform_matrix(part, matrix).unwrap();
+            let want = volume * x * y * z;
+            let got = crate::measure(&scaled).unwrap().volume;
+            assert!((got - want).abs() < 1e-7 * want, "{what}, scaled {x} {y} {z}: {got}, not {want}");
+            assert!(scaled.validity().is_empty(), "{what}, scaled {x} {y} {z}: {:?}", scaled.validity());
+        }
+    }
 }
