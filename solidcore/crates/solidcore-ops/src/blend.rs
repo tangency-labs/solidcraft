@@ -3589,10 +3589,15 @@ fn overflow_first(
         contract,
         trim,
     );
-    let first = match pass_or_refuse(k, &mut fresh, lead_pass)? {
+    let mut first = match pass_or_refuse(k, &mut fresh, lead_pass)? {
         Ok(made) => made.faces,
         Err(e) => return Ok(Err(e)),
     };
+    // the rounds' own faces: a wall that the first rounds end on is made anew too, and a round of
+    // the second pass that ends at a smooth vertex of it meets no round there (#43530)
+    if let Some(log) = &k.blend_face_log {
+        first.retain(|f| log.sessions.iter().flatten().any(|m| m.face == *f));
+    }
     let (mut rest_edges, mut rest_sizes, mut rest_turns) = (Vec::new(), Vec::new(), Vec::new());
     for i in rest {
         let mut left = false;

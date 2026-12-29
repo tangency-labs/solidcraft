@@ -44,7 +44,8 @@ struct Side {
 /// blend ending on it from its other vertex ([`taken_along`]), and where nothing else of F or C
 /// lies in the part of them it takes past the vertex ([`is_clear`]). Where the edge turns away,
 /// they meet on its line carried back beside E: the End fits where E is long enough for it and for
-/// what E's other end takes ([`taken_at_end`]). Else the blend ends square to E at the vertex, as
+/// what E's other end takes ([`taken_at_end`]), and where nothing else of the two faces F lies in
+/// the band of the blend over that stretch of E. Else the blend ends square to E at the vertex, as
 /// at a smooth one.
 ///
 /// Gives how far from the vertex on C the End reaches beside C's own edges (0 where it stays on
@@ -83,6 +84,8 @@ pub fn ends_on_the_face_past_a_bend(
     };
     let mut past: Option<(FaceId, FaceId)> = None;
     let mut reached = 0.0_f64;
+    // how much of E the End takes
+    let mut back = 0.0_f64;
     // where the End meets the two edges, if on them
     let mut met = Vec::new();
     for o in [o0, o1] {
@@ -118,7 +121,7 @@ pub fn ends_on_the_face_past_a_bend(
                         target,
                         side.face,
                         &[e, o],
-                        [at, at + side.into * side.rail, hit],
+                        &[at, at + side.into * side.rail, hit],
                     )?)
             {
                 return Ok(None);
@@ -127,9 +130,11 @@ pub fn ends_on_the_face_past_a_bend(
         } else {
             // (where it leaves back along E: a reflex corner, whose rail runs on over F itself)
             let taken = taken_at_end(k, target, e, far, along, side, solver_of)?;
-            if run >= 0.0 || side.rail * run / rise + taken > length {
+            let stretch = side.rail * run / rise;
+            if run >= 0.0 || stretch + taken > length {
                 return Ok(None);
             }
+            back = back.max(stretch);
             reached = reached.max(side.rail / -rise);
         }
     }
@@ -145,8 +150,17 @@ pub fn ends_on_the_face_past_a_bend(
         return Ok(None);
     }
     if let &[h0, h1] = met.as_slice() {
-        if !is_clear(k, target, c, &[o0, o1], [at, h0, h1])? {
+        if !is_clear(k, target, c, &[o0, o1], &[at, h0, h1])? {
             return Ok(None);
+        }
+    }
+    if back > 0.0 {
+        for side in &sides {
+            let (along, into) = (along * back, side.into * side.rail);
+            let band = [at, at + along, at + along + into, at + into];
+            if !is_clear(k, target, side.face, &[e, o0, o1], &band)? {
+                return Ok(None);
+            }
         }
     }
     Ok(Some(reached))
@@ -233,8 +247,9 @@ fn blend_sides(
     ]))
 }
 
-/// How far from the edge `e` a blend of it runs its rail on the face `f`, at `e`'s end `at`: 0
-/// where `e` is not blended, [`BIG_DOUBLE`] where it is and that cannot be read.
+/// How far from the edge `e` a blend of it runs its rail on the face `f`, at `e`'s end `at`, and
+/// the direction into `f` there. `None` where `e` is not blended, [`BIG_DOUBLE`] where it is and
+/// that cannot be read.
 ///
 /// # Errors
 /// Those of [`blend_sides`].
@@ -245,22 +260,22 @@ fn rail_beside(
     at: VertexId,
     f: FaceId,
     solver_of: SolverOf<'_, '_>,
-) -> Result<f64> {
+) -> Result<Option<(f64, Vec3)>> {
+    let unread = Ok(Some((BIG_DOUBLE, Vec3::ZERO)));
     for eu in edge::edgeuses(target, e, None, None)? {
         let Some(fs) = solver_of(eu) else {
             continue;
         };
         let Some(along) = leaving_vertex(k, target, e, at)? else {
-            return Ok(BIG_DOUBLE);
+            return unread;
         };
         let sides = blend_sides(k, target, at, eu, along, fs)?;
-        return Ok(sides
-            .iter()
-            .flatten()
-            .find(|s| s.face == f)
-            .map_or(BIG_DOUBLE, |s| s.rail));
+        return match sides.iter().flatten().find(|s| s.face == f) {
+            Some(s) => Ok(Some((s.rail, s.into))),
+            None => unread,
+        };
     }
-    Ok(0.0)
+    Ok(None)
 }
 
 /// How much of the straight blended edge `e` (its unit tangent `along`, from its other end to
@@ -286,7 +301,7 @@ fn taken_at_end(
         if next == e || !edge::faces(target, next, None)?.contains(&side.face) {
             continue;
         }
-        let beside = rail_beside(k, target, next, at, side.face, solver_of)?;
+        let beside = rail_beside(k, target, next, at, side.face, solver_of)?.map_or(0.0, |b| b.0);
         if let Some(leave) = leaving_vertex(k, target, next, at)? {
             let (run, rise) = (-leave.dot(along), leave.dot(side.into));
             if beside > 0.0 && rise.abs() <= EFF_ZERO {
@@ -303,7 +318,9 @@ fn taken_at_end(
 }
 
 /// How much of the straight edge `o`, which leaves its other end along `leave`, the blends of the
-/// edges at its end `at` take on its `faces`: the farthest their rails meet it from `at`.
+/// edges at its end `at` take on its `faces`: the farthest their rails meet it from `at`. A blend
+/// takes nothing of it where it turns away from the rail, and where it runs on from the blended
+/// edge, at a bend the blend ends square at ([`SMOOTH_BEND`]).
 ///
 /// # Errors
 /// Those of the topology walks and of [`rail_beside`].
@@ -326,20 +343,30 @@ fn taken_along(
             if !on.contains(&f) {
                 continue;
             }
-            let rail = rail_beside(k, target, next, at, f, solver_of)?;
-            if rail > 0.0 {
-                let sin =
-                    leaving_vertex(k, target, next, at)?.map_or(0.0, |d| d.cross(leave).length());
-                taken = taken.max(rail / sin.max(EFF_ZERO));
+            let Some((rail, into)) = rail_beside(k, target, next, at, f, solver_of)? else {
+                continue;
+            };
+            let Some(beside) = leaving_vertex(k, target, next, at)? else {
+                return Ok(BIG_DOUBLE);
+            };
+            let rise = -leave.dot(into);
+            if rail >= BIG_DOUBLE || (rise.abs() < det::sin(SMOOTH_BEND) && beside.dot(leave) < 0.0)
+            {
+                return Ok(BIG_DOUBLE);
+            }
+            if rise >= det::sin(SMOOTH_BEND) {
+                taken = taken.max(rail / rise);
             }
         }
     }
     Ok(taken)
 }
 
-/// Whether no edge of the flat face `f` but those of `own` comes into the triangle `corners` on
-/// it: each lies past one of the triangle's sides with all of its curve's control points, whose
-/// hull holds the curve. An edge that cannot be read so counts as in the triangle.
+/// Whether no edge of the flat face `f` but those of `own` comes into the convex polygon `corners`
+/// on it: each lies past one of the polygon's sides with all of its curve's control points, whose
+/// hull holds the curve, or is straight and has the whole polygon on one side of its line. An edge
+/// that cannot be read so counts as in the polygon. A polygon without area is clear: the End takes
+/// nothing of the face where the rail ends on an edge square to the blended one.
 ///
 /// # Errors
 /// Those of the topology walk and of the curves.
@@ -348,18 +375,29 @@ fn is_clear(
     target: &mut Brep,
     f: FaceId,
     own: &[EdgeId],
-    corners: [Point3; 3],
+    corners: &[Point3],
 ) -> Result<bool> {
-    let [a, b, c] = corners;
     let tol = zone_tol3d(k, target.face(f)?.tolerance);
-    let up = (b - a).cross(c - a);
-    // each side's point and its unit direction out of the triangle
-    let mut out = Vec::new();
-    for (p, q) in [(a, b), (b, c), (c, a)] {
-        if let Ok(d) = (q - p).cross(up).unitize() {
-            out.push((p, d));
-        }
+    let Some((&a, rest)) = corners.split_first() else {
+        return Ok(true);
+    };
+    // twice the area, square to the face
+    let up = rest
+        .iter()
+        .zip(rest.iter().skip(1))
+        .fold(Vec3::ZERO, |sum, (&b, &c)| sum + (b - a).cross(c - a));
+    let sides = corners.iter().zip(corners.iter().skip(1).chain([&a]));
+    let longest = sides
+        .clone()
+        .map(|(&p, &q)| (q - p).length())
+        .fold(0.0, f64::max);
+    if up.length() <= tol * longest {
+        return Ok(true);
     }
+    // each side's point and its unit direction out of the polygon
+    let out: Vec<_> = sides
+        .filter_map(|(&p, &q)| Some((p, (q - p).cross(up).unitize().ok()?)))
+        .collect();
     for e in face4::edges(target, f, None, false, None)? {
         if own.contains(&e) {
             continue;
@@ -371,10 +409,19 @@ fn is_clear(
             return Ok(false);
         };
         let form = curve.canonical()?;
+        let points = &form.control_points;
+        let beside = points.first().zip(points.last()).is_some_and(|(&p, &q)| {
+            (q - p).cross(up).unitize().is_ok_and(|d| {
+                points.iter().all(|&x| (x - p).dot(d).abs() <= tol)
+                    && (corners.iter().all(|&x| (x - p).dot(d) >= -tol)
+                        || corners.iter().all(|&x| (x - p).dot(d) <= tol))
+            })
+        });
         let past = form.weights.iter().all(|&w| w > 0.0)
-            && out
-                .iter()
-                .any(|&(p, d)| form.control_points.iter().all(|&q| (q - p).dot(d) >= -tol));
+            && (beside
+                || out
+                    .iter()
+                    .any(|&(p, d)| points.iter().all(|&q| (q - p).dot(d) >= -tol)));
         if !past {
             return Ok(false);
         }
