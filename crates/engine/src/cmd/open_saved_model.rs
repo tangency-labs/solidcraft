@@ -409,7 +409,10 @@ fn changed_size(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body, tol: f
         let edges = face_edges(a);
         let around: f64 = of_a.iter().filter_map(|i| edges.get(*i)).flatten().map(length).sum();
         let area_tol = tol * (1.0 + std::f64::consts::PI) * around + 1e-5 * area_a.max(area_b);
-        if (area_a - area_b).abs() > area_tol {
+        // With the faces in another order, one of two faces on the same surface can stand in the
+        // other's place, and is not among these. All faces together have the same area then.
+        let all = |x: &solidcraft_kernel::Body| area(x, &(0..x.face_count()).collect::<Vec<_>>());
+        if (area_a - area_b).abs() > area_tol && !all(a).zip(all(b)).is_some_and(|(p, q)| (p - q).abs() <= area_tol) {
             return Some(format!("{CHANGED_AREA}{area_a:.3} mm² saved, {area_b:.3} mm² rebuilt"));
         }
         Some(area_tol)
