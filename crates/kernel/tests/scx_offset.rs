@@ -188,3 +188,166 @@ fn thicken_a_sheet_each_way() {
     agree("thicken -2", || solidcraft_kernel::thicken(&square_sheet(), -2.0, false), Some(200.0));
     agree("thicken symmetric 2", || solidcraft_kernel::thicken(&square_sheet(), 2.0, true), Some(200.0));
 }
+
+/// A block 40 long whose top changes at x = 20 from a straight ramp to an arc or back, with a
+/// corner of the front wall at x = 20 too: from (0, 0) the wall runs along y = 0 to the corner,
+/// then along y = `slope` (x - 20). The back is y = 30, the bottom z = 0.
+struct FoldedTop {
+    slope: f64,
+    /// The arc's centre (x, z), and which half of its circle the top is: 1 above, -1 below.
+    centre: (f64, f64),
+    radius: f64,
+    half: f64,
+    /// The arc is on the side x < 20.
+    arc_first: bool,
+    /// The ramp's rise per mm of x.
+    ramp: f64,
+}
+
+impl FoldedTop {
+    /// A ramp falling 0.4 per mm to z = 20, then the lowest part of an arc of radius 200 rising
+    /// from there; the wall turns outward by 1 in 4.
+    fn ramp_then_arc() -> Self {
+        Self { slope: -0.25, centre: (20.0, 220.0), radius: 200.0, half: -1.0, arc_first: false, ramp: -0.4 }
+    }
+
+    /// An arc of radius 150 rising to z = 40, where its slope is 0.1, then a ramp going on at that
+    /// slope: the two are tangent. The wall turns inward by 1 in 2.
+    fn arc_then_ramp() -> Self {
+        let ramp = 0.1_f64;
+        let up = 150.0 / (1.0 + ramp * ramp).sqrt();
+        Self { slope: 0.5, centre: (20.0 + ramp * up, 40.0 - up), radius: 150.0, half: 1.0, arc_first: true, ramp }
+    }
+
+    /// The height of the top at the fold.
+    fn fold(&self) -> f64 {
+        self.on_arc(20.0)
+    }
+
+    fn on_arc(&self, x: f64) -> f64 {
+        let (cx, cz) = self.centre;
+        cz + self.half * (self.radius * self.radius - (x - cx) * (x - cx)).sqrt()
+    }
+
+    /// The top's height, by the piece of it on the side `first` (x < 20) or the other.
+    fn top(&self, first: bool, x: f64) -> f64 {
+        if first == self.arc_first { self.on_arc(x) } else { self.fold() + self.ramp * (x - 20.0) }
+    }
+
+    /// The outline drawn up to z = 70, and all above the top cut away. The cut's profile lies
+    /// on XZ and reaches 6 mm past the block at either end.
+    fn body(&self) -> Body {
+        let l = |a: (f64, f64), b: (f64, f64)| Seg2::Line { a: Vec2::new(a.0, a.1), b: Vec2::new(b.0, b.1) };
+        let region = |segs| Region2 { outer: Loop2 { segs }, holes: Vec::new() };
+        let end = self.slope * 20.0;
+        let outline = region(vec![
+            l((0.0, 0.0), (20.0, 0.0)),
+            l((20.0, 0.0), (40.0, end)),
+            l((40.0, end), (40.0, 30.0)),
+            l((40.0, 30.0), (0.0, 30.0)),
+            l((0.0, 30.0), (0.0, 0.0)),
+        ]);
+        let (from, to) = (-6.0, 46.0);
+        let piece = |first: bool, a: f64, b: f64| {
+            let (za, zb) = (self.top(first, a), self.top(first, b));
+            if first != self.arc_first {
+                return l((a, za), (b, zb));
+            }
+            let (cx, cz) = self.centre;
+            let start = (za - cz).det_atan2(a - cx);
+            let sweep = (zb - cz).det_atan2(b - cx) - start;
+            Seg2::Arc { center: Vec2::new(cx, cz), radius: self.radius, start, sweep }
+        };
+        let above = region(vec![
+            piece(true, from, 20.0),
+            piece(false, 20.0, to),
+            l((to, self.top(false, to)), (to, 90.0)),
+            l((to, 90.0), (from, 90.0)),
+            l((from, 90.0), (from, self.top(true, from))),
+        ]);
+        let front = Plane { origin: Vec3::ZERO, x: Vec3::X, y: Vec3::Z };
+        let block = solidcraft_kernel::extrude_planar_regions(&Plane::XY, &[outline], 0.0, 70.0).unwrap();
+        let tool = solidcraft_kernel::extrude_planar_regions(&front, &[above], -50.0, 50.0).unwrap();
+        solidcraft_kernel::boolean(&block, &tool, solidcraft_kernel::BoolOp::Cut).unwrap().unwrap()
+    }
+
+    /// The volume by formula with the sloping wall moved out by `out` and leant out by `lean` mm
+    /// per mm of height from z = 0: over x the area between the back and the front wall under
+    /// the top. The wall's line at height z is y = slope (x - 20) - (out + lean z) k, with k the
+    /// length of (1, slope); it and y = 0 bound the part, whichever is further in where the
+    /// corner is convex and whichever is further out where it is not. The height is integrated
+    /// in closed form, x by Simpson's rule on either side of the fold.
+    fn volume(&self, out: f64, lean: f64) -> f64 {
+        let k = (1.0 + self.slope * self.slope).sqrt();
+        let area = |first: bool, x: f64| {
+            let height = self.top(first, x);
+            let (at_floor, per_mm) = (self.slope * (x - 20.0) - out * k, -lean * k);
+            let front = |z: f64| {
+                let y = at_floor + per_mm * z;
+                if self.slope > 0.0 { y.max(0.0) } else { y.min(0.0) }
+            };
+            // The line of z is straight between the floor, the height where it meets y = 0, and
+            // the top: a trapezium each.
+            let meets = if per_mm == 0.0 { 0.0 } else { (-at_floor / per_mm).clamp(0.0, height) };
+            30.0 * height - 0.5 * meets * (front(0.0) + front(meets)) - 0.5 * (height - meets) * (front(meets) + front(height))
+        };
+        let simpson = |first: bool, a: f64, b: f64| {
+            let n = 20_000_u32;
+            let h = (b - a) / f64::from(n);
+            let inner: f64 = (1..n).map(|i| if i % 2 == 1 { 4.0 } else { 2.0 } * area(first, a + h * f64::from(i))).sum();
+            (area(first, a) + inner + area(first, b)) * h / 3.0
+        };
+        simpson(true, 0.0, 20.0) + simpson(false, 20.0, 40.0)
+    }
+
+    /// `op` on the block, certified and fast: a sound body of the volume `truth`, or refused with
+    /// a reason. Work that merely stopped is neither.
+    fn right_or_refused(&self, what: &str, truth: f64, op: impl Fn(&Body) -> solidcraft_kernel::Result<Body>) {
+        use solidcraft_kernel::rigor::{Rigor, with_rigor};
+        let block = held_kernel::with(Arc::new(ScxKernel), || self.body());
+        assert!(close(volume(&block), self.volume(0.0, 0.0), 1e-6), "{what}: the block itself: {}", volume(&block));
+        for rigor in [Rigor::Certified, Rigor::Fast] {
+            match held_kernel::with(Arc::new(ScxKernel), || with_rigor(rigor, || op(&block))) {
+                Ok(made) => {
+                    let got = volume(&made);
+                    println!("{what}, {rigor:?}: built, {got:.4} for {truth:.4}");
+                    assert!(on_scx(&made) && solidcraft_kernel::validity(&made).ok(), "{what}, {rigor:?}: not a sound body");
+                    assert!(close(got, truth, 1e-6), "{what}, {rigor:?}: built without a message with {got} mm³ for {truth}");
+                }
+                Err(solidcraft_kernel::KernelError::Stopped(e)) => panic!("{what}, {rigor:?}: stopped: {e}"),
+                Err(e) => println!("{what}, {rigor:?}: refused: {e}"),
+            }
+        }
+    }
+}
+
+/// Main's #43600: a wall that ends where the two halves of the top meet, moved out so that its
+/// corner leaves that place. In the first part its top edge has to change to the other half of
+/// the top there. With #42611 main kept that edge on its own arc and built 28,633.969 mm³ without
+/// a message.
+#[test]
+fn a_wall_that_ends_at_a_fold_of_the_top_moves_right_or_is_refused() {
+    let (a, b) = (FoldedTop::ramp_then_arc(), FoldedTop::arc_then_ramp());
+    let (moved_a, moved_b) = (a.volume(2.0, 0.0), b.volume(0.5, 0.0));
+    assert!((moved_a - 28_643.0741).abs() < 1e-3 && (moved_b - 44_038.3559).abs() < 1e-3, "main's formula too: {moved_a} {moved_b}");
+    a.right_or_refused("ramp then arc, out by 2", moved_a, |b| solidcraft_kernel::offset_faces(b, &[v(30.0, -2.5, 10.125)], 2.0));
+    b.right_or_refused("arc then ramp, out by 0.5", moved_b, |b| solidcraft_kernel::offset_faces(b, &[v(30.0, 5.0, 20.5)], 0.5));
+}
+
+/// The same two walls drafted about the floor, out and in: the corner keeps its place at the
+/// floor and leaves the fold at the top, to either side of it.
+#[test]
+fn a_wall_that_ends_at_a_fold_of_the_top_drafts_right_or_is_refused() {
+    let parts =
+        [("ramp then arc", FoldedTop::ramp_then_arc(), v(30.0, -2.5, 10.125)), ("arc then ramp", FoldedTop::arc_then_ramp(), v(30.0, 5.0, 20.5))];
+    for (name, part, at) in parts {
+        for degrees in [-3.0_f64, -1.0, 1.0, 3.0] {
+            let angle = degrees.to_radians();
+            // A positive draft leans the wall in along the pull.
+            let truth = part.volume(0.0, -angle.det_tan());
+            part.right_or_refused(&format!("{name}, drafted by {degrees} degrees"), truth, |b| {
+                solidcraft_kernel::draft(b, &[at], &Plane::XY, v(0.0, 0.0, 1.0), angle)
+            });
+        }
+    }
+}
