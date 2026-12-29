@@ -273,8 +273,16 @@ pub(super) fn told(
             stops = longer.map(|e| FilletNotice::StopsAtPartEnd { joint, length: hi - lo, edge_length: e[1] - e[0] });
             let middle = vadd(root, vscale(along, 0.5 * (lo + hi)));
             let laid = laid_along(bead, &Track::Straight { root, along, way: up, off: 0.0 }, hi - lo).filter(|(_, stopped)| stopped.is_some());
-            let (at, stopped) = laid.unwrap_or((middle, None));
-            (-dot(n, m), at, hi - lo, stopped)
+            // (or it stops at an opening past which no stretch had room for the leg: told alike, the path
+            // going on over them)
+            let past = longer.filter(|_| laid.is_none()).and_then(|&ends| {
+                let ways = [up, vunit(vsub(n, vscale(m, dot(n, m))))?];
+                let runs = straight_runs([parts[on[0].0].1, parts[on[1].0].1], root, along, ways, ends)?;
+                let left_out = runs.iter().any(|run| run[0] >= hi || run[1] <= lo);
+                left_out.then_some(runs.last()?[1] - runs.first()?[0])
+            });
+            let (at, stopped) = laid.unwrap_or((middle, past.map(|_| (1, hi - lo))));
+            (-dot(n, m), at, past.unwrap_or(hi - lo), stopped)
         }
         (flat, round) => {
             let (i, origin, axis, radius) = match (flat, round) {
