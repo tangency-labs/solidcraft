@@ -571,7 +571,11 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                 v.set_class_object(PointClassType::Vertex, pc.object());
                 v.find_obj_point_3d(k, geometry)
             };
-            let apart = vertex_point(pc1)?.distance(vertex_point(pc2)?);
+            // (the distance less its rounding, as the end classifications take a vertex within
+            // the tolerance: a corner exactly the tolerance off, a hair past it by rounding, was
+            // on the vertex to the curves and apart from it here, #43995)
+            let (p, q) = (vertex_point(pc1)?, vertex_point(pc2)?);
+            let apart = p.distance(q) - crate::nurbs::math::gamma(8) * (p.length() + q.length());
             if apart.is_nan() || apart > tol {
                 self.apart_vertex_crossings += 1;
                 return Ok((None, false));

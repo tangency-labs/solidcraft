@@ -4464,7 +4464,7 @@ fn circle_arcs_within(
 /// # Errors
 ///
 /// Those of the evaluations and of the drops.
-fn run_along_gap_bound(
+pub(crate) fn run_along_gap_bound(
     k: &Kernel,
     curve: &Curve,
     interval: &Extent1d,
