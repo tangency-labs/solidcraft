@@ -9954,6 +9954,8 @@ fn recall(app: &SolveApp, dialog: &mut Dialog) {
         }
         (Kind::Hole { opts, .. }, Kind::Hole { opts: fresh, .. }) => opts.refs = fresh.refs.clone(),
         (Kind::Primitive { at, .. }, Kind::Primitive { at: fresh, .. }) => *at = *fresh,
+        // Which plane was turned to the view belonged to that cut: a new one is turned itself.
+        (Kind::Section { placement, .. }, Kind::Section { .. }) => placement.faced = None,
         // Every export starts with the tangent edges in it, so that none goes missing unnoticed.
         (Kind::ViewDxf { omit_tangent, .. }, Kind::ViewDxf { omit_tangent: fresh, .. }) => *omit_tangent = *fresh,
         // Whether to place the tool, and the next rule's values, come back; the rules added were
@@ -20994,6 +20996,35 @@ mod section_plane_tests {
         h.frames(2);
         assert_eq!(flipped(&h), toward < 0.0, "another plane is turned to the view");
         cancel(&mut h.app);
+
+        // So is a parallel one, also with its Distance emptied, and a cut started with the last
+        // one's values.
+        h.app.run("construct.plane.offset", json!({"base": "XY", "offset": 10, "name": "Up"})).unwrap();
+        let view = |h: &mut Harness, name: &str| {
+            h.call("ui.view", json!({"view": name}));
+            h.app.cam = h.app.settled_cam();
+        };
+        h.app.preferences.remember_dialog_values = true;
+        for (first, second) in [("top", "bottom"), ("bottom", "top")] {
+            view(&mut h, first);
+            h.step(&json!({"start": "inspect.section"})).unwrap();
+            pick(&mut h, "XY");
+            assert_eq!(flipped(&h), first == "bottom", "XY from {first}");
+            view(&mut h, second);
+            if let Kind::Section { offset, .. } = &mut h.app.dialog.as_mut().unwrap().kind {
+                offset.clear();
+            }
+            pick(&mut h, "Up");
+            assert_eq!(flipped(&h), second == "bottom", "a parallel plane from {second}");
+            let last = h.app.dialog.take().unwrap();
+            remember(&mut h.app, &last);
+            view(&mut h, first);
+            h.step(&json!({"start": "inspect.section"})).unwrap();
+            pick(&mut h, "Up");
+            assert_eq!(flipped(&h), first == "bottom", "the next cut from {first}, on the same plane");
+            cancel(&mut h.app);
+        }
+        h.app.preferences.remember_dialog_values = false;
 
         // A cut that is there keeps its side when it is edited, also one hiding the far side.
         h.call("ui.view", json!({"view": "bottom"}));

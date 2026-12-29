@@ -28,8 +28,8 @@ pub struct Placement {
     /// Text stays as typed until a point or handle moves the centre.
     xy: Option<[String; 2]>,
     replace: Option<usize>,
-    /// The normal of the plane already turned to the view ([`face_view`]): each is turned once.
-    faced: Option<Vec3>,
+    /// The plane already turned to the view ([`face_view`]): each is turned once.
+    pub(super) faced: Option<Plane>,
     /// Point labels live only as long as their picks in this inspection.
     point_types: Vec<(Sel, &'static str)>,
 }
@@ -324,11 +324,14 @@ pub(super) fn face_view(app: &SolveApp, d: &mut Dialog) -> bool {
         return false;
     }
     let s = &app.session;
-    let Ok(picked) = base(s, d, false).map(|plane| plane.normal()) else { return false };
-    if faced.is_some_and(|normal| super::same_cut((Vec3::ZERO, normal), (Vec3::ZERO, picked))) {
+    let Ok(picked) = base(s, d, false) else { return false };
+    // A point or line that joins the pick moves the origin within the plane: still the same one.
+    if faced.is_some_and(|last| {
+        solidcraft_kernel::planar::same_plane(&last, &picked) && super::same_cut((Vec3::ZERO, last.normal()), (Vec3::ZERO, picked.normal()))
+    }) {
         return false;
     }
-    let (Ok((cut, _)), Ok(depth)) = (section_cut(s, d), crate::length_input::eval(&s.doc, offset, ValueKind::Length)) else { return false };
+    let (Ok((cut, _)), Ok(depth)) = (section_cut(s, d), crate::length_input::eval_or_zero(&s.doc, offset, ValueKind::Length)) else { return false };
     let side = super::eye_side(app, cut.offset(-depth).origin, cut.normal());
     let Kind::Section { flip, slice, placement, .. } = &mut d.kind else { return false };
     placement.faced = Some(picked);
