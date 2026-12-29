@@ -2319,32 +2319,34 @@ enum Held {
     Whole,
 }
 
-/// The share of a piece's volume that two builds placing the same faces a rounding apart can make
-/// it differ by: a piece sharing less with a body has nothing of it, one lacking less is all there.
-const SAME_SHARE: f64 = 1e-5;
-
 /// How much of `piece`, a body of the rebuild `rebuilt` of `doc`, the saved body `saved` has: where
 /// the piece is in the assembly or, for one split off that body, where it would be had each Move of
-/// the body moved it too ([`moved_with`]).
+/// the body moved it too (a Move names the bodies it moves, as [`moved_with`] says).
 fn held_by(doc: &Document, piece: &ModelBody, saved: &ModelBody, rebuilt: &ModelState) -> Held {
     let Some(places) = places_of(doc, piece, saved, rebuilt) else { return Held::Part };
     let solid = [piece, saved].iter().all(|body| !body.sheet && !body.body.is_mesh() && !body.body.is_surface());
     places.iter().map(|there| share_held(there, &saved.body, solid)).max().unwrap_or(Held::Part)
 }
 
-/// The places [`held_by`] looks at, in the frame of `saved`. `None` where one can't be worked out.
+/// The places [`held_by`] looks at, in the frame of `saved`: by its component's first placement,
+/// where that has several. `None` where one can't be worked out.
 fn places_of(doc: &Document, piece: &ModelBody, saved: &ModelBody, rebuilt: &ModelState) -> Option<Vec<solidcraft_kernel::Body>> {
-    let mut places = vec![piece.body.clone()];
-    let whole = rebuilt.body(&saved.name).unwrap_or(saved);
-    if piece.support_frame() != whole.support_frame() && split_off(rebuilt, piece, &saved.name) {
-        places.push(moved_with(piece, whole)?);
+    use solidcraft_doc::{is_identity, mat_inverse, mat_mul};
+    let frame = |body: &ModelBody| doc.body_frame_at(body, &[]).ok();
+    let (from, to_saved) = (frame(piece)?, mat_inverse(&frame(saved)?)?);
+    let mut across = vec![mat_mul(&to_saved, &from)];
+    if split_off(rebuilt, piece, &saved.name) {
+        let whole = rebuilt.body(&saved.name).unwrap_or(saved);
+        // In the assembly, so an offset saved for the body, which its piece has in its geometry, is no Move.
+        let (at, is) = (mat_mul(&from, &piece.support_frame()), mat_mul(&frame(whole)?, &whole.support_frame()));
+        let since = mat_mul(&is, &mat_inverse(&at)?);
+        if !is_identity(&since) {
+            across.push(mat_mul(&to_saved, &mat_mul(&since, &from)));
+        }
     }
-    let (from, to) = (doc.body_frame_at(piece, &[]).ok()?, doc.body_frame_at(saved, &[]).ok()?);
-    if from == to {
-        return Some(places);
-    }
-    let across = solidcraft_doc::mat_mul(&solidcraft_doc::mat_inverse(&to)?, &from);
-    places.iter().map(|there| solidcraft_kernel::transform_matrix(there, across).ok()).collect()
+    let place =
+        |m: &solidcraft_doc::Mat| if is_identity(m) { Some(piece.body.clone()) } else { solidcraft_kernel::transform_matrix(&piece.body, *m).ok() };
+    across.iter().map(place).collect()
 }
 
 /// Whether `piece` of `rebuilt` was split off the body `whole`, or off a piece of it.
@@ -2361,27 +2363,30 @@ fn split_off(rebuilt: &ModelState, piece: &ModelBody, whole: &str) -> bool {
 }
 
 /// How much of `piece` the body `by` has, by the volume two solids share, measured as Interference
-/// does. Touching is none: a piece can fill a hole of `by` to its walls.
+/// does. Touching is none: a piece can fill a hole of `by` to its walls. Faces two builds place a
+/// tolerance apart change a volume by up to that over the piece's area, as [`changed_size`] allows.
 fn share_held(piece: &solidcraft_kernel::Body, by: &solidcraft_kernel::Body, solid: bool) -> Held {
-    if solid {
-        if let (Ok(a), Ok(b)) = (piece.exact_bounds(), by.exact_bounds())
-            && a.intersection(&b).is_empty()
-        {
-            return Held::Nothing;
-        }
-        let shared = super::sweep_clearance::shared_volume(piece, by, super::sweep_clearance::shared_volume_floor(piece, by));
-        if let (Ok(shared), Ok(whole)) = (shared, solidcraft_kernel::measure_mass(piece))
-            && whole.volume > 0.0
-        {
-            return match shared / whole.volume {
-                share if share <= SAME_SHARE => Held::Nothing,
-                share if share >= 1.0 - SAME_SHARE => Held::Whole,
-                _ => Held::Part,
-            };
-        }
+    if !solid {
+        return if lies_in(piece, by) { Held::Whole } else { Held::Part };
     }
-    // Not measured: a sheet or a mesh, or solids the kernel can't intersect.
-    if lies_in(piece, by) { Held::Whole } else { Held::Part }
+    if let (Ok(a), Ok(b)) = (piece.exact_bounds(), by.exact_bounds())
+        && a.intersection(&b).is_empty()
+    {
+        return Held::Nothing;
+    }
+    let shared = super::sweep_clearance::shared_volume(piece, by, super::sweep_clearance::shared_volume_floor(piece, by));
+    let (Ok(shared), Ok(all)) = (shared, solidcraft_kernel::measure_mass(piece)) else { return Held::Part };
+    let tol = body_tolerance(piece).max(body_tolerance(by)).min(SNUG) * all.area + 1e-6 * all.volume;
+    // One as thin as the tolerance could be either.
+    if all.volume <= 2.0 * tol {
+        Held::Part
+    } else if shared <= tol {
+        Held::Nothing
+    } else if shared >= all.volume - tol {
+        Held::Whole
+    } else {
+        Held::Part
+    }
 }
 
 /// Those of the bodies `removed` with a kept body that stay in the design: the pieces a later step
@@ -2923,7 +2928,8 @@ fn keep_bodies(
     // A new body that went with a body kept as saved is said, where that one has not all of it.
     let with_kept: Vec<String> = kept
         .iter()
-        .flat_map(|k| k.left_out.iter().filter_map(|name| Some((rebuilt.body(name)?, k))))
+        .flat_map(|k| k.left_out.iter().map(move |name| (name, k)))
+        .filter_map(|(name, k)| Some((rebuilt.body(name)?, k)))
         .map(|(new, k)| {
             format!(
                 "This version also builds {}{}, which the saved design didn't have. It is left out with {}, which is kept as it was saved; Undo shows it",
