@@ -1360,7 +1360,7 @@ fn a_rib_drawn_on_its_support_has_its_thickness_there() {
     const PLATES: f64 = 2.0 * 200.0 * 200.0 * 5.0;
     for normal in [false, true] {
         for (more, wall) in [
-            (json!({"depth": 10, "pull": "Z", "flip": normal}), wall_from_its_foot(10.0)),
+            (json!({"depth": 10, "pull": "Z", "flip": !normal}), wall_from_its_foot(10.0)),
             (json!({"symmetric": true, "pull": "Z"}), wall_from_its_foot(20.0)),
         ] {
             for at in ["sketch", "support"] {

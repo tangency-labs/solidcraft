@@ -910,8 +910,7 @@ fn directed_rib(
     }
     let body = kernel::extrude(&wall.plane, std::slice::from_ref(&region), -half, half)?.into_iter().next().ok_or_else(none)?;
     let profile = crate::lineage::ProfileRoles::swept(None, Some(&region));
-    let meshes: Vec<_> = supports.iter().filter(|_| draft.at_support).map(|b| b.mesh()).collect();
-    let probes: Vec<_> = supports.iter().zip(&meshes).map(|(b, mesh)| RibBodyProbe::new(&b.body, mesh)).collect();
+    let probes: Vec<_> = supports.iter().map(|b| RibBodyProbe::exact(&b.body)).collect();
     draft.wall(body, &profile, &wall.plane, wall.draft_section(), false, &RibStand::directed(&probes, wall, id, thickness, travel))
 }
 
@@ -934,8 +933,7 @@ fn directed_rib_to_next(
     let names: Vec<_> = supports.iter().map(|b| b.name.clone()).collect();
     let travel = through_all_distance(st, &wall.start, 0.0, &names)?;
     extrude_within_reach([0.0, travel])?;
-    let meshes: Vec<_> = supports.iter().filter(|_| draft.at_support).map(|b| b.mesh()).collect();
-    let probes: Vec<_> = supports.iter().zip(&meshes).map(|(b, mesh)| RibBodyProbe::new(&b.body, mesh)).collect();
+    let probes: Vec<_> = supports.iter().map(|b| RibBodyProbe::exact(&b.body)).collect();
     let stand = RibStand::directed(&probes, wall, id, thickness, travel);
     let turn = (draft.angle != 0.0).then(|| draft.turn(&wall.plane, wall.draft_section(), false, &stand)).transpose()?;
     let lean = turn.as_ref().map(|(neutral, pull)| (neutral, *pull, draft.angle));
@@ -1235,7 +1233,8 @@ fn rib_path(st: &ModelState, ss: &SolvedSketch, ids: &[String], ends: [(RibEndMo
 struct RibBodyProbe<'a> {
     body: &'a Body,
     exact: std::cell::RefCell<Box<dyn kernel::api::BodyQueries + 'a>>,
-    mesh: &'a Mesh,
+    /// `None`: only the B-rep answers, and where it can't its error is the answer.
+    mesh: Option<&'a Mesh>,
     fallback: std::cell::Cell<bool>,
     index: std::cell::OnceCell<solidcraft_geom::MeshIndex>,
     inside: std::cell::OnceCell<solidcraft_geom::InsideIndex<'a>>,
@@ -1253,36 +1252,45 @@ struct RibCut {
 
 impl<'a> RibBodyProbe<'a> {
     fn new(body: &'a Body, mesh: &'a Mesh) -> Self {
+        Self { mesh: Some(mesh), fallback: std::cell::Cell::new(body.is_mesh()), ..Self::exact(body) }
+    }
+
+    fn exact(body: &'a Body) -> Self {
         Self {
             body,
             exact: std::cell::RefCell::new(body.queries()),
-            mesh,
-            fallback: std::cell::Cell::new(body.is_mesh()),
+            mesh: None,
+            fallback: std::cell::Cell::new(false),
             index: Default::default(),
             inside: Default::default(),
         }
     }
 
-    fn bounds(&self) -> Result<Aabb3> {
-        match self.body.exact_bounds() {
-            Ok(bounds) => Ok(bounds),
-            Err(e @ kernel::KernelError::Stopped(_)) => Err(e.into()),
-            Err(_) => {
+    /// The mesh to answer from after the B-rep's `error`, which a stop and a probe without a mesh
+    /// give back.
+    fn fall_back(&self, error: kernel::KernelError) -> Result<&'a Mesh> {
+        match self.mesh {
+            Some(mesh) if !matches!(error, kernel::KernelError::Stopped(_)) => {
                 self.fallback.set(true);
-                Ok(self.mesh.bounds())
+                Ok(mesh)
             }
+            _ => Err(error.into()),
         }
     }
 
+    fn bounds(&self) -> Result<Aabb3> {
+        self.body.exact_bounds().or_else(|e| Ok(self.fall_back(e)?.bounds()))
+    }
+
     fn contains(&self, q: Vec3) -> Result<bool> {
-        if !self.fallback.get() {
-            match self.exact.borrow_mut().classify_point(q) {
+        let mesh = match self.mesh.filter(|_| self.fallback.get()) {
+            Some(mesh) => mesh,
+            None => match self.exact.borrow_mut().classify_point(q) {
                 Ok(class) => return Ok(matches!(class, kernel::PointClass::Inside | kernel::PointClass::OnBoundary)),
-                Err(e @ kernel::KernelError::Stopped(_)) => return Err(e.into()),
-                Err(_) => self.fallback.set(true),
-            }
-        }
-        Ok(self.inside.get_or_init(|| self.mesh.inside_index()).contains(q))
+                Err(e) => self.fall_back(e)?,
+            },
+        };
+        Ok(self.inside.get_or_init(|| mesh.inside_index()).contains(q))
     }
 
     /// Whether `q` is in the material as the body's own classification says, a point that can't be
@@ -1293,18 +1301,18 @@ impl<'a> RibBodyProbe<'a> {
 
     /// The ray's crossings of this body, the `probe`th.
     fn cuts(&self, probe: usize, o: Vec3, dir: Vec3, limit: f64, tol: f64, cuts: &mut Vec<RibCut>) -> Result<()> {
-        if !self.fallback.get() {
-            match self.exact.borrow_mut().face_hits_by_ray([o.x, o.y, o.z], [dir.x, dir.y, dir.z]) {
+        let mesh = match self.mesh.filter(|_| self.fallback.get()) {
+            Some(mesh) => mesh,
+            None => match self.exact.borrow_mut().face_hits_by_ray([o.x, o.y, o.z], [dir.x, dir.y, dir.z]) {
                 Ok(hits) => {
                     cuts.extend(hits.into_iter().map(|hit| RibCut { probe, at: hit.distance, enters: hit.enters, face: Some(hit.face) }));
                     return Ok(());
                 }
-                Err(e @ kernel::KernelError::Stopped(_)) => return Err(e.into()),
-                Err(_) => self.fallback.set(true),
-            }
-        }
-        let index = self.index.get_or_init(|| solidcraft_geom::MeshIndex::new(self.mesh));
-        let found = index.crossing_distances(self.mesh, o, dir, limit, tol, 4096usize.saturating_sub(cuts.len()));
+                Err(e) => self.fall_back(e)?,
+            },
+        };
+        let index = self.index.get_or_init(|| solidcraft_geom::MeshIndex::new(mesh));
+        let found = index.crossing_distances(mesh, o, dir, limit, tol, 4096usize.saturating_sub(cuts.len()));
         cuts.extend(found.into_iter().map(|at| RibCut { probe, at, enters: None, face: None }));
         Ok(())
     }
