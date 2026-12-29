@@ -493,6 +493,8 @@ fn apply_keeps_the_section_and_the_dialog_open_for_the_next() {
 fn section_shift_click_applies_once_and_done_discards_only_the_new_preview() {
     let mut h = harness();
     h.app.run("solid.box", json!({"corner":[25,25,25],"length":20,"width":20,"height":10})).unwrap();
+    // Centre the view on the box so the preview's rotation rings leave the origin planes clear.
+    h.app.cam.target = cad_values::Vec3::new(35., 35., 30.);
     h.app.session.selection.clear();
     let before = h.app.session.undo.len();
     h.app.start("inspect.section");
@@ -502,6 +504,7 @@ fn section_shift_click_applies_once_and_done_discards_only_the_new_preview() {
     assert!(matches!(&section_dialog(&h).2[..], [solidcraft_engine::Sel::Plane { name, .. }] if name == "XY"));
     assert!(h.app.session.section.is_empty());
     h.step(&json!({"click":{"plane":"XZ"}})).unwrap();
+    assert!(matches!(&section_dialog(&h).2[..], [solidcraft_engine::Sel::Plane { name, feature: None }] if name == "XZ"));
     assert!(h.app.session.section.is_empty(), "a plain click replaces");
     set_offset(&mut h, "4 mm");
     h.step(&json!({"click":{"plane":"YZ"},"shift":true})).unwrap();
