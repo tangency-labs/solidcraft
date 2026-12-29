@@ -9012,6 +9012,85 @@ mod projection_cache_tests {
         assert_eq!(traced, 1);
     }
 
+    /// Bodies with the plane each is seen from, and how many curves its outline has (none: not
+    /// worked out by hand).
+    #[cfg(feature = "solidcore")]
+    fn outlined_bodies() -> Vec<(&'static str, crate::kernel::Body, Plane, Option<usize>)> {
+        use crate::kernel::{BoolOp, boolean, box_solid, cylinder, extrude, revolve};
+        use cad_values::{Loop2, Region2};
+        let at = Vec2::new;
+        // Looked at against (0, 0.6, 0.8).
+        let slant = Plane { origin: Vec3::ZERO, x: Vec3::X, y: Vec3::new(0.0, 0.8, -0.6) };
+        let arch = Loop2 {
+            segs: vec![Seg2::Cubic { p0: at(5.0, 0.0), p1: at(4.0, 9.0), p2: at(-7.0, 12.0), p3: at(-5.0, 0.0) }, Seg2::Line { a: at(-5.0, 0.0), b: at(5.0, 0.0) }],
+        };
+        let arch = extrude(&Plane::XY, &[Region2 { outer: arch, holes: Vec::new() }], 0.0, 20.0).unwrap().remove(0);
+        let vase = Loop2 {
+            segs: vec![
+                Seg2::Line { a: at(0.0, 0.0), b: at(5.0, 0.0) },
+                Seg2::Cubic { p0: at(5.0, 0.0), p1: at(9.0, 5.0), p2: at(2.0, 10.0), p3: at(6.0, 15.0) },
+                Seg2::Line { a: at(6.0, 15.0), b: at(0.0, 15.0) },
+                Seg2::Line { a: at(0.0, 15.0), b: at(0.0, 0.0) },
+            ],
+        };
+        let vase = revolve(&Plane::XZ, &[Region2 { outer: vase, holes: Vec::new() }], Vec2::ZERO, Vec2::Y, std::f64::consts::TAU).unwrap().remove(0);
+        let shaft = cylinder(Vec3::ZERO, Vec3::Z, 5.0, 20.0).unwrap();
+        let block = box_solid(Vec3::new(-10.0, -10.0, 0.0), Vec3::new(10.0, 10.0, 20.0)).unwrap();
+        let bored = boolean(&block, &cylinder(Vec3::new(0.0, 0.0, -1.0), Vec3::Z, 5.0, 22.0).unwrap(), BoolOp::Cut).unwrap().unwrap();
+        vec![
+            // Of its faces, the one towards +Y and the top look at the plane: each has three edges on the
+            // outline and shares the fourth.
+            ("a block at a slant", block, slant, Some(6)),
+            // Two sides, and half of each rim, an ellipse.
+            ("a shaft at a slant", shaft.clone(), slant, Some(4)),
+            ("a shaft from its side", shaft.clone(), Plane::XZ, Some(4)),
+            ("a shaft from its end", shaft, Plane::XY, Some(1)),
+            ("a bored block at a slant", bored, slant, None),
+            // Its curved wall runs along the view: only the cubic and the line are left.
+            ("an arch along its extrusion", arch, Plane::XY, Some(2)),
+            // Two ends and the profile on either side.
+            ("a turned spline from its side", vase, Plane::XZ, Some(4)),
+        ]
+    }
+
+    /// A whole body's outline, as a sketch that projects it asks for it.
+    #[cfg(feature = "solidcore")]
+    fn outline_of(body: &crate::kernel::Body, plane: &Plane) -> Option<Vec<LinkGeom>> {
+        exact_silhouette_traced(&crate::ModelBody::new("Part".into(), body.clone(), 1), plane)
+    }
+
+    /// The outline of a body another kernel holds is the one of the same body in solidcore, to the
+    /// last bit, and its edges and free-form faces are asked of that kernel: only the hidden lines,
+    /// prepared once, read the record (#42580).
+    #[test]
+    #[cfg(feature = "solidcore")]
+    fn the_outline_of_a_body_another_kernel_holds_takes_only_the_hidden_lines_from_its_record() {
+        for (what, body, plane, curves) in outlined_bodies() {
+            let outline = outline_of(&body, &plane).unwrap_or_else(|| panic!("{what}: no exact outline"));
+            if let Some(curves) = curves {
+                assert_eq!(outline.len(), curves, "{what}: {outline:?}");
+            }
+            let held = crate::sheet_surface_shadow::tests::sampled_once::hold(&body, true);
+            assert!(held.outline_prepared().is_some(), "{what}");
+            let prepared = held.held_record_reads();
+            let read = outline_of(&held, &plane).unwrap_or_else(|| panic!("{what}, held: no exact outline"));
+            assert_eq!(format!("{read:?}"), format!("{outline:?}"), "{what}");
+            assert_eq!(held.held_record_reads(), prepared, "{what}: {:?}", crate::kernel::record_reads().sites);
+        }
+    }
+
+    /// A kernel that gives no record of a body gives no hidden lines of it either, so the silhouettes
+    /// of its curved faces aren't known. The outline is left to the mesh, as before, and never comes
+    /// without them.
+    #[test]
+    #[cfg(feature = "solidcore")]
+    fn the_outline_of_a_body_whose_kernel_gives_no_record_is_left_to_the_mesh() {
+        for (what, body, plane, _) in outlined_bodies() {
+            let held = crate::sheet_surface_shadow::tests::sampled_once::hold_without_record(&body);
+            assert_eq!(outline_of(&held, &plane), None, "{what}");
+        }
+    }
+
     #[test]
     fn projection_cache_uses_weak_body_keys_and_enforces_byte_budget() {
         // 1. Entries in global `CACHE` must hit while the model lives and drop the body cleanly
