@@ -671,6 +671,11 @@ mod tests {
                 let picked = surface::nearest_with(&app, &above, above.to_screen(point).unwrap(), Pick::Vertex);
                 assert_eq!(picked == Some(Element::Vertex(id)), kept);
             }
+            // What a box or a lasso asks takes only the kept one too.
+            let mesh = app.session.forms_prototype.as_ref().unwrap().surface.mesh.clone();
+            super::super::live_cad::install_occlusion_for_test(&mut app, mesh);
+            let seen = super::super::region_geometry::snapshot_visible_for_test(&app, &above, &points);
+            assert_eq!(seen, kept);
             app.session.execute("inspect.section", &json!({"clear": true})).unwrap();
             // The edit-only switch removes the same occluder for drawing and picking
             // without changing the support's visibility in the document.

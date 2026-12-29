@@ -241,6 +241,8 @@ pub(super) fn pick(app: &mut SolveApp, hit: Element, add: bool) {
 pub(super) fn overlay(app: &mut SolveApp, ui: &egui::Ui, proj: &Proj) {
     cage_edit::draw::<FormCage>(app, ui.painter(), proj);
     let Some(form) = &app.session.forms_prototype else { return };
-    let points = form.control_positions().into_iter().enumerate().filter(|(id, _)| form.selectable_control(*id));
+    let section = crate::viewport::section_planes(app);
+    let points = form.control_positions().into_iter().enumerate();
+    let points = points.filter(|(id, p)| form.selectable_control(*id) && crate::view_pick::section_keeps(&section, *p));
     app.forms_prototype.projected = points.filter_map(|(id, p)| proj.to_screen(p).map(|screen| (id, p, screen))).collect();
 }
