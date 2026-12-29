@@ -9540,20 +9540,72 @@ fn a_spline_side_that_closes_to_a_point_within_the_tolerance_is_made_an_exact_po
 /// extent (`find_singularities`: `exact_tol = EFF_ZERO * (1 + size_along)`), which on a small face
 /// read far from the origin is far tighter than that classifier's rounding. A row the classifier
 /// calls a pole can therefore still be one the check refuses as only approximately singular
-/// (ticket T-8269, face 486: a face 0.57 mm across, its row's points 4.5e-12 apart while the
-/// check's tolerance for it is 1.6e-12).
+/// (issue #17689, reported face 486: a face 0.57 mm across, its row's points 4.5e-12 apart while
+/// the check's tolerance for it is 1.6e-12). This net's check tolerance is about 1.285e-12; the
+/// gaps below include values between it and the classifier's bound, where skipping the snap leaves
+/// the check failing.
 #[test]
 fn a_sliver_faces_pole_row_one_to_coordinate_rounding_is_made_exact() {
     let tol = 1e-3;
-    // A 2 x 2 net 0.57 mm across, read at z = -314 mm. The u = 1 side is one point to 4.5e-12.
-    let wide = vec![[87.0, 0.0, -314.0], [87.0, 0.0, -313.43]];
-    let pole_row = vec![[87.0, 0.0, -314.0], [87.0, 0.0, -314.0 + 4.5e-12]];
-    let near = BSurface::Spline { u_knots: vec![0.0, 0.0, 1.0, 1.0], v_knots: vec![0.0, 0.0, 1.0, 1.0], points: vec![wide, pole_row] };
-    let (poled, sides) = poles_within(&near, tol, &[]).expect("a side one point to rounding, but not exactly");
-    assert_eq!(sides, 1);
-    let BSurface::Spline { points, .. } = &poled else { panic!("a spline") };
-    assert_eq!(points[1][0], points[1][1], "the side is one point exactly");
-    assert_eq!(points[0], vec![[87.0, 0.0, -314.0], [87.0, 0.0, -313.43]], "the other side stays");
+    for gap in [4.5e-12, 3.0e-12, 1.4e-12] {
+        // A 2 x 2 net 0.57 mm across, read at z = -314 mm. The u = 1 side is one point to `gap`.
+        let wide = vec![[87.0, 0.0, -313.99], [87.0, 0.0, -313.43]];
+        let pole_row = vec![[87.0, 0.0, -314.0], [87.0, 0.0, -314.0 + gap]];
+        let near = BSurface::Spline { u_knots: vec![0.0, 0.0, 1.0, 1.0], v_knots: vec![0.0, 0.0, 1.0, 1.0], points: vec![wide.clone(), pole_row] };
+        let (poled, sides) = poles_within(&near, tol, &[]).expect("a side one point to rounding, but not exactly");
+        assert_eq!(sides, 1, "gap {gap:e}");
+        let BSurface::Spline { points, .. } = &poled else { panic!("a spline") };
+        assert_eq!(points[1][0], points[1][1], "the side is one point exactly for gap {gap:e}");
+        assert_eq!(points[0], wide, "the other side stays");
+    }
+}
+
+/// A tiny shifted tetrahedron whose B-spline face has a pole row one point to coordinate rounding,
+/// but not within the check's own extent bound: the reader snaps it and the completed body passes
+/// the check with no `Bad Surf Pole Approximation`.
+#[test]
+fn a_small_shifted_spline_face_with_a_rounding_pole_row_passes_the_check() {
+    for gap in [4.5e-12, 3.0e-12, 1.4e-12] {
+        let mut w = W::default();
+        let base = [87.0, 0.0, -314.0];
+        let size = 0.57;
+        let add = |p: V, d: V| -> V { [p[0] + d[0], p[1] + d[1], p[2] + d[2]] };
+        let (a, bp, c, d) = (base, add(base, [size, 0.0, 0.0]), add(base, [0.0, size, 0.0]), add(base, [0.0, 0.0, size]));
+        let (va, vb, vc, vd) = (w.vertex(a), w.vertex(bp), w.vertex(c), w.vertex(d));
+        let edge = |w: &mut W, (vp, p): (u64, V), (vq, q): (u64, V)| w.line_edge((vp, p), (vq, q), true, len3(sub3(q, p)));
+        let ab = edge(&mut w, (va, a), (vb, bp));
+        let ac = edge(&mut w, (va, a), (vc, c));
+        let ad = edge(&mut w, (va, a), (vd, d));
+        let bc = edge(&mut w, (vb, bp), (vc, c));
+        let bd = edge(&mut w, (vb, bp), (vd, d));
+        let cd = edge(&mut w, (vc, c), (vd, d));
+        let face = |w: &mut W, uses: &[(u64, bool)], surface: u64| {
+            let oes: Vec<u64> = uses.iter().map(|&(e, o)| w.oe(e, o)).collect();
+            let bound = w.bound(&oes, true, true);
+            w.face(&[bound], surface, true)
+        };
+        let z0 = w.plane(a, [0.0, 0.0, -1.0], [1.0, 0.0, 0.0]);
+        let x0 = w.plane(a, [-1.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
+        let r3 = 1.0 / 3.0_f64.sqrt();
+        let slope = w.plane(bp, [r3, r3, r3], [-std::f64::consts::FRAC_1_SQRT_2, std::f64::consts::FRAC_1_SQRT_2, 0.0]);
+        let (p00, p01, p10, p11) = (w.pt(a), w.pt(add(d, [gap, 0.0, 0.0])), w.pt(bp), w.pt(d));
+        let spline = w.add(format!(
+            "B_SPLINE_SURFACE_WITH_KNOTS('',1,1,((#{p00},#{p01}),(#{p10},#{p11})),.UNSPECIFIED.,.F.,.F.,.F.,(2,2),(2,2),(0.,1.),(0.,1.),.UNSPECIFIED.)"
+        ));
+        let faces = [
+            face(&mut w, &[(ac, true), (bc, false), (ab, false)], z0),
+            face(&mut w, &[(ad, true), (cd, false), (ac, false)], x0),
+            face(&mut w, &[(bc, true), (cd, true), (bd, false)], slope),
+            face(&mut w, &[(ab, true), (bd, true), (ad, false)], spline),
+        ];
+        let shell = closed_shell(&mut w, &faces);
+        let solid = w.add(format!("MANIFOLD_SOLID_BREP('',#{shell})"));
+        let s = one_solid(&w.file_with_uncertainty(&[solid], 1e-9));
+        let (body, _) = solidcore_ops::body::Body::from_record(&s.brep, false).unwrap();
+        let check = body.check(solidcore_ops::CheckLevel::All).unwrap();
+        assert!(!check.text.contains("Pole Approximation"), "gap {gap:e}: {check}");
+        assert!(check.is_valid(), "gap {gap:e}: {check}");
+    }
 }
 
 /// A tetrahedron A B C D whose face A B D (on y = 0) is a degree 1 spline whose side at v = 1
