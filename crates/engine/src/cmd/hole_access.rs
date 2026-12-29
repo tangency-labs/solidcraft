@@ -796,6 +796,11 @@ fn free_space(axis: Axis, placed: &[Placed<'_>], diameter: f64, [low, high]: [f6
     let mut seen = HashSet::new();
     free.unchecked.retain(|u| seen.insert(u.body.clone()));
     free.ends.sort_by(|a, b| a.2.total_cmp(&b.2));
+    for band in &mut free.bands {
+        for v in [&mut band.from_mm, &mut band.to_mm, &mut band.radius_mm] {
+            *v = round9(*v);
+        }
+    }
     Ok(free)
 }
 

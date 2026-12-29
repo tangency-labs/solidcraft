@@ -314,9 +314,9 @@ fn the_free_space_without_a_tool_is_a_radius_for_each_depth_and_no_verdict() {
     let want = [(4.0, 0.0, 2.0, Some("Disc")), (0.0, -10.0, 50.0, None), (-10.0, -15.0, 7.0, Some("Rib")), (-15.0, -16.0, 50.0, None)];
     assert_eq!(bands.len(), want.len(), "{r}");
     for (band, (from, to, radius, body)) in bands.iter().zip(want) {
-        near("from", &band["from_mm"], from, 1e-6);
-        near("to", &band["to_mm"], to, 1e-6);
-        near("radius", &band["radius_mm"], radius, 1e-6);
+        // As numbers and as text: no `-0.0` and no 1.9999999999999964.
+        assert_eq!((band["from_mm"].to_string(), band["to_mm"].to_string()), (format!("{from:?}"), format!("{to:?}")), "{r}");
+        assert_eq!(band["radius_mm"].to_string(), format!("{radius:?}"), "{r}");
         assert_eq!(band["body"].as_str(), body, "{r}");
     }
     // A lid across the axis 6 mm above the disc ends the column there, whatever is above it.
