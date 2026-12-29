@@ -185,8 +185,7 @@ fn pulling_the_hole_of_a_boss_leaves_an_empty_depth_empty_until_its_own_pull() {
     expect_volume(&mut h, post(wide, hole, 6.0));
 }
 
-/// Seen near, every arrow of a boss with a hole is in reach in a large and in a small window. From
-/// far away the ones that would meet give way to the value with the keyboard, or else to Height.
+/// Every arrow of a boss with a hole is in reach in a large and in a small window.
 #[test]
 fn every_arrow_of_a_boss_is_in_reach_in_a_small_window() {
     let mut h = standing("3 mm");
@@ -197,16 +196,10 @@ fn every_arrow_of_a_boss_is_in_reach_in_a_small_window() {
         sizes::pull_and_escape(h, "hole_diameter", MIDDLE, out * -0.5);
         sizes::pull_and_escape(h, "hole_depth", MIDDLE, Vec3::new(0.0, 0.0, 2.0));
     });
+    // An arrow is never shorter than its grip needs, so they stay apart from far away too.
     h.call("ui.camera", json!({"target": [40, 25, 14], "distance": 900}));
     h.settle();
-    let far = sizes::shown(&mut h);
-    assert!(far.len() < 3, "{far:?}");
-    h.step(&json!({"click": {"handle": "dialog:Hole Diameter"}})).unwrap();
-    h.settle();
-    assert!(sizes::shown(&mut h).contains(&"hole_diameter".to_string()), "{:?}", sizes::shown(&mut h));
-    h.call("ui.camera", json!({"target": [40, 25, 14], "distance": 45}));
-    h.settle();
-    assert_eq!(sizes::shown(&mut h).len(), 3, "back once near");
+    assert_eq!(sizes::shown(&mut h).len(), 3, "from afar");
 }
 
 /// A diameter that is a parameter's name: the pull changes the parameter with OK and the boss keeps

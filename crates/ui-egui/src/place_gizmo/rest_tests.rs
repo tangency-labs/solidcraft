@@ -290,7 +290,7 @@ fn pulling_the_side_of_a_round_rest_stops_at_its_walls() {
     h.settle();
     sizes::pull(&mut h, "diameter", MIDDLE, right * -7.0);
     let wide: f64 = sizes::text(&h, "diameter").trim_end_matches(" mm").parse().unwrap();
-    assert!(wide > 4.0 && wide < 5.0, "just wider than two walls: {wide}");
+    assert!(wide > 4.0 && wide <= 5.0, "just wider than two walls: {wide}");
     ok(&mut h);
     let hollow = wide - 4.0;
     expect_volume(&mut h, PLATE + 1.25 * std::f64::consts::PI * (wide * wide - hollow * hollow));

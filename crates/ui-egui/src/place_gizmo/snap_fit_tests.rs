@@ -169,7 +169,7 @@ fn pulling_an_arrow_of_a_snap_fit_changes_its_size_alone() {
             let to = catch(h);
             assert!(to.dist(hook_dirs(Vec3::Z)[turn].1) < 1e-9);
             // Towards the catch it is the depth that grows, away from it the thickness.
-            for (key, by, now) in [("catch_depth", to * 0.5, "1.5 mm"), ("thickness", to * -1.0, "3 mm")] {
+            for (key, by, now) in [("catch_depth", to, "2 mm"), ("thickness", to * -1.0, "3 mm")] {
                 if !sizes::shown(h).contains(&key.to_string()) {
                     continue; // It points at the viewer.
                 }
@@ -186,7 +186,11 @@ fn pulling_an_arrow_of_a_snap_fit_changes_its_size_alone() {
 
     let mut h = standing();
     let (to, across) = (catch(&h), Vec3::Z.cross(catch(&h)));
-    sizes::pull(&mut h, "catch_depth", MIDDLE, to * 0.5);
+    // Half a millimetre is a step of the view near the catch.
+    h.call("ui.camera", json!({"target": [40, 25, 20.5], "distance": 14}));
+    h.settle();
+    sizes::pull(&mut h, "catch_depth", MIDDLE + Vec3::Z * 10.5, to * 0.5);
+    assert_eq!(texts(&h), ["2 mm", "6 mm", "1.5 mm", "3 mm"], "the arm as it was");
     ok(&mut h);
     expect_volume(&mut h, arm(2.0, 6.0, 1.5, 3.0));
     edit(&mut h);
@@ -207,20 +211,31 @@ fn pulling_an_arrow_of_a_snap_fit_changes_its_size_alone() {
 }
 
 /// Seen near, every arrow of a snap fit is in reach in a large and in a small window. From so far
-/// that two would meet, Width and Catch Length are gone, and back once the view is near again.
+/// that two meet, along the diagonal of the arm, Width and Catch Length are gone unless one of them
+/// has the keyboard, and both are back once the view is near again.
 #[test]
 fn the_width_and_the_catch_length_of_a_snap_fit_give_way_from_afar() {
     let mut h = standing();
     let (to, across) = (catch(&h), Vec3::Z.cross(catch(&h)));
     sizes::expect_in_reach(&mut h, &SIZES, |h| {
-        for (key, by) in SIZES.into_iter().zip([to * -1.0, across, to * 0.5, Vec3::Z * -1.0]) {
+        for (key, by) in SIZES.into_iter().zip([to * -1.0, across, to, Vec3::Z * -1.0]) {
             sizes::pull_and_escape(h, key, MIDDLE, by);
         }
     });
-    h.call("ui.camera", json!({"target": [40, 25, 17], "distance": 160}));
+    let diagonal = |h: &mut Harness, distance: f64| {
+        h.call("ui.camera", json!({"target": [40, 25, 17], "distance": distance, "yaw": std::f64::consts::FRAC_PI_4, "pitch": 0.1}));
+        h.settle();
+    };
+    diagonal(&mut h, 600.0);
+    // The size pulled last has the keyboard in its box, until another field takes it.
+    assert_eq!(sizes::shown(&mut h), ["catch_depth", "catch_length", "thickness"]);
+    h.step(&json!({"click": {"handle": "dialog:Length"}})).unwrap();
     h.settle();
-    let far = sizes::shown(&mut h);
-    assert!(!far.contains(&"width".into()) && !far.contains(&"catch_length".into()), "{far:?}");
-    near(&mut h);
+    assert_eq!(sizes::shown(&mut h), ["catch_depth", "thickness"]);
+    h.step(&json!({"click": {"handle": "dialog:Width"}})).unwrap();
+    h.settle();
+    let wanted = sizes::shown(&mut h);
+    assert!(wanted.contains(&"width".into()) && wanted.len() == 2, "the one it would lie on gives way: {wanted:?}");
+    diagonal(&mut h, 45.0);
     assert_eq!(sizes::shown(&mut h).len(), 4);
 }
