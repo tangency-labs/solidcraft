@@ -7320,6 +7320,65 @@ fn offset_a_spline_revolved_past_a_quarter_turn() {
     }
 }
 
+/// #14377: the walls of a slot swept with a twist, offset by Offset Face. A flat side of the slot
+/// and its round end run smoothly into each other, so there was no crossing to tell how far each
+/// must be continued, and every distance was refused. The space between a wall and its offset holds
+/// area * d + (mean curvature's integral) * d^2 + a term in d^3, so out by d and in by d together
+/// change the volume by twice area * d; the middle term is pi * d^2 a millimetre of height, and
+/// the twist adds under a hundredth of it. With the ends picked too, the part is d longer at each.
+#[test]
+fn offset_the_smooth_walls_of_a_twisted_slot() {
+    let (half, r, height) = (6.0, 3.0, 40.0);
+    let at = |x: f64, y: f64| Vec2::new(x, y);
+    let outer = Loop2 {
+        segs: vec![
+            Seg2::Line { a: at(-half, -r), b: at(half, -r) },
+            Seg2::Arc { center: at(half, 0.0), radius: r, start: -PI / 2.0, sweep: PI },
+            Seg2::Line { a: at(half, r), b: at(-half, r) },
+            Seg2::Arc { center: at(-half, 0.0), radius: r, start: PI / 2.0, sweep: PI },
+        ],
+    };
+    let path = [PathSeg::Line { a: Vec3::ZERO, b: Vec3::new(0.0, 0.0, height) }];
+    let twist = SweepOptions { twist: PI / 6.0, ..SweepOptions::default() };
+    let slot = sweep_with(&Plane::XY, &Region2 { outer, holes: vec![] }, &path, &twist).unwrap();
+    let before = measure(&slot).unwrap();
+    let ends = 2.0 * (4.0 * half * r + PI * r * r);
+    let all: Vec<usize> = (0..slot.face_count()).collect();
+    let walls: Vec<usize> = all.iter().copied().filter(|&f| slot.planar_face(f).is_none()).collect();
+    let moved = |faces: &[usize], d: f64| {
+        let made = crate::offset_faces_numbered(&slot, faces, d).unwrap_or_else(|e| panic!("{faces:?} by {d}: {e}")).unwrap();
+        let m = measure(&made).unwrap();
+        assert_eq!((m.faces, m.edges, m.vertices), (6, 12, 8), "{faces:?} by {d}");
+        (made, m)
+    };
+    let d = 0.5;
+    let (out, wide) = moved(&walls, d);
+    let (_, slim) = moved(&walls, -d);
+    let twice = (wide.volume - slim.volume) / (2.0 * d * (before.area - ends));
+    assert!((twice - 1.0).abs() < 1e-4, "{twice}");
+    let bend = (wide.volume + slim.volume - 2.0 * before.volume) / (2.0 * PI * d * d * height);
+    assert!((1.0..1.01).contains(&bend), "{bend}");
+    let origins = &out.history().unwrap().faces;
+    let from: Vec<usize> = origins
+        .iter()
+        .flat_map(|f| &f.origins)
+        .filter_map(|o| if let crate::history::FaceOrigin::Face { face, .. } = o { Some(*face) } else { None })
+        .collect();
+    assert_eq!(
+        {
+            let mut from = from.clone();
+            from.sort_unstable();
+            from
+        },
+        all,
+        "each face comes from its own"
+    );
+    for d in [d, -d] {
+        let (_, on_all) = moved(&all, d);
+        assert!((on_all.bbox.max.z - (height + d)).abs() < 1e-6 && (on_all.bbox.min.z + d).abs() < 1e-6, "{:?}", on_all.bbox);
+    }
+}
+
 /// #28776: a Bézier turned from a smooth pole on the axis (its first leg square to the axis, the
 /// end on it), offset by Offset Surface. The offset of the B-spline was called collapsed at the
 /// pole and the face left out, an empty body. The face offsets as a surface of revolution, its

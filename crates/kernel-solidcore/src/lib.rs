@@ -198,6 +198,7 @@ pub mod neutral;
 pub mod numbered;
 pub mod offset;
 mod offset_backend;
+mod offset_by_walls;
 mod offset_curve;
 #[cfg(test)]
 mod offset_curve_tests;

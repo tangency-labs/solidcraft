@@ -859,6 +859,14 @@ fn went_past(e: &SmError) -> bool {
     matches!(why, Why::EdgeVanishes { .. } | Why::LoopsCross { .. } | Why::LoopGapUncertified | Why::ReachUncertified | Why::Unsound { .. })
 }
 
+/// Whether the kernel refused a move because it has no bound for how far a surface must be continued
+/// to meet the one beside it.
+fn reach_unknown(e: &SmError) -> bool {
+    use solidcore_ops::{Error as Ops, OffsetRefusal as Why};
+    let (SmError::Refused(refusal) | SmError::RefusedWithDiagnostic { refusal, .. }) = e else { return false };
+    matches!(refusal, Ops::OffsetRefused { why: Why::ReachUncertified, .. })
+}
+
 /// [`crate::offset_faces`] through SMLib: the faces picked at `at`, and those on one surface
 /// with them ([`picked_faces`]), moved `distance` along their outward normals. The moved faces
 /// are the faces themselves, moved (Modified); they are returned too, in `b`'s face order. The body holds the axes of the rounds the move extended
@@ -924,6 +932,7 @@ fn offset_picked(b: &Body, (sb, order): (&Brep, Option<Order>), picked: PickedFa
     };
     let run = tagged.offset_faces_by_index(&picked.smlib, distance);
     let past = run.as_ref().is_err_and(went_past);
+    let unbounded = run.as_ref().is_err_and(reach_unknown);
     let (r, extended) = match run.map_err(|e| refused(NAME, None, e)) {
         Ok(r) => r,
         Err(e) if solidcraft_smlib::stop::current().is_some_and(|s| s.is_stopped()) => return Err(e),
@@ -942,6 +951,10 @@ fn offset_picked(b: &Body, (sb, order): (&Brep, Option<Order>), picked: PickedFa
             {
                 return Ok((record::after(moved, &healed, &record::counts(&[b])), picked.input));
             }
+            let moved = match moved {
+                None if unbounded => crate::offset_by_walls::moved(b, sb, order.as_ref(), &picked.input, distance)?,
+                moved => moved,
+            };
             let moved = moved.ok_or(e)?;
             one_meant(&moved)?;
             return Ok((moved, picked.input));
@@ -956,6 +969,32 @@ fn offset_picked(b: &Body, (sb, order): (&Brep, Option<Order>), picked: PickedFa
     // (on the settled body too: the same faces moved, beside the same rounds)
     moved.rounds_extended = (!extended.is_empty()).then(|| std::sync::Arc::new(extended));
     Ok((moved, picked.input))
+}
+
+/// The wall between the faces `walls` of `b` and their offsets by `along` (inwards for less than
+/// nothing), with the face of `b` each of its faces lies on or is the offset of. It ends on the
+/// other faces of `b`.
+///
+/// # Errors
+/// The kernel's failure, one where a feature it cannot offset would make the wall thicker, and one
+/// for a body whose face order is not known.
+pub(crate) fn wall_on(b: &Body, sb: &Brep, order: Option<&Order>, walls: &[usize], along: f64) -> Result<(Body, Vec<Option<usize>>)> {
+    const NAME: &str = "offset faces";
+    let order = order.ok_or_else(|| KernelError::Failed(format!("{NAME}: cannot match the body's face order")))?;
+    let others: Vec<usize> = (0..b.face_count()).filter(|f| !walls.contains(f)).collect();
+    let open = in_smlib_order(NAME, &others, order)?;
+    let tagged = sb.tagged(0).map_err(|e| failed(NAME, "tag", e))?;
+    let (wall, thick) = tagged.shell_faces_with_walls(&open, along, ShellRules::Usual).map_err(|e| refused(NAME, None, e))?;
+    if !thick.is_empty() {
+        return Err(KernelError::Failed(format!("{NAME}: the wall is thicker than asked in places")));
+    }
+    let (wall, history) = finish_run(NAME, b, sb, Some(order.clone()), wall)?;
+    let from = |f: &crate::history::FaceProv| match f.origins[..] {
+        [FaceOrigin::Face { operand: 0, face } | FaceOrigin::Offset { operand: 0, face }] => Some(face),
+        _ => None,
+    };
+    let on = history.map(|h| h.faces.iter().map(from).collect()).unwrap_or_default();
+    Ok((wall, on))
 }
 
 /// `r` with `history`, the picked faces recorded as moved (Modified).
