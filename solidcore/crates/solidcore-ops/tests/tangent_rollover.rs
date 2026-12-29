@@ -6829,6 +6829,134 @@ fn a_post_s_foot_round_too_large_for_its_ledge_names_the_size_the_post_s_top_all
     }
 }
 
+/// What a foot's round `r` adds to a post of radius `q` that stands on a ledge `flat` wide, rounded
+/// `rim` beyond it, where the ball rolls onto that round: the ball's centre stands `c` over the ledge
+/// and `r + rim` from the centre of the rim's round. The section under the ball, turned about the
+/// post's axis slice by slice over the ball's angle; and `c`, the height at which the ball touches the
+/// post.
+fn foot_onto_a_rounded_rim(q: f64, flat: f64, rim: f64, r: f64) -> (f64, f64) {
+    let c = ((r + rim) * (r + rim) - (r - flat) * (r - flat)).sqrt() - rim;
+    let end = flat + (r - flat) * rim / (r + rim);
+    let slice = |t: f64| {
+        let x = r * (1.0 - det::cos(t));
+        let floor = if x <= flat {
+            0.0
+        } else {
+            (rim * rim - (x - flat) * (x - flat)).max(0.0).sqrt() - rim
+        };
+        2.0 * PI * (q + x) * (c - r * det::sin(t) - floor) * r * det::sin(t)
+    };
+    let mut added = 0.0;
+    for (from, to) in [(0.0, flat), (flat, end)] {
+        let (from, to) = (det::acos(1.0 - from / r), det::acos(1.0 - to / r));
+        let n = 2_000;
+        let step = (to - from) / f64::from(n);
+        for i in 0..n {
+            let t = from + step * f64::from(i);
+            added += step / 6.0 * (slice(t) + 4.0 * slice(t + 0.5 * step) + slice(t + step));
+        }
+    }
+    (added, c)
+}
+
+/// A post of radius 7, `height` high, on a disc of radius 13 whose rim is rounded `rim`.
+fn post_on_a_rounded_disc(height: f64, rim: f64) -> Body {
+    let base = make_cylinder([0.0, 0.0, -5.0], 13.0, 5.0).unwrap();
+    let post = make_cylinder([0.0; 3], 7.0, height).unwrap();
+    let b = boolean(base, post, BooleanOp::Union).unwrap().unwrap();
+    // (clear of the seam)
+    let e = edge_at(&b, [13.0 * det::cos(1.0), 13.0 * det::sin(1.0), 0.0]);
+    blend(&b, Blend::Round, &[e], &[rim], &[], Corners::Filled).unwrap();
+    b
+}
+
+/// #43150: more posts on ledges whose rims are rounded, beside those of
+/// [`a_post_s_foot_round_a_hair_past_its_top_rolls_onto_the_ledge_s_rounded_rim`]: closer to the radius
+/// from which the ball beside the whole floor hangs past the post's top edge by more than the angle
+/// tolerance, `height` / (1 - sin 0.5), below it and above; a wider ledge with a smaller round; and
+/// posts that lie on their side. The ball rolls on the rim's round alone in all of them.
+#[test]
+fn a_foot_round_larger_than_its_post_is_high_rolls_onto_the_round_of_the_ledge_s_rim() {
+    fixes();
+    for (height, rim, radii) in [
+        (4.5, 3.0, &[4.51, 4.538, 4.541][..]), // limit 4.5396, largest 4.6875
+        (4.0, 3.0, &[4.03][..]),               // 4.0352, 4.0833
+        (5.0, 3.0, &[5.04, 5.05][..]),         // 5.0440, 5.3333
+        (5.5, 2.0, &[5.53, 5.6, 5.68][..]),    // 5.5484, 5.6875
+    ] {
+        for (i, &r) in radii.iter().enumerate() {
+            let case = format!("height {height}, rim {rim}, r {r}");
+            let (added, touches) = foot_onto_a_rounded_rim(7.0, 6.0 - rim, rim, r);
+            assert!(
+                touches < height,
+                "{case}: the ball touches the post at {touches}"
+            );
+            let b = post_on_a_rounded_disc(height, rim);
+            let want = b.volume(1e-10).unwrap() + added;
+            // upright, and lying on its side
+            let angle = if i % 2 == 0 { 0.0 } else { 0.5 * PI };
+            let turn = solidcore_ops::affine::rotation([0.0; 3], [1.0, 0.0, 0.0], angle);
+            b.transform(&turn.unwrap()).unwrap();
+            // (clear of the seam)
+            let (x, y) = (7.0 * det::cos(1.0), 7.0 * det::sin(1.0));
+            let at = [x, y * det::cos(angle), y * det::sin(angle)];
+            let e = edge_at(&b, at);
+            blend(&b, Blend::Round, &[e], &[r], &[], Corners::Filled)
+                .unwrap_or_else(|e| panic!("{case}: {e:?}"));
+            let report = b.check(CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "{case}: {report}");
+            let volume = b.volume(1e-10).unwrap();
+            assert!(
+                (volume - want).abs() < 1e-8 * want,
+                "{case}: volume {volume}, expected {want}"
+            );
+        }
+    }
+}
+
+/// The same past the largest radius: the ball on the rim's round would touch the post above its top.
+/// The refusal names a size that rolls onto the rim's round, not one that stays on the flat ledge.
+#[test]
+fn a_foot_round_too_large_for_its_post_beside_a_rounded_rim_names_the_largest_that_rolls_on_it() {
+    fixes();
+    let b = post_on_a_rounded_disc(4.5, 3.0);
+    let e = edge_at(&b, [7.0 * det::cos(1.0), 7.0 * det::sin(1.0), 0.0]);
+    match blend(&b, Blend::Round, &[e], &[4.7], &[], Corners::Filled) {
+        Err(Error::TooLarge { size, .. }) => {
+            assert!(
+                size > 4.68 && size <= 4.6875,
+                "largest by hand 4.6875: {size}"
+            );
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+/// A straight wall's foot beside a rounded rim, on either side of the same limit: it built before and
+/// must go on building. By hand: the section of [`added_area`], along the wall.
+#[test]
+fn a_wall_s_foot_round_larger_than_the_wall_is_high_rolls_onto_the_round_of_the_ledge_s_rim() {
+    fixes();
+    for r in [4.51, 4.55, 4.65] {
+        let block = make_box([0.0, -10.0, -8.0], [30.0, 16.0, 8.0]).unwrap();
+        let wall = make_box([0.0, -10.0, 0.0], [30.0, 10.0, 4.5]).unwrap();
+        let b = boolean(block, wall, BooleanOp::Union).unwrap().unwrap();
+        let e = edge_at(&b, [15.0, 6.0, 0.0]);
+        blend(&b, Blend::Round, &[e], &[3.0], &[], Corners::Filled).unwrap();
+        let want = b.volume(1e-10).unwrap() + 30.0 * added_area(3.0, 3.0, r);
+        let e = edge_at(&b, [15.0, 0.0, 0.0]);
+        blend(&b, Blend::Round, &[e], &[r], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("r {r}: {e:?}"));
+        let report = b.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "r {r}: {report}");
+        let volume = b.volume(1e-10).unwrap();
+        assert!(
+            (volume - want).abs() < 1e-8 * want,
+            "r {r}: {volume}, expected {want}"
+        );
+    }
+}
+
 /// An outline in the xy plane swept `height` up.
 fn upright(outline: &[[f64; 2]; 4], height: f64) -> Body {
     use solidcore::curve::curve::Curve as KCurve;
