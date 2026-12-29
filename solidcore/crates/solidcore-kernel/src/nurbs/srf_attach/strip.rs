@@ -91,7 +91,8 @@
 //! the cage's own line at 2), the two would part by the maps' rounding and leave a span of
 //! rounding width, a C0 break of the face with a crease across it. So before the union, a
 //! target's inner knot within [`KNOT_REACH`] of a face knot (relative to the face's range) is moved
-//! onto it, unless that would give the knot more than `p` copies in the target. The move changes
+//! onto it, the nearest first, unless that would give the knot more than `p` copies in the target;
+//! then it stays, and so does every knot farther out on its side. The move changes
 //! the target by the map's rounding only. The bound counts the maps' roundings: each value is at
 //! most `|u_l| + |u_r|`, the fraction `(s - s_0) / (s_1 - s_0)` takes three roundings, its image
 //! `u_0 + f (u_1 - u_0)` three more, a fade's offset one and the piece's reparametrisation three:
@@ -760,29 +761,48 @@ pub const KNOT_REACH: f64 = 16.0 * f64::EPSILON;
 
 /// Each inner knot of `c` within `reach` of a value of `face`, a face's knots or a side's lines (and
 /// not equal to it), moved onto the nearest such value, unless the target would then hold it more
-/// than its degree times (module notes, Knots that are one).
+/// than its degree times (module notes, Knots that are one). On each side of a face's value the
+/// nearest knots go first, a value's copies all or none, and where they do not fit they stay with
+/// every knot farther out on that side: so none passes another, and the knots stay in order.
 pub(super) fn onto_knots(c: &mut Curve, face: &[f64], reach: f64) {
     let p = c.degree();
-    let before: Vec<f64> = c.knots().to_vec();
-    let Some(end) = before.len().checked_sub(p + 1) else {
+    let Some(end) = c.knots().len().checked_sub(p + 1) else {
         return;
     };
-    let count = |v: f64| before.iter().filter(|&&k| k == v).count();
-    let Some(inner) = c.knots_mut().get_mut(p + 1..end) else {
-        return;
-    };
-    for x in inner.iter_mut() {
-        let here = *x;
-        let near = face
-            .iter()
+    let mut now: Vec<f64> = c.knots().to_vec();
+    let nearest = |x: f64| {
+        face.iter()
             .copied()
-            .filter(|&f| f != here && (f - here).abs() <= reach)
-            .min_by(|a, b| (a - here).abs().total_cmp(&(b - here).abs()));
-        if let Some(f) = near {
-            if count(f) + count(here) <= p {
-                *x = f;
+            .filter(|f| (f - x).abs() <= reach)
+            .min_by(|a, b| (a - x).abs().total_cmp(&(b - x).abs()))
+    };
+    let mut onto: Vec<f64> = face.to_vec();
+    onto.sort_by(f64::total_cmp);
+    onto.dedup();
+    for f in onto {
+        for above in [false, true] {
+            let mut side: Vec<f64> = now
+                .get(p + 1..end)
+                .unwrap_or_default()
+                .iter()
+                .copied()
+                .filter(|&x| x != f && (x > f) == above && nearest(x) == Some(f))
+                .collect();
+            side.sort_by(|a, b| (a - f).abs().total_cmp(&(b - f).abs()));
+            side.dedup();
+            for x in side {
+                let count = |v: f64| now.iter().filter(|&&k| k == v).count();
+                if count(f) + count(x) > p {
+                    break;
+                }
+                for k in now.iter_mut().filter(|k| **k == x) {
+                    *k = f;
+                }
             }
         }
+    }
+    for (k, v) in c.knots_mut().iter_mut().zip(now) {
+        *k = v;
     }
 }
 
