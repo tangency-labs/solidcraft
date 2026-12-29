@@ -7933,8 +7933,7 @@ fn blend_routes(
                 options,
                 no_room,
                 split,
-                false,
-                false,
+                round_into_wall::LastWalls::No,
                 round_into_wall::Pieces::WhereSharp(&pieces_missed),
             ) {
                 Ok(Some(round_into_wall::IntoWalls::Made(made))) => {
@@ -8456,8 +8455,7 @@ fn blend_routes(
                             options,
                             no_room,
                             split,
-                            false,
-                            false,
+                            round_into_wall::LastWalls::No,
                             round_into_wall::Pieces::All,
                         )? {
                             Some(round_into_wall::IntoWalls::Made(made)) => Some(made),
@@ -8476,6 +8474,60 @@ fn blend_routes(
                         e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile),
                     ) => return Err(e),
                     Ok(None) | Err(_) => crate::session::note_back(note),
+                }
+            }
+            // (not upstream) after every other answer too, a blend running into a round wall
+            // whose axis lies along its face (a hub), cut off by the whole cylinder: whatever
+            // builds without it keeps its result
+            if matches!(kind, Blend::Round | Blend::Chamfer)
+                && in_turn == InTurn::No
+                && corners == Corners::Filled
+                && setbacks.is_empty()
+                && edge_turns.is_empty()
+                && matches!(
+                    refused,
+                    Error::FaceClosesToPoint { .. }
+                        | Error::TooLarge {
+                            why: Some(RoomReason::RunsIntoMaterial),
+                            ..
+                        }
+                )
+            {
+                let note = crate::session::note();
+                let failed = crate::session::failed_so_far();
+                match crate::attempts::run_opt("ops.blend.into_round_walls", || {
+                    Ok(
+                        match round_into_wall::blend_into_walls(
+                            body,
+                            order,
+                            kind,
+                            edges,
+                            &each,
+                            options,
+                            false,
+                            split,
+                            round_into_wall::LastWalls::Round,
+                            round_into_wall::Pieces::Either,
+                        )? {
+                            Some(round_into_wall::IntoWalls::Made(made)) => Some(made),
+                            _ => None,
+                        },
+                    )
+                }) {
+                    Ok(Some(made)) => {
+                        return Ok(Blended {
+                            dropped: vec![false; edges.len()],
+                            holes: Vec::new(),
+                            made,
+                        });
+                    }
+                    Err(
+                        e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile),
+                    ) => return Err(e),
+                    Ok(None) | Err(_) => {
+                        crate::session::note_back(note);
+                        crate::session::failure_back(failed);
+                    }
                 }
             }
             Err(refused)
@@ -10889,7 +10941,7 @@ fn full_round_in_turns(
 /// blend of its own on what the ones before it left, so the result is that of a feature per run:
 /// in the body's own edge order, whatever order they were picked in, else the other way round.
 /// `body` takes the result. `None`, `body` untouched, where no such walls are planned or a run
-/// is refused both ways. `square_only`: as [`round_into_wall::blend_into_walls`]'s.
+/// is refused both ways. `square_only`: as [`round_into_wall::LastWalls::SquareRuns`]'s `only`.
 ///
 /// # Errors
 /// A blend's cancellation, the session running out of fuel, and [`Error::ChangedMeanwhile`]
@@ -10927,8 +10979,7 @@ fn square_walls(
                 options,
                 false,
                 split,
-                true,
-                square_only,
+                round_into_wall::LastWalls::SquareRuns { only: square_only },
                 round_into_wall::Pieces::Either,
             )? {
                 Some(round_into_wall::IntoWalls::Made(made)) => Some(blended(made)),
@@ -13143,6 +13194,7 @@ fn carried_face_indices(
 /// the edges of its feet by index, their outlines, and the bores that run down through it past the
 /// face, in the frame of the face's slab ([`CarriedFace::origin`], `along`, `across`).
 #[derive(Debug, Clone, Default, PartialEq)]
+#[allow(clippy::struct_excessive_bools)] // independent facts about one face
 pub struct Raised {
     /// The face and the faces it runs on into in its own plane, by index, the face first. Empty
     /// only in the default, where they were not read.
@@ -13173,6 +13225,8 @@ pub struct Raised {
     pub lid_depth: [f64; 2],
     /// Whether the face ends before the round's contact line somewhere along the edge.
     pub short: bool,
+    /// Whether the contact crosses a straight smooth boundary onto a nonplanar support.
+    pub crosses_smooth_boundary: bool,
     /// Whether a round kept over the face alone would end in a ledge there.
     pub ledge: bool,
 }
@@ -13341,6 +13395,7 @@ pub fn raised_ordered(
                     .collect(),
                 lid_depth: raised.lid_depth,
                 short: raised.short,
+                crosses_smooth_boundary: raised.crosses_smooth_boundary,
                 ledge: raised.ledge,
             })
             .ok_or(Error::Exception))

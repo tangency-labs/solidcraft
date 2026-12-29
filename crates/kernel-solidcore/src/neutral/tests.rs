@@ -2428,6 +2428,74 @@ fn bodies_scx_wrote_are_read() {
     }
 }
 
+/// The spline of a helix of `turns` turns, of radius 5 and pitch 1.5, from height `z` at angle 0:
+/// a cubic through its points and slopes, its parameter the angle.
+fn helix(turns: u32, z: f64) -> model::NurbsCurve {
+    let spans = 160 * turns;
+    let step = f64::from(turns) * 2.0 * PI / f64::from(spans);
+    let (mut knots, mut points) = (vec![0.0; 4], Vec::new());
+    for i in 0..=spans {
+        let angle = f64::from(i) * step;
+        let (sin, cos) = angle.det_sin_cos();
+        let rise = 1.5 / (2.0 * PI);
+        let (at, slope) = ([5.0 * cos, 5.0 * sin, z + rise * angle], [-5.0 * sin, 5.0 * cos, rise]);
+        let along = |by: f64| std::array::from_fn(|k| at[k] + by * slope[k]);
+        match i {
+            0 => points.extend([at, along(step / 3.0)]),
+            i if i == spans => points.extend([along(-step / 3.0), at]),
+            _ => {
+                points.extend([along(-step / 3.0), along(step / 3.0)]);
+                knots.extend([angle; 2]);
+            }
+        }
+    }
+    knots.extend([f64::from(spans) * step; 4]);
+    model::NurbsCurve { degree: 3, knots, points, weights: None, periodic: false }
+}
+
+/// A band 0.5 high that winds eight times round a cylinder of radius 5, between two helices, with
+/// no flat curves given. Each helix takes over 2048 control points there, where a file's edge is
+/// cut in two.
+#[test]
+fn an_edge_that_winds_many_times_round_its_face_is_read_in_one_piece() {
+    let mut given = to_neutral(&flat_sheet()).unwrap();
+    let m = &mut given.model;
+    let (low, high) = (helix(8, 0.0), helix(8, 0.5));
+    let run = [0.0, *low.knots.last().unwrap()];
+    let corners = [[5.0, 0.0, 0.0], [5.0, 0.0, 12.0], [5.0, 0.0, 12.5], [5.0, 0.0, 0.5]];
+    m.surfaces[0].carrier =
+        model::SurfaceCarrier::Cylinder { frame: model::Frame { origin: [0.0; 3], axis: [0.0, 0.0, 1.0], x: [1.0, 0.0, 0.0] }, radius: 5.0 };
+    m.faces[0].sense = model::Sense::Forward;
+    let model::Boundary::Ring(ring) = m.loops[0].boundary.clone() else { panic!("four edges") };
+    assert_eq!((m.faces.len(), ring.len(), m.edges.len()), (1, 4, 4));
+    for (k, id) in ring.iter().enumerate() {
+        let coedge = m.coedges.iter_mut().find(|c| c.id == *id).unwrap();
+        // Up one helix, up a line, down the other helix and down a line.
+        coedge.pcurve = None;
+        coedge.sense = if k < 2 { model::Sense::Forward } else { model::Sense::Reversed };
+        let mut ends = [corners[k], corners[(k + 1) % 4]];
+        if k >= 2 {
+            ends.reverse();
+        }
+        let edge = m.edges.iter_mut().find(|e| e.id == coedge.edge).unwrap();
+        (edge.start, edge.end) = (format!("corner {:?}", ends[0]), format!("corner {:?}", ends[1]));
+        let model::EdgeCarrier::Bounded { curve, interval } = &mut edge.carrier else { panic!("a bounded edge") };
+        let on = m.curves.iter_mut().find(|c| c.id == *curve).unwrap();
+        (on.carrier, *interval) = match k {
+            0 => (model::CurveCarrier::Nurbs(low.clone()), run),
+            2 => (model::CurveCarrier::Nurbs(high.clone()), run),
+            _ => (model::CurveCarrier::Line { origin: ends[0], direction: [0.0, 0.0, 1.0] }, [0.0, 0.5]),
+        };
+    }
+    m.vertices = corners.map(|point| model::Vertex { id: format!("corner {point:?}"), point, tolerance: None }).to_vec();
+    let back = from_neutral(&given).unwrap();
+    assert_eq!([back.faces.len(), back.edges.len(), back.body.record().edges.len()], [1, 4, 4]);
+    assert!(back.split_edges().is_empty() && back.made_edges.is_empty(), "{:?} {:?}", back.split_edges(), back.made_edges);
+    // On the cylinder unrolled it is a parallelogram: 0.5 high all along 16π times 5.
+    let area = 40.0 * PI;
+    close("the band's area", measure_mass(&back.body).unwrap().area, area, 1.0 + area);
+}
+
 #[test]
 fn an_extrusion_is_read_and_its_spline_named() {
     let ellipse =

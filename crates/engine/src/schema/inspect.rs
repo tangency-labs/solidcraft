@@ -1503,7 +1503,7 @@ impl<'de> Deserialize<'de> for MeasureParams {
         if ["body", "bodies"].iter().all(|k| value.get(k).is_some_and(|v| !v.is_null())) {
             return Err(D::Error::custom(whole(MEASURE_BODY_AND_BODIES)));
         }
-        serde_path_to_error::deserialize(&value).map(MeasureParams).map_err(|e| D::Error::custom(located(&e)))
+        super::path_de::deserialize_value(&value).map(MeasureParams).map_err(|e| D::Error::custom(located(&e)))
     }
 }
 
