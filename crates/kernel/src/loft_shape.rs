@@ -709,13 +709,16 @@ pub fn profile_curve_fraction(pieces: &[Seg2], point: Vec2, hint: Option<usize>)
     scx_make::loft::profile_fraction(&segs, Point2::new(point.x, point.y), hint).map_err(|e| query_error("curve fraction", e))
 }
 
-/// The tolerance a railed loft or sweep is held to its rails within: 10⁻⁴ of the loft's `size`
-/// (the diagonal of its sections' points, [`sections_size`]), the rule SolidCraft held its
-/// solidcore lofts to, but never below the document's resolution (its zone), the tightest scx
-/// takes (`scx_make::loft::loft_guided` refuses one below it).
+/// The share of its size a railed loft or sweep is held to its rails within (behaviour decision 233).
+/// SolidCraft held its solidcore lofts to 10⁻⁴.
+const RAIL_SHARE: f64 = 1e-5;
+
+/// The tolerance a railed loft or sweep is held to its rails within: [`RAIL_SHARE`] of the loft's
+/// `size` (the diagonal of its sections' points, [`sections_size`]), but never below the document's
+/// resolution (its zone), the tightest scx takes (`scx_make::loft::loft_guided` refuses one below it).
 pub(crate) fn rail_tolerance(cx: &scx_brep::op::Cx<'_>, size: f64) -> std::result::Result<scx_num::units::Accuracy, scx_make::MakeError> {
     let zone = cx.doc.resolution().zone();
-    let asked = if size.is_finite() { (size * 1e-4).max(zone.mm()) } else { f64::NAN };
+    let asked = if size.is_finite() { (size * RAIL_SHARE).max(zone.mm()) } else { f64::NAN };
     scx_num::units::Accuracy::new(scx_num::units::Length::from_mm(asked))
         .ok_or_else(|| scx_make::MakeError::from(scx_make::loft::LoftError::Refused(LoftRefusal::NotFinite { section: 0 })))
 }
@@ -725,7 +728,7 @@ pub(crate) fn rail_tolerance(cx: &scx_brep::op::Cx<'_>, size: f64) -> std::resul
 /// aren't corners to it (scx row PF11294), and 0.01 at most.
 fn rail_chord(size: f64) -> f64 {
     let zone = scx_num::units::Resolution::default().zone().mm();
-    if size.is_finite() { (size * 1e-4).max(zone).min(4e-2) / 4.0 } else { 1e-2 }
+    if size.is_finite() { (size * RAIL_SHARE).max(zone).min(4e-2) / 4.0 } else { 1e-2 }
 }
 
 /// [`rail_chord`] for the loft through planar `sections`.

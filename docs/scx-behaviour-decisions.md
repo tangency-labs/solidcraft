@@ -1978,3 +1978,18 @@ these ends only, where Run on was refused.
 - **Existing designs:** a saved design keeps its body until it is rebuilt; then the second bevel comes too, and it is said that the body came out differently.
 - **Decided:** this port, 2026-12-29.
 - **Tests:** engine `a_surface_chamfer_whose_finished_body_is_refused_keeps_the_nearest_side`.
+
+### 233. A loft or a sweep along rails is held to them within 1e-5 of its size
+- **SolidCraft's main:** within 1e-4 of the size (the diagonal of its sections' points), as the port did until now. 0.76.0's loft through three ellipses along three rails, 100 mm in size, runs 0.0036 to 0.0046 mm beside them.
+- **Now:** 1e-5 of the size, and never below the document's resolution. The points a rail is handed over as lie within a quarter of that, so that they aren't the coarser part.
+- **Before and after** (that loft; by hand 64630.60 mm³):
+
+| share of the size | volume mm³ | off by | wires | spans | proved bound mm | time s |
+|---|---|---|---|---|---|---|
+| 1e-4 | 64636.529 | 5.93 | 5 | 12 | 8.1e-3 | 0.04 |
+| 1e-5 | 64631.151 | 0.55 | 11 | 30 | 9.8e-4 | 0.06 |
+| 1e-6 | 64630.856 | 0.26 | 32 | 93 | 9.4e-5 | 0.17 |
+
+- **Existing designs:** a saved loft along rails keeps its body until it is rebuilt; then it moves by less than the old tolerance.
+- **Decided:** the port coordinator, 2026-12-29.
+- **Tests:** engine `a_loft_along_rails_shells_where_its_seam_curve_runs_ahead`.
