@@ -1,0 +1,42 @@
+{
+  "en": {
+    "ui.details_zebra_light_line": "Light line",
+    "ui.details_zebra_light_line_caption": "The line shows where the surface points straight at one line of light beside the model. It stays in place when you turn the view.",
+    "ui.viewport_status_light_line": "Light line · {direction}"
+  },
+  "de": {
+    "ui.details_zebra_light_line": "Lichtlinie",
+    "ui.details_zebra_light_line_caption": "Die Linie liegt dort, wo die Fläche genau auf eine gerade Lichtquelle neben dem Modell zeigt. Beim Drehen der Ansicht bleibt sie an ihrer Stelle.",
+    "ui.viewport_status_light_line": "Lichtlinie · {direction}"
+  },
+  "ar": {
+    "ui.details_zebra_light_line": "خط الضوء",
+    "ui.details_zebra_light_line_caption": "يُظهر الخط المواضع التي يتجه فيها السطح مباشرةً نحو خط ضوئي مستقيم بجانب النموذج. ويبقى في مكانه عند تدوير العرض.",
+    "ui.viewport_status_light_line": "خط الضوء · {direction}"
+  },
+  "he": {
+    "ui.details_zebra_light_line": "קו אור",
+    "ui.details_zebra_light_line_caption": "הקו מראה היכן המשטח פונה ישירות אל קו אור ישר שליד המודל. הוא נשאר במקומו כשמסובבים את התצוגה.",
+    "ui.viewport_status_light_line": "קו אור · {direction}"
+  },
+  "ja": {
+    "ui.details_zebra_light_line": "光の線",
+    "ui.details_zebra_light_line_caption": "モデルのそばにある 1 本の直線状の光に、面がまっすぐ向く場所を線で示します。ビューを回しても線は動きません。",
+    "ui.viewport_status_light_line": "光の線 · {direction}"
+  },
+  "ko": {
+    "ui.details_zebra_light_line": "빛 선",
+    "ui.details_zebra_light_line_caption": "모델 옆에 있는 곧은 빛 한 줄을 면이 똑바로 향하는 곳을 선으로 보여 줍니다. 뷰를 돌려도 선은 제자리에 있습니다.",
+    "ui.viewport_status_light_line": "빛 선 · {direction}"
+  },
+  "vi": {
+    "ui.details_zebra_light_line": "Đường sáng",
+    "ui.details_zebra_light_line_caption": "Đường này cho thấy nơi bề mặt hướng thẳng vào một nguồn sáng thẳng bên cạnh mô hình. Đường giữ nguyên vị trí khi xoay khung nhìn.",
+    "ui.viewport_status_light_line": "Đường sáng · {direction}"
+  },
+  "zh": {
+    "ui.details_zebra_light_line": "光线条纹",
+    "ui.details_zebra_light_line_caption": "该线条显示曲面正对模型旁一条直线光源的位置。旋转视图时，它保持不动。",
+    "ui.viewport_status_light_line": "光线条纹 · {direction}"
+  }
+}

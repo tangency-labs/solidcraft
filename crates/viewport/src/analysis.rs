@@ -10,6 +10,15 @@ pub enum AnalysisMode {
     /// `direction` (world; +Z stands them upright around the viewer), each white for `width` of
     /// its period (0.05 to 0.95; 0.5 is half white, half black).
     Zebra { stripes: f64, direction: Vec3, width: f64 },
+    /// Isophotes: `stripes` bands of equal angle between the surface and `light` (world, unit
+    /// length), half white and half black. They follow the normal alone, so they stay where they
+    /// are on the model as the view turns.
+    Isophotes { stripes: f64, light: Vec3 },
+    /// The highlight of one straight light, the line through `through` along `direction` (world,
+    /// unit length): a band where the line through the surface point along its normal passes the
+    /// light within `width` / 2 (mm), on the side of the face the light is on. It stays where it
+    /// is on the model as the view turns, and is drawn at least about 1.5 pixels wide.
+    LightLine { direction: Vec3, through: Vec3, width: f64 },
     /// Faces by draft angle (degrees) to `pull`.
     Draft { pull: Vec3, angle: f64 },
     /// Downward-facing surfaces steeper than `angle` from vertical, in degrees.
@@ -34,6 +43,14 @@ pub enum AnalysisMode {
     /// true. Triangles without values (unmeasured or excluded by `edge_margin`) draw in the
     /// body's own colour.
     Thickness { low: f64, high: f64, clip_low: bool, focus: bool },
+}
+
+/// The point of a light line ([`AnalysisMode::LightLine`]) a shader is given: of all that say the
+/// same light, the one nearest the origin its positions are measured from. A shader's numbers have
+/// about seven digits, so with a point far along the light the light itself would move: by
+/// millimetres where the point is 1e8 mm away.
+pub fn light_line_point(direction: Vec3, through: Vec3) -> Vec3 {
+    cad_geom::stepped_lines::nearest_on_line([0.0; 3], through.into(), direction.into()).into()
 }
 
 /// A surface analysis shading a picture: the mode and its colours.

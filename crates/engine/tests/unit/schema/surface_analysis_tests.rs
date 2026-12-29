@@ -1,11 +1,11 @@
 use cad_geom::det::DetMath;
 use solidcraft_derive::json;
 
-use super::{AnalysisParams, OverhangParams, OverhangReportParams};
-use crate::Session;
-use crate::schema::input_schema_for;
+use super::{AnalysisParams, OverhangParams, OverhangReportParams, ZebraLight, ZebraParams, ZebraPattern};
 use crate::schema::tests::{assert_keys, assert_strict_keeps_todays_errors};
+use crate::schema::{ParamCheck, input_schema_for};
 use crate::status_items::StatusSetting;
+use crate::{Session, SurfaceAnalysis};
 
 #[test]
 fn schemas_and_the_key_check_agree() {
@@ -15,6 +15,170 @@ fn schemas_and_the_key_check_agree() {
 #[test]
 fn strict_keeps_todays_errors() {
     assert_strict_keeps_todays_errors(&[("inspect.analysis", json!({"off": "yes"})), ("inspect.analysis", json!({"off": 1}))]);
+}
+
+/// Zebra's isophotes are a choice within Zebra: without `pattern` the command shades, answers and
+/// describes itself as it always has.
+#[test]
+fn zebra_shows_isophotes_only_when_asked() {
+    use solidcraft_viewport::AnalysisMode;
+    assert_keys(input_schema_for::<ZebraParams>(), &["clear", "light", "pattern", "stripes"]);
+    let mut s = crate::session();
+    s.execute("solid.box", &json!({"length": 12, "width": 10, "height": 8})).unwrap();
+    let undo = s.undo.len();
+
+    for params in [json!({}), json!({"pattern": "reflection"}), json!({"pattern": null, "light": null}), json!({"stripes": 12})] {
+        let reply = s.execute("inspect.zebra", &params).unwrap();
+        assert_eq!(reply["analysis"], json!({"type":"zebra","stripes":12.0}), "{params}");
+        assert_eq!(s.analysis_mode(), Some(AnalysisMode::Zebra { stripes: 12.0, direction: cad_values::Vec3::Z, width: 0.5 }), "{params}");
+        assert_eq!(serde_json::to_value(&s.status_items()[0].setting).unwrap(), json!({"type":"zebra","stripes":12.0}), "{params}");
+    }
+
+    let z = cad_values::Vec3::Z;
+    for (light, direction) in [
+        (json!(null), z),
+        (json!({"direction": "Z"}), z),
+        (json!({"direction": [0, 0, 250]}), z),
+        (json!({"direction": [0, -3, 4]}), cad_values::Vec3::new(0.0, -0.6, 0.8)),
+    ] {
+        let params = json!({"pattern": "isophote", "light": light, "stripes": 20});
+        let reply = s.execute("inspect.zebra", &params).unwrap();
+        let Some(AnalysisMode::Isophotes { stripes, light }) = s.analysis_mode() else { panic!("{params}: {:?}", s.analysis_mode()) };
+        let (at, want): ([f64; 3], [f64; 3]) = (light.into(), direction.into());
+        assert!(stripes == 20.0 && at.iter().zip(want).all(|(a, w)| (a - w).abs() < 1e-12), "{params}: {stripes} {light:?}");
+        assert_eq!(reply["analysis"], json!({"type":"zebra","stripes":20.0,"pattern":"isophote","light":{"direction":at}}), "{params}");
+        let setting = StatusSetting::Zebra {
+            stripes: 20.0,
+            pattern: ZebraPattern::Isophote,
+            light: Some(ZebraLight { direction: at, at: None, width_mm: None }),
+        };
+        assert_eq!(s.status_items()[0].setting, setting, "{params}");
+    }
+    assert_eq!(s.undo.len(), undo, "a view setting makes no undo step");
+
+    // A session's state saved before the isophotes reads as the reflection it was.
+    let old: SurfaceAnalysis = serde_json::from_value(json!({"type": "zebra", "stripes": 9.0})).unwrap();
+    assert_eq!(old, SurfaceAnalysis::Zebra { stripes: 9.0, light: None });
+}
+
+/// The light line: the light as given, or beside the visible bodies, where it stays.
+#[test]
+fn zebra_light_line_takes_its_place_from_the_model_and_keeps_it() {
+    use solidcraft_viewport::AnalysisMode;
+    let mut s = crate::session();
+    let zebra = |s: &mut Session, params: serde_json::Value| {
+        let reply = s.execute("inspect.zebra", &params).unwrap()["analysis"].clone();
+        assert_eq!(serde_json::to_value(&s.status_items()[0].setting).unwrap(), reply, "{params}");
+        assert_eq!(s.active_analysis(), Some("inspect.zebra"));
+        reply
+    };
+    let shown = |direction: [f64; 3], at: [f64; 3], width: f64| json!({"type":"zebra","stripes":1.0,"pattern":"light_line","light":{"direction":direction,"at":at,"width_mm":width}});
+    assert_eq!(zebra(&mut s, json!({"pattern": "light_line"})), shown([0.0, 0.0, 1.0], [0.0, -100.0, 0.0], 5.0), "an empty design");
+
+    // A box from the origin to (12, 16, 21), which is 29 across: its middle is (6, 8, 10.5).
+    s.execute("solid.box", &json!({"length": 12, "width": 16, "height": 21})).unwrap();
+    s.execute("solid.box", &json!({"length": 500, "width": 5, "height": 5, "operation": "new", "center": [900, 0, 0], "body_name": "Far"})).unwrap();
+    s.execute("browser.visibility", &json!({"items": ["Far"], "visible": false})).unwrap();
+    let undo = s.undo.len();
+    let (front, above) = ([6.0, -21.0, 10.5], [6.0, 8.0, 39.5]);
+    for (light, direction, at) in [
+        (json!(null), [0.0, 0.0, 1.0], front),
+        (json!({"direction": "X"}), [1.0, 0.0, 0.0], above),
+        (json!({"direction": [0, 7, 0]}), [0.0, 1.0, 0.0], above),
+        (json!({"direction": [0, 3, 4]}), [0.0, 0.6, 0.8], front),
+        (json!({"direction": [0, 4, 3]}), [0.0, 0.8, 0.6], above),
+    ] {
+        let reply = zebra(&mut s, json!({"pattern": "light_line", "light": light}));
+        let near = |key: &str, want: &[f64]| {
+            let got = reply["light"][key].as_array().cloned().unwrap_or_else(|| vec![reply["light"][key].clone()]);
+            got.len() == want.len() && got.iter().zip(want).all(|(a, w)| (a.as_f64().unwrap() - w).abs() < 1e-9)
+        };
+        assert!(near("direction", &direction) && near("at", &at) && near("width_mm", &[1.45]), "{light}: {reply}");
+    }
+    // The drawn band has the same light, and an edit of the model leaves it there.
+    let place = zebra(&mut s, json!({"pattern": "light_line", "stripes": 1, "light": {"direction": "X"}}));
+    let drawn = s.analysis_mode();
+    let Some(AnalysisMode::LightLine { direction, through, width }) = drawn else { panic!("{drawn:?}") };
+    let near = <[f64; 3]>::from(through).iter().zip(above).all(|(a, w)| (a - w).abs() < 1e-9) && (width - 1.45).abs() < 1e-9;
+    assert!(direction == cad_values::Vec3::X && near, "{drawn:?}");
+    assert_eq!(s.undo.len(), undo, "a view setting makes no undo step");
+    s.execute("solid.box", &json!({"length": 90, "width": 90, "height": 90, "operation": "new"})).unwrap();
+    assert_eq!(s.analysis_mode(), drawn);
+    assert_eq!(serde_json::to_value(&s.status_items()[0].setting).unwrap(), place);
+    let kept: SurfaceAnalysis = serde_json::from_value(serde_json::to_value(s.analysis).unwrap()).unwrap();
+    assert_eq!(Some(kept), s.analysis, "a view's saved state reads back");
+
+    // The light as given: the point in mm, the width in the design's unit or as an expression.
+    let given = json!({"direction": "Y", "at": {"x": 1, "y": 2, "z": 50}, "width": 3});
+    assert_eq!(zebra(&mut s, json!({"pattern": "light_line", "light": given})), shown([0.0, 1.0, 0.0], [1.0, 2.0, 50.0], 3.0));
+    s.execute("document.units", &json!({"units": "in"})).unwrap();
+    let inch = zebra(&mut s, json!({"pattern": "light_line", "light": given}));
+    assert!((inch["light"]["width_mm"].as_f64().unwrap() - 76.2).abs() < 1e-9 && inch["light"]["at"] == json!([1.0, 2.0, 50.0]), "{inch}");
+    let text = json!({"direction": "Y", "at": [1, 2, 50], "width": "2 cm / 4"});
+    assert_eq!(zebra(&mut s, json!({"pattern": "light_line", "light": text}))["light"]["width_mm"], json!(5.0));
+}
+
+/// The light line Zebra finds for itself is one it takes when it is given back, on a model of any
+/// size: past 2e7 mm across, a twentieth of that is wider than a band may be.
+#[test]
+fn zebra_takes_back_the_light_line_it_found() {
+    for (apart, width) in [(3e6, 1.5e5), (3e7, 5e5)] {
+        let mut s = crate::session();
+        // One box is at most 1e7 mm across, so the model's size is the way between two of them.
+        s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10, "operation": "new", "center": [apart, 0, 0]})).unwrap();
+        let found = s.execute("inspect.zebra", &json!({"pattern": "light_line"})).unwrap()["analysis"].clone();
+        let light = &found["light"];
+        // The boxes' own size adds less than 20 mm to the way between them, so under 1 mm here.
+        assert!((light["width_mm"].as_f64().unwrap() - width).abs() < 1.0, "{apart}: {found}");
+        let given = json!({"direction": light["direction"], "at": light["at"], "width": format!("{} mm", light["width_mm"])});
+        let again = s.execute("inspect.zebra", &json!({"pattern": "light_line", "light": given})).unwrap()["analysis"].clone();
+        assert_eq!(again, found, "{apart}");
+    }
+}
+
+/// What Zebra can't show is refused by name in every checking mode, and the analysis that is on
+/// stays on.
+#[test]
+fn zebra_refuses_a_pattern_or_light_it_does_not_have() {
+    let cases = [
+        (json!({"pattern": "highlight"}), "`pattern`"),
+        (json!({"pattern": 3}), "`pattern`"),
+        (json!({"light": {"direction": "Z"}}), "`light` needs `pattern`"),
+        (json!({"pattern": "reflection", "light": {"direction": "Z"}}), "`light` needs `pattern`"),
+        (json!({"pattern": "isophote", "light": {}}), "`light.direction` is required"),
+        (json!({"pattern": "isophote", "light": [0, 0, 1]}), "`light` must be an object"),
+        (json!({"pattern": "isophote", "light": "Z"}), "`light` must be an object"),
+        (json!({"pattern": "isophote", "light": {"direction": [0, 0, 0]}}), "`light.direction` must be"),
+        (json!({"pattern": "isophote", "light": {"direction": [0, 0, 1e300]}}), "`light.direction` must be"),
+        (json!({"pattern": "isophote", "light": {"direction": [0, 1]}}), "`light.direction` must be"),
+        (json!({"pattern": "isophote", "light": {"direction": [0, null, 1]}}), "`light.direction` must be"),
+        (json!({"pattern": "isophote", "light": {"direction": "W"}}), "`light.direction` must be"),
+        (json!({"pattern": "isophote", "light": {"direction": "Z", "size": 2}}), "unknown field `size`"),
+        (json!({"pattern": "isophote", "light": {"direction": "Z", "at": [0, 50, 0]}}), "`light.at` and `light.width` need `pattern`"),
+        (json!({"pattern": "isophote", "light": {"direction": "Z", "width": 2}}), "`light.at` and `light.width` need `pattern`"),
+        (json!({"pattern": "light_line", "stripes": 12}), "`stripes` must be 1 with"),
+        (json!({"pattern": "light_line", "light": {"at": [0, 50, 0]}}), "`light.direction` is required"),
+        (json!({"pattern": "light_line", "light": {"direction": [0, 0, 0]}}), "`light.direction` must be"),
+        (json!({"pattern": "light_line", "light": {"direction": "Z", "at": [0, 50]}}), "`light.at` must be a point"),
+        (json!({"pattern": "light_line", "light": {"direction": "Z", "at": [0, 1e300, 0]}}), "`light.at` must be a point"),
+        (json!({"pattern": "light_line", "light": {"direction": "Z", "width": 0}}), "`light.width` must be more than 0"),
+        (json!({"pattern": "light_line", "light": {"direction": "Z", "width": "-2 mm"}}), "`light.width` must be more than 0"),
+        (json!({"pattern": "light_line", "light": {"direction": "Z", "width": "1e8 mm"}}), "`light.width` must be more than 0"),
+        (json!({"pattern": "light_line", "light": {"direction": "Z", "width": 1e300}}), "`light.width` must be a number"),
+        (json!({"pattern": "light_line", "light": {"direction": "Z", "width": "wide"}}), "light.width: "),
+        (json!({"pattern": "light_line", "light": {"direction": "Z", "width": [2]}}), "`light.width` must be"),
+    ];
+    for check in ParamCheck::ALL {
+        let mut s = crate::session();
+        s.param_check = check;
+        s.execute("inspect.zebra", &json!({"stripes": 7})).unwrap();
+        for (params, words) in &cases {
+            let error = s.execute("inspect.zebra", params).unwrap_err().to_string();
+            assert!(error.contains(words), "{check:?} {params}: {error}");
+            assert_eq!(s.analysis, Some(SurfaceAnalysis::Zebra { stripes: 7.0, light: None }), "{check:?} {params}");
+        }
+    }
 }
 
 #[test]
