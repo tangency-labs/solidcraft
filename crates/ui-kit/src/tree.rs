@@ -1,5 +1,6 @@
 //! Shared Browser tree rows; feature modules supply content and dispatch commands.
 use crate::BackingTooltipExt as _;
+use crate::IconScale;
 use crate::icons;
 use crate::icons::glyphs::badge;
 use egui::{Color32, FontId, Pos2, Rect, Sense, Stroke, pos2, vec2};
@@ -124,6 +125,8 @@ pub struct Row<'a> {
     pub indent_guides: bool,
     /// Draw a colour-coded vertical tab beside this row's controls and icon (#27671).
     pub color_tabs: bool,
+    /// The size of the row's icons: the row, its eye, its radio and its buttons grow with them.
+    pub icon_scale: IconScale,
     /// Optional accent colour for this row's vertical colour tab (#27671).
     pub tab_color: Option<Color32>,
     /// Optional document appearance and shared trailing text slots.
@@ -233,10 +236,10 @@ pub fn eye_drag_id() -> egui::Id {
 /// The badge on a row icon's lower right corner: a small circle standing past the icon's edge, kept
 /// clear of the icon by a ring in the panel colour, with the glyph centred in it. A faded row fades
 /// its badge with its label.
-fn paint_icon_badge(p: &egui::Painter, icon: Rect, badge: IconBadge<'_>, opacity: f32) {
+fn paint_icon_badge(p: &egui::Painter, icon: Rect, badge: IconBadge<'_>, opacity: f32, size: IconScale) {
     let t = Tokens::get();
-    let centre = pos2(icon.right() + BADGE_PAST_RIGHT - BADGE / 2.0, icon.bottom() + BADGE_PAST_BOTTOM - BADGE / 2.0);
-    let radius = BADGE / 2.0;
+    let radius = size.of(BADGE) / 2.0;
+    let centre = pos2(icon.right() + BADGE_PAST_RIGHT - radius, icon.bottom() + BADGE_PAST_BOTTOM - radius);
     let ink = badge.ink.gamma_multiply(opacity);
     if badge.outlined {
         p.circle_filled(centre, radius, badge.fill.gamma_multiply(opacity));
@@ -245,7 +248,7 @@ fn paint_icon_badge(p: &egui::Painter, icon: Rect, badge: IconBadge<'_>, opacity
         p.circle_filled(centre, radius, badge.fill.gamma_multiply(opacity));
         p.circle_stroke(centre, radius - BADGE_RING / 2.0, Stroke::new(BADGE_RING, t.panel.gamma_multiply(opacity)));
     }
-    icons::paint_ink(p, Rect::from_center_size(centre, vec2(BADGE_GLYPH, BADGE_GLYPH)), badge.glyph, ink);
+    icons::paint_ink(p, Rect::from_center_size(centre, egui::Vec2::splat(size.of(BADGE_GLYPH))), badge.glyph, ink);
 }
 
 /// A closed polygon around a circle: what a dashed badge ring is drawn as.
@@ -300,10 +303,15 @@ fn paint_indent_guides(painter: &egui::Painter, rect: Rect, compact: bool, depth
     }
 }
 
+/// The height of a row's line: its icons at their usual size, and what they are larger by.
+fn line_height(row: &Row<'_>, t: &Tokens) -> f32 {
+    if row.compact { t.control_height } else { ROW_H + row.icon_scale.more(t.space_16) }
+}
+
 /// Geometry used by Browser culling and the shared row painter.
 pub fn tree_row_rect(ui: &egui::Ui, row: &Row<'_>) -> Rect {
     let t = Tokens::get();
-    let row_height = if row.compact { t.control_height } else { ROW_H };
+    let row_height = line_height(row, &t);
     let height = row_height + if row.compact || row.subtitle.is_empty() { 0.0 } else { t.font_small + t.space_4 };
     Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(), height))
 }
@@ -325,7 +333,7 @@ pub(crate) fn tree_row_with_badges(
     // Rows scrolled out of view only take their space: no widgets, no painting.
     let r = tree_row_rect(ui, row);
     let height = r.height();
-    let row_height = if row.compact { t.control_height } else { ROW_H };
+    let row_height = line_height(row, &t);
     if !ui.is_rect_visible(r) {
         ui.allocate_space(r.size());
         return RowResp { rect: Some(r), ..Default::default() };
@@ -375,7 +383,9 @@ pub(crate) fn tree_row_with_badges(
     let mut x = row_indent_x(r.left(), row.compact, row.depth, &t);
     // Where the row's depth puts it, whatever controls it has.
     solidcraft_ui_registry::publish_handle(&format!("indent:{handle}"), pos2(x, cy));
-    let action_width = if row.compact { t.space_16 } else { t.form_close_size };
+    // Compact rows keep their size: they are the scene rows of a render, not the Browser's.
+    let icons_at = if row.compact { IconScale::default() } else { row.icon_scale };
+    let action_width = icons_at.of(if row.compact { t.space_16 } else { t.form_close_size });
     let action_left = (r.right() - if row.compact { t.space_8 } else { t.space_4 } - action_width * row.actions.len() as f32).max(r.left());
     for (index, action) in row.actions.iter().enumerate() {
         let rect = Rect::from_center_size(pos2(action_left + (index as f32 + 0.5) * action_width, cy), vec2(action_width, t.space_24));
@@ -414,21 +424,21 @@ pub(crate) fn tree_row_with_badges(
     let eye_end = !row.compact && !row.eye_left;
     let scroll = &ui.spacing().scroll;
     let bar = if scroll.floating { (scroll.bar_width + scroll.bar_outer_margin - scroll.floating_allocated_width).max(0.0) } else { 0.0 };
-    let eye_width = t.space_16 + t.space_3;
+    let eye_width = icons_at.of(t.space_16 + t.space_3);
     let eye_x = if row.compact {
         action_left - t.space_6
     } else if eye_end {
         action_left.min(r.right() - bar) - eye_width / 2.0
     } else {
-        x + 14.0 + 8.0
+        x + 14.0 + icons_at.of(8.0)
     };
     let eye_r = Rect::from_center_size(pos2(eye_x, cy), vec2(eye_width, r.height()));
     // After the fold arrow: the eye's slot, or a gap that keeps the arrow and the radio apart.
-    let slot = if eye_end { t.space_10 } else { 18.0 };
-    let radio_x = x + 14.0 + slot + 6.0;
-    let radio_r = Rect::from_center_size(pos2(radio_x, cy), vec2(t.space_12 + t.space_3, r.height()));
+    let slot = if eye_end { t.space_10 } else { icons_at.of(18.0) };
+    let radio_x = x + 14.0 + slot + icons_at.of(6.0);
+    let radio_r = Rect::from_center_size(pos2(radio_x, cy), vec2(icons_at.of(t.space_12 + t.space_3), r.height()));
     // The button right after the name takes room from the label; it is placed once the label is laid out.
-    let (name_action_gap, name_action_size) = (t.space_8, t.space_16 + t.space_4);
+    let (name_action_gap, name_action_size) = (t.space_8, icons_at.of(t.space_16 + t.space_4));
     let name_action_width = if row.action.is_some() { name_action_gap + name_action_size } else { 0.0 };
     let at = |p: Pos2| -> u8 {
         if !row.actions.is_empty() && p.x >= action_left {
@@ -456,8 +466,14 @@ pub(crate) fn tree_row_with_badges(
     x += if row.compact { t.space_16 } else { 14.0 };
     // Eye.
     if let Some(vis) = row.eye {
-        let eye_size = if row.compact { t.space_14 } else { t.space_12 + t.space_3 };
+        let eye_size = icons_at.of(if row.compact { t.space_14 } else { t.space_12 + t.space_3 });
         let er = Rect::from_center_size(eye_r.center(), vec2(eye_size, eye_size));
+        // Under the pointer the whole area that takes the click shows, as a rounded button.
+        if hover_on == 2 {
+            let area = eye_r.shrink2(vec2(0.0, 1.0));
+            ui.painter().rect(area, area.width() / 2.0, t.panel, Stroke::new(1.0, t.border), egui::StrokeKind::Inside);
+            solidcraft_ui_registry::publish_rect(&format!("eye_area:{handle}"), area);
+        }
         // Hidden or faded rows keep main's dimming, with the rounded suppression asset.
         icons::paint_icon(ui.painter(), er, if vis { "eye" } else { "suppress" }, if vis && !row.dim { 0.85 } else { DIM_ICON_OPACITY });
         out.eye = resp.clicked() && click_on == 2;
@@ -490,18 +506,18 @@ pub(crate) fn tree_row_with_badges(
     }
     // Activation radio (components).
     if let Some(active) = row.radio {
-        let rc = pos2(x + 6.0, cy);
-        ui.painter().circle_stroke(rc, 5.0, Stroke::new(1.2, if active { t.accent } else { t.text_dim }));
+        let rc = pos2(x + icons_at.of(6.0), cy);
+        ui.painter().circle_stroke(rc, icons_at.of(5.0), Stroke::new(1.2, if active { t.accent } else { t.text_dim }));
         if active {
-            ui.painter().circle_filled(rc, 2.8, t.accent);
+            ui.painter().circle_filled(rc, icons_at.of(2.8), t.accent);
         }
         out.radio = resp.clicked() && click_on == 3;
         out.radio_at = Some(radio_r.center());
         solidcraft_ui_registry::publish_handle(&format!("radio:{handle}"), radio_r.center());
-        x += 15.0;
+        x += icons_at.of(15.0);
     }
     if !row.icon.is_empty() && !(row.compact && row.swatch.is_some()) {
-        let ir = Rect::from_min_size(pos2(x, cy - 8.0), vec2(t.space_16, t.space_16));
+        let ir = Rect::from_min_size(pos2(x, cy - icons_at.of(8.0)), egui::Vec2::splat(icons_at.of(t.space_16)));
         // Icons are full-colour images (a tint colour only sets their opacity): a hidden or
         // faded row draws its icon faint, like its label.
         let opacity = if row.dim { DIM_ICON_OPACITY } else { 1.0 };
@@ -510,9 +526,9 @@ pub(crate) fn tree_row_with_badges(
             None => icons::paint_icon(ui.painter(), ir, row.icon, opacity),
         }
         if let Some(badge) = row.icon_badge {
-            paint_icon_badge(ui.painter(), ir, badge, opacity);
+            paint_icon_badge(ui.painter(), ir, badge, opacity, icons_at);
         }
-        x += 21.0;
+        x += icons_at.of(t.space_16) + 5.0;
     }
     if let Some(color) = row.swatch {
         if row.compact {
@@ -534,12 +550,12 @@ pub(crate) fn tree_row_with_badges(
     let font = if row.selected { crate::type_face::semibold(t.font_label) } else { FontId::proportional(t.font_label) };
     // The label stops before the badges, which follow it, and the count, status and card edge
     // after them; a longer name ends in an ellipsis and its full text is in the tooltip (#22361).
-    let badges_width = row.badges.len() as f32 * 15.0;
+    let badges_width = row.badges.len() as f32 * icons_at.of(15.0);
     let end = if (row.compact || eye_end) && row.eye.is_some() { eye_r.left() - t.space_4 } else { action_left };
     let mut right = end;
     if let Some(status) = row.status {
-        right -= t.space_16;
-        let sr = Rect::from_center_size(pos2(right + t.space_8, cy), vec2(t.space_14, t.space_14));
+        right -= icons_at.of(t.space_16);
+        let sr = Rect::from_center_size(pos2(right + icons_at.of(t.space_8), cy), egui::Vec2::splat(icons_at.of(t.space_14)));
         icons::paint_icon(ui.painter(), sr, status.icon(), 1.0);
         solidcraft_ui_registry::publish_handle(&format!("status:{}:{handle}", status.icon()), sr.center());
         right -= t.space_4;
@@ -571,7 +587,7 @@ pub(crate) fn tree_row_with_badges(
         job.wrap.max_rows = 1;
         job.wrap.overflow_character = Some('\u{2026}');
         let galley = ui.painter().layout_job(job);
-        ui.painter().with_clip_rect(ui.clip_rect().intersect(r)).galley(pos2(x, r.top() + ROW_H), galley, t.text_dim);
+        ui.painter().with_clip_rect(ui.clip_rect().intersect(r)).galley(pos2(x, r.top() + row_height), galley, t.text_dim);
     }
     let available = Rect::from_min_max(pos2(x.min(right), r.top()), pos2(right, r.bottom()));
     right -= badges(ui, available).clamp(0.0, available.width());
@@ -628,12 +644,12 @@ pub(crate) fn tree_row_with_badges(
         ui.painter().add(egui::Shape::dashed_line(&corners, Stroke::new(1.2, t.text_dim), 4.0, 3.0));
     }
     out.label_left = Some(x);
-    let mut bx = (x + lw + 6.0 + name_action_width).min(if eye_end && row.eye.is_some() { end } else { r.right() } - 16.0);
+    let mut bx = (x + lw + 6.0 + name_action_width).min(if eye_end && row.eye.is_some() { end } else { r.right() } - icons_at.of(15.0) - 1.0);
     for b in row.badges {
-        let br = Rect::from_center_size(pos2(bx + 6.0, cy), vec2(t.space_12, t.space_12));
+        let br = Rect::from_center_size(pos2(bx + icons_at.of(6.0), cy), egui::Vec2::splat(icons_at.of(t.space_12)));
         badge(ui.painter(), br, b, t.text_dim);
         solidcraft_ui_registry::publish_rect(&format!("row_badge:{b}:{handle}"), br);
-        bx += 15.0;
+        bx += icons_at.of(15.0);
     }
     // The name's action button sits right after the label; a press on it is not a press on the row.
     // The gap before it belongs to the row: a click that lands just past the end of the name, or
@@ -647,7 +663,7 @@ pub(crate) fn tree_row_with_badges(
         if action_hover {
             ui.painter().rect_filled(action_r.shrink2(vec2(1.0, t.space_3)), t.radius_sm.saturating_sub(1), t.hover);
         }
-        let ir = Rect::from_center_size(action_r.center(), vec2(t.space_14, t.space_14));
+        let ir = Rect::from_center_size(action_r.center(), egui::Vec2::splat(icons_at.of(t.space_14)));
         icons::paint_icon(ui.painter(), ir, icon, if action_hover { 1.0 } else { 0.6 });
         out.action = resp.clicked() && action_click;
         solidcraft_ui_registry::publish_handle(&format!("action:{handle}"), action_r.center());

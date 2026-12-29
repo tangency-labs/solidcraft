@@ -539,6 +539,7 @@ fn groups(app: &mut SolveApp, ui: &mut egui::Ui, rect: egui::Rect, workspace: &W
             .collect(),
         labels,
         small_icons: false,
+        icon_scale: crate::toolbar::icon_scale(app),
         accent: crate::workspace::tab_accent(&t, &app.ui.tab),
         exit: false,
         reveal: None,

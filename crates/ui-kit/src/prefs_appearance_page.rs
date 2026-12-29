@@ -40,6 +40,8 @@ pub trait AppearanceHost {
     fn heading_tag(&self) -> Option<fn(&mut Ui)> {
         None
     }
+    /// The host's own sizes, right under the interface scale: by default none.
+    fn size_rows(&mut self, _ui: &mut Ui) {}
     /// The language the scale presets' percentages are written in: the host's language preference.
     fn language(&self) -> String {
         solidcraft_ui_text::language().to_owned()
@@ -209,6 +211,7 @@ fn scale(s: &mut AppearanceSettings, host: &mut impl AppearanceHost, ui: &mut Ui
                 |ui| crate::settings_locked_below(ui, locked, |ui| scale_controls(&mut s.ui_scale, &language, ui)),
                 |ui, value| host.scale_preview(ui, value),
             );
+            host.size_rows(ui);
         }
         if offers_font {
             crate::divider(ui, "scale_font");

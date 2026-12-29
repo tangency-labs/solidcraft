@@ -1,0 +1,34 @@
+{
+  "en": {
+    "prefs.icon_scale": "Icon size",
+    "prefs.icon_scale_note": "How large the icons in the ribbon and the Browser are. Their buttons and rows grow with them; text keeps its size."
+  },
+  "ar": {
+    "prefs.icon_scale": "حجم الأيقونات",
+    "prefs.icon_scale_note": "حجم الأيقونات في الشريط والمستعرض. تكبر أزرارها وصفوفها معها، ويبقى النص بحجمه."
+  },
+  "de": {
+    "prefs.icon_scale": "Symbolgröße",
+    "prefs.icon_scale_note": "Wie groß die Symbole in der Multifunktionsleiste und im Browser sind. Ihre Schaltflächen und Zeilen wachsen mit, der Text behält seine Größe."
+  },
+  "he": {
+    "prefs.icon_scale": "גודל הסמלים",
+    "prefs.icon_scale_note": "גודל הסמלים ברצועת הכלים ובעץ התכן. הלחצנים והשורות שלהם גדלים איתם, והטקסט נשאר בגודלו."
+  },
+  "ja": {
+    "prefs.icon_scale": "アイコンのサイズ",
+    "prefs.icon_scale_note": "リボンとブラウザーのアイコンの大きさです。ボタンと行も一緒に大きくなり、文字の大きさは変わりません。"
+  },
+  "ko": {
+    "prefs.icon_scale": "아이콘 크기",
+    "prefs.icon_scale_note": "리본과 브라우저의 아이콘 크기입니다. 버튼과 행도 함께 커지며 글자 크기는 그대로입니다."
+  },
+  "vi": {
+    "prefs.icon_scale": "Kích thước biểu tượng",
+    "prefs.icon_scale_note": "Độ lớn của biểu tượng trong ribbon và Trình duyệt. Nút và hàng lớn theo biểu tượng; chữ giữ nguyên kích thước."
+  },
+  "zh": {
+    "prefs.icon_scale": "图标大小",
+    "prefs.icon_scale_note": "功能区和浏览器中图标的大小。按钮和行随之变大，文字大小不变。"
+  }
+}

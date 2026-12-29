@@ -120,6 +120,8 @@ pub struct Style {
     pub indent_guides: bool,
     /// Draw a colour-coded vertical tab beside each non-compact Browser row (#27671).
     pub color_tabs: bool,
+    /// The size of the rows' icons; the rows and their click areas grow with them.
+    pub icon_scale: crate::IconScale,
 }
 
 /// The card's title band: title, count text, a chevron folding the card, and a search action.
@@ -850,7 +852,8 @@ impl Rows<'_> {
 
     /// Whether the next row would be on screen: a host may [`Rows::skip`] one that is not.
     pub fn next_visible(&self) -> bool {
-        self.ui.is_rect_visible(tree_row_rect(&*self.ui, &Row { compact: self.style.compact, ..Default::default() }))
+        self.ui
+            .is_rect_visible(tree_row_rect(&*self.ui, &Row { compact: self.style.compact, icon_scale: self.style.icon_scale, ..Default::default() }))
     }
 
     /// Take an off-screen row's place without drawing it, `depth` levels in; the keyboard still
@@ -863,7 +866,7 @@ impl Rows<'_> {
             self.state.order.push((id, class));
         }
         self.key_row_out_of_view(id, depth, select);
-        let rect = tree_row_rect(&*self.ui, &Row { compact: self.style.compact, ..Default::default() });
+        let rect = tree_row_rect(&*self.ui, &Row { compact: self.style.compact, icon_scale: self.style.icon_scale, ..Default::default() });
         self.ui.allocate_space(rect.size());
         self.scroll_requests(id, rect);
     }
@@ -944,6 +947,7 @@ impl Rows<'_> {
                 eye_left: self.style.eye_left,
                 indent_guides: self.style.indent_guides || row.indent_guides,
                 color_tabs: self.style.color_tabs || row.color_tabs,
+                icon_scale: self.style.icon_scale,
                 fold: open,
                 ..row
             },

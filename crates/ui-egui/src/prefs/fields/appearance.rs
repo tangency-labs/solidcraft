@@ -17,6 +17,9 @@ macro_rules! appearance_preferences {
             /// How wide the edge under the pointer is drawn, in points (#22042): 2, the default, as
             /// before; up to 6 to make it easier to see.
             hover_edge_width: f32 = 2.0, PAGE_APPEARANCE, accept(HOVER_EDGE_WIDTH) => slider("prefs.hover_edge_width", HOVER_EDGE_WIDTH, 0.5, |v| format!("{v:.1} pt"), "prefs:hover_edge_width");
+            /// The size of the icons in the ribbon and the Browser (1 = 100 %, the default, to 2), on top
+            /// of the interface scale (#38925). Their buttons and rows grow with them, text doesn't.
+            icon_scale: f32 = 1.0, PAGE_APPEARANCE, accept(crate::ui_kit::IconScale::RANGE);
             /// The application bar's logo in the theme's accent instead of the theme's logo colours.
             logo_accent: bool = false, PAGE_APPEARANCE;
             /// `dark`, `light` or `system` (follow the operating system), or a theme file's id: a

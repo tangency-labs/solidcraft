@@ -55,6 +55,7 @@ fn a_profile_holds_input_and_interface_settings_but_not_the_machine() {
     // 124 -> 125 because navigator_position (#28233) is one more portable Navigation preference.
     // 125 -> 126 because the Keep level key (level_key, #29141) is one more portable Navigation preference.
     // 126 -> 127 because radial_tools adds one portable Navigation preference (the radial menu tool lists).
+    // 127 -> 128 because icon_scale (#38925) is one more portable Appearance preference.
     // Count against the independent list below so adding two portable settings in separate
     // changes cannot leave the same stale count in both tests.
     assert_eq!(
@@ -858,6 +859,7 @@ fn expected_profile_keys() -> &'static [&'static str] {
         "history_play_button",
         "history_sketches",
         "home_fit_size",
+        "icon_scale",
         "invert_navigator_arrows",
         "keep_hover_while_navigating",
         "keep_work_on_tab_switch",
@@ -982,6 +984,7 @@ fn profile_keys_cover_the_current_portable_preferences() {
     // Test change: one more portable key, navigator_position (which corner of the viewport shows the view navigator, #28233).
     // Test change: one more portable key, level_key.
     // Test change: one more portable key, radial_tools.
+    // Test change: one more portable key, icon_scale (the ribbon's and the Browser's icon size, #38925).
     // Test change: the independent inventory also checks the count above. Require every key
     // exactly once, in order, even if a duplicate were added to both lists.
     assert!(expected.windows(2).all(|pair| pair[0] < pair[1]));

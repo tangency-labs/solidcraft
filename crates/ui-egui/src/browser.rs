@@ -1428,8 +1428,8 @@ pub fn group_action(app: &mut SolveApp, action: &str, p: &Value) {
 const INDENT: f32 = 14.0;
 use crate::ui_kit::browser::{self as panel, Dragged, How, NodeId, Payload, Rows, Selectable, Zone};
 
-fn row_rect(ui: &egui::Ui) -> Rect {
-    crate::ui_kit::tree_row_rect(ui, &Row { compact: compact_tree(ui), ..Default::default() })
+pub(crate) fn row_rect(ui: &egui::Ui) -> Rect {
+    crate::ui_kit::tree_row_rect(ui, &Row { compact: compact_tree(ui), icon_scale: icon_scale(ui), ..Default::default() })
 }
 
 /// One row's look.
@@ -1443,12 +1443,18 @@ fn compact_tree(ui: &egui::Ui) -> bool {
 pub(crate) fn publish_row_prefs(app: &SolveApp, ctx: &egui::Context) {
     ctx.data_mut(|d| {
         d.insert_temp(egui::Id::unique("sc_tree_eye_left"), app.preferences.browser_eye_left);
+        d.insert_temp(egui::Id::unique("sc_tree_icon_scale"), crate::ui_kit::IconScale::new(app.preferences.icon_scale));
         d.insert_temp(egui::Id::unique("sc_tree_dialog_open"), app.dialog.is_some());
     });
 }
 
 fn eye_left(ui: &egui::Ui) -> bool {
     ui.ctx().data(|d| d.get_temp::<bool>(egui::Id::unique("sc_tree_eye_left"))).unwrap_or(false)
+}
+
+/// The size of the rows' icons (`icon_scale`, #38925).
+pub(crate) fn icon_scale(ui: &egui::Ui) -> crate::ui_kit::IconScale {
+    ui.ctx().data(|d| d.get_temp(egui::Id::unique("sc_tree_icon_scale"))).unwrap_or_default()
 }
 
 /// A Browser row's identity in the panel: its tree key, hashed the same way every frame. Tree keys
@@ -1682,6 +1688,7 @@ pub(crate) fn present(
         eye_left: eye_left(ui),
         indent_guides: app.preferences.browser_indent_guides,
         color_tabs: app.preferences.browser_color_tabs,
+        icon_scale: icon_scale(ui),
     };
     let output = panel::Browser::new(&mut state, style, app.session.uid)
         .presentation(owner.0)
