@@ -14992,7 +14992,7 @@ impl Model {
                 // same bodies ([`checked_build`]), without reading its file again.
                 let find_change = |key: &EvalKey, fp: u64, digests: &ImportDigests| {
                     let found = change_of(key, false);
-                    if found.1.is_some() || !key.reads.as_ref().is_some_and(|(_, read)| read.import) {
+                    if found.1.is_some() || !key.reads.as_ref().is_some_and(|reads| reads.read.import) {
                         return found;
                     }
                     checked_contexts(validation)
