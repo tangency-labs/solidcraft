@@ -11,7 +11,14 @@ Worse, as https://github.com/tangency-labs/solidcraft/issues/42580#issuecomment-
 - wrong shape: built without a message, but its volume, area, size or place is off, or it isn't closed;
 - refused: a message, a crash or a time-out where the old build makes it right;
 - slower: more than twice the time and at least 0.25 s more, the fastest of three runs on each.
-A different number of faces, edges or points, or another kind of surface, is not a fault.
+A different number of faces, edges or points, or another kind of surface, is not a fault. Neither is
+another wording of a refusal the case expects. Counted apart, to be looked at one by one: a part with
+the right shape that fails another check (a round that doesn't meet its faces smoothly, a reading), one
+the kernel's own check could not decide, one that builds where a refusal is expected, and one that is
+within the case's tolerance on both builds with volumes that differ by more than a millionth.
+A body that cannot be shown (no display mesh) is a wrong shape.
+
+"Common" parts use only the everyday commands, on lines, arcs and circles.
 
 Writes DIR/results.jsonl (one line a case) and DIR/report.md. Exit 1 when something is worse.
 """
@@ -27,9 +34,14 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 SLOWER, SLOWER_S, RERUNS = 2.0, 0.25, 2
+SAME_VOLUME = 1e-6
 # How a shape is cut into faces, not what it is.
 COUNTS = {"faces", "edges", "vertices", "surface_types", "splines", "boundary_edges"}
+SHAPE = {"volume_mm3", "area_mm2", "bbox.min", "bbox.max", "center_of_mass", "body_count", "shells", "record_valid", "measure", "watertight", "mesh"}
 RIGHT, WRONG, REFUSED, CRASHED, LATE, NOT_RUN = "right", "wrong", "refused", "crashed", "timed out", "not run"
+OTHER, UNDECIDED, BUILT, DIFFERS = "another check fails", "not decided", "built, not refused", "volumes differ"
+COMMON = {"solid." + c for c in ("box cylinder sphere cone torus extrude revolve hole fillet chamfer shell draft split_body press_pull combine "
+                                 "mirror sweep loft pattern.rectangular pattern.circular pattern.path remove").split()}
 
 
 def cases_in(folders):
@@ -39,21 +51,45 @@ def cases_in(folders):
     return [c for c in found if (c / "expected.json").is_file()]
 
 
+def common(case, depth=0):
+    """Whether the case uses only everyday commands, those of the cases it builds on included."""
+    recipe = json.loads((case / "recipe.json").read_text(encoding="utf-8"))
+    commands = recipe.get("commands") if isinstance(recipe, dict) else recipe
+    if not isinstance(commands, list) or depth > 32:
+        return False
+    for c in commands:
+        name, given = c.get("command", ""), c.get("params") or {}
+        if name in COMMON:
+            if given.get("thread"):
+                return False
+        elif not name.startswith(("sketch.", "inspect.")) or "spline" in name or "text" in name or "ellipse" in name:
+            return False
+    base = recipe.get("base") if isinstance(recipe, dict) else None
+    return common((case / base).resolve(), depth + 1) if base else True
+
+
 def verdict(r):
     """One graded case as (verdict, why)."""
-    status, error = r.get("status"), r.get("error")
+    status, error = r.get("status"), r.get("error") or ""
     if status == "crash":
-        return CRASHED, error or ""
-    bad = [c for c in r.get("checks") or [] if not c.get("ok") and c.get("check") not in COUNTS]
-    if bad:
-        return WRONG, "; ".join(f"{c.get('check')} {short(c.get('got'))} for {short(c.get('want'))}" for c in bad[:4])
-    if status == "pass" or r.get("checks") is not None:
-        return RIGHT, ""
-    if error and error.startswith(("recipe.json", "expected.json")):
+        return CRASHED, error
+    if error.startswith(("recipe.json", "expected.json")):
         return NOT_RUN, error
-    if error and error.startswith("succeeded where"):
-        return WRONG, error
-    return REFUSED, error or "no reason given"
+    if error.startswith("succeeded where"):
+        return BUILT, error
+    if status == "pass" and r.get("refused_with") or error.startswith("refused, but not because"):
+        return RIGHT, ""
+    if r.get("checks") is None:
+        return (RIGHT, "") if status == "pass" else (REFUSED, error or "no reason given")
+    bad = [c for c in r["checks"] if not c.get("ok") and c.get("check") not in COUNTS]
+    open_ = [c for c in bad if "0 defect(s)" in str(c.get("got")) and "undecided" in str(c.get("got"))]
+    off = [c for c in bad if c not in open_ and (c.get("check") in SHAPE or str(c.get("check")).endswith("_check"))]
+    why = "; ".join(f"{c.get('check')} {short(c.get('got'))} for {short(c.get('want'))}" for c in (off or bad)[:4])
+    if off:
+        return WRONG, why
+    if len(open_) < len(bad):
+        return OTHER, why
+    return (UNDECIDED, why) if bad else (RIGHT, "")
 
 
 def short(v):
@@ -85,7 +121,7 @@ def run_in(cli, case, timeout, start, env):
         return {"verdict": CRASHED, "why": f"exit {p.returncode}: {lines[-1][:300] if lines else ''}", "seconds": time.monotonic() - start}
     v, why = verdict(r)
     m = r.get("measured") or {}
-    return {"verdict": v, "why": why, "seconds": r.get("seconds"), "volume_mm3": m.get("volume_mm3"), "area_mm2": m.get("area_mm2")}
+    return {"verdict": v, "why": why, "seconds": r.get("seconds"), "volume_mm3": m.get("volume_mm3"), "area_mm2": m.get("area_mm2"), "mesh": r.get("mesh")}
 
 
 def slower(old, new):
@@ -93,15 +129,30 @@ def slower(old, new):
     return a is not None and b is not None and b > SLOWER * a and b >= a + SLOWER_S
 
 
+def mesh_opened(old, new):
+    """Whether the new build's display mesh has open or overlapping edges, and the old build's none."""
+    a, b = old.get("mesh"), new.get("mesh")
+    if not a or not b:
+        return False
+    return any(b.get(k) and not a.get(k) for k in ("open_edges", "over_shared_edges", "unmeshed"))
+
+
 def finding(old, new):
     if new["verdict"] == NOT_RUN or old["verdict"] == NOT_RUN:
         return "not run"
+    if (new.get("mesh") or {}).get("unmeshed") and not (old.get("mesh") or {}).get("unmeshed"):
+        return "wrong shape"
     if new["verdict"] == WRONG:
         return "wrong shape" if old["verdict"] != WRONG else "wrong on both"
+    if new["verdict"] in (OTHER, UNDECIDED, BUILT):
+        return "as good" if old["verdict"] == new["verdict"] else new["verdict"]
     if new["verdict"] != RIGHT:
         return "refused" if old["verdict"] == RIGHT else "refused on both" if old["verdict"] != WRONG else "refused, wrong before"
     if old["verdict"] != RIGHT:
         return "better"
+    a, b = old.get("volume_mm3"), new.get("volume_mm3")
+    if a and b and abs(b - a) > SAME_VOLUME * abs(a):
+        return DIFFERS
     return "slower" if slower(old, new) else "as good"
 
 
@@ -115,8 +166,8 @@ def one(case, clis, timeout):
                 again = run(c, case, timeout)
                 if again["verdict"] == RIGHT:
                     r["seconds"] = min(r["seconds"], again["seconds"])
-    want = json.loads((case / "expected.json").read_text())
-    return {"case": f"{case.parent.name}/{case.name}", "group": case.parent.name, "finding": finding(old, new), "old": old, "new": new,
+    want = json.loads((case / "expected.json").read_text(encoding="utf-8"))
+    return {"case": f"{case.parent.name}/{case.name}", "group": case.parent.name, "common": common(case), "mesh_opened": mesh_opened(old, new), "finding": finding(old, new), "old": old, "new": new,
             "worked_out_mm3": want.get("worked_out_mm3", want.get("volume_mm3")), "path": str(case)}
 
 
@@ -129,12 +180,17 @@ def report(rows, names):
     ran = len(rows) - n["not run"]
     out = [f"# {new} beside {old}: {ran:,} parts", ""]
     out.append(f"**{len(worse):,} of {ran:,} are worse on {new}:** {n['wrong shape']} wrong without a message, {n['refused']} refused, {n['slower']} slower.")
-    out += ["", f"| What | Parts |", "|---|---|"]
+    out += ["", "| What | Parts | Common ones |", "|---|---|---|"]
     words = {"as good": "right on both, and not slower", "better": f"right only on {new}", "wrong shape": f"wrong on {new} without a message, not on {old}",
              "refused": f"right on {old}, refused on {new}", "slower": f"right on both, {new} more than twice as slow",
-             "wrong on both": "not the expected shape on either: check the expected value first", "refused on both": "refused on both",
+             OTHER: f"right shape on {new}, but another check fails that passes on {old}", UNDECIDED: f"right shape, but {new}'s own check can't decide",
+             BUILT: f"{new} builds it, a refusal was expected", DIFFERS: "within the tolerance on both, but the volumes differ", "wrong on both": "not the expected shape on either: check the expected value first", "refused on both": "refused on both",
              "refused, wrong before": f"refused on {new}, wrong on {old}", "not run": "the case itself could not be read"}
-    out += [f"| {w} | {n[k]:,} |" for k, w in words.items() if n[k]]
+    usual = collections.Counter(r["finding"] for r in rows if r["common"])
+    out += [f"| {w} | {n[k]:,} | {usual[k]:,} |" for k, w in words.items() if n[k]]
+    opened = [r["case"] for r in rows if r["mesh_opened"]]
+    if opened:
+        out += ["", f"The display mesh is open on {new} only: " + ", ".join(f"`{c}`" for c in opened[:40])]
     both = [r for r in rows if r["old"]["verdict"] == r["new"]["verdict"] == RIGHT and r["old"]["seconds"] and r["new"]["seconds"]]
     if both:
         a, b = (sum(r[k]["seconds"] for r in both) for k in ("old", "new"))
@@ -147,13 +203,20 @@ def report(rows, names):
             groups[r["group"]][r["finding"]] += 1
         out += ["", "## By kind of part", "", "| Kind | Parts | Wrong | Refused | Slower |", "|---|---|---|---|---|"]
         out += [f"| {g} | {size[g]} | {c['wrong shape']} | {c['refused']} | {c['slower']} |" for g, c in sorted(groups.items(), key=lambda x: (-sum(x[1].values()), x[0]))]
-    for k, title in (("wrong shape", "Wrong without a message"), ("refused", f"Refused, right on {old}"), ("slower", "Slower"), ("wrong on both", "Not as expected on both")):
+    for k, title in (("wrong shape", "Wrong without a message"), ("refused", f"Refused, right on {old}"), ("slower", "Slower"), (OTHER, "Right shape, another check fails"),
+                     (UNDECIDED, "Right shape, the kernel's check can't decide"), (BUILT, "Built where a refusal was expected"), (DIFFERS, "Volumes differ, both within the tolerance"), ("wrong on both", "Not as expected on both")):
         some = [r for r in rows if r["finding"] == k]
         if some:
             out += ["", f"## {title}", ""]
         for r in some[:200]:
-            what = f"{r['old']['seconds']:.2f} s, now {r['new']['seconds']:.2f} s" if k == "slower" else r["new"]["why"].replace("\n", " ")[:260]
-            out.append(f"- `{r['case']}`: {what}")
+            a, b = r["old"], r["new"]
+            if k == "slower":
+                what = f"{a['seconds']:.2f} s, now {b['seconds']:.2f} s"
+            elif k == DIFFERS:
+                what = f"{a['volume_mm3']:.9g}, now {b['volume_mm3']:.9g}, expected {short(r['worked_out_mm3'])}"
+            else:
+                what = b["why"].replace("\n", " ")[:260] or "no display mesh"
+            out.append(f"- `{r['case']}`{' (common)' if r['common'] else ''}: {what}")
         if len(some) > 200:
             out.append(f"- and {len(some) - 200} more, in results.jsonl")
     return "\n".join(out) + "\n", bool(worse)

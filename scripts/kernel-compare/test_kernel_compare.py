@@ -26,6 +26,17 @@ class Grading(unittest.TestCase):
         self.assertEqual(compare.verdict({"status": "fail", "error": "Fillet1: too large"})[0], compare.REFUSED)
         self.assertEqual(compare.verdict({"status": "crash", "error": "panicked"})[0], compare.CRASHED)
 
+    def test_a_shape_that_only_fails_another_check_is_counted_apart(self):
+        self.assertEqual(compare.verdict(graded("continuity_order"))[0], compare.OTHER)
+        self.assertEqual(compare.verdict(graded("continuity_order", "bbox.min"))[0], compare.WRONG)
+        self.assertEqual(compare.verdict(graded("scx_check"))[0], compare.WRONG)
+        undecided = {"check": "scx_check", "got": "check: 0 defect(s) [], 2 undecided [..]", "want": "ok", "ok": False}
+        self.assertEqual(compare.verdict({"status": "fail", "checks": [undecided]})[0], compare.UNDECIDED)
+
+    def test_an_expected_refusal_may_be_worded_differently(self):
+        self.assertEqual(compare.verdict({"status": "fail", "error": 'refused, but not because "x": y'})[0], compare.RIGHT)
+        self.assertEqual(compare.verdict({"status": "fail", "error": "succeeded where the case expects a refusal"})[0], compare.BUILT)
+
     def test_findings(self):
         def f(old, new, a=1.0, b=1.0):
             return compare.finding({"verdict": old, "seconds": a}, {"verdict": new, "seconds": b})
@@ -39,6 +50,13 @@ class Grading(unittest.TestCase):
         self.assertEqual(f(right, right, 0.1, 0.3), "as good", "0.2 s more")
         self.assertEqual(f(right, right, 1.0, 1.9), "as good", "under twice")
         self.assertEqual(f(right, right, 0.2, 0.5), "slower")
+
+
+    def test_a_volume_that_moved_and_a_body_that_cannot_be_shown(self):
+        old = {"verdict": compare.RIGHT, "seconds": 1.0, "volume_mm3": 1000.0, "mesh": {"unmeshed": 0}}
+        self.assertEqual(compare.finding(old, {**old, "volume_mm3": 1000.0005}), "as good")
+        self.assertEqual(compare.finding(old, {**old, "volume_mm3": 1000.5}), compare.DIFFERS)
+        self.assertEqual(compare.finding(old, {**old, "mesh": {"unmeshed": 1}}), "wrong shape")
 
 
 class Volumes(unittest.TestCase):
