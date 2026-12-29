@@ -668,7 +668,9 @@ view, as above, until you press Tab; on a plane you picked it starts parallel to
 passes through the last point you clicked, or through the sketch origin before the first. Press Tab to
 step it through XY, YZ and ZX: draw the segments that lie in one plane, press Tab where the path
 turns into the next, and carry on. They are the active component's planes, so in a component you
-turned they turn with it. The status bar and a label beside the cursor name the plane.
+turned they turn with it. The status bar and a label beside the cursor name the plane, and a
+see-through square round the point it passes through shows how it lies. The other 3D tools show the
+plane they draw in the same way.
 Once you have pressed Tab the plane stays as it is after each point and while you orbit, pan or
 zoom, until you press Tab again or start the tool again. In a flat sketch, and in every other tool, Tab does what it did before.
 

@@ -901,6 +901,29 @@ fn make_line(app: &mut SolveApp, pts: &[Vec3]) {
     }
 }
 
+/// Half the side of the square that shows the drawing plane (screen px, where the plane faces the view).
+const PLANE_MARK_PX: f64 = 90.0;
+
+/// The corners in the world of the square that shows where `cmd`'s tool draws: in its
+/// [`drawing_plane`], round the point that plane passes through, and as large on screen at any zoom.
+pub(crate) fn plane_mark_corners(app: &SolveApp, cmd: &str, proj: &Proj) -> Option<[Vec3; 4]> {
+    let (plane, _) = drawing_plane(app, cmd, proj)?;
+    let half = crate::gizmo::mm_per_px(proj, plane.origin)? * PLANE_MARK_PX;
+    let (x, y) = (plane.x * half, plane.y * half);
+    let c = plane.origin;
+    Some([c - x - y, c + x - y, c + x + y, c - x + y])
+}
+
+/// Show the plane a dedicated 3D tool draws in (#41292), in the colours of the origin planes.
+/// Under the rubber band. A plane seen edge on shows as a line.
+fn plane_mark(app: &SolveApp, cmd: &str, painter: &egui::Painter, proj: &Proj, tk: &Tokens) {
+    let Some(corners) = plane_mark_corners(app, cmd, proj) else { return };
+    let quad: Option<Vec<Pos2>> = corners.into_iter().map(|p| proj.to_screen(p)).collect();
+    if let Some(quad) = quad {
+        painter.extend(crate::viewport::projected_polygon(&quad, tk.construction_plane, Stroke::new(1.0, tk.origin_plane_edge)));
+    }
+}
+
 /// Rubber band and snap marker of the curve being drawn in 3D (true: drawn here).
 pub fn preview(app: &SolveApp, t: &Tool, painter: &egui::Painter, proj: &Proj) -> bool {
     if t.cmd == BLEND && active(app) {
@@ -924,6 +947,9 @@ pub fn preview(app: &SolveApp, t: &Tool, painter: &egui::Painter, proj: &Proj) -
     }
     // Drawn straight onto the view: its side's colours (#4146).
     let tk = Tokens::view();
+    if free_tool(t.cmd) {
+        plane_mark(app, t.cmd, painter, proj, &tk);
+    }
     let stroke = Stroke::new(1.5, tk.sketch_accent);
     let pts = if lifts(t.cmd) && !lifted(t.cmd) {
         plane_points(app, t)

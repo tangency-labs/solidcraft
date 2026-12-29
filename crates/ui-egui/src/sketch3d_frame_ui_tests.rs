@@ -1930,6 +1930,49 @@ fn a_3d_line_in_empty_space_draws_on_the_plane_facing_the_view_through_the_last_
     assert!(pts.iter().filter(|p| p.dist(Vec3::new(40.0, 30.0, 5.0)) >= 1e-3).all(|p| p.y.abs() < 1e-9), "{wires:?}");
 }
 
+/// #41292: while a 3D tool is active a square shows the plane it draws in: round the sketch origin
+/// at first, then round the last point clicked, and Tab turns it to the next plane.
+#[test]
+fn a_square_shows_the_plane_a_3d_tool_draws_in() {
+    fn corners(h: &crate::scenario::Harness, tool: &str) -> [Vec3; 4] {
+        let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
+        crate::sketch3d::plane_mark_corners(&h.app, tool, &proj).unwrap()
+    }
+    // The edges of the square painted by the running tool.
+    fn painted(h: &crate::scenario::Harness) -> usize {
+        let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
+        let edge = solidcraft_theme::Tokens::view().origin_plane_edge;
+        let output = h.ctx.clone().run_ui(egui::RawInput::default(), |ui| {
+            crate::sketch3d::preview(&h.app, h.app.tool.as_ref().unwrap(), ui.painter(), &proj);
+        });
+        output.shapes.iter().filter(|s| matches!(&s.shape, egui::Shape::LineSegment { stroke, .. } if stroke.color == edge)).count()
+    }
+    let middle = |c: &[Vec3; 4]| (c[0] + c[2]) * 0.5;
+    let (mut h, _) = empty_3d_sketch("front", "sketch.line3d");
+    // From the front the tool draws on ZX, y = 0, through the sketch origin.
+    let c = corners(&h, "sketch.line3d");
+    assert!(c.iter().all(|p| p.y.abs() < 1e-9), "{c:?}");
+    assert!(middle(&c).dist(Vec3::ZERO) < 1e-9 && c[0].dist(c[1]) > 1.0, "{c:?}");
+    assert_eq!(painted(&h), 4);
+    h.step(&json!({"click":{"world":[30, 0, 5]}})).unwrap();
+    let c = corners(&h, "sketch.line3d");
+    assert!(c.iter().all(|p| p.y.abs() < 1e-9) && middle(&c).dist(Vec3::new(30.0, 0.0, 5.0)) < 1e-3, "{c:?}");
+    // Tab goes from ZX to XY: level, at the height of the last point.
+    h.step(&json!({"key":"Tab"})).unwrap();
+    let c = corners(&h, "sketch.line3d");
+    assert!(c.iter().all(|p| (p.z - 5.0).abs() < 1e-3) && middle(&c).dist(Vec3::new(30.0, 0.0, 5.0)) < 1e-3, "{c:?}");
+    assert_eq!(painted(&h), 4, "seen edge on");
+    // The 3D Point tool has a plane of its own, and a flat sketch shows none.
+    let (h, _) = empty_3d_sketch("top", "sketch.point3d");
+    assert!(corners(&h, "sketch.point3d").iter().all(|p| p.z.abs() < 1e-9));
+    assert_eq!(painted(&h), 4);
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+    h.app.start("sketch.line");
+    h.frames(2);
+    assert_eq!(painted(&h), 0);
+}
+
 /// From the iso view the 3D Point tool lands on the sketch plane, as it did before the drawing
 /// plane followed the view: the iso view faces the three planes alike and the sketch plane wins.
 #[test]
