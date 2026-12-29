@@ -1,0 +1,1 @@
+blend: a round that runs out of its faces over a face it moves keeps that face's own crossing with its neighbours, not the nearest one (#39008)
