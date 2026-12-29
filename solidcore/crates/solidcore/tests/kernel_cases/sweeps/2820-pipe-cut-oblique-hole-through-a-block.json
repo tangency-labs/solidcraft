@@ -106,9 +106,9 @@
   "outcome": {
     "ran": true,
     "raw_counts": {
-      "edges": 17,
+      "edges": 15,
       "faces": 7,
-      "vertices": 12
+      "vertices": 10
     }
   },
   "records": "2820-pipe-cut-oblique-hole-through-a-block.bodies.json.gz",

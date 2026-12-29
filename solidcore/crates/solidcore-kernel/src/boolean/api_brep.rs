@@ -1609,6 +1609,9 @@ fn merge_boolean_with_driver_in(
     glue_self_touching_edges(k, &mut brep2, cracks)?;
     let primary_orig_slots = u32::try_from(brep1.faces().slot_count()).unwrap_or(u32::MAX);
     let other_orig_slots = u32::try_from(brep2.faces().slot_count()).unwrap_or(u32::MAX);
+    // (not upstream: #4375) the closed rims this boolean may cut open
+    let mut rims = crate::topology::brep::p5::rims_over_start(&brep1)?;
+    rims.extend(crate::topology::brep::p5::rims_over_start(&brep2)?);
     let mut primary = Some(brep1);
     let mut other = Some(brep2);
     driver.construct(k, &mut primary, &mut other, 0.0, 0.0, options.as_ref())?;
@@ -1671,6 +1674,7 @@ fn merge_boolean_with_driver_in(
         .engine()
         .map(|engine| engine.state.edges.clone())
         .unwrap_or_default();
+    crate::topology::brep::p5::part_opened_rims(k, &mut result, &rims)?;
     move_seams_off_new_edges(k, &mut result, &edges)?;
     if manifold_solids {
         if let Err(err) = solid_result_holds(k, &mut result, operation) {

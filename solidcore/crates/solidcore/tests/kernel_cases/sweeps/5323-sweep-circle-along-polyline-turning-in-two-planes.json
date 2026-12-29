@@ -610,9 +610,9 @@
   "outcome": {
     "ran": true,
     "raw_counts": {
-      "edges": 9,
+      "edges": 7,
       "faces": 5,
-      "vertices": 6
+      "vertices": 4
     }
   },
   "result": [

@@ -1014,6 +1014,18 @@ fn prepare_vertex_join(
     {
         return Err(named(TopologyFailure::ClosedEdge));
     }
+    // Not upstream (#4375): two arcs of one ellipse that meet where its parameterization ends and
+    // begins again are the arc over both, held by its own form.
+    if let Some(domain) = vertex::whole_turn_join(k, b, survivor, deleted, vertex)? {
+        let curve = whole_turn_arc(k, edge_curve(b, survivor)?, &domain)?;
+        let interval = curve.natural_interval();
+        return Ok(VertexJoin {
+            survivor,
+            deleted,
+            curve: Some(curve),
+            interval,
+        });
+    }
     let join_survivor = crate::topology::edge::start_vertex(b, survivor)? != Some(vertex);
     let join_deleted = crate::topology::edge::start_vertex(b, deleted)? != Some(vertex);
     let max_gap = crate::math::max3(
@@ -1209,6 +1221,197 @@ fn prepare_vertex_join(
         curve,
         interval,
     })
+}
+
+/// The arc of `ellipse`'s ellipse over `domain` in degrees.
+fn whole_turn_arc(k: &Kernel, ellipse: &Curve, domain: &Extent1d) -> Result<Curve> {
+    let crate::curve::curve::CurveKind::Ellipse(e) = ellipse.kind() else {
+        return Err(defect(
+            "an edge joined over an ellipse's whole turn holds another curve, though \
+             whole_turn_join finds only two arcs of one ellipse",
+        ));
+    };
+    Ok(Curve::from(
+        crate::curve::ellipse::p2::Ellipse::create_canonical(
+            k,
+            e.position(),
+            e.x_radius(),
+            e.y_radius(),
+            Some(domain),
+            None,
+        )?,
+    ))
+}
+
+/// An ellipse that a closed edge holds over its own start: its placement and radii.
+pub(crate) type RimOverStart = (Axis2Placement, f64, f64);
+
+/// Not upstream (#4375): the ellipses of `b`'s closed edges that run over the ellipse's own start,
+/// as a join leaves them ([`whole_turn_arc`]). What a boolean cuts open of them is to go back on
+/// the ellipse's own turn ([`part_opened_rims`]).
+///
+/// # Errors
+///
+/// [`SolidError::NotFound`] for a dangling id.
+pub(crate) fn rims_over_start(b: &Brep) -> Result<Vec<RimOverStart>> {
+    let mut rims = Vec::new();
+    for &e in b.edge_list() {
+        if let Some(ellipse) = ellipse_of(b, e)? {
+            let turn = ellipse.step_interval();
+            let over =
+                turn.min() < -crate::math::EFF_ZERO_DEG && turn.max() > crate::math::EFF_ZERO_DEG;
+            if over
+                && crate::geom::tol::are_same(turn.length(), 360.0)
+                && crate::topology::edge::is_closed(b, e)?
+            {
+                rims.push((*ellipse.position(), ellipse.x_radius(), ellipse.y_radius()));
+            }
+        }
+    }
+    Ok(rims)
+}
+
+/// The ellipse, no circle, that edge `e` holds the way round it runs itself.
+fn ellipse_of(b: &Brep, e: EdgeId) -> Result<Option<&crate::curve::ellipse::p2::Ellipse>> {
+    Ok(match b.edge(e)?.curve.as_ref().map(Curve::kind) {
+        Some(crate::curve::curve::CurveKind::Ellipse(ellipse))
+            if !ellipse.is_circle_class() && !ellipse.inside_out() =>
+        {
+            Some(ellipse)
+        }
+        _ => None,
+    })
+}
+
+/// Not upstream (#4375): the edges of `b` that are left of the closed `rims` ([`rims_over_start`])
+/// after a cut through them, back on the ellipse's own turn: parted where it begins, each piece on
+/// the whole ellipse from there. A round that runs off such an edge's end follows the edge's curve
+/// past it, and an arc over the start leaves it less to follow than the two pieces do.
+///
+/// # Errors
+///
+/// [`SolidError::NotFound`] for a dangling id; those of the split, of the ellipse and of the
+/// trims' fit.
+pub(crate) fn part_opened_rims(k: &mut Kernel, b: &mut Brep, rims: &[RimOverStart]) -> Result<()> {
+    if rims.is_empty() {
+        return Ok(());
+    }
+    let mut opened = Vec::new();
+    for &e in b.edge_list() {
+        let Some(ellipse) = ellipse_of(b, e)? else {
+            continue;
+        };
+        let of_a_rim = rims.iter().any(|(position, x, y)| {
+            ellipse.position() == position && ellipse.x_radius() == *x && ellipse.y_radius() == *y
+        });
+        if !of_a_rim || crate::topology::edge::is_closed(b, e)? {
+            continue;
+        }
+        let interval = b.edge(e)?.interval;
+        let from = ellipse.convert_t_from_nurbs_to_step(k, interval.min())?;
+        let to = ellipse.convert_t_from_nurbs_to_step(k, interval.max())?;
+        let over = from < -crate::math::EFF_ZERO_DEG && to > crate::math::EFF_ZERO_DEG;
+        opened.push((
+            e,
+            if over {
+                Some(ellipse.convert_t_from_step_to_nurbs(k, 0.0)?)
+            } else {
+                None
+            },
+        ));
+    }
+    if opened.is_empty() {
+        return Ok(());
+    }
+    let editing = b.editing_enabled();
+    b.set_editing_enabled(true);
+    let parted = plain_edit(k, b, |k, b, env| {
+        let key_of = env.key_of;
+        for (e, start) in opened {
+            let mut pieces = vec![e];
+            if let Some(start) = start {
+                let split = crate::topology::brep::p9::make_vertex_split_edge(
+                    k,
+                    b,
+                    e,
+                    start,
+                    env,
+                    &|e, _| key_of(crate::error::EntityRef::Edge(e)),
+                )?;
+                if let Some(two) = split.edges {
+                    pieces = two.into();
+                }
+            }
+            for piece in pieces {
+                on_its_own_turn(k, b, piece, env)?;
+            }
+        }
+        Ok(())
+    });
+    b.set_editing_enabled(editing);
+    b.refresh_cached_topology();
+    parted
+}
+
+/// Puts `e`, which lies on one side of where its ellipse begins, on the whole ellipse from there.
+fn on_its_own_turn(
+    k: &mut Kernel,
+    b: &mut Brep,
+    e: EdgeId,
+    env: &mut EditNotifyEnv<'_>,
+) -> Result<()> {
+    use crate::curve::curve::CurveKind;
+    let curve = edge_curve(b, e)?;
+    let CurveKind::Ellipse(ellipse) = curve.kind() else {
+        return Err(defect(
+            "a piece of an ellipse's edge holds another curve, though a split copies it",
+        ));
+    };
+    let interval = b.edge(e)?.interval;
+    let from = ellipse.convert_t_from_nurbs_to_step(k, interval.min())?;
+    let to = ellipse.convert_t_from_nurbs_to_step(k, interval.max())?;
+    let turns = if from + to < 0.0 { 360.0 } else { 0.0 };
+    let whole = whole_turn_arc(k, curve, &Extent1d::from_min_max(0.0, 360.0))?;
+    let CurveKind::Ellipse(own) = whole.kind() else {
+        return Err(defect("an ellipse's arc is no ellipse"));
+    };
+    let at = |angle: f64| {
+        let angle = max2(0.0, crate::math::min2(angle + turns, 360.0));
+        own.convert_t_from_step_to_nurbs(k, angle)
+    };
+    let interval = Extent1d::from_min_max(at(from)?, at(to)?);
+    hold_curve(k, b, e, whole, &interval, env)?;
+    trims_fitted_again(k, b, e)
+}
+
+/// Gives `e` the curve `curve` over `interval`, its faces' trims to be fitted again.
+fn hold_curve(
+    k: &mut Kernel,
+    b: &mut Brep,
+    e: EdgeId,
+    curve: Curve,
+    interval: &Extent1d,
+    env: &mut EditNotifyEnv<'_>,
+) -> Result<()> {
+    set_joined_edge_curve(k, b, e, None, true, Some(env))?;
+    set_joined_edge_curve(k, b, e, Some(curve), true, Some(env))?;
+    crate::topology::edge::set_interval(b, e, interval)?;
+    set_edge_curve_owner(b, e, Some(env))?;
+    for eu in crate::topology::edge::edgeuses(b, e, None, None)? {
+        let eu = b.edgeuse_mut(eu)?;
+        eu.uv_trim_curve = None;
+        eu.drop_curve_fail = None;
+    }
+    Ok(())
+}
+
+fn trims_fitted_again(k: &Kernel, b: &mut Brep, e: EdgeId) -> Result<()> {
+    if !crate::topology::edge::is_wire(b, e)? {
+        for eu in crate::topology::edge::edgeuses(b, e, None, None)? {
+            get_or_create_uv_trim_curve(k, b, eu)?;
+        }
+    }
+    Ok(())
 }
 
 fn apply_vertex_join(
