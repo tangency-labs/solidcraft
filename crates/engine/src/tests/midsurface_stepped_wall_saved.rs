@@ -170,7 +170,7 @@ fn nearly_flat_floors_thickened_and_saved_by_0_75_0_and_0_76_0_keep_their_shape(
             let volume = made["bodies"][0]["volume_mm3"].as_f64().unwrap();
             assert!((volume - want).abs() < 1e-6, "{version}, {when}: {volume} against {want}");
             let said = opened.settle_recheck(true).join(" ");
-            assert!(!said.contains("failed"), "{version}, {when}: {said}");
+            assert!(!said.contains("failed") && !said.contains("came out differently"), "{version}, {when}: {said}");
         }
         assert!(opened.model.results.iter().all(|r| r.error.is_none()), "{version}: {:?}", opened.model.results);
     }
