@@ -60,6 +60,9 @@ pub(super) fn ground(s: &mut Session, params: &Value) -> Result<Value> {
     if !matches!(setup.job, Some(RenderJob::CpuRaytrace { .. } | RenderJob::GpuPath { .. })) {
         return Err(bad(command, "ground requires an explicit CPU raytrace or GPU path setup"));
     }
+    if input.shadow_only && !matches!(setup.job, Some(RenderJob::GpuPath { .. })) {
+        return Err(bad(command, "a ground that only keeps the shadow (shadow_only) needs a GPU path setup"));
+    }
     if !setup.stage.is_empty() && !input.replace_stage {
         return Err(bad(command, "existing stage requires replace_stage: true"));
     }
@@ -79,6 +82,7 @@ pub(super) fn ground(s: &mut Session, params: &Value) -> Result<Value> {
         half_u_mm: [u, 0., 0.],
         half_v_mm: [0., v, 0.],
         reflectance_linear: input.reflectance_linear,
+        shadow_only: input.shadow_only,
     }])
     .map_err(|e| bad(command, e.to_string()))?;
     apply(&mut scene, &setup, command)?;
@@ -144,6 +148,7 @@ pub(super) fn backdrop(s: &mut Session, params: &Value) -> Result<Value> {
         half_u_mm: edge,
         half_v_mm: [depth.x * (start - near) * 0.5, depth.y * (start - near) * 0.5, 0.],
         reflectance_linear: input.reflectance_linear,
+        shadow_only: false,
     });
     let (wall_depth, wall_bottom) = if matches!(input.kind, BackdropKind::Cyclorama) {
         for i in 0..24 {
@@ -157,6 +162,7 @@ pub(super) fn backdrop(s: &mut Session, params: &Value) -> Result<Value> {
                 half_u_mm: edge,
                 half_v_mm: [depth.x * (db - da) * 0.5, depth.y * (db - da) * 0.5, (zb - za) * 0.5],
                 reflectance_linear: input.reflectance_linear,
+                shadow_only: false,
             });
         }
         (start + radius, floor + radius)
@@ -169,6 +175,7 @@ pub(super) fn backdrop(s: &mut Session, params: &Value) -> Result<Value> {
         half_u_mm: edge,
         half_v_mm: [0., 0., (top - wall_bottom) * 0.5],
         reflectance_linear: input.reflectance_linear,
+        shadow_only: false,
     });
     setup.stage = Stage::new(panels).map_err(|e| bad(command, e.to_string()))?;
     apply(&mut scene, &setup, command)?;

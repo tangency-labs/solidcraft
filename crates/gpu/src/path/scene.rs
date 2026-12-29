@@ -797,6 +797,8 @@ pub(super) fn flatten_with_media(scene: &ProductScene, origin: Vec3, cancel: &Ca
         let coat = t.surface.clear_coat().map_or(Vec3::new(0.0, 0.5, 1.5), |c| Vec3::new(c.weight(), c.roughness(), c.ior()));
         vector(&mut materials, coat, if t.transmission.is_some_and(|t| t.shadow_transmission()) { 1.0 } else { 0.0 });
         let scatter = t.transmission.and_then(|m| m.subsurface());
+        let panel = scene.meshes.get(t.medium.saturating_sub(1) as usize).map(|body| body.name.as_str());
+        let shadow_only = panel.is_some_and(solidcraft_render::stage::is_shadow_only);
         let parent = parents.iter().find(|(id, _)| *id == t.medium).map_or(0, |(_, id)| *id);
         let parent_triangle =
             if parent == 0 { 0 } else { *representatives.get(&parent).ok_or_else(|| invalid("missing certified parent material"))? };
@@ -811,9 +813,10 @@ pub(super) fn flatten_with_media(scene: &ProductScene, origin: Vec3, cancel: &Ca
             Vec3::new(
                 scatter.map_or(0.0, |s| s.scattering_per_mm),
                 scatter.map_or(0.0, |s| s.anisotropy),
-                (u32::from(scene.meshes.get(t.medium.saturating_sub(1) as usize).is_some_and(|body| body.name.starts_with("__render_stage__/")))
+                (u32::from(panel.is_some_and(|name| name.starts_with("__render_stage__/")))
                     | (u32::from(t.scalar_face) << 1)
-                    | (t.flakes << 2)) as f64,
+                    | (u32::from(shadow_only) << 2)
+                    | (t.flakes << 3)) as f64,
             ),
             parent_triangle as f32,
         );

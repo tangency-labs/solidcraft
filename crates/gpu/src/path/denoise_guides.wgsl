@@ -145,6 +145,8 @@ fn denoise_guides(@builtin(global_invocation_id) gid: vec3<u32>) {
         if hit.triangle==GUIDE_MISS {guide_bypass(base,select(0u,3u,first));return;}
         if first && u.volume_min.w>0.0 {guide_bypass(base,8u);return;}
         let next=triangle(hit.triangle);
+        // A panel that only keeps the shadow has no surface of its own to compare pixels by.
+        if first && (u32(next.interior.z)&4u)!=0u {guide_bypass(base,3u);return;}
         if !first {travel+=hit.distance;}
         if stage==1u {
             let normal=-guide_outward(next);

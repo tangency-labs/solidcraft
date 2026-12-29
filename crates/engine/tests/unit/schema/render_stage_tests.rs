@@ -21,7 +21,10 @@ fn with_a_shot(level: ParamCheck) -> Session {
 
 #[test]
 fn schemas_and_the_key_check_agree() {
-    assert_keys(input_schema_for::<GroundParams>(), &["gap_mm", "margin_fraction", "name", "reflectance_linear", "replace_stage", "set"]);
+    assert_keys(
+        input_schema_for::<GroundParams>(),
+        &["gap_mm", "margin_fraction", "name", "reflectance_linear", "replace_stage", "set", "shadow_only"],
+    );
     assert_keys(input_schema_for::<BackdropParams>(), &["expected_revision", "kind", "name", "reflectance_linear", "replace_stage", "set"]);
     assert_keys(input_schema_for::<ClearParams>(), &["name", "set"]);
 }

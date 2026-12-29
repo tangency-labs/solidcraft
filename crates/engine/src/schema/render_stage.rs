@@ -54,6 +54,12 @@ pub struct GroundParams {
     /// Default: 0.18 each.
     #[serde(default = "reflectance")]
     pub reflectance_linear: [f64; 3],
+    /// Keep only the shadows that fall on the ground, and don't draw the ground itself. The
+    /// camera then sees the background through it, darker where the product takes the light away:
+    /// with a transparent background, the picture's alpha there is how dark the shadow is.
+    /// Mirrors and glass still show the ground. GPU path tracing only. Default: false.
+    #[serde(default)]
+    pub shadow_only: bool,
     /// Replace a stage the setup already has. Without it, such a setup is refused.
     #[serde(default)]
     pub replace_stage: bool,

@@ -143,6 +143,68 @@ fn opaque_aging_changes_transport_but_disabled_layers_and_passive_stage_are_exac
     assert_eq!(render(sphere(white()), aging), render(sphere(white()), Default::default()), "passive stages are not aged implicitly");
 }
 
+/// The picture of a unit ball 0.5 mm above a panel, seen at `target` under a slope of `pitch`.
+fn ball_over_panel(
+    executor: &Executor,
+    shadow_only: bool,
+    (target, pitch): (Vec3, f64),
+    transparent_background: bool,
+    lighting: solidcraft_render::job::StudioLighting,
+) -> Vec<u8> {
+    let mut scene = sphere(white());
+    let panel = solidcraft_render::stage::StagePanel {
+        id: "ground".into(),
+        center_mm: [0.0, 0.0, -1.5],
+        half_u_mm: [30.0, 0.0, 0.0],
+        half_v_mm: [0.0, 30.0, 0.0],
+        reflectance_linear: [0.5; 3],
+        shadow_only,
+    };
+    let stage = solidcraft_render::stage::Stage::new(vec![panel]).unwrap();
+    stage.append_to(&mut scene, &CancelToken::default()).unwrap();
+    let camera = Camera { target, yaw: 0.0, pitch, distance: 20.0, fov: 0.001, ..Default::default() };
+    let request = ImageRequest { camera, transparent_background, ..request(8) };
+    let options = JobOptions { samples: 128, seed: 5, max_depth: 3, lighting: Some(lighting), ..Default::default() };
+    let mut task = Task::new(executor.context.clone(), scene, request, options, CancelToken::default()).unwrap();
+    for _ in 0..20_000 {
+        if let TaskPoll::Complete(png) = task.step(4096).unwrap() {
+            return decode_png(&png);
+        }
+    }
+    panic!("bounded shadow fixture did not complete")
+}
+
+/// #33454: a ground that only keeps the shadow is not there where the light arrives, and as dark
+/// as the part of its light the product takes away. Under a sphere of radius r, h below its
+/// middle, an even sky loses exactly r squared over h squared of its light.
+#[test]
+fn a_shadow_only_panel_shows_how_much_light_is_taken_away_and_nothing_else() {
+    use solidcraft_render::job::{DirectionalLightOptions, DirectionalLights, StudioLighting};
+    let Some(executor) = executor() else { return };
+    let sky = StudioLighting { environment: [0.7; 3], ..Default::default() };
+    let above = DirectionalLightOptions { direction: [0.0, 0.0, 1.0], color: [1.0; 3], intensity: 1.0 };
+    let lamp = StudioLighting { directional_lights: DirectionalLights::new(&[above]).unwrap(), ..Default::default() };
+    let below_ball = (Vec3::new(0.0, 0.0, -1.5), 0.3);
+    let far_away = (Vec3::new(25.0, 0.0, -1.5), 0.3);
+    let alpha = |place, lighting| {
+        let picture = ball_over_panel(&executor, true, place, true, lighting);
+        assert!(picture.chunks_exact(4).all(|p| p[3] == 0 || p[..3] == [0; 3]), "a shadow has no colour of its own");
+        picture.chunks_exact(4).map(|p| f64::from(p[3]) / 255.0).sum::<f64>() / 64.0
+    };
+    let sky_shadow = alpha(below_ball, sky);
+    assert!((sky_shadow - 1.0 / 2.25).abs() < 0.03, "{sky_shadow}");
+    assert!(alpha(far_away, sky) < 0.01);
+    assert_eq!((alpha(below_ball, lamp), alpha(far_away, lamp)), (1.0, 0.0));
+    // On a drawn background the light part of the ground is that very colour, and the full shadow black.
+    let drawn = |place| ball_over_panel(&executor, true, place, false, lamp);
+    assert!(drawn(far_away).chunks_exact(4).all(|p| p == [10, 20, 30, 255]));
+    assert!(drawn(below_ball).chunks_exact(4).all(|p| p == [0, 0, 0, 255]));
+    // From below, the ground does not hide the ball; and the ball itself looks as it does over an ordinary ground.
+    let ball = |shadow_only, pitch| ball_over_panel(&executor, shadow_only, (Vec3::ZERO, pitch), true, sky);
+    assert!(ball(true, -1.2).chunks_exact(4).all(|p| p[3] == 255 && p[0] > 60));
+    assert_eq!(ball(true, 1.2), ball(false, 1.2));
+}
+
 #[test]
 fn weathering_layer_order_and_upward_deposition_are_executed_in_the_shader() {
     let Some(executor) = executor() else { return };

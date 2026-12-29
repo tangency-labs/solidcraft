@@ -13,6 +13,19 @@ use solidcraft_viewport::surface::OpaqueSurface;
 use std::{collections::BTreeSet, fmt, sync::Arc};
 
 pub const MAX_STAGE_PANELS: usize = 32;
+const PANEL: &str = "__render_stage__/";
+const SHADOW_ONLY: &str = "__render_stage__/shadow_only/";
+/// Whether a captured body is a panel that only keeps the shadow.
+pub fn is_shadow_only(body: &str) -> bool {
+    body.starts_with(SHADOW_ONLY)
+}
+/// Refuses a scene with a panel that only keeps the shadow, for the renderers that would draw it.
+pub fn refuse_shadow_only(scene: &ProductScene) -> Result<()> {
+    if scene.meshes.iter().any(|body| is_shadow_only(&body.name)) {
+        return Err(invalid("a ground that only keeps the shadow needs GPU path tracing"));
+    }
+    Ok(())
+}
 fn invalid(message: impl Into<String>) -> JobError {
     JobError::new(ErrorCode::InvalidRequest, message)
 }
@@ -27,8 +40,16 @@ pub struct StagePanel {
     pub half_u_mm: [f64; 3],
     pub half_v_mm: [f64; 3],
     pub reflectance_linear: [f64; 3],
+    /// Seen by the camera, the panel shows only the shadows that fall on it. GPU path tracing only.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub shadow_only: bool,
 }
 impl StagePanel {
+    /// The name of the body that stands for the panel in the captured scene.
+    fn body_name(&self) -> String {
+        // A panel's id has no slash, so no plain panel can have a shadow-only panel's name.
+        format!("{}{}", if self.shadow_only { SHADOW_ONLY } else { PANEL }, self.id)
+    }
     pub fn validate(&self) -> Result<()> {
         let (u, vv) = (v(self.half_u_mm), v(self.half_v_mm));
         let (ul, vl) = (u.len(), vv.len());
@@ -113,7 +134,7 @@ impl StagePanel {
         // used as an additional multiplier by PBR consumers.
         let color = self.reflectance_linear.map(solidcraft_color::srgb::encode8);
         Ok(ProductMesh {
-            name: format!("__render_stage__/{}", self.id),
+            name: self.body_name(),
             mesh: Arc::new(mesh),
             color,
             opacity: 1.0,
@@ -137,6 +158,10 @@ impl Stage {
     }
     pub fn len(&self) -> usize {
         self.0.len()
+    }
+    /// Whether a panel only keeps the shadow, which only the GPU path tracer can do.
+    pub fn has_shadow_only(&self) -> bool {
+        self.0.iter().any(|panel| panel.shadow_only)
     }
     pub fn iter(&self) -> impl Iterator<Item = &StagePanel> {
         self.0.iter()
@@ -175,7 +200,7 @@ impl Stage {
         addition.try_reserve_exact(self.len()).map_err(|_| invalid("could not reserve passive stage"))?;
         for panel in &self.0 {
             cancel.check()?;
-            let name = format!("__render_stage__/{}", panel.id);
+            let name = panel.body_name();
             for (body, bounds) in scene.meshes.iter().zip(&bounds) {
                 cancel.check()?;
                 if body.name == name {
@@ -228,7 +253,14 @@ impl<'de> Deserialize<'de> for Stage {
 mod tests {
     use super::*;
     fn panel() -> StagePanel {
-        StagePanel { id: "floor".into(), center_mm: [0., 0., -1.], half_u_mm: [20., 0., 0.], half_v_mm: [0., 20., 0.], reflectance_linear: [0.18; 3] }
+        StagePanel {
+            id: "floor".into(),
+            center_mm: [0., 0., -1.],
+            half_u_mm: [20., 0., 0.],
+            half_v_mm: [0., 20., 0.],
+            reflectance_linear: [0.18; 3],
+            shadow_only: false,
+        }
     }
     #[test]
     fn analytic_clearance_covers_touching_separation_and_rotated_cards() {
@@ -264,6 +296,17 @@ mod tests {
         let token = CancelToken::default();
         token.cancel();
         assert!(stage.append_to(&mut scene, &token).is_err());
+    }
+    #[test]
+    fn a_shadow_only_panel_is_known_by_its_body_and_refused_where_it_would_be_drawn() {
+        for shadow_only in [false, true] {
+            let stage = Stage::new(vec![StagePanel { id: "shadow_only".into(), shadow_only, ..panel() }]).unwrap();
+            let mut scene = ProductScene { meshes: vec![], bounds: Aabb3::EMPTY };
+            stage.append_to(&mut scene, &CancelToken::default()).unwrap();
+            assert_eq!((stage.has_shadow_only(), is_shadow_only(&scene.meshes[0].name)), (shadow_only, shadow_only));
+            assert_eq!(refuse_shadow_only(&scene).is_err(), shadow_only);
+            assert!(stage.append_to(&mut scene, &CancelToken::default()).is_err(), "the same panel twice");
+        }
     }
     #[test]
     fn staged_metadata_roundtrips_and_hostile_inputs_refuse() {

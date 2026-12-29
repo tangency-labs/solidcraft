@@ -182,7 +182,7 @@ CommandSpec::new("render.library.physical.prepare", "Prepare Physical Reference"
 CommandSpec::new("render.stage.ground", "Save Render Ground", crate::checked!("render.stage.ground", staging::ground)).icon("render_scene")
     .contract(&staging::GROUND_CONTRACT)
     .output(crate::schema::output_schema_for::<crate::schema::render_stage::StageSaved>)
-    .params("name: typed raytrace setup, set?: setup patch, margin_fraction?:0.25, gap_mm?:0.1, reflectance_linear?:[0.18,0.18,0.18], replace_stage?:false. Fits one finite passive ground below the visible product once and saves its physical transforms in one undo. Product AABB separation is rechecked on every render."),
+    .params("name: typed raytrace setup, set?: setup patch, margin_fraction?:0.25, gap_mm?:0.1, reflectance_linear?:[0.18,0.18,0.18], shadow_only?:false (true: a GPU path setup keeps only the shadows on the ground, so the background shows through it), replace_stage?:false. Fits one finite passive ground below the visible product once and saves its physical transforms in one undo. Product AABB separation is rechecked on every render."),
 CommandSpec::new("render.stage.backdrop", "Save Physical Render Background", crate::checked!("render.stage.backdrop", staging::backdrop)).icon("render_scene").doc_only()
     .contract(&staging::BACKDROP_CONTRACT)
     .output(crate::schema::output_schema_for::<crate::schema::render_stage::StageSaved>)

@@ -31,9 +31,9 @@ fn flake_hash(cell: vec3<u32>, salt: u32) -> u32 {
 fn flake_unit(hash: u32) -> f32 {
     return f32(hash>>8u)/16777216.0;
 }
-// The layer's table entry + 1 sits above the stage and scalar-face flag bits.
+// The layer's table entry + 1 sits above the stage, scalar-face and shadow-only flag bits.
 fn flake_layer(t: Triangle) -> u32 {
-    return u32(t.interior.z)>>2u;
+    return u32(t.interior.z)>>3u;
 }
 fn on_a_flake(t: Triangle) -> bool {
     return any(t.flake.xyz!=vec3<f32>(0.0));

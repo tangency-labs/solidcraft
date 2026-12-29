@@ -1196,6 +1196,7 @@ fn lower_scene_profile(
     cancel: &CancelToken,
     extended_opaque_narrow_triangles: bool,
 ) -> Result<Vec<Triangle>> {
+    solidcraft_render::stage::refuse_shadow_only(scene)?;
     let mut triangles = Vec::new();
     triangles.try_reserve_exact(n).map_err(|e| JobError::new(ErrorCode::AllocationFailed, e.to_string()))?;
     for (index, body) in scene.meshes.iter().enumerate() {

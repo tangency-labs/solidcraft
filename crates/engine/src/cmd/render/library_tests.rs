@@ -603,6 +603,33 @@ fn saved_passive_ground_keeps_cad_unchanged_and_is_revalidated_after_product_mot
     assert!(super::super::staging::apply(&mut original.clone(), &intersects, "test").is_err());
 }
 
+/// #33454: `shadow_only` is saved with the ground, is left out of a design that does not use it,
+/// and is refused for the CPU raytracer, which would draw the ground.
+#[test]
+fn shadow_only_ground_is_saved_and_needs_gpu_path_tracing() {
+    let mut s = Session::default();
+    s.execute("solid.box", &json!({"length":10,"width":20,"height":5,"body_name":"Subject"})).unwrap();
+    let gpu = json!({"job":{"method":"gpu_path","options":{}}});
+    let cpu = json!({"job":{"method":"cpu_raytrace","options":{"budget":"studio"}}});
+    s.execute("render.stage.ground", &json!({"name":"Plain","set":gpu})).unwrap();
+    assert!(!s.doc.to_json().contains("shadow_only"), "an ordinary ground is saved as before");
+    s.execute("render.stage.ground", &json!({"name":"Shadow","set":gpu,"shadow_only":true})).unwrap();
+    let setup = s.doc.render.setups["Shadow"].clone();
+    assert!(setup.stage.has_shadow_only());
+    let reopened = solidcraft_io::read_design(&solidcraft_io::write_design_container(&s.doc).unwrap()).unwrap();
+    assert_eq!(reopened.render.setups["Shadow"], setup);
+    let before = s.doc.to_json();
+    let made = s.execute("render.stage.ground", &json!({"name":"Cpu","set":cpu,"shadow_only":true})).unwrap_err().to_string();
+    assert!(made.contains("shadow_only") && made.contains("GPU path"), "{made}");
+    let switched = s.execute("render.settings.set", &json!({"name":"Shadow","set":cpu})).unwrap_err().to_string();
+    assert!(switched.contains("needs GPU path tracing"), "{switched}");
+    assert_eq!(s.doc.to_json(), before);
+    // A ground saved again without it is an ordinary one, which the CPU raytracer takes.
+    s.execute("render.stage.ground", &json!({"name":"Shadow","replace_stage":true})).unwrap();
+    assert!(!s.doc.render.setups["Shadow"].stage.has_shadow_only());
+    s.execute("render.settings.set", &json!({"name":"Shadow","set":cpu})).unwrap();
+}
+
 #[test]
 fn complete_authored_rig_keeps_passive_cards_nonemissive_and_scales_exactly_once() {
     let mut s = Session::default();
