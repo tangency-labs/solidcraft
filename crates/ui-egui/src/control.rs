@@ -4207,6 +4207,51 @@ pub(crate) mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// A batch over an empty or a saved design that recovers a design with `discard` and is then taken
+    /// back keeps the recovery copy: the recovered work is in no tab, so the copy is all there is of it.
+    #[test]
+    fn a_batch_taken_back_over_an_empty_or_saved_design_keeps_the_recovery_copy() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-batch-recovery-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let boxed = json!({"length": 5, "width": 5, "height": 5, "operation": "new"});
+        let step = |command: &str, params: Value| json!({"command": command, "params": params});
+        let mut wrong = Vec::new();
+        for saved in [false, true] {
+            for (how, stands) in [("a failing step", false), ("a dry run", false), ("recovered second", false), ("stands", true)] {
+                let recovery = dir.join(format!("{saved}-{how}"));
+                let mut lost = solidcraft_engine_app::session();
+                lost.execute("solid.box", &boxed).unwrap();
+                let mut saver = solidcraft_engine::recovery::Autosaver::new(&recovery, std::time::Duration::ZERO).unwrap();
+                assert!(saver.save(&lost).unwrap());
+                drop(saver);
+                let entries = || solidcraft_engine::recovery::orphans(&recovery);
+                let entry = entries().pop().unwrap().id;
+                let recover = step("doc.recover", json!({"dir": recovery, "id": entry, "discard": true}));
+                let bad = step("solid.extrude", json!({"sketch": "none", "distance": 1}));
+                let params = match how {
+                    "a failing step" => json!({"commands": [recover, bad]}),
+                    "a dry run" => json!({"commands": [recover], "discard": true}),
+                    "recovered second" => json!({"commands": [step("doc.info", json!({})), recover, bad]}),
+                    _ => json!({"commands": [recover, step("solid.box", boxed.clone())]}),
+                };
+                let mut h = crate::scenario::Harness::new();
+                h.app.home.open = false;
+                if saved {
+                    h.app.run("solid.box", boxed.clone()).unwrap();
+                    h.app.run("file.save_as", json!({"path": dir.join("own.sc")})).unwrap();
+                }
+                let reply = h.call_queued("engine.batch", params).0;
+                let features = h.app.session.doc.features.len();
+                if (entries().len(), features) != if stands { (0, 2) } else { (1, usize::from(saved)) } {
+                    wrong.push(format!("saved {saved}, {how}: {} copies, {features} features, {reply}", entries().len()));
+                }
+            }
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
     /// #35440: `document.export` and `document.saved` act on a design in a background tab when
     /// given its `document`, and the shown tab stays shown.
     #[test]
