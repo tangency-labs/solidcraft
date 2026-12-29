@@ -55,7 +55,7 @@ pub(super) fn export_model(
         whole,
         shown,
         structure,
-        physics: physics.then(|| super::cadir_physics::physics(doc, model)),
+        physics: physics.then(|| super::cadir_physics::physics(doc, model, options.base_frame.as_deref())),
         surfaces: options.surfaces.clone(),
         decals: options.decals.clone(),
         optics: options.optics.clone(),
