@@ -1696,7 +1696,7 @@ fn nest(loops: Vec<Loop2>) -> Result<Vec<Region2>, String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use cad_values::{Loop2, Region2, Vec2, Vec3};
     use solidcraft_feature_sheet_metal::{Query, Rigid3, Surface};
     use solidcraft_kernel::api::eval::RecordEval as _;
@@ -1765,7 +1765,7 @@ mod tests {
     /// The walls a cut leaves, each outline edge sampled once per face, not once per edge of the
     /// face measured from it (#28830).
     #[cfg(feature = "solidcore")]
-    mod sampled_once {
+    pub(crate) mod sampled_once {
         use super::super::{SAMPLED, walls};
         use cad_values::Vec3;
         use solidcraft_feature_sheet_metal::Query;
@@ -1837,7 +1837,7 @@ mod tests {
         }
 
         /// `b` held by [`Held`]: the router asks its queries, not its record.
-        fn hold(b: &Body, points: bool) -> Body {
+        pub(crate) fn hold(b: &Body, points: bool) -> Body {
             Body::held(std::sync::Arc::new(Held { record: b.record().clone(), points }))
         }
 

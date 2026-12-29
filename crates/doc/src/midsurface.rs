@@ -7440,6 +7440,46 @@ mod tests {
     }
 
     #[test]
+    fn a_held_bodys_loops_are_read_without_its_record() {
+        // Bodies another kernel holds, which answers their queries: the same answers as for the
+        // bodies themselves, and their records are never read.
+        let hold = |b: &Body| crate::sheet_surface_shadow::tests::sampled_once::hold(b, true);
+        let cut = |b: &Body, t: &Body| solidcraft_kernel::boolean(b, t, BoolOp::Cut).unwrap().unwrap();
+        // The tube of radii 8 and 10, 50 long, drilled across through both sides (radius 1).
+        let drill =
+            extrude(&Plane::XZ, &[Region2 { outer: Loop2::circle(Vec2::new(0.0, -25.0), 1.0), holes: vec![] }], -15.0, 30.0).unwrap().pop().unwrap();
+        let part = cut(&tube(8.0, 10.0, 0.0, 50.0), &drill);
+        let held = hold(&part);
+        let (own, q) = (Query::of(&part), Query::of(&held));
+        for f in 0..part.face_count() {
+            let edges = face_edges(&q, f);
+            assert!(!edges.is_empty() && edges == face_edges(&own, f), "face {f}: {edges:?}");
+        }
+        let wall = |r: f64| {
+            let round = |f: &usize| matches!(face_surface(&part, *f), Some(FaceSurface::Cylinder { radius, .. }) if (radius - r).abs() < 1e-9);
+            (0..part.face_count()).find(round).unwrap()
+        };
+        let (inner, outer) = (wall(8.0), wall(10.0));
+        // Every opening of either wall leads through to the other one.
+        let options = opts(5.0);
+        let look = Look { body: &held, q: &q, opts: &options, tol: 1e-6, samples: &[] };
+        assert!(openings_match(&look, [outer, inner], [0.0; 3], [0.0, 0.0, 1.0]));
+        // Each hole is about 2 wide: a size to fill below of 0.01 fills none, 2.5 fills them.
+        let filled = |below: f64| round_hole_filled(&held, outer, &Build { carry_holes: true, suppress_holes_below: below });
+        assert!(!filled(0.01) && filled(2.5));
+        assert_eq!(held.held_record_reads(), Some((false, 0)), "the tube's record");
+        // The top of a plate 40 x 30 with a square opening 10 x 10: 1100 mm², a hole, eight sides.
+        let plate = cut(&block(40.0, 30.0, 2.0), &cuboid([10.0, 10.0, -1.0], [20.0, 20.0, 3.0]));
+        let top = face_at(&plate, [30.0, 5.0, 2.0]).unwrap();
+        let held = hold(&plate);
+        let frame = Frame { origin: [0.0, 0.0, 2.0], x: [1.0, 0.0, 0.0], y: [0.0, 1.0, 0.0] };
+        let (region, sides) = polygon_region(&Query::of(&held), top, &frame, 1e-3).unwrap();
+        assert!((region.area() - 1100.0).abs() < 1e-9, "{region:?}");
+        assert_eq!((region.holes.len(), sides.len()), (1, 8));
+        assert_eq!(held.held_record_reads(), Some((false, 0)), "the plate's record");
+    }
+
+    #[test]
     fn a_sheets_four_open_edges_are_read_and_a_solid_or_a_mesh_body_has_none() {
         // The sheet halfway through a plate 40 x 30 x 2: its outline at z = 1, one open edge a side.
         let plate = block(40.0, 30.0, 2.0);
