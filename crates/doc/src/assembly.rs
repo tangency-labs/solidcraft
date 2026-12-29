@@ -927,7 +927,10 @@ impl FeatureKind {
             FeatureKind::Split { body, tool, .. } => std::iter::once(body.as_ref()).chain(tool.iter().map(|t| t.body.as_ref())).collect(),
             FeatureKind::SurfaceFillet { a, b, .. } | FeatureKind::SurfaceChamfer { a, b, .. } => vec![a.body.as_ref(), b.body.as_ref()],
             FeatureKind::SurfaceUntrim { face, .. } => vec![face.body.as_ref()],
-            FeatureKind::SurfaceMatch { body, target, .. } => vec![body.as_ref(), target.as_ref()],
+            FeatureKind::SurfaceMatch { body, target, curve, .. } => {
+                let surface = curve.iter().filter_map(|c| c.surface.as_ref());
+                std::iter::once(body).chain(target).chain(surface).map(|b| b.as_ref()).collect()
+            }
             kind => crate::sheet_of_places(kind).into_iter().map(|sheet| &**sheet).collect(),
         }
     }
@@ -1079,15 +1082,27 @@ impl FeatureKind {
                     Some(crate::ExtendTo::Body(_) | crate::ExtendTo::Bounds | crate::ExtendTo::EachOther) | None => {}
                 }
             }
-            FeatureKind::SurfaceMatch { body, faces, target, edges, .. } => {
+            FeatureKind::SurfaceMatch { body, faces, target, edges, curve, .. } => {
                 if let Some(d) = moved(body) {
                     for p in faces.iter_mut() {
                         p.0 = apply_point(&d, p.0);
                     }
                 }
-                if let Some(d) = moved(target) {
+                if let Some(d) = target.as_ref().and_then(|t| moved(t)) {
                     for e in edges.iter_mut() {
                         e.0 = apply_point(&d, e.0);
+                    }
+                }
+                // A match to curves keeps its direction in the feature's component, and the
+                // face it is tangent to on that face's body.
+                if let Some(c) = curve {
+                    if let Some(dir) = &mut c.direction {
+                        dir.0 = apply_vector(m, dir.0);
+                    }
+                    if let (Some(surface), Some(face)) = (&c.surface, &mut c.surface_face)
+                        && let Some(d) = moved(surface)
+                    {
+                        face.0 = apply_point(&d, face.0);
                     }
                 }
             }

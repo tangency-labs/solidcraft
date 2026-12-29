@@ -12305,7 +12305,7 @@ fn stored_placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>,
             }
         }
         // A match reads its target where it is shown from the sheet's frame (#36313).
-        FeatureKind::SurfaceMatch { body, target, .. } => {
+        FeatureKind::SurfaceMatch { body, target: Some(target), .. } => {
             frame = st.and_then(|st| st.body(body)).map(|b| body_world(doc, b));
             reads.placed_body(st, body);
             reads.placed_body(st, target);
