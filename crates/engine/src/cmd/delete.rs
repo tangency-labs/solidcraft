@@ -416,6 +416,46 @@ fn face_in_words(body: &solidcraft_kernel::Body, face: usize) -> Option<String> 
     })
 }
 
+/// Refuses a delete of a copy a component pattern places while its original stays: the pattern
+/// would put the copy straight back, with the joints on it gone and the reply saying it went. It
+/// goes along with its original, its pattern or a component that holds it.
+fn pattern_copies_stay(s: &Session, p: &Value, cmd: &str, placements: &[(u64, u64)], features: &[u64]) -> Result<()> {
+    if placements.is_empty() {
+        return Ok(());
+    }
+    let seeds = s.doc.pattern_occurrence_seeds();
+    let mut components = BTreeSet::new();
+    for k in keys(p, "components") {
+        components.extend(s.doc.resolve_component(&k).map_err(|error| bad(cmd, error.to_string()))?);
+    }
+    for &(id, _) in placements {
+        // What the pattern places it from, nearest first: a copy's seed can be a copy itself.
+        let chain: Vec<u64> =
+            std::iter::successors(Some(id), |at| seeds.get(at).copied().filter(|seed| seed != at)).skip(1).take(seeds.len()).collect();
+        let Some(&original) = chain.last() else { continue };
+        let pattern_goes = s
+            .doc
+            .features
+            .iter()
+            .any(|f| features.contains(&f.id) && matches!(&f.kind, FeatureKind::Pattern { occurrences, .. } if occurrences.contains(&id)));
+        let path = s.doc.occurrence_path(id).unwrap_or_default();
+        let held_goes = s.doc.occurrences.iter().any(|o| path.contains(&o.id) && components.contains(&o.component));
+        if pattern_goes || held_goes || placements.iter().any(|(other, _)| chain.contains(other)) {
+            continue;
+        }
+        let name = |id: u64| s.doc.occurrences.iter().find(|o| o.id == id).map(|o| o.name.clone()).unwrap_or_default();
+        return Err(bad(
+            cmd,
+            format!(
+                "{} is a copy a pattern places: edit the pattern (its count or skip list), or delete it together with {}",
+                name(id),
+                name(original)
+            ),
+        ));
+    }
+    Ok(())
+}
+
 /// The delete itself, on `s`: the session, or for `dry_run` a scratch copy of it, which is why
 /// it is apart from `delete`. When nothing could be deleted, the error is the first reason
 /// something was skipped.
@@ -666,6 +706,7 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
         };
         placements.push((o.id, o.component));
     }
+    pattern_copies_stay(s, p, cmd, &placements, &features)?;
     // The names the placements show their bodies under, for the display state that goes with them.
     let placed_before = if placements.is_empty() && bodies.is_empty() { Default::default() } else { s.placed_body_names() };
     let mut done = false;
@@ -940,6 +981,42 @@ mod tests {
         run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [50, 0, 0]}));
         run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": 10}));
         (s, sk)
+    }
+
+    #[test]
+    fn a_pattern_copy_is_not_deleted_on_its_own() {
+        let mut s = Session::default();
+        let seed = run(&mut s, "component.create", json!({"name": "Pin"}))["occurrence"].as_u64().unwrap();
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10}));
+        run(&mut s, "component.activate", json!({"component": 0}));
+        run(&mut s, "solid.pattern.rectangular", json!({"components": ["Pin"], "dir1": [1, 0, 0], "count1": 3, "spacing1": 30}));
+        let count = |s: &Session| s.doc.occurrences.len();
+        let copy = s.doc.occurrences.iter().find(|o| o.id != seed).unwrap().id;
+        let before = s.doc.clone();
+        for dry_run in [true, false] {
+            let why = s.execute("selection.delete", &json!({"occurrences": [copy], "dry_run": dry_run})).unwrap_err().to_string();
+            assert!(why.contains("is a copy a pattern places") && why.contains("together with Pin:1"), "{why}");
+            assert_eq!(s.doc, before);
+        }
+        // With its original it goes, and so does every copy with the whole component.
+        run(&mut s, "selection.delete", json!({"occurrences": [copy, seed]}));
+        assert_eq!(count(&s), 1);
+        run(&mut s, "edit.undo", json!({}));
+        run(&mut s, "selection.delete", json!({"occurrences": [copy], "components": ["Pin"]}));
+        assert_eq!(count(&s), 0);
+        // In a two-way pattern the far copy is placed from another copy: it too goes with the original.
+        let mut s = Session::default();
+        let seed = run(&mut s, "component.create", json!({"name": "Pin"}))["occurrence"].as_u64().unwrap();
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10}));
+        run(&mut s, "component.activate", json!({"component": 0}));
+        let two_ways = json!({"components": ["Pin"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 30, "dir2": [0, 1, 0], "count2": 2, "spacing2": 30});
+        run(&mut s, "solid.pattern.rectangular", two_ways);
+        let at = |s: &Session, id: u64| s.doc.occurrences.iter().find(|o| o.id == id).map(|o| o.transform[3]).unwrap();
+        let far = s.doc.occurrences.iter().map(|o| o.id).find(|&id| (at(&s, id)[0], at(&s, id)[1]) == (30.0, 30.0)).unwrap();
+        let why = s.execute("selection.delete", &json!({"occurrences": [far]})).unwrap_err().to_string();
+        assert!(why.contains("together with Pin:1"), "{why}");
+        run(&mut s, "selection.delete", json!({"occurrences": [seed, far]}));
+        assert!(s.doc.occurrences.iter().all(|o| o.id != seed && o.id != far), "{:?}", s.doc.occurrences);
     }
 
     #[test]
