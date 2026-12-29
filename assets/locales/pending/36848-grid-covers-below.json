@@ -22,5 +22,13 @@
   "zh": {
     "prefs.grid_covers_below": "网格遮挡其下方的部分",
     "prefs.grid_covers_below_help": "地面网格的线条画在模型位于地面以下的部分之上，而不是画在整个模型之下"
+  },
+  "ar": {
+    "prefs.grid_covers_below": "الشبكة تغطي ما تحتها",
+    "prefs.grid_covers_below_help": "تُرسم خطوط شبكة الأرض فوق أجزاء النموذج الواقعة تحت الأرض، بدلًا من أن تكون تحت النموذج كله"
+  },
+  "he": {
+    "prefs.grid_covers_below": "הרשת מכסה את מה שמתחתיה",
+    "prefs.grid_covers_below_help": "קווי רשת הקרקע מצוירים מעל חלקי המודל שמתחת לקרקע, במקום מתחת למודל כולו"
   }
 }
