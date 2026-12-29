@@ -109,9 +109,10 @@ use crate::geom::context::{Context, MarkLock, ALL_MARKS};
 use crate::geom::extent1d::Extent1d;
 use crate::geom::extent2d::Extent2d;
 use crate::geom::object::{NotifyOperation, ObjectRef};
-use crate::geom::tol::{xsect_tol_3d_from_zones, zone_tol_3d, SmallTopoType};
+use crate::geom::tol::{xsect_tol_3d_from_zones, zone_tol_3d, SmallTopoType, ZONE_TOL_3D};
 use crate::heal::stitch::p1::{DefaultStitchCallback, Stitch, StitchCallback};
 use crate::heal::stitch::p2::{ClosedGap, MinGapRequest};
+use crate::heal::stitch::parted::JoinFirst;
 use crate::kernel::Kernel;
 use crate::math::{Point2, Vec3, EFF_ZERO, EFF_ZERO_PARAM};
 use crate::nurbs::b_spline_curve_n_lib::TrimMode;
@@ -2310,6 +2311,38 @@ pub fn stitch_faces_at_requested_tolerance(
         None,
         false,
         true,
+        &[],
+    )
+}
+
+/// [`stitch_faces`], or [`stitch_faces_at_requested_tolerance`] with `strict_tolerance`, joining
+/// the pairs `join_first` before any other at their seams ([`Stitch::join_first`]). Not upstream:
+/// for a caller that sews its sheets again where the stored order joined others there
+/// ([`crate::heal::stitch::parted`]).
+///
+/// # Errors
+/// Those of [`stitch_faces`].
+pub fn stitch_faces_joining_first(
+    k: &mut Kernel,
+    b: &mut Brep,
+    tolerance: f64,
+    strict_tolerance: bool,
+    join_first: &[JoinFirst],
+) -> Result<StitchOutcome> {
+    let mut callback = DefaultStitchCallback::new();
+    stitch_faces_configured(
+        k,
+        b,
+        tolerance,
+        None,
+        false,
+        None,
+        None,
+        &mut callback,
+        None,
+        false,
+        strict_tolerance,
+        join_first,
     )
 }
 
@@ -2337,6 +2370,7 @@ pub(crate) fn stitch_one_solid_with_identity(
         Some(outside),
         false,
         false,
+        &[],
     )
 }
 
@@ -2390,6 +2424,7 @@ pub fn stitch_faces_splitting_candidates_with_context<'a>(
         None,
         true,
         false,
+        &[],
     )
 }
 
@@ -2424,6 +2459,7 @@ pub fn stitch_faces_with_callback<'a, C: StitchCallback>(
         None,
         false,
         false,
+        &[],
     )
 }
 
@@ -2442,6 +2478,7 @@ fn stitch_faces_configured<'a, C: StitchCallback>(
     outside: Option<FaceuseId>,
     per_entity_candidate_split: bool,
     strict_tolerance: bool,
+    join_first: &[JoinFirst],
 ) -> Result<StitchOutcome> {
     // lock brep bounding box, until goes out of scope
     let mut lockit = LockBrepBox::new(k, b)?;
@@ -2461,6 +2498,7 @@ fn stitch_faces_configured<'a, C: StitchCallback>(
     stitch.remove_laminar_slivers = true;
     stitch.per_entity_candidate_split = per_entity_candidate_split;
     stitch.strict_tolerance = strict_tolerance;
+    stitch.join_first = join_first.to_vec();
 
     let mut lists = None;
     if let Some(faces) = faces {
@@ -2610,9 +2648,34 @@ pub fn shrink_geometry(k: &Kernel, b: &mut Brep) -> Result<()> {
             }
         }
         if !near.is_empty() {
+            // An offset is asked itself: the NURBS it gives for the test below is a fit, whose
+            // points do not tell a span that has all but closed (solidcraft#40953: a round of
+            // 1.0075 inside a wall of 1). Only in a shell's further try ([`Kernel::with_closing_hairs`]).
+            let hairs: Vec<(SurfParamType, f64)> = match surface.kind() {
+                SurfaceKind::OffsetSurface(_) => {
+                    near.iter().map(|&(param, _, knot)| (param, knot)).collect()
+                }
+                _ => Vec::new(),
+            };
             // the surface trimmed as it would be, with one bound at the face's (the others
             // the surface's own) or with all of them, tested
             let poled = |domain: Extent2d| -> Result<bool> {
+                for &(param, knot) in &hairs {
+                    let v = param == SurfParamType::V;
+                    let (lo, hi) = if v {
+                        (domain.v_min(), domain.v_max())
+                    } else {
+                        (domain.u_min(), domain.u_max())
+                    };
+                    for end in [lo, hi] {
+                        if (end - knot).abs() < tol
+                            && offset_closes(k, surface, v, knot, end)?
+                            && k.carries_closing_hair_on()
+                        {
+                            return Ok(true);
+                        }
+                    }
+                }
                 let mut domain = surf_domain.intersect(&domain)?;
                 let mut trial = surface.copy(k)?;
                 match ignored(trial.trim_with_domain(k, &mut domain))? {
@@ -2684,6 +2747,58 @@ pub fn shrink_geometry(k: &Kernel, b: &mut Brep) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// How many times as wide a strip is at another place than where it closes to a point
+/// ([`offset_closes`]). The strip past the edge of a round's offset is as wide as the round inside the
+/// wall is there, so it closes where that is a small part of what it is elsewhere: a radius of 1.0075
+/// and one of 4.46 under a wall of 1 are 460 times apart, one of 3.102 and one of 3.119 under 0.729
+/// hardly at all.
+const CLOSES_AGAINST: f64 = 10.0;
+
+/// (not upstream) Whether the strip of `surface`, an offset, between its iso line at `knot` and
+/// the one at `end` (of v if `v`, else of u) closes to a point at one of the knots along it: is no
+/// wider there than the tolerance of `SmBSplineSurface` test #2 ([`fails_internal_pole_test`]), and
+/// more than [`CLOSES_AGAINST`] times as wide at another. A net of the offset has a row through each
+/// of those points, so one point there is a pole of it. A strip as thin all along is none: the trim's
+/// own knot snapping takes it off.
+///
+/// # Errors
+///
+/// A cancel. An offset that cannot be read or evaluated there does not close.
+fn offset_closes(k: &Kernel, surface: &Surface, v: bool, knot: f64, end: f64) -> Result<bool> {
+    if knot == end {
+        return Ok(false);
+    }
+    let mut base = surface;
+    while let SurfaceKind::OffsetSurface(o) = base.kind() {
+        base = o.base_surface();
+    }
+    let along = if v {
+        SurfParamType::U
+    } else {
+        SurfParamType::V
+    };
+    let Some((knots, _)) = ignored(base.knots_with_nurb(k, along, None))? else {
+        return Ok(false);
+    };
+    let (mut thinnest, mut widest) = (f64::INFINITY, 0.0_f64);
+    for t in knots {
+        let at = |s: f64| {
+            let uv = if v {
+                Point2::new(t, s)
+            } else {
+                Point2::new(s, t)
+            };
+            ignored(surface.evaluate_point(k, uv))
+        };
+        if let (Some(p), Some(q)) = (at(knot)?, at(end)?) {
+            let wide = p.distance(q);
+            thinnest = thinnest.min(wide);
+            widest = widest.max(wide);
+        }
+    }
+    Ok(thinnest < ZONE_TOL_3D / 10.0 && widest > CLOSES_AGAINST * thinnest)
 }
 
 /// (not upstream) Where a surface trimmed a hair past its interior `knot` ends instead: `tol`
