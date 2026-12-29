@@ -321,7 +321,8 @@ pub(crate) fn typed(line: &str) -> Option<(&str, Result<Value, String>)> {
     Some((id, result))
 }
 
-fn closest(query: &str) -> Option<&'static str> {
+/// The label nearest a query that matched nothing, among the commands search lists.
+fn closest(query: &str, hidden: &BTreeSet<&str>) -> Option<&'static str> {
     let q: Vec<_> = query.trim().to_lowercase().chars().take(128).collect();
     let limit = match q.len() {
         0..=2 => return None,
@@ -330,6 +331,7 @@ fn closest(query: &str) -> Option<&'static str> {
     };
     command_specs()
         .into_iter()
+        .filter(|c| !hidden.contains(c.id))
         .map(|c| {
             let label = solidcraft_ui_text::tr_command(c.id, c.label);
             (edit_distance(&q, label), label)
@@ -668,7 +670,8 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                                         ui.add_space(t.space_16);
                                         ui.with_layout(egui::Layout::top_down(egui::Align::Center), |ui| {
                                             ui_kit::text(ui, &tr!("search.no_match", query = &query), ui_kit::Text::Heading("search_no_match"));
-                                            if let Some(label) = closest(&query) {
+                                            let hidden = app.sbox.hidden.as_ref().map(|(_, hidden)| hidden.clone()).unwrap_or_default();
+                                            if let Some(label) = closest(&query, &hidden) {
                                                 ui_kit::text(
                                                     ui,
                                                     &tr!("search.suggest", label = label),
@@ -854,6 +857,9 @@ mod tests {
         }
         assert!(wrong.is_empty(), "{wrong:#?}");
         assert!(search(&app, "move to component").iter().all(|row| !row.0.ends_with(".reparent")));
+        // Nor is a command search leaves out offered as what was meant.
+        assert_eq!(closest("move to component", &BTreeSet::new()), Some("Move to Component"));
+        assert_eq!(closest("move to component", &hidden), None);
     }
 
     /// In the Drawing workspace, picking a drawing command that opens its options panel does
@@ -1379,8 +1385,8 @@ mod tests {
         assert_eq!(command_score("mesure", "Remove Surface Binding"), 0);
         assert!(command_score("mesure", "Measure") > 0);
         assert!(command_score("ppl", "Press Pull") > 0);
-        assert_eq!(closest("xyzzy nothing"), None);
-        assert_eq!(closest("fliet"), Some("Fillet"));
+        assert_eq!(closest("xyzzy nothing", &BTreeSet::new()), None);
+        assert_eq!(closest("fliet", &BTreeSet::new()), Some("Fillet"));
     }
 
     #[test]
@@ -1393,7 +1399,7 @@ mod tests {
         assert_eq!(h.app.sbox.text.chars().count(), MAX_QUERY);
         assert!(crate::scenario::rect_of("ribbon:search_popup").unwrap().is_finite());
         assert!(crate::scenario::handles("menu:").len() <= MAX_RESULTS);
-        assert_eq!(closest("fliet"), Some("Fillet"));
+        assert_eq!(closest("fliet", &BTreeSet::new()), Some("Fillet"));
         h.call("ui.palette", json!({"open":false}));
         assert!(!h.app.ui.palette_open);
     }
