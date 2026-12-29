@@ -84,8 +84,9 @@
 //!   path replaces all four vectors with the intersector's.
 //! - **Caps within the tolerance** (not upstream; WR-79, #2412). `FaceIntersect` takes a
 //!   crossing curve whose cap (the region it bounds) lies within `approx_tol_3d` of both
-//!   surfaces as a touching point at the cap's centre (`cap_centre_within_tolerance`):
-//!   upstream's sphere closed forms collapsed such circles in the intersector itself,
+//!   surfaces as a touching point at the cap's centre. `cap_enclosure::enclose_cap` proves
+//!   this for supported surface pairs. Unsupported pairs use `cap_centre_within_tolerance`.
+//!   Upstream's sphere closed forms collapsed such circles in the intersector itself,
 //!   which loses them for every other caller.
 //! - **A crossing beside a tangent curve** (not upstream; #15049). A crossing or
 //!   near-tangent curve of a face pair that runs beside the pair's tangent curve, with the
@@ -155,6 +156,7 @@ use crate::topology::edge::{self, NotifyEnv};
 use crate::topology::edgeuse::p1 as eu1;
 use crate::topology::edgeuse::p2 as eu2;
 use crate::topology::edgeuse::p3 as eu3;
+use crate::topology::face::cap_enclosure::{enclose_cap, CapBreps, CapVerdict, PairPatches};
 use crate::topology::face::p2 as face2;
 use crate::topology::loopuse as lu1;
 use crate::topology::topology as topo;
@@ -295,6 +297,27 @@ pub(crate) fn point_3d_classify(
         crate::query::face::p1::Point3dClassifyOptions::default(),
     )?;
     Ok(pc.point_class())
+}
+
+/// Whether `point` lies on both `faces`, the second of `other_brep` where that is not the first's,
+/// each within its tolerance.
+fn lies_on_both(
+    k: &Kernel,
+    this_brep: &mut Brep,
+    other_brep: Option<&mut Brep>,
+    faces: [FaceId; 2],
+    point: Point3,
+    tols: [f64; 2],
+) -> Result<bool> {
+    let ([f, other], [this_tol, other_tol]) = (faces, tols);
+    let this = point_3d_classify(k, this_brep, f, point, this_tol)?;
+    let that = point_3d_classify(k, other_brep.unwrap_or(this_brep), other, point, other_tol)?;
+    Ok([this, that].iter().all(|class| {
+        matches!(
+            class,
+            PointClassType::Face | PointClassType::Edge | PointClassType::Vertex
+        )
+    }))
 }
 
 // ---- small accessors ----------------------------------------------------------------------
@@ -3204,6 +3227,81 @@ fn cap_centre_within_tolerance(
     }
 }
 
+/// Takes the centre from each piece in `centres` that is a piece of a longer closed loop. The rule of
+/// [`cap_centre_within_tolerance`] reads one curve, and a domain side can cut a cap's worth off the
+/// tip of a loop of any length (#39711: a ring's seam cut 0.005 mm off a loop 120 mm long; that end
+/// became a point, which left the loop open). The curves that meet end to end are one loop. Its pieces
+/// stay curves where it has one that bounds no cap and none of its ends is loose: a point in a loop
+/// that is open anyway leaves it no worse. A curve no longer than `tol` is a point in it.
+///
+/// # Errors
+///
+/// Those of the evaluations.
+fn keep_pieces_of_longer_loops(
+    k: &Kernel,
+    curves: &[Curve],
+    types: &[TsectCurveType],
+    centres: &mut [Option<Point3>],
+    tol: f64,
+) -> Result<()> {
+    if centres.iter().all(Option::is_none) {
+        return Ok(());
+    }
+    // each curve's ends, and the loop it is in
+    let mut pieces: Vec<(Option<[Point3; 2]>, usize)> = Vec::new();
+    for (i, (curve, kind)) in curves.iter().zip(types).enumerate() {
+        let ivl = curve.natural_interval();
+        let ends = [
+            curve.evaluate_point(k, ivl.min())?,
+            curve.evaluate_point(k, ivl.max())?,
+        ];
+        let [a, b] = ends;
+        let open = *kind != TsectCurveType::Touching && a.distance(b) > tol;
+        pieces.push((open.then_some(ends), i));
+    }
+    let mut loose = Vec::new();
+    for i in 0..pieces.len() {
+        let Some(&(Some(ends), _)) = pieces.get(i) else {
+            continue;
+        };
+        for end in ends {
+            let mut met = false;
+            for j in (0..pieces.len()).filter(|j| *j != i) {
+                let (Some(&(_, mine)), Some(&(Some(others), theirs))) =
+                    (pieces.get(i), pieces.get(j))
+                else {
+                    continue;
+                };
+                if others.iter().any(|p| p.distance(end) <= tol) {
+                    met = true;
+                    for (_, of) in &mut pieces {
+                        if *of == theirs {
+                            *of = mine;
+                        }
+                    }
+                }
+            }
+            if !met {
+                loose.push(i);
+            }
+        }
+    }
+    let loop_of = |i: usize| pieces.get(i).map(|(_, of)| *of);
+    let open: Vec<_> = loose.into_iter().filter_map(loop_of).collect();
+    let long: Vec<_> = pieces
+        .iter()
+        .zip(centres.iter())
+        .filter(|((ends, _), centre)| ends.is_some() && centre.is_none())
+        .map(|((_, of), _)| *of)
+        .collect();
+    for ((_, of), centre) in pieces.iter().zip(centres) {
+        if long.contains(of) && !open.contains(of) {
+            *centre = None;
+        }
+    }
+    Ok(())
+}
+
 /// The samples of [`cap_centre_within_tolerance`], with every failure an error.
 fn cap_centre_samples(
     k: &Kernel,
@@ -3743,6 +3841,7 @@ pub fn face_intersect_breps_cached(
         let this_handle = SideObject(0, CacheObject::Surface(f));
         let other_handle = SideObject(other_index, CacheObject::Surface(other));
         let mut sided = SidedFaceServices(services);
+        k.caches.side_pieces.take_lost();
         let step: Result<()> = (|| {
             let r = surface.global_surface_intersect_with_context(
                 k,
@@ -3765,34 +3864,89 @@ pub fn face_intersect_breps_cached(
             // A crossing curve that bounds a cap within the tolerance is a touch at the
             // B-rep's tolerance (not upstream; WR-79, #2412): it becomes the touching point at
             // the cap's centre, once for all the pieces of one cap.
+            //
+            // Supported analytic and plane/B-spline pairs are decided by the proved interval
+            // enclosure (`cap_enclosure::enclose_cap`); pair kinds without an enclosure yet
+            // (such as B-spline/B-spline), caps across a B-spline's seam and blends without a
+            // certified bound fall through explicitly to the legacy sampled check.
+            let mut patches = PairPatches::default();
+            let mut centres = Vec::new();
+            let mut proved = false;
+            for ii in 0..curves_3d.len() {
+                let touching = curve_types.get(ii) == Some(&TsectCurveType::Touching);
+                centres.push(match curves_3d.get(ii) {
+                    Some(curve) if !touching => {
+                        let uv1 = uv_curves1.get(ii).and_then(Option::as_ref);
+                        let uv2 = uv_curves2.get(ii).and_then(Option::as_ref);
+                        let mut enclose = |breps: &mut CapBreps<'_>| {
+                            enclose_cap(
+                                k,
+                                breps,
+                                [f, other],
+                                [&surface, other_surface],
+                                [uv1, uv2],
+                                &mut patches,
+                                approx_tol_3d,
+                            )
+                        };
+                        let verdict = match sided.0.as_slice() {
+                            [one] => one.with_brep_mut(|b| enclose(&mut CapBreps::One(b)))?,
+                            [one, two] => one.with_brep_mut(|b| {
+                                two.with_brep_mut(|ob| enclose(&mut CapBreps::Two(b, ob)))
+                            })?,
+                            _ => CapVerdict::Unsupported,
+                        };
+                        match verdict {
+                            CapVerdict::Collapse(centre) => {
+                                k.work_counters.add_cap_enclosure_collapsed();
+                                proved = true;
+                                Some(centre)
+                            }
+                            CapVerdict::KeepCrossing => {
+                                k.work_counters.add_cap_enclosure_proved_crossing();
+                                None
+                            }
+                            CapVerdict::Undecided => {
+                                k.work_counters.add_cap_enclosure_undecided();
+                                None
+                            }
+                            CapVerdict::Unsupported => cap_centre_within_tolerance(
+                                k,
+                                curve,
+                                [
+                                    (&surface, &domain, uv1, this_handle),
+                                    (other_surface, &other_domain, uv2, other_handle),
+                                ],
+                                &mut sided,
+                                approx_tol_3d,
+                            )?,
+                        }
+                    }
+                    _ => None,
+                });
+            }
+            let pieces = &k.caches.side_pieces;
+            // (a cap that is proved stays one)
+            if pieces.wanted() && !proved {
+                let mut kept = centres.clone();
+                match keep_pieces_of_longer_loops(k, &curves_3d, &curve_types, &mut kept, zone_tol)
+                {
+                    Err(e) if pieces.are_joined() || e.is_cancelled() => return Err(e),
+                    // (nothing told, and only the second try asks)
+                    Err(_) => {}
+                    Ok(()) => {
+                        let mut both = kept.iter().zip(&centres);
+                        if pieces.join(both.any(|(a, b)| a.is_some() != b.is_some())) {
+                            centres = kept;
+                        }
+                    }
+                }
+            }
             let mut caps: Vec<Point3> = Vec::new();
+            let mut centres = centres.into_iter();
             let mut ii = 0;
             while ii < curves_3d.len() {
-                let touching = curve_types.get(ii) == Some(&TsectCurveType::Touching);
-                let cap = match curves_3d.get(ii) {
-                    Some(curve) if !touching => cap_centre_within_tolerance(
-                        k,
-                        curve,
-                        [
-                            (
-                                &surface,
-                                &domain,
-                                uv_curves1.get(ii).and_then(Option::as_ref),
-                                this_handle,
-                            ),
-                            (
-                                other_surface,
-                                &other_domain,
-                                uv_curves2.get(ii).and_then(Option::as_ref),
-                                other_handle,
-                            ),
-                        ],
-                        &mut sided,
-                        approx_tol_3d,
-                    )?,
-                    _ => None,
-                };
-                let Some(centre) = cap else {
+                let Some(centre) = centres.next().flatten() else {
                     ii += 1;
                     continue;
                 };
@@ -3872,6 +4026,21 @@ pub fn face_intersect_breps_cached(
             }
         }
         step?;
+        // (not upstream, #39711) a body cut without a curve its faces are known to cross in is
+        // wrong; one that runs where either face is cut away is none of theirs
+        for point in k.caches.side_pieces.take_lost() {
+            let ob = other_brep.as_deref_mut();
+            let tols = [this_zone_tol, other_zone_tol].map(|tol| smos_max(tol, approx_tol_3d));
+            if lies_on_both(k, this_brep, ob, [f, other], point, tols)? {
+                return Err(SolidError::intersect(
+                    "FaceIntersect",
+                    crate::error::intersect::IntersectFailure::Defect {
+                        why: "a point beside a seam was found on both faces, so they cross there, \
+                              and the trace from it lost that crossing",
+                    },
+                ));
+            }
+        }
     }
     for (ii, curve) in curves_3d.iter().enumerate() {
         let curve_type = curve_types
@@ -3885,16 +4054,9 @@ pub fn face_intersect_breps_cached(
             // status ignored upstream, passed on by the fork
             let point = curve.evaluate_point(k, 0.5)?;
             // `Point3DClassify` on both faces, in place on their own B-reps
-            let pct1 = point_3d_classify(k, this_brep, f, point, this_zone_tol)?;
-            let ob = other_brep.as_deref_mut().unwrap_or(&mut *this_brep);
-            let pct2 = point_3d_classify(k, ob, other, point, other_zone_tol)?;
-            let on = |t: PointClassType| {
-                matches!(
-                    t,
-                    PointClassType::Face | PointClassType::Edge | PointClassType::Vertex
-                )
-            };
-            if on(pct1) && on(pct2) {
+            let tols = [this_zone_tol, other_zone_tol];
+            let ob = other_brep.as_deref_mut();
+            if lies_on_both(k, this_brep, ob, [f, other], point, tols)? {
                 points.push(point);
             }
             continue;

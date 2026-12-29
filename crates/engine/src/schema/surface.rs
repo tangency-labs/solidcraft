@@ -23,6 +23,7 @@ use super::check::{truncate, whole};
 use super::config::NameList;
 use super::features::FeatureResult;
 use super::motion::require;
+use super::sizes::{sizes, sizes_schema};
 use super::surface_boundary::message;
 use super::types::{
     AngleExpr, FeatureCommon, IdOrName, LengthExpr, OperationParam, PlaneParam, Point3, ProfilesParam, RailFitParam, SketchRef, TouchingParam,
@@ -127,6 +128,11 @@ pub struct StitchParams {
     /// without it makes it a solid. Default: false, a result that closes is a solid.
     #[serde(default)]
     pub stays_surface: Option<bool>,
+    /// Default true: two sheets that run on into each other across a seam a third ends on are joined
+    /// there, so they face the same way whatever the order they come in. False: sewn in that order,
+    /// as features saved before it keep.
+    #[serde(default)]
+    pub faces_one_way: Option<bool>,
     #[serde(flatten, deserialize_with = "feature_common")]
     pub common: FeatureCommon,
 }
@@ -197,8 +203,10 @@ pub struct ThickenParams {
     /// Upstream features whose live created surface bodies are thickened.
     #[serde(default)]
     pub body_features: Option<super::types::FeatureRefList<true>>,
-    /// How thick, along each surface's normal; negative: against it.
-    pub thickness: LengthExpr,
+    // Kept as given: the handler reads its forms (one length, or one that varies across the sheet).
+    #[serde(deserialize_with = "thicken_thickness")]
+    #[schemars(schema_with = "thicken_thickness_schema")]
+    pub thickness: Value,
     /// True: half the thickness each side of the surface. Default: false.
     #[serde(default)]
     pub symmetric: Option<bool>,
@@ -233,6 +241,32 @@ pub struct ThickenParams {
     pub touching: Option<TouchingParam>,
     #[serde(flatten, deserialize_with = "feature_common")]
     pub common: FeatureCommon,
+}
+
+/// Surface Thicken's `thickness`: a length, or an object, one that varies across the sheet ([`sizes`]).
+fn thicken_thickness<'de, D: Deserializer<'de>>(d: D) -> Result<Value, D::Error> {
+    let v = Value::deserialize(d)?;
+    match &v {
+        Value::Object(o) => {
+            sizes(o, solidcraft_doc::VARYING_THICKNESS_PLACES).map_err(|m| D::Error::custom(whole(format!("`thickness`: {m}"))))?;
+        }
+        length => {
+            LengthExpr::deserialize(length.clone()).map_err(D::Error::custom)?;
+        }
+    }
+    Ok(v)
+}
+
+fn thicken_thickness_schema(generator: &mut SchemaGenerator) -> Schema {
+    let length = generator.subschema_for::<LengthExpr>();
+    let varying = sizes_schema(
+        generator,
+        "A thickness that varies across the sheet: a size at each of two different places (world coordinates, in mm), changing evenly along the line through them and on at that rate past them. The places are put on the first sheet and stay on that sheet: they move with it when its part moves, and not with another sheet's part. Giving `bodies` another first sheet puts them on that one, where they are shown. The thickness must stay on one side of zero over the whole sheet. Flat sheets only for now.",
+    );
+    json_schema!({
+        "description": "How thick, along each surface's normal; negative: against it. One length, or one that varies across the sheet.",
+        "anyOf": [length, varying]
+    })
 }
 
 /// Points on the faces to offset, 1 to 10 000, with the handler's message for anything else.
@@ -530,7 +564,7 @@ pub struct FairParams {
 }
 
 /// Surface Extend's `edges`: 1 to 10 000 points, all with the handler's message. The handler
-/// skips an item that isn't a point; the contract refuses it.
+/// and the contract both refuse an item that isn't a point.
 fn extend_edges<'de, D: Deserializer<'de>>(d: D) -> Result<Option<FacePoints>, D::Error> {
     match Value::deserialize(d)? {
         Value::Array(points) if !points.is_empty() && points.len() <= MAX_PICKS && points.iter().all(|p| params::vec3(p).is_some()) => {
@@ -696,7 +730,7 @@ fn keep_with_schema(generator: &mut SchemaGenerator) -> Schema {
 fn keep_points_schema(generator: &mut SchemaGenerator) -> Schema {
     let point = point_schema(generator);
     json_schema!({
-        "description": "A point on the side to keep, or points on the regions to keep: the pieces that hang together once cut. Where the cut is by a sheet whose faces lie on several surfaces (a mutual trim or a whole-sheet tool), each point keeps the connected piece nearest it, and a point on the cut is refused.",
+        "description": "A point on the side to keep, or points on the regions to keep: the pieces that hang together once cut. Where the cut is by a sheet whose faces lie on several surfaces (a mutual trim or a whole-sheet tool), each point keeps the connected piece nearest it, and a point on the cut is refused. With a whole solid as the tool, one point keeps every piece on its side of the solid, inside or outside, and a list keeps the pieces nearest its points.",
         "anyOf": [point, {"type": "array", "items": point, "minItems": 1, "maxItems": MAX_PICKS}]
     })
 }
@@ -720,7 +754,7 @@ fn trim_with_schema(_: &mut SchemaGenerator) -> Schema {
 
 fn trim_tool_schema(generator: &mut SchemaGenerator) -> Schema {
     let mut face = face_on_body(generator);
-    face.insert("description".into(), json!("The whole bounded cutting sheet (`body`), or one extended face (`body` and `point`)."));
+    face.insert("description".into(), json!("The whole bounded cutting sheet or solid (`body`), or one extended face (`body` and `point`). A solid cuts where its boundary meets the surface; one point in `keep` then keeps every part inside the solid (a point inside it) or outside it (a point outside it)."));
     face.insert("required".into(), json!(["body"]));
     face
 }
@@ -812,7 +846,9 @@ pub struct SurfaceTrimParams {
     #[serde(default)]
     pub extend: Option<bool>,
     /// Mutual trim only (with `with`), default false: the kept pieces are sewn into `body`, and
-    /// `with` is then gone; refused where they share no edge.
+    /// `with` is then gone, the body a Stitch of the kept pieces makes: an edge joins two faces, so
+    /// where a piece ends on the middle or a seam of another the faces are not all joined there, and
+    /// the warning says so. Refused where they meet along no edge.
     #[serde(default)]
     pub stitch: Option<bool>,
     #[serde(flatten, deserialize_with = "feature_common")]
@@ -823,8 +859,8 @@ pub struct SurfaceTrimParams {
 const LOFT: &str = "surface.loft";
 
 /// What `surface_loft` says about one section before it looks a sketch up: its message, or `None`.
-/// The handler skips an edge point that isn't a point, and ignores a `body` that isn't text and a
-/// key a section doesn't take; the contract refuses those too.
+/// The handler ignores a `body` that isn't text and a key a section doesn't take; the contract
+/// refuses those too.
 fn loft_section_problem(section: &Value, index: usize) -> Option<String> {
     let body = section.get("body");
     let known: &[&str] = if body.is_some_and(Value::is_string) {
@@ -1117,7 +1153,7 @@ pub struct SurfaceLoftParams {
     pub rail_fit: Option<RailFitParam>,
     /// The walls follow this chain between closed planar sketch sections, as `solid.loft`'s
     /// centerline: the walls of that solid loft without its two ends. Omit for rails, open or 3D
-    /// sections, body edges, connectors or ends above g0.
+    /// sections, body edges, connectors, `keep_between` or ends above g0.
     #[serde(default, deserialize_with = "loft_centerline", skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "loft_centerline_schema")]
     pub centerline: Option<Value>,
@@ -1127,6 +1163,10 @@ pub struct SurfaceLoftParams {
     /// surface's normal, as surface lofts saved before it build.
     #[serde(default)]
     pub faced: Option<bool>,
+    /// Default true: a construction curve is not part of a section. False lofts one, as surface
+    /// lofts saved before it keep.
+    #[serde(default)]
+    pub omit_construction: Option<bool>,
     /// Ends above g0 through planar sketch sections leave towards the next section's centre,
     /// sampled, as surface lofts saved before #20545 build them. Default: false, each such end
     /// square to its section's plane, meeting the straight extrusion of the section with the
@@ -1137,9 +1177,10 @@ pub struct SurfaceLoftParams {
     /// through points sampled along each section, which rounds their corners, as surface lofts
     /// saved before #32055 build them. Default: false, the loft runs through the sections' own
     /// curves, exactly, as it does with guide rails; where it cannot (a section of more than 4096
-    /// pieces, or a strip with no area) it is blended, with a warning saying why. Closed sections
-    /// are always lofted exactly, whatever this says (the blend never built them), and so is a loft
-    /// with `connectors`.
+    /// pieces, or a strip with no area) it is blended, with a warning saying why. Where every
+    /// section is a sketch's, closed ones are always lofted exactly, whatever this says, and so is
+    /// a loft with `connectors`. A loft with a body's edges is always blended through sampled
+    /// points, open or closed, and may round its sections' corners.
     #[serde(default)]
     pub sampled_sections: Option<bool>,
     /// A result whose shells close stays a surface body, which Stitch makes a solid. Default:
@@ -1152,6 +1193,13 @@ pub struct SurfaceLoftParams {
     #[serde(default, deserialize_with = "loft_leave", skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "loft_leave_schema")]
     pub leave: Option<Value>,
+    /// Two section indices, counted from 0 in `sections` order, the first before the second:
+    /// the loft still runs through every section, shaped by all of them, but keeps only its
+    /// part between these two, each wall cut back exactly to where they lie on it. Refused
+    /// where the sections are blended through sampled points, and with a centerline. Default: the
+    /// whole loft.
+    #[serde(default)]
+    pub keep_between: Option<[usize; 2]>,
     #[serde(flatten, deserialize_with = "feature_common")]
     pub common: FeatureCommon,
 }
@@ -1369,6 +1417,10 @@ pub struct SolidLoftParams {
     #[serde(default, deserialize_with = "loft_leave", skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "loft_leave_schema")]
     pub leave: Option<Value>,
+    /// Start each full circle where it was drawn from, so circles drawn from different angles
+    /// twist the walls. By default a circle on a parallel plane starts in line with the one before.
+    #[serde(default)]
+    pub keep_circle_starts: Option<bool>,
     /// How the loft meets the straight extrusion of each end section. The default g0 meets it,
     /// g1 matches the tangent plane, g2 also the curvature and g3 also its rate of change.
     /// Use g0 with rails, an apex, a centerline, connectors or a change to an end's angle or strength.
@@ -1522,7 +1574,7 @@ fn patch_crown_schema(_: &mut SchemaGenerator) -> Schema {
 }
 
 /// A patch's `edges`: points on a closed loop of a body's edges, at most 10 000, with the
-/// handler's message for too many. The handler skips an item that isn't a point and reads an
+/// handler's message for too many. The handler refuses an item that isn't a point and reads an
 /// `edges` that isn't a list as left out; the contract refuses both (`null` reads as left out,
 /// as the handler reads it).
 fn patch_edges<'de, D: Deserializer<'de>>(d: D) -> Result<Option<FacePoints>, D::Error> {

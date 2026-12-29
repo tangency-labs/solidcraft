@@ -1,6 +1,8 @@
 //! Edit Feature must replace the selections as well as the numerical definition; the selection
 //! commands (`select.set`, `selection.get`).
 
+use std::sync::Arc;
+
 use cad_geom::det::DetMath;
 use cad_values::Vec3;
 use serde_json::Value;
@@ -1495,6 +1497,58 @@ fn folder_names(s: &Session, id: ObjectId) -> Vec<String> {
     folder.features.iter().map(|feature| s.doc.feature(*feature).unwrap().name.clone()).collect()
 }
 
+/// #33865: features moved into a folder they are not next to go to its end, or to its start when
+/// they stand before it, in one undo step; a folder moves with what it holds. Where the end would
+/// break a feature they go to the start, and where both would, the command refuses.
+#[test]
+fn features_moved_into_a_folder_go_next_to_what_it_holds() {
+    let mut s = boxes(&["A", "B", "C", "D", "E"]);
+    let folder = new_folder(&mut s, json!({"name": "Mid", "features": ["B", "C"]}));
+    let before = s.doc.clone();
+    run(&mut s, "timeline.move_to_group", json!({"features": ["E"], "group": folder}));
+    assert_eq!(feature_names(&s), ["A", "B", "C", "E", "D"]);
+    assert_eq!(folder_names(&s, folder), ["B", "C", "E"]);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc, before, "one undo step");
+
+    let mut s = boxes(&["A", "B", "C", "D"]);
+    let folder = new_folder(&mut s, json!({"name": "Last", "features": ["C", "D"]}));
+    run(&mut s, "timeline.move_to_group", json!({"features": ["A"], "group": folder}));
+    assert_eq!(feature_names(&s), ["B", "A", "C", "D"], "from before the folder: to its start");
+    assert_eq!(folder_names(&s, folder), ["A", "C", "D"]);
+
+    // An empty folder: the features go next to each other. A folder goes with what it holds.
+    let mut s = boxes(&["A", "B", "C", "D"]);
+    let empty = new_folder(&mut s, json!({"name": "Empty"}));
+    run(&mut s, "timeline.move_to_group", json!({"features": ["A", "C"], "group": empty}));
+    assert_eq!(feature_names(&s), ["B", "A", "C", "D"]);
+    let first = new_folder(&mut s, json!({"name": "First", "features": ["B"]}));
+    let last = new_folder(&mut s, json!({"name": "End", "features": ["D"]}));
+    run(&mut s, "timeline.move_to_group", json!({"groups": [last], "group": first}));
+    assert_eq!(feature_names(&s), ["B", "D", "A", "C"]);
+    assert_eq!(s.doc.timeline_groups.iter().find(|group| group.id == last).unwrap().parent, Some(first));
+
+    // Behind the history marker, a feature that joins an active folder becomes active with it.
+    let mut s = boxes(&["A", "B", "C", "D"]);
+    let folder = new_folder(&mut s, json!({"name": "Front", "features": ["A"]}));
+    run(&mut s, "timeline.roll_to", json!({"position": 2}));
+    run(&mut s, "timeline.move_to_group", json!({"features": ["D"], "group": folder}));
+    assert_eq!(feature_names(&s), ["A", "D", "B", "C"]);
+    assert_eq!(s.doc.marker, Some(3), "B stays active and C stays rolled back");
+}
+
+/// #33865: a fillet can't join a folder that stands before its box, and nothing changes.
+#[test]
+fn a_feature_moved_into_a_folder_before_what_it_needs_is_refused() {
+    let mut s = boxes(&["A", "B", "C"]);
+    let folder = new_folder(&mut s, json!({"name": "Front", "features": ["A"]}));
+    run(&mut s, "solid.fillet", json!({"edges": [[50, 5, 10]], "radius": 1, "name": "Round"}));
+    let before = s.doc.clone();
+    let error = s.execute("timeline.move_to_group", &json!({"features": ["Round"], "group": folder})).unwrap_err().to_string();
+    assert!(error.contains("Round"), "{error}");
+    assert_eq!(s.doc, before);
+}
+
 /// #36205: features taken out of the middle of a folder go right after it, as `timeline.move_many`
 /// with `after` puts them, instead of being refused because the folder would be in two pieces.
 #[test]
@@ -1874,6 +1928,55 @@ fn component_delete_names_the_features_it_leaves_failing() {
     let failing: Vec<&str> = reply["failing"].as_array().unwrap().iter().map(|f| f["feature"].as_str().unwrap()).collect();
     assert_eq!(failing, ["OnPart", "SkP", "Extrude1"], "{reply}");
     assert!(reply["failing"].as_array().unwrap().iter().all(|f| f["error"].as_str().is_some_and(|e| !e.is_empty())), "{reply}");
+}
+
+/// `component.delete` takes a list: the components go together with one evaluation of the design,
+/// as one does, and leave it as deleting them one at a time does; one undo brings them all back.
+/// A call for each evaluated a large design again every time. A list with an entry that can't go
+/// deletes nothing.
+#[test]
+fn component_delete_takes_a_list_and_evaluates_the_design_once() {
+    // Four parts with a box each, the last one inside the third.
+    let design = || {
+        let mut s = Session::default();
+        let mut parts = Vec::new();
+        for i in 0..4 {
+            if i < 3 {
+                run(&mut s, "component.activate", json!({"component": 0}));
+            }
+            parts.push(run(&mut s, "component.create", json!({"name": format!("Part {i}")}))["component"].as_u64().unwrap());
+            run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [i * 10, 0, 0]}));
+        }
+        run(&mut s, "component.activate", json!({"component": 0}));
+        (s, parts)
+    };
+    let (mut one, parts) = design();
+    let before = one.evaluation_count();
+    run(&mut one, "component.delete", json!({"component": parts[0]}));
+    let for_one = one.evaluation_count() - before;
+
+    let (mut together, parts) = design();
+    let (whole, undo) = (together.doc.clone(), together.undo.len());
+    for refused in [json!({"components": [parts[0], "Nope"]}), json!({"components": [parts[0], 0]}), json!({"components": []})] {
+        assert!(together.execute("component.delete", &refused).is_err(), "{refused}");
+        assert!(*together.doc == *whole && together.undo.len() == undo, "{refused}: a refused delete changes nothing");
+    }
+    let before = together.evaluation_count();
+    let reply = run(&mut together, "component.delete", json!({"components": [parts[0], "Part 2", parts[3], parts[0]]}));
+    assert_eq!(together.evaluation_count() - before, for_one, "three components, one evaluation");
+    let mut deleted: Vec<u64> = reply["deleted"].as_array().unwrap().iter().filter_map(Value::as_u64).collect();
+    deleted.sort_unstable();
+    assert_eq!(deleted, [parts[0], parts[2], parts[3]], "{reply}");
+    assert_eq!(reply["features"].as_array().map(Vec::len), Some(3), "{reply}");
+
+    let (mut apart, parts) = design();
+    for c in [parts[0], parts[2]] {
+        run(&mut apart, "component.delete", json!({"component": c}));
+    }
+    assert!(*together.doc == *apart.doc, "the same design as deleting them one at a time");
+    assert_eq!(together.undo.len(), undo + 1, "one undo step");
+    run(&mut together, "edit.undo", json!({}));
+    assert!(*together.doc == *whole, "one undo brings them all back");
 }
 
 /// #24529: deleting a component takes the timeline folders it leaves empty, a folder holding
@@ -2436,6 +2539,104 @@ fn counted_body_names_after_the_marker_stay_in_a_design_saved_before_pinning() {
     assert!(s.doc.features.iter().all(|f| s.model.result(f.id).is_some_and(|r| r.error.is_none())));
 }
 
+/// Four plates 100 apart, a joined pattern of the first, then six holes in the third; `skip` leaves
+/// a copy out. The design as a file from before #36370 has it: no mark that the pattern stores its
+/// names by place.
+fn joined_plates_without_the_mark(skip: Value) -> (Session, solidcraft_doc::Document) {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 5, "corner": [0, 0, 0], "name": "PlateBox", "body_name": "Plate"}));
+    let row = json!({"features": ["PlateBox"], "dir1": [1, 0, 0], "count1": 4, "spacing1": 100, "join": true, "skip": skip, "name": "Row"});
+    run(&mut s, "solid.pattern.rectangular", row);
+    let third = s.model.state().bodies[2].name.clone();
+    let x = if s.model.state().bodies.len() == 4 { 200 } else { 300 };
+    for i in 0..6 {
+        let hole =
+            json!({"base": [x + 5 + 5 * i, 20, -1], "radius": 1, "height": 10, "operation": "cut", "targets": [third], "name": format!("Hole{i}")});
+        run(&mut s, "solid.cylinder", hole);
+    }
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    let mut doc = (*s.doc).clone();
+    assert!(doc.find_feature("Row").is_some_and(|f| f.pattern_names_by_place));
+    for f in &mut doc.features {
+        f.pattern_names_by_place = false;
+    }
+    (s, doc)
+}
+
+fn opened_with_marker(doc: &solidcraft_doc::Document, marker: usize) -> Session {
+    let mut doc = doc.clone();
+    doc.marker = Some(marker);
+    Session::opened_at(solidcraft_doc::Document::from_json(&doc.to_json()).unwrap(), None, None)
+}
+
+/// Every body's name and volume, in the order the model holds them.
+fn names_and_volumes(s: &mut Session) -> Vec<(String, i64)> {
+    let m = run(s, "inspect.measure", json!({}));
+    let of = |b: &Value| (b["name"].as_str().unwrap().to_string(), (b["volume_mm3"].as_f64().unwrap() * 1000.0).round() as i64);
+    m["bodies"].as_array().unwrap().iter().map(of).collect()
+}
+
+/// #38967: a rolled-back design with a joined pattern from before its names were marked as stored
+/// by place is marked as it opens, and nothing past the marker is evaluated for that. Rolled to
+/// the end, every body has the name and the volume it had when the design was saved.
+#[test]
+fn marking_a_joined_patterns_names_as_a_design_opens_evaluates_nothing_past_the_marker() {
+    for skip in [json!([]), json!([2])] {
+        let (mut whole, doc) = joined_plates_without_the_mark(skip.clone());
+        let cached = |s: &Session| s.model.cache.lock().map(|c| c.len()).unwrap_or(0);
+        let mut marked = doc.clone();
+        for f in marked.features.iter_mut().filter(|f| f.name == "Row") {
+            f.pattern_names_by_place = true;
+        }
+        let nothing_pinned = cached(&opened_with_marker(&marked, 2));
+        let mut s = opened_with_marker(&doc, 2);
+        let built = cached(&s).saturating_sub(nothing_pinned);
+        assert!(built < 6, "skip {skip}: {built} results built past the marker");
+        assert!(s.doc.find_feature("Row").is_some_and(|f| f.pattern_names_by_place), "skip {skip}");
+        assert_eq!(s.doc.marker, Some(2));
+        assert!(!s.is_dirty());
+
+        run(&mut s, "timeline.roll_to", json!({"position": "end"}));
+        assert_eq!(names_and_volumes(&mut s), names_and_volumes(&mut whole), "skip {skip}");
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "skip {skip}: {:?}", s.model.results);
+    }
+}
+
+/// The names past the marker are still pinned as the design opens when they need it: those of a
+/// body whose name is missing, and those of a joined pattern without the mark, beside another one
+/// before the marker (#38967).
+#[test]
+fn opening_a_rolled_back_design_still_pins_the_names_that_need_it() {
+    let (mut s, _) = joined_plates_without_the_mark(json!([2]));
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 5, "corner": [0, 100, 0], "name": "SmallBox", "body_name": "Small"}));
+    let row = json!({"features": ["SmallBox"], "dir1": [1, 0, 0], "count1": 4, "spacing1": 50, "join": true, "skip": [2], "name": "SmallRow"});
+    run(&mut s, "solid.pattern.rectangular", row);
+    let names = |s: &Session, f: &str| s.doc.find_feature(f).map(|f| (f.body_names.clone(), f.pattern_names_by_place)).unwrap();
+    let small_row = names(&s, "SmallRow");
+    assert!(small_row.1, "{small_row:?}");
+
+    let mut unmarked = (*s.doc).clone();
+    for f in &mut unmarked.features {
+        f.pattern_names_by_place = false;
+    }
+    let opened = opened_with_marker(&unmarked, 2);
+    assert!(names(&opened, "Row").1);
+    assert_eq!(names(&opened, "SmallRow"), small_row);
+
+    let mut unnamed = (*s.doc).clone();
+    for f in &mut unnamed.features {
+        f.pattern_names_by_place &= f.name != "Row";
+        if f.name == "SmallBox" {
+            f.body_names.clear();
+        }
+    }
+    let opened = opened_with_marker(&unnamed, 2);
+    let small = names(&opened, "SmallBox");
+    assert!(names(&opened, "Row").1 && small.0.iter().any(|n| !n.is_empty()), "{small:?}");
+    assert_eq!(small, names(&opened_with_marker(&unnamed, unnamed.features.len()), "SmallBox"));
+    assert_eq!(opened.doc.marker, Some(2));
+}
+
 /// Pinning reads each feature's bodies once and keeps them with the state it read them from;
 /// the names it pins and reserves, and the fingerprints it leaves, are those of reading every
 /// feature's bodies again: random boxes (named and counted), moves, suppressions, deletions,
@@ -2550,11 +2751,13 @@ fn edit_takes_dotted_keys_and_numbers_for_expressions() {
     for (set, says) in [
         (json!({"plane.distance": "1", "plane": {"distance": "2"}}), "given twice"),
         (json!({"plane.wobble": "1"}), "unknown field `plane.wobble`"),
-        (json!({"plane.distance.x": "1"}), "invalid feature"),
-        (json!({"plane.base.name": 5}), "invalid feature"),
+        (json!({"plane.distance.x": "1"}), "set.plane.distance"),
+        (json!({"plane.base.name": 5}), "set.plane.base"),
+        // The number beside it is fine as given.
+        (json!({"plane": {"distance": 7, "base": {"name": 5}}}), "set.plane.base"),
     ] {
         let e = s.execute("timeline.edit", &json!({"feature": "S", "set": set})).unwrap_err().to_string();
-        assert!(e.contains(says), "{set}: {e}");
+        assert!(e.contains(says) && (!says.starts_with("set.") || e.contains("invalid feature")), "{set}: {e}");
     }
     assert_eq!(*s.doc, before);
 }
@@ -3675,6 +3878,63 @@ fn redefining_an_edge_flange_after_its_edges_moved_finds_them_where_they_are() {
     );
     let want = volume(&mut s);
     assert!((got - want).abs() < 1e-6 * want, "{got} vs {want}");
+}
+
+/// An Edge Flange's saved points sent again by `timeline.edit` after an earlier change mean the edges
+/// the flange is on, as they do for its window (#31498). On a 100 × 60 base flange, a lip on the far
+/// edge picked at (70, 60): with the sketch then 70 wide and 80 deep, that point lies on the right
+/// edge. The lip stays on the far edge. It moved to the right edge, and where no edge lay at the
+/// saved point the edit was refused ("pick a free edge of the sheet").
+#[test]
+fn editing_an_edge_flange_with_its_saved_points_keeps_it_on_its_edge() {
+    let base = |width: &str, depth: &str| {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane":"XY","name":"Base"}));
+        run(&mut s, "parameters.add", json!({"name":"W","expression":width}));
+        run(&mut s, "parameters.add", json!({"name":"D","expression":depth}));
+        run(
+            &mut s,
+            "sketch.draw.dimensioned",
+            json!({"command":"sketch.rectangle.two_point","params":{"p0":[0,0],"p1":[100,60]},"dimensions":{"width":"W","height":"D"}}),
+        );
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sheet.flange", json!({"sketch":"Base","body_name":"Panel"}));
+        s
+    };
+    let lip = |s: &mut Session, at: Value| {
+        run(s, "sheet.flange", json!({"edges":[at],"height":10,"angle":"90 deg","body":"Panel","name":"Lip"}));
+    };
+    let shape = |s: &mut Session| {
+        let body = run(s, "inspect.measure", json!({}))["bodies"][0].clone();
+        (body["volume_mm3"].as_f64().unwrap(), body["bbox"].clone())
+    };
+    for (width, depth) in [("70", "80"), ("100", "80")] {
+        let mut s = base("100", "60");
+        lip(&mut s, json!([70, 60, 2]));
+        run(&mut s, "parameters.change", json!({"name":"W","expression":width}));
+        run(&mut s, "parameters.change", json!({"name":"D","expression":depth}));
+        let names = s.doc.find_feature("Lip").unwrap().edge_names.clone();
+        let before = shape(&mut s);
+        // Alone, and with a new height, as a script re-sends the definition it read.
+        run(&mut s, "timeline.edit", json!({"feature":"Lip","set":{"edges":[{"point":[70,60,2]}]}}));
+        assert_eq!(s.doc.find_feature("Lip").unwrap().edge_names, names, "{width} x {depth}");
+        assert_eq!(shape(&mut s), before, "{width} x {depth}");
+        run(&mut s, "timeline.edit", json!({"feature":"Lip","set":{"edges":[{"point":[70,60,2]}],"height":"12 mm"}}));
+        assert_eq!(s.doc.find_feature("Lip").unwrap().edge_names, names, "{width} x {depth}");
+        // The same as a lip made 12 high on the far edge where it is now.
+        let mut fresh = base(width, depth);
+        lip(&mut fresh, json!([35, depth.parse::<f64>().unwrap(), 2]));
+        run(&mut fresh, "timeline.edit", json!({"feature":"Lip","set":{"height":"12 mm"}}));
+        let (got, want) = (shape(&mut s), shape(&mut fresh));
+        assert!((got.0 - want.0).abs() < 1e-6 * want.0, "{got:?} vs {want:?}");
+        assert_eq!(got.1, want.1, "{width} x {depth}");
+    }
+    // A point the edit moved is its own pick: the right edge.
+    let mut s = base("100", "60");
+    lip(&mut s, json!([70, 60, 2]));
+    let names = s.doc.find_feature("Lip").unwrap().edge_names.clone();
+    run(&mut s, "timeline.edit", json!({"feature":"Lip","set":{"edges":[{"point":[100,30,2]}]}}));
+    assert_ne!(s.doc.find_feature("Lip").unwrap().edge_names, names);
 }
 
 /// A name follows the material it was given to, not the order of the input list: deleting one of two
@@ -6863,6 +7123,171 @@ fn going_back_to_a_checkpoint_never_gives_an_id_twice() {
     }
 }
 
+/// A design gone back to has its own file again, not the one of the design opened since: a save
+/// wrote it over that design's file (#42257).
+#[test]
+fn a_design_gone_back_to_saves_to_its_own_file() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-checkpoint-file-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = |name: &str| dir.join(name).to_string_lossy().to_string();
+    let boxed =
+        |s: &mut Session, name: &str| run(s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "operation": "new", "body_name": name}));
+    let bodies = |s: &Session| s.model.state().bodies.iter().map(|b| b.name.clone()).collect::<Vec<_>>();
+    let on_disk = |name: &str| {
+        let mut s = Session::default();
+        run(&mut s, "doc.open", json!({"path": file(name)}));
+        bodies(&s)
+    };
+    // A design saved elsewhere, with work an earlier run left to recover.
+    let recovery = dir.join("recovery");
+    let mut lost = Session::default();
+    boxed(&mut lost, "C");
+    run(&mut lost, "file.save_as", json!({"path": file("recovered.sc")}));
+    boxed(&mut lost, "C unsaved");
+    let mut saver = crate::recovery::Autosaver::new(&recovery, std::time::Duration::ZERO).unwrap();
+    assert!(saver.save(&lost).unwrap());
+    drop(saver);
+    let entry = crate::recovery::orphans(&recovery).pop().unwrap().id;
+
+    for (case, other) in [("new", "new.sc"), ("open", "other.sc"), ("recover", "recovered.sc")] {
+        let mut s = Session::default();
+        boxed(&mut s, "A");
+        run(&mut s, "file.save_as", json!({"path": file("a.sc")}));
+        let checkpoint = run(&mut s, "edit.checkpoint", json!({}))["checkpoint"].clone();
+        // The same design saved elsewhere after the checkpoint: that is its file from then on.
+        run(&mut s, "file.save_as", json!({"path": file("a2.sc")}));
+        let as_saved = run(&mut s, "edit.checkpoint", json!({}))["checkpoint"].clone();
+        match case {
+            "new" => {
+                run(&mut s, "file.new", json!({}));
+                boxed(&mut s, "B");
+                run(&mut s, "file.save_as", json!({"path": file(other)}));
+            }
+            "open" => {
+                std::fs::copy(file("new.sc"), file(other)).unwrap();
+                run(&mut s, "doc.open", json!({"path": file(other), "read_only": true}));
+            }
+            _ => drop(run(&mut s, "doc.recover", json!({"dir": recovery, "id": entry}))),
+        }
+        let held = on_disk(other);
+        let before = bodies(&s);
+        // Both ways between the two designs: each keeps its own file.
+        let there = run(&mut s, "edit.checkpoint", json!({}))["checkpoint"].clone();
+        run(&mut s, "edit.restore_checkpoint", json!({"checkpoint": as_saved, "keep": true}));
+        assert_eq!((s.path.clone(), s.read_only, s.is_dirty()), (Some(file("a2.sc")), false, false), "{case}");
+        run(&mut s, "edit.restore_checkpoint", json!({"checkpoint": there, "keep": true}));
+        assert_eq!((bodies(&s), s.path.clone(), s.read_only), (before, Some(file(other)), case == "open"), "{case}");
+        run(&mut s, "edit.restore_checkpoint", json!({"checkpoint": checkpoint}));
+        assert_eq!(bodies(&s), ["A"], "{case}");
+        boxed(&mut s, "A later");
+        assert!(s.is_dirty(), "{case}");
+        run(&mut s, "file.save", json!({}));
+        assert_eq!(on_disk(other), held, "{case}: the other design's file is as it was");
+        assert_eq!(on_disk("a2.sc"), ["A", "A later"], "{case}");
+        assert_eq!(on_disk("a.sc"), ["A"], "{case}");
+    }
+
+    // The same design, never left: the file it was saved to after the checkpoint stays its file.
+    let mut s = Session::default();
+    boxed(&mut s, "A");
+    run(&mut s, "file.save_as", json!({"path": file("a.sc")}));
+    let checkpoint = run(&mut s, "edit.checkpoint", json!({}))["checkpoint"].clone();
+    run(&mut s, "file.save_as", json!({"path": file("a2.sc")}));
+    run(&mut s, "edit.restore_checkpoint", json!({"checkpoint": checkpoint, "keep": true}));
+    assert_eq!(s.path, Some(file("a2.sc")));
+    // Reverted, changed and saved since: it still saves to its file without a warning about it.
+    run(&mut s, "file.revert_saved", json!({}));
+    boxed(&mut s, "A more");
+    run(&mut s, "file.save", json!({}));
+    run(&mut s, "edit.restore_checkpoint", json!({"checkpoint": checkpoint}));
+    assert!(s.is_dirty(), "its file holds the box made since");
+    run(&mut s, "file.save", json!({}));
+    assert_eq!(on_disk("a2.sc"), ["A"]);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Cancelled, going back to a checkpoint of another design changes nothing: the design that is
+/// open keeps its file, its unsaved work and its undo steps, and the checkpoint can still be used.
+/// It had the other design's file and steps, so a save wrote over that file (#42257).
+#[test]
+fn a_cancelled_way_back_leaves_the_open_design_its_file() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-cancelled-restore-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = |name: &str| dir.join(name).to_string_lossy().to_string();
+    let boxed =
+        |s: &mut Session, name: &str| run(s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "operation": "new", "body_name": name}));
+    let on_disk = |name: &str| {
+        let mut s = Session::default();
+        run(&mut s, "doc.open", json!({"path": file(name)}));
+        s.model.state().bodies.iter().map(|b| b.name.clone()).collect::<Vec<_>>()
+    };
+    for keep in [true, false] {
+        let mut s = Session::default();
+        boxed(&mut s, "A");
+        run(&mut s, "file.save_as", json!({"path": file("a.sc"), "linked_bodies": false}));
+        let checkpoint = run(&mut s, "edit.checkpoint", json!({}))["checkpoint"].clone();
+        let back = json!({"checkpoint": checkpoint, "keep": keep});
+        run(&mut s, "file.new", json!({}));
+        boxed(&mut s, "B");
+        run(&mut s, "file.save_as", json!({"path": file("b.sc")}));
+        boxed(&mut s, "B unsaved");
+        let before = (s.document_id.clone(), s.doc.clone(), s.undo.len(), s.redo.len());
+
+        let progress = std::sync::Arc::new(solidcraft_doc::progress::Progress::default());
+        progress.cancel();
+        let r = solidcraft_doc::progress::watch(progress, || s.execute("edit.restore_checkpoint", &back));
+        assert!(matches!(r, Err(EngineError::Cancelled(_))), "{r:?}");
+        assert_eq!((s.document_id.clone(), s.doc.clone(), s.undo.len(), s.redo.len()), before, "keep {keep}");
+        assert_eq!((s.path.clone(), s.linked_bodies, s.is_dirty()), (Some(file("b.sc")), true, true), "keep {keep}");
+        run(&mut s, "edit.undo", json!({}));
+        assert!(*s.doc == *s.saved, "keep {keep}: undo takes back this design's last box");
+        run(&mut s, "edit.redo", json!({}));
+        run(&mut s, "file.save", json!({}));
+        assert_eq!((on_disk("a.sc"), on_disk("b.sc")), (vec!["A".into()], vec!["B".into(), "B unsaved".into()]), "keep {keep}");
+
+        run(&mut s, "edit.restore_checkpoint", back);
+        assert_eq!((s.path.clone(), s.linked_bodies), (Some(file("a.sc")), false), "keep {keep}: as it was last saved");
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// So does its open Form or mode, and it gets none of the other design's.
+#[test]
+fn a_cancelled_way_back_leaves_the_open_design_its_form_and_mode() {
+    let boxed =
+        |s: &mut Session, name: &str| run(s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "operation": "new", "body_name": name}));
+    let mut wrong = Vec::new();
+    for (opens, in_b) in [("form.prototype.create", true), ("form.prototype.create", false), ("assemble.begin", true), ("assemble.begin", false)] {
+        let mut s = Session::default();
+        boxed(&mut s, "A");
+        if !in_b {
+            run(&mut s, opens, json!({}));
+        }
+        let checkpoint = run(&mut s, "edit.checkpoint", json!({}))["checkpoint"].clone();
+        run(&mut s, "file.new", json!({}));
+        boxed(&mut s, "B");
+        if in_b {
+            run(&mut s, opens, json!({}));
+        }
+        let open = |s: &Session| (s.form_replay_revision(), s.mode.as_ref().map(|m| m.document_id.clone()), s.model.state().bodies.len());
+        let before = open(&s);
+        assert_eq!(before.0.is_some() || before.1.is_some(), in_b, "{opens}");
+        let progress = std::sync::Arc::new(solidcraft_doc::progress::Progress::default());
+        progress.cancel();
+        let back = json!({"checkpoint": checkpoint});
+        let r = solidcraft_doc::progress::watch(progress, || s.execute("edit.restore_checkpoint", &back));
+        assert!(matches!(r, Err(EngineError::Cancelled(_))), "{r:?}");
+        if open(&s) != before {
+            wrong.push(format!("{opens}, open in B: {in_b}: {:?} instead of {before:?}", open(&s)));
+        }
+        run(&mut s, "edit.restore_checkpoint", back);
+        assert_eq!(s.form_replay_revision().is_some() || s.mode.is_some(), !in_b, "{opens}: A as it was at the checkpoint");
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 #[test]
 fn redefining_a_ruled_surface_keeps_the_handles_of_its_far_edge() {
     // A sheet lofted straight between two curves, its left side the line from (0, 0, 0) to
@@ -7119,6 +7544,31 @@ fn inspecting_a_linked_designs_feature_leaves_out_its_face_names_and_threads() {
     // timeline.edit's unknown-field message does not offer them as fields to set.
     let e = s.execute("timeline.edit", &json!({"feature": id, "set": {"bogus": 1}})).unwrap_err().to_string();
     assert!(e.contains("unknown field `bogus`") && !e.contains("link_faces") && !e.contains("link_threads"), "{e}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Every edit copies the design for its undo step and compares the two. A linked design's face
+/// names are shared by those copies, not copied and compared name by name: a sketch line in a
+/// design of large linked parts took its time from their face count (#37069).
+#[test]
+fn a_sketch_edit_shares_a_linked_designs_face_names() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-share-link-faces-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("Plate.sc");
+    let mut part = Session::default();
+    run(&mut part, "solid.box", json!({"length": 20, "width": 20, "height": 10, "body_name": "Plate"}));
+    run(&mut part, "file.save", json!({"path": path.to_string_lossy()}));
+
+    let mut s = Session::default();
+    run(&mut s, "component.insert_design", json!({"path": path.to_string_lossy(), "name": "Plate"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    let before = s.doc.clone();
+    run(&mut s, "sketch.line", json!({"points": [[30, 0], [40, 0]]}));
+    assert!(!Arc::ptr_eq(&before, &s.doc), "the line is a new design");
+    let names = |doc: &solidcraft_doc::Document| doc.find_feature("Plate").unwrap().link_faces.clone();
+    assert_eq!(names(&s.doc).iter().map(Vec::len).sum::<usize>(), 6, "one name for each face of the box");
+    assert!(Arc::ptr_eq(&names(&before), &names(&s.doc)), "both designs hold the same names");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -7479,6 +7929,74 @@ fn a_new_body_takes_nothing_recorded_for_a_deleted_body() {
     }
 }
 
+/// The same for the piece a join leaves apart (`Body1 (1)`, whose name no feature stores until it
+/// is renamed): joined again, the block starts shown and without the old one's records (#40991).
+#[test]
+fn a_new_piece_of_a_join_takes_nothing_recorded_for_a_deleted_one() {
+    let bar = json!({"length": 20, "width": 10, "height": 10, "operation": "new", "name": "Bar", "body_name": "Body1"});
+    let block = json!({"length": 8, "width": 10, "height": 10, "corner": [20, 10, 0], "operation": "join", "name": "Second", "targets": ["Body1"]});
+    for (command, renamed) in [("timeline.delete", false), ("timeline.delete", true), ("component.delete", false), ("component.delete", true)] {
+        let mut s = Session::default();
+        let component = run(&mut s, "component.create", json!({"name": "K"}))["component"].clone();
+        if command == "timeline.delete" {
+            run(&mut s, "component.activate", json!({"component": 0}));
+        }
+        run(&mut s, "solid.box", bar.clone());
+        run(&mut s, "solid.box", block.clone());
+        let piece = if renamed { "Stopper" } else { "Body1 (1)" };
+        if renamed {
+            run(&mut s, "body.rename", json!({"body": "Body1 (1)", "name": piece}));
+        }
+        run(&mut s, "material.assign", json!({"bodies": [piece], "material": "Steel"}));
+        run(&mut s, "body.collision", json!({"body": piece, "shape": "box"}));
+        run(&mut s, "body.mass", json!({"body": piece, "include": false}));
+        run(&mut s, "config.row", json!({"name": "a"}));
+        run(&mut s, "config.column", json!({"material": piece}));
+        run(&mut s, "browser.visibility", json!({"items": [piece], "visible": false}));
+        let records = |s: &Session| {
+            let d = &s.doc;
+            (d.materials.len(), d.collision_shapes.len(), d.massless_bodies.len(), d.configs.columns.len(), s.visibility.hidden_bodies.len())
+        };
+        assert_eq!(records(&s), (1, 1, 1, 1, 1), "{command} {piece}");
+        match command {
+            "timeline.delete" => run(&mut s, command, json!({"features": ["Second"]})),
+            _ => run(&mut s, command, json!({"component": component})),
+        };
+        assert_eq!(records(&s), (0, 0, 0, 0, 0), "{command} {piece}");
+        if command == "component.delete" {
+            run(&mut s, "component.activate", json!({"component": 0}));
+            run(&mut s, "solid.box", bar.clone());
+        }
+        run(&mut s, "solid.box", block.clone());
+        assert_eq!(s.model.state().bodies.iter().map(|b| b.name.as_str()).collect::<Vec<_>>(), ["Body1", "Body1 (1)"], "{command} {piece}");
+        assert!(s.body_visible("Body1 (1)"), "{command} {piece}");
+    }
+}
+
+/// A piece of a join renamed to the old name of a used-up body keeps its material when that body
+/// is deleted (#40991).
+#[test]
+fn a_renamed_piece_of_a_join_keeps_its_material_when_an_older_body_of_its_name_is_deleted() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 10, "operation": "new", "name": "Bar", "body_name": "Body1"}));
+    run(
+        &mut s,
+        "solid.box",
+        json!({"length": 2, "width": 2, "height": 2, "corner": [10, 4, 8], "operation": "new", "name": "T", "body_name": "Stopper"}),
+    );
+    run(&mut s, "solid.combine", json!({"target": "Body1", "tools": ["Stopper"], "operation": "cut", "name": "Comb"}));
+    run(
+        &mut s,
+        "solid.box",
+        json!({"length": 8, "width": 10, "height": 10, "corner": [20, 10, 0], "operation": "join", "name": "Second", "targets": ["Body1"]}),
+    );
+    run(&mut s, "body.rename", json!({"body": "Body1 (1)", "name": "Stopper"}));
+    run(&mut s, "material.assign", json!({"bodies": ["Stopper"], "material": "Steel"}));
+    run(&mut s, "timeline.delete", json!({"features": ["Comb", "T"]}));
+    assert_eq!(s.model.state().bodies.iter().map(|b| b.name.as_str()).collect::<Vec<_>>(), ["Body1", "Stopper"]);
+    assert_eq!(s.doc.materials.get("Stopper").map(String::as_str), Some("Steel"));
+}
+
 /// A comment and a favourite belong to the parameter, not to its name: they go when the feature
 /// or sketch that had it is deleted, so the next `d1` starts plain. Undo brings them back.
 #[test]
@@ -7516,6 +8034,37 @@ fn a_new_parameter_takes_no_comment_or_favorite_from_a_deleted_one() {
     run(&mut s, "timeline.delete", json!({"features": ["Old"]}));
     dimensioned(&mut s, "New");
     assert_eq!(marks(&first(&mut s)), ("d1".into(), String::new(), false), "sketch dimension");
+}
+
+/// Making a component activates it, and Undo takes that back: the component being worked in is
+/// the one it was before the step, not the top of the design. Redo makes the new one active again.
+#[test]
+fn undoing_and_redoing_a_new_component_keep_the_component_being_worked_in() {
+    let active = |s: &Session| (s.active_component, s.active_occurrence_path.clone());
+    let mut s = Session::default();
+    let root = active(&s);
+    run(&mut s, "component.create", json!({"name": "Frame"}));
+    let frame = active(&s);
+    assert_ne!(frame, root, "a new component is active");
+    run(&mut s, "component.create", json!({"name": "Pin"}));
+    let pin = active(&s);
+    assert_ne!(pin, frame, "the nested component is active");
+
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(active(&s), frame, "Undo of Pin goes back into Frame, where Pin was made");
+    run(&mut s, "edit.redo", json!({}));
+    assert_eq!(active(&s), pin, "Redo of Pin makes it active again");
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(active(&s), root, "Undo of Frame goes back to the top of the design");
+    run(&mut s, "edit.redo", json!({}));
+    assert_eq!(active(&s), frame, "Redo of Frame makes it active again");
+
+    // Whoever moved to another component since is not moved back by the step.
+    run(&mut s, "component.create", json!({"name": "Pin"}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(active(&s), root, "the component chosen after the step stays");
 }
 
 #[test]
@@ -7702,4 +8251,53 @@ fn editing_a_chamfers_angle_beside_its_second_distance_is_refused_not_ignored() 
     // And both at once in one edit is refused the same way.
     let error = s.execute("timeline.edit", &json!({"feature": "Ch", "set": {"distance2": "1"}})).unwrap_err().to_string();
     assert!(error.contains("not both"), "{error}");
+}
+
+#[test]
+fn timeline_edit_names_the_refused_field_and_points_to_redefine() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 20, "center": [0, 0, 10], "name": "Block"}));
+    run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": 8, "name": "PLAN_PAROI_INT"}));
+    run(&mut s, "solid.hole", json!({"position": [0, 0, 20], "diameter": 4, "depth": 10, "name": "TROUS_D4_x6"}));
+    let before = (*s.doc).clone();
+
+    let err = s
+        .execute("timeline.edit", &json!({"feature": "TROUS_D4_x6", "set": {"to": {"plane": "PLAN_PAROI_INT"}, "depth": null}}))
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("set.to") && err.contains("timeline.redefine") && err.contains("array of length 3"), "{err}");
+    assert_eq!(*s.doc, before);
+
+    let dotted_err = s.execute("timeline.edit", &json!({"feature": "TROUS_D4_x6", "set": {"to.plane": "PLAN_PAROI_INT"}})).unwrap_err().to_string();
+    assert!(dotted_err.contains("set.to") && dotted_err.contains("timeline.redefine"), "{dotted_err}");
+    assert_eq!(*s.doc, before);
+
+    // A number for an expression is fine as given: beside the refused field it is not the one named.
+    for set in [
+        json!({"diameter": 5, "to": {"plane": "PLAN_PAROI_INT"}}),
+        json!({"hole": {"type": "counterbore", "cb_diameter": 8, "cb_depth": 4}, "to": 1}),
+    ] {
+        let err = s.execute("timeline.edit", &json!({"feature": "TROUS_D4_x6", "set": set})).unwrap_err().to_string();
+        assert!(err.contains("`set.to`:") && err.contains("timeline.redefine"), "{set}: {err}");
+        assert_eq!(*s.doc, before);
+    }
+
+    // Switching a tagged nested object with a malformed sibling names `set.hole`, not `set.hole.type`.
+    let variant_err = s
+        .execute("timeline.edit", &json!({"feature": "TROUS_D4_x6", "set": {"hole": {"type": "counterbore", "cb_diameter": {}, "cb_depth": "4"}}}))
+        .unwrap_err()
+        .to_string();
+    assert!(variant_err.contains("`set.hole`:") && variant_err.contains("timeline.redefine"), "{variant_err}");
+    assert_eq!(*s.doc, before);
+
+    // Valid stored-form edits and `timeline.redefine` with `solid.hole`'s `to: {plane}` both succeed.
+    run(&mut s, "timeline.edit", json!({"feature": "TROUS_D4_x6", "set": {"depth": "12"}}));
+    assert_eq!(run(&mut s, "timeline.inspect", json!({"feature": "TROUS_D4_x6"}))["definition"]["depth"], json!("12"));
+    run(
+        &mut s,
+        "timeline.redefine",
+        json!({"feature": "TROUS_D4_x6", "command": "solid.hole", "params": {"position": [0, 0, 20], "diameter": 4, "to": {"plane": "PLAN_PAROI_INT"}}}),
+    );
+    let def = run(&mut s, "timeline.inspect", json!({"feature": "TROUS_D4_x6"}))["definition"].clone();
+    assert!(def["to_ref"].is_object(), "{def}");
 }

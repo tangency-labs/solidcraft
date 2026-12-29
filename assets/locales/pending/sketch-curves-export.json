@@ -1,0 +1,58 @@
+{
+  "en": {
+    "file_menu.iges_options": "IGES options…",
+    "iges_export.button": "Export IGES…",
+    "iges_export.title": "Export IGES",
+    "step_export.sketch_curves_help": "Also writes the curves of every visible sketch, one named group for each sketch, with SolidCraft's writer. Construction curves are left out, and a curve that is not exact is listed in Messages.",
+    "ui.exportSketchCurves": "Export STEP or IGES…"
+  },
+  "de": {
+    "file_menu.iges_options": "IGES-Optionen…",
+    "iges_export.button": "Als IGES exportieren…",
+    "iges_export.title": "Als IGES exportieren",
+    "step_export.sketch_curves_help": "SolidCraft schreibt auch die Kurven aller sichtbaren Skizzen, je Skizze eine benannte Gruppe. Konstruktionskurven bleiben weg, und eine nicht exakte Kurve steht unter „Meldungen“.",
+    "ui.exportSketchCurves": "Als STEP oder IGES exportieren…"
+  },
+  "ar": {
+    "file_menu.iges_options": "خيارات IGES…",
+    "iges_export.button": "تصدير IGES…",
+    "iges_export.title": "تصدير IGES",
+    "step_export.sketch_curves_help": "يكتب أيضًا منحنيات كل رسم ظاهر بأداة الكتابة الخاصة بـ SolidCraft، مع مجموعة مسماة لكل رسم. تُترك المنحنيات المساعدة، ويُدرج كل منحنى غير دقيق في «الرسائل».",
+    "ui.exportSketchCurves": "تصدير STEP أو IGES…"
+  },
+  "he": {
+    "file_menu.iges_options": "אפשרויות IGES…",
+    "iges_export.button": "ייצוא IGES…",
+    "iges_export.title": "ייצוא IGES",
+    "step_export.sketch_curves_help": "SolidCraft כותב גם את העקומות של כל סקיצה גלויה, קבוצה אחת בעלת שם לכל סקיצה. עקומות עזר אינן נכתבות, ועקומה שאינה מדויקת מופיעה ב„הודעות”.",
+    "ui.exportSketchCurves": "ייצוא STEP או IGES…"
+  },
+  "ja": {
+    "file_menu.iges_options": "IGES オプション…",
+    "iges_export.button": "IGES をエクスポート…",
+    "iges_export.title": "IGES をエクスポート",
+    "step_export.sketch_curves_help": "表示中のすべてのスケッチの曲線も SolidCraft で書き出します。スケッチごとに名前付きのグループになります。コンストラクション曲線は省かれ、正確に表せない曲線は「メッセージ」に表示されます。",
+    "ui.exportSketchCurves": "STEP または IGES をエクスポート…"
+  },
+  "ko": {
+    "file_menu.iges_options": "IGES 옵션…",
+    "iges_export.button": "IGES 내보내기…",
+    "iges_export.title": "IGES 내보내기",
+    "step_export.sketch_curves_help": "표시된 모든 스케치의 곡선도 SolidCraft에서 씁니다. 스케치마다 이름이 있는 그룹 하나가 됩니다. 구성선은 제외되며, 정확하지 않은 곡선은 메시지에 표시됩니다.",
+    "ui.exportSketchCurves": "STEP 또는 IGES 내보내기…"
+  },
+  "vi": {
+    "file_menu.iges_options": "Tùy chọn IGES…",
+    "iges_export.button": "Xuất IGES…",
+    "iges_export.title": "Xuất IGES",
+    "step_export.sketch_curves_help": "SolidCraft cũng ghi các đường cong của mọi bản phác thảo đang hiện, mỗi bản phác thảo là một nhóm có tên. Đường dựng hình được bỏ qua, và đường cong không chính xác được liệt kê trong Thông báo.",
+    "ui.exportSketchCurves": "Xuất STEP hoặc IGES…"
+  },
+  "zh": {
+    "file_menu.iges_options": "IGES 选项…",
+    "iges_export.button": "导出 IGES…",
+    "iges_export.title": "导出 IGES",
+    "step_export.sketch_curves_help": "同时由 SolidCraft 的写入器写出所有可见草图的曲线，每个草图为一个命名组。构造曲线不会写入，不精确的曲线会列在“消息”中。",
+    "ui.exportSketchCurves": "导出 STEP 或 IGES…"
+  }
+}

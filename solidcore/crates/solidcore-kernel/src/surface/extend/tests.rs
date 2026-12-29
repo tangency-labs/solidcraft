@@ -2014,6 +2014,64 @@ fn a_round_continues_along_its_spine_by_a_span_of_its_definition() {
     assert!(again <= out.bound(), "{again} vs {}", out.bound());
 }
 
+/// solidcraft#40953: the first ask is made at the speed the net leaves its side with, so a short
+/// way on inside the round's own edge costs no span past that edge's end. The first ask was the
+/// source's whole range, which made and proved the edge once more past its end whatever the
+/// distance: a long round's shell took 19 s for 0.6 s.
+#[test]
+fn a_short_way_along_the_spine_makes_no_span_past_its_end() {
+    use crate::kernel::CancelToken;
+    use crate::nurbs::b_spline_surface::SurfParamType;
+    let (mut kk, pb) = round_blend(1, true);
+    // the round up to x = 8 of its 10
+    let (left, _) = pb.split_at(&kk, 0.8, SurfParamType::U).unwrap();
+    let s = Surface::from(left.clone());
+    let d0 = s.natural_uv_domain_with_nurb(&kk).unwrap();
+    let source = Local::of(left.net.gw_nurb().unwrap(), BoxSide::UMax).unwrap();
+    // the straight spine runs 10 in a unit of u
+    let ask = source.ask_at_speed(1.0).unwrap();
+    assert!((ask - 0.1).abs() < 1e-9, "{ask}");
+    let mut work = |d: f64| {
+        let token = CancelToken::with_fuel(u64::MAX - 1);
+        kk.set_cancel_token(token.clone());
+        let e = s
+            .extended_by_distance(&kk, &d0, BoxSide::UMax, Continuity::Tangent, d)
+            .unwrap()
+            .expect("extended");
+        meets(&e, d);
+        token.polls().unwrap()
+    };
+    // 1 on stays inside the edge; 3 on runs 1 past its end
+    let (inside, past) = (work(1.0), work(3.0));
+    assert!(
+        3 * inside < 2 * past,
+        "{inside} polls inside, {past} past the end"
+    );
+}
+
+/// #38239: a blend proved with room and continued, past a foot or along its spine, has spans or a
+/// bound that were not, so its reader proves it again.
+#[test]
+fn a_continued_round_is_not_proved_with_room() {
+    let (kk, mut pb) = round_blend(1, true);
+    pb.def.proved_with_room = true;
+    let s = Surface::from(pb);
+    let d0 = s.natural_uv_domain_with_nurb(&kk).unwrap();
+    for (side, how) in [
+        (BoxSide::VMax, Continuity::Ruled),
+        (BoxSide::UMax, Continuity::Tangent),
+    ] {
+        let e = s
+            .extended_by_distance(&kk, &d0, side, how, 1.0)
+            .unwrap()
+            .expect("extended");
+        let SurfaceKind::ProceduralBlend(out) = e.surface.kind() else {
+            panic!("not a blend: {:?}", e.surface.kind());
+        };
+        assert!(!out.def.proved_with_room, "{side:?}");
+    }
+}
+
 #[test]
 fn a_side_inside_the_spine_runs_the_definitions_spans_then_past_its_end() {
     use crate::nurbs::b_spline_surface::SurfParamType;
@@ -4662,6 +4720,109 @@ fn a_torus_carried_on_twice_stays_on_its_torus() {
         let again = TorusForm::read(&kk, &twice).unwrap().expect("a torus");
         assert!((again.tube_open_length() - (3.0 * PI - 7.0)).abs() < 1e-9);
     }
+}
+
+/// A cylinder or cone carried on once is a B-spline with no label (solidcraft#41816). [`ConeForm`]
+/// reads it off that and carries it on again on the cone, where any B-spline runs on straight; a
+/// run past a quarter of the turn left open is held.
+#[test]
+fn a_cone_carried_on_twice_stays_on_its_cone() {
+    use crate::surface::implicit::{AnalyticSupport, Implicit};
+    let kk = k();
+    let pl = Axis2Placement::new(Vec3::new(1.0, 2.0, 3.0), Vec3::X, Vec3::Y);
+    for (bottom, top) in [(5.0, 5.0), (5.0, 4.0)] {
+        let mut cone = Cone::create_canonical(&kk, &pl, bottom, top, 6.0, false, false).unwrap();
+        cone.adjust_step_uv_domain(&kk, &Extent2d::from_bounds(0.0, 0.0, 200.0, 6.0))
+            .unwrap();
+        let s = Surface::from(cone);
+        // a labelled one is not read
+        assert!(ConeForm::read(&kk, &s).unwrap().is_none());
+        let on = AnalyticSupport::check(&kk, &s).unwrap().implicit();
+        let Implicit::Cone {
+            origin,
+            axis,
+            radius,
+            tan_angle,
+        } = on
+        else {
+            panic!("not a cone: {on:?}");
+        };
+        let off = |x: Vec3| {
+            let d = x - origin;
+            let h = axis.dot(d);
+            (d - axis * h).length() - (radius + tan_angle * h)
+        };
+        let once = s
+            .extended_sides_keeping_parameters(&kk, &BoxSide::ALL, Continuity::Ruled, 0.5)
+            .unwrap()
+            .surface;
+        let form = ConeForm::read(&kk, &once).unwrap().expect("a cone");
+        for runs in [
+            &[][..],
+            &[AxisRun {
+                from: pl.origin() + Vec3::X * 5.0,
+                to: pl.origin() - Vec3::Y * 5.0,
+                beyond: 0.1,
+            }],
+        ] {
+            let twice = form.extended(&kk, &once, &BoxSide::ALL, 1.0, runs).unwrap();
+            let SurfaceKind::BSpline(grown) = twice.surface.kind() else {
+                panic!("not a B-spline: {:?}", twice.surface.kind());
+            };
+            on_its_analytic(grown, &on, off, 1e-11);
+            assert!(ConeForm::read(&kk, &twice.surface).unwrap().is_some());
+        }
+    }
+}
+
+/// A wall that is only nearly round is no cone to [`ConeForm`], however near: a cylinder's net with one
+/// end 1e-8 wider in one direction (an ellipse there), or one of its points 1e-8 off. Nor is a loft's
+/// wall between two circles of one radius, the second not straight above the first.
+#[test]
+fn a_nearly_round_wall_is_read_as_no_cone() {
+    use crate::nurbs::math::CPoint;
+    use crate::nurbs::srf_basic::Surface as Net;
+    let kk = k();
+    let pl = Axis2Placement::new(Vec3::new(1.0, 2.0, 3.0), Vec3::X, Vec3::Y);
+    let mut cylinder = Cone::create_canonical(&kk, &pl, 5.0, 5.0, 6.0, false, false).unwrap();
+    cylinder
+        .adjust_step_uv_domain(&kk, &Extent2d::from_bounds(0.0, 0.0, 200.0, 6.0))
+        .unwrap();
+    let once = Surface::from(cylinder)
+        .extended_sides_keeping_parameters(&kk, &BoxSide::ALL, Continuity::Ruled, 0.5)
+        .unwrap()
+        .surface;
+    let SurfaceKind::BSpline(form) = once.kind() else {
+        panic!("not a B-spline: {:?}", once.kind());
+    };
+    let net = form.gw_nurb().unwrap();
+    let changed = |change: &dyn Fn(usize, usize, &mut CPoint)| {
+        let mut points = net.cpts();
+        for (i, row) in points.iter_mut().enumerate() {
+            for (j, c) in row.iter_mut().enumerate() {
+                change(i, j, c);
+            }
+        }
+        let (p, q) = net.degrees();
+        let (u, v) = (net.u_knots().to_vec(), net.v_knots().to_vec());
+        Surface::from(BSplineSurface::from_gw_nurb(
+            &Net::new(points, p, q, u, v).unwrap(),
+        ))
+    };
+    let read = |s: &Surface| ConeForm::read(&kk, s).unwrap().is_some();
+    assert!(read(&changed(&|_, _, _| {})));
+    assert!(!read(&changed(&|_, _, c| c.x += 2e-9 * (c.x - c.w))));
+    assert!(!read(&changed(&|i, _, c| {
+        if i == 2 {
+            c.y += 1e-8 * c.w;
+        }
+    })));
+    let (_, q) = net.degrees();
+    assert!(!read(&changed(&|i, j, c| {
+        if (if q == 1 { j } else { i }) > 0 {
+            c.x += 0.5 * c.w;
+        }
+    })));
 }
 
 /// [`Surface::distance_is_uniform`] on every kind and side (#32916).
