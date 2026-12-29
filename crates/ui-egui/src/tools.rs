@@ -45,6 +45,12 @@ pub const REGISTRATIONS: &[solidcraft_ui_intent::form::registration::Definition]
             reason: "it switches the Line tool that is already out between lines and arcs",
         })
     },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "timeline.inspect_pick",
+            reason: "it only reads a checkpoint, called with its parameters; its window is a report",
+        })
+    },
 ];
 
 const DRAW_SCOPES: &[Scope] = &[Scope::SketchDraw, Scope::SketchDrag];

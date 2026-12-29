@@ -263,7 +263,12 @@ const READ_ON_A_COPY: &[&str] = &[
     "inspect.silhouette",
     // The exact section of every shown body, by default.
     "inspect.section.measure",
+    // Builds the design up to the pick as a checkpoint has it.
+    INSPECT_PICK,
 ];
+
+/// Reads a checkpoint, which a copy has only when it is given it ([`copy_session_for_read`]).
+const INSPECT_PICK: &str = "timeline.inspect_pick";
 
 /// Exports and readings computing at once on copies; more wait held until one ends.
 pub(crate) const MAX_ANSWERING: usize = 4;
@@ -485,7 +490,7 @@ fn answered_on_a_copy(session: &solidcraft_engine::Session, req: &ControlRequest
     copy_read_for(session, req).is_some() || (exports && exporting(req).is_some())
 }
 
-fn copy_session_for_read(session: &solidcraft_engine::Session, id: &'static str) -> solidcraft_engine::Session {
+fn copy_session_for_read(session: &solidcraft_engine::Session, id: &'static str, params: &Value) -> solidcraft_engine::Session {
     let mut copy = if id == "drawing.scene" { session.scratch_as_shown() } else { session.scratch() };
     // Where the parts show now: these read the bodies in place.
     if matches!(
@@ -514,6 +519,9 @@ fn copy_session_for_read(session: &solidcraft_engine::Session, id: &'static str)
     if id == "inspect.measure" {
         copy.cut_as(session);
     }
+    if id == INSPECT_PICK {
+        copy.checkpoints_as(session, &[(id.to_owned(), params.clone())]);
+    }
     copy
 }
 
@@ -541,6 +549,10 @@ fn runs_on_a_copy(command: &str, params: &Value) -> bool {
     let Some(id) = spec_id(command) else { return false };
     if id == "component.break_link" {
         return true;
+    }
+    // A dry run's copy has no checkpoints.
+    if id == INSPECT_PICK {
+        return false;
     }
     if names_a_file(params) || matches!(id, "component.update_links" | "component.relink" | "component.insert_design") {
         return false;
@@ -1085,6 +1097,7 @@ fn evaluate_ahead_for(
     let reading = answers.clone().map(|answers| {
         let mut copy = session.scratch();
         copy.cut_as(session);
+        copy.checkpoints_as(session, &reads);
         if let Ok(Some(level)) = crate::control::request_param_check(method, request) {
             copy.param_check = level;
         }
@@ -2220,7 +2233,7 @@ impl SolveApp {
         if takes_release(id, &params, scope.as_ref()) {
             crate::joint_drag::land(self);
         }
-        let mut copy = copy_session_for_read(&self.session, id);
+        let mut copy = copy_session_for_read(&self.session, id, &params);
         if let Some(level) = level {
             copy.param_check = level;
         }
@@ -3461,7 +3474,7 @@ fn answer_on_a_copy_for(
     {
         log::warn!("a dragged part went back: {e}");
     }
-    let mut copy = copy_session_for_read(&slot.session, id);
+    let mut copy = copy_session_for_read(&slot.session, id, &params);
     if let Some(level) = level {
         copy.param_check = level;
     }
@@ -4009,7 +4022,7 @@ mod tests {
             "inspect.center_of_mass",
             "assembly.mass_properties",
         ] {
-            assert_eq!(placed(&copy_session_for_read(&s, read)), placed(&s), "{read}");
+            assert_eq!(placed(&copy_session_for_read(&s, read, &json!({}))), placed(&s), "{read}");
         }
     }
 
