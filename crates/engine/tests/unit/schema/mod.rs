@@ -285,6 +285,13 @@ pub(crate) mod joints {
     mod tests;
 }
 #[path = "."]
+pub(crate) mod keyway {
+    #[allow(unused_imports)]
+    pub use solidcraft_engine::schema::keyway::*;
+    #[path = "keyway_tests.rs"]
+    mod tests;
+}
+#[path = "."]
 pub(crate) mod libraries {
     #[allow(unused_imports)]
     pub use solidcraft_engine::schema::libraries::*;

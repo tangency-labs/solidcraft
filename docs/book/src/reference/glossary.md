@@ -806,6 +806,35 @@ carries the chosen one.
 - **For translators:** a set of keyboard shortcuts, not a settings profile, a sketch profile or a
   frame profile (see *Words with more than one meaning*, "Profile").
 
+### keyseat
+
+A parallel slot cut along the outside of a shaft to hold one half of a parallel key.
+
+Compare *keyway*, the matching slot cut along the bore of the hub that sits on the shaft.
+
+- **In SolidCraft:** the shaft slot of `keyway.insert` (`shaft_face`, `shaft_start`, `shaft_depth`,
+  `length`, `offset`, `ends`), with faces named `keyseat:floor`, `keyseat:side:0`,
+  `keyseat:side:1`, `keyseat:end:start` and `keyseat:end:far`.
+- **Don't use:** shaft keyway (when distinguishing the shaft slot from the hub slot), key groove.
+- **Elsewhere:** keyseat, shaft keyway, feather key groove.
+- **For translators:** the slot in the shaft, paired with *keyway* in the hub; languages that use
+  one word for both slots may qualify it ("shaft …").
+
+### keyway
+
+A parallel slot cut along the bore of a hub to hold the other half of a parallel key; also the
+name of the timeline feature that cuts a keyseat, a keyway or both.
+
+Compare *keyseat*, the matching slot cut along the shaft.
+
+- **In SolidCraft:** `keyway.insert` ("Keyway"); the `keyway` feature kind; the hub slot's
+  `bore_face`, `hub_depth` and `hub_fit` parameters, with faces named `keyway:floor`,
+  `keyway:side:0` and `keyway:side:1`; `crates/doc/src/key_sizes.rs` and `docs/parallel-keys.md`.
+- **Don't use:** key slot (for the feature or the hub bore slot), broach slot.
+- **Elsewhere:** hub keyway, bore keyway, parallel keyway.
+- **For translators:** a slot for a mechanical parallel key, not a keyboard key and not a *key
+  parameter*.
+
 ### lay
 
 The predominant pattern or direction of marks left on a manufactured surface.

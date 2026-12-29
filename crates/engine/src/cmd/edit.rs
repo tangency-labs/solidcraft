@@ -6248,6 +6248,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         .chain(super::solid_sweep::COMMANDS)
         .chain(super::tab_slot::COMMANDS)
         .chain(super::shaft_spline::COMMANDS)
+        .chain(super::keyway::COMMANDS)
         .chain(super::vertex_chamfer::COMMANDS)
         .chain(super::construct::COMMANDS)
         .chain(super::surface::COMMANDS)

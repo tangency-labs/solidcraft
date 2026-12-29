@@ -647,6 +647,14 @@ joint.edit .offset LengthExpr
 joint.edit .offset_x LengthExpr
 joint.edit .offset_y LengthExpr
 joint.edit .translate_world Point3
+keyway.insert .bore_face Point3
+keyway.insert .hub_depth LengthExpr
+keyway.insert .length LengthExpr
+keyway.insert .offset LengthExpr
+keyway.insert .shaft_depth LengthExpr
+keyway.insert .shaft_face Point3
+keyway.insert .shaft_start Point3
+keyway.insert .width LengthExpr
 markup.add .at Point3
 markup.edit .at Point3
 mesh.convert .tolerance LengthExpr

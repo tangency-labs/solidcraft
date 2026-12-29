@@ -433,6 +433,7 @@ inspect.where_used                reads the link information of designs on disk,
 inspect.zebra                     display analysis: shading
 joint.dynamics                    URDF joint dynamics: no geometry built (crates/engine/src/cmd/urdf_tests.rs)
 joint.origin_frame                URDF frame flag on a joint origin: no geometry built (crates/engine/src/cmd/urdf_tests.rs)
+keyway.insert                     crates/engine/src/cmd/keyway_tests.rs (volumes and faces against hand-derived values) and the size table tests in crates/doc/src/key_sizes_tests.rs
 layout.apply                      application panel layout; no geometry (engine/UI/MCP tests)
 layout.delete                     application panel layout; no geometry (engine/UI/MCP tests)
 layout.get                        application panel layout; no geometry (engine/UI/MCP tests)
