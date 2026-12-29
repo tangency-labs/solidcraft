@@ -6717,6 +6717,7 @@ fn a_followed_sections_offset_keeps_its_length_in_an_inch_design() {
         ("p + 1", "p + 1 in", 28.575, 38.1),
         ("2 * p", "2 * p", 6.35, 25.4),
         ("max(p, 1/4 in)", "max(p, 1/4 in)", 6.35, 12.7),
+        ("max(p, 0)", "max(p, 0)", 3.175, 12.7),
     ] {
         let mut s = design();
         run(&mut s, "inspect.section", follow(offset));
@@ -6734,16 +6735,18 @@ fn a_followed_sections_offset_keeps_its_length_in_an_inch_design() {
         at(&opened, then, &format!("{offset} in a millimetre design"));
     }
 
-    // No place for the unit, now or once `n` is 3: refused, and nothing is saved.
+    // No place for the unit, now or at another `n`: refused, and nothing is saved.
     let mut s = design();
-    for offset in ["max(p, 1/4)", "p + (n - 2) / 8"] {
+    for offset in ["max(p, 1/4)", "p + (n - 2) / 8", "p + if(gt(n, 100), 1, 0)"] {
         let e = s.execute("inspect.section", &follow(offset)).expect_err(offset).to_string();
         assert!(e.contains("write the unit of each length"), "{offset}: {e}");
         assert!(s.doc.saved_sections.is_empty(), "{offset}");
     }
 
     // Kept without a unit, as 0.76.0 wrote it: in mm, now and later.
-    for (offset, first, then, typed) in [("1/4", 0.25, 0.25, "(1/4) * 1 mm"), ("p + 1/8", 3.3, 12.825, "p + 1/8 mm")] {
+    for (offset, first, then, typed) in
+        [("1/4", 0.25, 0.25, "(1/4) * 1 mm"), ("p + 1/8", 3.3, 12.825, "p + 1/8 mm"), ("max(p, 21/4)", 5.25, 12.7, "(max((p / 1 mm), 21/4)) * 1 mm")]
+    {
         run(&mut s, "inspect.section", follow("0.25 mm"));
         s.doc_mut().saved_sections[0].planes[0].attachment.as_mut().unwrap().offset = offset.into();
         let mut old = Session::new(Document::from_json(&s.doc.to_json()).unwrap());
