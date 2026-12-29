@@ -7402,20 +7402,8 @@ fn axis_through_edge_asks_for_a_place_on_a_curved_edge() {
     h.app.home.open = false;
     h.app.run("solid.cylinder", json!({"base": [0, 0, 0], "radius": 10, "height": 10})).unwrap();
     h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20, "corner": [50, 0, 0], "operation": "new"})).unwrap();
-    let edge_at = |h: &crate::scenario::Harness, at: Vec3| {
-        let state = crate::open_meshing::session_world(&h.app.session);
-        state
-            .bodies
-            .iter()
-            .find_map(|b| {
-                let mesh = b.mesh();
-                let index = mesh.edges.iter().position(|e| e.windows(2).any(|w| ((w[0] + w[1]) * 0.5).dist(at) < 1e-3 || w[0].dist(at) < 1e-3))?;
-                Some(Sel::Edge { body: b.name.clone(), index, point: at })
-            })
-            .expect("an edge there")
-    };
-    let straight = edge_at(&h, Vec3::new(70.0, 0.0, 0.0));
-    let rim = edge_at(&h, Vec3::new(10.0, 0.0, 10.0));
+    let straight = crate::dialogs::edge_sel(&h.app.session, Vec3::new(70.0, 0.0, 0.0)).unwrap();
+    let rim = crate::dialogs::edge_sel(&h.app.session, Vec3::new(10.0, 0.0, 10.0)).unwrap();
     h.app.start("construct.axis.edge");
     h.frames(2);
     let rows = |h: &mut crate::scenario::Harness, pick: &Sel| {
@@ -7509,15 +7497,14 @@ fn tools_along_a_path_take_a_point_that_says_where() {
     for (command, path) in [("construct.plane.along_path", "path"), ("construct.point.along_path", "path"), ("construct.axis.edge", "edge")] {
         h.app.start(command);
         h.frames(2);
-        let session = h.app.session.clone();
         let d = h.app.dialog.as_mut().unwrap();
-        d.pick(&session, arc.clone());
+        d.pick(&h.app.session, arc.clone());
         assert_eq!((d.inputs[0].items.len(), d.active), (1, 0), "{command}: the point is not asked for");
         h.frames(2);
         let d = h.app.dialog.as_mut().unwrap();
         assert!(d.primary().is_none() == (command != "construct.plane.along_path"), "{command}");
         d.active = 1;
-        d.pick(&session, mark.clone());
+        d.pick(&h.app.session, mark.clone());
         assert_eq!((&d.inputs[0].items, &d.inputs[1].items), (&vec![arc.clone()], &vec![mark.clone()]), "{command}");
         assert!(d.primary().is_none(), "{command}: there is no position to type");
         let params = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap().remove(0).1;
@@ -8403,7 +8390,9 @@ fn every_axis_kind_reopens_its_form_and_ok_keeps_its_references() {
         assert!(!h.app.ui.palette_open, "{command} {params}: no command box");
         let d = h.app.dialog.as_ref().unwrap_or_else(|| panic!("{command} {params}: the axis's form"));
         assert!(matches!(&d.kind, crate::dialogs::Kind::Construct { command: c, .. } if *c == command), "{command}: {:?}", d.kind);
-        assert!(d.inputs.iter().all(|i| i.items.len() == 1), "{command} {params}: every pick shown: {:?}", d.inputs);
+        // At point is optional, and a straight edge has no place for it to give (#36618).
+        let shown = d.inputs.iter().all(|i| i.items.len() == usize::from(i.label != "At point"));
+        assert!(shown, "{command} {params}: every pick shown: {:?}", d.inputs);
         h.step(&json!({"key": "Enter"})).unwrap();
         assert!(h.app.dialog.is_none(), "{command} {params}: {:?}", h.app.dialog.as_ref().and_then(|d| d.error.clone()));
         assert_eq!(h.app.session.doc.to_json(), before, "{command} {params}: OK unchanged keeps the saved references");

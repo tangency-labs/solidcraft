@@ -844,6 +844,9 @@ fn representative(h: &Harness, command: &str) -> Dialog {
         if matches!(input.label, "Rail" | "Second Rail" | "Pass through" | "Direction" | "Roller (optional)" | "Tip (optional)") {
             continue;
         }
+        if index == 1 && matches!(command, "construct.point.along_path" | "construct.plane.along_path" | "construct.axis.edge") {
+            continue; // At point takes the place of the position rows, which this form checks (#36618)
+        }
         let name = if index == 1 && command != "surface.ruled" { "Body2" } else { "Body1" };
         let point = if index == 1 && command != "surface.ruled" { Vec3::new(30.0, 0.0, 5.0) } else { Vec3::new(0.0, 0.0, 5.0) };
         input.items = if command == "construct.point.along_path" {
