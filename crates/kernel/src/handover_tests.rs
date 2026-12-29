@@ -389,7 +389,7 @@ impl Stopped {
 
     /// Whether one of `left` is left, taken off.
     fn one_of(left: &AtomicU32) -> bool {
-        left.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1)).is_ok()
+        left.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1)).is_ok()
     }
 }
 
