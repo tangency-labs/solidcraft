@@ -41,11 +41,17 @@ fn vertical_glyph(p: &egui::Painter, r: egui::Rect, align: usize, ink: egui::Col
 use super::Control;
 use crate::ui_kit::{self, BackingTooltipExt as _};
 
-pub(super) fn show(ui: &mut egui::Ui, control: Control<'_>, scoped: Option<&str>) -> bool {
+pub(super) fn show(ui: &mut egui::Ui, id: &str, control: Control<'_>, scoped: Option<&str>) -> bool {
     match control {
         Control::Actions { buttons } => {
             ui.horizontal_wrapped(|ui| {
-                for (target, label, enabled, clicked) in buttons {
+                for (index, (target, label, enabled, clicked)) in buttons.into_iter().enumerate() {
+                    // The button is drawn in a scope of its own, which takes what is left of the
+                    // row and cuts the label to it: start the next row here when it doesn't fit
+                    // (#37664).
+                    if index > 0 && ui_kit::ContentWidth::button(ui, label) > ui.available_size_before_wrap().x {
+                        ui.end_row();
+                    }
                     let response = ui_kit::button(ui, label, ui_kit::Button::Enabled(enabled));
                     crate::scenario::publish_target(target, response.rect);
                     *clicked = response.clicked();
@@ -67,7 +73,7 @@ pub(super) fn show(ui: &mut egui::Ui, control: Control<'_>, scoped: Option<&str>
             let r = ui_kit::row(ui, label, |ui| {
                 ui_kit::slider(ui, value, 0.0..=f64::from(last), ui_kit::Slider { show_value: false, integer: true, ..Default::default() })
             });
-            *changed = r.changed();
+            *changed = super::adapter::changed(ui.ctx(), id) || r.changed();
             *dragged = r.dragged();
         }
         Control::Keyframes { label, keys, last, now } => {
@@ -158,13 +164,13 @@ pub(super) fn show(ui: &mut egui::Ui, control: Control<'_>, scoped: Option<&str>
             ui_kit::row(ui, label, |ui| {
                 let response = ui_kit::slider(ui, value, range, ui_kit::Slider { format, logarithmic, ..Default::default() });
                 crate::panel_runtime::register_content_focus(ui.ctx(), &response);
-                *changed = response.changed();
+                *changed = super::adapter::changed(ui.ctx(), id) || response.changed();
             });
         }
         Control::Scrub { value, range, target, changed } => {
             let response = ui_kit::slider(ui, value, range, ui_kit::Slider { show_value: false, ..Default::default() });
             crate::scenario::publish_handle(target, response.rect.center());
-            *changed = response.changed();
+            *changed = super::adapter::changed(ui.ctx(), id) || response.changed();
         }
 
         Control::MixedIcons { label, options, states, caption, chosen } => {
@@ -206,9 +212,19 @@ pub(super) fn show(ui: &mut egui::Ui, control: Control<'_>, scoped: Option<&str>
             }
             return enter;
         }
-        Control::Search { id, label, current, filter, options, custom, pending, chosen } => {
+        Control::Search { id, label, current, filter, options, custom, pending, font_preview, chosen } => {
             let options: Vec<_> = options.into_iter().map(|(value, label, handle)| ui_kit::SearchOption { value, label, handle }).collect();
-            *chosen = ui_kit::row(ui, label, |ui| ui_kit::searchable_dropdown(ui, id, current, filter, &options, custom, pending));
+            *chosen = ui_kit::row(ui, label, |ui| match font_preview {
+                Some(kind) => {
+                    let builtin = match kind {
+                        solidcraft_ui_intent::form::FontPreview::Sketch => crate::font_preview::BuiltinFont::Sketch,
+                        solidcraft_ui_intent::form::FontPreview::Weld => crate::font_preview::BuiltinFont::Weld,
+                    };
+                    let mut preview = crate::font_preview::FontDropdownPreview::new(ui.ctx(), builtin);
+                    ui_kit::searchable_dropdown_with_painter(ui, id, current, filter, &options, custom, pending, &mut preview)
+                }
+                None => ui_kit::searchable_dropdown(ui, id, current, filter, &options, custom, pending),
+            });
         }
         Control::Emphasis { label, bold, italic, bold_enabled, names: [bold_name, italic_name, no_bold] } => {
             let names = ui_kit::EmphasisLabels { bold: bold_name, italic: italic_name, no_bold };
@@ -231,7 +247,7 @@ pub(super) fn show(ui: &mut egui::Ui, control: Control<'_>, scoped: Option<&str>
                     let rect = egui::Rect::from_center_size(egui::pos2(chip.rect.right() - size / 2.0, chip.rect.center().y), egui::vec2(size, size));
                     let button = ui_kit::icon_button_at(ui, rect, "close", clear_tip);
                     crate::scenario::publish_handle(handles[1], button.rect.center());
-                    *clear = button.clicked();
+                    *clear = super::geometry_pick::cleared(&button, &chip);
                 }
             });
         }
@@ -288,6 +304,11 @@ pub(super) fn show(ui: &mut egui::Ui, control: Control<'_>, scoped: Option<&str>
                 for (name, icon, value) in items {
                     ui_kit::toggle_icon(ui, label, name, value, icon);
                 }
+            });
+        }
+        Control::FullWidthSegments { selected, options, targets } => {
+            ui.scope(|ui| {
+                ui_kit::segmented(ui, selected, options, ui_kit::Segments { targets, compact: true, proportional: true, ..Default::default() });
             });
         }
     }

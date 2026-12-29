@@ -7,6 +7,7 @@
 use std::collections::BTreeSet;
 
 use crate::blend::chamfer_side::wedge_at_middle;
+use crate::blend::fillet_solver::p5::is_concave_edge;
 use crate::error::{EntityRef, Result};
 use crate::geom::tol::{brep_zone_tol_3d, SmallTopoType};
 use crate::intersect::point_class::PointClassType;
@@ -14,10 +15,11 @@ use crate::kernel::Kernel;
 use crate::mass::integrator::properties::region_material;
 use crate::math::{Point3, Vec3};
 use crate::query::api_queries::{
-    edge_closest_point, face_internal_point, face_normal_at_edge, face_normal_at_point,
+    edge_closest_point, face_get_boundary_loops, face_internal_point, face_normal_at_edge,
+    face_normal_at_point,
 };
 use crate::query::brep::BrepClassifier;
-use crate::topology::{edge, Brep, EdgeId, FaceId};
+use crate::topology::{edge, loopuse, Brep, EdgeId, FaceId};
 
 /// How much wider than the band at the edge's middle a feature's rim may lie and still be
 /// watched: the band's width is read at one place, and a feature watched where the round
@@ -53,7 +55,7 @@ fn radius_of_chord(chord: f64, wedge: f64) -> f64 {
 /// is its whole boundary, wherever that lies in the face's loops: a hole drilled across the
 /// seam of a cylinder's side has its rim in the loop with the seam, not a loop of its own.
 pub fn islands_in_band(
-    k: &mut Kernel,
+    k: &Kernel,
     b: &mut Brep,
     picked: &[(EdgeId, f64)],
 ) -> Result<Vec<BandIsland>> {
@@ -90,7 +92,13 @@ pub fn islands_in_band(
                     if !rim_in_band(k, b, &rim, e, width)? {
                         continue;
                     }
-                    if let Some(island) = probe(k, b, faces, &rim)? {
+                    if let Some(mut island) = probe(k, b, faces, &rim)? {
+                        // (an edge that cannot be read is taken as not concave)
+                        island.fills = match is_concave_edge(k, b, e) {
+                            Ok(concave) => concave,
+                            Err(e) if e.is_cancelled() => return Err(e),
+                            Err(_) => false,
+                        };
                         found.push(island);
                     }
                 }
@@ -142,7 +150,7 @@ const MOST_ISLAND_FACES: usize = 64;
 /// whole boundary lies on `face` (each edge between it and another face is one of `face`'s), it
 /// holds no face a picked edge bounds and it has at most [`MOST_ISLAND_FACES`]; `None`
 /// otherwise.
-fn island(
+pub(crate) fn island(
     b: &Brep,
     face: FaceId,
     start: FaceId,
@@ -201,8 +209,18 @@ pub struct BandIsland {
     /// A point a little inside it by its far face.
     pub probe: Point3,
     /// More of them, by the far face's own rim: a round can cover the middle of a short boss's
-    /// top and not its far side (solidcraft#36825).
+    /// top and not its far side (solidcraft#36825). With them, the points of that rim they were
+    /// read from, which lie on the boundary: a round can lose a sliver thinner than the step in.
     pub around: Vec<Point3>,
+    /// By the edges of each hole in a boss's top, a point a little inside it and one straight over
+    /// that, above the top, and points a little inside it by its floor: a round over the boss leaves
+    /// all of them clear.
+    pub bores: Vec<Point3>,
+    /// For a boss with such a hole, by the edges of its top, a little above it: a point beside the
+    /// boss and one over it. A round that is over the first is over the second too.
+    pub brim: Vec<[Point3; 2]>,
+    /// Whether the band is a concave edge's, whose round adds material.
+    pub fills: bool,
     /// Its far face, which the probe was stepped off.
     far: FaceId,
     /// The step from the far face to the probe.
@@ -214,17 +232,18 @@ pub struct BandIsland {
 const PROBE_STEP: f64 = 0.05;
 
 /// How far from its far face's rim, as a share of the way to that face's interior point, each
-/// probe of [`BandIsland::around`] lies.
+/// probe of [`BandIsland::around`] that is not on the rim lies.
 const AROUND_STEP: f64 = 0.05;
 
-/// The most probes [`BandIsland::around`] holds.
+/// The most points of the rim [`BandIsland::around`] is read from, each giving two probes.
 const MOST_AROUND: usize = 16;
 
-/// The points of [`BandIsland::around`]: read along the edges of the far face `far`, each moved
-/// [`AROUND_STEP`] of the way to the face's interior point `inner` and then `step`, the main
-/// probe's own step. One nearer the face the island stands on than half the far face's depth
+/// The points of [`BandIsland::around`]: read along the edges of the far face `far`, each as it
+/// is, and moved [`AROUND_STEP`] of the way to the face's interior point `inner` and then `step`,
+/// the main probe's own step. One nearer the face the island stands on than half the far face's depth
 /// (`middle` and `up`, a point and the normal of that face) is left out: a cone's or a dome's far
-/// face runs down to it.
+/// face runs down to it. None for a far face with a hole in it, a tube's end: whether a round
+/// should cover the near side of a tube is not settled, so it is read by its first probe alone.
 fn around(
     k: &Kernel,
     b: &Brep,
@@ -232,6 +251,9 @@ fn around(
     (inner, step): (Point3, Vec3),
     (middle, up): (Point3, Vec3),
 ) -> Result<Vec<Point3>> {
+    if face_get_boundary_loops(b, far)?.edge_counts.len() != 1 {
+        return Ok(Vec::new());
+    }
     let depth = |p: Point3| (p - middle).dot(up).abs();
     let edges = crate::topology::face::p4::edges(b, far, None, false, None)?;
     let each = (MOST_AROUND / edges.len().max(1)).clamp(1, RIM_SAMPLES);
@@ -245,11 +267,135 @@ fn around(
             #[allow(clippy::cast_precision_loss)]
             let p = curve.evaluate_point(k, span.evaluate(i as f64 / each as f64))?;
             if depth(p) >= 0.5 * depth(inner) {
+                points.push(p);
                 points.push(p + (inner - p) * AROUND_STEP + step);
             }
         }
     }
     Ok(points)
+}
+
+/// Points read along each edge of a boss's top for [`BandIsland::brim`] and [`BandIsland::bores`].
+const BRIM_SAMPLES: u32 = 8;
+
+/// The least sine of the angle between the normals of a boss's top and of a wall beside it at which
+/// [`bored`] reads that wall: one flatter does not tell which way is out.
+const LEVEL: f64 = 0.1;
+
+/// [`BandIsland::bores`] and [`BandIsland::brim`] of a boss `height` high whose highest face is
+/// `top`, one of its `faces`, `up` the normal of the face it stands on: none where its top does not
+/// look that way, or has no hole in it.
+///
+/// # Errors
+/// A failed read, and a cancellation.
+#[allow(clippy::type_complexity)]
+fn bored(
+    k: &Kernel,
+    b: &mut Brep,
+    (faces, top): (&BTreeSet<FaceId>, FaceId),
+    (height, up): (f64, Vec3),
+    zone: f64,
+) -> Result<(Vec<Point3>, Vec<[Point3; 2]>)> {
+    let (mut bores, mut brim) = (Vec::new(), Vec::new());
+    let step = up * probe_step(height, zone);
+    for l in crate::topology::face::p2::loops(b, top, false, None)? {
+        let outer = loopuse::is_outer_loop(b, l)?;
+        let edges: Vec<EdgeId> = loopuse::loop_edges(b, l)?.into_iter().flatten().collect();
+        let mut at = Vec::new();
+        let mut walls = BTreeSet::new();
+        for &e in &edges {
+            // (a smaller boss on the top, or a rib)
+            if is_concave_edge(k, b, e)? {
+                continue;
+            }
+            let Some(wall) = edge::faces(b, e, None)?.into_iter().find(|f| *f != top) else {
+                continue;
+            };
+            walls.insert(wall);
+            at.extend(beside_wall(k, b, wall, e, up)?);
+        }
+        #[allow(clippy::cast_precision_loss)]
+        let share = 1.0 / at.len().max(1) as f64;
+        let middle = at.iter().fold(Vec3::ZERO, |sum, &(p, _)| sum + p * share);
+        let aside = |p: Point3, out: Vec3| {
+            let off = p - middle;
+            out * ((off - up * off.dot(up)).length() * AROUND_STEP).max(2.0 * zone)
+        };
+        for (p, out) in at {
+            let aside = aside(p, out);
+            if outer {
+                brim.push([p + aside + step, p - aside + step]);
+            } else {
+                bores.extend([p + aside - step, p + aside + step]);
+            }
+        }
+        if outer {
+            continue;
+        }
+        // where only a little of the mouth is under the round, the round can run on down into the
+        // hole at its own height, lower than the points by the mouth: it is seen by the floor. A
+        // hole that also comes out through the boss's side has the outside in reach, which the
+        // round may fill: it is left to the points by its mouth
+        let mut floor = Vec::new();
+        let mut shut = true;
+        let mut wait: Vec<FaceId> = walls.iter().copied().collect();
+        while let Some(wall) = wait.pop() {
+            for e in crate::topology::face::p4::edges(b, wall, None, false, None)? {
+                let beside = edge::faces(b, e, None)?;
+                if beside.contains(&top) {
+                    continue;
+                }
+                shut &= beside.iter().all(|f| faces.contains(f));
+                for (p, out) in beside_wall(k, b, wall, e, up)? {
+                    floor.push(p + aside(p, out) + step);
+                }
+                wait.extend(
+                    beside
+                        .into_iter()
+                        .filter(|&f| walls.insert(f) && faces.contains(&f)),
+                );
+            }
+        }
+        if shut {
+            bores.append(&mut floor);
+        }
+    }
+    if bores.is_empty() {
+        brim.clear();
+    }
+    Ok((bores, brim))
+}
+
+/// Points read along edge `e` of the face `wall`, each with the way out from that wall there, level
+/// with a face whose normal is `up`. None where the wall is too flat to tell it ([`LEVEL`]).
+fn beside_wall(
+    k: &Kernel,
+    b: &mut Brep,
+    wall: FaceId,
+    e: EdgeId,
+    up: Vec3,
+) -> Result<Vec<(Point3, Vec3)>> {
+    let mut at = Vec::new();
+    let Some(fu) = crate::topology::face::p2::outer_faceuse(b, wall)? else {
+        return Ok(at);
+    };
+    let span = edge::interval(b, e)?;
+    for i in 0..BRIM_SAMPLES {
+        let t = span.evaluate((f64::from(i) + 0.5) / f64::from(BRIM_SAMPLES));
+        let Some(curve) = b.edge(e)?.curve.as_ref() else {
+            break;
+        };
+        let p = curve.evaluate_point(k, t)?;
+        let Some(normal) = face_normal_at_point(k, b, wall, p, b.tolerance(), fu)? else {
+            continue;
+        };
+        let n = normal.value;
+        let level = (n - up * n.dot(up)).length_and_unit();
+        if let Some((_, out)) = level.filter(|&(sine, _)| sine > LEVEL) {
+            at.push((p, out));
+        }
+    }
+    Ok(at)
 }
 
 /// The length of the step for an island `depth` deep or high: [`PROBE_STEP`] of it, but where
@@ -310,11 +456,16 @@ fn probe(
     };
     let up = frame.normal.value;
     let mut far: Option<(f64, Point3, FaceId)> = None;
+    let mut top: Option<(f64, FaceId)> = None;
     for &f in &faces {
         let Ok(p) = face_internal_point(k, b, f) else {
             continue;
         };
-        let d = (p - middle).dot(up).abs();
+        let height = (p - middle).dot(up);
+        if height > 0.0 && top.is_none_or(|(best, _)| height > best) {
+            top = Some((height, f));
+        }
+        let d = height.abs();
         if far.is_none_or(|(best, _, _)| d > best) {
             far = Some((d, p, f));
         }
@@ -337,6 +488,12 @@ fn probe(
     }
     let zone = brep_zone_tol_3d(k, b, SmallTopoType::NormalSize);
     let off = normal.value * (toward.signum() * probe_step(depth, zone));
+    let top = top.filter(|&(height, _)| height > 2.0 * zone);
+    let (bores, brim) = match top.map(|(height, f)| bored(k, b, (&faces, f), (height, up), zone)) {
+        Some(Ok(found)) => found,
+        Some(Err(e)) if e.is_cancelled() => return Err(e),
+        Some(Err(_)) | None => (Vec::new(), Vec::new()),
+    };
     // (where they cannot be read the island is still watched by its first probe)
     let around = match around(k, b, f, (p, off), (middle, up)) {
         Ok(around) => around,
@@ -348,6 +505,9 @@ fn probe(
         at: middle,
         probe: p + off,
         around,
+        bores,
+        brim,
+        fills: false,
         far: f,
         off,
     }))
@@ -359,8 +519,11 @@ pub struct WatchedIsland {
     pub boss: bool,
     /// The middle of its rim.
     pub at: Point3,
-    /// Points in it by its far face, each in material (a boss) or void (a hole) before the round.
+    /// Points in it, each in material (a boss) or void (a hole) before the round: by its far face,
+    /// or for a hole in a boss's top those of [`BandIsland::bores`].
     probes: Vec<Point3>,
+    /// For a hole in a boss's top, the pairs of [`BandIsland::brim`], all in void before the round.
+    brim: Vec<[Point3; 2]>,
 }
 
 impl WatchedIsland {
@@ -385,6 +548,10 @@ const EDGE_PROBE_IN: f64 = 0.05;
 /// hole below its rim, so every one of them stays as it is. An island whose probe reads neither
 /// in material nor in void is left out.
 ///
+/// The holes in the top of a boss that stands in a round's fill are watched beside the boss, as a
+/// hole of their own (solidcraft#40857): a round that covers a low boss leaves its material as it
+/// is, and can still fill them.
+///
 /// # Errors
 /// Those of [`islands_in_band`] and of the classifications.
 pub fn watch_islands(
@@ -407,16 +574,47 @@ pub fn watch_islands(
                 points.push(p + (island.probe - p) * EDGE_PROBE_IN);
             }
         }
-        sites.push((island.at, points));
+        let (bores, brim) = if island.fills {
+            (island.bores, island.brim)
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        sites.push((island.at, points, bores, brim));
     }
     if sites.is_empty() {
         return Ok(Vec::new());
     }
-    let all: Vec<Point3> = sites.iter().flat_map(|(_, p)| p.iter().copied()).collect();
+    let all: Vec<Point3> = sites
+        .iter()
+        .flat_map(|(_, points, bores, brim)| {
+            points.iter().chain(bores).chain(brim.iter().flatten())
+        })
+        .copied()
+        .collect();
     let mut read = in_material(k, b, &all)?.into_iter();
     let mut watched = Vec::new();
-    for (at, points) in sites {
+    for (at, points, bores, brim) in sites {
         let sides: Vec<Option<bool>> = read.by_ref().take(points.len()).collect();
+        let probes: Vec<Point3> = bores
+            .into_iter()
+            .zip(read.by_ref())
+            .filter(|&(_, side)| side == Some(false))
+            .map(|(p, _)| p)
+            .collect();
+        let mut open = Vec::new();
+        for pair in brim {
+            if [read.next(), read.next()] == [Some(Some(false)); 2] {
+                open.push(pair);
+            }
+        }
+        if !probes.is_empty() {
+            watched.push(WatchedIsland {
+                boss: false,
+                at,
+                probes,
+                brim: open,
+            });
+        }
         let Some(&Some(boss)) = sides.first() else {
             continue;
         };
@@ -426,13 +624,19 @@ pub fn watch_islands(
             .filter(|(_, side)| *side == Some(boss))
             .map(|(p, _)| p)
             .collect();
-        watched.push(WatchedIsland { boss, at, probes });
+        watched.push(WatchedIsland {
+            boss,
+            at,
+            probes,
+            brim: Vec::new(),
+        });
     }
     Ok(watched)
 }
 
 /// The first of `watched` that `b`, rounded since [`watch_islands`], has lost: a probe of it
-/// reads on the other side. A probe on the boundary, or that cannot be read, loses nothing.
+/// reads on the other side, or it is a hole in a boss's top and the round is left open over the
+/// whole boss ([`left_open`]). A probe on the boundary, or that cannot be read, loses nothing.
 ///
 /// # Errors
 /// A cancellation of the classifications.
@@ -443,11 +647,37 @@ pub fn lost_island<'w>(
 ) -> Result<Option<&'w WatchedIsland>> {
     for island in watched {
         let now = in_material(k, b, &island.probes)?;
-        if now.into_iter().flatten().any(|m| m != island.boss) {
+        if now.into_iter().flatten().any(|m| m != island.boss) || open_over(k, b, &island.brim)? {
             return Ok(Some(island));
         }
     }
     Ok(None)
+}
+
+/// [`left_open`] of a boss's `brim`, read on `b`.
+fn open_over(k: &Kernel, b: &Brep, brim: &[[Point3; 2]]) -> Result<bool> {
+    let points: Vec<Point3> = brim.iter().flatten().copied().collect();
+    let mut read = in_material(k, b, &points)?.into_iter();
+    let sides: Vec<[Option<bool>; 2]> = brim
+        .iter()
+        .map(|_| [read.next().flatten(), read.next().flatten()])
+        .collect();
+    Ok(left_open(&sides))
+}
+
+/// Whether a round covers most of the points beside a boss but, over most of those, not the boss's
+/// own top: it is left open over the whole boss. One that covers a boss in part differs only where
+/// it meets the top's edge. `brim` is, for each pair of [`BandIsland::brim`], whether the point
+/// beside the boss and the one over it lie in the rounded body's material, `None` where that
+/// cannot be told.
+#[must_use]
+pub fn left_open(brim: &[[Option<bool>; 2]]) -> bool {
+    let covered = brim.iter().filter(|pair| pair[0] == Some(true)).count();
+    let open = brim
+        .iter()
+        .filter(|&&pair| pair == [Some(true), Some(false)])
+        .count();
+    covered * 2 > brim.len() && open * 2 > covered
 }
 
 /// Whether each of `points` lies in `b`'s material, `None` on its boundary or where that cannot
@@ -472,7 +702,18 @@ pub(crate) fn in_material(k: &Kernel, b: &Brep, points: &[Point3]) -> Result<Vec
 
 #[cfg(test)]
 mod tests {
-    use super::{band_width, probe_step, radius_of_chord};
+    use super::{band_width, left_open, probe_step, radius_of_chord};
+
+    /// Most points beside the boss covered, and most of those with none over the boss.
+    #[test]
+    fn a_round_is_left_open_over_a_boss_only_where_most_of_its_brim_says_so() {
+        let (open, shut) = ([Some(true), Some(false)], [Some(true); 2]);
+        let (clear, unread) = ([Some(false); 2], [None, Some(false)]);
+        assert!(left_open(&[open, open, shut, unread]));
+        assert!(!left_open(&[open, open, clear, unread]), "half covered");
+        assert!(!left_open(&[open, shut]), "half open");
+        assert!(!left_open(&[]));
+    }
 
     /// A twentieth of the depth, clear of the far face's zone where that is too little, and
     /// never past the middle.

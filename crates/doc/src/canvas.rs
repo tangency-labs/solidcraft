@@ -310,9 +310,9 @@ impl crate::Document {
         while let PlaneRef::Flipped { base, .. } | PlaneRef::Offset { base, .. } = root {
             root = base;
         }
-        let PlaneRef::Face { anchor: Some(anchor), at, .. } = root else { return None };
+        let PlaneRef::Face { anchor: Some(anchor), at, plane: saved, .. } = root else { return None };
         let body = self.anchored_body(state, &anchor.target)?;
-        let (faces, _) = self.anchored_face_indices(state, body, &anchor.target).ok()?;
+        let (faces, _) = self.attachment_face_indices(anchor, c.component, state, body, (saved, *at)).ok()?;
         let [face] = faces.as_slice() else { return None };
         let face = crate::naming::face_names(body).get(*face).filter(|name| !name.is_empty())?.clone();
         // Without the picture, which the plane does not depend on.
@@ -345,7 +345,11 @@ impl crate::Document {
             let owner = self.model_body_component(body);
             let path = if owner == author { author_path.clone() } else { self.first_path(owner) };
             for (face, _) in crate::naming::face_names(body).iter().enumerate().filter(|(_, n)| **n == name) {
-                let Ok(anchor) = self.capture_face_anchor(body, face, &picked, &path, author, &author_path) else { continue };
+                if crate::merged_side_names::target_on_a_line(self, state, body, face).is_err() {
+                    continue;
+                }
+                let Ok(mut anchor) = self.capture_face_anchor(body, face, &picked, &path, author, &author_path) else { continue };
+                Self::hold_to_bend(&mut anchor, state, body, face);
                 let at = anchor.source_to_author(self, author, body).ok().and_then(|m| crate::mat_inverse(&m)).map(|m| crate::apply_point(&m, on.at));
                 let holds = at.is_some_and(|at| body.body.point_lies_on_face(face, at, 1e-6).ok().flatten().is_some());
                 found.push((anchor, holds));
@@ -385,9 +389,9 @@ impl crate::Document {
             plane = base;
         }
         match plane {
-            PlaneRef::Face { anchor: Some(anchor), .. } => {
+            PlaneRef::Face { anchor: Some(anchor), plane: saved, at, .. } => {
                 let body = self.anchored_body(state, &anchor.target)?;
-                let (faces, _) = self.anchored_face_indices(state, body, &anchor.target).ok()?;
+                let (faces, _) = self.attachment_face_indices(anchor, c.component, state, body, (saved, *at)).ok()?;
                 let to_canvas = anchor.source_to_author(self, c.component, body).ok()?;
                 Some((body, faces, to_canvas))
             }
