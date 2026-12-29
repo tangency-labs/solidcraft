@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use solidcraft_doc::FeatureKind;
 use solidcraft_doc::expr::{self, Kind};
 use solidcraft_geom::prelude::*;
-use solidcraft_sketch::{Analysis, ConstraintKind, CurveKind, Hold, Sketch, keep_point_order, keep_sides_at_zero, solve_with};
+use solidcraft_sketch::{Analysis, ConstraintKind, CurveKind, Hold, Sketch, joints_doubled_back, keep_point_order, keep_sides_at_zero, solve_with};
 
 use super::{CommandSpec, sketch_store};
 use crate::params::{bad, bool_, str_};
@@ -48,7 +48,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&CHANGE_CONTRACT)
         .output(output_schema_for::<ParamChanged>)
         .params(
-        "name, expression (number or text), value?: another name for expression (read when expression is not given as a number or text), \
+        "name, expression (number or text, including a signed diameter taper ratio such as -1:10 for a two-line sketch angle), value?: another name for expression (read when expression is not given as a number or text), \
          unit?: a unit expressions know (mm, in, deg, kg, mm³, m²…; every one is listed in \
          docs/book/src/guide/parameters.md), \"\" or text (new parameters default to their value's kind's unit, a length the design's units; a text \
          parameter's expression is its text, quotes round it optional, or a words expression it is built from, which it follows: \
@@ -329,6 +329,92 @@ fn rename_pending<'a>(s: &mut Session, lookup: &dyn Fn(&str) -> Option<&'a str>)
     Ok(n)
 }
 
+/// A ratio can replace an existing sketch angle as well as edit a taper. An ordinary
+/// angle may have its rays in either order, depending on where the user put the text.
+fn taper_inputs<'a>(s: &mut Session, changes: impl Iterator<Item = (&'a str, &'a mut String)>) -> Result<()> {
+    // A batch can edit both the angle and its named source. Decide the display once,
+    // using the final reference, independently of which entry comes first.
+    let mut pending = HashMap::new();
+    let mut ratios = HashMap::new();
+    for (name, input) in changes {
+        if s.doc.param(name).is_some_and(|p| p.kind() == Kind::Angle) {
+            if let Some(expression) = expr::diametral_taper_expression(input) {
+                ratios.insert(name, expression);
+            }
+            pending.insert(name, input);
+        }
+    }
+    if pending.is_empty() {
+        return Ok(());
+    }
+    let mut updates = Vec::new();
+    let mut used = std::collections::HashSet::new();
+    for feature in &s.doc.features {
+        let FeatureKind::Sketch { sketch, .. } = &feature.kind else { continue };
+        if ratios.is_empty() && sketch.diametral_tapers.is_empty() {
+            continue;
+        }
+        let mut updated = None;
+        for (i, c) in sketch.constraints.iter().enumerate() {
+            let ConstraintKind::Angle { a, b, .. } = c.kind else { continue };
+            let Some(param) = c.param.as_deref().filter(|_| !c.driven) else { continue };
+            let Some(old) = s.doc.param(param) else { continue };
+            let original = expr::without_formula_marker(&old.expr).trim();
+            let source = pending.get(param).map_or(original, |input| expr::without_formula_marker(input).trim());
+            // An inline name can still receive a ratio in the batch that detaches it.
+            for key in [param, original, source] {
+                if let Some((&name, _)) = ratios.get_key_value(key) {
+                    used.insert(name);
+                }
+            }
+            if !pending.contains_key(param) && !pending.contains_key(source) {
+                continue;
+            }
+            // Resubmitting the same name (with or without '=') leaves its display alone.
+            // A literal angle formula, even the one used to store a ratio, is still an angle.
+            if source == original && !pending.contains_key(source) && s.doc.param(source).is_some() {
+                continue;
+            }
+            let taper = ratios.contains_key(param) || ratios.contains_key(source);
+            // A shared parameter can change while a closed group keeps its original sector.
+            if taper == sketch.diametral_tapers.contains(&c.id) || sketch.is_held(&c.id) {
+                continue;
+            }
+            let sk = updated.get_or_insert_with(|| sketch.clone());
+            if taper {
+                let target = sk.constraints.get_mut(i).ok_or_else(|| bad("parameters.change", "missing taper dimension"))?;
+                target.kind = super::sketch::taper_angle(sketch, a, b)?.0;
+                sk.diametral_tapers.insert(c.id.clone());
+            } else {
+                sk.diametral_tapers.remove(&c.id);
+            }
+        }
+        if let Some(sk) = updated {
+            updates.push((feature.id, sk));
+        }
+    }
+    for (id, sk) in updates {
+        sketch_store::write(s.doc_mut(), id, sk)?;
+    }
+    for (name, input) in pending {
+        if used.contains(name)
+            && let Some(expression) = ratios.remove(name)
+        {
+            *input = expression;
+        }
+    }
+    Ok(())
+}
+
+/// Whether a sketch dimension displays its driving parameter as a diameter ratio.
+pub fn is_taper_dimension(doc: &solidcraft_doc::Document, name: &str) -> bool {
+    doc.features.iter().any(|feature| {
+        let FeatureKind::Sketch { sketch, .. } = &feature.kind else { return false };
+        !sketch.diametral_tapers.is_empty()
+            && sketch.constraints.iter().any(|c| c.param.as_deref() == Some(name) && sketch.diametral_tapers.contains(&c.id))
+    })
+}
+
 fn change_param(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "parameters.change";
     let solved = s.solved_sketches();
@@ -389,7 +475,14 @@ fn change_param(s: &mut Session, p: &Value) -> Result<Value> {
         // A value that is just a parameter's name changes that parameter: a dimension made as
         // `w = 20` shows `w`, and `w = 30` typed over it sets `w`.
         let refers_to = s.doc.all_param_exprs().into_iter().find(|(n, _, _)| *n == name).map(|(_, e, _)| e);
-        if refers_to.as_deref().map(str::trim) == Some(new.as_str()) && s.doc.param(&new).is_some() {
+        // The taper editor shows `=slope` as `slope = 1:10`. Editing the right side
+        // changes slope even when the replacement is an ordinary angle.
+        let through = refers_to.as_deref().is_some_and(|text| {
+            text.trim() == new
+                || (expr::without_formula_marker(text).trim() == new
+                    && (expr::diametral_taper_expression(&rhs).is_some() || is_taper_dimension(&s.doc, &name)))
+        });
+        if through && s.doc.param(&new).is_some() {
             changed_through = Some(name);
             name = new.clone();
         }
@@ -403,6 +496,9 @@ fn change_param(s: &mut Session, p: &Value) -> Result<Value> {
             name = new;
         }
         e = Some(rhs);
+    }
+    if let Some(input) = &mut e {
+        taper_inputs(s, std::iter::once((name.as_str(), input)))?;
     }
     let (unit, comment) = (str_(p, "unit"), str_(p, "comment"));
     let patterned = patterned_sketches(s);
@@ -599,7 +695,9 @@ fn held_for_parameter(sketch: &Sketch, exprs: &HashMap<&str, &str>, name: &str) 
 /// dimension that merely references `name` (a length of `width * 2`) is left to the normal
 /// solve, so both ends can still move. The sketch is solved here with those points held, before
 /// the design evaluates from its stored positions. Where holding them can't solve (a symmetry
-/// moves both ends), evaluation solves as before. A sketch that already has offset curves pins
+/// moves both ends), evaluation solves as before. Where it folds a curve back over the one it
+/// runs smoothly into (#39654), the full solve, which goes there in steps, runs with the points
+/// pinned. A sketch that already has offset curves pins
 /// that dimension's first point and runs the full solve, so a tangent cap does not jump to
 /// another branch (#4823).
 fn keep_dimension_start(s: &mut Session, name: &str) {
@@ -624,19 +722,23 @@ fn keep_dimension_start(s: &mut Session, name: &str) {
             continue;
         }
         let reference: Vec<_> = stored.points.iter().map(|p| p.pos).collect();
-        let solved = if trial.offsets.is_empty() && trial.freeform_offsets.is_empty() && trial.freeform_chain_offsets.is_empty() {
-            let hold = Hold { points, radii: Vec::new() };
-            solve_with(&mut trial, &hold, Some(&reference), Analysis::StatusOnly, None).keeps_orientation()
-        } else {
+        let offsets = !(trial.offsets.is_empty() && trial.freeform_offsets.is_empty() && trial.freeform_chain_offsets.is_empty());
+        let hold = Hold { points, radii: Vec::new() };
+        let mut solved = !offsets && solve_with(&mut trial, &hold, Some(&reference), Analysis::StatusOnly, None).keeps_orientation();
+        if offsets || (solved && !joints_doubled_back(stored, &trial).is_empty()) {
             // A solve against stale offset points can stretch an attached cap into a different
             // tangency branch. Keep the start through the complete solve/refresh sequence.
-            let Some(&start) = points.first() else { continue };
-            let Some(p) = trial.points.get_mut(start) else { continue };
-            p.fixed = true;
-            s.doc
+            trial = stored.clone();
+            for &start in hold.points.iter().take(if offsets { 1 } else { hold.points.len() }) {
+                if let Some(p) = trial.points.get_mut(start) {
+                    p.fixed = true;
+                }
+            }
+            solved = s
+                .doc
                 .solve_sketch_with_analysis(&vals, &mut trial, &stored.driving_values(), Some(stored), Analysis::StatusOnly)
-                .is_ok_and(|report| report.keeps_orientation())
-        };
+                .is_ok_and(|report| report.keeps_orientation());
+        }
         if !solved {
             continue;
         }
@@ -750,6 +852,7 @@ fn change_many(s: &mut Session, changes: &Value, solved: &crate::SketchValues, i
         }
         list.push((name.trim().to_string(), e));
     }
+    taper_inputs(s, list.iter_mut().map(|(name, input)| (name.as_str(), input)))?;
     let names: Vec<&str> = list.iter().map(|(n, _)| n.as_str()).collect();
     super::sketch_group::refuse_held_parameters(&s.doc, &names, cmd)?;
     let warned = WarnedFeature::before(&s.model.results);

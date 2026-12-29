@@ -137,6 +137,7 @@ fn in_own_process(test: &str, f: impl FnOnce()) {
 
 /// Entry points that ask no kernel, so have nothing to say here.
 const NO_KERNEL: &[&str] = &[
+    "of_body",
     "inertia_tensor",
     "is_valid",
     "failed_tests",
@@ -169,6 +170,9 @@ const NO_KERNEL: &[&str] = &[
     "left_a_ride",
     // whether a chamfer since the scope cut past an edge it was to keep: a count too
     "cut_past",
+    // whether a round since the scope rolled past an edge it was to keep: a count too
+    "on_worker",
+    "rolled_past",
     // the body told checked for the next blend of it (its stamp read under its lock), no kernel call
     "with_input_checked",
     // how far a taper reached before its walls closed, from the profile: arithmetic, no kernel call
@@ -217,6 +221,8 @@ const ANSWERING: &[&str] = &[
     "fillet_variable_edge",
     "fillet_variable_chain",
     "fillet_variable_chain_edges",
+    "fillet_variable_chains",
+    "fillet_variable_chains_edges",
     "fillet_measured_chain",
     "fillet_measured_chain_edges",
     "hold_line_radii",
@@ -435,6 +441,8 @@ fn every_entry_point_answers() {
     says("fillet_variable_edge", a.fillet_variable_edge(0, p(0.0, 10.0, 10.0), 1, &[0.0, 0.0, 1.0, 1.0], &[2.0, 1.0]));
     says("fillet_variable_chain", a.fillet_variable_chain(&edge, 0.1, p(0.0, 10.0, 10.0), 1, &[0.0, 0.0, 1.0, 1.0], &[2.0, 1.0]));
     says("fillet_variable_chain_edges", a.fillet_variable_chain_edges(&[0], p(0.0, 10.0, 10.0), 1, &[0.0, 0.0, 1.0, 1.0], &[2.0, 1.0]));
+    says("fillet_variable_chains", a.fillet_variable_chains(&[edge.to_vec()], 0.1, p(0.0, 10.0, 10.0), 1, &[0.0, 0.0, 1.0, 1.0], &[2.0, 1.0]));
+    says("fillet_variable_chains_edges", a.fillet_variable_chains_edges(&[vec![0]], p(0.0, 10.0, 10.0), 1, &[0.0, 0.0, 1.0, 1.0], &[2.0, 1.0]));
     says("fillet_measured_chain", a.fillet_measured_chain(&edge, 0.1, p(0.0, 10.0, 10.0), 1, &[0.0, 0.0, 1.0, 1.0], &[2.0, 1.0]));
     says("fillet_measured_chain_edges", a.fillet_measured_chain_edges(&[0], p(0.0, 10.0, 10.0), 1, &[0.0, 0.0, 1.0, 1.0], &[2.0, 1.0]));
     let hold = [p(0.0, 8.0, 10.0), p(10.0, 8.0, 10.0)];

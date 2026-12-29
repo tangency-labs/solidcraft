@@ -73,7 +73,7 @@ pub(super) fn show(ui: &mut egui::Ui, id: &str, host_id: egui::Id, control: Cont
             ui_kit::text(ui, label, ui_kit::Text::Report(id, false));
             let response = ui_kit::text_area(ui, label, egui::Id::unique(id), value, rows, limit);
             *control_rect = Some(response.rect);
-            *changed = response.changed();
+            *changed = super::adapter::changed(ui.ctx(), id) || response.changed();
         }
         Content::GroupedChoice { label, selected, options, headings } => {
             *control_rect = Some(ui_kit::row(ui, label, |ui| ui_kit::dropdown_grouped(ui, id, selected, options, headings)).rect);
