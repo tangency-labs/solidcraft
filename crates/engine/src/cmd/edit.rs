@@ -7098,7 +7098,16 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     };
     trial.construct_only = false;
     trial.redefining = None;
-    let r = r?;
+    // The plane being edited is not built in the trial: asking for it as its own base fails there
+    // before the check below is reached (#3567).
+    let r = r.map_err(|e| {
+        if matches!(old.kind, FeatureKind::ConstructionPlane { .. })
+            && e.to_string().contains(&format!("construction plane `{}` is on a face", old.name))
+        {
+            return bad(cmd, format!("{} can't be built on itself: pick another plane or face", old.name));
+        }
+        e
+    })?;
     let made = r.get("feature").and_then(Value::as_u64).ok_or_else(|| match r.get("occurrences") {
         // A pattern of picked placements adds them again once and keeps no feature (#22942).
         Some(_) => bad(
