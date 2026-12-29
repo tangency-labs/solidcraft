@@ -3403,6 +3403,18 @@ fn a_blend_that_fails_beside_a_loose_imported_edge_names_that_edge() {
     assert!((measure(&rounded).unwrap().volume - want).abs() < 600.0 * 2e-4, "{want}");
 }
 
+/// #42020: after Delete Face takes the bottom away, the faces at the loose edge are still the
+/// file's, so a fillet refused there still names that edge.
+#[test]
+fn a_blend_refused_after_delete_face_still_names_the_loose_imported_edge() {
+    let part = accepted_part(&block_with_an_edge_bowed_off_its_top(2e-4));
+    let bottom = crate::surfaces::nearest_face(&part, Vec3::new(10.0, 15.0, 0.0)).unwrap();
+    let open = crate::remove_faces(&part, &[bottom]).unwrap();
+    assert!(open.is_surface() && open.face_count() == 5);
+    let said = fillet(&open, &[Vec3::new(10.0, 0.0, 10.0)], 1.0).unwrap_err().to_string();
+    assert!(said.contains("the edge at (10.000, 0.000, 10.000) meets its faces only to within "), "{said}");
+}
+
 /// #39712: the fillet of an edge 300 times the file's accuracy off its face is built, and the
 /// check of the feature's result refuses it for the edges' tolerances: that refusal names the edge
 /// too, whether the check runs at the feature's end or with the step. The part is as an import first

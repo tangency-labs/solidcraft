@@ -1958,7 +1958,8 @@ pub(crate) fn faces_taken_away(body: &Body, faces: &[usize]) -> Result<Body> {
     if left.is_empty() {
         return Err(invalid("that would delete every face of the body: to remove the body, select the body itself (not its faces) and delete it"));
     }
-    taken(body, r, &left)
+    // The faces left are the body's own: those read from a file still name the file's face.
+    Ok(crate::ops::carry_imported_sources(taken(body, r, &left)?, &[body], |_| true))
 }
 
 /// `h`, a history over one record whose faces and edges came from the parts `c` numbers, carried

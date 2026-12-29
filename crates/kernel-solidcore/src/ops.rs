@@ -165,7 +165,7 @@ pub(crate) fn with_operand_roles(a: &Body, b: &Body, op: BoolOp, r: Result<Optio
 /// exact B-rep [`Body::history`]: kept, modified or split faces keep their imported identity;
 /// generated faces, faces from disallowed operands (such as a `Cut` tool) and faces merged from
 /// differing sources stay `None`.
-fn carry_imported_sources(body: Body, operands: &[&Body], allowed: impl Fn(usize) -> bool) -> Body {
+pub(crate) fn carry_imported_sources(body: Body, operands: &[&Body], allowed: impl Fn(usize) -> bool) -> Body {
     let has_imported = operands.iter().enumerate().any(|(k, b)| {
         allowed(k) && b.face_sources().is_some_and(|sources| sources.iter().flatten().any(|s| matches!(s, crate::FaceSource::Imported { .. })))
     });
