@@ -873,7 +873,7 @@ fn stored_zip(entries: &[(&str, &str)]) -> Vec<u8> {
 /// higher by a placement of its own in the shape.
 fn slanted_cylinder(start: f64, up: f64) -> Vec<u8> {
     use std::f64::consts::{FRAC_1_SQRT_2 as S, SQRT_2, TAU};
-    let (n, c) = start.sin_cos();
+    let (n, c) = cad_geom::det::sin_cos(start);
     let (x, y, height, turned) = (5.0 * c, 5.0 * n, 10.0 + 5.0 * c, start + TAU);
     let round = format!("2 0 0 0 0 0 1 {c:?} {n:?} 0 {:?} {c:?} 0 5", -n);
     let slant = format!("{:?} 0 {S:?} {S:?} 0 {S:?} 0 1 0", -S);
