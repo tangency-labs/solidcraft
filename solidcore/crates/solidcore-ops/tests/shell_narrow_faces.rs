@@ -478,8 +478,8 @@ fn notches_shell_to(
 fn cone_and_inset(wall: f64) -> [Body; 2] {
     let slant = wall * 1.09_f64.sqrt();
     [
-        solidcore_ops::make_cone([0.0; 3], 25.0, 10.0, 50.0).unwrap(),
-        solidcore_ops::make_cone(
+        make_cone([0.0; 3], 25.0, 10.0, 50.0).unwrap(),
+        make_cone(
             [0.0, 0.0, wall],
             25.0 - 0.3 * wall - slant,
             10.0 - slant,
@@ -527,7 +527,7 @@ fn a_notch_in_the_open_rim_of_a_cone_that_widens_is_shelled() {
     let lean = (high - low) / height;
     let cone = |r: f64, z: f64, wall: f64| {
         let in_by = wall * (1.0_f64 + lean * lean).sqrt();
-        solidcore_ops::make_cone(
+        make_cone(
             [0.0, 0.0, z],
             r + lean * z - in_by,
             high - in_by,
@@ -599,7 +599,7 @@ fn notches_whose_floors_run_out_through_a_side_are_shelled() {
     ));
     // the upper part of a ball of 25, cut at z = 20 (15 round) and at z = 0
     let ball = |r: f64, low: f64| {
-        let ball = solidcore_ops::make_sphere([0.0; 3], r).unwrap();
+        let ball = make_sphere([0.0; 3], r).unwrap();
         let ball = less(
             ball,
             make_box([-30.0, -30.0, 20.0], [60.0, 60.0, 20.0]).unwrap(),
