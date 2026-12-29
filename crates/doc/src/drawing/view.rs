@@ -596,6 +596,15 @@ pub struct Setting<T> {
     pub set_by: SetBy,
 }
 
+/// A view whose position on its sheet is locked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct LockedView(#[serde(with = "crate::ids")] pub u64);
+
+fn locked_position_message(id: u64) -> String {
+    format!("view {} has a locked position: unlock it in Edit View before moving it", ids::encode(id))
+}
+
 /// A section view id in [`Drawing::thin_section_hatches`] and [`Drawing::cut_only_sections`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -1054,6 +1063,9 @@ impl Drawing {
         require(self.views.len() <= MAX_VIEWS, || format!("a drawing has at most {MAX_VIEWS} views"))?;
         // In id order, so each view after this is found by halves.
         require(in_id_order(&self.views, |v| v.id), || "a drawing lists its views by id".into())?;
+        for &LockedView(id) in &self.locked_view_positions {
+            require(self.view(id).is_some(), || format!("unknown view {} in locked view positions", ids::encode(id)))?;
+        }
         for &HatchedSection(id) in &self.thin_section_hatches {
             require(matches!(self.view(id).map(|v| &v.kind), Some(ViewKind::Section { .. })), || {
                 format!("only a section view can hatch thin faces, and {} is not one", ids::encode(id))
@@ -1410,6 +1422,21 @@ impl Drawing {
         Ok(centre)
     }
 
+    /// A lock protects the view's centre, including indirect moves through its parents.
+    /// A deletion removes the lock. A copy and a newly locked view have no prior position to check.
+    pub fn check_locked_positions(&self, before: &Self) -> Result<()> {
+        for &LockedView(id) in self.locked_view_positions.intersection(&before.locked_view_positions) {
+            let old = before.view(id).ok_or_else(|| DocError::Unknown(format!("view {}", ids::encode(id))))?;
+            let new = self.view(id).ok_or_else(|| DocError::Unknown(format!("view {}", ids::encode(id))))?;
+            require(old.sheet == new.sheet && before.view_centre(id)? == self.view_centre(id)?, || locked_position_message(id))?;
+        }
+        Ok(())
+    }
+
+    pub fn position_locked(&self, id: u64) -> bool {
+        self.locked_view_positions.contains(&LockedView(id))
+    }
+
     /// Moves view `id` across its sheet to `to`, one rule for a drag and its preview (which runs it on
     /// a copy of the drawing). A view lined up with its parent takes only its free axis, and with
     /// `break_alignment` is placed apart there, with its letter ([`Self::give_letter`]); a view placed
@@ -1423,11 +1450,27 @@ impl Drawing {
         let lined = self.lined_up_with(id);
         let centres = |d: &Drawing| lined.iter().map(|v| d.view_centre(*v).ok()).collect::<Vec<_>>();
         let before = centres(self);
+        // The drag preview also calls this method directly. Keep the original record until the
+        // new centre and all centres that follow it have passed their locks.
+        let saved = if self.locked_view_positions.is_empty() {
+            None
+        } else {
+            Some((self.views.get(at).cloned().ok_or_else(unknown)?, self.view_centre(id)?))
+        };
         let view = Arc::make_mut(self.views.get_mut(at).ok_or_else(unknown)?);
         view.place = match (view.place, &view.kind) {
             (ViewPlace::Aligned(_), ViewKind::Projected { side, .. }) if !break_alignment => ViewPlace::Aligned(side.along(to)),
             _ => ViewPlace::At([to.x, to.y]),
         };
+        if let Some((saved, old_centre)) = saved {
+            let blocked = std::iter::once((id, Some(old_centre)))
+                .chain(lined.iter().copied().zip(before.iter().copied()))
+                .find(|(v, was)| self.position_locked(*v) && self.view_centre(*v).ok() != *was);
+            if let Some((v, _)) = blocked {
+                *self.views.get_mut(at).ok_or_else(unknown)? = saved;
+                return Err(DocError::Invalid(locked_position_message(v)));
+            }
+        }
         // Placed apart, it needs a letter: the drag and its preview show the same label.
         self.give_letter(id)?;
         let went = lined.iter().zip(before.into_iter().zip(centres(self))).filter(|(_, (b, a))| b != a).map(|(v, _)| *v);
