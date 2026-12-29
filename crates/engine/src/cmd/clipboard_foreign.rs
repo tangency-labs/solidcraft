@@ -416,10 +416,15 @@ pub(super) fn paste(s: &mut Session, p: &Value) -> Result<Value> {
         let mut taken: BTreeSet<_> = copy_parameter_names(&scratch.doc);
         let text_names: BTreeSet<_> = scratch.doc.text_params.iter().map(|p| p.name.clone()).collect();
         if let Some(added) = scratch.doc_mut().feature_mut(id) {
+            added.continuous_pipe_seat = feature.continuous_pipe_seat;
             // A copied Tab and Slot keeps its original's plate face history (#26957).
             added.plate_face_history = feature.plate_face_history;
+            // A copied Boundary Surface through a curve network names its face as its original does.
+            added.network_face_history = feature.network_face_history;
             // A copied Import keeps its original's closed-surface-model reading (#35269).
             added.closed_surface_models = feature.closed_surface_models;
+            // And its reading of units (#33773).
+            added.complex_unit_factors = feature.complex_unit_factors;
             // A pasted cut or join chooses anew which piece keeps a body's name (#29302).
             added.name_kept_by = solidcraft_doc::records_kept_piece(added).then(Vec::new);
             for name in &mut added.param_names {

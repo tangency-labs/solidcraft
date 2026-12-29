@@ -882,6 +882,40 @@ fn a_cylinder_has_a_seam_used_twice_by_its_side() {
     );
 }
 
+/// The top of a plate with 10,000 round holes, one face with 10,001 loops, is read: such a face was
+/// left out for having too many loops, and the plate came in open (#8873).
+#[test]
+fn a_face_with_ten_thousand_holes_is_read() {
+    const SIDE: u32 = 100;
+    let mut w = W::default();
+    let edge = 2.0 * f64::from(SIDE) + 2.0;
+    let corners = [[0.0; 3], [edge, 0.0, 0.0], [edge, edge, 0.0], [0.0, edge, 0.0]].map(|p| (w.vertex(p), p));
+    let rim: Vec<u64> = (0..4)
+        .map(|i| {
+            let line = w.line_edge(corners[i], corners[(i + 1) % 4], true, 1.0);
+            w.oe(line, true)
+        })
+        .collect();
+    let mut bounds = vec![w.bound(&rim, true, true)];
+    // Holes of diameter 1 on a 2 mm grid.
+    for i in 0..SIDE * SIDE {
+        let c = [2.0 + 2.0 * f64::from(i % SIDE), 2.0 + 2.0 * f64::from(i / SIDE), 0.0];
+        let v = w.vertex([c[0] + 0.5, c[1], 0.0]);
+        let circle = w.circle(c, [0.0, 0.0, 1.0], [1.0, 0.0, 0.0], 0.5);
+        let hole = w.add(format!("EDGE_CURVE('',#{v},#{v},#{circle},.T.)"));
+        let hole = w.oe(hole, false);
+        bounds.push(w.bound(&[hole], false, true));
+    }
+    let plane = w.plane([0.0; 3], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+    let face = w.face(&bounds, plane, true);
+    let shell = w.add(format!("OPEN_SHELL('',(#{face}))"));
+    let model = w.add(format!("SHELL_BASED_SURFACE_MODEL('',(#{shell}))"));
+    let s = one_solid(&w.file(&[model]));
+    assert!(s.sheet);
+    assert_eq!(s.brep.faces.len(), 1);
+    assert_eq!(s.brep.faces[0].loops.len(), 10_001);
+}
+
 /// A kernel making the pcurves a use has no closed form for as solidcore's pcurve of a spline on
 /// a cylinder or cone ([`solidcore_ops::pcurve::folded_pcurve`]), on the face's NURBS form.
 struct FoldedTrims;
@@ -5031,6 +5065,186 @@ fn a_ball_bounded_by_its_seam_and_a_point_it_touches_at() {
         let (volume, area) = (4.0 / 3.0 * PI * r * r * r, 4.0 * PI * r * r);
         assert!((mass.volume - volume).abs() < 1e-6 * volume, "touching at {d:?}: {mass:?}, {volume} expected");
         assert!((mass.area - area).abs() < 1e-6 * area, "touching at {d:?}: {mass:?}, {area} expected");
+    }
+}
+
+/// A radius-5 ball closed by discs at x = 4 and, for two openings, y = -4. Its separate seam
+/// runs through -x from (0, 0, -5) to (0, 0, 5), clear of both openings. The sphere's written
+/// axis is independent of that seam. `turned` cycles the coordinates, a proper rotation.
+fn ball_with_separate_seam(axis: V, turned: bool, openings: usize) -> p21::Exchange {
+    use std::f64::consts::PI;
+    let turn = |[x, y, z]: V| if turned { [z, x, y] } else { [x, y, z] };
+    let mut w = W::default();
+    let south = w.vertex(turn([0.0, 0.0, -5.0]));
+    let north = w.vertex(turn([0.0, 0.0, 5.0]));
+    let meridian = w.circle([0.0; 3], turn([0.0, 1.0, 0.0]), turn([-1.0, 0.0, 0.0]), 5.0);
+    let seam = w.add(format!("EDGE_CURVE('',#{south},#{north},#{meridian},.T.)"));
+    let out = w.oe(seam, true);
+    let back = w.oe(seam, false);
+    let mut bounds = vec![w.bound(&[out, back], true, true)];
+    let mut faces = Vec::new();
+    // The closest point to the written pole is between two of the sixteen parameter parts,
+    // not at a part boundary. The physical circles remain exactly x=4 and y=-4, radius 3.
+    let (s, c) = det::sin_cos(PI / 16.0);
+    for (d, x) in [([1.0, 0.0, 0.0], [0.0, c, s]), ([0.0, -1.0, 0.0], [c, 0.0, s])].into_iter().take(openings) {
+        let centre = d.map(|v| 4.0 * v);
+        let at = std::array::from_fn(|i| centre[i] + 3.0 * x[i]);
+        let v = w.vertex(turn(at));
+        let circle = w.circle(turn(centre), turn(d), turn(x), 3.0);
+        let edge = w.add(format!("EDGE_CURVE('',#{v},#{v},#{circle},.T.)"));
+        let sphere_use = w.oe(edge, false);
+        bounds.push(w.bound(&[sphere_use], false, true));
+        let disc_use = w.oe(edge, true);
+        let disc_bound = w.bound(&[disc_use], true, true);
+        let plane = w.plane(turn(centre), turn(d), turn(x));
+        faces.push(w.face(&[disc_bound], plane, true));
+    }
+    let reference = if axis[2].abs() < 0.5 { [0.0, 0.0, 1.0] } else { [1.0, 0.0, 0.0] };
+    let placement = w.axis([0.0; 3], turn(axis), turn(reference));
+    let sphere = w.add(format!("SPHERICAL_SURFACE('',#{placement},5.)"));
+    faces.push(w.face(&bounds, sphere, true));
+    let shell = closed_shell(&mut w, &faces);
+    let solid = w.add(format!("MANIFOLD_SOLID_BREP('ball',#{shell})"));
+    w.file_with_uncertainty(&[solid], 1e-9)
+}
+
+/// #40551: the written pole is δ from the rim point (4,3,0), inside and outside the opening;
+/// its axis has no relation to the separate seam's poles. Each disc removes a cap of height 1:
+/// Vcap = π h² (3R-h)/3 = 14π/3. Thus one opening leaves 162π mm³, two leave 472π/3 mm³.
+/// The caps do not overlap: x≥4 and y≤-4 would give x²+y²≥32>25. Their areas replace 10π
+/// of sphere by 9π of disc each, so the total area is (100-openings)π mm².
+#[test]
+fn a_ball_with_a_separate_seam_and_a_written_pole_beside_a_rim_imports_whole() {
+    use std::f64::consts::PI;
+    let rim_angle = det::atan2(3.0, 4.0);
+    // Zero is the existing pole-crossing case; the far axis (+z) is the working neighbour.
+    for turned in [false, true] {
+        for openings in [1, 2] {
+            let near = [-0.1, -0.03, -1e-3, -1e-5, -1e-7, 0.0, 1e-7, 1e-5, 1e-3, 0.03, 0.1].into_iter().map(|delta| {
+                let (s, c) = det::sin_cos(rim_angle + delta);
+                (format!("delta {delta}"), [c, s, 0.0])
+            });
+            for (placement, axis) in near.chain(std::iter::once(("far axis".into(), [0.0, 0.0, 1.0]))) {
+                let case = format!("rotation {turned}, openings {openings}, {placement}");
+                let ex = ball_with_separate_seam(axis, turned, openings);
+                let read = read_solids_with(&ex, &KernelTrims);
+                assert!(read.failures.is_empty(), "{case}: {:?}", read.failures);
+                let [solid] = read.solids.as_slice() else { panic!("{case}: {} solids", read.solids.len()) };
+                assert!(!solid.sheet, "{case}: {:?}", solid.notes);
+                assert_eq!(solid.brep.faces.len(), openings + 1, "{case}: {:?}", solid.notes);
+                solidcore_ops::record_check::validate(&solid.brep).unwrap_or_else(|e| panic!("{case}: {e:?}"));
+                solidcore_ops::record_check::agreement(&solid.brep).unwrap_or_else(|e| panic!("{case}: {e:?}"));
+                let (body, _) = solidcore_ops::body::Body::from_record(&solid.brep, false).unwrap_or_else(|e| panic!("{case}: {e:?}"));
+                let check = body.check(solidcore_ops::check::CheckLevel::All).unwrap_or_else(|e| panic!("{case}: {e:?}"));
+                assert!(check.is_valid(), "{case}: {check}");
+                let mass = body.mass_properties(1e-9).unwrap_or_else(|e| panic!("{case}: {e:?}"));
+                let expected = (500.0 - 14.0 * openings as f64) * PI / 3.0;
+                assert!((mass.volume - expected).abs() < 1e-6 * expected, "{case}: volume {} vs {expected}", mass.volume);
+                let area = (100.0 - openings as f64) * PI;
+                assert!((mass.area - area).abs() < 1e-6 * area, "{case}: area {} vs {area}", mass.area);
+            }
+        }
+    }
+}
+
+/// A radius-5 ball with three blind bores towards -x, -y and +y, radii 1, 2 and 1 respectively.
+/// Each floor is 1 below its mouth. The separate seam runs through +x from -z to +z, clear
+/// of all three mouths. Only the written sphere axis varies.
+fn ball_with_three_blind_bores(axis: V, placement: usize, swapped: bool) -> p21::Exchange {
+    let turn = |[x, y, z]: V| match placement {
+        0 => [x, y, z],
+        1 => [z, x, y],
+        _ => [-x, y, z],
+    };
+    let mut w = W::default();
+    let south = w.vertex(turn([0.0, 0.0, -5.0]));
+    let north = w.vertex(turn([0.0, 0.0, 5.0]));
+    // Reflection reverses the normal of this oriented semicircle, unlike a bore's outward
+    // direction. Its image still runs from south to north through the image of +x.
+    let normal = turn([0.0, -1.0, 0.0]).map(|v| if placement == 2 { -v } else { v });
+    let meridian = w.circle([0.0; 3], normal, turn([1.0, 0.0, 0.0]), 5.0);
+    let seam = w.add(format!("EDGE_CURVE('',#{south},#{north},#{meridian},.T.)"));
+    let (out, back) = (w.oe(seam, true), w.oe(seam, false));
+    let seam_uses = if swapped { [back, out] } else { [out, back] };
+    let mut bounds = vec![w.bound(&seam_uses, true, true)];
+    let mut faces = Vec::new();
+    let (s, c) = det::sin_cos(PI / 16.0);
+    for (d, reference, radius) in
+        [([-1.0, 0.0, 0.0], [0.0, c, s], 1.0_f64), ([0.0, -1.0, 0.0], [c, 0.0, s], 2.0_f64), ([0.0, 1.0, 0.0], [c, 0.0, s], 1.0_f64)]
+    {
+        let (d, reference) = (turn(d), turn(reference));
+        let height = (25.0_f64 - radius * radius).sqrt();
+        let (mouth, floor) = (d.map(|v| height * v), d.map(|v| (height - 1.0) * v));
+        let top_point = std::array::from_fn(|i| mouth[i] + radius * reference[i]);
+        let bottom_point = std::array::from_fn(|i| floor[i] + radius * reference[i]);
+        let (top, bottom) = (w.vertex(top_point), w.vertex(bottom_point));
+        let mouth_circle = w.circle(mouth, d, reference, radius);
+        let floor_circle = w.circle(floor, d, reference, radius);
+        let rim = w.add(format!("EDGE_CURVE('',#{top},#{top},#{mouth_circle},.T.)"));
+        let base = w.add(format!("EDGE_CURVE('',#{bottom},#{bottom},#{floor_circle},.T.)"));
+        let sphere_use = w.oe(rim, false);
+        bounds.push(w.bound(&[sphere_use], false, true));
+        let base_use = w.oe(base, true);
+        let base_bound = w.bound(&[base_use], true, true);
+        let plane = w.plane(floor, d, reference);
+        faces.push(w.face(&[base_bound], plane, true));
+        let join = w.line_edge((bottom, bottom_point), (top, top_point), true, 1.0);
+        let wall_uses = [w.oe(join, false), w.oe(base, false), w.oe(join, true), w.oe(rim, true)];
+        let wall_bound = w.bound(&wall_uses, true, true);
+        let a = w.axis(floor, d, reference);
+        let cylinder = w.add(format!("CYLINDRICAL_SURFACE('',#{a},{})", real(radius)));
+        faces.push(w.face(&[wall_bound], cylinder, false));
+    }
+    let a = w.axis([0.0; 3], turn(if swapped { neg(axis) } else { axis }), turn([1.0, 0.0, 0.0]));
+    let sphere = w.add(format!("SPHERICAL_SURFACE('',#{a},5.)"));
+    faces.push(w.face(&bounds, sphere, true));
+    let shell = closed_shell(&mut w, &faces);
+    let solid = w.add(format!("MANIFOLD_SOLID_BREP('bored ball',#{shell})"));
+    w.file_with_uncertainty(&[solid], 1e-9)
+}
+
+/// #40551: three blind bores and a detached pole-to-pole seam, as in the supplied part, with
+/// round dimensions: R=5, bore radii 1,2,1, cylinder lengths 1. A radius-r bore's mouth is
+/// at h=√(25-r²). It removes a cap π∫ₕ⁵(25-t²)dt = π(250-(50+r²)h)/3 and a cylinder
+/// of volume πr². With h₁=2√6 and h₂=√21, the remaining volume is
+/// π(204√6+54√21-268)/3 mm³. The bores are disjoint: the opposite floors are separated,
+/// and the -x bore has x≤1-2√6<-3, beyond either y bore's radial extent of at most 2.
+/// Subtracting the cap areas 10π(5-h) and adding each wall 2πr and floor πr² leaves
+/// area π(40√6+10√21-36) mm².
+///
+/// The north pole is δ from (0,2√6,1)/5, inside the +y mouth for δ<0 and outside for δ>0.
+/// The south pole stays inside the wider -y mouth for every listed offset. The original
+/// z axis is safe. Reversing the written axis swaps the poles without changing the body.
+#[test]
+fn a_ball_with_three_blind_bores_and_a_written_pole_beside_a_rim_imports_whole() {
+    let rim_angle = det::atan2(1.0, 24.0_f64.sqrt());
+    for placement in 0..3 {
+        for swapped in [false, true] {
+            let near = [-0.1, -0.03, -1e-3, -1e-5, -1e-7, 1e-7, 1e-5, 1e-3, 0.03, 0.1].into_iter().map(|delta| {
+                let (s, c) = det::sin_cos(rim_angle + delta);
+                (format!("delta {delta}"), [0.0, c, s])
+            });
+            // The same part with its original axis already correct is the working neighbour.
+            for (label, axis) in near.chain(std::iter::once(("original axis".into(), [0.0, 0.0, 1.0]))) {
+                let case = format!("placement {placement}, swapped {swapped}, {label}");
+                let ex = ball_with_three_blind_bores(axis, placement, swapped);
+                let read = read_solids_with(&ex, &KernelTrims);
+                assert!(read.failures.is_empty(), "{case}: {:?}", read.failures);
+                let [solid] = read.solids.as_slice() else { panic!("{case}: {} solids", read.solids.len()) };
+                assert!(!solid.sheet, "{case}: {:?}", solid.notes);
+                assert_eq!(solid.brep.faces.len(), 7, "{case}: {:?}", solid.notes);
+                solidcore_ops::record_check::validate(&solid.brep).unwrap_or_else(|e| panic!("{case}: {e:?}"));
+                solidcore_ops::record_check::agreement(&solid.brep).unwrap_or_else(|e| panic!("{case}: {e:?}"));
+                let (body, _) = solidcore_ops::body::Body::from_record(&solid.brep, false).unwrap_or_else(|e| panic!("{case}: {e:?}"));
+                let check = body.check(solidcore_ops::check::CheckLevel::All).unwrap_or_else(|e| panic!("{case}: {e:?}"));
+                assert!(check.is_valid(), "{case}: {check}");
+                let mass = body.mass_properties(1e-9).unwrap_or_else(|e| panic!("{case}: {e:?}"));
+                let volume = (204.0 * 6.0_f64.sqrt() + 54.0 * 21.0_f64.sqrt() - 268.0) * PI / 3.0;
+                assert!((mass.volume - volume).abs() < 1e-6 * volume, "{case}: volume {} vs {volume}", mass.volume);
+                let area = (40.0 * 6.0_f64.sqrt() + 10.0 * 21.0_f64.sqrt() - 36.0) * PI;
+                assert!((mass.area - area).abs() < 1e-6 * area, "{case}: area {} vs {area}", mass.area);
+            }
+        }
     }
 }
 
@@ -11035,17 +11249,17 @@ fn vertices_shared_by_raised_boundary_edges_hold_the_larger_tolerance() {
 
 /// #19756: the note on edges off their faces gives the gap itself, not the tolerance that covers
 /// it with a margin, and where the widest is. The kernel's check takes no edge tolerance of 1000
-/// times the body's or more (`LARGE_SMALL_SIZE_RATIO`), and the import gives an edge off a plane
-/// three times its gap (`SURFACE_GAP_MARGIN`), so in a file that states 1e-5 mm the check refuses
-/// from a gap of 1000 / 3 x 1e-5 = 0.0033333 mm. From there the note says what to change in the
-/// file. 0.0033 mm is just below (tolerance 0.0099 mm, under the limit of 0.01) and 0.00337 mm
-/// just above (0.01011 mm). 5e-6 mm is under the stated 1e-5 mm and noted all the same, as three
-/// times it is over: the note must not say that the gap is more than the file states. The plane
-/// of the block's wall at x = 10 stands the whole gap off the wall's four edges.
+/// times the body's or more (`LARGE_SMALL_SIZE_RATIO`), and the record has three times the gap
+/// (`SURFACE_GAP_MARGIN`), so in a file that states 1e-5 mm the check refuses it from a gap of
+/// 1000 / 3 x 1e-5 = 0.0033333 mm: 0.0033 mm is just below (tolerance 0.0099 mm, under the limit
+/// of 0.01) and 0.00337 mm just above (0.01011 mm). The note says the same on both sides: that a
+/// part is refused, and what to do then, is for the check's caller to say (#37379). 5e-6 mm is
+/// under the stated 1e-5 mm and noted all the same, as three times it is over: the note must not
+/// say that the gap is more than the file states. The plane of the block's wall at x = 10 stands
+/// the whole gap off the wall's four edges.
 #[test]
-fn the_note_on_edges_off_their_faces_gives_the_gap_and_says_what_to_change() {
+fn the_note_on_edges_off_their_faces_gives_the_gap_and_leaves_the_verdict_to_the_check() {
     let relative = "Edge tolerance relative to brep tolerance";
-    let advice = "rebuild the faces there so that they meet, then export it again";
     for (off, held) in [(5e-6, true), (7.5e-5, true), (0.0033, true), (0.00337, false), (0.02, false)] {
         let s = one_solid(&block_with_a_wall_at(10.0 + off, [0.0; 4], [false; 4], false));
         let note = s.notes.iter().find(|n| n.contains("edges lie off their faces' surfaces")).unwrap_or_else(|| panic!("{off}: {:?}", s.notes));
@@ -11053,9 +11267,7 @@ fn the_note_on_edges_off_their_faces_gives_the_gap_and_says_what_to_change() {
         let gap: f64 = note.split("(up to ").nth(1).and_then(|t| t.split(" mm").next()).unwrap().parse().unwrap();
         assert!(gap >= off * 0.999 && gap <= off * 1.01, "the gap of {off} mm, not its tolerance: {note}");
         assert!(note.contains("the edge from (10.000, 0.000, 0.000) to (10.000, 10.000, 0.000)"), "an edge of the wall: {note}");
-        assert_eq!(note.contains(advice), !held, "{note}");
-        assert_eq!(note.contains("; 4 of them by 3.33e-3 mm or more, too far for a part accurate to 0.00001 mm"), !held, "{note}");
-        // The advice is given where the kernel's check refuses the edges, and only there.
+        assert!(note.ends_with("): their tolerances cover the gaps"), "no verdict on the part: {note}");
         let (body, _) = solidcore_ops::body::Body::from_record(&s.brep, true).unwrap();
         let check = body.check(solidcore_ops::check::CheckLevel::All).unwrap();
         assert!(!held || check.is_valid(), "{off}: {check}");
