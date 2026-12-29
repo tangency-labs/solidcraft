@@ -243,8 +243,10 @@ floor or several faces at different heights, and follows them when they move. A 
 starts inside a body runs on until it leaves it instead, which is how a Cut To Next is made. It
 is refused, with the reason, where part of the profile meets no body, where part runs on past
 the side of a body that covers only part of it (split the profile, or use To Object), where the
-profile starts partly inside a body and partly outside, and for a Cut that starts outside every
-body. To Next doesn't yet go with Two Sides, Symmetric, a taper or a thin wall.
+profile of anything but a Cut starts partly inside a body and partly outside, and for a Cut that
+starts wholly outside every body. A Cut whose profile runs past the edge of a body is not refused:
+it cuts from the part of the profile that starts inside, and nothing from the rest. To Next
+doesn't yet go with Two Sides, Symmetric, a taper or a thin wall.
 
 Dragging Extrude's distance arrow stops at flat faces parallel to the profile that lie over it,
 such as the far side of the block a cut goes into: once the arrow's tip comes within a few
@@ -270,7 +272,8 @@ narrower than it) is refused. The refusal says as much as is known of how wide t
 far from the start it closes, a distance that builds and a taper that builds; with two sides,
 several profiles or a profile with holes it also says which part those are for. When an inward
 taper closes the whole profile before the far end, the body ends there and the feature's warning
-says how far it reached. A taper
+says how far it reached. It says the same of a hole that an outward taper closes part way, and
+of a body or a hole that closes before it reaches a slanted or curved To face. A taper
 composes with a start offset (a drafted pocket that starts part way up a part): the offset moves
 the profile along the normal and the sides are drafted from there, so the profile is the section
 at the start whatever the offset. On a symmetric extrude the taper drafts both halves from the
@@ -298,7 +301,12 @@ square to the path. Beside a curve they are still cut on the plane that halves t
 a message, in these cases: an ellipse or a spline, a side whose lines and arcs join slightly out of
 tangent within the profile's reach of the corner, a twisted or scaled sweep, a sweep with guide
 rails, a surface sweep and a profile that reaches the centre of an arc. On the inside of the corner
-such a sweep can lose a little volume.
+such a sweep can lose a little volume. A surface sweep cuts only the walls beside the corner, and
+keeps those further on where the path curves back across that plane. For a profile drawn square
+to the path, along lines and arcs in the corner's plane: where an arc just past the corner bends
+back toward that plane before the whole profile is past it, the walls beside the corner and those
+further on can't be told apart on that plane, so the surface sweep is refused and says where. A
+wider arc there, or Sweep, makes it.
 
 Editing an extrusion retains its signed distances, From/To Object inputs, taper expressions
 and explicit body targets. Revolve edits retain world, sketch, explicit-line and model-edge or face axes, both
@@ -679,6 +687,11 @@ or with a solid.
    a **Cut with** choice appears, and **Whole body** makes all of it cut.
 4. Press OK.
 
+The largest piece keeps the body's name, and the others are named after it: `Body1 (1)` and so on. The
+name stays on that piece when a later change of size makes another piece larger, and in a copy of the
+split. When a whole solid cuts, the part inside the solid keeps the name instead, whatever its size.
+Pieces of an open surface have no volume, so there the side of the tool decides.
+
 A solid leaves two pieces: the part inside it, and the rest. The solid itself stays as it was. A
 surface cuts as it is, without being extended, so it must reach all the way through the body.
 To cut with several bodies at once, add the rest under **Other bodies**; each of them must cut
@@ -814,9 +827,11 @@ turned a quarter round where needed, so bodies whose cuts touch never look alike
   section off.
 - Click a cut face to select it, together with other faces if you like: the view's corner shows
   its area and perimeter when it shows measurements, **Measure** takes it, and **Look At** faces
-  it. Each separate piece of the cut is a cut face of its own. It is not a face of the body, so
-  tools that change faces don't take it, and it is let go when its plane moves or is hidden. Cut
-  faces of mesh bodies can't be selected.
+  it. Each separate piece of the cut is a cut face of its own. Once the pointer was on a cut face,
+  its edges and corners can be clicked too, so **Measure** gives the distance between two points
+  or edges of the cut. None of these belong to the body, so tools that change faces or edges don't
+  take them, and they are let go when their plane moves or is hidden. Cut faces of mesh bodies
+  can't be selected.
 - **Look At** faces a cut squarely from its open side, centred on what the plane cuts, and from
   the other side when asked again. Click the section's row in the browser and press Ctrl+8 or the
   button, or choose it in the row's menu; in the cut face's menu it is **Look At Section**. A

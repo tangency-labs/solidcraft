@@ -462,13 +462,15 @@ fn board_tab_gone(asked: Option<u64>, active: u64) -> bool {
 }
 
 /// Files read in stages: STEP to insert or open (not IGES, FreeCAD or Rhino, which are first
-/// restated as STEP), by the reader the request names, and designs to open (#10198).
+/// restated as STEP, nor STEP XML, whose solids are in other files), by the reader the request
+/// names, and designs to open (#10198).
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 fn staged_kind(request: &Request) -> bool {
     let p = &request.path;
     let step = matches!(request.kind, Kind::Insert | Kind::Open)
         && solidcraft_engine::io::is_step_path(p)
         && !solidcraft_engine::io::is_iges_path(p)
+        && !solidcraft_engine::io::is_step_xml_path(p)
         && !solidcraft_engine::io::is_native_cad_path(p);
     step || (request.kind == Kind::Open && solidcraft_engine::io::is_design_path(p))
 }
@@ -986,7 +988,10 @@ pub(crate) fn preferred_options(app: &SolveApp, path: &str) -> serde_json::Map<S
         out.insert("history".into(), json!("solids"));
     }
     let step = solidcraft_engine::io::is_step_file_path(path);
-    let cadmpeg_reads = step || solidcraft_engine::io::is_iges_path(path) || solidcraft_engine::io::is_native_cad_path(path);
+    let cadmpeg_reads = step
+        || solidcraft_engine::io::is_step_xml_path(path)
+        || solidcraft_engine::io::is_iges_path(path)
+        || solidcraft_engine::io::is_native_cad_path(path);
     if cadmpeg_reads && app.preferences.cadmpeg_import {
         out.insert("reader".into(), json!("cadmpeg"));
     } else if step && crate::toolbar::STEP_PMI_BY_DEFAULT {
@@ -3773,7 +3778,9 @@ mod tests {
             let browse = crate::scenario::handle_at("plugin_dialog:browse:library").expect("Browse has its own handle");
             assert_ne!(editor, browse);
             h.step(&json!({"click":{"handle":"plugin_dialog:field:library"}})).unwrap();
-            h.step(&json!({"text":library.to_string_lossy()})).unwrap();
+            // Typed in the window: only the person picks the folder a run may read.
+            h.frame_with(vec![egui::Event::Text(library.to_string_lossy().into_owned())]);
+            h.frames(2);
             let id = h.app.plugin_menu.dialogs.last().unwrap().id;
             choose_file(&mut h.app);
             // Keep file execution queued while inspecting the exact request the form submits.
@@ -4163,7 +4170,8 @@ M30
     /// A STEP or IGES file is read by SolidCraft's own reader, which keeps the STEP text (an IGES
     /// file restated as STEP); with "Import with cadmpeg" on, by cadmpeg's STEP or IGES decoder
     /// into records, with no STEP text kept. Both bring the same washer, packed or not, and the same
-    /// 10 × 20 × 30 mm box (6000 mm³) written as an IGES manifold solid.
+    /// 10 × 20 × 30 mm box (6000 mm³) written as an IGES manifold solid. The part files of a STEP
+    /// XML assembly follow the preference too.
     #[test]
     fn cadmpeg_import_preference_reads_step_and_iges_with_cadmpeg_into_records() {
         use cad_values::Vec3;
@@ -4185,6 +4193,8 @@ M30
             for on in [false, true] {
                 let mut app = SolveApp::new(Session::default(), Default::default());
                 app.preferences.cadmpeg_import = on;
+                let part_files = preferred_options(&app, "assembly.stpx").get("reader").cloned();
+                assert_eq!(part_files, on.then(|| serde_json::json!("cadmpeg")), "the part files of a STEP XML file: preference {on}");
                 app.insert_path(&path);
                 let import = app.session.doc.features.iter().find_map(|f| match &f.kind {
                     solidcraft_engine::doc::FeatureKind::Import { step, records, .. } => Some((step.is_empty(), records.is_some())),
@@ -5786,7 +5796,11 @@ M30
         let mut app = SolveApp::new(Session::default(), Default::default());
         let bodies = |app: &SolveApp| app.session.world_state().unwrap().bodies.len();
         assert!(staged_kind(&Request::new(&path, Kind::Insert)) && staged_kind(&Request::new(&path, Kind::Open)));
-        assert!(!staged_kind(&Request::new("part.igs", Kind::Insert)) && !staged_kind(&Request::new("part.solidcraft", Kind::Insert)));
+        assert!(
+            !staged_kind(&Request::new("part.igs", Kind::Insert))
+                && !staged_kind(&Request::new("assembly.stpx", Kind::Open))
+                && !staged_kind(&Request::new("part.solidcraft", Kind::Insert))
+        );
         app.file_load.queued.push_back(Request::new(&path, Kind::Insert));
         start_staged(&mut app);
         tick(&mut app, &ctx);
