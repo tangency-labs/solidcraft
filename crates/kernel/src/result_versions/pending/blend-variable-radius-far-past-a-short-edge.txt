@@ -1,1 +1,1 @@
-blend: a variable round traced far past a short edge, over planes much larger than the edge, reads its radius at the point's own place along the edge (#43473)
+blend: a variable round of a short edge on planes much larger than it reads its radius at the point's own place along the edge, and a radius law no longer runs off past the edge where a flat face ends it (#43473)

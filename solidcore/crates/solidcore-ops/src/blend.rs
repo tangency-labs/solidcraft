@@ -16885,7 +16885,7 @@ fn fillet_variable_once(
                     );
                     curved.set(beside_a_curved_face(b, &chain)?);
                     let laws = if chain.len() == 1 {
-                        vec![law.clone()]
+                        vec![law.clone().levelling_off()]
                     } else {
                         // A vertex inside the chain is a seam's, not an end the law can start from.
                         if let VariableStart::Vertex(start) = start {

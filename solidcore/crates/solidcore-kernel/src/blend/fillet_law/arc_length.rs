@@ -660,6 +660,8 @@ impl FilletLaw {
             divides_at_rounding: self.divides_at_rounding || map.curvature_jumps || closed,
             rounding_let_by: self.rounding_let_by.clone(),
             joins_smoothly: true,
+            may_level: self.may_level,
+            level: self.level,
         }))
     }
 }

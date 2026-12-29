@@ -22,6 +22,7 @@
 //! is not the fork's. There is no recursion and no unbounded loop (7 and 65 fixed samples,
 //! the 65 at most 33 times).
 
+use super::level_law::{level_past_ends, FarPlanes};
 use crate::blend::fillet_executive::session::SolverObject;
 use crate::blend::fillet_solver::p1::test_manifold_tangent_rollover;
 use crate::blend::fillet_solver::p5::{edge_bounds_material, is_concave_edge};
@@ -69,7 +70,7 @@ fn smos_min(a: f64, b: f64) -> f64 {
 
 /// Unit tangent of `edge_id` leaving `vertex_id`, or `None` when `edge_id` is not
 /// incident on `vertex_id` or its end tangent cannot be evaluated or unitized.
-fn leaving_tangent(
+pub(super) fn leaving_tangent(
     k: &Kernel,
     target: &Brep,
     edge_id: EdgeId,
@@ -97,7 +98,7 @@ fn leaving_tangent(
 }
 
 /// A line or a B-spline with its whole control polygon on a line to roundoff.
-fn straight_side(curve: &Curve, chord: f64) -> bool {
+pub(super) fn straight_side(curve: &Curve, chord: f64) -> bool {
     match curve.kind() {
         CurveKind::Line(_) => true,
         CurveKind::BSpline(spline) if chord.is_finite() && chord > 0.0 => {
@@ -423,7 +424,11 @@ fn curved_concave_end_reach(
 /// # Errors
 ///
 /// A failed law evaluation is its error, not its status number as a radius (#21908).
-fn largest_law_radius(vr: &mut VariableRadiusFs, stretch: &Extent1d, radius: f64) -> Result<f64> {
+pub(super) fn largest_law_radius(
+    vr: &mut VariableRadiusFs,
+    stretch: &Extent1d,
+    radius: f64,
+) -> Result<f64> {
     let law_ivl = vr.fillet_law_interval();
     let mut largest = radius;
     for i in 0..=64 {
@@ -454,6 +459,9 @@ fn largest_law_radius(vr: &mut VariableRadiusFs, stretch: &Extent1d, radius: f64
 /// radius: the stretch is grown from the edge alone until it holds the reach it asks for. A law
 /// with no such stretch keeps `whole`, the largest radius over the whole run-on.
 ///
+/// Returned with the reach is how far past an end, in the edge's parameter, a rail meets such a
+/// side: 0 where none leans back, `None` for a law with no such stretch.
+///
 /// `middle` is the radius the solver's offsets have, `half_tan` the tangent of half the faces'
 /// angle, `length` the distance between the edge's ends and `run_on` how far past them, in the
 /// edge's parameter, the trace can run at all.
@@ -474,7 +482,7 @@ fn along_edge_reach(
     whole: f64,
     length: f64,
     run_on: f64,
-) -> Result<f64> {
+) -> Result<(f64, Option<f64>)> {
     // Each step grows the stretch by a quarter more than it lacks, so a law that has one is
     // through in a few; one that is not by then takes the whole run-on's radius.
     const STEPS: usize = 32;
@@ -502,7 +510,7 @@ fn along_edge_reach(
             let back = 0.5 * (reach - radius);
             let needed = back * law_ivl.length() / length;
             if needed <= past {
-                return Ok(reach);
+                return Ok((reach, Some(smos_max(needed, 0.0))));
             }
             past = GROWTH * needed;
             let traced = past < run_on;
@@ -511,7 +519,7 @@ fn along_edge_reach(
             }
         }
     }
-    reach_for(whole)
+    Ok((reach_for(whole)?, None))
 }
 
 /// `sm_ExtendTraceToItsRails(pFS)` (fork, WR-609/WR-610): sets the solver's trace reach
@@ -606,6 +614,8 @@ pub(crate) fn extend_trace_to_its_rails(
     let factor = base.extension_factor();
     let edgeuses = [base.edgeuse(0)?, base.edgeuse(1)?];
     if let SolverObject::VariableRadius(vr) = &mut *solver {
+        // measured again each time: this can run more than once on one solver
+        vr.law.level = None;
         let law_ivl = vr.fillet_law_interval();
         run_on = 5.0 * factor * law_ivl.length();
         let traced = Extent1d::from_min_max(law_ivl.min() - run_on, law_ivl.max() + run_on);
@@ -616,7 +626,7 @@ pub(crate) fn extend_trace_to_its_rails(
     if !positive {
         return Ok(());
     }
-    let reach = (2.0 / det::tan(angle / 2.0) + 1.0) * radius;
+    let mut reach = (2.0 / det::tan(angle / 2.0) + 1.0) * radius;
     let [eu0, eu1] = edgeuses;
     let edge_faces = [
         match eu0 {
@@ -631,7 +641,7 @@ pub(crate) fn extend_trace_to_its_rails(
     let length = curve
         .evaluate_point(k, interval.min())?
         .distance(curve.evaluate_point(k, interval.max())?);
-    let along_reach = along_edge_reach(
+    let (along_reach, needed) = along_edge_reach(
         k,
         target,
         solver,
@@ -644,6 +654,23 @@ pub(crate) fn extend_trace_to_its_rails(
         length,
         run_on,
     )?;
+    let far = FarPlanes {
+        curve: &curve,
+        interval,
+        bases,
+        faces: edge_faces,
+        half_tan: det::tan(angle / 2.0),
+        length,
+        factor,
+    };
+    if let SolverObject::VariableRadius(vr) = &mut *solver {
+        if level_past_ends(k, target, vr, edge_id, &far, needed)? {
+            // the radii the trace meets now, not those of the law continued without end
+            let law_ivl = vr.fillet_law_interval();
+            let traced = Extent1d::from_min_max(law_ivl.min() - run_on, law_ivl.max() + run_on);
+            reach = (2.0 / far.half_tan + 1.0) * largest_law_radius(vr, &traced, middle)?;
+        }
+    }
 
     // Each base surface's parameter directions that run across or along the edge (by the
     // edge's direction on it in 3D proportions), and whether the default reaches.

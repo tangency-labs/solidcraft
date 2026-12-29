@@ -546,7 +546,10 @@ impl FilletSolver {
                         // Not upstream: and further while the foot is where the search
                         // stopped, not where the point is. A plane stored far larger than its
                         // face carries the trace many lengths of a short edge past it, and the
-                        // radius read at the search's end was not the law's at the point.
+                        // radius read at the search's end was not the law's at the point. A law
+                        // that bends has no radius for a round that far out, and stays read at
+                        // the search's end.
+                        let far = var_rad.law.holds_far_out()?;
                         let natural = curve.natural_interval();
                         let foot = loop {
                             let solutions = curve.global_point_solve::<NoObject>(
@@ -567,7 +570,7 @@ impl FilletSolver {
                                 ));
                             };
                             let t = foot.start.param(0)?;
-                            match wider_foot_search(&ivl, &natural, t) {
+                            match wider_foot_search(&ivl, &natural, t).filter(|_| far) {
                                 Some(wider) => ivl = wider,
                                 None => break t,
                             }

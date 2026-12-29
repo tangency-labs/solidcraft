@@ -34,6 +34,7 @@ use common::*;
 
 use std::f64::consts::PI;
 
+use solidcore::curve::line::Line;
 use solidcore::math::det;
 use solidcore::Vec3;
 use solidcore_ops::sweep::{extrude, Curve, DraftCorner};
@@ -250,44 +251,178 @@ fn a_variable_round_is_its_closed_form_either_way() {
     }
 }
 
-/// #43473: a short edge on planes stored far larger than their faces: a 300 cube cut down to its corner,
-/// 12 long, so the edge's two faces keep the cube's 300 square planes. The round is traced over
-/// the whole of them, 12 edge lengths past the edge, and the law's place there was looked for only
-/// two lengths past it, so the radius was wrong and no surface was made ("Fillet Surface
-/// Computation Failure"). Each round is the closed form the same edge has on small planes; one of
-/// one radius built before.
+/// What is left of a cube of `size` past the plane `x = length + slant * y`: its edge along x at
+/// y = 0 on the top is `length` long, between two faces that keep the cube's planes. The edge's
+/// curve is an unbounded line, as it is on a part the app cuts.
+fn short_edge_of_a_large_block(size: f64, length: f64, slant: f64) -> Body {
+    let whole = make_box([0.0; 3], [size; 3]).unwrap();
+    let far = 4.0 * size;
+    let rest = [
+        [length - 10.0 * slant, -10.0],
+        [far, -10.0],
+        [far, 2.0 * size],
+        [length + 2.0 * size * slant, 2.0 * size],
+    ];
+    let rest = prism(&rest, 2.0 * size, [0.0, 0.0, 1.0], |[x, y]| [x, y, -10.0]);
+    let cut = solidcore_ops::boolean::boolean(whole, rest, solidcore_ops::BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let e = edge_at(&cut, [length / 2.0, 0.0, size]);
+    {
+        let mut b = cut.kernel();
+        let id = b.edge_list()[e];
+        let edge = b.edge(id).unwrap();
+        let (lo, hi) = (edge.interval.min(), edge.interval.max());
+        let k = solidcore::kernel::Kernel::default();
+        let old = edge.curve.as_ref().unwrap();
+        let start = old.evaluate_point(&k, lo).unwrap();
+        let along = (old.evaluate_point(&k, hi).unwrap() - start) / (hi - lo);
+        let line = Line::create_canonical(start - along * lo, along);
+        b.edge_mut(id).unwrap().curve = Some(line.into());
+    }
+    cut
+}
+
+/// The knots and control radii of the straight law through the radii `r` at the shares `at`.
+fn straight(at: &[f64], r: &[f64]) -> (usize, Vec<f64>, Vec<f64>) {
+    let mut knots = vec![0.0];
+    knots.extend(at);
+    knots.push(1.0);
+    (1, knots, r.to_vec())
+}
+
+/// Those of the app's smooth law through three radii: two cubics, with the slope between its
+/// neighbours at the middle one and the slope to it at each end.
+fn smooth(m: f64, [r0, rm, r1]: [f64; 3]) -> (usize, Vec<f64>, Vec<f64>) {
+    let h = 1.0 - m;
+    let (s0, s1, s2) = ((rm - r0) / m, r1 - r0, (r1 - rm) / h);
+    let radii = vec![
+        r0,
+        r0 + s0 * m / 3.0,
+        rm - s1 * m / 3.0,
+        rm,
+        rm + s1 * h / 3.0,
+        r1 - s2 * h / 3.0,
+        r1,
+    ];
+    let knots = vec![0.0, 0.0, 0.0, 0.0, m, m, m, 1.0, 1.0, 1.0, 1.0];
+    (3, knots, radii)
+}
+
+/// The radius of the law through [`smooth`]'s radii, or [`straight`]'s, at a share of the edge
+/// (de Casteljau on the span the share lies in).
+fn radius_at((degree, knots, radii): &(usize, Vec<f64>, Vec<f64>), share: f64) -> f64 {
+    let mut ends = knots.clone();
+    ends.dedup();
+    let span = (1..ends.len() - 1).filter(|&i| share > ends[i]).count();
+    let x = (share - ends[span]) / (ends[span + 1] - ends[span]);
+    let mut points = radii[degree * span..=degree * (span + 1)].to_vec();
+    while points.len() > 1 {
+        points = points
+            .windows(2)
+            .map(|p| p[0] + x * (p[1] - p[0]))
+            .collect();
+    }
+    points[0]
+}
+
+/// #43473: a short edge on planes stored far larger than their faces, a 300 or 1000 cube cut down
+/// to its corner. The round is traced over the whole of the planes, up to 270 edge lengths past
+/// the edge. The law's place there was looked for only two lengths out, and the law continued to
+/// its true place is no radius of the round: a line falls far below 0, and the cubics of a smooth
+/// law reach thousands of times the round's radii. No surface was made ("Fillet Surface Computation
+/// Failure").
+///
+/// Built square to the edge, each takes `A_S` times the integral of `r^2` along the edge; the
+/// rolling ball takes what it takes from a block drawn as small as the part.
 #[test]
 fn a_variable_round_builds_on_planes_far_larger_than_its_faces() {
     all_fixes();
-    let body = || {
-        let whole = make_box([0.0; 3], [300.0; 3]).unwrap();
-        let rest = make_box([12.0, -10.0, 200.0], [400.0, 400.0, 400.0]).unwrap();
-        solidcore_ops::boolean::boolean(whole, rest, solidcore_ops::BooleanOp::Subtract)
-            .unwrap()
-            .unwrap()
-    };
-    for r in [[1.0, 2.0], [2.9, 3.0], [0.0, 3.0], [3.0, 0.0]] {
-        let b = body();
+    let laws = [
+        (300.0, 12.0, straight(&[0.0, 1.0], &[1.0, 2.0])),
+        (300.0, 12.0, straight(&[0.0, 1.0], &[2.9, 3.0])),
+        (300.0, 12.0, straight(&[0.0, 1.0], &[0.0, 3.0])),
+        (300.0, 12.0, straight(&[0.0, 1.0], &[3.0, 0.0])),
+        (300.0, 19.0, straight(&[0.0, 0.22, 1.0], &[1.2, 1.56, 2.66])),
+        (300.0, 7.547, smooth(0.524, [2.108, 2.204, 1.853])),
+        (1000.0, 5.5, smooth(0.3, [0.7, 1.2, 1.0])),
+    ];
+    for (size, length, law) in laws {
+        let (degree, knots, radii) = &law;
+        let taken = |b: &Body, top: f64, section| {
+            let before = volume(b);
+            let e = edge_at(b, [length / 2.0, 0.0, top]);
+            let start = [0.0, 0.0, top];
+            fillet_variable_from_section(b, e, start, *degree, knots, radii, section)
+                .unwrap_or_else(|e| panic!("{radii:?} {section:?} at {top}: {e:?}"));
+            assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{radii:?}");
+            before - volume(b)
+        };
+        // (Simpson's rule on each half of 2000 steps: far below the tolerance on these laws)
+        let n = 4000;
+        let square: f64 = (0..=n)
+            .map(|i| {
+                let weight = match i {
+                    0 | 4000 => 1.0,
+                    i if i % 2 == 1 => 4.0,
+                    _ => 2.0,
+                };
+                let r = radius_at(&law, f64::from(i) / f64::from(n));
+                weight * r * r * length / (3.0 * f64::from(n))
+            })
+            .sum();
+        let want = section_area(RoundSection::SquareToEdge, PI / 2.0, 0.0) * square;
+        let large = || short_edge_of_a_large_block(size, length, 0.0);
+        let got = taken(&large(), size, RoundSection::SquareToEdge);
+        // (a round's volume is as little as a billionth of the part's)
+        let tol = 1e-3 * want + 1e-14 * size * size * size;
+        assert!((got - want).abs() < tol, "{radii:?}: {got} vs {want}");
+
+        let small = make_box([0.0; 3], [length, 20.0, 20.0]).unwrap();
+        let want = taken(&small, 20.0, RoundSection::RollingBall);
+        let got = taken(&large(), size, RoundSection::RollingBall);
+        assert!((got - want).abs() < tol, "{radii:?}: {got} vs {want}");
+    }
+}
+
+/// #43473: where the end face leans outward, the round runs on past the edge's end, and its radius
+/// with it: the law levels off only past the last place the end face cuts the round.
+///
+/// The end face is `x = L + s y`. In the plane square to the edge at `x` the round takes, `u` off
+/// the front face, the height `r - sqrt(r^2 - (r - u)^2)`, for `u` from 0 to `r`; past the end only
+/// from `u = (x - L) / s` on. With `w = r - u` that is `r w - (w sqrt(r^2 - w^2) + r^2 asin(w /
+/// r)) / 2`, which ends where `x - L = s r(x)`.
+#[test]
+fn a_variable_round_keeps_its_radius_past_a_slanted_end() {
+    all_fixes();
+    let (length, slant) = (12.0, 1.0);
+    for (r0, r1) in [(1.0, 3.0), (3.0, 1.0)] {
+        let slope = (r1 - r0) / length;
+        let runs_on = slant * r1 / (1.0 - slant * slope);
+        let n = 200_000;
+        let step = (length + runs_on) / f64::from(n);
+        let want: f64 = (0..n)
+            .map(|i| {
+                let x = (f64::from(i) + 0.5) * step;
+                let r = r0 + slope * x;
+                let w = (r - ((x - length) / slant).max(0.0)).max(0.0);
+                let root = (r * r - w * w).max(0.0).sqrt();
+                step * (r * w - 0.5 * (w * root + r * r * det::asin((w / r).min(1.0))))
+            })
+            .sum();
+        let b = short_edge_of_a_large_block(300.0, length, slant);
         let before = volume(&b);
-        let e = edge_at(&b, [6.0, 0.0, 300.0]);
-        fillet_variable_from_section(
-            &b,
-            e,
-            [0.0, 0.0, 300.0],
-            1,
-            &[0.0, 0.0, 1.0, 1.0],
-            &r,
-            RoundSection::RollingBall,
-        )
-        .unwrap_or_else(|e| panic!("{r:?}: {e:?}"));
-        assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{r:?}");
-        let k = (r[1] - r[0]) / 12.0;
-        let want = section_area(RoundSection::RollingBall, PI / 2.0, k)
-            * (det::powi(r[1], 3) - det::powi(r[0], 3))
-            / (3.0 * k);
-        // (a round's volume is a millionth of the part's)
+        let e = edge_at(&b, [length / 2.0, 0.0, 300.0]);
+        let (_, knots, radii) = straight(&[0.0, 1.0], &[r0, r1]);
+        let section = RoundSection::SquareToEdge;
+        fillet_variable_from_section(&b, e, [0.0, 0.0, 300.0], 1, &knots, &radii, section)
+            .unwrap_or_else(|e| panic!("{r0} to {r1}: {e:?}"));
+        assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{r0} to {r1}");
         let got = before - volume(&b);
-        assert!((got - want).abs() < 1e-2 * want, "{r:?}: {got} vs {want}");
+        assert!(
+            (got - want).abs() < 2e-3 * want,
+            "{r0} to {r1}: {got} vs {want}"
+        );
     }
 }
 

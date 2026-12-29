@@ -21,10 +21,12 @@ use crate::nurbs::crv_fit::p1::ParamMethod;
 
 mod arc_length;
 mod hold_line;
+mod level;
 mod radii;
 
 pub use arc_length::ArcLengthMap;
 pub use hold_line::{HoldPoint, HoldRefusal, HOLD_END_SLACK, HOLD_SAMPLES};
+pub use level::LevelOff;
 
 /// Why an evaluation asked for one derivative has it: it returns the point and the
 /// derivative.
@@ -175,6 +177,13 @@ pub struct FilletLaw {
     /// [`FilletLaw::corner_parameters`] takes for a corner (a control radius rounds by about
     /// 1e-16, and the slope divides that by the piece's length).
     pub joins_smoothly: bool,
+    /// Not upstream: the law may level off past its edge where the trace runs far past it
+    /// ([`Self::level`]): the law of a round of one edge. One edge of a chain may be read past its
+    /// end by the round it joins.
+    pub may_level: bool,
+    /// Not upstream: where the law levels off past its edge ([`LevelOff`], #43473); `None`: it
+    /// is continued without end.
+    pub level: Option<LevelOff>,
 }
 
 impl FilletLaw {
@@ -196,6 +205,8 @@ impl FilletLaw {
             divides_at_rounding: false,
             rounding_let_by: RoundingLetBy::default(),
             joins_smoothly: false,
+            may_level: false,
+            level: None,
         }
     }
 
@@ -515,6 +526,9 @@ impl FilletLaw {
     /// upstream, which then evaluates the extension everywhere, reproducing the curve only to
     /// rounding).
     ///
+    /// Not upstream: a law that levels off ([`Self::level`]) is read, past the stretch over which
+    /// it is itself, where [`LevelOff::place`] says.
+    ///
     /// # Errors
     ///
     /// `SM_ERR` for the base law and for a zero-length `interval` of a B-spline law;
@@ -539,6 +553,22 @@ impl FilletLaw {
     ///
     /// As [`Self::evaluate`].
     pub fn evaluate_side(
+        &mut self,
+        parameter: f64,
+        interval: &Extent1d,
+        reverse: bool,
+        from_left: bool,
+    ) -> Result<[f64; 3]> {
+        let Some(level) = self.level else {
+            return self.continued(parameter, interval, reverse, from_left);
+        };
+        let [place, by, by_twice] = level.place(parameter);
+        let [radius, slope, bend] = self.continued(place, interval, reverse, from_left)?;
+        Ok([radius, slope * by, bend * by * by + slope * by_twice])
+    }
+
+    /// [`Self::evaluate_side`] of the law itself, continued past its edge without end.
+    fn continued(
         &mut self,
         parameter: f64,
         interval: &Extent1d,
