@@ -607,6 +607,7 @@ pub(crate) fn rows(app: &SolveApp, host: &mut impl crate::dialogs::tool_body::To
         Field::toggle("arrows", tr!("view_gizmo.arrows"), &mut form.arrows).target("view_gizmo:arrows"),
         Field::toggle("home", tr!("view_gizmo.home"), &mut form.home).target("view_gizmo:home"),
         Field::hint("view_gizmo_note", tr!("view_gizmo.note")),
+        Field::hint("view_gizmo_far_side", tr!("view_gizmo.far_side")),
     ]);
     host.show(fields);
     form.texture = if modeled { NavigatorTexture::Modeled } else { NavigatorTexture::Themed };

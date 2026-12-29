@@ -5,7 +5,9 @@
 //! face under the pointer (modeled); orbit and roll arrows and a Home button go around it when
 //! the `navigator_arrows` and `navigator_home` preferences say so. While the Custom View Navigator
 //! panel is open it shows the panel's choices.
-//! A click on a face looks straight at it; a drag orbits.
+//! A click on a face looks straight at it; a drag orbits. While Shift is held over it the body is
+//! drawn as if of glass, from the inside: the faces turned away from the eye show, light up and
+//! take the click instead, so every face, edge strip and corner can be reached from any side.
 //!
 //! A concave body cannot be drawn back to front as a box's six faces are, so the faces go
 //! through a small depth-buffered raster (drawn on the CPU, shown as a texture): hidden faces
@@ -47,25 +49,32 @@ struct View {
     half: f64,
     k: f64,
     basis: (Vec3, Vec3, Vec3),
+    /// The way the faces drawn look: toward the eye, or away from it for the far side.
+    toward: Vec3,
 }
 
 impl View {
-    fn new(mesh: &Mesh, cam: &Camera, side: usize) -> Option<View> {
+    fn new(mesh: &Mesh, cam: &Camera, side: usize, far: bool) -> Option<View> {
         let bounds = mesh.bounds();
         if bounds.is_empty() || !cam.is_valid() {
             return None;
         }
         let radius = (bounds.diagonal() * 0.5).max(1e-9);
         let half = side as f64 * 0.5;
-        Some(View { centre: bounds.center(), radius, half, k: (half - 1.0).max(0.5) / radius, basis: cam.basis() })
+        let basis = cam.basis();
+        let toward = if far { -basis.2 } else { basis.2 };
+        Some(View { centre: bounds.center(), radius, half, k: (half - 1.0).max(0.5) / radius, basis, toward })
     }
-    /// Sample x and y (y down) and depth toward the eye.
+    /// Sample x and y (y down) and depth the way the faces drawn look: the greater hides the less.
     fn project(&self, v: Vec3) -> (f64, f64, f64) {
-        let (r, u, b) = self.basis;
+        let (r, u, _) = self.basis;
         let d = v - self.centre;
-        (self.half + d.dot(r) * self.k, self.half - d.dot(u) * self.k, d.dot(b))
+        (self.half + d.dot(r) * self.k, self.half - d.dot(u) * self.k, d.dot(self.toward))
     }
 }
+
+/// A visible piece of an edge: the edge's index and its ends, in samples.
+type EdgePiece = (usize, [f64; 2], [f64; 2]);
 
 /// The body seen along the camera: per sample, the nearest triangle, its depth and its shade;
 /// and the visible pieces of the body's edges.
@@ -77,7 +86,7 @@ struct Raster {
     tri: Vec<u32>,
     shade: Vec<f32>,
     /// Visible edge pieces: the edge's index and its ends, in samples.
-    edges: Vec<(usize, [f64; 2], [f64; 2])>,
+    edges: Vec<EdgePiece>,
 }
 
 impl Raster {
@@ -96,21 +105,22 @@ impl Raster {
     }
 }
 
-/// Orthographic view of `mesh` along `cam`, its bounding sphere filling `side` samples.
-fn raster(mesh: &Mesh, cam: &Camera, side: usize) -> Raster {
+/// Orthographic view of `mesh` along `cam`, its bounding sphere filling `side` samples; with `far`
+/// the side turned away from the eye, seen through the body.
+fn raster(mesh: &Mesh, cam: &Camera, side: usize, far: bool) -> Raster {
     let side = side.clamp(1, MAX_PIXELS * SS);
     let n = side * side;
     let mut out = Raster { side, depth: vec![f64::NEG_INFINITY; n], tri: vec![NONE; n], shade: vec![0.0; n], edges: Vec::new() };
-    let Some(view) = View::new(mesh, cam, side) else { return out };
-    let back = view.basis.2;
+    let Some(view) = View::new(mesh, cam, side, far) else { return out };
+    let toward = view.toward;
     // The face shading: a face square to the eye is the full face colour, an edge-on one 72 %.
-    let shade = |n: Vec3| 0.72 + 0.28 * n.dot(back).clamp(0.0, 1.0) as f32;
+    let shade = |n: Vec3| 0.72 + 0.28 * n.dot(toward).clamp(0.0, 1.0) as f32;
     let limit = (side - 1) as f64;
     for (i, t) in mesh.triangles.iter().enumerate() {
         let Some(p) = mesh.tri(t) else { continue };
         let Some(normal) = (p[1] - p[0]).cross(p[2] - p[0]).normalized() else { continue };
-        // A closed body shows only the triangles facing the eye.
-        if normal.dot(back) <= 0.0 {
+        // A closed body shows only the triangles facing the eye (its far side only the others).
+        if normal.dot(toward) <= 0.0 {
             continue;
         }
         let lit: [f32; 3] = std::array::from_fn(|j| {
@@ -150,13 +160,13 @@ fn raster(mesh: &Mesh, cam: &Camera, side: usize) -> Raster {
 /// The pieces of the body's edges nothing nearer covers, stepping one sample at a time. A piece
 /// is kept only when the stretch of the edge seen with it (across the edge's segments) is at least
 /// two samples long: shorter is a sliver where a hidden edge meets the silhouette.
-fn visible_edges(mesh: &Mesh, view: &View, r: &Raster) -> Vec<(usize, [f64; 2], [f64; 2])> {
+fn visible_edges(mesh: &Mesh, view: &View, r: &Raster) -> Vec<EdgePiece> {
     let bias = view.radius * 0.02;
     let mut out = Vec::new();
     for (e, line) in mesh.edges.iter().enumerate() {
         // The stretch seen so far: its pieces and their length.
-        let mut stretch: (Vec<(usize, [f64; 2], [f64; 2])>, f64) = (Vec::new(), 0.0);
-        let mut end_stretch = |stretch: &mut (Vec<(usize, [f64; 2], [f64; 2])>, f64)| {
+        let mut stretch: (Vec<EdgePiece>, f64) = (Vec::new(), 0.0);
+        let mut end_stretch = |stretch: &mut (Vec<EdgePiece>, f64)| {
             let (pieces, length) = std::mem::take(stretch);
             if length >= 2.0 {
                 out.extend(pieces);
@@ -174,7 +184,7 @@ fn visible_edges(mesh: &Mesh, view: &View, r: &Raster) -> Vec<(usize, [f64; 2], 
                 (p.0 + (q.0 - p.0) * f, p.1 + (q.1 - p.1) * f, p.2 + (q.2 - p.2) * f)
             };
             let mut run: Option<[f64; 2]> = None;
-            let piece = |stretch: &mut (Vec<(usize, [f64; 2], [f64; 2])>, f64), start: [f64; 2], end: [f64; 2]| {
+            let piece = |stretch: &mut (Vec<EdgePiece>, f64), start: [f64; 2], end: [f64; 2]| {
                 stretch.1 += (end[0] - start[0]).det_hypot(end[1] - start[1]);
                 stretch.0.push((e, start, end));
             };
@@ -312,7 +322,11 @@ struct Cache {
     shape: u64,
     basis: (Vec3, Vec3, Vec3),
     side: usize,
+    /// The far side is shown.
+    far: bool,
     raster: Raster,
+    /// With the far side, the near side's edge pieces, drawn faintly over it.
+    near_edges: Vec<EdgePiece>,
     faces: Vec<(u32, usize)>,
     look: Option<Look>,
     texture: Option<egui::TextureHandle>,
@@ -352,6 +366,9 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, shown: cra
         .then(|| ui.input(|i| i.pointer.hover_pos()))
         .flatten()
         .filter(|p| ui.is_enabled() && ui.rect_contains_pointer(rect) && !crate::shell::covered(app, *p));
+    // Shift over the body reaches through it to its far side. A drag keeps Shift for its snapping.
+    let far = !orbiting && ui.input(|i| i.modifiers.shift) && hover.is_some_and(|p| drag_origin(app, rect, p));
+    crate::scenario::publish_count("body_gizmo:far", f64::from(u8::from(far)));
     let mesh = &shape.mesh;
     let key = (shape.id, app.cam.basis());
     let cam = app.cam;
@@ -365,11 +382,12 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, shown: cra
         .lock()
         .ok()
         .and_then(|mut cell| {
-            if !cell.as_ref().is_some_and(|k| (k.shape, k.basis) == key && k.side == side) {
+            if !cell.as_ref().is_some_and(|k| (k.shape, k.basis) == key && k.side == side && k.far == far) {
                 let texture = cell.take().and_then(|k| k.texture);
-                let raster = raster(mesh, &cam, side);
-                let faces = face_samples(&raster, mesh);
-                *cell = Some(Cache { shape: key.0, basis: key.1, side, raster, faces, look: None, texture });
+                let raster_shown = raster(mesh, &cam, side, far);
+                let near_edges = if far { raster(mesh, &cam, side, false).edges } else { Vec::new() };
+                let faces = face_samples(&raster_shown, mesh);
+                *cell = Some(Cache { shape: key.0, basis: key.1, side, far, raster: raster_shown, near_edges, faces, look: None, texture });
             }
             let cache = cell.as_mut()?;
             let tri = hover.filter(|_| !orbiting).and_then(|p| {
@@ -391,13 +409,16 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, shown: cra
                 painter.image(tex.id(), image, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
             }
             // The body's edges in the navigator's border colour; the hovered face's in the accent, on top.
+            let edge = match texture {
+                NavigatorTexture::Themed => theme.navigator_border,
+                NavigatorTexture::Modeled => view.body_edge,
+            };
+            for (_, a, b) in &cache.near_edges {
+                painter.line_segment([to_screen(*a), to_screen(*b)], Stroke::new(1.0, edge.gamma_multiply(0.35)));
+            }
             let of_hovered = |e: usize| face.is_some_and(|f| mesh.edge_faces.get(e).is_some_and(|fs| fs.contains(&f)));
             for lit in [false, true] {
                 for (_, a, b) in cache.raster.edges.iter().filter(|(e, _, _)| of_hovered(*e) == lit) {
-                    let edge = match texture {
-                        NavigatorTexture::Themed => theme.navigator_border,
-                        NavigatorTexture::Modeled => view.body_edge,
-                    };
                     painter.line_segment([to_screen(*a), to_screen(*b)], Stroke::new(1.0, if lit { hover_outline } else { edge }));
                 }
             }
@@ -463,7 +484,7 @@ mod tests {
         for up in [UpAxis::Z, UpAxis::Y] {
             let mut cam = Camera { up, ..Default::default() };
             cam.set_view(StandardView::Top);
-            let r = raster(mesh, &cam, 64);
+            let r = raster(mesh, &cam, 64, false);
             let tri = r.at(32, 32).expect("the box covers the middle");
             let p = mesh.tri(&mesh.triangles[tri]).unwrap();
             let n = (p[1] - p[0]).cross(p[2] - p[0]).normalized().unwrap();
@@ -471,7 +492,7 @@ mod tests {
             assert!(r.at(0, 0).is_none(), "the corner of the raster is empty");
         }
         // Isometric: three faces show, never more, and nine of the box's twelve edges.
-        let r = raster(mesh, &Camera::default(), 128);
+        let r = raster(mesh, &Camera::default(), 128, false);
         let faces: std::collections::BTreeSet<u32> = r.tri.iter().filter_map(|t| mesh.tri_face.get(*t as usize).copied()).collect();
         assert_eq!(faces.len(), 3, "{faces:?}");
         let edges: std::collections::BTreeSet<usize> = r.edges.iter().map(|(e, _, _)| *e).collect();
@@ -484,13 +505,13 @@ mod tests {
         let shape = Shape::of_body(&h.app.session, &body_name(&h)).unwrap();
         let look = Look { hovered: Some(0), texture: NavigatorTexture::Modeled, colours: [Color32::WHITE; 3], lift: u8::MAX };
         for side in [0, 1, 2, 3, usize::MAX] {
-            let r = raster(&shape.mesh, &Camera::default(), side);
+            let r = raster(&shape.mesh, &Camera::default(), side, false);
             assert!(r.side >= 1 && r.side <= MAX_PIXELS * SS);
             let _ = compose(&r, &shape, &look);
         }
         let bad = Camera { distance: f64::NAN, ..Default::default() };
-        assert!(raster(&shape.mesh, &bad, 16).tri.iter().all(|t| *t == NONE));
-        let empty = raster(&Mesh::default(), &Camera::default(), 16);
+        assert!(raster(&shape.mesh, &bad, 16, false).tri.iter().all(|t| *t == NONE));
+        let empty = raster(&Mesh::default(), &Camera::default(), 16, false);
         assert!(empty.tri.iter().all(|t| *t == NONE) && empty.edges.is_empty());
     }
 
@@ -531,6 +552,80 @@ mod tests {
         assert_eq!(seen, 3, "three faces of the box show in the isometric view");
         assert_eq!(h.app.session.doc.to_json(), design, "looking at a face never edits the design");
         assert!(!h.app.session.has_selection());
+    }
+
+    /// #35161: with Shift held over the navigator the faces behind it show, light up and take the
+    /// click, a bevelled body's back edge strips and corners too; without Shift, and while a drag
+    /// turns the view, the near faces are there as before.
+    #[test]
+    fn shift_reaches_the_faces_behind_the_custom_navigator() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.preferences.navigation.look_at_anim = false;
+        h.app.run("solid.box", json!({"length": 50, "width": 50, "height": 50})).unwrap();
+        let name = body_name(&h);
+        let edges: Vec<serde_json::Value> = (0..12).map(|e| json!({"body": name, "index": e})).collect();
+        h.app.run("solid.chamfer", json!({"edges": edges, "distance": 7.5})).unwrap();
+        let tips: Vec<[f64; 3]> = (0..8).map(|i| [1, 2, 4].map(|bit| if i & bit == 0 { 3.75 } else { 46.25 })).collect();
+        h.app.run("solid.vertex_chamfer", json!({"vertices": tips, "distance": 5})).unwrap();
+        custom(&mut h);
+        let shape = h.app.view_gizmo.shape.clone().unwrap();
+        let normals: std::collections::BTreeMap<u32, Vec3> =
+            shape.mesh.tri_face.iter().enumerate().map(|(tri, face)| (*face, shape.face_normal(tri).unwrap())).collect();
+        assert_eq!(normals.len(), 26, "six sides, twelve strips and eight corners");
+        let handles = || -> std::collections::BTreeMap<u32, Pos2> {
+            normals.keys().filter_map(|f| Some((*f, crate::scenario::handle_at(&format!("body_gizmo:face:{f}"))?))).collect()
+        };
+        let (none, shift) = (egui::Modifiers::NONE, egui::Modifiers::SHIFT);
+        let iso = |h: &mut crate::scenario::Harness| {
+            h.call("ui.view", json!({"view": "iso"}));
+            let centre = crate::scenario::rect_of("axis_view:outer").unwrap().center();
+            h.frame_with_modifiers(vec![egui::Event::PointerMoved(centre)], none);
+            h.frame_with_modifiers(vec![], none);
+            centre
+        };
+        let centre = iso(&mut h);
+        let back = h.app.cam.back();
+        let near = handles();
+        assert!(near.keys().all(|f| normals[f].dot(back) > 0.0), "without Shift only near faces");
+        h.frame_with_modifiers(vec![], shift);
+        h.frame_with_modifiers(vec![], shift);
+        assert_eq!(crate::scenario::count_of("body_gizmo:far"), Some(1.0));
+        let far = handles();
+        assert!(far.keys().all(|f| normals[f].dot(back) < 0.0 && !near.contains_key(f)), "with it only far ones");
+        // The three strips that meet at the far corner lie behind the middles of the near sides.
+        let strips = far
+            .keys()
+            .filter(|f| normals[*f].dot(back) < -0.5 && [normals[*f].x, normals[*f].y, normals[*f].z].iter().filter(|v| v.abs() > 0.1).count() == 2);
+        assert_eq!(strips.count(), 3, "{far:?}");
+        assert!(far.keys().any(|f| normals[f].dot(back) < -0.99), "and the far corner itself: {far:?}");
+        for (face, at) in &far {
+            iso(&mut h);
+            h.frame_with_modifiers(vec![egui::Event::PointerMoved(*at)], shift);
+            h.frame_with_modifiers(vec![], shift);
+            assert_eq!(crate::scenario::count_of("body_gizmo:hovered"), Some(f64::from(*face)));
+            for pressed in [true, false] {
+                h.frame_with_modifiers(
+                    vec![egui::Event::PointerButton { pos: *at, button: egui::PointerButton::Primary, pressed, modifiers: shift }],
+                    shift,
+                );
+            }
+            h.frame_with_modifiers(vec![], none);
+            assert!(h.app.cam.back().dist(normals[face]) < 1e-6, "face {face}: the view looks straight at it");
+        }
+        // Shift during a drag still snaps the turn: the near side stays in the picture.
+        iso(&mut h);
+        h.frame_with_modifiers(
+            vec![egui::Event::PointerButton { pos: centre, button: egui::PointerButton::Primary, pressed: true, modifiers: shift }],
+            shift,
+        );
+        for k in 1..=4 {
+            h.frame_with_modifiers(vec![egui::Event::PointerMoved(centre + vec2(6.0 * k as f32, 0.0))], shift);
+        }
+        assert_eq!(crate::scenario::count_of("body_gizmo:far"), Some(0.0), "turning");
+        h.frame_with_modifiers(
+            vec![egui::Event::PointerButton { pos: centre + vec2(24.0, 0.0), button: egui::PointerButton::Primary, pressed: false, modifiers: none }],
+            none,
+        );
     }
 
     #[test]
@@ -601,7 +696,7 @@ mod tests {
         let name = body_name(&h);
         let mut shape = Shape::of_body(&h.app.session, &name).unwrap();
         shape.colour = Some([200, 30, 40]);
-        let r = raster(&shape.mesh, &Camera::default(), 64);
+        let r = raster(&shape.mesh, &Camera::default(), 64, false);
         let t = Tokens::light();
         let look = |texture| Look { hovered: None, texture, colours: [t.navigator_face, t.navigator_hover, t.body], lift: t.hover_face_lift };
         assert_ne!(t.body_edge, t.navigator_border, "the two textures' edges can be told apart");

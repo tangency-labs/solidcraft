@@ -1,0 +1,23 @@
+{
+  "en": {
+    "view_gizmo.far_side": "Hold Shift over the navigator to see and click the faces behind it."
+  },
+  "ar": {
+    "view_gizmo.far_side": "اضغط باستمرار على Shift والمؤشر فوق أداة التنقل لرؤية الأوجه الخلفية والنقر عليها."
+  },
+  "de": {
+    "view_gizmo.far_side": "Halten Sie über dem Navigator die Umschalttaste gedrückt, um die Flächen dahinter zu sehen und anzuklicken."
+  },
+  "he": {
+    "view_gizmo.far_side": "החזיקו את Shift מעל הנווט כדי לראות את הפאות שמאחור וללחוץ עליהן."
+  },
+  "ja": {
+    "view_gizmo.far_side": "ナビゲーターの上で Shift キーを押している間、裏側の面が表示され、クリックできます。"
+  },
+  "vi": {
+    "view_gizmo.far_side": "Giữ Shift khi con trỏ ở trên bộ điều hướng để thấy và nhấp vào các mặt phía sau."
+  },
+  "zh": {
+    "view_gizmo.far_side": "将指针放在导航器上并按住 Shift，即可看到并单击背面的面。"
+  }
+}

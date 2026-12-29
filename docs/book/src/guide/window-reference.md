@@ -367,6 +367,10 @@ top right while a dialog or a sketch is open, and moves the axis view down below
 With a dialog open they do what its OK and Cancel do (the check is grey whenever OK is); in a
 sketch without a dialog they are Finish Sketch and Cancel Sketch.
 
+A body of your own can take its place: right-click the navigator and choose **Custom**. Click one
+of its faces to look straight at it. Hold Shift over it to see through it to the faces behind,
+and click one of those instead: a bevelled cube's back edges and corners, say.
+
 ### View angles
 
 **View angles** in the navigation bar's View menu (or Preferences › Graphics, or the
