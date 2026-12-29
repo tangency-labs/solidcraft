@@ -94,7 +94,9 @@ use crate::nurbs::b_spline_surface::{
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::surface::cone::Cone;
 use crate::surface::procedural_sweep::ScrewAxialLift;
-use crate::surface::procedural_sweep::{ProceduralSweep, RadialLaw, ScrewMotion};
+use crate::surface::procedural_sweep::{
+    NormalOffsetSource, ProceduralSweep, RadialLaw, ScrewMotion,
+};
 use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::brep::p8::{self, FaceBuildEnv};
 use crate::topology::{Brep, FaceId};
@@ -642,6 +644,31 @@ pub fn offset_screw_support(
     )
 }
 
+/// The affine source of a straight screw wall moved by `distance` along its face's normal:
+/// the source keeps its line, and its distance is measured in the source's own profile and
+/// turn orientation, which the face's chart may reverse.
+///
+/// # Errors
+/// Refuses a non-affine screw profile, a singular face chart, and a distance that is not finite
+/// or takes the source's own past the finite numbers.
+pub fn moved_screw_source(
+    definition: &ProceduralSweep,
+    distance: f64,
+) -> Result<NormalOffsetSource> {
+    let mut source = definition
+        .affine_screw_source()?
+        .ok_or_else(|| bad("a normal screw offset requires an affine polynomial source"))?;
+    let ([a, c], [b, d], swapped) = definition.definition_map();
+    if ![a, b, c, d].into_iter().all(f64::is_finite) || b == 0.0 || d == 0.0 {
+        return Err(bad("a screw offset needs a nonsingular face chart"));
+    }
+    source.distance += distance * b.signum() * d.signum() * if swapped { -1.0 } else { 1.0 };
+    if !source.distance.is_finite() {
+        return Err(bad("a screw offset needs a finite distance"));
+    }
+    Ok(source)
+}
+
 /// Make a normal screw support with a selected axial lift representation.
 ///
 /// # Errors
@@ -663,14 +690,7 @@ pub fn offset_screw_support_with_lift(
         .screw()
         .and_then(ScrewMotion::invariant_motion)
         .ok_or_else(|| bad("expected an invariant screw motion"))?;
-    let mut source = definition
-        .affine_screw_source()?
-        .ok_or_else(|| bad("a normal screw offset requires an affine polynomial source"))?;
-    let ([a, c], [b, d], swapped) = definition.definition_map();
-    if ![a, b, c, d].into_iter().all(f64::is_finite) || b == 0.0 || d == 0.0 {
-        return Err(bad("a screw offset needs a nonsingular face chart"));
-    }
-    source.distance += distance * b.signum() * d.signum() * if swapped { -1.0 } else { 1.0 };
+    let source = moved_screw_source(definition, distance)?;
     let domain = definition.profile().natural_interval();
     let (profile, _) = source.section(&motion)?.approximate_profile(
         source.parameters,
@@ -2356,8 +2376,13 @@ fn sweep(
     } else {
         overlap::arrange(k, profile, m.o, m.k, m.e, m.pitch, m.turns, tol_b)?
     };
-    let split_edges_with_vertices =
-        (meeting.is_none() && walls_layout == Walls::Joined) || axial.iter().any(|&a| a);
+    // Turns that overlap share stretches of wall. Where the sweep makes fewer turns than the
+    // section's height spans, those stretches are cut at different points, and the stitch joins
+    // them only by splitting each edge at the other's vertices.
+    let split_edges_with_vertices = match &meeting {
+        None => walls_layout == Walls::Joined,
+        Some(section) => section.needs_edge_splits(),
+    } || axial.iter().any(|&a| a);
     // Well-separated non-meeting turns keep the standard stitch. Near-meeting turns (within a few
     // tolerances of touching) stitch strictly within `0.5 * tol_b` so separate turns never fuse
     // across `tol_a + tol_b`. Meeting turns with dropped cuts (`<= tol_b`) can leave up to

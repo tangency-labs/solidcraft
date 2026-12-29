@@ -146,7 +146,7 @@ pub(crate) fn view_pictures(
         return Ok(Vec::new());
     }
     let Ok((chosen, extents)) = crate::drawing_view::measured(shown, view) else { return Ok(Vec::new()) };
-    let frame = ortho(&crate::drawing_view::view_frame(view, &extents.model, centre, CMD)?);
+    let frame = ortho(&crate::drawing_view::view_frame(view, &extents, centre, CMD)?);
     let styles = Styles::from(&view.view);
     let pictures = view_parts(&chosen, styles);
     let count = pictures.len();

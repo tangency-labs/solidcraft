@@ -1,1 +1,0 @@
-make: a solid sweep turns a tool with a straight edge, or a flat face's corner, on the turning axis, so a box turned about its own edge builds where it was refused

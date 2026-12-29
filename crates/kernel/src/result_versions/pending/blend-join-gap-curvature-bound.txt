@@ -1,1 +1,0 @@
-blend: a fillet corner's curvature bound for a spline or ellipse edge rounds its square down, so it bounds from above (#35678)

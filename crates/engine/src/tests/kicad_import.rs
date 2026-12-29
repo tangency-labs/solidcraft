@@ -577,6 +577,34 @@ fn back_and_rotated_footprint_edge_arcs_keep_exact_wall_positions() {
 }
 
 #[test]
+fn exact_stackup_option_survives_link_updates_and_old_records_default_off() {
+    let path = board_file("stackup-link", 2.0);
+    let board = |d: f64| {
+        format!(
+            r#"(kicad_pcb (general (thickness 2))
+        (setup (stackup (layer F.Cu (thickness 0.035))
+          (layer "dielectric 1" (thickness {d})) (layer B.Cu (thickness 0.035))))
+        (gr_rect (start 0 0) (end 10 10) (layer "Edge.Cuts")))"#
+        )
+    };
+    std::fs::write(&path, board(1.11)).unwrap();
+    let mut s = Session::default();
+    run(&mut s, "doc.open", json!({"path": path.to_string_lossy(), "stackup": "exact", "components": false, "copper": "none", "silkscreen": false}));
+    assert!((volume(&mut s) - 111.0).abs() < 0.01);
+    let component = *s.doc.links.keys().next().unwrap();
+    assert_eq!(s.doc.links[&component].importer.as_ref().unwrap().options["stackup"], "exact");
+    std::fs::write(&path, board(1.5)).unwrap();
+    run(&mut s, "component.update_links", json!({}));
+    assert!((volume(&mut s) - 150.0).abs() < 0.01);
+    s.doc_mut().links.get_mut(&component).unwrap().importer.as_mut().unwrap().options.as_object_mut().unwrap().remove("stackup");
+    std::fs::write(&path, board(1.6)).unwrap();
+    run(&mut s, "component.update_links", json!({}));
+    assert!((volume(&mut s) - 200.0).abs() < 0.01);
+    let error = s.execute("doc.open", &json!({"path": path.to_string_lossy(), "stackup": true})).unwrap_err();
+    assert!(error.to_string().contains("stackup"));
+}
+
+#[test]
 fn update_links_keeps_the_solder_mask_option_and_old_records_mean_none() {
     let path = board_file("live-link-solder-mask", 2.0);
     let mut s = Session::default();
