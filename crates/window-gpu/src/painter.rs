@@ -816,6 +816,7 @@ impl Painter {
         // device's own loss and asks for a new one (`reset_device`); until then frames are skipped.
         let Some(user_cmd_bufs) = user_cmd_bufs else {
             free_textures(&mut render_state.renderer.write(), &mut self.shadow, textures_delta);
+            self.context.request_repaint_of(viewport_id);
             return vsync_sec;
         };
 
@@ -1233,6 +1234,7 @@ pub(crate) fn surface_configuration_succeeded(error: Option<wgpu::Error>) -> boo
 /// egui-wgpu gets no staging buffer and panics ("Failed to create staging buffer for index
 /// data"), which ended the app although the device is replaced right after. That panic is caught
 /// here and the frame is skipped instead; the renderer fills its buffers again on the next frame.
+/// A device that isn't lost is given up ([`give_up`]), as the next frames would fail as well.
 pub(crate) fn upload_buffers(
     renderer: &mut egui_wgpu::Renderer,
     device: &wgpu::Device,
@@ -1245,9 +1247,36 @@ pub(crate) fn upload_buffers(
         renderer.update_buffers(device, queue, encoder, clipped_primitives, screen_descriptor)
     }));
     if uploaded.is_err() {
-        log::error!("graphics: the UI's buffers could not be uploaded (the device is lost?); frame skipped");
+        log::error!("graphics: the UI's buffers could not be uploaded; frame skipped");
+        if alive(device) {
+            give_up(device);
+        }
     }
     uploaded.ok()
+}
+
+/// Whether `device` still works: it answers a buffer above its own limit with a validation error,
+/// which a lost one doesn't (its lost callback tells instead).
+fn alive(device: &wgpu::Device) -> bool {
+    let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let size = device.limits().max_buffer_size.saturating_add(1);
+    drop(device.create_buffer(&wgpu::BufferDescriptor { label: Some("alive?"), size, usage: wgpu::BufferUsages::VERTEX, mapped_at_creation: false }));
+    let mut answer = std::pin::pin!(scope.pop());
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    matches!(answer.as_mut().poll(&mut cx), std::task::Poll::Ready(Some(_)))
+}
+
+/// Loses a working device whose UI buffers can't be filled (#42766). A buffer that had to grow
+/// couldn't be made, as graphics memory ran out: wgpu keeps the device then, but egui-wgpu takes
+/// the buffer for made and would fail on it in every frame to come, with the window black or
+/// standing still. The lost callback runs in the poll, once the device has finished its work, and
+/// the app asks for a new device as after any loss.
+fn give_up(device: &wgpu::Device) {
+    log::error!("graphics: a buffer of the UI could not be made (out of graphics memory?); giving the device up for a new one");
+    device.destroy();
+    survive_lost_poll(|| {
+        let _ = device.poll(wgpu::PollType::Wait { submission_index: None, timeout: Some(crate::recovery::SURFACE_RELEASE) });
+    });
 }
 
 /// Run `frame`, GPU work on the window's device, and survive the panic it meets when the driver

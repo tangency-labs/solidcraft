@@ -891,8 +891,18 @@ fn graphics_device_lost(message: &str, location: &str, thread: Option<&str>) -> 
         && location.contains("wgpu-hal")
         && location.contains("swapchain")
         && message.starts_with("Trying to destroy a SwapchainAcquireSemaphore that is still in use");
-    unwrapped || released || dropped
+    // egui-wgpu gets no staging buffer for a frame of the UI: the device is lost, or is given up
+    // for a new one. The window's painter catches it on the thread that draws the windows and
+    // skips the frame (`window-gpu`'s `upload_buffers`, #42766).
+    let skipped = thread == Some(WINDOW_THREAD)
+        && location.contains("egui-wgpu")
+        && location.contains("renderer.rs")
+        && message.starts_with("Failed to create staging buffer for ");
+    unwrapped || released || dropped || skipped
 }
+
+/// The name Rust gives the thread the program starts on, which draws the windows.
+const WINDOW_THREAD: &str = "main";
 
 /// The name of `window-gpu`'s thread that releases a lost device (`Painter::reset_device`).
 const LOST_DEVICE_THREAD: &str = "lost device";
