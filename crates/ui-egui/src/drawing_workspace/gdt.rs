@@ -785,7 +785,7 @@ fn frame_fields(ui: &mut egui::Ui, draft: &mut Draft, given: &Given<'_>) {
     // The lettering is capitals only, so what is typed becomes capitals.
     if !given.on_model
         && ui_kit::row(ui, tr!("ui.drawing_gdt.tolerance_text"), |ui| {
-            ui_kit::text_field(ui, &mut draft.tolerance_text, tr!("ui.drawing_gdt.tolerance_text_hint")).0
+            ui_kit::text_field(ui, &mut draft.tolerance_text, tr!("ui.drawing_gdt.tolerance_text_hint")).1
         })
     {
         draft.tolerance_text.make_ascii_uppercase();
@@ -1174,7 +1174,8 @@ mod tests {
         draft.tolerance_text = "TBD ".into();
         assert_eq!(draft.problem(standard), None);
         assert!(commit(&mut app, standard));
-        let saved = |app: &SolveApp| app.session.drawing("test").unwrap().feature_frames.iter().map(|f| (f.id, f.tolerance_text.clone())).collect::<Vec<_>>();
+        let saved =
+            |app: &SolveApp| app.session.drawing("test").unwrap().feature_frames.iter().map(|f| (f.id, f.tolerance_text.clone())).collect::<Vec<_>>();
         let [(id, text)] = saved(&app).try_into().unwrap();
         assert_eq!(text, "TBD");
         start(&mut app, Kind::Frame, Some(id));
@@ -1183,6 +1184,38 @@ mod tests {
         draft.tolerance_text.clear();
         assert!(commit(&mut app, standard));
         assert_eq!(saved(&app), [(id, String::new())]);
+    }
+
+    /// #30321: small letters typed into the panel's own field become the capitals the lettering has.
+    #[test]
+    fn small_letters_typed_beside_a_tolerance_become_capitals() {
+        crate::i18n::install();
+        let ctx = crate::fonts::test_context();
+        let mut draft = Draft::new(Kind::Frame);
+        let given = Given { standard: Standard::Iso1101_2017Iso5459_2024, letters: &[], own: None, naming: 0, on_model: false, old_zones: false };
+        let mut frame = |draft: &mut Draft, events: Vec<egui::Event>| {
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 800.0));
+            let input = egui::RawInput { screen_rect: Some(screen), focused: true, events, ..Default::default() };
+            let _ = ui_kit::test_support::raw_frame(&ctx, input, |ui| {
+                fields(ui, draft, &given);
+            });
+            ctx.data(|data| data.get_temp::<egui::Id>(egui::Id::unique("sc_focused_editor")))
+        };
+        // Tab from field to field: the first one typed into is the tolerance, the second the text.
+        let (mut first, mut reached) = (None, false);
+        for _ in 0..12 {
+            let key = |pressed| egui::Event::Key { key: egui::Key::Tab, physical_key: None, pressed, repeat: false, modifiers: Default::default() };
+            frame(&mut draft, vec![key(true), key(false)]);
+            let focused = frame(&mut draft, vec![]);
+            first = first.or(focused);
+            if focused != first {
+                reached = true;
+                break;
+            }
+        }
+        assert!(reached, "Tab reaches the text beside the tolerance");
+        frame(&mut draft, vec![egui::Event::Text("tbd".into())]);
+        assert_eq!((draft.tolerance.as_str(), draft.tolerance_text.as_str()), ("0.1", "TBD"));
     }
 
     /// #35507: the editor reopens a frame on a hole's axis as one, a frame on its rim's surface as a
