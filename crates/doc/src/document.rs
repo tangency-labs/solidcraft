@@ -7854,10 +7854,17 @@ impl Feature {
         !self.participant_features.is_empty() || self.kind.has_feature_body_inputs()
     }
 
-    /// Whether this is a Move with Copy that picks features: only an evaluation tells which bodies it
-    /// copies ([`Document::copied_bodies`]).
+    /// Whether this is a Move with Copy, a Pattern or a Mirror that picks features: only an evaluation
+    /// tells which bodies it copies ([`Document::copied_bodies`]).
     pub fn copies_by_feature(&self) -> bool {
-        matches!(&self.kind, FeatureKind::Move { copy: true, body_features, .. } if !body_features.is_empty())
+        match &self.kind {
+            FeatureKind::Move { copy: true, body_features, .. } => !body_features.is_empty(),
+            FeatureKind::Pattern { features, bodies, components, occurrences, faces, .. } => {
+                !features.is_empty() && bodies.is_empty() && components.is_empty() && occurrences.is_empty() && faces.is_empty()
+            }
+            FeatureKind::Mirror { features, bodies, .. } => !features.is_empty() && bodies.is_empty(),
+            _ => false,
+        }
     }
 
     /// Upstream features whose live bodies are dynamically targeted by this feature's boolean or
@@ -12516,6 +12523,14 @@ impl<'a> BodyCreators<'a> {
                     None
                 }
             }
+            // Picked by feature: an evaluation noted the seed of each copy, in the order of the bodies.
+            FeatureKind::Pattern { .. } | FeatureKind::Mirror { .. } if f.copies_by_feature() => self
+                .copied_bodies
+                .get(&f.id)
+                .and_then(|seeds| seeds.get(idx))
+                .map(String::as_str)
+                .filter(|s| *s != body)
+                .map(CopyMaterialSources::Single),
             FeatureKind::Mirror { bodies, combine, .. } if !bodies.is_empty() => {
                 if !*combine {
                     bodies.get(idx).map(|b| b.0.as_str()).filter(|s| *s != body).map(CopyMaterialSources::Single)

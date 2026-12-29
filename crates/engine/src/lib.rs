@@ -5475,8 +5475,14 @@ impl Session {
         for f in self.doc.features.iter().filter(|f| f.copies_by_feature()) {
             let Some(r) = self.model.result(f.id).filter(|r| r.error.is_none() && !r.skipped && !r.stale && !r.is_unkept()) else { continue };
             let made = r.state.bodies.iter().filter(|b| b.feature == f.id).count();
-            if let Some(sources) = cmd::copy_sources_of(self, Some(f.id), &f.kind).filter(|sources| sources.len() == made) {
-                copied.insert(f.id, sources);
+            let Some(sources) = cmd::copy_sources_of(self, Some(f.id), &f.kind) else { continue };
+            if matches!(f.kind, solidcraft_doc::FeatureKind::Move { .. }) {
+                if sources.len() == made {
+                    copied.insert(f.id, sources);
+                }
+            } else if let Some(pairs) = cmd::copy_pairs_for(self, f.id, &sources).filter(|pairs| pairs.len() == made && made > 0) {
+                // A Pattern or Mirror: the seed of each copy, in the order of the bodies it made.
+                copied.insert(f.id, pairs.into_iter().map(|(_, seed)| seed).collect());
             }
         }
         if copied == *self.doc.copied_bodies {
@@ -6138,9 +6144,7 @@ impl Session {
         let limit = self.doc.marker.unwrap_or(self.doc.features.len()).min(self.doc.features.len());
         for (index, f) in self.doc.features.iter().enumerate() {
             let sources = cmd::copy_sources_of(self, Some(f.id), &f.kind);
-            let is_feature_move_copy =
-                matches!(&f.kind, solidcraft_doc::FeatureKind::Move { copy: true, body_features, .. } if !body_features.is_empty());
-            if sources.is_none() && !is_feature_move_copy {
+            if sources.is_none() && !f.copies_by_feature() {
                 continue;
             }
             let active_pairs = sources

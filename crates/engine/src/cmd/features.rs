@@ -5831,6 +5831,17 @@ fn copy_keeps_appearance(s: &mut Session, reply: &Value, sources: &[String], cmd
     copy_keeps_appearance_for(s, id, sources, None, cmd)
 }
 
+/// Whether `kind` is a Pattern or Mirror of picked features ([`solidcraft_doc::Feature::copies_by_feature`]).
+fn kind_copies_by_feature(kind: &FeatureKind) -> bool {
+    match kind {
+        FeatureKind::Pattern { features, bodies, components, occurrences, faces, .. } => {
+            !features.is_empty() && bodies.is_empty() && components.is_empty() && occurrences.is_empty() && faces.is_empty()
+        }
+        FeatureKind::Mirror { features, bodies, .. } => !features.is_empty() && bodies.is_empty(),
+        _ => false,
+    }
+}
+
 /// Seed bodies whose copies inherit body-level appearance, edge visibility, and collision shape
 /// from a copy feature (`Pattern`, `Mirror`, or `Move` copy).
 pub(crate) fn copy_sources_of(s: &Session, feature_id: Option<u64>, kind: &FeatureKind) -> Option<Vec<String>> {
@@ -5841,6 +5852,23 @@ pub(crate) fn copy_sources_of(s: &Session, feature_id: Option<u64>, kind: &Featu
             Some(solidcraft_doc::plain(bodies))
         }
         FeatureKind::Mirror { bodies, combine, .. } if !bodies.is_empty() && (!*combine || bodies.len() == 1) => Some(solidcraft_doc::plain(bodies)),
+        // Picked by feature: the bodies those features made, as the bodies before this one have them.
+        FeatureKind::Pattern { .. } | FeatureKind::Mirror { .. } if feature_id.is_some() && kind_copies_by_feature(kind) => {
+            let (FeatureKind::Pattern { features, .. } | FeatureKind::Mirror { features, .. }) = kind else { return None };
+            let join = matches!(kind, FeatureKind::Pattern { join: true, .. } | FeatureKind::Mirror { combine: true, .. });
+            let st = s.model.state_before(feature_id?);
+            let mut out: Vec<String> = Vec::new();
+            for id in features {
+                if s.doc.feature(id.0).is_some_and(|f| !f.suppressed) {
+                    for name in st.feature_body_names(id.0) {
+                        if !out.iter().any(|n| n == name) {
+                            out.push(name.to_string());
+                        }
+                    }
+                }
+            }
+            (!out.is_empty() && (!join || out.len() == 1)).then_some(out)
+        }
         FeatureKind::Move { bodies, body_features, copy: true, .. } if !bodies.is_empty() || !body_features.is_empty() => {
             if body_features.is_empty() {
                 Some(solidcraft_doc::plain(bodies))
@@ -6365,6 +6393,12 @@ fn finish_pattern(
         // and they keep no look, as before. (Appearance copy from main.)
         if !copied.is_empty() && (!join || copied.len() == 1) {
             let _ = copy_keeps_appearance(s, &reply, &copied, "pattern");
+        } else if copied.is_empty()
+            && let Some(id) = reply.get("feature").and_then(Value::as_u64)
+            && let Some(kind) = s.doc.feature(id).map(|f| f.kind.clone())
+            && let Some(sources) = copy_sources_of(s, Some(id), &kind).filter(|_| kind_copies_by_feature(&kind))
+        {
+            let _ = copy_keeps_appearance(s, &reply, &sources, "pattern");
         }
         if is_comp_pattern {
             placed_occurrences(s, &mut reply);
@@ -7418,6 +7452,13 @@ fn mirror(s: &mut Session, p: &Value) -> Result<Value> {
     }
     if !combine || bodies.len() == 1 {
         copies_keep_looks(s, &reply, &bodies)?;
+    }
+    if bodies.is_empty()
+        && let Some(id) = reply.get("feature").and_then(Value::as_u64)
+        && let Some(kind) = s.doc.feature(id).map(|f| f.kind.clone())
+        && let Some(sources) = copy_sources_of(s, Some(id), &kind).filter(|_| kind_copies_by_feature(&kind))
+    {
+        let _ = copy_keeps_appearance(s, &reply, &sources, "solid.mirror");
     }
     if let Some(note) = warning {
         append_reply_warning(&mut reply, &note);

@@ -191,3 +191,46 @@ fn without_an_evaluation_no_copy_has_the_material_of_another_body() {
     copy(&mut s, "Copy", json!({"body_features": ["Bar", "Other"]}), 100);
     assert_eq!(copies(&unevaluated(&s)), ["Default", "Steel"]);
 }
+
+/// #41598: a Pattern or a Mirror of a picked feature: its copies have the material and the colour of
+/// the body the feature made, as those of the body picked have.
+#[test]
+fn pattern_and_mirror_of_a_feature_keep_the_look_of_its_body() {
+    let cases = [
+        ("rectangular pattern", "solid.pattern.rectangular", json!({"dir1": [0, 1, 0], "count1": 3, "spacing1": 20})),
+        ("circular pattern", "solid.pattern.circular", json!({"axis": {"origin": [50, 50, 0], "dir": [0, 0, 1]}, "count": 3})),
+        ("mirror", "solid.mirror", json!({"plane": "YZ"})),
+    ];
+    for (what, command, more) in cases {
+        let made = |pick: Value| {
+            let mut s = Session::default();
+            solid_box(&mut s, "Block feature", [10, 10, 10], [0, 0, 0], json!({"body_name": "Block"}));
+            run(&mut s, "material.assign", json!({"bodies": ["Block"], "material": "Steel"}));
+            run(&mut s, "appearance.assign", json!({"bodies": ["Block"], "color": "#2f353d"}));
+            let mut params = more.clone();
+            params.as_object_mut().unwrap().extend(pick.as_object().unwrap().clone());
+            run(&mut s, command, params);
+            let measured = run(&mut s, "inspect.measure", json!({}))["bodies"].clone();
+            let mut found: Vec<(String, String, f64, String)> = measured
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|b| {
+                    let name = b["name"].as_str().unwrap().to_string();
+                    let look = format!("{:?}", s.doc.appearances.bodies.get(&name));
+                    (name, b["material"].as_str().unwrap().to_string(), (b["mass_g"].as_f64().unwrap() * 1e4).round() / 1e4, look)
+                })
+                .collect();
+            found.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            found
+        };
+        let (by_feature, by_body) = (made(json!({"features": ["Block feature"]})), made(json!({"bodies": ["Block"]})));
+        assert!(by_feature.len() >= 2, "{what}: {by_feature:?}");
+        assert!(by_feature.iter().all(|(_, material, _, look)| material == "Steel" && look.contains("[47, 53, 61]")), "{what}: {by_feature:?}");
+        // The names of the copies can differ between the two picks: their material, mass and look do not.
+        let unnamed = |found: &[(String, String, f64, String)]| {
+            found.iter().map(|(_, material, mass, look)| (material.clone(), *mass, look.clone())).collect::<Vec<_>>()
+        };
+        assert_eq!(unnamed(&by_feature), unnamed(&by_body), "{what}: as the body picked");
+    }
+}
