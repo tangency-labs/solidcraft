@@ -41506,6 +41506,44 @@ fn eval_feature(
     history: &ReplayHistory<'_>,
     sources: Option<&SourceStates>,
 ) -> Result<()> {
+    let mut tried = |st: &mut ModelState, warning: &mut Option<String>| {
+        eval_feature_once(doc, vals, f, st, warning, import_report, repair, heal, prepared_meshes, prepared_import, previous_import, history, sources)
+    };
+    if !surface::extends_a_sheet(&f.kind) {
+        return tried(st, warning);
+    }
+    // One that extends a sheet is built as 0.75.0 did it where that release built it: where a step in
+    // it was refused, it went on with a shorter length or without that side, so a step built after all
+    // would change what it made. Only one refused as a whole is built with the extensions that release
+    // could not make. As a whole: a Surface Fillet refused at every short side is made at the nearest
+    // alone, all that release extended, before any of those extensions is tried at either.
+    let before = (st.clone(), warning.clone());
+    match kernel::extended_only_as_first_built(|| tried(st, warning)) {
+        Err(e) if !surface::halted(&e) => {}
+        done => return done,
+    }
+    (*st, *warning) = before;
+    kernel::failure::clear();
+    tried(st, warning)
+}
+
+/// [`eval_feature`] in one of its two tries.
+#[allow(clippy::too_many_arguments)]
+fn eval_feature_once(
+    doc: &Document,
+    vals: &BTreeMap<String, Value>,
+    f: &Feature,
+    st: &mut ModelState,
+    warning: &mut Option<String>,
+    import_report: &mut Option<Arc<kernel::ImportReport>>,
+    repair: &mut Option<Arc<kernel::RepairReport>>,
+    heal: bool,
+    prepared_meshes: Option<&PreparedMeshImport>,
+    prepared_import: Option<&parallel::PreparedImport>,
+    previous_import: Option<(&ImportLayout, &FeatureResult)>,
+    history: &ReplayHistory<'_>,
+    sources: Option<&SourceStates>,
+) -> Result<()> {
     // The operations asked of a registered kernel while this feature builds are reported with it
     // (an op sink a composition root set; nothing without one).
     let _reported = kernel::held_kernel::feature_scope(&f.name);

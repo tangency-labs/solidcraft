@@ -1,0 +1,2 @@
+| `crates/engine/src/tests/fixtures/surface-extend-curved-sides-0.75.0.sc` | SolidCraft | made for the test, not from anyone's model: a loft and two half cylinders with sides extended, one stitched to a square, saved with SolidCraft 0.75.0 | MIT OR Apache-2.0 |
+| `crates/engine/src/tests/fixtures/surface-extend-further-side-0.75.0.sc` | SolidCraft | made for the test, not from anyone's model: a sheet of three faces trimmed with a flat strip, one of its walls extended to it, saved with SolidCraft 0.75.0 | MIT OR Apache-2.0 |

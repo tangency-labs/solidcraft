@@ -72,8 +72,8 @@
 //!
 //! Refused rather than built: edges between two faces, edges of holes, and a trimmed edge whose
 //! trim cannot grow, with solidcore's reason (an edge next to it carried along its tangent never
-//! meets the moved edge, which on a plane also ends square to itself at a rounded corner, or on a
-//! neighbour at an inside one; the moved edge folds over itself, the distance past its radius of
+//! meets the moved edge, which also ends square to itself at a rounded corner, or on a neighbour at
+//! an inside one; the moved edge folds over itself, the distance past its radius of
 //! curvature across the surface; the surface cannot be continued where the moved edge runs).
 //!
 //! A fourth mode, law, builds the extension from the picked edges themselves, not from the
@@ -1472,9 +1472,8 @@ fn runs_back_through_nothing(
     {
         return Ok(None);
     }
-    let edges: Vec<usize> = picked.iter().map(|(e, _)| *e).collect::<BTreeSet<_>>().into_iter().collect();
     let crosses = || -> Result<bool> {
-        for piece in extension_pieces(body, out, &edges)? {
+        for piece in extension_pieces(body, out, &old_borders(body, out, picked)?)? {
             if crosses_the_face(&piece, body)? {
                 return Ok(true);
             }
@@ -1482,6 +1481,27 @@ fn runs_back_through_nothing(
         Ok(false)
     };
     crossing_verdict(crosses(), halts)
+}
+
+/// The edges of one-face `body` between its face and what `out`, the face extended past its edges
+/// `picked`, adds to it: those edges, and beside one the side next to it where the extension has
+/// covered the corner between them (an inside corner, that side cut back: the corner is no longer
+/// on `out`'s outline).
+fn old_borders(body: &Body, out: &Body, picked: &[(usize, usize)]) -> Result<Vec<usize>> {
+    let r = body.record();
+    let outline: Vec<usize> = (0..out.edge_count()).collect();
+    let mut borders: BTreeSet<usize> = picked.iter().map(|(e, _)| *e).collect();
+    for &(e, f) in picked {
+        for (side, at) in next_to(r, f, e)? {
+            let v = r.vertices.get(at as usize).ok_or_else(|| failed("crossing", format!("no vertex {at}")))?;
+            let p = Vec3::new(v.point[0], v.point[1], v.point[2]);
+            let near = crate::distance::point_closest(p, out, crate::distance::Members::Edges(&outline))?;
+            if near.is_some_and(|d| d.distance > on_tolerance(out, body)) {
+                borders.insert(side);
+            }
+        }
+    }
+    Ok(borders.into_iter().collect())
 }
 
 /// Each face of a body of several that a distance extension grew ([`Grew`]), tested against
@@ -2228,6 +2248,12 @@ fn first_length(body: &Body, r: &brep::Brep, edges: impl IntoIterator<Item = usi
         Some(least) => (FIRST_ROOM * least).max(FIRST_REACH * body.size().max(1e-6)).min(longest),
         None => longest,
     }
+}
+
+/// What `build` makes with every sheet it extends on this thread extended as 0.75.0 did it, or refused
+/// where that release refused it ([`solidcore_ops::extend::only_as_first_built`]).
+pub fn extended_only_as_first_built<T>(build: impl FnOnce() -> T) -> T {
+    solidcore_ops::extend::only_as_first_built(build)
 }
 
 /// Whether failure `e` is the work's own rather than the extension's answer: the kernel failed

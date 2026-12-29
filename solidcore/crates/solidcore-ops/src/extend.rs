@@ -39,7 +39,8 @@
 //! same way, the plane's straight lines the surface's geodesics, as the kernel's
 //! [`extend_trim_on_surface`] makes it: the edge moved `distance` outward across the surface
 //! (its geodesic offset), its neighbours carried on along the geodesics leaving their ends
-//! along their tangents to meet it, its holes kept, and the surface continued as asked past
+//! along their tangents to meet it (or, at a rounded or an inside corner, kept or cut back), its
+//! holes kept, and the surface continued as asked past
 //! the sides of its box the new trim crosses.
 //!
 //! The edge is a record index ([`Order`]); which edge a pick means is the application's.
@@ -68,8 +69,10 @@ use solidcore::topology::brep::sheet::{
 };
 use solidcore::topology::brep::side_extend::{extended_side, faces_of};
 use solidcore::topology::brep::trim_extend::corner::corner_distances;
+/// Extensions of trimmed curved faces only as 0.75.0 built them, within a call.
+pub use solidcore::topology::brep::trim_extend::curved::only_as_first_built;
 use solidcore::topology::brep::trim_extend::curved::{
-    extend_closed_cylindrical_rim, extend_trim_on_surface, extend_trim_past_the_sides_told,
+    extend_closed_cylindrical_rim, extend_trim_carried_on_surface, extend_trim_on_surface,
 };
 use solidcore::topology::brep::trim_extend::turn::room_to_a_turn;
 /// The room a sheet's edges have round their cylinder ([`extend_room_to_a_turn`]).
@@ -126,7 +129,8 @@ pub enum Measure {
     /// As [`Measure::AtMiddle`], for a sheet grown long only to be cut back to a target, which
     /// sets the final boundary. A closed planar rim trimmed on a cylinder then grows along its
     /// rulings instead of by a geodesic offset ([`extend_closed_cylindrical_rim`]), also past
-    /// the distance at which a band of constant width would fold.
+    /// the distance at which a band of constant width would fold. Not within
+    /// [`only_as_first_built`]: no release to 0.76.0 did.
     ToTarget,
 }
 
@@ -392,7 +396,8 @@ fn extension(
 ///   surface's whole box, has holes, or whose edge is not all of one side of the box (a trimmed
 ///   edge) grows its trim within its surface ([`extend_trim_on_surface`]: the edge moved
 ///   `distance` outward across the surface, its neighbours carried on along the geodesics
-///   leaving their ends along their tangents), the surface continued past its box as `how` says
+///   leaving their ends along their tangents or, at a rounded or an inside corner, kept or cut
+///   back), the surface continued past its box as `how` says
 ///   where the new trim crosses it.
 /// - A sheet of several faces that are the pieces of one surface, as the kernel splits a
 ///   surface into faces ([`one_surface`]: a skin through a section with a double knot is two
@@ -413,8 +418,8 @@ fn extension(
 /// - [`Error::Unsupported`] (with what): a sheet with no faces, plane faces that do not merge
 ///   into one, an edge between two faces, a side whose collapse is undecided, a surface with no
 ///   exact extension; on a curved face trimmed within its surface, the trim refused
-///   ([`extend_trim_on_surface`]: an outer loop of fewer than three edges, a neighbour that never
-///   meets the moved edge, neighbours meeting it the wrong way round); on a plane, the trim refused ([`extend_trim`]:
+///   ([`extend_trim_on_surface`]: an outer loop of fewer than three edges, a neighbour that leaves
+///   outward and never meets the moved edge, neighbours meeting it the wrong way round); on a plane, the trim refused ([`extend_trim`]:
 ///   neighbours that cross, a moved edge crossing the others); across a curved face
 ///   and the planes beside it, the sheet not that ([`extended_side`]'s refusals: a plane's edge
 ///   that does not run on into a curved face, faces beyond the curved face and the planes beside
@@ -575,7 +580,7 @@ fn one_face(
                 if let Some(made) = along {
                     return Ok(finish_curved_trim(k, b, f, picked, made)?.map(plain));
                 }
-                return Ok(curved_trim_grown(k, b, f, picked, how, distance, true)?.map(plain));
+                return Ok(curved_trim_grown(k, b, f, picked, how, distance, false)?.map(plain));
             }
             Err(e) => return Ok(Err(e)),
         };
@@ -661,9 +666,10 @@ fn all_along(
     // that built on main (measured at the middle) must still build. Which route builds is not
     // known before trying (a fold, a surface that cannot be continued under the trim, a
     // geodesic that does not settle); its refusal is kept in the note, typed, not dropped.
-    // The surface is continued past the sides told at first only: where the trim passes another,
-    // the box route below made the sheet before this route could, and later steps rely on it.
-    let why = match curved_trim_grown(k, b, f, picked, how, distance, false) {
+    // The offset route takes only corners its carried neighbours meet at, the surface continued
+    // past the sides told at first only: any other is refused, as it was, for the box route below,
+    // which made the sheet before this route could, and later steps rely on it.
+    let why = match curved_trim_grown(k, b, f, picked, how, distance, true) {
         Ok(Ok(r)) => return Ok(Ok(plain(r))),
         Err(e) if e.is_cancelled() => return Err(e),
         Ok(Err(why)) => why,
@@ -769,11 +775,11 @@ fn trim_finished(
 /// [`one_face`] on a curved face trimmed within its surface by its trim
 /// ([`extend_trim_on_surface`]): the edge, on its outer loop, moved `distance` outward across the
 /// surface, its neighbours carried on along the geodesics leaving their ends along their
-/// tangents, the surface continued as `how` says past the sides of its box the new trim crosses.
-/// `further`: also past a side only found crossed once the others are continued
-/// ([`extend_trim_past_the_sides_told`] without). An offset or geodesic not within a tenth of the
-/// tolerance is `Unsupported` with its own reason (not the box route's `NotExact`: no distance is
-/// too far for it).
+/// tangents, or at a rounded or an inside corner kept or cut back, the surface continued as `how`
+/// says past the sides of its box the new trim crosses, one found crossed only once the others are
+/// continued too. With `carried_only` neither: refused ([`extend_trim_carried_on_surface`]).
+/// An offset or geodesic not within a tenth of the tolerance is `Unsupported` with its own
+/// reason (not the box route's `NotExact`: no distance is too far for it).
 fn curved_trim_grown(
     k: &mut Kernel,
     b: &Brep,
@@ -781,7 +787,7 @@ fn curved_trim_grown(
     picked: EdgeId,
     how: Continuity,
     distance: f64,
-    further: bool,
+    carried_only: bool,
 ) -> solidcore::Result<Result<Brep>> {
     // the trim grows past an edge of its outer loop, not of a hole
     if !face_p4::edges(b, f, None, true, None)?.contains(&picked) {
@@ -791,10 +797,10 @@ fn curved_trim_grown(
     if distance <= b.tolerance() {
         return Ok(Err(Error::NoEffect));
     }
-    let grown = if further {
-        extend_trim_on_surface(k, b, f, picked, distance, how)
+    let grown = if carried_only {
+        extend_trim_carried_on_surface(k, b, f, picked, distance, how)
     } else {
-        extend_trim_past_the_sides_told(k, b, f, picked, distance, how)
+        extend_trim_on_surface(k, b, f, picked, distance, how)
     };
     finish_curved_trim(k, b, f, picked, grown)
 }

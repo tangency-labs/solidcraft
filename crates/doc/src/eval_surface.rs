@@ -117,6 +117,18 @@ pub(super) fn eval_refined_weld(
     Ok(())
 }
 
+/// Whether a feature of `kind` extends a sheet, or may: whether one does is up to the shape.
+pub(super) fn extends_a_sheet(kind: &FeatureKind) -> bool {
+    matches!(
+        kind,
+        FeatureKind::SurfaceExtend { .. }
+            | FeatureKind::SurfaceTrim { .. }
+            | FeatureKind::SurfaceFillet { .. }
+            | FeatureKind::SurfaceChamfer { .. }
+            | FeatureKind::SurfaceMidsurface { .. }
+    )
+}
+
 pub(super) fn eval(
     doc: &Document,
     vals: &BTreeMap<String, Value>,
@@ -4423,7 +4435,7 @@ fn stopped(e: &DocError) -> bool {
 
 /// Whether `e` is no answer about the input: work that was [`stopped`], or a failure inside the
 /// kernel (a defect, never a refusal to try another way after).
-fn halted(e: &DocError) -> bool {
+pub(super) fn halted(e: &DocError) -> bool {
     stopped(e) || matches!(e, DocError::Kernel(kernel::KernelError::Internal(_)))
 }
 
@@ -5016,7 +5028,8 @@ mod tests {
 
     /// Only a blend that is refused is made again at the nearest side alone (#36215): not one that
     /// builds (radius 1), nor one whose work was stopped or that failed inside the kernel, which
-    /// are passed on. The round of 1.16 at the far end, at an angle
+    /// are passed on. Refused at both, the feature is evaluated once more the same way, with the
+    /// extensions 0.75.0 could not make: two blends again. The round of 1.16 at the far end, at an angle
     /// atan2(8, 20), takes 5.193 × 1.16 = 6.02 of the shelf from x = 10 and covers its pick, so it is made at the near end, saying so; where that is refused too, its
     /// refusal is the feature's.
     #[test]
@@ -5027,7 +5040,7 @@ mod tests {
         assert!(made.is_ok() && blends == 2, "{made:?} {blends}");
         assert!(warning.contains("its side at (8.000, 5.000, -1.000)") && warning.contains("the seams can't be blended ("), "{warning}");
         let (made, _, blends) = shelf_in_a_vee("1", Some(kernel::KernelError::Failed));
-        assert!(matches!(made, Err(DocError::Kernel(kernel::KernelError::Failed(_)))) && blends == 2, "{made:?} {blends}");
+        assert!(matches!(made, Err(DocError::Kernel(kernel::KernelError::Failed(_)))) && blends == 4, "{made:?} {blends}");
         for passed_on in [kernel::KernelError::Stopped as fn(String) -> kernel::KernelError, kernel::KernelError::Internal] {
             let (made, warning, blends) = shelf_in_a_vee("1", Some(passed_on));
             let want = passed_on("forced by a test".into());

@@ -17,6 +17,8 @@ use solidcraft_kernel_api::{BackendError, HeldBody, HeldKernel};
 use crate::{Body, Continuity, Result};
 use solidcraft_kernel_api::op_values::MorphOptions;
 use solidcraft_kernel_solidcore as adapter;
+/// What a call makes with every sheet extended only as 0.75.0 did it.
+pub use solidcraft_kernel_solidcore::extended_only_as_first_built;
 use solidcraft_kernel_solidcore::{adopt, checks};
 
 /// What the kernel interface gives back for one body made.

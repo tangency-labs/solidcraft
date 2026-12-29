@@ -17,6 +17,10 @@
 //! moved edge past a neighbour's other end and an outline that crosses itself are refused as
 //! distances too long ([`ExtendRefusal`]).
 //!
+//! A face on a curved surface ends its moved edge by the same rule ([`runs`]) along the
+//! surface's geodesics ([`super::curved`], which takes its corners, neighbours and outline
+//! check from here).
+//!
 //! Deviations: none (no upstream counterpart). No recursion.
 
 use crate::curve::curve::p2::CurveKind;
@@ -28,6 +32,7 @@ use crate::intersect::api_intersectors::intersect_curves;
 use crate::kernel::Kernel;
 use crate::math::{det, Point3, Vec3};
 use crate::nurbs::b_spline_curve_n_lib::TrimMode;
+use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::nurbs::certificate::{leaves, on_circle, turns_within, Beside, OnCircle};
 use crate::nurbs::crv_basic::Curve as NurbCurve;
 use crate::primitive::api_curves::create_line_segment;
@@ -64,25 +69,25 @@ pub(super) struct Asked<'a> {
 }
 
 /// A corner of the picked edge.
-struct Corner<'a> {
+pub(super) struct Corner<'a> {
     /// The corner's point.
-    at: Point3,
+    pub(super) at: Point3,
     /// The unit direction the moved edge moves in there.
-    out: Vec3,
+    pub(super) out: Vec3,
     /// The unit direction the neighbour runs on in past the corner.
-    carried: Vec3,
-    neighbour: &'a Use,
+    pub(super) carried: Vec3,
+    pub(super) neighbour: &'a Use,
     /// Whether the neighbour is the edge before the picked one, not the one after.
-    before: bool,
+    pub(super) before: bool,
     /// Whether the neighbour carried on meets the moved edge.
-    met: bool,
+    pub(super) met: bool,
 }
 
 /// What becomes of a corner's neighbour.
-enum Side {
+pub(super) enum Side {
     /// Carried on along its tangent to the new end.
     Carried,
-    /// Kept, a straight side joining the corner to the new end.
+    /// Kept, a side square to the picked edge joining the corner to the new end.
     Square,
     /// Cut back to the new end, at this parameter of the neighbour.
     Cut(f64),
@@ -98,7 +103,7 @@ struct End {
 
 impl Corner<'_> {
     /// The neighbour's other end.
-    fn far(&self, k: &Kernel) -> Result<Point3> {
+    pub(super) fn far(&self, k: &Kernel) -> Result<Point3> {
         if self.before {
             self.neighbour.start(k)
         } else {
@@ -107,18 +112,56 @@ impl Corner<'_> {
     }
 
     /// Whether the corner is at the greatest parameter of the neighbour's curve.
-    fn at_max(&self) -> bool {
+    pub(super) fn at_max(&self) -> bool {
         self.before == self.neighbour.same
     }
 
     /// The neighbour's parameter at the corner.
-    fn parameter(&self) -> f64 {
+    pub(super) fn parameter(&self) -> f64 {
         if self.at_max() {
             self.neighbour.interval.max()
         } else {
             self.neighbour.interval.min()
         }
     }
+}
+
+/// How the neighbour of a corner of the picked edge runs there ([`runs`]), which says where the
+/// moved edge ends (module docs).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Runs {
+    /// Carried on past the corner it leaves outward.
+    Outward,
+    /// Along the picked edge, and it does not curve outward.
+    Along,
+    /// It heads outward itself, or runs along the picked edge and curves outward.
+    Into,
+}
+
+/// Whether a neighbour carried on past its corner leaves outward, `lean` its unit direction's
+/// part along the way the moved edge moves there: by more than the kernel's angle tolerance.
+pub(super) fn leaves_outward(k: &Kernel, lean: f64) -> bool {
+    lean > det::sin(k.tolerances.ang_tol_rad())
+}
+
+/// How a corner's neighbour runs, by its `lean` ([`leaves_outward`]), whether, carried on, it has
+/// `met` the moved edge, and, read only where it runs along the picked edge, whether it `rises`
+/// outward from it.
+pub(super) fn runs(
+    k: &Kernel,
+    lean: f64,
+    met: bool,
+    rises: impl FnOnce() -> Result<bool>,
+) -> Result<Runs> {
+    let along = lean >= -det::sin(k.tolerances.ang_tol_rad());
+    if leaves_outward(k, lean) || (met && along) {
+        return Ok(Runs::Outward);
+    }
+    Ok(if along && !rises()? {
+        Runs::Along
+    } else {
+        Runs::Into
+    })
 }
 
 /// The in-plane unit direction to the right of `u` at its start (`at_end` false) or end, seen
@@ -220,31 +263,34 @@ fn meets(k: &Kernel, asked: &Asked<'_>, c: &Corner<'_>) -> Result<Option<Meeting
 /// Where the moved edge ends at corner `c` (module docs).
 fn ended(k: &Kernel, asked: &Asked<'_>, c: &Corner<'_>) -> Result<End> {
     let tol = asked.tol;
-    let flat = det::sin(k.tolerances.ang_tol_rad());
-    let lean = c.carried.dot(c.out);
     let passed = || too_far(ExtendRefusal::CrossesOutline);
-    if lean > flat || (c.met && lean >= -flat) {
-        // carried on under a moved curve and past it, the neighbour runs into the outline
-        let missed = || {
-            if asked.moved.straight {
-                never()
-            } else {
-                passed()
-            }
-        };
-        return Ok(End {
-            met: meets(k, asked, c)?.ok_or_else(missed)?,
-            side: Side::Carried,
-        });
-    }
     let straight = is_straight(&c.neighbour.curve, tol)?;
-    let far = c.far(k)?;
-    if lean >= -flat && (straight || !rises(k, asked, c)?) {
-        return Ok(End {
-            met: own_end(k, asked, c)?.0,
-            side: Side::Square,
-        });
+    match runs(k, c.carried.dot(c.out), c.met, || {
+        Ok(!straight && rises(k, asked, c)?)
+    })? {
+        Runs::Outward => {
+            // carried on under a moved curve and past it, the neighbour runs into the outline
+            let missed = || {
+                if asked.moved.straight {
+                    never()
+                } else {
+                    passed()
+                }
+            };
+            return Ok(End {
+                met: meets(k, asked, c)?.ok_or_else(missed)?,
+                side: Side::Carried,
+            });
+        }
+        Runs::Along => {
+            return Ok(End {
+                met: own_end(k, asked, c)?.0,
+                side: Side::Square,
+            });
+        }
+        Runs::Into => {}
     }
+    let far = c.far(k)?;
     // the neighbour heads outward: the moved edge ends on it, or has passed its other end
     let (mut met, t) = on_neighbour(k, asked, c)?.ok_or_else(passed)?;
     let side = if (met.point - far).length() <= tol {
@@ -324,11 +370,24 @@ fn on_neighbour(k: &Kernel, asked: &Asked<'_>, c: &Corner<'_>) -> Result<Option<
     Ok(best)
 }
 
-/// The curves from corner `c`'s neighbour to the moved edge's new end `end`, in the loop's
-/// order, each with whether it is new ground (carried or added, not only kept or cut).
-fn joined(k: &Kernel, c: &Corner<'_>, end: &End, tol: f64) -> Result<Vec<(NewCurve, bool)>> {
+/// The curves from corner `c`'s neighbour to the moved edge's new end `at`, `side` what becomes of
+/// the neighbour, in the loop's order, each with whether it is new ground (carried or added, not
+/// only kept or cut). `along` is the curve it is carried or joined along, run from the corner; none
+/// for a straight one.
+pub(super) fn joined(
+    k: &Kernel,
+    c: &Corner<'_>,
+    at: Point3,
+    side: &Side,
+    along: Option<Curve>,
+    tol: f64,
+) -> Result<Vec<(NewCurve, bool)>> {
     let u = c.neighbour;
-    let straight = is_straight(&u.curve, tol)?;
+    let lengthens = match (side, &along) {
+        (Side::Carried, Some(along)) => is_straight(along, tol)?,
+        _ => true,
+    };
+    let straight = lengthens && is_straight(&u.curve, tol)?;
     // a straight side towards the moved edge, run as the loop runs
     let piece = |from: Point3, to: Point3| {
         if c.before {
@@ -342,16 +401,27 @@ fn joined(k: &Kernel, c: &Corner<'_>, end: &End, tol: f64) -> Result<Vec<(NewCur
         curve,
         orientation: u.orientation(),
     };
-    let mut curves = match end.side {
+    let mut curves = match *side {
         Side::Carried | Side::Cut(_) if straight => {
-            let mut side = piece(c.far(k)?, end.met.point)?;
-            side.from = Some(u.edge);
-            vec![(side, matches!(end.side, Side::Carried))]
+            let mut whole = piece(c.far(k)?, at)?;
+            whole.from = Some(u.edge);
+            vec![(whole, matches!(side, Side::Carried))]
         }
-        Side::Carried | Side::Square => vec![
-            (kept(u.curve.copy(k)?), false),
-            (piece(c.at, end.met.point)?, true),
-        ],
+        Side::Carried | Side::Square => {
+            let joining = match along {
+                Some(curve) => NewCurve {
+                    from: None,
+                    curve,
+                    orientation: if c.before {
+                        OrientType::Same
+                    } else {
+                        OrientType::Opposite
+                    },
+                },
+                None => piece(c.at, at)?,
+            };
+            vec![(kept(u.curve.copy(k)?), false), (joining, true)]
+        }
         Side::Cut(t) => {
             let mut span = if c.at_max() {
                 Extent1d::from_raw(u.interval.min(), t)
@@ -372,10 +442,10 @@ fn joined(k: &Kernel, c: &Corner<'_>, end: &End, tol: f64) -> Result<Vec<(NewCur
 
 /// Whether a new curve of the loop `curves` (each with whether it is new) crosses another. Two
 /// that adjoin cross where they meet again after parting ([`meet_again`]): at a tangent corner
-/// the intersector, to a thousandth, can also meet them beside the corner. Two that do
-/// not adjoin cross where they come within the tolerance of each other ([`held`]).
-/// ([`super::curved`]'s own check counts any point but the corner.)
-fn crosses(k: &Kernel, curves: &[(NewCurve, bool)], tol: f64) -> Result<bool> {
+/// the intersector, to a thousandth, can also meet them beside the corner. Two that do not adjoin
+/// cross where they come within the tolerance of each other ([`held`]). The two uses of one edge (a
+/// seam) don't cross.
+pub(super) fn crosses(k: &Kernel, curves: &[(NewCurve, bool)], tol: f64) -> Result<bool> {
     let n = curves.len();
     for (i, (a, new)) in curves.iter().enumerate() {
         if !new {
@@ -383,7 +453,7 @@ fn crosses(k: &Kernel, curves: &[(NewCurve, bool)], tol: f64) -> Result<bool> {
         }
         for (j, (b, also)) in curves.iter().enumerate() {
             let apart = i.abs_diff(j);
-            if apart == 0 || (*also && j < i) {
+            if apart == 0 || (*also && j < i) || (a.from.is_some() && a.from == b.from) {
                 continue;
             }
             let found = match intersect_curves(k, &a.curve, &b.curve, false) {
@@ -586,7 +656,7 @@ pub(super) fn outline(k: &Kernel, asked: &Asked<'_>) -> Result<Outline> {
         curves.push((kept, false));
     }
     let mut run_on = Vec::new();
-    curves.extend(joined(k, &c0, &e0, tol)?);
+    curves.extend(joined(k, &c0, w0, &e0.side, None, tol)?);
     if let Some(from) = e0.met.carried_from {
         run_on.push(curves.len());
         curves.push((segment(w0, from)?, true));
@@ -596,7 +666,7 @@ pub(super) fn outline(k: &Kernel, asked: &Asked<'_>) -> Result<Outline> {
         run_on.push(curves.len());
         curves.push((segment(from, w1)?, true));
     }
-    curves.extend(joined(k, &c1, &e1, tol)?);
+    curves.extend(joined(k, &c1, w1, &e1.side, None, tol)?);
     if curves.len() < 2 {
         return Err(unsupported("a grown outline of one open edge"));
     }
