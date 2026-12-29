@@ -66,12 +66,16 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, bodies: &[String],
         "ui.copy" => drop(crate::edit_clipboard::copy(app)),
         "ui.copyDesign" => drop(crate::edit_clipboard::copy_design(app)),
         "ui.cut" => drop(crate::edit_clipboard::cut(app)),
-        "ui.paste" | "ui.pasteNew" => {
+        "ui.paste" | "ui.pasteNew" | crate::paste_place::PLACE | crate::paste_place::PLACE_NEW => {
             // A component's menu pastes into it (that placement); the others into the active one.
             let into = id_of(p, "component").map(|c| {
                 let path = p.get("path").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_u64).collect());
                 (c, path.unwrap_or_else(|| app.session.doc.first_path(c)))
             });
+            if item.id == crate::paste_place::PLACE || item.id == crate::paste_place::PLACE_NEW {
+                crate::paste_place::begin(app, item.id == crate::paste_place::PLACE_NEW, into);
+                return true;
+            }
             match p.get("group").and_then(ObjectId::from_json) {
                 // A Bodies group's menu: into the group too.
                 Some(group) => {

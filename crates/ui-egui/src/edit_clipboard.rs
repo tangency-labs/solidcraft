@@ -183,6 +183,18 @@ pub fn pasting_components(app: &SolveApp) -> bool {
         && (!app.copied_placements.is_empty() || foreign(app).is_some_and(|c| !c.placed.is_empty()))
 }
 
+/// Whether components of this design are what Paste pastes now: [`crate::paste_place`] can show
+/// them, while another design's bodies are not in this view.
+pub(crate) fn placeable(app: &SolveApp) -> bool {
+    pasting_components(app) && !app.copied_placements.is_empty() && app.cut.is_empty() && foreign(app).is_none()
+}
+
+/// The active component and its placement: where Paste puts components when no menu names one.
+pub(crate) fn active_target(app: &SolveApp) -> (u64, Vec<u64>) {
+    let active = app.session.active_component;
+    (active, app.session.active_occurrence_path.clone().unwrap_or_else(|| app.session.doc.first_path(active)))
+}
+
 /// Whether copied features (sketches, …) are what Paste pastes now (a Sketches folder's menu
 /// offers them).
 pub fn pasting_features(app: &SolveApp) -> bool {
@@ -236,8 +248,13 @@ pub fn paste_into_group(
         }
         return true;
     }
+    let before = crate::paste_job::latest(app);
     if !paste_into(app, at, false, into) {
         return false;
+    }
+    // Bodies of another design may still be on their way.
+    if crate::paste_job::then_group(app, before, json!({ "component": component, "folder": "bodies", "group": group })) {
+        return true;
     }
     let items: Vec<String> =
         app.session.selection.iter().filter_map(|s| if let Sel::Body { name } = s { Some(name.clone()) } else { None }).collect();
@@ -613,10 +630,7 @@ pub fn paste_into(app: &mut SolveApp, at: Option<Pos2>, new_copy: bool, into: Op
     if !app.copied_ink.is_empty() && into.is_none() {
         return crate::brush_3d::paste_strokes(app, at, false);
     }
-    let into = into.unwrap_or_else(|| {
-        let active = app.session.active_component;
-        (active, app.session.active_occurrence_path.clone().unwrap_or_else(|| app.session.doc.first_path(active)))
-    });
+    let into = into.unwrap_or_else(|| active_target(app));
     if design_copied_here(app) {
         app.set_status(tr!(app, "clipboard.design_into_itself").to_string(), true);
         return false;
@@ -656,7 +670,7 @@ pub fn paste_into(app: &mut SolveApp, at: Option<Pos2>, new_copy: bool, into: Op
         return paste_cut(app, into);
     }
     if app.session.clipboard.is_empty() && !app.copied_placements.is_empty() {
-        return paste_placements(app, new_copy, into);
+        return paste_placements(app, app.copied_placements.clone(), new_copy, into, None);
     }
     if app.session.clipboard.is_empty() && !app.copied_bodies.is_empty() {
         let bodies = app.copied_bodies.clone();
@@ -719,25 +733,10 @@ fn paste_from_design(app: &mut SolveApp, copy: std::sync::Arc<solidcraft_engine:
     if !copy.features.is_empty() {
         return paste_features(app, component, path).is_ok();
     }
-    let design = copy.design.clone();
-    app.session.foreign_copy = Some(copy);
     // Components go to the target's origin, or where they were in the world (#17621).
     let placement = if app.preferences.paste_components_at_origin { "origin" } else { "world" };
-    let Ok(out) = app.run("component.paste_from_design", json!({ "component": component, "component_path": path, "placement": placement })) else {
-        return false;
-    };
-    if let Some(paths) = out.get("paths").and_then(Value::as_array) {
-        // Pasted components arrive folded.
-        for path in paths {
-            let path: Vec<u64> = path.as_array().map(|a| a.iter().filter_map(Value::as_u64).collect()).unwrap_or_default();
-            crate::browser::close_placement(app, &path);
-        }
-        app.set_status(format!("Pasted independent copies of the components copied in {design}"), false);
-        return true;
-    }
-    let made: Vec<&str> = out.get("bodies").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
-    app.set_status(format!("Pasted {} as imported bodies (without their history)", made.join(", ")), false);
-    true
+    let params = json!({ "component": component, "component_path": path, "placement": placement });
+    crate::paste_job::foreign(app, copy, params, path)
 }
 
 /// Move what was cut into `into` (a component, placed by its placement), where it is, in one
@@ -798,29 +797,33 @@ fn paste_cut(app: &mut SolveApp, (component, path): (u64, Vec<u64>)) -> bool {
 
 /// New instances (or with `new_copy`, independent copies) of the copied components in `into` (a
 /// component, placed by its placement), where the components are; they are selected. A component
-/// never goes inside itself or what it holds: that is refused and says so.
-fn paste_placements(app: &mut SolveApp, new_copy: bool, (active, base): (u64, Vec<u64>)) -> bool {
+/// never goes inside itself or what it holds: that is refused and says so. `by` moves them all in
+/// the world, together ([`paste_moved`]).
+fn paste_placements(app: &mut SolveApp, copied: Vec<Vec<u64>>, new_copy: bool, (active, base): (u64, Vec<u64>), by: Option<[f64; 3]>) -> bool {
+    // One undo step for all that is moved together. Folded after each: more copies than the history
+    // keeps steps would push out the step that goes back to before the first.
+    let start = by.map(|_| crate::undo_merge::GestureStart::of(&app.session.undo));
     let mut made = Vec::new();
     let mut names = Vec::new();
-    // What a new copy leaves behind (a joint to a part not copied, an image): said with the paste.
-    let mut notices: Vec<String> = Vec::new();
-    for path in app.copied_placements.clone() {
+    let mut copies = Vec::new();
+    for path in copied {
         let Some(placement) = app.session.occurrence_placement(&path).ok() else { continue };
         // Placed by that placement: a component placed more than once gets it in each.
-        let source = json!({ "occurrence": placement.occurrence, "path": path, "parent": active, "parent_path": base, "in_place": true });
-        let out = if new_copy {
+        let mut source = json!({ "occurrence": placement.occurrence, "path": path, "parent": active, "parent_path": base, "in_place": true });
+        if let Some(by) = by {
+            source["translate"] = json!(by);
+        }
+        if new_copy {
             let mut p = source;
             p["component"] = json!(placement.component);
-            app.run("component.paste_new", p)
-        } else {
-            app.run("occurrence.copy", source)
-        };
+            copies.push(p);
+            names.push(placement.name);
+            continue;
+        }
         // A paste that can't be done (into itself) has said why.
-        let Ok(out) = out else { return false };
-        for notice in out["notices"].as_array().into_iter().flatten().filter_map(Value::as_str) {
-            if !notices.iter().any(|n| n == notice) {
-                notices.push(notice.to_string());
-            }
+        let Ok(out) = app.run("occurrence.copy", source) else { return false };
+        if let Some(start) = &start {
+            start.fold(&mut app.session.undo);
         }
         if let Some(id) = out.get("occurrence").and_then(Value::as_u64) {
             let path: Vec<u64> = base.iter().copied().chain([id]).collect();
@@ -830,19 +833,22 @@ fn paste_placements(app: &mut SolveApp, new_copy: bool, (active, base): (u64, Ve
         }
         names.push(placement.name);
     }
-    if made.is_empty() {
+    if made.is_empty() && copies.is_empty() {
         app.set_status(tr!(app, "clipboard.components_gone").to_string(), true);
         return false;
     }
-    let _ = app.run("select.set", json!({ "items": made }));
-    let how = if new_copy { "a new copy" } else { "a new instance" };
-    let done = format!("Pasted {how} of {}", names.join(", "));
-    if notices.is_empty() {
-        app.set_status(done, false);
-    } else {
-        app.set_status(format!("{done}. {}", notices.join("; ")), false);
+    if new_copy {
+        return crate::paste_job::components(app, copies, names, base);
     }
+    let _ = app.run("select.set", json!({ "items": made }));
+    app.set_status(format!("Pasted a new instance of {}", names.join(", ")), false);
     true
+}
+
+/// Paste the components `copied`, moved together by `by` in the world, in one undo step (independent
+/// copies compute beside the window, a step each).
+pub(crate) fn paste_moved(app: &mut SolveApp, copied: Vec<Vec<u64>>, new_copy: bool, into: (u64, Vec<u64>), by: cad_values::Vec3) -> bool {
+    paste_placements(app, copied, new_copy, into, Some([by.x, by.y, by.z]))
 }
 
 /// Which of the window's Edit actions would do something now, for a menu bar that greys the rest.

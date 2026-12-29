@@ -14208,9 +14208,13 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             && mode.is_none()
             && (mods.is_none() || rotating),
     );
-    if ink_drag {
+    // Copied components in hand: a click puts them down, and picks nothing.
+    let placing_paste = crate::paste_place::input(app, ui, &proj, &resp, form.is_none() && ui.is_enabled() && !navigating && !held);
+    if ink_drag || placing_paste {
         app.viewport.hover = None;
     }
+    // Nor does a drag move a part or draw a box: the pointer holds the copies, as a held press does.
+    let held = held || placing_paste;
     let still = inside
         && !navigating
         && !hover_frozen
@@ -14950,6 +14954,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             && !canvas_dragging
             && !app.viewport.draw_drag_handled
             && !last_release_moved_value
+            && !placing_paste
         {
             if crate::sketch_move_ui::anchor_click(app, &proj, p) {
                 // Setting the anchor must never replace the entity selection.

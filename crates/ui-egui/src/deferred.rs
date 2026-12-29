@@ -18,7 +18,8 @@
 //!
 //! Break Link opens the linked file as a design of its own, which running it again here would
 //! open and evaluate again on the window thread (#37964). Its worker hands back the finished
-//! commands instead ([`computes_whole`]), and the window takes them as a dialog's OK does.
+//! commands instead ([`computes_whole`]), and the window takes them as a dialog's OK does. A paste of
+//! components does the same: its checks of the copy would run here again ([`crate::paste_job`]).
 //!
 //! A delete first checks what it takes with it and what it would make fail (#2678): the
 //! timeline's Delete asks `timeline.dependents`, Delete on the selection runs `selection.delete`
@@ -217,6 +218,7 @@ pub struct DocJobs {
     delete_check: Option<DeleteCheck>,
     dim_waiting: Vec<crate::dim_view::Waiting>,
     breaking_links: Vec<crate::break_links::BreakLinks>,
+    pastes: Vec<crate::paste_job::Paste>,
     released: Option<crate::joint_drag::Released>,
     pub(crate) chat_jobs: ChatJobs,
 }
@@ -339,7 +341,7 @@ fn replaced_by_a_later_one(id: &str) -> bool {
 /// Commands whose worker hands back the finished result, taken as it is, rather than what it
 /// evaluated for the command to run again here (see the module notes).
 fn computes_whole(id: &str) -> bool {
-    id == crate::break_links::COMMAND
+    id == crate::break_links::COMMAND || crate::paste_job::runs(id)
 }
 
 impl DocJobs {
@@ -375,6 +377,7 @@ impl SolveApp {
             delete_check: std::mem::replace(&mut self.delete_check, incoming.delete_check),
             dim_waiting: std::mem::replace(&mut self.dim_waiting, incoming.dim_waiting),
             breaking_links: std::mem::replace(&mut self.breaking_links, incoming.breaking_links),
+            pastes: std::mem::replace(&mut self.pastes, incoming.pastes),
             released: std::mem::replace(&mut self.released, incoming.released),
             chat_jobs: std::mem::replace(&mut self.chat_jobs, incoming.chat_jobs),
         }
@@ -459,6 +462,12 @@ impl SolveApp {
             }
             self.deferred_queue.push((id.to_string(), params, serial));
             return Ok(Value::Null);
+        }
+        if let Err(why) = crate::paste_job::prepare(self, serial) {
+            // One that waited its turn has a row: it says so there too (#41678).
+            let outcome = crate::operations::Outcome::Failed(crate::friendly_error(id, &why));
+            crate::operations::ended(self, &format!("history:{serial}"), outcome);
+            return Err(why);
         }
         let start = if computes_whole(id) { self.begin_whole(id, &params, serial)? } else { self.begin_deferred(id, &params, serial) };
         match start {
@@ -646,6 +655,7 @@ impl SolveApp {
     fn heavy_finished(&mut self, serial: u64, result: &Result<Value, String>) {
         crate::dim_view::heavy_finished(self, serial, result);
         crate::break_links::finished(self, serial, result);
+        crate::paste_job::finished(self, serial, result);
         crate::joint_drag::heavy_finished(self, serial, result);
         self.finish_plane_change(serial, result);
     }
@@ -683,6 +693,7 @@ impl SolveApp {
         crate::sketch_view::poll_refreshes(self, ctx);
         crate::dim_view::forget_dropped(self);
         crate::break_links::forget_dropped(self);
+        crate::paste_job::forget_dropped(self);
         crate::joint_drag::forget_dropped(self);
         // A drag's release would be refused while a file dialog is open or a file is read or
         // written, and its part go back: it lands after, or before the save that follows.
@@ -716,6 +727,10 @@ impl SolveApp {
                     // What was hidden, turned or picked meanwhile is no change of the design.
                     Some(Ok(prepared)) => {
                         prepared.keep_live_selection(&self.session);
+                        if crate::paste_job::runs(&id) {
+                            // A paste selects what it pasted, whatever was picked before.
+                            prepared.whatever_is_selected(&self.session);
+                        }
                         !prepared.is_current(&self.session)
                     }
                     _ => job.revision != self.session.revision,

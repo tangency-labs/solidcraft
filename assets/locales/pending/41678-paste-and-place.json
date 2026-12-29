@@ -1,0 +1,50 @@
+{
+  "en": {
+    "clipboard.original_moved": "The original has moved since the click. Paste and place it again",
+    "clipboard.place_hint": "Click where the copy goes. Esc cancels",
+    "ui.paste_and_place": "Paste and Place",
+    "ui.paste_new_and_place": "Paste New and Place"
+  },
+  "ar": {
+    "clipboard.original_moved": "تحرك الأصل بعد النقر. الصقه وضعه مرة أخرى",
+    "clipboard.place_hint": "انقر حيث تريد وضع النسخة. Esc للإلغاء",
+    "ui.paste_and_place": "لصق ووضع",
+    "ui.paste_new_and_place": "لصق كجديد ووضع"
+  },
+  "de": {
+    "clipboard.original_moved": "Das Original wurde seit dem Klick verschoben. Fügen Sie es erneut ein und platzieren Sie es",
+    "clipboard.place_hint": "Klicken Sie dorthin, wo die Kopie hin soll. Esc bricht ab",
+    "ui.paste_and_place": "Einfügen und platzieren",
+    "ui.paste_new_and_place": "Neu einfügen und platzieren"
+  },
+  "he": {
+    "clipboard.original_moved": "המקור זז מאז הלחיצה. הדביקו ומקמו אותו שוב",
+    "clipboard.place_hint": "לחצו במקום שאליו יגיע ההעתק. Esc לביטול",
+    "ui.paste_and_place": "הדבקה ומיקום",
+    "ui.paste_new_and_place": "הדבקה כחדש ומיקום"
+  },
+  "ja": {
+    "clipboard.original_moved": "クリックした後に元の部品が移動しました。もう一度貼り付けて配置してください",
+    "clipboard.place_hint": "コピーを置く位置をクリックします。Esc でキャンセル",
+    "ui.paste_and_place": "貼り付けて配置",
+    "ui.paste_new_and_place": "新規として貼り付けて配置"
+  },
+  "pl": {
+    "clipboard.original_moved": "Oryginał przesunął się od czasu kliknięcia. Wklej go i umieść ponownie",
+    "clipboard.place_hint": "Kliknij miejsce, w którym ma stanąć kopia. Esc anuluje",
+    "ui.paste_and_place": "Wklej i ustaw",
+    "ui.paste_new_and_place": "Wklej jako nowy i ustaw"
+  },
+  "vi": {
+    "clipboard.original_moved": "Bản gốc đã di chuyển sau khi nhấp. Hãy dán và đặt lại",
+    "clipboard.place_hint": "Nhấp vào nơi đặt bản sao. Esc để hủy",
+    "ui.paste_and_place": "Dán và đặt",
+    "ui.paste_new_and_place": "Dán mới và đặt"
+  },
+  "zh": {
+    "clipboard.original_moved": "单击之后原件已移动。请重新粘贴并放置",
+    "clipboard.place_hint": "单击副本的放置位置。按 Esc 取消",
+    "ui.paste_and_place": "粘贴并放置",
+    "ui.paste_new_and_place": "粘贴为新项并放置"
+  }
+}

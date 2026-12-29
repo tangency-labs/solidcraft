@@ -1864,6 +1864,7 @@ fn viewport_items(app: &SolveApp) -> Vec<Item> {
         if !app.copied_ink.is_empty() {
             v.push(act("ui.paste", "Paste", "paste").key(&crate::ui_kit::chord_label("Ctrl+V")));
         }
+        v.extend(crate::paste_place::menu_items(app, None, true));
         v.push(Item::sep());
         // On empty space only: a plane under the pointer, or a picked plane, axis or point, keeps
         // its own list.
@@ -2463,7 +2464,9 @@ fn occurrence_items(app: &SolveApp, path: &[u64]) -> Vec<Item> {
             }
         }
         "occurrence.copy" => item.params = Some(json!({"occurrence": placement.occurrence, "translate": [10,10,0]})),
-        "ui.paste" | "ui.pasteNew" => item.params = Some(json!({"component": placement.component, "path": path})),
+        "ui.paste" | "ui.pasteNew" | crate::paste_place::PLACE | crate::paste_place::PLACE_NEW => {
+            item.params = Some(json!({"component": placement.component, "path": path}))
+        }
         "component.create" => item.params = Some(json!({"parent": placement.component, "parent_path": path})),
         "ui.delete" => item.params = Some(json!({"occurrences": [placement.occurrence]})),
         "ui.hide" | "ui.show" => {
@@ -2817,6 +2820,7 @@ fn component_items(app: &SolveApp, id: u64, occurrence: Option<u64>) -> Vec<Item
             .with(into.clone())
             .on(pastes_here && crate::edit_clipboard::pasting_components(app)),
     );
+    v.extend(crate::paste_place::menu_items(app, Some(&into), pastes_here));
     if id != 0 {
         v.push(act("ui.delete", "Delete", "delete").key("Del").with(json!({ "occurrences": [occ.map(|o| o.id)] })).on(occ.is_some()));
     }
