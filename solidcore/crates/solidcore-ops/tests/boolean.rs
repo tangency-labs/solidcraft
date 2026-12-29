@@ -28017,12 +28017,14 @@ fn a_hole_ending_a_hair_before_a_bore_s_wall_ends_keeps_its_rim_once() {
 /// The rings' cross-sections at one height are two equal flat rings, so what they share is an
 /// integral of circle overlaps; the expected volumes are worked out so, without the kernel.
 #[test]
+#[allow(clippy::disallowed_methods)] // the test's expected points, not ops computing geometry
 fn two_rings_whose_holes_touch_in_a_point_join() {
     all_fixes();
-    for (major, tube, together) in [
-        (12.0, 7.0, 17_650.852_735_518),
-        (20.0, 5.0, 18_342.849_365_942),
-        (9.0, 6.0, 8_836.332_547_616),
+    // each ring's wall stays in the pieces the union cuts it into along lines of the ring
+    for (major, tube, together, counts) in [
+        (12.0, 7.0, 17_650.852_735_518, [12, 21, 10]),
+        (20.0, 5.0, 18_342.849_365_942, [9, 25, 13]),
+        (9.0, 6.0, 8_836.332_547_616, [12, 21, 10]),
     ] {
         let apart = 2.0 * (major - tube);
         let ring = || solidcore_ops::make_torus([0.0; 3], major, tube).unwrap();
@@ -28031,6 +28033,27 @@ fn two_rings_whose_holes_touch_in_a_point_join() {
         let joined = boolean(ring(), left, BooleanOp::Union).unwrap().unwrap();
         let report = joined.check(CheckLevel::All).unwrap();
         assert!(report.is_valid(), "{major} {tube}: {}", report.text);
+        assert_eq!(joined.counts().unwrap(), counts, "{major} {tube}");
+        let (_, order) = joined.to_record().unwrap();
+        let edges: Vec<usize> = (0..joined.counts().unwrap()[1]).collect();
+        // the walls cross in the plane halfway between the rings, where each is its section
+        let half = major - tube;
+        for across in [0.0, 0.3, 0.6, 0.9, 1.0] {
+            let y = across * ((major + tube) * (major + tube) - half * half).sqrt();
+            let wide = (half * half + y * y).sqrt() - major;
+            let up = (tube * tube - wide * wide).max(0.0).sqrt();
+            for at in [
+                [-half, y, up],
+                [-half, y, -up],
+                [-half, -y, up],
+                [-half, -y, -up],
+            ] {
+                let closest = joined.closest_to_point(&order, &[], &edges, at);
+                let off = closest.unwrap().unwrap().distance;
+                // written to accept: a NaN distance fails
+                assert!(off <= 1e-5, "{major} {tube}: {off:e} off at {at:?}");
+            }
+        }
         let volume = joined.volume(1e-9).unwrap();
         assert!(near(volume, together), "{major} {tube}: {volume}");
         // level with the touch, in the left ring, past it on both sides, and in the open
