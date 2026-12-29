@@ -4760,7 +4760,7 @@ fn drawn_lines(s: &Session, id: u64) -> (ShownSet, Extents, crate::drawing_view:
         tangent_edges: false,
         chord_mm: CHORD_MM,
     };
-    let lines = crate::drawing_view::lines(s, &set, &frame, &request, &mut PreparedBodies::default(), "test").unwrap();
+    let lines = crate::drawing_view::lines(s, &set, &frame, &request, &PreparedBodies::default(), "test").unwrap();
     (set.into_owned(), extents, lines)
 }
 

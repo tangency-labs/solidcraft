@@ -7568,6 +7568,33 @@ mod tests {
         assert_eq!(filleted, 8);
     }
 
+    /// #38412: the four sheets above stitched with a separate solid 20 mm box, picked in each
+    /// of the five places. The box has no part in the floors' seam: offset by 1 both floors lie
+    /// at z = 1, area 2 · 50 · 50 = 5000. The sheets' 13 edges and the box's 12 give 25, with
+    /// only the sheets' 10 open. The six box faces and four sheets give 10 faces.
+    #[test]
+    fn stitch_faces_floors_one_way_with_a_solid_box_picked_too() {
+        let mut s = Session::default();
+        flat_sheets(&mut s, &FLOORS_AND_WALLS);
+        run(&mut s, "solid.box", json!({"corner": [100, 0, 0], "length": 20, "width": 20, "height": 20, "body_name": "Box"}));
+        for place in 0..5 {
+            let mut picked = vec!["A", "B", "W1", "W2"];
+            picked.insert(place, "Box");
+            run(&mut s, "surface.stitch", json!({"bodies": picked, "allow_open": true}));
+            {
+                let state = s.world_state().unwrap();
+                let sewn = &state.body(picked[0]).unwrap().body;
+                assert_eq!((sewn.face_count(), sewn.edge_count(), sewn.open_edge_count().unwrap()), (10, 25, 10), "{picked:?}");
+            }
+            run(&mut s, "surface.offset", json!({"body": picked[0], "faces": [[-25, -25, 0], [25, -25, 0]], "distance": 1, "body_name": "Up"}));
+            let bb = bbox(&s, "Up");
+            assert!((bb.min.z - 1.0).abs() < 1e-9 && (bb.max.z - 1.0).abs() < 1e-9, "{picked:?}: {bb:?}");
+            assert!((area(&s, "Up") - 5000.0).abs() < 1e-6, "{picked:?}: {}", area(&s, "Up"));
+            run(&mut s, "edit.undo", json!({}));
+            run(&mut s, "edit.undo", json!({}));
+        }
+    }
+
     /// A rectangular sheet: its name, corner, two sides' directions and their lengths.
     type FlatSheet = (&'static str, [i32; 3], [i32; 3], [i32; 3], [i32; 2]);
 
@@ -7775,6 +7802,28 @@ mod tests {
             assert!(near(up(&s), z), "{asked:?}: {:?}", up(&s));
             assert!((area(&s, "Up") - 5000.0).abs() < 1e-6, "{}", area(&s, "Up"));
         }
+    }
+
+    /// #38412: `stitched-floors-beside-box-0.76.0.sc`, saved by SolidCraft 0.76.0, has the four
+    /// sheets picked A, B, W1, W2, then a separate 20 mm box. That release writes `faces_one_way`
+    /// but leaves B facing down: offset by 1, `Up` has one floor at z = -1 and one at z = 1.
+    /// Opening keeps those saved floors while the recheck reports the change; Undo shows both
+    /// at z = 1. Moving the two 50 × 50 floors preserves their area, 2 · 50 · 50 = 5000.
+    #[test]
+    fn stitched_floors_saved_by_0_76_beside_a_box_rebuild_facing_one_way() {
+        let mut s = opened_0_62_0("stitched-floors-beside-box-0.76.0.sc");
+        let up = |s: &Session| {
+            let bb = bbox(s, "Up");
+            [bb.min.z, bb.max.z]
+        };
+        let near = |z: [f64; 2], to: [f64; 2]| (z[0] - to[0]).abs() < 1e-9 && (z[1] - to[1]).abs() < 1e-9;
+        assert!(near(up(&s), [-1.0, 1.0]), "shown as saved: {:?}", up(&s));
+        let said = s.settle_recheck(true).join(" ");
+        assert!(said.contains("Up came out differently"), "{said}");
+        assert!(near(up(&s), [-1.0, 1.0]), "kept as saved: {:?}", up(&s));
+        run(&mut s, "edit.undo", json!({}));
+        assert!(near(up(&s), [1.0, 1.0]), "rebuilt: {:?}", up(&s));
+        assert!((area(&s, "Up") - 5000.0).abs() < 1e-6, "{}", area(&s, "Up"));
     }
 
     /// #38412, #40113: `stitched-floors-fillet-0.70.0.sc`, the same four sheets picked A, W1, W2, B
@@ -13065,13 +13114,13 @@ mod tests {
             assert_eq!(s.world_state().unwrap().body("Half").unwrap().body.face_count(), 1, "{ask}");
             run(&mut s, "edit.undo", json!({}));
         }
-        // The same edge picked twice: the first pick moves it, so the second finds no edge there
-        // and the request is refused, the design as it was.
-        let before = s.doc.features.len();
+        // The same edge picked twice counts once: the sheet, 15 high, is extended by 5 to a half
+        // cylinder 20 high, π · 10 · 20, not by 10.
         let twice = json!({"body": "Half", "edges": [top, top], "distance": 5});
-        let e = s.execute("surface.extend", &twice).unwrap_err().to_string();
-        assert!(e.contains("no edge at"), "{e}");
-        assert_eq!(s.doc.features.len(), before);
+        run(&mut s, "surface.extend", twice.clone());
+        let (a, once) = (area(&s, "Half"), 200.0 * std::f64::consts::PI);
+        assert!((a - once).abs() < once * 1e-6, "{twice}: {a} vs {once}");
+        assert_eq!(s.world_state().unwrap().body("Half").unwrap().body.face_count(), 1, "{twice}");
     }
 
     /// The issue's slanted sheet (the half cylinder r 10 cut by the plane through (0, 0, 15) with
@@ -17684,6 +17733,148 @@ mod tests {
         assert!((area - want).abs() < want * 1e-2, "{area} vs {want}");
         assert!(s.execute("surface.thicken", &json!({"bodies": ["Nope"], "thickness": 1})).is_err());
         assert!(s.execute("surface.trim", &json!({"body": "Sheet"})).is_err());
+    }
+
+    /// #38961: two walls, each a control-point spline extruded 10, with a tangent Boundary Surface
+    /// between them, stitched into `WB`. All lengths times `k`; `mirrored`: x turned over.
+    fn walls_joined_by_a_tangent_surface(k: f64, mirrored: bool, tolerance: Option<&str>) -> Session {
+        let x = if mirrored { -k } else { k };
+        let mut s = Session::default();
+        let spline = |s: &mut Session, plane: Value, points: [[f64; 2]; 4]| {
+            run(s, "sketch.create", plane);
+            run(s, "sketch.spline.control_point", json!({"points": points, "degree": 3}));
+            run(s, "sketch.finish", json!({}));
+        };
+        // u is y in the first sketch and x in the others
+        let along_x = |points: [[f64; 2]; 4], v: f64| points.map(|[a, b]| [a * x, b * v]);
+        spline(
+            &mut s,
+            json!({"plane": {"origin": [0, 0, 0], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]}}),
+            [[-9.0, 10.0], [-6.0, 7.0], [-10.0, 4.0], [-13.0, 0.0]].map(|[a, b]| [a * k, b * k]),
+        );
+        spline(
+            &mut s,
+            json!({"plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}}),
+            along_x([[6.0, 10.0], [4.0, 7.0], [7.0, 4.0], [10.0, 0.0]], k),
+        );
+        // the first sketch faces +x: its wall runs away from the other one
+        run(&mut s, "surface.extrude", json!({"sketch": "Sketch1", "curves": ["s1"], "distance": -10.0 * x, "body_name": "WA"}));
+        run(&mut s, "surface.extrude", json!({"sketch": "Sketch2", "curves": ["s1"], "distance": -10.0 * k, "body_name": "WB"}));
+        spline(&mut s, json!({"plane": "XY", "offset": 10.0 * k}), along_x([[0.0, -9.0], [3.0, -9.0], [6.0, -5.0], [6.0, 0.0]], k));
+        spline(&mut s, json!({"plane": "XY"}), along_x([[0.0, -13.0], [5.0, -13.0], [10.0, -6.0], [10.0, 0.0]], k));
+        run(
+            &mut s,
+            "surface.boundary",
+            json!({
+                "u": [
+                    {"body": "WA", "edges": [[0, -8.75 * k, 5.375 * k]], "continuity": "g1"},
+                    {"body": "WB", "edges": [[6.125 * x, 0, 5.375 * k]], "continuity": "g1"}
+                ],
+                "v": [{"sketch": "Sketch3", "curves": ["s1"]}, {"sketch": "Sketch4", "curves": ["s1"]}],
+                "body_name": "MID"
+            }),
+        );
+        let mut stitch = json!({"bodies": ["WB", "MID", "WA"], "allow_open": true});
+        if let Some(tolerance) = tolerance {
+            stitch["tolerance"] = json!(tolerance);
+        }
+        run(&mut s, "surface.stitch", stitch);
+        s
+    }
+
+    /// The sheet of [`walls_joined_by_a_tangent_surface`] thickened to one valid solid, on either
+    /// side and half each way.
+    ///
+    /// Three faces with two seams between them have 3 * 4 - 2 = 10 edges, 8 of them on the rim, so
+    /// a wall has 3 + 3 skins and 8 sides. A sheet of area `A`, with the integrals `M` of its mean
+    /// and `G` of its Gaussian curvature, thickened by `t` on one side holds
+    /// `A t + M t^2 + G t^3 / 3`, on the other `A t - M t^2 + G t^3 / 3`, half each way by `2 t`
+    /// their sum, `2 A t + 2 G t^3 / 3`.
+    ///
+    /// `G`: only the middle face curves both ways. Its normal turns a quarter turn in plan, and in
+    /// each plan direction the sine of its pitch runs from the top rail's to the bottom rail's, by
+    /// at most 2: `|G| <= pi`, whatever the size. The sum is then within `2 pi / 3 < 2.1` times
+    /// `t^3` of `2 A t`.
+    ///
+    /// `M`: an extruded wall's is half its length, 10, times its spline's net turn, from the end
+    /// legs of the control points 81.87 and 70.56 degrees: 7.2 and 6.2. The middle face's is at
+    /// most half of (its quarter turn times its height along the spline, under the control
+    /// polygon's 14.3, and the spline's pitch, which turns under 2.0 rad back and forth, times its
+    /// longest rail, under 19.7): 31. Together under 45, growing with the size.
+    #[test]
+    fn walls_joined_by_a_tangent_surface_thicken_to_either_side() {
+        for (k, mirrored) in [(1.0, false), (1.5, true)] {
+            let mut s = walls_joined_by_a_tangent_surface(k, mirrored, None);
+            let st = s.world_state().unwrap();
+            let sheet = &st.body("WB").unwrap().body;
+            assert_eq!([sheet.face_count(), sheet.edge_count(), sheet.open_edge_count().unwrap()], [3, 10, 8], "size {k}");
+            let a = area(&s, "WB");
+            // what the fitted middle face's offsets may be off by, over the whole sheet
+            let fit = 5e-4 * a;
+            let mut wall = |t: f64| {
+                let params = json!({"bodies": ["WB"], "thickness": t, "operation": "new", "body_name": "Wall"});
+                run(&mut s, "surface.thicken", params);
+                let st = s.world_state().unwrap();
+                let body = &st.body("Wall").unwrap().body;
+                let what = format!("size {k}, thickness {t}");
+                assert!(!body.is_surface() && body.shell_count() == 1, "{what}");
+                assert!(matches!(solidcraft_kernel::validity(body).smlib, Some(solidcraft_kernel::SmlibCheck::Valid)), "{what}");
+                assert_eq!(body.face_count(), 14, "{what}");
+                let v = volume(&s, "Wall");
+                run(&mut s, "edit.undo", json!({}));
+                v
+            };
+            let one = |t: f64, v: f64| {
+                assert!((v - a * t.abs()).abs() < 45.0 * k * t * t + fit, "size {k}, thickness {t}: {v} for an area of {a}");
+            };
+            let (front, back) = (wall(1.0), wall(-1.0));
+            one(1.0, front);
+            one(-1.0, back);
+            assert!((front + back - 2.0 * a).abs() < 2.1 + fit, "size {k}: {front} + {back} for an area of {a}");
+            one(0.5, wall(0.5));
+            one(2.0, wall(2.0));
+        }
+    }
+
+    /// #38961: a typed tolerance of 0.0000155 mm, about what Stitch picks by itself at this size,
+    /// joins one seam and leaves the other open: 3 * 4 - 1 = 11 edges, all but the joined one open.
+    /// SolidCraft 0.71.0 kept walls that enclose no volume, or refused. The two pieces are now
+    /// thickened each to its own side, and the wall holds what they hold.
+    ///
+    /// By hand: the piece on its own is `WB`'s first wall, which faces the other way from the joined
+    /// two. An extruded wall thickened by `t` holds `A t + M t |t|` on one side and `A t - M t |t|`
+    /// on the other, `M` half its length, 10, times its spline's net turn: from the end leg
+    /// (-2, -3) to the end leg (3, -4), whose cross product is 17 and dot product 6, the angle with
+    /// the tangent 17 / 6, 1.231504 rad. `M` = 6.157519, and turning this one wall over changes the
+    /// wall of the closed sheet by `2 M t |t|`. The pieces meet in the seam alone, so nothing is
+    /// counted twice, and each keeps its own side face there: 14 faces and 2.
+    #[test]
+    fn a_thicken_across_an_open_seam_never_leaves_a_body_without_a_volume() {
+        let sheet = |tolerance: Option<&str>, open: [usize; 3]| {
+            let s = walls_joined_by_a_tangent_surface(1.0, false, tolerance);
+            let st = s.world_state().unwrap();
+            let sheet = &st.body("WB").unwrap().body;
+            assert_eq!([sheet.face_count(), sheet.edge_count(), sheet.open_edge_count().unwrap()], open);
+            s
+        };
+        let wall = |s: &mut Session, t: f64, faces: usize| {
+            run(s, "surface.thicken", json!({"bodies": ["WB"], "thickness": t, "operation": "new", "body_name": "Wall"}));
+            let st = s.world_state().unwrap();
+            let body = &st.body("Wall").unwrap().body;
+            assert!(!body.is_surface(), "thickness {t}");
+            assert!(matches!(solidcraft_kernel::validity(body).smlib, Some(solidcraft_kernel::SmlibCheck::Valid)), "thickness {t}");
+            assert_eq!(body.face_count(), faces, "thickness {t}");
+            let v = volume(s, "Wall");
+            run(s, "edit.undo", json!({}));
+            v
+        };
+        let mut closed = sheet(None, [3, 10, 8]);
+        let mut open = sheet(Some("0.0000155"), [3, 11, 10]);
+        for t in [-1.0_f64, 2.0] {
+            let want = wall(&mut closed, t, 14) + 2.0 * 6.157_519 * t * t.abs();
+            let got = wall(&mut open, t, 16);
+            assert!((got - want).abs() < 1e-5 * want, "thickness {t}: {got} not {want}");
+        }
     }
 
     /// #9867: a cut or an intersect whose named target is a surface body is refused, and the

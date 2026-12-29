@@ -1720,7 +1720,8 @@ pub struct ExtentsResult {
     /// placeholder's.
     pub status: &'static str,
     /// `display_mesh`, `flat_pattern` or `cut_faces`; with a placeholder, why: `past_walk_limit`,
-    /// `no_bodies`, `not_placed`, `nothing_chosen`, `no_flat`, `cut_away`, `not_cut` or `no_cut_faces`.
+    /// `no_bodies`, `not_placed`, `nothing_chosen`, `no_flat`, `cut_away`, `not_cut`, `no_cut_faces`
+    /// or `tessellation_failed`.
     pub provenance: &'static str,
 }
 

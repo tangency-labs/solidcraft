@@ -35,6 +35,29 @@ fn refused(s: &mut Session, p: Value) -> String {
     s.execute(CMD, &p).err().map(|e| e.to_string()).unwrap_or_else(|| panic!("accepted: {p}"))
 }
 
+#[test]
+fn a_shaded_view_missing_a_chosen_part_refuses_export_before_writing() {
+    let folder = Folder::new("drawing-export-tessellation");
+    for mixed in [true, false] {
+        let (mut s, sheet, view) = crate::drawing_scene::tests::shaded_with_failed_part(mixed);
+        for format in ["svg", "dxf", "pdf", "png"] {
+            let path = folder.path(&format!("sheet.{format}"));
+            let why = refused(&mut s, json!({"sheet": ids::encode(sheet), "format": format, "path": path}));
+            assert!(why.contains(&ids::encode(view)) && why.contains("Broken") && why.contains("missing boss boundary"), "{why}");
+            assert!(!std::path::Path::new(&path).exists());
+        }
+    }
+}
+
+#[test]
+fn a_failed_part_hidden_in_the_view_does_not_block_export() {
+    let (mut s, sheet, view) = crate::drawing_scene::tests::shaded_with_failed_part(true);
+    run(&mut s, "drawing.view.edit", json!({"view": ids::encode(view), "set": {"hide_bodies": [{"body": "Broken"}]}}));
+    let reply = run(&mut s, CMD, json!({"sheet": ids::encode(sheet)}));
+    assert_eq!(reply["views"][0]["status"], "drawn");
+    assert!(reply["svg"].as_str().unwrap().contains("<image"));
+}
+
 /// The scene of sheet `sheet` of the drawing open, built at once.
 fn sheet_scene(s: &Session, sheet: u64) -> solidcraft_geom::paper::Scene {
     let d = s.drawing("test").unwrap().clone();
