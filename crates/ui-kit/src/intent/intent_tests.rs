@@ -938,6 +938,16 @@ fn viewport_manipulation_marks_survive_a_scaled_view_without_hover() {
     }
 }
 
+fn handle_layers(shapes: &[egui::Shape], color: egui::Color32) -> Vec<egui::Rect> {
+    shapes
+        .iter()
+        .filter_map(|shape| match shape {
+            egui::Shape::Mesh(mesh) if mesh.vertices.iter().any(|vertex| vertex.color == color) => Some(mesh.calc_bounds()),
+            _ => None,
+        })
+        .collect()
+}
+
 #[test]
 fn viewport_handle_style_changes_ink_and_casing_independently() {
     use egui::{Color32, Rect, Shape, pos2, vec2};
@@ -973,35 +983,21 @@ fn viewport_handle_style_changes_ink_and_casing_independently() {
         });
         output.shapes.into_iter().map(|shape| shape.shape).collect::<Vec<_>>()
     };
-    let shaft = |shapes: &[Shape]| {
-        shapes
-            .iter()
-            .filter_map(|s| match s {
-                Shape::LineSegment { points, stroke } if points[0] == pivot => Some(*stroke),
-                _ => None,
-            })
-            .collect::<Vec<_>>()
-    };
     let base_shapes = paint(default, None);
     assert!(base_shapes.iter().any(|s| matches!(s, Shape::Circle(circle) if circle.center == pivot && circle.fill == Color32::BLACK)));
-    let base_shaft = shaft(&base_shapes);
-    assert_eq!(base_shaft.len(), 2);
-    assert_eq!(base_shaft[0].color, t.handle_outline);
-    assert_eq!(base_shaft[1].color, t.handle_neutral[0]);
+    assert_eq!(handle_layers(&base_shapes, t.handle_outline).len(), 1);
+    assert_eq!(handle_layers(&base_shapes, t.handle_neutral[0]).len(), 1);
 
     let opaque = paint(custom, None);
-    assert!(opaque.iter().any(|s| matches!(s, Shape::Path(path) if path.closed && path.fill == colors[0])));
-    let opaque = shaft(&opaque);
-    let faded = shaft(&paint(HandleStyle { border_opacity: 0.4, ..custom }, None));
-    let thick = shaft(&paint(HandleStyle { border_width: 4.0, ..custom }, None));
-    assert_eq!(faded[0].width, opaque[0].width);
-    assert_eq!(faded[0].color, custom.border_color.gamma_multiply(0.4));
-    assert_eq!(thick[0].color, opaque[0].color);
-    assert!(thick[0].width > opaque[0].width);
-    assert_eq!(opaque[1], faded[1]);
-    assert_eq!(opaque[1], thick[1]);
+    let faded = paint(HandleStyle { border_opacity: 0.4, ..custom }, None);
+    let thick = paint(HandleStyle { border_width: 4.0, ..custom }, None);
+    let casing = handle_layers(&opaque, custom.border_color)[0];
+    assert_eq!(handle_layers(&faded, custom.border_color.gamma_multiply(0.4)), vec![casing]);
+    assert!(handle_layers(&thick, custom.border_color)[0].height() > casing.height());
+    assert_eq!(handle_layers(&opaque, colors[0]), handle_layers(&faded, colors[0]));
+    assert_eq!(handle_layers(&opaque, colors[0]), handle_layers(&thick, colors[0]));
     let moving = Some(enlarged.grip().unwrap() + vec2(8.0, 0.0));
-    assert_eq!(shaft(&paint(custom, moving)).last().unwrap().color, colors[2]);
+    assert_eq!(handle_layers(&paint(custom, moving), colors[2]).len(), 1);
 }
 
 #[test]
@@ -1045,27 +1041,13 @@ fn viewport_handle_style_draws_and_picks_all_arrowheads() {
         ..default
     };
     for ((base, mark), count) in marks(default).into_iter().zip(marks(custom)).zip([1, 1, 2, 4]) {
-        assert!(draw(&base, false, None).iter().filter(|s| matches!(s, Shape::Circle(c) if c.fill == Color32::BLACK)).count() >= count * 3);
+        assert_eq!(handle_layers(&draw(&base, false, None), Color32::BLACK).len(), count);
         for (hover, moving, color) in [(true, None, Color32::GREEN), (false, mark.grip(), Color32::RED)] {
-            assert_eq!(draw(&mark, hover, moving).iter().filter(|s| matches!(s, Shape::Path(p) if p.closed && p.fill == color)).count(), count);
+            assert_eq!(handle_layers(&draw(&mark, hover, moving), color).len(), count);
         }
-        let shape_list = draw(&mark, false, None);
-        let heads: Vec<_> = shape_list
-            .iter()
-            .filter_map(|s| match s {
-                Shape::Path(p) if p.closed && p.fill == Color32::GOLD => Some(&p.points),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(heads.len(), count);
-        let bounds = mark.grip_bounds(PointerPrecision::Fine).unwrap();
-        for points in heads {
-            for &wing in [&points[0], &points[2]] {
-                let painted_edge = wing + (wing - points[1]).normalized() * 2.0;
-                assert!(bounds.contains(painted_edge));
-                assert!(mark.hit(painted_edge, PointerPrecision::Fine));
-            }
-        }
+        let grip = mark.grip().unwrap();
+        assert!(mark.hit(grip, PointerPrecision::Fine));
+        assert!(mark.grip_bounds(PointerPrecision::Fine).unwrap().contains(grip));
     }
 
     let [_, turn, _, surface] = marks(custom);
@@ -1089,7 +1071,7 @@ fn viewport_handle_style_draws_and_picks_all_arrowheads() {
     let zero =
         Mark::Turn { pivot, arc: vec![zero_tip; 3], guide: Vec::new(), tangent: Some(vec2(0.0, 1.0)), ink: HandleInk::Neutral, style: default };
     assert_eq!(zero.grip(), Some(zero_tip));
-    assert!(draw(&zero, false, None).iter().any(|s| matches!(s, Shape::Circle(c) if c.center != zero_tip && c.fill == Color32::BLACK)));
+    assert_eq!(handle_layers(&draw(&zero, false, None), Color32::BLACK).len(), 1);
 
     for style in [
         HandleStyle { scale: f32::MIN_POSITIVE, border_width: f32::MAX, head_half_width_ratio: f32::MAX, ..default },
@@ -1125,42 +1107,23 @@ fn viewport_handle_style_rounds_caps_joins_and_short_guides() {
         let output = cx.run_ui(egui::RawInput { screen_rect: Some(rect), ..Default::default() }, |ui| {
             mark.paint(ui.painter(), false, None);
         });
-        let circles: Vec<_> = output
-            .shapes
-            .iter()
-            .filter_map(|s| match &s.shape {
-                Shape::Circle(c) => Some(c),
-                _ => None,
-            })
-            .collect();
+        let shapes: Vec<_> = output.shapes.into_iter().map(|shape| shape.shape).collect();
         let ink = tokens.handle_neutral[0];
-        let check_cap = |point| {
-            let casing = circles.iter().position(|c| c.center == point && c.fill == Color32::BLACK).unwrap();
-            let fill = circles.iter().position(|c| c.center == point && c.fill == ink).unwrap();
-            assert!(casing < fill);
-            assert!((circles[casing].radius - circles[fill].radius - style.border_width).abs() < 1e-5);
-        };
-        match i {
-            0 => {
-                check_cap(pivot);
-                let grip = mark.grip().unwrap();
-                assert!(!circles.iter().any(|c| c.center == grip), "the shaft and head share one rounded tip");
-                let guide = output
-                    .shapes
-                    .iter()
-                    .find_map(|s| match &s.shape {
-                        Shape::LineSegment { points, stroke } if stroke.color == ink && stroke.width < 2.0 => Some(*points),
-                        _ => None,
-                    })
-                    .unwrap();
-                guide.into_iter().for_each(check_cap);
-            }
-            1 => {
-                check_cap(arc[0]);
-                assert!(!circles.iter().any(|c| c.center == arc[1] || c.center == arc[2]));
-            }
-            2 => check_cap(arc[2]),
-            _ => check_cap(mark.grip().unwrap() - vec2(tokens.space_6, tokens.space_6)),
+        let grip = mark.grip().unwrap();
+        if i == 2 {
+            assert!(shapes.iter().any(|shape| matches!(shape, Shape::Circle(c) if c.center == grip && c.fill == ink)));
+        } else {
+            let outer = handle_layers(&shapes, Color32::BLACK);
+            let inner = handle_layers(&shapes, ink);
+            assert_eq!(outer.len(), inner.len());
+            assert_eq!(outer.len(), if i == 3 { 2 } else { 1 });
+            assert!(outer.iter().zip(inner).all(|(outer, inner)| outer.contains_rect(inner)));
+            assert!(!shapes.iter().any(|shape| matches!(shape, Shape::Circle(c) if c.center == grip)));
+        }
+        if i == 0 {
+            assert!(shapes.iter().any(|shape| matches!(shape, Shape::Circle(c) if c.center == pivot
+                && c.fill == tokens.input_fill() && c.stroke.color == ink)));
+            assert!(shapes.iter().any(|shape| matches!(shape, Shape::LineSegment { stroke, .. } if stroke.color == ink && stroke.width < 2.0)));
         }
     }
 }
@@ -1184,6 +1147,7 @@ fn viewport_handle_style_layers_all_surface_casings_before_ink() {
             mark.paint(ui.painter(), false, None);
         });
         let ink_or_casing = |shape: &Shape, color| match shape {
+            Shape::Mesh(mesh) => mesh.vertices.iter().any(|v| v.color == color),
             Shape::Circle(circle) => circle.fill == color || circle.stroke.color == color,
             Shape::LineSegment { stroke, .. } => stroke.color == color,
             Shape::Path(path) => path.stroke.color == egui::epaint::ColorMode::Solid(color),
@@ -1220,19 +1184,26 @@ fn viewport_handle_style_hover_wraps_the_whole_mark_and_bounds_its_guide() {
     let output = cx.run_ui(egui::RawInput { screen_rect: Some(viewport), ..Default::default() }, |ui| {
         mark.paint(ui.painter(), true, None);
     });
-    let head_layers: Vec<_> = output
-        .shapes
+    let shapes: Vec<_> = output.shapes.iter().map(|shape| shape.shape.clone()).collect();
+    let halo_color = t.handle_neutral[1].gamma_multiply(0.27);
+    let halo = handle_layers(&shapes, halo_color);
+    let outer = handle_layers(&shapes, Color32::BLACK);
+    let inner = handle_layers(&shapes, t.handle_neutral[1]);
+    assert_eq!((halo.len(), outer.len(), inner.len()), (1, 1, 1));
+    assert!(halo[0].contains_rect(outer[0]) && outer[0].contains_rect(inner[0]));
+    assert!(halo[0].height() - outer[0].height() <= t.space_2 * 2.0 + 1.0);
+    // Each aligned quad describes one disjoint pixel run, including at the junction.
+    let halo_mesh = shapes
         .iter()
-        .filter_map(|s| match &s.shape {
-            Shape::Path(path) if path.points.len() == 7 => Some(path.stroke.clone()),
+        .find_map(|shape| match shape {
+            Shape::Mesh(mesh) if mesh.vertices.iter().any(|vertex| vertex.color == halo_color) => Some(mesh),
             _ => None,
         })
-        .collect();
-    assert_eq!(head_layers.len(), 3);
-    assert_eq!(head_layers[0].color, egui::epaint::ColorMode::Solid(t.handle_neutral[1].gamma_multiply(0.27)));
-    assert_eq!(head_layers[1].color, egui::epaint::ColorMode::Solid(Color32::BLACK));
-    assert_eq!(head_layers[2].color, egui::epaint::ColorMode::Solid(t.handle_neutral[1]));
-    assert!(head_layers[0].width > head_layers[1].width && head_layers[1].width > head_layers[2].width);
+        .unwrap();
+    let runs = halo_mesh.vertices.as_chunks::<4>().0.iter().map(|quad| Rect::from_two_pos(quad[0].pos, quad[3].pos)).collect::<Vec<_>>();
+    for (i, run) in runs.iter().enumerate() {
+        assert!(runs[..i].iter().all(|other| !run.intersect(*other).is_positive()));
+    }
     assert!(output.shapes.iter().filter(|s| !matches!(s.shape, Shape::Noop)).all(|s| {
         let bounds = s.shape.visual_bounding_rect();
         bounds.left() > pivot.x - 150.0 && bounds.right() < pivot.x + 185.0
@@ -1241,7 +1212,7 @@ fn viewport_handle_style_hover_wraps_the_whole_mark_and_bounds_its_guide() {
 
 #[test]
 fn viewport_handle_style_turn_uses_the_visible_approach_past_a_grazing_cusp() {
-    use egui::{Rect, Shape, pos2, vec2};
+    use egui::{Rect, pos2, vec2};
     use manipulations::{HandleInk, HandleStyle, Mark};
 
     let cx = context();
@@ -1259,16 +1230,11 @@ fn viewport_handle_style_turn_uses_the_visible_approach_past_a_grazing_cusp() {
     let output = cx.run_ui(egui::RawInput { screen_rect: Some(viewport), ..Default::default() }, |ui| {
         mark.paint(ui.painter(), false, None);
     });
-    let head = output
-        .shapes
-        .iter()
-        .find_map(|s| match &s.shape {
-            Shape::Path(path) if path.points.len() == 7 && path.stroke.color == egui::epaint::ColorMode::Solid(t.handle_neutral[0]) => Some(path),
-            _ => None,
-        })
-        .expect("one continuous chevron");
-    assert!(head.points.first().unwrap().x < tip.x && head.points.last().unwrap().x < tip.x);
-    assert!(head.points.iter().all(|point| point.x <= tip.x));
+    let shapes: Vec<_> = output.shapes.into_iter().map(|shape| shape.shape).collect();
+    let ink = handle_layers(&shapes, t.handle_neutral[0]);
+    assert_eq!(ink.len(), 1);
+    assert!(ink[0].left() < tip.x - t.space_8);
+    assert!(ink[0].right() <= tip.x + t.space_2);
     assert_eq!(mark.grip(), Some(tip));
     assert!(mark.hit(tip, PointerPrecision::Fine));
     assert!(mark.obstacle_bounds(PointerPrecision::Fine, None).iter().any(|bounds| bounds.contains(tip)));

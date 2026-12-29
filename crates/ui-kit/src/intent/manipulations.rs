@@ -1,5 +1,6 @@
 //! Screen-only controls for the spatial presentation of existing Value nodes.
 //! Hosts own input routing, capture and the outer viewport surface.
+mod coverage;
 mod layout;
 pub use layout::{LabelBox, LabelLayout, Priority};
 
@@ -93,7 +94,16 @@ impl HandleStyle {
         };
         let short = Mark::short_span(pivot, grip, self, &t);
         let arrow = self.arrow(grip, dir, ArrowRecipe::span(short, &t), state, HandleInk::Neutral, &t);
-        arrow.paint(p, &[pivot, grip], None, self.color(HandleInk::Neutral, state, &t));
+        let color = self.color(HandleInk::Neutral, state, &t);
+        arrow.paint(p, &[pivot, grip], None, color);
+        self.paint_base(p, pivot, color, &t);
+    }
+
+    fn paint_base(self, p: &Painter, pivot: Pos2, ring: Color32, t: &Tokens) {
+        let radius = t.space_3 * self.scale();
+        let stroke = Stroke::new(t.space_2 * 0.5 * self.scale(), ring);
+        p.circle_filled(pivot, radius + stroke.width * 0.5 + visible_width(self.casing(t)), self.border_color);
+        p.circle(pivot, radius, t.input_fill(), stroke);
     }
 
     /// A dashed visual connection to the unchanged model anchor.
@@ -132,7 +142,7 @@ impl HandleStyle {
     fn halo(self, color: Color32, state: HandleState, t: &Tokens) -> Stroke {
         match state {
             HandleState::Idle => Stroke::NONE,
-            HandleState::Hover => Stroke::new(t.space_10 * 0.45 * self.scale(), color.gamma_multiply(0.27)),
+            HandleState::Hover => Stroke::new(t.space_2 * self.scale(), color.gamma_multiply(0.27)),
             HandleState::Drag => Stroke::new(t.space_10 * 0.25 * self.scale(), Color32::WHITE.gamma_multiply(0.75)),
         }
     }
@@ -210,9 +220,15 @@ impl Arrow {
     }
 
     fn paint_layer(self, p: &Painter, path: &[Pos2], measured: Option<[Pos2; 2]>, color: Color32, border: f32) {
-        let stroke = Stroke::new(self.width + 2.0 * border, color);
+        let mut coverage = coverage::Coverage::default();
+        self.add_layer(&mut coverage, path, measured, border);
+        coverage.paint(p, color);
+    }
+
+    fn add_layer(self, coverage: &mut coverage::Coverage, path: &[Pos2], measured: Option<[Pos2; 2]>, border: f32) {
+        let width = self.width + 2.0 * border;
         if let Some(points) = measured {
-            round_path(p, &points, stroke);
+            coverage.stroke(&points, width, true);
         }
         match self.head {
             ArrowHead::Chevron => {
@@ -224,16 +240,20 @@ impl Arrow {
                 if let Some(last) = shaft.last_mut() {
                     *last = apex;
                 }
-                stroke_path(p, &shaft, stroke, [self.start_cap, false]);
+                coverage.stroke(&shaft, width, self.start_cap);
                 let bend = |t| before.lerp(tip, t).lerp(tip.lerp(after, t), t);
-                round_path(p, &[left, before, bend(0.25), apex, bend(0.75), after, right], stroke);
+                coverage.stroke(&[left, before, bend(0.25), apex, bend(0.75), after, right], width, true);
             }
             ArrowHead::Triangle => {
-                stroke_path(p, path, stroke, [self.start_cap, false]);
-                p.add(Shape::convex_polygon(self.points.to_vec(), color, Stroke::NONE));
+                let mut shaft = path.to_vec();
+                if let Some(end) = shaft.last_mut() {
+                    *end = self.points[0].lerp(self.points[2], 0.5);
+                }
+                coverage.stroke(&shaft, width, self.start_cap);
+                coverage.triangle(self.points);
                 if border > 0.0 {
                     let [a, b, c] = self.points;
-                    round_path(p, &[a, b, c, a], Stroke::new(2.0 * border, color));
+                    coverage.stroke(&[a, b, c, a], 2.0 * border, true);
                 }
             }
         }
@@ -396,6 +416,8 @@ impl Mark {
         let [a, b, _, _] = arrows;
         match self {
             Self::Span { pivot, end, .. } => {
+                let base = t.space_3 * self.style().scale() + t.space_2 * 0.25 * self.style().scale() + visible_width(self.style().casing(&t));
+                bounds.push(Rect::from_center_size(*pivot, Vec2::splat(2.0 * base)));
                 if let Some(arrow) = a
                     && let Some(neck) = Self::span_neck(*pivot, *end, grip, self.style(), &t)
                 {
@@ -557,10 +579,12 @@ impl Mark {
                 let outline = if border > 0.0 { Stroke::new(width + 2.0 * border, casing.color) } else { Stroke::NONE };
                 let halo = style.halo(color, state, &t);
                 if halo.width > 0.0 {
-                    p.circle_stroke(grip, radius, Stroke::new(width + 2.0 * (border + halo.width), halo.color));
+                    let mut coverage = coverage::Coverage::default();
+                    coverage.circle(grip, radius + width * 0.5 + border + halo.width);
                     for arrow in arrows.into_iter().flatten() {
-                        arrow.paint_halo(p, &[grip, arrow.points[1]], None);
+                        arrow.add_layer(&mut coverage, &[grip, arrow.points[1]], None, border + halo.width);
                     }
+                    coverage.paint(p, halo.color);
                 }
                 p.circle(grip, radius, t.input_fill(), outline);
                 // All four casings belong behind the cross so no branch can
@@ -578,7 +602,11 @@ impl Mark {
                 if hover && moving.is_none() {
                     let Some(dir) = direction(*axis) else { return };
                     let range = dir * (t.space_24 * 4.5 * scale);
-                    round_guide(p, &[*pivot - range, grip + range], Stroke::new(t.space_2, color), Stroke::NONE, t.space_2, t.space_4);
+                    let gap = dir * (t.space_8 * scale);
+                    let guide = Stroke::new(t.space_2, color);
+                    for ends in [[*pivot - range, *pivot - gap], [grip + gap, grip + range]] {
+                        round_guide(p, &ends, guide, Stroke::NONE, t.space_2, t.space_4);
+                    }
                 }
                 if let Some(arrow) = a {
                     let short = Self::short_span(*pivot, *end, style, &t);
@@ -595,13 +623,17 @@ impl Mark {
                         }
                     }
                     arrow.paint(p, &[neck, grip], (short && *end != *pivot).then_some([*pivot, *end]), color);
+                    style.paint_base(p, *pivot, color, &t);
                 }
             }
             Self::Turn { arc, guide, ink, .. } => {
                 let color = style.color(*ink, state, &t);
-                if hover && moving.is_none() {
+                if hover && moving.is_none() && guide.len() >= 12 {
                     let guide_ink = Stroke::new(t.space_10 * 0.13 * scale, color.gamma_multiply(0.74));
-                    round_guide(p, guide, guide_ink, Stroke::NONE, t.space_4 * scale, t.space_4 * scale);
+                    // Orientation guides start at the tip. Their last quarter
+                    // coincides with the painted arc.
+                    let remaining = &guide[3..guide.len() * 3 / 4 - 2];
+                    round_guide(p, remaining, guide_ink, Stroke::NONE, t.space_4 * scale, t.space_4 * scale);
                 }
                 if let Some(arrow) = a {
                     arrow.paint(p, &Self::turn_shaft(arc, grip, arrow, style, &t), None, color);

@@ -1426,7 +1426,9 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
     let placement_grips = crate::place_gizmo::placement::obstacles(app, d);
     handles.extend(placement_grips.iter().copied());
     let arrow_yield_areas = crate::place_gizmo::placement::arrow_yield_areas(app, d);
-    let placement_style = crate::place_gizmo::rest_fallback_style(app, d);
+    let styled_extrude = matches!(d.kind, Kind::Extrude { .. });
+    let placement_style =
+        crate::place_gizmo::rest_fallback_style(app, d).or_else(|| styled_extrude.then(|| solidcraft_ui_kit::manipulations::HandleStyle::themed(&t)));
     let section = crate::dialogs::section_triad(app, d);
     handles.extend(section.as_ref().and_then(|t| crate::gizmo::handles_region(proj, t)));
     let pivot = section.and_then(|t| proj.to_screen(t.center));
@@ -1935,7 +1937,9 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
                 arrow(painter, bs, bt, ink);
             }
             if clear == 0.0 && !dot_under {
-                measure_end(painter, bs);
+                if !styled_extrude {
+                    measure_end(painter, bs);
+                }
                 dot_drawn = true;
             }
             handles.push(arrow_grab(bs, ts));
