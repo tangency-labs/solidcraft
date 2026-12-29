@@ -31890,7 +31890,8 @@ pub fn pattern_marker_info_within(
         } else {
             let body_undo_from = copies.first().and_then(|c| c.body_undo_from);
             let mut seed = pattern_tool_positions(doc, &vals, st, component, src, body_undo_from, copier)?;
-            if let Some(at) = new_body_frame(doc, component, src) {
+            // A referenced source stays in its kept frame until `shown`.
+            if let Some(at) = new_body_frame(doc, component, src).filter(|_| kept.is_none()) {
                 for (_, anchors) in &mut seed {
                     *anchors = anchors.map(|point| crate::apply_point(&at, point));
                 }

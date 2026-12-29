@@ -2930,3 +2930,42 @@ fn a_hole_from_the_air_over_a_moved_component_is_placed_from_its_references() {
         bore_at(&s, 25.0, 20.0, 10.0);
     }
 }
+
+/// A new body in a component moved by 100 mm, placed by position and by two edges: the marker of its
+/// pattern's copy is where the copy stands, moved once with the component.
+#[test]
+fn a_new_body_in_a_placed_component_shows_its_markers_where_the_copies_stand() {
+    let mut wrong = Vec::new();
+    for refs in [None, Some(json!([{"edge": [50, 20, 10], "distance": 25}, {"edge": [25, 0, 10], "distance": 20}]))] {
+        for layout in [json!({"count1": 2, "spacing1": 8}), json!({"count1": 2, "distance1": "count_total", "extent1": 12})] {
+            let mut s = Session::default();
+            run(&mut s, "component.create", json!({"name": "P", "grounded": false}));
+            run(&mut s, "solid.box", json!({"length": 50, "width": 40, "height": 10, "corner": [0, 0, 0], "body_name": "Plate"}));
+            let mut source =
+                json!({"base": [25, 20, 10], "axis": [0, 0, 1], "radius": 2, "height": 5, "operation": "new_body", "name": "C", "body_name": "Peg"});
+            if let Some(refs) = &refs {
+                source["references"] = refs.clone();
+            }
+            run(&mut s, "solid.cylinder", source);
+            let occurrence = s.doc.occurrences[0].id;
+            run(&mut s, "occurrence.move", json!({"occurrence": occurrence, "translate": [100, 0, 0]}));
+            run(&mut s, "component.activate", json!({"component": 0}));
+            let mut pattern = json!({"features": ["C"], "dir1": [1, 0, 0], "name": "Pat"});
+            for (key, value) in layout.as_object().unwrap() {
+                pattern[key] = value.clone();
+            }
+            let middle = Vec3::new(133.0, 20.0, 12.5);
+            let markers = s.pattern_markers("solid.pattern.rectangular", &pattern).expect("markers");
+            run(&mut s, "solid.pattern.rectangular", pattern);
+            let stands = |b: &solidcraft_doc::ModelBody| {
+                let bounds = solidcraft_kernel::measure(&b.body).unwrap().bbox;
+                ((bounds.min + bounds.max) * 0.5 - middle).len() < 1e-6
+            };
+            assert!(s.world_state().unwrap().bodies.iter().any(stands), "refs {} {layout}: no copy at {middle:?}", refs.is_some());
+            if !markers.iter().any(|m| m.positions.iter().any(|p| (*p - middle).len() < 1e-6)) {
+                wrong.push(format!("refs {} {layout}", refs.is_some()));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "no marker at (133, 20, 12.5): {wrong:?}");
+}
