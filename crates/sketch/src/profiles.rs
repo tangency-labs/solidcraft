@@ -6104,6 +6104,18 @@ mod tests {
         assert!((under - 88.4978).abs() < 1e-3 && (above - 328.1489).abs() < 1e-3, "{areas:?}");
     }
 
+    /// A second such curve, from the review of the fix: there the loop came out as an empty body
+    /// (#43806).
+    #[test]
+    fn a_narrow_loop_at_a_splines_own_crossing_has_its_own_area() {
+        let spline = vec![(75.573, 67.746), (64.409, 12.874), (53.388, -23.503), (72.392, 51.299)];
+        let sk = with_double_points(&[spline], &[vec![(72.392, 51.299), (75.573, 67.746)]]);
+        let mut areas: Vec<f64> = find_profiles(&sk).iter().map(|p| p.area).collect();
+        areas.sort_by(f64::total_cmp);
+        let [beside, inside] = areas[..] else { panic!("{areas:?}") };
+        assert!((beside - 2.9761).abs() < 1e-3 && (inside - 9.0267).abs() < 1e-3, "{areas:?}");
+    }
+
     /// A closed spline of one span is one piece whichever way round it is drawn: drawn clockwise it
     /// came back as its 141 chords, the walk round it starting next to where the curve closes, not
     /// there (#41751). The area is the curve's integral, 18.
