@@ -714,10 +714,8 @@ lazy, so a body another kernel made exports it only when something asks for it.
   with the faces and edges; the vertices follow from the edges. A record that is put together
   otherwise is refused with the reason. An edge of no length (a sphere's pole, a cone's tip) has no
   number: a record has no such edge, so a kernel that keeps one leaves it out of the topology, the
-  history and the mesh it gives. (The scx adapter on the branch `scx-prototype` lists them in its
-  topology; that is not to be carried over.) What did not cross whole is
-  kept (`adopt::record_not_kept`) and logged. An export that failed in any other way is a failure as
-  before: the model is not tried.
+  history and the mesh it gives. What did not cross whole is kept (`adopt::record_not_kept`) and
+  logged. An export that failed in any other way is a failure as before: the model is not tried.
 
 ### Exact bodies: crossing in memory
 
