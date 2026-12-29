@@ -26713,6 +26713,24 @@ fn a_foot_round_follows_a_slot_rim_round_that_ends_on_the_wall() {
     }
 }
 
+/// The slot of tangency-labs/solidcore#3750's plate is narrow: its side, the plane of the rim's
+/// round on the slot, stops at the slot's inner corner before the round's end on the upright's
+/// round run on. Such a round is not divided at the seam, and its rim alone builds as it did.
+#[test]
+fn a_slot_rim_round_past_the_slot_s_inner_corner_still_builds_alone() {
+    rig_fixes();
+    let (plate, _) = slotted_plate_and_top_edges();
+    let record = plate.to_record().unwrap().0;
+    for r in [0.4, 0.5, 0.7] {
+        let b = Body::from_record(&record, true).unwrap().0;
+        let before = volume(&b);
+        blend(&b, Blend::Round, &[407], &[r], &[], Corners::Filled).unwrap();
+        assert!(b.check(CheckLevel::All).unwrap().is_valid(), "r {r}");
+        assert_eq!(b.to_record().unwrap().0.shells.len(), 1, "r {r}");
+        assert!(volume(&b) < before, "r {r}");
+    }
+}
+
 /// At r 0.1 each rim round ends on the rounded foot itself. The wall foot
 /// continues past the slots to the sides of the plate. Rounding those sides
 /// before the foot folds the balls at the far ends of the wall.

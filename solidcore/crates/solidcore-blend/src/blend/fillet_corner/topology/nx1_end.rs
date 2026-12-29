@@ -2518,8 +2518,8 @@ impl FilletCorner {
         // Not upstream (solidcore#3750): a round's End whose end face runs on smoothly into the next
         // face before the rail across from the tangent seam ends: the rib runs from the tangent
         // end on the end face to the seam between the two, and on the next face from there
-        let run_on = match end_face {
-            Some(end_face)
+        let run_on = match (end_face, extend_edge) {
+            (Some(end_face), Some(tangent_seam))
                 if seam.is_none()
                     && mixed
                     && !self.roll_over
@@ -2536,6 +2536,7 @@ impl FilletCorner {
                     filleted,
                     vertex,
                     end_face,
+                    tangent_seam,
                     *need(sides.get(rail), "side index")?,
                     crate::math::rad_to_deg(self.tangency_tol_radians),
                     self.approx_tol_3d,

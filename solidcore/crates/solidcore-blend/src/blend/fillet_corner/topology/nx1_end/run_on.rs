@@ -15,11 +15,16 @@
 //!
 //! S' is in closed form: the round of a straight edge between two planes is a cylinder, and a line
 //! meets a cylinder in a quadratic. Which End is built is read off the geometry before the trace:
-//! W lies on the strip of S that the round takes off ([`run_on_seam`]).
+//! W lies on the strip of S that the round takes off ([`run_on_seam`]), and the rail on the round's
+//! other face G stays on G up to F run on ([`rail_stays_on_face`]). Where G stops short of that, at
+//! the inner corner of a narrow slot, the round has no such End and is as before.
 //!
 //! Not upstream. No recursion.
 
-use super::{cylinder_of, tangent_leaving, turned_back_vertex, TurnedBack, CURVE_TOL};
+use super::{
+    cylinder_of, edge_clear_of_segment, tangent_leaving, turned_back_vertex, SegmentFrame,
+    TurnedBack, CURVE_TOL,
+};
 use crate::blend::blend_corner::end::side_edgeuse_across_end_face_run_on;
 use crate::blend::blend_corner::rollover::SeamEnd;
 use crate::blend::fillet_geom::p1::{FilletBrep, FilletCornerId, FilletEdgeType};
@@ -143,6 +148,68 @@ pub(super) fn cap_edges_past(
     Ok((middle, pieces))
 }
 
+/// Whether the rail of `round` on the plane G (`face`) stays on G up to its end, where it meets the
+/// straight tangent seam `seam` between G and the end face run on past the corner's vertex
+/// `vertex`: no edge of G crosses the seam's line from the vertex to that end, nor the rail from the
+/// vertex's section to it, both proved ([`edge_clear_of_segment`]). `false` where the rail does not
+/// meet the line past the vertex, or a proof fails.
+///
+/// # Errors
+/// Those of the topology queries, the recogniser and the evaluations.
+fn rail_stays_on_face(
+    k: &Kernel,
+    target: &Brep,
+    round: &Round,
+    face: FaceId,
+    seam: EdgeId,
+    vertex: VertexId,
+    tol: f64,
+) -> Result<bool> {
+    let straight = match edge::curve(target, seam)? {
+        Some(curve) => curve.is_line(k, 3, CURVE_TOL)?.is_some(),
+        None => false,
+    };
+    let past = tangent_leaving(k, target, seam, vertex)?.map(|t| (-t).unitize());
+    let (true, Some(Ok(past))) = (straight, past) else {
+        return Ok(false);
+    };
+    let from = target.vertex(vertex)?.point;
+    // G holds the axis's direction, the rail and the seam: the seam's part square to the axis
+    // is as far from the vertex at the rail's end as the rail is
+    let [_, rail] = round.contacts;
+    let (off, to_rail) = (round.across(past), round.across(rail - from));
+    let reach = to_rail.dot(off) / off.dot(off);
+    if !(reach > tol && reach.is_finite()) {
+        return Ok(false);
+    }
+    let end = from + past * reach;
+    let Ok(normal) = round.axis.cross(off).unitize() else {
+        return Ok(false);
+    };
+    let edges = crate::topology::face::p4::edges(target, face, None, false, None)?;
+    for start in [from, from + to_rail] {
+        let length = start.distance(end);
+        // a rail square to the seam ends in the vertex's section
+        if length <= tol {
+            continue;
+        }
+        let along = (end - start) / length;
+        let frame = SegmentFrame {
+            w: start,
+            along,
+            across: normal.cross(along),
+            length,
+            tol,
+        };
+        for &e in &edges {
+            if !edge_clear_of_segment(k, target, e, vertex, &frame, true)? {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
 /// Whether the surface of `face`, run on as itself, holds the segment from `a` to `b` within
 /// `tol`: a plane that holds both ends, or a cylinder the segment is a ruling of.
 fn continuation_holds(target: &Brep, face: FaceId, a: Point3, b: Point3, tol: f64) -> Result<bool> {
@@ -166,7 +233,9 @@ fn continuation_holds(target: &Brep, face: FaceId, a: Point3, b: Point3, tol: f6
 ///   follows to its end on that edge);
 /// - W is on the strip of S the round takes off, by more than `tol`: nearer, the rail ends
 ///   at W and the End is on F alone, and beyond, on the side edge;
-/// - the round meets the seam's line past W between its rails, and F and H run on along it.
+/// - the round meets the seam's line past W between its rails, and F and H run on along it;
+/// - the rail on the round's other face stays on that face up to its end, on the edge
+///   `tangent_seam` between that face and F run on ([`rail_stays_on_face`]).
 ///
 /// # Errors
 /// Those of the topology walks, the convexity and tangency tests, the closed form's evaluations
@@ -180,6 +249,7 @@ pub(super) fn run_on_seam(
     filleted: EdgeuseId,
     vertex: VertexId,
     end_face: FaceId,
+    tangent_seam: EdgeId,
     side: EdgeuseId,
     tangency_tol_deg: f64,
     tol: f64,
@@ -293,8 +363,10 @@ pub(super) fn run_on_seam(
     let Some(split) = round.first_crossing(at, past, tol) else {
         return Ok(None);
     };
+    let other = if rail == 0 { f1 } else { f0 };
     let held = continuation_holds(target, end_face, at, split, tol)?
-        && continuation_holds(target, wall, at, split, tol)?;
+        && continuation_holds(target, wall, at, split, tol)?
+        && rail_stays_on_face(k, target, &round, other, tangent_seam, vertex, tol)?;
     Ok(held.then_some(RunOn {
         seam: SeamEnd {
             vertex: far,
