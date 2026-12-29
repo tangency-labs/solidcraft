@@ -11467,7 +11467,7 @@ mod tests {
         run(&mut s, "sketch.finish", json!({}));
         run(&mut s, "solid.extrude", json!({"sketch": "OnTop", "distance": 2, "operation": "new", "body_name": "Knob"}));
         let fillet = run(&mut s, "solid.fillet", json!({"edges": [[38, 20, 30]], "radius": 1}))["feature"].as_u64().unwrap();
-        run(&mut s, "solid.hole", json!({"position": [30, 20, 30], "diameter": 6, "depth": 5}));
+        let hole = run(&mut s, "solid.hole", json!({"position": [30, 20, 30], "diameter": 6, "depth": 5}))["feature"].as_u64().unwrap();
         run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 50, "name": "Above"}));
         run(&mut s, "sketch.circle.center", json!({"center": [35, 20], "radius": 1}));
         run(&mut s, "sketch.finish", json!({}));
@@ -11511,6 +11511,9 @@ mod tests {
         check(&volumes(&mut s), "before");
         assert_eq!(lost(&mut s), 0, "before");
         let rim = s.doc.feature(fillet).unwrap().edge_names.clone();
+        // A label may read like a face's name without being one: the hole called after its face.
+        let top = s.doc.feature(hole).unwrap().face_names[0].clone();
+        run(&mut s, "timeline.rename", json!({"feature": hole, "name": top}));
 
         run(&mut part, "timeline.delete", json!({"feature": "Boss"}));
         boss(&mut part, 20.0);
@@ -11519,6 +11522,8 @@ mod tests {
         assert_eq!(update["updated"], json!(["Base"]), "{update}");
         assert_eq!(update["warnings"], json!([]), "{update}");
         assert_ne!(s.doc.feature(fillet).unwrap().edge_names, rim, "the boss made again has the old face names: this tests nothing");
+        assert_ne!(s.doc.feature(hole).unwrap().face_names[0], top, "the hole's face has its new name");
+        assert_eq!(s.doc.feature(hole).unwrap().name, top, "the hole keeps the name it was given");
         assert_eq!(failing(&s), Vec::<String>::new());
         check(&volumes(&mut s), "made again as it was");
         assert_eq!(lost(&mut s), 0, "made again as it was");
@@ -11527,7 +11532,7 @@ mod tests {
         boss(&mut part, 25.0);
         run(&mut part, "file.save", json!({}));
         run(&mut s, "component.update_links", json!({}));
-        assert_eq!(failing(&s), ["Rim", "Extrude1", "OnTop", "Extrude2", "Fillet1", "Hole1", "Extrude3"], "taller");
+        assert_eq!(failing(&s), ["Rim", "Extrude1", "OnTop", "Extrude2", "Fillet1", top.as_str(), "Extrude3"], "taller");
         assert_eq!(lost(&mut s), 1, "taller");
         run(&mut s, "edit.undo", json!({}));
         assert_eq!(failing(&s), Vec::<String>::new());
