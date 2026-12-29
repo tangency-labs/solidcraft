@@ -20,7 +20,7 @@ use cad_geom::helix::RoundSurface;
 use cad_values::{Plane, Vec3};
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::api::record::brep::Surface;
-use solidcraft_sketch::{CurveKind, Link, LinkKind, LinkSource, WireCurve, WrapSide};
+use solidcraft_sketch::{CurveKind, Link, LinkKind, LinkSource, WireCurve, WrapRun, WrapSide, kept_wires};
 
 /// Most sketch curves one wrap takes: a long text's outlines.
 const MAX_WRAPPED_CURVES: usize = 5000;
@@ -374,7 +374,7 @@ pub fn wrap_on_face(st: &ModelState, src: &LinkSource, names: &WrapNames) -> Res
 
 /// [`wrap_on_face`], telling a pick that must be made again from the other refusals.
 pub(super) fn wrap_by_name(st: &ModelState, src: &LinkSource, names: &WrapNames) -> std::result::Result<FaceWrap, WrapFailed> {
-    let LinkSource::WrappedOnFace { sketch, curves, body, place, .. } = src else {
+    let LinkSource::WrappedOnFace { sketch, curves, body, place, made: was, runs: ran, .. } = src else {
         return Err(DocError::Invalid("not a wrapped sketch".into()).into());
     };
     let ss = st.sketch(*sketch).ok_or_else(|| lost(&format!("sketch {sketch}")))?;
@@ -441,12 +441,12 @@ pub(super) fn wrap_by_name(st: &ModelState, src: &LinkSource, names: &WrapNames)
         notes: Vec::new(),
         faces: round.faces,
     };
-    let mut made = Vec::new();
+    let (mut made, mut runs) = (Vec::new(), Vec::new());
     let texts = text_outlines(ss);
     let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
     // One open curve can wind any number of turns, as a helix does, and never meet itself.
     let mut can_overlap = false;
-    for CurveChain { ids, segs, of, closed } in crate::eval::named_curve_chains(ss, &ids, MAX_WRAPPED_CURVES)? {
+    for (names, run, CurveChain { ids, segs, of, closed, .. }) in chains_as_before(ss, &ids, &texts, was, ran)? {
         // The sketch curve the piece `i` of the chain is of.
         let which = |i: usize| of.get(i).and_then(|k| ids.get(*k)).cloned().unwrap_or_default();
         let pieces = segs
@@ -476,7 +476,8 @@ pub(super) fn wrap_by_name(st: &ModelState, src: &LinkSource, names: &WrapNames)
         }
         wrap.wires.push(points);
         wrap.exact.push(exact);
-        made.push(outline_name(&texts, &ids).map_or(ids, |name| vec![name]));
+        made.push(names);
+        runs.push(run);
     }
     if made.is_empty() {
         return Err(DocError::Invalid(format!("sketch {sketch} has no curves to wrap")).into());
@@ -485,14 +486,54 @@ pub(super) fn wrap_by_name(st: &ModelState, src: &LinkSource, names: &WrapNames)
     if can_overlap && hi - lo > std::f64::consts::TAU - MET {
         wrap.notes.push(format!("the curves reach {:.2} turns round the face: from a whole turn on they can lie over each other", wrap.turns));
     }
-    if let LinkSource::WrappedOnFace { body, place, made: kept, .. } = &mut wrap.source {
+    if let LinkSource::WrappedOnFace { body, place, made: kept, runs: kept_runs, .. } = &mut wrap.source {
         body.clone_from(&target.name);
         if let (Some(LinkSource::Vertex { body, .. } | LinkSource::Edge { body, .. }), Some(now)) = (place.anchor.as_deref_mut(), anchor_body) {
             *body = now;
         }
         *kept = made;
+        *kept_runs = runs;
     }
     Ok(wrap)
+}
+
+/// The chains of the curves `ids`, each with what it is made of, by which its 3D curve keeps its id, and
+/// how it runs. One that is a 3D curve of before (`was`, which ran as `ran` says) runs the way that did,
+/// whichever of its curves it was found from, so what is held to that curve's start is still at its start.
+fn chains_as_before(
+    ss: &SolvedSketch,
+    ids: &[String],
+    texts: &[(String, Vec<String>)],
+    was: &[Vec<String>],
+    ran: &[WrapRun],
+) -> Result<Vec<(Vec<String>, WrapRun, CurveChain)>> {
+    let chains = crate::eval::named_curve_chains(ss, ids, MAX_WRAPPED_CURVES)?;
+    let (names, mut runs): (Vec<Vec<String>>, Vec<WrapRun>) = chains
+        .iter()
+        .map(|chain| match outline_name(texts, &chain.ids) {
+            Some(name) => (vec![name], WrapRun::default()),
+            None => (chain.ids.clone(), run_of(chain)),
+        })
+        .unzip();
+    let before = kept_wires(was, &names);
+    let mut out = Vec::with_capacity(chains.len());
+    for (((names, mut chain), run), before) in names.into_iter().zip(chains).zip(&mut runs).zip(before) {
+        if before.and_then(|i| ran.get(i)).is_some_and(|before| before.runs_against(run)) {
+            *run = run.reversed();
+            chain.segs = chain.segs.iter().rev().map(|seg| seg.reversed()).collect();
+            chain.of.reverse();
+        }
+        out.push((names, std::mem::take(run), chain));
+    }
+    Ok(out)
+}
+
+/// How `chain` runs along its curves.
+fn run_of(chain: &CurveChain) -> WrapRun {
+    let mut order = chain.of.clone();
+    order.dedup();
+    let back = chain.ids.iter().zip(&chain.back).filter(|(_, back)| **back).map(|(id, _)| id.clone()).collect();
+    WrapRun { along: order.into_iter().filter_map(|k| chain.ids.get(k).cloned()).collect(), back, closed: chain.closed }
 }
 
 /// The curves of each outline of the sketch's texts, in the order of its curves, by the name the
@@ -543,7 +584,7 @@ fn outline_name(texts: &[(String, Vec<String>)], ids: &[String]) -> Option<Strin
 /// [`DocError::Invalid`] where a point finds nothing, or what it finds has no name of its own.
 pub fn pick_wrap(st: &ModelState, src: &LinkSource, old: Option<&Link>) -> Result<(LinkSource, WrapNames)> {
     let mut picked = src.clone();
-    let LinkSource::WrappedOnFace { sketch, body, at, place, .. } = &mut picked else {
+    let LinkSource::WrappedOnFace { sketch, body, at, place, made, runs, .. } = &mut picked else {
         return Err(DocError::Invalid("not a wrapped sketch".into()));
     };
     let ss = st.sketch(*sketch).ok_or_else(|| lost(&format!("sketch {sketch}")))?;
@@ -599,6 +640,11 @@ pub fn pick_wrap(st: &ModelState, src: &LinkSource, old: Option<&Link>) -> Resul
     let up = along_up(axis, place.sense.up.into()).unwrap_or(axis);
     let flat = pose(ss);
     let same_sketch = before.is_some_and(|(_, was, ..)| was == *sketch);
+    // Its 3D curves run on the way they do.
+    if same_sketch && let Some(LinkSource::WrappedOnFace { made: was, runs: ran, .. }) = old.map(|link| &link.source) {
+        made.clone_from(was);
+        runs.clone_from(ran);
+    }
     let kept_side = same_anchor.filter(|_| same_sketch && same_face).map(|(.., was)| was.sense.side);
     place.sense.side =
         kept_side.filter(|side| flat.way(up, side_by(*side), false).is_some()).unwrap_or_else(|| match SideBy::first(axis, flat.normal()) {
@@ -763,6 +809,14 @@ pub fn wrap_anchor_at(st: &ModelState, body: &str, at: Vec3, sketches: &[u64]) -
             let d = ss.sketch.point(i).map_or(f64::INFINITY, |flat| ss.plane.to_world(flat).dist(at));
             if d <= reach && best.as_ref().is_none_or(|(least, _)| d < *least) {
                 best = Some((d, LinkSource::SketchPoint { sketch: ss.feature, point: p.id.clone() }));
+            }
+        }
+        // A 3D point of it, as `sketch_point` reads one.
+        for w in &ss.sketch.wires {
+            let [spot] = w.pts[..] else { continue };
+            let d = spot.dist(at);
+            if d <= reach && best.as_ref().is_none_or(|(least, _)| d < *least) {
+                best = Some((d, LinkSource::SketchPoint { sketch: ss.feature, point: w.id.clone() }));
             }
         }
     }

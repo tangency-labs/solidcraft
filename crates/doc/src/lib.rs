@@ -783,12 +783,12 @@ fn lost_projections_message(feature: &str, links: &[LostProjection]) -> String {
     let feature = if feature.is_empty() { "this sketch" } else { feature };
     match links {
         [one] => format!("{feature}: {}", one.warning()),
-        // A wrapped sketch says which pick to make again, so each says its own; a projection's words end
-        // the message, by which it is read back.
+        // A wrapped sketch says which pick to make again, so each says its own, after the projections'
+        // message, by whose end it is read back ([`lost_projections_then_picks`]).
         _ if links.iter().any(|link| link.asks.is_some()) => {
-            let (asks, plain): (Vec<_>, Vec<_>) = links.iter().partition(|link| link.asks.is_some());
-            let said: Vec<_> = asks.into_iter().chain(plain).map(LostProjection::warning).collect();
-            format!("{feature}: {}", said.join("; "))
+            let (asks, plain): (Vec<_>, Vec<_>) = links.iter().cloned().partition(|link| link.asks.is_some());
+            let asks = asks.iter().map(LostProjection::warning).collect::<Vec<_>>().join("; ");
+            if plain.is_empty() { format!("{feature}: {asks}") } else { format!("{}; {asks}", lost_projections_message(feature, &plain)) }
         }
         _ => {
             let listed = links.iter().take(LOST_LISTED).map(LostProjection::label).collect::<Vec<_>>().join(", ");
@@ -829,6 +829,17 @@ pub fn lost_projection_parts(text: &str) -> Option<LostProjectionsText<'_>> {
     let rest = text.strip_suffix(LOST_ONE)?;
     let at = [": projected ", ": intersected ", ": included "].iter().filter_map(|kind| rest.rfind(kind)).max()?;
     Some(LostProjectionsText { feature: rest.get(..at)?, count: 1, listed: rest.get(at + 2..)?, more: 0 })
+}
+
+/// A [`DocError::LostProjections`] message of projections and of wrapped sketches, as the message of the
+/// projections alone, which [`lost_projection_parts`] reads, and what the wrapped sketches say. `None`
+/// for one of either alone, and for any other message.
+pub fn lost_projections_then_picks(text: &str) -> Option<(&str, &str)> {
+    [LOST_SEVERAL_END, LOST_ONE].into_iter().find_map(|end| {
+        let after = text.rfind(&format!("{end}; "))? + end.len();
+        let (lost, picks) = (text.get(..after)?, text.get(after..)?.strip_prefix("; ")?);
+        lost_projection_parts(lost).map(|_| (lost, picks))
+    })
 }
 
 /// Which of the profile fallback notes a text holds ([`profile_fallback_parts`]).

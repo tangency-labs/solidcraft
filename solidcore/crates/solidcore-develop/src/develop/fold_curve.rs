@@ -1156,6 +1156,14 @@ impl Follow<'_> {
         if !(bound <= self.target) {
             return Ok(Err(Halve::Over(bound)));
         }
+        // A curve of more smooth pieces than the budget needs no halving to pass it.
+        if self.made.len() >= MAX_PIECES {
+            return Err(fail(DevelopFailure::NotCertified {
+                t: [t0, t1],
+                bound,
+                target: self.target,
+            }));
+        }
         self.bound = self.bound.max(bound);
         let ([lo, hi], [a, b]) = (self.u, reached(&start, &end, h));
         self.u = [lo.min(a), hi.max(b)];

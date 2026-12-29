@@ -413,6 +413,24 @@ fn check_wire_budget(count: usize, points: usize) -> Result<()> {
     Ok(())
 }
 
+/// The wire of before each wire to come is, by the sketch curves they are made of (`was` and `made`): the
+/// ones of the same curves first, then those that share some. None: a new one.
+#[must_use]
+pub fn kept_wires(was: &[Vec<String>], made: &[Vec<String>]) -> Vec<Option<usize>> {
+    let mut kept = vec![None; made.len()];
+    let mut taken = vec![false; was.len()];
+    for whole in [true, false] {
+        for (slot, curves) in kept.iter_mut().zip(made).filter(|(slot, _)| slot.is_none()) {
+            let same = |then: &Vec<String>| if whole { then == curves } else { then.iter().any(|c| curves.contains(c)) };
+            if let Some((i, (_, taken))) = was.iter().zip(&mut taken).enumerate().find(|(_, (then, taken))| !**taken && same(then)) {
+                *taken = true;
+                *slot = Some(i);
+            }
+        }
+    }
+    kept
+}
+
 impl Sketch {
     fn wire_budget(&self, replacing: Option<&str>, new_count: usize, new_points: usize) -> Result<()> {
         let mut count = new_count;
@@ -527,14 +545,8 @@ impl Sketch {
         if then != sketch {
             return kept;
         }
-        // The wires with the same curves first, then those that share some.
-        for whole in [true, false] {
-            for (slot, curves) in kept.iter_mut().zip(made).filter(|(slot, _)| slot.is_none()) {
-                let same = |then: &Vec<String>| if whole { then == curves } else { then.iter().any(|c| curves.contains(c)) };
-                if let Some((_, taken)) = was.iter().zip(&mut old).find(|(then, id)| id.is_some() && same(then)) {
-                    *slot = taken.take();
-                }
-            }
+        for (slot, i) in kept.iter_mut().zip(kept_wires(was, made)) {
+            *slot = i.and_then(|i| old.get_mut(i)?.take());
         }
         for (slot, curves) in kept.iter_mut().zip(made).filter(|(slot, _)| slot.is_none()) {
             // One too long for a wire is left out: it gets the next free id.
@@ -1193,6 +1205,7 @@ mod tests {
                 sense: crate::WrapSense { up: Vec3::Z, side: crate::WrapSide::Front, inward: false },
             }),
             made: made.iter().map(|c| vec![(*c).to_string()]).collect(),
+            runs: Vec::new(),
         }
     }
 
@@ -1219,6 +1232,41 @@ mod tests {
         assert_eq!(kept, [was[1].clone(), None]);
         sk.set_link_wires_as(&id, &pts, kept).unwrap();
         sk.validate_wires().unwrap();
+    }
+
+    /// The way a wrap's 3D curve runs is told by the end that is left, whichever curve it is found from.
+    #[test]
+    fn a_wraps_wire_found_from_another_curve_keeps_its_ends() {
+        let run = |along: &[&str], back: &[&str], closed: bool| crate::WrapRun {
+            along: along.iter().map(ToString::to_string).collect(),
+            back: back.iter().map(ToString::to_string).collect(),
+            closed,
+        };
+        // c1 from A to B, c2 from C to B: from A to C. Without c1 it is found from C to B.
+        let both = run(&["c1", "c2"], &["c2"], false);
+        let left = run(&["c2"], &[], false);
+        assert!(both.runs_against(&left) && !both.runs_against(&left.reversed()));
+        assert_eq!(left.reversed(), run(&["c2"], &["c2"], false));
+        // Without c2 it is found the way it ran, and with a curve drawn on at A too.
+        assert!(!both.runs_against(&run(&["c1"], &[], false)));
+        assert!(!both.runs_against(&run(&["c3", "c1", "c2"], &["c2"], false)));
+        // The middle one of three goes and the others are joined end to end the other way: the start of a
+        // is still an end, though c, which it is found from, runs as it did.
+        let three = run(&["a", "b", "c"], &[], false);
+        assert!(three.runs_against(&run(&["c", "e", "a"], &["a"], false)));
+        // Both ends gone: the curve left says it.
+        assert!(three.runs_against(&run(&["b"], &["b"], false)) && !three.runs_against(&run(&["b"], &[], false)));
+        // A closed one that is opened: the point it started at is still its start.
+        let round = run(&["a", "b", "c", "d"], &[], true);
+        assert!(round.runs_against(&run(&["b", "c", "d"], &[], false)));
+        assert!(!round.runs_against(&run(&["a", "b", "c"], &[], false)));
+        assert!(round.runs_against(&run(&["d", "c", "b", "a"], &["a", "b", "c", "d"], true)));
+        // One made before it was saved, or a text's, keeps the way it is found.
+        assert!(!run(&[], &[], false).runs_against(&left));
+        // The sketch curve itself turned round: the wire stays.
+        let mut turned = both.clone();
+        assert!(turned.turn_curve("c2") && !turned.turn_curve("c9"));
+        assert_eq!(turned, run(&["c1", "c2"], &[], false));
     }
 
     /// A wrap read again with one of its curves gone and another drawn: the gone wire's constraints go

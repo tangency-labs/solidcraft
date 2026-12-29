@@ -86,7 +86,7 @@ fn wrap_to_face(s: &mut Session, p: &Value) -> Result<Value> {
     // Chosen as the picks are found, below.
     let sense = WrapSense { up: cad_values::Vec3::Z, side: WrapSide::Front, inward: false };
     let place = Box::new(WrapPlace { anchor: anchor.map(Box::new), from, angle, flip, sense });
-    let src = LinkSource::WrappedOnFace { sketch, curves, body, at, place, made: Vec::new() };
+    let src = LinkSource::WrappedOnFace { sketch, curves, body, at, place, made: Vec::new(), runs: Vec::new() };
     let report = |st: &solidcraft_doc::ModelState, src: &LinkSource, names: &WrapNames| -> std::result::Result<_, solidcraft_doc::DocError> {
         let wrap = wrap_on_face(st, src, names)?;
         let past_face = wrap.past_face(st);

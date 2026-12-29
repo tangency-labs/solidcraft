@@ -1432,6 +1432,7 @@ mod clone_tests {
                 sense: WrapSense { up: cad_values::Vec3::Z, side: WrapSide::Front, inward: false },
             }),
             made: Vec::new(),
+            runs: Vec::new(),
         };
         let ids = BTreeMap::from([(7, 17), (8, 18)]);
         let bodies = BTreeMap::from([("Bar".into(), "Bar 2".into()), ("Lid".into(), "Lid 2".into())]);

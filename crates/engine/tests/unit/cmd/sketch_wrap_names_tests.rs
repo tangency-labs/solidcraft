@@ -219,6 +219,20 @@ fn a_wrap_follows_a_sketch_point() {
     fails_saying(&s, &["the sketch point the sketch wrapped round `B` is placed by is gone", "pick another corner, edge or sketch point"]);
 }
 
+/// A bare point on a 3D point of an earlier sketch, with no corner, edge or flat point there, is that point.
+#[test]
+fn a_bare_point_finds_a_3d_point() {
+    let mut s = crate::session();
+    bar(&mut s);
+    run(&mut s, "sketch.create3d", json!({"name": "Spot"}));
+    let here = run(&mut s, "sketch.point3d", json!({"point": [0, 25, 15]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let w = wrapped(&mut s, json!({"face": [10, 0, 20], "anchor": [0, 25, 15]}));
+    starts_at(&s, &w, [0.0, 10.0, 15.0]);
+    let anchor = place(&s).anchor;
+    assert!(matches!(anchor.as_deref(), Some(LinkSource::SketchPoint { .. })), "{anchor:?}, {here}");
+}
+
 /// A flat cut across the bar gives its side two straight edges between the same two faces, so their
 /// names don't tell them apart: neither they nor their corners can place a wrap, and it says so.
 #[test]
@@ -689,7 +703,8 @@ fn a_copied_component_wraps_round_its_own_bodies() {
     let LinkSource::WrappedOnFace { sketch, .. } = made.source else { panic!("a wrapped sketch") };
     assert!(copies.contains(&sketch));
     let by = moved_by(&drawn(&s, copy), &drawn(&s, marks));
-    assert!(near(by, Vec3::ZERO) || near(by, Vec3::new(100.0, 0.0, 0.0)), "{by:?}");
+    // Each in its own component's frame: where the copy stands is its placement's.
+    assert!(near(by, Vec3::ZERO), "{by:?}");
 }
 
 /// Pasted in its own design a wrap still reads what the first one does, as every sketch link, also when

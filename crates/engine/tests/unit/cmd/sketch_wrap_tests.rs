@@ -333,6 +333,165 @@ fn a_joint_to_a_curve_that_went_goes_with_it() {
     assert_eq!(held(&s), joints[1..]);
 }
 
+/// Joins the start of a new 3D line in the open sketch to `end` of the wrapped curve `wire`.
+fn joined(s: &mut Session, wire: &str, end: &str) {
+    run(s, "sketch.options", json!({"sketch_3d": true}));
+    let line = run(s, "sketch.line3d", json!({"points": [[15, 0, 20], [30, 0, 20]]}));
+    let start = format!("{}.start", line["curves"][0].as_str().unwrap());
+    run(s, "sketch.constraint.coincident", json!({"a": start, "b": format!("{wire}.{end}")}));
+}
+
+/// Where the 3D line of [`joined`] starts.
+fn joint(s: &Session) -> Vec3 {
+    let sk = sketch(s, "Marks");
+    assert_eq!(sk.wire_constraints.len(), 1);
+    sk.wires.iter().find(|w| w.link.is_none()).unwrap().fit[0]
+}
+
+/// Edits `Flat` by deleting its curve `id`.
+fn without(s: &mut Session, id: &str) {
+    run(s, "sketch.edit", json!({"sketch": "Flat"}));
+    run(s, "sketch.delete", json!({"entities": [id]}));
+    run(s, "sketch.finish", json!({}));
+}
+
+/// Two lines drawn toward each other are one 3D curve. The one it was found from goes: the other alone
+/// was drawn the other way, but what is joined to the end it leaves stays there, also after Undo, Redo
+/// and opening the design again, and when the curve is drawn anew.
+#[test]
+fn a_joint_stays_at_the_end_that_is_left() {
+    let mut s = crate::session();
+    bar(&mut s);
+    let mut ids = Vec::new();
+    flat(&mut s, |s| {
+        run(s, "sketch.line", json!({"points": [[0, 0], [5, 0]]}));
+        run(s, "sketch.line", json!({"points": [[10, 3], [5, 0]]}));
+        let id = s.active_sketch.unwrap();
+        ids = s.doc.sketch(id).unwrap().curves.iter().map(|c| c.id.clone()).collect();
+    });
+    let r = run(&mut s, "sketch.wrap_to_face", json!({"source": "Flat", "face": [10, 0, 20]}));
+    let w = wires(&r);
+    assert_eq!((w.len(), ids.len()), (1, 2), "{r}");
+    joined(&mut s, &w[0], "end");
+    run(&mut s, "sketch.finish", json!({}));
+    let (left, middle, right) = (on_bar(10.0, 0.0, 0.0), on_bar(10.0, 5.0, 0.0), on_bar(10.0, 10.0, 3.0));
+    let runs = |s: &Session, from: Vec3, when: &str| {
+        let all = pieces(s, &w[0]);
+        let (start, end) = (all[0][0], all[all.len() - 1][1]);
+        assert!(near(start, from) && near(end, right), "{when}: {start:?} to {end:?}");
+        assert!(near(joint(s), right), "{when}: {:?}", joint(s));
+    };
+    runs(&s, left, "as made");
+    without(&mut s, &ids[0]);
+    runs(&s, middle, "deleted");
+    // Finish Sketch may be a step of its own.
+    let until = |s: &mut Session, command: &str, curves: usize| {
+        for _ in 0..3 {
+            if sketch(s, "Flat").curves.len() != curves {
+                run(s, command, json!({}));
+            }
+        }
+        assert_eq!(sketch(s, "Flat").curves.len(), curves, "{command}");
+    };
+    until(&mut s, "edit.undo", 2);
+    runs(&s, left, "undone");
+    until(&mut s, "edit.redo", 1);
+    runs(&s, middle, "redone");
+    let mut again = crate::session_new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    again.refresh();
+    runs(&again, middle, "opened again");
+    // Stored as it is now by an edit of the wrapped sketch, and drawn on from the middle.
+    run(&mut again, "sketch.edit", json!({"sketch": "Marks"}));
+    run(&mut again, "sketch.finish", json!({}));
+    run(&mut again, "sketch.edit", json!({"sketch": "Flat"}));
+    run(&mut again, "sketch.line", json!({"points": [[0, 0], [5, 0]]}));
+    run(&mut again, "sketch.finish", json!({}));
+    runs(&again, left, "drawn anew");
+}
+
+/// A closed outline is opened by deleting the line it starts with: what is joined to its start stays at
+/// that corner, though the lines left are found from another one.
+#[test]
+fn a_joint_to_a_closed_outline_stays_at_its_corner() {
+    let mut s = crate::session();
+    bar(&mut s);
+    let mut ids = Vec::new();
+    flat(&mut s, |s| {
+        run(s, "sketch.line", json!({"points": [[0, 0], [5, 0], [5, 5], [0, 5]], "closed": true}));
+        let id = s.active_sketch.unwrap();
+        ids = s.doc.sketch(id).unwrap().curves.iter().map(|c| c.id.clone()).collect();
+    });
+    let r = run(&mut s, "sketch.wrap_to_face", json!({"source": "Flat", "face": [10, 0, 20]}));
+    let w = wires(&r);
+    joined(&mut s, &w[0], "start");
+    run(&mut s, "sketch.finish", json!({}));
+    let corner = on_bar(10.0, 0.0, 0.0);
+    assert!(near(joint(&s), corner), "{:?}", joint(&s));
+    without(&mut s, &ids[0]);
+    assert!(near(joint(&s), corner), "{:?}", joint(&s));
+    assert!(near(pieces(&s, &w[0])[0][0], corner));
+}
+
+/// A wrapped spline reversed in its sketch: the 3D curve runs on the way it did, and what is joined to it stays.
+#[test]
+fn a_reversed_spline_does_not_turn_its_wrap() {
+    let mut s = crate::session();
+    bar(&mut s);
+    let mut spline = String::new();
+    flat(&mut s, |s| {
+        run(s, "sketch.spline.fit_point", json!({"points": [[0, 0], [4, 3], [8, 1]]}));
+        let id = s.active_sketch.unwrap();
+        spline = s.doc.sketch(id).unwrap().curves[0].id.clone();
+    });
+    let r = run(&mut s, "sketch.wrap_to_face", json!({"source": "Flat", "face": [10, 0, 20]}));
+    let w = wires(&r);
+    joined(&mut s, &w[0], "end");
+    run(&mut s, "sketch.finish", json!({}));
+    let end = on_bar(10.0, 8.0, 1.0);
+    for when in ["as made", "reversed", "reversed back"] {
+        if when != "as made" {
+            run(&mut s, "sketch.spline.reverse", json!({"sketch": "Flat", "curve": spline}));
+        }
+        let all = pieces(&s, &w[0]);
+        assert!(near(all[0][0], on_bar(10.0, 0.0, 0.0)) && near(all[all.len() - 1][1], end), "{when}");
+        assert!(near(joint(&s), end), "{when}: {:?}", joint(&s));
+    }
+}
+
+/// A rebuild that would give the sketch more 3D curves than it can hold keeps the wrap as it was, and the
+/// link says that it is lost.
+#[test]
+fn a_wrap_that_does_not_fit_the_sketch_is_lost() {
+    let mut s = crate::session();
+    bar(&mut s);
+    flat(&mut s, |s| {
+        run(s, "sketch.line", json!({"points": [[0, 0], [5, 0]]}));
+    });
+    let r = run(&mut s, "sketch.wrap_to_face", json!({"source": "Flat", "face": [10, 0, 20]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let mut doc = s.doc.clone();
+    let marks = doc.features.iter().find(|f| f.name == "Marks").unwrap().id;
+    let sk = doc.sketch_mut(marks).unwrap();
+    let id = sk.add_drawn_wire_in(&[Vec3::ZERO], solidcraft_sketch::WireSpace::Component).unwrap();
+    let point = sk.wires[sk.wire_index(&id).unwrap()].clone();
+    for i in sk.wires.len()..solidcraft_sketch::MAX_LINK_ENTITIES {
+        sk.wires.push(solidcraft_sketch::Wire { id: format!("fill{i}"), ..point.clone() });
+    }
+    let mut s = crate::session_new(doc);
+    s.refresh();
+    let wrap = |s: &Session| {
+        let sk = sketch(s, "Marks");
+        let link = sk.link(r["link"].as_str().unwrap()).unwrap().clone();
+        (link.lost, sk.link_wires(&link.id).len())
+    };
+    assert_eq!(wrap(&s), (false, 1), "{}", said(&s));
+    run(&mut s, "sketch.edit", json!({"sketch": "Flat"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 6], [5, 6]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    assert_eq!(wrap(&s), (true, 1), "{}", said(&s));
+    assert!(said(&s).contains("wrapped sketch"), "{}", said(&s));
+}
+
 /// Construction curves are left out and named; a listed curve is wrapped alone.
 #[test]
 fn construction_is_left_out_and_listed_curves_are_taken_alone() {
@@ -519,6 +678,7 @@ fn text_wraps_as_closed_outlines() {
     assert_eq!(w.len(), 3, "an L, and an O with its counter: {r}");
     for id in &w {
         let ends = pieces(&s, id);
+        assert!(!ends.is_empty(), "{id} has no exact curve");
         // Each piece starts where the one before ends, at one point.
         for (k, end) in ends.iter().enumerate() {
             let next = ends[(k + 1) % ends.len()];

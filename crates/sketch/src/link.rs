@@ -107,6 +107,76 @@ pub struct WrapSense {
     pub inward: bool,
 }
 
+/// The sketch curves one 3D curve of a wrap runs along, from its start to its end. A curve deleted or
+/// drawn since can leave the chain to be found from another curve, which may run the other way: by
+/// this the 3D curve still runs the way it did, so its start and its end stay where they were, and what is held to them.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WrapRun {
+    /// Their ids, in the order they come; none for an outline of a text.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub along: Vec<String>,
+    /// Those of them it runs along from their end to their start.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub back: Vec<String>,
+    /// It ends where it starts.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub closed: bool,
+}
+
+impl WrapRun {
+    fn runs_back(&self, curve: &str) -> bool {
+        self.back.iter().any(|c| c == curve)
+    }
+
+    /// Where it starts and where it ends: a curve, and whether that is the curve's own end.
+    fn ends(&self) -> Option<[(&str, bool); 2]> {
+        let (first, last) = (self.along.first()?, self.along.last()?);
+        Some([(first.as_str(), self.runs_back(first)), (last.as_str(), !self.runs_back(last))])
+    }
+
+    /// Whether `now`, the same 3D curve found again, runs the other way: its start is where this one
+    /// ended, or its end where this one started. Where neither end of this one is an end any more, the
+    /// first curve they share says it. The one point where a closed one starts and ends counts as its
+    /// start.
+    #[must_use]
+    pub fn runs_against(&self, now: &WrapRun) -> bool {
+        let (Some([start, end]), Some([new_start, new_end])) = (self.ends(), now.ends()) else { return false };
+        if !now.closed {
+            let was_start = |at: (&str, bool)| at == start || self.closed && at == end;
+            if was_start(new_start) || !self.closed && new_end == end {
+                return false;
+            }
+            if was_start(new_end) || !self.closed && new_start == end {
+                return true;
+            }
+        }
+        let shared = self.along.iter().find(|curve| now.along.contains(curve));
+        shared.is_some_and(|curve| self.runs_back(curve) != now.runs_back(curve))
+    }
+
+    /// The same curves the other way.
+    #[must_use]
+    pub fn reversed(&self) -> WrapRun {
+        let along: Vec<String> = self.along.iter().rev().cloned().collect();
+        let back = along.iter().filter(|curve| !self.runs_back(curve)).cloned().collect();
+        WrapRun { along, back, closed: self.closed }
+    }
+
+    /// The sketch curve `curve` now runs the other way along the same path, and this 3D curve does not.
+    /// False where it is not one of these.
+    pub fn turn_curve(&mut self, curve: &str) -> bool {
+        if !self.along.iter().any(|c| c == curve) {
+            return false;
+        }
+        if self.runs_back(curve) {
+            self.back.retain(|c| c != curve);
+        } else {
+            self.back.push(curve.to_string());
+        }
+        true
+    }
+}
+
 /// Which of a wrapped sketch's directions says the side of the face it is on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -274,7 +344,8 @@ pub enum LinkSource {
     /// face is the one the link's `face_name` names; `at` is where it was picked, and finds
     /// nothing. `made` is the sketch curves each 3D curve came from when it was last made, by which
     /// it keeps its id; a text's outline is named by the text and its place in it (`k3_2`: new
-    /// words are drawn with new curves).
+    /// words are drawn with new curves). `runs` is the way each of them ran along those curves, which it
+    /// keeps.
     WrappedOnFace {
         sketch: u64,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -284,6 +355,8 @@ pub enum LinkSource {
         place: Box<WrapPlace>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         made: Vec<Vec<String>>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        runs: Vec<WrapRun>,
     },
     /// The curve on the face through `at` lying `distance` mm from `from` measured along the face,
     /// on the side of `from` that `at` is on: `from` is an `Edge` of that face or a `SketchCurve`

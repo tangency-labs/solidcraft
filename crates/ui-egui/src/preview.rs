@@ -1034,15 +1034,15 @@ impl PreviewState {
             self.shown_key = None;
         }
         if self.shown_key != Some(key) {
-            self.sketches.clear();
+            let dropped_curves = !std::mem::take(&mut self.sketches).is_empty();
             if self.error.take().is_some() {
                 self.dropped_refusal = self.shown_key;
             }
             self.refused = None;
             self.warning = None;
             self.hole_past_body = None;
-            // Dropped, it is computed again when these inputs come back.
-            if std::mem::take(&mut self.wrap_past_face) {
+            // The curves dropped, with what was said of them, are computed again when their inputs come back.
+            if std::mem::take(&mut self.wrap_past_face) || dropped_curves {
                 self.shown_key = None;
             }
             self.grown = None;
@@ -3824,6 +3824,38 @@ mod tests {
             pv.apply(1, Ok(layered(7, true, 10.0)));
             assert!(seen.insert(pv.moving_layer().expect("a layer").key));
         }
+    }
+
+    /// Inputs A preview curves and a warning of them, B are being computed, and A come back before B's
+    /// result: A is computed again, and shows them again.
+    #[test]
+    fn previewed_curves_show_again_when_their_inputs_come_back() {
+        let mut h = crate::scenario::Harness::new();
+        let app = &mut h.app;
+        app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+        app.run("sketch.line", json!({"points": [[0, 0], [5, 0]]})).unwrap();
+        app.run("sketch.finish", json!({})).unwrap();
+        let sketch = app.session.model.state().sketches[0].clone();
+        let shown = || SketchPreview { sketch: sketch.clone(), curves: vec![0], points: Vec::new(), wires: Vec::new() };
+        let built = || Built { sketches: vec![shown()], warning: Some("they lie over each other".into()), ..pose() };
+        let mut preview = PreviewState::default();
+        preview.apply(1, Ok(built()));
+        assert!(!preview.wrap_past_face);
+        let (_pending, receiver) = std::sync::mpsc::channel();
+        preview.running = Some((2, receiver));
+        preview.poll(2, None);
+        assert!(preview.sketches.is_empty() && preview.warning.is_none(), "they are of other inputs");
+        preview.poll(1, None);
+        assert_ne!(preview.shown_key, Some(1), "A must be computed again");
+        let (sender, receiver) = std::sync::mpsc::channel();
+        preview.running = Some((1, receiver));
+        sender.send(WorkerResult::settled(Ok(built()))).unwrap();
+        preview.poll(1, None);
+        assert_eq!((preview.sketches.len(), preview.warning.is_some(), preview.shown_key), (1, true, Some(1)));
+        // Inputs that show no curves are not computed twice.
+        preview.apply(3, Ok(pose()));
+        preview.poll(4, None);
+        assert_eq!(preview.shown_key, Some(3));
     }
 
     /// Inputs A run past the face, B are being computed, and A come back before B's result: A is

@@ -156,15 +156,17 @@ impl EdgeGives {
         tol: f64,
     ) -> Option<EdgeGives> {
         let axis = surface.axis;
-        let from_origin = sub(point, surface.origin);
         let rise = dot(dir, axis);
         let across = sub(dir, scaled(axis, rise));
         let way = if surface.slope == 0.0 {
+            let from_origin = sub(point, surface.origin);
             let off = sub(from_origin, scaled(axis, dot(from_origin, axis)));
             (length(across) <= ALONG && length(off) > tol).then(|| unit(off))
         } else {
             // Through the tip, and as steep as the side. `rise` is above 0 on the way into the cone.
-            let beside = sub(from_origin, scaled(dir, dot(from_origin, dir)));
+            let to_tip = scaled(axis, -surface.radius_at_origin / surface.slope);
+            let from_tip = sub(point, add(surface.origin, to_tip));
+            let beside = sub(from_tip, scaled(dir, dot(from_tip, dir)));
             let steep = (length(across) - surface.slope.abs() * rise.abs()).abs() <= ALONG;
             let on_cone = length(beside) <= tol && steep;
             on_cone.then(|| unit(scaled(across, rise.signum() * surface.slope.signum())))
@@ -317,6 +319,30 @@ mod tests {
             EdgeGives::line(&cone, [21.0, 0.0, 30.0], [r, 0.0, -r], 1e-6),
             None
         );
+        // The same cone from its point on the axis at z = 40, where its radius is 10; and one of radius 10
+        // at z = 0 that widens upward, its tip at z = -10.
+        let lower = RoundSurface {
+            origin: [0.0, 0.0, 40.0],
+            radius_at_origin: 10.0,
+            ..cone
+        };
+        let rising = RoundSurface {
+            origin: [0.0; 3],
+            axis: Z,
+            radius_at_origin: 10.0,
+            slope: 1.0,
+        };
+        for (cone, point, dir) in [
+            (lower, [20.0, 0.0, 30.0], [r, 0.0, -r]),
+            (rising, [10.0, 0.0, 0.0], [r, 0.0, r]),
+        ] {
+            let Some(EdgeGives::Way(way)) = EdgeGives::line(&cone, point, dir, 1e-6) else {
+                panic!("a line of the cone")
+            };
+            close(way, X);
+            let beside = [point[0] + 1.0, point[1], point[2]];
+            assert_eq!(EdgeGives::line(&cone, beside, dir, 1e-6), None);
+        }
         close(on_side(&cone, 20.0, Y).unwrap(), [0.0, 20.0, 30.0]);
         assert_eq!(on_side(&cone, 0.0, Y), None);
         assert_eq!(on_side(&cone, -1.0, Y), None);

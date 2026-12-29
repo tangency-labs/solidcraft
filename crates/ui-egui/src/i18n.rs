@@ -816,6 +816,10 @@ impl LocaleNames for Locale {
                 Some(LostTip::Replace) => tr!(self, "diagnostic.tspline_lost_face", message = &message),
             };
         }
+        // What a wrapped sketch asks for beside them is in the engine's words.
+        if let Some((projections, picks)) = solidcraft_engine::doc::lost_projections_then_picks(text) {
+            return format!("{}; {picks}", self.diagnostic(projections));
+        }
         if let Some(lost) = solidcraft_engine::doc::lost_projection_parts(text) {
             let feature = self.given_name(lost.feature);
             let (count, more) = (lost.count.to_string(), lost.more.to_string());
@@ -2355,6 +2359,9 @@ mod tests {
                 assert_ne!(translated, message, "{language}");
                 assert!(translated.contains(feature) && translated.contains(shown), "{language}: {translated}");
                 assert!(!translated.contains(" more"), "the count of the rest is translated too: {language}: {translated}");
+                // Beside a wrapped sketch that lost a pick they are translated the same.
+                let mixed = Locale::for_language(language).diagnostic(&format!("{message}; the face the sketch lies on is gone"));
+                assert_eq!(mixed, format!("{translated}; the face the sketch lies on is gone"), "{language}");
             }
         }
     }

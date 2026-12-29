@@ -2200,10 +2200,14 @@ pub fn turn_offset_sides(doc: &mut Document, sketch: u64, curve: &str) {
                         }
                         from_it
                     }
-                    // Each wrapped chain runs the way of the curve it started from: only those of
-                    // the turned curve turn with it.
-                    LinkSource::WrappedOnFace { sketch, made: chains, .. } => {
-                        for (w, chain) in reader.link_wires(&link.id).into_iter().zip(chains) {
+                    // A wrapped chain keeps the way it runs, whichever way its curves do: that is noted
+                    // below. One that did not save it runs the way of the curve it started from: only
+                    // those of the turned curve turn with it.
+                    LinkSource::WrappedOnFace { sketch, made: chains, runs, .. } => {
+                        for (i, (w, chain)) in reader.link_wires(&link.id).into_iter().zip(chains).enumerate() {
+                            if runs.get(i).is_some_and(|run| !run.along.is_empty()) {
+                                continue;
+                            }
                             if let (Some(wire), Some(first)) = (reader.wires.get(w), chain.first())
                                 && is_source(*sketch, first)
                                 && turned.insert((feature.id, wire.id.clone()))
@@ -2225,6 +2229,28 @@ pub fn turn_offset_sides(doc: &mut Document, sketch: u64, curve: &str) {
                     if turned.insert(made.clone()) {
                         pending.push(made);
                     }
+                }
+            }
+        }
+    }
+    let holds = |f: &crate::Feature| match &f.kind {
+        crate::FeatureKind::Sketch { sketch: reader, .. } => {
+            let mut runs = reader.links.iter().filter_map(|link| match &link.source {
+                LinkSource::WrappedOnFace { sketch, runs, .. } => Some((*sketch, runs)),
+                _ => None,
+            });
+            runs.any(|(of, runs)| turned.iter().any(|(sketch, curve)| *sketch == of && runs.iter().any(|run| run.along.contains(curve))))
+        }
+        _ => false,
+    };
+    let wrapping: Vec<u64> = doc.features.iter().filter(|f| holds(f)).map(|f| f.id).collect();
+    for id in wrapping {
+        let Ok(reader) = doc.sketch_mut(id) else { continue };
+        for link in &mut reader.links {
+            let LinkSource::WrappedOnFace { sketch: of, runs, .. } = &mut link.source else { continue };
+            for (_, curve) in turned.iter().filter(|(sketch, _)| sketch == of) {
+                for run in runs.iter_mut() {
+                    run.turn_curve(curve);
                 }
             }
         }
@@ -4595,14 +4621,14 @@ pub(crate) fn refresh_sketch_links_with(
                     let seen = placement.seen.filter(|m| is_rigid(m, placement.author.len() + placement.source.len()))?;
                     in_plane_motion(&seen, now, sketch_plane)
                 });
-                let read_into = |sk: &mut Sketch, r: &Resolved, warn: &mut Vec<String>, renew: bool| {
-                    // The wires with the source they were read from, or neither. The arc's saved pick
-                    // is retained.
+                let read_into = |sk: &mut Sketch,
+                                 r: &Resolved,
+                                 renew: bool|
+                 -> std::result::Result<solidcraft_sketch::LinkUpdate, solidcraft_sketch::SketchError> {
+                    // The wires with the source they were read from, or neither, and then the link is
+                    // lost: it is what it was last. The arc's saved pick is retained.
                     let store = saved_arc.is_none() && !keep_numbered_pick;
-                    let gone = sk.reread_link_wires(&l.id, &r.source, store, &r.wires, &r.exact).unwrap_or_else(|e| {
-                        warn.push(format!("projected {}: {e}", l.source.describe_with(&|id| doc.feature_label(id))));
-                        Vec::new()
-                    });
+                    let gone = sk.reread_link_wires(&l.id, &r.source, store, &r.wires, &r.exact)?;
                     if on_numbered_piece && let Some(link) = sk.links.iter_mut().find(|link| link.id == l.id) {
                         link.numbered_piece = true;
                     }
@@ -4638,7 +4664,7 @@ pub(crate) fn refresh_sketch_links_with(
                 // An attached face whose fresh outline cannot be matched to the link's (#9001's checks
                 // find its loops too changed to tell apart) is still the face its anchor finds.
                 let before = (l.auto_face && anchor.is_some()).then(|| sk.clone());
-                let mut updated = read_into(sk, &r, &mut warn, false);
+                let mut updated = read_into(sk, &r, false);
                 // Both readings below make the link from another outline than the one it was
                 // matched to, so its curves may change: they are taken only while nothing outside
                 // the sketch names them (the features built from the sketch take the face its link
@@ -4658,14 +4684,14 @@ pub(crate) fn refresh_sketch_links_with(
                             map_wires(&mut piece, relative);
                         }
                         sk.clone_from(&before);
-                        updated = read_into(sk, &piece, &mut warn, false);
+                        updated = read_into(sk, &piece, false);
                         r = piece;
                     }
                     // One face, and nothing in the sketch holds the link's curves either (no
                     // constraint or curve of it): the link is that face's outline, made again.
                     if updated.is_err() && r.face_index.is_some() {
                         sk.clone_from(&before);
-                        updated = read_into(sk, &r, &mut warn, true);
+                        updated = read_into(sk, &r, true);
                     }
                 }
                 // A name captured from a point on this rebuild did not identify

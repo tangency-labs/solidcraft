@@ -991,6 +991,34 @@ fn ends_too_far_apart_for_the_target_are_refused() {
     }
 }
 
+/// A curve of more smooth pieces than the budget is refused, though each piece is one step; one of just
+/// as many is folded. A straight run up the cylinder, 0.001 between corners.
+#[test]
+fn more_smooth_pieces_than_the_budget_are_refused() {
+    let run = |pieces: usize| {
+        let at = |third: usize| [0.0, third as f64 / 3.0 * 0.001, 0.0];
+        let mut knots = vec![0.0; 4];
+        for i in 1..pieces {
+            knots.extend([i as f64; 3]);
+        }
+        knots.extend([pieces as f64; 4]);
+        let curve = Curve::Spline {
+            knots,
+            points: (0..=3 * pieces).map(at).collect(),
+        };
+        folded(&on_cylinder(), &curve, [0.0, pieces as f64], TARGET)
+    };
+    assert!(run(MAX_PIECES).unwrap().bound <= TARGET);
+    let refused = run(MAX_PIECES + 1).unwrap_err();
+    assert!(
+        matches!(
+            refused.develop_failure(),
+            Some(DevelopFailure::NotCertified { .. })
+        ),
+        "{refused:?}"
+    );
+}
+
 /// How far round a curve reaches is read between its steps too: a circle's widest points lie at none
 /// of their ends.
 #[test]
