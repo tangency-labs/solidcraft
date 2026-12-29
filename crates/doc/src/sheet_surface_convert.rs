@@ -915,7 +915,9 @@ fn bend_corners(bent: &[BendEdge], near: impl Fn(Vec3, Vec3) -> bool) -> Vec<Ben
 /// meets its tangent line; and between, it runs tight against the plane the two bends meet in
 /// (the one halving the corner through the crossing of their tangent lines, where they have one
 /// radius and turn alike; else the rip's plane). `None` at an open corner, where no rip parts the
-/// two panels.
+/// two panels. With them, how far a wall's cut edge, where it meets its tangent line, reaches
+/// past the plane the bends meet in, into the other bend (0 where neither does): the walls of
+/// bends of very different angles, or at a small gap, run into each other's bends there.
 #[allow(clippy::too_many_arguments)]
 fn tear(
     bent: &[BendEdge],
@@ -925,7 +927,7 @@ fn tear(
     k: &BendCorner,
     t: f64,
     near: impl Fn(Vec3, Vec3) -> bool,
-) -> std::result::Result<Option<[(f64, f64, Relief); 2]>, String> {
+) -> std::result::Result<Option<([(f64, f64, Relief); 2], f64)>, String> {
     let [(i, _), (j, _)] = k.ends;
     let (Some(bi), Some(bj)) = (bent.get(i), bent.get(j)) else { return Ok(None) };
     let (Some(wi), Some(wj)) = (bi.other(k.panel), bj.other(k.panel)) else { return Ok(None) };
@@ -959,6 +961,7 @@ fn tear(
         _ => None,
     };
     let mut out = [(0.0, 0.0, Relief::None); 2];
+    let mut past = 0.0_f64;
     for (n, ((slot, (b, wall)), corner_at)) in out.iter_mut().zip([(bi, wi), (bj, wj)]).zip(k.at).enumerate() {
         // The wall's edge at the corner, cut back into its material (on the left of the rip's
         // way on its `a` panel, on the right on its `b` one), and the bend's tangent line on the
@@ -977,8 +980,18 @@ fn tear(
         let Some((normal, offset)) = anchor_plane(places, b.a, own, through) else { return Err("a bend's panel has no place".into()) };
         let (near_at, far_at) = if b.a.panel == k.panel { (corner_at, wall_at) } else { (wall_at, corner_at) };
         *slot = (near_at, far_at, Relief::Tear { normal, offset });
+        if halving.is_some() {
+            // The wall's tangent line in the bend's frame at its `a` anchor (as in `tear_rip`):
+            // the `a` panel's at no turn, the `b` panel's turned by the bend's angle.
+            let cos = b.normals.0.dot(b.normals.1).clamp(-1.0, 1.0);
+            let sin = (1.0 - cos * cos).max(0.0).sqrt();
+            let sheet = if b.toward { b.radius + t } else { b.radius };
+            let sign = if b.toward { 1.0 } else { -1.0 };
+            let (y, z) = if b.a.panel == k.panel { (sign * (sheet - sheet * cos), sheet * sin - b.setback) } else { (0.0, -b.setback) };
+            past = past.max(offset - (normal.x * wall_at + normal.y * y + normal.z * z));
+        }
     }
-    Ok(Some(out))
+    Ok(Some((out, past)))
 }
 
 /// Tears bend `b`'s end `e` (0 at its start, 1 at its length) tight against the rip plane that
@@ -4144,7 +4157,15 @@ pub(crate) fn settle(
         let (relief, size) = chosen(joints).unwrap_or((reliefs.corner, reliefs.corner_size));
         let values = match relief {
             CornerRelief::Tear => match tear(&bent, &sheet.joints, &rips, places, k, t, near) {
-                Ok(Some(torn)) => torn,
+                Ok(Some((torn, past))) => {
+                    if past > tol * 10.0 {
+                        notes.push(format!(
+                            "the corner at {} is torn, but a wall there reaches {past:.3} mm past where its bend meets the other, into that bend: a larger gap parts them",
+                            at(k.v)
+                        ));
+                    }
+                    torn
+                }
                 Ok(None) => notched(),
                 Err(why) => {
                     notes.push(format!("the corner at {} keeps its notch: {why}", at(k.v)));
