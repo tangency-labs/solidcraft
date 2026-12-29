@@ -370,7 +370,7 @@ pub(crate) fn stands_open(
         return Ok(false);
     }
     let joints = joints(b, open, false)?;
-    let samples = b.area_samples(out + inn, 1500)?;
+    let samples = b.area_samples(out + inn, 1500, solidcraft_kernel::api::AreaPart::ALL)?;
     if samples.unsampled.iter().any(|f| !open.contains(f)) {
         return Ok(false);
     }
