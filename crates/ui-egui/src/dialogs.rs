@@ -8819,9 +8819,6 @@ pub(crate) fn action_labels(kind: &Kind) -> (&'static str, &'static str) {
         Kind::IgesExport { .. } => ("iges_export.button", "Cancel"),
         Kind::Package(_) => ("package.button", "Cancel"),
         Kind::ViewDxf { .. } | Kind::Sheet(crate::dialogs_sheet::Sm::ExportDxf { .. }) => ("Export DXF…", "Cancel"),
-        // A new section is kept by Save or thrown away by Done; a section opened again is
-        // changed by Save or left as it was by Cancel.
-        Kind::Section { add: true, .. } => ("Save", "Done"),
         Kind::Section { .. } => ("Save", "Cancel"),
         _ => ("OK", "Cancel"),
     }
