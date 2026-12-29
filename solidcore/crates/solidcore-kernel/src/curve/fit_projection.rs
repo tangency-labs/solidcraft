@@ -585,7 +585,7 @@ pub fn bezier_scalar_range(
     work: &mut usize,
 ) -> Result<[f64; 2]> {
     type Bound = [[f64; 2]; 2];
-    if !(2..=MAX_DEGREE + 1).contains(&ctrl.len())
+    if !(2..=crate::curve::spline_projection::MAX_DEGREE + 1).contains(&ctrl.len())
         || !tolerance.is_finite()
         || tolerance <= 0.0
         || ctrl.iter().any(|p| {
