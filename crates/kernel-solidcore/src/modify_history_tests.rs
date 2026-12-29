@@ -75,21 +75,22 @@ fn an_internal_failure_of_a_walls_second_drawing_is_its_answer() {
 }
 
 /// #39522 review: a try of a wall that fails because the kernel broke a statement of its own is the
-/// answer, as a caught panic is: it came out as the library's refusal, and another try that built
-/// hid it. A refusal the kernel names is none.
+/// answer where no other way builds the wall: it came out as the library's refusal. It stops no other
+/// way, which may build the wall. A refusal the kernel names is none.
 #[test]
-fn a_kernel_s_own_defect_ends_the_search() {
-    use crate::offset_backend::{answers, ends_the_search};
+fn a_kernel_s_own_defect_is_the_answer_where_no_way_builds() {
+    use crate::offset_backend::{answers, ends_the_search, is_the_answer};
     use solidcore_ops::{Error, ErrorKind, OffsetRefusal};
     let made = |refusal| crate::smlib_error("shell", solidcraft_smlib::Error::Refused(refusal));
     let phrase = |defect| Error::OffsetRefused {
         face: None,
         why: OffsetRefusal::Phrase { class: ErrorKind::StageFailed, defect, phrase: "a gap's ends".into() },
     };
-    assert!(ends_the_search(&made(phrase(true))));
-    assert!(answers(Some(&made(phrase(true))), true), "the second drawing's defect is lost behind the first refusal");
-    assert!(!ends_the_search(&made(phrase(false))));
-    assert!(!ends_the_search(&made(Error::OffsetRefused { face: None, why: OffsetRefusal::LoopGapUncertified })));
+    let defect = made(phrase(true));
+    assert!(is_the_answer(&defect));
+    assert!(!ends_the_search(&defect) && !answers(Some(&defect), true), "a way that may build the wall is not tried");
+    assert!(!is_the_answer(&made(phrase(false))));
+    assert!(!is_the_answer(&made(Error::OffsetRefused { face: None, why: OffsetRefusal::LoopGapUncertified })));
 }
 
 const TOL: f64 = 0.05;

@@ -563,13 +563,14 @@ pub(crate) fn shell_with_walls(b: &Body, open: &[Vec3], thickness: f64) -> Resul
     // not what is wrong, and the try took up to 11 s for nothing. A fast run leaves it to the
     // certified run too.
     //
-    // What a try after the first refusal leaves: a wall that builds; a stop or an internal failure
-    // of its own, which is the answer (#34749 review); else the first refusal, with its words, its
+    // What a try after the first refusal leaves: a wall that builds; a stop, an internal failure or a
+    // defect of its own, which is the answer where no later try builds (#34749, #39522 review); else
+    // the first refusal, with its words, its
     // SMLib error and its failure code as they were.
     let retried = |first: Box<(KernelError, Option<SmError>)>, again: &dyn Fn() -> std::result::Result<_, Box<(KernelError, Option<SmError>)>>| {
         let code = crate::failure::code_for(&first.0);
         match again() {
-            Err(refusal) if !ends_the_search(&refusal.0) => {
+            Err(refusal) if !is_the_answer(&refusal.0) => {
                 let (error, failure) = *first;
                 Err(Box::new((crate::failure::remember(error, code), failure)))
             }
@@ -622,7 +623,7 @@ pub(crate) fn shell_with_walls(b: &Body, open: &[Vec3], thickness: f64) -> Resul
     // and says so. The thinner walls a refusal tries are left out, or the tries would multiply. Pinned by
     // `shell_keeps_the_wall_of_a_hole_at_the_rim_beside_a_second_hole` and
     // `a_later_way_that_builds_a_lofted_shell_keeps_its_corners_alike` (engine).
-    let attempt = |t: f64, further: bool| {
+    let as_drawn = |t: f64, further: bool| {
         if !further || crate::rigor::rigor() == crate::rigor::Rigor::Fast {
             let done = tried(t, further);
             if further && done.is_err() {
@@ -642,6 +643,25 @@ pub(crate) fn shell_with_walls(b: &Body, open: &[Vec3], thickness: f64) -> Resul
             Box::new((codes.into_inner().given_back(error), failure))
         })
     };
+    // Last, where a march along a crossing curve turned aside at a point where two branches meet, the
+    // shell is made once more by the usual rules with the marches going on there (#41868): neither
+    // way builds every loft's shell, so what builds without it keeps its body. Once, and not for the
+    // thinner walls a refusal tries; a fast run leaves it to the certified run, as above.
+    let attempt = |t: f64, further: bool| {
+        if !further {
+            return as_drawn(t, further);
+        }
+        let (first, turned_aside) = solidcore_ops::session::noting_meetings(|| as_drawn(t, further));
+        let first = match first {
+            Err(refusal) if turned_aside && !ends_the_search(&refusal.0) => refusal,
+            done => return done,
+        };
+        if crate::rigor::rigor() == crate::rigor::Rigor::Fast {
+            crate::rigor::worded_by_rigor();
+            return Err(first);
+        }
+        retried(first, &|| solidcore_ops::session::stepping_over_meetings(|| settled(t, ShellRules::Usual)))
+    };
     // The first of `walls` that builds. A stop or an internal failure of a thinner wall's try ends
     // the search as a wall that builds does, and is the answer (#34749 review).
     let first_built = |walls: &[f64]| {
@@ -658,8 +678,8 @@ pub(crate) fn shell_with_walls(b: &Body, open: &[Vec3], thickness: f64) -> Resul
     };
     let ((r, h), walls) = match attempt(thickness, true) {
         Ok(done) => done,
-        // a stopped or internally failed run tries no thinner wall: that is the answer
-        Err(refusal) if ends_the_search(&refusal.0) => return Err(refusal.0),
+        // a run that was stopped or met a fault of the kernel tries no thinner wall: that is the answer
+        Err(refusal) if is_the_answer(&refusal.0) => return Err(refusal.0),
         Err(refusal) => {
             let (first, failure) = *refusal;
             let code = crate::failure::code_for(&first);
@@ -795,15 +815,17 @@ pub(crate) fn stands_as_drawn<T, E>(done: &std::result::Result<T, Drawn<E>>, err
     }
 }
 
-/// Whether `e` is no refusal of the wall: the run was stopped, or failed inside, by a panic or by a
-/// statement of its own that the kernel broke. No other wall is tried after it, and it is the answer.
-/// Pinned by `a_kernel_s_own_defect_ends_the_search`.
+/// Whether nothing is tried after `e`: the run was stopped, or failed inside by a panic.
 pub(crate) fn ends_the_search(e: &KernelError) -> bool {
-    match e {
-        KernelError::Stopped(_) | KernelError::Internal(_) => true,
-        KernelError::Wrapper { error, .. } => error.offset == Some(solidcraft_kernel_api::OffsetCause::Defect),
-        _ => false,
-    }
+    matches!(e, KernelError::Stopped(_) | KernelError::Internal(_))
+}
+
+/// Whether `e` is no refusal of the wall: the run ended ([`ends_the_search`]), or a statement of its
+/// own that the kernel broke failed it. Such a defect leaves the other ways of making the same wall to
+/// be tried, as one of them may build it, and is the answer where none does: no thinner wall is looked
+/// for behind it. Pinned by `a_kernel_s_own_defect_is_the_answer_where_no_way_builds`.
+pub(crate) fn is_the_answer(e: &KernelError) -> bool {
+    ends_the_search(e) || matches!(e, KernelError::Wrapper { error, .. } if error.offset == Some(solidcraft_kernel_api::OffsetCause::Defect))
 }
 
 /// The first of `walls` that `builds`, each a whole shell, tried beside each other
@@ -1168,7 +1190,8 @@ pub fn transform_face(b: &Body, at: Vec3, translate: Vec3, origin: Vec3, axis: V
 
 /// [`crate::thicken`] through SMLib: the sheet `b` grown by `thickness` along its faces'
 /// normals, or half each way when `symmetric`. Open sheets grow side walls along their rim;
-/// closed single-shell sheets become hollow two-shell solids.
+/// closed single-shell sheets become hollow two-shell solids. A result without a volume is refused
+/// ([`require_volume`]).
 pub(crate) fn thicken(b: &Body, thickness: f64, symmetric: bool) -> Result<Body> {
     thicken_walls(b, thickness, symmetric, false)
 }
@@ -1200,6 +1223,7 @@ pub(crate) fn thicken_walls(b: &Body, thickness: f64, symmetric: bool, every_wal
         (Ok(made), Some(want)) if !has_volume(&made.0, want, WALL_KEPT)? => exactly_lifted(b, thickness, symmetric, want)?.unwrap_or(made),
         (Ok(made), _) => made,
     };
+    require_volume(&r)?;
     let step = if symmetric { thickness.abs() / 2.0 } else { thickness.abs() };
     // The walls first, while the sheet's edges still carry their tags on both copies.
     let h = h.map(|h| with_edge_walls(h, every_wall)).and_then(|h| with_offsets(&r, b, h, step));
@@ -1261,6 +1285,31 @@ fn exactly_lifted(b: &Body, thickness: f64, symmetric: bool, want: f64) -> Resul
         Err(e) if stopped() => Err(e),
         Err(_) => Ok(None),
     }
+}
+
+/// Refuses a thickened sheet that has no volume. SMLib gives the wall by the topology test alone
+/// (its walls are offset surfaces, on which it takes no volume), and a sheet left open along a seam
+/// whose edges lie on each other can pass that test with walls that cross (#38961). The record `r`
+/// holds has every surface written out, so its volume is measured here, and kept with the body for
+/// whoever asks next. Work that was stopped, and a panic, are passed on as they are. A wall whose
+/// integration fails in any other way (one that does not converge, say) says nothing of the volume,
+/// so it is given as it always was.
+fn require_volume(r: &Body) -> Result<()> {
+    /// How the integration refuses a body that encloses nothing
+    /// (`mass::integrator::properties`).
+    const NO_VOLUME: &str = "nonpositive mass or volume";
+    match crate::measure::measure_mass(r) {
+        Ok(m) if m.volume > 0.0 => return Ok(()),
+        Ok(_) => {}
+        Err(e @ (KernelError::Stopped(_) | KernelError::Internal(_))) => return Err(e),
+        Err(e) if e.to_string().contains(NO_VOLUME) => {}
+        Err(_) => return Ok(()),
+    }
+    Err(KernelError::Failed(
+        "thicken: the walls do not enclose a volume. If the surface was stitched, a seam may still be open: \
+         stitch it again with a larger tolerance"
+            .into(),
+    ))
 }
 
 /// `h`, a symmetric thicken's history (both skins offsets of their source face), with the skin
@@ -1605,6 +1654,7 @@ fn with_edge_walls(mut h: History, every_wall: bool) -> History {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use solidcore_record::{Loop2, Plane, Region2, Vec2};
 
     /// (#35649 review) Two tries refused each with a code of its own: the first refusal, which is the
     /// one shown, has its code again after the second, and another error is given none by it.
@@ -1627,5 +1677,20 @@ mod tests {
         codes.noting(refused(1), |e| e).unwrap_err();
         let shown = codes.given_back(second);
         assert_eq!(code_for(&shown), None, "not the first one's code");
+    }
+
+    /// [`require_volume`] refuses a body that encloses nothing (#38961), here a flat 10 × 10
+    /// sheet, and passes the wall thickened from it, 10 · 10 · 2 = 200 mm³.
+    #[test]
+    fn a_thickened_body_must_enclose_a_volume() {
+        let square = [[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0]].map(|[x, y]| Vec2::new(x, y));
+        let sheet = crate::patch_region(&Plane::XY, &Region2 { outer: Loop2::polygon(&square), holes: vec![] }).unwrap();
+        let refused = require_volume(&sheet).unwrap_err().to_string();
+        assert!(refused.contains("do not enclose a volume"), "{refused}");
+
+        let wall = thicken(&sheet, 2.0, false).unwrap();
+        require_volume(&wall).unwrap();
+        let volume = crate::measure(&wall).unwrap().volume;
+        assert!((volume - 200.0).abs() < 1e-6, "{volume}");
     }
 }

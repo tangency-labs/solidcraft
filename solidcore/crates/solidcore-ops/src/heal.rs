@@ -960,26 +960,34 @@ fn goes_out(e: &solidcore::SolidError) -> bool {
     e.is_cancelled() || e.is_defect()
 }
 
-/// The failure `e` that [`goes_out`], a fault of the kernel as the broken invariant it is, in the words
-/// of the step that met it: a typed failure of the topology came out as a bare status, and the adapter
-/// took it for a heal that could not run (#39522 review).
-fn as_it_goes_out(e: solidcore::SolidError) -> solidcore::SolidError {
+/// The answer of the run for the failure `e` that [`goes_out`]: a fault of the kernel as the broken
+/// invariant it is, in the words of the step that met it, with the kind and the operation the kernel
+/// gave it, which its failure code keeps too. A typed failure of the topology came out as a bare
+/// status, and the adapter took it for a heal that could not run (#39522 review).
+///
+/// # Errors
+///
+/// `e` itself where it is a stop.
+fn as_it_goes_out(e: solidcore::SolidError) -> solidcore::Result<Error> {
     use solidcore::error::topology::TopologyFailure;
-    if e.is_cancelled()
-        || !e.is_defect()
-        || matches!(e, solidcore::SolidError::PortInvariant { .. })
-    {
-        return e;
+    if e.is_cancelled() {
+        return Err(e);
+    }
+    if !e.is_defect() || matches!(e, solidcore::SolidError::PortInvariant { .. }) {
+        return Ok(crate::error::status(e));
     }
     let reason =
         std::iter::successors(Some(&e), |e| e.cause()).find_map(|e| match e.topology_failure() {
             Some(TopologyFailure::Defect { why }) => Some(*why),
             _ => None,
         });
-    solidcore::SolidError::PortInvariant {
+    let told = Error::Invariant {
+        class: e.kind(),
+        defect: true,
         operation: e.operation(),
         reason: reason.unwrap_or("the heal of a curve's cusps met a defect of the kernel"),
-    }
+    };
+    Ok(crate::session::noted(&e, told))
 }
 
 /// [`heal_curve_cusps`], with the body's check and the proof of what its result must be worked
@@ -1048,7 +1056,7 @@ pub fn heal_curve_cusps_beside(
                 kernel_heal_curve_cusps(k, b, scope.env)
             }) {
                 Ok(h) => h,
-                Err(e) if goes_out(&e) => return Err(as_it_goes_out(e)),
+                Err(e) if goes_out(&e) => return as_it_goes_out(e).map(Err),
                 Err(e) => return Ok(Ok(Err(format!("the cusp heal failed: {e}")))),
             };
             Ok(Ok(Ok((
@@ -1664,12 +1672,20 @@ mod tests {
         let caused = SolidError::failed_after("test", "the edit failed", typed.clone());
         for defect in [typed, caused] {
             assert!(super::goes_out(&defect));
-            let said = crate::error::status(super::as_it_goes_out(defect));
+            let (kind, by) = (defect.kind(), defect.operation());
+            let said = super::as_it_goes_out(defect).unwrap();
             assert!(
                 said.is_own_defect() && said.to_string().contains(why),
                 "{said}"
             );
+            // (as the kernel classed it, and not as a broken invariant of the conversion)
+            assert!(
+                matches!(said, crate::Error::Invariant { class, operation, .. } if (class, operation) == (kind, by)),
+                "{said:?}"
+            );
         }
+        let stop = SolidError::cancelled("test");
+        assert_eq!(super::as_it_goes_out(stop.clone()).unwrap_err(), stop);
         assert!(super::goes_out(&SolidError::cancelled("test")));
         assert!(!super::goes_out(&SolidError::InvalidInput {
             operation,
