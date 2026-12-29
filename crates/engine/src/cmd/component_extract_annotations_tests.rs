@@ -169,7 +169,7 @@ fn an_extracted_file_has_the_components_own_annotations_notes_and_selections() {
 }
 
 /// In the assembly the unit keeps what it had, once: a link brings in no annotations. The pin is not a component
-/// there any more, and what it had is in the file; Undo brings it back.
+/// there any more, and what it had is in the file; Break Link brings it in with the pin, and Undo brings it back.
 #[test]
 fn an_extracted_component_keeps_its_annotations_in_the_assembly_once() {
     let dir = crate::tests::Folder::new("extract-annotations-assembly");
@@ -187,6 +187,12 @@ fn an_extracted_component_keeps_its_annotations_in_the_assembly_once() {
     assert_eq!(names(&reopened), kept);
     run(&mut reopened, "component.break_link", json!({"component": unit}));
     assert!(names(&reopened).iter().filter(|(_, component)| *component == unit).eq(&kept[..2]), "{:?}", names(&reopened));
+    let planes = &reopened.doc.annotations.planes;
+    let pins: Vec<_> = planes.iter().filter(|p| p.name == "Pin side").map(|p| (p.component != unit, p.datums.len())).collect();
+    assert_eq!((planes.len(), pins), (4, vec![(true, 1)]));
+    let mut texts: Vec<&str> = reopened.doc.notes.iter().map(|n| n.text.as_str()).collect();
+    texts.sort_unstable();
+    assert_eq!(texts, ["base", "pin", "unit"]);
 
     run(&mut s, "edit.undo", json!({}));
     assert_eq!((s.doc.annotations.clone(), s.doc.notes.clone(), s.doc.named_selections.clone()), before);
