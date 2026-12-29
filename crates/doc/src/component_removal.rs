@@ -436,6 +436,13 @@ impl Document {
     /// because reading the pose removes inactive occurrences on a copy.
     fn remove_occurrences_now(&mut self, occurrences: &BTreeSet<u64>, keep_followers: bool) -> BTreeSet<u64> {
         self.mark_lost_pattern_seeds(occurrences);
+        self.remove_occurrences_now(occurrences, true)
+    }
+
+    /// [`Self::remove_occurrences`]. `keep_followers` stores the value a link was showing on a
+    /// joint that stays. The temporary assembly used to read the current pose leaves that off,
+    /// because reading the pose removes inactive occurrences on a copy.
+    fn remove_occurrences_now(&mut self, occurrences: &BTreeSet<u64>, keep_followers: bool) -> BTreeSet<u64> {
         let joints: BTreeSet<u64> = self.assembly.joints.iter().filter(|j| j.uses_any_occurrence(occurrences)).map(|j| j.id).collect();
         // A joint that stays keeps the value a link was showing when the joint that drove it goes (#41613).
         if keep_followers {
