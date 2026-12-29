@@ -3410,9 +3410,18 @@ fn spun_profile_keeps_the_flat_flange_of_an_open_sheet() {
 
 #[test]
 fn spun_profile_saved_by_0_75_0_rebuilds_its_dependent_sketch() {
+    spun_profile_rebuilds_saved_dependent_sketch("spun-offset-sphere-0.75.0.sc");
+}
+
+#[test]
+fn spun_profile_saved_by_0_77_0_rebuilds_its_dependent_sketch() {
+    spun_profile_rebuilds_saved_dependent_sketch("spun-offset-sphere-0.77.0.sc");
+}
+
+fn spun_profile_rebuilds_saved_dependent_sketch(fixture: &str) {
     use solidcraft_sketch::Shape;
 
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/spun-offset-sphere-0.75.0.sc");
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures").join(fixture);
     let mut s = Session::default();
     run(&mut s, "doc.open", json!({"path": path}));
     let st = s.model.state();
