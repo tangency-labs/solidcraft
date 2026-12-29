@@ -539,8 +539,10 @@ pub fn move_with_edge_rounds(
                 checks.push(check);
             }
             super::OffsetFacesExecutive::new().move_onto(k, b, &moved, surfaces)?;
+            let mut held = Vec::new();
             for check in checks {
-                check.verify(k, b)?;
+                let round = check.found(k, b, &held)?;
+                held.push(round);
             }
             Ok(())
         },
@@ -548,70 +550,96 @@ pub fn move_with_edge_rounds(
     )
 }
 
-/// The exact cylinder and its two contacts that the move must leave, on the same named face.
+/// The exact cylinder and its two contacts that the move must leave on one face. The move numbers
+/// the faces of its result afresh, so the round is known by these and not by its old number.
 struct Contacts {
-    round: FaceId,
-    wall: FaceId,
     centre: Point3,
     axis: Vec3,
+    /// The wall's outward normal.
+    normal: Vec3,
     radius: f64,
     edge: Point3,
 }
 
 impl Contacts {
-    fn verify(&self, k: &Kernel, b: &mut Brep) -> Result<()> {
-        k.check_cancelled(FOLLOW)?;
+    /// The face of `b`, none of `held`, that is the round.
+    ///
+    /// # Errors
+    /// [`cannot_follow`] where no face is. Cancellation is propagated.
+    fn found(&self, k: &Kernel, b: &Brep, held: &[FaceId]) -> Result<FaceId> {
+        for face in all_faces(b, None)? {
+            k.check_cancelled(FOLLOW)?;
+            if held.contains(&face) {
+                continue;
+            }
+            match self.held_by(k, b, face) {
+                Ok(true) => return Ok(face),
+                Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                // (a face whose surface or edges cannot be read this way is another one)
+                Ok(false) | Err(_) => {}
+            }
+        }
+        Err(cannot_follow())
+    }
+
+    /// Whether `face` lies on the cylinder and has a straight rail on each contact, that on the
+    /// wall shared with the plane the cylinder is tangent to.
+    fn held_by(&self, k: &Kernel, b: &Brep, face: FaceId) -> Result<bool> {
         let tol = b.tolerance();
-        let surface = b
-            .face(self.round)?
-            .surface
-            .as_ref()
-            .ok_or_else(cannot_follow)?;
+        let Some(surface) = b.face(face)?.surface.as_ref() else {
+            return Ok(false);
+        };
+        if matches!(surface.kind(), SurfaceKind::Plane(_)) {
+            return Ok(false);
+        }
+        // One point first: most faces are not even near the cylinder.
+        let middle = surface.natural_uv_domain_with_nurb(k)?.evaluate(0.5, 0.5);
+        let p = surface.evaluate_point(k, middle)?;
+        if ((p - self.centre).cross(self.axis).length() - self.radius).abs() > tol {
+            return Ok(false);
+        }
         let (origin, axis, radius) = exact_cylinder(k, surface, tol)?;
         if (radius - self.radius).abs() > tol
             || axis.cross(self.axis).length() * radius > tol
             || (origin - self.centre).cross(self.axis).length() > tol
             || ((self.edge - origin).cross(axis).length() - radius).abs() > tol
         {
-            return Err(cannot_follow());
+            return Ok(false);
         }
-        let wall = consumed::plane(b, self.wall)?.ok_or_else(cannot_follow)?;
-        if (wall.normal.dot(self.centre - wall.origin) - radius).abs() > tol
-            || wall.normal.dot(axis).abs() * radius > tol
-        {
-            return Err(cannot_follow());
-        }
-        let contact = self.centre - wall.normal * radius;
+        let contact = self.centre - self.normal * radius;
         let (mut touches_wall, mut through_edge) = (false, false);
-        for e in face_edges(b, self.round)? {
-            let rail = Stretch::of(b, e)?;
-            if face_across(b, e, self.round)? == Some(self.wall) {
-                let (a, z, _) = straight(k, &rail, tol)?;
-                if [a, z]
+        for e in face_edges(b, face)? {
+            let samples = samples_of(k, b, e)?;
+            let along = |line: Point3| {
+                samples
                     .iter()
-                    .any(|&p| (p - contact).cross(axis).length() > tol)
-                {
-                    return Err(cannot_follow());
-                }
-                touches_wall = true;
-            } else if samples_of(k, b, e)?
-                .iter()
-                .all(|&p| (p - self.edge).cross(axis).length() <= tol)
-            {
-                let (a, z, _) = straight(k, &rail, tol)?;
-                if [a, z]
-                    .iter()
-                    .any(|&p| (p - self.edge).cross(axis).length() > tol)
-                {
-                    return Err(cannot_follow());
-                }
-                through_edge = true;
+                    .all(|&p| (p - line).cross(axis).length() <= tol)
+            };
+            let on_edge = along(self.edge);
+            if !on_edge && !along(contact) {
+                continue;
             }
+            let line = if on_edge { self.edge } else { contact };
+            let (a, z, _) = straight(k, &Stretch::of(b, e)?, tol)?;
+            if [a, z]
+                .iter()
+                .any(|&p| (p - line).cross(axis).length() > tol)
+            {
+                return Ok(false);
+            }
+            if on_edge {
+                through_edge = true;
+                continue;
+            }
+            let Some(across) = face_across(b, e, face)? else {
+                return Ok(false);
+            };
+            touches_wall |= consumed::plane(b, across)?.is_some_and(|wall| {
+                (wall.normal.dot(self.centre - wall.origin) - radius).abs() <= tol
+                    && wall.normal.dot(axis).abs() * radius <= tol
+            });
         }
-        if !touches_wall || !through_edge {
-            return Err(cannot_follow());
-        }
-        Ok(())
+        Ok(touches_wall && through_edge)
     }
 }
 
@@ -814,10 +842,9 @@ fn rebuilt(
     Ok((
         surface,
         Contacts {
-            round,
-            wall: *wall,
             centre,
             axis,
+            normal: n,
             radius,
             edge: a,
         },
