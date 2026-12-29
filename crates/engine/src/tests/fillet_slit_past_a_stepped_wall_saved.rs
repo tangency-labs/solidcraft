@@ -22,7 +22,7 @@ fn a_fillet_0_69_1_cut_a_slit_past_a_stepped_wall_ends_at_its_edge_when_its_desi
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/fillet-slit-past-a-stepped-wall-0.69.1.sc");
     let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
     run(&mut s, "doc.open", json!({"path": path}));
-    let (slit, square) = (2298.698_429_03, 2304.410_031_93 - 24.0 * (1.0 - std::f64::consts::FRAC_PI_4));
+    let (slit, square) = (2_298.698_429_03, 2_304.410_031_93 - 24.0 * (1.0 - std::f64::consts::FRAC_PI_4));
     holds(&mut s, "shown as saved", slit, 13);
     let said = s.settle_recheck(true).join(" ");
     assert!(said.contains("came out differently"), "{said}");
