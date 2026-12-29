@@ -2596,6 +2596,13 @@ pub(super) const ORBIT_MODEL_CENTRE: Figure = Figure {
             line: Some(L { ink: Ink::Line, a: 1.0, w: 0.9, dash: [0.0, 0.0], round: false }),
         },
         Op::Poly {
+            pts: &[[60.0, 10.536], [76.856, 20.268], [76.856, 39.732], [60.0, 49.464], [43.144, 39.732], [43.144, 20.268]],
+            closed: true,
+            fill: None,
+            grad: None,
+            line: Some(L { ink: Ink::Accent, a: 1.0, w: 1.2, dash: [0.0, 0.0], round: false }),
+        },
+        Op::Poly {
             pts: &[
                 [28.0, 30.0],
                 [28.615, 31.756],
