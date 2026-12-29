@@ -19,7 +19,7 @@ use std::collections::BTreeMap;
 use cad_values::{Plane, Seg2, Vec2, Vec3};
 use solidcraft_geom::Mesh;
 use solidcraft_sketch::{
-    CurveKind, FaceOffsetSide, Link, LinkGeom, LinkKind, LinkPlacement, LinkSource, PickedSide, Sketch, SurfaceDirection, WireCurve,
+    CurveKind, FaceOffsetSide, Link, LinkGeom, LinkKind, LinkPlacement, LinkSource, NameNow, PickedSide, Sketch, SurfaceDirection, WireCurve,
 };
 
 use crate::eval::ModelState;
@@ -38,7 +38,11 @@ mod order;
 // Pierce constraints read their curve again with the links.
 #[path = "project_pierce.rs"]
 mod pierce;
+
+#[path = "project_sampled.rs"]
+mod sampled;
 pub use pierce::pierced_curve;
+pub(crate) use sampled::mark as mark_sampled_sections;
 
 /// Apply the paste offset after resolving the support plane, so picks and evaluation
 /// use the same sketch coordinates even when the support moves.
@@ -266,6 +270,8 @@ pub struct Resolved {
     pub edge_names: Vec<String>,
     /// Whether this resolution fitted a flat-shaded mesh section with [`ChainFit::Scan`].
     pub scan_fit: bool,
+    /// Whether this resolution projected a closed control-point spline in its closed mode (#41738).
+    pub closed_control_spline: bool,
     /// A projection onto a face continued past the face's edge stopped short of the curve's end
     /// where the face's surface could not be continued further. Computed metadata only.
     pub cut_at_edge: bool,
@@ -285,6 +291,7 @@ impl Default for Resolved {
             vertex_index: None,
             edge_names: Vec::new(),
             scan_fit: false,
+            closed_control_spline: false,
             cut_at_edge: false,
         }
     }
@@ -390,7 +397,7 @@ struct BodyIdentity {
     name: String,
     body: solidcraft_kernel::WeakBodyIdentity,
     sheet: bool,
-    mesh_cell: std::sync::Weak<std::sync::OnceLock<std::sync::Arc<Mesh>>>,
+    mesh_cell: std::sync::Weak<crate::eval::MeshCell>,
     names_cell: std::sync::Weak<std::sync::OnceLock<std::sync::Arc<crate::history_names::Names>>>,
     placement_cell: crate::eval::PlacementCell,
 }
@@ -458,8 +465,10 @@ enum CacheQuery {
     NamedFace { index: usize, at: [u64; 3], skip: Vec<usize> },
     FaceIndices { indices: Vec<usize>, skip: Vec<usize> },
     FaceOffset { at: [u64; 3], edge: [u64; 3], distance: u64, tolerance: Option<u64> },
+    Sampled { face: Option<usize>, by_name: bool },
 }
 
+/// `Sampled`: the section of the body, or of one face, as [`sampled`] reads it.
 enum CacheQueryRef<'a> {
     Edge { at: [u64; 3] },
     Face { at: [u64; 3], skip: &'a std::collections::BTreeSet<usize> },
@@ -472,6 +481,7 @@ enum CacheQueryRef<'a> {
     NamedFace { index: usize, at: [u64; 3], skip: &'a std::collections::BTreeSet<usize> },
     FaceIndices { indices: &'a [usize], skip: &'a std::collections::BTreeSet<usize> },
     FaceOffset { at: [u64; 3], edge: [u64; 3], distance: u64, tolerance: Option<u64> },
+    Sampled { face: Option<usize>, by_name: bool },
 }
 
 impl CacheQuery {
@@ -495,6 +505,7 @@ impl CacheQuery {
                 Self::FaceOffset { at, edge, distance, tolerance },
                 CacheQueryRef::FaceOffset { at: q_at, edge: q_edge, distance: q_distance, tolerance: q_tolerance },
             ) => at == q_at && edge == q_edge && distance == q_distance && tolerance == q_tolerance,
+            (Self::Sampled { face, by_name }, CacheQueryRef::Sampled { face: q_face, by_name: q_by_name }) => face == q_face && by_name == q_by_name,
             _ => false,
         }
     }
@@ -556,6 +567,11 @@ impl CacheQueryRef<'_> {
                 distance.hash(state);
                 tolerance.hash(state);
             }
+            Self::Sampled { face, by_name } => {
+                11u8.hash(state);
+                face.hash(state);
+                by_name.hash(state);
+            }
         }
     }
 
@@ -574,6 +590,7 @@ impl CacheQueryRef<'_> {
             Self::FaceOffset { at, edge, distance, tolerance } => {
                 CacheQuery::FaceOffset { at: *at, edge: *edge, distance: *distance, tolerance: *tolerance }
             }
+            Self::Sampled { face, by_name } => CacheQuery::Sampled { face: *face, by_name: *by_name },
         }
     }
 }
@@ -1005,7 +1022,7 @@ pub fn resolve_at_fit(
     frame: Option<&(u64, crate::Mat)>,
     scan_fit: bool,
 ) -> Result<Resolved> {
-    resolve_omitting_in_space(doc, vals, st, plane, kind, src, frame, &std::collections::BTreeSet::new(), false, scan_fit)
+    resolve_omitting_in_space(doc, vals, st, plane, kind, src, frame, &std::collections::BTreeSet::new(), false, scan_fit, true)
 }
 
 /// [`resolve_at`] leaving out the face edges `skip` (indices in the source body's mesh): the
@@ -1021,7 +1038,7 @@ pub fn resolve_omitting(
     frame: Option<&(u64, crate::Mat)>,
     skip: &std::collections::BTreeSet<usize>,
 ) -> Result<Resolved> {
-    resolve_omitting_in_space(doc, vals, st, plane, kind, src, frame, skip, false, true)
+    resolve_omitting_in_space(doc, vals, st, plane, kind, src, frame, skip, false, true, true)
 }
 
 /// [`resolve_omitting`] for a link that keeps its source in 3D space (`in_space`): an Include
@@ -1041,6 +1058,7 @@ pub(crate) fn resolve_omitting_in_space(
     skip: &std::collections::BTreeSet<usize>,
     in_space: bool,
     scan_fit: bool,
+    closed_control_spline: bool,
 ) -> Result<Resolved> {
     let lookup = cache_lookup(st, plane, kind, in_space, scan_fit, src, skip);
     if let Some(lookup) = &lookup
@@ -1048,7 +1066,7 @@ pub(crate) fn resolve_omitting_in_space(
     {
         return Ok(hit);
     }
-    let r = resolve_uncached(doc, vals, st, plane, kind, src, frame, skip, in_space, scan_fit)?;
+    let r = resolve_uncached(doc, vals, st, plane, kind, src, frame, skip, in_space, scan_fit, closed_control_spline)?;
     if let Some(lookup) = &lookup {
         cache_insert(lookup, r.clone());
     }
@@ -1067,10 +1085,12 @@ fn resolve_uncached(
     skip: &std::collections::BTreeSet<usize>,
     in_space: bool,
     scan_fit: bool,
+    closed_control_spline: bool,
 ) -> Result<Resolved> {
     let lost = |what: &str| DocError::Invalid(format!("{what} no longer exists"));
     let mut section_mesh_faces = 0;
     let mut used_scan_fit = false;
+    let mut used_closed_control_spline = false;
     let mut moved = false;
     let mut face_index = None;
     let mut edge_index = None;
@@ -1090,7 +1110,10 @@ fn resolve_uncached(
             }
             moved = d > (size * 2e-3).max(1e-3);
             let name = st.bodies.get(bi).map(|b| b.name.clone()).unwrap_or_else(|| body.clone());
-            source = LinkSource::Edge { body: name, at: q };
+            // The mesh found the edge; a solid's own curve has the point the link keeps (#41339).
+            let solid = st.bodies.get(bi).filter(|b| !b.body.is_mesh());
+            let at = solid.map(|b| point_on_edge(b, e, *at)).transpose()?.flatten().unwrap_or(q);
+            source = LinkSource::Edge { body: name, at };
             edge_index = Some(e);
             // One edge per call: no budget to share, and a fresh one per link would reset per edge. `&mut 0`
             // reads no net over 4096 controls, exactly as before the cap rose.
@@ -1102,7 +1125,9 @@ fn resolve_uncached(
                 Some(b) => edge_section(b, e, plane),
                 None => Err(lost("the edge")),
             };
-            let pts = mesh.edges.get(e).cloned().unwrap_or_default();
+            // Only a solid's 3D wire is drawn by points, the ones a rebuild gives it.
+            let own = solid.filter(|_| kind == LinkKind::Include).and_then(|b| edge_wire_points(b, e));
+            let pts = own.unwrap_or_else(|| mesh.edges.get(e).cloned().unwrap_or_default());
             edge_geom(plane, kind, in_space, planar, section, (pts, || edge_curves(st.bodies.get(bi), e)), &mut wires, &mut exact)?
         }
         LinkSource::Face { body, at } => {
@@ -1220,10 +1245,16 @@ fn resolve_uncached(
                             exact.push(sketch_curves(ss, ci));
                             Vec::new()
                         } else {
-                            project_sketch_curve(&ss.sketch, &ss.plane, ci, plane)?
+                            used_closed_control_spline = closed_control_spline
+                                && matches!(ss.sketch.curves.get(ci).map(|c| &c.kind), Some(CurveKind::Spline { control: true, periodic: true, .. }));
+                            project_sketch_curve(&ss.sketch, &ss.plane, ci, plane, closed_control_spline)?
                         }
                     }
-                    _ => project_sketch_curve(&ss.sketch, &ss.plane, ci, plane)?,
+                    _ => {
+                        used_closed_control_spline = closed_control_spline
+                            && matches!(ss.sketch.curves.get(ci).map(|c| &c.kind), Some(CurveKind::Spline { control: true, periodic: true, .. }));
+                        project_sketch_curve(&ss.sketch, &ss.plane, ci, plane, closed_control_spline)?
+                    }
                 }
             } else if let Some(wire) = ss.sketch.wire_index(curve).and_then(|wi| ss.sketch.wires.get(wi)) {
                 match kind {
@@ -1467,6 +1498,7 @@ fn resolve_uncached(
         vertex_index,
         edge_names,
         scan_fit: used_scan_fit,
+        closed_control_spline: used_closed_control_spline,
         cut_at_edge,
     })
 }
@@ -2225,7 +2257,7 @@ pub(crate) fn sketch_curves(ss: &crate::eval::SolvedSketch, ci: usize) -> Vec<Wi
 /// The exact record curves of a 3D sketch wire, in order, where the wire has an exact form:
 /// an arc, a control point spline, a fit spline (joined into one C1 cubic B-spline), a line,
 /// or a linked curve's own exact pieces. Empty for a point or a polyline-only wire.
-fn wire_exact_curves(wire: &solidcraft_sketch::Wire) -> Result<Vec<WireCurve>> {
+pub(crate) fn wire_exact_curves(wire: &solidcraft_sketch::Wire) -> Result<Vec<WireCurve>> {
     use solidcraft_kernel::api::record::brep::Curve;
     if let Some(arc) = &wire.arc {
         let sweep = solidcraft_sketch::arc_sweep(arc);
@@ -2235,24 +2267,10 @@ fn wire_exact_curves(wire: &solidcraft_sketch::Wire) -> Result<Vec<WireCurve>> {
     if let Some(c) = wire.control_curve() {
         return Ok(vec![c]);
     }
-    if wire.fit.len() >= 3 {
-        let spans = solidcraft_geom::catmull_rom::beziers(&wire.fit).ok_or_else(|| DocError::Invalid("the 3D sketch spline is not finite".into()))?;
-        if let Some(first) = spans.first() {
-            let mut points = Vec::with_capacity(spans.len() * 3 + 1);
-            let mut knots = Vec::with_capacity(spans.len() * 3 + 5);
-            points.push([first[0].x, first[0].y, first[0].z]);
-            let mut u = 0.0;
-            knots.extend([u; 4]);
-            for (i, span) in spans.iter().enumerate() {
-                for p in &span[1..] {
-                    points.push([p.x, p.y, p.z]);
-                }
-                u += span[0].dist(span[3]).sqrt().max(1e-9);
-                let mult = if i + 1 == spans.len() { 4 } else { 3 };
-                knots.extend(std::iter::repeat_n(u, mult));
-            }
-            return Ok(vec![WireCurve { curve: Curve::Spline { knots, points }, interval: [0.0, u] }]);
-        }
+    if wire.fit.len() >= 3
+        && let Some(spline) = through_points(&wire.fit)?
+    {
+        return Ok(vec![spline]);
     }
     if let [a, b] = wire.fit.as_slice()
         && a.dist(*b) > 1e-9
@@ -2260,6 +2278,28 @@ fn wire_exact_curves(wire: &solidcraft_sketch::Wire) -> Result<Vec<WireCurve>> {
         return Ok(vec![WireCurve { curve: Curve::Line { start: (*a).into(), end: (*b).into() }, interval: [0.0, 1.0] }]);
     }
     Ok(wire.exact.clone())
+}
+
+/// The centripetal Catmull–Rom spline through three or more points as one C1 cubic B-spline, a span
+/// between each two of them; `None` for fewer points.
+pub(crate) fn through_points(fit: &[Vec3]) -> Result<Option<WireCurve>> {
+    use solidcraft_kernel::api::record::brep::Curve;
+    let spans = solidcraft_geom::catmull_rom::beziers(fit).ok_or_else(|| DocError::Invalid("the 3D sketch spline is not finite".into()))?;
+    let Some(first) = spans.first() else { return Ok(None) };
+    let mut points = Vec::with_capacity(spans.len() * 3 + 1);
+    let mut knots = Vec::with_capacity(spans.len() * 3 + 5);
+    points.push([first[0].x, first[0].y, first[0].z]);
+    let mut u = 0.0;
+    knots.extend([u; 4]);
+    for (i, span) in spans.iter().enumerate() {
+        for p in &span[1..] {
+            points.push([p.x, p.y, p.z]);
+        }
+        u += span[0].dist(span[3]).sqrt().max(1e-9);
+        let mult = if i + 1 == spans.len() { 4 } else { 3 };
+        knots.extend(std::iter::repeat_n(u, mult));
+    }
+    Ok(Some(WireCurve { curve: Curve::Spline { knots, points }, interval: [0.0, u] }))
 }
 
 /// Project a 3D sketch wire onto `plane`, keeping its exact analytic or spline image when the
@@ -2822,16 +2862,10 @@ fn intersect_face_names(body: &crate::ModelBody, plane: &Plane, geom: &[LinkGeom
     if body.body.is_mesh() || geom.is_empty() || geom.len() > 512 {
         return Vec::new();
     }
-    let middle = |g: &LinkGeom| -> Option<Vec2> {
-        match *g {
-            LinkGeom::Line(a, b) => Some(a.lerp(b, 0.5)),
-            LinkGeom::Circle(c, r) => Some(c + Vec2::new(r, 0.0)),
-            LinkGeom::Arc { c, a, b } => solidcraft_sketch::arc_middle(c, a, b),
-            _ => None,
-        }
-    };
-    let names: Vec<String> =
-        geom.iter().map(|g| middle(g).and_then(|p| crate::naming::exact_face_name_at_body(body, plane.to_world(p))).unwrap_or_default()).collect();
+    let names: Vec<String> = geom
+        .iter()
+        .map(|g| g.curve_middle().and_then(|p| crate::naming::exact_face_name_at_body(body, plane.to_world(p))).unwrap_or_default())
+        .collect();
     if names.iter().all(String::is_empty) { Vec::new() } else { names }
 }
 
@@ -3024,17 +3058,57 @@ fn at_vertices(body: &crate::ModelBody, plane: &Plane, e: usize, g: &mut [LinkGe
 /// The persistent name of the edge an `Edge` reference resolved to, for its link to keep and
 /// be found by from then on. None on a mesh body, whose edges have no names.
 pub fn resolved_edge_name(st: &ModelState, r: &Resolved) -> Option<String> {
-    let (LinkSource::Edge { body, .. }, Some(index)) = (&r.source, r.edge_index) else { return None };
-    let body = st.body(body).filter(|body| !body.body.is_mesh())?;
-    crate::naming::edge_name_index(body).names.get(index).filter(|name| !name.is_empty()).cloned()
+    let (LinkSource::Edge { body, at }, Some(index)) = (&r.source, r.edge_index) else { return None };
+    st.body(body).filter(|body| !body.body.is_mesh())?.picked_edge_name(index, *at)
+}
+
+/// Whether the edge name `name` holds a face told apart from others by a number (`F2:top#2`). An
+/// edge link keeps that the body had that piece when it was read ([`solidcraft_sketch::Link::numbered_piece`]).
+pub fn names_numbered_piece(name: &str) -> bool {
+    use crate::persistent_name::{EdgeName, Suffix};
+    EdgeName::parse(name).is_ok_and(|edge| edge.faces.iter().any(|face| face.suffixes.iter().any(|s| matches!(s, Suffix::Numbered(_)))))
 }
 
 /// The persistent name of the vertex a `Vertex` reference resolved to, for its link to keep and
 /// be found by from then on. None on a mesh body, whose vertices have no names.
 pub fn resolved_vertex_name(st: &ModelState, r: &Resolved) -> Option<String> {
-    let (LinkSource::Vertex { body, .. }, Some(index)) = (&r.source, r.vertex_index) else { return None };
+    let (LinkSource::Vertex { body, at }, Some(index)) = (&r.source, r.vertex_index) else { return None };
     let body = st.body(body).filter(|body| !body.body.is_mesh())?;
-    crate::naming::vertex_name_index(body).names.get(index).filter(|name| !name.is_empty()).cloned()
+    let names = crate::naming::vertex_name_index(body);
+    names.names.get(index).filter(|name| !name.is_empty()).map(|name| crate::merged_side_names::named_by_line_at(body, name, *at))
+}
+
+/// What `name`, saved with a curve that `link` projected, finds on the link's bodies now, for
+/// [`Sketch::find_kept_dimensions`]: an edge, or the face a section's curve lies on. A split or a
+/// merge since then is followed, and so is a name written in an older form, by the faces the name
+/// holds and never by where they lie. A numbered name (`~k`) was one of several edges between its
+/// faces, told apart only by where they lay: the one edge left there may be another of them, so it is
+/// a piece. `None` where nothing has the name any more, and on a mesh body.
+pub fn saved_name_now(st: &ModelState, link: &Link, name: &str) -> Option<NameNow> {
+    use crate::name_lookup::{BodyEdges, EdgeMatch};
+    link.source.bodies().into_iter().find_map(|body| {
+        let body = st.body(body).filter(|body| !body.body.is_mesh())?;
+        let (names, one): (Vec<String>, bool) = if link.kind == LinkKind::Intersect {
+            let (faces, one) = crate::drawing::dimension::faces_named(body, name);
+            let names = crate::naming::face_names(body);
+            (faces.into_iter().filter_map(|f| names.get(f).cloned()).collect(), one)
+        } else {
+            let edges = BodyEdges::new(body);
+            let (found, one) = match edges.matching(name)? {
+                EdgeMatch::Edge(edge) => {
+                    let numbered = crate::piece_names::strip_edge_number(name).len() != name.len();
+                    (vec![edge], !numbered || edges.name(edge) == Some(name))
+                }
+                EdgeMatch::Pieces(pieces) => (pieces, false),
+            };
+            (found.into_iter().filter_map(|e| edges.name(e).map(str::to_owned)).collect(), one)
+        };
+        match names.as_slice() {
+            [] => None,
+            [name] if one => Some(NameNow::One(name.clone())),
+            _ => Some(NameNow::Pieces(names)),
+        }
+    })
 }
 
 fn lost(reference: &str) -> DocError {
@@ -3083,8 +3157,28 @@ fn locate_named_vertex(st: &ModelState, kind: LinkKind, body: &str, name: &str, 
     }
 }
 
+/// The point of edge `index` of the solid `body` nearest `near`, on the edge's exact curve. Where
+/// no one point is nearest, as from a circle's axis, or the kernel finds none, it is the edge's
+/// middle, which no other edge shares. `None` for an edge that is not there or whose curve does not
+/// evaluate.
+fn point_on_edge(body: &crate::ModelBody, index: usize, near: Vec3) -> Result<Option<Vec3>> {
+    match solidcraft_kernel::edge_closest_point(&body.body, index, near) {
+        Ok(Some(at)) => Ok(Some(at)),
+        // A stop is the user's: it ends the projection.
+        Err(e @ solidcraft_kernel::api::KernelError::Stopped(_)) => Err(e.into()),
+        Ok(None) | Err(_) => Ok(solidcraft_kernel::edge_middle(&body.body, index).ok().flatten()),
+    }
+}
+
+/// The points a 3D wire of edge `index` of the solid `body` runs through: on the edge's exact
+/// curve, at the tolerance the body is displayed at, from vertex to vertex.
+fn edge_wire_points(body: &crate::ModelBody, index: usize) -> Option<Vec<Vec3>> {
+    let shown = solidcraft_kernel::MeshTolerance { chord: body.display_tol(), angle: Some(crate::kernel::DISPLAY_ANGLE) };
+    body.body.edge_polyline(index, &shown).ok()
+}
+
 /// An edge found by its persistent name: edge `index` of `body`, with the link's point `near`
-/// moved onto it.
+/// moved onto it. A solid's edge is its exact curve; a mesh body's is a line of its mesh.
 #[allow(clippy::too_many_arguments)]
 fn resolve_named_edge(st: &ModelState, plane: &Plane, kind: LinkKind, body: &str, index: usize, near: Vec3, in_space: bool) -> Result<Resolved> {
     let target = st.body(body).ok_or_else(|| lost("named projection body"))?;
@@ -3100,12 +3194,20 @@ fn resolve_named_edge(st: &ModelState, plane: &Plane, kind: LinkKind, body: &str
     if let Some(hit) = cache_get(&lookup) {
         return Ok(hit);
     }
-    let pts = target.mesh().edges.get(index).cloned().unwrap_or_default();
-    let at = pts
-        .windows(2)
-        .filter_map(|w| Some(closest_on_segment(near, *w.first()?, *w.get(1)?)))
-        .min_by(|a, b| a.dist(near).total_cmp(&b.dist(near)))
-        .ok_or_else(|| lost("named projection edge"))?;
+    let (at, pts) = match crate::name_lookup::mesh_body_edges(target) {
+        Some(mesh) => {
+            let pts = mesh.edges.get(index).cloned().unwrap_or_default();
+            let nearest = pts
+                .windows(2)
+                .filter_map(|w| Some(closest_on_segment(near, *w.first()?, *w.get(1)?)))
+                .min_by(|a, b| a.dist(near).total_cmp(&b.dist(near)));
+            (nearest, Some(pts))
+        }
+        // Only a 3D wire is drawn by points: a projection and a section read the exact curve.
+        None if kind == LinkKind::Include => (point_on_edge(target, index, near)?, edge_wire_points(target, index)),
+        None => (point_on_edge(target, index, near)?, Some(Vec::new())),
+    };
+    let (Some(at), Some(pts)) = (at, pts) else { return Err(lost("named projection edge")) };
     let (mut wires, mut exact) = (Vec::new(), Vec::new());
     // One edge per call: no budget to share, and a fresh one per link would reset per edge. `&mut 0`
     // reads no net over 4096 controls, exactly as before the cap rose.
@@ -3569,6 +3671,7 @@ pub fn resolve_face_indices(
         vertex_index: None,
         edge_names,
         scan_fit: kind == LinkKind::Intersect && shaded_flat(body),
+        closed_control_spline: false,
         cut_at_edge: false,
     };
     if let Some(lookup) = &lookup {
@@ -4013,11 +4116,17 @@ pub fn omitted_edges(body: &crate::ModelBody, omit: &[String]) -> Result<std::co
     if omit.len() > solidcraft_sketch::MAX_LINK_OMIT {
         return Err(DocError::Invalid("too many deleted projection members".into()));
     }
-    let keys: Vec<String> = crate::naming::edge_name_index(body).names.iter().map(|n| omit_name(n)).collect();
+    let names = crate::naming::edge_name_index(body);
+    let families = |names: &[String]| -> Vec<String> { names.iter().map(|n| omit_name(n)).collect() };
+    let (keys, by_numbers) = (families(&names.names), families(&names.by_numbers));
     let mut skip = std::collections::BTreeSet::new();
     for name in omit {
         let key = omit_name(name);
-        let hits: Vec<usize> = keys.iter().enumerate().filter(|(_, k)| **k == key).map(|(i, _)| i).collect();
+        let of = |keys: &[String]| -> Vec<usize> { keys.iter().enumerate().filter(|(_, k)| **k == key).map(|(i, _)| i).collect() };
+        let mut hits = of(&keys);
+        if hits.is_empty() {
+            hits = of(&by_numbers);
+        }
         if hits.is_empty() {
             return Err(DocError::Unknown(format!("deleted projected edge `{name}` no longer exists")));
         }
@@ -4165,7 +4274,7 @@ pub(crate) fn refresh_sketch_links_with(
                 }
             });
             let found = found.or_else(|| {
-                if !crate::name_lookup::refound_at_saved_point(name, st.body(body)) {
+                if !crate::name_lookup::refound_at_saved_point(name, *at, st.body(body)) {
                     return None;
                 }
                 let hit = unchanged_face_at_saved_point(st, plane, l, sk, body, *at)?;
@@ -4185,8 +4294,16 @@ pub(crate) fn refresh_sketch_links_with(
         let mut recovered_rim = None;
         let mut keep_numbered_pick = false;
         if let (Some(name), LinkSource::Edge { body, at }) = (&l.edge_name, &source) {
-            let found = locate_named_edge(st, l.kind, body, name, *at);
-            if l.kind == LinkKind::Project && relative.is_none() && !found.as_ref().is_some_and(|(_, hit)| hit.verified && hit.on_point) {
+            let found = locate_named_edge(st, l.kind, body, name, *at).or_else(|| {
+                let edge = relative.is_none().then(|| unchanged_edge_at_saved_point(st, plane, l, sk, body, name, *at)).flatten()?;
+                warn.push(format!("projected edge `{name}` has a new name; it was found again at its saved point, with the same geometry"));
+                Some((body.clone(), crate::naming::EdgeHit { edge, point: *at, verified: false, on_point: true }))
+            });
+            if l.kind == LinkKind::Project
+                && relative.is_none()
+                && !l.numbered_piece
+                && !found.as_ref().is_some_and(|(_, hit)| hit.verified && hit.on_point)
+            {
                 recovered_rim = recover_projected_numbered_arc(doc, st, plane, sk, l)
                     .or_else(|| recover_old_extruded_rim(doc, st, plane, sk, l, &source))
                     .map(|(edge, arc)| (edge, Some(arc)));
@@ -4218,8 +4335,8 @@ pub(crate) fn refresh_sketch_links_with(
                 {
                     hit.edge = edge;
                 }
-                // Recovery depends on the exact saved point, not the display chord's
-                // nearest point. Keep the old name and its evidence through edits.
+                // Recovery depends on the saved point. Keep the old name and its evidence
+                // through edits.
                 keep_numbered_pick = l.kind == LinkKind::Project
                     && relative.is_none()
                     && st
@@ -4230,6 +4347,11 @@ pub(crate) fn refresh_sketch_links_with(
                 named_edge = Some((body, hit.edge, *at, hit.verified && hit.on_point));
             }
         }
+        // The body has the numbered piece the link names: its number is no older build's.
+        let on_numbered_piece = l.edge_name.as_deref().filter(|name| names_numbered_piece(name)).is_some_and(|name| {
+            let found = named_edge.as_ref().and_then(|(body, index, ..)| Some((st.body(body)?, *index)));
+            found.is_some_and(|(body, index)| crate::naming::edge_name_index(body).find_exact(name) == Some(index))
+        });
         let (recovered_edge, recovered_arc) = recovered_rim.map_or((None, None), |(edge, arc)| (Some(edge), arc));
         // A vertex the link keeps by name is that vertex of its body, wherever it went. When no
         // vertex has the name any more no other vertex is taken for it: the sketch fails.
@@ -4275,6 +4397,7 @@ pub(crate) fn refresh_sketch_links_with(
         // plane (#27440). A link that owns no wire is read as before, so a planar include that
         // leaves the plane still becomes 3D.
         let in_space = l.kind == LinkKind::Include && !sk.link_wires(&l.id).is_empty();
+        let by_name = named_face.is_some();
         let resolved = if let LinkSource::Text { font, style, exprs, .. } = &source {
             let outlines = sk.saved_text_source_geometry_with_missing_for(&l.id, &source);
             // A static text's stored source describes its stored curves, and so does a text whose
@@ -4287,28 +4410,34 @@ pub(crate) fn refresh_sketch_links_with(
                         .and_then(|id| doc.sketch(id).ok())
                         .and_then(|stored| stored.link(&l.id))
                         .is_some_and(|stored| stored.source == source));
-            if let Ok(solidcraft_sketch::SavedTextGeometry { note: Some(note), .. }) = &outlines
+            // Bold made up here would replace them too, by letters of another shape (#5004).
+            let missing_glyphs = |out: &solidcraft_sketch::SavedTextGeometry| {
+                let active_font = if out.used_builtin { None } else { font.as_deref() };
+                solidcraft_sketch::missing_glyph_warning(active_font, &out.missing)
+                    .map(|w| format!("{}: {w}", source.describe_with(&|id| doc.feature_label(id))))
+            };
+            if let Ok(out) = &outlines
+                && (out.note.is_some() || out.heavier)
                 && source == l.source
                 && style.path.is_none()
                 && same_saved_source
                 && !l.lost
                 && !sk.link_curves(&l.id).is_empty()
             {
-                warn.push(format!("{}: kept saved outlines: {}", source.describe_with(&|id| doc.feature_label(id)), note.reason()));
+                match &out.note {
+                    Some(note) => {
+                        warn.push(format!("{}: kept saved outlines: {}", source.describe_with(&|id| doc.feature_label(id)), note.reason()));
+                    }
+                    None => warn.extend(missing_glyphs(out)),
+                }
                 continue;
             }
             outlines.map_err(DocError::from).and_then(|out| {
                 if out.geom.is_empty() {
                     return Err(DocError::Invalid(format!("the {} makes no outline", source.describe_with(&|id| doc.feature_label(id)))));
                 }
-                warn.extend(out.note.map(|note| format!("{}: {note}", source.describe_with(&|id| doc.feature_label(id)))));
-                if !out.missing.is_empty() {
-                    let active_font = if out.used_builtin { None } else { font.as_deref() };
-                    warn.extend(
-                        solidcraft_sketch::missing_glyph_warning(active_font, &out.missing)
-                            .map(|w| format!("{}: {w}", source.describe_with(&|id| doc.feature_label(id)))),
-                    );
-                }
+                warn.extend(out.note.as_ref().map(|note| format!("{}: {note}", source.describe_with(&|id| doc.feature_label(id)))));
+                warn.extend(missing_glyphs(&out));
                 Ok(Resolved { geom: out.geom, source: source.clone(), ..Default::default() })
             })
         } else if l.auto_face {
@@ -4342,10 +4471,20 @@ pub(crate) fn refresh_sketch_links_with(
         } else if let Some((body, index, at)) = named_vertex {
             resolve_named_vertex(plane, l.kind, &body, index, at, in_space)
         } else {
-            resolve_omitting_in_space(doc, vals, st, plane, l.kind, &source, frame, &skip, in_space, l.scan_fit)
+            resolve_omitting_in_space(doc, vals, st, plane, l.kind, &source, frame, &skip, in_space, l.scan_fit, l.closed_control_spline)
         };
         match resolved {
             Ok(mut r) => {
+                // A section link made before sections were exact keeps its curves (#40999).
+                let (reading, section) = sampled::read(doc, sketch_id, st, plane, sk, l, &r, by_name);
+                if let Some(section) = section {
+                    r = section;
+                }
+                if reading != l.section
+                    && let Some(link) = sk.links.iter_mut().find(|link| link.id == l.id)
+                {
+                    link.section = reading;
+                }
                 if let Some(relative) = &relative {
                     map_wires(&mut r, relative);
                 }
@@ -4359,7 +4498,9 @@ pub(crate) fn refresh_sketch_links_with(
                     link.vertex_name = Some(name);
                 }
                 let saved_arc = recovered_arc.or_else(|| match &named_edge {
-                    Some((_, _, at, true)) if relative.is_none() && l.kind == LinkKind::Project => saved_numbered_arc(st, plane, sk, l, *at, &r),
+                    Some((_, _, at, true)) if relative.is_none() && l.kind == LinkKind::Project && !l.numbered_piece => {
+                        saved_numbered_arc(st, plane, sk, l, *at, &r)
+                    }
                     _ => None,
                 });
                 // A source that turned or moved within the sketch plane since the link was read
@@ -4370,9 +4511,12 @@ pub(crate) fn refresh_sketch_links_with(
                     in_plane_motion(&seen, now, sketch_plane)
                 });
                 let read_into = |sk: &mut Sketch, r: &Resolved, warn: &mut Vec<String>, renew: bool| {
-                    // Retain the arc's saved pick. The resolved point is on the display polyline.
+                    // Retain the arc's saved pick.
                     if saved_arc.is_none() && !keep_numbered_pick {
                         sk.set_link_source(&l.id, r.source.clone());
+                    }
+                    if on_numbered_piece && let Some(link) = sk.links.iter_mut().find(|link| link.id == l.id) {
+                        link.numbered_piece = true;
                     }
                     // What is stored from here on was read with the planes as they are now. A link
                     // without the digest keeps reading by its number.
@@ -4439,6 +4583,7 @@ pub(crate) fn refresh_sketch_links_with(
                 if let Some(name) = new_edge_name
                     && let Some(link) = sk.links.iter_mut().find(|link| link.id == l.id)
                 {
+                    link.numbered_piece = names_numbered_piece(&name);
                     link.edge_name = Some(name);
                 }
                 match updated {
@@ -4447,6 +4592,12 @@ pub(crate) fn refresh_sketch_links_with(
                             sk.recapture_group_text(&l.id);
                         }
                         warn.extend(section_mesh_warning(r.section_mesh_faces, &l.source, doc));
+                        if r.cut_at_edge {
+                            warn.push(format!(
+                                "projected {} stops at the face's edge, short of the curve's end",
+                                l.source.describe_with(&|id| doc.feature_label(id))
+                            ));
+                        }
                         if let Some(m) = &motion {
                             for i in sk.link_points(&l.id) {
                                 if let Some(p) = sk.points.get_mut(i) {
@@ -4518,28 +4669,47 @@ fn unchanged_face_at_saved_point(st: &ModelState, plane: &Plane, l: &Link, sk: &
     }
     let target = st.body(body)?;
     let tolerance = (target.body.size() * 1e-6).max(1e-6);
-    let held: Vec<Vec2> = sk.link_points(&l.id).iter().filter_map(|i| sk.points.get(*i).map(|p| p.pos)).collect();
-    if held.is_empty() {
-        return None;
-    }
     let unchanged = |index: usize, p: Vec3| {
-        let Ok(r) = resolve_named_face(st, plane, l.kind, body, index, p, &std::collections::BTreeSet::new(), false, l.scan_fit) else {
-            return false;
-        };
-        let mut probe = sk.clone();
-        let Ok(update) = probe.update_link_detail(&l.id, &r.geom) else { return false };
-        let now: Vec<Vec2> = probe.link_points(&l.id).iter().filter_map(|i| probe.points.get(*i).map(|p| p.pos)).collect();
-        // A circle's radius, a conic's rho or a spline's knots are kept on the curve, not on a
-        // point: a read that moved none of the points can still have changed them.
-        let same_values = sk.link_curves(&l.id).iter().all(|i| match (sk.curves.get(*i), probe.curves.get(*i)) {
-            (Some(held), Some(now)) => held.kind.same_values(&now.kind),
-            _ => false,
-        });
-        !update.rebuilt && now.len() == held.len() && now.iter().zip(&held).all(|(a, b)| a.dist(*b) <= tolerance) && same_values
+        resolve_named_face(st, plane, l.kind, body, index, p, &std::collections::BTreeSet::new(), false, l.scan_fit)
+            .is_ok_and(|r| holds_geometry(sk, l, &r.geom, tolerance))
     };
     let mut same = crate::name_lookup::faces_at_saved_point(target, at).into_iter().filter(|(index, p)| unchanged(*index, *p));
     let found = same.next()?;
     same.next().is_none().then_some(found)
+}
+
+/// An edge link whose stored `name` finds no edge of `body` now, found again as the one edge its
+/// saved point `at` lies on, when that is an edge 0.30.1 named from geometry after a later extrude
+/// ([`crate::name_lookup::edge_named_by_height`], #15891) and projecting it gives exactly the
+/// geometry the link holds, as for a face ([`unchanged_face_at_saved_point`]).
+fn unchanged_edge_at_saved_point(st: &ModelState, plane: &Plane, l: &Link, sk: &Sketch, body: &str, name: &str, at: Vec3) -> Option<usize> {
+    if l.kind != LinkKind::Project {
+        return None;
+    }
+    let target = st.body(body)?;
+    let edge = crate::name_lookup::edge_named_by_height(target, name, at)?;
+    let tolerance = (target.body.size() * 1e-6).max(1e-6);
+    let r = resolve_named_edge(st, plane, l.kind, body, edge, at, false).ok()?;
+    holds_geometry(sk, l, &r.geom, tolerance).then_some(edge)
+}
+
+/// Whether link `l` of `sk`, read again as `geom`, keeps exactly the curves it holds: the same
+/// curves, their points within `tolerance` of where they were.
+fn holds_geometry(sk: &Sketch, l: &Link, geom: &[LinkGeom], tolerance: f64) -> bool {
+    let held: Vec<Vec2> = sk.link_points(&l.id).iter().filter_map(|i| sk.points.get(*i).map(|p| p.pos)).collect();
+    if held.is_empty() {
+        return false;
+    }
+    let mut probe = sk.clone();
+    let Ok(update) = probe.update_link_detail(&l.id, geom) else { return false };
+    let now: Vec<Vec2> = probe.link_points(&l.id).iter().filter_map(|i| probe.points.get(*i).map(|p| p.pos)).collect();
+    // A circle's radius, a conic's rho or a spline's knots are kept on the curve, not on a
+    // point: a read that moved none of the points can still have changed them.
+    let same_values = sk.link_curves(&l.id).iter().all(|i| match (sk.curves.get(*i), probe.curves.get(*i)) {
+        (Some(held), Some(now)) => held.kind.same_values(&now.kind),
+        _ => false,
+    });
+    !update.rebuilt && now.len() == held.len() && now.iter().zip(&held).all(|(a, b)| a.dist(*b) <= tolerance) && same_values
 }
 
 /// A link whose face or edge `name` finds nothing, keeping its geometry. The sketch fails naming
@@ -4667,7 +4837,7 @@ pub fn pick_planar_face(st: &ModelState, body: Option<&str>, at: Vec3) -> std::r
     if !found.iter().all(|(_, _, p, _)| solidcraft_kernel::planar::same_plane(p, plane)) {
         return Err("that point lies where faces on different planes meet: pick a point inside one planar face".into());
     }
-    let face = crate::naming::face_names(b).get(*index).cloned().ok_or_else(|| "that face has no name to keep it by".to_string())?;
+    let face = b.picked_face_name(*index, at).ok_or_else(|| "that face has no name to keep it by".to_string())?;
     Ok((name.clone(), face, *plane))
 }
 
@@ -5108,7 +5278,7 @@ fn merge_split_circles(geom: Vec<LinkGeom>) -> Vec<LinkGeom> {
 // ---------------------------------------------------------------------------------------------
 // Projection
 
-fn project_sketch_curve(sk: &Sketch, from: &Plane, ci: usize, to: &Plane) -> Result<Vec<LinkGeom>> {
+fn project_sketch_curve(sk: &Sketch, from: &Plane, ci: usize, to: &Plane, closed_control_spline: bool) -> Result<Vec<LinkGeom>> {
     let map = |p: Vec2| to.to_local(from.to_world(p));
     let sampled = || {
         let pts: Vec<Vec3> = sk.polyline(ci).iter().map(|p| from.to_world(*p)).collect();
@@ -5155,7 +5325,48 @@ fn project_sketch_curve(sk: &Sketch, from: &Plane, ci: usize, to: &Plane) -> Res
         Some(CurveKind::Spline { pts, control, degree, periodic, nurbs, .. }) => {
             let source: Vec<Vec2> =
                 pts.iter().map(|p| sk.point(*p).ok_or_else(|| DocError::Invalid("missing source spline point".into()))).collect::<Result<_>>()?;
-            if *control {
+            if *control && *periodic && closed_control_spline {
+                if edge_on {
+                    let Some(segs) = sk.exact_segs(ci) else {
+                        return Ok(sampled());
+                    };
+                    let pieces: Vec<solidcraft_kernel::projection::PlanarPiece> = segs
+                        .into_iter()
+                        .map(|seg| {
+                            solidcraft_kernel::projection::PlanarPiece::Seg(match seg {
+                                Seg2::Cubic { p0, p1, p2, p3 } => Seg2::Cubic { p0: map(p0), p1: map(p1), p2: map(p2), p3: map(p3) },
+                                Seg2::Bezier { n, mut p } => {
+                                    for q in p.iter_mut().take(usize::from(n) + 1) {
+                                        *q = map(*q);
+                                    }
+                                    Seg2::Bezier { n, p }
+                                }
+                                other => other,
+                            })
+                        })
+                        .collect();
+                    projection_links(
+                        solidcraft_kernel::projection::classify_pieces(
+                            to,
+                            &pieces,
+                            solidcraft_sketch::MAX_SPLINE_POINTS,
+                            solidcraft_sketch::MAX_COORD,
+                        )
+                        .map_err(|e| DocError::Invalid(e.to_string()))?,
+                    )?
+                } else {
+                    let projected = solidcraft_kernel::projection::project_points(from, to, &source);
+                    if projected.len() != source.len() {
+                        return Err(DocError::Invalid("exact projected spline points are unavailable without a kernel".into()));
+                    }
+                    if projected.iter().any(|p| {
+                        !p.x.is_finite() || !p.y.is_finite() || p.x.abs() >= solidcraft_sketch::MAX_COORD || p.y.abs() >= solidcraft_sketch::MAX_COORD
+                    }) {
+                        return Err(DocError::Invalid("exact projected spline coordinates exceed sketch limits".into()));
+                    }
+                    vec![LinkGeom::Spline { pts: projected, control: true, degree: *degree, periodic: true, nurbs: None }]
+                }
+            } else if *control {
                 let metadata = nurbs.as_ref().map(|n| (n.knots.as_slice(), n.weights.as_slice()));
                 projection_links(
                     solidcraft_kernel::projection::project_control(
@@ -6138,7 +6349,7 @@ fn revolved_section(body: &crate::ModelBody, plane: &Plane, face: u32) -> Result
 /// trims ([`exact_face_sections`]). `None` when it has none: a mesh body, or a face whose exact
 /// section the kernel cannot make or the sketch cannot hold, which [`section`] then cuts from the
 /// display mesh as before.
-fn exact_face_section(body: &crate::ModelBody, plane: &Plane, face: u32) -> Result<Option<Vec<LinkGeom>>> {
+pub(crate) fn exact_face_section(body: &crate::ModelBody, plane: &Plane, face: u32) -> Result<Option<Vec<LinkGeom>>> {
     Ok(exact_face_sections(body, plane, &[face])?.pop().flatten())
 }
 
@@ -6146,7 +6357,7 @@ fn exact_face_section(body: &crate::ModelBody, plane: &Plane, face: u32) -> Resu
 /// the plane holds a face's axis, else the kernel's section curves with the arcs of one circle
 /// joined. The body is sectioned once for all the faces that need the kernel's curves. A face
 /// whose exact section fails is `None`, never an error, so a link main drew is not refused.
-fn exact_face_sections(body: &crate::ModelBody, plane: &Plane, faces: &[u32]) -> Result<Vec<Option<Vec<LinkGeom>>>> {
+pub(crate) fn exact_face_sections(body: &crate::ModelBody, plane: &Plane, faces: &[u32]) -> Result<Vec<Option<Vec<LinkGeom>>>> {
     #[cfg(test)]
     if projection_cache_tests::FAIL_EXACT_SECTION.get() {
         return Ok(vec![None; faces.len()]);
@@ -8275,6 +8486,40 @@ mod projection_cache_tests {
         });
     }
 
+    /// #36558: what the name saved with a curve finds on a 10 mm cube now, for an edge and for the face
+    /// of a section. A piece of the top told apart by the front, which still bounds the top, is all of
+    /// it now that it is whole; one told apart by a face that is gone may be any part of it. The second
+    /// of two edges between the top and the side may be gone, and the one there now the first.
+    #[test]
+    fn a_saved_curves_name_finds_its_edge_or_face_by_the_faces_it_holds() {
+        let mut doc = Document::new("saved names");
+        doc.add_feature(box_feature(Vec3::ZERO, "10", "10", "10"), Some("Box")).unwrap();
+        let mut model = crate::Model::new();
+        model.evaluate(&doc);
+        let state = model.state();
+        let body = state.body("Body1").unwrap();
+        let face = |at: Vec3| crate::naming::exact_face_name_at_body(body, at).unwrap();
+        let [top, side, front] = [Vec3::new(5., 5., 10.), Vec3::new(10., 5., 5.), Vec3::new(5., 0., 5.)].map(face);
+        let edges = crate::naming::edge_name_index(body);
+        let edge = edges.names.iter().find(|name| name.contains(&top) && name.contains(&side)).unwrap();
+        let one = |name: &str| Some(NameNow::One(name.to_owned()));
+        for (kind, saved, now) in [
+            (LinkKind::Project, edge.clone(), one(edge)),
+            (LinkKind::Project, format!("{top}#[{front}]|{side}"), one(edge)),
+            (LinkKind::Project, format!("{top}#[F9:side]|{side}"), Some(NameNow::Pieces(vec![edge.clone()]))),
+            (LinkKind::Project, format!("{edge}~2"), Some(NameNow::Pieces(vec![edge.clone()]))),
+            (LinkKind::Project, format!("F9:top|{side}"), None),
+            (LinkKind::Intersect, top.clone(), one(&top)),
+            (LinkKind::Intersect, format!("{top}#[{front}]"), one(&top)),
+            (LinkKind::Intersect, "F9:top".to_owned(), None),
+        ] {
+            let mut sketch = Sketch::new();
+            let across = LinkGeom::Line(Vec2::new(0., 0.), Vec2::new(10., 0.));
+            let link = sketch.add_link(kind, LinkSource::Body { body: "Body1".into() }, &[across]).unwrap();
+            assert_eq!(saved_name_now(&state, sketch.link(&link).unwrap(), &saved), now, "{kind:?}: {saved}");
+        }
+    }
+
     #[test]
     fn section_fallback_note_survives_cache_and_reaches_link_refresh() {
         let mut doc = Document::new("section fallback warning");
@@ -8338,7 +8583,8 @@ mod projection_cache_tests {
             state.bodies.push(model);
             let src = LinkSource::Iso { body: "B".into(), at: Vec3::new(10., 0., 10.), dir: "v".into() };
             let iso =
-                resolve_uncached(&doc, &BTreeMap::new(), &state, &Plane::XY, LinkKind::Include, &src, None, &BTreeSet::new(), true, false).unwrap();
+                resolve_uncached(&doc, &BTreeMap::new(), &state, &Plane::XY, LinkKind::Include, &src, None, &BTreeSet::new(), true, false, false)
+                    .unwrap();
             // Angular parameter zero: the exact generator is (10,0,z), 0 ≤ z ≤ 20.
             assert_eq!(iso.wires.len(), 1);
             let wire = &iso.wires[0];
@@ -8967,6 +9213,7 @@ mod projection_cache_tests {
         let report = solidcraft_sketch::solve(&mut sk);
         let ends = solidcraft_sketch::loose_ends(&sk);
         state.sketches.push(std::sync::Arc::new(crate::SolvedSketch {
+            guessed_side_names: false,
             feature: 99,
             name: "Sketch3D".into(),
             plane: Plane::XY,

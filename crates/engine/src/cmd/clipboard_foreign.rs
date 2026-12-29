@@ -105,8 +105,9 @@ fn parameters(target: &mut Document, source: &Document, features: &[Feature], ma
                 .chain(sketch.wire_point_exprs());
             pending.extend(text_and_points.flat_map(|(_, e)| solidcraft_doc::expr::references(e)));
             for equation in &sketch.equations {
-                pending
-                    .extend(equation.list().into_iter().flat_map(|(_, e)| solidcraft_doc::expr::references(e)).filter(|n| n != equation.variable()));
+                for (what, e) in equation.list() {
+                    pending.extend(solidcraft_doc::expr::references(e).into_iter().filter(|n| !equation.hides(what, n)));
+                }
             }
             texts.extend(sketch.text_word_exprs().into_iter().flat_map(|e| solidcraft_doc::text_params::references(e)));
         }
@@ -179,6 +180,11 @@ fn parameters(target: &mut Document, source: &Document, features: &[Feature], ma
     Ok(())
 }
 
+/// The number in `(20) / 2`, where it has no unit.
+fn halved_number(e: &str) -> Option<&str> {
+    e.trim().strip_prefix('(')?.strip_suffix(") / 2").filter(|whole| solidcraft_doc::expr::is_bare_number(whole))
+}
+
 /// Length expression `e` with the design's `units` (`scale` mm) written into what it reads in them:
 /// a number added to a length, or a result with no unit. `values` are the parameters it reads.
 /// `None` where nothing is to be written, or the unit can't be (`max(w, 1)`).
@@ -186,8 +192,7 @@ pub(crate) fn length_with_unit(e: &str, units: &str, scale: f64, values: &BTreeM
     use solidcraft_doc::expr;
     // A radius saved from a bare diameter before #779, `(20) / 2`, opens as that diameter in
     // the design's units, so it follows them as the bare number did.
-    let halved = e.trim().strip_prefix('(').and_then(|rest| rest.strip_suffix(") / 2")).is_some_and(expr::is_bare_number);
-    if halved || expr::is_literal(e) {
+    if halved_number(e).is_some() || expr::is_literal(e) {
         return None;
     }
     let look = |name: &str| values.get(name).copied().ok_or_else(|| solidcraft_doc::DocError::Expr(format!("unknown parameter {name}")));
@@ -203,10 +208,54 @@ pub(crate) fn length_with_unit(e: &str, units: &str, scale: f64, values: &BTreeM
     (written.len() <= 4096).then_some(written)
 }
 
+/// A clearance hole copied into another design whose bolt is a text parameter or words expression
+/// of its own design (#36051) keeps the size it has there, written out: a parameter of that name
+/// in the other design is none of its. One that followed the bolt keeps the diameter it has now,
+/// without its allowance, as a hole that stops following does.
+pub(crate) fn freeze_bolt(source: &solidcraft_doc::Document, feature: &mut solidcraft_doc::Feature) {
+    let follows = solidcraft_doc::hole_bolt_follows(feature);
+    let nominal = source.hole_nominal(feature).ok();
+    let FeatureKind::Hole { clearance: Some(bolt), diameter, thread: None, .. } = &mut feature.kind else { return };
+    if solidcraft_doc::hole_clearance::is_written_size(&bolt.size) {
+        return;
+    }
+    let Some(size) =
+        source.hole_bolt_size(&bolt.size, &source.param_values().0).ok().and_then(|now| solidcraft_doc::hole_clearance::clearance_size_name(&now))
+    else {
+        return;
+    };
+    bolt.size = size;
+    bolt.table_diameter = None;
+    if let Some(nominal) = nominal.filter(|_| follows) {
+        *diameter = nominal;
+    }
+}
+
+/// The configuration cell `cell`, a length typed in a design in `units`, written with that unit in
+/// it, for [`Document::preserve_configuration_units`]; `values` are its row's parameter values.
+/// None where the text stays: it reads the same in every unit, or has no place for the unit.
+pub(super) fn cell_with_unit(cell: &str, units: &str, values: &BTreeMap<String, solidcraft_doc::expr::Value>) -> Option<String> {
+    use solidcraft_doc::expr;
+    let Some((expr::Kind::Length, scale)) = expr::unit_info(units.trim()) else { return None };
+    // A cell keeps its size, also one that holds an old file's radius (`length_with_unit`).
+    if let Some(whole) = halved_number(cell) {
+        return Some(format!("({} {}) / 2", whole.trim(), units.trim()));
+    }
+    let look = |name: &str| values.get(name).copied().ok_or_else(|| solidcraft_doc::DocError::Expr(format!("unknown parameter {name}")));
+    // `w / (n + 1)` with `n` a length: a unit after the whole would leave the 1 to the design's.
+    // `w * (n + 1)` with `n` a count: right in every unit, also when `n` is 0 now and 1 later.
+    let stays = if expr::eval_with(cell, &look).ok()?.unitless() {
+        expr::differs_between_design_units(cell, &look)
+    } else {
+        expr::eval_with_units_given(cell, &look).is_some()
+    };
+    if stays { None } else { length_with_unit(cell, units, scale, values) }
+}
+
 /// A length typed as a sum or a parameter with no unit (`w`, `1+1`) is read in its design's
 /// display units. Before such a feature meets other units, write the old `units` into it: its
-/// lengths, the points that place it, and a sketch's typed point and text places. `values` are
-/// the parameters it reads. A formula's `=` (`=w`, #4681) is read only at the start, so it stays
+/// lengths, the points that place it, and a sketch's typed point (2D and 3D) and text places.
+/// `values` are the parameters it reads. A formula's `=` (`=w`, #4681) is read only at the start, so it stays
 /// out of `(…)`. Replies whether anything was written.
 pub(super) fn keep_length_units(kind: &mut FeatureKind, units: &str, values: &BTreeMap<String, solidcraft_doc::expr::Value>) -> bool {
     use solidcraft_doc::expr::{self, Kind};
@@ -227,7 +276,21 @@ pub(super) fn keep_length_units(kind: &mut FeatureKind, units: &str, values: &BT
             changed = true;
         }
     }
+    // A clearance hole's record of the texts its length fields were given (#36051), rewritten as
+    // they are.
+    for e in kind.hole_record_texts_mut() {
+        if let Some(new) = rewritten(e) {
+            *e = new;
+            changed = true;
+        }
+    }
     let FeatureKind::Sketch { sketch, .. } = kind else { return changed };
+    for e in sketch.wire_point_exprs_mut() {
+        if let Some(new) = rewritten(e) {
+            *e = new;
+            changed = true;
+        }
+    }
     let points = sketch.points.iter_mut().filter_map(|p| p.exprs.as_deref_mut()).flat_map(|e| [&mut e.x, &mut e.y]);
     let texts = sketch.links.iter_mut().filter_map(|l| match &mut l.source {
         solidcraft_sketch::LinkSource::Text { exprs, .. } => Some([&mut exprs.x, &mut exprs.y, &mut exprs.height, &mut exprs.letter_spacing]),
@@ -240,6 +303,20 @@ pub(super) fn keep_length_units(kind: &mut FeatureKind, units: &str, values: &BT
         }
     }
     changed
+}
+
+/// [`keep_length_units`] for a feature that moves into another design. Its equation curves keep
+/// their size too: each is marked with the unit its plain numbers were typed in
+/// (`EquationCurve::units`), since a formula such as `h + x` cannot have the unit written into it.
+/// Changing a design's own units leaves its curves unmarked: there a plain number follows the
+/// unit (#9333).
+pub(super) fn keep_foreign_units(kind: &mut FeatureKind, units: &str, values: &BTreeMap<String, solidcraft_doc::expr::Value>) {
+    keep_length_units(kind, units, values);
+    if let FeatureKind::Sketch { sketch, .. } = kind {
+        for equation in &mut sketch.equations {
+            equation.units.get_or_insert_with(|| units.trim().to_string());
+        }
+    }
 }
 
 /// Rename the parameters (`mapped`, old to new) a sketch's patterns and text words name: their
@@ -339,10 +416,15 @@ pub(super) fn paste(s: &mut Session, p: &Value) -> Result<Value> {
         let mut taken: BTreeSet<_> = copy_parameter_names(&scratch.doc);
         let text_names: BTreeSet<_> = scratch.doc.text_params.iter().map(|p| p.name.clone()).collect();
         if let Some(added) = scratch.doc_mut().feature_mut(id) {
+            added.continuous_pipe_seat = feature.continuous_pipe_seat;
             // A copied Tab and Slot keeps its original's plate face history (#26957).
             added.plate_face_history = feature.plate_face_history;
+            // A copied Boundary Surface through a curve network names its face as its original does.
+            added.network_face_history = feature.network_face_history;
             // A copied Import keeps its original's closed-surface-model reading (#35269).
             added.closed_surface_models = feature.closed_surface_models;
+            // And its reading of units (#33773).
+            added.complex_unit_factors = feature.complex_unit_factors;
             // A pasted cut or join chooses anew which piece keeps a body's name (#29302).
             added.name_kept_by = solidcraft_doc::records_kept_piece(added).then(Vec::new);
             for name in &mut added.param_names {
@@ -366,11 +448,13 @@ pub(super) fn paste(s: &mut Session, p: &Value) -> Result<Value> {
     }
     parameters(scratch.doc_mut(), &copy.doc, &independent, &mut mapped)?;
     let source_values = copy.doc.param_values().0;
+    let mut notices = Vec::new();
     for original in &copy.features {
         let mut feature = original.clone();
         let transform = transforms.get(&original.id).ok_or_else(|| bad(CMD, "missing copied sketch transform"))?;
+        freeze_bolt(&copy.doc, &mut feature);
         if copy.doc.units != s.doc.units {
-            keep_length_units(&mut feature.kind, &copy.doc.units, &source_values);
+            keep_foreign_units(&mut feature.kind, &copy.doc.units, &source_values);
         }
         if let FeatureKind::Sketch { plane, sketch } = &mut feature.kind {
             let source = |id| transforms.get(&id).copied().unwrap_or(solidcraft_doc::IDENTITY);
@@ -385,7 +469,9 @@ pub(super) fn paste(s: &mut Session, p: &Value) -> Result<Value> {
         }
         feature.remap_clone(&ids, &names, &BTreeMap::new(), &mapped, None)?;
         if let FeatureKind::Sketch { plane, sketch } = &mut feature.kind {
-            reframe_wires(sketch, scratch.doc_mut(), transform, &world_shift)?;
+            let dropped = reframe_wires(sketch, scratch.doc_mut(), transform, &world_shift, HeldPlanes::new())?;
+            let pasted = names.get(&original.name).unwrap_or(&original.name);
+            notices.extend(dropped_notice(pasted, &original.name, &dropped));
             clone_sketch_word_and_pattern_expressions(sketch, &mapped);
             if !solidcraft_doc::is_identity(transform) {
                 super::clipboard::explicit_planes(plane);
@@ -406,12 +492,22 @@ pub(super) fn paste(s: &mut Session, p: &Value) -> Result<Value> {
     }
     scratch.selection = ids.values().map(|id| Sel::Feature { id: *id }).collect();
     s.accept_computed(scratch)?;
-    serde_json::to_value(PasteResult { pasted: made, errors: Vec::new(), notices: Vec::new(), param_warnings: Vec::new() })
-        .map_err(|e| bad(CMD, e.to_string()))
+    serde_json::to_value(PasteResult { pasted: made, errors: Vec::new(), notices, param_warnings: Vec::new() }).map_err(|e| bad(CMD, e.to_string()))
 }
 
-/// Move pasted 3D wires and their constraints in their own coordinate spaces.
-pub(super) fn reframe_wires(sketch: &mut solidcraft_sketch::Sketch, doc: &mut Document, transform: &Mat, world_shift: &Mat) -> Result<()> {
+/// The model planes the constraints of a pasted 3D sketch stay held to, by constraint: the plane, and
+/// how far the paste moves the wires from it along its normal.
+pub(super) type HeldPlanes = BTreeMap<String, (solidcraft_sketch::ModelPlane, f64)>;
+
+/// Move pasted 3D wires and their constraints in their own coordinate spaces. A constraint to a
+/// model plane stays when `held` has its plane. Returns the ids of the constraints it dropped.
+pub(super) fn reframe_wires(
+    sketch: &mut solidcraft_sketch::Sketch,
+    doc: &mut Document,
+    transform: &Mat,
+    world_shift: &Mat,
+    mut held: HeldPlanes,
+) -> Result<Vec<String>> {
     // 3D wires carry their own coordinate space, independently of the sketch plane.
     for wire in &mut sketch.wires {
         let matrix = if wire.space == solidcraft_sketch::WireSpace::Component { transform } else { world_shift };
@@ -428,6 +524,11 @@ pub(super) fn reframe_wires(sketch: &mut solidcraft_sketch::Sketch, doc: &mut Do
     // expression, and On Plane constraints turned into such distances, which need one.
     let mut shifted: Vec<(String, String)> = Vec::new();
     let mut to_param: Vec<(String, String)> = Vec::new();
+    let mut onto = |id: &str, matrix: &Mat, plane: &solidcraft_sketch::PlaneOf| match plane {
+        solidcraft_sketch::PlaneOf::Origin(o) => onto_plane(matrix, *o).map(|(to, flip, shift)| (solidcraft_sketch::PlaneOf::from(to), flip, shift)),
+        solidcraft_sketch::PlaneOf::Model(_) => held.remove(id).map(|(to, shift)| (solidcraft_sketch::PlaneOf::Model(Box::new(to)), false, shift)),
+    };
+    let before: Vec<String> = sketch.wire_constraints.iter().map(|c| c.id.clone()).collect();
     sketch.wire_constraints.retain_mut(|c| match &mut c.kind {
         solidcraft_sketch::WireConstraintKind::Fix { p, at, exprs } => {
             let m = matrix(&p.wire);
@@ -460,42 +561,47 @@ pub(super) fn reframe_wires(sketch: &mut solidcraft_sketch::Sketch, doc: &mut Do
         }
         // To an origin plane: the plane the paste turns it onto, the side it was on, and
         // the paste's shift along it (a point on the plane is then that far from it).
-        // One the paste turns onto no origin plane goes, and so does one held to a plane
-        // or face of the design it came from (#10616), which this design does not have.
+        // One the paste turns onto no origin plane goes. One held to a construction plane or a
+        // face (#10616) stays when that plane is there for the copy (`held`): not in another design.
         solidcraft_sketch::WireConstraintKind::ParallelToPlane { line, plane }
-        | solidcraft_sketch::WireConstraintKind::PerpendicularToPlane { line, plane } => {
-            match plane.origin_plane().and_then(|o| onto_plane(matrix(line), o)) {
-                Some((to, _, _)) => {
-                    *plane = to.into();
-                    true
-                }
-                None => false,
+        | solidcraft_sketch::WireConstraintKind::PerpendicularToPlane { line, plane } => match onto(&c.id, matrix(line), plane) {
+            Some((to, _, _)) => {
+                *plane = to;
+                true
             }
-        }
-        solidcraft_sketch::WireConstraintKind::TangentToPlane { curve, plane, .. } => {
-            match plane.origin_plane().and_then(|o| onto_plane(matrix(curve), o)) {
+            None => false,
+        },
+        solidcraft_sketch::WireConstraintKind::Symmetric { a, b, plane } => {
+            // One of them may be a 2D point, which is no wire: the plane goes with the 3D one.
+            let wire = if component.contains(&a.wire) { &a.wire } else { &b.wire };
+            match onto(&c.id, matrix(wire), plane) {
                 Some((to, _, shift)) if shift.abs() <= 1e-9 => {
-                    *plane = to.into();
+                    *plane = to;
                     true
                 }
                 _ => false,
             }
         }
-        solidcraft_sketch::WireConstraintKind::PlaneAngle { line, plane, reversed, .. } => {
-            match plane.origin_plane().and_then(|o| onto_plane(matrix(line), o)) {
-                Some((to, flip, _)) => {
-                    *plane = to.into();
-                    *reversed ^= flip;
-                    true
-                }
-                None => false,
+        solidcraft_sketch::WireConstraintKind::TangentToPlane { curve, plane, .. } => match onto(&c.id, matrix(curve), plane) {
+            Some((to, _, shift)) if shift.abs() <= 1e-9 => {
+                *plane = to;
+                true
             }
-        }
+            _ => false,
+        },
+        solidcraft_sketch::WireConstraintKind::PlaneAngle { line, plane, reversed, .. } => match onto(&c.id, matrix(line), plane) {
+            Some((to, flip, _)) => {
+                *plane = to;
+                *reversed ^= flip;
+                true
+            }
+            None => false,
+        },
         solidcraft_sketch::WireConstraintKind::PlaneDistance { p, plane, reversed, value } => {
-            match plane.origin_plane().and_then(|o| onto_plane(matrix(&p.wire), o)) {
+            match onto(&c.id, matrix(&p.wire), plane) {
                 // Turned only: the value (and the parameter that drives it) stays, the side turns.
                 Some((to, flip, shift)) if shift.abs() <= 1e-9 => {
-                    (*plane, *reversed) = (to.into(), *reversed ^ flip);
+                    (*plane, *reversed) = (to, *reversed ^ flip);
                     true
                 }
                 // Shifted: the signed distance along the new normal is the shift and the old
@@ -503,7 +609,7 @@ pub(super) fn reframe_wires(sketch: &mut solidcraft_sketch::Sketch, doc: &mut Do
                 Some((to, flip, shift)) => {
                     let side = if *reversed != flip { -1.0 } else { 1.0 };
                     let w = shift + side * *value;
-                    (*plane, *reversed, *value) = (to.into(), false, w);
+                    (*plane, *reversed, *value) = (to, false, w);
                     if let Some(name) = &c.param {
                         shifted.push((name.clone(), format!("{} mm {} ({{old}})", shift, if side < 0.0 { "-" } else { "+" })));
                     }
@@ -512,13 +618,13 @@ pub(super) fn reframe_wires(sketch: &mut solidcraft_sketch::Sketch, doc: &mut Do
                 None => false,
             }
         }
-        solidcraft_sketch::WireConstraintKind::OnPlane { p, plane } => match plane.origin_plane().and_then(|o| onto_plane(matrix(&p.wire), o)) {
+        solidcraft_sketch::WireConstraintKind::OnPlane { p, plane } => match onto(&c.id, matrix(&p.wire), plane) {
             Some((to, _, shift)) if shift.abs() <= 1e-9 => {
-                *plane = to.into();
+                *plane = to;
                 true
             }
             Some((to, _, shift)) => {
-                c.kind = solidcraft_sketch::WireConstraintKind::PlaneDistance { p: p.clone(), plane: to.into(), reversed: false, value: shift };
+                c.kind = solidcraft_sketch::WireConstraintKind::PlaneDistance { p: p.clone(), plane: to, reversed: false, value: shift };
                 to_param.push((c.id.clone(), format!("{shift} mm")));
                 true
             }
@@ -526,6 +632,8 @@ pub(super) fn reframe_wires(sketch: &mut solidcraft_sketch::Sketch, doc: &mut Do
         },
         _ => true,
     });
+    let kept: BTreeSet<&str> = sketch.wire_constraints.iter().map(|c| c.id.as_str()).collect();
+    let dropped = before.into_iter().filter(|id| !kept.contains(id.as_str())).collect();
     for (name, expr) in shifted {
         if let Some(param) = doc.params.iter_mut().find(|p| p.name == name) {
             param.expr = expr.replace("{old}", &param.expr);
@@ -537,7 +645,15 @@ pub(super) fn reframe_wires(sketch: &mut solidcraft_sketch::Sketch, doc: &mut Do
             c.param = Some(name);
         }
     }
-    Ok(())
+    Ok(dropped)
+}
+
+/// What a paste says of the 3D constraints of `sketch` that its copy `copy` does not have.
+pub(super) fn dropped_notice(copy: &str, sketch: &str, dropped: &[String]) -> Option<String> {
+    (!dropped.is_empty()).then(|| {
+        let list = super::clipboard::short_list(dropped);
+        format!("{copy} is without these 3D constraints of {sketch}, which can't hold where it was pasted: {list}")
+    })
 }
 
 /// The origin plane `matrix` turns `plane` onto, whether it turns the normal round (the plane's
