@@ -46,7 +46,9 @@
 //! behind its end plane there and crosses its own cap.
 //! Not upstream (#15263): turning planar sections carry their winding along the
 //! centroid travel and align their cyclic seams by exact curve evaluations before
-//! joining. Parallel sections with coherent winding retain their correspondence.
+//! joining. Seam comparisons carry one section onto the next by the same least rotation
+//! as closed-section matching, about their centroids. Parallel sections retain their
+//! comparison in space; matched sections retain their correspondence.
 //! Not upstream: [`PrimitiveCreation::create_skin_from_faces_traced`] takes how the skin
 //! leaves its end sections ([`SkinEnd`]); a free end is the skin as it always was, a square
 //! one is skinned by [`crate::sweep::skin_ends`], and a leave (an angle and a strength against
@@ -94,7 +96,8 @@ use crate::surface::surface::{
 };
 use crate::sweep::skin_ends::{
     end_tangents_of, leave_regular, leaves_of, open_end_tangents, skinned_surface_leaving,
-    skinned_surface_with_chord_ends, skinned_surface_with_end_tangents, SkinEnd, SkinStarts,
+    skinned_surface_with_chord_ends, skinned_surface_with_end_tangents, SectionMatch, SkinEnd,
+    SkinStarts,
 };
 use crate::sweep::skin_through_stack::{
     skinned_surfaces_through_stack, stack_skin_is_wrong, stack_skins_cross, LoftWalls, MappedSkin,
@@ -325,7 +328,16 @@ fn align_section_loop(
     edges: &mut Vec<crate::topology::EdgeId>,
     previous: &BSplineCurve,
     reverse: bool,
+    planes: Option<[(Point3, Vec3); 2]>,
 ) -> Result<()> {
+    // Only the comparison moves: the section curves and their provenance stay in space.
+    let comparison = if let Some([(before, from), (after, to)]) = planes {
+        let [_, x, y] = from.make_unit_ortho_vectors(None)?;
+        let u = crate::geom::plane_height::carry_section_axis(x, from, to);
+        Some((before, after, x, y, u, to.cross(u)))
+    } else {
+        None
+    };
     // A closed B-spline can hold an entire loop in one edge. Its knot parameters
     // are seam candidates too; every piece retains that edge's source.
     if composite.num_segments() == 1 {
@@ -413,6 +425,12 @@ fn align_section_loop(
             for t in [start, (start + end) * 0.5] {
                 let fraction = (t - domain.min()) / range;
                 let p = previous.evaluate_point(previous_domain.evaluate(fraction))?;
+                let p = if let Some((before, after, x, y, u, v)) = comparison {
+                    let d = p - before;
+                    after + u * d.dot(x) + v * d.dot(y)
+                } else {
+                    p
+                };
                 score += (joined.evaluate_point(t)? - p).length();
             }
         }
@@ -1095,12 +1113,13 @@ impl PrimitiveCreation {
     /// [`SkinEnd::Square`] end leaves square to its section's plane
     /// ([`crate::sweep::skin_ends::end_tangents_of`]), every loop of the section alike.
     ///
-    /// `starts.matched` says the sections come matched, wound and started alike (not upstream:
+    /// `starts.matched` says which sections come matched, wound and started alike (not upstream:
     /// [`crate::sweep::loft_sections::match_loft_section_runs`]): a section whose plane turns
     /// from the one before is then skinned as given, where otherwise it is turned round when it
     /// faces back from the step between the sections' centroids and its start moves to the
-    /// cyclic shift nearest the section before it (`align_section_loop`). Either would undo the
-    /// match's pairing: the match winds by the planes' normals, not by that step.
+    /// cyclic shift nearest with the planes laid over one another (`align_section_loop`). Either
+    /// would undo the caller's chosen correspondence. [`SectionMatch::Turns`] keeps such a
+    /// section alone, and starts the others as if they came unmatched.
     ///
     /// With `leave_out_lines` a wall within its distance of one straight line, which has no area,
     /// is left out, and the walls beside it are made (tangency-labs/solidcraft#32998). Its surface
@@ -1181,6 +1200,7 @@ impl PrimitiveCreation {
             section_radii.push(radius);
             let mut reverse = false;
             let mut align = false;
+            let mut alignment_planes = None;
             if let (Some((mut point, previous_normal)), Some((mut centroid, normal))) =
                 (previous_section, section)
             {
@@ -1217,12 +1237,15 @@ impl PrimitiveCreation {
                     after = normal.dot(direction);
                 }
                 reverse = (before < 0.0 && after > 0.0) || (before > 0.0 && after < 0.0);
-                // Preserve the caller's correspondence byte for byte on ordinary
-                // parallel sections. Turns need a new seam as well as winding.
-                align =
-                    reverse || !previous_normal.is_parallel_to(normal, crate::math::EFF_ZERO_DEG);
+                // Parallel sections keep their existing comparison, including a winding
+                // reversal. Turning planes compare with their centroids superposed.
+                let parallel = previous_normal.is_parallel_to(normal, crate::math::EFF_ZERO_DEG);
+                align = reverse || !parallel;
                 if reverse {
                     section = Some((centroid, -normal));
+                }
+                if !parallel {
+                    alignment_planes = section.map(|next| [(point, previous_normal), next]);
                 }
             }
             if i == 0 {
@@ -1240,8 +1263,15 @@ impl PrimitiveCreation {
             let mut current_circles = Vec::new();
             for (j, (mut composite, mut edges)) in composites.into_iter().enumerate() {
                 let circle = loop_circle_centre(&composite);
+                let round =
+                    circle.is_some() || previous_circles.get(j).is_some_and(Option::is_some);
                 // Matched sections are wound and started as the match pairs them: kept.
-                if align && !starts.matched {
+                let kept = match starts.matched {
+                    SectionMatch::Unmatched => false,
+                    SectionMatch::Turns => alignment_planes.is_some() && !reverse && !round,
+                    SectionMatch::All => true,
+                };
+                if align && !kept {
                     if let Some(previous) = previous_loops.get(j) {
                         align_section_loop(
                             a.kernel(brep)?,
@@ -1249,10 +1279,11 @@ impl PrimitiveCreation {
                             &mut edges,
                             previous,
                             reverse,
+                            alignment_planes,
                         )?;
                     }
                 } else if let (false, true, Some(centre), Some(Some(previous_centre))) = (
-                    starts.matched,
+                    starts.matched == SectionMatch::All,
                     starts.align_circle_seams,
                     circle,
                     previous_circles.get(j),

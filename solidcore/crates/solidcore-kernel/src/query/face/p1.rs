@@ -143,6 +143,110 @@ pub fn surface_comparison_extent(
     Ok((tol, region))
 }
 
+/// Not upstream (#36787): whether two faces lie on round walls that are one where the faces
+/// meet: [`Surface::is_one_wall_inside`] over the box both faces reach, within the tolerance
+/// the intersector meets the two faces with. Two walls whose axes lean apart by a hair part
+/// beyond any tolerance far along them, where only one of the faces goes. Walls standing end to
+/// end share a rim and no wall ([`Surface::axis_runs_farther_than`]). `false` throughout a
+/// boolean's second try with such walls apart (`Caches::leaning_walls_apart`).
+///
+/// # Errors
+///
+/// Those of the face tolerances and bounding boxes.
+pub fn faces_share_one_wall(
+    k: &Kernel,
+    brep: &Brep,
+    face: FaceId,
+    other: &Brep,
+    other_face: FaceId,
+) -> Result<bool> {
+    if k.caches.leaning_walls_apart.get() {
+        return Ok(false);
+    }
+    let (Some(a), Some(b)) = (fp2::surface(brep, face)?, fp2::surface(other, other_face)?) else {
+        return Ok(false);
+    };
+    let reach = xsect_tol_3d_from_zones(
+        k,
+        fp2::tolerance(brep, face)?,
+        fp2::tolerance(other, other_face)?,
+    );
+    let (box_a, box_b) = (
+        calculate_bounding_box(k, brep, face, false)?,
+        calculate_bounding_box(k, other, other_face, false)?,
+    );
+    Ok(walls_are_one(a, b, reach, &box_a, &box_b))
+}
+
+/// Not upstream (#36787): whether the surfaces of two faces with the boxes `box_a` and `box_b`
+/// (grown by the faces' tolerances, whose sum is `reach`) are one round wall where both boxes
+/// reach. Disjoint boxes share nothing, and walls standing end to end share a rim no thicker
+/// than `reach`, not a wall.
+pub(crate) fn walls_are_one(
+    a: &Surface,
+    b: &Surface,
+    reach: f64,
+    box_a: &Extent3d,
+    box_b: &Extent3d,
+) -> bool {
+    box_a.intersect(box_b).is_ok_and(|both| {
+        a.axis_runs_farther_than(2.0 * reach, &both) && a.is_one_wall_inside(b, reach, &both)
+    })
+}
+
+/// Not upstream (#36787): whether faces of two of `breps` share one round wall
+/// ([`faces_share_one_wall`]) that is not the same surface to within a thousandth of that
+/// tolerance: the walls a boolean's second try keeps apart.
+///
+/// # Errors
+///
+/// Those of the faces' surfaces, tolerances and bounding boxes.
+pub(crate) fn breps_share_a_leaning_wall(k: &Kernel, breps: &[&Brep]) -> Result<bool> {
+    struct Wall<'a> {
+        surface: &'a Surface,
+        tolerance: f64,
+        extent: Extent3d,
+    }
+    fn walls<'a>(k: &Kernel, brep: &'a Brep) -> Result<Vec<Wall<'a>>> {
+        let mut out = Vec::new();
+        for face in brep.faces().ids() {
+            let Some(surface) = fp2::surface(brep, face)? else {
+                continue;
+            };
+            if matches!(surface.kind(), SurfaceKind::Cone(_)) {
+                out.push(Wall {
+                    surface,
+                    tolerance: fp2::tolerance(brep, face)?,
+                    extent: calculate_bounding_box(k, brep, face, false)?,
+                });
+            }
+        }
+        Ok(out)
+    }
+    if k.caches.leaning_walls_apart.get() {
+        return Ok(false);
+    }
+    let one_and_leaning = |a: &Wall<'_>, b: &Wall<'_>| {
+        let reach = xsect_tol_3d_from_zones(k, a.tolerance, b.tolerance);
+        walls_are_one(a.surface, b.surface, reach, &a.extent, &b.extent)
+            && a.surface
+                .same_analytic_surface(b.surface, reach * 1e-3, &a.extent.union(&b.extent))
+                != Some(true)
+    };
+    let mut before: Vec<Wall<'_>> = Vec::new();
+    for brep in breps {
+        let own = walls(k, brep)?;
+        if own
+            .iter()
+            .any(|a| before.iter().any(|b| one_and_leaning(b, a)))
+        {
+            return Ok(true);
+        }
+        before.extend(own);
+    }
+    Ok(false)
+}
+
 /// Not upstream: whether the definitions show the surfaces of two faces to be different
 /// surfaces: two different analytic kinds ([`Surface::is_other_analytic_kind`]), two planes
 /// whose faces part by more than their tolerance band ([`planes_part`]), or two quadrics of
@@ -184,7 +288,8 @@ pub fn faces_on_other_surfaces(
         return Ok(false);
     }
     let (tol, region) = surface_comparison_extent(k, brep, face, other, other_face)?;
-    Ok(a.same_analytic_surface(b, tol, &region) == Some(false))
+    Ok(a.same_analytic_surface(b, tol, &region) == Some(false)
+        && !faces_share_one_wall(k, brep, face, other, other_face)?)
 }
 
 /// The most halvings of Bézier pieces while one edge's gap to a plane is enclosed
@@ -1011,6 +1116,33 @@ pub fn proved_bounding_box(
     let Some(Some(surface)) = probe(fp2::surface(b, f))? else {
         return Ok(None);
     };
+    let Some((domain, zone)) = proved_domain(k, b, f, scratch)? else {
+        return Ok(None);
+    };
+    let Some(Some(mut bx)) = probe(surface.certified_bounding_box(k, &domain))? else {
+        return Ok(None);
+    };
+    bx.expand_absolute(zone);
+    Ok(Some(bx))
+}
+
+/// The part of its surface's UV domain that holds curved face `f` of `b`, and how far from the
+/// surface over it a point within the face's tolerances can lie: R narrowed, and the zone
+/// tolerance, both as [`proved_bounding_box`] states them. `None` for a face on a plane, and when
+/// neither is known.
+///
+/// # Errors
+///
+/// Cancellation only.
+pub(super) fn proved_domain(
+    k: &Kernel,
+    b: &Brep,
+    f: FaceId,
+    scratch: &mut Option<Brep>,
+) -> Result<Option<(crate::geom::extent2d::Extent2d, f64)>> {
+    let Some(Some(surface)) = probe(fp2::surface(b, f))? else {
+        return Ok(None);
+    };
     if matches!(surface.kind(), SurfaceKind::Plane(_)) {
         // a plane has no certified box here; its loose box is its edges' already
         return Ok(None);
@@ -1058,9 +1190,6 @@ pub fn proved_bounding_box(
             }
         }
     }
-    let Some(Some(mut bx)) = probe(surface.certified_bounding_box(k, &domain))? else {
-        return Ok(None);
-    };
     // the largest tolerance of the face, its edges and vertices, on `b` and where the trims
     // were read (a trim made there can have raised its edge's tolerance to cover it)
     let mut tol: f64 = 0.0;
@@ -1090,8 +1219,7 @@ pub fn proved_bounding_box(
     }
     // twice it: the trims the intersections make on `b` later, which may differ from those
     // made on the copy by up to their own raise of that tolerance, are covered too
-    bx.expand_absolute(zone_tol3d(k, 2.0 * tol));
-    Ok(Some(bx))
+    Ok(Some((domain, zone_tol3d(k, 2.0 * tol))))
 }
 
 /// A box that holds every point of face `f` of `b` within the tolerances of the face, its edges
@@ -1125,6 +1253,53 @@ pub fn proved_face_box(
             x
         }));
     }
+    let Some(boundary) = plane_face_boundary(k, b, f, scratch)? else {
+        return Ok(None);
+    };
+    let mut held = Extent3d::new();
+    for &p in &boundary.vertices {
+        held.add_point(p);
+    }
+    for &(e, interval) in &boundary.edges {
+        let Some(Some(curve)) = probe(edge::curve(b, e))? else {
+            return Ok(None);
+        };
+        let Some(Some(x)) = probe(curve.certified_bounding_box(k, &interval))? else {
+            return Ok(None);
+        };
+        held = held.union(&x);
+    }
+    // a face with no vertex and no edge leaves the box as it began, inside out: no proof
+    if held.has_negative_volume() {
+        return Ok(None);
+    }
+    held.expand_absolute(boundary.zone);
+    Ok(Some(held))
+}
+
+/// What a face on a plane lies in the hull of ([`plane_face_boundary`]).
+pub(super) struct PlaneFaceBoundary {
+    /// Its vertices' points.
+    pub(super) vertices: Vec<Point3>,
+    /// Its edges, each with its interval, which lies in its curve's natural one.
+    pub(super) edges: Vec<(EdgeId, Extent1d)>,
+    /// How far from that hull a point within the face's tolerances can lie: the zone tolerance
+    /// of twice the largest tolerance of the face, its edges and its vertices.
+    pub(super) zone: f64,
+}
+
+/// The boundary of face `f` of `b`, which lies on a plane, as [`proved_face_box`] reads it (and
+/// `scratch` as it does). `None` when a step fails, or an edge has no curve or runs past it.
+///
+/// # Errors
+///
+/// A cancellation.
+pub(super) fn plane_face_boundary(
+    k: &Kernel,
+    b: &Brep,
+    f: FaceId,
+    scratch: &mut Option<Brep>,
+) -> Result<Option<PlaneFaceBoundary>> {
     // the face's trims as they are, or, where an edge use lacks one, on `scratch` (a copy
     // standing for `b`): a classification makes the missing ones, and a trim can raise its
     // edge's tolerance, which the box must cover
@@ -1148,7 +1323,7 @@ pub fn proved_face_box(
     let Some(mut tol) = probe(fp2::tolerance(b, f))? else {
         return Ok(None);
     };
-    let mut held = Extent3d::new();
+    let mut points = Vec::new();
     let Some(vertices) = probe(crate::query::face::p2::face_vertices(b, f, false, None))? else {
         return Ok(None);
     };
@@ -1156,7 +1331,7 @@ pub fn proved_face_box(
         let Some(p) = probe(vertex::point(b, v))? else {
             return Ok(None);
         };
-        held.add_point(p);
+        points.push(p);
         for on in [b, trims_on] {
             let Some(t) = probe(vertex::tolerance(on, v))? else {
                 return Ok(None);
@@ -1167,6 +1342,7 @@ pub fn proved_face_box(
     let Some(edges) = probe(topology_traverser::face_edges(b, f))? else {
         return Ok(None);
     };
+    let mut spans = Vec::new();
     for e in edges {
         let (Some(Some(curve)), Some(interval)) =
             (probe(edge::curve(b, e))?, probe(edge::interval(b, e))?)
@@ -1177,10 +1353,7 @@ pub fn proved_face_box(
         if !interval.is_contained_by(&curve.natural_interval(), 0.0) {
             return Ok(None);
         }
-        let Some(Some(x)) = probe(curve.certified_bounding_box(k, &interval))? else {
-            return Ok(None);
-        };
-        held = held.union(&x);
+        spans.push((e, interval));
         for on in [b, trims_on] {
             let Some(t) = probe(edge::tolerance(on, e))? else {
                 return Ok(None);
@@ -1188,12 +1361,11 @@ pub fn proved_face_box(
             tol = tol.max(t);
         }
     }
-    // a face with no vertex and no edge leaves the box as it began, inside out: no proof
-    if held.has_negative_volume() {
-        return Ok(None);
-    }
-    held.expand_absolute(zone_tol3d(k, 2.0 * tol));
-    Ok(Some(held))
+    Ok(Some(PlaneFaceBoundary {
+        vertices: points,
+        edges: spans,
+        zone: zone_tol3d(k, 2.0 * tol),
+    }))
 }
 
 /// Not upstream: a box of face `f`'s UV parameters that provably holds the face, or `None`
@@ -1733,11 +1905,13 @@ fn point_3d_classify_edit_cached(
     opts: Point3dClassifyOptions<'_>,
     point_cache: Option<&super::p2::FacePointCache>,
 ) -> Result<Option<Point2>> {
+    let point_cache = point_cache.filter(|c| c.face() == f);
     // HANG-29: refuse coordinates the point classification cannot handle
     // (nothing below is read before it but the face's domain, whose lookup fails first)
     fp2::uv_domain(&b, f)?;
     if !point_cache.is_some_and(|c| c.coords_verified_fresh(&b)) {
-        crate::query::face::p3::check_face_coordinates(k, &b, f, OP_POINT)?;
+        let boundary = point_cache.is_some_and(|c| c.boundary_coords_verified(&b));
+        crate::query::face::p3::check_face_coordinates_checked(k, &b, f, boundary, OP_POINT)?;
     }
     point_3d_classify_with(
         k,
@@ -1981,15 +2155,33 @@ pub fn point_inside_face(
     point: Point3,
     tolerance: f64,
 ) -> Result<bool> {
+    point_inside_face_edit(k, b.into(), f, point, tolerance)
+}
+
+/// [`point_inside_face`] on a B-rep lent as a [`BrepEdit`] (not upstream): it is written only where
+/// the classification makes a lazy edit ([`point_3d_classify_edit`]).
+///
+/// # Errors
+///
+/// Those of [`point_3d_classify_edit`].
+pub fn point_inside_face_edit(
+    k: &Kernel,
+    mut b: BrepEdit<'_>,
+    f: FaceId,
+    point: Point3,
+    tolerance: f64,
+) -> Result<bool> {
     let mut pc = PointClassification::new(zone_tol3d(k, tolerance));
     let opts = Point3dClassifyOptions::default();
-    let Some(uv) = point_3d_classify_at(k, b, f, point, tolerance, true, &mut pc, opts)? else {
+    let Some(uv) =
+        point_3d_classify_edit(k, b.reborrow(), f, point, tolerance, true, &mut pc, opts)?
+    else {
         return Ok(false);
     };
     if pc.point_class() != PointClassType::Face {
         return Ok(false);
     }
-    let surface = fp2::surface(b, f)?
+    let surface = fp2::surface(&b, f)?
         .ok_or_else(|| SolidError::invalid_input(OP_POINT, "face without surface"))?;
     let Some(nearest) = ignored(surface.evaluate_point(k, uv))? else {
         return Ok(false);
