@@ -904,3 +904,42 @@ fn a_circle_the_links_take_across_a_level_line_is_not_reported() {
         assert_eq!(bore.turn(&sk), (1.0, -1.0), "({x}, {y})");
     }
 }
+
+/// #42500: the walks spend one allowance, the second what the first left. With just enough solves they
+/// arrive as with all of them; with one less they give up and leave the sketch as given. Work that is
+/// used up stops them too, but not before the solves a walk that arrives takes.
+#[test]
+fn the_walks_after_a_link_move_stop_at_their_allowance() {
+    use crate::solver::{LinkAllowance, walk_links_within};
+    let (line, link, _) = tangent_on_circle(0.0);
+    let mut line_moved = line.clone();
+    line_moved.update_link(&link, &[LinkGeom::Circle(Vec2::new(0.0, 100.0), 3.0)]).unwrap();
+    // The first walk stops at the level line the circle crosses; the second one arrives.
+    let bore = bore();
+    let mut both = bore.sk.clone();
+    let (end, ..) = circle_on_a_level_line(&mut both);
+    let mut both_moved = both.clone();
+    bore.moved(&mut both_moved, 0.0, 1000.0);
+    both_moved.update_link(&end, &[LinkGeom::Point(Vec2::new(170.0, -20.0))]).unwrap();
+    let full = LinkAllowance::FULL;
+    for (stored, given) in [(line, line_moved), (both, both_moved)] {
+        let walk = |mut left: LinkAllowance| {
+            let mut sk = given.clone();
+            let arrived = walk_links_within(&mut sk, &stored, &stored.driving_values(), Analysis::StatusOnly, &mut left).is_some();
+            (sk, arrived, left)
+        };
+        let (free, arrived, left) = walk(full);
+        let used = full.solves - left.solves;
+        assert!(arrived && used > 5 && left.work > 0 && left.work < full.work, "{used} {left:?}");
+        let (enough, arrived, left) = walk(LinkAllowance { solves: used, ..full });
+        assert_eq!((enough, arrived, left.solves), (free.clone(), true, 0));
+        let (short, arrived, _) = walk(LinkAllowance { solves: used - 1, ..full });
+        assert_eq!((short, arrived), (given.clone(), false));
+        // No work left from the start: 60 solves are still there.
+        assert!(used < 60);
+        let (large, arrived, _) = walk(LinkAllowance { work: 0, ..full });
+        assert_eq!((large, arrived), (free, true));
+        let (spent, arrived, _) = walk(LinkAllowance { work: 0, solves: full.solves - 60 + used - 1 });
+        assert_eq!((spent, arrived), (given.clone(), false));
+    }
+}

@@ -83,6 +83,21 @@ fn an_unknown_change_opens_with_a_warning_and_stays_on_the_file() {
     assert_eq!(Document::from_json(&opened.to_json()).unwrap(), opened);
 }
 
+/// A file that names a change this build doesn't know, but not the one that made tangents exact,
+/// is marked as saved before that one (#39671); one that names both is not. The file is of the
+/// format that change became part of: a later one has it without naming it.
+#[test]
+fn a_file_with_an_unknown_change_still_says_its_tangents_were_estimated() {
+    let mut file = saved(&design());
+    file["format"] = json!(format_string(106));
+    for (named, estimated) in [(json!(["a-later-change"]), true), (json!(["a-later-change", crate::format::TANGENTS_EXACT]), false)] {
+        file["format_pending"] = named;
+        let opened = Document::from_json(&file.to_string()).unwrap();
+        assert!(opened.newer_file.is_some());
+        assert_eq!(opened.tangents_estimated, estimated, "{}", file["format_pending"]);
+    }
+}
+
 /// The file, with a feature of a kind this build doesn't have between the sketch and the pad.
 fn with_unknown_feature() -> Value {
     let mut file = saved(&design());
