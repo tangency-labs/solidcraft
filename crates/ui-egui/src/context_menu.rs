@@ -1516,10 +1516,11 @@ fn to_sheet_rows(app: &SolveApp, view: u64, copy: bool) -> Vec<Item> {
         .iter()
         .map(|sheet| {
             let (view, to) = (encode(view), encode(sheet.id));
+            let name = crate::i18n::tr_sheet_name(&sheet.name);
             let mut row = if copy {
-                cmd(app, COPY_TO_SHEET, &sheet.name).with(json!({"view": view, "sheet": to, "with_linked": true}))
+                cmd(app, COPY_TO_SHEET, &name).with(json!({"view": view, "sheet": to, "with_linked": true}))
             } else {
-                cmd(app, MOVE_TO_SHEET, &sheet.name).with(json!({"view": view, "sheet": to, "break_alignment": true}))
+                cmd(app, MOVE_TO_SHEET, &name).with(json!({"view": view, "sheet": to, "break_alignment": true}))
             };
             row.icon = "".into();
             row.off_because((!copy && sheet.id == on).then(|| here.clone()))
@@ -1539,7 +1540,7 @@ pub(crate) fn to_sheet(app: &mut SolveApp, id: &str, p: Value) {
         .session
         .drawing("drawing.inspect")
         .ok()
-        .and_then(|drawing| drawing.sheets.iter().find(|record| Some(record.id) == sheet).map(|record| record.name.clone()))
+        .and_then(|drawing| drawing.sheets.iter().find(|record| Some(record.id) == sheet).map(|record| crate::i18n::tr_sheet_name(&record.name)))
         .unwrap_or_default();
     let outside = out["outside"].as_array().map_or(0, Vec::len);
     let message = if outside > 0 {
@@ -2747,6 +2748,14 @@ fn component_items(app: &SolveApp, id: u64, occurrence: Option<u64>) -> Vec<Item
     } else if id != 0 {
         // Offered even when the component can't go, greyed out with the reason (#18623).
         own.push(act("ui.extractComponent", "Extract to File…", "export").with(json!({"component": id})).off_because(extract_refusal(app, id)));
+        // With components inside it, the link can keep them here too (#30404).
+        if doc.occurrences.iter().any(|o| o.parent == id) {
+            own.push(
+                act("ui.extractComponentKeep", "ui.extract_component_keep", "export")
+                    .with(json!({"component": id}))
+                    .off_because(extract_refusal(app, id)),
+            );
+        }
         // The part file of a Linked design (`.scprt`), offered only at the top of the design.
         if doc.components.iter().any(|c| c.id == id && c.parent == 0) {
             own.push(act("ui.savePartFile", "Save as Part File…", "export").with(json!({"component": id})).off_because(extract_refusal(app, id)));
@@ -2779,7 +2788,9 @@ fn component_items(app: &SolveApp, id: u64, occurrence: Option<u64>) -> Vec<Item
     own.push(Item::sep());
     own.push(act("ui.rename", "Rename", "rename").key("F2").with(json!({ "component": id })));
     own.push(act("ui.properties", "Properties", "measure").with(json!({ "component": id })));
-    if id == 0 {
+    if id != 0 {
+        own.push(act("ui.partProperties", "ui.part_properties", "settings").with(json!({ "component": id })));
+    } else {
         own.push(act("ui.designProperties", "Design Properties", "settings"));
     }
     v.push(group(if id == 0 { "Design" } else { "Component" }, "component", own));
