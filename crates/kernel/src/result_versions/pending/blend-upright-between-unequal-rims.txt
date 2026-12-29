@@ -1,0 +1,1 @@
+blend: an upright round matching the larger of two rim rounds meets a sphere at one end and a torus at the other (#40430)
