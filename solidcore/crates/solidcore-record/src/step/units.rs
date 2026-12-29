@@ -53,7 +53,7 @@ pub struct Context {
 }
 
 /// The factor of an SI prefix (`$` or an unknown prefix: 1).
-fn si_prefix(p: Option<&Param>) -> f64 {
+pub(super) fn si_prefix(p: Option<&Param>) -> f64 {
     match p.and_then(Param::as_enum) {
         Some("EXA") => 1e18,
         Some("PETA") => 1e15,

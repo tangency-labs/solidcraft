@@ -776,3 +776,119 @@ fn damaged_pmi_records_never_panic() {
         assert!(!read.not_read.is_empty(), "values {i}");
     }
 }
+
+/// A table's own list, not the order of its definitions or their numbers, orders its rows.
+#[test]
+fn step_table_sources_follow_reordered_and_missing_rows_without_rebinding() {
+    let source = "#21=DESCRIPTIVE_REPRESENTATION_ITEM('','Deburr');
+#22=DESCRIPTIVE_REPRESENTATION_ITEM('','Inspect');
+#31=ROW_REPRESENTATION_ITEM('',(#21));
+#32=(COMPOUND_REPRESENTATION_ITEM((#22))REPRESENTATION_ITEM('')ROW_REPRESENTATION_ITEM());
+#33=TBRPIT('Instructions',LIST_REPRESENTATION_ITEM((#31,#32)));
+#34=REPRESENTATION_ITEM_RELATIONSHIP('use','',#32,#21);";
+    let read = |s: &str| step_read_pmi(&format!("ISO-10303-21;DATA;{s}ENDSEC;END-ISO-10303-21;"), &[]).unwrap().table_sources;
+    let original = read(source);
+    let backwards = source.lines().rev().collect::<Vec<_>>().join("\n");
+    assert_eq!(original, read(&backwards));
+    let moved = read(&source.replace("#31,#32", "#32,#31"));
+    let table = moved.iter().find(|r| r.id == 33).unwrap();
+    assert_eq!(table.links.iter().map(|l| l.target).collect::<Vec<_>>(), [Some(32), Some(31)]);
+    assert_eq!(moved.iter().find(|r| r.id == 32).unwrap().referenced_by, [33, 34]);
+    let missing = read(&source.replace("#32=(", "#35=("));
+    let slot = &missing.iter().find(|r| r.id == 33).unwrap().links[1];
+    assert_eq!((slot.target, slot.problem), (Some(32), Some("missing_record")));
+    assert!(!missing.iter().any(|r| r.id == 35));
+    assert_eq!(missing.iter().find(|r| r.id == 34).unwrap().links[0].problem, Some("missing_record"));
+    assert!(read("#310=ANNOTATION_OCCURRENCE('10 mm +/-0.1',(),$);").is_empty());
+    assert!(edited(&[]).table_sources.is_empty());
+}
+
+#[test]
+fn step_table_sources_report_bad_links_and_units_and_limit_shared_lists() {
+    let read = |data: &str| step_read_pmi(&format!("ISO-10303-21;DATA;{data}ENDSEC;END-ISO-10303-21;"), &[]).unwrap();
+    let result = read(
+        "
+#1=TABLE_REPRESENTATION_ITEM('A',LIST_REPRESENTATION_ITEM((#1,#2,#3,#4,$,#5)));
+#2=ROW_VALUE('',());
+#3=ROW_REPRESENTATION_ITEM('',(#7));
+#3=ROW_REPRESENTATION_ITEM('',(#8));
+#5=ROW_REPRESENTATION_ITEM('',(#6,#7,#8,#9,#15,#16,#18));
+#6=MEASURE_REPRESENTATION_ITEM('upper limit',LENGTH_MEASURE(1.),#10);
+#7=MEASURE_REPRESENTATION_ITEM('lower limit',LENGTH_MEASURE(1.E400),#11);
+#8=MEASURE_REPRESENTATION_ITEM('lower limit',LENGTH_MEASURE(2.),#12);
+#9=MEASURE_REPRESENTATION_ITEM('lower limit',LENGTH_MEASURE(0.01),#11);
+#10=(NAMED_UNIT(*)PLANE_ANGLE_UNIT()SI_UNIT($,.RADIAN.));
+#11=(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT($,.METRE.));
+#13=(CONVERSION_BASED_UNIT('inch',#14)LENGTH_UNIT()NAMED_UNIT(*));
+#14=LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE(0.0254),#11);
+#15=MEASURE_REPRESENTATION_ITEM('lower limit',LENGTH_MEASURE(1.),#13);
+#16=MEASURE_REPRESENTATION_ITEM('upper limit',LENGTH_MEASURE(2.),#17);
+#17=(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.)SI_UNIT($,.METRE.));
+#18=MEASURE_REPRESENTATION_ITEM('upper limit',LENGTH_MEASURE(3.),#19);
+#19=(CONVERSION_BASED_UNIT('inch',#5)LENGTH_UNIT()NAMED_UNIT(*));",
+    );
+    let at = |id| result.table_sources.iter().find(|r| r.id == id).unwrap();
+    assert!(at(1).referenced_by.is_empty());
+    assert_eq!(
+        at(1).links.iter().map(|l| l.problem).collect::<Vec<_>>(),
+        [Some("self_reference"), Some("unexpected_kind"), Some("duplicate_id"), Some("missing_record"), Some("missing_reference"), None,]
+    );
+    assert_eq!(at(6).problem, Some("unsupported_unit"));
+    assert_eq!(at(7).problem, Some("invalid_measure"));
+    assert_eq!(at(8).links[0].problem, Some("missing_record"));
+    for id in 6..=8 {
+        assert!(at(id).measure.is_none());
+    }
+    let m = at(9).measure.as_ref().unwrap();
+    assert_eq!((m.value, m.unit.as_str()), (0.01, "METRE"));
+    let inch = at(15).measure.as_ref().unwrap();
+    assert_eq!((inch.value, inch.unit.as_str(), inch.unit_id), (1., "inch", 13));
+    assert_eq!(at(15).links[1].target, Some(14));
+    assert_eq!(at(16).problem, Some("ambiguous_unit"));
+    assert_eq!(at(18).problem, Some("invalid_conversion"));
+    assert!(at(16).measure.is_none() && at(18).measure.is_none());
+    let many = "#2,  ".repeat(16_384);
+    let limited = read(&format!("#1=TABLE_REPRESENTATION_ITEM('A',LIST_REPRESENTATION_ITEM(({many}#2)));#2=ROW_REPRESENTATION_ITEM('',(#3));"));
+    assert!(limited.table_sources.is_empty());
+    assert!(limited.not_read.iter().any(|s| s.contains("table sources exceed")));
+}
+
+#[test]
+fn step_table_sources_keep_set_members_and_ordered_uses_distinct() {
+    let source = "ISO-10303-21;DATA;
+#1=TABLE_REPRESENTATION_ITEM('Notes',SET_REPRESENTATION_ITEM((#2,#3)));
+#2=ROW_REPRESENTATION_ITEM('',(#4));
+#3=ROW_REPRESENTATION_ITEM('',(#5));
+#4=DESCRIPTIVE_REPRESENTATION_ITEM('','Inspect');
+#5=DESCRIPTIVE_REPRESENTATION_ITEM('','Deburr');
+#6=ITEM_IDENTIFIED_REPRESENTATION_USAGE('front','',#7,#8,LIST_REPRESENTATION_ITEM((#3,#2)));
+#7=PROPERTY_DEFINITION('notes','',#9);
+#8=REPRESENTATION('front',(#2,#3),#10);
+#11=TABLE_REPRESENTATION_ITEM('Repeated',SET_REPRESENTATION_ITEM((#2,#2)));
+#12=(COMPOUND_REPRESENTATION_ITEM((#2))REPRESENTATION_ITEM('')ROW_REPRESENTATION_ITEM()TABLE_REPRESENTATION_ITEM());
+#13=TABLE_REPRESENTATION_ITEM('Cycle',LIST_REPRESENTATION_ITEM((#14)));
+#14=ROW_REPRESENTATION_ITEM('',(#13));
+ENDSEC;END-ISO-10303-21;";
+    let read = step_read_pmi(source, &[]).unwrap();
+    let at = |id| read.table_sources.iter().find(|r| r.id == id).unwrap();
+    assert_eq!(at(1).ordered, Some(false));
+    assert_eq!(at(6).ordered, Some(true));
+    assert_eq!(at(6).links.iter().filter(|l| l.role == "identified_item").map(|l| l.target).collect::<Vec<_>>(), [Some(3), Some(2)]);
+    assert_eq!(at(2).referenced_by, [1, 6, 11]);
+    assert_eq!(at(11).problem, Some("repeated_set_member"));
+    assert_eq!(at(12).problem, Some("ambiguous_kind"));
+    assert!(at(12).links.is_empty());
+    assert_eq!(at(13).referenced_by, [14]);
+    assert_eq!(at(14).referenced_by, [13]);
+}
+
+#[test]
+fn step_table_sources_discard_the_whole_list_on_record_or_text_overflow() {
+    let records = (1..=4097).map(|id| format!("#{id}=TABLE_REPRESENTATION_ITEM('',());")).collect::<Vec<_>>().join("\n");
+    let long = format!("#1=STRUCTURED_TEXT_REPRESENTATION('',(#2),#3);#2=DESCRIPTIVE_REPRESENTATION_ITEM('','{}');", "x".repeat((1 << 20) + 1));
+    for data in [records, long] {
+        let read = step_read_pmi(&format!("ISO-10303-21;DATA;{data}ENDSEC;END-ISO-10303-21;"), &[]).unwrap();
+        assert!(read.table_sources.is_empty());
+        assert!(read.not_read.iter().any(|s| s.contains("table sources exceed")));
+    }
+}

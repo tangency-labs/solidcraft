@@ -279,6 +279,8 @@ pub use solidcraft_kernel_api::op_values::{
 pub use solidcraft_kernel_api::op_values::{CurveSide, OffsetToward};
 /// The record's planar region boundaries and their history, as solidcore's adapter names them.
 pub use solidcraft_kernel_api::record::{BoundaryLoop, InputBoundary, RegionWithHistory};
+/// Source records of a STEP table, including in builds without a reader.
+pub use solidcraft_kernel_api::step_export::TableSource;
 pub use solidcraft_kernel_api::validation::{Recorded, Validation};
 pub use solidcraft_kernel_api::watch;
 /// kernel-api's value types the application names at the root, in every build: the same items the

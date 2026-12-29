@@ -88,7 +88,11 @@ pub fn step_read_pmi(text: &str, bodies: &[ImportedBody]) -> Result<ReadPmi> {
             datum_ids.dimensions.push(id);
         }
     }
-    Ok(ReadPmi { pmi, datum_ids, not_read })
+    let table_sources = solidcore_record::step::tables::read(&ex).unwrap_or_else(|why| {
+        not_read.push(why.to_owned());
+        Vec::new()
+    });
+    Ok(ReadPmi { pmi, datum_ids, table_sources, not_read })
 }
 
 fn item_words(item: &PmiItem) -> String {
