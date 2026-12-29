@@ -4465,10 +4465,20 @@ fn assemble(sk: &Sketch, islands: &[Arc<Island>]) -> Vec<Profile> {
         .collect();
     let index: std::collections::HashMap<&str, usize> = sk.curves.iter().enumerate().map(|(i, c)| (c.id.as_str(), i)).collect();
     let first_curve = |p: &Profile| p.outer_curves.iter().filter_map(|id| index.get(id.as_str()).copied()).min().unwrap_or(usize::MAX);
-    let mut keyed: Vec<(usize, Profile)> = out.into_iter().map(|p| (first_curve(&p), p)).collect();
-    keyed.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.area.total_cmp(&a.1.area)));
+    let mut keyed: Vec<((usize, f64), Profile)> = out.into_iter().map(|p| ((first_curve(&p), listing_area(&p.region)), p)).collect();
+    keyed.sort_by(|(a, _), (b, _)| a.0.cmp(&b.0).then(b.1.total_cmp(&a.1)));
     let out: Vec<Profile> = keyed.into_iter().map(|x| x.1).collect();
     out
+}
+
+/// The area profiles on the same first curve are listed by, largest first: summed about the
+/// sketch's origin, as every area was up to 0.61. Older designs save a picked profile by its number
+/// in this list, and of two halves of equal size, as a circle's on a line through its centre, only
+/// the rounding of these sums says which comes first. [`Profile::area`], summed about the loop's
+/// own start, rounds otherwise and would give the number to the other half (#16276).
+fn listing_area(region: &Region2) -> f64 {
+    let about_origin = |l: &Loop2| l.segs.iter().map(Seg2::area_term).sum::<f64>().abs();
+    about_origin(&region.outer) - region.holes.iter().map(about_origin).sum::<f64>()
 }
 
 #[cfg(test)]
@@ -6978,7 +6988,7 @@ mod tests {
         let index: std::collections::HashMap<&str, usize> = sk.curves.iter().enumerate().map(|(i, c)| (c.id.as_str(), i)).collect();
         let first_curve = |p: &Profile| p.outer_curves.iter().filter_map(|id| index.get(id.as_str()).copied()).min().unwrap_or(usize::MAX);
         let mut keyed: Vec<(usize, Profile)> = out.into_iter().map(|p| (first_curve(&p), p)).collect();
-        keyed.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.area.total_cmp(&a.1.area)));
+        keyed.sort_by(|a, b| a.0.cmp(&b.0).then(listing_area(&b.1.region).total_cmp(&listing_area(&a.1.region))));
         keyed.into_iter().map(|x| x.1).collect()
     }
 
@@ -7267,6 +7277,21 @@ mod tests {
         // circular hole), and merged 10x5 rectangle.
         assert_eq!(got_mixed.len(), 4);
         assert_eq!(got_mixed.iter().filter(|r| r.holes.len() == 1).count(), 3);
+    }
+
+    /// A circle on the middle of a face's lower side makes two halves of the same size there, inside
+    /// the face and below it. Which one is the second profile is what a design saved before 0.62
+    /// means by its number: the half inside the face (#16276), whose slot it cuts.
+    #[test]
+    fn equal_halves_keep_the_numbers_older_designs_saved() {
+        let sk: Sketch = serde_json::from_str(r#"{"constraints":[],"counters":{"c":1,"j":1,"k":3,"l":4,"p":5},"curves":[{"a":1,"b":2,"construction":false,"id":"l1","type":"line"},{"a":1,"b":3,"construction":false,"id":"l2","type":"line"},{"a":2,"b":4,"construction":false,"id":"l3","type":"line"},{"a":3,"b":4,"construction":false,"id":"l4","type":"line"},{"c":6,"construction":false,"id":"c1","r":1.25,"type":"circle"}],"points":[{"fixed":true,"id":"origin","pos":[0.0,0.0]},{"fixed":true,"id":"p1","pos":[7.100000000000528,2.0]},{"fixed":true,"id":"p2","pos":[7.100000000000528,10.0]},{"fixed":true,"id":"p3","pos":[-6.949999999996385,2.0]},{"fixed":true,"id":"p4","pos":[-6.949999999996385,10.0]},{"fixed":false,"id":"p5","pos":[0.07500000000207141,2.0]},{"fixed":false,"id":"c1.center","pos":[0.07500000000207141,2.0]}]}"#).unwrap();
+        let profiles = find_profiles(&sk);
+        assert_eq!(profiles.len(), 3);
+        let half = 0.5 * PI * 1.25 * 1.25;
+        assert!(profiles[1..].iter().all(|p| (p.area - half).abs() < 1e-9 && p.outer_curves == ["l2", "c1"]));
+        let up = 4.0 * 1.25 / (3.0 * PI);
+        assert!((profiles[1].centroid.y - (2.0 + up)).abs() < 1e-3, "{:?}", profiles[1].centroid);
+        assert!((profiles[2].centroid.y - (2.0 - up)).abs() < 1e-3, "{:?}", profiles[2].centroid);
     }
 
     /// A circle drawn twice at one place is one region far from the origin too (#5543): the two
