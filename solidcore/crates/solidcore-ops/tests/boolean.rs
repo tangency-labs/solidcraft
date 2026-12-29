@@ -27443,3 +27443,38 @@ fn a_hole_ending_a_hair_before_a_bore_s_wall_ends_keeps_its_rim_once() {
         assert!(distance <= 1e-9, "{at:?} is {distance:e} off the result");
     }
 }
+
+/// solidcraft#11296: a box joined to the sheet that is one of its walls, 30 x 20, lost that wall
+/// where the sheet faced into the box, and came out open: whether a union kept the wall depended
+/// on which way the sheet faced. The box is 30 x 11 x 20 = 6600 mm³ with a skin of
+/// 2 * (30 * 11 + 30 * 20 + 11 * 20) = 2300 mm², whichever way the sheet faces, on either side of
+/// it, in either order.
+#[test]
+fn a_box_joined_to_the_sheet_it_stands_on_keeps_that_wall_whichever_way_the_sheet_faces() {
+    all_fixes();
+    let line = |z: f64| RecordCurve::Spline {
+        knots: vec![0.0, 0.0, 1.0, 1.0],
+        points: vec![[0.0, 0.0, z], [30.0, 0.0, z]],
+    };
+    for turned in [false, true] {
+        let (low, high) = if turned { (20.0, 0.0) } else { (0.0, 20.0) };
+        let record = solidcore_ops::surface::ruled(&line(low), &line(high), false).unwrap();
+        for y in [0.0, -11.0] {
+            for sheet_first in [true, false] {
+                let case = format!("turned {turned}, box from y = {y}, sheet first {sheet_first}");
+                let sheet = Body::from_record(&record, true).unwrap().0;
+                let block = make_box([0.0, y, 0.0], [30.0, 11.0, 20.0]).unwrap();
+                let (a, b) = if sheet_first {
+                    (sheet, block)
+                } else {
+                    (block, sheet)
+                };
+                let joined = boolean(a, b, BooleanOp::Union).unwrap().unwrap();
+                assert!(joined.is_manifold_solid().unwrap(), "{case}");
+                assert!(near(volume(&joined), 6600.0), "{case}: {}", volume(&joined));
+                let area = joined.area(1e-8).unwrap();
+                assert!(near(area, 2300.0), "{case}: {area}");
+            }
+        }
+    }
+}
