@@ -256,6 +256,32 @@ pub fn with_images(
     Ok(out)
 }
 
+/// The `turns` of some controls, each about its direction by its length, with those of their copies: as
+/// in [`with_images`] the copy that turns takes the others along. A mirror turns the other way about
+/// the direction's image.
+pub(crate) fn turns_with_images(
+    partners: &[usize],
+    map: &SymmetryMap,
+    turns: &BTreeMap<usize, Vec3>,
+) -> BTreeMap<usize, Vec3> {
+    let mut out = turns.clone();
+    for copies in groups(partners).filter(|copies| copies.len() > 1) {
+        let turning = |(k, v): (usize, &usize)| {
+            Some((k, *turns.get(v)?)).filter(|(_, turn)| *turn != Vec3::ZERO)
+        };
+        let Some((lead, turn)) = copies.iter().enumerate().find_map(turning) else {
+            continue;
+        };
+        out.extend(copies.iter().enumerate().map(|(k, &v)| {
+            let steps = k + map.order() - lead;
+            let image = map.vector(turn, steps);
+            let mirrored = matches!(map, SymmetryMap::Mirror(_)) && steps % 2 == 1;
+            (v, if mirrored { -image } else { image })
+        }));
+    }
+    out
+}
+
 /// Why no pairing was found, as [`mirrored`] reports it.
 fn unsymmetric(why: Unpaired) -> Unsymmetric {
     match why {
