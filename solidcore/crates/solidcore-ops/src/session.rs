@@ -569,12 +569,18 @@ fn settled_withheld<T>(
     let second = second_try();
     let withheld = crossings.withheld();
     let answer = settled_crossed(first, stood, crossings, attempt, &stands, &refuted, held);
+    let noted = if crossings.any() || second {
+        Vec::new()
+    } else {
+        deeper_than(HELD_WITHOUT, &crossings.dips(), false)
+    };
     if withheld.is_empty() || !held {
-        return answer;
+        return refuted(&answer, &noted).unwrap_or(answer);
     }
     // (its failure's words and code are put back where it stays the answer)
     let (words, code) = (take_failure_detail(), take_failure_code());
-    let there_too = |answer: &T, points: Vec<[f64; 3]>| refuted(answer, &[&points, deep].concat());
+    let there_too =
+        |answer: &T, points: Vec<[f64; 3]>| refuted(answer, &[&points, deep, &noted].concat());
     let stood = stands(&answer);
     if stood && there_too(&answer, deeper_than(HELD, &withheld, true)).is_none() {
         return answer;
@@ -598,7 +604,8 @@ fn settled_withheld<T>(
     DETAIL.with(|d| d.replace(words));
     CODE.with(|c| c.set(code));
     let than = if second { HELD } else { HELD_WITHOUT };
-    refuted(&answer, &deeper_than(than, &withheld, second)).unwrap_or(answer)
+    let lost = [deeper_than(than, &withheld, second), noted].concat();
+    refuted(&answer, &lost).unwrap_or(answer)
 }
 
 /// The points of those of `dips` that are deeper than `than` tolerances: where the curve is, and
@@ -625,8 +632,8 @@ fn settled_crossed<T>(
     let dips = crossings.dips();
     let deeper = |than: f64| deeper_than(than, &dips, second);
     if !crossings.any() && !second {
-        // (a side's dips are noted where nothing was added too, #37415)
-        return refuted(&first, &deeper(HELD_WITHOUT)).unwrap_or(first);
+        // (a side's dips are noted here too, #37415: [`settled_withheld`] holds the answer against them)
+        return first;
     }
     let right = stood.unwrap_or_else(|| stands(&first)) && refuted(&first, &deeper(HELD)).is_none();
     if right && !(held && crossings.of_a_wall()) {
