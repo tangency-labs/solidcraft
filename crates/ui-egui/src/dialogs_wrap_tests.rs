@@ -3,7 +3,7 @@
 //! each other, leaves nothing behind when it is cancelled, and reopens on a wrap with its stored
 //! values, OK changing that link in place and keeping what the window has no row for.
 
-use cad_geom::Vec3Geom;
+use cad_geom::vec_geom::Vec3Geom;
 use cad_values::Vec3;
 use serde_json::{Value, json};
 use solidcraft_engine::Sel;
