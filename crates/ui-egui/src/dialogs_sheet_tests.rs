@@ -2694,7 +2694,7 @@ fn a_jogs_offset_is_pulled_at_an_arrow_that_ends_on_the_jogged_face() {
     h.step(&json!({"call": "ui.view", "params": {"view": "fit"}})).unwrap();
     let line = Sel::SketchCurve { id: "jl".into(), sketch: Some(h.app.session.doc.features.last().unwrap().id) };
     for flipped in [false, true] {
-        for measured in 0..JOG_MEASURES.len() {
+        for (measured, name) in JOG_MEASURES.into_iter().enumerate() {
             h.app.session.selection = vec![line.clone()];
             h.app.start("sheet.jog");
             if let Kind::Sheet(Sm::Jog { offset, measure, flip, .. }) = &mut h.app.dialog.as_mut().unwrap().kind {
@@ -2716,7 +2716,7 @@ fn a_jogs_offset_is_pulled_at_an_arrow_that_ends_on_the_jogged_face() {
             let on_moved = body.faces(1e-3).unwrap().iter().any(|f| {
                 (f.centroid.z - tip.z).abs() < 1e-6 && body.face_normal_at(f.index, f.centroid).ok().flatten().is_some_and(|n| n.z.abs() > 0.999)
             });
-            assert!(on_moved, "flip {flipped}, {}: the tip at z = {} is on no face", JOG_MEASURES[measured], tip.z);
+            assert!(on_moved, "flip {flipped}, {name}: the tip at z = {} is on no face", tip.z);
             h.app.run("edit.undo", json!({})).unwrap();
         }
     }
